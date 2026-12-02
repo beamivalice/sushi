@@ -24,13 +24,15 @@ extern "c" fn time(t: ?*i64) i64;
 extern "c" fn fflush(f: *std.c.FILE) c_int;
 
 const Dry = struct {
+    gpa: std.mem.Allocator,
     rec: plan.Recorder,
     driver: plan.Driver,
 
-    fn begin(self: *Dry) !void {
-        self.rec = plan.Recorder.begin(testing.allocator);
+    fn begin(self: *Dry, gpa: std.mem.Allocator) !void {
+        self.gpa = gpa;
+        self.rec = plan.Recorder.begin(gpa);
         errdefer self.rec.deinit();
-        self.driver = .{ .gpa = testing.allocator };
+        self.driver = .{ .gpa = gpa };
         try core.beginRecording(.{ .dry = .{ .driver = &self.driver } }, &self.rec);
     }
 
@@ -46,7 +48,7 @@ const Dry = struct {
         }
         var trace = try self.rec.end();
         defer trace.deinit();
-        const got = try plan.region.need(testing.allocator, &trace, plan.region.default_alignment);
+        const got = try plan.region.need(self.gpa, &trace, plan.region.default_alignment);
         return .{ .g = got.scratch, .lifetimes = got.scratch, .h = got.host };
     }
 
@@ -151,7 +153,7 @@ fn acquireShared(s: mlx.mlx_stream) !*Shared {
     const c = try hy4_config.parseText(hy4_config.release_config);
     try @import("../hc_kernels.zig").probeIdentity(s, c.hc_mult, c.dim);
     var load: Dry = undefined;
-    try load.begin();
+    try load.begin(gpa);
     var w = dryWeights(gpa, &c) catch |e| return load.failed(e);
     errdefer w.deinit();
     const m = Model.initWith(gpa, c, &w, s, .{}) catch |e| return load.failed(e);
@@ -225,21 +227,25 @@ test "hy4 plan audit: a dry model of the release plans decode, verify at every b
     const ids = try a.alloc(u32, chunk);
     defer a.free(ids);
     const widths = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 16 };
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
     var at: u64 = 0;
     for (contexts) |ctx| {
         // The chunk that reaches `ctx`, the widest key set, planned from a dry state of the rows before it, reserved
         // for what this context's probes reach (`Model.dryState`: no forward runs to reach it).
         const last: usize = @intCast(@min(chunk, ctx));
         {
+            _ = scratch.reset(.retain_capacity);
             var d: Dry = undefined;
-            try d.begin();
+            try d.begin(scratch.allocator());
             m.dryState(@intCast(ctx - last), @intCast(ctx + 64)) catch |e| return d.failed(e);
             d.abort();
         }
         at = ctx - last;
         {
+            _ = scratch.reset(.retain_capacity);
             var d: Dry = undefined;
-            try d.begin();
+            try d.begin(scratch.allocator());
             const lg = m.forwardReadout(idsFrom(ids[0..last], at, c.vocab), .none) catch |e| return d.failed(e);
             _ = mlx.mlx_array_free(lg);
             at += last;
@@ -248,8 +254,9 @@ test "hy4 plan audit: a dry model of the release plans decode, verify at every b
         }
         // A decode, a verify block of every width (and 16 rows, past them), and a draft, each from where the last left.
         for (widths) |t| {
+            _ = scratch.reset(.retain_capacity);
             var d: Dry = undefined;
-            try d.begin();
+            try d.begin(scratch.allocator());
             const lg = m.forwardReadout(idsFrom(ids[0..t], at, c.vocab), if (t == 1) .last else .all) catch |e| return d.failed(e);
             _ = mlx.mlx_array_free(lg);
             const p = try d.planned();
@@ -257,8 +264,9 @@ test "hy4 plan audit: a dry model of the release plans decode, verify at every b
             try table.add(.{ .phase = if (t == 1) "decode" else if (t <= 8) "verify" else "rows", .rows = t, .seq = at, .packed_g = p.g, .lifetimes = p.lifetimes, .host = p.h });
         }
         {
+            _ = scratch.reset(.retain_capacity);
             var d: Dry = undefined;
-            try d.begin();
+            try d.begin(scratch.allocator());
             var dr = drafter.draft(m, ids[0]) catch |e| return d.failed(e);
             dr.deinit();
             const p = try d.planned();
@@ -307,19 +315,26 @@ test "hy4 plan audit: a dry model of the release builds the plans of its one-row
 /// `regionAt`'s `.none` probes at depth 0 across all chunk widths.
 fn expectRegionHolds(a: std.mem.Allocator, m: *Model, chunk: usize, reach: usize, shapes: []const [2]usize) !void {
     const hy4_plan = @import("hy4_plan.zig");
-    const p = try a.create(hy4_plan.Plans);
-    p.* = .{ .gpa = a, .reach = reach, .kv = .engine_default, .guard = 0 };
-    defer p.deinit(a);
+    var plan_arena = std.heap.ArenaAllocator.init(a);
+    defer plan_arena.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const pa = plan_arena.allocator();
+    const p = try pa.create(hy4_plan.Plans);
+    p.* = .{ .gpa = pa, .reach = reach, .kv = .engine_default, .guard = 0 };
+    defer p.deinit(pa);
     const region = try hy4_plan.regionAt(m, p, chunk);
     const thr: usize = @as(usize, m.config.indexer.group_topk) * m.config.indexer.group;
     for (shapes, 0..) |sh, idx| {
         const check_none = idx == 0 or sh[1] == thr -| 8 or sh[1] == thr;
         const readouts: []const Model.Readout = if (check_none) &.{ .none, .last } else &.{.last};
         for (readouts) |readout| {
-            var passes = try hy4_plan.recordChecked(m, a, .{ .rows = sh[0], .readout = readout, .keep_hidden = m.keep_hidden, .kv = p.kv, .n = sh[1], .phase = .wide }, reach);
+            _ = scratch.reset(.retain_capacity);
+            const sa = scratch.allocator();
+            var passes = try hy4_plan.recordChecked(m, sa, .{ .rows = sh[0], .readout = readout, .keep_hidden = m.keep_hidden, .kv = p.kv, .n = sh[1], .phase = .wide }, reach);
             defer passes.deinit();
             for (passes.traces) |*tr| {
-                const need = try plan.region.need(a, tr, p.alignment);
+                const need = try plan.region.need(sa, tr, p.alignment);
                 errdefer std.debug.print("a forward of {d} rows at {d} ({t}) asks scratch {d} B, host {d} B; the region of {d}-row chunks holds {d} B, host {d} B\n", .{ sh[0], sh[1], readout, need.scratch, need.host, chunk, region.scratch, region.host });
                 try testing.expect(need.scratch <= region.scratch and need.host <= region.host);
             }

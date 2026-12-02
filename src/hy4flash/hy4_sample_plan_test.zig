@@ -33,6 +33,93 @@ fn openMasked(ld: *contract.Load, dir: []const u8) !void {
     return openMaskedWith(ld, hy4_held.Drafting, dir);
 }
 
+/// Process-held ResidentHy4 + suppress_mask load shared across the multi-slot batched verdict tests.
+const HeldResidentMasked = struct {
+    const test_rest = @import("../test_rest.zig");
+    const arch_handle = @import("../arch/handle.zig");
+    const arch_sched = @import("../arch/sched.zig");
+    const bills_policy = @import("../bills_policy.zig");
+    const smp = std.heap.smp_allocator;
+
+    var ld: ?*contract.Load = null;
+    var sheet: contract.Sheet = undefined;
+
+    fn acquire() !*contract.Load {
+        if (ld) |p| return p;
+        const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
+        hy4_held.releaseHeld();
+        mlx.engine.close();
+        mlx.engine.trim();
+        const p = try smp.create(contract.Load);
+        errdefer smp.destroy(p);
+        try p.prepareOn(smp, hy4_held.ResidentHy4, dir, true);
+        p.config.test_skip_warm = true;
+        try p.load(dir);
+        errdefer p.discard();
+        const vocab: usize = p.xfm.config.vocab_size;
+        p.xfm.suppress_mask = try sampler.buildSuppressMask(&.{ 5, 9 }, 0, vocab, p.xfm.outStream());
+        try p.serve();
+        ld = p;
+        test_rest.held = .{
+            .holds = 1,
+            .warm_skipped = @intFromBool(p.xfm.warm_skipped),
+            .rest = rest,
+            .close = close,
+        };
+        var none = std.Io.Writer.fixed(&.{});
+        _ = rest(&none);
+        sheet = contract.Sheet.now();
+        return p;
+    }
+
+    fn rest(w: *std.Io.Writer) bool {
+        const p = ld orelse return false;
+        var left = false;
+        const open_d = mlx.engine.openDispatches();
+        if (open_d != 0) {
+            w.print(" {d} dispatches open beside held resident masked load;", .{open_d}) catch {};
+            left = true;
+        }
+        if (p.xfm.arch_state.hy4flash.model) |m| {
+            m.reset();
+        }
+        const turn = arch_handle.turnFor(p.h, &p.config);
+        defer turn.end();
+        p.xfm.resetCache() catch {
+            w.writeAll(" held resident masked cache not reset;") catch {};
+            left = true;
+        };
+        p.xfm.cache.reinit(p.config.num_hidden_layers, bills_policy.kvCacheForLaunch(&p.config, null).config) catch {
+            w.writeAll(" held resident masked cache not reinit;") catch {};
+            left = true;
+        };
+        arch_sched.endRequest(&p.config);
+        const now = contract.Sheet.now();
+        if (now.mapped != sheet.mapped or now.regions != sheet.regions) {
+            w.print(" beside held resident masked: {d} B mapped ({d} held), {d} owned regions ({d});", .{ now.mapped, sheet.mapped, now.regions, sheet.regions }) catch {};
+            return true;
+        }
+        return left;
+    }
+
+    fn release() void {
+        if (ld) |p| {
+            _ = p.close();
+            smp.destroy(p);
+            ld = null;
+            test_rest.held = .{};
+        }
+    }
+
+    fn close(w: *std.Io.Writer) bool {
+        release();
+        const now = contract.Sheet.now();
+        if (now.in_use == 0 and now.regions == 0 and now.open == 0) return false;
+        w.print(" {d} B in use, {d} owned regions, {d} dispatches open after held resident masked unload;", .{ now.in_use, now.regions, now.open }) catch {};
+        return true;
+    }
+};
+
 /// Logits of every row of the load's first block, distinct enough that a draw and an argmax depend on them.
 fn fillLogits(a: std.mem.Allocator, m: *hy4_model.Model) !void {
     const rows: usize = @intCast(m.logits_rows);
@@ -414,11 +501,7 @@ fn sliceLogitsView(m: *hy4_model.Model, row_off: usize, rows: usize) !mlx.mlx_ar
 test "hy4 sample plan: multi-slot batched verdicts run as ONE narrow execution with zero PlanEscape, clean canaries, and greedy/seeded parity (HY4_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
-    hy4_held.releaseHeld();
-    var ld: contract.Load = undefined;
-    try openMaskedWith(&ld, hy4_held.ResidentHy4, dir);
-    defer _ = ld.close();
+    const ld = try HeldResidentMasked.acquire();
     const turn = hy4_contract.openTurn(ld.h, &ld.config);
     defer turn.end();
     defer @import("../arch/sched.zig").endRequest(&ld.config);
@@ -537,11 +620,8 @@ test "hy4 sample plan: multi-slot batched verdicts run as ONE narrow execution w
 test "hy4 sample plan: batched verdict error before run.end cleans LazyVerdict and aborts narrow arena cleanly (HY4_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
-    hy4_held.releaseHeld();
-    var ld: contract.Load = undefined;
-    try openMaskedWith(&ld, hy4_held.ResidentHy4, dir);
-    defer _ = ld.close();
+    const ld = try HeldResidentMasked.acquire();
+    defer HeldResidentMasked.release();
     const turn = hy4_contract.openTurn(ld.h, &ld.config);
     defer turn.end();
     defer @import("../arch/sched.zig").endRequest(&ld.config);

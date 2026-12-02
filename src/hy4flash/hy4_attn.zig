@@ -730,6 +730,26 @@ const Host = struct {
     kp: []f32,
     sinks: []f32,
 
+    fn fillNorm(prng: *std.Random.DefaultPrng, dst: []f32, scale: f32) void {
+        var i: usize = 0;
+        const inv: f32 = 2.0 / 8388608.0;
+        while (i < dst.len) {
+            const b1 = prng.next();
+            const b2 = prng.next();
+            const u = @as(f32, @floatFromInt(b1 & 0x7fffff)) * inv - 1.0;
+            const v = @as(f32, @floatFromInt(b2 & 0x7fffff)) * inv - 1.0;
+            const s = u * u + v * v;
+            if (s == 0 or s >= 1.0) continue;
+            const m = @sqrt(-2.0 * @log(s) / s) * scale;
+            dst[i] = u * m;
+            i += 1;
+            if (i < dst.len) {
+                dst[i] = v * m;
+                i += 1;
+            }
+        }
+    }
+
     /// Random values: the query at `q_std`, the keys at 1, sinks at 1.5; `outlier` gives the keys' channel 3 30 times its
     /// size and the queries 4 times it, a dot product with one large term.
     fn init(rnd: std.Random, h: c_int, latent: c_int, rope: c_int, t: c_int, n: c_int, q_std: f32, outlier: bool) !Host {
@@ -740,11 +760,17 @@ const Host = struct {
         const ru: usize = @intCast(rope);
         const nu: usize = @intCast(n);
         const x: Host = .{ .h = hu, .t = tu, .latent = lu, .rope = ru, .ql = try a.alloc(f32, hu * tu * lu), .qp = try a.alloc(f32, hu * tu * ru), .kc = try a.alloc(f32, nu * lu), .kp = try a.alloc(f32, nu * ru), .sinks = try a.alloc(f32, hu) };
-        for (x.ql) |*e| e.* = rnd.floatNorm(f32) * q_std;
-        for (x.qp) |*e| e.* = rnd.floatNorm(f32) * q_std;
-        for (x.kc, 0..) |*e, i| e.* = bf16Round(rnd.floatNorm(f32) * if (outlier and i % lu == 3) @as(f32, 30) else 1);
-        for (x.kp) |*e| e.* = bf16Round(rnd.floatNorm(f32));
-        for (x.sinks) |*e| e.* = rnd.floatNorm(f32) * 1.5;
+        var local = std.Random.DefaultPrng.init(rnd.int(u64));
+        fillNorm(&local, x.ql, q_std);
+        fillNorm(&local, x.qp, q_std);
+        fillNorm(&local, x.kc, 1.0);
+        if (outlier) for (0..nu) |row| {
+            x.kc[row * lu + 3] *= 30;
+        };
+        for (x.kc) |*e| e.* = bf16Round(e.*);
+        fillNorm(&local, x.kp, 1.0);
+        for (x.kp) |*e| e.* = bf16Round(e.*);
+        fillNorm(&local, x.sinks, 1.5);
         if (outlier) for (0..hu * tu) |i| {
             x.ql[i * lu + 3] *= 4;
         };
@@ -779,34 +805,115 @@ const Host = struct {
         };
     }
 
-    /// The f64 truth of the attended latent [H, T, latent]: row `l` reads the key rows `keys[l]` and each head's sink logit
-    /// beside them, the scores scaled by `scale`.
-    fn truth(x: Host, scale: f64, keys: []const []u32) ![]f64 {
-        const out = try testing.allocator.alloc(f64, x.h * x.t * x.latent);
-        errdefer testing.allocator.free(out);
-        var score: []f64 = &.{};
-        defer testing.allocator.free(score);
-        for (0..x.h) |hh| for (0..x.t) |l| {
+    fn truthHeads(x: Host, scale: f64, keys: []const []u32, out: []f64, h0: usize, h1: usize, score: []f64) void {
+        const V4f = @Vector(4, f32);
+        const V4d = @Vector(4, f64);
+        const lu = x.latent;
+        const ru = x.rope;
+        for (h0..h1) |hh| for (0..x.t) |l| {
             const ks = keys[l];
-            if (score.len < ks.len) score = try testing.allocator.realloc(score, ks.len);
+            const ql_row = x.ql[(hh * x.t + l) * lu ..][0..lu];
+            const qp_row = x.qp[(hh * x.t + l) * ru ..][0..ru];
             var m: f64 = x.sinks[hh];
             for (ks, 0..) |j, ji| {
-                var a: f64 = 0;
-                for (0..x.latent) |d| a += @as(f64, x.ql[(hh * x.t + l) * x.latent + d]) * x.kc[j * x.latent + d];
-                for (0..x.rope) |d| a += @as(f64, x.qp[(hh * x.t + l) * x.rope + d]) * x.kp[j * x.rope + d];
+                const kc_row = x.kc[j * lu ..][0..lu];
+                const kp_row = x.kp[j * ru ..][0..ru];
+                var acc0: V4d = @splat(0);
+                var acc1: V4d = @splat(0);
+                var d: usize = 0;
+                while (d + 8 <= lu) : (d += 8) {
+                    const q0: V4d = @as(V4f, ql_row[d..][0..4].*);
+                    const k0: V4d = @as(V4f, kc_row[d..][0..4].*);
+                    const q1: V4d = @as(V4f, ql_row[d + 4 ..][0..4].*);
+                    const k1: V4d = @as(V4f, kc_row[d + 4 ..][0..4].*);
+                    acc0 += q0 * k0;
+                    acc1 += q1 * k1;
+                }
+                var a: f64 = @reduce(.Add, acc0 + acc1);
+                while (d < lu) : (d += 1) a += @as(f64, ql_row[d]) * kc_row[d];
+                var racc: V4d = @splat(0);
+                var rd: usize = 0;
+                while (rd + 4 <= ru) : (rd += 4) {
+                    const qr: V4d = @as(V4f, qp_row[rd..][0..4].*);
+                    const kr: V4d = @as(V4f, kp_row[rd..][0..4].*);
+                    racc += qr * kr;
+                }
+                a += @reduce(.Add, racc);
+                while (rd < ru) : (rd += 1) a += @as(f64, qp_row[rd]) * kp_row[rd];
                 score[ji] = a * scale;
                 m = @max(m, score[ji]);
             }
-            const o = out[(hh * x.t + l) * x.latent ..][0..x.latent];
+            const o = out[(hh * x.t + l) * lu ..][0..lu];
             @memset(o, 0);
             var den: f64 = @exp(@as(f64, x.sinks[hh]) - m);
             for (ks, 0..) |j, ji| {
                 const p = @exp(score[ji] - m);
                 den += p;
-                for (0..x.latent) |d| o[d] += p * x.kc[j * x.latent + d];
+                const pv: V4d = @splat(p);
+                const kc_row = x.kc[j * lu ..][0..lu];
+                var d: usize = 0;
+                while (d + 4 <= lu) : (d += 4) {
+                    const ov: V4d = o[d..][0..4].*;
+                    const kv: V4d = @as(V4f, kc_row[d..][0..4].*);
+                    o[d..][0..4].* = ov + pv * kv;
+                }
+                while (d < lu) : (d += 1) o[d] += p * kc_row[d];
             }
-            for (o) |*e| e.* /= den;
+            const inv_den: f64 = 1.0 / den;
+            const iv: V4d = @splat(inv_den);
+            var d: usize = 0;
+            while (d + 4 <= lu) : (d += 4) {
+                const ov: V4d = o[d..][0..4].*;
+                o[d..][0..4].* = ov * iv;
+            }
+            while (d < lu) : (d += 1) o[d] *= inv_den;
         };
+    }
+
+    /// The f64 truth of the attended latent [H, T, latent]: row `l` reads the key rows `keys[l]` and each head's sink logit
+    /// beside them, the scores scaled by `scale`.
+    fn truth(x: Host, scale: f64, keys: []const []u32) ![]f64 {
+        const out = try testing.allocator.alloc(f64, x.h * x.t * x.latent);
+        errdefer testing.allocator.free(out);
+        var max_k: usize = 1;
+        for (keys) |ks| max_k = @max(max_k, ks.len);
+        const work = x.h * x.t * max_k;
+        const n_threads: usize = if (work >= 65_536 and x.h >= 8) @min(x.h, 8) else 1;
+        if (n_threads <= 1) {
+            const score = try testing.allocator.alloc(f64, max_k);
+            defer testing.allocator.free(score);
+            x.truthHeads(scale, keys, out, 0, x.h, score);
+            return out;
+        }
+        const Ctx = struct {
+            x: Host,
+            scale: f64,
+            keys: []const []u32,
+            out: []f64,
+            h0: usize,
+            h1: usize,
+            score: []f64,
+            fn run(ctx: *@This()) void {
+                ctx.x.truthHeads(ctx.scale, ctx.keys, ctx.out, ctx.h0, ctx.h1, ctx.score);
+            }
+        };
+        const scores = try testing.allocator.alloc(f64, n_threads * max_k);
+        defer testing.allocator.free(scores);
+        var ctxs: [8]Ctx = undefined;
+        var threads: [7]std.Thread = undefined;
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |th| th.join();
+        const per = (x.h + n_threads - 1) / n_threads;
+        for (0..n_threads) |ti| {
+            const h0 = ti * per;
+            const h1 = @min(x.h, h0 + per);
+            ctxs[ti] = .{ .x = x, .scale = scale, .keys = keys, .out = out, .h0 = h0, .h1 = h1, .score = scores[ti * max_k ..][0..max_k] };
+            if (ti + 1 < n_threads) {
+                threads[spawned] = try std.Thread.spawn(.{}, Ctx.run, .{&ctxs[ti]});
+                spawned += 1;
+            }
+        }
+        ctxs[n_threads - 1].run();
         return out;
     }
 };
@@ -818,7 +925,8 @@ fn freeLists(lists: [][]u32) void {
 
 const RangeCase = struct { h: c_int, latent: c_int, rope: c_int, t: c_int, n: c_int, p0: c_int, window: c_int, q_std: f32 = 4, outlier: bool = false, bar: f64 = bar };
 
-fn rangeCells(es: mlx.mlx_stream) !void {
+fn rangeCells(es: mlx.mlx_stream, check_simd: bool) !void {
+    const device = @import("sushi_exl3").device;
     var prng = std.Random.DefaultPrng.init(0x4a77);
     const rnd = prng.random();
     for ([_]RangeCase{
@@ -844,7 +952,6 @@ fn rangeCells(es: mlx.mlx_stream) !void {
         const arr = try x.arrays(&o, true);
         try testing.expect(applies(es, arr.q, arr.keys, arr.sinks));
         const scale = std.math.pow(f32, @floatFromInt(3 * c.rope), -0.5);
-        const got = try hostF32(&o, try o.own(try range(es, arr.q, arr.keys, arr.sinks, scale, c.p0, c.window, 0, c.t)));
         const lists = try testing.allocator.alloc([]u32, x.t);
         defer freeLists(lists);
         for (lists, 0..) |*l, i| {
@@ -856,9 +963,16 @@ fn rangeCells(es: mlx.mlx_stream) !void {
         }
         const want = try x.truth(scale, lists);
         defer testing.allocator.free(want);
-        const d = drift(got, want);
-        if (trace()) std.debug.print("hy4 attn range case {d}: drift {e}\n", .{ ci, d });
-        try testing.expect(d <= c.bar);
+        const passes: usize = if (check_simd) 2 else 1;
+        for (0..passes) |pi| {
+            const simd = if (pi == 1) device.withProfile(device.simdOnly()) else null;
+            defer if (simd) |s| s.end();
+            try testing.expect(applies(es, arr.q, arr.keys, arr.sinks));
+            const got = try hostF32(&o, try o.own(try range(es, arr.q, arr.keys, arr.sinks, scale, c.p0, c.window, 0, c.t)));
+            const d = drift(got, want);
+            if (trace()) std.debug.print("hy4 attn range case {d} (simd={}): drift {e}\n", .{ ci, pi == 1, d });
+            try testing.expect(d <= c.bar);
+        }
     }
 }
 
@@ -872,24 +986,19 @@ test "hy4 attn range: a sliding window and a dense causal range give the f64 tru
     defer scope.end();
     const exact = mlx.engine.exactF32();
     defer exact.end();
-    rangeCells(es) catch |e| {
+    rangeCells(es, nax_gate.verifyQmmNaxAvailable()) catch |e| {
         var said: [8192]u8 = undefined;
         std.debug.print("\nhy4 attn failed ({t}): {s}\n", .{ e, mlx.takeError(&said) orelse "(no message)" });
         return e;
     };
-    if (nax_gate.verifyQmmNaxAvailable()) {
-        const device = @import("sushi_exl3").device;
-        const simd = device.withProfile(device.simdOnly());
-        defer simd.end();
-        try rangeCells(es);
-    }
 }
 
 const PicksCase = struct { h: c_int, latent: c_int, rope: c_int, t: c_int, n: c_int, s: c_int, kv8: bool, q_std: f32 = 4 };
 
 /// The store's rows as the model keeps them (`kv8`: affine codes, scales and biases) read to bf16
 /// (`hy4_latent.rangeBf16`), the picks indexing them where they lie; the truth reads the same rows from the host.
-fn picksCells(es: mlx.mlx_stream) !void {
+fn picksCells(es: mlx.mlx_stream, check_simd: bool) !void {
+    const device = @import("sushi_exl3").device;
     var prng = std.Random.DefaultPrng.init(0x91c5);
     const rnd = prng.random();
     for ([_]PicksCase{
@@ -937,8 +1046,6 @@ fn picksCells(es: mlx.mlx_stream) !void {
         };
         const rows_idx = try o.own(try mlx.newData(idx.ptr, &.{ c.t, c.s }, .uint32));
         const keep = try o.own(try mlx.newData(kept.ptr, &.{ c.t, c.s }, .bool_));
-        try testing.expect(applies(es, arr.q, keys, arr.sinks));
-        const got = try hostF32(&o, try o.own(try picks(es, arr.q, keys, rows_idx, keep, arr.sinks, scale, 0)));
         const lists = try testing.allocator.alloc([]u32, x.t);
         defer freeLists(lists);
         for (lists, 0..) |*l, i| {
@@ -952,9 +1059,16 @@ fn picksCells(es: mlx.mlx_stream) !void {
         }
         const want = try x.truth(scale, lists);
         defer testing.allocator.free(want);
-        const d = drift(got, want);
-        if (trace()) std.debug.print("hy4 attn picks case {d}: drift {e}\n", .{ ci, d });
-        try testing.expect(d <= bar);
+        const passes: usize = if (check_simd) 2 else 1;
+        for (0..passes) |pi| {
+            const simd = if (pi == 1) device.withProfile(device.simdOnly()) else null;
+            defer if (simd) |s| s.end();
+            try testing.expect(applies(es, arr.q, keys, arr.sinks));
+            const got = try hostF32(&o, try o.own(try picks(es, arr.q, keys, rows_idx, keep, arr.sinks, scale, 0)));
+            const d = drift(got, want);
+            if (trace()) std.debug.print("hy4 attn picks case {d} (simd={}): drift {e}\n", .{ ci, pi == 1, d });
+            try testing.expect(d <= bar);
+        }
     }
 }
 
@@ -968,20 +1082,15 @@ test "hy4 attn picks: the picked rows read from the kv8 or bf16 store give the f
     defer scope.end();
     const exact = mlx.engine.exactF32();
     defer exact.end();
-    picksCells(es) catch |e| {
+    picksCells(es, nax_gate.verifyQmmNaxAvailable()) catch |e| {
         var said: [8192]u8 = undefined;
         std.debug.print("\nhy4 attn failed ({t}): {s}\n", .{ e, mlx.takeError(&said) orelse "(no message)" });
         return e;
     };
-    if (nax_gate.verifyQmmNaxAvailable()) {
-        const device = @import("sushi_exl3").device;
-        const simd = device.withProfile(device.simdOnly());
-        defer simd.end();
-        try picksCells(es);
-    }
 }
 
-fn outlierCells(es: mlx.mlx_stream) !void {
+fn outlierCells(es: mlx.mlx_stream, check_simd: bool) !void {
+    const device = @import("sushi_exl3").device;
     const fwd = @import("hy4_forward.zig");
     var prng = std.Random.DefaultPrng.init(0x0071_1e75);
     const rnd = prng.random();
@@ -1031,7 +1140,6 @@ fn outlierCells(es: mlx.mlx_stream) !void {
         };
         const arr = try x.arrays(&o, true);
         const scale: f32 = 1.0 / 16.0;
-        const got = try hostF32(&o, try o.own(try range(es, arr.q, arr.keys, arr.sinks, scale, c.p0, c.window, 0, c.t)));
         const g: fwd.AttnGeometry = .{ .heads = c.h, .nope = 192, .rope = 64, .v = 256, .latent = 512, .theta = 1e4, .eps = 1e-5 };
         const w: fwd.Attn = .{ .q_a = undefined, .q_a_norm = undefined, .q_b = undefined, .kv_a = undefined, .kv_a_norm = undefined, .kv_b = undefined, .gate = undefined, .o = undefined, .post_norm = undefined, .sinks = arr.sinks };
         const chain_got = try hostF32(&o, try fwd.causalLatent(&o, arr.q.lat, arr.q.pe, arr.keys.c, arr.keys.k_pe, w, g, .{ .causal = .{ .p0 = c.p0, .window = c.window } }));
@@ -1046,12 +1154,18 @@ fn outlierCells(es: mlx.mlx_stream) !void {
         }
         const want = try x.truth(scale, lists);
         defer testing.allocator.free(want);
-        const d_core = drift(got, want);
         const d_chain = drift(chain_got, want);
-        if (trace()) std.debug.print("hy4 attn outliers {s}: core {e} chain {e}\n", .{ c.name, d_core, d_chain });
-        if (!(d_core <= c.bar and d_core <= @max(d_chain * 2.0, bar))) {
-            std.debug.print("hy4 attn outliers {s}: core {e} > bar {e} (chain {e})\n", .{ c.name, d_core, c.bar, d_chain });
-            return error.TestUnexpectedResult;
+        const passes: usize = if (check_simd) 2 else 1;
+        for (0..passes) |pi| {
+            const simd = if (pi == 1) device.withProfile(device.simdOnly()) else null;
+            defer if (simd) |s| s.end();
+            const got = try hostF32(&o, try o.own(try range(es, arr.q, arr.keys, arr.sinks, scale, c.p0, c.window, 0, c.t)));
+            const d_core = drift(got, want);
+            if (trace()) std.debug.print("hy4 attn outliers {s} (simd={}): core {e} chain {e}\n", .{ c.name, pi == 1, d_core, d_chain });
+            if (!(d_core <= c.bar and d_core <= @max(d_chain * 2.0, bar))) {
+                std.debug.print("hy4 attn outliers {s}: core {e} > bar {e} (chain {e})\n", .{ c.name, d_core, c.bar, d_chain });
+                return error.TestUnexpectedResult;
+            }
         }
     }
 }
@@ -1066,13 +1180,7 @@ test "hy4 attn outliers: release shapes with large query outliers, constant-sign
     defer scope.end();
     const exact = mlx.engine.exactF32();
     defer exact.end();
-    try outlierCells(es);
-    if (nax_gate.verifyQmmNaxAvailable()) {
-        const device = @import("sushi_exl3").device;
-        const simd = device.withProfile(device.simdOnly());
-        defer simd.end();
-        try outlierCells(es);
-    }
+    try outlierCells(es, nax_gate.verifyQmmNaxAvailable());
 }
 
 test "hy4 attn: non-NAX SIMD and NAX picks stay finite when sink is -inf and tile 0 is fully masked" {

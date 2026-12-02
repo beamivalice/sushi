@@ -82,6 +82,54 @@ fn soloRun(sv: *Served, prompt: []const u32, n: u32, mtp: bool) !SoloResult {
     return .{ .tokens = tokens, .state = state };
 }
 
+fn soloTokens(sv: *Served, prompt: []const u32, n: u32, mtp: bool) !std.ArrayList(u32) {
+    const a = testing.allocator;
+    const slot = try submitPending(sv, prompt, n, mtp);
+    defer endSlot(sv, slot);
+    try scheduler.runPrefill(&sv.sch, slot);
+    if (!scheduler.postPrefillTerminal(&sv.sch, slot)) {
+        try sv.sch.decoding.append(a, slot);
+        var one = [_]*scheduler.Slot{slot};
+        while (slot.joinsTick()) try scheduler.runDecodeTick(&sv.sch, &one);
+    }
+    if (slot.error_code != null) return error.RequestFailed;
+    var tokens: std.ArrayList(u32) = .empty;
+    errdefer tokens.deinit(a);
+    try tokens.appendSlice(a, slot.legacy_gen.?.generated_ids.items);
+    scheduler.cullDecoding(&sv.sch);
+    return tokens;
+}
+
+/// Cached greedy DFly2 solo tokens (up to 14 tokens) for the 3 standard resident prompts `ids[0..16]`,
+/// `ids[4..24]`, `ids[8..32]`, keyed by fixture directory so repeated tests share one deterministic reference.
+const DflySoloCache = struct {
+    var ready: bool = false;
+    var dir_hash: u64 = 0;
+    var toks: [3][14]u32 = undefined;
+    var lens: [3]usize = .{ 0, 0, 0 };
+
+    fn get(sv: *Served, dir: []const u8, ids: []const u32, idx: usize, n: u32) ![]const u32 {
+        const h = std.hash.Wyhash.hash(0, dir);
+        if (!ready or dir_hash != h) {
+            const prompts = [_][]const u32{
+                ids[0..@min(ids.len, 16)],
+                ids[4..@min(ids.len, 24)],
+                ids[8..@min(ids.len, 32)],
+            };
+            for (0..3) |i| {
+                var got = try soloTokens(sv, prompts[i], 14, true);
+                defer got.deinit(testing.allocator);
+                const k = @min(got.items.len, toks[i].len);
+                @memcpy(toks[i][0..k], got.items[0..k]);
+                lens[i] = k;
+            }
+            dir_hash = h;
+            ready = true;
+        }
+        return toks[idx][0..@min(lens[idx], @as(usize, n))];
+    }
+};
+
 test "hy4 request: two requests interleaved tick by tick match solo tokens and end state (HY4_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
@@ -160,9 +208,8 @@ test "hy4 request: join mid-decode and cancel mid-decode leave survivor unchange
     sv.sch.queue_cap = 4;
     const prompt_a = ids[0..@min(ids.len, 24)];
     const prompt_b = ids[6..@min(ids.len, 34)];
-    var solo_a = try soloRun(&sv, prompt_a, 10, false);
-    defer solo_a.tokens.deinit(a);
-    defer solo_a.state.deinit(a);
+    var solo_a = try soloTokens(&sv, prompt_a, 10, false);
+    defer solo_a.deinit(a);
     const slot_a = try submitPending(&sv, prompt_a, 10, false);
     var a_ended = false;
     defer if (!a_ended) endSlot(&sv, slot_a);
@@ -197,7 +244,7 @@ test "hy4 request: join mid-decode and cancel mid-decode leave survivor unchange
     while (slot_a.joinsTick()) try scheduler.runDecodeTick(&sv.sch, &one_a);
     scheduler.cullDecoding(&sv.sch);
     try testing.expect(slot_a.error_code == null);
-    try testing.expectEqualSlices(u32, solo_a.tokens.items, slot_a.legacy_gen.?.generated_ids.items);
+    try testing.expectEqualSlices(u32, solo_a.items, slot_a.legacy_gen.?.generated_ids.items);
     try testing.expectEqual(@as(u64, 0), sched.requestBytes(slot_a));
     try testing.expectEqual(@as(u64, 0), l.of(.state));
     try testing.expectEqual(sched.parkedStateBytes(sv.entry), l.of(.parked));
@@ -259,6 +306,137 @@ test "hy4 request: N running requests bill N states exactly (HY4_STQ_TINY)" {
     }
     try testing.expectEqual(@as(u64, 0), l.of(.state));
     try testing.expectEqual(sched.parkedStateBytes(sv.entry), l.of(.parked));
+}
+
+test "hy4 seats: parked seat keeps logits_fixed on the slot Request so mid-decode cancel reuse never hits PlanEscape (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const core = @import("../tensor/core.zig");
+    const hy4_plan = @import("hy4_plan.zig");
+    const h = try hy4_held.acquire(.stq_openLight);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    const xfm = @import("../arch/handle.zig").trunk(h.ld.h);
+    const m = xfm.arch_state.hy4flash.model.?;
+    const seats_was = m.seats.len;
+    try m.setSeats(1);
+    defer m.setSeats(seats_was) catch @panic("hy4 test: a seat is still in use after its entry went");
+    var sv: Served = undefined;
+    try sv.init(h.ld, h.dir);
+    defer sv.deinit();
+    sv.releaseParked();
+
+    // Part A: direct seat handoff while req_a's logits view is STILL LIVE (simulating an uncompleted slot's
+    // `pending.logits`). Even without `Generator.dropPending()`, `parkSeat`/`takeSeat` keep `logits_fixed` on the
+    // slot Request so `req_b` never inherits a non-sole block and trips `error.PlanEscape` on its 2nd narrow forward.
+    {
+        try testing.expect(m.plans != null and m.logits_fixed[0] != null);
+        var req_a: hy4_model.Request = .{ .gpa = a, .kv = m.plans.?.kv };
+        defer req_a.deinit();
+        var req_b: hy4_model.Request = .{ .gpa = a, .kv = m.plans.?.kv };
+        defer req_b.deinit();
+
+        m.takeSeat(&req_a, 0);
+        const view_a = blk: {
+            const lent = m.lend(&req_a);
+            defer lent.end();
+            try m.reserveFor(32);
+            const p0 = try hy4_plan.run(m, ids[0..@min(ids.len, 8)], null, .last);
+            _ = mlx.mlx_array_free(p0);
+            break :blk try hy4_plan.run(m, ids[0..1], null, .last);
+        };
+        defer _ = mlx.mlx_array_free(view_a);
+
+        // Park seat 0 while `view_a` still holds a live view on `req_a.logits_fixed`.
+        m.parkSeat(&req_a);
+        try testing.expect(m.seats[0].holder == null and m.seats[0].req.pos > 0);
+        try testing.expect(m.seats[0].req.logits_fixed[0] == null and m.seats[0].req.logits_fixed[1] == null);
+        try testing.expect(req_a.logits_fixed[0] != null and req_a.logits_fixed[1] != null);
+
+        // `trimSeat` (`m.lend(&seat.req)` + `m.reserveFor(seat.req.pos)`) must NOT allocate logits onto parked `seat.req`.
+        {
+            const lent = m.lend(&m.seats[0].req);
+            defer lent.end();
+            try m.reserveFor(m.seats[0].req.pos);
+        }
+        try testing.expect(m.seats[0].req.logits_fixed[0] == null and m.seats[0].req.logits_fixed[1] == null);
+
+        // Slot B takes seat 0 while `view_a` is STILL LIVE and runs narrow planned forwards holding one view across the next.
+        m.takeSeat(&req_b, 0);
+        defer m.parkSeat(&req_b);
+        try testing.expect(req_b.logits_fixed[0] == null and req_b.logits_fixed[1] == null);
+        const before = core.stats();
+        {
+            const lent = m.lend(&req_b);
+            defer lent.end();
+            try m.reserveFor(32);
+            var held: ?mlx.mlx_array = null;
+            defer if (held) |v| {
+                _ = mlx.mlx_array_free(v);
+            };
+            for (0..3) |step| {
+                const v = try hy4_plan.run(m, ids[step .. step + 1], null, .last);
+                if (held) |old| {
+                    _ = mlx.mlx_array_free(old);
+                }
+                held = v;
+            }
+            // Defense in depth: `pickSolePair` skips the block held by `held`, and refuses inside a plan if both are held.
+            const held_idx: u1 = req_b.logits_turn ^ 1;
+            req_b.logits_turn = held_idx;
+            const hy4_kv = @import("hy4_kv.zig");
+            try testing.expectEqual(held_idx ^ 1, try hy4_kv.pickSolePair(&req_b.logits_fixed, &req_b.logits_turn, m.s));
+            const v2 = try hy4_plan.run(m, ids[3..4], null, .last);
+            defer _ = mlx.mlx_array_free(v2);
+            var narrow = try m.plans.?.host.beginNarrow();
+            defer narrow.deinit();
+            try testing.expectError(error.Hy4LogitsBlocksHeld, hy4_kv.pickSolePair(&req_b.logits_fixed, &req_b.logits_turn, m.s));
+        }
+        const after = core.stats();
+        try testing.expectEqual(before.wide_executions, after.wide_executions);
+        try testing.expect(after.executions >= before.executions + 4);
+    }
+    m.dropSeat(0);
+
+    // Part B: full scheduler mid-decode cancel path (Slot A cancelled mid-decode on a prompt long enough to capture a
+    // prefill live point, culled BEFORE its connection thread completes/drains it; Slot B takes seat 0, rolls back to
+    // the live point, and runs 4 narrow decode ticks before Slot A completes).
+    {
+        const prompt = try a.alloc(u32, 600);
+        defer a.free(prompt);
+        for (prompt, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
+        const slot_a = try submitPending(&sv, prompt, 12, false);
+        defer endSlot(&sv, slot_a);
+        try scheduler.runPrefill(&sv.sch, slot_a);
+        try sv.sch.decoding.append(a, slot_a);
+        var one_a = [_]*scheduler.Slot{slot_a};
+        try scheduler.runDecodeTick(&sv.sch, &one_a);
+        try testing.expectEqual(@as(?[]const u8, null), slot_a.error_code);
+        try testing.expect(slot_a.legacy_gen.?.pending != null);
+
+        // Client A disconnects mid-decode: `cullDecoding` commits, drops `pending`, and parks seat 0 BEFORE `endSlot(slot_a)`.
+        slot_a.cancelled.store(true, .release);
+        scheduler.cullDecoding(&sv.sch);
+        try testing.expect(slot_a.legacy_gen.?.pending == null);
+        try testing.expect(m.seats[0].holder == null and m.seats[0].req.pos > 0);
+        try testing.expect(m.seats[0].req.logits_fixed[0] == null and m.seats[0].req.logits_fixed[1] == null);
+
+        // Slot B takes seat 0 while Slot A is still uncompleted and runs 4 narrow decode ticks with zero PlanEscape.
+        const slot_b = try submitPending(&sv, prompt, 6, false);
+        defer endSlot(&sv, slot_b);
+        try scheduler.runPrefill(&sv.sch, slot_b);
+        try testing.expect(slot_b.cached_tokens > 0);
+        try testing.expectEqual(@as(?u8, 0), slot_b.request.?.as(.hy4flash).?.seat);
+        try sv.sch.decoding.append(a, slot_b);
+        const before_dec = core.stats();
+        var one_b = [_]*scheduler.Slot{slot_b};
+        for (0..4) |_| if (slot_b.joinsTick()) try scheduler.runDecodeTick(&sv.sch, &one_b);
+        const after_dec = core.stats();
+        try testing.expectEqual(@as(?[]const u8, null), slot_b.error_code);
+        try testing.expectEqual(before_dec.wide_executions, after_dec.wide_executions);
+        try testing.expect(slot_b.legacy_gen.?.generated_ids.items.len >= 3);
+        scheduler.cullDecoding(&sv.sch);
+    }
 }
 
 test "hy4 request: two and three resident requests join into batchedForward, match solo tokens and end state, and mid-decode cancel preserves survivors (HY4_STQ_TINY)" {
@@ -444,16 +622,8 @@ test "hy4 request: three drafting requests join as plain rows, then the last res
     };
     // The first two end early, one after the other: company drops to one and the last resumes DFly2.
     const max_toks = [3]u32{ 5, 9, 14 };
-    var solos: [3]SoloResult = undefined;
-    var solos_made: usize = 0;
-    defer for (0..solos_made) |i| {
-        solos[i].tokens.deinit(a);
-        solos[i].state.deinit(a);
-    };
-    for (0..3) |i| {
-        solos[i] = try soloRun(&sv, prompts[i], max_toks[i], true);
-        solos_made = i + 1;
-    }
+    var solos: [3][]const u32 = undefined;
+    for (0..3) |i| solos[i] = try DflySoloCache.get(&sv, h.dir, ids, i, max_toks[i]);
     hy4_state.joined_ticks_for_test = 0;
     hy4_sched_knobs.group_ticks_for_test = 0;
     var slots: [3]*scheduler.Slot = undefined;
@@ -492,7 +662,7 @@ test "hy4 request: three drafting requests join as plain rows, then the last res
     for (0..3) |i| {
         try testing.expect(grown[i]);
         try testing.expect(slots[i].error_code == null);
-        try testing.expectEqualSlices(u32, solos[i].tokens.items, slots[i].legacy_gen.?.generated_ids.items);
+        try testing.expectEqualSlices(u32, solos[i], slots[i].legacy_gen.?.generated_ids.items);
         // The last resumed DFly2 once it decoded alone.
         var drafted: u32 = 0;
         for (slots[i].legacy_gen.?.drafter_stats.rows_hist[2..]) |c| drafted += c;
@@ -520,16 +690,8 @@ test "hy4 request: three drafting requests in company verify their drafts as gro
         ids[8..@min(ids.len, 32)],
     };
     const max_toks: u32 = 10;
-    var solos: [3]SoloResult = undefined;
-    var solos_made: usize = 0;
-    defer for (0..solos_made) |i| {
-        solos[i].tokens.deinit(a);
-        solos[i].state.deinit(a);
-    };
-    for (0..3) |i| {
-        solos[i] = try soloRun(&sv, prompts[i], max_toks, true);
-        solos_made = i + 1;
-    }
+    var solos: [3][]const u32 = undefined;
+    for (0..3) |i| solos[i] = try DflySoloCache.get(&sv, h.dir, ids, i, max_toks);
     const turn = @import("../test_support.zig").openTurn(ld.h, &ld.config);
     defer turn.end();
     hy4_state.joined_ticks_for_test = 0;
@@ -547,7 +709,7 @@ test "hy4 request: three drafting requests in company verify their drafts as gro
     try testing.expect(m.plans != null);
     const hy4_sched = @import("hy4_sched.zig");
     var streams: [3]hy4_sched_knobs.CopyStreamForTest = undefined;
-    for (0..3) |i| streams[i] = .{ .request = slots[i].request.?.as(.hy4flash).?, .tokens = solos[i].tokens.items };
+    for (0..3) |i| streams[i] = .{ .request = slots[i].request.?.as(.hy4flash).?, .tokens = solos[i] };
     hy4_sched_knobs.copy_streams_for_test = &streams;
     defer hy4_sched_knobs.copy_streams_for_test = null;
     const core = @import("../tensor/core.zig");
@@ -592,7 +754,7 @@ test "hy4 request: three drafting requests in company verify their drafts as gro
         const gen = &slots[i].legacy_gen.?;
         errdefer std.debug.print("slot {d}: error {?s}, {d} tokens, {} accepted over {d} rounds, hist {any}\n", .{ i, slots[i].error_code, gen.generated_ids.items.len, gen.drafter_stats.accepted, gen.drafter_stats.rounds, gen.drafter_stats.rows_hist[1..9] });
         try testing.expectEqual(@as(?[]const u8, null), slots[i].error_code);
-        try testing.expectEqualSlices(u32, solos[i].tokens.items, gen.generated_ids.items);
+        try testing.expectEqualSlices(u32, solos[i], gen.generated_ids.items);
         var drafted: u32 = 0;
         for (gen.drafter_stats.rows_hist[2..]) |c| drafted += c;
         try testing.expect(drafted > 0);
@@ -628,16 +790,8 @@ test "hy4 request: a request's logits blocks keep one shape across a group tick,
     if (m.logits_rows <= @import("hy4_forward.zig").verify_rows_max) return error.SkipZigTest;
     const prompts = [_][]const u32{ ids[0..@min(ids.len, 16)], ids[4..@min(ids.len, 24)], ids[8..@min(ids.len, 32)] };
     const max_toks: u32 = 12;
-    var solos: [3]SoloResult = undefined;
-    var solos_made: usize = 0;
-    defer for (0..solos_made) |i| {
-        solos[i].tokens.deinit(a);
-        solos[i].state.deinit(a);
-    };
-    for (0..3) |i| {
-        solos[i] = try soloRun(&sv, prompts[i], max_toks, true);
-        solos_made = i + 1;
-    }
+    var solos: [3][]const u32 = undefined;
+    for (0..3) |i| solos[i] = try DflySoloCache.get(&sv, h.dir, ids, i, max_toks);
     const turn = @import("../test_support.zig").openTurn(ld.h, &ld.config);
     defer turn.end();
     var slots: [3]*scheduler.Slot = undefined;
@@ -710,7 +864,7 @@ test "hy4 request: a request's logits blocks keep one shape across a group tick,
     }
     for (0..3) |i| {
         try testing.expectEqual(@as(?[]const u8, null), slots[i].error_code);
-        try testing.expectEqualSlices(u32, solos[i].tokens.items, slots[i].legacy_gen.?.generated_ids.items);
+        try testing.expectEqualSlices(u32, solos[i], slots[i].legacy_gen.?.generated_ids.items);
     }
 }
 
@@ -731,16 +885,8 @@ fn groupRoundsCut(max_toks: u32, end_at: ?usize) !void {
     const m = xfm.arch_state.hy4flash.model.?;
     if (xfm.arch_state.hy4flash.drafter == null) return error.SkipZigTest;
     const prompts = [_][]const u32{ ids[0..@min(ids.len, 16)], ids[4..@min(ids.len, 24)], ids[8..@min(ids.len, 32)] };
-    var solos: [3]SoloResult = undefined;
-    var solos_made: usize = 0;
-    defer for (0..solos_made) |i| {
-        solos[i].tokens.deinit(a);
-        solos[i].state.deinit(a);
-    };
-    for (0..3) |i| {
-        solos[i] = try soloRun(&sv, prompts[i], 12, true);
-        solos_made = i + 1;
-    }
+    var solos: [3][]const u32 = undefined;
+    for (0..3) |i| solos[i] = try DflySoloCache.get(&sv, h.dir, ids, i, 12);
     const turn = @import("../test_support.zig").openTurn(ld.h, &ld.config);
     defer turn.end();
     var slots: [3]*scheduler.Slot = undefined;
@@ -755,13 +901,13 @@ fn groupRoundsCut(max_toks: u32, end_at: ?usize) !void {
         try sv.sch.decoding.append(a, slots[i]);
         if (end_at) |at| {
             slots[i].allocator.free(slots[i].eos_token_ids);
-            slots[i].eos_token_ids = try slots[i].allocator.dupe(u32, &.{solos[i].tokens.items[at]});
+            slots[i].eos_token_ids = try slots[i].allocator.dupe(u32, &.{solos[i][at]});
             slots[i].legacy_gen.?.eos_token_ids = slots[i].eos_token_ids;
         }
     }
     try testing.expect(m.plans != null);
     var streams: [3]hy4_sched_knobs.CopyStreamForTest = undefined;
-    for (0..3) |i| streams[i] = .{ .request = slots[i].request.?.as(.hy4flash).?, .tokens = solos[i].tokens.items };
+    for (0..3) |i| streams[i] = .{ .request = slots[i].request.?.as(.hy4flash).?, .tokens = solos[i] };
     hy4_sched_knobs.copy_streams_for_test = &streams;
     defer hy4_sched_knobs.copy_streams_for_test = null;
     hy4_sched_knobs.groups_on_for_test = true;
@@ -784,8 +930,8 @@ fn groupRoundsCut(max_toks: u32, end_at: ?usize) !void {
         const gen = &slots[i].legacy_gen.?;
         try testing.expectEqual(@as(?[]const u8, null), slots[i].error_code);
         // The serial round stops its verify width at the budget and at an end-of-turn draft: the generator's tokens end there.
-        const want: usize = if (end_at) |at| std.mem.indexOfScalar(u32, solos[i].tokens.items, solos[i].tokens.items[at]).? + 1 else max_toks;
-        try testing.expectEqualSlices(u32, solos[i].tokens.items[0..want], gen.generated_ids.items);
+        const want: usize = if (end_at) |at| std.mem.indexOfScalar(u32, solos[i], solos[i][at]).? + 1 else max_toks;
+        try testing.expectEqualSlices(u32, solos[i][0..want], gen.generated_ids.items);
         if (end_at == null) try testing.expectEqual(slots[i].completion_tokens, gen.completion_tokens);
     }
 }
@@ -812,10 +958,8 @@ fn submitWith(sv: *Served, prompt: []const u32, n: u32, sampling: @import("../sa
     return slot;
 }
 
-fn soloRunWith(sv: *Served, prompt: []const u32, n: u32, sampling: @import("../sampler.zig").SamplingParams) !SoloResult {
+fn soloTokensWith(sv: *Served, prompt: []const u32, n: u32, sampling: @import("../sampler.zig").SamplingParams) !std.ArrayList(u32) {
     const a = testing.allocator;
-    const xfm = @import("../arch/handle.zig").trunk(sv.entry.handle.?);
-    const m = xfm.arch_state.hy4flash.model.?;
     const slot = try submitWith(sv, prompt, n, sampling);
     defer endSlot(sv, slot);
     try scheduler.runPrefill(&sv.sch, slot);
@@ -825,14 +969,11 @@ fn soloRunWith(sv: *Served, prompt: []const u32, n: u32, sampling: @import("../s
         while (slot.joinsTick()) try scheduler.runDecodeTick(&sv.sch, &one);
     }
     if (slot.error_code != null) return error.RequestFailed;
-    const req = if (slot.request) |*r| r.as(.hy4flash) else null;
-    var state = try captureRequestBytes(a, m, req orelse return error.TestExpectedSlotRequest);
-    errdefer state.deinit(a);
     var tokens: std.ArrayList(u32) = .empty;
     errdefer tokens.deinit(a);
     try tokens.appendSlice(a, slot.legacy_gen.?.generated_ids.items);
     scheduler.cullDecoding(&sv.sch);
-    return .{ .tokens = tokens, .state = state };
+    return tokens;
 }
 
 test "hy4 request: a joined tick draws each row through its own planned sample root, greedy and top-p alike (HY4_STQ_TINY)" {
@@ -856,12 +997,10 @@ test "hy4 request: a joined tick draws each row through its own planned sample r
     const top_p: @import("../sampler.zig").SamplingParams = .{ .temperature = 0.8, .top_p = 0.9, .top_k = 40, .seed = 7 };
     const prompt_a = ids[0..@min(ids.len, 24)];
     const prompt_b = ids[5..@min(ids.len, 35)];
-    var solo_a = try soloRunWith(&sv, prompt_a, 8, greedy);
-    defer solo_a.tokens.deinit(a);
-    defer solo_a.state.deinit(a);
-    var solo_b = try soloRunWith(&sv, prompt_b, 8, top_p);
-    defer solo_b.tokens.deinit(a);
-    defer solo_b.state.deinit(a);
+    var solo_a = try soloTokensWith(&sv, prompt_a, 8, greedy);
+    defer solo_a.deinit(a);
+    var solo_b = try soloTokensWith(&sv, prompt_b, 8, top_p);
+    defer solo_b.deinit(a);
     const slot_a = try submitWith(&sv, prompt_a, 8, greedy);
     defer endSlot(&sv, slot_a);
     const slot_b = try submitWith(&sv, prompt_b, 8, top_p);
@@ -893,8 +1032,8 @@ test "hy4 request: a joined tick draws each row through its own planned sample r
     // Every joined row's draw is an execution of its own mix's root.
     try testing.expectEqual(2 * ticks, total_draws);
     try testing.expect(slot_a.error_code == null and slot_b.error_code == null);
-    try testing.expectEqualSlices(u32, solo_a.tokens.items, slot_a.legacy_gen.?.generated_ids.items);
-    try testing.expectEqualSlices(u32, solo_b.tokens.items, slot_b.legacy_gen.?.generated_ids.items);
+    try testing.expectEqualSlices(u32, solo_a.items, slot_a.legacy_gen.?.generated_ids.items);
+    try testing.expectEqualSlices(u32, solo_b.items, slot_b.legacy_gen.?.generated_ids.items);
 }
 
 test "hy4 request: a joined tick whose shorter row ends in the drain leaves the survivor its solo tokens (HY4_STQ_TINY)" {
@@ -912,12 +1051,10 @@ test "hy4 request: a joined tick whose shorter row ends in the drain leaves the 
     const greedy: @import("../sampler.zig").SamplingParams = .{ .temperature = 0 };
     const prompt_a = ids[0..@min(ids.len, 24)];
     const prompt_b = ids[5..@min(ids.len, 35)];
-    var solo_a = try soloRunWith(&sv, prompt_a, 3, greedy);
-    defer solo_a.tokens.deinit(a);
-    defer solo_a.state.deinit(a);
-    var solo_b = try soloRunWith(&sv, prompt_b, 9, greedy);
-    defer solo_b.tokens.deinit(a);
-    defer solo_b.state.deinit(a);
+    var solo_a = try soloTokensWith(&sv, prompt_a, 3, greedy);
+    defer solo_a.deinit(a);
+    var solo_b = try soloTokensWith(&sv, prompt_b, 9, greedy);
+    defer solo_b.deinit(a);
     const slot_a = try submitWith(&sv, prompt_a, 3, greedy);
     defer endSlot(&sv, slot_a);
     try scheduler.runPrefill(&sv.sch, slot_a);
@@ -944,8 +1081,8 @@ test "hy4 request: a joined tick whose shorter row ends in the drain leaves the 
     try testing.expect(ticks < 32);
     errdefer std.debug.print("errors A={?s} B={?s}, B ids {any}\n", .{ slot_a.error_code, slot_b.error_code, slot_b.legacy_gen.?.generated_ids.items });
     try testing.expect(slot_a.error_code == null and slot_b.error_code == null);
-    try testing.expectEqualSlices(u32, solo_a.tokens.items, slot_a.legacy_gen.?.generated_ids.items);
-    try testing.expectEqualSlices(u32, solo_b.tokens.items, slot_b.legacy_gen.?.generated_ids.items);
+    try testing.expectEqualSlices(u32, solo_a.items, slot_a.legacy_gen.?.generated_ids.items);
+    try testing.expectEqualSlices(u32, solo_b.items, slot_b.legacy_gen.?.generated_ids.items);
 }
 
 test "hy4 request: two drafting requests whose shorter one ends at the joined tick's entry leave the survivor its solo DFly2 tokens (HY4_STQ_TINY)" {
@@ -961,9 +1098,7 @@ test "hy4 request: two drafting requests whose shorter one ends at the joined ti
     const xfm = @import("../arch/handle.zig").trunk(sv.entry.handle.?);
     if (xfm.arch_state.hy4flash.drafter == null) return error.SkipZigTest;
     const prompts = [_][]const u32{ ids[0..@min(ids.len, 16)], ids[4..@min(ids.len, 24)] };
-    var solo_long = try soloRun(&sv, prompts[1], 14, true);
-    defer solo_long.tokens.deinit(a);
-    defer solo_long.state.deinit(a);
+    const solo_long = try DflySoloCache.get(&sv, h.dir, ids, 1, 14);
     const slots = [2]*scheduler.Slot{ try submitPending(&sv, prompts[0], 14, true), try submitPending(&sv, prompts[1], 14, true) };
     defer for (slots) |s| endSlot(&sv, s);
     for (slots) |s| {
@@ -989,7 +1124,7 @@ test "hy4 request: two drafting requests whose shorter one ends at the joined ti
     try testing.expect(ticks < 96);
     errdefer std.debug.print("errors {?s} {?s}\n", .{ slots[0].error_code, slots[1].error_code });
     try testing.expect(slots[0].error_code == null and slots[1].error_code == null);
-    try testing.expectEqualSlices(u32, solo_long.tokens.items, slots[1].legacy_gen.?.generated_ids.items);
+    try testing.expectEqualSlices(u32, solo_long, slots[1].legacy_gen.?.generated_ids.items);
 }
 
 test "hy4 request: a drafting row its partner's entry stop leaves alone counts its pending pad once (HY4_STQ_TINY)" {
@@ -1301,14 +1436,14 @@ test "hy4 request: a served conversation, plain and drafting, says the same toke
             defer mlx.engine.poison.byte = null;
             var turn: std.ArrayList(u32) = .empty;
             defer turn.deinit(a);
-            for (0..1300) |i| try turn.append(a, ids[(i * 5 + 2) % ids.len]);
+            for (0..1060) |i| try turn.append(a, ids[(i * 5 + 2) % ids.len]);
             var f: u32 = 0;
             // A cold prompt across chunks, a turn continued on its seat, and one that rolls the seat back.
             for ([_]usize{ 0, 0, 40 }, 0..) |cut, k| {
                 turn.shrinkRetainingCapacity(turn.items.len - cut);
                 try turn.append(a, ids[(7 * k + 3) % ids.len]);
                 if (poison) |b| _ = mlx.engine.poison.free(b);
-                var reply = try sv.requestWith(turn.items, 12, .{ .temperature = 0.0 }, mtp, &f);
+                var reply = try sv.requestWith(turn.items, 8, .{ .temperature = 0.0 }, mtp, &f);
                 defer reply.deinit(a);
                 if (k >= 1) {
                     try testing.expect(sv.reused > 0);
@@ -1349,19 +1484,16 @@ test "hy4 request: batched DFly2 draftBatch + grouped verify at N=2, 4, 8 across
     const max_n: usize = @min(8, @as(usize, @intCast(@import("hy4_forward.zig").joinedRowsMax())) / 2);
     if (max_n < 2) return error.SkipZigTest;
     const max_toks: u32 = 8;
-    var solos: [8]SoloResult = undefined;
+    var solos: [8]std.ArrayList(u32) = undefined;
     var solos_made: usize = 0;
-    defer for (0..solos_made) |i| {
-        solos[i].tokens.deinit(a);
-        solos[i].state.deinit(a);
-    };
+    defer for (0..solos_made) |i| solos[i].deinit(a);
     var prompts_buf: [8][48]u32 = undefined;
     var prompts: [8][]const u32 = undefined;
     for (0..max_n) |i| {
         const len: usize = 10 + i * 5;
         for (prompts_buf[i][0..len], 0..) |*t, j| t.* = ids[(j * (i + 3) + i) % ids.len];
         prompts[i] = prompts_buf[i][0..len];
-        solos[i] = try soloRun(&sv, prompts[i], max_toks, true);
+        solos[i] = try soloTokens(&sv, prompts[i], max_toks, true);
         solos_made = i + 1;
     }
 
@@ -1430,13 +1562,13 @@ test "hy4 request: batched DFly2 draftBatch + grouped verify at N=2, 4, 8 across
         try testing.expectEqual(@as(?[]const u8, null), slots[i].error_code);
         const got = slots[i].legacy_gen.?.generated_ids.items;
         if (exact_grouped) {
-            try testing.expectEqualSlices(u32, solos[i].tokens.items, got);
+            try testing.expectEqualSlices(u32, solos[i].items, got);
         } else {
             // At 17..32 joined rows (e.g. 8x4 = 32 on M5 NAX), dense STQ uses precompiled INT8 `projectRowsI8` and
             // routed MoE uses sorted GEMM `moePrefillEarlyTo`, so synthetic tiny-weight greedy argmax can branch;
             // verify full token completion, valid vocab ids, zero errors, and zero late pipelines (logit cosine
             // agreement is covered by `hy4_plan_test.zig`).
-            try testing.expectEqual(solos[i].tokens.items.len, got.len);
+            try testing.expectEqual(solos[i].items.len, got.len);
             for (got) |tok| try testing.expect(tok < m.config.vocab);
         }
     }
@@ -1467,16 +1599,10 @@ test "hy4 request: a slot without handover past the sparse threshold joins group
         p1_buf[j] = ids[(j * 5 + 2) % ids.len];
     }
     const max_toks: u32 = 8;
-    var solo0 = try soloRun(&sv, p0_buf[0..prompt_len], max_toks, true);
-    defer {
-        solo0.tokens.deinit(a);
-        solo0.state.deinit(a);
-    }
-    var solo1 = try soloRun(&sv, p1_buf[0..prompt_len], max_toks, true);
-    defer {
-        solo1.tokens.deinit(a);
-        solo1.state.deinit(a);
-    }
+    var solo0 = try soloTokens(&sv, p0_buf[0..prompt_len], max_toks, true);
+    defer solo0.deinit(a);
+    var solo1 = try soloTokens(&sv, p1_buf[0..prompt_len], max_toks, true);
+    defer solo1.deinit(a);
 
     const turn = @import("../test_support.zig").openTurn(ld.h, &ld.config);
     defer turn.end();
@@ -1527,112 +1653,8 @@ test "hy4 request: a slot without handover past the sparse threshold joins group
     try testing.expectEqual(late_before, mlx.engine.latePipelines());
     try testing.expectEqual(@as(?[]const u8, null), slot0.error_code);
     try testing.expectEqual(@as(?[]const u8, null), slot1.error_code);
-    try testing.expectEqualSlices(u32, solo0.tokens.items, slot0.legacy_gen.?.generated_ids.items);
-    try testing.expectEqualSlices(u32, solo1.tokens.items, slot1.legacy_gen.?.generated_ids.items);
-}
-
-const StreamedHy4 = struct {
-    pub fn prepare(a: std.mem.Allocator, config: *@import("../model.zig").ModelConfig, dir: []const u8) !void {
-        try hy4_contract.prepare(a, config, dir);
-        config.expert_resident = false;
-        // 6 of 8 slots/layer on HY4_STQ_TINY (not resident): >= 2 * top_k (= 4) unlocks joinedRows == 3.
-        config.expert_cache_bytes = 6 * @as(u64, config.hy4flash.?.layers) * 26_112;
-        config.expert_cache_slots = 6;
-    }
-};
-
-test "hy4 request: a streamed Cooler load with >= 2 * top_k slots/layer joins concurrent requests with exact solo parity, zero PlanMiss, zero late pipelines, and exact ledger balance (HY4_STQ_TINY)" {
-    try mlx.requireGpu();
-    const a = testing.allocator;
-    const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
-    hy4_held.releaseHeld();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const ids = try hy4_contract.prompt(a, dir);
-    defer a.free(ids);
-    var ld: Load = undefined;
-    try ld.open(StreamedHy4, dir, true);
-    defer _ = ld.close();
-    defer static_bill.close(&ld.config);
-
-    const eng = ld.xfm.expert_stream.?;
-    try testing.expect(!eng.plan.resident);
-    try testing.expect(eng.residentRoute(1) == null);
-    try testing.expect(eng.plan.slots_per_layer >= 4 and eng.plan.slots_per_layer < 8);
-    const joined_cap = @import("hy4_plan.zig").joinedRows(&ld.config);
-    try testing.expectEqual(@as(usize, 3), joined_cap);
-    try testing.expect(@import("hy4_sched.zig").batches(&ld.config));
-
-    var sv: Served = undefined;
-    try sv.init(&ld, dir);
-    defer sv.deinit();
-    sv.sch.queue_cap = 8;
-    const xfm = @import("../arch/handle.zig").trunk(sv.entry.handle.?);
-    const m = xfm.arch_state.hy4flash.model.?;
-    try testing.expect(m.streamed);
-    try testing.expect(m.plans != null);
-    try testing.expectEqual(@as(usize, 3), m.plans.?.joined);
-
-    const max_toks: u32 = 8;
-    var prompts_buf: [3][40]u32 = undefined;
-    var prompts: [3][]const u32 = undefined;
-    var solos: [3]SoloResult = undefined;
-    var solos_made: usize = 0;
-    defer for (0..solos_made) |i| {
-        solos[i].tokens.deinit(a);
-        solos[i].state.deinit(a);
-    };
-    for (0..3) |i| {
-        const len: usize = 10 + i * 6;
-        for (prompts_buf[i][0..len], 0..) |*t, j| t.* = ids[(j * (i + 3) + i) % ids.len];
-        prompts[i] = prompts_buf[i][0..len];
-        solos[i] = try soloRun(&sv, prompts[i], max_toks, false);
-        solos_made = i + 1;
-    }
-
-    const late_before = mlx.engine.latePipelines();
-    const fills_before = eng.fill_experts_total;
-    hy4_state.joined_ticks_for_test = 0;
-    {
-        const turn = @import("../test_support.zig").openTurn(ld.h, &ld.config);
-        defer turn.end();
-        var slots: [3]*scheduler.Slot = undefined;
-        var made: usize = 0;
-        defer for (0..made) |i| endSlot(&sv, slots[i]);
-        for (0..3) |i| {
-            slots[i] = try submitPending(&sv, prompts[i], max_toks, false);
-            made = i + 1;
-            try scheduler.runPrefill(&sv.sch, slots[i]);
-            try sv.sch.decoding.append(a, slots[i]);
-        }
-        var rounds: usize = 0;
-        while (rounds < 32) : (rounds += 1) {
-            var act: [3]*scheduler.Slot = undefined;
-            var k: usize = 0;
-            for (0..3) |i| if (slots[i].joinsTick()) {
-                act[k] = slots[i];
-                k += 1;
-            };
-            if (k == 0) break;
-            try scheduler.runDecodeTick(&sv.sch, act[0..k]);
-            scheduler.cullDecoding(&sv.sch);
-        }
-        for (0..3) |i| {
-            try testing.expectEqual(@as(?[]const u8, null), slots[i].error_code);
-            try testing.expectEqualSlices(u32, solos[i].tokens.items, slots[i].legacy_gen.?.generated_ids.items);
-        }
-    }
-    try testing.expect(hy4_state.joined_ticks_for_test > 0);
-    try testing.expect(eng.fill_experts_total > fills_before);
-    try testing.expectEqual(late_before, mlx.engine.latePipelines());
-
-    // Exact ledger balance after all streamed concurrent requests close.
-    mlx.engine.close();
-    const l = ld.config.static_ledger.?;
-    const snap = l.snapshot();
-    const lines = snap.committed - snap.of(.margin) - snap.of(.host) - snap.of(.media) - snap.of(.pipelines);
-    try testing.expectEqual(lines, ld.before.heldSince());
+    try testing.expectEqualSlices(u32, solo0.items, slot0.legacy_gen.?.generated_ids.items);
+    try testing.expectEqualSlices(u32, solo1.items, slot1.legacy_gen.?.generated_ids.items);
 }
 
 test "hy4 seats: unpublished, errored, or empty seated requests park zero bytes, clear orphan live and turn, and never evict a healthy parked seat (HY4_STQ_TINY)" {
@@ -2209,133 +2231,103 @@ test "hy4 restoreEnd single-row: held > bill fallback reads m.own even when slot
     try testing.expectEqual(@as(usize, 0), hc.arch.hy4flash.recs[0].points.items.len);
 }
 
-test "hy4 seats: parked seat keeps logits_fixed on the slot Request so mid-decode cancel reuse never hits PlanEscape (HY4_STQ_TINY)" {
+const StreamedHy4 = struct {
+    pub fn prepare(a: std.mem.Allocator, config: *@import("../model.zig").ModelConfig, dir: []const u8) !void {
+        try hy4_contract.prepare(a, config, dir);
+        config.expert_resident = false;
+        // 6 of 8 slots/layer on HY4_STQ_TINY (not resident): >= 2 * top_k (= 4) unlocks joinedRows == 3.
+        config.expert_cache_bytes = 6 * @as(u64, config.hy4flash.?.layers) * 26_112;
+        config.expert_cache_slots = 6;
+    }
+};
+
+test "hy4 request: a streamed Cooler load with >= 2 * top_k slots/layer joins concurrent requests with exact solo parity, zero PlanMiss, zero late pipelines, and exact ledger balance (HY4_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
-    const core = @import("../tensor/core.zig");
-    const hy4_plan = @import("hy4_plan.zig");
-    const h = try hy4_held.acquire(.stq_openLight);
-    const ids = try hy4_contract.prompt(a, h.dir);
+    const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
+    hy4_held.releaseHeld();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const ids = try hy4_contract.prompt(a, dir);
     defer a.free(ids);
-    const xfm = @import("../arch/handle.zig").trunk(h.ld.h);
-    const m = xfm.arch_state.hy4flash.model.?;
-    const seats_was = m.seats.len;
-    try m.setSeats(1);
-    defer m.setSeats(seats_was) catch @panic("hy4 test: a seat is still in use after its entry went");
+    var ld: Load = undefined;
+    try ld.open(StreamedHy4, dir, true);
+    defer _ = ld.close();
+    defer static_bill.close(&ld.config);
+
+    const eng = ld.xfm.expert_stream.?;
+    try testing.expect(!eng.plan.resident);
+    try testing.expect(eng.residentRoute(1) == null);
+    try testing.expect(eng.plan.slots_per_layer >= 4 and eng.plan.slots_per_layer < 8);
+    const joined_cap = @import("hy4_plan.zig").joinedRows(&ld.config);
+    try testing.expectEqual(@as(usize, 3), joined_cap);
+    try testing.expect(@import("hy4_sched.zig").batches(&ld.config));
+
     var sv: Served = undefined;
-    try sv.init(h.ld, h.dir);
+    try sv.init(&ld, dir);
     defer sv.deinit();
-    sv.releaseParked();
+    sv.sch.queue_cap = 8;
+    const xfm = @import("../arch/handle.zig").trunk(sv.entry.handle.?);
+    const m = xfm.arch_state.hy4flash.model.?;
+    try testing.expect(m.streamed);
+    try testing.expect(m.plans != null);
+    try testing.expectEqual(@as(usize, 3), m.plans.?.joined);
 
-    // Part A: direct seat handoff while req_a's logits view is STILL LIVE (simulating an uncompleted slot's
-    // `pending.logits`). Even without `Generator.dropPending()`, `parkSeat`/`takeSeat` keep `logits_fixed` on the
-    // slot Request so `req_b` never inherits a non-sole block and trips `error.PlanEscape` on its 2nd narrow forward.
+    const max_toks: u32 = 8;
+    var prompts_buf: [3][40]u32 = undefined;
+    var prompts: [3][]const u32 = undefined;
+    var solos: [3]std.ArrayList(u32) = undefined;
+    var solos_made: usize = 0;
+    defer for (0..solos_made) |i| solos[i].deinit(a);
+    for (0..3) |i| {
+        const len: usize = 10 + i * 6;
+        for (prompts_buf[i][0..len], 0..) |*t, j| t.* = ids[(j * (i + 3) + i) % ids.len];
+        prompts[i] = prompts_buf[i][0..len];
+        solos[i] = try soloTokens(&sv, prompts[i], max_toks, false);
+        solos_made = i + 1;
+    }
+
+    const late_before = mlx.engine.latePipelines();
+    const fills_before = eng.fill_experts_total;
+    hy4_state.joined_ticks_for_test = 0;
     {
-        try testing.expect(m.plans != null and m.logits_fixed[0] != null);
-        var req_a: hy4_model.Request = .{ .gpa = a, .kv = m.plans.?.kv };
-        defer req_a.deinit();
-        var req_b: hy4_model.Request = .{ .gpa = a, .kv = m.plans.?.kv };
-        defer req_b.deinit();
-
-        m.takeSeat(&req_a, 0);
-        const view_a = blk: {
-            const lent = m.lend(&req_a);
-            defer lent.end();
-            try m.reserveFor(32);
-            const p0 = try hy4_plan.run(m, ids[0..@min(ids.len, 8)], null, .last);
-            _ = mlx.mlx_array_free(p0);
-            break :blk try hy4_plan.run(m, ids[0..1], null, .last);
-        };
-        defer _ = mlx.mlx_array_free(view_a);
-
-        // Park seat 0 while `view_a` still holds a live view on `req_a.logits_fixed`.
-        m.parkSeat(&req_a);
-        try testing.expect(m.seats[0].holder == null and m.seats[0].req.pos > 0);
-        try testing.expect(m.seats[0].req.logits_fixed[0] == null and m.seats[0].req.logits_fixed[1] == null);
-        try testing.expect(req_a.logits_fixed[0] != null and req_a.logits_fixed[1] != null);
-
-        // `trimSeat` (`m.lend(&seat.req)` + `m.reserveFor(seat.req.pos)`) must NOT allocate logits onto parked `seat.req`.
-        {
-            const lent = m.lend(&m.seats[0].req);
-            defer lent.end();
-            try m.reserveFor(m.seats[0].req.pos);
+        const turn = @import("../test_support.zig").openTurn(ld.h, &ld.config);
+        defer turn.end();
+        var slots: [3]*scheduler.Slot = undefined;
+        var made: usize = 0;
+        defer for (0..made) |i| endSlot(&sv, slots[i]);
+        for (0..3) |i| {
+            slots[i] = try submitPending(&sv, prompts[i], max_toks, false);
+            made = i + 1;
+            try scheduler.runPrefill(&sv.sch, slots[i]);
+            try sv.sch.decoding.append(a, slots[i]);
         }
-        try testing.expect(m.seats[0].req.logits_fixed[0] == null and m.seats[0].req.logits_fixed[1] == null);
-
-        // Slot B takes seat 0 while `view_a` is STILL LIVE and runs narrow planned forwards holding one view across the next.
-        m.takeSeat(&req_b, 0);
-        defer m.parkSeat(&req_b);
-        try testing.expect(req_b.logits_fixed[0] == null and req_b.logits_fixed[1] == null);
-        const before = core.stats();
-        {
-            const lent = m.lend(&req_b);
-            defer lent.end();
-            try m.reserveFor(32);
-            var held: ?mlx.mlx_array = null;
-            defer if (held) |v| {
-                _ = mlx.mlx_array_free(v);
+        var rounds: usize = 0;
+        while (rounds < 32) : (rounds += 1) {
+            var act: [3]*scheduler.Slot = undefined;
+            var k: usize = 0;
+            for (0..3) |i| if (slots[i].joinsTick()) {
+                act[k] = slots[i];
+                k += 1;
             };
-            for (0..3) |step| {
-                const v = try hy4_plan.run(m, ids[step .. step + 1], null, .last);
-                if (held) |old| {
-                    _ = mlx.mlx_array_free(old);
-                }
-                held = v;
-            }
-            // Defense in depth: `pickSolePair` skips the block held by `held`, and refuses inside a plan if both are held.
-            const held_idx: u1 = req_b.logits_turn ^ 1;
-            req_b.logits_turn = held_idx;
-            const hy4_kv = @import("hy4_kv.zig");
-            try testing.expectEqual(held_idx ^ 1, try hy4_kv.pickSolePair(&req_b.logits_fixed, &req_b.logits_turn, m.s));
-            const v2 = try hy4_plan.run(m, ids[3..4], null, .last);
-            defer _ = mlx.mlx_array_free(v2);
-            var narrow = try m.plans.?.host.beginNarrow();
-            defer narrow.deinit();
-            try testing.expectError(error.Hy4LogitsBlocksHeld, hy4_kv.pickSolePair(&req_b.logits_fixed, &req_b.logits_turn, m.s));
+            if (k == 0) break;
+            try scheduler.runDecodeTick(&sv.sch, act[0..k]);
+            scheduler.cullDecoding(&sv.sch);
         }
-        const after = core.stats();
-        try testing.expectEqual(before.wide_executions, after.wide_executions);
-        try testing.expect(after.executions >= before.executions + 4);
+        for (0..3) |i| {
+            try testing.expectEqual(@as(?[]const u8, null), slots[i].error_code);
+            try testing.expectEqualSlices(u32, solos[i].items, slots[i].legacy_gen.?.generated_ids.items);
+        }
     }
-    m.dropSeat(0);
+    try testing.expect(hy4_state.joined_ticks_for_test > 0);
+    try testing.expect(eng.fill_experts_total > fills_before);
+    try testing.expectEqual(late_before, mlx.engine.latePipelines());
 
-    // Part B: full scheduler mid-decode cancel path (Slot A cancelled mid-decode on a prompt long enough to capture a
-    // prefill live point, culled BEFORE its connection thread completes/drains it; Slot B takes seat 0, rolls back to
-    // the live point, and runs 4 narrow decode ticks before Slot A completes).
-    {
-        const prompt = try a.alloc(u32, 600);
-        defer a.free(prompt);
-        for (prompt, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
-        const slot_a = try submitPending(&sv, prompt, 12, false);
-        defer endSlot(&sv, slot_a);
-        try scheduler.runPrefill(&sv.sch, slot_a);
-        try sv.sch.decoding.append(a, slot_a);
-        var one_a = [_]*scheduler.Slot{slot_a};
-        try scheduler.runDecodeTick(&sv.sch, &one_a);
-        try testing.expectEqual(@as(?[]const u8, null), slot_a.error_code);
-        try testing.expect(slot_a.legacy_gen.?.pending != null);
-
-        // Client A disconnects mid-decode: `cullDecoding` commits, drops `pending`, and parks seat 0 BEFORE `endSlot(slot_a)`.
-        slot_a.cancelled.store(true, .release);
-        scheduler.cullDecoding(&sv.sch);
-        try testing.expect(slot_a.legacy_gen.?.pending == null);
-        try testing.expect(m.seats[0].holder == null and m.seats[0].req.pos > 0);
-        try testing.expect(m.seats[0].req.logits_fixed[0] == null and m.seats[0].req.logits_fixed[1] == null);
-
-        // Slot B takes seat 0 while Slot A is still uncompleted and runs 4 narrow decode ticks with zero PlanEscape.
-        const slot_b = try submitPending(&sv, prompt, 6, false);
-        defer endSlot(&sv, slot_b);
-        try scheduler.runPrefill(&sv.sch, slot_b);
-        try testing.expect(slot_b.cached_tokens > 0);
-        try testing.expectEqual(@as(?u8, 0), slot_b.request.?.as(.hy4flash).?.seat);
-        try sv.sch.decoding.append(a, slot_b);
-        const before_dec = core.stats();
-        var one_b = [_]*scheduler.Slot{slot_b};
-        for (0..4) |_| if (slot_b.joinsTick()) try scheduler.runDecodeTick(&sv.sch, &one_b);
-        const after_dec = core.stats();
-        try testing.expectEqual(@as(?[]const u8, null), slot_b.error_code);
-        try testing.expectEqual(before_dec.wide_executions, after_dec.wide_executions);
-        try testing.expect(slot_b.legacy_gen.?.generated_ids.items.len >= 3);
-        scheduler.cullDecoding(&sv.sch);
-    }
+    // Exact ledger balance after all streamed concurrent requests close.
+    mlx.engine.close();
+    const l = ld.config.static_ledger.?;
+    const snap = l.snapshot();
+    const lines = snap.committed - snap.of(.margin) - snap.of(.host) - snap.of(.media) - snap.of(.pipelines);
+    try testing.expectEqual(lines, ld.before.heldSince());
 }

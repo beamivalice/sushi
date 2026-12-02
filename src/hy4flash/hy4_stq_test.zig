@@ -26,38 +26,162 @@ const Packs = struct {
     config: hy4_config.Config,
     quant: hy4_stq.Quant,
 
-    fn open(s: mlx.mlx_stream) !Packs {
+    const contract = @import("../cooler_contract_test.zig");
+    const test_rest = @import("../test_rest.zig");
+    const smp = std.heap.smp_allocator;
+
+    var held: ?Packs = null;
+    var held_sheet: contract.Sheet = undefined;
+
+    fn cloneWeights(alloc: std.mem.Allocator, src: *const model_weights.Weights) !model_weights.Weights {
+        var dst = model_weights.Weights.init(alloc);
+        errdefer dst.deinit();
+        try dst.map.ensureTotalCapacity(src.map.count());
+        var it = src.map.iterator();
+        while (it.next()) |e| {
+            const key = try alloc.dupe(u8, e.key_ptr.*);
+            errdefer alloc.free(key);
+            var copy = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(copy);
+            try mlx.check(mlx.mlx_array_set(&copy, e.value_ptr.*));
+            dst.map.putAssumeCapacity(key, copy);
+        }
+        return dst;
+    }
+
+    fn ensureShared(s: mlx.mlx_stream) !*const Packs {
+        if (held) |*p| return p;
         hy4_held.releaseHeld();
         const stq_dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
         const src_dir = std.mem.span(std.c.getenv("HY4_BF16_TINY_STQ") orelse return error.SkipZigTest);
-        const a = testing.allocator;
-        var p: Packs = .{ .stq = model_weights.Weights.init(a), .src = model_weights.Weights.init(a), .config = undefined, .quant = undefined };
-        errdefer p.close();
-        // The pack's own shards (the Engram clone is read by the index alone).
-        for ([_][]const u8{ "model-globals", "model-trunk-00", "model-trunk-01", "model-trunk-02", "model-trunk-03", "model-trunk-04", "model-trunk-05", "model-layer-01", "model-layer-02", "model-layer-03", "model-layer-04", "model-layer-05" }) |shard|
-            try loadInto(&p.stq, stq_dir, shard, s);
-        try loadInto(&p.src, src_dir, "model", s);
+        var p: Packs = .{ .stq = model_weights.Weights.init(smp), .src = model_weights.Weights.init(smp), .config = undefined, .quant = undefined };
+        errdefer {
+            p.stq.deinit();
+            p.src.deinit();
+        }
+        // The pack's own shards plus model-dfly (the Engram clone is read by the index alone).
+        for ([_][]const u8{ "model-globals", "model-trunk-00", "model-trunk-01", "model-trunk-02", "model-trunk-03", "model-trunk-04", "model-trunk-05", "model-layer-01", "model-layer-02", "model-layer-03", "model-layer-04", "model-layer-05", "model-dfly" }) |shard|
+            try loadIntoWith(smp, &p.stq, stq_dir, shard, s);
+        try loadIntoWith(smp, &p.src, src_dir, "model", s);
+        // Materialize all lazy safetensors arrays once so ownedRegionCount is stable across subsequent tests.
+        var sit = p.stq.map.valueIterator();
+        while (sit.next()) |arr| try mlx.check(mlx.mlx_array_eval(arr.*));
+        var rit = p.src.map.valueIterator();
+        while (rit.next()) |arr| try mlx.check(mlx.mlx_array_eval(arr.*));
         const io = std.Io.Threaded.global_single_threaded.io();
         var d = try std.Io.Dir.openDirAbsolute(io, stq_dir, .{});
         defer d.close(io);
-        const text = try d.readFileAlloc(io, "config.json", a, .limited(1 << 20));
-        defer a.free(text);
+        const text = try d.readFileAlloc(io, "config.json", smp, .limited(1 << 20));
+        defer smp.free(text);
         p.config = try hy4_config.parseText(text);
-        p.quant = try hy4_stq.parseQuantText(a, text);
+        p.quant = try hy4_stq.parseQuantText(smp, text);
         p.stq_dir = stq_dir;
-        return p;
+        held = p;
+        test_rest.held = .{
+            .holds = 0,
+            .rest = restHeld,
+            .close = closeHeld,
+        };
+        held_sheet = contract.Sheet.now();
+        return &held.?;
+    }
+
+    fn open(s: mlx.mlx_stream) !Packs {
+        const sh = try ensureShared(s);
+        const a = testing.allocator;
+        var stq = try cloneWeights(a, &sh.stq);
+        errdefer stq.deinit();
+        const src = try cloneWeights(a, &sh.src);
+        return .{ .stq_dir = sh.stq_dir, .stq = stq, .src = src, .config = sh.config, .quant = sh.quant };
     }
 
     fn close(p: *Packs) void {
         p.stq.deinit();
         p.src.deinit();
     }
+
+    fn releaseShared() void {
+        if (held) |*p| {
+            const was = mlx.engine.enabled;
+            mlx.engine.enabled = true;
+            defer @import("../test_support.zig").restoreEngine(was);
+            p.stq.deinit();
+            p.src.deinit();
+            held = null;
+            test_rest.held = .{};
+        }
+    }
+
+    fn restHeld(w: *std.Io.Writer) bool {
+        if (held == null) return false;
+        const open_d = mlx.engine.openDispatches();
+        if (open_d != 0) {
+            w.print(" {d} dispatches open beside shared STQ packs;", .{open_d}) catch {};
+            return true;
+        }
+        const now = contract.Sheet.now();
+        if (now.mapped != held_sheet.mapped or now.regions != held_sheet.regions) {
+            w.print(" beside shared STQ packs: {d} B mapped ({d} held), {d} owned regions ({d});", .{ now.mapped, held_sheet.mapped, now.regions, held_sheet.regions }) catch {};
+            return true;
+        }
+        return false;
+    }
+
+    fn closeHeld(w: *std.Io.Writer) bool {
+        releaseShared();
+        const now = contract.Sheet.now();
+        if (now.in_use == 0 and now.regions == 0 and now.open == 0) return false;
+        w.print(" {d} B in use, {d} owned regions, {d} dispatches open after shared STQ packs unload;", .{ now.in_use, now.regions, now.open }) catch {};
+        return true;
+    }
 };
 
 fn loadInto(w: *model_weights.Weights, dir: []const u8, shard: []const u8, s: mlx.mlx_stream) !void {
-    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}.safetensors", .{ dir, shard }, 0);
-    defer testing.allocator.free(path);
-    try model_weights.loadSafetensorsFile(testing.allocator, w, path.ptr, s, true);
+    return loadIntoWith(testing.allocator, w, dir, shard, s);
+}
+
+fn loadIntoWith(alloc: std.mem.Allocator, w: *model_weights.Weights, dir: []const u8, shard: []const u8, s: mlx.mlx_stream) !void {
+    const path = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}.safetensors", .{ dir, shard }, 0);
+    defer alloc.free(path);
+    try model_weights.loadSafetensorsFile(alloc, w, path.ptr, s, true);
+}
+
+fn fastTestBank(alloc: std.mem.Allocator, rnd: std.Random, in: usize, out: usize, n: u32) !@import("sushi_exl3").trunk.TestBank {
+    const exl3 = @import("sushi_exl3");
+    const words = try alloc.alloc(u16, (in / 16) * (out / 16) * n);
+    rnd.bytes(std.mem.sliceAsBytes(words));
+    var local = std.Random.DefaultPrng.init(rnd.int(u64));
+    const suh = try alloc.alloc(u16, in);
+    for (suh) |*v| {
+        const b = local.next();
+        const sign: f32 = if ((b & 1) != 0) 1 else -1;
+        const f: f32 = @as(f32, @floatFromInt((b >> 1) & 0x7fffff)) * (1.0 / 8388608.0);
+        v.* = exl3.format.f32ToF16Bits(sign * (0.002 + f * 0.02));
+    }
+    const svh = try alloc.alloc(u16, out);
+    for (svh) |*v| {
+        const b = local.next();
+        const sign: f32 = if ((b & 1) != 0) 1 else -1;
+        const f: f32 = @as(f32, @floatFromInt((b >> 1) & 0x7fffff)) * (1.0 / 8388608.0);
+        v.* = exl3.format.f32ToF16Bits(sign * (0.5 + f));
+    }
+    return .{ .words = words, .suh = suh, .svh = svh, .in = in, .out = out, .n = n };
+}
+
+fn expectSameRaw(o: *Ops, want: Arr, got: Arr) !void {
+    const dt = mlx.mlx_array_dtype(want);
+    try testing.expectEqual(dt, mlx.mlx_array_dtype(got));
+    const wc = try o.contiguous(want);
+    const gc = try o.contiguous(got);
+    try mlx.check(mlx.mlx_array_eval(wc));
+    try mlx.check(mlx.mlx_array_eval(gc));
+    const n = mlx.mlx_array_size(wc);
+    try testing.expectEqual(n, mlx.mlx_array_size(gc));
+    switch (dt) {
+        .float32 => try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(mlx.mlx_array_data_float32(wc).?[0..n]), std.mem.sliceAsBytes(mlx.mlx_array_data_float32(gc).?[0..n])),
+        .bfloat16 => try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(mlx.mlx_array_data_bfloat16(wc).?[0..n]), std.mem.sliceAsBytes(mlx.mlx_array_data_bfloat16(gc).?[0..n])),
+        else => try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try hostRows(o, wc)), std.mem.sliceAsBytes(try hostRows(o, gc))),
+    }
 }
 
 /// Deterministic rows in [-1, 1).
@@ -174,7 +298,7 @@ test "hy4 stq: every trunk linear the tiny STQ pack stores as a trellis bank (at
 
 /// Host rows of `a` as f32.
 fn hostRows(o: *Ops, a: Arr) ![]const f32 {
-    const c = try o.contiguous(try o.cast(a, .float32));
+    const c = if (mlx.mlx_array_dtype(a) == .float32) try o.contiguous(a) else try o.contiguous(try o.cast(a, .float32));
     try mlx.check(mlx.mlx_array_eval(c));
     return mlx.mlx_array_data_float32(c).?[0..mlx.mlx_array_size(c)];
 }
@@ -294,7 +418,6 @@ fn sourceOrder(o: *Ops, pack_router: Arr, src_router: Arr, out: []u32) !void {
 }
 
 test "hy4 stq: each MoE layer's routed experts through the clamped trellis chain (PAIR1, its rate groups in the router's order) sum the same picks within the bar of their rates against the BF16 experts, at a decode width and a prefill width (HY4_STQ_TINY, HY4_BF16_TINY_STQ)" {
-
     try mlx.requireGpu();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
@@ -1229,7 +1352,6 @@ test "hy4 stq: a verify block under the mark of a DFly2 draft at and under the s
     defer p.close();
     const m = try hy4_model.Model.initWith(a, p.config, &p.stq, es, .{ .dir = p.stq_dir, .quant = p.quant });
     defer m.deinit();
-    try loadInto(&p.stq, p.stq_dir, "model-dfly", es);
     var d = try @import("hy4_dfly.zig").Drafter.init(a, m, &p.stq);
     defer d.deinit();
     var rng = std.Random.DefaultPrng.init(0x5e9);
@@ -1324,7 +1446,6 @@ test "hy4 verify: a 6-row verify block's first rows kept in place leave the stat
     defer p.close();
     const m = try hy4_model.Model.initWith(a, p.config, &p.stq, es, .{ .dir = p.stq_dir, .quant = p.quant });
     defer m.deinit();
-    try loadInto(&p.stq, p.stq_dir, "model-dfly", es);
     var d = try @import("hy4_dfly.zig").Drafter.init(a, m, &p.stq);
     defer d.deinit();
     var ids: [48]u32 = undefined;
@@ -1473,38 +1594,50 @@ const OSite = struct {
     norm_w: Arr,
     attn: fwd.Attn,
 
-    fn init(o: *Ops, alloc: std.mem.Allocator, rnd: std.Random, in: usize, d: usize, t: c_int) !OSite {
+    fn fillFast(a: std.mem.Allocator, r: std.Random, n: usize, lo: f32, span: f32) ![]f32 {
+        const v = try a.alloc(f32, n);
+        var local = std.Random.DefaultPrng.init(r.int(u64));
+        const scale = span * (1.0 / 8388608.0);
+        for (v) |*e| e.* = lo + @as(f32, @floatFromInt(local.next() & 0x7fffff)) * scale;
+        return v;
+    }
+
+    fn initWeights(o: *Ops, alloc: std.mem.Allocator, rnd: std.Random, in: usize, d: usize) !OSite {
         const exl3 = @import("sushi_exl3");
-        const tb = try exl3.trunk.TestBank.init(alloc, rnd, in, d, 96);
+        const tb = try fastTestBank(alloc, rnd, in, d, 96);
         const tr = try tb.triple(o.s);
         const bank: hy4_stq.Bank = .{ .w = try o.own(tr.w), .suh = try o.own(tr.s), .svh = try o.own(tr.b), .dec = exl3.format.Decode.tabled(.spec1, .w15) };
-        const tu: usize = @intCast(t);
-        const fill = struct {
-            fn f(a: std.mem.Allocator, r: std.Random, n: usize, lo: f32, span: f32) ![]f32 {
-                const v = try a.alloc(f32, n);
-                for (v) |*e| e.* = lo + r.float(f32) * span;
-                return v;
-            }
-        };
-        const gv = try fill.f(alloc, rnd, tu * in, -2, 4);
-        const hv = try fill.f(alloc, rnd, tu * 4 * d, -1, 2);
-        const pv = try fill.f(alloc, rnd, tu * 4, -1, 3);
-        const fv = try fill.f(alloc, rnd, 8 * 4 * d, -0.05, 0.1);
-        const pnv = try fill.f(alloc, rnd, d, 0.5, 1);
-        const nwv = try fill.f(alloc, rnd, d, 0.5, 1);
+        const fv = try fillFast(alloc, rnd, 8 * 4 * d, -0.05, 0.1);
+        const pnv = try fillFast(alloc, rnd, d, 0.5, 1);
+        const nwv = try fillFast(alloc, rnd, d, 0.5, 1);
         const sv = [_]f32{ 0.9, 1.1, 0.7 };
         const basev = [_]f32{ 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8 };
         var c: OSite = undefined;
         c.bank = bank;
-        c.gated = try o.own(mlx.mlx_array_new_data(gv.ptr, &[_]c_int{ t, @intCast(in) }, 2, .float32));
-        c.h = try o.own(mlx.mlx_array_new_data(hv.ptr, &[_]c_int{ t, 4, @intCast(d) }, 3, .float32));
-        c.post = try o.own(mlx.mlx_array_new_data(pv.ptr, &[_]c_int{ t, 4 }, 2, .float32));
         c.mix = .{ .fn_ = try o.own(mlx.mlx_array_new_data(fv.ptr, &[_]c_int{ 8, @intCast(4 * d) }, 2, .float32)), .scale = try o.own(mlx.mlx_array_new_data(&sv, &[_]c_int{3}, 1, .float32)), .base = try o.own(mlx.mlx_array_new_data(&basev, &[_]c_int{8}, 1, .float32)) };
         c.norm_w = try o.cast(try o.own(mlx.mlx_array_new_data(nwv.ptr, &[_]c_int{@intCast(d)}, 1, .float32)), .bfloat16);
         c.attn.o = .{ .w = undefined, .stq = bank };
         c.attn.post_norm = try o.cast(try o.own(mlx.mlx_array_new_data(pnv.ptr, &[_]c_int{@intCast(d)}, 1, .float32)), .bfloat16);
-        for ([_]Arr{ c.gated, c.h, c.post, c.norm_w, c.attn.post_norm }) |a| try mlx.check(mlx.mlx_array_eval(a));
+        for ([_]Arr{ c.norm_w, c.attn.post_norm }) |a| try mlx.check(mlx.mlx_array_eval(a));
         return c;
+    }
+
+    fn withRows(base: OSite, o: *Ops, alloc: std.mem.Allocator, rnd: std.Random, in: usize, d: usize, t: c_int) !OSite {
+        const tu: usize = @intCast(t);
+        const gv = try fillFast(alloc, rnd, tu * in, -2, 4);
+        const hv = try fillFast(alloc, rnd, tu * 4 * d, -1, 2);
+        const pv = try fillFast(alloc, rnd, tu * 4, -1, 3);
+        var c = base;
+        c.gated = try o.own(mlx.mlx_array_new_data(gv.ptr, &[_]c_int{ t, @intCast(in) }, 2, .float32));
+        c.h = try o.own(mlx.mlx_array_new_data(hv.ptr, &[_]c_int{ t, 4, @intCast(d) }, 3, .float32));
+        c.post = try o.own(mlx.mlx_array_new_data(pv.ptr, &[_]c_int{ t, 4 }, 2, .float32));
+        for ([_]Arr{ c.gated, c.h, c.post }) |a| try mlx.check(mlx.mlx_array_eval(a));
+        return c;
+    }
+
+    fn init(o: *Ops, alloc: std.mem.Allocator, rnd: std.Random, in: usize, d: usize, t: c_int) !OSite {
+        const w = try initWeights(o, alloc, rnd, in, d);
+        return w.withRows(o, alloc, rnd, in, d, t);
     }
 
     /// W_o's partials and the mix that finishes them: today's pair of launches.
@@ -1516,7 +1649,7 @@ const OSite = struct {
 
 fn expectSameExpanded(o: *Ops, want: fwd.Expanded, got: fwd.Expanded) !void {
     for ([_][2]Arr{ .{ want.m, got.m }, .{ want.mixed.post, got.mixed.post }, .{ want.mixed.x, got.mixed.x } }) |pair|
-        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try hostRows(o, pair[0])), std.mem.sliceAsBytes(try hostRows(o, pair[1])));
+        try expectSameRaw(o, pair[0], pair[1]);
 }
 
 fn evalExpanded(e: fwd.Expanded) !void {
@@ -1542,42 +1675,47 @@ test "hy4 stq: a decode block's iHC mix finishes and norms W_o's partials in its
     defer arena.deinit();
     var prng = std.Random.DefaultPrng.init(0x0f17);
     var served: usize = 0;
-    for (o_shapes, 0..) |sh, si| for ([_]c_int{ 1, 3 }) |t| {
-        var co: Ops = .{ .s = es };
-        defer co.deinit();
-        const c = try OSite.init(&co, arena.allocator(), prng.random(), sh.in, sh.d, t);
-        for ([_]bool{ false, true }) |simd| {
-            const prof: ?exl3.device.Scope = if (simd) exl3.device.withProfile(exl3.device.simdOnly()) else null;
-            defer if (prof) |p| p.end();
-            for ([_]usize{ 1024, 512 }) |tg| {
-                hck.hc_tg = tg;
-                var o: Ops = .{ .s = es };
-                defer o.deinit();
-                try testing.expect(fwd.oPartsReady(&o, c.h, c.mix, c.attn));
-                // W_o's launch and its finish_rms, as the trunk runs a launch that does not finish its own partials.
-                const c0 = mlx.engine.stats().dispatches;
-                const bank = c.attn.o.stq.?;
-                const one: exl3.trunk.Shared = .{ .p = .{ .trellis = bank.w, .suh = bank.suh, .svh = bank.svh }, .cols = .{ 0, @intCast(bank.outDim()), 0, 0, 0 }, .count = 1 };
-                const eps = try o.own(try mlx.newData(&[_]f32{1e-5}, &.{1}, .float32));
-                var ys: [1]Arr = undefined;
-                try testing.expect(try exl3.linear.linearSharedNormed(es, c.gated, one, bank.dec, &ys, .{ .rows = .{ .exact = true, .thru_bf16 = true }, .decoded_billed = true }, .{ .w = c.attn.post_norm, .eps = eps, .cols = @intCast(bank.outDim()) }));
-                const y = try o.own(ys[0]);
-                const want = try fwd.expandMixNorm(&o, c.h, c.post, y, c.mix, 4, 2.0, 1e-6, 1e-6, c.norm_w);
-                try evalExpanded(want);
-                const chain = mlx.engine.stats().dispatches - c0;
-                const g0 = mlx.engine.stats().dispatches;
-                const got = try c.parts(&o);
-                try evalExpanded(got);
-                const launches = mlx.engine.stats().dispatches - g0;
-                // A byte pin on the GPU class it was proven on: an M1 or M2's last bits differ.
-                if (exl3.kernels.gemmNaxOn()) try expectSameExpanded(&o, want, got);
-                // W_o's launch, then the mix's: its finish_rms launch is none.
-                try testing.expectEqual(chain - 1, launches);
-                if (si < 2) try testing.expectEqual(@as(u64, 2), launches);
-                served += 1;
+    for (o_shapes, 0..) |sh, si| {
+        var wo: Ops = .{ .s = es };
+        defer wo.deinit();
+        const base_c = try OSite.initWeights(&wo, arena.allocator(), prng.random(), sh.in, sh.d);
+        for ([_]c_int{ 1, 3 }) |t| {
+            var co: Ops = .{ .s = es };
+            defer co.deinit();
+            const c = try base_c.withRows(&co, arena.allocator(), prng.random(), sh.in, sh.d, t);
+            for ([_]bool{ false, true }) |simd| {
+                const prof: ?exl3.device.Scope = if (simd) exl3.device.withProfile(exl3.device.simdOnly()) else null;
+                defer if (prof) |p| p.end();
+                for ([_]usize{ 1024, 512 }) |tg| {
+                    hck.hc_tg = tg;
+                    var o: Ops = .{ .s = es };
+                    defer o.deinit();
+                    try testing.expect(fwd.oPartsReady(&o, c.h, c.mix, c.attn));
+                    // W_o's launch and its finish_rms, as the trunk runs a launch that does not finish its own partials.
+                    const c0 = mlx.engine.stats().dispatches;
+                    const bank = c.attn.o.stq.?;
+                    const one: exl3.trunk.Shared = .{ .p = .{ .trellis = bank.w, .suh = bank.suh, .svh = bank.svh }, .cols = .{ 0, @intCast(bank.outDim()), 0, 0, 0 }, .count = 1 };
+                    const eps = try o.own(try mlx.newData(&[_]f32{1e-5}, &.{1}, .float32));
+                    var ys: [1]Arr = undefined;
+                    try testing.expect(try exl3.linear.linearSharedNormed(es, c.gated, one, bank.dec, &ys, .{ .rows = .{ .exact = true, .thru_bf16 = true }, .decoded_billed = true }, .{ .w = c.attn.post_norm, .eps = eps, .cols = @intCast(bank.outDim()) }));
+                    const y = try o.own(ys[0]);
+                    const want = try fwd.expandMixNorm(&o, c.h, c.post, y, c.mix, 4, 2.0, 1e-6, 1e-6, c.norm_w);
+                    try evalExpanded(want);
+                    const chain = mlx.engine.stats().dispatches - c0;
+                    const g0 = mlx.engine.stats().dispatches;
+                    const got = try c.parts(&o);
+                    try evalExpanded(got);
+                    const launches = mlx.engine.stats().dispatches - g0;
+                    // A byte pin on the GPU class it was proven on: an M1 or M2's last bits differ.
+                    if (exl3.kernels.gemmNaxOn()) try expectSameExpanded(&o, want, got);
+                    // W_o's launch, then the mix's: its finish_rms launch is none.
+                    try testing.expectEqual(chain - 1, launches);
+                    if (si < 2) try testing.expectEqual(@as(u64, 2), launches);
+                    served += 1;
+                }
             }
         }
-    };
+    }
     try testing.expectEqual(@as(usize, 24), served);
 }
 
@@ -1597,34 +1735,39 @@ test "hy4 stq: on Sushi Cooler W_o's launch finishes its own partials (each outp
     defer arena.deinit();
     var prng = std.Random.DefaultPrng.init(0x0f18);
     var served: usize = 0;
-    for (o_shapes) |sh| for ([_]c_int{ 1, 3, 8 }) |t| {
-        var co: Ops = .{ .s = es };
-        defer co.deinit();
-        const c = try OSite.init(&co, arena.allocator(), prng.random(), sh.in, sh.d, t);
-        for ([_]bool{ false, true }) |simd| {
-            const prof: ?exl3.device.Scope = if (simd) exl3.device.withProfile(exl3.device.simdOnly()) else null;
-            defer if (prof) |p| p.end();
-            for ([_]usize{ 1024, 512 }) |tg| {
-                hck.hc_tg = tg;
-                var o: Ops = .{ .s = es };
-                defer o.deinit();
-                const c0 = mlx.engine.stats().dispatches;
-                const want = try c.parts(&o);
-                try evalExpanded(want);
-                const pair = mlx.engine.stats().dispatches - c0;
-                const g0 = mlx.engine.stats().dispatches;
-                const y = (try hy4_stq.applyFinished(&o, c.gated, c.bank)).?;
-                const got = try fwd.expandMixNormRows(&o, c.h, c.post, y, c.attn, 1e-5, c.mix, 2.0, 1e-6, 1e-6, c.norm_w);
-                try evalExpanded(got);
-                try testing.expectEqual(pair, mlx.engine.stats().dispatches - g0);
-                try testing.expectEqual(@as(u64, 2), pair);
-                try expectSameExpanded(&o, want, got);
-                // W_o's rows are its through launch's (`apply`): the finish it took in is the finish's bytes.
-                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try hostRows(&o, try hy4_stq.apply(&o, c.gated, c.bank))), std.mem.sliceAsBytes(try hostRows(&o, y)));
-                served += 1;
+    for (o_shapes) |sh| {
+        var wo: Ops = .{ .s = es };
+        defer wo.deinit();
+        const base_c = try OSite.initWeights(&wo, arena.allocator(), prng.random(), sh.in, sh.d);
+        for ([_]c_int{ 1, 3, 8 }) |t| {
+            var co: Ops = .{ .s = es };
+            defer co.deinit();
+            const c = try base_c.withRows(&co, arena.allocator(), prng.random(), sh.in, sh.d, t);
+            for ([_]bool{ false, true }) |simd| {
+                const prof: ?exl3.device.Scope = if (simd) exl3.device.withProfile(exl3.device.simdOnly()) else null;
+                defer if (prof) |p| p.end();
+                for ([_]usize{ 1024, 512 }) |tg| {
+                    hck.hc_tg = tg;
+                    var o: Ops = .{ .s = es };
+                    defer o.deinit();
+                    const c0 = mlx.engine.stats().dispatches;
+                    const want = try c.parts(&o);
+                    try evalExpanded(want);
+                    const pair = mlx.engine.stats().dispatches - c0;
+                    const g0 = mlx.engine.stats().dispatches;
+                    const y = (try hy4_stq.applyFinished(&o, c.gated, c.bank)).?;
+                    const got = try fwd.expandMixNormRows(&o, c.h, c.post, y, c.attn, 1e-5, c.mix, 2.0, 1e-6, 1e-6, c.norm_w);
+                    try evalExpanded(got);
+                    try testing.expectEqual(pair, mlx.engine.stats().dispatches - g0);
+                    try testing.expectEqual(@as(u64, 2), pair);
+                    try expectSameExpanded(&o, want, got);
+                    // W_o's rows are its through launch's (`apply`): the finish it took in is the finish's bytes.
+                    try expectSameRaw(&o, try hy4_stq.apply(&o, c.gated, c.bank), y);
+                    served += 1;
+                }
             }
         }
-    };
+    }
     try testing.expectEqual(@as(usize, 36), served);
     // MLX's stream has no counter page: there W_o's launch leaves its partials for the mix, as before.
     var o: Ops = .{ .s = es };
@@ -1658,8 +1801,11 @@ fn randomArr(o: *Ops, alloc: std.mem.Allocator, rnd: std.Random, shape: []const 
     var n: usize = 1;
     for (shape) |d| n *= @intCast(d);
     const v = try alloc.alloc(f32, n);
-    for (v) |*e| e.* = lo + rnd.float(f32) * span;
-    const a = try o.cast(try o.own(mlx.mlx_array_new_data(v.ptr, shape.ptr, @intCast(shape.len), .float32)), dt);
+    var local = std.Random.DefaultPrng.init(rnd.int(u64));
+    const scale = span * (1.0 / 8388608.0);
+    for (v) |*e| e.* = lo + @as(f32, @floatFromInt(local.next() & 0x7fffff)) * scale;
+    const raw = try o.own(mlx.mlx_array_new_data(v.ptr, shape.ptr, @intCast(shape.len), .float32));
+    const a = if (dt == .float32) raw else try o.cast(raw, dt);
     try mlx.check(mlx.mlx_array_eval(a));
     return a;
 }
@@ -1696,7 +1842,7 @@ test "hy4 stq: on Sushi Cooler every trunk site a decode row reaches finishes it
     for (try releaseTrunkSites()) |site| {
         var bo: Ops = .{ .s = es };
         defer bo.deinit();
-        const tb = try exl3.trunk.TestBank.init(alloc, rnd, site.in, site.out, 96);
+        const tb = try fastTestBank(alloc, rnd, site.in, site.out, 96);
         const tr = try tb.triple(es);
         const bank: hy4_stq.Bank = .{ .w = try bo.own(tr.w), .suh = try bo.own(tr.s), .svh = try bo.own(tr.b), .dec = dec };
         const norm_w = try randomArr(&bo, alloc, rnd, &.{@intCast(site.out)}, 0.5, 1, .bfloat16);
@@ -1724,7 +1870,7 @@ test "hy4 stq: on Sushi Cooler every trunk site a decode row reaches finishes it
                 try mlx.check(mlx.mlx_array_eval(direct));
                 try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - c0);
                 try testing.expectEqual(mlx.mlx_array_dtype(got.y), mlx.mlx_array_dtype(direct));
-                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try hostRows(&o, got.y)), std.mem.sliceAsBytes(try hostRows(&o, direct)));
+                try expectSameRaw(&o, got.y, direct);
                 served += 1;
             }
         }
@@ -1733,7 +1879,7 @@ test "hy4 stq: on Sushi Cooler every trunk site a decode row reaches finishes it
     // MLX's stream has no counter page: there every site keeps its launch and finish.
     var o: Ops = .{ .s = es };
     defer o.deinit();
-    const tb = try exl3.trunk.TestBank.init(alloc, rnd, 1024, 1024, 96);
+    const tb = try fastTestBank(alloc, rnd, 1024, 1024, 96);
     const tr = try tb.triple(es);
     const p: exl3.Proj = .{ .trellis = try o.own(tr.w), .suh = try o.own(tr.s), .svh = try o.own(tr.b) };
     const x = try randomArr(&o, alloc, rnd, &.{ 1, 1024 }, -2, 4, .float32);
@@ -1762,7 +1908,7 @@ test "hy4 stq: on Sushi Cooler a SwiGLU's gate and up of up to three rows are on
         defer bo.deinit();
         var banks: [2]hy4_stq.Bank = undefined;
         for (&banks) |*b| {
-            const tb = try exl3.trunk.TestBank.init(alloc, rnd, c.dim, inter, 96);
+            const tb = try fastTestBank(alloc, rnd, c.dim, inter, 96);
             const tr = try tb.triple(es);
             b.* = .{ .w = try bo.own(tr.w), .suh = try bo.own(tr.s), .svh = try bo.own(tr.b), .dec = dec };
         }
@@ -1787,7 +1933,7 @@ test "hy4 stq: on Sushi Cooler a SwiGLU's gate and up of up to three rows are on
                 _ = try o.own(direct);
                 try mlx.check(mlx.mlx_array_eval(direct));
                 try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - c0);
-                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try hostRows(&o, got)), std.mem.sliceAsBytes(try hostRows(&o, direct)));
+                try expectSameRaw(&o, got, direct);
                 served += 1;
             }
         }
@@ -1813,7 +1959,7 @@ test "hy4 stq: on Sushi Cooler an STQ MoE's latent leaves W_lat_down as stored b
     var served: usize = 0;
     var bo: Ops = .{ .s = es };
     defer bo.deinit();
-    const tb = try exl3.trunk.TestBank.init(alloc, rnd, c.dim, c.moe_inter, 96);
+    const tb = try fastTestBank(alloc, rnd, c.dim, c.moe_inter, 96);
     const tr = try tb.triple(es);
     const lin: fwd.Lin = .{ .w = undefined, .stq = .{ .w = try bo.own(tr.w), .suh = try bo.own(tr.s), .svh = try bo.own(tr.b), .dec = exl3.format.Decode.tabled(.spec1, .w15) } };
     for ([_]c_int{ 1, 3, 8 }) |t| {
@@ -1983,6 +2129,7 @@ test "hy4 hc: a decode step and a 3-row verify block make as many dispatches wit
     const hy4_contract = @import("hy4_contract.zig");
     const hy4_hc = @import("hy4_hc.zig");
     const a = testing.allocator;
+    Packs.releaseShared();
     const held = try hy4_held.acquire(.stq_openLight);
     const m = held.ld.xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
     const turn = hy4_contract.openTurn(held.ld.h, &held.ld.config);
@@ -2019,6 +2166,7 @@ test "hy4 hc: a decode step and a 3-row verify block make as many dispatches wit
 test "hy4 hc: a decode step and 3- and 4-row verify blocks make as many dispatches with W_o finishing its own partials (up to o_rows_max rows) as with the iHC mix finishing them, and give its logits (HY4_STQ_TINY)" {
     const hy4_contract = @import("hy4_contract.zig");
     const a = testing.allocator;
+    Packs.releaseShared();
     const held = try hy4_held.acquire(.stq_openLight);
     const m = held.ld.xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
     const turn = hy4_contract.openTurn(held.ld.h, &held.ld.config);
@@ -2057,6 +2205,7 @@ test "hy4 hc: a decode step and 3- and 4-row verify blocks make as many dispatch
 test "hy4 verify: 2..8-row blocks match one-row steps (HY4_BF16_TINY)" {
     const hy4_contract = @import("hy4_contract.zig");
     const a = testing.allocator;
+    Packs.releaseShared();
     const held = try hy4_held.acquire(.bf16_openLight);
     const m = held.ld.xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
     const turn = hy4_contract.openTurn(held.ld.h, &held.ld.config);
@@ -2788,58 +2937,41 @@ test "hy4 rows: N requests at different positions, each row's logits and end sta
     for (&ids) |*d| d.* = rng.random().uintLessThan(u32, @intCast(p.config.vocab - 1)) + 1;
     const positions = [_]usize{ 3, 7, 11, 16, 21, 27, 34, 42, 55, 63, 71, 80, 92, 101, 113, 127 };
     const widest: usize = @min(@as(usize, @intCast(fwd.joinedRowsMax())), @import("hy4_config.zig").max_concurrent_slots);
+    // Solo reference logits at each position depend only on `positions[i]`, not on the joined batch width `n`.
+    var s1: [16][]u8 = undefined;
+    var s2: [16][]u8 = undefined;
+    var c1: usize = 0;
+    var c2: usize = 0;
+    defer {
+        for (s1[0..c1]) |s| a.free(s);
+        for (s2[0..c2]) |s| a.free(s);
+    }
+    for (0..widest) |i| {
+        var solo_req = try hy4_model.Request.init(a, 0);
+        defer solo_req.deinit();
+        const lent = m.lend(&solo_req);
+        defer lent.end();
+        _ = mlx.mlx_array_free(try m.forwardReadout(ids[0..positions[i]], .none));
+        const lg1 = try m.forwardReadout(&.{ids[positions[i]]}, .last);
+        s1[i] = try copyF32Bytes(a, lg1);
+        c1 += 1;
+        _ = mlx.mlx_array_free(lg1);
+        const lg2 = try m.forwardReadout(&.{ids[positions[i] + 1]}, .last);
+        s2[i] = try copyF32Bytes(a, lg2);
+        c2 += 1;
+        _ = mlx.mlx_array_free(lg2);
+    }
     for (2..widest + 1) |n| {
-        const solo = try a.alloc(hy4_model.Request, n);
-        defer a.free(solo);
         const joined = try a.alloc(hy4_model.Request, n);
         defer a.free(joined);
         var made: usize = 0;
-        defer {
-            for (solo[0..made]) |*r| r.deinit();
-            for (joined[0..made]) |*r| r.deinit();
-        }
+        defer for (joined[0..made]) |*r| r.deinit();
         for (0..n) |i| {
-            solo[i] = try hy4_model.Request.init(a, 0);
             joined[i] = try hy4_model.Request.init(a, 0);
             made += 1;
-        }
-        for (0..n) |i| {
-            {
-                const lent = m.lend(&solo[i]);
-                defer lent.end();
-                _ = mlx.mlx_array_free(try m.forwardReadout(ids[0..positions[i]], .none));
-            }
-            {
-                const lent = m.lend(&joined[i]);
-                defer lent.end();
-                _ = mlx.mlx_array_free(try m.forwardReadout(ids[0..positions[i]], .none));
-            }
-        }
-        var s1: [16][]u8 = undefined;
-        var s2: [16][]u8 = undefined;
-        var c1: usize = 0;
-        var c2: usize = 0;
-        defer {
-            for (s1[0..c1]) |s| a.free(s);
-            for (s2[0..c2]) |s| a.free(s);
-        }
-        for (0..n) |i| {
-            {
-                const lent = m.lend(&solo[i]);
-                defer lent.end();
-                const lg = try m.forwardReadout(&.{ids[positions[i]]}, .last);
-                s1[i] = try copyF32Bytes(a, lg);
-                c1 += 1;
-                _ = mlx.mlx_array_free(lg);
-            }
-            {
-                const lent = m.lend(&solo[i]);
-                defer lent.end();
-                const lg = try m.forwardReadout(&.{ids[positions[i] + 1]}, .last);
-                s2[i] = try copyF32Bytes(a, lg);
-                c2 += 1;
-                _ = mlx.mlx_array_free(lg);
-            }
+            const lent = m.lend(&joined[i]);
+            defer lent.end();
+            _ = mlx.mlx_array_free(try m.forwardReadout(ids[0..positions[i]], .none));
         }
         const hy4_joined = @import("hy4_joined.zig");
         var row_segs: [16]hy4_joined.Seg = undefined;
@@ -3413,7 +3545,7 @@ test "hy4 stq: wide trunk banks (sliding gate, W_o, dense FFN) take the decoded 
         const alloc = arena.allocator();
         var o: Ops = .{ .s = es };
         defer o.deinit();
-        const tb = try exl3.trunk.TestBank.init(alloc, rnd, cs.in, cs.out, 64);
+        const tb = try fastTestBank(alloc, rnd, cs.in, cs.out, 64);
         const tr = try tb.triple(es);
         const bank: hy4_stq.Bank = .{ .w = try o.own(tr.w), .suh = try o.own(tr.s), .svh = try o.own(tr.b), .dec = dec };
         const x = try randomArr(&o, alloc, rnd, &.{ rows_n, @intCast(cs.in) }, -1, 2, .bfloat16);
@@ -3428,7 +3560,7 @@ test "hy4 stq: wide trunk banks (sliding gate, W_o, dense FFN) take the decoded 
         try mlx.check(mlx.mlx_array_eval(got));
         try testing.expectEqual(before + 1, exl3.trunk_gemm.decoded_calls);
         try testing.expectEqual(mlx.mlx_array_dtype(want), mlx.mlx_array_dtype(got));
-        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try hostRows(&o, want)), std.mem.sliceAsBytes(try hostRows(&o, got)));
+        try expectSameRaw(&o, want, got);
     }
 }
 
@@ -3470,9 +3602,9 @@ test "hy4 stq: wide SwiGLU fuses gate/up finish, swiglu and down prepare into on
         const alloc = arena.allocator();
         var o: Ops = .{ .s = es };
         defer o.deinit();
-        const bg = try exl3.trunk.TestBank.init(alloc, rnd, cs.dim, cs.inter, 64);
-        const bu = try exl3.trunk.TestBank.init(alloc, rnd, cs.dim, cs.inter, 64);
-        const bd = try exl3.trunk.TestBank.init(alloc, rnd, cs.inter, cs.dim, 64);
+        const bg = try fastTestBank(alloc, rnd, cs.dim, cs.inter, 64);
+        const bu = try fastTestBank(alloc, rnd, cs.dim, cs.inter, 64);
+        const bd = try fastTestBank(alloc, rnd, cs.inter, cs.dim, 64);
         const tg = try bg.triple(es);
         const tu = try bu.triple(es);
         const td = try bd.triple(es);
@@ -3496,7 +3628,7 @@ test "hy4 stq: wide SwiGLU fuses gate/up finish, swiglu and down prepare into on
         try mlx.check(mlx.mlx_array_eval(got));
         const fused_d = mlx.engine.stats().dispatches - d1;
 
-        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try hostRows(&o, want)), std.mem.sliceAsBytes(try hostRows(&o, got)));
+        try expectSameRaw(&o, want, got);
         const decoded = !hy4_stq.bankInt8Serves(sw.down.stq.?) and cs.rows >= exl3.trunk_gemm.DECODED_MIN_ROWS and exl3.trunk_gemm.decodedCanServe();
         const want_d: u64 = if (decoded) 11 else 8;
         try testing.expect(unfused_d > fused_d);
@@ -3531,10 +3663,10 @@ test "hy4 stq: wide moeFinishBack fuses shared down and lat_up finish into backM
         const alloc = arena.allocator();
         var o: Ops = .{ .s = es };
         defer o.deinit();
-        const bg = try exl3.trunk.TestBank.init(alloc, rnd, cs.dim, cs.inter, 64);
-        const bu = try exl3.trunk.TestBank.init(alloc, rnd, cs.dim, cs.inter, 64);
-        const bd = try exl3.trunk.TestBank.init(alloc, rnd, cs.inter, cs.dim, 64);
-        const bl = try exl3.trunk.TestBank.init(alloc, rnd, cs.inter, cs.dim, 64);
+        const bg = try fastTestBank(alloc, rnd, cs.dim, cs.inter, 64);
+        const bu = try fastTestBank(alloc, rnd, cs.dim, cs.inter, 64);
+        const bd = try fastTestBank(alloc, rnd, cs.inter, cs.dim, 64);
+        const bl = try fastTestBank(alloc, rnd, cs.inter, cs.dim, 64);
         const tg = try bg.triple(es);
         const tu = try bu.triple(es);
         const td = try bd.triple(es);
@@ -3690,7 +3822,6 @@ test "hy4 stq: the drafter's dense decodes free the identity they share, so a DF
     const m = try hy4_model.Model.initWith(a, p.config, &p.stq, es, .{ .dir = p.stq_dir, .quant = p.quant });
     defer m.deinit();
     try testing.expect(m.decode_eye == null);
-    try loadInto(&p.stq, p.stq_dir, "model-dfly", es);
     var d = try @import("hy4_dfly.zig").Drafter.init(a, m, &p.stq);
     defer d.deinit();
     try testing.expectEqual(@as(usize, 0), m.decode_eye_dim);
@@ -3832,6 +3963,7 @@ test "hy4 stq: 17..32-row dense projections route through projectRowsI8 within t
 }
 
 test "hy4 rows: linearF32 chunks 17..32 rows across 2x16 hy4_row dispatches bit-exact against one-row solo" {
+    defer Packs.releaseShared();
     try mlx.requireGpu();
     const max_w = fwd.joinedRowsMax();
     if (max_w <= @import("hy4_row.zig").max_rows) return error.SkipZigTest;
