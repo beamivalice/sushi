@@ -10,7 +10,7 @@
 //!   L1: `ws.zig`, `http.zig`
 //!   L2: `http_conn.zig`, `request_parse.zig`, `reply.zig`
 //!   L3: `request_fields.zig`, `tool_progress.zig`, `request_arm.zig`
-//!   L4: `responses.zig`, `reply_stream.zig`
+//!   L4: `responses.zig`, `reply_stream.zig`, `gemini.zig`
 //!   L5: `request_policy.zig`, `request_media.zig`, `request_admission.zig`, `web_tools.zig`
 //!   L6: `generation_stream.zig`
 //!   L7: `stream_pump.zig`, `request_ingress.zig`, `models_api.zig`, `downloads.zig`
@@ -48,6 +48,7 @@ const layers = [_]Layer{
     .{ .path = "src/request_arm.zig", .rank = 3 },
     .{ .path = "src/responses.zig", .rank = 4 },
     .{ .path = "src/reply_stream.zig", .rank = 4 },
+    .{ .path = "src/gemini.zig", .rank = 4 },
     .{ .path = "src/request_policy.zig", .rank = 5 },
     .{ .path = "src/request_media.zig", .rank = 5 },
     .{ .path = "src/request_admission.zig", .rank = 5 },
@@ -74,6 +75,7 @@ const host_leaves = [_][]const u8{
     "src/http.zig",
     "src/request_arm.zig",
     "src/web_tools.zig",
+    "src/gemini.zig",
 };
 
 const host_parse_leaves = [_][]const u8{

@@ -985,6 +985,10 @@ pub fn handleConnection(
         },
         // Model-backed routes proceed to model resolution below.
         .props, .chat_completions, .completions, .messages, .messages_count_tokens, .tokenize, .detokenize => {},
+        .gemini_models => {
+            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Unknown endpoint", 404);
+            return;
+        },
     };
 
     // ── Resolve target model via scheduler (`ensureLoaded`).

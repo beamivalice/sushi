@@ -1228,7 +1228,8 @@ fn basicAuthMatches(enc: []const u8, key: []const u8) bool {
 
 /// True if the request is authorized for the configured `g_api_key` (or no key
 /// is set). Accepts, in order: `Authorization: Bearer <key>`, HTTP Basic (key as
-/// the password), `x-api-key: <key>` (Anthropic), and `?api_key=` / `?key=`.
+/// the password), `x-api-key: <key>` (Anthropic), `x-goog-api-key: <key>` (Gemini),
+/// and `?api_key=` / `?key=`.
 pub fn apiKeyAuthorized(raw_headers: []const u8, raw_path: []const u8) bool {
     const key = server_state.g_api_key orelse return true;
     if (http_head.value(raw_headers, "authorization")) |auth| {
@@ -1240,6 +1241,9 @@ pub fn apiKeyAuthorized(raw_headers: []const u8, raw_path: []const u8) bool {
     }
     if (http_head.value(raw_headers, "x-api-key")) |xk| {
         if (constTimeEql(xk, key)) return true;
+    }
+    if (http_head.value(raw_headers, "x-goog-api-key")) |gk| {
+        if (constTimeEql(gk, key)) return true;
     }
     if (queryParamValue(raw_path, "api_key")) |q| {
         if (constTimeEql(q, key)) return true;
@@ -1265,6 +1269,9 @@ test "apiKeyAuthorized accepts Bearer, x-api-key, Basic, and query param" {
     try std.testing.expect(apiKeyAuthorized("Authorization: Bearer s3cret\r\n", "/v1/chat/completions"));
     // x-api-key (Anthropic)
     try std.testing.expect(apiKeyAuthorized("x-api-key: s3cret\r\n", "/v1/messages"));
+    // x-goog-api-key (Gemini)
+    try std.testing.expect(apiKeyAuthorized("x-goog-api-key: s3cret\r\n", "/v1beta/models/m:generateContent"));
+    try std.testing.expect(apiKeyAuthorized("X-Goog-Api-Key: s3cret\r\n", "/v1beta/models/m:streamGenerateContent?alt=sse"));
     // Basic — base64("user:s3cret") = "dXNlcjpzM2NyZXQ="
     try std.testing.expect(apiKeyAuthorized("Authorization: Basic dXNlcjpzM2NyZXQ=\r\n", "/"));
     // Query param (browser fallback)
@@ -1274,6 +1281,7 @@ test "apiKeyAuthorized accepts Bearer, x-api-key, Basic, and query param" {
     // Wrong / missing key is rejected
     try std.testing.expect(!apiKeyAuthorized("Authorization: Bearer wrong\r\n", "/"));
     try std.testing.expect(!apiKeyAuthorized("x-api-key: nope\r\n", "/"));
+    try std.testing.expect(!apiKeyAuthorized("x-goog-api-key: nope\r\n", "/v1beta/models/m:generateContent"));
     // RFC 7235: the auth scheme is case-insensitive.
     try std.testing.expect(apiKeyAuthorized("authorization: bearer s3cret\r\n", "/v1/models"));
     try std.testing.expect(apiKeyAuthorized("Authorization: BASIC dXNlcjpzM2NyZXQ=\r\n", "/"));
