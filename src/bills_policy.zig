@@ -112,7 +112,7 @@ pub fn serverRamAsk() RamAsk {
 /// THIS model's resolved SSD prefix-cache ask: once stamped onto `config.prefix_cache` at load it
 /// stays isolated from later server-wide edits; an unstamped test config resolves live.
 pub fn diskAskFor(config: *const model_mod.ModelConfig) DiskAsk {
-    return if (config.prefix_cache.stamped) config.prefix_cache.plan.disk else settings_resolve.diskCacheAsk(config);
+    return if (config.prefix_cache.stamped) config.prefix_cache.diskAsk() else settings_resolve.diskCacheAsk(config);
 }
 
 /// THIS model's resolved RAM prefix-cache ask: once stamped onto `config.prefix_cache` at load it

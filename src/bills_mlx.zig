@@ -436,7 +436,7 @@ pub var context_bills_priced = std.atomic.Value(u64).init(0);
 fn contextFits(config: *const model_mod.ModelConfig, ctx: u32, kv_bits: u64, budget: u64, fixed_chunk: ?u64, warm: bills_policy.WarmPrefix) bool {
     // Before the auto context is pinned the bill's reservation reads `getEffectiveContextLength`,
     // which is this very search: bill each probe as the context it is asking about.
-    var probe = config.*;
+    var probe = config.snapshot();
     if (bills_policy.manualContext(config) == 0 and config.pinned_context == 0) probe.pinned_context = ctx;
     const chunk = fixed_chunk orelse bills_ledger.sushiContextWidth(&probe, ctx);
     return contextNeed(&probe, ctx, kv_bits, chunk, warm) <= budget;

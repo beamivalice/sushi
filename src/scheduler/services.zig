@@ -219,7 +219,7 @@ pub const StorageHooks = struct {
 
     pub fn currentDiskAskFor(self: StorageHooks, config: *const model_mod.ModelConfig) DiskAsk {
         if (self.disk_ask) |f| return f(config);
-        return config.prefix_cache.plan.disk;
+        return config.prefix_cache.diskAsk();
     }
 
     pub fn ssmCheckpointStride(self: StorageHooks, raw_stride: u32, ram_enabled: bool, disk_bytes: u64) u32 {

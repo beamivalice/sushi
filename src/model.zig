@@ -609,6 +609,22 @@ pub const ModelConfig = struct {
     tp_size: ?u32 = null,
     tp_coord: ?[]const u8 = null,
     ibv_devices: ?[]const u8 = null,
+
+    /// Copies `ModelConfig` without racing non-atomic loads over fields mutated live via atomics
+    /// (`prefix_cache`, `expert_borrow_bytes`, `expert_lent_bytes`).
+    pub fn snapshot(self: *const ModelConfig) ModelConfig {
+        var out: ModelConfig = .{};
+        inline for (@typeInfo(ModelConfig).@"struct".field_names) |name| {
+            if (comptime std.mem.eql(u8, name, "prefix_cache")) {
+                out.prefix_cache = self.prefix_cache.snapshot();
+            } else if (comptime std.mem.eql(u8, name, "expert_borrow_bytes") or std.mem.eql(u8, name, "expert_lent_bytes")) {
+                @field(out, name) = @atomicLoad(u64, &@field(self, name), .monotonic);
+            } else {
+                @field(out, name) = @field(self, name);
+            }
+        }
+        return out;
+    }
     /// How many keys ONE query reads during prefill at this prompt length: every
     /// served arch attends the whole prompt (dense causal).
     pub fn prefillAttnKeys(self: *const ModelConfig, seq: u64) u64 {

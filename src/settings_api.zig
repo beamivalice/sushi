@@ -114,7 +114,7 @@ fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
         .prefill_chunk_min = config.overrides.prefill_chunk_min,
         .max_concurrent = config.overrides.max_concurrent,
         .max_kv_tokens = config.overrides.max_kv_tokens,
-        .prefix_cache_disk_gb = config.overrides.prefix_cache_disk_gb,
+        .prefix_cache_disk_gb = config.prefix_cache.modelDiskGbOr(config.overrides.prefix_cache_disk_gb),
         .prefix_cache_mem_tenths = config.overrides.prefix_cache_mem_tenths,
     };
     arch_flags.putCoolerSetting(config, &o, config.overrides.cooler);
@@ -124,7 +124,7 @@ fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
 /// What a loaded model's keys resolve to when the file and the launch flags say nothing, read from the loader's own
 /// resolvers on a config with its overrides cleared. `ctx_size` and `ssd_budget_gb` stay null: they are measured at load.
 pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Override {
-    var bare = config.*;
+    var bare = config.snapshot();
     model_load.applyModelSettings(&bare, .{});
     bare.ssd_prefetch = null;
     bare.cooler.flag = null;
@@ -142,10 +142,11 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
     o.prefill_chunk_min = settings_resolve.defaultChunkMin(widest);
     o.max_concurrent = bare.max_concurrent;
     o.max_kv_tokens = bare.max_kv_tokens;
-    o.prefix_cache_disk_gb = switch (bare.prefix_cache.plan.disk.mode) {
+    const bare_disk = bare.prefix_cache.diskAsk();
+    o.prefix_cache_disk_gb = switch (bare_disk.mode) {
         .off => 0,
         .auto, .cap => blk: {
-            const b = bare.prefix_cache.plan.disk.bytes;
+            const b = bare_disk.bytes;
             break :blk if (b >= (1 << 30)) @intCast(b >> 30) else null;
         },
     };
@@ -1114,7 +1115,7 @@ fn cacheBudgetMessage(running_tiers_resized: usize) []const u8 {
 /// Whether a loaded model inherits `server.prefix_cache_disk_gb` for live resizes (no explicit per-model override).
 fn inheritsServerDiskCap(config: ?*const model_mod.ModelConfig) bool {
     const c = config orelse return true;
-    return c.overrides.prefix_cache_disk_gb == null;
+    return c.prefix_cache.modelDiskGbOr(c.overrides.prefix_cache_disk_gb) == null;
 }
 
 /// The new SSD tier size reaches the running tiers that inherit from the server at once and every later load;
@@ -1157,27 +1158,37 @@ fn applyServerRamCache(locks: *const model_settings.LaunchLocks, value: ?std.jso
 }
 
 /// Resizes one ready model's running SSD tier immediately when its per-model `prefix_cache_disk_gb`
-/// moves to an active positive cap (or clears back to an active inherited server/default cap).
-/// Transitions `0 <-> >0` apply at that model's next load.
+/// moves to an explicit positive cap (or clears back to an explicit positive `server.prefix_cache_disk_gb`).
+/// Transitions `0 <-> >0` and clearing back to default `.auto` sizing apply at that model's next load.
+/// For a ready model whose SSD tier was declined at load (`namespace == 0` and `diskDeclined()`),
+/// updates its live atomic override so the following `rearmDisk()` re-resolves against the new value.
 fn applyModelCacheBudget(sch: *@import("scheduler.zig").Scheduler, entry: *model_registry_mod.LoadedModel, value: ?std.json.Value) bool {
     if (model_settings.launch_locks.prefix_cache_disk_gb.set) return false;
     const model_gb: ?u32 = if (value) |v| std.math.cast(u32, v.integer) else null;
-    const probe: model_mod.ModelConfig = .{ .overrides = .{ .prefix_cache_disk_gb = model_gb } };
-    const ask = settings_resolve.diskCacheAsk(&probe);
-    if (!ask.enabled()) return false;
+    var orig_cfg: ?*model_mod.ModelConfig = null;
     const can_resize = blk: {
         sch.registry.mutex.lockUncancelable(sch.io);
         defer sch.registry.mutex.unlock(sch.io);
-        break :blk entry.state == .ready and entry.disk_stats.snapshot().namespace != 0;
+        if (entry.state != .ready) break :blk false;
+        const c = entry.config orelse break :blk false;
+        if (entry.disk_stats.snapshot().namespace == 0) {
+            if (c.prefix_cache.diskDeclined()) c.prefix_cache.setModelDiskGb(model_gb);
+            break :blk false;
+        }
+        orig_cfg = c;
+        break :blk true;
     };
     if (!can_resize) return false;
+    const probe: model_mod.ModelConfig = .{ .overrides = .{ .prefix_cache_disk_gb = model_gb } };
+    const ask = settings_resolve.diskCacheAsk(&probe);
+    if (!ask.enabled() or !ask.explicit()) return false;
     const r = sch.prefixAdmin(.{ .entry = entry, .action = .set_cap, .cap_bytes = ask.bytes, .disk_ask = ask }) catch return false;
     if (r.outcome != .cleared) return false;
     sch.registry.mutex.lockUncancelable(sch.io);
     defer sch.registry.mutex.unlock(sch.io);
-    if (entry.state == .ready) if (entry.config) |c| {
-        c.overrides.prefix_cache_disk_gb = model_gb;
-    };
+    if (entry.state == .ready and entry.config == orig_cfg) {
+        orig_cfg.?.prefix_cache.setModelDiskGb(model_gb);
+    }
     return true;
 }
 
@@ -2940,4 +2951,73 @@ test "settings api: server and per-model prefix_cache_disk_gb and prefix_cache_m
     try testing.expectApproxEqAbs(@as(f64, 2.5), m0.get("defaults").?.object.get("prefix_cache_mem_gb").?.float, 1e-6);
     try testing.expectEqual(@as(i64, 8), m0.get("settings").?.object.get("prefix_cache_disk_gb").?.object.get("file").?.integer);
     try testing.expectEqual(@as(i64, 0), m0.get("settings").?.object.get("prefix_cache_mem_gb").?.object.get("file").?.integer);
+}
+
+test "settings api: resolvedDefaults, loadedWith, and inheritsServerDiskCap stay race-free over live PrefixCacheState atomics" {
+    const globals = SavedGlobals.take();
+    defer globals.restore();
+    server_state.prefix_cache_disk_flag = null;
+    server_state.prefix_cache_mem_flag = null;
+    server_state.setServerDiskCacheGb(16);
+    server_state.setServerRamCacheTenths(20);
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "qwen4_exp",
+        .overrides = .{ .prefix_cache_disk_gb = 10, .prefix_cache_mem_tenths = 35 },
+    };
+    settings_resolve.resolvePrefixCache(&cfg);
+
+    // Live atomic override updates loadedWith and inheritsServerDiskCap without mutating cfg.overrides.
+    try testing.expectEqual(@as(?u32, 10), loadedWith(&cfg).prefix_cache_disk_gb);
+    try testing.expect(!inheritsServerDiskCap(&cfg));
+    cfg.prefix_cache.setModelDiskGb(null);
+    try testing.expectEqual(@as(?u32, 10), cfg.overrides.prefix_cache_disk_gb);
+    try testing.expectEqual(@as(?u32, null), loadedWith(&cfg).prefix_cache_disk_gb);
+    try testing.expect(inheritsServerDiskCap(&cfg));
+    cfg.prefix_cache.setModelDiskGb(4);
+    try testing.expectEqual(@as(?u32, 4), loadedWith(&cfg).prefix_cache_disk_gb);
+    try testing.expect(!inheritsServerDiskCap(&cfg));
+    // resolvedDefaults clears per-model overrides on its atomic snapshot and sees server defaults (16 GiB / 2.0 GiB).
+    const def_once = resolvedDefaults(&cfg);
+    try testing.expectEqual(@as(?u32, 16), def_once.prefix_cache_disk_gb);
+    try testing.expectEqual(@as(?u32, 20), def_once.prefix_cache_mem_tenths);
+
+    // Concurrent live mutations on PrefixCacheState while another thread calls resolvedDefaults + loadedWith.
+    cfg.prefix_cache.setModelDiskGb(null);
+    var stop = std.atomic.Value(bool).init(false);
+    var mismatches = std.atomic.Value(u32).init(0);
+    var started = std.atomic.Value(bool).init(false);
+    const Mutator = struct {
+        fn run(c: *model_mod.ModelConfig, ready: *std.atomic.Value(bool), done: *const std.atomic.Value(bool)) void {
+            ready.store(true, .release);
+            var i: usize = 0;
+            while (!done.load(.acquire)) : (i +%= 1) {
+                const gb: ?u32 = switch (i % 3) {
+                    0 => null,
+                    1 => 0,
+                    else => 7,
+                };
+                c.prefix_cache.setModelDiskGb(gb);
+                c.prefix_cache.setDiskAsk(switch (i % 3) {
+                    0 => .{ .mode = .auto, .bytes = prefix_policy.DEFAULT_DISK_CAP, .source = .default },
+                    1 => .{ .mode = .off, .bytes = 0, .source = .model_key },
+                    else => .{ .mode = .cap, .bytes = 7 << 30, .source = .model_key },
+                });
+                c.prefix_cache.setDiskDeclined((i & 1) == 0);
+                c.prefix_cache.setResolvedRamBytes(@as(u64, @intCast((i % 4) + 1)) << 30);
+                c.prefix_cache.setRamActive((i & 1) == 1);
+            }
+        }
+    };
+    const w = try std.Thread.spawn(.{}, Mutator.run, .{ &cfg, &started, &stop });
+    while (!started.load(.acquire)) std.atomic.spinLoopHint();
+    for (0..2000) |_| {
+        const d = resolvedDefaults(&cfg);
+        if (d.prefix_cache_disk_gb != 16 or d.prefix_cache_mem_tenths != 20) _ = mismatches.fetchAdd(1, .monotonic);
+        const lw = loadedWith(&cfg).prefix_cache_disk_gb;
+        if (lw != null and lw.? != 0 and lw.? != 7) _ = mismatches.fetchAdd(1, .monotonic);
+    }
+    stop.store(true, .release);
+    w.join();
+    try testing.expectEqual(@as(u32, 0), mismatches.load(.acquire));
 }

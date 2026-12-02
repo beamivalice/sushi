@@ -963,3 +963,74 @@ test "memory-bill: --prefix-cache-disk off and --prefix-cache-mem drop host rest
     try testing.expectEqual(saved_disk, server_state.prefix_cache_disk_flag);
     try testing.expectEqual(saved_mem, server_state.prefix_cache_mem_flag);
 }
+
+test "memory-bill: ambient serverDiskCacheGb and serverRamCacheTenths do not leak into dry-load compute and are restored" {
+    if (comptime !@hasField(arch_registry.Tag, "qwen4")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    const m_ultra = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+    const m_mlx_tight = MachineProfile.fromSynthetic("applegpu_g13c", 32 * GiB, 4 * GiB, null);
+    const opt_out = arch_memory_bill.Options.withCoolerOff("qwen4");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try createStaticLedgerFixture(a, io, tmp.dir);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_mem_flag = server_state.prefix_cache_mem_flag;
+    const saved_srv_disk = server_state.serverDiskCacheGb();
+    const saved_srv_mem = server_state.serverRamCacheTenths();
+    defer {
+        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.prefix_cache_mem_flag = saved_mem_flag;
+        server_state.setServerDiskCacheGb(saved_srv_disk);
+        server_state.setServerRamCacheTenths(saved_srv_mem);
+    }
+
+    // Baselines with clean server globals.
+    server_state.prefix_cache_disk_flag = null;
+    server_state.prefix_cache_mem_flag = null;
+    server_state.setServerDiskCacheGb(null);
+    server_state.setServerRamCacheTenths(null);
+    var r_clean = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false }, m_ultra);
+    defer r_clean.deinit(a);
+    try testing.expect(r_clean.host_restore_points_bytes > 0);
+
+    var r_mlx_clean = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .arch = opt_out,
+        .vision_flag = false,
+        .prefill_chunk_max = 512,
+    }, m_mlx_tight);
+    defer r_mlx_clean.deinit(a);
+    try testing.expect(r_mlx_clean.fits);
+
+    // 1. Ambient serverDiskCacheGb=0 must NOT leak into default dry-load compute() and must be restored.
+    server_state.setServerDiskCacheGb(0);
+    server_state.setServerRamCacheTenths(null);
+    var r_disk_dirty = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false }, m_ultra);
+    defer r_disk_dirty.deinit(a);
+    try testing.expectEqual(r_clean.host_restore_points_bytes, r_disk_dirty.host_restore_points_bytes);
+    try testing.expectEqual(r_clean.model_bill_bytes, r_disk_dirty.model_bill_bytes);
+    try testing.expectEqual(@as(?u32, 0), server_state.serverDiskCacheGb());
+    try testing.expectEqual(@as(?u32, null), server_state.serverRamCacheTenths());
+
+    // 2. Ambient serverRamCacheTenths=40 (4.0 GiB) must NOT leak into default dry-load compute() and must be restored.
+    server_state.setServerDiskCacheGb(null);
+    server_state.setServerRamCacheTenths(40);
+    var r_ram_dirty = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .arch = opt_out,
+        .vision_flag = false,
+        .prefill_chunk_max = 512,
+    }, m_mlx_tight);
+    defer r_ram_dirty.deinit(a);
+    try testing.expectEqual(r_mlx_clean.fits, r_ram_dirty.fits);
+    try testing.expectEqual(r_mlx_clean.effective_context_tokens, r_ram_dirty.effective_context_tokens);
+    try testing.expectEqual(r_mlx_clean.max_fitting_context_tokens, r_ram_dirty.max_fitting_context_tokens);
+    try testing.expectEqual(r_mlx_clean.model_bill_bytes, r_ram_dirty.model_bill_bytes);
+    try testing.expectEqual(@as(?u32, null), server_state.serverDiskCacheGb());
+    try testing.expectEqual(@as(?u32, 40), server_state.serverRamCacheTenths());
+}

@@ -5177,13 +5177,16 @@ test "server: per-model prefix_cache_disk_gb and prefix_cache_mem_gb isolate co-
                 const tiny2 = reg.entries.get("tiny2").?;
                 try testing.expectEqual(@as(u64, 10) << 30, tiny2.prefix_cache.?.disk.?.operator_cap);
 
-                // Per-model SSD edit DOES resize `tiny2` live immediately and stamps its override.
+                // Per-model SSD edit DOES resize `tiny2` live immediately and publishes its live atomic override
+                // without mutating the immutable load-time `overrides.prefix_cache_disk_gb`.
                 const mod_edit = try request("POST", "/v1/settings", "{\"model\":\"tiny2\",\"set\":{\"prefix_cache_disk_gb\":3}}");
                 defer gpa.free(mod_edit);
                 try testing.expect(std.mem.startsWith(u8, mod_edit, "HTTP/1.1 200"));
                 try testing.expect(std.mem.indexOf(u8, bodyOf(mod_edit), "applied to the running tier") != null);
                 try testing.expectEqual(@as(u64, 3) << 30, tiny2.prefix_cache.?.disk.?.operator_cap);
-                try testing.expectEqual(@as(?u32, 3), tiny2.config.?.overrides.prefix_cache_disk_gb);
+                try testing.expectEqual(@as(u64, 3) << 30, tiny2.config.?.prefix_cache.diskAsk().bytes);
+                try testing.expectEqual(@as(?u32, 10), tiny2.config.?.overrides.prefix_cache_disk_gb);
+                try testing.expectEqual(@as(?u32, 3), tiny2.config.?.prefix_cache.modelDiskGbOr(tiny2.config.?.overrides.prefix_cache_disk_gb));
             }
             Scenario.checked += 1;
         }
@@ -5285,4 +5288,166 @@ test "L-24: live WebSocket /v1/responses preserves 1.0 and 1e22 number spelling 
             try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"scale\":1e22") != null);
         }
     }.run);
+}
+
+test "server: clearing per-model prefix_cache_disk_gb defers under default auto and live-resizes under explicit server cap" {
+    const disk_flag_was = server_state.prefix_cache_disk_flag;
+    const mem_flag_was = server_state.prefix_cache_mem_flag;
+    const srv_disk_was = server_state.serverDiskCacheGb();
+    const srv_mem_was = server_state.serverRamCacheTenths();
+    defer {
+        server_state.prefix_cache_disk_flag = disk_flag_was;
+        server_state.prefix_cache_mem_flag = mem_flag_was;
+        server_state.setServerDiskCacheGb(srv_disk_was);
+        server_state.setServerRamCacheTenths(srv_mem_was);
+    }
+    server_state.prefix_cache_disk_flag = null;
+    server_state.prefix_cache_mem_flag = null;
+    server_state.setServerDiskCacheGb(null);
+    server_state.setServerRamCacheTenths(null);
+
+    const Scenario = struct {
+        var checked: u32 = 0;
+    };
+    try eachArch(4, .{ .cold = true, .one_arch = true }, struct {
+        fn run() !void {
+            defer {
+                server_state.setServerDiskCacheGb(null);
+                server_state.setServerRamCacheTenths(null);
+            }
+            // Start with an explicit per-model 3 GiB cap while server.prefix_cache_disk_gb is unset (.auto).
+            const s1 = try request("POST", "/v1/settings", "{\"model\":\"tiny\",\"set\":{\"prefix_cache_disk_gb\":3}}");
+            defer gpa.free(s1);
+            try testing.expect(std.mem.startsWith(u8, s1, "HTTP/1.1 200"));
+
+            const r1 = try request("POST", "/v1/completions", "{\"model\":\"tiny\",\"prompt\":\"the river runs to the sea and on and on\",\"max_tokens\":4,\"temperature\":0}");
+            defer gpa.free(r1);
+            try testing.expect(std.mem.startsWith(u8, r1, "HTTP/1.1 200"));
+
+            const reg = server_state.global_registry.?;
+            const tiny = reg.entries.get("tiny").?;
+            if (tiny.prefix_cache == null) return error.MissingPrefixCache;
+            if (tiny.prefix_cache.?.disk == null) return error.MissingDiskTier;
+            const disk = &tiny.prefix_cache.?.disk.?;
+            try testing.expectEqual(@as(u64, 3) << 30, disk.operator_cap);
+
+            // (i) Clearing <model>.prefix_cache_disk_gb to null while server is .auto must defer to next load,
+            //     NEVER slamming raw 20 GiB onto the running tier.
+            const clear_auto = try request("POST", "/v1/settings", "{\"model\":\"tiny\",\"set\":{\"prefix_cache_disk_gb\":null}}");
+            defer gpa.free(clear_auto);
+            try testing.expect(std.mem.startsWith(u8, clear_auto, "HTTP/1.1 200"));
+            try testing.expect(std.mem.indexOf(u8, bodyOf(clear_auto), "applied to the running tier") == null);
+            try testing.expectEqual(@as(u64, 3) << 30, disk.operator_cap);
+            try testing.expectEqual(@as(u64, 3) << 30, tiny.config.?.prefix_cache.diskAsk().bytes);
+            try testing.expectEqual(@as(?u32, 3), tiny.config.?.prefix_cache.modelDiskGbOr(tiny.config.?.overrides.prefix_cache_disk_gb));
+
+            // (ii) Setting explicit server.prefix_cache_disk_gb=8 then clearing <model>.prefix_cache_disk_gb=null
+            //      live-resizes the running tier to 8 GiB and lets subsequent server edits resize it.
+            const set_srv = try request("POST", "/v1/settings", "{\"server\":{\"prefix_cache_disk_gb\":8}}");
+            defer gpa.free(set_srv);
+            try testing.expect(std.mem.startsWith(u8, set_srv, "HTTP/1.1 200"));
+
+            const clear_explicit = try request("POST", "/v1/settings", "{\"model\":\"tiny\",\"set\":{\"prefix_cache_disk_gb\":null}}");
+            defer gpa.free(clear_explicit);
+            try testing.expect(std.mem.startsWith(u8, clear_explicit, "HTTP/1.1 200"));
+            try testing.expect(std.mem.indexOf(u8, bodyOf(clear_explicit), "applied to the running tier") != null);
+            try testing.expectEqual(@as(u64, 8) << 30, disk.operator_cap);
+            try testing.expectEqual(@as(u64, 8) << 30, tiny.config.?.prefix_cache.diskAsk().bytes);
+            try testing.expectEqual(@as(?u32, null), tiny.config.?.prefix_cache.modelDiskGbOr(tiny.config.?.overrides.prefix_cache_disk_gb));
+
+            // Model now inherits server cap, so a server-level resize reaches it immediately.
+            const srv_resize = try request("POST", "/v1/settings", "{\"server\":{\"prefix_cache_disk_gb\":6}}");
+            defer gpa.free(srv_resize);
+            try testing.expect(std.mem.startsWith(u8, srv_resize, "HTTP/1.1 200"));
+            try testing.expectEqual(@as(u64, 6) << 30, disk.operator_cap);
+            try testing.expectEqual(@as(u64, 6) << 30, tiny.config.?.prefix_cache.diskAsk().bytes);
+
+            Scenario.checked += 1;
+        }
+    }.run);
+    try testing.expect(Scenario.checked > 0);
+}
+
+test "server: declined SSD tier re-arms on per-model prefix_cache_disk_gb edit and clears decline on 0" {
+    const disk_flag_was = server_state.prefix_cache_disk_flag;
+    const mem_flag_was = server_state.prefix_cache_mem_flag;
+    const srv_disk_was = server_state.serverDiskCacheGb();
+    const srv_mem_was = server_state.serverRamCacheTenths();
+    defer {
+        server_state.prefix_cache_disk_flag = disk_flag_was;
+        server_state.prefix_cache_mem_flag = mem_flag_was;
+        server_state.setServerDiskCacheGb(srv_disk_was);
+        server_state.setServerRamCacheTenths(srv_mem_was);
+    }
+    server_state.prefix_cache_disk_flag = null;
+    server_state.prefix_cache_mem_flag = null;
+    server_state.setServerDiskCacheGb(null);
+    server_state.setServerRamCacheTenths(null);
+
+    const Scenario = struct {
+        var checked: u32 = 0;
+    };
+    try eachArch(4, .{ .cold = true, .one_arch = true }, struct {
+        fn run() !void {
+            defer {
+                server_state.setServerDiskCacheGb(null);
+                server_state.setServerRamCacheTenths(null);
+            }
+            const prefix_policy = @import("prefix_policy.zig");
+            const test_wait = @import("test_wait.zig");
+
+            // Load `tiny` with SSD disabled so no DiskTier opens yet (namespace == 0).
+            const s1 = try request("POST", "/v1/settings", "{\"model\":\"tiny\",\"set\":{\"prefix_cache_disk_gb\":0}}");
+            defer gpa.free(s1);
+            try testing.expect(std.mem.startsWith(u8, s1, "HTTP/1.1 200"));
+
+            const r1 = try request("POST", "/v1/completions", "{\"model\":\"tiny\",\"prompt\":\"the river runs to the sea and on and on\",\"max_tokens\":2,\"temperature\":0}");
+            defer gpa.free(r1);
+            try testing.expect(std.mem.startsWith(u8, r1, "HTTP/1.1 200"));
+
+            const reg = server_state.global_registry.?;
+            const tiny = reg.entries.get("tiny").?;
+            try testing.expectEqual(@as(u64, 0), tiny.disk_stats.snapshot().namespace);
+
+            // (b) Simulate declined explicit 500 GiB SSD tier, then save `<model>.prefix_cache_disk_gb: 0`.
+            //     `applyModelCacheBudget` must update the live atomic override even with namespace == 0,
+            //     and `rearmDiskTier` must re-resolve .off and clear `disk_declined`.
+            tiny.config.?.prefix_cache.setModelDiskGb(500);
+            tiny.config.?.prefix_cache.setDiskAsk(.{ .mode = .cap, .bytes = 500 << 30, .source = .model_key });
+            tiny.config.?.prefix_cache.setDiskDeclined(true);
+
+            const off_resp = try request("POST", "/v1/settings", "{\"model\":\"tiny\",\"set\":{\"prefix_cache_disk_gb\":0}}");
+            defer gpa.free(off_resp);
+            try testing.expect(std.mem.startsWith(u8, off_resp, "HTTP/1.1 200"));
+
+            var wait_off: test_wait.Bounded = .{ .what = "declined tiny cleared on per-model 0" };
+            while (tiny.config.?.prefix_cache.diskDeclined()) {
+                try wait_off.tick();
+            }
+            try testing.expect(!tiny.config.?.prefix_cache.diskAsk().enabled());
+            try testing.expectEqual(@as(?u32, 0), tiny.config.?.prefix_cache.modelDiskGbOr(tiny.config.?.overrides.prefix_cache_disk_gb));
+            try testing.expectEqual(@as(u64, 0), tiny.disk_stats.snapshot().namespace);
+
+            // (a) Simulate declined .auto SSD tier, then save `<model>.prefix_cache_disk_gb: 4`.
+            //     `applyModelCacheBudget` must publish 4 GiB and `rearmDiskTier` must arm cleanly at 4 GiB.
+            tiny.config.?.prefix_cache.setModelDiskGb(null);
+            tiny.config.?.prefix_cache.setDiskAsk(.{ .mode = .auto, .bytes = prefix_policy.DEFAULT_DISK_CAP, .source = .default });
+            tiny.config.?.prefix_cache.setDiskDeclined(true);
+
+            const arm_resp = try request("POST", "/v1/settings", "{\"model\":\"tiny\",\"set\":{\"prefix_cache_disk_gb\":4}}");
+            defer gpa.free(arm_resp);
+            try testing.expect(std.mem.startsWith(u8, arm_resp, "HTTP/1.1 200"));
+
+            var wait_arm: test_wait.Bounded = .{ .what = "declined tiny rearm on per-model 4 GiB" };
+            while (tiny.config.?.prefix_cache.diskDeclined() or tiny.disk_stats.snapshot().namespace == 0) {
+                try wait_arm.tick();
+            }
+            try testing.expectEqual(@as(u64, 4) << 30, tiny.config.?.prefix_cache.diskAsk().bytes);
+            try testing.expectEqual(@as(?u32, 4), tiny.config.?.prefix_cache.modelDiskGbOr(tiny.config.?.overrides.prefix_cache_disk_gb));
+            try testing.expectEqual(@as(u64, 4) << 30, tiny.prefix_cache.?.disk.?.operator_cap);
+
+            Scenario.checked += 1;
+        }
+    }.run);
+    try testing.expect(Scenario.checked > 0);
 }
