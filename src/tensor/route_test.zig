@@ -8065,3 +8065,224 @@ test "sparse top-k takes the lower index on -0.0/+0.0 and NaN ties" {
         }
     }
 }
+
+fn encodeExactFloatBits(dt: mlx.mlx_dtype, v: f32) u16 {
+    return switch (dt) {
+        .float16 => @bitCast(@as(f16, @floatCast(v))),
+        .bfloat16 => @truncate(@as(u32, @bitCast(v)) >> 16),
+        else => unreachable,
+    };
+}
+
+fn decodeFloatBits(dt: mlx.mlx_dtype, bits: u16) f32 {
+    return switch (dt) {
+        .float16 => @floatCast(@as(f16, @bitCast(bits))),
+        .bfloat16 => @bitCast(@as(u32, bits) << 16),
+        else => unreachable,
+    };
+}
+
+test "algebraic oracle: cancellation and K-permutation prove f32 accumulation and order invariance on f16 and bf16 matmul" {
+    try mlx.requireGpu();
+    const was = route.enabled;
+    route.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+
+    const M = 16;
+    const K = 128;
+    const N = 32;
+
+    var a_log: [M * K]f32 = undefined;
+    var b_log: [K * N]f32 = undefined;
+    var ref: [M * N]i32 = @splat(0);
+
+    for (0..M) |m| {
+        a_log[m * K + 0] = 2048.0;
+        a_log[m * K + (K - 1)] = -2048.0;
+        for (1..K - 1) |k| {
+            a_log[m * K + k] = if (((m * 31 + k * 17) & 1) == 0) 1.0 else -1.0;
+        }
+    }
+    for (0..N) |n| {
+        b_log[0 * N + n] = 1.0;
+        b_log[(K - 1) * N + n] = 1.0;
+        for (1..K - 1) |k| {
+            b_log[k * N + n] = switch ((k * 13 + n * 7) % 3) {
+                0 => -1.0,
+                1 => 0.0,
+                else => 1.0,
+            };
+        }
+    }
+    for (0..M) |m| for (0..N) |n| {
+        var acc: i32 = 0;
+        for (1..K - 1) |k| {
+            const ai: i32 = @intFromFloat(a_log[m * K + k]);
+            const bi: i32 = @intFromFloat(b_log[k * N + n]);
+            acc += ai * bi;
+        }
+        ref[m * N + n] = acc;
+    };
+
+    const s = core.stream();
+    for ([_]?bool{ null, false }) |force_matrix| {
+        const scope = device.forceMatrix(force_matrix);
+        defer scope.end();
+
+        for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |dt| {
+            var baseline_bits: [M * N]u16 = undefined;
+            for (0..3) |perm_id| {
+                var a_bits: [M * K]u16 = undefined;
+                var b_bits: [K * N]u16 = undefined;
+                for (0..K) |phys_k| {
+                    const log_k: usize = switch (perm_id) {
+                        0 => phys_k,
+                        1 => if (phys_k == 1) K - 1 else if (phys_k == K - 1) 1 else phys_k,
+                        else => (phys_k + 37) % K,
+                    };
+                    for (0..M) |m| a_bits[m * K + phys_k] = encodeExactFloatBits(dt, a_log[m * K + log_k]);
+                    for (0..N) |n| b_bits[phys_k * N + n] = encodeExactFloatBits(dt, b_log[log_k * N + n]);
+                }
+
+                const a = hostArray(u16, &a_bits, &.{ M, K }, dt);
+                defer _ = mlx.mlx_array_free(a);
+                const b = hostArray(u16, &b_bits, &.{ K, N }, dt);
+                defer _ = mlx.mlx_array_free(b);
+                var prod: A = .{};
+                defer _ = mlx.mlx_array_free(prod);
+                try mlx.check(mlx.mlx_matmul(&prod, a, b, s));
+                var out: A = .{};
+                defer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_contiguous(&out, prod, false, s));
+                try mlx.check(mlx.mlx_array_eval(out));
+                try t_std.expect(core.isOurs(out));
+
+                const raw_bytes = mlx.mlx_array_data_uint8(out).?[0 .. M * N * 2];
+                const got_bits: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw_bytes));
+                for (0..M * N) |i| {
+                    try t_std.expectEqual(@as(f32, @floatFromInt(ref[i])), decodeFloatBits(dt, got_bits[i]));
+                }
+                if (perm_id == 0) {
+                    @memcpy(&baseline_bits, got_bits);
+                } else {
+                    try t_std.expectEqualSlices(u16, &baseline_bits, got_bits);
+                }
+            }
+        }
+    }
+}
+
+test "algebraic oracle: two-stage Walsh-Hadamard f16 matmul chain reproduces 32*X bit-for-bit" {
+    try mlx.requireGpu();
+    const was = route.enabled;
+    route.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+
+    const M = 64;
+    const K = 32;
+    var x_vals: [M * K]f16 = undefined;
+    var h_vals: [K * K]f16 = undefined;
+    for (0..M) |m| for (0..K) |k| {
+        const iv: i32 = @as(i32, @intCast((m * 19 + k * 7) % 29)) - 14;
+        x_vals[m * K + k] = @floatFromInt(iv);
+    };
+    for (0..K) |i| for (0..K) |j| {
+        h_vals[i * K + j] = if (@popCount(i & j) % 2 == 0) 1.0 else -1.0;
+    };
+
+    const s = core.stream();
+    for ([_]?bool{ null, false }) |force_matrix| {
+        const scope = device.forceMatrix(force_matrix);
+        defer scope.end();
+
+        const x = hostArray(f16, &x_vals, &.{ M, K }, .float16);
+        defer _ = mlx.mlx_array_free(x);
+        const h = hostArray(f16, &h_vals, &.{ K, K }, .float16);
+        defer _ = mlx.mlx_array_free(h);
+
+        var mid: A = .{};
+        defer _ = mlx.mlx_array_free(mid);
+        try mlx.check(mlx.mlx_matmul(&mid, x, h, s));
+        var prod: A = .{};
+        defer _ = mlx.mlx_array_free(prod);
+        try mlx.check(mlx.mlx_matmul(&prod, mid, h, s));
+        var out: A = .{};
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_contiguous(&out, prod, false, s));
+        try mlx.check(mlx.mlx_array_eval(out));
+        try t_std.expect(core.isOurs(out));
+
+        const raw_bytes = mlx.mlx_array_data_uint8(out).?[0 .. M * K * 2];
+        const got: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, raw_bytes));
+        for (0..M * K) |i| {
+            try t_std.expectEqual(x_vals[i] * 32.0, got[i]);
+        }
+    }
+}
+
+test "algebraic oracle: half-way .5 ties distinguish affine quantize ties-away from int8 NAX rint ties-even" {
+    try mlx.requireGpu();
+    const affine_nax = @import("../affine_int8_nax.zig");
+    const was = route.enabled;
+    route.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+
+    const s = core.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+
+    for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |dt| {
+        // 1. Cooler `mlx_quantize` ("affine", gs=64, bits=8): w_min=-128, w_max=127 -> side=true, scale=+1.0, bias=-128.0 -> Metal `round` (32/32 ties_away).
+        var aff_bits: [64]u16 = @splat(encodeExactFloatBits(dt, 0.0));
+        aff_bits[0] = encodeExactFloatBits(dt, -128.0);
+        aff_bits[1] = encodeExactFloatBits(dt, 127.0);
+        for (0..32) |i| {
+            const k: i32 = @as(i32, @intCast(i)) - 16;
+            aff_bits[2 + i] = encodeExactFloatBits(dt, @as(f32, @floatFromInt(k)) + 0.5);
+        }
+        const x_aff = hostArray(u16, &aff_bits, &.{ 1, 64 }, dt);
+        defer _ = mlx.mlx_array_free(x_aff);
+        var vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_quantize(&vec, x_aff, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
+        var q_aff: A = .{};
+        defer _ = mlx.mlx_array_free(q_aff);
+        try mlx.check(mlx.mlx_vector_array_get(&q_aff, vec, 0));
+        var q_aff_c: A = .{};
+        defer _ = mlx.mlx_array_free(q_aff_c);
+        try mlx.check(mlx.mlx_contiguous(&q_aff_c, q_aff, false, s));
+        try mlx.check(mlx.mlx_array_eval(q_aff_c));
+        try t_std.expect(core.isOurs(q_aff_c));
+        const aff_codes = mlx.mlx_array_data_uint8(q_aff_c).?[0..64];
+        for (0..32) |i| {
+            // `(k + 0.5 - (-128)) / 1.0 = (k + 128) + 0.5 > 0`, so `ties_away` maps all 32 to `k + 129`.
+            const k: i32 = @as(i32, @intCast(i)) - 16;
+            try t_std.expectEqual(@as(u8, @intCast(k + 129)), aff_codes[2 + i]);
+        }
+
+        // 2. Dynamic symmetric int8 NAX activation quantizer (`sushi_affine_int8_quant`): amax=127 -> inv=1.0 -> Metal `rint` (32/32 ties_even).
+        var nax_bits: [64]u16 = @splat(encodeExactFloatBits(dt, 0.0));
+        nax_bits[0] = encodeExactFloatBits(dt, 127.0);
+        for (0..32) |i| {
+            const k: i32 = @as(i32, @intCast(i)) - 16;
+            nax_bits[1 + i] = encodeExactFloatBits(dt, @as(f32, @floatFromInt(k)) + 0.5);
+        }
+        const x_nax = hostArray(u16, &nax_bits, &.{ 1, 64 }, dt);
+        defer _ = mlx.mlx_array_free(x_nax);
+        if (try affine_nax.quantizeRows(s, x_nax, 64, false)) |qa| {
+            defer qa.deinit();
+            var xq_c: A = .{};
+            defer _ = mlx.mlx_array_free(xq_c);
+            try mlx.check(mlx.mlx_contiguous(&xq_c, qa.xq, false, s));
+            try mlx.check(mlx.mlx_array_eval(xq_c));
+            try t_std.expect(core.isOurs(xq_c));
+            const raw_q = mlx.mlx_array_data_uint8(xq_c).?[0..64];
+            try t_std.expectEqual(@as(i8, 127), @as(i8, @bitCast(raw_q[0])));
+            for (0..32) |i| {
+                const k: i32 = @as(i32, @intCast(i)) - 16;
+                const even_k: i8 = @intCast(if (@rem(k, 2) == 0) k else k + 1);
+                try t_std.expectEqual(even_k, @as(i8, @bitCast(raw_q[1 + i])));
+            }
+        }
+    }
+}
