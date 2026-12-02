@@ -1547,7 +1547,7 @@ pub fn writeEffortReroute(w: *std.Io.Writer, model_id: []const u8, asked: effort
     return true;
 }
 
-fn writeResponseEffortNotice(w: *std.Io.Writer, head: anytype) !void {
+fn writeResponseEffortNotice(w: *std.Io.Writer, head: std.http.Client.Response.Head) !void {
     var it = head.iterateHeaders();
     while (it.next()) |h| {
         if (!std.ascii.eqlIgnoreCase(h.name, "x-sushi-effort-notice")) continue;

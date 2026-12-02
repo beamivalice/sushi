@@ -71,7 +71,7 @@ pub fn expertKeepsScales(config: *const Config) bool {
 /// prefill and the KLD numerical drift from routing the final 30 prompt tokens through prefill kernels.
 pub const completion_backoff: usize = 1;
 
-pub fn snapshotBackoffWith(tok: anytype, prompt_ids: []const u32, use_completion_backoff: bool) ?usize {
+pub fn snapshotBackoffWith(tok: arch_config.TokenLookup, prompt_ids: []const u32, use_completion_backoff: bool) ?usize {
     const fallback: ?usize = if (use_completion_backoff) completion_backoff else null;
     const opener = tok.specialTokenId("<｜Assistant｜>") orelse return fallback;
     return dsv41_prefix.snapshotBackoff(opener, prompt_ids) orelse fallback;
@@ -80,7 +80,7 @@ pub fn snapshotBackoffWith(tok: anytype, prompt_ids: []const u32, use_completion
 /// Where a prompt's last forward starts (`dsv41_prefix.snapshotBackoff`); `tok` names the assistant opener.
 /// Keep TP1 completion prompts on the default snapshot backoff (`null` -> 30) so prefix checkpoints still land
 /// ahead of prompt-end retries/continuations; TP2 uses `completion_backoff` (1) to avoid 30-token RDMA tail prefills.
-pub fn snapshotBackoff(tok: anytype, prompt_ids: []const u32) ?usize {
+pub fn snapshotBackoff(tok: arch_config.TokenLookup, prompt_ids: []const u32) ?usize {
     return snapshotBackoffWith(tok, prompt_ids, tp.on());
 }
 

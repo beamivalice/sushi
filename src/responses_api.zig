@@ -4723,7 +4723,7 @@ pub fn handleResponsesWebSocket(
     headers: []const u8,
     models: TurnModels,
 ) !void {
-    ws_mod.handshake(stream, headers) catch |err| switch (err) {
+    ws_mod.handshake(ws_mod.Transport.from(Conn, stream), headers) catch |err| switch (err) {
         error.WsHandshake => {
             log.warn("WS handshake refused: no Sec-WebSocket-Key\n", .{});
             return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "A WebSocket upgrade needs its Sec-WebSocket-Key header", 400);

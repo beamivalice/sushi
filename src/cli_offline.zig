@@ -52,7 +52,7 @@ pub fn runOfflinePrompt(
     defer weights.deinit();
     defer xfm.deinit();
 
-    xfm.spec.round_cost.layout = round_cost_mod.layoutFor(config);
+    xfm.spec.round_cost.layout = round_cost_mod.layoutFor(.{ .layout = config.costLayout() });
 
     // Reserved-token suppression, same derivation as the serve path.
     try load_weights.bindTokenizerRuntime(config, tok, chat_config, &xfm);

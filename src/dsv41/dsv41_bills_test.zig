@@ -700,7 +700,7 @@ const ReleasePlan = struct {
     const workspace: u64 = 3_700_000_000;
     const bounce: u64 = 540_000_000;
 
-    pub fn planAt(p: ReleasePlan, budget: u64) ?struct { config: model_mod.ModelConfig, resident: u64 } {
+    pub fn planAt(p: ReleasePlan, budget: u64) ?streaming_budget.PlannedBudget {
         if (budget < resident + workspace + bounce + (1 << 30)) return null;
         var c = p.config.*;
         c.expert_ssd_budget_bytes = budget;
@@ -731,7 +731,7 @@ test "DeepSeek: the RAM default a load takes passes every check the load runs on
     const limits = bills_machine.BudgetLimits{ .wired_limit = wired, .ceiling = wired, .ceiling_name = "iogpu.wired_limit_mb", .margin = GiB, .user_wire = 0, .user_wire_name = "", .user_wire_margin = GiB };
     // A 128 GB Mac at iogpu.wired_limit_mb 125000 with plenty of RAM free, and another model holding 20 GiB on the GPU.
     const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = wired, .working_set = wired, .total_ram = ram, .margin = GiB, .unplanned = GiB }, .active = 20 * GiB, .free = 118 * GiB };
-    const d = streaming_budget.ramDefaultAtLoad(.gb128, 0, 5_000_000_000, limits, plan, readings);
+    const d = streaming_budget.ramDefaultAtLoad(.gb128, 0, 5_000_000_000, limits, streaming_budget.BudgetPlanSource.from(ReleasePlan, &plan), readings);
     // It steps down from 108 rather than leave the load to refuse it.
     try t.expect(d.bytes > 0 and d.bytes < 108 * GiB);
     try t.expectEqualStrings("the memory free at the load", d.bound_by);
@@ -745,7 +745,7 @@ test "DeepSeek: the RAM default a load takes passes every check the load runs on
     // With nothing else on the GPU the same Mac keeps 108.
     var idle = readings;
     idle.active = 0;
-    try t.expectEqual(108 * GiB, streaming_budget.ramDefaultAtLoad(.gb128, 0, 5_000_000_000, limits, plan, idle).bytes);
+    try t.expectEqual(108 * GiB, streaming_budget.ramDefaultAtLoad(.gb128, 0, 5_000_000_000, limits, streaming_budget.BudgetPlanSource.from(ReleasePlan, &plan), idle).bytes);
 }
 
 // Contract (engine-memory-admission "Every runtime ceiling..."): the advertised context is admitted when asked, at the readings

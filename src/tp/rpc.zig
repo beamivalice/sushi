@@ -128,9 +128,29 @@ pub const Handshake = struct {
     }
 };
 
-/// Exchanges startup handshakes across all ranks via any `allGather(src, dst)` channel
+/// Concrete all-gather byte channel interface used by `exchangeHandshake` and fixed-queue coordination.
+pub const Channel = struct {
+    ctx: *anyopaque,
+    all_gather: *const fn (*anyopaque, []const u8, []u8) anyerror!void,
+
+    pub fn allGather(self: Channel, src: []const u8, dst: []u8) !void {
+        return self.all_gather(self.ctx, src, dst);
+    }
+
+    pub fn from(comptime T: type, ptr: *T) Channel {
+        const Adapter = struct {
+            fn call(ctx: *anyopaque, src: []const u8, dst: []u8) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.allGather(src, dst);
+            }
+        };
+        return .{ .ctx = @ptrCast(ptr), .all_gather = Adapter.call };
+    }
+};
+
+/// Exchanges startup handshakes across all ranks via `channel`
 /// and fails loudly if builds, protocol versions, ranks/world_size, or model configs diverge.
-pub fn exchangeHandshake(channel: anytype, local: Handshake) !void {
+pub fn exchangeHandshake(channel: Channel, local: Handshake) !void {
     const max_ranks = 8;
     if (local.world_size < 2 or local.world_size > max_ranks) return error.SushiTpWorldSizeMismatch;
     const encoded = local.encode();
@@ -212,6 +232,8 @@ pub const Call = struct {
     body: []u32,
 };
 
+pub const WordsFn = *const fn ([]u32) anyerror!void;
+
 pub const StreamState = struct {
     book: std.ArrayList(u32) = .empty,
     mu: std.c.pthread_mutex_t = .{},
@@ -230,7 +252,7 @@ pub const StreamState = struct {
         self.book.clearRetainingCapacity();
     }
 
-    pub fn leadWith(self: *StreamState, h: Header, payload: []const u32, send_fn: anytype) !void {
+    pub fn leadWith(self: *StreamState, h: Header, payload: []const u32, send_fn: WordsFn) !void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         var head = h;
@@ -248,11 +270,11 @@ pub const StreamState = struct {
         self.book.clearRetainingCapacity();
     }
 
-    pub fn followWith(self: *StreamState, recv_fn: anytype) !Call {
+    pub fn followWith(self: *StreamState, recv_fn: WordsFn) !Call {
         return self.followWithSplit(recv_fn, recv_fn);
     }
 
-    pub fn followWithSplit(self: *StreamState, recv_head_fn: anytype, recv_overflow_fn: anytype) !Call {
+    pub fn followWithSplit(self: *StreamState, recv_head_fn: WordsFn, recv_overflow_fn: WordsFn) !Call {
         var pkt: [packet_words]u32 = undefined;
         try recv_head_fn(&pkt);
         const h = unpackHeader(&pkt);
@@ -304,16 +326,46 @@ pub fn unpackHeader(pkt: *const [packet_words]u32) Header {
     return std.mem.bytesToValue(Header, std.mem.asBytes(pkt[0..Header.words]));
 }
 
+pub const GroupVerifyHooks = struct {
+    ctx: *anyopaque,
+    begin_local: *const fn (*anyopaque, usize) anyerror!void,
+    drop_local: *const fn (*anyopaque) void,
+    lead_begin_group: *const fn (*anyopaque, usize) anyerror!void,
+
+    pub fn from(comptime T: type, ptr: *T) GroupVerifyHooks {
+        const Adapter = struct {
+            fn begin(ctx: *anyopaque, rows: usize) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.beginLocal(rows);
+            }
+            fn drop(ctx: *anyopaque) void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                self.dropLocal();
+            }
+            fn lead(ctx: *anyopaque, rows: usize) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.leadBeginGroup(rows);
+            }
+        };
+        return .{
+            .ctx = @ptrCast(ptr),
+            .begin_local = Adapter.begin,
+            .drop_local = Adapter.drop,
+            .lead_begin_group = Adapter.lead,
+        };
+    }
+};
+
 /// Opens the leader's local grouped-verify snapshot before broadcasting `.begin_group` to followers.
 /// `beginVerifyReq` executes no TP collectives, so validating and opening it locally first guarantees
 /// followers never receive `.begin_group` when the leader fails (preventing leaked/desynced follower
 /// verify state or follower loop errors). If broadcasting fails after local open succeeds, `dropLocal`
 /// rolls back the freshly opened leader snapshot without touching any previously open snapshot on
 /// `beginLocal` errors such as `Dsv41VerifyOpen`.
-pub fn beginGroupVerify(ctx: anytype, rows: usize) !void {
-    try ctx.beginLocal(rows);
-    errdefer ctx.dropLocal();
-    try ctx.leadBeginGroup(rows);
+pub fn beginGroupVerify(hooks: GroupVerifyHooks, rows: usize) !void {
+    try hooks.begin_local(hooks.ctx, rows);
+    errdefer hooks.drop_local(hooks.ctx);
+    try hooks.lead_begin_group(hooks.ctx, rows);
 }
 
 test "rpc: packed bcast sends Header+body in 1 round-trip up to inline_words and splits wider overflow" {
@@ -450,7 +502,7 @@ test "rpc: beginGroupVerify suppresses follower broadcast on local error and rol
 
     // 1. Local beginVerifyReq fails (too wide): zero packets sent, follower stays clean.
     Wire.reset();
-    try t.expectError(error.Dsv41VerifyTooWide, beginGroupVerify(&h, 9));
+    try t.expectError(error.Dsv41VerifyTooWide, beginGroupVerify(GroupVerifyHooks.from(Harness, &h), 9));
     try t.expectEqual(@as(usize, 0), Wire.send_n);
     try t.expectEqual(@as(?usize, null), h.leader_verify);
     try t.expectEqual(@as(?usize, null), follower_verify);
@@ -460,7 +512,7 @@ test "rpc: beginGroupVerify suppresses follower broadcast on local error and rol
     //    and followers receive no .begin_group packet.
     Wire.reset();
     Wire.fail_send = true;
-    try t.expectError(error.TpLost, beginGroupVerify(&h, 4));
+    try t.expectError(error.TpLost, beginGroupVerify(GroupVerifyHooks.from(Harness, &h), 4));
     try t.expectEqual(@as(usize, 0), Wire.send_n);
     try t.expectEqual(@as(?usize, null), h.leader_verify);
     try t.expectEqual(@as(?usize, null), follower_verify);
@@ -469,7 +521,7 @@ test "rpc: beginGroupVerify suppresses follower broadcast on local error and rol
     Wire.reset();
     leader_rpc.seq = 0;
     follower_rpc.seq = 0;
-    try beginGroupVerify(&h, 4);
+    try beginGroupVerify(GroupVerifyHooks.from(Harness, &h), 4);
     try t.expectEqual(@as(?usize, 4), h.leader_verify);
     try t.expectEqual(@as(usize, 1), Wire.send_n);
     const call = try follower_rpc.followWith(Wire.recv);
@@ -483,7 +535,7 @@ test "rpc: beginGroupVerify suppresses follower broadcast on local error and rol
     // 4. Local beginVerifyReq fails with Dsv41VerifyOpen: zero packets sent, and the already-open
     //    leader and follower snapshots remain intact (errdefer must not drop an existing snapshot).
     Wire.reset();
-    try t.expectError(error.Dsv41VerifyOpen, beginGroupVerify(&h, 2));
+    try t.expectError(error.Dsv41VerifyOpen, beginGroupVerify(GroupVerifyHooks.from(Harness, &h), 2));
     try t.expectEqual(@as(usize, 0), Wire.send_n);
     try t.expectEqual(@as(?usize, 4), h.leader_verify);
     try t.expectEqual(@as(?usize, 4), follower_verify);
@@ -536,9 +588,9 @@ test "rpc: startup Handshake rejects mismatched version, wire ABI, config digest
     const cfg_a: [16]u8 = @splat(0x41);
     const cfg_b: [16]u8 = @splat(0x42);
 
-    const Channel = struct {
+    const MockChannel = struct {
         peer_bytes: [Handshake.wire_bytes]u8,
-        fn allGather(self: @This(), src: []const u8, dst: []u8) !void {
+        fn allGather(self: *@This(), src: []const u8, dst: []u8) !void {
             @memcpy(dst[0..Handshake.wire_bytes], src);
             @memcpy(dst[Handshake.wire_bytes .. 2 * Handshake.wire_bytes], &self.peer_bytes);
         }
@@ -546,34 +598,41 @@ test "rpc: startup Handshake rejects mismatched version, wire ABI, config digest
 
     const h0 = Handshake.init(0, 2, cfg_a);
     const h1_ok = Handshake.init(1, 2, cfg_a);
-    try exchangeHandshake(Channel{ .peer_bytes = h1_ok.encode() }, h0);
+    var ch_ok = MockChannel{ .peer_bytes = h1_ok.encode() };
+    try exchangeHandshake(Channel.from(MockChannel, &ch_ok), h0);
 
     // Mismatched protocol version.
     var h1_ver = h1_ok;
     h1_ver.protocol_version += 1;
-    try t.expectError(error.SushiTpVersionMismatch, exchangeHandshake(Channel{ .peer_bytes = h1_ver.encode() }, h0));
+    var ch_ver = MockChannel{ .peer_bytes = h1_ver.encode() };
+    try t.expectError(error.SushiTpVersionMismatch, exchangeHandshake(Channel.from(MockChannel, &ch_ver), h0));
 
     // Mismatched wire ABI / build digest.
     var h1_abi = h1_ok;
     h1_abi.build_digest[0] ^= 0xff;
-    try t.expectError(error.SushiTpBuildMismatch, exchangeHandshake(Channel{ .peer_bytes = h1_abi.encode() }, h0));
+    var ch_abi = MockChannel{ .peer_bytes = h1_abi.encode() };
+    try t.expectError(error.SushiTpBuildMismatch, exchangeHandshake(Channel.from(MockChannel, &ch_abi), h0));
 
     // Mismatched model/config digest.
     const h1_cfg = Handshake.init(1, 2, cfg_b);
-    try t.expectError(error.SushiTpConfigMismatch, exchangeHandshake(Channel{ .peer_bytes = h1_cfg.encode() }, h0));
+    var ch_cfg = MockChannel{ .peer_bytes = h1_cfg.encode() };
+    try t.expectError(error.SushiTpConfigMismatch, exchangeHandshake(Channel.from(MockChannel, &ch_cfg), h0));
 
     // Mismatched world_size.
     var h1_ws = h1_ok;
     h1_ws.world_size = 4;
-    try t.expectError(error.SushiTpWorldSizeMismatch, exchangeHandshake(Channel{ .peer_bytes = h1_ws.encode() }, h0));
+    var ch_ws = MockChannel{ .peer_bytes = h1_ws.encode() };
+    try t.expectError(error.SushiTpWorldSizeMismatch, exchangeHandshake(Channel.from(MockChannel, &ch_ws), h0));
 
     // Mismatched rank slot.
     var h1_rk = h1_ok;
     h1_rk.rank = 0;
-    try t.expectError(error.SushiTpRankMismatch, exchangeHandshake(Channel{ .peer_bytes = h1_rk.encode() }, h0));
+    var ch_rk = MockChannel{ .peer_bytes = h1_rk.encode() };
+    try t.expectError(error.SushiTpRankMismatch, exchangeHandshake(Channel.from(MockChannel, &ch_rk), h0));
 
     // Corrupt magic bytes.
     var bad_magic = h1_ok.encode();
     bad_magic[0] = 'X';
-    try t.expectError(error.SushiTpHandshakeBadMagic, exchangeHandshake(Channel{ .peer_bytes = bad_magic }, h0));
+    var ch_magic = MockChannel{ .peer_bytes = bad_magic };
+    try t.expectError(error.SushiTpHandshakeBadMagic, exchangeHandshake(Channel.from(MockChannel, &ch_magic), h0));
 }

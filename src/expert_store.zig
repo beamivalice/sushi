@@ -152,25 +152,73 @@ pub fn tensorKey(buf: []u8, layer: u16, c: Component) ![]const u8 {
 pub const exl3TensorKey = pack.exl3TensorKey;
 const exl3TensorKeyWithPrefix = pack.exl3TensorKeyWithPrefix;
 
-fn mapValueIsString(v: anytype) bool {
-    if (@TypeOf(v) == []const u8) return true;
-    return v == .string;
+/// Concrete read-only view over either a parsed JSON `weight_map` (`std.json.ObjectMap`)
+/// or a `CheckpointCatalog`'s `weight_map` (`std.StringHashMapUnmanaged([]const u8)`).
+pub const WeightMap = union(enum) {
+    json: *const std.json.ObjectMap,
+    catalog: *const std.StringHashMapUnmanaged([]const u8),
+
+    pub const Entry = struct {
+        key: []const u8,
+        value: ?[]const u8,
+    };
+
+    pub const Iterator = union(enum) {
+        json: std.json.ObjectMap.Iterator,
+        catalog: std.StringHashMapUnmanaged([]const u8).Iterator,
+
+        pub fn next(self: *Iterator) ?Entry {
+            return switch (self.*) {
+                .json => |*it| if (it.next()) |e| .{
+                    .key = e.key_ptr.*,
+                    .value = if (e.value_ptr.* == .string) e.value_ptr.string else null,
+                } else null,
+                .catalog => |*it| if (it.next()) |e| .{
+                    .key = e.key_ptr.*,
+                    .value = e.value_ptr.*,
+                } else null,
+            };
+        }
+    };
+
+    pub fn fromJson(map: *const std.json.ObjectMap) WeightMap {
+        return .{ .json = map };
+    }
+
+    pub fn fromCatalog(map: *const std.StringHashMapUnmanaged([]const u8)) WeightMap {
+        return .{ .catalog = map };
+    }
+
+    pub fn contains(self: WeightMap, key: []const u8) bool {
+        return switch (self) {
+            .json => |m| m.get(key) != null,
+            .catalog => |m| m.get(key) != null,
+        };
+    }
+
+    pub fn getString(self: WeightMap, key: []const u8) ?[]const u8 {
+        return switch (self) {
+            .json => |m| if (m.get(key)) |v| (if (v == .string) v.string else null) else null,
+            .catalog => |m| m.get(key),
+        };
+    }
+
+    pub fn iterator(self: WeightMap) Iterator {
+        return switch (self) {
+            .json => |m| .{ .json = m.iterator() },
+            .catalog => |m| .{ .catalog = m.iterator() },
+        };
+    }
+};
+
+fn stringAt(map: WeightMap, key: []const u8) bool {
+    return map.getString(key) != null;
 }
 
-fn mapGetString(map: anytype, key: []const u8) ?[]const u8 {
-    const v = map.get(key) orelse return null;
-    if (@TypeOf(v) == []const u8) return v;
-    return if (v == .string) v.string else null;
-}
-
-fn stringAt(map: anytype, key: []const u8) bool {
-    return mapGetString(map, key) != null;
-}
-
-fn rejectExl3RateGroups(map: anytype) !void {
+fn rejectExl3RateGroups(map: WeightMap) !void {
     var it = map.iterator();
     while (it.next()) |entry| {
-        const key = entry.key_ptr.*;
+        const key = entry.key;
         if (std.mem.indexOf(u8, key, ".mlp.switch_mlp.") == null) continue;
         var parts = std.mem.splitScalar(u8, key, '.');
         while (parts.next()) |part| {
@@ -186,9 +234,10 @@ pub fn streamingLayoutOfCatalog(catalog: *const CheckpointCatalog, model_type: [
 
 pub fn streamingLayoutOfCatalogRange(catalog: *const CheckpointCatalog, model_type: []const u8, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) !Layout {
     if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.FileNotFound;
+    const wm = WeightMap.fromCatalog(&catalog.weight_map);
     if (!(arch_config.factsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups)
-        try rejectExl3RateGroups(&catalog.weight_map);
-    return layoutOfWeightMapRange(model_type, &catalog.weight_map, layers, first_moe_layer, last_moe_layer_excl) orelse
+        try rejectExl3RateGroups(wm);
+    return layoutOfWeightMapRange(model_type, wm, layers, first_moe_layer, last_moe_layer_excl) orelse
         error.ExpertStreamingUnsupportedLayout;
 }
 
@@ -209,8 +258,9 @@ pub fn streamingLayoutOfDirRange(allocator: std.mem.Allocator, io: std.Io, model
     if (parsed.value != .object) return error.InvalidSafetensorsIndex;
     const map = parsed.value.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
     if (map != .object) return error.InvalidSafetensorsIndex;
-    if (!(arch_config.factsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups) try rejectExl3RateGroups(map.object);
-    return layoutOfWeightMapRange(model_type, map.object, layers, first_moe_layer, last_moe_layer_excl) orelse error.ExpertStreamingUnsupportedLayout;
+    const wm = WeightMap.fromJson(&map.object);
+    if (!(arch_config.factsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups) try rejectExl3RateGroups(wm);
+    return layoutOfWeightMapRange(model_type, wm, layers, first_moe_layer, last_moe_layer_excl) orelse error.ExpertStreamingUnsupportedLayout;
 }
 
 pub fn fusedTensorKey(buf: []u8, layer: u16, down: bool) ![]const u8 {
@@ -396,30 +446,30 @@ fn fp8ScaleKey(buf: []u8, layer: u16, expert: u16, projection: Projection) ![]co
     return std.fmt.bufPrint(buf, "model.language_model.layers.{d}.mlp.experts.{d}.{s}_proj.weight_scale_inv", .{ layer, expert, @tagName(projection) });
 }
 
-fn hasFp8ScaleKey(map: anytype) bool {
+fn hasFp8ScaleKey(map: WeightMap) bool {
     var it = map.iterator();
-    while (it.next()) |entry| switch (parseBf16IndividualKey(entry.key_ptr.*)) {
+    while (it.next()) |entry| switch (parseBf16IndividualKey(entry.key)) {
         .valid => |k| if (k.part == .scales) return true,
         else => {},
     };
     return false;
 }
 
-fn validateBf16IndividualMap(map: anytype, layers: u16, first: u16, moe_end: u16, experts: ?u16, fp8: bool) !void {
+fn validateBf16IndividualMap(map: WeightMap, layers: u16, first: u16, moe_end: u16, experts: ?u16, fp8: bool) !void {
     if (moe_end > layers or first >= moe_end) return error.InvalidExpertGeometry;
     var count: u32 = 0;
     var it = map.iterator();
     while (it.next()) |entry| {
-        switch (parseBf16IndividualKey(entry.key_ptr.*)) {
+        switch (parseBf16IndividualKey(entry.key)) {
             .not_family => {
-                if (std.mem.indexOf(u8, entry.key_ptr.*, ".mlp.switch_mlp.") != null) return error.MixedExpertBankGeometry;
+                if (std.mem.indexOf(u8, entry.key, ".mlp.switch_mlp.") != null) return error.MixedExpertBankGeometry;
             },
             .malformed => return error.InvalidExpertTensor,
             .valid => |key| {
                 if (key.part == .scales and !fp8) return error.InvalidExpertTensor;
                 if (key.layer < first or (key.layer >= moe_end and key.layer < layers) or key.layer > layers) return error.ExpertLayerOutOfRange;
                 if (experts) |n| if (key.expert >= n) return error.ExpertOutOfRange;
-                if (!mapValueIsString(entry.value_ptr.*)) return error.InvalidSafetensorsIndex;
+                if (entry.value == null) return error.InvalidSafetensorsIndex;
                 // The next layer is the optional MTP head, outside the trunk's store.
                 if (key.layer < moe_end) count = @max(count, @as(u32, key.expert) + 1);
             },
@@ -449,7 +499,7 @@ fn populateBf16IndividualStore(
     const g = store.geometry;
     const moe_end = g.moeEnd();
     const fp8 = store.layout == .fp8_individual;
-    try validateBf16IndividualMap(&catalog.weight_map, g.layers, g.first_moe_layer, moe_end, g.experts, fp8);
+    try validateBf16IndividualMap(WeightMap.fromCatalog(&catalog.weight_map), g.layers, g.first_moe_layer, moe_end, g.experts, fp8);
     if (fp8 and (g.hidden % 128 != 0 or g.intermediate % 128 != 0)) return error.InvalidExpertGeometry;
     var buf: [192]u8 = undefined;
     for (g.first_moe_layer..moe_end) |layer| {
@@ -514,7 +564,7 @@ pub fn isRoutedExpertKey(layout: Layout, key: []const u8) bool {
     };
 }
 
-fn splitBf16BankComplete(map: anytype, layers: u16, first_moe_layer: u16, moe_end: u16) bool {
+fn splitBf16BankComplete(map: WeightMap, layers: u16, first_moe_layer: u16, moe_end: u16) bool {
     if (layers == 0 or moe_end > layers or first_moe_layer >= moe_end) return false;
     var buf: [192]u8 = undefined;
     for (first_moe_layer..moe_end) |layer_usize| {
@@ -528,31 +578,31 @@ fn splitBf16BankComplete(map: anytype, layers: u16, first_moe_layer: u16, moe_en
         const layer: u16 = @intCast(layer_usize);
         for ([_]Projection{ .gate, .up, .down }) |projection| {
             const key = splitBf16TensorKey(&buf, layer, projection) catch return false;
-            if (map.get(key) != null) return false;
+            if (map.contains(key)) return false;
         }
     }
     for (moe_end..layers) |layer_usize| {
         const layer: u16 = @intCast(layer_usize);
         for ([_]Projection{ .gate, .up, .down }) |projection| {
             const key = splitBf16TensorKey(&buf, layer, projection) catch return false;
-            if (map.get(key) != null) return false;
+            if (map.contains(key)) return false;
         }
     }
     return true;
 }
 
-fn hasAnySplitBf16Key(map: anytype) bool {
+fn hasAnySplitBf16Key(map: WeightMap) bool {
     var it = map.iterator();
     while (it.next()) |entry| {
-        if (isRoutedExpertKey(.bf16_split, entry.key_ptr.*)) return true;
+        if (isRoutedExpertKey(.bf16_split, entry.key)) return true;
     }
     return false;
 }
 
-fn hasStrayExl3OutsideRange(map: anytype, prefix: []const u8, layers: u16, first_moe_layer: u16, moe_end: u16) bool {
+fn hasStrayExl3OutsideRange(map: WeightMap, prefix: []const u8, layers: u16, first_moe_layer: u16, moe_end: u16) bool {
     var it = map.iterator();
     while (it.next()) |entry| {
-        const key = entry.key_ptr.*;
+        const key = entry.key;
         if (!std.mem.startsWith(u8, key, prefix)) continue;
         const at = std.mem.indexOf(u8, key, ".mlp.switch_mlp.") orelse continue;
         _ = gl.Name.parse(key[at + ".mlp.switch_mlp.".len ..]) catch continue;
@@ -562,7 +612,7 @@ fn hasStrayExl3OutsideRange(map: anytype, prefix: []const u8, layers: u16, first
     return false;
 }
 
-fn mxfp4BankCompleteFromFirst(map: anytype, layers: u16, first_moe_layer: u16) bool {
+fn mxfp4BankCompleteFromFirst(map: WeightMap, layers: u16, first_moe_layer: u16) bool {
     if (layers == 0 or first_moe_layer == 0 or first_moe_layer >= layers) return false;
     var buf: [192]u8 = undefined;
     for (first_moe_layer..layers) |layer_usize| {
@@ -576,7 +626,7 @@ fn mxfp4BankCompleteFromFirst(map: anytype, layers: u16, first_moe_layer: u16) b
                 layer,
                 @tagName(projection),
             }) catch return false;
-            if (map.get(bias) != null) return false;
+            if (map.contains(bias)) return false;
         }
     }
     // A converter-produced pack has a dense layer zero. Seeing a switch bank
@@ -586,13 +636,13 @@ fn mxfp4BankCompleteFromFirst(map: anytype, layers: u16, first_moe_layer: u16) b
         for ([_]Projection{ .gate, .up, .down }) |projection| {
             for ([_]Part{ .weight, .scales }) |part| {
                 const key = mxfp4TensorKey(&buf, layer, projection, part) catch return false;
-                if (map.get(key) != null) return false;
+                if (map.contains(key)) return false;
             }
             const bias = std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.switch_mlp.{s}_proj.biases", .{
                 layer,
                 @tagName(projection),
             }) catch return false;
-            if (map.get(bias) != null) return false;
+            if (map.contains(bias)) return false;
         }
     }
     return true;
@@ -608,7 +658,7 @@ const IndividualMapState = struct {
 
 fn inspectMxfp4IndividualMap(
     layout: Layout,
-    map: anytype,
+    map: WeightMap,
     layers: u16,
     experts: ?u16,
     first_moe_layer: u16,
@@ -616,13 +666,13 @@ fn inspectMxfp4IndividualMap(
     var state: IndividualMapState = .{};
     var it = map.iterator();
     while (it.next()) |entry| {
-        switch (parseIndividualKey(layout, entry.key_ptr.*)) {
+        switch (parseIndividualKey(layout, entry.key)) {
             .not_family => {},
             .malformed => state.malformed = true,
             .valid => |parsed| {
                 state.seen = true;
                 state.max_expert = @max(state.max_expert, parsed.expert);
-                if (!mapValueIsString(entry.value_ptr.*)) state.malformed = true;
+                if (entry.value == null) state.malformed = true;
                 if (parsed.layer < first_moe_layer) state.dense_prefix = true;
                 if (parsed.layer >= layers or (experts != null and parsed.expert >= experts.?))
                     state.out_of_range = true;
@@ -634,7 +684,7 @@ fn inspectMxfp4IndividualMap(
 
 fn mxfp4IndividualBankCompleteFromFirst(
     layout: Layout,
-    map: anytype,
+    map: WeightMap,
     layers: u16,
     experts: ?u16,
     first_moe_layer: u16,
@@ -666,7 +716,7 @@ fn mxfp4IndividualBankCompleteFromFirst(
 
 const EXL3_PREFIXES = pack.EXL3_PREFIXES;
 
-fn exl3BankCompleteAny(map: anytype, prefix: []const u8, first_moe_layer: u16, layers: u16) bool {
+fn exl3BankCompleteAny(map: WeightMap, prefix: []const u8, first_moe_layer: u16, layers: u16) bool {
     if (first_moe_layer >= layers) return false;
     for (first_moe_layer..layers) |layer| {
         var buf: [192]u8 = undefined;
@@ -676,9 +726,9 @@ fn exl3BankCompleteAny(map: anytype, prefix: []const u8, first_moe_layer: u16, l
         var grouped: ?bool = null;
         var it = map.iterator();
         while (it.next()) |entry| {
-            const key = entry.key_ptr.*;
+            const key = entry.key;
             if (!std.mem.startsWith(u8, key, start)) continue;
-            if (!mapValueIsString(entry.value_ptr.*)) return false;
+            if (entry.value == null) return false;
             const name = gl.Name.parse(key[start.len..]) catch return false;
             if (grouped) |g| if (g != name.grouped) return false;
             grouped = name.grouped;
@@ -691,10 +741,10 @@ fn exl3BankCompleteAny(map: anytype, prefix: []const u8, first_moe_layer: u16, l
     return true;
 }
 
-fn hasAnyExl3KeyAny(map: anytype) bool {
+fn hasAnyExl3KeyAny(map: WeightMap) bool {
     var it = map.iterator();
     while (it.next()) |entry| {
-        const key = entry.key_ptr.*;
+        const key = entry.key;
         for (EXL3_PREFIXES) |prefix| {
             if (!std.mem.startsWith(u8, key, prefix)) continue;
             const at = std.mem.indexOf(u8, key, ".mlp.switch_mlp.") orelse continue;
@@ -705,22 +755,22 @@ fn hasAnyExl3KeyAny(map: anytype) bool {
     return false;
 }
 
-fn exl3LayerGroupedAny(map: anytype, prefix: []const u8, layer: u16) bool {
+fn exl3LayerGroupedAny(map: WeightMap, prefix: []const u8, layer: u16) bool {
     var buf: [192]u8 = undefined;
     for ([_][]const u8{ "trellis", "trellis_pm" }) |leaf| {
         const key = std.fmt.bufPrint(&buf, "{s}{d}.mlp.switch_mlp.gate_proj.g0.{s}", .{ prefix, layer, leaf }) catch return false;
-        if (map.get(key) != null) return true;
+        if (map.contains(key)) return true;
     }
     return false;
 }
 
-fn tileOrderOfAny(map: anytype) !expert_exl3.TileOrder {
+fn tileOrderOfAny(map: WeightMap) !expert_exl3.TileOrder {
     const marker = ".mlp.switch_mlp.";
     var seen_pack = false;
     var seen_major = false;
     var it = map.iterator();
     while (it.next()) |entry| {
-        const key = entry.key_ptr.*;
+        const key = entry.key;
         const at = std.mem.indexOf(u8, key, marker) orelse continue;
         const name = gl.Name.parse(key[at + marker.len ..]) catch continue;
         if (name.part != 0) continue;
@@ -730,7 +780,7 @@ fn tileOrderOfAny(map: anytype) !expert_exl3.TileOrder {
     return if (seen_major) .pair_major else .pack;
 }
 
-fn affineBankComplete(map: anytype, layers: u16) bool {
+fn affineBankComplete(map: WeightMap, layers: u16) bool {
     var buf: [192]u8 = undefined;
     for (0..layers) |layer| {
         for (0..component_count) |ci| {
@@ -741,43 +791,43 @@ fn affineBankComplete(map: anytype, layers: u16) bool {
     return true;
 }
 
-fn hasAnyAffineKey(map: anytype, layers: u16) bool {
+fn hasAnyAffineKey(map: WeightMap, layers: u16) bool {
     var buf: [192]u8 = undefined;
     for (0..layers) |layer| {
         for (0..component_count) |ci| {
             const key = tensorKey(&buf, @intCast(layer), @fromBackingInt(@intCast(ci))) catch return true;
-            if (map.get(key) != null) return true;
+            if (map.contains(key)) return true;
         }
     }
     return false;
 }
 
 /// Affine or MXFP4 routed keys beside an EXL3 bank: the pack is mixed.
-fn hasAnyAffineOrMxfp4ExpertKey(map: anytype, layers: u16) bool {
+fn hasAnyAffineOrMxfp4ExpertKey(map: WeightMap, layers: u16) bool {
     if (hasAnyMxfp4SplitKey(map, layers)) return true;
     return hasAnyAffineKey(map, layers);
 }
 
-fn hasAnyMxfp4SplitKey(map: anytype, layers: u16) bool {
+fn hasAnyMxfp4SplitKey(map: WeightMap, layers: u16) bool {
     var buf: [192]u8 = undefined;
     for (0..layers) |layer_usize| {
         const layer: u16 = @intCast(layer_usize);
         for ([_]Projection{ .gate, .up, .down }) |projection| {
             for ([_]Part{ .weight, .scales }) |part| {
                 const key = mxfp4TensorKey(&buf, layer, projection, part) catch return true;
-                if (map.get(key) != null) return true;
+                if (map.contains(key)) return true;
             }
             const bias = std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.switch_mlp.{s}_proj.biases", .{
                 layer,
                 @tagName(projection),
             }) catch return true;
-            if (map.get(bias) != null) return true;
+            if (map.contains(bias)) return true;
         }
     }
     return false;
 }
 
-fn hasAnyAlternativeExpertKey(map: anytype, layers: u16, include_mxfp4_split: bool) bool {
+fn hasAnyAlternativeExpertKey(map: WeightMap, layers: u16, include_mxfp4_split: bool) bool {
     if (include_mxfp4_split and hasAnyMxfp4SplitKey(map, layers)) return true;
     var buf: [192]u8 = undefined;
     for (0..layers) |layer_usize| {
@@ -785,13 +835,13 @@ fn hasAnyAlternativeExpertKey(map: anytype, layers: u16, include_mxfp4_split: bo
         for (0..component_count) |ci| {
             const c: Component = @fromBackingInt(@intCast(ci));
             const key = tensorKey(&buf, layer, c) catch return true;
-            if (map.get(key) != null) return true;
+            if (map.contains(key)) return true;
         }
     }
     return hasAnyExl3KeyAny(map);
 }
 
-fn layoutFromWeightMapWithFirstMoe(map: anytype, layers: u16, first_moe_layer: u16, mimo: bool) ?Layout {
+fn layoutFromWeightMapWithFirstMoe(map: WeightMap, layers: u16, first_moe_layer: u16, mimo: bool) ?Layout {
     if (layers == 0) return null;
     // Individual source keys are intentionally checked before every packed
     // layout. A complete bank beside any other routed bank is ambiguous.
@@ -833,11 +883,11 @@ fn layoutFromWeightMapWithFirstMoe(map: anytype, layers: u16, first_moe_layer: u
 }
 
 pub fn layoutFromWeightMapForFirstMoe(map: std.json.ObjectMap, layers: u16, first_moe_layer: u16) ?Layout {
-    return layoutFromWeightMapWithFirstMoe(map, layers, first_moe_layer, false);
+    return layoutFromWeightMapWithFirstMoe(WeightMap.fromJson(&map), layers, first_moe_layer, false);
 }
 
 pub fn layoutFromWeightMap(map: std.json.ObjectMap, layers: u16) ?Layout {
-    return layoutFromWeightMapWithFirstMoe(map, layers, 1, false);
+    return layoutFromWeightMapWithFirstMoe(WeightMap.fromJson(&map), layers, 1, false);
 }
 
 pub fn layoutFromIndexJsonWithFirstMoe(
@@ -864,21 +914,21 @@ pub fn layoutFromIndexJsonRange(
     if (parsed.value != .object) return null;
     const map = parsed.value.object.get("weight_map") orelse return null;
     if (map != .object) return null;
-    return layoutOfWeightMapRange(model_type, map.object, layers, first_moe_layer, last_moe_layer_excl);
+    return layoutOfWeightMapRange(model_type, WeightMap.fromJson(&map.object), layers, first_moe_layer, last_moe_layer_excl);
 }
 
-fn layoutOfWeightMap(model_type: []const u8, map: anytype, layers: u16, first_moe_layer: u16) ?Layout {
+fn layoutOfWeightMap(model_type: []const u8, map: WeightMap, layers: u16, first_moe_layer: u16) ?Layout {
     return layoutOfWeightMapRange(model_type, map, layers, first_moe_layer, null);
 }
 
-fn layoutOfWeightMapRange(model_type: []const u8, map: anytype, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) ?Layout {
+fn layoutOfWeightMapRange(model_type: []const u8, map: WeightMap, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) ?Layout {
     if (!isExpertStreamingArch(model_type)) return null;
     return layoutOfWeightMapForSource(expertSourceOf(model_type), map, layers, first_moe_layer, last_moe_layer_excl);
 }
 
 /// Resolves a checkpoint's routed-expert `Layout` from its weight map for a given `ExpertSource` capability
 /// and active MoE layer span `[first_moe_layer .. last_moe_layer_excl orelse layers)`.
-pub fn layoutOfWeightMapForSource(source: arch_config.ExpertSource, map: anytype, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) ?Layout {
+pub fn layoutOfWeightMapForSource(source: arch_config.ExpertSource, map: WeightMap, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) ?Layout {
     if (source == .none) return null;
     const moe_end = last_moe_layer_excl orelse layers;
     if (moe_end > layers) return null;
@@ -886,7 +936,7 @@ pub fn layoutOfWeightMapForSource(source: arch_config.ExpertSource, map: anytype
         if (exl3BankCompleteAny(map, EXL3_PREFIXES[2], first_moe_layer, moe_end)) {
             var it = map.iterator();
             while (it.next()) |entry| {
-                const key = entry.key_ptr.*;
+                const key = entry.key;
                 if (parseBf16IndividualKey(key) != .not_family) return null;
                 if (std.mem.startsWith(u8, key, EXL3_PREFIXES[2]) and std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null) {
                     const rest = key[EXL3_PREFIXES[2].len..];
@@ -916,7 +966,7 @@ pub fn layoutOfWeightMapForSource(source: arch_config.ExpertSource, map: anytype
         var key_buf: [96]u8 = undefined;
         for (first_moe_layer..moe_end) |l| for ([_][]const u8{ "gate_up_proj", "down_proj" }) |part| {
             const key = std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.experts.{s}", .{ l, part }) catch return null;
-            if (map.get(key) == null) return null;
+            if (!map.contains(key)) return null;
         };
         return .bf16_fused;
     }
@@ -961,7 +1011,7 @@ pub fn layoutOfCatalogRange(
     last_moe_layer_excl: ?u16,
 ) ?Layout {
     if (!isExpertStreamingArch(model_type) or !catalog.has_index) return null;
-    return layoutOfWeightMapRange(model_type, &catalog.weight_map, layers, first_moe_layer, last_moe_layer_excl);
+    return layoutOfWeightMapRange(model_type, WeightMap.fromCatalog(&catalog.weight_map), layers, first_moe_layer, last_moe_layer_excl);
 }
 
 pub fn layoutOfDirWithFirstMoe(
@@ -1244,7 +1294,7 @@ pub const QuantStore = struct {
         const first_layer = geometry.first_moe_layer;
         const moe_end = geometry.moeEnd();
         const exl3_prefix = blk: {
-            for (EXL3_PREFIXES) |prefix| if (exl3BankCompleteAny(weight_map, prefix, first_layer, moe_end)) break :blk prefix;
+            for (EXL3_PREFIXES) |prefix| if (exl3BankCompleteAny(WeightMap.fromCatalog(weight_map), prefix, first_layer, moe_end)) break :blk prefix;
             break :blk AFFINE_PREFIX;
         };
         if (chosen == .mxfp4_split) {
@@ -1276,12 +1326,12 @@ pub const QuantStore = struct {
         } else {
             var metadata_ready = false;
             if (chosen == .exl3_k4) {
-                store.tile_order = try tileOrderOfAny(weight_map);
+                store.tile_order = try tileOrderOfAny(WeightMap.fromCatalog(weight_map));
                 if (store.tile_order != geometry.tile_order) return error.Exl3TileOrderMismatch;
             }
             for (first_layer..moe_end) |layer_usize| {
                 const layer: u16 = @intCast(layer_usize);
-                if (chosen == .exl3_k4 and exl3LayerGroupedAny(weight_map, exl3_prefix, layer)) {
+                if (chosen == .exl3_k4 and exl3LayerGroupedAny(WeightMap.fromCatalog(weight_map), exl3_prefix, layer)) {
                     if (store.layer_groups.len == 0) {
                         store.layer_groups = try allocator.alloc(LayerGroups, geometry.layers);
                         @memset(store.layer_groups, .{});
@@ -1706,7 +1756,7 @@ fn openSource(allocator: std.mem.Allocator, list: *std.ArrayList(SourceFile), ca
 
 fn validateMxfp4IndividualMap(
     layout: Layout,
-    map: anytype,
+    map: WeightMap,
     geometry: Geometry,
 ) !void {
     const moe_end = geometry.moeEnd();
@@ -1739,7 +1789,7 @@ fn populateMxfp4IndividualStore(
     open_fds: bool,
 ) !void {
     const geometry = store.geometry;
-    try validateMxfp4IndividualMap(store.layout, &catalog.weight_map, geometry);
+    try validateMxfp4IndividualMap(store.layout, WeightMap.fromCatalog(&catalog.weight_map), geometry);
 
     var metadata_ready = false;
     var key_buf: [192]u8 = undefined;
@@ -2443,11 +2493,11 @@ test "bf16_split detection, trailing dense layer skipping, exact billing, and sp
     defer parsed.deinit();
     const map = parsed.value.object.get("weight_map").?.object;
 
-    try t.expectEqual(Layout.bf16_split, layoutOfWeightMapForSource(.split_bf16_banks, map, 6, 2, 5).?);
+    try t.expectEqual(Layout.bf16_split, layoutOfWeightMapForSource(.split_bf16_banks, WeightMap.fromJson(&map), 6, 2, 5).?);
     // Requiring layer 5 as MoE fails because trailing dense layer 5 has no routed bank.
-    try t.expect(layoutOfWeightMapForSource(.split_bf16_banks, map, 6, 2, null) == null);
+    try t.expect(layoutOfWeightMapForSource(.split_bf16_banks, WeightMap.fromJson(&map), 6, 2, null) == null);
     // Other sources never claim split_bf16_banks keys.
-    try t.expect(layoutOfWeightMapForSource(.fused_banks, map, 6, 2, 5) == null);
+    try t.expect(layoutOfWeightMapForSource(.fused_banks, WeightMap.fromJson(&map), 6, 2, 5) == null);
 
     // Key predicate matches only routed 3D banks, never router or dense MLP keys.
     try t.expect(isRoutedExpertKey(.bf16_split, "model.layers.3.moe.gate_proj.weight"));
@@ -2463,7 +2513,7 @@ test "bf16_split detection, trailing dense layer skipping, exact billing, and sp
     defer t.allocator.free(stray_json);
     const stray_parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, stray_json, .{});
     defer stray_parsed.deinit();
-    try t.expect(layoutOfWeightMapForSource(.split_bf16_banks, stray_parsed.value.object.get("weight_map").?.object, 6, 2, 5) == null);
+    try t.expect(layoutOfWeightMapForSource(.split_bf16_banks, WeightMap.fromJson(&stray_parsed.value.object.get("weight_map").?.object), 6, 2, 5) == null);
 
     // Open QuantStore and verify exact metadata, active layer range, billing, and byte readback.
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;

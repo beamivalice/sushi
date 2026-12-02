@@ -361,7 +361,7 @@ fn addPackImpl(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u
             d.add("model.safetensors.index.json", "absent");
         }
     }
-    var shards: std.ArrayList(struct { name: []u8, size: u64 }) = .empty;
+    var shards: std.ArrayList(ShardInfo) = .empty;
     defer {
         for (shards.items) |s| a.free(s.name);
         shards.deinit(a);
@@ -381,8 +381,8 @@ fn addPackImpl(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u
             else => {},
         }
     }
-    std.mem.sort(@TypeOf(shards.items[0]), shards.items, {}, struct {
-        fn less(_: void, x: @TypeOf(shards.items[0]), y: @TypeOf(shards.items[0])) bool {
+    std.mem.sort(ShardInfo, shards.items, {}, struct {
+        fn less(_: void, x: ShardInfo, y: ShardInfo) bool {
             return std.mem.lessThan(u8, x.name, y.name);
         }
     }.less);
@@ -392,7 +392,9 @@ fn addPackImpl(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u
     }
 }
 
-fn addSubdirShards(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, catalog: ?*const CheckpointCatalog, shards: anytype) !void {
+const ShardInfo = struct { name: []u8, size: u64 };
+
+fn addSubdirShards(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, catalog: ?*const CheckpointCatalog, shards: *std.ArrayList(ShardInfo)) !void {
     var sub = dir.openDir(io, name, .{ .iterate = true }) catch return;
     defer sub.close(io);
     var sit = sub.iterate();
@@ -403,7 +405,7 @@ fn addSubdirShards(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []co
     };
 }
 
-fn addShard(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, parent: []const u8, name: []const u8, is_symlink: bool, catalog: ?*const CheckpointCatalog, shards: anytype) !void {
+fn addShard(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, parent: []const u8, name: []const u8, is_symlink: bool, catalog: ?*const CheckpointCatalog, shards: *std.ArrayList(ShardInfo)) !void {
     if (!std.mem.endsWith(u8, name, ".safetensors")) return;
     const shown = if (parent.len == 0) try a.dupe(u8, name) else try std.fmt.allocPrint(a, "{s}/{s}", .{ parent, name });
     errdefer a.free(shown);

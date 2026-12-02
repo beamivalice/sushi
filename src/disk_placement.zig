@@ -337,6 +337,11 @@ pub fn ensureCacheRootSentinel(io: std.Io, base_dir: []const u8) bool {
 /// dirs never mix). 16 hex chars of XxHash64.
 /// Root-wide LRU sweep across sibling model fingerprints (never `keep_root`, which the tier's
 /// own `scan` owns), oldest first until they fit `sibling_budget`, plus index-less strays that
+// `layer` set: `path` is the entry's name inside that sibling's content-addressed layer.
+const SweepVictim = struct { path: []u8, bytes: u64, mtime: i128, layer: ?*prefix_vfs.Vfs = null };
+
+/// Sweeps sibling model roots under `base_dir` to keep total sibling usage under `sibling_budget`.
+/// Roots locked by another live process are skipped; index-less entry dirs are deleted if they
 /// are old enough to be crash leftovers. Best effort.
 pub fn sweepBase(
     allocator: std.mem.Allocator,
@@ -352,9 +357,7 @@ pub fn sweepBase(
     var base = std.Io.Dir.openDirAbsolute(io, base_dir, .{ .iterate = true }) catch return;
     defer base.close(io);
 
-    // `layer` set: `path` is the entry's name inside that sibling's content-addressed layer.
-    const Victim = struct { path: []u8, bytes: u64, mtime: i128, layer: ?*prefix_vfs.Vfs = null };
-    var victims = std.ArrayList(Victim).empty;
+    var victims = std.ArrayList(SweepVictim).empty;
     defer {
         for (victims.items) |v| allocator.free(v.path);
         victims.deinit(allocator);
@@ -434,8 +437,8 @@ pub fn sweepBase(
     if (strays > 0) log.info("  [disk-cache] swept {d} stray entry directories under {s}\n", .{ strays, base_dir });
     if (total <= sibling_budget) return;
 
-    std.mem.sort(Victim, victims.items, {}, struct {
-        fn lt(_: void, a: Victim, b: Victim) bool {
+    std.mem.sort(SweepVictim, victims.items, {}, struct {
+        fn lt(_: void, a: SweepVictim, b: SweepVictim) bool {
             return a.mtime < b.mtime;
         }
     }.lt);
@@ -465,7 +468,7 @@ fn openLayer(allocator: std.mem.Allocator, io: std.Io, root_abs: []const u8) ?*p
 
 /// The plain-file sweep of one root's entries, on its content-addressed layer: an index-less entry old enough is a
 /// stray and goes now; every other entry becomes a victim. Returns the strays removed.
-fn sweepLayer(allocator: std.mem.Allocator, v: *prefix_vfs.Vfs, victims: anytype, total: *u64) usize {
+fn sweepLayer(allocator: std.mem.Allocator, v: *prefix_vfs.Vfs, victims: *std.ArrayList(SweepVictim), total: *u64) usize {
     const ents = v.iterate(allocator, "") catch return 0;
     defer prefix_vfs.Vfs.freeEntries(allocator, ents);
     var seen = std.AutoHashMap(u64, void).init(allocator);

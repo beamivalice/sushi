@@ -79,7 +79,7 @@ test "a resident qwen4_exp decodes rows of one forward without padding; a stream
     const hw_cap: usize = @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
     var cfg = std.mem.zeroes(model_mod.ModelConfig);
     cfg.model_type = "qwen4_exp";
-    try testing.expect(qwen4_config.supportsBatchedRows(cfg));
+    try testing.expect(qwen4_config.supportsBatchedRows(&cfg));
     // Legacy MLX load stays capped at 16 rows on NAX (8 on SIMD).
     try testing.expectEqual(@min(hw_cap, @as(usize, @intCast(@import("qwen4_common.zig").MLX_JOINED_MAX_ROWS))), batchGroupCap(&cfg));
     // Cooler STQ load widens to full hardware joined-row cap (32 on M5 NAX, 8 on SIMD).
@@ -89,7 +89,7 @@ test "a resident qwen4_exp decodes rows of one forward without padding; a stream
     try testing.expectEqual(hw_cap, batchGroupCap(&cfg));
     // A streamed Qwen4 pack has no joined rows: Cooler stays at 1 row while MLX keeps the padded batch.
     cfg.expert_streaming = true;
-    try testing.expect(!qwen4_config.supportsBatchedRows(cfg));
+    try testing.expect(!qwen4_config.supportsBatchedRows(&cfg));
     try testing.expectEqual(@as(usize, 1), batchGroupCap(&cfg));
     cooler_side.forTest(&cfg, false);
     try testing.expectEqual(MAX_BATCH_GROUP, batchGroupCap(&cfg));
@@ -300,7 +300,7 @@ test "a GDN trunk is batchable AND is not clamped by the server's concurrency ga
     var cfg = std.mem.zeroes(model_mod.ModelConfig);
     cfg.model_type = "qwen4_exp";
     cfg.full_attention_interval = 4;
-    try testing.expect(qwen4_config.supportsBatchedGdnDecode(cfg));
+    try testing.expect(qwen4_config.supportsBatchedGdnDecode(&cfg));
 
     // The server's startup line, /props and /v1/models read this one predicate.
     try testing.expect(configBatchesDecode(&cfg));
@@ -314,13 +314,13 @@ test "supportsBatchedGdnDecode refuses every arch the batched GDN path does not 
         kda.model_type = "glm5_next";
         kda.full_attention_interval = 4;
         kda.kda_vector_gate = true;
-        try testing.expect(!qwen4_config.supportsBatchedGdnDecode(kda));
+        try testing.expect(!qwen4_config.supportsBatchedGdnDecode(&kda));
     }
     {
         // Pure attention: not a GDN trunk at all, rides the standard kernel.
         var dense = std.mem.zeroes(model_mod.ModelConfig);
         dense.model_type = "not_a_served_arch";
-        try testing.expect(!qwen4_config.supportsBatchedGdnDecode(dense));
+        try testing.expect(!qwen4_config.supportsBatchedGdnDecode(&dense));
     }
     {
         // qwen4_exp: MoE, but every per-slot piece is on the SSMCacheEntry.
@@ -329,7 +329,7 @@ test "supportsBatchedGdnDecode refuses every arch the batched GDN path does not 
         q4.full_attention_interval = 4;
         q4.num_experts = 256;
         q4.num_experts_per_tok = 8;
-        try testing.expect(qwen4_config.supportsBatchedGdnDecode(q4));
+        try testing.expect(qwen4_config.supportsBatchedGdnDecode(&q4));
     }
 }
 

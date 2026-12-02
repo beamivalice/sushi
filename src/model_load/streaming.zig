@@ -135,7 +135,7 @@ pub fn ramDefaultFromGeometryWithCedable(
             };
         }
         beside = bills.defaultRequestBill(config) +| encode;
-        break :blk streaming_budget_mod.ramDefaultBudget(tier, resident_need, beside, limits, plan);
+        break :blk streaming_budget_mod.ramDefaultBudget(tier, resident_need, beside, limits, streaming_budget_mod.NeedPlanner.from(streaming_budget_mod.PreparedBudgetPlanner, &plan));
     };
     const budget = settle orelse return unbound;
     var reader = PreflightReader{ .io = io, .config = config, .cedable_bytes = cedable_bytes };
@@ -149,7 +149,7 @@ pub fn ramDefaultFromGeometryWithCedable(
     var give_up_buf: [320]u8 = undefined;
     const gave_up = settled.giveUpLine(&give_up_buf);
     if (gave_up.len > 0) log.info("[expert-stream] {s}\n", .{gave_up});
-    return streaming_budget_mod.ramDefaultAtLoad(tier, resident_need, beside, limits, plan, reader.readings);
+    return streaming_budget_mod.ramDefaultAtLoad(tier, resident_need, beside, limits, streaming_budget_mod.BudgetPlanSource.from(streaming_budget_mod.PreparedBudgetPlanner, &plan), reader.readings);
 }
 
 /// The budget a DeepSeek load takes from its Mac's RAM tier. The planner is asked what holding every routed expert
@@ -291,12 +291,13 @@ pub fn ssdBudgetBelowRefusalFromGeometry(
     vision: bool,
     assistant: u64,
 ) []const u8 {
-    const floor = bills_refusal.smallestBudgetGb(budget.bytes >> 30, streaming_budget_mod.PreparedPlanFloor{
+    const floor_plan = streaming_budget_mod.PreparedPlanFloor{
         .config = config,
         .geom = if (geom) |g| g.* else null,
         .vision = vision,
         .assistant = assistant,
-    });
+    };
+    const floor = bills_refusal.smallestBudgetGb(budget.bytes >> 30, bills_refusal.FloorPlanner.from(streaming_budget_mod.PreparedPlanFloor, &floor_plan));
     return bills_refusal.ssdBudgetBelowText(buf, budget.bytes >> 30, floor, switch (budget.origin) {
         .flag => .flag,
         .ram_default => .ram_default,
@@ -941,12 +942,13 @@ test "StreamingGeometry: budget bisection & solveMemoryBudgetForPack run in-memo
     const top_budget: u64 = 64 << 30;
     const need_16 = planner_fast.needAt(16 << 30).?;
     const fits_fast = streaming_budget_mod.streamedBudgetThatFits(top_budget, need_16, planner_fast);
-    const floor_fast = bills_refusal.smallestBudgetGb(0, streaming_budget_mod.PreparedPlanFloor{
+    const floor_plan = streaming_budget_mod.PreparedPlanFloor{
         .config = &cfg,
         .geom = geom,
         .vision = false,
         .assistant = 0,
-    });
+    };
+    const floor_fast = bills_refusal.smallestBudgetGb(0, bills_refusal.FloorPlanner.from(streaming_budget_mod.PreparedPlanFloor, &floor_plan));
     const plan_fast = try streaming_budget_mod.planFromGeometry(&geom, &cfg, 16 << 30, false, 0, false);
 
     const pack_from_geom = streaming_budget_mod.packFromGeometry(&geom, &cfg, 0);

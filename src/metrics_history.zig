@@ -99,7 +99,7 @@ fn sample(t: i64) Sample {
     return .{ .t_ms = t, .gen_tokens = @intCast(t), .prefill_tokens = 0, .mlx_active = 0, .mlx_cache = 0, .memory_mb = 1, .gpu_pct = 2, .gpu_mhz = 1200, .running = 3, .waiting = 4, .prefilling = 5, .batched = 6 };
 }
 
-fn rendered(ring: anytype, since: i64) !std.json.Parsed(std.json.Value) {
+fn rendered(comptime cap: usize, ring: *Ring(cap), since: i64) !std.json.Parsed(std.json.Value) {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try out.writer.writeAll("{");
@@ -112,7 +112,7 @@ test "metrics history: a ring keeps the newest capacity samples, oldest first, a
     var ring: Ring(4) = .{};
     for (1..7) |i| ring.push(testing.io, sample(@as(i64, @intCast(i)) * 1000));
     try testing.expectEqual(@as(usize, 4), ring.len);
-    const parsed = try rendered(&ring, 0);
+    const parsed = try rendered(4, &ring, 0);
     defer parsed.deinit();
     const rows = parsed.value.object.get("history").?.object.get("samples").?.array.items;
     try testing.expectEqual(@as(usize, 4), rows.len);
@@ -127,17 +127,17 @@ test "metrics history: a ring keeps the newest capacity samples, oldest first, a
 test "metrics history: since returns only later samples, an empty ring and a future time return none" {
     var ring: Ring(8) = .{};
     {
-        const parsed = try rendered(&ring, 0);
+        const parsed = try rendered(8, &ring, 0);
         defer parsed.deinit();
         try testing.expectEqual(@as(usize, 0), parsed.value.object.get("history").?.object.get("samples").?.array.items.len);
     }
     for (1..6) |i| ring.push(testing.io, sample(@as(i64, @intCast(i)) * 1000));
-    const mid = try rendered(&ring, 3000);
+    const mid = try rendered(8, &ring, 3000);
     defer mid.deinit();
     const rows = mid.value.object.get("history").?.object.get("samples").?.array.items;
     try testing.expectEqual(@as(usize, 2), rows.len);
     try testing.expectEqual(@as(i64, 4000), rows[0].array.items[0].integer);
-    const future = try rendered(&ring, 9000);
+    const future = try rendered(8, &ring, 9000);
     defer future.deinit();
     try testing.expectEqual(@as(usize, 0), future.value.object.get("history").?.object.get("samples").?.array.items.len);
 }
@@ -145,7 +145,7 @@ test "metrics history: since returns only later samples, an empty ring and a fut
 test "metrics history: started_ms is the first sample's time and survives the ring wrapping" {
     var ring: Ring(2) = .{};
     for (1..5) |i| ring.push(testing.io, sample(@as(i64, @intCast(i)) * 1000));
-    const parsed = try rendered(&ring, 0);
+    const parsed = try rendered(2, &ring, 0);
     defer parsed.deinit();
     try testing.expectEqual(@as(i64, 1000), parsed.value.object.get("history").?.object.get("started_ms").?.integer);
 }
@@ -154,7 +154,7 @@ test "metrics history: started_ms is the process start, not the late first sampl
     var ring: Ring(4) = .{};
     ring.markStarted(testing.io, 500);
     ring.push(testing.io, sample(90_000));
-    const parsed = try rendered(&ring, 0);
+    const parsed = try rendered(4, &ring, 0);
     defer parsed.deinit();
     try testing.expectEqual(@as(i64, 500), parsed.value.object.get("history").?.object.get("started_ms").?.integer);
 }

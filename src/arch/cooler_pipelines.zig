@@ -683,8 +683,10 @@ pub fn savePlanEnvelope(a: std.mem.Allocator, env: manifest.PlanEnvelope) void {
     state.savePlanEnvelope(a, env);
 }
 
+const WideCache = @import("../tensor/plan/probe_driver.zig").WideCache;
+
 /// Collects a `wide_cache` map (`usize -> plan_region.Need`) into a deterministically sorted slice for serialization.
-pub fn collectWideEntries(a: std.mem.Allocator, map: anytype) ![]manifest.WideEntry {
+pub fn collectWideEntries(a: std.mem.Allocator, map: *const WideCache) ![]manifest.WideEntry {
     var list: std.ArrayList(manifest.WideEntry) = .empty;
     errdefer list.deinit(a);
     var it = map.iterator();
@@ -704,7 +706,7 @@ pub fn collectWideEntries(a: std.mem.Allocator, map: anytype) ![]manifest.WideEn
 }
 
 /// Populates a `wide_cache` map (`usize -> plan_region.Need`) from decoded envelope entries.
-pub fn restoreWideEntries(a: std.mem.Allocator, map: anytype, entries: []const manifest.WideEntry) !void {
+pub fn restoreWideEntries(a: std.mem.Allocator, map: *WideCache, entries: []const manifest.WideEntry) !void {
     for (entries) |w| {
         const rows = std.math.cast(usize, w.rows) orelse continue;
         try map.put(a, rows, .{ .scratch = w.need.scratch, .host = w.need.host });
@@ -774,7 +776,7 @@ pub fn saveCachedEnvelope(
     envelope_key: ?[32]u8,
     narrow: @import("../tensor/plan/plan_region.zig").Need,
     encode: @import("../tensor/plan/plan_region.zig").Need,
-    wide_cache: anytype,
+    wide_cache: *const WideCache,
     extra: []const u8,
     dirty: *bool,
 ) void {

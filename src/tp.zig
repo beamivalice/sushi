@@ -345,11 +345,12 @@ pub fn init(allocator: std.mem.Allocator) !void {
         const hs = rpc.Handshake.init(rs.rank, rs.size, cfg_digest);
         const SideAdapter = struct {
             g: *jaccl.JacclGroup,
-            pub fn allGather(self: @This(), src: []const u8, dst: []u8) !void {
+            pub fn allGather(self: *@This(), src: []const u8, dst: []u8) !void {
                 return self.g.sideAllGather(src, dst);
             }
         };
-        rpc.exchangeHandshake(SideAdapter{ .g = &grp.? }, hs) catch |err| {
+        var side = SideAdapter{ .g = &grp.? };
+        rpc.exchangeHandshake(rpc.Channel.from(SideAdapter, &side), hs) catch |err| {
             log.err("[tp] startup handshake failed (rank {d}/{d}): {s}\n", .{ rs.rank, rs.size, @errorName(err) });
             return err;
         };

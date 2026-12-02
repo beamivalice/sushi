@@ -3,6 +3,7 @@
 //! with native subnet-bound TCP coordinator, EINTR/deadline handling, and JACCL_ORDERED_RS=1.
 const std = @import("std");
 const log = @import("../log.zig");
+const rpc = @import("rpc.zig");
 
 pub const c = @import("ibv_shim");
 
@@ -1118,35 +1119,215 @@ fn fitsFourExchange(payload: usize, capacity: usize) bool {
     return payload <= std.mem.alignBackward(usize, capacity, four_exchange_alignment);
 }
 
+const MeshPeer = struct {
+    ctx: *anyopaque,
+    recv_data_fn: *const fn (*anyopaque, u8) [*]const u8,
+    arrived_len_fn: *const fn (*anyopaque) usize,
+    pending_sends_fn: *const fn (*anyopaque) usize,
+    post_recv_bytes_fn: *const fn (*anyopaque, usize, usize) anyerror!void,
+    announce_ready_fn: *const fn (*anyopaque) anyerror!void,
+    await_ready_fn: *const fn (*anyopaque, ?*[PIPELINE]usize) anyerror!void,
+    poll_events_fn: *const fn (*anyopaque, ?*[PIPELINE]usize) anyerror!usize,
+    pop_arrived_fn: *const fn (*anyopaque) ?ArrivedRecv,
+
+    fn from(comptime T: type, ptr: *T) MeshPeer {
+        const Adapter = struct {
+            fn recvData(ctx: *anyopaque, slot: u8) [*]const u8 {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.recv_pool[slot].data;
+            }
+            fn arrivedLen(ctx: *anyopaque) usize {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.arrived_len;
+            }
+            fn pendingSends(ctx: *anyopaque) usize {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.pending_sends;
+            }
+            fn postRecvBytes(ctx: *anyopaque, slot: usize, bytes: usize) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.postRecvBytes(slot, bytes);
+            }
+            fn announceReady(ctx: *anyopaque) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.announceReady();
+            }
+            fn awaitReady(ctx: *anyopaque, done: ?*[PIPELINE]usize) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.awaitReady(done);
+            }
+            fn pollEvents(ctx: *anyopaque, done: ?*[PIPELINE]usize) anyerror!usize {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.pollEvents(done);
+            }
+            fn popArrived(ctx: *anyopaque) ?ArrivedRecv {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.popArrived();
+            }
+        };
+        return .{
+            .ctx = @ptrCast(ptr),
+            .recv_data_fn = Adapter.recvData,
+            .arrived_len_fn = Adapter.arrivedLen,
+            .pending_sends_fn = Adapter.pendingSends,
+            .post_recv_bytes_fn = Adapter.postRecvBytes,
+            .announce_ready_fn = Adapter.announceReady,
+            .await_ready_fn = Adapter.awaitReady,
+            .poll_events_fn = Adapter.pollEvents,
+            .pop_arrived_fn = Adapter.popArrived,
+        };
+    }
+
+    fn postRecvBytes(self: MeshPeer, slot: usize, bytes: usize) !void {
+        return self.post_recv_bytes_fn(self.ctx, slot, bytes);
+    }
+    fn announceReady(self: MeshPeer) !void {
+        return self.announce_ready_fn(self.ctx);
+    }
+    fn awaitReady(self: MeshPeer, done: ?*[PIPELINE]usize) !void {
+        return self.await_ready_fn(self.ctx, done);
+    }
+    fn pollEvents(self: MeshPeer, done: ?*[PIPELINE]usize) !usize {
+        return self.poll_events_fn(self.ctx, done);
+    }
+    fn popArrived(self: MeshPeer) ?ArrivedRecv {
+        return self.pop_arrived_fn(self.ctx);
+    }
+};
+
+const FourExchangeHost = struct {
+    ctx: *anyopaque,
+    rank: usize,
+    peers: []const MeshPeer,
+    drain_wire_sends_fn: *const fn (*anyopaque, usize) anyerror!void,
+    send_buf_slice_fn: *const fn (*anyopaque, usize, usize) []u8,
+    post_send_all_bytes_fn: *const fn (*anyopaque, usize, usize, usize) anyerror!void,
+
+    fn from(comptime T: type, ptr: *T, peers: []const MeshPeer) FourExchangeHost {
+        const Adapter = struct {
+            fn drainWireSends(ctx: *anyopaque, w: usize) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.drainWireSends(w);
+            }
+            fn sendBufSlice(ctx: *anyopaque, w: usize, slot: usize) []u8 {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                const b = self.sendBuf(w, slot);
+                return b.data[0..b.num_bytes];
+            }
+            fn postSendAllBytes(ctx: *anyopaque, w: usize, slot: usize, bytes: usize) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.postSendAllBytes(w, slot, bytes);
+            }
+        };
+        return .{
+            .ctx = @ptrCast(ptr),
+            .rank = ptr.rank,
+            .peers = peers,
+            .drain_wire_sends_fn = Adapter.drainWireSends,
+            .send_buf_slice_fn = Adapter.sendBufSlice,
+            .post_send_all_bytes_fn = Adapter.postSendAllBytes,
+        };
+    }
+};
+
+const FixedPeer = struct {
+    ctx: *anyopaque,
+    failure: ?*FailureState,
+    recv_data_fn: *const fn (*anyopaque, u8) [*]const u8,
+    arrived_len_fn: *const fn (*anyopaque) usize,
+    pending_sends_fn: *const fn (*anyopaque) usize,
+    post_recv_bytes_fn: *const fn (*anyopaque, usize, usize) anyerror!void,
+    post_send_bytes_fn: *const fn (*anyopaque, *const SharedBuffer, usize, u64) anyerror!void,
+    poll_events_fn: *const fn (*anyopaque, ?*[PIPELINE]usize) anyerror!usize,
+    pop_arrived_fn: *const fn (*anyopaque) ?ArrivedRecv,
+
+    fn from(comptime T: type, ptr: *T) FixedPeer {
+        const Adapter = struct {
+            fn recvData(ctx: *anyopaque, slot: u8) [*]const u8 {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.recv_pool[slot].data;
+            }
+            fn arrivedLen(ctx: *anyopaque) usize {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.arrived_len;
+            }
+            fn pendingSends(ctx: *anyopaque) usize {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.pending_sends;
+            }
+            fn postRecvBytes(ctx: *anyopaque, slot: usize, bytes: usize) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.postRecvBytes(slot, bytes);
+            }
+            fn postSendBytes(ctx: *anyopaque, tx: *const SharedBuffer, bytes: usize, wr_id: u64) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.postSendBytes(tx, bytes, wr_id);
+            }
+            fn pollEvents(ctx: *anyopaque, done: ?*[PIPELINE]usize) anyerror!usize {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.pollEvents(done);
+            }
+            fn popArrived(ctx: *anyopaque) ?ArrivedRecv {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.popArrived();
+            }
+        };
+        return .{
+            .ctx = @ptrCast(ptr),
+            .failure = if (comptime @hasField(T, "failure")) ptr.failure else null,
+            .recv_data_fn = Adapter.recvData,
+            .arrived_len_fn = Adapter.arrivedLen,
+            .pending_sends_fn = Adapter.pendingSends,
+            .post_recv_bytes_fn = Adapter.postRecvBytes,
+            .post_send_bytes_fn = Adapter.postSendBytes,
+            .poll_events_fn = Adapter.pollEvents,
+            .pop_arrived_fn = Adapter.popArrived,
+        };
+    }
+
+    fn postRecvBytes(self: FixedPeer, slot: usize, bytes: usize) !void {
+        return self.post_recv_bytes_fn(self.ctx, slot, bytes);
+    }
+    fn postSendBytes(self: FixedPeer, tx: *const SharedBuffer, bytes: usize, wr_id: u64) !void {
+        return self.post_send_bytes_fn(self.ctx, tx, bytes, wr_id);
+    }
+    fn pollEvents(self: FixedPeer, done: ?*[PIPELINE]usize) !usize {
+        return self.poll_events_fn(self.ctx, done);
+    }
+    fn popArrived(self: FixedPeer) ?ArrivedRecv {
+        return self.pop_arrived_fn(self.ctx);
+    }
+};
+
 /// Every peer posts its receives and announces them before any rank waits for readiness or sends.
-fn prepareMeshReceives(peers: anytype, rank: usize, chunks: usize, bytes: usize) !void {
+fn prepareMeshReceives(peers: []const MeshPeer, rank: usize, chunks: usize, bytes: usize) !void {
     std.debug.assert(chunks <= PIPELINE);
-    for (peers, 0..) |*conn, peer| {
+    for (peers, 0..) |conn, peer| {
         if (peer == rank) continue;
         for (0..chunks) |slot| try conn.postRecvBytes(slot, bytes);
         try conn.announceReady();
     }
-    for (peers, 0..) |*conn, peer| {
+    for (peers, 0..) |conn, peer| {
         if (peer != rank) try conn.awaitReady(null);
     }
 }
 
 /// One padded payload to each of three peers, then a rank-ordered BF16 sum or a gather.
-fn exchangeFour(comptime op: enum { bf16_sum, gather }, self: anytype, w: usize, input: []const u8, out: [*]u8) !void {
-    try self.drainWireSends(w);
-    const local = self.sendBuf(w, 0);
-    if (!fitsFourExchange(input.len, local.num_bytes)) return error.JacclSendTooLarge;
+fn exchangeFour(comptime op: enum { bf16_sum, gather }, host: FourExchangeHost, w: usize, input: []const u8, out: [*]u8) !void {
+    try host.drain_wire_sends_fn(host.ctx, w);
+    const local = host.send_buf_slice_fn(host.ctx, w, 0);
+    if (!fitsFourExchange(input.len, local.len)) return error.JacclSendTooLarge;
     const bytes = std.mem.alignForward(usize, input.len, four_exchange_alignment);
-    @memcpy(local.data[0..input.len], input);
-    @memset(local.data[input.len..bytes], 0);
+    @memcpy(local[0..input.len], input);
+    @memset(local[input.len..bytes], 0);
     var parts: [4][*]const u8 = undefined;
-    parts[self.rank] = local.data;
-    try prepareMeshReceives(self.conns[w], self.rank, 1, bytes);
-    try self.postSendAllBytes(w, 0, bytes);
-    for (self.conns[w], 0..) |*conn, p| {
-        if (p == self.rank) continue;
-        while (conn.arrived_len == 0 or conn.pending_sends != 0) _ = try conn.pollEvents(null);
-        parts[p] = conn.recv_pool[conn.popArrived().?.slot].data;
+    parts[host.rank] = local.ptr;
+    try prepareMeshReceives(host.peers, host.rank, 1, bytes);
+    try host.post_send_all_bytes_fn(host.ctx, w, 0, bytes);
+    for (host.peers, 0..) |conn, p| {
+        if (p == host.rank) continue;
+        while (conn.arrived_len_fn(conn.ctx) == 0 or conn.pending_sends_fn(conn.ctx) != 0) _ = try conn.pollEvents(null);
+        parts[p] = conn.recv_data_fn(conn.ctx, conn.popArrived().?.slot);
     }
     switch (op) {
         .bf16_sum => c.ibv_shim_bf16_sum4(@ptrCast(@alignCast(parts[0])), @ptrCast(@alignCast(parts[1])), @ptrCast(@alignCast(parts[2])), @ptrCast(@alignCast(parts[3])), @ptrCast(@alignCast(out)), input.len / 2),
@@ -1157,7 +1338,7 @@ fn exchangeFour(comptime op: enum { bf16_sum, gather }, self: anytype, w: usize,
 /// One BF16 hidden row (5,120 elements): the size every decode layer sum carries.
 const fixed_sum_bytes = 10240;
 
-fn allFixedQueuesReady(channel: anytype, local_error: ?anyerror) !bool {
+fn allFixedQueuesReady(channel: rpc.Channel, local_error: ?anyerror) !bool {
     const ready = [1]u8{@intFromBool(local_error == null)};
     var peers: [4]u8 = undefined;
     try channel.allGather(&ready, &peers);
@@ -1165,33 +1346,29 @@ fn allFixedQueuesReady(channel: anytype, local_error: ?anyerror) !bool {
     return std.mem.indexOfScalar(u8, &peers, 0) == null;
 }
 
-fn primeFixedReceives(conn: anytype) !void {
+fn primeFixedReceives(conn: FixedPeer) !void {
     for (0..2) |slot| try conn.postRecvBytes(slot, fixed_sum_bytes);
 }
 
-fn fixedFailureLatched(peers: anytype, rank: usize) bool {
-    for (peers, 0..) |*conn, peer| {
+fn fixedFailureLatched(peers: []const FixedPeer, rank: usize) bool {
+    for (peers, 0..) |conn, peer| {
         if (peer == rank) continue;
-        if (@hasField(@TypeOf(conn.*), "failure")) {
-            if (conn.failure) |f| if (f.isFailed() or f.isCancelled()) return true;
-        }
+        if (conn.failure) |f| if (f.isFailed() or f.isCancelled()) return true;
     }
     return false;
 }
 
-fn latchFixedFailure(peers: anytype, rank: usize) void {
-    for (peers, 0..) |*conn, peer| {
+fn latchFixedFailure(peers: []const FixedPeer, rank: usize) void {
+    for (peers, 0..) |conn, peer| {
         if (peer == rank) continue;
-        if (@hasField(@TypeOf(conn.*), "failure")) {
-            if (conn.failure) |f| f.failed.store(true, .release);
-        }
+        if (conn.failure) |f| f.failed.store(true, .release);
     }
 }
 
-fn drainFixedSends(peers: anytype, rank: usize) void {
-    for (peers, 0..) |*conn, peer| {
+fn drainFixedSends(peers: []const FixedPeer, rank: usize) void {
+    for (peers, 0..) |conn, peer| {
         if (peer == rank) continue;
-        while (conn.pending_sends > 0) {
+        while (conn.pending_sends_fn(conn.ctx) > 0) {
             _ = conn.pollEvents(null) catch break;
         }
     }
@@ -1199,19 +1376,19 @@ fn drainFixedSends(peers: anytype, rank: usize) void {
 
 /// Sends with no readiness credit: each peer keeps two receives posted, and a slot is re-posted after its
 /// reduction and before this rank's next send, which is what lets a peer advance one more sum.
-fn sumFourFixed(peers: anytype, rank: usize, tx: *SharedBuffer, input: []const u8, out: [*]u8) !void {
+fn sumFourFixed(peers: []const FixedPeer, rank: usize, tx: *SharedBuffer, input: []const u8, out: [*]u8) !void {
     std.debug.assert(input.len == fixed_sum_bytes);
     if (fixedFailureLatched(peers, rank)) return error.JacclPeerFailed;
     @memcpy(tx.data[0..fixed_sum_bytes], input);
     var parts: [4][*]const u16 = undefined;
     var slots: [4]u8 = undefined;
     parts[rank] = @ptrCast(@alignCast(tx.data));
-    for (peers, 0..) |*conn, peer| {
+    for (peers, 0..) |conn, peer| {
         if (peer != rank) try conn.postSendBytes(tx, fixed_sum_bytes, SEND_WR << 16);
     }
-    for (peers, 0..) |*conn, peer| {
+    for (peers, 0..) |conn, peer| {
         if (peer == rank) continue;
-        while (conn.arrived_len == 0 or conn.pending_sends != 0) _ = try conn.pollEvents(null);
+        while (conn.arrived_len_fn(conn.ctx) == 0 or conn.pending_sends_fn(conn.ctx) != 0) _ = try conn.pollEvents(null);
         const msg = conn.popArrived().?;
         if (msg.byte_len != fixed_sum_bytes or msg.slot >= 2) {
             // Drain subsequent peers' in-flight sends referencing `tx` before latching failure.
@@ -1219,11 +1396,11 @@ fn sumFourFixed(peers: anytype, rank: usize, tx: *SharedBuffer, input: []const u
             latchFixedFailure(peers, rank);
             return error.JacclUnexpectedFixedSum;
         }
-        parts[peer] = @ptrCast(@alignCast(conn.recv_pool[msg.slot].data));
+        parts[peer] = @ptrCast(@alignCast(conn.recv_data_fn(conn.ctx, msg.slot)));
         slots[peer] = msg.slot;
     }
     c.ibv_shim_bf16_sum4(parts[0], parts[1], parts[2], parts[3], @ptrCast(@alignCast(out)), fixed_sum_bytes / 2);
-    for (peers, 0..) |*conn, peer| {
+    for (peers, 0..) |conn, peer| {
         if (peer != rank) try conn.postRecvBytes(slots[peer], fixed_sum_bytes);
     }
 }
@@ -1432,7 +1609,7 @@ pub const MeshGroup = struct {
         for (peers, 0..) |*conn, peer| {
             if (peer == self.rank) continue;
             try conn.qpRtrRts(&all[peer][self.rank]);
-            try primeFixedReceives(conn);
+            try primeFixedReceives(FixedPeer.from(Connection, conn));
         }
     }
 
@@ -1447,13 +1624,14 @@ pub const MeshGroup = struct {
         defer if (self.fixed_sum_peers == null) {
             if (peers) |p| self.closeFixedPeers(p);
         };
-        if (try allFixedQueuesReady(&self.side_channel, local_error)) {
+        const side_ch = rpc.Channel.from(TcpSideChannel, &self.side_channel);
+        if (try allFixedQueuesReady(side_ch, local_error)) {
             var all: [4][4]c.ibv_shim_dest = undefined;
             try self.side_channel.allGather(std.mem.asBytes(&local), std.mem.asBytes(&all));
             self.connectFixedPeers(peers.?, &all) catch |err| {
                 local_error = err;
             };
-            if (try allFixedQueuesReady(&self.side_channel, local_error)) {
+            if (try allFixedQueuesReady(side_ch, local_error)) {
                 const timeout_ns = self.conns[0][if (self.rank == 0) 1 else 0].timeout_ns;
                 for (peers.?) |*conn| {
                     conn.failure = self.failure;
@@ -1470,7 +1648,11 @@ pub const MeshGroup = struct {
     pub fn deinit(self: *MeshGroup) void {
         const skip_drain = self.failure.isFailed() or self.failure.isCancelled();
         if (self.fixed_sum_peers) |peers| {
-            if (!skip_drain) drainFixedSends(peers, self.rank);
+            if (!skip_drain) {
+                var fixed_peers: [4]FixedPeer = undefined;
+                for (peers, 0..) |*cn, i| fixed_peers[i] = FixedPeer.from(Connection, cn);
+                drainFixedSends(&fixed_peers, self.rank);
+            }
             self.closeFixedPeers(peers);
         }
         if (!skip_drain) {
@@ -1563,7 +1745,9 @@ pub const MeshGroup = struct {
         if (dt == .bf16 and total_bytes == fixed_sum_bytes) {
             if (self.fixed_sum_peers) |peers| {
                 try self.drainWireSends(0);
-                return sumFourFixed(peers, self.rank, self.sendBuf(0, 0), in_ptr[0..total_bytes], out_ptr);
+                var fixed_peers: [4]FixedPeer = undefined;
+                for (peers, 0..) |*cn, i| fixed_peers[i] = FixedPeer.from(Connection, cn);
+                return sumFourFixed(&fixed_peers, self.rank, self.sendBuf(0, 0), in_ptr[0..total_bytes], out_ptr);
             }
         }
         if (self.n_wires > 1 and total_bytes >= MESH_MULTI_WIRE_MIN_BYTES) {
@@ -1627,7 +1811,11 @@ pub const MeshGroup = struct {
         const elem_b = dt.elemBytes();
         const n_bytes = count * elem_b;
         if (self.size == 2 and n_bytes <= MAX_BUFFER_SIZE) return self.allReduceTwoRankSingleChunk(dt, w, in_ptr, out_ptr, count);
-        if (dt == .bf16 and self.size == 4 and n_bytes <= MESH_RS_MIN_BYTES) return exchangeFour(.bf16_sum, self, w, in_ptr[0..n_bytes], out_ptr);
+        if (dt == .bf16 and self.size == 4 and n_bytes <= MESH_RS_MIN_BYTES) {
+            var mesh_peers: [4]MeshPeer = undefined;
+            for (self.conns[w], 0..) |*cn, i| mesh_peers[i] = MeshPeer.from(Connection, cn);
+            return exchangeFour(.bf16_sum, FourExchangeHost.from(MeshGroup, self, &mesh_peers), w, in_ptr[0..n_bytes], out_ptr);
+        }
         const scatter = self.size > 2 and n_bytes > MESH_RS_MIN_BYTES;
         const window = PIPELINE * MAX_BUFFER_SIZE / elem_b;
         var off: usize = 0;
@@ -1692,7 +1880,10 @@ pub const MeshGroup = struct {
     }
 
     fn prepareReceives(self: *MeshGroup, w: usize, chunks: usize, bytes: usize) !void {
-        try prepareMeshReceives(self.conns[w], self.rank, chunks, bytes);
+        std.debug.assert(self.conns[w].len <= MAX_PEERS);
+        var mesh_peers: [MAX_PEERS]MeshPeer = undefined;
+        for (self.conns[w], 0..) |*cn, i| mesh_peers[i] = MeshPeer.from(Connection, cn);
+        try prepareMeshReceives(mesh_peers[0..self.conns[w].len], self.rank, chunks, bytes);
     }
 
     fn allReduceDirect(self: *MeshGroup, comptime dt: DType, w: usize, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
@@ -1892,7 +2083,11 @@ pub const MeshGroup = struct {
 
     pub fn allGather(self: *MeshGroup, in_ptr: [*]const u8, out_ptr: [*]u8, n_bytes: usize) !void {
         if (n_bytes == 0) return;
-        if (self.size == 4 and fitsFourExchange(n_bytes, MAX_BUFFER_SIZE)) return exchangeFour(.gather, self, 0, in_ptr[0..n_bytes], out_ptr);
+        if (self.size == 4 and fitsFourExchange(n_bytes, MAX_BUFFER_SIZE)) {
+            var mesh_peers: [4]MeshPeer = undefined;
+            for (self.conns[0], 0..) |*cn, i| mesh_peers[i] = MeshPeer.from(Connection, cn);
+            return exchangeFour(.gather, FourExchangeHost.from(MeshGroup, self, &mesh_peers), 0, in_ptr[0..n_bytes], out_ptr);
+        }
         const window = PIPELINE * MAX_BUFFER_SIZE;
         var off: usize = 0;
         while (off < n_bytes) : (off += window) {
@@ -3281,18 +3476,21 @@ test "jaccl: TP4 peers announce posted receives before waiting or sending payloa
         var announcements: usize = 0;
         for (&peers, &rx) |*peer, *buf| peer.* = .{ .announcements = &announcements, .recv_pool = .{.{ .data = buf, .num_bytes = buf.len }} };
         var mesh = Mesh{ .rank = rank, .conns = .{&peers}, .tx = .{ .data = &tx, .num_bytes = tx.len } };
+        var mesh_peers: [4]MeshPeer = undefined;
+        for (&peers, 0..) |*peer, i| mesh_peers[i] = MeshPeer.from(Peer, peer);
+        const host = FourExchangeHost.from(Mesh, &mesh, &mesh_peers);
         const input: [5120]u16 = @splat(f32ToBf16(@floatFromInt(rank + 1)));
         for ([_]usize{ 2, 33, 5120 }, [_]usize{ 64, 128, 10240 }) |count, expected| {
             mesh.expected = expected;
             const bytes = std.mem.sliceAsBytes(input[0..count]);
             var gathered: [4 * input.len]u16 = undefined;
-            try exchangeFour(.gather, &mesh, 0, bytes, @ptrCast(&gathered));
+            try exchangeFour(.gather, host, 0, bytes, @ptrCast(&gathered));
             for (0..4) |p| {
                 const value = f32ToBf16(@floatFromInt(p + 1));
                 for (gathered[p * count ..][0..count]) |v| try t.expectEqual(value, v);
             }
             var sum: [input.len]u16 = undefined;
-            try exchangeFour(.bf16_sum, &mesh, 0, bytes, @ptrCast(&sum));
+            try exchangeFour(.bf16_sum, host, 0, bytes, @ptrCast(&sum));
             for (sum[0..count]) |v| try t.expectEqual(f32ToBf16(10), v);
             for (peers) |peer| try t.expectEqual(@as(usize, 0), peer.posted);
         }
@@ -3353,16 +3551,18 @@ test "jaccl: fixed TP4 receives tolerate peers one sum ahead without credits" {
     var buf: [10240]u8 align(16) = undefined;
     var tx = SharedBuffer{ .data = &buf, .num_bytes = buf.len };
     var peers: [4]Peer = undefined;
+    var fixed_peers: [4]FixedPeer = undefined;
     for (&peers, &rx, 0..) |*peer, *buffers, rank| {
         peer.* = .{ .rank = rank, .recv_pool = .{
             .{ .data = &buffers[0], .num_bytes = buf.len }, .{ .data = &buffers[1], .num_bytes = buf.len },
         } };
-        if (rank != 0) try primeFixedReceives(peer);
+        fixed_peers[rank] = FixedPeer.from(Peer, peer);
+        if (rank != 0) try primeFixedReceives(fixed_peers[rank]);
     }
     var row: [5120]u16 = undefined;
     for (0..8) |step| {
         @memset(&row, f32ToBf16(@floatFromInt(step)));
-        try sumFourFixed(&peers, 0, &tx, std.mem.sliceAsBytes(&row), @ptrCast(&row));
+        try sumFourFixed(&fixed_peers, 0, &tx, std.mem.sliceAsBytes(&row), @ptrCast(&row));
         for (row) |value| try std.testing.expectEqual(f32ToBf16(@floatFromInt(4 * step + 6)), value);
     }
 }
@@ -3370,7 +3570,7 @@ test "jaccl: fixed TP4 receives tolerate peers one sum ahead without credits" {
 test "jaccl: fixed TP4 setup requires every rank to have a working queue" {
     const Votes = struct {
         remote: [3]u8,
-        fn allGather(self: @This(), own: []const u8, result: []u8) !void {
+        pub fn allGather(self: *@This(), own: []const u8, result: []u8) !void {
             result[0] = own[0];
             @memcpy(result[1..], &self.remote);
         }
@@ -3379,9 +3579,10 @@ test "jaccl: fixed TP4 setup requires every rank to have a working queue" {
         var peers = Votes{ .remote = @splat(1) };
         if (failed != 0) peers.remote[failed - 1] = 0;
         const local_error: ?anyerror = if (failed == 0) error.JacclCreateQpFailed else null;
-        try std.testing.expect(!try allFixedQueuesReady(peers, local_error));
+        try std.testing.expect(!try allFixedQueuesReady(rpc.Channel.from(Votes, &peers), local_error));
     }
-    try std.testing.expect(try allFixedQueuesReady(Votes{ .remote = @splat(1) }, null));
+    var all_ok = Votes{ .remote = @splat(1) };
+    try std.testing.expect(try allFixedQueuesReady(rpc.Channel.from(Votes, &all_ok), null));
 }
 
 test "jaccl: sumFourFixed latches failure and drains peer sends on unexpected fixed sum" {
@@ -3426,6 +3627,7 @@ test "jaccl: sumFourFixed latches failure and drains peer sends on unexpected fi
         var tx = SharedBuffer{ .data = &tx_mem, .num_bytes = tx_mem.len };
         var failure: FailureState = .{};
         var peers: [4]BadPeer = undefined;
+        var fixed_peers: [4]FixedPeer = undefined;
         for (&peers, &rx, 0..) |*peer, *bufs, p| {
             peer.* = .{
                 .failure = &failure,
@@ -3435,9 +3637,10 @@ test "jaccl: sumFourFixed latches failure and drains peer sends on unexpected fi
                     .{ .data = &bufs[1], .num_bytes = fixed_sum_bytes },
                 },
             };
+            fixed_peers[p] = FixedPeer.from(BadPeer, peer);
         }
         var row: [5120]u16 = @splat(f32ToBf16(1.0));
-        try t.expectError(error.JacclUnexpectedFixedSum, sumFourFixed(&peers, 0, &tx, std.mem.sliceAsBytes(&row), @ptrCast(&row)));
+        try t.expectError(error.JacclUnexpectedFixedSum, sumFourFixed(&fixed_peers, 0, &tx, std.mem.sliceAsBytes(&row), @ptrCast(&row)));
         try t.expect(failure.failed.load(.acquire));
         for (peers, 0..) |peer, p| {
             if (p == 0) continue;
@@ -3447,7 +3650,7 @@ test "jaccl: sumFourFixed latches failure and drains peer sends on unexpected fi
         // Subsequent calls fail immediately without overwriting tx or posting sends.
         @memset(&tx_mem, 0xaa);
         @memset(&row, f32ToBf16(2.0));
-        try t.expectError(error.JacclPeerFailed, sumFourFixed(&peers, 0, &tx, std.mem.sliceAsBytes(&row), @ptrCast(&row)));
+        try t.expectError(error.JacclPeerFailed, sumFourFixed(&fixed_peers, 0, &tx, std.mem.sliceAsBytes(&row), @ptrCast(&row)));
         try t.expectEqual(@as(u8, 0xaa), tx_mem[0]);
         for (peers, 0..) |peer, p| {
             if (p == 0) continue;
@@ -3617,7 +3820,6 @@ test "jaccl: M-29 follower connect retries across full coordinator deadline past
 test "jaccl: M-30 loopback TcpSideChannel startup Handshake passes on match and rejects config mismatch" {
     const t = std.testing;
     const a = t.allocator;
-    const rpc = @import("rpc.zig");
 
     const pickPort = struct {
         fn run() !u16 {
@@ -3651,7 +3853,7 @@ test "jaccl: M-30 loopback TcpSideChannel startup Handshake passes on match and 
                 return;
             };
             defer sc.deinit();
-            rpc.exchangeHandshake(&sc, rpc.Handshake.init(1, 2, ctx.digest)) catch |e| {
+            rpc.exchangeHandshake(rpc.Channel.from(TcpSideChannel, &sc), rpc.Handshake.init(1, 2, ctx.digest)) catch |e| {
                 ctx.err = e;
                 return;
             };
@@ -3666,7 +3868,7 @@ test "jaccl: M-30 loopback TcpSideChannel startup Handshake passes on match and 
     const th1 = try std.Thread.spawn(.{}, Peer.run, .{&p1});
     var sc0_ok = try TcpSideChannel.init(a, 0, 2, addr1, 2_000);
     defer sc0_ok.deinit();
-    try rpc.exchangeHandshake(&sc0_ok, rpc.Handshake.init(0, 2, cfg_a));
+    try rpc.exchangeHandshake(rpc.Channel.from(TcpSideChannel, &sc0_ok), rpc.Handshake.init(0, 2, cfg_a));
     th1.join();
     try t.expect(p1.err == null);
 
@@ -3678,7 +3880,7 @@ test "jaccl: M-30 loopback TcpSideChannel startup Handshake passes on match and 
     const th2 = try std.Thread.spawn(.{}, Peer.run, .{&p2});
     var sc0_bad = try TcpSideChannel.init(a, 0, 2, addr2, 2_000);
     defer sc0_bad.deinit();
-    try t.expectError(error.SushiTpConfigMismatch, rpc.exchangeHandshake(&sc0_bad, rpc.Handshake.init(0, 2, cfg_a)));
+    try t.expectError(error.SushiTpConfigMismatch, rpc.exchangeHandshake(rpc.Channel.from(TcpSideChannel, &sc0_bad), rpc.Handshake.init(0, 2, cfg_a)));
     th2.join();
     try t.expectEqual(@as(?anyerror, error.SushiTpConfigMismatch), p2.err);
 }

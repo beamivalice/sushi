@@ -333,32 +333,38 @@ test "the live-token gauge adds each slot's new tokens once, whatever the slot's
 
 test "the live-token gauge equals the total at rest after a reply that ended on a stop sequence" {
     var m = metrics_mod.Metrics.init();
-    var other = slot_outcome.OutcomeStub{ .completion_tokens = 40 };
-    var stopped = slot_outcome.OutcomeStub{ .completion_tokens = 900 };
-    var active = [_]*slot_outcome.OutcomeStub{ &stopped, &other };
+    var other = Slot.initForTest(testing.io, testing.allocator, testSlotModel());
+    other.completion_tokens = 40;
+    var stopped = Slot.initForTest(testing.io, testing.allocator, testSlotModel());
+    stopped.completion_tokens = 900;
+    var active = [_]*Slot{ &stopped, &other };
     publishLiveTokens(&m, active[0..]);
     // The stream's stop sequence cancels the slot; the tick's cull drops it uncounted.
-    stopped.stop_hit.store(true, .release);
-    stopped.complete();
+    stopped.cancelOnStop();
+    stopped.detached.store(true, .release);
     publishLiveTokens(&m, active[0..]);
     try testing.expectEqual(@as(u64, 940), m.generation_tokens_live.load());
     // The drain counts it as a success while `other` still decodes.
-    recordDrained(&m, &[_]*slot_outcome.OutcomeStub{&stopped});
+    recordDrained(&m, &[_]*Slot{&stopped});
     try testing.expectEqual(@as(u64, 900), m.generation_tokens_total.load());
     try testing.expectEqual(@as(u64, 940), m.generation_tokens_live.load());
 }
 
 test "the live-token gauge never loses the tokens of a request cancelled or failed mid-decode" {
     var m = metrics_mod.Metrics.init();
-    var gone = slot_outcome.OutcomeStub{ .completion_tokens = 300 };
-    var broke = slot_outcome.OutcomeStub{ .completion_tokens = 50 };
-    var other = slot_outcome.OutcomeStub{ .completion_tokens = 40 };
-    var active = [_]*slot_outcome.OutcomeStub{ &gone, &broke, &other };
+    var gone = Slot.initForTest(testing.io, testing.allocator, testSlotModel());
+    gone.completion_tokens = 300;
+    var broke = Slot.initForTest(testing.io, testing.allocator, testSlotModel());
+    broke.completion_tokens = 50;
+    var other = Slot.initForTest(testing.io, testing.allocator, testSlotModel());
+    other.completion_tokens = 40;
+    var active = [_]*Slot{ &gone, &broke, &other };
     publishLiveTokens(&m, active[0..]);
     try testing.expectEqual(@as(u64, 390), m.generation_tokens_live.load());
-    gone.complete();
+    gone.cancel();
+    gone.detached.store(true, .release);
     broke.error_code = "OutOfMemory";
-    recordDrained(&m, &[_]*slot_outcome.OutcomeStub{ &gone, &broke });
+    recordDrained(&m, &[_]*Slot{ &gone, &broke });
     try testing.expectEqual(@as(u64, 390), m.generation_tokens_live.load());
     try testing.expectEqual(@as(u64, 0), m.generation_tokens_total.load());
     try testing.expectEqual(@as(u64, 350), m.generation_tokens_unfinished_total.load());
@@ -414,7 +420,7 @@ test "single MTP slot reaches the round entry through runDecodeTick, and its ref
     const round_cost = @import("round_cost.zig");
     var xfm = testTrunk("qwen4_exp");
     // The slot's model carries the round-cost table a load leaves it: the tick must leave it as it was.
-    xfm.spec.round_cost = .{ .layout = round_cost.layoutFor(xfm.config), .folded = 3 };
+    xfm.spec.round_cost = .{ .layout = round_cost.layoutFor(.{ .layout = xfm.config.costLayout() }), .folded = 3 };
     var model: model_registry_mod.LoadedModel = undefined;
     model.handle = null;
     var gen: Generator = undefined;

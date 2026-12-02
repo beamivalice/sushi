@@ -120,7 +120,7 @@ fn entry(id: u64, t: i64, model: []const u8) Entry {
     return e;
 }
 
-fn rendered(ring: anytype, since: i64) !std.json.Parsed(std.json.Value) {
+fn rendered(comptime cap: usize, ring: *Ring(cap), since: i64) !std.json.Parsed(std.json.Value) {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try out.writer.writeAll("{");
@@ -134,7 +134,7 @@ test "request log: an entry renders every field, the times in seconds" {
     var e = entry(42, 1000, "org/model");
     e.end = .cancelled;
     ring.push(testing.io, e);
-    const parsed = try rendered(&ring, 0);
+    const parsed = try rendered(4, &ring, 0);
     defer parsed.deinit();
     const row = parsed.value.object.get("requests").?.array.items[0].object;
     try testing.expectEqual(@as(i64, 42), row.get("request_id").?.integer);
@@ -152,17 +152,17 @@ test "request log: the ring keeps the newest entries, oldest first, and since fi
     var ring: Ring(3) = .{};
     for (1..6) |i| ring.push(testing.io, entry(i, @as(i64, @intCast(i)) * 1000, "m"));
     {
-        const all = try rendered(&ring, 0);
+        const all = try rendered(3, &ring, 0);
         defer all.deinit();
         const rows = all.value.object.get("requests").?.array.items;
         try testing.expectEqual(@as(usize, 3), rows.len);
         try testing.expectEqual(@as(i64, 3), rows[0].object.get("request_id").?.integer);
         try testing.expectEqual(@as(i64, 5), rows[2].object.get("request_id").?.integer);
     }
-    const later = try rendered(&ring, 4000);
+    const later = try rendered(3, &ring, 4000);
     defer later.deinit();
     try testing.expectEqual(@as(usize, 1), later.value.object.get("requests").?.array.items.len);
-    const none = try rendered(&ring, 9000);
+    const none = try rendered(3, &ring, 9000);
     defer none.deinit();
     try testing.expectEqual(@as(usize, 0), none.value.object.get("requests").?.array.items.len);
 }
@@ -172,13 +172,13 @@ test "request log: requests finishing in one millisecond keep distinct times" {
     ring.push(testing.io, entry(1, 5000, "m"));
     ring.push(testing.io, entry(2, 5000, "m"));
     ring.push(testing.io, entry(3, 4000, "m"));
-    const first = try rendered(&ring, 0);
+    const first = try rendered(4, &ring, 0);
     defer first.deinit();
     const rows = first.value.object.get("requests").?.array.items;
     try testing.expectEqual(@as(i64, 5000), rows[0].object.get("t_ms").?.integer);
     try testing.expectEqual(@as(i64, 5001), rows[1].object.get("t_ms").?.integer);
     try testing.expectEqual(@as(i64, 5002), rows[2].object.get("t_ms").?.integer);
-    const after = try rendered(&ring, 5001);
+    const after = try rendered(4, &ring, 5001);
     defer after.deinit();
     try testing.expectEqual(@as(usize, 1), after.value.object.get("requests").?.array.items.len);
 }
@@ -187,7 +187,7 @@ test "request log: a model id with a quote, a backslash and a control character 
     var ring: Ring(2) = .{};
     const id = "a\"b\\c\x01d\n";
     ring.push(testing.io, entry(1, 1, id));
-    const parsed = try rendered(&ring, 0);
+    const parsed = try rendered(2, &ring, 0);
     defer parsed.deinit();
     try testing.expectEqualStrings(id, parsed.value.object.get("requests").?.array.items[0].object.get("model").?.string);
 }
@@ -199,7 +199,7 @@ test "request log: an over-long model id is cut on a character boundary" {
     long[model_cap - 1] = 0xC3;
     long[model_cap] = 0xA9;
     ring.push(testing.io, entry(1, 1, &long));
-    const parsed = try rendered(&ring, 0);
+    const parsed = try rendered(2, &ring, 0);
     defer parsed.deinit();
     try testing.expectEqual(@as(usize, model_cap - 1), parsed.value.object.get("requests").?.array.items[0].object.get("model").?.string.len);
 }
@@ -213,7 +213,7 @@ test "request log: the ring is a fixed size however long it runs" {
 
 test "request log: an empty ring renders an empty array" {
     var ring: Ring(2) = .{};
-    const parsed = try rendered(&ring, 0);
+    const parsed = try rendered(2, &ring, 0);
     defer parsed.deinit();
     try testing.expectEqual(@as(usize, 0), parsed.value.object.get("requests").?.array.items.len);
 }
@@ -227,7 +227,7 @@ test "request log: a speculative request renders its rounds, a plain one has no 
     spec.spec_accepted = 60;
     ring.push(testing.io, spec);
     ring.push(testing.io, entry(2, 2000, "m"));
-    const parsed = try rendered(&ring, 0);
+    const parsed = try rendered(4, &ring, 0);
     defer parsed.deinit();
     const rows = parsed.value.object.get("requests").?.array.items;
     const got = rows[0].object.get("spec").?.object;
