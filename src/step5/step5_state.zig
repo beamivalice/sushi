@@ -7,6 +7,7 @@ const mlx = @import("../mlx.zig");
 const model_weights = @import("../model_weights.zig");
 const trunk = @import("../trunk.zig");
 const arch_state = @import("../arch/arch_state.zig");
+const step5_config = @import("step5_config.zig");
 const step5_model = @import("step5_model.zig");
 const step5_mtp = @import("step5_mtp.zig");
 
@@ -22,6 +23,14 @@ pub const Verify = struct {
 
 pub const Ctx = struct {
     request: ?*step5_model.Request = null,
+
+    pub fn verifyRowsMax(config: *const @import("../model.zig").ModelConfig) usize {
+        const max_d: usize = if (config.step5) |c|
+            (if (c.num_nextn_predict_layers > 0) @min(@as(usize, c.num_nextn_predict_layers), step5_config.max_mtp_layers) else step5_config.max_mtp_layers)
+        else
+            step5_config.max_mtp_layers;
+        return 1 + max_d;
+    }
 };
 
 pub fn requestOf(ctx: *const trunk.ForwardCtx) ?*step5_model.Request {
@@ -162,4 +171,102 @@ test "step5 request: requestOf reads the bound step5_model.Request from ForwardC
     try testing.expectEqual(@as(?*step5_model.Request, &req), requestOf(&ctx));
     try testing.expectEqual(@as(usize, 0), req.position());
     try testing.expectEqual(@as(u64, 0), req.residentBytes());
+}
+
+test "step5 state: Ctx.verifyRowsMax reflects num_nextn_predict_layers capped at max_mtp_layers" {
+    const testing = std.testing;
+    comptime std.debug.assert(step5_config.max_mtp_layers == step5_mtp.max_layers);
+    const model_mod = @import("../model.zig");
+    var cfg: model_mod.ModelConfig = .{ .model_type = "step5_vl" };
+    try testing.expectEqual(@as(usize, 4), Ctx.verifyRowsMax(&cfg));
+    cfg.step5 = .{ .num_nextn_predict_layers = 2 };
+    try testing.expectEqual(@as(usize, 3), Ctx.verifyRowsMax(&cfg));
+    cfg.step5 = .{ .num_nextn_predict_layers = 0 };
+    try testing.expectEqual(@as(usize, 4), Ctx.verifyRowsMax(&cfg));
+}
+
+test "step5 state: seat-holder Request.deinit parks conversation and Model.deinit detaches surviving holders" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const cfg = try step5_config.parseText(step5_config.tiny_oracle_config);
+
+    // Build a lightweight Model shell with 2 seats (no weights needed to exercise seat lifecycle).
+    const makeShell = struct {
+        fn build(alloc: std.mem.Allocator, c: step5_config.Config) !*step5_model.Model {
+            const m = try alloc.create(step5_model.Model);
+            m.* = .{
+                .gpa = alloc,
+                .config = c,
+                .s = mlx.mlx_default_cpu_stream_new(),
+                .serves_requests = true,
+            };
+            m.own.initServedInPlace(alloc, c, .dense);
+            try m.setSeats(2);
+            return m;
+        }
+    }.build;
+
+    // 1. Holder deinit without parkSeat parks the conversation onto the seat and clears seat.holder / m.bound.
+    {
+        const m = try makeShell(a, cfg);
+        const s = m.s;
+        defer _ = mlx.mlx_stream_free(s);
+        defer m.deinit();
+
+        var r1 = try step5_model.Request.init(a, 0);
+        m.takeSeat(&r1, 0);
+        m.bind(&r1);
+        r1.pos = 5;
+        try testing.expectEqual(@as(?u8, 0), r1.seat);
+        try testing.expectEqual(@as(?*step5_model.Request, &r1), m.seats[0].holder);
+        r1.deinit();
+
+        try testing.expectEqual(@as(?*step5_model.Request, null), m.seats[0].holder);
+        try testing.expectEqual(@as(?*step5_model.Request, null), m.bound);
+        try testing.expectEqual(@as(usize, 5), m.seats[0].req.pos);
+
+        // Seat 0 is clean and can be taken by a new request.
+        var r2 = try step5_model.Request.init(a, 0);
+        defer r2.deinit();
+        m.takeSeat(&r2, 0);
+        try testing.expectEqual(@as(usize, 5), r2.pos);
+    }
+
+    // 2. Model.deinit while a request still holds a seat detaches the surviving holder cleanly (no UAF on later r.deinit).
+    {
+        const m = try makeShell(a, cfg);
+        const s = m.s;
+        defer _ = mlx.mlx_stream_free(s);
+
+        var holder = try step5_model.Request.init(a, 0);
+        defer holder.deinit();
+        m.takeSeat(&holder, 1);
+        m.bind(&holder);
+        holder.pos = 3;
+
+        m.deinit();
+        try testing.expectEqual(@as(?u8, null), holder.seat);
+        try testing.expectEqual(@as(?*step5_model.Model, null), holder.model);
+    }
+}
+
+test "step5 model: initWith refuses non-whole STQ swiglu_limits and missing tensors with Step-5 named errors" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var w = model_weights.Weights.init(a);
+    defer w.deinit();
+
+    var cfg = try step5_config.parseText(step5_config.tiny_oracle_config);
+    // Missing weight surfaces Step5TensorMissing (not bare MissingWeight).
+    try testing.expectError(error.Step5TensorMissing, step5_model.Model.initWith(a, cfg, &w, s, .{}));
+
+    // Non-whole swiglu_limits on an STQ expert pack fails at load time with SwigluLimitNotWhole.
+    cfg.swiglu_limits[3] = 7.5;
+    const q = try @import("step5_stq.zig").parseQuantText(a,
+        \\{"expert_quant":{"format":"stq","k":2,"codebook":"pair1","window":16,"codebook_table":"pair1-w16-v1","codebook_digest":"c089b4eb","tile_order":"pair_major"}}
+    );
+    try testing.expectError(error.SwigluLimitNotWhole, step5_model.Model.initWith(a, cfg, &w, s, .{ .quant = q }));
 }

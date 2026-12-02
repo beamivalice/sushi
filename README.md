@@ -19,6 +19,8 @@ Which pack suits your Mac, and running a bigger one from the SSD: [Choosing a pa
 * [GLM-5.3-Flash-Sushi-2bpw](https://huggingface.co/beamster/GLM-5.3-Flash-Sushi-2bpw) (requires 96 GB+, text, image and video input)
 * [GLM-5.3-Flash-Sushi-2.4bpw](https://huggingface.co/beamster/GLM-5.3-Flash-Sushi-2.4bpw) (requires 128 GB, text, image and video input)
 
+**Experimental (no published pack yet):** Step-5 (`step5_vl`) is registered in the runtime, encoder, and KLD harness (Cooler-only, DSA sparse attention, MTP-3, vision) and verified on tiny fixtures; a full-scale STQ pack is pending ([step5-arch](docs/step5-arch.md)).
+
 **Unsupported:** [MiMo-V2.6-Flash-Sushi-2.3bpw](https://huggingface.co/beamster/MiMo-V2.6-Flash-Sushi-2.3bpw) still
 loads, but from 1.5.1 releases do not test, benchmark or tune it. 1.5.0 is the last release that supports it.
 
@@ -47,7 +49,7 @@ Update with `brew upgrade sushi`.
 `sushibar` puts the server in the menu bar: the generation speed in tok/s as its title, and a menu with a live status card, Start/Stop and Load/Unload buttons (Start brings the server up empty; Load brings back the last model), a port switcher, its pages, and Log, Update and Quit buttons (Log follows the server log live; hold ⌥ for Quit & Stop).
 
 * The server listens on `127.0.0.1:12345` (Settings has a Default port).
-* Support speculative decoding: MTP for Qwen and MiMo, DFlash2 for GLM, DSpark for DeepSeek, DFly2 for Hy4-Flash.
+* Support speculative decoding: MTP for Qwen and MiMo, DFlash2 for GLM, DSpark for DeepSeek, DFly2 for Hy4-Flash, and MTP-3 for Step-5 (experimental).
 * `return_progress: true` streams llama.cpp's `prompt_progress` (total, cache, processed, time_ms) on chat completions and completions while the prefill runs.
 * 8-bit KV cache are on by default.
 
@@ -158,5 +160,6 @@ The release ladders: [v1.8.0](docs/bench/v1.8.0/summary.md).
 ## License
 
 MIT, for sushi and the mlx-serve code it forks ([LICENSE](LICENSE)); ported kernels and vendored code are listed in
-[NOTICE](NOTICE). The Qwen packs follow the Qwen Community License, the Hy4-Flash packs Tencent's Hy license and the
-MiMo pack Xiaomi's MIT license, stated on each Hugging Face page.
+[NOTICE](NOTICE). The Qwen packs follow the Qwen Community License, the Hy4-Flash packs Tencent's Hy license, the
+MiMo pack Xiaomi's MIT license, and Step-5 checkpoints/derived packs the StepFun Model License 1.0 (an Apache-2.0-style
+model license with attribution and commercial-license conditions), stated on each Hugging Face page.

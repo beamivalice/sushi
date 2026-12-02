@@ -438,9 +438,13 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
     if (cfgField(cfg_obj, "head_dim")) |v| config.head_dim = try cfgInt(u32, v);
     if (cfgField(cfg_obj, "max_position_embeddings")) |v| config.max_position_embeddings = try cfgInt(u32, v);
     if (cfgField(cfg_obj, "rms_norm_eps")) |v| config.rms_norm_eps = try cfgF32(v);
-    if (cfgField(cfg_obj, "rope_theta")) |v| if (v == .integer or v == .float) {
-        config.rope_theta = try cfgF32(v);
-    };
+    if (cfgField(cfg_obj, "rope_theta")) |v| {
+        if (v == .array and admitsArrayRopeTheta(model_type)) {
+            // Per-layer rope_theta array is parsed and validated by the arch's `parseFamily`.
+        } else {
+            config.rope_theta = try cfgF32(v);
+        }
+    }
     if (cfgField(cfg_obj, "query_pre_attn_scalar")) |v| config.query_pre_attn_scalar = try cfgInt(u32, v);
 
     // MoE fields (guard against JSON null values)
@@ -649,6 +653,13 @@ pub fn cfgField(obj: std.json.ObjectMap, key: []const u8) ?std.json.Value {
 pub fn cfgInt(comptime T: type, v: std.json.Value) !T {
     if (v != .integer) return error.InvalidConfigField;
     return std.math.cast(T, v.integer) orelse error.InvalidConfigField;
+}
+
+fn admitsArrayRopeTheta(model_type: []const u8) bool {
+    const tag = arch_config.ofConfigType(model_type) orelse return false;
+    return switch (tag) {
+        inline else => |t| @hasDecl(registry.Mod(t), "per_layer_rope_theta") and registry.Mod(t).per_layer_rope_theta,
+    };
 }
 
 pub fn cfgF32(v: std.json.Value) !f32 {

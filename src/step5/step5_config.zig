@@ -6,6 +6,7 @@ const log = @import("../log.zig");
 const census = @import("step5_census.zig");
 
 pub const max_layers = 128;
+pub const max_mtp_layers: u32 = 3;
 pub const max_eos = 8;
 /// Widest prefill chunk ceiling (`--prefill-chunk-max`).
 pub const widest_chunk: u32 = 8192;
@@ -264,6 +265,8 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
         return refuse("core geometry (vocab {d}, hidden {d}, inter {d}, layers {d})", .{ c.vocab_size, c.hidden_size, c.intermediate_size, c.num_hidden_layers });
 
     c.num_nextn_predict_layers = if (field(text, "num_nextn_predict_layers") != null) try uint(u32, text, "num_nextn_predict_layers") else 0;
+    if (c.num_nextn_predict_layers > max_mtp_layers)
+        return refuse("num_nextn_predict_layers {d} exceeds max_mtp_layers {d}", .{ c.num_nextn_predict_layers, max_mtp_layers });
     const total_layers = std.math.add(u32, c.num_hidden_layers, c.num_nextn_predict_layers) catch return refuse("num_hidden_layers + num_nextn_predict_layers overflows u32", .{});
     if (total_layers > max_layers)
         return refuse("total layers {d} exceeds max_layers {d}", .{ total_layers, max_layers });
@@ -364,7 +367,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
         else => return refuse("rope_theta is not a number or list", .{}),
     }
 
-    // Per-layer partial_rotary_factors (defaults to 1.0 when absent).
+    // Per-layer partial_rotary_factors (required whenever any full_attention layer exists).
     if (field(text, "partial_rotary_factors")) |prf| {
         if (prf != .array) return refuse("partial_rotary_factors is not a list", .{});
         if (prf.array.items.len != c.num_hidden_layers and prf.array.items.len != total_layers)
@@ -382,16 +385,17 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
                 for (c.num_hidden_layers..total_layers) |l| c.partial_rotary_factors[l] = c.partial_rotary_factors[ref];
             }
         }
+    } else if (c.fullLayerCount() > 0) {
+        return refuse("missing partial_rotary_factors with full_attention layers", .{});
     }
-
-    try parseSwigluLimits(text, "swiglu_limits", &c.swiglu_limits, c.num_hidden_layers, total_layers, mtp_fallback_layer);
-    try parseSwigluLimits(text, "swiglu_limits_shared", &c.swiglu_limits_shared, c.num_hidden_layers, total_layers, mtp_fallback_layer);
 
     c.rope_scaling = try parseRopeScaling(text, c.max_position_embeddings);
     c.sparse_config = try parseSparseConfig(text, c);
 
-    // MoE layer placement & geometry.
+    // MoE layer placement & geometry (parsed before SwiGLU limits so MoE configs require explicit clamp limits).
     try parseMoe(text, &c);
+    try parseSwigluLimits(text, "swiglu_limits", &c.swiglu_limits, c.num_hidden_layers, total_layers, mtp_fallback_layer, c.use_moe);
+    try parseSwigluLimits(text, "swiglu_limits_shared", &c.swiglu_limits_shared, c.num_hidden_layers, total_layers, mtp_fallback_layer, c.use_moe);
 
     // Special tokens (text_config first, falling back to root).
     c.bos_token_id = if (field(text, "bos_token_id") != null)
@@ -453,15 +457,13 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
     config.text_prompt_bos = c.bos_token_id;
     config.hidden_act = .silu;
     config.first_k_dense_replace = c.firstMoeLayer();
+    config.last_moe_layer_excl = @intCast(c.moeLayerEndExcl());
+    config.moe_layer_count = c.moeLayerCount();
     config.num_experts = c.moe_num_experts;
     config.num_experts_per_tok = c.moe_top_k;
     config.moe_intermediate_size = c.moe_intermediate_size;
     config.expert_hidden = c.hidden_size;
-    if (@hasField(@TypeOf(config.expert_layout), "bf16_split")) {
-        config.expert_layout = .bf16_split;
-    } else {
-        config.expert_layout = .bf16_fused;
-    }
+    config.expert_layout = .bf16_split;
     config.expert_key_prefix = "model.layers.";
     config.expert_union_within_cache = true;
     config.has_vision = c.vision_config != null;
@@ -500,8 +502,11 @@ pub fn samplingDefaults(config: anytype) void {
     if (config.gen_top_p == null) config.gen_top_p = 0.95;
 }
 
-fn parseSwigluLimits(text: std.json.ObjectMap, key: []const u8, dst: *[max_layers]f32, n_layers: u32, total_layers: u32, mtp_fallback: ?usize) Error!void {
-    const v = field(text, key) orelse return;
+fn parseSwigluLimits(text: std.json.ObjectMap, key: []const u8, dst: *[max_layers]f32, n_layers: u32, total_layers: u32, mtp_fallback: ?usize, required: bool) Error!void {
+    const v = field(text, key) orelse {
+        if (required) return refuse("missing {s}", .{key});
+        return;
+    };
     switch (v) {
         .integer, .float => {
             const lim: f32 = @floatCast(try numVal(v, key));
@@ -509,7 +514,7 @@ fn parseSwigluLimits(text: std.json.ObjectMap, key: []const u8, dst: *[max_layer
             for (0..total_layers) |l| dst[l] = lim;
         },
         .array => |arr| {
-            if (arr.items.len == 0) return;
+            if (arr.items.len == 0) return refuse("{s} is empty", .{key});
             if (arr.items.len != n_layers and arr.items.len != total_layers)
                 return refuse("{s} length {d} is neither {d} nor {d}", .{ key, arr.items.len, n_layers, total_layers });
             for (arr.items, 0..) |item, l| {
@@ -588,7 +593,8 @@ fn parseSparseConfig(text: std.json.ObjectMap, c: Config) Error!SparseConfig {
         .apply_to_sliding = false,
     };
     if (out.proxy_dim == 0 or out.num_heads == 0 or out.num_k_heads != 1 or out.num_provider_groups != c.num_attention_groups or
-        out.num_heads % out.num_provider_groups != 0 or out.topk == 0 or out.region_block_size == 0 or
+        out.num_heads % out.num_provider_groups != 0 or out.topk == 0 or
+        out.region_block_size == 0 or out.region_block_size > 16 or 16 % out.region_block_size != 0 or
         out.rope_dim == 0 or out.rope_dim > out.proxy_dim or out.rope_dim % 2 != 0)
         return refuse("sparse_config geometry (proxy {d}, rope {d}, heads {d}, groups {d}, topk {d}, block {d})", .{ out.proxy_dim, out.rope_dim, out.num_heads, out.num_provider_groups, out.topk, out.region_block_size });
 
@@ -616,6 +622,8 @@ fn parseSparseConfig(text: std.json.ObjectMap, c: Config) Error!SparseConfig {
             } else return refuse("sparse_config.apply_to_layer_types entry {s}", .{item.string});
         }
     }
+    if (!out.apply_to_full or out.apply_to_sliding)
+        return refuse("sparse_config.apply_to_layer_types must apply to full_attention only", .{});
     return out;
 }
 
@@ -648,6 +656,8 @@ fn parseMoe(text: std.json.ObjectMap, c: *Config) Error!void {
         c.use_moe = false;
         return;
     }
+    if (!c.hasContiguousMoeRange())
+        return refuse("MoE layers [{d}..{d}) are not contiguous (count {d})", .{ c.firstMoeLayer(), c.moeLayerEndExcl(), c.moeLayerCount() });
 
     c.moe_num_experts = try uint(u32, text, "moe_num_experts");
     c.moe_top_k = try uint(u32, text, "moe_top_k");
@@ -655,10 +665,7 @@ fn parseMoe(text: std.json.ObjectMap, c: *Config) Error!void {
         return refuse("num_experts_per_tok disagrees with moe_top_k", .{});
     c.moe_intermediate_size = try uint(u32, text, "moe_intermediate_size");
     c.share_expert_dim = try uint(u32, text, "share_expert_dim");
-    c.moe_router_scaling_factor = if (field(text, "moe_router_scaling_factor") != null)
-        @floatCast(try num(text, "moe_router_scaling_factor"))
-    else
-        3.0;
+    c.moe_router_scaling_factor = @floatCast(try num(text, "moe_router_scaling_factor"));
     c.norm_expert_weight = try optBool(text, "norm_expert_weight", true);
     c.use_moe_router_bias = try optBool(text, "use_moe_router_bias", true);
     c.need_fp32_gate = try optBool(text, "need_fp32_gate", true);
@@ -681,12 +688,8 @@ fn parseMoeEnum(s: []const u8, dst: *[max_layers]bool, n_layers: u32) Error!void
 }
 
 fn parseEos(text: std.json.ObjectMap, root: std.json.ObjectMap, c: *Config) Error!void {
-    const v = field(text, "eos_token_id") orelse field(root, "eos_token_id") orelse {
-        c.eos_token_ids[0] = 1;
-        c.eos_token_ids[1] = 2;
-        c.num_eos_tokens = 2;
-        return;
-    };
+    const v = field(text, "eos_token_id") orelse field(root, "eos_token_id") orelse
+        return refuse("missing eos_token_id", .{});
     switch (v) {
         .integer => |i| {
             const id = std.math.cast(u32, i) orelse return refuse("eos_token_id out of range", .{});
@@ -1019,7 +1022,7 @@ test "step5 config: tiny oracle VL and flat text-only step5 configs parse cleanl
         \\ "rms_norm_eps":1e-5,"max_position_embeddings":2048,"bos_token_id":0,"eos_token_id":[1,2],
         \\ "num_attention_heads":8,"num_attention_groups":2,"head_dim":64,"sliding_window":16,
         \\ "layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"],
-        \\ "rope_theta":10000.0,"use_moe":false}
+        \\ "partial_rotary_factors":[1.0,1.0,1.0,1.0],"rope_theta":10000.0,"use_moe":false}
     ;
     const f = try parseText(flat);
     try testing.expect(f.vision_config == null);
@@ -1041,6 +1044,8 @@ test "step5 config: samplingDefaults and parseFamily populate shared config fiel
         text_prompt_bos: ?u32 = null,
         hidden_act: MockAct = .silu,
         first_k_dense_replace: u32 = 0,
+        last_moe_layer_excl: ?u16 = null,
+        moe_layer_count: ?u32 = null,
         num_experts: u32 = 0,
         num_experts_per_tok: u32 = 0,
         moe_intermediate_size: u32 = 0,
@@ -1072,6 +1077,8 @@ test "step5 config: samplingDefaults and parseFamily populate shared config fiel
     try testing.expectEqualStrings("step5_vl", mc.model_type);
     try testing.expectEqual(MockLayout.bf16_split, mc.expert_layout);
     try testing.expectEqual(@as(u32, 3), mc.first_k_dense_replace);
+    try testing.expectEqual(@as(?u16, 7), mc.last_moe_layer_excl);
+    try testing.expectEqual(@as(?u32, 4), mc.moe_layer_count);
     try testing.expectEqual(@as(u32, 8), mc.num_experts);
     try testing.expectEqual(@as(u32, 2), mc.num_experts_per_tok);
     try testing.expectEqual(@as(u32, 128), mc.expert_hidden);
@@ -1089,7 +1096,7 @@ test "step5 config: samplingDefaults and parseFamily populate shared config fiel
         \\ "rms_norm_eps":1e-5,"max_position_embeddings":2048,"bos_token_id":0,"eos_token_id":[1,2],
         \\ "num_attention_heads":8,"num_attention_groups":2,"head_dim":64,"sliding_window":16,
         \\ "layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"],
-        \\ "rope_theta":10000.0,"use_moe":false}
+        \\ "partial_rotary_factors":[1.0,1.0,1.0,1.0],"rope_theta":10000.0,"use_moe":false}
     ;
     const flat_parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, flat, .{});
     defer flat_parsed.deinit();
@@ -1097,6 +1104,8 @@ test "step5 config: samplingDefaults and parseFamily populate shared config fiel
     try parseFamily(&flat_mc, flat_parsed.value.object, flat_parsed.value.object);
     try testing.expectEqualStrings("step5_vl", flat_mc.model_type);
     try testing.expect(!flat_mc.has_vision);
+    try testing.expectEqual(@as(?u16, 4), flat_mc.last_moe_layer_excl);
+    try testing.expectEqual(@as(?u32, 0), flat_mc.moe_layer_count);
 }
 
 test "step5 config: vision mlp_ratio rounds to nearest integer" {
@@ -1119,6 +1128,19 @@ test "step5 config: invalid or unsupported shapes are refused by name" {
         .{ "\"rope_type\":\"llama3\"", "\"rope_type\":\"yarn\"" },
         .{ "\"moe_layer_list\":[3,4,5,6]", "\"moe_layer_list\":[3,4,5,8]" },
         .{ "\"moe_layer_list\":[3,4,5,6]", "\"moe_layer_list\":[3,3,5,6]" },
+        .{ "\"moe_layer_list\":[3,4,5,6]", "\"moe_layer_list\":[3,4,6]" },
+        .{ "\"num_nextn_predict_layers\":0", "\"num_nextn_predict_layers\":4" },
+        .{ "\"region_block_size\":8", "\"region_block_size\":6" },
+        .{ "\"region_block_size\":8", "\"region_block_size\":32" },
+        .{ "\"region_block_size\":8", "\"region_block_size\":300" },
+        .{ "\"apply_to_layer_types\":[\"full_attention\"]", "\"apply_to_layer_types\":[\"sliding_attention\"]" },
+        .{ "\"apply_to_layer_types\":[\"full_attention\"]", "\"apply_to_layer_types\":[]" },
+        .{ "\"swiglu_limits\":[7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0],", "\"swiglu_limits\":[]," },
+        .{ "\"swiglu_limits\":[7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0],", "" },
+        .{ "\"swiglu_limits_shared\":[7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0],", "" },
+        .{ "\"partial_rotary_factors\":[1.0,1.0,1.0,0.3333333333333333,1.0,1.0,1.0,0.3333333333333333],", "" },
+        .{ "\"moe_router_scaling_factor\":3.0,", "" },
+        .{ "\"eos_token_id\":2,", "" },
         .{ "\"norm_expert_weight\":true", "\"norm_expert_weight\":false" },
         .{ "\"use_moe_router_bias\":true", "\"use_moe_router_bias\":false" },
         .{ "\"hidden_act\":\"quick_gelu\"", "\"hidden_act\":\"gelu\"" },

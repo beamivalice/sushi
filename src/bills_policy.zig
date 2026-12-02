@@ -681,7 +681,7 @@ pub fn fp8ExpertScratchBytes(layout: expert_plan.quant.Layout, geometry: expert_
 
 /// The expert fill peak a streamed load and its requests bill. Flash-Next's streamed prefill peaked no higher than
 /// its resident one, the union workspace and bounce already inside the budget (engine-expert-streaming.md#budget).
-/// Architectures with `fills_slabs_in_place` (DeepSeek, Hy4-Flash) fill preallocated slabs in place: their fill stages
+/// Architectures with `fills_slabs_in_place` (DeepSeek, Hy4-Flash, Step-5) fill preallocated slabs in place: their fill stages
 /// nothing beyond the workspace and bounce the budget holds.
 pub fn billedFillPeakBytes(config: *const model_mod.ModelConfig, prefill_peak_bytes: u64) u64 {
     return if (config.longCtxGated() or arch_config.fact(config, "fills_slabs_in_place")) 0 else prefill_peak_bytes;
@@ -1784,6 +1784,17 @@ test "a streamed Hy4-Flash load fills preallocated slabs in place: zero fill pea
     try testing.expectEqual(fill, loadStagingBytes(&mimo, billedFillPeakBytes(&mimo, fill), workspace));
     try testing.expectEqual(fill, billedFillPeakBytes(&glm, fill));
     try testing.expectEqual(fill, loadStagingBytes(&glm, billedFillPeakBytes(&glm, fill), workspace));
+}
+
+test "a streamed Step-5 load fills preallocated slabs in place: zero fill peak, loadStagingBytes bills workspace only" {
+    try test_note.needArchs(&.{"step5"});
+    const fill: u64 = 3_500_000_000;
+    const workspace: u64 = 1_821_392_896;
+    const step5 = model_mod.ModelConfig{ .model_type = "step5_vl", .expert_streaming = true };
+    try testing.expect(arch_config.fact(&step5, "fills_slabs_in_place"));
+    try testing.expectEqual(@as(u64, 0), billedFillPeakBytes(&step5, fill));
+    try testing.expectEqual(@as(u64, 0), loadStagingBytes(&step5, billedFillPeakBytes(&step5, fill), 0));
+    try testing.expectEqual(workspace, loadStagingBytes(&step5, billedFillPeakBytes(&step5, fill), workspace));
 }
 
 test "settings precedence: a prefix-cache number the operator named is used as given" {

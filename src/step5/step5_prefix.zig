@@ -58,9 +58,11 @@ pub fn liveRecord(cs: *const CacheState, i: usize) ?prefix_arch.LiveRecord {
 
 pub const record_point_cap = prefix_controller.default_live_point_cap;
 
-/// The most the points a model holds in RAM take, whatever the context (`step5_bill.pointsBytes`): the record's and
-/// the running request's.
-pub const ram_tier_max_bytes: u64 = 250_000_000;
+/// The most the points a model holds in RAM take, whatever the context (`step5_bill.pointsBytes`): the record's
+/// (`record_point_cap = 8`) and the running request's (`live_point_cap = 4`), `12` fixed slots total.
+/// Release geometry (69 SWA-512 layers + 23 sparse pending buffers): `1,311,375,360` B (BF16), `714,473,472` B (kv8),
+/// `551,682,048` B (kv6), `388,890,624` B (kv4).
+pub const ram_tier_max_bytes: u64 = 1_350_000_000;
 
 pub const Live = struct {
     points: std.ArrayList(step5_model.Model.Point) = .empty,

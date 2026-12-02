@@ -626,7 +626,6 @@ const test_domains = [_]TestDomain{
             // Every test of the file runs alone (`alone_tests`).
             .{ .name = "cooler-late", .files = &.{"cooler_late_test"} },
             .{ .name = "cooler-late-hy4", .files = &.{"hy4flash/hy4_late_test"}, .holds_cut = false, .env = hy4_tf32_off },
-            .{ .name = "cooler-late-step5-file", .files = &.{"step5/step5_late_test"}, .holds_cut = false },
         },
     },
     .{
@@ -687,6 +686,7 @@ const test_domains = [_]TestDomain{
         .folders = &.{"step5"},
         .compile_gib = 8,
         .run_gib = 3,
+        .env = step5_tf32_off,
         .weight = 25,
     },
     .{
@@ -743,7 +743,7 @@ const alone_tests = [_]AloneTest{
     .{ .step = "cooler-late-dsv41", .holds_cut = false, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on DeepSeek" },
     .{ .step = "cooler-late-dsv41-group-dspark", .holds_cut = false, .file = "cooler_requests_test", .name = "cooler contract: a warmed DeepSeek load runs grouped DSpark rounds of three requests on its plans and compiles nothing in them" },
     .{ .step = "cooler-late-hy4", .holds_cut = false, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Hy4" },
-    .{ .step = "cooler-late-step5", .holds_cut = false, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Step5" },
+    .{ .step = "cooler-late-step5", .holds_cut = false, .env = step5_tf32_off, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Step5" },
     .{ .step = "cooler-late-lend", .holds_cut = false, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's warm, and after one whose served warm its manifest skipped, a prefill that lends decoder pools compiles no kernel" },
     .{ .step = "deepseek-late-new-row-count", .file = "dsv41/dsv41_kernels", .name = "dsv41 kernels: a new row count, pick count, split count or context width compiles no new Metal library" },
     .{ .step = "deepseek-late-group-dspark-plans", .file = "dsv41/dsv41_close_test", .name = "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans cover every way a tick splits the joined rows, keeps its blocks' rows and drafts, at each depth and at a load of few joined rows (DSV41_STQ_TINY)" },
@@ -757,7 +757,7 @@ const alone_tests = [_]AloneTest{
     .{ .step = "hy4-late-tower-affine", .file = "hy4flash/hy4_vision_test", .name = "hy4 vision: a Cooler load's tower warms before the seal, so an image of any grid compiles nothing inside a request, at the release's widths, its matrices affine 8" },
     .{ .step = "hy4-late-embed-gather", .file = "hy4flash/hy4_stq_test", .name = "hy4 stq: after warmKernels a GPU embedding gather of any block count, in any order, makes no pipeline (HY4_STQ_TINY, HY4_BF16_TINY_STQ)" },
     .{ .step = "hy4-late-vision-image", .file = "hy4flash/hy4_vision_test", .name = "hy4 vision: after warmKernels an image prompt's prefill makes no pipeline a text prefill of its width did not (HY4_BF16_TINY)" },
-    .{ .step = "step5-late-bf16-served", .holds_cut = false, .run_gib = 5, .file = "step5/step5_late_test", .name = "step5 late: after a Cooler load's served warm, image encode + splice and joined ticks compile no kernel (STEP5_BF16_TINY)" },
+    .{ .step = "step5-late-bf16-served", .holds_cut = false, .run_gib = 5, .env = step5_tf32_off, .file = "step5/step5_late_test", .name = "step5 late: after a Cooler load's served warm, image encode + splice and joined ticks compile no kernel (STEP5_BF16_TINY)" },
     .{ .step = "qwen-late-gdn-captured-verify", .holds_cut = false, .file = "qwen4/gdn_decode", .name = "gdn recur: on the engine before the seal a captured verify makes the replay kernel at each count up to its own" },
     .{ .step = "qwen-late-gdn-final-state", .holds_cut = false, .file = "qwen4/gdn_decode", .name = "gdn recur: on the engine before the seal a verify that keeps only its final state makes the replay at each count up to its own" },
     .{ .step = "qwen-late-vision-tower", .holds_cut = false, .file = "qwen4/qwen_vision", .name = "qwen vision: a Cooler load's tower warms before the seal, so images and videos of any grid compile nothing inside a request" },
@@ -776,9 +776,10 @@ const AloneTest = struct { step: []const u8, holds_cut: ?bool = null, run_gib: ?
 /// A single named test in `src/<file>.zig`, used by `RunStep.tests` / `exclude_tests` to split a heavy test file.
 const TestRef = struct { file: []const u8, name: []const u8 };
 
-/// Hy4-Flash's tiny GPU cells hold their bytes with f32 products off TF32: the steps that run them set it, so no cell
+/// Hy4-Flash's and Step-5's tiny GPU cells hold their bytes with f32 products off TF32: the steps that run them set it, so no cell
 /// depends on the caller's environment or on which test read MLX's TF32 setting first.
 const hy4_tf32_off: [2][]const u8 = .{ "MLX_ENABLE_TF32", "0" };
+const step5_tf32_off: [2][]const u8 = .{ "MLX_ENABLE_TF32", "0" };
 
 const TestDomain = struct {
     name: []const u8,

@@ -150,10 +150,15 @@ pub fn Rounds(comptime A: type) type {
         /// after which the request decodes serially.
         pub const drafterEligible = drafter_rows.eligible;
 
+        /// Whether non-exact layouts (`fixed_rows != null`) may still gate speculation off via the cost gate
+        /// (running plain 1-row steps when fixed-width rounds lose to plain, e.g. Step-5 BF16 `bf16_split` packs).
+        const gate_non_exact: bool = if (@hasDecl(A, "gate_non_exact")) A.gate_non_exact else false;
+
         fn plainAfter(self: *const Generator, fixed_rows: ?usize, steps: u32) bool {
             if (self.spec_disabled_runtime and self.spec_disable_reason == .max_ctx) return true;
+            const gated = fixed_rows == null or gate_non_exact;
             return switch (self.drafter_diag) {
-                .off, .log => fixed_rows == null and self.drafter_policy.nextIsPlainAfter(steps),
+                .off, .log => gated and self.drafter_policy.nextIsPlainAfter(steps),
                 .rows => |n| n == 1,
                 .sweep => false,
             };
@@ -228,10 +233,11 @@ pub fn Rounds(comptime A: type) type {
             } else null;
             const layout_exact = if (comptime @hasDecl(A, "widthExact")) A.widthExact(xfm) else false;
             const fixed_rows = drafterFixedRows(self.sampling, self.drafter_policy.range, mlx.engine.isStream(s) and layout_exact, layout_exact);
+            const gated = fixed_rows == null or gate_non_exact;
             const policy_plain = if (self.spec_disabled_runtime and self.spec_disable_reason == .max_ctx)
                 true
             else switch (self.drafter_diag) {
-                .off, .log => fixed_rows == null and self.drafter_policy.next() == .plain,
+                .off, .log => gated and self.drafter_policy.next() == .plain,
                 .rows => |n| n == 1,
                 .sweep => false,
             };
@@ -308,8 +314,14 @@ pub fn Rounds(comptime A: type) type {
             else
                 0;
             const rem_budget: ?u32 = if (self.max_tokens > 0) self.max_tokens -| self.completion_tokens else null;
+            const gated = fixed_rows == null or gate_non_exact;
             const policy_rows: ?usize = if (copied > 0) copied + 1 else if (self.spec_disabled_runtime and self.spec_disable_reason == .max_ctx) 1 else switch (diag) {
-                .off, .log => if (policy.range.max_rows <= 1 or (rem_budget != null and rem_budget.? <= 1)) 1 else fixed_rows orelse if (policy.next() == .plain) 1 else null,
+                .off, .log => if (policy.range.max_rows <= 1 or (rem_budget != null and rem_budget.? <= 1))
+                    1
+                else if (gated and policy.next() == .plain)
+                    1
+                else
+                    fixed_rows,
                 .rows => |n| n,
                 .sweep => @min(drafter_sweep_rows[self.drafter_stats.rounds % drafter_sweep_rows.len], max_verify_rows),
             };
@@ -323,9 +335,15 @@ pub fn Rounds(comptime A: type) type {
             var block_len: usize = 1 + copied;
             if (meter) |m| m.mark(.entry);
             if (copied == 0 and (forced == null or forced.? > 1)) {
-                // An arch that drafts to a limit honors `--mtp-max-depth`, remaining token budget, and the policy's shorter block after misses.
+                // An arch that drafts to a limit honors `--mtp-max-depth`, remaining token budget, forced fixed-row
+                // widths (`forced - 1`), and the policy's shorter block after misses.
                 block = if (comptime @hasDecl(A, "draftMeasured")) blk: {
-                    const lim = policy.draftCap(diag, forced, A.stageBlock(xfm), rem_budget);
+                    const stage_block = A.stageBlock(xfm);
+                    var lim = policy.draftCap(diag, forced, stage_block, rem_budget);
+                    if (diag == .off or diag == .log) if (forced) |f| {
+                        const f_drafts: u32 = @intCast(f -| 1);
+                        if (f_drafts < stage_block) lim = if (lim) |l| @min(l, f_drafts) else f_drafts;
+                    };
                     if (lim) |l| std.debug.assert(l > 0);
                     break :blk try A.draftMeasured(xfm, &self.ctx, t1, lim, meter);
                 } else try A.draft(xfm, &self.ctx, t1);
@@ -1207,4 +1225,180 @@ test "RoundMeter: neutral default env and tag, plus per-arch env alias and tag f
     _ = setenv(RoundMeter.default_stage_env.ptr, "1", 1);
     try testing.expect(RoundMeter.init(testing.io).fence_draft);
     try testing.expect(RoundMeter.initWith(testing.io, cust_cfg).fence_draft);
+}
+
+test "drafter_round: non-exact fixed rows clamp draftMeasured to forced - 1 and honor opt-in gate_non_exact cost gate" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const makeAdapter = struct {
+        fn build(comptime gate_non_exact_on: bool) type {
+            return struct {
+                pub const max_verify_rows: u8 = 4;
+                pub const copy_narrow: usize = 3;
+                pub const diag_env = "SUSHI_TEST_DRAFTER_DIAG";
+                pub const row_grammar = @import("text/row_grammar.zig");
+                pub const gate_non_exact: bool = gate_non_exact_on;
+                pub var draft_calls: u64 = 0;
+                pub var last_limit: ?u32 = null;
+                pub var verify_plain_calls: u64 = 0;
+                pub var verify_rows_seen: [5]u64 = @splat(0);
+
+                pub const Draft = struct {
+                    ids: []const u32,
+                    conf: []const f32,
+                    pub fn deinit(_: *Draft) void {}
+                };
+                const full_ids = [_]u32{ 5, 6, 7, 8 };
+                const full_conf = [_]f32{ -2.0, -2.0, -2.0 };
+
+                pub fn draftMeasured(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32, limit: ?u32, _: ?*RoundMeter) !Draft {
+                    draft_calls += 1;
+                    last_limit = limit;
+                    const n_d: usize = @min(limit orelse 3, 3);
+                    return .{ .ids = full_ids[0 .. n_d + 1], .conf = full_conf[0..n_d] };
+                }
+                pub fn verify(xfm: *Trunk, _: *@import("trunk.zig").ForwardCtx, ids: []const u32) !mlx.mlx_array {
+                    verify_rows_seen[ids.len] += 1;
+                    return makeRejectLogits(xfm, ids.len);
+                }
+                pub fn verifyPlain(xfm: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !mlx.mlx_array {
+                    verify_plain_calls += 1;
+                    verify_rows_seen[1] += 1;
+                    return makeRejectLogits(xfm, 1);
+                }
+                fn makeRejectLogits(xfm: *Trunk, rows: usize) !mlx.mlx_array {
+                    const n_vocab: usize = 16;
+                    var data: [4 * 16]f32 = @splat(0);
+                    // Always predict token 9 (never matching drafts 6, 7, 8 -> 0 accepted).
+                    for (0..rows) |r| data[r * n_vocab + 9] = 10.0;
+                    const shape = [_]c_int{ 1, @intCast(rows), @intCast(n_vocab) };
+                    const raw = mlx.mlx_array_new_data(&data, &shape, 3, .float32);
+                    defer _ = mlx.mlx_array_free(raw);
+                    var out = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(out);
+                    try mlx.check(mlx.mlx_astype(&out, raw, .float32, xfm.s));
+                    return out;
+                }
+                pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
+                pub fn verdictStream(_: *const Trunk, st: mlx.mlx_stream) mlx.mlx_stream {
+                    return st;
+                }
+                pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+                    return error.SpecDecodeUnsupported;
+                }
+                pub fn vocab(_: *const Trunk) usize {
+                    return 16;
+                }
+                pub fn stageBlock(_: *const Trunk) u32 {
+                    return 3;
+                }
+                pub fn copyArm(_: *const Trunk) ?CopyArm {
+                    return null;
+                }
+                pub fn widthExact(_: *const Trunk) bool {
+                    return false;
+                }
+            };
+        }
+    }.build;
+
+    const initGen = struct {
+        fn run(xfm: *Trunk, cache: *@import("trunk.zig").KVCache, moe_off: *usize) Generator {
+            var gen: Generator = undefined;
+            gen.xfm = xfm;
+            gen.ctx = .{ .cache = cache, .moe_seq_offset = moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+            gen.timer = io_util.Stopwatch.init(testing.io);
+            gen.done = false;
+            gen.drafter_on = true;
+            gen.drafter_diag = .off;
+            gen.drafter_copy = false;
+            gen.drafter_pending = false;
+            gen.drafter_round_ends_at = null;
+            gen.drafter_stats = .{};
+            gen.drafter_policy = drafter_rows.Policy.init(.{}, 3);
+            gen.drafter_policy.cost = .{ .plain_ms = 5.0, .step_ms = 40.0, .draft_ms = 5.0, .prior = 40.0 };
+            gen.drafter_copy_backoff = .{};
+            gen.drafter_timing = gen.drafter_policy.cost;
+            gen.spec_disabled_runtime = false;
+            gen.spec_disable_reason = .none;
+            gen.opts = .{};
+            gen.sampling = .{ .temperature = 0.0 };
+            gen.eos_token_ids = &.{};
+            gen.prompt_ids_owned = &.{};
+            gen.drafter_masks = .empty;
+            gen.generated_ids = .empty;
+            gen.completion_tokens = 0;
+            gen.max_tokens = 300;
+            gen.step = 0;
+            gen.last_cache_clear_step = 0;
+            gen.consecutive_pad = 0;
+            gen.timeout_ns = 0;
+            gen.stall = .{};
+            gen.finish_reason = "length";
+            gen.stop_token = null;
+            gen.next_token_id = 5;
+            gen.pending = null;
+            gen.work_epoch = 1;
+            gen.epoch_moved = false;
+            gen.mtp_regime_clock = .{};
+            gen.mtp_serial_clock = .{};
+            gen.mtp_serial_warm = 0;
+            gen.spec_round_prev_width = null;
+            gen.spec_round_prev_width2 = null;
+            return gen;
+        }
+    }.run;
+
+    var xfm = @import("test_support.zig").testTrunk("");
+    xfm.s = s;
+    _ = @import("arch/handle.zig").fixtureHandle(&xfm);
+    var cache = try @import("trunk.zig").KVCache.init(testing.allocator, 0);
+    defer cache.deinit();
+    var moe_off: usize = 0;
+
+    // 1. Default (`gate_non_exact = false`): clamps draftMeasured to forced - 1 = 2 (no wasted 3rd head)
+    //    and keeps fixed 3-row rounds without gating off.
+    {
+        const A = makeAdapter(false);
+        const R = Rounds(A);
+        A.draft_calls = 0;
+        A.last_limit = null;
+        A.verify_plain_calls = 0;
+        A.verify_rows_seen = @splat(0);
+
+        var gen = initGen(&xfm, &cache, &moe_off);
+        defer gen.generated_ids.deinit(testing.allocator);
+        for (0..16) |_| {
+            if (try R.measuredRound(&gen, testing.allocator, null)) |r| testing.allocator.free(r.tokens);
+            try testing.expectEqual(@as(?u32, 2), A.last_limit);
+        }
+        try testing.expectEqual(@as(u64, 16), A.draft_calls);
+        try testing.expectEqual(@as(u64, 16), A.verify_rows_seen[3]);
+        try testing.expectEqual(@as(u64, 0), gen.drafter_stats.plain);
+        try testing.expectEqual(@as(u64, 0), A.verify_plain_calls);
+    }
+
+    // 2. Opt-in (`gate_non_exact = true`, e.g. Step-5 BF16): clamps draftMeasured to forced - 1 = 2 while
+    //    speculating AND gates speculation off to plain 1-row rounds (`verifyPlain`) when losing to plain.
+    {
+        const A = makeAdapter(true);
+        const R = Rounds(A);
+        A.draft_calls = 0;
+        A.last_limit = null;
+        A.verify_plain_calls = 0;
+        A.verify_rows_seen = @splat(0);
+
+        var gen = initGen(&xfm, &cache, &moe_off);
+        defer gen.generated_ids.deinit(testing.allocator);
+        for (0..240) |_| {
+            if (try R.measuredRound(&gen, testing.allocator, null)) |r| testing.allocator.free(r.tokens);
+        }
+        try testing.expectEqual(@as(?u32, 2), A.last_limit);
+        try testing.expect(A.draft_calls > 0 and A.draft_calls < 240);
+        try testing.expect(A.verify_rows_seen[3] > 0);
+        try testing.expect(gen.drafter_stats.plain > 0);
+        try testing.expect(A.verify_plain_calls > 0);
+        try testing.expectEqual(@TypeOf(gen.drafter_policy.gate.mode).plain, gen.drafter_policy.gate.mode);
+    }
 }

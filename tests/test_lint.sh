@@ -1677,12 +1677,14 @@ printf '%s\n' 'const m = @import("bills_machine.zig");' 'const r = @import("bill
 expect_green "valid strict acyclic bills DAG across all 7 leaf ranks and top-level bills.zig"
 
 tree
-mkdir -p "$TMP/t/src/hy4flash" "$TMP/t/src/qwen4" "$TMP/t/src/dsv41"
+mkdir -p "$TMP/t/src/hy4flash" "$TMP/t/src/qwen4" "$TMP/t/src/dsv41" "$TMP/t/src/step5"
 printf '%s\n' 'const bm = @import("bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/cooler_warm.zig"
 printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/qwen4/qwen4_bill.zig"
 printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/dsv41/dsv41_config.zig"
 printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/hy4flash/hy4_ledger.zig"
 printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/hy4flash/hy4_media.zig"
+printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/step5/step5_bill.zig"
+printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/step5/step5_media.zig"
 printf '%s\n' 'test "bad" { _ = @import("bills_mlx.zig"); }' > "$TMP/t/src/static_bill.zig"
 printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/dsv41/dsv41_stream.zig"
 expect_red "cooler_warm import of bills_mlx.zig" 'src/cooler_warm.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("bills_mlx.zig")'
@@ -1690,17 +1692,21 @@ expect_red "qwen4_bill import of bills_mlx.zig" 'src/qwen4/qwen4_bill.zig:1:12 \
 expect_red "dsv41_config import of bills_mlx.zig" 'src/dsv41/dsv41_config.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
 expect_red "hy4_ledger import of bills_mlx.zig" 'src/hy4flash/hy4_ledger.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
 expect_red "hy4_media import of bills_mlx.zig" 'src/hy4flash/hy4_media.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
+expect_red "step5_bill import of bills_mlx.zig" 'src/step5/step5_bill.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
+expect_red "step5_media import of bills_mlx.zig" 'src/step5/step5_media.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
 expect_red "static_bill test import of bills_mlx.zig" 'src/static_bill.zig:1:18 \[bills-leaf-import\] bad: forbidden Cooler @import("bills_mlx.zig")'
 expect_red "dsv41_stream prod import of bills_mlx.zig" 'src/dsv41/dsv41_stream.zig:1:12 \[bills-leaf-import\] -: forbidden Cooler @import("../bills_mlx.zig")'
 
 tree
-mkdir -p "$TMP/t/src/hy4flash" "$TMP/t/src/qwen4" "$TMP/t/src/dsv41"
+mkdir -p "$TMP/t/src/hy4flash" "$TMP/t/src/qwen4" "$TMP/t/src/dsv41" "$TMP/t/src/step5"
 printf '%s\n' 'const bp = @import("bills_policy.zig");' 'const bl = @import("bills_ledger.zig");' 'pub fn ok() void { _ = bp; _ = bl; }' > "$TMP/t/src/cooler_warm.zig"
 printf '%s\n' 'const bp = @import("../bills_policy.zig");' 'pub fn ok() void { _ = bp; }' > "$TMP/t/src/qwen4/qwen4_bill.zig"
 printf '%s\n' 'const bp = @import("../bills_policy.zig");' 'pub fn ok() void { _ = bp; }' > "$TMP/t/src/dsv41/dsv41_config.zig"
 printf '%s\n' 'const bp = @import("../bills_policy.zig");' 'pub fn ok() void { _ = bp; }' > "$TMP/t/src/hy4flash/hy4_ledger.zig"
 printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn ok() void { _ = bm; }' > "$TMP/t/src/hy4flash/hy4_ledger_test.zig"
-printf '%s\n' 'test "root" { _ = @import("dsv41/dsv41_stream.zig"); _ = @import("hy4flash/hy4_ledger_test.zig"); }' > "$TMP/t/src/tests.zig"
+printf '%s\n' 'const bp = @import("../bills_policy.zig");' 'pub fn ok() void { _ = bp; }' > "$TMP/t/src/step5/step5_bill.zig"
+printf '%s\n' 'const bm = @import("../bills_mlx.zig");' 'pub fn ok() void { _ = bm; }' > "$TMP/t/src/step5/step5_plan_test.zig"
+printf '%s\n' 'test "root" { _ = @import("dsv41/dsv41_stream.zig"); _ = @import("hy4flash/hy4_ledger_test.zig"); _ = @import("step5/step5_plan_test.zig"); }' > "$TMP/t/src/tests.zig"
 printf '%s\n' 'test "ok" { const bm = @import("../bills_mlx.zig"); _ = bm; }' > "$TMP/t/src/dsv41/dsv41_stream.zig"
 expect_green "live Cooler modules using bills_policy/bills_ledger, *_test.zig and dsv41_stream inline test stay green"
 
@@ -1949,11 +1955,15 @@ printf '%s\n' 'const w = @import("hy4_warm.zig");' 'pub fn ok() void { _ = w; }'
 expect_red "hy4_plan upward import of hy4_warm.zig" 'src/hy4flash/hy4_plan.zig:1:11 \[arch-model-leaf-import\] -: forbidden leaf @import("hy4_warm.zig")'
 
 tree
-mkdir -p "$TMP/t/src/dsv41" "$TMP/t/src/hy4flash"
+mkdir -p "$TMP/t/src/dsv41" "$TMP/t/src/hy4flash" "$TMP/t/src/step5"
 printf '%s\n' 'const h = @import("../hy4flash/hy4_model.zig");' 'pub fn ok() void { _ = h; }' > "$TMP/t/src/dsv41/dsv41_sched.zig"
-printf '%s\n' 'const d = @import("../dsv41/dsv41_model.zig");' 'pub fn ok() void { _ = d; }' > "$TMP/t/src/hy4flash/hy4_sched.zig"
+printf '%s\n' 'const d = @import("../dsv41/dsv41_model.zig");' 'const s = @import("../step5/step5_model.zig");' 'pub fn ok() void { _ = d; _ = s; }' > "$TMP/t/src/hy4flash/hy4_sched.zig"
+printf '%s\n' 'const h = @import("../hy4flash/hy4_model.zig");' 'const d = @import("../dsv41/dsv41_model.zig");' 'pub fn ok() void { _ = h; _ = d; }' > "$TMP/t/src/step5/step5_sched.zig"
 expect_red "cross-arch dsv41 importing hy4flash" 'src/dsv41/dsv41_sched.zig:1:11 \[arch-model-leaf-import\] -: forbidden leaf @import("../hy4flash/hy4_model.zig")'
 expect_red "cross-arch hy4flash importing dsv41" 'src/hy4flash/hy4_sched.zig:1:11 \[arch-model-leaf-import\] -: forbidden leaf @import("../dsv41/dsv41_model.zig")'
+expect_red "cross-arch hy4flash importing step5" 'src/hy4flash/hy4_sched.zig:2:11 \[arch-model-leaf-import\] -: forbidden leaf @import("../step5/step5_model.zig")'
+expect_red "cross-arch step5 importing hy4flash" 'src/step5/step5_sched.zig:1:11 \[arch-model-leaf-import\] -: forbidden leaf @import("../hy4flash/hy4_model.zig")'
+expect_red "cross-arch step5 importing dsv41" 'src/step5/step5_sched.zig:2:11 \[arch-model-leaf-import\] -: forbidden leaf @import("../dsv41/dsv41_model.zig")'
 
 tree
 mkdir -p "$TMP/t/src/dsv41" "$TMP/t/src/hy4flash"
@@ -1963,7 +1973,7 @@ expect_red "dsv41_weights importing server.zig" 'src/dsv41/dsv41_weights.zig:1:1
 expect_red "hy4_model importing scheduler.zig" 'src/hy4flash/hy4_model.zig:1:13 \[arch-model-leaf-import\] -: forbidden leaf @import("../scheduler.zig")'
 
 tree
-mkdir -p "$TMP/t/src/dsv41" "$TMP/t/src/hy4flash"
+mkdir -p "$TMP/t/src/dsv41" "$TMP/t/src/hy4flash" "$TMP/t/src/step5"
 printf '%s\n' 'const cfg = @import("dsv41_config.zig");' 'pub fn ok() void { _ = cfg; }' > "$TMP/t/src/dsv41/dsv41_weights.zig"
 printf '%s\n' 'const w = @import("dsv41_weights.zig");' 'pub fn ok() void { _ = w; }' > "$TMP/t/src/dsv41/dsv41_mla.zig"
 printf '%s\n' 'const w = @import("dsv41_weights.zig");' 'pub fn ok() void { _ = w; }' > "$TMP/t/src/dsv41/dsv41_moe.zig"
@@ -1977,7 +1987,8 @@ printf '%s\n' 'const w = @import("hy4_weights.zig");' 'pub fn ok() void { _ = w;
 printf '%s\n' 'const w = @import("hy4_weights.zig");' 'const k = @import("hy4_kv.zig");' 'const e = @import("hy4_moe.zig");' 'const p = @import("hy4_plan.zig");' 'pub fn ok() void { _ = w; _ = k; _ = e; _ = p; }' > "$TMP/t/src/hy4flash/hy4_model.zig"
 printf '%s\n' 'const m = @import("hy4_model.zig");' 'const k = @import("hy4_kv.zig");' 'const e = @import("hy4_moe.zig");' 'pub fn ok() void { _ = m; _ = k; _ = e; }' > "$TMP/t/src/hy4flash/hy4_joined.zig"
 printf '%s\n' 'const m = @import("hy4_model.zig");' 'const j = @import("hy4_joined.zig");' 'const p = @import("hy4_plan.zig");' 'const d = @import("hy4_dfly.zig");' 'pub fn ok() void { _ = m; _ = j; _ = p; _ = d; }' > "$TMP/t/src/hy4flash/hy4_warm.zig"
-expect_green "valid strict acyclic dsv41 and hy4flash model split DAG imports"
+printf '%s\n' 'const f = @import("step5_forward.zig");' 'const m = @import("../mlx.zig");' 'pub fn ok() void { _ = f; _ = m; }' > "$TMP/t/src/step5/step5_model.zig"
+expect_green "valid strict acyclic dsv41, hy4flash, and step5 model imports"
 
 # AST-level @import coverage across all 11 layering rules: function bodies, comptime blocks,
 # grouped expressions, escaped string literals, `++` concatenation, multiline strings, and fail-closed non-literals.
@@ -2208,17 +2219,38 @@ printf '%s\n' 'pub fn f() []const u8 { return "mimo_v2"; }' > "$TMP/t/src/arch/m
 expect_red "arch/memory_bill naming an architecture" "src/arch/memory_bill.zig:1:32 \[memory-bill-arch-seam\] f: forbidden architecture name 'mimo' in string literal"
 
 tree
+printf '%s\n' 'pub fn f() void { _ = @import("step5/step5_bill.zig"); }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill importing step5 concrete arch folder" 'src/memory_bill.zig:1:23 \[memory-bill-arch-seam\] f: forbidden @import("step5/step5_bill.zig")'
+
+tree
+printf '%s\n' 'fn step5CatalogSplit() void {}' 'pub fn f() void { step5CatalogSplit(); }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill identifier naming step5" "src/memory_bill.zig:1:4 \[memory-bill-arch-seam\] step5CatalogSplit: forbidden architecture name 'step5' in identifier 'step5CatalogSplit'"
+
+tree
+printf '%s\n' 'pub fn f() []const u8 { return "step5_vl"; }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill string literal naming step5" "src/memory_bill.zig:1:32 \[memory-bill-arch-seam\] f: forbidden architecture name 'step5' in string literal"
+
+tree
+printf '%s\n' 'pub fn f() []const u8 { return "Step_5"; }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill string literal naming step_5" "src/memory_bill.zig:1:32 \[memory-bill-arch-seam\] f: forbidden architecture name 'step_5' in string literal"
+
+tree
+printf '%s\n' 'pub fn f() []const u8 { return "StepFun"; }' > "$TMP/t/src/memory_bill.zig"
+expect_red "memory_bill string literal naming stepfun" "src/memory_bill.zig:1:32 \[memory-bill-arch-seam\] f: forbidden architecture name 'stepfun' in string literal"
+
+tree
 mkdir -p "$TMP/t/src/arch"
 printf '%s\n' \
   'const amb = @import("arch/memory_bill.zig");' \
-  'pub fn computeMultipleComplete() []const u8 {' \
+  'pub fn computeMultipleComplete(cache_step: usize) []const u8 {' \
   '    _ = amb;' \
-  '    return "applegpu_g17d multiple complete";' \
+  '    _ = cache_step;' \
+  '    return "applegpu_g17d multiple complete step";' \
   '}' > "$TMP/t/src/memory_bill.zig"
 printf '%s\n' \
   'const reg = @import("registry.zig");' \
   'pub fn ok() usize { return @sizeOf(reg.Tag); }' > "$TMP/t/src/arch/memory_bill.zig"
-expect_green "arch-free memory_bill.zig and arch/memory_bill.zig stay green (no false positives on multiple/complete/applegpu)"
+expect_green "arch-free memory_bill.zig and arch/memory_bill.zig stay green (no false positives on multiple/complete/applegpu/step)"
 
 # rule cli-layer-import
 tree

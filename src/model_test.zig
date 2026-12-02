@@ -1286,6 +1286,10 @@ test "parseConfigFromJson: a wrong-typed or out-of-range field is a named error,
         "{\"model_type\":\"not_a_served_arch\",\"vocab_size\":-1}",
         "{\"model_type\":\"not_a_served_arch\",\"num_hidden_layers\":4294967296}",
         "{\"model_type\":\"not_a_served_arch\",\"rms_norm_eps\":\"1e-6\"}",
+        "{\"model_type\":\"not_a_served_arch\",\"rope_theta\":\"10000\"}",
+        "{\"model_type\":\"not_a_served_arch\",\"rope_theta\":true}",
+        "{\"model_type\":\"not_a_served_arch\",\"rope_theta\":{}}",
+        "{\"model_type\":\"not_a_served_arch\",\"rope_theta\":[10000.0]}",
         "{\"model_type\":\"not_a_served_arch\",\"quantization\":[]}",
         "{\"model_type\":\"not_a_served_arch\",\"quantization\":{\"bits\":\"4\"}}",
         "{\"model_type\":\"not_a_served_arch\",\"eos_token_id\":-2}",
@@ -1300,11 +1304,28 @@ test "parseConfigFromJson: a wrong-typed or out-of-range field is a named error,
     if (@hasDecl(fx, "goodJson")) {
         for ([_][]const u8{
             fx.goodJson(",\"vision_config\":{\"depth\":-1}"),
+            fx.goodJson(",\"rope_theta\":\"10000\""),
+            fx.goodJson(",\"rope_theta\":[10000.0]"),
             fx.goodJson(",\"rope_parameters\":{\"rope_type\":\"yarn\",\"original_max_position_embeddings\":-1}"),
             fx.goodJson(",\"rope_parameters\":{\"rope_type\":\"yarn\",\"original_max_position_embeddings\":262144,\"factor\":\"4\"}"),
         }) |doc| {
             try expectError(error.InvalidConfigField, parseConfigFromJson(t.allocator, doc));
         }
+    }
+    if (comptime @hasField(registry.Tag, "step5")) {
+        // Step-5 admits array `rope_theta`, never string/bool/object.
+        for ([_][]const u8{
+            "{\"model_type\":\"step5_vl\",\"text_config\":{\"rope_theta\":\"10000\"}}",
+            "{\"model_type\":\"step5_vl\",\"text_config\":{\"rope_theta\":true}}",
+            "{\"model_type\":\"step5\",\"rope_theta\":{}}",
+        }) |doc| {
+            try expectError(error.InvalidConfigField, parseConfigFromJson(t.allocator, doc));
+        }
+        const s5_doc = registry.Mod(.step5).step5_config.tiny_oracle_config;
+        var s5 = try parseConfigFromJson(t.allocator, s5_doc);
+        defer s5.deinit(t.allocator);
+        try t.expectEqual(@as(u32, 4), s5.expertLayerCount());
+        try t.expectEqual(@as(?u16, 7), s5.expertGeometry().last_moe_layer_excl);
     }
 }
 
@@ -2193,6 +2214,66 @@ test "a pair-major pack is refused by name by an architecture that reads only th
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const n = try tmp.dir.realPath(io, &buf);
         try testing.expectError(error.Exl3TileOrderUnsupported, parseConfig(io, testing.allocator, buf[0..n]));
+    }
+}
+
+test "step5 parseConfig refuses pack-order and mismatched tile orders and accepts pair_major" {
+    if (comptime !@hasField(registry.Tag, "step5")) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const base = registry.Mod(.step5).step5_config.tiny_oracle_config;
+    const prefix = base[0 .. base.len - 1];
+
+    // 1. Pack-order expert_quant + pack-order `.trellis` index -> Exl3TileOrderUnsupported (reads_pack_order = false).
+    // 2. Pair-major expert_quant + pack-order `.trellis` index -> Exl3TileOrderMismatch.
+    // 3. Pair-major expert_quant + pair-major `.trellis_pm` index -> succeeds with `.exl3_k4` + `.pair_major`.
+    const Case = struct {
+        eq: []const u8,
+        leaf: []const u8,
+        want_err: ?anyerror,
+    };
+    const cases = [_]Case{
+        .{
+            .eq = ",\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\",\"tile_order\":\"pack\"}",
+            .leaf = "trellis",
+            .want_err = error.Exl3TileOrderUnsupported,
+        },
+        .{
+            .eq = ",\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\",\"tile_order\":\"pair_major\"}",
+            .leaf = "trellis",
+            .want_err = error.Exl3TileOrderMismatch,
+        },
+        .{
+            .eq = ",\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\",\"tile_order\":\"pair_major\"}",
+            .leaf = "trellis_pm",
+            .want_err = null,
+        },
+    };
+    for (cases) |c| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cfg_doc = try std.mem.concat(testing.allocator, u8, &.{ prefix, c.eq, "}" });
+        defer testing.allocator.free(cfg_doc);
+        var index: std.ArrayList(u8) = .empty;
+        defer index.deinit(testing.allocator);
+        try index.appendSlice(testing.allocator, "{\"weight_map\":{");
+        var first = true;
+        for (3..7) |layer| for ([_][]const u8{ "gate", "up", "down" }) |proj| for ([_][]const u8{ c.leaf, "suh", "svh" }) |leaf| {
+            try index.print(testing.allocator, "{s}\"model.layers.{d}.mlp.switch_mlp.{s}_proj.g0.{s}\":\"model.safetensors\"", .{ if (first) "" else ",", layer, proj, leaf });
+            first = false;
+        };
+        try index.appendSlice(testing.allocator, "}}");
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_doc });
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = try tmp.dir.realPath(io, &buf);
+        if (c.want_err) |e| {
+            try testing.expectError(e, parseConfig(io, testing.allocator, buf[0..n]));
+        } else {
+            var got = try parseConfig(io, testing.allocator, buf[0..n]);
+            defer got.deinit(testing.allocator);
+            try testing.expectEqual(@import("expert_quant.zig").Layout.exl3_k4, got.expert_layout);
+            try testing.expectEqual(@as(@TypeOf(got.expert_tile_order), .pair_major), got.expert_tile_order);
+        }
     }
 }
 

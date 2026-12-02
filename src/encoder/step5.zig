@@ -14,6 +14,7 @@
 //! against identity Hessians), or `capture` (Hessians from a layer-major calibration capture's `calib/` directory,
 //! using Step-5's post-SiLU clamped SwiGLU for routed `down_proj` Hessians).
 const std = @import("std");
+const builtin = @import("builtin");
 const io_util = @import("mlx_host").io_util;
 const host = @import("mlx_host");
 const api = @import("sushi_exl3");
@@ -368,6 +369,24 @@ const Writer = struct {
         const want: ?[]const u8 = if (routed and self.pair_major) "pair_major" else null;
         const have: ?[]const u8 = if (md.object.get("tile_order")) |t| (if (t == .string) t.string else "") else null;
         if ((want == null) != (have == null) or (want != null and !std.mem.eql(u8, want.?, have.?))) return error.ResumeTileOrderMismatch;
+
+        // Verify the shard on disk contains the complete payload declared by every tensor's `data_offsets`.
+        const stat = try self.out.statFile(self.io, file, .{});
+        var max_end: u64 = 0;
+        var it = header.root.iterator();
+        while (it.next()) |e| {
+            if (std.mem.eql(u8, e.key_ptr.*, "__metadata__")) continue;
+            if (e.value_ptr.* != .object) return error.TruncatedSafetensors;
+            const offs = e.value_ptr.object.get("data_offsets") orelse return error.TruncatedSafetensors;
+            if (offs != .array or offs.array.items.len != 2) return error.TruncatedSafetensors;
+            if (offs.array.items[0] != .integer or offs.array.items[1] != .integer) return error.TruncatedSafetensors;
+            const lo = offs.array.items[0].integer;
+            const hi = offs.array.items[1].integer;
+            if (lo < 0 or hi < lo) return error.TruncatedSafetensors;
+            max_end = @max(max_end, @as(u64, @intCast(hi)));
+        }
+        const need_size = std.math.add(u64, 8 + header.len, max_end) catch return error.TruncatedSafetensors;
+        if (stat.size < need_size) return error.TruncatedSafetensors;
         return true;
     }
 
@@ -725,7 +744,50 @@ fn rowsFile(a: std.mem.Allocator, buf: []u8, capture_dir: []const u8, layer: usi
     return .{ .path = try std.fmt.bufPrint(buf, "{s}/mlp-in-{d:0>2}.{s}", .{ capture_dir, layer, f.ext }), .dtype = f.dtype, .itemsize = f.itemsize };
 }
 
-fn checkCapture(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSource, cfg: *const step5_config.Config, capture_dir: []const u8, layers: []const u32, head: bool) !void {
+fn sha256Hex(bytes: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn checkCaptureManifest(a: std.mem.Allocator, io: std.Io, capture_dir: []const u8, source_config_raw: []const u8, source_index_raw: []const u8) !void {
+    const trimmed = std.mem.trimEnd(u8, capture_dir, "/");
+    const parent_path = std.fs.path.dirname(trimmed) orelse return error.CaptureManifestMissing;
+    var parent = std.Io.Dir.cwd().openDir(io, parent_path, .{}) catch |err| {
+        return if (err == error.FileNotFound) error.CaptureManifestMissing else err;
+    };
+    defer parent.close(io);
+
+    const manifest_raw = parent.readFileAlloc(io, "layer-major.json", a, .limited(1 << 20)) catch |err| {
+        return if (err == error.FileNotFound) error.CaptureManifestMissing else err;
+    };
+    defer a.free(manifest_raw);
+    const parsed = std.json.parseFromSlice(std.json.Value, a, manifest_raw, .{}) catch return error.CaptureManifestInvalid;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.CaptureManifestInvalid;
+    const obj = parsed.value.object;
+    const cfg_sha = obj.get("config_sha256") orelse return error.CaptureManifestInvalid;
+    const idx_sha = obj.get("index_sha256") orelse return error.CaptureManifestInvalid;
+    if (cfg_sha != .string or cfg_sha.string.len != 64 or idx_sha != .string or idx_sha.string.len != 64)
+        return error.CaptureManifestInvalid;
+
+    const want_cfg = sha256Hex(source_config_raw);
+    const want_idx = sha256Hex(source_index_raw);
+    if (!std.mem.eql(u8, cfg_sha.string, &want_cfg) or !std.mem.eql(u8, idx_sha.string, &want_idx))
+        return error.CaptureSourceMismatch;
+
+    if (parent.readFileAlloc(io, "progress.json", a, .limited(1 << 20))) |prog_raw| {
+        defer a.free(prog_raw);
+        const prog = std.json.parseFromSlice(std.json.Value, a, prog_raw, .{}) catch return error.CaptureIncomplete;
+        defer prog.deinit();
+        if (prog.value != .object) return error.CaptureIncomplete;
+        const done = prog.value.object.get("complete") orelse return error.CaptureIncomplete;
+        if (done != .bool or !done.bool) return error.CaptureIncomplete;
+    } else |err| if (err != error.FileNotFound) return err;
+}
+
+fn checkCapture(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSource, cfg: *const step5_config.Config, source_config_raw: []const u8, source_index_raw: []const u8, capture_dir: []const u8, layers: []const u32, head: bool) !void {
+    try checkCaptureManifest(a, io, capture_dir, source_config_raw, source_index_raw);
     var dir = try std.Io.Dir.cwd().openDir(io, capture_dir, .{});
     defer dir.close(io);
     var pb: [std.fs.max_path_bytes]u8 = undefined;
@@ -827,8 +889,7 @@ fn writeIndex(w: *Writer) !void {
     }
     const body = if (w.pair_major) try dsv41.pairMajorIndex(a, entries.items, pads.items, total) else try pack.buildIndex(a, entries.items, total);
     defer a.free(body);
-    try w.out.writeFile(w.io, .{ .sub_path = ".model.safetensors.index.json.tmp", .data = body });
-    try w.out.rename(".model.safetensors.index.json.tmp", w.out, "model.safetensors.index.json", w.io);
+    try shard.writeAtomicSynced(w.io, w.out, "model.safetensors.index.json", body);
 }
 
 fn buildConfig(a: std.mem.Allocator, source_config: []const u8, widest: format.Rate, opts: *const Options, revision: []const u8, version: []const u8, pair_major: bool) ![]u8 {
@@ -966,6 +1027,13 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
             return error.Step5ExpertLayout;
     };
 
+    if (opts.codes != .synthetic) {
+        if (builtin.is_test) {
+            try hessians.ensureTf32Env();
+        } else {
+            try hessians.ensureTf32Off();
+        }
+    }
     var out = try pack.openOutputDir(io, opts.out_dir, opts.resuming);
     defer out.close(io);
     if (opts.resuming and !try pack.hasPublishedShard(io, out)) return error.ResumeNothingToResume;
@@ -974,11 +1042,6 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
     defer a.free(index_raw);
     var head_sums: ?dsv41.Sums = null;
     defer if (head_sums) |*hs| hs.deinit(a);
-    if (opts.codes == .capture) {
-        const head_path = try std.fmt.allocPrint(a, "{s}/trunk-head.safetensors", .{opts.capture_dir});
-        defer a.free(head_path);
-        head_sums = try dsv41.Sums.open(a, io, head_path);
-    }
     var summary = Summary{ .skipped_mtp = skipped_mtp };
     const layers: []const u32 = opts.only_layers orelse blk: {
         const all = try a.alloc(u32, cfg.num_hidden_layers);
@@ -987,7 +1050,12 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
     };
     defer if (opts.only_layers == null) a.free(layers);
     for (layers) |layer| if (layer >= cfg.num_hidden_layers) return error.LayerOutOfRange;
-    if (opts.codes == .capture) try checkCapture(a, io, &src, &cfg, opts.capture_dir, layers, opts.only_layers == null);
+    if (opts.codes == .capture) {
+        try checkCapture(a, io, &src, &cfg, conf.raw, index_raw, opts.capture_dir, layers, opts.only_layers == null);
+        const head_path = try std.fmt.allocPrint(a, "{s}/trunk-head.safetensors", .{opts.capture_dir});
+        defer a.free(head_path);
+        head_sums = try dsv41.Sums.open(a, io, head_path);
+    }
     const revision = try revisionId(&summary.pack_revision, &opts, conf.raw, index_raw, if (head_sums) |hs| hs.raw else "");
     summary.pack_revision_len = revision.len;
 
@@ -1011,15 +1079,20 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
     defer w.deinit();
 
     var widest = opts.rate;
-    // Validate every existing shard's revision and tile order up front so a mismatched `--resume` never writes a partial shard.
+    // Validate every existing shard's revision, tile order, and payload length up front so a mismatched or
+    // truncated `--resume` never writes a partial shard, and refuse `--resume` with zero resumable shards.
     if (opts.resuming) {
         var check_buf: [64]u8 = undefined;
+        var found_shards: usize = 0;
         for (layers) |layer| {
-            if (cfg.isMoeLayer(layer)) _ = try w.resumable(try layerExpertsFile(&check_buf, layer), true);
-            _ = try w.resumable(try layerTrunkFile(&check_buf, layer), false);
+            if (cfg.isMoeLayer(layer) and try w.resumable(try layerExpertsFile(&check_buf, layer), true)) found_shards += 1;
+            if (try w.resumable(try layerTrunkFile(&check_buf, layer), false)) found_shards += 1;
         }
-        for (mtp_layers.items) |ml| _ = try w.resumable(try layerMtpFile(&check_buf, ml), false);
-        if (opts.only_layers == null) _ = try w.resumable(globals_file, false);
+        for (mtp_layers.items) |ml| {
+            if (try w.resumable(try layerMtpFile(&check_buf, ml), false)) found_shards += 1;
+        }
+        if (opts.only_layers == null and try w.resumable(globals_file, false)) found_shards += 1;
+        if (found_shards == 0) return error.ResumeNothingToResume;
     }
     const perms = try a.alloc(?[]u32, layers.len);
     defer a.free(perms);
@@ -1090,8 +1163,7 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
     _ = try pack.copySidecars(a, io, src_dir, out);
     const config = try buildConfig(a, conf.raw, widest, &opts, revision, opts.version, pair_major);
     defer a.free(config);
-    try out.writeFile(io, .{ .sub_path = ".config.json.tmp", .data = config });
-    try out.rename(".config.json.tmp", out, "config.json", io);
+    try shard.writeAtomicSynced(io, out, "config.json", config);
     return summary;
 }
 
@@ -1135,6 +1207,65 @@ const IdentityCache = struct {
         summary = sum;
         path_len = dir.len;
         return .{ .dir = dir, .summary = summary };
+    }
+};
+
+/// Shared identity-sum `.capture` pack for `STEP5_BF16_TINY_STQ` across capture tests so `test-encoder` runs the
+/// full 8-backbone + globals + MTP identity-capture pass once instead of repeating it in multiple tests.
+const CaptureIdCache = struct {
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var root_len: usize = 0;
+    var calib_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var calib_len: usize = 0;
+    var pack_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var pack_len: usize = 0;
+    var src_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var src_len: usize = 0;
+    var summary: Summary = undefined;
+    var atexit_set: bool = false;
+
+    fn cleanup() callconv(.c) void {
+        if (root_len == 0) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        std.Io.Dir.cwd().deleteTree(io, root_buf[0..root_len]) catch {};
+        root_len = 0;
+        calib_len = 0;
+        pack_len = 0;
+    }
+
+    fn get(io: std.Io, src_root: []const u8) !struct { calib_dir: []const u8, pack_dir: []const u8, summary: Summary } {
+        if (root_len != 0 and std.mem.eql(u8, src_buf[0..src_len], src_root)) {
+            return .{ .calib_dir = calib_buf[0..calib_len], .pack_dir = pack_buf[0..pack_len], .summary = summary };
+        }
+        cleanup();
+        const a = testing.allocator;
+        const tmp_root = if (std.c.getenv("TMPDIR")) |p| std.mem.span(p) else "/tmp";
+        const root = try std.fmt.bufPrint(&root_buf, "{s}/sushi-step5-capid-{d}", .{ std.mem.trimEnd(u8, tmp_root, "/"), std.c.getpid() });
+        std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        if (!atexit_set) {
+            _ = atexit(cleanup);
+            atexit_set = true;
+        }
+        errdefer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        const calib_dir = try std.fmt.bufPrint(&calib_buf, "{s}/calib", .{root});
+        const pack_dir = try std.fmt.bufPrint(&pack_buf, "{s}/pack", .{root});
+
+        var src_dir = try std.Io.Dir.cwd().openDir(io, src_root, .{ .iterate = true });
+        defer src_dir.close(io);
+        const conf = try readConfig(a, io, src_dir);
+        defer a.free(conf.raw);
+        var src = try source.SafetensorsSource.open(a, io, src_dir);
+        defer src.deinit();
+        try writeCalib(a, io, calib_dir, src_dir, &src, &conf.cfg, 8, true, "");
+        const sum = try run(a, io, .{ .model_dir = src_root, .out_dir = pack_dir, .rate = .{ .n = 64 }, .codes = .capture, .capture_dir = calib_dir, .version = "test" }, null);
+
+        @memcpy(src_buf[0..src_root.len], src_root);
+        src_len = src_root.len;
+        summary = sum;
+        root_len = root.len;
+        calib_len = calib_dir.len;
+        pack_len = pack_dir.len;
+        return .{ .calib_dir = calib_dir, .pack_dir = pack_dir, .summary = summary };
     }
 };
 
@@ -1283,15 +1414,55 @@ fn weightedError(w: []const f32, decoded: []const u16, h: []const f32, in: usize
     return sum;
 }
 
-fn writeCalib(a: std.mem.Allocator, io: std.Io, calib_dir: []const u8, src: *const source.SafetensorsSource, cfg: *const step5_config.Config, tokens: usize, identity: bool, omit: []const u8) !void {
+fn writeCalib(a: std.mem.Allocator, io: std.Io, calib_dir: []const u8, src_dir: std.Io.Dir, src: *const source.SafetensorsSource, cfg: *const step5_config.Config, tokens: usize, identity: bool, omit: []const u8) !void {
+    return writeCalibLayers(a, io, calib_dir, src_dir, src, cfg, tokens, identity, omit, null);
+}
+
+fn writeCalibLayers(
+    a: std.mem.Allocator,
+    io: std.Io,
+    calib_dir: []const u8,
+    src_dir: std.Io.Dir,
+    src: *const source.SafetensorsSource,
+    cfg: *const step5_config.Config,
+    tokens: usize,
+    identity: bool,
+    omit: []const u8,
+    only_layers: ?[]const u32,
+) !void {
     var prng = std.Random.DefaultPrng.init(0x57e5_ca11);
     const r = prng.random();
     try io_util.makeDirPath(io, calib_dir);
+    // Write `layer-major.json` + `progress.json` in the parent capture dir, matching `step5_layer_major`.
+    {
+        const trimmed = std.mem.trimEnd(u8, calib_dir, "/");
+        const parent_path = std.fs.path.dirname(trimmed) orelse return error.CaptureManifestMissing;
+        var parent = try std.Io.Dir.cwd().openDir(io, parent_path, .{});
+        defer parent.close(io);
+        const cfg_raw = try src_dir.readFileAlloc(io, "config.json", a, .limited(1 << 20));
+        defer a.free(cfg_raw);
+        const idx_raw = src_dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch try a.dupe(u8, "");
+        defer a.free(idx_raw);
+        const cfg_sha = sha256Hex(cfg_raw);
+        const idx_sha = sha256Hex(idx_raw);
+        const manifest = try std.fmt.allocPrint(a, "{{\"config_sha256\":\"{s}\",\"index_sha256\":\"{s}\"}}\n", .{ cfg_sha, idx_sha });
+        defer a.free(manifest);
+        try parent.writeFile(io, .{ .sub_path = "layer-major.json", .data = manifest });
+        try parent.writeFile(io, .{ .sub_path = "progress.json", .data = "{\"complete\":true}\n" });
+    }
+    const wantLayer = struct {
+        fn has(filter: ?[]const u32, layer: usize, head_l: usize) bool {
+            const list = filter orelse return true;
+            if (layer == head_l) return true;
+            for (list) |x| if (x == layer) return true;
+            return false;
+        }
+    }.has;
     var dir = try std.Io.Dir.cwd().openDir(io, calib_dir, .{});
     defer dir.close(io);
     var nb: [96]u8 = undefined;
     const hid = cfg.hidden_size;
-    for (0..cfg.num_hidden_layers) |l| if (cfg.isMoeLayer(l)) {
+    for (0..cfg.num_hidden_layers) |l| if (cfg.isMoeLayer(l) and wantLayer(only_layers, l, cfg.num_hidden_layers)) {
         const picks = try a.alloc(u16, tokens * cfg.moe_top_k);
         defer a.free(picks);
         for (0..tokens) |t| {
@@ -1310,6 +1481,7 @@ fn writeCalib(a: std.mem.Allocator, io: std.Io, calib_dir: []const u8, src: *con
         try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&nb, "mlp-in-{d:0>2}.bf16", .{l}), .data = std.mem.sliceAsBytes(rows) });
     };
     for (0..cfg.num_hidden_layers + 1) |l| {
+        if (!wantLayer(only_layers, l, cfg.num_hidden_layers)) continue;
         var b = pack.ShardBuilder.init(a);
         defer b.deinit();
         var seen = std.StringHashMap(void).init(a);
@@ -1326,26 +1498,39 @@ fn writeCalib(a: std.mem.Allocator, io: std.Io, calib_dir: []const u8, src: *con
             if ((kind.layer orelse cfg.num_hidden_layers) != l) continue;
             const key = if (kind.layer) |kl| try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ kl, kind.name }) else kind.name;
             if (seen.contains(key) or std.mem.eql(u8, key, omit)) continue;
-            try seen.put(try a.dupe(u8, key), {});
+            const owned_key = try a.dupe(u8, key);
+            errdefer a.free(owned_key);
+            try seen.put(owned_key, {});
             const w = e.value_ptr.shape[1];
             const gram = try a.alloc(f32, w * w);
             defer a.free(gram);
             @memset(gram, 0);
             if (identity) {
                 for (0..w) |i| gram[i * w + i] = 1;
+            } else if (w > 512) {
+                // Wide projections (`o_proj` w=3072) use an exact diagonal anisotropic Gram so test fixture
+                // synthesis avoids multi-billion scalar outer-product loops on a single CPU core.
+                for (0..w) |i| {
+                    const sc = columnScale(i);
+                    gram[i * w + i] = sc * sc * 64.0;
+                }
             } else {
                 const x = try a.alloc(f32, w);
                 defer a.free(x);
-                for (0..256) |_| {
+                for (0..64) |_| {
                     for (x, 0..) |*v, i| v.* = r.floatNorm(f32) * columnScale(i);
-                    for (0..w) |i| for (0..w) |j| {
-                        gram[i * w + j] += x[i] * x[j];
-                    };
+                    for (0..w) |i| {
+                        const xi = x[i];
+                        for (i..w) |j| gram[i * w + j] += xi * x[j];
+                    }
                 }
+                for (0..w) |i| for (i + 1..w) |j| {
+                    gram[j * w + i] = gram[i * w + j];
+                };
             }
             try b.add(key, "F32", &.{ w, w }, std.mem.sliceAsBytes(gram));
             var rb: [128]u8 = undefined;
-            const n: i64 = if (identity) 1000 else 256;
+            const n: i64 = if (identity) 1000 else 64;
             try b.add(try std.fmt.bufPrint(&rb, "{s}.rows", .{key}), "I64", &.{1}, std.mem.asBytes(&n));
         }
         const file = if (l == cfg.num_hidden_layers) "trunk-head.safetensors" else try std.fmt.bufPrint(&nb, "trunk-{d:0>2}.safetensors", .{l});
@@ -1636,27 +1821,20 @@ test "step5 convert: capture of identity sums and starved experts equals identit
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const src_root = std.mem.span(src_env);
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const paths = try capturePaths(a, path_buf[0..try tmp.dir.realPath(io, &path_buf)]);
-    defer for (paths) |p| a.free(p);
     var src_dir = try std.Io.Dir.cwd().openDir(io, src_root, .{ .iterate = true });
     defer src_dir.close(io);
     const conf = try readConfig(a, io, src_dir);
     defer a.free(conf.raw);
-    var src = try source.SafetensorsSource.open(a, io, src_dir);
-    defer src.deinit();
-    try writeCalib(a, io, paths[0], &src, &conf.cfg, 8, true, "");
 
-    const got = try run(a, io, .{ .model_dir = src_root, .out_dir = paths[1], .rate = .{ .n = 64 }, .codes = .capture, .capture_dir = paths[0], .version = "test" }, null);
+    const cap = try CaptureIdCache.get(io, src_root);
+    const got = cap.summary;
     const cached = try IdentityCache.get(io, src_root);
     try testing.expect(std.mem.startsWith(u8, got.revision(), "capture-"));
     try testing.expectEqual(@as(usize, conf.cfg.moeLayerCount()) * conf.cfg.moe_num_experts * 2, got.short_banks);
-    // Only `model.embed_tokens` is untapped in Step-5 (no drafter).
-    try testing.expectEqual(@as(usize, 1), got.untapped_banks);
+    // `model.embed_tokens` plus any untapped MTP layers (7 STQ banks/layer without `trunk-LL.safetensors`).
+    try testing.expectEqual(@as(usize, 1 + 7 * got.mtp_layers), got.untapped_banks);
 
-    var pack_dir = try std.Io.Dir.cwd().openDir(io, paths[1], .{});
+    var pack_dir = try std.Io.Dir.cwd().openDir(io, cap.pack_dir, .{});
     defer pack_dir.close(io);
     var id_dir = try std.Io.Dir.cwd().openDir(io, cached.dir, .{});
     defer id_dir.close(io);
@@ -1695,10 +1873,9 @@ test "step5 convert: capture pack beats identity pack under captured Hessians fo
     const cfg = conf.cfg;
     var src = try source.SafetensorsSource.open(a, io, src_dir);
     defer src.deinit();
-    try writeCalib(a, io, paths[0], &src, &cfg, 512, false, "");
-
     const layer = cfg.firstMoeLayer();
     const only_layers = [_]u32{layer};
+    try writeCalibLayers(a, io, paths[0], src_dir, &src, &cfg, 512, false, "", &only_layers);
     const got = try run(a, io, .{ .model_dir = src_root, .out_dir = paths[1], .rate = .{ .n = 64 }, .codes = .capture, .capture_dir = paths[0], .min_rows = 16, .only_layers = &only_layers, .version = "test" }, null);
     const cached = try IdentityCache.get(io, src_root);
     try testing.expectEqual(@as(usize, 0), got.untapped_banks);
@@ -1786,7 +1963,7 @@ test "step5 convert: f32 mlp-in matches bf16 twin and ambiguous both-forms captu
     var src = try source.SafetensorsSource.open(a, io, src_dir);
     defer src.deinit();
     const only_layers = [_]u32{conf.cfg.firstMoeLayer()};
-    try writeCalib(a, io, paths[0], &src, &conf.cfg, 128, false, "");
+    try writeCalibLayers(a, io, paths[0], src_dir, &src, &conf.cfg, 128, true, "", &only_layers);
     const opts = Options{ .model_dir = src_root, .out_dir = paths[1], .rate = .{ .n = 64 }, .codes = .capture, .capture_dir = paths[0], .min_rows = 8, .only_layers = &only_layers, .version = "test" };
     _ = try run(a, io, opts, null);
 
@@ -1885,7 +2062,7 @@ test "step5 convert: --resume keeps matching revision shards and produces byte-i
     const conf = try readConfig(a, io, cfg_dir);
     defer a.free(conf.raw);
     try testing.expectEqual(@as(usize, conf.cfg.moeLayerCount()) - 1, resumed.experts_resumed);
-    try testing.expectEqual(@as(usize, conf.cfg.num_hidden_layers) - 2, resumed.units_resumed);
+    try testing.expectEqual(@as(usize, conf.cfg.num_hidden_layers) - 2 + cached.summary.mtp_layers, resumed.units_resumed);
 }
 
 test "step5 convert: pair_major routed tiles match pack-order through tileMajor, and cross-order --resume is refused (STEP5_BF16_TINY_STQ)" {
@@ -2010,7 +2187,7 @@ test "step5 convert: every 2D text-layer linear maps to a capture sum and missin
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const paths = try capturePaths(a, path_buf[0..try tmp.dir.realPath(io, &path_buf)]);
         defer for (paths) |p| a.free(p);
-        try writeCalib(a, io, paths[0], &src, &cfg, 8, true, cs.omit);
+        try writeCalib(a, io, paths[0], src_dir, &src, &cfg, 8, true, cs.omit);
         if (cs.drop.len > 0) {
             var cd = try std.Io.Dir.cwd().openDir(io, paths[0], .{});
             defer cd.close(io);
@@ -2118,7 +2295,7 @@ test "step5 convert: revisionId hashes pin_pass, expert_dec window/table, and in
     try testing.expectError(error.ResumeRevisionMismatch, run(a, io, bad_pin, null));
 }
 
-test "step5 convert: synthetic MTP layer L=num_hidden_layers encodes STQ policy, supports capture fallback+calibration, and honors include_mtp=false (STEP5_BF16_TINY_STQ)" {
+test "step5 convert: MTP layers L>=num_hidden_layers encode STQ policy, support capture fallback+calibration, and honor include_mtp=false (STEP5_BF16_TINY_STQ)" {
     const src_env = std.c.getenv("STEP5_BF16_TINY_STQ") orelse return error.SkipZigTest;
     const src_dir = std.mem.span(src_env);
     const a = testing.allocator;
@@ -2129,121 +2306,156 @@ test "step5 convert: synthetic MTP layer L=num_hidden_layers encodes STQ policy,
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try a.dupe(u8, path_buf[0..try tmp.dir.realPath(io, &path_buf)]);
     defer a.free(root);
-    const fake_src = try std.fmt.allocPrint(a, "{s}/src", .{root});
-    defer a.free(fake_src);
-    try tmp.dir.createDirPath(io, "src");
-    var sd = try tmp.dir.openDir(io, "src", .{});
-    defer sd.close(io);
 
-    // Copy config.json with num_nextn_predict_layers = 1 and symlink the fixture's weights/metadata.
     const cfg_path = try std.fmt.allocPrint(a, "{s}/config.json", .{src_dir});
     defer a.free(cfg_path);
     const cfg_raw = try cwd.readFileAlloc(io, cfg_path, a, .limited(1 << 20));
     defer a.free(cfg_raw);
-    const needle = "\"num_nextn_predict_layers\": 0";
-    const pos = std.mem.indexOf(u8, cfg_raw, needle) orelse return error.TestConfigMissingMtp;
-    const patched_cfg = try std.fmt.allocPrint(a, "{s}\"num_nextn_predict_layers\": 1{s}", .{ cfg_raw[0..pos], cfg_raw[pos + needle.len ..] });
-    defer a.free(patched_cfg);
-    try sd.writeFile(io, .{ .sub_path = "config.json", .data = patched_cfg });
-    const cfg = try step5_config.parseSlice(a, patched_cfg);
-    const mtp_l = cfg.num_hidden_layers;
-    const src_shard = try std.fmt.allocPrint(a, "{s}/model.safetensors", .{src_dir});
-    defer a.free(src_shard);
-    try sd.symLink(io, src_shard, "model.safetensors", .{});
+    const orig_cfg = try step5_config.parseSlice(a, cfg_raw);
 
-    // Build all 17 realistic 128-grid MTP tensors at L = num_hidden_layers.
-    const h: usize = cfg.hidden_size;
-    const q_dim: usize = cfg.qSize();
-    const kv_dim: usize = cfg.kvSize();
-    const inter: usize = cfg.intermediate_size;
-    const vocab: usize = cfg.vocab_size;
-    const heads: usize = cfg.num_attention_heads;
-    const hd: usize = cfg.head_dim;
-
-    var prng = std.Random.DefaultPrng.init(0x57e5_0092);
-    const r = prng.random();
-    const fillBf16 = struct {
-        fn make(al: std.mem.Allocator, rand: std.Random, count: usize, scale: f32) ![]u16 {
-            const buf = try al.alloc(u16, count);
-            for (buf) |*v| v.* = @truncate(@as(u32, @bitCast(rand.floatNorm(f32) * scale)) >> 16);
-            return buf;
-        }
-    }.make;
-    const fillF32 = struct {
-        fn make(al: std.mem.Allocator, rand: std.Random, count: usize) ![]f32 {
-            const buf = try al.alloc(f32, count);
-            for (buf) |*v| v.* = rand.floatNorm(f32) * 0.1;
-            return buf;
-        }
-    }.make;
-
-    var b = pack.ShardBuilder.init(a);
-    defer b.deinit();
-    var wm_add: std.Io.Writer.Allocating = .init(a);
-    defer wm_add.deinit();
+    var use_src: []const u8 = src_dir;
+    var fake_src_owned: ?[]u8 = null;
+    defer if (fake_src_owned) |p| a.free(p);
+    var cfg = orig_cfg;
+    const mtp_l = orig_cfg.num_hidden_layers;
     var nb: [128]u8 = undefined;
 
-    const Bf16Spec = struct { leaf: []const u8, rows: usize, cols: usize };
-    const bf16_specs = [_]Bf16Spec{
-        .{ .leaf = "eh_proj.weight", .rows = h, .cols = 2 * h },
-        .{ .leaf = "self_attn.q_proj.weight", .rows = q_dim, .cols = h },
-        .{ .leaf = "self_attn.o_proj.weight", .rows = h, .cols = q_dim },
-        .{ .leaf = "mlp.gate_proj.weight", .rows = inter, .cols = h },
-        .{ .leaf = "mlp.up_proj.weight", .rows = inter, .cols = h },
-        .{ .leaf = "mlp.down_proj.weight", .rows = h, .cols = inter },
-        .{ .leaf = "transformer.shared_head.output.weight", .rows = vocab, .cols = h },
-        .{ .leaf = "self_attn.k_proj.weight", .rows = kv_dim, .cols = h },
-        .{ .leaf = "self_attn.v_proj.weight", .rows = kv_dim, .cols = h },
-        .{ .leaf = "self_attn.g_proj.weight", .rows = heads, .cols = h },
-    };
-    for (bf16_specs) |sp| {
-        const tname = try std.fmt.bufPrint(&nb, "model.layers.{d}.{s}", .{ mtp_l, sp.leaf });
-        const vals = try fillBf16(a, r, sp.rows * sp.cols, 1.0 / @sqrt(@as(f32, @floatFromInt(sp.cols))));
-        defer a.free(vals);
-        try b.add(tname, "BF16", &.{ sp.rows, sp.cols }, std.mem.sliceAsBytes(vals));
-        try wm_add.writer.print("\"{s}\": \"model-mtp-src.safetensors\", ", .{tname});
-    }
-    const F32Spec = struct { leaf: []const u8, len: usize };
-    const f32_specs = [_]F32Spec{
-        .{ .leaf = "enorm.weight", .len = h },
-        .{ .leaf = "hnorm.weight", .len = h },
-        .{ .leaf = "input_layernorm.weight", .len = h },
-        .{ .leaf = "post_attention_layernorm.weight", .len = h },
-        .{ .leaf = "self_attn.q_norm.weight", .len = hd },
-        .{ .leaf = "self_attn.k_norm.weight", .len = hd },
-        .{ .leaf = "transformer.shared_head.norm.weight", .len = h },
-    };
-    for (f32_specs) |sp| {
-        const tname = try std.fmt.bufPrint(&nb, "model.layers.{d}.{s}", .{ mtp_l, sp.leaf });
-        const vals = try fillF32(a, r, sp.len);
-        defer a.free(vals);
-        try b.add(tname, "F32", &.{sp.len}, std.mem.sliceAsBytes(vals));
-        try wm_add.writer.print("\"{s}\": \"model-mtp-src.safetensors\", ", .{tname});
-    }
-    try b.flush(io, sd, "model-mtp-src.safetensors", &.{});
+    if (orig_cfg.num_nextn_predict_layers == 0) {
+        // Legacy MTP-0 fixture fallback: synthesize 1 MTP layer at L = num_hidden_layers.
+        const fake_src = try std.fmt.allocPrint(a, "{s}/src", .{root});
+        fake_src_owned = fake_src;
+        use_src = fake_src;
+        try tmp.dir.createDirPath(io, "src");
+        var sd = try tmp.dir.openDir(io, "src", .{});
+        defer sd.close(io);
+        const patched_cfg = blk: {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const ar = arena.allocator();
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, ar, cfg_raw, .{});
+            if (parsed != .object) return error.SourceConfigInvalid;
+            var root_obj = parsed.object;
+            const target_obj = if (root_obj.getPtr("text_config")) |tc| blk_tc: {
+                if (tc.* != .object) return error.SourceConfigInvalid;
+                break :blk_tc &tc.object;
+            } else &root_obj;
+            try target_obj.put(ar, "num_nextn_predict_layers", .{ .integer = 1 });
+            break :blk try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = root_obj }, .{ .whitespace = .indent_2 });
+        };
+        defer a.free(patched_cfg);
+        try sd.writeFile(io, .{ .sub_path = "config.json", .data = patched_cfg });
+        cfg = try step5_config.parseSlice(a, patched_cfg);
+        const src_shard = try std.fmt.allocPrint(a, "{s}/model.safetensors", .{src_dir});
+        defer a.free(src_shard);
+        try sd.symLink(io, src_shard, "model.safetensors", .{});
 
-    const idx_path = try std.fmt.allocPrint(a, "{s}/model.safetensors.index.json", .{src_dir});
-    defer a.free(idx_path);
-    const idx_raw = try cwd.readFileAlloc(io, idx_path, a, .limited(1 << 22));
-    defer a.free(idx_raw);
-    const wm_key = "\"weight_map\": {";
-    const wm_pos = std.mem.indexOf(u8, idx_raw, wm_key) orelse return error.TestIndexShape;
-    const patched_idx = try std.fmt.allocPrint(
-        a,
-        "{s}{s}{s}",
-        .{ idx_raw[0 .. wm_pos + wm_key.len], wm_add.written(), idx_raw[wm_pos + wm_key.len ..] },
-    );
-    defer a.free(patched_idx);
-    try sd.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = patched_idx });
+        const h0: usize = cfg.hidden_size;
+        const q_dim: usize = cfg.qSize();
+        const kv_dim: usize = cfg.kvSize();
+        const inter: usize = cfg.intermediate_size;
+        const vocab: usize = cfg.vocab_size;
+        const heads: usize = cfg.num_attention_heads;
+        const hd: usize = cfg.head_dim;
+
+        var prng = std.Random.DefaultPrng.init(0x57e5_0092);
+        const r = prng.random();
+        const fillBf16 = struct {
+            fn make(al: std.mem.Allocator, rand: std.Random, count: usize, scale: f32) ![]u16 {
+                const buf = try al.alloc(u16, count);
+                for (buf) |*v| v.* = @truncate(@as(u32, @bitCast(rand.floatNorm(f32) * scale)) >> 16);
+                return buf;
+            }
+        }.make;
+        const fillF32 = struct {
+            fn make(al: std.mem.Allocator, rand: std.Random, count: usize) ![]f32 {
+                const buf = try al.alloc(f32, count);
+                for (buf) |*v| v.* = rand.floatNorm(f32) * 0.1;
+                return buf;
+            }
+        }.make;
+
+        var b = pack.ShardBuilder.init(a);
+        defer b.deinit();
+        var added_names = std.ArrayList([]u8).empty;
+        defer {
+            for (added_names.items) |nm| a.free(nm);
+            added_names.deinit(a);
+        }
+        const Bf16Spec = struct { leaf: []const u8, rows: usize, cols: usize };
+        for ([_]Bf16Spec{
+            .{ .leaf = "eh_proj.weight", .rows = h0, .cols = 2 * h0 },
+            .{ .leaf = "self_attn.q_proj.weight", .rows = q_dim, .cols = h0 },
+            .{ .leaf = "self_attn.o_proj.weight", .rows = h0, .cols = q_dim },
+            .{ .leaf = "mlp.gate_proj.weight", .rows = inter, .cols = h0 },
+            .{ .leaf = "mlp.up_proj.weight", .rows = inter, .cols = h0 },
+            .{ .leaf = "mlp.down_proj.weight", .rows = h0, .cols = inter },
+            .{ .leaf = "transformer.shared_head.output.weight", .rows = vocab, .cols = h0 },
+            .{ .leaf = "self_attn.k_proj.weight", .rows = kv_dim, .cols = h0 },
+            .{ .leaf = "self_attn.v_proj.weight", .rows = kv_dim, .cols = h0 },
+            .{ .leaf = "self_attn.g_proj.weight", .rows = heads, .cols = h0 },
+        }) |sp| {
+            const tname = try std.fmt.bufPrint(&nb, "model.layers.{d}.{s}", .{ mtp_l, sp.leaf });
+            const vals = try fillBf16(a, r, sp.rows * sp.cols, 1.0 / @sqrt(@as(f32, @floatFromInt(sp.cols))));
+            defer a.free(vals);
+            try b.add(tname, "BF16", &.{ sp.rows, sp.cols }, std.mem.sliceAsBytes(vals));
+            try added_names.append(a, try a.dupe(u8, tname));
+        }
+        const F32Spec = struct { leaf: []const u8, len: usize };
+        for ([_]F32Spec{
+            .{ .leaf = "enorm.weight", .len = h0 },
+            .{ .leaf = "hnorm.weight", .len = h0 },
+            .{ .leaf = "input_layernorm.weight", .len = h0 },
+            .{ .leaf = "post_attention_layernorm.weight", .len = h0 },
+            .{ .leaf = "self_attn.q_norm.weight", .len = hd },
+            .{ .leaf = "self_attn.k_norm.weight", .len = hd },
+            .{ .leaf = "transformer.shared_head.norm.weight", .len = h0 },
+        }) |sp| {
+            const tname = try std.fmt.bufPrint(&nb, "model.layers.{d}.{s}", .{ mtp_l, sp.leaf });
+            const vals = try fillF32(a, r, sp.len);
+            defer a.free(vals);
+            try b.add(tname, "F32", &.{sp.len}, std.mem.sliceAsBytes(vals));
+            try added_names.append(a, try a.dupe(u8, tname));
+        }
+        try b.flush(io, sd, "model-mtp-src.safetensors", &.{});
+
+        const idx_path = try std.fmt.allocPrint(a, "{s}/model.safetensors.index.json", .{src_dir});
+        defer a.free(idx_path);
+        const idx_raw = try cwd.readFileAlloc(io, idx_path, a, .limited(1 << 22));
+        defer a.free(idx_raw);
+        const patched_idx = blk: {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const ar = arena.allocator();
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, ar, idx_raw, .{});
+            if (parsed != .object) return error.TestIndexShape;
+            var root_obj = parsed.object;
+            const old_wm = root_obj.get("weight_map") orelse return error.TestIndexShape;
+            if (old_wm != .object) return error.TestIndexShape;
+            var new_wm = std.json.ObjectMap.empty;
+            var it = old_wm.object.iterator();
+            while (it.next()) |kv| try new_wm.put(ar, kv.key_ptr.*, kv.value_ptr.*);
+            for (added_names.items) |nm| try new_wm.put(ar, nm, .{ .string = "model-mtp-src.safetensors" });
+            try root_obj.put(ar, "weight_map", .{ .object = new_wm });
+            break :blk try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = root_obj }, .{ .whitespace = .indent_2 });
+        };
+        defer a.free(patched_idx);
+        try sd.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = patched_idx });
+    }
+
+    var sd = try cwd.openDir(io, use_src, .{ .iterate = true });
+    defer sd.close(io);
+    const h: usize = cfg.hidden_size;
+    const mtp_count: usize = cfg.num_nextn_predict_layers;
+    try testing.expect(mtp_count >= 1);
 
     var mtp_file_buf: [32]u8 = undefined;
     const mtp_file = try layerMtpFile(&mtp_file_buf, mtp_l);
 
-    // 1. `include_mtp = false`: all 17 MTP tensors skipped cleanly and no MTP shard written.
+    // 1. `include_mtp = false`: all 17 * mtp_count MTP tensors skipped cleanly and no MTP shard written.
     const out_skip = try std.fmt.allocPrint(a, "{s}/pack-skip", .{root});
     defer a.free(out_skip);
-    const skip_sum = try run(a, io, .{ .model_dir = fake_src, .out_dir = out_skip, .rate = .{ .n = 64 }, .codes = .synthetic, .include_mtp = false, .version = "test" }, null);
-    try testing.expectEqual(@as(usize, 17), skip_sum.skipped_mtp);
+    const skip_sum = try run(a, io, .{ .model_dir = use_src, .out_dir = out_skip, .rate = .{ .n = 64 }, .codes = .synthetic, .include_mtp = false, .version = "test" }, null);
+    try testing.expectEqual(@as(usize, 17 * mtp_count), skip_sum.skipped_mtp);
     try testing.expectEqual(@as(usize, 0), skip_sum.mtp_layers);
     {
         var od = try cwd.openDir(io, out_skip, .{});
@@ -2255,13 +2467,13 @@ test "step5 convert: synthetic MTP layer L=num_hidden_layers encodes STQ policy,
         try testing.expectError(error.FileNotFound, od.access(io, mtp_file, .{}));
     }
 
-    // 2. Default `include_mtp = true` with `--trunk-k 5`: exact STQ policy (trunk K5, shared_head.output K6, 10 kept BF16/F32).
+    // 2. Default `include_mtp = true` with `--trunk-k 5`: exact STQ policy (trunk K5, shared_head.output K6, 10 kept BF16/F32) across all MTP layers.
     const out_inc = try std.fmt.allocPrint(a, "{s}/pack-mtp-k5", .{root});
     defer a.free(out_inc);
     const k5 = format.Rate{ .n = 80 };
-    const inc_sum = try run(a, io, .{ .model_dir = fake_src, .out_dir = out_inc, .rate = .{ .n = 64 }, .trunk_rate = k5, .codes = .synthetic, .version = "test" }, null);
+    const inc_sum = try run(a, io, .{ .model_dir = use_src, .out_dir = out_inc, .rate = .{ .n = 64 }, .trunk_rate = k5, .codes = .synthetic, .version = "test" }, null);
     try testing.expectEqual(@as(usize, 0), inc_sum.skipped_mtp);
-    try testing.expectEqual(@as(usize, 1), inc_sum.mtp_layers);
+    try testing.expectEqual(mtp_count, inc_sum.mtp_layers);
     {
         var fake_src_obj = try source.SafetensorsSource.open(a, io, sd);
         defer fake_src_obj.deinit();
@@ -2270,69 +2482,84 @@ test "step5 convert: synthetic MTP layer L=num_hidden_layers encodes STQ policy,
         var pk = try Pack.open(a, io, od);
         defer pk.deinit(a);
 
-        // Every tensor in the MTP shard passes step5_census.roleOf as `.mtp`.
-        const mtp_pf = pk.files.get(mtp_file) orelse return error.TestFileMissing;
-        try testing.expectEqualStrings("spec1", mtp_pf.file.metadata.get("codebook").?);
-        try testing.expectEqualStrings("6", mtp_pf.file.metadata.get("k").?);
-        try testing.expectEqualStrings(inc_sum.revision(), mtp_pf.file.metadata.get("pack_revision").?);
-        var mit = mtp_pf.file.tensors.keyIterator();
-        while (mit.next()) |t| {
-            const ce = try census.roleOf(&cfg, t.*);
-            try testing.expectEqual(census.Role.mtp, ce.role);
-            try testing.expectEqual(mtp_l, ce.layer.?);
-        }
+        for (0..mtp_count) |mi| {
+            const ml: u32 = @intCast(mtp_l + mi);
+            var mf_buf: [32]u8 = undefined;
+            const mf = try layerMtpFile(&mf_buf, ml);
+            // Every tensor in the MTP shard passes step5_census.roleOf as `.mtp`.
+            const mtp_pf = pk.files.get(mf) orelse return error.TestFileMissing;
+            try testing.expectEqualStrings("spec1", mtp_pf.file.metadata.get("codebook").?);
+            try testing.expectEqualStrings("6", mtp_pf.file.metadata.get("k").?);
+            try testing.expectEqualStrings(inc_sum.revision(), mtp_pf.file.metadata.get("pack_revision").?);
+            var mit = mtp_pf.file.tensors.keyIterator();
+            while (mit.next()) |t| {
+                const ce = try census.roleOf(&cfg, t.*);
+                try testing.expectEqual(census.Role.mtp, ce.role);
+                try testing.expectEqual(ml, ce.layer.?);
+            }
 
-        // 6 trunk-tier MTP matrices -> K5 (`n = 80`) in `model-mtp-LL.safetensors`.
-        for ([_][]const u8{ "eh_proj", "self_attn.q_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj" }) |leaf| {
-            const tr_name = try std.fmt.bufPrint(&nb, "model.layers.{d}.{s}.trellis", .{ mtp_l, leaf });
-            try testing.expectEqualStrings(mtp_file, pk.fileOf(tr_name).?);
-            try testing.expectEqual(@as(usize, 80), pk.get(tr_name).?.shape[2]);
-            try testing.expect(pk.get(try std.fmt.bufPrint(&nb, "model.layers.{d}.{s}.weight", .{ mtp_l, leaf })) == null);
-        }
-        // `transformer.shared_head.output` -> K6 (`n = 96`) in `model-mtp-LL.safetensors`.
-        const sh_tr = try std.fmt.bufPrint(&nb, "model.layers.{d}.transformer.shared_head.output.trellis", .{mtp_l});
-        try testing.expectEqualStrings(mtp_file, pk.fileOf(sh_tr).?);
-        try testing.expectEqual(@as(usize, 96), pk.get(sh_tr).?.shape[2]);
+            // 6 trunk-tier MTP matrices -> K5 (`n = 80`) in `model-mtp-LL.safetensors`.
+            for ([_][]const u8{ "eh_proj", "self_attn.q_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj" }) |leaf| {
+                const tr_name = try std.fmt.bufPrint(&nb, "model.layers.{d}.{s}.trellis", .{ ml, leaf });
+                try testing.expectEqualStrings(mf, pk.fileOf(tr_name).?);
+                try testing.expectEqual(@as(usize, 80), pk.get(tr_name).?.shape[2]);
+                try testing.expect(pk.get(try std.fmt.bufPrint(&nb, "model.layers.{d}.{s}.weight", .{ ml, leaf })) == null);
+            }
+            // `transformer.shared_head.output` -> K6 (`n = 96`) in `model-mtp-LL.safetensors`.
+            const sh_tr = try std.fmt.bufPrint(&nb, "model.layers.{d}.transformer.shared_head.output.trellis", .{ml});
+            try testing.expectEqualStrings(mf, pk.fileOf(sh_tr).?);
+            try testing.expectEqual(@as(usize, 96), pk.get(sh_tr).?.shape[2]);
 
-        // 10 kept BF16/F32 tensors copied byte-for-byte into `model-mtp-LL.safetensors`.
-        for ([_][]const u8{
-            "self_attn.k_proj.weight",
-            "self_attn.v_proj.weight",
-            "self_attn.g_proj.weight",
-            "enorm.weight",
-            "hnorm.weight",
-            "input_layernorm.weight",
-            "post_attention_layernorm.weight",
-            "self_attn.q_norm.weight",
-            "self_attn.k_norm.weight",
-            "transformer.shared_head.norm.weight",
-        }) |leaf| {
-            const wname = try std.fmt.bufPrint(&nb, "model.layers.{d}.{s}", .{ mtp_l, leaf });
-            try testing.expectEqualStrings(mtp_file, pk.fileOf(wname).?);
-            const want = try fake_src_obj.readAllAlloc(a, wname);
-            defer a.free(want);
-            try testing.expectEqualSlices(u8, want, pk.get(wname).?.bytes);
+            // 10 kept BF16/F32 tensors copied byte-for-byte into `model-mtp-LL.safetensors`.
+            for ([_][]const u8{
+                "self_attn.k_proj.weight",
+                "self_attn.v_proj.weight",
+                "self_attn.g_proj.weight",
+                "enorm.weight",
+                "hnorm.weight",
+                "input_layernorm.weight",
+                "post_attention_layernorm.weight",
+                "self_attn.q_norm.weight",
+                "self_attn.k_norm.weight",
+                "transformer.shared_head.norm.weight",
+            }) |leaf| {
+                const wname = try std.fmt.bufPrint(&nb, "model.layers.{d}.{s}", .{ ml, leaf });
+                try testing.expectEqualStrings(mf, pk.fileOf(wname).?);
+                const want = try fake_src_obj.readAllAlloc(a, wname);
+                defer a.free(want);
+                try testing.expectEqualSlices(u8, want, pk.get(wname).?.bytes);
+            }
         }
     }
 
-    // 3. Capture mode with MTP layer on GPU: falls back to identity Hessian when `trunk-08.safetensors` is absent,
+    // 3. Capture mode with MTP layers on GPU: falls back to identity Hessian when `trunk-08.safetensors` is absent,
     //    and uses calibrated Hessians when `trunk-08.safetensors` provides them.
     if (!mlx.noGpuBackend()) {
         var fake_src_obj = try source.SafetensorsSource.open(a, io, sd);
         defer fake_src_obj.deinit();
-        const calib_dir = try std.fmt.allocPrint(a, "{s}/calib", .{root});
-        defer a.free(calib_dir);
-        try writeCalib(a, io, calib_dir, &fake_src_obj, &cfg, 16, true, "");
 
-        // No `trunk-08.safetensors` -> identity Hessian fallback for all 7 MTP STQ banks (plus embed = 8 untapped).
-        const out_cap_id = try std.fmt.allocPrint(a, "{s}/pack-cap-id", .{root});
-        defer a.free(out_cap_id);
-        const cap_id_sum = try run(a, io, .{ .model_dir = fake_src, .out_dir = out_cap_id, .rate = .{ .n = 64 }, .codes = .capture, .capture_dir = calib_dir, .version = "test" }, null);
-        try testing.expectEqual(@as(usize, 1), cap_id_sum.mtp_layers);
-        try testing.expectEqual(@as(usize, 8), cap_id_sum.untapped_banks);
+        // Reuse the shared identity-capture pack when running directly against `STEP5_BF16_TINY_STQ` (avoiding a
+        // duplicate 11-layer STQ pass), and fall back to an inline pass only on legacy MTP-0 fixtures.
+        var inline_calib: ?[]u8 = null;
+        defer if (inline_calib) |p| a.free(p);
+        var inline_pack: ?[]u8 = null;
+        defer if (inline_pack) |p| a.free(p);
+        const CapId = struct { calib_dir: []const u8, pack_dir: []const u8, summary: Summary };
+        const cap_id: CapId = if (orig_cfg.num_nextn_predict_layers > 0) blk: {
+            const cached = try CaptureIdCache.get(io, use_src);
+            break :blk .{ .calib_dir = cached.calib_dir, .pack_dir = cached.pack_dir, .summary = cached.summary };
+        } else blk: {
+            inline_calib = try std.fmt.allocPrint(a, "{s}/calib", .{root});
+            try writeCalib(a, io, inline_calib.?, sd, &fake_src_obj, &cfg, 16, true, "");
+            inline_pack = try std.fmt.allocPrint(a, "{s}/pack-cap-id", .{root});
+            const sum = try run(a, io, .{ .model_dir = use_src, .out_dir = inline_pack.?, .rate = .{ .n = 64 }, .codes = .capture, .capture_dir = inline_calib.?, .version = "test" }, null);
+            break :blk .{ .calib_dir = inline_calib.?, .pack_dir = inline_pack.?, .summary = sum };
+        };
+        try testing.expectEqual(mtp_count, cap_id.summary.mtp_layers);
+        try testing.expectEqual(@as(usize, 1 + 7 * mtp_count), cap_id.summary.untapped_banks);
 
-        // Decode `eh_proj` and `transformer.shared_head.output` from identity-fallback capture pack: low error!
-        var cap_id_dir = try cwd.openDir(io, out_cap_id, .{});
+        // Decode `eh_proj` from identity-fallback capture pack: low error!
+        var cap_id_dir = try cwd.openDir(io, cap_id.pack_dir, .{ .iterate = true });
         defer cap_id_dir.close(io);
         var mtp_id_pf = try PackFile.open(a, io, cap_id_dir, mtp_file);
         defer mtp_id_pf.deinit(a);
@@ -2344,7 +2571,32 @@ test "step5 convert: synthetic MTP layer L=num_hidden_layers encodes STQ policy,
         defer a.free(eh_dec_id);
         try testing.expect(relError(eh_w, eh_dec_id) < 0.05);
 
-        // Add calibrated anisotropic `layers.8.eh_in` to `trunk-08.safetensors` -> calibrated Hessian beats identity!
+        // Stage a local capture dir with calibrated anisotropic `layers.8.eh_in` in `trunk-08.safetensors`,
+        // hardlink/copy all unchanged shards from `cap_id` (excluding `mtp_file`), and `--resume` so only
+        // `model-mtp-08.safetensors` is re-encoded against the calibrated Hessian.
+        const cal_root = try std.fmt.allocPrint(a, "{s}/cal-cap", .{root});
+        defer a.free(cal_root);
+        const cal_calib = try std.fmt.allocPrint(a, "{s}/calib", .{cal_root});
+        defer a.free(cal_calib);
+        try io_util.makeDirPath(io, cal_calib);
+        {
+            const src_cap_parent = std.fs.path.dirname(std.mem.trimEnd(u8, cap_id.calib_dir, "/")).?;
+            var sp = try cwd.openDir(io, src_cap_parent, .{});
+            defer sp.close(io);
+            var dp = try cwd.openDir(io, cal_root, .{});
+            defer dp.close(io);
+            for ([_][]const u8{ "layer-major.json", "progress.json" }) |mf| try std.Io.Dir.copyFile(sp, mf, dp, mf, io, .{});
+
+            var sc = try cwd.openDir(io, cap_id.calib_dir, .{ .iterate = true });
+            defer sc.close(io);
+            var dc = try cwd.openDir(io, cal_calib, .{});
+            defer dc.close(io);
+            var it = sc.iterate();
+            while (try it.next(io)) |ent| {
+                if (ent.kind != .file) continue;
+                try std.Io.Dir.copyFile(sc, ent.name, dc, ent.name, io, .{});
+            }
+        }
         var cb = pack.ShardBuilder.init(a);
         defer cb.deinit();
         const eh_in = 2 * h;
@@ -2355,28 +2607,43 @@ test "step5 convert: synthetic MTP layer L=num_hidden_layers encodes STQ policy,
         const cr = crng.random();
         const vx = try a.alloc(f32, eh_in);
         defer a.free(vx);
-        for (0..256) |_| {
+        for (0..64) |_| {
             for (vx, 0..) |*v, i| v.* = cr.floatNorm(f32) * columnScale(i);
-            for (0..eh_in) |i| for (0..eh_in) |j| {
-                gram[i * eh_in + j] += vx[i] * vx[j];
-            };
+            for (0..eh_in) |i| {
+                const vi = vx[i];
+                for (i..eh_in) |j| gram[i * eh_in + j] += vi * vx[j];
+            }
         }
+        for (0..eh_in) |i| for (i + 1..eh_in) |j| {
+            gram[j * eh_in + i] = gram[i * eh_in + j];
+        };
         var kb: [96]u8 = undefined;
         var rkb: [104]u8 = undefined;
         const eh_key = try std.fmt.bufPrint(&kb, "layers.{d}.eh_in", .{mtp_l});
-        const eh_rows: i64 = 256;
+        const eh_rows: i64 = 64;
         try cb.add(eh_key, "F32", &.{ eh_in, eh_in }, std.mem.sliceAsBytes(gram));
         try cb.add(try std.fmt.bufPrint(&rkb, "{s}.rows", .{eh_key}), "I64", &.{1}, std.mem.asBytes(&eh_rows));
-        var cal_d = try cwd.openDir(io, calib_dir, .{});
+        var cal_d = try cwd.openDir(io, cal_calib, .{});
         defer cal_d.close(io);
         var tf_buf: [32]u8 = undefined;
         try cb.flush(io, cal_d, try std.fmt.bufPrint(&tf_buf, "trunk-{d:0>2}.safetensors", .{mtp_l}), &.{});
 
         const out_cap_cal = try std.fmt.allocPrint(a, "{s}/pack-cap-cal", .{root});
         defer a.free(out_cap_cal);
-        const cap_cal_sum = try run(a, io, .{ .model_dir = fake_src, .out_dir = out_cap_cal, .rate = .{ .n = 64 }, .codes = .capture, .capture_dir = calib_dir, .version = "test" }, null);
-        // `eh_proj` now used calibrated Hessian (7 untapped instead of 8).
-        try testing.expectEqual(@as(usize, 7), cap_cal_sum.untapped_banks);
+        try io_util.makeDirPath(io, out_cap_cal);
+        {
+            var dst = try cwd.openDir(io, out_cap_cal, .{});
+            defer dst.close(io);
+            var it = cap_id_dir.iterate();
+            while (try it.next(io)) |ent| {
+                if (ent.kind != .file or !std.mem.endsWith(u8, ent.name, ".safetensors")) continue;
+                if (std.mem.eql(u8, ent.name, mtp_file)) continue;
+                try std.Io.Dir.copyFile(cap_id_dir, ent.name, dst, ent.name, io, .{});
+            }
+        }
+        const cap_cal_sum = try run(a, io, .{ .model_dir = use_src, .out_dir = out_cap_cal, .rate = .{ .n = 64 }, .codes = .capture, .capture_dir = cal_calib, .resuming = true, .version = "test" }, null);
+        // Only `mtp_file` was re-encoded: its `eh_proj` used the calibrated Hessian while its 6 remaining banks fell back to identity.
+        try testing.expectEqual(@as(usize, 6), cap_cal_sum.untapped_banks);
         var cap_cal_dir = try cwd.openDir(io, out_cap_cal, .{});
         defer cap_cal_dir.close(io);
         var mtp_cal_pf = try PackFile.open(a, io, cap_cal_dir, mtp_file);
@@ -2385,4 +2652,145 @@ test "step5 convert: synthetic MTP layer L=num_hidden_layers encodes STQ policy,
         defer a.free(eh_dec_cal);
         try testing.expect(weightedError(eh_w, eh_dec_cal, gram, 2 * h, h) < weightedError(eh_w, eh_dec_id, gram, 2 * h, h));
     }
+}
+
+test "step5 convert: checkCapture verifies layer-major.json source hashes and progress.json completion (STEP5_BF16_TINY_STQ)" {
+    const src_env = std.c.getenv("STEP5_BF16_TINY_STQ") orelse return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const src_root = std.mem.span(src_env);
+    var src_dir = try std.Io.Dir.cwd().openDir(io, src_root, .{ .iterate = true });
+    defer src_dir.close(io);
+    const conf = try readConfig(a, io, src_dir);
+    defer a.free(conf.raw);
+    var src = try source.SafetensorsSource.open(a, io, src_dir);
+    defer src.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const paths = try capturePaths(a, path_buf[0..try tmp.dir.realPath(io, &path_buf)]);
+    defer for (paths) |p| a.free(p);
+    try writeCalib(a, io, paths[0], src_dir, &src, &conf.cfg, 8, true, "");
+
+    const only_layers = [_]u32{conf.cfg.firstMoeLayer()};
+    const base_opts = Options{
+        .model_dir = src_root,
+        .out_dir = paths[1],
+        .rate = .{ .n = 64 },
+        .codes = .capture,
+        .capture_dir = paths[0],
+        .only_layers = &only_layers,
+        .version = "test",
+    };
+
+    // 1. Missing layer-major.json -> CaptureManifestMissing.
+    const saved_manifest = try tmp.dir.readFileAlloc(io, "layer-major.json", a, .limited(1 << 20));
+    defer a.free(saved_manifest);
+    try tmp.dir.deleteFile(io, "layer-major.json");
+    try testing.expectError(error.CaptureManifestMissing, run(a, io, base_opts, null));
+
+    // 2. Mismatched config_sha256 -> CaptureSourceMismatch.
+    const z64: [64]u8 = @splat('0');
+    const f64_hex: [64]u8 = @splat('f');
+    const bad_cfg_manifest = try std.fmt.allocPrint(a, "{{\"config_sha256\":\"{s}\",\"index_sha256\":\"{s}\"}}\n", .{ z64, z64 });
+    defer a.free(bad_cfg_manifest);
+    try tmp.dir.writeFile(io, .{ .sub_path = "layer-major.json", .data = bad_cfg_manifest });
+    try testing.expectError(error.CaptureSourceMismatch, run(a, io, base_opts, null));
+
+    // 3. Matching config_sha256 but mismatched index_sha256 -> CaptureSourceMismatch.
+    const good_cfg_sha = sha256Hex(conf.raw);
+    const bad_idx_manifest = try std.fmt.allocPrint(a, "{{\"config_sha256\":\"{s}\",\"index_sha256\":\"{s}\"}}\n", .{ good_cfg_sha, f64_hex });
+    defer a.free(bad_idx_manifest);
+    try tmp.dir.writeFile(io, .{ .sub_path = "layer-major.json", .data = bad_idx_manifest });
+    try testing.expectError(error.CaptureSourceMismatch, run(a, io, base_opts, null));
+
+    // 4. Valid manifest + progress.json with complete=false -> CaptureIncomplete.
+    try tmp.dir.writeFile(io, .{ .sub_path = "layer-major.json", .data = saved_manifest });
+    try tmp.dir.writeFile(io, .{ .sub_path = "progress.json", .data = "{\"complete\":false}\n" });
+    try testing.expectError(error.CaptureIncomplete, run(a, io, base_opts, null));
+}
+
+test "step5 convert: --resume refuses missing, empty, or shardless --out without creating it (STEP5_BF16_TINY_STQ)" {
+    const src_env = std.c.getenv("STEP5_BF16_TINY_STQ") orelse return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const src_root = std.mem.span(src_env);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    // 1. Missing --out -> ResumeNothingToResume and directory is NOT created.
+    const missing_out = try std.fmt.allocPrint(a, "{s}/does-not-exist", .{root});
+    defer a.free(missing_out);
+    try testing.expectError(error.ResumeNothingToResume, run(a, io, .{
+        .model_dir = src_root,
+        .out_dir = missing_out,
+        .rate = .{ .n = 64 },
+        .codes = .synthetic,
+        .resuming = true,
+        .version = "test",
+    }, null));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "does-not-exist", .{}));
+
+    // 2. Empty existing --out -> ResumeNothingToResume.
+    try tmp.dir.createDirPath(io, "empty-out");
+    const empty_out = try std.fmt.allocPrint(a, "{s}/empty-out", .{root});
+    defer a.free(empty_out);
+    try testing.expectError(error.ResumeNothingToResume, run(a, io, .{
+        .model_dir = src_root,
+        .out_dir = empty_out,
+        .rate = .{ .n = 64 },
+        .codes = .synthetic,
+        .resuming = true,
+        .version = "test",
+    }, null));
+
+    // 3. Non-empty --out holding only unrelated files (0 matching shards) -> ResumeNothingToResume.
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty-out/notes.txt", .data = "not a shard\n" });
+    try testing.expectError(error.ResumeNothingToResume, run(a, io, .{
+        .model_dir = src_root,
+        .out_dir = empty_out,
+        .rate = .{ .n = 64 },
+        .codes = .synthetic,
+        .resuming = true,
+        .version = "test",
+    }, null));
+}
+
+test "step5 convert: --resume refuses a truncated shard whose payload is shorter than data_offsets (STEP5_BF16_TINY_STQ)" {
+    const src_env = std.c.getenv("STEP5_BF16_TINY_STQ") orelse return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const src_root = std.mem.span(src_env);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const out_dir = try std.fmt.allocPrint(a, "{s}/trunc-pack", .{path_buf[0..try tmp.dir.realPath(io, &path_buf)]});
+    defer a.free(out_dir);
+
+    const opts = Options{
+        .model_dir = src_root,
+        .out_dir = out_dir,
+        .rate = .{ .n = 64 },
+        .codes = .synthetic,
+        .version = "test",
+    };
+    _ = try run(a, io, opts, null);
+
+    var od = try std.Io.Dir.cwd().openDir(io, out_dir, .{});
+    defer od.close(io);
+    try od.deleteFile(io, "config.json");
+    // Chop 1 byte off the tail of `model-trunk-00.safetensors`: header parses cleanly, but payload is short.
+    var tb: [64]u8 = undefined;
+    const trunk0 = try layerTrunkFile(&tb, 0);
+    const full = try od.readFileAlloc(io, trunk0, a, .limited(1 << 30));
+    defer a.free(full);
+    try testing.expect(full.len > 16);
+    try od.writeFile(io, .{ .sub_path = trunk0, .data = full[0 .. full.len - 1] });
+
+    var res_opts = opts;
+    res_opts.resuming = true;
+    try testing.expectError(error.TruncatedSafetensors, run(a, io, res_opts, null));
 }

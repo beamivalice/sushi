@@ -385,9 +385,9 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   scale. The composite is `projectIndexed` per row, which shares the bitstream, so it cannot convict a codeword flip;
   the host decode tests own that.
 
-- **Clamped SwiGLU**: `moeDecodeClamped` / `moePrefillClamped` cap the gate at the limit and clip the up branch to
-  ±limit after their output scales (DeepSeek-V4.1); the clamp is spliced into the down kernel's fused mid, and the
-  prefill mid takes `CLAMP_LIMIT`. The plain entry points pass 0 and keep their kernels.
+- **Clamped SwiGLU (pre-SiLU and post-SiLU)**:
+  - **Pre-SiLU (`limit > 0`, `1..128`):** `moeDecodeClamped` / `moePrefillClamped` cap the gate at `limit` before SiLU and clip the up branch to `±limit` after their output scales (DeepSeek-V4.1, GLM-5.3, Hy4-Flash at `limit = 10`); the clamp is spliced into the down kernel's fused mid and the prefill mid takes `CLAMP_LIMIT`. The plain entry points pass `0` and keep their kernels untouched.
+  - **Post-SiLU (`limit < 0`, `|limit| in 1..128`):** encoded on the `S_CLAMP_LIMIT` function constant (`FC_I41`) as `POST_SILU_CLAMP_BIAS + |limit| = 256 + L` (zero extra `.ct_*` metallib functions; resolves `sushi_exl3_rg_mid_pclamp<L>` across `DECODE_MID`, `DOWN_FUSED`, and `DECODE_MID_LINEAR`), computing `min(silu(gate), L) * clamp(up, -L, L)` (Step-5 at `L = 7`, `signedClampLimit(.post_silu)`). Non-whole limits are refused (`SwigluLimitNotWhole`) and out-of-range limits fail with `InvalidExl3Clamp`. Distinct limits per process are capped at 8 (`mid_kernels`).
 
 <a id="dense-linears"></a>
 ## Dense trellis linears (`linear.zig`)

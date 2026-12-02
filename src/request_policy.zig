@@ -1691,10 +1691,42 @@ test "effort table: with off unoffered, chat, Anthropic and Responses refuse a r
             for (thinks) |c| try testing.expect(!thinkingOffRefused(&config, &snap, (try surfaceThinking(a, c[0], &config, c[1])).enable));
         }
     }
-    const glm = model_mod.ModelConfig{ .model_type = "glm5_next" };
     const snap = effort_mod.snapshot();
-    for (asks_off) |c| try testing.expect(thinkingOffRefused(&glm, &snap, (try surfaceThinking(a, c[0], &glm, c[1])).enable));
-    for (thinks) |c| try testing.expect(!thinkingOffRefused(&glm, &snap, (try surfaceThinking(a, c[0], &glm, c[1])).enable));
+    for ([_]?[]const u8{ "glm5_next", arch_chat.modelTypeOf("step5") }) |maybe_mt| {
+        const mt = maybe_mt orelse continue;
+        const cfg = model_mod.ModelConfig{ .model_type = mt };
+        for (asks_off) |c| try testing.expect(thinkingOffRefused(&cfg, &snap, (try surfaceThinking(a, c[0], &cfg, c[1])).enable));
+        for (thinks) |c| try testing.expect(!thinkingOffRefused(&cfg, &snap, (try surfaceThinking(a, c[0], &cfg, c[1])).enable));
+    }
+}
+
+test "effort table: Step-5 refuses thinking off on every surface and names its 400 refusal message" {
+    try test_note.needArchs(&.{"step5"});
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const saved = effort_mod.think_effort_flag;
+    defer effort_mod.think_effort_flag = saved;
+    effort_mod.think_effort_flag = null;
+
+    const cfg = model_mod.ModelConfig{ .model_type = "step5_vl" };
+    const snap = effort_mod.snapshot();
+    const asks_off = [_]struct { OffSurface, []const u8 }{
+        .{ .chat, "{\"enable_thinking\":false}" },
+        .{ .chat, "{\"chat_template_kwargs\":{\"enable_thinking\":false}}" },
+        .{ .anthropic, "{\"thinking\":{\"type\":\"disabled\"}}" },
+        .{ .responses, "{\"enable_thinking\":false}" },
+    };
+    const thinks = [_]struct { OffSurface, []const u8 }{
+        .{ .chat, "{}" },
+        .{ .chat, "{\"enable_thinking\":true}" },
+        .{ .anthropic, "{}" },
+        .{ .responses, "{}" },
+    };
+    for (asks_off) |c| try testing.expect(thinkingOffRefused(&cfg, &snap, (try surfaceThinking(a, c[0], &cfg, c[1])).enable));
+    for (thinks) |c| try testing.expect(!thinkingOffRefused(&cfg, &snap, (try surfaceThinking(a, c[0], &cfg, c[1])).enable));
+    const refusal = arch_chat.thinkOffRefusal("step5_vl") orelse return error.MissingRefusal;
+    try testing.expect(std.mem.indexOf(u8, refusal, "thinking off is not supported") != null);
 }
 
 test "effort table: a non-word effort is refused on every surface, a word or null is read as before" {

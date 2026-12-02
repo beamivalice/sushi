@@ -33,7 +33,7 @@ LC_DYLD_INFO, LC_DYLD_INFO_ONLY = 0x22, 0x80000022
 LINKEDIT_DATA = (0x26, 0x29, 0x80000033, 0x80000034)
 # S_ZEROFILL, S_GB_ZEROFILL, S_THREAD_LOCAL_ZEROFILL: no bytes in the file.
 ZEROFILL = (0x1, 0xC, 0x12)
-ENV_PREFIXES = ("SUSHI_", "MLX_", "QWEN", "DSV41", "GLM", "MIMO", "HY4")
+ENV_PREFIXES = ("SUSHI_", "MLX_", "QWEN", "DSV41", "GLM", "MIMO", "HY4", "STEP5")
 # Per-run paths and the gate's own switches, which no test reads.
 ENV_SKIP = re.compile(r"^(SUSHI_TEST_LOG|SUSHI_GATE_.*)$")
 

@@ -12,6 +12,7 @@ const Ops = @import("../mlx_ops.zig").Ops;
 const model_weights = @import("../model_weights.zig");
 const exl3 = @import("sushi_exl3");
 const trunk_stq = @import("../trunk_stq.zig");
+const step5_config = @import("step5_config.zig");
 const Arr = mlx.mlx_array;
 
 /// What an STQ pack's `config.json` stamps: how its trunk banks and routed experts decode, and whether its codes are
@@ -301,6 +302,24 @@ pub fn routed(s: mlx.mlx_stream, dec: exl3.format.Decode, limit: f32, rb: *const
     return routedAs(s, dec, limit, rb, x, picks, weights, .float32);
 }
 
+/// Validates a single STQ post-SiLU SwiGLU clamp limit: must be a whole integer in `1..=128`.
+pub fn checkSwigluLimit(limit: f32) !c_int {
+    if (!std.math.isFinite(limit) or !(limit > 0) or @trunc(limit) != limit or limit > 128.0) {
+        log.err("step5_vl: STQ routed MoE requires a whole swiglu_limit in 1..=128, got {d}\n", .{limit});
+        return error.SwigluLimitNotWhole;
+    }
+    return @intFromFloat(limit);
+}
+
+/// Validates every routed MoE layer's `swiglu_limits[l]` upfront at STQ model load so a non-whole or out-of-range
+/// clamp limit fails at load instead of on the first MoE forward.
+pub fn validateExpertLimits(cfg: *const step5_config.Config) !void {
+    for (0..cfg.num_hidden_layers) |l| {
+        if (!cfg.isMoeLayer(l)) continue;
+        _ = try checkSwigluLimit(cfg.swigluLimit(l));
+    }
+}
+
 /// `routed` returning `[T, hidden]` in `out_dt`.
 pub fn routedAs(s: mlx.mlx_stream, dec: exl3.format.Decode, limit: f32, rb: *const exl3.Ragged, x: Arr, picks: Arr, weights: Arr, out_dt: mlx.mlx_dtype) !Arr {
     var o: Ops = .{ .s = s };
@@ -311,9 +330,7 @@ pub fn routedAs(s: mlx.mlx_stream, dec: exl3.format.Decode, limit: f32, rb: *con
     const flat = try o.reshape(try o.cast(picks, .uint32), &.{t * k});
     const scores = try o.reshape(try o.cast(weights, .float32), &.{t * k});
     const xb = try o.cast(x, .bfloat16);
-    if (!std.math.isFinite(limit) or !(limit > 0) or @trunc(limit) != limit or limit > @as(f32, @floatFromInt(std.math.maxInt(c_int))))
-        return error.SwigluLimitNotWhole;
-    const lim: c_int = @intFromFloat(limit);
+    const lim = try checkSwigluLimit(limit);
     try dec.requireTable();
     exl3.kernels.setDecodeParams(dec);
     const y = if (@as(usize, @intCast(t)) <= exl3.kernels.DECODE_ROWS_MAX)
@@ -583,7 +600,320 @@ test "step5 stq: routedAs rejects non-whole swiglu limit" {
     var empty_rb: exl3.Ragged = .{};
     try testing.expectError(error.SwigluLimitNotWhole, routedAs(s, dec, 7.5, &empty_rb, x, picks, weights, .float32));
     try testing.expectError(error.SwigluLimitNotWhole, routedAs(s, dec, 0.0, &empty_rb, x, picks, weights, .float32));
+    try testing.expectError(error.SwigluLimitNotWhole, routedAs(s, dec, 129.0, &empty_rb, x, picks, weights, .float32));
     try testing.expectError(error.SwigluLimitNotWhole, routedAs(s, dec, std.math.nan(f32), &empty_rb, x, picks, weights, .float32));
+
+    var cfg = try step5_config.parseText(step5_config.tiny_oracle_config);
+    try validateExpertLimits(&cfg);
+    cfg.swiglu_limits[4] = 7.5;
+    try testing.expectError(error.SwigluLimitNotWhole, validateExpertLimits(&cfg));
+    cfg.swiglu_limits[4] = 129.0;
+    try testing.expectError(error.SwigluLimitNotWhole, validateExpertLimits(&cfg));
+}
+
+test "step5 router: rows=1 and rows=4 match exact f32 picks and weights even when TF32 is enabled on NAX" {
+    try mlx.requireGpu();
+    const step5_held = @import("step5_held.zig");
+    const test_support = @import("../test_support.zig");
+    const matmul = @import("../tensor/matmul.zig");
+    const fwd = @import("step5_forward.zig");
+
+    step5_held.releaseHeld();
+    const was = mlx.engine.enabled;
+    defer test_support.restoreEngine(was);
+    mlx.engine.enabled = true;
+    defer {
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+    matmul.cacheTf32ForTest(true);
+    defer matmul.cacheTf32ForTest(null);
+
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const a = testing.allocator;
+    const e_num: usize = 32;
+    const h: usize = 128;
+    const rows_max: usize = 8; // Covers both `rows=4` (`<= verify_rows_max`, mmByRow) and `rows=8` (batched NAX exactF32).
+    const top_k: usize = 8;
+
+    // Construct F32 gate weights where pairs of experts differ only in mantissa bits 12..18 (below TF32's 10-bit
+    // mantissa truncation). Without `mlx.engine.exactF32()` around `routeLayer`, `rows=8` truncates operands on NAX
+    // TF32 tiles while `rows=1` runs exact f32 GEMV, flipping top-k picks and diverging weights.
+    const x_host = try a.alloc(f32, rows_max * h);
+    defer a.free(x_host);
+    const gate_host = try a.alloc(f32, e_num * h);
+    defer a.free(gate_host);
+    const bias_host = try a.alloc(f32, e_num);
+    defer a.free(bias_host);
+
+    for (0..rows_max) |r| {
+        for (0..h) |c| {
+            // Exact BF16-representable +1/-1 pattern so `1 + delta` vs `1 - delta` cancels the large baseline 1.0
+            // in exact f32 (dot = 128 * delta in [0.002, 0.0625]), while TF32 rounds both `1 ± delta` to 1.0 (dot = 0).
+            x_host[r * h + c] = if ((c & 1) == 0) 1.0 else -1.0;
+        }
+    }
+    for (0..e_num) |e| {
+        bias_host[e] = 0.0;
+        // `delta <= 32 * 2^-16 = 2^-11` = half a TF32 ULP at 1.0 (LSB=0 -> RNE rounds 1 ± delta to exact 1.0 in TF32!).
+        const delta: f32 = @as(f32, @floatFromInt(e + 1)) * (1.0 / 65536.0);
+        for (0..h) |c| {
+            gate_host[e * h + c] = if ((c & 1) == 0) (1.0 + delta) else (1.0 - delta);
+        }
+    }
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const x8 = try o.cast(try o.own(try mlx.newData(x_host.ptr, &.{ @intCast(rows_max), @intCast(h) }, .float32)), .bfloat16);
+    const gate = try o.own(try mlx.newData(gate_host.ptr, &.{ @intCast(e_num), @intCast(h) }, .float32));
+    const bias = try o.own(try mlx.newData(bias_host.ptr, &.{@intCast(e_num)}, .float32));
+
+    var cfg: step5_config.Config = .{};
+    cfg.moe_num_experts = e_num;
+    cfg.moe_top_k = top_k;
+    cfg.norm_expert_weight = true;
+    cfg.moe_router_scaling_factor = 3.0;
+    const moe: fwd.Moe = .{
+        .gate = gate,
+        .router_bias = bias,
+        .gate_proj = .{ .ctx = null },
+        .up_proj = .{ .ctx = null },
+        .down_proj = .{ .ctx = null },
+        .share = undefined,
+    };
+
+    const x1_ref = try o.contiguous(try o.slice(x8, 0, 0, 1));
+    const r1 = try fwd.routeLayer(&o, a, &cfg, moe, x1_ref, null, null);
+    const p1_c = try o.contiguous(try o.cast(r1.picks, .uint32));
+    const w1_c = try o.contiguous(try o.cast(r1.weights, .float32));
+    try mlx.check(mlx.mlx_array_eval(p1_c));
+    try mlx.check(mlx.mlx_array_eval(w1_c));
+    const p1 = (mlx.mlx_array_data_uint32(p1_c) orelse return error.HostRead)[0..top_k];
+    const w1 = (mlx.mlx_array_data_float32(w1_c) orelse return error.HostRead)[0..top_k];
+
+    for ([_]usize{ 4, 8 }) |rows| {
+        const xr = if (rows == rows_max) x8 else try o.contiguous(try o.slice(x8, 0, 0, @intCast(rows)));
+        const rr = try fwd.routeLayer(&o, a, &cfg, moe, xr, null, null);
+        const pr_c = try o.contiguous(try o.cast(rr.picks, .uint32));
+        const wr_c = try o.contiguous(try o.cast(rr.weights, .float32));
+        try mlx.check(mlx.mlx_array_eval(pr_c));
+        try mlx.check(mlx.mlx_array_eval(wr_c));
+        const pr = (mlx.mlx_array_data_uint32(pr_c) orelse return error.HostRead)[0 .. rows * top_k];
+        const wr = (mlx.mlx_array_data_float32(wr_c) orelse return error.HostRead)[0 .. rows * top_k];
+        for (0..rows) |r| {
+            try testing.expectEqualSlices(u32, p1, pr[r * top_k ..][0..top_k]);
+            for (0..top_k) |k| {
+                if (rows <= @as(usize, @intCast(fwd.verify_rows_max))) {
+                    try testing.expectEqual(@as(u32, @bitCast(w1[k])), @as(u32, @bitCast(wr[r * top_k + k])));
+                } else {
+                    try testing.expectApproxEqAbs(w1[k], wr[r * top_k + k], 1e-6);
+                }
+            }
+        }
+    }
+}
+
+test "step5 router: mmByRow makes dense BF16 linearBf16 rows=2..4 bit-identical to 1-row decode" {
+    try mlx.requireGpu();
+    const step5_held = @import("step5_held.zig");
+    const test_support = @import("../test_support.zig");
+    const fwd = @import("step5_forward.zig");
+
+    step5_held.releaseHeld();
+    const was = mlx.engine.enabled;
+    defer test_support.restoreEngine(was);
+    mlx.engine.enabled = true;
+    defer {
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const a = testing.allocator;
+    const max_t: usize = @intCast(fwd.verify_rows_max);
+    const k_dim: usize = 512;
+    const n_dim: usize = 256;
+
+    const x_h = try a.alloc(f32, max_t * k_dim);
+    defer a.free(x_h);
+    const w_h = try a.alloc(f32, n_dim * k_dim);
+    defer a.free(w_h);
+    // Construct BF16 dot products whose exact sums sit at BF16 halfway boundaries (`1.0 + 1/256`) with
+    // large cancelling terms across K-lanes so different K-reduction orders (`gemv` at T=1 vs `gemv_wide` at T=2..4)
+    // flip by 1 BF16 ULP unless `mmByRow` runs every verify row on the 1-row `gemv` kernel.
+    for (0..max_t) |r| {
+        for (0..k_dim) |c| x_h[r * k_dim + c] = if (r == 0) 1.0 else if ((c & 1) == 0) 1.0 else -1.0;
+    }
+    for (0..n_dim) |j| {
+        @memset(w_h[j * k_dim ..][0..k_dim], 0.0);
+        // `65536.0 + 1/256 == 65536.0` in FP32, whereas `(65536.0 - 65536.0) + 1/256 + 1/256 == 1/128` (1 BF16 ULP at 1.0).
+        // Sweeping the negative cancel and tiny-term offsets across K guarantees hitting the lane-stride difference
+        // between 1-row `gemv` (`T=1`) and `gemv_wide` (`T=2..4`) unless `mmByRow` dispatches 1-row `gemv` per row.
+        const neg_pos: usize = 4 + (j % 32) * 4;
+        const tiny_pos: usize = 160 + (j / 32) * 32;
+        w_h[j * k_dim + 0] = 65536.0;
+        w_h[j * k_dim + 1] = 1.0;
+        w_h[j * k_dim + neg_pos] = -65536.0;
+        w_h[j * k_dim + tiny_pos] = 1.0 / 256.0;
+        w_h[j * k_dim + tiny_pos + 1] = 1.0 / 256.0;
+    }
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const x_all = try o.cast(try o.own(try mlx.newData(x_h.ptr, &.{ @intCast(max_t), @intCast(k_dim) }, .float32)), .bfloat16);
+    const w_bf = try o.cast(try o.own(try mlx.newData(w_h.ptr, &.{ @intCast(n_dim), @intCast(k_dim) }, .float32)), .bfloat16);
+    try mlx.check(mlx.mlx_array_eval(x_all));
+    try mlx.check(mlx.mlx_array_eval(w_bf));
+
+    // Compute 1-row reference outputs for each row 0..max_t.
+    const ref_bits = try a.alloc(u32, max_t * n_dim);
+    defer a.free(ref_bits);
+    for (0..max_t) |r| {
+        const xr = try o.contiguous(try o.slice(x_all, 0, @intCast(r), @intCast(r + 1)));
+        const y1 = try o.contiguous(try o.cast(try fwd.linearBf16(&o, xr, .{ .w = w_bf }), .float32));
+        try mlx.check(mlx.mlx_array_eval(y1));
+        const d1 = (mlx.mlx_array_data_float32(y1) orelse return error.HostRead)[0..n_dim];
+        for (d1, 0..) |v, j| ref_bits[r * n_dim + j] = @bitCast(v);
+    }
+
+    // Every verify width 2..=verify_rows_max must match 1-row decode bit-for-bit (0 BF16 ULP delta).
+    for (2..max_t + 1) |t| {
+        const xt = try o.contiguous(try o.slice(x_all, 0, 0, @intCast(t)));
+        const yt = try o.contiguous(try o.cast(try fwd.linearBf16(&o, xt, .{ .w = w_bf }), .float32));
+        try mlx.check(mlx.mlx_array_eval(yt));
+        const dt = (mlx.mlx_array_data_float32(yt) orelse return error.HostRead)[0 .. t * n_dim];
+        for (0..t) |r| {
+            for (0..n_dim) |j| {
+                try testing.expectEqual(ref_bits[r * n_dim + j], @as(u32, @bitCast(dt[r * n_dim + j])));
+            }
+        }
+    }
+}
+
+test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, multi-group, and wide prefill (STEP5_STQ_TINY)" {
+    const dir_ptr = std.c.getenv("STEP5_STQ_TINY") orelse return error.SkipZigTest;
+    const dir = std.mem.span(dir_ptr);
+    try mlx.requireGpu();
+
+    const step5_held = @import("step5_held.zig");
+    const step5_load = @import("step5_load.zig");
+    const step5_model = @import("step5_model.zig");
+    const model_parse = @import("../model_parse.zig");
+    const expert_plan = @import("../expert_plan.zig");
+    const expert_stream = @import("../expert_stream.zig");
+    const test_support = @import("../test_support.zig");
+
+    step5_held.releaseHeld();
+    const was = mlx.engine.enabled;
+    const was_own = mlx.engine.own_weights;
+    defer {
+        mlx.engine.own_weights = was_own;
+        test_support.restoreEngine(was);
+    }
+    mlx.engine.enabled = true;
+    mlx.engine.own_weights = true;
+    defer {
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var cfg = try model_parse.parseConfig(io, a, dir);
+    defer cfg.deinit(a);
+    const own = cfg.step5 orelse return error.Step5ConfigMissing;
+    const quant = try readQuant(io, a, dir);
+    if (quant.expert) |dec| try exl3.kernels.prepareGemmNax(dec, .tile_major, es);
+    if (quant.trunk) |dec| try exl3.kernels.prepareGemmNax(dec, .pack, es);
+
+    // 1. Resident STQ baseline (`moeStqRouted`, rounds routed sum to BF16).
+    cfg.expert_streaming = false;
+    var w_res = (try step5_load.weights(io, a, dir, &cfg, false)) orelse return error.Step5ExpertLayout;
+    defer w_res.deinit();
+    var m_res = try step5_model.Model.initWith(a, own, &w_res, es, .{ .quant = quant });
+    defer m_res.deinit();
+
+    // 2. Streamed STQ geometry & per-expert byte size (`Model.initWith` mutates its weights map on pack/drop).
+    cfg.expert_streaming = true;
+    const per_exp = (try expert_plan.expertBillFor(a, dir, cfg.expertGeometry(), .exl3_k4)).expert_bytes;
+
+    const runLogitsBits = struct {
+        fn run(alloc: std.mem.Allocator, mdl: *step5_model.Model, eng: ?*expert_stream.Engine, ids: []const u32) ![]u32 {
+            mdl.reset();
+            if (eng) |e| e.beginForward();
+            defer if (eng) |e| e.finishForward(ids.len);
+            const logits = try mdl.forwardReadout(ids, .all);
+            defer _ = mlx.mlx_array_free(logits);
+            var c = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c);
+            try mlx.check(mlx.mlx_contiguous(&c, logits, false, mdl.s));
+            try mlx.check(mlx.mlx_array_eval(c));
+            const n = mlx.mlx_array_size(c);
+            const raw = (mlx.mlx_array_data_float32(c) orelse return error.HostRead)[0..n];
+            const out = try alloc.alloc(u32, n);
+            for (raw, out) |v, *d| d.* = @bitCast(v);
+            return out;
+        }
+    }.run;
+
+    const ids_1 = [_]u32{7};
+    const ids_4 = [_]u32{ 3, 19, 42, 107 };
+    var ids_20: [20]u32 = undefined;
+    for (&ids_20, 0..) |*id, i| id.* = @intCast((i * 17 + 5) % own.vocab_size);
+
+    const res_1 = try runLogitsBits(a, m_res, null, &ids_1);
+    defer a.free(res_1);
+    const res_4 = try runLogitsBits(a, m_res, null, &ids_4);
+    defer a.free(res_4);
+    const res_20 = try runLogitsBits(a, m_res, null, &ids_20);
+    defer a.free(res_20);
+
+    // Case A: Single-group streamed (`slots = 4 < 8`, exercises Branch 2 on 1-row decode & Branch 1/3 on 20-row prefill).
+    {
+        var w_str = (try step5_load.weights(io, a, dir, &cfg, false)) orelse return error.Step5ExpertLayout;
+        defer w_str.deinit();
+        const cache_bytes = 4 * @as(u64, cfg.expertLayerCount()) * per_exp;
+        var eng = try expert_stream.Engine.initWithOptions(a, dir, cfg.expertGeometry(), cache_bytes, es, .{ .layout = .exl3_k4, .tile_major = true });
+        defer eng.deinit();
+        try testing.expect(!eng.plan.resident);
+        var m_str = try step5_model.Model.initWith(a, own, &w_str, es, .{ .experts = &eng, .quant = quant });
+        defer m_str.deinit();
+
+        const str_1 = try runLogitsBits(a, m_str, &eng, &ids_1);
+        defer a.free(str_1);
+        try testing.expectEqualSlices(u32, res_1, str_1);
+
+        const str_20 = try runLogitsBits(a, m_str, &eng, &ids_20);
+        defer a.free(str_20);
+        try testing.expectEqualSlices(u32, res_20, str_20);
+    }
+
+    // Case B: Tight cache (`slots = 2 < 8`) forcing multi-group accumulation (`n_groups > 1`, Branch 3) on 4-row batch.
+    {
+        var w_str = (try step5_load.weights(io, a, dir, &cfg, false)) orelse return error.Step5ExpertLayout;
+        defer w_str.deinit();
+        const cache_bytes = 2 * @as(u64, cfg.expertLayerCount()) * per_exp;
+        var eng = try expert_stream.Engine.initWithOptions(a, dir, cfg.expertGeometry(), cache_bytes, es, .{ .layout = .exl3_k4, .tile_major = true });
+        defer eng.deinit();
+        try testing.expect(!eng.plan.resident);
+        try testing.expect(eng.slotsPerLayer() <= 2);
+        var m_str = try step5_model.Model.initWith(a, own, &w_str, es, .{ .experts = &eng, .quant = quant });
+        defer m_str.deinit();
+
+        const str_4 = try runLogitsBits(a, m_str, &eng, &ids_4);
+        defer a.free(str_4);
+        try testing.expectEqualSlices(u32, res_4, str_4);
+    }
 }
 
 test "step5 stq: 17..32-row applyStored and applyWith route through projectRowsI8 with parity and clean fallback" {

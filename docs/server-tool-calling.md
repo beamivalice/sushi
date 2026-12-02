@@ -182,7 +182,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   (`arch_fixtures_test.qwenChatConfig` does): `ChatConfig.facts` panics on a template never compiled or swapped in
   after its compile (`compiledFacts` returns `TemplateNotCompiled`), so no question answers from empty facts.
   One render of a tool-calling conversation, the same bytes from both engines (the engine as landed on `54e1aef3`,
-  ReleaseFast test binary, M5 Max, best of three, the four oracle templates in `servedTemplates` — `qwen38_flash_next`, `glm53`, `mimo_v26`, `dsv41`, excluding the fifth served arch `hy_v4_flash`): 400 turns (0.8 MB) 2.2 to 3.8 ms where
+  ReleaseFast test binary, M5 Max, best of three, the four oracle templates in `servedTemplates` — `qwen38_flash_next`, `glm53`, `mimo_v26`, `dsv41`, excluding `hy_v4_flash` and experimental `step5_vl`): 400 turns (0.8 MB) 2.2 to 3.8 ms where
   jinja.cpp took 90 to 597 ms; 4,000 turns (8.1 MB) 21 to 36 ms where jinja.cpp took 6.4 to 51 s (GLM-5.3 the slowest).
   Known approximations, each pinned in `src/template_oracle_test.zig`: case mapping is ASCII-only, `wordcount`'s `\w`
   and `repr`'s isprintable past ASCII, `sameas` as identity of the engine's values, integers past 64 bits printed
@@ -205,7 +205,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   that line first. A new template ships its fixture and a no-fallback case in the `format corpus` tool-traffic test.
   Cross-check suspect templates against Python Jinja2 on the same JSON before blaming the model.
 - **The template oracle holds the engine to Python Jinja2**: `src/template_oracle_test.zig` captures every engine call
-  `formatChat` makes (probes too) over a request corpus through the four oracle templates (`qwen38_flash_next`, `glm53`, `mimo_v26`, `dsv41` — `servedTemplates` in `src/template_oracle_test.zig`; `hy_v4_flash` is a fifth served arch without an oracle entry there yet), as each pack serves them,
+  `formatChat` makes (probes too) over a request corpus through the four oracle templates (`qwen38_flash_next`, `glm53`, `mimo_v26`, `dsv41` — `servedTemplates` in `src/template_oracle_test.zig`; `hy_v4_flash` and experimental `step5_vl` carry their own per-arch transformers-rendered template fixtures in `hy4_chat.zig` / `step5_chat.zig` and Step-5 adds the `| fromjson` Jinja filter in `src/template/builtins.zig`), as each pack serves them,
   and requires the Zig engine to give `src/fixtures/template_oracle.json` on every case (transformers' chat-template
   environment, written by `tests/dump_template_oracle.py`). A change to what formatChat hands the engine fails the corpus test until the fixture is
   regenerated (`SUSHI_TEMPLATE_ORACLE_DUMP`, then the dumper's `render`). The builtin table

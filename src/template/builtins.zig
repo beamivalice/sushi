@@ -2096,143 +2096,45 @@ test "fromjson: refuses invalid JSON, non-string inputs, undefined, extra argume
     try testing.expect(std.mem.indexOf(u8, diag.message(), "fromjson: JSON nests deeper than") != null);
 }
 
-test "fromjson: Step-5 chat_template.jinja compiles and renders generation, fromjson, tools, preserve_thinking, reasoning_effort and im_patch" {
-    const step5_tpl =
-        \\{% macro render_message_content(message) %}{% if message.content is none %}{{- '' }}{% elif message.content is string %}{{- message.content }}{% elif message.content is mapping %}{{- message.content['value'] if 'value' in message.content else message.content['text'] }}{% elif message.content is iterable %}{% set ns = namespace(needs_text_separator=false) %}{% for item in message.content %}{% if item.type == 'text' %}{% if ns.needs_text_separator %}{{- ' ' }}{% endif %}{{- item['value'] if 'value' in item else item['text'] }}{% set ns.needs_text_separator = true %}{% elif item.type == 'image' %}<im_patch>{% set ns.needs_text_separator = false %}{% endif %}{% endfor %}{% endif %}{% endmacro %}
-        \\{{bos_token}}{%- if tools %}
-        \\    {{- '<|im_start|>system\n' }}
-        \\    {%- if reasoning_effort is defined %}
-        \\        {{- "Reasoning: " + reasoning_effort + '\n\n' }}
-        \\    {%- endif %}
-        \\    {%- if messages[0].role == 'system' %}
-        \\        {{- render_message_content(messages[0]) + '\n\n' }}
-        \\    {%- endif %}
-        \\    {{- "# Tools\n\nYou have access to the following functions in JSONSchema format:\n\n<tools>" }}
-        \\    {%- for tool in tools %}
-        \\        {{- "\n" }}
-        \\        {{- tool | tojson(ensure_ascii=False) }}
-        \\    {%- endfor %}
-        \\    {{- "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...>\n...\n</function> block must be nested within <tool_call>\n...\n</tool_call> XML tags\n- Required parameters MUST be specified\n</IMPORTANT><|im_end|>\n" }}
-        \\{%- else %}
-        \\    {%- if messages[0].role == 'system' %}
-        \\        {{- '<|im_start|>system\n' }}
-        \\        {%- if reasoning_effort is defined %}
-        \\            {{- "Reasoning: " + reasoning_effort + '\n\n' }}
-        \\        {%- endif %}
-        \\        {{- render_message_content(messages[0]) + '<|im_end|>\n' }}
-        \\    {%- elif reasoning_effort is defined %}
-        \\        {{- '<|im_start|>system\n' + "Reasoning: " + reasoning_effort + '\n\n' + '<|im_end|>\n' }}
-        \\    {%- endif %}
-        \\{%- endif %}
-        \\{%- set preserve_thinking = preserve_thinking | default(true) %}
-        \\{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}
-        \\{%- for message in messages[::-1] %}
-        \\    {%- set index = (messages|length - 1) - loop.index0 %}
-        \\    {%- if ns.multi_step_tool and message.role == "user" and render_message_content(message) is string and not(render_message_content(message).startswith('<tool_response>') and render_message_content(message).endswith('</tool_response>')) %}
-        \\        {%- set ns.multi_step_tool = false %}
-        \\        {%- set ns.last_query_index = index %}
-        \\    {%- endif %}
-        \\{%- endfor %}
-        \\{%- for message in messages %}
-        \\    {%- set content = render_message_content(message) %}
-        \\    {%- if (message.role == "user") or (message.role == "system" and not loop.first) %}
-        \\        {%- set role_name = 'observation' if (message.role == "system" and not loop.first and message.name == 'observation') else message.role %}
-        \\        {{- '<|im_start|>' + role_name + '\n' + content + '<|im_end|>' + '\n' }}
-        \\    {%- elif message.role == "assistant" %}
-        \\        {%- if message.reasoning_content is string %}
-        \\            {%- set reasoning_content = message.reasoning_content %}
-        \\        {%- else %}
-        \\            {%- if '</think>' in content %}
-        \\                {%- set reasoning_content = content.split('</think>')[0].rstrip('\n').split('<think>')[-1].lstrip('\n') %}
-        \\                {%- set content = content.split('</think>')[-1].lstrip('\n') %}
-        \\            {%- else %}
-        \\                {%- set reasoning_content = '' %}
-        \\            {%- endif %}
-        \\        {%- endif %}
-        \\        {%- if preserve_thinking or loop.index0 > ns.last_query_index %}
-        \\            {{- '<|im_start|>' + message.role + '\n<think>' }}
-        \\        {%- else %}
-        \\            {{- '<|im_start|>' + message.role + '\n' }}
-        \\        {%- endif %}
-        \\        {%- generation %}
-        \\        {%- if preserve_thinking or loop.index0 > ns.last_query_index %}
-        \\            {{- reasoning_content + '</think>' + content }}
-        \\        {%- else %}
-        \\            {{- content }}
-        \\        {%- endif %}
-        \\        {%- if message.tool_calls %}
-        \\            {%- for tool_call in message.tool_calls %}
-        \\                {%- if tool_call.function is defined %}
-        \\                    {%- set tool_call = tool_call.function %}
-        \\                {%- endif %}
-        \\                {{- '<tool_call>\n<function=' + tool_call.name + '>\n' }}
-        \\                {%- if tool_call.arguments is defined %}
-        \\                    {%- set arguments = tool_call.arguments | fromjson if tool_call.arguments is string else tool_call.arguments %}
-        \\                    {%- for args_name, args_value in arguments|items %}
-        \\                        {{- '<parameter=' + args_name + '>\n' }}
-        \\                        {%- set args_value = args_value | tojson(ensure_ascii=False) | safe if args_value is mapping or (args_value is sequence and args_value is not string) else args_value | string %}
-        \\                        {{- args_value }}
-        \\                        {{- '\n</parameter>\n' }}
-        \\                    {%- endfor %}
-        \\                {%- endif %}
-        \\                {{- '</function>\n</tool_call>' }}
-        \\            {%- endfor %}
-        \\        {%- endif %}
-        \\        {{- '<|im_end|>\n' }}
-        \\        {%- endgeneration %}
-        \\    {%- elif message.role == "tool" %}
-        \\        {%- if loop.first or (messages[loop.index0 - 1].role != "tool") %}
-        \\            {{- '<|im_start|>tool_response\n' }}
-        \\        {%- endif %}
-        \\        {{- '<tool_response>' }}
-        \\        {{- content }}
-        \\        {{- '</tool_response>' }}
-        \\        {%- if loop.last or (messages[loop.index0 + 1].role != "tool") %}
-        \\            {{- '<|im_end|>\n' }}
-        \\        {%- endif %}
-        \\    {%- endif %}
-        \\{%- endfor %}
-        \\{%- if add_generation_prompt %}
-        \\    {{- '<|im_start|>assistant\n<think>' }}
-        \\{%- endif %}
-        \\
+test "fromjson: works inside generation blocks with tojson|safe, default preserve flag, and multimodal items" {
+    const tpl =
+        \\{%- set keep = keep_thought | default(true) -%}
+        \\{%- for m in messages -%}
+        \\  {%- if m.role == 'user' -%}
+        \\    [U]{% for item in m.content %}{% if item.type == 'image' %}<IMG>{% else %}{{ item.text }}{% endif %}{% endfor %}
+        \\  {%- elif m.role == 'assistant' -%}
+        \\    [A]{%- generation -%}
+        \\    {%- if keep and m.reasoning_content is string %}<T>{{ m.reasoning_content }}</T>{% endif -%}
+        \\    {{ m.content }}
+        \\    {%- for tc in m.tool_calls | default([]) -%}
+        \\      {%- set args = tc.function.arguments | fromjson if tc.function.arguments is string else tc.function.arguments -%}
+        \\      <C:{{ tc.function.name }}>{% for k, v in args | items %}{{ k }}={{ v | tojson(ensure_ascii=False) | safe if v is mapping or (v is sequence and v is not string) else v | string }};{% endfor %}</C>
+        \\    {%- endfor -%}
+        \\    {%- endgeneration -%}
+        \\  {%- endif -%}
+        \\{%- endfor -%}
     ;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     var diag = template.Diagnostic{};
 
-    // Exercise string arguments (hits `| fromjson`), nested JSON values, tools, preserve_thinking=true/false,
-    // reasoning_effort, tool_response, and multimodal `<im_patch>`.
     const messages =
         \\[
-        \\  {"role": "system", "content": "Be concise."},
-        \\  {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Inspect"}, {"type": "text", "text": "this"}]},
-        \\  {"role": "assistant", "content": "", "reasoning_content": "need weather", "tool_calls": [
-        \\    {"type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Tokyo\", \"opts\": {\"unit\": \"c\"}, \"days\": [1, 2]}"}}
-        \\  ]},
-        \\  {"role": "tool", "content": "22C"},
-        \\  {"role": "assistant", "content": "22C in Tokyo.", "reasoning_content": "done"},
-        \\  {"role": "user", "content": "Thanks"}
+        \\  {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "check"}]},
+        \\  {"role": "assistant", "content": "ok", "reasoning_content": "plan", "tool_calls": [
+        \\    {"function": {"name": "lookup", "arguments": "{\"city\":\"Tokyo\",\"opts\":{\"unit\":\"c\"},\"days\":[1,2]}"}}
+        \\  ]}
         \\]
     ;
-    const tools =
-        \\[{"type":"function","function":{"name":"get_weather","description":"Weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
-    ;
-    const extra_keep = "{\"bos_token\":\"<BOS>\",\"reasoning_effort\":\"medium\",\"preserve_thinking\":true}";
-    const kept = try renderForTest(a, step5_tpl, messages, tools, extra_keep, true, &diag);
-    try testing.expect(std.mem.startsWith(u8, kept, "<BOS><|im_start|>system\nReasoning: medium\n\nBe concise.\n\n# Tools"));
-    try testing.expect(std.mem.indexOf(u8, kept, "<|im_start|>user\n<im_patch>Inspect this<|im_end|>\n") != null);
-    try testing.expect(std.mem.indexOf(u8, kept, "<|im_start|>assistant\n<think>need weather</think><tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=opts>\n{\"unit\": \"c\"}\n</parameter>\n<parameter=days>\n[1, 2]\n</parameter>\n</function>\n</tool_call><|im_end|>\n") != null);
-    try testing.expect(std.mem.indexOf(u8, kept, "<|im_start|>tool_response\n<tool_response>22C</tool_response><|im_end|>\n") != null);
-    try testing.expect(std.mem.indexOf(u8, kept, "<|im_start|>assistant\n<think>done</think>22C in Tokyo.<|im_end|>\n") != null);
-    try testing.expect(std.mem.endsWith(u8, kept, "<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n<think>"));
-
-    // preserve_thinking=false drops thinking on turns before last_query_index.
-    const extra_drop = "{\"bos_token\":\"<BOS>\",\"reasoning_effort\":\"low\",\"preserve_thinking\":false}";
-    const dropped = try renderForTest(a, step5_tpl, messages, tools, extra_drop, true, &diag);
-    try testing.expect(std.mem.indexOf(u8, dropped, "Reasoning: low\n\n") != null);
-    try testing.expect(std.mem.indexOf(u8, dropped, "need weather") == null);
-    try testing.expect(std.mem.indexOf(u8, dropped, "<think>done</think>") == null);
-    try testing.expect(std.mem.indexOf(u8, dropped, "<|im_start|>assistant\n22C in Tokyo.<|im_end|>\n") != null);
+    const kept = try renderForTest(a, tpl, messages, null, "{\"keep_thought\":true}", false, &diag);
+    try testing.expectEqualStrings(
+        "[U]<IMG>check[A]<T>plan</T>ok<C:lookup>city=Tokyo;opts={\"unit\": \"c\"};days=[1, 2];</C>",
+        kept,
+    );
+    const dropped = try renderForTest(a, tpl, messages, null, "{\"keep_thought\":false}", false, &diag);
+    try testing.expectEqualStrings(
+        "[U]<IMG>check[A]ok<C:lookup>city=Tokyo;opts={\"unit\": \"c\"};days=[1, 2];</C>",
+        dropped,
+    );
 }

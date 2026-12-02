@@ -9,8 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . tests/private_cache.sh
-SRC=${STEP5_BF16_TINY_STQ:-${SUSHI_MODELS_DIR:-$HOME/.sushi/models}/test-fixtures/step5-bf16-tiny-stq}
-[ -d "$SRC" ] || SRC=${SUSHI_MODELS_DIR:-$HOME/.sushi/models}/tiny-models/step5-bf16-tiny-stq
+SRC=${STEP5_BF16_TINY_STQ:-${SUSHI_MODELS_DIR:-$HOME/.sushi/models}/tiny-models/step5-bf16-tiny-stq}
 [ -d "$SRC" ] || { echo "SKIP: no fixture at $SRC"; exit 3; }
 BIN=${SUSHI_BIN:-zig-out/bin/sushi}
 RUN=$(mktemp -d)

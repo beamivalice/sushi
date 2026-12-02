@@ -105,11 +105,35 @@ fn writeNamed(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, naming:
 /// macOS refuses one write of 2 GiB or more (EINVAL), and a DeepSeek layer's shard is over 3 GB.
 const write_chunk: usize = 1 << 30;
 
+/// F_FULLFSYNC flushes through the drive's volatile write cache on macOS; fsync is the fallback
+/// for volumes that refuse F_FULLFSYNC.
+pub fn fullSync(fd: std.c.fd_t) !void {
+    if (!@import("builtin").is_test and std.c.fcntl(fd, std.c.F.FULLFSYNC) == 0) return;
+    if (std.c.fsync(fd) != 0) return error.SyncFailed;
+}
+
+/// Flushes a directory entry update (rename/link) to stable storage.
+pub fn fullSyncDir(dir: std.Io.Dir) !void {
+    try fullSync(dir.handle);
+}
+
+/// Writes `data` atomically into `dir/file_name` via `.{file_name}.tmp`, syncing both file data
+/// and the parent directory entry so sudden power loss never leaves a truncated file.
+pub fn writeAtomicSynced(io: std.Io, dir: std.Io.Dir, file_name: []const u8, data: []const u8) !void {
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{file_name});
+    try writeFileChunked(io, dir, tmp_name, data, write_chunk);
+    errdefer dir.deleteFile(io, tmp_name) catch {};
+    try dir.rename(tmp_name, dir, file_name, io);
+    try fullSyncDir(dir);
+}
+
 fn writeFileChunked(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, bytes: []const u8, chunk: usize) !void {
     var file = try dir.createFile(io, sub_path, .{});
     defer file.close(io);
     var at: usize = 0;
     while (at < bytes.len) : (at += chunk) try file.writeStreamingAll(io, bytes[at..][0..@min(chunk, bytes.len - at)]);
+    try fullSync(file.handle);
 }
 
 fn prefixOk(prefix: []const u8) bool {
@@ -148,6 +172,7 @@ fn publish(io: std.Io, dir: std.Io.Dir, tmp_name: []const u8, final_name: []cons
     final_z[final_path.len] = 0;
     if (std.c.link(tmp_z[0..tmp_path.len :0].ptr, final_z[0..final_path.len :0].ptr) != 0) return linkFailure(std.c._errno().*);
     dir.deleteFile(io, tmp_name) catch {};
+    try fullSyncDir(dir);
 }
 
 fn linkFailure(errno: c_int) error{ ShardExists, PublishFailed }!void {

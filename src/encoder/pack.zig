@@ -111,8 +111,11 @@ pub const ShardBuilder = struct {
             try file.writeStreamingAll(io, &len_buf);
             try file.writeStreamingAll(io, head.items);
             try writeAllChunked(file, io, self.payload.items);
+            try shard_mod.fullSync(file.handle);
         }
+        errdefer dir.deleteFile(io, tmp_name) catch {};
         try dir.rename(tmp_name, dir, file_name, io);
+        try shard_mod.fullSyncDir(dir);
         self.header.clearRetainingCapacity();
         self.payload.clearRetainingCapacity();
         self.count = 0;

@@ -349,6 +349,10 @@ pub const ModelConfig = struct {
     router_scaling_factor: f32 = 1.0,
     // Layers [0, first_k_dense_replace) use a dense MLP instead of MoE.
     first_k_dense_replace: u32 = 0,
+    /// Exclusive upper bound on routed MoE layers when trailing layers are dense; null means `num_hidden_layers`.
+    last_moe_layer_excl: ?u16 = null,
+    /// Explicit routed MoE layer count when not derived as `moe_end -| first_k_dense_replace`; null derives it.
+    moe_layer_count: ?u32 = null,
 
     // Grouped ("noaux_tc") expert routing: split the biased scores into
     // moe_n_group equal groups, keep the moe_topk_group best by their top-2
@@ -969,10 +973,9 @@ pub const ModelConfig = struct {
     }
 
     pub fn expertLayerCount(self: *const ModelConfig) u32 {
-        if (comptime @hasDecl(arch_config.OwnConfig("step5"), "moeLayerCount")) {
-            if (self.step5) |s| return s.moeLayerCount();
-        }
-        return self.num_hidden_layers -| self.first_k_dense_replace;
+        if (self.moe_layer_count) |n| return n;
+        const end: u32 = if (self.last_moe_layer_excl) |e| e else self.num_hidden_layers;
+        return end -| self.first_k_dense_replace;
     }
 
     /// True when the full-attention layers are Multi-head Latent Attention
@@ -1125,12 +1128,6 @@ pub const ModelConfig = struct {
                 tp_moe = .{ .lo = mr.lo, .hi = mr.hi, .grains = pl.moe_grains };
             } else |_| {}
         }
-        const last_moe_excl: ?u16 = blk: {
-            if (comptime @hasDecl(arch_config.OwnConfig("step5"), "moeLayerEndExcl")) {
-                if (self.step5) |s| break :blk @intCast(s.moeLayerEndExcl());
-            }
-            break :blk null;
-        };
         return .{
             .layers = @intCast(self.num_hidden_layers),
             .experts = @intCast(self.num_experts),
@@ -1139,7 +1136,7 @@ pub const ModelConfig = struct {
             .union_within_cache = self.expert_union_within_cache,
             .intermediate = inter,
             .first_moe_layer = @intCast(self.first_k_dense_replace),
-            .last_moe_layer_excl = last_moe_excl,
+            .last_moe_layer_excl = self.last_moe_layer_excl,
             .exl3_n = self.expert_quant_rate.n,
             .exl3_rates = self.expert_quant_rates,
             .tile_order = self.expert_tile_order,

@@ -13,6 +13,8 @@
 //!   with pre-allocated fixed rollback marks (`mark` / `rollback`), committed history sync (`syncCommitted`),
 //!   read-only `draftBlock` (restores tentative ring overwrites atomically), and batched `draftBatch`.
 const std = @import("std");
+const builtin = @import("builtin");
+const log = @import("../log.zig");
 const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
@@ -33,6 +35,8 @@ const Arr = mlx.mlx_array;
 
 pub const max_layers: usize = 3;
 pub const max_batch_slots: usize = fwd.max_joined_slots;
+/// Maximum trailing prompt tokens primed into `MtpRequestState` after prefill (matches Step-5's 512 sliding window).
+pub const prime_tail_max: usize = 512;
 
 const none: Arr = .{ .ctx = null };
 const kv_group_size: u64 = 64;
@@ -418,10 +422,21 @@ pub const Drafter = struct {
         if (cfg.num_nextn_predict_layers == 0) return null;
         const limit = @min(@as(usize, cfg.num_nextn_predict_layers), max_layers);
         var count: usize = 0;
-        while (count < limit) : (count += 1) {
-            if (!layerPresent(w, cfg.num_hidden_layers + count)) break;
+        var any_present = false;
+        for (0..limit) |k| {
+            if (layerPresent(w, cfg.num_hidden_layers + k)) {
+                any_present = true;
+                if (count == k) count += 1;
+            }
         }
-        if (count == 0) return null;
+        if (!any_present) return null;
+        if (count < limit) {
+            if (!builtin.is_test) log.err(
+                "step5_vl: partial MTP stack: config declares {d} MTP layers, missing model.layers.{d}.eh_proj.{{weight,trellis}} (only {d} contiguous present)\n",
+                .{ limit, cfg.num_hidden_layers + count, count },
+            );
+            return error.Step5MtpPartialStack;
+        }
         if (cfg.num_hidden_layers + count > step5_config.max_layers) return error.Step5MtpLayerOutOfRange;
         if (cfg.sliding_window == 0) return error.UnsupportedStep5Config;
 
@@ -456,20 +471,18 @@ pub const Drafter = struct {
                 dropWeight(w, pfx ++ "self_attn.k_proj.weight", .{l});
                 dropWeight(w, pfx ++ "self_attn.v_proj.weight", .{l});
                 qkv_packed = packed_qkv;
-            } else if (comptime @hasField(fwd.Attn, "kv_packed")) {
-                if (on_gpu and q_lin.stq != null and k_lin.stq == null and v_lin.stq == null and
-                    mlx.mlx_array_dtype(k_lin.w) == .bfloat16 and mlx.mlx_array_dtype(v_lin.w) == .bfloat16)
-                {
-                    const k_rows = mlx.getShape(k_lin.w)[0];
-                    const v_rows = mlx.getShape(v_lin.w)[0];
-                    const cols = mlx.getShape(k_lin.w)[1];
-                    const packed_kv = try d.packRowsOwned(&.{ k_lin.w, v_lin.w }, s);
-                    k_lin.w = try d.sliceRowsOwned(packed_kv, 0, k_rows, cols, s);
-                    v_lin.w = try d.sliceRowsOwned(packed_kv, k_rows, k_rows + v_rows, cols, s);
-                    dropWeight(w, pfx ++ "self_attn.k_proj.weight", .{l});
-                    dropWeight(w, pfx ++ "self_attn.v_proj.weight", .{l});
-                    kv_packed = packed_kv;
-                }
+            } else if (on_gpu and q_lin.stq != null and k_lin.stq == null and v_lin.stq == null and
+                mlx.mlx_array_dtype(k_lin.w) == .bfloat16 and mlx.mlx_array_dtype(v_lin.w) == .bfloat16)
+            {
+                const k_rows = mlx.getShape(k_lin.w)[0];
+                const v_rows = mlx.getShape(v_lin.w)[0];
+                const cols = mlx.getShape(k_lin.w)[1];
+                const packed_kv = try d.packRowsOwned(&.{ k_lin.w, v_lin.w }, s);
+                k_lin.w = try d.sliceRowsOwned(packed_kv, 0, k_rows, cols, s);
+                v_lin.w = try d.sliceRowsOwned(packed_kv, k_rows, k_rows + v_rows, cols, s);
+                dropWeight(w, pfx ++ "self_attn.k_proj.weight", .{l});
+                dropWeight(w, pfx ++ "self_attn.v_proj.weight", .{l});
+                kv_packed = packed_kv;
             }
 
             // Per-layer RoPE inv_freq directly from this MTP layer's parsed config entry `l`.
@@ -483,11 +496,14 @@ pub const Drafter = struct {
                 .original_max_position_embeddings = @floatFromInt(sc.original_max_position_embeddings),
             } else null;
             const attn_inv = try step5_rope.buildInvFreqArray(gpa, rot_span, theta, rs);
-            errdefer _ = mlx.mlx_array_free(attn_inv);
-            try d.owned_arrays.append(gpa, attn_inv);
+            {
+                errdefer _ = mlx.mlx_array_free(attn_inv);
+                try d.owned_arrays.append(gpa, attn_inv);
+            }
 
-            var attn: fwd.Attn = .{
+            const attn: fwd.Attn = .{
                 .qkv = qkv_packed,
+                .kv_packed = kv_packed,
                 .q = q_lin,
                 .k = k_lin,
                 .v = v_lin,
@@ -497,9 +513,6 @@ pub const Drafter = struct {
                 .k_norm = try getReq(w, pfx ++ "self_attn.k_norm.weight", .{l}),
                 .indexer = null,
             };
-            if (comptime @hasField(fwd.Attn, "kv_packed")) {
-                attn.kv_packed = kv_packed;
-            }
 
             d.layers[k] = .{
                 .enorm = try getReq(w, pfx ++ "enorm.weight", .{l}),
@@ -618,6 +631,13 @@ pub const Drafter = struct {
     fn embedBf16(self: *const Drafter, o: *Ops, m: *step5_model.Model, ids: []const u32) !Arr {
         if (m.embed_gpu) |g| {
             const f32_rows = try o.own(try g.rows(self.gpa, o.s, ids));
+            return o.cast(f32_rows, .bfloat16);
+        }
+        if (m.embed_gather) |g| {
+            const out = try self.gpa.alloc(f32, ids.len * g.dim);
+            defer self.gpa.free(out);
+            try g.rows(self.gpa, ids, out);
+            const f32_rows = try o.own(try mlx.newData(out.ptr, &.{ ci(ids.len), ci(g.dim) }, .float32));
             return o.cast(f32_rows, .bfloat16);
         }
         const id_arr = try o.own(try mlx.newData(ids.ptr, &.{ci(ids.len)}, .uint32));
@@ -1305,7 +1325,10 @@ fn parseLayerPrefix(key: []const u8) ?u32 {
 fn getReq(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
     var buf: [160]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return error.Step5WeightName;
-    return w.get(name) orelse return error.MissingWeight;
+    return w.get(name) orelse {
+        if (!builtin.is_test) log.err("step5_vl: the pack has no MTP tensor {s}\n", .{name});
+        return error.Step5MtpTensorMissing;
+    };
 }
 
 fn freeOpt(slot: *?Arr) void {

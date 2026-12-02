@@ -12,11 +12,19 @@
 //! - `getMultimodalEmbeddings`: crops flattened before each overview image.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const log = @import("../log.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const model_weights = @import("../model_weights.zig");
 const step5_config = @import("step5_config.zig");
+const step5_census = @import("step5_census.zig");
 const Kcfg = @import("step5_norm.zig").Kcfg;
 const Arr = mlx.mlx_array;
+
+/// Crop patch grid side for a vision tower of `base_grid = image_size / patch_size`:
+/// `36` (`504x504` -> `81` tokens) on release (`52`), `base / 2` on tiny (`8 -> 4`), else `base`.
+pub fn cropGrid(base_grid: u32) u32 {
+    return if (base_grid >= 52) 36 else if (base_grid >= 4) base_grid / 2 else base_grid;
+}
 
 /// Test seam: toggle custom Metal kernels vs stock-op reference path on GPU streams.
 pub var kernels_on: bool = true;
@@ -102,7 +110,7 @@ pub const quick_gelu_source: [:0]const u8 =
     \\if (idx >= uint(meta[0])) return;
     \\const float xf = static_cast<float>(x[idx]);
     \\const float sx = static_cast<float>(static_cast<T>(1.702f * xf));
-    \\const float sg = static_cast<float>(static_cast<T>(1.0f / (1.0f + metal::exp(-sx))));
+    \\const float sg = static_cast<float>(static_cast<T>(1.0f / (1.0f + metal::precise::exp(-sx))));
     \\out[idx] = static_cast<T>(xf * sg);
 ;
 
@@ -390,14 +398,14 @@ pub const Tower = struct {
                 .in_proj_b = try getReq(w, pfx ++ "attn.in_proj_bias", .{i}),
                 .out_proj = try loadMatrix(v, w, pfx ++ "attn.out_proj.weight", .{i}),
                 .out_proj_b = try getReq(w, pfx ++ "attn.out_proj.bias", .{i}),
-                .ls1_gamma = getOpt(w, pfx ++ "ls_1.gamma", .{i}),
+                .ls1_gamma = if (v.ls_init_value > 0) try getReq(w, pfx ++ "ls_1.gamma", .{i}) else getOpt(w, pfx ++ "ls_1.gamma", .{i}),
                 .ln2_w = try getReq(w, pfx ++ "ln_2.weight", .{i}),
                 .ln2_b = try getReq(w, pfx ++ "ln_2.bias", .{i}),
                 .c_fc = try loadMatrix(v, w, pfx ++ "mlp.c_fc.weight", .{i}),
                 .c_fc_b = try getReq(w, pfx ++ "mlp.c_fc.bias", .{i}),
                 .c_proj = try loadMatrix(v, w, pfx ++ "mlp.c_proj.weight", .{i}),
                 .c_proj_b = try getReq(w, pfx ++ "mlp.c_proj.bias", .{i}),
-                .ls2_gamma = getOpt(w, pfx ++ "ls_2.gamma", .{i}),
+                .ls2_gamma = if (v.ls_init_value > 0) try getReq(w, pfx ++ "ls_2.gamma", .{i}) else getOpt(w, pfx ++ "ls_2.gamma", .{i}),
             };
         }
 
@@ -601,7 +609,7 @@ pub const Tower = struct {
         var one = self.*;
         one.blocks = self.blocks[0..1];
         const es = mlx.engine.stream();
-        const crop_grid: u32 = if (base >= 52) 36 else if (base >= 4) base / 2 else base;
+        const crop_grid = cropGrid(base);
         var grids: [2]u32 = .{ base, crop_grid };
         const n_grids: usize = if (crop_grid != base and crop_grid > 0) 2 else 1;
         for (grids[0..n_grids]) |g| {
@@ -987,10 +995,15 @@ fn applyLinear(o: *Ops, x: Arr, lin: Lin, bias: ?Arr) !Arr {
     return if (bias) |b| o.binary(.add, prod, b) else prod;
 }
 
+fn missingWeight(name: []const u8) error{MissingWeight} {
+    if (!@import("builtin").is_test) log.err("step5: missing vision tensor {s}\n", .{name});
+    return error.MissingWeight;
+}
+
 fn getReq(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
     var buf: [160]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return error.Step5VisionName;
-    return w.get(name) orelse return error.MissingWeight;
+    return w.get(name) orelse return missingWeight(name);
 }
 
 fn getOpt(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) ?Arr {
@@ -1002,14 +1015,182 @@ fn getOpt(w: *const model_weights.Weights, comptime fmt: []const u8, args: anyty
 fn loadMatrix(v: step5_config.VisionConfig, w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Lin {
     var buf: [160]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return error.Step5VisionName;
-    const arr = w.get(name) orelse return error.MissingWeight;
+    const arr = w.get(name) orelse return missingWeight(name);
     const q = v.quant orelse return .{ .w = arr };
+    if (!step5_census.isVisionAffine(v, name)) return .{ .w = arr };
     const stem = if (std.mem.endsWith(u8, name, ".weight")) name[0 .. name.len - 7] else name;
     var sbuf: [168]u8 = undefined;
     var bbuf: [168]u8 = undefined;
-    const sname = std.fmt.bufPrint(&sbuf, "{s}.scales", .{stem}) catch return .{ .w = arr };
-    const bname = std.fmt.bufPrint(&bbuf, "{s}.biases", .{stem}) catch return .{ .w = arr };
-    const scales = w.get(sname) orelse return .{ .w = arr };
-    const biases = w.get(bname) orelse return .{ .w = arr };
+    const sname = std.fmt.bufPrint(&sbuf, "{s}.scales", .{stem}) catch return error.Step5VisionName;
+    const bname = std.fmt.bufPrint(&bbuf, "{s}.biases", .{stem}) catch return error.Step5VisionName;
+    const scales = w.get(sname) orelse return missingWeight(sname);
+    const biases = w.get(bname) orelse return missingWeight(bname);
     return .{ .w = arr, .affine = .{ .scales = scales, .biases = biases, .bits = q.bits, .group = q.group } };
+}
+
+fn putDummyWeight(w: *model_weights.Weights, name: []const u8) !void {
+    try w.map.ensureUnusedCapacity(1);
+    const key = try w.allocator.dupe(u8, name);
+    w.map.putAssumeCapacity(key, mlx.mlx_array_new());
+}
+
+fn buildDummyVisionWeights(allocator: std.mem.Allocator, v: step5_config.VisionConfig, include_ls: bool, include_affine: bool) !model_weights.Weights {
+    var w = model_weights.Weights.init(allocator);
+    errdefer w.deinit();
+    const top = [_][]const u8{
+        "vision_model.conv1.weight",
+        "vision_model.positional_embedding",
+        "vision_model.ln_pre.weight",
+        "vision_model.ln_pre.bias",
+        "vision_model.vit_downsampler1.weight",
+        "vision_model.vit_downsampler1.bias",
+        "vision_model.vit_downsampler2.weight",
+        "vision_model.vit_downsampler2.bias",
+        "vit_large_projector.weight",
+    };
+    for (top) |name| try putDummyWeight(&w, name);
+    var buf: [168]u8 = undefined;
+    for (0..v.layers) |i| {
+        const blk_names = [_][]const u8{
+            "ln_1.weight",       "ln_1.bias",
+            "attn.in_proj_weight", "attn.in_proj_bias",
+            "attn.out_proj.weight", "attn.out_proj.bias",
+            "ln_2.weight",       "ln_2.bias",
+            "mlp.c_fc.weight",   "mlp.c_fc.bias",
+            "mlp.c_proj.weight", "mlp.c_proj.bias",
+        };
+        for (blk_names) |leaf| {
+            try putDummyWeight(&w, try std.fmt.bufPrint(&buf, "vision_model.transformer.resblocks.{d}.{s}", .{ i, leaf }));
+        }
+        if (include_ls) {
+            try putDummyWeight(&w, try std.fmt.bufPrint(&buf, "vision_model.transformer.resblocks.{d}.ls_1.gamma", .{i}));
+            try putDummyWeight(&w, try std.fmt.bufPrint(&buf, "vision_model.transformer.resblocks.{d}.ls_2.gamma", .{i}));
+        }
+    }
+    if (include_affine) {
+        const affine_top = [_][]const u8{
+            "vision_model.vit_downsampler1.weight",
+            "vision_model.vit_downsampler2.weight",
+            "vit_large_projector.weight",
+        };
+        for (affine_top) |name| {
+            if (!step5_census.isVisionAffine(v, name)) continue;
+            const stem = if (std.mem.endsWith(u8, name, ".weight")) name[0 .. name.len - 7] else name;
+            try putDummyWeight(&w, try std.fmt.bufPrint(&buf, "{s}.scales", .{stem}));
+            try putDummyWeight(&w, try std.fmt.bufPrint(&buf, "{s}.biases", .{stem}));
+        }
+        for (0..v.layers) |i| {
+            const leaves = [_][]const u8{ "attn.in_proj_weight", "attn.out_proj.weight", "mlp.c_fc.weight", "mlp.c_proj.weight" };
+            for (leaves) |leaf| {
+                var nbuf: [160]u8 = undefined;
+                const name = try std.fmt.bufPrint(&nbuf, "vision_model.transformer.resblocks.{d}.{s}", .{ i, leaf });
+                if (!step5_census.isVisionAffine(v, name)) continue;
+                const stem = if (std.mem.endsWith(u8, name, ".weight")) name[0 .. name.len - 7] else name;
+                try putDummyWeight(&w, try std.fmt.bufPrint(&buf, "{s}.scales", .{stem}));
+                try putDummyWeight(&w, try std.fmt.bufPrint(&buf, "{s}.biases", .{stem}));
+            }
+        }
+    }
+    return w;
+}
+
+test "step5 vision: rowsOf and cropGrid cover release and tiny geometries" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(u32, 36), cropGrid(52));
+    try testing.expectEqual(@as(u32, 4), cropGrid(8));
+    try testing.expectEqual(@as(u32, 2), cropGrid(2));
+    try testing.expectEqual(@as(usize, 169), Tower.rowsOf(52, 52));
+    try testing.expectEqual(@as(usize, 81), Tower.rowsOf(36, 36));
+    try testing.expectEqual(@as(usize, 4), Tower.rowsOf(8, 8));
+    try testing.expectEqual(@as(usize, 1), Tower.rowsOf(4, 4));
+}
+
+test "step5 vision: Tower.init refuses missing affine scales/biases and required LayerScale gammas" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const base_v: step5_config.VisionConfig = .{
+        .image_size = 16,
+        .patch_size = 4,
+        .width = 32,
+        .layers = 1,
+        .heads = 2,
+        .mlp_inter = 64,
+        .ls_init_value = 0.1,
+        .out_hidden = 32,
+    };
+
+    // 1. Complete BF16 weights with LayerScale load cleanly.
+    {
+        var w = try buildDummyVisionWeights(a, base_v, true, false);
+        defer w.deinit();
+        var t = try Tower.init(a, base_v, &w);
+        defer t.deinit();
+        try testing.expect(t.blocks[0].ls1_gamma != null);
+        try testing.expect(t.blocks[0].ls2_gamma != null);
+        try testing.expect(t.blocks[0].in_proj.affine == null);
+    }
+
+    // 2. Missing ls_1.gamma or ls_2.gamma is refused when ls_init_value > 0, allowed when ls_init_value == 0.
+    for ([_][]const u8{
+        "vision_model.transformer.resblocks.0.ls_1.gamma",
+        "vision_model.transformer.resblocks.0.ls_2.gamma",
+    }) |drop_key| {
+        var w = try buildDummyVisionWeights(a, base_v, true, false);
+        defer w.deinit();
+        w.drop(drop_key);
+        try testing.expectError(error.MissingWeight, Tower.init(a, base_v, &w));
+    }
+    {
+        var no_ls = base_v;
+        no_ls.ls_init_value = 0.0;
+        var w = try buildDummyVisionWeights(a, no_ls, false, false);
+        defer w.deinit();
+        var t = try Tower.init(a, no_ls, &w);
+        defer t.deinit();
+        try testing.expect(t.blocks[0].ls1_gamma == null);
+        try testing.expect(t.blocks[0].ls2_gamma == null);
+    }
+
+    // 3. Affine vision_quant requires .scales and .biases on every census.isVisionAffine matrix.
+    var qv = base_v;
+    qv.quant = .{ .bits = 8, .group = 32 };
+    {
+        var w = try buildDummyVisionWeights(a, qv, true, true);
+        defer w.deinit();
+        var t = try Tower.init(a, qv, &w);
+        defer t.deinit();
+        try testing.expect(t.blocks[0].in_proj.affine != null);
+        try testing.expect(t.blocks[0].out_proj.affine != null);
+        try testing.expect(t.blocks[0].c_fc.affine != null);
+        try testing.expect(t.blocks[0].c_proj.affine != null);
+        try testing.expect(t.down1_w.affine != null);
+        try testing.expect(t.down2_w.affine != null);
+        try testing.expect(t.proj.affine != null);
+    }
+    for ([_][]const u8{
+        "vision_model.transformer.resblocks.0.attn.in_proj_weight.scales",
+        "vision_model.transformer.resblocks.0.attn.in_proj_weight.biases",
+        "vision_model.transformer.resblocks.0.mlp.c_fc.scales",
+        "vision_model.vit_downsampler1.biases",
+        "vit_large_projector.scales",
+    }) |drop_key| {
+        var w = try buildDummyVisionWeights(a, qv, true, true);
+        defer w.deinit();
+        w.drop(drop_key);
+        try testing.expectError(error.MissingWeight, Tower.init(a, qv, &w));
+    }
+
+    // 4. A kept-BF16 matrix (input dim not divisible by visionGroup) stays dense under vision_quant.
+    var kept_v = qv;
+    kept_v.mlp_inter = 48; // 48 % 32 != 0 -> c_proj.weight is NOT affine per census.isVisionAffine.
+    {
+        try testing.expect(!step5_census.isVisionAffine(kept_v, "vision_model.transformer.resblocks.0.mlp.c_proj.weight"));
+        try testing.expect(step5_census.isVisionAffine(kept_v, "vision_model.transformer.resblocks.0.mlp.c_fc.weight"));
+        var w = try buildDummyVisionWeights(a, kept_v, true, true);
+        defer w.deinit();
+        var t = try Tower.init(a, kept_v, &w);
+        defer t.deinit();
+        try testing.expect(t.blocks[0].c_proj.affine == null);
+        try testing.expect(t.blocks[0].c_fc.affine != null);
+    }
 }

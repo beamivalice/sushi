@@ -18,7 +18,7 @@ pub const Grid = encode_media.Grid;
 pub fn probeGrids(gpa: std.mem.Allocator, t: *const Tower, max_patches: u64) ![]Grid {
     _ = max_patches;
     const base = t.v.baseGrid();
-    const crop: u32 = if (base >= 52) 36 else if (base >= 4) base / 2 else base;
+    const crop = step5_vision.cropGrid(base);
     if (crop != base and crop > 0) {
         const out = try gpa.alloc(Grid, 2);
         out[0] = .{ .h = base, .w = base };
@@ -88,4 +88,37 @@ pub fn need(t: *const Tower, gpa: std.mem.Allocator, max_patches: u64, alignment
     const grids = try probeGrids(gpa, t, max_patches);
     defer gpa.free(grids);
     return encode_media.need(gpa, grids, alignment, guard, "[step5-plan]", t, specOf, encodeInto);
+}
+
+test "step5 encode_plan: probeGrids covers overview and crop geometries and mediaBytes scales with rows" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    // Release 728 / 14 = 52 -> overview 52x52 (169 rows) + crop 36x36 (81 rows).
+    var rel: Tower = undefined;
+    rel.v = .{ .image_size = 728, .patch_size = 14, .out_hidden = 4096 };
+    const rel_grids = try probeGrids(a, &rel, 0);
+    defer a.free(rel_grids);
+    try testing.expectEqualSlices(Grid, &.{ .{ .h = 52, .w = 52 }, .{ .h = 36, .w = 36 } }, rel_grids);
+
+    // Tiny 112 / 14 = 8 -> overview 8x8 (4 rows) + crop 4x4 (1 row).
+    var tiny: Tower = undefined;
+    tiny.v = .{ .image_size = 112, .patch_size = 14, .out_hidden = 128 };
+    const tiny_grids = try probeGrids(a, &tiny, 0);
+    defer a.free(tiny_grids);
+    try testing.expectEqualSlices(Grid, &.{ .{ .h = 8, .w = 8 }, .{ .h = 4, .w = 4 } }, tiny_grids);
+
+    // Minimal 28 / 14 = 2 -> single 2x2 grid (cropGrid(2) == 2).
+    var min_t: Tower = undefined;
+    min_t.v = .{ .image_size = 28, .patch_size = 14, .out_hidden = 128 };
+    const min_grids = try probeGrids(a, &min_t, 0);
+    defer a.free(min_grids);
+    try testing.expectEqualSlices(Grid, &.{.{ .h = 2, .w = 2 }}, min_grids);
+
+    // Media bytes cover 169 overview rows and grow monotonically for 9 crops + overview (898 rows).
+    const ov_bytes = mediaBytes(rel.v, 169);
+    const crop9_bytes = mediaBytes(rel.v, 9 * 81 + 169);
+    try testing.expect(ov_bytes >= 169 * 4096 * 2);
+    try testing.expect(crop9_bytes >= 898 * 4096 * 2);
+    try testing.expect(crop9_bytes > ov_bytes);
 }

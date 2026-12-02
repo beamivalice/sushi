@@ -535,3 +535,104 @@ test "step5 plan: CPU stream wires EmbedGather for STQ embed_tokens bank" {
     try testing.expectEqualSlices(c_int, &.{ 3, 128 }, mlx.getShape(emb));
     try testing.expectError(error.TokenOutOfRange, m.embedRows(&.{ 0, 128 }));
 }
+
+test "step5 plan: joinedRowsCap matches step5_sched.coolerRows and step5_plan.joinedRows across resident and streamed configs" {
+    const step5_bill = @import("step5_bill.zig");
+    const step5_sched = @import("step5_sched.zig");
+    const own = try step5_config.parseText(step5_fixtures.config);
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "step5_vl",
+        .vocab_size = own.vocab_size,
+        .step5 = own,
+        .expert_streaming = true,
+        .expert_layout = .exl3_k4,
+    };
+
+    // 1. Streamed with cache >= 2 * top_k: joined decode allowed up to joinedRowsCap.
+    cfg.expert_resident = false;
+    cfg.expert_cache_slots = @intCast(own.moe_top_k * 2);
+    try testing.expectEqual(step5_bill.joinedRowsCap(&cfg), @as(u64, step5_sched.coolerRows(&cfg).rows));
+    try testing.expectEqual(step5_bill.joinedRowsCap(&cfg), @as(u64, step5_plan.joinedRows(&cfg)));
+    try testing.expect(step5_bill.joinedRowsCap(&cfg) > 1);
+
+    // 2. Streamed with cache < 2 * top_k: joined decode disabled (coolerRows == 1, joinedRowsCap == 1).
+    cfg.expert_cache_slots = @intCast(own.moe_top_k * 2 - 1);
+    try testing.expectEqual(@as(u64, 1), step5_bill.joinedRowsCap(&cfg));
+    try testing.expectEqual(@as(usize, 1), step5_sched.coolerRows(&cfg).rows);
+    try testing.expectEqual(@as(usize, 1), step5_plan.joinedRows(&cfg));
+
+    // 3. Resident: joined decode allowed up to joinedRowsCap regardless of cache_slots.
+    cfg.expert_resident = true;
+    cfg.expert_cache_slots = 0;
+    try testing.expectEqual(step5_bill.joinedRowsCap(&cfg), @as(u64, step5_sched.coolerRows(&cfg).rows));
+    try testing.expectEqual(step5_bill.joinedRowsCap(&cfg), @as(u64, step5_plan.joinedRows(&cfg)));
+    try testing.expect(step5_bill.joinedRowsCap(&cfg) > 1);
+
+    // 4. Host-tier `step5_bill.affineSplitKPartialsBytes` matches `tensor/quantized.partialsBytesMost` across vision shapes.
+    const quantized = @import("../tensor/quantized.zig");
+    for ([_][4]usize{
+        .{ 2704, 1536, 1536, 64 },
+        .{ 2704, 4608, 1536, 64 },
+        .{ 2704, 6144, 1536, 128 },
+        .{ 169, 4096, 1536, 64 },
+        .{ 16, 256, 256, 64 },
+    }) |s| {
+        try testing.expectEqual(
+            @as(u64, quantized.partialsBytesMost(s[0], s[1], s[2], s[3], 2)),
+            step5_bill.affineSplitKPartialsBytes(s[0], s[1], s[2], s[3], 2),
+        );
+    }
+}
+
+test "step5 bill: prefillChunkCost honors chunkTransientFloor on release config when keeps_tower is set" {
+    const bills_mlx = @import("../bills_mlx.zig");
+    const bills_policy = @import("../bills_policy.zig");
+    const step5_bill = @import("step5_bill.zig");
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var config = try @import("../model_parse.zig").parseConfigText(io, testing.allocator, "", step5_fixtures.config);
+    defer config.deinit(testing.allocator);
+    config.cooler.for_test = true;
+
+    config.keeps_tower = false;
+    try testing.expectEqual(
+        bills_mlx.prefillTransientReserveAtKv(&config, 8, 512, 0) +| bills_policy.chunkGrowthBytes(&config, 8, 512, 0, .{}),
+        bills_mlx.prefillChunkCost(&config, 8, 512, 0, .{}),
+    );
+
+    config.keeps_tower = true;
+    const floor = step5_bill.visionEncodeArenaFloor(&config);
+    try testing.expect(floor > 0);
+    // At chunk 512, the vision encode arena floor dominates the text prefill transient.
+    try testing.expectEqual(
+        floor +| bills_policy.chunkGrowthBytes(&config, 8, 512, 0, .{}),
+        bills_mlx.prefillChunkCost(&config, 8, 512, 0, .{}),
+    );
+    // At wider chunks (4096), total chunk cost exceeds the vision encode floor.
+    try testing.expect(bills_mlx.prefillChunkCost(&config, 8, 4096, 0, .{}) > floor);
+}
+
+test "step5 bill: visionEncodeArenaFloor and warmFloorChunkBytes bound the live measured D97 encode arena (STEP5_BF16_TINY)" {
+    try mlx.requireGpu();
+    const bills_mlx = @import("../bills_mlx.zig");
+    const step5_bill = @import("step5_bill.zig");
+    const s = try step5_held.acquire(.bf16_vision);
+    const m = s.ld.xfm.arch_state.step5.model.?;
+    const p = m.plans.?;
+    try testing.expect(s.ld.config.keeps_tower);
+    try testing.expect(p.encode.scratch > 0);
+
+    const encode_arena = p.billedArenaBytesWith(p.encode);
+    const chunk512_arena = p.billedArenaBytesWith(try step5_plan.regionAt(m, p, 512));
+    const floor = step5_bill.visionEncodeArenaFloor(&s.ld.config);
+    const warm_floor = bills_mlx.warmFloorChunkBytes(&s.ld.config);
+    errdefer std.debug.print(
+        "step5 tiny vision arena: encode_arena={d} B (p.encode scratch={d} host={d}, narrow={d}), chunk512_arena={d} B, floor={d} B, warm_floor={d} B\n",
+        .{ encode_arena, p.encode.scratch, p.encode.host, p.host.narrowBytes(), chunk512_arena, floor, warm_floor },
+    );
+    try testing.expect(floor >= encode_arena);
+    try testing.expect(warm_floor >= chunk512_arena);
+
+    var no_vis = s.ld.config;
+    no_vis.keeps_tower = false;
+    try testing.expectEqual(@as(u64, 0), step5_bill.visionEncodeArenaFloor(&no_vis));
+}

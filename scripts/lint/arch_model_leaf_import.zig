@@ -18,8 +18,8 @@
 //!     Tier 3b (top):     `hy4_warm.zig` -> Tier 0-3a + `hy4_plan`, `hy4_dfly` (never imported by Tier 0-3a or `hy4_{plan,dfly,prefix,sched}`)
 //!
 //!   Cross-architecture isolation:
-//!     Every file under `src/dsv41/` or `src/hy4flash/` is forbidden from importing any foreign
-//!     concrete architecture folder (including `dsv41` <-> `hy4flash`).
+//!     Every file under `src/dsv41/`, `src/hy4flash/`, or `src/step5/` is forbidden from importing
+//!     any foreign concrete architecture folder (including `dsv41` <-> `hy4flash` <-> `step5`).
 //!
 //! Checked across top-level imports, function bodies, and test blocks.
 const std = @import("std");
@@ -27,9 +27,9 @@ const Ast = std.zig.Ast;
 const rule = @import("rule.zig");
 
 pub const name = "arch-model-leaf-import";
-pub const reason = "dsv41 and hy4flash model split modules obey a strict acyclic downward DAG and never import across architectures or into server/scheduler seams";
+pub const reason = "dsv41 and hy4flash model split modules obey a strict acyclic downward DAG, and dsv41/hy4flash/step5 never import across architectures or into server/scheduler seams";
 
-const Arch = enum { dsv41, hy4flash };
+const Arch = enum { dsv41, hy4flash, step5 };
 
 const Role = enum {
     // src/dsv41/
@@ -51,6 +51,8 @@ const Role = enum {
     hy4_warm,
     hy4_no_warm,
     hy4_other,
+    // src/step5/
+    step5_other,
 };
 
 fn roleOf(file: []const u8) ?Role {
@@ -75,6 +77,9 @@ fn roleOf(file: []const u8) ?Role {
         if (contains(&hy4_no_warm_files, file)) return .hy4_no_warm;
         return .hy4_other;
     }
+    if (std.mem.startsWith(u8, file, "src/step5/")) {
+        return .step5_other;
+    }
     return null;
 }
 
@@ -82,6 +87,7 @@ fn archOf(role: Role) Arch {
     return switch (role) {
         .dsv_weights, .dsv_mla, .dsv_moe, .dsv_model, .dsv_forward, .dsv_snapshot, .dsv_warm, .dsv_no_warm, .dsv_other => .dsv41,
         .hy4_weights, .hy4_kv, .hy4_moe, .hy4_model, .hy4_joined, .hy4_warm, .hy4_no_warm, .hy4_other => .hy4flash,
+        .step5_other => .step5,
     };
 }
 
@@ -282,6 +288,7 @@ fn isForeignArchPath(own: Arch, path: []const u8) bool {
     const own_dir = switch (own) {
         .dsv41 => "dsv41",
         .hy4flash => "hy4flash",
+        .step5 => "step5",
     };
     if (std.mem.eql(u8, sub, own_dir)) return false;
     return !contains(&shared_subdirs, sub);
@@ -302,7 +309,7 @@ fn violationFor(
         return "cross-architecture import between concrete arch folders is forbidden";
     }
 
-    if (role == .dsv_other or role == .hy4_other) return null;
+    if (role == .dsv_other or role == .hy4_other or role == .step5_other) return null;
 
     if (role != .dsv_no_warm and role != .hy4_no_warm and contains(&forbidden_upper_shared, resolved)) {
         return "model split modules cannot import server.zig or scheduler.zig";
@@ -326,6 +333,6 @@ fn violationFor(
         .hy4_joined => if (in_hy4 and !contains(&allowed_hy4_joined, resolved)) "violates acyclic hy4flash downward DAG (Tier-3a hy4_joined)" else null,
         .hy4_warm => if (contains(&forbidden_hy4_warm, resolved)) "violates acyclic hy4flash downward DAG (Tier-3b hy4_warm)" else null,
         .hy4_no_warm => if (std.mem.eql(u8, resolved, "src/hy4flash/hy4_warm.zig")) "cannot import Tier-3b hy4_warm.zig" else null,
-        .dsv_other, .hy4_other => null,
+        .dsv_other, .hy4_other, .step5_other => null,
     };
 }

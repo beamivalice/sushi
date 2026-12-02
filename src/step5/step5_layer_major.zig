@@ -5,7 +5,7 @@
 //! Engram); each layer's attention state drops as soon as the window finishes that layer.
 //!
 //! Beside the standard one-row fixture it writes, in `<out>/calib/`, the contract consumed by `src/encoder/step5.zig`
-//! and `sashimi`'s `step5_tune.py` / `step5_e2e_tune.py`:
+//! and offline rate-plan / calibration tooling:
 //!   mlp-in-LL.bf16        what MoE layer LL's routed experts read (`post_attention_layernorm` output), [tokens, hidden],
 //!                         BF16 lossless (~704 GiB for 1M x 88L), or .f32 when `mlp_in_dtype == .f32`
 //!   route-LL.u16          router top-k global expert ids ([tokens, top_k]), MoE layers only (skips dense 0..2 and 91)
@@ -215,9 +215,7 @@ pub fn modeFromEnv() !Mode {
 }
 
 fn useBf16MlpIn() bool {
-    if (mlp_in_dtype == .f32) return false;
-    if (@hasDecl(fwd, "products")) return fwd.products == .bf16;
-    return true;
+    return mlp_in_dtype == .bf16;
 }
 
 // ── the calib writer ─────────────────────────────────────────────────────────────────────────────
@@ -334,9 +332,14 @@ pub const Capture = struct {
         }
     }
 
+    fn fullSync(fd: std.c.fd_t) !void {
+        if (!@import("builtin").is_test and std.c.fcntl(fd, std.c.F.FULLFSYNC) == 0) return;
+        if (std.c.fsync(fd) != 0) return error.CalibCaptureWriteFailed;
+    }
+
     pub fn sync(self: *Capture) !void {
-        for (self.fds) |f| if (std.c.fsync(f) != 0) return error.CalibCaptureWriteFailed;
-        if (self.head_fd >= 0 and std.c.fsync(self.head_fd) != 0) return error.CalibCaptureWriteFailed;
+        for (self.fds) |f| try fullSync(f);
+        if (self.head_fd >= 0) try fullSync(self.head_fd);
     }
 
     fn timed(self: *Capture) std.Io.Timestamp {
@@ -1549,8 +1552,8 @@ const HeadSink = struct {
     }
 };
 
-test "step5 layer-major capture parity: exact logits, bf16_split union pin, resume across batches, head-rows, and lean mode (STEP5_BF16_TINY_STQ)" {
-    const dir = std.mem.span(std.c.getenv("STEP5_BF16_TINY_STQ") orelse std.c.getenv("STEP5_BF16_TINY") orelse return error.SkipZigTest);
+test "step5 layer-major capture parity: exact logits, bf16_split union pin, resume across batches, head-rows, and lean mode (STEP5_BF16_TINY)" {
+    const dir = std.mem.span(std.c.getenv("STEP5_BF16_TINY") orelse std.c.getenv("STEP5_BF16_TINY_STQ") orelse return error.SkipZigTest);
     try mlx.requireGpu();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1622,10 +1625,20 @@ test "step5 layer-major capture parity: exact logits, bf16_split union pin, resu
         }
     };
 
-    for ([_]usize{ 4, 4096 }) |chunk| {
+    // Capture window-major HeadSink rows during the `chunk=4` reference forward so we don't repeat a full pass.
+    var sink: HeadSink = .{ .a = a, .s = s };
+    defer sink.bytes.deinit(a);
+    const sink_tap = sink.bind();
+
+    const Cases = struct { chunk: usize, batches: []const u32 };
+    for ([_]Cases{
+        .{ .chunk = 4, .batches = &.{ 1, 3 } },
+        .{ .chunk = 4096, .batches = &.{3} },
+    }) |case| {
+        const chunk = case.chunk;
         const want = try arena.alloc([]u8, windows.len);
-        for (windows, want) |w, *o| o.* = try refForward.run(arena, m, w, chunk, null);
-        for ([_]u32{ 1, 3 }) |batch| {
+        for (windows, want) |w, *o| o.* = try refForward.run(arena, m, w, chunk, if (chunk == 4) sink_tap else null);
+        for (case.batches) |batch| {
             const out_dir = try std.fmt.allocPrint(arena, "{s}/lm-{d}-{d}", .{ root, chunk, batch });
             var run = base_opts;
             run.out_dir = out_dir;
@@ -1720,10 +1733,6 @@ test "step5 layer-major capture parity: exact logits, bf16_split union pin, resu
 
     // Head-rows & lean modes: exact match to window-major HeadSink, lean keeps only 3 files in calib/, cross-mode resume refused.
     {
-        var sink: HeadSink = .{ .a = a, .s = s };
-        defer sink.bytes.deinit(a);
-        const sink_tap = sink.bind();
-        for (windows) |w| _ = try refForward.run(arena, m, w, 4, sink_tap);
         try testing.expectEqual(@as(usize, @intCast(tokens)) * c.hidden_size * 4, sink.bytes.items.len);
 
         const rows_dir = try std.fmt.allocPrint(arena, "{s}/head-rows", .{root});

@@ -305,6 +305,18 @@ released drafter's training code at commit 0505773a
 the hidden correction's served chain and the confidence head over its output.
 It is reimplemented in Zig on Sushi Cooler.
 
+--------------------------------------------------------------------------------
+vLLM
+https://github.com/vllm-project/vllm
+Copyright contributors to the vLLM project
+Licensed under the Apache License, Version 2.0.
+
+Step-5's MTP-3 drafter (`src/step5/step5_mtp.zig`) and image-processor layout
+(`src/step5/step5_media.zig`) follow vLLM's Step-5 / Step3-VL reference code
+(`vllm/models/step5/nvidia/mtp.py` and
+`vllm/transformers_utils/processors/step3_vl.py`), implemented in Zig and Metal
+on Sushi Cooler. No vLLM source is vendored or linked.
+
 
 ================================================================================
 MIT License
@@ -739,6 +751,41 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 --------------------------------------------------------------------------------
+PyTorch (c10/util/Float8_e4m3fn.h)
+https://github.com/pytorch/pytorch
+Copyright (c) 2016- Facebook, Inc (Adam Paszke)
+Licensed under the BSD 3-Clause License.
+
+The OCP FP8 E4M3fn float-to-byte rounding arithmetic in `src/step5/step5_index.zig`
+(`step5_f32_to_e4m3`, `hostF32ToE4m3`) is ported from MLX's
+`mlx/backend/metal/kernels/fp8.h` (MIT, Apple Inc.), which derives its rounding
+bit arithmetic from PyTorch's `c10/util/Float8_e4m3fn.h`.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+  1. Redistributions of source code must retain the above copyright notice, this
+     list of conditions and the following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright notice,
+     this list of conditions and the following disclaimer in the documentation
+     and/or other materials provided with the distribution.
+  3. Neither the names of Facebook, Deepmind Technologies, NYU, NEC Laboratories
+     America and IDIAP Research Institute nor the names of its contributors may
+     be used to endorse or promote products derived from this software without
+     specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------------------
 stb_image
 https://github.com/nothings/stb
 Copyright (c) 2017 Sean Barrett
@@ -823,14 +870,19 @@ StepFun Model License 1.0
 Step-5-Preview release files
 https://huggingface.co/stepfun-ai/Step-5-Preview-BF16
 Copyright (c) 2026 StepFun AI
-Licensed under the StepFun Model License 1.0, shipped with the release as
-LICENSE.txt.
+Licensed under the StepFun Model License 1.0 (an Apache-2.0-style model license
+with attribution and commercial-license conditions), shipped with the release as
+LICENSE.txt (https://huggingface.co/stepfun-ai/Step-5-Preview/blob/main/LICENSE.txt).
+Accompanying standalone reference code (`inference/vision_encoder.py`,
+Copyright 2025 The StepFun and HuggingFace Inc. team; and StepFun code in
+`inference/model.py`) is separately marked under the Apache License, Version 2.0.
 
 src/step5/fixtures/step5_vl.json is the release's `config.json`, unmodified;
 src/step5/fixtures/step5_tensors.txt lists the release's 2,449 tensor names,
 dtypes and shapes; src/step5/fixtures/step5_chat_template.jinja is the
 release's `chat_template.jinja` and src/step5/fixtures/step5_pre_tokenizer.json
-its tokenizer.json's `pre_tokenizer`, both unmodified. The Step-5 forward,
-MTP-3 drafter, and vision encoder in src/step5/ follow the release's reference
-modeling code (`inference/{model,kernel,vision_encoder}.py` and vLLM
-`vllm/models/step5/nvidia/mtp.py`), implemented in Zig and Metal on Sushi Cooler.
+its tokenizer.json's `pre_tokenizer`, both unmodified. The Step-5 forward and
+vision encoder in src/step5/ follow the release's reference modeling code
+(`inference/{model,kernel,vision_encoder}.py`), implemented in Zig and Metal on
+Sushi Cooler. (The MTP-3 drafter and image-processor layout follow vLLM under
+Apache-2.0, credited above.)

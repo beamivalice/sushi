@@ -10,7 +10,8 @@
 //! 2. Architecture-name guard across identifiers, string literals, multiline string literals, and
 //!    statically concatenated (`++`) string expressions:
 //!    - Forbids concrete architecture names and arch-specific seam terms (`deepseek`, `dsv41`, `ds41`,
-//!      `dspark`, `hy_v4`, `hy4`, `dfly`, `qwen`, `glm5`, `glm`, `mimo`, `gdn`, `engram`, `qsa`, `ple`).
+//!      `dspark`, `hy_v4`, `hy4`, `dfly`, `qwen`, `glm5`, `glm`, `mimo`, `step5`, `step_5`, `stepfun`,
+//!      `gdn`, `engram`, `qsa`, `ple`).
 const std = @import("std");
 const Ast = std.zig.Ast;
 const Node = Ast.Node;
@@ -63,6 +64,9 @@ const forbidden_substrings = [_][]const u8{
     "qwen",
     "glm5",
     "mimo",
+    "step5",
+    "step_5",
+    "stepfun",
 };
 
 /// Word-bounded (underscore / punctuation / camelCase segmented) case-insensitive arch/seam terms.

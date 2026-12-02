@@ -112,7 +112,7 @@ pub fn prefillTransientReserveAtKv(
             .state_bytes = if (bills_policy.mtpHeadDefaultOn(config)) bills_policy.mtpHeadRingBytes(config) else 0,
             .qsa_ring_bytes = bills_policy.slotRingBytes(config, kv_bits),
             .dequant_scratch_bytes = kvDequantScratchBytes(config, seq, @min(chunk, seq)),
-            .uplift_16ths = bills_policy.fittedNet16ths(config, seq),
+            .uplift_16ths = bills_policy.billUplift16ths(config, seq),
         },
     ) + (forwardWidthBytes(config, kv_bits, fwd, seq, false) -| credit) +
         (if (config.expert_streaming) config.expert_fill_peak_bytes else 0) +
@@ -1795,4 +1795,121 @@ test "max_kv_tokens is a token pool, never a bill: the same request holds the sa
         cfg.max_kv_tokens = cap;
         try testing.expectEqual(off, requestHeldBytes(&cfg, 1000, 100, 8, 512, .{}));
     }
+}
+
+test "prefillTransientReserveAtKv uses billUplift16ths (16/16 on Cooler, no phantom 5/4 net)" {
+    const base_cfg = model_mod.ModelConfig{
+        .model_type = "not_a_served_arch",
+        .num_hidden_layers = 4,
+        .hidden_size = 2048,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 4,
+        .head_dim = 128,
+        .intermediate_size = 4096,
+        .vocab_size = 32000,
+    };
+
+    // Legacy MLX fallback keeps the 20/16 (5/4) net.
+    try testing.expectEqual(@as(u64, 20), bills_policy.billUplift16ths(&base_cfg, 512));
+    const mlx_res = prefillTransientReserveAtKv(&base_cfg, 8, 512, 512);
+    const mlx_extra = forwardWidthBytes(&base_cfg, 8, 512, 512, false) +
+        bills_machine.cadenceInflightBytes(bills_machine.mlx_mb_per_buffer);
+    const base_16 = prefillMemoryNeeded(
+        512,
+        base_cfg.num_attention_heads,
+        base_cfg.num_key_value_heads,
+        0,
+        base_cfg.head_dim,
+        base_cfg.prefillScoreHeadDim(),
+        base_cfg.hidden_size,
+        bills_policy.prefillFfnWidth(&base_cfg),
+        8,
+        512,
+        base_cfg.prefillAttnKeys(512),
+        prefillStreamBytesPerToken(&base_cfg),
+        prefillDequantWeightBytes(&base_cfg),
+        .{ .uplift_16ths = 16 },
+    );
+    const base_20 = prefillMemoryNeeded(
+        512,
+        base_cfg.num_attention_heads,
+        base_cfg.num_key_value_heads,
+        0,
+        base_cfg.head_dim,
+        base_cfg.prefillScoreHeadDim(),
+        base_cfg.hidden_size,
+        bills_policy.prefillFfnWidth(&base_cfg),
+        8,
+        512,
+        base_cfg.prefillAttnKeys(512),
+        prefillStreamBytesPerToken(&base_cfg),
+        prefillDequantWeightBytes(&base_cfg),
+        .{ .uplift_16ths = 20 },
+    );
+    try testing.expect(base_16 < base_20);
+    try testing.expectEqual(base_20 + mlx_extra, mlx_res);
+
+    // Every Cooler-only arch compiled in uses 16/16 (no phantom 5/4 net on the cold-arena fallback).
+    const registry = @import("arch/registry.zig");
+    var checked_cooler = false;
+    inline for (comptime std.meta.tags(registry.Tag)) |tag| {
+        if (comptime arch_config.cooler(tag)) |c| {
+            if (comptime c.opt_out == null) {
+                var cooler_cfg = base_cfg;
+                cooler_cfg.model_type = registry.Mod(tag).config_types[0];
+                try testing.expect(cooler_side.onEngine(&cooler_cfg));
+                try testing.expectEqual(@as(u64, 16), bills_policy.billUplift16ths(&cooler_cfg, 512));
+                const credit: u64 = bills_policy.archHook("transientReserveCredit", u64, &cooler_cfg, .{@as(u64, 512)}) orelse 0;
+                const extra = (forwardWidthBytes(&cooler_cfg, 8, 512, 512, false) -| credit) +
+                    bills_machine.cadenceInflightBytes(bills_machine.mlx_mb_per_buffer);
+                const want_16 = prefillMemoryNeeded(
+                    512,
+                    cooler_cfg.num_attention_heads,
+                    cooler_cfg.num_key_value_heads,
+                    0,
+                    cooler_cfg.head_dim,
+                    cooler_cfg.prefillScoreHeadDim(),
+                    cooler_cfg.hidden_size,
+                    bills_policy.prefillFfnWidth(&cooler_cfg),
+                    8,
+                    512,
+                    cooler_cfg.prefillAttnKeys(512),
+                    prefillStreamBytesPerToken(&cooler_cfg),
+                    prefillDequantWeightBytes(&cooler_cfg),
+                    .{
+                        .state_bytes = if (bills_policy.mtpHeadDefaultOn(&cooler_cfg)) bills_policy.mtpHeadRingBytes(&cooler_cfg) else 0,
+                        .qsa_ring_bytes = bills_policy.slotRingBytes(&cooler_cfg, 8),
+                        .dequant_scratch_bytes = kvDequantScratchBytes(&cooler_cfg, 512, 512),
+                        .uplift_16ths = 16,
+                    },
+                ) + extra;
+                const want_20 = prefillMemoryNeeded(
+                    512,
+                    cooler_cfg.num_attention_heads,
+                    cooler_cfg.num_key_value_heads,
+                    0,
+                    cooler_cfg.head_dim,
+                    cooler_cfg.prefillScoreHeadDim(),
+                    cooler_cfg.hidden_size,
+                    bills_policy.prefillFfnWidth(&cooler_cfg),
+                    8,
+                    512,
+                    cooler_cfg.prefillAttnKeys(512),
+                    prefillStreamBytesPerToken(&cooler_cfg),
+                    prefillDequantWeightBytes(&cooler_cfg),
+                    .{
+                        .state_bytes = if (bills_policy.mtpHeadDefaultOn(&cooler_cfg)) bills_policy.mtpHeadRingBytes(&cooler_cfg) else 0,
+                        .qsa_ring_bytes = bills_policy.slotRingBytes(&cooler_cfg, 8),
+                        .dequant_scratch_bytes = kvDequantScratchBytes(&cooler_cfg, 512, 512),
+                        .uplift_16ths = 20,
+                    },
+                ) + extra;
+                const got = prefillTransientReserveAtKv(&cooler_cfg, 8, 512, 512);
+                try testing.expectEqual(want_16, got);
+                try testing.expect(got < want_20);
+                checked_cooler = true;
+            }
+        }
+    }
+    if (!checked_cooler) return error.SkipZigTest;
 }

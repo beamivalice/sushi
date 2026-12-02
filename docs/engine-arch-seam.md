@@ -187,7 +187,7 @@ without it. An arch added later joins the list in the landing that adds it.
   lists every registered type, enabled or not (`registry.registered_model_types`, from each registry line's own
   `model_types` and `gate_rank`, its place in the gate's refusal text, so a left-out arch's files are never read); a test of one arch skips when `registry.ofModelType` says the build left it out. Shared parse code calls those, never a type name.
 - **The guest line.** A registry line's `guest` says whether a host may route the arch's model types to this release
-  line (false for `mimo2` and `hy4flash`, which are still served). `registry.guest_model_types`, the built archs
+  line (false for `mimo2`, `hy4flash`, and experimental `step5`, which are still registered). `registry.guest_model_types`, the built archs
   marked `guest` in `gate_rank` order, is the `model_types` of `sushi --guest-manifest`; a new arch decides its `guest`
   on its registry line.
 - A shared file only one arch uses moves into that arch's folder. A shared file a shared engine path also reaches stays
@@ -241,7 +241,7 @@ Each is optional; shared code asks through the dispatch file named, never the ar
 - The `drafter` slot (trunk-level head hooks: `kinds`, `Head`, `Cache`, `drafterDiag`, `stageBlock`, `nativeEligible`, `reserveNative`
   through Rank 1 `arch/drafter.zig`) and `spec_rounds` slot (Generator-level round hooks: `nextDrafterRound`, `drafterResumeAfterForced`,
   `nextDflash`, `logNativeRoundStats` through Rank 6 `arch/spec_dispatch.zig`, zero `anytype`, never imported by `generate.zig` or
-  `src/scheduler/` leaves). The generator's drafter types, DSpark's and DFly2's, are the shared `drafter_rows.zig`; their grouped-speculation width allocator,
+  `src/scheduler/` leaves). The generator's drafter-rounds types — DeepSeek's DSpark, Hy4-Flash's DFly2, and Step-5's MTP-3 (`.mtp` on `drafter_rounds`) — share `drafter_rows.zig`; their grouped-speculation width allocator,
   `CostPolicy`-parameterized `GroupCost`, plain-tick classifier, and per-model `GroupSchedState` (stored directly on each arch's
   `State.group_sched`) live in the MLX-free host-tier `src/group_spec_policy.zig`, and their MLX/engine grouped-speculation runtime
   (`Runtime(Traits)`: `batchedForward`, `plainBatchedForward`, `groupForward`, `evalGroupVerdicts`, `unwindGroupForwardOnError`,
@@ -274,10 +274,10 @@ frames and keys, its `choose` and `bound` sites, its context boundaries, its sta
 lend order if it lends, and its `bill` slot's `ledgerTerms` (a request's bill in closed form over its reach, which the
 ledger reads through the registry) with the state rates they read. It owes shared code nothing: no other hook in
 `bills.zig`, no term, no cap. Dropping one deletes its folder and its registry line; the ledger, the plan module and
-the owners do not name it. All three Cooler architectures — Hy4-Flash (`hy4flash/hy4_ledger.zig`), DeepSeek-V4.1
-(`dsv41/dsv41_bill.zig`, `dsv41_plan.zig`), and Qwen3.8 (`qwen4/qwen4_bill.zig`, `qwen4_plan.zig`) — implement
-`ledgerTerms` and serve on `bills.ledgerArch` (with `dsv41_bill.zig` and `qwen4_bill.zig` keeping legacy `archHook`
-terms only for their MLX routes).
+the owners do not name it. All four Cooler architectures — Hy4-Flash (`hy4flash/hy4_ledger.zig`), DeepSeek-V4.1
+(`dsv41/dsv41_bill.zig`, `dsv41_plan.zig`), Qwen3.8 (`qwen4/qwen4_bill.zig`, `qwen4_plan.zig`), and Step-5
+(`step5/step5_bill.zig`, `step5_plan.zig`) — implement `ledgerTerms` and serve on `bills.ledgerArch` (with
+`dsv41_bill.zig` and `qwen4_bill.zig` keeping legacy `archHook` terms only for their MLX routes).
 
 ## Dropping an architecture
 
@@ -291,7 +291,7 @@ QUIET marker like any build. Before any drop it checks that each registry entry 
 folder. `DROP_TRY=<arch>` runs the same check for an arch not in the list (a stray reference fails it in seconds),
 `DROP_KEEP=1` keeps the worktrees.
 
-It takes every arch in `DROPPABLE` (`mimo2`, `dsv41`, `glm5`, `qwen4`, and `hy4flash`) by default, and with `--since <ref>` only those
+It takes every arch in `DROPPABLE` (`mimo2`, `dsv41`, `glm5`, `qwen4`, `hy4flash`, and `step5`) by default, and with `--since <ref>` only those
 whose folder `src/<arch>/` changed after that commit: the run a series' end and a version bump owe
 ([testsuite](testsuite.md#what-a-change-runs)). `--plan` prints the choice and builds nothing. It runs locally, never
 on CI. The jobs are independent (a worktree each, an install directory each), so they all run at once and a stop of the
@@ -307,7 +307,7 @@ archs that declare something is empty in a build with none: `UnionOf` in `arch/d
 `src/<name>/arch.zig` as a module of its own, with `build_options`, `sushi_exl3` and `arch_host` (here
 `arch_host_stub.zig`) as its only imports, and walks its public declarations (`src/arch/slice_check.zig`). Zig reads a
 module only inside its root folder, so every `../` import of an engine file is an error; what the folder needs of the
-engine goes through `arch_host`. Nothing links or runs. All five production `src/<arch>/arch.zig` files still carry
+engine goes through `arch_host`. Nothing links or runs. All six production `src/<arch>/arch.zig` files still carry
 `../` imports (S4 is not yet landed for them), so `arch-slice` currently fails on the first stray import;
 `tests/test_arch_slice.sh` pins both outcomes on probe folders. The test lists
 are in `arch_tests.zig`, outside the slice's module graph, so a test file may reach the engine by path.

@@ -127,6 +127,18 @@ pub const Request = struct {
         return req_;
     }
 
+    /// Initializes `self` in place without returning a ~0.4 MiB `Request` temporary on the caller's stack.
+    pub fn initServedInPlace(self: *Request, gpa: std.mem.Allocator, cfg: step5_config.Config, kv: kv_quant.KVQuantConfig) void {
+        self.* = .{
+            .gpa = gpa,
+            .config = cfg,
+            .kv = kv,
+            .num_layers = cfg.num_hidden_layers,
+            .pos = 0,
+        };
+        self.initStates();
+    }
+
     pub fn ensureInit(self: *Request, cfg: step5_config.Config) void {
         if (self.num_layers == 0 and cfg.num_hidden_layers > 0) {
             self.config = cfg;
@@ -146,11 +158,12 @@ pub const Request = struct {
                     self.kv,
                 ) };
             } else {
+                const is_sparse = self.config.isSparseLayer(l);
                 self.state[l] = .{ .dsa = step5_store.DsaState.init(
                     self.config.num_attention_groups,
                     self.config.head_dim,
-                    if (sc.enabled) sc.proxy_dim else 0,
-                    if (sc.enabled) sc.region_block_size else 8,
+                    if (is_sparse) sc.proxy_dim else 0,
+                    if (is_sparse) sc.region_block_size else 8,
                     self.kv,
                 ) };
             }
@@ -203,6 +216,9 @@ pub const Request = struct {
     }
 
     pub fn deinit(self: *Request) void {
+        // A request that goes while it holds a seat leaves the conversation there; a seat's own parked request holds
+        // none (a flush lends it, which leaves `model` set).
+        if (self.seat) |i| if (self.model) |m| if (i < m.seats.len and m.seats[i].holder == self) m.parkSeat(self);
         self.dropLive();
         if (self.gpa) |a| self.live_points.deinit(a);
         for (&self.point_fixed) |*slot| Model.freeArrays(slot[0..self.num_layers]);
@@ -248,7 +264,8 @@ pub const Request = struct {
                     if (!sl.kv_cfg.isQuant()) {
                         if (sl.k_bf16 == null or sl.v_bf16 == null) return true;
                     } else {
-                        if (sl.k_q == null or sl.v_q == null) return true;
+                        if (sl.k_q == null or sl.k_s == null or sl.k_b == null or
+                            sl.v_q == null or sl.v_s == null or sl.v_b == null) return true;
                     }
                 },
                 .dsa => |*d| {
@@ -352,6 +369,10 @@ pub const Model = struct {
     keep_hidden: bool = false,
     /// Number of loaded MTP layers (`0..=3`) for pre-allocating `Request.mtp_state` in `reserveFor`.
     mtp_layers: usize = 0,
+    /// Prompt-tail hidden capture state for MTP priming across multi-row prefill (`arch.forward` / `step5_drafter`).
+    prime_tail_want: usize = 0,
+    prime_tail_buf: ?[]f32 = null,
+    prime_tail_rows: usize = 0,
 
     pub const Sources = struct {
         experts: ?*expert_stream.Engine = null,
@@ -428,9 +449,9 @@ pub const Model = struct {
         for (self.seats) |*seat| seat.req.deinit();
         self.gpa.free(self.seats);
         for (seats, 0..) |*seat, i| {
-            var r = Request.initServed(self.gpa, self.config, self.own.kv);
-            r.seat = @intCast(i);
-            seat.* = .{ .req = r };
+            seat.* = .{};
+            seat.req.initServedInPlace(self.gpa, self.config, self.own.kv);
+            seat.req.seat = @intCast(i);
         }
         self.seats = seats;
     }
@@ -597,16 +618,13 @@ pub const Model = struct {
         };
         errdefer m.deinit();
 
-        const on_gpu = mlx.streamIsGpu(s);
-        if (on_gpu) {
-            if (comptime @hasDecl(step5_index, "probeTopk")) {
-                if (comptime @typeInfo(@TypeOf(step5_index.probeTopk(s))) == .error_union) {
-                    try step5_index.probeTopk(s);
-                } else {
-                    step5_index.probeTopk(s);
-                }
-            }
+        if (src.quant.synthetic) {
+            log.warn("step5_vl: this pack's codes are synthetic (random): the format is real, the weights are not\n", .{});
         }
+        if (m.quant.expert != null) try step5_stq.validateExpertLimits(&cfg);
+
+        const on_gpu = mlx.streamIsGpu(s);
+        if (on_gpu) try step5_index.probeTopkChecked(s);
 
         // Reject pack-order routed expert tensors early by name on any MoE layer.
         for (0..cfg.num_hidden_layers) |l| if (cfg.isMoeLayer(l)) {
@@ -669,20 +687,18 @@ pub const Model = struct {
                 dropWeight(w, pfx ++ "self_attn.k_proj.weight", .{l});
                 dropWeight(w, pfx ++ "self_attn.v_proj.weight", .{l});
                 qkv_packed = packed_qkv;
-            } else if (comptime @hasField(fwd.Attn, "kv_packed")) {
-                if (on_gpu and q_lin.stq != null and k_lin.stq == null and v_lin.stq == null and
-                    mlx.mlx_array_dtype(k_lin.w) == .bfloat16 and mlx.mlx_array_dtype(v_lin.w) == .bfloat16)
-                {
-                    const k_rows = mlx.getShape(k_lin.w)[0];
-                    const v_rows = mlx.getShape(v_lin.w)[0];
-                    const cols = mlx.getShape(k_lin.w)[1];
-                    const packed_kv = try m.packRowsOwned(&.{ k_lin.w, v_lin.w }, s);
-                    k_lin.w = try m.sliceRowsOwned(packed_kv, 0, k_rows, cols, s);
-                    v_lin.w = try m.sliceRowsOwned(packed_kv, k_rows, k_rows + v_rows, cols, s);
-                    dropWeight(w, pfx ++ "self_attn.k_proj.weight", .{l});
-                    dropWeight(w, pfx ++ "self_attn.v_proj.weight", .{l});
-                    kv_packed = packed_kv;
-                }
+            } else if (on_gpu and q_lin.stq != null and k_lin.stq == null and v_lin.stq == null and
+                mlx.mlx_array_dtype(k_lin.w) == .bfloat16 and mlx.mlx_array_dtype(v_lin.w) == .bfloat16)
+            {
+                const k_rows = mlx.getShape(k_lin.w)[0];
+                const v_rows = mlx.getShape(v_lin.w)[0];
+                const cols = mlx.getShape(k_lin.w)[1];
+                const packed_kv = try m.packRowsOwned(&.{ k_lin.w, v_lin.w }, s);
+                k_lin.w = try m.sliceRowsOwned(packed_kv, 0, k_rows, cols, s);
+                v_lin.w = try m.sliceRowsOwned(packed_kv, k_rows, k_rows + v_rows, cols, s);
+                dropWeight(w, pfx ++ "self_attn.k_proj.weight", .{l});
+                dropWeight(w, pfx ++ "self_attn.v_proj.weight", .{l});
+                kv_packed = packed_kv;
             }
 
             const rot_span = cfg.rotarySpan(l);
@@ -725,15 +741,13 @@ pub const Model = struct {
                     .z = .{ .w = try getReq(w, pfx ++ "self_attn.sparse_indexer_z.weight", .{l}) },
                     .w = idx_w,
                 };
-                if (comptime @hasField(fwd.Indexer, "w_bf16")) {
-                    if (mlx.mlx_array_dtype(idx_w) == .float32) {
-                        const wb = try m.cacheBf16Owned(idx_w, s);
-                        dropWeight(w, pfx ++ "self_attn.sparse_indexer_w.weight", .{l});
-                        idx_w = wb;
-                        idx.w = wb;
-                    }
-                    idx.w_bf16 = idx_w;
+                if (mlx.mlx_array_dtype(idx_w) == .float32) {
+                    const wb = try m.cacheBf16Owned(idx_w, s);
+                    dropWeight(w, pfx ++ "self_attn.sparse_indexer_w.weight", .{l});
+                    idx_w = wb;
+                    idx.w = wb;
                 }
+                idx.w_bf16 = idx_w;
                 indexer = idx;
                 const idx_span = cfg.sparse_config.rope_dim;
                 const idx_key: RopeCacheKey = .{
@@ -787,8 +801,9 @@ pub const Model = struct {
                 .down = try m.lin(w, pfx ++ "mlp.down_proj", .{l}),
             } };
 
-            var attn: fwd.Attn = .{
+            const attn: fwd.Attn = .{
                 .qkv = qkv_packed,
+                .kv_packed = kv_packed,
                 .q = q_lin,
                 .k = k_lin,
                 .v = v_lin,
@@ -798,9 +813,6 @@ pub const Model = struct {
                 .k_norm = try getReq(w, pfx ++ "self_attn.k_norm.weight", .{l}),
                 .indexer = indexer,
             };
-            if (comptime @hasField(fwd.Attn, "kv_packed")) {
-                attn.kv_packed = kv_packed;
-            }
             m.layers[l] = .{
                 .idx = l,
                 .input_norm = try getReq(w, pfx ++ "input_layernorm.weight", .{l}),
@@ -846,9 +858,21 @@ pub const Model = struct {
             p.destroy(self.gpa);
             self.plans = null;
         }
-        for (self.seats) |*seat| seat.req.deinit();
+        for (self.seats) |*seat| {
+            seat.req.deinit();
+            // A request that outlives the model frees what it holds itself, and parks on nothing.
+            if (seat.holder) |r| {
+                r.seat = null;
+                r.model = null;
+            }
+        }
+        if (self.bound) |r| {
+            if (r != &self.own) r.model = null;
+            self.bound = null;
+        }
         if (self.seats.len > 0) self.gpa.free(self.seats);
         self.seats = &.{};
+        self.clearPrimeTail();
         self.own.deinit();
         for (&self.stq_experts) |*rb| if (rb.*) |*b| {
             b.deinit();
@@ -979,10 +1003,7 @@ pub const Model = struct {
 
     pub fn reset(self: *Model) void {
         self.dropLastMoeAcc();
-        const r = self.req();
-        const was_bound = self.bound;
-        r.reset();
-        if (was_bound == r) self.bound = r;
+        self.req().reset();
     }
 
     pub fn empty(self: *Model) void {
@@ -1085,6 +1106,31 @@ pub const Model = struct {
         const r = self.req();
         fixed_ring.freeOne(&r.last_hidden);
         r.verify_hiddens_len = 0;
+    }
+
+    pub fn clearPrimeTail(self: *Model) void {
+        if (self.prime_tail_buf) |b| {
+            self.gpa.free(b);
+            self.prime_tail_buf = null;
+        }
+        self.prime_tail_want = 0;
+        self.prime_tail_rows = 0;
+    }
+
+    fn savePrimeTail(self: *Model, hs: Arr, tail_n: usize) !void {
+        const rows: usize = @intCast(mlx.getShape(hs)[0]);
+        const h_dim: usize = self.config.hidden_size;
+        const take_n = @min(rows, tail_n);
+        if (take_n == 0) return;
+        try mlx.check(mlx.mlx_array_eval(hs));
+        const src = (mlx.mlx_array_data_float32(hs) orelse return error.HostRead)[(rows - take_n) * h_dim .. rows * h_dim];
+        if (self.prime_tail_buf) |old| self.gpa.free(old);
+        self.prime_tail_buf = null;
+        self.prime_tail_rows = 0;
+        const dst = try self.gpa.alloc(f32, take_n * h_dim);
+        @memcpy(dst, src);
+        self.prime_tail_buf = dst;
+        self.prime_tail_rows = take_n;
     }
 
     pub fn hasHandover(self: *const Model, r: *const Request) bool {
@@ -1240,6 +1286,8 @@ pub const Model = struct {
     }
 
     fn runFfn(self: *Model, o: *Ops, l: usize, ffn_in: Arr, at: ?fwd.At) !Arr {
+        const exact = mlx.engine.exactF32();
+        defer exact.end();
         const layer = &self.layers[l];
         return switch (layer.ffn) {
             .dense => |mlp| blk: {
@@ -1412,7 +1460,7 @@ pub const Model = struct {
             defer self.gpa.free(host);
             try a.tap.routes(a.tap.ctx, a.layer, host, routed.weights);
         }
-        const slots = if (comptime @hasField(fwd.Routed, "slots")) routed.slots orelse routed.picks else routed.picks;
+        const slots = routed.slots orelse routed.picks;
         const limit = self.config.swigluLimit(l);
         const moe_out = try o.own(try step5_stq.routedAs(o.s, self.quant.expert.?, limit, rb, ffn_in, slots, routed.weights, .bfloat16));
         const shared_out = try fwd.forwardShared(o, &self.config, l, moe, ffn_in, at);
@@ -1450,7 +1498,7 @@ pub const Model = struct {
         // after `prepareRoute(l)` needs zero GPU wait and overlaps background SSD prefetch with GPU `routed(l) + Attn(l+1)`.
         const pred_logits: ?Arr = if (pred_layer) |pl| blk: {
             const pg = self.layers[pl].ffn.moe.gate;
-            break :blk try o.contiguous(try o.binary(.mm, try o.cast(ffn_in, .float32), try o.transpose(try o.cast(pg, .float32), &.{ 1, 0 })));
+            break :blk try o.contiguous(try fwd.mmByRow(o, try o.cast(ffn_in, .float32), try o.transpose(try o.cast(pg, .float32), &.{ 1, 0 })));
         } else null;
         if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
 
@@ -1499,7 +1547,7 @@ pub const Model = struct {
             var ko: Ops = .{ .s = o.s };
             defer ko.deinit();
             const pk = try ko.own(mlx.mlx_array_new_data(slots.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .uint32));
-            const acc = try o.own(try step5_stq.routed(ko.s, dec, limit, rb, ffn_in, pk, routed.weights));
+            const acc = try o.own(try step5_stq.routedAs(ko.s, dec, limit, rb, ffn_in, pk, routed.weights, .bfloat16));
             if (pre_async and l + 1 < self.config.num_hidden_layers) {
                 var keep_acc = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(keep_acc);
@@ -1508,7 +1556,7 @@ pub const Model = struct {
                 self.dropLastMoeAcc();
                 self.last_moe_acc = keep_acc;
             }
-            return o.binary(.add, acc, try o.cast(shared_opt.?, .float32));
+            return o.binary(.add, try o.cast(acc, .float32), try o.cast(shared_opt.?, .float32));
         }
 
         const pools = engine.layerPools(@intCast(l));
@@ -1530,8 +1578,8 @@ pub const Model = struct {
             var go: Ops = .{ .s = o.s };
             defer go.deinit();
             const pk = try go.own(mlx.mlx_array_new_data(slots.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .uint32));
-            const acc = try o.own(try step5_stq.routed(o.s, dec, limit, rb, ffn_in, pk, routed.weights));
-            const fin = try o.binary(.add, acc, try o.cast(shared_opt.?, .float32));
+            const acc = try o.own(try step5_stq.routedAs(o.s, dec, limit, rb, ffn_in, pk, routed.weights, .bfloat16));
+            const fin = try o.binary(.add, try o.cast(acc, .float32), try o.cast(shared_opt.?, .float32));
             if (pred_logits) |pl_arr| {
                 if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
                 issueStep5Prefetch(self, engine, pred_layer.?, pl_arr, self.config.moe_top_k);
@@ -1579,7 +1627,7 @@ pub const Model = struct {
         handed = true;
         const acc = try o.own(sum);
         const sh_out = shared_opt orelse try fwd.forwardShared(o, &self.config, l, moe, ffn_in, at);
-        const fin = try o.binary(.add, acc, try o.cast(sh_out, .float32));
+        const fin = try o.binary(.add, try o.cast(try o.cast(acc, .bfloat16), .float32), try o.cast(sh_out, .float32));
         if (pred_logits) |pl_arr| {
             if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
             issueStep5Prefetch(self, engine, pred_layer.?, pl_arr, self.config.moe_top_k);
@@ -1635,10 +1683,16 @@ pub const Model = struct {
                 try self.saveVerifyHiddens(req_, hs, ids.len);
             } else {
                 req_.verify_hiddens_len = 0;
+                if (self.prime_tail_want > 0 and mode != .all and !req_.marked and req_.verify == null and !mlx.engine.dryOn()) {
+                    try self.savePrimeTail(hs, @min(ids.len, self.prime_tail_want));
+                }
             }
-            if (mode != .all and !req_.marked and req_.verify == null and req_.mtp_state.committed_pos > 0) {
+            if (mode != .all and !req_.marked and req_.verify == null and self.prime_tail_want == 0 and req_.mtp_state.committed_pos > 0) {
                 req_.mtp_state.empty();
             }
+        } else {
+            self.dropHidden();
+            if (req_.mtp_state.committed_pos > 0) req_.mtp_state.empty();
         }
         if (mode == .none and !mlx.engine.dryOn()) if (self.experts) |eng| if (eng.pendingReaders() > 0) {
             try mlx.check(mlx.mlx_array_eval(hs));
@@ -1912,6 +1966,7 @@ pub const Model = struct {
     pub fn reserveFor(self: *Model, reach: usize) !void {
         const req_ = self.req();
         if (reach < req_.pos) return error.Step5ReachBelowState;
+        if (req_.kv.isQuant() and self.config.head_dim % 64 != 0) return error.Step5KvWidthUnsupported;
         req_.reach = reach;
         const owned = mlx.engine.widePhase();
         defer owned.end();
@@ -2133,11 +2188,7 @@ pub const Model = struct {
                     sl.pos = pos;
                 },
                 .dsa => |*d| {
-                    if (comptime @hasDecl(step5_store.DsaState, "truncateForRollback")) {
-                        try d.truncateForRollback(pos);
-                    } else {
-                        try d.truncate(pos);
-                    }
+                    try d.truncateForRollback(pos);
                     try d.setPendingFromBlock(row[7], row[8], pend, self.s);
                 },
             }
@@ -2491,7 +2542,7 @@ pub const Model = struct {
         var made: usize = 0;
         defer for (reqs[0..made]) |*r| r.deinit();
         for (0..n_slots) |i| {
-            reqs[i] = Request.initServed(self.gpa, self.config, kv);
+            reqs[i].initServedInPlace(self.gpa, self.config, kv);
             made = i + 1;
             try self.seedWarmReq(&reqs[i]);
         }
@@ -2633,7 +2684,7 @@ pub const Model = struct {
         var made: usize = 0;
         defer for (reqs[0..made]) |*r| r.deinit();
         for (0..cap) |i| {
-            reqs[i] = Request.initServed(self.gpa, self.config, kv);
+            reqs[i].initServedInPlace(self.gpa, self.config, kv);
             made = i + 1;
             try self.seedWarmReq(&reqs[i]);
         }
@@ -2936,7 +2987,10 @@ fn planStqBatches(gpa: std.mem.Allocator, scratch: *StreamScratch, pools: expert
 fn getReq(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
     var buf: [160]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return error.Step5WeightName;
-    return w.get(name) orelse return error.MissingWeight;
+    return w.get(name) orelse {
+        log.err("step5_vl: the pack has no tensor {s}\n", .{name});
+        return error.Step5TensorMissing;
+    };
 }
 
 fn getOpt(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) ?Arr {

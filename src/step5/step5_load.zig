@@ -23,19 +23,19 @@ fn isTransientEntry(entry: *const catalog_mod.TensorEntry, k: *Keep) bool {
     if (entry.dtype == .bfloat16 and (std.mem.endsWith(u8, entry.name, ".self_attn.q_proj.weight") or
         std.mem.endsWith(u8, entry.name, ".self_attn.k_proj.weight") or
         std.mem.endsWith(u8, entry.name, ".self_attn.v_proj.weight"))) return true;
-    if (comptime @hasField(@import("step5_forward.zig").Indexer, "w_bf16")) {
-        if (std.mem.endsWith(u8, entry.name, ".self_attn.sparse_indexer_w.weight")) return true;
-    }
+    if (std.mem.endsWith(u8, entry.name, ".self_attn.sparse_indexer_w.weight")) return true;
     return false;
 }
 
 /// Net resident bytes held after `Model.initWith` transforms `entry` (F32 `sparse_indexer_w` is cached as BF16
-/// when `fwd.Indexer` carries `w_bf16`, and BF16 Q/K/V packed views drop their originals with zero net delta).
+/// in `fwd.Indexer.w_bf16`, and BF16 Q/K/V packed views drop their originals with zero net delta).
+/// Delegates to `arch.memory_bill.entryHeldBytes` as the single source of truth so host-tier `arch.memory_bill`
+/// stays MLX-free while loader and bill accounting never drift.
 pub fn entryHeldBytes(entry: *const catalog_mod.TensorEntry) u64 {
-    if (comptime @hasField(@import("step5_forward.zig").Indexer, "w_bf16")) {
-        if (entry.dtype == .float32 and std.mem.endsWith(u8, entry.name, ".self_attn.sparse_indexer_w.weight")) {
-            return entry.nbytes / 2;
-        }
+    const mb = @import("arch.zig").memory_bill;
+    if (comptime @hasDecl(mb, "entryHeldBytes")) return mb.entryHeldBytes(entry);
+    if (entry.dtype == .float32 and std.mem.endsWith(u8, entry.name, ".self_attn.sparse_indexer_w.weight")) {
+        return entry.nbytes / 2;
     }
     return entry.nbytes;
 }
@@ -71,12 +71,12 @@ pub fn residentLoadBytesFromCatalog(catalog: *const CheckpointCatalog, config: *
         for (catalog.shardTensors(@intCast(si))) |*entry| {
             if (!keeps(entry.name, &k)) continue;
             if (std.mem.eql(u8, entry.name, "model.embed_tokens.trellis")) embed_bank = true;
-            total += entryHeldBytes(entry);
+            total +|= entryHeldBytes(entry);
         }
     }
     if (matched_shards == 0) return error.NoWeightFiles;
     if (k.unknown > 0) return error.Step5TensorUnknown;
-    return total + embedCacheBytes(config, embed_bank);
+    return total +| embedCacheBytes(config, embed_bank);
 }
 
 pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !?u64 {
@@ -157,12 +157,12 @@ pub fn streamedSplitFromCatalog(catalog: *const CheckpointCatalog, config: *cons
             };
             const dst = bucket orelse continue;
             if (std.mem.eql(u8, key, "model.embed_tokens.trellis")) embed_bank = true;
-            dst.* += entryHeldBytes(entry);
+            dst.* +|= entryHeldBytes(entry);
         }
     }
     if (matched_shards == 0) return error.NoWeightFiles;
     if (unknown > 0) return error.Step5TensorUnknown;
-    return .{ .trunk = trunk + embedCacheBytes(config, embed_bank), .mtp = mtp, .vision = vision_bytes };
+    return .{ .trunk = trunk +| embedCacheBytes(config, embed_bank), .mtp = mtp, .vision = vision_bytes };
 }
 
 /// What a streamed load of `config` keeps resident, for preflight sizing.
@@ -262,4 +262,63 @@ test "step5 load: streamed load keeps vision on by default and supports streamed
     try std.testing.expect(admission.streamedMtpHead(&config, .exl3_k4));
     try std.testing.expect(admission.streamedMtpHead(&config, .bf16_split));
     try std.testing.expect(!admission.streamedMtpHead(&config, .mxfp4_individual));
+}
+
+test "step5 load: streamedSplitFromCatalog, residentLoadBytesFromCatalog, and arch.memory_bill.catalogResidentSplit agree" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const c = try step5_config.parseText(@import("step5_fixtures.zig").config);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Build one tiny synthetic indexed checkpoint containing trunk, F32 sparse_indexer_w (halved to BF16 on load),
+    // unused ssmax_s, routed expert bank, vision conv1, and MTP layer 92.
+    const hdr =
+        \\{"model.embed_tokens.weight":{"dtype":"BF16","shape":[16],"data_offsets":[0,32]},
+        \\"model.layers.3.self_attn.sparse_indexer_w.weight":{"dtype":"F32","shape":[16],"data_offsets":[32,96]},
+        \\"model.layers.3.self_attn.ssmax_s":{"dtype":"F32","shape":[4],"data_offsets":[96,112]},
+        \\"model.layers.3.moe.gate_proj.weight":{"dtype":"BF16","shape":[2,4,4],"data_offsets":[112,176]},
+        \\"vision_model.conv1.weight":{"dtype":"BF16","shape":[8],"data_offsets":[176,192]},
+        \\"model.layers.92.eh_proj.weight":{"dtype":"BF16","shape":[12],"data_offsets":[192,216]}}
+    ;
+    const payload_len: usize = 216;
+    var raw = try a.alloc(u8, 8 + hdr.len + payload_len);
+    defer a.free(raw);
+    std.mem.writeInt(u64, raw[0..8], hdr.len, .little);
+    @memcpy(raw[8..][0..hdr.len], hdr);
+    @memset(raw[8 + hdr.len ..], 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = raw });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data =
+        \\{"weight_map":{
+        \\"model.embed_tokens.weight":"model-00001-of-00001.safetensors",
+        \\"model.layers.3.self_attn.sparse_indexer_w.weight":"model-00001-of-00001.safetensors",
+        \\"model.layers.3.self_attn.ssmax_s":"model-00001-of-00001.safetensors",
+        \\"model.layers.3.moe.gate_proj.weight":"model-00001-of-00001.safetensors",
+        \\"vision_model.conv1.weight":"model-00001-of-00001.safetensors",
+        \\"model.layers.92.eh_proj.weight":"model-00001-of-00001.safetensors"}}
+        ,
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var cat = try CheckpointCatalog.open(a, io, dir_path);
+    defer cat.deinit();
+
+    const cfg_streamed: ModelConfig = .{ .model_type = "step5_vl", .step5 = c, .has_vision = true, .expert_streaming = true };
+    const split_load = try streamedSplitFromCatalog(&cat, &cfg_streamed);
+    const split_cli = (try @import("arch.zig").memory_bill.catalogResidentSplit(a, &cat, &cfg_streamed, true, true, true, false)).?;
+    // embed (32) + F32 sparse_indexer_w halved (64 / 2 = 32) = 64 trunk; ssmax_s excluded; routed excluded when streamed; vision = 16; mtp = 24.
+    try std.testing.expectEqual(@as(u64, 64), split_load.trunk);
+    try std.testing.expectEqual(@as(u64, 16), split_load.vision);
+    try std.testing.expectEqual(@as(u64, 24), split_load.mtp);
+    try std.testing.expectEqual(split_load, split_cli);
+
+    // Resident mode adds routed expert bank (64 B): load residentLoadBytesFromCatalog matches CLI catalogResidentSplit sum.
+    const cfg_res: ModelConfig = .{ .model_type = "step5_vl", .step5 = c, .has_vision = true, .expert_streaming = false };
+    for ([_]bool{ false, true }) |vis| for ([_]bool{ false, true }) |mtp_on| {
+        const res_load = try residentLoadBytesFromCatalog(&cat, &cfg_res, vis, mtp_on);
+        const res_cli = (try @import("arch.zig").memory_bill.catalogResidentSplit(a, &cat, &cfg_res, false, vis, mtp_on, false)).?;
+        try std.testing.expectEqual(res_load, res_cli.trunk + res_cli.vision + res_cli.mtp);
+    };
 }

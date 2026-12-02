@@ -26,12 +26,12 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 | `src/spec_commit.zig` | Rank-2 arch-neutral shared commit, budget-cap, stop-prefix, acceptance probability/draw, prompt-lookup index, regime/round observation, and constraint-pending helpers |
 | `src/arch/drafter.zig` | Rank-1 zero-`anytype` `Drafter` union (`MtpHeadRef`) and history cache (`MtpCacheRef`): trunk-level head operations, `drafterDiag`, `stageBlock`, `nativeDflashEligible`, `reserveNativeDflash`, answered by each arch's `drafter` module |
 | `src/arch/spec_dispatch.zig` | Rank-6 zero-`anytype` speculation lifecycle dispatch seam keeping autoregressive MTP, parallel block drafters, and legacy DFlash2 split (`tickParadigm`, `soloStep`, `resumeAfterForced`, `observePlainTick`, `releasePending`, `detachForPlainBatch`, `finishSlot`, `nextDrafterRound`, `drafterResumeAfterForced`, `nextDflash`, `logNativeRoundStats`) |
-| `src/drafter_round.zig`, `src/drafter_rows.zig` | shared block-drafter round loop (`Rounds`: draft, verify, finish, rollback) and verify-width cost fitting (`drafter_rows`) for DSpark and DFly2 |
+| `src/drafter_round.zig`, `src/drafter_rows.zig` | shared drafter round loop (`Rounds`: draft, verify, finish, rollback) and verify-width cost fitting (`drafter_rows`) for DeepSeek DSpark, Hy4-Flash DFly2, and Step-5 MTP-3 |
 | `src/dflash_round.zig`, `src/dflash_policy.zig` | generic `.dflash2` round runner (Qwen3.8 and MiMo) and arch-parameterized verify-width / confidence policy (`MAX_ROWS = 16`, `CostLadder`, `DflashGateWindow`, `dflashSerialPrice`) |
 | `src/qwen4/qwen4_drafter.zig` | Flash-Next trunk-level drafters: in-checkpoint MTP `Head` / `Cache`, batched head-step hooks (`qwen4_mtp_batch.zig`), measured `.dflash2` `dflash_cost_ladder`, and `.dflash2` support |
 | `src/dsv41/dsv41_drafter.zig` | DeepSeek-V4.1 trunk-level drafter metadata (`drafterDiag`, `stageBlock`); Generator-level DSpark rounds live in `dsv41_dspark.zig` (`spec_rounds`) |
 | `src/hy4flash/hy4_drafter_head.zig`, `src/hy4flash/hy4_drafter.zig` | Hy4-Flash trunk-level drafter metadata (`hy4_drafter_head.zig`) and Generator-level DFly2 block rounds (`hy4_drafter.zig`, `spec_rounds`) |
-| `src/step5/step5_drafter_head.zig`, `src/step5/step5_drafter.zig` | Step-5 trunk-level drafter metadata (`step5_drafter_head.zig`, `uses_drafter_rounds`) and Generator-level MTP-3 rounds (`step5_drafter.zig`, `spec_rounds`) |
+| `src/step5/step5_drafter_head.zig`, `src/step5/step5_drafter.zig`, `src/step5/step5_mtp.zig` | Step-5 trunk-level drafter metadata (`step5_drafter_head.zig`, `uses_drafter_rounds`) and Generator-level native MTP-3 rounds (`step5_drafter.zig`, `spec_rounds`; `head_kind = .mtp`, 3 sliding-window MTP layers, `max_verify_rows = 4`, up to 3 drafts) on shared `drafter_round.Rounds` and `group_sched.Runtime` |
 | `src/spec_types.zig` | what the round, the policy, the sampler and the drafters share so none imports `generate.zig` or `scheduler.zig`: re-exports `spec_kind.zig` (`RoundOpts`, `Kind`, `SpecDisableReason`, `MtpEvCosts`, `MtpCostSurface`, `ResumeOutcome`) and `spec_cost_gate.zig` (`MtpPriceWindow`, `MtpAdaptive`), plus `EvSeed`, `MtpRoundPlan`, `MtpTrace`, `MtpRegime`, `MtpHistStash`, `MtpPreDraft`, `CommittedArgmax`, `verifyArgmax`, `verifyRows2d`, `isEosId`, `readEnvBool` |
 | `src/mtp_policy.zig` | adaptive serial/MTP, regime, EV plan and cost table, depth caps, draft-sampling policy (`mtp_policy.*` free functions over `*Generator`) |
 | `src/mtp_round.zig` | round chain build and dispatch, batched accept graphs, serial ticks, group verify (`mtp_round.*` free functions over `*Generator`) |
@@ -39,8 +39,8 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 ## The drafter seam
 
 - `Drafter` (`generate.MtpHeadRef`) wraps a union the registry builds: one prong per registered arch whose
-  `drafter` declares a `Head` (Flash-Next's in-checkpoint head, MiMo's trained heads, and the block drafters, DeepSeek's
-  DSpark and Hy4-Flash's DFly2, unrelated drafters with no head to step). `Drafter.Cache` (`MtpCacheRef`) is the per-request committed history of the arches that
+  `drafter` declares a `Head` (Flash-Next's in-checkpoint head, MiMo's trained heads, and the `drafter_rounds` drafters — DeepSeek's
+  DSpark, Hy4-Flash's DFly2, and Step-5's MTP-3, which declares `head_kind = .mtp` and runs on `drafter_round.Rounds` + `group_sched.Runtime` rather than `mtp_round.zig`, distinguished via `Drafter.usesDrafterRounds()`). `Drafter.Cache` (`MtpCacheRef`) is the per-request committed history of the arches that
   declare a `Cache`. Each operation (`forward`, `appendHistory`, `canRerankDrafts`, `draftSelect`, `draftShortlist`,
   `costSurface`, `dflashCostLadder`, `evSeed`, `setEvSeed`, `moduleOwned`, `makeCache`, `destroyHead`) is answered by the arch's
   `src/<arch>/<arch>_drafter.zig`, published as `drafter` in its `arch.zig`; an operation the module omits has the
@@ -72,7 +72,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
   are not exclusive, and `qwen4MtpResetOwned` (on `QsaHistoryGap` retry, after releasing the retrying slot's own
   `legacy_gen`) leaves the shared module untouched whenever a sibling slot still owns `mtp_owner`.
 - `--no-mtp` gates the IN-CHECKPOINT head too (`entry.mtp` reads `mtpChoiceFor`, logged `[mtp] on|off (<source>)`);
-  an explicit `--mtp`/`--no-mtp` beats `model-settings.json` `mtp`. Under streaming (`admission.streamedMtpHead`), Qwen3.8 EXL3/STQ (`qwen4_exp` on `.exl3_k4`), DeepSeek-V4.1 (`deepseek_v41` on `.exl3_k4` and `.mxfp4_w123`, DSpark), and Hy4-Flash (`hy_v4_flash` on `.exl3_k4` and `.bf16_fused`, DFly2) keep their head/drafter resident by default ([engine-expert-streaming](engine-expert-streaming.md)); MiMo, GLM, and unsupported layouts (such as Qwen BF16 fused) resolve off.
+  an explicit `--mtp`/`--no-mtp` beats `model-settings.json` `mtp`. Under streaming (`admission.streamedMtpHead`), Qwen3.8 EXL3/STQ (`qwen4_exp` on `.exl3_k4`), DeepSeek-V4.1 (`deepseek_v41` on `.exl3_k4` and `.mxfp4_w123`, DSpark), Hy4-Flash (`hy_v4_flash` on `.exl3_k4` and `.bf16_fused`, DFly2), and Step-5 (`step5_vl` on `.exl3_k4` and `.bf16_split`, MTP-3) keep their head/drafter resident by default ([engine-expert-streaming](engine-expert-streaming.md)); MiMo, GLM, and unsupported layouts (such as Qwen BF16 fused) resolve off.
 - An MTP-off Qwen load (resident or streamed) never reads the head's `language_model.mtp.*` tensors
   (`loadWeightsFromOpenDirMode`'s `drop_mtp`), so a head stored as its own shard (`mtp-0.safetensors`, 1.18 GiB on Sushi-STQ-2.75bpw)
   costs no transient and the bill (`indexedResidentSplit`, `mtp_on`) matches. Nothing turns the head on afterwards: a request's

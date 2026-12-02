@@ -242,7 +242,9 @@ pub const gate_up_source: [:0]const u8 =
     \\        // Exact BF16 intermediate barrier matching PyTorch Step5MoE gate_proj/up_proj -> clamped_swiglu.
     \\        const float gf = static_cast<float>(static_cast<bfloat16_t>(g_res[v][tm]));
     \\        const float uf = static_cast<float>(static_cast<bfloat16_t>(u_res[v][tm]));
-    \\        float s = gf / (1.0f + metal::exp(-gf));
+    \\        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(gf)));
+    \\        const float sig = (gf < 0.0f) ? y : (1.0f - y);
+    \\        float s = gf * sig;
     \\        float u = uf;
     \\        if (lim > 0.0f) {
     \\          s = metal::min(s, lim);

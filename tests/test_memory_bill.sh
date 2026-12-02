@@ -136,6 +136,96 @@ with open(os.path.join(sb, "model.safetensors.index.json"), "w") as f:
         "model.language_model.layers.1.mlp.experts.down_proj": shard,
         "model.visual.patch_embed.bias": shard,
     }}, f)
+
+# 3. Step-5 synthetic static-bill fixture (bf16_split routed experts + vision + MTP + F32 sparse_indexer_w)
+s5 = os.path.join(work, "step5-tiny")
+os.makedirs(s5)
+with open(os.path.join(s5, "config.json"), "w") as f:
+    json.dump({
+        "model_type": "step5_vl",
+        "image_token_id": 1000,
+        "text_config": {
+            "model_type": "step5",
+            "vocab_size": 1024,
+            "eos_token_id": 2,
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 3,
+            "rms_norm_eps": 1e-5,
+            "num_attention_heads": 8,
+            "num_attention_groups": 2,
+            "head_dim": 192,
+            "sliding_window": 16,
+            "layer_types": ["sliding_attention", "full_attention", "sliding_attention"],
+            "rope_theta": [10000.0, 10000000.0, 10000.0],
+            "partial_rotary_factors": [1.0, 0.3333333333333333, 1.0],
+            "use_head_wise_attn_gate": True,
+            "num_nextn_predict_layers": 1,
+            "use_moe": True,
+            "moe_intermediate_size": 128,
+            "share_expert_dim": 128,
+            "moe_num_experts": 4,
+            "moe_top_k": 2,
+            "moe_layer_list": [1],
+            "moe_layers_enum": "1",
+            "use_moe_router_bias": True,
+            "swiglu_limits": [7.0, 7.0, 7.0, 7.0],
+            "swiglu_limits_shared": [7.0, 7.0, 7.0, 7.0],
+            "max_position_embeddings": 16384,
+            "moe_router_scaling_factor": 3.0,
+            "sparse_config": {
+                "enabled": True,
+                "proxy_dim": 64,
+                "sparse_indexer_rope_dim": 32,
+                "sparse_indexer_use_rope": True,
+                "sparse_indexer_num_heads": 8,
+                "sparse_indexer_num_k_heads": 1,
+                "num_provider_groups": 2,
+                "topk": 16,
+                "region_block_size": 8,
+                "apply_to_layer_types": ["full_attention"],
+            },
+        },
+        "vision_config": {
+            "model_type": "perception_encoder",
+            "image_size": 112,
+            "patch_size": 14,
+            "width": 128,
+            "layers": 2,
+            "heads": 4,
+            "mlp_inter": 256,
+            "use_cls_token": False,
+            "use_ln_post": False,
+        },
+    }, f)
+s5_trunk_b = 12 * 1024 * 1024
+s5_idx_f32_b = 2 * 1024 * 1024  # F32 sparse_indexer_w halved to 1 MiB BF16 on load
+s5_vis_b = 3 * 1024 * 1024
+s5_mtp_b = 2 * 1024 * 1024
+s5_gu_b = 4 * 128 * 256 * 2
+s5_dn_b = 4 * 256 * 128 * 2
+s5_shard = "model-00001-of-00001.safetensors"
+write_st(os.path.join(s5, s5_shard), [
+    ("model.embed_tokens.weight", "BF16", [s5_trunk_b // 2], s5_trunk_b),
+    ("model.layers.1.self_attn.sparse_indexer_w.weight", "F32", [s5_idx_f32_b // 4], s5_idx_f32_b),
+    ("model.layers.1.self_attn.ssmax_s", "F32", [8], 32),
+    ("model.layers.1.moe.gate_proj.weight", "BF16", [4, 128, 256], s5_gu_b),
+    ("model.layers.1.moe.up_proj.weight", "BF16", [4, 128, 256], s5_gu_b),
+    ("model.layers.1.moe.down_proj.weight", "BF16", [4, 256, 128], s5_dn_b),
+    ("vision_model.conv1.weight", "BF16", [s5_vis_b // 2], s5_vis_b),
+    ("model.layers.3.eh_proj.weight", "BF16", [s5_mtp_b // 2], s5_mtp_b),
+])
+with open(os.path.join(s5, "model.safetensors.index.json"), "w") as f:
+    json.dump({"weight_map": {
+        "model.embed_tokens.weight": s5_shard,
+        "model.layers.1.self_attn.sparse_indexer_w.weight": s5_shard,
+        "model.layers.1.self_attn.ssmax_s": s5_shard,
+        "model.layers.1.moe.gate_proj.weight": s5_shard,
+        "model.layers.1.moe.up_proj.weight": s5_shard,
+        "model.layers.1.moe.down_proj.weight": s5_shard,
+        "vision_model.conv1.weight": s5_shard,
+        "model.layers.3.eh_proj.weight": s5_shard,
+    }}, f)
 PY
 
 echo "=== test_memory_bill.sh ==="
@@ -234,6 +324,48 @@ assert d["admission"]["fits"] is False
 assert d["admission"]["refusal_reason"]
 assert d["admission"]["min_budget_gb"] is not None
 ' "$SB_TIGHT" && echo 1 || echo 0)"
+
+# 6. Step-5 synthetic static-bill fixture: halved F32 sparse_indexer_w, skipped ssmax_s,
+#    vision/MTP toggle accounting, kv-quant shrinking per-token KV, and tight-budget refusal.
+S5_FULL="$("$BIN" memory-bill "$WORK/step5-tiny" --vision --mtp --kv-quant 8 --json 2>/dev/null)"
+RC=$?
+check "step5 fixture (--vision --mtp --kv-quant 8) exits 0" "$([ "$RC" -eq 0 ] && echo 1 || echo 0)"
+check "step5 json verifies cooler_static_bill, halved F32 sparse_indexer_w, vision, and MTP weights" "$(python3 -I -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["engine"] == "cooler_static_bill", d["engine"]
+assert d["admission"]["fits"] is True, d["admission"]
+assert d["vision"] is True
+# 12 MiB embed + 1 MiB halved F32 sparse_indexer_w (2 MiB on disk -> 1 MiB BF16); ssmax_s skipped; routed experts streamed.
+assert d["breakdown"]["weights_trunk_bytes"] == 13 * 1024 * 1024, d["breakdown"]["weights_trunk_bytes"]
+assert d["breakdown"]["weights_vision_bytes"] == 3 * 1024 * 1024, d["breakdown"]["weights_vision_bytes"]
+assert d["breakdown"]["weights_mtp_bytes"] == 2 * 1024 * 1024, d["breakdown"]["weights_mtp_bytes"]
+assert d["admission"]["admitted_chunk_rows"] >= 512
+' "$S5_FULL" && echo 1 || echo 0)"
+
+S5_STRIP="$("$BIN" memory-bill "$WORK/step5-tiny" --no-vision --no-mtp --kv-quant 4 --json 2>/dev/null)"
+RC=$?
+check "step5 fixture (--no-vision --no-mtp --kv-quant 4) exits 0" "$([ "$RC" -eq 0 ] && echo 1 || echo 0)"
+check "step5 --no-vision --no-mtp zeroes vision/MTP weights and --kv-quant 4 shrinks kv_bytes_per_token" "$(python3 -I -c '
+import json, sys
+full = json.loads(sys.argv[1])
+strip = json.loads(sys.argv[2])
+assert strip["vision"] is False
+assert strip["breakdown"]["weights_vision_bytes"] == 0, strip["breakdown"]
+assert strip["breakdown"]["weights_mtp_bytes"] == 0, strip["breakdown"]
+assert strip["breakdown"]["kv_bytes_per_token"] < full["breakdown"]["kv_bytes_per_token"], (strip["breakdown"], full["breakdown"])
+' "$S5_FULL" "$S5_STRIP" && echo 1 || echo 0)"
+
+S5_TIGHT="$("$BIN" memory-bill "$WORK/step5-tiny" --memory-budget-gb 0.1 --no-vision --no-mtp --json 2>/dev/null)"
+RC=$?
+check "step5 tight --memory-budget-gb refusal exits 1" "$([ "$RC" -eq 1 ] && echo 1 || echo 0)"
+check "step5 tight --memory-budget-gb refusal reports reason and min_budget_gb" "$(python3 -I -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["admission"]["fits"] is False
+assert d["admission"]["refusal_reason"]
+assert d["admission"]["min_budget_gb"] is not None
+' "$S5_TIGHT" && echo 1 || echo 0)"
 
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

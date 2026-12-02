@@ -13,6 +13,7 @@ const source = @import("source.zig");
 const dsv41 = @import("dsv41.zig");
 const hy4 = @import("hy4.zig");
 const step5 = @import("step5.zig");
+const hessians = @import("hessians.zig");
 const trunk = @import("trunk.zig");
 const trunk_stq = @import("trunk_stq.zig");
 const vision_affine = @import("vision_affine.zig");
@@ -70,7 +71,7 @@ pub const Options = struct {
     calib: []const u8 = "",
     calib_tokens: u32 = 65536,
     calib_ids: []const u8 = "",
-    /// A DeepSeek-V4.1 calibration capture's `calib/` directory.
+    /// A DeepSeek-V4.1, Hy4-Flash, or Step-5 calibration capture's `calib/` directory.
     capture: []const u8 = "",
     calib_windows: []const u8 = "",
     rate_plan: []const u8 = "",
@@ -81,9 +82,9 @@ pub const Options = struct {
     /// Null when the command line does not say: `--target-boundaries` then implies the compensated target.
     target: ?Target = null,
     resuming: bool = false,
-    /// Hy4-Flash only: random trellis codes and RMS-matched scales, no calibration (a dev pack).
+    /// Hy4-Flash and Step-5 only: random trellis codes and RMS-matched scales, no calibration (a dev pack).
     synthetic_codes: bool = false,
-    /// Hy4-Flash only: every bank rounded against an identity Hessian (no calibration capture).
+    /// Hy4-Flash and Step-5 only: every bank rounded against an identity Hessian (no calibration capture).
     identity_hessian: bool = false,
     trunk_bits: ?u32 = null,
     trunk_group: ?u32 = null,
@@ -171,8 +172,9 @@ pub const USAGE =
     \\                        with --trunk stq, the trunk's table (default
     \\                        spec1-w15, the only one the trunk serves)
     \\  --trunk-k <4|5|6>     with --trunk stq, the rate of the trunk banks in bits
-    \\                        per weight (default 4; Hy4-Flash: 6, the head and
-    \\                        embedding included); lm_head is otherwise always K6
+    \\                        per weight (default 4; Hy4-Flash and Step-5: 6, the
+    \\                        head and embedding included); lm_head is otherwise
+    \\                        always K6
     \\  --drafter-k <4|5|6>   Hy4-Flash and DeepSeek-V4.1 only: the rate of the
     \\                        drafter's banks (DFly2, DSpark's trunk) in bits per
     \\                        weight (default: the trunk's rate)
@@ -187,11 +189,11 @@ pub const USAGE =
     \\  --calib-ids <file>    calibration token ids (little-endian u32), cut into
     \\                        the windows of --calib-windows (JSON lengths)
     \\  --calib-windows <file>
-    \\  --capture <dir>       DeepSeek-V4.1 and Hy4-Flash: the calib/ directory of
-    \\                        a layer-major calibration capture (rows, routes and
-    \\                        trunk sums); the experts default to PAIR1, the
-    \\                        trunk is SPEC1 at --trunk-k (default 4; Hy4-Flash:
-    \\                        6), the head K6
+    \\  --capture <dir>       DeepSeek-V4.1, Hy4-Flash and Step-5: the calib/
+    \\                        directory of a layer-major calibration capture (rows,
+    \\                        routes and trunk sums); the experts default to PAIR1,
+    \\                        the trunk is SPEC1 at --trunk-k (default 4;
+    \\                        Hy4-Flash and Step-5: 6), the head K6
     \\  --trunk <mode>        how the trunk's linears are rounded: gptq (default)
     \\                        rounds each by GPTQ on its inputs as the quantized
     \\                        model computes them, layer by layer, in the
@@ -235,24 +237,25 @@ pub const USAGE =
     \\                        least 1; above the core count it is the core count
     \\                        (default: all cores); the pack bytes do not
     \\                        depend on it
-    \\  --synthetic-codes     Hy4-Flash only, a dev pack: every trellis bank gets
-    \\                        random codes and scales matched to its source
-    \\                        tensor's RMS, with no calibration or search; the
-    \\                        pack is the real format and its config says
+    \\  --synthetic-codes     Hy4-Flash and Step-5 only, a dev pack: every trellis
+    \\                        bank gets random codes and scales matched to its
+    \\                        source tensor's RMS, with no calibration or search;
+    \\                        the pack is the real format and its config says
     \\                        "synthetic": true. Needs --expert-codebook
     \\                        stq-pair1; the trunk, drafter, embedding and head
     \\                        are SPEC1 K6
-    \\  --identity-hessian    Hy4-Flash only, a correctness fixture: every bank is
-    \\                        rounded by LDLQ and the trellis search against an
-    \\                        identity Hessian, with no calibration capture; the
-    \\                        config's quant blocks say "hessian": "identity"
+    \\  --identity-hessian    Hy4-Flash and Step-5 only, a correctness fixture:
+    \\                        every bank is rounded by LDLQ and the trellis search
+    \\                        against an identity Hessian, with no calibration
+    \\                        capture; the config's quant blocks say
+    \\                        "hessian": "identity"
     \\  --resume              continue an interrupted conversion in --out
     \\  -h, --help            print this text
     \\
     \\vision-affine8:
-    \\  Writes a copy of a Hy4-Flash pack whose vision tower is MLX affine 8
-    \\  (model-vision.safetensors, config "vision_quant"). --model is the pack;
-    \\  --out a new folder on the same volume: the pack's other files are
+    \\  Writes a copy of a Hy4-Flash or Step-5 pack whose vision tower is MLX
+    \\  affine 8 (model-vision.safetensors, config "vision_quant"). --model is the
+    \\  pack; --out a new folder on the same volume: the pack's other files are
     \\  cloned. The pack itself is not changed.
     \\
 ;
@@ -744,7 +747,7 @@ fn printConvertError(err: anyerror, context: []const u8) void {
 /// that arch's writer or refused by name before anything runs.
 fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
     if ((opts.synthetic_codes or opts.identity_hessian) and arch != .hy_v4_flash and arch != .step5_vl)
-        return "Hy4CodesOnly (--synthetic-codes and --identity-hessian write Hy4-Flash and Step-5 packs only)";
+        return "DevCodesUnsupported (--synthetic-codes and --identity-hessian write Hy4-Flash and Step-5 packs only)";
     if (opts.drafter_rate != null and arch != .hy_v4_flash and arch != .deepseek_v41)
         return "DrafterKUnsupported (--drafter-k sets the drafter's rate of Hy4-Flash and DeepSeek-V4.1)";
     if (opts.drafter_experts_n != null and arch != .deepseek_v41)
@@ -916,6 +919,12 @@ fn convertStep5(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
             return error.Step5ExpertCodec;
         },
     };
+    if (opts.capture.len > 0 or opts.identity_hessian) {
+        hessians.ensureTf32Off() catch |err| {
+            printOut("sushi convert: {s} (step5_vl requires MLX_ENABLE_TF32=0 for lossless FP32 Gram arithmetic)\n", .{@errorName(err)});
+            return err;
+        };
+    }
     var only = std.ArrayList(u32).empty;
     defer only.deinit(allocator);
     if (std.c.getenv("SUSHI_ENCODER_STEP5_LAYERS")) |raw| {
@@ -943,9 +952,9 @@ fn convertStep5(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_a
         return err;
     };
     const secs = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / 1e9;
-    printOut("wrote pack {s} into {s} in {d:.1} s: {d} expert layers ({d} rate groups), {d} trunk banks, {d} tensors as stored, {d} MTP tensors skipped, {d} bytes written\n", .{ summary.revision(), opts.out, secs, summary.expert_layers, summary.expert_groups, summary.trunk_banks, summary.stored, summary.skipped_mtp, summary.bytes_written });
-    if (opts.resuming) printOut("resumed: kept {d} expert layers and {d} trunk or globals shards of {s}\n", .{ summary.experts_resumed, summary.units_resumed, summary.revision() });
-    if (opts.capture.len > 0) printOut("against the identity: {d} banks the capture taps no input of (the embedding), {d} banks under {d} rows\n", .{ summary.untapped_banks, summary.short_banks, step5.default_min_rows });
+    printOut("wrote pack {s} into {s} in {d:.1} s: {d} expert layers ({d} rate groups), {d} trunk banks, {d} MTP layers, {d} tensors as stored, {d} MTP tensors skipped, {d} bytes written\n", .{ summary.revision(), opts.out, secs, summary.expert_layers, summary.expert_groups, summary.trunk_banks, summary.mtp_layers, summary.stored, summary.skipped_mtp, summary.bytes_written });
+    if (opts.resuming) printOut("resumed: kept {d} expert layers and {d} trunk, MTP or globals shards of {s}\n", .{ summary.experts_resumed, summary.units_resumed, summary.revision() });
+    if (opts.capture.len > 0) printOut("against the identity: {d} banks the capture taps no input of (the embedding, untapped MTP layers), {d} banks under {d} rows\n", .{ summary.untapped_banks, summary.short_banks, step5.default_min_rows });
 }
 
 const Dsv41Rates = struct { trunk: format.Rate, drafter: ?format.Rate, drafter_experts: format.Rate };
@@ -1386,6 +1395,15 @@ test "convert cli: --capture is refused on a source whose writer does not read i
     o.calib = "c.txt";
     for ([_]source.Arch{ .glm5_next, .mimo_v2, .step5_vl }) |arch|
         try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
+
+    // `--synthetic-codes` and `--identity-hessian` use an arch-neutral refusal code outside Hy4-Flash and Step-5.
+    for ([_]bool{ true, false }) |synth| {
+        o = .{ .synthetic_codes = synth, .identity_hessian = !synth };
+        for ([_]source.Arch{ .qwen4_exp, .glm5_next, .mimo_v2, .deepseek_v41 }) |arch|
+            try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "DevCodesUnsupported"));
+        try t.expect(archRefusal(o, .hy_v4_flash) == null);
+        try t.expect(archRefusal(o, .step5_vl) == null);
+    }
 }
 
 test "convert cli: ResumeNothingToResume and ResumePackComplete carry actionable hints" {

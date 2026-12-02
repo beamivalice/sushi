@@ -86,7 +86,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
 - Explicit prompts use the normal scheduler and chat request policy through a private loopback listener on an OS-assigned
   port. They never connect to an existing server or enter the REPL; the client is joined and the listener closes on exit.
 - `--think` enables thinking; `--think <word>` selects an effort the `--model` model's served effort table takes (built-in GLM low|high|max, with
-  `medium` served as `high` and `xhigh` as `max` and logged; Hy4-Flash off|high|max, with `low` and `medium` served as `high` under 2048/16384 caps, `xhigh` as `max`, `minimal` → `low`, `on` → `high`; Qwen off|low|medium|xhigh, with `high` and `max` served as `xhigh` and logged; MiMo off or any level as on; `/think` alike); another word fails with the accepted list and a
+  `medium` served as `high` and `xhigh` as `max` and logged; Hy4-Flash off|high|max, with `low` and `medium` served as `high` under 2048/16384 caps, `xhigh` as `max`, `minimal` → `low`, `on` → `high`; Step-5 low|medium|high, default `high`, with `xhigh`/`max` folded to `high` and thinking-off refused with 400; Qwen off|low|medium|xhigh, with `high` and `max` served as `xhigh` and logged; MiMo off or any level as on; `/think` alike); another word fails with the accepted list and a
   nonzero exit. Omission keeps the model default, one-shot and REPL alike. A model loaded on demand takes the word where it can, else keeps its own
   default ([server-http-apis](server-http-apis.md)).
 - MTP/KV settings, context, timeout, reasoning budgets, and sampling flags follow the serving policy, including
@@ -174,13 +174,13 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   with "port N is already in use"; the listener binds with SO_REUSEADDR only, so a racing second sushi fails its bind
   with the same message instead of co-binding. Guard: `tests/test_port_conflict.sh`.
 - The arch gate: the loader refuses any `model_type` outside `model.served_model_types` (the registry's list of every
-  registered type, `-Darchs` or not: `qwen4_exp`, `mimo_v2`, `glm5_next`, `deepseek_v41`, `hy_v4_flash`) by name
+  registered type, `-Darchs` or not: `qwen4_exp`, `mimo_v2`, `glm5_next`, `deepseek_v41`, `hy_v4_flash`, and experimental `step5_vl`) by name
   (`ArchitectureUnsupported` → 503). A registered type the build left out keeps its name in the refusal; the text lists
   the enabled archs in `gate_rank` order, each with its pack family from its `packs` slot. A checkpoint in an
   unsupported file format is refused by name (`ModelFormatUnsupported` → 503; `--model` exits); that text lists the
   enabled archs' types. A served arch off the supported list (MiMo, from 1.5.1) sets
   `ModelConfig.unsupported_note` at parse (and `guest = false` in `src/arch/registry.zig`), and the server logs that
-  `[load]` warning on every load; `hy4flash` also marks `guest = false`.
+  `[load]` warning on every load; `hy4flash` and `step5` also mark `guest = false`.
 - The pack-revision check is the first thing `loadWeightsForConfig` does after the arch gate, for every arch: a config
   that names `pack_revision` and a shard (MTP shards included) that carries another revision or none is refused
   `PackRevisionMixed` (503 `pack_revision_mixed`; the log names each file) before any weight bytes load
@@ -298,7 +298,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   flag's line. Only the kv_quant refusal is in `ModelRegistry.refusals` (a hand-edited file decides it, so the next
   load re-reads the file); a flag against an arch is fixed until restart, so it is not a stored retry.
 - **A save is judged against the resolved context**: a `max_kv_tokens` below the `--ctx-size` in force is refused naming the flag (`Fit.ctx_flag`, set from the launch lock in `settings_api.save`), as the next load would; so is a `yarn_factor` that leaves the window below it. The flag in force is judged before the file's `ctx_size` it outranks.
-- **Effort tables live under `"effort:<family>"`** (`qwen4_exp`, `deepseek_v41`, `glm5_next`, `hy_v4_flash`): `default` and one
+- **Effort tables live under `"effort:<family>"`** (`qwen4_exp`, `deepseek_v41`, `glm5_next`, `hy_v4_flash`, `step5_vl`): `default` and one
   object per effort word holding only the changed `offered`, `sends` and `cap` (shape, validation and precedence:
   [server-http-apis](server-http-apis.md#effort-tables)). Read once at start (`model_settings.loadEffortTables`, a bad
   field skipped with an `[effort]` line), replaced by a settings save at once, with no reload. Precedence: a request's
@@ -326,7 +326,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   (one parse and one range: a hand-edited `ssd_budget_gb` over 512 is unset to both). The server SSD and RAM defaults (`server_state.serverDiskCacheGb` / `serverRamCacheTenths`, resolved per model via `bills_policy.diskAskFor(config)` and `services.storage.currentDiskAskFor(config)`) are atomic: the settings POST
   writes them from a connection thread, and every load, cold loads and their checkpoint stride included, reads them at load time rather than a boot snapshot.
   A key that does not apply to an arch (`model_settings.applies`) is logged as ignored at load and listed as not applying by `GET /v1/settings`;
-  `ssd_prefetch` also logs that it is ignored on a DeepSeek or Hy4-Flash pack without STQ experts. `model_settings.Fit` (built by `arch_flags.settingsFit` from a loaded config, by the settings API from a stub's files) is the one set of facts behind `applies`, `limit` and `refuseEdits`; add a gate there, never in the page (`Fit.prefetch` is the arch's `ExpertStreamTraits.prefetch`; the arch that has a prefetcher also keeps no KV cache). A `kv_quant` file value GLM's latent cannot store (4) is dropped at stamping with a warning, never a refused load. `SUSHI_MODELS_DIR` is a test variable the engine does not read.
+  `ssd_prefetch` also logs that it is ignored on a DeepSeek, Hy4-Flash, or Step-5 pack whose layout does not support it. `model_settings.Fit` (built by `arch_flags.settingsFit` from a loaded config, by the settings API from a stub's files) is the one set of facts behind `applies`, `limit` and `refuseEdits`; add a gate there, never in the page (`Fit.prefetch` is the arch's `ExpertStreamTraits.prefetch`; the arch that has a prefetcher also keeps no KV cache). A `kv_quant` file value GLM's latent cannot store (4) is dropped at stamping with a warning, never a refused load. `SUSHI_MODELS_DIR` is a test variable the engine does not read.
 - **Prefix-cache 4-tier resolution**: both SSD (`prefix_cache_disk_gb`) and RAM (`prefix_cache_mem_gb`) resolve per model through `settings_resolve.resolvePrefixCache` (`flag > model_key > server_key > default`), and `--prefix-cache-disk` / `--prefix-cache-mem` lock both the server key and every model's own key in `GET /v1/settings` ([engine-prefix-cache](engine-prefix-cache.md#defaults)). The SSD tier is on by default (auto-sized per model up to 20 GiB) and RAM retention is off by default; each loaded model holds its own resolved plan and runtime budget in `ModelConfig.prefix_cache`.
 - A new per-model setting or launch flag follows this order, resolves through `settings_resolve`, carries its flag as
   `?T` through both load sites and cold loads, gets a row in the table test, and logs its resolved value with its

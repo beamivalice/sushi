@@ -396,10 +396,59 @@ def cpu_sparse_attention_decode(
     return out, lse
 
 
+def _cpu_fp32_sdpa_wrapper(orig_sdpa):
+    """Run CPU BF16 SDPA in FP32 and cast back, matching H200 CUDA FlashAttention/cuDNN SDPA.
+
+    PyTorch's CPU math SDPA keeps QK^T, softmax, and PV in BF16 (7-bit mantissa), introducing
+    ~2.8e-3 L2 drift per sliding-attention layer versus both CUDA FlashAttention and Metal FP32
+    online softmax.
+    """
+    def _cpu_fp32_sdpa(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        dropout_p: float = 0.0,
+        is_causal: bool = False,
+        scale: float | None = None,
+        enable_gqa: bool = False,
+    ) -> torch.Tensor:
+        if query.device.type == "cpu" and query.dtype == torch.bfloat16:
+            mask = attn_mask.float() if (attn_mask is not None and attn_mask.is_floating_point()) else attn_mask
+            return orig_sdpa(
+                query.float(),
+                key.float(),
+                value.float(),
+                attn_mask=mask,
+                dropout_p=dropout_p,
+                is_causal=is_causal,
+                scale=scale,
+                enable_gqa=enable_gqa,
+            ).to(query.dtype)
+        return orig_sdpa(
+            query,
+            key,
+            value,
+            attn_mask=attn_mask,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            scale=scale,
+            enable_gqa=enable_gqa,
+        )
+
+    _cpu_fp32_sdpa._step5_fp32_cpu = True  # type: ignore[attr-defined]
+    return _cpu_fp32_sdpa
+
+
 def load_upstream(release: Path):
     """Import `<release>/inference/{kernel,model,vision_encoder}.py` and patch CUDA kernels for CPU."""
     # Pre-import transformers before temporarily stubbing `triton`, so torch._dynamo sees the real environment.
     from transformers.modeling_utils import PreTrainedModel  # noqa: F401
+
+    if not getattr(torch.nn.functional.scaled_dot_product_attention, "_step5_fp32_cpu", False):
+        torch.nn.functional.scaled_dot_product_attention = _cpu_fp32_sdpa_wrapper(
+            torch.nn.functional.scaled_dot_product_attention
+        )
 
     inf_dir = str(release / "inference")
     if inf_dir not in sys.path:
@@ -710,7 +759,7 @@ def run_text_oracle(
                     if vis > topk:
                         vals = torch.sort(sc[g * seq_len + q, :vis], descending=True).values
                         gap = float(vals[topk - 1] - vals[topk])
-                        if gap <= 1e-3:
+                        if gap <= 5e-3:
                             margin_issues.append(f"prefill dsa l{li} g{g} q{q} gap={gap:.3e}")
         return packed, counts
 
@@ -731,7 +780,7 @@ def run_text_oracle(
                 for g in range(groups):
                     vals = torch.sort(sc[g, :vis], descending=True).values
                     gap = float(vals[topk - 1] - vals[topk])
-                    if gap <= 1e-3:
+                    if gap <= 5e-3:
                         margin_issues.append(f"decode step{phase['step']} dsa l{li} g{g} gap={gap:.3e}")
         return packed, counts
 
@@ -820,7 +869,7 @@ def run_text_oracle(
                             vals = torch.sort(scores, dim=-1, descending=True).values
                             k = moe_mod.top_k
                             min_gap = float((vals[:, k - 1] - vals[:, k]).min().item())
-                            if min_gap <= 1e-4:
+                            if min_gap <= 1e-3:
                                 margin_issues.append(f"moe l{li} step={phase['step']} gap={min_gap:.3e}")
                         return weights, ids
                     return wrapped
@@ -856,7 +905,7 @@ def run_text_oracle(
             for step in range(decode_steps):
                 phase["step"] = step
                 top2 = torch.topk(last_logits, 2)
-                if check_margins and float(top2.values[0] - top2.values[1]) <= 5e-2:
+                if check_margins and float(top2.values[0] - top2.values[1]) <= 0.12:
                     margin_issues.append(f"argmax step={step} gap={float(top2.values[0] - top2.values[1]):.3e}")
                 nxt = int(top2.indices[0].item())
                 decode_ids.append(nxt)
@@ -1138,8 +1187,14 @@ def _run_mtp_chain(
         lg = ly.compute_logits(h_k[-1:])
         top2 = torch.topk(lg[0], 2)
         gap = float(top2.values[0] - top2.values[1])
-        if check_margins and gap <= 5e-2:
+        if check_margins and gap <= 0.12:
             margin_issues.append(f"mtp_k={k} seq={seq_len} gap={gap:.3e}")
+        if check_margins:
+            p0 = float(torch.softmax(lg[0], dim=-1)[top2.indices[0]].item())
+            t0_bf16 = top2.values[0].to(torch.bfloat16)
+            ulp = float((torch.nextafter(t0_bf16, torch.tensor(float("inf"), dtype=torch.bfloat16)) - t0_bf16).float().item())
+            if p0 * (1.0 - p0) * ulp > 8e-3:
+                margin_issues.append(f"mtp_k={k} seq={seq_len} conf_sens={p0 * (1.0 - p0) * ulp:.3e}")
         d_next = int(top2.indices[0].item())
         draft_ids.append(d_next)
         tok_tail.append(d_next)
@@ -1188,6 +1243,13 @@ def run_mtp_oracle(
             mmod, model, mtp, prompt_ids[-1:], h_target, t1, check_margins=check_margins
         )
         issues.extend(f"solo_{x}" for x in m_solo)
+
+        # 2b. Partial warm-up (P = 2) margins so heterogeneous `draftBatch` tests stay off cliffs.
+        if check_margins and prompt_ids.shape[0] >= 3:
+            _, m_p2 = _run_mtp_chain(
+                mmod, model, mtp, prompt_ids[:2], h_target_all[:2], int(prompt_ids[2].item()), check_margins=True
+            )
+            issues.extend(f"p2_{x}" for x in m_p2)
 
         # 3. Round 2 after committing 2 verified tokens (decode_ids[0..2], decode_h[0..2]), drafting from decode_ids[2].
         r2_commit_ids = decode_ids[:2]
@@ -1309,7 +1371,7 @@ def dump_vision(mmod, kmod, out: Path) -> None:
             sys.exit(f"unexpected merged_image_embeds shape {tuple(merged.shape)}")
 
         # Multimodal prompt: 4 text tokens + 6 <im_patch> placeholders + 10 text tokens = 20 tokens.
-        for draw in range(30):
+        for draw in range(200):
             gd = torch.Generator().manual_seed(SEED + 3000 + draw)
             head = torch.randint(3, min(tc.vocab_size, cfg.image_token_id), (4,), generator=gd, dtype=torch.long)
             head[0] = 0
@@ -1328,7 +1390,7 @@ def dump_vision(mmod, kmod, out: Path) -> None:
                             logits = torch.nn.functional.linear(h.float(), moe_mod.gate.weight.float())
                             scores = torch.sigmoid(logits) + moe_mod.router_bias.view(1, -1)
                             vals = torch.sort(scores, dim=-1, descending=True).values
-                            if float((vals[:, moe_mod.top_k - 1] - vals[:, moe_mod.top_k]).min().item()) <= 1e-4:
+                            if float((vals[:, moe_mod.top_k - 1] - vals[:, moe_mod.top_k]).min().item()) <= 5e-4:
                                 router_ok["ok"] = False
                             return o(h)
                         return chk
@@ -1347,7 +1409,7 @@ def dump_vision(mmod, kmod, out: Path) -> None:
                 ok = router_ok["ok"]
                 for _ in range(MM_DECODE_STEPS):
                     top2 = torch.topk(last_logits, 2)
-                    if float(top2.values[0] - top2.values[1]) <= 5e-2:
+                    if float(top2.values[0] - top2.values[1]) <= 0.12:
                         ok = False
                         break
                     nxt = int(top2.indices[0].item())
@@ -1399,7 +1461,7 @@ def build_pack_and_text_oracle(mmod, kmod, rel: Path, out: Path, geometry: str, 
     cfg = mmod.config_from_dict(tiny)
     tc = cfg.text_config
 
-    for seed in range(SEED, SEED + 50):
+    for seed in range(SEED, SEED + 400):
         torch.manual_seed(seed)
         g = torch.Generator().manual_seed(seed)
         model = mmod.Step5ForConditionalGeneration(cfg).eval()
@@ -1421,7 +1483,7 @@ def build_pack_and_text_oracle(mmod, kmod, rel: Path, out: Path, geometry: str, 
             break
         print(f"seed {seed} ({geometry}): retry (clamp_ok={clamp_ok}, issues={info['margin_issues'][:3]})")
     else:
-        sys.exit(f"no seed in 50 satisfied clamp hits + clean margins for {geometry}")
+        sys.exit(f"no seed in 400 satisfied clamp hits + clean margins for {geometry}")
 
     assert_mechanisms_discriminate(mmod, kmod, model, prompt, ref)
 
@@ -1429,7 +1491,7 @@ def build_pack_and_text_oracle(mmod, kmod, rel: Path, out: Path, geometry: str, 
     mtp_oracle: dict[str, torch.Tensor] | None = None
     extra_state: dict[str, torch.Tensor] | None = None
     if with_mtp:
-        for mseed in range(SEED + 700, SEED + 750):
+        for mseed in range(SEED + 700, SEED + 900):
             gm = torch.Generator().manual_seed(mseed)
             mtp_cand = Step5MtpRef(mmod, tc).eval()
             randomize_mtp(mtp_cand, gm)
@@ -1447,7 +1509,7 @@ def build_pack_and_text_oracle(mmod, kmod, rel: Path, out: Path, geometry: str, 
                 break
             print(f"mtp seed {mseed} ({geometry}): retry (issues={m_issues[:3]})")
         else:
-            sys.exit(f"no MTP seed in 50 satisfied clean argmax margins for {geometry}")
+            sys.exit(f"no MTP seed in 200 satisfied clean argmax margins for {geometry}")
 
     n_tensors = verify_and_save_checkpoint(model, tiny, rel, out, geometry, extra_state=extra_state)
 

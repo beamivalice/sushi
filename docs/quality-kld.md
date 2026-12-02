@@ -175,6 +175,22 @@ the per-piece run's byte for byte, across a resume from one into the other. The 
 Refused by name: a quantized latent,
 `--hidden-out`, `--imatrix-windows`, `--tokens` other than 1, a template, a missing budget.
 
+<a id="step5-kld"></a>
+### Step-5
+
+`kld capture` and `compare` run `step5_vl` through the generic streamed path on serve's RAM default (`step5_kld_capture.zig`), with exact routing over `bf16_split` (teacher) or `exl3_k4` (STQ student). Step-5's KV cache stores BF16 (`--kv-quant off|16`, the teacher default) and affine group-64 `kv8`, `kv6`, and `kv4` (`step5_flags.storesKv`), so all four widths capture and compare. Refused by name before load (`step5_kld_capture.refuse`): unsupported KV widths (`Step5KvQuantUnsupported`), `--qwen-gdn 16` (`Step5HasNoQwenGdnState`), `--hidden-out` / `SUSHI_HIDDEN_OUT` (`Step5HiddenCaptureUnsupported`), `SUSHI_IMATRIX_OUT` (`Step5ImatrixCaptureUnsupported`), `--expert-pick-tolerance` (`Step5ExpertPickToleranceUnsupported`), and `--drop-expert` (`Step5DropExpertUnsupported`). `capture` refuses `--expert-cache-bias`; `compare --expert-cache-bias n` accepts it on decode steps.
+
+**TF32 enforcement (`step5_kld_capture.beforeLoad`):** on a NAX GPU, MLX and Cooler execute f32 matmuls on TF32 tiles unless `MLX_ENABLE_TF32=0`, which is read once per process. Before load, `beforeLoad` sets `MLX_ENABLE_TF32=0` when unset, refuses any non-zero value (`Step5KldNeedsTf32Off`), and refuses a process where MLX already read TF32 enabled (`Step5KldTf32AlreadyRead`), keeping FP32 residuals, router matmuls, and Gram sums lossless. Full-checkpoint KLD numbers are pending an official Step-5 STQ pack; the pipeline is verified end to end on `STEP5_BF16_TINY_STQ` / `STEP5_STQ_TINY` (`./tests/test_step5_pack_recipe.sh`).
+
+<a id="step5-capture"></a>
+### Step-5 calibration capture (layer-major)
+
+`--layer-major --tokens 1 --no-template` on a `step5_vl` BF16 checkpoint (`src/step5/step5_layer_major.zig`) runs W windows (up to `batch_cap = 128`, sized to the remaining RAM budget above `captureFloor` using the real longest prompt window) layer by layer over the single FP32 residual stream, disabling `expert_union_within_cache` so each MoE layer (`3..90`) pins its full 352-expert `bf16_split` union once per batch:
+- `mlp-in-LL.{bf16,f32}`, `route-LL.u16`, `route-w-LL.f32`: MoE layer inputs, top-8 picks, and weights.
+- `trunk-LL.safetensors` / `trunk-head.safetensors`: folded `x x^T` Grams for all tapped trunk, shared-expert, dense-MLP, and head projections.
+- `head-in.f32` (opt-in `SUSHI_STEP5_HEAD_ROWS=1`, plus `SUSHI_STEP5_CAPTURE_LEAN=1` to write only tokens, windows, fixture, layout, and `head-in.f32` while skipping per-layer MLP rows, routes, and Grams; mode is bound into the manifest).
+- Refused by name (`step5_kld_capture.accepts`): quantized KV (`Step5LayerMajorNeedsBf16Kv`), `--tokens` other than 1 (`Step5LayerMajorNeedsOneRow`), `--hidden-out`, `--imatrix-windows`, `SUSHI_IMATRIX_OUT`, and template / `--mtp` / non-zero wired margin (`Step5CaptureNeedsLosslessStreaming`).
+
 <a id="dsv41-capture"></a>
 ### DeepSeek-V4.1 calibration capture (layer-major)
 

@@ -18,8 +18,8 @@
 //!
 //! 2. Live Cooler isolation: live Cooler bill/warm/config/media/sched modules (`src/static_bill.zig`,
 //!    `src/cooler_warm.zig`, `src/group_sched.zig`, `src/prefill_job.zig`, all non-test files under
-//!    `src/hy4flash/` and `src/qwen4/`, `src/dsv41/dsv41_{bill,borrow,config}.zig`, and non-test
-//!    scopes of other `src/dsv41/` production files) must never `@import` `src/bills_mlx.zig`.
+//!    `src/hy4flash/`, `src/qwen4/`, and `src/step5/`, `src/dsv41/dsv41_{bill,borrow,config}.zig`, and
+//!    non-test scopes of other `src/dsv41/` production files) must never `@import` `src/bills_mlx.zig`.
 //!
 //! 3. Zero forwarder shims in `src/bills.zig`: top-level `pub const` re-exports and single-call
 //!    `pub fn` forwarder wrappers delegating directly to a bills leaf (`bills_{machine,refusal,
@@ -128,6 +128,7 @@ fn coolerMlxGuard(path: []const u8) CoolerMlxGuard {
     if (rule.testFile(path)) return .none;
     if (std.mem.startsWith(u8, path, "src/hy4flash/")) return .strict;
     if (std.mem.startsWith(u8, path, "src/qwen4/")) return .strict;
+    if (std.mem.startsWith(u8, path, "src/step5/")) return .strict;
     if (std.mem.startsWith(u8, path, "src/dsv41/")) return .non_test_only;
     return .none;
 }

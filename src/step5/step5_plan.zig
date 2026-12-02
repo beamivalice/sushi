@@ -26,6 +26,21 @@ const Drafter = step5_mtp.Drafter;
 const joined_rows_max: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
 pub const max_group_templates: usize = 48;
 
+// Compile-time single-source pins: `step5_bill.zig` stays strictly MLX-free (host tier), so every shared
+// bill/storage constant is locked to its storage/prefix/sched definition here.
+comptime {
+    const step5_bill = @import("step5_bill.zig");
+    const step5_store = @import("step5_store.zig");
+    const step5_kv = @import("step5_kv.zig");
+    const step5_prefix = @import("step5_prefix.zig");
+    std.debug.assert(step5_bill.rows_grow_div == step5_store.rows_grow_div);
+    std.debug.assert(step5_bill.max_verify_rows == @as(u64, @intCast(fwd.verify_rows_max)));
+    std.debug.assert(step5_bill.max_mtp_layers == step5_mtp.max_layers);
+    std.debug.assert(step5_bill.kv_group_size == step5_kv.group_size);
+    std.debug.assert(step5_bill.live_point_cap == step5_model.live_point_cap);
+    std.debug.assert(step5_bill.point_slots == step5_model.live_point_cap + step5_prefix.record_point_cap);
+}
+
 /// Maximum joined rows for a streamed Cooler load whose expert cache holds `slots` experts per layer:
 /// delegates to shared `arch/sched.streamedRowsCap`.
 pub fn streamedRowsCap(experts: usize, top_k: usize, slots: usize, hw_max: usize) usize {
@@ -697,7 +712,7 @@ pub fn record(
     // 3. Joined decode and joined-groups verify envelopes.
     if (p.joined > 1) {
         const j_depths = [_]usize{ deep_close_clamped, deep };
-        const max_plain = @min(p.joined, fwd.max_joined_slots);
+        const max_plain: usize = @min(p.joined, fwd.max_joined_slots);
         const plain_widths = [_]usize{ max_plain, p.joined };
         const n_plain: usize = if (p.joined > max_plain) 2 else 1;
         for (plain_widths[0..n_plain]) |jw| {
@@ -1076,8 +1091,8 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
             // Dry-warm every `17..=24` (`k=2`, `ns=8`) and `17..=20` (`k=1`, `ns=10`) row total in `draftBatch`
             // so `eh_proj` / `shared_head` row-32 INT8 PSOs compile dry before seal.
             if (p.joined > fwd.max_joined_slots and d.num_layers >= 2) {
-                const max_sl = @min(p.joined / 2, step5_mtp.max_batch_slots);
-                const ns3 = @min(max_sl, p.joined / @as(usize, @intCast(fwd.verify_rows_max)));
+                const max_sl: usize = @min(p.joined / 2, step5_mtp.max_batch_slots);
+                const ns3: usize = @min(max_sl, p.joined / @as(usize, @intCast(fwd.verify_rows_max)));
                 const n_use3 = if (ns3 >= 2) groupDraftWidth(d.num_layers, p.joined, ns3) else 0;
                 if (n_use3 >= 3 and ns3 * 3 > fwd.max_joined_slots) {
                     var widths3: [step5_mtp.max_batch_slots]u16 = @splat(@intCast(n_use3));
@@ -1100,7 +1115,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
                         bp.deinit();
                     }
                 }
-                const ns2 = @min(max_sl, p.joined / 3);
+                const ns2: usize = @min(max_sl, p.joined / 3);
                 const n_use2 = if (ns2 >= 2) groupDraftWidth(d.num_layers, p.joined, ns2) else 0;
                 if (n_use2 >= 2 and ns2 * 2 > fwd.max_joined_slots) {
                     var widths2: [step5_mtp.max_batch_slots]u16 = @splat(@intCast(n_use2));
@@ -1126,7 +1141,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
     }
     if (p.joined > 1) {
         const j_depth = @min(1, p.reach -| 1);
-        const max_plain = @min(p.joined, fwd.max_joined_slots);
+        const max_plain: usize = @min(p.joined, fwd.max_joined_slots);
         for (2..max_plain + 1) |jw| {
             for ([_]bool{ false, true }) |nax| {
                 if (nax and (jw <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !exl3.kernels.gemmNaxOn())) continue;
@@ -1163,11 +1178,11 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
         }
         if (p.drafter != null and p.joined >= 4) {
             const v_max: usize = @intCast(fwd.verify_rows_max);
-            const max_sl = @min(p.joined / 2, step5_mtp.max_batch_slots);
+            const max_sl: usize = @min(p.joined / 2, step5_mtp.max_batch_slots);
             var g_buf: [fwd.max_joined_slots]u16 = undefined;
             // Cover exact-NAX `4x4=16` boundary plus every `17..=p.joined` grouped verify width (`8x4=32`, `16x2=32`, etc.).
             if (p.joined >= fwd.max_joined_slots) {
-                const ns4 = @min(max_sl, fwd.max_joined_slots / v_max);
+                const ns4: usize = @min(max_sl, fwd.max_joined_slots / v_max);
                 if (ns4 >= 2) {
                     @memset(g_buf[0..ns4], @intCast(v_max));
                     for ([_]bool{ false, true }) |nax| {
@@ -1492,7 +1507,7 @@ pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
 
 pub fn joinedGroupProbeSlots(joined: usize, out: *[joined_rows_max]usize) []usize {
     if (joined < 4) return out[0..0];
-    const max_sl = @min(joined / 2, step5_mtp.max_batch_slots);
+    const max_sl: usize = @min(joined / 2, step5_mtp.max_batch_slots);
     var n: usize = 0;
     for (2..max_sl + 1) |sl| {
         out[n] = sl;
@@ -1805,7 +1820,7 @@ test "step5 plan: joined-groups verify templates and batched draft widths stay b
     var probe_slots_buf: [joined_rows_max]usize = undefined;
     for (4..joined_rows_max + 1) |joined| {
         const valid = joinedGroupProbeSlots(joined, &probe_slots_buf);
-        const max_sl = @min(joined / 2, step5_mtp.max_batch_slots);
+        const max_sl: usize = @min(joined / 2, step5_mtp.max_batch_slots);
         try t.expectEqual(max_sl - 1, valid.len);
         for (valid) |sl| {
             var templates: [max_group_templates][joined_rows_max]u16 = undefined;

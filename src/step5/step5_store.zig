@@ -154,6 +154,7 @@ pub const SlidingState = struct {
 
     /// Pre-allocates ring buffers via `mlx_pages.ringBuffer` so forwards allocate zero state.
     pub fn reserve(self: *SlidingState, s: mlx.mlx_stream) !void {
+        if (self.kv_cfg.isQuant() and self.head_dim % 64 != 0) return error.Step5KvWidthUnsupported;
         const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
         defer if (owned) |w| w.end();
         const cols = self.hkv * self.head_dim;
@@ -185,7 +186,8 @@ pub const SlidingState = struct {
         if (!self.kv_cfg.isQuant()) {
             if (self.k_bf16 != null and self.v_bf16 != null) return;
         } else {
-            if (self.k_q != null and self.v_q != null) return;
+            if (self.k_q != null and self.k_s != null and self.k_b != null and
+                self.v_q != null and self.v_s != null and self.v_b != null) return;
         }
         try self.reserve(s);
     }
@@ -259,21 +261,21 @@ pub const SlidingState = struct {
         const start_slot = start_pos % self.window;
 
         if (!self.kv_cfg.isQuant()) {
-            const fast = step5_kv.ringWriteInPlace(s, kf, vf, self.k_bf16.?, self.v_bf16.?, ci(start_slot), ci(self.window)) catch false;
+            const fast = try step5_kv.ringWriteInPlace(s, kf, vf, self.k_bf16.?, self.v_bf16.?, ci(start_slot), ci(self.window));
             if (!fast) {
                 try writeSpan2d(&self.k_bf16.?, kf, start_slot, count, cols, s);
                 try writeSpan2d(&self.v_bf16.?, vf, start_slot, count, cols, s);
             }
         } else {
             const fast_q8 = if (self.kv_cfg.bits == 8 and self.kv_cfg.group_size == 64)
-                step5_kv.appendQ8InPlace(
+                try step5_kv.appendQ8InPlace(
                     s,
                     kf,
                     vf,
                     .{ self.k_q.?, self.k_s.?, self.k_b.?, self.v_q.?, self.v_s.?, self.v_b.? },
                     ci(start_slot),
                     ci(self.window),
-                ) catch false
+                )
             else
                 false;
             if (!fast_q8) {
@@ -322,7 +324,7 @@ pub const SlidingState = struct {
 
     /// Returns the live ring tokens `[live, hkv, head_dim]` BF16 owned by `o`.
     /// When `chronological == true`, reorders a wrapped ring so index 0 is oldest (`pos - window`) and index `live - 1`
-    /// is newest (`pos - 1`), which is required for chunked prefill; decode (`T == 1`) passes `chronological = false`.
+    /// is newest (`pos - 1`), aligning 1-row decode key accumulation order with multi-row verify and chunked prefill.
     pub fn readBf16(self: *const SlidingState, o: *Ops, chronological: bool) !KvPair {
         const live = self.liveLen();
         if (live == 0) return error.Step5EmptySlidingCache;
@@ -485,6 +487,7 @@ pub const DsaState = struct {
 
     /// Pre-allocates growable KV + summary stores and fixed pending tail buffers for `reach` tokens.
     pub fn reserveFor(self: *DsaState, reach: usize, s: mlx.mlx_stream) !void {
+        if (self.kv_cfg.isQuant() and self.head_dim % 64 != 0) return error.Step5KvWidthUnsupported;
         const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
         defer if (owned) |w| w.end();
         if (reach > 0) {
@@ -568,6 +571,7 @@ pub const DsaState = struct {
         const sh = mlx.getShape(k_in);
         const t: usize = @intCast(sh[0]);
         if (t == 0) return;
+        if (self.kv_cfg.isQuant() and self.head_dim % 64 != 0) return error.Step5KvWidthUnsupported;
         const cols = self.hkv * self.head_dim;
         var o: Ops = .{ .s = s };
         defer o.deinit();
@@ -593,14 +597,14 @@ pub const DsaState = struct {
             }
             const try_fast = self.kv_cfg.bits == 8 and self.kv_cfg.group_size == 64 and mlx.engine.isStream(s);
             if (try_fast) {
-                const wrote = step5_kv.appendQ8InPlace(
+                const wrote = try step5_kv.appendQ8InPlace(
                     s,
                     kf,
                     vf,
                     .{ ks.buf(0), ks.buf(1), ks.buf(2), vs.buf(0), vs.buf(1), vs.buf(2) },
                     ci(ks.used),
                     0,
-                ) catch false;
+                );
                 if (wrote) {
                     ks.used += t;
                     vs.used += t;
@@ -999,4 +1003,35 @@ test "step5 store: DsaState.truncate refuses cross-region mid-block truncation a
     try testing.expectEqual(@as(usize, 11), st.pos);
     try testing.expectEqual(@as(usize, 1), st.completeRegions());
     try testing.expectEqual(@as(usize, 3), st.pending_len);
+}
+
+test "step5 store: SlidingState.ensureAllocated refills missing scale/bias buffers and KV quant refuses head_dim % 64 != 0" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+
+    // Non-multiple-of-64 head_dim refused on quantized sliding and DSA stores.
+    var bad_sl = SlidingState.init(8, 2, 96, kv_quant.KVQuantConfig.affine(8));
+    defer bad_sl.deinit();
+    try testing.expectError(error.Step5KvWidthUnsupported, bad_sl.reserve(s));
+
+    var bad_dsa = DsaState.init(2, 96, 64, 8, kv_quant.KVQuantConfig.affine(4));
+    defer bad_dsa.deinit();
+    try testing.expectError(error.Step5KvWidthUnsupported, bad_dsa.reserveFor(8, s));
+
+    // Partial quant allocation (e.g. `k_s` or `v_b` dropped as non-sole while `k_q`/`v_q` remain) must reallocate all 6.
+    var sl = SlidingState.init(8, 2, 192, kv_quant.KVQuantConfig.affine(8));
+    defer sl.deinit();
+    try sl.reserve(s);
+    _ = mlx.mlx_array_free(sl.k_s.?);
+    sl.k_s = null;
+    _ = mlx.mlx_array_free(sl.v_b.?);
+    sl.v_b = null;
+
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    const kv = try o.zeros(&.{ 2, 2, 192 }, .bfloat16);
+    try sl.append(kv, kv, s);
+    try testing.expect(sl.k_s != null and sl.v_b != null);
+    try testing.expectEqual(@as(usize, 2), sl.pos);
 }

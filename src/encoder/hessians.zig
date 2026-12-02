@@ -1,10 +1,60 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const mlx = @import("mlx_host").mlx;
 const convert = @import("convert.zig");
 const source = @import("source.zig");
 const stages_mod = @import("stages.zig");
 
-pub const Error = error{ HessianBadShape, HessianExpertOutOfRange } || std.mem.Allocator.Error;
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+var mlx_tf32_for_test: ?bool = null;
+
+pub fn cacheTf32ForTest(v: ?bool) void {
+    mlx_tf32_for_test = v;
+}
+
+/// Probes whether MLX executes F32 matmuls on NAX TF32 tiles (which keep 10 mantissa bits, so
+/// `1 + 2^-12` multiplies as `1`).
+fn mlxTf32Active() !bool {
+    if (builtin.is_test) if (mlx_tf32_for_test) |v| return v;
+    if (mlx.noGpuBackend()) return false;
+    const n = 64;
+    const values: [n * n]f32 = @splat(1.0 + 1.0 / 4096.0);
+    const x = mlx.mlx_array_new_data(&values, &[_]c_int{ n, n }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var squared = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(squared);
+    try mlx.check(mlx.mlx_matmul(&squared, x, x, s));
+    try mlx.check(mlx.mlx_array_eval(squared));
+    const got = mlx.mlx_array_data_float32(squared) orelse return error.HessianBadShape;
+    return got[0] == n;
+}
+
+/// Enforces `MLX_ENABLE_TF32=0` in the process environment before MLX reads it: refuses an explicit
+/// non-zero `MLX_ENABLE_TF32`, otherwise sets `"0"`.
+pub fn ensureTf32Env() !void {
+    if (std.c.getenv("MLX_ENABLE_TF32")) |v| {
+        if (!std.mem.eql(u8, std.mem.span(v), "0")) return error.EncoderNeedsTf32Off;
+    } else if (setenv("MLX_ENABLE_TF32", "0", 0) != 0) return error.EncoderEnvironmentFailed;
+}
+
+/// Enforces `MLX_ENABLE_TF32=0` and probes MLX F32 matmul precision so NAX TF32 truncation never
+/// silently corrupts F32 Gram matrices (`X^T X`) or down-projection activations during conversion.
+pub fn ensureTf32Off() !void {
+    try ensureTf32Env();
+    if (try mlxTf32Active()) return error.EncoderTf32AlreadyRead;
+}
+
+pub const Error = error{
+    HessianBadShape,
+    HessianExpertOutOfRange,
+    EncoderNeedsTf32Off,
+    EncoderEnvironmentFailed,
+    EncoderTf32AlreadyRead,
+} || std.mem.Allocator.Error;
 
 pub const RowsHessians = struct {
     allocator: std.mem.Allocator,
@@ -39,6 +89,11 @@ pub const RowsHessians = struct {
     ) !RowsHessians {
         const xs = mlx.getShape(x);
         if (xs.len != 2 or xs[1] != geom.hidden or topk == 0 or ids.len != @as(usize, @intCast(xs[0])) * topk) return error.HessianBadShape;
+        if (builtin.is_test) {
+            try ensureTf32Env();
+        } else {
+            try ensureTf32Off();
+        }
         const starts = try allocator.alloc(usize, geom.experts + 1);
         errdefer allocator.free(starts);
         @memset(starts, 0);
@@ -479,4 +534,30 @@ test "hessians: post-SiLU clamping differs from pre-SiLU clamping and matches St
     }
     // Index 0 (g=7.2, u=10.0) distinguishes post-SiLU (7.0 * 7.0 = 49.0) from pre-SiLU (silu(7.0) * 7.0 ~ 48.955).
     try t.expect(@abs(got_post[0] - got_pre[0]) > 0.03);
+}
+
+test "hessians: ensureTf32Off enforces MLX_ENABLE_TF32=0 and refuses latched TF32" {
+    const t = std.testing;
+    const saved = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer {
+        cacheTf32ForTest(null);
+        if (saved) |v| {
+            _ = setenv("MLX_ENABLE_TF32", v, 1);
+            t.allocator.free(v);
+        } else _ = unsetenv("MLX_ENABLE_TF32");
+    }
+
+    // Explicit non-zero MLX_ENABLE_TF32 is refused before touching the GPU.
+    _ = setenv("MLX_ENABLE_TF32", "1", 1);
+    try t.expectError(error.EncoderNeedsTf32Off, ensureTf32Off());
+
+    // Unset MLX_ENABLE_TF32 is normalized to "0" and succeeds when MLX is not latched to TF32.
+    _ = unsetenv("MLX_ENABLE_TF32");
+    cacheTf32ForTest(false);
+    try ensureTf32Off();
+    try t.expectEqualStrings("0", std.mem.span(std.c.getenv("MLX_ENABLE_TF32").?));
+
+    // Process where MLX already read TF32=1 before env normalization is refused cleanly.
+    cacheTf32ForTest(true);
+    try t.expectError(error.EncoderTf32AlreadyRead, ensureTf32Off());
 }

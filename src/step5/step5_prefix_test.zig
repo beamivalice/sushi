@@ -753,3 +753,22 @@ test "step5 sched: initRequest uses configuredKvQuantFor (kv8 default) rather th
     try testing.expectEqual(kv4, r_q4.kv);
     try testing.expectEqual(kv4, r_q4.state[3].dsa.kv_cfg);
 }
+
+test "step5 prefix: release pointsBytes fits ram_tier_max_bytes tightly across kv16/kv8/kv6/kv4" {
+    const c = try step5_config.parseText(@import("step5_fixtures.zig").config);
+    const bf16_pts = step5_bill.pointsBytes(&c, 16);
+    const kv8_pts = step5_bill.pointsBytes(&c, 8);
+    const kv6_pts = step5_bill.pointsBytes(&c, 6);
+    const kv4_pts = step5_bill.pointsBytes(&c, 4);
+
+    // Exact release 12-slot point footprints (69 SWA-512 rings + 23 sparse pending buffers).
+    try testing.expectEqual(@as(u64, 1_311_375_360), bf16_pts);
+    try testing.expectEqual(@as(u64, 714_473_472), kv8_pts);
+    try testing.expectEqual(@as(u64, 551_682_048), kv6_pts);
+    try testing.expectEqual(@as(u64, 388_890_624), kv4_pts);
+
+    for ([_]u64{ bf16_pts, kv8_pts, kv6_pts, kv4_pts }) |pts| {
+        try testing.expect(pts <= step5_prefix.ram_tier_max_bytes);
+    }
+    try testing.expect(step5_prefix.ram_tier_max_bytes < bf16_pts + (64 << 20));
+}

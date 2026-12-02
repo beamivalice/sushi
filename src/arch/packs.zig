@@ -136,12 +136,20 @@ test "the alias table lists every arch's packs, in the arch gate's order, with t
     }
 }
 
+/// Whether `t` declares published packs (default `true` unless its `packs` slot sets `pub const published: bool = false;`).
+pub fn isPublished(comptime t: registry.Tag) bool {
+    const p = registry.Mod(t).packs;
+    return if (@hasDecl(p, "published")) p.published else true;
+}
+
 test "every arch declares a product name and published archs declare at least one pack" {
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
         const p = registry.Mod(t).packs;
         try std.testing.expect(p.product.len > 0);
-        if (!std.mem.eql(u8, @tagName(t), "step5")) {
+        if (isPublished(t)) {
             try std.testing.expect(p.aliases.len > 0);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), p.aliases.len);
         }
     }
 }

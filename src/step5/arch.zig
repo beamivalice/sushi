@@ -35,6 +35,7 @@ pub const Ctx = step5_state.Ctx;
 
 pub const packs = struct { // slot:packs
     pub const product = "Step-5";
+    pub const published: bool = false;
     pub const aliases = [_]@import("../arch/packs.zig").Alias{};
 };
 
@@ -63,6 +64,8 @@ pub const cooler_contract = @import("step5_contract.zig");
 
 pub const config_types = [_][]const u8{ "step5_vl", "step5" };
 pub const discovery_types = config_types;
+/// Step-5 checkpoints declare per-layer `rope_theta` as a JSON array (`step5_config.zig`).
+pub const per_layer_rope_theta: bool = true;
 pub const samplingDefaults = config_file.samplingDefaults;
 pub const pack_layout: arch_config.PackLayout = .{ .prefix = "model", .router_suffix = "moe.gate.weight", .head = .none, .streams_groups = true };
 
@@ -81,6 +84,7 @@ pub const config_facts: arch_config.Facts = .{
     .skips_mtp_weights_when_off = true,
     .exclusive_decode_of = joinsNoRows,
     .state_beside_kv = true,
+    .fills_slabs_in_place = true,
     .ssd_first_capable = true,
 };
 
@@ -160,7 +164,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         .quant = quant,
         .served = true,
     });
-    st.model.?.own.kv = @import("../bills_policy.zig").configuredKvQuantFor(&config);
+    st.model.?.own.kv = try kvWidth(@import("../bills_policy.zig").configuredKvQuantFor(&config), own.head_dim);
     st.model.?.own.reset();
     try st.model.?.setSeats(config.max_concurrent);
 
@@ -285,12 +289,33 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "vision quant bits", vq_bits },
         .{ "vision quant group", vq_group },
         .{ "start width", config.prefillStartWidth() },
+        .{ "rms norm eps", @as(u32, @bitCast(c.rms_norm_eps)) },
+        .{ "router scale", @as(u32, @bitCast(c.moe_router_scaling_factor)) },
     }) |f| d.addInt(f[0], f[1]);
+    const n_total: usize = @min(c.num_hidden_layers + c.num_nextn_predict_layers, config_file.max_layers);
+    for (0..n_total) |l| {
+        d.addInt("layer type", @intFromEnum(c.layer_types[l]));
+        d.addInt("partial rotary", @as(u64, @bitCast(c.partial_rotary_factors[l])));
+        d.addInt("swiglu limit", @as(u32, @bitCast(c.swiglu_limits[l])));
+        d.addInt("swiglu limit shared", @as(u32, @bitCast(c.swiglu_limits_shared[l])));
+    }
+    for (0..c.num_hidden_layers) |l| d.addInt("moe layer", @intFromBool(c.isMoeLayer(l)));
     @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
     return d.hex();
 }
 
 pub fn archWarmMarker(scope: [16]u8, config: *const Config, joined: usize, kv: @import("../kv_quant.zig").KVQuantConfig, rates: []const u64) [16]u8 {
+    return archWarmMarkerFor(scope, config, null, joined, kv, rates);
+}
+
+pub fn archWarmMarkerFor(
+    scope: [16]u8,
+    config: *const Config,
+    engine: ?*const @import("../expert_stream.zig").Engine,
+    joined: usize,
+    kv: @import("../kv_quant.zig").KVQuantConfig,
+    rates: []const u64,
+) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
     const c = config.step5;
     const exp_rates = config.expert_quant_rates orelse 0;
@@ -312,8 +337,10 @@ pub fn archWarmMarker(scope: [16]u8, config: *const Config, joined: usize, kv: @
     d.addInt("expert quant codebook", @intFromEnum(config.expert_quant_codebook));
     d.addInt("expert quant window", @intFromEnum(config.expert_quant_window));
     d.addInt("expert quant table", if (config.expert_quant_table) |t| @as(u64, t) + 1 else 0);
-    d.addInt("expert resident", @intFromBool(config.expert_resident));
-    d.addInt("drop expert", config.drop_expert);
+    d.addInt("expert resident", @intFromBool(if (engine) |e| e.plan.resident else config.expert_resident));
+    d.addInt("drop expert", if (engine) |e| e.geometry.drop_n else config.drop_expert);
+    d.addInt("expert cache", config.expert_cache_bytes);
+    d.addInt("ssd budget", config.expert_ssd_budget_bytes);
     d.addInt("ssd prefetch", @intFromBool(config.ssdPrefetchPct() > 0));
     d.addInt("vision mlp inter", if (c) |sc| (if (sc.vision_config) |v| v.mlp_inter else 0) else 0);
     d.addInt("vision quant bits", vq_bits);
@@ -359,7 +386,10 @@ pub fn warmup(xfm: Model) !void {
     const kv = @import("../bills_policy.zig").configuredKvQuantFor(&xfm.config);
     var rates_buf: [7 * config_file.max_layers + 1]u64 = undefined;
     const rates = if (xfm.arch_state.step5.model) |m| trunkRates(m, &rates_buf) else &.{};
-    const marker: ?[16]u8 = if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope| archWarmMarker(scope, &xfm.config, joined, kv, rates) else null;
+    const marker: ?[16]u8 = if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope|
+        archWarmMarkerFor(scope, &xfm.config, xfm.expert_stream, joined, kv, rates)
+    else
+        null;
     if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
         @import("../log.zig").info("[warm] step5 arch warmup skipped: the manifest holds all arch and joined pipelines\n", .{});
         return;
@@ -485,7 +515,7 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_
     const r = m.req();
     if (ctx.cache.step == 0) {
         step5_state.dropVerifyReq(m, r, false);
-        r.kv = try kvWidth(ctx.cache.config);
+        r.kv = try kvWidth(ctx.cache.config, m.config.head_dim);
         m.reset();
         m.dropLive();
     }
@@ -507,12 +537,19 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_
     if (xfm.expert_stream) |engine| engine.beginForward();
     const vision: ?step5_model.Model.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
     const spliced = if (vision) |v| m.splicesImage(host, v) else false;
+    const want_prime: usize = spec_rounds.primeTailWant(xfm, m, n, ctx.prefill_rest, spliced);
+    m.prime_tail_want = want_prime;
+    defer m.clearPrimeTail();
     const logits = blk: {
         defer if (xfm.expert_stream) |engine| engine.finishForward(n);
         break :blk try step5_plan.run(m, host, vision, if (ctx.skip_lm_head) .hidden_last else .last);
     };
     ctx.cache.step = r.pos;
     if (spliced) ctx.vision_splice_offset += std.mem.count(u32, host, &.{m.config.image_token_id});
+    if (want_prime > 0) {
+        errdefer _ = mlx.mlx_array_free(logits);
+        try spec_rounds.primeAfterForward(xfm, m, r, host, want_prime);
+    }
     if (ctx.skip_lm_head) return logits;
     defer _ = mlx.mlx_array_free(logits);
     var out = mlx.mlx_array_new();
@@ -521,10 +558,16 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_
     return out;
 }
 
-fn kvWidth(kv: @import("../kv_quant.zig").KVQuantConfig) !@import("../kv_quant.zig").KVQuantConfig {
-    if (flags.storesKv(kv)) return kv;
-    @import("../log.zig").err("step5_vl: KV at {s} {d} bits is not served: BF16, kv8, kv6, or kv4 affine\n", .{ @tagName(kv.scheme), kv.bits });
-    return error.Step5KvWidthUnsupported;
+fn kvWidth(kv: @import("../kv_quant.zig").KVQuantConfig, head_dim: u32) !@import("../kv_quant.zig").KVQuantConfig {
+    if (!flags.storesKv(kv)) {
+        @import("../log.zig").err("step5_vl: KV at {s} {d} bits is not served: BF16, kv8, kv6, or kv4 affine\n", .{ @tagName(kv.scheme), kv.bits });
+        return error.Step5KvWidthUnsupported;
+    }
+    if (kv.isQuant() and head_dim % 64 != 0) {
+        @import("../log.zig").err("step5_vl: quantized KV requires head_dim divisible by 64, got {d}\n", .{head_dim});
+        return error.Step5KvWidthUnsupported;
+    }
+    return kv;
 }
 
 pub fn lmHeadForDraft(xfm: Model, x: mlx.mlx_array) !mlx.mlx_array {
@@ -568,7 +611,10 @@ pub const memory_bill = struct {
         if (config.step5) |*c| c.num_nextn_predict_layers = 0;
     }
 
-    fn entryHeldBytes(entry: *const @import("../checkpoint_catalog.zig").TensorEntry) u64 {
+    /// Net resident bytes held after `Model.initWith` transforms `entry` (F32 `sparse_indexer_w` is cached as BF16).
+    /// Kept MLX-free here so `test-host` (`memory_bill`) and `step5_load.zig` share one source of truth without
+    /// pulling MLX/forward modules into host builds.
+    pub fn entryHeldBytes(entry: *const @import("../checkpoint_catalog.zig").TensorEntry) u64 {
         if (entry.dtype == .float32 and std.mem.endsWith(u8, entry.name, ".self_attn.sparse_indexer_w.weight")) {
             return entry.nbytes / 2;
         }
@@ -638,4 +684,115 @@ test "step5 arch: planRecord refuses keeps_tower without vision weights and avoi
     try std.testing.expect(!load_cfg.keeps_tower);
     try std.testing.expect(!xfm.config.keeps_tower);
     try std.testing.expect(!std.mem.eql(u8, &before_mark, &archWarmMarker(@splat('0'), &xfm.config, 1, kv, &.{})));
+}
+
+test "step5 arch: coolerPipelineScope hashes per-layer limits, rotary, eps, layer_types, moe_layers, and router scale" {
+    const base_own = try releaseOwn();
+    const base_cfg: Config = .{ .model_type = "step5_vl", .step5 = base_own };
+    const base_scope = coolerPipelineScope(&base_cfg);
+
+    // Every per-layer / numerics constant that specializes Metal kernels must perturb coolerPipelineScope.
+    {
+        var own = base_own;
+        own.swiglu_limits[3] = 8.0;
+        var cfg = base_cfg;
+        cfg.step5 = own;
+        try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&cfg)));
+    }
+    {
+        var own = base_own;
+        own.swiglu_limits_shared[3] = 8.0;
+        var cfg = base_cfg;
+        cfg.step5 = own;
+        try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&cfg)));
+    }
+    {
+        var own = base_own;
+        own.partial_rotary_factors[3] = 0.5;
+        var cfg = base_cfg;
+        cfg.step5 = own;
+        try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&cfg)));
+    }
+    {
+        var own = base_own;
+        own.rms_norm_eps = 1e-6;
+        var cfg = base_cfg;
+        cfg.step5 = own;
+        try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&cfg)));
+    }
+    {
+        var own = base_own;
+        own.layer_types[0] = .full;
+        var cfg = base_cfg;
+        cfg.step5 = own;
+        try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&cfg)));
+    }
+    {
+        var own = base_own;
+        own.moe_layers[2] = true;
+        var cfg = base_cfg;
+        cfg.step5 = own;
+        try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&cfg)));
+    }
+    {
+        var own = base_own;
+        own.moe_router_scaling_factor = 2.5;
+        var cfg = base_cfg;
+        cfg.step5 = own;
+        try std.testing.expect(!std.mem.eql(u8, &base_scope, &coolerPipelineScope(&cfg)));
+    }
+}
+
+test "step5 arch: archWarmMarkerFor distinguishes engine plan.resident, expert_cache_bytes, and expert_ssd_budget_bytes" {
+    const own = try releaseOwn();
+    const base_cfg: Config = .{
+        .model_type = "step5_vl",
+        .step5 = own,
+        .expert_resident = false,
+        .expert_cache_bytes = 16 << 30,
+        .expert_ssd_budget_bytes = 64 << 30,
+    };
+    const kv = @import("../kv_quant.zig").KVQuantConfig.engine_default;
+    const scope = coolerPipelineScope(&base_cfg);
+    const base_mark = archWarmMarkerFor(scope, &base_cfg, null, 4, kv, &.{ 80, 96 });
+
+    // Changing expert_cache_bytes or expert_ssd_budget_bytes changes the warm marker.
+    var cache_cfg = base_cfg;
+    cache_cfg.expert_cache_bytes = 32 << 30;
+    try std.testing.expect(!std.mem.eql(u8, &base_mark, &archWarmMarkerFor(scope, &cache_cfg, null, 4, kv, &.{ 80, 96 })));
+
+    var ssd_cfg = base_cfg;
+    ssd_cfg.expert_ssd_budget_bytes = 128 << 30;
+    try std.testing.expect(!std.mem.eql(u8, &base_mark, &archWarmMarkerFor(scope, &ssd_cfg, null, 4, kv, &.{ 80, 96 })));
+
+    // Engine's resolved `plan.resident` overrides `config.expert_resident` when present.
+    var eng: @import("../expert_stream.zig").Engine = undefined;
+    eng.plan = .{
+        .expert_bytes = 0,
+        .slots_per_layer = 352,
+        .resident = true,
+        .cache_bytes = 0,
+        .workspace_bytes = 0,
+        .bounce_bytes = 0,
+        .layer_bytes = 0,
+        .prefill_peak_bytes = 0,
+    };
+    eng.geometry = .{ .layers = 92, .experts = 352, .hidden = 4096, .intermediate = 1536, .drop_n = 0 };
+    const eng_res_mark = archWarmMarkerFor(scope, &base_cfg, &eng, 4, kv, &.{ 80, 96 });
+    try std.testing.expect(!std.mem.eql(u8, &base_mark, &eng_res_mark));
+
+    eng.plan.resident = false;
+    const eng_str_mark = archWarmMarkerFor(scope, &base_cfg, &eng, 4, kv, &.{ 80, 96 });
+    try std.testing.expectEqualSlices(u8, &base_mark, &eng_str_mark);
+}
+
+test "step5 arch: kvWidth refuses quantized KV when head_dim is not divisible by 64 and fills_slabs_in_place is set" {
+    const kv_mod = @import("../kv_quant.zig");
+    try std.testing.expect(config_facts.fills_slabs_in_place);
+    _ = try kvWidth(.dense, 96);
+    _ = try kvWidth(kv_mod.KVQuantConfig.affine(8), 192);
+    _ = try kvWidth(kv_mod.KVQuantConfig.affine(6), 192);
+    _ = try kvWidth(kv_mod.KVQuantConfig.affine(4), 192);
+    try std.testing.expectError(error.Step5KvWidthUnsupported, kvWidth(kv_mod.KVQuantConfig.affine(8), 96));
+    try std.testing.expectError(error.Step5KvWidthUnsupported, kvWidth(kv_mod.KVQuantConfig.affine(4), 32));
 }

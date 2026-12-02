@@ -49,16 +49,11 @@ pub fn beforeLoad(config: *model.ModelConfig, opts: kld.Options) !void {
         if (!std.mem.eql(u8, std.mem.span(v), "0")) return error.Step5KldNeedsTf32Off;
     } else if (setenv("MLX_ENABLE_TF32", "0", 0) != 0) return error.Step5KldEnvironmentFailed;
     if (try @import("../tensor/matmul.zig").rereadTf32()) return error.Step5KldTf32AlreadyRead;
-    const fwd = @import("step5_forward.zig");
-    if (@hasDecl(fwd, "products")) fwd.products = if (opts.command == .capture) .f32 else .bf16;
     if (opts.layer_major) layerMajorLoad(config);
 }
 
 /// Restores process-wide defaults after a `sushi kld` load tears down.
-pub fn afterUnload(_: *const model.ModelConfig) void {
-    const fwd = @import("step5_forward.zig");
-    if (@hasDecl(fwd, "products")) fwd.products = .bf16;
-}
+pub fn afterUnload(_: *const model.ModelConfig) void {}
 
 fn layerMajorLoad(config: *model.ModelConfig) void {
     config.expert_union_within_cache = false;

@@ -8,52 +8,71 @@ const bills_policy = @import("../bills_policy.zig");
 const bills_ledger = @import("../bills_ledger.zig");
 const server_state = @import("../server_state.zig");
 const pool_class = @import("../tensor/pool_class.zig");
+const plan_region = @import("../tensor/plan/plan_region.zig");
 const row_store = @import("../row_store.zig");
 const step5_config = @import("step5_config.zig");
+const prefix_controller = @import("../arch/prefix_controller.zig");
 
 pub const Terms = ledger.RequestTerms;
 
 /// Row-store growth divisor (`row_store.capBound(rows, rows_grow_div)`): a 1/16th slack on each in-place grow.
+/// Comptime-verified against `step5_store.rows_grow_div` in `step5_plan.zig` so `step5_bill.zig` stays strictly MLX-free.
 pub const rows_grow_div: usize = 16;
-/// Fixed point slots kept beside a request's state (running request's points and live record's).
-pub const point_slots: usize = 12;
-/// Affine KV group size: `head_dim = 192` is an exact multiple (`3` groups/head).
+/// Live restore points held by a running request (`step5_model.live_point_cap`).
+pub const live_point_cap: usize = 4;
+/// Fixed point slots kept beside a request's state: running request's live points (`live_point_cap = 4`) plus the
+/// live record's (`prefix_controller.default_live_point_cap = 8`), matching the controller contract (`4 + 8 = 12`).
+pub const point_slots: usize = live_point_cap + prefix_controller.default_live_point_cap;
+/// Affine KV group size: `head_dim = 192` is an exact multiple (`3` groups/head); comptime-verified against `step5_kv.group_size`.
 pub const kv_group_size: u64 = 64;
+
+/// Widest verify block for MTP-3: pending token `t1` plus up to 3 drafted tokens; comptime-verified against `step5_forward.verify_rows_max`.
+pub const max_verify_rows: u64 = 4;
+/// Maximum MTP layers supported per request; comptime-verified against `step5_mtp.max_layers`.
+pub const max_mtp_layers: u64 = 3;
 
 const f32b: u64 = 4;
 const bf16b: u64 = 2;
 const fp8b: u64 = 1;
 
+/// Number of layers that allocate `DsaState` E4M3fn summaries and pending buffers.
+/// `Request.initStates` (`step5_model.zig`) initializes a `DsaState` with `proxy_dim > 0` on every `.full` layer
+/// whenever `sparse_config.enabled` (matching `c.sparseLayerCount()` on release where `apply_to_layer_types == ["full_attention"]`).
+fn dsaSummaryLayerCount(c: *const step5_config.Config) u64 {
+    if (!c.sparse_config.enabled) return 0;
+    return c.fullLayerCount();
+}
+
 /// One layer's K+V row bytes at `kv_bits` (`>= 16`: BF16; `4`/`6`/`8`: affine group-64 codes + BF16 scale & bias).
 pub fn kvRowBytes(c: *const step5_config.Config, kv_bits: u64) u64 {
     const heads: u64 = c.num_attention_groups;
     const hdim: u64 = c.head_dim;
-    if (kv_bits >= 16) return 2 * heads * hdim * bf16b;
-    const codes = heads * hdim * kv_bits / 8;
+    if (kv_bits >= 16) return 2 *| heads *| hdim *| bf16b;
+    const codes = (heads *| hdim *| kv_bits) / 8;
     const groups = hdim / kv_group_size;
-    const scales_biases = heads * groups * 2 * bf16b;
-    return 2 * (codes + scales_biases);
+    const scales_biases = heads *| groups *| 2 *| bf16b;
+    return 2 *| (codes +| scales_biases);
 }
 
 /// The part of a token's state a KV width narrows, as BF16: every full-attention layer's K+V row (`23 * 3,072 = 70,656`
 /// B/tok on release; `bills.kvBytesPerTokenAtBits` maps it to affine `kv8`/`kv6`/`kv4` exactly).
 pub fn kvBytesPerToken(c: *const step5_config.Config) u64 {
-    return @as(u64, c.fullLayerCount()) * kvRowBytes(c, 16);
+    return @as(u64, c.fullLayerCount()) *| kvRowBytes(c, 16);
 }
 
 /// Amortized per-token bytes of the DSA E4M3fn block-`region_block_size` summary across all sparse layers
 /// (`23 * 256 / 8 = 736` B/tok on release). Rounds up if `sparse * proxy_dim` is not divisible by `region_block_size`.
 pub fn summaryBytesPerToken(c: *const step5_config.Config) u64 {
-    const sparse: u64 = c.sparseLayerCount();
+    const sparse: u64 = dsaSummaryLayerCount(c);
     const block: u64 = c.sparse_config.region_block_size;
     if (sparse == 0 or block == 0 or c.sparse_config.proxy_dim == 0) return 0;
-    return std.math.divCeil(u64, sparse * @as(u64, c.sparse_config.proxy_dim) * fp8b, block) catch unreachable;
+    return std.math.divCeil(u64, sparse *| @as(u64, c.sparse_config.proxy_dim) *| fp8b, block) catch unreachable;
 }
 
 /// Raw per-token state bytes at `kv_bits`: full-layer K+V + amortized E4M3fn block-8 summary
 /// (`71,392` BF16 / `38,272` kv8 / `29,440` kv6 / `20,608` kv4 on release).
 pub fn stateBytesPerToken(c: *const step5_config.Config, kv_bits: u64) u64 {
-    return @as(u64, c.fullLayerCount()) * kvRowBytes(c, kv_bits) + summaryBytesPerToken(c);
+    return @as(u64, c.fullLayerCount()) *| kvRowBytes(c, kv_bits) +| summaryBytesPerToken(c);
 }
 
 /// Single pool-class slack (`+ceil(raw / pool_class.steps)`) D97 per-token figure (`docs/step5-arch.md` §3.4:
@@ -67,17 +86,22 @@ pub fn d97BytesPerToken(c: *const step5_config.Config, kv_bits: u64) u64 {
 /// pending `[region_block_size, 1, proxy_dim]` BF16 `pending_key` and `pending_z` buffers.
 pub fn stateFixedBytes(c: *const step5_config.Config, kv_bits: u64) u64 {
     const sliding: u64 = c.slidingLayerCount();
-    const swa = sliding * @as(u64, c.sliding_window) * kvRowBytes(c, kv_bits);
+    const swa = sliding *| @as(u64, c.sliding_window) *| kvRowBytes(c, kv_bits);
     const pending = pendingRawBytes(c);
     return swa +| pending;
 }
 
 fn pendingRawBytes(c: *const step5_config.Config) u64 {
-    const sparse: u64 = c.sparseLayerCount();
+    const sparse: u64 = dsaSummaryLayerCount(c);
     const block: u64 = c.sparse_config.region_block_size;
     if (sparse == 0 or block <= 1 or c.sparse_config.proxy_dim == 0) return 0;
     // Two BF16 buffers per sparse layer: `pending_key` and `pending_z`, each `[region_block_size, 1, proxy_dim]`.
-    return sparse * 2 * block * @as(u64, c.sparse_config.proxy_dim) * bf16b;
+    return sparse *| 2 *| block *| @as(u64, c.sparse_config.proxy_dim) *| bf16b;
+}
+
+fn poolBytesU64(bytes: u64) u64 {
+    const n = std.math.cast(usize, bytes) orelse return std.math.maxInt(u64);
+    return pool_class.poolBytes(n);
 }
 
 /// A sum of arrays at the engine pool's size classes.
@@ -85,7 +109,7 @@ const Sum = struct {
     total: u64 = 0,
     fn add(self: *Sum, count: u64, bytes: u64) void {
         if (count == 0 or bytes == 0) return;
-        self.total +|= count *| pool_class.poolBytes(@intCast(bytes));
+        self.total +|= count *| poolBytesU64(bytes);
     }
 };
 
@@ -95,11 +119,11 @@ fn kvArrays(s: *Sum, c: *const step5_config.Config, kv_bits: u64, layers: u64, h
     const heads: u64 = c.num_attention_groups;
     const hdim: u64 = c.head_dim;
     if (kv_bits >= 16) {
-        s.add(2 * layers, held * heads * hdim * bf16b);
+        s.add(2 *| layers, held *| heads *| hdim *| bf16b);
     } else {
         const groups = hdim / kv_group_size;
-        s.add(2 * layers, held * heads * hdim * kv_bits / 8);
-        s.add(4 * layers, held * heads * groups * bf16b);
+        s.add(2 *| layers, (held *| heads *| hdim *| kv_bits) / 8);
+        s.add(4 *| layers, held *| heads *| groups *| bf16b);
     }
 }
 
@@ -112,17 +136,18 @@ pub fn swaRingBytes(c: *const step5_config.Config, kv_bits: u64) u64 {
 
 /// Pool-classed bytes of all sparse layers' `pending_key` + `pending_z` (`[block, 1, proxy_dim]` BF16; `736 KiB` on release).
 pub fn pendingBytes(c: *const step5_config.Config) u64 {
-    const sparse: u64 = c.sparseLayerCount();
+    const sparse: u64 = dsaSummaryLayerCount(c);
     const block: u64 = c.sparse_config.region_block_size;
     if (sparse == 0 or block <= 1 or c.sparse_config.proxy_dim == 0) return 0;
     var s: Sum = .{};
-    s.add(2 * sparse, block * @as(u64, c.sparse_config.proxy_dim) * bf16b);
+    s.add(2 *| sparse, block *| @as(u64, c.sparse_config.proxy_dim) *| bf16b);
     return s.total;
 }
 
 /// Most rows a growable row store that has held `rows` tokens can hold (`row_store.capBound` at `rows_grow_div = 16`).
 pub fn capRows(rows: u64) u64 {
-    return row_store.capBound(@intCast(rows), rows_grow_div);
+    const n = std.math.cast(usize, rows) orelse return std.math.maxInt(u64);
+    return row_store.capBound(n, rows_grow_div);
 }
 
 /// One complete request state `rows` tokens deep, each buffer at its engine-pool size class:
@@ -134,12 +159,12 @@ pub fn stateBytes(c: *const step5_config.Config, kv_bits: u64, rows: u64) u64 {
     var s: Sum = .{};
     if (rows > 0) kvArrays(&s, c, kv_bits, c.fullLayerCount(), capRows(rows));
     kvArrays(&s, c, kv_bits, c.slidingLayerCount(), c.sliding_window);
-    const sparse: u64 = c.sparseLayerCount();
+    const sparse: u64 = dsaSummaryLayerCount(c);
     const block: u64 = c.sparse_config.region_block_size;
     if (sparse > 0 and block > 0 and c.sparse_config.proxy_dim > 0) {
         const regions = rows / block;
-        if (regions > 0) s.add(sparse, capRows(regions) * @as(u64, c.sparse_config.proxy_dim) * fp8b);
-        if (block > 1) s.add(2 * sparse, block * @as(u64, c.sparse_config.proxy_dim) * bf16b);
+        if (regions > 0) s.add(sparse, capRows(regions) *| @as(u64, c.sparse_config.proxy_dim) *| fp8b);
+        if (block > 1) s.add(2 *| sparse, block *| @as(u64, c.sparse_config.proxy_dim) *| bf16b);
     }
     return s.total;
 }
@@ -158,7 +183,7 @@ pub fn pointsBytes(c: *const step5_config.Config, kv_bits: u64) u64 {
 pub fn logitsBytes(c: *const step5_config.Config, joined: u64) u64 {
     const rows = @max(@as(u64, 1), joined);
     var s: Sum = .{};
-    s.add(2, rows * @as(u64, c.vocab_size) * f32b);
+    s.add(2, rows *| @as(u64, c.vocab_size) *| f32b);
     return s.total;
 }
 
@@ -202,12 +227,6 @@ pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
     return server_state.disk_writer_permit_bytes;
 }
 
-/// Widest verify block for MTP-3: pending token `t1` plus up to 3 drafted tokens.
-pub const max_verify_rows: u64 = 4;
-
-/// Maximum MTP layers supported per request (`step5_mtp.max_layers`).
-pub const max_mtp_layers: u64 = 3;
-
 /// Exact pool-classed bytes of one `MtpRequestState` after `reserve()` (active sliding rings + rollback mark rings +
 /// pending tail `[1, H]` FP32 slots for all `min(num_nextn_predict_layers, max_mtp_layers)` MTP layers).
 /// Returns 0 when `c.num_nextn_predict_layers == 0`.
@@ -219,14 +238,14 @@ pub fn drafterStateBytes(c: *const step5_config.Config, kv_bits: u64) u64 {
     const window: u64 = c.sliding_window;
     var per_layer_ring: u64 = 0;
     if (kv_bits >= 16) {
-        per_layer_ring = 2 *| pool_class.poolBytes(@intCast(window * heads * hdim * bf16b));
+        per_layer_ring = 2 *| poolBytesU64(window *| heads *| hdim *| bf16b);
     } else {
         const groups = hdim / kv_group_size;
-        const codes_b = pool_class.poolBytes(@intCast(window * heads * hdim * kv_bits / 8));
-        const sb_b = pool_class.poolBytes(@intCast(window * heads * groups * bf16b));
+        const codes_b = poolBytesU64((window *| heads *| hdim *| kv_bits) / 8);
+        const sb_b = poolBytesU64(window *| heads *| groups *| bf16b);
         per_layer_ring = 2 *| codes_b +| 4 *| sb_b;
     }
-    const tail_b = pool_class.poolBytes(@intCast(@as(u64, c.hidden_size) * f32b));
+    const tail_b = poolBytesU64(@as(u64, c.hidden_size) *| f32b);
     // Active ring + mark ring + tail_h + mark_tail_h per MTP layer.
     return n_mtp *| (2 *| per_layer_ring +| 2 *| tail_b);
 }
@@ -235,8 +254,8 @@ pub fn drafterStateBytes(c: *const step5_config.Config, kv_bits: u64) u64 {
 /// `verify_hiddens_fixed [4, H]`, and backbone pre-verify `mark_fixed` snapshot).
 pub fn drafterHandoverBytes(c: *const step5_config.Config, kv_bits: u64) u64 {
     if (c.num_nextn_predict_layers == 0) return 0;
-    const h_one = pool_class.poolBytes(@intCast(@as(u64, c.hidden_size) * f32b));
-    const h_verify = pool_class.poolBytes(@intCast(max_verify_rows * @as(u64, c.hidden_size) * f32b));
+    const h_one = poolBytesU64(@as(u64, c.hidden_size) *| f32b);
+    const h_verify = poolBytesU64(max_verify_rows *| @as(u64, c.hidden_size) *| f32b);
     return h_one +| h_verify +| stateBytes(c, kv_bits, 0);
 }
 
@@ -250,7 +269,7 @@ pub fn ledgerTermsFor(c: *const step5_config.Config, kv_bits: u64, joined: u64, 
 /// verify rollback mark, and verify-width logits when `mtp_on` is true.
 pub fn ledgerTermsForWithMtp(c: *const step5_config.Config, kv_bits: u64, joined: u64, copy_cap: u64, mtp_on: bool) Terms {
     const full: u64 = c.fullLayerCount();
-    const sparse: u64 = c.sparseLayerCount();
+    const sparse: u64 = dsaSummaryLayerCount(c);
     const raw_rate = stateBytesPerToken(c, kv_bits);
     const rate = heldRate(raw_rate);
 
@@ -285,6 +304,112 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const c = config.step5 orelse return null;
     const mtp_on = config.stream_mtp_head and c.num_nextn_predict_layers > 0;
     return ledgerTermsForWithMtp(&c, kv_bits, joinedRowsCap(config), checkpointCap(config, chunk), mtp_on);
+}
+
+/// Host-tier mirror of `tensor/quantized.partialsBytesMost` (pure integer math so `step5_bill.zig` stays
+/// strictly MLX-free inside `test-host`; parity verified against `tensor/quantized.partialsBytesMost` in `step5_plan_test.zig`).
+pub fn affineSplitKPartialsBytes(rows: u64, out_w: u64, in_w: u64, group: u64, x_bytes: u64) u64 {
+    if (rows == 0 or out_w == 0 or in_w == 0) return 0;
+    const n_tiles = (out_w +| 31) / 32;
+    const m_tiles = (rows +| 31) / 32;
+    const tiles_prod = n_tiles *| m_tiles;
+    if (tiles_prod == 0) return 0;
+    var split: u64 = @max(@as(u64, 1), 512 / tiles_prod);
+    const k_align: u64 = if (group > 32) group else 32;
+    split = @min(split, in_w / k_align);
+    while (split > 1 and in_w % (split *| k_align) != 0) split -= 1;
+    split = @max(split, 1);
+    return if (split > 1) split *| rows *| out_w *| x_bytes else 0;
+}
+
+fn affineLinearBytes(v: step5_config.VisionConfig, rows: u64, in_w: u64, out_w: u64) u64 {
+    if (rows == 0 or in_w == 0 or out_w == 0) return 0;
+    const partials: u64 = if (v.quant) |q|
+        if (q.group > 0 and in_w % q.group == 0)
+            affineSplitKPartialsBytes(rows, out_w, in_w, q.group, bf16b)
+        else
+            0
+    else
+        0;
+    return 4 *| rows *| out_w +| partials;
+}
+
+/// Pre-load closed-form D97 arena bound (wide scratch + host ring x 2 + narrow floor) for Step-5's Perception ViT
+/// (`step5_vision.Tower.encodeHost` -> `encodeImages`) over `n_patches` patches (single image, `B = 1`).
+/// Accounts for outer `encodeImages` live tensors across `v.layers` blocks, one `forwardBlock` scope (LayerNorm,
+/// QKV + 2D RoPE, chunked FP32-score attention accumulated in `bo`, MLP + QuickGELU), and the two 3x3 stride-2
+/// downsamplers + `vit_large_projector`, plus D97 wide headroom (`plan_region.withWideHeadroom`) and host upload ring.
+pub fn encodeArenaBytes(c: *const step5_config.Config, v: step5_config.VisionConfig, n_patches: u64) u64 {
+    if (n_patches == 0) return 0;
+    const d: u64 = v.width;
+    const inter: u64 = v.mlp_inter;
+    const h: u64 = v.heads;
+    const c_in: u64 = v.num_channels;
+    const p: u64 = v.patch_size;
+    const feat: u64 = c_in *| p *| p;
+    const layers: u64 = v.layers;
+    const out_h: u64 = v.out_hidden;
+    const n_seq: u64 = n_patches +| @intFromBool(v.use_cls_token);
+    if (d == 0 or h == 0 or feat == 0) return 0;
+
+    // Host ring upload: f32 CHW pixels `[1, C, H, W]` + bilinear position taps (idx + weights, 32 B/patch).
+    const host_raw = 4 *| n_patches *| feat +| 32 *| n_patches;
+
+    // Outer `encodeImages` scope (`o`): pixel casts, conv1/pos/ln_pre, and each block's retained output `x`.
+    const outer_live = 8 *| n_patches *| feat +| (layers +| 4) *| (2 *| n_seq *| d);
+
+    // One `forwardBlock` scope (`bo`, freed at end of each block):
+    // - ln1 + QKV linear + 2D RoPE split + kt_f32
+    // - chunked non-causal attention (q_f32, q@kt, scores, softmax, probs, out_chunks, concat)
+    // - out_proj + ls1 + residual + ln2 + c_fc + quick_gelu + c_proj + ls2 + residual
+    const s_block = 62 *| n_seq *| d +|
+        14 *| h *| n_seq *| n_seq +|
+        4 *| n_seq *| inter +|
+        affineLinearBytes(v, n_seq, d, 3 *| d) +|
+        affineLinearBytes(v, n_seq, d, d) +|
+        affineLinearBytes(v, n_seq, d, inter) +|
+        affineLinearBytes(v, n_seq, inter, d);
+
+    // Spatial downsamplers (2x Conv2d 3x3 s=2 p=1 via im2col) + `vit_large_projector`.
+    const g: u64 = std.math.sqrt(n_patches);
+    const h1: u64 = (g +| 1) / 2;
+    const c1: u64 = h1 *| h1;
+    const h2: u64 = (h1 +| 1) / 2;
+    const c2: u64 = h2 *| h2;
+    const s_down = 22 *| c1 *| d +|
+        affineLinearBytes(v, c1, 9 *| d, 2 *| d) +|
+        44 *| c2 *| d +|
+        affineLinearBytes(v, c2, 18 *| d, 4 *| d) +|
+        affineLinearBytes(v, c2, 4 *| d, out_h) +|
+        4 *| c2 *| out_h;
+
+    const raw_scratch = outer_live +| @max(s_block, s_down);
+    // First-fit placement slack (+1/16) before D97 wide headroom (`plan_region.withWideHeadroom`).
+    const padded_scratch = raw_scratch +| (raw_scratch +| 15) / 16;
+    const wide = plan_region.withWideHeadroom(.{ .scratch = padded_scratch, .host = host_raw }, plan_region.default_alignment);
+    const wide_bytes = wide.scratch +| 2 *| wide.host;
+    // Own per-model narrow arena alongside the shared wide arena (vocab-dominated logits/sample buffers, capped at 128 MiB).
+    const narrow_floor: u64 = @min(@as(u64, 128 << 20), @as(u64, c.vocab_size) *| 1152);
+    return wide_bytes +| narrow_floor;
+}
+
+/// Pre-load D97 arena floor contributed by Step-5's vision tower when `config.keeps_tower` is set; 0 when vision is off.
+/// Step-5's D97 arena is sized to `wide_need.max(p.encode)` (`step5_plan.zig`) while per-request `step5_media.mediaBill`
+/// prices only the output `Media` + host pixel upload; without this floor, `warmFloorChunkBytes` (text chunk 512)
+/// under-bills a vision-enabled load's arena and causes `--memory-budget-gb` to over-allocate expert slots.
+pub fn visionEncodeArenaFloor(config: *const model_mod.ModelConfig) u64 {
+    if (!config.keeps_tower) return 0;
+    const c = config.step5 orelse return 0;
+    const v = c.vision_config orelse return 0;
+    const g: u64 = v.baseGrid();
+    return encodeArenaBytes(&c, v, g *| g);
+}
+
+/// Pre-load chunk transient floor hook (`bills_mlx.chunkCostLending` -> `warmChunkPeakBytes` / `warmFloorChunkBytes`):
+/// bounds the text prefill transient from below by `visionEncodeArenaFloor` when the vision tower is kept (`keeps_tower`).
+pub fn chunkTransientFloor(config: *const model_mod.ModelConfig) ?u64 {
+    if (config.step5 == null) return null;
+    return visionEncodeArenaFloor(config);
 }
 
 const testing = std.testing;
@@ -396,4 +521,77 @@ test "step5 bill: ledgerTerms upper-bounds pool-classed stateBytes + logitsBytes
     try testing.expectEqual(release.max_position_embeddings, ctx_64g_kv4);
     try testing.expect(kv8.at(ctx_64g_kv8) <= (64 << 30));
     try testing.expect(kv4.at(ctx_64g_kv4) <= (64 << 30));
+}
+
+test "step5 bill: visionEncodeArenaFloor and chunkTransientFloor price the D97 encode arena only when keeps_tower is set" {
+    const a = testing.allocator;
+    const json = try step5_config.allocReleaseConfigJson(a);
+    defer a.free(json);
+    const c = try step5_config.parseSlice(a, json);
+    const MiB: u64 = 1 << 20;
+
+    var config = model_mod.ModelConfig{ .model_type = "step5_vl", .step5 = c, .has_vision = true };
+    config.keeps_tower = false;
+    try testing.expectEqual(@as(u64, 0), visionEncodeArenaFloor(&config));
+    try testing.expectEqual(@as(?u64, 0), chunkTransientFloor(&config));
+
+    config.keeps_tower = true;
+    const floor_bf16 = visionEncodeArenaFloor(&config);
+    // Release 52x52 (2,704 patches) D97 encode scratch + 2x host ring + narrow floor is ~2.5-3.3 GiB.
+    try testing.expect(floor_bf16 >= 2_400 * MiB);
+    try testing.expect(floor_bf16 < 3_500 * MiB);
+    try testing.expectEqual(@as(?u64, floor_bf16), chunkTransientFloor(&config));
+
+    // Affine q8 vision quant adds split-K partials without divide-by-zero; zero patches / zero group stay safe.
+    var q8_cfg = config;
+    q8_cfg.step5.?.vision_config.?.quant = .{ .bits = 8, .group = 64 };
+    const floor_q8 = visionEncodeArenaFloor(&q8_cfg);
+    try testing.expect(floor_q8 >= floor_bf16);
+    try testing.expectEqual(@as(u64, 0), encodeArenaBytes(&c, c.vision_config.?, 0));
+    var v_zero_g = c.vision_config.?;
+    v_zero_g.quant = .{ .bits = 8, .group = 0 };
+    try testing.expect(encodeArenaBytes(&c, v_zero_g, 16) > 0);
+    for ([_]u64{ 1, 2, 3, 5 }) |n| try testing.expect(encodeArenaBytes(&c, c.vision_config.?, n) > 0);
+}
+
+test "step5 bill: sparse-layer applicability matches Request.initStates and hostile u32 configs saturate without overflow" {
+    const a = testing.allocator;
+    const json = try step5_config.allocReleaseConfigJson(a);
+    defer a.free(json);
+    var c = try step5_config.parseSlice(a, json);
+
+    // Release has apply_to_full = true, apply_to_sliding = false: bill matches sparseLayerCount.
+    const release_summary = summaryBytesPerToken(&c);
+    const release_pending = pendingBytes(&c);
+    try testing.expect(release_summary > 0 and release_pending > 0);
+
+    // Even if apply_to_full is false while sparse_config.enabled is true, Request.initStates still allocates
+    // DsaState with proxy_dim > 0 on every full layer, so the bill must keep billing them (zero under-billing).
+    c.sparse_config.apply_to_full = false;
+    try testing.expectEqual(release_summary, summaryBytesPerToken(&c));
+    try testing.expectEqual(release_pending, pendingBytes(&c));
+
+    // Disabling sparse_config zeroes summary and pending bytes.
+    c.sparse_config.enabled = false;
+    try testing.expectEqual(@as(u64, 0), summaryBytesPerToken(&c));
+    try testing.expectEqual(@as(u64, 0), pendingBytes(&c));
+
+    // Hostile extreme u32 config fields saturate cleanly without panic or undefined overflow.
+    var huge = c;
+    huge.num_attention_groups = std.math.maxInt(u32);
+    huge.head_dim = std.math.maxInt(u32);
+    huge.sliding_window = std.math.maxInt(u32);
+    huge.vocab_size = std.math.maxInt(u32);
+    huge.hidden_size = std.math.maxInt(u32);
+    huge.sparse_config.enabled = true;
+    huge.sparse_config.proxy_dim = std.math.maxInt(u32);
+    huge.sparse_config.region_block_size = 8;
+    _ = kvRowBytes(&huge, 16);
+    _ = kvRowBytes(&huge, 8);
+    _ = stateBytesPerToken(&huge, 8);
+    _ = stateFixedBytes(&huge, 8);
+    _ = stateBytes(&huge, 8, 1024);
+    _ = drafterStateBytes(&huge, 8);
+    _ = drafterHandoverBytes(&huge, 8);
+    _ = ledgerTermsForWithMtp(&huge, 8, 16, 0, true);
 }

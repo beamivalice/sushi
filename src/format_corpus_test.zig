@@ -39,6 +39,7 @@
 const std = @import("std");
 const testing = std.testing;
 const chat = @import("chat.zig");
+const arch_chat = @import("arch/chat.zig");
 const arch_fx = @import("arch_fixtures_test.zig");
 const reply_tags = @import("reply_tags.zig");
 const tool_syntax = @import("tool_syntax.zig");
@@ -3598,12 +3599,15 @@ test "format corpus: tool traffic renders through every served template, never t
         \\[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
         \\ {"type":"function","function":{"name":"get_time","description":"Get time","parameters":{"type":"object","properties":{}}}}]
     ;
-    const Case = struct { name: []const u8, tpl: []const u8, media: bool = true };
+    const Case = struct { name: []const u8, tpl: ?[]const u8, media: bool = true };
+    const step5_fx = arch_chat.Fixtures("step5");
+    const step5_tpl: ?[]const u8 = if (@hasDecl(step5_fx, "chat_template")) step5_fx.chat_template else null;
     const cases = [_]Case{
         .{ .name = "glm5.3", .tpl = @embedFile("fixtures/glm53_chat_template.jinja") },
         .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
         .{ .name = "mimo-v2.6", .tpl = @embedFile("fixtures/mimo_v26_chat_template.jinja") },
         .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja"), .media = false },
+        .{ .name = "step5", .tpl = step5_tpl },
     };
     const one = [_]chat.ToolCall{.{ .id = "call_1", .name = "get_weather", .arguments = "{\"city\":\"Paris\",\"nested\":{\"a\":[1,{\"b\":true}]}}" }};
     const two = [_]chat.ToolCall{
@@ -3652,7 +3656,8 @@ test "format corpus: tool traffic renders through every served template, never t
     const efforts = [_]?[]const u8{ null, "low" };
     const before = chat.template_fallbacks.load(.monotonic);
     for (cases) |c| {
-        var config = chat.ChatConfig{ .chat_template = c.tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = allocator };
+        const tpl = c.tpl orelse continue;
+        var config = chat.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = allocator };
         for (shapes) |shape| for ([_]?[]const u8{ null, tools }) |tj| for ([_]bool{ true, false }) |thinking| for (efforts) |effort| {
             if (shape.media and !c.media) continue;
             const rendered = try chat.renderChatTemplate(allocator, shape.messages, &config, tj, null, thinking, effort, false);
@@ -3685,16 +3690,20 @@ test "format corpus: a history call whose arguments are not an object still rend
     // A template iterates `tool_call.arguments|items`; a non-object value raises, and the raise is a
     // SILENT fallback that drops the call from the prompt.
     const allocator = testing.allocator;
-    const templates = [_]struct { name: []const u8, tpl: []const u8 }{
+    const step5_fx = arch_chat.Fixtures("step5");
+    const step5_tpl: ?[]const u8 = if (@hasDecl(step5_fx, "chat_template")) step5_fx.chat_template else null;
+    const templates = [_]struct { name: []const u8, tpl: ?[]const u8 }{
         .{ .name = "glm5.3", .tpl = @embedFile("fixtures/glm53_chat_template.jinja") },
         .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
         .{ .name = "mimo-v2.6", .tpl = @embedFile("fixtures/mimo_v26_chat_template.jinja") },
         .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja") },
+        .{ .name = "step5", .tpl = step5_tpl },
     };
     const bad_args = [_][]const u8{ "", "null", "[]", "[1,2]", "5", "\"text\"", "not json", "{\"a\":" };
     const before = chat.template_fallbacks.load(.monotonic);
     for (templates) |t| {
-        var config = chat.ChatConfig{ .chat_template = t.tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = allocator };
+        const tpl = t.tpl orelse continue;
+        var config = chat.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = allocator };
         for (bad_args) |args| {
             const calls = [_]chat.ToolCall{.{ .id = "call_1", .name = "get_weather", .arguments = args }};
             const messages = [_]chat.Message{
@@ -3713,15 +3722,19 @@ test "format corpus: a history call whose arguments are not an object still rend
 
 test "format corpus: a history call whose arguments repeat a key renders the last value, as json.loads reads it" {
     const allocator = testing.allocator;
-    const templates = [_]struct { name: []const u8, tpl: []const u8 }{
+    const step5_fx = arch_chat.Fixtures("step5");
+    const step5_tpl: ?[]const u8 = if (@hasDecl(step5_fx, "chat_template")) step5_fx.chat_template else null;
+    const templates = [_]struct { name: []const u8, tpl: ?[]const u8 }{
         .{ .name = "glm5.3", .tpl = @embedFile("fixtures/glm53_chat_template.jinja") },
         .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
         .{ .name = "mimo-v2.6", .tpl = @embedFile("fixtures/mimo_v26_chat_template.jinja") },
         .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja") },
+        .{ .name = "step5", .tpl = step5_tpl },
     };
     const before = chat.template_fallbacks.load(.monotonic);
     for (templates) |t| {
-        var config = chat.ChatConfig{ .chat_template = t.tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = allocator };
+        const tpl = t.tpl orelse continue;
+        var config = chat.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = allocator };
         const calls = [_]chat.ToolCall{.{ .id = "call_1", .name = "get_weather", .arguments = "{\"city\":\"Paris\",\"unit\":\"c\",\"city\":\"Rome\"}" }};
         const messages = [_]chat.Message{
             .{ .role = "user", .content = "Weather?" },

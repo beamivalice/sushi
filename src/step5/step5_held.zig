@@ -16,6 +16,7 @@ const smp = std.heap.smp_allocator;
 pub const Profile = enum {
     bf16_openLight,
     bf16_resident,
+    bf16_mtp_resident,
     bf16_vision,
 };
 
@@ -34,13 +35,17 @@ pub const Held = struct {
     tower: ?VisionEncoder = null,
     config_hash: u64,
     sheet: contract.Sheet,
+    keep_hidden: bool,
     serves_requests: bool,
 };
 
 var held_state: ?Held = null;
 
-pub fn envOf(_: Profile) [:0]const u8 {
-    return "STEP5_BF16_TINY";
+pub fn envOf(profile: Profile) [:0]const u8 {
+    return switch (profile) {
+        .bf16_openLight, .bf16_resident, .bf16_vision => "STEP5_BF16_TINY",
+        .bf16_mtp_resident => "STEP5_BF16_TINY_MTP",
+    };
 }
 
 pub fn currentProfile() ?Profile {
@@ -66,7 +71,7 @@ pub fn acquire(profile: Profile) !*Held {
             ld.config.test_skip_warm = true;
             try ld.loadServed(dir);
         },
-        .bf16_resident => {
+        .bf16_resident, .bf16_mtp_resident => {
             try ld.prepareOn(smp, ResidentStep5, dir, true);
             try ld.loadServed(dir);
         },
@@ -100,6 +105,7 @@ pub fn acquire(profile: Profile) !*Held {
         .tower = tower,
         .config_hash = configHash(&ld.config),
         .sheet = undefined,
+        .keep_hidden = m.keep_hidden,
         .serves_requests = m.serves_requests,
     };
 
@@ -153,7 +159,10 @@ fn heldRest(w: *std.Io.Writer) bool {
     }
     if (h.ld.xfm.arch_state.step5.model) |m| {
         m.bound = null;
+        m.keep_hidden = h.keep_hidden;
         m.serves_requests = h.serves_requests;
+        m.dropHidden();
+        if (m.own.mtp_state.committed_pos > 0) m.own.mtp_state.empty();
         m.own.kv = bills_policy.kvCacheForLaunch(&h.ld.config, null).config;
     }
     const turn = arch_handle.turnFor(h.ld.h, &h.ld.config);

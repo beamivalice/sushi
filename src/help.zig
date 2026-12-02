@@ -58,10 +58,11 @@ const shared =
     \\                      drive a running server (--url; tests/bench.sh boots
     \\                      it and takes the box rules).
     \\                      `sushi bench --help` for options
-    \\  convert exl3        Convert a Qwen3.8-Flash-Next, MiMo-V2.6-Flash or
-    \\                      GLM-5.3-Flash source checkpoint into a Sushi pack
-    \\                      (routed experts as EXL3). `sushi convert --help`
-    \\                      for options
+    \\  convert exl3        Convert a Qwen3.8-Flash-Next, MiMo-V2.6-Flash,
+    \\                      GLM-5.3-Flash, DeepSeek-V4.1-Flash, Hy4-Flash or
+    \\                      Step-5 source checkpoint into a Sushi pack (routed
+    \\                      experts as EXL3 / STQ). `sushi convert --help` for
+    \\                      options
     \\  repack <pack>       Rewrite an STQ pack in place into the
     \\                      pair-major layout. A shard is replaced only after
     \\                      its rewrite reads back equal; a cut-off run
@@ -129,8 +130,8 @@ const shared =
     \\  --vision-bf16       Keep a bf16 vision tower as stored instead of requantizing
     \\                      it to affine 8-bit at load (more memory, exact tower)
     \\  --vision            Load the vision tower on an SSD-streamed load too (off by
-    \\                      default there, except for DeepSeek-V4.1: its weights
-    \\                      come out of the expert cache)
+    \\                      default there, except for DeepSeek-V4.1, Hy4-Flash and
+    \\                      Step-5: their weights come out of the expert cache)
     \\  --no-prevent-sleep  Allow Mac idle sleep during inference and model
     \\                      loads. Display sleep is always allowed.
     \\  --no-continue-after-thought
@@ -149,7 +150,8 @@ const shared =
     \\                        rounds and GLM DFlash2 (default: ON).
     \\  --no-mtp            Disable the native MTP head. Qwen and MiMo load it
     \\                        and run it by default; GLM's stays off. On
-    \\                        DeepSeek-V4.1 it turns DSpark off.
+    \\                        DeepSeek-V4.1 it turns DSpark off, on Hy4-Flash
+    \\                        DFly2, and on Step-5 MTP-3.
     \\  --mtp               Force the MTP head ON. Qwen and MiMo run it by
     \\                        default, GLM does not; an SSD-streamed pack
     \\                        that cannot stream its head refuses --mtp.
@@ -174,7 +176,8 @@ const shared =
     \\                        stays inside --mtp-min-depth..--mtp-max-depth;
     \\                        equal values pin one depth. DeepSeek-V4.1:
     \\                        DSpark verifies depth + 1 rows (its block
-    \\                        is 5 drafts); a min above 1 never takes a
+    \\                        is 5 drafts); Step-5 MTP-3 caps at 3 drafts
+    \\                        (4 verify rows); a min above 1 never takes a
     \\                        plain step.
     \\  --mtp-max-depth <n> Most tokens an MTP round drafts, 1..8 (default:
     \\                        adaptive — the EV controller plans depth
@@ -214,8 +217,9 @@ const shared =
     \\                      The widest prefill chunk any forward of this model runs:
     \\                        512, 1024, 2048, 4096 or 8192 rows (default: the
     \\                        width the model's own prefill starts at; Hy4-Flash
-    \\                        fixes 4096 at load). Any other value is refused. It
-    \\                        outranks the model's prefill_chunk_max setting.
+    \\                        and Step-5 fix 4096 at load). Any other value is
+    \\                        refused. It outranks the model's prefill_chunk_max
+    \\                        setting.
     \\  --prefill-chunk-min <n>
     \\                      The narrowest width a prompt may run at, one of the same
     \\                        widths (default 512). A prompt that does not fit at a
@@ -274,8 +278,8 @@ const shared =
     \\                        0.3 is a mild setting. A sigmoid router (MiMo)
     \\                        compares sigmoid probabilities.
     \\  --expert-cache-bias <n>
-    \\                      LOSSY, DeepSeek-V4.1, Qwen3.8 and Hy4-Flash streamed STQ
-    \\                        packs only (default: 0 = off, exact routing). At
+    \\                      LOSSY, DeepSeek-V4.1, Qwen3.8, Hy4-Flash and Step-5
+    \\                        streamed packs only (default: 0 = off, exact routing). At
     \\                        decode widths the router scores an expert the layer's
     \\                        cache lacks n lower, so a cached expert within n of it
     \\                        wins the pick; the weights stay the unbiased scores. A

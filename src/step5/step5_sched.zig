@@ -174,6 +174,8 @@ pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?sched.BatchArm {
 
 const max_rows: usize = group_policy.max_rows;
 
+/// Provisional grouped-decode cost priors (shared starting defaults, not yet calibrated on a full-scale
+/// Step-5 STQ pack; adapted online per model via `GroupSchedState`).
 const cost_policy: group_policy.CostPolicy = .{
     .resident = .{ .base_ms = 14.0, .row_ms = 2.8, .draft_ms = 4.5 },
     .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 },

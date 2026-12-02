@@ -378,8 +378,8 @@ Written by `sushi convert vision-affine8 --model <pack> --out <dir>` over an enc
 
 Written by `sushi convert exl3` ([encoder](encoder.md#step5)) and `sushi convert vision-affine8`, and loaded by `src/step5/{step5_load,step5_census,step5_stq,step5_model,step5_mtp,step5_vision}.zig`.
 - **Routed experts** (`model-layer-LL.safetensors`, MoE layers `3..90`, skipping dense prefix `0..2` and trailing dense `91`): `pair_major`-only PAIR1 (or SPEC1) rate groups under `model.layers.{L}.mlp.switch_mlp.{gate,up,down}_proj.gN.{trellis_pm,suh,svh}` (pack-order `.trellis` is refused by name). Source 3D `bf16_split` banks (`model.layers.{L}.moe.{gate,up,down}_proj.weight`) are split into group order with `moe.gate.weight` and `moe.router_bias` rows permuted to match. Uses post-SiLU clamped SwiGLU (`limit = 7`, `min(silu(g), 7) * clamp(u, -7, 7)`).
-- **Trunk banks** (`trunk_quant` SPEC1 `spec1-w15`): large 128-grid trunk projections (`self_attn.{q,o}_proj`, dense `mlp.{gate,up,down}_proj`, `share_expert.{gate,up,down}_proj`) are stored at `--trunk-k` (default K6, or K5/K4) in `model-trunk-LL.safetensors`; `lm_head` and `model.embed_tokens` stay at K6 (`n = 96`) in `model-globals.safetensors`, with `trunk_quant.k` stamped to the ceiling `max(trunk_k, head_k)`.
-- **Kept BF16 / F32**: `self_attn.{k,v}_proj`, all DSA indexer tensors (`sparse_indexer_{q,k,z}` BF16, `sparse_indexer_w` and `sparse_indexer_{q,k}_norm` F32), `self_attn.g_proj`, `moe.gate`, `moe.router_bias`, `ssmax_s`, and all norms stay as stored. Optional MTP-3 layers `92..94` are stored in `model-drafter.safetensors` when present and loaded when `--mtp` is enabled.
+- **Trunk banks** (`trunk_quant` SPEC1 `spec1-w15`): large 128-grid trunk projections (`self_attn.{q,o}_proj`, dense `mlp.{gate,up,down}_proj`, `share_expert.{gate,up,down}_proj`) are stored at `--trunk stq --trunk-k N` (default K6, or K5/K4) in `model-trunk-LL.safetensors`; `lm_head` and `model.embed_tokens` stay at K6 (`n = 96`) in `model-globals.safetensors`, with `trunk_quant.k` stamped to the ceiling `max(trunk_k, head_k)`.
+- **Kept BF16 / F32 & optional MTP-3**: `self_attn.{k,v}_proj`, all DSA indexer tensors (`sparse_indexer_{q,k,z}` BF16, `sparse_indexer_w` and `sparse_indexer_{q,k}_norm` F32), `self_attn.g_proj`, `moe.gate`, `moe.router_bias`, `ssmax_s`, off-grid trunk linears, and all norms stay as stored. When MTP-3 layers (`92..94`) are present, each layer is written into `model-mtp-LL.safetensors` (`eh_proj`, `self_attn.{q,o}_proj`, and `mlp.{gate,up,down}_proj` as STQ at `trunk_rate`, untied `shared_head.output` at K6, and `k/v/g_proj` + norms kept BF16/F32) and loaded when `--mtp` is enabled.
 - **Vision tower at affine 8**: `sushi convert vision-affine8 --model <pack> --out <dir>` moves `vision_model.*` and `vit_large_projector.weight` into `model-vision.safetensors`, quantizing all 191 affine-eligible matrices (47×4 resblock linears, 2 3×3 downsamplers flattened `[out, C*9]`, and projector) at group `visionGroup(width)` (`128` on release, `0` matrices kept BF16; `conv1`, positional embedding, norms, biases, and LayerScale gammas stay BF16) and stamping `vision_quant` in `config.json`.
 
 ### Stored-affine trunk linears (`mimo_v2`)
@@ -456,14 +456,14 @@ string, because that is all safetensors stores. The engine reads these keys:
 | `tile_order` | `pair_major` on a shard holding `trellis_pm` tensors ([tile order](#tile-order)); absent otherwise |
 
 A converter adds its own provenance keys beside them; the engine reads none of
-those. `sushi convert exl3` writes `encoder`, `quantizer`, `global_scale_search`, `calib_sha256`, `calib_tokens` and
-`hessian_min_rows` ([encoder](encoder.md#what-is-written)).
+those. `sushi convert exl3` writes `encoder`, `quantizer`, `global_scale_search`, `calib_sha256` (generic driver), `calib_tokens` and
+`hessian_min_rows` (own-writer STQ drivers like Hy4-Flash and Step-5 stamp `pack_revision`, `hessian`, `synthetic`, `pin_pass`, `calib_tokens`, `hessian_min_rows`, and `quantizer`; [encoder](encoder.md#what-is-written)).
 
 A stored-affine trunk shard stamps `format: affine` with its `bits` and
 `group_size`, and carries no `k`, `codebook` or `window`, so the load check
 below has nothing to compare on it.
 
-**Load (`pack_index.validateShardStamps`, called via `mimo_source.validateShardStamps` and `pack_index.validateExl3Catalog` for `PackLayout.stamped` architectures `mimo_v2` and `glm5_next`; `pack_index.validateTileOrderCatalog` runs for all `.exl3_k4` packs, while `qwen4_exp`, `hy_v4_flash`, and `deepseek_v41` validate tile order/census/revision instead of legacy EXL3 shard stamps).**
+**Load (`pack_index.validateShardStamps`, called via `mimo_source.validateShardStamps` and `pack_index.validateExl3Catalog` for `PackLayout.stamped` architectures `mimo_v2` and `glm5_next`; `pack_index.validateTileOrderCatalog` runs for all `.exl3_k4` packs, while `qwen4_exp`, `hy_v4_flash`, `deepseek_v41`, and `step5_vl` validate tile order/census/revision instead of legacy EXL3 shard stamps).**
 Before any bytes are uploaded, a stamped shard's `codebook`, `window` and `k` are checked against `expert_quant`.
 A disagreement is `Exl3ShardStampMismatch` — a named refusal, never garbage
 weights. An **unstamped** shard is legacy and is admitted. `k` is compared as

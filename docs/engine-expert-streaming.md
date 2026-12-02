@@ -6,7 +6,7 @@ the zero-copy slab I/O and the correctness bars. Read this before touching `src/
 
 Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
 [engine-memory-admission](engine-memory-admission.md), [qwen4-arch](qwen4-arch.md),
-[mimo2-arch](mimo2-arch.md), [glm5-arch](glm5-arch.md), [server-lifecycle](server-lifecycle.md#settings).
+[mimo2-arch](mimo2-arch.md), [glm5-arch](glm5-arch.md), [hy4-flash-arch](hy4-flash-arch.md), [step5-arch](step5-arch.md), [server-lifecycle](server-lifecycle.md#settings).
 
 ## Code map
 
@@ -30,6 +30,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 | `src/prefetch_plan.zig` | `PrefetchCredit` read-rate credit accounting and candidate ranking (`rankWanted`) for `--ssd-prefetch` |
 | `src/expert_bf16_kernels.zig` | bf16 selected-expert kernels over a slab |
 | `src/hy4flash/hy4_model.zig` | Hy4-Flash streamed STQ/BF16 expert routing (`moeStqStreamed`, cache-bias penalty, `hostPicksAsync`, `startPrefillSplit`/`finishPrefillSplit`) |
+| `src/step5/step5_model.zig` | Step-5 streamed STQ (`exl3_k4`) and 3D split BF16 (`bf16_split`) expert routing (`moeStqStreamed`, `moeBf16Streamed`, trailing dense `last_moe_layer_excl`, cache-bias penalty, `fills_slabs_in_place`) |
 | `src/dsv41/dsv41_stream.zig` | DeepSeek-V4.1 STQ (`StqStream`: async `specGrouped` queueing, late settle, prefetch) and MXFP4 (`mxfp4_w123`) slab streaming |
 | `src/glm5/glm5_stream.zig` | GLM's routed experts over the engine (BF16, FP8 or EXL3 slabs), the native teacher's capture budget |
 | `src/cooler_warm.zig` | Served warm driver (`warmServed`), `Engine.setWarmCacheOnly`, `archWarmDryPipelines`, and `warmSamplerPipelines` |
@@ -52,16 +53,19 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 | DeepSeek-V4.1 | Original / MXFP4 source | `mxfp4_w123` | streams; required | streams (layer-major source capture, `dsv41/kld_capture.zig`) |
 | Hy4-Flash | Sushi STQ pack (PAIR1 `.gN`) | `exl3_k4` | streams | streams |
 | Hy4-Flash | BF16 source | `bf16_fused` | streams; required | streams (the teacher, incl. `--layer-major`, `hy4_kld_capture.zig`) |
+| Step-5 (experimental) | Sushi STQ pack (PAIR1 `.gN`) | `exl3_k4` | streams | streams (`kld compare`) |
+| Step-5 (experimental) | BF16 source (`1089 GiB` routed, layers `3..90`, `last_moe_layer_excl = 91`) | `bf16_split` | streams; required | streams (the teacher, incl. `--layer-major`, `step5_kld_capture.zig`) |
 | MiMo-V2.6-Flash | Sushi EXL3 pack | `exl3_k4` beside the FP8 trunk | streams | streams |
 | MiMo-V2.6-Flash | original checkpoint | `mxfp4_individual` | streams; required | streams (the teacher) |
 | GLM-5.3-Flash | Sushi EXL3 pack | `exl3_k4` | streams | streams (a BF16-latent student reference) |
 | GLM-5.3-Flash | BF16 source (643 GB) | `bf16_individual` | streams; required | native streamed teacher |
 | GLM-5.3-Flash | FP8 release | `fp8_individual` beside its FP8 trunk | streams (hermetic proof only) | refused |
 
-- Rate-group (`.gN`) EXL3 packs stream on Flash-Next, DeepSeek-V4.1, and Hy4-Flash ([below](#rate-groups)); on MiMo, and for pruned layers, they are
+- **`bf16_split` and `last_moe_layer_excl`:** `ExpertSource.split_bf16_banks` / `Layout.bf16_split` (`src/expert_store.zig`) streams three separate 3D BF16 banks (`model.layers.{L}.moe.{gate,up,down}_proj.weight`, validated by dtype, rank 3, shape, and exact bytes). Generic `ModelConfig` MoE bounds (`first_k_dense_replace..last_moe_layer_excl`, with `last_moe_layer_excl = null` defaulting to `num_hidden_layers`) allow trailing dense layers (such as Step-5 layer `91`) to allocate zero expert slabs and skip store/pack-index validation cleanly.
+- Rate-group (`.gN`) EXL3 packs stream on Flash-Next, DeepSeek-V4.1, Hy4-Flash, and Step-5 ([below](#rate-groups)); on MiMo, and for pruned layers, they are
   refused by name (`Exl3RateGroupsStreamingUnsupported`, `Exl3RaggedStreamingUnsupported`) and serve resident. GLM
   serves no rate groups at all (`Exl3RateGroupsUnsupported`).
-- Vision is off under streaming unless asked for, except DeepSeek-V4.1 and Hy4-Flash, which load it by default (`vision_on_streamed`, [below](#vision)); a streamed model without the tower serves text only.
+- Vision is off under streaming unless asked for, except DeepSeek-V4.1, Hy4-Flash, and Step-5, which load it by default (`vision_on_streamed`, [below](#vision)); a streamed model without the tower serves text only.
 - GLM's routed experts go through `glm5_stream.Stream`: BF16 source experts through the clamped `gather_mm`
   composite, EXL3 banks through the resident `routedExl3` dispatch; router ids become slot ids, scores, clamps and
   the FP32 reduction are untouched, and each layer completes before its slabs are reused.
@@ -86,11 +90,11 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 <a id="vision"></a>
 ## Vision (`--vision`)
 
-- **A streamed load leaves the tower off by default (DeepSeek-V4.1 and Hy4-Flash excepted)** and logs what it would cost (`[vision] off under expert
+- **A streamed load leaves the tower off by default (DeepSeek-V4.1, Hy4-Flash, and Step-5 excepted)** and logs what it would cost (`[vision] off under expert
   streaming; pass --vision to load the tower (+X GB, -N slots/layer)`); an image is then a 400 naming `--vision`.
   `--vision` or a per-model `vision: true` loads it (`--no-vision` > `--vision`/`vision` > default; both flags at
-  once are refused). A resident load keeps its tower on by default and takes `--vision` as a no-op. DeepSeek-V4.1 and Hy4-Flash are
-  the exceptions: both declare `vision_on_streamed = true`, so their streamed default is ON (`visionChoiceFor`), billed in the same `vision` term, and a budget too small for
+  once are refused). A resident load keeps its tower on by default and takes `--vision` as a no-op. DeepSeek-V4.1, Hy4-Flash, and Step-5 are
+  the exceptions: all three declare `vision_on_streamed = true`, so their streamed default is ON (`visionChoiceFor`), billed in the same `vision` term, and a budget too small for
   it is refused (`SsdBudgetBelowVision`, naming `--memory-budget-gb`) until raised or `--no-vision` is passed.
 - **The tower is resident and billed in the ledger** (`vision` term, `resolveStreamedVision`): the expert cache
   shrinks by its weights. A budget that cannot hold it beside two slots per layer is `SsdBudgetBelowVision` (503).
@@ -106,6 +110,7 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 | Qwen3.8-Flash-Next packs, BF16 source | 897,862,112 B (597,327,776 B billed, [requantized](qwen4-arch.md#vision-tower)) | 1,003,520 px default bound (3,920) | 1.77 GB (`D97` wide arena on Cooler) |
 | DeepSeek-V4.1 packs / source | ~0.97 GB BF16 (501,303,296 B / 0.50 GB billed, [requantized](dsv41-memory.md#vision-requant)) | `max_tokens = 1024`, `downsample = 3` (9,198) | `dsv41_vision.encodeScratchBytes` (`D97` wide arena on Cooler) |
 | Hy4-Flash STQ / BF16 | 0.93 GB BF16 / 0.63 GB affine 8 (`vision_quant`, [held as stored](hy4-flash-arch.md#vision-tower-and-merger)) | 1536² `ENGINE_MAX_PIXELS` cap (9,216) | `hy4_encode_plan.need` `D97` wide arena (`hy4_media.mediaBill` per request) |
+| Step-5 STQ / BF16 | 3.690 GiB BF16 / 1.908 GiB affine 8 (`vision_quant`, [step5-arch](step5-arch.md)) | 3024 px cap (`504²` crops + `728²` overview) | `step5_encode_plan` `D97` wide arena |
 | MiMo-V2.6-Flash 2.3bpw | 1,457,188,864 B | 1536² engine cap (9,216) | 2.26 GB |
 | GLM-5.3-Flash 2.3/2.5bpw (affine tower) | 493,389,824 B | 8,000 merged tokens (32,000) | ~5.8 GB |
 | GLM-5.3-Flash BF16 source | 1,127,254,016 B | 8,000 merged tokens (32,000) | ~5.8 GB |
@@ -114,7 +119,7 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 
 - **`--memory-budget-gb <n[.d]>` (canonical, total RAM budget)** (`streaming_budget.solveMemoryBudgetForPack`, `memory_budget_gb` in `model-settings.json`): accepts positive integers or 1-decimal-digit GiB values (`0.1..512.0`, stored as exact tenths `1..5120`, exact bytes `(tenths * GiB) / 10`). Given total RAM budget `B`, the solver deducts the exact non-weight load/serving overhead (planned KV/arena/static terms, vision encode, and warmup) and finds the largest whole-slot weights budget `W <= B` such that `planFromPack(W)` succeeds and all three checks (`W + expertStreamingBesideBudgetBytes`, `expertStreamingFitNeed` without `active`, and `loadRequirementBytes`) are `<= B` — eliminating the planner-vs-preflight gap. If the full resident pack + serving fits inside `B`, it stops at the exact resident weights need (`W_resident`, zero workspace/bounce) and leaves leftover room for context. If even the minimum viable plan exceeds `B`, it refuses naming the exact minimum `--memory-budget-gb <X.Y>` (rounded up to 0.1 GiB) with weights/scratch, expert cache floor, and serving/KV/arena breakdown.
 - **A union workspace exists only where the served shape bills one** (`expert_plan.makesGroupedUnion`,
-  `servedShape`): an arch that routes within its cache (Hy4, `union_within_cache`) makes none at the load, uniform or
+  `servedShape`): an arch that routes within its cache (Hy4 and Step-5, `union_within_cache` / `expert_union_within_cache`) makes none at the load, uniform or
   rate-grouped, and a route wider than a pool is `RouteWiderThanCache`. A streamed Hy4 STQ load once made the
   rate-grouped workspace of every kept expert on no bill; its prefill and decode now partition picks against each rate
   group's actual per-layer pool capacity (`Engine.layerPools`), so every batch fits inside every rate-group pool
@@ -126,14 +131,14 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
   every pool to its whole layer, reads all of them at load (`[expert-stream] resident:` line; no 80% warm) and maps
   each expert to its slot (`LayerState.resident_map`), so a DeepSeek STQ route takes its slots on the GPU with no
   host read of the picks (`Engine.residentRoute`). Same bytes out as the streamed path (tested on the tiny STQ pack).
-- Precedence: explicit CLI flag (`--memory-budget-gb` or `--ssd-budget-gb`, switching modes cleanly over any saved setting via `streaming_budget.resolveBudget`) > `model-settings.json` (`memory_budget_gb` or `ssd_budget_gb`) > the RAM default (DeepSeek and Hy4-Flash, the archs whose `serveDefaults` set `ram_budget`: `streaming_budget.ramDefaultBudget`) > `ExpertStreamingRequired` 503 naming `--memory-budget-gb` / `memory_budget_gb`. The default is 80 GiB on a 96 GB Mac, 96 on 128 GB (108 with `iogpu.wired_limit_mb` at 120000 or more), the planner's resident need on 48, 64, 192, 256 and 512 GB (a 48 or 64 GB Mac that cannot hold the pack resident streams at the largest budget its limits and its preflight admit, and the load line says which limit stepped it down; a Mac of another size, 32 or 36 GB, has no default), each stepped down to the largest whole GiB that fits the lower of the residency limit and the user-wire cap beside a 1M request and an image encode. Every load path that takes a budget (serve, `kld`) resolves it through `model_load/streaming.withRamDefault`, never its own copy; the DeepSeek layer-major capture sizes its window batch from that budget.
+- Precedence: explicit CLI flag (`--memory-budget-gb` or `--ssd-budget-gb`, switching modes cleanly over any saved setting via `streaming_budget.resolveBudget`) > `model-settings.json` (`memory_budget_gb` or `ssd_budget_gb`) > the RAM default (DeepSeek, Hy4-Flash, and Step-5, the archs whose `serveDefaults` set `ram_budget`: `streaming_budget.ramDefaultBudget`) > `ExpertStreamingRequired` 503 naming `--memory-budget-gb` / `memory_budget_gb`. The default is 80 GiB on a 96 GB Mac, 96 on 128 GB (108 with `iogpu.wired_limit_mb` at 120000 or more), the planner's resident need on 48, 64, 192, 256 and 512 GB (a 48 or 64 GB Mac that cannot hold the pack resident streams at the largest budget its limits and its preflight admit, and the load line says which limit stepped it down; a Mac of another size, 32 or 36 GB, has no default), each stepped down to the largest whole GiB that fits the lower of the residency limit and the user-wire cap beside a 1M request and an image encode. Every load path that takes a budget (serve, `kld`) resolves it through `model_load/streaming.withRamDefault`, never its own copy; the DeepSeek layer-major capture sizes its window batch from that budget.
   An explicit launch flag always beats `model-settings.json` ([server-lifecycle](server-lifecycle.md#settings)).
 - The load's fit check prices serving at the per-request ladder's floor rung (512), since a request picks its own
   rung against free memory; a pinned chunk is priced as given; an explicit
   `--prefill-chunk-min` sets the floor the load proves.
-- **Streamed Flash-Next, DeepSeek-V4.1, and Hy4-Flash bill no expert fill peak** (`bills.billedFillPeakBytes`); MiMo and GLM keep theirs. The
+- **Streamed Flash-Next, DeepSeek-V4.1, Hy4-Flash, and Step-5 bill no expert fill peak** (`bills.billedFillPeakBytes`); MiMo and GLM keep theirs. The
   fill peak (`fillPeakBytes`: two union workspaces, a cache layer, a batch) rode on top of a budget that already holds
-  the union workspace and the bounce. DeepSeek-V4.1 and Hy4-Flash declare `fills_slabs_in_place = true` in their `arch.zig` `config_facts` because `expert_stream.Engine` fills their preallocated zero-copy Metal slabs in place; `bills.loadStagingBytes` bills `workspace_bytes` once at load (plus `expertPoolBytes()` where used — full union workspace on DeepSeek and Hy4 `--layer-major` capture, ~0.64 MiB `union_meta_bytes` or 0 on served Hy4 with `union_within_cache = true`). M1 Max, `--ssd-budget-gb 23`, kv8, lean: a cold 8k prompt peaked 1,224 MiB over
+  the union workspace and the bounce. DeepSeek-V4.1, Hy4-Flash, and Step-5 declare `fills_slabs_in_place = true` in their `arch.zig` `config_facts` because `expert_stream.Engine` fills their preallocated zero-copy Metal slabs in place (including Step-5's `bf16_split` and `exl3_k4` layouts); `bills.loadStagingBytes` bills `workspace_bytes` once at load (plus `expertPoolBytes()` where used — full union workspace on DeepSeek and Hy4/Step-5 `--layer-major` capture, ~0.64 MiB `union_meta_bytes` or 0 on served Hy4/Step-5 with `union_within_cache = true`). M1 Max, `--ssd-budget-gb 23`, kv8, lean: a cold 8k prompt peaked 1,224 MiB over
   the loaded weights and a 45k 1,683, the resident pack's own peak, against bills of 3,270 and 3,821 that carried it.
 - Admission `budget + planned KV (+ the largest image encode under --vision) <= wired limit`; the refusal names the
   `iogpu.wired_limit_mb` that would admit.
@@ -147,7 +152,7 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 - `GroupCache`: plain per-layer LRU, prefill misses at MRU, every HIT of a route touched before any admit, surplus
   misses fall to the union workspace. Batched decode rides the union path.
 - **Host-route scratch (`Engine.route_scratch`)**: `Engine` owns one `RouteScratch` (debug-guarded by `in_route`) reused across host routes (`prepareSlab`, `prepareGrouped`, `prepareSplit`, `prepareBorrowed`) via `GroupCache.resolveInto` (skipping `union_slots`/`remapped` when `!workspace`); `prefetchFill` and `bulkFillGrouped` keep the owning `GroupCache.resolve`.
-- **MTP/drafters stay resident on supported streamed packs** (`admission.streamedMtpHead`, the arch's `streamed_mtp_head`): Qwen3.8 EXL3/STQ (`.exl3_k4`), DeepSeek-V4.1 STQ & MXFP4-W123 (DSpark), and Hy4-Flash STQ & BF16 (DFly2) keep their head/drafter resident (`ModelConfig.stream_mtp_head`, billed in the ledger and session bill) and verify on the streamed decode path (`--no-mtp` or `"mtp": false` loads without it, `[mtp] off`). Any other streamed model or layout (MiMo, GLM, Qwen BF16 fused) refuses an explicit `--mtp` (`ExpertStreamingMtpUnsupported`), drops a settings `mtp: true` with a warning, and resolves the default off; grouped multi-request verify on Qwen stays resident-only; `enable_mtp:true` without a loaded head is a named 400.
+- **MTP/drafters stay resident on supported streamed packs** (`admission.streamedMtpHead`, the arch's `streamed_mtp_head`): Qwen3.8 EXL3/STQ (`.exl3_k4`), DeepSeek-V4.1 STQ & MXFP4-W123 (DSpark), Hy4-Flash STQ & BF16 (DFly2), and Step-5 STQ & BF16 (MTP-3 on `.exl3_k4` and `.bf16_split`) keep their head/drafter resident (`ModelConfig.stream_mtp_head`, billed in the ledger and session bill) and verify on the streamed decode path (`--no-mtp` or `"mtp": false` loads without it, `[mtp] off`). Any other streamed model or layout (MiMo, GLM, Qwen BF16 fused) refuses an explicit `--mtp` (`ExpertStreamingMtpUnsupported`), drops a settings `mtp: true` with a warning, and resolves the default off; grouped multi-request verify on Qwen stays resident-only; `enable_mtp:true` without a loaded head is a named 400.
 - **DFlash2 on a streamed Flash-Next**: a drafter named with `--drafter` loads resident and its bytes join the trunk in the ledger, so the expert
   cache is cut from the budget that remains (`planExpertStreamingWith`; Sushi-2.6bpw at 32 GiB: 342 -> 326 slots/layer). Its 2..8-row
   verify rides the same streamed decode path as an MTP verify (greedy bank byte-equal to serial, stream == non-stream).

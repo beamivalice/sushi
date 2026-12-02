@@ -70,7 +70,7 @@ it may still run streamed ([Choosing a pack and streaming](usage-streaming.md)),
 | Hy4-Flash-Sushi-STQ-4bpw | 96 GB | 96 GB |
 
 Sizes are the whole download; a Qwen pack's n-gram table, DeepSeek's 189 GiB of Engram tables and Hy4-Flash's Engram tables stay on the SSD and are
-never loaded. Offline, `sushi list` shows only the models on disk.
+never loaded. Offline, `sushi list` shows only the models on disk. Step-5 (`step5_vl`) is experimental with no published STQ pack yet, so `sushi pull` and `sushi list` do not offer a Step-5 pack alias ([step5-arch](step5-arch.md)).
 
 A pack carries a revision in `config.json` (`pack_revision.id`; a pack without it is revision 1.0). When Hugging Face
 publishes a higher revision of a pack you have downloaded, `sushi list` prints, under its row,

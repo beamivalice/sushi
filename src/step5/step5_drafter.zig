@@ -4,12 +4,14 @@
 //! verifies `[t1, drafts...]` through the backbone with a pre-verify mark (`Model.markSpan`),
 //! keeps the first `1 + accepted` rows via `Model.rollbackTo` replay when `keep < v.n`,
 //! and advances per-request `MtpRequestState` on the verified target residuals via `step5_plan.runSyncCommitted`.
+const std = @import("std");
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const spec_types = @import("../spec_types.zig");
 const sampler = @import("../sampler.zig");
 const drafter_round = @import("../drafter_round.zig");
 const step5_drafter_head = @import("step5_drafter_head.zig");
+const step5_forward = @import("step5_forward.zig");
 const step5_mtp = @import("step5_mtp.zig");
 const step5_model = @import("step5_model.zig");
 const step5_plan = @import("step5_plan.zig");
@@ -86,6 +88,113 @@ pub fn finishGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
     return Hooks.finish(xfm, ctx, accepted);
 }
 
+/// How many trailing tokens of the current forward (`ids.len == n`) should be primed into `MtpRequestState`,
+/// skipping early prefill chunks strictly before the final `step5_mtp.prime_tail_max` (512) prompt tokens.
+pub fn primeTailWant(xfm: *const Trunk, m: *const step5_model.Model, n: usize, prefill_rest: usize, spliced: bool) usize {
+    if (n == 0 or spliced or !m.keep_hidden or xfm.arch_state.step5.drafter == null or mlx.engine.dryOn()) return 0;
+    return @min(n, step5_mtp.prime_tail_max -| prefill_rest);
+}
+
+/// Syncs `tail_rows` trailing host FP32 backbone residuals `h_tail` (`[tail_rows, H]`) and their matching tail of
+/// `ids` into `r.mtp_state` in narrow `<= verify_rows_max` chunks (reusing `r.verify_hiddens_fixed` on Cooler so
+/// zero closed-pool allocations or late Metal pipelines occur).
+pub fn primeTail(
+    xfm: *Trunk,
+    m: *step5_model.Model,
+    r: *step5_model.Request,
+    ids: []const u32,
+    h_tail: []const f32,
+    tail_rows: usize,
+) !void {
+    const d = &(xfm.arch_state.step5.drafter orelse return);
+    const n_rows = @min(tail_rows, ids.len);
+    if (n_rows == 0) return;
+    const h_dim: usize = m.config.hidden_size;
+    if (h_tail.len < n_rows * h_dim) return error.Step5MtpShapeMismatch;
+
+    const mtp_st = try m.ensureMtpState(r, d.num_layers);
+    if (n_rows < ids.len and mtp_st.committed_pos > 0) mtp_st.empty();
+
+    const sync_ids = ids[ids.len - n_rows ..];
+    const chunk_max: usize = @intCast(step5_forward.verify_rows_max);
+    r.verify_hiddens_len = 0;
+    var off: usize = 0;
+    while (off < n_rows) : (off += chunk_max) {
+        const k = @min(chunk_max, n_rows - off);
+        const f32_slice = h_tail[off * h_dim .. (off + k) * h_dim];
+        if (r.verify_hiddens_fixed) |fixed| if (mlx.engine.isOurs(fixed)) {
+            const dst = std.mem.bytesAsSlice(f32, try mlx.engine.hostWritable(fixed));
+            @memcpy(dst[0 .. k * h_dim], f32_slice);
+            var h_view = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(h_view);
+            try mlx.check(mlx.mlx_slice(
+                &h_view,
+                fixed,
+                &[_]c_int{ 0, 0 },
+                2,
+                &[_]c_int{ @intCast(k), @intCast(h_dim) },
+                2,
+                &[_]c_int{ 1, 1 },
+                2,
+                m.s,
+            ));
+            try step5_plan.runSyncCommitted(m, d, mtp_st, sync_ids[off .. off + k], h_view);
+            continue;
+        };
+        const h_chunk = try mlx.newData(f32_slice.ptr, &.{ @intCast(k), @intCast(h_dim) }, .float32);
+        defer _ = mlx.mlx_array_free(h_chunk);
+        try step5_plan.runSyncCommitted(m, d, mtp_st, sync_ids[off .. off + k], h_chunk);
+    }
+}
+
+/// Primes `r.mtp_state` right after `step5_plan.run` exits its arena in `arch.zig:forward`.
+/// Uses `verify_hiddens_fixed` directly when `ids.len <= verify_rows_max` (zero CPU copy) and streams
+/// `m.prime_tail_buf` through narrow `<= verify_rows_max` chunks when `ids.len > verify_rows_max`.
+pub fn primeAfterForward(
+    xfm: *Trunk,
+    m: *step5_model.Model,
+    r: *step5_model.Request,
+    ids: []const u32,
+    want_prime: usize,
+) !void {
+    const d = &(xfm.arch_state.step5.drafter orelse return);
+    const tail_n = @min(want_prime, ids.len);
+    if (tail_n == 0) return;
+
+    if (comptime @hasField(step5_model.Model, "prime_tail_buf")) {
+        if (m.prime_tail_rows > 0) {
+            const buf = m.prime_tail_buf orelse return;
+            const n_rows = @min(m.prime_tail_rows, tail_n);
+            const h_dim: usize = m.config.hidden_size;
+            const tail_buf = buf[(m.prime_tail_rows - n_rows) * h_dim .. m.prime_tail_rows * h_dim];
+            return primeTail(xfm, m, r, ids, tail_buf, n_rows);
+        }
+    }
+
+    const vh = m.takeVerifyHiddens(r, ids.len) orelse return;
+    defer _ = mlx.mlx_array_free(vh);
+    const mtp_st = try m.ensureMtpState(r, d.num_layers);
+    if (tail_n < ids.len) {
+        if (mtp_st.committed_pos > 0) mtp_st.empty();
+        var sub = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sub);
+        const h_dim: c_int = @intCast(m.config.hidden_size);
+        try mlx.check(mlx.mlx_slice(
+            &sub,
+            vh,
+            &[_]c_int{ @intCast(ids.len - tail_n), 0 },
+            2,
+            &[_]c_int{ @intCast(ids.len), h_dim },
+            2,
+            &[_]c_int{ 1, 1 },
+            2,
+            m.s,
+        ));
+        return step5_plan.runSyncCommitted(m, d, mtp_st, ids[ids.len - tail_n ..], sub);
+    }
+    return step5_plan.runSyncCommitted(m, d, mtp_st, ids, vh);
+}
+
 pub const Hooks = struct {
     pub const Draft = step5_mtp.Draft;
     pub const row_grammar = @import("../text/row_grammar.zig");
@@ -93,6 +202,8 @@ pub const Hooks = struct {
     pub const diag_env = "SUSHI_STEP5_MTP_ROWS";
     /// Drafts of the widest exact verify block (`max_rows - 1 = 3` for MTP-3).
     pub const copy_narrow: usize = max_rows - 1;
+    /// Allow non-exact layouts (BF16 `bf16_split` packs) to gate speculation off via the cost gate.
+    pub const gate_non_exact: bool = true;
 
     pub fn draft(xfm: *Trunk, ctx: *ForwardCtx, t1: u32) !Draft {
         return draftMeasured(xfm, ctx, t1, null, null);
@@ -149,6 +260,49 @@ pub const Hooks = struct {
         try mlx.check(mlx.mlx_reshape(&out, logits, &[_]c_int{ 1, @intCast(ids.len), mlx.getShape(logits)[1] }, 3, xfm.s));
         ctx.cache.step = r.pos;
         return out;
+    }
+
+    /// Plain 1-row readout when the cost gate or `--max-mtp-ctx` keeps the next round plain too:
+    /// runs `.last` readout without hidden-state capture so `finish` skips the 3-layer MTP sync.
+    pub fn verifyPlain(xfm: *Trunk, ctx: *ForwardCtx, id: u32) !mlx.mlx_array {
+        const st = &xfm.arch_state.step5;
+        const m = st.model orelse return error.Step5ModelMissing;
+        const scope = m.enterForward(step5_state.requestOf(ctx));
+        defer scope.endForward();
+        const r = m.req();
+        if (r.pos != ctx.cache.step) return error.Step5CachePositionMismatch;
+        if (r.verify != null) return error.Step5VerifyOpen;
+        if (r.needsReserve(r.pos + 1)) {
+            try m.reserveFor(@max(ctx.cache.end_tokens, @max(r.reach, r.pos + 1)));
+        }
+        var v: step5_state.Verify = .{ .mark = null, .ids = @splat(0), .n = 1 };
+        v.ids[0] = id;
+        const was_keep = m.keep_hidden;
+        m.keep_hidden = false;
+        defer m.keep_hidden = was_keep;
+        m.dropHidden();
+        if (r.mtp_state.committed_pos > 0) r.mtp_state.empty();
+        if (xfm.expert_stream) |engine| engine.beginForward();
+        defer if (xfm.expert_stream) |engine| engine.finishForward(1);
+        const logits = try step5_plan.run(m, &.{id}, null, .last);
+        defer _ = mlx.mlx_array_free(logits);
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_reshape(&out, logits, &[_]c_int{ 1, 1, mlx.getShape(logits)[1] }, 3, xfm.s));
+        r.verify = v;
+        ctx.cache.step = r.pos;
+        return out;
+    }
+
+    pub fn setPlainKeepHidden(xfm: *Trunk, keep: bool) bool {
+        const m = xfm.arch_state.step5.model orelse return false;
+        const was = m.keep_hidden;
+        m.keep_hidden = keep;
+        if (!keep and (!m.serves_requests or m.bound != null)) {
+            m.dropHidden();
+            if (m.req().mtp_state.committed_pos > 0) m.req().mtp_state.empty();
+        }
+        return was;
     }
 
     pub fn hasHandover(xfm: *Trunk, ctx: *ForwardCtx) bool {
@@ -212,8 +366,7 @@ pub const Hooks = struct {
     pub fn sampledDraws(sampling: sampler.SamplingParams, logits: mlx.mlx_array, rows: usize, s: mlx.mlx_stream) !mlx.mlx_array {
         const host = mlx.engine.enter(s);
         defer host.end();
-        const max_v = @import("step5_sample_plan.zig").max_verdict_rows;
-        if (rows == 0 or rows > max_v or !host.own) return error.SpecDecodeUnsupported;
+        if (rows == 0 or rows > @import("step5_sample_plan.zig").max_verdict_rows or !host.own) return error.SpecDecodeUnsupported;
         var masked = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(masked);
         if (sampling.suppress_mask) |mk| try sampler.applySuppressMask(&masked, logits, mk, s);

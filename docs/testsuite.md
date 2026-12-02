@@ -74,7 +74,7 @@ Every test has exactly one of these purposes. A test that fits none is not writt
   | binary | holds |
   |---|---|
   | `test-cooler`, `test-cooler-requests` | the Sushi Cooler contract split across two balanced binaries (both selected by `-Dtest-step=test-cooler`): `test-cooler` runs load/manifest/pool/prefill-bill/load-fault/late steps (`cooler-load`, `-manifest`, `-pool`, `-prefill-bill`, `-load-fault-mlx`, `-load-fault-pool`, late cells); `test-cooler-requests` runs request/restore/fault/held steps (`cooler-requests`, `-restore`, `-requests-fault-spec`, `-requests-fault-rows`, `-held-requests`, `-held-restore`, `cooler-late-dsv41-group-dspark`) |
-  | `test-deepseek`, `test-qwen`, `test-glm`, `test-mimo`, `test-hy4` | `src/dsv41/`, `src/qwen4/`, `src/glm5/`, `src/mimo2/`, `src/hy4flash/`, less their prefix-cache files |
+  | `test-deepseek`, `test-qwen`, `test-glm`, `test-mimo`, `test-hy4`, `test-step5` | `src/dsv41/`, `src/qwen4/`, `src/glm5/`, `src/mimo2/`, `src/hy4flash/`, `src/step5/`, less their prefix-cache files |
   | `test-kernels` | `src/tensor/` and the shared kernels (attention, verify, MoE, FP8, MTP, DFlash, hyper-connections, MLX and Metal glue), split via `SUSHI_TEST_SELECT` into `test-kernels-core`, `test-kernels-affine-f16`, `test-kernels-affine-bf16`, `test-kernels-route` plus late cells |
   | `test-generate` | generation, the scheduler, MTP and DFlash rounds, sampling, the KV and SSM caches, the trunk |
   | `test-load` | `src/arch/`, the model and its loader, registry, discovery, owned weights, expert I/O, Engram tables, the Cooler side, imatrix, KLD, live bills |
@@ -210,7 +210,7 @@ Every test has exactly one of these purposes. A test that fits none is not writt
 - **Another GPU's arms** are tested by running the binaries as that GPU: `MLX_METAL_GPU_ARCH=applegpu_g13s` makes MLX, the device
   profile and the engine dispatch as an M1 Max (`tests/dsv41/test_g13_rehearsal.sh`). A test about one arm's bytes names it
   (`device.current().has(.matrix_g17)`), never a chip.
-- The pack tier's envs: `HY4_BF16_TINY` (the Hy4-Flash tiny in the release's layout and its transformers oracle, `${SUSHI_MODELS_DIR}/tiny-models/hy4-bf16-tiny`; `tests/dump_hy4_fixtures.py`; its GPU tests run with `MLX_ENABLE_TF32=0`, which the `test-hy4` and `hy4-late-*` steps set themselves (`hy4_tf32_off` in `build.zig`), else TF32 products move the logits past the oracle's bar), `DSV41_TINY` (the default-geometry dump WITH DSpark stages, `${SUSHI_MODELS_DIR}/tiny-models/dsv41-dspark-tiny`), `DSV41_STQ_TINY`, `DSV41_STQ_TINY_PM` (its pair-major copy), `DSV41_EPI_TINY` (tiny DeepSeek fixtures), `DSV41_INDEX_SCANS` (a
+- The pack tier's envs: `HY4_BF16_TINY` (the Hy4-Flash tiny in the release's layout and its transformers oracle, `${SUSHI_MODELS_DIR}/tiny-models/hy4-bf16-tiny`; `tests/dump_hy4_fixtures.py`; its GPU tests run with `MLX_ENABLE_TF32=0`, which the `test-hy4` and `hy4-late-*` steps set themselves (`hy4_tf32_off` in `build.zig`), else TF32 products move the logits past the oracle's bar), `STEP5_BF16_TINY`, `STEP5_BF16_TINY_MTP`, `STEP5_BF16_TINY_STQ`, `STEP5_STQ_TINY` (the Step-5 tiny BF16 oracle, MTP-3, STQ-source, and converted STQ packs under `${SUSHI_MODELS_DIR}/tiny-models/step5-*`; `tests/dump_step5_fixtures.py`; `test-step5`, `cooler-late-step5`, and `step5-late-bf16-served` set `MLX_ENABLE_TF32=0` via `step5_tf32_off` in `build.zig`), `DSV41_TINY` (the default-geometry dump WITH DSpark stages, `${SUSHI_MODELS_DIR}/tiny-models/dsv41-dspark-tiny`), `DSV41_STQ_TINY`, `DSV41_STQ_TINY_PM` (its pair-major copy), `DSV41_EPI_TINY` (tiny DeepSeek fixtures), `DSV41_INDEX_SCANS` (a
   folder of `L<layer>-pos<n>.safetensors` one-row index scans saved from a live decode: `q`, `w`, `codes`, `scales`, `meta`
   `{p0, ratio, keys, group}`, `wscale` and the kernel's `scores`; the test skips without it), `QWEN4_TEST_MODEL`,
   `MIMO_V2_MODEL`, `SUSHI_MODELS_DIR`, `SUSHI_DSV41_REAL_PACK` (the DeepSeek width probe: every row of a verify is its one-row round's bits on the real pack;
@@ -225,7 +225,7 @@ Every test has exactly one of these purposes. A test that fits none is not writt
   `qwen4 MTP verify token values` and `qwen4 deferred PLE: the captured hidden`.
   The decoded trunk GEMM on the pack's own K6 banks (GPU lock): `QWEN4_TEST_MODEL=<pack> zig build test
   -Doptimize=ReleaseFast -Dfixture-cut=true -Dtest-filter="trunk gemm: real pack trunk banks"`.
-- Model scope is `qwen4`, `mimo2`, `glm5`, `dsv41`, `hy4` (Hy4-Flash), `enc` (the encoder) or `shared` (every model). A test's folder says
+- Model scope is `qwen4`, `mimo2`, `glm5`, `dsv41`, `hy4` (Hy4-Flash), `step5` (Step-5), `enc` (the encoder) or `shared` (every model). A test's folder says
   its model; a test of one model's code lives in that model's folder ([map and guards](#folder-map-and-scope-guards)).
 
 ## Folder map and scope guards
@@ -246,13 +246,13 @@ a test that skips only inside a helper counts as gpu or cpu.
 | `src/dsv41/` | dsv41 | 37 | 48 | 222 | 148 | 164 | 582 |
 | total | | 418 | 1887 | 916 | 632 | 3287 | 6722 |
 
-(`tests/suite_guards.py --map` currently counts those 7 roots and does not yet list `src/hy4flash/`.)
+(`tests/suite_guards.py --map` currently counts those 7 roots and does not yet list `src/hy4flash/` or `src/step5/`.)
 
 A hermetic guard keeps the folders honest. It is checked by `python3 tests/test_suite_guards.py` (the hermetic guards run it) and
 reads an allowlist that `python3 tests/suite_guards.py --write` regenerates; run it after every landing that moves code,
 and commit the allowlist diff with it. `python3 tests/suite_guards.py` alone checks.
 
-- **Arch-test guard.** A test whose name mentions a model (`qwen`, `mimo`, `glm`, `dsv41`, `deepseek`; `suite_guards.py` does not yet include `hy4`) must sit in a
+- **Arch-test guard.** A test whose name mentions a model (`qwen`, `mimo`, `glm`, `dsv41`, `deepseek`; `suite_guards.py` does not yet include `hy4` or `step5`) must sit in a
   folder of a model it names, or its name is in `tests/guards/arch-tests.allow`: shared code tested at that model's
   geometry. The list keys the test name, so moving a test between shared files changes nothing. A stale entry (the
   test moved into its folder, or renamed) only prints a note; `--write` drops it, and a renamed test needs the same
@@ -469,7 +469,7 @@ Timing code still inside a `SUSHI_*_UBENCH` test block moves there.
 | change | runs before commit |
 |---|---|
 | host files only (chat, parsers, grammar, tokenizer, pure planners) | `zig build test-host` |
-| one arch's files only | `zig build test -Dmodel=<qwen4\|mimo2\|glm5\|dsv41\|hy4flash>`, plus `tests/run.sh --tier live --model <arch>` for the scripts it touches (`--only <glob>` narrows): the shared steps load the arch's fixtures, so its product code reaches them |
+| one arch's files only | `zig build test -Dmodel=<qwen4\|mimo2\|glm5\|dsv41\|hy4flash\|step5>`, plus `tests/run.sh --tier live --model <arch>` for the scripts it touches (`--only <glob>` narrows): the shared steps load the arch's fixtures, so its product code reaches them |
 | one arch's test files only (no product code) | its folder's step alone: `zig build test -Dmodel=<arch> -Dtest-step=test-<step>` (`test-deepseek` for `dsv41`); a single test, `-Dtest-filter=` beside it |
 | `src/exl3` or `src/encoder` only | `zig build test -Dmodel=exl3` or `-Dmodel=enc` |
 | a broad area | `-Dmodel=` (above); a narrow check names its tests with `-Dtest-filter=`, which stays parallel |

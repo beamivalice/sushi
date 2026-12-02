@@ -164,16 +164,31 @@ pub const LayerDebug = struct {
 
 // ── Primitive Helpers ────────────────────────────────────────────────────────────────────────────
 
+/// `a · b` with each of `a`'s `2..=verify_rows_max` rows computed as its own 1-row `gemv` product,
+/// matching Hy4's `mmByRow` so every verify row matches 1-row decode bit-for-bit instead of switching
+/// to `gemv_wide` (BF16) / `steel` (F32) with a different K-reduction order.
+pub fn mmByRow(o: *Ops, a: Arr, b: Arr) !Arr {
+    const t = mlx.getShape(a)[0];
+    if (t < 2 or t > verify_rows_max) return o.binary(.mm, a, b);
+    const tu: usize = @intCast(t);
+    var rows: [verify_rows_max]Arr = undefined;
+    for (0..tu) |r| {
+        const ri: c_int = @intCast(r);
+        rows[r] = try o.binary(.mm, try o.slice(a, 0, ri, ri + 1), b);
+    }
+    return o.concat(rows[0..tu], 0);
+}
+
 pub fn linearBf16(o: *Ops, x: Arr, lin: Lin) !Arr {
     if (lin.stq) |bank| return step5_stq.applyStored(o, x, bank);
     const xb = if (mlx.mlx_array_dtype(x) == .bfloat16) x else try o.cast(x, .bfloat16);
-    return o.binary(.mm, xb, try o.transpose(lin.w, &.{ 1, 0 }));
+    return mmByRow(o, xb, try o.transpose(lin.w, &.{ 1, 0 }));
 }
 
 pub fn linearF32(o: *Ops, x: Arr, lin: Lin, lm_head_nax: bool) !Arr {
     if (lin.stq) |bank| return step5_stq.applyWith(o, x, bank, lm_head_nax);
     const xb = if (mlx.mlx_array_dtype(x) == .bfloat16) x else try o.cast(x, .bfloat16);
-    return o.cast(try o.binary(.mm, xb, try o.transpose(lin.w, &.{ 1, 0 })), .float32);
+    return o.cast(try mmByRow(o, xb, try o.transpose(lin.w, &.{ 1, 0 })), .float32);
 }
 
 pub const Routed = struct {
@@ -223,23 +238,25 @@ pub fn hostPicksAsyncInto(gpa: std.mem.Allocator, out: *std.ArrayList(u32), o: *
 
 /// Allocates a zero-initialized `[rows, cols]` FP32 ring buffer for multi-group streamed MoE accumulation.
 pub fn placedZeros(s: mlx.mlx_stream, rows: c_int, cols: c_int) !Arr {
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
     if (mlx.engine.isStream(s)) {
-        const rb = try mlx_pages.ringBuffer(&.{ rows, cols }, .float32, s);
-        out = rb.array;
+        var out = (try mlx_pages.ringBuffer(&.{ rows, cols }, .float32, s)).array;
+        errdefer _ = mlx.mlx_array_free(out);
         var z = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(z);
         try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ rows, cols }, 2, .float32, s));
-        var up = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(up);
-        const written = try mlx_pages.InPlace.adopt(out, .ring).write(&up, z, &.{ 0, 0 }, &.{ rows, cols }, s);
+        const written = blk: {
+            var up = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(up);
+            break :blk try mlx_pages.InPlace.adopt(out, .ring).write(&up, z, &.{ 0, 0 }, &.{ rows, cols }, s);
+        };
         _ = mlx.mlx_array_free(out);
         out = written.array;
         try written.landed(s);
-    } else {
-        try mlx.check(mlx.mlx_zeros(&out, &[_]c_int{ rows, cols }, 2, .float32, s));
+        return out;
     }
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_zeros(&out, &[_]c_int{ rows, cols }, 2, .float32, s));
     return out;
 }
 
@@ -293,6 +310,8 @@ pub fn clampedSwiglu(o: *Ops, gate: Arr, up: Arr, limit: f32) !Arr {
 
 /// Fused dense MLP (`Step5MLP`): `down(clamped_swiglu(gate(x), up(x), limit))` -> `[T, H]` BF16.
 pub fn forwardDenseMlp(o: *Ops, x: Arr, mlp: DenseMlp, limit: f32, at: ?At) !Arr {
+    const exact = mlx.engine.exactF32();
+    defer exact.end();
     const g = try linearBf16(o, x, mlp.gate);
     const u = try linearBf16(o, x, mlp.up);
     const act = try clampedSwiglu(o, g, u, limit);
@@ -526,17 +545,20 @@ pub fn forwardAttn(
                 if (use_gpu) {
                     if (sl.rawQuantKv()) |qkv_q| {
                         if (step5_attn.appliesQuant(o.s, q, qkv_q)) {
-                            attn_out_3d = try o.own(try step5_attn.slidingRangeQuant(o.s, try o.contiguous(q), qkv_q, 0, -1, 0, 0, scale));
+                            const wrapped = sl.pos > window and (sl.pos % window) != 0;
+                            const start_slot: c_int = if (wrapped) ci(sl.oldestSlot()) else 0;
+                            const ring_len: c_int = if (wrapped) ci(window) else 0;
+                            attn_out_3d = try o.own(try step5_attn.slidingRangeQuant(o.s, try o.contiguous(q), qkv_q, 0, -1, start_slot, ring_len, scale));
                         } else {
-                            const kv = try sl.readBf16(o, false);
+                            const kv = try sl.readBf16(o, true);
                             attn_out_3d = try runSlidingAttn(o, gpa, q, kv.k, kv.v, 0, -1, scale, use_gpu);
                         }
                     } else {
-                        const kv = try sl.readBf16(o, false);
+                        const kv = try sl.readBf16(o, true);
                         attn_out_3d = try runSlidingAttn(o, gpa, q, kv.k, kv.v, 0, -1, scale, use_gpu);
                     }
                 } else {
-                    const kv = try sl.readBf16(o, false);
+                    const kv = try sl.readBf16(o, true);
                     attn_out_3d = try runSlidingAttn(o, gpa, q, kv.k, kv.v, 0, -1, scale, use_gpu);
                 }
             } else if (sl.pos > 0 and sl.pos + t <= window and use_gpu and sl.kv_cfg.isQuant() and
@@ -612,7 +634,7 @@ pub fn forwardAttn(
 
                 // Indexer head weights: linear(normed, sparse_indexer_w.to(bf16)).float() * (hpg_idx ** -0.5).
                 const iw_bf = idx.w_bf16 orelse try o.cast(idx.w, .bfloat16);
-                const w_lin = try o.cast(try o.binary(.mm, normed, try o.transpose(iw_bf, &.{ 1, 0 })), .float32);
+                const w_lin = try o.cast(try mmByRow(o, normed, try o.transpose(iw_bf, &.{ 1, 0 })), .float32);
                 const w_scale = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hpg_idx))), .float32);
                 const weights = try o.contiguous(try o.binary(.mul, w_lin, w_scale));
 
@@ -765,6 +787,8 @@ pub fn forwardAttn(
     try At.input(at, .o_in, o_in);
     return linearBf16(o, o_in, attn.o);
 }
+
+const max_joined_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
 
 /// Joined single-token decode attention for `N` concurrent requests (`1 <= N <= joinedRowsMax()`).
 pub fn forwardAttnJoined(
@@ -921,7 +945,7 @@ pub fn forwardAttnJoinedGroups(
             ik_all = if (total_rows == 1) ik_p[0] else try o.concat(ik_p[0..total_rows], 0);
         }
         const iw_bf = idx.w_bf16 orelse try o.cast(idx.w, .bfloat16);
-        const w_lin = try o.cast(try o.binary(.mm, normed, try o.transpose(iw_bf, &.{ 1, 0 })), .float32);
+        const w_lin = try o.cast(try mmByRow(o, normed, try o.transpose(iw_bf, &.{ 1, 0 })), .float32);
         const w_scale = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hpg_idx))), .float32);
         iw_all = try o.contiguous(try o.binary(.mul, w_lin, w_scale));
     }
@@ -945,11 +969,14 @@ pub fn forwardAttnJoinedGroups(
                     if (use_gpu) {
                         if (sl.rawQuantKv()) |qkv_q| {
                             if (step5_attn.appliesQuant(ro.s, qi, qkv_q)) {
-                                break :blk try ro.own(try step5_attn.slidingRangeQuant(ro.s, try ro.contiguous(qi), qkv_q, 0, -1, 0, 0, scale));
+                                const wrapped = sl.pos > window and (sl.pos % window) != 0;
+                                const start_slot: c_int = if (wrapped) ci(sl.oldestSlot()) else 0;
+                                const ring_len: c_int = if (wrapped) ci(window) else 0;
+                                break :blk try ro.own(try step5_attn.slidingRangeQuant(ro.s, try ro.contiguous(qi), qkv_q, 0, -1, start_slot, ring_len, scale));
                             }
                         }
                     }
-                    const kv = try sl.readBf16(&ro, false);
+                    const kv = try sl.readBf16(&ro, true);
                     break :blk try runSlidingAttn(&ro, gpa, qi, kv.k, kv.v, 0, -1, scale, use_gpu);
                 } else if (sl.pos > 0 and sl.pos + t_i <= window and use_gpu and sl.kv_cfg.isQuant() and
                     step5_attn.quantParamsSupported(ro.s, qi, sl.hkv, sl.head_dim, sl.kv_cfg.bits, sl.kv_cfg.group_size))
@@ -1137,11 +1164,13 @@ pub fn routeLayer(
     penalty: ?Arr,
     slot_map: ?Arr,
 ) !Routed {
+    const exact = mlx.engine.exactF32();
+    defer exact.end();
     const use_gpu = useGpuKernels(o);
     const e_num: usize = cfg.moe_num_experts;
     const top_k: usize = cfg.moe_top_k;
 
-    const logits = try o.binary(.mm, try o.cast(ffn_in, .float32), try o.transpose(try o.cast(moe.gate, .float32), &.{ 1, 0 }));
+    const logits = try mmByRow(o, try o.cast(ffn_in, .float32), try o.transpose(try o.cast(moe.gate, .float32), &.{ 1, 0 }));
     const base_bias = moe.router_bias orelse try o.zeros(&.{ci(e_num)}, .float32);
     const bias = if (penalty) |p| try o.binary(.add, base_bias, p) else base_bias;
 
@@ -1254,6 +1283,8 @@ fn forwardMoe(
     at: ?At,
     dbg: ?*LayerDebug,
 ) !Arr {
+    const exact = mlx.engine.exactF32();
+    defer exact.end();
     const e_num: usize = cfg.moe_num_experts;
     const top_k: usize = cfg.moe_top_k;
     const limit = cfg.swigluLimit(layer_idx);
