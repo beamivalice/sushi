@@ -112,15 +112,17 @@ pub fn sampleJoinedRows(
 ) !bool {
     const m = xfm.arch_state.step5.model orelse return false;
     const p = m.plans orelse return false;
-    const batch_cap: usize = if (p.sample.rows_max >= 2) p.sample.rows_max else if (m.logits_rows >= 2) p.joined else 0;
+    const batch_cap: usize = if (p.sample.rows_max >= 2)
+        @min(@as(usize, p.sample.rows_max), max_concurrent_slots)
+    else if (m.logits_rows >= 2)
+        @min(p.joined, max_concurrent_slots)
+    else
+        0;
     return @import("../arch/cooler.zig").sampleJoinedRows(xfm, &p.sample, batch_cap, gens, rows, params, out);
 }
 
-/// Step-5 joined decode stays capped at 16 rows (`ROWS_NAX_BF16_MAX`) until Stage-3 Step-5 32-row widening.
-pub const row_cap_override: sched.RowCapOverride = .{
-    .rows = @intCast(@import("sushi_exl3").project_rows.ROWS_NAX_BF16_MAX),
-    .why = "Step-5 joined decode stays capped at 16 rows until Stage-3 Step-5 32-row widening",
-};
+/// Maximum concurrent request slots (decoupled from the 32-row grouped MTP-3 verify ceiling).
+pub const max_concurrent_slots: usize = step5_forward.max_joined_slots;
 
 pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
     const c = config.step5;
@@ -131,7 +133,6 @@ pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
         .top_k = if (c) |s| s.moe_top_k else 0,
         .cache_slots = config.expert_cache_slots,
         .on_engine = @import("../cooler_side.zig").onEngine(config),
-        .override = row_cap_override,
         .resident_note = "each row its own request's exact step; a next turn restores from the SSD tier",
         .streamed_note = "streamed expert cache holds >= 2 * top_k slots/layer; joined rows amortize dense trunk and coalesce SSD fills",
         .streamed_why = exclusive_why,
@@ -140,7 +141,7 @@ pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
 }
 
 pub fn rowCap(config: *const model.ModelConfig) ?usize {
-    return group_sched.rowCapFrom(coolerRows(config).rows);
+    return group_sched.rowCapFrom(@min(coolerRows(config).rows, max_concurrent_slots));
 }
 
 pub fn padsBatch(config: *const model.ModelConfig) bool {
@@ -375,7 +376,7 @@ const GroupTraits = struct {
     }
 
     pub fn plainRowsCap(_: Model) usize {
-        return @intCast(step5_forward.joinedRowsMax());
+        return step5_forward.max_joined_slots;
     }
 
     pub fn draftBlockLen(m: Model) usize {
@@ -383,7 +384,7 @@ const GroupTraits = struct {
     }
 
     pub fn groupFitsCap(m: Model, cap: usize, n: usize) bool {
-        return groupBudget(draftBlockLenOf(m), cap, n) >= 2;
+        return n <= step5_forward.max_joined_slots and groupBudget(draftBlockLenOf(m), cap, n) >= 2;
     }
 
     pub fn groupEligible(gen: *const Generator) bool {
@@ -459,7 +460,7 @@ const GroupTraits = struct {
                     break :blk_j try m.extendRows(segs[0..n]);
                 };
                 defer _ = mlx.mlx_array_free(joined);
-                break :blk try rowsIntoRequests(allocator, joined, segs[0..n], m.logits_rows, xfm.s);
+                break :blk try rowsIntoRequests(allocator, joined, segs[0..n], m.requestLogitsRows(), xfm.s);
             };
             errdefer {
                 for (out) |a| _ = mlx.mlx_array_free(a);
@@ -718,7 +719,7 @@ const GroupTraits = struct {
             for (groups[0..n], 0..) |g, k| {
                 const orig = perm[k];
                 const w_k = g.ids.len;
-                const cap_rows = @max(m.logits_rows, @as(c_int, @intCast(w_k)));
+                const cap_rows = @max(m.requestLogitsRows(), @as(c_int, @intCast(w_k)));
                 views_out[orig] = try step5_model.writeGroupBlock(g.request, joined, @intCast(start), @intCast(start + w_k), cap_rows, xfm.s);
                 start += w_k;
             }
@@ -993,7 +994,7 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins when
     try std.testing.expectEqual(want, resident.rows);
     try std.testing.expect(resident.note != null);
     try std.testing.expect(batches(&config));
-    try std.testing.expectEqual(@as(?usize, want), rowCap(&config));
+    try std.testing.expectEqual(@as(?usize, @min(want, max_concurrent_slots)), rowCap(&config));
     try std.testing.expect(!padsBatch(&config));
 
     config.expert_resident = false;
@@ -1005,16 +1006,40 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins when
     try std.testing.expectEqual(@min(want, @as(usize, 8)), coolerRows(&config).rows);
     try std.testing.expect(batches(&config));
     config.expert_cache_slots = 128;
+    try std.testing.expectEqual(@min(want, @as(usize, 16)), coolerRows(&config).rows);
+    config.expert_cache_slots = 256;
     try std.testing.expectEqual(want, coolerRows(&config).rows);
 
-    // Even when M5 NAX exposes hwJoinedRowsMax() == 32, Step-5 stays capped at 16 rows.
+    // On M5 NAX, Step-5 joins up to 32 total rows (c = 8 x 4 or 16 x 2 MTP-3) while capping concurrent slots at 16.
     {
         const scope = @import("sushi_exl3").device.forceMatrix(true);
         defer scope.end();
         var na_cfg = model.ModelConfig{ .model_type = "step5_vl", .expert_resident = true, .cooler = .{ .for_test = true } };
         try std.testing.expectEqual(@as(usize, 32), sched.hwJoinedRowsMax());
+        try std.testing.expectEqual(@as(usize, 32), coolerRows(&na_cfg).rows);
+        try std.testing.expectEqual(@as(?usize, max_concurrent_slots), rowCap(&na_cfg));
+        try std.testing.expectEqual(@as(usize, 16), max_concurrent_slots);
+        try std.testing.expectEqual(@as(c_int, 32), step5_forward.joinedRowsMax());
+        try std.testing.expectEqual(@as(usize, 4), step5_forward.groupRows(3, 32, 8));
+        try std.testing.expectEqual(@as(usize, 2), step5_forward.groupRows(3, 32, 16));
+        try std.testing.expectEqual(@as(usize, 1), step5_forward.groupRows(3, 32, 17));
+        na_cfg.expert_resident = false;
+        na_cfg.step5 = config.step5;
+        na_cfg.expert_cache_slots = 128;
         try std.testing.expectEqual(@as(usize, 16), coolerRows(&na_cfg).rows);
+        na_cfg.expert_cache_slots = 256;
+        try std.testing.expectEqual(@as(usize, 32), coolerRows(&na_cfg).rows);
         try std.testing.expectEqual(@as(?usize, 16), rowCap(&na_cfg));
-        try std.testing.expectEqual(@as(c_int, 16), step5_forward.joinedRowsMax());
+    }
+
+    // SIMD machines stay at 8 joined rows and 8 concurrent slots.
+    {
+        const scope = @import("sushi_exl3").device.forceMatrix(false);
+        defer scope.end();
+        var simd_cfg = model.ModelConfig{ .model_type = "step5_vl", .expert_resident = true, .cooler = .{ .for_test = true } };
+        try std.testing.expectEqual(@as(usize, 8), sched.hwJoinedRowsMax());
+        try std.testing.expectEqual(@as(usize, 8), coolerRows(&simd_cfg).rows);
+        try std.testing.expectEqual(@as(?usize, 8), rowCap(&simd_cfg));
+        try std.testing.expectEqual(@as(c_int, 8), step5_forward.joinedRowsMax());
     }
 }

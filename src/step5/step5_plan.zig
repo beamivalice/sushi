@@ -24,8 +24,7 @@ const Readout = Model.Readout;
 const Drafter = step5_mtp.Drafter;
 
 const joined_rows_max: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
-const step5_max_rows: usize = @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX);
-pub const max_group_templates: usize = 32;
+pub const max_group_templates: usize = 48;
 
 /// Maximum joined rows for a streamed Cooler load whose expert cache holds `slots` experts per layer:
 /// delegates to shared `arch/sched.streamedRowsCap`.
@@ -61,6 +60,8 @@ pub const Probe = struct {
     lm_head_nax: bool = false,
     mtp_pos: usize = 0,
     mtp_pos_mixed: bool = false,
+    mtp_cold_slots: u8 = 0,
+    mtp_half_slots: u8 = 0,
 };
 
 pub const Key = Probe;
@@ -201,7 +202,7 @@ fn recordPass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fil
 }
 
 fn recordJoined(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
-    const max_rows = step5_max_rows;
+    const max_rows = joined_rows_max;
     const n = if (probe.joined > 0) @as(usize, probe.joined) else probe.rows;
     if (n == 0 or n > max_rows) return error.Step5RowsWidth;
     const own = m.lendOwn();
@@ -209,7 +210,8 @@ fn recordJoined(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, f
     const keep_was = m.keep_hidden;
     defer m.keep_hidden = keep_was;
     m.keep_hidden = probe.keep_hidden;
-    var reqs: [max_rows]step5_model.Request = undefined;
+    const reqs = try gpa.alloc(step5_model.Request, n);
+    defer gpa.free(reqs);
     var made: usize = 0;
     defer for (reqs[0..made]) |*r| r.deinit();
     var segs: [max_rows]Model.Seg = undefined;
@@ -256,14 +258,23 @@ fn recordJoined(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, f
 }
 
 fn recordJoinedGroups(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
-    const max_rows = step5_max_rows;
+    const max_slots = fwd.max_joined_slots;
+    const max_w_slot: usize = @intCast(fwd.verify_rows_max);
     const n = probe.groups.len;
-    if (n == 0 or n > max_rows) return error.Step5RowsWidth;
+    if (n == 0 or n > max_slots) return error.Step5RowsWidth;
+    var total_w: usize = 0;
+    var any_multi = false;
+    for (probe.groups) |w| {
+        if (w == 0 or w > max_w_slot) return error.Step5RowsWidth;
+        if (w > 1) any_multi = true;
+        total_w += w;
+    }
+    if (total_w > joined_rows_max) return error.Step5RowsWidth;
     const own = m.lendOwn();
     defer own.end();
     const keep_was = m.keep_hidden;
     defer m.keep_hidden = keep_was;
-    m.keep_hidden = probe.keep_hidden;
+    m.keep_hidden = probe.keep_hidden or any_multi;
     const held = m.logits_fixed;
     const turn = m.logits_turn;
     m.logits_fixed = .{ null, null };
@@ -272,11 +283,12 @@ fn recordJoinedGroups(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: us
         m.logits_fixed = held;
         m.logits_turn = turn;
     }
-    var reqs: [max_rows]step5_model.Request = undefined;
+    const reqs = try gpa.alloc(step5_model.Request, n);
+    defer gpa.free(reqs);
     var made: usize = 0;
     defer for (reqs[0..made]) |*r| r.deinit();
-    var ids: [max_rows][max_rows]u32 = undefined;
-    var groups: [max_rows]Model.Group = undefined;
+    var ids: [max_slots][max_w_slot]u32 = undefined;
+    var groups: [max_slots]Model.Group = undefined;
     m.reset();
     defer m.reset();
     {
@@ -314,9 +326,11 @@ fn recordJoinedGroups(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: us
         const joined = try m.extendGroups(groups[0..n]);
         var start: usize = 0;
         for (groups[0..n], 0..) |g, i| {
-            const v = try step5_model.writeGroupBlock(g.request, joined, @intCast(start), @intCast(start + probe.groups[i]), m.logits_rows, m.s);
+            const w_i: usize = probe.groups[i];
+            const cap_rows = @max(m.requestLogitsRows(), @as(c_int, @intCast(w_i)));
+            const v = try step5_model.writeGroupBlock(g.request, joined, @intCast(start), @intCast(start + w_i), cap_rows, m.s);
             _ = mlx.mlx_array_free(v);
-            start += probe.groups[i];
+            start += w_i;
         }
         _ = mlx.mlx_array_free(joined);
     }
@@ -444,7 +458,8 @@ fn recordDraftBatch(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usiz
     }
     m.keep_hidden = true;
     m.mtp_layers = d.num_layers;
-    var reqs: [step5_mtp.max_batch_slots]step5_model.Request = undefined;
+    const reqs = try gpa.alloc(step5_model.Request, n);
+    defer gpa.free(reqs);
     var made: usize = 0;
     defer for (reqs[0..made]) |*r| r.deinit();
     m.reset();
@@ -456,6 +471,8 @@ fn recordDraftBatch(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usiz
         defer state_driver.deinit();
         try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
         defer core.endRecording() catch {};
+        const cold: usize = if (probe.mtp_cold_slots > 0) probe.mtp_cold_slots else if (probe.mtp_pos_mixed) 1 else 0;
+        const half: usize = probe.mtp_half_slots;
         for (0..n) |i| {
             const ni = if (probe.ns.len > 0) probe.ns[i] else probe.n;
             reqs[i] = step5_model.Request.initServed(gpa, m.config, probe.kv);
@@ -465,7 +482,8 @@ fn recordDraftBatch(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usiz
             try m.dryState(ni, reach);
             try m.dryHandover();
             const mtp_st = try m.ensureMtpState(&reqs[i], d.num_layers);
-            try mtp_st.dryState(if (probe.mtp_pos_mixed and i == 0) 0 else probe.mtp_pos, m.s);
+            const pos_i: usize = if (i < cold) 0 else if (i < cold + half) 2 else probe.mtp_pos;
+            try mtp_st.dryState(pos_i, m.s);
         }
     }
     var rec = plan.Recorder.begin(gpa);
@@ -551,10 +569,10 @@ fn measureJoinedGroupProbe(
     depth: usize,
     probes: *usize,
 ) !void {
-    try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = depth, .phase = .joined, .groups = groups });
+    try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = true, .kv = kv, .n = depth, .phase = .joined, .groups = groups });
     probes.* += 1;
     if (sum_ti > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and exl3.kernels.gemmNaxOn()) {
-        try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = depth, .phase = .joined, .groups = groups, .lm_head_nax = true });
+        try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = true, .kv = kv, .n = depth, .phase = .joined, .groups = groups, .lm_head_nax = true });
         probes.* += 1;
     }
 }
@@ -583,7 +601,7 @@ pub fn record(
     errdefer p.destroy(gpa);
 
     const min_logits: usize = if (drafts) @intCast(fwd.verify_rows_max) else 1;
-    m.logits_rows = @intCast(@max(min_logits, p.joined));
+    m.logits_rows = @intCast(@max(min_logits, @min(p.joined, fwd.max_joined_slots)));
     try m.makeLogitsBlocks();
     try m.makeIdsBlock();
 
@@ -679,13 +697,18 @@ pub fn record(
     // 3. Joined decode and joined-groups verify envelopes.
     if (p.joined > 1) {
         const j_depths = [_]usize{ deep_close_clamped, deep };
-        for (j_depths, 0..) |jd, ji| {
-            if (ji > 0 and jd == j_depths[0]) continue;
-            try measureProbe(m, p, .{ .rows = p.joined, .readout = .all, .keep_hidden = drafts or m.keep_hidden, .kv = kv, .n = jd, .phase = .joined, .joined = @intCast(p.joined) });
-            probes += 1;
-            if (p.joined > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and exl3.kernels.gemmNaxOn()) {
-                try measureProbe(m, p, .{ .rows = p.joined, .readout = .all, .keep_hidden = drafts or m.keep_hidden, .kv = kv, .n = jd, .phase = .joined, .joined = @intCast(p.joined), .lm_head_nax = true });
+        const max_plain = @min(p.joined, fwd.max_joined_slots);
+        const plain_widths = [_]usize{ max_plain, p.joined };
+        const n_plain: usize = if (p.joined > max_plain) 2 else 1;
+        for (plain_widths[0..n_plain]) |jw| {
+            for (j_depths, 0..) |jd, ji| {
+                if (ji > 0 and jd == j_depths[0]) continue;
+                try measureProbe(m, p, .{ .rows = jw, .readout = .all, .keep_hidden = drafts or m.keep_hidden, .kv = kv, .n = jd, .phase = .joined, .joined = @intCast(jw) });
                 probes += 1;
+                if (jw > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and exl3.kernels.gemmNaxOn()) {
+                    try measureProbe(m, p, .{ .rows = jw, .readout = .all, .keep_hidden = drafts or m.keep_hidden, .kv = kv, .n = jd, .phase = .joined, .joined = @intCast(jw), .lm_head_nax = true });
+                    probes += 1;
+                }
             }
         }
         if (drafter) |d| if (p.joined >= 4) {
@@ -1050,6 +1073,167 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
                     bp.deinit();
                 }
             }
+            // Dry-warm every `17..=24` (`k=2`, `ns=8`) and `17..=20` (`k=1`, `ns=10`) row total in `draftBatch`
+            // so `eh_proj` / `shared_head` row-32 INT8 PSOs compile dry before seal.
+            if (p.joined > fwd.max_joined_slots and d.num_layers >= 2) {
+                const max_sl = @min(p.joined / 2, step5_mtp.max_batch_slots);
+                const ns3 = @min(max_sl, p.joined / @as(usize, @intCast(fwd.verify_rows_max)));
+                const n_use3 = if (ns3 >= 2) groupDraftWidth(d.num_layers, p.joined, ns3) else 0;
+                if (n_use3 >= 3 and ns3 * 3 > fwd.max_joined_slots) {
+                    var widths3: [step5_mtp.max_batch_slots]u16 = @splat(@intCast(n_use3));
+                    for (fwd.max_joined_slots + 1..ns3 * 3 + 1) |total_rows| {
+                        const deficit = ns3 * 3 - total_rows;
+                        var bp = try recordPasses(m, gpa, .{
+                            .rows = n_use3,
+                            .readout = .all,
+                            .keep_hidden = true,
+                            .kv = p.kv,
+                            .n = @min(1, p.reach -| 1),
+                            .phase = .draft,
+                            .drafter = d,
+                            .groups = widths3[0..ns3],
+                            .mtp_pos = mtp_wrap_pos,
+                            .mtp_cold_slots = @intCast(deficit / 2),
+                            .mtp_half_slots = @intCast(deficit % 2),
+                        }, p.reach, .zeros, .spread);
+                        passes_ran += bp.traces.len;
+                        bp.deinit();
+                    }
+                }
+                const ns2 = @min(max_sl, p.joined / 3);
+                const n_use2 = if (ns2 >= 2) groupDraftWidth(d.num_layers, p.joined, ns2) else 0;
+                if (n_use2 >= 2 and ns2 * 2 > fwd.max_joined_slots) {
+                    var widths2: [step5_mtp.max_batch_slots]u16 = @splat(@intCast(n_use2));
+                    for (fwd.max_joined_slots + 1..ns2 * 2 + 1) |total_rows| {
+                        var bp = try recordPasses(m, gpa, .{
+                            .rows = n_use2,
+                            .readout = .all,
+                            .keep_hidden = true,
+                            .kv = p.kv,
+                            .n = @min(1, p.reach -| 1),
+                            .phase = .draft,
+                            .drafter = d,
+                            .groups = widths2[0..ns2],
+                            .mtp_pos = mtp_wrap_pos,
+                            .mtp_cold_slots = @intCast(ns2 * 2 - total_rows),
+                        }, p.reach, .zeros, .spread);
+                        passes_ran += bp.traces.len;
+                        bp.deinit();
+                    }
+                }
+            }
+        }
+    }
+    if (p.joined > 1) {
+        const j_depth = @min(1, p.reach -| 1);
+        const max_plain = @min(p.joined, fwd.max_joined_slots);
+        for (2..max_plain + 1) |jw| {
+            for ([_]bool{ false, true }) |nax| {
+                if (nax and (jw <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !exl3.kernels.gemmNaxOn())) continue;
+                var jp = try recordPasses(m, gpa, .{
+                    .rows = jw,
+                    .readout = .all,
+                    .keep_hidden = keep_h,
+                    .kv = p.kv,
+                    .n = j_depth,
+                    .phase = .joined,
+                    .joined = @intCast(jw),
+                    .lm_head_nax = nax,
+                }, p.reach, .zeros, .spread);
+                passes_ran += jp.traces.len;
+                jp.deinit();
+            }
+        }
+        if (p.joined > max_plain) {
+            for ([_]bool{ false, true }) |nax| {
+                if (nax and !exl3.kernels.gemmNaxOn()) continue;
+                var jp = try recordPasses(m, gpa, .{
+                    .rows = p.joined,
+                    .readout = .all,
+                    .keep_hidden = keep_h,
+                    .kv = p.kv,
+                    .n = j_depth,
+                    .phase = .joined,
+                    .joined = @intCast(p.joined),
+                    .lm_head_nax = nax,
+                }, p.reach, .zeros, .spread);
+                passes_ran += jp.traces.len;
+                jp.deinit();
+            }
+        }
+        if (p.drafter != null and p.joined >= 4) {
+            const v_max: usize = @intCast(fwd.verify_rows_max);
+            const max_sl = @min(p.joined / 2, step5_mtp.max_batch_slots);
+            var g_buf: [fwd.max_joined_slots]u16 = undefined;
+            // Cover exact-NAX `4x4=16` boundary plus every `17..=p.joined` grouped verify width (`8x4=32`, `16x2=32`, etc.).
+            if (p.joined >= fwd.max_joined_slots) {
+                const ns4 = @min(max_sl, fwd.max_joined_slots / v_max);
+                if (ns4 >= 2) {
+                    @memset(g_buf[0..ns4], @intCast(v_max));
+                    for ([_]bool{ false, true }) |nax| {
+                        if (nax and !exl3.kernels.gemmNaxOn()) continue;
+                        var gp = try recordPasses(m, gpa, .{
+                            .rows = ns4 * v_max,
+                            .readout = .all,
+                            .keep_hidden = true,
+                            .kv = p.kv,
+                            .n = j_depth,
+                            .phase = .joined,
+                            .groups = g_buf[0..ns4],
+                            .lm_head_nax = nax,
+                        }, p.reach, .zeros, .spread);
+                        passes_ran += gp.traces.len;
+                        gp.deinit();
+                    }
+                }
+            }
+            if (p.joined > fwd.max_joined_slots) {
+                for (fwd.max_joined_slots + 1..p.joined + 1) |total_rows| {
+                    const k: usize = @max(2, (total_rows + v_max - 1) / v_max);
+                    if (k > max_sl) continue;
+                    var rem = total_rows;
+                    for (0..k) |i| {
+                        const slots_left = k - i;
+                        const w_i = @min(v_max, (rem + slots_left - 1) / slots_left);
+                        g_buf[i] = @intCast(w_i);
+                        rem -= w_i;
+                    }
+                    for ([_]bool{ false, true }) |nax| {
+                        if (nax and !exl3.kernels.gemmNaxOn()) continue;
+                        var gp = try recordPasses(m, gpa, .{
+                            .rows = total_rows,
+                            .readout = .all,
+                            .keep_hidden = true,
+                            .kv = p.kv,
+                            .n = j_depth,
+                            .phase = .joined,
+                            .groups = g_buf[0..k],
+                            .lm_head_nax = nax,
+                        }, p.reach, .zeros, .spread);
+                        passes_ran += gp.traces.len;
+                        gp.deinit();
+                    }
+                }
+                // Also cover `16x2 = 32` grouped verify explicitly (different slot count & per-slot attention width from `8x4`).
+                if (max_sl >= 2 and max_sl * 2 == p.joined) {
+                    @memset(g_buf[0..max_sl], 2);
+                    for ([_]bool{ false, true }) |nax| {
+                        if (nax and !exl3.kernels.gemmNaxOn()) continue;
+                        var gp = try recordPasses(m, gpa, .{
+                            .rows = p.joined,
+                            .readout = .all,
+                            .keep_hidden = true,
+                            .kv = p.kv,
+                            .n = j_depth,
+                            .phase = .joined,
+                            .groups = g_buf[0..max_sl],
+                            .lm_head_nax = nax,
+                        }, p.reach, .zeros, .spread);
+                        passes_ran += gp.traces.len;
+                        gp.deinit();
+                    }
+                }
+            }
         }
     }
     const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
@@ -1273,8 +1457,8 @@ pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[ma
             Helper.add(out, &count, 4, joined, max_w, &.{ 4, 3, 3, 2 });
         },
         else => {
-            for ([_]usize{ 1, 2, 3 }) |k| if (k < slots) Helper.addFill(out, &count, slots, joined, max_w, k, 4);
-            for ([_]usize{ 1, 2, 3, 4 }) |k| if (k < slots) Helper.addFill(out, &count, slots, joined, max_w, k, 3);
+            for (1..slots) |k| Helper.addFill(out, &count, slots, joined, max_w, k, 4);
+            for (1..slots) |k| Helper.addFill(out, &count, slots, joined, max_w, k, 3);
             for (1..slots) |k| Helper.addFill(out, &count, slots, joined, max_w, k, 2);
             const two_tier = [_][4]u16{
                 .{ 4, 4, 3, 1 },
@@ -1574,7 +1758,7 @@ pub fn restoreFromEnvelope(
     try cooler_pipelines.restoreWideEntries(gpa, &p.wide_cache, env.wide);
 
     const min_logits: usize = if (drafter != null) @intCast(fwd.verify_rows_max) else 1;
-    m.logits_rows = @intCast(@max(min_logits, p.joined));
+    m.logits_rows = @intCast(@max(min_logits, @min(p.joined, fwd.max_joined_slots)));
     try m.makeLogitsBlocks();
     try m.makeIdsBlock();
     try @import("step5_sample_plan.zig").initCached(m, p, masks);
@@ -1604,11 +1788,13 @@ pub fn saveEnvelope(p: *Plans) void {
 
 test "step5 plan: streamedRowsCap requires at least 2 * top_k slots per layer" {
     const t = std.testing;
-    try t.expectEqual(@as(usize, 1), streamedRowsCap(352, 8, 0, 16));
-    try t.expectEqual(@as(usize, 1), streamedRowsCap(352, 8, 15, 16));
-    try t.expectEqual(@as(usize, 2), streamedRowsCap(352, 8, 16, 16));
-    try t.expectEqual(@as(usize, 8), streamedRowsCap(352, 8, 64, 16));
-    try t.expectEqual(@as(usize, 16), streamedRowsCap(352, 8, 128, 16));
+    try t.expectEqual(@as(usize, 1), streamedRowsCap(352, 8, 0, 32));
+    try t.expectEqual(@as(usize, 1), streamedRowsCap(352, 8, 15, 32));
+    try t.expectEqual(@as(usize, 2), streamedRowsCap(352, 8, 16, 32));
+    try t.expectEqual(@as(usize, 8), streamedRowsCap(352, 8, 64, 32));
+    try t.expectEqual(@as(usize, 16), streamedRowsCap(352, 8, 128, 32));
+    try t.expectEqual(@as(usize, 32), streamedRowsCap(352, 8, 256, 32));
+    try t.expectEqual(@as(usize, 32), streamedRowsCap(352, 8, 512, 32));
     try t.expectEqual(@as(usize, 16), streamedRowsCap(352, 8, 256, 16));
     try t.expectEqual(@as(usize, 8), streamedRowsCap(352, 8, 256, 8));
 }
@@ -1637,4 +1823,27 @@ test "step5 plan: joined-groups verify templates and batched draft widths stay b
             }
         }
     }
+
+    // Explicit 32-row NAX coverage: 4x4=16, 8x4=32 (draft_w=3), 10x3=30 (draft_w=2), 16x2=32 (draft_w=1).
+    try t.expectEqual(@as(usize, 3), groupDraftWidth(drafts, 32, 8));
+    try t.expectEqual(@as(usize, 2), groupDraftWidth(drafts, 32, 10));
+    try t.expectEqual(@as(usize, 1), groupDraftWidth(drafts, 32, 16));
+    try t.expectEqual(@as(usize, 0), groupDraftWidth(drafts, 32, 17));
+    var tpls: [max_group_templates][joined_rows_max]u16 = undefined;
+    const c8 = groupWidthTemplates(drafts, 32, 8, &tpls);
+    var has_8x4 = false;
+    var has_8_mixed_4 = false;
+    for (tpls[0..c8]) |row| {
+        if (std.mem.eql(u16, row[0..8], &.{ 4, 4, 4, 4, 4, 4, 4, 4 })) has_8x4 = true;
+        if (std.mem.eql(u16, row[0..8], &.{ 4, 4, 4, 4, 4, 4, 1, 1 })) has_8_mixed_4 = true;
+    }
+    try t.expect(has_8x4);
+    try t.expect(has_8_mixed_4);
+
+    const c16 = groupWidthTemplates(drafts, 32, 16, &tpls);
+    var has_16x2 = false;
+    for (tpls[0..c16]) |row| {
+        if (std.mem.eql(u16, row[0..16], &.{ 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 })) has_16x2 = true;
+    }
+    try t.expect(has_16x2);
 }

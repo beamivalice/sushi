@@ -21,7 +21,6 @@ const owned_weights = @import("../owned_weights.zig");
 const kv_quant = @import("../kv_quant.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const ssm_cache = @import("../ssm_cache.zig");
-const exl3 = @import("sushi_exl3");
 const step5_config = @import("step5_config.zig");
 const step5_norm = @import("step5_norm.zig");
 const step5_rope = @import("step5_rope.zig");
@@ -33,7 +32,7 @@ const fwd = @import("step5_forward.zig");
 const Arr = mlx.mlx_array;
 
 pub const max_layers: usize = 3;
-pub const max_batch_slots: usize = @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX);
+pub const max_batch_slots: usize = fwd.max_joined_slots;
 
 const none: Arr = .{ .ctx = null };
 const kv_group_size: u64 = 64;

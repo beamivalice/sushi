@@ -1,6 +1,7 @@
 //! Step-5 samples on the D97 narrow arena, backed by shared `plan.sample_arena`.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const exl3 = @import("sushi_exl3");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
@@ -50,7 +51,9 @@ pub fn forced(m: *Model, id: u32) !?Arr {
 }
 
 pub fn mixes(gpa: std.mem.Allocator, st: *const State) ![]Mix {
-    return sample_arena.mixes(gpa, st);
+    var solo = st.*;
+    solo.rows_max = @min(st.rows_max, @as(u8, @intCast(max_verdict_rows)));
+    return sample_arena.mixes(gpa, &solo);
 }
 
 pub fn makeInputs(m: *Model, st: *const State, gpa: std.mem.Allocator, probe: Probe) !Inputs {
@@ -80,24 +83,26 @@ pub fn draw(m: *Model, st: *State, in: *const Inputs, mix: Mix) !Drawn {
     );
 }
 
-/// Maximum verdict rows sized into the narrow sample arena (`verify_rows_max` solo, `p.joined` grouped).
+const max_group_verdict_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+
+/// Maximum verdict rows sized into the narrow sample arena (`verify_rows_max` solo, `p.joined` grouped up to 32).
 pub fn sampleRowsMax(m: *const Model, p: *const Plans) u8 {
     if (p.drafter == null) return 0;
     const single: usize = @min(@as(usize, @intCast(fwd.verify_rows_max)), max_verdict_rows);
-    const group: usize = if (p.joined > 1 and m.logits_rows >= 2) @min(p.joined, max_verdict_rows) else 0;
+    const group: usize = if (p.joined > 1 and m.logits_rows >= 2) @min(p.joined, max_group_verdict_rows) else 0;
     return @intCast(@max(single, group));
 }
 
 fn recordGroupedVerdicts(m: *Model, p: *Plans, masks: Masks) !void {
     const d = p.drafter orelse return;
     if (p.joined < 4 or d.num_layers == 0) return;
-    const cap = @min(p.joined, max_verdict_rows);
+    const cap = @min(p.joined, max_group_verdict_rows);
     const v_max = @min(
         @min(d.num_layers + 1, @as(usize, @intCast(fwd.verify_rows_max))),
         @min(cap, @as(usize, @intCast(@max(m.logits_rows, 0)))),
     );
     try sample_arena.recordGroupedVerdicts(
-        max_verdict_rows,
+        max_group_verdict_rows,
         token_cfg,
         @import("step5_drafter.zig").rounds,
         m.logits_fixed[0].?,
@@ -267,6 +272,14 @@ test "step5 sample plan: sampleRowsMax covers solo verify_rows_max and grouped j
     const dummy_drafter: @import("step5_mtp.zig").Drafter = .{ .gpa = testing.allocator, .num_layers = 3 };
     p.drafter = &dummy_drafter;
     try testing.expectEqual(@as(u8, 16), sampleRowsMax(&m, &p));
+
+    // At joined = 32 on NAX (with m.logits_rows decoupled at 16), sampleRowsMax widens to 32 while solo mixes stay <= 16.
+    p.joined = 32;
+    try testing.expectEqual(@as(u8, 32), sampleRowsMax(&m, &p));
+    const st32: State = .{ .rows_max = 32 };
+    const ms = try mixes(testing.allocator, &st32);
+    defer testing.allocator.free(ms);
+    for (ms) |mx| try testing.expect(mx.rows <= max_verdict_rows);
 
     p.joined = 0;
     m.logits_rows = fwd.verify_rows_max;
