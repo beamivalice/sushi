@@ -5447,3 +5447,1384 @@ test "stock SDPA (96, 96) non-causal ViT prefill matches f64 truth on NAX and SI
         try expectSdpaF64ParityF32(a, 16, 16, 37, 37, 96, false, 5e-4);
     }
 }
+
+// ── Shared Cooler loop_ops GPU parity, joined-row bitwise parity, and 0-late-pipeline tests ──
+
+const loop_ops = @import("loop_ops.zig");
+
+fn loopRoundBf16ToF32(v: f32) f32 {
+    const u: u32 = @bitCast(v);
+    if ((u & 0x7fff_ffff) > 0x7f80_0000) return @bitCast(u | 0x0040_0000);
+    const lsb: u32 = (u >> 16) & 1;
+    const rounded = u +% 0x7fff +% lsb;
+    return @bitCast(rounded & 0xffff_0000);
+}
+
+fn loopF32ToBf16Bits(v: f32) u16 {
+    const u: u32 = @bitCast(loopRoundBf16ToF32(v));
+    return @truncate(u >> 16);
+}
+
+fn loopBf16BitsToF32(b: u16) f32 {
+    return @bitCast(@as(u32, b) << 16);
+}
+
+fn loopF16BitsToF32(b: u16) f32 {
+    return @floatCast(@as(f16, @bitCast(b)));
+}
+
+fn loopF32ToF16Bits(v: f32) u16 {
+    return @bitCast(@as(f16, @floatCast(v)));
+}
+
+fn loopFillDeterministic(buf: []f32, seed: u64, scale: f32) void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    for (buf) |*v| v.* = (rnd.float(f32) * 2.0 - 1.0) * scale;
+}
+
+fn loopQuantizeHost(buf: []f32, dt: core.Dtype) void {
+    switch (dt) {
+        .bfloat16 => for (buf) |*v| {
+            v.* = loopRoundBf16ToF32(v.*);
+        },
+        .float16 => for (buf) |*v| {
+            v.* = @floatCast(@as(f16, @floatCast(v.*)));
+        },
+        else => {},
+    }
+}
+
+fn loopMakeTensor(s: @import("../mlx.zig").mlx_stream, data: []const f32, shape: []const c_int, dt: core.Dtype) !@import("../mlx.zig").mlx_array {
+    const mlx = @import("../mlx.zig");
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const f = try mlx.newData(data.ptr, shape, .float32);
+    if (dt == .float32) return f;
+    defer _ = mlx.mlx_array_free(f);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_astype(&out, f, dt, s));
+    return out;
+}
+
+fn loopReadBytes(alloc: std.mem.Allocator, x: @import("../mlx.zig").mlx_array) ![]u8 {
+    const mlx = @import("../mlx.zig");
+    try mlx.check(mlx.mlx_array_eval(x));
+    const t = try core.take(x);
+    defer core.release(t);
+    const flat = try ops.contiguous(t);
+    defer core.release(flat);
+    const bytes = try core.hostRead(flat);
+    return alloc.dupe(u8, bytes);
+}
+
+fn loopBytesToF32(alloc: std.mem.Allocator, raw: []const u8, dt: core.Dtype) ![]f32 {
+    switch (dt) {
+        .float32 => {
+            const src: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, raw));
+            return alloc.dupe(f32, src);
+        },
+        .bfloat16 => {
+            const src: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+            const out = try alloc.alloc(f32, src.len);
+            for (src, out) |b, *o| o.* = loopBf16BitsToF32(b);
+            return out;
+        },
+        .float16 => {
+            const src: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+            const out = try alloc.alloc(f32, src.len);
+            for (src, out) |b, *o| o.* = loopF16BitsToF32(b);
+            return out;
+        },
+        else => return core.refusing("unsupported test dtype", error.TensorDtype),
+    }
+}
+
+fn loopSliceRow(s: @import("../mlx.zig").mlx_stream, x: @import("../mlx.zig").mlx_array, axis: usize, r: usize) !@import("../mlx.zig").mlx_array {
+    const mlx = @import("../mlx.zig");
+    const sh = mlx.getShape(x);
+    var start: [8]c_int = @splat(0);
+    var stop: [8]c_int = undefined;
+    const step: [8]c_int = @splat(1);
+    @memcpy(stop[0..sh.len], sh);
+    start[axis] = @intCast(r);
+    stop[axis] = @intCast(r + 1);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_slice(&out, x, &start, sh.len, &stop, sh.len, &step, sh.len, s));
+    return out;
+}
+
+fn loopRefEntryApply(
+    alloc: std.mem.Allocator,
+    anchor: []const f32,
+    prev: []const f32,
+    gs: []const f32,
+    gm: []const f32,
+    a: []const f32,
+    b: []const f32,
+    norm_s_w: ?[]const f32,
+    norm_a_w: ?[]const f32,
+    l: usize,
+    hc: usize,
+    d: usize,
+    rank: usize,
+    grouped_ab: bool,
+    norm_per_hc: bool,
+    gs_per_hc: bool,
+    s_hat_mode: loop_ops.SHatMode,
+    gs_is_tanh: bool,
+    eps: f64,
+    out: []f64,
+) !void {
+    const cat = try alloc.alloc(f64, 2 * d);
+    defer alloc.free(cat);
+    const mid = try alloc.alloc(f64, rank);
+    defer alloc.free(mid);
+    const delta = try alloc.alloc(f64, d);
+    defer alloc.free(delta);
+
+    for (0..l) |r| {
+        for (0..hc) |h| {
+            const base = (r * hc + h) * d;
+            var ss_s: f64 = 0;
+            var ss_a: f64 = 0;
+            for (0..d) |i| {
+                const sv: f64 = prev[base + i];
+                const av: f64 = anchor[base + i];
+                ss_s += sv * sv;
+                ss_a += av * av;
+            }
+            const rms_s = @sqrt(ss_s / @as(f64, @floatFromInt(d)) + eps);
+            const rms_a = @sqrt(ss_a / @as(f64, @floatFromInt(d)) + eps);
+
+            var ss_ns: f64 = 0;
+            for (0..d) |i| {
+                var ns = @as(f64, prev[base + i]) / rms_s;
+                var na = @as(f64, anchor[base + i]) / rms_a;
+                const wi = if (norm_per_hc) h * d + i else i;
+                if (norm_s_w) |w| ns *= 1.0 + @as(f64, w[wi]);
+                if (norm_a_w) |w| na *= 1.0 + @as(f64, w[wi]);
+                cat[i] = ns;
+                cat[d + i] = na;
+                ss_ns += ns * ns;
+            }
+            const rms_ns = @sqrt(ss_ns / @as(f64, @floatFromInt(d)) + eps);
+            const s_scale = if (s_hat_mode == .mul_ref_rms) rms_a else (rms_a / rms_ns);
+
+            const a_off = if (grouped_ab) h * (2 * d * rank) else 0;
+            const b_off = if (grouped_ab) h * (rank * d) else 0;
+            for (0..rank) |k| {
+                var acc: f64 = 0;
+                for (0..2 * d) |i| acc += cat[i] * @as(f64, a[a_off + i * rank + k]);
+                mid[k] = acc;
+            }
+            for (0..d) |j| {
+                var acc: f64 = 0;
+                for (0..rank) |k| acc += mid[k] * @as(f64, b[b_off + k * d + j]);
+                delta[j] = acc;
+            }
+            const gbase = if (gs_per_hc) h * d else 0;
+            for (0..d) |i| {
+                const gsv: f64 = gs[gbase + i];
+                const gmv: f64 = gm[gbase + i];
+                const g_s = if (gs_is_tanh) gsv else std.math.tanh(gsv);
+                const af: f64 = anchor[base + i];
+                const s_hat = cat[i] * s_scale;
+                out[base + i] = af + g_s * (s_hat - af) + gmv * delta[i];
+            }
+        }
+    }
+}
+
+fn loopRefCdHidden(
+    final_h: []const f32,
+    ref_h: []const f32,
+    l: usize,
+    hc: usize,
+    d: usize,
+    omega: f32,
+    mask: u32,
+    rms_mode: loop_ops.CdRmsMode,
+    eps: f64,
+    out: []f64,
+) void {
+    const s_dim: usize = if (rms_mode == .per_stream) hc else 1;
+    const w_dim: usize = if (rms_mode == .per_stream) d else hc * d;
+    for (0..l) |r| {
+        const apply = (omega != 0.0) and (mask == 0xFFFF_FFFF or (r < 32 and ((mask >> @intCast(r)) & 1) != 0));
+        for (0..s_dim) |h| {
+            const base = (r * s_dim + h) * w_dim;
+            if (!apply) {
+                for (0..w_dim) |i| out[base + i] = final_h[base + i];
+                continue;
+            }
+            var ss_f: f64 = 0;
+            var ss_h: f64 = 0;
+            for (0..w_dim) |i| {
+                const ff: f64 = final_h[base + i];
+                const rf: f64 = ref_h[base + i];
+                const hv = ff + @as(f64, omega) * (ff - rf);
+                ss_f += ff * ff;
+                ss_h += hv * hv;
+            }
+            const rms_f = @sqrt(ss_f / @as(f64, @floatFromInt(w_dim)) + eps);
+            const rms_h = @sqrt(ss_h / @as(f64, @floatFromInt(w_dim)) + eps);
+            const ratio = rms_f / rms_h;
+            for (0..w_dim) |i| {
+                const ff: f64 = final_h[base + i];
+                const rf: f64 = ref_h[base + i];
+                const hv = ff + @as(f64, omega) * (ff - rf);
+                out[base + i] = hv * ratio;
+            }
+        }
+    }
+}
+
+test "stock loop_ops entryApply: f64 parity, zero-gate bit-exactness, joined M=1..32 bitwise parity, and norm/s_hat modes" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const alloc = testing.allocator;
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer mlx.engine.unhold();
+    const s = mlx.engine.stream();
+    const exact = mlx.engine.exactF32();
+    defer exact.end();
+
+    const Case = struct {
+        dt: core.Dtype,
+        mm_dt: core.Dtype,
+        hc: usize,
+        d: usize,
+        rank: usize,
+        ms: []const usize,
+        s_hat: loop_ops.SHatMode,
+        gs_is_tanh: bool,
+        use_norm: bool,
+        norm_per_hc: bool,
+        grouped_ab: bool,
+        tol: f64,
+    };
+    const cases = [_]Case{
+        // Primary f32-weight rms_match mode (bf16 & f32, M=1,2,7,16,32,256 at dim=256 and M=1,32 at dim=5120).
+        .{ .dt = .bfloat16, .mm_dt = .float32, .hc = 4, .d = 256, .rank = 16, .ms = &.{ 1, 2, 7, 16, 32, 256 }, .s_hat = .rms_match, .gs_is_tanh = false, .use_norm = false, .norm_per_hc = false, .grouped_ab = false, .tol = 2.5e-2 },
+        .{ .dt = .float32, .mm_dt = .float32, .hc = 4, .d = 256, .rank = 16, .ms = &.{ 1, 2, 7, 16, 32, 256 }, .s_hat = .rms_match, .gs_is_tanh = false, .use_norm = false, .norm_per_hc = false, .grouped_ab = false, .tol = 1e-4 },
+        .{ .dt = .bfloat16, .mm_dt = .float32, .hc = 4, .d = 5120, .rank = 16, .ms = &.{ 1, 32 }, .s_hat = .rms_match, .gs_is_tanh = false, .use_norm = false, .norm_per_hc = false, .grouped_ab = false, .tol = 3.5e-2 },
+        .{ .dt = .float32, .mm_dt = .float32, .hc = 4, .d = 5120, .rank = 16, .ms = &.{ 1, 32 }, .s_hat = .rms_match, .gs_is_tanh = false, .use_norm = false, .norm_per_hc = false, .grouped_ab = false, .tol = 5e-4 },
+        // Zero-centered norm + mul_ref_rms + pre-folded gs_tanh + bf16 weights (shared 2D and grouped 3D).
+        .{ .dt = .bfloat16, .mm_dt = .bfloat16, .hc = 4, .d = 256, .rank = 16, .ms = &.{ 1, 7, 32 }, .s_hat = .mul_ref_rms, .gs_is_tanh = true, .use_norm = true, .norm_per_hc = false, .grouped_ab = false, .tol = 3.5e-2 },
+        .{ .dt = .bfloat16, .mm_dt = .bfloat16, .hc = 4, .d = 256, .rank = 16, .ms = &.{ 1, 16, 32 }, .s_hat = .mul_ref_rms, .gs_is_tanh = true, .use_norm = true, .norm_per_hc = true, .grouped_ab = true, .tol = 3.5e-2 },
+        .{ .dt = .float16, .mm_dt = .float32, .hc = 4, .d = 256, .rank = 8, .ms = &.{ 1, 8 }, .s_hat = .rms_match, .gs_is_tanh = false, .use_norm = false, .norm_per_hc = false, .grouped_ab = false, .tol = 5e-3 },
+    };
+
+    for (cases, 0..) |c, ci_idx| {
+        const gs_h = try alloc.alloc(f32, c.hc * c.d);
+        defer alloc.free(gs_h);
+        const gm_h = try alloc.alloc(f32, c.hc * c.d);
+        defer alloc.free(gm_h);
+        loopFillDeterministic(gs_h, 0x100 + ci_idx, if (c.gs_is_tanh) 0.5 else 1.2);
+        loopFillDeterministic(gm_h, 0x200 + ci_idx, 0.3);
+
+        const ab_groups: usize = if (c.grouped_ab) c.hc else 1;
+        const a_h = try alloc.alloc(f32, ab_groups * 2 * c.d * c.rank);
+        defer alloc.free(a_h);
+        const b_h = try alloc.alloc(f32, ab_groups * c.rank * c.d);
+        defer alloc.free(b_h);
+        loopFillDeterministic(a_h, 0x300 + ci_idx, 0.08);
+        loopFillDeterministic(b_h, 0x400 + ci_idx, 0.08);
+        loopQuantizeHost(a_h, c.mm_dt);
+        loopQuantizeHost(b_h, c.mm_dt);
+
+        const gs_t = try loopMakeTensor(s, gs_h, &.{ @intCast(c.hc), @intCast(c.d) }, .float32);
+        defer _ = mlx.mlx_array_free(gs_t);
+        const gm_t = try loopMakeTensor(s, gm_h, &.{ @intCast(c.hc), @intCast(c.d) }, .float32);
+        defer _ = mlx.mlx_array_free(gm_t);
+        const a_raw_t = if (c.grouped_ab)
+            try loopMakeTensor(s, a_h, &.{ @intCast(c.hc), @intCast(2 * c.d), @intCast(c.rank) }, c.mm_dt)
+        else
+            try loopMakeTensor(s, a_h, &.{ @intCast(2 * c.d), @intCast(c.rank) }, c.mm_dt);
+        defer _ = mlx.mlx_array_free(a_raw_t);
+        const a_t = try loop_ops.prepareLoraAT(s, a_raw_t);
+        defer _ = mlx.mlx_array_free(a_t);
+        const b_t = if (c.grouped_ab)
+            try loopMakeTensor(s, b_h, &.{ @intCast(c.hc), @intCast(c.rank), @intCast(c.d) }, c.mm_dt)
+        else
+            try loopMakeTensor(s, b_h, &.{ @intCast(c.rank), @intCast(c.d) }, c.mm_dt);
+        defer _ = mlx.mlx_array_free(b_t);
+
+        const nw_len: usize = if (c.norm_per_hc) c.hc * c.d else c.d;
+        const nsw_h: ?[]f32 = if (c.use_norm) try alloc.alloc(f32, nw_len) else null;
+        defer if (nsw_h) |b| alloc.free(b);
+        const naw_h: ?[]f32 = if (c.use_norm) try alloc.alloc(f32, nw_len) else null;
+        defer if (naw_h) |b| alloc.free(b);
+        if (nsw_h) |b| loopFillDeterministic(b, 0x500 + ci_idx, 0.2);
+        if (naw_h) |b| loopFillDeterministic(b, 0x600 + ci_idx, 0.2);
+
+        const nsw_t: ?mlx.mlx_array = if (nsw_h) |b|
+            try loopMakeTensor(s, b, if (c.norm_per_hc) &.{ @intCast(c.hc), @intCast(c.d) } else &.{@intCast(c.d)}, .float32)
+        else
+            null;
+        defer if (nsw_t) |t| {
+            _ = mlx.mlx_array_free(t);
+        };
+        const naw_t: ?mlx.mlx_array = if (naw_h) |b|
+            try loopMakeTensor(s, b, if (c.norm_per_hc) &.{ @intCast(c.hc), @intCast(c.d) } else &.{@intCast(c.d)}, .float32)
+        else
+            null;
+        defer if (naw_t) |t| {
+            _ = mlx.mlx_array_free(t);
+        };
+
+        const eb: loop_ops.EntryBuffers = .{
+            .gs = gs_t,
+            .gm = gm_t,
+            .a_t = a_t,
+            .b = b_t,
+            .norm_s_w = nsw_t,
+            .norm_a_w = naw_t,
+            .s_hat_mode = c.s_hat,
+            .gs_is_tanh = c.gs_is_tanh,
+        };
+
+        for (c.ms) |m| {
+            const n = m * c.hc * c.d;
+            const anc_h = try alloc.alloc(f32, n);
+            defer alloc.free(anc_h);
+            const prv_h = try alloc.alloc(f32, n);
+            defer alloc.free(prv_h);
+            loopFillDeterministic(anc_h, 0x1000 + ci_idx * 97 + m, 1.5);
+            loopFillDeterministic(prv_h, 0x2000 + ci_idx * 97 + m, 1.5);
+            loopQuantizeHost(anc_h, c.dt);
+            loopQuantizeHost(prv_h, c.dt);
+
+            const anc_t = try loopMakeTensor(s, anc_h, &.{ @intCast(m), @intCast(c.hc), @intCast(c.d) }, c.dt);
+            defer _ = mlx.mlx_array_free(anc_t);
+            const prv_t = try loopMakeTensor(s, prv_h, &.{ @intCast(m), @intCast(c.hc), @intCast(c.d) }, c.dt);
+            defer _ = mlx.mlx_array_free(prv_t);
+
+            const out_t = try loop_ops.entryApply(s, anc_t, prv_t, eb);
+            defer _ = mlx.mlx_array_free(out_t);
+            const got_raw = try loopReadBytes(alloc, out_t);
+            defer alloc.free(got_raw);
+            const got_f = try loopBytesToF32(alloc, got_raw, c.dt);
+            defer alloc.free(got_f);
+
+            // Check f64 CPU reference parity (sample first min(m, 4) rows at dim=5120 to keep host reference fast).
+            const ref_rows: usize = if (c.d >= 2048) @min(m, 2) else m;
+            const want = try alloc.alloc(f64, ref_rows * c.hc * c.d);
+            defer alloc.free(want);
+            try loopRefEntryApply(alloc, anc_h[0..want.len], prv_h[0..want.len], gs_h, gm_h, a_h, b_h, nsw_h, naw_h, ref_rows, c.hc, c.d, c.rank, c.grouped_ab, c.norm_per_hc, true, c.s_hat, c.gs_is_tanh, 1e-6, want);
+            var max_err: f64 = 0;
+            for (got_f[0..want.len], want) |g, w| {
+                try testing.expect(std.math.isFinite(g));
+                const e = @abs(@as(f64, g) - w);
+                if (e > max_err) max_err = e;
+            }
+            try testing.expect(max_err <= c.tol);
+
+            // Joined M=2..32 row-by-row bitwise parity vs solo M=1!
+            if (m >= 2 and m <= 32) {
+                const row_bytes = c.hc * c.d * core.itemSize(c.dt);
+                const probe_rows: []const usize = if (m <= 8)
+                    &.{ 0, m - 1 }
+                else
+                    &.{ 0, 1, m / 2, m - 1 };
+                for (probe_rows) |r| {
+                    const a1 = try loopSliceRow(s, anc_t, 0, r);
+                    defer _ = mlx.mlx_array_free(a1);
+                    const p1 = try loopSliceRow(s, prv_t, 0, r);
+                    defer _ = mlx.mlx_array_free(p1);
+                    const o1 = try loop_ops.entryApply(s, a1, p1, eb);
+                    defer _ = mlx.mlx_array_free(o1);
+                    const solo_raw = try loopReadBytes(alloc, o1);
+                    defer alloc.free(solo_raw);
+                    try testing.expectEqualSlices(u8, solo_raw, got_raw[r * row_bytes .. (r + 1) * row_bytes]);
+                }
+            }
+        }
+    }
+
+    // Zero-gate bit-exactness (gs == 0, gm == 0) including negative zero lanes!
+    for ([_]core.Dtype{ .bfloat16, .float32 }) |dt| {
+        const m: usize = 4;
+        const hc: usize = 4;
+        const d: usize = 256;
+        const anc_h = try alloc.alloc(f32, m * hc * d);
+        defer alloc.free(anc_h);
+        const prv_h = try alloc.alloc(f32, m * hc * d);
+        defer alloc.free(prv_h);
+        loopFillDeterministic(anc_h, 0x999, 2.0);
+        loopFillDeterministic(prv_h, 0x888, 2.0);
+        anc_h[0] = -0.0;
+        anc_h[17] = -0.0;
+        const zeros_g = try alloc.alloc(f32, hc * d);
+        defer alloc.free(zeros_g);
+        @memset(zeros_g, 0.0);
+        const a_h = try alloc.alloc(f32, 2 * d * 8);
+        defer alloc.free(a_h);
+        const b_h = try alloc.alloc(f32, 8 * d);
+        defer alloc.free(b_h);
+        loopFillDeterministic(a_h, 0x777, 1.0);
+        loopFillDeterministic(b_h, 0x666, 1.0);
+
+        const anc_t = try loopMakeTensor(s, anc_h, &.{ m, hc, d }, dt);
+        defer _ = mlx.mlx_array_free(anc_t);
+        const prv_t = try loopMakeTensor(s, prv_h, &.{ m, hc, d }, dt);
+        defer _ = mlx.mlx_array_free(prv_t);
+        const zg_t = try loopMakeTensor(s, zeros_g, &.{ hc, d }, .float32);
+        defer _ = mlx.mlx_array_free(zg_t);
+        const a_raw_t = try loopMakeTensor(s, a_h, &.{ 2 * d, 8 }, .float32);
+        defer _ = mlx.mlx_array_free(a_raw_t);
+        const a_t = try loop_ops.prepareLoraAT(s, a_raw_t);
+        defer _ = mlx.mlx_array_free(a_t);
+        const b_t = try loopMakeTensor(s, b_h, &.{ 8, d }, .float32);
+        defer _ = mlx.mlx_array_free(b_t);
+
+        const out_t = try loop_ops.entryApply(s, anc_t, prv_t, .{ .gs = zg_t, .gm = zg_t, .a_t = a_t, .b = b_t });
+        defer _ = mlx.mlx_array_free(out_t);
+        const anc_raw = try loopReadBytes(alloc, anc_t);
+        defer alloc.free(anc_raw);
+        const out_raw = try loopReadBytes(alloc, out_t);
+        defer alloc.free(out_raw);
+        try testing.expectEqualSlices(u8, anc_raw, out_raw);
+    }
+}
+
+test "stock loop_ops crossMix: f64 parity across 2D/3D grouped weights, coeff shapes, identity bit-exactness, and joined M=1..32 parity" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const alloc = testing.allocator;
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer mlx.engine.unhold();
+    const s = mlx.engine.stream();
+    const exact = mlx.engine.exactF32();
+    defer exact.end();
+
+    const hc: usize = 4;
+    const d: usize = 256;
+    const rank: usize = 16;
+    const m: usize = 16;
+
+    for ([_]struct { dt: core.Dtype, mm_dt: core.Dtype, grouped: bool, coeff_mode: usize, tol: f64 }{
+        .{ .dt = .bfloat16, .mm_dt = .bfloat16, .grouped = true, .coeff_mode = 2, .tol = 3.5e-2 },
+        .{ .dt = .float32, .mm_dt = .float32, .grouped = true, .coeff_mode = 1, .tol = 1e-4 },
+        .{ .dt = .bfloat16, .mm_dt = .float32, .grouped = false, .coeff_mode = 0, .tol = 2.5e-2 },
+        .{ .dt = .float32, .mm_dt = .float32, .grouped = false, .coeff_mode = 3, .tol = 1e-4 },
+    }) |c| {
+        const h_h = try alloc.alloc(f32, m * hc * d);
+        defer alloc.free(h_h);
+        const src_h = try alloc.alloc(f32, m * hc * d);
+        defer alloc.free(src_h);
+        const nw_h = try alloc.alloc(f32, hc * d);
+        defer alloc.free(nw_h);
+        loopFillDeterministic(h_h, 0x3100 + c.coeff_mode, 1.2);
+        loopFillDeterministic(src_h, 0x3200 + c.coeff_mode, 1.2);
+        loopFillDeterministic(nw_h, 0x3300 + c.coeff_mode, 0.25);
+        loopQuantizeHost(h_h, c.dt);
+        loopQuantizeHost(src_h, c.dt);
+
+        const ab_g: usize = if (c.grouped) hc else 1;
+        const a_h = try alloc.alloc(f32, ab_g * d * rank);
+        defer alloc.free(a_h);
+        const b_h = try alloc.alloc(f32, ab_g * rank * d);
+        defer alloc.free(b_h);
+        loopFillDeterministic(a_h, 0x3400 + c.coeff_mode, 0.1);
+        loopFillDeterministic(b_h, 0x3500 + c.coeff_mode, 0.1);
+        loopQuantizeHost(a_h, c.mm_dt);
+        loopQuantizeHost(b_h, c.mm_dt);
+
+        const c_len: usize = switch (c.coeff_mode) {
+            0 => 1,
+            1 => d,
+            2 => hc * d,
+            else => hc,
+        };
+        const dk_h = try alloc.alloc(f32, c_len);
+        defer alloc.free(dk_h);
+        const gm_h = try alloc.alloc(f32, c_len);
+        defer alloc.free(gm_h);
+        loopFillDeterministic(dk_h, 0x3600 + c.coeff_mode, 0.2);
+        for (dk_h) |*v| v.* += 1.0;
+        loopFillDeterministic(gm_h, 0x3700 + c.coeff_mode, 0.35);
+
+        const h_t = try loopMakeTensor(s, h_h, &.{ m, hc, d }, c.dt);
+        defer _ = mlx.mlx_array_free(h_t);
+        const src_t = try loopMakeTensor(s, src_h, &.{ m, hc, d }, c.dt);
+        defer _ = mlx.mlx_array_free(src_t);
+        const nw_t = try loopMakeTensor(s, nw_h, &.{ hc, d }, .float32);
+        defer _ = mlx.mlx_array_free(nw_t);
+        const a_raw_t = if (c.grouped)
+            try loopMakeTensor(s, a_h, &.{ hc, d, rank }, c.mm_dt)
+        else
+            try loopMakeTensor(s, a_h, &.{ d, rank }, c.mm_dt);
+        defer _ = mlx.mlx_array_free(a_raw_t);
+        const a_t = try loop_ops.prepareLoraAT(s, a_raw_t);
+        defer _ = mlx.mlx_array_free(a_t);
+        const b_t = if (c.grouped)
+            try loopMakeTensor(s, b_h, &.{ hc, rank, d }, c.mm_dt)
+        else
+            try loopMakeTensor(s, b_h, &.{ rank, d }, c.mm_dt);
+        defer _ = mlx.mlx_array_free(b_t);
+        const dk_t = switch (c.coeff_mode) {
+            0 => try loopMakeTensor(s, dk_h, &.{1}, .float32),
+            1 => try loopMakeTensor(s, dk_h, &.{d}, .float32),
+            2 => try loopMakeTensor(s, dk_h, &.{ hc, d }, .float32),
+            else => try loopMakeTensor(s, dk_h, &.{ hc, 1 }, .float32),
+        };
+        defer _ = mlx.mlx_array_free(dk_t);
+        const gm_t = switch (c.coeff_mode) {
+            0 => try loopMakeTensor(s, gm_h, &.{1}, .float32),
+            1 => try loopMakeTensor(s, gm_h, &.{d}, .float32),
+            2 => try loopMakeTensor(s, gm_h, &.{ hc, d }, .float32),
+            else => try loopMakeTensor(s, gm_h, &.{ hc, 1 }, .float32),
+        };
+        defer _ = mlx.mlx_array_free(gm_t);
+
+        const cb: loop_ops.CrossMixBuffers = .{ .a_t = a_t, .b = b_t, .one_plus_dk = dk_t, .gamma = gm_t, .norm_w = nw_t };
+        const out_t = try loop_ops.crossMix(s, h_t, src_t, cb);
+        defer _ = mlx.mlx_array_free(out_t);
+        const got_raw = try loopReadBytes(alloc, out_t);
+        defer alloc.free(got_raw);
+        const got_f = try loopBytesToF32(alloc, got_raw, c.dt);
+        defer alloc.free(got_f);
+
+        // Verify crossMixInto matches crossMix bit-for-bit on a separate writable copy of h_t.
+        const h_copy = try loopMakeTensor(s, h_h, &.{ m, hc, d }, c.dt);
+        defer _ = mlx.mlx_array_free(h_copy);
+        const out_ip = try loop_ops.crossMixInto(s, h_copy, src_t, cb);
+        defer _ = mlx.mlx_array_free(out_ip);
+        const ip_raw = try loopReadBytes(alloc, out_ip);
+        defer alloc.free(ip_raw);
+        try testing.expectEqualSlices(u8, got_raw, ip_raw);
+
+        // Exact f64 CPU reference check.
+        const u_buf = try alloc.alloc(f64, d);
+        defer alloc.free(u_buf);
+        const mid = try alloc.alloc(f64, rank);
+        defer alloc.free(mid);
+        var max_err: f64 = 0;
+        for (0..m) |r| {
+            for (0..hc) |h| {
+                const base = (r * hc + h) * d;
+                var ss: f64 = 0;
+                for (0..d) |i| {
+                    const v: f64 = src_h[base + i];
+                    ss += v * v;
+                }
+                const rms = @sqrt(ss / @as(f64, @floatFromInt(d)) + 1e-6);
+                for (0..d) |i| u_buf[i] = (@as(f64, src_h[base + i]) / rms) * (1.0 + @as(f64, nw_h[h * d + i]));
+                const a_off = if (c.grouped) h * d * rank else 0;
+                const b_off = if (c.grouped) h * rank * d else 0;
+                for (0..rank) |k| {
+                    var acc: f64 = 0;
+                    for (0..d) |i| acc += u_buf[i] * @as(f64, a_h[a_off + i * rank + k]);
+                    mid[k] = acc;
+                }
+                for (0..d) |j| {
+                    var dv: f64 = 0;
+                    for (0..rank) |k| dv += mid[k] * @as(f64, b_h[b_off + k * d + j]);
+                    const ci_i: usize = switch (c.coeff_mode) {
+                        0 => 0,
+                        1 => j,
+                        2 => h * d + j,
+                        else => h,
+                    };
+                    const want = @as(f64, dk_h[ci_i]) * @as(f64, h_h[base + j]) + @as(f64, gm_h[ci_i]) * dv;
+                    const err = @abs(@as(f64, got_f[base + j]) - want);
+                    if (err > max_err) max_err = err;
+                }
+            }
+        }
+        try testing.expect(max_err <= c.tol);
+
+        // Joined M=16 row-by-row bitwise parity vs solo M=1!
+        const row_bytes = hc * d * core.itemSize(c.dt);
+        for ([_]usize{ 0, 5, 15 }) |r| {
+            const h1 = try loopSliceRow(s, h_t, 0, r);
+            defer _ = mlx.mlx_array_free(h1);
+            const s1 = try loopSliceRow(s, src_t, 0, r);
+            defer _ = mlx.mlx_array_free(s1);
+            const o1 = try loop_ops.crossMix(s, h1, s1, cb);
+            defer _ = mlx.mlx_array_free(o1);
+            const solo_raw = try loopReadBytes(alloc, o1);
+            defer alloc.free(solo_raw);
+            try testing.expectEqualSlices(u8, solo_raw, got_raw[r * row_bytes .. (r + 1) * row_bytes]);
+        }
+    }
+
+    // Identity bit-exactness (one_plus_dk == 1, gamma == 0) including -0.0.
+    const h_h = try alloc.alloc(f32, 2 * hc * d);
+    defer alloc.free(h_h);
+    loopFillDeterministic(h_h, 0x3900, 1.5);
+    h_h[0] = -0.0;
+    const h_t = try loopMakeTensor(s, h_h, &.{ 2, hc, d }, .bfloat16);
+    defer _ = mlx.mlx_array_free(h_t);
+    const a_h = try alloc.alloc(f32, d * 8);
+    defer alloc.free(a_h);
+    const b_h = try alloc.alloc(f32, 8 * d);
+    defer alloc.free(b_h);
+    loopFillDeterministic(a_h, 0x3901, 0.5);
+    loopFillDeterministic(b_h, 0x3902, 0.5);
+    const a_raw_t = try loopMakeTensor(s, a_h, &.{ d, 8 }, .float32);
+    defer _ = mlx.mlx_array_free(a_raw_t);
+    const a_t = try loop_ops.prepareLoraAT(s, a_raw_t);
+    defer _ = mlx.mlx_array_free(a_t);
+    const b_t = try loopMakeTensor(s, b_h, &.{ 8, d }, .float32);
+    defer _ = mlx.mlx_array_free(b_t);
+    const one_t = try loopMakeTensor(s, &[_]f32{1.0}, &.{1}, .float32);
+    defer _ = mlx.mlx_array_free(one_t);
+    const zero_t = try loopMakeTensor(s, &[_]f32{0.0}, &.{1}, .float32);
+    defer _ = mlx.mlx_array_free(zero_t);
+
+    const id_out = try loop_ops.crossMix(s, h_t, h_t, .{ .a_t = a_t, .b = b_t, .one_plus_dk = one_t, .gamma = zero_t });
+    defer _ = mlx.mlx_array_free(id_out);
+    const h_raw = try loopReadBytes(alloc, h_t);
+    defer alloc.free(h_raw);
+    const id_raw = try loopReadBytes(alloc, id_out);
+    defer alloc.free(id_raw);
+    try testing.expectEqualSlices(u8, h_raw, id_raw);
+}
+
+test "stock loop_ops loopCdHidden: f64 parity, mixed thinking_mask bit-exactness, per_stream vs global RMS, and wide M>32" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const alloc = testing.allocator;
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer mlx.engine.unhold();
+    const s = mlx.engine.stream();
+
+    const mask_mix: u32 = 0xA55A_C33C;
+    const Case = struct { dt: core.Dtype, m: usize, hc: usize, d: usize, omega: f32, mask: u32, mode: loop_ops.CdRmsMode, tol: f64 };
+    const cases = [_]Case{
+        .{ .dt = .bfloat16, .m = 1, .hc = 4, .d = 256, .omega = 0.6, .mask = 1, .mode = .per_stream, .tol = 2e-2 },
+        .{ .dt = .float32, .m = 8, .hc = 4, .d = 256, .omega = 0.6, .mask = mask_mix, .mode = .per_stream, .tol = 2e-5 },
+        .{ .dt = .bfloat16, .m = 32, .hc = 4, .d = 256, .omega = 0.75, .mask = mask_mix, .mode = .per_stream, .tol = 2.5e-2 },
+        .{ .dt = .bfloat16, .m = 32, .hc = 4, .d = 5120, .omega = 0.5, .mask = mask_mix, .mode = .per_stream, .tol = 2.5e-2 },
+        .{ .dt = .bfloat16, .m = 32, .hc = 4, .d = 256, .omega = 0.75, .mask = mask_mix, .mode = .global, .tol = 2.5e-2 },
+        .{ .dt = .bfloat16, .m = 4, .hc = 4, .d = 2560, .omega = 0.6, .mask = 0b0101, .mode = .global, .tol = 2.5e-2 }, // W=10240 > 8192 2-pass fallback
+        .{ .dt = .float32, .m = 8, .hc = 4, .d = 256, .omega = 0.75, .mask = mask_mix, .mode = .global, .tol = 2e-5 },
+        .{ .dt = .float16, .m = 8, .hc = 4, .d = 256, .omega = 0.4, .mask = mask_mix, .mode = .per_stream, .tol = 3e-3 },
+        // Wide prefill L > 32 with apply-all (0xFFFFFFFF) and apply-none (0).
+        .{ .dt = .bfloat16, .m = 64, .hc = 4, .d = 256, .omega = 0.5, .mask = 0xFFFF_FFFF, .mode = .per_stream, .tol = 2.5e-2 },
+        .{ .dt = .bfloat16, .m = 64, .hc = 4, .d = 256, .omega = 0.5, .mask = 0, .mode = .per_stream, .tol = 0.0 },
+        // omega == 0 bit-exact pass-through even with all-ones mask.
+        .{ .dt = .bfloat16, .m = 8, .hc = 4, .d = 256, .omega = 0.0, .mask = 0xFFFF_FFFF, .mode = .per_stream, .tol = 0.0 },
+    };
+
+    for (cases, 0..) |c, idx| {
+        const n = c.m * c.hc * c.d;
+        const fin_h = try alloc.alloc(f32, n);
+        defer alloc.free(fin_h);
+        const ref_h = try alloc.alloc(f32, n);
+        defer alloc.free(ref_h);
+        loopFillDeterministic(fin_h, 0x4100 + idx, 1.5);
+        loopFillDeterministic(ref_h, 0x4200 + idx, 1.5);
+        fin_h[0] = -0.0;
+        loopQuantizeHost(fin_h, c.dt);
+        loopQuantizeHost(ref_h, c.dt);
+
+        const fin_t = try loopMakeTensor(s, fin_h, &.{ @intCast(c.m), @intCast(c.hc), @intCast(c.d) }, c.dt);
+        defer _ = mlx.mlx_array_free(fin_t);
+        const ref_t = try loopMakeTensor(s, ref_h, &.{ @intCast(c.m), @intCast(c.hc), @intCast(c.d) }, c.dt);
+        defer _ = mlx.mlx_array_free(ref_t);
+
+        const out_t = if (c.mode == .per_stream)
+            try loop_ops.loopCdHidden(s, fin_t, ref_t, c.omega, c.mask)
+        else
+            try loop_ops.loopCdHiddenMode(s, fin_t, ref_t, c.omega, c.mask, .global, 1e-6);
+        defer _ = mlx.mlx_array_free(out_t);
+
+        const fin_raw = try loopReadBytes(alloc, fin_t);
+        defer alloc.free(fin_raw);
+        const out_raw = try loopReadBytes(alloc, out_t);
+        defer alloc.free(out_raw);
+        const got_f = try loopBytesToF32(alloc, out_raw, c.dt);
+        defer alloc.free(got_f);
+
+        const want = try alloc.alloc(f64, n);
+        defer alloc.free(want);
+        loopRefCdHidden(fin_h, ref_h, c.m, c.hc, c.d, c.omega, c.mask, c.mode, 1e-6, want);
+
+        const row_bytes = c.hc * c.d * core.itemSize(c.dt);
+        var max_err: f64 = 0;
+        for (0..c.m) |r| {
+            const on = (c.omega != 0.0) and (c.mask == 0xFFFF_FFFF or (r < 32 and ((c.mask >> @intCast(r)) & 1) != 0));
+            if (!on) {
+                // Masked-off row MUST be bit-for-bit identical to final_h!
+                try testing.expectEqualSlices(u8, fin_raw[r * row_bytes .. (r + 1) * row_bytes], out_raw[r * row_bytes .. (r + 1) * row_bytes]);
+            } else {
+                const base = r * c.hc * c.d;
+                for (0..c.hc * c.d) |k| {
+                    const e = @abs(@as(f64, got_f[base + k]) - want[base + k]);
+                    if (e > max_err) max_err = e;
+                }
+            }
+        }
+        try testing.expect(max_err <= c.tol);
+
+        // Masked-on rows match solo M=1 bit-for-bit!
+        if (c.m >= 8 and c.m <= 32 and c.omega != 0.0) {
+            for ([_]usize{ 2, 3, 7 }) |r| {
+                if (((c.mask >> @intCast(r)) & 1) == 0) continue;
+                const f1 = try loopSliceRow(s, fin_t, 0, r);
+                defer _ = mlx.mlx_array_free(f1);
+                const r1 = try loopSliceRow(s, ref_t, 0, r);
+                defer _ = mlx.mlx_array_free(r1);
+                const o1 = try loop_ops.loopCdHiddenMode(s, f1, r1, c.omega, 1, c.mode, 1e-6);
+                defer _ = mlx.mlx_array_free(o1);
+                const solo_raw = try loopReadBytes(alloc, o1);
+                defer alloc.free(solo_raw);
+                try testing.expectEqualSlices(u8, solo_raw, out_raw[r * row_bytes .. (r + 1) * row_bytes]);
+            }
+        }
+    }
+}
+
+test "stock loop_ops loraAdd: trainer vs sushi rounding, 2D and grouped 3D, pre-folded bf16, zero-B bit-exactness, and joined M=1..32 parity" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const alloc = testing.allocator;
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer mlx.engine.unhold();
+    const s = mlx.engine.stream();
+    const exact = mlx.engine.exactF32();
+    defer exact.end();
+
+    const in_dim: usize = 128;
+    const rank: usize = 16;
+    const out_dim: usize = 192;
+    const groups: usize = 4;
+
+    // 1. 2D LoRA (f32 trainer, f32 sushi, pre-folded bf16 scale=1.0) across decode M=1, joined M=16,32, prefill M=128.
+    for ([_]struct { dt: core.Dtype, w_dt: core.Dtype, round: loop_ops.Round, scale: f32, tol: f64 }{
+        .{ .dt = .bfloat16, .w_dt = .float32, .round = .trainer, .scale = 0.25, .tol = 2e-2 },
+        .{ .dt = .bfloat16, .w_dt = .float32, .round = .sushi, .scale = 0.25, .tol = 2e-2 },
+        .{ .dt = .float32, .w_dt = .float32, .round = .trainer, .scale = 0.5, .tol = 1e-4 },
+        .{ .dt = .bfloat16, .w_dt = .bfloat16, .round = .sushi, .scale = 1.0, .tol = 3e-2 },
+    }) |c| {
+        const a_h = try alloc.alloc(f32, in_dim * rank);
+        defer alloc.free(a_h);
+        const b_h = try alloc.alloc(f32, rank * out_dim);
+        defer alloc.free(b_h);
+        loopFillDeterministic(a_h, 0x5100, 0.15);
+        loopFillDeterministic(b_h, 0x5200, 0.15);
+        loopQuantizeHost(a_h, c.w_dt);
+        loopQuantizeHost(b_h, c.w_dt);
+        const a_raw_t = try loopMakeTensor(s, a_h, &.{ in_dim, rank }, c.w_dt);
+        defer _ = mlx.mlx_array_free(a_raw_t);
+        const a_t = try loop_ops.prepareLoraAT(s, a_raw_t);
+        defer _ = mlx.mlx_array_free(a_t);
+        const b_t = try loopMakeTensor(s, b_h, &.{ rank, out_dim }, c.w_dt);
+        defer _ = mlx.mlx_array_free(b_t);
+        const pair: loop_ops.LoraPair = .{ .a_t = a_t, .b = b_t, .scale = c.scale, .round = c.round };
+
+        for ([_]usize{ 1, 16, 32, 128 }) |m| {
+            const x_h = try alloc.alloc(f32, m * in_dim);
+            defer alloc.free(x_h);
+            const base_h = try alloc.alloc(f32, m * out_dim);
+            defer alloc.free(base_h);
+            loopFillDeterministic(x_h, 0x5300 + m, 1.0);
+            loopFillDeterministic(base_h, 0x5400 + m, 1.0);
+            loopQuantizeHost(x_h, c.dt);
+            loopQuantizeHost(base_h, c.dt);
+
+            const x_t = try loopMakeTensor(s, x_h, &.{ @intCast(m), in_dim }, c.dt);
+            defer _ = mlx.mlx_array_free(x_t);
+            const base_t = try loopMakeTensor(s, base_h, &.{ @intCast(m), out_dim }, c.dt);
+            defer _ = mlx.mlx_array_free(base_t);
+
+            const out_t = try loop_ops.loraAdd(s, base_t, x_t, pair);
+            defer _ = mlx.mlx_array_free(out_t);
+            const got_raw = try loopReadBytes(alloc, out_t);
+            defer alloc.free(got_raw);
+            const got_f = try loopBytesToF32(alloc, got_raw, c.dt);
+            defer alloc.free(got_f);
+
+            // Verify loraAddInto matches loraAdd bit-for-bit on a separate writable base copy,
+            // and shared-input loraDown + loraUpAddInto matches bit-for-bit.
+            const base_ip = try loopMakeTensor(s, base_h, &.{ @intCast(m), out_dim }, c.dt);
+            defer _ = mlx.mlx_array_free(base_ip);
+            const out_ip = try loop_ops.loraAddInto(s, base_ip, x_t, pair);
+            defer _ = mlx.mlx_array_free(out_ip);
+            const ip_raw = try loopReadBytes(alloc, out_ip);
+            defer alloc.free(ip_raw);
+            try testing.expectEqualSlices(u8, got_raw, ip_raw);
+
+            const mid_t = try loop_ops.loraDown(s, x_t, a_t);
+            defer _ = mlx.mlx_array_free(mid_t);
+            const base_ip2 = try loopMakeTensor(s, base_h, &.{ @intCast(m), out_dim }, c.dt);
+            defer _ = mlx.mlx_array_free(base_ip2);
+            const out_ip2 = try loop_ops.loraUpAddInto(s, base_ip2, mid_t, b_t, c.scale, c.round, null);
+            defer _ = mlx.mlx_array_free(out_ip2);
+            const ip2_raw = try loopReadBytes(alloc, out_ip2);
+            defer alloc.free(ip2_raw);
+            try testing.expectEqualSlices(u8, got_raw, ip2_raw);
+
+            // Check f64 reference on first min(m, 8) rows.
+            const ref_m = @min(m, 8);
+            var mid: [rank]f64 = undefined;
+            var max_err: f64 = 0;
+            for (0..ref_m) |r| {
+                for (0..rank) |k| {
+                    var acc: f64 = 0;
+                    for (0..in_dim) |i| acc += @as(f64, x_h[r * in_dim + i]) * @as(f64, a_h[i * rank + k]);
+                    mid[k] = acc;
+                }
+                for (0..out_dim) |j| {
+                    var dv: f64 = 0;
+                    for (0..rank) |k| dv += mid[k] * @as(f64, b_h[k * out_dim + j]);
+                    const want = @as(f64, base_h[r * out_dim + j]) + @as(f64, c.scale) * dv;
+                    const err = @abs(@as(f64, got_f[r * out_dim + j]) - want);
+                    if (err > max_err) max_err = err;
+                }
+            }
+            try testing.expect(max_err <= c.tol);
+
+            // Joined M=16, 32 bitwise parity vs solo M=1!
+            if (m == 16 or m == 32) {
+                const row_bytes = out_dim * core.itemSize(c.dt);
+                for ([_]usize{ 0, m / 2, m - 1 }) |r| {
+                    const x1 = try loopSliceRow(s, x_t, 0, r);
+                    defer _ = mlx.mlx_array_free(x1);
+                    const b1 = try loopSliceRow(s, base_t, 0, r);
+                    defer _ = mlx.mlx_array_free(b1);
+                    const o1 = try loop_ops.loraAdd(s, b1, x1, pair);
+                    defer _ = mlx.mlx_array_free(o1);
+                    const solo_raw = try loopReadBytes(alloc, o1);
+                    defer alloc.free(solo_raw);
+                    try testing.expectEqualSlices(u8, solo_raw, got_raw[r * row_bytes .. (r + 1) * row_bytes]);
+                }
+            }
+        }
+    }
+
+    // 2. Grouped 3D LoRA `[G, r, in]/[G, r, out]` with `[G, M, in]` (G = 4 & G = 8; M = 1, 16, 32, 128).
+    for ([_]usize{ groups, 8 }) |g_cnt| {
+        const a_h = try alloc.alloc(f32, g_cnt * in_dim * rank);
+        defer alloc.free(a_h);
+        const b_h = try alloc.alloc(f32, g_cnt * rank * out_dim);
+        defer alloc.free(b_h);
+        loopFillDeterministic(a_h, 0x5500 + g_cnt, 0.15);
+        loopFillDeterministic(b_h, 0x5600 + g_cnt, 0.15);
+        const a_raw_t = try loopMakeTensor(s, a_h, &.{ @intCast(g_cnt), in_dim, rank }, .float32);
+        defer _ = mlx.mlx_array_free(a_raw_t);
+        const a_t = try loop_ops.prepareLoraAT(s, a_raw_t);
+        defer _ = mlx.mlx_array_free(a_t);
+        const b_t = try loopMakeTensor(s, b_h, &.{ @intCast(g_cnt), rank, out_dim }, .float32);
+        defer _ = mlx.mlx_array_free(b_t);
+        const pair: loop_ops.LoraPair = .{ .a_t = a_t, .b = b_t, .scale = 0.25, .round = .trainer };
+
+        const ms_g: []const usize = if (g_cnt == 4) &.{ 1, 16, 32, 128 } else &.{ 1, 32, 128 };
+        for (ms_g) |m| {
+            const x_h = try alloc.alloc(f32, g_cnt * m * in_dim);
+            defer alloc.free(x_h);
+            const base_h = try alloc.alloc(f32, g_cnt * m * out_dim);
+            defer alloc.free(base_h);
+            loopFillDeterministic(x_h, 0x5700 + m + g_cnt, 1.0);
+            loopFillDeterministic(base_h, 0x5800 + m + g_cnt, 1.0);
+            loopQuantizeHost(x_h, .bfloat16);
+            loopQuantizeHost(base_h, .bfloat16);
+            const x_t = try loopMakeTensor(s, x_h, &.{ @intCast(g_cnt), @intCast(m), in_dim }, .bfloat16);
+            defer _ = mlx.mlx_array_free(x_t);
+            const base_t = try loopMakeTensor(s, base_h, &.{ @intCast(g_cnt), @intCast(m), out_dim }, .bfloat16);
+            defer _ = mlx.mlx_array_free(base_t);
+
+            const out_t = try loop_ops.loraAdd(s, base_t, x_t, pair);
+            defer _ = mlx.mlx_array_free(out_t);
+            const got_raw = try loopReadBytes(alloc, out_t);
+            defer alloc.free(got_raw);
+            const got_f = try loopBytesToF32(alloc, got_raw, .bfloat16);
+            defer alloc.free(got_f);
+
+            const ref_m = @min(m, 4);
+            var mid: [rank]f64 = undefined;
+            var max_err: f64 = 0;
+            for (0..g_cnt) |g| {
+                for (0..ref_m) |r| {
+                    for (0..rank) |k| {
+                        var acc: f64 = 0;
+                        for (0..in_dim) |i| acc += @as(f64, x_h[(g * m + r) * in_dim + i]) * @as(f64, a_h[(g * in_dim + i) * rank + k]);
+                        mid[k] = acc;
+                    }
+                    for (0..out_dim) |j| {
+                        var dv: f64 = 0;
+                        for (0..rank) |k| dv += mid[k] * @as(f64, b_h[(g * rank + k) * out_dim + j]);
+                        const want = @as(f64, base_h[(g * m + r) * out_dim + j]) + 0.25 * dv;
+                        const err = @abs(@as(f64, got_f[(g * m + r) * out_dim + j]) - want);
+                        if (err > max_err) max_err = err;
+                    }
+                }
+            }
+            try testing.expect(max_err <= 2e-2);
+
+            if (m == 16 or m == 32) {
+                const row_bytes = out_dim * core.itemSize(.bfloat16);
+                for ([_]usize{ 0, m - 1 }) |r| {
+                    const x1 = try loopSliceRow(s, x_t, 1, r);
+                    defer _ = mlx.mlx_array_free(x1);
+                    const b1 = try loopSliceRow(s, base_t, 1, r);
+                    defer _ = mlx.mlx_array_free(b1);
+                    const o1 = try loop_ops.loraAdd(s, b1, x1, pair);
+                    defer _ = mlx.mlx_array_free(o1);
+                    const solo_raw = try loopReadBytes(alloc, o1);
+                    defer alloc.free(solo_raw);
+                    for (0..g_cnt) |g| {
+                        try testing.expectEqualSlices(
+                            u8,
+                            solo_raw[g * row_bytes .. (g + 1) * row_bytes],
+                            got_raw[(g * m + r) * row_bytes .. (g * m + r + 1) * row_bytes],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Exact .trainer vs .sushi rounding distinction (1 bf16 ULP difference on crafted exact inputs).
+    {
+        var x_v: [16]f32 = @splat(0.0);
+        x_v[0] = 1.0;
+        var a_v: [16 * 2]f32 = @splat(0.0);
+        a_v[0] = 1.0;
+        var b_v: [2 * 16]f32 = @splat(0.0);
+        b_v[0] = 0.00391;
+        var base_v: [16]f32 = @splat(1.0);
+
+        const x_t = try loopMakeTensor(s, &x_v, &.{ 1, 16 }, .bfloat16);
+        defer _ = mlx.mlx_array_free(x_t);
+        const base_t = try loopMakeTensor(s, &base_v, &.{ 1, 16 }, .bfloat16);
+        defer _ = mlx.mlx_array_free(base_t);
+        const a_raw_t = try loopMakeTensor(s, &a_v, &.{ 16, 2 }, .float32);
+        defer _ = mlx.mlx_array_free(a_raw_t);
+        const a_t = try loop_ops.prepareLoraAT(s, a_raw_t);
+        defer _ = mlx.mlx_array_free(a_t);
+        const b_t = try loopMakeTensor(s, &b_v, &.{ 2, 16 }, .float32);
+        defer _ = mlx.mlx_array_free(b_t);
+
+        const tr_out = try loop_ops.loraAdd(s, base_t, x_t, .{ .a_t = a_t, .b = b_t, .scale = 1.0, .round = .trainer });
+        defer _ = mlx.mlx_array_free(tr_out);
+        const su_out = try loop_ops.loraAdd(s, base_t, x_t, .{ .a_t = a_t, .b = b_t, .scale = 1.0, .round = .sushi });
+        defer _ = mlx.mlx_array_free(su_out);
+
+        const tr_raw = try loopReadBytes(alloc, tr_out);
+        defer alloc.free(tr_raw);
+        const su_raw = try loopReadBytes(alloc, su_out);
+        defer alloc.free(su_raw);
+        const tr_f = try loopBytesToF32(alloc, tr_raw, .bfloat16);
+        defer alloc.free(tr_f);
+        const su_f = try loopBytesToF32(alloc, su_raw, .bfloat16);
+        defer alloc.free(su_f);
+
+        try testing.expectEqual(loopRoundBf16ToF32(1.0 + 0.00391), tr_f[0]);
+        try testing.expectEqual(loopRoundBf16ToF32(1.0 + loopRoundBf16ToF32(0.00391)), su_f[0]);
+        try testing.expect(tr_f[0] != su_f[0]);
+    }
+
+    // 4. Odd-K scalar fallback (K = 35, not a multiple of 4) + Zero B bit-exactness.
+    {
+        const odd_k: usize = 35;
+        const odd_r: usize = 6;
+        const odd_n: usize = 19;
+        var ox: [4 * odd_k]f32 = undefined;
+        var ob: [4 * odd_n]f32 = undefined;
+        var oa: [odd_k * odd_r]f32 = undefined;
+        var obw: [odd_r * odd_n]f32 = undefined;
+        loopFillDeterministic(&ox, 0x5850, 1.0);
+        loopFillDeterministic(&ob, 0x5851, 1.0);
+        loopFillDeterministic(&oa, 0x5852, 0.2);
+        loopFillDeterministic(&obw, 0x5853, 0.2);
+        const ox_t = try loopMakeTensor(s, &ox, &.{ 4, odd_k }, .float32);
+        defer _ = mlx.mlx_array_free(ox_t);
+        const ob_t = try loopMakeTensor(s, &ob, &.{ 4, odd_n }, .float32);
+        defer _ = mlx.mlx_array_free(ob_t);
+        const oa_raw = try loopMakeTensor(s, &oa, &.{ odd_k, odd_r }, .float32);
+        defer _ = mlx.mlx_array_free(oa_raw);
+        const oa_t = try loop_ops.prepareLoraAT(s, oa_raw);
+        defer _ = mlx.mlx_array_free(oa_t);
+        const obw_t = try loopMakeTensor(s, &obw, &.{ odd_r, odd_n }, .float32);
+        defer _ = mlx.mlx_array_free(obw_t);
+        const odd_out = try loop_ops.loraAdd(s, ob_t, ox_t, .{ .a_t = oa_t, .b = obw_t, .scale = 0.5, .round = .trainer });
+        defer _ = mlx.mlx_array_free(odd_out);
+        const odd_raw = try loopReadBytes(alloc, odd_out);
+        defer alloc.free(odd_raw);
+        const odd_f = try loopBytesToF32(alloc, odd_raw, .float32);
+        defer alloc.free(odd_f);
+        var max_err: f64 = 0;
+        for (0..4) |r| {
+            var mid: [odd_r]f64 = undefined;
+            for (0..odd_r) |k| {
+                var acc: f64 = 0;
+                for (0..odd_k) |i| acc += @as(f64, ox[r * odd_k + i]) * @as(f64, oa[i * odd_r + k]);
+                mid[k] = acc;
+            }
+            for (0..odd_n) |j| {
+                var dv: f64 = 0;
+                for (0..odd_r) |k| dv += mid[k] * @as(f64, obw[k * odd_n + j]);
+                const err = @abs(@as(f64, odd_f[r * odd_n + j]) - (@as(f64, ob[r * odd_n + j]) + 0.5 * dv));
+                if (err > max_err) max_err = err;
+            }
+        }
+        try testing.expect(max_err <= 1e-4);
+    }
+
+    // 5. Zero B bit-exactness (both zero=false with all-zero B and zero=true).
+    {
+        const x_h = try alloc.alloc(f32, 4 * in_dim);
+        defer alloc.free(x_h);
+        const base_h = try alloc.alloc(f32, 4 * out_dim);
+        defer alloc.free(base_h);
+        const a_h = try alloc.alloc(f32, in_dim * rank);
+        defer alloc.free(a_h);
+        const zb_h = try alloc.alloc(f32, rank * out_dim);
+        defer alloc.free(zb_h);
+        loopFillDeterministic(x_h, 0x5900, 1.5);
+        loopFillDeterministic(base_h, 0x5901, 1.5);
+        base_h[0] = -0.0;
+        loopFillDeterministic(a_h, 0x5902, 0.5);
+        @memset(zb_h, 0.0);
+
+        const x_t = try loopMakeTensor(s, x_h, &.{ 4, in_dim }, .bfloat16);
+        defer _ = mlx.mlx_array_free(x_t);
+        const base_t = try loopMakeTensor(s, base_h, &.{ 4, out_dim }, .bfloat16);
+        defer _ = mlx.mlx_array_free(base_t);
+        const a_raw_t = try loopMakeTensor(s, a_h, &.{ in_dim, rank }, .float32);
+        defer _ = mlx.mlx_array_free(a_raw_t);
+        const a_t = try loop_ops.prepareLoraAT(s, a_raw_t);
+        defer _ = mlx.mlx_array_free(a_t);
+        const zb_t = try loopMakeTensor(s, zb_h, &.{ rank, out_dim }, .float32);
+        defer _ = mlx.mlx_array_free(zb_t);
+
+        const base_raw = try loopReadBytes(alloc, base_t);
+        defer alloc.free(base_raw);
+        for ([_]struct { round: loop_ops.Round, zero: bool }{
+            .{ .round = .trainer, .zero = false },
+            .{ .round = .sushi, .zero = false },
+            .{ .round = .sushi, .zero = true },
+        }) |cfg| {
+            const o = try loop_ops.loraAdd(s, base_t, x_t, .{ .a_t = a_t, .b = zb_t, .scale = 0.5, .round = cfg.round, .zero = cfg.zero });
+            defer _ = mlx.mlx_array_free(o);
+            const o_raw = try loopReadBytes(alloc, o);
+            defer alloc.free(o_raw);
+            try testing.expectEqualSlices(u8, base_raw, o_raw);
+        }
+    }
+
+    // 6. Shared-buffer safety vs sole-owned 0-B in-place reuse for loraAddInto & crossMixInto.
+    {
+        const m_ip: usize = 4;
+        const hc_ip: usize = 2;
+        const d_ip: usize = 64;
+        const r_ip: usize = 8;
+
+        const base2_h = try alloc.alloc(f32, m_ip * d_ip);
+        defer alloc.free(base2_h);
+        const x2_h = try alloc.alloc(f32, m_ip * d_ip);
+        defer alloc.free(x2_h);
+        const a2_h = try alloc.alloc(f32, d_ip * r_ip);
+        defer alloc.free(a2_h);
+        const b2_h = try alloc.alloc(f32, r_ip * d_ip);
+        defer alloc.free(b2_h);
+        loopFillDeterministic(base2_h, 0x6100, 1.2);
+        loopFillDeterministic(x2_h, 0x6101, 1.2);
+        loopFillDeterministic(a2_h, 0x6102, 0.25);
+        loopFillDeterministic(b2_h, 0x6103, 0.25);
+
+        const x2_t = try loopMakeTensor(s, x2_h, &.{ m_ip, d_ip }, .bfloat16);
+        defer _ = mlx.mlx_array_free(x2_t);
+        const a2_raw = try loopMakeTensor(s, a2_h, &.{ d_ip, r_ip }, .float32);
+        defer _ = mlx.mlx_array_free(a2_raw);
+        const a2_t = try loop_ops.prepareLoraAT(s, a2_raw);
+        defer _ = mlx.mlx_array_free(a2_t);
+        const b2_t = try loopMakeTensor(s, b2_h, &.{ r_ip, d_ip }, .float32);
+        defer _ = mlx.mlx_array_free(b2_t);
+        const lpair: loop_ops.LoraPair = .{ .a_t = a2_t, .b = b2_t, .scale = 0.5, .round = .sushi };
+
+        // Reference non-aliasing loraAdd.
+        const ref_base2 = try loopMakeTensor(s, base2_h, &.{ m_ip, d_ip }, .bfloat16);
+        defer _ = mlx.mlx_array_free(ref_base2);
+        const ref_lo = try loop_ops.loraAdd(s, ref_base2, x2_t, lpair);
+        defer _ = mlx.mlx_array_free(ref_lo);
+        const ref_lo_raw = try loopReadBytes(alloc, ref_lo);
+        defer alloc.free(ref_lo_raw);
+
+        // Shared base2 -> loraAddInto MUST NOT mutate alias.
+        const shared_b2 = try loopMakeTensor(s, base2_h, &.{ m_ip, d_ip }, .bfloat16);
+        defer _ = mlx.mlx_array_free(shared_b2);
+        var alias_b2 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(&alias_b2, shared_b2, .bfloat16, s));
+        defer _ = mlx.mlx_array_free(alias_b2);
+        try testing.expectEqual(core.of(shared_b2).store, core.of(alias_b2).store);
+        const alias_b2_before = try loopReadBytes(alloc, alias_b2);
+        defer alloc.free(alias_b2_before);
+
+        const shared_lo_out = try loop_ops.loraAddInto(s, shared_b2, x2_t, lpair);
+        defer _ = mlx.mlx_array_free(shared_lo_out);
+        try testing.expect(core.of(shared_lo_out).store != core.of(alias_b2).store);
+        const shared_lo_raw = try loopReadBytes(alloc, shared_lo_out);
+        defer alloc.free(shared_lo_raw);
+        const alias_b2_after = try loopReadBytes(alloc, alias_b2);
+        defer alloc.free(alias_b2_after);
+        try testing.expectEqualSlices(u8, alias_b2_before, alias_b2_after);
+        try testing.expectEqualSlices(u8, ref_lo_raw, shared_lo_raw);
+
+        // Sole-owned base2 -> loraAddInto MUST reuse the exact same store pointer (0-B in-place).
+        const sole_b2 = try loopMakeTensor(s, base2_h, &.{ m_ip, d_ip }, .bfloat16);
+        defer _ = mlx.mlx_array_free(sole_b2);
+        const sole_b2_store = core.of(sole_b2).store;
+        const sole_lo_out = try loop_ops.loraAddInto(s, sole_b2, x2_t, lpair);
+        defer _ = mlx.mlx_array_free(sole_lo_out);
+        try testing.expectEqual(sole_b2_store, core.of(sole_lo_out).store);
+        const sole_lo_raw = try loopReadBytes(alloc, sole_lo_out);
+        defer alloc.free(sole_lo_raw);
+        try testing.expectEqualSlices(u8, ref_lo_raw, sole_lo_raw);
+
+        // Repeat for crossMixInto ([L, hc, D]): shared alias untouched vs sole-owned 0-B store reuse.
+        const h3_h = try alloc.alloc(f32, m_ip * hc_ip * d_ip);
+        defer alloc.free(h3_h);
+        const m3_h = try alloc.alloc(f32, m_ip * hc_ip * d_ip);
+        defer alloc.free(m3_h);
+        const dk_h = try alloc.alloc(f32, hc_ip * d_ip);
+        defer alloc.free(dk_h);
+        const gm_h = try alloc.alloc(f32, hc_ip * d_ip);
+        defer alloc.free(gm_h);
+        loopFillDeterministic(h3_h, 0x6200, 1.2);
+        loopFillDeterministic(m3_h, 0x6201, 1.2);
+        loopFillDeterministic(dk_h, 0x6202, 0.3);
+        loopFillDeterministic(gm_h, 0x6203, 0.3);
+        for (dk_h) |*v| v.* += 1.0;
+
+        const m3_t = try loopMakeTensor(s, m3_h, &.{ m_ip, hc_ip, d_ip }, .bfloat16);
+        defer _ = mlx.mlx_array_free(m3_t);
+        const dk_t = try loopMakeTensor(s, dk_h, &.{ hc_ip, d_ip }, .float32);
+        defer _ = mlx.mlx_array_free(dk_t);
+        const gm_t = try loopMakeTensor(s, gm_h, &.{ hc_ip, d_ip }, .float32);
+        defer _ = mlx.mlx_array_free(gm_t);
+        const cm_cfg: loop_ops.CrossMixBuffers = .{ .a_t = a2_t, .b = b2_t, .one_plus_dk = dk_t, .gamma = gm_t };
+
+        const ref_h3 = try loopMakeTensor(s, h3_h, &.{ m_ip, hc_ip, d_ip }, .bfloat16);
+        defer _ = mlx.mlx_array_free(ref_h3);
+        const ref_cm = try loop_ops.crossMix(s, ref_h3, m3_t, cm_cfg);
+        defer _ = mlx.mlx_array_free(ref_cm);
+        const ref_cm_raw = try loopReadBytes(alloc, ref_cm);
+        defer alloc.free(ref_cm_raw);
+
+        // Shared h_cur -> crossMixInto MUST NOT mutate alias.
+        const shared_h3 = try loopMakeTensor(s, h3_h, &.{ m_ip, hc_ip, d_ip }, .bfloat16);
+        defer _ = mlx.mlx_array_free(shared_h3);
+        var alias_h3 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(&alias_h3, shared_h3, .bfloat16, s));
+        defer _ = mlx.mlx_array_free(alias_h3);
+        try testing.expectEqual(core.of(shared_h3).store, core.of(alias_h3).store);
+        const alias_h3_before = try loopReadBytes(alloc, alias_h3);
+        defer alloc.free(alias_h3_before);
+
+        const shared_cm_out = try loop_ops.crossMixInto(s, shared_h3, m3_t, cm_cfg);
+        defer _ = mlx.mlx_array_free(shared_cm_out);
+        try testing.expect(core.of(shared_cm_out).store != core.of(alias_h3).store);
+        const shared_cm_raw = try loopReadBytes(alloc, shared_cm_out);
+        defer alloc.free(shared_cm_raw);
+        const alias_h3_after = try loopReadBytes(alloc, alias_h3);
+        defer alloc.free(alias_h3_after);
+        try testing.expectEqualSlices(u8, alias_h3_before, alias_h3_after);
+        try testing.expectEqualSlices(u8, ref_cm_raw, shared_cm_raw);
+
+        // Sole-owned h_cur -> crossMixInto MUST reuse the exact same store pointer (0-B in-place).
+        const sole_h3 = try loopMakeTensor(s, h3_h, &.{ m_ip, hc_ip, d_ip }, .bfloat16);
+        defer _ = mlx.mlx_array_free(sole_h3);
+        const sole_h3_store = core.of(sole_h3).store;
+        const sole_cm_out = try loop_ops.crossMixInto(s, sole_h3, m3_t, cm_cfg);
+        defer _ = mlx.mlx_array_free(sole_cm_out);
+        try testing.expectEqual(sole_h3_store, core.of(sole_cm_out).store);
+        const sole_cm_raw = try loopReadBytes(alloc, sole_cm_out);
+        defer alloc.free(sole_cm_raw);
+        try testing.expectEqualSlices(u8, ref_cm_raw, sole_cm_raw);
+    }
+}
+
+test "stock loop_ops warmLoopPipelines: zero late pipelines after seal, mlx_at_rest, zero leaks, and bounds errors" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer mlx.engine.unhold();
+    const s = mlx.engine.stream();
+
+    // Warm bf16 & f32 loop pipelines before sealing.
+    try loop_ops.warmLoopPipelines(s, .bfloat16);
+    try loop_ops.warmLoopPipelines(s, .float32);
+
+    const late_before = core.pipelines_late;
+    const mlx_calls_before = mlx.engine.mlxCalls();
+    const was_sealed = core.sealed;
+    core.sealed = true;
+    defer core.sealed = was_sealed;
+
+    // Exercise every op across decode M=1,7,32 and wide prefill M=128 (2D + grouped 3D + in-place +
+    // f32/bf16 weights + trainer f32->bf16): 0 late pipelines and 0 MLX calls!
+    const alloc = testing.allocator;
+    for ([_]struct { dt: core.Dtype, m: usize, hc: usize, d: usize, r: usize }{
+        .{ .dt = .bfloat16, .m = 1, .hc = 4, .d = 256, .r = 16 },
+        .{ .dt = .bfloat16, .m = 7, .hc = 4, .d = 256, .r = 16 },
+        .{ .dt = .bfloat16, .m = 32, .hc = 4, .d = 5120, .r = 16 },
+        .{ .dt = .bfloat16, .m = 128, .hc = 4, .d = 256, .r = 16 },
+        .{ .dt = .float32, .m = 64, .hc = 4, .d = 256, .r = 16 },
+    }) |c| {
+        const x_h = try alloc.alloc(f32, c.m * c.hc * c.d);
+        defer alloc.free(x_h);
+        @memset(x_h, 0.25);
+        const g_h = try alloc.alloc(f32, c.hc * c.d);
+        defer alloc.free(g_h);
+        @memset(g_h, 0.1);
+        const a2_h = try alloc.alloc(f32, c.r * 2 * c.d);
+        defer alloc.free(a2_h);
+        @memset(a2_h, 0.05);
+        const b2_h = try alloc.alloc(f32, c.r * c.d);
+        defer alloc.free(b2_h);
+        @memset(b2_h, 0.05);
+        const la_h = try alloc.alloc(f32, c.r * c.d);
+        defer alloc.free(la_h);
+        @memset(la_h, 0.05);
+
+        const x_t = try loopMakeTensor(s, x_h, &.{ @intCast(c.m), @intCast(c.hc), @intCast(c.d) }, c.dt);
+        defer _ = mlx.mlx_array_free(x_t);
+        const g_t = try loopMakeTensor(s, g_h, &.{ @intCast(c.hc), @intCast(c.d) }, .float32);
+        defer _ = mlx.mlx_array_free(g_t);
+        const x2d = try loopMakeTensor(s, x_h[0 .. c.m * c.d], &.{ @intCast(c.m), @intCast(c.d) }, c.dt);
+        defer _ = mlx.mlx_array_free(x2d);
+        const xg_t = try loopMakeTensor(s, x_h, &.{ @intCast(c.hc), @intCast(c.m), @intCast(c.d) }, c.dt);
+        defer _ = mlx.mlx_array_free(xg_t);
+
+        const cd_out = try loop_ops.loopCdHidden(s, x_t, x_t, 0.5, 0xA5A5_5A5A);
+        defer _ = mlx.mlx_array_free(cd_out);
+        try mlx.check(mlx.mlx_array_eval(cd_out));
+
+        const cd_glob = try loop_ops.loopCdHiddenMode(s, x_t, x_t, 0.5, 0xFFFF_FFFF, .global, 1e-6);
+        defer _ = mlx.mlx_array_free(cd_glob);
+        try mlx.check(mlx.mlx_array_eval(cd_glob));
+
+        const w_dtypes: []const core.Dtype = if (c.dt == .float32) &.{.float32} else &.{ .float32, c.dt };
+        for (w_dtypes) |wdt| {
+            const a2_t = try loopMakeTensor(s, a2_h, &.{ @intCast(c.r), @intCast(2 * c.d) }, wdt);
+            defer _ = mlx.mlx_array_free(a2_t);
+            const b2_t = try loopMakeTensor(s, b2_h, &.{ @intCast(c.r), @intCast(c.d) }, wdt);
+            defer _ = mlx.mlx_array_free(b2_t);
+            const la_t = try loopMakeTensor(s, la_h, &.{ @intCast(c.r), @intCast(c.d) }, wdt);
+            defer _ = mlx.mlx_array_free(la_t);
+
+            const e_out = try loop_ops.entryApply(s, x_t, x_t, .{ .gs = g_t, .gm = g_t, .a_t = a2_t, .b = b2_t });
+            defer _ = mlx.mlx_array_free(e_out);
+            try mlx.check(mlx.mlx_array_eval(e_out));
+
+            const cm_out = try loop_ops.crossMix(s, x_t, x_t, .{ .a_t = la_t, .b = b2_t, .one_plus_dk = g_t, .gamma = g_t });
+            defer _ = mlx.mlx_array_free(cm_out);
+            try mlx.check(mlx.mlx_array_eval(cm_out));
+
+            const cm_ip = try loop_ops.crossMixInto(s, cm_out, x_t, .{ .a_t = la_t, .b = b2_t, .one_plus_dk = g_t, .gamma = g_t });
+            defer _ = mlx.mlx_array_free(cm_ip);
+            try mlx.check(mlx.mlx_array_eval(cm_ip));
+
+            const lo_tr = try loop_ops.loraAdd(s, x2d, x2d, .{ .a_t = la_t, .b = b2_t, .scale = 0.5, .round = .trainer });
+            defer _ = mlx.mlx_array_free(lo_tr);
+            try mlx.check(mlx.mlx_array_eval(lo_tr));
+            const lo_su = try loop_ops.loraAddInto(s, lo_tr, x2d, .{ .a_t = la_t, .b = b2_t, .scale = 0.5, .round = .sushi });
+            defer _ = mlx.mlx_array_free(lo_su);
+            try mlx.check(mlx.mlx_array_eval(lo_su));
+
+            // Grouped 3D weights & trainer f32-base -> bf16-out on non-5120 shapes (keeps test fast).
+            if (c.d <= 256) {
+                const a3_h = try alloc.alloc(f32, c.hc * c.r * 2 * c.d);
+                defer alloc.free(a3_h);
+                @memset(a3_h, 0.05);
+                const b3_h = try alloc.alloc(f32, c.hc * c.r * c.d);
+                defer alloc.free(b3_h);
+                @memset(b3_h, 0.05);
+
+                const a3_t = try loopMakeTensor(s, a3_h, &.{ @intCast(c.hc), @intCast(c.r), @intCast(2 * c.d) }, wdt);
+                defer _ = mlx.mlx_array_free(a3_t);
+                const b3_t = try loopMakeTensor(s, b3_h, &.{ @intCast(c.hc), @intCast(c.r), @intCast(c.d) }, wdt);
+                defer _ = mlx.mlx_array_free(b3_t);
+                const la3_t = try loopMakeTensor(s, b3_h, &.{ @intCast(c.hc), @intCast(c.r), @intCast(c.d) }, wdt);
+                defer _ = mlx.mlx_array_free(la3_t);
+
+                const e3_out = try loop_ops.entryApply(s, x_t, x_t, .{ .gs = g_t, .gm = g_t, .a_t = a3_t, .b = b3_t, .s_hat_mode = .mul_ref_rms, .gs_is_tanh = true });
+                defer _ = mlx.mlx_array_free(e3_out);
+                try mlx.check(mlx.mlx_array_eval(e3_out));
+
+                const cm3_out = try loop_ops.crossMix(s, x_t, x_t, .{ .a_t = la3_t, .b = b3_t, .one_plus_dk = g_t, .gamma = g_t });
+                defer _ = mlx.mlx_array_free(cm3_out);
+                try mlx.check(mlx.mlx_array_eval(cm3_out));
+
+                const lo3_out = try loop_ops.loraAdd(s, xg_t, xg_t, .{ .a_t = la3_t, .b = b3_t, .scale = 0.5, .round = .trainer });
+                defer _ = mlx.mlx_array_free(lo3_out);
+                try mlx.check(mlx.mlx_array_eval(lo3_out));
+
+                if (c.dt != .float32) {
+                    const b2_f32 = try loopMakeTensor(s, x_h[0 .. c.m * c.d], &.{ @intCast(c.m), @intCast(c.d) }, .float32);
+                    defer _ = mlx.mlx_array_free(b2_f32);
+                    const lo_f2b = try loop_ops.loraAdd(s, b2_f32, x2d, .{ .a_t = la_t, .b = b2_t, .scale = 0.5, .round = .trainer, .out_dtype = c.dt });
+                    defer _ = mlx.mlx_array_free(lo_f2b);
+                    try mlx.check(mlx.mlx_array_eval(lo_f2b));
+
+                    const bg_f32 = try loopMakeTensor(s, x_h, &.{ @intCast(c.hc), @intCast(c.m), @intCast(c.d) }, .float32);
+                    defer _ = mlx.mlx_array_free(bg_f32);
+                    const lo3_f2b = try loop_ops.loraAdd(s, bg_f32, xg_t, .{ .a_t = la3_t, .b = b3_t, .scale = 0.5, .round = .trainer, .out_dtype = c.dt });
+                    defer _ = mlx.mlx_array_free(lo3_f2b);
+                    try mlx.check(mlx.mlx_array_eval(lo3_f2b));
+                }
+            }
+        }
+    }
+
+    try testing.expectEqual(late_before, core.pipelines_late);
+    try testing.expectEqual(mlx_calls_before, mlx.engine.mlxCalls());
+
+    // Bounds & dtype rejection checks (0 leaked handles), including zero-rank/dim rejection on zero/scale=0 short-circuit.
+    var buf16: [16]f32 = @splat(0.5);
+    const t2x8 = try loopMakeTensor(s, &buf16, &.{ 2, 8 }, .bfloat16);
+    defer _ = mlx.mlx_array_free(t2x8);
+    const t4x4 = try loopMakeTensor(s, &buf16, &.{ 4, 4 }, .bfloat16);
+    defer _ = mlx.mlx_array_free(t4x4);
+    const t2x8_f32 = try loopMakeTensor(s, &buf16, &.{ 2, 8 }, .float32);
+    defer _ = mlx.mlx_array_free(t2x8_f32);
+    try testing.expectError(error.TensorShape, loop_ops.loopCdHidden(s, t2x8, t4x4, 0.5, 0xFFFF_FFFF));
+    try testing.expectError(error.TensorDtype, loop_ops.loopCdHidden(s, t2x8, t2x8_f32, 0.5, 0xFFFF_FFFF));
+    try testing.expectError(error.TensorShape, loop_ops.loraAdd(s, t2x8, t4x4, .{ .a_t = t2x8_f32, .b = t2x8_f32 }));
+
+    var z_rank_a = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&z_rank_a, &[_]c_int{ 0, 8 }, 2, .float32, s));
+    defer _ = mlx.mlx_array_free(z_rank_a);
+    var z_rank_b = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&z_rank_b, &[_]c_int{ 0, 8 }, 2, .float32, s));
+    defer _ = mlx.mlx_array_free(z_rank_b);
+    try testing.expectError(error.TensorShape, loop_ops.loraAdd(s, t2x8, t2x8, .{ .a_t = z_rank_a, .b = z_rank_b, .scale = 0.0, .zero = true }));
+    var z_in = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&z_in, &[_]c_int{ 2, 0 }, 2, .bfloat16, s));
+    defer _ = mlx.mlx_array_free(z_in);
+    var z_a2 = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&z_a2, &[_]c_int{ 4, 0 }, 2, .float32, s));
+    defer _ = mlx.mlx_array_free(z_a2);
+    var z_b2 = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&z_b2, &[_]c_int{ 4, 8 }, 2, .float32, s));
+    defer _ = mlx.mlx_array_free(z_b2);
+    try testing.expectError(error.TensorShape, loop_ops.loraAdd(s, t2x8, z_in, .{ .a_t = z_a2, .b = z_b2, .scale = 0.0, .zero = true }));
+}
