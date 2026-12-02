@@ -204,14 +204,18 @@ Options:
                       if Sushi Cooler misbehaves; report it at
                       https://github.com/beamivalice/sushi/issues/new.
                       Outranks the model's qwen_cooler setting.
-  --loop <dir>        DeepSeek-V4.1 only: run a looped core exported by kforge's
-                      tools/loop_export_sushi.py (loop.json, entry.safetensors,
-                      core/ and coda/ adapters): its layers run --loop-depth
-                      passes. On MLX; route speculation, the expert prefetch
-                      and DSpark verifies follow every pass.
-  --loop-depth <T>    Passes of the --loop core, 1..8 (default: the trained
-                      passes; 1 is the stock model unless the export is a
-                      control run).
+  --loop <dir|off>    DeepSeek-V4.1 only: run a looped core export (loop.json,
+                      entry.safetensors, core/ and coda/ adapters) for
+                      --loop-depth passes, or 'off' to disable auto-loading
+                      a bundled adapter beside the binary. On MLX; route
+                      speculation, expert prefetch and DSpark verifies follow
+                      every pass.
+  --no-loop           DeepSeek-V4.1 only: disable bundled loop adapter
+                      auto-discovery and run the stock model.
+  --loop-depth <T>    Passes of the --loop core, 1..8 (default: 2 for a
+                      bundled adapter, else the export's trained passes; 1
+                      disables auto-load and runs stock unless the export is
+                      a control run).
   --loopcd-omega <w>  With --loop past one pass: LoopCD-Hidden, 0..4 (default
                       0, off). The coda reads the last pass's output pushed w
                       further from the --loopcd-ref pass's, at its own RMS, on

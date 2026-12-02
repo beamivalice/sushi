@@ -2807,7 +2807,7 @@ pub fn closerValueEnd(spans: ValueSpans, text: []const u8, from: usize, at: usiz
             const gt = std.mem.indexOfScalarPos(u8, text, from, '>') orelse break :blk null;
             if (gt >= at) break :blk null;
             const body = std.mem.trimStart(u8, text[gt + 1 .. at], " \t\r\n");
-            if (std.mem.startsWith(u8, body, "{")) break :blk if (jsonBodyStringEnd(text[gt + 1 ..], at - (gt + 1))) |e| gt + 1 + e else null;
+            if (std.mem.startsWith(u8, body, "{")) break :blk if (jsonBodyStringEnd(text[gt + 1 ..], at - (gt + 1))) |e| gt + 1 +| e else null;
             if (std.mem.startsWith(u8, body, "<function=")) break :blk hermesValueEndAt(text, from, at);
             break :blk argValueEndAt(text, from, at);
         },

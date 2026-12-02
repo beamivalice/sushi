@@ -126,8 +126,8 @@ pub const Config = struct {
     /// loaded or not, so a looped decode is the same bytes with and without DSpark (`ringRows`).
     loop_on: bool = false,
     /// Bit l = layer l makes the shared compressed rows / the shared index selection.
-    kv_sources: u64 = 0,
-    index_sources: u64 = 0,
+    kv_sources: u128 = 0,
+    index_sources: u128 = 0,
     index_heads: u32 = 0,
     index_head_dim: u32 = 0,
     index_topk: u32 = 0,
@@ -202,7 +202,7 @@ pub const Config = struct {
     /// the decoder, where the rows they read exist.
     pub fn cedSplit(self: *const Config) ?usize {
         if (self.window == 0 or self.kv_sources == 0) return null;
-        const split: usize = 63 - @clz(self.kv_sources);
+        const split: usize = 127 - @clz(self.kv_sources);
         if (split == 0 or split >= self.layers or !self.isIndexSource(split)) return null;
         for (split..self.layers) |l| if (self.ratios[l] != 1) return null;
         for (self.engram.layers[0..self.engram.n]) |l| if (l >= split) return null;
@@ -470,11 +470,11 @@ fn intList(obj: std.json.ObjectMap, key: []const u8) ![]const std.json.Value {
     return v.array.items;
 }
 
-fn layerMask(obj: std.json.ObjectMap, key: []const u8, layers: u32) !u64 {
-    var mask: u64 = 0;
+fn layerMask(obj: std.json.ObjectMap, key: []const u8, layers: u32) !u128 {
+    var mask: u128 = 0;
     for (try intList(obj, key)) |v| {
         if (v != .integer or v.integer < 0 or v.integer >= layers) return refuse("{s} names a layer outside the {d} backbone layers", .{ key, layers });
-        mask |= @as(u64, 1) << @intCast(v.integer);
+        mask |= @as(u128, 1) << @intCast(v.integer);
     }
     return mask;
 }
@@ -622,8 +622,8 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
         if ((kv or ix) and !compressed) return refuse("layer {d} is a source but has no compression ratio", .{l});
         if (kv and c.ratios[l] > 1 and c.index_head_dim % 32 != 0) return refuse("index_head_dim {d} is not a multiple of 32", .{c.index_head_dim});
         if (!compressed) continue;
-        if (c.kv_sources & ((@as(u64, 2) << @intCast(l)) -% 1) == 0) return refuse("layer {d} compresses with no KV source below it", .{l});
-        if (c.index_sources & ((@as(u64, 2) << @intCast(l)) -% 1) == 0) return refuse("layer {d} compresses with no index source below it", .{l});
+        if (c.kv_sources & ((@as(u128, 2) << @intCast(l)) -% 1) == 0) return refuse("layer {d} compresses with no KV source below it", .{l});
+        if (c.index_sources & ((@as(u128, 2) << @intCast(l)) -% 1) == 0) return refuse("layer {d} compresses with no index source below it", .{l});
         if (ix) {
             var owner = false;
             for (0..l + 1) |j| owner = owner or c.isOwner(j);
@@ -690,6 +690,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
             return refuse("swiglu_limit {d} is not a whole number in 1..128, which STQ experts need", .{c.swiglu_limit});
     }
     if (field(root, "trunk_quant")) |b| c.trunk_dec = try stqDecode(b);
+    @import("dsv41_loop.zig").ensureAutoDiscovered(c.layers);
     c.loop_layers = @intCast(@import("dsv41_loop.zig").extraLayers());
     c.loop_on = @import("dsv41_loop.zig").active();
     if (c.layers + c.loop_layers > max_layers) return refuse("--loop: {d} layers and {d} loop rings exceed {d}", .{ c.layers, c.loop_layers, max_layers });
@@ -947,8 +948,8 @@ test "dsv41 config: the V4.1-Flash release parses to its geometry" {
     try testing.expectEqual(@as(u32, 6), c.top_k);
     try testing.expectEqual(@as(u8, 2), c.ratios[2]);
     try testing.expectEqual(@as(u8, 1), c.ratios[39]);
-    try testing.expectEqual(@as(u64, (1 << 2) | (1 << 8) | (1 << 14) | (1 << 20)), c.kv_sources);
-    try testing.expectEqual(@as(u64, (1 << 2) | (1 << 8) | (1 << 14) | (1 << 20) | (1 << 24) | (1 << 28) | (1 << 32) | (1 << 36)), c.index_sources);
+    try testing.expectEqual(@as(u128, (1 << 2) | (1 << 8) | (1 << 14) | (1 << 20)), c.kv_sources);
+    try testing.expectEqual(@as(u128, (1 << 2) | (1 << 8) | (1 << 14) | (1 << 20) | (1 << 24) | (1 << 28) | (1 << 32) | (1 << 36)), c.index_sources);
     try testing.expect(c.isOwner(20) and !c.isOwner(24) and c.isIndexSource(24));
     try testing.expectEqual(@as(usize, 20), c.latest(25, Config.isOwner));
     try testing.expectEqual(@as(i32, 20), c.cand_source);
@@ -1005,7 +1006,7 @@ test "dsv41 config: the CED decoder starts at the last KV source when every laye
     t.cand_source = 14;
     try testing.expectEqual(@as(?usize, null), t.cedSplit());
     t = c;
-    t.index_sources &= ~@as(u64, 1 << 20);
+    t.index_sources &= ~@as(u128, 1 << 20);
     try testing.expectEqual(@as(?usize, null), t.cedSplit());
     t = c;
     t.window = 0;
@@ -1072,4 +1073,35 @@ test "dsv41 bills: DSpark's stage windows and the backbone's verify slack are bi
     const rings: u64 = 3 * 128 * 512 * 2;
     const slack: u64 = 40 * ring_slack * 512 * 2;
     try testing.expectEqual(c.stateFixedBytes(false) + rings + slack, c.stateFixedBytes(true));
+}
+
+test "dsv41 config: 128-layer bitmasks and loop depth 2..8 never overflow shifts" {
+    const loop = @import("dsv41_loop.zig");
+    const was = .{ loop.meta, loop.depth_flag, loop.auto_loaded, loop.no_loop, loop.explicit_dir };
+    defer {
+        loop.meta = was[0];
+        loop.depth_flag = was[1];
+        loop.auto_loaded = was[2];
+        loop.no_loop = was[3];
+        loop.explicit_dir = was[4];
+    }
+    loop.meta = .{ .core_start = 24, .core_end = 36, .passes = 3, .entry_rank = 128, .dim = 5120, .hc = 4, .lora_scale = 2, .round = .trainer, .control = false, .entry_sha256 = @splat(0), .has_core = true, .has_coda = true };
+    loop.auto_loaded = false;
+    loop.no_loop = false;
+    loop.explicit_dir = true;
+    for (2..loop.max_depth + 1) |t| {
+        loop.depth_flag = @intCast(t);
+        const c = try parseText(release_config);
+        try testing.expectEqual(@as(u16, @intCast((t - 1) * 12)), c.loop_layers);
+        try testing.expect(c.loop_on);
+        try testing.expect(c.layers + c.loop_layers <= max_layers);
+    }
+    // Verify u128 source bitmasks handle layer indices 64..127 without shift overflow.
+    var wide = try parseText(release_config);
+    wide.layers = max_layers;
+    wide.kv_sources |= (@as(u128, 1) << 64) | (@as(u128, 1) << 127);
+    wide.index_sources |= (@as(u128, 1) << 64) | (@as(u128, 1) << 127);
+    try testing.expect(wide.isKvSource(64) and wide.isKvSource(127) and !wide.isKvSource(126));
+    try testing.expect(wide.isIndexSource(64) and wide.isIndexSource(127) and !wide.isIndexSource(126));
+    try testing.expectEqual(@as(usize, 127), wide.latest(127, Config.isKvSource));
 }

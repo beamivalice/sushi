@@ -1488,10 +1488,10 @@ The f16 attention arm's KLD run (the kernel is in, `Model.attn_f16` off); the li
 <a id="loop"></a>
 ## Looped decoder (`--loop`, experimental)
 
-kforge's looped DeepSeek (`exl3_mlx/loop.py`, stem layout) runs a span of the ratio-1 consumer layers (the core,
-`[core_start, core_end)`, 24..31 in the SFT run) T times. `dsv41_loop.zig` reads the export; `dsv41_model.runLayers`
+The looped DeepSeek decoder (stem layout) runs a span of the ratio-1 consumer layers (the core,
+`[core_start, core_end)`, 24..36 in the SFT run) T times. `dsv41_loop.zig` reads the export; `dsv41_model.runLayers`
 drives it in place of the plain layer walk of `extendAhead` and `extendLazy` (`extendState` stops before the core):
-- Pass 0 is the stock core. Pass q >= 1 starts from `entryApply(anchor, s_{q-1}, E[min(q, P-1)])` (kforge
+- Pass 0 is the stock core. Pass q >= 1 starts from `entryApply(anchor, s_{q-1}, E[min(q, P-1)])` (the trainer's
   `entry_apply`, f32 inside, rounded once; zero gates give the anchor itself), the anchor's collapse weights and the
   anchor's index selection (`Shared.topk`, `cand`), and runs the core with the core LoRA on window rings of its own
   (`State.layers[cfg.layers + (q-1) * core_len + j]`, swapped in for the pass). The coda takes its LoRA when T > 1. A
@@ -1501,7 +1501,7 @@ drives it in place of the plain layer walk of `extendAhead` and `extendLazy` (`e
   `-loop<digest>-T<n>`).
 - LoRA sites (`loraFinish`): wq_a and wkv before the q norm, wq_b, each wo_a group, wo_b, the shared expert's w1, w3,
   w2. `lora_round` `trainer` (the loop trainer's default) adds the delta to the projection of the f32 input and rounds
-  once, as kforge's `block.lora_apply`; `sushi` rounds base and delta apart. An adapted site never takes a fused arm
+  once, matching the trainer's `lora_apply`; `sushi` rounds base and delta apart. An adapted site never takes a fused arm
   that has no point for its delta: the stacked normed wq_a/wkv launch, the wo_a/wo_b pair, side-laid and expanding
   launches, the one-token FFN kernels, the shared expert folded into the routed chains and the expand they fold.
 - Off with a loop: Sushi Cooler (`coolerGap`; its kernels are not MLX's bytes) and the layer-major capture (each layer
@@ -1543,15 +1543,14 @@ drives it in place of the plain layer walk of `extendAhead` and `extendLazy` (`e
   `ring_slack` rows either way (`Config.loop_on`). Without a loop a DSpark load's greedy text differs from a `--no-mtp`
   load's on MLX (M1 Ultra, two of two prompts), its rounds still being its own steps' bytes.
 - Proofs (`DSV41_TINY`, CPU stream): the entry op and both roundings of every site at 1, 5 and 40 rows are the
-  trainer's bits (`src/fixtures/dsv41_loop_ref.safetensors`, kforge `tools/loop_v0_dump.py`); an identity export at T
+  trainer's bits (`src/fixtures/dsv41_loop_ref.safetensors`); an identity export at T
   = 2 and 3 is the stock model bit for bit through a CED prefill and decode steps; open gates with every site bound
   give the same rows in one wide prefill as in a prefill followed by a five-row and one-row steps (a shared ring fails
   it by 2.5); a forward builds its layers in visit order at T = 1..3. Host: the visit schedule and the prefetch target
   (a core shorter than the lead reads nothing ahead). `DSV41_STQ_TINY` (GPU): queued chains and the visit-ordered
   prefetch give the waiting schedule's bytes at T = 2 and 3 with every site bound, LoopCD off and on, through rebuilt
   layers and verify rounds.
-- LoopCD-Hidden (`--loopcd-omega w`, `--loopcd-ref first|prev`, inference only; looped-Qwen `_apply_loop_cd`, kforge
-  `loop.loop_cd`): `runLayers` keeps the reference pass's output (pass 0, or pass T-2) for the pass's rows and hands
+- LoopCD-Hidden (`--loopcd-omega w`, `--loopcd-ref first|prev`, inference only): `runLayers` keeps the reference pass's output (pass 0, or pass T-2) for the pass's rows and hands
   the coda `loopCd(m, r)` = `rms_match(m + w (m - r), m)` in f32, rounded once, the RMS per (row, stream) over `dim`;
   the collapse weights stay the last pass's. A forward takes it when its request thinks (`ForwardCtx.thinking`) or
   when no request carries it (`sushi kld`, a warm), never at w 0, so a direct request and w 0 are the plain loop's

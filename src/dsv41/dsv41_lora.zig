@@ -1,4 +1,4 @@
-//! LoRA adapters for deepseek_v41 (`--lora <dir>`): kforge's `exl3-mlx-deepseek-short-text-v1` adapters on the
+//! LoRA adapters for deepseek_v41 (`--lora <dir>`): `exl3-mlx-deepseek-short-text-v1` adapters on the
 //! attention's `wq_a` and `wo_b`, and its `-wide1` adapters on any of the targets of `Target` (every attention
 //! projection, the shared expert, and one A/B per projection shared by all routed experts), applied at runtime beside
 //! the pack's own (untouched) weights.
@@ -817,7 +817,7 @@ test "dsv41 lora: load reads the adapter directory and names a missing file" {
     try testing.expectEqualStrings("adapter.safetensors does not match the adapter_sha256 of adapter_config.json", describe(error.LoraChecksum));
 }
 
-test "dsv41 lora: a real kforge adapter loads at the V4.1-Flash geometry (SUSHI_DSV41_LORA_ADAPTER=<dir>)" {
+test "dsv41 lora: a real exported adapter loads at the V4.1-Flash geometry (SUSHI_DSV41_LORA_ADAPTER=<dir>)" {
     const raw = std.c.getenv("SUSHI_DSV41_LORA_ADAPTER") orelse return error.SkipZigTest;
     const flash: Geometry = .{ .dim = 5120, .q_lora = 1280, .o_in = 8 * 1024, .layers = 40 };
     var ad = try load(testing.allocator, testing.io, std.mem.span(raw), flash);

@@ -14,14 +14,18 @@ const dsv41_loop = @import("dsv41_loop.zig");
 
 pub const help = [_]flags.HelpChunk{
     .{ .before = "  --kv-quant", .text =
-        \\  --loop <dir>        DeepSeek-V4.1 only: run a looped core exported by kforge's
-        \\                      tools/loop_export_sushi.py (loop.json, entry.safetensors,
-        \\                      core/ and coda/ adapters): its layers run --loop-depth
-        \\                      passes. On MLX; route speculation, the expert prefetch
-        \\                      and DSpark verifies follow every pass.
-        \\  --loop-depth <T>    Passes of the --loop core, 1..8 (default: the trained
-        \\                      passes; 1 is the stock model unless the export is a
-        \\                      control run).
+        \\  --loop <dir|off>    DeepSeek-V4.1 only: run a looped core export (loop.json,
+        \\                      entry.safetensors, core/ and coda/ adapters) for
+        \\                      --loop-depth passes, or 'off' to disable auto-loading
+        \\                      a bundled adapter beside the binary. On MLX; route
+        \\                      speculation, expert prefetch and DSpark verifies follow
+        \\                      every pass.
+        \\  --no-loop           DeepSeek-V4.1 only: disable bundled loop adapter
+        \\                      auto-discovery and run the stock model.
+        \\  --loop-depth <T>    Passes of the --loop core, 1..8 (default: 2 for a
+        \\                      bundled adapter, else the export's trained passes; 1
+        \\                      disables auto-load and runs stock unless the export is
+        \\                      a control run).
         \\  --loopcd-omega <w>  With --loop past one pass: LoopCD-Hidden, 0..4 (default
         \\                      0, off). The coda reads the last pass's output pushed w
         \\                      further from the --loopcd-ref pass's, at its own RMS, on
@@ -45,9 +49,10 @@ pub const help = [_]flags.HelpChunk{
     },
 };
 
-/// `--loop <dir>`, `--loop-depth T`, `--loopcd-omega w` and `--loopcd-ref r` (`dsv41_loop`), and `--dspark-join n`.
+/// `--loop <dir|off>`, `--no-loop`, `--loop-depth T`, `--loopcd-omega w` and `--loopcd-ref r` (`dsv41_loop`), and `--dspark-join n`.
 pub const options = [_]flags.Option{
-    .{ .name = "--loop", .takes_value = true, .apply = dsv41_loop.applyDir, .expected = "expected a loop export directory (kforge tools/loop_export_sushi.py); the export was refused", .boot_line = loopLine },
+    .{ .name = "--loop", .takes_value = true, .apply = dsv41_loop.applyDir, .expected = "expected a loop export directory containing loop.json, or 'off'; the export was refused", .boot_line = loopLine },
+    .{ .name = "--no-loop", .takes_value = false, .apply = dsv41_loop.applyNoLoop },
     .{ .name = "--loop-depth", .takes_value = true, .apply = dsv41_loop.applyDepth, .expected = "expected a pass count in 1.." ++ std.fmt.comptimePrint("{d}", .{dsv41_loop.max_depth}) },
     .{ .name = "--loopcd-omega", .takes_value = true, .apply = dsv41_loop.applyCdOmega, .expected = "expected a LoopCD weight in 0.." ++ std.fmt.comptimePrint("{d}", .{dsv41_loop.max_cd_omega}), .boot_line = cdLine },
     .{ .name = "--loopcd-ref", .takes_value = true, .apply = dsv41_loop.applyCdRef, .expected = "expected first or prev" },
@@ -67,23 +72,27 @@ fn applyDsparkJoin(value: []const u8) bool {
 
 var join_line_buf: [192]u8 = undefined;
 
-fn joinLine(_: *const model.ModelConfig, _: flags.LaunchFlagUse) ?[]const u8 {
-    if (!dspark_join_given) return null;
+fn joinLine(config: *const model.ModelConfig, _: flags.LaunchFlagUse) ?[]const u8 {
+    if (config.dsv41 == null or !dspark_join_given) return null;
     const n = @import("dsv41_sched.zig").rows_company_min;
     return std.fmt.bufPrint(&join_line_buf, "[dsv41] --dspark-join {d}: on a load that joins rows, a DSpark request decodes as a plain row while {d} of the model's requests decode", .{ n, n }) catch null;
 }
 
-var loop_line_buf: [256]u8 = undefined;
+var loop_line_buf: [std.fs.max_path_bytes + 128]u8 = undefined;
 
-fn loopLine(_: *const model.ModelConfig, _: flags.LaunchFlagUse) ?[]const u8 {
+fn loopLine(config: *const model.ModelConfig, _: flags.LaunchFlagUse) ?[]const u8 {
+    if (config.dsv41 == null) return null;
     const mt = dsv41_loop.meta orelse return null;
+    if (dsv41_loop.auto_loaded) {
+        return std.fmt.bufPrint(&loop_line_buf, "[dsv41] loop: auto-loaded bundled adapter {s} (depth={d})", .{ dsv41_loop.dir.?, dsv41_loop.depth() }) catch null;
+    }
     return std.fmt.bufPrint(&loop_line_buf, "[dsv41] loop: layers {d}..{d} run {d} pass(es) ({d} trained, LoRA rounding {s}{s})", .{ mt.core_start, mt.core_end - 1, dsv41_loop.depth(), mt.passes, @tagName(mt.round), if (mt.control) ", control export" else "" }) catch null;
 }
 
 var cd_line_buf: [256]u8 = undefined;
 
-fn cdLine(_: *const model.ModelConfig, _: flags.LaunchFlagUse) ?[]const u8 {
-    if (dsv41_loop.cd_omega == 0) return null;
+fn cdLine(config: *const model.ModelConfig, _: flags.LaunchFlagUse) ?[]const u8 {
+    if (config.dsv41 == null or dsv41_loop.cd_omega == 0) return null;
     return std.fmt.bufPrint(&cd_line_buf, "[dsv41] LoopCD-Hidden: w {d} from the {s} pass's output, on a thinking request's rows; a direct request runs the plain loop and neither restores nor stores a prefix-cache state", .{ dsv41_loop.cd_omega, @tagName(dsv41_loop.cd_ref) }) catch null;
 }
 

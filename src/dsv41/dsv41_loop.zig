@@ -1,23 +1,28 @@
-//! The looped decoder's export (`--loop <dir>`, `--loop-depth T`): a span of DeepSeek-V4.1's ratio-1 consumer layers
-//! (the core, `[core_start, core_end)`) runs T times, each pass after the first entered through a gated workspace entry
-//! from the anchor (the stream entering the core) and the previous pass's output, with a core LoRA on passes >= 1 and a
-//! coda LoRA on the layers after the core when T > 1 (kforge's stem layout, `exl3_mlx/loop.py`). T = 1 is the stock
-//! model bit for bit, unless the export is a `control` run, whose two adapters apply at T = 1.
+//! The looped decoder's export (`--loop <dir>`, `--no-loop`, `--loop-depth T`): a span of DeepSeek-V4.1's ratio-1
+//! consumer layers (the core, `[core_start, core_end)`) runs T times, each pass after the first entered through a gated
+//! workspace entry from the anchor (the stream entering the core) and the previous pass's output, with a core LoRA on
+//! passes >= 1 and a coda LoRA on the layers after the core when T > 1 (stem layout). T = 1 is the stock model bit for
+//! bit, unless the export is a `control` run, whose two adapters apply at T = 1.
 //!
-//! The directory is what kforge's `tools/loop_export_sushi.py` writes: `loop.json`, `entry.safetensors` (F32
-//! `entry.p<q>.{gs, gm}` `[hc, dim]`, `.a` `[2 dim, r]`, `.b` `[r, dim]` for q = 1..passes-1) and the adapter dirs `core/`
-//! and `coda/` (`dsv41_lora`). Nothing is trusted that the payload does not prove. MLX-free: the model binds the factors.
+//! The directory holds `loop.json`, `entry.safetensors` (F32 `entry.p<q>.{gs, gm}` `[hc, dim]`, `.a` `[2 dim, r]`,
+//! `.b` `[r, dim]` for q = 1..passes-1) and the adapter dirs `core/` and `coda/` (`dsv41_lora`). Nothing is trusted that
+//! the payload does not prove. MLX-free: the model binds the factors.
 const std = @import("std");
 const lora = @import("dsv41_lora.zig");
 
 pub const format = "sushi-dsv41-loop-v1";
 /// The depths a process can run: every pass past the first holds a window ring per core layer.
 pub const max_depth = 8;
+/// Default pass count when a bundled adapter beside the executable is auto-discovered.
+pub const bundled_default_depth: usize = 2;
+/// Candidate adapter directories beside the executable, searched in order when neither `--loop`, `--no-loop`, nor
+/// `--loop-depth 1` is passed.
+pub const bundled_subdirs = [_][]const u8{ "adapters/r5a-000300", "loop-adapter" };
 const max_json_bytes = 1 << 20;
 const max_entry_bytes = 1 << 30;
 
-/// How a LoRA site rounds: `trainer` = `(base_f32 + scale z)` rounded once to the activation dtype (kforge's
-/// spec LoRALinear, the loop trainer's default); `sushi` = `bf16(base) + bf16(scale z)` (kforge `--lora-round sushi`).
+/// How a LoRA site rounds: `trainer` = `(base_f32 + scale z)` rounded once to the activation dtype (the loop
+/// trainer's default); `sushi` = `bf16(base) + bf16(scale z)`.
 pub const Round = enum { trainer, sushi };
 
 /// What `loop.json` says, checked: read at the flag, so the bills and the state's ring count know the core before the
@@ -41,7 +46,7 @@ pub const Meta = struct {
         return self.core_end - self.core_start;
     }
 
-    /// The entry a pass p >= 1 runs: kforge's `_clamp_slot`, the last trained one past the trained depth.
+    /// The entry a pass p >= 1 runs: clamped to the last trained slot past the trained depth.
     pub fn entryOf(self: Meta, pass: usize) usize {
         return @min(pass, self.passes - 1);
     }
@@ -86,19 +91,31 @@ pub fn prefetchLayer(mt: Meta, depth_t: usize, layers: usize, v: usize, lead: us
     return j;
 }
 
-/// The launch's loop, as the flags set it (inference thread reads it at load).
+/// The launch's loop, as the flags or bundled auto-discovery set it (inference thread reads it at load).
 pub var dir: ?[]const u8 = null;
 pub var meta: ?Meta = null;
-/// `--loop-depth`: 0 = not given (the export's trained passes).
+/// `--loop-depth`: 0 = not given (the bundled default of 2 when auto-loaded, else the export's trained passes).
 pub var depth_flag: u8 = 0;
+/// Whether `--loop <dir>` was explicitly given on the command line.
+pub var explicit_dir: bool = false;
+/// Whether `--no-loop` or `--loop off` disabled looping and bundled auto-discovery.
+pub var no_loop: bool = false;
+/// Whether `dir`/`meta` came from bundled adapter auto-discovery beside the executable.
+pub var auto_loaded: bool = false;
+var auto_probed = std.atomic.Value(bool).init(false);
+var auto_mu: std.c.pthread_mutex_t = .{};
+var auto_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
 /// Why `--loop` was refused, for the flag's error line.
 pub var refused: []const u8 = "";
 
-/// The depth this process runs: `--loop-depth`, else the trained passes (1 for a control export); 1 without a loop.
+/// The depth this process runs: `--loop-depth`, else 1 for a control export, 2 for a bundled auto-loaded adapter,
+/// else the trained passes; 1 without a loop.
 pub fn depth() usize {
     const mt = meta orelse return 1;
     if (depth_flag != 0) return depth_flag;
-    return if (mt.control) 1 else mt.passes;
+    if (mt.control) return 1;
+    if (auto_loaded) return @min(bundled_default_depth, mt.passes);
+    return mt.passes;
 }
 
 /// Whether the forward runs anything but the stock layers: a pass past the first, or a control export's adapters.
@@ -113,11 +130,15 @@ pub fn extraLayers() usize {
     return (depth() - 1) * mt.coreLen();
 }
 
-/// `--loop <dir>`: reads and checks `loop.json` now, so a bad export stops the launch before anything loads.
+/// `--loop <dir|off>`: reads and checks `loop.json` now, so a bad export stops the launch before anything loads.
+/// Passing `off` disables looping and bundled auto-discovery.
 pub fn applyDir(value: []const u8) bool {
+    if (std.mem.eql(u8, value, "off")) return applyNoLoop(value);
     const io = std.Io.Threaded.global_single_threaded.io();
     const gpa = std.heap.page_allocator;
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, std.fs.path.join(gpa, &.{ value, "loop.json" }) catch return false, gpa, .limited(max_json_bytes)) catch {
+    const json_path = std.fs.path.join(gpa, &.{ value, "loop.json" }) catch return false;
+    defer gpa.free(json_path);
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, json_path, gpa, .limited(max_json_bytes)) catch {
         refused = "no readable loop.json in the directory";
         return false;
     };
@@ -127,7 +148,55 @@ pub fn applyDir(value: []const u8) bool {
         return false;
     };
     dir = value;
+    explicit_dir = true;
+    no_loop = false;
+    auto_loaded = false;
     return true;
+}
+
+/// `--no-loop`: disables looping and bundled adapter auto-discovery.
+pub fn applyNoLoop(_: []const u8) bool {
+    no_loop = true;
+    explicit_dir = false;
+    auto_loaded = false;
+    dir = null;
+    meta = null;
+    return true;
+}
+
+/// Probes `exe_dir` for a bundled adapter (`adapters/r5a-000300`, fallback `loop-adapter`) when neither `--loop`,
+/// `--no-loop`, nor `--loop-depth 1` was given. Returns true when a valid bundled export is auto-loaded.
+pub fn tryAutoDiscoverIn(io: std.Io, gpa: std.mem.Allocator, exe_dir: []const u8, layers: usize) bool {
+    if (explicit_dir or no_loop or depth_flag == 1 or meta != null) return false;
+    for (bundled_subdirs) |sub| {
+        const cand_dir = std.fmt.bufPrint(&auto_dir_buf, "{s}/{s}", .{ exe_dir, sub }) catch continue;
+        const json_path = std.fs.path.join(gpa, &.{ cand_dir, "loop.json" }) catch continue;
+        defer gpa.free(json_path);
+        const raw = std.Io.Dir.cwd().readFileAlloc(io, json_path, gpa, .limited(max_json_bytes)) catch continue;
+        defer gpa.free(raw);
+        const parsed = parseMeta(gpa, raw) catch continue;
+        if (layers > 0 and parsed.core_end > layers) continue;
+        dir = cand_dir;
+        meta = parsed;
+        auto_loaded = true;
+        return true;
+    }
+    return false;
+}
+
+/// Lazily probes the running executable's directory for a bundled loop adapter on first DeepSeek-V4.1 config parse.
+pub fn ensureAutoDiscovered(layers: usize) void {
+    if (comptime @import("builtin").is_test) return;
+    if (explicit_dir or no_loop or depth_flag == 1 or meta != null or auto_probed.load(.acquire)) return;
+    _ = std.c.pthread_mutex_lock(&auto_mu);
+    defer _ = std.c.pthread_mutex_unlock(&auto_mu);
+    if (explicit_dir or no_loop or depth_flag == 1 or meta != null or auto_probed.load(.acquire)) return;
+    defer auto_probed.store(true, .release);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var ebuf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.process.executablePath(io, &ebuf) catch return;
+    const exe_dir = std.fs.path.dirname(ebuf[0..n]) orelse return;
+    _ = tryAutoDiscoverIn(io, std.heap.page_allocator, exe_dir, layers);
 }
 
 /// `--loop-depth T`: 1..max_depth.
@@ -140,7 +209,7 @@ pub fn applyDepth(value: []const u8) bool {
 
 /// A loop flag that cannot run on a model of `layers` backbone layers, worded for the launch; null when it can.
 pub fn refusal(layers: usize) ?[]const u8 {
-    const mt = meta orelse return if (depth_flag != 0)
+    const mt = meta orelse return if (depth_flag > 1)
         "--loop-depth needs --loop <dir>"
     else if (cd_omega != 0 or cd_ref_given)
         "--loopcd-omega and --loopcd-ref need --loop <dir>"
@@ -154,7 +223,7 @@ pub fn refusal(layers: usize) ?[]const u8 {
 
 /// LoopCD-Hidden (`--loopcd-omega w`, `--loopcd-ref first|prev`), inference only: the coda reads
 /// `rms_match(m + w (m - r), m)` in place of the last pass's output `m`, with `r` the first pass's output or the one
-/// before the last, the RMS matched per (row, stream) over `dim` (looped-Qwen `_apply_loop_cd`, kforge `loop.loop_cd`).
+/// before the last, the RMS matched per (row, stream) over `dim`.
 pub const CdRef = enum { first, prev };
 pub const max_cd_omega = 4;
 pub var cd_omega: f32 = 0;
@@ -590,15 +659,21 @@ test "dsv41 loop: every mismatch between loop.json and entry.safetensors is refu
 }
 
 test "dsv41 loop: the flags set the depth, a control export runs at T = 1 only, and the rings follow the depth" {
-    const was = .{ dir, meta, depth_flag };
+    const was = .{ dir, meta, depth_flag, explicit_dir, no_loop, auto_loaded };
     defer {
         dir = was[0];
         meta = was[1];
         depth_flag = was[2];
+        explicit_dir = was[3];
+        no_loop = was[4];
+        auto_loaded = was[5];
     }
     dir = null;
     meta = null;
     depth_flag = 0;
+    explicit_dir = false;
+    no_loop = false;
+    auto_loaded = false;
     try testing.expect(!active() and depth() == 1 and extraLayers() == 0 and refusal(40) == null);
     try testing.expect(applyDepth("3") and !applyDepth("0") and !applyDepth("9") and !applyDepth("x"));
     try testing.expectEqualStrings("--loop-depth needs --loop <dir>", refusal(40).?);
@@ -808,4 +883,90 @@ test "dsv41 loop: the LoopCD reference extrapolates past the last pass and keeps
     // Along h = final + w (final - ref): every element's ratio to h is the one scale.
     const k = o[0] / (fv[0] + 0.25 * (fv[0] - rv[0]));
     for (o, fv, rv) |a, b, c| try testing.expectApproxEqRel(k * (b + 0.25 * (b - c)), a, 1e-4);
+}
+
+test "dsv41 loop: bundled adapter auto-discovery finds adapters/r5a-000300 or loop-adapter at depth 2, and --no-loop / --loop off / --loop-depth 1 / explicit --loop override it" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const was = .{ dir, meta, depth_flag, explicit_dir, no_loop, auto_loaded };
+    defer {
+        dir = was[0];
+        meta = was[1];
+        depth_flag = was[2];
+        explicit_dir = was[3];
+        no_loop = was[4];
+        auto_loaded = was[5];
+    }
+    const reset = struct {
+        fn run() void {
+            dir = null;
+            meta = null;
+            depth_flag = 0;
+            explicit_dir = false;
+            no_loop = false;
+            auto_loaded = false;
+        }
+    }.run;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const f = try fakeLoop(a, .{ 24, 36 }, 3, 4, 5120, 128, 0.5, "");
+    defer f.deinit(a);
+
+    // No bundled dir: nothing auto-loaded.
+    reset();
+    try testing.expect(!tryAutoDiscoverIn(io, a, root, 40));
+    try testing.expect(meta == null and !auto_loaded and !active());
+
+    // Fallback `<exe-dir>/loop-adapter` works when `adapters/r5a-000300` is absent.
+    try tmp.dir.createDirPath(io, "loop-adapter");
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop-adapter/loop.json", .data = f.json });
+    reset();
+    try testing.expect(tryAutoDiscoverIn(io, a, root, 40));
+    try testing.expect(auto_loaded and active() and depth() == 2 and extraLayers() == 12);
+    try testing.expect(std.mem.endsWith(u8, dir.?, "/loop-adapter"));
+
+    // Primary `<exe-dir>/adapters/r5a-000300` takes precedence over fallback `loop-adapter`.
+    try tmp.dir.createDirPath(io, "adapters/r5a-000300");
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapters/r5a-000300/loop.json", .data = f.json });
+    reset();
+    try testing.expect(tryAutoDiscoverIn(io, a, root, 40));
+    try testing.expect(auto_loaded and active() and depth() == 2 and extraLayers() == 12);
+    try testing.expect(std.mem.endsWith(u8, dir.?, "/adapters/r5a-000300"));
+
+    // `--loop-depth 3` overrides the bundled default of 2 when auto-discovered.
+    reset();
+    try testing.expect(applyDepth("3"));
+    try testing.expect(tryAutoDiscoverIn(io, a, root, 40));
+    try testing.expect(auto_loaded and depth() == 3 and extraLayers() == 24);
+
+    // `--no-loop` suppresses auto-discovery.
+    reset();
+    try testing.expect(applyNoLoop(""));
+    try testing.expect(!tryAutoDiscoverIn(io, a, root, 40));
+    try testing.expect(meta == null and !active() and refusal(40) == null);
+
+    // `--loop off` suppresses auto-discovery.
+    reset();
+    try testing.expect(applyDir("off"));
+    try testing.expect(!tryAutoDiscoverIn(io, a, root, 40));
+    try testing.expect(meta == null and !active() and refusal(40) == null);
+
+    // `--loop-depth 1` suppresses auto-discovery and is not refused.
+    reset();
+    try testing.expect(applyDepth("1"));
+    try testing.expect(!tryAutoDiscoverIn(io, a, root, 40));
+    try testing.expect(meta == null and !active() and refusal(40) == null);
+
+    // Explicit `--loop <dir>` overrides bundled auto-discovery and uses trained passes (3).
+    try tmp.dir.createDirPath(io, "custom-loop");
+    try tmp.dir.writeFile(io, .{ .sub_path = "custom-loop/loop.json", .data = f.json });
+    const custom_dir = try std.fs.path.join(a, &.{ root, "custom-loop" });
+    defer a.free(custom_dir);
+    reset();
+    try testing.expect(applyDir(custom_dir));
+    try testing.expect(!tryAutoDiscoverIn(io, a, root, 40));
+    try testing.expect(!auto_loaded and explicit_dir and depth() == 3 and std.mem.eql(u8, dir.?, custom_dir));
 }

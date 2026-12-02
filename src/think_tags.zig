@@ -458,7 +458,8 @@ pub const ContentStream = struct {
     /// The tokens still queued behind a thought that opened: the thought holds them, and how many they are.
     pub fn takeWaiting(self: *ContentStream) Waiting {
         const rest: Waiting = .{ .bytes = self.queue.items[self.head..], .tokens = self.queued.items.len - self.head_token };
-        self.queue.clearRetainingCapacity();
+        // Shrink length without overwriting retained bytes with `undefined` so `rest.bytes` stays readable until the next arrive().
+        self.queue.items.len = 0;
         self.queued.clearRetainingCapacity();
         self.head = 0;
         self.head_token = 0;

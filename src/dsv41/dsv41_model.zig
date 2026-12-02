@@ -333,7 +333,7 @@ fn sharedLora(ly: *const Layer) bool {
 }
 
 /// `base` (the projection of `x`; f32 for a `trainer` pair) plus the pair's delta `scale * ((f32(x) @ A) @ B)`, as
-/// kforge's `block.lora_apply` rounds it: `trainer` once, `(base + delta)` to x's dtype; `sushi` the base and the delta
+/// the trainer's `lora_apply` rounds it: `trainer` once, `(base + delta)` to x's dtype; `sushi` the base and the delta
 /// each to x's dtype, then added.
 pub fn loraFinish(sc: *Scope, x: A, base: A, p: LoraPair) !A {
     const dt = mlx.mlx_array_dtype(x);
@@ -4862,7 +4862,7 @@ fn settleInto(m: *const Model, un: *?Unresolved, x: *A) !bool {
 
 // ── the looped decoder (`--loop`, `dsv41_loop.zig`) ─────────────────────
 
-/// One pass's workspace entry, f32 as kforge trained it; `zero`: both gates are exactly zero (the entry is the anchor).
+/// One pass's workspace entry, f32 as trained; `zero`: both gates are exactly zero (the entry is the anchor).
 pub const EntryW = struct { gs: A, gm: A, a: A, b: A, zero: bool };
 
 /// A loaded loop: the core `[core_start, core_end)` runs `depth` passes; `entries[q - 1]` enters pass q (clamped to the
@@ -4894,7 +4894,7 @@ pub const Loop = struct {
     }
 };
 
-/// LoopCD-Hidden over the streams `[L, hc, dim]` (kforge `loop.loop_cd`, op for op): f32 inside, rounded once to
+/// LoopCD-Hidden over the streams `[L, hc, dim]`, op for op: f32 inside, rounded once to
 /// `final`'s dtype. `h = final + omega (final - ref)`, its RMS over dim matched per (row, stream) to `final`'s. On an
 /// exact forward (`perRow`) each row runs alone, so a DSpark verify row is its one-row step's bytes.
 pub fn loopCd(sc: *Scope, final: A, ref: A, omega: f32) !A {
@@ -4913,7 +4913,7 @@ fn loopCdRows(sc: *Scope, final: A, ref: A, omega: f32) !A {
     return sc.astype(matched, mlx.mlx_array_dtype(final));
 }
 
-/// kforge `loop.entry_apply` over the streams `[L, hc, dim]`, op for op: f32 inside, rounded once to the anchor's dtype.
+/// Workspace entry over the streams `[L, hc, dim]`, op for op: f32 inside, rounded once to the anchor's dtype.
 /// `x = a + tanh(gs) (rms_match(norm s, a) - a) + gm (concat[norm s, norm a] @ A @ B)`. On an exact forward
 /// (`perRow`) each row runs alone, so a verify row enters as its one-row step does.
 pub fn entryApply(sc: *Scope, anchor: A, s: A, e: EntryW) !A {
@@ -4936,7 +4936,7 @@ fn entryRows(sc: *Scope, anchor: A, s: A, e: EntryW) !A {
     return sc.astype(try sc.add(mixed, try sc.mul(e.gm, delta)), mlx.mlx_array_dtype(anchor));
 }
 
-/// kforge `loop._rms`: `sqrt(mean(x * x) + 1e-6)` over the last axis, kept.
+/// Per-stream RMS: `sqrt(mean(x * x) + 1e-6)` over the last axis, kept.
 fn entryRms(sc: *Scope, x: A) !A {
     return sc.op1(mlx.mlx_sqrt, try sc.add(try sc.mean(try sc.mul(x, x), -1, true), try sc.f(1e-6)));
 }
@@ -5081,9 +5081,9 @@ fn swapRings(m: *const Model, st: *State, lp: *const Loop, q: usize) void {
     for (0..n) |j| std.mem.swap(LState, &st.layers[loop_mod.passRing(lp.meta, m.cfg.layers, 0, j)], &st.layers[loop_mod.passRing(lp.meta, m.cfg.layers, q, j)]);
 }
 
-/// Layers `[from, to)` of the pass. With a loop: the prelude, the core `depth` times (kforge `LoopModel._forward_rows`:
-/// pass q >= 1 starts from `entry(anchor, s_{q-1})` with the anchor's collapse weights and selection, on its own rings,
-/// with the core adapter), then the coda (with its adapter when depth > 1). A pass may not start inside the core.
+/// Layers `[from, to)` of the pass. With a loop: the prelude, the core `depth` times (pass q >= 1 starts from
+/// `entry(anchor, s_{q-1})` with the anchor's collapse weights and selection, on its own rings, with the core adapter),
+/// then the coda (with its adapter when depth > 1). A pass may not start inside the core.
 pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     const lp = m.loop orelse {
         for (from..to) |li| try passLayer(m, p, li);
@@ -9216,8 +9216,8 @@ test "dsv41 rows: on an exact forward the op chain's hyper-connection mixes give
 
 // ── tests: the looped decoder (`--loop`) ──
 
-/// The safetensors `src/fixtures/dsv41_loop_ref.safetensors` (kforge `tools/loop_v0_dump.py`: the trainer's own
-/// `loop.entry_apply` and `block.lora_apply` under both roundings, on the CPU) as a fixture weights map.
+/// The safetensors `src/fixtures/dsv41_loop_ref.safetensors` (the trainer's own
+/// `entry_apply` and `lora_apply` under both roundings, on the CPU) as a fixture weights map.
 fn loopRef(tmp: *std.testing.TmpDir) !model_mod.Weights {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "ref.safetensors", .data = @embedFile("../fixtures/dsv41_loop_ref.safetensors") });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -9238,7 +9238,7 @@ fn expectSameBits(label: []const u8, got: A, want: A) !void {
     };
 }
 
-test "dsv41 loop: the entry op and every LoRA site rounding are the trainer's bit for bit at 1, 5 and 40 rows (kforge tools/loop_v0_dump.py)" {
+test "dsv41 loop: the entry op and every LoRA site rounding are the trainer's bit for bit at 1, 5 and 40 rows" {
     try mlx.requireGpu();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

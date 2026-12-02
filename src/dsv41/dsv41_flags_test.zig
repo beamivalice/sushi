@@ -89,3 +89,50 @@ test "dsv41 flags: --dspark-join takes a request count in 2..16 as an arch optio
     try std.testing.expectEqual(flags.Parsed.applied, flags.parseOption(&.{ "--dspark-join", "2" }, &i).?);
     try std.testing.expect(i == 1 and sched.rows_company_min == 2 and dsv41_flags.dspark_join_given);
 }
+
+test "dsv41 flags: --no-loop and --loop off parse cleanly, bundled auto-load logs clearly, and non-DeepSeek models stay silent" {
+    const loop = @import("dsv41_loop.zig");
+    const dsv41_flags = @import("dsv41_flags.zig");
+    const was = .{ loop.dir, loop.meta, loop.depth_flag, loop.explicit_dir, loop.no_loop, loop.auto_loaded, loop.cd_omega, dsv41_flags.dspark_join_given };
+    defer {
+        loop.dir = was[0];
+        loop.meta = was[1];
+        loop.depth_flag = was[2];
+        loop.explicit_dir = was[3];
+        loop.no_loop = was[4];
+        loop.auto_loaded = was[5];
+        loop.cd_omega = was[6];
+        dsv41_flags.dspark_join_given = was[7];
+    }
+    var i: usize = 0;
+    try std.testing.expectEqual(flags.Parsed.applied, flags.parseOption(&.{ "--no-loop", "--next" }, &i).?);
+    try std.testing.expectEqual(@as(usize, 0), i);
+    try std.testing.expect(loop.no_loop and loop.meta == null);
+
+    i = 0;
+    try std.testing.expectEqual(flags.Parsed.applied, flags.parseOption(&.{ "--loop", "off" }, &i).?);
+    try std.testing.expectEqual(@as(usize, 1), i);
+    try std.testing.expect(loop.no_loop and loop.meta == null);
+
+    loop.dir = "/tmp/bundle/adapters/r5a-000300";
+    loop.meta = .{ .core_start = 24, .core_end = 36, .passes = 3, .entry_rank = 128, .dim = 5120, .hc = 4, .lora_scale = 2, .round = .trainer, .control = false, .entry_sha256 = @splat(0), .has_core = true, .has_coda = true };
+    loop.depth_flag = 0;
+    loop.explicit_dir = false;
+    loop.no_loop = false;
+    loop.auto_loaded = true;
+    loop.cd_omega = 0.25;
+    dsv41_flags.dspark_join_given = true;
+
+    var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41" };
+    dsv41.dsv41 = .{ .layers = 40 };
+    try std.testing.expectEqualStrings("[dsv41] loop: auto-loaded bundled adapter /tmp/bundle/adapters/r5a-000300 (depth=2)", flags.bootLineFor("--loop", &dsv41, .{}).?);
+    try std.testing.expect(flags.bootLineFor("--loopcd-omega", &dsv41, .{}) != null);
+    try std.testing.expect(flags.bootLineFor("--dspark-join", &dsv41, .{}) != null);
+
+    // Non-DeepSeek models must never print [dsv41] boot lines or fail flag refusal for loop flags.
+    const other = model.ModelConfig{ .model_type = "qwen4_exp" };
+    try std.testing.expect(flags.bootLineFor("--loop", &other, .{}) == null);
+    try std.testing.expect(flags.bootLineFor("--loopcd-omega", &other, .{}) == null);
+    try std.testing.expect(flags.bootLineFor("--dspark-join", &other, .{}) == null);
+    try std.testing.expect(flags.archFlagRefusal(&other, .{}) == null);
+}

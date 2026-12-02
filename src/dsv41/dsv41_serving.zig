@@ -52,6 +52,9 @@ fn attachLoop(allocator: std.mem.Allocator, mdl: *dsv41_model.Model) !void {
     const lp = mdl.loop.?;
     lp.cd_omega = dsv41_loop.cd_omega;
     lp.cd_ref = dsv41_loop.cd_ref;
+    if (dsv41_loop.auto_loaded) {
+        log.info("[dsv41] loop: auto-loaded bundled adapter {s} (depth={d})\n", .{ dsv41_loop.dir.?, lp.depth });
+    }
     log.info("[dsv41] loop: layers {d}..{d} x {d} passes, {d} entries, LoRA rounding {s}{s}\n", .{ lp.meta.core_start, lp.meta.core_end - 1, lp.depth, lp.entries.len, @tagName(lp.meta.round), if (lp.meta.control) " (control)" else "" });
 }
 

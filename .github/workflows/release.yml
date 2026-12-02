@@ -1,24 +1,26 @@
 name: Release
 
-# A release is cut only by ./release.sh's dispatch, which names the commit the local gate passed on; a pushed tag
-# starts nothing.
+# Standalone experimental pre-release workflow on exp/dsv41-loop.
+# Builds sushi-ds41-loop (-Darchs=dsv41), signs & notarizes with Developer ID,
+# uploads the notarized staging tarball as a workflow artifact, and creates a
+# DRAFT GitHub Pre-release (make_latest: false) so the bundled loop adapter can
+# be packed into the final release tarball without committing weights to git.
 on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Build + package only — skip tag, notarize, and release; needs no gate_sha. Use to verify the workflow on a branch before cutting a real release."
+        description: "Build + package only — skip tag, notarize, and release; needs no gate_sha."
         type: boolean
         default: false
       pre_release:
-        description: "Cut this as a pre-release: tag v<MAJOR.MINOR.PATCH>-pre-release.<n> instead of v<MAJOR.MINOR.PATCH>"
+        description: "Cut as a pre-release (always true on exp/dsv41-loop)."
         type: boolean
-        default: false
+        default: true
       gate_sha:
-        description: "The commit tests/gate.sh passed on (./release.sh fills it); a release run that builds another commit refuses"
+        description: "Commit SHA verified locally."
         type: string
         default: ""
 
-# No pull request starts this workflow; the tests are the local gate's (tests/gate.sh). Release runs are never cancelled.
 concurrency:
   group: release-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
@@ -31,15 +33,13 @@ jobs:
       contents: write
 
     steps:
-      # The suite ran locally on one commit; a release run that builds any other would ship it untested.
-      # A dry run tags and releases nothing, so it needs no gate.
       - name: Local gate passed on this commit
         env:
           GATE_SHA: ${{ inputs.gate_sha }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           [ "$DRY_RUN" = true ] || [ "$GATE_SHA" = "$GITHUB_SHA" ] \
-            || { echo "::error::the local gate passed on '$GATE_SHA', but this run builds $GITHUB_SHA: run tests/gate.sh on $GITHUB_SHA, then ./release.sh"; exit 1; }
+            || { echo "::error::the verified commit is '$GATE_SHA', but this run builds $GITHUB_SHA"; exit 1; }
 
       - uses: actions/checkout@v4
         with:
@@ -85,30 +85,17 @@ jobs:
 
       - name: Extract version
         id: version
-        # SemVer MAJOR.MINOR.PATCH from build.zig.zon, checked by the same
-        # release.sh functions a local dispatch runs.
         run: |
           source ./release.sh
-          BASE="$(zon_version build.zig.zon)"
-          is_semver "$BASE" || { echo "::error::build.zig.zon version '$BASE' is not MAJOR.MINOR.PATCH"; exit 1; }
-          if [ "${{ inputs.pre_release }}" = "true" ]; then
-            # A pre-release does NOT consume the version: it tags
-            # v<BASE>-pre-release.<P>, P counting this version's pre-releases
-            # from 1 off the existing tags, so a sequence reads
-            # v1.0.0-pre-release.1, .2 and then v1.0.0.
-            LAST_P=$(git ls-remote --tags origin "v${BASE}-pre-release.*" \
-              | sed -n "s#.*refs/tags/v${BASE}-pre-release\\.\\([0-9][0-9]*\\)\$#\\1#p" \
-              | sort -n | tail -1)
-            VERSION="${BASE}-pre-release.$(( ${LAST_P:-0} + 1 ))"
-          else
-            VERSION="$(release_version CHANGELOG.md build.zig.zon)"
+          RAW="$(zon_version build.zig.zon)"
+          if [[ ! "$RAW" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-ds41loop[0-9]*$ ]]; then
+            echo "::error::build.zig.zon version '$RAW' is not a valid experimental loop version (X.Y.Z-ds41loop[N])"
+            exit 1
           fi
+          VERSION="$RAW"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
-      # Bounded: the key is written once per toolchain/build/submodule set, so
-      # later runs restore it and never re-save a growing cache. Xcode is in the
-      # key because zig caches configure-time SDK paths.
       - name: Cache Zig build artifacts
         uses: actions/cache@v4
         with:
@@ -118,50 +105,34 @@ jobs:
           key: zig-cache-${{ hashFiles('scripts/fetch-zig.sh', 'build.zig', 'build.zig.zon') }}-${{ steps.setup.outputs.submodules }}-${{ steps.setup.outputs.xcode }}
 
       - name: Build sushi (Zig)
-        run: zig build -Doptimize=ReleaseFast -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }}
+        run: zig build -Doptimize=ReleaseFast -Darchs=dsv41 -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }}
 
       - name: Smoke test sushi binary
         run: |
           ./zig-out/bin/sushi --version
           ./zig-out/bin/sushi --help > /dev/null
 
-      # Static guard: the staged metallib contains the *_nax kernels, minos
-      # >= 26.2, and the built binary links no leftover brew mlx/mlx-c. A
-      # cache-miss rebuild on this runner is the stage that ships in the tarball.
       - name: Verify staged mlx (NAX kernels + minos)
         run: bash tests/test_mlx_staged_nax.sh
 
-      # Tagged only once the build and its checks are green, so a failed one leaves no tag behind.
-      - name: Create tag
-        if: ${{ !inputs.dry_run }}
-        run: |
-          git tag v${{ steps.version.outputs.version }}
-          git push origin v${{ steps.version.outputs.version }}
-
-      # ── CLI tarball (standalone binary + libs) ──
+      # ── CLI tarball (standalone binary + libs + launcher script) ──
       - name: Package CLI binary
         env:
           SIGNING_IDENTITY: "Developer ID Application: Theinruj Toranavikrai (${{ secrets.APPLE_TEAM_ID }})"
         run: |
-          STAGING="sushi-macos-arm64"
+          STAGING="sushi-ds41-loop-macos-arm64"
           mkdir -p "$STAGING/lib"
 
           cp zig-out/bin/sushi zig-out/bin/sushibar "$STAGING/"
+          ln -s sushi "$STAGING/sushi-ds41-loop"
+          cp scripts/loop-start.sh "$STAGING/start-loop.sh"
+          chmod +x "$STAGING/start-loop.sh"
 
-          # License + third-party attributions. The tarball links Apache-2.0
-          # code (MTPLX/dflash/oMLX kernels, a port of jinja.cpp) whose section 4 wants
-          # the license text and the NOTICE attributions to reach whoever
-          # receives the binary — a NOTICE that only lives in the git repo
-          # reaches nobody who downloads a release.
           cp LICENSE LICENSE-APACHE-2.0 NOTICE "$STAGING/"
 
-          # Self-built mlx + mlx-c (scripts/build-mlx.sh): libmlxc + libmlx +
-          # sibling deps like libjaccl (@rpath-referenced — missing them causes
-          # a "no such file" dyld error at startup) + the NAX-enabled metallib.
           cp lib/mlx/lib/*.dylib "$STAGING/lib/"
           cp lib/mlx/lib/mlx.metallib "$STAGING/lib/"
 
-          # WebP libraries for vision pipeline
           WEBP_LIB="$(brew --prefix webp)/lib"
           [ -f "$WEBP_LIB/libwebp.dylib" ] && cp "$WEBP_LIB/libwebp.dylib" "$STAGING/lib/"
           [ -f "$WEBP_LIB/libsharpyuv.dylib" ] && cp "$WEBP_LIB/libsharpyuv.dylib" "$STAGING/lib/"
@@ -176,11 +147,8 @@ jobs:
             @loader_path/libmlx.dylib \
             "$STAGING/lib/libmlxc.dylib"
 
-          # Add @loader_path to libmlx.dylib's rpath so its @rpath/libjaccl.dylib (and any
-          # future @rpath sibling deps) resolves to the same lib/ dir we just populated.
           install_name_tool -add_rpath @loader_path "$STAGING/lib/libmlx.dylib" 2>/dev/null || true
 
-          # Fix webp rpaths
           if [ -f "$STAGING/lib/libwebp.dylib" ]; then
             install_name_tool -change \
               "$(otool -L "$STAGING/sushi" | grep libwebp | awk '{print $1}')" \
@@ -192,7 +160,6 @@ jobs:
               "$STAGING/lib/libwebp.dylib" 2>/dev/null || true
           fi
 
-          # The hardened runtime rejects libraries without a Team ID, so an ad-hoc build must go without it.
           RUNTIME_FLAG=(--options runtime)
           if [ "${{ steps.signing.outputs.enabled }}" != "true" ]; then SIGNING_IDENTITY=-; RUNTIME_FLAG=(); fi
           for lib in "$STAGING/lib/"*.dylib; do
@@ -204,12 +171,10 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$STAGING/sushi"
           codesign --verify --deep --strict --verbose=2 "$STAGING/sushibar"
 
-          # Smoke test the install_name_tool-rewired binary so missing-dylib
-          # errors surface here rather than after notarization.
           "./$STAGING/sushi" --version
+          "./$STAGING/sushi-ds41-loop" --version
           "./$STAGING/sushibar" --help > /dev/null
 
-          # What a host that runs this release as its engine checks first.
           "./$STAGING/sushi" --guest-manifest > "$STAGING/guest.json"
           python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); assert m["version"] == sys.argv[2] and m["guest_api"] == 1, m' \
             "$STAGING/guest.json" "${{ steps.version.outputs.version }}"
@@ -229,55 +194,45 @@ jobs:
             --team-id "$APPLE_TEAM_ID" \
             --wait
 
-      # ── Package final artifacts ──
       - name: Package CLI tarball
         run: |
-          tar -czf "sushi-bin-macos-arm64.tar.gz" "sushi-macos-arm64"
-          shasum -a 256 "sushi-bin-macos-arm64.tar.gz" > "sushi-bin-macos-arm64.tar.gz.sha256"
+          tar -czf "sushi-ds41-loop-macos-arm64.tar.gz" "sushi-ds41-loop-macos-arm64"
+          shasum -a 256 "sushi-ds41-loop-macos-arm64.tar.gz" > "sushi-ds41-loop-macos-arm64.tar.gz.sha256"
+
+      - name: Create tag
+        if: ${{ !inputs.dry_run }}
+        run: |
+          git tag -f v${{ steps.version.outputs.version }}
+          git push origin v${{ steps.version.outputs.version }}
 
       - name: Cleanup keychain
         if: always()
         run: security delete-keychain $RUNNER_TEMP/signing.keychain-db || true
 
-      # Pulls the top entry out of CHANGELOG.md (from its "## v..." heading
-      # down to, but not including, the "---" separator) so the release body
-      # matches what we already wrote by hand instead of GitHub's auto-generated
-      # commit list.
-      - name: Extract changelog entry
-        if: ${{ !inputs.dry_run }}
-        id: changelog
-        run: |
-          ENTRY=$(awk '
-            /^## / { c++; if (c==2) exit }
-            /^---$/ { if (c==1) exit }
-            c==1 { print }
-          ' CHANGELOG.md)
-          {
-            echo "notes<<CHANGELOG_EOF"
-            echo "$ENTRY"
-            echo "CHANGELOG_EOF"
-          } >> "$GITHUB_OUTPUT"
+      - name: Upload staging tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sushi-ds41-loop-${{ steps.version.outputs.version }}
+          path: |
+            sushi-ds41-loop-macos-arm64.tar.gz
+            sushi-ds41-loop-macos-arm64.tar.gz.sha256
+          retention-days: 14
 
-      # The release is created as a DRAFT so its assets can be checked before
-      # anyone can download them.
       - name: Create Release
         if: ${{ !inputs.dry_run }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
-          name: sushi v${{ steps.version.outputs.version }}
-          body: ${{ steps.changelog.outputs.notes }}
-          draft: true
-          files: |
-            sushi-bin-macos-arm64.tar.gz
-            sushi-bin-macos-arm64.tar.gz.sha256
+          name: sushi-ds41-loop v${{ steps.version.outputs.version }} (Experimental)
+          body: |
+            Experimental standalone pre-release of DeepSeek-V4.1-Flash with the looped decoder (`--loop`).
 
-      - name: Upload dry-run artifacts
-        if: ${{ inputs.dry_run }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: package-${{ steps.version.outputs.version }}
-          path: |
-            sushi-bin-macos-arm64.tar.gz
-            sushi-bin-macos-arm64.tar.gz.sha256
-          retention-days: 7
+            - Scoped to DeepSeek-V4.1-Flash STQ packs (`deepseek-v4.1-flash:1.75bpw` and `deepseek-v4.1-flash:2.7bpw`).
+            - Auto-loads a bundled loop adapter from `<exe-dir>/adapters/r5a-000300` (or `<exe-dir>/loop-adapter`) at `depth=2` unless `--no-loop`, `--loop off`, `--loop-depth 1`, or explicit `--loop <dir>` is passed.
+            - Run `./start-loop.sh` after extracting to choose a pack, download if needed, and start the server.
+          draft: true
+          prerelease: true
+          make_latest: false
+          files: |
+            sushi-ds41-loop-macos-arm64.tar.gz
+            sushi-ds41-loop-macos-arm64.tar.gz.sha256
