@@ -96,7 +96,7 @@ fn lookupMixedTableId(meta: CodecMeta) ?i32 {
         .spec1 => {
             const dig = meta.digest orelse return null;
             if (std.mem.eql(u8, dig, "37f72431")) return 1; // spec1-w15
-            if (std.mem.eql(u8, dig, "753ffa03")) return 2; // spec1-w16
+            if (std.mem.eql(u8, dig, "a8acacfc")) return 2; // spec1-w16
             return null;
         },
         .std1 => {

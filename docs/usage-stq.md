@@ -158,7 +158,7 @@ The file's `__metadata__` carries top-level provenance (`format`, `stq_version`,
 | `--stq <file\|dir>` | required *(with `--verify`)* | STQ file or directory to compare against `--in` |
 | `--k <K>` | `4` | Bits per weight (`1.5`–`8.0` in `0.125` steps; `1.5`–`4.0` for `pair1`) |
 | `--codebook <name>` | `spec1` | `spec1`, `pair1`, `std1`, `mcg`, or `mul1` |
-| `--codebook-table <name>` | auto | `spec1-w16` (`K ≤ 4`) / `spec1-w15` (`K > 4`), `pair1-w16-v1`, or `std1` |
+| `--codebook-table <name>` | auto | `spec1-w16`, `spec1-w15`, `pair1-w16-v1`, or `std1` |
 | `--window <12..16>` | `16` (`spec1`/`pair1`), `15` (others) | Trellis search window |
 | `--tile-order <order>` | `pair-major` | `pair-major` (16 KiB aligned `.trellis_pm`) or `pack` (`.trellis`) |
 | `--pin-pass <16..128>` | `64` | Tail-biting search pin pass width (multiple of 16; `128` = full) |

@@ -640,7 +640,7 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\    const uint w0 = exl3_fc_funnel(a, b, s);
     \\    if (full) {
     \\      if (EXL3_LANE_FIRST == 1u) {
-    \\        const uint prior = simd_shuffle(w0, ushort((lane + 31u) & 31u));
+    \\        const uint prior = simd_shuffle_rotate_up(w0, 1u);
     \\        return uint3(w0, prior >> ((32u - W) & 31u), 0u);
     \\      }
     \\      const uint third = prev == 0u ? W - 1u : prev - 1u;

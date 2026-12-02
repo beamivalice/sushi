@@ -410,7 +410,7 @@ test "an STQ spec1 pack decodes its table at every window the engine admits for 
     }
     const absent = try specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"spec1\"" ++ SPEC1_TABLE ++ "}}");
     try t.expectEqual(format.Window.w16, absent.window);
-    const w16_table = ",\"codebook_table\":\"spec1-w16\",\"codebook_digest\":\"753ffa03\"";
+    const w16_table = ",\"codebook_table\":\"spec1-w16\",\"codebook_digest\":\"a8acacfc\"";
     const named = try specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":3,\"codebook\":\"spec1\",\"window\":8" ++ w16_table ++ "}}");
     try t.expectEqual(@as(?u8, codebook_tables.indexOf("spec1-w16")), named.table);
     try t.expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"spec1\",\"window\":7" ++ SPEC1_TABLE ++ "}}"));
@@ -447,6 +447,7 @@ test "an STQ pack with a missing, foreign or legacy table is refused by name" {
         .{ .raw = spec1_head ++ ",\"beta_multiplier\":2215386935,\"beta_mask\":2415824848}}", .want = error.Exl3CodebookTableLegacyConfig },
         .{ .raw = pair1_head ++ ",\"cantona_scale\":4096,\"cantona_constants\":[]}}", .want = error.Exl3CodebookTableLegacyConfig },
         .{ .raw = spec1_head ++ ",\"codebook_table\":\"spec1-w15\"" ++ D ++ "\"2ac2594d\"}}", .want = error.Exl3CodebookTableLegacyConfig },
+        .{ .raw = spec1_head ++ ",\"codebook_table\":\"spec1-w16\"" ++ D ++ "\"753ffa03\"}}", .want = error.Exl3CodebookTableLegacyConfig },
         .{ .raw = "{\"expert_quant\":{\"format\":\"stq\",\"k\":1,\"codebook\":\"pair1\"" ++ PAIR1_TABLE ++ "}}", .want = error.Exl3CodebookTableRateMissing },
         .{ .raw = "{\"expert_quant\":{\"format\":\"stq\",\"k\":4.5,\"codebook\":\"std1\",\"window\":15" ++ STD1_TABLE ++ "}}", .want = error.Exl3CodebookTableRateMissing },
         .{ .raw = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\"" ++ SPEC1_TABLE ++ "}}", .want = error.Exl3CodebookTableCodebookMismatch },

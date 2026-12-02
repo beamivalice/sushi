@@ -195,7 +195,7 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\template<uint N> using exl3_lane_bits = typename exl3_lane_type<(exl3_lane_sh(N, 0u) + 16u > 64u), false, exl3_pair_kind(N)>::type;
     \\__attribute__((always_inline)) static inline uint exl3_lane_word(uint bits, uint sh) { return bits >> sh; }
     \\__attribute__((always_inline)) static inline uint exl3_lane_word(uint2 bits, uint sh) {
-    \\  return sh <= 16u ? (bits.x >> sh) : (sh < 32u ? ((bits.x >> sh) | (bits.y << (32u - sh))) : (bits.y >> (sh - 32u)));
+    \\  return sh <= 16u ? (bits.x >> sh) : (sh < 32u ? uint(as_type<ulong>(bits) >> sh) : (bits.y >> (sh - 32u)));
     \\}
     \\__attribute__((always_inline)) static inline uint exl3_lane_word(ulong bits, uint sh) { return uint(bits >> sh); }
     \\__attribute__((always_inline)) static inline uint exl3_lane_word(uint3 bits, uint sh) {
@@ -216,7 +216,7 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\  // second funnel (n = 46, 50, 52, 54, 56, 58, 60, 62). Every caller runs the simdgroup in step.
     \\  if constexpr (EXL3_LANE_FIRST == 1u && full && W < 32u && exl3_lane_sh(N, 1u) + 16u <= W + 32u) {
     \\    const uint low_bits = uint(exl3_window(words, end, W, false));
-    \\    const uint prior = simd_shuffle(low_bits, ushort((lane + 31u) & 31u));
+    \\    const uint prior = simd_shuffle_rotate_up(low_bits, 1u);
     \\    return uint2(low_bits, prior >> (32u - W));
     \\  }
     \\  return exl3_lane_type<wide, full, pk>::read(words, end, W, full);
