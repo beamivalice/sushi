@@ -35,11 +35,21 @@ pub fn slotRow(cb: exl3.Codebook, unfolded: bool) usize {
     return row + cbIndex(cb);
 }
 
-pub fn winSuffix(comptime win: exl3.Window) [:0]const u8 {
-    return comptime if (win == .w16) "" else std.fmt.comptimePrint("_w{d}", .{win.bits()});
+pub fn winSuffix(win: exl3.Window) [:0]const u8 {
+    return switch (win) {
+        .w16 => "",
+        .w8 => "_w8",
+        .w9 => "_w9",
+        .w10 => "_w10",
+        .w11 => "_w11",
+        .w12 => "_w12",
+        .w13 => "_w13",
+        .w14 => "_w14",
+        .w15 => "_w15",
+    };
 }
 
-pub fn cbSuffix(comptime cb: exl3.Codebook) [:0]const u8 {
+pub fn cbSuffix(cb: exl3.Codebook) [:0]const u8 {
     return switch (cb) {
         .mul1 => "",
         .mcg => "_mcg",
@@ -52,7 +62,7 @@ pub fn cbSuffix(comptime cb: exl3.Codebook) [:0]const u8 {
 
 /// The power of two `exl3_decode2` and `exl3_mma_pairh` leave out of a codebook's weights: a hash-mask or PAIR1
 /// codebook's scale, restored by `exl3_out` once per stored sum instead of once per decoded pair.
-pub fn foldScale(comptime cb: exl3.Codebook) u32 {
+pub fn foldScale(cb: exl3.Codebook) u32 {
     return if (cb.isHashMask()) exl3.hash_mask_scale else if (cb == .pair1) PAIR1_SCALE else 1;
 }
 
@@ -231,9 +241,9 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\
 ;
 
-fn decodeHelpers(comptime cb: exl3.Codebook, comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
-    if (cb == .pair1) return comptime pair1Helpers(win, fold) ++ HELPERS_TAIL;
-    if (cb.tabledHashMask()) return comptime tabledHelpers(win, fold) ++ HELPERS_TAIL;
+fn decodePrefix(comptime cb: exl3.Codebook, comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
+    if (cb == .pair1) return comptime pair1Helpers(win, fold);
+    if (cb.tabledHashMask()) return comptime tabledHelpers(win, fold);
     // The half sum rounds once, as `decodeHashMask` does on the host; its power-of-two rescale is exact.
     const body: [:0]const u8 = comptime if (cb.hashMask()) |hm| std.fmt.comptimePrint(
         \\  const uint2 r = (cw * uint2(0x{X}u)) & uint2(0x{X}u);
@@ -255,6 +265,10 @@ fn decodeHelpers(comptime cb: exl3.Codebook, comptime win: exl3.Window, comptime
         else => unreachable,
     };
     return comptime helpersWithBody("", body, win, if (cb.hashMask()) |hm| hm.scale else null, fold);
+}
+
+fn decodeHelpers(comptime cb: exl3.Codebook, comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
+    return comptime decodePrefix(cb, win, fold) ++ HELPERS_TAIL;
 }
 
 /// `hash_scale` is a hash-mask codebook's scale, left out of `body`'s half sums (`fold` == it, or 1 to carry it).
@@ -284,7 +298,7 @@ fn helpersWithBody(comptime prefix: [:0]const u8, comptime body: [:0]const u8, c
         \\// A generic reader's weight `slot` of a tile's unpacked codewords.
         \\static inline float exl3_slot(thread const ushort *cw, uint slot) { return exl3_decode1(uint(cw[slot])); }
         \\
-    ++ HELPERS_TAIL;
+    ;
 }
 
 /// What the row-driven codebooks (SPEC1, PAIR1) build over their `exl3_unscaled_n<N>`: the weight, the decode that
@@ -367,29 +381,79 @@ fn tableRowsText(alloc: std.mem.Allocator, which: u8) ![:0]u8 {
     return out.toOwnedSliceSentinel(alloc, 0);
 }
 
+fn decodePrefixTable(comptime unfolded: bool) [N_CB][N_WIN][:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(2_000_000);
+        var table: [N_CB][N_WIN][:0]const u8 = undefined;
+        for (std.enums.values(exl3.Codebook)) |cb| {
+            for (std.enums.values(exl3.Window)) |win| {
+                table[cbIndex(cb)][win.index()] = decodePrefix(cb, win, if (unfolded) 1 else foldScale(cb));
+            }
+        }
+        return table;
+    }
+}
+
+fn decodePrefixFor(cb: exl3.Codebook, win: exl3.Window, unfolded: bool) [:0]const u8 {
+    if (@import("builtin").is_test and unfolded) {
+        const table = comptime decodePrefixTable(true);
+        return table[cbIndex(cb)][win.index()];
+    }
+    const table = comptime decodePrefixTable(false);
+    return table[cbIndex(cb)][win.index()];
+}
+
 /// `header` as a kernel of `cb` under `active_decode` needs it: SPEC1's gets its table's rows ahead of the helpers, on
 /// `alloc` (a build's arena: MLX copies a kernel's header).
-pub fn withTableRows(alloc: std.mem.Allocator, comptime cb: exl3.Codebook, header: [:0]const u8) ![:0]const u8 {
+pub fn withTableRows(alloc: std.mem.Allocator, cb: exl3.Codebook, header: [:0]const u8) ![:0]const u8 {
     if (!cb.tabledHashMask()) return header;
     const rows = try tableRowsText(alloc, kernels.active_decode.table.?);
     defer alloc.free(rows);
     return std.mem.concatWithSentinel(alloc, u8, &.{ rows, header }, 0);
 }
 
+/// MLX keys a kernel library by name, so a SPEC1 kernel's name spells its table (on `alloc`, a build's arena).
+pub fn tableKernelName(alloc: std.mem.Allocator, cb: exl3.Codebook, name: [:0]const u8) ![:0]const u8 {
+    if (!cb.tabledHashMask()) return name;
+    return std.fmt.allocPrintSentinel(alloc, "{s}_t{s}", .{ name, codebook_tables.tables[tableOf(kernels.active_decode)].digest }, 0);
+}
+
+/// Runtime kernel name for `(cb, win)` under `active_decode`: `base ++ cbSuffix ++ ["_unfolded"] ++ winSuffix ++ ["_t<digest>"]`.
+pub fn codebookKernelName(alloc: std.mem.Allocator, cb: exl3.Codebook, win: exl3.Window, base: [:0]const u8, unfolded: bool) ![:0]const u8 {
+    const raw = try std.fmt.allocPrintSentinel(alloc, "{s}{s}{s}{s}", .{
+        base,
+        cbSuffix(cb),
+        if (unfolded) "_unfolded" else "",
+        winSuffix(win),
+    }, 0);
+    if (!cb.tabledHashMask()) return raw;
+    defer alloc.free(raw);
+    return tableKernelName(alloc, cb, raw);
+}
+
+/// Runtime kernel header for `(cb, win)` under `active_decode`: optional table rows, `prefix`, codebook decode helpers, `frags`.
+pub fn codebookHeader(alloc: std.mem.Allocator, cb: exl3.Codebook, win: exl3.Window, unfolded: bool, prefix: [:0]const u8, frags: [:0]const u8) ![:0]const u8 {
+    const rows: ?[:0]u8 = if (cb.tabledHashMask()) try tableRowsText(alloc, kernels.active_decode.table.?) else null;
+    defer if (rows) |r| alloc.free(r);
+    return std.mem.concatWithSentinel(alloc, u8, &.{
+        rows orelse "",
+        prefix,
+        decodePrefixFor(cb, win, unfolded),
+        HELPERS_TAIL,
+        frags,
+    }, 0);
+}
+
 /// `getNamedKernel` for a kernel of codebook `cb` under `active_decode`: a SPEC1 kernel carries its table's rows and
 /// spells the table in its name, since MLX keys a library by name.
-fn tableKernel(slot: *?mlx.mlx_fast_metal_kernel, comptime cb: exl3.Codebook, comptime name: [:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8, comptime header: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+fn tableKernel(slot: *?mlx.mlx_fast_metal_kernel, cb: exl3.Codebook, win: exl3.Window, base: [:0]const u8, unfolded: bool, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8, frags: [:0]const u8) !mlx.mlx_fast_metal_kernel {
     if (slot.*) |k| return k;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    return kernels.getNamedKernel(slot, (try tableKernelName(alloc, cb, name)).ptr, ins, outs, source, try withTableRows(alloc, cb, header));
-}
-
-/// MLX keys a kernel library by name, so a SPEC1 kernel's name spells its table (on `alloc`, a build's arena).
-pub fn tableKernelName(alloc: std.mem.Allocator, comptime cb: exl3.Codebook, name: [:0]const u8) ![:0]const u8 {
-    if (!cb.tabledHashMask()) return name;
-    return std.fmt.allocPrintSentinel(alloc, "{s}_t{s}", .{ name, codebook_tables.tables[tableOf(kernels.active_decode)].digest }, 0);
+    const name = try codebookKernelName(alloc, cb, win, base, unfolded);
+    const header = try codebookHeader(alloc, cb, win, unfolded, "", frags);
+    return kernels.getNamedKernel(slot, name.ptr, ins, outs, source, header);
 }
 
 pub fn naxHeader(comptime cb: exl3.Codebook, comptime win: exl3.Window) [:0]const u8 {
@@ -402,36 +466,19 @@ pub fn naxHeaderUnfolded(comptime cb: exl3.Codebook, comptime win: exl3.Window) 
 
 /// A weight kernel under the active decode parameters: its own slot, name and
 /// header.
-pub fn codebookKernel(slots: *KernelSlots, comptime base: [:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+pub fn codebookKernel(slots: *KernelSlots, base: [:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8) !mlx.mlx_fast_metal_kernel {
     return codebookKernelWith(slots, base, ins, outs, source, "");
 }
 
 /// `codebookKernel` with helpers of its own appended to the codebook header.
-pub fn codebookKernelWith(slots: *KernelSlots, comptime base: [:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8, comptime frags: [:0]const u8) !mlx.mlx_fast_metal_kernel {
-    switch (kernels.active_decode.codebook) {
-        inline else => |cb| switch (kernels.active_decode.window) {
-            inline else => |win| {
-                if (@import("builtin").is_test and foldScale(cb) != 1 and kernels.unfolded_for_test) return tableKernel(
-                    &slots[slotRow(cb, true)][win.index()],
-                    cb,
-                    comptime base ++ cbSuffix(cb) ++ "_unfolded" ++ winSuffix(win),
-                    ins,
-                    outs,
-                    source,
-                    comptime decodeHelpers(cb, win, 1) ++ frags,
-                );
-                return tableKernel(
-                    &slots[slotRow(cb, false)][win.index()],
-                    cb,
-                    comptime base ++ cbSuffix(cb) ++ winSuffix(win),
-                    ins,
-                    outs,
-                    source,
-                    comptime codebookHelpers(cb, win) ++ frags,
-                );
-            },
-        },
-    }
+pub fn codebookKernelWith(slots: *KernelSlots, base: [:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8, frags: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+    const dec = kernels.active_decode;
+    const cb = dec.codebook;
+    const win = dec.window;
+    const unfolded = @import("builtin").is_test and foldScale(cb) != 1 and kernels.unfolded_for_test;
+    const slot = &slots[slotRow(cb, unfolded)][win.index()];
+    if (slot.*) |k| return k;
+    return tableKernel(slot, cb, win, base, unfolded, ins, outs, source, frags);
 }
 
 pub fn CfgCache(comptime Key: type, comptime CAP: usize) type {
@@ -864,6 +911,78 @@ test "exl3 all rate-tier readers match host across w16 and w15 boundaries" {
     for ([_]u32{ 32, 64, 80, 128 }) |n| {
         inline for (.{ .lane, .nax, .simdmat }) |reader| {
             try kernels.weightReaderExactAt(n, .spec1, .w15, false, reader, kernels.SPEC1_W15.table);
+        }
+    }
+}
+
+test "exl3 tableKernelName and withTableRows handle tabled and non-tabled codebooks at runtime" {
+    const t = std.testing;
+    const prev = kernels.activeDecode();
+    defer kernels.setDecodeParams(prev);
+
+    const base: [:0]const u8 = "sushi_exl3_unit_probe";
+    const hdr: [:0]const u8 = "// header-body\n";
+
+    // Non-tabled codebooks return the original slices untouched with no allocation.
+    for ([_]exl3.Codebook{ .mul1, .mcg, .alpha, .pair1 }) |cb| {
+        kernels.setDecodeParams(.{ .codebook = cb, .window = .w16, .table = null });
+        const got_name = try tableKernelName(t.allocator, cb, base);
+        try t.expectEqual(base.ptr, got_name.ptr);
+        try t.expectEqualStrings(base, got_name);
+        const got_hdr = try withTableRows(t.allocator, cb, hdr);
+        try t.expectEqual(hdr.ptr, got_hdr.ptr);
+        try t.expectEqualStrings(hdr, got_hdr);
+    }
+
+    // Tabled codebooks (SPEC1, STD1) append `_t<digest>` and prepend `exl3_hash_row_at` ahead of `hdr`.
+    for ([_]exl3.Decode{ kernels.SPEC1_W15, kernels.SPEC1_PER_RATE, kernels.STD1_W15 }) |dec| {
+        kernels.setDecodeParams(dec);
+        const tbl = &codebook_tables.tables[dec.table.?];
+
+        const got_name = try tableKernelName(t.allocator, dec.codebook, base);
+        defer t.allocator.free(got_name);
+        const want_name = try std.fmt.allocPrintSentinel(t.allocator, "{s}_t{s}", .{ base, tbl.digest }, 0);
+        defer t.allocator.free(want_name);
+        try t.expectEqualStrings(want_name, got_name);
+
+        const got_hdr = try withTableRows(t.allocator, dec.codebook, hdr);
+        defer t.allocator.free(got_hdr);
+        try t.expect(std.mem.startsWith(u8, got_hdr, "struct exl3_hash_row { uint mult; uint mask; };\n"));
+        try t.expect(std.mem.endsWith(u8, got_hdr, hdr));
+        const first_row = try std.fmt.allocPrint(t.allocator, "case {d}u: return {{0x{X}u, 0x{X}u}};", .{ tbl.rateOf(0).n, tbl.rows[0][0], tbl.rows[0][1] });
+        defer t.allocator.free(first_row);
+        try t.expect(std.mem.indexOf(u8, got_hdr, first_row) != null);
+    }
+}
+
+test "exl3 runtime codebookKernelName and codebookHeader match comptime helpers byte-for-byte" {
+    const t = std.testing;
+    const prev = kernels.activeDecode();
+    defer kernels.setDecodeParams(prev);
+
+    inline for (std.enums.values(exl3.Codebook)) |cb| {
+        const table: ?u8 = switch (cb) {
+            .spec1 => kernels.SPEC1_W15.table,
+            .std1 => kernels.STD1_W15.table,
+            else => null,
+        };
+        inline for ([_]exl3.Window{ .w16, .w15, .w12, .w8 }) |win| {
+            kernels.setDecodeParams(.{ .codebook = cb, .window = win, .table = table });
+            inline for ([_]bool{ false, true }) |unfolded| {
+                const got_name = try codebookKernelName(t.allocator, cb, win, "sushi_probe", unfolded);
+                defer t.allocator.free(got_name);
+                const raw_want = comptime "sushi_probe" ++ cbSuffix(cb) ++ (if (unfolded) "_unfolded" else "") ++ winSuffix(win);
+                const want_name = try tableKernelName(t.allocator, cb, raw_want);
+                defer if (cb.tabledHashMask()) t.allocator.free(want_name);
+                try t.expectEqualStrings(want_name, got_name);
+
+                const got_hdr = try codebookHeader(t.allocator, cb, win, unfolded, src_f16.GEMM_NAX_INCLUDES, src_f16.GEMM_NAX_FRAGS);
+                defer t.allocator.free(got_hdr);
+                const comptime_hdr = if (unfolded) comptime naxHeaderUnfolded(cb, win) else comptime naxHeader(cb, win);
+                const want_hdr = try withTableRows(t.allocator, cb, comptime_hdr);
+                defer if (cb.tabledHashMask()) t.allocator.free(want_hdr);
+                try t.expectEqualStrings(want_hdr, got_hdr);
+            }
         }
     }
 }
