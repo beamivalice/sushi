@@ -322,6 +322,13 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     defer generate_mod.logMlxCalls();
     const had_error_at_start = mlx.errorPending();
     try model_mod.archGate(params.config);
+    _ = try params.config.tpSlicePlan();
+    _ = try tp.validateConfig(.{
+        .rank = params.config.tp_rank,
+        .world_size = params.config.tp_size,
+        .coordinator = params.config.tp_coord,
+        .ibv_devices = params.config.ibv_devices,
+    });
     const job = cooler_lifecycle.JobTurn.begin(null, params.config);
     defer job.end();
     const own_load = job.own;
@@ -674,9 +681,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         .world_size = params.config.tp_size,
         .coordinator = params.config.tp_coord,
         .ibv_devices = params.config.ibv_devices,
+        .config_digest = params.config.tpConfigDigest(),
     });
     try tp.init(sch.allocator);
-    errdefer if (tp.on()) tp.deinit();
+    errdefer tp.deinit();
 
     if (tp.on() and xfm_ptr.config.static_prefill_chunk > 0) {
         const local_chunk = xfm_ptr.config.static_prefill_chunk;
