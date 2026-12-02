@@ -3234,4 +3234,31 @@ test "qwen4_bill: loop off/T=1 is byte-exact unchanged; T=2 and T=3 monotonicall
     const counts3 = qb.loopExtraLayerCounts(&t3_cfg, 16, 32);
     try t.expectEqual(@as(u64, 8), counts3.attn);
     try t.expectEqual(@as(u64, 24), counts3.linear);
+
+    // Retained checkpoints pack extra-pass QSA K/V (`cp_max * extra_trunk_kv` per token) and thoughtPoint bills extra GDN bytes.
+    const tiers = TierGuard.pin(true, 0);
+    defer tiers.restore();
+    const saved_stride = launch_state.ssm_checkpoint_stride;
+    const saved_max = launch_state.ssm_checkpoint_max;
+    defer {
+        launch_state.ssm_checkpoint_stride = saved_stride;
+        launch_state.ssm_checkpoint_max = saved_max;
+    }
+    launch_state.ssm_checkpoint_stride = 4096;
+    launch_state.ssm_checkpoint_max = 4;
+    const warm_thought: bills_policy.WarmPrefix = .{ .thought = true };
+    const tp_off = qb.thoughtPoint(&base_cfg, warm_thought).?;
+    const tp_t1 = qb.thoughtPoint(&t1_cfg, warm_thought).?;
+    const tp_t2 = qb.thoughtPoint(&t2_cfg, warm_thought).?;
+    const tp_t3 = qb.thoughtPoint(&t3_cfg, warm_thought).?;
+    try t.expectEqual(tp_off, tp_t1);
+    try t.expect(tp_t2 > tp_off);
+    try t.expect(tp_t3 > tp_t2);
+    const cp_off = qb.ledgerTerms(&base_cfg, 8, 4096).?;
+    const cp_t1 = qb.ledgerTerms(&t1_cfg, 8, 4096).?;
+    const cp_t2 = qb.ledgerTerms(&t2_cfg, 8, 4096).?;
+    launch_state.ssm_checkpoint_max = 0;
+    const nocp_t2 = qb.ledgerTerms(&t2_cfg, 8, 4096).?;
+    try t.expect(cp_t2.per_token > nocp_t2.per_token);
+    try t.expectEqual(cp_off.per_token, cp_t1.per_token);
 }

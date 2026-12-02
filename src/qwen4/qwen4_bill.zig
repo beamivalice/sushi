@@ -112,7 +112,27 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
     const head_kv = if (has_mtp and base_attn_layers > 0) bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken() / base_attn_layers, head_bits) else 0;
     const head_qsa = if (has_mtp and base_attn_layers > 0) base_trunk_qsa / base_attn_layers else 0;
 
-    const raw_rate = trunk_kv +| trunk_qsa +| head_kv +| head_qsa;
+    const dk: u64 = config.linear_key_head_dim;
+    const dv: u64 = config.linear_value_head_dim;
+    const hk: u64 = config.linear_num_key_heads;
+    const hv: u64 = config.linear_num_value_heads;
+    const kernel: u64 = @max(config.linear_conv_kernel_dim, 1);
+    const conv_dim: u64 = dk * hk * 2 + dv * hv;
+    const conv_bytes: u64 = (kernel - 1) * conv_dim * 2;
+    const state_bytes: u64 = hv * dv * dk * (if (config.gdn_state_f32) @as(u64, 4) else 2);
+
+    const per_cp = config.ssmCheckpointBytes() +| loop_extra.linear *| (conv_bytes +| state_bytes);
+    const base = bills_policy.launchCheckpointStride(config);
+    const stride: u64 = bills_ledger.walkStride(config, base, chunk);
+    const disk_on = stride > 0 and bills_policy.diskTierOn(config) and !bills_policy.ramTierOn(config);
+    const copy_cap: u64 = if (disk_on) bills_server_state.disk_writer_permit_bytes else 0;
+    // With a disk tier, `ssmCheckpointCap` caps prefill retention to `SSM_RESIDENT_MAX - 1`, so peak simultaneous
+    // checkpoints (pre-thin or with 1 thought point during decode) is `SSM_RESIDENT_MAX`, never `SSM_RESIDENT_MAX + 1`.
+    const cp_max: u64 = if (per_cp == 0 or stride == 0) 0 else if (residentCheckpointCap(config)) |cap| cap else if (bills_server_state.ssm_checkpoint_max > 0) @as(u64, bills_server_state.ssm_checkpoint_max) + 1 else 0;
+    // Packed extra-pass QSA K/V in each retained `SSMCheckpoint` holds `[0..cp.pos)` rows (`cp_max * extra_trunk_kv` per token).
+    const cp_extra_kv_rate: u64 = if (cp_max > 0 and extra_trunk_kv > 0) cp_max *| extra_trunk_kv else 0;
+
+    const raw_rate = trunk_kv +| trunk_qsa +| head_kv +| head_qsa +| cp_extra_kv_rate;
     const rate = @max(raw_rate +| (std.math.divCeil(u64, raw_rate, pool_class.steps) catch unreachable), 1);
 
     const kv_floor = kv_cache.KVCache.chunk_step *| (trunk_kv +| head_kv);
@@ -123,14 +143,6 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
     const extra_qsa_ring: u64 = if (loop_extra.attn > 0 and base_attn_layers > 0) (config.qsaRingBytes() / base_attn_layers) *| loop_extra.attn else 0;
     const qsa_rings = 2 *| (config.qsaRingBytes() +| extra_qsa_ring +| (if (has_mtp) headQsaRing(config) orelse 0 else 0));
 
-    const dk: u64 = config.linear_key_head_dim;
-    const dv: u64 = config.linear_value_head_dim;
-    const hk: u64 = config.linear_num_key_heads;
-    const hv: u64 = config.linear_num_value_heads;
-    const kernel: u64 = @max(config.linear_conv_kernel_dim, 1);
-    const conv_dim: u64 = dk * hk * 2 + dv * hv;
-    const conv_bytes: u64 = (kernel - 1) * conv_dim * 2;
-    const state_bytes: u64 = hv * dv * dk * (if (config.gdn_state_f32) @as(u64, 4) else 2);
     const ssm_pairs: u64 = 2 *| linear_layers *| (conv_bytes +| state_bytes);
     const ple_state_len: u64 = (config.ple_conv_kernel -| 1) *| config.ngram_size;
     const ple_width: u64 = @as(u64, config.hc_count) *| config.hidden_size;
@@ -152,18 +164,10 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
     const ssm_bufs: u64 = linear_layers * (4 + (if (has_mtp) @as(u64, 3) + @intFromBool(spec_state_slots > 0) else @as(u64, 0))) +
         (if (config.ple_layer_idx >= 0) @as(u64, if (has_mtp) 3 else 2) else 0);
 
-    const fixed_raw = kv_floor +| qsa_floor +| qsa_rings +| ssm_pairs +| ple_pairs +| spec_bytes +| max_verify *| raw_rate;
+    const fixed_raw = kv_floor +| qsa_floor +| qsa_rings +| ssm_pairs +| ple_pairs +| spec_bytes +| max_verify *| (trunk_kv +| trunk_qsa +| head_kv +| head_qsa);
     const fixed = fixed_raw +| (std.math.divCeil(u64, fixed_raw, pool_class.steps) catch unreachable) +|
         (kv_bufs +| qsa_bufs +| ssm_bufs) *| pool_class.page_bytes;
 
-    const per_cp = config.ssmCheckpointBytes() +| loop_extra.linear *| (conv_bytes +| state_bytes);
-    const base = bills_policy.launchCheckpointStride(config);
-    const stride: u64 = bills_ledger.walkStride(config, base, chunk);
-    const disk_on = stride > 0 and bills_policy.diskTierOn(config) and !bills_policy.ramTierOn(config);
-    const copy_cap: u64 = if (disk_on) bills_server_state.disk_writer_permit_bytes else 0;
-    // With a disk tier, `ssmCheckpointCap` caps prefill retention to `SSM_RESIDENT_MAX - 1`, so peak simultaneous
-    // checkpoints (pre-thin or with 1 thought point during decode) is `SSM_RESIDENT_MAX`, never `SSM_RESIDENT_MAX + 1`.
-    const cp_max: u64 = if (per_cp == 0 or stride == 0) 0 else if (residentCheckpointCap(config)) |cap| cap else if (bills_server_state.ssm_checkpoint_max > 0) @as(u64, bills_server_state.ssm_checkpoint_max) + 1 else 0;
     const points = cp_max *| per_cp +| (if (per_cp > 0 and stride > 0) config.qsaRingBytes() +| extra_qsa_ring else 0);
     const persist_from: u64 = if (disk_on) kv_disk_cache.MIN_PERSIST_TOKENS else 0;
 
@@ -222,7 +226,17 @@ pub fn headStatePerToken(config: *const model_mod.ModelConfig) ?u64 {
 /// mid-decode and held to the commit (`generate.ThoughtPoint`).
 pub fn thoughtPoint(config: *const model_mod.ModelConfig, warm: bills_policy.WarmPrefix) ?u64 {
     if (!warm.thought or bills_policy.launchCheckpointStride(config) == 0) return 0;
-    return config.ssmCheckpointBytes();
+    const loop_extra = loopExtraLayerCounts(config, null, null);
+    if (loop_extra.linear == 0) return config.ssmCheckpointBytes();
+    const dk: u64 = config.linear_key_head_dim;
+    const dv: u64 = config.linear_value_head_dim;
+    const hk: u64 = config.linear_num_key_heads;
+    const hv: u64 = config.linear_num_value_heads;
+    const kernel: u64 = @max(config.linear_conv_kernel_dim, 1);
+    const conv_dim: u64 = dk * hk * 2 + dv * hv;
+    const conv_bytes: u64 = (kernel - 1) * conv_dim * 2;
+    const state_bytes: u64 = hv * dv * dk * (if (config.gdn_state_f32) @as(u64, 4) else 2);
+    return config.ssmCheckpointBytes() +| loop_extra.linear *| (conv_bytes +| state_bytes);
 }
 
 /// The most checkpoint states a request holds at once when its model runs an SSD tier: the write-through

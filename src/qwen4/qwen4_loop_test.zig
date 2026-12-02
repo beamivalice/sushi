@@ -912,32 +912,150 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                     try testing.expect(maxAbsDiff(solo_nothink_f32[step], j1_f32) <= 1e-3);
                 }
 
-                // 4c. Prefix-cache RAM & SSD restore -> fresh slots restore extra GDN + QSA slots and match unsplit cold forward!
+                // 4c. Prefix-cache RAM (`HotPrefixCache.commitWithSsm` + `lookupAndRestore`: latest cp AND earlier cp
+                //     with non-zero `pos % qsa_ratio`) & SSD `DiskTier` restore -> match unsplit cold forward!
                 {
-                    // Capture RAM snapshot from a finished prompt-only slot (matching production commit-on-complete).
-                    const snap_slot = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
-                    defer snap_slot.deinit(a);
-                    snap_slot.ctx.enable_thinking = true;
-                    snap_slot.ctx.skip_lm_head = true;
-                    _ = mlx.mlx_array_free(try snap_slot.forward(ld.xfm, prompt));
-                    var cps = [_]trunk_mod.SSMCheckpoint{(try qwen4_prefix.captureCheckpoint(a, ld.xfm, &snap_slot.ctx, prompt_len, false)).?};
-                    defer cps[0].deinit(a);
-                    try qwen4_qsa_state.attachQsaHistoryToLatest(&cps, snap_slot.entries, ld.xfm.s);
-                    var kv_snap = try snap_slot.cache.snapshot();
-                    defer kv_snap.deinit();
+                    // Build a 24-token sequence (`pos1 = 15` has `15 % 4 = 3` QSA leftover rows; `pos2 = 24` has `24 % 4 = 0`).
+                    const pos1: usize = 15;
+                    const pos2: usize = 24;
+                    var seq24_i32: [pos2]i32 = undefined;
+                    var seq24_u32: [pos2]u32 = undefined;
+                    for (0..pos2) |i| {
+                        const tok = ids[i % ids.len];
+                        seq24_u32[i] = tok;
+                        seq24_i32[i] = @intCast(tok);
+                    }
+                    // Cold baseline after pos1 = 15 (decode 2 tokens) and after pos2 = 24 (decode 2 tokens).
+                    var cold15_hashes: [2]u64 = undefined;
+                    {
+                        const c15 = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                        defer c15.deinit(a);
+                        c15.ctx.enable_thinking = true;
+                        c15.ctx.skip_lm_head = true;
+                        _ = mlx.mlx_array_free(try c15.forward(ld.xfm, seq24_i32[0..pos1]));
+                        c15.ctx.skip_lm_head = false;
+                        for (0..2) |step| {
+                            const logits = try c15.forward(ld.xfm, &.{dec_toks[step]});
+                            defer _ = mlx.mlx_array_free(logits);
+                            cold15_hashes[step] = try readBf16BitsHash(logits, ld.xfm.s);
+                        }
+                    }
 
-                    // RAM restore
-                    const ram_slot = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
-                    defer ram_slot.deinit(a);
-                    ram_slot.ctx.enable_thinking = true;
-                    try ram_slot.cache.restore(&kv_snap);
-                    try trunk_mod.restoreSsmCheckpoint(ram_slot.entries, &cps[0], ld.xfm.s);
-                    try qwen4_qsa_state.applyQsaHistoryAt(ram_slot.entries, &cps[0], prompt_len, ld.xfm.s, false);
-                    ram_slot.off = prompt_len;
-                    for (0..3) |step| {
-                        const logits = try ram_slot.forward(ld.xfm, &.{dec_toks[step]});
-                        defer _ = mlx.mlx_array_free(logits);
-                        try testing.expectEqual(cold_after_prompt_hashes[step], try readBf16BitsHash(logits, ld.xfm.s));
+                    // 4c-1. Latest-checkpoint RAM `HotPrefixCache.restore` (`cps.len == 1`, `pos1 = 15`,
+                    //       `qsaHistorySource == null` -> `applyQsaHistoryAt` NOT called -> `unpackPendingLoopExtra`
+                    //       must split stacked `[1+E, ...]` `aux_state` and `qsa_pooled`!).
+                    {
+                        const snap15 = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                        defer snap15.deinit(a);
+                        snap15.ctx.enable_thinking = true;
+                        snap15.ctx.skip_lm_head = true;
+                        _ = mlx.mlx_array_free(try snap15.forward(ld.xfm, seq24_i32[0..pos1]));
+
+                        const cps1 = try a.alloc(trunk_mod.SSMCheckpoint, 1);
+                        cps1[0] = (try qwen4_prefix.captureCheckpoint(a, ld.xfm, &snap15.ctx, pos1, false)).?;
+                        try qwen4_qsa_state.attachQsaHistoryToLatest(cps1, snap15.entries, ld.xfm.s);
+
+                        var hc_ram = pc.HotPrefixCache.initWithMem(a, 128, 0);
+                        defer hc_ram.deinit();
+                        hc_ram.qsa_history_required = true;
+                        {
+                            const wp = mlx.engine.widePhase();
+                            defer wp.end();
+                            _ = try hc_ram.commitWithSsm(&snap15.cache, seq24_u32[0..pos1], false, cps1, null, null);
+                        }
+                        try testing.expectEqual(@as(usize, 1), hc_ram.entries.items.len);
+
+                        var q15_plus: [pos1 + 1]u32 = undefined;
+                        @memcpy(q15_plus[0..pos1], seq24_u32[0..pos1]);
+                        q15_plus[pos1] = @intCast(dec_toks[0]);
+
+                        const ram_latest = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                        defer ram_latest.deinit(a);
+                        ram_latest.ctx.enable_thinking = true;
+                        const hit = blk_lu: {
+                            const wp = mlx.engine.widePhase();
+                            defer wp.end();
+                            break :blk_lu try hc_ram.lookupAndRestore(&ram_latest.cache, &ram_latest.off, ram_latest.entries, ld.xfm.s, &q15_plus, false, 0, null, null);
+                        };
+                        try testing.expectEqual(pos1, hit.matched);
+                        for (0..2) |step| {
+                            const logits = try ram_latest.forward(ld.xfm, &.{dec_toks[step]});
+                            defer _ = mlx.mlx_array_free(logits);
+                            try testing.expectEqual(cold15_hashes[step], try readBf16BitsHash(logits, ld.xfm.s));
+                        }
+                    }
+
+                    // 4c-2. Earlier-checkpoint RAM `HotPrefixCache.restore` (`cps = [cp@15, cp@24]`, restoring at
+                    //       `pos1 = 15` with non-zero `15 % 4 = 3` while `cp@24` has `24 % 4 = 0` leftover rows so
+                    //       `from_src == null` and `applyQsaHistoryAt` must split stacked `own` across passes!).
+                    {
+                        const snap24 = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                        defer snap24.deinit(a);
+                        snap24.ctx.enable_thinking = true;
+                        snap24.ctx.skip_lm_head = true;
+                        _ = mlx.mlx_array_free(try snap24.forward(ld.xfm, seq24_i32[0..pos1]));
+                        var cp15 = (try qwen4_prefix.captureCheckpoint(a, ld.xfm, &snap24.ctx, pos1, false)).?;
+                        errdefer cp15.deinit(a);
+                        _ = mlx.mlx_array_free(try snap24.forward(ld.xfm, seq24_i32[pos1..pos2]));
+                        var cp24 = (try qwen4_prefix.captureCheckpoint(a, ld.xfm, &snap24.ctx, pos2, false)).?;
+                        errdefer cp24.deinit(a);
+
+                        const cps2 = try a.alloc(trunk_mod.SSMCheckpoint, 2);
+                        cps2[0] = cp15;
+                        cps2[1] = cp24;
+                        try qwen4_qsa_state.attachQsaHistoryToLatest(cps2, snap24.entries, ld.xfm.s);
+
+                        var hc_ram2 = pc.HotPrefixCache.initWithMem(a, 128, 0);
+                        defer hc_ram2.deinit();
+                        hc_ram2.qsa_history_required = true;
+                        {
+                            const wp = mlx.engine.widePhase();
+                            defer wp.end();
+                            _ = try hc_ram2.commitWithSsm(&snap24.cache, &seq24_u32, false, cps2, null, null);
+                        }
+                        try testing.expectEqual(@as(usize, 1), hc_ram2.entries.items.len);
+
+                        // Query diverging at index 15 (`seq24_u32[15] ^ 1`) forces restore at earlier checkpoint `pos1 = 15`!
+                        var q_div: [pos1 + 1]u32 = undefined;
+                        @memcpy(q_div[0..pos1], seq24_u32[0..pos1]);
+                        q_div[pos1] = seq24_u32[pos1] ^ 1;
+
+                        const ram_early = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                        defer ram_early.deinit(a);
+                        ram_early.ctx.enable_thinking = true;
+                        const hit = blk_lu: {
+                            const wp = mlx.engine.widePhase();
+                            defer wp.end();
+                            break :blk_lu try hc_ram2.lookupAndRestore(&ram_early.cache, &ram_early.off, ram_early.entries, ld.xfm.s, &q_div, false, 0, null, null);
+                        };
+                        try testing.expectEqual(pos1, hit.matched);
+                        for (0..2) |step| {
+                            const logits = try ram_early.forward(ld.xfm, &.{dec_toks[step]});
+                            defer _ = mlx.mlx_array_free(logits);
+                            try testing.expectEqual(cold15_hashes[step], try readBf16BitsHash(logits, ld.xfm.s));
+                        }
+                    }
+
+                    // 4c-3. Corrupt/truncated quantized-KV U8 pack header must be rejected cleanly with `error.MlxError`.
+                    {
+                        const wp = mlx.engine.widePhase();
+                        defer wp.end();
+                        var bad_entry = trunk_mod.SSMCacheEntry{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+                        defer qwen4_qsa_state.ssmFreeQsaState(&bad_entry);
+                        const le = try qwen4_qsa_state.ensureLoopLayerExtra(&bad_entry, a, 1, ld.xfm.cache.config);
+                        var bad_hdr: [24]u8 = @splat(0);
+                        std.mem.writeInt(u32, bad_hdr[0..4], 0x51344B56, .little);
+                        std.mem.writeInt(u32, bad_hdr[4..8], 1, .little); // e_cnt = 1
+                        std.mem.writeInt(u32, bad_hdr[8..12], 2, .little); // kv_h = 2
+                        std.mem.writeInt(u32, bad_hdr[12..16], 16, .little); // pos = 16
+                        std.mem.writeInt(u32, bad_hdr[16..20], 64, .little); // hd_q = 64
+                        std.mem.writeInt(u32, bad_hdr[20..24], 4, .little); // ng = 4 -> requires > 24 bytes!
+                        const host = mlx.engine.enter(ld.xfm.s);
+                        le.pending_a = try mlx.newData(&bad_hdr, &[_]c_int{24}, .uint8);
+                        le.pending_b = try mlx.newData(&bad_hdr, &[_]c_int{24}, .uint8);
+                        host.end();
+                        le.pending_is_qsa = true;
+                        try testing.expectError(error.MlxError, qwen4_qsa_state.unpackPendingLoopExtra(&bad_entry, ld.xfm.s));
                     }
 
                     // SSD DiskTier round-trip at MIN_PERSIST_TOKENS (512): also exercises wide-prefill loop kernels!
