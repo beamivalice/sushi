@@ -178,6 +178,74 @@ fn makeFault(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anyty
     return .{ .fault = try std.fmt.allocPrint(allocator, fmt, args) };
 }
 
+const DeclaredTool = struct {
+    name: []const u8,
+    json: []u8,
+};
+
+const PendingCallQueue = struct {
+    ids: std.ArrayList([]const u8) = .empty,
+    head: usize = 0,
+};
+
+/// Per-function-name FIFO queue of preceding `functionCall` IDs so ID-less
+/// `functionResponse` turns (standard `google-genai` SDK behavior) correlate
+/// cleanly with synthesized `call_1`, `call_2`, ... IDs.
+const PendingCalls = struct {
+    by_name: std.StringHashMap(PendingCallQueue),
+
+    fn init(allocator: std.mem.Allocator) PendingCalls {
+        return .{ .by_name = std.StringHashMap(PendingCallQueue).init(allocator) };
+    }
+
+    fn deinit(self: *PendingCalls, allocator: std.mem.Allocator) void {
+        var it = self.by_name.valueIterator();
+        while (it.next()) |q| q.ids.deinit(allocator);
+        self.by_name.deinit();
+    }
+
+    fn push(self: *PendingCalls, allocator: std.mem.Allocator, name: []const u8, id: []const u8) !void {
+        const gop = try self.by_name.getOrPut(name);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        try gop.value_ptr.ids.append(allocator, id);
+    }
+
+    fn popByName(self: *PendingCalls, name: []const u8) ?[]const u8 {
+        const q = self.by_name.getPtr(name) orelse return null;
+        while (q.head < q.ids.items.len) {
+            const id = q.ids.items[q.head];
+            q.head += 1;
+            if (id.len > 0) return id;
+        }
+        return null;
+    }
+
+    fn markMatched(self: *PendingCalls, name: []const u8, id: []const u8) void {
+        if (name.len > 0) {
+            if (self.by_name.getPtr(name)) |q| {
+                for (q.ids.items[q.head..]) |*slot| {
+                    if (std.mem.eql(u8, slot.*, id)) {
+                        slot.* = "";
+                        while (q.head < q.ids.items.len and q.ids.items[q.head].len == 0) q.head += 1;
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        var it = self.by_name.valueIterator();
+        while (it.next()) |q| {
+            for (q.ids.items[q.head..]) |*slot| {
+                if (std.mem.eql(u8, slot.*, id)) {
+                    slot.* = "";
+                    while (q.head < q.ids.items.len and q.ids.items[q.head].len == 0) q.head += 1;
+                    return;
+                }
+            }
+        }
+    }
+};
+
 /// Parse and strictly validate a Gemini `:generateContent` / `:streamGenerateContent` /
 /// `:countTokens` JSON request object into `chat.Message`s, canonical OpenAI-shaped
 /// `tools_json`, `ToolChoice`, and `GenerationConfig`.
@@ -220,6 +288,9 @@ pub fn parseRequest(
     }
 
     var next_call_seq: usize = 1;
+    var total_parts: usize = 0;
+    var pending_calls = PendingCalls.init(allocator);
+    defer pending_calls.deinit(allocator);
     for (contents_arr, 0..) |item, idx| {
         const obj = switch (item) {
             .object => |o| o,
@@ -228,7 +299,7 @@ pub fn parseRequest(
                 return makeFault(allocator, "'contents[{d}]' must be an object", .{idx});
             },
         };
-        if (try parseContentItem(allocator, &req, obj, idx, &next_call_seq, image_decoder, vp)) |fault| {
+        if (try parseContentItem(allocator, &req, obj, idx, &next_call_seq, &total_parts, &pending_calls, image_decoder, vp)) |fault| {
             req.deinit();
             return .{ .fault = fault };
         }
@@ -237,18 +308,47 @@ pub fn parseRequest(
     // 3. Optional `tools` array (`functionDeclarations[]`).
     var declared = std.StringHashMap(void).init(allocator);
     defer declared.deinit();
+    var declared_tools: std.ArrayList(DeclaredTool) = .empty;
+    defer {
+        for (declared_tools.items) |dt| allocator.free(dt.json);
+        declared_tools.deinit(allocator);
+    }
     if (root.get("tools")) |tools_val| {
-        if (try parseTools(allocator, &req, tools_val, &declared)) |fault| {
+        if (try parseTools(allocator, tools_val, &declared, &declared_tools)) |fault| {
             req.deinit();
             return .{ .fault = fault };
         }
     }
 
     // 4. Optional `toolConfig`.
+    var allowed_set = std.StringHashMap(void).init(allocator);
+    defer allowed_set.deinit();
     if (root.get("toolConfig") orelse root.get("tool_config")) |tc_val| {
-        if (try parseToolConfig(allocator, &req, tc_val, &declared)) |fault| {
+        if (try parseToolConfig(allocator, &req, tc_val, &declared, &allowed_set)) |fault| {
             req.deinit();
             return .{ .fault = fault };
+        }
+    }
+
+    // Assemble `tools_json` after `toolConfig` so `allowedFunctionNames` filters the declared
+    // toolset (preserving declaration order) instead of silently exposing disallowed tools.
+    if (declared_tools.items.len > 0) {
+        const filter_allowed = allowed_set.count() > 0;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.append(allocator, '[');
+        var emitted: usize = 0;
+        for (declared_tools.items) |dt| {
+            if (filter_allowed and !allowed_set.contains(dt.name)) continue;
+            if (emitted > 0) try out.append(allocator, ',');
+            try out.appendSlice(allocator, dt.json);
+            emitted += 1;
+        }
+        if (emitted > 0) {
+            try out.append(allocator, ']');
+            req.tools_json = try out.toOwnedSlice(allocator);
+        } else {
+            out.deinit(allocator);
         }
     }
 
@@ -271,7 +371,12 @@ fn parseSystemInstruction(
     switch (val) {
         .null => return null,
         .string => |s| {
-            if (s.len > 0) try req.messages.append(allocator, .{ .role = "system", .content = s });
+            if (s.len > 0) {
+                if (req.messages.items.len >= request_parse.MAX_INPUT_ITEMS) {
+                    return try std.fmt.allocPrint(allocator, "'contents' expands to more than {d} messages", .{request_parse.MAX_INPUT_ITEMS});
+                }
+                try req.messages.append(allocator, .{ .role = "system", .content = s });
+            }
             return null;
         },
         .object => |obj| {
@@ -281,8 +386,11 @@ fn parseSystemInstruction(
                 .array => |a| a.items,
                 else => return try std.fmt.allocPrint(allocator, "'systemInstruction.parts' must be an array", .{}),
             };
+            if (parts.len > request_parse.MAX_INPUT_ITEMS) {
+                return try std.fmt.allocPrint(allocator, "'systemInstruction.parts' may have at most {d} items", .{request_parse.MAX_INPUT_ITEMS});
+            }
             var join: chat_mod.TextJoin = .{};
-            errdefer join.deinit(allocator);
+            defer join.deinit(allocator);
             for (parts, 0..) |part, i| {
                 const pobj = switch (part) {
                     .object => |o| o,
@@ -296,9 +404,13 @@ fn parseSystemInstruction(
                     }
                 }
             }
+            try req.owned_strings.ensureUnusedCapacity(allocator, 1);
             const joined = try join.finish(allocator);
-            if (joined.owned) try req.owned_strings.append(allocator, joined.text);
+            if (joined.owned) req.owned_strings.appendAssumeCapacity(joined.text);
             if (joined.text.len > 0) {
+                if (req.messages.items.len >= request_parse.MAX_INPUT_ITEMS) {
+                    return try std.fmt.allocPrint(allocator, "'contents' expands to more than {d} messages", .{request_parse.MAX_INPUT_ITEMS});
+                }
                 try req.messages.append(allocator, .{ .role = "system", .content = joined.text });
             }
             return null;
@@ -325,12 +437,24 @@ const TurnAccumulator = struct {
         self.media_parts.deinit(allocator);
     }
 
-    fn flush(self: *TurnAccumulator, allocator: std.mem.Allocator, req: *ParsedRequest) !void {
-        if (!self.has_any) return;
+    fn flush(self: *TurnAccumulator, allocator: std.mem.Allocator, req: *ParsedRequest) !?[]u8 {
+        if (!self.has_any) return null;
+        if (req.messages.items.len >= request_parse.MAX_INPUT_ITEMS) {
+            return try std.fmt.allocPrint(allocator, "'contents' expands to more than {d} messages", .{request_parse.MAX_INPUT_ITEMS});
+        }
+
+        // Reserve destination capacity upfront so ownership transfers from `self` into `req`
+        // cannot leak slices (or decoded `img.pixels`) if an append would otherwise OOM.
+        try req.owned_strings.ensureUnusedCapacity(allocator, 2);
+        if (self.calls.items.len > 0) try req.owned_tool_calls.ensureUnusedCapacity(allocator, 1);
+        if (self.images.items.len > 0) try req.owned_images.ensureUnusedCapacity(allocator, 1);
+        if (self.media_parts.items.len > 0) try req.owned_parts.ensureUnusedCapacity(allocator, 1);
+        try req.messages.ensureUnusedCapacity(allocator, 1);
+
         const text_j = try self.text.finish(allocator);
-        if (text_j.owned) try req.owned_strings.append(allocator, text_j.text);
+        if (text_j.owned) req.owned_strings.appendAssumeCapacity(text_j.text);
         const thought_j = try self.thought.finish(allocator);
-        if (thought_j.owned) try req.owned_strings.append(allocator, thought_j.text);
+        if (thought_j.owned) req.owned_strings.appendAssumeCapacity(thought_j.text);
 
         var msg: chat_mod.Message = .{
             .role = self.role,
@@ -341,20 +465,20 @@ const TurnAccumulator = struct {
         }
         if (self.calls.items.len > 0) {
             const owned_calls = try self.calls.toOwnedSlice(allocator);
-            try req.owned_tool_calls.append(allocator, owned_calls);
+            req.owned_tool_calls.appendAssumeCapacity(owned_calls);
             msg.tool_calls = owned_calls;
         }
         if (self.images.items.len > 0) {
             const owned_imgs = try self.images.toOwnedSlice(allocator);
-            try req.owned_images.append(allocator, owned_imgs);
+            req.owned_images.appendAssumeCapacity(owned_imgs);
             msg.images = owned_imgs;
         }
         if (self.media_parts.items.len > 0) {
             const owned_mp = try self.media_parts.toOwnedSlice(allocator);
-            try req.owned_parts.append(allocator, owned_mp);
+            req.owned_parts.appendAssumeCapacity(owned_mp);
             msg.media_parts = owned_mp;
         }
-        try req.messages.append(allocator, msg);
+        req.messages.appendAssumeCapacity(msg);
 
         self.text = .{};
         self.thought = .{};
@@ -362,6 +486,7 @@ const TurnAccumulator = struct {
         self.images = .empty;
         self.media_parts = .empty;
         self.has_any = false;
+        return null;
     }
 };
 
@@ -371,6 +496,8 @@ fn parseContentItem(
     obj: std.json.ObjectMap,
     idx: usize,
     next_call_seq: *usize,
+    total_parts: *usize,
+    pending_calls: *PendingCalls,
     image_decoder: ?ImageUrlDecoder,
     vp: chat_mod.VisionPreproc,
 ) !?[]u8 {
@@ -394,6 +521,10 @@ fn parseContentItem(
         .array => |a| a.items,
         else => return try std.fmt.allocPrint(allocator, "'contents[{d}].parts' must be an array", .{idx}),
     };
+    if (parts.len > request_parse.MAX_INPUT_ITEMS or total_parts.* +| parts.len > request_parse.MAX_INPUT_ITEMS) {
+        return try std.fmt.allocPrint(allocator, "'contents' may have at most {d} total parts", .{request_parse.MAX_INPUT_ITEMS});
+    }
+    total_parts.* += parts.len;
 
     var acc: TurnAccumulator = .{ .role = mapped_role };
     defer acc.deinit(allocator);
@@ -417,8 +548,8 @@ fn parseContentItem(
             switch (fr_val) {
                 .null => {},
                 .object => |fr| {
-                    try acc.flush(allocator, req);
-                    if (try appendFunctionResponse(allocator, req, fr, idx, pidx)) |fault| return fault;
+                    if (try acc.flush(allocator, req)) |fault| return fault;
+                    if (try appendFunctionResponse(allocator, req, fr, idx, pidx, pending_calls)) |fault| return fault;
                     continue;
                 },
                 else => return try std.fmt.allocPrint(allocator, "'contents[{d}].parts[{d}].functionResponse' must be an object", .{ idx, pidx }),
@@ -429,7 +560,14 @@ fn parseContentItem(
             switch (fc_val) {
                 .null => {},
                 .object => |fc| {
-                    if (try appendFunctionCall(allocator, req, &acc, fc, idx, pidx, next_call_seq)) |fault| return fault;
+                    if (!std.mem.eql(u8, mapped_role, "assistant")) {
+                        return try std.fmt.allocPrint(
+                            allocator,
+                            "'contents[{d}].parts[{d}].functionCall' is only allowed when role is \"model\" (got \"{s}\")",
+                            .{ idx, pidx, raw_role[0..@min(raw_role.len, 32)] },
+                        );
+                    }
+                    if (try appendFunctionCall(allocator, req, &acc, fc, idx, pidx, next_call_seq, pending_calls)) |fault| return fault;
                     continue;
                 },
                 else => return try std.fmt.allocPrint(allocator, "'contents[{d}].parts[{d}].functionCall' must be an object", .{ idx, pidx }),
@@ -479,7 +617,7 @@ fn parseContentItem(
         // Incoming `thoughtSignature` / `thought_signature` fields are ignored cleanly.
     }
 
-    try acc.flush(allocator, req);
+    if (try acc.flush(allocator, req)) |fault| return fault;
     return null;
 }
 
@@ -491,6 +629,7 @@ fn appendFunctionCall(
     idx: usize,
     pidx: usize,
     next_call_seq: *usize,
+    pending_calls: *PendingCalls,
 ) !?[]u8 {
     const name_val = fc.get("name") orelse return try std.fmt.allocPrint(allocator, "'contents[{d}].parts[{d}].functionCall.name' is required", .{ idx, pidx });
     const name = switch (name_val) {
@@ -507,9 +646,10 @@ fn appendFunctionCall(
         }
     }
     if (call_id.len == 0) {
+        try req.owned_strings.ensureUnusedCapacity(allocator, 1);
         const synth = try std.fmt.allocPrint(allocator, "call_{d}", .{next_call_seq.*});
         next_call_seq.* += 1;
-        try req.owned_strings.append(allocator, synth);
+        req.owned_strings.appendAssumeCapacity(synth);
         call_id = synth;
     }
 
@@ -517,19 +657,13 @@ fn appendFunctionCall(
     if (fc.get("args")) |av| {
         switch (av) {
             .null => {},
-            .object => {
-                var buf: std.ArrayList(u8) = .empty;
-                errdefer buf.deinit(allocator);
-                try json_text.appendValue(allocator, &buf, av);
-                const owned = try buf.toOwnedSlice(allocator);
-                try req.owned_strings.append(allocator, owned);
-                args_text = owned;
-            },
+            .object => args_text = try serializeOwnedValue(allocator, req, av),
             .string => |s| args_text = s,
             else => return try std.fmt.allocPrint(allocator, "'contents[{d}].parts[{d}].functionCall.args' must be an object", .{ idx, pidx }),
         }
     }
 
+    try pending_calls.push(allocator, name, call_id);
     try acc.calls.append(allocator, .{ .id = call_id, .name = name, .arguments = args_text });
     acc.has_any = true;
     return null;
@@ -541,6 +675,7 @@ fn appendFunctionResponse(
     fr: std.json.ObjectMap,
     idx: usize,
     pidx: usize,
+    pending_calls: *PendingCalls,
 ) !?[]u8 {
     var id_str: []const u8 = "";
     if (fr.get("id")) |v| switch (v) {
@@ -554,7 +689,13 @@ fn appendFunctionResponse(
         .string => |s| name_str = s,
         else => return try std.fmt.allocPrint(allocator, "'contents[{d}].parts[{d}].functionResponse.name' must be a string", .{ idx, pidx }),
     };
-    const tool_call_id = if (id_str.len > 0) id_str else name_str;
+    if (id_str.len == 0 and name_str.len == 0) {
+        return try std.fmt.allocPrint(allocator, "'contents[{d}].parts[{d}].functionResponse' requires a non-empty 'name' or 'id'", .{ idx, pidx });
+    }
+    const tool_call_id: []const u8 = if (id_str.len > 0) blk: {
+        pending_calls.markMatched(name_str, id_str);
+        break :blk id_str;
+    } else pending_calls.popByName(name_str) orelse name_str;
 
     var content: []const u8 = "";
     if (fr.get("response")) |rv| {
@@ -587,6 +728,9 @@ fn appendFunctionResponse(
         }
     }
 
+    if (req.messages.items.len >= request_parse.MAX_INPUT_ITEMS) {
+        return try std.fmt.allocPrint(allocator, "'contents' expands to more than {d} messages", .{request_parse.MAX_INPUT_ITEMS});
+    }
     try req.messages.append(allocator, .{
         .role = "tool",
         .tool_call_id = tool_call_id,
@@ -599,9 +743,18 @@ fn serializeOwnedValue(allocator: std.mem.Allocator, req: *ParsedRequest, val: s
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
     try json_text.appendValue(allocator, &buf, val);
+    try req.owned_strings.ensureUnusedCapacity(allocator, 1);
     const owned = try buf.toOwnedSlice(allocator);
-    try req.owned_strings.append(allocator, owned);
+    req.owned_strings.appendAssumeCapacity(owned);
     return owned;
+}
+
+fn validInlineMime(mime: []const u8) bool {
+    if (mime.len == 0) return false;
+    for (mime) |c| {
+        if (c <= 0x20 or c >= 0x7f or c == ';' or c == ',') return false;
+    }
+    return true;
 }
 
 fn appendInlineData(
@@ -614,12 +767,19 @@ fn appendInlineData(
     image_decoder: ?ImageUrlDecoder,
     vp: chat_mod.VisionPreproc,
 ) !?[]u8 {
+    // Once a prior media part has faulted, stop decoding immediately (zero base64 decode /
+    // DecodeGate acquisition on remaining parts; the request will 400 on `req.media_fault`).
+    if (req.media_fault != null) return null;
+
     const mime_val = inl.get("mimeType") orelse inl.get("mime_type") orelse
         return try std.fmt.allocPrint(allocator, "'contents[{d}].parts[{d}].inlineData.mimeType' is required", .{ idx, pidx });
     const mime = switch (mime_val) {
         .string => |s| if (s.len > 0) s else return try std.fmt.allocPrint(allocator, "'contents[{d}].parts[{d}].inlineData.mimeType' must be non-empty", .{ idx, pidx }),
         else => return try std.fmt.allocPrint(allocator, "'contents[{d}].parts[{d}].inlineData.mimeType' must be a string", .{ idx, pidx }),
     };
+    if (!validInlineMime(mime)) {
+        return try std.fmt.allocPrint(allocator, "'contents[{d}].parts[{d}].inlineData.mimeType' contains invalid MIME characters", .{ idx, pidx });
+    }
     const data_val = inl.get("data") orelse
         return try std.fmt.allocPrint(allocator, "'contents[{d}].parts[{d}].inlineData.data' is required", .{ idx, pidx });
     const data = switch (data_val) {
@@ -671,19 +831,21 @@ fn appendInlineData(
 
 fn parseTools(
     allocator: std.mem.Allocator,
-    req: *ParsedRequest,
     tools_val: std.json.Value,
     declared: *std.StringHashMap(void),
+    declared_tools: *std.ArrayList(DeclaredTool),
 ) !?[]u8 {
     const tools_arr = switch (tools_val) {
         .null => return null,
         .array => |a| a.items,
         else => return try std.fmt.allocPrint(allocator, "'tools' must be an array", .{}),
     };
+    if (tools_arr.len > request_parse.MAX_TOOLS) {
+        return try std.fmt.allocPrint(allocator, "'tools' may have at most {d} entries", .{request_parse.MAX_TOOLS});
+    }
 
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-    try out.append(allocator, '[');
+    // One request-wide SchemaVisitBudget across all functionDeclarations (`#322` parity).
+    var schema_budget: json_schema.SchemaVisitBudget = .{};
     var total_fns: usize = 0;
 
     for (tools_arr, 0..) |tool_val, ti| {
@@ -697,6 +859,9 @@ fn parseTools(
             .array => |a| a.items,
             else => return try std.fmt.allocPrint(allocator, "'tools[{d}].functionDeclarations' must be an array", .{ti}),
         };
+        if (decls.len > request_parse.MAX_TOOLS -| total_fns) {
+            return try std.fmt.allocPrint(allocator, "'tools' may declare at most {d} functions", .{request_parse.MAX_TOOLS});
+        }
         for (decls, 0..) |decl_val, di| {
             const decl = switch (decl_val) {
                 .object => |o| o,
@@ -736,47 +901,46 @@ fn parseTools(
                 else => return try std.fmt.allocPrint(allocator, "'tools[{d}].functionDeclarations[{d}].description' must be a string", .{ ti, di }),
             };
 
-            if (total_fns > 1) try out.append(allocator, ',');
-            try out.appendSlice(allocator, "{\"type\":\"function\",\"function\":{\"name\":");
-            try json_text.appendJsonString(allocator, &out, name);
-            try out.appendSlice(allocator, ",\"description\":");
-            try json_text.appendJsonString(allocator, &out, desc);
-            try out.appendSlice(allocator, ",\"parameters\":");
+            var entry_buf: std.ArrayList(u8) = .empty;
+            defer entry_buf.deinit(allocator);
+            try entry_buf.appendSlice(allocator, "{\"type\":\"function\",\"function\":{\"name\":");
+            try json_text.appendJsonString(allocator, &entry_buf, name);
+            try entry_buf.appendSlice(allocator, ",\"description\":");
+            try json_text.appendJsonString(allocator, &entry_buf, desc);
+            try entry_buf.appendSlice(allocator, ",\"parameters\":");
 
             if (decl.get("parametersJsonSchema") orelse decl.get("parameters_json_schema")) |pjs| {
                 switch (pjs) {
-                    .null => try out.appendSlice(allocator, "{\"type\":\"object\",\"properties\":{}}"),
+                    .null => try entry_buf.appendSlice(allocator, "{\"type\":\"object\",\"properties\":{}}"),
                     .object, .bool => {
-                        var budget: json_schema.SchemaVisitBudget = .{};
-                        if (!validateSchemaBudget(pjs, 0, &budget)) {
+                        if (!validateSchemaBudget(pjs, 0, &schema_budget)) {
                             return try std.fmt.allocPrint(allocator, "'tools[{d}].functionDeclarations[{d}].parametersJsonSchema' exceeds schema depth or size budget", .{ ti, di });
                         }
-                        try json_text.appendValue(allocator, &out, pjs);
+                        try json_text.appendValue(allocator, &entry_buf, pjs);
                     },
                     else => return try std.fmt.allocPrint(allocator, "'tools[{d}].functionDeclarations[{d}].parametersJsonSchema' must be a JSON schema object", .{ ti, di }),
                 }
             } else if (decl.get("parameters")) |legacy_p| {
                 switch (legacy_p) {
-                    .null => try out.appendSlice(allocator, "{\"type\":\"object\",\"properties\":{}}"),
+                    .null => try entry_buf.appendSlice(allocator, "{\"type\":\"object\",\"properties\":{}}"),
                     .object => {
-                        var budget: json_schema.SchemaVisitBudget = .{};
-                        if (!try appendNormalizedGeminiSchema(allocator, &out, legacy_p, 0, &budget)) {
-                            return try std.fmt.allocPrint(allocator, "'tools[{d}].functionDeclarations[{d}].parameters' exceeds schema depth or size budget", .{ ti, di });
+                        if (!try appendNormalizedGeminiSchema(allocator, &entry_buf, legacy_p, 0, &schema_budget)) {
+                            return try std.fmt.allocPrint(allocator, "'tools[{d}].functionDeclarations[{d}].parameters' is invalid or exceeds schema depth or size budget", .{ ti, di });
                         }
                     },
                     else => return try std.fmt.allocPrint(allocator, "'tools[{d}].functionDeclarations[{d}].parameters' must be a JSON schema object", .{ ti, di }),
                 }
             } else {
-                try out.appendSlice(allocator, "{\"type\":\"object\",\"properties\":{}}");
+                try entry_buf.appendSlice(allocator, "{\"type\":\"object\",\"properties\":{}}");
             }
-            try out.appendSlice(allocator, "}}");
+            try entry_buf.appendSlice(allocator, "}}");
+
+            try declared_tools.ensureUnusedCapacity(allocator, 1);
+            const entry_json = try entry_buf.toOwnedSlice(allocator);
+            declared_tools.appendAssumeCapacity(.{ .name = name, .json = entry_json });
         }
     }
 
-    if (total_fns > 0) {
-        try out.append(allocator, ']');
-        req.tools_json = try out.toOwnedSlice(allocator);
-    }
     return null;
 }
 
@@ -785,6 +949,7 @@ fn parseToolConfig(
     req: *ParsedRequest,
     val: std.json.Value,
     declared: *const std.StringHashMap(void),
+    allowed_set: *std.StringHashMap(void),
 ) !?[]u8 {
     const obj = switch (val) {
         .null => return null,
@@ -823,6 +988,12 @@ fn parseToolConfig(
             .array => |a| a.items,
             else => return try std.fmt.allocPrint(allocator, "'toolConfig.functionCallingConfig.allowedFunctionNames' must be an array", .{}),
         };
+        if (arr.len > request_parse.MAX_TOOLS) {
+            return try std.fmt.allocPrint(allocator, "'toolConfig.functionCallingConfig.allowedFunctionNames' may have at most {d} entries", .{request_parse.MAX_TOOLS});
+        }
+        if (choice == .none and arr.len > 0) {
+            return try std.fmt.allocPrint(allocator, "'toolConfig.functionCallingConfig.allowedFunctionNames' cannot be non-empty when mode is NONE", .{});
+        }
         for (arr, 0..) |item, i| {
             const name = switch (item) {
                 .string => |s| if (s.len > 0) s else return try std.fmt.allocPrint(allocator, "'toolConfig.functionCallingConfig.allowedFunctionNames[{d}]' must be a non-empty string", .{i}),
@@ -835,7 +1006,10 @@ fn parseToolConfig(
                     .{ i, name[0..@min(name.len, 64)] },
                 );
             }
-            try req.allowed_function_names.append(allocator, name);
+            const gop = try allowed_set.getOrPut(name);
+            if (!gop.found_existing) {
+                try req.allowed_function_names.append(allocator, name);
+            }
         }
     }
 
@@ -974,7 +1148,7 @@ fn parseGenerationConfig(
                     return try std.fmt.allocPrint(allocator, "'generationConfig.responseJsonSchema' exceeds schema depth or size budget", .{});
                 }
                 var buf: std.ArrayList(u8) = .empty;
-                errdefer buf.deinit(allocator);
+                defer buf.deinit(allocator);
                 try json_text.appendValue(allocator, &buf, rjs);
                 req.gen.response_schema_json = try buf.toOwnedSlice(allocator);
                 req.gen.response_json = true;
@@ -990,9 +1164,9 @@ fn parseGenerationConfig(
                 };
                 var budget: json_schema.SchemaVisitBudget = .{};
                 var buf: std.ArrayList(u8) = .empty;
-                errdefer buf.deinit(allocator);
+                defer buf.deinit(allocator);
                 if (!try appendNormalizedGeminiSchema(allocator, &buf, rs, 0, &budget)) {
-                    return try std.fmt.allocPrint(allocator, "'generationConfig.responseSchema' exceeds schema depth or size budget", .{});
+                    return try std.fmt.allocPrint(allocator, "'generationConfig.responseSchema' is invalid or exceeds schema depth or size budget", .{});
                 }
                 req.gen.response_schema_json = try buf.toOwnedSlice(allocator);
                 req.gen.response_json = true;
@@ -1029,9 +1203,12 @@ fn parseGenerationConfig(
                         if (s.len == 0) {
                             return try std.fmt.allocPrint(allocator, "'generationConfig.thinkingConfig.thinkingLevel' must be a non-empty string", .{});
                         }
-                        const lower = try std.ascii.allocLowerString(allocator, s);
-                        try req.owned_strings.append(allocator, lower);
-                        req.gen.thinking.level = lower;
+                        if (!std.ascii.eqlIgnoreCase(s, "THINKING_LEVEL_UNSPECIFIED")) {
+                            try req.owned_strings.ensureUnusedCapacity(allocator, 1);
+                            const lower = try std.ascii.allocLowerString(allocator, s);
+                            req.owned_strings.appendAssumeCapacity(lower);
+                            req.gen.thinking.level = lower;
+                        }
                     },
                     else => return try std.fmt.allocPrint(allocator, "'generationConfig.thinkingConfig.thinkingLevel' must be a string", .{}),
                 };
@@ -1099,7 +1276,8 @@ fn isSchemaListKey(key: []const u8) bool {
 }
 
 /// Recursively convert a legacy Gemini Schema (`"type": "OBJECT"`, `"STRING"`, `"nullable": true`,
-/// etc.) into standard JSON Schema, enforcing `json_schema.max_schema_depth` and `SchemaVisitBudget`.
+/// etc.) into standard JSON Schema, enforcing `json_schema.max_schema_depth` and `SchemaVisitBudget`
+/// across every branch (including non-object fallbacks and `"type"` lists).
 pub fn appendNormalizedGeminiSchema(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -1107,14 +1285,13 @@ pub fn appendNormalizedGeminiSchema(
     depth: usize,
     budget: *json_schema.SchemaVisitBudget,
 ) std.mem.Allocator.Error!bool {
+    if (val != .object) {
+        if (!validateSchemaBudget(val, depth, budget)) return false;
+        try json_text.appendValue(allocator, out, val);
+        return true;
+    }
     if (depth > json_schema.max_schema_depth or !budget.consume()) return false;
-    const obj = switch (val) {
-        .object => |o| o,
-        else => {
-            try json_text.appendValue(allocator, out, val);
-            return true;
-        },
-    };
+    const obj = val.object;
 
     const nullable_true: bool = if (obj.get("nullable")) |nv| switch (nv) {
         .bool => |b| b,
@@ -1141,6 +1318,7 @@ pub fn appendNormalizedGeminiSchema(
         if (std.mem.eql(u8, key, "type")) {
             switch (child) {
                 .string => |s| {
+                    if (depth + 1 > json_schema.max_schema_depth or !budget.consume()) return false;
                     const norm = normalizeGeminiTypeName(s);
                     if (nullable_true and !std.mem.eql(u8, norm, "null")) {
                         try out.append(allocator, '[');
@@ -1151,17 +1329,25 @@ pub fn appendNormalizedGeminiSchema(
                     }
                 },
                 .array => |arr| {
+                    if (depth + 1 > json_schema.max_schema_depth or !budget.consume()) return false;
+                    if (arr.items.len > json_schema.max_type_list_len) return false;
                     try out.append(allocator, '[');
                     for (arr.items, 0..) |item, i| {
                         if (i > 0) try out.append(allocator, ',');
                         switch (item) {
-                            .string => |s| try json_text.appendJsonString(allocator, out, normalizeGeminiTypeName(s)),
-                            else => try json_text.appendValue(allocator, out, item),
+                            .string => |s| {
+                                if (depth + 2 > json_schema.max_schema_depth or !budget.consume()) return false;
+                                try json_text.appendJsonString(allocator, out, normalizeGeminiTypeName(s));
+                            },
+                            else => return false,
                         }
                     }
                     try out.append(allocator, ']');
                 },
-                else => try json_text.appendValue(allocator, out, child),
+                else => {
+                    if (!validateSchemaBudget(child, depth + 1, budget)) return false;
+                    try json_text.appendValue(allocator, out, child);
+                },
             }
         } else if (isSchemaMapKey(key)) {
             switch (child) {
@@ -1179,21 +1365,28 @@ pub fn appendNormalizedGeminiSchema(
                     }
                     try out.append(allocator, '}');
                 },
-                else => try json_text.appendValue(allocator, out, child),
+                else => {
+                    if (!validateSchemaBudget(child, depth + 1, budget)) return false;
+                    try json_text.appendValue(allocator, out, child);
+                },
             }
         } else if (isSchemaSingleKey(key)) {
             if (!try appendNormalizedGeminiSchema(allocator, out, child, depth + 1, budget)) return false;
         } else if (isSchemaListKey(key)) {
             switch (child) {
                 .array => |arr| {
+                    if (depth + 1 > json_schema.max_schema_depth or !budget.consume()) return false;
                     try out.append(allocator, '[');
                     for (arr.items, 0..) |item, i| {
                         if (i > 0) try out.append(allocator, ',');
-                        if (!try appendNormalizedGeminiSchema(allocator, out, item, depth + 1, budget)) return false;
+                        if (!try appendNormalizedGeminiSchema(allocator, out, item, depth + 2, budget)) return false;
                     }
                     try out.append(allocator, ']');
                 },
-                else => try json_text.appendValue(allocator, out, child),
+                else => {
+                    if (!validateSchemaBudget(child, depth + 1, budget)) return false;
+                    try json_text.appendValue(allocator, out, child);
+                },
             }
         } else {
             if (!validateSchemaBudget(child, depth + 1, budget)) return false;
@@ -1218,8 +1411,12 @@ pub const UsageMetadata = struct {
     completion_tokens: u32,
     thoughts_tokens: u32 = 0,
 
+    pub fn clampedThoughtsTokens(self: UsageMetadata) u32 {
+        return @min(self.thoughts_tokens, self.completion_tokens);
+    }
+
     pub fn candidatesTokens(self: UsageMetadata) u32 {
-        return self.completion_tokens -| self.thoughts_tokens;
+        return self.completion_tokens - self.clampedThoughtsTokens();
     }
 
     pub fn totalTokens(self: UsageMetadata) u32 {
@@ -1247,6 +1444,7 @@ pub const ChunkSpec = struct {
 
 fn appendUsageMetadata(allocator: std.mem.Allocator, out: *std.ArrayList(u8), u: UsageMetadata) !void {
     const cached = @min(u.cached_tokens, u.prompt_tokens);
+    const thoughts = u.clampedThoughtsTokens();
     const candidates = u.candidatesTokens();
     const total = u.totalTokens();
     var num_buf: [32]u8 = undefined;
@@ -1259,9 +1457,9 @@ fn appendUsageMetadata(allocator: std.mem.Allocator, out: *std.ArrayList(u8), u:
     }
     try out.appendSlice(allocator, ",\"candidatesTokenCount\":");
     try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{candidates}) catch unreachable);
-    if (u.thoughts_tokens > 0) {
+    if (thoughts > 0) {
         try out.appendSlice(allocator, ",\"thoughtsTokenCount\":");
-        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{u.thoughts_tokens}) catch unreachable);
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{thoughts}) catch unreachable);
     }
     try out.appendSlice(allocator, ",\"totalTokenCount\":");
     try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{total}) catch unreachable);
@@ -1271,9 +1469,15 @@ fn appendUsageMetadata(allocator: std.mem.Allocator, out: *std.ArrayList(u8), u:
 fn appendFunctionCallArgs(allocator: std.mem.Allocator, out: *std.ArrayList(u8), raw_args: []const u8) !void {
     const trimmed = std.mem.trim(u8, raw_args, " \t\r\n");
     if (trimmed.len >= 2 and trimmed[0] == '{') {
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{ .parse_numbers = false }) catch {
-            try out.appendSlice(allocator, "{}");
-            return;
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{
+            .parse_numbers = false,
+            .duplicate_field_behavior = .use_last,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try out.appendSlice(allocator, "{}");
+                return;
+            },
         };
         defer parsed.deinit();
         switch (parsed.value) {
@@ -1569,11 +1773,11 @@ test "parseRequest handles user-role functionResponse objects and legacy upperca
     };
 
     try testing.expectEqual(@as(usize, 3), req.messages.items.len);
-    // Synthesized call id when omitted.
+    // Synthesized call id when omitted, correlated to the matching ID-less functionResponse.
     try testing.expectEqualStrings("call_1", req.messages.items[1].tool_calls.?[0].id);
     // Multi-key response object serialized as JSON.
     try testing.expectEqualStrings("tool", req.messages.items[2].role);
-    try testing.expectEqualStrings("get_weather", req.messages.items[2].tool_call_id.?);
+    try testing.expectEqualStrings("call_1", req.messages.items[2].tool_call_id.?);
     try testing.expect(std.mem.indexOf(u8, req.messages.items[2].content, "\"temp_c\":31") != null);
 
     // Normalized legacy Gemini types (lowercase + nullable array).
@@ -1762,4 +1966,482 @@ test "formatChunk, formatNonStreamingResponse, and formatCountTokensResponse emi
     const ct = try formatCountTokensResponse(a, 77);
     defer a.free(ct);
     try testing.expectEqualStrings("{\"totalTokens\":77}", ct);
+}
+
+fn expectParseFault(body: []const u8, substr: ?[]const u8) !void {
+    var tp = try parseTestRequest(body, null);
+    defer tp.deinit();
+    switch (tp.outcome) {
+        .ok => return error.ExpectedFault,
+        .fault => |f| if (substr) |want| {
+            try testing.expect(std.mem.indexOf(u8, f, want) != null);
+        },
+    }
+}
+
+test "appendNormalizedGeminiSchema and parseTools enforce depth, type list cap, and shared visit budget" {
+    const a = testing.allocator;
+
+    // 1. Non-object `items` (isSchemaSingleKey) nesting deeper than max_schema_depth -> 400.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "{\"contents\":[{\"parts\":[{\"text\":\"x\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"f\",\"parameters\":{\"type\":\"ARRAY\",\"items\":");
+        for (0..json_schema.max_schema_depth + 4) |_| try buf.append(a, '[');
+        try buf.append(a, '1');
+        for (0..json_schema.max_schema_depth + 4) |_| try buf.append(a, ']');
+        try buf.appendSlice(a, "}}]}]}");
+        try expectParseFault(buf.items, "budget");
+    }
+
+    // 2. Non-object `items` wide array exceeding SchemaVisitBudget -> 400.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "{\"contents\":[{\"parts\":[{\"text\":\"x\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"f\",\"parameters\":{\"type\":\"ARRAY\",\"items\":[");
+        for (0..json_schema.max_schema_visits + 8) |i| {
+            if (i > 0) try buf.append(a, ',');
+            try buf.append(a, '1');
+        }
+        try buf.appendSlice(a, "]}}]}]}");
+        try expectParseFault(buf.items, "budget");
+    }
+
+    // 3. `"type"` array exceeding max_type_list_len and non-string items -> 400.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "{\"contents\":[{\"parts\":[{\"text\":\"x\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"f\",\"parameters\":{\"type\":[");
+        for (0..json_schema.max_type_list_len + 1) |i| {
+            if (i > 0) try buf.append(a, ',');
+            try buf.appendSlice(a, "\"STRING\"");
+        }
+        try buf.appendSlice(a, "]}}]}]}");
+        try expectParseFault(buf.items, "parameters");
+    }
+    try expectParseFault(
+        "{\"contents\":[{\"parts\":[{\"text\":\"x\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"f\",\"parameters\":{\"type\":[\"STRING\",123]}}]}]}",
+        "parameters",
+    );
+
+    // 4. Non-string/non-array `"type"`, non-object `properties`, non-array `anyOf` deep subtrees -> 400.
+    inline for (.{ "type", "properties", "anyOf" }) |kw| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "{\"contents\":[{\"parts\":[{\"text\":\"x\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"f\",\"parameters\":{\"" ++ kw ++ "\":");
+        for (0..json_schema.max_schema_depth + 4) |_| try buf.appendSlice(a, if (std.mem.eql(u8, kw, "properties")) "[" else "{\"a\":");
+        try buf.append(a, '1');
+        for (0..json_schema.max_schema_depth + 4) |_| try buf.append(a, if (std.mem.eql(u8, kw, "properties")) ']' else '}');
+        try buf.appendSlice(a, "}}]}]}");
+        try expectParseFault(buf.items, "budget");
+    }
+
+    // 5. Shared request-wide SchemaVisitBudget across multiple functionDeclarations -> 400.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "{\"contents\":[{\"parts\":[{\"text\":\"x\"}]}],\"tools\":[{\"functionDeclarations\":[");
+        // 20 tools x ~250 nodes each = ~5000 visits (> 4096), while each individual tool is well under 4096.
+        for (0..20) |ti| {
+            if (ti > 0) try buf.append(a, ',');
+            try buf.print(a, "{{\"name\":\"f_{d}\",\"parameters\":{{\"type\":\"OBJECT\",\"properties\":{{", .{ti});
+            for (0..120) |pi| {
+                if (pi > 0) try buf.append(a, ',');
+                try buf.print(a, "\"p{d}\":{{\"type\":\"STRING\"}}", .{pi});
+            }
+            try buf.appendSlice(a, "}}}");
+        }
+        try buf.appendSlice(a, "]}]}");
+        try expectParseFault(buf.items, "budget");
+    }
+}
+
+test "parseRequest enforces DoS caps on total parts, expanded messages, tools, and allowedFunctionNames" {
+    const a = testing.allocator;
+
+    // 1. Single content item with > MAX_INPUT_ITEMS parts -> 400.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "{\"contents\":[{\"role\":\"user\",\"parts\":[");
+        for (0..request_parse.MAX_INPUT_ITEMS + 1) |i| {
+            if (i > 0) try buf.append(a, ',');
+            try buf.appendSlice(a, "{\"functionResponse\":{\"name\":\"f\",\"response\":\"ok\"}}");
+        }
+        try buf.appendSlice(a, "]}]}");
+        try expectParseFault(buf.items, "total parts");
+    }
+
+    // 2. Expanded messages exceeding MAX_INPUT_ITEMS (systemInstruction + MAX_INPUT_ITEMS turns) -> 400.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "{\"systemInstruction\":\"sys\",\"contents\":[");
+        for (0..request_parse.MAX_INPUT_ITEMS) |i| {
+            if (i > 0) try buf.append(a, ',');
+            try buf.appendSlice(a, "{\"role\":\"user\",\"parts\":[{\"text\":\"x\"}]}");
+        }
+        try buf.appendSlice(a, "]}");
+        try expectParseFault(buf.items, "messages");
+    }
+
+    // 3. tools_arr.len > MAX_TOOLS -> 400.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "{\"contents\":[{\"parts\":[{\"text\":\"x\"}]}],\"tools\":[");
+        for (0..request_parse.MAX_TOOLS + 1) |i| {
+            if (i > 0) try buf.append(a, ',');
+            try buf.appendSlice(a, "{}");
+        }
+        try buf.appendSlice(a, "]}");
+        try expectParseFault(buf.items, "'tools' may have at most");
+    }
+
+    // 4. allowedFunctionNames.len > MAX_TOOLS -> 400.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "{\"contents\":[{\"parts\":[{\"text\":\"x\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"f\"}]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\",\"allowedFunctionNames\":[");
+        for (0..request_parse.MAX_TOOLS + 1) |i| {
+            if (i > 0) try buf.append(a, ',');
+            try buf.appendSlice(a, "\"f\"");
+        }
+        try buf.appendSlice(a, "]}}}");
+        try expectParseFault(buf.items, "allowedFunctionNames");
+    }
+}
+
+test "parseRequest filters tools_json by allowedFunctionNames and refuses NONE with allowedFunctionNames" {
+    const tools_prefix =
+        \\{"contents":[{"parts":[{"text":"hi"}]}],
+        \\ "tools":[{"functionDeclarations":[
+        \\   {"name":"read_file","description":"r"},
+        \\   {"name":"grep","description":"g"},
+        \\   {"name":"write_file","description":"w"},
+        \\   {"name":"bash","description":"b"}
+        \\ ]}],
+    ;
+
+    // Multi-tool ANY subset (out-of-order + duplicate): filters tools_json in declaration order, keeps .required.
+    {
+        const body = tools_prefix ++
+            \\"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["bash","read_file","read_file"]}}}
+        ;
+        var tp = try parseTestRequest(body, null);
+        defer tp.deinit();
+        const req = switch (tp.outcome) {
+            .ok => |*r| r,
+            .fault => return error.UnexpectedFault,
+        };
+        try testing.expectEqualDeep(tool_calls_mod.ToolChoice.required, req.tool_choice);
+        try testing.expectEqual(@as(usize, 2), req.allowed_function_names.items.len);
+        const tj = req.tools_json.?;
+        const pos_read = std.mem.indexOf(u8, tj, "\"name\":\"read_file\"") orelse return error.MissingAllowedTool;
+        const pos_bash = std.mem.indexOf(u8, tj, "\"name\":\"bash\"") orelse return error.MissingAllowedTool;
+        try testing.expect(pos_read < pos_bash);
+        try testing.expect(std.mem.indexOf(u8, tj, "\"name\":\"grep\"") == null);
+        try testing.expect(std.mem.indexOf(u8, tj, "\"name\":\"write_file\"") == null);
+    }
+
+    // Deduplicated single-tool ANY subset -> .named forced tool choice + filtered tools_json.
+    {
+        const body = tools_prefix ++
+            \\"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["grep","grep"]}}}
+        ;
+        var tp = try parseTestRequest(body, null);
+        defer tp.deinit();
+        const req = switch (tp.outcome) {
+            .ok => |*r| r,
+            .fault => return error.UnexpectedFault,
+        };
+        try testing.expectEqualDeep(tool_calls_mod.ToolChoice{ .named = "grep" }, req.tool_choice);
+        const tj = req.tools_json.?;
+        try testing.expect(std.mem.indexOf(u8, tj, "\"name\":\"grep\"") != null);
+        try testing.expect(std.mem.indexOf(u8, tj, "\"name\":\"read_file\"") == null);
+    }
+
+    // AUTO and VALIDATED subsets: keep .auto and expose ONLY the allowed tools.
+    inline for (.{ "AUTO", "VALIDATED" }) |mode| {
+        const body = tools_prefix ++
+            \\"toolConfig":{"functionCallingConfig":{"mode":"
+        ++ mode ++
+            \\","allowedFunctionNames":["write_file"]}}}
+        ;
+        var tp = try parseTestRequest(body, null);
+        defer tp.deinit();
+        const req = switch (tp.outcome) {
+            .ok => |*r| r,
+            .fault => return error.UnexpectedFault,
+        };
+        try testing.expectEqualDeep(tool_calls_mod.ToolChoice.auto, req.tool_choice);
+        const tj = req.tools_json.?;
+        try testing.expect(std.mem.indexOf(u8, tj, "\"name\":\"write_file\"") != null);
+        try testing.expect(std.mem.indexOf(u8, tj, "\"name\":\"bash\"") == null);
+        try testing.expect(std.mem.indexOf(u8, tj, "\"name\":\"read_file\"") == null);
+    }
+
+    // Unknown function name -> 400 naming the unknown function.
+    try expectParseFault(
+        tools_prefix ++ "\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"AUTO\",\"allowedFunctionNames\":[\"no_such_tool\"]}}}",
+        "no_such_tool",
+    );
+
+    // NONE + non-empty allowedFunctionNames -> 400 naming allowedFunctionNames.
+    try expectParseFault(
+        tools_prefix ++ "\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"NONE\",\"allowedFunctionNames\":[\"read_file\"]}}}",
+        "allowedFunctionNames",
+    );
+}
+
+test "parseRequest correlates ID-less functionResponse FIFO per name and rejects empty response or user functionCall" {
+    // Repeated calls to same function name without IDs correlate FIFO to call_1, call_2, call_3.
+    {
+        const body =
+            \\{
+            \\  "contents": [
+            \\    {"role": "user", "parts": [{"text": "check"}]},
+            \\    {
+            \\      "role": "model",
+            \\      "parts": [
+            \\        {"functionCall": {"name": "read_file", "args": {"path": "a"}}},
+            \\        {"functionCall": {"name": "grep", "args": {"q": "x"}}},
+            \\        {"functionCall": {"name": "read_file", "args": {"path": "b"}}}
+            \\      ]
+            \\    },
+            \\    {
+            \\      "role": "user",
+            \\      "parts": [
+            \\        {"functionResponse": {"name": "read_file", "response": {"output": "first"}}},
+            \\        {"functionResponse": {"name": "grep", "response": {"output": "mid"}}},
+            \\        {"functionResponse": {"name": "read_file", "response": {"output": "second"}}}
+            \\      ]
+            \\    }
+            \\  ]
+            \\}
+        ;
+        var tp = try parseTestRequest(body, null);
+        defer tp.deinit();
+        const req = switch (tp.outcome) {
+            .ok => |*r| r,
+            .fault => return error.UnexpectedFault,
+        };
+        try testing.expectEqual(@as(usize, 5), req.messages.items.len);
+        const tcs = req.messages.items[1].tool_calls.?;
+        try testing.expectEqualStrings("call_1", tcs[0].id);
+        try testing.expectEqualStrings("call_2", tcs[1].id);
+        try testing.expectEqualStrings("call_3", tcs[2].id);
+        try testing.expectEqualStrings("call_1", req.messages.items[2].tool_call_id.?);
+        try testing.expectEqualStrings("first", req.messages.items[2].content);
+        try testing.expectEqualStrings("call_2", req.messages.items[3].tool_call_id.?);
+        try testing.expectEqualStrings("mid", req.messages.items[3].content);
+        try testing.expectEqualStrings("call_3", req.messages.items[4].tool_call_id.?);
+        try testing.expectEqualStrings("second", req.messages.items[4].content);
+    }
+
+    // Explicit id consumes its matching entry so a later ID-less response gets the remaining call.
+    {
+        const body =
+            \\{
+            \\  "contents": [
+            \\    {"role": "model", "parts": [
+            \\      {"functionCall": {"id": "fc_1", "name": "read_file", "args": {}}},
+            \\      {"functionCall": {"id": "fc_2", "name": "read_file", "args": {}}}
+            \\    ]},
+            \\    {"role": "user", "parts": [
+            \\      {"functionResponse": {"id": "fc_1", "name": "read_file", "response": {"output": "one"}}},
+            \\      {"functionResponse": {"name": "read_file", "response": {"output": "two"}}}
+            \\    ]}
+            \\  ]
+            \\}
+        ;
+        var tp = try parseTestRequest(body, null);
+        defer tp.deinit();
+        const req = switch (tp.outcome) {
+            .ok => |*r| r,
+            .fault => return error.UnexpectedFault,
+        };
+        try testing.expectEqualStrings("fc_1", req.messages.items[1].tool_call_id.?);
+        try testing.expectEqualStrings("fc_2", req.messages.items[2].tool_call_id.?);
+    }
+
+    // Missing/empty both id and name on functionResponse -> 400.
+    try expectParseFault(
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"response\":{\"output\":\"x\"}}}]}]}",
+        "functionResponse",
+    );
+    try expectParseFault(
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"id\":\"\",\"name\":\"\",\"response\":{\"output\":\"x\"}}}]}]}",
+        "functionResponse",
+    );
+
+    // functionCall under role "user" or "system" -> 400.
+    try expectParseFault(
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"functionCall\":{\"name\":\"f\",\"args\":{}}}]}]}",
+        "functionCall",
+    );
+    try expectParseFault(
+        "{\"contents\":[{\"role\":\"system\",\"parts\":[{\"functionCall\":{\"name\":\"f\",\"args\":{}}}]}]}",
+        "functionCall",
+    );
+}
+
+var counting_decoder_calls: usize = 0;
+
+fn countingFailingImageDecoder(
+    _: std.mem.Allocator,
+    _: *std.ArrayList(chat_mod.ImageData),
+    _: []const u8,
+    _: chat_mod.VisionPreproc,
+) ?[]const u8 {
+    counting_decoder_calls += 1;
+    return "corrupt image bytes";
+}
+
+test "appendInlineData short-circuits after first media_fault and rejects invalid MIME syntax" {
+    // 1. After an unsupported MIME sets media_fault, subsequent inlineData parts do not invoke decoder.
+    counting_decoder_calls = 0;
+    {
+        const body =
+            \\{"contents":[{"role":"user","parts":[
+            \\  {"inlineData":{"mimeType":"application/pdf","data":"AAAA"}},
+            \\  {"inlineData":{"mimeType":"image/png","data":"AAAA"}},
+            \\  {"inlineData":{"mimeType":"image/png","data":"BBBB"}}
+            \\]}]}
+        ;
+        var tp = try parseTestRequest(body, countingFailingImageDecoder);
+        defer tp.deinit();
+        const req = switch (tp.outcome) {
+            .ok => |*r| r,
+            .fault => return error.UnexpectedFault,
+        };
+        try testing.expect(req.media_fault != null);
+        try testing.expectEqual(@as(usize, 0), counting_decoder_calls);
+    }
+
+    // 2. After first image decode fails, subsequent images do not invoke decoder.
+    counting_decoder_calls = 0;
+    {
+        const body =
+            \\{"contents":[{"role":"user","parts":[
+            \\  {"inlineData":{"mimeType":"image/png","data":"AAAA"}},
+            \\  {"inlineData":{"mimeType":"image/png","data":"BBBB"}},
+            \\  {"inlineData":{"mimeType":"image/png","data":"CCCC"}}
+            \\]}]}
+        ;
+        var tp = try parseTestRequest(body, countingFailingImageDecoder);
+        defer tp.deinit();
+        const req = switch (tp.outcome) {
+            .ok => |*r| r,
+            .fault => return error.UnexpectedFault,
+        };
+        try testing.expect(req.media_fault != null);
+        try testing.expectEqual(@as(usize, 1), counting_decoder_calls);
+    }
+
+    // 3. Invalid MIME characters (`;`, `,`, whitespace, control bytes) -> 400 fault.
+    const bad_mimes = [_][]const u8{
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png;charset=utf-8\",\"data\":\"AA==\"}}]}]}",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png,extra\",\"data\":\"AA==\"}}]}]}",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"inlineData\":{\"mimeType\":\"image/ png\",\"data\":\"AA==\"}}]}]}",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\\r\\n\",\"data\":\"AA==\"}}]}]}",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\\u0000\",\"data\":\"AA==\"}}]}]}",
+    };
+    for (bad_mimes) |body| {
+        try expectParseFault(body, "mimeType");
+    }
+}
+
+test "parseRequest treats THINKING_LEVEL_UNSPECIFIED as unset" {
+    inline for (.{ "THINKING_LEVEL_UNSPECIFIED", "thinking_level_unspecified" }) |lvl| {
+        const body = "{\"contents\":[{\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":\"" ++ lvl ++ "\"}}}";
+        var tp = try parseTestRequest(body, null);
+        defer tp.deinit();
+        const req = switch (tp.outcome) {
+            .ok => |*r| r,
+            .fault => return error.UnexpectedFault,
+        };
+        try testing.expect(req.gen.thinking.present);
+        try testing.expect(req.gen.thinking.level == null);
+    }
+}
+
+test "formatChunk preserves last value for duplicate functionCall arg keys, propagates OOM, and clamps thoughtsTokenCount" {
+    const a = testing.allocator;
+
+    // Duplicate keys preserve last value instead of collapsing args to `{}`.
+    const dup_calls = [_]FunctionCallPart{.{
+        .id = "call_1",
+        .name = "read_file",
+        .arguments = "{\"path\":\"a.zig\",\"path\":\"b.zig\"}",
+    }};
+    const dup_chunk = try formatChunk(a, .{ .tool_calls = &dup_calls });
+    defer a.free(dup_chunk);
+    try testing.expectEqualStrings(
+        "{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_1\",\"name\":\"read_file\",\"args\":{\"path\":\"b.zig\"}}}]}}]}",
+        dup_chunk,
+    );
+
+    // OOM inside appendFunctionCallArgs propagates error.OutOfMemory rather than collapsing to `{}`.
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+        var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try testing.expectError(error.OutOfMemory, appendFunctionCallArgs(failing.allocator(), &out, "{\"k\":\"v\"}"));
+    }
+
+    // thoughts_tokens > completion_tokens clamps thoughtsTokenCount to preserve exact sum identity.
+    const clamped = try formatChunk(a, .{
+        .finish_reason = "STOP",
+        .usage = .{ .prompt_tokens = 100, .cached_tokens = 150, .completion_tokens = 10, .thoughts_tokens = 18 },
+    });
+    defer a.free(clamped);
+    try testing.expectEqualStrings(
+        "{\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":100,\"cachedContentTokenCount\":100,\"candidatesTokenCount\":0,\"thoughtsTokenCount\":10,\"totalTokenCount\":110}}",
+        clamped,
+    );
+
+    // Zero completion_tokens with positive thoughts_tokens clamps to 0 and omits thoughtsTokenCount.
+    const zero_comp = try formatChunk(a, .{
+        .finish_reason = "STOP",
+        .usage = .{ .prompt_tokens = 50, .completion_tokens = 0, .thoughts_tokens = 5 },
+    });
+    defer a.free(zero_comp);
+    try testing.expectEqualStrings(
+        "{\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":0,\"totalTokenCount\":50}}",
+        zero_comp,
+    );
+}
+
+test "parseRequest leaks zero memory on OOM across ownership transfers" {
+    const body =
+        \\{
+        \\  "systemInstruction": {"parts": [{"text": "s1"}, {"text": "s2"}]},
+        \\  "contents": [
+        \\    {"role": "user", "parts": [{"text": "t1"}, {"text": "t2"}, {"inlineData": {"mimeType": "image/png", "data": "AA=="}}]},
+        \\    {"role": "model", "parts": [
+        \\      {"thought": true, "text": "r1"},
+        \\      {"thought": true, "text": "r2"},
+        \\      {"functionCall": {"name": "read_file", "args": {"path": "a.zig"}}}
+        \\    ]},
+        \\    {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"k": 1, "m": 2}}}]}
+        \\  ],
+        \\  "tools": [{"functionDeclarations": [{"name": "read_file", "parameters": {"type": "OBJECT"}}]}],
+        \\  "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["read_file"]}},
+        \\  "generationConfig": {"responseSchema": {"type": "OBJECT"}, "thinkingConfig": {"thinkingLevel": "LOW"}}
+        \\}
+    ;
+    var doc = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{ .parse_numbers = false });
+    defer doc.deinit();
+
+    const Run = struct {
+        fn call(alloc: std.mem.Allocator, root: std.json.ObjectMap) !void {
+            var outcome = try parseRequest(alloc, root, stubImageDecoder, .{});
+            switch (outcome) {
+                .ok => |*r| r.deinit(),
+                .fault => |f| alloc.free(f),
+            }
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Run.call, .{doc.value.object});
 }

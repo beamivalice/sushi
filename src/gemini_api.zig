@@ -78,6 +78,7 @@ fn resolveGeminiThinking(
         if (b == 0) {
             out.enable = false;
             out.budget = -1;
+            out.template = null;
         } else if (b > 0) {
             out.enable = true;
             out.budget = b;
@@ -188,12 +189,17 @@ fn prepareGeminiPrompt(
             try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
             return false;
         };
-        out.effort_notice = try request_policy.holdEffortNotice(allocator, stream, request_policy.effortModelName(lm), cfg);
         effort_cfg = cfg;
     }
 
     const thinking = resolveGeminiThinking(out.req.gen.thinking, effort_cfg, config, &effort_snap);
     if (!try request_policy.checkThinkingSupport(allocator, stream, lm, &effort_snap, thinking.enable, false)) return false;
+    // Do not arm X-Sushi-Effort-Notice when thinkingBudget == 0 disabled thinking.
+    if (thinking.enable) {
+        if (effort_cfg) |cfg| {
+            out.effort_notice = try request_policy.holdEffortNotice(allocator, stream, request_policy.effortModelName(lm), cfg);
+        }
+    }
 
     // Structured JSON output (`responseMimeType: "application/json"` + optional schema).
     const has_schema = out.req.gen.response_json;
@@ -210,13 +216,16 @@ fn prepareGeminiPrompt(
         defer allocator.free(schema_instruction);
 
         if (out.messages.items.len > 0 and std.mem.eql(u8, out.messages.items[0].role, "system")) {
+            try out.extra_strings.ensureUnusedCapacity(allocator, 1);
             const combined = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ out.messages.items[0].content, schema_instruction });
-            try out.extra_strings.append(allocator, combined);
+            out.extra_strings.appendAssumeCapacity(combined);
             out.messages.items[0].content = combined;
         } else {
+            try out.extra_strings.ensureUnusedCapacity(allocator, 1);
+            try out.messages.ensureUnusedCapacity(allocator, 1);
             const owned_inst = try allocator.dupe(u8, schema_instruction);
-            try out.extra_strings.append(allocator, owned_inst);
-            try out.messages.insert(allocator, 0, .{ .role = "system", .content = owned_inst });
+            out.extra_strings.appendAssumeCapacity(owned_inst);
+            out.messages.insertAssumeCapacity(0, .{ .role = "system", .content = owned_inst });
         }
     }
 
@@ -578,9 +587,11 @@ fn handleGeminiNonStreaming(
         if (settled.reply) |tool_reply| {
             visible_text = tool_reply.preamble;
             for (tool_reply.calls) |tc| {
+                try call_ids.ensureUnusedCapacity(allocator, 1);
+                try call_parts.ensureUnusedCapacity(allocator, 1);
                 const tc_id = try io_util.callId(stream.io, allocator, "call");
-                try call_ids.append(allocator, tc_id);
-                try call_parts.append(allocator, .{ .id = tc_id, .name = tc.name, .arguments = tc.arguments });
+                call_ids.appendAssumeCapacity(tc_id);
+                call_parts.appendAssumeCapacity(.{ .id = tc_id, .name = tc.name, .arguments = tc.arguments });
             }
             finish_reason = reply_mod.toolCallFinishReason(finish_reason);
         } else {
@@ -838,9 +849,11 @@ const GeminiSink = struct {
             ids.deinit(self.allocator);
         }
         for (calls) |tc| {
+            try ids.ensureUnusedCapacity(self.allocator, 1);
+            try parts.ensureUnusedCapacity(self.allocator, 1);
             const id = try io_util.callId(self.stream.io, self.allocator, "call");
-            try ids.append(self.allocator, id);
-            try parts.append(self.allocator, .{ .id = id, .name = tc.name, .arguments = tc.arguments });
+            ids.appendAssumeCapacity(id);
+            parts.appendAssumeCapacity(.{ .id = id, .name = tc.name, .arguments = tc.arguments });
         }
         const chunk = try gemini.formatChunk(self.allocator, .{
             .tool_calls = parts.items,
@@ -1222,5 +1235,42 @@ test "gemini_api: invalid JSON, bad contents, unsupported MIME, and bad alt retu
         try testing.expectEqual(@as(i64, 400), err_obj.get("code").?.integer);
         try testing.expectEqualStrings("INVALID_ARGUMENT", err_obj.get("status").?.string);
         try testing.expect(err_obj.get("message").?.string.len > 0);
+    }
+}
+
+test "gemini_api: thinkingBudget 0 suppresses X-Sushi-Effort-Notice and THINKING_LEVEL_UNSPECIFIED succeeds" {
+    if (!effort_mod.Family.qwen4_exp.built()) return error.SkipZigTest;
+    var f: GeminiFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.cfg.model_type = "qwen4_exp";
+    f.cfg.gen_enable_thinking = true;
+
+    // 1. Rerouted thinkingLevel (HIGH -> xhigh on qwen4_exp) with thinking enabled arms X-Sushi-Effort-Notice.
+    {
+        const body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":\"HIGH\"}}}";
+        const raw = try f.runRequest("/v1beta/models/org/local-model:countTokens", body, .count_tokens, null);
+        defer testing.allocator.free(raw);
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+        try testing.expect(std.mem.indexOf(u8, raw, "\r\nX-Sushi-Effort-Notice: ") != null);
+    }
+
+    // 2. Combining rerouted thinkingLevel with thinkingBudget 0 disables thinking and does NOT arm X-Sushi-Effort-Notice.
+    {
+        const body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":\"HIGH\",\"thinkingBudget\":0}}}";
+        const raw = try f.runRequest("/v1beta/models/org/local-model:countTokens", body, .count_tokens, null);
+        defer testing.allocator.free(raw);
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+        try testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Effort-Notice") == null);
+        try testing.expect(std.mem.indexOf(u8, http.responseBody(raw), "effort_notice") == null);
+    }
+
+    // 3. Standard proto3 THINKING_LEVEL_UNSPECIFIED acts as unset and succeeds with 200.
+    {
+        const body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":\"THINKING_LEVEL_UNSPECIFIED\"}}}";
+        const raw = try f.runRequest("/v1beta/models/org/local-model:countTokens", body, .count_tokens, null);
+        defer testing.allocator.free(raw);
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+        try testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Effort-Notice") == null);
     }
 }

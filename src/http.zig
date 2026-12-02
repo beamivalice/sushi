@@ -16,11 +16,11 @@ pub const jsonEscape = json_text.jsonEscape;
 /// or Gemini's `{"error":{"code":N,"message":...,"status":"..."}}`.
 pub const Api = enum { openai, anthropic, gemini };
 
-/// The one predicate of a request's API: `/v1/messages` is Anthropic's, `/v1beta/models/` is Gemini's,
+/// The one predicate of a request's API: `/v1/messages` is Anthropic's, `/v1beta/models` is Gemini's,
 /// their 401 and 404 included.
 pub fn apiOfPath(path: []const u8) Api {
     if (std.mem.eql(u8, path, "/v1/messages") or std.mem.startsWith(u8, path, "/v1/messages/")) return .anthropic;
-    if (std.mem.startsWith(u8, path, "/v1beta/models/")) return .gemini;
+    if (std.mem.eql(u8, path, "/v1beta/models") or std.mem.startsWith(u8, path, "/v1beta/models/")) return .gemini;
     return .openai;
 }
 
@@ -503,6 +503,7 @@ test "an error envelope is the same bytes in every frame and API" {
 }
 
 test "apiOfPath and geminiErrorStatus classify Gemini routes and gRPC status codes" {
+    try testing.expectEqual(Api.gemini, apiOfPath("/v1beta/models"));
     try testing.expectEqual(Api.gemini, apiOfPath("/v1beta/models/local:generateContent"));
     try testing.expectEqual(Api.gemini, apiOfPath("/v1beta/models/org/repo:streamGenerateContent"));
     try testing.expectEqual(Api.anthropic, apiOfPath("/v1/messages"));

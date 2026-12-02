@@ -1670,17 +1670,37 @@ pub const KeepaliveStyle = enum { sse_comment, anthropic_ping, none };
 /// `TypeError: terminated`). A one-shot `write_file` of a whole source file
 /// buffers for exactly that long.
 pub fn beatStreamKeepalive(stream: *Conn, style: KeepaliveStyle) !void {
-    if (style == .none or !stream.keepaliveDue()) return;
+    if (!stream.keepaliveDue()) return;
     switch (style) {
         .sse_comment => try sendStreamKeepalive(stream),
         .anthropic_ping => try http_conn.sendAnthropicEvent(stream, "ping", "{\"type\":\"ping\"}"),
         .none => {},
     }
-    // The WS transport no-ops both senders; stamp regardless so a bridged
-    // connection doesn't re-evaluate the deadline on every token.
+    // The WS transport and `.none` (buffered JSON array) write nothing on the
+    // wire; stamp regardless so `keepaliveDue()` resets instead of staying
+    // permanently true on every subsequent token.
     stream.heartbeat.noteWrite(nowMsMonotonic(stream.io));
 }
 
+
+test "beatStreamKeepalive with .none clears keepaliveDue without writing bytes" {
+    const t = std.testing;
+    var sv: [2]std.posix.fd_t = undefined;
+    try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    conn.heartbeat = .{ .last_write_ms = nowMsMonotonic(t.io) - Conn.STREAM_KEEPALIVE_MS - 1000 };
+    try t.expect(conn.keepaliveDue());
+
+    try beatStreamKeepalive(&conn, .none);
+    try t.expect(!conn.keepaliveDue());
+
+    _ = std.c.close(sv[0]);
+    var buf: [64]u8 = undefined;
+    try t.expectEqual(@as(usize, 0), http_conn.readAllFromPair(sv[1], &buf).len);
+}
 
 test "loopTrimmedIds: the degenerate span is cut, and a bad index degrades to emitting everything" {
     const ids = [_]u32{ 1, 2, 3, 4, 5 };

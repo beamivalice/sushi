@@ -392,17 +392,27 @@ pub fn opencodeJson(allocator: std.mem.Allocator, base_url: []const u8, model: [
     return opencodeJsonWithEffort(allocator, base_url, model, entries, null);
 }
 
+/// Verify an explicit `--think <word>` against the chosen model's advertised `/v1/models`
+/// `reasoning_efforts` list (omission is always accepted).
+pub fn validateRequestedEffort(chosen: Entry, requested_effort: ?[]const u8) error{UnsupportedReasoningEffort}!void {
+    const effort = requested_effort orelse return;
+    const words = chosen.efforts orelse return error.UnsupportedReasoningEffort;
+    if (!listed(words, effort)) return error.UnsupportedReasoningEffort;
+}
+
 /// An explicit launch preference applies only to the selected model.
 /// With no preference, retain the server/client default behavior.
 pub fn opencodeJsonWithEffort(allocator: std.mem.Allocator, base_url: []const u8, model: []const u8, entries: []const Entry, requested_effort: ?[]const u8) ![]u8 {
     if (requested_effort) |effort| {
-        var supported = false;
+        var found: ?Entry = null;
         for (entries) |e| {
-            if (!std.mem.eql(u8, e.id, model)) continue;
-            if (e.efforts) |words| supported = listed(words, effort);
-            break;
+            if (std.mem.eql(u8, e.id, model)) {
+                found = e;
+                break;
+            }
         }
-        if (!supported) return error.UnsupportedReasoningEffort;
+        const entry = found orelse return error.UnsupportedReasoningEffort;
+        try validateRequestedEffort(entry, effort);
     }
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -1155,6 +1165,19 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         if (pick == null) pick = models.entries[0];
     }
     const chosen = pick.?;
+
+    if (parsed.kind == .agy) {
+        validateRequestedEffort(chosen, parsed.think) catch |err| {
+            if (err != error.UnsupportedReasoningEffort) return err;
+            var accepted: std.ArrayList(u8) = .empty;
+            defer accepted.deinit(allocator);
+            if (chosen.efforts) |words| {
+                for (words) |word| try accepted.print(allocator, " {s}", .{word});
+            }
+            log.err("reasoning effort '{s}' is not supported by {s}; accepted:{s}\n", .{ parsed.think orelse "", chosen.id, accepted.items });
+            std.process.exit(1);
+        };
+    }
 
     writeConfigs(allocator, io, parsed.kind, base_url, chosen.id, chosen.budget, models.entries) catch |err| {
         log.err("could not write the {s} config: {s}\n", .{ @tagName(parsed.kind), @errorName(err) });
@@ -2011,4 +2034,29 @@ test "agy script: exports GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL without /v1,
     defer t.allocator.free(plain);
     try t.expect(std.mem.indexOf(u8, plain, "--effort") == null);
     try t.expect(std.mem.indexOf(u8, plain, "--model 'bad'\\''$(id)'\n") != null);
+}
+
+test "agy --think validates requested effort against model advertised efforts" {
+    const with_efforts = Entry{
+        .id = "qwen",
+        .budget = FALLBACK_BUDGET,
+        .vision = false,
+        .loaded = true,
+        .efforts = &.{ "off", "low", "medium", "xhigh" },
+    };
+    try validateRequestedEffort(with_efforts, null);
+    try validateRequestedEffort(with_efforts, "off");
+    try validateRequestedEffort(with_efforts, "low");
+    try validateRequestedEffort(with_efforts, "xhigh");
+    try t.expectError(error.UnsupportedReasoningEffort, validateRequestedEffort(with_efforts, "high"));
+    try t.expectError(error.UnsupportedReasoningEffort, validateRequestedEffort(with_efforts, "bogus"));
+
+    const without_efforts = Entry{
+        .id = "plain",
+        .budget = FALLBACK_BUDGET,
+        .vision = false,
+        .loaded = true,
+    };
+    try validateRequestedEffort(without_efforts, null);
+    try t.expectError(error.UnsupportedReasoningEffort, validateRequestedEffort(without_efforts, "low"));
 }

@@ -46,6 +46,8 @@ const forbidden_surfaces = [_][]const u8{
     "src/http.zig",
     "src/http_conn.zig",
     "src/anthropic.zig",
+    "src/gemini.zig",
+    "src/gemini_api.zig",
     "src/responses_api.zig",
     "src/responses.zig",
     "src/completions.zig",
