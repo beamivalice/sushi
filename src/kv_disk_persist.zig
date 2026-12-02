@@ -761,8 +761,13 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 return if (chunk_complete) .persisted else .partial;
             }
 
-            const prefix_rows: u32 = if (donor) |d| @min(d.shared, kv_len) else kv_len;
-            if (inherited_qsa) inherited_qsa_rows = @min(inherited_qsa_rows, prefix_rows);
+            const prefix_rows: u32 = if (donor) |d|
+                @min(d.shared, kv_len)
+            else if (extend_idx) |i|
+                @min(@as(u32, @intCast(self.entries.items[i].tokens.len)), kv_len)
+            else
+                kv_len;
+            inherited_qsa_rows = @min(inherited_qsa_rows, prefix_rows);
             // An extended entry may hold fewer sidecar segments than the record it grew from: a prefill write-through
             // stores none. A segment links only on an equal hash, so any entry sharing the prefix may lend.
             const side_donor = donor orelse if (extend_idx) |x| chunkShareDonor(self, tokens, kv_target, has_tools, config, media, p.media_chain, x) else null;
@@ -859,7 +864,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 .spec_segs = spec_res.segs,
                 .spec_segs_inherited = spec_res.segs_inherited,
                 .qsa_history_bytes = if (qsa_res.inherited) inherited_qsa_bytes else qsa_res.bytes,
-                .qsa_history_rows = if (qsa_res.inherited) inherited_qsa_rows else qsa_res.rows,
+                .qsa_history_rows = qsa_res.rows,
                 .inherited_qsa = qsa_res.inherited,
                 .qsa_segs = qsa_res.segs,
                 .qsa_segs_inherited = qsa_res.segs_inherited,
@@ -877,8 +882,11 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 for (new_entry.chunk_bytes[@min(keep, new_entry.chunk_bytes.len)..]) |b| delta += @as(i64, @intCast(b));
                 if (e.chunk_bytes.len > keep and keep >= e.inherited_chunks) delta -= @as(i64, @intCast(e.chunk_bytes[keep]));
                 new_entry.bytes = clampAdd(e.bytes, delta);
-                // meta.json is the commit point: written last, atomically.
+                // meta.json is the commit point: written last, atomically. Superseded restore-point
+                // and ring files are unlinked ONLY AFTER the index commit succeeds.
                 try index.writeMeta(self, new_entry);
+                deleteSupersededSsmFiles(self, id, old_ssm_pos, new_entry.ssm_positions);
+                deleteSupersededRingFiles(self, id, old_rings, new_entry.rings);
                 self.total_bytes = clampAdd(self.total_bytes, delta);
                 index.freeIndexEntryOwned(self, e);
                 e.* = new_entry;
@@ -1033,6 +1041,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             e.rings_cap = 0;
             if (qsa_res.inherited) {
                 e.inherited_qsa = true;
+                e.qsa_history_rows = qsa_res.rows;
             } else if (qsa_res.bytes > 0) {
                 e.qsa_history_bytes = qsa_res.bytes;
                 e.qsa_history_rows = qsa_res.rows;
@@ -1046,6 +1055,8 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             e.last_used = index.bump(self);
             e.meta_dirty = false;
             try index.writeMeta(self, e.*);
+            deleteSupersededSsmFiles(self, e.id, old_ssm_pos, e.ssm_positions);
+            deleteSupersededRingFiles(self, e.id, live_now.rings, e.rings);
             disk_format.freeOwned(u32, self.allocator, &live_now.ssm_positions, &live_now.ssm_positions_cap);
             disk_format.freeOwned(u64, self.allocator, &live_now.ssm_bytes, &live_now.ssm_bytes_cap);
             disk_format.freeOwned(u64, self.allocator, &live_now.grown, &live_now.grown_cap);
@@ -1819,10 +1830,8 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 log.info("  [disk-cache] one conversation outgrows the {d:.1} MB budget: dropped its {d} oldest restore points (raise --prefix-cache-disk to keep them)\n", .{ mib(self.max_bytes), self.ssm_budget_drops });
             }
 
-            // Delete positions retention drops (present on disk, absent from target).
-            for (old_positions) |p| {
-                if (std.mem.indexOfScalar(u32, target, p) == null) index.deleteSsmFile(self, id, p);
-            }
+            // Superseded SSM restore-point files are unlinked ONLY AFTER `index.writeMeta` commits,
+            // never before: a failed commit must leave prior restore points intact on disk.
 
             var pairs = std.ArrayList(SsmPair).empty;
             defer pairs.deinit(self.allocator);
@@ -2125,8 +2134,9 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return true;
         }
 
-        /// Write the ring files `srcs` adds, delete the ones retention drops, and return the entry's
-        /// resulting set (owned). A file is immutable once written, keyed by its position.
+        /// Write the ring files `srcs` adds and return the entry's resulting set (owned).
+        /// A file is immutable once written, keyed by its position. Superseded ring files
+        /// are unlinked by the caller ONLY AFTER `index.writeMeta` commits (`deleteSupersededRingFiles`).
         pub fn persistRings(
             self: *DiskTier,
             id: u64,
@@ -2137,13 +2147,11 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             written_bytes: *u64,
             s: mlx.mlx_stream,
         ) ![]RingFile {
+            _ = id;
             const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
             defer if (owned_wide) |w| w.end();
             const target = try ringTargetPositions(self, old, srcs);
             defer self.allocator.free(target);
-            for (old) |r| {
-                if (std.mem.indexOfScalar(u32, target, r.pos) == null) deleteRingFile(self, id, r.pos);
-            }
             const out = try self.allocator.alloc(RingFile, target.len);
             errdefer self.allocator.free(out);
             for (target, out) |pos, *o| {
@@ -2157,6 +2165,21 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 };
             }
             return out;
+        }
+
+        fn deleteSupersededSsmFiles(self: *DiskTier, id: u64, old_positions: []const u32, kept_positions: []const u32) void {
+            for (old_positions) |pos| {
+                if (std.mem.indexOfScalar(u32, kept_positions, pos) == null) index.deleteSsmFile(self, id, pos);
+            }
+        }
+
+        fn deleteSupersededRingFiles(self: *DiskTier, id: u64, old_rings: []const RingFile, kept_rings: []const RingFile) void {
+            for (old_rings) |r| {
+                const kept = for (kept_rings) |k| {
+                    if (k.pos == r.pos) break true;
+                } else false;
+                if (!kept) deleteRingFile(self, id, r.pos);
+            }
         }
 
         /// Write (or, under SSD-first, stage) the ringed layers' rows `[pos - rows, pos)` of `src`

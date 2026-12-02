@@ -109,7 +109,12 @@ pub fn readContentParts(
                     if (std.math.isFinite(rate) and rate > 0) fps = rate;
                 }
                 if (vid_obj.object.get("frames")) |frames| if (frames == .array) {
-                    for (frames.array.items) |f| if (f == .string) try frame_urls.append(allocator, f.string);
+                    // Cap collection at MAX_VIDEO_FRAMES + 1 so an attacker sending
+                    // thousands of frames is refused before building a huge slice.
+                    for (frames.array.items) |f| if (f == .string) {
+                        try frame_urls.append(allocator, f.string);
+                        if (frame_urls.items.len > MAX_VIDEO_FRAMES) break;
+                    };
                 };
             };
             if (media.addVideo(vid_slot, frame_urls.items, vp, pos)) {
@@ -625,8 +630,7 @@ pub fn responsesMediaRefusal(pi: *const responses_mod.ParsedInput) ?MediaFault {
 
 /// `responses.ImageUrlDecoder`: decode into `list`, or say why not.
 pub fn decodeImageUrlInto(allocator: std.mem.Allocator, list: *std.ArrayList(chat_mod.ImageData), url: []const u8, vp: chat_mod.VisionPreproc) ?[]const u8 {
-    if (appendImageUrlContent(allocator, list, url, vp)) return null;
-    return imageRejectReason(url);
+    return appendImageUrlContentWithReason(allocator, list, url, vp);
 }
 
 pub fn openAiImageUrl(part: std.json.Value) ?[]const u8 {
@@ -864,6 +868,8 @@ fn keyMedia(
         any_undecoded = any_undecoded or im.undecoded;
     }
     if (!any_undecoded) return mediaChain(allocator, placed, images, videos, null);
+    key_window_gate.acquire();
+    defer key_window_gate.release();
     var window = vision_queue.ImageDecodeWindow{ .allocator = allocator, .config = config, .decode = &decodeEncodedImage, .images = views };
     defer window.deinit();
     defer media_decode_ns += window.decode_ns;
@@ -1065,14 +1071,211 @@ test "an x-mlx-pixels payload is refused by a patch-grid tower (it is a Gemma fo
     }
 }
 
+/// Maximum source image width or height accepted before decoding (matches `STBI_MAX_DIMENSIONS`).
+pub const MAX_IMAGE_EDGE: u32 = 16384;
+
+/// Maximum source image area accepted before decoding (64 MiPx = 256 MiB RGBA8 / 192 MiB RGB8).
+pub const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
+
+/// Maximum frame count accepted for one `video_url` block and across all videos in one request.
+pub const MAX_VIDEO_FRAMES: usize = 256;
+pub const MAX_REQUEST_VIDEO_FRAMES: usize = 256;
+
+/// Maximum cumulative source pixels across all frames of one `video_url` block before decoding.
+pub const MAX_VIDEO_SOURCE_PIXELS: u64 = 256 * 1024 * 1024;
+
+/// Maximum cumulative resized output pixels (`grid_t * tps * rh * rw`, ~384 MiB f32) across videos in one request.
+pub const MAX_VIDEO_OUTPUT_PIXELS: u64 = 32 * 1024 * 1024;
+
+/// Process-wide ceiling on concurrent transient source decode bytes across all worker threads.
+pub const MAX_CONCURRENT_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum concurrent `keyMedia` decode windows running before scheduler admission.
+pub const MAX_CONCURRENT_KEY_WINDOWS: usize = 2;
+
+const image_oversize_reason = "image dimensions exceed the 16384 px / 64 MP limit";
+
+/// Process-wide concurrency and working-set byte gate for CPU image decoding.
+/// Keeps concurrent HTTP connection threads (before scheduler admission) and multi-worker
+/// decode windows from allocating multi-GiB RGBA/RGB buffers simultaneously.
+pub const DecodeGate = struct {
+    mu: std.Io.Mutex = .init,
+    cv: std.Io.Condition = .init,
+    active_workers: usize = 0,
+    active_bytes: u64 = 0,
+    peak_workers: usize = 0,
+    peak_bytes: u64 = 0,
+    max_workers: usize = vision_queue.decode_workers,
+    max_bytes: u64 = MAX_CONCURRENT_DECODE_BYTES,
+
+    pub fn acquire(self: *DecodeGate, bytes: u64) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        while (self.active_workers >= self.max_workers or
+            (self.active_workers > 0 and self.active_bytes +| bytes > self.max_bytes))
+        {
+            self.cv.waitUncancelable(io, &self.mu);
+        }
+        self.active_workers += 1;
+        self.active_bytes +|= bytes;
+        if (self.active_workers > self.peak_workers) self.peak_workers = self.active_workers;
+        if (self.active_bytes > self.peak_bytes) self.peak_bytes = self.active_bytes;
+    }
+
+    pub fn release(self: *DecodeGate, bytes: u64) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        self.active_workers -= 1;
+        self.active_bytes -|= bytes;
+        self.cv.broadcast(io);
+        self.mu.unlock(io);
+    }
+};
+
+const KeyWindowGate = struct {
+    mu: std.Io.Mutex = .init,
+    cv: std.Io.Condition = .init,
+    active: usize = 0,
+    max_active: usize = MAX_CONCURRENT_KEY_WINDOWS,
+
+    fn acquire(self: *KeyWindowGate) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        while (self.active >= self.max_active) self.cv.waitUncancelable(io, &self.mu);
+        self.active += 1;
+    }
+
+    fn release(self: *KeyWindowGate) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        self.active -= 1;
+        self.cv.broadcast(io);
+        self.mu.unlock(io);
+    }
+};
+
+var media_decode_gate: DecodeGate = .{};
+var key_window_gate: KeyWindowGate = .{};
+
+const ImageCodec = enum { stb, webp };
+const ImageHeader = struct { codec: ImageCodec, w: u32, h: u32 };
+const ImageHeaderResult = union(enum) { ok: ImageHeader, too_large, unreadable };
+const ImageUrlOutcome = union(enum) { ok: chat_mod.ImageData, too_large, unreadable };
+
+fn imageDimsWithinCap(w: u32, h: u32) bool {
+    if (w == 0 or h == 0 or w > MAX_IMAGE_EDGE or h > MAX_IMAGE_EDGE) return false;
+    return @as(u64, w) * @as(u64, h) <= MAX_IMAGE_PIXELS;
+}
+
+/// Inspects raw PNG/WebP/GIF/BMP/JPEG header dimensions when `stbi_info_from_memory` or `WebPGetInfo`
+/// rejected an oversized image (e.g. `STBI_MAX_DIMENSIONS`), so callers return a specific 400 reason.
+fn headerExceedsImageCap(encoded: []const u8) bool {
+    // PNG: 8-byte signature + 4-byte length (13) + "IHDR" + BE u32 w + BE u32 h.
+    if (encoded.len >= 24 and
+        std.mem.eql(u8, encoded[0..8], &.{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a }) and
+        std.mem.eql(u8, encoded[12..16], "IHDR"))
+    {
+        const w = std.mem.readInt(u32, encoded[16..20], .big);
+        const h = std.mem.readInt(u32, encoded[20..24], .big);
+        if (w > 0 and h > 0 and !imageDimsWithinCap(w, h)) return true;
+    }
+    // WebP VP8X: "RIFF" + 4B size + "WEBPVP8X" + 4B len + 4B flags + 24-bit LE (w-1) + 24-bit LE (h-1).
+    if (encoded.len >= 30 and
+        std.mem.eql(u8, encoded[0..4], "RIFF") and
+        std.mem.eql(u8, encoded[8..16], "WEBPVP8X"))
+    {
+        const w: u32 = (@as(u32, encoded[24]) | (@as(u32, encoded[25]) << 8) | (@as(u32, encoded[26]) << 16)) + 1;
+        const h: u32 = (@as(u32, encoded[27]) | (@as(u32, encoded[28]) << 8) | (@as(u32, encoded[29]) << 16)) + 1;
+        if (!imageDimsWithinCap(w, h)) return true;
+    }
+    // GIF87a / GIF89a: 6B sig + LE u16 w + LE u16 h.
+    if (encoded.len >= 10 and
+        (std.mem.eql(u8, encoded[0..6], "GIF87a") or std.mem.eql(u8, encoded[0..6], "GIF89a")))
+    {
+        const w: u32 = std.mem.readInt(u16, encoded[6..8], .little);
+        const h: u32 = std.mem.readInt(u16, encoded[8..10], .little);
+        if (w > 0 and h > 0 and !imageDimsWithinCap(w, h)) return true;
+    }
+    // BMP: "BM" + 12B file header + DIB header (>= 40B) + LE i32 w + LE i32 h.
+    if (encoded.len >= 26 and encoded[0] == 'B' and encoded[1] == 'M' and
+        std.mem.readInt(u32, encoded[14..18], .little) >= 40)
+    {
+        const w_i = std.mem.readInt(i32, encoded[18..22], .little);
+        const h_i = std.mem.readInt(i32, encoded[22..26], .little);
+        if (w_i > 0 and h_i != 0 and h_i != std.math.minInt(i32)) {
+            const w: u32 = @intCast(w_i);
+            const h: u32 = @intCast(@abs(h_i));
+            if (!imageDimsWithinCap(w, h)) return true;
+        }
+    }
+    // JPEG: SOI (FF D8) followed by marker segments until SOF0/SOF1/SOF2 (FF C0/C1/C2).
+    if (encoded.len >= 11 and encoded[0] == 0xff and encoded[1] == 0xd8) {
+        var i: usize = 2;
+        var markers: usize = 0;
+        while (i + 1 < encoded.len and markers < 128) : (markers += 1) {
+            if (encoded[i] != 0xff) break;
+            while (i < encoded.len and encoded[i] == 0xff) i += 1;
+            if (i >= encoded.len) break;
+            const marker = encoded[i];
+            i += 1;
+            if (marker == 0xd9 or marker == 0xda) break; // EOI or SOS
+            if (marker == 0x01 or (marker >= 0xd0 and marker <= 0xd7)) continue; // standalone
+            if (i + 2 > encoded.len) break;
+            const seg_len: usize = std.mem.readInt(u16, encoded[i..][0..2], .big);
+            if (seg_len < 2 or i + seg_len > encoded.len) break;
+            if ((marker == 0xc0 or marker == 0xc1 or marker == 0xc2) and seg_len >= 7) {
+                const h: u32 = std.mem.readInt(u16, encoded[i + 3 ..][0..2], .big);
+                const w: u32 = std.mem.readInt(u16, encoded[i + 5 ..][0..2], .big);
+                if (w > 0 and h > 0 and !imageDimsWithinCap(w, h)) return true;
+                break;
+            }
+            i += seg_len;
+        }
+    }
+    return false;
+}
+
+/// Probe image header dimensions without allocating pixel buffers, enforcing edge and megapixel caps.
+fn probeImageHeader(encoded: []const u8) ImageHeaderResult {
+    if (encoded.len == 0 or encoded.len > std.math.maxInt(c_int)) return .unreadable;
+    var w: c_int = 0;
+    var h: c_int = 0;
+    var channels: c_int = 0;
+    if (stb.stbi_info_from_memory(encoded.ptr, @intCast(encoded.len), &w, &h, &channels) != 0) {
+        if (w <= 0 or h <= 0) return .unreadable;
+        const uw: u32 = @intCast(w);
+        const uh: u32 = @intCast(h);
+        if (!imageDimsWithinCap(uw, uh)) return .too_large;
+        return .{ .ok = .{ .codec = .stb, .w = uw, .h = uh } };
+    }
+    if (webp.WebPGetInfo(encoded.ptr, encoded.len, &w, &h) != 0) {
+        if (w <= 0 or h <= 0) return .unreadable;
+        const uw: u32 = @intCast(w);
+        const uh: u32 = @intCast(h);
+        if (!imageDimsWithinCap(uw, uh)) return .too_large;
+        return .{ .ok = .{ .codec = .webp, .w = uw, .h = uh } };
+    }
+    if (headerExceedsImageCap(encoded)) return .too_large;
+    return .unreadable;
+}
+
 pub fn parseImageUrlContent(allocator: std.mem.Allocator, url: []const u8, vp: chat_mod.VisionPreproc) ?chat_mod.ImageData {
-    const sep = std.mem.indexOf(u8, url, ";base64,") orelse return null;
+    return switch (parseImageUrlContentResult(allocator, url, vp)) {
+        .ok => |img| img,
+        else => null,
+    };
+}
+
+fn parseImageUrlContentResult(allocator: std.mem.Allocator, url: []const u8, vp: chat_mod.VisionPreproc) ImageUrlOutcome {
+    const sep = std.mem.indexOf(u8, url, ";base64,") orelse return .unreadable;
     const b64_data = url[sep + 8 ..];
-    const decoded_size = std.base64.standard.Decoder.calcSizeForSlice(b64_data) catch return null;
-    const raw_buf = allocator.alloc(u8, decoded_size) catch return null;
+    const decoded_size = std.base64.standard.Decoder.calcSizeForSlice(b64_data) catch return .unreadable;
+    const raw_buf = allocator.alloc(u8, decoded_size) catch return .unreadable;
     std.base64.standard.Decoder.decode(raw_buf, b64_data) catch {
         allocator.free(raw_buf);
-        return null;
+        return .unreadable;
     };
 
     const mime = url[0..sep];
@@ -1084,34 +1287,43 @@ pub fn parseImageUrlContent(allocator: std.mem.Allocator, url: []const u8, vp: c
         if (vp.mode != .gemma) {
             log.warn("Dropping x-mlx-pixels image: {s} needs server-side preprocessing (send the encoded image instead)\n", .{@tagName(vp.mode)});
             allocator.free(raw_buf);
-            return null;
+            return .unreadable;
         }
         const n_pixels = raw_buf.len / 4;
         const per_channel = n_pixels / 3;
         const side = std.math.sqrt(per_channel);
-        if (side * side == per_channel and n_pixels == 3 * side * side) {
-            return .{
+        if (side > 0 and side * side == per_channel and n_pixels == 3 * side * side) {
+            if (side > MAX_IMAGE_EDGE or !imageDimsWithinCap(@intCast(side), @intCast(side))) {
+                allocator.free(raw_buf);
+                return .too_large;
+            }
+            return .{ .ok = .{
                 .pixels = raw_buf,
                 .width = @intCast(side),
                 .height = @intCast(side),
-            };
+            } };
         }
         allocator.free(raw_buf);
-        return null;
+        return .unreadable;
     }
 
     if (std.mem.startsWith(u8, mime, "data:image/")) {
-        // JPEG/PNG/GIF/BMP/WebP — decode + resize + convert to float32 CHW (Gemma) or
-        // smart-resized merge-order pixel_values (Qwen3-VL).
+        // JPEG/PNG/GIF/BMP/WebP — probe header before allocating decode buffers, then
+        // decode + resize + convert to float32 CHW (Gemma) or smart-resized patches.
+        defer allocator.free(raw_buf);
+        switch (probeImageHeader(raw_buf)) {
+            .too_large => return .too_large,
+            .unreadable => return .unreadable,
+            .ok => {},
+        }
         const started = monotonicNs();
         const img = decodeImageToPixels(allocator, raw_buf, vp);
         media_decode_ns += monotonicNs() - started;
-        allocator.free(raw_buf);
-        return img;
+        return if (img) |i| .{ .ok = i } else .unreadable;
     }
 
     allocator.free(raw_buf);
-    return null;
+    return .unreadable;
 }
 
 /// The one heap buffer every decoded media entry carries. `ImageData` and
@@ -1126,32 +1338,40 @@ fn isDecodedImageMime(mime: []const u8) bool {
     return std.mem.startsWith(u8, mime, "data:image/") and !std.mem.eql(u8, mime, "data:image/x-mlx-pixels");
 }
 
-/// The pixel size of a JPEG/PNG/GIF/BMP/WebP file, read from its header: stb first, as the decode tries them.
+/// The pixel size of a JPEG/PNG/GIF/BMP/WebP file, read from its header and bounded by
+/// `MAX_IMAGE_EDGE` and `MAX_IMAGE_PIXELS`: stb first, as the decode tries them.
 fn imageHeaderSize(encoded: []const u8) ?struct { w: u32, h: u32 } {
-    var w: c_int = 0;
-    var h: c_int = 0;
-    var channels: c_int = 0;
-    if (stb.stbi_info_from_memory(encoded.ptr, @intCast(encoded.len), &w, &h, &channels) == 0) {
-        if (webp.WebPGetInfo(encoded.ptr, encoded.len, &w, &h) == 0) return null;
-    }
-    if (w <= 0 or h <= 0) return null;
-    return .{ .w = @intCast(w), .h = @intCast(h) };
+    return switch (probeImageHeader(encoded)) {
+        .ok => |hdr| .{ .w = hdr.w, .h = hdr.h },
+        else => null,
+    };
 }
 
 /// An image the tower will decode later: its file bytes and the plan the decode reaches, so the request
 /// holds the compressed size and the prompt still places the rows of the grid.
 fn planEncodedImage(allocator: std.mem.Allocator, b64: []const u8, vp: chat_mod.VisionPreproc) ?chat_mod.ImageData {
+    return switch (planEncodedImageResult(allocator, b64, vp)) {
+        .ok => |img| img,
+        else => null,
+    };
+}
+
+fn planEncodedImageResult(allocator: std.mem.Allocator, b64: []const u8, vp: chat_mod.VisionPreproc) ImageUrlOutcome {
     const started = monotonicNs();
     defer media_decode_ns += monotonicNs() - started;
-    const size = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return null;
-    const raw = allocator.alloc(u8, size) catch return null;
+    const size = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return .unreadable;
+    const raw = allocator.alloc(u8, size) catch return .unreadable;
     var kept = false;
     defer if (!kept) allocator.free(raw);
-    std.base64.standard.Decoder.decode(raw, b64) catch return null;
-    const dims = imageHeaderSize(raw) orelse return null;
-    const plan = arch_media.planImage(vp, dims.w, dims.h) orelse return null;
+    std.base64.standard.Decoder.decode(raw, b64) catch return .unreadable;
+    const dims = switch (probeImageHeader(raw)) {
+        .ok => |hdr| hdr,
+        .too_large => return .too_large,
+        .unreadable => return .unreadable,
+    };
+    const plan = arch_media.planImage(vp, dims.w, dims.h) orelse return .unreadable;
     kept = true;
-    return .{ .pixels = raw, .width = plan.width, .height = plan.height, .grid_h = plan.grid_h, .grid_w = plan.grid_w, .undecoded = true };
+    return .{ .ok = .{ .pixels = raw, .width = plan.width, .height = plan.height, .grid_h = plan.grid_h, .grid_w = plan.grid_w, .undecoded = true } };
 }
 
 /// The tower-time decode of an `undecoded` image (`services.vision.image_decode`).
@@ -1162,10 +1382,17 @@ pub fn decodeEncodedImage(allocator: std.mem.Allocator, encoded: []const u8, con
 /// One `image_url` as the request holds it: a patch-grid tower's JPEG/PNG/GIF/BMP/WebP stays encoded until its
 /// tower call, anything else decodes here.
 fn imageUrlContent(allocator: std.mem.Allocator, url: []const u8, vp: chat_mod.VisionPreproc) ?chat_mod.ImageData {
-    if (vp.mode != .gemma) if (std.mem.indexOf(u8, url, ";base64,")) |sep| {
-        if (isDecodedImageMime(url[0..sep])) return planEncodedImage(allocator, url[sep + 8 ..], vp);
+    return switch (imageUrlContentResult(allocator, url, vp)) {
+        .ok => |img| img,
+        else => null,
     };
-    return parseImageUrlContent(allocator, url, vp);
+}
+
+fn imageUrlContentResult(allocator: std.mem.Allocator, url: []const u8, vp: chat_mod.VisionPreproc) ImageUrlOutcome {
+    if (vp.mode != .gemma) if (std.mem.indexOf(u8, url, ";base64,")) |sep| {
+        if (isDecodedImageMime(url[0..sep])) return planEncodedImageResult(allocator, url[sep + 8 ..], vp);
+    };
+    return parseImageUrlContentResult(allocator, url, vp);
 }
 
 /// One modality's decoded entries, grouped per message. Slots are INDICES, not
@@ -1228,6 +1455,10 @@ pub const RequestMedia = struct {
     part_lists: std.ArrayList([]chat_mod.MediaPart) = .empty,
     /// Images the body names anywhere, decoded or not.
     n_images: usize = 0,
+    /// Video frames accepted across every `video_url` block in this request.
+    n_video_frames: usize = 0,
+    /// Resized output pixels accumulated across every `video_url` block in this request.
+    video_output_pixels: u64 = 0,
     /// The first media part that did not decode.
     fault: ?MediaFault = null,
     /// Whether the loaded model encodes `input_audio`; otherwise the part is refused.
@@ -1260,16 +1491,48 @@ pub const RequestMedia = struct {
             self.fault = imageDecodeFault(pos, "the part carries no image URL or base64 data");
             return false;
         };
-        if (appendImageUrlContent(self.allocator, self.images(slot), u, vp)) return true;
-        self.fault = imageDecodeFault(pos, imageRejectReason(u));
-        return false;
+        if (appendImageUrlContentWithReason(self.allocator, self.images(slot), u, vp)) |reason| {
+            self.fault = imageDecodeFault(pos, reason);
+            return false;
+        }
+        return true;
     }
 
     pub fn addVideo(self: *RequestMedia, slot: usize, frame_urls: []const []const u8, vp: chat_mod.VisionPreproc, pos: WirePos) bool {
         if (self.fault != null) return false;
-        if (appendVideoUrlContent(self.allocator, self.videos(slot), frame_urls, vp)) return true;
-        self.fault = MediaFault.init(false, "{s}[{d}]: video could not be decoded: its frames must be base64 image data URLs of one size", .{ pos.list, pos.index });
-        return false;
+        if (frame_urls.len > MAX_VIDEO_FRAMES or self.n_video_frames +| frame_urls.len > MAX_REQUEST_VIDEO_FRAMES) {
+            self.fault = MediaFault.init(false, "{s}[{d}]: video has too many frames; at most {d} frames are accepted", .{ pos.list, pos.index, MAX_REQUEST_VIDEO_FRAMES });
+            return false;
+        }
+        const remaining_out = MAX_VIDEO_OUTPUT_PIXELS -| self.video_output_pixels;
+        switch (decodeVideoUrlContentChecked(self.allocator, frame_urls, vp, remaining_out)) {
+            .ok => |res| {
+                self.videos(slot).append(self.allocator, res.video) catch {
+                    self.allocator.free(res.video.pixels);
+                    self.fault = MediaFault.init(false, "{s}[{d}]: video could not be decoded: its frames must be base64 image data URLs of one size", .{ pos.list, pos.index });
+                    return false;
+                };
+                self.n_video_frames += frame_urls.len;
+                self.video_output_pixels +|= res.output_pixels;
+                return true;
+            },
+            .too_many_frames => {
+                self.fault = MediaFault.init(false, "{s}[{d}]: video has too many frames; at most {d} frames are accepted", .{ pos.list, pos.index, MAX_VIDEO_FRAMES });
+                return false;
+            },
+            .frame_too_large => {
+                self.fault = MediaFault.init(false, "{s}[{d}]: video frame could not be decoded: {s}", .{ pos.list, pos.index, image_oversize_reason });
+                return false;
+            },
+            .pixel_budget_exceeded => {
+                self.fault = MediaFault.init(false, "{s}[{d}]: video exceeds the decoded pixel budget; send fewer or smaller frames", .{ pos.list, pos.index });
+                return false;
+            },
+            .unreadable => {
+                self.fault = MediaFault.init(false, "{s}[{d}]: video could not be decoded: its frames must be base64 image data URLs of one size", .{ pos.list, pos.index });
+                return false;
+            },
+        }
     }
 
     pub fn addAudio(self: *RequestMedia, slot: usize, data: ?[]const u8, pos: WirePos) void {
@@ -1325,6 +1588,25 @@ pub const RequestMedia = struct {
     }
 };
 
+fn appendImageUrlContentWithReason(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList(chat_mod.ImageData),
+    url: []const u8,
+    vp: chat_mod.VisionPreproc,
+) ?[]const u8 {
+    switch (imageUrlContentResult(allocator, url, vp)) {
+        .ok => |img| {
+            list.append(allocator, img) catch {
+                allocator.free(img.pixels);
+                return imageRejectReason(url);
+            };
+            return null;
+        },
+        .too_large => return image_oversize_reason,
+        .unreadable => return imageRejectReason(url),
+    }
+}
+
 /// Decode one `image_url` into as many entries as the model's processor makes
 /// of it. Returns false when nothing could be decoded (a remote
 /// URL, bad base64, an unreadable payload) so the caller can refuse by name
@@ -1335,11 +1617,7 @@ pub fn appendImageUrlContent(
     url: []const u8,
     vp: chat_mod.VisionPreproc,
 ) bool {
-    const before = list.items.len;
-    if (imageUrlContent(allocator, url, vp)) |img| {
-        list.append(allocator, img) catch allocator.free(img.pixels);
-    }
-    return list.items.len > before;
+    return appendImageUrlContentWithReason(allocator, list, url, vp) == null;
 }
 
 /// A decoded source image as packed RGB8, owned by `allocator`. One owner and
@@ -1356,32 +1634,54 @@ const DecodedRgb = struct {
 };
 
 fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8) ?DecodedRgb {
-    var w: c_int = 0;
-    var h: c_int = 0;
-    var channels: c_int = 0;
-    // stb first (JPEG/PNG/GIF/BMP) — 4 channels so transparency composites onto white.
-    if (stb.stbi_load_from_memory(encoded.ptr, @intCast(encoded.len), &w, &h, &channels, 4)) |rgba| {
-        defer stb.stbi_image_free(rgba);
-        const total_px: usize = @intCast(w * h);
-        const rgb = allocator.alloc(u8, total_px * 3) catch return null;
-        for (0..total_px) |i| {
-            const a = @as(u16, rgba[i * 4 + 3]);
-            const inv_a = 255 - a;
-            rgb[i * 3 + 0] = @intCast((a * @as(u16, rgba[i * 4 + 0]) + inv_a * 255) / 255);
-            rgb[i * 3 + 1] = @intCast((a * @as(u16, rgba[i * 4 + 1]) + inv_a * 255) / 255);
-            rgb[i * 3 + 2] = @intCast((a * @as(u16, rgba[i * 4 + 2]) + inv_a * 255) / 255);
-        }
-        return .{ .rgb = rgb, .w = @intCast(w), .h = @intCast(h) };
-    }
+    // Probe dimensions and enforce edge + megapixel cap BEFORE allocating any decode buffers.
+    const hdr = switch (probeImageHeader(encoded)) {
+        .ok => |h| h,
+        else => return null,
+    };
+    const px_est: u64 = @as(u64, hdr.w) * @as(u64, hdr.h);
+    const working_bytes: u64 = px_est * (if (hdr.codec == .stb) @as(u64, 7) else @as(u64, 6));
+    media_decode_gate.acquire(working_bytes);
+    defer media_decode_gate.release(working_bytes);
 
-    var webp_w: c_int = 0;
-    var webp_h: c_int = 0;
-    const decoded = webp.WebPDecodeRGB(encoded.ptr, encoded.len, &webp_w, &webp_h) orelse return null;
-    defer webp.WebPFree(decoded);
-    const total: usize = @as(usize, @intCast(webp_w)) * @as(usize, @intCast(webp_h)) * 3;
-    const rgb = allocator.alloc(u8, total) catch return null;
-    @memcpy(rgb, decoded[0..total]);
-    return .{ .rgb = rgb, .w = @intCast(webp_w), .h = @intCast(webp_h) };
+    switch (hdr.codec) {
+        .stb => {
+            var w: c_int = 0;
+            var h: c_int = 0;
+            var channels: c_int = 0;
+            // 4 channels so transparency composites onto white.
+            const rgba = stb.stbi_load_from_memory(encoded.ptr, @intCast(encoded.len), &w, &h, &channels, 4) orelse return null;
+            defer stb.stbi_image_free(rgba);
+            if (w <= 0 or h <= 0) return null;
+            const uw: u32 = @intCast(w);
+            const uh: u32 = @intCast(h);
+            if (!imageDimsWithinCap(uw, uh)) return null;
+            const total_px: usize = @intCast(@as(u64, uw) * @as(u64, uh));
+            const rgb = allocator.alloc(u8, total_px * 3) catch return null;
+            for (0..total_px) |i| {
+                const a = @as(u16, rgba[i * 4 + 3]);
+                const inv_a = 255 - a;
+                rgb[i * 3 + 0] = @intCast((a * @as(u16, rgba[i * 4 + 0]) + inv_a * 255) / 255);
+                rgb[i * 3 + 1] = @intCast((a * @as(u16, rgba[i * 4 + 1]) + inv_a * 255) / 255);
+                rgb[i * 3 + 2] = @intCast((a * @as(u16, rgba[i * 4 + 2]) + inv_a * 255) / 255);
+            }
+            return .{ .rgb = rgb, .w = uw, .h = uh };
+        },
+        .webp => {
+            var webp_w: c_int = 0;
+            var webp_h: c_int = 0;
+            const decoded = webp.WebPDecodeRGB(encoded.ptr, encoded.len, &webp_w, &webp_h) orelse return null;
+            defer webp.WebPFree(decoded);
+            if (webp_w <= 0 or webp_h <= 0) return null;
+            const uw: u32 = @intCast(webp_w);
+            const uh: u32 = @intCast(webp_h);
+            if (!imageDimsWithinCap(uw, uh)) return null;
+            const total: usize = @intCast(@as(u64, uw) * @as(u64, uh) * 3);
+            const rgb = allocator.alloc(u8, total) catch return null;
+            @memcpy(rgb, decoded[0..total]);
+            return .{ .rgb = rgb, .w = uw, .h = uh };
+        },
+    }
 }
 
 fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp: chat_mod.VisionPreproc) ?chat_mod.ImageData {
@@ -1452,6 +1752,26 @@ fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp: ch
     return .{ .pixels = out_buf, .width = target, .height = target };
 }
 
+const VideoDecodeOutcome = union(enum) {
+    ok: struct { video: chat_mod.VideoData, output_pixels: u64 },
+    too_many_frames,
+    frame_too_large,
+    pixel_budget_exceeded,
+    unreadable,
+};
+
+fn decodeVideoFrameBase64(allocator: std.mem.Allocator, url: []const u8) ?[]u8 {
+    const sep = std.mem.indexOf(u8, url, ";base64,") orelse return null;
+    const b64 = url[sep + 8 ..];
+    const decoded_size = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return null;
+    const raw = allocator.alloc(u8, decoded_size) catch return null;
+    std.base64.standard.Decoder.decode(raw, b64) catch {
+        allocator.free(raw);
+        return null;
+    };
+    return raw;
+}
+
 /// Decode a `video_url` block's `frames` array — already-decoded-by-the-client
 /// JPEG/PNG data URLs, one per sampled frame; no video codec exists anywhere in
 /// this codebase, so frame extraction is the client's job — into ONE
@@ -1459,75 +1779,92 @@ fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp: ch
 /// from the FIRST frame and applied to every frame (a video's whole patch grid
 /// must be identical across frames), then grouped into `vp.tps`-sized temporal-
 /// patch groups — the last group pads by repeating its final frame, matching
-/// HF's video processor. Qwen-only: the only family declaring `video_token_id`.
-fn decodeVideoUrlContent(allocator: std.mem.Allocator, frame_urls: []const []const u8, vp: chat_mod.VisionPreproc) ?chat_mod.VideoData {
-    if (!arch_media.hasVideo(vp) or frame_urls.len == 0) return null;
-    const factor = std.math.mul(u32, vp.patch, vp.merge) catch return null;
-    if (factor == 0 or vp.tps == 0 or vp.tps > 8) return null;
+/// HF's video processor.
+///
+/// Header-probes every frame and checks frame count + total source & output
+/// pixel budgets BEFORE decoding any pixels, then decodes and normalizes one
+/// temporal group at a time so peak host RAM never holds all decoded RGB frames
+/// simultaneously.
+fn decodeVideoUrlContentChecked(
+    allocator: std.mem.Allocator,
+    frame_urls: []const []const u8,
+    vp: chat_mod.VisionPreproc,
+    remaining_output_pixels: u64,
+) VideoDecodeOutcome {
+    if (!arch_media.hasVideo(vp) or frame_urls.len == 0) return .unreadable;
+    if (frame_urls.len > MAX_VIDEO_FRAMES) return .too_many_frames;
+    const factor = std.math.mul(u32, vp.patch, vp.merge) catch return .unreadable;
+    if (factor == 0 or vp.tps == 0 or vp.tps > 8) return .unreadable;
 
-    // Decode every frame to RGB8 first — frame 0's natural size decides the
-    // resize target every later frame must also resize to.
-    var decoded = std.ArrayList(DecodedRgb).empty;
-    defer {
-        for (decoded.items) |d| d.deinit(allocator);
-        decoded.deinit(allocator);
-    }
-    for (frame_urls) |url| {
-        const sep = std.mem.indexOf(u8, url, ";base64,") orelse return null;
-        const b64 = url[sep + 8 ..];
-        const decoded_size = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return null;
-        const raw = allocator.alloc(u8, decoded_size) catch return null;
+    // Pass 1: probe every frame header and enforce per-frame and cumulative
+    // source pixel budgets BEFORE decoding any pixel buffer.
+    var first_w: u32 = 0;
+    var first_h: u32 = 0;
+    var total_src_pixels: u64 = 0;
+    for (frame_urls, 0..) |url, idx| {
+        const raw = decodeVideoFrameBase64(allocator, url) orelse return .unreadable;
         defer allocator.free(raw);
-        std.base64.standard.Decoder.decode(raw, b64) catch return null;
-        const rgb = decodeRgbOwned(allocator, raw) orelse return null;
-        decoded.append(allocator, rgb) catch {
-            rgb.deinit(allocator);
-            return null;
+        const hdr = switch (probeImageHeader(raw)) {
+            .ok => |h| h,
+            .too_large => return .frame_too_large,
+            .unreadable => return .unreadable,
         };
+        total_src_pixels +|= @as(u64, hdr.w) * @as(u64, hdr.h);
+        if (total_src_pixels > MAX_VIDEO_SOURCE_PIXELS) return .pixel_budget_exceeded;
+        if (idx == 0) {
+            first_w = hdr.w;
+            first_h = hdr.h;
+        }
     }
 
-    const first = decoded.items[0];
-    const rs = arch_media.videoResize(vp, @intCast(frame_urls.len), first.h, first.w, factor) orelse return null;
+    const rs = arch_media.videoResize(vp, @intCast(frame_urls.len), first_h, first_w, factor) orelse return .unreadable;
     const rh = rs.h;
     const rw = rs.w;
     const C: u32 = 3;
     const gh = rh / vp.patch;
     const gw = rw / vp.patch;
+    if (gh == 0 or gw == 0) return .unreadable;
     const n_per_group: usize = @as(usize, gh) * gw;
     const feat: usize = @as(usize, C) * vp.tps * vp.patch * vp.patch;
+    const grid_t: usize = (frame_urls.len + vp.tps - 1) / vp.tps;
+    const output_pixels: u64 = @as(u64, grid_t) * @as(u64, vp.tps) * @as(u64, rh) * @as(u64, rw);
+    if (output_pixels > remaining_output_pixels) return .pixel_budget_exceeded;
 
-    // Resize every frame to the shared (rh, rw) target.
-    var frames_chw = std.ArrayList([]f32).empty;
-    defer {
-        for (frames_chw.items) |f| allocator.free(f);
-        frames_chw.deinit(allocator);
-    }
-    for (decoded.items) |d| {
-        const source_len: usize = @as(usize, d.h) * d.w * C;
-        const chw = allocator.alloc(f32, @as(usize, C) * rh * rw) catch return null;
-        arch_media.normalizeChw(allocator, vp, chw, d.rgb[0..source_len], d.h, d.w, rh, rw, @intCast(frame_urls.len)) catch {
-            allocator.free(chw);
-            return null;
-        };
-        frames_chw.append(allocator, chw) catch {
-            allocator.free(chw);
-            return null;
-        };
-    }
+    // Pass 2: decode and normalize one temporal group (`<= vp.tps` frames) at a time,
+    // freeing each frame's RGB immediately after resize.
+    const total_floats = std.math.mul(usize, grid_t, std.math.mul(usize, n_per_group, feat) catch return .pixel_budget_exceeded) catch return .pixel_budget_exceeded;
+    const total_bytes = std.math.mul(usize, total_floats, 4) catch return .pixel_budget_exceeded;
+    const pv_bytes = allocator.alloc(u8, total_bytes) catch return .unreadable;
+    var ok = false;
+    defer if (!ok) allocator.free(pv_bytes);
+    const pv_f32 = @as([*]f32, @ptrCast(@alignCast(pv_bytes.ptr)))[0..total_floats];
 
-    // Group into tps-sized temporal patches, padding the last group by
-    // repeating its final frame.
-    const grid_t: usize = (frames_chw.items.len + vp.tps - 1) / vp.tps;
-    const pv_bytes = allocator.alloc(u8, grid_t * n_per_group * feat * 4) catch return null;
-    const pv_f32 = @as([*]f32, @ptrCast(@alignCast(pv_bytes.ptr)))[0 .. grid_t * n_per_group * feat];
+    var group_bufs: [8]?[]f32 = @splat(null);
+    defer for (&group_bufs) |*slot| if (slot.*) |buf| allocator.free(buf);
+    const chw_len: usize = @as(usize, C) * rh * rw;
+    for (0..vp.tps) |k| {
+        group_bufs[k] = allocator.alloc(f32, chw_len) catch return .unreadable;
+    }
 
     var group_frames: [8][]const f32 = undefined;
     var g: usize = 0;
     while (g < grid_t) : (g += 1) {
         var k: usize = 0;
         while (k < vp.tps) : (k += 1) {
-            const idx = @min(g * vp.tps + k, frames_chw.items.len - 1);
-            group_frames[k] = frames_chw.items[idx];
+            const frame_idx = g * vp.tps + k;
+            if (frame_idx < frame_urls.len) {
+                const raw = decodeVideoFrameBase64(allocator, frame_urls[frame_idx]) orelse return .unreadable;
+                defer allocator.free(raw);
+                const rgb = decodeRgbOwned(allocator, raw) orelse return .unreadable;
+                defer rgb.deinit(allocator);
+                const source_len: usize = @as(usize, rgb.h) * rgb.w * C;
+                const dst = group_bufs[k].?;
+                arch_media.normalizeChw(allocator, vp, dst, rgb.rgb[0..source_len], rgb.h, rgb.w, rh, rw, @intCast(frame_urls.len)) catch return .unreadable;
+                group_frames[k] = dst;
+            } else {
+                // Tail group pads by repeating its final frame.
+                group_frames[k] = group_frames[k - 1];
+            }
         }
         const out_slice = pv_f32[g * n_per_group * feat ..][0 .. n_per_group * feat];
         vision_common.buildPixelValuesVideo(out_slice, group_frames[0..vp.tps], C, rh, rw, vp.patch, vp.merge);
@@ -1536,7 +1873,18 @@ fn decodeVideoUrlContent(allocator: std.mem.Allocator, frame_urls: []const []con
     log.info("  Decoded {d} frames → {s} video grid_t={d} grid {d}x{d} ({d} tokens, resized {d}x{d})\n", .{
         frame_urls.len, @tagName(vp.mode), grid_t, gh, gw, grid_t * n_per_group / (@as(usize, vp.merge) * vp.merge), rw, rh,
     });
-    return .{ .pixels = pv_bytes, .grid_t = @intCast(grid_t), .grid_h = gh, .grid_w = gw };
+    ok = true;
+    return .{ .ok = .{
+        .video = .{ .pixels = pv_bytes, .grid_t = @intCast(grid_t), .grid_h = gh, .grid_w = gw },
+        .output_pixels = output_pixels,
+    } };
+}
+
+fn decodeVideoUrlContent(allocator: std.mem.Allocator, frame_urls: []const []const u8, vp: chat_mod.VisionPreproc) ?chat_mod.VideoData {
+    return switch (decodeVideoUrlContentChecked(allocator, frame_urls, vp, MAX_VIDEO_OUTPUT_PIXELS)) {
+        .ok => |res| res.video,
+        else => null,
+    };
 }
 
 /// Decode a `video_url` block's `frames` array into `list`, mirroring
@@ -2224,6 +2572,173 @@ test "a long agent session's 65 images pass the image limit" {
     defer t.parsed.deinit();
     defer t.wire.deinit();
     try std.testing.expect(t.wire.media.refusal() == null);
+}
+
+fn craftedPngHeaderBytes(a: std.mem.Allocator, w: u32, h: u32) ![]u8 {
+    var png = std.ArrayList(u8).empty;
+    defer png.deinit(a);
+    try png.appendSlice(a, &.{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a });
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], w, .big);
+    std.mem.writeInt(u32, ihdr[4..8], h, .big);
+    @memcpy(ihdr[8..13], &[_]u8{ 8, 0, 0, 0, 0 });
+    const idat = [_]u8{ 0x78, 0x01 };
+    for ([_]struct { []const u8, []const u8 }{ .{ "IHDR", &ihdr }, .{ "IDAT", &idat }, .{ "IEND", "" } }) |chunk| {
+        var word: [4]u8 = undefined;
+        std.mem.writeInt(u32, &word, @intCast(chunk[1].len), .big);
+        try png.appendSlice(a, &word);
+        const body_at = png.items.len;
+        try png.appendSlice(a, chunk[0]);
+        try png.appendSlice(a, chunk[1]);
+        std.mem.writeInt(u32, &word, std.hash.Crc32.hash(png.items[body_at..]), .big);
+        try png.appendSlice(a, &word);
+    }
+    return png.toOwnedSlice(a);
+}
+
+fn craftedWebpVp8xHeaderBytes(w: u32, h: u32) [30]u8 {
+    var buf: [30]u8 = @splat(0);
+    @memcpy(buf[0..4], "RIFF");
+    std.mem.writeInt(u32, buf[4..8], 22, .little);
+    @memcpy(buf[8..16], "WEBPVP8X");
+    std.mem.writeInt(u32, buf[16..20], 10, .little);
+    const wm1 = w - 1;
+    const hm1 = h - 1;
+    buf[24] = @truncate(wm1);
+    buf[25] = @truncate(wm1 >> 8);
+    buf[26] = @truncate(wm1 >> 16);
+    buf[27] = @truncate(hm1);
+    buf[28] = @truncate(hm1 >> 8);
+    buf[29] = @truncate(hm1 >> 16);
+    return buf;
+}
+
+fn dataUrlOf(a: std.mem.Allocator, mime: []const u8, bytes: []const u8) ![]u8 {
+    const out = try a.alloc(u8, mime.len + std.base64.standard.Encoder.calcSize(bytes.len));
+    @memcpy(out[0..mime.len], mime);
+    _ = std.base64.standard.Encoder.encode(out[mime.len..], bytes);
+    return out;
+}
+
+test "H-01: oversized PNG and WebP headers are refused with 400 before decode allocation" {
+    const a = std.testing.allocator;
+    // Tiny crafted PNG headers (~59 B): one exceeding edge cap (65000x16000) and one within edge cap but > 64 MP (10000x10000).
+    const png_edge = try craftedPngHeaderBytes(a, 65000, 16000);
+    defer a.free(png_edge);
+    const png_mp = try craftedPngHeaderBytes(a, 10000, 10000);
+    defer a.free(png_mp);
+    const png_65k = try craftedPngHeaderBytes(a, 65000, 65000);
+    defer a.free(png_65k);
+    // Tiny crafted 30-byte WebP VP8X headers: 65000x65000 and 10000x10000.
+    const webp_65k = craftedWebpVp8xHeaderBytes(65000, 65000);
+    const webp_mp = craftedWebpVp8xHeaderBytes(10000, 10000);
+    // Tiny crafted 15-byte JPEG SOF0 header declaring 65000x65000 (0xFDE8 x 0xFDE8).
+    const jpeg_65k = [_]u8{
+        0xff, 0xd8, // SOI
+        0xff, 0xc0, 0x00, 0x0b, // SOF0, length 11
+        0x08, // 8-bit precision
+        0xfd, 0xe8, // height = 65000
+        0xfd, 0xe8, // width = 65000
+        0x01, 0x01, 0x11, 0x00, // 1 component
+    };
+
+    try std.testing.expect(imageHeaderSize(png_edge) == null);
+    try std.testing.expect(imageHeaderSize(png_mp) == null);
+    try std.testing.expect(imageHeaderSize(png_65k) == null);
+    try std.testing.expect(imageHeaderSize(&webp_65k) == null);
+    try std.testing.expect(imageHeaderSize(&webp_mp) == null);
+    try std.testing.expect(imageHeaderSize(&jpeg_65k) == null);
+
+    // decodeRgbOwned must refuse BEFORE touching the allocator (0 allocations).
+    var no_alloc = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    for ([_][]const u8{ png_edge, png_mp, png_65k, &webp_65k, &webp_mp, &jpeg_65k }) |raw| {
+        try std.testing.expect(decodeRgbOwned(no_alloc.allocator(), raw) == null);
+        try std.testing.expectEqual(@as(usize, 0), no_alloc.alloc_index);
+    }
+
+    // End-to-end wire parse returns a clean HTTP 400 refusal without admitting the image.
+    const png_url = try dataUrlOf(a, "data:image/png;base64,", png_edge);
+    defer a.free(png_url);
+    const webp_url = try dataUrlOf(a, "data:image/webp;base64,", &webp_65k);
+    defer a.free(webp_url);
+    const jpeg_url = try dataUrlOf(a, "data:image/jpeg;base64,", &jpeg_65k);
+    defer a.free(jpeg_url);
+    for ([_][]const u8{ png_url, webp_url, jpeg_url }) |url| {
+        const body = try std.fmt.allocPrint(a, "{{\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}]}}]}}", .{url});
+        defer a.free(body);
+        var t = try testOpenAiWire(body);
+        defer t.parsed.deinit();
+        defer t.wire.deinit();
+        const fault = t.wire.media.refusal() orelse return error.TestExpectedRefusal;
+        try std.testing.expectEqual(@as(u16, 400), fault.code());
+        try std.testing.expect(!fault.server_error);
+        try std.testing.expect(std.mem.indexOf(u8, fault.text(), "16384") != null);
+    }
+}
+
+test "H-01: oversized video frame count is refused with 400 before decoding frames" {
+    const a = std.testing.allocator;
+    const procs = processors();
+    const vp = procs.qwen orelse procs.glm5 orelse return;
+    var body = std.ArrayList(u8).empty;
+    defer body.deinit(a);
+    try body.appendSlice(a, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"fps\":2,\"frames\":[");
+    for (0..257) |i| {
+        if (i > 0) try body.append(a, ',');
+        try body.appendSlice(a, "\"data:image/png;base64," ++ test_png_red ++ "\"");
+    }
+    try body.appendSlice(a, "]}}]}]}");
+    const parsed = try request_parse.parseSpelled(a, body.items);
+    defer parsed.deinit();
+    var wire = WireMessages.init(a);
+    defer wire.deinit();
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    try readOpenAiMessages(&wire, msgs, vp);
+    const fault = wire.media.refusal() orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqual(@as(u16, 400), fault.code());
+    try std.testing.expect(!fault.server_error);
+    try std.testing.expect(std.mem.indexOf(u8, fault.text(), "frames") != null);
+}
+
+test "H-01: video total pixel budget and oversized frame headers are refused before pixel decode" {
+    const a = std.testing.allocator;
+    const procs = processors();
+    const vp = procs.qwen orelse procs.glm5 orelse return;
+    // 17 frames of 4096x4096 PNG headers = 272 MiPx > MAX_VIDEO_SOURCE_PIXELS (256 MiPx), refused in pass 1.
+    const png_4k = try craftedPngHeaderBytes(a, 4096, 4096);
+    defer a.free(png_4k);
+    const url_4k = try dataUrlOf(a, "data:image/png;base64,", png_4k);
+    defer a.free(url_4k);
+    var frames_4k: [17][]const u8 = @splat(url_4k);
+    try std.testing.expectEqual(VideoDecodeOutcome.pixel_budget_exceeded, decodeVideoUrlContentChecked(a, &frames_4k, vp, MAX_VIDEO_OUTPUT_PIXELS));
+
+    // A single frame declaring 65000x65000 WebP header is refused as frame_too_large before pixel decode.
+    const webp_65k = craftedWebpVp8xHeaderBytes(65000, 65000);
+    const url_webp = try dataUrlOf(a, "data:image/webp;base64,", &webp_65k);
+    defer a.free(url_webp);
+    const frames_webp = [_][]const u8{url_webp};
+    try std.testing.expectEqual(VideoDecodeOutcome.frame_too_large, decodeVideoUrlContentChecked(a, &frames_webp, vp, MAX_VIDEO_OUTPUT_PIXELS));
+}
+
+test "H-01: DecodeGate caps concurrent multi-hundred-MiB image decodes across 8 threads" {
+    var gate: DecodeGate = .{ .max_workers = 8, .max_bytes = MAX_CONCURRENT_DECODE_BYTES };
+    const per_worker: u64 = 256 * 1024 * 1024; // 256 MiB each -> at most 2 concurrent under 512 MiB cap
+    const Worker = struct {
+        fn run(g: *DecodeGate, bytes: u64) void {
+            g.acquire(bytes);
+            defer g.release(bytes);
+            // Brief spin/yield so overlapping threads actually contend on the gate.
+            var i: usize = 0;
+            while (i < 50_000) : (i += 1) std.mem.doNotOptimizeAway(i);
+        }
+    };
+    var threads: [8]std.Thread = undefined;
+    for (&threads) |*th| th.* = try std.Thread.spawn(.{}, Worker.run, .{ &gate, per_worker });
+    for (threads) |th| th.join();
+    try std.testing.expectEqual(@as(usize, 0), gate.active_workers);
+    try std.testing.expectEqual(@as(u64, 0), gate.active_bytes);
+    try std.testing.expect(gate.peak_bytes <= MAX_CONCURRENT_DECODE_BYTES);
+    try std.testing.expect(gate.peak_workers <= 2);
 }
 
 test {

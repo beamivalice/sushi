@@ -3208,3 +3208,116 @@ test "kv_disk_persist: ssmTargetPositions trims oldest volume points for ssm_bud
     try testing.expectEqualSlices(u32, &.{ held_spare, g2, g3, tip }, kept_b);
 }
 
+test "L-82: failed index commit keeps prior ring restore-point files intact on disk" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    // Build a ringed cache with 1536 tokens and seed RING_DISK_MAX_PER_ENTRY (8) chunk-aligned ring files on disk.
+    const total_toks = 1536;
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try fillCache(&cache, s, 2, total_toks, 8, 0.0, .float32);
+    cache.entries[0].ringed = true;
+    var tokens: [total_toks]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
+
+    // Commit incrementally at 8 chunk-aligned positions >= MIN_DISK_ADVANTAGE_TOKENS (512) so all 8 ring files land.
+    const initial_positions = [_]u32{ 512, 640, 768, 896, 1024, 1152, 1280, 1408 };
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-l82-ring", 0, 128);
+        defer tier.deinit();
+        for (initial_positions) |pos| {
+            const rc: disk.RingCommit = .{ .window = 64 };
+            _ = try tier.appendCommitWithRing(cache.entries, pos, cache.config, tokens[0..pos], false, null, null, null, rc, s);
+        }
+        try testing.expectEqual(@as(usize, 1), tier.entryCount());
+        try testing.expectEqual(@as(usize, RING_DISK_MAX_PER_ENTRY), tier.entries.items[0].rings.len);
+
+        // Block meta.json.<pid>.tmp so the next commit fails at writeMeta after persistRings!
+        var staging: [96]u8 = undefined;
+        const block_rel = try std.fmt.bufPrint(&staging, "fp-l82-ring/e1/meta.json.{d}.tmp", .{std.c.getpid()});
+        try kv_disk_fs.testMkdirAt(io, base, block_rel);
+
+        // Extending to 1536 wants a 9th ring file, which causes retention to drop one prior ring file.
+        const rc_next: disk.RingCommit = .{ .window = 64 };
+        try testing.expectError(error.IsDir, tier.appendCommitWithRing(cache.entries, 1536, cache.config, tokens[0..1536], false, null, null, null, rc_next, s));
+
+        // ALL 8 prior ring files must STILL exist intact on disk because the index commit failed!
+        for (initial_positions) |pos| {
+            var rbuf: [512]u8 = undefined;
+            const rpath = try std.fmt.bufPrint(&rbuf, "{s}/e1/r{d:0>7}.safetensors", .{ tier.root, pos });
+            try testing.expect(tier.fs.stat(rpath) != null);
+        }
+    }
+
+    // Reloading from disk recovers all 8 prior ring files cleanly.
+    var reloaded = try DiskTier.init(testing.allocator, io, base, "fp-l82-ring", 0, 128);
+    defer reloaded.deinit();
+    try testing.expectEqual(@as(usize, 1), reloaded.entryCount());
+    try testing.expectEqual(@as(usize, RING_DISK_MAX_PER_ENTRY), reloaded.entries.items[0].rings.len);
+}
+
+test "L-82: failed index commit keeps prior SSM restore-point files intact on disk" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    try fillCache(&cache, s, 3, 640, 8, 0.0, .float32);
+    var tokens: [640]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
+
+    var src128 = buildHybridEntries(s, 100.0, 500.0);
+    defer freeHybridEntries(&src128);
+    var src256 = buildHybridEntries(s, 200.0, 600.0);
+    defer freeHybridEntries(&src256);
+    var src384 = buildHybridEntries(s, 300.0, 700.0);
+    defer freeHybridEntries(&src384);
+    var cps1 = [_]trunk.SSMCheckpoint{
+        try trunk.captureSsmCheckpoint(testing.allocator, &src128, 128, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &src256, 256, s),
+    };
+    defer for (&cps1) |*cp| cp.deinit(testing.allocator);
+    var cps2 = [_]trunk.SSMCheckpoint{
+        try trunk.captureSsmCheckpoint(testing.allocator, &src384, 384, s),
+    };
+    defer for (&cps2) |*cp| cp.deinit(testing.allocator);
+
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-l82-ssm", 0, 128);
+        defer tier.deinit();
+        tier.ssm_max_per_entry = 2;
+
+        _ = try tier.appendCommit(cache.entries, 512, cache.config, tokens[0..512], false, &cps1, s);
+        try testing.expectEqualSlices(u32, &.{ 128, 256 }, tier.entries.items[0].ssm_positions);
+
+        // Block meta.json.<pid>.tmp so adding pos=384 (which wants to drop pos=128) fails at writeMeta!
+        var staging: [96]u8 = undefined;
+        const block_rel = try std.fmt.bufPrint(&staging, "fp-l82-ssm/e1/meta.json.{d}.tmp", .{std.c.getpid()});
+        try kv_disk_fs.testMkdirAt(io, base, block_rel);
+
+        try testing.expectError(error.IsDir, tier.appendCommit(cache.entries, 640, cache.config, tokens[0..640], false, &cps2, s));
+
+        // Prior restore-point files s0000128 and s0000256 MUST still exist intact on disk!
+        for ([_]u32{ 128, 256 }) |pos| {
+            var spbuf: [512]u8 = undefined;
+            const spath = try std.fmt.bufPrint(&spbuf, "{s}/e1/s{d:0>7}.safetensors", .{ tier.root, pos });
+            try testing.expect(tier.fs.stat(spath) != null);
+        }
+    }
+
+    // Reload after failed commit: both prior SSM checkpoints survive intact!
+    var reloaded = try DiskTier.init(testing.allocator, io, base, "fp-l82-ssm", 0, 128);
+    defer reloaded.deinit();
+    try testing.expectEqual(@as(usize, 1), reloaded.entryCount());
+    try testing.expectEqualSlices(u32, &.{ 128, 256 }, reloaded.entries.items[0].ssm_positions);
+}
+
