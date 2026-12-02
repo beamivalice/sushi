@@ -4,7 +4,7 @@ A temporary A/B knob is fine while a kernel, optimization or fix is being develo
 
 **Reading the columns.** *where* is file:line of the read site (served path first; a group lists files). *read* is `once` (cached on first use on the served path), `boot` or `load` (once at startup or model load), `per request`, `per call` / `per forward` / `per round` (an uncached `getenv` on a repeated path), or `test` (never on the served path). Every diagnostic read treats empty and a leading `0` as off. *documented* is a hit in `docs/`, `README.md`, `tests/CLAUDE.md` or `--help`.
 
-**Summary.** 211 unique vars (213 entries across the six active tables; `MLX_ENABLE_TF32` appears in both Tradeoff levers and Diagnostics, and `HF_HOME` appears in both Hugging Face rows under Paths and config). By kind: tradeoff levers 14, diagnostics 88, microbenches 20, test-only seams 75, paths and config 13 unique (14 entries), flag twins that are not equivalents 2.
+**Summary.** 212 unique vars (214 entries across the six active tables; `MLX_ENABLE_TF32` appears in both Tradeoff levers and Diagnostics, and `HF_HOME` appears in both Hugging Face rows under Paths and config). By kind: tradeoff levers 14, diagnostics 88, microbenches 20, test-only seams 75, paths and config 14 unique (15 entries), flag twins that are not equivalents 2.
 
 ## Tradeoff levers (14)
 
@@ -168,12 +168,13 @@ Inputs and hooks that real-pack tests and scripts use.
 | `SUSHI_HF_ENDPOINT` | `hf_pull.zig:17` (`endpoint`), `pack_update.zig` | replaces `https://huggingface.co` for `sushi pull`, `sushi list` sizes, the web page's Available list (its catalog and downloads) and the pack-revision lookups, so a stub repo is served offline (`tests/test_pull_integrity.sh`, `tests/test_pack_update.sh`, `tests/test_downloads.sh`) | per call | yes: usage, server-lifecycle, tests/CLAUDE |
 | `SUSHI_UPDATE_API` | `update.zig:29` | replaces `https://api.github.com` for the update check (`tests/test_self_update.sh`) | per update check | yes: server-lifecycle, tests/CLAUDE |
 
-## Paths and config (13)
+## Paths and config (14)
 
 A path, a host session check, a credential or an output location.
 
 | var | where | default → effect | read | documented |
 |---|---|---|---|---|
+| `SUSHI_API_KEY` | `cli.zig:1438` (`resolveReplApiKey`) | fallback Bearer key for local `sushi run` / REPL HTTP requests when `--api-key` / `--api-key-env` is not passed | per REPL session | yes: server-http-apis |
 | `HF_TOKEN`, `HF_TOKEN_PATH`, `HF_HOME` | `pack_update.zig:145` (`HfEnv`) | Bearer token for `sushi pull` and `sushi list`: `HF_TOKEN`, else the file `HF_TOKEN_PATH`, else `$HF_HOME/token`, else `~/.cache/huggingface/token` (the standard Hugging Face names); curl reads it from a 0600 temp header file, never argv | per call | yes: usage |
 | `HF_HUB_CACHE`, `HF_HOME`, `XDG_CACHE_HOME` | `model_discovery.zig:518-520` (`hfHubCacheRoot`) | Hugging Face Hub cache scanned read-only when `--hf-cache` or `server.hf_cache` opts in: `HF_HUB_CACHE`, else `$HF_HOME/hub`, else `$XDG_CACHE_HOME/huggingface/hub`, else `~/.cache/huggingface/hub` (off by default) | boot / per call | yes: usage, server-lifecycle, server-webui, --help |
 | `XDG_CONFIG_HOME` | `launch.zig:1105` | target directory root for `sushi launch opencode --persist` (`$XDG_CONFIG_HOME/opencode`, falling back to `$HOME/.config/opencode`; must be an absolute path) | per call | yes: flags, server-http-apis |

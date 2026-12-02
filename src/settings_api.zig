@@ -659,7 +659,7 @@ fn stubFit(io: std.Io, allocator: std.mem.Allocator, row: *const ModelRow) model
     const geometry = sm.found and sm.hidden_size > 0 and sm.num_hidden_layers > 0 and sm.num_experts > 0 and
         sm.num_experts_per_tok > 0 and sm.moe_intermediate_size > 0;
     const probe = model_mod.ModelConfig{ .model_type = arch, .expert_layout = if (sm.quantized_experts) .exl3_k4 else .mxfp4_w123 };
-    var fit = arch_flags.settingsFit(&probe);
+    var fit = arch_flags.stubSettingsFit(&probe);
     fit.streams_experts = geometry and expert_quant.isExpertStreamingArch(arch);
     fit.has_vision = sm.has_vision;
     fit.streaming_required = arch_config.fact(&probe, "streams_experts") or models_api.streamingRequiredMarker(arch, sm.quant_bits, sm.quantized_experts, geometry, row.index_complete);
@@ -2683,4 +2683,38 @@ test "settings api: memory_budget_gb renders with max_decimals=1, parses 45.5, a
     }) orelse return error.TestExpectedRefusal;
     try testing.expect(std.mem.indexOf(u8, refused, "memory_budget_gb") != null);
     try testing.expect(std.mem.indexOf(u8, refused, "ssd_budget_gb") != null);
+}
+
+test "settings api: unloaded stubFit uses static hardware concurrency cap instead of zero-slot exclusive_decode" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const hw_cap: u32 = @intCast(@import("arch/sched.zig").hwJoinedRowsMax());
+
+    for ([_][]const u8{ "hy_v4_flash", "step5_vl", "deepseek_v41", "qwen4_exp" }) |arch_name| {
+        if (arch_config.ofConfigType(arch_name) == null) continue;
+        const row: ModelRow = .{ .id = arch_name, .path = root, .state = "unloaded", .bytes = 0, .fit = .{ .arch = arch_name, .streams_experts = false, .has_vision = false } };
+        const fit = stubFit(io, a, &row);
+        try testing.expect(!fit.exclusive_decode);
+        try testing.expectEqual(hw_cap, fit.max_concurrent_cap);
+        const lim = model_settings.limit("max_concurrent", fit);
+        try testing.expectEqual(hw_cap, lim.max);
+        try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = 4 } }}) == null);
+        try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = @intCast(hw_cap + 1) } }}) != null);
+    }
+    if (arch_config.ofConfigType("glm5_next") != null) {
+        const row: ModelRow = .{ .id = "glm5", .path = root, .state = "unloaded", .bytes = 0, .fit = .{ .arch = "glm5_next", .streams_experts = false, .has_vision = false } };
+        const fit = stubFit(io, a, &row);
+        try testing.expect(!fit.exclusive_decode);
+        try testing.expectEqual(@as(u32, 4), fit.max_concurrent_cap);
+        try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = 4 } }}) == null);
+        try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = 5 } }}) != null);
+    }
 }

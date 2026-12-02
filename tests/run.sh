@@ -309,6 +309,8 @@ print_plan() {
 RESULTS=
 FAILED=0
 HALT_NOTE=0
+PACK_LOCK_OWNER=
+PACK_CHILD=
 
 record() { # status pass rel secs
     printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$RESULTS"
@@ -334,11 +336,23 @@ run_one() {
     esac
     case "$(head -1 "$f")" in *bun*) interp=bun ;; esac
     owner="${GPU_LOCK_OWNER:-tests}-$(basename "$rel")"
-    [ "$tier" != pack ] || "$ROOT/scripts/gpu-lock.sh" acquire "$owner"
+    if [ "$tier" = pack ]; then
+        PACK_LOCK_OWNER="$owner"
+        "$ROOT/scripts/gpu-lock.sh" acquire "$owner" --pid "$$" || { PACK_LOCK_OWNER=; return 1; }
+    fi
     t0=$(date +%s)
-    (cd "$ROOT" && SUSHI_PASS_MODEL="$(pass_model "$pass")" $interp "$f" < /dev/null > "$log" 2>&1)
-    rc=$?
-    [ "$tier" != pack ] || "$ROOT/scripts/gpu-lock.sh" release "$owner"
+    if [ "$tier" = pack ]; then
+        (cd "$ROOT" && SUSHI_PASS_MODEL="$(pass_model "$pass")" $interp "$f" < /dev/null > "$log" 2>&1) &
+        PACK_CHILD=$!
+        wait "$PACK_CHILD"
+        rc=$?
+        PACK_CHILD=
+        "$ROOT/scripts/gpu-lock.sh" release "$owner"
+        PACK_LOCK_OWNER=
+    else
+        (cd "$ROOT" && SUSHI_PASS_MODEL="$(pass_model "$pass")" $interp "$f" < /dev/null > "$log" 2>&1)
+        rc=$?
+    fi
     t0=$(($(date +%s) - t0))
     case "$rc" in
         0) record PASS "$pass" "$rel" "$t0" ;;
@@ -410,7 +424,15 @@ run_pass() {
 
 finish() {
     local rc=$?
-    trap - EXIT
+    trap - EXIT INT TERM HUP
+    if [ -n "${PACK_CHILD:-}" ]; then
+        kill -TERM "$PACK_CHILD" 2> /dev/null || true
+        PACK_CHILD=
+    fi
+    if [ -n "${PACK_LOCK_OWNER:-}" ]; then
+        "$ROOT/scripts/gpu-lock.sh" release "$PACK_LOCK_OWNER" 2> /dev/null || true
+        PACK_LOCK_OWNER=
+    fi
     if type sushi_stop > /dev/null 2>&1; then sushi_stop "$rc" || { [ "$rc" -ne 0 ] || rc=1; }; fi
     if [ -n "$RESULTS" ] && [ -d "$OUT" ]; then
         {
@@ -464,6 +486,14 @@ START=$(date +%s)
 export SUSHI_RUN_DIR="$OUT"
 . "$SELF_DIR/lib/boot.sh"
 SUSHI_TRAP_ARMED=1
+on_signal() {
+    local sig="$1"
+    [ -z "${PACK_CHILD:-}" ] || kill -TERM "$PACK_CHILD" 2> /dev/null || true
+    exit $((128 + sig))
+}
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
+trap 'on_signal 1' HUP
 trap finish EXIT
 
 if [ "$NO_BUILD" = 0 ] && echo ",$TIERS," | grep -Eq ',(host|pack|live),'; then

@@ -103,14 +103,38 @@ settle() {
   echo "gpu-lock: available memory still rising after ${SETTLE_MAX}s; starting anyway" >&2
 }
 
-# take <owner> <pid|empty> <max-min>
+# Returns 0 when the caller of `acquire` (original parent process, or explicit --pid target) is gone.
+caller_gone() {
+  local orig_ppid=$1 target_pid=$2 cur_ppid
+  if [ -n "$target_pid" ] && ! alive "$target_pid"; then return 0; fi
+  if [ -n "$orig_ppid" ] && [ "$orig_ppid" -gt 1 ]; then
+    cur_ppid=$(ps -o ppid= -p "$$" 2>/dev/null | tr -d ' ')
+    if [ -n "$cur_ppid" ] && [ "$cur_ppid" != "$orig_ppid" ]; then return 0; fi
+    if ! alive "$orig_ppid"; then return 0; fi
+  fi
+  return 1
+}
+
+# take <owner> <pid|empty> <max-min> [watch_ppid]
 take() {
-  local owner=$1 n last t ahead
+  local owner=$1 target_pid=$2 max_min=$3 watch_ppid=${4:-} n last t ahead held=0
   mkdir -p "$Q"
   last=$(tickets | tail -1)
   n=$((${last:-0} + 1))
   until ln -s "$$ $owner" "$Q/$n" 2>/dev/null; do n=$((n + 1)); done
+  abort_take() {
+    [ "$held" = 1 ] && rm -rf "$L"
+    ln -s done "$Q/.done.$$" 2>/dev/null && mv -f "$Q/.done.$$" "$Q/$n" 2>/dev/null || rm -f "$Q/$n"
+  }
+  trap 'abort_take; exit 130' INT
+  trap 'abort_take; exit 143' TERM
+  trap 'abort_take; exit 129' HUP
   while :; do
+    if caller_gone "$watch_ppid" "$target_pid"; then
+      abort_take
+      echo "gpu-lock: caller/target pid gone while waiting; aborting acquire for $owner" >&2
+      exit 1
+    fi
     reap
     ahead=
     for t in $(tickets); do
@@ -118,15 +142,29 @@ take() {
       if live "$t"; then ahead=$t; break; fi
       rm -f "$Q/$t"
     done
-    [ -z "$ahead" ] && mkdir "$L" 2>/dev/null && break
+    if [ -z "$ahead" ] && mkdir "$L" 2>/dev/null; then
+      held=1
+      if caller_gone "$watch_ppid" "$target_pid"; then
+        abort_take
+        echo "gpu-lock: caller/target pid gone on acquire; releasing lock for $owner" >&2
+        exit 1
+      fi
+      break
+    fi
     sleep "$POLL"
   done
   echo "$owner $(date '+%Y-%m-%d %H:%M:%S')" > "$L/owner"
   date +%s > "$L/start"
-  echo "$3" > "$L/max_min"
-  [ -z "$2" ] || echo "$2" > "$L/pid"
+  echo "$max_min" > "$L/max_min"
+  [ -z "$target_pid" ] || echo "$target_pid" > "$L/pid"
   ln -s done "$Q/.done.$$" && mv -f "$Q/.done.$$" "$Q/$n"
   settle
+  if caller_gone "$watch_ppid" "$target_pid"; then
+    rm -rf "$L"
+    echo "gpu-lock: caller/target pid gone during settle; releasing lock for $owner" >&2
+    exit 1
+  fi
+  trap - INT TERM HUP
 }
 
 # release_as <owner> [break]: fails unless <owner> holds the lock
@@ -170,7 +208,7 @@ case "${1:-}" in
     shift 2
     pid= max=15
     parse acquire "$@"
-    take "$owner" "$pid" "$max"
+    take "$owner" "$pid" "$max" "$PPID"
     ;;
   run)
     owner="${2:-}"; [ -n "$owner" ] || usage

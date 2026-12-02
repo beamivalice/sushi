@@ -617,6 +617,36 @@ check "  without booting anything" "$([ ! -e "$WORK/out5/qwen4-api.END" ] && ech
 
 check "no boot waited for memory to settle" "$([ ! -e "$WORK/mem_reads.log" ] && echo 1 || echo 0)"
 
+# M-80: interrupting a pack-tier run (SIGTERM) must release its GPU lock promptly and leave no orphan lock.
+PACKFX="$WORK/packfx"
+mkdir -p "$PACKFX"
+mk "$PACKFX" test_pack_slow.sh tier=pack
+cat >> "$PACKFX/test_pack_slow.sh" <<SH
+touch "$WORK/pack_started"
+sleep 30
+SH
+matrix "$PACKFX"
+SUSHI_TESTS_DIR="$PACKFX" SUSHI_BIN="$STUB" SUSHI_MODELS_DIR="$WORK/models" \
+  "$RUN" --no-build --tier pack --model shared --only test_pack_slow.sh --out "$WORK/out-pack-term" \
+  > "$WORK/out-pack-term.stdout" 2>&1 &
+PACK_RUN_PID=$!
+for i in $(seq 100); do [ -e "$WORK/pack_started" ] && break; sleep 0.05; done
+check "pack-tier script started under the GPU lock" "$([ -e "$WORK/pack_started" ] && [ "$(lock_free)" = 0 ] && echo 1 || echo 0)"
+kill -TERM "$PACK_RUN_PID" 2>/dev/null || true
+PACK_EXITED=0
+for i in $(seq 100); do
+    if ! kill -0 "$PACK_RUN_PID" 2>/dev/null; then PACK_EXITED=1; break; fi
+    sleep 0.05
+done
+wait "$PACK_RUN_PID" 2>/dev/null || true
+if [ "$PACK_EXITED" = 0 ]; then kill -9 "$PACK_RUN_PID" 2>/dev/null || true; wait "$PACK_RUN_PID" 2>/dev/null || true; fi
+eq "SIGTERM stops a pack-tier run promptly" "$PACK_EXITED" "1"
+eq "SIGTERM on a pack-tier run releases the GPU lock" "$(lock_free)" "1"
+if [ "$(lock_free)" = 0 ]; then
+    holder=$("$LOCK" status | head -1 | cut -d' ' -f1)
+    "$LOCK" break "$holder" 2>/dev/null || true
+fi
+
 echo
 echo "  passed: $PASS   failed: $FAIL"
 [ "$FAIL" -eq 0 ]

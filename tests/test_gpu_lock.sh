@@ -259,5 +259,34 @@ echo "$R" | grep -q "never there to block"; check $? "rule says the lock never b
 echo "$R" | grep -q "M5 Ultra"; check $? "rule names the M5 Ultra's memory sum"
 $LOCK nope 2>&1 | grep -q "| rule"; check $? "usage names rule"
 
+# M-80: a caller killed while its child `acquire` is waiting must NEVER leave an orphan that later takes the lock forever.
+$LOCK acquire alpha
+# Use a non-exec subshell (trailing command prevents bash from exec-optimizing `$LOCK`).
+( GPU_LOCK_POLL_S=0.1 $LOCK acquire orphan-waiter; echo should-not-run > "$TMP/orphan-ran" ) & CALLER=$!; BG="$BG $CALLER"
+wait_queued orphan-waiter; check $? "orphan-waiter queues behind alpha"
+ORPHAN_PID=$($LOCK status | sed -nE 's/^ +[0-9]+\. orphan-waiter \(pid ([0-9]+),.*/\1/p')
+BG="$BG $ORPHAN_PID"
+kill -9 "$CALLER"; wait "$CALLER" 2>/dev/null
+# Give the orphaned waiter a couple of polls to detect its dead caller and exit cleanly.
+for i in $(seq 30); do kill -0 "$ORPHAN_PID" 2>/dev/null || break; sleep 0.05; done
+$LOCK release alpha
+sleep 0.3
+[ "$($LOCK status)" = free ]; check $? "killed caller's orphaned acquire never takes the lock (got: $($LOCK status))"
+[ ! -e "$TMP/orphan-ran" ]; check $? "killed caller's trailing command never ran"
+kill -0 "$ORPHAN_PID" 2>/dev/null; [ $? != 0 ]; check $? "orphaned acquire exited on its own"
+if [ "$($LOCK status)" != free ]; then $LOCK break orphan-waiter 2>/dev/null || true; fi
+
+# M-80: acquire --pid <P> where <P> dies while waiting must abort without taking the lock.
+$LOCK acquire alpha2
+sleep 60 & DEADJOB=$!; BG="$BG $DEADJOB"
+GPU_LOCK_POLL_S=0.1 $LOCK acquire dead-pid-waiter --pid "$DEADJOB" 2>/dev/null & DPW=$!; BG="$BG $DPW"
+wait_queued dead-pid-waiter; check $? "dead-pid-waiter queues behind alpha2"
+kill -9 "$DEADJOB"; wait "$DEADJOB" 2>/dev/null
+wait_exit "$DPW" 5; dpw_rc=$?; [ "$dpw_rc" != 0 ] && [ "$dpw_rc" != 124 ]; check $? "acquire --pid aborts promptly and non-zero when target pid dies while waiting (rc=$dpw_rc)"
+$LOCK release alpha2
+sleep 0.2
+[ "$($LOCK status 2>&1)" = free ]; check $? "lock stays free without needing reap after dead-pid-waiter aborts (got: $($LOCK status 2>&1))"
+if [ "$($LOCK status)" != free ]; then $LOCK break dead-pid-waiter 2>/dev/null || true; fi
+
 echo "gpu-lock: $PASS passed, $FAIL failed"
 [ $FAIL = 0 ]

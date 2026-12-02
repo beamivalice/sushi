@@ -260,9 +260,10 @@ pub fn strayCoolerSetting(config: *const model.ModelConfig, o: model_settings.Ov
     return null;
 }
 
-/// The facts `model_settings.applies` decides a key's reach from, so the settings API and the loader's ignored-key lines agree.
-pub fn settingsFit(config: *const model.ModelConfig) model_settings.Fit {
+fn settingsFitWith(config: *const model.ModelConfig, stub: bool) model_settings.Fit {
     const unserved = arch_config.fact(config, "mtp_unserved");
+    const exclusive = if (stub) arch_config.fact(config, "exclusive_decode") else arch_config.exclusiveDecode(config);
+    const row_cap = if (stub) arch_sched.staticRowCap(config) else arch_sched.rowCap(config);
     return .{
         .arch = config.model_type,
         .streams_experts = config.supportsExpertStreaming(),
@@ -278,9 +279,19 @@ pub fn settingsFit(config: *const model.ModelConfig) model_settings.Fit {
         .prefill_chunk_ceiling = @import("../settings_resolve.zig").chunkCeiling(config),
         .reads_yarn = arch_config.fact(config, "reads_yarn"),
         .cooler_setting = coolerSettingName(config),
-        .exclusive_decode = arch_config.exclusiveDecode(config),
-        .max_concurrent_cap = if (arch_config.exclusiveDecode(config)) 1 else @intCast(arch_sched.rowCap(config) orelse sched_policy.MAX_BATCH_GROUP),
+        .exclusive_decode = exclusive,
+        .max_concurrent_cap = if (exclusive) 1 else @intCast(row_cap orelse sched_policy.MAX_BATCH_GROUP),
     };
+}
+
+/// The facts `model_settings.applies` decides a key's reach from, so the settings API and the loader's ignored-key lines agree.
+pub fn settingsFit(config: *const model.ModelConfig) model_settings.Fit {
+    return settingsFitWith(config, false);
+}
+
+/// Like `settingsFit` for an unloaded stub: derives concurrency from static/hardware arch caps without probing dynamic hooks.
+pub fn stubSettingsFit(config: *const model.ModelConfig) model_settings.Fit {
+    return settingsFitWith(config, true);
 }
 
 /// The `kv_quant` spellings this arch's cache stores when it stores fewer than all of them; empty = every width.

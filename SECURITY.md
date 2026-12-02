@@ -33,6 +33,11 @@ deployment or untrusted network exposure.
   `?api_key=`. `GET /health` and CORS preflight stay open.
 - Loopback requests are trusted unless **`--api-key-strict`** is also given.
 
+### Tool Execution & Outbound URLs
+- **Off by default.** Local file and web tools in both `sushi run` and Web UI chat are disabled until explicitly enabled.
+- **User approval gate (Web UI).** Enabling Tools in Web UI offers tool definitions to the model, and every model-requested tool call requires explicit confirmation (**Allow**, **Allow always (session)**, or **Deny**, focused on **Deny**) before `POST /v1/tools` runs. Session approval lives in memory only and resets on page reload, toggling Tools off, changing the chat folder, or toggling Edit mode.
+- **Outbound URL exfiltration gate (REPL & Web UI).** Once a local file tool has run in a session, outbound `fetch_url` and `view_image` requests whose URL can carry data out (query string, userinfo, deep or encoded hostname labels, encoded/high-entropy or long paths) always require explicit per-call confirmation (even under Web UI session approval), and Markdown image previews with data-carrying URLs require an explicit click to load.
+
 ### Recommendations
 - The default bind is `127.0.0.1:12345` (this Mac only). `--host 0.0.0.0` opens the server to the network; set
   `--api-key` if you do. A port already in use is refused at startup, never shared.

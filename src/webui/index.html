@@ -1105,7 +1105,7 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
   <h2 id="cdTitle"></h2>
   <p id="cdBody"></p>
   <div class="kv" id="cdRows"></div>
-  <div class="acts"><button class="btn" id="cdCancel" type="button">Cancel</button><button class="btn danger-fill" id="cdOk" type="button"></button></div>
+  <div class="acts"><button class="btn" id="cdCancel" type="button">Cancel</button><button class="btn" id="cdAlt" type="button" hidden></button><button class="btn danger-fill" id="cdOk" type="button"></button></div>
 </dialog>
 <div id="toastHost" aria-live="polite"></div>
 
@@ -1201,26 +1201,41 @@ function toast(message, tone = "ok", { stay = false } = {}) {
   close.onclick = drop;
   node.appendChild(close);
 }
-/* A confirmation that names what it will do; resolves true only on the confirm button. */
-function confirmAction({ title, body = "", rows = [], confirm = "Confirm", cancel = "Cancel" }) {
+/* A confirmation dialog resolving "ok", "alt", or "cancel" (Escape, backdrop, Cancel, or aborted signal). */
+function confirmChoice({ title, body = "", rows = [], confirm = "Confirm", alt = "", cancel = "Cancel", danger = true, signal = null }) {
   const dialog = $("confirmDialog");
-  if (dialog.open) return Promise.resolve(false);
+  if (dialog.open || signal?.aborted) return Promise.resolve("cancel");
   $("cdTitle").textContent = title;
   $("cdBody").textContent = body;
   $("cdBody").hidden = !body;
   $("cdRows").replaceChildren(...rows.flatMap(([k, v]) => [el("span", "", k), el("span", "", v)]));
   $("cdRows").hidden = !rows.length;
   $("cdOk").textContent = confirm;
+  $("cdOk").classList.toggle("danger-fill", danger);
+  $("cdOk").classList.toggle("primary", !danger);
+  $("cdAlt").textContent = alt;
+  $("cdAlt").hidden = !alt;
   $("cdCancel").textContent = cancel;
   dialog.returnValue = "";
   return new Promise((resolve) => {
-    const done = () => { dialog.removeEventListener("close", done); resolve(dialog.returnValue === "ok"); };
+    const onAbort = () => { if (dialog.open) dialog.close("cancel"); };
+    const done = () => {
+      dialog.removeEventListener("close", done);
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve(dialog.returnValue || "cancel");
+    };
     dialog.addEventListener("close", done);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
     dialog.showModal();
     $("cdCancel").focus();
   });
 }
+/* A confirmation that names what it will do; resolves true only on the confirm button. */
+function confirmAction(opts) {
+  return confirmChoice({ ...opts, alt: "", danger: true }).then((choice) => choice === "ok");
+}
 $("cdOk").onclick = () => $("confirmDialog").close("ok");
+$("cdAlt").onclick = () => $("confirmDialog").close("alt");
 $("cdCancel").onclick = () => $("confirmDialog").close("cancel");
 $("confirmDialog").addEventListener("click", (event) => {
   const box = event.currentTarget.getBoundingClientRect();
@@ -1648,6 +1663,47 @@ function inlineStrike(text, host, codes) {
   }
   if (cursor < text.length) inlineEmphasis(text.slice(cursor), host, codes);
 }
+const MAX_QUIET_URL_PATH = 40;
+function isOutboundUrl(src) {
+  return typeof src === "string" && (/^https?:\/\//i.test(src) || src.includes("://"));
+}
+/* Shared outbound-URL exfiltration classifier (mirrors repl_tools.urlCarriesData): flags queries, userinfo,
+   suspicious/deep DNS labels, encoded/high-entropy short paths, and paths longer than MAX_QUIET_URL_PATH. */
+function webUrlCarriesData(url) {
+  if (typeof url !== "string" || !url) return false;
+  const sent = url.split("#", 1)[0];
+  if (sent.includes("?")) return true;
+  const schemeAt = sent.indexOf("://");
+  const rest = schemeAt >= 0 ? sent.slice(schemeAt + 3) : sent;
+  const slashAt = rest.indexOf("/");
+  const authority = slashAt >= 0 ? rest.slice(0, slashAt) : rest;
+  if (authority.includes("@")) return true;
+  const hostRaw = authority.startsWith("[") ? authority.slice(1, authority.indexOf("]") >= 0 ? authority.indexOf("]") : authority.length) : authority.split(":", 1)[0];
+  const host = hostRaw.replace(/\.+$/, "");
+  if (host && !host.includes(":") && !/^\d+(?:\.\d+){3}$/.test(host)) {
+    const labels = host.split(".").filter(Boolean);
+    if (labels.length > 3) return true;
+    for (let i = 0; i < labels.length; i++) {
+      const lab = labels[i];
+      if (lab.length > 20) return true;
+      if (i + 2 < labels.length && (lab.length > 10 || /[\d_]/.test(lab))) return true;
+    }
+  }
+  if (slashAt < 0) return false;
+  const path = rest.slice(slashAt);
+  if (path.length > MAX_QUIET_URL_PATH) return true;
+  if (/[%=;,]/.test(path)) return true;
+  const segs = path.split("/").filter(Boolean);
+  if (segs.length > 3) return true;
+  for (const seg of segs) {
+    if (seg.length >= 12) {
+      const hasDigit = /\d/.test(seg), hasLower = /[a-z]/.test(seg), hasUpper = /[A-Z]/.test(seg);
+      const distinct = new Set(seg).size;
+      if ((hasDigit && (hasLower || hasUpper) && distinct >= 4) || (hasDigit && hasLower && hasUpper)) return true;
+    }
+  }
+  return false;
+}
 const imagePreviewCache = new Map();
 function remoteImageNode(url, alt) {
   const host = el("span", "markdown-image");
@@ -1660,19 +1716,29 @@ function remoteImageNode(url, alt) {
   image.hidden = true;
   host.append(image, anchor);
   // Fetch through the public-address-checked tool bridge, never a model-selected browser src.
-  if (!imagePreviewCache.has(url)) {
-    if (imagePreviewCache.size >= 32) imagePreviewCache.delete(imagePreviewCache.keys().next().value);
-    const loading = callResearchTools({ name: "view_image", arguments: JSON.stringify({ path_or_url: url }), vision: true })
-      .then((result) => {
-        if (!/^data:image\/(png|jpeg|webp|gif|bmp);base64,/.test(result.image || "")) throw new Error(result.text || "Image unavailable");
-        return result.image;
-      });
-    imagePreviewCache.set(url, loading);
+  const loadPreview = () => {
+    if (!imagePreviewCache.has(url)) {
+      if (imagePreviewCache.size >= 32) imagePreviewCache.delete(imagePreviewCache.keys().next().value);
+      const loading = callResearchTools({ name: "view_image", arguments: JSON.stringify({ path_or_url: url }), vision: true })
+        .then((result) => {
+          if (!/^data:image\/(png|jpeg|webp|gif|bmp);base64,/.test(result.image || "")) throw new Error(result.text || "Image unavailable");
+          return result.image;
+        });
+      imagePreviewCache.set(url, loading);
+    }
+    imagePreviewCache.get(url).then((data) => {
+      image.src = data;
+      image.hidden = false;
+    }).catch(() => { anchor.textContent = `${alt || "Image"} — preview unavailable (open source)`; });
+  };
+  if (typeof chatHasFileContent === "function" && chatHasFileContent() && webUrlCarriesData(url)) {
+    const btn = el("button", "btn sm", "Load preview");
+    btn.type = "button";
+    btn.onclick = () => { btn.remove(); loadPreview(); };
+    host.append(btn);
+    return host;
   }
-  imagePreviewCache.get(url).then((data) => {
-    image.src = data;
-    image.hidden = false;
-  }).catch(() => { anchor.textContent = `${alt || "Image"} — preview unavailable (open source)`; });
+  loadPreview();
   return host;
 }
 function sanitizedSvgSource(code) {
@@ -2918,6 +2984,7 @@ function renderToolsButton() {
 }
 $("toolsButton").onclick = () => {
   toolsEnabled = !toolsEnabled;
+  if (!toolsEnabled && typeof resetToolSessionApproval === "function") resetToolSessionApproval();
   writeStore("sushi-tools", toolsEnabled ? "on" : "off");
   renderToolsButton();
   renderEditButton();
@@ -2941,6 +3008,7 @@ function chatEdit() {
 }
 // Write access is granted to one folder: choosing another one starts editing over from the default.
 function setChatDirectory(root) {
+  if (typeof resetToolSessionApproval === "function") resetToolSessionApproval();
   if (currentChat) {
     currentChat.directory = root;
     currentChat.edit = editDefault;
@@ -2952,6 +3020,7 @@ function setChatDirectory(root) {
   renderDirectoryButton();
 }
 function setChatEdit(on) {
+  if (typeof resetToolSessionApproval === "function") resetToolSessionApproval();
   if (currentChat) {
     currentChat.edit = on;
     touchChat(currentChat);
@@ -3427,6 +3496,64 @@ function setChatBusy(busy) {
   $("stopButton").hidden = !busy;
   renderEditButton();
 }
+const WEB_FILE_TOOLS = new Set(["read_file", "list_dir", "search_files", "view_image", "write_file", "edit_file"]);
+const WEB_WRITE_TOOLS = new Set(["write_file", "edit_file"]);
+const toolSession = { alwaysScope: "", fileContentSeen: false };
+function resetToolSessionApproval() {
+  toolSession.alwaysScope = "";
+}
+function chatHasFileContent(messages = typeof currentChat !== "undefined" ? currentChat?.messages : null) {
+  if (toolSession.fileContentSeen) return true;
+  return Array.isArray(messages) && messages.some((m) => m.role === "tool" && WEB_FILE_TOOLS.has(m.name));
+}
+function outboundToolUrl(name, argsJson) {
+  if (name !== "fetch_url" && name !== "view_image") return "";
+  try {
+    const parsed = JSON.parse(argsJson || "{}");
+    if (!parsed || typeof parsed !== "object") return "";
+    if (name === "fetch_url") return typeof parsed.url === "string" ? parsed.url : "";
+    return isOutboundUrl(parsed.path_or_url) ? parsed.path_or_url : "";
+  } catch {
+    return "";
+  }
+}
+function formatToolArgsSummary(argsJson) {
+  const raw = String(argsJson || "{}").trim();
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const parts = Object.entries(parsed).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`);
+      const text = parts.join(", ") || "(no arguments)";
+      return text.length > 260 ? `${text.slice(0, 259)}…` : text;
+    }
+  } catch {}
+  return raw.length > 260 ? `${raw.slice(0, 259)}…` : raw;
+}
+async function approveToolCall(call, { directory, write, exfilUrl, signal } = {}) {
+  if (typeof confirmChoice !== "function") return "deny";
+  const name = call.function?.name || "tool";
+  const isWrite = WEB_WRITE_TOOLS.has(name);
+  const rows = [["Tool", name], ["Arguments", formatToolArgsSummary(call.function?.arguments)]];
+  if (directory && WEB_FILE_TOOLS.has(name)) rows.push(["Folder", directory]);
+  if (exfilUrl) rows.push(["Outbound URL", exfilUrl.length > 200 ? `${exfilUrl.slice(0, 199)}…` : exfilUrl]);
+  const choice = await confirmChoice({
+    title: exfilUrl ? `Allow outbound ${name}?` : `Allow tool ${name}?`,
+    body: exfilUrl
+      ? "Local file contents are in this session and this URL can carry data to that external host."
+      : isWrite
+        ? "The model wants to create or modify a file inside your selected folder."
+        : write
+          ? "The model wants to run a tool in this session."
+          : "The model wants to run a tool on your Mac.",
+    rows,
+    confirm: "Allow",
+    alt: exfilUrl ? "" : "Allow always (session)",
+    cancel: "Deny",
+    danger: !!exfilUrl || isWrite,
+    signal,
+  });
+  return choice === "ok" ? "allow" : choice === "alt" ? "always" : "deny";
+}
 async function runResearchTurn(model, messages, signal, tools, vision, directory, edit) {
   const nudge = { role: "user", content: "You have used every tool round for this question. Answer now from the results above, without calling tools." };
   for (let round = 0; round <= 8; round++) {
@@ -3452,12 +3579,28 @@ async function runResearchTurn(model, messages, signal, tools, vision, directory
     if (!calls.length || result.aborted) return;
     renderTranscript();
     const images = [];
+    const approvalScope = `${directory || ""}|${edit ? "w" : "r"}`;
     for (const call of calls) {
       let output = { text: "Tool call cancelled" };
       if (!signal.aborted) {
         try {
           if (!tools.some((tool) => tool.function.name === call.function.name)) throw new Error("Tool is not in the enabled pack");
-          output = await callResearchTools({ name: call.function.name, arguments: call.function.arguments, vision, directory, write: edit }, signal);
+          const outUrl = outboundToolUrl(call.function.name, call.function.arguments);
+          const exfilUrl = chatHasFileContent(messages) && outUrl && webUrlCarriesData(outUrl) ? outUrl : "";
+          const sessionOk = !exfilUrl && toolSession.alwaysScope === approvalScope;
+          let decision = sessionOk ? "allow" : "deny";
+          if (!sessionOk) {
+            decision = await approveToolCall(call, { directory, write: !!edit, exfilUrl, signal });
+            if (decision === "always" && !exfilUrl) toolSession.alwaysScope = approvalScope;
+          }
+          if (signal.aborted) {
+            output = { text: "Tool call cancelled" };
+          } else if (decision !== "allow" && decision !== "always") {
+            output = { text: exfilUrl ? "Tool call denied by user: outbound URL could carry local file contents" : "Tool call denied by user" };
+          } else {
+            if (WEB_FILE_TOOLS.has(call.function.name) && !(call.function.name === "view_image" && outUrl)) toolSession.fileContentSeen = true;
+            output = await callResearchTools({ name: call.function.name, arguments: call.function.arguments, vision, directory, write: edit }, signal);
+          }
         } catch (error) {
           output = { text: signal.aborted ? "Tool call cancelled" : `Tool error: ${error.message}` };
         }
@@ -4362,22 +4505,25 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   function patchSet(F, S, m) {
     const key = S.spec.name, s = m.settings[key] ?? { file: null, flag: null, locked: false }, P = per(F.id), lim = m.limits?.[key];
     const locked = !!s.locked, why = locked ? "" : whyDisabled(m, key);
-    // A key the model takes at one value only (an exclusive model's max_concurrent) shows that value, disabled.
+    // A key the model takes at one value only (an exclusive model's max_concurrent) shows that value, disabled —
+    // unless a saved override exists, in which case keep the saved value and Remove button visible so it can be cleared.
     const fixed = !!lim && lim.max != null && lim.max > 0 && lim.max <= Math.max(1, S.spec.min);
-    if (fixed) S.control.set(String(lim.max));
+    const fixedSaved = fixed && !locked && s.file != null;
+    if (fixed && !fixedSaved) S.control.set(String(lim.max));
     S.row.classList.toggle("locked", locked || !!why || fixed);
     badges(S.badge, s);
-    S.control.lock(locked || !!why || fixed, locked ? s.flag ?? "" : fixed ? String(lim.max) : undefined);
+    S.control.lock(locked || !!why || fixed, locked ? s.flag ?? "" : fixed && !fixedSaved ? String(lim.max) : undefined);
     S.control.allow?.(lim?.choices);
     S.control.def(defaultLabel(m, S.spec));
-    if (!locked && !fixed && !(key in P.texts) && !S.control.focused()) { const want = adminFileText(s.file); if (S.control.get() !== want) S.control.set(want); }
+    if (!locked && (!fixed || fixedSaved) && !(key in P.texts) && !S.control.focused()) { const want = adminFileText(s.file); if (S.control.get() !== want) S.control.set(want); }
     setText(S.help, locked ? (key === "yarn_factor" ? "The --config-overrides launch flag sets the RoPE or the window, and outranks this setting. Start sushi without it to change it here." : flagHelp(key, s.flag)) : why || (fixed && lim ? lim.why ?? "" : "") || KEY[key][1]);
-    setHidden(S.remove, locked || !why || s.file == null);
+    setHidden(S.remove, locked || (!why && !fixed) || s.file == null);
     const text = S.control.get(), saved = adminFileText(s.file), parsed = adminControlValue(S.spec, text);
-    const changed = !locked && !why && key in P.texts && !(parsed.ok && adminSameAsFile(parsed, s.file));
+    const changed = !locked && !why && !fixed && key in P.texts && !(parsed.ok && adminSameAsFile(parsed, s.file));
     S.row.classList.toggle("dirty", changed || !!((P.errors[key] || P.refused[key]) && !why));
     const cut = lim?.choices && S.spec.choices?.filter((c) => !lim.choices.includes(c)).map((c) => choiceLabel(key, c));
-    let hint = (key === "ctx_size" || (key === "max_kv_tokens" && Number(text) > 0)) && text && !P.errors[key] ? `${adminTokens(Number(text))} tokens` : cut?.length && !locked && !why ? lim.why || `${cut.join(", ")} not available for this model.` : "";
+    let hint = fixedSaved ? (saved !== String(lim.max) ? `Saved value (${saved}) is capped at ${lim.max} while this model is fixed at ${lim.max}.` : `Saved value (${saved}) matches this model's fixed limit (${lim.max}).`)
+      : (key === "ctx_size" || (key === "max_kv_tokens" && Number(text) > 0)) && text && !P.errors[key] ? `${adminTokens(Number(text))} tokens` : cut?.length && !locked && !why ? lim.why || `${cut.join(", ")} not available for this model.` : "";
     if (key === "yarn_factor" && !locked && !why) hint = ropeHint(m.rope, Number(text));
     if (changed) hint = [hint, `was ${saved || "Default"}`].filter(Boolean).join(" · ");
     setText(S.hint, hint);
