@@ -265,6 +265,7 @@ test "dsv41 sample plan: multi-slot batched verdicts run as ONE narrow execution
         var verify_idx: [cfg_mod.ring_slack]usize = undefined;
         var row_off: usize = 0;
         for (cs.cuts[0..cs.n], 0..) |cut, si| {
+            if (row_off + cut > @as(usize, @intCast(m.logits_rows))) row_off = 0;
             views[si] = try sliceLogitsView(m, row_off, cut);
             row_off = (row_off + cut) % @as(usize, @intCast(m.logits_rows));
             slots[si] = scheduler.Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());

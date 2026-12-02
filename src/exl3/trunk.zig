@@ -623,7 +623,7 @@ test "exl3 trunk: a 9- to 16-row spec verify keeps each row's decode tick bytes,
         }
     }.f;
     // Serial decode ticks: one row each, the stacked launch and the plain one.
-    var alone: [16][3]mlx.mlx_array = undefined;
+    var alone: [@intCast(project_rows.NAX_ROWS_MAX)][3]mlx.mlx_array = undefined;
     for (0..max) |r| {
         const xr = try rowsOf(s, xs, r, r + 1, &pool);
         alone[r][0] = try matmul(s, xr, t.w, t.s, t.b, dec, false);
@@ -635,8 +635,8 @@ test "exl3 trunk: a 9- to 16-row spec verify keeps each row's decode tick bytes,
         alone[r][2] = outs[1];
     }
 
-    // 9 and 16 rows stage the two chunk widths past eight.
-    for ([_]usize{ 9, max }) |rows| {
+    // 9, 16, 17, and 32 rows stage single-tile and 2x16-chunked exact verifies past eight.
+    for ([_]usize{ 9, @intCast(project_rows.ROWS_NAX_BF16_MAX), @intCast(project_rows.ROWS_NAX_BF16_MAX + 1), max }) |rows| {
         const x = try rowsOf(s, xs, 0, rows, &pool);
         const block = try matmul(s, x, t.w, t.s, t.b, dec, true);
         try pool.append(testing.allocator, block);

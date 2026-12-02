@@ -62,8 +62,13 @@ pub fn sampleJoinedRows(
     return @import("../arch/cooler.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
 }
 
+pub const row_cap_override: sched.RowCapOverride = .{
+    .rows = @intCast(@import("qwen4_common.zig").JOIN_LMHEAD_MAX_ROWS),
+    .why = "Flash-Next joined decode and LM head cap at 16 rows",
+};
+
 pub fn rowCap(config: *const ModelConfig) ?usize {
-    return if (qwen4_config.supportsBatchedRows(config)) sched.hwJoinedRowsMax() else null;
+    return if (qwen4_config.supportsBatchedRows(config)) @min(sched.hwJoinedRowsMax(), row_cap_override.rows) else null;
 }
 
 pub fn modelBatches(xfm: *const Trunk) bool {
@@ -194,4 +199,23 @@ pub fn mtpHeadCommit(head: *Trunk, own_rows: bool) ?sched.HeadParts {
 
 pub fn resetForRetry(slot: *const Slot, xfm: *Trunk) void {
     qwen4_mtp.qwen4MtpResetOwned(xfm, slot.enable_mtp);
+}
+
+test "qwen4_sched: rowCap and coolerRows stay capped at JOIN_LMHEAD_MAX_ROWS (16) even when hwJoinedRowsMax is 32" {
+    const exl3 = @import("sushi_exl3");
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .full_attention_interval = 4 };
+    {
+        const scope = exl3.device.forceMatrix(true);
+        defer scope.end();
+        try std.testing.expectEqual(@as(usize, 32), sched.hwJoinedRowsMax());
+        try std.testing.expectEqual(@as(?usize, 16), rowCap(&cfg));
+        try std.testing.expectEqual(@as(usize, 16), coolerRows(&cfg).rows);
+    }
+    {
+        const scope = exl3.device.forceMatrix(false);
+        defer scope.end();
+        try std.testing.expectEqual(@as(usize, 8), sched.hwJoinedRowsMax());
+        try std.testing.expectEqual(@as(?usize, 8), rowCap(&cfg));
+        try std.testing.expectEqual(@as(usize, 8), coolerRows(&cfg).rows);
+    }
 }

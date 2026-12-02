@@ -112,22 +112,23 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
 /// take pipelines of their own row count, which only a DSpark round's warm reaches otherwise.
 fn warmOwnRows(m: *Model, t1: u32) !void {
     if (!m.serves_rows) return;
-    var reqs: [16]Request = @splat(.{});
+    var reqs: [store_mod.max_joined_slots]Request = @splat(.{});
     defer for (&reqs) |*r| r.deinit();
     const most = m.servedJoinedRows();
-    if (most > reqs.len) return error.Dsv41RowsWidth;
+    if (most == 0 or most > m.maxJoinedRows()) return error.Dsv41RowsWidth;
+    const req_cap = @min(most, store_mod.max_joined_slots);
     const was = dsv41_model.ownBegin(m);
     defer dsv41_model.ownEnd(m, was);
     const ids = [1]u32{t1};
-    for (reqs[0..most]) |*r| {
+    for (reqs[0..req_cap]) |*r| {
         const scope = try dsv41_model.enterForward(m, r);
         defer scope.endForward();
         try warmBudget(m, 1);
         try warmRun(try dsv41_model.extend(m, &ids, .last));
     }
-    var segs: [16]Seg = undefined;
-    var seqs: [16]u64 = undefined;
-    for (2..most + 1) |n| {
+    var segs: [store_mod.max_joined_slots]Seg = undefined;
+    var seqs: [store_mod.max_joined_slots]u64 = undefined;
+    for (2..req_cap + 1) |n| {
         for ([_]bool{ false, true }) |nax| {
             if (nax and (n <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !m.dspark_exact or !exl3.kernels.gemmNaxOn())) continue;
             for (segs[0..n], seqs[0..n], reqs[0..n]) |*sg, *seq, *r| {
@@ -147,16 +148,16 @@ fn warmOwnRows(m: *Model, t1: u32) !void {
     if (try @import("dsv41_plan.zig").makeGroupPipelines(m, m.gpa)) return;
     if (m.dspark != null and most >= 2) {
         // Off the plans, in the wide region: grouped DSpark `draftBatch` for every total draft width `2..most`,
-        // plus one grouped multi-row verify and `finishVerifyJoined`.
+        // multi-row joined verify across `17..most` when `most > req_cap`, plus `finishVerifyJoined`.
         const block_max: usize = m.cfg.dspark.block;
-        var rptrs_buf: [16]*Request = undefined;
-        var t1s_buf: [16]u32 = undefined;
-        var widths_buf: [16]u32 = undefined;
-        var drafts_buf: [16]Draft = undefined;
+        var rptrs_buf: [store_mod.max_joined_slots]*Request = undefined;
+        var t1s_buf: [store_mod.max_joined_slots]u32 = undefined;
+        var widths_buf: [store_mod.max_joined_slots]u32 = undefined;
+        var drafts_buf: [store_mod.max_joined_slots]Draft = undefined;
         var warmed_k: [9]bool = @splat(false);
         for (2..most + 1) |total_b| {
             const k: usize = @max(2, (total_b + block_max - 1) / @max(block_max, 1));
-            if (k > most) continue;
+            if (k > req_cap) continue;
             if (k < warmed_k.len) warmed_k[k] = true;
             var rem = total_b;
             for (0..k) |i| {
@@ -174,7 +175,7 @@ fn warmOwnRows(m: *Model, t1: u32) !void {
             for (drafts_buf[0..k]) |*d| d.deinit();
         }
         // Batched Markov compiles one pipeline per active count M in 2..8; cover any M not hit above.
-        for (2..@min(@as(usize, 8), most) + 1) |k| {
+        for (2..@min(@as(usize, 8), req_cap) + 1) |k| {
             if (warmed_k[k]) continue;
             for (0..k) |i| {
                 rptrs_buf[i] = &reqs[i];
@@ -201,6 +202,42 @@ fn warmOwnRows(m: *Model, t1: u32) !void {
             dsv41_borrow.enterWarmRowsMlx(&v_seqs, &m.cfg);
             try warmRun(try dsv41_forward.extendRows(m, &v_segs));
             try dsv41_forward.finishVerifyJoined(m, &rptrs, &.{ 0, 1 });
+        }
+        // Warm off-plan multi-row joined forwards above `req_cap` (17..32 rows) so row-32 INT8/prefill-MoE
+        // pipelines compile during warm even on loads without cached narrow plans.
+        const v_max = @min(block_max + 1, cfg_mod.ring_slack);
+        if (most > req_cap and v_max >= 2) {
+            var v_ids_full: [cfg_mod.ring_slack]u32 = @splat(t1);
+            var accepteds: [store_mod.max_joined_slots]usize = @splat(0);
+            for (req_cap + 1..most + 1) |total_rows| {
+                const k: usize = @max(2, (total_rows + v_max - 1) / v_max);
+                if (k > req_cap) continue;
+                for ([_]bool{ false, true }) |nax| {
+                    if (nax and (!m.dspark_exact or !exl3.kernels.gemmNaxOn())) continue;
+                    var rem = total_rows;
+                    var opened: usize = 0;
+                    errdefer for (0..opened) |oi| dsv41_forward.dropVerifyReq(&reqs[oi]);
+                    for (0..k) |i| {
+                        const slots_left = k - i;
+                        const w = @min(v_max, (rem + slots_left - 1) / slots_left);
+                        if (w > 1) try dsv41_forward.beginVerifyReq(m, &reqs[i], w);
+                        opened = i + 1;
+                        rptrs_buf[i] = &reqs[i];
+                        segs[i] = .{ .request = &reqs[i], .ids = v_ids_full[0..w] };
+                        seqs[i] = reqs[i].position() + w;
+                        accepteds[i] = if (!nax and reqs[i].position() + w <= m.cfg.max_pos) w - 1 else 0;
+                        rem -= w;
+                    }
+                    const push = m.pushRowsLmHeadNax(if (nax) true else null);
+                    defer push.end();
+                    const armed = m.arm(.rows);
+                    defer armed.end();
+                    dsv41_borrow.enterWarmRowsMlx(seqs[0..k], &m.cfg);
+                    try warmRun(try dsv41_forward.extendRows(m, segs[0..k]));
+                    try dsv41_forward.finishVerifyJoined(m, rptrs_buf[0..k], accepteds[0..k]);
+                    opened = 0;
+                }
+            }
         }
     }
 }

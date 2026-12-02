@@ -24,6 +24,7 @@ const Readout = Model.Readout;
 const Drafter = step5_mtp.Drafter;
 
 const joined_rows_max: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+const step5_max_rows: usize = @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX);
 pub const max_group_templates: usize = 32;
 
 /// Maximum joined rows for a streamed Cooler load whose expert cache holds `slots` experts per layer:
@@ -200,7 +201,7 @@ fn recordPass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fil
 }
 
 fn recordJoined(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
-    const max_rows = joined_rows_max;
+    const max_rows = step5_max_rows;
     const n = if (probe.joined > 0) @as(usize, probe.joined) else probe.rows;
     if (n == 0 or n > max_rows) return error.Step5RowsWidth;
     const own = m.lendOwn();
@@ -255,7 +256,7 @@ fn recordJoined(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, f
 }
 
 fn recordJoinedGroups(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
-    const max_rows = joined_rows_max;
+    const max_rows = step5_max_rows;
     const n = probe.groups.len;
     if (n == 0 or n > max_rows) return error.Step5RowsWidth;
     const own = m.lendOwn();

@@ -147,8 +147,8 @@ pub const RowCapOverride = struct {
     why: []const u8,
 };
 
-/// Hardware ceiling on joined decode rows where each row keeps its one-row step's bytes:
-/// 16 with matrix units (NAX), 8 without (SIMD).
+/// Hardware ceiling on joined decode rows:
+/// 32 with matrix units (NAX), 8 without (SIMD).
 pub fn hwJoinedRowsMax() usize {
     return @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
 }
@@ -211,9 +211,14 @@ pub fn staticRowCap(config: *const ModelConfig) ?usize {
     const hw_max = hwJoinedRowsMax();
     return switch (tag) {
         inline else => |t| blk: {
-            if (comptime has(t, "row_cap_override")) break :blk @min(hw_max, S(t).row_cap_override.rows);
-            if (comptime has(t, "coolerRows")) break :blk hw_max;
-            break :blk null;
+            var cap: usize = if (comptime has(t, "row_cap_override"))
+                @min(hw_max, S(t).row_cap_override.rows)
+            else if (comptime has(t, "coolerRows"))
+                hw_max
+            else
+                break :blk null;
+            if (comptime has(t, "max_concurrent_slots")) cap = @min(cap, S(t).max_concurrent_slots);
+            break :blk cap;
         },
     };
 }
@@ -713,7 +718,7 @@ pub fn flushResident(entry: *model_registry.LoadedModel, why: []const u8) void {
 }
 
 const known_hooks = [_][]const u8{
-    "facts",                     "batches",            "rowCap",               "row_cap_override",      "modelBatches",     "padsBatch",        "batchArm",
+    "facts",                     "batches",            "rowCap",               "row_cap_override",      "max_concurrent_slots", "modelBatches",     "padsBatch",        "batchArm",
     "readyToBatch",              "coolerRows",         "sampleJoinedRows",     "observeBatchedTick",    "batchedForward",   "rowsForward",      "plannerObservesPlainRows",
     "tickClass",                 "mtpGroupable",       "initRequest",          "checkKvQuant",          "coldLoadBill",     "modelStateBytes",
     "parkedStateBytes",          "releaseParked",      "commitsAtCull",        "prepareCommit",         "publishLive",      "commitOwn",
@@ -758,7 +763,7 @@ test "an unclaimed config has no facts, batches nothing and caps no rows" {
 
 test "batching per model type: what batches, and the rows one forward carries" {
     const Row = struct { model_type: []const u8, batches: bool, cap: ?usize };
-    const qwen4_cap: ?usize = hwJoinedRowsMax();
+    const qwen4_cap: ?usize = @min(hwJoinedRowsMax(), 16);
     const rows = [_]Row{
         .{ .model_type = "qwen4_exp", .batches = true, .cap = qwen4_cap },
         .{ .model_type = "mimo_v2", .batches = true, .cap = 4 },
@@ -907,7 +912,7 @@ test "row-width policy: hwJoinedRowsMax matches matrix-unit capability" {
     }
     const scope = exl3.device.forceMatrix(true);
     defer scope.end();
-    try std.testing.expectEqual(@as(usize, 16), hwJoinedRowsMax());
+    try std.testing.expectEqual(@as(usize, 32), hwJoinedRowsMax());
 }
 
 test "row-width policy: streamedRowsCap bounds streamed caches across edge cases" {
@@ -1054,10 +1059,10 @@ test "row-width policy: every arch row_cap_override names a positive cap and non
     const cases = [_]Case{
         .{ .model_type = "glm5_next", .override_rows = 4 },
         .{ .model_type = "mimo_v2", .override_rows = 4 },
-        .{ .model_type = "qwen4_exp", .override_rows = null },
+        .{ .model_type = "qwen4_exp", .override_rows = 16 },
         .{ .model_type = "deepseek_v41", .override_rows = null },
-        .{ .model_type = "hy_v4_flash", .override_rows = null },
-        .{ .model_type = "step5_vl", .override_rows = null },
+        .{ .model_type = "hy_v4_flash", .override_rows = 16 },
+        .{ .model_type = "step5_vl", .override_rows = 16 },
         .{ .model_type = "mistral", .override_rows = null },
     };
     for (cases) |c| {

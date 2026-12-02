@@ -109,7 +109,10 @@ test "a resident qwen4_exp decodes rows of one forward without padding; a stream
     var cfg = std.mem.zeroes(model_mod.ModelConfig);
     cfg.model_type = "qwen4_exp";
     try testing.expect(qwen4_config.supportsBatchedRows(cfg));
-    const want_cap: usize = @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
+    const want_cap: usize = @min(
+        @as(usize, @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }))),
+        @import("qwen4_common.zig").JOIN_LMHEAD_MAX_ROWS,
+    );
     try testing.expectEqual(want_cap, batchGroupCap(&cfg));
     cfg.expert_streaming = true;
     try testing.expect(!qwen4_config.supportsBatchedRows(cfg));

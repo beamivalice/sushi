@@ -3038,8 +3038,8 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         defer m.serves_rows = false;
         var buf: [8]u32 = undefined;
         const base = fx.prompt(&buf);
-        const most = m.maxJoinedRows();
-        var prompts: [16][]const u32 = undefined;
+        const most = @min(m.maxJoinedRows(), dsv41_store.max_joined_slots);
+        var prompts: [dsv41_store.max_joined_slots][]const u32 = undefined;
         for (prompts[0..most], 0..) |*p, i| p.* = base[0 .. 3 + i % 5];
         mlx.engine.seal(false);
         try dsv41_serving.warmAll(&fx.xfm, m, null, .all);
@@ -3625,15 +3625,15 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
     const fx = try heldStq();
     fx.model().serves_rows = true;
     defer fx.model().serves_rows = false;
-    const n = fx.model().maxJoinedRows();
+    const n = @min(fx.model().maxJoinedRows(), dsv41_store.max_joined_slots);
     var prompt_buf: [64]u32 = undefined;
     const tokens = fx.prompt(&prompt_buf);
-    var solo: [16]dsv.Request = @splat(.{});
+    var solo: [dsv41_store.max_joined_slots]dsv.Request = @splat(.{});
     defer for (&solo) |*r| r.deinit();
-    var joined: [16]dsv.Request = @splat(.{});
+    var joined: [dsv41_store.max_joined_slots]dsv.Request = @splat(.{});
     defer for (&joined) |*r| r.deinit();
-    var ids: [16]u32 = undefined;
-    var segs: [16]dsv41_forward.Seg = undefined;
+    var ids: [dsv41_store.max_joined_slots]u32 = undefined;
+    var segs: [dsv41_store.max_joined_slots]dsv41_forward.Seg = undefined;
     for (0..n) |i| {
         const prompt = tokens[i .. i + 5 + i % 3];
         _ = mlx.mlx_array_free(try forwardOn(fx, &solo[i], prompt));
@@ -3661,6 +3661,210 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
             ids[i] = try argmaxHost(&fx.xfm, one);
         }
     }
+}
+
+test "dsv41 engine: 24-row and 32-row joined verify and draftBatch run on projectRowsI8 with 0 late pipelines (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const dsv = @import("dsv41_model.zig");
+    var fx: EngineFixture = undefined;
+    try fx.prepare(dir, null, 64 << 20);
+    fx.config.stream_mtp_head = true;
+    fx.config.overrides.mtp = true;
+    fx.config.expert_resident = true;
+    try fx.load(dir);
+    defer fx.deinit();
+    const m = fx.model();
+    try testing.expect(m.dspark != null);
+    try testing.expectEqual(@as(usize, 32), m.maxJoinedRows());
+    m.serves_rows = true;
+    defer m.serves_rows = false;
+
+    mlx.engine.seal(false);
+    try dsv41_serving.warmAll(&fx.xfm, m, null, .all);
+
+    var buf: [64]u32 = undefined;
+    const tokens = fx.prompt(&buf);
+    const n_reqs: usize = 8;
+    var reqs: [n_reqs]dsv.Request = @splat(.{});
+    defer for (&reqs) |*r| r.deinit();
+    for (0..n_reqs) |i| {
+        _ = mlx.mlx_array_free(try forwardOn(&fx, &reqs[i], tokens[i .. i + 6 + i % 3]));
+    }
+
+    mlx.engine.seal(true);
+    defer mlx.engine.seal(false);
+    const late0 = mlx.engine.latePipelines();
+    mlx.engine.late_names.clear();
+
+    var rptrs: [n_reqs]*dsv.Request = undefined;
+    var t1s: [n_reqs]u32 = undefined;
+    for (0..n_reqs) |i| {
+        rptrs[i] = &reqs[i];
+        t1s[i] = tokens[20 + i];
+    }
+
+    // 24-row (8x3) and 32-row (8x4) batched DSpark drafts + joined multi-row verify + joined finish.
+    const block: usize = m.cfg.dspark.block;
+    for ([_]usize{ 3, 4 }) |w| {
+        if (w > block + 1 or w > dsv41_config.ring_slack) continue;
+        const draft_w: u32 = @intCast(@min(w, block));
+        var widths: [n_reqs]u32 = @splat(draft_w);
+        var drafts: [n_reqs]dsv41_forward.Draft = undefined;
+        var made_d: usize = 0;
+        defer for (drafts[0..made_d]) |*d| d.deinit();
+        {
+            const armed = m.arm(.rows);
+            defer armed.end();
+            try dsv41_forward.draftBatch(m, &rptrs, &t1s, &widths, .conf, &drafts);
+            made_d = n_reqs;
+        }
+        var segs: [n_reqs]dsv41_forward.Seg = undefined;
+        var opened: usize = 0;
+        errdefer for (0..opened) |i| dsv41_forward.dropVerifyReq(&reqs[i]);
+        for (0..n_reqs) |i| {
+            try dsv41_forward.beginVerifyReq(m, &reqs[i], w);
+            opened = i + 1;
+            segs[i] = .{ .request = &reqs[i], .ids = drafts[i].ids[0..w] };
+        }
+        const joined_lg = try dsv41_serving.forwardRows(&fx.xfm, &segs);
+        defer _ = mlx.mlx_array_free(joined_lg);
+        try testing.expectEqual(@as(c_int, @intCast(n_reqs * w)), mlx.getShape(joined_lg)[0]);
+        var accepteds: [n_reqs]usize = @splat(w - 1);
+        try dsv41_forward.finishVerifyJoined(m, &rptrs, &accepteds);
+        opened = 0;
+        for (0..n_reqs) |i| t1s[i] = drafts[i].ids[1];
+        for (drafts[0..made_d]) |*d| d.deinit();
+        made_d = 0;
+    }
+
+    if (mlx.engine.latePipelines() != late0) {
+        std.debug.print("dsv41 row32 late pipelines ({d}):\n{f}\n", .{ mlx.engine.latePipelines() - late0, mlx.engine.late_names.snapshot() });
+    }
+    try testing.expectEqual(late0, mlx.engine.latePipelines());
+}
+
+test "dsv41 engine: planned 24-row and 32-row runDraftBatch, runJoined, and runFinishVerifyJoined run on D97 narrow arena with 0 PlanEscape and 0 late pipelines (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const dsv = @import("dsv41_model.zig");
+    const dsv41_plan = @import("dsv41_plan.zig");
+    const dsv41_sample_plan = @import("dsv41_sample_plan.zig");
+    const core = @import("../tensor/core.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+
+    var fx: EngineFixture = undefined;
+    try fx.prepare(dir, null, 64 << 20);
+    fx.config.stream_mtp_head = true;
+    fx.config.overrides.mtp = true;
+    fx.config.expert_resident = true;
+    try fx.load(dir);
+    defer fx.deinit();
+    const m = fx.model();
+    try testing.expect(m.dspark != null);
+    try testing.expectEqual(@as(usize, 32), m.maxJoinedRows());
+    m.serves_rows = true;
+    defer m.serves_rows = false;
+
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 64);
+    {
+        const own_rec = dsv.ownBegin(m);
+        defer dsv.ownEnd(m, own_rec);
+        const p = try dsv41_plan.record(m, m.gpa, reach, reach, m.servedJoinedRows());
+        m.plans = p;
+        try dsv41_sample_plan.record(m, p, .{});
+        try dsv41_plan.makeArena(m, p);
+        try testing.expect(dsv41_plan.groupPlanned(m));
+    }
+
+    mlx.engine.seal(false);
+    try dsv41_serving.warmAllAt(&fx.xfm, m, null, .all, reach);
+
+    const own = dsv.ownBegin(m);
+    defer dsv.ownEnd(m, own);
+
+    var buf: [64]u32 = undefined;
+    const tokens = fx.prompt(&buf);
+    const n_reqs: usize = 8;
+    var reqs: [n_reqs]dsv.Request = @splat(.{});
+    defer for (&reqs) |*r| r.deinit();
+    for (0..n_reqs) |i| {
+        const lent = dsv.lend(m, &reqs[i]);
+        defer lent.end();
+        try dsv.reserveNew(m, reach);
+        _ = mlx.mlx_array_free(try dsv41_plan.wide(m, tokens[i .. i + 6 + i % 3], .last, null));
+        try m.makeRequestLogits(&reqs[i]);
+    }
+
+    const pool_was = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(pool_was) catch {};
+    mlx.engine.seal(true);
+    defer mlx.engine.seal(false);
+    const late0 = mlx.engine.latePipelines();
+    mlx.engine.late_names.clear();
+    const before = core.stats();
+
+    var rptrs: [n_reqs]*dsv.Request = undefined;
+    var t1s: [n_reqs]u32 = undefined;
+    for (0..n_reqs) |i| {
+        rptrs[i] = &reqs[i];
+        t1s[i] = tokens[20 + i];
+    }
+
+    const block: usize = m.cfg.dspark.block;
+    for ([_]usize{ 3, 4 }) |w| {
+        if (w > block + 1 or w > dsv41_config.ring_slack) continue;
+        const draft_w: u32 = @intCast(@min(w, block));
+        var widths: [n_reqs]u32 = @splat(draft_w);
+        var drafts: [n_reqs]dsv41_forward.Draft = undefined;
+        var made_d: usize = 0;
+        defer for (drafts[0..made_d]) |*d| d.deinit();
+        try dsv41_plan.runDraftBatch(m, &rptrs, &t1s, &widths, &drafts);
+        made_d = n_reqs;
+
+        var segs: [n_reqs]dsv41_forward.Seg = undefined;
+        var opened: usize = 0;
+        errdefer for (0..opened) |i| dsv41_forward.dropVerifyReq(&reqs[i]);
+        for (0..n_reqs) |i| {
+            try dsv41_forward.beginVerifyReq(m, &reqs[i], w);
+            opened = i + 1;
+            segs[i] = .{ .request = &reqs[i], .ids = drafts[i].ids[0..w] };
+        }
+        var views: [n_reqs]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (&views) |*v| if (v.ctx != null) {
+            _ = mlx.mlx_array_free(v.*);
+            v.* = .{ .ctx = null };
+        };
+        try dsv41_plan.runJoined(m, &segs, false, &views);
+        try mlx.check(mlx.mlx_array_eval(views[0]));
+        for (&views) |*v| {
+            const sh = mlx.getShape(v.*);
+            try testing.expectEqual(@as(usize, 3), sh.len);
+            try testing.expectEqual(@as(c_int, 1), sh[0]);
+            try testing.expectEqual(@as(c_int, @intCast(w)), sh[1]);
+            _ = mlx.mlx_array_free(v.*);
+            v.* = .{ .ctx = null };
+        }
+        var accepteds: [n_reqs]usize = @splat(w - 1);
+        try dsv41_plan.runFinishVerifyJoined(m, &rptrs, &accepteds);
+        opened = 0;
+        for (0..n_reqs) |i| t1s[i] = drafts[i].ids[1];
+        for (drafts[0..made_d]) |*d| d.deinit();
+        made_d = 0;
+    }
+
+    const after = core.stats();
+    try testing.expect(!plan.arenaActive());
+    try testing.expectEqual(before.wide_executions, after.wide_executions);
+    try testing.expectEqual(before.closed_asks, after.closed_asks);
+    try testing.expectEqual(before.asks, after.asks);
+    if (mlx.engine.latePipelines() != late0) {
+        std.debug.print("dsv41 planned row32 late pipelines ({d}):\n{f}\n", .{ mlx.engine.latePipelines() - late0, mlx.engine.late_names.snapshot() });
+    }
+    try testing.expectEqual(late0, mlx.engine.latePipelines());
 }
 
 test "dsv41 engine: a joined decode forward copies a request's rows out only at layers that take its own input (DSV41_STQ_TINY)" {

@@ -2453,7 +2453,7 @@ pub const Model = struct {
         const mtp = @import("step5_mtp.zig");
         const cap = @min(rows, @as(usize, @intCast(fwd.joinedRowsMax())));
         if (cap < 4) return;
-        const max_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+        const max_rows: usize = @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX);
         const n_slots: usize = @min(cap / 2, mtp.max_batch_slots);
         var reqs: [max_rows]Request = undefined;
         var made: usize = 0;
@@ -2540,7 +2540,7 @@ pub const Model = struct {
     pub fn warmJoined(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
         const cap = @min(rows, @as(usize, @intCast(fwd.joinedRowsMax())));
         if (cap < 2) return;
-        const max_rows = exl3.project_rows.NAX_ROWS_MAX;
+        const max_rows = exl3.project_rows.ROWS_NAX_BF16_MAX;
         var reqs: [max_rows]Request = undefined;
         var made: usize = 0;
         defer for (reqs[0..made]) |*r| r.deinit();

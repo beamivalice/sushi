@@ -336,8 +336,25 @@ pub const Config = struct {
 
     pub fn joinedGroupsCapOn(self: *const Config, engine: bool, rows: []const u64, seqs: []const u64) u64 {
         var sum: u64 = 0;
-        for (rows, seqs) |r, seq| sum +|= self.forwardCapOn(engine, r, seq) - cap_fixed_bytes;
-        return sum +| cap_fixed_bytes;
+        var total_rows: u64 = 0;
+        var max_seq: u64 = 0;
+        for (rows, seqs) |r, seq| {
+            sum +|= self.forwardCapOn(engine, r, seq) - cap_fixed_bytes;
+            total_rows +|= r;
+            max_seq = @max(max_seq, seq);
+        }
+        const per_req = sum +| cap_fixed_bytes;
+        // 17..32 joined rows (`> narrow_rows = 16`, past `DECODE_ROWS_MAX`) route MoE through `moePrefill*`;
+        // ensure transient cap covers wide-MoE + row-32 scratch (note `verify_rows == 17`, so `forwardCap` alone
+        // would skip wide sizing at `total_rows == 17`).
+        if (total_rows > narrow_rows) {
+            const wide_cap = if (engine)
+                wide_bytes.bytes(self, total_rows, @max(max_seq, 1)) +| bills_policy.BILL_MARGIN_BYTES
+            else
+                self.mlxForwardCap(@max(total_rows, verify_rows + 1), max_seq);
+            return @max(per_req, wide_cap);
+        }
+        return per_req;
     }
 
     /// `forwardCap` of the widest forward a prefill of `seq` tokens runs at `chunk`-row chunks with the flat tail merge
@@ -885,6 +902,14 @@ test "dsv41 forward cap: a joined decode forward bills each request's one-row ca
     for ([_]u64{ 1, 4096, 1 << 20 }) |seq| try testing.expectEqual(c.forwardCap(1, seq), c.joinedCap(&.{seq}));
     try testing.expectEqual(c.forwardCap(1, 4096) + c.forwardCap(1, 90_000) - cap_fixed_bytes, c.joinedCap(&.{ 4096, 90_000 }));
     try testing.expectEqual(3 * c.forwardCap(1, 9_000) - 2 * cap_fixed_bytes, c.joinedCap(&.{ 9_000, 9_000, 9_000 }));
+    // Past narrow_rows (16), joinedGroupsCapOn triggers wide-MoE transient sizing starting at total_rows == 17.
+    const rows17 = [_]u64{ 4, 4, 3, 3, 3 };
+    const seqs17 = [_]u64{ 4096, 4096, 4096, 4096, 4096 };
+    try testing.expect(c.joinedGroupsCap(&rows17, &seqs17) >= wide_bytes.bytes(&c, 17, 4096) +| bills_policy.BILL_MARGIN_BYTES);
+    try testing.expect(c.joinedGroupsCapOn(false, &rows17, &seqs17) >= c.mlxForwardCap(verify_rows + 1, 4096));
+    const rows32 = [_]u64{ 4, 4, 4, 4, 4, 4, 4, 4 };
+    const seqs32 = [_]u64{ 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096 };
+    try testing.expect(c.joinedGroupsCap(&rows32, &seqs32) >= wide_bytes.bytes(&c, 32, 4096) +| bills_policy.BILL_MARGIN_BYTES);
 }
 
 test "dsv41 forward cap: grows with the rows, a decode block's with the context, a chunk's tail merge is priced, and 1M fits" {

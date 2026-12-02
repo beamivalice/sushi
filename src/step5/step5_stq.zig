@@ -102,12 +102,12 @@ pub const Lin = struct {
 pub const decoded_max_weights: usize = 1 << 26;
 
 fn wideRows(x: Arr) bool {
-    return mlx.getShape(x)[0] > exl3.project_rows.PROJECT_ROWS_MAX;
+    return joinedWide(x);
 }
 
 fn joinedWide(x: Arr) bool {
     const rows = mlx.getShape(x)[0];
-    return rows > exl3.project_rows.PROJECT_ROWS_MAX and rows <= exl3.project_rows.rowsMax(.{ .exact = true, .wide = true });
+    return rows > exl3.project_rows.PROJECT_ROWS_MAX and rows <= @import("step5_forward.zig").joinedRowsMax();
 }
 
 fn applyPreparedInner(o: *Ops, prepared: Arr, b: Bank) !Arr {

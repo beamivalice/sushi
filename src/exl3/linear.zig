@@ -83,7 +83,7 @@ pub fn linearPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: root.Proj, b: root.Pro
         const gpu = device.current();
         if (gpu.has(.matrix_g17) and (gpu.class == .s or gpu.class == .d)) gb.tgrp = 4;
     }
-    for ([_]project_rows.RowsGeom{ ga, gb }) |g| if (rows > (if (g.nax) project_rows.NAX_ROWS_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
+    for ([_]project_rows.RowsGeom{ ga, gb }) |g| if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
     if (!project_rows.hasFinish(ga)) return null;
     const lb: project_rows.RowsLaunch = .{ .in_dim = groups * mid, .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(tb[3])).n, .out_dt = dt };
     const fitted = if (expand) |e| project_rows.fitExpand(lb, gb, e) orelse return null else null;
@@ -116,7 +116,7 @@ pub fn linearParts(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.
     const out = t[2] * 16;
     if (@rem(in, 128) != 0 or @rem(out, 128) != 0 or rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
     const g = project_rows.rowsGeometry(in, out, rows, 1, t[3], opts.rows);
-    if (rows > (if (g.nax) project_rows.NAX_ROWS_MAX else project_rows.PROJECT_ROWS_MAX) or !project_rows.hasFinish(g)) return null;
+    if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX) or !project_rows.hasFinish(g)) return null;
     try dec.requireTable();
     kernels.setDecodeParams(dec);
     const l: project_rows.RowsLaunch = .{ .in_dim = in, .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(t[3])).n, .out_dt = .float32, .thru = true };
@@ -133,7 +133,7 @@ fn countedLaunch(x: mlx.mlx_array, p: root.Proj, opts: Opts) !?struct { l: proje
     const rows = xs[0];
     if (@rem(xs[1], 128) != 0 or @rem(t[2] * 16, 128) != 0 or rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
     const g = project_rows.rowsGeometry(xs[1], t[2] * 16, rows, 1, t[3], opts.rows);
-    if (rows > (if (g.nax) project_rows.NAX_ROWS_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
+    if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
     return .{ .l = .{ .in_dim = xs[1], .out_dim = t[2] * 16, .rows = rows, .groups = 1, .n = (try kernels.packedRate(t[3])).n, .out_dt = .float32, .thru = true }, .g = g };
 }
 
@@ -173,7 +173,7 @@ pub fn linearGroupedRows(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec:
     if (@rem(xs[2], 128) != 0 or @rem(out, 128) != 0) return null;
     if (rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
     const g = project_rows.rowsGeometry(xs[2], out, rows, groups, ts[3], opts.rows);
-    if (rows > (if (g.nax) project_rows.NAX_ROWS_MAX else project_rows.PROJECT_ROWS_MAX) or !project_rows.hasFinish(g)) return null;
+    if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX) or !project_rows.hasFinish(g)) return null;
     const l: project_rows.RowsLaunch = .{ .in_dim = xs[2], .out_dim = out, .rows = rows, .groups = groups, .n = (try kernels.packedRate(ts[3])).n, .out_dt = mlx.mlx_array_dtype(x) };
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
@@ -200,7 +200,7 @@ pub fn linearExpanded(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: ex
     if (@rem(xs[1], 128) != 0 or @rem(out, 128) != 0) return null;
     if (rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
     const g = project_rows.rowsGeometry(xs[1], out, rows, 1, ts[3], opts.rows);
-    if (rows > (if (g.nax) project_rows.NAX_ROWS_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
+    if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
     const l: project_rows.RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = dt };
     const fitted = project_rows.fitExpand(l, g, expand) orelse return null;
     try dec.requireTable();
@@ -224,7 +224,7 @@ pub const Geo = struct {
     in: c_int,
     out: c_int,
     n: u32,
-    rows: [@intCast(project_rows.NAX_ROWS_MAX)]?Row = @splat(null),
+    rows: [@intCast(project_rows.ROWS_NAX_BF16_MAX)]?Row = @splat(null),
     /// What `init` was asked, which names the geo in `get`.
     key: Key = .{},
 
@@ -249,7 +249,7 @@ pub const Geo = struct {
         geo.n = rate.n;
         for (&geo.rows, 1..) |*slot, rows| {
             const g = project_rows.rowsGeometry(in, out, @intCast(rows), 1, ts[3], .{ .exact = mode.exact });
-            if (rows > (if (g.nax) project_rows.NAX_ROWS_MAX else project_rows.PROJECT_ROWS_MAX)) continue;
+            if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX)) continue;
             slot.* = .{ .g = g, .pin = try project_rows.pinCfg(.{ .in_dim = in, .out_dim = out, .rows = @intCast(rows), .groups = 1, .n = rate.n, .out_dt = .bfloat16 }, g, bounds) };
         }
         return geo;
@@ -271,7 +271,7 @@ pub const Geo = struct {
 
     /// The launch of `rows` rows, or null when it is not one the multi-row kernels serve.
     pub fn row(self: *const Geo, rows: c_int) ?Row {
-        if (rows < 1 or rows > project_rows.NAX_ROWS_MAX) return null;
+        if (rows < 1 or rows > project_rows.ROWS_NAX_BF16_MAX) return null;
         return self.rows[@intCast(rows - 1)];
     }
 
@@ -346,7 +346,7 @@ pub fn linearSharedNormed(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: 
     const out = ts[2] * 16;
     if (force_arm != null or rows < 1 or rows > project_rows.rowsMax(opts.rows)) return false;
     const g = project_rows.rowsGeometry(xs[1], out, rows, 1, ts[3], opts.rows);
-    if (rows > (if (g.nax) project_rows.NAX_ROWS_MAX else project_rows.PROJECT_ROWS_MAX)) return false;
+    if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX)) return false;
     var bounds: [3]c_int = @splat(sh.cols[sh.count]);
     for (1..sh.count) |i| bounds[i - 1] = sh.cols[i];
     const thru = opts.rows.thru_bf16;
@@ -380,7 +380,7 @@ fn prepareNormedRing(x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, opts: Opts,
     const out = ts[2] * 16;
     if (force_arm != null or rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
     const g = project_rows.rowsGeometry(xs[1], out, rows, 1, ts[3], opts.rows);
-    if (rows > (if (g.nax) project_rows.NAX_ROWS_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
+    if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
     var bounds: [3]c_int = @splat(sh.cols[sh.count]);
     for (1..sh.count) |i| bounds[i - 1] = sh.cols[i];
     const l: project_rows.RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = mlx.mlx_array_dtype(x) };
@@ -411,7 +411,7 @@ pub fn linearRope(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.D
     if (@rem(xs[1], 128) != 0 or @rem(out, 128) != 0) return null;
     if (rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
     const g = project_rows.rowsGeometry(xs[1], out, rows, 1, ts[3], opts.rows);
-    if (rows > (if (g.nax) project_rows.NAX_ROWS_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
+    if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
     const l: project_rows.RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = dt };
     if (!project_rows.ropeFits(l, g, rp)) return null;
     try dec.requireTable();
@@ -527,15 +527,20 @@ const GemmScopeList = std.ArrayList(struct { key: GemmKey, inputs: GemmInputs })
 var gemm_scope: ?GemmScopeList = null;
 
 pub const GemmScope = struct {
-    pub const Saved = ?GemmScopeList;
+    pub const Saved = struct {
+        gemm: ?GemmScopeList,
+        row32: ?project_rows.Row32ScopeList,
+    };
 
     pub fn begin() error{GemmScopeOpen}!GemmScope {
         if (gemm_scope != null) return error.GemmScopeOpen;
         gemm_scope = .empty;
+        project_rows.beginRow32Scope();
         return .{};
     }
 
     pub fn end(_: GemmScope) void {
+        project_rows.endRow32Scope();
         var list = gemm_scope.?;
         for (list.items) |e| for ([_]mlx.mlx_array{ e.inputs.slots, e.inputs.tab.starts, e.inputs.tab.nlives }) |a| {
             _ = mlx.mlx_array_free(a);
@@ -548,13 +553,14 @@ pub const GemmScope = struct {
     pub fn suspendScope() Saved {
         const saved = gemm_scope;
         gemm_scope = null;
-        return saved;
+        return .{ .gemm = saved, .row32 = project_rows.suspendRow32Scope() };
     }
 
     /// Restores the suspended forward's scope once the hosted execution has ended.
     pub fn resumeScope(saved: Saved) void {
         std.debug.assert(gemm_scope == null);
-        gemm_scope = saved;
+        gemm_scope = saved.gemm;
+        project_rows.resumeRow32Scope(saved.row32);
     }
 };
 

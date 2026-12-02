@@ -35,6 +35,7 @@ const Shared = w_mod.Shared;
 const TapSink = w_mod.TapSink;
 const TapId = w_mod.TapId;
 const NARROW_ROWS = w_mod.NARROW_ROWS;
+const JOINED_NARROW_ROWS = w_mod.JOINED_NARROW_ROWS;
 
 /// Index keys scored per matmul: `[rows, index_heads, tile]` in f32.
 const INDEX_TILE: usize = 4096;
@@ -542,7 +543,7 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
                 cand.* = none;
             }
             if (picks.ctx != null) {
-                cand.* = if (ctx.activePassFixed()) |pf| if (Ls <= NARROW_ROWS and sh.cand.len == 1 and pf.cand_i32[sh.slot] != null) blk: {
+                cand.* = if (ctx.activePassFixed()) |pf| if (Ls <= store_mod.slot_row_cap and sh.cand.len == 1 and sh.slot < store_mod.max_joined_slots and pf.cand_i32[sh.slot] != null) blk: {
                     const dt = mlx.mlx_array_dtype(picks);
                     const cap = if (dt == .int32) pf.cand_i32_cap else pf.cand_bool_cap;
                     const buf = if (dt == .int32) &pf.cand_i32[sh.slot] else &pf.cand_bool[sh.slot];
@@ -640,7 +641,7 @@ pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr
             _ = mlx.mlx_array_free(sh.topk[si]);
             sh.topk[si] = none;
         }
-        sh.topk[si] = if (ctx.activePassFixed()) |pf| if (si == 0 and b - a <= NARROW_ROWS and pf.topk[sh.slot] != null)
+        sh.topk[si] = if (ctx.activePassFixed()) |pf| if (si == 0 and b - a <= store_mod.slot_row_cap and sh.slot < store_mod.max_joined_slots and pf.topk[sh.slot] != null)
             try store_mod.storeFixed(&pf.topk[sh.slot], sp, pf.topk_cap, sc.s)
         else
             sc.out(sp) else sc.out(sp);
@@ -650,7 +651,7 @@ pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr
     if (clen == 0 or sh.topk[si].ctx == null) return .{};
     const src = c.latest(li, Config.isKvSource);
     const comp = &st.layers[src].comp.?;
-    const cache_unpacked = b - a <= NARROW_ROWS and (ctx.activePassFixed() == null or sh.slot == 0 or b - a == 1);
+    const cache_unpacked = b - a <= store_mod.slot_row_cap and (ctx.activePassFixed() == null or sh.slot == 0 or b - a == 1);
     var picks: Picks = if (comp.pack == null)
         .{ .topk = sh.topk[si], .comp_rows = try comp.rows(sc, clen) }
     else if (raw)
@@ -1149,7 +1150,7 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
 
     // Hoist indexer query & head-weight projections across all joined rows when any segment scores compressed keys.
     var idx_all: ?PreIdx = null;
-    if (ly.idx) |*iw| if (L <= NARROW_ROWS and iw.wq_b.stq != null and (iw.weights_proj.stq != null or denseNarrow(fus, &iw.weights_proj, h))) {
+    if (ly.idx) |*iw| if (L <= JOINED_NARROW_ROWS and iw.wq_b.stq != null and (iw.weights_proj.stq != null or denseNarrow(fus, &iw.weights_proj, h) or (L > NARROW_ROWS and iw.weights_proj.s.ctx == null))) {
         if (any_clen) {
             const iq = try ropeQ(&attn_sc, ctx, try attn_sc.reshape(try iw.wq_b.apply(&attn_sc, in[0]), &.{ ci(L), ci(c.index_heads), ci(c.index_head_dim) }), ctx.rope_yarn.freqs, pos_all, false, .fp4_ue8m0, .float32);
             const iwts = try indexWeights(&attn_sc, fus, &iw.weights_proj, h);

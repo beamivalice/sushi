@@ -378,10 +378,14 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 - `vqmmLaneFor`: split-K M 2–7 / wide tile N≥100K / NAX m16 M 8–16; parity = fp32-dequant per width, never vs
   stock's worst element (`VerifyQmmParity`); a verify lane is never byte-identical to stock. Sub-4-bit weights fall
   outside it (a 4/5/6-bit specialisation).
-- **STQ row-32 INT8 NAX dense projection (`sushi_exl3_dense_row32_i8`, Stage 1 opt-in)**: `DENSE_ROW32_I8_SOURCE`
+- **STQ row-32 INT8 NAX dense projection (`sushi_exl3_dense_row32_i8`, Stage 2 wired for `NAX_ROWS_MAX = 32`)**: `DENSE_ROW32_I8_SOURCE`
   (`src/exl3/kernels_source_i8.zig`), dispatched by `projectRowsI8` / `projectRowsI8Prepared` (`src/exl3/project_rows.zig`,
-  precompiled in `src/tensor/metallib_exl3_dense.zig` for `SPEC1`/`PAIR1` × `{f16, bf16, f32}`, `NAX_ROWS_MAX = 16`
-  unchanged in Stage 1). Runs 8 simdgroups (256 threads), `BN=128` (16 cols/SG), dual `16x16x32` (`M <= 16`) / `32x16x32`
+  precompiled in `src/tensor/metallib_exl3_dense.zig` for `SPEC1`/`PAIR1` × `{f16, bf16, f32}`). In Stage 2,
+  `NAX_ROWS_MAX` rises to `32` (`ROWS_NAX_BF16_MAX = 16` kept trim so `sushi.metallib` adds 0 new functions):
+  `projectRows` routes `17..32`-row dense EXL3 projections with `Mode.i8_row32 = true` (DeepSeek-V4.1 joined decode/verify
+  and `lm_head`, unless `exact_matmul = true`) through `projectRowsI8` (with `Row32Scope` slot caching paired into
+  `GemmScope` for zero-escape D97 reuse), while exact-BF16 / `thru_bf16` / segmented / non-INT8 `17..32`-row calls fall
+  back cleanly to balanced `2×16` BF16 NAX or `ceil(rows / 8)` SIMD chunking. Runs 8 simdgroups (256 threads), `BN=128` (16 cols/SG), dual `16x16x32` (`M <= 16`) / `32x16x32`
   (`M = 17..32`) INT8 NAX `matmul2d` over L2-resident pre-quantized `(x, xs)` from `prepareIndexedI8`
   (`32 × idim` bytes = 40–256 KiB, zero DRAM round-trip), zero K-loop threadgroup barriers, `8,192 B` TG memory
   (`maxTotalThreadsPerThreadgroup = 1024`), fused `H128 * svh` epilogue when `NSPLIT == 1` (`FOLD != 0`), and
