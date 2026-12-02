@@ -7,7 +7,6 @@ const builtin = @import("builtin");
 const log = @import("log.zig");
 const io_util = @import("io_util.zig");
 const metal_minify = @import("metal_minify.zig");
-const exl3_device = @import("sushi_exl3").device;
 pub const kernel_keys = @import("mlx_kernel_keys.zig");
 
 // ── Opaque handle types ──
@@ -1531,14 +1530,9 @@ fn testNoGpuEnv() bool {
     return v[0] != 0 and v[0] != '0';
 }
 
-var virtual_gpu_cache: ?bool = null;
-
-/// The first line of a test that needs Metal kernels: it skips where MLX has no GPU backend, and on a paravirtual GPU
-/// (a macOS VM such as a CI runner), whose Metal faults or answers wrongly on them.
+/// The first line of a test that needs Metal kernels: it skips where MLX has no GPU backend.
 pub fn requireGpu() !void {
     if (noGpuBackend()) return error.SkipZigTest;
-    if (virtual_gpu_cache == null) virtual_gpu_cache = exl3_device.systemGpuVirtual();
-    if (virtual_gpu_cache.?) return error.SkipZigTest;
 }
 
 var test_error_handler_installed = std.atomic.Value(bool).init(false);
@@ -2103,7 +2097,6 @@ var device_known: std.atomic.Value(bool) = .init(false);
 /// A test's process as one that has not asked the device yet.
 pub fn forgetDeviceForTest() void {
     no_gpu_backend_cache = null;
-    virtual_gpu_cache = null;
     device_known.store(false, .release);
 }
 
