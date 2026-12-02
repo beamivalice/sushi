@@ -238,9 +238,10 @@ Each is optional; shared code asks through the dispatch file named, never the ar
 - The `bill` slot adds `prefillChunkLoadLine(config, buf, pinned, launch)`.
 - The `flags` slot's `serve` part adds `poolCapped(prev)`, `unloadModel`, `enterVision`/`leaveVision`, `plannedBorrowBytes` and
   `loadLines(config, LoadLog)` (`arch/serve.zig`).
-- The `drafter` slot's `drafter_rounds` (`nextDrafterRound`, `drafterResumeAfterForced`, `drafterEmitPending`, `drafterDiag`, `stageBlock`):
-  `arch/drafter_rounds.zig` binds them for the generator and the scheduler, or a stand-in that refuses in a build without such an arch. The
-  generator's drafter types, DSpark's and DFly2's, are the shared `drafter_rows.zig`; their grouped-speculation width allocator,
+- The `drafter` slot (trunk-level head hooks: `kinds`, `Head`, `Cache`, `drafterDiag`, `stageBlock`, `nativeEligible`, `reserveNative`
+  through Rank 1 `arch/drafter.zig`) and `spec_rounds` slot (Generator-level round hooks: `nextDrafterRound`, `drafterResumeAfterForced`,
+  `nextDflash`, `logNativeRoundStats` through Rank 6 `arch/spec_dispatch.zig`, zero `anytype`, never imported by `generate.zig` or
+  `src/scheduler/` leaves). The generator's drafter types, DSpark's and DFly2's, are the shared `drafter_rows.zig`; their grouped-speculation width allocator,
   `CostPolicy`-parameterized `GroupCost`, plain-tick classifier, and per-model `GroupSchedState` (stored directly on each arch's
   `State.group_sched`) live in the MLX-free host-tier `src/group_spec_policy.zig`, and their MLX/engine grouped-speculation runtime
   (`Runtime(Traits)`: `batchedForward`, `plainBatchedForward`, `groupForward`, `evalGroupVerdicts`, `unwindGroupForwardOnError`,

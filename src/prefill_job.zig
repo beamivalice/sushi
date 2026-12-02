@@ -15,7 +15,6 @@ const depth_bounds = @import("mtp_depth_bounds.zig");
 const arch_state = @import("arch/arch_state.zig");
 const dflash_mod = @import("dflash.zig");
 const drafter_rows = @import("drafter_rows.zig");
-const arch_drafter_rounds = @import("arch/drafter_rounds.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const arch_config = @import("arch/config.zig");
 const arch_cooler = @import("arch/cooler.zig");
@@ -1025,8 +1024,8 @@ pub const PrefillJob = struct {
                 .prompt_ids_alloc = allocator,
                 .prng = std.Random.DefaultPrng.init(self.sampling.seed orelse @intCast(std.Io.Timestamp.now(self.io, .real).toMilliseconds())),
                 .drafter_on = options.drafter_enabled and drafter_rows.eligible(self.sampling),
-                .drafter_diag = arch_drafter_rounds.drafterDiag(xfm),
-                .drafter_policy = drafter_rows.Policy.init(depth_bounds.active, arch_drafter_rounds.stageBlock(xfm)),
+                .drafter_diag = drafter.drafterDiag(xfm),
+                .drafter_policy = drafter_rows.Policy.init(depth_bounds.active, drafter.stageBlock(xfm)),
             };
             gen.pending = .{ .logits = logits };
             held = .{ .ctx = null };
@@ -1062,7 +1061,7 @@ pub const PrefillJob = struct {
             var first_val: i32 = 0;
             try mlx.check(mlx.mlx_array_item_int32(&first_val, sample_lazy));
 
-            if (self.native_dflash) try drafter.reserveNativeDflash(&xfm.config, ctx.*, &self.dflash_ctx.?, self.max_tokens, xfm.s);
+            if (self.native_dflash) try drafter.reserveNativeDflash(&xfm.config, ctx.*, &self.dflash_ctx.?.cache, self.max_tokens, xfm.s);
             var native_window: ?SpecWindow = if (self.native_dflash and self.want_ssm_cp) .{ .snapshot = try self.dflash_ctx.?.cache.snapshot(), .base_pos = self.dflash_ctx.?.base_pos } else null;
             errdefer if (native_window) |*w| w.snapshot.deinit();
             const mtp_cost_surface: spec_kind.MtpCostSurface = if (self.mtp_active)
@@ -1177,8 +1176,8 @@ pub const PrefillJob = struct {
                 .prompt_ids_owned = self.prompt_owned.?,
                 .prompt_ids_alloc = allocator,
                 .drafter_on = options.drafter_enabled and drafter_rows.eligible(self.sampling),
-                .drafter_diag = arch_drafter_rounds.drafterDiag(xfm),
-                .drafter_policy = drafter_rows.Policy.init(depth_bounds.active, arch_drafter_rounds.stageBlock(xfm)),
+                .drafter_diag = drafter.drafterDiag(xfm),
+                .drafter_policy = drafter_rows.Policy.init(depth_bounds.active, drafter.stageBlock(xfm)),
                 .top_logprobs = options.top_logprobs,
                 .pending_logprob = pending_lp,
             };

@@ -27,6 +27,9 @@ pub const packs = struct { // slot:packs (S2h)
 pub const flags = @import("mimo2_flags.zig"); // slot:flags (S2h)
 
 pub const drafter = @import("mimo2_drafter.zig");
+pub const spec_rounds = struct {
+    pub const nextDflash = @import("../dflash_round.zig").nextDflash;
+};
 
 pub const sched = @import("mimo2_sched.zig"); // slot:sched (S2b)
 

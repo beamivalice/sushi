@@ -25,6 +25,10 @@ pub const packs = struct { // slot:packs (S2h)
 pub const flags = @import("glm5_flags.zig"); // slot:flags (S2h)
 
 pub const drafter = @import("glm5_drafter.zig");
+pub const spec_rounds = struct {
+    pub const nextDflash = @import("glm5_generate.zig").nextGlmDflash;
+    pub const logNativeRoundStats = @import("glm5_generate.zig").logNativeRoundStats;
+};
 
 pub const load = @import("glm5_load.zig");
 
@@ -121,34 +125,4 @@ test "a model stamped as glm5 is dispatched to glm5" {
     var xfm: Trunk = undefined;
     xfm.arch = tag;
     try std.testing.expectEqual(tag, std.meta.activeTag(registry.handleOf(&xfm)));
-}
-
-test "logNativeRoundStats tags the glm_round_ms line with req=N" {
-    const log = @import("../log.zig");
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/round-stats.log", .{dir});
-    const prev_level = log.getLevel();
-    defer log.setLevel(prev_level);
-    log.setLevel(.info);
-    try log.openFile(path, 0);
-    defer log.closeFile();
-
-    const fake = .{
-        .dflash_attempted = @as(u32, 2),
-        .native_round = .{ .draft_ns = @as(u64, 2_000_000), .verify_ns = @as(u64, 4_000_000), .replay_ns = @as(u64, 1_000_000), .commit_ns = @as(u64, 500_000) },
-        .native_lookup = .{ .rounds = @as(u32, 2), .landed = @as(u32, 1) },
-        .dflash_plain = .{ .ticks = @as(u32, 1), .verify_ns = @as(u64, 1_000_000), .replay_ns = @as(u64, 0), .commit_ns = @as(u64, 0) },
-        .native_gate = .{ .serial_ms = @as(?f64, 3.5) },
-    };
-    @import("../arch/drafter.zig").logNativeRoundStats(&fake, 42);
-    log.closeFile();
-
-    const logged = try tmp.dir.readFileAlloc(std.testing.io, "round-stats.log", std.testing.allocator, .limited(4096));
-    defer std.testing.allocator.free(logged);
-    try std.testing.expect(std.mem.indexOf(u8, logged, "[spec-stats] glm_round_ms ") != null);
-    try std.testing.expect(std.mem.endsWith(u8, logged, " req=42\n"));
 }

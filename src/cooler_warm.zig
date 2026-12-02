@@ -8,6 +8,7 @@ const std = @import("std");
 const generate = @import("generate.zig");
 const mtp_policy = @import("mtp_policy.zig");
 const mtp_round = @import("mtp_round.zig");
+const spec_dispatch = @import("arch/spec_dispatch.zig");
 const prefill_job = @import("prefill_job.zig");
 const spec_types = @import("spec_types.zig");
 const mlx = @import("mlx.zig");
@@ -560,10 +561,9 @@ fn joinedRound(a: std.mem.Allocator, gens: []const *generate.Generator) !void {
 }
 
 fn drain(a: std.mem.Allocator, gen: *generate.Generator) !void {
-    if (gen.drafter_on) {
-        while (try gen.nextDrafterRound(a)) |r| a.free(r.tokens);
-    } else if (gen.mtp != null) {
-        while (try mtp_round.nextMtp(gen, a)) |r| a.free(r.tokens);
+    const p = gen.specParadigm();
+    if (p != .none) {
+        while (try spec_dispatch.soloStep(p, gen, a)) |r| a.free(r.tokens);
     } else {
         while (try gen.next(a)) |_| {}
     }

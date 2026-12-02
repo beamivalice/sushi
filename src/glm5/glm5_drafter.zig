@@ -1,38 +1,43 @@
-//! GLM's drafter: DFlash2 rounds (`glm5_generate`). Its MTP stays off, so there is no head for `arch/drafter.zig`.
-const spec_types = @import("../spec_types.zig");
-const log = @import("../log.zig");
+//! GLM's trunk-level drafter face behind Rank 1 `arch/drafter.zig`. Generator-level native
+//! DFlash2 rounds live in `glm5_generate.zig` (`spec_rounds` in `glm5/arch.zig`) so
+//! `arch/drafter.zig` stays strictly below `generate.zig`.
+const mlx = @import("../mlx.zig");
+const model_mod = @import("../model.zig");
+const mtp_plan = @import("../mtp_plan.zig");
+const sampler = @import("../sampler.zig");
+const spec_kind = @import("../spec_kind.zig");
+const trunk = @import("../trunk.zig");
+const glm5_bill = @import("glm5_bill.zig");
+const glm5_dflash_reserve = @import("glm5_dflash_reserve.zig");
+const glm5_state = @import("glm5_state.zig");
 
-pub const kinds = [_]spec_types.Kind{.dflash2};
-pub const rounds = @import("glm5_generate.zig");
-pub const nextDflash = rounds.nextGlmDflash;
-
-/// The cumulative round phases of a native DFlash2 run, one `[spec-stats]` line.
-pub fn logRoundStats(self: anytype, req: u64) void {
-    const attempts: f64 = @floatFromInt(self.dflash_attempted);
-    const r = self.native_round;
-    const plain_ticks: f64 = @floatFromInt(@max(self.dflash_plain.ticks, 1));
-    log.info("  [spec-stats] glm_round_ms draft={d:.2} verify={d:.2} replay={d:.2} commit={d:.2} lookup={d}/{d} plain={d} serial_ms={d:.2} plain_ms verify={d:.2} replay={d:.2} commit={d:.2} req={d}\n", .{
-        @as(f64, @floatFromInt(r.draft_ns)) / attempts / 1e6,
-        @as(f64, @floatFromInt(r.verify_ns)) / attempts / 1e6,
-        @as(f64, @floatFromInt(r.replay_ns)) / attempts / 1e6,
-        @as(f64, @floatFromInt(r.commit_ns)) / attempts / 1e6,
-        self.native_lookup.rounds,
-        self.native_lookup.landed,
-        self.dflash_plain.ticks,
-        self.native_gate.serial_ms orelse 0.0,
-        @as(f64, @floatFromInt(self.dflash_plain.verify_ns)) / plain_ticks / 1e6,
-        @as(f64, @floatFromInt(self.dflash_plain.replay_ns)) / plain_ticks / 1e6,
-        @as(f64, @floatFromInt(self.dflash_plain.commit_ns)) / plain_ticks / 1e6,
-        req,
-    });
-}
+pub const kinds = [_]spec_kind.Kind{.dflash2};
 
 pub const inDirCacheValid = @import("glm5_dflash_cache.zig").cacheValid;
 pub const shipped_subdir = @import("glm5_dflash_cache.zig").shipped_subdir;
 
-/// The native model runs the rounds when it is loaded and the sampling allows speculation.
-pub fn nativeEligible(xfm: *const @import("../trunk.zig").Trunk, sampling: anytype) bool {
-    return @import("glm5_state.zig").modelOf(xfm) != null and rounds.glmDflashEligible(sampling);
+pub fn glmDflashEligible(sampling: sampler.SamplingParams) bool {
+    return !mtp_plan.specDecodeUnsupported(sampling) and sampling.think_bound == null;
 }
 
-pub const reserveNative = rounds.reserveGlmDflash;
+/// The native model runs the rounds when it is loaded and the sampling allows speculation.
+pub fn nativeEligible(xfm: *const trunk.Trunk, sampling: sampler.SamplingParams) bool {
+    return glm5_state.modelOf(xfm) != null and glmDflashEligible(sampling);
+}
+
+/// Takes the verifier's MLA capacity right after prefill, inside the request's admission bill: no
+/// round grows a buffer, and a later admission already sees the capacity as live memory.
+pub fn reserveNative(
+    config: *const model_mod.ModelConfig,
+    ctx: trunk.ForwardCtx,
+    assistant_cache: *const trunk.KVCache,
+    max_tokens: u32,
+    s: mlx.mlx_stream,
+) !void {
+    const request = glm5_state.requestOf(&ctx) orelse return error.GlmRequestMissing;
+    const kv = ctx.cache.config;
+    const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
+    const held = request.residentBytes() +| assistant_cache.residentBytes();
+    const budget = glm5_bill.dflashReserveBudget(config, request.offset, max_tokens, kv_bits, held);
+    _ = try glm5_dflash_reserve.reserve(request, request.offset + max_tokens + glm5_bill.dflash_rows_past_end, budget, s);
+}

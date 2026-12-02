@@ -7,8 +7,7 @@ const builtin = @import("builtin");
 const degenerate = @import("../degenerate.zig");
 const decode_constraints = @import("../text/decode_constraints.zig");
 const generate_mod = @import("../generate.zig");
-const mtp_policy = @import("../mtp_policy.zig");
-const mtp_round = @import("../mtp_round.zig");
+const spec_kind = @import("../spec_kind.zig");
 const spec_types = @import("../spec_types.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
@@ -184,7 +183,7 @@ pub fn takeHandoverEcho(handover_token: *?u32, t: u32) bool {
 
 /// Streams the initial MTP t1 handover token ahead of the first verify round and arms echo deduplication.
 pub fn publishHandover(target: *Target, gen: *const Generator) void {
-    const t1 = handoverToken(gen.mtp != null, gen.completion_tokens, gen.done, gen.next_token_id, target.eos_token_ids) orelse return;
+    const t1 = handoverToken(gen.specParadigm() == .autoregressive_mtp, gen.completion_tokens, gen.done, gen.next_token_id, target.eos_token_ids) orelse return;
     target.pushToken(t1);
     target.handover_token.* = t1;
 }
@@ -273,13 +272,13 @@ pub fn emitSpeculativeResult(target: *Target, gen: *Generator, result: ?Generato
 }
 
 /// Emits the single token produced by `Generator.next()`, or finishes when `tok_opt == null`.
-pub fn emitSerialToken(target: *Target, gen: *Generator, tok_opt: ?u32, planner_force_plain: bool) EmitOutcome {
+pub fn emitSerialToken(target: *Target, gen: *Generator, tok_opt: ?u32, planner_force_plain: bool, spec: services_mod.SpecHooks) EmitOutcome {
     const t = tok_opt orelse {
         if (gen.takeLastLogprob()) |lp| lp.deinit(target.allocator);
         return .{ .finish = finishFromGen(target, gen, "") };
     };
     const lp = gen.takeLastLogprob();
-    mtp_policy.observeSerialTick(gen);
+    spec.observePlainTick(gen);
     if (Planner.enabled()) {
         if (planner_force_plain) gen.mtp_planner_plain_ticks += 1;
         plannerOutputClock(target, gen);
@@ -339,17 +338,16 @@ pub fn emitBatchedRow(target: *Target, gen: *Generator, emit: u32, sampled: ?i32
 }
 
 const GenGuardOps = struct {
+    spec: services_mod.SpecHooks = .{},
+
     fn forceConstraintTransition(_: @This(), gen: *Generator, allocator: std.mem.Allocator) !Generator.ConstraintRecovery {
         return gen.forceConstraintTransition(allocator);
     }
     fn commitForcedTokens(_: @This(), gen: *Generator, allocator: std.mem.Allocator, forced: []const u32) !Generator.ForcedCommit {
         return gen.commitForcedTokens(allocator, forced);
     }
-    fn drafterResumeAfterForced(_: @This(), gen: *Generator, allocator: std.mem.Allocator) @TypeOf(gen.drafterResumeAfterForced(allocator)) {
-        return gen.drafterResumeAfterForced(allocator);
-    }
-    fn mtpResumeAfterForced(_: @This(), gen: *Generator, allocator: std.mem.Allocator) !bool {
-        return mtp_round.mtpResumeAfterForced(gen, allocator);
+    fn resumeAfterForced(self: @This(), gen: *Generator, allocator: std.mem.Allocator) !spec_kind.ResumeOutcome {
+        return self.spec.resumeAfterForced(gen, allocator);
     }
 };
 
@@ -360,8 +358,9 @@ pub fn runLoopGuards(
     gen: *Generator,
     in_hosted_tick: bool,
     thinking: services_mod.ThinkingHooks,
+    spec: services_mod.SpecHooks,
 ) !GuardOutcome {
-    return runLoopGuardsWith(target, gen, in_hosted_tick, thinking, GenGuardOps{});
+    return runLoopGuardsWith(target, gen, in_hosted_tick, thinking, GenGuardOps{ .spec = spec });
 }
 
 fn runLoopGuardsWith(
@@ -469,15 +468,17 @@ fn commitThoughtCloseWith(
     for (r.emitted) |t| pushForcedToken(target, t);
     std.debug.assert(target.completionTokens() == gen.completion_tokens);
     if (r.stopped) return .{ .finish = finishFromGen(target, gen, "") };
-    if (gen.drafter_on) switch (try ops.drafterResumeAfterForced(gen, target.allocator)) {
-        .resumed => |closer| {
-            pushForcedToken(target, closer);
-            std.debug.assert(target.completionTokens() == gen.completion_tokens);
+    switch (try ops.resumeAfterForced(gen, target.allocator)) {
+        .resumed => |closer_opt| {
+            if (closer_opt) |closer| {
+                pushForcedToken(target, closer);
+                std.debug.assert(target.completionTokens() == gen.completion_tokens);
+            }
             return .spent;
         },
         .stopped => return .{ .finish = finishFromGen(target, gen, "") },
         .refused => {},
-    } else if (try ops.mtpResumeAfterForced(gen, target.allocator)) return .spent;
+    }
     gen.spec_disabled_runtime = true;
     gen.spec_disable_reason = .think_bound;
     return .spent;
@@ -638,7 +639,7 @@ test "token_sink: max_tokens and end_turn_at_cap_for_test across block, serial, 
         var fix = SinkFixture{ .allocator = testing.allocator, .eos = &eos, .max_tokens = 1, .end_turn_at_cap_for_test = true };
         defer fix.deinit();
         var target = fix.target();
-        switch (emitSerialToken(&target, &gen, null, false)) {
+        switch (emitSerialToken(&target, &gen, null, false, .{})) {
             .finish => |d| try testing.expectEqualStrings("stop", d.reason),
             .continue_gen => return error.TestExpectedFinish,
         }
@@ -717,7 +718,7 @@ test "token_sink: constraintPayloadStart span is published strictly before pushT
     defer fix.deinit();
     var target = fix.target();
 
-    try testing.expectEqual(EmitOutcome.continue_gen, emitSerialToken(&target, &gen, 88, false));
+    try testing.expectEqual(EmitOutcome.continue_gen, emitSerialToken(&target, &gen, 88, false, .{}));
     try testing.expectEqual(@as(?rp_mod.ConstraintSpan, null), constraint.pending_span);
     try testing.expectEqual(@as(usize, 2), fix.events.items.len);
     try testing.expectEqual(SinkFixture.Event{ .span = .{ .token_index = 0, .byte_offset = 3 } }, fix.events.items[0]);
@@ -817,22 +818,21 @@ const TestGuardOps = struct {
         return .{ .emitted = copy, .stopped = self.commit_stopped };
     }
 
-    fn drafterResumeAfterForced(
+    fn resumeAfterForced(
         self: *@This(),
         gen: *Generator,
         allocator: std.mem.Allocator,
-    ) anyerror!@typeInfo(@TypeOf(gen.drafterResumeAfterForced(allocator))).error_union.payload {
-        if (self.drafter_stopped) return .stopped;
-        if (self.drafter_resumed) |closer| {
-            try gen.generated_ids.append(allocator, closer);
-            gen.completion_tokens += 1;
-            return .{ .resumed = closer };
+    ) !spec_kind.ResumeOutcome {
+        if (gen.drafter_on) {
+            if (self.drafter_stopped) return .stopped;
+            if (self.drafter_resumed) |closer| {
+                try gen.generated_ids.append(allocator, closer);
+                gen.completion_tokens += 1;
+                return .{ .resumed = closer };
+            }
+            return .refused;
         }
-        return .refused;
-    }
-
-    fn mtpResumeAfterForced(self: *@This(), _: *Generator, _: std.mem.Allocator) !bool {
-        return self.mtp_resumed;
+        return if (self.mtp_resumed) .{ .resumed = null } else .refused;
     }
 };
 
@@ -965,7 +965,7 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
         var fix = SinkFixture{ .allocator = testing.allocator, .max_tokens = 512, .completion_tokens = gen.completion_tokens };
         defer fix.deinit();
         var target = fix.target();
-        try testing.expectEqual(GuardOutcome.spent, try runLoopGuards(&target, &gen, false, .{}));
+        try testing.expectEqual(GuardOutcome.spent, try runLoopGuards(&target, &gen, false, .{}, .{}));
         try testing.expectEqual(rp_mod.Phase.json_body, constraint.pstate.phase);
         try testing.expect(constraint.pending_span != null);
     }

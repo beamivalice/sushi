@@ -33,6 +33,7 @@ const sampler = @import("../sampler.zig");
 const SamplingParams = sampler.SamplingParams;
 const decode_constraints = @import("../text/decode_constraints.zig");
 const mtp_plan = @import("../mtp_plan.zig");
+const spec_dispatch = @import("../arch/spec_dispatch.zig");
 const SpecDisableReason = mtp_plan.SpecDisableReason;
 const ThinkBound = decode_constraints.ThinkBound;
 const generate = @import("../generate.zig");
@@ -486,7 +487,7 @@ fn censusOf(dir: []const u8, work: *[9]u64, throwaway: bool) ![9]Asked {
             defer gen.deinit(al);
             if (opts.drafter_enabled) {
                 gen.drafter_diag = .sweep;
-                while (try gen.nextDrafterRound(al)) |r| al.free(r.tokens);
+                while (try spec_dispatch.nextDrafterRound(&gen, al)) |r| al.free(r.tokens);
             } else while (try gen.next(al)) |_| {}
         }
     };
@@ -852,7 +853,7 @@ fn thinkBoundRun(
             defer a.free(r.emitted);
             try out.tokens.appendSlice(a, r.emitted);
             if (r.stopped) break;
-            if (mode == .spark) switch (try gen.drafterResumeAfterForced(a)) {
+            if (mode == .spark) switch (try spec_dispatch.drafterResumeAfterForced(&gen, a)) {
                 .resumed => |closer| {
                     try out.tokens.append(a, closer);
                     out.resumed = true;
@@ -865,7 +866,7 @@ fn thinkBoundRun(
             continue;
         }
         if (mode != .serial and (!bound.fired or out.resumed)) {
-            const r = (try gen.nextDrafterRound(a)) orelse break;
+            const r = (try spec_dispatch.nextDrafterRound(&gen, a)) orelse break;
             defer a.free(r.tokens);
             try out.tokens.appendSlice(a, r.tokens);
         } else {
@@ -1019,7 +1020,7 @@ fn grammarRun(
         .spark => |diag| {
             try testing.expect(gen.drafter_on);
             if (diag) |d| gen.drafter_diag = d;
-            blocks: while (try gen.nextDrafterRound(a)) |r| {
+            blocks: while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
                 defer a.free(r.tokens);
                 for (r.tokens) |t| {
                     if (t == eos) break :blocks;
@@ -1288,7 +1289,7 @@ fn engineIds(fx: *EngineFixture, tok: *Tokenizer, prompt: []const u32, want: u32
                 .sweep => .sweep,
                 else => .off,
             };
-            while (try gen.nextDrafterRound(a)) |r| {
+            while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
                 defer a.free(r.tokens);
                 try out.appendSlice(a, r.tokens);
             }
@@ -1335,7 +1336,7 @@ fn runRequest(f: *EngineFixture, t: *Tokenizer, ids: []const u32, sampling: Samp
     var done: usize = 0;
     if (opts.drafter_enabled) {
         gen.drafter_diag = .sweep;
-        while (try gen.nextDrafterRound(al)) |r| {
+        while (try spec_dispatch.nextDrafterRound(&gen, al)) |r| {
             defer al.free(r.tokens);
             if (out) |o| try o.appendSlice(al, r.tokens);
             done += 1;
@@ -1561,7 +1562,7 @@ fn roundIds(fx: *EngineFixture, tok: *Tokenizer, prompt: []const u32, want: u32,
     var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, tok, prompt, want, sampling, &.{}, .{ .drafter_enabled = true });
     defer gen.deinit(a);
     gen.drafter_diag = diag;
-    while (try gen.nextDrafterRound(a)) |r| {
+    while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
         defer a.free(r.tokens);
         try out.appendSlice(a, r.tokens);
     }
@@ -1589,7 +1590,7 @@ fn dsparkTokens(a: std.mem.Allocator, fx: *EngineFixture, prompt: []const u32, w
     if (mode) |d| gen.drafter_diag = d;
     var got: std.ArrayList(u32) = .empty;
     errdefer got.deinit(a);
-    while (try gen.nextDrafterRound(a)) |r| {
+    while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
         defer a.free(r.tokens);
         try got.appendSlice(a, r.tokens);
     }
@@ -1615,7 +1616,7 @@ fn expectOneTextAtEveryCost(fx: *EngineFixture, sampling: SamplingParams) !void 
             defer gen.deinit(a);
             gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3 } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40 };
             gen.drafter_timing = gen.drafter_policy.cost;
-            while (try gen.nextDrafterRound(a)) |r| {
+            while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
                 defer a.free(r.tokens);
                 try got.appendSlice(a, r.tokens);
             }
@@ -1693,7 +1694,7 @@ test "dsv41 generator: on MLX's route a seeded sampled request verifies at one w
         }
         var got: std.ArrayList(u32) = .empty;
         defer got.deinit(a);
-        while (try gen.nextDrafterRound(a)) |r| {
+        while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
             defer a.free(r.tokens);
             try got.appendSlice(a, r.tokens);
         }
@@ -1715,7 +1716,7 @@ test "dsv41 generator: on MLX's route a seeded sampled request verifies at one w
         defer gen.deinit(a);
         gen.drafter_policy.cost = if (perturb == .dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3 } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40 };
         gen.drafter_timing = gen.drafter_policy.cost;
-        while (try gen.nextDrafterRound(a)) |r| a.free(r.tokens);
+        while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| a.free(r.tokens);
         widths[i] = gen.drafter_stats.rows_hist;
     }
     try testing.expect(!std.mem.eql(u32, &widths[0], &widths[1]));
@@ -1751,7 +1752,7 @@ test "dsv41 generator: DSpark requests leave the MLX active memory flat (DSV41_T
     for (0..6) |i| {
         try xfm.resetCache();
         var gen = try prefill_job.initWithOptions(io, a, &xfm, &tok, ids[0..30], 12, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
-        while (try gen.nextDrafterRound(a)) |r| a.free(r.tokens);
+        while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| a.free(r.tokens);
         gen.deinit(a);
         if (i == 2) try mlx.check(mlx.mlx_get_active_memory(&baseline));
     }
@@ -1804,7 +1805,7 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
         var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, &prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         gen.drafter_diag = .{ .rows = 4 };
-        while (try gen.nextDrafterRound(a)) |r| {
+        while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
             defer a.free(r.tokens);
             try plain.appendSlice(a, r.tokens);
         }
@@ -1831,7 +1832,7 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
         defer gen.deinit(a);
         gen.drafter_diag = .{ .rows = 4 };
         gen.drafter_round_ends_at = end_id;
-        while (try gen.nextDrafterRound(a)) |r| {
+        while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
             defer a.free(r.tokens);
             if (r.tokens[r.tokens.len - 1] != end_id) continue;
             point = prompt.len + gen.generated_ids.items.len;
@@ -1877,7 +1878,7 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
         var written = false;
         while (true) {
             const armed = gen.drafter_round_ends_at != null;
-            const r = (try gen.nextDrafterRound(a)) orelse break;
+            const r = (try spec_dispatch.nextDrafterRound(&gen, a)) orelse break;
             defer a.free(r.tokens);
             if (!armed or r.tokens[r.tokens.len - 1] != end_id) continue;
             gen.drafter_round_ends_at = null;
@@ -3222,7 +3223,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
                 defer gen.deinit(a);
                 if (masked) gen.sampling.suppress_mask = mask;
                 gen.drafter_diag = .sweep;
-                while (try gen.nextDrafterRound(a)) |r| a.free(r.tokens);
+                while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| a.free(r.tokens);
                 try testing.expectEqual(late, mlx.engine.latePipelines());
             };
             const serial = [_]struct { sampling: SamplingParams, masked: bool = false }{
@@ -3251,7 +3252,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
                 var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, fx.ids[0..30], 30, c, &.{}, .{ .drafter_enabled = true });
                 defer gen.deinit(a);
                 gen.drafter_diag = .sweep;
-                while (try gen.nextDrafterRound(a)) |r| a.free(r.tokens);
+                while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| a.free(r.tokens);
                 try testing.expectEqual(late, mlx.engine.latePipelines());
             }
         }
@@ -4031,7 +4032,7 @@ test "dsv41 engine: consecutive low acceptance shortens the stage draft and a re
         defer plain.deinit(a);
         plain.drafter_diag = .{ .rows = 1 };
         for (&serial) |*t| {
-            const round = (try plain.nextDrafterRound(a)).?;
+            const round = (try spec_dispatch.nextDrafterRound(&plain, a)).?;
             defer a.free(round.tokens);
             t.* = round.tokens[0];
         }
@@ -4332,7 +4333,7 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
     defer gen.deinit(a);
     try testing.expect(gen.drafter_on);
     var accepted_sum: u64 = 0;
-    while (try gen.nextDrafterRound(a)) |r| {
+    while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
         defer a.free(r.tokens);
         try testing.expectEqual(@as(usize, r.accepted_tokens) + 1, r.tokens.len);
         accepted_sum += r.accepted_tokens;
@@ -4355,7 +4356,7 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
         w.drafter_diag = .{ .rows = width };
         var got: std.ArrayList(u32) = .empty;
         defer got.deinit(a);
-        while (try w.nextDrafterRound(a)) |r| {
+        while (try spec_dispatch.nextDrafterRound(&w, a)) |r| {
             defer a.free(r.tokens);
             try testing.expect(r.tokens.len <= width);
             try got.appendSlice(a, r.tokens);
@@ -4376,7 +4377,7 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
         defer pin.deinit(a);
         try testing.expectEqual(@as(u32, 3), pin.drafter_policy.range.min_rows);
         try testing.expectEqual(@as(u32, 3), pin.drafter_policy.range.max_rows);
-        while (try pin.nextDrafterRound(a)) |r| a.free(r.tokens);
+        while (try spec_dispatch.nextDrafterRound(&pin, a)) |r| a.free(r.tokens);
         try testing.expect(pin.drafter_stats.rounds > 0);
         // Only the closing round, cut to the tokens the budget still allows, may verify fewer rows.
         try testing.expect(pin.drafter_stats.plain <= 1);
@@ -4385,7 +4386,7 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
         try xfm.resetCache();
         var cap = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
         defer cap.deinit(a);
-        while (try cap.nextDrafterRound(a)) |r| a.free(r.tokens);
+        while (try spec_dispatch.nextDrafterRound(&cap, a)) |r| a.free(r.tokens);
         try testing.expect(cap.drafter_stats.drafted <= cap.drafter_stats.rounds);
     }
 
@@ -4402,7 +4403,7 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
         var d = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, penalized_params, &.{}, .{ .drafter_enabled = true });
         defer d.deinit(a);
         try testing.expect(d.drafter_on);
-        while (try d.nextDrafterRound(a)) |r| {
+        while (try spec_dispatch.nextDrafterRound(&d, a)) |r| {
             defer a.free(r.tokens);
             try distinct[1].appendSlice(a, r.tokens);
         }
@@ -4422,7 +4423,7 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
         defer one.deinit(a);
         try testing.expect(one.drafter_on);
         one.drafter_diag = .{ .rows = 1 };
-        while (try one.nextDrafterRound(a)) |r| {
+        while (try spec_dispatch.nextDrafterRound(&one, a)) |r| {
             defer a.free(r.tokens);
             try single.appendSlice(a, r.tokens);
         }
@@ -4452,7 +4453,7 @@ test "dsv41 generator: copy rounds keep greedy text the serial decode's, whole o
         var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         gen.drafter_diag = .{ .rows = 1 };
-        while (try gen.nextDrafterRound(a)) |r| {
+        while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
             defer a.free(r.tokens);
             try serial.appendSlice(a, r.tokens);
         }
@@ -4498,7 +4499,7 @@ test "dsv41 generator: copy rounds keep greedy text the serial decode's, whole o
         gen.drafter_copy_backoff.whole = case.whole;
         var got: std.ArrayList(u32) = .empty;
         defer got.deinit(a);
-        while (try gen.nextDrafterRound(a)) |r| {
+        while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
             defer a.free(r.tokens);
             if (got.items.len == 0) if (case.first_drafts) |n| {
                 try testing.expectEqual(@as(u32, @intFromBool(n > 0)), gen.drafter_stats.copy_rounds);
@@ -4550,7 +4551,7 @@ test "dsv41 engine: a seeded sampled DSpark request under a suppress mask repeat
         if (mode) |d| gen.drafter_diag = d;
         var got: std.ArrayList(u32) = .empty;
         defer got.deinit(a);
-        while (try gen.nextDrafterRound(a)) |r| {
+        while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
             defer a.free(r.tokens);
             try got.appendSlice(a, r.tokens);
         }
@@ -4580,7 +4581,7 @@ test "dsv41 generator: a DSpark round ends right behind the id it is told to, at
             var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
             defer gen.deinit(a);
             gen.drafter_diag = .{ .rows = width };
-            while (try gen.nextDrafterRound(a)) |r| {
+            while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
                 defer a.free(r.tokens);
                 try plain.appendSlice(a, r.tokens);
             }
@@ -4595,7 +4596,7 @@ test "dsv41 generator: a DSpark round ends right behind the id it is told to, at
         var ended_rounds: usize = 0;
         while (true) {
             const armed = gen.drafter_round_ends_at != null;
-            const r = (try gen.nextDrafterRound(a)) orelse break;
+            const r = (try spec_dispatch.nextDrafterRound(&gen, a)) orelse break;
             defer a.free(r.tokens);
             total += r.tokens.len;
             // No round runs past the id, and the state stands on the committed tokens, so a restore point can be taken there.
@@ -4635,7 +4636,7 @@ test "dsv41 generator: a DSpark round verifies an end-of-turn draft and nothing 
         var total: usize = 0;
         errdefer std.debug.print("[end-draft] width {d}: {d} tokens in, end id {d}\n", .{ width, total, eos[0] });
         for (0..2) |_| {
-            const r = (try gen.nextDrafterRound(a)) orelse return error.TurnEndedEarly;
+            const r = (try spec_dispatch.nextDrafterRound(&gen, a)) orelse return error.TurnEndedEarly;
             defer a.free(r.tokens);
             total += r.tokens.len;
         }
@@ -4646,7 +4647,7 @@ test "dsv41 generator: a DSpark round verifies an end-of-turn draft and nothing 
             eos[0] = block.ids[1];
         }
         const drafted = gen.drafter_stats.drafted;
-        const r = (try gen.nextDrafterRound(a)) orelse return error.TurnEndedEarly;
+        const r = (try spec_dispatch.nextDrafterRound(&gen, a)) orelse return error.TurnEndedEarly;
         defer a.free(r.tokens);
         total += r.tokens.len;
         // The round verified the end-of-turn draft and no row past it, so the state stands on what it committed.
@@ -5452,7 +5453,7 @@ test "dsv41 DSpark: --max-mtp-ctx ends drafting once the context passes it (DSV4
     while (true) {
         const ctx_before = prompt.len + g.generated_ids.items.len;
         const drafted_before = g.drafter_stats.drafted;
-        const r = (try g.nextDrafterRound(a)) orelse break;
+        const r = (try spec_dispatch.nextDrafterRound(&g, a)) orelse break;
         a.free(r.tokens);
         if (ctx_before > generate.max_mtp_ctx) drafted_past += g.drafter_stats.drafted - drafted_before;
     }
@@ -5486,7 +5487,7 @@ test "dsv41 DSpark: a drafted image-token id rides the verify chunk as a plain t
     const saved_img = dsv.cfg.image_token_id;
     defer dsv.cfg.image_token_id = saved_img;
     dsv.cfg.image_token_id = d.ids[k];
-    const r = (try g.nextDrafterRound(a)) orelse return error.NoRound;
+    const r = (try spec_dispatch.nextDrafterRound(&g, a)) orelse return error.NoRound;
     defer a.free(r.tokens);
     try testing.expectEqual(@as(u64, 3), g.drafter_stats.drafted);
     try testing.expectEqual(@as(usize, r.accepted_tokens) + 1, r.tokens.len);
@@ -5626,7 +5627,7 @@ test "dsv41 generator: a DFlash round is refused by name, not asserted (DSV41_TI
     defer tok.deinit();
     var g = try prefill_job.initWithOptions(io, a, xfm, &tok, hfx.ids[0..30], 8, .{ .temperature = 0.0 }, &.{}, .{});
     defer g.deinit(a);
-    try testing.expectError(error.DrafterUnsupported, g.nextDflash(a));
+    try testing.expectError(error.DrafterUnsupported, spec_dispatch.nextDflash(&g, a));
 }
 
 test "dsv41 engine: a request's first token and every serial step put no op on MLX, greedy, seeded, penalized or with a mask (DSV41_STQ_TINY)" {
@@ -5698,11 +5699,11 @@ test "dsv41 engine: a DSpark round with penalties puts no op on MLX (DSV41_STQ_T
         var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, prompt, 30, c, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         gen.drafter_diag = .sweep;
-        if (try gen.nextDrafterRound(a)) |r| a.free(r.tokens);
+        if (try spec_dispatch.nextDrafterRound(&gen, a)) |r| a.free(r.tokens);
         const before = mlx.engine.mlx_ops;
         var rounds: usize = 0;
         while (rounds < 5) : (rounds += 1) {
-            const r = (try gen.nextDrafterRound(a)) orelse break;
+            const r = (try spec_dispatch.nextDrafterRound(&gen, a)) orelse break;
             a.free(r.tokens);
         }
         try testing.expect(rounds > 0);
@@ -5742,7 +5743,7 @@ test "dsv41 engine: a seeded sampled request takes the adaptive widths and copy 
         gen.drafter_timing = gen.drafter_policy.cost;
         var got: std.ArrayList(u32) = .empty;
         defer got.deinit(a);
-        while (try gen.nextDrafterRound(a)) |r| {
+        while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
             defer a.free(r.tokens);
             try got.appendSlice(a, r.tokens);
         }
@@ -5770,7 +5771,7 @@ test "dsv41 engine: a seeded sampled request takes the adaptive widths and copy 
     gen.drafter_copy = true;
     var got: std.ArrayList(u32) = .empty;
     defer got.deinit(a);
-    while (try gen.nextDrafterRound(a)) |r| {
+    while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
         defer a.free(r.tokens);
         try got.appendSlice(a, r.tokens);
     }
@@ -5944,11 +5945,11 @@ test "dsv41 engine: a DSpark round refused at any of its pool buffers leaks noth
             defer gen.deinit(al);
             gen.drafter_diag = .{ .rows = q.width };
             for (0..2) |_| {
-                const r = (try gen.nextDrafterRound(al)) orelse return error.TurnEndedEarly;
+                const r = (try spec_dispatch.nextDrafterRound(&gen, al)) orelse return error.TurnEndedEarly;
                 al.free(r.tokens);
             }
             if (point) |pt| mlx.engine.fault.armAt(pt) else mlx.engine.fault.arm(0);
-            const r = gen.nextDrafterRound(al);
+            const r = spec_dispatch.nextDrafterRound(&gen, al);
             const fired = point != null and !mlx.engine.fault.armed();
             mlx.engine.fault.disarm();
             if (r) |maybe| {
@@ -6850,7 +6851,7 @@ test "dsv41 engine: a full stage block found in history verifies its continuatio
         @memcpy(lookup[block * 2 ..][0..3], &[_]u32{ 250, 249, 248 });
         probe.drafter_diag = .{ .rows = 1 };
         for (&serial) |*t| {
-            const r = (try probe.nextDrafterRound(a)).?;
+            const r = (try spec_dispatch.nextDrafterRound(&probe, a)).?;
             defer a.free(r.tokens);
             t.* = r.tokens[0];
         }
@@ -6870,14 +6871,14 @@ test "dsv41 engine: a full stage block found in history verifies its continuatio
             gen.drafter_policy.cost = .{ .plain_ms = 15, .step_ms = 3.3, .draft_ms = 2.7 };
             gen.drafter_policy.calib = .{ .hit = @splat(400), .seen = @splat(1000) };
         } else gen.drafter_policy.calib.hit = @splat(1000);
-        const result = (try gen.nextDrafterRound(a)).?;
+        const result = (try spec_dispatch.nextDrafterRound(&gen, a)).?;
         defer a.free(result.tokens);
         try testing.expectEqual(@as(u32, 0), gen.drafter_stats.copy_rounds);
         try testing.expectEqual(case.drafts, gen.drafter_stats.drafted);
         try testing.expectEqualSlices(u32, serial[0..result.tokens.len], result.tokens);
         gen.drafter_diag = .{ .rows = 1 };
         for (serial[result.tokens.len..]) |expected| {
-            const r = (try gen.nextDrafterRound(a)).?;
+            const r = (try spec_dispatch.nextDrafterRound(&gen, a)).?;
             defer a.free(r.tokens);
             try testing.expectEqual(expected, r.tokens[0]);
         }

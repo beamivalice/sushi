@@ -8,6 +8,7 @@ const contract = @import("../cooler_contract_test.zig");
 const arch_forward = @import("../arch/forward.zig");
 const hy4_contract = @import("hy4_contract.zig");
 const hy4_held = @import("hy4_held.zig");
+const spec_dispatch = @import("../arch/spec_dispatch.zig");
 const fwd = @import("hy4_forward.zig");
 
 fn bothProfiles() [2]hy4_held.Profile {
@@ -452,7 +453,7 @@ fn servedRounds(a: std.mem.Allocator, ld: *contract.Load, prompt: []const u32, n
         const hist = gen.drafter_stats.rows_hist;
         const plain = gen.drafter_stats.plain;
         const before = core.stats();
-        const r = (try gen.nextDrafterRound(a)) orelse break;
+        const r = (try spec_dispatch.nextDrafterRound(&gen, a)) orelse break;
         defer a.free(r.tokens);
         const ran = core.stats().executions - before.executions;
         try out.appendSlice(a, std.mem.sliceAsBytes(r.tokens));

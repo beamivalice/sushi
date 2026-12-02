@@ -2,10 +2,10 @@
 //! block and its trunk verifying and cutting back (`dsv41_serving`).
 const drafter_round = @import("../drafter_round.zig");
 const dsv41_config = @import("dsv41_config.zig");
+const dsv41_drafter = @import("dsv41_drafter.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
 const dsv41_state = @import("dsv41_state.zig");
-const arch_drafter_rounds = @import("../arch/drafter_rounds.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 
 const Hooks = struct {
@@ -37,7 +37,7 @@ const Hooks = struct {
 
     /// The policy's default where DeepSeek's model is not loaded.
     pub fn stageBlock(xfm: *Trunk) u32 {
-        return if (dsv41_state.modelOf(xfm)) |m| m.cfg.dspark.block else arch_drafter_rounds.default_block;
+        return dsv41_drafter.stageBlock(xfm);
     }
 
     pub fn copyArm(xfm: *Trunk) ?drafter_round.CopyArm {

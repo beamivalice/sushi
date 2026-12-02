@@ -113,7 +113,7 @@ pub fn thoughtPointWanted(slot: anytype, checkpoints_on: bool) bool {
 /// Arms the thought restore point on `gen` right behind the generated `</think>` for recurrent archs.
 pub fn armThoughtPoint(slot: anytype, gen: *Generator, checkpoints_on: bool, comptime ops: anytype) void {
     if (!thoughtPointWanted(slot, checkpoints_on)) return;
-    const grid: u32 = ops.thoughtGrid(slot, gen) orelse if (gen.mtp != null and !gen.drafter_on and slot.ssm_entries != null)
+    const grid: u32 = ops.thoughtGrid(slot, gen) orelse if (gen.specParadigm() == .autoregressive_mtp and slot.ssm_entries != null)
         1
     else
         return;
@@ -132,7 +132,7 @@ pub fn armThoughtPoint(slot: anytype, gen: *Generator, checkpoints_on: bool, com
 /// A request whose MTP head drafts for a recurrent trunk ends its reply on a restore point the next turn shares.
 pub fn armDecodeEndPoint(slot: anytype, gen: *Generator, checkpoints_on: bool) void {
     if (!checkpoints_on or slot.ssm_entries == null) return;
-    if (gen.mtp_cache == null or gen.drafter_on or gen.dflash != null) return;
+    if (gen.specParadigm() != .autoregressive_mtp or gen.mtp_cache == null) return;
     gen.end_point_armed = true;
 }
 
@@ -1000,7 +1000,7 @@ pub fn prefillChunk(sch: anytype, slot: anytype, sp: anytype, comptime ops: anyt
     armDecodeEndPoint(slot, &slot.legacy_gen.?, cp_stride > 0);
     // Stream MTP handover t1 directly without transitioning `exec_phase` while `sp` is still live.
     if (token_sink.handoverToken(
-        slot.legacy_gen.?.mtp != null,
+        slot.legacy_gen.?.specParadigm() == .autoregressive_mtp,
         slot.legacy_gen.?.completion_tokens,
         slot.legacy_gen.?.done,
         slot.legacy_gen.?.next_token_id,

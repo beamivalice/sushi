@@ -1,6 +1,7 @@
 const std = @import("std");
 const depth_bounds = @import("mtp_depth_bounds.zig");
 const generate_mod = @import("generate.zig");
+const spec_commit = @import("spec_commit.zig");
 const spec_types = @import("spec_types.zig");
 const mtp_policy = @import("mtp_policy.zig");
 const group_planner = @import("mtp_group_planner.zig");
@@ -47,8 +48,6 @@ comptime {
 }
 const verifyArgmax = spec_types.verifyArgmax;
 const verifyRows2d = spec_types.verifyRows2d;
-const tokenizer_mod = @import("text/tokenizer.zig");
-const Tokenizer = tokenizer_mod.Tokenizer;
 
 var mtp_trace_sync_env: ?bool = null;
 
@@ -115,20 +114,14 @@ fn readChainConfidence(xfm: *Trunk, draft_arrs: []const mlx.mlx_array, conf_arrs
 /// including cross-round pre-drafts, so no two keyed draws reuse a key.
 /// An argmax depth draws nothing.
 pub fn mtpSamplingDraw(self: *Generator, params: sampler.SamplingParams) sampler.SamplingParams {
-    if (sampler.isGreedyTemperature(params.temperature)) return params;
-    var draw = params;
-    draw.draw = self.sampling.draw;
-    self.sampling.draw +%= 1;
-    return draw;
+    return spec_commit.positionDraw(&self.sampling.draw, params);
 }
 
 /// The draft sampler's draw at chain depth `step`: by position (`mtp_policy.mtpDrawsAtPositions`), else the next request-local
 /// index (`mtpSamplingDraw`).
 pub fn mtpDraftDraw(self: *Generator, params: sampler.SamplingParams, step: u32) sampler.SamplingParams {
     if (!mtp_policy.mtpDrawsAtPositions(self)) return mtpSamplingDraw(self, params);
-    var at = params;
-    at.draw = self.sampling.draw +% step;
-    return at;
+    return spec_commit.positionDrawAt(self.sampling.draw, params, step);
 }
 
 /// Allocate an empty draft chain for `plan` (nothing built yet).
@@ -222,18 +215,7 @@ pub fn mtpRoundAcceptObserve(self: *Generator, lookup: bool, drafted: u32, accep
 
 /// The committed-token index, synced to `generated_ids`.
 pub fn mtpLookupIndex(self: *Generator, allocator: std.mem.Allocator) !*mtp_lookup.Index {
-    const lines = LookupLines{ .tok = self.tok };
-    if (self.mtp_lookup_idx == null) {
-        var idx = mtp_lookup.Index.init(allocator);
-        errdefer idx.deinit();
-        try idx.extend(self.prompt_ids_owned, lines);
-        self.mtp_lookup_idx = idx;
-        self.mtp_lookup_gen = 0;
-    }
-    const gen = self.generated_ids.items;
-    try self.mtp_lookup_idx.?.extend(gen[self.mtp_lookup_gen..], lines);
-    self.mtp_lookup_gen = gen.len;
-    return &self.mtp_lookup_idx.?;
+    return self.ensureLookupIndex(allocator);
 }
 
 /// A chain of the context's continuation after `t1`, or null when the gate
@@ -700,10 +682,98 @@ pub fn mtpChainBuildBatchedActive(gens: []const *Generator, chains: []MtpPreDraf
         for (gens, chains) |g, *c| try mtpChainBuild(g, c, from, to);
         return;
     }
-    var ctxs: [@import("sched_policy.zig").MAX_BATCH_GROUP]*ForwardCtx = undefined;
-    if (gens.len > ctxs.len) return error.BatchTooWide;
-    for (gens, ctxs[0..gens.len]) |g, *c| c.* = &g.ctx;
-    try gens[0].mtp.?.buildBatchedChains(gens, chains, from, to);
+    const n = gens.len;
+    if (n > 32) return error.MtpBatchTooWide;
+    const xfm = gens[0].xfm;
+    const head = gens[0].mtp.?;
+    var i: u32 = from;
+    while (i < to) : (i += 1) {
+        const use_rerank = mtpRowRerankMode(gens[0], &chains[0], i);
+        const want: mtp_mod.StepWant = if (use_rerank) .mixed else .logits;
+        var caches: [32]*const generate_mod.MtpCacheRef = undefined;
+        var rows: [32]spec_types.MtpBatchRowView = undefined;
+        for (gens, chains, 0..) |g, *c, k| {
+            caches[k] = &g.mtp_cache.?;
+            rows[k] = .{
+                .h_prev = if (c.h_chain) |h| h else g.last_hidden,
+                .prev_tok = if (i == 0) c.t1_arr else c.draft_arrs[i - 1],
+                .hist_stash = &g.mtp_hist_stash,
+            };
+        }
+        var outs: [32]mtp_mod.StepOut = @splat(.{
+            .logits = .{ .ctx = null },
+            .hidden_next = .{ .ctx = null },
+            .rerank_x = .{ .ctx = null },
+        });
+        defer for (outs[0..n]) |out| {
+            if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
+            if (out.hidden_next.ctx != null) _ = mlx.mlx_array_free(out.hidden_next);
+            if (out.rerank_x.ctx != null) _ = mlx.mlx_array_free(out.rerank_x);
+        };
+        try head.forwardBatchedStep(xfm, caches[0..n], rows[0..n], i, to, want, outs[0..n]);
+        if (use_rerank) {
+            var mixed_parts: [32]mlx.mlx_array = undefined;
+            const glue_stack = try arch_cooler.beginGlue(xfm);
+            errdefer glue_stack.abort();
+            for (outs[0..n], 0..) |o, k| mixed_parts[k] = o.rerank_x;
+            const mvec = mlx.mlx_vector_array_new_data(mixed_parts[0..n].ptr, n);
+            defer _ = mlx.mlx_vector_array_free(mvec);
+            var stacked_x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(stacked_x);
+            try mlx.check(mlx.mlx_concatenate_axis(&stacked_x, mvec, 0, xfm.s));
+            try glue_stack.keep(&stacked_x);
+            try glue_stack.end();
+            var any_sampled = false;
+            for (chains) |*c| {
+                if (c.sampled) any_sampled = true;
+            }
+            if (any_sampled) {
+                try mtpGroupSampledDrafts(gens, chains, stacked_x, i);
+            } else {
+                const ids = try head.draftSelectBatched(xfm, stacked_x, gens[0].sampling.suppress_mask);
+                defer _ = mlx.mlx_array_free(ids);
+                for (chains, 0..) |*c, k| {
+                    const k_c: c_int = @intCast(k);
+                    // The chain's deinit frees [0, n_drafted): counted before the call that can fail.
+                    c.draft_arrs[i] = mlx.mlx_array_new();
+                    c.n_drafted = i + 1;
+                    try mlx.check(mlx.mlx_slice(&c.draft_arrs[i], ids, &[_]c_int{ k_c, 0 }, 2, &[_]c_int{ k_c + 1, 1 }, 2, &[_]c_int{ 1, 1 }, 2, xfm.s));
+                }
+            }
+            for (chains, 0..) |*c, k| {
+                c.n_drafted = i + 1;
+                if (c.h_chain) |h_old| _ = mlx.mlx_array_free(h_old);
+                c.h_chain = outs[k].hidden_next;
+                outs[k].hidden_next = .{ .ctx = null };
+            }
+        } else {
+            for (gens, chains, 0..) |g, *c, k| {
+                const glue = try arch_cooler.beginGlue(xfm);
+                errdefer glue.abort();
+                const draft_sampling = mtp_policy.mtpDraftSampling(g);
+                if (c.q_probs) |slots| {
+                    const prop = try sampler.logitsStepProposal(outs[k].logits, mtpSamplingDraw(g, draft_sampling), xfm.s);
+                    slots[i] = prop.q;
+                    c.n_qp = i + 1;
+                    c.draft_arrs[i] = prop.id;
+                    try glue.keep(&slots[i]);
+                } else {
+                    c.draft_arrs[i] = try sampler.sampleTokenLazy(outs[k].logits, mtpDraftDraw(g, draft_sampling, i), xfm.s);
+                }
+                c.n_drafted = i + 1;
+                if (c.conf_arrs != null and i < c.plan.m_lo) {
+                    c.conf_arrs.?[i] = try draftConfidenceGraph(outs[k].logits, c.draft_arrs[i], xfm.s);
+                    c.n_conf = i + 1;
+                    try glue.keep(&c.conf_arrs.?[i]);
+                }
+                try glue.keep(&c.draft_arrs[i]);
+                try glue.end();
+                if (c.h_chain) |h_old| _ = mlx.mlx_array_free(h_old);
+                c.h_chain = outs[k].hidden_next;
+                outs[k].hidden_next = .{ .ctx = null };
+            }
+        }
+    }
 }
 
 pub fn mtpBatchedAcceptGraph(
@@ -1612,11 +1682,8 @@ pub fn mtpGroupSampledAccept(
 /// Phases 4–5 of a round: accept, stash the history, commit or roll back.
 /// `st.verify_len` may exceed `1 + m` when a batched group padded the row;
 /// then even a full accept takes the rollback arm (KV + SSM clamp to `1 + m`).
-pub fn mtpStopPrefix(drafts: []const u32, accepted: u32, eos: []const u32) struct { accepted: u32, stop: ?u32 } {
-    for (drafts[0..accepted], 0..) |token, i| {
-        if (isEosId(token, eos)) return .{ .accepted = @intCast(i), .stop = token };
-    }
-    return .{ .accepted = accepted, .stop = null };
+pub fn mtpStopPrefix(drafts: []const u32, accepted: u32, eos: []const u32) spec_commit.StopPrefix {
+    return spec_commit.stopPrefix(drafts, accepted, eos);
 }
 
 // Cap accepted drafts with capAcceptedForTokenBudget before committing.
@@ -2097,15 +2164,10 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
 /// Full Leviathan acceptance ratio; q clamped so a sampled draft (q > 0
 /// by construction) can never divide by an underflowed zero.
 pub fn specAcceptProb(p: f32, q_draft: f32) f32 {
-    return @min(1.0, p / @max(q_draft, 1e-12));
+    return spec_commit.acceptProb(p, q_draft);
 }
 
-pub const LookupLines = struct {
-    tok: *const Tokenizer,
-    pub fn hasNewline(self: LookupLines, id: u32) bool {
-        return self.tok.tokenHasNewline(id);
-    }
-};
+pub const LookupLines = spec_commit.LookupLines;
 
 /// What one draft step reads. Both rerank paths skip the head's own vocab
 /// projection (the token comes off the coarse readout's exactly re-scored
@@ -3000,4 +3062,17 @@ test "argmaxDraftIntoChain consumes id once and populates one-hot q_probs withou
     const q = try sampler.proposalTestRead(a, chain.q_probs.?[0], 4, cpu);
     defer a.free(q);
     try testing.expectEqualSlices(f32, &.{ 0, 0, 1, 0 }, q);
+}
+
+test "retained position: a padded row can never take the full-accept arm" {
+    // Unpadded full accept commits 1+m and keeps the trunk state the forward left.
+    try testing.expect(mtpFullAccept(2, 2, 3));
+    try testing.expectEqual(@as(u32, 3), mtpRetained(2));
+    // Same accept count, row padded to a neighbour's width: rollback arm.
+    try testing.expect(!mtpFullAccept(2, 2, 5));
+    try testing.expectEqual(@as(u32, 3), mtpRetained(2));
+    // Partial and zero accepts are rollback at any width.
+    try testing.expect(!mtpFullAccept(1, 2, 3));
+    try testing.expect(!mtpFullAccept(0, 2, 3));
+    try testing.expectEqual(@as(u32, 1), mtpRetained(0));
 }

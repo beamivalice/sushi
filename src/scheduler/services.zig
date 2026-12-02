@@ -4,8 +4,10 @@ const log = @import("../log.zig");
 const model_mod = @import("../model.zig");
 const model_registry = @import("../model_registry.zig");
 const decode_constraints = @import("../text/decode_constraints.zig");
+const generate_mod = @import("../generate.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const setting_source = @import("../setting_source.zig");
+const spec_kind = @import("../spec_kind.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const trunk = @import("../trunk.zig");
 
@@ -170,6 +172,8 @@ pub const LoopCloseBoundFn = *const fn (
 ) ?decode_constraints.ThinkBound;
 
 pub const NoteActivityFn = *const fn () void;
+pub const ResumeAfterForcedFn = *const fn (gen: *generate_mod.Generator, allocator: std.mem.Allocator) anyerror!spec_kind.ResumeOutcome;
+pub const ObservePlainTickFn = *const fn (gen: *generate_mod.Generator) void;
 
 /// Prefill admission, chunk sizing, and refusal hooks supplied to Scheduler.
 pub const AdmissionHooks = struct {
@@ -280,6 +284,29 @@ pub const ActivityHooks = struct {
     }
 };
 
+/// Cold/lifecycle speculation callbacks supplied by `Scheduler` (`arch/spec_dispatch.zig`) so
+/// `src/scheduler/` leaves stay decoupled from `mtp_round.zig`, `mtp_policy.zig`, and `arch/spec_dispatch.zig`.
+pub const SpecHooks = struct {
+    resume_after_forced: ?ResumeAfterForcedFn = null,
+    observe_plain_tick: ?ObservePlainTickFn = null,
+
+    pub fn withDefaults(self: SpecHooks, defaults: SpecHooks) SpecHooks {
+        return .{
+            .resume_after_forced = self.resume_after_forced orelse defaults.resume_after_forced,
+            .observe_plain_tick = self.observe_plain_tick orelse defaults.observe_plain_tick,
+        };
+    }
+
+    pub fn resumeAfterForced(self: SpecHooks, gen: *generate_mod.Generator, allocator: std.mem.Allocator) !spec_kind.ResumeOutcome {
+        if (self.resume_after_forced) |f| return f(gen, allocator);
+        return .refused;
+    }
+
+    pub fn observePlainTick(self: SpecHooks, gen: *generate_mod.Generator) void {
+        if (self.observe_plain_tick) |f| f(gen);
+    }
+};
+
 /// Server-side service callbacks and flags injected at Scheduler.init (isolated per-instance overrides allowed in tests).
 pub const Services = struct {
     admission: AdmissionHooks = .{},
@@ -287,6 +314,7 @@ pub const Services = struct {
     storage: StorageHooks = .{},
     thinking: ThinkingHooks = .{},
     activity: ActivityHooks = .{},
+    spec: SpecHooks = .{},
     shutdown_flag: ?*const std.atomic.Value(bool) = null,
 
     /// Fills any null fields from `defaults` while keeping caller overrides intact.
@@ -297,6 +325,7 @@ pub const Services = struct {
             .storage = self.storage.withDefaults(defaults.storage),
             .thinking = self.thinking.withDefaults(defaults.thinking),
             .activity = self.activity.withDefaults(defaults.activity),
+            .spec = self.spec.withDefaults(defaults.spec),
             .shutdown_flag = self.shutdown_flag orelse defaults.shutdown_flag,
         };
     }

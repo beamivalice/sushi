@@ -129,7 +129,7 @@ Sushi reads the checkpoint's own names, as DeepSeek's loader does.
 | chat template, tool calls | the Zig Jinja engine; GLM's `arg_key` tool-call family | reused as is; tool calls with a parameter (the `:opensource` tag spelling) |
 | prefix cache restore point | DeepSeek's whole-state checkpoint and row segments | reused with a parameter |
 | 8-bit KV latent (default) | the attention core and the row writes | the engine's affine kv8 (group 64), as Qwen's and GLM's latent rows; rope dims BF16 ([KV width](#kv-width)) |
-| DFly2 drafter | the shared drafter rounds (`drafter_round.zig`, `drafter_rows.zig`, the drafter slot's `drafter_rounds`) | round machinery reused with a parameter (block 6, a mask token for the noise rows); the drafter's forward is new arch code |
+| DFly2 drafter | the shared drafter rounds (`drafter_round.zig`, `drafter_rows.zig`, the `spec_rounds` slot via `arch/spec_dispatch.zig`) | round machinery reused with a parameter (block 6, a mask token for the noise rows); the drafter's forward is new arch code |
 
 ## The forward, component by component
 

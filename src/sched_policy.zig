@@ -4,6 +4,7 @@
 //! only, so the host tier runs them (`server-lifecycle.md#scheduler-policy`).
 
 const std = @import("std");
+const spec_kind = @import("spec_kind.zig");
 const testing = std.testing;
 
 /// Slots one batched forward can carry; the tail decodes serial this tick.
@@ -446,21 +447,40 @@ pub fn specInitWiring(
     };
 }
 
-/// Which spec mode a decode tick drives for a slot.
+/// Authoritative decode-tick speculation paradigm. Keeps autoregressive MTP heads,
+/// parallel block drafters, and legacy 1.x DFlash2 strictly distinct.
+pub const SpecParadigm = spec_kind.SpecParadigm;
+
+/// Pure decode-tick dispatch decision. The slot flags carry the REQUEST's wish; the
+/// generator-side booleans carry what prefill actually armed. Every arm requires BOTH.
+pub fn specParadigm(
+    slot_enable_mtp: bool,
+    gen_has_mtp: bool,
+    gen_has_block_drafter: bool,
+    slot_enable_drafter: bool,
+    gen_has_dflash: bool,
+) SpecParadigm {
+    if (slot_enable_drafter and gen_has_dflash) return .legacy_dflash;
+    if (slot_enable_mtp and gen_has_block_drafter) return .parallel_block;
+    if (slot_enable_mtp and gen_has_mtp) return .autoregressive_mtp;
+    return .none;
+}
+
+/// Compatibility projection for arch schedulers outside Track F.2's edit scope;
+/// shared scheduler/outcome/tick callers use `specParadigm` (`spec_kind.SpecParadigm`).
 pub const SpecTickMode = enum { mtp, dflash, regular };
 
-/// Pure decode-tick dispatch decision. The slot flags carry the REQUEST's
-/// wish; the generator-side values carry what `Generator.initWithOptions`
-/// actually armed. Every arm must require BOTH.
 pub fn specTickMode(
     slot_enable_mtp: bool,
     gen_has_mtp: bool,
     slot_enable_drafter: bool,
     gen_has_dflash: bool,
 ) SpecTickMode {
-    if (slot_enable_drafter and gen_has_dflash) return .dflash;
-    if (slot_enable_mtp and gen_has_mtp) return .mtp;
-    return .regular;
+    return switch (specParadigm(slot_enable_mtp, gen_has_mtp, false, slot_enable_drafter, gen_has_dflash)) {
+        .autoregressive_mtp, .parallel_block => .mtp,
+        .legacy_dflash => .dflash,
+        .none => .regular,
+    };
 }
 
 pub const PREFILL_DECODE_SHARE_MAX: f32 = 0.9;
@@ -1398,6 +1418,24 @@ test "specInitWiring: a module-owned arch only gets the spec modes it can roll b
         const w = specInitWiring(true, true, true, true, false, true);
         try testing.expect(w.use_mtp and !w.use_dflash);
     }
+}
+
+test "specParadigm: separates autoregressive MTP, parallel block drafters, and legacy DFlash2" {
+    // Each paradigm requires both the slot's wish AND the generator's armed state.
+    try testing.expectEqual(SpecParadigm.autoregressive_mtp, specParadigm(true, true, false, false, false));
+    try testing.expectEqual(SpecParadigm.parallel_block, specParadigm(true, false, true, false, false));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(true, false, false, false, false));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(false, true, false, false, false));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(false, false, true, false, false));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(false, false, false, true, false));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(false, false, false, false, false));
+
+    // Legacy DFlash2 outranks MTP/block when explicitly armed; dropping enable_drafter falls back.
+    try testing.expectEqual(SpecParadigm.legacy_dflash, specParadigm(false, false, false, true, true));
+    try testing.expectEqual(SpecParadigm.legacy_dflash, specParadigm(true, true, false, true, true));
+    try testing.expectEqual(SpecParadigm.autoregressive_mtp, specParadigm(true, true, false, false, true));
+    try testing.expectEqual(SpecParadigm.parallel_block, specParadigm(true, false, true, false, true));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(false, false, false, false, true));
 }
 
 test "specTickMode: every spec arm requires the GENERATOR's armed state, not the slot flag alone" {

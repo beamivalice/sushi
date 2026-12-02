@@ -12,21 +12,18 @@ const std = @import("std");
 const drafter_rows = @import("drafter_rows.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
 const generate_mod = @import("generate.zig");
-const mtp_round = @import("mtp_round.zig");
+const spec_commit = @import("spec_commit.zig");
 const spec_types = @import("spec_types.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const mlx = @import("mlx.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
-const mtp_mod = @import("mtp.zig");
 const mtp_plan = @import("mtp_plan.zig");
-const rp_mod = @import("reasoning_protocol.zig");
 const sampler = @import("sampler.zig");
 const Trunk = @import("trunk.zig").Trunk;
 const Constraint = decode_constraints.Constraint;
 const DrafterStepResult = Generator.DrafterStepResult;
 const Generator = generate_mod.Generator;
-const isEosId = spec_types.isEosId;
 const verifyArgmax = spec_types.verifyArgmax;
 const arch_cooler = @import("arch/cooler.zig");
 const seen_penalty = @import("seen_penalty.zig");
@@ -83,9 +80,7 @@ pub fn Rounds(comptime A: type) type {
         var drafter_diag_cache: ?DrafterDiag = null;
 
         pub fn parseDrafterDiag(v: []const u8) DrafterDiag {
-            if (std.mem.eql(u8, v, "sweep")) return .sweep;
-            if (std.mem.eql(u8, v, "log")) return .log;
-            return if (std.fmt.parseInt(u8, v, 10)) |n| .{ .rows = std.math.clamp(n, 1, max_verify_rows) } else |_| .off;
+            return drafter_rows.parseDiag(v, max_verify_rows);
         }
 
         pub fn drafterDiag() DrafterDiag {
@@ -122,7 +117,7 @@ pub fn Rounds(comptime A: type) type {
             const cap = @min(drafts.len, remaining -| 1, rows -| 1);
             const block: usize = arm.block;
             if (cap <= block) return 0;
-            const idx = try mtp_round.mtpLookupIndex(self, allocator);
+            const idx = try self.ensureLookupIndex(allocator);
             const match = idx.matchBest(t1, @intCast(cap)) orelse return 0;
             const available = idx.copyAvailable(t1, match, block);
             const width_cap = if (match.suffix >= mtp_lookup.STRONG_SUFFIX) cap else @min(cap, copy_narrow);
@@ -143,7 +138,7 @@ pub fn Rounds(comptime A: type) type {
             if (suspendedNarrowCap(self.xfm)) |vmax| cap = @min(cap, vmax);
             const extra = @min(cap -| rows, rows - 1);
             if (extra == 0) return rows;
-            const idx = try mtp_round.mtpLookupIndex(self, allocator);
+            const idx = try self.ensureLookupIndex(allocator);
             const match = idx.matchTail(ids[0..rows], @intCast(extra)) orelse return rows;
             if (match.suffix < rows - 1) return rows;
             @memcpy(ids[rows..][0..match.draft.len], match.draft);
@@ -222,7 +217,7 @@ pub fn Rounds(comptime A: type) type {
             const xfm = self.xfm;
             const s = xfm.outStream();
             var timer = io_util.Stopwatch.init(self.timer.io);
-            if (!self.spec_disabled_runtime and !mtp_mod.mtpCtxWithinLimit(self.opts.max_mtp_ctx, self.mtpKvLen())) {
+            if (!self.spec_disabled_runtime and spec_commit.maxCtxExceeded(self.opts.max_mtp_ctx, self.mtpKvLen())) {
                 log.info("  drafter=off (ctx {d} > --max-mtp-ctx {d})\n", .{ self.mtpKvLen(), self.opts.max_mtp_ctx });
                 self.spec_disabled_runtime = true;
                 self.spec_disable_reason = .max_ctx;
@@ -295,7 +290,7 @@ pub fn Rounds(comptime A: type) type {
 
             const policy = &self.drafter_policy;
             // `--max-mtp-ctx` against prompt + generated, as `mtpRoundBegin` checks it; context only grows, so it is sticky.
-            if (!self.spec_disabled_runtime and !mtp_mod.mtpCtxWithinLimit(self.opts.max_mtp_ctx, self.mtpKvLen())) {
+            if (!self.spec_disabled_runtime and spec_commit.maxCtxExceeded(self.opts.max_mtp_ctx, self.mtpKvLen())) {
                 log.info("  drafter=off (ctx {d} > --max-mtp-ctx {d})\n", .{ self.mtpKvLen(), self.opts.max_mtp_ctx });
                 self.spec_disabled_runtime = true;
                 self.spec_disable_reason = .max_ctx;
@@ -512,7 +507,8 @@ pub fn Rounds(comptime A: type) type {
             return .{ .tokens = tokens, .accepted_tokens = accepted };
         }
 
-        pub const ConstrainedEntry = union(enum) { proceed, stop, served: DrafterStepResult };        pub const Pending = union(enum) { commit, stop, forced: u32 };
+        pub const ConstrainedEntry = union(enum) { proceed, stop, served: DrafterStepResult };
+        pub const Pending = Generator.DrafterPending;
 
         pub fn rowView(self: *const Generator, c: *Constraint) A.row_grammar.View {
             return .{ .grammar = c.grammar, .token_bytes = c.token_bytes, .proto = c.proto, .pstate = &c.pstate, .eos_ids = self.eos_token_ids };
@@ -566,75 +562,16 @@ pub fn Rounds(comptime A: type) type {
             self.drafter_pending = true;
         }
 
-        /// What serial decode does with the token it just sampled before committing it: an EOS stops (inside the
-        /// reasoning it forces the boundary instead), and so do three pad tokens in a row.
         pub fn drafterJudgePending(self: *Generator, allocator: std.mem.Allocator, c: *Constraint) !Pending {
-            const t = self.next_token_id;
-            const eos = isEosId(t, self.eos_token_ids);
-            const pad_run = t == 0 and self.consecutive_pad + 1 >= 3;
-            if (c.pstate.phase == .reasoning) {
-                const proto = c.proto.?;
-                const closes = eos and proto.closer_atomic != null and t == proto.closer_atomic.?;
-                if ((eos and !closes) or pad_run) {
-                    self.drafter_pending = false;
-                    switch (try self.forceConstraintTransition(allocator)) {
-                        .committed => |forced| {
-                            log.info("[grammar] reasoning boundary forced after {s}\n", .{if (eos) "premature EOS" else "terminal padding"});
-                            return .{ .forced = forced };
-                        },
-                        .activated => unreachable,
-                        .refused => {
-                            self.endTurnOn(t);
-                            return .stop;
-                        },
-                    }
-                }
-            } else if (eos or pad_run) {
-                self.drafter_pending = false;
-                self.endTurnOn(t);
-                return .stop;
-            }
-            self.consecutive_pad = if (t == 0) self.consecutive_pad + 1 else 0;
-            return .commit;
+            return self.drafterJudgePending(allocator, c);
         }
 
-        /// Commits `token`, the generated token at `index`, to the constraint as serial decode does after sampling it.
         pub fn drafterObserve(self: *Generator, c: *Constraint, index: usize, token: u32) !void {
-            const adv = try A.row_grammar.advance(rowView(self, c), token);
-            if (!adv.crossed) return;
-            const bytes = if (token < c.token_bytes.bytes.len) c.token_bytes.bytes[token] else null;
-            c.pending_span = if (bytes == null)
-                .{ .token_index = @intCast(index + 1), .byte_offset = 0 }
-            else
-                .{ .token_index = @intCast(index), .byte_offset = rp_mod.payloadByteOffset(bytes, adv.suffix) };
-            self.loop_guard_start = index;
-            log.info("[grammar] reasoning boundary reached; enforcing final-answer schema\n", .{});
+            return self.drafterObserve(c, index, token);
         }
 
-        /// Serial decode taking over from a drafter round: emit the pending token, then forward it for the next sample.
         pub fn drafterEmitPending(self: *Generator, allocator: std.mem.Allocator) !?u32 {
-            const c = self.sampling.constraint.?;
-            if (self.checkBudgetStop()) return null;
-            switch (try drafterJudgePending(self, allocator, c)) {
-                .stop => return null,
-                .forced => |t| return t,
-                .commit => {},
-            }
-            self.drafter_pending = false;
-            const token = self.next_token_id;
-            try drafterObserve(self, c, self.generated_ids.items.len, token);
-            self.advanceStep(1);
-            try self.generated_ids.append(allocator, token);
-            if (self.step >= self.max_tokens) {
-                self.done = true;
-                self.finish_reason = "length";
-                return token;
-            }
-            const tok_i32: i32 = @intCast(token);
-            const tok_input = try mlx.newData(&tok_i32, &[_]c_int{ 1, 1 }, .int32);
-            defer _ = mlx.mlx_array_free(tok_input);
-            self.pending = .{ .logits = try self.xfm.forwardWith(&self.ctx, tok_input) };
-            return token;
+            return self.drafterEmitPending(allocator);
         }
 
         pub const Verdict = struct { accepted: u32, pending: u32 };

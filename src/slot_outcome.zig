@@ -4,7 +4,7 @@ const sched_policy = @import("sched_policy.zig");
 const mlx = @import("mlx.zig");
 const generate_mod = @import("generate.zig");
 const spec_types = @import("spec_types.zig");
-const mtp_policy = @import("mtp_policy.zig");
+const spec_dispatch = @import("arch/spec_dispatch.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const metrics_mod = @import("metrics.zig");
 const request_log = @import("request_log.zig");
@@ -24,7 +24,7 @@ const Scheduler = scheduler_mod.Scheduler;
 const Slot = scheduler_mod.Slot;
 const expectOutcomes = scheduler_mod.expectOutcomes;
 const publishHotCacheResidency = scheduler_mod.publishHotCacheResidency;
-const specTickMode = sched_policy.specTickMode;
+const specParadigm = sched_policy.specParadigm;
 
 /// Phase A6: finalize a slot. Commits to hot prefix cache (if applicable)
 /// before signaling completion. The order matters: commit first while the
@@ -138,7 +138,7 @@ fn logStop(slot: *Slot, reason: []const u8) void {
     const after_text: []const u8 = if (tok != null and after != null) (tok.?.decode(fba.allocator(), &.{after.?}) catch "") else "";
     var path = slot.stopPath();
     if (path.len == 0) {
-        path = if (gen) |g| (if (specTickMode(slot.enable_mtp, g.mtp != null or g.drafter_on, slot.enable_drafter, g.dflash != null) == .regular) "serial" else "spec") else "serial";
+        path = if (gen) |g| (if (specParadigm(slot.enable_mtp, g.mtp != null, g.drafter_on, slot.enable_drafter, g.dflash != null) == .none) "serial" else "spec") else "serial";
     }
     const model_eos: ?[]const u32 = if (slot.model.config) |c| c.eosTokenSlice() else null;
     var buf: [384]u8 = undefined;
@@ -157,9 +157,10 @@ fn logStop(slot: *Slot, reason: []const u8) void {
 /// A one-word answer and a block-path handling bug look identical until the ids are named.
 fn logShortGen(slot: *Slot, reason: []const u8) void {
     const gen = if (slot.legacy_gen) |*g| g else return;
-    const mode = specTickMode(
+    const paradigm = specParadigm(
         slot.enable_mtp,
-        gen.mtp != null or gen.drafter_on,
+        gen.mtp != null,
+        gen.drafter_on,
         slot.enable_drafter,
         gen.dflash != null,
     );
@@ -176,7 +177,7 @@ fn logShortGen(slot: *Slot, reason: []const u8) void {
         slot.completion_tokens,
         ids,
         decoded orelse "",
-        if (mode == .regular) "serial" else @tagName(mode),
+        paradigm.logPath(),
     ), slot.request_id });
 }
 
@@ -343,7 +344,7 @@ pub fn finishSpec(slot: anytype, g: anytype) void {
     slot.spec_recorded = true;
     slot.spec_mode = g.specMode();
     slot.spec_totals = g.specTotals();
-    g.logSpecStats(slot.request_id);
+    if (@TypeOf(g) == *Generator) spec_dispatch.logSpecStats(g, slot.request_id) else g.logSpecStats(slot.request_id);
     spec_stats.process.record(slot.spec_mode, slot.spec_totals, g.specRows());
 }
 
@@ -374,12 +375,15 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
     // The legacy generate() path logs this itself; scheduler-driven slots
     // finalize here instead.
     if (slot.legacy_gen) |*g| {
-        finishSpec(slot, g);
-        // The arch meters ride the same seam: the SERVE path finalizes here, so
-        // wiring it only beside generate.zig's own logSpecStats() calls (the
-        // legacy/CLI path) makes it dead on every served request.
-        g.logArchMeters();
-        mtp_policy.persistRoundCost(g);
+        if (!slot.spec_recorded) {
+            slot.spec_recorded = true;
+            const summary = spec_dispatch.finishSlot(g, slot.request_id);
+            slot.spec_mode = summary.mode;
+            slot.spec_totals = summary.totals;
+            spec_stats.process.record(slot.spec_mode, slot.spec_totals, summary.rows);
+        } else {
+            spec_dispatch.finishSlotMetersOnly(g);
+        }
     }
     const latched: ?[]const u8 = mlx.peekErrorName();
     if (latched) |name| {

@@ -33,6 +33,7 @@ pub const packs = struct { // slot:packs (S2h)
 pub const flags = @import("dsv41_flags.zig"); // slot:flags (S2h)
 
 pub const drafter = @import("dsv41_drafter.zig");
+pub const spec_rounds = @import("dsv41_dspark.zig");
 
 pub const sched = @import("dsv41_sched.zig"); // slot:sched (S2b)
 

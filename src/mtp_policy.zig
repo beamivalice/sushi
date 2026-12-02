@@ -213,17 +213,7 @@ pub fn mtpRoundEndObserve(self: *Generator, m: u32, tokens: u32, two_chunk: bool
 /// sample that is not an expected drop (contended, transition) logs its
 /// numbers — a silent reject is the probe's anti-pattern.
 pub fn specObserveRound(self: *Generator, width: u32, wall_ms: f32, tokens: f32, observe: bool, shape_changed: bool) void {
-    const transition = shape_changed or
-        (if (self.spec_round_prev_width) |p| p != width else true) or
-        (if (self.spec_round_prev_width2) |p| p != width else true);
-    self.spec_round_prev_width2 = self.spec_round_prev_width;
-    self.spec_round_prev_width = width;
-    if (!observe) return;
-    const kv = self.mtpKvLen();
-    const v = self.xfm.spec.round_cost.observe(width, kv, wall_ms, tokens, self.spec_cost_solo, transition);
-    if (v == .bad_sample or v == .out_of_range) {
-        log.warn("[spec-cost] table rejected sample ({s}): width={d} kv={d} ms={d:.2} tokens={d:.1}\n", .{ @tagName(v), width, kv, wall_ms, tokens });
-    }
+    self.observeSpecRound(width, wall_ms, tokens, observe, shape_changed);
 }
 
 /// Write the model's round-cost table to disk when this request folded
@@ -550,8 +540,7 @@ pub fn regimeFold(prev: f32, sample: f32, n: u32) f32 {
 /// own stopwatch), so inter-round work is charged to the shape. An interval the scheduler's loop ran other work in
 /// (a prefill chunk) is no sample: that round times itself, and is dropped as a transition (`enterEpoch`).
 pub fn mtpRegimeWallMs(self: *Generator, round_ms: f32) f32 {
-    const ns = self.mtp_regime_clock.lap(self.timer.read(), self.work_epoch) orelse return round_ms;
-    return @as(f32, @floatFromInt(ns)) / @as(f32, std.time.ns_per_ms);
+    return self.regimeWallMs(round_ms);
 }
 
 /// Both shapes are compared at the SAME base depth: a shape observed at

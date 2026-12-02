@@ -12,6 +12,7 @@ const hy4_config = @import("hy4_config.zig");
 const hy4_model = @import("hy4_model.zig");
 const hy4_dfly = @import("hy4_dfly.zig");
 const hy4_held = @import("hy4_held.zig");
+const spec_dispatch = @import("../arch/spec_dispatch.zig");
 const Arr = mlx.mlx_array;
 
 const Fixture = struct {
@@ -199,13 +200,13 @@ test "hy4 dfly: a plain round of a DFly2 request makes no more launches, waits o
         defer gen.deinit(a);
         gen.drafter_policy.gate.mode = .plain;
         gen.drafter_policy.gate.plain_tokens = 4;
-        if (try gen.nextDrafterRound(a)) |r| a.free(r.tokens);
-        if (try gen.nextDrafterRound(a)) |r| a.free(r.tokens);
+        if (try spec_dispatch.nextDrafterRound(&gen, a)) |r| a.free(r.tokens);
+        if (try spec_dispatch.nextDrafterRound(&gen, a)) |r| a.free(r.tokens);
         const s0 = mlx.engine.stats();
         var toks: [4]u32 = undefined;
         var in_flight: usize = 0;
         for (&toks) |*t| {
-            const r = (try gen.nextDrafterRound(a)).?;
+            const r = (try spec_dispatch.nextDrafterRound(&gen, a)).?;
             t.* = r.tokens[0];
             a.free(r.tokens);
             if (gen.pending != null and gen.ctx.cache.step == p.len + gen.completion_tokens + 1) in_flight += 1;
@@ -303,7 +304,7 @@ test "hy4 dfly: a plain stretch hands over fresh hidden and picks to the retrial
     gen.drafter_policy.gate.tokens = 1;
     var got: std.ArrayList(u32) = .empty;
     defer got.deinit(a);
-    while (try gen.nextDrafterRound(a)) |r| {
+    while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
         defer a.free(r.tokens);
         try got.appendSlice(a, r.tokens);
     }

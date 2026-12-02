@@ -208,7 +208,7 @@ const Served = struct {
         defer gen.deinit(a);
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(a);
-        while (try gen.nextDrafterRound(a)) |r| {
+        while (try @import("dsv41_dspark.zig").nextDrafterRound(&gen, a)) |r| {
             defer a.free(r.tokens);
             try out.appendSlice(a, r.tokens);
         }

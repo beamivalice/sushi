@@ -177,7 +177,7 @@ fn serve(a: std.mem.Allocator, ld: *contract.Load, prompt: []const u32, sampling
     const before = core.stats().closed_asks;
     while (out.n < out.tokens.len) {
         if (opts.drafter_enabled) {
-            const r = (try gen.nextDrafterRound(a)) orelse break;
+            const r = (try hy4_drafter.nextDrafterRound(&gen, a)) orelse break;
             defer a.free(r.tokens);
             for (r.tokens) |t| if (out.n < out.tokens.len) {
                 out.tokens[out.n] = t;

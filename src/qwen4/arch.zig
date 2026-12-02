@@ -39,6 +39,9 @@ pub const streamed_mtp_head = struct {
 pub const flags = @import("qwen4_flags.zig"); // slot:flags (S2h)
 
 pub const drafter = @import("qwen4_drafter.zig");
+pub const spec_rounds = struct {
+    pub const nextDflash = @import("../dflash_round.zig").nextDflash;
+};
 
 pub const load = @import("qwen4_load.zig");
 

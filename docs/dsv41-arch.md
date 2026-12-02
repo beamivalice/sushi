@@ -851,7 +851,7 @@ accept), the serial sampler's distribution (`Generator.dsparkSampledVerdict`, MT
   boundary) first emits it (`drafterEmitPending`). `[spec-stats]` adds the host `mask_ms` per round and the serial ticks. A channel-header
   protocol or an opener choice keeps the request serial (`Constraint.rowsDraftable`).
 
-- **Verify width** (`src/drafter_rows.zig`, `Generator.nextDrafterRound`, bound by `arch/drafter_rounds.zig` to the DeepSeek drafter's `drafter_rounds`). A round verifies the first R rows of its 6-row block (t1 and R-1
+- **Verify width** (`src/drafter_rows.zig`, `spec_dispatch.nextDrafterRound`, bound by `arch/spec_dispatch.zig` to DeepSeek's `spec_rounds` in `dsv41_dspark.zig`). A round verifies the first R rows of its 6-row block (t1 and R-1
   drafts; the draft is greedy, so a shorter verify keeps exactly the tokens a longer one would have kept up to R) and R=1 is a plain
   step with no draft. R maximizes expected tokens per ms, `E[tokens(R)] = 1 + sum_i prod_{j<=i} p_j`, over the cost of the round
   (`dflash_policy.chooseRows`). `p_j` is the confidence head's logit through a sigmoid and the per-bin calibration of

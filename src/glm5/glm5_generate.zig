@@ -32,7 +32,6 @@ const ssmSnapshotBackoff = prefill_plan.ssmSnapshotBackoff;
 const sampler = @import("../sampler.zig");
 const SamplingParams = sampler.SamplingParams;
 const decode_constraints = @import("../text/decode_constraints.zig");
-const mtp_round = @import("../mtp_round.zig");
 const prefill_job = @import("../prefill_job.zig");
 const spec_types = @import("../spec_types.zig");
 const generate = @import("../generate.zig");
@@ -109,9 +108,7 @@ pub const dflashGateShouldDisable = dflash_policy.dflashGateShouldDisable;
 pub const DflashGateWindow = dflash_policy.DflashGateWindow;
 pub const dflashSerialPrice = dflash_policy.dflashSerialPrice;
 
-pub fn glmDflashEligible(sampling: sampler.SamplingParams) bool {
-    return !mtp_plan.specDecodeUnsupported(sampling) and sampling.think_bound == null;
-}
+pub const glmDflashEligible = @import("glm5_drafter.zig").glmDflashEligible;
 
 /// A verbatim-copy round: `pending` and the context's next three tokens as a chain, when the copy
 /// agrees back `mtp_lookup.STRONG_SUFFIX` tokens and the budget holds the whole chain.
@@ -134,12 +131,28 @@ pub fn glmLookupProposal(got: ?mtp_lookup.Match, pending: u32, budget: u32) ?@im
 pub const GlmSpecWindow = generate.SpecWindow;
 
 pub fn reserveGlmDflash(config: *const model_mod.ModelConfig, ctx: ForwardCtx, assistant: *const dflash_mod.DflashCtx, max_tokens: u32, s: mlx.mlx_stream) !void {
-    const request = glm5_state.requestOf(&ctx) orelse return error.GlmRequestMissing;
-    const kv = ctx.cache.config;
-    const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
-    const held = request.residentBytes() +| assistant.cache.residentBytes();
-    const budget = @import("glm5_bill.zig").dflashReserveBudget(config, request.offset, max_tokens, kv_bits, held);
-    _ = try @import("glm5_dflash_reserve.zig").reserve(request, request.offset + max_tokens + @import("glm5_bill.zig").dflash_rows_past_end, budget, s);
+    return @import("glm5_drafter.zig").reserveNative(config, ctx, &assistant.cache, max_tokens, s);
+}
+
+/// The cumulative round phases of a native GLM DFlash2 run, one `[spec-stats]` line.
+pub fn logNativeRoundStats(self: *const Generator, req: u64) void {
+    const attempts: f64 = @floatFromInt(self.dflash_attempted);
+    const r = self.native_round;
+    const plain_ticks: f64 = @floatFromInt(@max(self.dflash_plain.ticks, 1));
+    log.info("  [spec-stats] glm_round_ms draft={d:.2} verify={d:.2} replay={d:.2} commit={d:.2} lookup={d}/{d} plain={d} serial_ms={d:.2} plain_ms verify={d:.2} replay={d:.2} commit={d:.2} req={d}\n", .{
+        @as(f64, @floatFromInt(r.draft_ns)) / attempts / 1e6,
+        @as(f64, @floatFromInt(r.verify_ns)) / attempts / 1e6,
+        @as(f64, @floatFromInt(r.replay_ns)) / attempts / 1e6,
+        @as(f64, @floatFromInt(r.commit_ns)) / attempts / 1e6,
+        self.native_lookup.rounds,
+        self.native_lookup.landed,
+        self.dflash_plain.ticks,
+        self.native_gate.serial_ms orelse 0.0,
+        @as(f64, @floatFromInt(self.dflash_plain.verify_ns)) / plain_ticks / 1e6,
+        @as(f64, @floatFromInt(self.dflash_plain.replay_ns)) / plain_ticks / 1e6,
+        @as(f64, @floatFromInt(self.dflash_plain.commit_ns)) / plain_ticks / 1e6,
+        req,
+    });
 }
 
 /// GLM's chunk grid: absolute multiples of its widest prefill chunk. A narrower chunk divides
@@ -277,7 +290,7 @@ pub const glm_lookup_drafts = 3;
 /// assistant's tree.
 pub fn glmLookupChain(self: *Generator, allocator: std.mem.Allocator) !?@import("glm5_dflash.zig").Proposal {
     if (self.opts.lookup_disabled or isEosId(self.next_token_id, self.eos_token_ids)) return null;
-    const got = (try mtp_round.mtpLookupIndex(self, allocator)).match(self.next_token_id, glm_lookup_drafts);
+    const got = (try self.ensureLookupIndex(allocator)).match(self.next_token_id, glm_lookup_drafts);
     const chain = glmLookupProposal(got, self.next_token_id, self.max_tokens -| self.completion_tokens) orelse return null;
     if (self.native_lookup.rounds == 0) log.info("[glm-dflash] lookup chain engaged: {d} drafts, suffix {d}\n", .{ glm_lookup_drafts, got.?.suffix });
     return chain;
@@ -1020,4 +1033,36 @@ test "epoch-move suppression: GLM native_gate skips observePlain and observeRoun
     observeGlmGate(&g, 10.0, 1, 1, false, 0);
     try testing.expectEqual(@as(u32, 2), g.native_gate.probe_seen);
     try testing.expectEqual(@as(f64, 10.0), g.native_gate.probe_sum);
+}
+
+test "logNativeRoundStats tags the glm_round_ms line with req=N" {
+    const registry = @import("../arch/registry.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/round-stats.log", .{dir});
+    const prev_level = log.getLevel();
+    defer log.setLevel(prev_level);
+    log.setLevel(.info);
+    try log.openFile(path, 0);
+    defer log.closeFile();
+
+    var xfm: Trunk = undefined;
+    xfm.arch = registry.ofModelType("glm5_next").?;
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.dflash_attempted = 2;
+    gen.native_round = .{ .drafted = 0, .draft_ns = 2_000_000, .verify_ns = 4_000_000, .replay_ns = 1_000_000, .commit_ns = 500_000 };
+    gen.native_lookup = .{ .rounds = 2, .landed = 1 };
+    gen.dflash_plain = .{ .ticks = 1, .verify_ns = 1_000_000, .replay_ns = 0, .commit_ns = 0 };
+    gen.native_gate = .{ .serial_ms = 3.5 };
+    @import("../arch/spec_dispatch.zig").logNativeRoundStats(&gen, 42);
+    log.closeFile();
+
+    const logged = try tmp.dir.readFileAlloc(std.testing.io, "round-stats.log", std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(logged);
+    try std.testing.expect(std.mem.indexOf(u8, logged, "[spec-stats] glm_round_ms ") != null);
+    try std.testing.expect(std.mem.endsWith(u8, logged, " req=42\n"));
 }

@@ -8,19 +8,17 @@ const spec_types = @import("../spec_types.zig");
 const sampler = @import("../sampler.zig");
 const drafter_round = @import("../drafter_round.zig");
 const hy4_dfly = @import("hy4_dfly.zig");
+const hy4_drafter_head = @import("hy4_drafter_head.zig");
 const Trunk = trunk_mod.Trunk;
 const ForwardCtx = trunk_mod.ForwardCtx;
 const Generator = @import("../generate.zig").Generator;
 
-pub const kinds = [_]spec_types.Kind{.dfly2};
-pub const head_kind: spec_types.Kind = .dfly2;
+pub const kinds = hy4_drafter_head.kinds;
+pub const head_kind = hy4_drafter_head.head_kind;
 
 /// DFly2 drafts over the model's own state, so a request that drafts with it holds the model exclusively.
-pub const Head = *Trunk;
-
-pub fn headOf(xfm: *Trunk, _: bool, _: ?*anyopaque) ?Head {
-    return if (xfm.arch_state.hy4flash.model != null and xfm.arch_state.hy4flash.drafter != null) xfm else null;
-}
+pub const Head = hy4_drafter_head.Head;
+pub const headOf = hy4_drafter_head.headOf;
 
 /// The widest verify a round runs: the pending token and its drafts, and room past them.
 pub const max_rows: usize = 16;
@@ -237,7 +235,7 @@ const Hooks = struct {
     }
 
     pub fn stageBlock(xfm: *Trunk) u32 {
-        return if (xfm.arch_state.hy4flash.model) |m| m.config.dfly.draft else @import("../arch/drafter_rounds.zig").default_block;
+        return hy4_drafter_head.stageBlock(xfm);
     }
 
     pub fn copyArm(xfm: *Trunk) ?drafter_round.CopyArm {
@@ -256,6 +254,7 @@ const Hooks = struct {
 pub const rounds = drafter_round.Rounds(Hooks);
 pub const drafter_rounds = rounds;
 pub const nextDrafterRound = rounds.nextDrafterRound;
+pub const drafterResumeAfterForced = rounds.drafterResumeAfterForced;
 
 test "hy4 drafter: finish keeps r.verify intact on rollback failure so abort drops mark once and resets request" {
     const testing = @import("std").testing;

@@ -14,6 +14,7 @@ const KVCache = @import("../kv_cache.zig").KVCache;
 const test_support = @import("../test_support.zig");
 const arch_handle = @import("../arch/handle.zig");
 const arch_sched = @import("../arch/sched.zig");
+const spec_dispatch = @import("../arch/spec_dispatch.zig");
 const contract = @import("../cooler_contract_test.zig");
 const step5_config = @import("step5_config.zig");
 const step5_model = @import("step5_model.zig");
@@ -869,7 +870,7 @@ test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match se
             gen.drafter_diag = .{ .rows = 1 };
             var r1: std.ArrayList(u32) = .empty;
             defer r1.deinit(a);
-            while (try gen.nextDrafterRound(a)) |r| {
+            while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
                 defer a.free(r.tokens);
                 try r1.appendSlice(a, r.tokens);
             }
