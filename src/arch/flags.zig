@@ -228,7 +228,6 @@ fn coolerRefusal(comptime t: registry.Tag, config: *const model.ModelConfig, use
     return null;
 }
 
-
 const cooler_archs = blk: {
     var n: usize = 0;
     for (std.meta.tags(registry.Tag)) |t| {
@@ -309,6 +308,8 @@ fn settingsFitWith(config: *const model.ModelConfig, stub: bool) model_settings.
         .cooler_setting = coolerSettingName(config),
         .exclusive_decode = exclusive,
         .max_concurrent_cap = if (exclusive) 1 else @intCast(row_cap orelse sched_policy.MAX_BATCH_GROUP),
+        .supports_loop = supportsLoop(config),
+        .loop_available = config.loop.baked_available or config.loop.active,
     };
 }
 
@@ -361,6 +362,13 @@ pub fn settingsKvQuantIgnoredLine(config: *const model.ModelConfig) ?[]const u8 
     switch (tag) {
         inline else => |t| return if (comptime hasDecl(t, "settings_kv_quant_ignored")) flagsOf(t).settings_kv_quant_ignored else null,
     }
+}
+
+/// Model-settings.json loop keys on an arch that does not support looped decoding are ignored with one line, never a refusal.
+pub fn settingsLoopIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
+    if (supportsLoop(config)) return null;
+    if (config.overrides.loop == null and config.overrides.loop_depth == null and config.overrides.loop_cd_omega == null and config.overrides.loop_cd_ref == null) return null;
+    return "model-settings.json loop settings are ignored: this model does not support looped decoding";
 }
 
 /// The boot line saying the arch serves no MTP head at all; null where it may.
@@ -519,7 +527,7 @@ test "settingsFit: a latent-cache arch stores only the latent widths and serves 
     const qwen4 = model.ModelConfig{ .model_type = "qwen4_exp" };
     try testing.expect(settingsFit(&qwen4).kv_choices.len == 0 and settingsFit(&qwen4).serves_mtp);
     // A DSpark pack without STQ experts has no prefetcher, and says so at its own load.
-    var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41", .overrides = .{ .ssd_prefetch = 30 }};
+    var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41", .overrides = .{ .ssd_prefetch = 30 } };
     try testing.expect(!model_settings.applies("ssd_prefetch", settingsFit(&dsv41)));
     try testing.expect(settingsSsdPrefetchIgnoredLine(&dsv41) == null);
 }
@@ -559,7 +567,7 @@ test "a cache bias on a model whose router has no cache-favoring pick is ignored
         try testing.expectEqual(applies, expertCacheBiasIgnoredLine(&cfg) == null);
         model_settings.expert_cache_bias_flag = null;
     }
-    var bf16 = model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused, .overrides = .{ .expert_cache_bias = 0.5 }};
+    var bf16 = model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused, .overrides = .{ .expert_cache_bias = 0.5 } };
     if (built("qwen4_exp")) try testing.expect(expertCacheBiasIgnoredLine(&bf16) != null);
 }
 

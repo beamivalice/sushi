@@ -11,6 +11,7 @@ const default_port = @import("default_port.zig");
 const effort = @import("effort.zig");
 const setting_source = @import("setting_source.zig");
 const sched_policy = @import("sched_policy.zig");
+const loop_spec = @import("loop_spec.zig");
 
 const Source = setting_source.Source;
 
@@ -89,7 +90,6 @@ pub const VisionChoice = struct {
         return setting_source.sourceLabel(self.source, if (self.on) "--vision" else "--no-vision");
     }
 };
-
 
 /// Whether the arch decodes on Sushi Cooler: the launch flag that turns it off > the model's `ds41_cooler` > on.
 pub const CoolerChoice = struct {
@@ -198,6 +198,14 @@ pub const Override = struct {
     prefix_cache_disk_gb: ?u32 = null,
     /// Per-model RAM prefix-cache budget in tenths of GiB (`0` = off, null = inherit `server.prefix_cache_mem_gb` / default).
     prefix_cache_mem_tenths: ?u32 = null,
+    /// Per-model looped-decoder toggle (`true` = enable baked `<model-dir>/loop/`, `false` = force off, `null` = default off).
+    loop: ?bool = null,
+    /// Per-model recurrent pass count (`1..loop_spec.max_depth`).
+    loop_depth: ?u32 = null,
+    /// Per-model LoopCD-Hidden extrapolation weight (`0..loop_spec.max_cd_omega`, stored as f64 to avoid f32->f64 JSON drift).
+    loop_cd_omega: ?f64 = null,
+    /// Per-model LoopCD-Hidden reference pass (`prev` | `first`).
+    loop_cd_ref: ?loop_spec.CdRef = null,
 
     pub fn isEmpty(o: Override) bool {
         return o.ctx_size == null and o.kv_quant == null and o.mtp == null and
@@ -205,7 +213,8 @@ pub const Override = struct {
             o.vision == null and o.ds41_cooler == null and o.qwen_cooler == null and o.max_tokens == null and o.yarn_factor == null and o.expert_cache_bias == null and
             o.prefill_chunk_max == null and o.prefill_chunk_min == null and
             o.max_concurrent == null and o.max_kv_tokens == null and
-            o.prefix_cache_disk_gb == null and o.prefix_cache_mem_tenths == null;
+            o.prefix_cache_disk_gb == null and o.prefix_cache_mem_tenths == null and
+            o.loop == null and o.loop_depth == null and o.loop_cd_omega == null and o.loop_cd_ref == null;
     }
 };
 
@@ -312,6 +321,23 @@ fn fromValue(v: std.json.Value) Override {
             .integer => |i| @as(f64, @floatFromInt(i)),
             else => unreachable,
         });
+    };
+    if (obj.get("loop")) |l| switch (l) {
+        .bool => |b| o.loop = b,
+        else => {},
+    };
+    if (obj.get("loop_depth")) |d| if (accepts("loop_depth", d)) {
+        o.loop_depth = @intCast(d.integer);
+    };
+    if (obj.get("loop_cd_omega")) |w| if (accepts("loop_cd_omega", w)) {
+        o.loop_cd_omega = switch (w) {
+            .float => |f| f,
+            .integer => |i| @as(f64, @floatFromInt(i)),
+            else => unreachable,
+        };
+    };
+    if (obj.get("loop_cd_ref")) |r| if (accepts("loop_cd_ref", r)) {
+        o.loop_cd_ref = loop_spec.parseCdRef(r.string);
     };
     return o;
 }
@@ -435,7 +461,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         _ = warnRejected(model_path, obj, &model_keys);
         _ = warnRemoved(model_path, obj);
     }
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} yarn_factor={d} expert_cache_bias={d} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} yarn_factor={d} expert_cache_bias={d} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -456,6 +482,10 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         o.prefix_cache_disk_gb,
         if (o.prefix_cache_mem_tenths) |t| t / 10 else null,
         if (o.prefix_cache_mem_tenths) |t| t % 10 else null,
+        if (o.loop) |l| (if (l) "on" else "off") else "default",
+        o.loop_depth,
+        o.loop_cd_omega,
+        if (o.loop_cd_ref) |r| @tagName(r) else "default",
     });
     return o;
 }
@@ -580,6 +610,9 @@ fn chunkChoice(v: std.json.Value) ?[]const u8 {
     return null;
 }
 
+/// The LoopCD-Hidden reference pass choices.
+pub const loop_cd_ref_choices = [_][]const u8{ "prev", "first" };
+
 pub const model_keys = [_]KeySpec{
     .{ .name = "ctx_size", .kind = .int, .min = 1, .max = std.math.maxInt(u32) },
     .{ .name = "kv_quant", .kind = .choice, .choices = &.{ "off", "4", "6", "8" }, .normalize = kvQuantChoice },
@@ -600,6 +633,10 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "max_kv_tokens", .kind = .int, .min = 0, .max = std.math.maxInt(u32) },
     .{ .name = "prefix_cache_disk_gb", .kind = .int, .min = 0, .max = 1 << 20 },
     .{ .name = "prefix_cache_mem_gb", .kind = .number, .min = 0, .max = 512, .max_decimals = 1 },
+    .{ .name = "loop", .kind = .bool },
+    .{ .name = "loop_depth", .kind = .int, .min = 1, .max = loop_spec.max_depth },
+    .{ .name = "loop_cd_omega", .kind = .number, .min = 0, .max = loop_spec.max_cd_omega },
+    .{ .name = "loop_cd_ref", .kind = .choice, .choices = &loop_cd_ref_choices },
 };
 
 /// Server-wide keys, under the file's `"server"` object (a model's key is its absolute path, so the two never meet).
@@ -668,6 +705,10 @@ pub const Fit = struct {
     exclusive_decode: bool = false,
     /// The rows one batched tick of this model carries, its own bound or the shared batch width.
     max_concurrent_cap: u32 = sched_policy.MAX_BATCH_GROUP,
+    /// The model's architecture supports looped-decoder execution (`arch_flags.supportsLoop`).
+    supports_loop: bool = false,
+    /// The model has a baked `<model-dir>/loop/` adapter (or an active loop adapter loaded).
+    loop_available: bool = false,
 };
 
 /// The context window the model has once `yarn_factor` (null = unset) is applied; 0 = unknown.
@@ -745,6 +786,11 @@ pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
         if (!fit.cache_bias) return "This model's router cannot favour the experts already in memory.";
         if (!fit.streams_experts) return "This model does not stream its experts from SSD.";
         if (!fit.stq_experts) return "This pack has no STQ experts, so its router has no cached experts to favour.";
+    }
+    if (eql(u8, key, "loop") or eql(u8, key, "loop_depth") or eql(u8, key, "loop_cd_omega") or eql(u8, key, "loop_cd_ref")) {
+        if (!fit.supports_loop) return "This model does not support looped reasoning.";
+        if (!fit.loop_available) return "This model has no baked loop adapter (<model-dir>/loop/).";
+        return null;
     }
     return null;
 }
@@ -960,7 +1006,7 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
                 .float => |f| f,
                 else => return error.InvalidSetting,
             };
-            if (!(x >= spec.min and x <= spec.max)) return error.InvalidSetting;
+            if (!std.math.isFinite(x) or x < spec.min or x > spec.max) return error.InvalidSetting;
         },
         .choice => {
             const text: []const u8 = if (spec.normalize) |norm| (norm(v) orelse return error.InvalidSetting) else switch (v) {
@@ -2152,4 +2198,93 @@ test "model_settings: prefix_cache_disk_gb (int) and prefix_cache_mem_gb (tenths
     try validate(disk_model, .{ .integer = 100 });
     try t.expectError(error.InvalidSetting, validate(disk_model, .{ .string = "auto" }));
     try t.expectError(error.InvalidSetting, validate(disk_model, .{ .integer = -1 }));
+}
+
+test "model_settings: loop keys round-trip, validate bounds, reject invalid values, and clear cleanly" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var path_buf: [600]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/model-settings.json", .{dir});
+
+    try writeEdits(t.allocator, io, path, "/m/looped", &.{
+        .{ .key = "loop", .value = .{ .bool = true } },
+        .{ .key = "loop_depth", .value = .{ .integer = 4 } },
+        .{ .key = "loop_cd_omega", .value = .{ .float = 0.25 } },
+        .{ .key = "loop_cd_ref", .value = .{ .string = "first" } },
+    });
+    {
+        var s = load(t.allocator, io, path);
+        defer s.deinit();
+        const o = s.lookup("/m/looped");
+        try t.expect(!o.isEmpty());
+        try t.expectEqual(@as(?bool, true), o.loop);
+        try t.expectEqual(@as(?u32, 4), o.loop_depth);
+        try t.expectEqual(@as(?f64, 0.25), o.loop_cd_omega);
+        try t.expectEqual(@as(?loop_spec.CdRef, .first), o.loop_cd_ref);
+    }
+
+    // Clearing all loop keys removes the section cleanly.
+    try writeEdits(t.allocator, io, path, "/m/looped", &.{
+        .{ .key = "loop", .value = null },
+        .{ .key = "loop_depth", .value = null },
+        .{ .key = "loop_cd_omega", .value = null },
+        .{ .key = "loop_cd_ref", .value = null },
+    });
+    {
+        var s = load(t.allocator, io, path);
+        defer s.deinit();
+        try t.expect(s.lookup("/m/looped").isEmpty());
+        try t.expectEqual(@as(usize, 0), s.parsed.?.value.object.count());
+    }
+
+    // Validation bounds for loop, loop_depth (1..8), loop_cd_omega (0..4, finite), loop_cd_ref (prev|first).
+    const loop_k = findKey(&model_keys, "loop").?;
+    const depth_k = findKey(&model_keys, "loop_depth").?;
+    const omega_k = findKey(&model_keys, "loop_cd_omega").?;
+    const ref_k = findKey(&model_keys, "loop_cd_ref").?;
+
+    try validate(loop_k, .{ .bool = true });
+    try validate(loop_k, .{ .bool = false });
+    try t.expectError(error.InvalidSetting, validate(loop_k, .{ .string = "true" }));
+
+    try validate(depth_k, .{ .integer = 1 });
+    try validate(depth_k, .{ .integer = 8 });
+    try t.expectError(error.InvalidSetting, validate(depth_k, .{ .integer = 0 }));
+    try t.expectError(error.InvalidSetting, validate(depth_k, .{ .integer = 9 }));
+    try t.expectError(error.InvalidSetting, validate(depth_k, .{ .float = 2.5 }));
+
+    try validate(omega_k, .{ .integer = 0 });
+    try validate(omega_k, .{ .float = 0.0 });
+    try validate(omega_k, .{ .float = 4.0 });
+    try t.expectError(error.InvalidSetting, validate(omega_k, .{ .float = -0.1 }));
+    try t.expectError(error.InvalidSetting, validate(omega_k, .{ .float = 4.1 }));
+    try t.expectError(error.InvalidSetting, validate(omega_k, .{ .float = std.math.nan(f64) }));
+    try t.expectError(error.InvalidSetting, validate(omega_k, .{ .float = std.math.inf(f64) }));
+    try t.expectError(error.InvalidSetting, validate(omega_k, .{ .string = "NaN" }));
+
+    try validate(ref_k, .{ .string = "prev" });
+    try validate(ref_k, .{ .string = "first" });
+    try t.expectError(error.InvalidSetting, validate(ref_k, .{ .string = "last" }));
+    try t.expectError(error.InvalidSetting, validate(ref_k, .{ .integer = 0 }));
+
+    // Invalid hand-edited values are ignored on parse without breaking other keys.
+    var bad = try parse(t.allocator,
+        \\{"/m/bad": {"loop": "yes", "loop_depth": 0, "loop_cd_omega": 4.1, "loop_cd_ref": "last"}}
+    );
+    defer bad.deinit();
+    try t.expect(bad.lookup("/m/bad").isEmpty());
+
+    // Fit gating: requires both supports_loop and loop_available.
+    const unsupported: Fit = .{ .arch = "other", .streams_experts = false, .has_vision = false };
+    const no_baked: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = false };
+    const ready: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true };
+    for ([_][]const u8{ "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" }) |k| {
+        try t.expect(!applies(k, unsupported));
+        try t.expect(!applies(k, no_baked));
+        try t.expect(applies(k, ready));
+    }
 }

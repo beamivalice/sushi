@@ -24,6 +24,7 @@ const bills_refusal = @import("../bills_refusal.zig");
 const streaming_budget_mod = @import("../streaming_budget.zig");
 const services_mod = @import("../scheduler/services.zig");
 const load_clock = @import("../load_clock.zig");
+const loop_spec = @import("../loop_spec.zig");
 const log = @import("../log.zig");
 
 const ModelConfig = model_mod.ModelConfig;
@@ -59,8 +60,13 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     config.overrides.max_kv_tokens = o.max_kv_tokens;
     config.overrides.prefix_cache_disk_gb = o.prefix_cache_disk_gb;
     config.overrides.prefix_cache_mem_tenths = o.prefix_cache_mem_tenths;
+    config.overrides.loop = o.loop;
+    config.overrides.loop_depth = o.loop_depth;
+    config.overrides.loop_cd_omega = o.loop_cd_omega;
+    config.overrides.loop_cd_ref = o.loop_cd_ref;
     settings_resolve.resolveConcurrency(config);
     settings_resolve.resolvePrefixCache(config);
+    settings_resolve.resolveLoop(config, arch_flags.supportsLoop(config));
     if (yarnFactorIgnoredLine(config, o.yarn_factor)) |line| log.warn("{s}\n", .{line});
     if (streaming_budget_mod.resolveBudget(0, 0, config.overrides.memory_budget_tenths, config.overrides.ssd_budget_gb, config.supportsExpertStreaming()).setting_ignored) {
         if (config.overrides.memory_budget_tenths > 0)
@@ -149,6 +155,7 @@ pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuan
         .drafter = settings_resolve.launch.drafter,
         .mtp_min_depth = if (depth_bounds.active.min > 1) depth_bounds.active.min else 0,
         .mtp_max_depth = depth_bounds.active.max,
+        .loop = server_state.loop_flag,
     })) |why| return .{ .err = error.LaunchFlagUnsupported, .line = why };
     switch (bills_ledger.prefillChunkBounds(buf, config)) {
         .refused => |line| return .{ .err = if (settings_resolve.chunkBounds(config).refused.fromFile()) error.PrefillChunkSettingRefused else error.LaunchFlagUnsupported, .line = line },
@@ -160,6 +167,15 @@ pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuan
     return null;
 }
 
+/// Stamps `config.loop.baked_available` by probing `<model_dir>/loop/` ONLY when `arch_flags.supportsLoop(config)` is true.
+/// Non-loop architectures never touch the filesystem.
+pub fn stampLoopAvailability(io: std.Io, config: *ModelConfig, model_dir: []const u8) void {
+    config.loop.baked_available = if (arch_flags.supportsLoop(config))
+        loop_spec.hasBakedAdapter(io, model_dir)
+    else
+        false;
+}
+
 /// The load lines for each setting and flag the model takes no effect from.
 pub fn logIgnoredSettings(config: *const ModelConfig) void {
     if (arch_flags.settingsSsdPrefetchIgnoredLine(config)) |line| log.info("{s}\n", .{line});
@@ -167,6 +183,7 @@ pub fn logIgnoredSettings(config: *const ModelConfig) void {
     if (arch_flags.settingsCoolerIgnoredLine(config)) |line| log.info("{s}\n", .{line});
     for (arch_flags.coolerOffIgnoredLines(config)) |line| if (line) |l| log.info("{s}\n", .{l});
     if (arch_flags.settingsKvQuantIgnoredLine(config)) |line| log.info("{s}\n", .{line});
+    if (arch_flags.settingsLoopIgnoredLine(config)) |line| log.info("{s}\n", .{line});
 }
 
 /// A load's MTP decision: `--mtp`/`--no-mtp` > the per-model `mtp` > on.
@@ -917,5 +934,60 @@ test "ScopedMtpOverride: restores original overrides.mtp on normal exit and on e
             try testing.expectError(error.SimulatedLoadFailure, Helper.run(&cfg, resolved, true));
             try testing.expectEqual(orig, cfg.overrides.mtp);
         }
+    }
+}
+
+test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, and stampLoopAvailability probes loop arches only" {
+    const saved = server_state.loop_flag;
+    defer server_state.loop_flag = saved;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "loop");
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = "{}" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    // Non-loop arch: never probes baked adapter, refuses `--loop` via launchRefusal, ignores model-settings loop.
+    if (@import("../arch/registry.zig").ofModelType("glm5_next") != null) {
+        var glm = ModelConfig{ .model_type = "glm5_next" };
+        stampLoopAvailability(io, &glm, root);
+        try testing.expect(!glm.loop.baked_available);
+
+        server_state.loop_flag = .{ .enabled = true, .loop_flag_given = true };
+        var buf: [384]u8 = undefined;
+        const r = launchRefusal(&buf, &glm, null, 0, false) orelse return error.TestExpectedRefusal;
+        try testing.expectEqual(error.LaunchFlagUnsupported, r.err);
+        try testing.expect(std.mem.indexOf(u8, r.line, "--loop") != null);
+
+        server_state.loop_flag = .{};
+        applyModelSettings(&glm, .{ .loop = true, .loop_depth = 3 });
+        try testing.expect(!glm.loop.spec.isRequested());
+        try testing.expect(arch_flags.settingsLoopIgnoredLine(&glm) != null);
+    }
+
+    // Loop-capable arch: probes baked adapter, stamps resolved LoopSpec from model-settings.json and launch flags.
+    if (@import("../arch/registry.zig").ofModelType("deepseek_v41") != null) {
+        var ds = ModelConfig{ .model_type = "deepseek_v41" };
+        stampLoopAvailability(io, &ds, root);
+        try testing.expect(ds.loop.baked_available);
+
+        server_state.loop_flag = .{};
+        applyModelSettings(&ds, .{ .loop = true, .loop_depth = 4, .loop_cd_omega = 0.25, .loop_cd_ref = .first });
+        try testing.expect(ds.loop.spec.isRequested());
+        try testing.expect(ds.loop.spec.dir == null);
+        try testing.expectEqual(@as(?u32, 4), ds.loop.spec.depth);
+        try testing.expectEqual(@as(f32, 0.25), ds.loop.spec.cd_omega);
+        try testing.expectEqual(loop_spec.CdRef.first, ds.loop.spec.cd_ref);
+        try testing.expectEqual(model_mod.LoopConfig.Source.model, ds.loop.source);
+        try testing.expect(arch_flags.settingsLoopIgnoredLine(&ds) == null);
+
+        // Launch `--no-loop` overrides model-settings.json `loop: true`.
+        server_state.loop_flag = .{ .no_loop = true };
+        applyModelSettings(&ds, .{ .loop = true, .loop_depth = 4 });
+        try testing.expect(!ds.loop.spec.isRequested());
+        try testing.expectEqual(model_mod.LoopConfig.Source.flag, ds.loop.source);
+        var buf: [384]u8 = undefined;
+        try testing.expect(launchRefusal(&buf, &ds, null, 0, false) == null);
     }
 }

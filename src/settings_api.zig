@@ -29,6 +29,7 @@ const effort_mod = @import("effort.zig");
 const bills_machine = @import("bills_machine.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const settings_resolve = @import("settings_resolve.zig");
+const loop_spec = @import("loop_spec.zig");
 const status_mod = @import("status.zig");
 
 const Edit = model_settings.Edit;
@@ -52,6 +53,8 @@ pub const ModelRow = struct {
     tier: ?TierView = null,
     /// The RoPE the pack's own config.json declares; `native` 0 = not read.
     rope: model_discovery.RopeFacts = .{},
+    /// Arch-neutral looped-decoder status for this model (loaded or stub).
+    loop: models_api.LoopProps = .{},
 };
 
 pub const ServerView = struct {
@@ -93,6 +96,10 @@ fn overrideValue(o: model_settings.Override, name: []const u8) ?std.json.Value {
     if (eql(u8, name, "max_kv_tokens")) return if (o.max_kv_tokens) |v| .{ .integer = @intCast(v) } else null;
     if (eql(u8, name, "prefix_cache_disk_gb")) return if (o.prefix_cache_disk_gb) |v| .{ .integer = v } else null;
     if (eql(u8, name, "prefix_cache_mem_gb")) return if (o.prefix_cache_mem_tenths) |v| model_settings.tenthsJsonValue(v) else null;
+    if (eql(u8, name, "loop")) return if (o.loop) |v| .{ .bool = v } else null;
+    if (eql(u8, name, "loop_depth")) return if (o.loop_depth) |v| .{ .integer = v } else null;
+    if (eql(u8, name, "loop_cd_omega")) return if (o.loop_cd_omega) |v| (if (@floor(v) == v and v >= 0 and v <= loop_spec.max_cd_omega) .{ .integer = @intFromFloat(v) } else .{ .float = v }) else null;
+    if (eql(u8, name, "loop_cd_ref")) return if (o.loop_cd_ref) |v| .{ .string = @tagName(v) } else null;
     return null;
 }
 
@@ -116,6 +123,10 @@ fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
         .max_kv_tokens = config.overrides.max_kv_tokens,
         .prefix_cache_disk_gb = config.prefix_cache.modelDiskGbOr(config.overrides.prefix_cache_disk_gb),
         .prefix_cache_mem_tenths = config.overrides.prefix_cache_mem_tenths,
+        .loop = config.overrides.loop,
+        .loop_depth = config.overrides.loop_depth,
+        .loop_cd_omega = config.overrides.loop_cd_omega,
+        .loop_cd_ref = config.overrides.loop_cd_ref,
     };
     arch_flags.putCoolerSetting(config, &o, config.overrides.cooler);
     return o;
@@ -136,6 +147,9 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
         .vision = model_settings.VisionChoice.resolve(null, null, model_load.visionDefaultOn(&bare, bare.expert_streaming)).on,
         .max_tokens = request_policy.filledMaxTokensWith(0, bare.defaultMaxTokens()),
         .expert_cache_bias = 0,
+        .loop = false,
+        .loop_cd_omega = 0,
+        .loop_cd_ref = .prev,
     };
     const widest = settings_resolve.defaultChunkMax(&bare);
     o.prefill_chunk_max = widest;
@@ -424,9 +438,8 @@ pub fn render(
     try w.writeAll(",\"flag\":");
     if (margin_pinned) try writeJson(w, locks.wired_margin_gib.text()) else try w.writeAll("null");
     try w.print(",\"default\":{d},\"min\":{d},\"max\":{d},\"source\":\"{s}\",\"locked\":{},\"applies\":\"{s}\"}}", .{
-        model_settings.default_wired_margin_gib, model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max,
-        if (margin_pinned) "flag" else if (srv.wired_margin_gib != null) "file" else "default",
-        margin_pinned, if (margin_pinned) wired_margin_flag_applies else wired_margin_applies,
+        model_settings.default_wired_margin_gib,                                                model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max,
+        if (margin_pinned) "flag" else if (srv.wired_margin_gib != null) "file" else "default", margin_pinned,                       if (margin_pinned) wired_margin_flag_applies else wired_margin_applies,
     });
     const concurrent_pinned = locks.max_concurrent.set;
     try w.writeAll(",\"max_concurrent\":{\"file\":");
@@ -434,7 +447,7 @@ pub fn render(
     try w.writeAll(",\"flag\":");
     if (concurrent_pinned) try writeJson(w, locks.max_concurrent.text()) else try w.writeAll("null");
     try w.print(",\"default\":{d},\"min\":1,\"max\":{d},\"source\":\"{s}\",\"locked\":{},\"applies\":\"{s}\"}}", .{
-        default_max_concurrent,                                                           sched_policy.MAX_BATCH_GROUP,
+        default_max_concurrent,                                                                   sched_policy.MAX_BATCH_GROUP,
         if (concurrent_pinned) "flag" else if (srv.max_concurrent != null) "file" else "default", concurrent_pinned,
         if (concurrent_pinned) max_concurrent_flag_applies else max_concurrent_applies,
     });
@@ -474,6 +487,8 @@ pub fn render(
         } else try w.print("{{\"method\":\"{s}\",\"factor\":{d},\"native\":{d},\"window\":{d}}}", .{
             if (row.rope.yarn) "yarn" else "native", row.rope.factor, row.rope.native, row.rope.window,
         });
+        try w.writeAll(",\"loop\":");
+        try models_api.writeLoopPropsJson(w, row.loop);
         try w.writeAll(",\"loaded_with\":");
         if (row.loaded) |o| {
             try w.writeAll("{");
@@ -568,7 +583,7 @@ fn collectEffort(arena: std.mem.Allocator, obj: std.json.ObjectMap, plan: *Plan)
     while (it.next()) |kv| {
         const f = effort_mod.Family.of(kv.key_ptr.*) orelse
             return reject(arena, 400, "unknown_setting", "\"{s}\" has no effort table", .{kv.key_ptr.*});
-        const fp = &plan.effort[@intFromEnum(f)];
+        const fp = &plan.effort[@backingInt(f)];
         fp.named = true;
         const v = kv.value_ptr.*;
         if (v == .null) {
@@ -641,8 +656,8 @@ fn effortSections(
     sections: *std.ArrayList(model_settings.SectionEdits),
 ) !?[]const u8 {
     for (effort_mod.families) |f| {
-        const p = plans[@intFromEnum(f)];
-        const n = &next[@intFromEnum(f)];
+        const p = plans[@backingInt(f)];
+        const n = &next[@backingInt(f)];
         n.* = model_settings.effortEdits(file, f, false);
         if (!p.named) continue;
         if (p.reset) n.* = .{};
@@ -660,8 +675,8 @@ fn effortSections(
         n.* = effort_mod.normalize(f, n.*);
     }
     for (effort_mod.families) |f| {
-        if (!plans[@intFromEnum(f)].named) continue;
-        const n = next[@intFromEnum(f)];
+        if (!plans[@backingInt(f)].named) continue;
+        const n = next[@backingInt(f)];
         const edits = try arena.alloc(Edit, effort_mod.table_words.len + 1);
         edits[0] = .{ .key = "default", .value = if (n.default) |d| .{ .string = @tagName(d) } else null };
         for (effort_mod.table_words, n.rows, 1..) |word, row, i| edits[i] = .{ .key = @tagName(word), .value = if (row.isEmpty()) null else try effort_mod.rowJson(arena, f, row) };
@@ -684,13 +699,14 @@ fn stateName(s: model_registry_mod.LoadState) []const u8 {
 }
 
 /// What an unloaded model's config.json says, read without the registry lock.
-fn stubFit(io: std.Io, allocator: std.mem.Allocator, row: *const ModelRow) model_settings.Fit {
-    const arch = row.fit.arch;
-    const sm = model_discovery.readStubMeta(io, allocator, row.path);
+fn stubFitFrom(row: *const ModelRow, sm: *const model_discovery.StubMeta) model_settings.Fit {
+    const arch = if (row.fit.arch.len > 0) row.fit.arch else sm.modelType();
     const geometry = sm.found and sm.hidden_size > 0 and sm.num_hidden_layers > 0 and sm.num_experts > 0 and
         sm.num_experts_per_tok > 0 and sm.moe_intermediate_size > 0;
     const probe = model_mod.ModelConfig{ .model_type = arch, .expert_layout = if (sm.quantized_experts) .exl3_k4 else .mxfp4_w123 };
     var fit = arch_flags.stubSettingsFit(&probe);
+    // `fit.arch` must outlive the stack-allocated `StubMeta`; keep the entry's own slice.
+    fit.arch = row.fit.arch;
     fit.streams_experts = geometry and expert_quant.isExpertStreamingArch(arch);
     fit.has_vision = sm.has_vision;
     fit.streaming_required = arch_config.fact(&probe, "streams_experts") or models_api.streamingRequiredMarker(arch, sm.quant_bits, sm.quantized_experts, geometry, row.index_complete);
@@ -701,15 +717,34 @@ fn stubFit(io: std.Io, allocator: std.mem.Allocator, row: *const ModelRow) model
     return fit;
 }
 
-/// The facts only the pack's files hold, read for a loaded model as for a stub: its head, and for a stub its chat template.
+fn stubFit(io: std.Io, allocator: std.mem.Allocator, row: *const ModelRow) model_settings.Fit {
+    const sm = model_discovery.readStubMeta(io, allocator, row.path);
+    return stubFitFrom(row, &sm);
+}
+
+/// The facts only the pack's files hold, read for a loaded model as for a stub: its head, baked loop adapter, and for a stub its chat template.
 fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow) void {
-    if (row.loaded == null) row.fit = stubFit(io, allocator, row);
-    row.fit.mtp_head = model_load.packShipsMtpHead(io, allocator, row.fit.arch, row.path);
+    var sm_buf: model_discovery.StubMeta = .{};
+    const arch: []const u8 = if (row.loaded == null) blk: {
+        sm_buf = model_discovery.readStubMeta(io, allocator, row.path);
+        row.fit = stubFitFrom(row, &sm_buf);
+        break :blk if (row.fit.arch.len > 0) row.fit.arch else sm_buf.modelType();
+    } else row.fit.arch;
+    row.fit.mtp_head = model_load.packShipsMtpHead(io, allocator, arch, row.path);
+    if (row.fit.supports_loop) {
+        if (row.loaded == null) {
+            const baked = loop_spec.hasBakedAdapter(io, row.path);
+            row.fit.loop_available = baked;
+            row.loop = .{ .supported = true, .baked_available = baked };
+        } else {
+            row.fit.loop_available = row.loop.baked_available or row.loop.active;
+        }
+    }
     row.rope = model_discovery.readRopeFacts(io, allocator, row.path);
     row.fit.window_native = row.rope.native;
     row.fit.window_default = row.rope.cap();
     if (row.loaded != null) return;
-    var chat_config = chat.peekChatConfig(io, allocator, row.path, if (row.fit.arch.len > 0) row.fit.arch else null) catch return;
+    var chat_config = chat.peekChatConfig(io, allocator, row.path, if (arch.len > 0) arch else null) catch return;
     defer chat_config.deinit();
     row.fit.template_preserves_thinking = chat.templateTakesPreserveThinking(&chat_config);
 }
@@ -723,6 +758,7 @@ fn heldRow(e: *model_registry_mod.LoadedModel) ModelRow {
         row.fit = arch_flags.settingsFit(c);
         row.loaded = loadedWith(c);
         row.defaults = resolvedDefaults(c);
+        row.loop = models_api.loopPropsFor(c);
         if (e.chat_config) |cc| {
             row.fit.template_preserves_thinking = chat.templateTakesPreserveThinking(cc);
         }
@@ -1037,8 +1073,8 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
         }
     }
     for (effort_mod.families) |f| {
-        if (!plan.effort[@intFromEnum(f)].named) continue;
-        effort_mod.publish(f, next[@intFromEnum(f)]);
+        if (!plan.effort[@backingInt(f)].named) continue;
+        effort_mod.publish(f, next[@backingInt(f)]);
         log.info("[effort] {s}: table saved, serving from the next request\n", .{@tagName(f)});
     }
     // Last, so a load that starts after it reads the new values, and one already running is marked to forget its failure.
@@ -1068,13 +1104,13 @@ fn savesSsdTier(plan: Plan) bool {
 
 /// Whether saving `key` changes what a load or its preflight reads, so a model that failed to load deserves another try.
 pub fn reachesLoad(key: []const u8) bool {
-    const reads = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib" };
+    const reads = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" };
     for (reads) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
-    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib" }) |key| {
+    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
     for ([_][]const u8{ "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
@@ -1094,7 +1130,7 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -2021,7 +2057,7 @@ test "settings api: a model's default max_concurrent is the value it inherits fr
     defer server_state.max_concurrent_flag = flag_was;
     defer server_state.setMaxConcurrentFile(null);
     server_state.max_concurrent_flag = null;
-    const qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp", .overrides = .{ .max_concurrent = 2 }};
+    const qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp", .overrides = .{ .max_concurrent = 2 } };
     server_state.setMaxConcurrentFile(null);
     try testing.expectEqual(@as(?u32, 1), resolvedDefaults(&qwen).max_concurrent);
     server_state.setMaxConcurrentFile(3);
@@ -2144,14 +2180,14 @@ test "settings api: an effort save names a family and its rows, and a value its 
     const ok = parseRequest(a,
         \\{"effort":{"qwen4_exp":{"default":"low","high":{"offered":true,"sends":"medium","cap":64},"max":null},"glm5_next":null}}
     ).ok;
-    const q = ok.effort[@intFromEnum(effort_mod.Family.qwen4_exp)];
+    const q = ok.effort[@backingInt(effort_mod.Family.qwen4_exp)];
     try testing.expect(q.named and !q.reset);
     try testing.expectEqual(@as(?effort_mod.Effort, .low), q.default.?);
     try testing.expectEqualDeep(effort_mod.RowEdit{ .offered = true, .sends = .{ .word = .medium }, .cap = @as(?i32, 64) }, q.rows[effort_mod.rowIndex(.high).?].?.?);
     try testing.expect(q.rows[effort_mod.rowIndex(.max).?].? == null);
     try testing.expect(q.rows[effort_mod.rowIndex(.low).?] == null);
-    try testing.expect(ok.effort[@intFromEnum(effort_mod.Family.glm5_next)].reset);
-    try testing.expect(!ok.effort[@intFromEnum(effort_mod.Family.deepseek_v41)].named);
+    try testing.expect(ok.effort[@backingInt(effort_mod.Family.glm5_next)].reset);
+    try testing.expect(!ok.effort[@backingInt(effort_mod.Family.deepseek_v41)].named);
     try expectRejected("{\"effort\":{\"mimo_v2\":{\"default\":\"on\"}}}", 400, "unknown_setting");
     try expectRejected("{\"effort\":{\"qwen4_exp\":{\"ultra\":{}}}}", 400, "invalid_setting");
     try expectRejected("{\"effort\":{\"qwen4_exp\":{\"high\":{\"sends\":\"high\"}}}}", 400, "invalid_setting");
@@ -2221,7 +2257,7 @@ test "settings api: an effort save lands on the table it names whichever familie
     for (effort_mod.families) |f| {
         const body = try std.fmt.allocPrint(a, "{{\"effort\":{{\"{s}\":{{\"high\":{{\"cap\":64}}}}}}}}", .{@tagName(f)});
         const plan = parseRequest(a, body).ok;
-        for (effort_mod.families) |g| try testing.expectEqual(g == f, plan.effort[@intFromEnum(g)].named);
+        for (effort_mod.families) |g| try testing.expectEqual(g == f, plan.effort[@backingInt(g)].named);
         try testing.expect(try applyEffort(a, io, path, plan.effort) == null);
         for (effort_mod.families) |g| {
             const cap = effort_mod.publishedEdits(g).rows[effort_mod.rowIndex(.high).?].cap;
@@ -3035,4 +3071,179 @@ test "settings api: resolvedDefaults, loadedWith, and inheritsServerDiskCap stay
     stop.store(true, .release);
     w.join();
     try testing.expectEqual(@as(u32, 0), mismatches.load(.acquire));
+}
+
+test "settings api: loop settings validate bounds, persist round-trip, expose loop metadata, and respect fit" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Out-of-range and malformed values are rejected with HTTP 400.
+    for ([_][]const u8{
+        "{\"model\":\"m\",\"set\":{\"loop\":\"yes\"}}",
+        "{\"model\":\"m\",\"set\":{\"loop_depth\":0}}",
+        "{\"model\":\"m\",\"set\":{\"loop_depth\":9}}",
+        "{\"model\":\"m\",\"set\":{\"loop_depth\":2.5}}",
+        "{\"model\":\"m\",\"set\":{\"loop_cd_omega\":-0.1}}",
+        "{\"model\":\"m\",\"set\":{\"loop_cd_omega\":4.1}}",
+        "{\"model\":\"m\",\"set\":{\"loop_cd_omega\":\"NaN\"}}",
+        "{\"model\":\"m\",\"set\":{\"loop_cd_ref\":\"last\"}}",
+    }) |bad_body| {
+        const res = parseRequest(arena, bad_body);
+        try testing.expectEqual(@as(u16, 400), res.rejected.status);
+    }
+
+    // 2. Valid loop settings parse cleanly.
+    const ok_plan = parseRequest(arena, "{\"model\":\"m\",\"set\":{\"loop\":true,\"loop_depth\":4,\"loop_cd_omega\":0.25,\"loop_cd_ref\":\"first\"}}").ok;
+    try testing.expectEqual(@as(usize, 4), ok_plan.model_edits.len);
+
+    // 3. Render exposes `models[i].loop`, `loaded_with`, `defaults`, `keys`, and launch lock state.
+    var file = try model_settings.parse(a,
+        \\{"/m/looped": {"loop": true, "loop_depth": 4, "loop_cd_omega": 0.25, "loop_cd_ref": "first"}}
+    );
+    defer file.deinit();
+    var locks: model_settings.LaunchLocks = .{};
+    locks.modelMut("loop").pin("--loop", .{});
+    const rows = [_]ModelRow{
+        .{
+            .id = "looped",
+            .path = "/m/looped",
+            .state = "ready",
+            .bytes = 10,
+            .fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true },
+            .loaded = .{ .loop = true, .loop_depth = 4, .loop_cd_omega = 0.25, .loop_cd_ref = .first },
+            .defaults = .{ .loop = false, .loop_cd_omega = 0, .loop_cd_ref = .prev },
+            .loop = .{ .supported = true, .baked_available = true, .active = true, .depth = 4, .trained_passes = 4, .cd_omega = 0.25, .cd_ref = .first, .source = .flag },
+        },
+        .{
+            .id = "plain",
+            .path = "/m/plain",
+            .state = "unloaded",
+            .bytes = 10,
+            .fit = .{ .arch = "other", .streams_experts = false, .has_vision = false, .supports_loop = false, .loop_available = false },
+            .loop = .{},
+        },
+    };
+    const body = try render(a, "/h/s.json", &file, &rows, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
+    defer a.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    const models = parsed.value.object.get("models").?.array.items;
+
+    const m0 = models[0].object;
+    const lp0 = m0.get("loop").?.object;
+    try testing.expect(lp0.get("supported").?.bool and lp0.get("baked_available").?.bool and lp0.get("active").?.bool);
+    try testing.expectEqual(@as(i64, 4), lp0.get("depth").?.integer);
+    try testing.expectEqual(@as(i64, 4), lp0.get("trained_passes").?.integer);
+    try testing.expectEqualStrings("first", lp0.get("cd_ref").?.string);
+    try testing.expectEqualStrings("flag", lp0.get("source").?.string);
+    const s0 = m0.get("settings").?.object;
+    try testing.expect(s0.get("loop").?.object.get("locked").?.bool);
+    try testing.expectEqualStrings("--loop", s0.get("loop").?.object.get("flag").?.string);
+    try testing.expectEqual(@as(i64, 4), s0.get("loop_depth").?.object.get("file").?.integer);
+    try testing.expectEqualStrings("first", s0.get("loop_cd_ref").?.object.get("file").?.string);
+    try testing.expectEqual(@as(i64, 4), m0.get("loaded_with").?.object.get("loop_depth").?.integer);
+    try testing.expectEqual(false, m0.get("defaults").?.object.get("loop").?.bool);
+
+    const m1 = models[1].object;
+    try testing.expect(!m1.get("loop").?.object.get("supported").?.bool);
+    try testing.expect(m1.get("limits").?.object.get("loop").?.object.get("disabled").?.bool);
+
+    // 4. Save persists and clears loop settings on a supported+baked model, and refuses on unsupported models.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var path_buf: [600]u8 = undefined;
+    const spath = try std.fmt.bufPrint(&path_buf, "{s}/model-settings.json", .{dir});
+
+    const FakeHost = struct {
+        io: std.Io,
+        path: []const u8,
+        forgot: usize = 0,
+        fn write(self: *@This(), al: std.mem.Allocator, sections: []const model_settings.SectionEdits) !void {
+            return model_settings.writeSectionsLocked(al, self.io, self.path, sections);
+        }
+        fn forgetAll(_: *@This()) void {}
+        fn forgetModel(self: *@This()) void {
+            self.forgot += 1;
+        }
+        fn cacheBudget(_: *@This(), _: ?std.json.Value) []const u8 {
+            return "";
+        }
+        fn modelCacheBudget(_: *@This(), _: ?std.json.Value) void {}
+        fn modelsDir(_: *@This(), _: std.mem.Allocator) []const u8 {
+            return "";
+        }
+        fn hfCache(_: *@This(), _: std.mem.Allocator) []const u8 {
+            return "";
+        }
+        fn rearmDisk(_: *@This()) void {}
+    };
+    const saved_locks = model_settings.launch_locks;
+    defer model_settings.launch_locks = saved_locks;
+    model_settings.launch_locks = .{};
+
+    var host: FakeHost = .{ .io = io, .path = spath };
+    const unsup_fit: model_settings.Fit = .{ .arch = "other", .streams_experts = false, .has_vision = false };
+    const refused = try save(&host, arena, io, spath, ok_plan, "/m/other", unsup_fit);
+    try testing.expect(refused == .refused);
+
+    const ok_fit: model_settings.Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true };
+    const wrote = try save(&host, arena, io, spath, ok_plan, "/m/looped", ok_fit);
+    try testing.expect(wrote == .saved);
+    try testing.expectEqual(@as(usize, 1), host.forgot);
+    {
+        var check = model_settings.load(a, io, spath);
+        defer check.deinit();
+        const o = check.lookup("/m/looped");
+        try testing.expectEqual(@as(?bool, true), o.loop);
+        try testing.expectEqual(@as(?u32, 4), o.loop_depth);
+        try testing.expectEqual(@as(?f64, 0.25), o.loop_cd_omega);
+        try testing.expectEqual(@as(?loop_spec.CdRef, .first), o.loop_cd_ref);
+    }
+
+    const clear_plan = parseRequest(arena, "{\"model\":\"m\",\"set\":{\"loop\":null,\"loop_depth\":null,\"loop_cd_omega\":null,\"loop_cd_ref\":null}}").ok;
+    const cleared = try save(&host, arena, io, spath, clear_plan, "/m/looped", ok_fit);
+    try testing.expect(cleared == .saved);
+    {
+        var check = model_settings.load(a, io, spath);
+        defer check.deinit();
+        try testing.expect(check.lookup("/m/looped").isEmpty());
+    }
+
+    // 5. Non-dyadic step="0.05" values (0.05, 0.15) round-trip identically between `loaded_with.loop_cd_omega` and `settings.loop_cd_omega.file` without f32->f64 drift.
+    for ([_][]const u8{ "0.05", "0.15" }) |omega_text| {
+        const json_doc = try std.fmt.allocPrint(a, "{{\"/m/step\":{{\"loop\":true,\"loop_cd_omega\":{s}}}}}", .{omega_text});
+        defer a.free(json_doc);
+        var step_file = try model_settings.parse(a, json_doc);
+        defer step_file.deinit();
+        const ov = step_file.lookup("/m/step");
+        var cfg = model_mod.ModelConfig{};
+        model_load.applyModelSettings(&cfg, ov);
+        const step_rows = [_]ModelRow{.{
+            .id = "step",
+            .path = "/m/step",
+            .state = "ready",
+            .bytes = 10,
+            .fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true },
+            .loaded = loadedWith(&cfg),
+            .loop = .{ .supported = true, .baked_available = true },
+        }};
+        const step_body = try render(a, "/h/s.json", &step_file, &step_rows, &model_settings.launch_locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
+        defer a.free(step_body);
+        var step_parsed = try std.json.parseFromSlice(std.json.Value, a, step_body, .{});
+        defer step_parsed.deinit();
+        const sm = step_parsed.value.object.get("models").?.array.items[0].object;
+        const loaded_w = sm.get("loaded_with").?.object.get("loop_cd_omega").?.float;
+        const file_w = sm.get("settings").?.object.get("loop_cd_omega").?.object.get("file").?.float;
+        try testing.expectEqual(file_w, loaded_w);
+        const loaded_str = try std.json.Stringify.valueAlloc(a, std.json.Value{ .float = loaded_w }, .{});
+        defer a.free(loaded_str);
+        const file_str = try std.json.Stringify.valueAlloc(a, std.json.Value{ .float = file_w }, .{});
+        defer a.free(file_str);
+        try testing.expectEqualStrings(file_str, loaded_str);
+    }
 }

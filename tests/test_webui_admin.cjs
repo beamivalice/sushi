@@ -68,6 +68,17 @@ assert.equal(value(memBudget, '512.1').ok, false);
 assert.match(page.adminProblem(memBudget, '45.25'), /1 decimal digit/);
 assert.deepEqual(value(choice, '8'), { ok: true, value: '8' });
 assert.equal(value(choice, '5').ok, false);
+const loopDepth = { name: 'loop_depth', type: 'int', min: 1, max: 8 };
+const loopOmega = { name: 'loop_cd_omega', type: 'number', min: 0, max: 4 };
+const loopRef = { name: 'loop_cd_ref', type: 'choice', choices: ['prev', 'first'] };
+assert.deepEqual(value(loopDepth, '4'), { ok: true, value: 4 });
+assert.equal(value(loopDepth, '0').ok, false);
+assert.equal(value(loopDepth, '9').ok, false);
+assert.deepEqual(value(loopOmega, '0.25'), { ok: true, value: 0.25 });
+assert.equal(value(loopOmega, '-0.1').ok, false);
+assert.equal(value(loopOmega, '4.1').ok, false);
+assert.deepEqual(value(loopRef, 'first'), { ok: true, value: 'first' });
+assert.equal(value(loopRef, 'last').ok, false);
 assert.equal(value(path, '/models').ok, true);
 
 // A Save sends only the keys whose control differs from the file, skips a flag-locked key, and removes a cleared one.

@@ -28,6 +28,7 @@ const bills_policy = @import("bills_policy.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const streaming_budget = @import("streaming_budget.zig");
 const model_settings = @import("model_settings.zig");
+const loop_spec = @import("loop_spec.zig");
 const metrics = @import("status.zig");
 const arch_chat = @import("arch/chat.zig");
 const arch_config = @import("arch/config.zig");
@@ -121,7 +122,6 @@ fn computeMaxSafeContext(config: *const model_mod.ModelConfig) u32 {
 }
 
 test "bf16 streaming marker is a property of the checkpoint, not of the launch flags" {
-
     try test_note.needArchs(&.{"qwen4"});
     try std.testing.expect(streamingStubMarker("qwen4_exp", true, true));
     try std.testing.expect(streamingStubMarker("qwen4_exp", true, true));
@@ -131,7 +131,6 @@ test "bf16 streaming marker is a property of the checkpoint, not of the launch f
 }
 
 test "a quantized pack is streaming capable and only the dense one is streaming required" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2" });
     try std.testing.expect(streamingStubMarker("qwen4_exp", true, true));
     try std.testing.expect(streamingRequiredMarker("qwen4_exp", 0, false, true, true));
@@ -145,7 +144,6 @@ test "a quantized pack is streaming capable and only the dense one is streaming 
 }
 
 test "the streaming markers read the ONE arch gate: no other arch carries them" {
-
     try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     var buf: [96]u8 = undefined;
@@ -159,7 +157,6 @@ test "the streaming markers read the ONE arch gate: no other arch carries them" 
 }
 
 test "an unloaded qwen4 stub is text-only only when the checkpoint must stream" {
-
     try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     const io = t.io;
@@ -413,6 +410,7 @@ const ModelRowSnapshot = union(enum) {
         gen_top_k_str: []const u8,
         defaults_str: []const u8,
         pack_revision_str: []const u8,
+        loop_props: LoopProps = .{},
     };
 
     const Stub = struct {
@@ -520,6 +518,7 @@ const ModelRowSnapshot = union(enum) {
                 .gen_top_k_str = gen_top_k_str,
                 .defaults_str = defaults_str,
                 .pack_revision_str = pack_revision_str,
+                .loop_props = loopPropsFor(config),
             } };
         }
         return .{ .stub = .{
@@ -548,7 +547,9 @@ fn renderModelSnapshot(
         .ready => |s| {
             const pack_update_part = try pack_update.rowFragment(io, allocator, s.path);
             defer allocator.free(pack_update_part);
-            const pack_tail = try std.fmt.allocPrint(allocator, "{s},{s}{s}", .{ s.pack_revision_str, s.defaults_str, pack_update_part });
+            const loop_json = try loopPropsJson(allocator, s.loop_props);
+            defer allocator.free(loop_json);
+            const pack_tail = try std.fmt.allocPrint(allocator, "{s},{s}{s},\"loop\":{s}", .{ s.pack_revision_str, s.defaults_str, pack_update_part, loop_json });
             defer allocator.free(pack_tail);
             return std.fmt.allocPrint(allocator,
                 \\{{"id":{f},"object":"model","created":{d},"owned_by":"sushi","loaded":true,"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"bytes_linked":{s},"context_length":{s},"max_model_len":{s}{s},"batched_decode":{s},"capabilities":{s}{s},"input_modalities":{s},"meta":{{"architecture":{f},"engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{f},"context_length":{s},"model_max_tokens":{d},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"kv_quant":"{s}","kv_cache":{{"scheme":"{s}","source":"{s}"}},"gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s},"pack_revision":{s}}}}}
@@ -715,9 +716,12 @@ fn renderModelSnapshot(
             } else &[_]u8{};
             defer if (dims_part.len > 0) allocator.free(dims_part);
 
+            const stub_loop_json = try loopPropsJson(allocator, stubLoopProps(io, if (s.arch_hint.len > 0) s.arch_hint else sm.modelType(), s.path));
+            defer allocator.free(stub_loop_json);
+
             return std.fmt.allocPrint(allocator,
-                \\{{"id":{f},"object":"model","created":0,"owned_by":"sushi","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s},"bytes_linked":{d}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s}}}}}
-            , .{ json_text.Str{ .s = s.id }, state_str, bytes_on_disk_str, s.bytes_linked, bytes_total_part, streaming_part, err_part, top_ctx_part, caps_part, efforts_part, mods_part, arch_part, engine_part, dims_part, bytes_on_disk_str });
+                \\{{"id":{f},"object":"model","created":0,"owned_by":"sushi","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s},"bytes_linked":{d}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s},"loop":{s}}}}}
+            , .{ json_text.Str{ .s = s.id }, state_str, bytes_on_disk_str, s.bytes_linked, bytes_total_part, streaming_part, err_part, top_ctx_part, caps_part, efforts_part, mods_part, arch_part, engine_part, dims_part, bytes_on_disk_str, stub_loop_json });
         },
     }
 }
@@ -1233,13 +1237,12 @@ fn renderPropsBody(
         \\{{"default_generation_settings":{{"model":{f},"n_ctx":{s}}},"total_slots":{d},"model_info":{{"vocab_size":{d},"hidden_size":{d},"num_hidden_layers":{d},"num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":{d},"quantization_bits":{d},"quantization_group_size":{d},"max_position_embeddings":{d}}},"memory":{s}{s}}}
     , .{
         json_text.Str{ .s = config.model_type }, ctx_str,
-        resolvedTotalSlots(config),
-        config.vocab_size,              config.hidden_size,
-        config.num_hidden_layers,       config.num_attention_heads,
-        config.num_key_value_heads,     config.head_dim,
-        config.quant_bits,              config.quant_group_size,
-        config.max_position_embeddings, memory,
-        extra_json,
+        resolvedTotalSlots(config),              config.vocab_size,
+        config.hidden_size,                      config.num_hidden_layers,
+        config.num_attention_heads,              config.num_key_value_heads,
+        config.head_dim,                         config.quant_bits,
+        config.quant_group_size,                 config.max_position_embeddings,
+        memory,                                  extra_json,
     });
 }
 
@@ -1296,6 +1299,53 @@ fn ngramWarmPropsJson(allocator: std.mem.Allocator, bytes: u64, total: u64) ![]u
     return std.fmt.allocPrint(allocator, ",\"ngram_warm\":{{\"bytes\":{d},\"total\":{d}}}", .{ bytes, total });
 }
 
+/// Arch-neutral looped-decoder metadata exposed in `/props` `settings.loop`, `/v1/models` `meta.loop`, and `/v1/settings`.
+pub const LoopProps = struct {
+    supported: bool = false,
+    baked_available: bool = false,
+    active: bool = false,
+    depth: u32 = 1,
+    trained_passes: u32 = 1,
+    cd_omega: f32 = 0,
+    cd_ref: loop_spec.CdRef = .prev,
+    source: model_mod.LoopConfig.Source = .default,
+};
+
+pub fn loopPropsFor(config: *const model_mod.ModelConfig) LoopProps {
+    return .{
+        .supported = arch_flags.supportsLoop(config),
+        .baked_available = config.loop.baked_available,
+        .active = config.loop.active,
+        .depth = config.loop.depth,
+        .trained_passes = config.loop.trained_passes,
+        .cd_omega = config.loop.cd_omega,
+        .cd_ref = config.loop.cd_ref,
+        .source = config.loop.source,
+    };
+}
+
+pub fn stubLoopProps(io: std.Io, arch: []const u8, model_dir: []const u8) LoopProps {
+    const supported = arch_flags.supportsLoop(&.{ .model_type = arch });
+    return .{
+        .supported = supported,
+        .baked_available = if (supported) loop_spec.hasBakedAdapter(io, model_dir) else false,
+    };
+}
+
+pub fn writeLoopPropsJson(w: *std.Io.Writer, lp: LoopProps) !void {
+    try w.print(
+        "{{\"supported\":{},\"baked_available\":{},\"active\":{},\"depth\":{d},\"trained_passes\":{d},\"cd_omega\":{d},\"cd_ref\":\"{s}\",\"source\":\"{s}\"}}",
+        .{ lp.supported, lp.baked_available, lp.active, lp.depth, lp.trained_passes, lp.cd_omega, @tagName(lp.cd_ref), @tagName(lp.source) },
+    );
+}
+
+pub fn loopPropsJson(allocator: std.mem.Allocator, lp: LoopProps) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try writeLoopPropsJson(&out.writer, lp);
+    return out.toOwnedSlice();
+}
+
 /// Effective per-model serving settings, resolved the way a request that sends no overrides sees them.
 const PropsSettings = struct {
     engine: []const u8,
@@ -1331,6 +1381,7 @@ const PropsSettings = struct {
     prefix_cache_ram_enabled: bool = true,
     /// The byte figures are a streamed load's (0 resident or off).
     vision: struct { loaded: bool = false, source: []const u8 = "default", tower_bytes: u64 = 0, encode_bytes: u64 = 0 } = .{},
+    loop: LoopProps = .{},
 };
 
 pub fn propsSettingsFor(lm: *LoadedModel) PropsSettings {
@@ -1373,6 +1424,7 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
             .tower_bytes = config.expert_vision_tower_bytes,
             .encode_bytes = config.expert_vision_encode_bytes,
         },
+        .loop = loopPropsFor(config),
     };
 }
 
@@ -1399,23 +1451,23 @@ fn js(s: []const u8) json_text.Str {
 pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 {
     const vision = try std.fmt.allocPrint(allocator, "{{\"loaded\":{},\"source\":{f},\"streamed_tower_bytes\":{d},\"streamed_encode_bytes\":{d}}}", .{ st.vision.loaded, json_text.Str{ .s = st.vision.source }, st.vision.tower_bytes, st.vision.encode_bytes });
     defer allocator.free(vision);
-    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":{f},\"engine\":{f},\"kv_quant\":{f},\"kv_cache\":{{\"scheme\":{f},\"source\":{f}}},\"prefill_chunk\":{d},\"mtp\":{{\"loaded\":{},\"default_on\":{},\"source\":{f},\"depth\":{d},\"depth_source\":{f},\"adaptive\":{},\"max_ctx\":{d}}},\"drafter\":{f},\"max_concurrent\":{d},\"max_kv_tokens\":{d},\"reserved_tokens\":{d},\"prefill_decode_share\":{d},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d},\"disk_used_bytes\":{d},\"disk_written_bytes\":{d},\"disk_entries\":{d}{s}}},\"vision\":{s}}}", .{
-        js(version_mod.current),                            js(st.engine),
-        js(st.kv_quant),                                    js(st.kv_cache.label()),
-        js(st.kv_cache.sourceName()),
-        st.prefill_chunk,
-        st.mtp_loaded,                                      st.mtp_default_on,
-        js(st.mtp_choice.sourceName()),
-        st.mtp_depth,                                       js(st.mtp_depth_source),
-        st.mtp_adaptive,
-        st.max_mtp_ctx,                                     js(st.drafter),
-        st.max_concurrent,                                  st.max_kv_tokens,
-        st.reserved_tokens,                                 st.prefill_decode_share,
-        st.prefix_cache_ram_enabled,                        st.prefix_cache_mem_bytes,
-        st.prefix_cache_disk_bytes,                         st.prefix_cache_disk_used_bytes,
-        st.prefix_cache_disk_written_bytes,                 st.prefix_cache_disk_entries,
-        st.prefix_cache_volume_json,
-        vision,
+    const loop_json = try loopPropsJson(allocator, st.loop);
+    defer allocator.free(loop_json);
+    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":{f},\"engine\":{f},\"kv_quant\":{f},\"kv_cache\":{{\"scheme\":{f},\"source\":{f}}},\"prefill_chunk\":{d},\"mtp\":{{\"loaded\":{},\"default_on\":{},\"source\":{f},\"depth\":{d},\"depth_source\":{f},\"adaptive\":{},\"max_ctx\":{d}}},\"drafter\":{f},\"max_concurrent\":{d},\"max_kv_tokens\":{d},\"reserved_tokens\":{d},\"prefill_decode_share\":{d},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d},\"disk_used_bytes\":{d},\"disk_written_bytes\":{d},\"disk_entries\":{d}{s}}},\"vision\":{s},\"loop\":{s}}}", .{
+        js(version_mod.current),            js(st.engine),
+        js(st.kv_quant),                    js(st.kv_cache.label()),
+        js(st.kv_cache.sourceName()),       st.prefill_chunk,
+        st.mtp_loaded,                      st.mtp_default_on,
+        js(st.mtp_choice.sourceName()),     st.mtp_depth,
+        js(st.mtp_depth_source),            st.mtp_adaptive,
+        st.max_mtp_ctx,                     js(st.drafter),
+        st.max_concurrent,                  st.max_kv_tokens,
+        st.reserved_tokens,                 st.prefill_decode_share,
+        st.prefix_cache_ram_enabled,        st.prefix_cache_mem_bytes,
+        st.prefix_cache_disk_bytes,         st.prefix_cache_disk_used_bytes,
+        st.prefix_cache_disk_written_bytes, st.prefix_cache_disk_entries,
+        st.prefix_cache_volume_json,        vision,
+        loop_json,
     });
 }
 
@@ -1824,7 +1876,6 @@ test "ngramWarmPropsJson: /props names how far the qwen4 ngram warm has got" {
     const w = (parsed.value.object.get("ngram_warm") orelse return error.MissingNgramWarm).object;
     try testing.expectEqual(@as(i64, 17_179_869_184), w.get("bytes").?.integer);
     try testing.expectEqual(@as(i64, 54_975_581_388), w.get("total").?.integer);
-
 }
 
 test "renderPropsBody keeps fields the Swift app + integration tests rely on" {
@@ -1905,7 +1956,6 @@ test "renderPropsBody keeps fields the Swift app + integration tests rely on" {
 }
 
 test "/v1/models rows, loaded or not, name each model's effort words and the one a silent request runs at" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5", "dsv41" });
     const t = std.testing;
     const io = t.io;
@@ -1946,7 +1996,7 @@ test "/v1/models rows, loaded or not, name each model's effort words and the one
             .tokenizer = null,
             .chat_config = &chat_cfg,
             .vision_encoder = null,
-                .drafter_path = "",
+            .drafter_path = "",
             .drafter_block_size = 0,
             .prefix_cache = null,
             .refcount = std.atomic.Value(u32).init(0),
@@ -2057,7 +2107,7 @@ fn testQuantizationModelRow(comptime model_type: []const u8, k: ?u8, expected: [
     const path = path_buf[0..path_len];
     const expert = if (k) |rate| try std.fmt.allocPrint(t.allocator, ",\"expert_quant\":{{\"format\":\"exl3\",\"codebook\":\"mcg\",\"k\":{d}}}", .{rate}) else try t.allocator.dupe(u8, "");
     defer t.allocator.free(expert);
-    const raw = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"{s}\",\"quantization\":{{\"bits\":8,\"group_size\":64}}{s}}}", .{ model_type, expert});
+    const raw = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"{s}\",\"quantization\":{{\"bits\":8,\"group_size\":64}}{s}}}", .{ model_type, expert });
     defer t.allocator.free(raw);
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = raw });
     const cfg = model_mod.ModelConfig{ .model_type = model_type, .quant_bits = 8, .expert_layout = if (k != null) .exl3_k4 else .quantized_split, .expert_quant_rate = .{ .n = if (k) |rate| rate * 16 else 64 } };
@@ -2637,4 +2687,121 @@ test "models_api: GET /v1/models and /v1/models/{id} release registry mutex befo
         try testing.expect(std.mem.indexOf(u8, resp.items, "slow-model") != null);
         try testing.expect(mutex_free_during_io);
     }
+}
+
+test "models_api: /props settings.loop and /v1/models meta.loop expose loop status for supported and unsupported arches" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "loop");
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"deepseek_v41\",\"vocab_size\":100,\"hidden_size\":64,\"num_hidden_layers\":2,\"max_position_embeddings\":4096}" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    // 1. `/props` settings.loop carries all 8 required fields.
+    const frag = try settingsPropsJson(a, .{
+        .engine = "sushi-cooler",
+        .kv_quant = "8",
+        .prefill_chunk = 2048,
+        .mtp_loaded = false,
+        .mtp_default_on = false,
+        .mtp_depth = 0,
+        .mtp_adaptive = false,
+        .max_mtp_ctx = 0,
+        .drafter = "none",
+        .max_concurrent = 1,
+        .prefix_cache_mem_bytes = 0,
+        .prefix_cache_disk_bytes = 0,
+        .loop = .{
+            .supported = true,
+            .baked_available = true,
+            .active = true,
+            .depth = 3,
+            .trained_passes = 4,
+            .cd_omega = 0.25,
+            .cd_ref = .first,
+            .source = .model,
+        },
+    });
+    defer a.free(frag);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, frag[",\"settings\":".len..], .{});
+    defer parsed.deinit();
+    const lp = parsed.value.object.get("loop").?.object;
+    try testing.expect(lp.get("supported").?.bool);
+    try testing.expect(lp.get("baked_available").?.bool);
+    try testing.expect(lp.get("active").?.bool);
+    try testing.expectEqual(@as(i64, 3), lp.get("depth").?.integer);
+    try testing.expectEqual(@as(i64, 4), lp.get("trained_passes").?.integer);
+    try testing.expectApproxEqAbs(@as(f64, 0.25), lp.get("cd_omega").?.float, 1e-6);
+    try testing.expectEqualStrings("first", lp.get("cd_ref").?.string);
+    try testing.expectEqualStrings("model", lp.get("source").?.string);
+
+    // 2. `/v1/models` stub and ready rows expose `meta.loop` cleanly without colliding with `/v1/settings`.
+    if (@import("arch/registry.zig").ofModelType("deepseek_v41") != null) {
+        var entry = model_registry_mod.LoadedModel{
+            .allocator = a,
+            .id = "ds-loop",
+            .path = path,
+            .bytes_on_disk = 0,
+            .arch_hint = .static("deepseek_v41"),
+            .config = null,
+            .weights = null,
+            .handle = null,
+            .tokenizer = null,
+            .chat_config = null,
+            .vision_encoder = null,
+            .drafter_path = "",
+            .drafter_block_size = 0,
+            .prefix_cache = null,
+            .refcount = std.atomic.Value(u32).init(0),
+            .last_used_ns = 0,
+            .bytes_resident = 0,
+            .state = .unloaded,
+            .error_name = null,
+        };
+        const stub_row = try renderModelEntry(a, io, &entry);
+        defer a.free(stub_row);
+        var sp = try std.json.parseFromSlice(std.json.Value, a, stub_row, .{});
+        defer sp.deinit();
+        const sl = sp.value.object.get("meta").?.object.get("loop").?.object;
+        try testing.expect(sl.get("supported").?.bool);
+        try testing.expect(sl.get("baked_available").?.bool);
+        try testing.expect(!sl.get("active").?.bool);
+        try testing.expectEqualStrings("default", sl.get("source").?.string);
+
+        var cfg = model_mod.ModelConfig{
+            .model_type = "deepseek_v41",
+            .loop = .{
+                .baked_available = true,
+                .active = true,
+                .depth = 4,
+                .trained_passes = 4,
+                .cd_omega = 0.5,
+                .cd_ref = .prev,
+                .source = .flag,
+            },
+        };
+        var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+        entry.config = &cfg;
+        entry.chat_config = &chat_cfg;
+        entry.state = .ready;
+        const ready_row = try renderModelEntry(a, io, &entry);
+        defer a.free(ready_row);
+        var rp = try std.json.parseFromSlice(std.json.Value, a, ready_row, .{});
+        defer rp.deinit();
+        const rl = rp.value.object.get("meta").?.object.get("loop").?.object;
+        try testing.expect(rl.get("supported").?.bool);
+        try testing.expect(rl.get("baked_available").?.bool);
+        try testing.expect(rl.get("active").?.bool);
+        try testing.expectEqual(@as(i64, 4), rl.get("depth").?.integer);
+        try testing.expectEqual(@as(i64, 4), rl.get("trained_passes").?.integer);
+        try testing.expectEqualStrings("prev", rl.get("cd_ref").?.string);
+        try testing.expectEqualStrings("flag", rl.get("source").?.string);
+    }
+
+    // 3. Non-loop arch never claims `baked_available` even when a `loop/loop.json` folder sits in its dir.
+    const unsup = stubLoopProps(io, "glm5_next", path);
+    try testing.expect(!unsup.supported and !unsup.baked_available and !unsup.active);
 }

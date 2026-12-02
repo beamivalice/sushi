@@ -11,6 +11,7 @@ const sched_policy = @import("sched_policy.zig");
 const prefill_plan = @import("prefill_plan.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const disk_placement = @import("disk_placement.zig");
+const loop_spec = @import("loop_spec.zig");
 const status = @import("status.zig");
 
 comptime {
@@ -251,6 +252,82 @@ pub fn resolvePrefixCache(config: *model_mod.ModelConfig) void {
     config.prefix_cache.plan = plan;
     config.prefix_cache.setDiskAsk(plan.disk);
     config.prefix_cache.stamped = true;
+}
+
+/// Resolved loop launch spec and provenance (`flag > model-settings.json > default OFF`).
+pub const ResolvedLoop = struct {
+    spec: loop_spec.LoopSpec = .{},
+    source: model_mod.LoopConfig.Source = .default,
+};
+
+/// Resolves launch-level loop flags against per-model `model-settings.json` overrides under the strict
+/// default-off invariant:
+///   1. Launch `--no-loop` / `--loop off` forces loop OFF regardless of `model-settings.json` (`source = .flag`).
+///   2. Launch `--loop [<dir>]` or `--loop-depth >= 2` enables loop (`source = .flag`), filling any unset
+///      sub-knobs (`depth`, `cd_omega`, `cd_ref`) from `model-settings.json`, then defaults.
+///   3. Otherwise, on loop-capable architectures (`supported == true`), `model-settings.json` `loop: true`
+///      enables the baked `<model-dir>/loop/` adapter (`enabled = true, dir = null`, `source = .model`),
+///      taking sub-knobs from flag > model setting > defaults; `loop: false` forces OFF (`source = .model`).
+///   4. Otherwise (default or unsupported arch), loop stays OFF (`spec = .{}`, `source = .default`), even if
+///      `loop_depth` / `loop_cd_omega` / `loop_cd_ref` were set in `model-settings.json`.
+pub fn resolveLoopSpec(flag: loop_spec.LoopSpec, overrides: model_mod.LoadOverrides, supported: bool) ResolvedLoop {
+    if (!supported) return .{};
+    if (flag.no_loop) {
+        return .{ .spec = flag, .source = .flag };
+    }
+    if (flag.isRequested()) {
+        var spec = flag;
+        if (spec.depth == null) spec.depth = overrides.loop_depth;
+        if (!spec.cd_omega_given) if (overrides.loop_cd_omega) |w| {
+            spec.cd_omega = @floatCast(w);
+            spec.cd_omega_given = true;
+        };
+        if (!spec.cd_ref_given) if (overrides.loop_cd_ref) |r| {
+            spec.cd_ref = r;
+            spec.cd_ref_given = true;
+        };
+        return .{ .spec = spec, .source = .flag };
+    }
+    // Launch `--loop-depth 1` without `--loop` pins single-pass execution: model-settings.json
+    // cannot re-enable looping or inject `cd_omega` at depth 1.
+    if (flag.depth != null and !flag.enabled and flag.dir == null) {
+        return .{ .spec = flag, .source = .flag };
+    }
+    if (overrides.loop) |on| {
+        if (!on) return .{ .spec = .{}, .source = .model };
+        var spec: loop_spec.LoopSpec = .{ .enabled = true, .dir = null };
+        spec.depth = flag.depth orelse overrides.loop_depth;
+        if (flag.cd_omega_given) {
+            spec.cd_omega = flag.cd_omega;
+            spec.cd_omega_given = true;
+        } else if (overrides.loop_cd_omega) |w| {
+            spec.cd_omega = @floatCast(w);
+            spec.cd_omega_given = true;
+        }
+        if (flag.cd_ref_given) {
+            spec.cd_ref = flag.cd_ref;
+            spec.cd_ref_given = true;
+        } else if (overrides.loop_cd_ref) |r| {
+            spec.cd_ref = r;
+            spec.cd_ref_given = true;
+        }
+        return .{ .spec = spec, .source = .model };
+    }
+    return .{};
+}
+
+/// Stamps the resolved `LoopSpec` and provenance onto `config.loop`, preserving `baked_available` and
+/// active runtime state if already populated.
+pub fn resolveLoop(config: *model_mod.ModelConfig, supported: bool) void {
+    const r = resolveLoopSpec(server_state.loop_flag, config.overrides, supported);
+    config.loop.spec = r.spec;
+    config.loop.source = r.source;
+    if (!config.loop.active) {
+        config.loop.depth = 1;
+        config.loop.trained_passes = 1;
+        config.loop.cd_omega = 0;
+        config.loop.cd_ref = .prev;
+    }
 }
 
 const testing = std.testing;
@@ -545,4 +622,97 @@ test "settings precedence: prefix_cache_disk and prefix_cache_mem obey flag > mo
     try testing.expectEqual(.flag, p_flag.ram.source);
     try testing.expectEqualStrings("--prefix-cache-mem", p_flag.ram.sourceName());
     try testing.expect(p_flag.anyEnabled());
+}
+
+test "settings precedence: loop obeys launch flag > model-settings.json > strict default OFF" {
+    const saved = server_state.loop_flag;
+    defer server_state.loop_flag = saved;
+    server_state.loop_flag = .{};
+
+    // 1. Strict default OFF even when sub-knobs exist in model-settings.json without `loop: true`.
+    const def = resolveLoopSpec(.{}, .{ .loop_depth = 4, .loop_cd_omega = 0.5, .loop_cd_ref = .first }, true);
+    try testing.expect(!def.spec.isRequested());
+    try testing.expectEqual(model_mod.LoopConfig.Source.default, def.source);
+    try testing.expectEqual(@as(?u32, null), def.spec.depth);
+    try testing.expectEqual(@as(f32, 0), def.spec.cd_omega);
+
+    // 2. Model settings `loop: true` enables baked dir (`dir == null`) with model sub-knobs.
+    const model_on = resolveLoopSpec(.{}, .{ .loop = true, .loop_depth = 3, .loop_cd_omega = 0.25, .loop_cd_ref = .first }, true);
+    try testing.expect(model_on.spec.isRequested());
+    try testing.expect(model_on.spec.enabled);
+    try testing.expect(model_on.spec.dir == null);
+    try testing.expectEqual(@as(?u32, 3), model_on.spec.depth);
+    try testing.expectEqual(@as(f32, 0.25), model_on.spec.cd_omega);
+    try testing.expect(model_on.spec.cd_omega_given);
+    try testing.expectEqual(loop_spec.CdRef.first, model_on.spec.cd_ref);
+    try testing.expect(model_on.spec.cd_ref_given);
+    try testing.expectEqual(model_mod.LoopConfig.Source.model, model_on.source);
+
+    // 3. Model settings `loop: false` keeps loop off with source `.model`.
+    const model_off = resolveLoopSpec(.{}, .{ .loop = false, .loop_depth = 4 }, true);
+    try testing.expect(!model_off.spec.isRequested());
+    try testing.expectEqual(model_mod.LoopConfig.Source.model, model_off.source);
+
+    // 4. Unsupported arch stays default-off for both model-settings.json and launch flags (launch flags are refused separately by `archFlagRefusal`).
+    const unsup = resolveLoopSpec(.{}, .{ .loop = true, .loop_depth = 4 }, false);
+    try testing.expect(!unsup.spec.isRequested());
+    try testing.expectEqual(model_mod.LoopConfig.Source.default, unsup.source);
+    const unsup_flag = resolveLoopSpec(.{ .enabled = true, .loop_flag_given = true }, .{ .loop = true }, false);
+    try testing.expect(!unsup_flag.spec.isRequested());
+    try testing.expect(!unsup_flag.spec.enabled);
+    try testing.expectEqual(model_mod.LoopConfig.Source.default, unsup_flag.source);
+    const unsup_no_loop = resolveLoopSpec(.{ .no_loop = true }, .{ .loop = true }, false);
+    try testing.expect(!unsup_no_loop.spec.isRequested());
+    try testing.expectEqual(model_mod.LoopConfig.Source.default, unsup_no_loop.source);
+
+    // 4b. Launch `--loop-depth 1` without `--loop` pins single-pass execution: model-settings.json cannot re-enable looping or inject `cd_omega`.
+    const flag_depth1 = resolveLoopSpec(.{ .depth = 1 }, .{ .loop = true, .loop_depth = 4, .loop_cd_omega = 0.25, .loop_cd_ref = .first }, true);
+    try testing.expect(!flag_depth1.spec.isRequested());
+    try testing.expect(!flag_depth1.spec.enabled);
+    try testing.expectEqual(@as(?u32, 1), flag_depth1.spec.depth);
+    try testing.expectEqual(@as(f32, 0), flag_depth1.spec.cd_omega);
+    try testing.expect(!flag_depth1.spec.cd_omega_given);
+    try testing.expect(!flag_depth1.spec.cd_ref_given);
+    try testing.expectEqual(model_mod.LoopConfig.Source.flag, flag_depth1.source);
+
+    // 5. Launch `--no-loop` / `--loop off` suppresses loop regardless of model-settings.json.
+    const flag_off = resolveLoopSpec(.{ .no_loop = true, .loop_flag_given = true }, .{ .loop = true, .loop_depth = 4, .loop_cd_omega = 0.5, .loop_cd_ref = .first }, true);
+    try testing.expect(!flag_off.spec.isRequested());
+    try testing.expect(flag_off.spec.no_loop);
+    try testing.expectEqual(model_mod.LoopConfig.Source.flag, flag_off.source);
+
+    // 6. Launch `--loop <dir>` outranks model `loop: false`, inheriting unset sub-knobs from model settings while explicit flag sub-knobs win.
+    const flag_on = resolveLoopSpec(
+        .{ .enabled = true, .dir = "/tmp/custom-loop", .loop_flag_given = true, .cd_omega = 0, .cd_omega_given = true },
+        .{ .loop = false, .loop_depth = 5, .loop_cd_omega = 0.75, .loop_cd_ref = .first },
+        true,
+    );
+    try testing.expect(flag_on.spec.isRequested());
+    try testing.expectEqualStrings("/tmp/custom-loop", flag_on.spec.dir.?);
+    try testing.expectEqual(@as(?u32, 5), flag_on.spec.depth);
+    try testing.expectEqual(@as(f32, 0), flag_on.spec.cd_omega);
+    try testing.expectEqual(loop_spec.CdRef.first, flag_on.spec.cd_ref);
+    try testing.expectEqual(model_mod.LoopConfig.Source.flag, flag_on.source);
+
+    // 7. Launch `--loop-depth 3` overrides model `loop: false` and `loop_depth: 6`.
+    const flag_depth = resolveLoopSpec(.{ .depth = 3 }, .{ .loop = false, .loop_depth = 6 }, true);
+    try testing.expect(flag_depth.spec.isRequested());
+    try testing.expectEqual(@as(?u32, 3), flag_depth.spec.depth);
+    try testing.expectEqual(model_mod.LoopConfig.Source.flag, flag_depth.source);
+
+    // 8. `resolveLoop` stamps `config.loop` from `server_state.loop_flag` and preserves `baked_available`.
+    var cfg = model_mod.ModelConfig{};
+    cfg.loop.baked_available = true;
+    cfg.overrides.loop = true;
+    cfg.overrides.loop_depth = 4;
+    resolveLoop(&cfg, true);
+    try testing.expect(cfg.loop.baked_available);
+    try testing.expect(cfg.loop.spec.isRequested());
+    try testing.expectEqual(@as(?u32, 4), cfg.loop.spec.depth);
+    try testing.expectEqual(model_mod.LoopConfig.Source.model, cfg.loop.source);
+
+    server_state.loop_flag = .{ .no_loop = true };
+    resolveLoop(&cfg, true);
+    try testing.expect(!cfg.loop.spec.isRequested());
+    try testing.expectEqual(model_mod.LoopConfig.Source.flag, cfg.loop.source);
 }

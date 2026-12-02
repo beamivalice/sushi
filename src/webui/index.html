@@ -4115,14 +4115,30 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "How much SSD space this model's saved prompts may use, in GiB. 0 turns off SSD persistence for this model; empty inherits the server default.", "SSD prefix cache size"],
     prefix_cache_mem_gb: ["RAM prompt cache (GiB)", "RAM budget for hot in-memory prompt reuse for this model, in GiB (up to 1 decimal place). 0 turns RAM caching off; empty uses the server default.", "--prefix-cache-mem",
       "How much RAM this model may keep for instant prompt reuse without SSD reads. 0 turns off the RAM tier for this model; empty inherits the server default. Takes effect the next time the model loads.", "RAM prefix cache size"],
+    loop: ["Enable looped reasoning", "Runs the model's recurrent core for multiple passes using its baked <model-dir>/loop/ adapter. Off by default; takes effect the next time the model loads.", "--loop",
+      "Enables multi-pass looped decoding on models that ship a baked loop adapter. Leave off for standard single-pass decoding.", "looped decoder"],
+    loop_depth: ["Pass depth", "Number of recurrent passes through the looped core (1–8). Empty uses the loop export's trained pass count.", "--loop-depth",
+      "More passes spend extra compute per token on the looped core. Leave empty to use the export's trained pass count. Takes effect the next time the model loads.", "loop pass depth"],
+    loop_cd_omega: ["LoopCD ω", "Contrastive decoding weight (0–4, step 0.05) extrapolating the final pass past an earlier reference pass during thinking. 0 turns LoopCD off.", "--loopcd-omega",
+      "Amplifies the residual delta between the final pass and the reference pass at the final pass's RMS. 0 is off (default). Takes effect the next time the model loads.", "LoopCD-Hidden omega"],
+    loop_cd_ref: ["Reference pass", "Earlier pass that LoopCD compares the final pass against: Previous pass (prev, default) or First pass (first).", "--loopcd-ref",
+      "Only applies when LoopCD ω > 0 and pass depth is at least 2. Takes effect the next time the model loads.", "LoopCD-Hidden reference pass"],
   };
   const CONTEXT_KEYS = ["ctx_size", "kv_quant", "max_kv_tokens", "max_concurrent"];
   const COMMON = ["mtp", "vision", "memory_budget_gb", "max_tokens", "yarn_factor"];
-  const CHOICE_LABEL = { yarn_factor: { 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" } };
+  const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref"];
+  const CHOICE_LABEL = { yarn_factor: { 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
   const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
   // What the server would use with the key unset, as the label of the Default choice; a bare "Default" when it cannot say.
   const defaultLabel = (m, spec) => {
     if (spec.name === "yarn_factor") return "Model default";
+    if (spec.name === "loop") return "Default (Off)";
+    if (spec.name === "loop_depth") {
+      const tp = loopMeta(m)?.trained_passes;
+      return tp && tp > 1 ? `Default (${tp} trained)` : "Default";
+    }
+    if (spec.name === "loop_cd_omega") return "Default (0)";
+    if (spec.name === "loop_cd_ref") return "Default (Previous pass)";
     if (spec.name === "max_kv_tokens" && !Number(m.defaults?.[spec.name] ?? 0)) return "No cap";
     if (spec.name === "prefix_cache_disk_gb") {
       const v = m.defaults?.prefix_cache_disk_gb;
@@ -4151,12 +4167,12 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (factor) return `RoPE: yarn, factor ${factor}, original ${n(r.native)} · up to ${n(r.native * factor)} tokens`;
     return r.method === "yarn" ? `Model default: yarn, factor ${r.factor}, original ${n(r.native)} · up to ${n(r.window)} tokens` : `Model default: no extension · up to ${n(r.window)} tokens`;
   };
-  const isOff = (flag) => flag === "off" || flag === "false" || flag === "--ds41-mlx-engine" || flag === "--qwen-mlx-engine" || /^--no-/.test(flag);
+  const isOff = (flag) => flag === "off" || flag === "false" || flag === "--loop off" || flag === "--loop-depth 1" || flag === "--ds41-mlx-engine" || flag === "--qwen-mlx-engine" || /^--no-/.test(flag);
   // The server may send a flag's whole spelling ("--qwen-mlx-engine") or just its value ("8").
   const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache" }[key] ?? "";
   // The model-settings.json key beside its launch flag, after any engineering name the plain label replaced.
   const keyTerm = (key, eng = KEY[key]?.[4]) => `${[eng, key].filter(Boolean).join(", ")}${flagName(key) ? ` (${flagName(key)})` : ""}`;
-  const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
+  const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" || key === "loop" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
   const flagHelp = (key, flag) => { const text = flagText(key, flag); return `Set by ${text ? `${text} at launch` : "a launch flag"}. Start sushi without the flag to change it here.`; };
   const flagShown = (spec, flag) => {
     if (spec.type !== "choice") return String(flag);
@@ -4169,9 +4185,15 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     get cache() { return this.stores.cache.value; },
     // The cache's failure counts only while the page wants the cache.
     get error() { const e = this.stores.settings.error ?? (needCache() ? this.stores.cache.error : null); return e && adminErrorText(e); },
-    sel: null, auto: null, leaving: false, passNav: false, form: null, per: new Map(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, cacheMemText: null, dirText: null, portText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, tbody: "",
+    sel: null, auto: null, leaving: false, passNav: false, form: null, per: new Map(), props: new Map(), propsSig: new Map(), propsBusy: new Set(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, cacheMemText: null, dirText: null, portText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, tbody: "",
     busy: new Set(), wsample: null, rates: new Map() };
-  const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, moreOpen: null, saveError: "" }); return A.per.get(id); };
+  const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, badInput: {}, moreOpen: null, saveError: "" }); return A.per.get(id); };
+  const loopMeta = (m) => (m ? (m.state === "ready" ? A.props.get(m.id)?.settings?.loop : null) ?? m.loop ?? m.meta?.loop ?? null : null);
+  const loopVisible = (m) => { const l = loopMeta(m); return !!(l && l.supported && (l.baked_available || l.active)); };
+  function pruneModelProps(rows) {
+    const readyIds = new Set(rows.filter((x) => x.state === "ready").map((x) => x.id));
+    for (const id of [...A.props.keys()]) if (!readyIds.has(id)) { A.props.delete(id); A.propsSig.delete(id); }
+  }
 
   // /v1/models says which models exist and /v1/settings adds each one's saved settings: a model the settings still list
   // after the server dropped it is gone. Until /v1/models has answered, the settings stand in.
@@ -4221,17 +4243,41 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       A.previewBusy = false;
     }
   }
+  async function refreshModelProps(id) {
+    if (A.view !== "models" || !id || A.propsBusy.has(id)) return;
+    const m = info(id);
+    if (!m || m.state !== "ready") {
+      if (A.props.delete(id) || A.propsSig.delete(id)) renderAll();
+      return;
+    }
+    A.propsBusy.add(id);
+    try {
+      const r = await api(`/props?model=${encodeURIComponent(id)}`);
+      if (!r.ok) return;
+      const body = await r.json();
+      if (!body || typeof body !== "object" || info(id)?.state !== "ready") return;
+      const sig = JSON.stringify(body.settings?.loop ?? null);
+      A.props.set(id, body);
+      if (sig !== A.propsSig.get(id)) {
+        A.propsSig.set(id, sig);
+        renderAll();
+      }
+    } catch { /* non-fatal: falls back to /v1/settings and /v1/models loop metadata */ } finally {
+      A.propsBusy.delete(id);
+    }
+  }
   async function refresh() {
     if (A.view !== "models" && A.view !== "settings" && A.view !== "downloads") return;
     const wantCache = needCache();
     clearTimeout(A.retry);
     // Each store applies its own answer: one failing read never costs the other its good one.
-    const [, cache] = await Promise.all([A.stores.settings.read(() => apiText("/v1/settings")), wantCache ? A.stores.cache.read(() => apiText("/v1/prefix-cache")) : null, A.view === "models" ? refreshPreviews() : null]);
+    const [, cache] = await Promise.all([A.stores.settings.read(() => apiText("/v1/settings")), wantCache ? A.stores.cache.read(() => apiText("/v1/prefix-cache")) : null, A.view === "models" ? refreshPreviews() : null, A.view === "models" && A.sel ? refreshModelProps(A.sel) : null]);
     if (wantCache && cache && !cache.stale && !cache.error && A.cache) sampleWrites(A.cache, Date.now());
     if (A.error) { clearTimeout(A.retry); A.retry = setTimeout(refresh, 4000); }
     renderAll();
-    // The selected model turned out loaded only now (the page opened on its link): its cache has not been asked for.
+    // The selected model turned out loaded only now (the page opened on its link): its cache or props has not been asked for.
     if (!wantCache && needCache() && !A.cache && !A.error) refresh();
+    else if (A.view === "models" && selLoaded() && A.sel && !A.props.has(A.sel)) refreshModelProps(A.sel);
   }
   function alertIn(node, message, retry) {
     if ((node.dataset.msg ?? "") === (message ?? "")) return;
@@ -4242,6 +4288,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
 
   // limits[key]: { choices, max, unset: [keys], disabled, why }, present only for a constrained key.
   const specsOf = (m) => (A.settings?.model_keys ?? []).filter((spec) => {
+    if (LOOP_KEYS.includes(spec.name)) return loopVisible(m);
     const s = m.settings[spec.name];
     return s?.file != null || s?.flag != null || (m.keys ?? []).includes(spec.name) || (modeNow() === "advanced" && !!m.limits?.[spec.name]?.disabled);
   }).map((spec) => { const max = m.limits?.[spec.name]?.max, min = Math.max(spec.min, CONTEXT_FLOOR[spec.name] ?? 0); return max < spec.max || min > spec.min ? { ...spec, min, max: Math.min(max ?? Infinity, spec.max) } : spec; });
@@ -4259,7 +4306,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   function dirtyKeys(id) {
     const m = info(id);
     if (!m) return [];
-    return [...new Set([...Object.keys(adminChanges(specsOf(m), m.settings, sendable(m)).set), ...invalidKeys(m)])];
+    const P = per(id);
+    return [...new Set([...Object.keys(adminChanges(specsOf(m), m.settings, sendable(m), P.badInput).set), ...invalidKeys(m)])];
   }
   const invalidKeys = (m) => Object.keys(per(m.id).errors).filter((k) => per(m.id).errors[k] && !whyDisabled(m, k));
   const isDirty = (id) => !!id && dirtyKeys(id).length > 0;
@@ -4332,6 +4380,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     history.pushState(null, "", `/models#${encodeURIComponent(id)}`);
     renderAll();
     if (selLoaded() && !A.cache) refresh();
+    else if (selLoaded()) refreshModelProps(id);
   }
   // With no model in the URL a wide screen opens one, and keeps it: a load elsewhere never moves it under an edit.
   function selectionNow(rows) {
@@ -4353,6 +4402,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     }
     renderAll();
     if (selLoaded() && !A.cache) refresh();
+    else if (selLoaded() && A.sel) refreshModelProps(A.sel);
   }
   window.addEventListener("popstate", onNav);
   window.addEventListener("hashchange", onNav);
@@ -4417,6 +4467,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   function renderModels() {
     if (!A.settings && !modelStore.list.length) return;
     const rows = rowsOf(), sel = A.leaving ? A.sel : selectionNow(rows);
+    pruneModelProps(rows);
     if (sel !== A.sel) { A.sel = sel; A.form = null; }
     const dir = A.settings?.server.models_dir, hf = A.settings?.server.hf_cache;
     setText(q("modelsDir"), dir ? rootsInUse(dir).join(", ") : "");
@@ -4483,7 +4534,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   // The page that takes a report of a breaking bug.
   const ISSUES_URL = "https://github.com/beamivalice/sushi/issues/new";
   // A key's settings group: its rows sit under this heading, outside the "More settings" fold.
-  const GROUP_OF = { prefix_cache_disk_gb: "Prompt cache", prefix_cache_mem_gb: "Prompt cache", ds41_cooler: "DeepSeek 4.1 Inference", qwen_cooler: "Qwen3.8 Inference" };
+  const GROUP_OF = { prefix_cache_disk_gb: "Prompt cache", prefix_cache_mem_gb: "Prompt cache", ds41_cooler: "DeepSeek 4.1 Inference", qwen_cooler: "Qwen3.8 Inference", loop: "Looped reasoning", loop_depth: "Looped reasoning", loop_cd_omega: "Looped reasoning", loop_cd_ref: "Looped reasoning" };
+  // Number keys rendered as `<input type="number">` with an explicit step attribute.
+  const STEP_KEYS = { loop_cd_omega: "0.05" };
   // A control for one key: a segmented Default/On/Off, a select, or a text box. `lock` disables it (showing the launch flag's
   // value when it has one); `allow` limits a select to the choices this model supports.
   function control(spec, onChange) {
@@ -4520,11 +4573,12 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         def: () => {},
         lock: (on, flag) => { toggle.disabled = on; range.disabled = on; if (on && flag !== undefined) { toggle.checked = Number(flag) > 0; range.hidden = !(Number(flag) > 0); range.value = flag; setText(read, Number(flag) > 0 ? flagShown(spec, flag) : "Off"); } else paint(); } };
     }
-    const choice = spec.type === "choice";
+    const choice = spec.type === "choice", step = STEP_KEYS[key];
     const node = choice ? h("select", { "aria-label": label, onchange: () => onChange() }, h("option", { value: "", text: "Default" }), ...spec.choices.map((c) => h("option", { value: c, text: choiceLabel(key, c) })))
+      : step ? h("input", { type: "number", min: String(spec.min), max: String(spec.max), step, inputmode: "decimal", autocomplete: "off", placeholder: "Default", "aria-label": label, oninput: () => onChange() })
       : h("input", { type: "text", inputmode: spec.type === "int" ? "numeric" : "decimal", autocomplete: "off", placeholder: "Default", "aria-label": label, oninput: () => onChange() });
     const extra = h("option", { value: "\0" });
-    return { node, get: () => node.value, focused: () => document.activeElement === node,
+    return { node, get: () => node.value, badInput: () => !!node.validity?.badInput, focused: () => document.activeElement === node,
       def: (t) => { if (choice) setText(node.options[0], t); else if (node.placeholder !== t) node.placeholder = t; },
       set: (v) => { if (choice && v && ![...node.options].some((o) => o.value === v)) node.append(h("option", { value: v, text: `${v} (not valid)`, disabled: true })); node.value = v; },
       lock: (on, flag) => {
@@ -4541,10 +4595,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   function makeSet(F, spec) {
     const key = spec.name, S = { spec, ...setRow(key, KEY[key][0], null, KEY[key][3], keyTerm(key)) };
     const onChange = () => {
-      const P = per(F.id), m = info(F.id), text = S.control.get();
+      const P = per(F.id), m = info(F.id), text = S.control.get(), badIn = !!S.control.badInput?.();
       P.texts[key] = text;
+      P.badInput[key] = badIn;
       adminEdited(P, key);
-      const problem = spec.type === "choice" || spec.type === "bool" ? null : adminProblem(spec, text);
+      const problem = spec.type === "choice" || spec.type === "bool" ? null : (badIn ? adminProblem(spec, "x") : adminProblem(spec, text));
       P.errors[key] = problem ? (Number(text) > m.limits?.[key]?.max ? m.limits[key].why || `This model's maximum is ${spec.max}.` : problem) : "";
       if (S.control.node.tagName === "INPUT") S.control.node.setAttribute("aria-invalid", String(!!P.errors[key]));
       patchDetail(m);
@@ -4564,20 +4619,21 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const fixedSaved = fixed && !locked && s.file != null;
     if (fixed && !fixedSaved) S.control.set(String(lim.max));
     S.row.classList.toggle("locked", locked || !!why || fixed);
-    badges(S.badge, s);
+    badges(S.badge, s, LOOP_KEYS.includes(key) ? (A.settings?.applies || "next load of the model") : undefined);
     S.control.lock(locked || !!why || fixed, locked ? s.flag ?? "" : fixed && !fixedSaved ? String(lim.max) : undefined);
     S.control.allow?.(lim?.choices);
     S.control.def(defaultLabel(m, S.spec));
     if (!locked && (!fixed || fixedSaved) && !(key in P.texts) && !S.control.focused()) { const want = adminFileText(s.file); if (S.control.get() !== want) S.control.set(want); }
     setText(S.help, locked ? (key === "yarn_factor" ? "The --config-overrides launch flag sets the RoPE or the window, and outranks this setting. Start sushi without it to change it here." : flagHelp(key, s.flag)) : why || (fixed && lim ? lim.why ?? "" : "") || KEY[key][1]);
     setHidden(S.remove, locked || (!why && !fixed) || s.file == null);
-    const text = S.control.get(), saved = adminFileText(s.file), parsed = adminControlValue(S.spec, text);
+    const text = S.control.get(), saved = adminFileText(s.file), parsed = adminControlValue(S.spec, text, P.badInput[key]);
     const changed = !locked && !why && !fixed && key in P.texts && !(parsed.ok && adminSameAsFile(parsed, s.file));
     S.row.classList.toggle("dirty", changed || !!((P.errors[key] || P.refused[key]) && !why));
     const cut = lim?.choices && S.spec.choices?.filter((c) => !lim.choices.includes(c)).map((c) => choiceLabel(key, c));
     let hint = fixedSaved ? (saved !== String(lim.max) ? `Saved value (${saved}) is capped at ${lim.max} while this model is fixed at ${lim.max}.` : `Saved value (${saved}) matches this model's fixed limit (${lim.max}).`)
       : (key === "ctx_size" || (key === "max_kv_tokens" && Number(text) > 0)) && text && !P.errors[key] ? `${adminTokens(Number(text))} tokens` : cut?.length && !locked && !why ? lim.why || `${cut.join(", ")} not available for this model.` : "";
     if (key === "yarn_factor" && !locked && !why) hint = ropeHint(m.rope, Number(text));
+    if (key === "loop_depth" && !locked && !why) { const tp = loopMeta(m)?.trained_passes; if (tp && tp > 1) hint = `Trained for ${tp} passes`; }
     if (changed) hint = [hint, `was ${saved || "Default"}`].filter(Boolean).join(" · ");
     setText(S.hint, hint);
     const ignored = s.invalid ? `The saved value ${JSON.stringify(s.invalid.value)} is not valid (expected ${s.invalid.expected}), so it is ignored until you change it.` : "";
@@ -4600,7 +4656,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     F.cacheBtn = h("button", { class: "btn sm danger", type: "button", onclick: () => clearModel(F.id) });
     F.cacheSect = h("div", { class: "sect", hidden: true }, h("h3", { text: "Prompt cache" }), h("div", { class: "lead", text: "Saved conversations, so a follow-up skips re-reading its prompt." }), F.cacheKv, h("div", {}, F.cacheBtn));
     F.saveMsg = h("span", { class: "msg" });
-    F.discard = h("button", { class: "btn sm ghost", type: "button", text: "Discard", onclick: () => { Object.assign(per(F.id), { texts: {}, errors: {}, refused: {}, saveError: "" }); for (const S of F.sets.values()) S.control.node.removeAttribute?.("aria-invalid"); patchDetail(info(F.id)); } });
+    F.discard = h("button", { class: "btn sm ghost", type: "button", text: "Discard", onclick: () => { Object.assign(per(F.id), { texts: {}, errors: {}, refused: {}, badInput: {}, saveError: "" }); for (const S of F.sets.values()) S.control.node.removeAttribute?.("aria-invalid"); patchDetail(info(F.id)); } });
     F.save = h("button", { class: "btn sm primary", type: "button", text: "Save", onclick: () => saveModel(F) });
     F.savebar = h("div", { class: "savebar", hidden: true }, F.saveMsg, F.discard, F.save);
     const lead = h("div", { class: "lead", text: "Saved for this model. They apply the next time it loads. A value set when sushi was started wins over these." });
@@ -4617,7 +4673,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     F.more = F.moreList.length ? h("details", { class: "more-set" }, F.moreSum = h("summary"), ...F.moreList.map((s) => F.sets.get(s.name).row)) : null;
     F.more?.addEventListener("toggle", () => { if (!F.moreProg) P.moreOpen = F.more.open; });
     const groups = [...new Set(specs.filter((s) => GROUP_OF[s.name]).map((s) => GROUP_OF[s.name]))].map((name) =>
-      h("div", { class: "grp" }, h("h4", { text: name }), ...specs.filter((s) => GROUP_OF[s.name] === name).map((s) => F.sets.get(s.name).row)));
+      h("div", { class: "grp", "data-group": name === "Looped reasoning" ? "loop" : null }, h("h4", { text: name }), ...specs.filter((s) => GROUP_OF[s.name] === name).map((s) => F.sets.get(s.name).row)));
     F.rows.replaceChildren(...contextGroup, ...specs.filter((s) => COMMON.includes(s.name)).map((s) => F.sets.get(s.name).row), ...(F.more ? [F.more] : []), ...groups);
     for (const S of F.sets.values()) if (S.spec.name in P.texts) S.control.set(P.texts[S.spec.name]);
   }
@@ -4687,7 +4743,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       if (!(await confirmAction({ title: `${verb} ${id}?`, body: "The reply being written will stop.", confirm: verb }))) return;
       chatAbort?.abort();
     }
+    A.props.delete(id);
+    A.propsSig.delete(id);
     await modelStore.act(id, kind);
+    if (info(id)?.state === "ready") refreshModelProps(id);
   }
   // The page's copy of the file follows a save at once, so the form is clean before the next poll.
   function noteSaved(F, set) {
@@ -4711,7 +4770,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     await invalidate({ models: true, settings: true, failures: removed && F.id });
   }
   async function saveModel(F) {
-    const m = info(F.id), P = per(F.id), { set } = adminChanges(F.specs, m.settings, sendable(m));
+    const m = info(F.id), P = per(F.id), { set } = adminChanges(F.specs, m.settings, sendable(m), P.badInput);
     if (!Object.keys(set).length) return;
     const lowered = adminContextWithinBudget(set, m.settings);
     let shown = null;
