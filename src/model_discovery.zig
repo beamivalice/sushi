@@ -2542,11 +2542,11 @@ test "streamingIndexComplete accepts Step-5 pair_major STQ pack without ngram_ta
     defer dir.close(io);
 
     // Minimal valid Step-5 pair_major STQ shard for layers 1..3 (first_moe_layer=1, last_moe_layer_excl=3, 4 layers total).
-    // hidden=32, intermediate=32, experts=2, k=2 (n=32), pair_major trellis_pm shape [2, 2, 2, 32] U16 = 512 bytes, suh/svh [2, 32] F16 = 128 bytes.
+    // hidden=128, intermediate=128, experts=2, k=2 (n=32), pair_major trellis_pm shape [2, 4, 8, 2, 32] U16 = 8192 bytes, suh/svh [2, 128] F16 = 512 bytes.
     const cfg =
         \\{"model_type":"step5_vl","vision_config":{},"text_config":{
-        \\  "vocab_size":256,"hidden_size":32,"num_hidden_layers":4,
-        \\  "moe_num_experts":2,"moe_top_k":1,"moe_intermediate_size":32,
+        \\  "vocab_size":256,"hidden_size":128,"num_hidden_layers":4,
+        \\  "moe_num_experts":2,"moe_top_k":1,"moe_intermediate_size":128,
         \\  "moe_layer_list":[1,2]
         \\},
         \\"expert_quant":{"format":"stq","k":2,"codebook":"pair1","window":16,"codebook_table":"pair1-w16-v1","codebook_digest":"c089b4eb","tile_order":"pair_major"}}
@@ -2557,22 +2557,22 @@ test "streamingIndexComplete accepts Step-5 pair_major STQ pack without ngram_ta
     defer header.deinit(a);
     var index: std.ArrayList(u8) = .empty;
     defer index.deinit(a);
-    try header.append(a, '{');
+    try header.appendSlice(a, "{\"__metadata__\":{\"tile_order\":\"pair_major\"}");
     try index.appendSlice(a, "{\"weight_map\":{");
     var at: u64 = 0;
     var first = true;
     for ([_]u16{ 1, 2 }) |l| {
         for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |proj| {
             const specs = [_]struct { suffix: []const u8, dtype: []const u8, shape: []const u8, bytes: u64 }{
-                .{ .suffix = "g0.trellis_pm", .dtype = "U16", .shape = "[2,2,2,32]", .bytes = 2 * 2 * 2 * 32 * 2 },
-                .{ .suffix = "g0.suh", .dtype = "F16", .shape = "[2,32]", .bytes = 2 * 32 * 2 },
-                .{ .suffix = "g0.svh", .dtype = "F16", .shape = "[2,32]", .bytes = 2 * 32 * 2 },
+                .{ .suffix = "g0.trellis_pm", .dtype = "U16", .shape = "[2,4,8,2,32]", .bytes = 2 * 4 * 8 * 2 * 32 * 2 },
+                .{ .suffix = "g0.suh", .dtype = "F16", .shape = "[2,128]", .bytes = 2 * 128 * 2 },
+                .{ .suffix = "g0.svh", .dtype = "F16", .shape = "[2,128]", .bytes = 2 * 128 * 2 },
             };
             for (specs) |sp| {
                 var key_buf: [160]u8 = undefined;
                 const key = try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.switch_mlp.{s}.{s}", .{ l, proj, sp.suffix });
-                const h_entry = try std.fmt.allocPrint(a, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":{s},\"data_offsets\":[{d},{d}]}}", .{
-                    if (first) "" else ",", key, sp.dtype, sp.shape, at, at + sp.bytes,
+                const h_entry = try std.fmt.allocPrint(a, ",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":{s},\"data_offsets\":[{d},{d}]}}", .{
+                    key, sp.dtype, sp.shape, at, at + sp.bytes,
                 });
                 defer a.free(h_entry);
                 try header.appendSlice(a, h_entry);
@@ -2603,7 +2603,7 @@ test "streamingIndexComplete accepts Step-5 pair_major STQ pack without ngram_ta
     defer a.free(pack_abs);
 
     // No ngram_table.bin present — Step-5 STQ must still discover as complete .exl3_k4.
-    try std.testing.expectEqual(expert_quant.Layout.exl3_k4, streamingIndexComplete(io, a, pack_abs).?);
+    try std.testing.expectEqual(@as(?expert_quant.Layout, .exl3_k4), streamingIndexComplete(io, a, pack_abs));
     var res = try discoverModels(io, a, root_abs);
     defer res.deinit();
     try std.testing.expectEqual(@as(usize, 1), res.models.len);

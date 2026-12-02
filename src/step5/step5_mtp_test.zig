@@ -1060,11 +1060,15 @@ test "step5 mtp: 32-row grouped MTP-3 verify (8x4 and 16x2) and 24-row draftBatc
 test "step5 mtp: checkpoint without MTP weights loads cleanly with drafter == null (STEP5_BF16_TINY)" {
     try mlx.requireGpu();
     var stage: []const u8 = "acquire";
-    errdefer {
+    var skipped = false;
+    errdefer if (!skipped) {
         var eb: [512]u8 = undefined;
         std.debug.print("step5 no-mtp failed at stage={s}: {s}\n", .{ stage, mlx.takeError(&eb) orelse "none" });
-    }
-    const held = try step5_held.acquire(.bf16_openLight);
+    };
+    const held = step5_held.acquire(.bf16_openLight) catch |err| {
+        if (err == error.SkipZigTest) skipped = true;
+        return err;
+    };
     const ld = held.ld;
     stage = "checks";
     try testing.expect(!step5_contract.headLoaded(ld.xfm));
