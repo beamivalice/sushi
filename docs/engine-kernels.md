@@ -509,6 +509,13 @@ parameters rather than `.ct_int` / `.ct_bool` build-time sweeps ([sushi.metallib
   with direct per-rate codec constants in FCs) so Metal constant-folds shifts/masks and dead-code-eliminates every unused
   arm and vector channel at PSO specialization time. Keep runtime multi-rate switches (mixed-rate MoE) on `FC_I46/47`
   rate-mask bitfields so only the pack's active rates survive specialization.
+- **Keep inner K-loop loads branch-free and reuse precompiled NAX chains before adding new kernel families.** Inside
+  `nax_wfrag_k` / `nax_wfrag_fc`, a 3-way lane-divergent `if (prev_i > 0u)` branch for `PAIR1` `N = 40/48/56`
+  serialized device loads and cut NAX GEMM throughput ~2.1x on M5 Ultra; replacing it with a branch-free aligned
+  `uint2 + uint` load for `(N & 3) == 0` recovered 2.08x–2.26x while shrinking `sushi.metallib` by `-7,568 B`. With that
+  fix in place, redirecting `rows = 9..16` (`nslots >= 96`) ragged MoE decode calls onto the existing sorted BF16 NAX
+  prefill chain (`policy.routedNaxPrefillOn`) delivers `-11%..-37%` per layer with **0 new metallib functions** and
+  only ~16 us multi-group dispatch overhead.
 - **Unroll fixed-cap loops and hoist small tables for SROA.** When an `fc_int` bounds a register-array loop (`R`, `RT`,
   `DT`, `TL`, lane codewords), write a fixed compile-time upper bound with `#pragma clang loop unroll(full)` and an early
   `if (i >= FC) break;` (and hoist small lookup arrays like `const uint sh[8]` outside the `tk` loop). Without full

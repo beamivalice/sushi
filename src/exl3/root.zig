@@ -696,7 +696,7 @@ pub fn moeRagged(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: m
     const fold = if (shared_gate) |g| one and xd == .bfloat16 and mlx.mlx_array_dtype(shared.?) == .bfloat16 and
         mlx.mlx_array_dtype(g) == .bfloat16 and mlx.mlx_array_size(g) == 1 else one and mlx.mlx_array_dtype(shared.?) == xd;
     const y = if (decode)
-        try rate_groups.moeDecode(s, x2, rb, slots, sc, K, xd, if (fold) shared else null, if (fold) shared_gate else null)
+        try rate_groups.moeDecodeClampedWith(s, x2, rb, slots, sc, K, xd, if (fold) shared else null, if (fold) shared_gate else null, 0, .{ .routed_nax_off = true })
     else
         try rate_groups.moePrefill(s, x2, rb, slots, sc, K);
     defer _ = mlx.mlx_array_free(y);

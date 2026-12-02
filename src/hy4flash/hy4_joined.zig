@@ -326,7 +326,9 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
         }
         const want_ahead = l + 1 < c.layers and (self.layers[l + 1].engram == null or engram_joined == null);
         const next_mix: ?fwd.NextMix = if (want_ahead) .{ .mix = self.layers[l + 1].mix_attn, .n = hc, .magnitude = c.hc_magnitude, .eps = c.hc_eps, .norm_eps = c.eps, .norm_w = self.layers[l + 1].input_norm } else null;
-        const fy = try hy4_moe.ffnFor(self.moeCtx(), l, fx, .{ .h = mid, .post = post_f, .next = next_mix });
+        var mctx = self.moeCtx();
+        mctx.routed_nax = self.rows_lm_head_nax orelse false;
+        const fy = try hy4_moe.ffnFor(mctx, l, fx, .{ .h = mid, .post = post_f, .next = next_mix });
         var next_hs: Arr = undefined;
         var next_ahead: ?fwd.Mixed = null;
         if (fy.expanded) {
@@ -703,7 +705,9 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
         }
         const want_ahead = l + 1 < c.layers and (self.layers[l + 1].engram == null or engram_joined == null);
         const next_mix: ?fwd.NextMix = if (want_ahead) .{ .mix = self.layers[l + 1].mix_attn, .n = hc, .magnitude = c.hc_magnitude, .eps = c.hc_eps, .norm_eps = c.eps, .norm_w = self.layers[l + 1].input_norm } else null;
-        const fy = try hy4_moe.ffnFor(self.moeCtx(), l, fx, .{ .h = mid, .post = post_f, .next = next_mix });
+        var mctx = self.moeCtx();
+        mctx.routed_nax = self.rows_lm_head_nax orelse false;
+        const fy = try hy4_moe.ffnFor(mctx, l, fx, .{ .h = mid, .post = post_f, .next = next_mix });
         var next_hs: Arr = undefined;
         var next_ahead: ?fwd.Mixed = null;
         if (fy.expanded) {

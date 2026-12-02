@@ -758,6 +758,12 @@ pub var fused_shared_first: ?bool = null;
 /// Test and bench arm: disables NAX matmul2d for the multi-row shared expert.
 pub var shared_nax_off: bool = false;
 
+/// Test and bench arm: disables `9..16`-row sorted BF16 NAX routing (forces SIMD decode).
+pub var routed_nax_off: bool = false;
+
+/// Calls redirected from `moeDecodeClamped*` onto the sorted BF16 NAX prefill path (`9..16` rows); a test seam.
+pub var routed_nax_calls: u64 = 0;
+
 /// One set for each side of the host: an array belongs to the side that made it.
 var zero_slot_rows: @import("side_cache.zig").SideCache(usize, kernels.DECODE_ROWS_MAX + 1) = .{};
 
@@ -823,7 +829,7 @@ fn sharedHasScales(se: SharedExpert) bool {
 }
 
 fn raggedGeometry(rb: *const Ragged, topk: c_int) policy.Geometry {
-    return .{ .hidden = rb.hidden, .inter = rb.inter, .topk = topk, .tile_major = rb.tile_major, .prefill_only = rb.prefill_only };
+    return .{ .hidden = rb.hidden, .inter = rb.inter, .experts = @intCast(rb.experts), .topk = topk, .tile_major = rb.tile_major, .prefill_only = rb.prefill_only };
 }
 
 fn raggedOverrides() policy.Overrides {
@@ -833,6 +839,7 @@ fn raggedOverrides() policy.Overrides {
         .gated_fold = gated_fold_mode_override,
         .funnel_off = kernels.funnelOff(),
         .shared_nax_off = shared_nax_off,
+        .routed_nax_off = routed_nax_off,
         .gemm_nax_failed = kernels.gemm_nax_failed,
         .shared_first = fused_shared_first,
     };
@@ -1139,8 +1146,10 @@ pub const Kept = struct {
 pub const SharedFusedOpts = struct {
     expand: ?StreamExpand = null,
     keep: ?*Kept = null,
-    /// Disables multi-row NAX shared-expert kernels for this call so rows 3..16 keep the one-row sum order.
+    /// Disables multi-row NAX shared-expert kernels (and `9..16`-row sorted NAX) so rows keep the one-row sum order.
     shared_nax_off: bool = false,
+    /// Disables `9..16`-row sorted BF16 NAX routing for this call only.
+    routed_nax_off: bool = false,
 };
 
 /// `moeDecodeClampedSharedFused`, its sum written through `expand` into the new stream `[rows, 4, hidden]` (the sum rounded
@@ -1159,12 +1168,21 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     const geo = raggedGeometry(rb, topk);
     var ov = raggedOverrides();
     if (opts.shared_nax_off) ov.shared_nax_off = true;
+    if (opts.routed_nax_off) ov.routed_nax_off = true;
     if (topk < 1 or !policy.modeAdmitsBank(.ungated_fused, geo, ov) or mlx.mlx_array_dtype(x) != .bfloat16 or limit < -128 or limit > 128) return null;
     const rows = mlx.getShape(x)[0];
     const sr = sharedRate(se, rb, @intCast(rows)) orelse return null;
     const nslots: c_int = @intCast(mlx.mlx_array_size(slots));
     const dp = policy.decodePolicy(.ungated_fused, geo, rows, nslots, device.current(), sharedHasScales(se), ov);
     if (!dp.eligible) return null;
+    if (dp.routed_nax_prefill and opts.keep == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32 and rb.count <= DIRECT_PLANES and sharedServed(se, rb)) {
+        if (try moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, se, true)) |y| {
+            routed_nax_calls += 1;
+            if (out_dtype == .float32) return y;
+            defer _ = mlx.mlx_array_free(y);
+            return try cast(s, y, out_dtype);
+        }
+    }
     var pc: [max_groups]rg_kernels.RateClass = undefined;
     var dc: [max_groups]rg_kernels.RateClass = undefined;
     const pair = classesOf(rb, false, &pc);
@@ -1645,23 +1663,45 @@ pub fn moeDecode(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: 
     return moeDecodeClamped(s, x, rb, slots, scores, topk, out_dtype, shared, gate, 0);
 }
 
+/// Per-call options for `moeDecodeClampedWith`.
+pub const DecodeOpts = struct {
+    /// Disables `9..16`-row sorted BF16 NAX routing so exact joined calls keep SIMD decode sum order.
+    routed_nax_off: bool = false,
+    /// Optional output dtype used only when the sorted BF16 NAX path fires (`null` = `out_dtype`).
+    nax_out_dtype: ?mlx.mlx_dtype = null,
+};
+
 /// `moeDecode` with the SwiGLU clamped at signed `limit`: `0` unclamped, `1..128` pre-SiLU (`silu(min(g, L)) * clamp(u, -L, L)`),
 /// `-128..-1` post-SiLU (`min(silu(g), -L) * clamp(u, L, -L)`).
 pub fn moeDecodeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, limit: c_int) !mlx.mlx_array {
+    return moeDecodeClampedWith(s, x, rb, slots, scores, topk, out_dtype, shared, gate, limit, .{});
+}
+
+/// `moeDecodeClamped` with explicit per-call routed-NAX options.
+pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, limit: c_int, opts: DecodeOpts) !mlx.mlx_array {
     if (limit < -128 or limit > 128) return error.InvalidExl3Clamp;
     if (rb.prefill_only) return error.Exl3SplitBankIsPrefillOnly;
     const geo = raggedGeometry(rb, topk);
-    const ov = raggedOverrides();
+    var ov = raggedOverrides();
+    if (opts.routed_nax_off) ov.routed_nax_off = true;
     if (!policy.tileMajorAdmitted(geo, ov.funnel_off)) return error.Exl3TileMajorNeedsFunnel;
     const rows = mlx.getShape(x)[0];
+    const need_slots = policy.standalonePrepared(geo, rows, ov) or rows >= policy.ROUTED_NAX_MIN_ROWS;
+    const nslots: c_int = if (need_slots) @intCast(mlx.mlx_array_size(slots)) else 0;
+    const dp = policy.decodePolicy(.none, geo, rows, nslots, device.current(), false, ov);
+    if (dp.routed_nax_prefill and shared == null and gate == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32) {
+        const xdt = mlx.mlx_array_dtype(x);
+        if (xdt == .bfloat16 or xdt == .float16) {
+            const y = try moePrefillFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, opts.nax_out_dtype orelse out_dtype, true);
+            routed_nax_calls += 1;
+            return y;
+        }
+    }
     var pc: [max_groups]rg_kernels.RateClass = undefined;
     var dc: [max_groups]rg_kernels.RateClass = undefined;
     const pair = classesOf(rb, false, &pc);
     const downs = classesOf(rb, true, &dc);
     logEngaged(.decode, rb, pair.len, downs.len);
-    const need_slots = policy.standalonePrepared(geo, rows, ov);
-    const nslots: c_int = if (need_slots) @intCast(mlx.mlx_array_size(slots)) else 0;
-    const dp = policy.decodePolicy(.none, geo, rows, nslots, device.current(), false, ov);
     const prepared = dp.prepared;
     const group = dp.group;
     if (group > 0) kernels.logGroupedEngaged(group);
@@ -1685,7 +1725,7 @@ pub fn moeDecodeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, 
 
 /// `moeDecode` with post-SiLU clamped SwiGLU (`min(silu(g), limit) * clamp(u, -limit, limit)`) for positive `limit` (`1..128`).
 pub fn moeDecodePostSiluClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, limit: c_int) !mlx.mlx_array {
-    return moeDecodeClamped(s, x, rb, slots, scores, topk, out_dtype, shared, gate, try root.signedClampLimit(.post_silu, limit));
+    return moeDecodeClampedWith(s, x, rb, slots, scores, topk, out_dtype, shared, gate, try root.signedClampLimit(.post_silu, limit), .{ .routed_nax_off = true });
 }
 
 /// The most experts the window threadgroup holds, one thread each.
@@ -2182,12 +2222,16 @@ pub fn moePrefillStaged(s: mlx.mlx_stream, x: mlx.mlx_array, slots: mlx.mlx_arra
 
 /// `out_dtype` null: the routed sum in x's dtype.
 fn moePrefillFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, out_dtype: ?mlx.mlx_dtype) !mlx.mlx_array {
+    return moePrefillFromWith(s, x, src, slots, scores, topk, limit, out_dtype, false);
+}
+
+fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, out_dtype: ?mlx.mlx_dtype, force_bf16: bool) !mlx.mlx_array {
     if (limit < -128 or limit > 128) return error.InvalidExl3Clamp;
     const rb = try src.bank();
     const rows = mlx.getShape(x)[0];
     const n = rows * topk;
     logEngaged(.prefill, rb, 0, 0);
-    const use_i8 = rateGroupsInt8Serves(rb, kernels.activeDecode());
+    const use_i8 = !force_bf16 and rateGroupsInt8Serves(rb, kernels.activeDecode());
     const win = if (use_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
     var sw = try sortAndWindows(s, rb, slots, n, win);
     defer sw.deinit();
@@ -2454,13 +2498,17 @@ pub fn moePrefillSharedFusedStaged(s: mlx.mlx_stream, x: mlx.mlx_array, slots: m
 }
 
 fn moePrefillSharedFusedFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert) !?mlx.mlx_array {
+    return moePrefillSharedFusedFromWith(s, x, src, slots, scores, topk, limit, se, false);
+}
+
+fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, force_bf16: bool) !?mlx.mlx_array {
     if (mlx.mlx_array_dtype(x) != .bfloat16 or topk + 1 > kernels.REDUCE_MAX_TOPK or limit < -128 or limit > 128) return null;
     const rb = try src.bank();
     if (@rem(rb.hidden, 128) != 0 or @rem(rb.inter, 128) != 0 or !sharedServed(se, rb) or rb.count > DIRECT_PLANES) return null;
     try se.dec.requireTable();
     const routed_dec = kernels.activeDecode();
-    const shared_i8 = sharedInt8Serves(se, rb);
-    const routed_i8 = rateGroupsInt8Serves(rb, routed_dec) and shared_i8;
+    const shared_i8 = !force_bf16 and sharedInt8Serves(se, rb);
+    const routed_i8 = !force_bf16 and rateGroupsInt8Serves(rb, routed_dec) and shared_i8;
     const rows = mlx.getShape(x)[0];
     const n = rows * topk;
     logEngaged(.prefill, rb, 0, 0);
