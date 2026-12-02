@@ -17,6 +17,7 @@ const mla = @import("dsv41_mla.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_snapshot = @import("dsv41_snapshot.zig");
+const loop_ops = @import("../tensor/loop_ops.zig");
 
 const A = sc_mod.A;
 const ci = sc_mod.ci;
@@ -42,6 +43,9 @@ pub const WarmScope = enum { all, mlx };
 pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
     dsv41_model.resetState(m);
     defer dsv41_model.resetState(m);
+    if (m.loop != null and (scope == .all or !m.onEngine())) {
+        try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
+    }
     var ids: [exl3.kernels.DECODE_ROWS_MAX]u32 = undefined;
     for (&ids, 0..) |*t, i| t.* = @intCast(i % m.cfg.vocab);
     // With decode on the engine, MLX runs no forward, so only the engine's decode widths are warmed.

@@ -115,8 +115,10 @@ pub const ForwardCtx = struct {
     batch_rope_offsets: ?mlx.mlx_array = null,
     /// The ids are still a lazy sample: an arch's host-side lookup keyed on them waits for `arch_state.flushDeferred`.
     lazy_ids: bool = false,
+    /// Served slot's thinking mode for recurrent-depth reasoning (LoopCD-Hidden): `null` for unserved warm/KLD/direct
+    /// forwards (treated as thinking-on when armed); `true`/`false` when stamped from `Slot.enable_thinking`.
+    enable_thinking: ?bool = null,
 };
-
 
 // ── The loaded model's operations: each dispatches over the arch the model was loaded as ──
 
@@ -133,7 +135,6 @@ pub fn defaultCtx(self: *Trunk) ForwardCtx {
         .arch_ctx = arch_state.ctxOf(&self.arch_state),
     };
 }
-
 
 /// The stream the sampler and the token arrays run on after a forward: the engine's for a load whose decode runs
 /// there, else the stream the model forwards on.

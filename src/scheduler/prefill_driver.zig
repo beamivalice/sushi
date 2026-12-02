@@ -779,6 +779,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             slot.ctx.vision_embeddings = slot.vision_embeddings.*;
             host.hooks.set_mrope(slot.ctx, slot.mrope.pos, slot.mrope.total, slot.mrope.delta);
             slot.ctx.capture_hidden = null;
+            slot.ctx.enable_thinking = slot.enable_thinking;
             if (slot.model.handle) |h| try host.hooks.release_group(arch_handle.trunk(h), slot.ctx);
 
             const owns_module_state = slot.model.handle != null and

@@ -69,16 +69,16 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         .{ "dspark top k", c.dspark.top_k },
         .{ "dspark rank", c.dspark.rank },
         .{ "dspark", @intFromBool(config.drafterOn()) },
-        .{ "expert layout", @intFromEnum(config.expert_layout) },
-        .{ "tile order", @intFromEnum(config.expert_tile_order) },
-        .{ "expert codebook", if (c.expert_dec) |dec| @intFromEnum(dec.codebook) else 0x100 },
-        .{ "expert window", if (c.expert_dec) |dec| @intFromEnum(dec.window) else 0x100 },
+        .{ "expert layout", @backingInt(config.expert_layout) },
+        .{ "tile order", @backingInt(config.expert_tile_order) },
+        .{ "expert codebook", if (c.expert_dec) |dec| @backingInt(dec.codebook) else 0x100 },
+        .{ "expert window", if (c.expert_dec) |dec| @backingInt(dec.window) else 0x100 },
         .{ "expert table", if (c.expert_dec) |dec| (dec.table orelse 0x100) else 0x100 },
         .{ "expert rate", config.expert_quant_rate.n },
         .{ "expert rates lo", @truncate(config.expert_quant_rates orelse 0) },
         .{ "expert rates hi", @truncate((config.expert_quant_rates orelse 0) >> 64) },
-        .{ "trunk codebook", if (c.trunk_dec) |dec| @intFromEnum(dec.codebook) else 0x100 },
-        .{ "trunk window", if (c.trunk_dec) |dec| @intFromEnum(dec.window) else 0x100 },
+        .{ "trunk codebook", if (c.trunk_dec) |dec| @backingInt(dec.codebook) else 0x100 },
+        .{ "trunk window", if (c.trunk_dec) |dec| @backingInt(dec.window) else 0x100 },
         .{ "trunk table", if (c.trunk_dec) |dec| (dec.table orelse 0x100) else 0x100 },
         .{ "trunk rate", if (config.trunk_quant_rate) |r| r.n else 0 },
         .{ "rate groups", @max(c.rate_groups, config.expert_rate_groups) },
@@ -104,6 +104,13 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         }) |f| d.addInt(f[0], f[1]);
     }
     for (recipe_env) |name| if (std.c.getenv(name)) |v| d.add(std.mem.span(name), std.mem.span(v));
+    if (config.loop.spec.isRequested() or config.loop.active) {
+        d.addInt("loop active", 1);
+        d.addInt("loop depth", if (config.loop.active) config.loop.depth else (config.loop.spec.depth orelse 0));
+        d.addInt("loop trained passes", config.loop.trained_passes);
+        d.addInt("loop cd armed", @intFromBool(config.loop.cd_omega != 0 or config.loop.spec.cd_omega != 0));
+        if (config.loop.spec.dir) |dir| d.add("loop dir", dir);
+    }
     shared.addRecipeEnv(&d);
     return d.hex();
 }

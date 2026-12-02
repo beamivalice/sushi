@@ -156,6 +156,7 @@ pub fn dsv41ModelStateBytes(entry: *model_registry_mod.LoadedModel) u64 {
 /// when the record holds points that are not on SSD.
 pub fn publishLive(sch: *Scheduler, slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, tokens: []const u32) void {
     const dsv = arch_handle.trunk(slot.model.handle orelse return).arch_state.dsv41.model orelse return;
+    if (dsv.loop) |lp| if (lp.cdArmed() and !slot.enable_thinking) return;
     const media = prefix_cache_mod.MediaStamp.of(slot.vision_key, slot.media_start);
     // With joined rows the commit reads the slot's own state, lent for it.
     const lent = dsv41_model.lendFor(dsv, if (slot.request) |*r| r.as(.dsv41) else null);

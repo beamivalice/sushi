@@ -20,6 +20,7 @@ const dsv41_prefix = @import("dsv41_prefix.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const thought_point = @import("dsv41_thought_point.zig");
 const dsv41_config = @import("dsv41_config.zig");
+const dsv41_loop = @import("dsv41_loop.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_snapshot = @import("dsv41_snapshot.zig");
@@ -336,7 +337,7 @@ const GroupTraits = struct {
         var ids: [max_rows][1]u32 = undefined;
         for (reqs, next_tokens, 0..) |req, t, i| {
             ids[i] = .{t};
-            segs[i] = .{ .request = req, .ids = &ids[i] };
+            segs[i] = .{ .request = req, .ids = &ids[i], .loop_cd = dsv41_loop.cdApplies(req.thinking, true) };
         }
         if (m.plans != null) {
             if (m.logits_fixed[0] != null) for (segs[0..n]) |sg| try m.makeRequestLogits(sg.request);
@@ -511,7 +512,7 @@ const GroupTraits = struct {
     ) !mlx.mlx_array {
         const n = reqs.len;
         var segs: [max_rows]dsv41_forward.Seg = undefined;
-        for (0..n) |i| segs[i] = .{ .request = reqs[i], .ids = seg_ids[i] };
+        for (0..n) |i| segs[i] = .{ .request = reqs[i], .ids = seg_ids[i], .loop_cd = dsv41_loop.cdApplies(reqs[i].thinking, true) };
         // On the plans each request's rows land in its own logits block (`[1, rows, vocab]`); in the wide region they
         // are views of the one joined array.
         if (scope.planned and m.logits_fixed[0] != null) for (segs[0..n]) |sg| try m.makeRequestLogits(sg.request);
@@ -630,6 +631,10 @@ pub fn batchedForward(
     arm: sched.BatchArm,
     hidden_rows: ?*?[]mlx.mlx_array,
 ) ![]mlx.mlx_array {
+    for (batch.*, ctxs) |slot, ctx| {
+        ctx.enable_thinking = slot.enable_thinking;
+        if (slotRequest(slot)) |r| r.thinking = slot.enable_thinking;
+    }
     return group_rt.batchedForward(sch, allocator, xfm, batch, next_tokens, ctxs, rope_offsets, arm, hidden_rows);
 }
 
@@ -679,16 +684,42 @@ pub fn commitsAtCull(slot: *const Slot) bool {
 pub const prepare_commit_label = "DeepSeek row marker";
 pub const cancelled_entry_label = "a DeepSeek entry";
 
+/// Non-thinking requests under an armed LoopCD-Hidden load (`cd_omega != 0`) bypass the prefix cache completely
+/// (lookup, write-through, live publish, and end-of-turn commit) so non-CD state never poisons thinking turns.
+fn skipLoopCdPrefix(dsv: *const dsv41_model.Model, slot: *const Slot) bool {
+    return if (dsv.loop) |lp| lp.cdArmed() and !slot.enable_thinking else false;
+}
+
 /// The cache holds a one-byte-a-token row marker for the model's rows when off Cooler (`!points_hold_state`).
 pub fn prepareCommit(slot: *Slot) !void {
     const xfm = arch_handle.trunk(slot.model.handle orelse return);
     const dsv = xfm.arch_state.dsv41.model orelse return;
+    if (skipLoopCdPrefix(dsv, slot)) return;
     if (dsv.onEngine()) return;
     try dsv41_prefix.markRows(&slot.cache, @import("dsv41_model.zig").stateStream(dsv));
 }
 
 pub fn publishLive(sch: *Scheduler, slot: *Slot, hc: *prefix_cache.HotPrefixCache, tokens: []const u32) void {
     thought_point.publishLive(sch, slot, hc, tokens);
+}
+
+pub fn commitOwn(
+    hc: *prefix_cache.HotPrefixCache,
+    slot: *Slot,
+    gen: ?*Generator,
+    _: []const u32,
+    cps: ?[]transformer.SSMCheckpoint,
+    _: usize,
+) bool {
+    const dsv = arch_handle.trunk(slot.model.handle orelse return false).arch_state.dsv41.model orelse return false;
+    if (!skipLoopCdPrefix(dsv, slot)) return false;
+    _ = hc.takeCommitMeta();
+    if (cps) |all| {
+        const alloc = if (gen) |g| (g.ssm_checkpoint_alloc orelse hc.allocator) else hc.allocator;
+        for (all) |*cp| cp.deinit(alloc);
+        alloc.free(all);
+    }
+    return true;
 }
 
 /// A restore point is the whole state, so a cancelled prefill with none restores as a miss.
@@ -701,6 +732,11 @@ pub fn cancelledNeedsCheckpoints() bool {
 /// On Cooler, reserves the state to the request's end before lookup so a restore asks the pool for nothing.
 pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     const dsv = xfm.arch_state.dsv41.model orelse return null;
+    if (slotRequest(slot)) |r| r.thinking = slot.enable_thinking;
+    if (skipLoopCdPrefix(dsv, slot)) {
+        if (slot.exec_phase == .prefilling) slot.exec_phase.prefilling.skip_prefix_cache = true;
+        return null;
+    }
     if (dsv.serves_rows) {
         // Nothing is lent at a lookup, so `restoreEnd` ends this lend by clearing it.
         std.debug.assert(dsv.bound == null);
@@ -857,6 +893,7 @@ pub fn writeThrough(
 ) bool {
     _ = entry_id;
     const dsv = arch_handle.trunk(slot.model.handle orelse return false).arch_state.dsv41.model orelse return false;
+    if (skipLoopCdPrefix(dsv, slot)) return true;
     const lent = lendSlot(slot);
     defer if (lent) |l| l.end();
     hc.commit_restored = slot.restored_disk;
@@ -891,6 +928,7 @@ test "an arch whose request state lives in the model restores into it under its 
     const m = try std.testing.allocator.create(@import("dsv41_model.zig").Model);
     defer std.testing.allocator.destroy(m);
     m.serves_rows = false;
+    m.loop = null;
     xfm.arch_state.dsv41.model = m;
     const target = sched.restoreTarget(&slot, &xfm).?;
     try std.testing.expectEqualStrings("[dsv41-prefix]", target.log_tag);
@@ -900,6 +938,73 @@ test "an arch whose request state lives in the model restores into it under its 
     xfm.arch_state.dsv41.model = null;
     try std.testing.expect(sched.restoreTarget(&slot, &xfm) == null);
     try std.testing.expect(!sched.commitsAtCull(&slot));
+}
+
+test "a non-thinking DeepSeek slot under armed LoopCD-Hidden bypasses prefix restore, write-through, live publish, and commitOwn" {
+    const gpa = std.testing.allocator;
+    var xfm = testTrunk("deepseek_v41");
+    var lm: model_registry.LoadedModel = undefined;
+    var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" });
+    slot.enable_thinking = false;
+    slot.exec_phase = .{ .prefilling = .{} };
+
+    const m = try gpa.create(dsv41_model.Model);
+    defer gpa.destroy(m);
+    m.serves_rows = false;
+    var lp: dsv41_model.Loop = .{
+        .meta = .{
+            .core_start = 1,
+            .core_end = 2,
+            .passes = 2,
+            .entry_rank = 4,
+            .dim = 64,
+            .hc = 4,
+            .lora_scale = 1.0,
+            .round = .trainer,
+            .control = false,
+            .entry_sha256 = @splat(0),
+            .has_core = false,
+            .has_coda = false,
+        },
+        .depth = 2,
+        .entries = &.{},
+        .core = &.{},
+        .coda = &.{},
+        .digest = 0xaaaa_aaaa_aaaa_aaaa,
+        .cd_omega = 0.5,
+    };
+    m.loop = &lp;
+    xfm.arch_state.dsv41.model = m;
+
+    // 1. restoreTarget returns null and marks prefilling skip_prefix_cache.
+    try std.testing.expect(sched.restoreTarget(&slot, &xfm) == null);
+    try std.testing.expect(slot.exec_phase.prefilling.skip_prefix_cache);
+
+    // 2. writeThrough returns true (no-op) without touching prefix cache or live points.
+    var hc = prefix_cache.HotPrefixCache.init(gpa, 1 << 20);
+    defer hc.deinit();
+    var entry_id: ?u64 = null;
+    const prompt = [_]u32{ 1, 2, 3, 4 };
+    try std.testing.expect(writeThrough(&hc, &slot, &entry_id, &prompt, .{}, &.{}, true, undefined));
+    try std.testing.expectEqual(@as(usize, 0), hc.entries.items.len);
+    try std.testing.expect(!dsv41_prefix.liveOf(&hc).ready);
+
+    // 3. publishLive returns early without populating live record or touching scheduler.
+    var sch = Scheduler.initForTest(std.testing.io, gpa);
+    publishLive(&sch, &slot, &hc, &prompt);
+    try std.testing.expect(!dsv41_prefix.liveOf(&hc).ready);
+
+    // 4. commitOwn consumes staged meta, frees any SSM checkpoints without leaking, and returns true.
+    hc.commit_restored = .{ .id = 1, .rows = 4 };
+    const cps = try gpa.alloc(transformer.SSMCheckpoint, 1);
+    cps[0] = .{ .pos = 4, .layers = try gpa.alloc(@import("../ssm_cache.zig").SSMCacheEntrySnapshot, 0) };
+    try std.testing.expect(commitOwn(&hc, &slot, null, &prompt, cps, prompt.len));
+    try std.testing.expect(hc.commit_restored == null);
+    try std.testing.expectEqual(@as(usize, 0), hc.entries.items.len);
+
+    // 5. Contrast: a thinking slot under armed LoopCD-Hidden does NOT skip commitOwn (returns false).
+    slot.enable_thinking = true;
+    try std.testing.expect(!commitOwn(&hc, &slot, null, &prompt, null, prompt.len));
 }
 
 test "a DeepSeek slot with no DSpark round ticks alone or joins as plain, and two drafting slots of the same model join for grouped DSpark" {
@@ -932,7 +1037,7 @@ test "streamed DeepSeek coolerRows joins rows when the expert cache holds at lea
     try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(8, 2, 4, 16));
     try std.testing.expectEqual(@as(usize, 3), sched.streamedRowsCap(8, 2, 6, 16));
     try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(8, 2, 3, 16));
-    var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .cooler = .{ .for_test = true }};
+    var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .cooler = .{ .for_test = true } };
     cfg.dsv41 = try dsv41_config.releaseStqForTest();
     // Unset or tight streamed cache (< 2 * top_k; release top_k == 6) stays exclusive (1 row).
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);

@@ -21,6 +21,8 @@ const model_weights = @import("../model_weights.zig");
 const exl3 = @import("sushi_exl3");
 const expert_usage = @import("../expert_usage.zig");
 const store_mod = @import("dsv41_store.zig");
+const loop_mod = @import("dsv41_loop.zig");
+const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const tp = @import("../tp.zig");
 
@@ -267,6 +269,7 @@ pub const SharedOp = union(enum) {
 };
 
 pub fn sharedBank(ly: *const Layer) ?exl3.rate_groups.SharedExpert {
+    if (sharedLora(ly)) return null;
     const q = [3]Stq{ ly.shared[0].stq orelse return null, ly.shared[1].stq orelse return null, ly.shared[2].stq orelse return null };
     return .{ .bank = .{ .gate = q[0].p, .up = q[1].p, .down = q[2].p }, .dec = q[0].dec, .lane = if (ly.shared_lane) |*l| l else null };
 }
@@ -277,6 +280,7 @@ pub fn sharedFused(sc: *Scope, sl: SharedLayer, h: A) !?A {
     const rows = dim(h, 0);
     if (sl.tap != null or rows > exl3.kernels.DECODE_ROWS_MAX) return null;
     const ly = sl.ly;
+    if (sharedLora(ly)) return null;
     const q = [3]Stq{ ly.shared[0].stq orelse return null, ly.shared[1].stq orelse return null, ly.shared[2].stq orelse return null };
     const r: c_int = @intCast(rows);
     const zero_ids: [exl3.kernels.DECODE_ROWS_MAX]i32 = @splat(0);
@@ -290,15 +294,50 @@ pub fn sharedFused(sc: *Scope, sl: SharedLayer, h: A) !?A {
 }
 
 pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
-    if (try sharedFused(sc, sl, h)) |y| return y;
     const ly = sl.ly;
-    var pair: [2]A = .{ none, none };
-    const shared = try Lin.applyShared(sc, h, &.{ &ly.shared[0], &ly.shared[1] }, &pair);
-    const g = if (shared) pair[0] else try ly.shared[0].apply(sc, h);
-    const u = if (shared) pair[1] else try ly.shared[1].apply(sc, h);
+    const ll: ?*const LayerLora = if (sharedLora(ly)) ly.lora.? else null;
+    if (ll == null) {
+        if (try sharedFused(sc, sl, h)) |y| return y;
+        var pair: [2]A = .{ none, none };
+        const shared = try Lin.applyShared(sc, h, &.{ &ly.shared[0], &ly.shared[1] }, &pair);
+        const g = if (shared) pair[0] else try ly.shared[0].apply(sc, h);
+        const u = if (shared) pair[1] else try ly.shared[1].apply(sc, h);
+        const act = try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
+        if (sl.tap) |t| try t.input(t.ctx, sl.li, .shared_act, act);
+        return ly.shared[2].apply(sc, act);
+    }
+    const l = ll.?;
+    var g: A = none;
+    var u: A = none;
+    if (l.ffn_in_stack) |stk| {
+        const dt = mlx.mlx_array_dtype(h);
+        const p0 = l.sh[0].?;
+        const p1 = l.sh[1].?;
+        var msc = sc.child();
+        defer msc.deinit();
+        const mid = try msc.keep(try loop_ops.loraDown(sc.s, h, stk.a_t));
+        const mid0 = try msc.slice(mid, -1, 0, stk.r0);
+        const mid1 = try msc.slice(mid, -1, stk.r0, stk.r0 + stk.r1);
+        const hf = if (p0.round == .trainer or p1.round == .trainer) try msc.astype(h, .float32) else none;
+        {
+            var bsc = sc.child();
+            defer bsc.deinit();
+            const base0 = try ly.shared[0].apply(&bsc, if (p0.round == .trainer) hf else h);
+            g = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base0, mid0, p0.b, p0.scale, p0.round, dt));
+        }
+        {
+            var bsc = sc.child();
+            defer bsc.deinit();
+            const base1 = try ly.shared[1].apply(&bsc, if (p1.round == .trainer) hf else h);
+            u = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base1, mid1, p1.b, p1.scale, p1.round, dt));
+        }
+    } else {
+        g = try linLora(sc, &ly.shared[0], h, l.sh[0]);
+        u = try linLora(sc, &ly.shared[1], h, l.sh[1]);
+    }
     const act = try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
     if (sl.tap) |t| try t.input(t.ctx, sl.li, .shared_act, act);
-    return ly.shared[2].apply(sc, act);
+    return linLora(sc, &ly.shared[2], act, l.sh[2]);
 }
 
 /// Where a layer's routed experts come from: stacked banks in memory, or the expert stream.
@@ -324,6 +363,8 @@ pub const Experts = union(enum) {
         /// Experts layer `layer` is expected to pick, read into its pool before its chain is queued: for each of `rows` rows,
         /// `n` ranked candidates with the predicted pick score of each, of which the first `m` the pool lacks are read.
         prefetch: ?*const fn (ctx: *anyopaque, layer: usize, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) void = null,
+        /// Visit-indexed variant of `prefetch` used under `--loop` when a visit schedule is active.
+        prefetch_visit: ?*const fn (ctx: *anyopaque, visit: usize, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) void = null,
         /// Whether `prefetch` would keep a prediction for `layer`; where not, none is computed.
         can_prefetch: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
         /// Decode widths: the routed chain queued before the host knows the picks, checked one layer late.
@@ -405,7 +446,90 @@ pub const Layer = struct {
     top_k: usize,
     /// wq_a and wkv (and a ratio-1 compressor's wkv) stacked into one bank: they all project the attention input.
     in_shared: ?exl3.linear.Shared = null,
+    /// `--loop`: the adapter this layer runs in the current pass (`runLayers` sets it); null runs the stock layer.
+    lora: ?*const LayerLora = null,
 };
+
+pub const LoraPair = loop_ops.LoraPair;
+
+/// Pre-stacked shared-input LoRA down-projection `[r0 + r1, dim]` (`wq_a`+`wkv` or `shexp_w1`+`shexp_w3`).
+pub const StackedDown = struct {
+    a_t: A,
+    r0: usize,
+    r1: usize,
+};
+
+/// One layer's Cooler-native LoRA adapters in one role of the loop (core passes >= 1, or coda).
+/// Null where a site is not adapted or its B is all zero, keeping the stock path bit-identical.
+pub const LayerLora = struct {
+    q: ?LoraPair = null,
+    kv: ?LoraPair = null,
+    qb: ?LoraPair = null,
+    oa: ?LoraPair = null,
+    o: ?LoraPair = null,
+    sh: [3]?LoraPair = .{ null, null, null },
+    attn_in_stack: ?StackedDown = null,
+    ffn_in_stack: ?StackedDown = null,
+
+    pub fn attnIn(self: *const LayerLora) bool {
+        return self.q != null or self.kv != null;
+    }
+    pub fn out(self: *const LayerLora) bool {
+        return self.oa != null or self.o != null;
+    }
+    pub fn shared(self: *const LayerLora) bool {
+        return self.sh[0] != null or self.sh[1] != null or self.sh[2] != null;
+    }
+};
+
+/// Pre-prepared Cooler workspace entry buffers for one pass slot (`gs` pre-baked as `tanh(gs)` in f32).
+pub const EntryW = struct {
+    bufs: loop_ops.EntryBuffers,
+    zero: bool,
+};
+
+pub fn toOpsRound(r: loop_mod.Round) loop_ops.Round {
+    return switch (r) {
+        .trainer => .trainer,
+        .sushi => .sushi,
+    };
+}
+
+/// Whether layer `ly` runs an adapted shared expert this pass: fused chains that fold the shared expert into
+/// routed launches have no insertion point for its deltas, so it runs unfused.
+pub fn sharedLora(ly: *const Layer) bool {
+    return if (ly.lora) |ll| ll.shared() else false;
+}
+
+/// `lin` over `x` with its fused Cooler LoRA delta (`loraAddInto`, 0-B in-place when sole-owned & same dtype).
+pub fn linLora(sc: *Scope, lin: *const Lin, x: A, pair: ?LoraPair) !A {
+    const p = pair orelse return lin.apply(sc, x);
+    if (p.zero or p.scale == 0.0) return lin.apply(sc, x);
+    const dt = mlx.mlx_array_dtype(x);
+    var bsc = sc.child();
+    defer bsc.deinit();
+    const base = try lin.apply(&bsc, if (p.round == .trainer) try bsc.astype(x, .float32) else x);
+    var lp = p;
+    lp.out_dtype = dt;
+    return sc.keep(try loop_ops.loraAddInto(sc.s, base, x, lp));
+}
+
+/// The site of `lin` over `x` with `pair` (null: `stock`, the projection the stock path made): a `trainer` pair
+/// takes its base from the f32 input so `(base_f32 + scale * delta)` rounds once to `dtype(x)`.
+pub fn loraSite(sc: *Scope, lin: *const Lin, x: A, stock: A, pair: ?LoraPair) !A {
+    const p = pair orelse return stock;
+    if (p.zero or p.scale == 0.0) return stock;
+    const dt = mlx.mlx_array_dtype(x);
+    var lp = p;
+    lp.out_dtype = dt;
+    if (p.round == .trainer) {
+        var bsc = sc.child();
+        defer bsc.deinit();
+        const base = try lin.apply(&bsc, try bsc.astype(x, .float32));
+        return sc.keep(try loop_ops.loraAddInto(sc.s, base, x, lp));
+    }
+    return sc.keep(try loop_ops.loraAdd(sc.s, stock, x, lp));
+}
 
 pub const EngramLayer = struct {
     layer: usize,
@@ -795,6 +919,7 @@ pub const Unresolved = struct {
     /// The router logits of layer `pred_layer` over this layer's router input, for the expert prefetch.
     pred: A = none,
     pred_layer: usize = 0,
+    pred_visit: usize = 0,
     kept: exl3.rate_groups.Kept = .{},
 
     pub fn deinit(self: *Unresolved) void {
@@ -1006,6 +1131,8 @@ pub const Shared = struct {
     index_arrays: [8]A = @splat(none),
     index_len: usize = 0,
     slot: u8 = 0,
+    /// Current logical visit index in the forward pass (`li` when loop is off).
+    visit: usize = 0,
 
     /// `indexArray` once per distinct `spec` in the pass; the array is the pass's, not the scope's.
     pub fn index(self: *Shared, sc: *Scope, spec: IndexKey) !A {
@@ -1849,8 +1976,8 @@ pub fn logMemory(gpa: std.mem.Allocator, owned: []const A, dspark: ?*const Dspar
     }.of;
     const a = memoryAudit(gpa, owned, dspark) catch |e| return log.warn("[dsv41-mem] audit failed: {s}\n", .{@errorName(e)});
     log.info("[dsv41-mem] owned {d:.2} GB in {d} regions (built here: DSpark storage {d:.2}, f32 widenings {d:.2}, shared stacks {d:.2}), MLX-owned weights {d:.2} GB in {d} arrays ({d} of 1 MiB or more), in the engine's pool {d:.4} GB in {d} arrays, refused {d}\n", .{
-        gb(model_mod.owned_bytes.load(.monotonic)), model_weights.ownedRegionCount(), gb(built.ragged), gb(built.widened),                        gb(built.stacks),
-        gb(a.mlx_bytes),                            a.mlx_arrays,                 a.mlx_large,      gb(a.pool_bytes),
-        a.pool_arrays,                              model_mod.refused_imports.load(.monotonic),
+        gb(model_mod.owned_bytes.load(.monotonic)), model_weights.ownedRegionCount(), gb(built.ragged), gb(built.widened), gb(built.stacks),
+        gb(a.mlx_bytes),                            a.mlx_arrays,                     a.mlx_large,      gb(a.pool_bytes),  a.pool_arrays,
+        model_mod.refused_imports.load(.monotonic),
     });
 }

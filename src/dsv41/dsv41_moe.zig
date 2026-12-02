@@ -16,6 +16,7 @@ const plan_api = @import("../tensor/plan/plan_api.zig");
 const tp = @import("../tp.zig");
 const prefetch_mod = @import("../expert_stream/prefetch.zig");
 const prefetch_cand_max = prefetch_mod.Prefetcher.cand_max;
+const loop_mod = @import("dsv41_loop.zig");
 const w_mod = @import("dsv41_weights.zig");
 
 const A = sc_mod.A;
@@ -81,6 +82,8 @@ pub const MoeCtx = struct {
     trace: ?*Trace,
     tap: ?TapSink,
     profile: ?*Profile,
+    loop_meta: ?loop_mod.Meta = null,
+    loop_depth: usize = 1,
 
     pub fn scope(self: MoeCtx) Scope {
         return .{ .a = self.gpa, .s = self.s, .rows = self.rows, .prefill_int8 = self.prefill_int8 };
@@ -322,7 +325,7 @@ pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: b
 /// into `x1` by `sf`): the new stream, or null where they do not apply.
 pub fn ffnDecode(sc: *Scope, ctx: MoeCtx, li: usize, h: A, x1: A, mix: *HcMix) !?A {
     const c = ctx.cfg;
-    if (tp.on() or c.expert_dec != null or ctx.tap != null or !ctx.fusedOn(sc) or dim(h, 0) != 1 or !kernels.moeDecodeFits(c.dim, c.moe_inter)) return null;
+    if (tp.on() or c.expert_dec != null or ctx.tap != null or !ctx.fusedOn(sc) or dim(h, 0) != 1 or !kernels.moeDecodeFits(c.dim, c.moe_inter) or w_mod.sharedLora(&ctx.layers[li])) return null;
     const sh = sharedQuant(&ctx.layers[li]) orelse return null;
     const r = try router(sc, ctx, li, h, none, mix, false);
     const sf = try mix.splitOnce(sc, c);
@@ -559,7 +562,7 @@ pub fn foldsExpand(ctx: MoeCtx, sh: *const Shared, li: usize, x1: A) bool {
         (sh.spec_on or (residentLayer(ctx, li) and ctx.layers[li].shared[0].stq != null)) and ctx.experts.* == .hook
     else
         ctx.dspark != null and ctx.layers[li].shared[0].stq != null;
-    return !tp.on() and ctx.fused and mlx.streamIsGpu(ctx.s) and resident_or_dspark and sh.img.ctx == null and ctx.cfg.expert_dec != null and
+    return !tp.on() and !w_mod.sharedLora(&ctx.layers[li]) and ctx.fused and mlx.streamIsGpu(ctx.s) and resident_or_dspark and sh.img.ctx == null and ctx.cfg.expert_dec != null and
         rows <= exl3.kernels.DECODE_ROWS_MAX and ctx.trace == null and ctx.tap == null and ctx.prof(rows) == null and
         kernels.hcExpandServes(x1) and mlx.mlx_array_dtype(x1) == ctx.act;
 }
@@ -583,7 +586,7 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
             .hook => |hk| hk,
         };
         if (sh.spec_on) {
-            const target = prefetchTarget(ctx, li, dim(h, 0));
+            const target = prefetchTarget(ctx, sh, li, dim(h, 0));
             // Submitted ahead of the chain, with the picks, so the host's read of it waits for nothing but the router.
             // Without a prediction the host reads the picks only after the next layer is submitted: they leave with this layer's.
             const pred = if (target) |j| try predictLogits(sc, ctx, h, j) else none;
@@ -598,6 +601,7 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
             if (pred.ctx != null) {
                 sh.spec.?.pred = sc.out(pred);
                 sh.spec.?.pred_layer = target.?;
+                sh.spec.?.pred_visit = sh.visit + ctx.prefetch_lead_rows;
             }
             return out;
         }
@@ -608,8 +612,8 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
         if (early and !(mlx.engine.isStream(ctx.s) and residentLayer(ctx, li))) try w_mod.submitWith(r.idx, ride);
         // A wide chunk's shared expert rides the routed launches when the trellis chain takes it there, and so does a
         // resident layer's at decode widths: no host read of its picks waits for a chain of its own to hide behind.
-        const wide = ctx.tap == null and ctx.shared_fold and dim(h, 0) > exl3.kernels.DECODE_ROWS_MAX and ly.shared[0].stq != null;
-        const rides = !wide and ctx.tap == null and pf == null and ly.shared[0].stq != null and residentLayer(ctx, li);
+        const wide = !w_mod.sharedLora(ly) and ctx.tap == null and ctx.shared_fold and dim(h, 0) > exl3.kernels.DECODE_ROWS_MAX and ly.shared[0].stq != null;
+        const rides = !w_mod.sharedLora(ly) and !wide and ctx.tap == null and pf == null and ly.shared[0].stq != null and residentLayer(ctx, li);
         const sy: SharedOp = if (wide) .{ .layer = ctx.sharedLayer(li, null) } else if (rides) .{ .layer = ctx.sharedLayer(li, expand) } else .{ .array = try w_mod.sharedExpert(sc, ctx.sharedLayer(li, null), h) };
         if (sy == .array) {
             if (early) try w_mod.submit(sy.array);
@@ -642,16 +646,26 @@ pub fn specCapReached(rollbacks: usize, limit: usize, li: usize) bool {
 }
 
 /// The layer whose picks layer `li`'s router input is used to predict, or null where nothing is prefetched.
-pub fn prefetchTarget(ctx: MoeCtx, li: usize, rows: usize) ?usize {
+pub fn prefetchTarget(ctx: MoeCtx, sh: *const Shared, li: usize, rows: usize) ?usize {
     const hk = switch (ctx.experts.*) {
         .resident => return null,
         .hook => |hk| hk,
     };
     if (hk.prefetch == null or rows < 2 or rows > NARROW_ROWS) return null;
     const lead: usize = ctx.prefetch_lead_rows;
-    if (lead == 0 or li + lead >= ctx.cfg.layers) return null;
-    if (hk.can_prefetch) |can| if (!can(hk.ctx, li + lead)) return null;
-    return li + lead;
+    const target: usize = if (ctx.loop_meta) |mt|
+        (if (ctx.loop_depth > 1)
+            loop_mod.prefetchLayer(mt, ctx.cfg.layers, ctx.loop_depth, sh.visit, lead) orelse return null
+        else if (lead == 0 or li + lead >= ctx.cfg.layers)
+            return null
+        else
+            li + lead)
+    else if (lead == 0 or li + lead >= ctx.cfg.layers)
+        return null
+    else
+        li + lead;
+    if (hk.can_prefetch) |can| if (!can(hk.ctx, target)) return null;
+    return target;
 }
 
 /// Layer `j`'s router logits over `h`, the input of an earlier layer's router: the stream drifts slowly enough that
@@ -686,6 +700,10 @@ fn issuePrefetch(ctx: MoeCtx, u: *const Unresolved) !void {
     var cand: [16 * prefetch_cand_max]u16 = undefined;
     var score: [16 * prefetch_cand_max]f32 = undefined;
     for (0..rows) |r| rankPicks(logits[r * E ..][0..E], bias, pen, cand[r * n ..][0..n], score[r * n ..][0..n]);
+    if (ctx.loop_depth > 1) if (hk.prefetch_visit) |pf_visit| {
+        pf_visit(hk.ctx, u.pred_visit, cand[0 .. rows * n], score[0 .. rows * n], rows, n, ctx.prefetch_m);
+        return;
+    };
     prefetch(hk.ctx, u.pred_layer, cand[0 .. rows * n], score[0 .. rows * n], rows, n, ctx.prefetch_m);
 }
 

@@ -67,6 +67,10 @@ pub const WideArms = struct {
     expand_fused: bool,
     engram_fused: bool,
     grouped_heads: bool,
+    /// Extra core window rings held per request when `--loop` runs at depth > 1 (`(depth - 1) * core_len`), 0 when off.
+    loop_extra_layers: u32 = 0,
+    /// Resident device bytes held by attached `--loop` entry and LoRA weights, 0 when off.
+    loop_resident_bytes: u64 = 0,
 
     /// The served kernels' arms: a matrix-unit GPU with its fused kernels on.
     pub const kernels: WideArms = .{ .expand_fused = true, .engram_fused = true, .grouped_heads = true };
@@ -78,7 +82,6 @@ pub const WideArms = struct {
 };
 
 /// Who asked for decode on MLX instead of the engine of our own.
-
 pub const Config = struct {
     /// DeepSeek's recommended serving for V4.1-Flash: a 1M window and a generation budget of at least 256K.
     pub fn serveDefaults(comptime D: type) D {
@@ -152,6 +155,21 @@ pub const Config = struct {
     /// The wide forward's arms the shape sum bills (`dsv41_wide_bytes`): what the parse predicts for this GPU until
     /// the load records its own (`dsv41_model.setFused`). Null only for a config no parse made.
     wide_arms: ?WideArms = null,
+
+    pub fn loopExtraLayers(self: *const Config) u32 {
+        return if (self.wide_arms) |wa| wa.loop_extra_layers else 0;
+    }
+
+    pub fn loopResidentBytes(self: *const Config) u64 {
+        return if (self.wide_arms) |wa| wa.loop_resident_bytes else 0;
+    }
+
+    pub fn setLoopStats(self: *Config, extra_layers: u32, resident_bytes: u64) void {
+        var wa = self.wide_arms orelse WideArms.kernels;
+        wa.loop_extra_layers = extra_layers;
+        wa.loop_resident_bytes = resident_bytes;
+        self.wide_arms = wa;
+    }
 
     pub fn isDsparkTarget(self: *const Config, l: usize) bool {
         for (self.dspark.targets[0..self.dspark.n_targets]) |t| if (t == l) return true;

@@ -43,6 +43,15 @@ pub fn loopExtraRingBytes(c: *const dsv41_config.Config, extra_layers: usize) u6
     return loopExtraRingBytesWith(c, extra_layers, c.dspark.block > 0);
 }
 
+fn activeExtraLayers(config: *const model_mod.ModelConfig, c: *const dsv41_config.Config) usize {
+    return if (config.loop.active) c.loopExtraLayers() else 0;
+}
+
+fn fixedWithLoop(config: *const model_mod.ModelConfig, c: *const dsv41_config.Config) u64 {
+    const drafts = config.drafterOn();
+    return c.stateFixedBytes(drafts) +| loopExtraRingBytesWith(c, activeExtraLayers(config, c), drafts);
+}
+
 /// The restore points a DeepSeek prefill holds in RAM while it runs: with a RAM tier the capped list plus the copy
 /// taken before a thin, each a full copy of the state at most `seq` tokens deep; SSD-first only what is in flight to
 /// the tier. Zero with no prefix cache at all.
@@ -51,12 +60,13 @@ pub fn checkpointReserve(config: *const model_mod.ModelConfig, seq: u64, chunk: 
     const base = bills_policy.launchCheckpointStride(config);
     const stride = bills_ledger.walkStride(config, base, chunk);
     if (stride == 0) return 0;
-    const one = c.stateFixedBytes(config.drafterOn()) +| seq *| c.stateBytesPerToken();
+    const fixed = fixedWithLoop(config, &c);
+    const one = fixed +| seq *| c.stateBytesPerToken();
     // SSD-first, a point the tier takes shares the request's rows and leaves RAM as the writer copies it: what is in
     // flight is the writer's bounded host buffer, and the fixed rings each point copies; the deepest few of those
     // stay in RAM as the next turn's rollback points (`dsv41_prefix.Live`).
     if (seq >= kv_disk_cache.MIN_PERSIST_TOKENS and prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config)))
-        return @min(bills_server_state.disk_writer_permit_bytes, one) +| (1 + @as(u64, dsv41_prefix.live_point_cap)) *| c.stateFixedBytes(config.drafterOn());
+        return @min(bills_server_state.disk_writer_permit_bytes, one) +| (1 + @as(u64, dsv41_prefix.live_point_cap)) *| fixed;
     const held = @min(@as(u64, dsv41_prefix.checkpointMax(bills_server_state.ssm_checkpoint_max)), seq / stride + 1) + 1;
     return held *| one;
 }
@@ -68,7 +78,7 @@ pub fn requestBill(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u
     const c = config.dsv41 orelse return null;
     // The row stores are made at the request's last row, so it holds them whole from its first chunk on.
     const engine = @import("../cooler_side.zig").onEngine(config);
-    const held = c.stateReservedBytes(engine, @as(u64, seq) +| max_tokens) +| c.stateFixedBytes(config.drafterOn());
+    const held = c.stateReservedBytes(engine, @as(u64, seq) +| max_tokens) +| fixedWithLoop(config, &c);
     // The cap a forward runs under (`Config.forwardCap`) is its bill. The prefill's comes out of the decoder pools it
     // may release or already holds lent (`bills_policy.lendableBytes`, `dsv41_borrow`); a decode forward's never does, and the
     // last runs at the reply's end, its verify block past it. On MLX the decode pool is parked beside either. On a
@@ -96,7 +106,7 @@ pub fn commitBytes(config: *const model_mod.ModelConfig, prompt_len: usize, max_
     if (!@import("../cooler_side.zig").onEngine(config) or !c.widthExactLayout()) return null;
     const joins = config.expert_resident or sched.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, 2) > 1;
     if (!joins) return null;
-    return c.stateReservedBytes(true, @as(u64, prompt_len) +| max_tokens) +| c.stateFixedBytes(config.drafterOn());
+    return c.stateReservedBytes(true, @as(u64, prompt_len) +| max_tokens) +| fixedWithLoop(config, &c);
 }
 
 pub fn transientReserve(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, seq: u64) ?u64 {
@@ -147,7 +157,7 @@ pub fn sessionBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
 pub fn slotRing(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
     _ = kv_bits;
     const c = config.dsv41 orelse return null;
-    return c.stateFixedBytes(config.drafterOn());
+    return fixedWithLoop(config, &c);
 }
 
 pub fn neutralChunkWidth(config: *const model_mod.ModelConfig) ?u32 {
@@ -157,7 +167,7 @@ pub fn neutralChunkWidth(config: *const model_mod.ModelConfig) ?u32 {
 pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
     _ = kv_bits;
     const c = config.dsv41 orelse return null;
-    return dsv41_prefix.diskBytesPerToken(&c, config.drafterOn());
+    return dsv41_prefix.diskBytesPerTokenWithExtra(&c, config.drafterOn(), activeExtraLayers(config, &c));
 }
 
 /// DeepSeek's request bill grows with the prompt (the indexer's scores), so off-ledger auto-context searches its
@@ -165,7 +175,6 @@ pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
 pub fn requestBillContextUpper(config: *const model_mod.ModelConfig) ?u32 {
     return @max(config.contextCap(), bills_policy.memoryContextForMargined(config.defaultContext()));
 }
-
 
 /// The width line of the load log: DeepSeek starts at its own prefill width and says when memory sized it down.
 pub fn prefillChunkLoadLine(config: *const model_mod.ModelConfig, buf: []u8, pinned: u32, launch: usize) ?[]const u8 {
@@ -230,7 +239,8 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const slack: u64 = if (drafts) dsv41_config.ring_slack else 0;
     const win_ring_bytes = pool_class.poolBytes(@intCast((@as(u64, c.window) + slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
     const ds_ring_bytes = pool_class.poolBytes(@intCast(@as(u64, c.window) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
-    const live_rings = @as(u64, c.layers) *| win_ring_bytes +| (if (drafts) @as(u64, c.n_mtp) *| ds_ring_bytes else 0);
+    const live_rings = @as(u64, c.layers) *| win_ring_bytes +| (if (drafts) @as(u64, c.n_mtp) *| ds_ring_bytes else 0) +|
+        loopExtraRingBytesWith(&c, activeExtraLayers(config, &c), drafts);
     var pend_slot_bytes: u64 = 0;
     var owners_fixed: u64 = 0;
     var max_r: u64 = 1;
@@ -247,6 +257,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     }
     if (drafts) {
         owners_fixed +|= pool_class.poolBytes(@intCast(@as(u64, dsv41_config.ring_slack) * @as(u64, c.dspark.n_targets) * @as(u64, c.dim) * dsv41_config.act_bytes));
+        owners_fixed +|= loopExtraRingBytesWith(&c, activeExtraLayers(config, &c), true);
     }
     owners_fixed +|= win_ring_bytes;
     if (max_r > 1) {
