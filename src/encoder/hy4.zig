@@ -982,14 +982,9 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
         if (g.experts != cfg.experts) return error.Hy4ExpertLayout;
     }
 
-    try io_util.makeDirPath(io, opts.out_dir);
-    var out = try cwd.openDir(io, opts.out_dir, .{ .iterate = true });
+    var out = try pack.openOutputDir(io, opts.out_dir, opts.resuming);
     defer out.close(io);
-    {
-        var it = out.iterate();
-        if (try it.next(io) != null and !opts.resuming) return error.OutputNotEmpty;
-    }
-    if (opts.resuming) if (out.statFile(io, "config.json", .{})) |_| return error.ResumePackComplete else |_| {};
+    if (opts.resuming and !try pack.hasPublishedShard(io, out)) return error.ResumeNothingToResume;
 
     const index_raw = src_dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch try a.dupe(u8, "");
     defer a.free(index_raw);
@@ -2330,4 +2325,83 @@ test "hy4 convert: --resume across the two orders is refused by name, in both di
     try testing.expectError(error.ResumeTileOrderMismatch, run(a, io, cut, null));
     cut.out_dir = paths[2];
     try testing.expectError(error.ResumeTileOrderMismatch, runLayout(a, io, cut, null, false));
+}
+
+test "hy4 convert: --resume into a missing, empty, or shardless --out refuses with ResumeNothingToResume and creates nothing" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    var src_dir = try tmp.dir.openDir(io, "src", .{});
+    defer src_dir.close(io);
+    const cfg_json =
+        \\{"architectures":["HYV4FlashForConditionalGeneration"],"model_type":"hy_v4_flash","dtype":"bfloat16",
+        \\"image_token_id":120120,"image_start_token_id":120118,"image_end_token_id":120119,"image_newline_token_id":120121,
+        \\"spatial_merge_size":2,
+        \\"dfly_num_hidden_layers":1,"dfly_target_kv_layers":[0],"dfly_target_index_layer":[0],
+        \\"dfly_mask_token_id":100,"speculative_config":{"method":"dfly","num_speculative_tokens":5},
+        \\"text_config":{"model_type":"hy_v4_flash","vocab_size":1024,"hidden_size":128,"num_hidden_layers":1,
+        \\"bos_token_id":1,"eos_token_id":2,"pad_token_id":0,"rms_norm_eps":1e-5,
+        \\"max_position_embeddings":4096,"hidden_act":"silu","attention_bias":false,"tie_word_embeddings":false,
+        \\"layer_types":["deepseek_sparse_attention"],"swa_pattern":[0],"indexer_types":["full"],"mlp_layer_types":["dense"],
+        \\"first_k_dense_replace":1,"intermediate_size":256,
+        \\"use_mla":true,"gated_mla":true,"gating_type":"elementwise","learnable_sink":true,"sandwich_norm":true,"qk_norm":true,
+        \\"num_attention_heads":2,"num_key_value_heads":2,"swa_num_attention_heads":2,
+        \\"q_lora_rank":64,"kv_lora_rank":64,"qk_nope_head_dim":32,"qk_rope_head_dim":32,"qk_head_dim":64,"v_head_dim":64,
+        \\"swa_qk_nope_head_dim":32,"swa_qk_rope_head_dim":32,"swa_qk_head_dim":64,"swa_v_head_dim":64,
+        \\"sliding_window":64,"window_size":[63,0],
+        \\"rope_parameters":{"sliding_attention":{"rope_type":"default","rope_theta":10000,"mrope_interleaved":true,"mrope_section":[6,5,5]},
+        \\"deepseek_sparse_attention":{"rope_type":"default","rope_theta":10000000,"mrope_interleaved":true,"mrope_section":[6,5,5]}},
+        \\"use_dsa":true,"use_compressed_indexer":true,"compressed_indexer_num_attention_heads":2,"compressed_indexer_head_dim":32,
+        \\"compressed_indexer_compress_ratio":4,"compressed_indexer_group_topk":8,"compressed_indexer_candidate_topk":32,
+        \\"compressed_indexer_key_pooling":"gated","compressed_indexer_skip_fine_select":true,"index_n_heads":2,"index_head_dim":32,"index_topk":32,
+        \\"n_routed_experts":2,"num_experts_per_tok":1,"n_shared_experts":1,"moe_intermediate_size":128,"routed_expert_hidden_size":128,
+        \\"moe_router_use_sigmoid":true,"moe_router_enable_expert_bias":true,"norm_topk_prob":true,"n_group":1,"topk_group":1,
+        \\"routed_scaling_factor":1.0,"swiglu_limit":10.0,
+        \\"enable_ihc":true,"hc_mult":4,"hc_eps":1e-6,"hc_magnitude":2.0,"enable_lm_head_fp32":true,"num_nextn_predict_layers":0,
+        \\"engram_layer_ids":[1],"engram_max_ngram_size":2,"engram_n_head_per_ngram":1,"engram_n_embed_per_ngram":32,
+        \\"engram_pad_id":0,"engram_seed":0,"engram_vocab_size":[101],
+        \\"engram_layer_head_vocab_sizes":{"1":[[101]]}}}
+    ;
+    try src_dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    var sb = pack.ShardBuilder.init(a);
+    defer sb.deinit();
+    const dummy: [16]u8 = @splat(0);
+    try sb.add("model.embed_tokens.weight", "BF16", &.{ 2, 4 }, &dummy);
+    try sb.flush(io, src_dir, "model.safetensors", &.{});
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const model_dir = try std.fmt.allocPrint(a, "{s}/src", .{root});
+    defer a.free(model_dir);
+
+    const missing = try std.fmt.allocPrint(a, "{s}/missing", .{root});
+    defer a.free(missing);
+    const base_opts: Options = .{ .model_dir = model_dir, .out_dir = missing, .rate = .{ .n = 64 }, .codes = .synthetic, .version = "test", .resuming = true };
+    try testing.expectError(error.ResumeNothingToResume, run(a, io, base_opts, null));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "missing", .{}));
+
+    try tmp.dir.createDirPath(io, "empty");
+    const empty_out = try std.fmt.allocPrint(a, "{s}/empty", .{root});
+    defer a.free(empty_out);
+    var empty_opts = base_opts;
+    empty_opts.out_dir = empty_out;
+    try testing.expectError(error.ResumeNothingToResume, run(a, io, empty_opts, null));
+
+    try tmp.dir.createDirPath(io, "stray");
+    try tmp.dir.writeFile(io, .{ .sub_path = "stray/notes.txt", .data = "x" });
+    const stray_out = try std.fmt.allocPrint(a, "{s}/stray", .{root});
+    defer a.free(stray_out);
+    var stray_opts = base_opts;
+    stray_opts.out_dir = stray_out;
+    try testing.expectError(error.ResumeNothingToResume, run(a, io, stray_opts, null));
+
+    try tmp.dir.createDirPath(io, "done");
+    try tmp.dir.writeFile(io, .{ .sub_path = "done/config.json", .data = "{}" });
+    const done_out = try std.fmt.allocPrint(a, "{s}/done", .{root});
+    defer a.free(done_out);
+    var done_opts = base_opts;
+    done_opts.out_dir = done_out;
+    try testing.expectError(error.ResumePackComplete, run(a, io, done_opts, null));
 }

@@ -969,21 +969,17 @@ pub fn run(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: Options, s
     var route_buf: [std.fs.max_path_bytes]u8 = undefined;
     const tokens = (try fileSize(a, try std.fmt.bufPrint(&route_buf, "{s}/route-00.u16", .{opts.capture_dir}))) / (2 * cfg.top_k);
 
-    try io_util.makeDirPath(io, opts.out_dir);
-    var out = try cwd.openDir(io, opts.out_dir, .{ .iterate = true });
+    var out = try pack.openOutputDir(io, opts.out_dir, opts.resuming);
     defer out.close(io);
     const key = try policyKey(a, &opts, tokens);
     defer a.free(key);
-    if (out.readFileAlloc(io, progress_name, a, .limited(1 << 20))) |stored| {
+    if (opts.resuming) {
+        const stored = out.readFileAlloc(io, progress_name, a, .limited(1 << 20)) catch return error.ResumeNothingToResume;
         defer a.free(stored);
-        if (!opts.resuming) return error.OutputNotEmpty;
         if (!std.mem.eql(u8, stored, key)) return error.ResumePolicyMismatch;
-    } else |_| {
-        var it = out.iterate();
-        if (try it.next(io) != null and !opts.resuming) return error.OutputNotEmpty;
+    } else {
         try out.writeFile(io, .{ .sub_path = progress_name, .data = key });
     }
-    if (exists(io, out, "config.json")) return error.ResumePackComplete;
 
     const pool = try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 16) - 1));
     defer pool.deinit();
@@ -1088,10 +1084,15 @@ pub fn run(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: Options, s
     const trunk_widest = format.Rate{ .n = @max(head_rate.n, @max(opts.trunk_rate.n, opts.drafterTrunkRate().n)) };
     const config = try buildConfig(a, source_config, widest, trunk_widest, &provenance);
     defer a.free(config);
-    out.deleteFile(io, progress_name) catch {};
+    try finalizePackConfig(io, out, config);
+    return summary;
+}
+
+fn finalizePackConfig(io: std.Io, out: std.Io.Dir, config: []const u8) !void {
     try out.writeFile(io, .{ .sub_path = ".config.json.tmp", .data = config });
     try out.rename(".config.json.tmp", out, "config.json", io);
-    return summary;
+    out.deleteFile(io, progress_name) catch {};
+    out.deleteTree(io, ".dspark") catch {};
 }
 
 /// The embedding as MLX's affine triple (row gather).
@@ -1451,6 +1452,11 @@ fn convertTiny(recipe: TinyRecipe) !void {
     }, null);
     try testing.expectEqual(@as(usize, cfg.layers), summary.layers_written);
     try expectTinyRates(a, io, out_dir, recipe);
+    {
+        var finished_dir = try std.Io.Dir.cwd().openDir(io, out_dir, .{});
+        defer finished_dir.close(io);
+        try testing.expectError(error.FileNotFound, finished_dir.access(io, ".dspark", .{}));
+    }
     if (recipe.resumed) {
         const out2 = try std.fmt.allocPrint(a, "{s}/pack-resumed", .{root});
         defer a.free(out2);
@@ -1646,4 +1652,103 @@ test "dsv41 convert: a real layer shard decodes to its source weights and keeps 
             }
         }
     }
+}
+
+test "encoder v41: --resume into a missing, empty, or stateless --out refuses with ResumeNothingToResume and leaves completed packs untouched" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "calib");
+    var src_dir = try tmp.dir.openDir(io, "src", .{});
+    defer src_dir.close(io);
+    try src_dir.writeFile(io, .{ .sub_path = "config.json", .data = dsv_cfg.release_config });
+    var sb = pack.ShardBuilder.init(a);
+    defer sb.deinit();
+    const dummy: [16]u8 = @splat(0);
+    try sb.add("embed.weight", "BF16", &.{ 2, 4 }, &dummy);
+    try sb.flush(io, src_dir, "model.safetensors", &.{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "calib/route-00.u16", .data = &dummy });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const model_dir = try std.fmt.allocPrint(a, "{s}/src", .{root});
+    defer a.free(model_dir);
+    const calib_dir = try std.fmt.allocPrint(a, "{s}/calib", .{root});
+    defer a.free(calib_dir);
+
+    const missing = try std.fmt.allocPrint(a, "{s}/missing", .{root});
+    defer a.free(missing);
+    const base_opts: Options = .{ .model_dir = model_dir, .out_dir = missing, .capture_dir = calib_dir, .rate = .{ .n = 32 }, .version = "test", .resuming = true };
+    try testing.expectError(error.ResumeNothingToResume, run(a, io, mlx.gpuStream(), base_opts, null));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "missing", .{}));
+
+    try tmp.dir.createDirPath(io, "empty");
+    const empty_out = try std.fmt.allocPrint(a, "{s}/empty", .{root});
+    defer a.free(empty_out);
+    var empty_opts = base_opts;
+    empty_opts.out_dir = empty_out;
+    try testing.expectError(error.ResumeNothingToResume, run(a, io, mlx.gpuStream(), empty_opts, null));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "empty/" ++ progress_name, .{}));
+
+    try tmp.dir.createDirPath(io, "stray");
+    try tmp.dir.writeFile(io, .{ .sub_path = "stray/notes.txt", .data = "x" });
+    const stray_out = try std.fmt.allocPrint(a, "{s}/stray", .{root});
+    defer a.free(stray_out);
+    var stray_opts = base_opts;
+    stray_opts.out_dir = stray_out;
+    try testing.expectError(error.ResumeNothingToResume, run(a, io, mlx.gpuStream(), stray_opts, null));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "stray/" ++ progress_name, .{}));
+
+    try tmp.dir.createDirPath(io, "done");
+    try tmp.dir.writeFile(io, .{ .sub_path = "done/config.json", .data = "{}" });
+    const done_out = try std.fmt.allocPrint(a, "{s}/done", .{root});
+    defer a.free(done_out);
+    var done_opts = base_opts;
+    done_opts.out_dir = done_out;
+    try testing.expectError(error.ResumePackComplete, run(a, io, mlx.gpuStream(), done_opts, null));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "done/" ++ progress_name, .{}));
+}
+
+test "encoder v41: post-config.json finalization removes .dspark and progress file and preserves them on write failure" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // If writing .config.json.tmp fails (here blocked by a directory at that path), both .dspark/ and
+    // convert-progress.json must remain intact so --resume still works.
+    try tmp.dir.createDirPath(io, "fail/.dspark");
+    try tmp.dir.createDirPath(io, "fail/.config.json.tmp");
+    try tmp.dir.writeFile(io, .{ .sub_path = "fail/" ++ progress_name, .data = "policy" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fail/.dspark/done", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fail/.dspark/sums.safetensors", .data = "data" });
+    var fail_dir = try tmp.dir.openDir(io, "fail", .{ .iterate = true });
+    defer fail_dir.close(io);
+    try testing.expectError(error.IsDir, finalizePackConfig(io, fail_dir, "{\"ok\":true}"));
+    try testing.expect(exists(io, fail_dir, progress_name));
+    try testing.expect(exists(io, fail_dir, ".dspark/done"));
+    try testing.expect(!exists(io, fail_dir, "config.json"));
+
+    // Once config.json writes and renames cleanly, .dspark/ and convert-progress.json are deleted.
+    try tmp.dir.createDirPath(io, "ok/.dspark");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok/" ++ progress_name, .data = "policy" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok/.dspark/done", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok/.dspark/ffn-in-0.bf16", .data = "rows" });
+    var ok_dir = try tmp.dir.openDir(io, "ok", .{ .iterate = true });
+    defer ok_dir.close(io);
+    try finalizePackConfig(io, ok_dir, "{\"model_type\":\"deepseek_v41\"}");
+    const written = try ok_dir.readFileAlloc(io, "config.json", a, .limited(1 << 20));
+    defer a.free(written);
+    try testing.expectEqualStrings("{\"model_type\":\"deepseek_v41\"}", written);
+    try testing.expect(!exists(io, ok_dir, progress_name));
+    try testing.expectError(error.FileNotFound, ok_dir.access(io, ".dspark", .{}));
+
+    // Clean finalization when .dspark was never created (e.g. n_mtp == 0) also succeeds.
+    try tmp.dir.createDirPath(io, "no-dspark");
+    var no_dspark_dir = try tmp.dir.openDir(io, "no-dspark", .{ .iterate = true });
+    defer no_dspark_dir.close(io);
+    try finalizePackConfig(io, no_dspark_dir, "{\"ok\":true}");
+    try testing.expect(exists(io, no_dspark_dir, "config.json"));
 }

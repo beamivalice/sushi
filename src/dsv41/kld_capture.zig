@@ -94,6 +94,20 @@ pub fn refuse(config: *const model.ModelConfig, opts: kld.Options) !void {
     if (opts.imatrix_out.len > 0) return error.Dsv41ImatrixCaptureUnsupported;
 }
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+/// Pre-load setup for `sushi kld` on DeepSeek-V4.1:
+/// - Teacher captures (window-major and `--layer-major`) enforce `MLX_ENABLE_TF32=0` so FP32 router, residual
+///   and Gram arithmetic stays full FP32 on NAX GPUs, refusing a non-zero `MLX_ENABLE_TF32` or a process whose
+///   MLX already read TF32 on.
+pub fn beforeLoad(_: *model.ModelConfig, opts: kld.Options) !void {
+    if (opts.command != .capture) return;
+    if (std.c.getenv("MLX_ENABLE_TF32")) |v| {
+        if (!std.mem.eql(u8, std.mem.span(v), "0")) return error.Dsv41KldNeedsTf32Off;
+    } else if (setenv("MLX_ENABLE_TF32", "0", 0) != 0) return error.Dsv41KldEnvironmentFailed;
+    if (try @import("../tensor/matmul.zig").rereadTf32()) return error.Dsv41KldTf32AlreadyRead;
+}
+
 pub fn accepts(cfg: *const model.ModelConfig, opts: kld.Options) !bool {
     if (!arch_config.isOf(cfg, "dsv41") or opts.command != .capture or !opts.layer_major) return false;
     if (opts.kv_quant_config.isQuant()) return error.Dsv41KvQuantUnsupported;
@@ -1189,6 +1203,7 @@ pub fn runLoadedMode(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld
     const elapsed = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / 1e9;
     try fixture_mod.writeBaseline(a, io, staging, .{ .rope = kld.ropeOf(&l.config), .label = opts.label, .model = opts.model_dir, .run = opts.label, .kv_cache_format = "bf16", .inference_profile = "greedy", .prompt_set = opts.prompts, .ssd_budget_gb = kld.capturedSsdBudgetGb(&l.config, if (opts.ssd_budget_bytes > 0) opts.ssd_budget_bytes else opts.memory_budget_bytes), .tokens_per_prompt = opts.tokens, .top_k = opts.top_k, .elapsed_secs = elapsed }, records.items);
     try util.completeBaseline(a, io, staging, records.items.len, opts.tokens);
+    try kld.stampBaselineTf32(a, io, staging, kld.captureTf32Enabled());
     if (!std.mem.eql(u8, &config_sha, &try util.metadataHash(a, io, opts.model_dir, "config.json")) or !std.mem.eql(u8, &stat_sha, &try sourceStatSha(a, io, opts.model_dir))) return error.Dsv41CaptureSourceChanged;
     if (!mode.lean) try finalizeSums(a, io, calib, prompts.items.len, dc);
     try util.json(a, io, staging, "layout.json", layout(dc, mode));
@@ -2107,6 +2122,75 @@ test "kld: deepseek_v41 refuses by name what its module-owned state cannot honor
     try testing.expectError(error.Dsv41ImatrixCaptureUnsupported, refuse(&config, .{ .imatrix_out = "/x.safetensors" }));
     const qwen = model.ModelConfig{ .model_type = "qwen4_exp" };
     try refuse(&qwen, .{ .qwen_gdn_f32 = false, .kv_quant_config = trunk_mod.KVQuantConfig.affine(8) });
+}
+
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "kld: deepseek_v41 capture refuses TF32=1, sets TF32=0 cleanly, refuses already-read TF32, and leaves compare unrestricted" {
+    const a = testing.allocator;
+    const offline = @import("../arch/offline.zig");
+    const matmul = @import("../tensor/matmul.zig");
+    const saved = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved) |v| {
+        _ = setenv("MLX_ENABLE_TF32", v, 1);
+        a.free(v);
+    } else {
+        _ = unsetenv("MLX_ENABLE_TF32");
+    };
+    defer {
+        matmul.cacheTf32ForTest(null);
+        matmul.mlx_tf32_for_test = null;
+    }
+
+    var config = model.ModelConfig{ .model_type = "deepseek_v41" };
+    _ = setenv("MLX_ENABLE_TF32", "1", 1);
+    try testing.expectError(error.Dsv41KldNeedsTf32Off, offline.beforeLoad(&config, .{}));
+    try testing.expectError(error.Dsv41KldNeedsTf32Off, offline.beforeLoad(&config, .{ .command = .capture, .layer_major = true }));
+    try offline.beforeLoad(&config, .{ .command = .compare });
+
+    _ = unsetenv("MLX_ENABLE_TF32");
+    matmul.cacheTf32ForTest(true);
+    matmul.mlx_tf32_for_test = false;
+    try offline.beforeLoad(&config, .{ .command = .capture });
+    try testing.expectEqualStrings("0", std.mem.span(std.c.getenv("MLX_ENABLE_TF32").?));
+    try testing.expect(!(try matmul.gpu()).tf32);
+    try testing.expect(!matmul.tf32Units());
+
+    // Teacher baseline.json stamps tf32=false alongside completeBaseline once beforeLoad enforces TF32 off.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try fixture_mod.writeBaseline(a, io, root, .{
+        .label = "dsv41-teacher",
+        .model = "/m",
+        .run = "dsv41-teacher",
+        .kv_cache_format = "bf16",
+        .inference_profile = "greedy",
+        .prompt_set = "standard4",
+        .ssd_budget_gb = 0,
+        .tokens_per_prompt = 1,
+        .top_k = 10,
+        .elapsed_secs = 0.1,
+    }, &.{});
+    try util.completeBaseline(a, io, root, 0, 1);
+    try kld.stampBaselineTf32(a, io, root, kld.captureTf32Enabled());
+    {
+        const raw = try tmp.dir.readFileAlloc(io, "baseline.json", a, .limited(1 << 20));
+        defer a.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(false, parsed.value.object.get("tf32").?.bool);
+        try testing.expectEqual(true, parsed.value.object.get("complete").?.bool);
+    }
+
+    if ((try matmul.gpu()).nax) {
+        _ = unsetenv("MLX_ENABLE_TF32");
+        matmul.cacheTf32ForTest(true);
+        matmul.mlx_tf32_for_test = true;
+        try testing.expectError(error.Dsv41KldTf32AlreadyRead, offline.beforeLoad(&config, .{ .command = .capture }));
+    }
 }
 
 test "kld: a deepseek_v41 load with no budget takes the RAM default, and a box outside the tiers is refused by name (DSV41_TINY)" {

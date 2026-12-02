@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 python3 -c 'import yaml' 2> /dev/null || { echo "SKIP: needs PyYAML (python3 -m pip install pyyaml)"; exit 3; }
 
 python3 - <<'EOF'
-import os, re, subprocess, sys, yaml
+import os, re, shlex, subprocess, sys, yaml
 
 FAIL = 0
 def check(cond, msg):
@@ -26,7 +26,9 @@ def check(cond, msg):
         print(f"FAIL {msg}")
         FAIL = 1
 
-wf = yaml.safe_load(open(".github/workflows/release.yml"))
+wf_path = os.environ.get("SUSHI_RELEASE_WORKFLOW", ".github/workflows/release.yml")
+wf_text = open(wf_path).read()
+wf = yaml.safe_load(wf_text)
 
 # YAML 1.1 parses the bare key `on` as boolean True.
 triggers = wf.get("on", wf.get(True, {}))
@@ -114,13 +116,12 @@ upload = [s for s in job["steps"]
           if s.get("uses", "").startswith("actions/upload-artifact")]
 check(any("inputs.dry_run" in str(s.get("if", "")) for s in upload),
       "artifact upload covers a dry run")
-check("pull_request" not in open(".github/workflows/release.yml").read(),
+check("pull_request" not in wf_text,
       "release.yml has no pull_request branch left")
 
 # ── SemVer. build.zig.zon's `.version` is the one version source; the version
 # step sources release.sh so a dispatch applies the same checks release.sh
 # does, and no version comes from the clock.
-wf_text = open(".github/workflows/release.yml").read()
 version_run = str(version_step.get("run", ""))
 check("release.sh" in version_run and "build.zig.zon" in version_run,
       "the version step reads build.zig.zon through release.sh")
@@ -173,10 +174,69 @@ with tempfile.TemporaryDirectory() as d:
 # section 4 conditions redistribution on the recipient getting the license text
 # and the NOTICE attributions. Nothing pinned that those files leave the repo,
 # and for months they did not: the packaging path shipped the binary alone.
-for f in ("LICENSE-APACHE-2.0", "NOTICE"):
-    check(f in wf_text, f"release.yml packages {f} into the CLI tarball")
-# ── sushibar and sushi.metallib ship beside sushi: copied, signed (for binaries) with the same identity, verified.
+def staging_cp_files(run_script):
+    """Repo-root files copied into $STAGING by non-comment `cp` commands in a shell run block."""
+    joined = re.sub(r"\\\n", " ", run_script)
+    copied = set()
+    for raw_line in joined.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|")
+        lexer.commenters = "#"
+        try:
+            toks = list(lexer)
+        except ValueError:
+            continue
+        cmds, cur = [], []
+        for tok in toks:
+            if tok in (";", "&&", "||", "&", "|"):
+                if cur:
+                    cmds.append(cur)
+                    cur = []
+            else:
+                cur.append(tok)
+        if cur:
+            cmds.append(cur)
+        for cmd in cmds:
+            if not cmd or cmd[0] != "cp":
+                continue
+            positional = []
+            after_dd = False
+            for arg in cmd[1:]:
+                if not after_dd and arg == "--":
+                    after_dd = True
+                    continue
+                if not after_dd and arg.startswith("-"):
+                    continue
+                positional.append(arg)
+            if len(positional) < 2:
+                continue
+            dest = positional[-1]
+            if dest in ("$STAGING", "$STAGING/", "${STAGING}", "${STAGING}/"):
+                for src in positional[:-1]:
+                    copied.add(os.path.normpath(src))
+            elif dest.startswith(("$STAGING/", "${STAGING}/")):
+                target = dest.split("/", 1)[1]
+                if "/" not in target and len(positional) == 2 and os.path.normpath(positional[0]) == target:
+                    copied.add(target)
+    return copied
+
 _pkg = str(steps.get("Package CLI binary", {}).get("run", ""))
+_staged_files = staging_cp_files(_pkg)
+for f in ("LICENSE", "LICENSE-APACHE-2.0", "NOTICE"):
+    check(f in _staged_files, f"release.yml packages {f} into $STAGING via cp")
+# Self-test: removing NOTICE from the cp command (while keeping comments mentioning NOTICE) or
+# commenting out the cp line must fail the guard.
+_pkg_no_notice = re.sub(r"(?m)^(\s*cp\b[^\n]*?)\bNOTICE\b", r"\1", _pkg)
+check("NOTICE" in _pkg_no_notice and "NOTICE" not in staging_cp_files(_pkg_no_notice),
+      "attribution guard rejects Package CLI binary when NOTICE is dropped from cp despite comments")
+_pkg_commented = re.sub(r"(?m)^(\s*)(cp\b[^\n]*\bNOTICE\b)", r"\1# \2", _pkg)
+check("NOTICE" not in staging_cp_files(_pkg_commented),
+      "attribution guard ignores commented-out cp commands")
+check("NOTICE" not in staging_cp_files('cp LICENSE LICENSE-APACHE-2.0 "$STAGING/" # NOTICE\n'),
+      "attribution guard ignores inline # comments mentioning NOTICE")
+# ── sushibar and sushi.metallib ship beside sushi: copied, signed (for binaries) with the same identity, verified.
 check(any(l.startswith("cp ") and "sushibar" in l for l in _pkg.splitlines()), "release.yml packages sushibar into the CLI tarball")
 check(any("sushi.metallib" in l and "$STAGING/lib/" in l for l in _pkg.splitlines()), "release.yml packages sushi.metallib into the CLI tarball")
 check('--sign "$SIGNING_IDENTITY" "$STAGING/sushibar"' in _pkg, "release.yml signs sushibar like sushi")

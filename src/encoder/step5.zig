@@ -966,14 +966,9 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
             return error.Step5ExpertLayout;
     };
 
-    try io_util.makeDirPath(io, opts.out_dir);
-    var out = try cwd.openDir(io, opts.out_dir, .{ .iterate = true });
+    var out = try pack.openOutputDir(io, opts.out_dir, opts.resuming);
     defer out.close(io);
-    {
-        var it = out.iterate();
-        if (try it.next(io) != null and !opts.resuming) return error.OutputNotEmpty;
-    }
-    if (opts.resuming) if (out.statFile(io, "config.json", .{})) |_| return error.ResumePackComplete else |_| {};
+    if (opts.resuming and !try pack.hasPublishedShard(io, out)) return error.ResumeNothingToResume;
 
     const index_raw = src_dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch try a.dupe(u8, "");
     defer a.free(index_raw);
