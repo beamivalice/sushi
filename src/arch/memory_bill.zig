@@ -214,11 +214,10 @@ pub fn hasMtpTensors(config: *const model.ModelConfig, catalog: *const catalog_m
     if (arch_config.tagOf(config)) |tag| {
         switch (tag) {
             inline else => |t| {
+                if (comptime hasDecl(t, "hasMtpTensorsForConfig")) {
+                    return memoryBillOf(t).hasMtpTensorsForConfig(config, catalog);
+                }
                 if (comptime hasDecl(t, "hasMtpTensors")) {
-                    const fn_info = @typeInfo(@TypeOf(memoryBillOf(t).hasMtpTensors)).@"fn";
-                    if (comptime fn_info.params.len == 2) {
-                        return memoryBillOf(t).hasMtpTensors(config, catalog);
-                    }
                     return memoryBillOf(t).hasMtpTensors(catalog);
                 }
             },

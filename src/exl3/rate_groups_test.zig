@@ -703,7 +703,7 @@ test "exl3 rate groups: post-SiLU clamped SwiGLU limit=7 distinguishes gate>7 fr
             var x3 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(x3);
             try mlx.check(mlx.mlx_reshape(&x3, xb, &[_]c_int{ 1, @intCast(rows), f.rb.hidden }, 3, s));
-            const zeros = try zeroSlots(rows);
+            const zeros = try rg.zeroSlots(rows);
             var z3 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(z3);
             try mlx.check(mlx.mlx_reshape(&z3, zeros, &[_]c_int{ 1, @intCast(rows), 1 }, 3, s));

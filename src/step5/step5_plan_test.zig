@@ -6,6 +6,7 @@ const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const test_support = @import("../test_support.zig");
 const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const core = @import("../tensor/core.zig");
 const kv_quant = @import("../kv_quant.zig");
@@ -20,7 +21,7 @@ const step5_held = @import("step5_held.zig");
 const fwd = @import("step5_forward.zig");
 
 const Tiny = struct {
-    pack: model_mod.Weights,
+    pack: model_weights.Weights,
     config: step5_config.Config,
     cpu: mlx.mlx_stream,
 
@@ -28,7 +29,7 @@ const Tiny = struct {
         const dir = std.mem.span(std.c.getenv("STEP5_BF16_TINY") orelse return error.SkipZigTest);
         const a = testing.allocator;
         var t: Tiny = .{
-            .pack = model_mod.Weights.init(a),
+            .pack = model_weights.Weights.init(a),
             .config = undefined,
             .cpu = mlx.mlx_default_cpu_stream_new(),
         };
@@ -36,7 +37,7 @@ const Tiny = struct {
         errdefer t.pack.deinit();
         const path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir}, 0);
         defer a.free(path);
-        try model_mod.loadSafetensorsFile(a, &t.pack, path.ptr, s orelse t.cpu, true);
+        try model_weights.loadSafetensorsFile(a, &t.pack, path.ptr, s orelse t.cpu, true);
         const io = std.Io.Threaded.global_single_threaded.io();
         var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
         defer d.close(io);
@@ -491,11 +492,11 @@ test "step5 plan: CPU stream wires EmbedGather for STQ embed_tokens bank" {
         \\{"trunk_quant":{"format":"stq","k":4,"codebook":"spec1","window":15,"codebook_table":"spec1-w15","codebook_digest":"37f72431"}}
     );
 
-    var w = model_mod.Weights.init(testing.allocator);
+    var w = model_weights.Weights.init(testing.allocator);
     defer w.deinit();
 
     const putZeros = struct {
-        fn add(wt: *model_mod.Weights, s: mlx.mlx_stream, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype) !void {
+        fn add(wt: *model_weights.Weights, s: mlx.mlx_stream, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype) !void {
             var arr = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(arr);
             try mlx.check(mlx.mlx_zeros(&arr, shape.ptr, shape.len, dt, s));

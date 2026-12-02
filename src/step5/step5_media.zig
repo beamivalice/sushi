@@ -3,6 +3,7 @@
 //! and `vit_large_projector`. Rows splice inside `step5_model.Model.VisionRows` at `<im_patch>`.
 const std = @import("std");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const mlx = @import("../mlx.zig");
 const chat = @import("../chat.zig");
 const log = @import("../log.zig");
@@ -74,7 +75,7 @@ pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
     };
 }
 
-pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model.Weights) !Tower {
+pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
     const v = (config.step5 orelse return error.MissingVisionWeights).vision_config orelse return error.MissingVisionWeights;
     if (weights.get("vision_model.conv1.weight") == null) return error.MissingVisionWeights;
     var tower = try step5_vision.Tower.init(allocator, v, weights);
@@ -97,7 +98,7 @@ pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
     const qkv_bytes = patches * d * 3 * 2 * 2;
     const attn_bytes = h * q_rows * patches * 4 * 2;
     const mlp_bytes = patches * mlp * 2 * 2;
-    return @max(qkv_bytes + attn_bytes, mlp_bytes) + @import("../bills.zig").BILL_MARGIN_BYTES;
+    return @max(qkv_bytes + attn_bytes, mlp_bytes) + @import("../bills_policy.zig").BILL_MARGIN_BYTES;
 }
 
 /// Request's encode bill (`arch/media.zig` `mediaBill`): its `Media` buffer plus host pixel uploads.

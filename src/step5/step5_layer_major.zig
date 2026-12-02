@@ -113,7 +113,7 @@ fn oneLayerStateBytes(c: *const step5_config.Config, rows: u64) u64 {
 /// Reserve beside carried residuals: one window's forward scratch (`window`), one layer's BF16 state, sums in flight,
 /// and the bill margin.
 pub fn reserveBytes(c: *const step5_config.Config, rows: u64, window: u64) u64 {
-    return window + oneLayerStateBytes(c, rows) + sumsInFlight(c) + @import("../bills.zig").BILL_MARGIN_BYTES;
+    return window + oneLayerStateBytes(c, rows) + sumsInFlight(c) + @import("../bills_policy.zig").BILL_MARGIN_BYTES;
 }
 
 /// Peak scratch asked past state by a window of `rows` tokens run in `chunk`-row pieces at BF16 KV (dry recording, D104).
@@ -1143,7 +1143,7 @@ fn interruptForTest() !void {
 // ── tests ────────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 
 test "step5 layer-major bill: single FP32 stream (16 KiB/tok), 88-layer MoE floor, batch sizing, diskBytes, and mode tags" {
     const a = testing.allocator;
@@ -1564,10 +1564,10 @@ test "step5 layer-major capture parity: exact logits, bf16_split union pin, resu
     const c = try step5_config.parseSlice(a, cfg_raw);
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
-    var weights = model_mod.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const shard_path = try std.fmt.allocPrintSentinel(arena, "{s}/model.safetensors", .{dir}, 0);
-    try model_mod.loadSafetensorsFile(a, &weights, shard_path.ptr, s, true);
+    try model_weights.loadSafetensorsFile(a, &weights, shard_path.ptr, s, true);
     const m = try step5_model.Model.init(a, c, &weights, s);
     defer m.deinit();
 

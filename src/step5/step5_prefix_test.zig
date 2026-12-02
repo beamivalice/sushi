@@ -6,13 +6,14 @@ const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const test_support = @import("../test_support.zig");
 const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const core = @import("../tensor/core.zig");
 const kv_quant = @import("../kv_quant.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const pc = @import("../prefix_cache.zig");
-const bills = @import("../bills.zig");
+const launch_state = @import("../server_state.zig");
 const KVCache = @import("../kv_cache.zig").KVCache;
 const step5_config = @import("step5_config.zig");
 const step5_model = @import("step5_model.zig");
@@ -23,7 +24,7 @@ const step5_held = @import("step5_held.zig");
 const Arr = mlx.mlx_array;
 
 const Tiny = struct {
-    pack: model_mod.Weights,
+    pack: model_weights.Weights,
     config: step5_config.Config,
     cpu: mlx.mlx_stream,
 
@@ -31,7 +32,7 @@ const Tiny = struct {
         const dir = std.mem.span(std.c.getenv("STEP5_BF16_TINY") orelse return error.SkipZigTest);
         const a = testing.allocator;
         var t: Tiny = .{
-            .pack = model_mod.Weights.init(a),
+            .pack = model_weights.Weights.init(a),
             .config = undefined,
             .cpu = mlx.mlx_default_cpu_stream_new(),
         };
@@ -39,7 +40,7 @@ const Tiny = struct {
         errdefer t.pack.deinit();
         const path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir}, 0);
         defer a.free(path);
-        try model_mod.loadSafetensorsFile(a, &t.pack, path.ptr, t.cpu, true);
+        try model_weights.loadSafetensorsFile(a, &t.pack, path.ptr, t.cpu, true);
         const io = std.Io.Threaded.global_single_threaded.io();
         var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
         defer d.close(io);
@@ -723,9 +724,9 @@ test "step5 prefix: pointsHeldBytes matches step5_bill.pointsBytes across kv16/k
 }
 
 test "step5 sched: initRequest uses configuredKvQuantFor (kv8 default) rather than hardcoding dense" {
-    const prev_kv = bills.launch_state.configured_kv_quant;
-    defer bills.launch_state.configured_kv_quant = prev_kv;
-    bills.launch_state.configured_kv_quant = null;
+    const prev_kv = launch_state.configured_kv_quant;
+    defer launch_state.configured_kv_quant = prev_kv;
+    launch_state.configured_kv_quant = null;
 
     const c = try step5_config.parseText(@import("step5_fixtures.zig").config);
 

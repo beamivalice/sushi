@@ -9,7 +9,7 @@ const std = @import("std");
 const model = @import("../model.zig");
 const kld = @import("../kld.zig");
 const kv_quant = @import("../kv_quant.zig");
-const model_load = @import("../model_load.zig");
+const model_load_streaming = @import("../model_load/streaming.zig");
 const streaming_budget = @import("../streaming_budget.zig");
 const bills_machine = @import("../bills_machine.zig");
 const expert_plan = @import("../expert_plan.zig");
@@ -81,7 +81,7 @@ pub fn accepts(config: *const model.ModelConfig, opts: kld.Options) !bool {
 pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out) !bool {
     if (opts.command != .capture or !opts.layer_major) return false;
     if (comptime has_step5_config and has_step5_state) {
-        var cfg = try model.parseConfig(io, a, opts.model_dir);
+        var cfg = try @import("../model_parse.zig").parseConfig(io, a, opts.model_dir);
         defer cfg.deinit(a);
         if (!try accepts(&cfg, opts)) return false;
         const c = cfg.step5 orelse return error.Step5ConfigMissing;
@@ -92,7 +92,7 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
         const rows: u64 = try longestWindow(a, io, opts, null);
         const asked = streaming_budget.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
         var settle: bills_machine.SettleBudget = .{};
-        const budget = (try model_load.withRamDefault(io, a, &cfg, opts.model_dir, asked, streaming_budget.ramDefaultTierFor(&cfg), false, 0, &settle)).bytes;
+        const budget = (try model_load_streaming.withRamDefault(io, a, &cfg, opts.model_dir, asked, streaming_budget.ramDefaultTierFor(&cfg), false, 0, &settle)).bytes;
         var load = opts;
         load.memory_budget_tenths = 0;
         load.memory_budget_bytes = 0;
@@ -144,7 +144,7 @@ fn longestWindow(a: std.mem.Allocator, io: std.Io, opts: kld.Options, tok: ?*con
 pub fn captureFloor(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, model_dir: []const u8) !u64 {
     if (comptime has_step5_config) {
         const c = cfg.step5 orelse return error.Step5ConfigMissing;
-        const split = try model.streamingResidentSplit(io, a, model_dir, cfg);
+        const split = try @import("../model_weights.zig").streamingResidentSplit(io, a, model_dir, cfg);
         const geo = cfg.expertGeometry();
         const layout = try expert_store.streamingLayoutOfDirRange(
             a,

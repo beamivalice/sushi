@@ -16,7 +16,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const owned_weights = @import("../owned_weights.zig");
 const kv_quant = @import("../kv_quant.zig");
 const pool_class = @import("../tensor/pool_class.zig");
@@ -400,7 +400,7 @@ pub const Drafter = struct {
     owned_arrays: std.ArrayList(Arr) = .empty,
 
     /// True when `w` contains at least layer `cfg.num_hidden_layers`'s MTP `eh_proj` weight (BF16 or STQ).
-    pub fn hasMtpWeights(cfg: *const step5_config.Config, w: *const model_mod.Weights) bool {
+    pub fn hasMtpWeights(cfg: *const step5_config.Config, w: *const model_weights.Weights) bool {
         if (cfg.num_nextn_predict_layers == 0) return false;
         return layerPresent(w, cfg.num_hidden_layers);
     }
@@ -412,7 +412,7 @@ pub const Drafter = struct {
     pub fn init(
         gpa: std.mem.Allocator,
         cfg: *const step5_config.Config,
-        w: *model_mod.Weights,
+        w: *model_weights.Weights,
         quant: step5_stq.Quant,
         s: mlx.mlx_stream,
     ) !?Drafter {
@@ -601,7 +601,7 @@ pub const Drafter = struct {
 
     fn loadLin(
         self: *Drafter,
-        w: *const model_mod.Weights,
+        w: *const model_weights.Weights,
         quant: step5_stq.Quant,
         s: mlx.mlx_stream,
         comptime fmt: []const u8,
@@ -1067,7 +1067,7 @@ pub fn drafterStateBytes(c: *const step5_config.Config, kv_bits: u64) u64 {
 
 /// Exact stored weight bytes of all MTP layers present in `w` (detects MTP layer indices via `eh_proj.{weight,trellis}`,
 /// summing every `model.layers.{L}.*` tensor in `w` for those indices). Returns 0 when no MTP weights exist.
-pub fn drafterResidentBytes(w: *const model_mod.Weights) u64 {
+pub fn drafterResidentBytes(w: *const model_weights.Weights) u64 {
     var mtp_layers: [max_layers]u32 = undefined;
     var n_mtp: usize = 0;
     var it1 = w.map.iterator();
@@ -1277,7 +1277,7 @@ fn bf16Round(x: f32) f32 {
     return @bitCast((bits +% 0x7FFF +% lsb) & 0xFFFF_0000);
 }
 
-fn layerPresent(w: *const model_mod.Weights, l: usize) bool {
+fn layerPresent(w: *const model_weights.Weights, l: usize) bool {
     var buf: [128]u8 = undefined;
     const w_name = std.fmt.bufPrint(&buf, "model.layers.{d}.eh_proj.weight", .{l}) catch return false;
     if (w.get(w_name) != null) return true;
@@ -1285,7 +1285,7 @@ fn layerPresent(w: *const model_mod.Weights, l: usize) bool {
     return w.get(t_name) != null;
 }
 
-fn dropWeight(w: *model_mod.Weights, comptime fmt: []const u8, args: anytype) void {
+fn dropWeight(w: *model_weights.Weights, comptime fmt: []const u8, args: anytype) void {
     var buf: [160]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return;
     w.drop(name);
@@ -1303,7 +1303,7 @@ fn parseLayerPrefix(key: []const u8) ?u32 {
     return std.fmt.parseInt(u32, rest[0..dot], 10) catch null;
 }
 
-fn getReq(w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !Arr {
+fn getReq(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
     var buf: [160]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return error.Step5WeightName;
     return w.get(name) orelse return error.MissingWeight;

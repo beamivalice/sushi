@@ -6,6 +6,7 @@ const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const core = @import("../tensor/core.zig");
 const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const kv_quant = @import("../kv_quant.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const trunk_mod = @import("../trunk.zig");
@@ -26,8 +27,8 @@ const fwd = @import("step5_forward.zig");
 const Arr = mlx.mlx_array;
 
 const MtpTiny = struct {
-    pack: model_mod.Weights,
-    mtp_oracle: model_mod.Weights,
+    pack: model_weights.Weights,
+    mtp_oracle: model_weights.Weights,
     config: step5_config.Config,
     s: mlx.mlx_stream,
 
@@ -68,12 +69,12 @@ const MtpTiny = struct {
     }
 };
 
-fn loadSafetensors(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_mod.Weights {
+fn loadSafetensors(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_weights.Weights {
     const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}", .{ dir, name }, 0);
     defer testing.allocator.free(path);
-    var w = model_mod.Weights.init(testing.allocator);
+    var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
-    try model_mod.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
+    try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
 }
 
@@ -609,7 +610,7 @@ test "step5 mtp: missing MTP weights returns null cleanly and billing helpers ma
     try testing.expectEqual(@as(u32, 3), release.num_nextn_predict_layers);
 
     // Empty weights map -> Drafter.init returns null cleanly (Phase 1 packs continue working!).
-    var empty_w = model_mod.Weights.init(a);
+    var empty_w = model_weights.Weights.init(a);
     defer empty_w.deinit();
     try testing.expect(!step5_mtp.Drafter.hasMtpWeights(&release, &empty_w));
     try testing.expectEqual(@as(?step5_mtp.Drafter, null), try step5_mtp.Drafter.init(a, &release, &empty_w, .{}, cpu));
@@ -641,7 +642,7 @@ test "step5 mtp: missing MTP weights returns null cleanly and billing helpers ma
         try testing.expect(mtp_bytes > 0);
 
         // Strip layers 8, 9, 10 into a backbone-only borrowed map (no ownership transfer).
-        var backbone = model_mod.Weights.init(a);
+        var backbone = model_weights.Weights.init(a);
         defer backbone.map.deinit();
         var it = full.map.iterator();
         while (it.next()) |e| {

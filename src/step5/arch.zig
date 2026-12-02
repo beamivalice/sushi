@@ -52,7 +52,7 @@ pub const kld = @import("step5_kld_capture.zig");
 pub const repack: arch_config.Repack = .{ .hidden_key = "hidden_size" };
 pub const ubench = @import("ubench.zig");
 
-pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model.zig").ResidentSplit {
+pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
     return try load.streamedSplit(io, allocator, model_dir, config);
 }
 
@@ -159,7 +159,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         .quant = quant,
         .served = true,
     });
-    st.model.?.own.kv = @import("../bills.zig").configuredKvQuantFor(&config);
+    st.model.?.own.kv = @import("../bills_policy.zig").configuredKvQuantFor(&config);
     st.model.?.own.reset();
     try st.model.?.setSeats(config.max_concurrent);
 
@@ -355,7 +355,7 @@ fn trunkRates(m: *const step5_model.Model, out: []u64) []const u64 {
 
 pub fn warmup(xfm: Model) !void {
     const joined = step5_plan.joinedRows(&xfm.config);
-    const kv = @import("../bills.zig").configuredKvQuantFor(&xfm.config);
+    const kv = @import("../bills_policy.zig").configuredKvQuantFor(&xfm.config);
     var rates_buf: [7 * config_file.max_layers + 1]u64 = undefined;
     const rates = if (xfm.arch_state.step5.model) |m| trunkRates(m, &rates_buf) else &.{};
     const marker: ?[16]u8 = if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope| archWarmMarker(scope, &xfm.config, joined, kv, rates) else null;
@@ -378,7 +378,8 @@ pub fn warmup(xfm: Model) !void {
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
     const m = xfm.arch_state.step5.model orelse return error.Step5ModelMissing;
     if (m.plans != null or m.recorded != null) return;
-    const bills = @import("../bills.zig");
+    const bills_policy = @import("../bills_policy.zig");
+    const bills_ledger = @import("../bills_ledger.zig");
     const drafter_ptr: ?*const step5_mtp.Drafter = if (xfm.arch_state.step5.drafter) |*d| d else null;
     const v = m.config.vision_config;
     const tower_ptr: ?*const @import("step5_vision.zig").Tower = if (loaded_tower) |lt|
@@ -388,10 +389,10 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const has_tower_weight = tower_ptr != null or (v != null and if (xfm.arch_state.step5.loader_weights) |w| w.get("vision_model.conv1.weight") != null else false);
     if (has_tower_weight != xfm.config.keeps_tower) return error.Step5TowerUnbilled;
     const max_patches: u64 = if (has_tower_weight) media.maxImagePatches(media.preproc(&xfm.config)) else 0;
-    const chunk_cap: usize = @intCast(bills.chunkBoundsOf(&xfm.config).max);
-    const warm_reach: usize = @intCast(bills.warmLongestPrompt(&xfm.config, chunk_cap) +| bills.WARM_REPLY_TOKENS);
-    const reach: usize = @max(@as(usize, bills.planReach(&xfm.config)), @max(warm_reach, 2 * chunk_cap + 128));
-    const kv = bills.configuredKvQuantFor(&xfm.config);
+    const chunk_cap: usize = @intCast(bills_ledger.chunkBoundsOf(&xfm.config).max);
+    const warm_reach: usize = @intCast(bills_policy.warmLongestPrompt(&xfm.config, chunk_cap) +| bills_policy.WARM_REPLY_TOKENS);
+    const reach: usize = @max(@as(usize, bills_ledger.planReach(&xfm.config)), @max(warm_reach, 2 * chunk_cap + 128));
+    const kv = bills_policy.configuredKvQuantFor(&xfm.config);
     const joined = step5_plan.joinedRows(&xfm.config);
     const masks: @import("step5_sample_plan.zig").Masks = .{ .suppress = xfm.suppress_mask };
 
@@ -554,7 +555,7 @@ test "a model stamped as step5 is dispatched to step5" {
 pub const memory_bill = struct {
     pub const envelope_arch: []const u8 = "step5";
 
-    pub fn hasMtpTensors(config: *const Config, catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) bool {
+    pub fn hasMtpTensorsForConfig(config: *const Config, catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) bool {
         const c = config.step5 orelse return false;
         if (c.num_nextn_predict_layers == 0) return false;
         var pfx_buf: [64]u8 = undefined;
@@ -614,7 +615,7 @@ pub const memory_bill = struct {
 
 test "step5 arch: planRecord refuses keeps_tower without vision weights and avoids Step5TowerUnbilled once degraded" {
     const own = try releaseOwn();
-    var w = @import("../model.zig").Weights.init(std.testing.allocator);
+    var w = @import("../model_weights.zig").Weights.init(std.testing.allocator);
     defer w.deinit();
     var m: step5_model.Model = undefined;
     m.config = own;
@@ -632,7 +633,7 @@ test "step5 arch: planRecord refuses keeps_tower without vision weights and avoi
     const kv = @import("../kv_quant.zig").KVQuantConfig.engine_default;
     const before_mark = archWarmMarker(@splat('0'), &xfm.config, 1, kv, &.{});
     var load_cfg = xfm.config;
-    @import("../model_load.zig").clearMissingVisionTower(&load_cfg, &xfm.config);
+    @import("../model_load/settings.zig").clearMissingVisionTower(&load_cfg, &xfm.config);
     try std.testing.expect(!load_cfg.keeps_tower);
     try std.testing.expect(!xfm.config.keeps_tower);
     try std.testing.expect(!std.mem.eql(u8, &before_mark, &archWarmMarker(@splat('0'), &xfm.config, 1, kv, &.{})));

@@ -5,7 +5,7 @@ const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const owned_weights = @import("../owned_weights.zig");
 const kv_quant = @import("../kv_quant.zig");
 const expert_stream = @import("../expert_stream.zig");
@@ -579,11 +579,11 @@ pub const Model = struct {
     // ── Construction & Teardown ──────────────────────────────────────────────────────────────────
 
     /// Wave 1 compatible constructor (standalone BF16/STQ tests).
-    pub fn init(gpa: std.mem.Allocator, cfg: step5_config.Config, w: *model_mod.Weights, s: mlx.mlx_stream) !*Model {
+    pub fn init(gpa: std.mem.Allocator, cfg: step5_config.Config, w: *model_weights.Weights, s: mlx.mlx_stream) !*Model {
         return initWith(gpa, cfg, w, s, .{});
     }
 
-    pub fn initWith(gpa: std.mem.Allocator, cfg: step5_config.Config, w: *model_mod.Weights, s: mlx.mlx_stream, src: Sources) !*Model {
+    pub fn initWith(gpa: std.mem.Allocator, cfg: step5_config.Config, w: *model_weights.Weights, s: mlx.mlx_stream, src: Sources) !*Model {
         const m = try gpa.create(Model);
         m.* = .{
             .gpa = gpa,
@@ -936,14 +936,14 @@ pub const Model = struct {
 
     fn cacheBf16Owned(self: *Model, src: Arr, s: mlx.mlx_stream) !Arr {
         const n = mlx.mlx_array_size(src);
-        if (n * 2 >= model_mod.importFloor(mlx.engine.own_weights)) {
+        if (n * 2 >= model_weights.importFloor(mlx.engine.own_weights)) {
             try mlx.check(mlx.mlx_array_eval(src));
             const raw = (mlx.mlx_array_data_float32(src) orelse return error.HostRead)[0..n];
-            var region: ?*model_mod.MappedRegion = try model_mod.ownedRegion(n * 2);
-            errdefer if (region) |r| model_mod.destroyRegion(r);
+            var region: ?*model_weights.MappedRegion = try model_weights.ownedRegion(n * 2);
+            errdefer if (region) |r| model_weights.destroyRegion(r);
             const dst = std.mem.bytesAsSlice(u16, region.?.ptr[0 .. n * 2]);
             for (raw, dst) |v, *d| d.* = f32ToBf16Rne(v);
-            const wrapped = try model_mod.wrapOwned(&region, mlx.getShape(src), .bfloat16);
+            const wrapped = try model_weights.wrapOwned(&region, mlx.getShape(src), .bfloat16);
             errdefer _ = mlx.mlx_array_free(wrapped);
             try self.owned_arrays.append(self.gpa, wrapped);
             return wrapped;
@@ -959,13 +959,13 @@ pub const Model = struct {
         return cast;
     }
 
-    fn loadStq(self: *Model, w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !?step5_stq.Bank {
+    fn loadStq(self: *Model, w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !?step5_stq.Bank {
         var buf: [160]u8 = undefined;
         const base = std.fmt.bufPrint(&buf, fmt, args) catch return error.Step5WeightName;
         return step5_stq.load(w, base, self.quant.trunk, &self.owned_arrays, self.gpa, self.s);
     }
 
-    pub fn lin(self: *Model, w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !fwd.Lin {
+    pub fn lin(self: *Model, w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !fwd.Lin {
         if (try self.loadStq(w, fmt, args)) |b| return .{ .stq = b };
         return fwd.Lin.dense(try getReq(w, fmt ++ ".weight", args));
     }
@@ -1097,7 +1097,7 @@ pub const Model = struct {
         return view;
     }
 
-    pub const ids_rows: c_int = @import("../bills.zig").PREFILL_CHUNK_LADDER[0];
+    pub const ids_rows: c_int = @import("../bills_policy.zig").PREFILL_CHUNK_LADDER[0];
 
     pub fn makeIdsBlock(self: *Model) !void {
         try fixed_ring.ensureShape(&self.ids_fixed, &.{ 1, ids_rows }, .uint32, self.s);
@@ -2848,19 +2848,19 @@ fn planStqBatches(gpa: std.mem.Allocator, scratch: *StreamScratch, pools: expert
     return .{ .max_groups = max_g, .groups = groups };
 }
 
-fn getReq(w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !Arr {
+fn getReq(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
     var buf: [160]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return error.Step5WeightName;
     return w.get(name) orelse return error.MissingWeight;
 }
 
-fn getOpt(w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) ?Arr {
+fn getOpt(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) ?Arr {
     var buf: [160]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return null;
     return w.get(name);
 }
 
-fn dropWeight(w: *model_mod.Weights, comptime fmt: []const u8, args: anytype) void {
+fn dropWeight(w: *model_weights.Weights, comptime fmt: []const u8, args: anytype) void {
     var buf: [160]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return;
     w.drop(name);

@@ -5,7 +5,7 @@
 const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const kv_quant = @import("../kv_quant.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const custom = @import("../tensor/metallib_custom.zig");
@@ -21,9 +21,9 @@ const Arr = mlx.mlx_array;
 // ── Test Fixture Loader & Helpers ────────────────────────────────────────────────────────────────
 
 const Tiny = struct {
-    pack: model_mod.Weights,
-    oracle: model_mod.Weights,
-    oracle_vision: ?model_mod.Weights,
+    pack: model_weights.Weights,
+    oracle: model_weights.Weights,
+    oracle_vision: ?model_weights.Weights,
     config: step5_config.Config,
     s: mlx.mlx_stream,
 
@@ -34,7 +34,7 @@ const Tiny = struct {
         errdefer pack.deinit();
         var oracle = try loadSafetensors(dir, "oracle.safetensors", s);
         errdefer oracle.deinit();
-        var oracle_vision: ?model_mod.Weights = if (need_vision)
+        var oracle_vision: ?model_weights.Weights = if (need_vision)
             loadSafetensors(dir, "oracle_vision.safetensors", s) catch return error.SkipZigTest
         else
             null;
@@ -80,12 +80,12 @@ const Tiny = struct {
     }
 };
 
-fn loadSafetensors(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_mod.Weights {
+fn loadSafetensors(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_weights.Weights {
     const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}", .{ dir, name }, 0);
     defer testing.allocator.free(path);
-    var w = model_mod.Weights.init(testing.allocator);
+    var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
-    try model_mod.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
+    try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
 }
 

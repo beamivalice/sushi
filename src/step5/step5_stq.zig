@@ -9,7 +9,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const exl3 = @import("sushi_exl3");
 const trunk_stq = @import("../trunk_stq.zig");
 const Arr = mlx.mlx_array;
@@ -193,7 +193,7 @@ pub fn applyStored(o: *Ops, x: Arr, b: Bank) !Arr {
 }
 
 /// Loads `<base>.{trellis,suh,svh}` as a trellis bank when present, else null.
-pub fn load(w: *const model_mod.Weights, base: []const u8, dec: ?exl3.format.Decode, owned: *std.ArrayList(Arr), gpa: std.mem.Allocator, s: mlx.mlx_stream) !?Bank {
+pub fn load(w: *const model_weights.Weights, base: []const u8, dec: ?exl3.format.Decode, owned: *std.ArrayList(Arr), gpa: std.mem.Allocator, s: mlx.mlx_stream) !?Bank {
     const t = (try trunk_stq.load(w, base, dec, owned, gpa, s)) orelse return null;
     return .{ .w = t.w, .suh = t.s, .svh = t.b, .dec = dec.? };
 }
@@ -201,7 +201,7 @@ pub fn load(w: *const model_mod.Weights, base: []const u8, dec: ?exl3.format.Dec
 /// Loads routed experts of MoE layer `l` (`model.layers.{l}.mlp.switch_mlp.{gate,up,down}_proj.g{G}.{trellis_pm,suh,svh}`),
 /// strictly `pair_major`. Pack-order `.trellis` tensors are explicitly refused by name (`error.Step5PackOrderRefused`).
 /// Returns null when the layer has no STQ rate-group tensors (a BF16 checkpoint).
-pub fn loadExperts(w: *model_mod.Weights, l: usize, s: mlx.mlx_stream, gpa: std.mem.Allocator) !?exl3.Ragged {
+pub fn loadExperts(w: *model_weights.Weights, l: usize, s: mlx.mlx_stream, gpa: std.mem.Allocator) !?exl3.Ragged {
     // Explicitly refuse pack-order `.trellis` routed expert tensors by name.
     for ([_][]const u8{ "gate", "up", "down" }) |proj| {
         var check_buf: [128]u8 = undefined;
@@ -462,7 +462,7 @@ test "step5 stq: loadExperts refuses pack-order .trellis tensor by name" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
-    var w = model_mod.Weights.init(testing.allocator);
+    var w = model_weights.Weights.init(testing.allocator);
     defer w.deinit();
     var dummy = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(dummy);

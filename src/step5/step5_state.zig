@@ -4,7 +4,7 @@
 //! remain in the loader's map for `VisionEncoder`.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const trunk = @import("../trunk.zig");
 const arch_state = @import("../arch/arch_state.zig");
 const step5_model = @import("step5_model.zig");
@@ -30,9 +30,9 @@ pub fn requestOf(ctx: *const trunk.ForwardCtx) ?*step5_model.Request {
 
 pub const State = struct {
     model: ?*step5_model.Model = null,
-    weights: ?*model_mod.Weights = null,
+    weights: ?*model_weights.Weights = null,
     /// The loader's map, keeping the vision tower and projector tensors (`takeWeights`) for as long as the model.
-    loader_weights: ?*const model_mod.Weights = null,
+    loader_weights: ?*const model_weights.Weights = null,
     /// MTP-3 drafter, when the checkpoint ships MTP weights and MTP is enabled.
     drafter: ?step5_mtp.Drafter = null,
     /// Prefill meter mark (`SUSHI_PREFILL_UBENCH_KV`).
@@ -91,9 +91,9 @@ pub const State = struct {
 
 /// Moves every entry of `from` except vision tower (`vision_model.*`) and projector (`vit_large_projector.*`) tensors
 /// into a new map owned by the caller. Vision/projector tensors stay in `from` for the shared `VisionEncoder`.
-pub fn takeWeights(allocator: std.mem.Allocator, from: *model_mod.Weights, c: *const @import("step5_config.zig").Config) !*model_mod.Weights {
-    const own = try allocator.create(model_mod.Weights);
-    own.* = model_mod.Weights.init(allocator);
+pub fn takeWeights(allocator: std.mem.Allocator, from: *model_weights.Weights, c: *const @import("step5_config.zig").Config) !*model_weights.Weights {
+    const own = try allocator.create(model_weights.Weights);
+    own.* = model_weights.Weights.init(allocator);
     errdefer {
         own.deinit();
         allocator.destroy(own);
@@ -130,7 +130,7 @@ test "step5 state: takeWeights moves text tensors and leaves vision tower and pr
     const testing = std.testing;
     const a = testing.allocator;
     const cfg = try @import("step5_config.zig").parseText(@import("step5_fixtures.zig").config);
-    var from = model_mod.Weights.init(a);
+    var from = model_weights.Weights.init(a);
     defer from.deinit();
     for ([_][]const u8{
         "vision_model.conv1.weight",

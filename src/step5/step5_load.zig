@@ -3,6 +3,7 @@
 //! when requested, and skipping MTP layers `92..94` and unused `ssmax_s` in Phase 1. Unknown tensor names refuse load.
 const std = @import("std");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const log = @import("../log.zig");
 const census = @import("step5_census.zig");
 const step5_config = @import("step5_config.zig");
@@ -39,7 +40,7 @@ pub fn entryHeldBytes(entry: *const catalog_mod.TensorEntry) u64 {
     return entry.nbytes;
 }
 
-pub fn weightsFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool) !model.Weights {
+pub fn weightsFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool) !model_weights.Weights {
     var k: Keep = .{ .config = config, .vision = load_vision and config.has_vision, .mtp = @import("arch.zig").drafterOn(config) };
     var w = try weights_where.loadWhereFromCatalogWithTransient("step5", allocator, catalog, &k, keeps, isTransientEntry);
     errdefer w.deinit();
@@ -47,7 +48,7 @@ pub fn weightsFromCatalog(allocator: std.mem.Allocator, catalog: *const Checkpoi
     return w;
 }
 
-pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model.Weights {
+pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model_weights.Weights {
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return try weightsFromCatalog(allocator, cat, config, load_vision);
     }
@@ -126,7 +127,7 @@ pub fn shipsHead(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8
 }
 
 /// Pure in-memory streamed resident split over `catalog` (zero syscalls).
-pub fn streamedSplitFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig) !model.ResidentSplit {
+pub fn streamedSplitFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig) !model_weights.ResidentSplit {
     const c = &config.step5.?;
     const want_vision = config.has_vision;
     const want_mtp = c.num_nextn_predict_layers > 0;
@@ -165,7 +166,7 @@ pub fn streamedSplitFromCatalog(catalog: *const CheckpointCatalog, config: *cons
 }
 
 /// What a streamed load of `config` keeps resident, for preflight sizing.
-pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) !model.ResidentSplit {
+pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) !model_weights.ResidentSplit {
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return streamedSplitFromCatalog(cat, config);
     }
@@ -251,11 +252,11 @@ test "step5 load: release resident bytes across all 2,449 tensors match census (
 }
 
 test "step5 load: streamed load keeps vision on by default and supports streamed MTP-3 on bf16_split and exl3_k4" {
-    const model_load = @import("../model_load.zig");
+    const model_load_settings = @import("../model_load/settings.zig");
     const admission = @import("../arch/admission.zig");
     const config = ModelConfig{ .model_type = "step5_vl", .has_vision = true };
-    try std.testing.expect(model_load.visionDefaultOn(&config, true));
-    try std.testing.expect(model_load.coldLoadVision(&config, true));
+    try std.testing.expect(model_load_settings.visionDefaultOn(&config, true));
+    try std.testing.expect(model_load_settings.coldLoadVision(&config, true));
     try std.testing.expect(!config.fact("no_mtp_head"));
     try std.testing.expect(config.fact("skips_mtp_weights_when_off"));
     try std.testing.expect(admission.streamedMtpHead(&config, .exl3_k4));

@@ -762,7 +762,7 @@ pub var shared_nax_off: bool = false;
 var zero_slot_rows: @import("side_cache.zig").SideCache(usize, kernels.DECODE_ROWS_MAX + 1) = .{};
 
 /// The shared expert's slot ids: expert 0, once per row.
-fn zeroSlots(rows: usize) !mlx.mlx_array {
+pub fn zeroSlots(rows: usize) !mlx.mlx_array {
     const side = host_side.making();
     if (zero_slot_rows.get(side, rows)) |a| return a;
     const zeros: [kernels.DECODE_ROWS_MAX]u32 = @splat(0);

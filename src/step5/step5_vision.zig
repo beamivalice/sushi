@@ -13,7 +13,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
-const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const step5_config = @import("step5_config.zig");
 const Kcfg = @import("step5_norm.zig").Kcfg;
 const Arr = mlx.mlx_array;
@@ -378,7 +378,7 @@ pub const Tower = struct {
     inv_freq: Arr,
     attn_rows: u32 = attn_query_rows,
 
-    pub fn init(gpa: std.mem.Allocator, v: step5_config.VisionConfig, w: *const model_mod.Weights) !Tower {
+    pub fn init(gpa: std.mem.Allocator, v: step5_config.VisionConfig, w: *const model_weights.Weights) !Tower {
         const blocks = try gpa.alloc(Block, v.layers);
         errdefer gpa.free(blocks);
         const pfx = "vision_model.transformer.resblocks.{d}.";
@@ -987,19 +987,19 @@ fn applyLinear(o: *Ops, x: Arr, lin: Lin, bias: ?Arr) !Arr {
     return if (bias) |b| o.binary(.add, prod, b) else prod;
 }
 
-fn getReq(w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !Arr {
+fn getReq(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
     var buf: [160]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return error.Step5VisionName;
     return w.get(name) orelse return error.MissingWeight;
 }
 
-fn getOpt(w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) ?Arr {
+fn getOpt(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) ?Arr {
     var buf: [160]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return null;
     return w.get(name);
 }
 
-fn loadMatrix(v: step5_config.VisionConfig, w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !Lin {
+fn loadMatrix(v: step5_config.VisionConfig, w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Lin {
     var buf: [160]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return error.Step5VisionName;
     const arr = w.get(name) orelse return error.MissingWeight;

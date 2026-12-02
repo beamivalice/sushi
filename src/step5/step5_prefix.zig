@@ -533,7 +533,7 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const model.ModelCon
 pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const model.ModelConfig, disk: *kv_disk_cache.DiskTier) !void {
     disk.points_hold_state = true;
     const c = config.step5 orelse return;
-    try setRowSpan(allocator, &c, disk, row_span, @import("../bills.zig").defaultKvBits(config));
+    try setRowSpan(allocator, &c, disk, row_span, @import("../bills_policy.zig").defaultKvBits(config));
 }
 
 pub fn setRowSpan(allocator: std.mem.Allocator, c: *const step5_config.Config, disk: *kv_disk_cache.DiskTier, span: u32, kv_bits: u64) !void {
@@ -770,12 +770,12 @@ const Adapter = struct {
 };
 
 test "step5 prefix: setDiskGrownSpec sets row_bytes across all supported KV widths (16, 8, 6, 4)" {
-    const bills = @import("../bills.zig");
+    const launch_state = @import("../server_state.zig");
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const prev_kv = bills.launch_state.configured_kv_quant;
-    defer bills.launch_state.configured_kv_quant = prev_kv;
-    bills.launch_state.configured_kv_quant = null;
+    const prev_kv = launch_state.configured_kv_quant;
+    defer launch_state.configured_kv_quant = prev_kv;
+    launch_state.configured_kv_quant = null;
     const c = try step5_config.parseText(@import("step5_fixtures.zig").config);
     for ([_]struct { kv: kv_quant.KVQuantConfig, bits: u64 }{
         .{ .kv = .dense, .bits = 16 },

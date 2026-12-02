@@ -4,7 +4,9 @@
 const std = @import("std");
 const ledger = @import("../ledger.zig");
 const model_mod = @import("../model.zig");
-const bills = @import("../bills.zig");
+const bills_policy = @import("../bills_policy.zig");
+const bills_ledger = @import("../bills_ledger.zig");
+const server_state = @import("../server_state.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const row_store = @import("../row_store.zig");
 const step5_config = @import("step5_config.zig");
@@ -184,15 +186,15 @@ pub fn joinedRowsCap(config: *const model_mod.ModelConfig) u64 {
 
 /// SSD write-through copy permit for restore points (0 when off or RAM prefix cache is active).
 pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
-    const base = bills.effectiveSsmCheckpointStride(
-        bills.launch_state.ssm_checkpoint_stride,
-        bills.launch_state.prefix_cache_capacity,
-        bills.launch_state.prefix_cache_ram_enabled,
-        bills.diskBytesFor(config),
+    const base = bills_policy.effectiveSsmCheckpointStride(
+        server_state.ssm_checkpoint_stride,
+        server_state.prefix_cache_capacity,
+        server_state.prefix_cache_ram_enabled,
+        bills_policy.diskBytesFor(config),
     );
-    const stride: u64 = bills.walkStride(config, base, chunk);
-    if (stride == 0 or bills.launch_state.prefix_cache_ram_enabled or bills.diskBytesFor(config) == 0) return 0;
-    return bills.launch_state.disk_writer_permit_bytes;
+    const stride: u64 = bills_ledger.walkStride(config, base, chunk);
+    if (stride == 0 or server_state.prefix_cache_ram_enabled or bills_policy.diskBytesFor(config) == 0) return 0;
+    return server_state.disk_writer_permit_bytes;
 }
 
 /// Widest verify block for MTP-3: pending token `t1` plus up to 3 drafted tokens.
