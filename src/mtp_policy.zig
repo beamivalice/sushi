@@ -14,6 +14,7 @@ const sampler = @import("sampler.zig");
 const arch_state = @import("arch/arch_state.zig");
 const arch_config = @import("arch/config.zig");
 const arch_drafter = @import("arch/drafter.zig");
+const arch_kernels = @import("arch/kernels.zig");
 const model_mod = @import("model.zig");
 const registry = @import("arch/registry.zig");
 const Generator = generate_mod.Generator;
@@ -229,7 +230,7 @@ pub fn persistRoundCost(self: *Generator) void {
     const t = &self.xfm.spec.round_cost;
     const folded = round_cost.totalFolded(t);
     if (folded == t.stored_at) return;
-    round_cost.storeCached(self.timer.io, self.xfm.spec.round_cost_key.slice(), t);
+    round_cost.storeCached(self.timer.io, self.xfm.spec.round_cost_key.slice(), t, arch_kernels.diagArmed());
     t.stored_at = folded;
 }
 

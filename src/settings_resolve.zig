@@ -1,6 +1,7 @@
 //! Where a launch flag, a `model-settings.json` value and a default meet: an explicit flag outranks the file, which
 //! outranks the default. A flag the operator did not pass is null, never a value beside a "given" bit.
 const std = @import("std");
+const setting_source = @import("setting_source.zig");
 const model_settings = @import("model_settings.zig");
 const model_mod = @import("model.zig");
 const arch_config = @import("arch/config.zig");
@@ -11,26 +12,10 @@ const prefill_plan = @import("prefill_plan.zig");
 const status = @import("status.zig");
 
 /// Where a load's value for one key came from. A request's own field outranks all of them.
-pub const Source = enum { flag, model_settings, default };
-
-pub fn Setting(comptime T: type) type {
-    return struct { value: T, source: Source };
-}
-
-/// `flag` null = not given; `file` null = the file says nothing.
-pub fn resolve(comptime T: type, flag: ?T, file: ?T, default: T) Setting(T) {
-    if (flag) |f| return .{ .value = f, .source = .flag };
-    if (file) |s| return .{ .value = s, .source = .model_settings };
-    return .{ .value = default, .source = .default };
-}
-
-pub fn sourceLabel(source: Source, flag_name: []const u8) []const u8 {
-    return switch (source) {
-        .flag => flag_name,
-        .model_settings => "model-settings.json",
-        .default => "default",
-    };
-}
+pub const Source = setting_source.Source;
+pub const Setting = setting_source.Setting;
+pub const resolve = setting_source.resolve;
+pub const sourceLabel = setting_source.sourceLabel;
 
 /// The launch flags no load params carry: set once by `main` before the first load, null = not given.
 pub const Launch = struct {
@@ -43,16 +28,9 @@ pub const Launch = struct {
 
 pub var launch: Launch = .{};
 
-/// The widths a load's prefill chunk may take, widest first. Every bound of it (`--prefill-chunk-max`,
-/// `--prefill-chunk-min`, and their model-settings keys) is one of them, else it is refused by name.
-pub const static_chunk_rungs = [_]u32{ 8192, 4096, 2048, 1024, 512 };
-/// `static_chunk_rungs` as a refusal names them.
-pub const static_chunk_rungs_text = "512, 1024, 2048, 4096 or 8192 rows";
-
-pub fn isStaticChunkRung(rows: u64) bool {
-    for (static_chunk_rungs) |r| if (rows == r) return true;
-    return false;
-}
+pub const static_chunk_rungs = setting_source.static_chunk_rungs;
+pub const static_chunk_rungs_text = setting_source.static_chunk_rungs_text;
+pub const isStaticChunkRung = setting_source.isStaticChunkRung;
 
 /// The rows a model's prefill chunk is chosen within. `max_given` / `min_given`: a flag or a model-settings key named
 /// it; else it is the model's own default.
@@ -192,7 +170,7 @@ pub fn resolveConcurrency(config: *model_mod.ModelConfig) void {
 }
 
 const testing = std.testing;
-const kv_quant = @import("kv_quant.zig");
+const kv_quant = @import("kv_quant_config.zig");
 const http = @import("http.zig");
 const server_state = @import("server_state.zig");
 

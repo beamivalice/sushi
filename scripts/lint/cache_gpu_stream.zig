@@ -10,6 +10,7 @@ pub const reason = "cache array work on MLX's stream is refused inside an engine
 
 const scoped = [_][]const u8{
     "prefix_cache.zig",
+    "prefix_cache_types.zig",
     "prefix_cache_index.zig",
     "prefix_cache_evict.zig",
     "prefix_cache_commit.zig",

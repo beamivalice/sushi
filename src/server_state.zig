@@ -2,7 +2,7 @@
 //! scheduler read. Written before `serve` accepts a connection unless a field says otherwise.
 const std = @import("std");
 const io_util = @import("io_util.zig");
-const settings_resolve = @import("settings_resolve.zig");
+const setting_source = @import("setting_source.zig");
 const model_settings = @import("model_settings.zig");
 const trunk = @import("trunk.zig");
 const scheduler_mod = @import("scheduler.zig");
@@ -213,7 +213,7 @@ pub var prefix_cache_ram_enabled: bool = false;
 pub var prefix_cache_mem_bytes: u64 = PREFIX_CACHE_MEM_DEFAULT;
 pub const PREFIX_CACHE_MEM_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
 /// `.flag` once `--prefix-cache-mem` is given: the operator's number is used as given, even when it equals the default.
-pub var prefix_cache_mem_source: settings_resolve.Source = .default;
+pub var prefix_cache_mem_source: setting_source.Source = .default;
 
 /// `--prefix-cache-mem 0` (or `off`) is "no RAM retention".
 pub fn ramRetentionForMemArg(mem_bytes: u64) bool {
@@ -232,15 +232,15 @@ test "ramRetentionForMemArg: a zero budget keeps RAM retention off" {
 pub var prefix_cache_disk_bytes: u64 = disk_placement.DEFAULT_DISK_CAP;
 /// Who named the ask: `--prefix-cache-disk` (`.flag`) or `server.prefix_cache_disk_gb` (`.model_settings`) make the
 /// number the budget as given; `.default` leaves it to the per-model sizing.
-pub var prefix_cache_disk_source: settings_resolve.Source = .default;
+pub var prefix_cache_disk_source: setting_source.Source = .default;
 
 /// The settings API's write. Publishes the bytes before a named source, so a reader that sees the source sees its number.
-pub fn setDiskAsk(bytes: u64, source: settings_resolve.Source) void {
+pub fn setDiskAsk(bytes: u64, source: setting_source.Source) void {
     if (source != .default) {
         @atomicStore(u64, &prefix_cache_disk_bytes, bytes, .monotonic);
-        @atomicStore(settings_resolve.Source, &prefix_cache_disk_source, source, .release);
+        @atomicStore(setting_source.Source, &prefix_cache_disk_source, source, .release);
     } else {
-        @atomicStore(settings_resolve.Source, &prefix_cache_disk_source, source, .release);
+        @atomicStore(setting_source.Source, &prefix_cache_disk_source, source, .release);
         @atomicStore(u64, &prefix_cache_disk_bytes, bytes, .monotonic);
     }
 }
@@ -321,7 +321,7 @@ pub fn setWiredMarginFile(gib: ?u32) void {
 
 fn wiredMarginBytesWithDefault(default_bytes: u64) u64 {
     const file = wired_margin_file_gib.load(.monotonic);
-    return settings_resolve.resolve(u64, wired_margin_flag_bytes, if (file != no_wired_margin_file) @as(u64, file) << 30 else null, default_bytes).value;
+    return setting_source.resolve(u64, wired_margin_flag_bytes, if (file != no_wired_margin_file) @as(u64, file) << 30 else null, default_bytes).value;
 }
 
 /// What stays unplanned under a raised wired limit: flag, else the saved value, else the default. Every reader asks at

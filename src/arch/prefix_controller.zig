@@ -15,7 +15,7 @@
 const std = @import("std");
 const arch_seats = @import("seats.zig");
 const prefix_policy = @import("../prefix_policy.zig");
-const kv_quant = @import("../kv_quant.zig");
+const kv_quant = @import("../kv_quant_config.zig");
 const log = @import("../log.zig");
 const io_util = @import("../io_util.zig");
 

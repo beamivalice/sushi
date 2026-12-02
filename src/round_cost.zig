@@ -769,8 +769,8 @@ pub fn persistDiagArmedFrom(raws: []const ?[*:0]const u8) bool {
     return false;
 }
 
-pub fn persistDiagArmed() bool {
-    return @import("arch/kernels.zig").diagArmed() or depth_bounds.active.pinned() != null or
+pub fn persistDiagArmed(arch_diag_armed: bool) bool {
+    return arch_diag_armed or depth_bounds.active.pinned() != null or
         persistDiagArmedFrom(&.{std.c.getenv("SUSHI_MTP_TRACE")});
 }
 
@@ -1035,8 +1035,8 @@ pub fn loadCached(allocator: std.mem.Allocator, io: std.Io, key: []const u8, lay
 }
 
 /// Best-effort: a machine that cannot write re-explores next boot.
-pub fn storeCached(io: std.Io, key: []const u8, t: *const Table) void {
-    if (!storeShouldWrite(persistEnabled(), persistDiagArmed(), key.len)) return;
+pub fn storeCached(io: std.Io, key: []const u8, t: *const Table, arch_diag_armed: bool) void {
+    if (!storeShouldWrite(persistEnabled(), persistDiagArmed(arch_diag_armed), key.len)) return;
     var dir_buf: [512]u8 = undefined;
     const dir = std.fmt.bufPrint(&dir_buf, "{s}/.sushi/round-cost", .{homeDir()}) catch return;
     io_util.makeDirPath(io, dir) catch return;
@@ -1637,6 +1637,7 @@ test "round_cost: persist write is a no-op when a diagnostic that adds barriers 
     try testing.expect(persistDiagArmedFrom(&.{ "0", "0", "0" }) == false);
     try testing.expect(persistDiagArmedFrom(&.{ null, "1", null }));
     try testing.expect(persistDiagArmedFrom(&.{ null, null, "5" }));
+    try testing.expect(persistDiagArmed(true));
 }
 
 test "round_cost: RoundLog names the rounds that stalled, against the median of their own width" {

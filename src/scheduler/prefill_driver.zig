@@ -23,6 +23,7 @@ const prefix_cache_mod = @import("../prefix_cache.zig");
 const prefix_ops = @import("prefix_ops.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const restore_dump = @import("../restore_dump.zig");
+const restore_tape_emit = @import("../restore_tape_emit.zig");
 const sched_policy = @import("../sched_policy.zig");
 const services_mod = @import("services.zig");
 const token_sink = @import("token_sink.zig");
@@ -646,7 +647,7 @@ pub fn prefillRestore(sch: anytype, slot: anytype, sp: anytype, comptime ops: an
         }
         lk.mtp = null;
     }
-    if (restore_dump.tapeOn()) restore_dump.tapeLookup(.{
+    if (restore_tape_emit.tapeOn()) restore_tape_emit.tapeLookup(.{
         .hc = hc,
         .request = slot.request_id,
         .prompt = slot.full_prompt,

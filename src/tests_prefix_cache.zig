@@ -15,6 +15,7 @@ comptime {
 
 test {
     _ = @import("disk_placement.zig");
+    _ = @import("disk_placement_test.zig");
     _ = @import("kv_disk_fs.zig");
     _ = @import("kv_disk_index_test.zig");
     _ = @import("kv_disk_persist_test.zig");

@@ -1,10 +1,14 @@
-const trunk = @import("trunk.zig");
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const device = @import("sushi_exl3").device;
 const testing = std.testing;
-const verifyQmmEnabled = trunk.verifyQmmEnabled;
+
+pub var verify_qmm_override: ?bool = null;
+
+pub fn verifyQmmEnabled() bool {
+    return verify_qmm_override orelse true;
+}
 
 /// Human-readable NAX status for `--version` / the app's Settings ("nax"
 /// line, first token on/off, remainder the reason). Hardware + OS is the

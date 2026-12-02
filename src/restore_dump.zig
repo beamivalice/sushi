@@ -4,10 +4,6 @@ const st = @import("safetensors.zig");
 const trunk = @import("trunk.zig");
 const log = @import("log.zig");
 const tape = @import("restore_tape.zig");
-const pc = @import("prefix_cache.zig");
-const prefix_arch = @import("arch/prefix.zig");
-const dflash_mod = @import("dflash.zig");
-const generate_mod = @import("generate.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -262,13 +258,13 @@ fn feedKvEntry(h: *Sha256, e: *const trunk.KVCacheEntry, matched: usize, s: mlx.
     }
 }
 
-fn kvLayerHex(cache: *const KVCache, layer: usize, matched: usize, s: mlx.mlx_stream) !tape.Hex {
+pub fn kvLayerHex(cache: *const KVCache, layer: usize, matched: usize, s: mlx.mlx_stream) !tape.Hex {
     var h = Sha256.init(.{});
     try feedKvEntry(&h, &cache.entries[layer], matched, s);
     return tape.hex(h.finalResult());
 }
 
-fn kvWholeHex(cache: *const KVCache, matched: usize, s: mlx.mlx_stream) !tape.Hex {
+pub fn kvWholeHex(cache: *const KVCache, matched: usize, s: mlx.mlx_stream) !tape.Hex {
     var h = Sha256.init(.{});
     feedInt(&h, cache.step);
     for (cache.entries) |*e| try feedKvEntry(&h, e, matched, s);
@@ -290,110 +286,10 @@ pub fn feedSsmEntry(h: *Sha256, e: *const SSMCacheEntry, s: mlx.mlx_stream) !voi
     h.update(std.mem.sliceAsBytes(e.ple_prev[0..]));
 }
 
-fn ssmLayerHex(e: *const SSMCacheEntry, s: mlx.mlx_stream) !tape.Hex {
+pub fn ssmLayerHex(e: *const SSMCacheEntry, s: mlx.mlx_stream) !tape.Hex {
     var h = Sha256.init(.{});
     try feedSsmEntry(&h, e, s);
     return tape.hex(h.finalResult());
-}
-
-pub const TapeLookup = struct {
-    hc: *const pc.HotPrefixCache,
-    request: u64,
-    prompt: []const u32,
-    matched: usize,
-    cache: *const KVCache,
-    rec: pc.Recurrent,
-    dflash: ?*const dflash_mod.DflashCtx,
-    dflash_base: ?usize,
-    mtp: ?*const generate_mod.MtpCacheRef,
-    mtp_base: ?usize,
-    entry_id: u64,
-    s: mlx.mlx_stream,
-};
-
-pub fn tapeOn() bool {
-    return tape.on();
-}
-
-fn tapeWrite(comptime emit: anytype, args: anytype) void {
-    var out: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
-    defer out.deinit();
-    @call(.auto, emit, .{&out.writer} ++ args) catch return;
-    tape.append(out.written());
-}
-
-/// Appends the `lookup` row; a digest that cannot be computed is a null or zero field, never a failed request.
-pub fn tapeLookup(a: TapeLookup) void {
-    const gpa = std.heap.page_allocator;
-    const had_error = mlx.errorPending();
-    defer mlx.dropLatchedErrorUnless(had_error);
-    const hc = a.hc;
-    const tier: []const u8 = if (a.matched == 0) "none" else if (hc.last_restored_live) "live" else if (hc.last_restored_disk_id != null) "ssd" else "ram";
-    var source_id: u64 = 0;
-    var source_tokens: ?usize = null;
-    if (a.matched > 0 and !hc.last_restored_live) {
-        if (hc.last_restored_disk_id) |id| {
-            source_id = id;
-            if (hc.disk) |*d| for (d.entries.items) |e| if (e.id == id) {
-                source_tokens = e.tokens.len;
-            };
-        } else if (a.entry_id != 0) {
-            source_id = a.entry_id;
-            for (hc.entries.items) |e| if (e.id == a.entry_id) {
-                source_tokens = e.tokens.len;
-            };
-        }
-    }
-    var row: tape.Lookup = .{
-        .seq = tape.nextSeq(),
-        .request = a.request,
-        .prompt_len = a.prompt.len,
-        .prompt_sha = tape.idsHex(a.prompt),
-        .matched = a.matched,
-        .tier = tier,
-        .source_id = source_id,
-        .source_tokens = source_tokens,
-        .dflash = .{ .base = a.dflash_base, .adopted = a.dflash != null },
-        .mtp = .{ .base = a.mtp_base, .adopted = a.mtp != null },
-    };
-    const kv = gpa.alloc(tape.Hex, a.cache.entries.len) catch return;
-    defer gpa.free(kv);
-    var ssm: []tape.Hex = &.{};
-    defer if (ssm.len > 0) gpa.free(ssm);
-    if (a.matched > 0) {
-        for (kv, 0..) |*slot, i| slot.* = kvLayerHex(a.cache, i, a.matched, a.s) catch std.mem.zeroes(tape.Hex);
-        row.kv = kv;
-        if (a.rec == .ssm) {
-            ssm = gpa.alloc(tape.Hex, a.rec.ssm.len) catch &.{};
-            for (ssm, a.rec.ssm) |*slot, *e| slot.* = ssmLayerHex(e, a.s) catch std.mem.zeroes(tape.Hex);
-            row.ssm = ssm;
-        }
-        if (a.rec == .arch) {
-            var h = Sha256.init(.{});
-            if (prefix_arch.stateDigest(a.rec.arch, &h, a.s)) |_| row.arch = tape.hex(h.finalResult()) else |_| {}
-        }
-        if (a.dflash) |d| row.dflash_ctx = kvWholeHex(&d.cache, std.math.maxInt(usize), a.s) catch null;
-        if (a.mtp) |m| {
-            if (m.kv()) |k| row.mtp_kv = kvWholeHex(k, std.math.maxInt(usize), a.s) catch null;
-            if (m.head()) |head| {
-                var h = Sha256.init(.{});
-                if (prefix_arch.headDigest(head, &h, a.s)) |done| {
-                    if (done) row.mtp_head = tape.hex(h.finalResult());
-                } else |_| {}
-            }
-        }
-    }
-    tapeWrite(tape.writeLookup, .{row});
-}
-
-/// Appends the `tier` row: the SSD records after a flush.
-pub fn tapeTier(hc: *const pc.HotPrefixCache, request: u64) void {
-    const d = hc.disk orelse return;
-    tapeWrite(tape.writeTier, .{ std.heap.page_allocator, request, d.entries.items, d.total_bytes });
-}
-
-pub fn tapeGen(request: u64, ids: []const u32, finish: []const u8) void {
-    tapeWrite(tape.writeGen, .{ request, ids, finish });
 }
 
 test "dumpRestoreDirFromEnv: absent or 0 is off" {
@@ -406,14 +302,38 @@ test "dumpRestoreDirFromEnv: absent or 0 is off" {
 }
 
 test "tape digest: a layer's hash is stable, per layer, and moves with the rows and the stored length" {
+    const Helper = struct {
+        fn fill(cache: *KVCache, s: mlx.mlx_stream, n_layers: u32, tokens: u32) !void {
+            var written: u32 = 0;
+            while (written < tokens) {
+                const step: u32 = @min(64, tokens - written);
+                cache.bound(@max(cache.end_tokens, written + step));
+                var li: u32 = 0;
+                while (li < n_layers) : (li += 1) {
+                    var flat = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(flat);
+                    const count: f64 = @floatFromInt(step * 8);
+                    const base: f64 = @floatFromInt(written * 8 + li * 1_000_000);
+                    try mlx.check(mlx.mlx_arange(&flat, base, base + count, 1.0, .float32, s));
+                    var k = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(k);
+                    const shape = [_]c_int{ 1, 1, @intCast(step), 8 };
+                    try mlx.check(mlx.mlx_reshape(&k, flat, &shape, 4, s));
+                    var view = try cache.update(li, k, k, s, 0);
+                    view.deinit();
+                }
+                written += step;
+            }
+        }
+    };
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     var short = try KVCache.init(std.testing.allocator, 3);
     defer short.deinit();
     var long = try KVCache.init(std.testing.allocator, 3);
     defer long.deinit();
-    try pc.testFillCache(&short, s, 3, 8);
-    try pc.testFillCache(&long, s, 3, 12);
+    try Helper.fill(&short, s, 3, 8);
+    try Helper.fill(&long, s, 3, 12);
     var layer_hex: [3]tape.Hex = undefined;
     for (&layer_hex, 0..) |*slot, i| {
         slot.* = try kvLayerHex(&short, i, 8, s);
@@ -423,7 +343,7 @@ test "tape digest: a layer's hash is stable, per layer, and moves with the rows 
     try std.testing.expect(!std.mem.eql(u8, &layer_hex[0], &(try kvLayerHex(&short, 0, 7, s))));
     var again = try KVCache.init(std.testing.allocator, 3);
     defer again.deinit();
-    try pc.testFillCache(&again, s, 3, 8);
+    try Helper.fill(&again, s, 3, 8);
     for (layer_hex, 0..) |want, i| try std.testing.expectEqualSlices(u8, &want, &(try kvLayerHex(&again, i, 8, s)));
     // A restore fills the storage buffers and leaves the views empty until the next append.
     for (again.entries) |*e| {

@@ -9,6 +9,7 @@ const tokenizer_mod = @import("tokenizer.zig");
 const kv_quant_mod = @import("kv_quant.zig");
 const model_settings_mod = @import("model_settings.zig");
 const effort_mod = @import("effort.zig");
+const prefix_policy = @import("prefix_policy.zig");
 const arch_config = @import("arch/config.zig");
 const registry = @import("arch/registry.zig");
 
@@ -784,7 +785,7 @@ pub const ModelConfig = struct {
     /// Rows below the prompt end a ring checkpoint keeps past its window: the
     /// next turn's match lands a few tokens short of the prompt when the
     /// template re-renders the generation suffix (`prefill_plan.SSM_SNAPSHOT_BACKOFF`).
-    pub const SWA_RING_CHECKPOINT_BACKOFF: u64 = 30;
+    pub const SWA_RING_CHECKPOINT_BACKOFF: u64 = prefix_policy.SWA_RING_CHECKPOINT_BACKOFF;
 
     /// Rows per sliding layer of the prompt-end restore point
     /// (`KVCache.ringCheckpoint`), 0 on an arch that does not ring.

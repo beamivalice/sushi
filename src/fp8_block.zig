@@ -8,6 +8,7 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
+const nax_gate = @import("nax_gate.zig");
 
 pub const BLOCK: u32 = 128;
 
@@ -1136,7 +1137,7 @@ fn expectTileWithinBar(tw: *const TestWeight, dq: *const DequantRef, x: []const 
 }
 
 fn naxForTest() bool {
-    return mlx.streamIsGpu(mlx.gpuStream()) and @import("trunk.zig").verifyQmmNaxAvailable();
+    return mlx.streamIsGpu(mlx.gpuStream()) and nax_gate.verifyQmmNaxAvailable();
 }
 
 test "fp8 block serving tile stays within bf16 rounding plus an f32 sum over the dequant route's weights" {

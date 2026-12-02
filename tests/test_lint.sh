@@ -1817,6 +1817,80 @@ expect_green "valid strict acyclic dsv41 and hy4flash model split DAG imports"
 
 # AST-level @import coverage across all 11 layering rules: function bodies, comptime blocks,
 # grouped expressions, escaped string literals, `++` concatenation, multiline strings, and fail-closed non-literals.
+# rule cache-cycle-layer
+tree
+printf '%s\n' 'const x = @import("log.zig"); pub fn f() void { _ = x; }' > "$TMP/t/src/setting_source.zig"
+expect_red "setting_source importing any .zig file" 'src/setting_source.zig:1:11 \[cache-cycle-layer\] -: forbidden @import("log.zig")'
+
+tree
+printf '%s\n' 'const m = @import("mlx.zig"); pub fn f() void { _ = m; }' > "$TMP/t/src/kv_quant_config.zig"
+expect_red "kv_quant_config importing mlx.zig" 'src/kv_quant_config.zig:1:11 \[cache-cycle-layer\] -: forbidden @import("mlx.zig")'
+
+tree
+printf '%s\n' 'pub fn f() void { _ = @import("settings_resolve.zig"); }' > "$TMP/t/src/kv_quant.zig"
+expect_red "kv_quant fn-body importing settings_resolve.zig" 'src/kv_quant.zig:1:23 \[cache-cycle-layer\] f: forbidden global-cycle @import("settings_resolve.zig")'
+
+tree
+printf '%s\n' 'pub fn f() void { _ = @import("trunk.zig"); }' > "$TMP/t/src/nax_gate.zig"
+expect_red "nax_gate fn-body importing trunk.zig" 'src/nax_gate.zig:1:23 \[cache-cycle-layer\] f: forbidden global-cycle @import("trunk.zig")'
+
+tree
+printf '%s\n' 'pub fn f() void { _ = @import("arch/kernels.zig"); }' > "$TMP/t/src/round_cost.zig"
+expect_red "round_cost fn-body importing arch/kernels.zig" 'src/round_cost.zig:1:23 \[cache-cycle-layer\] f: forbidden global-cycle @import("arch/kernels.zig")'
+
+tree
+printf '%s\n' 'const v = @import("version.zig"); pub fn f() void { _ = v; }' > "$TMP/t/src/update.zig"
+expect_red "update importing version.zig" 'src/update.zig:1:11 \[cache-cycle-layer\] -: forbidden global-cycle @import("version.zig")'
+
+tree
+printf '%s\n' 'const d = @import("kv_disk_cache.zig"); pub fn f() void { _ = d; }' > "$TMP/t/src/disk_placement.zig"
+expect_red "disk_placement importing kv_disk_cache.zig" 'src/disk_placement.zig:1:11 \[cache-cycle-layer\] -: forbidden kv-disk upward/peer @import("kv_disk_cache.zig")'
+
+tree
+printf '%s\n' 'const d = @import("kv_disk_cache.zig"); pub fn f() void { _ = d; }' > "$TMP/t/src/kv_disk_index.zig"
+expect_red "kv_disk_index importing kv_disk_cache.zig" 'src/kv_disk_index.zig:1:11 \[cache-cycle-layer\] -: forbidden kv-disk upward/peer @import("kv_disk_cache.zig")'
+
+tree
+printf '%s\n' 'const p = @import("kv_disk_persist.zig"); pub fn f() void { _ = p; }' > "$TMP/t/src/kv_disk_restore.zig"
+expect_red "kv_disk_restore importing peer kv_disk_persist.zig" 'src/kv_disk_restore.zig:1:11 \[cache-cycle-layer\] -: forbidden kv-disk upward/peer @import("kv_disk_persist.zig")'
+
+tree
+printf '%s\n' 'const a = @import("arch/prefix.zig"); pub fn f() void { _ = a; }' > "$TMP/t/src/kv_disk_persist.zig"
+expect_red "kv_disk_persist importing arch/prefix.zig" 'src/kv_disk_persist.zig:1:11 \[cache-cycle-layer\] -: forbidden leaf @import("arch/prefix.zig")'
+
+tree
+printf '%s\n' 'const pc = @import("prefix_cache.zig"); pub fn f() void { _ = pc; }' > "$TMP/t/src/prefix_cache_evict.zig"
+expect_red "prefix_cache_evict importing parent prefix_cache.zig" 'src/prefix_cache_evict.zig:1:12 \[cache-cycle-layer\] -: forbidden prefix-cache upward/peer @import("prefix_cache.zig")'
+
+tree
+printf '%s\n' 'const c = @import("prefix_cache_commit.zig"); pub fn f() void { _ = c; }' > "$TMP/t/src/prefix_cache_index.zig"
+expect_red "prefix_cache_index importing peer prefix_cache_commit.zig" 'src/prefix_cache_index.zig:1:11 \[cache-cycle-layer\] -: forbidden prefix-cache upward/peer @import("prefix_cache_commit.zig")'
+
+tree
+printf '%s\n' 'const pc = @import("prefix_cache.zig"); pub fn f() void { _ = pc; }' > "$TMP/t/src/restore_dump.zig"
+expect_red "restore_dump importing prefix_cache.zig" 'src/restore_dump.zig:1:12 \[cache-cycle-layer\] -: forbidden prefix-cache upward/peer @import("prefix_cache.zig")'
+
+tree
+printf '%s\n' 'const e = @import("restore_tape_emit.zig"); pub fn f() void { _ = e; }' > "$TMP/t/src/prefix_cache.zig"
+expect_red "prefix_cache importing upper restore_tape_emit.zig" 'src/prefix_cache.zig:1:11 \[cache-cycle-layer\] -: forbidden prefix-cache upward/peer @import("restore_tape_emit.zig")'
+
+tree
+printf '%s\n' \
+  'const ss = @import("setting_source.zig");' \
+  'pub fn ok() void { _ = ss; }' > "$TMP/t/src/kv_quant_config.zig"
+printf '%s\n' \
+  'const t = @import("kv_disk_types.zig");' \
+  'const p = @import("disk_placement.zig");' \
+  'const f = @import("kv_disk_fs.zig");' \
+  'pub fn ok() void { _ = .{ t, p, f }; }' > "$TMP/t/src/kv_disk_index.zig"
+printf '%s\n' \
+  'const t = @import("prefix_cache_types.zig");' \
+  'const e = @import("prefix_cache_evict.zig");' \
+  'const r = @import("restore_dump.zig");' \
+  'pub fn ok() void { _ = .{ t, e, r }; }' > "$TMP/t/src/prefix_cache_index.zig"
+expect_green "allowed downward DAG imports in cache-cycle-layer stay green"
+
+# full-AST import evasion probes across all layering rules (fn body, comptime, grouped, escaped, concat, non-literal)
 tree
 mkdir -p "$TMP/t/src/scheduler" "$TMP/t/src/tensor" "$TMP/t/src/expert_stream" "$TMP/t/src/qwen4" "$TMP/t/src/exl3" "$TMP/t/src/model_load" "$TMP/t/src/dsv41"
 printf '%s\n' \
@@ -1849,6 +1923,10 @@ printf '%s\n' \
   'pub fn f() void { _ = @import(("ser" ++ "ver.zig")); }' > "$TMP/t/src/http_conn.zig"
 printf '%s\n' \
   'comptime { _ = @import(("../hy4flash/" ++ "hy4_model.zig")); }' > "$TMP/t/src/dsv41/dsv41_weights.zig"
+printf '%s\n' \
+  'pub fn f() void { _ = @import(("prefix_" ++ "cache\x2ezig")); const p = "prefix_cache.zig"; _ = @import(p); }' > "$TMP/t/src/prefix_cache_commit.zig"
+printf '%s\n' \
+  'comptime { _ = @import(comptime "kv_disk_" ++ "cache.zig"); }' > "$TMP/t/src/kv_disk_persist.zig"
 expect_red "grouped @import in fn body" 'src/scheduler/evade.zig:2:15 \[scheduler-leaf-import\] f: forbidden leaf @import("../server.zig")'
 expect_red "escaped string @import in fn body" 'src/scheduler/evade.zig:3:15 \[scheduler-leaf-import\] f: forbidden leaf @import("../server.zig")'
 expect_red "concatenated string @import in fn body" 'src/scheduler/evade.zig:4:15 \[scheduler-leaf-import\] f: forbidden leaf @import("../server.zig")'
@@ -1864,6 +1942,9 @@ expect_red "bills-leaf-import non-literal @import in fn body" 'src/bills_policy.
 expect_red "model-load-leaf-import comptime escaped @import" 'src/model_load/weights.zig:1:16 \[model-load-leaf-import\] -: forbidden leaf @import("../model_load.zig")'
 expect_red "server-ingress-layer grouped concat @import in fn body" 'src/http_conn.zig:1:23 \[server-ingress-layer\] f: layer violation @import("server.zig")'
 expect_red "arch-model-leaf-import comptime grouped concat @import" 'src/dsv41/dsv41_weights.zig:1:16 \[arch-model-leaf-import\] -: forbidden leaf @import("../hy4flash/hy4_model.zig")'
+expect_red "cache-cycle-layer grouped concat escaped @import in fn body" 'src/prefix_cache_commit.zig:1:23 \[cache-cycle-layer\] f: forbidden prefix-cache upward/peer @import("prefix_cache.zig")'
+expect_red "cache-cycle-layer non-literal @import in fn body" 'src/prefix_cache_commit.zig:1:97 \[cache-cycle-layer\] f: forbidden non-literal @import(...)'
+expect_red "cache-cycle-layer comptime concat @import" 'src/kv_disk_persist.zig:1:16 \[cache-cycle-layer\] -: forbidden kv-disk upward/peer @import("kv_disk_cache.zig")'
 
 tree
 mkdir -p "$TMP/t/src/scheduler"

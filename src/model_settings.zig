@@ -5,14 +5,14 @@
 //! logged and treated as empty: a settings typo must never stop a load.
 const std = @import("std");
 const io_util = @import("io_util.zig");
-const kv_quant = @import("kv_quant.zig");
+const kv_quant = @import("kv_quant_config.zig");
 const log = @import("log.zig");
 const default_port = @import("default_port.zig");
 const effort = @import("effort.zig");
-const settings_resolve = @import("settings_resolve.zig");
+const setting_source = @import("setting_source.zig");
 const sched_policy = @import("sched_policy.zig");
 
-const Source = settings_resolve.Source;
+const Source = setting_source.Source;
 
 /// `--preserve-thinking on|off`; null = not given. Read per render, where a
 /// request's `chat_template_kwargs.preserve_thinking` outranks it.
@@ -36,8 +36,8 @@ pub var expert_cache_bias_flag: ?f32 = null;
 pub const expert_cache_bias_max: f32 = 2;
 
 /// The manual context: `--ctx-size` > `ctx_size` > auto. 0 = auto, i.e. not given, on both sides.
-pub fn contextPick(flag: u32, setting: u32) settings_resolve.Setting(u32) {
-    return settings_resolve.resolve(u32, if (flag > 0) flag else null, if (setting > 0) setting else null, 0);
+pub fn contextPick(flag: u32, setting: u32) setting_source.Setting(u32) {
+    return setting_source.resolve(u32, if (flag > 0) flag else null, if (setting > 0) setting else null, 0);
 }
 
 /// Whether a load arms the MTP head, and whether requests then default to it on any arch.
@@ -46,7 +46,7 @@ pub const MtpChoice = struct {
     source: Source,
 
     pub fn resolve(flag: ?bool, setting: ?bool, default: bool) MtpChoice {
-        const p = settings_resolve.resolve(bool, flag, setting, default);
+        const p = setting_source.resolve(bool, flag, setting, default);
         return .{ .on = p.value, .source = p.source };
     }
 
@@ -61,7 +61,7 @@ pub const MtpChoice = struct {
     }
 
     pub fn sourceName(self: MtpChoice) []const u8 {
-        return settings_resolve.sourceLabel(self.source, if (self.on) "--mtp" else "--no-mtp");
+        return setting_source.sourceLabel(self.source, if (self.on) "--mtp" else "--no-mtp");
     }
 };
 
@@ -81,12 +81,12 @@ pub const VisionChoice = struct {
 
     /// `default_on` is false for a streamed load, whose tower and encode reserve come out of the expert cache.
     pub fn resolve(flag: ?bool, setting: ?bool, default_on: bool) VisionChoice {
-        const p = settings_resolve.resolve(bool, flag, setting, default_on);
+        const p = setting_source.resolve(bool, flag, setting, default_on);
         return .{ .on = p.value, .source = p.source };
     }
 
     pub fn sourceName(self: VisionChoice) []const u8 {
-        return settings_resolve.sourceLabel(self.source, if (self.on) "--vision" else "--no-vision");
+        return setting_source.sourceLabel(self.source, if (self.on) "--vision" else "--no-vision");
     }
 };
 
@@ -97,7 +97,7 @@ pub const CoolerChoice = struct {
     source: Source,
 
     pub fn resolve(flag_given: bool, setting: ?bool) CoolerChoice {
-        const p = settings_resolve.resolve(bool, if (flag_given) false else null, setting, true);
+        const p = setting_source.resolve(bool, if (flag_given) false else null, setting, true);
         return .{ .on = p.value, .source = p.source };
     }
 
@@ -666,14 +666,14 @@ fn ctxAboveWindow(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit, 
 }
 
 /// The same refusal for a value a load meets, from the file or from `--ctx-size`: the window the loaded config has, no edits.
-pub fn ctxAboveKvTokensLine(buf: []u8, ctx: u32, cap: u64, source: settings_resolve.Source) ?[]const u8 {
+pub fn ctxAboveKvTokensLine(buf: []u8, ctx: u32, cap: u64, source: setting_source.Source) ?[]const u8 {
     if (ctx == 0 or cap == 0 or ctx <= cap) return null;
     const key = if (source == .flag) "--ctx-size" else "ctx_size";
     const prefix = if (source == .flag) "" else "[model-settings] ";
     return std.fmt.bufPrint(buf, "{s}{s} {d} is above this model's max_kv_tokens {d}, the tokens its requests may hold together; lower {s} or raise max_kv_tokens", .{ prefix, key, ctx, cap, key }) catch null;
 }
 
-pub fn ctxAboveWindowLine(buf: []u8, ctx: u32, window: u32, yarn: ?u8, source: settings_resolve.Source) ?[]const u8 {
+pub fn ctxAboveWindowLine(buf: []u8, ctx: u32, window: u32, yarn: ?u8, source: setting_source.Source) ?[]const u8 {
     if (ctx == 0 or window == 0 or ctx <= window) return null;
     const key = if (source == .flag) "--ctx-size" else "ctx_size";
     const prefix = if (source == .flag) "" else "[model-settings] ";
@@ -786,8 +786,8 @@ pub fn refuseEdits(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
         const lim = limit(e.key, fit);
         if (lim.disabled) return .{ .key = e.key, .why = lim.why };
         if (v == .string and !choiceAllowed(e.key, v.string, fit)) return .{ .key = e.key, .why = "This model's cache cannot store that width." };
-        if (isChunkBound(e.key) and v == .integer and !settings_resolve.isStaticChunkRung(@intCast(@max(v.integer, 0))))
-            return .{ .key = e.key, .why = "This model's prefill chunk is one of " ++ settings_resolve.static_chunk_rungs_text ++ "." };
+        if (isChunkBound(e.key) and v == .integer and !setting_source.isStaticChunkRung(@intCast(@max(v.integer, 0))))
+            return .{ .key = e.key, .why = "This model's prefill chunk is one of " ++ setting_source.static_chunk_rungs_text ++ "." };
         if (lim.max > 0 and v == .integer and v.integer > lim.max and !std.mem.eql(u8, e.key, "ctx_size") and !isChunkBound(e.key)) return .{ .key = e.key, .why = if (lim.why.len > 0) lim.why else if (std.mem.eql(u8, e.key, "max_concurrent")) "This model's decode joins at most this many requests at once." else maxWhy(buf, lim.max) };
         for (lim.unset) |other| if (stateOf(existing, edits, other) != null) return .{ .key = e.key, .why = lim.why };
     }
@@ -1037,23 +1037,23 @@ pub const Server = struct {
 };
 
 /// An automatic network look is on unless `--no-update-check` or the file turns it off.
-pub fn autoCheck(no_update_check: bool, file: ?bool) settings_resolve.Setting(bool) {
-    return settings_resolve.resolve(bool, if (no_update_check) false else null, file, true);
+pub fn autoCheck(no_update_check: bool, file: ?bool) setting_source.Setting(bool) {
+    return setting_source.resolve(bool, if (no_update_check) false else null, file, true);
 }
 
 /// The load-time memory check runs unless `--skip-mem-preflight` or the file turns it off.
-pub fn skipMemPreflight(flag: bool, file: ?bool) settings_resolve.Setting(bool) {
-    return settings_resolve.resolve(bool, if (flag) true else null, file, false);
+pub fn skipMemPreflight(flag: bool, file: ?bool) setting_source.Setting(bool) {
+    return setting_source.resolve(bool, if (flag) true else null, file, false);
 }
 
 /// The Hugging Face Hub cache is only scanned when `--hf-cache` or `server.hf_cache` opts in; off by default.
-pub fn hfCache(flag: bool, file: ?bool) settings_resolve.Setting(bool) {
-    return settings_resolve.resolve(bool, if (flag) true else null, file, false);
+pub fn hfCache(flag: bool, file: ?bool) setting_source.Setting(bool) {
+    return setting_source.resolve(bool, if (flag) true else null, file, false);
 }
 
 /// A reply whose turn ends inside its thought is continued unless `--no-continue-after-thought` or the file turns it off.
-pub fn continueAfterThought(no_flag: bool, file: ?bool) settings_resolve.Setting(bool) {
-    return settings_resolve.resolve(bool, if (no_flag) false else null, file, true);
+pub fn continueAfterThought(no_flag: bool, file: ?bool) setting_source.Setting(bool) {
+    return setting_source.resolve(bool, if (no_flag) false else null, file, true);
 }
 
 /// The file's `"server"` section. `models_dir` borrows from `self`.
@@ -1354,7 +1354,7 @@ test "an explicit --ctx-size outranks the per-model ctx_size; 0 is auto on both 
     const t = std.testing;
     const flag = contextPick(16384, 4096);
     try t.expectEqual(@as(u32, 16384), flag.value);
-    try t.expectEqualStrings("--ctx-size", settings_resolve.sourceLabel(flag.source, "--ctx-size"));
+    try t.expectEqualStrings("--ctx-size", setting_source.sourceLabel(flag.source, "--ctx-size"));
     const file = contextPick(0, 4096);
     try t.expectEqual(@as(u32, 4096), file.value);
     try t.expectEqual(Source.model_settings, file.source);
@@ -1875,14 +1875,14 @@ test "model_settings: Sushi Cooler is on unless the flag, else the model's ds41_
     const t = std.testing;
     const dflt = CoolerChoice.resolve(false, null);
     try t.expect(dflt.on);
-    try t.expectEqual(settings_resolve.Source.default, dflt.source);
+    try t.expectEqual(setting_source.Source.default, dflt.source);
     try t.expect(CoolerChoice.resolve(false, true).on);
     const off = CoolerChoice.resolve(false, false);
     try t.expect(!off.on);
-    try t.expectEqual(settings_resolve.Source.model_settings, off.source);
+    try t.expectEqual(setting_source.Source.model_settings, off.source);
     const flagged = CoolerChoice.resolve(true, true);
     try t.expect(!flagged.on);
-    try t.expectEqual(settings_resolve.Source.flag, flagged.source);
+    try t.expectEqual(setting_source.Source.flag, flagged.source);
     const opt = .{ .flag = "--ds41-mlx-engine", .setting = "ds41_cooler" };
     try t.expectEqualStrings("--ds41-mlx-engine", flagged.sourceName(opt));
     try t.expectEqualStrings("model-settings.json ds41_cooler", off.sourceName(opt));

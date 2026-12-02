@@ -456,7 +456,7 @@ const RoomProbe = struct {
 };
 
 /// A load that declined its SSD tier (the resolver refused), with the ask `source` and a volume probe of `free`.
-fn declinedFixture(f: *AttachFixture, ram: bool, source: @import("../settings_resolve.zig").Source, free: u64) !CacheAttach {
+fn declinedFixture(f: *AttachFixture, ram: bool, source: @import("../setting_source.zig").Source, free: u64) !CacheAttach {
     server_state.setDiskAsk(1 << 30, source);
     var s = AttachFixture.settings(ram);
     s.disk_resolver = RoomProbe.refuse;
