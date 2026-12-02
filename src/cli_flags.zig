@@ -26,6 +26,7 @@ const model_settings_mod = @import("model_settings.zig");
 const cli_mod = @import("cli.zig");
 const help = @import("help.zig");
 const flag_value = @import("flag_value.zig");
+const loop_spec = @import("loop_spec.zig");
 const log = @import("log.zig");
 const sleep_inhibit_mod = @import("sleep_inhibit.zig");
 const parent_watch = @import("parent_watch.zig");
@@ -116,6 +117,7 @@ pub const LaunchArgs = struct {
     ibv_devices_flag: ?[]const u8 = null,
     memory_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64 = 0,
+    loop: loop_spec.LoopSpec = .{},
     run_opts: cli_mod.ReplOptions = .{},
 
     pub fn launchServe(self: *const LaunchArgs) LaunchServe {
@@ -486,6 +488,14 @@ pub fn parseLaunchArgs(
                 log.err("--ssd-prefetch: expected an integer in 0..100; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
+        } else if (loop_spec.parseOption(&out.loop, args, &i)) |parsed| {
+            switch (parsed) {
+                .applied => {},
+                .refused => |r| {
+                    log.err("{s}: {s}; got '{s}'\n", .{ r.name, r.expected, r.got });
+                    std.process.exit(1);
+                },
+            }
         } else if (arch_flags.parseOption(args, &i)) |parsed| {
             switch (parsed) {
                 .applied => {},

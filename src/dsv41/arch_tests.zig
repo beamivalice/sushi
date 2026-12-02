@@ -42,6 +42,8 @@ pub const tests = .{
 pub const host_tests = .{
     @import("dsv41_bills_test.zig"),
     @import("dsv41_flags_test.zig"),
+    @import("dsv41_loop.zig"),
+    @import("dsv41_lora.zig"),
     @import("dsv41_replay_test.zig"),
     @import("dsv41_chat.zig"),
 };

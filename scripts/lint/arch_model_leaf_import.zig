@@ -114,6 +114,8 @@ const allowed_dsv_weights = [_][]const u8{
     "src/dsv41/dsv41_config.zig",
     "src/dsv41/dsv41_engram.zig",
     "src/dsv41/dsv41_kernels.zig",
+    "src/dsv41/dsv41_loop.zig",
+    "src/dsv41/dsv41_lora.zig",
     "src/dsv41/dsv41_qat.zig",
     "src/dsv41/dsv41_scope.zig",
     "src/dsv41/dsv41_source.zig",
@@ -123,6 +125,8 @@ const allowed_dsv_weights = [_][]const u8{
 const allowed_dsv_mla = [_][]const u8{
     "src/dsv41/dsv41_config.zig",
     "src/dsv41/dsv41_kernels.zig",
+    "src/dsv41/dsv41_loop.zig",
+    "src/dsv41/dsv41_lora.zig",
     "src/dsv41/dsv41_qat.zig",
     "src/dsv41/dsv41_scope.zig",
     "src/dsv41/dsv41_store.zig",
@@ -132,6 +136,8 @@ const allowed_dsv_mla = [_][]const u8{
 const allowed_dsv_moe = [_][]const u8{
     "src/dsv41/dsv41_config.zig",
     "src/dsv41/dsv41_kernels.zig",
+    "src/dsv41/dsv41_loop.zig",
+    "src/dsv41/dsv41_lora.zig",
     "src/dsv41/dsv41_qat.zig",
     "src/dsv41/dsv41_scope.zig",
     "src/dsv41/dsv41_weights.zig",
@@ -141,6 +147,8 @@ const allowed_dsv_model = [_][]const u8{
     "src/dsv41/dsv41_config.zig",
     "src/dsv41/dsv41_engram.zig",
     "src/dsv41/dsv41_kernels.zig",
+    "src/dsv41/dsv41_loop.zig",
+    "src/dsv41/dsv41_lora.zig",
     "src/dsv41/dsv41_mla.zig",
     "src/dsv41/dsv41_moe.zig",
     "src/dsv41/dsv41_plan.zig",
@@ -154,6 +162,8 @@ const allowed_dsv_forward = [_][]const u8{
     "src/dsv41/dsv41_config.zig",
     "src/dsv41/dsv41_engram.zig",
     "src/dsv41/dsv41_kernels.zig",
+    "src/dsv41/dsv41_loop.zig",
+    "src/dsv41/dsv41_lora.zig",
     "src/dsv41/dsv41_mla.zig",
     "src/dsv41/dsv41_model.zig",
     "src/dsv41/dsv41_moe.zig",
@@ -163,6 +173,7 @@ const allowed_dsv_forward = [_][]const u8{
 };
 
 const allowed_dsv_snapshot = [_][]const u8{
+    "src/dsv41/dsv41_loop.zig",
     "src/dsv41/dsv41_model.zig",
     "src/dsv41/dsv41_moe.zig",
     "src/dsv41/dsv41_scope.zig",

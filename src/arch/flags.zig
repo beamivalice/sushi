@@ -22,6 +22,7 @@ const flag_value = @import("../flag_value.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const arch_sched = @import("sched.zig");
 const sched_policy = @import("../sched_policy.zig");
+const loop_spec = @import("../loop_spec.zig");
 
 /// The launch flags a load can be refused for, as the process was started.
 pub const LaunchFlagUse = struct {
@@ -35,6 +36,8 @@ pub const LaunchFlagUse = struct {
     /// `--mtp-min-depth` / `--mtp-max-depth` as given; 0 = not given.
     mtp_min_depth: u32 = 0,
     mtp_max_depth: u32 = 0,
+    /// Looped-decoder launch options (`--loop`, `--no-loop`, `--loop-depth`, `--loopcd-*`).
+    loop: loop_spec.LoopSpec = .{},
 };
 
 /// `--help` text for one arch-only flag, written as the lines it prints, inserted before the line of shared flag `before`.
@@ -171,6 +174,30 @@ fn mtpDepthRefusal(comptime t: registry.Tag, config: *const model.ModelConfig, u
     return null;
 }
 
+fn archSupportsLoop(comptime t: registry.Tag) bool {
+    return comptime hasDecl(t, "supports_loop") and flagsOf(t).supports_loop;
+}
+
+/// True iff this model's architecture declares looped-decoder support (`supports_loop = true`).
+pub fn supportsLoop(config: *const model.ModelConfig) bool {
+    const tag = arch_config.tagOf(config) orelse return false;
+    return switch (tag) {
+        inline else => |t| comptime archSupportsLoop(t),
+    };
+}
+
+threadlocal var loop_refusal_buf: [192]u8 = undefined;
+
+fn loopRefusal(comptime t: registry.Tag, use: LaunchFlagUse) ?[]const u8 {
+    if (comptime archSupportsLoop(t)) return null;
+    const flag = use.loop.firstFlagName() orelse return null;
+    return std.fmt.bufPrint(
+        &loop_refusal_buf,
+        "{s} has no effect on {s}: this model does not support looped decoding; drop the flag",
+        .{ flag, registry.Mod(t).model_types[0] },
+    ) catch "--loop has no effect on this model: it does not support looped decoding; drop the flag";
+}
+
 /// A launch flag with nothing to act on in this arch, named with the reason; null when every flag given applies.
 /// An explicit flag is refused rather than ignored, before the weights load.
 pub fn archFlagRefusal(config: *const model.ModelConfig, use: LaunchFlagUse) ?[]const u8 {
@@ -180,6 +207,7 @@ pub fn archFlagRefusal(config: *const model.ModelConfig, use: LaunchFlagUse) ?[]
     const tag = arch_config.tagOf(config) orelse return null;
     switch (tag) {
         inline else => |t| {
+            if (loopRefusal(t, use)) |r| return r;
             if (comptime hasDecl(t, "refusal")) if (flagsOf(t).refusal(config, use)) |r| return r;
             if (mtpDepthRefusal(t, config, use)) |r| return r;
             return coolerRefusal(t, config, use);
@@ -713,5 +741,36 @@ test "arch flags: uniform MTP depth cap validation across deepseek_v41, hy_v4_fl
 
         s5.step5 = .{ .num_nextn_predict_layers = 5 };
         try testing.expectEqualStrings("--mtp-max-depth 4 is above step5_vl's verify window of 3 drafts; use 3 or lower", archFlagRefusal(&s5, .{ .mtp_max_depth = 4 }).?);
+    }
+}
+
+test "arch flags: --loop* flags are refused by name on architectures without supports_loop" {
+    const loop_cases = [_]struct { spec: loop_spec.LoopSpec, flag: []const u8 }{
+        .{ .spec = .{ .enabled = true }, .flag = "--loop" },
+        .{ .spec = .{ .enabled = true, .dir = "/tmp/exp" }, .flag = "--loop" },
+        .{ .spec = .{ .loop_flag_given = true, .no_loop = true }, .flag = "--loop" },
+        .{ .spec = .{ .no_loop = true }, .flag = "--no-loop" },
+        .{ .spec = .{ .depth = 2 }, .flag = "--loop-depth" },
+        .{ .spec = .{ .cd_omega = 0.25, .cd_omega_given = true }, .flag = "--loopcd-omega" },
+        .{ .spec = .{ .cd_omega = 0, .cd_omega_given = true }, .flag = "--loopcd-omega" },
+        .{ .spec = .{ .cd_ref = .first, .cd_ref_given = true }, .flag = "--loopcd-ref" },
+    };
+    inline for (comptime std.meta.tags(registry.Tag)) |t| {
+        const mt = registry.Mod(t).model_types[0];
+        const cfg = model.ModelConfig{ .model_type = mt };
+        const supported = comptime archSupportsLoop(t);
+        try testing.expectEqual(supported, supportsLoop(&cfg));
+        try testing.expect(archFlagRefusal(&cfg, .{}) == null);
+        if (!supported) {
+            for (loop_cases) |cs| {
+                const why = archFlagRefusal(&cfg, .{ .loop = cs.spec }) orelse return error.TestExpectedRefusal;
+                try testing.expect(std.mem.startsWith(u8, why, cs.flag));
+                try testing.expect(std.mem.indexOf(u8, why, mt) != null);
+            }
+            var lines: [options.len]?[]const u8 = undefined;
+            for (bootLines(&cfg, .{ .loop = .{ .enabled = true, .depth = 2 } }, &lines)) |line| {
+                if (line) |l| try testing.expect(std.mem.indexOf(u8, l, "loop:") == null);
+            }
+        }
     }
 }

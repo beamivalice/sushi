@@ -1,14 +1,19 @@
 //! DeepSeek-V4.1's launch face (the `flags` slot of `arch.zig`): the launch flags it cannot act on and the borrow
 //! hooks the server installs.
+const std = @import("std");
 const model = @import("../model.zig");
 const flags = @import("../arch/flags.zig");
 const borrow = @import("dsv41_borrow.zig");
 const dsv41_bill = @import("dsv41_bill.zig");
+const dsv41_loop = @import("dsv41_loop.zig");
 const drafter_rows = @import("../drafter_rows.zig");
 const source = @import("dsv41_source.zig");
 const arch_serve = @import("../arch/serve.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const log = @import("../log.zig");
+
+/// DeepSeek-V4.1 accepts `--loop*` launch flags via the arch-flags capability seam.
+pub const supports_loop = true;
 
 pub const help = [_]flags.HelpChunk{
     .{ .before = "  --kv-quant", .text =
@@ -66,11 +71,25 @@ pub const serve = struct {
     }
 };
 
+/// Formats the `[dsv41] loop:` boot log line for a DeepSeek-V4.1 load; returns null for any non-DeepSeek config
+/// or whenever looping is off.
+pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, meta_opt: ?dsv41_loop.Meta, buf: []u8) ?[]const u8 {
+    if (config.dsv41 == null or !use.loop.isRequested()) return null;
+    const mt = meta_opt orelse return null;
+    const eff_depth = use.loop.effectiveDepth(mt.passes, mt.control);
+    return std.fmt.bufPrint(
+        buf,
+        "[dsv41] loop: layers {d}..{d} run {d} pass(es) ({d} trained, LoRA rounding {s}{s})",
+        .{ mt.core_start, mt.core_end - 1, eff_depth, mt.passes, @tagName(mt.round), if (mt.control) ", control export" else "" },
+    ) catch null;
+}
+
 /// A launch flag with nothing to act on here; null when every flag given applies.
-pub fn refusal(_: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
+pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
     if (use.kv_quant) return "--kv-quant has no effect on deepseek_v41: its compressed state is stored as the QAT round trips left it, so there is no KV cache to quantize; drop the flag";
     if (use.qwen_gdn_16) return "--qwen-gdn has no effect on deepseek_v41: it has no GatedDeltaNet layers; drop the flag";
     if (use.mtp_head_kv_quant) return "--mtp-head-kv-quant has no effect on deepseek_v41: its DSpark stages keep their own windows; drop the flag";
+    if (dsv41_loop.refusal(use.loop, null, if (config.dsv41) |c| c.layers else 0)) |why| return why;
     return null;
 }
 
