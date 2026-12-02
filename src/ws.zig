@@ -29,6 +29,66 @@ pub const Message = struct {
     payload: []u8,
 };
 
+/// Concrete byte-stream transport interface used by WebSocket framing and handshake.
+/// Keeps `ws.zig` independent of `server.zig` without duck-typed `anytype` helpers.
+pub const Transport = struct {
+    ctx: *anyopaque,
+    read_fn: *const fn (*anyopaque, []u8, ?i64) anyerror!usize,
+    write_all_fn: *const fn (*anyopaque, []const u8) anyerror!void,
+    write_all_no_flush_fn: *const fn (*anyopaque, []const u8) anyerror!void,
+    flush_fn: *const fn (*anyopaque) anyerror!void,
+    now_ms_fn: ?*const fn (*anyopaque) i64 = null,
+
+    pub fn from(comptime ConnT: type, conn: *ConnT) Transport {
+        const Adapter = struct {
+            fn read(ctx: *anyopaque, buf: []u8, limit_ms: ?i64) anyerror!usize {
+                const self: *ConnT = @ptrCast(@alignCast(ctx));
+                return self.read(buf, limit_ms);
+            }
+            fn writeAll(ctx: *anyopaque, data: []const u8) anyerror!void {
+                const self: *ConnT = @ptrCast(@alignCast(ctx));
+                return self.writeAll(data);
+            }
+            fn writeAllNoFlush(ctx: *anyopaque, data: []const u8) anyerror!void {
+                const self: *ConnT = @ptrCast(@alignCast(ctx));
+                return self.writeAllNoFlush(data);
+            }
+            fn flush(ctx: *anyopaque) anyerror!void {
+                const self: *ConnT = @ptrCast(@alignCast(ctx));
+                return self.flush();
+            }
+            fn nowMs(ctx: *anyopaque) i64 {
+                const self: *ConnT = @ptrCast(@alignCast(ctx));
+                return self.nowMs();
+            }
+        };
+        return .{
+            .ctx = @ptrCast(conn),
+            .read_fn = Adapter.read,
+            .write_all_fn = Adapter.writeAll,
+            .write_all_no_flush_fn = Adapter.writeAllNoFlush,
+            .flush_fn = Adapter.flush,
+            .now_ms_fn = if (comptime @hasDecl(ConnT, "nowMs")) Adapter.nowMs else null,
+        };
+    }
+
+    pub fn read(self: Transport, buf: []u8, limit_ms: ?i64) !usize {
+        return self.read_fn(self.ctx, buf, limit_ms);
+    }
+
+    pub fn writeAll(self: Transport, data: []const u8) !void {
+        return self.write_all_fn(self.ctx, data);
+    }
+
+    pub fn writeAllNoFlush(self: Transport, data: []const u8) !void {
+        return self.write_all_no_flush_fn(self.ctx, data);
+    }
+
+    pub fn flush(self: Transport) !void {
+        return self.flush_fn(self.ctx);
+    }
+};
+
 /// Minimal `Conn`-like interface used by this module. Keeps `ws.zig`
 /// independent of `server.zig`. Any caller that exposes `read(buf, limit_ms) -> usize`
 /// and `writeAll([]const u8) -> !void` works.
@@ -65,9 +125,10 @@ pub fn WsConn(comptime ConnT: type) type {
         /// the same allocator. On close/ping/pong, the corresponding opcode
         /// is returned with its payload — the caller decides how to respond.
         pub fn readMessage(self: *Self, allocator: std.mem.Allocator) !Message {
+            const tr = Transport.from(ConnT, self.conn);
             while (true) {
                 if (self.in_message == null) self.message_limit = self.limit.load(.monotonic);
-                const frame = try readFrame(self.conn, allocator, self.message_limit, self.frame_limit_ms);
+                const frame = try readFrame(tr, allocator, self.message_limit, self.frame_limit_ms);
                 // The payload is freed on every exit except the ones that hand it to the caller.
                 var returned = false;
                 defer if (!returned) allocator.free(frame.payload);
@@ -121,15 +182,15 @@ pub fn WsConn(comptime ConnT: type) type {
         }
 
         pub fn writeText(self: *Self, payload: []const u8) !void {
-            try writeFrame(self.conn, .text, true, payload);
+            try writeFrame(Transport.from(ConnT, self.conn), .text, true, payload);
         }
 
         pub fn writePing(self: *Self, payload: []const u8) !void {
-            try writeFrame(self.conn, .ping, true, payload);
+            try writeFrame(Transport.from(ConnT, self.conn), .ping, true, payload);
         }
 
         pub fn writePong(self: *Self, payload: []const u8) !void {
-            try writeFrame(self.conn, .pong, true, payload);
+            try writeFrame(Transport.from(ConnT, self.conn), .pong, true, payload);
         }
 
         pub fn writeClose(self: *Self, code: u16, reason: []const u8) !void {
@@ -137,7 +198,7 @@ pub fn WsConn(comptime ConnT: type) type {
             const n = @min(reason.len, buf.len - 2);
             std.mem.writeInt(u16, buf[0..2], code, .big);
             @memcpy(buf[2 .. 2 + n], reason[0..n]);
-            try writeFrame(self.conn, .close, true, buf[0 .. 2 + n]);
+            try writeFrame(Transport.from(ConnT, self.conn), .close, true, buf[0 .. 2 + n]);
         }
     };
 }
@@ -164,13 +225,12 @@ const RawFrame = struct {
     wire: usize,
 };
 
-fn readExact(conn: anytype, buf: []u8, deadline_ms: ?i64, fallback_limit_ms: ?i64) !void {
-    const ConnT = @TypeOf(conn.*);
+fn readExact(conn: Transport, buf: []u8, deadline_ms: ?i64, fallback_limit_ms: ?i64) !void {
     var off: usize = 0;
     while (off < buf.len) {
-        const limit: ?i64 = if (comptime @hasDecl(ConnT, "nowMs")) blk: {
+        const limit: ?i64 = if (conn.now_ms_fn) |now_ms| blk: {
             if (deadline_ms) |dl| {
-                const left = dl -| conn.nowMs();
+                const left = dl -| now_ms(conn.ctx);
                 if (left <= 0) return error.ReadStalled;
                 break :blk left;
             }
@@ -185,12 +245,11 @@ fn readExact(conn: anytype, buf: []u8, deadline_ms: ?i64, fallback_limit_ms: ?i6
 /// One frame. The wait for its first byte has no limit (a socket idle between messages); once the first byte arrives,
 /// the remainder of the frame must complete within `frame_limit_ms` (total per-frame deadline when `conn` provides
 /// `nowMs`, or per-read limit on test mocks without a clock), so a frame dripped past the limit is dropped.
-fn readFrame(conn: anytype, allocator: std.mem.Allocator, limit: usize, frame_limit_ms: ?i64) !RawFrame {
-    const ConnT = @TypeOf(conn.*);
+fn readFrame(conn: Transport, allocator: std.mem.Allocator, limit: usize, frame_limit_ms: ?i64) !RawFrame {
     var hdr: [2]u8 = undefined;
     try readExact(conn, hdr[0..1], null, null);
-    const frame_deadline: ?i64 = if (comptime @hasDecl(ConnT, "nowMs"))
-        if (frame_limit_ms) |ms| conn.nowMs() +| ms else null
+    const frame_deadline: ?i64 = if (conn.now_ms_fn) |now_ms|
+        if (frame_limit_ms) |ms| now_ms(conn.ctx) +| ms else null
     else
         null;
     try readExact(conn, hdr[1..], frame_deadline, frame_limit_ms);
@@ -233,7 +292,7 @@ fn readFrame(conn: anytype, allocator: std.mem.Allocator, limit: usize, frame_li
     return .{ .opcode = opcode, .fin = fin, .payload = payload, .wire = 2 + ext_len + 4 + len_usize };
 }
 
-fn writeFrame(conn: anytype, opcode: Opcode, fin: bool, payload: []const u8) !void {
+fn writeFrame(conn: Transport, opcode: Opcode, fin: bool, payload: []const u8) !void {
     var hdr_buf: [10]u8 = undefined;
     var off: usize = 0;
     hdr_buf[off] = (if (fin) @as(u8, 0x80) else 0) | @as(u8, @intFromEnum(opcode));
@@ -277,7 +336,7 @@ pub fn isUpgrade(headers: []const u8) bool {
 }
 
 /// Perform the server-side handshake. Writes the 101 response.
-pub fn handshake(conn: anytype, headers: []const u8) !void {
+pub fn handshake(conn: Transport, headers: []const u8) !void {
     const key = http_head.value(headers, "Sec-WebSocket-Key") orelse return error.WsHandshake;
     var accept_buf: [28]u8 = undefined;
     computeAccept(&accept_buf, key);
@@ -587,6 +646,10 @@ test "readFrame enforces a single per-frame deadline across dripped reads" {
             if (limit_ms != null) self.clock_ms += self.step_ms;
             return 1;
         }
+
+        pub fn writeAll(_: *@This(), _: []const u8) !void {}
+        pub fn writeAllNoFlush(_: *@This(), _: []const u8) !void {}
+        pub fn flush(_: *@This()) !void {}
     };
 
     const frame = try buildClientFrame(a, .text, true, "abcdefgh");

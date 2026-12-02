@@ -313,19 +313,47 @@ pub fn residentBudgetRefusalText(buf: []u8, needed: u64, cap: u64, held: u64, mo
 /// The smallest ssd budget that plans: its GiB and what its plan holds beside the expert cache.
 pub const BudgetFloor = struct { gb: u64, held: u64 };
 
+/// Concrete planner callback for `smallestBudgetGb` (returns bytes held beside the cache at `budget_bytes`, or null if refused).
+pub const FloorPlanner = struct {
+    ctx: ?*const anyopaque = null,
+    held_at: *const fn (?*const anyopaque, u64) ?u64,
+
+    pub fn heldAt(self: FloorPlanner, budget_bytes: u64) ?u64 {
+        return self.held_at(self.ctx, budget_bytes);
+    }
+
+    pub fn from(comptime T: type, ptr: *const T) FloorPlanner {
+        const Adapter = struct {
+            fn call(ctx: ?*const anyopaque, budget_bytes: u64) ?u64 {
+                const self: *const T = @ptrCast(@alignCast(ctx.?));
+                return self.heldAt(budget_bytes);
+            }
+        };
+        return .{ .ctx = @ptrCast(ptr), .held_at = Adapter.call };
+    }
+
+    pub fn fromStateless(comptime f: fn (u64) ?u64) FloorPlanner {
+        const Adapter = struct {
+            fn call(_: ?*const anyopaque, budget_bytes: u64) ?u64 {
+                return f(budget_bytes);
+            }
+        };
+        return .{ .ctx = null, .held_at = Adapter.call };
+    }
+};
+
 /// The smallest `--ssd-budget-gb` above `asked_gb`, up to the 512 `parseSsdBudgetGb` takes, whose plan the planner makes
 /// (`heldAt(bytes)` is what it holds beside its cache, null when it refuses that budget); null when none up to 512 does.
-pub fn smallestBudgetGb(asked_gb: u64, planner: anytype) ?BudgetFloor {
-    const active = if (comptime @hasDecl(@TypeOf(planner), "prepared")) planner.prepared() else planner;
+pub fn smallestBudgetGb(asked_gb: u64, planner: FloorPlanner) ?BudgetFloor {
     const top: u64 = 512;
-    if (asked_gb >= top or active.heldAt(top << 30) == null) return null;
+    if (asked_gb >= top or planner.heldAt(top << 30) == null) return null;
     var lo = asked_gb;
     var hi = top;
     while (hi - lo > 1) {
         const mid = lo + (hi - lo) / 2;
-        if (active.heldAt(mid << 30) == null) lo = mid else hi = mid;
+        if (planner.heldAt(mid << 30) == null) lo = mid else hi = mid;
     }
-    return .{ .gb = hi, .held = active.heldAt(hi << 30).? };
+    return .{ .gb = hi, .held = planner.heldAt(hi << 30).? };
 }
 
 /// Who set a streamed load's ssd budget: `--ssd-budget-gb` (which outranks the model's setting), the setting, or
@@ -553,24 +581,24 @@ test "an ssd budget below what a streamed pack holds is refused naming the small
     const gib: u64 = 1 << 30;
     // The planner plans from 21 GiB; what it holds beside its cache is 19.5 GiB.
     const Planner = struct {
-        pub fn heldAt(_: @This(), budget: u64) ?u64 {
+        fn heldAt(budget: u64) ?u64 {
             return if (budget >= 21 * gib) 19 * gib + gib / 2 else null;
         }
+        fn never(_: u64) ?u64 {
+            return null;
+        }
     };
+    const planner = FloorPlanner.fromStateless(Planner.heldAt);
     var buf: [1024]u8 = undefined;
-    const text = ssdBudgetBelowText(&buf, 12, smallestBudgetGb(12, Planner{}), .setting, false);
+    const text = ssdBudgetBelowText(&buf, 12, smallestBudgetGb(12, planner), .setting, false);
     errdefer std.debug.print("{s}\n", .{text});
     try testing.expect(std.mem.indexOf(u8, text, "Memory for SSD streaming (GiB) in this model's settings (--ssd-budget-gb) is 12, and this pack holds 19.5 GB beside its expert cache") != null);
     try testing.expect(std.mem.indexOf(u8, text, "Set it to 21 or more.") != null);
     // A RAM default the GPU memory limit left no room for names the setting unset, never a value the user chose.
-    const unset = ssdBudgetBelowText(&buf, 0, smallestBudgetGb(0, Planner{}), .ram_default, true);
+    const unset = ssdBudgetBelowText(&buf, 0, smallestBudgetGb(0, planner), .ram_default, true);
     try testing.expect(std.mem.indexOf(u8, unset, "(--ssd-budget-gb) is unset; the GPU memory limit leaves room for a default of 0, and this pack holds 19.5 GB") != null);
     try testing.expect(std.mem.indexOf(u8, unset, "set it to 21 or more, or use a smaller pack.") != null);
-    try testing.expectEqual(@as(?BudgetFloor, null), smallestBudgetGb(12, struct {
-        pub fn heldAt(_: @This(), _: u64) ?u64 {
-            return null;
-        }
-    }{}));
+    try testing.expectEqual(@as(?BudgetFloor, null), smallestBudgetGb(12, FloorPlanner.fromStateless(Planner.never)));
 }
 
 test "a load refusal names the setting it asks to lower by its Settings label and flag, and the flag alone when the flag set it" {

@@ -60,10 +60,15 @@ pub const Layout = enum {
     full_attention,
 };
 
+pub const LayoutInput = struct {
+    layout: Layout,
+};
+
 /// The one resolver for a model's layout; the layout decides the store version and so
-/// which persisted file a model reads. `anytype`: this module imports nothing but std.
-pub fn layoutFor(config: anytype) Layout {
-    return config.costLayout();
+/// which persisted file a model reads. Takes a concrete `LayoutInput` so this module
+/// stays free of `model.zig`.
+pub fn layoutFor(input: LayoutInput) Layout {
+    return input.layout;
 }
 
 /// Buckets the layout uses; cells past it are never written and never active.
@@ -1445,28 +1450,17 @@ test "round_cost: the long layout warm-starts from a legacy file — no user boo
 }
 
 test "layoutFor is THE round-cost layout resolver" {
-    const Stub = struct {
-        layout: Layout,
-        fn costLayout(self: *const @This()) Layout {
-            return self.layout;
-        }
-    };
-    const long = Stub{ .layout = .long };
-    const legacy = Stub{ .layout = .legacy };
-    try testing.expectEqual(Layout.long, layoutFor(&long));
-    try testing.expectEqual(Layout.legacy, layoutFor(&legacy));
-    try testing.expect(storeVersion(layoutFor(&long)) != storeVersion(layoutFor(&legacy)));
+    const long = LayoutInput{ .layout = .long };
+    const legacy = LayoutInput{ .layout = .legacy };
+    try testing.expectEqual(Layout.long, layoutFor(long));
+    try testing.expectEqual(Layout.legacy, layoutFor(legacy));
+    try testing.expect(storeVersion(layoutFor(long)) != storeVersion(layoutFor(legacy)));
 }
 
 test "round_cost: a MiMo boot keeps each long-context rung's rounds in its own bucket" {
-    const Stub = struct {
-        fn costLayout(_: *const @This()) Layout {
-            return .full_attention;
-        }
-    };
     // Round walls from one MiMo Sushi-2.25bpw boot, kv8 (w1/w2/w3 = 1/2/3 drafts): the 32k
     // request trusts all three widths, then the 128k request's w3 rounds cost 77 ms.
-    var t = Table{ .layout = layoutFor(&Stub{}) };
+    var t = Table{ .layout = layoutFor(.{ .layout = .full_attention }) };
     feed(&t, 1, 32_780, 35.3, 1.9);
     feed(&t, 2, 32_790, 44.3, 2.6);
     feed(&t, 3, 32_800, 58.3, 3.2);

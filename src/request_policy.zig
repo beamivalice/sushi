@@ -266,9 +266,29 @@ pub fn reasoningEffortFromWord(word: []const u8, template_consumes_effort: bool,
     return .{ .enable = true, .budget = budget, .effort = word, .sends = word };
 }
 
+/// Concrete request-side thinking signals extracted from a validated endpoint payload.
+pub const ThinkRequest = struct {
+    enable_thinking: ?bool = null,
+    reasoning_budget: ?i32 = null,
+
+    pub fn fromChat(req: request_fields.Checked(.chat)) ThinkRequest {
+        return .{
+            .enable_thinking = req.enableThinking(),
+            .reasoning_budget = req.reasoningBudget(),
+        };
+    }
+
+    pub fn fromResponses(req: request_fields.Checked(.responses)) ThinkRequest {
+        return .{
+            .enable_thinking = req.enableThinking(),
+            .reasoning_budget = req.reasoningBudget(),
+        };
+    }
+};
+
 /// The thinking cap a request runs under: its own `reasoning_budget_tokens`, else its effort's (`effort_budget`).
-pub fn requestThinkBudget(req: anytype, effort_budget: i32) i32 {
-    return req.reasoningBudget() orelse effort_budget;
+pub fn requestThinkBudget(req: ThinkRequest, effort_budget: i32) i32 {
+    return req.reasoning_budget orelse effort_budget;
 }
 
 pub const EffortNotice = struct {
@@ -454,8 +474,8 @@ pub fn thinkingOffRefused(config: *const model_mod.ModelConfig, snap: *const eff
     return config.defaultEnableThinkingIn(snap);
 }
 
-pub fn resolveEnableThinking(req: anytype, effort_cfg: ?ReasoningEffort, arch_default: bool) bool {
-    const et = req.enableThinking();
+pub fn resolveEnableThinking(req: ThinkRequest, effort_cfg: ?ReasoningEffort, arch_default: bool) bool {
+    const et = req.enable_thinking;
     if (et == null and effort_cfg == null) return arch_default;
     return (et orelse false) or (if (effort_cfg) |e| e.enable else false);
 }
@@ -472,20 +492,21 @@ fn holdOffDefault(t: *Thinking, config: *const model_mod.ModelConfig, snap: *con
     t.template = model_mod.defaultTemplateEffortIn(config, snap);
 }
 
-fn namesThinkBudget(req: anytype) bool {
-    return req.reasoningBudget() != null;
+fn namesThinkBudget(req: ThinkRequest) bool {
+    return req.reasoning_budget != null;
 }
 
 /// `/v1/chat/completions`: `effort_cfg` is the request's `reasoning_effort`; the cap is `reasoning_budget_tokens`, else the word's.
 /// `snap` is the effort table the request read its word from (`effort.snapshot`).
 pub fn chatThinking(req: request_fields.Checked(.chat), effort_cfg: ?ReasoningEffort, config: *const model_mod.ModelConfig, snap: *const effort_mod.Snapshot) Thinking {
+    const tr = ThinkRequest.fromChat(req);
     const effort_budget = if (effort_cfg) |e| e.budget else model_mod.defaultThinkBudgetIn(config, snap);
     var t: Thinking = .{
-        .enable = resolveEnableThinking(req, effort_cfg, config.defaultEnableThinkingIn(snap)),
-        .budget = requestThinkBudget(req, effort_budget),
+        .enable = resolveEnableThinking(tr, effort_cfg, config.defaultEnableThinkingIn(snap)),
+        .budget = requestThinkBudget(tr, effort_budget),
         .template = if (effort_cfg) |e| e.sends else model_mod.defaultTemplateEffortIn(config, snap),
     };
-    holdOffDefault(&t, config, snap, effort_cfg != null, namesThinkBudget(req), req.enableThinking() == false);
+    holdOffDefault(&t, config, snap, effort_cfg != null, namesThinkBudget(tr), tr.enable_thinking == false);
     return t;
 }
 
@@ -528,13 +549,14 @@ pub fn responsesEffortWord(root: std.json.ObjectMap, parsed: responses_mod.Reaso
 /// `/v1/responses`: `word_cfg` is the resolved `responsesEffortWord`; `named` says the request named it. A `reasoning`
 /// object decides alone.
 pub fn responsesThinking(req: request_fields.Checked(.responses), reasoning_enable: bool, word_cfg: ?ReasoningEffort, named: bool, config: *const model_mod.ModelConfig, snap: *const effort_mod.Snapshot) Thinking {
+    const tr = ThinkRequest.fromResponses(req);
     const effort_budget = if (word_cfg) |c| c.budget else model_mod.defaultThinkBudgetIn(config, snap);
     var t: Thinking = .{
         .enable = responsesEnableThinking(req, if (word_cfg) |c| c.enable else reasoning_enable, config.defaultEnableThinkingIn(snap)),
-        .budget = requestThinkBudget(req, effort_budget),
+        .budget = requestThinkBudget(tr, effort_budget),
         .template = if (word_cfg) |c| c.sends else null,
     };
-    holdOffDefault(&t, config, snap, named, namesThinkBudget(req), req.enableThinking() == false);
+    holdOffDefault(&t, config, snap, named, namesThinkBudget(tr), tr.enable_thinking == false);
     return t;
 }
 
@@ -1052,7 +1074,7 @@ test "resolveEnableThinking: an explicit request value outranks the arch default
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, case.body, .{});
         defer parsed.deinit();
         const effort = try parseReasoningEffort(parsed.value.object, false, null);
-        try std.testing.expectEqual(case.want, resolveEnableThinking(try checkedOf(.chat, parsed.value.object), effort, case.arch));
+        try std.testing.expectEqual(case.want, resolveEnableThinking(ThinkRequest.fromChat(try checkedOf(.chat, parsed.value.object)), effort, case.arch));
     }
 }
 
@@ -1184,7 +1206,7 @@ test "format corpus: one-shot thinking reaches served templates and effort budge
             defer parsed.deinit();
             const root = parsed.value.object;
             const effort = try parseReasoningEffort(root, false, effort_mod.effortArms(family[0]));
-            const enable = resolveEnableThinking(try checkedOf(.chat, root), effort, true);
+            const enable = resolveEnableThinking(ThinkRequest.fromChat(try checkedOf(.chat, root)), effort, true);
             try std.testing.expectEqual(think != .effort or think.effort != .off, enable);
             if (think == .effort) {
                 try std.testing.expectEqual(@as(i32, switch (think.effort) {
@@ -1432,10 +1454,10 @@ test "effort table: a request's own budget outranks the table's cap" {
     const arms = effort_mod.servedArms("qwen4_exp").?;
     const cfg = (try parseReasoningEffort(parsed.value.object, false, arms.slice())).?;
     try std.testing.expectEqual(@as(i32, 64), cfg.budget);
-    try std.testing.expectEqual(@as(i32, 300), requestThinkBudget(try checkedOf(.chat, parsed.value.object), cfg.budget));
+    try std.testing.expectEqual(@as(i32, 300), requestThinkBudget(ThinkRequest.fromChat(try checkedOf(.chat, parsed.value.object)), cfg.budget));
     const plain = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"reasoning_effort\":\"high\"}", .{});
     defer plain.deinit();
-    try std.testing.expectEqual(@as(i32, 64), requestThinkBudget(try checkedOf(.chat, plain.value.object), cfg.budget));
+    try std.testing.expectEqual(@as(i32, 64), requestThinkBudget(ThinkRequest.fromChat(try checkedOf(.chat, plain.value.object)), cfg.budget));
 }
 
 test "effort table: /v1/models rows follow the served table, with each word's template value" {

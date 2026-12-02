@@ -2697,29 +2697,35 @@ test "dsv41 snapshotBackoff preserves TP1 default backoff and uses completion_ba
     const prefill_plan = @import("../prefill_plan.zig");
     try testing.expectEqual(@as(usize, 1), dsv41_arch.completion_backoff);
 
+    const arch_config = @import("../arch/config.zig");
     const MockTok = struct {
         opener: ?u32,
-        pub fn specialTokenId(self: @This(), name: []const u8) ?u32 {
+        pub fn specialTokenId(self: *const @This(), name: []const u8) ?u32 {
             if (std.mem.eql(u8, name, "<｜Assistant｜>")) return self.opener;
             return null;
         }
+        fn lookup(self: *const @This()) arch_config.TokenLookup {
+            return arch_config.TokenLookup.from(@This(), self);
+        }
     };
+    const tok_none: MockTok = .{ .opener = null };
+    const tok_999: MockTok = .{ .opener = 999 };
 
     const raw_prompt = [_]u32{ 10, 20, 30, 40, 50, 60 };
     // TP1 keeps null so caller uses SSM_SNAPSHOT_BACKOFF (30).
-    try testing.expectEqual(@as(?usize, null), dsv41_arch.snapshotBackoff(MockTok{ .opener = null }, &raw_prompt));
-    try testing.expectEqual(@as(?usize, null), dsv41_arch.snapshotBackoff(MockTok{ .opener = 999 }, &raw_prompt));
+    try testing.expectEqual(@as(?usize, null), dsv41_arch.snapshotBackoff(tok_none.lookup(), &raw_prompt));
+    try testing.expectEqual(@as(?usize, null), dsv41_arch.snapshotBackoff(tok_999.lookup(), &raw_prompt));
 
     // When TP is active, missing special token or absent opener uses completion_backoff (1).
-    try testing.expectEqual(@as(?usize, 1), dsv41_arch.snapshotBackoffWith(MockTok{ .opener = null }, &raw_prompt, true));
-    try testing.expectEqual(@as(?usize, 1), dsv41_arch.snapshotBackoffWith(MockTok{ .opener = 999 }, &raw_prompt, true));
+    try testing.expectEqual(@as(?usize, 1), dsv41_arch.snapshotBackoffWith(tok_none.lookup(), &raw_prompt, true));
+    try testing.expectEqual(@as(?usize, 1), dsv41_arch.snapshotBackoffWith(tok_999.lookup(), &raw_prompt, true));
     try testing.expectEqual(
         @as(usize, 1),
-        prefill_plan.snapshotBackoffOf(true, 4095, false, dsv41_arch.snapshotBackoffWith(MockTok{ .opener = 999 }, &raw_prompt, true).?),
+        prefill_plan.snapshotBackoffOf(true, 4095, false, dsv41_arch.snapshotBackoffWith(tok_999.lookup(), &raw_prompt, true).?),
     );
 
     // Chat prompt with opener within decode width -> exact opener backoff (not clamped down to 1).
     const chat_prompt = [_]u32{ 10, 20, 999, 30, 40, 50 };
-    try testing.expectEqual(@as(?usize, 3), dsv41_arch.snapshotBackoff(MockTok{ .opener = 999 }, &chat_prompt));
-    try testing.expectEqual(@as(?usize, 3), dsv41_arch.snapshotBackoffWith(MockTok{ .opener = 999 }, &chat_prompt, true));
+    try testing.expectEqual(@as(?usize, 3), dsv41_arch.snapshotBackoff(tok_999.lookup(), &chat_prompt));
+    try testing.expectEqual(@as(?usize, 3), dsv41_arch.snapshotBackoffWith(tok_999.lookup(), &chat_prompt, true));
 }

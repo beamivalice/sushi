@@ -323,9 +323,29 @@ pub fn expertKeepsScales(config: *const model.ModelConfig) bool {
     }
 }
 
+/// Concrete special-token lookup interface used by `snapshotBackoff` so `arch/config.zig` stays free of `tokenizer.zig`.
+pub const TokenLookup = struct {
+    ctx: *const anyopaque,
+    special_token_id: *const fn (*const anyopaque, []const u8) ?u32,
+
+    pub fn specialTokenId(self: TokenLookup, name: []const u8) ?u32 {
+        return self.special_token_id(self.ctx, name);
+    }
+
+    pub fn from(comptime T: type, tok: *const T) TokenLookup {
+        const Adapter = struct {
+            fn call(ctx: *const anyopaque, name: []const u8) ?u32 {
+                const ptr: *const T = @ptrCast(@alignCast(ctx));
+                return ptr.specialTokenId(name);
+            }
+        };
+        return .{ .ctx = @ptrCast(tok), .special_token_id = Adapter.call };
+    }
+};
+
 /// Tokens the prompt's chunk loop holds back for its last forward, from an arch that places the prompt-end snapshot
 /// by its own template (`tok` looks its markers up); null is the shared `prefill_plan.SSM_SNAPSHOT_BACKOFF`.
-pub fn snapshotBackoff(config: *const model.ModelConfig, tok: anytype, prompt_ids: []const u32) ?usize {
+pub fn snapshotBackoff(config: *const model.ModelConfig, tok: TokenLookup, prompt_ids: []const u32) ?usize {
     const tag = tagOf(config) orelse return null;
     switch (tag) {
         inline else => |t| return if (@hasDecl(registry.Mod(t), "snapshotBackoff")) registry.Mod(t).snapshotBackoff(tok, prompt_ids) else null,

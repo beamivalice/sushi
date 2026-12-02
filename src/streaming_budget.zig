@@ -192,21 +192,82 @@ pub fn rowSsdBudgetGb(effective_bytes: u64, setting_gb: u32) u32 {
     return setting_gb;
 }
 
+/// Concrete callback interface for evaluating a streamed load's memory requirement at a candidate budget.
+pub const NeedPlanner = struct {
+    ctx: ?*const anyopaque = null,
+    need_at: *const fn (?*const anyopaque, u64) ?u64,
+
+    pub fn needAt(self: NeedPlanner, budget_bytes: u64) ?u64 {
+        return self.need_at(self.ctx, budget_bytes);
+    }
+
+    pub fn from(comptime T: type, ptr: *const T) NeedPlanner {
+        const Adapter = struct {
+            fn call(ctx: ?*const anyopaque, budget_bytes: u64) ?u64 {
+                const self: *const T = @ptrCast(@alignCast(ctx.?));
+                return self.needAt(budget_bytes);
+            }
+        };
+        return .{ .ctx = @ptrCast(ptr), .need_at = Adapter.call };
+    }
+
+    pub fn fromStateless(comptime f: fn (u64) ?u64) NeedPlanner {
+        const Adapter = struct {
+            fn call(_: ?*const anyopaque, budget_bytes: u64) ?u64 {
+                return f(budget_bytes);
+            }
+        };
+        return .{ .ctx = null, .need_at = Adapter.call };
+    }
+};
+
+/// Concrete callback interface for planning a streamed load's applied config & resident bytes at a candidate budget.
+pub const BudgetPlanSource = struct {
+    ctx: *const anyopaque,
+    plan_at: *const fn (*const anyopaque, u64) ?PlannedBudget,
+    beside: u64,
+    mtp_on: bool,
+
+    pub fn planAt(self: BudgetPlanSource, budget_bytes: u64) ?PlannedBudget {
+        return self.plan_at(self.ctx, budget_bytes);
+    }
+
+    pub fn from(comptime T: type, ptr: *const T) BudgetPlanSource {
+        const Adapter = struct {
+            fn call(ctx: *const anyopaque, budget_bytes: u64) ?PlannedBudget {
+                const self: *const T = @ptrCast(@alignCast(ctx));
+                return self.planAt(budget_bytes);
+            }
+        };
+        return .{
+            .ctx = @ptrCast(ptr),
+            .plan_at = Adapter.call,
+            .beside = ptr.beside,
+            .mtp_on = ptr.mtp_on,
+        };
+    }
+};
+
 /// PURE: the largest whole-GiB ssd budget below `budget` whose streamed load fits `avail`, priced by the load's own
 /// planner (`planner.needAt(budget_bytes)`, null where it refuses the budget); 0 when none does. Past the planner's
 /// smallest budget the need only grows with the budget, so the search halves.
-pub fn streamedBudgetThatFits(budget: u64, avail: u64, planner: anytype) u64 {
-    const active = if (comptime @hasDecl(@TypeOf(planner), "prepared")) planner.prepared() else planner;
+pub fn streamedBudgetThatFitsNeed(budget: u64, avail: u64, planner: NeedPlanner) u64 {
     var lo: u64 = 0;
     const whole: u64 = budget >> 30;
     var hi: u64 = if ((budget & ((1 << 30) - 1)) != 0) whole +| 1 else whole;
     while (hi - lo > 1) {
         const mid = lo + (hi - lo) / 2;
-        const need = active.needAt(mid << 30);
+        const need = planner.needAt(mid << 30);
         if (need == null or need.? <= avail) lo = mid else hi = mid;
     }
-    if (lo == 0 or active.needAt(lo << 30) == null) return 0;
+    if (lo == 0 or planner.needAt(lo << 30) == null) return 0;
     return lo;
+}
+
+/// Compatibility entry point preserving source compatibility for callers passing a planner struct directly.
+pub fn streamedBudgetThatFits(budget: u64, avail: u64, planner: anytype) u64 {
+    const active = if (comptime @hasDecl(@TypeOf(planner), "prepared")) planner.prepared() else planner;
+    return streamedBudgetThatFitsNeed(budget, avail, NeedPlanner.from(@TypeOf(active), &active));
 }
 
 pub const BudgetMode = enum {
@@ -390,25 +451,25 @@ pub const RamDefault = struct {
 /// A budget the limits cannot hold beside `beside` (the 1M request bill and the image encode) steps down to the
 /// largest whole-GiB streamed budget they do, and one whose load needs more than `limits.free` (`preflight.needAt`,
 /// the load preflight's need) to the largest the preflight admits; none admitted leaves the preflight to refuse it.
-pub fn ramDefaultBudget(tier: RamTier, resident_need: u64, beside: u64, limits: bills_machine.BudgetLimits, preflight: anytype) RamDefault {
+pub fn ramDefaultBudget(tier: RamTier, resident_need: u64, beside: u64, limits: bills_machine.BudgetLimits, preflight: NeedPlanner) RamDefault {
     const d = limitsDefault(tier, resident_need, beside, limits);
     const free = limits.free orelse return d;
     if (d.bytes == 0) return d;
-    const active = if (comptime @hasDecl(@TypeOf(preflight), "prepared")) preflight.prepared() else preflight;
-    const need = active.needAt(d.bytes) orelse return d;
+    const need = preflight.needAt(d.bytes) orelse return d;
     if (need <= free) return d;
-    const fits = streamedBudgetThatFits(d.bytes, free, active);
+    const fits = streamedBudgetThatFitsNeed(d.bytes, free, preflight);
     if (fits == 0) return d;
     return .{ .bytes = fits << 30, .resident = false, .wanted_bytes = if (d.wanted_bytes > 0) d.wanted_bytes else d.bytes, .bound_by = limits.free_name };
 }
 
 /// The default a load takes: the limits' default, stepped down to the largest budget every check the load runs admits
-/// on `readings` (`LoadPlannerOf(plan)`); none admitted leaves it to the load, whose refusal names the budget that fits.
-pub fn ramDefaultAtLoad(tier: RamTier, resident_need: u64, beside: u64, limits: bills_machine.BudgetLimits, plan: anytype, readings: bills_machine.FitReadings) RamDefault {
+/// on `readings` (`LoadPlannerOf(BudgetPlanSource)`); none admitted leaves it to the load, whose refusal names the budget that fits.
+pub fn ramDefaultAtLoad(tier: RamTier, resident_need: u64, beside: u64, limits: bills_machine.BudgetLimits, plan: BudgetPlanSource, readings: bills_machine.FitReadings) RamDefault {
     var at = limits;
     at.free = 0;
     at.free_name = "the memory free at the load";
-    return ramDefaultBudget(tier, resident_need, beside, at, LoadPlannerOf(@TypeOf(plan)){ .plan = plan, .readings = readings });
+    const lp = LoadPlannerOf(BudgetPlanSource){ .plan = plan, .readings = readings };
+    return ramDefaultBudget(tier, resident_need, beside, at, NeedPlanner.from(LoadPlannerOf(BudgetPlanSource), &lp));
 }
 
 fn limitsDefault(tier: RamTier, resident_need: u64, beside: u64, limits: bills_machine.BudgetLimits) RamDefault {
@@ -1458,23 +1519,24 @@ test "a load with no flag and no setting takes its RAM tier's budget" {
     // Roomy limits: 96 GB takes 80; 128 GB takes 108 only with the wired limit raised to 120000 MB or more.
     const roomy = bills_machine.BudgetLimits{ .wired_limit = 125_000 << 20, .ceiling = 125 * GB, .ceiling_name = "iogpu.wired_limit_mb", .margin = GiB, .user_wire = 125 * GB, .user_wire_name = "vm.user_wire_limit", .user_wire_margin = GiB };
     const beside = 5 * GB;
-    const d128 = ramDefaultBudget(.gb128, 0, beside, roomy, TestPreflight{});
+    const tp0: TestPreflight = .{};
+    const d128 = ramDefaultBudget(.gb128, 0, beside, roomy, tp0.needPlanner());
     try t.expectEqual(108 * GiB, d128.bytes);
     try t.expectEqual(@as(u64, 125_000), d128.wired_limit_mb);
     try t.expect(!d128.resident);
     try t.expectEqualStrings("", d128.bound_by);
-    try t.expectEqual(80 * GiB, ramDefaultBudget(.gb96, 0, beside, roomy, TestPreflight{}).bytes);
+    try t.expectEqual(80 * GiB, ramDefaultBudget(.gb96, 0, beside, roomy, tp0.needPlanner()).bytes);
     var at = roomy;
     at.wired_limit = 120_000 << 20;
-    try t.expectEqual(108 * GiB, ramDefaultBudget(.gb128, 0, beside, at, TestPreflight{}).bytes);
+    try t.expectEqual(108 * GiB, ramDefaultBudget(.gb128, 0, beside, at, tp0.needPlanner()).bytes);
     for ([_]u64{ 0, 119_999 << 20 }) |below| {
         var unset = roomy;
         unset.wired_limit = below;
-        const d = ramDefaultBudget(.gb128, 0, beside, unset, TestPreflight{});
+        const d = ramDefaultBudget(.gb128, 0, beside, unset, tp0.needPlanner());
         try t.expectEqual(96 * GiB, d.bytes);
         try t.expectEqual(@as(u64, 0), d.wired_limit_mb);
         // The 96 GB tier does not read the wired limit.
-        try t.expectEqual(80 * GiB, ramDefaultBudget(.gb96, 0, beside, unset, TestPreflight{}).bytes);
+        try t.expectEqual(80 * GiB, ramDefaultBudget(.gb96, 0, beside, unset, tp0.needPlanner()).bytes);
     }
 
     // The flag wins, and the setting outranks the default; neither reaches `ramDefaultBudget`.
@@ -1487,7 +1549,7 @@ test "a load with no flag and no setting takes its RAM tier's budget" {
 
     // A low wire limit steps the default down to the largest whole GiB the limit holds, and names the limit.
     const low = bills_machine.BudgetLimits{ .wired_limit = 125_000 << 20, .ceiling = 100 * GB, .ceiling_name = "the GPU working set", .margin = GiB, .user_wire = 0, .user_wire_name = "", .user_wire_margin = GiB };
-    const stepped = ramDefaultBudget(.gb128, 0, beside, low, TestPreflight{});
+    const stepped = ramDefaultBudget(.gb128, 0, beside, low, tp0.needPlanner());
     const room = 100 * GB - GiB - beside;
     try t.expectEqual(room / GiB * GiB, stepped.bytes);
     try t.expect(stepped.bytes < 108 * GiB);
@@ -1495,7 +1557,7 @@ test "a load with no flag and no setting takes its RAM tier's budget" {
     try t.expectEqualStrings("the GPU working set", stepped.bound_by);
     // The user-wire cap binds when it is the lower one, and holds what stands beside the weights as the ceiling does.
     const wired = bills_machine.BudgetLimits{ .wired_limit = 125_000 << 20, .ceiling = 125 * GB, .ceiling_name = "iogpu.wired_limit_mb", .margin = GiB, .user_wire = 100 * GB, .user_wire_name = "vm.global_user_wire_limit", .user_wire_margin = GiB };
-    const by_wire = ramDefaultBudget(.gb128, 0, beside, wired, TestPreflight{});
+    const by_wire = ramDefaultBudget(.gb128, 0, beside, wired, tp0.needPlanner());
     try t.expect(beside > 0);
     try t.expectEqual((100 * GB - GiB - beside) / GiB * GiB, by_wire.bytes);
     try t.expectEqualStrings("vm.global_user_wire_limit", by_wire.bound_by);
@@ -1510,31 +1572,32 @@ test "192, 256 and 512 GB Macs load the shipped pack fully resident, a pack too 
     // The shipped STQ pack: trunk 4.25 + DSpark 3.92 + tower 0.50 + Engram rows 0.57, the 1 GiB decode pool, 119.6 GB of experts.
     const shipped: u64 = 9_240_000_000 + GiB + 119_600_000_000;
     const beside = 3_400_000_000 + 1_600_000_000;
+    const tp0: TestPreflight = .{};
     for ([_]struct { tier: RamTier, ceiling: u64, wire: u64 }{
         .{ .tier = .gb192, .ceiling = 172 * GB, .wire = 175 * GB },
         .{ .tier = .gb256, .ceiling = 230 * GB, .wire = 233 * GB },
         .{ .tier = .gb512, .ceiling = 460 * GB, .wire = 466 * GB },
     }) |c| {
         const limits = bills_machine.BudgetLimits{ .ceiling = c.ceiling, .ceiling_name = "the GPU working set", .margin = GiB, .user_wire = c.wire, .user_wire_name = "vm.global_user_wire_limit", .user_wire_margin = GiB };
-        const d = ramDefaultBudget(c.tier, shipped, beside, limits, TestPreflight{});
+        const d = ramDefaultBudget(c.tier, shipped, beside, limits, tp0.needPlanner());
         try t.expect(d.resident);
         try t.expectEqual(shipped, d.bytes);
         try t.expectEqualStrings("", d.bound_by);
         // A pack that cannot be resident here streams at the largest budget that fits.
-        const big = ramDefaultBudget(c.tier, c.ceiling, beside, limits, TestPreflight{});
+        const big = ramDefaultBudget(c.tier, c.ceiling, beside, limits, tp0.needPlanner());
         try t.expect(!big.resident);
         try t.expect(big.bytes < c.ceiling);
         try t.expectEqual(c.ceiling, big.wanted_bytes);
         try t.expectEqualStrings("the GPU working set", big.bound_by);
         // A pack with no resident layout (need 0) streams with nothing to warn about.
-        const none = ramDefaultBudget(c.tier, 0, beside, limits, TestPreflight{});
+        const none = ramDefaultBudget(c.tier, 0, beside, limits, tp0.needPlanner());
         try t.expect(!none.resident);
         try t.expectEqualStrings("", none.bound_by);
     }
     // 128 and 96 GB never take the resident arm, whatever the pack.
     const roomy = bills_machine.BudgetLimits{ .ceiling = 400 * GB, .ceiling_name = "x", .margin = GiB, .user_wire = 0, .user_wire_name = "", .user_wire_margin = GiB };
-    try t.expect(!ramDefaultBudget(.gb128, shipped, beside, roomy, TestPreflight{}).resident);
-    try t.expect(!ramDefaultBudget(.gb96, shipped, beside, roomy, TestPreflight{}).resident);
+    try t.expect(!ramDefaultBudget(.gb128, shipped, beside, roomy, tp0.needPlanner()).resident);
+    try t.expect(!ramDefaultBudget(.gb96, shipped, beside, roomy, tp0.needPlanner()).resident);
     // The flag still wins on any tier.
     try t.expectEqual(50 * GiB, resolveSsdBudget(50 * GiB, 0, true).bytes);
 }
@@ -1546,6 +1609,10 @@ const TestPreflight = struct {
     pub fn needAt(p: TestPreflight, budget: u64) ?u64 {
         return budget + p.over;
     }
+
+    fn needPlanner(p: *const TestPreflight) NeedPlanner {
+        return NeedPlanner.from(TestPreflight, p);
+    }
 };
 
 test "a default budget the load's free RAM cannot hold steps down to the largest its preflight admits; 128 GB keeps 96 and 108 where free RAM holds them" {
@@ -1556,9 +1623,9 @@ test "a default budget the load's free RAM cannot hold steps down to the largest
     const preflight = TestPreflight{ .over = 28 * GiB / 10 };
     var limits = bills_machine.BudgetLimits{ .wired_limit = 248 << 30, .ceiling = 248 * GiB, .ceiling_name = "iogpu.wired_limit_mb", .margin = 8 * GiB, .user_wire = 0, .user_wire_name = "", .user_wire_margin = GiB };
     const release_resident: u64 = 300 * GiB;
-    try t.expectEqual(237 * GiB, ramDefaultBudget(.gb256, release_resident, 3 * GiB, limits, preflight).bytes);
+    try t.expectEqual(237 * GiB, ramDefaultBudget(.gb256, release_resident, 3 * GiB, limits, preflight.needPlanner()).bytes);
     limits.free = 2173 * GiB / 10;
-    const d = ramDefaultBudget(.gb256, release_resident, 3 * GiB, limits, preflight);
+    const d = ramDefaultBudget(.gb256, release_resident, 3 * GiB, limits, preflight.needPlanner());
     try t.expectEqual(214 * GiB, d.bytes);
     try t.expect(preflight.needAt(d.bytes).? <= limits.free.?);
     try t.expect(preflight.needAt(d.bytes + GiB).? > limits.free.?);
@@ -1567,33 +1634,33 @@ test "a default budget the load's free RAM cannot hold steps down to the largest
     // A resident default free RAM cannot hold streams at the largest budget it does.
     var roomy256 = limits;
     roomy256.free = 120 * GiB;
-    const shipped = ramDefaultBudget(.gb256, 130 * GiB, 3 * GiB, roomy256, preflight);
+    const shipped = ramDefaultBudget(.gb256, 130 * GiB, 3 * GiB, roomy256, preflight.needPlanner());
     try t.expect(!shipped.resident);
     try t.expectEqual(117 * GiB, shipped.bytes);
     roomy256.free = 140 * GiB;
-    try t.expect(ramDefaultBudget(.gb256, 130 * GiB, 3 * GiB, roomy256, preflight).resident);
+    try t.expect(ramDefaultBudget(.gb256, 130 * GiB, 3 * GiB, roomy256, preflight.needPlanner()).resident);
 
     // 128 GB: an idle Mac's free RAM holds 108 (wired limit raised) and 96 (not): both kept, as with no reading.
     const GB: u64 = 1_000_000_000;
     var at = bills_machine.BudgetLimits{ .wired_limit = 125_000 << 20, .ceiling = 125 * GB, .ceiling_name = "iogpu.wired_limit_mb", .margin = GiB, .user_wire = 125 * GB, .user_wire_name = "vm.user_wire_limit", .user_wire_margin = GiB, .free = 118 * GiB };
-    const d108 = ramDefaultBudget(.gb128, 0, 5 * GB, at, preflight);
+    const d108 = ramDefaultBudget(.gb128, 0, 5 * GB, at, preflight.needPlanner());
     try t.expectEqual(108 * GiB, d108.bytes);
     try t.expectEqual(@as(u64, 125_000), d108.wired_limit_mb);
     try t.expectEqualStrings("", d108.bound_by);
     var unset = at;
     unset.wired_limit = 0;
-    try t.expectEqual(96 * GiB, ramDefaultBudget(.gb128, 0, 5 * GB, unset, preflight).bytes);
+    try t.expectEqual(96 * GiB, ramDefaultBudget(.gb128, 0, 5 * GB, unset, preflight.needPlanner()).bytes);
     // Other apps holding RAM step it down instead of a refused load; an unread reading never does.
     at.free = 100 * GiB;
-    const held = ramDefaultBudget(.gb128, 0, 5 * GB, at, preflight);
+    const held = ramDefaultBudget(.gb128, 0, 5 * GB, at, preflight.needPlanner());
     try t.expectEqual(97 * GiB, held.bytes);
     try t.expectEqual(@as(u64, 0), held.wired_limit_mb);
     try t.expectEqualStrings("free RAM", held.bound_by);
     at.free = null;
-    try t.expectEqual(108 * GiB, ramDefaultBudget(.gb128, 0, 5 * GB, at, preflight).bytes);
+    try t.expectEqual(108 * GiB, ramDefaultBudget(.gb128, 0, 5 * GB, at, preflight.needPlanner()).bytes);
     // Free RAM too short for any budget leaves the default to the preflight, which refuses it by name.
     at.free = GiB;
-    try t.expectEqual(108 * GiB, ramDefaultBudget(.gb128, 0, 5 * GB, at, preflight).bytes);
+    try t.expectEqual(108 * GiB, ramDefaultBudget(.gb128, 0, 5 * GB, at, preflight.needPlanner()).bytes);
 }
 
 test "the 96, 128, 192 and 256 GB tiers choose what they chose before the 48 and 64 GB tiers joined" {
@@ -1615,8 +1682,9 @@ test "the 96, 128, 192 and 256 GB tiers choose what they chose before the 48 and
         .{ .tier = .gb256, .limits = roomy, .need = 130 * GiB, .bytes = 130 * GiB, .resident = true, .wanted = 130 * GiB, .bound = "" },
         .{ .tier = .gb256, .limits = tight, .need = 0, .bytes = 52 * GiB, .resident = false, .wanted = 0, .bound = "" },
     };
+    const tp0: TestPreflight = .{};
     for (cases) |c| {
-        const d = ramDefaultBudget(c.tier, c.need, 7 * GiB, c.limits, TestPreflight{});
+        const d = ramDefaultBudget(c.tier, c.need, 7 * GiB, c.limits, tp0.needPlanner());
         errdefer std.debug.print("{s}: {d} GiB resident {}, wanted {d} GiB, bound by '{s}'\n", .{ @tagName(c.tier), d.bytes >> 30, d.resident, d.wanted_bytes >> 30, d.bound_by });
         try t.expectEqual(c.bytes, d.bytes);
         try t.expectEqual(c.resident, d.resident);
@@ -1657,6 +1725,15 @@ const SixtyFourPreflight = struct {
         const GiB: u64 = 1 << 30;
         return @min(budget + 42 * GiB / 10, 472 * GiB / 10);
     }
+
+    fn needPlanner() NeedPlanner {
+        const p: SixtyFourPreflight = .{};
+        return NeedPlanner.fromStateless(struct {
+            fn call(budget: u64) ?u64 {
+                return p.needAt(budget);
+            }
+        }.call);
+    }
 };
 
 test "a 64 GB Mac with no budget flag loads the pack resident where it fits, else at the largest streamed budget its preflight admits, never a refusal while one fits" {
@@ -1667,10 +1744,11 @@ test "a 64 GB Mac with no budget flag loads the pack resident where it fits, els
     const limits = bills_machine.BudgetLimits{ .wired_limit = wired, .ceiling = wired, .ceiling_name = "iogpu.wired_limit_mb", .margin = GiB, .user_wire = wired, .user_wire_name = "vm.global_user_wire_limit", .user_wire_margin = GiB };
     const resident_need = 472 * GiB / 10;
     const beside = 3 * GiB;
+    const pf = SixtyFourPreflight.needPlanner();
     // 45.2 GiB free: the resident default does not fit it, so it steps down to what does.
     var idle = limits;
     idle.free = 452 * GiB / 10;
-    const d = ramDefaultBudget(.gb64, resident_need, beside, idle, SixtyFourPreflight{});
+    const d = ramDefaultBudget(.gb64, resident_need, beside, idle, pf);
     errdefer std.debug.print("64 GB: {d} GiB resident {}, wanted {d} B, bound by '{s}'\n", .{ d.bytes >> 30, d.resident, d.wanted_bytes, d.bound_by });
     try t.expectEqual(41 * GiB, d.bytes);
     try t.expect(!d.resident);
@@ -1680,25 +1758,25 @@ test "a 64 GB Mac with no budget flag loads the pack resident where it fits, els
     try t.expect(SixtyFourPreflight.needAt(.{}, d.bytes + GiB).? > idle.free.?);
     // Free RAM that holds the pack loads it resident, and the load line names no limit.
     idle.free = 50 * GiB;
-    const resident = ramDefaultBudget(.gb64, resident_need, beside, idle, SixtyFourPreflight{});
+    const resident = ramDefaultBudget(.gb64, resident_need, beside, idle, pf);
     try t.expect(resident.resident);
     try t.expectEqual(resident_need, resident.bytes);
     try t.expectEqualStrings("", resident.bound_by);
     // A pack the limits cannot hold resident, or one with no resident layout, streams at the largest budget they admit.
-    const big = ramDefaultBudget(.gb64, 90 * GiB, beside, limits, SixtyFourPreflight{});
+    const big = ramDefaultBudget(.gb64, 90 * GiB, beside, limits, pf);
     try t.expect(!big.resident);
     try t.expectEqual((wired - GiB - beside) / GiB * GiB, big.bytes);
-    const none = ramDefaultBudget(.gb64, 0, beside, limits, SixtyFourPreflight{});
+    const none = ramDefaultBudget(.gb64, 0, beside, limits, pf);
     try t.expect(!none.resident);
     try t.expectEqual((wired - GiB - beside) / GiB * GiB, none.bytes);
     // The 48 GB Mac reads the same rule at its own limits.
     const wired48: u64 = 36_000 << 20;
     var lim48 = bills_machine.BudgetLimits{ .wired_limit = wired48, .ceiling = wired48, .ceiling_name = "iogpu.wired_limit_mb", .margin = GiB, .user_wire = wired48, .user_wire_name = "vm.global_user_wire_limit", .user_wire_margin = GiB };
     lim48.free = 30 * GiB;
-    const small = ramDefaultBudget(.gb48, 20 * GiB, beside, lim48, SixtyFourPreflight{});
+    const small = ramDefaultBudget(.gb48, 20 * GiB, beside, lim48, pf);
     try t.expect(small.resident);
     try t.expectEqual(20 * GiB, small.bytes);
-    const stepped = ramDefaultBudget(.gb48, resident_need, beside, lim48, SixtyFourPreflight{});
+    const stepped = ramDefaultBudget(.gb48, resident_need, beside, lim48, pf);
     try t.expect(!stepped.resident);
     try t.expect(stepped.bytes > 0 and stepped.bytes <= 25 * GiB);
     try t.expect(SixtyFourPreflight.needAt(.{}, stepped.bytes).? <= lim48.free.?);

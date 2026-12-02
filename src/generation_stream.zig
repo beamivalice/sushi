@@ -91,6 +91,31 @@ pub const FakeSlot = struct {
         self.stop_hit = true;
         self.cancel();
     }
+
+    fn asDrainSlot(self: *FakeSlot) DrainSlot {
+        return .{
+            .ctx = @ptrCast(self),
+            .request_id = 0,
+            .wait_next_timeout = fakeWaitNextTimeout,
+            .cancel_fn = fakeCancel,
+            .cancel_on_stop_fn = fakeCancelOnStop,
+        };
+    }
+
+    fn fakeWaitNextTimeout(ctx: *anyopaque, timeout_ms: i64) ?scheduler_mod.NextResult {
+        const self: *FakeSlot = @ptrCast(@alignCast(ctx));
+        return self.waitNextTimeout(timeout_ms);
+    }
+
+    fn fakeCancel(ctx: *anyopaque) void {
+        const self: *FakeSlot = @ptrCast(@alignCast(ctx));
+        self.cancel();
+    }
+
+    fn fakeCancelOnStop(ctx: *anyopaque) void {
+        const self: *FakeSlot = @ptrCast(@alignCast(ctx));
+        self.cancelOnStop();
+    }
 };
 
 /// Tokens a client should be shown after a loop cut: everything before the
@@ -546,18 +571,51 @@ pub fn logClientCancel(reason: []const u8, request_id: u64) void {
     log.info("  [cancel] {s} — cancelling slot req={d}\n", .{ reason, request_id });
 }
 
+const DrainSlot = struct {
+    ctx: *anyopaque,
+    request_id: u64,
+    wait_next_timeout: *const fn (*anyopaque, i64) ?scheduler_mod.NextResult,
+    cancel_fn: *const fn (*anyopaque) void,
+    cancel_on_stop_fn: *const fn (*anyopaque) void,
+
+    fn fromSlot(slot: *scheduler_mod.Slot) DrainSlot {
+        return .{
+            .ctx = @ptrCast(slot),
+            .request_id = slot.request_id,
+            .wait_next_timeout = slotWaitNextTimeout,
+            .cancel_fn = slotCancel,
+            .cancel_on_stop_fn = slotCancelOnStop,
+        };
+    }
+
+    fn slotWaitNextTimeout(ctx: *anyopaque, timeout_ms: i64) ?scheduler_mod.NextResult {
+        const slot: *scheduler_mod.Slot = @ptrCast(@alignCast(ctx));
+        return slot.waitNextTimeout(timeout_ms);
+    }
+
+    fn slotCancel(ctx: *anyopaque) void {
+        const slot: *scheduler_mod.Slot = @ptrCast(@alignCast(ctx));
+        slot.cancel();
+    }
+
+    fn slotCancelOnStop(ctx: *anyopaque) void {
+        const slot: *scheduler_mod.Slot = @ptrCast(@alignCast(ctx));
+        slot.cancelOnStop();
+    }
+};
+
 /// Connection thread: collect the slot's tokens until it ends, the client leaves or `early` sees a stop complete.
-fn drainSlotTokens(slot: anytype, conn: ?*Conn, allocator: std.mem.Allocator, output_ids: *std.ArrayList(u32), early: ?*EarlyStop) !DrainEnd {
-    const req_id: u64 = if (@hasField(@TypeOf(slot.*), "request_id")) slot.request_id else 0;
+fn drainSlotTokens(slot: DrainSlot, conn: ?*Conn, allocator: std.mem.Allocator, output_ids: *std.ArrayList(u32), early: ?*EarlyStop) !DrainEnd {
+    const req_id: u64 = slot.request_id;
     while (true) {
-        const nr = slot.waitNextTimeout(Conn.STREAM_KEEPALIVE_MS) orelse {
+        const nr = slot.wait_next_timeout(slot.ctx, Conn.STREAM_KEEPALIVE_MS) orelse {
             // Idle (long prefill). If the client is gone, cancel and serve
             // whatever accumulated — the response write will fail upstream,
             // which is fine; the win is freeing the GPU.
             if (conn) |c| {
                 if (c.peerClosed()) {
                     logClientCancel("client disconnected while waiting (non-stream)", req_id);
-                    slot.cancel();
+                    slot.cancel_fn(slot.ctx);
                     return .client_gone;
                 }
             }
@@ -572,12 +630,12 @@ fn drainSlotTokens(slot: anytype, conn: ?*Conn, allocator: std.mem.Allocator, ou
         if (conn) |c| {
             if (c.peerClosed()) {
                 logClientCancel("client disconnected while decoding (non-stream)", req_id);
-                slot.cancel();
+                slot.cancel_fn(slot.ctx);
                 return .client_gone;
             }
         }
         if (early) |e| if (try e.observe(allocator, output_ids.items)) {
-            slot.cancelOnStop();
+            slot.cancel_on_stop_fn(slot.ctx);
             return .stopped;
         };
     }
@@ -587,7 +645,7 @@ fn drainSlotTokens(slot: anytype, conn: ?*Conn, allocator: std.mem.Allocator, ou
 /// the inference pass still publishing and accounting it: its statistics are plain fields only a quiet slot lets the
 /// caller read.
 fn drainSettled(sch: *scheduler_mod.Scheduler, slot: *scheduler_mod.Slot, conn: ?*Conn, allocator: std.mem.Allocator, output_ids: *std.ArrayList(u32), early: ?*EarlyStop) !DrainEnd {
-    const end = try drainSlotTokens(slot, conn, allocator, output_ids, early);
+    const end = try drainSlotTokens(DrainSlot.fromSlot(slot), conn, allocator, output_ids, early);
     if (slot.cancelled.load(.acquire)) sch.quiesce(slot);
     return end;
 }
@@ -2285,7 +2343,7 @@ fn expectNonStreamStopsAt(stop: []const u8, pieces: []const []const u8, stop_tok
     defer early.gate.deinit(a);
     var out = std.ArrayList(u32).empty;
     defer out.deinit(a);
-    const end = try drainSlotTokens(&slot, null, a, &out, &early);
+    const end = try drainSlotTokens(slot.asDrainSlot(), null, a, &out, &early);
     try std.testing.expectEqual(DrainEnd.stopped, end);
     try std.testing.expectEqual(stop_token, out.items.len);
     try std.testing.expect(slot.cancelled);
@@ -2309,7 +2367,7 @@ test "a non-stream generation without a stop in its text runs to the end" {
     defer early.gate.deinit(a);
     var out = std.ArrayList(u32).empty;
     defer out.deinit(a);
-    try std.testing.expectEqual(DrainEnd.done, try drainSlotTokens(&slot, null, a, &out, &early));
+    try std.testing.expectEqual(DrainEnd.done, try drainSlotTokens(slot.asDrainSlot(), null, a, &out, &early));
     try std.testing.expectEqual(@as(usize, 3), out.items.len);
 }
 
@@ -2328,7 +2386,7 @@ test "EarlyStop and reply.settle agree on a stop spanning a structural token lea
     defer early.gate.deinit(a);
     var out = std.ArrayList(u32).empty;
     defer out.deinit(a);
-    try std.testing.expectEqual(DrainEnd.stopped, try drainSlotTokens(&slot, null, a, &out, &early));
+    try std.testing.expectEqual(DrainEnd.stopped, try drainSlotTokens(slot.asDrainSlot(), null, a, &out, &early));
     try std.testing.expectEqual(@as(usize, 6), out.items.len);
     const text = try reply_tags.decodeReply(a, &tok, .call_token, out.items);
     defer a.free(text);
@@ -2618,7 +2676,7 @@ test "drainSlotTokens tags client-disconnect cancel lines with req=N" {
 
     var out = std.ArrayList(u32).empty;
     defer out.deinit(a);
-    const end = try drainSlotTokens(&slot, &conn, a, &out, null);
+    const end = try drainSlotTokens(DrainSlot.fromSlot(&slot), &conn, a, &out, null);
     log.closeFile();
 
     try std.testing.expectEqual(DrainEnd.client_gone, end);

@@ -232,7 +232,7 @@ pub fn restoreRoundCostTable(
     }) catch "q?";
     var os_buf: [64]u8 = undefined;
     const os_build = trunk.macosProductVersion(&os_buf) orelse "";
-    const rc_layout: round_cost_mod.Layout = round_cost_mod.layoutFor(config);
+    const rc_layout: round_cost_mod.Layout = round_cost_mod.layoutFor(.{ .layout = config.costLayout() });
     xfm.spec.round_cost.layout = rc_layout;
     var rc_key_buf: [64]u8 = undefined;
     const rc_key = round_cost_mod.cacheKey(&rc_key_buf, chip_mod.chipBrand(), model_dir, quant, os_build, rc_layout, round_cost_mod.engineBuildId());

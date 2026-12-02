@@ -309,14 +309,14 @@ const streamingWeightKey = model_weights.streamingWeightKey;
 const fusedConvShape = model_weights.fusedConvShape;
 
 /// Flash-Next decodes concurrent slots as per-row decode ticks of one forward (`forwardQwen4DecodeRows`); a streamed load keeps the padded batch.
-pub fn supportsBatchedRows(config: anytype) bool {
-    return @import("../arch/config.zig").isOf(config, "qwen4") and !config.expert_streaming;
+pub fn supportsBatchedRows(config: *const ModelConfig) bool {
+    return arch_config.is(config, "qwen4") and !config.expert_streaming;
 }
 
 /// Pure-config half of "can this arch ride the batched GatedDeltaNet decode kernel?" (`Trunk.forwardMoeBatchedDecode`):
 /// a dense GDN trunk with periodic full attention. The server and the scheduler both read it.
-pub fn supportsBatchedGdnDecode(config: anytype) bool {
-    return @import("../arch/config.zig").isOf(config, "qwen4") and config.full_attention_interval > 0;
+pub fn supportsBatchedGdnDecode(config: *const ModelConfig) bool {
+    return arch_config.is(config, "qwen4") and config.full_attention_interval > 0;
 }
 
 test "qwen4 convolution transform rejects a non-unit channel axis" {
@@ -391,7 +391,7 @@ test "parseConfigFromJson: qwen4_exp (Qwen3.8-Flash-Next) reads the hyper-connec
     try testing.expectEqual(@as(u64, 12 * 128 * 2 / 4), c.qsaHistoryBytesPerToken());
     try testing.expectEqual(@as(u64, 12 * @as(u64, @intCast(@import("../trunk.zig").QSA_RING_ROWS)) * 128 * 2), c.qsaRingBytes());
     try testing.expect(c.attn_output_gate and c.kda_sigmoid_out_gate and !c.has_final_norm and !c.norm_has_offset);
-    try testing.expect(c.isMoe() and qwen4_config.supportsBatchedGdnDecode(c)); // per-slot state on the SSMCacheEntry: batches
+    try testing.expect(c.isMoe() and qwen4_config.supportsBatchedGdnDecode(&c)); // per-slot state on the SSMCacheEntry: batches
     try testing.expectEqual(@as(f32, 0.25), c.partial_rotary_factor);
     try testing.expectEqual(@as(f32, 10000000.0), c.rope_theta);
     try testing.expect(!c.qwen_vision and !c.has_vision);

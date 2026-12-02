@@ -175,7 +175,7 @@ pub fn captureFloorForConfig(io: std.Io, a: std.mem.Allocator, c: *const step5_c
     const map = wm.object;
     const layout = expert_store.layoutOfWeightMapForSource(
         .split_bf16_banks,
-        map,
+        expert_store.WeightMap.fromJson(&map),
         @intCast(c.num_hidden_layers),
         @intCast(c.firstMoeLayer()),
         @intCast(c.moeLayerEndExcl()),

@@ -79,15 +79,15 @@ pub const EntryPath = struct {
         return self.buf[0 .. self.prefix_len + name.len];
     }
 
-    pub fn chunk(self: *EntryPath, idx: anytype) error{NameTooLong}![]const u8 {
+    pub fn chunk(self: *EntryPath, idx: usize) error{NameTooLong}![]const u8 {
         return self.format("c{d:0>6}.safetensors", .{idx});
     }
 
-    pub fn ssm(self: *EntryPath, pos: anytype) error{NameTooLong}![]const u8 {
+    pub fn ssm(self: *EntryPath, pos: usize) error{NameTooLong}![]const u8 {
         return self.format("s{d:0>7}.safetensors", .{pos});
     }
 
-    pub fn ring(self: *EntryPath, pos: anytype) error{NameTooLong}![]const u8 {
+    pub fn ring(self: *EntryPath, pos: usize) error{NameTooLong}![]const u8 {
         return self.format("r{d:0>7}.safetensors", .{pos});
     }
 

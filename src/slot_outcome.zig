@@ -45,16 +45,40 @@ pub const loopStopDecision = token_sink.loopStopDecision;
 pub const loopStopDecisionTracked = token_sink.loopStopDecisionTracked;
 pub const loopTrimEnabled = token_sink.loopTrimEnabled;
 
+const TerminatorSink = struct {
+    ctx: *anyopaque,
+    mark_error: *const fn (*anyopaque, []const u8) void,
+    mark_finished: *const fn (*anyopaque, []const u8) void,
+
+    fn fromSlot(slot: *Slot) TerminatorSink {
+        return .{
+            .ctx = @ptrCast(slot),
+            .mark_error = slotMarkError,
+            .mark_finished = slotMarkFinished,
+        };
+    }
+
+    fn slotMarkError(ctx: *anyopaque, name: []const u8) void {
+        const slot: *Slot = @ptrCast(@alignCast(ctx));
+        slot.markError(name);
+    }
+
+    fn slotMarkFinished(ctx: *anyopaque, reason: []const u8) void {
+        const slot: *Slot = @ptrCast(@alignCast(ctx));
+        slot.markFinished(reason);
+    }
+};
+
 /// The terminator a finishing slot publishes, and the only caller of `Slot.markFinished`.
 /// `latched` is a peek (`mlx.peekErrorName`): a decode forward that failed can still hand
 /// back a plausible EOS, and the request must not finish 200 on it. The tick wrapper still
 /// owns the latch and fails the rest of a batched group with it.
-fn publishSlotTerminator(slot: anytype, reason: []const u8, latched: ?[]const u8) void {
+fn publishSlotTerminator(slot: TerminatorSink, reason: []const u8, latched: ?[]const u8) void {
     if (latched) |name| {
-        slot.markError(name);
+        slot.mark_error(slot.ctx, name);
         return;
     }
-    slot.markFinished(reason);
+    slot.mark_finished(slot.ctx, reason);
 }
 
 /// Decoded bytes of the answer that ride the `[short-gen]` line.
@@ -188,23 +212,100 @@ fn finishOutcome(reason: []const u8, latched: ?[]const u8) metrics_mod.Outcome {
     return .success;
 }
 
+const OutcomeView = struct {
+    io: std.Io,
+    request_id: u64,
+    model_id: []const u8,
+    finished: bool,
+    error_code: ?[]const u8,
+    finish_reason: []const u8,
+    cancel_reason: scheduler_mod.CancelReason,
+    metrics_recorded: *bool,
+    first_token_ns: u64,
+    prefill_ns: u64,
+    decode_ns: u64,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    cached_tokens: u32,
+    spec_mode: spec_stats.Mode,
+    spec_totals: spec_stats.Totals,
+    prefill_computed: u32,
+    may_continue: bool,
+    record_held: *bool,
+    continuation_of: ?Head,
+
+    fn fromSlot(slot: *Slot) OutcomeView {
+        return .{
+            .io = slot.io,
+            .request_id = slot.request_id,
+            .model_id = slot.model.id,
+            .finished = slot.finished,
+            .error_code = slot.error_code,
+            .finish_reason = slot.finish_reason,
+            .cancel_reason = slot.cancelReason(),
+            .metrics_recorded = &slot.metrics_recorded,
+            .first_token_ns = slot.first_token_ns,
+            .prefill_ns = slot.prefill_ns,
+            .decode_ns = slot.decode_ns,
+            .prompt_tokens = slot.prompt_tokens,
+            .completion_tokens = slot.completion_tokens,
+            .cached_tokens = slot.cached_tokens,
+            .spec_mode = slot.spec_mode,
+            .spec_totals = slot.spec_totals,
+            .prefill_computed = slot.prefill_computed,
+            .may_continue = slot.may_continue,
+            .record_held = &slot.record_held,
+            .continuation_of = slot.continuation_of,
+        };
+    }
+
+    fn fromStub(slot: *OutcomeStub) OutcomeView {
+        return .{
+            .io = slot.io,
+            .request_id = slot.request_id,
+            .model_id = slot.model.id,
+            .finished = slot.finished,
+            .error_code = slot.error_code,
+            .finish_reason = slot.finish_reason,
+            .cancel_reason = slot.cancelReason(),
+            .metrics_recorded = &slot.metrics_recorded,
+            .first_token_ns = slot.first_token_ns,
+            .prefill_ns = slot.prefill_ns,
+            .decode_ns = slot.decode_ns,
+            .prompt_tokens = slot.prompt_tokens,
+            .completion_tokens = slot.completion_tokens,
+            .cached_tokens = slot.cached_tokens,
+            .spec_mode = slot.spec_mode,
+            .spec_totals = slot.spec_totals,
+            .prefill_computed = slot.prefill_computed,
+            .may_continue = slot.may_continue,
+            .record_held = &slot.record_held,
+            .continuation_of = slot.continuation_of,
+        };
+    }
+};
+
 /// Outcome of a slot the cleanup drain sees without `finishSlot` having recorded it. Checks
-/// `error_code` and `finished` first, then switches on `slot.cancelReason()`: `Scheduler.complete`
+/// `error_code` and `finished` first, then switches on `slot.cancel_reason`: `Scheduler.complete`
 /// sets `detached` (leaving `cancelled = false` / `cancelReason() == .none`) on normal or errored
 /// completions, while true cancellations and unfinished detaches record a `CancelReason`.
-fn cleanupOutcome(slot: anytype) metrics_mod.Outcome {
+fn cleanupOutcome(slot: OutcomeView) metrics_mod.Outcome {
     if (slot.error_code != null) return .failed;
     if (slot.finished) return finishOutcome(slot.finish_reason, null);
-    return switch (slot.cancelReason()) {
+    return switch (slot.cancel_reason) {
         .stop_sequence => .success,
         .client_cancel, .shutdown, .none => .cancelled,
     };
 }
 
+fn settledCachedTokensOf(prompt_tokens: u32, cached_tokens: u32) u32 {
+    return if (prompt_tokens > 0) cached_tokens else 0;
+}
+
 /// Restored prompt tokens of a settled slot: `slot.cached_tokens` is published at restore before chunk 0, while
 /// `slot.prompt_tokens` is set only once prefill completes, so a slot ending mid-prefill reports zero cached tokens.
-pub fn settledCachedTokens(slot: anytype) u32 {
-    return if (slot.prompt_tokens > 0) slot.cached_tokens else 0;
+pub fn settledCachedTokens(slot: *const Slot) u32 {
+    return settledCachedTokensOf(slot.prompt_tokens, slot.cached_tokens);
 }
 
 /// What the first part of a reply reports once a continuation (`generation_stream.continueAfterThought`) carries it
@@ -222,7 +323,7 @@ pub const Head = struct {
     spec_mode: spec_stats.Mode,
     spec_totals: spec_stats.Totals,
 
-    pub fn of(slot: anytype, age_ns: u64) Head {
+    pub fn of(slot: *const Slot, age_ns: u64) Head {
         return .{
             .request_id = slot.request_id,
             .first_token_ns = slot.first_token_ns,
@@ -230,6 +331,21 @@ pub const Head = struct {
             .decode_ns = slot.decode_ns,
             .prompt_tokens = slot.prompt_tokens,
             .cached_tokens = settledCachedTokens(slot),
+            .completion_tokens = slot.completion_tokens,
+            .age_ns = age_ns,
+            .spec_mode = slot.spec_mode,
+            .spec_totals = slot.spec_totals,
+        };
+    }
+
+    fn ofStub(slot: *const OutcomeStub, age_ns: u64) Head {
+        return .{
+            .request_id = slot.request_id,
+            .first_token_ns = slot.first_token_ns,
+            .prefill_ns = slot.prefill_ns,
+            .decode_ns = slot.decode_ns,
+            .prompt_tokens = slot.prompt_tokens,
+            .cached_tokens = settledCachedTokensOf(slot.prompt_tokens, slot.cached_tokens),
             .completion_tokens = slot.completion_tokens,
             .age_ns = age_ns,
             .spec_mode = slot.spec_mode,
@@ -244,10 +360,10 @@ fn clampU32(n: u64) u32 {
 
 /// The `/metrics.json` request-log row of a slot that ended, read before the connection thread can free it.
 /// A continuation's row is its reply's: the head's id and prompt, both parts' tokens and times.
-fn logFinished(m: *metrics_mod.Metrics, slot: anytype, end: request_log.End) void {
+fn logFinished(m: *metrics_mod.Metrics, slot: OutcomeView, end: request_log.End) void {
     // `prompt_tokens` is set when the prefill completes. A request that ended inside it forwarded
     // `prefill_computed` tokens and kept no restore.
-    const cached = settledCachedTokens(slot);
+    const cached = settledCachedTokensOf(slot.prompt_tokens, slot.cached_tokens);
     var e: request_log.Entry = .{
         .request_id = slot.request_id,
         .t_ms = io_util.nowMs(slot.io),
@@ -274,15 +390,15 @@ fn logFinished(m: *metrics_mod.Metrics, slot: anytype, end: request_log.End) voi
         e.spec_drafted +|= clampU32(h.spec_totals.drafted);
         e.spec_accepted +|= clampU32(h.spec_totals.accepted);
     }
-    e.setModel(slot.model.id);
+    e.setModel(slot.model_id);
     m.finished.push(slot.io, e);
 }
 
 /// Count a slot's outcome once; the first path to reach the slot wins.
-fn recordSlotEnd(metrics: ?*metrics_mod.Metrics, slot: anytype, outcome: metrics_mod.Outcome) void {
+fn recordSlotEnd(metrics: ?*metrics_mod.Metrics, slot: OutcomeView, outcome: metrics_mod.Outcome) void {
     const m = metrics orelse return;
-    if (slot.metrics_recorded) return;
-    slot.metrics_recorded = true;
+    if (slot.metrics_recorded.*) return;
+    slot.metrics_recorded.* = true;
     logFinished(m, slot, switch (outcome) {
         .success => .ok,
         .cancelled => .cancelled,
@@ -296,41 +412,47 @@ fn recordSlotEnd(metrics: ?*metrics_mod.Metrics, slot: anytype, outcome: metrics
         slot.decode_ns + if (h) |x| x.decode_ns else 0,
         if (h) |x| x.prompt_tokens else slot.prompt_tokens,
         slot.completion_tokens + if (h) |x| x.completion_tokens else 0,
-        if (h) |x| x.cached_tokens else settledCachedTokens(slot),
+        if (h) |x| x.cached_tokens else settledCachedTokensOf(slot.prompt_tokens, slot.cached_tokens),
     );
 }
 
 /// `finishSlot`'s count. A slot whose turn may continue after its thought (`Slot.may_continue`) ends as a request only
 /// when its connection thread has judged the turn (`settleHeld`): a continuation then ends it for the reply.
-fn recordFinish(metrics: ?*metrics_mod.Metrics, slot: anytype, reason: []const u8, outcome: metrics_mod.Outcome) void {
+fn recordFinish(metrics: ?*metrics_mod.Metrics, slot: OutcomeView, reason: []const u8, outcome: metrics_mod.Outcome) void {
     if (slot.may_continue and outcome == .success and std.mem.eql(u8, reason, "stop")) {
-        slot.record_held = true;
+        slot.record_held.* = true;
         return;
     }
     recordSlotEnd(metrics, slot, outcome);
 }
 
-/// The connection thread submitted a continuation for a held head: the continuation's slot counts the reply, so the
-/// head never does.
-pub fn handOver(slot: anytype) void {
-    slot.record_held = false;
-    slot.metrics_recorded = true;
+fn handOverView(slot: OutcomeView) void {
+    slot.record_held.* = false;
+    slot.metrics_recorded.* = true;
 }
 
-/// The connection thread judged a turn that was not continued: the slot ends as a request of its own, once.
-pub fn settleHeld(metrics: ?*metrics_mod.Metrics, slot: anytype) void {
-    if (!slot.record_held) return;
-    slot.record_held = false;
+/// The connection thread submitted a continuation for a held head: the continuation's slot counts the reply, so the
+/// head never does.
+pub fn handOver(slot: *Slot) void {
+    handOverView(OutcomeView.fromSlot(slot));
+}
+
+fn settleHeldView(metrics: ?*metrics_mod.Metrics, slot: OutcomeView) void {
+    if (!slot.record_held.*) return;
+    slot.record_held.* = false;
     recordSlotEnd(metrics, slot, finishOutcome(slot.finish_reason, null));
 }
 
-/// The cleanup drain's count: a slot refused before its first forward is a rejection; anything
-/// `finishSlot` already counted is skipped.
-pub fn recordSlotCleanup(metrics: ?*metrics_mod.Metrics, slot: anytype) void {
+/// The connection thread judged a turn that was not continued: the slot ends as a request of its own, once.
+pub fn settleHeld(metrics: ?*metrics_mod.Metrics, slot: *Slot) void {
+    settleHeldView(metrics, OutcomeView.fromSlot(slot));
+}
+
+fn recordSlotCleanupView(metrics: ?*metrics_mod.Metrics, slot: OutcomeView) void {
     const m = metrics orelse return;
-    if (slot.metrics_recorded) return;
+    if (slot.metrics_recorded.*) return;
     if (slot.error_code) |name| if (std.mem.eql(u8, name, "PrefillDoesNotFit") or std.mem.eql(u8, name, "MediaRefused")) {
-        slot.metrics_recorded = true;
+        slot.metrics_recorded.* = true;
         m.recordRejected();
         logFinished(m, slot, .rejected);
         return;
@@ -338,14 +460,87 @@ pub fn recordSlotCleanup(metrics: ?*metrics_mod.Metrics, slot: anytype) void {
     recordSlotEnd(m, slot, cleanupOutcome(slot));
 }
 
+/// The cleanup drain's count: a slot refused before its first forward is a rejection; anything
+/// `finishSlot` already counted is skipped.
+pub fn recordSlotCleanup(metrics: ?*metrics_mod.Metrics, slot: *Slot) void {
+    recordSlotCleanupView(metrics, OutcomeView.fromSlot(slot));
+}
+
+const SpecSlotView = struct {
+    request_id: u64,
+    spec_recorded: *bool,
+    spec_mode: *spec_stats.Mode,
+    spec_totals: *spec_stats.Totals,
+
+    fn fromSlot(slot: *Slot) SpecSlotView {
+        return .{
+            .request_id = slot.request_id,
+            .spec_recorded = &slot.spec_recorded,
+            .spec_mode = &slot.spec_mode,
+            .spec_totals = &slot.spec_totals,
+        };
+    }
+
+    fn fromStub(slot: *OutcomeStub) SpecSlotView {
+        return .{
+            .request_id = slot.request_id,
+            .spec_recorded = &slot.spec_recorded,
+            .spec_mode = &slot.spec_mode,
+            .spec_totals = &slot.spec_totals,
+        };
+    }
+};
+
+const SpecGenView = struct {
+    ctx: *anyopaque,
+    spec_mode: *const fn (*anyopaque) spec_stats.Mode,
+    spec_totals: *const fn (*anyopaque) spec_stats.Totals,
+    spec_rows: *const fn (*anyopaque) []const u32,
+    log_stats: *const fn (*anyopaque, u64) void,
+
+    fn fromGenerator(g: *Generator) SpecGenView {
+        return .{
+            .ctx = @ptrCast(g),
+            .spec_mode = genSpecMode,
+            .spec_totals = genSpecTotals,
+            .spec_rows = genSpecRows,
+            .log_stats = genLogStats,
+        };
+    }
+
+    fn genSpecMode(ctx: *anyopaque) spec_stats.Mode {
+        const g: *Generator = @ptrCast(@alignCast(ctx));
+        return g.specMode();
+    }
+
+    fn genSpecTotals(ctx: *anyopaque) spec_stats.Totals {
+        const g: *Generator = @ptrCast(@alignCast(ctx));
+        return g.specTotals();
+    }
+
+    fn genSpecRows(ctx: *anyopaque) []const u32 {
+        const g: *Generator = @ptrCast(@alignCast(ctx));
+        return g.specRows();
+    }
+
+    fn genLogStats(ctx: *anyopaque, request_id: u64) void {
+        const g: *Generator = @ptrCast(@alignCast(ctx));
+        spec_dispatch.logSpecStats(g, request_id);
+    }
+};
+
+fn finishSpecView(slot: SpecSlotView, g: SpecGenView) void {
+    if (slot.spec_recorded.*) return;
+    slot.spec_recorded.* = true;
+    slot.spec_mode.* = g.spec_mode(g.ctx);
+    slot.spec_totals.* = g.spec_totals(g.ctx);
+    g.log_stats(g.ctx, slot.request_id);
+    spec_stats.process.record(slot.spec_mode.*, slot.spec_totals.*, g.spec_rows(g.ctx));
+}
+
 /// Logs `[spec-stats]` and keeps what speculation did: on the slot for its request-log entry, and in the server's totals.
-pub fn finishSpec(slot: anytype, g: anytype) void {
-    if (slot.spec_recorded) return;
-    slot.spec_recorded = true;
-    slot.spec_mode = g.specMode();
-    slot.spec_totals = g.specTotals();
-    if (@TypeOf(g) == *Generator) spec_dispatch.logSpecStats(g, slot.request_id) else g.logSpecStats(slot.request_id);
-    spec_stats.process.record(slot.spec_mode, slot.spec_totals, g.specRows());
+pub fn finishSpec(slot: *Slot, g: *Generator) void {
+    finishSpecView(SpecSlotView.fromSlot(slot), SpecGenView.fromGenerator(g));
 }
 
 fn endTurnAtCapForTest(slot: *Slot, reason: []const u8) []const u8 {
@@ -354,7 +549,7 @@ fn endTurnAtCapForTest(slot: *Slot, reason: []const u8) []const u8 {
 
 /// A slot that errored in a tick never reaches `finishSlot`; the cleanup drain keeps its speculation here, before the
 /// request-log row reads it.
-pub fn finishSpecAtCleanup(slot: anytype) void {
+pub fn finishSpecAtCleanup(slot: *Slot) void {
     if (slot.error_code == null) return;
     if (slot.legacy_gen) |*g| finishSpec(slot, g);
 }
@@ -404,8 +599,8 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
     // Record per-request metrics while slot fields are still live (before markFinished broadcasts:
     // the conn thread may complete()+free the slot immediately after). real_ttft = first_token_ns
     // (queue+prefill, captured at prefill completion); recordRequest derives e2e = first_token_ns + decode_ns.
-    recordFinish(sch.metrics, slot, reason, finishOutcome(reason, latched));
-    publishSlotTerminator(slot, reason, latched);
+    recordFinish(sch.metrics, OutcomeView.fromSlot(slot), reason, finishOutcome(reason, latched));
+    publishSlotTerminator(TerminatorSink.fromSlot(slot), reason, latched);
     if (hc_opt) |hc| {
         if (stream_opt) |s| {
             hc.flushPendingDisk(s);
@@ -439,28 +634,33 @@ test "a finish over a latched MLX failure ends the request as an ERROR, never a 
     const Stub = struct {
         finished: ?[]const u8 = null,
         errored: ?[]const u8 = null,
-        fn markFinished(self: *@This(), reason: []const u8) void {
+        fn markFinished(ctx: *anyopaque, reason: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
             self.finished = reason;
         }
-        fn markError(self: *@This(), name: []const u8) void {
+        fn markError(ctx: *anyopaque, name: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
             self.errored = name;
+        }
+        fn sink(self: *@This()) TerminatorSink {
+            return .{ .ctx = @ptrCast(self), .mark_error = markError, .mark_finished = markFinished };
         }
     };
 
     var clean = Stub{};
-    publishSlotTerminator(&clean, "stop", null);
+    publishSlotTerminator(clean.sink(), "stop", null);
     try testing.expectEqualStrings("stop", clean.finished.?);
     try testing.expect(clean.errored == null);
 
     // Latched: no "stop" is published at all.
     var poisoned = Stub{};
-    publishSlotTerminator(&poisoned, "stop", "OutOfMemory");
+    publishSlotTerminator(poisoned.sink(), "stop", "OutOfMemory");
     try testing.expect(poisoned.finished == null);
     try testing.expectEqualStrings("OutOfMemory", poisoned.errored.?);
     try testing.expect(Slot.errorNameIsMemory(poisoned.errored.?));
 
     var shape = Stub{};
-    publishSlotTerminator(&shape, "length", "MlxFailure");
+    publishSlotTerminator(shape.sink(), "length", "MlxFailure");
     try testing.expect(shape.finished == null);
     try testing.expectEqualStrings("MlxFailure", shape.errored.?);
     try testing.expect(!Slot.errorNameIsMemory(shape.errored.?));
@@ -471,19 +671,47 @@ const SpecGenStub = struct {
     totals: spec_stats.Totals,
     logged: u32 = 0,
 
-    fn specMode(_: *const SpecGenStub) spec_stats.Mode {
+    fn asView(self: *SpecGenStub) SpecGenView {
+        return .{
+            .ctx = @ptrCast(self),
+            .spec_mode = stubSpecMode,
+            .spec_totals = stubSpecTotals,
+            .spec_rows = stubSpecRows,
+            .log_stats = stubLogStats,
+        };
+    }
+    fn stubSpecMode(_: *anyopaque) spec_stats.Mode {
         return .mtp;
     }
-    fn specTotals(self: *const SpecGenStub) spec_stats.Totals {
+    fn stubSpecTotals(ctx: *anyopaque) spec_stats.Totals {
+        const self: *const SpecGenStub = @ptrCast(@alignCast(ctx));
         return self.totals;
     }
-    fn specRows(_: *const SpecGenStub) []const u32 {
+    fn stubSpecRows(_: *anyopaque) []const u32 {
         return &.{};
     }
-    fn logSpecStats(self: *SpecGenStub, _: u64) void {
+    fn stubLogStats(ctx: *anyopaque, _: u64) void {
+        const self: *SpecGenStub = @ptrCast(@alignCast(ctx));
         self.logged += 1;
     }
 };
+
+fn finishSpecAtCleanupStub(slot: *OutcomeStub) void {
+    if (slot.error_code == null) return;
+    if (slot.legacy_gen) |*g| finishSpecView(SpecSlotView.fromStub(slot), g.asView());
+}
+
+fn recordStubCleanup(metrics: ?*metrics_mod.Metrics, slot: *OutcomeStub) void {
+    recordSlotCleanupView(metrics, OutcomeView.fromStub(slot));
+}
+
+fn handOverStub(slot: *OutcomeStub) void {
+    handOverView(OutcomeView.fromStub(slot));
+}
+
+fn settleHeldStub(metrics: ?*metrics_mod.Metrics, slot: *OutcomeStub) void {
+    settleHeldView(metrics, OutcomeView.fromStub(slot));
+}
 
 pub const OutcomeStub = struct {
     io: std.Io = testing.io,
@@ -515,13 +743,13 @@ pub const OutcomeStub = struct {
 
     /// `finishSlot` on the inference thread, which holds a slot that may continue after its thought.
     fn finishHolding(self: *OutcomeStub, m: ?*metrics_mod.Metrics, reason: []const u8) void {
-        recordFinish(m, self, reason, finishOutcome(reason, null));
+        recordFinish(m, OutcomeView.fromStub(self), reason, finishOutcome(reason, null));
         self.finished = true;
         self.finish_reason = reason;
     }
     /// `finishSlot` on the inference thread: records, then publishes the terminator.
     fn finish(self: *OutcomeStub, m: ?*metrics_mod.Metrics, reason: []const u8) void {
-        recordSlotEnd(m, self, finishOutcome(reason, null));
+        recordSlotEnd(m, OutcomeView.fromStub(self), finishOutcome(reason, null));
         self.finished = true;
         self.finish_reason = reason;
     }
@@ -553,7 +781,7 @@ test "outcome: a disconnect while the request waits in pending counts cancelled 
     var m = metrics_mod.Metrics.init();
     var s = OutcomeStub{};
     s.complete();
-    recordSlotCleanup(&m, &s);
+    recordStubCleanup(&m, &s);
     try expectOutcomes(&m, 0, 1, 0, 0);
 }
 
@@ -562,7 +790,7 @@ test "outcome: a disconnect during prefill is counted once, not again by the dra
     var s = OutcomeStub{};
     s.complete();
     s.finish(&m, "cancelled");
-    recordSlotCleanup(&m, &s);
+    recordStubCleanup(&m, &s);
     try expectOutcomes(&m, 0, 1, 0, 0);
 }
 
@@ -571,7 +799,7 @@ test "outcome: a disconnect during decode never reaches finishSlot and the drain
     var s = OutcomeStub{};
     s.completion_tokens = 7;
     s.complete();
-    recordSlotCleanup(&m, &s);
+    recordStubCleanup(&m, &s);
     try expectOutcomes(&m, 0, 1, 0, 0);
     try testing.expectEqual(@as(u64, 0), m.ttft_ns.count.load(.monotonic));
     try testing.expectEqual(@as(u64, 0), m.generation_tokens_total.load());
@@ -583,7 +811,7 @@ test "outcome: a normal completion is success once while complete() sets detache
         var s = OutcomeStub{};
         s.finish(&m, reason);
         s.complete();
-        recordSlotCleanup(&m, &s);
+        recordStubCleanup(&m, &s);
     }
     try expectOutcomes(&m, 2, 0, 0, 0);
     try testing.expectEqual(@as(u64, 20), m.generation_tokens_total.load());
@@ -597,7 +825,7 @@ test "outcome: a mid-decode generation error counts failed and leaves the histog
     var s = OutcomeStub{};
     s.fail("MlxFailure");
     s.complete();
-    recordSlotCleanup(&m, &s);
+    recordStubCleanup(&m, &s);
     try expectOutcomes(&m, 0, 0, 1, 0);
     try testing.expectEqual(@as(u64, 0), m.ttft_ns.count.load(.monotonic));
     try testing.expectEqual(@as(u64, 0), m.e2e_latency_ns.count.load(.monotonic));
@@ -610,10 +838,10 @@ test "outcome: a finish over a latched MLX failure counts failed, not success" {
     try testing.expectEqual(metrics_mod.Outcome.cancelled, finishOutcome("cancelled", null));
     var m = metrics_mod.Metrics.init();
     var s = OutcomeStub{};
-    recordSlotEnd(&m, &s, finishOutcome("stop", "OutOfMemory"));
+    recordSlotEnd(&m, OutcomeView.fromStub(&s), finishOutcome("stop", "OutOfMemory"));
     s.fail("OutOfMemory");
     s.complete();
-    recordSlotCleanup(&m, &s);
+    recordStubCleanup(&m, &s);
     try expectOutcomes(&m, 0, 0, 1, 0);
 }
 
@@ -621,9 +849,9 @@ test "outcome: an error followed by a client disconnect is one failure, never tw
     var m = metrics_mod.Metrics.init();
     var s = OutcomeStub{};
     s.fail("MlxFailure");
-    recordSlotCleanup(&m, &s);
+    recordStubCleanup(&m, &s);
     s.complete();
-    recordSlotCleanup(&m, &s);
+    recordStubCleanup(&m, &s);
     try expectOutcomes(&m, 0, 0, 1, 0);
 }
 
@@ -632,14 +860,14 @@ test "outcome: a slot refused by admission before its first forward is a rejecti
     var s = OutcomeStub{};
     s.fail("PrefillDoesNotFit");
     s.complete();
-    recordSlotCleanup(&m, &s);
+    recordStubCleanup(&m, &s);
     try expectOutcomes(&m, 0, 0, 0, 1);
 }
 
 test "outcome: metrics off does no work and leaves the slot untouched" {
     var s = OutcomeStub{};
     s.complete();
-    recordSlotCleanup(null, &s);
+    recordStubCleanup(null, &s);
     s.finish(null, "stop");
     try testing.expect(!s.metrics_recorded);
 }
@@ -649,19 +877,19 @@ test "outcome: a request ended by its own stop sequence is a success, a disconne
     var stopped = OutcomeStub{};
     stopped.stop_hit.store(true, .release);
     stopped.complete();
-    recordSlotCleanup(&m, &stopped);
+    recordStubCleanup(&m, &stopped);
     try expectOutcomes(&m, 1, 0, 0, 0);
     try testing.expectEqual(@as(u64, 10), m.generation_tokens_total.load());
 
     var gone = OutcomeStub{};
     gone.complete();
-    recordSlotCleanup(&m, &gone);
+    recordStubCleanup(&m, &gone);
     try expectOutcomes(&m, 1, 1, 0, 0);
 
     var stop_then_error = OutcomeStub{};
     stop_then_error.stop_hit.store(true, .release);
     stop_then_error.fail("MlxFailure");
-    recordSlotCleanup(&m, &stop_then_error);
+    recordStubCleanup(&m, &stop_then_error);
     try expectOutcomes(&m, 1, 1, 1, 0);
 }
 
@@ -706,14 +934,14 @@ test "outcome: a reply continued after its thought is one request, counted and l
         .first_token_ns = 1_000_000,
         .prefill_ns = 1_000_000,
         .decode_ns = 30_000_000,
-        .continuation_of = Head.of(&head, 0),
+        .continuation_of = Head.ofStub(&head, 0),
     };
-    handOver(&head);
+    handOverStub(&head);
     cont.finishHolding(&m, "stop");
     head.complete();
-    recordSlotCleanup(&m, &head);
+    recordStubCleanup(&m, &head);
     cont.complete();
-    recordSlotCleanup(&m, &cont);
+    recordStubCleanup(&m, &cont);
     try expectOutcomes(&m, 1, 0, 0, 0);
     try testing.expectEqual(@as(u64, 112), m.prompt_tokens_total.load());
     try testing.expectEqual(@as(u64, 15), m.generation_tokens_total.load());
@@ -738,13 +966,13 @@ test "outcome: a continuation that fails fails the one request its head began" {
     var m = metrics_mod.Metrics.init();
     var head = OutcomeStub{ .may_continue = true };
     head.finishHolding(&m, "stop");
-    var cont = OutcomeStub{ .request_id = 8, .continuation_of = Head.of(&head, 0) };
-    handOver(&head);
+    var cont = OutcomeStub{ .request_id = 8, .continuation_of = Head.ofStub(&head, 0) };
+    handOverStub(&head);
     cont.fail("MlxFailure");
     cont.complete();
-    recordSlotCleanup(&m, &cont);
+    recordStubCleanup(&m, &cont);
     head.complete();
-    recordSlotCleanup(&m, &head);
+    recordStubCleanup(&m, &head);
     try expectOutcomes(&m, 0, 0, 1, 0);
     var parsed: ?std.json.Parsed(std.json.Value) = null;
     defer if (parsed) |*p| p.deinit();
@@ -759,10 +987,10 @@ test "outcome: a held head its connection thread settles is counted once, and th
     s.finishHolding(&m, "stop");
     try testing.expect(s.record_held);
     try expectOutcomes(&m, 0, 0, 0, 0);
-    settleHeld(&m, &s);
-    settleHeld(&m, &s);
+    settleHeldStub(&m, &s);
+    settleHeldStub(&m, &s);
     s.complete();
-    recordSlotCleanup(&m, &s);
+    recordStubCleanup(&m, &s);
     try expectOutcomes(&m, 1, 0, 0, 0);
     try testing.expectEqual(@as(u64, 10), m.generation_tokens_total.load());
 }
@@ -772,7 +1000,7 @@ test "outcome: a held head its connection thread never settles is counted by the
     var s = OutcomeStub{ .may_continue = true };
     s.finishHolding(&m, "stop");
     s.complete();
-    recordSlotCleanup(&m, &s);
+    recordStubCleanup(&m, &s);
     try expectOutcomes(&m, 1, 0, 0, 0);
 }
 
@@ -792,7 +1020,7 @@ const LiveGauge = struct {
     m: *metrics_mod.Metrics,
     seen: u64 = 0,
 
-    fn publish(self: *LiveGauge, slots: anytype, generated_since: u64) !void {
+    fn publish(self: *LiveGauge, slots: []const *OutcomeStub, generated_since: u64) !void {
         scheduler_mod.publishLiveTokens(self.m, slots);
         try self.expect(generated_since);
     }
@@ -811,11 +1039,11 @@ test "outcome: the live gauge holds a head's tokens once whether its connection 
     try g.publish(active[0..], 40);
     head.finishHolding(&m, "stop");
     try g.publish(active[0..], 0);
-    settleHeld(&m, &head);
+    settleHeldStub(&m, &head);
     try g.expect(0);
     try g.publish(active[0..], 0);
     head.complete();
-    recordSlotCleanup(&m, &head);
+    recordStubCleanup(&m, &head);
     try g.publish(active[0..], 0);
     try testing.expectEqual(m.generation_tokens_total.load(), g.seen);
 }
@@ -827,8 +1055,8 @@ test "outcome: the live gauge counts a continued reply's head once, through the 
     var heads = [_]*OutcomeStub{&head};
     try g.publish(heads[0..], 40);
     head.finishHolding(&m, "stop");
-    var cont = OutcomeStub{ .completion_tokens = 0, .continuation_of = Head.of(&head, 0) };
-    handOver(&head);
+    var cont = OutcomeStub{ .completion_tokens = 0, .continuation_of = Head.ofStub(&head, 0) };
+    handOverStub(&head);
     var both = [_]*OutcomeStub{ &head, &cont };
     try g.publish(both[0..], 0);
     cont.completion_tokens = 25;
@@ -837,8 +1065,8 @@ test "outcome: the live gauge counts a continued reply's head once, through the 
     try g.publish(both[0..], 0);
     head.complete();
     cont.complete();
-    recordSlotCleanup(&m, &head);
-    recordSlotCleanup(&m, &cont);
+    recordStubCleanup(&m, &head);
+    recordStubCleanup(&m, &cont);
     try g.publish(both[0..], 0);
     try testing.expectEqual(m.generation_tokens_total.load(), g.seen);
 }
@@ -855,8 +1083,8 @@ test "outcome: the live gauge counts an EOS finish and an errored one once, each
     try g.publish(active[0..], 0);
     done.complete();
     broke.complete();
-    recordSlotCleanup(&m, &done);
-    recordSlotCleanup(&m, &broke);
+    recordStubCleanup(&m, &done);
+    recordStubCleanup(&m, &broke);
     try g.publish(active[0..], 0);
     try testing.expectEqual(m.generation_tokens_total.load() + m.generation_tokens_unfinished_total.load(), g.seen);
 }
@@ -866,7 +1094,7 @@ test "request log: a finished request is logged once with its split of computed 
     var s = OutcomeStub{ .cached_tokens = 30 };
     s.finish(&m, "stop");
     s.complete();
-    recordSlotCleanup(&m, &s);
+    recordStubCleanup(&m, &s);
     try expectLogged(&m, &.{.{ .request_id = 7, .outcome = "ok" }});
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
@@ -890,9 +1118,9 @@ test "spec totals: a slot that errors mid-decode keeps its rounds once, in the t
     var s = OutcomeStub{ .legacy_gen = .{ .totals = .{ .rounds = 5, .drafted = 15, .accepted = 11 } } };
     s.fail("MlxFailure");
     s.complete();
-    finishSpecAtCleanup(&s);
-    recordSlotCleanup(&m, &s);
-    finishSpecAtCleanup(&s);
+    finishSpecAtCleanupStub(&s);
+    recordStubCleanup(&m, &s);
+    finishSpecAtCleanupStub(&s);
     const after = spec_stats.process.snapshot().modes[1];
     try testing.expectEqual(before.requests + 1, after.requests);
     try testing.expectEqual(before.rounds + 5, after.rounds);
@@ -911,12 +1139,12 @@ test "spec totals: a slot that errors mid-decode keeps its rounds once, in the t
 test "spec totals: a slot finishSlot already settled, or one that did not error, is not counted again by the drain" {
     const before = spec_stats.process.snapshot().modes[1];
     var settled = OutcomeStub{ .legacy_gen = .{ .totals = .{ .rounds = 4, .drafted = 12, .accepted = 8 } } };
-    finishSpec(&settled, &settled.legacy_gen.?);
+    finishSpecView(SpecSlotView.fromStub(&settled), settled.legacy_gen.?.asView());
     settled.fail("OutOfMemory");
-    finishSpecAtCleanup(&settled);
+    finishSpecAtCleanupStub(&settled);
     var cancelled = OutcomeStub{ .legacy_gen = .{ .totals = .{ .rounds = 9, .drafted = 9, .accepted = 9 } } };
     cancelled.complete();
-    finishSpecAtCleanup(&cancelled);
+    finishSpecAtCleanupStub(&cancelled);
     const after = spec_stats.process.snapshot().modes[1];
     try testing.expectEqual(before.requests + 1, after.requests);
     try testing.expectEqual(before.rounds + 4, after.rounds);
@@ -931,10 +1159,10 @@ test "request log: a request that ends during prefill logs the tokens it forward
     var failed = OutcomeStub{ .request_id = 2, .prompt_tokens = 0, .prefill_computed = 8192 };
     failed.fail("MlxFailure");
     failed.complete();
-    recordSlotCleanup(&m, &failed);
+    recordStubCleanup(&m, &failed);
     var refused = OutcomeStub{ .request_id = 3, .prompt_tokens = 0 };
     refused.fail("PrefillDoesNotFit");
-    recordSlotCleanup(&m, &refused);
+    recordStubCleanup(&m, &refused);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try out.writer.writeAll("{");
@@ -971,18 +1199,18 @@ test "request log: a disconnect, an error and a refusal each log once under thei
     var m = metrics_mod.Metrics.init();
     var gone = OutcomeStub{ .request_id = 1 };
     gone.complete();
-    recordSlotCleanup(&m, &gone);
+    recordStubCleanup(&m, &gone);
     var failed = OutcomeStub{ .request_id = 2 };
     failed.fail("MlxFailure");
     failed.complete();
-    recordSlotCleanup(&m, &failed);
-    recordSlotCleanup(&m, &failed);
+    recordStubCleanup(&m, &failed);
+    recordStubCleanup(&m, &failed);
     var refused = OutcomeStub{ .request_id = 3 };
     refused.fail("PrefillDoesNotFit");
     refused.complete();
-    recordSlotCleanup(&m, &refused);
+    recordStubCleanup(&m, &refused);
     var latched = OutcomeStub{ .request_id = 4 };
-    recordSlotEnd(&m, &latched, finishOutcome("stop", "OutOfMemory"));
+    recordSlotEnd(&m, OutcomeView.fromStub(&latched), finishOutcome("stop", "OutOfMemory"));
     try expectLogged(&m, &.{
         .{ .request_id = 1, .outcome = "cancelled" },
         .{ .request_id = 2, .outcome = "error" },
@@ -1249,7 +1477,7 @@ test "outcome: normal finish or errored complete detaches without setting cancel
     try testing.expect(err_slot.detached.load(.acquire));
     try testing.expect(!err_slot.cancelled.load(.acquire));
     try testing.expectEqual(scheduler_mod.CancelReason.none, err_slot.cancelReason());
-    recordSlotCleanup(&m, &err_slot);
+    recordStubCleanup(&m, &err_slot);
     try expectOutcomes(&m, 1, 0, 1, 0);
 
     var stopped = OutcomeStub{};
@@ -1258,6 +1486,6 @@ test "outcome: normal finish or errored complete detaches without setting cancel
     try testing.expect(stopped.detached.load(.acquire));
     try testing.expect(stopped.cancelled.load(.acquire));
     try testing.expectEqual(scheduler_mod.CancelReason.stop_sequence, stopped.cancelReason());
-    recordSlotCleanup(&m, &stopped);
+    recordStubCleanup(&m, &stopped);
     try expectOutcomes(&m, 2, 0, 1, 0);
 }

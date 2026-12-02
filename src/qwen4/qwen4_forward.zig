@@ -75,7 +75,7 @@ const verifyQwenMoe = qwen4_moe.verifyQwenMoe;
 
 /// Plain decode rows of one forward, each byte-identical to its solo tick (`forwardQwen4DecodeRows`).
 pub fn supportsBatchedQwen4Rows(self: *const Trunk) bool {
-    return self.arch_state.qwen4.model != null and self.moe_layers != null and self.expert_stream == null and qwen4_config.supportsBatchedRows(self.config);
+    return self.arch_state.qwen4.model != null and self.moe_layers != null and self.expert_stream == null and qwen4_config.supportsBatchedRows(&self.config);
 }
 
 pub fn qwen4VerifyRowsEligible(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx) bool {
@@ -1255,7 +1255,7 @@ pub fn batchedGdnReady(self: *const Trunk, ctxs: []const *ForwardCtx) bool {
 
 pub fn supportsBatchedGdnDecode(self: *const Trunk) bool {
     // Share the architecture gate with the server's concurrency clamp.
-    if (!qwen4_config.supportsBatchedGdnDecode(self.config)) return false;
+    if (!qwen4_config.supportsBatchedGdnDecode(&self.config)) return false;
     // The loaded trunk must supply MoE layers and per-slot GDN state.
     if (self.moe_layers == null) return false;
     if (arch_state_mod.runsOwnModel(&self.arch_state)) return false;

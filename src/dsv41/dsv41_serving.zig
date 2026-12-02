@@ -826,17 +826,17 @@ pub fn dsv41BeginGroupVerify(self: *Trunk, ctx: *ForwardCtx, rows: usize) !void 
     const req = dsv41_state.requestOf(ctx) orelse return error.Dsv41NoRequest;
     const st = req.state orelse return error.Dsv41NoLiveState;
     if (st.n != ctx.cache.step) return error.Dsv41CachePositionMismatch;
-    try tp.rpc.beginGroupVerify(struct {
+    const VerifyCtx = struct {
         m: *dsv41_model.Model,
         req: *dsv41_model.Request,
         goal: usize,
-        pub fn beginLocal(c: @This(), r: usize) !void {
+        pub fn beginLocal(c: *@This(), r: usize) !void {
             try dsv41_forward.beginVerifyReq(c.m, c.req, r);
         }
-        pub fn dropLocal(c: @This()) void {
+        pub fn dropLocal(c: *@This()) void {
             dsv41_forward.dropVerifyReq(c.req);
         }
-        pub fn leadBeginGroup(c: @This(), r: usize) !void {
+        pub fn leadBeginGroup(c: *@This(), r: usize) !void {
             if (tp.isLost()) return error.TpLost;
             if (!tp.on() or !tp.isLead() or tp.leadSuppressed()) return;
             try syncReqStateIfNeeded(c.m, c.req, c.goal);
@@ -844,7 +844,9 @@ pub fn dsv41BeginGroupVerify(self: *Trunk, ctx: *ForwardCtx, rows: usize) !void 
             const rid: u64 = @intFromPtr(c.req);
             try tp.lead(.begin_group, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = @intCast(r) }, &.{});
         }
-    }{ .m = m, .req = req, .goal = st.n + rows + 64 }, rows);
+    };
+    var vctx = VerifyCtx{ .m = m, .req = req, .goal = st.n + rows + 64 };
+    try tp.rpc.beginGroupVerify(tp.rpc.GroupVerifyHooks.from(VerifyCtx, &vctx), rows);
 }
 
 /// Aborts an open group verify snapshot on `ctx`'s request, rolling back any mutations from a failed verify pass.

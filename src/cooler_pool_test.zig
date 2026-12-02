@@ -38,7 +38,8 @@ fn leasedPrefillRows(config: *const model_mod.ModelConfig, prompt: []const u32) 
     var tok = Tokenizer.initEmpty(testing.allocator);
     defer tok.deinit();
     const prefix_len = prompt.len - 1;
-    const raw = @import("arch/config.zig").snapshotBackoff(config, &tok, prompt) orelse prefill_plan.SSM_SNAPSHOT_BACKOFF;
+    const arch_config = @import("arch/config.zig");
+    const raw = arch_config.snapshotBackoff(config, arch_config.TokenLookup.from(Tokenizer, &tok), prompt) orelse prefill_plan.SSM_SNAPSHOT_BACKOFF;
     return prefix_len - prefill_plan.snapshotBackoffOf(true, prefix_len, false, raw);
 }
 

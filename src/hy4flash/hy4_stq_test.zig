@@ -1295,11 +1295,11 @@ test "hy4 stq served: the RAM-tier default holds every routed expert resident, i
     try testing.expect(r.ledger.?.resident);
     try testing.expectEqual(@as(u16, 512), r.ledger.?.slots_per_layer);
     const GiB: u64 = 1 << 30;
-    const Flat = struct {
-        pub fn needAt(_: @This(), budget: u64) ?u64 {
+    const flat = streaming_budget.NeedPlanner.fromStateless(struct {
+        fn needAt(budget: u64) ?u64 {
             return budget;
         }
-    };
+    }.needAt);
     // Each tier's working set is 75% of its RAM, less an 8 GiB margin and the 4 GiB request bill beside the budget.
     for ([_]struct { tier: streaming_budget.RamTier, ram: u64, slots: u16 }{
         .{ .tier = .gb256, .ram = 256, .slots = 512 },
@@ -1308,7 +1308,7 @@ test "hy4 stq served: the RAM-tier default holds every routed expert resident, i
         .{ .tier = .gb96, .ram = 96, .slots = 390 },
     }) |c| {
         const limits = bills_machine.BudgetLimits{ .ceiling = c.ram * GiB * 3 / 4, .ceiling_name = "the GPU working-set limit", .margin = 8 * GiB, .user_wire = 0, .user_wire_name = "", .user_wire_margin = GiB };
-        const d = streaming_budget.ramDefaultBudget(c.tier, need, 4 * GiB, limits, Flat{});
+        const d = streaming_budget.ramDefaultBudget(c.tier, need, 4 * GiB, limits, flat);
         const planned = try streaming_budget.resolveExpertCache(d.bytes, &config, split, vision, per);
         errdefer std.debug.print("{s}: budget {d} GiB, slots {d}, cache {d} B\n", .{ @tagName(c.tier), d.bytes >> 30, planned.ledger.?.slots_per_layer, planned.cache_bytes });
         try testing.expectEqual(c.slots, planned.ledger.?.slots_per_layer);

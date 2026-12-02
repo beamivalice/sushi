@@ -885,11 +885,11 @@ test "a default ssd budget's limits plan against the Ceiling's floor: the GPU fl
     const MiB: u64 = 1 << 20;
     const GiB: u64 = 1 << 30;
     const streaming_budget = @import("streaming_budget.zig");
-    const NoPreflight = struct {
-        pub fn needAt(_: @This(), _: u64) ?u64 {
+    const no_preflight = streaming_budget.NeedPlanner.fromStateless(struct {
+        fn needAt(_: u64) ?u64 {
             return null;
         }
-    };
+    }.needAt);
     const cases = [_]Machine{
         // This box: 28,000 MiB declared, default 1 GiB flag, a 3 GiB GPU floor (other apps' Metal): unplanned 3.5 GiB.
         .{ .total = 32 * GiB, .wired_mb = 28_000, .margin = GiB, .avail = 20 * GiB, .gpu_floor = 3 * GiB },
@@ -903,7 +903,7 @@ test "a default ssd budget's limits plan against the Ceiling's floor: the GPU fl
         const c = bills_machine.ceilingNow();
         const floor = c.floor().?;
         const limits = bills_machine.defaultBudgetLimits();
-        const d = streaming_budget.ramDefaultBudget(.gb96, 0, 0, limits, NoPreflight{});
+        const d = streaming_budget.ramDefaultBudget(.gb96, 0, 0, limits, no_preflight);
         const by_ceiling = limits.ceiling -| limits.margin;
         if (by_ceiling > floor or d.bytes > floor) {
             bad += 1;

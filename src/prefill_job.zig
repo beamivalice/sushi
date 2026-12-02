@@ -357,7 +357,7 @@ pub const PrefillJob = struct {
         else if (arch_request != null and want_state_cp)
             prefix_arch.requestCaptureBackoff(options.ssm_checkpoint_max, ssm_cp_offset, prompt_ids.len)
         else
-            prefill_plan.snapshotBackoffOf(want_state_cp, prefix_len, ssm_cp_offset > 0, arch_config.snapshotBackoff(&xfm.config, tok, prompt_ids) orelse prefill_plan.SSM_SNAPSHOT_BACKOFF);
+            prefill_plan.snapshotBackoffOf(want_state_cp, prefix_len, ssm_cp_offset > 0, arch_config.snapshotBackoff(&xfm.config, arch_config.TokenLookup.from(Tokenizer, tok), prompt_ids) orelse prefill_plan.SSM_SNAPSHOT_BACKOFF);
         const loop_end = prefix_len - snapshot_backoff;
         // Vision prompts chunk like text (issue #197) — the splice offset
         // below keeps the row scatter chunk-exact. Kill switch restores
