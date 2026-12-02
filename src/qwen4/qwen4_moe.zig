@@ -58,6 +58,19 @@ pub fn moeMlpWithLora(
     stream_ctx: ?MoeStreamArg,
     lora: ?*const qwen4_common.LayerLoraGpu,
 ) !mlx.mlx_array {
+    return moeMlpWithLoraMode(self, x, mw, stream_ctx, lora, false);
+}
+
+/// `moeMlpWithLora` stating whether `x` is joined decode/verify rows (`moeRowsWithLora`): a router LoRA with the
+/// shared expert's own LoRA path says nothing of the row count, so a wide prefill keeps the prefill expert kernels.
+fn moeMlpWithLoraMode(
+    self: *Trunk,
+    x: mlx.mlx_array,
+    mw: *const MoeMlpWeights,
+    stream_ctx: ?MoeStreamArg,
+    lora: ?*const qwen4_common.LayerLoraGpu,
+    verify_rows: bool,
+) !mlx.mlx_array {
     const l = lora orelse {
         return if (stream_ctx) |sc|
             self.moeMLP2WithRouter(x, x, mw, null, false, .{ .ctx = sc.ctx, .layer = sc.layer, .deferred = sc.deferred }, null)
@@ -92,9 +105,9 @@ pub fn moeMlpWithLora(
 
     const has_shared_lora = l.hasSharedMoe() and !qwen4Standin().moe_shared;
     const routed_out = if (stream_ctx) |sc|
-        try self.moeMLP2WithRouter(x, x, mw, router_override, has_shared_lora, .{ .ctx = sc.ctx, .layer = sc.layer, .deferred = sc.deferred }, null)
+        try self.moeMLP2WithRouterMode(x, x, mw, router_override, has_shared_lora, verify_rows, .{ .ctx = sc.ctx, .layer = sc.layer, .deferred = sc.deferred }, null)
     else
-        try self.moeMLP2WithRouter(x, x, mw, router_override, has_shared_lora, null, null);
+        try self.moeMLP2WithRouterMode(x, x, mw, router_override, has_shared_lora, verify_rows, null, null);
     if (!has_shared_lora) return routed_out;
     defer _ = mlx.mlx_array_free(routed_out);
 
@@ -139,7 +152,7 @@ pub fn moeRowsWithLora(
     defer _ = mlx.mlx_array_free(joined);
     try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
 
-    const joined_out = try moeMlpWithLora(self, joined, mw, null, l);
+    const joined_out = try moeMlpWithLoraMode(self, joined, mw, null, l, true);
     defer _ = mlx.mlx_array_free(joined_out);
 
     const out = try self.allocator.alloc(mlx.mlx_array, inputs.len);

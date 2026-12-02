@@ -1264,4 +1264,5 @@ fn scanAffinePrefillProfile(
     pub const finishStreamedMoe = trunk_moe.finishStreamedMoe;
     pub const moeMLP2 = trunk_moe.moeMLP2;
     pub const moeMLP2WithRouter = trunk_moe.moeMLP2WithRouter;
+    pub const moeMLP2WithRouterMode = trunk_moe.moeMLP2WithRouterMode;
 };
