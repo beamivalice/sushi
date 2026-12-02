@@ -385,6 +385,10 @@ test "cooler contract: a warmed DeepSeek load runs grouped DSpark rounds of thre
     const a = testing.allocator;
     const ids = try D.prompt(a, dir);
     defer a.free(ids);
+    const settings = @import("settings_resolve.zig");
+    const was_launch = settings.launch;
+    settings.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
+    defer settings.launch = was_launch;
     var ld: Load = undefined;
     try ld.open(D, dir, true);
     defer _ = ld.close();
@@ -441,8 +445,14 @@ test "cooler contract: a light load's leave to compile after the seal ends when 
     try testing.expectEqual(before, mlx.engine.warmSkippedLoads());
     {
         // A warmed load takes no leave.
+        const settings = @import("settings_resolve.zig");
+        const was_launch = settings.launch;
+        settings.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
+        defer settings.launch = was_launch;
         var ld: Load = undefined;
-        try ld.open(D, dir, true);
+        try ld.prepare(D, dir, true);
+        ld.config.stream_mtp_head = false;
+        try ld.loadServed(dir);
         defer _ = ld.close();
         try testing.expectEqual(before, mlx.engine.warmSkippedLoads());
     }
@@ -812,8 +822,16 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
 
     // 1. Load streamed Hy4 (1 slot/layer so every prefill chunk and every decode step streams from SSD)
     //    alongside resident Qwen4, each with its own disjoint NarrowArena and budgeted ledger.
+    //    All slots run non-speculative (`enable_mtp = false`) on <= 32-token prompts, so disable unused drafters
+    //    and pin the smallest valid chunk rung (`512`) while still running full served warms and zero-late checks.
+    const settings = @import("settings_resolve.zig");
+    const was_launch = settings.launch;
+    settings.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
+    defer settings.launch = was_launch;
+
     var hy4: Load = undefined;
     try hy4.prepare(Hy4C, hy4_dir, true);
+    hy4.config.stream_mtp_head = false;
     hy4.config.expert_cache_bytes = 200_000;
     hy4.config.expert_memory_budget_tenths = 20;
     try hy4.loadServed(hy4_dir);
@@ -821,6 +839,7 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
 
     var qwen: Load = undefined;
     try qwen.prepare(QwenC, qwen_dir, true);
+    qwen.config.overrides.mtp = false;
     qwen.config.expert_memory_budget_tenths = 20;
     qwen.config.max_concurrent = 2;
     try qwen.loadServed(qwen_dir);
@@ -1141,14 +1160,23 @@ test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait 
     defer a.free(qwen_ids);
 
     // Resident Qwen4 beside streamed DeepSeek-V4.1, each with its own NarrowArena and budgeted ledger.
+    // Both slots run non-speculative (`enable_mtp = false`) on <= 24-token prompts, so disable unused drafters
+    // and pin the smallest valid chunk rung (`512`) while still running full served warms and zero-late checks.
+    const settings = @import("settings_resolve.zig");
+    const was_launch = settings.launch;
+    settings.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
+    defer settings.launch = was_launch;
+
     var qwen: Load = undefined;
     try qwen.prepare(QwenC, qwen_dir, true);
+    qwen.config.overrides.mtp = false;
     qwen.config.expert_memory_budget_tenths = 20;
     try qwen.loadServed(qwen_dir);
     defer _ = qwen.close();
 
     var ds: Load = undefined;
     try ds.prepare(DsC, ds_dir, true);
+    ds.config.stream_mtp_head = false;
     ds.config.expert_resident = false;
     ds.config.expert_cache_bytes = 1_179_648;
     ds.config.expert_memory_budget_tenths = 20;
