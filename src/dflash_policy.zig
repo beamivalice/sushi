@@ -4,9 +4,11 @@
 //! confidence. Pure data, no MLX.
 //!
 //! The confidence calibration and the row choice follow mlx-serve's `dflash_policy.zig`
-//! (https://github.com/ddalcu/mlx-serve, MIT); the cost ladder is Qwen3.8-Flash-Next's.
+//! (https://github.com/ddalcu/mlx-serve, MIT); per-arch verify cost ladders are passed via
+//! `CostLadder` (with a neutral fallback ladder here).
 const std = @import("std");
 const round_cost = @import("round_cost.zig");
+const spec_cost_gate = @import("spec_cost_gate.zig");
 
 /// t1 plus the drafts of the widest block a drafter serves.
 pub const MAX_ROWS: u32 = 16;
@@ -15,35 +17,60 @@ pub const MAX_DRAFTS: u32 = MAX_ROWS - 1;
 /// Round cost by verify rows relative to a one-row round; index = rows, 0 unused.
 pub const Costs = [MAX_ROWS + 1]f32;
 
-/// Verify forward ms by rows (index = rows, 0 unused) on an M5 Max, Qwen3.8-Flash-Next-SushiTrellisQ-2.75, kv8:
-/// the decode meter's mean over 1K and 8K context, two boots each. Rows past 8 continue at the 2..8 slope.
-const VERIFY_MS = [_]f32{ 0, 17.22, 20.38, 22.37, 25.07, 27.46, 30.78, 34.53, 37.37 };
-/// What a round pays however many rows it verifies: the drafter, the head and selector, accept and append.
-const FIXED_MS: f32 = 4.0;
+/// Parameterized sparse-target verify-cost ladder: measured verify forward ms by row count
+/// (index = rows, 0 unused; rows past `verify_ms.len - 1` extrapolate at the `2..last` slope)
+/// plus the fixed per-round overhead (`fixed_ms`: drafter, head/selector, accept and append).
+pub const CostLadder = struct {
+    verify_ms: []const f32,
+    fixed_ms: f32,
 
-fn verifyMs(rows: usize) f32 {
-    if (rows < VERIFY_MS.len) return VERIFY_MS[rows];
-    const last = VERIFY_MS.len - 1;
-    return VERIFY_MS[last] + (VERIFY_MS[last] - VERIFY_MS[2]) / @as(f32, @floatFromInt(last - 2)) * @as(f32, @floatFromInt(rows - last));
+    /// Neutral default sparse-target ladder when an arch supplies no calibrated table:
+    /// 1-row verify = 1.0, +0.20 per extra row, fixed round overhead = 0.20.
+    pub const neutral_verify_ms = [_]f32{ 0, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.4 };
+    pub const neutral: CostLadder = .{ .verify_ms = &neutral_verify_ms, .fixed_ms = 0.2 };
+
+    pub fn verifyMs(self: CostLadder, rows: usize) f32 {
+        if (rows < self.verify_ms.len) return self.verify_ms[rows];
+        const last = self.verify_ms.len - 1;
+        return self.verify_ms[last] + (self.verify_ms[last] - self.verify_ms[2]) / @as(f32, @floatFromInt(last - 2)) * @as(f32, @floatFromInt(rows - last));
+    }
+
+    pub fn costs(self: CostLadder) Costs {
+        var out: Costs = undefined;
+        out[0] = 0;
+        const one = self.verifyMs(1) + self.fixed_ms;
+        for (1..MAX_ROWS + 1) |r| out[r] = (self.verifyMs(r) + self.fixed_ms) / one;
+        return out;
+    }
+
+    /// Accepted drafts per round at which a round of `rows` rows (fractional for a mean) costs the same
+    /// per token as a serial step (`verifyMs(1)`).
+    pub fn breakEvenDrafts(self: CostLadder, rows: f32) f32 {
+        const c = self.costs();
+        const r = std.math.clamp(rows, 1, @as(f32, MAX_ROWS));
+        const lo: usize = @intFromFloat(@floor(r));
+        const hi: usize = @min(lo + 1, MAX_ROWS);
+        const cost = c[lo] + (c[hi] - c[lo]) * (r - @as(f32, @floatFromInt(lo)));
+        return cost * (self.verifyMs(1) + self.fixed_ms) / self.verifyMs(1) - 1;
+    }
+};
+
+pub fn ladderFor(spec: CostLadder) Costs {
+    return spec.costs();
 }
 
 pub fn ladder() Costs {
-    var out: Costs = undefined;
-    out[0] = 0;
-    const one = verifyMs(1) + FIXED_MS;
-    for (1..MAX_ROWS + 1) |r| out[r] = (verifyMs(r) + FIXED_MS) / one;
-    return out;
+    return CostLadder.neutral.costs();
+}
+
+pub fn breakEvenDraftsFor(spec: CostLadder, rows: f32) f32 {
+    return spec.breakEvenDrafts(rows);
 }
 
 /// Accepted drafts per round at which a round of `rows` rows (fractional for a mean) costs the same per
-/// token as a serial step, which is one verify forward of a single row.
+/// token as a serial step, under the neutral default ladder.
 pub fn breakEvenDrafts(rows: f32) f32 {
-    const c = ladder();
-    const r = std.math.clamp(rows, 1, @as(f32, MAX_ROWS));
-    const lo: usize = @intFromFloat(@floor(r));
-    const hi: usize = @min(lo + 1, MAX_ROWS);
-    const cost = c[lo] + (c[hi] - c[lo]) * (r - @as(f32, @floatFromInt(lo)));
-    return cost * (verifyMs(1) + FIXED_MS) / verifyMs(1) - 1;
+    return CostLadder.neutral.breakEvenDrafts(rows);
 }
 
 pub const Choice = struct {
@@ -174,74 +201,85 @@ pub fn pickTreeRows(calib: *const Calibration, parents: []const i32, conf: []con
     return std.math.clamp(chooseTreeRows(calib, parents, conf, costs).rows, min, max);
 }
 
-/// Rows (t1 included) for a round whose drafts carry confidences `conf`, kept inside `min..max`.
-pub fn pickRows(calib: *const Calibration, conf: []const f32, min: u32, max: u32) u32 {
+/// Rows (t1 included) for a round whose drafts carry confidences `conf` under `costs`, kept inside `min..max`.
+pub fn pickRowsFor(calib: *const Calibration, conf: []const f32, min: u32, max: u32, costs: *const Costs) u32 {
     var p: [MAX_DRAFTS]f32 = undefined;
     const n = @min(conf.len, p.len);
     for (conf[0..n], p[0..n]) |c, *out| out.* = calib.probability(c);
+    return std.math.clamp(chooseRows(p[0..n], costs).rows, min, max);
+}
+
+/// Rows (t1 included) for a round whose drafts carry confidences `conf`, kept inside `min..max`.
+pub fn pickRows(calib: *const Calibration, conf: []const f32, min: u32, max: u32) u32 {
     const costs = ladder();
-    return std.math.clamp(chooseRows(p[0..n], &costs).rows, min, max);
+    return pickRowsFor(calib, conf, min, max, &costs);
 }
 
 const testing = std.testing;
 
-// DFlash has different economics from sequential-token drafters: one
-// assistant call proposes the whole block and the M5 NAX verify lane makes
-// wide blocks cheap. Per-draft percentage therefore penalizes block 16
-// even when it is decisively profitable. The stable cross-width signal is
-// accepted drafts per verify round. M5 sweeps put code/tool traffic at
-// 4.4-15.0 accepted/round and the regressing prose/vision class at
-// 1.0-1.5; two is the measured break-even boundary. M4 block-5 model-card
-// workloads accepting 62-86% remain above it as well.
-// Warmup 8, not 3 (2026-09-03): three rounds tripped on ONE dry opening
-// (llmprobe's 16k rung: 0/3, drafter off for the whole request at 25
-// tok/s; the same prompt restored from cache decoded at 73).
 pub const DFLASH_GATE_WARMUP: u64 = 8;
 /// A DFlash round that costs more per emitted token than this multiple of a serial step is dropped.
-pub const DFLASH_GATE_MARGIN: f32 = 0.05;
+pub const DFLASH_GATE_MARGIN: f32 = @floatCast(spec_cost_gate.DEFAULT_MARGIN);
 
 /// Accepted drafts per round at which a round of `rows` verifier rows costs one serial step per
-/// token, used while the request's context bucket holds no serial sample. The policy's own cost ladder.
+/// token under `spec`, used while the request's context bucket holds no serial sample.
+pub fn dflashBreakEvenAcceptedFor(spec: CostLadder, rows: f32) f32 {
+    return spec.breakEvenDrafts(rows);
+}
+
+/// Accepted drafts per round at which a round of `rows` verifier rows costs one serial step per
+/// token under the neutral default ladder.
 pub fn dflashBreakEvenAccepted(rows: f32) f32 {
-    return breakEvenDrafts(rows);
+    return CostLadder.neutral.breakEvenDrafts(rows);
 }
 
-/// Does the request's DFlash yield lose to serial decoding? With a measured serial price (the
-/// round-cost table's cell) the test is ms per emitted token; without one it is the ladder's
-/// break-even yield. Never decided before the warmup rounds.
+/// Does the request's DFlash yield lose to serial decoding? Delegates to `spec_cost_gate.StickyWarmupGate`:
+/// with a measured serial price the test is ms per emitted token; without one it is `spec`'s break-even yield.
+pub fn dflashGateShouldDisableFor(attempted: u64, accepted: u64, wall_ms: f64, rows: f32, serial_ms_tok: ?f32, spec: CostLadder) bool {
+    return spec_cost_gate.StickyWarmupGate.windowShouldDisable(
+        DFLASH_GATE_WARMUP,
+        spec_cost_gate.DEFAULT_MARGIN,
+        attempted,
+        accepted,
+        wall_ms,
+        serial_ms_tok,
+        spec.breakEvenDrafts(rows),
+    );
+}
+
 pub fn dflashGateShouldDisable(attempted: u64, accepted: u64, wall_ms: f64, rows: f32, serial_ms_tok: ?f32) bool {
-    if (attempted < DFLASH_GATE_WARMUP) return false;
-    if (serial_ms_tok) |serial| {
-        if (std.math.isFinite(serial) and serial > 0) {
-            const emitted: f64 = @floatFromInt(attempted + accepted);
-            return wall_ms / emitted > @as(f64, serial) * (1.0 + DFLASH_GATE_MARGIN);
-        }
-    }
-    const avg = @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(attempted));
-    return avg < dflashBreakEvenAccepted(rows);
+    return dflashGateShouldDisableFor(attempted, accepted, wall_ms, rows, serial_ms_tok, CostLadder.neutral);
 }
 
-/// The rounds the gate judges: those after the warmup. The warmup's own wall carries one-time costs (graph builds,
-/// first touches of a long context) that would decide a request the steady rounds win.
+/// The rounds the gate judges: those after the warmup. Delegates the 2-phase warmup snapshot
+/// and profitability verdict to `spec_cost_gate.StickyWarmupGate`.
 pub const DflashGateWindow = struct {
-    open: bool = false,
-    attempted: u64 = 0,
-    accepted: u64 = 0,
-    wall_ms: f64 = 0,
+    gate: spec_cost_gate.StickyWarmupGate = .{
+        .warmup_rounds = DFLASH_GATE_WARMUP,
+        .margin = spec_cost_gate.DEFAULT_MARGIN,
+    },
     /// Rounds and accepted tokens from rounds without an intervening epoch move (matching `dflash_wall_ms`).
     clean_attempted: u64 = 0,
     clean_accepted: u64 = 0,
 
     pub fn shouldDisable(self: *DflashGateWindow, attempted: u64, accepted: u64, wall_ms: f64, rows: f32, serial_ms_tok: ?f32) bool {
-        if (attempted < DFLASH_GATE_WARMUP) return false;
-        if (!self.open) {
-            self.open = true;
-            self.attempted = attempted;
-            self.accepted = accepted;
-            self.wall_ms = wall_ms;
-            return false;
-        }
-        return dflashGateShouldDisable(attempted - self.attempted, accepted - self.accepted, wall_ms - self.wall_ms, rows, serial_ms_tok);
+        return self.shouldDisableFor(attempted, accepted, wall_ms, rows, serial_ms_tok, CostLadder.neutral);
+    }
+
+    pub fn shouldDisableFor(self: *DflashGateWindow, attempted: u64, accepted: u64, wall_ms: f64, rows: f32, serial_ms_tok: ?f32, spec: CostLadder) bool {
+        return self.gate.shouldDisable(attempted, accepted, wall_ms, serial_ms_tok, spec.breakEvenDrafts(rows));
+    }
+
+    pub fn baseAttempted(self: *const DflashGateWindow) u64 {
+        return self.gate.base_attempted;
+    }
+
+    pub fn baseAccepted(self: *const DflashGateWindow) u64 {
+        return self.gate.base_accepted;
+    }
+
+    pub fn baseWallMs(self: *const DflashGateWindow) f64 {
+        return self.gate.base_wall_ms;
     }
 };
 
@@ -251,20 +289,28 @@ pub fn dflashSerialPrice(t: *const round_cost.Table, bucket: usize) ?f32 {
     return t.msPerTok(0, bucket) orelse t.serialMsPerTok(bucket);
 }
 
-test "ladder: priced from the measured forward and the fixed round cost, never cheaper for more rows" {
+test "ladder: priced from the verify ladder and fixed round cost, never cheaper for more rows" {
     const c = ladder();
     try testing.expectEqual(@as(f32, 1), c[1]);
-    try testing.expectApproxEqAbs(@as(f32, 1.15), c[2], 0.01);
-    try testing.expectApproxEqAbs(@as(f32, 1.37), c[4], 0.01);
-    try testing.expectApproxEqAbs(@as(f32, 1.95), c[8], 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 1.167), c[2], 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 1.50), c[4], 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 2.167), c[8], 0.01);
     var r: u32 = 2;
     while (r <= MAX_ROWS) : (r += 1) try testing.expect(c[r] >= c[r - 1]);
+
+    // Parameterized ladder honors caller-supplied verify_ms and fixed_ms.
+    const custom_verify = [_]f32{ 0, 10.0, 12.0, 14.0, 16.0 };
+    const custom = CostLadder{ .verify_ms = &custom_verify, .fixed_ms = 2.0 };
+    const cc = ladderFor(custom);
+    try testing.expectEqual(@as(f32, 1.0), cc[1]);
+    try testing.expectApproxEqAbs(@as(f32, 14.0 / 12.0), cc[2], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 20.0 / 12.0), cc[5], 1e-5);
 }
 
 test "breakEvenDrafts: the yield at which a round of N rows matches a serial step, rising with rows" {
-    try testing.expectApproxEqAbs(@as(f32, 0.42), breakEvenDrafts(2), 0.01);
-    try testing.expectApproxEqAbs(@as(f32, 0.69), breakEvenDrafts(4), 0.01);
-    try testing.expectApproxEqAbs(@as(f32, 1.40), breakEvenDrafts(8), 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 0.40), breakEvenDrafts(2), 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 0.80), breakEvenDrafts(4), 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 1.60), breakEvenDrafts(8), 0.01);
     try testing.expectApproxEqAbs((breakEvenDrafts(4) + breakEvenDrafts(5)) / 2, breakEvenDrafts(4.5), 1e-4);
     // Every row a round verifies must pay for itself: the bar never exceeds the drafts it carries.
     var r: u32 = 2;
@@ -278,10 +324,10 @@ test "chooseRows: sure drafts buy every row, a weak first draft buys none, a poo
     try testing.expectEqual(@as(u32, 1), chooseRows(&[_]f32{ 0.1, 0.1, 0.1 }, &costs).rows);
     // Draft 1 almost never lands, so draft 2 is reached 5% of the time: two rows.
     try testing.expectEqual(@as(u32, 2), chooseRows(&[_]f32{ 0.95, 0.05, 0.99, 0.99 }, &costs).rows);
-    // 70% a draft: the third and fourth rows still pay their fifth.
+    // 80% a draft: every row pays.
     try testing.expectEqual(@as(u32, 4), chooseRows(&[_]f32{ 0.8, 0.8, 0.8 }, &costs).rows);
-    // 40% a draft: two drafts pay, the third does not.
-    try testing.expectEqual(@as(u32, 3), chooseRows(&[_]f32{ 0.4, 0.4, 0.4 }, &costs).rows);
+    // 40% a draft: one draft pays, deeper ones do not on the neutral ladder.
+    try testing.expectEqual(@as(u32, 2), chooseRows(&[_]f32{ 0.4, 0.4, 0.4 }, &costs).rows);
     try testing.expectEqual(@as(u32, 1), chooseRows(&[_]f32{ 0.15, 0.15, 0.15 }, &costs).rows);
 }
 

@@ -150,27 +150,21 @@ pub const Range = struct {
 
 pub const Policy = struct {
     pub const short_drafts: u32 = 2;
+    pub const gate_cfg: spec_cost_gate.EpisodeConfig = .{
+        .episode_reprice = true,
+        .fast_backoff = .{},
+    };
 
     low_stages: u2 = 0,
-    gate: spec_cost_gate.Gate = .{},
+    gate: spec_cost_gate.EpisodeGate = spec_cost_gate.EpisodeGate.init(gate_cfg),
     calib: dflash_policy.Calibration = identityCalibration(),
     cost: Cost = .{},
-    /// Plain steps owed before the next draft, and the stretch the next losing stretch of drafts will owe.
-    owed: u32 = 0,
-    period: u32 = 1,
-    /// The stretch's second plain step, until its third prices the serial step.
-    first_fresh: f32 = 0,
-    /// Decayed ms a drafted round saved against the plain steps for its tokens; negative while drafts lose.
-    edge: f32 = edge_start,
     /// Online acceptance prior across grouped DSpark rounds, tracked as decayed hits/trials to avoid stopping-time bias.
     group_prior_hits: f32 = group_prior_init,
     group_prior_trials: f32 = 1.0,
     group_accept_prior: f32 = group_prior_init,
     range: Range = .{ .max_rows = default_block + 1 },
 
-    const max_period: u32 = 16;
-    const edge_start: f32 = 10;
-    const edge_keep: f32 = 0.8;
     const group_prior_init: f32 = 0.75;
     const group_prior_min: f32 = 0.05;
     const group_prior_max: f32 = 0.98;
@@ -188,12 +182,7 @@ pub const Policy = struct {
     pub fn next(self: *Policy) spec_cost_gate.Action {
         self.cost.tick();
         if (self.range.floored()) return .round;
-        const action = self.gate.next();
-        if (action == .round and self.owed > 0) {
-            self.owed -= 1;
-            return .plain;
-        }
-        return action;
+        return self.gate.next();
     }
 
     pub fn draftLimit(self: *const Policy) ?u32 {
@@ -240,13 +229,8 @@ pub const Policy = struct {
         self.low_stages = if (accepted < short_drafts) self.low_stages +| 1 else 0;
         self.calib.observeRound(p[0..n], verified - 1, accepted);
         self.cost.observeRound(verified, verify_ms, draft_ms);
-        self.gate.observeRound(draft_ms + verify_ms, 1 + accepted);
-        const saved = @as(f32, @floatFromInt(1 + accepted)) * self.cost.plain_ms - (draft_ms + verify_ms);
-        if (std.math.isFinite(saved)) self.edge = edge_keep * self.edge + (1 - edge_keep) * saved;
-        if (self.edge < 0) {
-            self.owed = self.period;
-            self.period = @min(self.period * 2, max_period);
-        } else self.period = 1;
+        const round_ms: f32 = draft_ms + verify_ms;
+        self.gate.observeRoundWithRef(round_ms, 1 + accepted, self.cost.plain_ms);
     }
 
     /// A grouped drafted round that verified `verified` rows and kept `accepted` of their drafts: calibrates the
@@ -276,19 +260,15 @@ pub const Policy = struct {
     pub fn observePlain(self: *Policy, ms: f32) void {
         self.cost.observePlain(ms);
         self.gate.observePlain(ms);
-        self.reprice(ms);
     }
 
     pub fn observePipelinedPlain(self: *Policy, ms: f32) void {
         self.cost.observePipelinedPlain(ms);
         self.gate.observePlain(ms);
-        self.reprice(ms);
     }
 
     pub fn nextIsPlainAfter(self: *const Policy, steps: u32) bool {
         if (self.range.floored()) return false;
-        if (self.owed >= steps) return true;
-        if (self.gate.mode == .plain and self.gate.plain_tokens < 3 and self.gate.plain_tokens + steps >= 3) return false;
         return self.gate.nextIsPlainAfter(steps);
     }
 
@@ -296,21 +276,8 @@ pub const Policy = struct {
         return self.nextIsPlainAfter(1);
     }
 
-    /// A trip into the retrial stretch measures the plain step afresh: the probe that priced it was taken once, early,
-    /// and goes stale within a request (the experts of a new text load, the whole forward slows). The stretch's own
-    /// second and third plain steps (the first follows a round, as in the probe) become the serial price; if the window
-    /// that tripped pays against it, the stretch ends there and a trial of rounds follows, as it does after the full one.
-    fn reprice(self: *Policy, ms: f32) void {
-        if (self.gate.mode != .plain) return;
-        switch (self.gate.plain_tokens) {
-            2 => self.first_fresh = ms,
-            3 => {
-                const fresh: f64 = (self.first_fresh + ms) / 2;
-                self.gate.serial_ms = fresh;
-                if (!spec_cost_gate.roundLoses(self.gate.ms, self.gate.tokens, fresh)) self.gate.plain_tokens = self.gate.retrial;
-            },
-            else => {},
-        }
+    pub fn resetGate(self: *Policy) void {
+        self.gate = spec_cost_gate.EpisodeGate.init(gate_cfg);
     }
 };
 
@@ -383,14 +350,14 @@ test "drafter rows: drafts that keep losing back the next ones off, doubling to 
     for (&owed_seen) |*o| {
         while (p.next() == .plain) p.observePlain(40);
         p.observeRound(&.{ -3, -3, -3, -3, -3 }, 1, 0, 6, 40);
-        o.* = p.owed;
+        o.* = p.gate.owed;
     }
     try testing.expectEqualSlices(u32, &.{ 0, 0, 1, 2, 4, 8, 16, 16, 16, 16, 16, 16 }, &owed_seen);
     var cleared = false;
     for (0..8) |_| {
         while (p.next() == .plain) p.observePlain(40);
         p.observeRound(&.{ 4, 4, 4, 4, 4 }, 6, 5, 6, 108);
-        cleared = cleared or p.period == 1;
+        cleared = cleared or p.gate.period == 1;
     }
     try testing.expect(cleared);
 }
@@ -400,7 +367,7 @@ test "drafter rows: one dismissed block among paying ones owes no plain step" {
     for (0..30) |i| {
         while (p.next() == .plain) p.observePlain(25);
         if (i % 4 == 3) p.observeRound(&.{ -3, -3, -3, -3, -3 }, 1, 0, 5.5, 25) else p.observeRound(&.{ 2, 2, 2, 2, 2 }, 4, 3, 5.5, 53.5);
-        try testing.expectEqual(@as(u32, 0), p.owed);
+        try testing.expectEqual(@as(u32, 0), p.gate.owed);
     }
 }
 
@@ -707,7 +674,7 @@ test "drafter rows: nextIsPlainAfterPlain is true only when the following tick i
     try testing.expectEqual(spec_cost_gate.Action.round, q.next());
 
     var r = Policy{};
-    r.owed = 2;
+    r.gate.owed = 2;
     try testing.expectEqual(spec_cost_gate.Action.plain, r.next());
     try testing.expect(r.nextIsPlainAfterPlain());
     r.observePlain(20);
@@ -742,7 +709,7 @@ test "drafter rows: nextIsPlainAfter(2) is false one tick before any probe, repr
     }
 
     var r = Policy{};
-    r.owed = 3;
+    r.gate.owed = 3;
     const want_owed = [_]bool{ true, false, false };
     for (want_owed) |w| {
         try testing.expectEqual(spec_cost_gate.Action.plain, r.next());

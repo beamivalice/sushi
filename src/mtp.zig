@@ -42,7 +42,7 @@ pub fn mtpCtxWithinLimit(max: u32, ctx_tokens: usize) bool {
     return ctx_tokens <= @as(usize, max);
 }
 
-/// Per-silicon adaptive depth cap for machines on the `.generic` cost
+/// Per-silicon adaptive depth cap for machines on an uncalibrated (`generic`) cost
 /// surface. The cap is a MACHINE measurement, so each row is one, never
 /// interpolated between chips; an unmeasured chip keeps the default row.
 ///   M1 Pro: 4 (2026-08-20, Qwen3.8-27B iQ-3.8bpw, forced-depth sweep:
@@ -82,17 +82,6 @@ pub fn adaptiveDepthCapForMachine(chip: []const u8, default_cap: u32) DepthCap {
         std.mem.indexOf(u8, chip, "M5 Ultra") == null) return .{ .cap = 4, .label = "m5", .measured = true };
     return .{ .cap = default_cap, .label = "default" };
 }
-
-/// Exact full-round cost surfaces known to the adaptive MTP controller.
-/// Selection is based on runtime tensor geometry, never a model/repository
-/// name. `generic` retains the conservative M1-M4 surface and auto cap.
-pub const MtpCostProfile = enum {
-    generic,
-    g17_nax_qwen4_q4_gs64,
-    g17_nax_qwen4_mixed_4_8_gs64,
-    /// MiMo's three heads over the MCG K2.5 EXL3 pack: a verify row is ~45% of a forward.
-    mimo_exl3,
-};
 
 /// One linear: quantized (w packed u32, s/b bf16) when `s.ctx != null`,
 /// otherwise a pre-transposed bf16 weight `[in, out]` for plain matmul.

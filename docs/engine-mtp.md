@@ -13,7 +13,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 
 | File | Role |
 |---|---|
-| `src/mtp.zig` | shared MTP machinery: depth bounds, cost profiles, draft rerank (the heads live in `qwen4_mtp.zig`, `mimo_mtp.zig`) |
+| `src/mtp.zig` | shared MTP machinery: depth bounds, draft rerank (the heads live in `qwen4_mtp.zig`, `mimo_mtp.zig`) |
+| `src/spec_kind.zig` | pure MLX-free Rank-0 spec types shared by host tests and runtime: `SpecParadigm`, `Kind`, `SpecDisableReason`, `SpecRoundOpts`, `ResumeOutcome`, `MtpEvCosts`, `MtpCostSurface` |
+| `src/spec_cost_gate.zig` | unified MLX-free Rank-0 speculation cost gates: `Profitability`, `EpisodeGate` (block-drafter solo + grouped), `StickyWarmupGate` (DFlash2), `BucketConfirmGate` / `PriceWindow` / `dualPriceVote` (MTP adaptive) |
 | `src/mtp_acceptance.zig` | the exact acceptance prefix on the host (`exactPrefix`, the p/q ratio) |
 | `src/mtp_group_planner.zig` / `src/mtp_group_cost.zig` | grouped verify planner |
 | `src/mtp_qmv.zig` | M=1-exact qmv rows |
@@ -24,11 +26,11 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 | `src/arch/drafter.zig` | the `Drafter` union (`MtpHeadRef`) and its history cache (`MtpCacheRef`): the head operations, answered by each arch's `<arch>_drafter.zig` |
 | `src/arch/drafter_rounds.zig` | dispatch seam binding block-drafter round hooks (`nextDrafterRound`, `drafterResumeAfterForced`, `drafterEmitPending`, `stageBlock`) by model tag |
 | `src/drafter_round.zig`, `src/drafter_rows.zig` | shared block-drafter round loop (`Rounds`: draft, verify, finish, rollback) and verify-width cost fitting (`drafter_rows`) for DSpark and DFly2 |
-| `src/dflash_round.zig`, `src/dflash_policy.zig` | generic `.dflash2` round runner (Qwen3.8 and MiMo) and sparse-target verify-width / confidence policy (`MAX_ROWS = 16`, `DflashGateWindow`, `dflashSerialPrice`) |
-| `src/qwen4/qwen4_drafter.zig` | Flash-Next drafters: in-checkpoint MTP `Head` / `Cache` and `.dflash2` support |
+| `src/dflash_round.zig`, `src/dflash_policy.zig` | generic `.dflash2` round runner (Qwen3.8 and MiMo) and arch-parameterized verify-width / confidence policy (`MAX_ROWS = 16`, `CostLadder`, `DflashGateWindow`, `dflashSerialPrice`) |
+| `src/qwen4/qwen4_drafter.zig` | Flash-Next drafters: in-checkpoint MTP `Head` / `Cache`, measured `.dflash2` `dflash_cost_ladder`, and `.dflash2` support |
 | `src/dsv41/dsv41_drafter.zig` | DeepSeek-V4.1 drafter seam wrapping DSpark rounds (`dsv41_dspark.zig`) |
 | `src/hy4flash/hy4_drafter.zig` | Hy4-Flash drafter seam wrapping DFly2 block rounds (`hy4_dfly.zig`, `Model.mark` / `rollbackTo`) |
-| `src/spec_types.zig` | what the round, the policy, the sampler and the drafters share so none imports `generate.zig` or `scheduler.zig`: `RoundOpts`, `EvSeed`, `Kind`, `MtpEvCosts`, `MtpRoundPlan`, `MtpTrace`, `MtpRegime`, `MtpPriceWindow`, `MtpAdaptive`, `MtpHistStash`, `MtpPreDraft`, `CommittedArgmax`, `verifyArgmax`, `verifyRows2d`, `isEosId`, `readEnvBool` |
+| `src/spec_types.zig` | what the round, the policy, the sampler and the drafters share so none imports `generate.zig` or `scheduler.zig`: re-exports `spec_kind.zig` (`RoundOpts`, `Kind`, `SpecDisableReason`, `MtpEvCosts`, `MtpCostSurface`, `ResumeOutcome`) and `spec_cost_gate.zig` (`MtpPriceWindow`, `MtpAdaptive`), plus `EvSeed`, `MtpRoundPlan`, `MtpTrace`, `MtpRegime`, `MtpHistStash`, `MtpPreDraft`, `CommittedArgmax`, `verifyArgmax`, `verifyRows2d`, `isEosId`, `readEnvBool` |
 | `src/mtp_policy.zig` | adaptive serial/MTP, regime, EV plan and cost table, depth caps, draft-sampling policy (`mtp_policy.*` free functions over `*Generator`) |
 | `src/mtp_round.zig` | round chain build and dispatch, batched accept graphs, serial ticks, group verify (`mtp_round.*` free functions over `*Generator`) |
 
@@ -38,9 +40,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
   `drafter` declares a `Head` (Flash-Next's in-checkpoint head, MiMo's trained heads, and the block drafters, DeepSeek's
   DSpark and Hy4-Flash's DFly2, unrelated drafters with no head to step). `Drafter.Cache` (`MtpCacheRef`) is the per-request committed history of the arches that
   declare a `Cache`. Each operation (`forward`, `appendHistory`, `canRerankDrafts`, `draftSelect`, `draftShortlist`,
-  `costProfile`, `evSeed`, `setEvSeed`, `moduleOwned`, `makeCache`, `destroyHead`) is answered by the arch's
+  `costSurface`, `dflashCostLadder`, `evSeed`, `setEvSeed`, `moduleOwned`, `makeCache`, `destroyHead`) is answered by the arch's
   `src/<arch>/<arch>_drafter.zig`, published as `drafter` in its `arch.zig`; an operation the module omits has the
-  default stated on the method (no step, no shortlist, `generic` cost profile). `arch/drafter.zig` imports no arch
+  default stated on the method (no step, no shortlist, `MtpCostSurface.generic`, `CostLadder.neutral`). `arch/drafter.zig` imports no arch
   folder. Shared code asks `kind()` (`mtp`, `dspark`, `dfly2`), `batchesHeadRows()` and the cache's `positionDrift`,
   `reseedAfterForcedCommit` and `rebuiltFromTail`, never an arch.
 - A DFlash2 round is `Generator.nextDflash`, which calls the loaded arch's `drafter.nextDflash`: GLM's native round
@@ -251,7 +253,7 @@ A verify row costs about 2.9 ms on Flash-Next STQ-2.75 at every width from 2 to 
 chain/group paths still capture per row. A 9-row verify (an 8-draft prompt lookup) is a code round's most common lookup: on a
 trellis-trunk pack it once took the prefill GEMM for every trunk projection, 57 ms against 34 at 8 rows
 ([qwen4-perf](qwen4-perf.md#verify-rows9)). The single-stream verify features (`verifyFeatureEnabled`, the fused GDN step)
-serve up to `SINGLE_VERIFY_ROWS_MAX` (9) rows. `dflash_policy.ladder()` is that table plus the 4 ms a DFlash2 round pays whatever its width.
+serve up to `SINGLE_VERIFY_ROWS_MAX` (9) rows. `dflash_policy.ladderFor(drafter.dflashCostLadder(xfm))` (backed by `qwen4_drafter.dflash_cost_ladder` on Flash-Next) is that table plus the 4 ms a DFlash2 round pays whatever its width.
 
 ## Round cost table
 
@@ -285,8 +287,8 @@ serve up to `SINGLE_VERIFY_ROWS_MAX` (9) rows. `dflash_policy.ladder()` is that 
   `=0` on BOTH arms. A round's wall is between round ENDS, so an interval the scheduler's loop ran other work in (a
   prefill chunk) is no sample: the clocks carry the loop's epoch ([server-lifecycle](server-lifecycle.md#the-loop)).
 - **The EV seed lives on `Qwen4Mtp`** (`ev_seed_accept`/`ev_seed_m_lo`), per loaded model; publish AND consume
-  decline under a pinned depth. `MtpCostProfile` comes from the runtime fingerprint
-  (`g17_nax_qwen4_q4_gs64`); unmeasured = generic/cap-6.
+  decline under a pinned depth. `spec_kind.MtpCostSurface` (`{ ev_costs, calibrated }`) comes from the arch drafter's
+  `costSurface` runtime fingerprint (e.g. `qwen4_cost_profile.qwen4G17CostSurface`); unmeasured = `MtpCostSurface.generic` / cap-6.
 - EXL3 packs take the chip's generic depth row (6 on M5 Max). A deeper round pays only on predictable text: at the
   MCG K3 round costs (31.2 / 36.0 / 42.4 ms at depth 1 / 2 / 3, ~5 ms per row after) and a ~20 ms serial token,
   depth 2 breaks even at ~0.53 per-draft acceptance, depth 3 at ~0.60, depth 4 at ~0.63; depth 4-6 wins only above

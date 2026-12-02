@@ -203,7 +203,7 @@ native tree.
   falls back to plain ticks for the rest of the request, and drops the drafter's window with it (the plain tick does no
   tap capture, window append or drafter forward). The serial price is the round-cost table's width-0 cell of the
   request's own context bucket, never a shorter bucket's (a 24k token costs 17.7 ms, a 90k one about 30); without a
-  sample the gate asks for `dflash_policy.breakEvenDrafts` at the request's MEAN verified rows, never the block's:
+  sample the gate asks for `dflash_policy.breakEvenDraftsFor(qwen4_drafter.dflash_cost_ladder, ...)` at the request's MEAN verified rows, never the block's:
   0.42 accepted drafts at 2 rows, 0.69 at 4, 1.40 at 8.
 - **Image and video requests**: served by the drafter like text. The target's verify carries the M-RoPE positions (the
   scalar `offset + delta` RoPE past the position table, as every decode and MTP verify does), so exactness never reads

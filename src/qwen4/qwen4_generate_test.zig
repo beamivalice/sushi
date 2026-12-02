@@ -103,7 +103,7 @@ test "MTP EV seed round-trips on the qwen4 head; a fresh or absent head reads nu
 }
 
 test "Qwen4 mixed MTP cost prior prices the measured width-seven fallback" {
-    const costs = mtp_policy.mtpEvCostsForProfile(.g17_nax_qwen4_mixed_4_8_gs64);
+    const costs = cost_profile.MTP_EV_G17_NAX_QWEN4_MIXED_4_8_GS64_COSTS;
     // The 8k forced-depth echo sweep measures about 5 ms per position
     // through depth 5, then an approximately 8 ms step at depth 6.
     // Width 7 is outside the single-stream verifier's optimized envelope.

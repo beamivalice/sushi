@@ -2785,7 +2785,8 @@ test "the lookup gate prices the MTP chain at the width its rounds draft, not th
     }
     _ = t.observeLookup(7, 1000, 500.0, 8.0, true);
     for (0..round_cost.MIN_SAMPLES) |_| _ = t.observeLookup(7, 1000, 71.0, 7.5, true);
-    const src = mtp_policy.MtpCostSource.init(mtp_policy.mtpEvCostsForProfile(.mimo_exl3), 1000, &t);
+    const test_costs: spec_types.MtpEvCosts = .{ .draft = 0.04, .per_pos_lo = 0.44, .per_pos_hi = 0.44, .flat_max = 3, .sync = 0.02 };
+    const src = mtp_policy.MtpCostSource.init(test_costs, 1000, &t);
     try testing.expect(src.fromTable());
     var d: [20]u32 = undefined;
     for (&d, 0..) |*x, i| x.* = @intCast(i);

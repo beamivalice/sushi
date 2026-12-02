@@ -24,7 +24,7 @@ const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const generate_mod = @import("generate.zig");
 const mtp_policy = @import("mtp_policy.zig");
-const mtp_mod = @import("mtp.zig");
+const spec_kind = @import("spec_kind.zig");
 const model_mod = @import("model.zig");
 const chat_mod = @import("chat.zig");
 const metrics_mod = @import("metrics.zig");
@@ -654,7 +654,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     weights_mod.restoreRoundCostTable(sch.allocator, sch.io, params.config, params.model_dir, xfm_ptr);
     txn.dflash_ptr = try weights_mod.loadAndBindDflash(sch.io, sch.allocator, params.config, xfm_ptr, drafter_dir, kv_quant_config, params.tok, &sch.drafter_block_size);
 
-    const mtp_cost_profile: mtp_mod.MtpCostProfile = .generic;
+    const mtp_cost_surface: spec_kind.MtpCostSurface = .generic;
     txn.aux_head = arch_load.loadHead(sch.io, sch.allocator, params.model_dir, params.config, xfm_ptr, mtp_enabled);
     arch_load.prepare(params.config, xfm_ptr);
     if (mtp_enabled) _ = try arch_state.buildDraftRerank(xfm_ptr);
@@ -693,7 +693,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     if (params.warmup_eager) {
         const verify_cap: ?u32 = if (mtp_enabled) mtp_policy.mtpWarmVerifyCap(
             params.config,
-            mtp_policy.resolveMtpDepthCapForProfile(params.mtp_depth, mtp_cost_profile),
+            mtp_policy.resolveMtpDepthCapForSurface(params.mtp_depth, mtp_cost_surface),
         ) else null;
         try warmup_mod.warmLoadWith(sch.io, sch.allocator, params.config, xfm_ptr, verify_cap, txn.aux_head, kv_quant_config, if (txn.pipelines) |*p| p else null);
     }
@@ -713,7 +713,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         .drafter_block_size = sch.drafter_block_size,
         .mtp_enabled = mtp_enabled,
         .mtp_depth = params.mtp_depth,
-        .mtp_cost_profile = mtp_cost_profile,
+        .mtp_cost_surface = mtp_cost_surface,
     });
     prefix_attach.attachPrefixCache(sch.allocator, sch.io, entry, .{
         .capacity = params.prefix_cache_capacity,

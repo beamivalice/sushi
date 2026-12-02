@@ -42,7 +42,7 @@ test "mtpEvPlanFor: MiMo's surface drafts one on prose and three on code, where 
     // Conditional per-index acceptance measured with the three heads (forced depth 3).
     const prose = [_]f32{ 0.59, 0.53, 0.42, 0, 0, 0, 0, 0 };
     const code = [_]f32{ 1.0, 0.91, 0.89, 0, 0, 0, 0, 0 };
-    const mimo = mtp_policy.mtpEvCostsForProfile(.mimo_exl3);
+    const mimo = mimo_drafter.MTP_EV_MIMO_EXL3_COSTS;
     try testing.expectEqual(@as(u32, 1), mtp_policy.mtpEvPlanFor(&prose, 3, mimo, 3).m_lo);
     try testing.expectEqual(@as(u32, 3), mtp_policy.mtpEvPlanFor(&code, 3, mimo, 3).m_lo);
     try testing.expect(mtp_policy.mtpEvPlanFor(&prose, 3, spec_types.MTP_EV_DEFAULT_COSTS, 3).m_lo > 1);
@@ -54,10 +54,10 @@ test "the MiMo EXL3 round-cost surface serves every KV width, kv6 included, and 
     const kv = trunk_mod.KVQuantConfig;
     xfm.config = .{ .expert_layout = .exl3_k4 };
     for ([_]kv{ kv.dense, kv.affine(4), kv.affine(6), kv.affine(8) }) |width| {
-        try testing.expectEqual(mtp_mod.MtpCostProfile.mimo_exl3, head.costProfile(&xfm, width));
+        try testing.expectEqual(mimo_drafter.MIMO_EXL3_SURFACE, head.costSurface(&xfm, width));
     }
     xfm.config = .{ .expert_layout = .quantized_split };
-    try testing.expectEqual(mtp_mod.MtpCostProfile.generic, head.costProfile(&xfm, kv.affine(6)));
+    try testing.expectEqual(spec_types.MtpCostSurface.generic, head.costSurface(&xfm, kv.affine(6)));
 }
 
 /// Do two caches hold the same first `rows` rows in every stored buffer of `layer`?

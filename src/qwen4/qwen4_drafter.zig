@@ -1,10 +1,12 @@
 //! Flash-Next's drafters: the in-checkpoint MTP head (`Head`, `Cache`) behind `arch/drafter.zig`.
 const qwen4_cost_profile = @import("qwen4_cost_profile.zig");
 const std = @import("std");
+const dflash_policy = @import("../dflash_policy.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const mtp_mod = @import("../mtp.zig");
+const spec_kind = @import("../spec_kind.zig");
 const spec_types = @import("../spec_types.zig");
 const Trunk = trunk_mod.Trunk;
 const KVCache = trunk_mod.KVCache;
@@ -14,6 +16,16 @@ pub const head_kind: spec_types.Kind = .mtp;
 
 /// Flash-Next verifies a DFlash2 block by rows that cost expert bytes, so the round picks its rows.
 pub const dflash_adaptive_rows = true;
+
+/// Verify forward ms by rows (index = rows, 0 unused) on an M5 Max, Qwen3.8-Flash-Next-SushiTrellisQ-2.75, kv8:
+/// the decode meter's mean over 1K and 8K context, two boots each. Rows past 8 continue at the 2..8 slope.
+pub const dflash_verify_ms = [_]f32{ 0, 17.22, 20.38, 22.37, 25.07, 27.46, 30.78, 34.53, 37.37 };
+/// What a DFlash2 round pays however many rows it verifies: the drafter, head/selector, accept and append.
+pub const dflash_fixed_ms: f32 = 4.0;
+pub const dflash_cost_ladder: dflash_policy.CostLadder = .{
+    .verify_ms = &dflash_verify_ms,
+    .fixed_ms = dflash_fixed_ms,
+};
 
 /// Chains of several requests build in one head forward.
 pub const batches_head_rows = true;
@@ -209,10 +221,8 @@ pub fn draftShortlist(t: Head, _: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.
     return qwen4_mtp.qwen4DraftShortlist(t, x, suppress_mask);
 }
 
-pub const evCosts = qwen4_cost_profile.evCosts;
-
-pub fn costProfile(t: Head, _: *const Trunk, kv: trunk_mod.KVQuantConfig) mtp_mod.MtpCostProfile {
-    return qwen4_cost_profile.qwen4G17CostProfileForKv(t, kv);
+pub fn costSurface(t: Head, _: *const Trunk, kv: trunk_mod.KVQuantConfig) spec_kind.MtpCostSurface {
+    return qwen4_cost_profile.qwen4G17CostSurfaceForKv(t, kv);
 }
 
 pub fn evSeed(t: Head) ?spec_types.EvSeed {
@@ -234,4 +244,16 @@ test "MTP head persistence kill switch: only a literal 0 turns it off" {
     try std.testing.expect(persistFromEnv(""));
     try std.testing.expect(persistFromEnv("1"));
     try std.testing.expect(!persistFromEnv("0"));
+}
+
+test "qwen4 DFlash2 cost ladder pins measured verify curve and break-even drafts" {
+    const c = dflash_cost_ladder.costs();
+    try std.testing.expectEqual(@as(f32, 1), c[1]);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.15), c[2], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.37), c[4], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.95), c[8], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.42), dflash_cost_ladder.breakEvenDrafts(2), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.69), dflash_cost_ladder.breakEvenDrafts(4), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.40), dflash_cost_ladder.breakEvenDrafts(8), 0.01);
+    try std.testing.expectEqual(@as(u32, 3), dflash_policy.chooseRows(&[_]f32{ 0.4, 0.4, 0.4 }, &c).rows);
 }

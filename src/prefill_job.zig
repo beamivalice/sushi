@@ -24,6 +24,7 @@ const prefill_plan = @import("prefill_plan.zig");
 const mtp_plan = @import("mtp_plan.zig");
 const mtp_policy = @import("mtp_policy.zig");
 const drafter = @import("arch/drafter.zig");
+const spec_kind = @import("spec_kind.zig");
 const spec_types = @import("spec_types.zig");
 const registry = @import("arch/registry.zig");
 const generate_mod = @import("generate.zig");
@@ -1064,8 +1065,8 @@ pub const PrefillJob = struct {
             if (self.native_dflash) try drafter.reserveNativeDflash(&xfm.config, ctx.*, &self.dflash_ctx.?, self.max_tokens, xfm.s);
             var native_window: ?SpecWindow = if (self.native_dflash and self.want_ssm_cp) .{ .snapshot = try self.dflash_ctx.?.cache.snapshot(), .base_pos = self.dflash_ctx.?.base_pos } else null;
             errdefer if (native_window) |*w| w.snapshot.deinit();
-            const mtp_cost_profile: mtp_mod.MtpCostProfile = if (self.mtp_active)
-                options.mtp.?.costProfile(xfm, ctx.cache.config)
+            const mtp_cost_surface: spec_kind.MtpCostSurface = if (self.mtp_active)
+                options.mtp.?.costSurface(xfm, ctx.cache.config)
             else
                 .generic;
             const dflash_bs: u32 = if (self.dflash_active)
@@ -1074,7 +1075,7 @@ pub const PrefillJob = struct {
                 options.dflash_block_size
             else
                 0;
-            const mtp_cap = mtp_policy.resolveMtpDepthCapForProfile(options.mtp_depth, mtp_cost_profile);
+            const mtp_cap = mtp_policy.resolveMtpDepthCapForSurface(options.mtp_depth, mtp_cost_surface);
             var gen = Generator{
                 .opts = self.round_opts,
                 .xfm = xfm,
@@ -1113,7 +1114,7 @@ pub const PrefillJob = struct {
                 .mtp_position_base = self.mtp_position_base,
                 .mtp_depth = mtp_cap,
                 .mtp_depth_free = if (xfm.spec.mtp_depth_free != 0) xfm.spec.mtp_depth_free else mtp_policy.mtpDepthCapFree(options.mtp_depth),
-                .mtp_ev_costs = mtp_policy.mtpEvCostsForProfile(mtp_cost_profile),
+                .mtp_ev_costs = mtp_cost_surface.ev_costs,
                 // Start at the floor (depth 1 by default) and climb with evidence:
                 // the cheap depth is the safe default (1.11x on cold/creative
                 // content), and hot workloads promote within ~8 rounds.

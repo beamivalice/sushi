@@ -1405,6 +1405,7 @@ test "dsv41 State.group_sched isolates per-model gates/cost, pins cost_policy pr
 
     // Plain batch observations advance plain_tokens by n and cleanly reprice stale serial_ms on ticks 2 and 3.
     st_resident.group_sched.gates[8] = .{
+        .cfg = .{ .episode_reprice = true },
         .mode = .plain,
         .ms = 392.0,
         .tokens = 80.0,

@@ -141,8 +141,9 @@ without it. An arch added later joins the list in the landing that adds it.
   `flushImatrix`. Each is one switch on the tag; a test fixture stores `handleOf(&trunk)`.
 - **Numbers and tables an arch owns are `Facts` or hooks.** The MTP numbers are `Facts` (`mtp_draft_temp`,
   `mtp_adaptive_min_kv`, `mtp_adaptive_calibrated`, `mtp_rollback_by_truncate`, `cost_layout`); the EV cost surface of a
-  `MtpCostProfile` is the `evCosts(profile)` of the arch's drafter module (the enum stays in `mtp.zig`, its names are profile
-  ids); a drafter folder a pack ships beside the model files is its drafter module's `shipped_subdir`
+  loaded head is `spec_kind.MtpCostSurface` (`{ ev_costs, calibrated }`), returned directly by the arch's drafter module
+  (`costSurface`, defaulting to `MtpCostSurface.generic`), and a DFlash2 arch's verify-width ladder is its drafter
+  module's `dflash_cost_ladder` (read via `Drafter.dflashCostLadder`, defaulting to `dflash_policy.CostLadder.neutral`); a drafter folder a pack ships beside the model files is its drafter module's `shipped_subdir`
   (`dflash.isShippedSubdir`); the DFlash2 row bounds, bind and ready line are its `load` hooks. How a pack keeps its
   routed experts for the streamed loader is `Facts.expert_source` (`isExpertStreamingArch` is "not `none`") and
   `streams_rate_groups`; whether a streamed pack keeps its MTP head resident is the arch's `streamed_mtp_head`

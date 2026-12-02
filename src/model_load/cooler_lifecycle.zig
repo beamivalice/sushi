@@ -11,7 +11,7 @@ const chat_mod = @import("../chat.zig");
 const vision_mod = @import("../vision.zig");
 const dflash_mod = @import("../dflash.zig");
 const generate_mod = @import("../generate.zig");
-const mtp_mod = @import("../mtp.zig");
+const spec_kind = @import("../spec_kind.zig");
 const mtp_policy = @import("../mtp_policy.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const model_registry_mod = @import("../model_registry.zig");
@@ -200,7 +200,7 @@ pub const LoadTransaction = struct {
         drafter_block_size: u32,
         mtp_enabled: bool,
         mtp_depth: u32,
-        mtp_cost_profile: mtp_mod.MtpCostProfile,
+        mtp_cost_surface: spec_kind.MtpCostSurface,
     };
 
     pub fn init(allocator: std.mem.Allocator, config: *ModelConfig, own_load: bool) LoadTransaction {
@@ -377,7 +377,7 @@ pub const LoadTransaction = struct {
         if (self.xfm_ptr) |xfm_ptr| {
             entry.handle = arch_handle.adopt(xfm_ptr);
             entry.mtp = generate_mod.MtpHeadRef.fromModel(xfm_ptr, args.mtp_enabled, self.aux_head);
-            entry.mtp_depth = mtp_policy.resolveMtpDepthCapForProfile(args.mtp_depth, args.mtp_cost_profile);
+            entry.mtp_depth = mtp_policy.resolveMtpDepthCapForSurface(args.mtp_depth, args.mtp_cost_surface);
             xfm_ptr.spec.mtp_depth_free = mtp_policy.mtpDepthCapFree(args.mtp_depth);
             if (self.aux_head) |h| if (arch_load.headDepthCap(self.config, h)) |cap| {
                 entry.mtp_depth = @min(entry.mtp_depth, cap);
@@ -782,7 +782,7 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
             .drafter_block_size = 8,
             .mtp_enabled = false,
             .mtp_depth = 0,
-            .mtp_cost_profile = .generic,
+            .mtp_cost_surface = .generic,
         });
 
         try testing.expect(txn.committed);
@@ -867,7 +867,7 @@ test "LoadTransaction ceded donor rollback, commit disarmament, and symmetric lo
             .drafter_block_size = 8,
             .mtp_enabled = false,
             .mtp_depth = 0,
-            .mtp_cost_profile = .generic,
+            .mtp_cost_surface = .generic,
         });
         txn.rollback();
         try testing.expectEqual(@as(usize, 0), trace.len);

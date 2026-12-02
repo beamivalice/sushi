@@ -297,9 +297,10 @@ pub const PendingTickObs = union(enum) {
     },
 };
 
-/// Initializes per-concurrency cost gates with `reprobe_scale = max(1, n)` so re-probe cadence scales by batch width.
-pub fn initGroupGates() [max_rows + 1]spec_cost_gate.Gate {
-    var gates: [max_rows + 1]spec_cost_gate.Gate = @splat(.{});
+/// Initializes per-concurrency cost gates with `episode_reprice = true` and `reprobe_scale = max(1, n)`
+/// so re-probe cadence scales by batch width.
+pub fn initGroupGates() [max_rows + 1]spec_cost_gate.EpisodeGate {
+    var gates: [max_rows + 1]spec_cost_gate.EpisodeGate = @splat(spec_cost_gate.EpisodeGate.init(.{ .episode_reprice = true }));
     for (&gates, 0..) |*g, n| {
         g.reprobe_scale = @max(@as(u32, 1), @as(u32, @intCast(n)));
     }
@@ -312,14 +313,12 @@ pub fn identityCalibration() dflash_policy.Calibration {
     return .{ .identity_prior = true, .seen = @splat(30) };
 }
 
-/// Per-model grouped-speculation scheduler state: per-concurrency cost gates, batch signatures, `.plain`
-/// reprice scratch, online row-cost model, confidence calibration, round-robin draft tie-breaker,
-/// first-engagement log flags, and deferred post-sample tick observation.
+/// Per-model grouped-speculation scheduler state: per-concurrency cost gates (carrying batch signature
+/// and `.plain` episode reprice state), online row-cost model, confidence calibration, round-robin draft
+/// tie-breaker, first-engagement log flags, and deferred post-sample tick observation.
 pub const GroupSchedState = struct {
     inited: bool = false,
-    gates: [max_rows + 1]spec_cost_gate.Gate = initGroupGates(),
-    gate_sig: [max_rows + 1]u64 = @splat(0),
-    first_fresh: [max_rows + 1]f64 = @splat(0),
+    gates: [max_rows + 1]spec_cost_gate.EpisodeGate = initGroupGates(),
     cost: GroupCost = .{},
     calib: dflash_policy.Calibration = identityCalibration(),
     draft_rr: usize = 0,
@@ -332,8 +331,6 @@ pub const GroupSchedState = struct {
         if (self.inited) return;
         self.inited = true;
         self.gates = initGroupGates();
-        self.gate_sig = @splat(0);
-        self.first_fresh = @splat(0);
         self.cost = GroupCost.forLoad(policy, resident);
         self.calib = identityCalibration();
         self.draft_rr = 0;
@@ -346,18 +343,7 @@ pub const GroupSchedState = struct {
     /// earlier low-acceptance batch while keeping the calibrated `serial_ms` baseline.
     pub fn resetGateOnBatchChange(self: *GroupSchedState, n: usize, sig: u64) void {
         if (n == 0 or n > max_rows) return;
-        if (sig == self.gate_sig[n]) return;
-        self.gate_sig[n] = sig;
-        if (self.gates[n].mode == .plain) {
-            self.gates[n].mode = .rounds;
-            self.gates[n].window = 0;
-            self.gates[n].ms = 0;
-            self.gates[n].tokens = 0;
-            self.gates[n].strike = false;
-            self.gates[n].trial = false;
-            self.gates[n].plain_tokens = 0;
-            self.first_fresh[n] = 0;
-        }
+        self.gates[n].resetOnBatchChange(sig);
     }
 
     /// Feeds one verified grouped tick into `cost` and `gates[n]`. Skips both when `epoch_moved`, and guards
@@ -401,30 +387,15 @@ pub const GroupSchedState = struct {
         if (!std.math.isFinite(ms) or ms <= 0) return;
         self.cost.observePlain(n, ms);
         const gate = &self.gates[n];
-        const first = &self.first_fresh[n];
         if (round_draft_ms) |draft_ms| {
-            first.* = 0;
+            gate.reprice_first = 0;
             const round_ms = draft_ms + ms;
             if (std.math.isFinite(draft_ms) and draft_ms >= 0 and std.math.isFinite(round_ms) and round_ms > 0) {
                 gate.observeRound(round_ms, @intCast(n));
             }
         } else {
-            const was_plain = gate.mode == .plain;
-            if (!was_plain) first.* = 0;
             const per_tok = ms / @as(f64, @floatFromInt(n));
             gate.observePlainBatch(per_tok, @intCast(n));
-            // Mirror `drafter_rows.Policy.reprice`: skip tick 1 (follows a round), capture ticks 2 and 3, and
-            // cleanly replace stale empty-KV `serial_ms` once per `.plain` episode instead of a slow 0.8/0.2 EMA.
-            if (was_plain and gate.mode == .plain) {
-                if (gate.plain_tokens == 2 * n) {
-                    first.* = per_tok;
-                } else if (gate.plain_tokens == 3 * n and first.* > 0) {
-                    gate.reprice((first.* + per_tok) / 2.0);
-                    first.* = 0;
-                }
-            } else {
-                first.* = 0;
-            }
         }
     }
 
@@ -689,7 +660,7 @@ test "group spec policy: initGroupGates, ensure idempotency, per-instance isolat
     gs_a.gates[8].serial_ms = 5.5;
     gs_a.gates[8].window = 3;
     gs_a.gates[8].plain_tokens = 16;
-    gs_a.first_fresh[8] = 5.2;
+    gs_a.gates[8].reprice_first = 5.2;
     gs_a.ensure(fast_test_policy, false);
     try std.testing.expectApproxEqAbs(@as(f64, 40.0), gs_a.cost.plain_ms[8], 1e-9);
     try std.testing.expectEqual(@as(usize, 5), gs_a.draft_rr);
@@ -699,17 +670,17 @@ test "group spec policy: initGroupGates, ensure idempotency, per-instance isolat
     try std.testing.expectEqual(@as(usize, 0), gs_b.draft_rr);
     try std.testing.expectEqual(@TypeOf(gs_b.gates[8].mode).rounds, gs_b.gates[8].mode);
 
-    // Batch signature change resets .plain cooldown and first_fresh while keeping calibrated serial_ms.
-    gs_a.gate_sig[8] = 0x1111;
+    // Batch signature change resets .plain cooldown and reprice_first while keeping calibrated serial_ms.
+    gs_a.gates[8].batch_sig = 0x1111;
     gs_a.resetGateOnBatchChange(8, 0x1111); // unchanged sig -> stays .plain
     try std.testing.expectEqual(@TypeOf(gs_a.gates[8].mode).plain, gs_a.gates[8].mode);
-    try std.testing.expectEqual(@as(f64, 5.2), gs_a.first_fresh[8]);
+    try std.testing.expectEqual(@as(f64, 5.2), gs_a.gates[8].reprice_first);
 
     gs_a.resetGateOnBatchChange(8, 0x2222); // new batch -> resets to .rounds, keeps serial_ms
     try std.testing.expectEqual(@TypeOf(gs_a.gates[8].mode).rounds, gs_a.gates[8].mode);
     try std.testing.expectEqual(@as(u32, 0), gs_a.gates[8].window);
     try std.testing.expectEqual(@as(u32, 0), gs_a.gates[8].plain_tokens);
-    try std.testing.expectEqual(@as(f64, 0), gs_a.first_fresh[8]);
+    try std.testing.expectEqual(@as(f64, 0), gs_a.gates[8].reprice_first);
     try std.testing.expectApproxEqAbs(@as(f64, 5.5), gs_a.gates[8].serial_ms.?, 1e-9);
 }
 
@@ -740,6 +711,7 @@ test "group spec policy: observePlain counts batch tokens and cleanly reprices s
         // ms/tok = 392/80 = 4.90, stale = 2.0, fresh = 5.30 (42.4 / 8):
         // EMA after 3 ticks would only reach 3.61 (roundLoses = true), whereas full reprice sets 5.30 and ends .plain.
         gs.gates[8] = .{
+            .cfg = .{ .episode_reprice = true },
             .mode = .plain,
             .ms = 392.0,
             .tokens = 80.0,
