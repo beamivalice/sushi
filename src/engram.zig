@@ -4,6 +4,7 @@
 //! columns. Ported from mlx-serve's `dsv41_engram.zig` (MIT).
 const std = @import("std");
 const builtin = @import("builtin");
+const log = @import("log.zig");
 const mlx = @import("mlx.zig");
 const expert_io = @import("expert_io.zig");
 const safetensors = @import("safetensors.zig");
@@ -396,10 +397,53 @@ pub const Table = struct {
 
     /// Each distinct id is read once, from the cache or the shard, and copied to every position that holds it.
     pub fn read(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Raw {
+        return self.readWithCtx(gpa, ids, .{});
+    }
+
+    const ReadCtx = struct {
+        core: ?*PoolCore = null,
+        stop: ?*const std.atomic.Value(bool) = null,
+        table_mu: ?*std.Io.Mutex = null,
+        diag: ?*InFlightDiag = null,
+        layer: usize = 0,
+    };
+
+    fn readWithCtx(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, ctx: ReadCtx) !Raw {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const Snap = struct {
+            fd: c_int,
+            rows: u64,
+            w_off: u64,
+            s_off: u64,
+            sdim: u32,
+            w_row: u32,
+            cache: ?*RowCache,
+            pool: ?*ReadPool,
+            rows_read: ?*std.atomic.Value(u64),
+            advised: ?*std.atomic.Value(u64),
+        };
+        const snap: Snap = blk: {
+            if (ctx.table_mu) |mu| mu.lockUncancelable(io);
+            defer if (ctx.table_mu) |mu| mu.unlock(io);
+            if (ctx.stop) |s| if (s.load(.acquire)) return error.EngramRead;
+            break :blk .{
+                .fd = self.fd,
+                .rows = self.rows,
+                .w_off = self.w_off,
+                .s_off = self.s_off,
+                .sdim = self.sdim,
+                .w_row = self.w_row,
+                .cache = self.cache,
+                .pool = if (ctx.core != null or ctx.table_mu != null) null else self.pool,
+                .rows_read = self.rows_read,
+                .advised = if (ctx.table_mu != null) null else self.advised,
+            };
+        };
+
         const n = ids.len;
-        const w = try gpa.alignedAlloc(u8, .@"4", n * self.w_row);
+        const w = try gpa.alignedAlloc(u8, .@"4", n * snap.w_row);
         errdefer gpa.free(w);
-        const sc = try gpa.alignedAlloc(u8, .@"4", n * self.sdim);
+        const sc = try gpa.alignedAlloc(u8, .@"4", n * snap.sdim);
         errdefer gpa.free(sc);
         var stack_first: [16 * MAX_COLS]u32 = undefined;
         const heap_first = if (n > stack_first.len) try gpa.alloc(u32, n) else null;
@@ -407,9 +451,9 @@ pub const Table = struct {
         const first = heap_first orelse stack_first[0..n];
         // Out of memory for the map reads every position, as a batch without repeats does.
         const repeats = firstOccurrences(gpa, ids, first) catch 0;
-        const cache = self.cache orelse {
+        const cache = snap.cache orelse {
             if (repeats == 0) {
-                try self.readInto(ids, null, w, sc);
+                try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.pool, snap.rows_read, snap.advised, ctx, ids, null, w, sc);
                 return .{ .w = w, .s = sc };
             }
             var stack_only: [16 * MAX_COLS]u32 = undefined;
@@ -421,15 +465,21 @@ pub const Table = struct {
                 only[k] = @intCast(i);
                 k += 1;
             };
-            try self.readInto(ids, only, w, sc);
-            self.copyRepeats(first, w, sc);
+            try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.pool, snap.rows_read, snap.advised, ctx, ids, only, w, sc);
+            copyRepeatsScalars(snap.w_row, snap.sdim, first, w, sc);
             return .{ .w = w, .s = sc };
         };
         var stack_missed: [16 * MAX_COLS]u32 = undefined;
         const heap_missed = if (n > stack_missed.len) try gpa.alloc(u32, n) else null;
         defer if (heap_missed) |h| gpa.free(h);
         const missed = heap_missed orelse stack_missed[0..n];
-        var k = cache.lookup(ids, w, sc, missed);
+        var k: usize = 0;
+        {
+            if (ctx.table_mu) |mu| mu.lockUncancelable(io);
+            defer if (ctx.table_mu) |mu| mu.unlock(io);
+            if (ctx.stop) |s| if (s.load(.acquire)) return error.EngramRead;
+            k = cache.lookup(ids, w, sc, missed);
+        }
         if (repeats > 0) {
             var kept: usize = 0;
             for (missed[0..k]) |i| if (first[i] == i) {
@@ -438,15 +488,18 @@ pub const Table = struct {
             };
             k = kept;
         }
-        try self.readInto(ids, missed[0..k], w, sc);
-        cache.insert(ids, missed[0..k], w, sc);
-        if (repeats > 0) self.copyRepeats(first, w, sc);
+        try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.pool, snap.rows_read, snap.advised, ctx, ids, missed[0..k], w, sc);
+        {
+            if (ctx.table_mu) |mu| mu.lockUncancelable(io);
+            defer if (ctx.table_mu) |mu| mu.unlock(io);
+            if (ctx.stop) |s| if (s.load(.acquire)) return error.EngramRead;
+            cache.insert(ids, missed[0..k], w, sc);
+        }
+        if (repeats > 0) copyRepeatsScalars(snap.w_row, snap.sdim, first, w, sc);
         return .{ .w = w, .s = sc };
     }
 
-    fn copyRepeats(self: *const Table, first: []const u32, w: []u8, sc: []u8) void {
-        const wl = self.w_row;
-        const sl = self.sdim;
+    fn copyRepeatsScalars(wl: u32, sl: u32, first: []const u32, w: []u8, sc: []u8) void {
         for (first, 0..) |f, i| if (f != i) {
             @memcpy(w[i * wl ..][0..wl], w[f * wl ..][0..wl]);
             @memcpy(sc[i * sl ..][0..sl], sc[f * sl ..][0..sl]);
@@ -455,9 +508,51 @@ pub const Table = struct {
 
     /// Reads `ids[i]` into row i of `w` and `sc` for every i of `only` (all of them when null).
     fn readInto(self: *const Table, ids: []const u32, only: ?[]const u32, w: []u8, sc: []u8) !void {
+        return readIntoSnap(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.pool, self.rows_read, self.advised, .{}, ids, only, w, sc);
+    }
+
+    fn readIntoSnap(
+        fd: c_int,
+        rows: u64,
+        w_off: u64,
+        s_off: u64,
+        w_row: u32,
+        sdim: u32,
+        pool: ?*ReadPool,
+        rows_read: ?*std.atomic.Value(u64),
+        advised: ?*std.atomic.Value(u64),
+        ctx: ReadCtx,
+        ids: []const u32,
+        only: ?[]const u32,
+        w: []u8,
+        sc: []u8,
+    ) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
         const n = if (only) |o| o.len else ids.len;
-        if (self.rows_read) |c| _ = c.fetchAdd(n, .monotonic);
-        var job: Job = .{ .t = self, .ids = ids, .only = only, .w = w, .s = sc };
+        {
+            if (ctx.table_mu) |mu| mu.lockUncancelable(io);
+            defer if (ctx.table_mu) |mu| mu.unlock(io);
+            if (ctx.stop) |s| if (s.load(.acquire)) return error.EngramRead;
+            if (rows_read) |c| _ = c.fetchAdd(n, .monotonic);
+        }
+        var job: Job = .{
+            .fd = fd,
+            .rows = rows,
+            .w_off = w_off,
+            .s_off = s_off,
+            .w_row = w_row,
+            .sdim = sdim,
+            .pool = pool,
+            .core = ctx.core,
+            .advised = advised,
+            .stop = ctx.stop,
+            .diag = ctx.diag,
+            .layer = ctx.layer,
+            .ids = ids,
+            .only = only,
+            .w = w,
+            .s = sc,
+        };
         if (n == 0) return;
         if (n >= WIDE_READ_ROWS and builtin.os.tag.isDarwin()) return job.readWide(n, expert_io.processDiskBytesRead);
         return job.readRange(0, n, readParts(n));
@@ -525,26 +620,80 @@ pub const Table = struct {
     /// out-of-range id is left for `read` to refuse. A batch wide enough to keep every thread busy is not advised:
     /// its preads queue deep enough, and the advise calls cost several times the CPU of the preads.
     fn advise(self: *const Table, ids: []const u32, only: ?[]const u32, first: usize, stride: usize) void {
+        adviseFields(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.advised, null, ids, only, first, stride);
+    }
+
+    fn adviseFields(
+        fd: c_int,
+        rows: u64,
+        w_off: u64,
+        s_off: u64,
+        w_row: u32,
+        sdim: u32,
+        advised: ?*std.atomic.Value(u64),
+        stop: ?*const std.atomic.Value(bool),
+        ids: []const u32,
+        only: ?[]const u32,
+        first: usize,
+        stride: usize,
+    ) void {
         if (comptime !builtin.os.tag.isDarwin()) return;
         const n = if (only) |o| o.len else ids.len;
         if (n >= ADVISE_BELOW) return;
         var j = first;
         while (j < n) : (j += stride) {
+            if (stop) |s| if (s.load(.acquire)) return;
             const r: u64 = ids[if (only) |o| o[j] else j];
-            if (r >= self.rows) continue;
-            if (self.advised) |c| _ = c.fetchAdd(if (self.sdim > 0) 2 else 1, .monotonic);
-            rdadvise(self.fd, self.w_off + r * self.w_row, self.w_row);
-            if (self.sdim > 0) rdadvise(self.fd, self.s_off + r * self.sdim, self.sdim);
+            if (r >= rows) continue;
+            if (advised) |c| _ = c.fetchAdd(if (sdim > 0) 2 else 1, .monotonic);
+            rdadvise(fd, w_off + r * w_row, w_row);
+            if (sdim > 0) {
+                if (stop) |s| if (s.load(.acquire)) return;
+                rdadvise(fd, s_off + r * sdim, sdim);
+            }
         }
     }
 
+    /// Snapshot of scalar table metadata for shard `pread`s; never dereferences `*const Table` or `*RowCache`.
     const Job = struct {
-        t: *const Table,
+        fd: c_int,
+        rows: u64,
+        w_off: u64,
+        s_off: u64,
+        w_row: u32,
+        sdim: u32,
+        pool: ?*ReadPool = null,
+        core: ?*PoolCore = null,
+        advised: ?*std.atomic.Value(u64) = null,
+        stop: ?*const std.atomic.Value(bool) = null,
+        diag: ?*InFlightDiag = null,
+        layer: usize = 0,
         ids: []const u32,
         only: ?[]const u32 = null,
         w: []u8,
         s: []u8,
         bad: std.atomic.Value(bool) = .init(false),
+
+        fn fromTable(t: *const Table, ids: []const u32, only: ?[]const u32, w: []u8, s: []u8) Job {
+            return .{
+                .fd = t.fd,
+                .rows = t.rows,
+                .w_off = t.w_off,
+                .s_off = t.s_off,
+                .w_row = t.w_row,
+                .sdim = t.sdim,
+                .pool = t.pool,
+                .advised = t.advised,
+                .ids = ids,
+                .only = only,
+                .w = w,
+                .s = s,
+            };
+        }
+
+        fn isStopped(self: *const Job) bool {
+            return if (self.stop) |s| s.load(.acquire) else false;
+        }
 
         /// Page-cached rows read fastest on a few threads (64 preads spend ~25x the CPU for the same rows); a batch that
         /// reaches the SSD needs the queue depth, so the first sign of a physical read widens the rest to `readParts`.
@@ -554,8 +703,10 @@ pub const Table = struct {
             var end: usize = 256;
             var previous = diskBytes();
             while (true) {
+                if (self.isStopped()) return error.EngramRead;
                 try self.readRange(start, end, @min(end - start, cached_readers));
                 if (end == n) return;
+                if (self.isStopped()) return error.EngramRead;
                 const current = diskBytes();
                 if (current > previous) return self.readRange(end, n, readParts(n - end));
                 previous = current;
@@ -566,43 +717,75 @@ pub const Table = struct {
 
         fn readRange(self: *Job, start: usize, end: usize, parts: usize) !void {
             if (comptime builtin.is_test) peak_readers_for_test = @max(peak_readers_for_test, parts);
+            if (self.isStopped()) return error.EngramRead;
             if (parts == 1) {
-                if (!self.run(start, 1, end)) return error.EngramRead;
+                if (!self.run(start, 1, end, 0)) return error.EngramRead;
                 return;
             }
-            if (self.t.pool) |p| {
-                if (!p.runRange(self, start, end, parts)) return error.EngramRead;
+            if (self.core) |core| {
+                if (!core.runRange(self, start, end, parts)) return error.EngramRead;
                 return;
             }
+            if (self.pool) |p| {
+                if (p.runRangeIfActive(self, start, end, parts)) |ok| {
+                    if (!ok) return error.EngramRead;
+                    return;
+                }
+            }
+            const spawn_parts = @min(parts, PAR_THREADS);
             var threads: [PAR_THREADS]?std.Thread = @splat(null);
-            for (threads[1..parts], 1..) |*t, k| t.* = std.Thread.spawn(.{}, runVoid, .{ self, start + k, parts, end }) catch null;
-            var failed = !self.run(start, parts, end);
-            for (threads[1..parts], 1..) |t, k| {
-                if (t) |th| th.join() else failed = !self.run(start + k, parts, end) or failed;
+            for (threads[1..spawn_parts], 1..) |*t, k| {
+                if (self.isStopped()) break;
+                t.* = std.Thread.spawn(.{}, runVoid, .{ self, start + k, spawn_parts, end, k }) catch null;
             }
-            if (failed or self.bad.load(.acquire)) return error.EngramRead;
+            var failed = !self.run(start, spawn_parts, end, 0);
+            for (threads[1..spawn_parts], 1..) |t, k| {
+                if (t) |th| th.join() else if (!self.isStopped()) {
+                    failed = !self.run(start + k, spawn_parts, end, k) or failed;
+                } else {
+                    failed = true;
+                }
+            }
+            if (failed or self.bad.load(.acquire) or self.isStopped()) return error.EngramRead;
         }
 
-        fn runVoid(self: *Job, first: usize, stride: usize, end: usize) void {
-            _ = self.run(first, stride, end);
+        fn runVoid(self: *Job, first: usize, stride: usize, end: usize, slot_idx: usize) void {
+            _ = self.run(first, stride, end, slot_idx);
+        }
+
+        fn preadTracked(self: *const Job, dst: []u8, off: u64, slot_idx: usize) bool {
+            if (self.diag) |d| {
+                d.begin(slot_idx, self.layer, off, dst.len);
+                defer d.end(slot_idx);
+                return preadAll(self.fd, dst, off);
+            }
+            return preadAll(self.fd, dst, off);
         }
 
         /// Every `stride`-th row from `first`, asked of the kernel first.
-        fn run(self: *Job, first: usize, stride: usize, end: usize) bool {
-            const t = self.t;
-            const wl = t.w_row;
-            const sl = t.sdim;
-            t.advise(self.ids, self.only, first, stride);
+        fn run(self: *Job, first: usize, stride: usize, end: usize, slot_idx: usize) bool {
+            if (self.isStopped()) return false;
+            const wl = self.w_row;
+            const sl = self.sdim;
+            adviseFields(self.fd, self.rows, self.w_off, self.s_off, wl, sl, self.advised, self.stop, self.ids, self.only, first, stride);
             var j = first;
             while (j < end) : (j += stride) {
+                if (self.isStopped()) return false;
                 const i = if (self.only) |o| o[j] else j;
                 const r: u64 = self.ids[i];
-                if (r >= t.rows or
-                    !preadAll(t.fd, self.w[i * wl ..][0..wl], t.w_off + r * wl) or
-                    (sl > 0 and !preadAll(t.fd, self.s[i * sl ..][0..sl], t.s_off + r * sl)))
-                {
+                if (r >= self.rows) {
                     self.bad.store(true, .release);
                     return false;
+                }
+                if (!self.preadTracked(self.w[i * wl ..][0..wl], self.w_off + r * wl, slot_idx) or self.isStopped()) {
+                    self.bad.store(true, .release);
+                    return false;
+                }
+                if (sl > 0) {
+                    if (!self.preadTracked(self.s[i * sl ..][0..sl], self.s_off + r * sl, slot_idx) or self.isStopped()) {
+                        self.bad.store(true, .release);
+                        return false;
+                    }
                 }
             }
             return true;
@@ -783,9 +966,104 @@ pub const RowCache = struct {
     }
 };
 
-/// Persistent worker pool for Engram prefetch and multi-part shard preads.
-pub const ReadPool = struct {
+/// Default slow-read diagnostic heartbeat interval in `Prefetch.take`.
+pub const default_heartbeat_ns: u64 = 5 * std.time.ns_per_s;
+/// Default bounded wait deadline in `Prefetch.take` / `Prefetch.finish` before quarantining a wedged worker.
+pub const default_timeout_ns: u64 = 30 * std.time.ns_per_s;
+
+fn awakeNowNs(io: std.Io) u64 {
+    const ns: i96 = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    return @intCast(@max(@as(i96, 0), ns));
+}
+
+fn elapsedSince(io: std.Io, start: std.Io.Timestamp) u64 {
+    const ns: i96 = start.untilNow(io, .awake).nanoseconds;
+    return @intCast(@max(@as(i96, 0), ns));
+}
+
+const DiagSnap = struct {
+    layer: u32,
+    offset: u64,
+    len: u32,
+    elapsed_ms: u64,
+    in_flight: u32,
+};
+
+/// Relaxed-atomic in-flight `pread` metadata per worker slot (cache-line isolated; zero hot-path locks,
+/// allocations, or shared atomic RMWs).
+const InFlightDiag = struct {
+    const Slot = struct {
+        active: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
+        layer: std.atomic.Value(u32) = .init(0),
+        offset: std.atomic.Value(u64) = .init(0),
+        len: std.atomic.Value(u32) = .init(0),
+        start_ns: std.atomic.Value(u64) = .init(0),
+    };
+
+    slots: [PAR_THREADS]Slot = @splat(.{}),
+
+    fn begin(self: *InFlightDiag, slot_idx: usize, layer: usize, off: u64, len: usize) void {
+        const slot = &self.slots[slot_idx % PAR_THREADS];
+        const io = std.Io.Threaded.global_single_threaded.io();
+        slot.layer.store(@intCast(layer), .monotonic);
+        slot.offset.store(off, .monotonic);
+        slot.len.store(@intCast(@min(len, std.math.maxInt(u32))), .monotonic);
+        slot.start_ns.store(awakeNowNs(io), .monotonic);
+        slot.active.store(true, .release);
+    }
+
+    fn end(self: *InFlightDiag, slot_idx: usize) void {
+        self.slots[slot_idx % PAR_THREADS].active.store(false, .release);
+    }
+
+    fn snapshot(self: *const InFlightDiag, fallback_layer: usize, wait_elapsed_ns: u64, for_timeout: bool) DiagSnap {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const now_ns = awakeNowNs(io);
+        var active_count: u32 = 0;
+        var best: ?DiagSnap = null;
+        var best_start: u64 = std.math.maxInt(u64);
+        for (&self.slots) |*slot| {
+            if (!slot.active.load(.acquire)) continue;
+            active_count += 1;
+            const s_start = slot.start_ns.load(.monotonic);
+            const s_layer = slot.layer.load(.monotonic);
+            const s_off = slot.offset.load(.monotonic);
+            const s_len = slot.len.load(.monotonic);
+            if (!slot.active.load(.acquire)) continue;
+            if (s_start < best_start) {
+                best_start = s_start;
+                const age_ns = now_ns -| s_start;
+                const report_ns = if (for_timeout) @max(age_ns, wait_elapsed_ns) else age_ns;
+                best = .{
+                    .layer = s_layer,
+                    .offset = s_off,
+                    .len = s_len,
+                    .elapsed_ms = report_ns / std.time.ns_per_ms,
+                    .in_flight = 0,
+                };
+            }
+        }
+        if (best) |*b| {
+            b.in_flight = @max(active_count, 1);
+            return b.*;
+        }
+        return .{
+            .layer = @intCast(fallback_layer),
+            .offset = 0,
+            .len = 0,
+            .elapsed_ms = wait_elapsed_ns / std.time.ns_per_ms,
+            .in_flight = active_count,
+        };
+    }
+};
+
+/// Ref-counted worker group behind `ReadPool`. Swapped out on timeout so a Darwin kernel-blocked
+/// `pread` can be quarantined without wedging callers, `Prefetch.finish`, or `ReadPool.destroy`.
+const PoolCore = struct {
     gpa: std.mem.Allocator,
+    refs: std.atomic.Value(u32),
+    quarantined: std.atomic.Value(bool) = .init(false),
+
     pf_mu: std.Io.Mutex = .init,
     pf_cv: std.Io.Condition = .init,
     pf_done_cv: std.Io.Condition = .init,
@@ -813,51 +1091,137 @@ pub const ReadPool = struct {
         active_workers: usize = 0,
     };
 
-    pub fn create(gpa: std.mem.Allocator) !*ReadPool {
-        const self = try gpa.create(ReadPool);
+    fn create(gpa: std.mem.Allocator) !*PoolCore {
+        const self = try gpa.create(PoolCore);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa };
+        // 1 ref for `ReadPool`, 1 ref for `pf_thread`.
+        self.* = .{ .gpa = gpa, .refs = .init(2) };
         self.pf_thread = try std.Thread.spawn(.{}, pfWorkerMain, .{self});
         return self;
     }
 
-    pub fn destroy(self: *ReadPool) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.pf_mu.lockUncancelable(io);
-        self.pf_stop = true;
-        self.pf_cv.broadcast(io);
-        self.pf_mu.unlock(io);
-        if (self.pf_thread) |t| t.join();
-
-        self.part_mu.lockUncancelable(io);
-        self.part_stop = true;
-        self.part_cv.broadcast(io);
-        self.part_done_cv.broadcast(io);
-        self.part_mu.unlock(io);
-        for (self.workers[0..self.n_workers]) |w| if (w) |t| t.join();
-        self.gpa.destroy(self);
+    fn retain(self: *PoolCore) void {
+        const prev = self.refs.fetchAdd(1, .monotonic);
+        std.debug.assert(prev > 0);
     }
 
-    fn submitPrefetch(self: *ReadPool, pf: *Prefetch) void {
+    fn release(self: *PoolCore) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            const gpa = self.gpa;
+            const was_quarantined = self.quarantined.load(.acquire);
+            gpa.destroy(self);
+            if (comptime builtin.is_test) if (test_hooks.on_core_destroyed) |cb| cb(was_quarantined);
+        }
+    }
+
+    /// Caller holds `self.pf_mu`. Marks every queued (not-yet-started) prefetch ended and detaches the list.
+    fn drainQueueLocked(self: *PoolCore) ?*Prefetch {
+        const head = self.pf_head;
+        self.pf_head = null;
+        self.pf_tail = null;
+        var cur = head;
+        while (cur) |node| : (cur = node.next) node.markEnded();
+        return head;
+    }
+
+    fn releaseDrained(head: ?*Prefetch) void {
+        var cur = head;
+        while (cur) |node| {
+            const next = node.next;
+            node.next = null;
+            node.release();
+            cur = next;
+        }
+    }
+
+    fn shutdownAndJoin(self: *PoolCore) void {
         const io = std.Io.Threaded.global_single_threaded.io();
-        pf.pool = self;
-        pf.next = null;
+        var drained: ?*Prefetch = null;
+        const pf_t: ?std.Thread = blk: {
+            self.pf_mu.lockUncancelable(io);
+            defer self.pf_mu.unlock(io);
+            self.pf_stop = true;
+            drained = self.drainQueueLocked();
+            const t = self.pf_thread;
+            self.pf_thread = null;
+            self.pf_cv.broadcast(io);
+            self.pf_done_cv.broadcast(io);
+            break :blk t;
+        };
+        releaseDrained(drained);
+        if (pf_t) |t| t.join();
+
+        var to_join: [PAR_THREADS - 1]?std.Thread = @splat(null);
+        const n: usize = blk: {
+            self.part_mu.lockUncancelable(io);
+            defer self.part_mu.unlock(io);
+            self.part_stop = true;
+            to_join = self.workers;
+            self.workers = @splat(null);
+            self.part_cv.broadcast(io);
+            self.part_done_cv.broadcast(io);
+            break :blk self.n_workers;
+        };
+        for (to_join[0..n]) |w| if (w) |t| t.join();
+        self.release();
+    }
+
+    fn detachAndShutdown(self: *PoolCore) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.quarantined.store(true, .release);
+        var drained: ?*Prefetch = null;
+        const pf_t: ?std.Thread = blk: {
+            self.pf_mu.lockUncancelable(io);
+            defer self.pf_mu.unlock(io);
+            self.pf_stop = true;
+            drained = self.drainQueueLocked();
+            const t = self.pf_thread;
+            self.pf_thread = null;
+            self.pf_cv.broadcast(io);
+            self.pf_done_cv.broadcast(io);
+            break :blk t;
+        };
+        releaseDrained(drained);
+        if (pf_t) |t| t.detach();
+
+        var to_detach: [PAR_THREADS - 1]?std.Thread = @splat(null);
+        const n: usize = blk: {
+            self.part_mu.lockUncancelable(io);
+            defer self.part_mu.unlock(io);
+            self.part_stop = true;
+            to_detach = self.workers;
+            self.workers = @splat(null);
+            self.part_cv.broadcast(io);
+            self.part_done_cv.broadcast(io);
+            break :blk self.n_workers;
+        };
+        for (to_detach[0..n]) |w| if (w) |t| t.detach();
+        self.release();
+    }
+
+    fn submitPrefetch(self: *PoolCore, pf: *Prefetch) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
         self.pf_mu.lockUncancelable(io);
-        defer self.pf_mu.unlock(io);
         if (self.pf_stop) {
+            self.pf_mu.unlock(io);
             pf.markEnded();
             return;
         }
+        pf.retain();
+        self.retain();
+        pf.core = self;
+        pf.next = null;
         if (self.pf_tail) |t| t.next = pf else self.pf_head = pf;
         self.pf_tail = pf;
         self.pf_cv.signal(io);
+        self.pf_mu.unlock(io);
     }
 
-    fn cancelOrWaitPrefetch(self: *ReadPool, pf: *Prefetch) void {
+    /// Cancels `pf` if still queued or waits up to `timeout_ns` for it to end. Returns `false` on timeout.
+    fn cancelOrWaitPrefetch(self: *PoolCore, pf: *Prefetch, timeout_ns: u64) bool {
         const io = std.Io.Threaded.global_single_threaded.io();
-        pf.stop.store(true, .release);
+        pf.requestStop();
         self.pf_mu.lockUncancelable(io);
-        defer self.pf_mu.unlock(io);
         var prev: ?*Prefetch = null;
         var cur = self.pf_head;
         while (cur) |node| : ({
@@ -869,19 +1233,39 @@ pub const ReadPool = struct {
                 if (self.pf_tail == node) self.pf_tail = prev;
                 node.next = null;
                 pf.markEnded();
-                return;
+                self.pf_mu.unlock(io);
+                pf.release();
+                return true;
             }
         }
-        while (!pf.ended.load(.acquire)) self.pf_done_cv.wait(io, &self.pf_mu) catch {};
+        const start = std.Io.Timestamp.now(io, .awake);
+        while (!pf.ended.load(.acquire)) {
+            const elapsed_ns = elapsedSince(io, start);
+            if (elapsed_ns >= timeout_ns) {
+                self.pf_mu.unlock(io);
+                return false;
+            }
+            const left = timeout_ns - elapsed_ns;
+            self.pf_done_cv.waitTimeout(io, &self.pf_mu, .{ .duration = .{
+                .raw = .fromNanoseconds(@intCast(left)),
+                .clock = .awake,
+            } }) catch {};
+        }
+        self.pf_mu.unlock(io);
+        return true;
     }
 
-    fn pfWorkerMain(self: *ReadPool) void {
+    fn pfWorkerMain(self: *PoolCore) void {
+        defer self.release();
         const io = std.Io.Threaded.global_single_threaded.io();
         while (true) {
             self.pf_mu.lockUncancelable(io);
             while (self.pf_head == null and !self.pf_stop) self.pf_cv.wait(io, &self.pf_mu) catch {};
-            if (self.pf_stop and self.pf_head == null) {
+            if (self.pf_stop) {
+                const drained = self.drainQueueLocked();
+                self.pf_done_cv.broadcast(io);
                 self.pf_mu.unlock(io);
+                releaseDrained(drained);
                 return;
             }
             const pf = self.pf_head.?;
@@ -890,30 +1274,41 @@ pub const ReadPool = struct {
             pf.next = null;
             self.pf_mu.unlock(io);
 
-            pf.runBody();
+            pf.runBody(self);
 
             self.pf_mu.lockUncancelable(io);
             pf.markEnded();
             self.pf_done_cv.broadcast(io);
             self.pf_mu.unlock(io);
+
+            pf.release();
         }
     }
 
-    fn runRange(self: *ReadPool, job: *Table.Job, start: usize, end: usize, parts: usize) bool {
+    fn runRange(self: *PoolCore, job: *Table.Job, start: usize, end: usize, parts: usize) bool {
         if (parts == 0) return true;
+        if (job.isStopped()) return false;
         const io = std.Io.Threaded.global_single_threaded.io();
         var batch: PartBatch = .{ .job = job, .start = start, .end = end, .parts = parts };
         var fallback_inline = false;
         {
             self.part_mu.lockUncancelable(io);
             defer self.part_mu.unlock(io);
-            while (self.part_busy and !self.part_stop) self.part_done_cv.wait(io, &self.part_mu) catch {};
+            while (self.part_busy and !self.part_stop and !job.isStopped()) {
+                self.part_done_cv.wait(io, &self.part_mu) catch {};
+            }
+            if (job.isStopped()) return false;
             if (self.part_stop) {
                 fallback_inline = true;
             } else {
                 const want_workers = @min(parts - 1, self.workers.len);
                 while (self.n_workers < want_workers) : (self.n_workers += 1) {
-                    self.workers[self.n_workers] = std.Thread.spawn(.{}, partWorkerMain, .{self}) catch break;
+                    const slot_idx = self.n_workers + 1;
+                    self.retain();
+                    self.workers[self.n_workers] = std.Thread.spawn(.{}, partWorkerMain, .{ self, slot_idx }) catch {
+                        self.release();
+                        break;
+                    };
                 }
                 self.batch = &batch;
                 self.batch_seq +%= 1;
@@ -923,14 +1318,17 @@ pub const ReadPool = struct {
         }
         if (fallback_inline) {
             var ok = true;
-            for (0..parts) |k| ok = job.run(start + k, parts, end) and ok;
-            return ok and !job.bad.load(.acquire);
+            for (0..parts) |k| {
+                if (job.isStopped()) return false;
+                ok = job.run(start + k, parts, end, 0) and ok;
+            }
+            return ok and !job.bad.load(.acquire) and !job.isStopped();
         }
-        var failed = !job.run(start, parts, end);
-        while (true) {
+        var failed = !job.run(start, parts, end, 0);
+        while (!job.isStopped()) {
             const k = batch.next_part.fetchAdd(1, .monotonic);
             if (k >= parts) break;
-            if (!job.run(start + k, parts, end)) failed = true;
+            if (!job.run(start + k, parts, end, 0)) failed = true;
         }
         self.part_mu.lockUncancelable(io);
         if (self.batch == &batch) self.batch = null;
@@ -938,10 +1336,11 @@ pub const ReadPool = struct {
         self.part_busy = false;
         self.part_done_cv.broadcast(io);
         self.part_mu.unlock(io);
-        return !failed and !job.bad.load(.acquire);
+        return !failed and !job.bad.load(.acquire) and !job.isStopped();
     }
 
-    fn partWorkerMain(self: *ReadPool) void {
+    fn partWorkerMain(self: *PoolCore, slot_idx: usize) void {
+        defer self.release();
         const io = std.Io.Threaded.global_single_threaded.io();
         var seen_seq: u64 = 0;
         while (true) {
@@ -958,10 +1357,10 @@ pub const ReadPool = struct {
             b.active_workers += 1;
             self.part_mu.unlock(io);
 
-            while (true) {
+            while (!b.job.isStopped()) {
                 const k = b.next_part.fetchAdd(1, .monotonic);
                 if (k >= b.parts) break;
-                _ = b.job.run(b.start + k, b.parts, b.end);
+                _ = b.job.run(b.start + k, b.parts, b.end, slot_idx);
             }
 
             self.part_mu.lockUncancelable(io);
@@ -969,6 +1368,100 @@ pub const ReadPool = struct {
             if (b.active_workers == 0) self.part_done_cv.broadcast(io);
             self.part_mu.unlock(io);
         }
+    }
+};
+
+/// Persistent worker pool handle for Engram prefetch and multi-part shard preads.
+/// Holds a swappable ref-counted `PoolCore` so callers keep a stable `*ReadPool` even across quarantine.
+pub const ReadPool = struct {
+    gpa: std.mem.Allocator,
+    core_mu: std.Io.Mutex = .init,
+    core: ?*PoolCore = null,
+    destroyed: bool = false,
+    heartbeat_ns: u64 = default_heartbeat_ns,
+    timeout_ns: u64 = default_timeout_ns,
+
+    pub fn create(gpa: std.mem.Allocator) !*ReadPool {
+        const self = try gpa.create(ReadPool);
+        errdefer gpa.destroy(self);
+        const core = try PoolCore.create(gpa);
+        self.* = .{ .gpa = gpa, .core = core };
+        return self;
+    }
+
+    pub fn destroy(self: *ReadPool) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const cur: ?*PoolCore = blk: {
+            self.core_mu.lockUncancelable(io);
+            defer self.core_mu.unlock(io);
+            self.destroyed = true;
+            const c = self.core;
+            self.core = null;
+            break :blk c;
+        };
+        if (cur) |c| c.shutdownAndJoin();
+        self.gpa.destroy(self);
+    }
+
+    /// Quarantines `expected` if it is still the active core, swapping in a fresh core (or `null` on spawn error).
+    fn quarantine(self: *ReadPool, expected: *PoolCore) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var to_detach: ?*PoolCore = null;
+        {
+            self.core_mu.lockUncancelable(io);
+            defer self.core_mu.unlock(io);
+            if (!self.destroyed and self.core == expected) {
+                to_detach = expected;
+                self.core = PoolCore.create(self.gpa) catch null;
+            }
+        }
+        if (to_detach) |old| {
+            if (comptime builtin.is_test) if (test_hooks.on_quarantine) |cb| cb();
+            old.detachAndShutdown();
+        }
+    }
+
+    /// Submits `pf` to the active core; returns `false` if no core could be spawned (caller falls back to standalone).
+    fn submitPrefetch(self: *ReadPool, pf: *Prefetch) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const core: *PoolCore = blk: {
+            self.core_mu.lockUncancelable(io);
+            defer self.core_mu.unlock(io);
+            if (self.destroyed) {
+                pf.markEnded();
+                return true;
+            }
+            if (self.core == null) self.core = PoolCore.create(self.gpa) catch null;
+            const c = self.core orelse return false;
+            c.retain();
+            break :blk c;
+        };
+        defer core.release();
+        pf.pool = self;
+        core.submitPrefetch(pf);
+        return true;
+    }
+
+    fn runRangeIfActive(self: *ReadPool, job: *Table.Job, start: usize, end: usize, parts: usize) ?bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const core: *PoolCore = blk: {
+            self.core_mu.lockUncancelable(io);
+            defer self.core_mu.unlock(io);
+            if (self.destroyed) return null;
+            const c = self.core orelse return null;
+            c.retain();
+            break :blk c;
+        };
+        defer core.release();
+        return core.runRange(job, start, end, parts);
+    }
+
+    fn runRange(self: *ReadPool, job: *Table.Job, start: usize, end: usize, parts: usize) bool {
+        if (parts == 0) return true;
+        if (self.runRangeIfActive(job, start, end, parts)) |ok| return ok;
+        var ok = true;
+        for (0..parts) |k| ok = job.run(start + k, parts, end, 0) and ok;
+        return ok and !job.bad.load(.acquire);
     }
 };
 
@@ -981,14 +1474,25 @@ pub const Prefetch = struct {
     grids: []Grid,
     span: usize,
     nc: usize,
+    /// Reference count: 1 for caller (`finish`), +1 for worker while scheduled/running.
+    refs: std.atomic.Value(u32) = .init(1),
     stop: std.atomic.Value(bool) = .init(false),
     /// Set once the thread has read every grid (or was stopped).
     ended: std.atomic.Value(bool) = .init(false),
+    /// Set once `take` or `finish` timed out and quarantined/detached the worker.
+    abandoned: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     pool: ?*ReadPool = null,
+    core: ?*PoolCore = null,
     next: ?*Prefetch = null,
     item_mu: std.Io.Mutex = .init,
     item_cv: std.Io.Condition = .init,
+    /// Serializes non-blocking `Table`/`RowCache` dereferences against `requestStop` so a timed-out worker
+    /// never touches caller-owned tables or row caches after `take`/`finish` returns.
+    table_mu: std.Io.Mutex = .init,
+    diag: InFlightDiag = .{},
+    heartbeat_ns: u64 = default_heartbeat_ns,
+    timeout_ns: u64 = default_timeout_ns,
 
     /// Tests: total `Prefetch.startWithPool` jobs started in this process.
     pub var starts_for_test: std.atomic.Value(u64) = .init(0);
@@ -1046,20 +1550,59 @@ pub const Prefetch = struct {
             g.* = .{ .at = sp.at, .len = sp.len, .ids = ids, .items = items };
             made += 1;
         }
-        self.* = .{ .gpa = gpa, .tables = own_tables, .grids = grids, .span = span, .nc = nc };
+        self.* = .{
+            .gpa = gpa,
+            .tables = own_tables,
+            .grids = grids,
+            .span = span,
+            .nc = nc,
+            .refs = .init(1),
+            .heartbeat_ns = if (pool) |p| p.heartbeat_ns else default_heartbeat_ns,
+            .timeout_ns = if (pool) |p| p.timeout_ns else default_timeout_ns,
+        };
         if (comptime builtin.is_test) _ = starts_for_test.fetchAdd(1, .monotonic);
         if (pool) |p| {
-            p.submitPrefetch(self);
-        } else {
-            self.thread = try std.Thread.spawn(.{}, run, .{self});
+            if (p.submitPrefetch(self)) return self;
         }
+        self.retain();
+        self.thread = std.Thread.spawn(.{}, run, .{self}) catch |err| {
+            _ = self.refs.fetchSub(1, .monotonic);
+            return err;
+        };
         return self;
+    }
+
+    fn retain(self: *Prefetch) void {
+        const prev = self.refs.fetchAdd(1, .monotonic);
+        std.debug.assert(prev > 0);
+    }
+
+    fn release(self: *Prefetch) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) self.destroy();
+    }
+
+    fn destroy(self: *Prefetch) void {
+        const gpa = self.gpa;
+        const core = self.core;
+        for (self.grids) |g| freeGrid(gpa, g);
+        gpa.free(self.grids);
+        gpa.free(self.tables);
+        gpa.destroy(self);
+        if (comptime builtin.is_test) if (test_hooks.on_prefetch_destroyed) |cb| cb();
+        if (core) |c| c.release();
     }
 
     fn freeGrid(gpa: std.mem.Allocator, g: Grid) void {
         for (g.items) |*item| if (item.raw) |r| r.deinit(gpa);
         gpa.free(g.items);
         gpa.free(g.ids);
+    }
+
+    fn requestStop(self: *Prefetch) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.table_mu.lockUncancelable(io);
+        self.stop.store(true, .release);
+        self.table_mu.unlock(io);
     }
 
     fn markEnded(self: *Prefetch) void {
@@ -1071,19 +1614,25 @@ pub const Prefetch = struct {
     }
 
     fn run(self: *Prefetch) void {
+        defer self.release();
         defer self.markEnded();
-        self.runBody();
+        self.runBody(null);
     }
 
-    fn runBody(self: *Prefetch) void {
+    fn runBody(self: *Prefetch, core: ?*PoolCore) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         for (self.grids) |*g| {
             const n_spans = g.items.len / self.tables.len;
             for (self.tables, 0..) |table, layer| for (0..n_spans) |k| {
                 if (self.stop.load(.acquire)) return;
                 const item = &g.items[layer * n_spans + k];
-                const raw = self.readSpan(g, table, layer, k) catch null;
+                const raw = self.readSpan(core, g, table, layer, k) catch null;
                 self.item_mu.lockUncancelable(io);
+                if (self.stop.load(.acquire)) {
+                    self.item_mu.unlock(io);
+                    if (raw) |r| r.deinit(self.gpa);
+                    return;
+                }
                 item.raw = raw;
                 item.state.store(if (raw != null) done else failed, .release);
                 self.item_cv.broadcast(io);
@@ -1092,13 +1641,19 @@ pub const Prefetch = struct {
         }
     }
 
-    fn readSpan(self: *Prefetch, g: *const Grid, table: *const Table, layer: usize, k: usize) !Table.Raw {
+    fn readSpan(self: *Prefetch, core: ?*PoolCore, g: *const Grid, table: *const Table, layer: usize, k: usize) !Table.Raw {
         const lo = k * self.span;
         const hi = @min(g.len, lo + self.span);
         const mine = try self.gpa.alloc(u32, (hi - lo) * self.nc);
         defer self.gpa.free(mine);
         for (lo..hi) |t| @memcpy(mine[(t - lo) * self.nc ..][0..self.nc], g.ids[(t * self.tables.len + layer) * self.nc ..][0..self.nc]);
-        return table.read(self.gpa, mine);
+        return table.readWithCtx(self.gpa, mine, .{
+            .core = core,
+            .stop = &self.stop,
+            .table_mu = &self.table_mu,
+            .diag = &self.diag,
+            .layer = layer,
+        });
     }
 
     /// Does a grid start at `at` and cover `len` tokens?
@@ -1119,20 +1674,116 @@ pub const Prefetch = struct {
         return self.ended.load(.acquire);
     }
 
+    fn emitSlowReadWarning(snap: DiagSnap) void {
+        if (comptime builtin.is_test) if (test_hooks.on_slow_read) |cb| cb(snap);
+        log.warn("[engram] slow read: layer={d} offset={d} len={d} elapsed_ms={d} in_flight={d}\n", .{
+            snap.layer, snap.offset, snap.len, snap.elapsed_ms, snap.in_flight,
+        });
+    }
+
+    fn abandon(self: *Prefetch, snap: DiagSnap, from_finish: bool) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        if (self.abandoned.swap(true, .acq_rel)) return;
+        self.requestStop();
+
+        const detached_thread: ?std.Thread = blk: {
+            self.item_mu.lockUncancelable(io);
+            defer self.item_mu.unlock(io);
+            const th = self.thread;
+            self.thread = null;
+            self.item_cv.broadcast(io);
+            break :blk th;
+        };
+
+        const pool = self.pool;
+        self.pool = null;
+        const core = self.core;
+
+        if (comptime builtin.is_test) if (test_hooks.on_timeout) |cb| cb(snap);
+        if (pool != null and core != null) {
+            if (from_finish) {
+                log.warn("[engram] prefetch finish timed out after {d} ms (layer={d}, offset={d}, len={d}) — quarantining prefetch pool\n", .{
+                    snap.elapsed_ms, snap.layer, snap.offset, snap.len,
+                });
+            } else {
+                log.warn("[engram] read timed out after {d} ms (layer={d}, offset={d}, len={d}) — quarantining prefetch pool\n", .{
+                    snap.elapsed_ms, snap.layer, snap.offset, snap.len,
+                });
+            }
+            pool.?.quarantine(core.?);
+        } else {
+            if (from_finish) {
+                log.warn("[engram] prefetch finish timed out after {d} ms (layer={d}, offset={d}, len={d}) — detaching prefetch thread\n", .{
+                    snap.elapsed_ms, snap.layer, snap.offset, snap.len,
+                });
+            } else {
+                log.warn("[engram] read timed out after {d} ms (layer={d}, offset={d}, len={d}) — detaching prefetch thread\n", .{
+                    snap.elapsed_ms, snap.layer, snap.offset, snap.len,
+                });
+            }
+            if (detached_thread) |th| th.detach();
+        }
+    }
+
     /// The rows of `layer`'s span `k` of the grid at `at`, once read (the caller frees them).
+    /// Waits in diagnostic heartbeat slices up to `timeout_ns`; on deadline expiry quarantines/detaches
+    /// the wedged worker and returns `error.EngramReadTimeout`.
     pub fn take(self: *Prefetch, at: usize, layer: usize, k: usize) !Table.Raw {
+        if (self.abandoned.load(.acquire)) return error.EngramReadTimeout;
         for (self.grids) |*g| if (g.at == at) {
             const n_spans = g.items.len / self.tables.len;
             if (layer >= self.tables.len or k >= n_spans) return error.EngramRead;
             const item = &g.items[layer * n_spans + k];
+            if (item.state.load(.acquire) == done) {
+                const raw = item.raw orelse return error.EngramRead;
+                item.raw = null;
+                return raw;
+            }
             if (item.state.load(.acquire) == pending and !self.ended.load(.acquire)) {
                 const io = std.Io.Threaded.global_single_threaded.io();
+                const wait_start = std.Io.Timestamp.now(io, .awake);
+                const timeout_ns = self.timeout_ns;
+                const hb_ns = if (self.heartbeat_ns == 0) timeout_ns else @min(self.heartbeat_ns, timeout_ns);
+                var next_hb_ns: u64 = hb_ns;
+
                 self.item_mu.lockUncancelable(io);
-                while (item.state.load(.acquire) == pending and !self.ended.load(.acquire)) {
-                    self.item_cv.wait(io, &self.item_mu) catch {};
+                while (item.state.load(.acquire) == pending and !self.ended.load(.acquire) and !self.abandoned.load(.acquire)) {
+                    const elapsed_ns = elapsedSince(io, wait_start);
+                    if (elapsed_ns >= timeout_ns) {
+                        const snap = self.diag.snapshot(layer, elapsed_ns, true);
+                        self.item_mu.unlock(io);
+                        self.abandon(snap, false);
+                        return error.EngramReadTimeout;
+                    }
+                    if (hb_ns > 0 and hb_ns < timeout_ns and elapsed_ns >= next_hb_ns) {
+                        const snap = self.diag.snapshot(layer, elapsed_ns, false);
+                        next_hb_ns = (elapsed_ns / hb_ns + 1) * hb_ns;
+                        self.item_mu.unlock(io);
+                        emitSlowReadWarning(snap);
+                        self.item_mu.lockUncancelable(io);
+                        continue;
+                    }
+                    const target_ns = if (hb_ns > 0 and hb_ns < timeout_ns) @min(timeout_ns, next_hb_ns) else timeout_ns;
+                    const slice_ns = target_ns -| elapsed_ns;
+                    if (slice_ns == 0) continue;
+                    self.item_cv.waitTimeout(io, &self.item_mu, .{ .duration = .{
+                        .raw = .fromNanoseconds(@intCast(slice_ns)),
+                        .clock = .awake,
+                    } }) catch {};
                 }
+                const was_abandoned = self.abandoned.load(.acquire);
+                const st = item.state.load(.acquire);
+                const raw_opt = if (!was_abandoned and st == done) blk: {
+                    const r = item.raw;
+                    item.raw = null;
+                    break :blk r;
+                } else null;
                 self.item_mu.unlock(io);
+                if (was_abandoned) return error.EngramReadTimeout;
+                if (st != done) return error.EngramRead;
+                return raw_opt orelse error.EngramRead;
             }
+            if (self.abandoned.load(.acquire)) return error.EngramReadTimeout;
             if (item.state.load(.acquire) != done) return error.EngramRead;
             const raw = item.raw orelse return error.EngramRead;
             item.raw = null;
@@ -1141,18 +1792,55 @@ pub const Prefetch = struct {
         return error.EngramRead;
     }
 
-    /// Stops the thread, frees what was never taken and the prefetch itself.
-    pub fn finish(self: *Prefetch) void {
-        if (self.pool) |p| {
-            p.cancelOrWaitPrefetch(self);
-        } else {
-            self.stop.store(true, .release);
-            if (self.thread) |t| t.join();
+    fn cancelOrWaitStandalone(self: *Prefetch) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.requestStop();
+        const wait_start = std.Io.Timestamp.now(io, .awake);
+        var joined_thread: ?std.Thread = null;
+        var timed_out = false;
+        self.item_mu.lockUncancelable(io);
+        while (!self.ended.load(.acquire) and !self.abandoned.load(.acquire)) {
+            const elapsed_ns = elapsedSince(io, wait_start);
+            if (elapsed_ns >= self.timeout_ns) {
+                timed_out = true;
+                break;
+            }
+            const left = self.timeout_ns - elapsed_ns;
+            self.item_cv.waitTimeout(io, &self.item_mu, .{ .duration = .{
+                .raw = .fromNanoseconds(@intCast(left)),
+                .clock = .awake,
+            } }) catch {};
         }
-        for (self.grids) |g| freeGrid(self.gpa, g);
-        self.gpa.free(self.grids);
-        self.gpa.free(self.tables);
-        self.gpa.destroy(self);
+        if (!timed_out and !self.abandoned.load(.acquire)) {
+            joined_thread = self.thread;
+            self.thread = null;
+        }
+        self.item_mu.unlock(io);
+        if (timed_out) {
+            const snap = self.diag.snapshot(0, elapsedSince(io, wait_start), true);
+            self.abandon(snap, true);
+        } else if (joined_thread) |th| {
+            th.join();
+        }
+    }
+
+    /// Stops the thread and drops the caller's reference; returns immediately if already abandoned.
+    pub fn finish(self: *Prefetch) void {
+        if (!self.abandoned.load(.acquire)) {
+            if (self.core) |core| {
+                if (!core.cancelOrWaitPrefetch(self, self.timeout_ns)) {
+                    const snap = self.diag.snapshot(0, self.timeout_ns, true);
+                    self.abandon(snap, true);
+                }
+            } else {
+                const io = std.Io.Threaded.global_single_threaded.io();
+                self.item_mu.lockUncancelable(io);
+                const has_thread = self.thread != null;
+                self.item_mu.unlock(io);
+                if (has_thread) self.cancelOrWaitStandalone();
+            }
+        }
+        self.release();
     }
 };
 
@@ -1169,7 +1857,20 @@ fn readParts(n: usize) usize {
     return std.math.clamp(n / PAR_ROWS_PER_THREAD, 1, PAR_THREADS);
 }
 
+const TestHooks = struct {
+    pread_fn: ?*const fn (fd: c_int, dst: []u8, off: u64) bool = null,
+    on_slow_read: ?*const fn (ev: DiagSnap) void = null,
+    on_timeout: ?*const fn (ev: DiagSnap) void = null,
+    on_quarantine: ?*const fn () void = null,
+    on_prefetch_destroyed: ?*const fn () void = null,
+    on_core_destroyed: ?*const fn (was_quarantined: bool) void = null,
+};
+var test_hooks: TestHooks = .{};
+
 fn preadAll(fd: c_int, dst: []u8, off: u64) bool {
+    if (comptime builtin.is_test) {
+        if (test_hooks.pread_fn) |hook| return hook(fd, dst, off);
+    }
     expert_io.readExact(fd, dst, off) catch return false;
     return true;
 }
@@ -1613,7 +2314,7 @@ test "engram reads a page-cached wide shard without fanning out to the SSD queue
     @memset(raw.w, 0);
     @memset(raw.s, 0);
     MixedPages.samples = 0;
-    var job: Table.Job = .{ .t = &table, .ids = &ids, .w = raw.w, .s = raw.s };
+    var job = Table.Job.fromTable(&table, &ids, null, raw.w, raw.s);
     try job.readWide(ids.len, MixedPages.bytes);
     try testing.expectEqual(@as(usize, 64), peak_readers_for_test);
     try testing.expectEqual(@as(usize, 3), MixedPages.samples);
@@ -1770,10 +2471,11 @@ test "engram: Prefetch.take wakes and returns EngramRead when stopped or submitt
     // 1. Submitting a Prefetch to a stopping ReadPool marks it ended so take returns EngramRead instead of hanging.
     const pool = try ReadPool.create(testing.allocator);
     defer pool.destroy();
-    pool.pf_mu.lockUncancelable(io);
-    pool.pf_stop = true;
-    pool.pf_cv.broadcast(io);
-    pool.pf_mu.unlock(io);
+    const core = pool.core.?;
+    core.pf_mu.lockUncancelable(io);
+    core.pf_stop = true;
+    core.pf_cv.broadcast(io);
+    core.pf_mu.unlock(io);
 
     var pf_ids: [4 * 2]u32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
     const tables = [_]*const Table{&table};
@@ -1816,8 +2518,530 @@ test "engram: Prefetch.take wakes and returns EngramRead when stopped or submitt
     var w: [4 * 64]u8 align(4) = undefined;
     var sc: [4 * 2]u8 align(4) = undefined;
     const ids = [_]u32{ 0, 1, 2, 3 };
-    var job: Table.Job = .{ .t = &table, .ids = &ids, .w = &w, .s = &sc };
+    var job = Table.Job.fromTable(&table, &ids, null, &w, &sc);
     try testing.expect(active_pool.runRange(&job, 0, 4, 0));
     try testing.expect(active_pool.runRange(&job, 0, 4, PAR_THREADS + 4));
     try expectPatternRows(.{ .w = &w, .s = &sc }, &ids);
+}
+
+const FaultHarness = struct {
+    var mu: std.Io.Mutex = .init;
+    var cv: std.Io.Condition = .init;
+
+    var block_off: ?u64 = null;
+    var block_len: ?usize = null;
+    var max_blocks: u32 = 1;
+    var blocked_count: u32 = 0;
+    var release: bool = false;
+    var release_on_slow: bool = false;
+    var simulate_late_success: bool = false;
+    var preads_after_release: u32 = 0;
+
+    var slow_events: u32 = 0;
+    var last_slow: DiagSnap = .{ .layer = 0, .offset = 0, .len = 0, .elapsed_ms = 0, .in_flight = 0 };
+    var timeout_events: u32 = 0;
+    var last_timeout: DiagSnap = .{ .layer = 0, .offset = 0, .len = 0, .elapsed_ms = 0, .in_flight = 0 };
+    var quarantine_events: u32 = 0;
+    var prefetches_destroyed: u32 = 0;
+    var cores_destroyed: u32 = 0;
+    var quarantined_cores_destroyed: u32 = 0;
+
+    fn reset() void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        mu.lockUncancelable(io);
+        block_off = null;
+        block_len = null;
+        max_blocks = 1;
+        blocked_count = 0;
+        release = false;
+        release_on_slow = false;
+        simulate_late_success = false;
+        preads_after_release = 0;
+        slow_events = 0;
+        last_slow = .{ .layer = 0, .offset = 0, .len = 0, .elapsed_ms = 0, .in_flight = 0 };
+        timeout_events = 0;
+        last_timeout = .{ .layer = 0, .offset = 0, .len = 0, .elapsed_ms = 0, .in_flight = 0 };
+        quarantine_events = 0;
+        prefetches_destroyed = 0;
+        cores_destroyed = 0;
+        quarantined_cores_destroyed = 0;
+        mu.unlock(io);
+    }
+
+    fn install() void {
+        reset();
+        test_hooks = .{
+            .pread_fn = preadHook,
+            .on_slow_read = onSlowRead,
+            .on_timeout = onTimeout,
+            .on_quarantine = onQuarantine,
+            .on_prefetch_destroyed = onPrefetchDestroyed,
+            .on_core_destroyed = onCoreDestroyed,
+        };
+    }
+
+    fn uninstall() void {
+        test_hooks = .{};
+    }
+
+    fn unblockAll() void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        mu.lockUncancelable(io);
+        release = true;
+        cv.broadcast(io);
+        mu.unlock(io);
+    }
+
+    fn preadHook(fd: c_int, dst: []u8, off: u64) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var should_simulate = false;
+        {
+            mu.lockUncancelable(io);
+            defer mu.unlock(io);
+            if (release and simulate_late_success) {
+                preads_after_release += 1;
+                @memset(dst, 0x5a);
+                return true;
+            }
+            const off_match = if (block_off) |want| want == off else true;
+            const len_match = if (block_len) |want| want == dst.len else true;
+            if (!release and off_match and len_match and blocked_count < max_blocks) {
+                blocked_count += 1;
+                cv.broadcast(io);
+                while (!release) cv.wait(io, &mu) catch {};
+                should_simulate = simulate_late_success;
+            }
+        }
+        if (should_simulate) {
+            @memset(dst, 0x5a);
+            return true;
+        }
+        expert_io.readExact(fd, dst, off) catch return false;
+        return true;
+    }
+
+    fn onSlowRead(ev: DiagSnap) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        mu.lockUncancelable(io);
+        slow_events += 1;
+        last_slow = ev;
+        if (release_on_slow) {
+            release = true;
+            cv.broadcast(io);
+        }
+        mu.unlock(io);
+    }
+
+    fn onTimeout(ev: DiagSnap) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        mu.lockUncancelable(io);
+        timeout_events += 1;
+        last_timeout = ev;
+        mu.unlock(io);
+    }
+
+    fn onQuarantine() void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        mu.lockUncancelable(io);
+        quarantine_events += 1;
+        mu.unlock(io);
+    }
+
+    fn onPrefetchDestroyed() void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        mu.lockUncancelable(io);
+        prefetches_destroyed += 1;
+        cv.broadcast(io);
+        mu.unlock(io);
+    }
+
+    fn onCoreDestroyed(was_quarantined: bool) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        mu.lockUncancelable(io);
+        cores_destroyed += 1;
+        if (was_quarantined) quarantined_cores_destroyed += 1;
+        cv.broadcast(io);
+        mu.unlock(io);
+    }
+
+    fn waitBlocked(want: u32) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const start = std.Io.Timestamp.now(io, .awake);
+        mu.lockUncancelable(io);
+        defer mu.unlock(io);
+        while (blocked_count < want) {
+            if (elapsedSince(io, start) >= 5 * std.time.ns_per_s) return error.TestWaitTimeout;
+            cv.waitTimeout(io, &mu, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
+        }
+    }
+
+    fn waitDestroyed(want_pf: u32, want_cores: u32, want_q_cores: u32) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const start = std.Io.Timestamp.now(io, .awake);
+        mu.lockUncancelable(io);
+        defer mu.unlock(io);
+        while (prefetches_destroyed < want_pf or cores_destroyed < want_cores or quarantined_cores_destroyed < want_q_cores) {
+            if (elapsedSince(io, start) >= 5 * std.time.ns_per_s) return error.TestWaitTimeout;
+            cv.waitTimeout(io, &mu, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
+        }
+    }
+};
+
+test "engram: slow-read heartbeat reports exact layer, offset, and len before normal completion" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 64;
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+    var table0 = try Table.open(testing.allocator, dir, layer1, rows, 64);
+    defer table0.close();
+    var table1 = try Table.open(testing.allocator, dir, layer1, rows, 64);
+    defer table1.close();
+
+    FaultHarness.install();
+    defer FaultHarness.uninstall();
+
+    const target_row: u32 = 19;
+    const expected_off = table1.w_off + @as(u64, target_row) * table1.w_row;
+    FaultHarness.block_off = expected_off;
+    FaultHarness.block_len = table1.w_row;
+    FaultHarness.release_on_slow = true;
+
+    const pool = try ReadPool.create(testing.allocator);
+    defer {
+        FaultHarness.unblockAll();
+        pool.destroy();
+    }
+    pool.heartbeat_ns = 5 * std.time.ns_per_ms;
+    pool.timeout_ns = 250 * std.time.ns_per_ms;
+
+    // 1 token, 2 layers, 2 cols: layer 0 has rows {3, 4}, layer 1 has rows {19, 20}.
+    var pf_ids = [_]u32{ 3, 4, target_row, 20 };
+    const tables = [_]*const Table{ &table0, &table1 };
+    const pf = try Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = 1, .ids = &pf_ids }}, 2, 1);
+    defer pf.finish();
+
+    const r0 = try pf.take(0, 0, 0);
+    defer r0.deinit(testing.allocator);
+    try expectPatternRows(r0, &.{ 3, 4 });
+
+    const r1 = try pf.take(0, 1, 0);
+    defer r1.deinit(testing.allocator);
+    try expectPatternRows(r1, &.{ target_row, 20 });
+
+    try testing.expect(FaultHarness.slow_events >= 1);
+    try testing.expectEqual(@as(u32, 1), FaultHarness.last_slow.layer);
+    try testing.expectEqual(expected_off, FaultHarness.last_slow.offset);
+    try testing.expectEqual(@as(u32, table1.w_row), FaultHarness.last_slow.len);
+    try testing.expect(FaultHarness.last_slow.in_flight >= 1);
+    try testing.expectEqual(@as(u32, 0), FaultHarness.timeout_events);
+    try testing.expectEqual(@as(u32, 0), FaultHarness.quarantine_events);
+}
+
+test "engram: stuck pread times out, quarantines pool, serves fresh Prefetch, and frees cleanly on late unblock" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 64;
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+
+    // Heap-allocate Table + RowCache so we can destroy & poison them BEFORE unblocking the detached worker.
+    const heap_table = try testing.allocator.create(Table);
+    var heap_table_alive = true;
+    heap_table.* = try Table.open(testing.allocator, dir, layer1, rows, 64);
+    errdefer if (heap_table_alive) {
+        heap_table.close();
+        testing.allocator.destroy(heap_table);
+    };
+    const cache = try RowCache.create(testing.allocator, rows, heap_table.w_row, heap_table.sdim);
+    var cache_alive = true;
+    errdefer if (cache_alive) cache.destroy();
+    heap_table.cache = cache;
+
+    var healthy_table = try Table.open(testing.allocator, dir, layer1, rows, 64);
+    defer healthy_table.close();
+
+    FaultHarness.install();
+    defer FaultHarness.uninstall();
+
+    const stuck_row: u32 = 11;
+    const expected_off = heap_table.w_off + @as(u64, stuck_row) * heap_table.w_row;
+    FaultHarness.block_off = expected_off;
+    FaultHarness.block_len = heap_table.w_row;
+    FaultHarness.max_blocks = 1;
+    FaultHarness.simulate_late_success = true;
+
+    const pool = try ReadPool.create(testing.allocator);
+    var pool_alive = true;
+    defer {
+        FaultHarness.unblockAll();
+        if (pool_alive) pool.destroy();
+    }
+    pool.heartbeat_ns = 5 * std.time.ns_per_ms;
+    pool.timeout_ns = 20 * std.time.ns_per_ms;
+    heap_table.pool = pool;
+    healthy_table.pool = pool;
+
+    // Queue pf1 (will block on stuck_row) and pf_queued behind it on the same core.
+    var pf1_ids = [_]u32{ stuck_row, 12, 13, 14 };
+    const tables1 = [_]*const Table{ heap_table, heap_table };
+    const pf1 = try Prefetch.startWithPool(pool, testing.allocator, &tables1, &.{.{ .at = 0, .len = 1, .ids = &pf1_ids }}, 2, 1);
+    try FaultHarness.waitBlocked(1);
+
+    var queued_ids = [_]u32{ 1, 2 };
+    const healthy_tables = [_]*const Table{&healthy_table};
+    const pf_queued = try Prefetch.startWithPool(pool, testing.allocator, &healthy_tables, &.{.{ .at = 0, .len = 1, .ids = &queued_ids }}, 2, 1);
+
+    // 1. pf1.take emits slow-read heartbeat(s), hits deadline, quarantines core1, and returns EngramReadTimeout.
+    try testing.expectError(error.EngramReadTimeout, pf1.take(0, 0, 0));
+    try testing.expect(FaultHarness.slow_events >= 1);
+    try testing.expectEqual(@as(u32, 0), FaultHarness.last_slow.layer);
+    try testing.expectEqual(expected_off, FaultHarness.last_slow.offset);
+    try testing.expectEqual(@as(u32, heap_table.w_row), FaultHarness.last_slow.len);
+    try testing.expectEqual(@as(u32, 1), FaultHarness.timeout_events);
+    try testing.expectEqual(expected_off, FaultHarness.last_timeout.offset);
+    try testing.expectEqual(@as(u32, 1), FaultHarness.quarantine_events);
+
+    // 2. Subsequent take on abandoned pf1 fails immediately without waiting another timeout.
+    const t_again = std.Io.Timestamp.now(io, .awake);
+    try testing.expectError(error.EngramReadTimeout, pf1.take(0, 1, 0));
+    try testing.expect(elapsedSince(io, t_again) < 5 * std.time.ns_per_ms);
+
+    // 3. Queued prefetch behind stuck pf1 was drained on quarantine and returns immediately.
+    try testing.expect(pf_queued.finished());
+    try testing.expectError(error.EngramRead, pf_queued.take(0, 0, 0));
+    pf_queued.finish();
+
+    // 4. pf1.finish returns immediately while worker #1 is STILL blocked.
+    const t_fin = std.Io.Timestamp.now(io, .awake);
+    pf1.finish();
+    try testing.expect(elapsedSince(io, t_fin) < 5 * std.time.ns_per_ms);
+
+    // 5. While worker #1 is STILL blocked, a fresh Prefetch on the SAME ReadPool + Table succeeds on replacement core2.
+    var pf2_ids = [_]u32{ 21, 22, 23, 24 };
+    const pf2 = try Prefetch.startWithPool(pool, testing.allocator, &healthy_tables, &.{.{ .at = 0, .len = 2, .ids = &pf2_ids }}, 2, 2);
+    const r2 = try pf2.take(0, 0, 0);
+    defer r2.deinit(testing.allocator);
+    try expectPatternRows(r2, &pf2_ids);
+    pf2.finish();
+
+    // 6. ReadPool.destroy returns immediately while worker #1 is STILL blocked!
+    const t_des = std.Io.Timestamp.now(io, .awake);
+    pool.destroy();
+    pool_alive = false;
+    try testing.expect(elapsedSince(io, t_des) < 50 * std.time.ns_per_ms);
+
+    // 7. Destroy RowCache + Table BEFORE unblocking worker #1 — proves zero UAF on late wakeup.
+    try testing.expect(!cache.hasAll(&.{stuck_row}));
+    cache.destroy();
+    cache_alive = false;
+    heap_table.close();
+    testing.allocator.destroy(heap_table);
+    heap_table_alive = false;
+
+    // 8. Unblock detached worker #1: must exit cleanly without issuing new preads or leaking memory.
+    FaultHarness.unblockAll();
+    try FaultHarness.waitDestroyed(3, 2, 1);
+    try testing.expectEqual(@as(u32, 0), FaultHarness.preads_after_release);
+}
+
+test "engram: multi-part stuck partWorkerMain quarantines cleanly and recovers with zero leaks" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 64;
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+
+    const heap_table = try testing.allocator.create(Table);
+    var heap_table_alive = true;
+    heap_table.* = try Table.open(testing.allocator, dir, layer1, rows, 64);
+    errdefer if (heap_table_alive) {
+        heap_table.close();
+        testing.allocator.destroy(heap_table);
+    };
+    const cache = try RowCache.create(testing.allocator, rows, heap_table.w_row, heap_table.sdim);
+    var cache_alive = true;
+    errdefer if (cache_alive) cache.destroy();
+    heap_table.cache = cache;
+
+    var healthy_table = try Table.open(testing.allocator, dir, layer1, rows, 64);
+    defer healthy_table.close();
+
+    FaultHarness.install();
+    defer FaultHarness.uninstall();
+
+    // 32 distinct rows => readParts(32) == 2. Part 1 (partWorkerMain) reads odd indices, including index 1 => row 1.
+    var ids32: [32]u32 = undefined;
+    for (&ids32, 0..) |*id, i| id.* = @intCast(i);
+    const stuck_row: u32 = 1;
+    const expected_off = heap_table.w_off + @as(u64, stuck_row) * heap_table.w_row;
+    FaultHarness.block_off = expected_off;
+    FaultHarness.block_len = heap_table.w_row;
+    FaultHarness.max_blocks = 1;
+    FaultHarness.simulate_late_success = true;
+
+    const pool = try ReadPool.create(testing.allocator);
+    var pool_alive = true;
+    defer {
+        FaultHarness.unblockAll();
+        if (pool_alive) pool.destroy();
+    }
+    pool.heartbeat_ns = 5 * std.time.ns_per_ms;
+    pool.timeout_ns = 20 * std.time.ns_per_ms;
+    heap_table.pool = pool;
+    healthy_table.pool = pool;
+
+    const tables1 = [_]*const Table{heap_table};
+    const pf1 = try Prefetch.startWithPool(pool, testing.allocator, &tables1, &.{.{ .at = 0, .len = 16, .ids = &ids32 }}, 2, 16);
+    try FaultHarness.waitBlocked(1);
+
+    try testing.expectError(error.EngramReadTimeout, pf1.take(0, 0, 0));
+    try testing.expectEqual(expected_off, FaultHarness.last_timeout.offset);
+    try testing.expectEqual(@as(u32, 1), FaultHarness.quarantine_events);
+    pf1.finish();
+
+    // Fresh multi-part Prefetch + direct multi-part Table.read on replacement core succeed while old partWorkerMain is stuck.
+    const healthy_tables = [_]*const Table{&healthy_table};
+    const pf2 = try Prefetch.startWithPool(pool, testing.allocator, &healthy_tables, &.{.{ .at = 0, .len = 16, .ids = &ids32 }}, 2, 16);
+    const r2 = try pf2.take(0, 0, 0);
+    defer r2.deinit(testing.allocator);
+    try expectPatternRows(r2, &ids32);
+    pf2.finish();
+
+    const sync_raw = try healthy_table.read(testing.allocator, &ids32);
+    defer sync_raw.deinit(testing.allocator);
+    try expectPatternRows(sync_raw, &ids32);
+
+    pool.destroy();
+    pool_alive = false;
+    cache.destroy();
+    cache_alive = false;
+    heap_table.close();
+    testing.allocator.destroy(heap_table);
+    heap_table_alive = false;
+
+    FaultHarness.unblockAll();
+    try FaultHarness.waitDestroyed(2, 2, 1);
+    try testing.expectEqual(@as(u32, 0), FaultHarness.preads_after_release);
+}
+
+test "engram: standalone Prefetch timeout detaches thread without blocking finish or leaking on late unblock" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 64;
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+
+    const heap_table = try testing.allocator.create(Table);
+    var heap_table_alive = true;
+    heap_table.* = try Table.open(testing.allocator, dir, layer1, rows, 64);
+    errdefer if (heap_table_alive) {
+        heap_table.close();
+        testing.allocator.destroy(heap_table);
+    };
+    const cache = try RowCache.create(testing.allocator, rows, heap_table.w_row, heap_table.sdim);
+    var cache_alive = true;
+    errdefer if (cache_alive) cache.destroy();
+    heap_table.cache = cache;
+
+    FaultHarness.install();
+    defer FaultHarness.uninstall();
+
+    const stuck_row: u32 = 7;
+    const expected_off = heap_table.w_off + @as(u64, stuck_row) * heap_table.w_row;
+    FaultHarness.block_off = expected_off;
+    FaultHarness.block_len = heap_table.w_row;
+    FaultHarness.max_blocks = 1;
+    FaultHarness.simulate_late_success = true;
+
+    var pf_ids = [_]u32{ stuck_row, 8 };
+    const tables = [_]*const Table{heap_table};
+    const pf = try Prefetch.start(testing.allocator, &tables, &.{.{ .at = 0, .len = 1, .ids = &pf_ids }}, 2, 1);
+    pf.heartbeat_ns = 5 * std.time.ns_per_ms;
+    pf.timeout_ns = 20 * std.time.ns_per_ms;
+    defer FaultHarness.unblockAll();
+
+    try FaultHarness.waitBlocked(1);
+    try testing.expectError(error.EngramReadTimeout, pf.take(0, 0, 0));
+    try testing.expect(FaultHarness.slow_events >= 1);
+    try testing.expectEqual(expected_off, FaultHarness.last_timeout.offset);
+
+    const t_again = std.Io.Timestamp.now(io, .awake);
+    try testing.expectError(error.EngramReadTimeout, pf.take(0, 0, 0));
+    try testing.expect(elapsedSince(io, t_again) < 5 * std.time.ns_per_ms);
+
+    const t_fin = std.Io.Timestamp.now(io, .awake);
+    pf.finish();
+    try testing.expect(elapsedSince(io, t_fin) < 5 * std.time.ns_per_ms);
+
+    cache.destroy();
+    cache_alive = false;
+    heap_table.close();
+    testing.allocator.destroy(heap_table);
+    heap_table_alive = false;
+
+    FaultHarness.unblockAll();
+    try FaultHarness.waitDestroyed(1, 0, 0);
+    try testing.expectEqual(@as(u32, 0), FaultHarness.preads_after_release);
+}
+
+test "engram: Prefetch.finish without take bounds wait on stuck pread and quarantines pool" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 64;
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+    var table = try Table.open(testing.allocator, dir, layer1, rows, 64);
+    defer table.close();
+
+    FaultHarness.install();
+    defer FaultHarness.uninstall();
+
+    const stuck_row: u32 = 5;
+    FaultHarness.block_off = table.w_off + @as(u64, stuck_row) * table.w_row;
+    FaultHarness.block_len = table.w_row;
+    FaultHarness.max_blocks = 1;
+    FaultHarness.simulate_late_success = true;
+
+    const pool = try ReadPool.create(testing.allocator);
+    var pool_alive = true;
+    defer {
+        FaultHarness.unblockAll();
+        if (pool_alive) pool.destroy();
+    }
+    pool.heartbeat_ns = 5 * std.time.ns_per_ms;
+    pool.timeout_ns = 20 * std.time.ns_per_ms;
+
+    var pf1_ids = [_]u32{ stuck_row, 6 };
+    const tables = [_]*const Table{&table};
+    const pf1 = try Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = 1, .ids = &pf1_ids }}, 2, 1);
+    try FaultHarness.waitBlocked(1);
+
+    // Caller abandons an unused prefetch (e.g. mismatched engram_ahead) via finish() without calling take().
+    pf1.finish();
+    try testing.expectEqual(@as(u32, 1), FaultHarness.quarantine_events);
+
+    var pf2_ids = [_]u32{ 9, 10 };
+    const pf2 = try Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = 1, .ids = &pf2_ids }}, 2, 1);
+    const r2 = try pf2.take(0, 0, 0);
+    defer r2.deinit(testing.allocator);
+    try expectPatternRows(r2, &pf2_ids);
+    pf2.finish();
+
+    pool.destroy();
+    pool_alive = false;
+
+    FaultHarness.unblockAll();
+    try FaultHarness.waitDestroyed(2, 2, 1);
+    try testing.expectEqual(@as(u32, 0), FaultHarness.preads_after_release);
 }
