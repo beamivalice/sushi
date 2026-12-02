@@ -201,6 +201,19 @@ pub fn beginGlue(xfm: *Trunk) !Glue {
     return .{ .xfm = xfm, .on = false };
 }
 
+/// Default warm logit dtypes for architectures that do not pin a single output logit dtype.
+pub const default_warm_logits_dtypes: []const mlx.mlx_dtype = &.{ .float32, .bfloat16 };
+
+/// Output logit dtypes emitted by `tag`'s forward path, preserving sample-arena sizing contracts during warm.
+pub fn warmLogitsDtypes(tag: registry.Tag) []const mlx.mlx_dtype {
+    return switch (tag) {
+        inline else => |t| if (comptime @hasDecl(registry.Mod(t), "warm_logits_dtypes"))
+            registry.Mod(t).warm_logits_dtypes
+        else
+            default_warm_logits_dtypes,
+    };
+}
+
 /// A warm of the Cooler load of `xfm` begins: it asks the pool by design until its seal (`warmEnded`), so the load's
 /// gate opens, in force for the turn it runs in; a load's warm after its seal too.
 pub fn warmBegins(xfm: *Trunk) void {
@@ -458,4 +471,29 @@ test "cooler: sampleJoinedRows returns false when unplanned and true on empty ro
 
     sample.planned = true;
     try t.expect(try sampleJoinedRows(&xfm, &sample, 4, &.{}, &.{}, &.{}, &.{}));
+}
+
+test "cooler: warmLogitsDtypes dispatches each enabled arch's declaration or default" {
+    const t = std.testing;
+    inline for (comptime std.enums.values(registry.Tag)) |tag| {
+        const expected = if (comptime @hasDecl(registry.Mod(tag), "warm_logits_dtypes"))
+            registry.Mod(tag).warm_logits_dtypes
+        else
+            default_warm_logits_dtypes;
+        const got = warmLogitsDtypes(tag);
+        try t.expect(got.len > 0);
+        try t.expectEqualSlices(mlx.mlx_dtype, expected, got);
+    }
+}
+
+test "serve: followLoop is a no-op for null handle and non-follower arch handles" {
+    const arch_serve = @import("serve.zig");
+    try arch_serve.followLoop(null);
+    inline for (comptime std.enums.values(registry.Tag)) |tag| {
+        if (comptime !@hasDecl(registry.Mod(tag), "followLoop")) {
+            var xfm: Trunk = undefined;
+            xfm.arch = tag;
+            try arch_serve.followLoop(registry.handleOf(&xfm));
+        }
+    }
 }

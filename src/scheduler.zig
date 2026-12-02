@@ -2280,13 +2280,9 @@ fn inferenceLoop(ctx: ThreadCtx) void {
             model_load.signalStarted(sch);
             const tp = @import("tp.zig");
             if (tp.isFollower()) {
-                if (comptime @hasField(@import("arch/registry.zig").Arch, "dsv41")) {
-                    if (params.entry.handle) |h| if (h == .dsv41) {
-                        @import("dsv41/dsv41_serving.zig").followLoop(h.dsv41) catch |err| {
-                            log.err("[tp] follower loop exited with error: {s}\n", .{mlx.settledErrorName(err)});
-                        };
-                    };
-                }
+                @import("arch/serve.zig").followLoop(params.entry.handle) catch |err| {
+                    log.err("[tp] follower loop exited with error: {s}\n", .{mlx.settledErrorName(err)});
+                };
                 @import("server_state.zig").wakeShutdown();
                 return;
             }

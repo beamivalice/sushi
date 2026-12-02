@@ -2421,6 +2421,110 @@ printf '%s\n' 'const sk = @import("../spec_kind.zig");' 'pub fn ok() void { _ = 
 printf '%s\n' 'const sk = @import("../spec_kind.zig");' 'pub fn ok() void { _ = sk; }' > "$TMP/t/src/dsv41/dsv41_drafter.zig"
 expect_green "valid paradigm-separated, arch-neutral, concrete-typed speculation DAG stays green"
 
+# rule shared-arch-seam
+tree
+printf '%s\n' 'pub fn f() void { _ = @import("dsv41/dsv41_serving.zig"); }' > "$TMP/t/src/scheduler.zig"
+expect_red "shared file importing concrete arch folder" 'src/scheduler.zig:1:23 \[shared-arch-seam\] f: forbidden concrete architecture @import("dsv41/dsv41_serving.zig")'
+
+tree
+printf '%s\n' 'pub fn f() void { _ = @import("hy4flash/" ++ "hy4_model.zig"); }' > "$TMP/t/src/cooler_warm.zig"
+expect_red "shared file concatenated concrete arch import" 'src/cooler_warm.zig:1:23 \[shared-arch-seam\] f: forbidden concrete architecture @import("hy4flash/hy4_model.zig")'
+
+tree
+printf '%s\n' 'pub fn f() void { const p = "arch/serve.zig"; _ = @import(p); }' > "$TMP/t/src/scheduler.zig"
+expect_red "shared file non-literal @import fails closed" 'src/scheduler.zig:1:51 \[shared-arch-seam\] f: forbidden non-literal @import(...)'
+
+tree
+printf '%s\n' 'const T = enum { dsv41, other };' 'pub fn f(h: T) bool { return h == .dsv41; }' > "$TMP/t/src/scheduler.zig"
+expect_red "shared file architecture enum literal" "src/scheduler.zig:2:36 \[shared-arch-seam\] f: forbidden architecture enum literal '.dsv41'"
+
+tree
+printf '%s\n' 'const H = struct { dsv41: u32 = 0 };' 'pub fn f(h: H) u32 { return h.dsv41; }' > "$TMP/t/src/scheduler.zig"
+expect_red "shared file architecture field access" "src/scheduler.zig:2:31 \[shared-arch-seam\] f: forbidden architecture field access '.dsv41'"
+
+tree
+printf '%s\n' \
+  'pub fn a(s: []const u8) bool { return s.len == "hy4flash".len; }' \
+  'pub fn b() []const u8 { return "ds" ++ "v41"; }' \
+  'pub fn c() []const u8 { return "qwen\x34_exp"; }' \
+  'pub fn d() []const u8 { return "step5"; }' \
+  'pub fn e() []const u8 { return' \
+  '    \\inline void dsv41_helper() {}' \
+  '; }' > "$TMP/t/src/cooler_warm.zig"
+expect_red "shared file string literal naming hy4flash" "src/cooler_warm.zig:1:48 \[shared-arch-seam\] a: forbidden architecture name 'hy4flash' in string literal"
+expect_red "shared file concatenated string literal naming dsv41" "src/cooler_warm.zig:2:32 \[shared-arch-seam\] b: forbidden architecture name 'dsv41' in string literal"
+expect_red "shared file escaped string literal naming qwen4" "src/cooler_warm.zig:3:32 \[shared-arch-seam\] c: forbidden architecture name 'qwen4' in string literal"
+expect_red "shared file word-bounded string literal naming step5" "src/cooler_warm.zig:4:32 \[shared-arch-seam\] d: forbidden architecture name 'step5' in string literal"
+expect_red "shared file multiline string literal naming dsv41" "src/cooler_warm.zig:6:5 \[shared-arch-seam\] e: forbidden architecture name 'dsv41' in string literal"
+
+tree
+printf '%s\n' 'pub fn f() void { _ = @import("dsv41"); }' 'pub fn g() void { _ = @import("qwen4_core"); }' > "$TMP/t/src/scheduler.zig"
+expect_red "shared file non-.zig named arch module import dsv41" 'src/scheduler.zig:1:23 \[shared-arch-seam\] f: forbidden concrete architecture module @import("dsv41")'
+expect_red "shared file non-.zig named arch module import qwen4_core" 'src/scheduler.zig:2:23 \[shared-arch-seam\] g: forbidden concrete architecture module @import("qwen4_core")'
+
+tree
+printf '%s\n' \
+  'const T = enum { dsv41, other };' \
+  'const H = struct { dsv41: u32 = 0, is_dsv41: bool = false, glm5_vision: bool = false };' \
+  'pub fn a(h: T) bool { return h == .@"ds\x7641"; }' \
+  'pub fn b(h: H) u32 { return h.@"ds\x7641"; }' \
+  'pub fn c() H { return .{ .dsv41 = 1 }; }' \
+  'pub fn d() H { return H{ .@"ds\x7641" = 1 }; }' \
+  'pub fn e(h: H) bool { return h.is_dsv41 or h.glm5_vision; }' \
+  'pub fn f() !void { return error.InvalidQwen4ConfigField; }' > "$TMP/t/src/scheduler.zig"
+expect_red "escaped enum literal bypass blocked" "src/scheduler.zig:3:36 \[shared-arch-seam\] a: forbidden architecture enum literal '.dsv41'"
+expect_red "escaped field access bypass blocked" "src/scheduler.zig:4:31 \[shared-arch-seam\] b: forbidden architecture field access '.dsv41'"
+expect_red "struct init field name bypass blocked" "src/scheduler.zig:5:27 \[shared-arch-seam\] c: forbidden architecture field initializer '.dsv41'"
+expect_red "escaped typed struct init field name bypass blocked" "src/scheduler.zig:6:27 \[shared-arch-seam\] d: forbidden architecture field initializer '.dsv41'"
+expect_red "arch-prefixed/suffixed field accesses blocked" "src/scheduler.zig:7:32 \[shared-arch-seam\] e: forbidden architecture field access '.is_dsv41'"
+expect_red "arch-prefixed glm5_vision field access blocked" "src/scheduler.zig:7:46 \[shared-arch-seam\] e: forbidden architecture field access '.glm5_vision'"
+expect_red "arch-named error value blocked" "src/scheduler.zig:8:33 \[shared-arch-seam\] f: forbidden architecture error value 'error.InvalidQwen4ConfigField'"
+expect_red "arch-named container field declaration blocked" "src/scheduler.zig:2:36 \[shared-arch-seam\] is_dsv41: forbidden architecture field declaration 'is_dsv41'"
+
+tree
+printf '%s\n' \
+  'const T = struct { d: u32 = 0 };' \
+  'pub fn a() bool { const p = "ds"; return @hasField(T, p ++ "v41"); }' \
+  'pub fn b(h: T) u32 { return @field(h, @as([]const u8, "ds") ++ "v41"); }' \
+  'pub fn c(h: T) u32 { return @field(h, comptime blk: { const p = "ds"; break :blk p ++ "v41"; }); }' \
+  'pub fn d() bool { const k = [_]u8{ '\''d'\'', '\''s'\'', '\''v'\'', '\''4'\'', '\''1'\'' }; return @hasField(T, &k); }' \
+  'pub fn e() []const u8 { const p = "ds"; return p ++ "v41"; }' \
+  'pub fn f() []const u8 { return (if (true) "ds" else "") ++ "v41"; }' \
+  'pub fn g(h: T, x: []const u8) u32 { return @field(h, x ++ "v41"); }' > "$TMP/t/src/scheduler.zig"
+expect_red "const-indirected @hasField concat blocked" "src/scheduler.zig:2:55 \[shared-arch-seam\] a: forbidden architecture name 'dsv41' in @hasField field argument"
+expect_red "@as-wrapped @field concat blocked" "src/scheduler.zig:3:39 \[shared-arch-seam\] b: forbidden architecture name 'dsv41' in @field field argument"
+expect_red "comptime block @field concat blocked" "src/scheduler.zig:4:39 \[shared-arch-seam\] c: forbidden architecture name 'dsv41' in @field field argument"
+expect_red "char-array @hasField blocked" "src/scheduler.zig:5:83 \[shared-arch-seam\] d: forbidden architecture name 'dsv41' in @hasField field argument"
+expect_red "const-indirected string concat blocked" "src/scheduler.zig:6:48 \[shared-arch-seam\] e: forbidden architecture name 'dsv41' in string literal"
+expect_red "if-wrapped string concat blocked" "src/scheduler.zig:7:32 \[shared-arch-seam\] f: forbidden architecture name 'dsv41' in string literal"
+expect_red "unresolvable dynamic @field concat fails closed" "src/scheduler.zig:8:54 \[shared-arch-seam\] g: forbidden unresolvable dynamic field-name expression in @field"
+
+tree
+printf '%s\n' \
+  'pub const legacy_hdr = "dsv41_nax_r";' \
+  'pub const evil = @import("dsv41/dsv41_serving.zig");' > "$TMP/t/src/metal_def.zig"
+echo 'shared-arch-seam src/metal_def.zig:legacy_hdr legacy NAX helper' > "$TMP/t/allow"
+expect_red "declaration-scoped allowlist does not blind sibling top-level @import" 'src/metal_def.zig:2:18 \[shared-arch-seam\] evil: forbidden concrete architecture @import("dsv41/dsv41_serving.zig")'
+
+tree
+mkdir -p "$TMP/t/src/arch" "$TMP/t/src/dsv41" "$TMP/t/src/encoder"
+printf '%s\n' 'pub const dsv41 = @import("../dsv41/arch.zig");' > "$TMP/t/src/arch/registry.zig"
+printf '%s\n' 'pub fn ok() []const u8 { return "dsv41"; }' > "$TMP/t/src/dsv41/arch.zig"
+printf '%s\n' 'pub fn ok() []const u8 { return "hy4flash"; }' > "$TMP/t/src/cooler_warm_test.zig"
+printf '%s\n' 'pub const d = @import("dsv41/arch.zig");' > "$TMP/t/src/tests_server.zig"
+printf '%s\n' 'pub fn ok() []const u8 { return "qwen4_exp"; }' > "$TMP/t/src/encoder/source.zig"
+printf '%s\n' \
+  'const serve = @import("arch/serve.zig");' \
+  'const cooler = @import("arch/cooler.zig");' \
+  'const Tag = enum { a, b };' \
+  'pub fn ok(s: anytype, comptime field_name: []const u8, tag: Tag) []const u8 {' \
+  '    _ = serve; _ = cooler; _ = @hasField(@TypeOf(s), field_name); _ = @hasField(@TypeOf(s), @tagName(tag));' \
+  '    return "steps flash multiple deepseek";' \
+  '}' \
+  'fn testHelper() []const u8 { return "hy_v4_flash"; }' \
+  'test "arch tests allowed" { _ = testHelper(); _ = "qwen4_exp"; _ = .dsv41; }' > "$TMP/t/src/cooler_warm.zig"
+expect_green "arch-neutral shared code, generic @hasField(T, param/@tagName), registry, arch folders, tests, testOnly helpers, and encoder stay green"
+
 # the allowlist
 tree
 printf '%s\n' 'const S = struct { x: u32 };' 'fn handleOf(s: *S) *S { return s; }' 'fn f(self: *const S) *S {' \

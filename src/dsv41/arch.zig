@@ -447,6 +447,14 @@ pub fn forwardIds(xfm: Model, ids: []const i32) !?mlx.mlx_array {
     return try m.idsInput(ids);
 }
 
+/// Output logit dtypes emitted by forward passes, preserving sample-arena sizing contracts during warm.
+pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.float32};
+
+/// Tensor-parallel follower loop (`arch/serve.zig` `followLoop`), dispatching incoming TP commands on rank > 0.
+pub fn followLoop(xfm: Model) !void {
+    return serving.followLoop(xfm);
+}
+
 pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
     return serving.forwardDsv41With(xfm, ctx, ids, xfm.arch_state.dsv41.model.?);
 }

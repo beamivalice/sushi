@@ -475,6 +475,9 @@ pub fn planBuild(xfm: Model) !void {
     m.plans = p;
 }
 
+/// Output logit dtypes emitted by forward passes, preserving sample-arena sizing contracts during warm.
+pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.float32};
+
 pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
     const m = xfm.arch_state.step5.model orelse return false;
     return step5_plan.makeWarmPipelines(m, xfm.allocator, chunk, beside);
