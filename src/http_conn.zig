@@ -7,16 +7,14 @@ const ModelRegistry = model_registry_mod.ModelRegistry;
 const io_util = @import("io_util.zig");
 const ws_mod = @import("ws.zig");
 const http_head = @import("http_head.zig");
+const http_routes = @import("http_routes.zig");
 const ByteBudget = @import("byte_budget.zig").ByteBudget;
 const nowMsMonotonic = io_util.nowMsMonotonic;
 const testing = std.testing;
 const server_state = @import("server_state.zig");
-const SSE_ALLOW_HEADERS_DEFAULT = http.SSE_ALLOW_HEADERS_DEFAULT;
-const bindAddress = http.bindAddress;
-const responseBody = http.responseBody;
 
 pub fn startListener(host: []const u8, port: u16) (error{InvalidHost} || std.Io.net.IpAddress.ListenError)!std.Io.net.Server {
-    var addr = try bindAddress(host, port);
+    var addr = try http.bindAddress(host, port);
     const ip4 = addr.ip4;
     const rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
     switch (std.posix.errno(rc)) {
@@ -59,7 +57,7 @@ pub fn startListener(host: []const u8, port: u16) (error{InvalidHost} || std.Io.
 }
 
 pub fn ensurePortFree(io: std.Io, host: []const u8, port: u16) (error{InvalidHost} || std.Io.net.IpAddress.ListenError)!void {
-    const addr = try bindAddress(host, port);
+    const addr = try http.bindAddress(host, port);
     if (addr.connect(io, .{ .mode = .stream })) |s| {
         s.close(io);
         return error.AddressInUse;
@@ -747,60 +745,14 @@ test "routeRequestModel: a path names its own entry, an unknown name the default
     try t.expectEqualDeep(ModelRoute.default, routeRequestModel(reg, "", home));
 }
 
-/// Every path `handleConnection` dispatches. Kept beside the chain rather than
-/// derived from it because one question has to be answerable BEFORE a model is
-/// resolved: does this endpoint exist at all?
-///
-/// Resolution runs ahead of dispatch, so without this an unknown path on a
-/// server with no default model returned 503 "No default model configured"
-/// instead of 404 — and a path's existence has nothing to do with model state.
-/// Every path an equality arm dispatches must be listed here.
-const ROUTE_PATHS = [_][]const u8{
-    "/",
-    "/chat",
-    "/dashboard",
-    "/downloads",
-    "/models",
-    "/settings",
-    "/detokenize",
-    "/health",
-    "/metrics",
-    "/metrics.json",
-    "/metrics/enable",
-    "/props",
-    "/tokenize",
-    "/v1/chat/completions",
-    "/v1/completions",
-    "/v1/downloads",
-    "/v1/downloads/cancel",
-    "/v1/load-model",
-    "/v1/messages",
-    "/v1/messages/count_tokens",
-    "/v1/models",
-    "/v1/models/load-preview",
-    "/v1/models/rescan",
-    "/v1/prefix-cache",
-    "/v1/prefix-cache/clear",
-    "/v1/responses",
-    "/v1/responses/compact",
-    "/v1/settings",
-    "/v1/slots/cancel",
-    "/v1/tools",
-    "/v1/unload-model",
-    "/v1/update",
-};
-
 /// Model load/unload/rescan and the Responses WebSocket change server state, so a request that carries an
 /// Origin (a browser) must come from this server's own page; clients that send none (curl, SDKs) pass.
 pub fn crossOriginRefused(method: []const u8, path: []const u8, headers: []const u8, host: []const u8, port: u16) bool {
-    const guarded = if (std.mem.eql(u8, path, "/v1/responses"))
-        std.mem.eql(u8, method, "GET") and ws_mod.isUpgrade(headers)
-    else
-        std.mem.eql(u8, path, "/v1/load-model") or std.mem.eql(u8, path, "/v1/unload-model") or
-            std.mem.eql(u8, path, "/v1/models/rescan") or std.mem.eql(u8, path, "/v1/prefix-cache/clear") or
-            std.mem.eql(u8, path, "/v1/prefix-cache") or std.mem.eql(u8, path, "/v1/settings") or std.mem.eql(u8, path, "/metrics/enable") or
-            std.mem.eql(u8, path, "/v1/downloads") or std.mem.eql(u8, path, "/v1/downloads/cancel") or
-            std.mem.eql(u8, path, "/v1/slots/cancel");
+    const guarded = switch (http_routes.crossOriginGuard(path)) {
+        .none => false,
+        .always => true,
+        .ws_upgrade => std.mem.eql(u8, method, "GET") and ws_mod.isUpgrade(headers),
+    };
     if (!guarded) return false;
     const origin = http_head.value(headers, "origin") orelse return false;
     // A wildcard bind has no host of its own: a page opened at any IP address the server answers on is its own
@@ -830,35 +782,9 @@ fn hostHeaderIp(headers: []const u8) ?[]const u8 {
     return if (parts == 4) name else null;
 }
 
-const ROUTES_GET = [_][]const u8{
-    "/",             "/chat",    "/dashboard", "/downloads", "/models",    "/settings", "/health",
-    "/metrics",      "/metrics.json", "/props", "/v1/models", "/v1/models/load-preview", "/v1/prefix-cache",
-};
-const ROUTES_POST = [_][]const u8{
-    "/detokenize",         "/tokenize",              "/metrics/enable",      "/v1/chat/completions", "/v1/completions",
-    "/v1/downloads/cancel", "/v1/load-model",        "/v1/messages",         "/v1/messages/count_tokens",
-    "/v1/models/rescan",   "/v1/prefix-cache/clear", "/v1/responses/compact", "/v1/slots/cancel",   "/v1/tools",
-    "/v1/unload-model",    "/v1/update",
-};
-
-/// The methods a known path answers (the `Allow` header of its 405), or null for a path that is no route.
-/// `/v1/models/{id}` is matched by prefix, as `/v1/responses/{id}`.
-pub fn allowedMethods(path: []const u8) ?[]const u8 {
-    for (ROUTES_GET) |p| if (std.mem.eql(u8, path, p)) return "GET, HEAD";
-    for (ROUTES_POST) |p| if (std.mem.eql(u8, path, p)) return "POST";
-    if (std.mem.eql(u8, path, "/v1/settings") or std.mem.eql(u8, path, "/v1/downloads")) return "GET, HEAD, POST";
-    if (std.mem.eql(u8, path, "/v1/responses")) return "GET, POST";
-    if (std.mem.startsWith(u8, path, "/v1/responses/")) return "GET, HEAD, DELETE";
-    if (std.mem.startsWith(u8, path, "/v1/models/")) return "GET, HEAD";
-    return null;
-}
-
-/// Whether `method` is one of the comma-separated `allow` list.
-pub fn methodAllowed(allow: []const u8, method: []const u8) bool {
-    var it = std.mem.tokenizeAny(u8, allow, ", ");
-    while (it.next()) |m| if (std.mem.eql(u8, m, method)) return true;
-    return false;
-}
+pub const allowedMethods = http_routes.allowedMethods;
+pub const methodAllowed = http_routes.methodAllowed;
+pub const routeExists = http_routes.routeExists;
 
 test "allowedMethods names each route's methods, and HEAD rides GET" {
     const t = std.testing;
@@ -873,15 +799,7 @@ test "allowedMethods names each route's methods, and HEAD rides GET" {
     try t.expect(methodAllowed("GET, HEAD", "HEAD"));
     try t.expect(!methodAllowed("POST", "GET"));
     // Every served route has an Allow entry.
-    for (ROUTE_PATHS) |p| try t.expect(allowedMethods(p) != null);
-}
-
-/// Is `path` an endpoint this server serves at all (any method)?
-pub fn routeExists(path: []const u8) bool {
-    // `/v1/responses/{id}` (GET/DELETE) is matched by prefix, not by a literal.
-    if (std.mem.startsWith(u8, path, "/v1/responses/") or std.mem.startsWith(u8, path, "/v1/models/")) return true;
-    for (ROUTE_PATHS) |p| if (std.mem.eql(u8, path, p)) return true;
-    return false;
+    for (http_routes.table) |r| if (r.match == .exact) try t.expect(allowedMethods(r.pattern) != null);
 }
 
 /// The 413 names BOTH numbers it compared (context-overflow-400 class): a
@@ -1202,31 +1120,8 @@ pub fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: 
     return .{ .request = .{ .buf = buf, .header_end = header_end_pos, .end = total_size } };
 }
 
-/// True for a read-only route that reports on a model without using it.
-/// `GET /props` is the only one: every other status endpoint either answers
-/// before `ensureLoaded` (`/health`, `/metrics`, `/v1/models` return above it) or is a real load
-/// (`/v1/load-model`). `/props` alone falls through to the shared
-/// `ensureLoaded`/release pair, so without this a poll stamps `last_used_ms`
-/// and a client polling faster than `--idle-evict-secs` pins every model.
-pub fn isStatusRoute(method: []const u8, path: []const u8) bool {
-    return std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/props");
-}
-
-/// True for the routes textGenRejectReason protects — used for the
-/// pre-load peek so naming an encoder in a chat request doesn't
-/// cold-load gigabytes just to earn its 400.
-pub fn isTextGenRoute(method: []const u8, path: []const u8) bool {
-    if (std.mem.eql(u8, method, "POST")) {
-        const routes = [_][]const u8{
-            "/v1/chat/completions", "/v1/completions", "/v1/messages",
-            "/v1/messages/count_tokens", "/v1/responses",
-        };
-        for (routes) |r| if (std.mem.eql(u8, path, r)) return true;
-        return false;
-    }
-    // WebSocket upgrade handshake for /v1/responses.
-    return std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/responses");
-}
+pub const isStatusRoute = http_routes.isStatusRoute;
+pub const isTextGenRoute = http_routes.isTextGenRoute;
 
 /// The one place a `text/event-stream` response head is written. Past this call a generation
 /// failure is an SSE `error` event; before it the stream answers like its non-streaming twin.
@@ -1439,7 +1334,7 @@ fn expectCloseWaitsForPeer(close_delimited: bool, stop_server: bool) !void {
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
     const tail: []const u8 = if (close_delimited) "data: [DONE]\n\n" else "{}";
     if (close_delimited) {
-        try sendSseHeaders(&conn, "test", SSE_ALLOW_HEADERS_DEFAULT);
+        try sendSseHeaders(&conn, "test", http.SSE_ALLOW_HEADERS_DEFAULT);
         try conn.writeAll(tail);
     } else {
         try sendResponseFramed(&conn, "200 OK", "application/json", tail);
@@ -2204,7 +2099,7 @@ test "read: a HEAD refused by the reader (431, 413, 503 at a shutdown) carries n
     }) |c| {
         const r = try readAgainst(c.o);
         defer freeRead(r);
-        const body = responseBody(r.reply);
+        const body = http.responseBody(r.reply);
         if (!std.mem.startsWith(u8, r.reply, "HTTP/1.1 ") or body.len != 0) {
             std.debug.print("HEAD {s}: outcome={s} {d}-byte body: '{s}'\n", .{ c.what, if (r.outcome) |x| @tagName(x) else "none", body.len, body[0..@min(body.len, 120)] });
             bad += 1;
@@ -2345,7 +2240,7 @@ test "read: a HEAD whose request line alone runs past 16 KB gets its 431 without
     defer a.free(line);
     const r = try readAgainst(.{ .sent = line, .limit_ms = 1000 });
     defer freeRead(r);
-    const body = responseBody(r.reply);
+    const body = http.responseBody(r.reply);
     if (!std.mem.startsWith(u8, r.reply, "HTTP/1.1 431 ") or body.len != 0) {
         std.debug.print("HEAD with a 17 KB target: outcome={s} reply='{s}' {d}-byte body: '{s}'\n", .{ if (r.outcome) |x| @tagName(x) else "none", statusLineOf(r.reply), body.len, body[0..@min(body.len, 120)] });
         return error.HeadBodySent;

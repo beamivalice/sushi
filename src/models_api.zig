@@ -47,24 +47,6 @@ const http_conn = @import("http_conn.zig");
 const request_policy = @import("request_policy.zig");
 const request_admission = @import("request_admission.zig");
 const Conn = http_conn.Conn;
-const batchVerdictFor = request_admission.batchVerdictFor;
-const chatTemplateSupportsThinking = chat_mod.templateSupportsThinking;
-const computeMemoryContext = bills_mlx.computeMemoryContext;
-const defaultEnableMtpForStreaming = request_admission.defaultEnableMtpForStreaming;
-const forceMtpFor = bills_policy.forceMtpFor;
-const getEffectiveContextLength = bills_mlx.getEffectiveContextLength;
-const jsonEscape = http.jsonEscape;
-const kvCacheFor = bills_policy.kvCacheFor;
-const mtpCapable = request_admission.mtpCapable;
-const mtpChoiceFor = bills_policy.mtpChoiceFor;
-const nativeMeasuredMoeHead = request_admission.nativeMeasuredMoeHead;
-const optSamplingRecJson = request_policy.optSamplingRecJson;
-const queryModel = request_parse.queryModel;
-const reasoningEffortsJson = request_policy.reasoningEffortsJson;
-const resolvedPrefixCacheMem = bills_policy.resolvedPrefixCacheMem;
-const rowSsdBudgetGb = streaming_budget.rowSsdBudgetGb;
-const sendErrorResponse = http_conn.sendErrorResponse;
-const sendResponse = http_conn.sendResponse;
 
 pub fn modelQuantizationLabel(allocator: std.mem.Allocator, config: *const model_mod.ModelConfig) ![]u8 {
     if (config.expert_layout == .exl3_k4) {
@@ -131,7 +113,7 @@ pub fn streamingRowPartWith(buf: []u8, candidate: bool, required: bool, memory_b
 /// `/props` for diagnostics. The context we actually SERVE is `autoContextFor`,
 /// which reserves headroom below it.
 fn computeMaxSafeContext(config: *const model_mod.ModelConfig) u32 {
-    const memory_ctx = computeMemoryContext(config);
+    const memory_ctx = bills_mlx.computeMemoryContext(config);
     const max_pos = config.contextCap();
     return if (max_pos > 0) @min(memory_ctx, max_pos) else memory_ctx;
 }
@@ -407,7 +389,7 @@ pub fn renderModelEntry(
         const chat_config = entry.chat_config.?;
         const quantization = try modelQuantizationLabel(allocator, config);
         defer allocator.free(quantization);
-        const ctx_len = getEffectiveContextLength(config);
+        const ctx_len = bills_mlx.getEffectiveContextLength(config);
         const ctx_str = if (ctx_len > 0)
             try std.fmt.allocPrint(allocator, "{d}", .{ctx_len})
         else
@@ -419,7 +401,7 @@ pub fn renderModelEntry(
         var caps = try readyCapsJson(allocator, .{
             .has_chat = has_chat,
             .has_vision = has_vision,
-            .has_reasoning = has_chat and chatTemplateSupportsThinking(chat_config),
+            .has_reasoning = has_chat and chat_mod.templateSupportsThinking(chat_config),
         });
         defer caps.deinit(allocator);
 
@@ -431,12 +413,12 @@ pub fn renderModelEntry(
         try mods.append(allocator, ']');
 
         const model_id: []const u8 = if (entry.id.len > 0) entry.id else config.model_type;
-        const efforts_part = try reasoningEffortsJson(allocator, config);
+        const efforts_part = try request_policy.reasoningEffortsJson(allocator, config);
         defer allocator.free(efforts_part);
         const drafter_loaded = entry.dflash != null;
         const mtp_loaded = entry.mtp != null;
         const drafter_path_json = if (drafter_loaded)
-            try jsonEscape(allocator, entry.drafter_path)
+            try json_text.jsonEscape(allocator, entry.drafter_path)
         else
             try allocator.dupe(u8, "null");
         defer allocator.free(drafter_path_json);
@@ -455,11 +437,11 @@ pub fn renderModelEntry(
         // surfaced so the Swift Settings UI can show "model recommends" pills
         // next to the per-request sampling sliders. `null` when the model
         // ships no value for that field.
-        const gen_temp_str = try optSamplingRecJson(allocator, f32, config.gen_temperature);
+        const gen_temp_str = try request_policy.optSamplingRecJson(allocator, f32, config.gen_temperature);
         defer allocator.free(gen_temp_str);
-        const gen_top_p_str = try optSamplingRecJson(allocator, f32, config.gen_top_p);
+        const gen_top_p_str = try request_policy.optSamplingRecJson(allocator, f32, config.gen_top_p);
         defer allocator.free(gen_top_p_str);
-        const gen_top_k_str = try optSamplingRecJson(allocator, u32, config.gen_top_k);
+        const gen_top_k_str = try request_policy.optSamplingRecJson(allocator, u32, config.gen_top_k);
         defer allocator.free(gen_top_k_str);
         const defaults_str = try std.fmt.allocPrint(allocator, "\"default_max_tokens\":{d},\"default_temperature\":{d},\"default_top_p\":{d},\"default_top_k\":{d}", .{
             request_policy.filledMaxTokens(config),
@@ -483,7 +465,7 @@ pub fn renderModelEntry(
             config.expert_streaming or config.expertStreamingRequired(),
             config.expertStreamingRequired(),
             row_memory_tenths,
-            if (row_memory_tenths > 0) 0 else rowSsdBudgetGb(config.expert_ssd_budget_bytes, config.overrides.ssd_budget_gb),
+            if (row_memory_tenths > 0) 0 else streaming_budget.rowSsdBudgetGb(config.expert_ssd_budget_bytes, config.overrides.ssd_budget_gb),
         );
 
         return std.fmt.allocPrint(allocator,
@@ -501,7 +483,7 @@ pub fn renderModelEntry(
             ctx_str,
             ctx_str,
             streaming_part,
-            if (batchVerdictFor(entry) == .ok) "true" else "false",
+            if (request_admission.batchVerdictFor(entry) == .ok) "true" else "false",
             caps.items,
             efforts_part,
             mods.items,
@@ -518,9 +500,9 @@ pub fn renderModelEntry(
             drafter_path_json,
             if (mtp_loaded) "true" else "false",
             if (mtp_loaded or model_discovery.readStubMeta(io, allocator, entry.path).has_mtp) "true" else "false",
-            kvCacheFor(config).config.wireName(),
-            kvCacheFor(config).label(),
-            kvCacheFor(config).sourceName(),
+            bills_policy.kvCacheFor(config).config.wireName(),
+            bills_policy.kvCacheFor(config).label(),
+            bills_policy.kvCacheFor(config).sourceName(),
             gen_temp_str,
             gen_top_p_str,
             gen_top_k_str,
@@ -610,7 +592,7 @@ pub fn renderModelEntry(
         break :blk try b.toOwnedSlice(allocator);
     };
     defer allocator.free(caps_part);
-    const efforts_part = try reasoningEffortsJson(allocator, &.{ .model_type = entry.archHint(), .gen_enable_thinking = sm.enable_thinking });
+    const efforts_part = try request_policy.reasoningEffortsJson(allocator, &.{ .model_type = entry.archHint(), .gen_enable_thinking = sm.enable_thinking });
     defer allocator.free(efforts_part);
 
     const mods_part: []const u8 = if (streaming_required)
@@ -680,7 +662,7 @@ pub fn handleModels(allocator: std.mem.Allocator, stream: *Conn) !void {
     // does NOT route through `scheduler.ensureLoaded` — listing metadata
     // shouldn't trigger a cold load of the default model.
     const registry = server_state.global_registry orelse {
-        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
 
@@ -720,13 +702,13 @@ pub fn handleModels(allocator: std.mem.Allocator, stream: *Conn) !void {
         \\{{"object":"list","data":[{s}]}}
     , .{entries_buf.items});
     defer allocator.free(body);
-    try sendResponse(stream, "200 OK", "application/json", body);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
 
 /// `GET /v1/models/{id}` (OpenAI's retrieve): the one registry row `handleModels` lists, or a 404.
 pub fn handleModelGet(allocator: std.mem.Allocator, stream: *Conn, raw_id: []const u8) !void {
     const registry = server_state.global_registry orelse {
-        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
     var id_buf: [512]u8 = undefined;
@@ -742,28 +724,28 @@ pub fn handleModelGet(allocator: std.mem.Allocator, stream: *Conn, raw_id: []con
     }
     if (json) |row| {
         defer allocator.free(row);
-        try sendResponse(stream, "200 OK", "application/json", row);
+        try http_conn.sendResponse(stream, "200 OK", "application/json", row);
         return;
     }
-    try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+    try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
 }
 
 /// `POST /v1/models/rescan`: re-walk the boot roots, register stubs for new dirs, drop entries whose folder is gone and
 /// clear failed loads (`ModelRegistry.rescan`). Answers `{"added":N,"removed":M}`.
 pub fn handleModelsRescan(allocator: std.mem.Allocator, stream: *Conn) !void {
     const registry = server_state.global_registry orelse {
-        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
     const r = registry.rescan() catch |err| {
         log.warn("/v1/models/rescan failed: {s}\n", .{@errorName(err)});
-        try sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Model rescan failed", 500);
+        try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Model rescan failed", 500);
         return;
     };
     if (r.added > 0) log.info("[registry] rescan added {d} model(s)\n", .{r.added});
     const body = try std.fmt.allocPrint(allocator, "{{\"added\":{d},\"removed\":{d}}}", .{ r.added, r.removed });
     defer allocator.free(body);
-    try sendResponse(stream, "200 OK", "application/json", body);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
 
 const PreviewEstimate = struct {
@@ -928,7 +910,7 @@ fn renderLoadPreviewEntry(
 /// pinned active models prevent admission. Never mutates registry state, refcounts, reservations, or donor ledgers.
 pub fn handleModelsLoadPreview(allocator: std.mem.Allocator, stream: *Conn, raw_path: []const u8) !void {
     const registry = server_state.global_registry orelse {
-        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
 
@@ -945,7 +927,7 @@ pub fn handleModelsLoadPreview(allocator: std.mem.Allocator, stream: *Conn, raw_
     };
 
     var qbuf: [512]u8 = undefined;
-    const single_query = queryModel(&qbuf, raw_path);
+    const single_query = request_parse.queryModel(&qbuf, raw_path);
 
     var targets: std.ArrayList(TargetSnap) = .empty;
     defer {
@@ -1008,7 +990,7 @@ pub fn handleModelsLoadPreview(allocator: std.mem.Allocator, stream: *Conn, raw_
     }
 
     if (not_found) {
-        try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+        try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
         return;
     }
 
@@ -1102,10 +1084,10 @@ pub fn handleModelsLoadPreview(allocator: std.mem.Allocator, stream: *Conn, raw_
     }
 
     if (not_found or body == null) {
-        try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+        try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
         return;
     }
-    try sendResponse(stream, "200 OK", "application/json", body.?);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body.?);
 }
 
 /// Pure body-builder for `GET /props`. Split out from `handleProps` so it
@@ -1260,7 +1242,7 @@ pub fn propsSettingsFor(lm: *LoadedModel) PropsSettings {
 
 fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
     const config = lm.config.?;
-    const kv_cache = kvCacheFor(config);
+    const kv_cache = bills_policy.kvCacheFor(config);
     const kv = kv_cache.config;
     // This model's own tier, the four numbers from one publish.
     const disk = lm.disk_stats.snapshot();
@@ -1271,9 +1253,9 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
         // A static-bill load runs the chunk it fixed (D4).
         .prefill_chunk = if (config.static_prefill_chunk != 0) config.static_prefill_chunk else @as(usize, bills_ledger.checkpointStrideBase(config)),
         .prefill_decode_share = scheduler_mod.prefillDecodeShare(),
-        .mtp_loaded = mtpCapable(lm),
-        .mtp_default_on = defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), forceMtpFor(config), nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head),
-        .mtp_choice = mtpChoiceFor(config),
+        .mtp_loaded = request_admission.mtpCapable(lm),
+        .mtp_default_on = request_admission.defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), bills_policy.forceMtpFor(config), request_admission.nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head),
+        .mtp_choice = bills_policy.mtpChoiceFor(config),
         .mtp_depth = lm.mtp_depth,
         .mtp_depth_source = if (mtp_depth_bounds.active.explicit()) "--mtp-min-depth/--mtp-max-depth" else "default",
         .mtp_adaptive = mtp_depth_bounds.active.adaptive(spec_types.mtpAdaptiveEnabled()),
@@ -1282,7 +1264,7 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
         .max_concurrent = config.max_concurrent,
         .max_kv_tokens = config.max_kv_tokens,
         .reserved_tokens = lm.reserved_tokens.load(.monotonic),
-        .prefix_cache_mem_bytes = resolvedPrefixCacheMem(),
+        .prefix_cache_mem_bytes = bills_policy.resolvedPrefixCacheMem(),
         .prefix_cache_ram_enabled = server_state.prefix_cache_capacity > 0 and server_state.prefix_cache_ram_enabled,
         .prefix_cache_disk_bytes = disk.budget,
         .prefix_cache_disk_used_bytes = disk.used,
@@ -1376,7 +1358,7 @@ fn volumePropsJson(allocator: std.mem.Allocator, volume: disk_placement.CacheVol
 
 pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
     const config = lm.config.?;
-    const ctx_len = getEffectiveContextLength(config);
+    const ctx_len = bills_mlx.getEffectiveContextLength(config);
     const ctx_str = if (ctx_len > 0) blk: {
         break :blk try std.fmt.allocPrint(allocator, "{d}", .{ctx_len});
     } else try std.fmt.allocPrint(allocator, "0", .{});
@@ -1404,7 +1386,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     // whenever no table is warming, so the object is absent off qwen4_exp.
     const ngram_json = try ngramWarmPropsJson(allocator, arch_serve.warmBytes(.acquire), arch_serve.warmTotal(.acquire));
     defer allocator.free(ngram_json);
-    const batching_json = try batchingPropsJson(allocator, batchVerdictFor(lm), if (lm.config) |c| slot_admission.batchGroupCap(c) else sched_policy.MAX_BATCH_GROUP);
+    const batching_json = try batchingPropsJson(allocator, request_admission.batchVerdictFor(lm), if (lm.config) |c| slot_admission.batchGroupCap(c) else sched_policy.MAX_BATCH_GROUP);
     defer allocator.free(batching_json);
     const volume = try disk_placement.cacheVolume(allocator);
     defer volume.deinit(allocator);
@@ -1425,7 +1407,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
 
     const body = try renderPropsBody(allocator, config, ctx_str, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, processKvCacheBytes(), process, memory.json, extra_json);
     defer allocator.free(body);
-    try sendResponse(stream, "200 OK", "application/json", body);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
 
 /// A load on the ledger's `memory.ledger` fragment, its `active_bytes` (the ledger's sum) and its `peak_bytes` (the
@@ -1519,7 +1501,7 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
         \\{{"total_slots":{d},"memory":{s},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}}}
     , .{ resolvedTotalSlots(null), memory, sched_policy.MAX_BATCH_GROUP, update_json });
     defer allocator.free(body);
-    try sendResponse(stream, "200 OK", "application/json", body);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
 
 test "a video-capable vision model advertises video beside image, loaded or not" {
@@ -1605,9 +1587,9 @@ test "renderPropsBody omits chat_template" {
 
 test "queryModel: GET /props?model=<id> routes to that model, percent-decoded" {
     var buf: [512]u8 = undefined;
-    try testing.expectEqualStrings("mlx-community/Qwen3.5-0.8B", queryModel(&buf, "/props?x=1&model=mlx-community%2FQwen3.5-0.8B").?);
-    try testing.expect(queryModel(&buf, "/props") == null);
-    try testing.expect(queryModel(&buf, "/props?models=a") == null);
+    try testing.expectEqualStrings("mlx-community/Qwen3.5-0.8B", request_parse.queryModel(&buf, "/props?x=1&model=mlx-community%2FQwen3.5-0.8B").?);
+    try testing.expect(request_parse.queryModel(&buf, "/props") == null);
+    try testing.expect(request_parse.queryModel(&buf, "/props?models=a") == null);
 }
 
 test "settingsPropsJson: /props names the vision choice and a streamed tower's bill" {

@@ -1764,15 +1764,42 @@ printf '%s\n' 'const gm = @import("gpu_mem.zig");' 'pub fn f() void { _ = gm; }'
 expect_red "http host-leaf gpu_mem import" 'src/http.zig:1:12 \[server-ingress-layer\] -: forbidden runtime @import("gpu_mem.zig"): host-tier leaf src/http.zig must stay MLX/engine-free'
 
 tree
+printf '%s\n' 'const hc = @import("http_conn.zig");' 'pub fn f() void { _ = hc; }' > "$TMP/t/src/http_routes.zig"
+expect_red "http_routes upward import of http_conn.zig" 'src/http_routes.zig:1:12 \[server-ingress-layer\] -: layer violation @import("http_conn.zig"): rank 0 cannot import rank 2'
+
+tree
+printf '%s\n' 'const mlx = @import("mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/json_text.zig"
+expect_red "json_text host-leaf MLX import" 'src/json_text.zig:1:13 \[server-ingress-layer\] -: forbidden runtime @import("mlx.zig"): host-tier leaf src/json_text.zig must stay MLX/engine-free'
+
+tree
+printf '%s\n' 'const cc = @import("chat_completions.zig");' 'pub fn f() void { _ = cc; }' > "$TMP/t/src/request_ingress.zig"
+expect_red "request_ingress upward import of chat_completions.zig" 'src/request_ingress.zig:1:12 \[server-ingress-layer\] -: layer violation @import("chat_completions.zig"): rank 7 cannot import rank 8'
+
+tree
+printf '%s\n' 'pub fn jsonEscape() void {}' > "$TMP/t/src/http.zig"
+expect_red "duplicate JSON escaper fn in http.zig" 'src/http.zig:1:8 \[server-ingress-layer\] jsonEscape: duplicate JSON escaper fn jsonEscape: consolidate into src/json_text.zig'
+
+tree
+printf '%s\n' 'pub const ROUTE_PATHS = [_][]const u8{"/health"};' 'pub fn f() []const []const u8 { return &ROUTE_PATHS; }' > "$TMP/t/src/http_conn.zig"
+expect_red "duplicate HTTP route table in http_conn.zig" 'src/http_conn.zig:1:11 \[server-ingress-layer\] -: duplicate HTTP route table ROUTE_PATHS: single-source routes in src/http_routes.zig'
+
+tree
+printf '%s\n' 'const ra = @import("request_admission.zig");' 'pub fn handle() void { ra.checkAttentionMemory(); }' > "$TMP/t/src/chat_completions.zig"
+expect_red "direct admit-and-arm bypass in L8 chat_completions.zig" 'src/chat_completions.zig:2:27 \[server-ingress-layer\] handle: direct call checkAttentionMemory(\.\.\.) in L8 surface: route through src/request_ingress.zig'
+
+tree
 printf '%s\n' 'pub fn ok() void {}' > "$TMP/t/src/server_state.zig"
-printf '%s\n' 'const ss = @import("server_state.zig");' 'pub fn ok() void { _ = ss; }' > "$TMP/t/src/http.zig"
-printf '%s\n' 'const h = @import("http.zig");' 'pub fn ok() void { _ = h; }' > "$TMP/t/src/http_conn.zig"
+printf '%s\n' 'pub fn jsonEscape() void {}' > "$TMP/t/src/json_text.zig"
+printf '%s\n' 'pub const ROUTE_PATHS = [_][]const u8{"/health"};' 'pub fn ok() []const []const u8 { return &ROUTE_PATHS; }' > "$TMP/t/src/http_routes.zig"
+printf '%s\n' 'const ss = @import("server_state.zig");' 'const jt = @import("json_text.zig");' 'pub const jsonEscape = jt.jsonEscape;' 'pub fn ok() void { _ = ss; _ = jt; }' > "$TMP/t/src/http.zig"
+printf '%s\n' 'const h = @import("http.zig");' 'const hr = @import("http_routes.zig");' 'pub fn ok() void { _ = h; _ = hr; }' > "$TMP/t/src/http_conn.zig"
 printf '%s\n' 'const h = @import("http.zig");' 'pub fn ok() void { _ = h; }' > "$TMP/t/src/request_arm.zig"
 printf '%s\n' 'const hc = @import("http_conn.zig");' 'const ss = @import("server_state.zig");' 'pub fn ok() void { _ = hc; _ = ss; }' > "$TMP/t/src/web_tools.zig"
 printf '%s\n' 'const ra = @import("request_arm.zig");' 'const hc = @import("http_conn.zig");' 'pub fn ok() void { _ = ra; _ = hc; }' > "$TMP/t/src/request_admission.zig"
 printf '%s\n' 'const ra = @import("request_admission.zig");' 'pub fn ok() void { _ = ra; }' > "$TMP/t/src/generation_stream.zig"
-printf '%s\n' 'const gs = @import("generation_stream.zig");' 'const ra = @import("request_admission.zig");' 'pub fn ok() void { _ = gs; _ = ra; }' > "$TMP/t/src/chat_completions.zig"
-printf '%s\n' 'const cc = @import("chat_completions.zig");' 'const wt = @import("web_tools.zig");' 'pub fn ok() void { _ = cc; _ = wt; }' > "$TMP/t/src/server.zig"
+printf '%s\n' 'const gs = @import("generation_stream.zig");' 'const ra = @import("request_admission.zig");' 'pub fn admitAndArm() void { _ = gs; _ = ra; }' > "$TMP/t/src/request_ingress.zig"
+printf '%s\n' 'const gs = @import("generation_stream.zig");' 'const ri = @import("request_ingress.zig");' 'pub fn ok() void { _ = gs; ri.admitAndArm(); }' > "$TMP/t/src/chat_completions.zig"
+printf '%s\n' 'const cc = @import("chat_completions.zig");' 'const wt = @import("web_tools.zig");' 'const hr = @import("http_routes.zig");' 'pub fn ok() void { _ = cc; _ = wt; _ = hr; }' > "$TMP/t/src/server.zig"
 expect_green "valid acyclic server-ingress-layer DAG imports"
 
 # rule arch-model-leaf-import

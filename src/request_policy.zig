@@ -4,7 +4,7 @@ const arch_chat = @import("arch/chat.zig");
 const request_parse = @import("request_parse.zig");
 const request_fields = @import("request_fields.zig");
 const request_arm = @import("request_arm.zig");
-const http = @import("http.zig");
+const json_text = @import("json_text.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const tokenize_cache_mod = @import("tokenize_cache.zig");
@@ -23,12 +23,6 @@ const testing = std.testing;
 const server_state = @import("server_state.zig");
 const http_conn = @import("http_conn.zig");
 const Conn = http_conn.Conn;
-const MAX_TOKENS_DESC_LEN = request_parse.MAX_TOKENS_DESC_LEN;
-const atomicTokenId = request_arm.atomicTokenId;
-const jsonEscape = http.jsonEscape;
-const parseOnOff = request_arm.parseOnOff;
-const sendAnthropicError = http_conn.sendAnthropicError;
-const sendErrorResponse = http_conn.sendErrorResponse;
 
 /// Default entry count of the per-model tokenized-prompt cache.
 pub const tokenize_cache_entries: u32 = 4;
@@ -124,7 +118,7 @@ pub fn cachedFormatChat(
 /// The in-stream thinking bound needs atomic think markers.
 fn thinkMarkersAtomic(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer) bool {
     if (lm.handle == null) return false;
-    return atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER) != null;
+    return request_arm.atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER) != null;
 }
 
 /// The budget of a request that omits `max_tokens`, never 0 and never pegged to the window:
@@ -298,7 +292,7 @@ fn makeEffortNotice(allocator: std.mem.Allocator, model_name: []const u8, from_w
     const to = effort_mod.parseEffort(to_word) orelse return error.EffortRefused;
     const text = try effort_mod.formatEffortRerouteNotice(allocator, model_name, from, to);
     errdefer allocator.free(text);
-    const esc = try jsonEscape(allocator, text);
+    const esc = try json_text.jsonEscape(allocator, text);
     defer allocator.free(esc);
     const json_field = try std.fmt.allocPrint(allocator, ",\"effort_notice\":{s}", .{esc});
     log.info("[effort] {s}\n", .{text});
@@ -414,7 +408,7 @@ pub fn sendEffortValueRefusal(allocator: std.mem.Allocator, stream: *Conn, lm: *
     else
         try std.fmt.allocPrint(allocator, "reasoning effort {s} is not a word", .{text});
     defer allocator.free(msg);
-    if (anthropic) try sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400) else try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
+    if (anthropic) try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400) else try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
 }
 
 /// The refusal text for `word` on `lm`'s model; caller frees.
@@ -446,7 +440,7 @@ pub fn checkThinkingSupport(allocator: std.mem.Allocator, stream: *Conn, lm: *Lo
     else
         try effortRefusalFor(allocator, lm, "off", snap);
     defer allocator.free(message);
-    if (anthropic) try sendAnthropicError(allocator, stream, "invalid_request_error", message, 400) else try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", message, 400);
+    if (anthropic) try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", message, 400) else try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", message, 400);
     return false;
 }
 
@@ -671,7 +665,7 @@ test "an omitted max_tokens: --max-tokens, else the architecture's own default, 
     try t.expectEqual(@as(u32, 256_000), resolveRequestMaxTokens(.{ .integer = 0 }, dflt));
 
     // The log names the origin, and a launch value still wins the label.
-    var buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
+    var buf: [request_parse.MAX_TOKENS_DESC_LEN]u8 = undefined;
     try t.expectEqual(MaxTokensOrigin.model_default, maxTokensOrigin(null, 0, 256_000));
     try t.expectEqual(MaxTokensOrigin.launch_default, maxTokensOrigin(null, 4096, 256_000));
     try t.expectEqual(MaxTokensOrigin.client, maxTokensOrigin(.{ .integer = 128 }, 0, 256_000));
@@ -722,13 +716,13 @@ test "an omitted max_tokens with no flag and no model default is the engine's 32
     try t.expectEqual(@as(u32, 32768), resolveRequestMaxTokens(null, filledMaxTokens(&qwen)));
     try t.expectEqual(@as(u32, 32768), clampMaxTokens(filledMaxTokens(&qwen), false, 1500, 1_000_000));
     try t.expectEqual(MaxTokensOrigin.engine_default, maxTokensOrigin(null, launchMaxTokensDefault(), qwen.defaultMaxTokens()));
-    var buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
+    var buf: [request_parse.MAX_TOKENS_DESC_LEN]u8 = undefined;
     try t.expectEqualStrings("32768 (engine default)", describeMaxTokens(&buf, filledMaxTokens(&qwen), .engine_default));
 }
 
 test "describeMaxTokens: a filled budget names its source, a client's number prints bare" {
     const t = std.testing;
-    var buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
+    var buf: [request_parse.MAX_TOKENS_DESC_LEN]u8 = undefined;
 
     try t.expectEqualStrings("32768 (engine default)", describeMaxTokens(&buf, ENGINE_DEFAULT_MAX_TOKENS, .engine_default));
 
@@ -1156,9 +1150,9 @@ test "preserve_thinking: request > --preserve-thinking > model-settings.json > t
 }
 
 test "--preserve-thinking takes on or off" {
-    try std.testing.expectEqual(@as(?bool, true), parseOnOff("on"));
-    try std.testing.expectEqual(@as(?bool, false), parseOnOff("off"));
-    try std.testing.expectEqual(@as(?bool, null), parseOnOff("yes"));
+    try std.testing.expectEqual(@as(?bool, true), request_arm.parseOnOff("on"));
+    try std.testing.expectEqual(@as(?bool, false), request_arm.parseOnOff("off"));
+    try std.testing.expectEqual(@as(?bool, null), request_arm.parseOnOff("yes"));
 }
 
 test "a request renders with its own preserve_thinking and leaves the model's config alone" {

@@ -1,0 +1,696 @@
+//! Shared HTTP request ingress helpers across all four generative surfaces
+//! (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/completions`):
+//! JSON body parsing, field validation, speculative-flag resolution, chat-template
+//! rendering with schema reasoning-protocol negotiation, and the unified
+//! admit-and-arm tail (`ArmedRequest` + `admitAndArm`).
+//!
+//! Server-tier rank L7 (`scripts/lint/server_ingress_layer.zig`): imports strictly
+//! below L7 (`http`, `http_conn`, `request_{model,parse,fields,arm,policy,media,admission}`,
+//! `generation_stream`) and is imported by the L8 API surfaces.
+const std = @import("std");
+const bills_mlx = @import("bills_mlx.zig");
+const bills_policy = @import("bills_policy.zig");
+const chat_mod = @import("chat.zig");
+const decode_constraints = @import("decode_constraints.zig");
+const expert_plan = @import("expert_plan.zig");
+const generation_stream = @import("generation_stream.zig");
+const http = @import("http.zig");
+const http_conn = @import("http_conn.zig");
+const log = @import("log.zig");
+const model_mod = @import("model.zig");
+const model_registry_mod = @import("model_registry.zig");
+const prefill_plan = @import("prefill_plan.zig");
+const request_admission = @import("request_admission.zig");
+const request_arm = @import("request_arm.zig");
+const request_fields = @import("request_fields.zig");
+const request_media = @import("request_media.zig");
+const request_model = @import("request_model.zig");
+const request_policy = @import("request_policy.zig");
+const rp_mod = @import("reasoning_protocol.zig");
+const sampler = @import("sampler.zig");
+const tokenizer_mod = @import("tokenizer.zig");
+const tool_calls_mod = @import("tool_calls.zig");
+const trunk = @import("trunk.zig");
+const vision_queue = @import("vision_queue.zig");
+
+const Conn = http_conn.Conn;
+const LoadedModel = model_registry_mod.LoadedModel;
+const Tokenizer = tokenizer_mod.Tokenizer;
+
+fn sendInvalidRequest(allocator: std.mem.Allocator, stream: *Conn, is_anthropic: bool, message: []const u8) !void {
+    if (is_anthropic) {
+        try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", message, 400);
+    } else {
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", message, 400);
+    }
+}
+
+fn sendMediaFault(allocator: std.mem.Allocator, stream: *Conn, is_anthropic: bool, fault: request_media.MediaFault) !void {
+    if (is_anthropic) {
+        try http_conn.sendAnthropicError(allocator, stream, if (fault.server_error) "api_error" else "invalid_request_error", fault.text(), fault.code());
+    } else {
+        try http_conn.sendErrorResponse(allocator, stream, fault.status(), fault.errorType(), fault.text(), fault.code());
+    }
+}
+
+/// Parse a JSON request body object and reject duplicate top-level `"model"` keys,
+/// invalid JSON, or non-object payloads in the surface's own 400 error envelope.
+/// Returns `null` once a 400 response has been sent.
+pub fn parseBodyObject(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    body: []const u8,
+    route: []const u8,
+    is_anthropic: bool,
+) !?request_model.ParsedObject {
+    return switch (try request_model.parseBodyObject(allocator, body)) {
+        .ok => |doc| doc,
+        .duplicate_model => {
+            log.warn("POST {s} -> 400 (duplicate top-level model key)\n", .{route});
+            try sendInvalidRequest(allocator, stream, is_anthropic, request_model.duplicate_model_message);
+            return null;
+        },
+        .invalid_json => {
+            log.warn("POST {s} -> 400 (invalid JSON)\n", .{route});
+            try sendInvalidRequest(allocator, stream, is_anthropic, "Invalid JSON in request body");
+            return null;
+        },
+        .not_object => {
+            log.warn("POST {s} -> 400 (body is not a JSON object)\n", .{route});
+            try sendInvalidRequest(allocator, stream, is_anthropic, "Request body must be a JSON object");
+            return null;
+        },
+    };
+}
+
+/// Validate `root` against `request_fields.check(surface, ...)` and send the surface's
+/// 400 refusal on fault. Returns `null` once the 400 has been sent.
+pub fn checkFields(
+    comptime surface: request_fields.Surface,
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    root: std.json.ObjectMap,
+    route: []const u8,
+    is_anthropic: bool,
+) !?request_fields.Checked(surface) {
+    var fault_buf: [384]u8 = undefined;
+    return switch (request_fields.check(surface, &fault_buf, root)) {
+        .fault => |reason| {
+            log.warn("POST {s} -> 400 ({s})\n", .{ route, reason });
+            try sendInvalidRequest(allocator, stream, is_anthropic, reason);
+            return null;
+        },
+        .ok => |c| c,
+    };
+}
+
+/// Per-request speculative decoding flags resolved from body overrides + loaded model defaults.
+pub const SpecFlags = struct {
+    enable_drafter: bool,
+    enable_mtp: bool,
+    allow_batch_mtp: bool,
+};
+
+pub fn resolveSpecFlags(
+    config: *const model_mod.ModelConfig,
+    lm: *LoadedModel,
+    req_drafter: ?bool,
+    req_mtp: ?bool,
+    req_batch_mtp: ?bool,
+) SpecFlags {
+    const drafter = req_drafter orelse (lm.dflash != null);
+    const mtp = req_mtp orelse request_admission.defaultEnableMtpForStreaming(
+        lm.mtp != null,
+        config.isMoe(),
+        bills_policy.forceMtpFor(config),
+        request_admission.nativeMeasuredMoeHead(lm),
+        model_mod.isServedArch(config.model_type),
+        config.expert_streaming and !config.stream_mtp_head,
+    );
+    return .{
+        .enable_drafter = drafter and lm.dflash != null,
+        .enable_mtp = mtp and lm.mtp != null,
+        .allow_batch_mtp = req_batch_mtp orelse true,
+    };
+}
+
+/// Refuse explicit `enable_mtp: true` when expert streaming left the MTP head unloaded.
+pub fn checkMtpAllowed(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    config: *const model_mod.ModelConfig,
+    lm: *const LoadedModel,
+    req_mtp: ?bool,
+) !bool {
+    if (expert_plan.mtpRefusal(config.expert_streaming, req_mtp orelse false, lm.mtp != null)) |why| {
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", why, 400);
+        return false;
+    }
+    return true;
+}
+
+/// Rendered prompt tokens plus negotiated reasoning protocol for deferred JSON-schema masking.
+/// MUST NOT be moved once `schemaProtoPtr()` is handed to `admitAndArm`.
+pub const RenderedPrompt = struct {
+    ids: []u32 = &.{},
+    ids_owned: bool = false,
+    enable_thinking: bool = false,
+    schema_proto: rp_mod.Protocol = undefined,
+    schema_proto_active: bool = false,
+
+    pub fn deinit(self: *RenderedPrompt, allocator: std.mem.Allocator) void {
+        if (self.ids_owned) {
+            allocator.free(self.ids);
+            self.ids = &.{};
+            self.ids_owned = false;
+        }
+    }
+
+    pub fn schemaProtoPtr(self: *const RenderedPrompt) ?*const rp_mod.Protocol {
+        return if (self.schema_proto_active) &self.schema_proto else null;
+    }
+};
+
+pub const RenderPromptParams = struct {
+    lm: *LoadedModel,
+    tok: *const Tokenizer,
+    chat_config: *const chat_mod.ChatConfig,
+    render_config: *const chat_mod.ChatConfig,
+    messages: []const chat_mod.Message,
+    tools_json: ?[]const u8,
+    tool_choice_instruction: ?[]const u8,
+    enable_thinking: bool,
+    effort: ?[]const u8,
+    continue_final: bool,
+    use_cache: bool = true,
+    has_schema: bool,
+    has_tools: bool,
+    reasoning_budget: i32,
+};
+
+fn formatChatForSurface(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    params: RenderPromptParams,
+    enable_thinking: bool,
+) ![]u32 {
+    if (params.use_cache) {
+        return request_policy.cachedFormatChat(
+            allocator,
+            io,
+            params.lm,
+            params.tok,
+            params.render_config,
+            params.messages,
+            params.tools_json,
+            params.tool_choice_instruction,
+            enable_thinking,
+            params.effort,
+            params.continue_final,
+        );
+    }
+    return chat_mod.formatChat(
+        allocator,
+        params.tok,
+        params.messages,
+        params.render_config,
+        params.tools_json,
+        params.tool_choice_instruction,
+        enable_thinking,
+        params.effort,
+        params.continue_final,
+    );
+}
+
+/// Render chat messages to token ids and negotiate reasoning-protocol deferral when a
+/// JSON schema constraint is requested (falling back to thinking-off rerender when the
+/// model/prompt has no enforceable reasoning boundary or carries a finite budget).
+pub fn renderPromptWithSchema(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    params: RenderPromptParams,
+    out: *RenderedPrompt,
+) !void {
+    out.deinit(allocator);
+    out.* = .{};
+    out.ids = try formatChatForSurface(allocator, io, params, params.enable_thinking);
+    out.ids_owned = true;
+    out.enable_thinking = params.enable_thinking;
+
+    if (params.has_schema and !params.has_tools and out.enable_thinking and params.reasoning_budget < 0) {
+        out.schema_proto_active = request_arm.resolveReasoningProtocol(
+            allocator,
+            io,
+            params.lm.handle != null,
+            params.lm,
+            params.tok,
+            params.chat_config,
+            out.ids,
+            &out.schema_proto,
+            true,
+        );
+    }
+    switch (request_policy.schemaMasksThinking(
+        params.has_schema,
+        params.has_tools,
+        out.enable_thinking,
+        params.reasoning_budget >= 0,
+        out.schema_proto_active,
+    )) {
+        .deferred => {},
+        .fallback_thinking_off => {
+            out.schema_proto_active = false;
+            allocator.free(out.ids);
+            out.ids = &.{};
+            out.ids_owned = false;
+            out.enable_thinking = false;
+            out.ids = try formatChatForSurface(allocator, io, params, false);
+            out.ids_owned = true;
+            log.info("[grammar] {s}; rerendered with thinking off\n", .{if (params.reasoning_budget >= 0) "finite reasoning budget" else "reasoning protocol unsupported for this model/prompt"});
+        },
+        .no_mask, .token_zero => out.schema_proto_active = false,
+    }
+    if (params.has_schema and !params.has_tools and !out.enable_thinking and params.lm.handle != null) {
+        if (!request_arm.resolveReasoningProtocol(
+            allocator,
+            io,
+            params.lm.handle != null,
+            params.lm,
+            params.tok,
+            params.chat_config,
+            out.ids,
+            &out.schema_proto,
+            false,
+        )) {
+            out.schema_proto = rp_mod.Protocol.jsonOnly();
+        }
+        out.schema_proto_active = true;
+    }
+}
+
+pub const ThoughtResumeInput = struct {
+    render_config: *const chat_mod.ChatConfig,
+    tool_choice_instruction: ?[]const u8,
+    effort: ?[]const u8,
+    stops: []const []const u8,
+    allow_parallel: bool,
+};
+
+pub const AdmitArmParams = struct {
+    route: []const u8,
+    is_anthropic: bool = false,
+    lm: *LoadedModel,
+    tok: *const Tokenizer,
+    config: *const model_mod.ModelConfig,
+    /// Null on `/v1/completions` (no chat template, `noneEnd`, `ThinkBound`, or `CallForce`).
+    chat_config: ?*const chat_mod.ChatConfig = null,
+    /// Prompt messages for media placement and `ThoughtResume`; null on `/v1/completions`.
+    messages: ?[]const chat_mod.Message = null,
+    /// Owned prompt ids; `prepareRequestMedia` may replace the slice in place when media expands.
+    prompt_ids: *[]u32,
+    /// Refuse zero-token prompts with 400 (`EMPTY_PROMPT_MSG`) before admission (`/v1/completions`).
+    reject_empty_prompt: bool = false,
+    max_tokens: u32,
+    /// True when the client explicitly passed `max_tokens`/`max_output_tokens` (controls cut header).
+    client_max_tokens: bool,
+    sampling: sampler.SamplingParams,
+    eos_slice: []const u32,
+    kv_quant_override: ?trunk.KVQuantConfig = null,
+    enable_drafter: bool,
+    enable_mtp: bool,
+    req_id: u64,
+    log_admitted: bool = true,
+    grammar_schema: ?std.json.Value = null,
+    /// Must outlive `ArmedRequest` (referenced by `SchemaConstraint.deferWithProtocol`).
+    schema_proto: ?*const rp_mod.Protocol = null,
+    has_tools: bool = false,
+    tools_json: ?[]const u8 = null,
+    tool_choice: tool_calls_mod.ToolChoice = .auto,
+    enable_thinking: bool = false,
+    reasoning_budget: i32 = -1,
+    continue_final: bool = false,
+    thought_resume: ?ThoughtResumeInput = null,
+};
+
+pub const SlotMedia = struct {
+    deferred: ?*vision_queue.DeferredMedia,
+    mrope: request_media.MropeData,
+};
+
+/// Admitted and armed per-request generation state.
+///
+/// MUST NOT BE MOVED after `admitAndArm` returns `true`: `sampling.constraint`,
+/// `sampling.think_bound`, and `sampling.call_force` point into fields stored inline here.
+pub const ArmedRequest = struct {
+    media: request_media.PreparedMedia = .{},
+    effective_ctx: u32 = 0,
+    effective_max_tokens: u32 = 0,
+    enable_mtp: bool = false,
+    sampling: sampler.SamplingParams = .{},
+    none_end: request_policy.NoneEnd = .{ .eos_ids = &.{}, .owned = false },
+    schema_constraint: decode_constraints.SchemaConstraint = undefined,
+    schema_constraint_init: bool = false,
+    think_bound: ?decode_constraints.ThinkBound = null,
+    surface_budget: i32 = -1,
+    call_force: ?decode_constraints.CallForce = null,
+    thought: generation_stream.ThoughtResume = undefined,
+    has_thought: bool = false,
+
+    pub fn deinit(self: *ArmedRequest, allocator: std.mem.Allocator) void {
+        if (self.call_force) |*cf| {
+            cf.deinit(allocator);
+            self.call_force = null;
+        }
+        if (self.think_bound) |tb| {
+            allocator.free(tb.forced);
+            self.think_bound = null;
+        }
+        self.none_end.deinit(allocator);
+        self.none_end = .{ .eos_ids = &.{}, .owned = false };
+        if (self.schema_constraint_init) {
+            self.schema_constraint.deinit();
+            self.schema_constraint_init = false;
+        }
+        self.media.deinit(allocator);
+    }
+
+    pub fn eosIds(self: *const ArmedRequest) []const u32 {
+        return self.none_end.eos_ids;
+    }
+
+    pub fn thoughtPtr(self: *const ArmedRequest) ?*const generation_stream.ThoughtResume {
+        return if (self.has_thought) &self.thought else null;
+    }
+
+    /// Transfer deferred vision and M-RoPE ownership to the scheduler slot at submit time.
+    pub fn takeMediaForSlot(self: *ArmedRequest) SlotMedia {
+        const d = self.media.deferred;
+        self.media.deferred = null;
+        const m = self.media.mrope;
+        self.media.mrope = .{};
+        return .{ .deferred = d, .mrope = m };
+    }
+};
+
+/// Run the shared request admit-and-arm tail in place on `out`:
+/// media preparation, empty-prompt/context-overflow checks, `max_tokens` clamping,
+/// `--max-mtp-ctx` gating, attention memory precheck, grammar schema masking,
+/// `tool_choice: "none"` EOS arming, `ThinkBound` / `CallForce` arming, and `ThoughtResume`.
+///
+/// Returns `false` once an HTTP error response has been written to `stream`.
+/// The caller always owns `out.deinit(allocator)` (safe on both `true` and `false`).
+pub fn admitAndArm(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    params: AdmitArmParams,
+    out: *ArmedRequest,
+) !bool {
+    out.deinit(allocator);
+    out.* = .{};
+
+    const effective_ctx = bills_mlx.getEffectiveContextLength(params.config);
+    out.effective_ctx = effective_ctx;
+
+    if (params.messages) |msgs| {
+        switch (try request_media.prepareRequestMedia(allocator, params.lm, msgs, params.prompt_ids, effective_ctx)) {
+            .ready => |r| out.media = r,
+            .refused => |fault| {
+                log.warn("POST {s} -> {d} ({s})\n", .{ params.route, fault.code(), fault.text() });
+                try sendMediaFault(allocator, stream, params.is_anthropic, fault);
+                return false;
+            },
+        }
+    }
+
+    const prompt_ids = params.prompt_ids.*;
+    if (params.reject_empty_prompt and prompt_ids.len == 0) {
+        log.warn("POST {s} -> 400 (prompt tokenizes to zero tokens)\n", .{params.route});
+        try sendInvalidRequest(allocator, stream, params.is_anthropic, generation_stream.EMPTY_PROMPT_MSG);
+        return false;
+    }
+
+    if (prompt_ids.len > effective_ctx) {
+        log.warn("POST {s} -> 400 (prompt {d} tokens exceeds ctx_size {d})\n", .{ params.route, prompt_ids.len, effective_ctx });
+        http.countRejected();
+        var ovf_buf: [224]u8 = undefined;
+        const msg = generation_stream.contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx, bills_policy.contextKvHold(params.config));
+        try sendInvalidRequest(allocator, stream, params.is_anthropic, msg);
+        return false;
+    }
+
+    out.enable_mtp = request_admission.admitMtpForCtx(params.enable_mtp, prompt_ids.len);
+
+    // Clamp max_tokens first: the memory guard bills the reserved generation headroom.
+    out.effective_max_tokens = request_policy.clampMaxTokensFor(
+        stream,
+        params.max_tokens,
+        params.client_max_tokens,
+        prompt_ids.len,
+        effective_ctx,
+    );
+
+    const bill_head = request_admission.requestBillsMtpHead(
+        params.enable_drafter,
+        out.enable_mtp,
+        params.lm.dflash != null,
+        request_admission.mtpCapable(params.lm),
+        .{
+            .repeat_penalty = params.sampling.repeat_penalty,
+            .presence_penalty = params.sampling.presence_penalty,
+            .frequency_penalty = params.sampling.frequency_penalty,
+        },
+    );
+    if (!try request_admission.checkAttentionMemory(
+        allocator,
+        stream,
+        prompt_ids,
+        out.effective_max_tokens,
+        params.config,
+        params.lm,
+        params.is_anthropic,
+        params.kv_quant_override,
+        prefill_plan.visionPrefillUnchunked(out.media.deferred != null),
+        bill_head,
+        out.media.deferred,
+    )) return false;
+
+    if (params.log_admitted) {
+        log.info("  prompt={d} tokens, max_gen={d}, ctx={d} req={d}\n", .{ prompt_ids.len, out.effective_max_tokens, effective_ctx, params.req_id });
+    }
+
+    out.sampling = params.sampling;
+
+    if (params.grammar_schema) |sv| {
+        if (params.has_tools) {
+            log.info("[grammar] skipped JSON schema mask while tools are available (tool calls must remain reachable)\n", .{});
+        } else {
+            const tb = try params.lm.grammarTokenBytes(allocator, stream.io);
+            if (out.schema_constraint.initFromValue(allocator, sv, tb)) {
+                out.schema_constraint_init = true;
+                var deferred = false;
+                if (params.schema_proto) |proto| {
+                    out.schema_constraint.deferWithProtocol(proto);
+                    deferred = proto.startState().phase != .json_body;
+                }
+                out.schema_constraint.constraint.row_masks = request_admission.rowMaskedDrafter(params.lm);
+                out.sampling.constraint = &out.schema_constraint.constraint;
+                if (deferred) {
+                    log.info("[grammar] deferring JSON schema until the reasoning boundary (vocab={d}, mask={d}b)\n", .{ tb.bytes.len, out.schema_constraint.mask_buf.len });
+                } else {
+                    log.info("[grammar] enforcing JSON schema from token 0 (vocab={d}, mask={d}b)\n", .{ tb.bytes.len, out.schema_constraint.mask_buf.len });
+                }
+            } else |err| {
+                log.warn("[grammar] schema parse failed ({s}); falling back to prompt-only enforcement\n", .{@errorName(err)});
+            }
+        }
+    }
+
+    if (params.chat_config) |cc| {
+        out.none_end = try request_policy.noneEndFor(allocator, params.lm.handle != null, params.tok, cc, params.tool_choice, params.eos_slice);
+        out.think_bound = request_arm.armThinkBound(allocator, params.lm.handle != null, params.lm.chat_config, params.tok, prompt_ids, params.enable_thinking, params.reasoning_budget);
+        if (out.think_bound) |*tb| out.sampling.think_bound = tb;
+        out.surface_budget = if (out.think_bound != null) -1 else params.reasoning_budget;
+        out.call_force = if (params.has_tools and params.lm.handle != null and !params.continue_final)
+            request_arm.armCallForce(allocator, params.tok, cc, prompt_ids, params.enable_thinking, params.tool_choice, params.tools_json)
+        else
+            null;
+        if (out.call_force) |*cf| out.sampling.call_force = cf;
+    } else {
+        out.none_end = .{ .eos_ids = params.eos_slice, .owned = false };
+        out.surface_budget = params.reasoning_budget;
+    }
+
+    if (params.thought_resume) |tr| {
+        out.thought = .{
+            .chat_config = tr.render_config,
+            .messages = params.messages orelse &.{},
+            .tools_json = if (params.has_tools) params.tools_json else null,
+            .tool_choice_instruction = tr.tool_choice_instruction,
+            .enable_thinking = params.enable_thinking,
+            .effort = tr.effort,
+            .stops = tr.stops,
+            .has_tools = params.has_tools,
+            .allow_parallel = tr.allow_parallel,
+            .tool_choice = if (params.has_tools) params.tool_choice else .auto,
+            .kept = generation_stream.ThoughtResume.keptFor(params.continue_final, out.media.chain.len > 0, out.sampling.constraint != null),
+        };
+        out.has_thought = true;
+    }
+
+    return true;
+}
+
+// ── Tests ──
+
+const testing = std.testing;
+const server_state = @import("server_state.zig");
+
+fn runAdmitTestConn(is_anthropic: bool, wire: *http_conn.TestWire) void {
+    wire.conn.api = if (is_anthropic) .anthropic else .openai;
+}
+
+test "request_ingress.parseBodyObject preserves OpenAI vs Anthropic 400 envelopes" {
+    const a = testing.allocator;
+    const cases = [_]struct { body: []const u8, needle: []const u8 }{
+        .{ .body = "{not-json", .needle = "Invalid JSON in request body" },
+        .{ .body = "[]", .needle = "Request body must be a JSON object" },
+        .{ .body = "{\"model\":\"a\",\"model\":\"b\"}", .needle = request_model.duplicate_model_message },
+    };
+    for ([_]bool{ false, true }) |is_anthropic| {
+        for (cases) |c| {
+            var wire: http_conn.TestWire = undefined;
+            try wire.init();
+            defer wire.deinit();
+            runAdmitTestConn(is_anthropic, &wire);
+
+            const parsed = try parseBodyObject(a, &wire.conn, c.body, if (is_anthropic) "/v1/messages" else "/v1/chat/completions", is_anthropic);
+            try testing.expect(parsed == null);
+            var buf: [2048]u8 = undefined;
+            const raw = wire.read(&buf);
+            try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 "));
+            try testing.expect(std.mem.indexOf(u8, raw, c.needle) != null);
+            if (is_anthropic) {
+                try testing.expect(std.mem.indexOf(u8, raw, "\"type\":\"error\"") != null);
+            } else {
+                try testing.expect(std.mem.indexOf(u8, raw, "\"param\":null") != null);
+            }
+        }
+    }
+}
+
+test "request_ingress.admitAndArm enforces empty-prompt, context overflow, max_tokens clamp, and MTP ctx ceiling" {
+    const a = testing.allocator;
+    const saved_ctx = server_state.server_config.max_context_size;
+    defer server_state.server_config.max_context_size = saved_ctx;
+    server_state.server_config.max_context_size = 16;
+
+    const reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    const lm = try reg.registerStub("stub", "/m/stub", 1);
+    var cfg: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .num_attention_heads = 0 };
+    var tok: Tokenizer = undefined;
+
+    // 1. Empty prompt rejected on completions surface.
+    {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        var ids = try a.alloc(u32, 0);
+        defer a.free(ids);
+        var armed: ArmedRequest = .{};
+        defer armed.deinit(a);
+        const ok = try admitAndArm(a, &wire.conn, .{
+            .route = "/v1/completions",
+            .lm = lm,
+            .tok = &tok,
+            .config = &cfg,
+            .prompt_ids = &ids,
+            .reject_empty_prompt = true,
+            .max_tokens = 8,
+            .client_max_tokens = true,
+            .sampling = .{},
+            .eos_slice = &.{},
+            .enable_drafter = false,
+            .enable_mtp = false,
+            .req_id = 1,
+            .log_admitted = false,
+        }, &armed);
+        try testing.expect(!ok);
+        var buf: [2048]u8 = undefined;
+        const raw = wire.read(&buf);
+        try testing.expect(std.mem.indexOf(u8, raw, generation_stream.EMPTY_PROMPT_MSG) != null);
+    }
+
+    // 2. Context overflow rejected in both OpenAI and Anthropic envelopes.
+    for ([_]bool{ false, true }) |is_anthropic| {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        runAdmitTestConn(is_anthropic, &wire);
+        var ids = try a.alloc(u32, 20);
+        defer a.free(ids);
+        @memset(ids, 1);
+        var armed: ArmedRequest = .{};
+        defer armed.deinit(a);
+        const ok = try admitAndArm(a, &wire.conn, .{
+            .route = if (is_anthropic) "/v1/messages" else "/v1/chat/completions",
+            .is_anthropic = is_anthropic,
+            .lm = lm,
+            .tok = &tok,
+            .config = &cfg,
+            .prompt_ids = &ids,
+            .max_tokens = 8,
+            .client_max_tokens = true,
+            .sampling = .{},
+            .eos_slice = &.{},
+            .enable_drafter = false,
+            .enable_mtp = false,
+            .req_id = 2,
+            .log_admitted = false,
+        }, &armed);
+        try testing.expect(!ok);
+        var buf: [2048]u8 = undefined;
+        const raw = wire.read(&buf);
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 "));
+        if (is_anthropic) {
+            try testing.expect(std.mem.indexOf(u8, raw, "\"type\":\"error\"") != null);
+        } else {
+            try testing.expect(std.mem.indexOf(u8, raw, "\"param\":null") != null);
+        }
+    }
+
+    // 3. Valid prompt admits, clamps max_tokens, stamps cut header, and preserves EOS slice.
+    {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        var ids = try a.alloc(u32, 10);
+        defer a.free(ids);
+        @memset(ids, 1);
+        const eos = [_]u32{ 151645 };
+        var armed: ArmedRequest = .{};
+        defer armed.deinit(a);
+        const ok = try admitAndArm(a, &wire.conn, .{
+            .route = "/v1/completions",
+            .lm = lm,
+            .tok = &tok,
+            .config = &cfg,
+            .prompt_ids = &ids,
+            .max_tokens = 100,
+            .client_max_tokens = true,
+            .sampling = .{ .temperature = 0.5 },
+            .eos_slice = &eos,
+            .enable_drafter = false,
+            .enable_mtp = false,
+            .req_id = 3,
+            .log_admitted = false,
+        }, &armed);
+        try testing.expect(ok);
+        try testing.expectEqual(@as(u32, 16), armed.effective_ctx);
+        try testing.expectEqual(@as(u32, 6), armed.effective_max_tokens);
+        try testing.expectEqualSlices(u32, &eos, armed.eosIds());
+        try testing.expectEqual(@as(f32, 0.5), armed.sampling.temperature);
+        try testing.expectEqualStrings("100 -> 6", wire.conn.max_tokens_cut[0..wire.conn.max_tokens_cut_len]);
+        try testing.expect(armed.thoughtPtr() == null);
+    }
+}

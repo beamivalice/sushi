@@ -1,15 +1,16 @@
 //! The HTTP protocol primitives of the server: the bind address, API envelope
-//! selection, debug body logging, error envelopes, and the JSON string escape
-//! every body goes through. Connection I/O and response writers live in
-//! `http_conn.zig`; no request is interpreted here.
+//! selection, debug body logging, and error envelopes. Connection I/O and
+//! response writers live in `http_conn.zig`, and JSON escaping lives in
+//! `json_text.zig`; no request is interpreted here.
 const json_text = @import("json_text.zig");
-const utf8_seq = @import("utf8_seq.zig");
-const reply_tags = @import("reply_tags.zig");
 const instr = @import("metrics.zig");
 const log = @import("log.zig");
 const server_state = @import("server_state.zig");
 const std = @import("std");
 const testing = std.testing;
+
+/// Thin re-export for callers outside the HTTP surface (e.g. `prefix_cache_admin.zig`).
+pub const jsonEscape = json_text.jsonEscape;
 
 /// The error envelope a request's API takes: OpenAI's `{"error":{...}}` or Anthropic's `{"type":"error",...}`.
 pub const Api = enum { openai, anthropic };
@@ -253,7 +254,7 @@ pub const ErrorEnvelope = struct {
 
     /// The body of a non-streaming answer on the request's API.
     pub fn body(self: ErrorEnvelope, allocator: std.mem.Allocator, api: Api) ![]u8 {
-        const esc = try jsonEscape(allocator, self.message);
+        const esc = try json_text.jsonEscape(allocator, self.message);
         defer allocator.free(esc);
         var code_buf: [16]u8 = undefined;
         return switch (api) {
@@ -268,9 +269,9 @@ pub const ErrorEnvelope = struct {
 
     /// The terminal frame of a refused Responses WebSocket turn: a client ends the turn on `"type":"error"`.
     pub fn wsFrame(self: ErrorEnvelope, allocator: std.mem.Allocator) ![]u8 {
-        const esc_code = try jsonEscape(allocator, self.types.openai);
+        const esc_code = try json_text.jsonEscape(allocator, self.types.openai);
         defer allocator.free(esc_code);
-        const esc_msg = try jsonEscape(allocator, self.message);
+        const esc_msg = try json_text.jsonEscape(allocator, self.message);
         defer allocator.free(esc_msg);
         return std.fmt.allocPrint(allocator,
             \\{{"type":"error","status":{d},"error":{{"code":{s},"message":{s}}}}}
@@ -280,7 +281,7 @@ pub const ErrorEnvelope = struct {
     /// The terminal SSE frame of the OpenAI dialects, with a `finish_reason: "error"` choice in the surface's own chunk
     /// shape (chat's `delta`, completions' `text`) so a chunk-only client terminates.
     pub fn openaiStreamFrame(self: ErrorEnvelope, allocator: std.mem.Allocator, text_chunk: bool) ![]u8 {
-        const esc = try jsonEscape(allocator, self.message);
+        const esc = try json_text.jsonEscape(allocator, self.message);
         defer allocator.free(esc);
         const choice = if (text_chunk) "\"text\":\"\",\"logprobs\":null" else "\"delta\":{}";
         var code_buf: [16]u8 = undefined;
@@ -296,7 +297,7 @@ pub const ErrorEnvelope = struct {
 
     /// The `/v1/responses` terminal `error` event payload (`sendResponsesEvent` adds `sequence_number`).
     pub fn responsesStreamEvent(self: ErrorEnvelope, allocator: std.mem.Allocator) ![]u8 {
-        const esc = try jsonEscape(allocator, self.message);
+        const esc = try json_text.jsonEscape(allocator, self.message);
         defer allocator.free(esc);
         return std.fmt.allocPrint(allocator,
             \\{{"type":"error","code":"{s}","message":{s},"param":null}}
@@ -333,53 +334,6 @@ pub fn statusCode(status: []const u8) u32 {
     return std.fmt.parseInt(u32, status[0..@min(status.len, 3)], 10) catch 500;
 }
 
-/// THE JSON string escaper for every response body. Every string here is model bytes
-/// somewhere and a token is a BPE fragment, so invalid UTF-8 is sanitized INSIDE the
-/// escaper (one U+FFFD per bad sequence); valid input passes through byte for byte.
-pub fn jsonEscape(allocator: std.mem.Allocator, generated: []const u8) ![]const u8 {
-    const bare = try reply_tags.withoutLead(allocator, generated);
-    defer if (bare) |b| allocator.free(b);
-    const input = bare orelse generated;
-    if (std.unicode.utf8ValidateSlice(input)) return jsonEscapeValid(allocator, input);
-    const clean = try utf8_seq.utf8Sanitize(allocator, input);
-    defer allocator.free(clean);
-    return jsonEscapeValid(allocator, clean);
-}
-
-pub const EscapedText = struct { slice: []const u8, owned: bool };
-
-pub fn jsonEscapeOrEmpty(allocator: std.mem.Allocator, text: []const u8) EscapedText {
-    const s = jsonEscape(allocator, text) catch return .{ .slice = "\"\"", .owned = false };
-    return .{ .slice = s, .owned = true };
-}
-
-fn jsonEscapeValid(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-    var result = std.ArrayList(u8).empty;
-    errdefer result.deinit(allocator);
-
-    try result.append(allocator, '"');
-    for (input) |c| {
-        switch (c) {
-            '"' => try result.appendSlice(allocator, "\\\""),
-            '\\' => try result.appendSlice(allocator, "\\\\"),
-            '\n' => try result.appendSlice(allocator, "\\n"),
-            '\r' => try result.appendSlice(allocator, "\\r"),
-            '\t' => try result.appendSlice(allocator, "\\t"),
-            else => {
-                if (c < 0x20) {
-                    var esc_buf: [6]u8 = undefined;
-                    const s = std.fmt.bufPrint(&esc_buf, "\\u{x:0>4}", .{c}) catch unreachable;
-                    try result.appendSlice(allocator, s);
-                } else {
-                    try result.append(allocator, c);
-                }
-            },
-        }
-    }
-    try result.append(allocator, '"');
-    return result.toOwnedSlice(allocator);
-}
-
 test "ipIsLoopback exempts local addresses only" {
     // IPv4 loopback (whole 127.0.0.0/8) is exempt; a LAN address is not.
     try std.testing.expect(ipIsLoopback(.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }));
@@ -412,53 +366,6 @@ test "debug body log bounds BINARY but never truncates text (multipart PNG class
     try testing.expectEqual(@as(usize, buf.len), bodyPreview(&buf, big).len);
     var huge: [BODY_LOG_LIMIT * 2]u8 = undefined;
     try testing.expectEqual(@as(usize, BODY_LOG_LIMIT), bodyPreview(&huge, big).len);
-}
-
-test "jsonEscape basic string" {
-    const allocator = testing.allocator;
-    const result = try jsonEscape(allocator, "hello");
-    defer allocator.free(result);
-    try testing.expectEqualStrings("\"hello\"", result);
-}
-
-test "jsonEscape special characters" {
-    const allocator = testing.allocator;
-    const result = try jsonEscape(allocator, "line1\nline2\t\"quoted\"\\back");
-    defer allocator.free(result);
-    try testing.expectEqualStrings("\"line1\\nline2\\t\\\"quoted\\\"\\\\back\"", result);
-}
-
-test "jsonEscape control characters" {
-    const allocator = testing.allocator;
-    const input = &[_]u8{ 0x01, 0x02 };
-    const result = try jsonEscape(allocator, input);
-    defer allocator.free(result);
-    try testing.expectEqualStrings("\"\\u0001\\u0002\"", result);
-}
-
-test "jsonEscape empty string" {
-    const allocator = testing.allocator;
-    const result = try jsonEscape(allocator, "");
-    defer allocator.free(result);
-    try testing.expectEqualStrings("\"\"", result);
-}
-
-test "jsonEscapeOrEmpty: escaping an empty string is OWNED (leak class 2026-07-19)" {
-    // Regression: escaping "" produces an allocated "\"\"", which must be
-    // flagged `owned = true` so the caller frees it. An earlier `eql(s, "\"\"")`
-    // check confused a freshly-allocated empty escape with the static fallback,
-    // leaking 2 bytes on every all-reasoning response.
-    const a = std.testing.allocator;
-    const empty = jsonEscapeOrEmpty(a, "");
-    try std.testing.expect(empty.owned);
-    try std.testing.expectEqualStrings("\"\"", empty.slice);
-    a.free(empty.slice);
-
-    // OOM path must still fall back to the static "\"\"" with owned = false.
-    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    const oom = jsonEscapeOrEmpty(failing.allocator(), "anything");
-    try std.testing.expect(!oom.owned);
-    try std.testing.expectEqualStrings("\"\"", oom.slice);
 }
 
 test "resolveBind: the port is the flag's, else the settings file's, else 12345" {
@@ -551,26 +458,4 @@ test "an error envelope is the same bytes in every frame and API" {
     const class = try refused.body(a, .anthropic);
     defer a.free(class);
     try testing.expectEqualStrings("{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"gone\"}}", class);
-}
-
-test "http.jsonEscape and json_text survive bytes that are not valid UTF-8" {
-    const a = std.testing.allocator;
-    const cases = [_][]const u8{
-        "near\xe8\x91\xe4\xb8\x89 in",
-        "\xff\xfe",
-        "tail\xf0\x9f",
-    };
-    for (cases) |bad| {
-        const a1 = try jsonEscape(a, bad);
-        defer a.free(a1);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(a1));
-
-        var buf = std.ArrayList(u8).empty;
-        defer buf.deinit(a);
-        try json_text.appendJsonString(a, &buf, bad);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(buf.items));
-    }
-    const good = try jsonEscape(a, "héllo \u{1F600}");
-    defer a.free(good);
-    try std.testing.expectEqualStrings("\"héllo \u{1F600}\"", good);
 }

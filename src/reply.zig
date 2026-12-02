@@ -10,7 +10,7 @@ const tool_schema = @import("tool_schema.zig");
 const server_state = @import("server_state.zig");
 const log = @import("log.zig");
 const stop_seq_mod = @import("stop_sequences.zig");
-const http = @import("http.zig");
+const json_text = @import("json_text.zig");
 
 /// Finish reason for a response whose generated text yielded tool calls.
 /// A TRUNCATED generation ("length": max_tokens or the request timeout) must
@@ -154,7 +154,7 @@ pub const Declined = struct {
 /// The details object that names a declined call, owned.
 pub fn declinedObject(allocator: std.mem.Allocator, d: Declined) ![]u8 {
     const name = d.name orelse return allocator.dupe(u8, "{\"type\":\"" ++ tool_call_cut ++ "\"}");
-    const escaped = try http.jsonEscape(allocator, name);
+    const escaped = try json_text.jsonEscape(allocator, name);
     defer allocator.free(escaped);
     return std.fmt.allocPrint(allocator, "{{\"type\":\"" ++ tool_call_cut ++ "\",\"name\":{s}}}", .{escaped});
 }

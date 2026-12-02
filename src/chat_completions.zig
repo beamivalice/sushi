@@ -4,22 +4,18 @@ const std = @import("std");
 const http = @import("http.zig");
 const http_conn = @import("http_conn.zig");
 const server_state = @import("server_state.zig");
-const request_model = @import("request_model.zig");
 const request_parse = @import("request_parse.zig");
 const request_fields = @import("request_fields.zig");
 const request_arm = @import("request_arm.zig");
 const request_policy = @import("request_policy.zig");
 const request_media = @import("request_media.zig");
 const request_admission = @import("request_admission.zig");
+const request_ingress = @import("request_ingress.zig");
 const generation_stream = @import("generation_stream.zig");
 const stream_pump = @import("stream_pump.zig");
 const reply_mod = @import("reply.zig");
 const reply_stream = @import("reply_stream.zig");
 const tool_progress = @import("tool_progress.zig");
-const bills_policy = @import("bills_policy.zig");
-const bills_mlx = @import("bills_mlx.zig");
-const prefill_plan = @import("prefill_plan.zig");
-const expert_plan = @import("expert_plan.zig");
 const effort_mod = @import("effort.zig");
 const decode_constraints = @import("decode_constraints.zig");
 const rp_mod = @import("reasoning_protocol.zig");
@@ -73,37 +69,11 @@ pub fn handleChatCompletions(
     const tok = lm.tokenizer.?;
     const chat_config = lm.chat_config.?;
     const config = lm.config.?;
-    // Parse JSON body
-    const parsed = switch (try request_model.parseBodyObject(allocator, body)) {
-        .ok => |doc| doc,
-        .duplicate_model => {
-            log.warn("POST /v1/chat/completions -> 400 (duplicate top-level model key)\n", .{});
-            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
-            return;
-        },
-        .invalid_json => {
-            log.warn("POST /v1/chat/completions -> 400 (invalid JSON)\n", .{});
-            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
-            return;
-        },
-        .not_object => {
-            log.warn("POST /v1/chat/completions -> 400 (body is not a JSON object)\n", .{});
-            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
-            return;
-        },
-    };
+    const parsed = (try request_ingress.parseBodyObject(allocator, stream, body, "/v1/chat/completions", false)) orelse return;
     defer parsed.deinit();
     const root = parsed.object;
 
-    var fault_buf: [384]u8 = undefined;
-    const req = switch (request_fields.check(.chat, &fault_buf, root)) {
-        .fault => |reason| {
-            log.warn("POST /v1/chat/completions -> 400 ({s})\n", .{reason});
-            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
-            return;
-        },
-        .ok => |c| c,
-    };
+    const req = (try request_ingress.checkFields(.chat, allocator, stream, root, "/v1/chat/completions", false)) orelse return;
 
     // The messages and the tools are read with numbers as spelled (`request_parse.parseSpelled`).
     const spelled = try request_parse.parseSpelled(allocator, body);
@@ -315,40 +285,10 @@ pub fn handleChatCompletions(
     const reasoning_budget: i32 = thinking.budget;
     const template_effort = thinking.template;
 
-    // Wave 1.A: per-request KV-quant override. When unset, falls back to the
-    // process-level --kv-quant default carried on the scheduler. Cross-scheme
-    // hot-prefix-cache hits never happen — entries record their scheme and
-    // findBestMatch filters on it.
     const kv_quant_override = request_parse.parseKvQuantOverride(root);
 
-    // Parse enable_drafter: per-request override of the --drafter default.
-    // Auto-disabled when:
-    //   - the server didn't load a drafter (`default_drafter == null`)
-    //   - hybrid SSM architecture (the drafter would hit the SSM-state issue on
-    //     the verify forward).
-    // Tools do NOT disable the drafter.
-    // Plan 05: per-model drafter — when a drafter is loaded for this model,
-    // requests default to ON unless the target is MoE (where verify-forward
-    // routing penalty overwhelms the win). Per-request `enable_drafter` JSON
-    // overrides either way.
-    const lm_default_enable_drafter: bool = lm.dflash != null;
-    var enable_drafter: bool = req.flag("enable_drafter") orelse lm_default_enable_drafter;
-    if (enable_drafter and lm.dflash == null) {
-        enable_drafter = false; // no drafter loaded; quietly fall through
-    }
-    // Qwen native MTP head: defaults ON whenever the model loaded one (the
-    // sidecar only loads when it binds to this trunk; MoE mirrors the
-    // drafter caution). Priority DFlash > MTP at
-    // dispatch (`requestSpecModes`). The trained head holds ~73%
-    // per-draft acceptance even on fully novel content.
-    const allow_batch_mtp = req.flag("enable_batch_mtp") orelse true;
-    if (expert_plan.mtpRefusal(config.expert_streaming, req.flag("enable_mtp") orelse false, lm.mtp != null)) |why| {
-        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", why, 400);
-        return;
-    }
-    var enable_mtp: bool = req.flag("enable_mtp") orelse
-        request_admission.defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), bills_policy.forceMtpFor(config), request_admission.nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head);
-    if (enable_mtp and lm.mtp == null) enable_mtp = false;
+    if (!try request_ingress.checkMtpAllowed(allocator, stream, config, lm, req.flag("enable_mtp"))) return;
+    const spec_flags = request_ingress.resolveSpecFlags(config, lm, req.flag("enable_drafter"), req.flag("enable_mtp"), req.flag("enable_batch_mtp"));
 
     // Log the request
     const last_msg = messages.items[messages.items.len - 1];
@@ -369,188 +309,93 @@ pub fn handleChatCompletions(
     }
     const tools_len = if (tools_json) |tj| tj.len else 0;
 
-    // Format chat template: Jinja render + BPE tokenize, threading
-    // `tools_json` + `tool_choice_instruction` through.
-    //
-    // Phase 4 instrumentation + Iteration 2 cache: time the render+tokenize
-    // step.
-    // Continuation is EXPLICIT on this surface (`continue_final_message`, the
-    // spelling vLLM uses). It cannot be implied by a trailing assistant
-    // message the way /v1/messages implies it: agent frameworks legitimately
-    // POST assistant-last history here and expect a fresh turn, and turning
-    // that into a prefill would change what every one of them gets back.
+    // Continuation is explicit on chat (`continue_final_message`).
     const continue_final = continueFinalMessageRequested(req, messages.items);
     var tokenize_sw = Stopwatch.init(stream.io);
     const render_config = request_policy.renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.preserve_thinking_flag, config.overrides.preserve_thinking);
-    var prompt_ids_raw = request_policy.cachedFormatChat(allocator, stream.io, lm, tok, &render_config, messages.items, tools_json, tool_choice_instruction, enable_thinking, template_effort, continue_final) catch |err| return generation_stream.sendGenerationError(allocator, stream, err, .openai);
-    var prompt_ids_owned = true;
-    defer if (prompt_ids_owned) allocator.free(prompt_ids_raw);
-    var schema_proto: rp_mod.Protocol = undefined;
-    var schema_proto_active = false;
-    if (grammar_schema_val != null and !has_tools and enable_thinking and reasoning_budget < 0) {
-        schema_proto_active = request_arm.resolveReasoningProtocol(allocator, stream.io, lm.handle != null, lm, tok, chat_config, prompt_ids_raw, &schema_proto, true);
-    }
-    switch (request_policy.schemaMasksThinking(
-        grammar_schema_val != null,
-        has_tools,
-        enable_thinking,
-        reasoning_budget >= 0,
-        schema_proto_active,
-    )) {
-        .deferred => {},
-        .fallback_thinking_off => {
-            schema_proto_active = false;
-            allocator.free(prompt_ids_raw);
-            prompt_ids_owned = false;
-            enable_thinking = false;
-            prompt_ids_raw = request_policy.cachedFormatChat(allocator, stream.io, lm, tok, &render_config, messages.items, tools_json, tool_choice_instruction, false, template_effort, continue_final) catch |err| return generation_stream.sendGenerationError(allocator, stream, err, .openai);
-            prompt_ids_owned = true;
-            log.info("[grammar] {s}; rerendered with thinking off\n", .{if (reasoning_budget >= 0) "finite reasoning budget" else "reasoning protocol unsupported for this model/prompt"});
-        },
-        .no_mask, .token_zero => schema_proto_active = false,
-    }
-    if (grammar_schema_val != null and !has_tools and !enable_thinking and lm.handle != null) {
-        if (!request_arm.resolveReasoningProtocol(allocator, stream.io, lm.handle != null, lm, tok, chat_config, prompt_ids_raw, &schema_proto, false)) {
-            schema_proto = rp_mod.Protocol.jsonOnly();
-        }
-        schema_proto_active = true;
-    }
+    var rendered: request_ingress.RenderedPrompt = .{};
+    defer rendered.deinit(allocator);
+    request_ingress.renderPromptWithSchema(allocator, stream.io, .{
+        .lm = lm,
+        .tok = tok,
+        .chat_config = chat_config,
+        .render_config = &render_config,
+        .messages = messages.items,
+        .tools_json = tools_json,
+        .tool_choice_instruction = tool_choice_instruction,
+        .enable_thinking = enable_thinking,
+        .effort = template_effort,
+        .continue_final = continue_final,
+        .has_schema = grammar_schema_val != null,
+        .has_tools = has_tools,
+        .reasoning_budget = reasoning_budget,
+    }, &rendered) catch |err| return generation_stream.sendGenerationError(allocator, stream, err, .openai);
+    enable_thinking = rendered.enable_thinking;
     const tokenize_ns = tokenize_sw.read();
 
     var max_tokens_desc_buf: [request_parse.MAX_TOKENS_DESC_LEN]u8 = undefined;
     const req_id = request_admission.takeRequestId();
     log.info("POST /v1/chat/completions ({d} msgs, max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}, thinking={}, sys={d}b, user={d}b, tools={d}b, tool_msgs={d}) req={d}\n", .{ messages.items.len, request_policy.describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream, enable_thinking, system_chars, user_chars, tools_len, tool_msg_count, req_id });
     log.info("  > \"{s}{s}\"\n", .{ last_msg.content[0..preview_len], if (last_msg.content.len > 80) "..." else "" });
-    if (enable_drafter) {
+    if (spec_flags.enable_drafter) {
         log.info("  drafter=enabled (block_size={d}) req={d}\n", .{ lm.drafter_block_size, req_id });
     }
 
-    // Every message's media, placed and encoded; the slot takes the
-    // embeddings and M-RoPE table at submit, `deinit` frees what it did not.
     const cache_key = request_parse.requestCacheKey(root);
-    var req_media: request_media.PreparedMedia = .{};
-    defer req_media.deinit(allocator);
-    switch (try request_media.prepareRequestMedia(allocator, lm, messages.items, &prompt_ids_raw, bills_mlx.getEffectiveContextLength(config))) {
-        .ready => |r| req_media = r,
-        .refused => |fault| {
-            log.warn("POST /v1/chat/completions -> {d} ({s})\n", .{ fault.code(), fault.text() });
-            try http_conn.sendErrorResponse(allocator, stream, fault.status(), fault.errorType(), fault.text(), fault.code());
-            return;
-        },
-    }
-    const prompt_ids = prompt_ids_raw;
-    enable_mtp = request_admission.admitMtpForCtx(enable_mtp, prompt_ids.len);
-
-    // Enforce context size limit
-    const effective_ctx = bills_mlx.getEffectiveContextLength(config);
-    if (prompt_ids.len > effective_ctx) {
-        log.warn("POST /v1/chat/completions -> 400 (prompt {d} tokens exceeds ctx_size {d})\n", .{ prompt_ids.len, effective_ctx });
-        http.countRejected();
-        var ovf_buf: [224]u8 = undefined;
-        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", generation_stream.contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx, bills_policy.contextKvHold(config)), 400);
-        return;
-    }
-
-    // Clamp max_tokens first: the memory guard bills the reserved generation headroom.
-    const effective_max_tokens = request_policy.clampMaxTokensFor(stream, max_tokens, max_tokens_origin == .client, prompt_ids.len, effective_ctx);
-
-    // Check if attention computation would exceed GPU memory.
-    const bill_head = request_admission.requestBillsMtpHead(enable_drafter, enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), .{ .repeat_penalty = repeat_penalty, .presence_penalty = presence_penalty, .frequency_penalty = frequency_penalty });
-    if (!try request_admission.checkAttentionMemory(allocator, stream, prompt_ids, effective_max_tokens, config, lm, false, kv_quant_override, prefill_plan.visionPrefillUnchunked(req_media.deferred != null), bill_head, req_media.deferred)) return;
-
-    log.info("  prompt={d} tokens, max_gen={d}, ctx={d} req={d}\n", .{ prompt_ids.len, effective_max_tokens, effective_ctx, req_id });
-
-    // Prompt caching: reuse KV cache for shared prefix.
-    // Force invalidation when images are present — image tokens have identical IDs
-    // but different vision embeddings, so prefix matching would reuse stale features.
-    const eos_slice = config.eosTokenSlice();
-
-    var sampling = sampler.SamplingParams{
-        .temperature = temperature,
-        .top_p = top_p,
-        .top_k = top_k,
-        .min_p = req.minP(),
-        .repeat_penalty = repeat_penalty,
-        .presence_penalty = presence_penalty,
-        .frequency_penalty = frequency_penalty,
-        .seed = seed,
-    };
-
-    // Build grammar-constrained sampling state if a JSON schema was supplied.
-    // Lifetime is scoped to this request — the SchemaConstraint must NOT be
-    // moved (the embedded Constraint holds pointers into it).
-    var sc: decode_constraints.SchemaConstraint = undefined;
-    var sc_init = false;
-    defer if (sc_init) sc.deinit();
-
-    if (grammar_schema_val) |sv| {
-        if (has_tools) {
-            log.info("[grammar] skipped JSON schema mask while tools are available (tool calls must remain reachable)\n", .{});
-        } else {
-            const tb = try lm.grammarTokenBytes(allocator, stream.io);
-            if (sc.initFromValue(allocator, sv, tb)) {
-                sc_init = true;
-                var deferred = false;
-                if (schema_proto_active) {
-                    sc.deferWithProtocol(&schema_proto);
-                    deferred = schema_proto.startState().phase != .json_body;
-                }
-                sc.constraint.row_masks = request_admission.rowMaskedDrafter(lm);
-                sampling.constraint = &sc.constraint;
-                if (deferred) {
-                    log.info("[grammar] deferring JSON schema until the reasoning boundary (vocab={d}, mask={d}b)\n", .{ tb.bytes.len, sc.mask_buf.len });
-                } else {
-                    log.info("[grammar] enforcing JSON schema from token 0 (vocab={d}, mask={d}b)\n", .{ tb.bytes.len, sc.mask_buf.len });
-                }
-            } else |err| {
-                log.warn("[grammar] schema parse failed ({s}); falling back to prompt-only enforcement\n", .{@errorName(err)});
-            }
-        }
-    }
-
-    // A decode-time bound owns the budget; the surfaces then deliver the
-    // whole (closed) thought instead of trimming it.
-    const none_end = try request_policy.noneEndFor(allocator, lm.handle != null, tok, chat_config, tool_choice, eos_slice);
-    defer none_end.deinit(allocator);
-    const eos_ids = none_end.eos_ids;
-    var think_bound = request_arm.armThinkBound(allocator, lm.handle != null, lm.chat_config, tok, prompt_ids, enable_thinking, reasoning_budget);
-    defer if (think_bound) |tb| allocator.free(tb.forced);
-    const surface_budget: i32 = if (think_bound != null) -1 else reasoning_budget;
-    if (think_bound) |*tb| sampling.think_bound = tb;
-    var call_force = if (has_tools and lm.handle != null and !continue_final)
-        request_arm.armCallForce(allocator, tok, chat_config, prompt_ids, enable_thinking, tool_choice, tools_json)
-    else
-        null;
-    defer if (call_force) |*cf| cf.deinit(allocator);
-    if (call_force) |*cf| sampling.call_force = cf;
-
-    const thought: ThoughtResume = .{
-        .chat_config = &render_config,
+    var armed: request_ingress.ArmedRequest = .{};
+    defer armed.deinit(allocator);
+    if (!try request_ingress.admitAndArm(allocator, stream, .{
+        .route = "/v1/chat/completions",
+        .lm = lm,
+        .tok = tok,
+        .config = config,
+        .chat_config = chat_config,
         .messages = messages.items,
-        .tools_json = tools_json,
-        .tool_choice_instruction = tool_choice_instruction,
-        .enable_thinking = enable_thinking,
-        .effort = template_effort,
-        .stops = stop_sequences.items,
+        .prompt_ids = &rendered.ids,
+        .max_tokens = max_tokens,
+        .client_max_tokens = max_tokens_origin == .client,
+        .sampling = .{
+            .temperature = temperature,
+            .top_p = top_p,
+            .top_k = top_k,
+            .min_p = req.minP(),
+            .repeat_penalty = repeat_penalty,
+            .presence_penalty = presence_penalty,
+            .frequency_penalty = frequency_penalty,
+            .seed = seed,
+        },
+        .eos_slice = config.eosTokenSlice(),
+        .kv_quant_override = kv_quant_override,
+        .enable_drafter = spec_flags.enable_drafter,
+        .enable_mtp = spec_flags.enable_mtp,
+        .req_id = req_id,
+        .grammar_schema = grammar_schema_val,
+        .schema_proto = rendered.schemaProtoPtr(),
         .has_tools = has_tools,
-        .allow_parallel = allow_parallel_tools,
-        .tool_choice = if (has_tools) tool_choice else .auto,
-        .kept = ThoughtResume.keptFor(continue_final, req_media.chain.len > 0, sampling.constraint != null),
-    };
-    // Hand vision ownership off to the sub-handler, which transfers it to
-    // the slot at submit time.
-    const sub_ve = req_media.deferred;
-    req_media.deferred = null;
-    const sub_mrope = req_media.mrope;
-    req_media.mrope = .{}; // ownership transferred to the sub-handler → slot
+        .tools_json = tools_json,
+        .tool_choice = tool_choice,
+        .enable_thinking = enable_thinking,
+        .reasoning_budget = reasoning_budget,
+        .continue_final = continue_final,
+        .thought_resume = .{
+            .render_config = &render_config,
+            .tool_choice_instruction = tool_choice_instruction,
+            .effort = template_effort,
+            .stops = stop_sequences.items,
+            .allow_parallel = allow_parallel_tools,
+        },
+    }, &armed)) return;
+
+    const prompt_ids = rendered.ids;
+    const slot_media = armed.takeMediaForSlot();
     if (is_stream) {
-        handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_ids, stop_sequences.items, model_name, include_usage, return_progress, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, req_media.chain, cache_key, sub_mrope, kv_quant_override, tokenize_ns, &thought, req_id) catch |err| {
+        handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, include_usage, return_progress, has_tools, tools_json, allow_parallel_tools, enable_thinking, armed.surface_budget, spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, slot_media.deferred, armed.media.chain, cache_key, slot_media.mrope, kv_quant_override, tokenize_ns, armed.thoughtPtr(), req_id) catch |err| {
             log.err("  -> streaming error: {}\n", .{err});
             // One mapping with the non-streaming arm: an HTTP status before the SSE head, an SSE `error` event after.
             generation_stream.sendGenerationError(allocator, stream, err, .openai) catch {};
         };
     } else {
-        handleNonStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_ids, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, req_media.chain, cache_key, sub_mrope, kv_quant_override, tokenize_ns, &thought, req_id) catch |err| {
+        handleNonStreamingGeneration(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, armed.surface_budget, spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, slot_media.deferred, armed.media.chain, cache_key, slot_media.mrope, kv_quant_override, tokenize_ns, armed.thoughtPtr(), req_id) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             generation_stream.sendGenerationError(allocator, stream, err, .openai) catch {};
         };
@@ -676,9 +521,9 @@ pub fn handleNonStreamingGeneration(
                 if (i > 0) try tc_buf.appendSlice(allocator, ",");
                 const tc_id = try io_util.callId(stream.io, allocator, "call");
                 defer allocator.free(tc_id);
-                const escaped_name = try http.jsonEscape(allocator, tc.name);
+                const escaped_name = try json_text.jsonEscape(allocator, tc.name);
                 defer allocator.free(escaped_name);
-                const escaped_args = try http.jsonEscape(allocator, tc.arguments);
+                const escaped_args = try json_text.jsonEscape(allocator, tc.arguments);
                 defer allocator.free(escaped_args);
                 const tc_json = try std.fmt.allocPrint(allocator,
                     \\{{"id":"{s}","type":"function","function":{{"name":{s},"arguments":{s}}}}}
@@ -693,7 +538,7 @@ pub fn handleNonStreamingGeneration(
             var tc_reasoning_allocated = false;
             {
                 if (generation_stream.deliveredReasoning(budget_truncated_reasoning, tc_think_split.reasoning_content)) |reasoning| {
-                    const escaped_reasoning = try http.jsonEscape(allocator, reasoning);
+                    const escaped_reasoning = try json_text.jsonEscape(allocator, reasoning);
                     defer allocator.free(escaped_reasoning);
                     tc_reasoning_json = try std.fmt.allocPrint(allocator, ",\"reasoning_content\":{s}", .{escaped_reasoning});
                     tc_reasoning_allocated = true;
@@ -703,7 +548,7 @@ pub fn handleNonStreamingGeneration(
 
             // The same pre-markup text the stream flushes as a text delta.
             const tc_preamble = tool_reply.preamble;
-            const tc_content_esc = http.jsonEscapeOrEmpty(allocator, tc_preamble);
+            const tc_content_esc = json_text.jsonEscapeOrEmpty(allocator, tc_preamble);
             defer if (tc_content_esc.owned) allocator.free(tc_content_esc.slice);
             const tc_content_json: []const u8 = if (tc_preamble.len > 0) tc_content_esc.slice else "null";
 
@@ -755,7 +600,7 @@ pub fn handleNonStreamingGeneration(
     const think_split = try request_arm.splitConstrainedResponse(reading, allocator, &routed, sampling.constraint, final_text, result.constraint_payload_byte, false, opens_think);
     const content_text = think_split.content;
 
-    const escaped = http.jsonEscapeOrEmpty(allocator, content_text);
+    const escaped = json_text.jsonEscapeOrEmpty(allocator, content_text);
     const escaped_text = escaped.slice;
     defer if (escaped.owned) allocator.free(escaped.slice);
 
@@ -765,7 +610,7 @@ pub fn handleNonStreamingGeneration(
     const usage_details_json = try generation_stream.formatReasoningDetails(allocator, tok, reading, opens_think, result.token_ids, reasoning_text orelse "");
     defer allocator.free(usage_details_json);
     if (reasoning_text) |reasoning| {
-        const escaped_reasoning = try http.jsonEscape(allocator, reasoning);
+        const escaped_reasoning = try json_text.jsonEscape(allocator, reasoning);
         defer allocator.free(escaped_reasoning);
         reasoning_json = try std.fmt.allocPrint(allocator, ",\"reasoning_content\":{s}", .{escaped_reasoning});
         reasoning_allocated = true;
@@ -1096,7 +941,7 @@ fn sendSSEChunk(
     if (delta.content) |content| {
         if (need_comma) try delta_buf.appendSlice(allocator, ",");
         try delta_buf.appendSlice(allocator, "\"content\":");
-        const escaped = try http.jsonEscape(allocator, content);
+        const escaped = try json_text.jsonEscape(allocator, content);
         defer allocator.free(escaped);
         try delta_buf.appendSlice(allocator, escaped);
         need_comma = true;
@@ -1105,7 +950,7 @@ fn sendSSEChunk(
     if (delta.reasoning_content) |reasoning| {
         if (need_comma) try delta_buf.appendSlice(allocator, ",");
         try delta_buf.appendSlice(allocator, "\"reasoning_content\":");
-        const escaped_r = try http.jsonEscape(allocator, reasoning);
+        const escaped_r = try json_text.jsonEscape(allocator, reasoning);
         defer allocator.free(escaped_r);
         try delta_buf.appendSlice(allocator, escaped_r);
         need_comma = true;

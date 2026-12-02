@@ -2,6 +2,7 @@ const std = @import("std");
 const test_note = @import("test_note.zig");
 const arch_load = @import("arch/load.zig");
 const http = @import("http.zig");
+const json_text = @import("json_text.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const generate_mod = @import("generate.zig");
@@ -43,20 +44,6 @@ const request_admission = @import("request_admission.zig");
 const request_media = @import("request_media.zig");
 const MropeData = request_media.MropeData;
 const StreamMode = request_admission.StreamMode;
-const completionShowsToken = request_arm.completionShowsToken;
-const completionText = request_arm.completionText;
-const insufficient_free_memory_message = http.insufficient_free_memory_message;
-const logHttpSseData = http.logHttpSseData;
-const memoryContextRefusalMessage = bills_mod.memoryContextRefusalMessage;
-const mtpCapable = request_admission.mtpCapable;
-const not_enough_memory_message = http.not_enough_memory_message;
-const promptOpensThink = request_arm.promptOpensThink;
-const sendAnthropicEvent = http_conn.sendAnthropicEvent;
-const sendErrorResponse = http_conn.sendErrorResponse;
-const sendErrorResponseWithHeaders = http_conn.sendErrorResponseWithHeaders;
-const resident_models_cap_message = http.resident_models_cap_message;
-const BUSY_RETRY_AFTER_SECS = http.BUSY_RETRY_AFTER_SECS;
-const sendResponsesEvent = http_conn.sendResponsesEvent;
 
 /// The message `error.GenerationOutOfMemory` sends on every surface and both paths.
 pub const GEN_OOM_MSG = "This request ran out of GPU memory and was stopped; the server is still running.\nTo serve it:\n- Quit other apps or unload another model on the Models page, then retry.\n- Lower max_tokens or shorten the prompt: a smaller request needs less memory.";
@@ -346,12 +333,12 @@ pub fn sendGenerationError(allocator: std.mem.Allocator, stream: *Conn, err: any
             const body = try w.envelope().anthropicStreamEvent(allocator);
             defer allocator.free(body);
             // Anthropic streams have no `[DONE]`; the `error` event is the terminator.
-            try sendAnthropicEvent(stream, "error", body);
+            try http_conn.sendAnthropicEvent(stream, "error", body);
         },
         .responses => |seq| {
             const body = try w.envelope().responsesStreamEvent(allocator);
             defer allocator.free(body);
-            try sendResponsesEvent(allocator, stream, seq, "error", body);
+            try http_conn.sendResponsesEvent(allocator, stream, seq, "error", body);
             // Same gate as the success path: no `[DONE]` over the WS bridge.
             if (stream.ws_mode == null) try stream.writeAll("data: [DONE]\n\n");
         },
@@ -409,14 +396,14 @@ const EarlyStop = struct {
     fn observe(self: *EarlyStop, allocator: std.mem.Allocator, ids: []const u32) !bool {
         if (self.spent) return false;
         const id = ids[ids.len - 1];
-        if (self.completion_skip_special) |skip| if (!completionShowsToken(self.tok, id, skip)) return false;
+        if (self.completion_skip_special) |skip| if (!request_arm.completionShowsToken(self.tok, id, skip)) return false;
         const piece = try self.decoder.decode(allocator, self.tok, id);
         defer allocator.free(piece);
         allocator.free(try self.gate.push(allocator, piece));
         if (self.gate.matched == null) return false;
         self.spent = true;
         const text = if (self.completion_skip_special) |skip|
-            try completionText(allocator, self.tok, ids, skip)
+            try request_arm.completionText(allocator, self.tok, ids, skip)
         else
             try reply_tags.decodeReply(allocator, self.tok, self.decoder.reading, ids);
         defer allocator.free(text);
@@ -478,7 +465,7 @@ fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Schedu
         .tools_json = r.tools_json,
         .allow_parallel = r.allow_parallel,
         .dialect = if (r.has_tools) try chat_mod.callDialect(allocator, r.chat_config) else null,
-        .opens_think = promptOpensThink(allocator, tok, params.prompt_ids),
+        .opens_think = request_arm.promptOpensThink(allocator, tok, params.prompt_ids),
     };
     const thought = (try reply_mod.soleThought(allocator, text, ask)) orelse return .none;
     defer allocator.free(thought);
@@ -652,7 +639,7 @@ pub fn nonStreamingViaScheduler(
         .dflash = if (enable_drafter) lm.dflash else null,
         .drafter_block_size = lm.drafter_block_size,
         .allow_batch_mtp = allow_batch_mtp,
-        .enable_mtp = enable_mtp and mtpCapable(lm),
+        .enable_mtp = enable_mtp and request_admission.mtpCapable(lm),
         .mtp = if (enable_mtp) lm.mtp else null,
         .mtp_depth = lm.mtp_depth,
         .deferred_media = deferred_media,
@@ -1220,7 +1207,7 @@ pub fn sendCompletionProgressChunk(
         \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[{{"index":0,"text":"","logprobs":null,"finish_reason":null}}],"prompt_progress":{{"total":{d},"cache":{d},"processed":{d},"time_ms":{d}}}}}
     , .{ cmpl_id, created_ts, model_name, total, cache, processed, time_ms });
     defer allocator.free(chunk);
-    logHttpSseData(chunk);
+    http.logHttpSseData(chunk);
     try stream.writeAllNoFlush("data: ");
     try stream.writeAllNoFlush(chunk);
     try stream.writeAllNoFlush("\n\n");
@@ -1344,9 +1331,9 @@ test "the load refusals list the archs this build serves" {
 
 pub fn loadRefusalFor(err: anyerror) ?LoadRefusal {
     return switch (err) {
-        error.NotEnoughMemory => .{ .type = "out_of_memory", .message = not_enough_memory_message },
-        error.ResidentModelsCapReached => .{ .type = "resident_models_cap", .message = resident_models_cap_message, .retry_after = BUSY_RETRY_AFTER_SECS },
-        error.InsufficientMemory => .{ .type = "out_of_memory", .message = insufficient_free_memory_message },
+        error.NotEnoughMemory => .{ .type = "out_of_memory", .message = http.not_enough_memory_message },
+        error.ResidentModelsCapReached => .{ .type = "resident_models_cap", .message = http.resident_models_cap_message, .retry_after = http.BUSY_RETRY_AFTER_SECS },
+        error.InsufficientMemory => .{ .type = "out_of_memory", .message = http.insufficient_free_memory_message },
         error.ContextSizeAboveKvTokens => .{ .type = "context_size_above_kv_tokens", .message = "--ctx-size, or this model's saved ctx_size, is above its max_kv_tokens, the tokens its requests may hold together. Lower it, or raise max_kv_tokens." },
         error.ContextSizeAboveWindow => .{ .type = "context_size_above_window", .message = "--ctx-size, or this model's saved ctx_size, is above the context window the model has under its yarn_factor and --config-overrides. Lower it, or raise yarn_factor." },
         error.LaunchFlagUnsupported => .{ .type = "launch_flag_unsupported", .message = "A launch flag this server was started with has no effect on this model. The server log names the flag; restart without it." },
@@ -1403,7 +1390,7 @@ pub fn sendNamedLoadRefusal(allocator: std.mem.Allocator, stream: *Conn, schedul
         const entry = scheduler.registry.resolveEntry(id) catch null;
         const why = (if (entry) |e| scheduler.registry.loadBlocked(&gate_buf, e) else null) orelse
             "A download into this model's folder was running: load it again";
-        try sendErrorResponse(allocator, stream, "409 Conflict", "pack_downloading", why, 409);
+        try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "pack_downloading", why, 409);
         return true;
     }
     const refusal = loadRefusalFor(err) orelse return false;
@@ -1413,7 +1400,7 @@ pub fn sendNamedLoadRefusal(allocator: std.mem.Allocator, stream: *Conn, schedul
     defer allocator.free(message);
     var retry_buf: [40]u8 = undefined;
     const retry = if (refusal.retry_after) |secs| std.fmt.bufPrint(&retry_buf, "Retry-After: {d}\r\n", .{secs}) catch "" else "";
-    try sendErrorResponseWithHeaders(allocator, stream, "503 Service Unavailable", refusal.type, message, 503, retry);
+    try http_conn.sendErrorResponseWithHeaders(allocator, stream, "503 Service Unavailable", refusal.type, message, 503, retry);
     return true;
 }
 
@@ -1423,7 +1410,7 @@ pub fn loadRefusalMessage(allocator: std.mem.Allocator, err: anyerror, refusal: 
     const written = err == error.InsufficientMemory or err == error.ConflictingBudgetSettings or err == error.ContextSizeAboveWindow or err == error.ContextSizeAboveKvTokens or err == error.LaunchFlagUnsupported or err == error.PrefillChunkSettingRefused or err == error.GlmKvQuantUnsupported or
         err == error.SsdBudgetExceedsWiredLimit or err == error.ExpertCacheDoesNotFit or err == error.SsdBudgetBelowResident or err == error.SsdBudgetBelowVision or err == error.NotEnoughMemory;
     if (written) if (text) |t| return allocator.dupe(u8, t);
-    if (context) |c| return memoryContextRefusalMessage(allocator, c);
+    if (context) |c| return bills_mod.memoryContextRefusalMessage(allocator, c);
     return allocator.dupe(u8, refusal.message);
 }
 
@@ -1477,7 +1464,7 @@ test "a memory-refused load's 503 carries the check's whole text, its lines inta
     defer a.free(message);
     try std.testing.expectEqualStrings(text, message);
     // The body the web UI and Sushibar read `error.message` from.
-    const escaped = try http.jsonEscape(a, message);
+    const escaped = try json_text.jsonEscape(a, message);
     defer a.free(escaped);
     const body = try std.fmt.allocPrint(a, "{{\"error\":{{\"message\":{s}}}}}", .{escaped});
     defer a.free(body);
@@ -1499,14 +1486,14 @@ pub fn sendLoadFailedResponse(allocator: std.mem.Allocator, stream: *Conn, repor
     if (report.failed) |err| return sendLoadFailedNamed(allocator, stream, @errorName(err));
     // No load of this request's own: the stored failure it was answered from fast, an earlier load's by design.
     if (report.stored.get()) |name| return sendLoadFailedNamed(allocator, stream, name);
-    try sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_load_failed", "Model load failed", 500);
+    try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_load_failed", "Model load failed", 500);
 }
 
 fn sendLoadFailedNamed(allocator: std.mem.Allocator, stream: *Conn, name: []const u8) !void {
     const msg = std.fmt.allocPrint(allocator, "Model load failed: {s}", .{name}) catch
-        return sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_load_failed", "Model load failed", 500);
+        return http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_load_failed", "Model load failed", 500);
     defer allocator.free(msg);
-    try sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_load_failed", msg, 500);
+    try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_load_failed", msg, 500);
 }
 
 /// `kv_cap`: the model's `max_kv_tokens` when it holds the context (`bills.contextKvHold`), else 0.
@@ -1637,7 +1624,7 @@ pub fn sendStreamIdle(stream: *Conn, queued: ?slot_admission.QueueWait) !void {
 /// The Anthropic surface's idle event: its ping, preceded by the queue comment while the request waits.
 pub fn sendAnthropicIdle(stream: *Conn, queued: ?slot_admission.QueueWait) !void {
     if (queued) |w| try sendStreamIdle(stream, w);
-    try sendAnthropicEvent(stream, "ping", "{\"type\":\"ping\"}");
+    try http_conn.sendAnthropicEvent(stream, "ping", "{\"type\":\"ping\"}");
 }
 
 /// Emit an idle keepalive matching the surface's keepalive style (`StreamPump`).
@@ -1664,7 +1651,7 @@ pub fn beatStreamKeepalive(stream: *Conn, style: KeepaliveStyle) !void {
     if (!stream.keepaliveDue()) return;
     switch (style) {
         .sse_comment => try sendStreamKeepalive(stream),
-        .anthropic_ping => try sendAnthropicEvent(stream, "ping", "{\"type\":\"ping\"}"),
+        .anthropic_ping => try http_conn.sendAnthropicEvent(stream, "ping", "{\"type\":\"ping\"}"),
     }
     // The WS transport no-ops both senders; stamp regardless so a bridged
     // connection doesn't re-evaluate the deadline on every token.
@@ -1815,7 +1802,7 @@ test "a streaming fault answers with the SAME mapped error a non-streaming one d
     {
         const w = try mapGenerationError(a, error.GenerationOutOfMemory);
         defer w.deinit(a);
-        const quoted = try http.jsonEscape(a, GEN_OOM_MSG);
+        const quoted = try json_text.jsonEscape(a, GEN_OOM_MSG);
         defer a.free(quoted);
         const escaped = quoted[1 .. quoted.len - 1];
         const body = try w.envelope().openaiStreamFrame(a, false);
@@ -2801,7 +2788,7 @@ test "Sushi quant memory request refusal prices the actual KV width and MTP, and
     try std.testing.expectEqual(@as(u64, 160000), refusal.requested);
     const mtp = bills_mod.requestContextRefusal(&cfg, 128000, 32000, trunk.KVQuantConfig.affine(4), bill, .{ .mtp_on = true }).?;
     try std.testing.expect(mtp.maximum < refusal.maximum);
-    const message = try memoryContextRefusalMessage(std.testing.allocator, refusal);
+    const message = try bills_mod.memoryContextRefusalMessage(std.testing.allocator, refusal);
     defer std.testing.allocator.free(message);
     try std.testing.expect(std.mem.indexOf(u8, message, "Maximum context: 64000 tokens") != null);
     server_state.slot_memory_context_refusal = refusal;
@@ -2817,20 +2804,20 @@ test "Sushi quant memory request refusal prices the actual KV width and MTP, and
 
 test "the out-of-memory 503 names the cap's flag and never blames concurrency" {
     const testing = std.testing;
-    const m = not_enough_memory_message;
+    const m = http.not_enough_memory_message;
     try testing.expect(std.mem.indexOf(u8, m, "--max-resident-mem") != null);
     try testing.expect(std.mem.indexOf(u8, m, "retry after current requests") == null);
     try testing.expect(std.mem.indexOf(u8, m, "free memory") == null);
     try testing.expect(std.mem.indexOf(u8, m, "resident-model budget") != null);
 
-    const free = insufficient_free_memory_message;
+    const free = http.insufficient_free_memory_message;
     try testing.expect(std.mem.indexOf(u8, free, "Skip the memory check before loading") != null);
     try testing.expect(std.mem.indexOf(u8, free, "--skip-mem-preflight") != null);
 
     try testing.expectEqualStrings("out_of_memory", loadRefusalFor(error.NotEnoughMemory).?.type);
-    try testing.expectEqualStrings(not_enough_memory_message, loadRefusalFor(error.NotEnoughMemory).?.message);
+    try testing.expectEqualStrings(http.not_enough_memory_message, loadRefusalFor(error.NotEnoughMemory).?.message);
     try testing.expectEqualStrings("out_of_memory", loadRefusalFor(error.InsufficientMemory).?.type);
-    try testing.expectEqualStrings(insufficient_free_memory_message, loadRefusalFor(error.InsufficientMemory).?.message);
+    try testing.expectEqualStrings(http.insufficient_free_memory_message, loadRefusalFor(error.InsufficientMemory).?.message);
 
     const cap = loadRefusalFor(error.ResidentModelsCapReached).?;
     try testing.expect(std.mem.indexOf(u8, cap.message, "--max-resident-models") != null);

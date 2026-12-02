@@ -42,6 +42,7 @@ test {
     _ = @import("model_settings.zig");
     _ = @import("models_api.zig");
     _ = @import("request_admission.zig");
+    _ = @import("request_ingress.zig");
     _ = @import("request_media.zig");
     _ = @import("request_policy.zig");
     _ = @import("responses.zig");

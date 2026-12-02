@@ -466,7 +466,7 @@ pub fn tokenOpenersAsText(allocator: std.mem.Allocator, text: []const u8) !?[]u8
 }
 
 /// `text` without any `tag_lead`, owned, or null when it holds none. The one exit of the lead: every JSON string the server
-/// writes (`http.jsonEscape`, `responses.jsonEscape`) and every parsed call (`tool_calls.parseToolCallsOpen`) takes this,
+/// writes (`json_text.jsonEscape`) and every parsed call (`tool_calls.parseToolCallsOpen`) takes this,
 /// so a tag no scan consumed reaches a client as the tag the model wrote and never with its lead.
 pub fn withoutLead(allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
     if (std.mem.indexOf(u8, text, tag_lead) == null) return null;
