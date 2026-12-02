@@ -1596,13 +1596,15 @@ function setupTips() {
    ------------------------------------------------------------ */
 function inlineNodes(text) {
   const fragment = document.createDocumentFragment();
-  // Code spans become placeholders first, so emphasis can wrap them (**`x`**).
+  // Strip private-use sentinel codepoints before code-span masking so literal U+E000/U+E001 in transcripts
+  // can never collide with placeholders or index past `codes`.
   const codes = [];
   const masked = String(text ?? "")
-    .replace(/`([^`\n]+)`/g, (_, code) => `${codes.push(code) - 1}`)
+    .replace(/[\uE000\uE001]/g, "")
+    .replace(/`([^`\n]+)`/g, (_, code) => `\uE000${codes.push(code) - 1}\uE001`)
     // TeX is shown as written: its backslashes and stars are not markdown.
-    .replace(/\$\$[\s\S]+?\$\$|\\\([\s\S]+?\\\)|\\\[[\s\S]+?\\\]/g, (tex) => `${codes.push({ literal: tex }) - 1}`)
-    .replace(/\\([\\*_#+\-.!|>~])/g, (_, mark) => `${codes.push({ literal: mark }) - 1}`);
+    .replace(/\$\$[\s\S]+?\$\$|\\\([\s\S]+?\\\)|\\\[[\s\S]+?\\\]/g, (tex) => `\uE000${codes.push({ literal: tex }) - 1}\uE001`)
+    .replace(/\\([\\*_#+\-.!|>~])/g, (_, mark) => `\uE000${codes.push({ literal: mark }) - 1}\uE001`);
   inlineStyled(masked, fragment, codes);
   return fragment;
 }
@@ -1624,10 +1626,11 @@ function linkedText(text, host) {
   if (cursor < text.length) host.appendChild(document.createTextNode(text.slice(cursor)));
 }
 function inlineText(text, host, codes, linkify = true) {
-  text.split(/(\d+)/).forEach((part, index) => {
+  text.split(/\uE000(\d+)\uE001/).forEach((part, index) => {
     if (index % 2 === 1) {
       const code = codes[Number(part)];
-      host.appendChild(typeof code === "string" ? el("code", null, code) : document.createTextNode(code.literal));
+      if (typeof code === "string") host.appendChild(el("code", null, code));
+      else if (code && typeof code.literal === "string") host.appendChild(document.createTextNode(code.literal));
     }
     else if (part) linkify ? linkedText(part, host) : host.appendChild(document.createTextNode(part));
   });
@@ -1664,46 +1667,47 @@ function inlineStrike(text, host, codes) {
   }
   if (cursor < text.length) inlineEmphasis(text.slice(cursor), host, codes);
 }
-const MAX_QUIET_URL_PATH = 40;
+const OUTBOUND_HOST_ALLOWLIST = [];
 function isOutboundUrl(src) {
   return typeof src === "string" && (/^https?:\/\//i.test(src) || src.includes("://"));
 }
-/* Shared outbound-URL exfiltration classifier (mirrors repl_tools.urlCarriesData): flags queries, userinfo,
-   suspicious/deep DNS labels, encoded/high-entropy short paths, and paths longer than MAX_QUIET_URL_PATH. */
-function webUrlCarriesData(url) {
-  if (typeof url !== "string" || !url) return false;
-  const sent = url.split("#", 1)[0];
-  if (sent.includes("?")) return true;
+/* Outbound-URL exfiltration gate (mirrors repl_tools.outboundUrlNeedsApproval): once local files have been
+   read in the session, ANY non-allowlisted outbound host requires explicit per-call confirmation (loopback
+   stays clean of the external-exfiltration prompt and is refused by the SSRF check before connecting). */
+function outboundUrlHost(url) {
+  if (typeof url !== "string" || !url) return "";
+  const sent = url.split(/[?#]/, 1)[0];
   const schemeAt = sent.indexOf("://");
   const rest = schemeAt >= 0 ? sent.slice(schemeAt + 3) : sent;
   const slashAt = rest.indexOf("/");
   const authority = slashAt >= 0 ? rest.slice(0, slashAt) : rest;
-  if (authority.includes("@")) return true;
-  const hostRaw = authority.startsWith("[") ? authority.slice(1, authority.indexOf("]") >= 0 ? authority.indexOf("]") : authority.length) : authority.split(":", 1)[0];
-  const host = hostRaw.replace(/\.+$/, "");
-  if (host && !host.includes(":") && !/^\d+(?:\.\d+){3}$/.test(host)) {
-    const labels = host.split(".").filter(Boolean);
-    if (labels.length > 3) return true;
-    for (let i = 0; i < labels.length; i++) {
-      const lab = labels[i];
-      if (lab.length > 20) return true;
-      if (i + 2 < labels.length && (lab.length > 10 || /[\d_]/.test(lab))) return true;
-    }
+  if (!authority || /[@\\\x00-\x20\x7f]/.test(authority)) return "";
+  let hostRaw;
+  if (authority.startsWith("[")) {
+    const closeAt = authority.indexOf("]");
+    if (closeAt < 0 || (closeAt + 1 < authority.length && authority[closeAt + 1] !== ":")) return "";
+    hostRaw = authority.slice(1, closeAt);
+  } else {
+    if (/[\[\]]/.test(authority)) return "";
+    const colonAt = authority.indexOf(":");
+    if (colonAt >= 0 && authority.indexOf(":", colonAt + 1) >= 0) return "";
+    hostRaw = colonAt >= 0 ? authority.slice(0, colonAt) : authority;
   }
-  if (slashAt < 0) return false;
-  const path = rest.slice(slashAt);
-  if (path.length > MAX_QUIET_URL_PATH) return true;
-  if (/[%=;,]/.test(path)) return true;
-  const segs = path.split("/").filter(Boolean);
-  if (segs.length > 3) return true;
-  for (const seg of segs) {
-    if (seg.length >= 12) {
-      const hasDigit = /\d/.test(seg), hasLower = /[a-z]/.test(seg), hasUpper = /[A-Z]/.test(seg);
-      const distinct = new Set(seg).size;
-      if ((hasDigit && (hasLower || hasUpper) && distinct >= 4) || (hasDigit && hasLower && hasUpper)) return true;
-    }
-  }
-  return false;
+  return hostRaw.replace(/\.+$/, "");
+}
+function outboundHostAllowlisted(host, allowlist = OUTBOUND_HOST_ALLOWLIST) {
+  const h = String(host || "").replace(/\.+$/, "").toLowerCase();
+  if (!h) return false;
+  if (h === "localhost" || h.endsWith(".localhost")) return true;
+  if (/^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(h)) return true;
+  if (h === "::1" || h === "0:0:0:0:0:0:0:1" || /^::ffff:127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(h)) return true;
+  return Array.isArray(allowlist) && allowlist.some((e) => String(e || "").replace(/\.+$/, "").toLowerCase() === h);
+}
+function webOutboundNeedsApproval(url, allowlist = OUTBOUND_HOST_ALLOWLIST) {
+  if (typeof url !== "string" || !url) return false;
+  const host = outboundUrlHost(url);
+  if (!host) return true;
+  return !outboundHostAllowlisted(host, allowlist);
 }
 const imagePreviewCache = new Map();
 function remoteImageNode(url, alt) {
@@ -1732,7 +1736,7 @@ function remoteImageNode(url, alt) {
       image.hidden = false;
     }).catch(() => { anchor.textContent = `${alt || "Image"} — preview unavailable (open source)`; });
   };
-  if (typeof chatHasFileContent === "function" && chatHasFileContent() && webUrlCarriesData(url)) {
+  if (typeof chatHasFileContent === "function" && chatHasFileContent() && webOutboundNeedsApproval(url)) {
     const btn = el("button", "btn sm", "Load preview");
     btn.type = "button";
     btn.onclick = () => { btn.remove(); loadPreview(); };
@@ -1876,8 +1880,9 @@ function readFence(lines, start, open) {
 }
 const LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
 const indentOf = (line) => line.match(/^[ \t]*/)[0].replace(/\t/g, "    ").length;
-// A list's items sit at the indent of its first; a deeper item opens a list inside the item above it, to any depth.
-function readList(lines, start, parentIndent) {
+const MAX_LIST_DEPTH = 32;
+// A list's items sit at the indent of its first; a deeper item opens a list inside the item above it, up to MAX_LIST_DEPTH.
+function readList(lines, start, parentIndent, depth = 0) {
   const first = lines[start].match(LIST_ITEM);
   const base = indentOf(lines[start]);
   const ordered = /\d/.test(first[2]);
@@ -1908,8 +1913,8 @@ function readList(lines, start, parentIndent) {
         const block = readFence(lines, index, fence);
         item.appendChild(block.node);
         index = block.next;
-      } else if (LIST_ITEM.test(next)) {
-        const block = readList(lines, index, base);
+      } else if (LIST_ITEM.test(next) && depth < MAX_LIST_DEPTH) {
+        const block = readList(lines, index, base, depth + 1);
         item.appendChild(block.node);
         index = block.next;
       } else {
@@ -1922,38 +1927,42 @@ function readList(lines, start, parentIndent) {
   }
   return { node: list, next: index };
 }
+const MAX_QUOTE_DEPTH = 16;
 function renderMarkdown(text) {
-  const fragment = document.createDocumentFragment();
-  const lines = String(text ?? "").split("\n");
-  let index = 0;
-  while (index < lines.length) {
+  const root = document.createDocumentFragment();
+  const stack = [{ host: root, lines: String(text ?? "").split("\n"), index: 0, quoteDepth: 0 }];
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    const { host, lines, quoteDepth } = frame;
+    if (frame.index >= lines.length) { stack.pop(); continue; }
+    let index = frame.index;
     const line = lines[index];
     const fence = line.match(FENCE_OPEN);
     if (fence) {
       const block = readFence(lines, index, fence);
-      fragment.appendChild(block.node);
-      index = block.next;
+      host.appendChild(block.node);
+      frame.index = block.next;
       continue;
     }
     const heading = line.match(/^(#{1,6})\s+(.*)$/);
     if (heading) {
       const node = el(`h${Math.min(4, heading[1].length)}`);
       node.appendChild(inlineNodes(heading[2]));
-      fragment.appendChild(node);
-      index += 1;
+      host.appendChild(node);
+      frame.index = index + 1;
       continue;
     }
     const underline = lines[index + 1]?.match(/^ {0,3}(=+|-+)\s*$/);
     if (underline && line.trim() && !LIST_ITEM.test(line) && !/^>/.test(line) && !tableCells(line)) {
       const node = el(underline[1][0] === "=" ? "h1" : "h2");
       node.appendChild(inlineNodes(line.trim()));
-      fragment.appendChild(node);
-      index += 2;
+      host.appendChild(node);
+      frame.index = index + 2;
       continue;
     }
     if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(line) && line.trim().length >= 3) {
-      fragment.appendChild(el("hr"));
-      index += 1;
+      host.appendChild(el("hr"));
+      frame.index = index + 1;
       continue;
     }
     if (/^>\s?/.test(line)) {
@@ -1962,9 +1971,14 @@ function renderMarkdown(text) {
         quoted.push(lines[index].replace(/^>\s?/, ""));
         index += 1;
       }
-      const quote = el("blockquote");
-      quote.appendChild(renderMarkdown(quoted.join("\n")));
-      fragment.appendChild(quote);
+      frame.index = index;
+      if (quoteDepth < MAX_QUOTE_DEPTH) {
+        const quote = el("blockquote");
+        host.appendChild(quote);
+        stack.push({ host: quote, lines: quoted, index: 0, quoteDepth: quoteDepth + 1 });
+      } else {
+        stack.push({ host, lines: quoted.map((q) => q.replace(/^(?:>\s?)+/, "")), index: 0, quoteDepth });
+      }
       continue;
     }
     if (tableCells(line) && index + 1 < lines.length && isTableSeparator(lines[index + 1])) {
@@ -2000,17 +2014,18 @@ function renderMarkdown(text) {
       }
       table.append(thead, tbody);
       wrap.appendChild(table);
-      fragment.appendChild(wrap);
+      host.appendChild(wrap);
+      frame.index = index;
       continue;
     }
     if (LIST_ITEM.test(line)) {
       const block = readList(lines, index, -1);
-      fragment.appendChild(block.node);
-      index = block.next;
+      host.appendChild(block.node);
+      frame.index = block.next;
       continue;
     }
     if (!line.trim()) {
-      index += 1;
+      frame.index = index + 1;
       continue;
     }
     const paragraph = [];
@@ -2029,12 +2044,13 @@ function renderMarkdown(text) {
     if (paragraph.length > 0) {
       const node = el("p");
       node.appendChild(inlineNodes(paragraph.join("\n")));
-      fragment.appendChild(node);
+      host.appendChild(node);
     } else {
       index += 1;
     }
+    frame.index = index;
   }
-  return fragment;
+  return root;
 }
 
 /* ------------------------------------------------------------
@@ -2802,7 +2818,11 @@ function appendMessageNode(message, { last = false, toolCall = null } = {}) {
       node.appendChild(note);
     }
     const content = el("div", "content");
-    content.appendChild(renderMarkdown(message.content || ""));
+    try {
+      content.appendChild(renderMarkdown(message.content || ""));
+    } catch {
+      content.appendChild(el("p", null, String(message.content ?? "")));
+    }
     node.appendChild(content);
     const extras = [];
     if (message.meta) extras.push(el("span", "msg-meta", message.meta));
@@ -2822,12 +2842,22 @@ function renderTranscript(toBottom = false) {
   const messages = currentChat?.messages ?? [];
   $("chatMessages").textContent = "";
   $("chatEmpty").hidden = messages.length > 0 || Boolean(lastTurnError);
-  const lastAssistantIndex = messages.map((message) => message.role).lastIndexOf("assistant");
+  const lastAssistantIndex = messages.map((message) => message?.role).lastIndexOf("assistant");
   const callsById = new Map();
   messages.forEach((message, index) => {
-    for (const call of message.tool_calls ?? []) callsById.set(call.id, call);
-    const node = appendMessageNode(message, { last: index === lastAssistantIndex, toolCall: callsById.get(message.tool_call_id) });
-    if (node) node.dataset.mi = String(index);
+    try {
+      for (const call of Array.isArray(message?.tool_calls) ? message.tool_calls : []) callsById.set(call.id, call);
+      const node = appendMessageNode(message, { last: index === lastAssistantIndex, toolCall: callsById.get(message?.tool_call_id) });
+      if (node) node.dataset.mi = String(index);
+    } catch {
+      $("chatEmpty").hidden = true;
+      const role = message?.role === "user" ? "user" : "assistant";
+      const fallback = el("div", `msg ${role}${index === lastAssistantIndex ? " last" : ""}`);
+      fallback.dataset.mi = String(index);
+      const body = el("div", role === "user" ? "bubble" : "content", String(message?.content ?? ""));
+      fallback.appendChild(body);
+      $("chatMessages").appendChild(fallback);
+    }
   });
   if (editing && editing.chat !== currentChat) endEdit(true);
   markEditing();
@@ -3299,7 +3329,11 @@ function createStreamingView() {
         state.contentEl = el("div", "content");
         node.appendChild(state.contentEl);
       }
-      state.contentEl.replaceChildren(renderMarkdown(state.text));
+      try {
+        state.contentEl.replaceChildren(renderMarkdown(state.text));
+      } catch {
+        state.contentEl.textContent = String(state.text ?? "");
+      }
     }
     scrollChat();
   };
@@ -3540,7 +3574,7 @@ async function approveToolCall(call, { directory, write, exfilUrl, signal } = {}
   const choice = await confirmChoice({
     title: exfilUrl ? `Allow outbound ${name}?` : `Allow tool ${name}?`,
     body: exfilUrl
-      ? "Local file contents are in this session and this URL can carry data to that external host."
+      ? "Local file contents are in this session and this request contacts a non-allowlisted external host."
       : isWrite
         ? "The model wants to create or modify a file inside your selected folder."
         : write
@@ -3587,7 +3621,7 @@ async function runResearchTurn(model, messages, signal, tools, vision, directory
         try {
           if (!tools.some((tool) => tool.function.name === call.function.name)) throw new Error("Tool is not in the enabled pack");
           const outUrl = outboundToolUrl(call.function.name, call.function.arguments);
-          const exfilUrl = chatHasFileContent(messages) && outUrl && webUrlCarriesData(outUrl) ? outUrl : "";
+          const exfilUrl = chatHasFileContent(messages) && outUrl && webOutboundNeedsApproval(outUrl) ? outUrl : "";
           const sessionOk = !exfilUrl && toolSession.alwaysScope === approvalScope;
           let decision = sessionOk ? "allow" : "deny";
           if (!sessionOk) {
@@ -4556,7 +4590,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     F.preview = h("div", { class: "think-line", hidden: true });
     F.alert = h("div", { class: "alert err", role: "alert", hidden: true });
     F.callout = h("div", { class: "callout", hidden: true }, h("span", { text: "Your saved settings are not in use yet. Reload the model to apply them." }),
-      h("button", { class: "btn sm primary", type: "button", text: "Reload now", onclick: () => modelStore.act(F.id, "reload") }));
+      h("button", { class: "btn sm primary", type: "button", text: "Reload now", onclick: () => actOn(F.id, "reload") }));
     F.update = h("div", { class: "callout", hidden: true }, F.updateText = h("span"),
       h("button", { class: "btn sm primary", type: "button", text: "View update", onclick: () => { D.pick = F.pick; q("modelsTabAvailable").click(); } }));
     F.saveErr = h("div", { class: "alert err", role: "alert", hidden: true });
@@ -4648,7 +4682,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     }
   }
   async function actOn(id, kind) {
-    if (kind === "unload" && chatAbort && $("modelSelect").value === id && !(await confirmAction({ title: `Unload ${id}?`, body: "The reply being written will stop.", confirm: "Unload" }))) return;
+    if ((kind === "unload" || kind === "reload") && chatAbort && $("modelSelect").value === id) {
+      const verb = kind === "unload" ? "Unload" : "Reload";
+      if (!(await confirmAction({ title: `${verb} ${id}?`, body: "The reply being written will stop.", confirm: verb }))) return;
+      chatAbort?.abort();
+    }
     await modelStore.act(id, kind);
   }
   // The page's copy of the file follows a save at once, so the form is clean before the next poll.
@@ -6636,7 +6674,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         serverProps && serverProps.then(p => p && renderServer(p)),
       ]);
       renderCompact();
-      if (lastData && !feedOffline) renderCards(lastData.d, lastData.writes);
+      if (lastData && !feedOffline) renderCards(lastData.d, lastData.writes, lastData.experts);
       const first = ready.map(m => modelProps.get(m.id)).find(p => p && typeof p === 'object');
       if (first) renderServer(first);
     } catch { /* the metrics poll already reports connection problems */ }

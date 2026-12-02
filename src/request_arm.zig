@@ -82,7 +82,8 @@ pub fn atomicTokenId(allocator: std.mem.Allocator, tok: *const Tokenizer, text: 
 pub const THINK_BOUND_EARLY_STOP = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
 
 /// Arm a decode-time thinking bound for this request, or null when nothing
-/// bounds it (no budget, thinking off, markers not atomic). `forced` is
+/// bounds it (`budget < 0`, where `-1` is the "no cap" sentinel while HTTP
+/// ingress rejects `<= -2`; thinking off; markers not atomic). `forced` is
 /// allocated; the caller frees it after generation.
 pub fn armThinkBound(
     allocator: std.mem.Allocator,
@@ -794,4 +795,13 @@ test "a reminder turn's rendered prompt resolves the bare think protocol, and a 
     const tail = try pack.tok.decode(arena, ids[ids.len - n ..]);
     try std.testing.expect(think_tags.promptThinkTailClass(tail) == .none);
     try std.testing.expect(promptOpensThink(a, &pack.tok, ids));
+}
+
+test "L-113: armThinkBound treats -1 as no cap" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var pack = try tokenizer_mod.packTokenizerForTests(a, arena_state.allocator(), "dsv41");
+    defer tokenizer_mod.deinitTestTokenizer(&pack.tok);
+    try std.testing.expectEqual(@as(?decode_constraints.ThinkBound, null), armThinkBound(a, true, null, &pack.tok, &.{}, true, -1));
 }

@@ -93,7 +93,7 @@ fn parseAnthropicOutputConfig(root: std.json.ObjectMap) AnthropicOutputConfig {
     return out;
 }
 
-const SSE_ALLOW_HEADERS_ANTHROPIC = "Content-Type, Authorization, x-api-key, anthropic-version";
+const SSE_ALLOW_HEADERS_ANTHROPIC = http.CORS_ALLOW_HEADERS;
 
 /// A /v1/messages conversation: the top-level `system` first, then every message.
 fn readAnthropicConversation(wire: *WireMessages, system: ?std.json.Value, items: []const std.json.Value, vp: chat_mod.VisionPreproc) !void {
@@ -160,7 +160,9 @@ pub fn readAnthropicMessages(wire: *WireMessages, items: []const std.json.Value,
                         const btype = if (block.object.get("type")) |t| (if (t == .string) t.string else "") else "";
                         if (!std.mem.eql(u8, btype, "tool_result")) continue;
 
-                        const tool_use_id = if (block.object.get("tool_use_id")) |v| (if (v == .string) v.string else "") else "";
+                        const tool_use_id_v = block.object.get("tool_use_id") orelse return error.MissingToolUseId;
+                        if (tool_use_id_v != .string or tool_use_id_v.string.len == 0) return error.MissingToolUseId;
+                        const tool_use_id = tool_use_id_v.string;
                         var result: ReadContent = .{};
                         switch (try request_fields.contentOf(block.object.get("content"))) {
                             .none => {},
@@ -211,8 +213,12 @@ pub fn readAnthropicMessages(wire: *WireMessages, items: []const std.json.Value,
                             const text = if (block.object.get("text")) |t| (if (t == .string) t.string else "") else "";
                             try text_content.add(allocator, text);
                         } else if (std.mem.eql(u8, btype, "tool_use")) {
-                            const tc_id = if (block.object.get("id")) |v| (if (v == .string) v.string else "") else "";
-                            const tc_name = if (block.object.get("name")) |v| (if (v == .string) v.string else "") else "";
+                            const tc_id_v = block.object.get("id") orelse return error.MissingToolUseId;
+                            if (tc_id_v != .string or tc_id_v.string.len == 0) return error.MissingToolUseId;
+                            const tc_id = tc_id_v.string;
+                            const tc_name_v = block.object.get("name") orelse return error.MissingToolName;
+                            if (tc_name_v != .string or tc_name_v.string.len == 0) return error.MissingToolName;
+                            const tc_name = tc_name_v.string;
                             // Serialize input object to JSON string
                             var args_buf = std.ArrayList(u8).empty;
                             defer args_buf.deinit(allocator);
@@ -605,7 +611,17 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
         return false;
     }
     const messages = &p.wire.messages;
-    try readAnthropicConversation(&p.wire, spelled.get("system"), messages_val.array.items, request_media.visionPreprocFromConfig(config));
+    readAnthropicConversation(&p.wire, spelled.get("system"), messages_val.array.items, request_media.visionPreprocFromConfig(config)) catch |err| switch (err) {
+        error.MissingToolUseId => {
+            try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", "tool_result/tool_use block requires a non-empty string 'tool_use_id'/'id'", 400);
+            return false;
+        },
+        error.MissingToolName => {
+            try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", "tool_use block requires a non-empty string 'name'", 400);
+            return false;
+        },
+        else => return err,
+    };
     chat_mod.orderMessages(config.model_type, p.wire.messages.items);
     if (p.wire.media.refusal()) |fault| {
         log.warn("POST {s} -> 400 ({s})\n", .{ route.path(), fault.text() });
@@ -3193,5 +3209,25 @@ test "anthropic non-stream emits zero empty thinking blocks on budget=0" {
         try std.testing.expectEqual(@as(usize, 1), content.len);
         try std.testing.expectEqualStrings("text", content[0].object.get("type").?.string);
         try std.testing.expectEqualStrings(if (idx == 0) "ok" else "", content[0].object.get("text").?.string);
+    }
+}
+
+test "L-89: readAnthropicMessages refuses missing or empty tool_use_id, id, or name instead of defaulting to empty" {
+    const t = std.testing;
+    const Case = struct { body: []const u8, want: anyerror };
+    for ([_]Case{
+        .{ .body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":\"ok\"}]}]}", .want = error.MissingToolUseId },
+        .{ .body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"\",\"content\":\"ok\"}]}]}", .want = error.MissingToolUseId },
+        .{ .body = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"f\",\"input\":{}}]}]}", .want = error.MissingToolUseId },
+        .{ .body = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"\",\"name\":\"f\",\"input\":{}}]}]}", .want = error.MissingToolUseId },
+        .{ .body = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"input\":{}}]}]}", .want = error.MissingToolName },
+        .{ .body = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"\",\"input\":{}}]}]}", .want = error.MissingToolName },
+    }) |c| {
+        const parsed = try request_parse.parseSpelled(t.allocator, c.body);
+        defer parsed.deinit();
+        var wire = WireMessages.init(t.allocator);
+        defer wire.deinit();
+        const msgs = parsed.value.object.get("messages").?.array.items;
+        try t.expectError(c.want, readAnthropicMessages(&wire, msgs, .{}));
     }
 }

@@ -111,8 +111,13 @@ pub fn logHttpResponse(status: []const u8, content_type: []const u8, body: []con
     logHttpBody("[http] response body", body);
 }
 
+/// Standard CORS methods and SDK request headers advertised on open API routes
+/// (origin-restricted routes omit wildcard CORS entirely via `Conn.cors_restricted`).
+pub const CORS_ALLOW_METHODS = "POST, GET, DELETE, OPTIONS";
+pub const CORS_ALLOW_HEADERS = "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, x-stainless-lang, x-stainless-package-version, x-stainless-os, x-stainless-arch, x-stainless-runtime, x-stainless-runtime-version, x-stainless-retry-count, x-stainless-timeout, x-stainless-helper-method";
+
 /// The `Access-Control-Allow-Headers` value each SSE surface advertises.
-pub const SSE_ALLOW_HEADERS_DEFAULT = "Content-Type, Authorization";
+pub const SSE_ALLOW_HEADERS_DEFAULT = CORS_ALLOW_HEADERS;
 
 pub fn logHttpSseData(data: []const u8) void {
     if (!log.isDebug()) return;

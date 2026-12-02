@@ -583,8 +583,12 @@ fn appendFunctionCallInputItem(
     open_calls: *std.ArrayList(chat_mod.ToolCall),
     obj: std.json.ObjectMap,
 ) !void {
-    const call_id = if (obj.get("call_id")) |v| (if (v == .string) v.string else "") else "";
-    const name = if (obj.get("name")) |v| (if (v == .string) v.string else "") else "";
+    const call_id_v = obj.get("call_id") orelse return error.MissingCallId;
+    if (call_id_v != .string or call_id_v.string.len == 0) return error.MissingCallId;
+    const call_id = call_id_v.string;
+    const name_v = obj.get("name") orelse return error.MissingToolName;
+    if (name_v != .string or name_v.string.len == 0) return error.MissingToolName;
+    const name = name_v.string;
     const args = try json_text.callArguments(allocator, obj.get("arguments"));
     if (args.owned) pi.owned_strings.append(allocator, args.text) catch |e| {
         allocator.free(args.text);
@@ -607,7 +611,9 @@ fn appendFunctionCallOutputItem(
     obj: std.json.ObjectMap,
     sink: ImageSink,
 ) !void {
-    const call_id = if (obj.get("call_id")) |v| (if (v == .string) v.string else "") else "";
+    const call_id_v = obj.get("call_id") orelse return error.MissingCallId;
+    if (call_id_v != .string or call_id_v.string.len == 0) return error.MissingCallId;
+    const call_id = call_id_v.string;
     // `output` is a string, or a part list that can carry `input_image`.
     var read: InputParts = .{};
     if (obj.get("output")) |v| switch (v) {
@@ -1656,4 +1662,27 @@ test "M-15: ResponseStore enforces byte budget and evicts LRU before count cap" 
     try testing.expect(tight.delete("s1"));
     try testing.expect(tight.delete("s3"));
     try testing.expectEqual(@as(usize, 0), tight.usedBytes());
+}
+
+test "L-89: parseInput refuses missing or empty call_id or name on function_call and function_call_output" {
+    const a = testing.allocator;
+    const Case = struct { input: []const u8, want: anyerror };
+    for ([_]Case{
+        .{ .input = "[{\"type\":\"function_call\",\"name\":\"f\",\"arguments\":\"{}\"}]", .want = error.MissingCallId },
+        .{ .input = "[{\"type\":\"function_call\",\"call_id\":\"\",\"name\":\"f\",\"arguments\":\"{}\"}]", .want = error.MissingCallId },
+        .{ .input = "[{\"type\":\"function_call\",\"call_id\":\"c1\",\"arguments\":\"{}\"}]", .want = error.MissingToolName },
+        .{ .input = "[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"\",\"arguments\":\"{}\"}]", .want = error.MissingToolName },
+        .{ .input = "[{\"type\":\"function_call_output\",\"output\":\"ok\"}]", .want = error.MissingCallId },
+        .{ .input = "[{\"type\":\"function_call_output\",\"call_id\":\"\",\"output\":\"ok\"}]", .want = error.MissingCallId },
+    }) |c| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, c.input, .{});
+        defer parsed.deinit();
+        if (parseInput(a, parsed.value, null, null, null, .{})) |*pi_ok| {
+            var pi = pi_ok.*;
+            pi.deinit();
+            return error.TestExpectedError;
+        } else |err| {
+            try testing.expectEqual(c.want, err);
+        }
+    }
 }

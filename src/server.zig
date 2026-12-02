@@ -94,6 +94,8 @@ pub fn requestShutdown() void {
 
 /// The browser chat page: one self-contained file that talks to this server's own API.
 const chat_page_html = @embedFile("webui/index.html");
+/// Clickjacking defenses emitted on every served Web UI HTML response.
+const webui_security_headers = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
 
 /// Installs the load gate and says why the launch folder cannot load, or null: a `--model` folder the gate refuses ends
 /// the boot, as a failed startup load does.
@@ -804,7 +806,7 @@ pub fn handleConnection(
             return;
         },
         .chat_page => {
-            try http_conn.sendResponseQuiet(stream, "200 OK", "text/html; charset=utf-8", chat_page_html);
+            try http_conn.sendResponseQuietWithHeaders(stream, "200 OK", "text/html; charset=utf-8", chat_page_html, webui_security_headers);
             return;
         },
         .models => {

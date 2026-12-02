@@ -984,8 +984,10 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
   approval dialog (**Allow**, **Allow always (session)**, or **Deny**, with **Deny** focused by default; session
   approval is in-memory only and resets when Tools turns off, the folder changes, or Edit toggles), executes approved
   calls through `POST /v1/tools`, and sends results (or denial notices) back to the model. Once a local file tool has
-  run in the session, outbound `fetch_url` and `view_image` URLs that can carry data out (matching `repl_tools.urlCarriesData`)
-  always prompt per call without an "Allow always" option, and data-carrying Markdown image previews wait for an explicit
+  run in the session, outbound `fetch_url` and `view_image` requests to **any non-allowlisted host** (matching
+  `repl_tools.outboundUrlNeedsApproval`; default allowlist has no remote hosts, while loopback stays clean of the prompt
+  and is still refused by the SSRF check) always prompt per call without an "Allow always" option regardless of path
+  length or subdomain shape, and Markdown image previews to non-allowlisted hosts wait for an explicit
   click. Eight tool rounds maximum, then the REPL's nudge (never saved to the chat) and a final request without tools.
   Results are collapsible in the transcript. Tool rows show the query, URL or file argument on one line,
   ellipsized to fit with the full label on hover (including saved conversations).
@@ -1090,10 +1092,11 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
 - **Web tools reach public hosts only**: http/https, no userinfo, local names refused, EVERY resolved address and the
   connected peer (`getpeername`, defeats DNS rebinding) must classify public (`classifyIp4/6`; mapped, NAT64 and 6to4
   judged by their IPv4); each redirect hop re-checked; no cookies, auth headers or POST.
-- **Once a file tool has run in the session, any outbound `fetch_url` or `view_image` whose URL has a query string,
-  userinfo, suspicious/exfil hostname labels, a path over 40 characters, or short encoded/high-entropy path segments
-  asks the user y/N** with the sanitized full URL (`fetchNeedingApproval`; a non-tty stdin answers no): a page-steered
-  model must not carry file content out in a URL.
+- **Once a file tool has run in the session, any outbound `fetch_url` or `view_image` targeting a non-allowlisted host
+  asks the user y/N** with the sanitized full URL (`fetchNeedingApproval` / `outboundUrlNeedsApproval`; a non-tty stdin
+  answers no): short paths, benign-looking subdomains, and bare apex URLs cannot bypass the gate. The default allowlist
+  (`default_outbound_allowlist`) permits no remote public hosts (loopback stays clean of the exfiltration prompt and is
+  still refused by the SSRF public-address check before any connection is made).
 - **Everything the model chose reaches the terminal through `TermFilter`** (trace lines, thought, answer, server
   errors): ESC/CSI/OSC sequences, C0 other than `\n` `\t`, DEL, C1 and invalid UTF-8 are dropped, with state across
   stream deltas, so a tool argument or a fetched page cannot rewrite the trace line.

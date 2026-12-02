@@ -5190,3 +5190,99 @@ test "server: per-model prefix_cache_disk_gb and prefix_cache_mem_gb isolate co-
     }.run);
     try testing.expect(Scenario.checked > 0);
 }
+
+test "L-25: OPTIONS preflight on open API routes advertises Anthropic/OpenAI headers and DELETE while restricted routes omit wildcard CORS" {
+    const t = std.testing;
+    for ([_][]const u8{
+        "OPTIONS /v1/messages HTTP/1.1\r\nOrigin: http://client.example\r\n\r\n",
+        "OPTIONS /v1/chat/completions HTTP/1.1\r\nOrigin: http://client.example\r\n\r\n",
+        "OPTIONS /v1/responses HTTP/1.1\r\nOrigin: http://client.example\r\n\r\n",
+    }) |raw_req| {
+        const resp = try serveOneForTest(raw_req);
+        defer t.allocator.free(resp);
+        try t.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 204 "));
+        try t.expect(std.mem.indexOf(u8, resp, "Access-Control-Allow-Origin: *\r\n") != null);
+        try t.expect(std.mem.indexOf(u8, resp, "DELETE") != null);
+        try t.expect(std.mem.indexOf(u8, resp, "x-api-key") != null);
+        try t.expect(std.mem.indexOf(u8, resp, "anthropic-version") != null);
+        try t.expect(std.mem.indexOf(u8, resp, "anthropic-dangerous-direct-browser-access") != null);
+        try t.expect(std.mem.indexOf(u8, resp, "x-stainless-os") != null);
+    }
+    // Restricted routes must remain excluded from wildcard CORS preflight headers.
+    for ([_][]const u8{
+        "OPTIONS /v1/responses/resp_deadbeef HTTP/1.1\r\nOrigin: http://evil.test\r\n\r\n",
+        "OPTIONS /v1/responses/compact HTTP/1.1\r\nOrigin: http://evil.test\r\n\r\n",
+        "OPTIONS /v1/tools HTTP/1.1\r\nOrigin: http://evil.test\r\n\r\n",
+    }) |raw_req| {
+        const resp = try serveOneForTest(raw_req);
+        defer t.allocator.free(resp);
+        try t.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 204 "));
+        try t.expect(std.mem.indexOf(u8, resp, "Access-Control-Allow-Origin:") == null);
+    }
+}
+
+test "L-35: Web UI HTML responses emit X-Frame-Options: DENY and CSP frame-ancestors none" {
+    const t = std.testing;
+    for ([_][]const u8{
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /chat HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /dashboard HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    }) |raw_req| {
+        const resp = try serveOneForTest(raw_req);
+        defer t.allocator.free(resp);
+        try t.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
+        try t.expect(std.mem.indexOf(u8, resp, "\r\nX-Frame-Options: DENY\r\n") != null);
+        try t.expect(std.mem.indexOf(u8, resp, "\r\nContent-Security-Policy: frame-ancestors 'none'\r\n") != null);
+    }
+}
+
+test "L-24: live WebSocket /v1/responses preserves 1.0 and 1e22 number spelling identically to HTTP" {
+    try eachArch(4, .{ .one_arch = true, .shared = true }, struct {
+        fn run() !void {
+            const payload_fields =
+                \\"model":"tiny","max_output_tokens":2,"temperature":0,"store":true,
+                \\"input":[
+                \\  {"role":"user","content":"u"},
+                \\  {"type":"function_call","call_id":"c1","name":"f","arguments":{"n":1.0,"e":1e22}},
+                \\  {"type":"function_call_output","call_id":"c1","output":"r"}
+                \\],
+                \\"tools":[{"type":"function","name":"f","description":"d","parameters":{"type":"object","properties":{"x":{"type":"number","minimum":1.0,"maximum":1e22}}}}],
+                \\"metadata":{"ratio":1.0,"scale":1e22}
+            ;
+            // HTTP POST /v1/responses
+            const http_resp = try request("POST", "/v1/responses", "{" ++ payload_fields ++ "}");
+            defer gpa.free(http_resp);
+            try std.testing.expect(std.mem.startsWith(u8, http_resp, "HTTP/1.1 200 "));
+            const http_body = responseBody(http_resp);
+            try std.testing.expect(std.mem.indexOf(u8, http_body, "\"minimum\":1.0") != null);
+            try std.testing.expect(std.mem.indexOf(u8, http_body, "\"maximum\":1e22") != null);
+            try std.testing.expect(std.mem.indexOf(u8, http_body, "\"ratio\":1.0") != null);
+            try std.testing.expect(std.mem.indexOf(u8, http_body, "\"scale\":1e22") != null);
+
+            // WebSocket /v1/responses with identical payload fields
+            const fd = try wsConnect();
+            defer _ = std.c.close(fd);
+            try wsSend(fd, "{\"type\":\"response.create\"," ++ payload_fields ++ "}");
+            var terminal: ?[]u8 = null;
+            defer if (terminal) |tf| gpa.free(tf);
+            while (true) {
+                const frame = try wsReadFrame(fd);
+                if (std.mem.startsWith(u8, frame, "{\"type\":\"error\"")) {
+                    gpa.free(frame);
+                    return error.WsTurnFailed;
+                }
+                if (hasResponsesTerminal(frame)) {
+                    terminal = frame;
+                    break;
+                }
+                gpa.free(frame);
+            }
+            const ws_final = terminal.?;
+            try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"minimum\":1.0") != null);
+            try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"maximum\":1e22") != null);
+            try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"ratio\":1.0") != null);
+            try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"scale\":1e22") != null);
+        }
+    }.run);
+}

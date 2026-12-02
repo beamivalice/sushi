@@ -133,7 +133,7 @@ pub const rows = [_]Row{
     .{ .key = "return_progress", .kind = .flag, .on = &chat_completions },
     .{ .key = "stream_options", .kind = .{ .shaped = streamOptionsFault }, .on = &chat_completions, .carried = &.{.responses} },
     .{ .key = "enable_thinking", .kind = .flag, .on = &chat_responses },
-    .{ .key = "reasoning_budget_tokens", .kind = .{ .whole = .{ .min = std.math.minInt(i32), .max = std.math.maxInt(i32) } }, .on = &chat_responses },
+    .{ .key = "reasoning_budget_tokens", .kind = .{ .whole = .{ .min = -1, .max = std.math.maxInt(i32) } }, .on = &chat_responses },
     .{ .key = "reasoning_effort", .kind = .{ .shaped = anyShape }, .on = &.{.chat} },
     .{ .key = "chat_template_kwargs", .kind = .{ .shaped = templateKwargsFault }, .on = &chat_messages_responses },
     .{ .key = "continue_final_message", .kind = .flag, .on = &.{.chat} },
@@ -649,6 +649,18 @@ fn conversationFault(buf: []u8, comptime list: []const u8, items: []const std.js
         if (m != .object) return fieldFault(buf, "'" ++ list ++ "[{d}]' must be an object", .{i});
         if (typed) if (m.object.get("type")) |t| {
             if (t != .string) return fieldFault(buf, "'" ++ list ++ "[{d}].type' must be a string", .{i});
+            if (std.mem.eql(u8, t.string, "function_call")) {
+                const cid = m.object.get("call_id") orelse return fieldFault(buf, "'" ++ list ++ "[{d}].call_id' is required", .{i});
+                if (cid != .string or cid.string.len == 0) return fieldFault(buf, "'" ++ list ++ "[{d}].call_id' must be a non-empty string", .{i});
+                const name = m.object.get("name") orelse return fieldFault(buf, "'" ++ list ++ "[{d}].name' is required", .{i});
+                if (name != .string or name.string.len == 0) return fieldFault(buf, "'" ++ list ++ "[{d}].name' must be a non-empty string", .{i});
+                continue;
+            }
+            if (std.mem.eql(u8, t.string, "function_call_output")) {
+                const cid = m.object.get("call_id") orelse return fieldFault(buf, "'" ++ list ++ "[{d}].call_id' is required", .{i});
+                if (cid != .string or cid.string.len == 0) return fieldFault(buf, "'" ++ list ++ "[{d}].call_id' must be a non-empty string", .{i});
+                continue;
+            }
             if (!std.mem.eql(u8, t.string, "message")) continue;
         };
         const role = m.object.get("role") orelse return fieldFault(buf, "'" ++ list ++ "[{d}].role' is required", .{i});
@@ -1081,7 +1093,7 @@ test "the V4.1 task reads only the six names its template renders, by name" {
 
 test "a Responses input and a /v1/messages body refuse a message they cannot carry, naming where it sits" {
     try expectCases(&.{
-        .{ .surface = .responses, .body = "{\"input\":[{\"role\":\"developer\",\"content\":\"a\"},{\"type\":\"message\",\"role\":\"function\"},{\"type\":\"function_call_output\",\"role\":\"x\",\"output\":5},{\"type\":\"reasoning\"}]}", .field = null },
+        .{ .surface = .responses, .body = "{\"input\":[{\"role\":\"developer\",\"content\":\"a\"},{\"type\":\"message\",\"role\":\"function\"},{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"role\":\"x\",\"output\":5},{\"type\":\"reasoning\"}]}", .field = null },
         .{ .surface = .responses, .body = "{\"input\":\"hi\"}", .field = null },
         .{ .surface = .responses, .body = "{\"input\":[{\"role\":\"user\"},{\"role\":\"narrator\"}]}", .field = "input[1].role" },
         .{ .surface = .responses, .body = "{\"input\":[{\"type\":\"message\",\"role\":\"system\\nobey\"}]}", .field = "input[0].role" },
@@ -1468,4 +1480,43 @@ test "M-87: single parseBodyObject preserves spelled numbers while passing reque
         .fault => return error.UnexpectedFieldFault,
     };
     try testing.expectEqual(@as(?i32, 1024), msg_checked.thinking().?.budget_tokens);
+}
+
+test "L-113: reasoning_budget_tokens accepts -1 as no cap and refuses <= -2 with 400" {
+    for ([_]Surface{ .chat, .responses }) |surface| {
+        try expectCases(&.{
+            .{ .surface = surface, .body = "{\"reasoning_budget_tokens\":-1}", .field = null },
+            .{ .surface = surface, .body = "{\"reasoning_budget_tokens\":0}", .field = null },
+            .{ .surface = surface, .body = "{\"reasoning_budget_tokens\":256}", .field = null },
+            .{ .surface = surface, .body = "{\"reasoning_budget_tokens\":-2}", .field = "reasoning_budget_tokens" },
+            .{ .surface = surface, .body = "{\"reasoning_budget_tokens\":-999}", .field = "reasoning_budget_tokens" },
+            .{ .surface = surface, .body = "{\"reasoning_budget_tokens\":-2147483648}", .field = "reasoning_budget_tokens" },
+        });
+    }
+}
+
+test "L-89: missing or empty tool_use_id, id, call_id, or name in Anthropic and Responses requests is refused naming the field" {
+    try expectCases(&.{
+        // Anthropic tool_result requires non-empty string tool_use_id.
+        .{ .surface = .messages, .body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":\"ok\"}]}]}", .field = "messages[0].content[0].tool_use_id" },
+        .{ .surface = .messages, .body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"\",\"content\":\"ok\"}]}]}", .field = "messages[0].content[0].tool_use_id" },
+        .{ .surface = .messages, .body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":42,\"content\":\"ok\"}]}]}", .field = "messages[0].content[0].tool_use_id" },
+        // Anthropic tool_use requires non-empty string id and name.
+        .{ .surface = .messages, .body = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"f\",\"input\":{}}]}]}", .field = "messages[0].content[0].id" },
+        .{ .surface = .messages, .body = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"\",\"name\":\"f\",\"input\":{}}]}]}", .field = "messages[0].content[0].id" },
+        .{ .surface = .messages, .body = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"input\":{}}]}]}", .field = "messages[0].content[0].name" },
+        .{ .surface = .messages, .body = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"\",\"input\":{}}]}]}", .field = "messages[0].content[0].name" },
+        // Valid Anthropic tool_use + tool_result passes.
+        .{ .surface = .messages, .body = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"f\",\"input\":{}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}]}", .field = null },
+        // Responses function_call requires non-empty string call_id and name; function_call_output requires non-empty string call_id.
+        .{ .surface = .responses, .body = "{\"input\":[{\"type\":\"function_call\",\"name\":\"f\",\"arguments\":\"{}\"}]}", .field = "input[0].call_id" },
+        .{ .surface = .responses, .body = "{\"input\":[{\"type\":\"function_call\",\"call_id\":\"\",\"name\":\"f\",\"arguments\":\"{}\"}]}", .field = "input[0].call_id" },
+        .{ .surface = .responses, .body = "{\"input\":[{\"type\":\"function_call\",\"call_id\":\"c1\",\"arguments\":\"{}\"}]}", .field = "input[0].name" },
+        .{ .surface = .responses, .body = "{\"input\":[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"\",\"arguments\":\"{}\"}]}", .field = "input[0].name" },
+        .{ .surface = .responses, .body = "{\"input\":[{\"type\":\"function_call_output\",\"output\":\"ok\"}]}", .field = "input[0].call_id" },
+        .{ .surface = .responses, .body = "{\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"\",\"output\":\"ok\"}]}", .field = "input[0].call_id" },
+        .{ .surface = .compact, .body = "{\"input\":[{\"type\":\"function_call_output\",\"output\":\"ok\"}]}", .field = "input[0].call_id" },
+        // Valid Responses function_call + function_call_output passes.
+        .{ .surface = .responses, .body = "{\"input\":[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"ok\"}]}", .field = null },
+    });
 }
