@@ -43,3 +43,60 @@ test "dsv41 flags: a Cooler load refuses DFlash2 by the rule every Cooler load t
     try std.testing.expectEqualStrings("--drafter is not served on Sushi Cooler: DFlash2 runs on MLX only; drop the flag, or pass --ds41-mlx-engine", flags.archFlagRefusal(&c, .{ .drafter = true }).?);
     try std.testing.expect(std.mem.startsWith(u8, flags.archFlagRefusal(&c, .{ .kv_quant = true, .drafter = true }).?, "--kv-quant has no effect on deepseek_v41"));
 }
+
+test "dsv41 flags: loop flags are accepted on deepseek_v41, invalid combinations refused, non-DeepSeek refused, and zero [dsv41] loop lines on non-DeepSeek" {
+    const dsv41_flags = @import("dsv41_flags.zig");
+    const dsv41_loop = @import("dsv41_loop.zig");
+    const registry = @import("../arch/registry.zig");
+
+    var ds = model.ModelConfig{ .model_type = "deepseek_v41" };
+    ds.dsv41 = .{ .layers = 40 };
+    try std.testing.expect(flags.supportsLoop(&ds));
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{} }) == null);
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .enabled = true } }) == null);
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .enabled = true, .dir = "/tmp/loop", .depth = 3, .cd_omega = 0.25, .cd_ref = .first, .cd_ref_given = true } }) == null);
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .depth = 2 } }) == null);
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .no_loop = true } }) == null);
+
+    // Invalid combinations on DeepSeek-V4.1 are refused by name.
+    try std.testing.expectEqualStrings("--loopcd-omega and --loopcd-ref need --loop", flags.archFlagRefusal(&ds, .{ .loop = .{ .cd_omega = 0.25 } }).?);
+    try std.testing.expectEqualStrings("--loopcd-omega and --loopcd-ref need --loop", flags.archFlagRefusal(&ds, .{ .loop = .{ .cd_omega = 0, .cd_omega_given = true } }).?);
+    try std.testing.expectEqualStrings("--loopcd-omega and --loopcd-ref need --loop", flags.archFlagRefusal(&ds, .{ .loop = .{ .cd_ref = .first, .cd_ref_given = true } }).?);
+    try std.testing.expectEqualStrings("--loopcd-omega and --loopcd-ref cannot be combined with --no-loop", flags.archFlagRefusal(&ds, .{ .loop = .{ .no_loop = true, .cd_omega = 0.25 } }).?);
+    try std.testing.expectEqualStrings("--loopcd-omega and --loopcd-ref cannot be combined with --no-loop", flags.archFlagRefusal(&ds, .{ .loop = .{ .no_loop = true, .cd_omega = 0, .cd_omega_given = true } }).?);
+    try std.testing.expectEqualStrings("--loop-depth >= 2 cannot be combined with --no-loop or --loop off", flags.archFlagRefusal(&ds, .{ .loop = .{ .no_loop = true, .depth = 3 } }).?);
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .no_loop = true, .depth = 1 } }) == null);
+    try std.testing.expectEqualStrings("--loopcd-omega acts between passes: it needs --loop-depth 2 or more", flags.archFlagRefusal(&ds, .{ .loop = .{ .enabled = true, .depth = 1, .cd_omega = 0.25 } }).?);
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .enabled = true, .depth = 1, .cd_omega = 0, .cd_omega_given = true } }) == null);
+
+    // Boot line emits only for DeepSeek-V4.1 when loop is requested and Meta is present.
+    const mt: dsv41_loop.Meta = .{
+        .core_start = 24,
+        .core_end = 36,
+        .passes = 3,
+        .entry_rank = 128,
+        .dim = 5120,
+        .hc = 4,
+        .lora_scale = 2,
+        .round = .trainer,
+        .control = false,
+        .entry_sha256 = @splat(0),
+        .has_core = true,
+        .has_coda = true,
+    };
+    var line_buf: [256]u8 = undefined;
+    try std.testing.expect(dsv41_flags.loopBootLine(&ds, .{}, mt, &line_buf) == null);
+    const active_line = dsv41_flags.loopBootLine(&ds, .{ .loop = .{ .enabled = true, .depth = 2 } }, mt, &line_buf).?;
+    try std.testing.expectEqualStrings("[dsv41] loop: layers 24..35 run 2 pass(es) (3 trained, LoRA rounding trainer)", active_line);
+
+    // Non-DeepSeek models refuse every --loop* flag by name and emit zero `[dsv41] loop:` lines.
+    for ([_][]const u8{ "qwen4_exp", "hy_v4_flash", "step5_vl", "glm5_next", "mimo_v2" }) |other| {
+        if (registry.ofModelType(other) == null) continue;
+        const cfg = model.ModelConfig{ .model_type = other };
+        try std.testing.expect(!flags.supportsLoop(&cfg));
+        try std.testing.expect(dsv41_flags.loopBootLine(&cfg, .{ .loop = .{ .enabled = true } }, mt, &line_buf) == null);
+        const why = flags.archFlagRefusal(&cfg, .{ .loop = .{ .enabled = true, .depth = 2 } }) orelse return error.TestExpectedRefusal;
+        try std.testing.expect(std.mem.startsWith(u8, why, "--loop"));
+        try std.testing.expect(std.mem.indexOf(u8, why, other) != null);
+    }
+}

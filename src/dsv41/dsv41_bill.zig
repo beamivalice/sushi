@@ -20,6 +20,29 @@ comptime {
     std.debug.assert(dsv41_config.max_layers == @import("../kv_cache.zig").store_layers_max);
 }
 
+/// Resident GPU weight bytes held by a loaded loop export (entry matrices + core/coda LoRAs).
+/// Returns 0 when loop is OFF (`meta_resident_bytes == 0`).
+pub fn loopResidentBytes(meta_resident_bytes: u64) u64 {
+    return meta_resident_bytes;
+}
+
+/// Extra SWA window-ring bytes held by one active request slot for `(depth - 1) * core_len`
+/// looped core passes, sized at Cooler's pool class (`pool_class.poolBytes`) including DSpark
+/// verify slack when `dspark` is true. Returns 0 when loop is OFF (`extra_layers == 0`).
+pub fn loopExtraRingBytesWith(c: *const dsv41_config.Config, extra_layers: usize, dspark: bool) u64 {
+    if (extra_layers == 0) return 0;
+    const slack: u64 = if (dspark) dsv41_config.ring_slack else 0;
+    const one_ring = pool_class.poolBytes(@intCast((@as(u64, c.window) + slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
+    return @as(u64, extra_layers) *| one_ring;
+}
+
+/// Extra SWA window-ring bytes held per active request slot for `extra_layers` looped passes
+/// (`(depth - 1) * core_len` 128-token SWA window rings, with verify slack when `c.dspark.block > 0`).
+/// Returns 0 when loop is OFF (`extra_layers == 0`).
+pub fn loopExtraRingBytes(c: *const dsv41_config.Config, extra_layers: usize) u64 {
+    return loopExtraRingBytesWith(c, extra_layers, c.dspark.block > 0);
+}
+
 /// The restore points a DeepSeek prefill holds in RAM while it runs: with a RAM tier the capped list plus the copy
 /// taken before a thin, each a full copy of the state at most `seq` tokens deep; SSD-first only what is in flight to
 /// the tier. Zero with no prefix cache at all.

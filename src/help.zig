@@ -204,6 +204,21 @@ const shared =
     \\                      token's pick moves to its next-best expert; the
     \\                      memory bill shrinks by the dropped bytes. Answers
     \\                      change, so score it with `sushi kld compare`.
+    \\  --loop [<dir|off>]  Looped-decoder models only: enable recurrent core passes
+    \\                      using the pack's baked <model-dir>/loop/ adapter or an
+    \\                      explicit export directory (default: off; 'off' disables
+    \\                      looping).
+    \\  --no-loop           Looped-decoder models only: disable looped decoding and
+    \\                      run the stock model.
+    \\  --loop-depth <T>    Passes of the looped core, 1..8 (default: the export's
+    \\                      trained pass count; 1 runs stock unless the export is a
+    \\                      control run).
+    \\  --loopcd-omega <w>  With --loop past one pass: LoopCD-Hidden weight, 0..4
+    \\                      (default 0, off). Extrapolates the final pass output w
+    \\                      further from the --loopcd-ref pass at its own RMS on
+    \\                      thinking rows.
+    \\  --loopcd-ref <r>    LoopCD-Hidden reference pass: first, or prev (the pass
+    \\                      before the last; default).
     \\  --kv-quant <mode>   KV-cache quantization scheme:
     \\                        8, 6 or 4 — affine group quant; default 8 on
     \\                          every model but DeepSeek-V4.1, which has no

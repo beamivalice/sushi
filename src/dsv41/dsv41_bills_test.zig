@@ -1104,3 +1104,62 @@ test "DeepSeek static bill: a load that joins rows bills every point slot a seat
     const terms = dsv41_bill.ledgerTerms(&config, bills_policy.defaultKvBits(&config), 2048).?;
     try t.expect(terms.points >= @as(u64, store.point_slots) * config.dsv41.?.stateFixedBytes(config.drafterOn()));
 }
+
+test "DeepSeek loop bill: extra_layers == 0 and resident == 0 are zero and leave every existing bill unchanged; extra_layers > 0 bills exact pool-classed SWA window rings" {
+    const t = std.testing;
+    const pool_class = @import("../tensor/pool_class.zig");
+    const dsv41_loop = @import("dsv41_loop.zig");
+
+    var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
+    config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
+    config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+    config.max_position_embeddings = 1_048_576;
+    @import("../cooler_side.zig").forTest(&config, true);
+    defer @import("../cooler_side.zig").forTest(&config, false);
+
+    const c = &config.dsv41.?;
+    const kv = bills_policy.defaultKvBits(&config);
+
+    // Loop OFF identity: zero extra resident and ring bytes, existing ledgerTerms unchanged.
+    try t.expectEqual(@as(u64, 0), dsv41_bill.loopResidentBytes(0));
+    try t.expectEqual(@as(u64, 0), dsv41_bill.loopExtraRingBytes(c, 0));
+    try t.expectEqual(@as(u64, 0), dsv41_bill.loopExtraRingBytesWith(c, 0, false));
+    const base_terms = dsv41_bill.ledgerTerms(&config, kv, 2048).?;
+    try t.expectEqual(base_terms.fixed, base_terms.fixed + dsv41_bill.loopExtraRingBytes(c, 0));
+
+    // Loop ON: residentBytes passes through exact adapter weight bytes; extra rings scale linearly with (depth - 1) * core_len.
+    const adapter_bytes: u64 = 180 << 20;
+    try t.expectEqual(adapter_bytes, dsv41_bill.loopResidentBytes(adapter_bytes));
+
+    const mt: dsv41_loop.Meta = .{
+        .core_start = 24,
+        .core_end = 36,
+        .passes = 3,
+        .entry_rank = 128,
+        .dim = 5120,
+        .hc = 4,
+        .lora_scale = 2,
+        .round = .trainer,
+        .control = false,
+        .entry_sha256 = @splat(0),
+        .has_core = true,
+        .has_coda = true,
+    };
+    const extra_d2 = dsv41_loop.extraLayers(mt, 2);
+    const extra_d3 = dsv41_loop.extraLayers(mt, 3);
+    try t.expectEqual(@as(usize, 12), extra_d2);
+    try t.expectEqual(@as(usize, 24), extra_d3);
+
+    const one_ring_dspark = pool_class.poolBytes(@intCast((@as(u64, c.window) + dsv41_config.ring_slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
+    const one_ring_plain = pool_class.poolBytes(@intCast(@as(u64, c.window) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
+    try t.expect(one_ring_dspark >= (@as(u64, c.window) + dsv41_config.ring_slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes);
+    try t.expect(one_ring_plain >= @as(u64, c.window) * @as(u64, c.head_dim) * dsv41_config.act_bytes);
+
+    try t.expectEqual(@as(u64, 12) * one_ring_dspark, dsv41_bill.loopExtraRingBytes(c, extra_d2));
+    try t.expectEqual(@as(u64, 24) * one_ring_dspark, dsv41_bill.loopExtraRingBytes(c, extra_d3));
+    try t.expectEqual(@as(u64, 12) * one_ring_plain, dsv41_bill.loopExtraRingBytesWith(c, extra_d2, false));
+
+    var no_dspark = c.*;
+    no_dspark.dspark = .{};
+    try t.expectEqual(@as(u64, 12) * one_ring_plain, dsv41_bill.loopExtraRingBytes(&no_dspark, extra_d2));
+}
