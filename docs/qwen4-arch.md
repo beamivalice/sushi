@@ -31,6 +31,7 @@ hidden 2560, expert intermediate 640. Served STQ packs and the BF16 checkpoint d
 | `src/qwen4/qwen4_load.zig` | The load hooks (`arch/load.zig`): the PLE placement check, the verify warm-up at every draft width, the native fused BF16 checkpoint's key map and delta-norm list for the streamed loader |
 | `src/qwen4/arch.zig` `kernels` | The kernel arms shared code sizes by (`arch/kernels.zig`): the batched QSA gather and its KV floor, the fused score bank, the env warm-up, the `QWEN4_STANDIN` MoE stand-ins |
 | `src/qwen4/qwen4_bill_test.zig` / `qwen4_bill_live_test.zig` | The Flash-Next bill tests: host tier (QSA mask, sheet and history, MTP head, long-context admission) and the live-memory ones |
+| `src/qwen4/qwen4_loop.zig` / `qwen4_loop_rt.zig` / `qwen4_loop_test.zig` | Cooler-native looped reasoning: pure MLX-free `mlx_serve_looped_qwen4_exp_v1` loader & SHA-256 validator (`qwen4_loop.zig`), fused GPU runtime (`qwen4_loop_rt.zig`, `+0 B` metallib over `src/tensor/loop_ops.zig`), and GPU parity/integration tests (`qwen4_loop_test.zig`) |
 
 ## Trunk rules
 
@@ -294,6 +295,51 @@ A quantized pack whose experts stream takes `--drop-expert n` as DeepSeek does
   load or a request freed, and an unload that gives back everything.
 - **Closures**: a Cooler load compiles none; each chain runs op by op, MLX's unfused bytes (the f32 GDN gate's compiled
   kernel sits a few ulps from that chain).
+
+<a id="looped-reasoning"></a>
+## Looped reasoning (Cooler-native)
+
+Flash-Next supports Cooler-native looped reasoning (`qwen4_flags.supports_loop = true`) for
+`Looped-Qwen3.8-Flash-Next` adapter bundles (`loop_adapter_mlx.json` + `loop_adapter_mlx.safetensors`,
+`format == "mlx_serve_looped_qwen4_exp_v1"`). An adapter beside the pack (`<model-dir>/loop/`) is auto-discovered
+when `--loop` or per-model `loop: true` is set, or pointed to explicitly via `--loop <dir>` / `--loop-depth <T>`.
+When loop is inactive or `depth == 1`, execution takes a zero-overhead `T = 1` bypass (bit-exact stock; `0 B`
+extra slot state and unchanged static bills).
+
+- **Validated schemas**: `qwen4_loop.zig` (pure MLX-free, host-tested) verifies SHA-256 against
+  `loop_adapter_mlx.safetensors`, `tensor_count`, exact shapes, dtypes, and finiteness for both `default_t2`/`default_t3`
+  (`mul_ref_rms` + `core_exit` + `global` LoopCD, gracefully ignoring optional `dflash_bridges.*` tensors) and
+  `sft_v21_t3` (`rms_match` + `layer_tap` + `per_stream` LoopCD, optional `float16` adapter weights on a `bfloat16`
+  model, and `coda_gate_lora_rank == 0`). Depths above `num_passes` clamp pass-indexed weights to `num_passes - 1`.
+- **Zero-new-kernel fused execution (`+0 B` `sushi.metallib`)**:
+  - `FourStreamWorkspaceEntry`: load time reorders `entry_a_t` rows once from `[ns_0..ns_{hc-1}, na_0..na_{hc-1}]`
+    to interleaved `[ns_0, na_0, ...]` transposed to `[r, 2*hc*D]` and splits `entry_b_t` to `[hc, r, D]`; runtime
+    runs `loop_ops.entryNormConcat` -> `loraDown` -> `entryUpMix` with zero intermediate `delta` buffer.
+  - `GroupedCrossPassMixer`: load time transposes `mix_a_t` to `[r, hc*D]` and splits `mix_b_t` to `[hc, r, D]`;
+    runtime runs `loop_ops.rmsNormOnePlus` -> `loraDown` -> in-place `loop_ops.crossUpMixInto` (reusing existing
+    `OP=2`), reading either previous core exit (`core_exit`) or previous pass's per-layer tap (`layer_tap`).
+  - **All 13 pre-folded LoRA targets** (`scale = 1.0`, `.sushi` rounding) across core passes `1..num_passes-1` and
+    coda layers `core_end..core_end+coda_lora_layers`: GDN `in_proj_{qkv,z,a,b}` + `out_proj`, QSA `{q,k,v,o}_proj`,
+    MoE router **`mlp.gate.lora_proj`** (added onto router logits before top-k), and `mlp.shared_expert.{gate,up,down}_proj`.
+    Shared-input targets stack into one `loop_ops.loraDown` per group (`qkv+z+a+b`, `q+k+v`, and `mlp.gate+shared_gate+shared_up`)
+    plus in-place `loraUpAddInto`.
+  - **LoopCD-Hidden**: `loop_ops.loopCdHiddenMode` runs at the final core exit honoring `loop_cd_rms_mode`
+    (`.global` / `.per_stream`), `loop_cd_ref` (`.prev` / `.first`), and per-row `thinking_mask: u32` across joined
+    multi-row decode (`forwardQwen4DecodeRows`), short-circuiting with 0 dispatches when `omega == 0` or `mask == 0`.
+  - **D97 sealed pool**: `LoopRuntime.warmPipelines` pre-warms all loop PSOs (including cross-dtype F16-on-BF16 and
+    F32-base router LoRA PSOs) before `core.seal()` for `0` late pipelines and `0` `PlanEscape`.
+- **Extra-pass hybrid state, billing & prefix-cache isolation**:
+  - Core layers `[core_start, core_end)` keep heap-allocated `LoopLayerExtra` slots (`(depth - 1) * core_len` GDN
+    recurrent + QSA KV/history slots; `null` = 0 B when off) on `QsaEntryAccel`, rolled back alongside pass-0 state
+    during MTP partial-accept verify via `rollbackQsaAux`.
+  - `qwen4_bill.zig` bills extra-pass GDN fixed state, extra-pass QSA KV/history per-token rates, and adapter
+    residency (`qwen4_load.residentLoadBytes`); stock `T = 1` bills stay bit-exact.
+  - `qwen4_prefix.zig` salts the SSD namespace with `LoopKey{ depth, digest }` (`diskLayoutKey`) and packs/unpacks
+    extra-pass GDN and QSA KV/history states on RAM and SSD (`DiskTier`) checkpoints (`captureCheckpoint`), keeping
+    `T = 1`, `T = 2`, `T = 3`, and distinct adapters isolated while preserving multi-turn prefix reuse.
+  - Streamed packs publish the expanded visit schedule via `expert_stream.setVisitSchedule`.
+- **Refusals**: `qwen4_flags.refusal` rejects `--loop` combined with legacy MLX (`--qwen-mlx-engine` /
+  `qwen_cooler: false`), non-Cooler formats, `--drafter`, or `--tp`.
 
 ## Oracle and fixtures
 

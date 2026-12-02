@@ -245,6 +245,85 @@ pub fn reserveFor(
     const idx_nh: c_int = @intCast(cfg.indexer_n_heads);
     const qsa_ratio: usize = @max(@as(usize, cfg.indexer_compress_ratio), 1);
 
+    // Cooler-native looped reasoning (`T >= 2`): unpack any restored extra-pass snapshots (including
+    // axis-0 stacked `[1 + E, ...]` QSA `aux_state`/`qsa_pooled`) BEFORE pass-0 `ensureQsaLayerFixed`
+    // copies pass-0 history into batch-1 fixed buffers, and pre-allocate extra-pass GDN + QSA slots
+    // (`&.{}` = 0 B when off).
+    if (entries) |es| {
+        if (xfm.arch_state.qwen4.loop) |lp| if (lp.isActive()) {
+            const extra_passes = lp.extraPassCount();
+            const cs: usize = @min(@as(usize, lp.meta.core_start), n_layers);
+            const ce: usize = @min(@as(usize, lp.meta.core_end), n_layers);
+            var first_qsa: ?usize = null;
+            for (ml[0..n_layers], 0..) |*lw, li| {
+                if (lw.attn == .full and first_qsa == null) first_qsa = li;
+            }
+            if (first_qsa) |fq| qwen4_qsa_state.clearLoopRollbackPeers(es, fq);
+            for (cs..ce) |li| {
+                const lw = &ml[li];
+                switch (lw.attn) {
+                    .full => |*fa| {
+                        const le = try qwen4_qsa_state.ensureLoopLayerExtra(&es[li], xfm.allocator, extra_passes, cache.config);
+                        try qwen4_qsa_state.unpackPendingLoopExtra(&es[li], s);
+                        if (le.extra_kv) |*ekv| {
+                            ekv.reserve_tokens = @max(ekv.reserve_tokens, cache.reserve_tokens);
+                            ekv.bound(@max(ekv.end_tokens, cache.end_tokens));
+                            try ekv.growToReservation(s);
+                            for (0..extra_passes) |pi| {
+                                try ekv.preallocateGlobalLayer(@intCast(pi), 1, kv_heads, hd, hd, .bfloat16, s);
+                            }
+                        }
+                        if (fa.idx_qk_w.ctx != null and idx_hd > 0) {
+                            qwen4_qsa_state.reserveQsaHistory(le.extra_ssm, .{
+                                .reserve = cache.reserve_tokens,
+                                .end = cache.end_tokens,
+                            });
+                            for (le.extra_ssm) |*xe| {
+                                try ensureQsaLayerFixed(xe, 1, idx_hd, idx_nh, qsa_ratio, cache.end_tokens, cfg, has_mtp, s);
+                            }
+                        }
+                    },
+                    .linear => {
+                        const le = try qwen4_qsa_state.ensureLoopLayerExtra(&es[li], xfm.allocator, extra_passes, null);
+                        try qwen4_qsa_state.unpackPendingLoopExtra(&es[li], s);
+                        for (le.extra_ssm) |*xe| {
+                            if (xe.ssm_state.ctx != null and mlx.mlx_array_dtype(xe.ssm_state) != state_dtype) {
+                                var cast = mlx.mlx_array_new();
+                                errdefer _ = mlx.mlx_array_free(cast);
+                                try mlx.check(mlx.mlx_astype(&cast, xe.ssm_state, state_dtype, s));
+                                try mlx.check(mlx.mlx_array_eval(cast));
+                                _ = mlx.mlx_array_free(xe.ssm_state);
+                                xe.ssm_state = cast;
+                            }
+                            try fixed_ring.ensureSlice(&xe.conv_fixed, conv_elems, .bfloat16, s);
+                            try fixed_ring.ensureSlice(&xe.ssm_fixed, ssm_elems, state_dtype, s);
+                            if (has_mtp) {
+                                if (spec_state_slots > 0) {
+                                    try fixed_ring.ensureCap(&xe.spec_state_fixed, ci(spec_state_slots) * ssm_elems, state_dtype, s);
+                                } else {
+                                    fixed_ring.freeOne(&xe.spec_state_fixed);
+                                }
+                                try fixed_ring.ensureCap(&xe.spec_conv_fixed, ci((kernel - 1 + max_verify) * conv_dim), .bfloat16, s);
+                                if (lw.attn.linear.ab != .absent) {
+                                    fixed_ring.freeOne(&xe.spec_a_fixed);
+                                    try fixed_ring.ensureCap(&xe.spec_ab_fixed, ci(2 * max_verify * hv), .bfloat16, s);
+                                    try fixed_ring.ensureCap(&xe.spec_b_fixed, ci(max_verify * hv), .bfloat16, s);
+                                } else {
+                                    fixed_ring.freeOne(&xe.spec_ab_fixed);
+                                    try fixed_ring.ensureCap(&xe.spec_a_fixed, ci(max_verify * hv), .bfloat16, s);
+                                    try fixed_ring.ensureCap(&xe.spec_b_fixed, ci(max_verify * hv), .bfloat16, s);
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+            if (first_qsa) |fq| {
+                try qwen4_qsa_state.linkLoopRollbackPeers(es, xfm.allocator, fq, cs, ce);
+            }
+        };
+    }
+
     for (ml[0..n_layers], 0..) |*lw, li| {
         switch (lw.attn) {
             .full => |*fa| {
@@ -299,6 +378,51 @@ pub fn reserveFor(
 
     if (mtp_live) |mlv| {
         try reserveMtpLive(xfm, mlv, target_reach);
+    }
+}
+
+/// Ensures heap-allocated extra-pass GDN & QSA slots exist and any restored snapshots are unpacked
+/// before a looped forward (safe under both planned static-bill and unplanned direct forwards).
+pub fn ensureLoopExtra(xfm: *Trunk, cache: *KVCache, entries: ?[]SSMCacheEntry) !void {
+    const lp = xfm.arch_state.qwen4.loop orelse return;
+    if (!lp.isActive()) return;
+    const es = entries orelse return;
+    const ml = xfm.moe_layers orelse return;
+    const n_layers: usize = @min(@as(usize, xfm.config.num_hidden_layers), ml.len);
+    const cs: usize = @min(@as(usize, lp.meta.core_start), n_layers);
+    const ce: usize = @min(@as(usize, lp.meta.core_end), n_layers);
+    const extra_passes = lp.extraPassCount();
+    // Fast path: already sized with no pending unpack -> 0 allocations, 0 GPU ops.
+    var needs_work = false;
+    for (cs..ce) |li| {
+        const le = qwen4_qsa_state.loopExtraOf(&es[li]) orelse {
+            needs_work = true;
+            break;
+        };
+        if (le.extra_ssm.len != extra_passes or le.pending_a.ctx != null) {
+            needs_work = true;
+            break;
+        }
+        if (ml[li].attn == .full and (le.extra_kv == null or qwen4_qsa_state.entryHasStackedLoopQsa(&es[li], extra_passes))) {
+            needs_work = true;
+            break;
+        }
+    }
+    if (!needs_work) return;
+    const owned = if (mlx.engine.isStream(xfm.s)) mlx.engine.widePhase() else null;
+    defer if (owned) |w| w.end();
+    var first_qsa: ?usize = null;
+    for (ml[0..n_layers], 0..) |*lw, li| {
+        if (lw.attn == .full and first_qsa == null) first_qsa = li;
+    }
+    if (first_qsa) |fq| qwen4_qsa_state.clearLoopRollbackPeers(es, fq);
+    for (cs..ce) |li| {
+        const kv_opt: ?trunk_mod.KVQuantConfig = if (ml[li].attn == .full) cache.config else null;
+        _ = try qwen4_qsa_state.ensureLoopLayerExtra(&es[li], xfm.allocator, extra_passes, kv_opt);
+        try qwen4_qsa_state.unpackPendingLoopExtra(&es[li], xfm.s);
+    }
+    if (first_qsa) |fq| {
+        try qwen4_qsa_state.linkLoopRollbackPeers(es, xfm.allocator, fq, cs, ce);
     }
 }
 

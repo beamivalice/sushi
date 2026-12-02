@@ -29,7 +29,6 @@ const makeArange = kd.makeArange;
 const ssmArrVal = kd.ssmArrVal;
 const tmpRoot = kd.tmpRoot;
 
-
 /// A test tensor of `shape` filled with `v` (f32). Owned by the caller.
 fn filledArray(shape: []const c_int, v: f32, s: mlx.mlx_stream) !mlx.mlx_array {
     const scalar = try mlx.newFloat(v);
@@ -166,6 +165,7 @@ fn writeQsaHistory(self: *DiskTier, dir_rel: []const u8, cp: *const trunk_mod.SS
         try meta.append(self.allocator, .{ .key = "qsa_rows", .value = rs[0 .. rs.len - 1] });
     }
     for (cp.layers, 0..) |l, li| {
+        if (!qwen4_qsa_state.snapshotHasQsaHistory(&l)) continue;
         const names = .{ "aux", "pooled" };
         const arrs = .{ l.aux_state, l.qsa_pooled };
         inline for (names, arrs) |name, arr| {
@@ -1258,7 +1258,6 @@ test "DiskTier: an inherited QSA history is dropped on extend past the common pr
 }
 
 test "modelFingerprint: the f32 and the --qwen-gdn 16 GDN layouts each get their own SSD namespace" {
-
     try test_note.needArchs(&.{"glm5"});
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1982,11 +1981,11 @@ test "DiskTier: an extended QSA history writes only its new segments and the tai
         defer for (&cps) |*cp| cp.deinit(testing.allocator);
         try qwen4_qsa_state.attachQsaHistoryToLatest(&cps, &src, s);
         _ = try tier.appendCommit(cache.entries, @intCast(rows), cache.config, tokens[0..@intCast(rows)], false, &cps, s);
-        if (turn == 0) first_qsa = tier.stats.snapshot().written[@intFromEnum(write_stats.Kind.qsa)];
+        if (turn == 0) first_qsa = tier.stats.snapshot().written[@backingInt(write_stats.Kind.qsa)];
     }
     const e = &tier.entries.items[0];
     try testing.expectEqual(@as(usize, 6), e.qsa_segs.len);
-    const wrote = tier.stats.snapshot().written[@intFromEnum(write_stats.Kind.qsa)] - first_qsa;
+    const wrote = tier.stats.snapshot().written[@backingInt(write_stats.Kind.qsa)] - first_qsa;
     try testing.expectEqual(e.qsa_segs[4].bytes + e.qsa_segs[5].bytes + e.qsa_history_bytes, wrote);
     const id = e.id;
     tier.deinit();
@@ -2156,12 +2155,12 @@ test "DiskTier: a diverging entry keeps the donor's QSA history segments as link
     defer for (&cps) |*cp| cp.deinit(testing.allocator);
     try qwen4_qsa_state.attachQsaHistoryToLatest(&cps, &src, s);
     _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &toks.a, false, &cps, s);
-    const before = tier.stats.snapshot().written[@intFromEnum(write_stats.Kind.qsa)];
+    const before = tier.stats.snapshot().written[@backingInt(write_stats.Kind.qsa)];
     _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &toks.b, false, &cps, s);
     const heir = &tier.entries.items[1];
     try testing.expectEqual(@as(usize, 4), heir.qsa_segs.len);
     try testing.expectEqual(@as(u32, 4), heir.qsa_segs_inherited);
-    try testing.expectEqual(heir.qsa_history_bytes, tier.stats.snapshot().written[@intFromEnum(write_stats.Kind.qsa)] - before);
+    try testing.expectEqual(heir.qsa_history_bytes, tier.stats.snapshot().written[@backingInt(write_stats.Kind.qsa)] - before);
     const id = heir.id;
     tier.entries.items[0].last_used = heir.last_used + 1;
     tier.invalidateNewest();
@@ -2198,8 +2197,8 @@ test "DiskTier: the persisted line counts every byte a commit writes but the man
     const spec: kd.SpecCommit = .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 };
     _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &tokens, false, &cps, null, spec, s);
     const snap = tier.stats.snapshot();
-    try testing.expect(snap.written[@intFromEnum(write_stats.Kind.qsa)] > 0 and snap.written[@intFromEnum(write_stats.Kind.spec)] > 0);
-    try testing.expectEqual(snap.totalWritten() - snap.written[@intFromEnum(write_stats.Kind.meta)], tier.last_persist_bytes);
+    try testing.expect(snap.written[@backingInt(write_stats.Kind.qsa)] > 0 and snap.written[@backingInt(write_stats.Kind.spec)] > 0);
+    try testing.expectEqual(snap.totalWritten() - snap.written[@backingInt(write_stats.Kind.meta)], tier.last_persist_bytes);
 }
 
 test "DiskTier write counters: a QSA history rewritten for a longer checkpoint counts its full bytes again, beside the checkpoint files" {
@@ -2230,7 +2229,7 @@ test "DiskTier write counters: a QSA history rewritten for a longer checkpoint c
     _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, &first, s);
     const qsa_one = tier.entries.items[0].qsa_history_bytes;
     try testing.expect(qsa_one > 0);
-    try testing.expectEqual(qsa_one, tier.stats.snapshot().written[@intFromEnum(write_stats.Kind.qsa)]);
+    try testing.expectEqual(qsa_one, tier.stats.snapshot().written[@backingInt(write_stats.Kind.qsa)]);
 
     var long = buildHybridEntries(s, 200.0, 600.0);
     defer freeHybridEntries(&long);
@@ -2245,10 +2244,10 @@ test "DiskTier write counters: a QSA history rewritten for a longer checkpoint c
     try testing.expectEqual(@as(u32, 2000), e.qsa_history_rows);
     try testing.expect(e.qsa_history_bytes > qsa_one);
     const snap = tier.stats.snapshot();
-    try testing.expectEqual(qsa_one + e.qsa_history_bytes, snap.written[@intFromEnum(write_stats.Kind.qsa)]);
+    try testing.expectEqual(qsa_one + e.qsa_history_bytes, snap.written[@backingInt(write_stats.Kind.qsa)]);
     var points: u64 = 0;
     for (e.ssm_bytes) |b| points += b;
-    try testing.expectEqual(points, snap.written[@intFromEnum(write_stats.Kind.ssm)]);
+    try testing.expectEqual(points, snap.written[@backingInt(write_stats.Kind.ssm)]);
     try testing.expectEqual(@as(u64, 0), snap.failed);
 }
 

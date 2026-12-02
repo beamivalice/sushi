@@ -1117,21 +1117,23 @@ pub fn rmsNormOnePlus(s: S, x: A, norm_w: ?A, out_dtype: mlx.mlx_dtype, eps: f32
     return opReshape(s, outs[0], &.{ ci(sh.l), ci(sh.d) });
 }
 
-fn crossMixImpl(s: S, h_cur: A, m_src: A, p: CrossMixBuffers, in_place: bool) !A {
+fn crossUpMixImpl(s: S, h_cur: A, mid: A, b: A, one_plus_dk: A, gamma: A, in_place: bool) !A {
     const dt = mlx.mlx_array_dtype(h_cur);
-    const wdt = mlx.mlx_array_dtype(p.a_t);
-    if (!isFloatDtype(dt) or mlx.mlx_array_dtype(m_src) != dt) return core.refusing("crossMix requires matching float16/bfloat16/float32 streams", error.TensorDtype);
-    if (!isFloatDtype(wdt) or mlx.mlx_array_dtype(p.b) != wdt) return core.refusing("crossMix requires matching float16/bfloat16/float32 weights", error.TensorDtype);
-    if (!sameShape(h_cur, m_src)) return error.TensorShape;
+    const wdt = mlx.mlx_array_dtype(b);
+    if (!isFloatDtype(dt) or !isFloatDtype(wdt)) return core.refusing("crossUpMix requires float16/bfloat16/float32 operands", error.TensorDtype);
+    try requireF32(mid);
     const sh = try parseStreamShape(h_cur);
-    const dk_mode = try crossCoeffMode(p.one_plus_dk, sh.hc, sh.d);
-    const gm_mode = try crossCoeffMode(p.gamma, sh.hc, sh.d);
-    const bsh = mlx.getShape(p.b);
+    const dk_mode = try crossCoeffMode(one_plus_dk, sh.hc, sh.d);
+    const gm_mode = try crossCoeffMode(gamma, sh.hc, sh.d);
+
+    const msh = mlx.getShape(mid);
+    if (msh.len != 3 or msh[0] != ci(sh.l) or msh[1] != ci(sh.hc) or msh[2] <= 0) return error.TensorShape;
+    const bsh = mlx.getShape(b);
     const grouped_b = bsh.len == 3;
     if (grouped_b) {
-        if (bsh[0] != ci(sh.hc) or bsh[2] != ci(sh.d)) return error.TensorShape;
+        if (bsh[0] != ci(sh.hc) or bsh[1] != msh[2] or bsh[2] != ci(sh.d)) return error.TensorShape;
     } else if (bsh.len == 2) {
-        if (bsh[1] != ci(sh.d)) return error.TensorShape;
+        if (bsh[0] != msh[2] or bsh[1] != ci(sh.d)) return error.TensorShape;
     } else return error.TensorShape;
 
     // Evaluate in-place eligibility before creating any temporary views so sole-owned `h_cur`
@@ -1143,21 +1145,6 @@ fn crossMixImpl(s: S, h_cur: A, m_src: A, p: CrossMixBuffers, in_place: bool) !A
     };
     const h3: A = h3_owned orelse h_cur;
 
-    const u_dt: mlx.mlx_dtype = wdt;
-    const u = blk: {
-        const m3 = try asStream3(s, m_src, sh);
-        defer _ = mlx.mlx_array_free(m3);
-        break :blk try rmsNormOnePlus(s, m3, p.norm_w, u_dt, p.eps, p.one_plus_dk);
-    };
-    defer _ = mlx.mlx_array_free(u);
-
-    const mid = try loraDownStream(s, u, p.a_t);
-    defer _ = mlx.mlx_array_free(mid);
-
-    const msh = mlx.getShape(mid);
-    const expect_r = if (grouped_b) bsh[1] else bsh[0];
-    if (msh[2] != expect_r) return error.TensorShape;
-
     const sc_t = try makeScalarF32(s, 0.0);
     defer _ = mlx.mlx_array_free(sc_t);
     const fl_t = try makeScalarI32(s, @bitCast(dk_mode | (gm_mode << 2)));
@@ -1168,7 +1155,7 @@ fn crossMixImpl(s: S, h_cur: A, m_src: A, p: CrossMixBuffers, in_place: bool) !A
     try metal_def.launch(
         s,
         &loop_proj_def,
-        &.{ h3, h3, mid, p.b, p.one_plus_dk, p.gamma, mid, mid, sc_t, fl_t, sc_t },
+        &.{ h3, h3, mid, b, one_plus_dk, gamma, mid, mid, sc_t, fl_t, sc_t },
         &.{.{ .shape = &out_shape, .dt = dt, .into = into }},
         .{ 128 * ((sh.d + 127) / 128), sh.hc, (sh.l + 3) / 4 },
         .{ 128, 1, 1 },
@@ -1184,6 +1171,39 @@ fn crossMixImpl(s: S, h_cur: A, m_src: A, p: CrossMixBuffers, in_place: bool) !A
     if (!sh.was_2d) return outs[0];
     defer _ = mlx.mlx_array_free(outs[0]);
     return opReshape(s, outs[0], &.{ ci(sh.l), ci(sh.d) });
+}
+
+/// Fused cross-pass up-projection + residual mix (`mid @ b` + `one_plus_dk * h_cur + gamma * delta`),
+/// reusing `OP=2` so callers with flattened multi-stream down-projections pay zero extra kernels.
+pub fn crossUpMix(s: S, h_cur: A, mid: A, b: A, one_plus_dk: A, gamma: A) !A {
+    return crossUpMixImpl(s, h_cur, mid, b, one_plus_dk, gamma, false);
+}
+
+/// Fused cross-pass up-projection + residual mix writing in place over `h_cur` when eligible.
+pub fn crossUpMixInto(s: S, h_cur: A, mid: A, b: A, one_plus_dk: A, gamma: A) !A {
+    return crossUpMixImpl(s, h_cur, mid, b, one_plus_dk, gamma, true);
+}
+
+fn crossMixImpl(s: S, h_cur: A, m_src: A, p: CrossMixBuffers, in_place: bool) !A {
+    const dt = mlx.mlx_array_dtype(h_cur);
+    const wdt = mlx.mlx_array_dtype(p.a_t);
+    if (!isFloatDtype(dt) or mlx.mlx_array_dtype(m_src) != dt) return core.refusing("crossMix requires matching float16/bfloat16/float32 streams", error.TensorDtype);
+    if (!isFloatDtype(wdt) or mlx.mlx_array_dtype(p.b) != wdt) return core.refusing("crossMix requires matching float16/bfloat16/float32 weights", error.TensorDtype);
+    if (!sameShape(h_cur, m_src)) return error.TensorShape;
+    const sh = try parseStreamShape(h_cur);
+
+    const u_dt: mlx.mlx_dtype = wdt;
+    const u = blk: {
+        const m3 = try asStream3(s, m_src, sh);
+        defer _ = mlx.mlx_array_free(m3);
+        break :blk try rmsNormOnePlus(s, m3, p.norm_w, u_dt, p.eps, p.one_plus_dk);
+    };
+    defer _ = mlx.mlx_array_free(u);
+
+    const mid = try loraDownStream(s, u, p.a_t);
+    defer _ = mlx.mlx_array_free(mid);
+
+    return crossUpMixImpl(s, h_cur, mid, p.b, p.one_plus_dk, p.gamma, in_place);
 }
 
 /// Fused 3-dispatch cross-pass residual mixer (`rmsNormOnePlus` -> `loraDownStream` -> `cross_up_mix`).

@@ -1,0 +1,1521 @@
+//! Flash-Next (`qwen4_exp`) Cooler-native looped reasoning export (`--loop [<dir|off>]`, `--no-loop`,
+//! `--loop-depth T`, `--loopcd-omega`, `--loopcd-ref`): a span of hybrid GDN+QSA layers (the core,
+//! `[core_start, core_end)`) runs `T` passes, each pass `p >= 1` entered through a four-stream gated
+//! workspace entry (`FourStreamWorkspaceEntry`) from the anchor and previous core output, with optional
+//! per-layer cross-pass residual mixers (`GroupedCrossPassMixer`, `.core_exit` or `.layer_tap`),
+//! 13 pre-folded BF16/F16 LoRA targets across core passes `1..num_passes-1` and coda layers
+//! `[core_end, core_end + coda_lora_layers)` (including `mlp.gate.lora_proj` router LoRA), and optional
+//! LoopCD-Hidden extrapolation (`.global` or `.per_stream` RMS) before the coda.
+//!
+//! Directory layout (`format == "mlx_serve_looped_qwen4_exp_v1"`):
+//!   - `loop_adapter_mlx.json` (manifest + SHA-256 of the weights file)
+//!   - `loop_adapter_mlx.safetensors` (F32 norms/gates/mix coeffs + BF16/F16 entry/mixer/LoRA matrices)
+//!
+//! Pure MLX-free leaf module with zero global mutable state so `zig build test-host` validates it directly.
+const std = @import("std");
+const loop_spec = @import("../loop_spec.zig");
+
+pub const format = "mlx_serve_looped_qwen4_exp_v1";
+pub const manifest_filename = "loop_adapter_mlx.json";
+pub const weights_filename = "loop_adapter_mlx.safetensors";
+
+pub const max_depth = loop_spec.max_depth;
+pub const max_cd_omega = loop_spec.max_cd_omega;
+pub const baked_subdir = loop_spec.baked_subdir;
+pub const CdRef = loop_spec.CdRef;
+pub const LoopSpec = loop_spec.LoopSpec;
+pub const cdRefPass = loop_spec.cdRefPass;
+pub const cdApplies = loop_spec.cdApplies;
+pub const cdReference = loop_spec.cdReference;
+
+pub const max_mixer_layers: usize = 128;
+const max_json_bytes: usize = 1 << 20;
+const max_weights_bytes: usize = 2 * 1024 * 1024 * 1024; // 2 GiB safety ceiling
+
+pub const MixerSource = enum {
+    core_exit,
+    layer_tap,
+};
+
+pub const SHatMode = enum {
+    mul_ref_rms,
+    rms_match,
+};
+
+pub const CdRmsMode = enum {
+    global,
+    per_stream,
+};
+
+pub const WeightDtype = enum {
+    bfloat16,
+    float16,
+
+    pub fn safetensorsTag(self: WeightDtype) []const u8 {
+        return switch (self) {
+            .bfloat16 => "BF16",
+            .float16 => "F16",
+        };
+    }
+
+    pub fn isFiniteWord(self: WeightDtype, bits: u16) bool {
+        return switch (self) {
+            .bfloat16 => (bits & 0x7F80) != 0x7F80,
+            .float16 => (bits & 0x7C00) != 0x7C00,
+        };
+    }
+};
+
+/// All 13 pre-folded LoRA targets supported by `Looped-Qwen3.8-Flash-Next` (`scale = 1.0`, `.sushi` rounding).
+pub const Target = enum(u8) {
+    // GDN linear attention (5)
+    gdn_qkv,
+    gdn_z,
+    gdn_a,
+    gdn_b,
+    gdn_out,
+    // QSA full attention (4)
+    attn_q,
+    attn_k,
+    attn_v,
+    attn_o,
+    // MoE router + shared expert (4)
+    moe_gate,
+    shared_gate,
+    shared_up,
+    shared_down,
+
+    pub const count = std.enums.values(Target).len;
+
+    pub fn parseSuffix(s: []const u8) ?Target {
+        if (std.mem.eql(u8, s, "linear_attn.in_proj_qkv")) return .gdn_qkv;
+        if (std.mem.eql(u8, s, "linear_attn.in_proj_z")) return .gdn_z;
+        if (std.mem.eql(u8, s, "linear_attn.in_proj_a")) return .gdn_a;
+        if (std.mem.eql(u8, s, "linear_attn.in_proj_b")) return .gdn_b;
+        if (std.mem.eql(u8, s, "linear_attn.out_proj")) return .gdn_out;
+        if (std.mem.eql(u8, s, "self_attn.q_proj")) return .attn_q;
+        if (std.mem.eql(u8, s, "self_attn.k_proj")) return .attn_k;
+        if (std.mem.eql(u8, s, "self_attn.v_proj")) return .attn_v;
+        if (std.mem.eql(u8, s, "self_attn.o_proj")) return .attn_o;
+        if (std.mem.eql(u8, s, "mlp.gate.lora_proj")) return .moe_gate;
+        if (std.mem.eql(u8, s, "mlp.shared_expert.gate_proj")) return .shared_gate;
+        if (std.mem.eql(u8, s, "mlp.shared_expert.up_proj")) return .shared_up;
+        if (std.mem.eql(u8, s, "mlp.shared_expert.down_proj")) return .shared_down;
+        return null;
+    }
+
+    pub fn suffix(self: Target) []const u8 {
+        return switch (self) {
+            .gdn_qkv => "linear_attn.in_proj_qkv",
+            .gdn_z => "linear_attn.in_proj_z",
+            .gdn_a => "linear_attn.in_proj_a",
+            .gdn_b => "linear_attn.in_proj_b",
+            .gdn_out => "linear_attn.out_proj",
+            .attn_q => "self_attn.q_proj",
+            .attn_k => "self_attn.k_proj",
+            .attn_v => "self_attn.v_proj",
+            .attn_o => "self_attn.o_proj",
+            .moe_gate => "mlp.gate.lora_proj",
+            .shared_gate => "mlp.shared_expert.gate_proj",
+            .shared_up => "mlp.shared_expert.up_proj",
+            .shared_down => "mlp.shared_expert.down_proj",
+        };
+    }
+
+    pub fn isGdn(self: Target) bool {
+        return switch (self) {
+            .gdn_qkv, .gdn_z, .gdn_a, .gdn_b, .gdn_out => true,
+            else => false,
+        };
+    }
+
+    pub fn isFullAttn(self: Target) bool {
+        return switch (self) {
+            .attn_q, .attn_k, .attn_v, .attn_o => true,
+            else => false,
+        };
+    }
+};
+
+/// Model geometry used to validate manifest bounds and every tensor shape in `loop_adapter_mlx.safetensors`.
+pub const Geometry = struct {
+    layers: u32,
+    hidden_size: u32,
+    hc_count: u32,
+    full_attention_interval: u32,
+    num_attention_heads: u32,
+    num_key_value_heads: u32,
+    head_dim: u32,
+    attn_output_gate: bool = true,
+    linear_num_key_heads: u32,
+    linear_key_head_dim: u32,
+    linear_num_value_heads: u32,
+    linear_value_head_dim: u32,
+    num_experts: u32,
+    shared_expert_intermediate_size: u32,
+
+    /// Matches `ModelConfig.isFullAttnLayer`: 1-based multiple of `full_attention_interval`.
+    pub fn isFullAttn(self: Geometry, layer: u32) bool {
+        if (self.full_attention_interval == 0) return true;
+        return (layer + 1) % self.full_attention_interval == 0;
+    }
+
+    pub fn dimsForTarget(self: Geometry, t: Target) Error![2]usize {
+        const d: usize = self.hidden_size;
+        const hk_dk = std.math.mul(usize, self.linear_num_key_heads, self.linear_key_head_dim) catch return error.LoopShape;
+        const two_hk_dk = std.math.mul(usize, 2, hk_dk) catch return error.LoopShape;
+        const v_dim = std.math.mul(usize, self.linear_num_value_heads, self.linear_value_head_dim) catch return error.LoopShape;
+        const qkv_dim = std.math.add(usize, two_hk_dk, v_dim) catch return error.LoopShape;
+        const q_dim = std.math.mul(usize, self.num_attention_heads, self.head_dim) catch return error.LoopShape;
+        const q_proj_out = if (self.attn_output_gate) (std.math.mul(usize, 2, q_dim) catch return error.LoopShape) else q_dim;
+        const kv_dim = std.math.mul(usize, self.num_key_value_heads, self.head_dim) catch return error.LoopShape;
+        const hv: usize = self.linear_num_value_heads;
+        const ne: usize = self.num_experts;
+        const sh: usize = self.shared_expert_intermediate_size;
+        const dims: [2]usize = switch (t) {
+            .gdn_qkv => .{ d, qkv_dim },
+            .gdn_z => .{ d, v_dim },
+            .gdn_a => .{ d, hv },
+            .gdn_b => .{ d, hv },
+            .gdn_out => .{ v_dim, d },
+            .attn_q => .{ d, q_proj_out },
+            .attn_k => .{ d, kv_dim },
+            .attn_v => .{ d, kv_dim },
+            .attn_o => .{ q_dim, d },
+            .moe_gate => .{ d, ne },
+            .shared_gate => .{ d, sh },
+            .shared_up => .{ d, sh },
+            .shared_down => .{ sh, d },
+        };
+        if (dims[0] == 0 or dims[1] == 0) return error.LoopShape;
+        return dims;
+    }
+};
+
+/// Checked manifest of `loop_adapter_mlx.json` (stack-copyable value type, zero heap ownership).
+pub const Meta = struct {
+    sha256: [32]u8,
+    num_passes: u32,
+    core_start: u32,
+    core_end: u32,
+    hc_count: u32,
+    hidden_size: u32,
+    mixer_layers_buf: [max_mixer_layers]u32 = @splat(0),
+    mixer_layers_len: usize = 0,
+    mixer_source: MixerSource,
+    s_hat_mode: SHatMode,
+    coda_lora_layers: u32,
+    loop_cd_omega: f32 = 0.0,
+    loop_cd_ref: CdRef = .prev,
+    loop_cd_rms_mode: CdRmsMode = .global,
+    has_dflash_bridges: bool = false,
+    dtype: WeightDtype,
+    tensor_count: u32,
+
+    pub fn coreLen(self: Meta) u32 {
+        return self.core_end - self.core_start;
+    }
+
+    pub fn codaEnd(self: Meta) u32 {
+        return self.core_end +| self.coda_lora_layers;
+    }
+
+    pub fn mixerLayers(self: *const Meta) []const u32 {
+        return self.mixer_layers_buf[0..self.mixer_layers_len];
+    }
+
+    pub fn mixerIndexOf(self: *const Meta, lid: u32) ?usize {
+        for (self.mixerLayers(), 0..) |m, idx| {
+            if (m == lid) return idx;
+        }
+        return null;
+    }
+
+    /// Pass slot (`1..num_passes-1`) for runtime pass `pass >= 1`, clamped to `num_passes - 1` when `depth > num_passes`.
+    pub fn passSlot(self: Meta, pass: usize) usize {
+        std.debug.assert(pass >= 1);
+        return @min(pass, self.num_passes - 1) - 1;
+    }
+
+    /// Effective LoopCD-Hidden omega from launch/settings spec, defaulting to manifest's `loop_cd_omega` when unset.
+    pub fn effectiveCdOmega(self: Meta, spec: LoopSpec, depth_t: usize) f32 {
+        if (depth_t < 2) return 0.0;
+        if (spec.cd_omega_given or spec.cd_omega != 0) return spec.cd_omega;
+        return self.loop_cd_omega;
+    }
+
+    /// Effective LoopCD-Hidden reference pass from launch/settings spec, defaulting to manifest's `loop_cd_ref` when unset.
+    pub fn effectiveCdRef(self: Meta, spec: LoopSpec) CdRef {
+        return if (spec.cd_ref_given) spec.cd_ref else self.loop_cd_ref;
+    }
+};
+
+/// Extra core layer slots held past the backbone's `layers` slots at pass count `depth_t`:
+/// `0` when `depth_t <= 1`, else `(depth_t - 1) * coreLen()`.
+pub fn extraLayers(mt: Meta, depth_t: usize) usize {
+    if (depth_t <= 1) return 0;
+    return (depth_t - 1) * @as(usize, mt.coreLen());
+}
+
+/// Total layer visits of one forward at `depth_t` passes over a backbone of `layers`.
+pub fn visits(mt: Meta, layers: usize, depth_t: usize) usize {
+    return layers + extraLayers(mt, depth_t);
+}
+
+/// Physical layer index run at visit `v`.
+pub fn visitLayer(mt: Meta, depth_t: usize, v: usize) usize {
+    if (depth_t <= 1) return v;
+    const cs: usize = mt.core_start;
+    const n: usize = mt.coreLen();
+    if (v < cs) return v;
+    if (v < cs + depth_t * n) return cs + (v - cs) % n;
+    return v - (depth_t - 1) * n;
+}
+
+/// Visit index of physical layer `li` in pass `q` (`q` counts only inside the core).
+pub fn visitOf(mt: Meta, depth_t: usize, q: usize, li: usize) usize {
+    if (depth_t <= 1) return li;
+    if (li < mt.core_start) return li;
+    if (li < mt.core_end) return li + q * @as(usize, mt.coreLen());
+    return li + (depth_t - 1) * @as(usize, mt.coreLen());
+}
+
+/// True iff `<model_dir>/loop/loop_adapter_mlx.json` exists as a readable file. Zero heap allocations.
+pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
+    if (model_dir.len == 0) return false;
+    var root = std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return false;
+    defer root.close(io);
+    var sub = root.openDir(io, baked_subdir, .{}) catch return false;
+    defer sub.close(io);
+    const f = sub.openFile(io, manifest_filename, .{}) catch return false;
+    defer f.close(io);
+    const st = f.stat(io) catch return false;
+    return st.kind == .file;
+}
+
+/// Reads and validates `loop_adapter_mlx.json` from `dir_path`.
+pub fn readMetaFromDir(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) Error!Meta {
+    var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.LoopMissing;
+    defer d.close(io);
+    const raw = d.readFileAlloc(io, manifest_filename, gpa, .limited(max_json_bytes)) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.LoopMissing,
+    };
+    defer gpa.free(raw);
+    return parseMeta(gpa, raw);
+}
+
+/// Resolves and validates the Qwen4 loop adapter directory:
+/// - If `explicit_dir` is set: validates `<explicit_dir>/loop_adapter_mlx.json` and returns an owned copy.
+/// - Else: probes `<model_dir>/loop/loop_adapter_mlx.json`; returns `null` if absent, or validated owned path if present.
+pub fn resolveDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_dir: []const u8,
+    explicit_dir: ?[]const u8,
+) Error!?[]u8 {
+    if (explicit_dir) |d| {
+        _ = try readMetaFromDir(allocator, io, d);
+        return try allocator.dupe(u8, d);
+    }
+    if (!hasBakedAdapter(io, model_dir)) return null;
+    const baked = try std.fs.path.join(allocator, &.{ model_dir, baked_subdir });
+    errdefer allocator.free(baked);
+    _ = try readMetaFromDir(allocator, io, baked);
+    return baked;
+}
+
+/// Resolves the loop directory for `spec`, honoring the default-off invariant: returns `null` immediately
+/// with zero allocations and zero filesystem probes when `!spec.isRequested()`.
+pub fn resolveDirForSpec(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_dir: []const u8,
+    spec: LoopSpec,
+) Error!?[]u8 {
+    if (!spec.isRequested()) return null;
+    return resolveDir(allocator, io, model_dir, spec.dir);
+}
+
+/// Validates a `LoopSpec` against an optional loaded `Meta` and backbone `layers`. Returns null when valid,
+/// or a launch refusal message naming the offending flag combination.
+pub fn refusal(spec: LoopSpec, meta_opt: ?Meta, layers: usize) ?[]const u8 {
+    if (spec.no_loop) {
+        if (spec.depth) |d| if (d >= 2) return "--loop-depth >= 2 cannot be combined with --no-loop or --loop off";
+        if (spec.cd_omega != 0 or spec.cd_omega_given or spec.cd_ref_given) return "--loopcd-omega and --loopcd-ref cannot be combined with --no-loop";
+        return null;
+    }
+    if (!spec.isRequested()) {
+        if (spec.cd_omega != 0 or spec.cd_omega_given or spec.cd_ref_given) return "--loopcd-omega and --loopcd-ref need --loop";
+        return null;
+    }
+    if (spec.cd_omega != 0) if (spec.depth) |d| if (d < 2) {
+        return "--loopcd-omega acts between passes: it needs --loop-depth 2 or more";
+    };
+    const mt = meta_opt orelse return null;
+    if (layers > 0 and (mt.core_end > layers or mt.codaEnd() > layers)) {
+        return "--loop: the export's core or coda runs past this model's layers";
+    }
+    const eff_depth = spec.effectiveDepth(mt.num_passes, false);
+    if (spec.cd_omega != 0 and eff_depth < 2) {
+        return "--loopcd-omega acts between passes: it needs --loop-depth 2 or more";
+    }
+    return null;
+}
+
+pub const Error = error{
+    LoopMissing,
+    LoopFormat,
+    LoopMalformed,
+    LoopCore,
+    LoopPasses,
+    LoopMixer,
+    LoopSHatMode,
+    LoopCdConfig,
+    LoopDtype,
+    LoopWeightsMissing,
+    LoopChecksum,
+    LoopHeaderMalformed,
+    LoopTensorCount,
+    LoopKeyUnexpected,
+    LoopKeyMissing,
+    LoopShape,
+    LoopNonFinite,
+    LoopAdapterLayers,
+    OutOfMemory,
+};
+
+pub fn describe(err: anyerror) []const u8 {
+    return switch (err) {
+        error.LoopMissing => "no readable " ++ manifest_filename ++ " in the loop directory",
+        error.LoopFormat => manifest_filename ++ " format is not " ++ format,
+        error.LoopMalformed => manifest_filename ++ " is not a valid JSON object with the required fields",
+        error.LoopCore => manifest_filename ++ " core_start/core_end/coda_lora_layers are out of range for this model",
+        error.LoopPasses => manifest_filename ++ " num_passes is not in 2.." ++ std.fmt.comptimePrint("{d}", .{max_depth}),
+        error.LoopMixer => manifest_filename ++ " mixer_layers or mixer_source is invalid",
+        error.LoopSHatMode => manifest_filename ++ " s_hat_mode is neither mul_ref_rms nor rms_match",
+        error.LoopCdConfig => manifest_filename ++ " loop_cd_omega, loop_cd_ref, or loop_cd_rms_mode is invalid",
+        error.LoopDtype => manifest_filename ++ " dtype is neither bfloat16 nor float16",
+        error.LoopWeightsMissing => "no readable " ++ weights_filename ++ " in the loop directory",
+        error.LoopChecksum => weights_filename ++ " SHA-256 does not match " ++ manifest_filename,
+        error.LoopHeaderMalformed => weights_filename ++ " has a malformed safetensors header or out-of-bounds offsets",
+        error.LoopTensorCount => weights_filename ++ " tensor count does not match " ++ manifest_filename ++ " tensor_count",
+        error.LoopKeyUnexpected => weights_filename ++ " contains an unexpected or mismatched tensor key",
+        error.LoopKeyMissing => weights_filename ++ " is missing a required entry, mixer, or paired LoRA tensor",
+        error.LoopShape => "a tensor in " ++ weights_filename ++ " has a mismatched dtype, zero/overflowing dimension, or wrong shape",
+        error.LoopNonFinite => "a tensor in " ++ weights_filename ++ " holds a NaN or infinity",
+        error.LoopAdapterLayers => "a LoRA tensor targets a layer outside core/coda or an incompatible attention layer type",
+        error.OutOfMemory => "out of memory reading the Qwen4 loop adapter",
+        else => @errorName(err),
+    };
+}
+
+fn jsonU32(v: ?std.json.Value) ?u32 {
+    const x = v orelse return null;
+    return switch (x) {
+        .integer => |i| std.math.cast(u32, i),
+        else => null,
+    };
+}
+
+fn jsonF64(v: std.json.Value) ?f64 {
+    return switch (v) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        else => null,
+    };
+}
+
+pub fn parseMeta(gpa: std.mem.Allocator, raw: []const u8) Error!Meta {
+    const p = std.json.parseFromSlice(std.json.Value, gpa, raw, .{ .duplicate_field_behavior = .@"error" }) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.LoopMalformed,
+    };
+    defer p.deinit();
+    if (p.value != .object) return error.LoopMalformed;
+    const o = p.value.object;
+
+    const fmt_v = o.get("format") orelse return error.LoopFormat;
+    if (fmt_v != .string or !std.mem.eql(u8, fmt_v.string, format)) return error.LoopFormat;
+
+    const sha_v = o.get("sha256") orelse return error.LoopMalformed;
+    if (sha_v != .string or sha_v.string.len != 64) return error.LoopMalformed;
+    var sha: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&sha, sha_v.string) catch return error.LoopMalformed;
+
+    const num_passes = jsonU32(o.get("num_passes")) orelse return error.LoopPasses;
+    if (num_passes < 2 or num_passes > max_depth) return error.LoopPasses;
+
+    const core_start = jsonU32(o.get("core_start")) orelse return error.LoopCore;
+    const core_end = jsonU32(o.get("core_end")) orelse return error.LoopCore;
+    if (core_start >= core_end) return error.LoopCore;
+
+    const hc_count = jsonU32(o.get("hc_count")) orelse return error.LoopMalformed;
+    const hidden_size = jsonU32(o.get("hidden_size")) orelse return error.LoopMalformed;
+    if (hc_count == 0 or hidden_size == 0) return error.LoopMalformed;
+
+    var mixer_buf: [max_mixer_layers]u32 = @splat(0);
+    var mixer_len: usize = 0;
+    const ml_v = o.get("mixer_layers") orelse return error.LoopMixer;
+    if (ml_v != .array or ml_v.array.items.len > max_mixer_layers) return error.LoopMixer;
+    for (ml_v.array.items) |item| {
+        const lid = jsonU32(item) orelse return error.LoopMixer;
+        if (lid < core_start or lid >= core_end) return error.LoopMixer;
+        if (mixer_len > 0 and lid <= mixer_buf[mixer_len - 1]) return error.LoopMixer;
+        mixer_buf[mixer_len] = lid;
+        mixer_len += 1;
+    }
+
+    const ms_v = o.get("mixer_source") orelse return error.LoopMixer;
+    if (ms_v != .string) return error.LoopMixer;
+    const mixer_source = std.meta.stringToEnum(MixerSource, ms_v.string) orelse return error.LoopMixer;
+
+    const sh_v = o.get("s_hat_mode") orelse return error.LoopSHatMode;
+    if (sh_v != .string) return error.LoopSHatMode;
+    const s_hat_mode = std.meta.stringToEnum(SHatMode, sh_v.string) orelse return error.LoopSHatMode;
+
+    const coda_lora_layers = jsonU32(o.get("coda_lora_layers")) orelse return error.LoopCore;
+    _ = std.math.add(u32, core_end, coda_lora_layers) catch return error.LoopCore;
+
+    var cd_omega: f32 = 0.0;
+    if (o.get("loop_cd_omega")) |ov| {
+        const f = jsonF64(ov) orelse return error.LoopCdConfig;
+        if (!std.math.isFinite(f) or f < 0 or f > max_cd_omega) return error.LoopCdConfig;
+        cd_omega = @floatCast(f);
+    }
+
+    var cd_ref: CdRef = .prev;
+    if (o.get("loop_cd_ref")) |rv| {
+        if (rv != .string) return error.LoopCdConfig;
+        cd_ref = std.meta.stringToEnum(CdRef, rv.string) orelse return error.LoopCdConfig;
+    }
+
+    var cd_rms_mode: CdRmsMode = .global;
+    if (o.get("loop_cd_rms_mode")) |mv| {
+        if (mv != .string) return error.LoopCdConfig;
+        cd_rms_mode = std.meta.stringToEnum(CdRmsMode, mv.string) orelse return error.LoopCdConfig;
+    }
+
+    const has_dflash_bridges = if (o.get("has_dflash_bridges")) |bv|
+        (if (bv == .bool) bv.bool else return error.LoopMalformed)
+    else
+        false;
+
+    const dt_v = o.get("dtype") orelse return error.LoopDtype;
+    if (dt_v != .string) return error.LoopDtype;
+    const dtype = std.meta.stringToEnum(WeightDtype, dt_v.string) orelse return error.LoopDtype;
+
+    const tensor_count = jsonU32(o.get("tensor_count")) orelse return error.LoopMalformed;
+    if (tensor_count == 0) return error.LoopMalformed;
+
+    return .{
+        .sha256 = sha,
+        .num_passes = num_passes,
+        .core_start = core_start,
+        .core_end = core_end,
+        .hc_count = hc_count,
+        .hidden_size = hidden_size,
+        .mixer_layers_buf = mixer_buf,
+        .mixer_layers_len = mixer_len,
+        .mixer_source = mixer_source,
+        .s_hat_mode = s_hat_mode,
+        .coda_lora_layers = coda_lora_layers,
+        .loop_cd_omega = cd_omega,
+        .loop_cd_ref = cd_ref,
+        .loop_cd_rms_mode = cd_rms_mode,
+        .has_dflash_bridges = has_dflash_bridges,
+        .dtype = dtype,
+        .tensor_count = tensor_count,
+    };
+}
+
+/// One pre-folded LoRA matrix pair stored as raw BF16/F16 words (`a_t: [in_dim, rank]`, `b_eff_t: [rank, out_dim]`).
+pub const LoraPair = struct {
+    in_dim: u32 = 0,
+    out_dim: u32 = 0,
+    rank: u32 = 0,
+    a_t: []u16 = &.{},
+    b_eff_t: []u16 = &.{},
+
+    pub fn present(self: LoraPair) bool {
+        return self.rank > 0;
+    }
+
+    pub fn residentBytes(self: LoraPair) u64 {
+        return (@as(u64, self.a_t.len) + self.b_eff_t.len) * @sizeOf(u16);
+    }
+
+    pub fn deinit(self: *LoraPair, gpa: std.mem.Allocator) void {
+        if (self.a_t.len > 0) gpa.free(self.a_t);
+        if (self.b_eff_t.len > 0) gpa.free(self.b_eff_t);
+        self.* = .{};
+    }
+};
+
+/// All optional LoRA pairs for a single layer (at one core pass or in the coda).
+pub const LayerLoras = struct {
+    targets: [Target.count]LoraPair = @splat(.{}),
+
+    pub fn get(self: *const LayerLoras, t: Target) ?*const LoraPair {
+        const p = &self.targets[@backingInt(t)];
+        return if (p.present()) p else null;
+    }
+
+    pub fn residentBytes(self: *const LayerLoras) u64 {
+        var total: u64 = 0;
+        for (self.targets) |p| total += p.residentBytes();
+        return total;
+    }
+
+    pub fn deinit(self: *LayerLoras, gpa: std.mem.Allocator) void {
+        for (&self.targets) |*p| p.deinit(gpa);
+    }
+};
+
+/// Shared `FourStreamWorkspaceEntry` projection + per-pass gates (`passes - 1` entries).
+pub const WorkspaceEntry = struct {
+    norm_s: []f32 = &.{}, // [hc, D]
+    norm_a: []f32 = &.{}, // [hc, D]
+    entry_a_t: []u16 = &.{}, // [2 * hc * D, r_entry]
+    entry_b_t: []u16 = &.{}, // [r_entry, hc * D]
+    rank: u32 = 0,
+    /// Per-pass (`p = 1..num_passes-1`) F32 `[hc, D]` gates.
+    gs_tanh: [][]f32 = &.{},
+    gm: [][]f32 = &.{},
+
+    pub fn residentBytes(self: *const WorkspaceEntry) u64 {
+        var total: u64 = (@as(u64, self.norm_s.len) + self.norm_a.len) * @sizeOf(f32);
+        total += (@as(u64, self.entry_a_t.len) + self.entry_b_t.len) * @sizeOf(u16);
+        for (self.gs_tanh) |g| total += @as(u64, g.len) * @sizeOf(f32);
+        for (self.gm) |g| total += @as(u64, g.len) * @sizeOf(f32);
+        return total;
+    }
+
+    pub fn deinit(self: *WorkspaceEntry, gpa: std.mem.Allocator) void {
+        if (self.norm_s.len > 0) gpa.free(self.norm_s);
+        if (self.norm_a.len > 0) gpa.free(self.norm_a);
+        if (self.entry_a_t.len > 0) gpa.free(self.entry_a_t);
+        if (self.entry_b_t.len > 0) gpa.free(self.entry_b_t);
+        for (self.gs_tanh) |g| if (g.len > 0) gpa.free(g);
+        if (self.gs_tanh.len > 0) gpa.free(self.gs_tanh);
+        for (self.gm) |g| if (g.len > 0) gpa.free(g);
+        if (self.gm.len > 0) gpa.free(self.gm);
+        self.* = .{};
+    }
+};
+
+/// One `GroupedCrossPassMixer` at layer `layer_id` + per-pass `(one_plus_dkappa, gamma)` coeffs.
+pub const CrossMixer = struct {
+    layer_id: u32 = 0,
+    norm: []f32 = &.{}, // [hc, D]
+    mix_a_t: []u16 = &.{}, // [hc * D, r_mix]
+    mix_b_t: []u16 = &.{}, // [r_mix, hc * D]
+    rank: u32 = 0,
+    /// Per-pass (`p = 1..num_passes-1`) F32 `[hc, D]` residual coeffs.
+    one_plus_dkappa: [][]f32 = &.{},
+    gamma: [][]f32 = &.{},
+
+    pub fn residentBytes(self: *const CrossMixer) u64 {
+        var total: u64 = @as(u64, self.norm.len) * @sizeOf(f32);
+        total += (@as(u64, self.mix_a_t.len) + self.mix_b_t.len) * @sizeOf(u16);
+        for (self.one_plus_dkappa) |g| total += @as(u64, g.len) * @sizeOf(f32);
+        for (self.gamma) |g| total += @as(u64, g.len) * @sizeOf(f32);
+        return total;
+    }
+
+    pub fn deinit(self: *CrossMixer, gpa: std.mem.Allocator) void {
+        if (self.norm.len > 0) gpa.free(self.norm);
+        if (self.mix_a_t.len > 0) gpa.free(self.mix_a_t);
+        if (self.mix_b_t.len > 0) gpa.free(self.mix_b_t);
+        for (self.one_plus_dkappa) |g| if (g.len > 0) gpa.free(g);
+        if (self.one_plus_dkappa.len > 0) gpa.free(self.one_plus_dkappa);
+        for (self.gamma) |g| if (g.len > 0) gpa.free(g);
+        if (self.gamma.len > 0) gpa.free(self.gamma);
+        self.* = .{};
+    }
+};
+
+/// A whole checked `Looped-Qwen3.8-Flash-Next` adapter in host memory, ready to upload to Cooler GPU tensors.
+pub const Loaded = struct {
+    gpa: std.mem.Allocator,
+    meta: Meta,
+    entry: WorkspaceEntry = .{},
+    /// One entry per `meta.mixerLayers()`.
+    mixers: []CrossMixer = &.{},
+    /// Flat `[pass_slots * core_len]` core LoRAs indexed as `[slot * core_len + (lid - core_start)]`.
+    core_loras: []LayerLoras = &.{},
+    /// Flat `[coda_lora_layers]` coda LoRAs indexed as `[lid - core_end]`.
+    coda_loras: []LayerLoras = &.{},
+
+    pub fn deinit(self: *Loaded) void {
+        self.entry.deinit(self.gpa);
+        for (self.mixers) |*m| m.deinit(self.gpa);
+        if (self.mixers.len > 0) self.gpa.free(self.mixers);
+        for (self.core_loras) |*l| l.deinit(self.gpa);
+        if (self.core_loras.len > 0) self.gpa.free(self.core_loras);
+        for (self.coda_loras) |*l| l.deinit(self.gpa);
+        if (self.coda_loras.len > 0) self.gpa.free(self.coda_loras);
+        self.* = undefined;
+    }
+
+    pub fn coreLayer(self: *const Loaded, pass_slot: usize, lid: u32) *const LayerLoras {
+        const cl: usize = self.meta.coreLen();
+        return &self.core_loras[pass_slot * cl + (lid - self.meta.core_start)];
+    }
+
+    pub fn codaLayer(self: *const Loaded, lid: u32) ?*const LayerLoras {
+        if (lid < self.meta.core_end) return null;
+        const off: usize = lid - self.meta.core_end;
+        if (off >= self.coda_loras.len) return null;
+        return &self.coda_loras[off];
+    }
+
+    /// Combined content digest covering `sha256`, geometry, mixer config, and LoRA/LoopCD settings. Never 0.
+    pub fn digest(self: *const Loaded) u64 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(format ++ "\x00");
+        h.update(&self.meta.sha256);
+        h.update(std.mem.asBytes(&self.meta.core_start));
+        h.update(std.mem.asBytes(&self.meta.core_end));
+        h.update(std.mem.asBytes(&self.meta.num_passes));
+        h.update(std.mem.asBytes(&self.meta.coda_lora_layers));
+        h.update(@tagName(self.meta.mixer_source));
+        h.update(@tagName(self.meta.s_hat_mode));
+        h.update(@tagName(self.meta.dtype));
+        for (self.meta.mixerLayers()) |lid| h.update(std.mem.asBytes(&lid));
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return std.mem.readInt(u64, out[0..8], .little) | 1;
+    }
+
+    /// Content digest combined with an explicit pass count `depth_t`. Never 0.
+    pub fn digestAt(self: *const Loaded, depth_t: usize) u64 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        const base = self.digest();
+        h.update(std.mem.asBytes(&base));
+        const d: u32 = @intCast(depth_t);
+        h.update(std.mem.asBytes(&d));
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return std.mem.readInt(u64, out[0..8], .little) | 1;
+    }
+
+    /// Resident device weight bytes across entry, mixers, and all core + coda LoRA pairs (excludes ignored `dflash_bridges.*`).
+    pub fn residentBytes(self: *const Loaded) u64 {
+        var total = self.entry.residentBytes();
+        for (self.mixers) |*m| total += m.residentBytes();
+        for (self.core_loras) |*l| total += l.residentBytes();
+        for (self.coda_loras) |*l| total += l.residentBytes();
+        return total;
+    }
+};
+
+/// Fast header-only estimate of resident GPU weight bytes for cold-load billing (`< 1 ms`, skips reading the weight body
+/// and skips any optional `dflash_bridges.*` tensors).
+pub fn estimateResidentBytesFromDir(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) Error!u64 {
+    var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.LoopMissing;
+    defer d.close(io);
+    const f = d.openFile(io, weights_filename, .{}) catch return error.LoopWeightsMissing;
+    defer f.close(io);
+    const st = f.stat(io) catch return error.LoopWeightsMissing;
+    if (st.size < 8) return error.LoopHeaderMalformed;
+    var hdr_len_buf: [8]u8 = undefined;
+    const r0 = f.readPositionalAll(io, &hdr_len_buf, 0) catch return error.LoopHeaderMalformed;
+    if (r0 != 8) return error.LoopHeaderMalformed;
+    const hn = std.mem.readInt(u64, &hdr_len_buf, .little);
+    if (hn == 0 or hn > max_json_bytes or hn > st.size - 8) return error.LoopHeaderMalformed;
+    const hdr_bytes = try gpa.alloc(u8, @intCast(hn));
+    defer gpa.free(hdr_bytes);
+    const r1 = f.readPositionalAll(io, hdr_bytes, 8) catch return error.LoopHeaderMalformed;
+    if (r1 != hdr_bytes.len) return error.LoopHeaderMalformed;
+    const hp = std.json.parseFromSlice(std.json.Value, gpa, hdr_bytes, .{ .duplicate_field_behavior = .@"error" }) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.LoopHeaderMalformed,
+    };
+    defer hp.deinit();
+    if (hp.value != .object) return error.LoopHeaderMalformed;
+    const data_len: u64 = st.size - 8 - hn;
+    var total: u64 = 0;
+    var it = hp.value.object.iterator();
+    while (it.next()) |kv| {
+        const key = kv.key_ptr.*;
+        if (std.mem.eql(u8, key, "__metadata__")) continue;
+        if (std.mem.startsWith(u8, key, "dflash_bridges.")) continue;
+        const entry = parseTensorHeader(kv.value_ptr.*, data_len) catch return error.LoopHeaderMalformed;
+        total +|= entry.end - entry.start;
+    }
+    return total;
+}
+
+const TensorHeader = struct {
+    dtype: []const u8,
+    shape: [4]usize = @splat(0),
+    ndim: usize = 0,
+    start: usize,
+    end: usize,
+};
+
+fn parseTensorHeader(val: std.json.Value, data_len: u64) Error!TensorHeader {
+    if (val != .object) return error.LoopHeaderMalformed;
+    const o = val.object;
+    const dt_v = o.get("dtype") orelse return error.LoopHeaderMalformed;
+    if (dt_v != .string) return error.LoopHeaderMalformed;
+    const sh_v = o.get("shape") orelse return error.LoopHeaderMalformed;
+    if (sh_v != .array or sh_v.array.items.len == 0 or sh_v.array.items.len > 4) return error.LoopShape;
+    var shape: [4]usize = @splat(0);
+    var elems: usize = 1;
+    for (sh_v.array.items, 0..) |dim_v, i| {
+        if (dim_v != .integer or dim_v.integer <= 0) return error.LoopShape;
+        const dim = std.math.cast(usize, dim_v.integer) orelse return error.LoopShape;
+        shape[i] = dim;
+        elems = std.math.mul(usize, elems, dim) catch return error.LoopShape;
+    }
+    const off_v = o.get("data_offsets") orelse return error.LoopHeaderMalformed;
+    if (off_v != .array or off_v.array.items.len != 2) return error.LoopHeaderMalformed;
+    if (off_v.array.items[0] != .integer or off_v.array.items[1] != .integer) return error.LoopHeaderMalformed;
+    if (off_v.array.items[0].integer < 0 or off_v.array.items[1].integer < 0) return error.LoopHeaderMalformed;
+    const start_u64 = std.math.cast(u64, off_v.array.items[0].integer) orelse return error.LoopHeaderMalformed;
+    const end_u64 = std.math.cast(u64, off_v.array.items[1].integer) orelse return error.LoopHeaderMalformed;
+    if (start_u64 > end_u64 or end_u64 > data_len) return error.LoopHeaderMalformed;
+    const elem_bytes: usize = if (std.mem.eql(u8, dt_v.string, "F32"))
+        4
+    else if (std.mem.eql(u8, dt_v.string, "BF16") or std.mem.eql(u8, dt_v.string, "F16"))
+        2
+    else if (std.mem.eql(u8, dt_v.string, "U8") or std.mem.eql(u8, dt_v.string, "I8"))
+        1
+    else if (std.mem.eql(u8, dt_v.string, "I32") or std.mem.eql(u8, dt_v.string, "U32"))
+        4
+    else if (std.mem.eql(u8, dt_v.string, "I64") or std.mem.eql(u8, dt_v.string, "U64") or std.mem.eql(u8, dt_v.string, "F64"))
+        8
+    else
+        return error.LoopShape;
+    const expected_bytes = std.math.mul(usize, elems, elem_bytes) catch return error.LoopShape;
+    const span = std.math.cast(usize, end_u64 - start_u64) orelse return error.LoopHeaderMalformed;
+    if (span != expected_bytes) return error.LoopShape;
+    return .{
+        .dtype = dt_v.string,
+        .shape = shape,
+        .ndim = sh_v.array.items.len,
+        .start = std.math.cast(usize, start_u64) orelse return error.LoopHeaderMalformed,
+        .end = std.math.cast(usize, end_u64) orelse return error.LoopHeaderMalformed,
+    };
+}
+
+fn readF32Tensor(gpa: std.mem.Allocator, hdr: TensorHeader, data: []const u8, exp0: usize, exp1: usize) Error![]f32 {
+    if (!std.mem.eql(u8, hdr.dtype, "F32")) return error.LoopShape;
+    if (hdr.ndim != 2 or hdr.shape[0] != exp0 or hdr.shape[1] != exp1) return error.LoopShape;
+    const n = std.math.mul(usize, exp0, exp1) catch return error.LoopShape;
+    const bytes = data[hdr.start..hdr.end];
+    if (bytes.len != n * 4) return error.LoopShape;
+    const out = try gpa.alloc(f32, n);
+    errdefer gpa.free(out);
+    for (out, 0..) |*dst, i| {
+        const bits = std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little);
+        const f: f32 = @bitCast(bits);
+        if (!std.math.isFinite(f)) return error.LoopNonFinite;
+        dst.* = f;
+    }
+    return out;
+}
+
+fn readWordTensor(gpa: std.mem.Allocator, hdr: TensorHeader, data: []const u8, wdt: WeightDtype, exp0: usize, exp1: usize) Error![]u16 {
+    if (!std.mem.eql(u8, hdr.dtype, wdt.safetensorsTag())) return error.LoopShape;
+    if (hdr.ndim != 2 or hdr.shape[0] != exp0 or hdr.shape[1] != exp1) return error.LoopShape;
+    const n = std.math.mul(usize, exp0, exp1) catch return error.LoopShape;
+    const bytes = data[hdr.start..hdr.end];
+    if (bytes.len != n * 2) return error.LoopShape;
+    const out = try gpa.alloc(u16, n);
+    errdefer gpa.free(out);
+    for (out, 0..) |*dst, i| {
+        const bits = std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little);
+        if (!wdt.isFiniteWord(bits)) return error.LoopNonFinite;
+        dst.* = bits;
+    }
+    return out;
+}
+
+fn readRank2WordTensor(gpa: std.mem.Allocator, hdr: TensorHeader, data: []const u8, wdt: WeightDtype) Error!struct { d0: usize, d1: usize, words: []u16 } {
+    if (!std.mem.eql(u8, hdr.dtype, wdt.safetensorsTag())) return error.LoopShape;
+    if (hdr.ndim != 2 or hdr.shape[0] == 0 or hdr.shape[1] == 0) return error.LoopShape;
+    const words = try readWordTensor(gpa, hdr, data, wdt, hdr.shape[0], hdr.shape[1]);
+    return .{ .d0 = hdr.shape[0], .d1 = hdr.shape[1], .words = words };
+}
+
+fn parseUintDec(s: []const u8) ?u32 {
+    if (s.len == 0) return null;
+    return std.fmt.parseInt(u32, s, 10) catch null;
+}
+
+const LoraMatrixKind = enum { a_t, b_eff_t };
+
+const ParsedLoraKey = struct {
+    is_coda: bool,
+    pass: u32,
+    layer: u32,
+    target: Target,
+    kind: LoraMatrixKind,
+};
+
+fn parseLoraKey(key: []const u8) ?ParsedLoraKey {
+    var rest: []const u8 = key;
+    var is_coda = false;
+    var pass: u32 = 0;
+    if (std.mem.startsWith(u8, rest, "pass.")) {
+        rest = rest["pass.".len..];
+        const dot1 = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+        pass = parseUintDec(rest[0..dot1]) orelse return null;
+        rest = rest[dot1 + 1 ..];
+    } else if (std.mem.startsWith(u8, rest, "coda.")) {
+        is_coda = true;
+        rest = rest["coda.".len..];
+    } else return null;
+
+    if (!std.mem.startsWith(u8, rest, "layers.")) return null;
+    rest = rest["layers.".len..];
+    const dot2 = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    const layer = parseUintDec(rest[0..dot2]) orelse return null;
+    rest = rest[dot2 + 1 ..];
+
+    var kind: LoraMatrixKind = undefined;
+    var target_str: []const u8 = undefined;
+    if (std.mem.endsWith(u8, rest, ".a_t")) {
+        kind = .a_t;
+        target_str = rest[0 .. rest.len - ".a_t".len];
+    } else if (std.mem.endsWith(u8, rest, ".b_eff_t")) {
+        kind = .b_eff_t;
+        target_str = rest[0 .. rest.len - ".b_eff_t".len];
+    } else return null;
+
+    const target = Target.parseSuffix(target_str) orelse return null;
+    return .{ .is_coda = is_coda, .pass = pass, .layer = layer, .target = target, .kind = kind };
+}
+
+/// Reads and strictly validates `loop_adapter_mlx.json` + `loop_adapter_mlx.safetensors` in `dir_path`
+/// against `geom` (SHA-256, tensor count, exact shapes, dtypes, finite values, core/coda layer ranges).
+pub fn load(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, geom: Geometry) Error!Loaded {
+    var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.LoopMissing;
+    defer d.close(io);
+    const raw_json = d.readFileAlloc(io, manifest_filename, gpa, .limited(max_json_bytes)) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.LoopMissing,
+    };
+    defer gpa.free(raw_json);
+    const mt = try parseMeta(gpa, raw_json);
+
+    const payload = d.readFileAlloc(io, weights_filename, gpa, .limited(max_weights_bytes)) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.LoopWeightsMissing,
+    };
+    defer gpa.free(payload);
+
+    return parseLoaded(gpa, mt, payload, geom);
+}
+
+/// Validates a manifest and raw `loop_adapter_mlx.safetensors` bytes in memory against `geom`.
+pub fn parseLoaded(gpa: std.mem.Allocator, mt: Meta, payload: []const u8, geom: Geometry) Error!Loaded {
+    if (mt.core_end > geom.layers or mt.codaEnd() > geom.layers) return error.LoopCore;
+    if (mt.hc_count != geom.hc_count or mt.hidden_size != geom.hidden_size) return error.LoopShape;
+
+    // 1. SHA-256 over the full safetensors payload.
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(payload, &sha, .{});
+    if (!std.mem.eql(u8, &sha, &mt.sha256)) return error.LoopChecksum;
+
+    // 2. Parse safetensors header & verify tensor_count.
+    if (payload.len < 8) return error.LoopHeaderMalformed;
+    const hn = std.mem.readInt(u64, payload[0..8], .little);
+    if (hn == 0 or hn > max_json_bytes or hn > payload.len - 8) return error.LoopHeaderMalformed;
+    const data_start: usize = 8 + @as(usize, @intCast(hn));
+    const hp = std.json.parseFromSlice(std.json.Value, gpa, payload[8..data_start], .{ .duplicate_field_behavior = .@"error" }) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.LoopHeaderMalformed,
+    };
+    defer hp.deinit();
+    if (hp.value != .object) return error.LoopHeaderMalformed;
+    const hdr_obj = hp.value.object;
+    const actual_count = hdr_obj.count() - @as(usize, if (hdr_obj.contains("__metadata__")) 1 else 0);
+    if (actual_count != mt.tensor_count) return error.LoopTensorCount;
+
+    const data = payload[data_start..];
+    const pass_slots: usize = mt.num_passes - 1;
+    const hc: usize = mt.hc_count;
+    const dim: usize = mt.hidden_size;
+    const hc_d = std.math.mul(usize, hc, dim) catch return error.LoopShape;
+    const two_hc_d = std.math.mul(usize, 2, hc_d) catch return error.LoopShape;
+    const core_len: usize = mt.coreLen();
+
+    var out: Loaded = .{ .gpa = gpa, .meta = mt };
+    errdefer out.deinit();
+
+    out.entry.gs_tanh = try gpa.alloc([]f32, pass_slots);
+    @memset(out.entry.gs_tanh, &.{});
+    out.entry.gm = try gpa.alloc([]f32, pass_slots);
+    @memset(out.entry.gm, &.{});
+
+    if (mt.mixer_layers_len > 0) {
+        out.mixers = try gpa.alloc(CrossMixer, mt.mixer_layers_len);
+        for (out.mixers, mt.mixerLayers()) |*m, lid| {
+            m.* = .{ .layer_id = lid };
+            m.one_plus_dkappa = try gpa.alloc([]f32, pass_slots);
+            @memset(m.one_plus_dkappa, &.{});
+            m.gamma = try gpa.alloc([]f32, pass_slots);
+            @memset(m.gamma, &.{});
+        }
+    }
+
+    const core_total = std.math.mul(usize, pass_slots, core_len) catch return error.LoopShape;
+    if (core_total > 0) {
+        out.core_loras = try gpa.alloc(LayerLoras, core_total);
+        @memset(out.core_loras, .{});
+    }
+    if (mt.coda_lora_layers > 0) {
+        out.coda_loras = try gpa.alloc(LayerLoras, mt.coda_lora_layers);
+        @memset(out.coda_loras, .{});
+    }
+
+    // 3. Walk every tensor key once and populate + validate shape/dtype/finiteness.
+    var it = hdr_obj.iterator();
+    while (it.next()) |kv| {
+        const key = kv.key_ptr.*;
+        if (std.mem.eql(u8, key, "__metadata__")) continue;
+        const hdr = try parseTensorHeader(kv.value_ptr.*, data.len);
+
+        // Optional DFlash bridges (gracefully accepted & ignored when has_dflash_bridges == true).
+        if (std.mem.startsWith(u8, key, "dflash_bridges.")) {
+            if (!mt.has_dflash_bridges) return error.LoopKeyUnexpected;
+            continue;
+        }
+
+        // Workspace entry shared weights.
+        if (std.mem.eql(u8, key, "workspace_entry.norm_s.weight")) {
+            if (out.entry.norm_s.len > 0) return error.LoopKeyUnexpected;
+            out.entry.norm_s = try readF32Tensor(gpa, hdr, data, hc, dim);
+            continue;
+        }
+        if (std.mem.eql(u8, key, "workspace_entry.norm_a.weight")) {
+            if (out.entry.norm_a.len > 0) return error.LoopKeyUnexpected;
+            out.entry.norm_a = try readF32Tensor(gpa, hdr, data, hc, dim);
+            continue;
+        }
+        if (std.mem.eql(u8, key, "workspace_entry.entry_a_t")) {
+            if (out.entry.entry_a_t.len > 0) return error.LoopKeyUnexpected;
+            const t = try readRank2WordTensor(gpa, hdr, data, mt.dtype);
+            errdefer gpa.free(t.words);
+            if (t.d0 != two_hc_d or t.d1 == 0 or t.d1 > std.math.maxInt(u32)) return error.LoopShape;
+            if (out.entry.rank != 0 and out.entry.rank != t.d1) return error.LoopShape;
+            out.entry.rank = @intCast(t.d1);
+            out.entry.entry_a_t = t.words;
+            continue;
+        }
+        if (std.mem.eql(u8, key, "workspace_entry.entry_b_t")) {
+            if (out.entry.entry_b_t.len > 0) return error.LoopKeyUnexpected;
+            const t = try readRank2WordTensor(gpa, hdr, data, mt.dtype);
+            errdefer gpa.free(t.words);
+            if (t.d1 != hc_d or t.d0 == 0 or t.d0 > std.math.maxInt(u32)) return error.LoopShape;
+            if (out.entry.rank != 0 and out.entry.rank != t.d0) return error.LoopShape;
+            out.entry.rank = @intCast(t.d0);
+            out.entry.entry_b_t = t.words;
+            continue;
+        }
+
+        // Cross-pass mixer shared weights: `mixer.{lid}.{norm.weight|mix_a_t|mix_b_t}`.
+        if (std.mem.startsWith(u8, key, "mixer.")) {
+            const rest = key["mixer.".len..];
+            const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return error.LoopKeyUnexpected;
+            const lid = parseUintDec(rest[0..dot]) orelse return error.LoopKeyUnexpected;
+            const midx = mt.mixerIndexOf(lid) orelse return error.LoopKeyUnexpected;
+            const m = &out.mixers[midx];
+            const field = rest[dot + 1 ..];
+            if (std.mem.eql(u8, field, "norm.weight")) {
+                if (m.norm.len > 0) return error.LoopKeyUnexpected;
+                m.norm = try readF32Tensor(gpa, hdr, data, hc, dim);
+            } else if (std.mem.eql(u8, field, "mix_a_t")) {
+                if (m.mix_a_t.len > 0) return error.LoopKeyUnexpected;
+                const t = try readRank2WordTensor(gpa, hdr, data, mt.dtype);
+                errdefer gpa.free(t.words);
+                if (t.d0 != hc_d or t.d1 == 0 or t.d1 > std.math.maxInt(u32)) return error.LoopShape;
+                if (m.rank != 0 and m.rank != t.d1) return error.LoopShape;
+                m.rank = @intCast(t.d1);
+                m.mix_a_t = t.words;
+            } else if (std.mem.eql(u8, field, "mix_b_t")) {
+                if (m.mix_b_t.len > 0) return error.LoopKeyUnexpected;
+                const t = try readRank2WordTensor(gpa, hdr, data, mt.dtype);
+                errdefer gpa.free(t.words);
+                if (t.d1 != hc_d or t.d0 == 0 or t.d0 > std.math.maxInt(u32)) return error.LoopShape;
+                if (m.rank != 0 and m.rank != t.d0) return error.LoopShape;
+                m.rank = @intCast(t.d0);
+                m.mix_b_t = t.words;
+            } else return error.LoopKeyUnexpected;
+            continue;
+        }
+
+        // Per-pass workspace entry / mixer scalars: `pass.{p}.workspace_entry.*` or `pass.{p}.mixer.{lid}.*`.
+        if (std.mem.startsWith(u8, key, "pass.")) {
+            const after_pass = key["pass.".len..];
+            const dot1 = std.mem.indexOfScalar(u8, after_pass, '.') orelse return error.LoopKeyUnexpected;
+            const p_num = parseUintDec(after_pass[0..dot1]) orelse return error.LoopKeyUnexpected;
+            if (p_num < 1 or p_num >= mt.num_passes) return error.LoopKeyUnexpected;
+            const p_slot: usize = p_num - 1;
+            const rest = after_pass[dot1 + 1 ..];
+
+            if (std.mem.eql(u8, rest, "workspace_entry.gs_tanh")) {
+                if (out.entry.gs_tanh[p_slot].len > 0) return error.LoopKeyUnexpected;
+                out.entry.gs_tanh[p_slot] = try readF32Tensor(gpa, hdr, data, hc, dim);
+                continue;
+            }
+            if (std.mem.eql(u8, rest, "workspace_entry.gm")) {
+                if (out.entry.gm[p_slot].len > 0) return error.LoopKeyUnexpected;
+                out.entry.gm[p_slot] = try readF32Tensor(gpa, hdr, data, hc, dim);
+                continue;
+            }
+            if (std.mem.startsWith(u8, rest, "mixer.")) {
+                const mrest = rest["mixer.".len..];
+                const mdot = std.mem.indexOfScalar(u8, mrest, '.') orelse return error.LoopKeyUnexpected;
+                const lid = parseUintDec(mrest[0..mdot]) orelse return error.LoopKeyUnexpected;
+                const midx = mt.mixerIndexOf(lid) orelse return error.LoopKeyUnexpected;
+                const m = &out.mixers[midx];
+                const field = mrest[mdot + 1 ..];
+                if (std.mem.eql(u8, field, "one_plus_dkappa")) {
+                    if (m.one_plus_dkappa[p_slot].len > 0) return error.LoopKeyUnexpected;
+                    m.one_plus_dkappa[p_slot] = try readF32Tensor(gpa, hdr, data, hc, dim);
+                } else if (std.mem.eql(u8, field, "gamma")) {
+                    if (m.gamma[p_slot].len > 0) return error.LoopKeyUnexpected;
+                    m.gamma[p_slot] = try readF32Tensor(gpa, hdr, data, hc, dim);
+                } else return error.LoopKeyUnexpected;
+                continue;
+            }
+        }
+
+        // Core or Coda LoRA matrix pair: `{pass.{p}|coda}.layers.{lid}.{target}.{a_t|b_eff_t}`.
+        const lk = parseLoraKey(key) orelse return error.LoopKeyUnexpected;
+        if (lk.is_coda) {
+            if (lk.layer < mt.core_end or lk.layer >= mt.codaEnd()) return error.LoopAdapterLayers;
+        } else {
+            if (lk.pass < 1 or lk.pass >= mt.num_passes) return error.LoopKeyUnexpected;
+            if (lk.layer < mt.core_start or lk.layer >= mt.core_end) return error.LoopAdapterLayers;
+        }
+        const is_full = geom.isFullAttn(lk.layer);
+        if (lk.target.isGdn() and is_full) return error.LoopAdapterLayers;
+        if (lk.target.isFullAttn() and !is_full) return error.LoopAdapterLayers;
+
+        const exp = try geom.dimsForTarget(lk.target);
+        const layer_loras: *LayerLoras = if (lk.is_coda)
+            &out.coda_loras[lk.layer - mt.core_end]
+        else
+            &out.core_loras[(lk.pass - 1) * core_len + (lk.layer - mt.core_start)];
+        const pair = &layer_loras.targets[@backingInt(lk.target)];
+        const t = try readRank2WordTensor(gpa, hdr, data, mt.dtype);
+        errdefer gpa.free(t.words);
+        switch (lk.kind) {
+            .a_t => {
+                if (pair.a_t.len > 0) return error.LoopKeyUnexpected;
+                if (t.d0 != exp[0] or t.d1 == 0 or t.d1 > std.math.maxInt(u32)) return error.LoopShape;
+                if (pair.rank != 0 and pair.rank != t.d1) return error.LoopShape;
+                pair.in_dim = @intCast(exp[0]);
+                pair.out_dim = @intCast(exp[1]);
+                pair.rank = @intCast(t.d1);
+                pair.a_t = t.words;
+            },
+            .b_eff_t => {
+                if (pair.b_eff_t.len > 0) return error.LoopKeyUnexpected;
+                if (t.d1 != exp[1] or t.d0 == 0 or t.d0 > std.math.maxInt(u32)) return error.LoopShape;
+                if (pair.rank != 0 and pair.rank != t.d0) return error.LoopShape;
+                pair.in_dim = @intCast(exp[0]);
+                pair.out_dim = @intCast(exp[1]);
+                pair.rank = @intCast(t.d0);
+                pair.b_eff_t = t.words;
+            },
+        }
+    }
+
+    // 4. Verify completeness: workspace entry, every mixer, and every LoRA pair has both halves.
+    if (out.entry.norm_s.len == 0 or out.entry.norm_a.len == 0 or out.entry.entry_a_t.len == 0 or out.entry.entry_b_t.len == 0 or out.entry.rank == 0) {
+        return error.LoopKeyMissing;
+    }
+    for (0..pass_slots) |ps| {
+        if (out.entry.gs_tanh[ps].len == 0 or out.entry.gm[ps].len == 0) return error.LoopKeyMissing;
+    }
+    for (out.mixers) |m| {
+        if (m.norm.len == 0 or m.mix_a_t.len == 0 or m.mix_b_t.len == 0 or m.rank == 0) return error.LoopKeyMissing;
+        for (0..pass_slots) |ps| {
+            if (m.one_plus_dkappa[ps].len == 0 or m.gamma[ps].len == 0) return error.LoopKeyMissing;
+        }
+    }
+    for (out.core_loras) |l| {
+        for (l.targets) |pair| {
+            if ((pair.a_t.len == 0) != (pair.b_eff_t.len == 0)) return error.LoopKeyMissing;
+        }
+    }
+    for (out.coda_loras) |l| {
+        for (l.targets) |pair| {
+            if ((pair.a_t.len == 0) != (pair.b_eff_t.len == 0)) return error.LoopKeyMissing;
+        }
+    }
+
+    return out;
+}
+
+// ── Test Fixture Builders & Unit Tests (pure MLX-free host tier) ──
+
+const testing = std.testing;
+
+pub const TestTensor = struct {
+    name: []const u8,
+    dtype: []const u8,
+    shape: []const usize,
+    bytes: []const u8,
+};
+
+/// Builds a valid safetensors byte buffer from `tensors` (for host & GPU unit tests, zero checked-in binary blobs).
+pub fn buildSafetensors(gpa: std.mem.Allocator, tensors: []const TestTensor) ![]u8 {
+    var hdr = std.ArrayList(u8).empty;
+    defer hdr.deinit(gpa);
+    try hdr.append(gpa, '{');
+    var offset: usize = 0;
+    for (tensors, 0..) |t, i| {
+        if (i > 0) try hdr.append(gpa, ',');
+        try hdr.print(gpa, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ t.name, t.dtype });
+        for (t.shape, 0..) |d, j| {
+            if (j > 0) try hdr.append(gpa, ',');
+            try hdr.print(gpa, "{d}", .{d});
+        }
+        try hdr.print(gpa, "],\"data_offsets\":[{d},{d}]}}", .{ offset, offset + t.bytes.len });
+        offset += t.bytes.len;
+    }
+    try hdr.append(gpa, '}');
+
+    const total = 8 + hdr.items.len + offset;
+    const out = try gpa.alloc(u8, total);
+    std.mem.writeInt(u64, out[0..8], @intCast(hdr.items.len), .little);
+    @memcpy(out[8 .. 8 + hdr.items.len], hdr.items);
+    var pos: usize = 8 + hdr.items.len;
+    for (tensors) |t| {
+        @memcpy(out[pos .. pos + t.bytes.len], t.bytes);
+        pos += t.bytes.len;
+    }
+    return out;
+}
+
+fn bf16FromF32(v: f32) u16 {
+    const bits: u32 = @bitCast(v);
+    return @truncate(bits >> 16);
+}
+
+fn f32Bytes(gpa: std.mem.Allocator, n: usize, val: f32) ![]u8 {
+    const out = try gpa.alloc(u8, n * 4);
+    const bits: u32 = @bitCast(val);
+    for (0..n) |i| std.mem.writeInt(u32, out[i * 4 ..][0..4], bits, .little);
+    return out;
+}
+
+fn wordBytes(gpa: std.mem.Allocator, n: usize, w: u16) ![]u8 {
+    const out = try gpa.alloc(u8, n * 2);
+    for (0..n) |i| std.mem.writeInt(u16, out[i * 2 ..][0..2], w, .little);
+    return out;
+}
+
+fn testGeom() Geometry {
+    return .{
+        .layers = 8,
+        .hidden_size = 16,
+        .hc_count = 4,
+        .full_attention_interval = 4, // layers 3 and 7 are QSA; 0,1,2,4,5,6 are GDN
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 8,
+        .attn_output_gate = true,
+        .linear_num_key_heads = 2,
+        .linear_key_head_dim = 4,
+        .linear_num_value_heads = 2,
+        .linear_value_head_dim = 4,
+        .num_experts = 4,
+        .shared_expert_intermediate_size = 12,
+    };
+}
+
+fn makeSyntheticBundle(
+    gpa: std.mem.Allocator,
+    geom: Geometry,
+    num_passes: u32,
+    core_start: u32,
+    core_end: u32,
+    mixer_layers: []const u32,
+    mixer_source: MixerSource,
+    s_hat_mode: SHatMode,
+    coda_lora_layers: u32,
+    coda_has_gate_lora: bool,
+    cd_omega: f32,
+    cd_ref: CdRef,
+    cd_rms_mode: CdRmsMode,
+    has_dflash_bridges: bool,
+    wdt: WeightDtype,
+) !struct { json: []u8, st: []u8 } {
+    var owned_names = std.ArrayList([]u8).empty;
+    defer {
+        for (owned_names.items) |s| gpa.free(s);
+        owned_names.deinit(gpa);
+    }
+    var owned_bufs = std.ArrayList([]u8).empty;
+    defer {
+        for (owned_bufs.items) |b| gpa.free(b);
+        owned_bufs.deinit(gpa);
+    }
+    var owned_shapes = std.ArrayList([2]usize).empty;
+    defer owned_shapes.deinit(gpa);
+    var tensors = std.ArrayList(TestTensor).empty;
+    defer tensors.deinit(gpa);
+
+    const addF32 = struct {
+        fn f(g: std.mem.Allocator, names: *std.ArrayList([]u8), bufs: *std.ArrayList([]u8), shapes: *std.ArrayList([2]usize), ts: *std.ArrayList(TestTensor), name: []const u8, d0: usize, d1: usize, v: f32) !void {
+            const n = try g.dupe(u8, name);
+            try names.append(g, n);
+            const b = try f32Bytes(g, d0 * d1, v);
+            try bufs.append(g, b);
+            try shapes.append(g, .{ d0, d1 });
+            try ts.append(g, .{ .name = n, .dtype = "F32", .shape = &.{ d0, d1 }, .bytes = b });
+        }
+    }.f;
+    const addW = struct {
+        fn f(g: std.mem.Allocator, names: *std.ArrayList([]u8), bufs: *std.ArrayList([]u8), shapes: *std.ArrayList([2]usize), ts: *std.ArrayList(TestTensor), name: []const u8, dt: WeightDtype, d0: usize, d1: usize, w: u16) !void {
+            const n = try g.dupe(u8, name);
+            try names.append(g, n);
+            const b = try wordBytes(g, d0 * d1, w);
+            try bufs.append(g, b);
+            try shapes.append(g, .{ d0, d1 });
+            try ts.append(g, .{ .name = n, .dtype = dt.safetensorsTag(), .shape = &.{ d0, d1 }, .bytes = b });
+        }
+    }.f;
+
+    const hc: usize = geom.hc_count;
+    const d: usize = geom.hidden_size;
+    const w_one: u16 = if (wdt == .bfloat16) bf16FromF32(0.0625) else 0x2C00; // 0.0625 in F16
+    const r_e: usize = 4;
+    const r_m: usize = 4;
+    const r_l: usize = 2;
+
+    try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, "workspace_entry.norm_s.weight", hc, d, 0.0);
+    try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, "workspace_entry.norm_a.weight", hc, d, 0.0);
+    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, "workspace_entry.entry_a_t", wdt, 2 * hc * d, r_e, w_one);
+    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, "workspace_entry.entry_b_t", wdt, r_e, hc * d, w_one);
+
+    var p: u32 = 1;
+    while (p < num_passes) : (p += 1) {
+        var kb: [128]u8 = undefined;
+        try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.workspace_entry.gs_tanh", .{p}) catch unreachable, hc, d, 0.1);
+        try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.workspace_entry.gm", .{p}) catch unreachable, hc, d, 0.05);
+    }
+
+    for (mixer_layers) |lid| {
+        var kb: [128]u8 = undefined;
+        try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "mixer.{d}.norm.weight", .{lid}) catch unreachable, hc, d, 0.0);
+        try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "mixer.{d}.mix_a_t", .{lid}) catch unreachable, wdt, hc * d, r_m, w_one);
+        try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "mixer.{d}.mix_b_t", .{lid}) catch unreachable, wdt, r_m, hc * d, w_one);
+        p = 1;
+        while (p < num_passes) : (p += 1) {
+            try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.one_plus_dkappa", .{ p, lid }) catch unreachable, hc, d, 1.0);
+            try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.gamma", .{ p, lid }) catch unreachable, hc, d, 0.02);
+        }
+    }
+
+    // Core LoRAs for all compatible targets across passes 1..num_passes-1.
+    p = 1;
+    while (p < num_passes) : (p += 1) {
+        var lid = core_start;
+        while (lid < core_end) : (lid += 1) {
+            const full = geom.isFullAttn(lid);
+            for (std.enums.values(Target)) |tgt| {
+                if (tgt.isGdn() and full) continue;
+                if (tgt.isFullAttn() and !full) continue;
+                const dims = try geom.dimsForTarget(tgt);
+                var kb: [160]u8 = undefined;
+                try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.layers.{d}.{s}.a_t", .{ p, lid, tgt.suffix() }) catch unreachable, wdt, dims[0], r_l, w_one);
+                try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.layers.{d}.{s}.b_eff_t", .{ p, lid, tgt.suffix() }) catch unreachable, wdt, r_l, dims[1], w_one);
+            }
+        }
+    }
+
+    // Coda LoRAs.
+    var lid = core_end;
+    while (lid < core_end + coda_lora_layers) : (lid += 1) {
+        const full = geom.isFullAttn(lid);
+        for (std.enums.values(Target)) |tgt| {
+            if (tgt.isGdn() and full) continue;
+            if (tgt.isFullAttn() and !full) continue;
+            if (tgt == .moe_gate and !coda_has_gate_lora) continue;
+            const dims = try geom.dimsForTarget(tgt);
+            var kb: [160]u8 = undefined;
+            try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "coda.layers.{d}.{s}.a_t", .{ lid, tgt.suffix() }) catch unreachable, wdt, dims[0], r_l, w_one);
+            try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "coda.layers.{d}.{s}.b_eff_t", .{ lid, tgt.suffix() }) catch unreachable, wdt, r_l, dims[1], w_one);
+        }
+    }
+
+    if (has_dflash_bridges) {
+        try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, "dflash_bridges.0.weight", wdt, d, d, w_one);
+    }
+
+    // Fix up shape slices now that owned_shapes won't reallocate.
+    for (tensors.items, 0..) |*t, idx| t.shape = &owned_shapes.items[idx];
+
+    const st = try buildSafetensors(gpa, tensors.items);
+    errdefer gpa.free(st);
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(st, &sha, .{});
+    const sha_hex = std.fmt.bytesToHex(sha, .lower);
+
+    var jbuf = std.ArrayList(u8).empty;
+    errdefer jbuf.deinit(gpa);
+    try jbuf.print(gpa,
+        \\{{"format":"{s}","sha256":"{s}","num_passes":{d},"core_start":{d},"core_end":{d},"hc_count":{d},"hidden_size":{d},"mixer_layers":[
+    , .{ format, sha_hex, num_passes, core_start, core_end, geom.hc_count, geom.hidden_size });
+    for (mixer_layers, 0..) |m, idx| {
+        if (idx > 0) try jbuf.append(gpa, ',');
+        try jbuf.print(gpa, "{d}", .{m});
+    }
+    try jbuf.print(gpa,
+        \\],"mixer_source":"{s}","s_hat_mode":"{s}","coda_lora_layers":{d},"loop_cd_omega":{d},"loop_cd_ref":"{s}","loop_cd_rms_mode":"{s}","has_dflash_bridges":{s},"dtype":"{s}","tensor_count":{d},"source_schema":"synthetic"}}
+    , .{
+        @tagName(mixer_source),
+        @tagName(s_hat_mode),
+        coda_lora_layers,
+        cd_omega,
+        @tagName(cd_ref),
+        @tagName(cd_rms_mode),
+        if (has_dflash_bridges) "true" else "false",
+        @tagName(wdt),
+        tensors.items.len,
+    });
+    return .{ .json = try jbuf.toOwnedSlice(gpa), .st = st };
+}
+
+test "qwen4_loop: loads both default_t2 (mul_ref_rms+core_exit+global+dflash_bridges) and sft_v21_t3 (rms_match+layer_tap+per_stream+no coda gate) schemas" {
+    const g = testGeom();
+
+    // Schema 1: default_t2 style (every core layer has a mixer, core_exit, mul_ref_rms, global, dflash_bridges=true, bf16)
+    const b1 = try makeSyntheticBundle(testing.allocator, g, 2, 2, 6, &.{ 2, 3, 4, 5 }, .core_exit, .mul_ref_rms, 2, true, 0.0, .prev, .global, true, .bfloat16);
+    defer testing.allocator.free(b1.json);
+    defer testing.allocator.free(b1.st);
+    const m1 = try parseMeta(testing.allocator, b1.json);
+    var l1 = try parseLoaded(testing.allocator, m1, b1.st, g);
+    defer l1.deinit();
+    try testing.expectEqual(@as(u32, 2), l1.meta.num_passes);
+    try testing.expectEqual(@as(usize, 4), l1.mixers.len);
+    try testing.expectEqual(MixerSource.core_exit, l1.meta.mixer_source);
+    try testing.expectEqual(SHatMode.mul_ref_rms, l1.meta.s_hat_mode);
+    try testing.expectEqual(CdRmsMode.global, l1.meta.loop_cd_rms_mode);
+    try testing.expect(l1.coreLayer(0, 2).get(.gdn_qkv) != null);
+    try testing.expect(l1.coreLayer(0, 2).get(.moe_gate) != null);
+    try testing.expect(l1.coreLayer(0, 3).get(.attn_q) != null);
+    try testing.expect(l1.codaLayer(6).?.get(.moe_gate) != null);
+    try testing.expect(l1.digest() != 0);
+    try testing.expect(l1.digestAt(2) != l1.digestAt(3));
+    try testing.expect(l1.residentBytes() > 0);
+    // dflash_bridges.0.weight must be excluded from residentBytes (2*16*16 = 512 B smaller than full data span).
+    try testing.expect(l1.residentBytes() < b1.st.len);
+
+    // Schema 2: sft_v21_t3 style (sparse mixers [3, 5], layer_tap, rms_match, per_stream, coda_has_gate_lora=false, f16)
+    const b2 = try makeSyntheticBundle(testing.allocator, g, 3, 2, 6, &.{ 3, 5 }, .layer_tap, .rms_match, 2, false, 0.35, .first, .per_stream, false, .float16);
+    defer testing.allocator.free(b2.json);
+    defer testing.allocator.free(b2.st);
+    const m2 = try parseMeta(testing.allocator, b2.json);
+    var l2 = try parseLoaded(testing.allocator, m2, b2.st, g);
+    defer l2.deinit();
+    try testing.expectEqual(@as(u32, 3), l2.meta.num_passes);
+    try testing.expectEqual(@as(usize, 2), l2.mixers.len);
+    try testing.expectEqual(MixerSource.layer_tap, l2.meta.mixer_source);
+    try testing.expectEqual(SHatMode.rms_match, l2.meta.s_hat_mode);
+    try testing.expectEqual(CdRmsMode.per_stream, l2.meta.loop_cd_rms_mode);
+    try testing.expectEqual(@as(f32, 0.35), l2.meta.effectiveCdOmega(.{}, 3));
+    try testing.expectEqual(@as(f32, 0.0), l2.meta.effectiveCdOmega(.{ .cd_omega = 0.0, .cd_omega_given = true }, 3));
+    try testing.expectEqual(CdRef.first, l2.meta.effectiveCdRef(.{}));
+    try testing.expectEqual(CdRef.prev, l2.meta.effectiveCdRef(.{ .cd_ref = .prev, .cd_ref_given = true }));
+    try testing.expect(l2.codaLayer(6).?.get(.moe_gate) == null);
+    try testing.expect(l2.codaLayer(6).?.get(.shared_up) != null);
+    try testing.expectEqual(@as(usize, 0), l2.meta.passSlot(1));
+    try testing.expectEqual(@as(usize, 1), l2.meta.passSlot(2));
+    try testing.expectEqual(@as(usize, 1), l2.meta.passSlot(4)); // clamped to num_passes - 1
+    try testing.expect(l1.digest() != l2.digest());
+}
+
+test "qwen4_loop: SHA mismatch, bad format, non-finite weights, wrong tensor_count, and out-of-range layers are refused" {
+    const g = testGeom();
+    const b = try makeSyntheticBundle(testing.allocator, g, 2, 2, 6, &.{3}, .core_exit, .mul_ref_rms, 2, true, 0.0, .prev, .global, false, .bfloat16);
+    defer testing.allocator.free(b.json);
+    defer testing.allocator.free(b.st);
+    const mt = try parseMeta(testing.allocator, b.json);
+
+    // 1. Corrupt byte -> LoopChecksum
+    const bad_st = try testing.allocator.dupe(u8, b.st);
+    defer testing.allocator.free(bad_st);
+    bad_st[bad_st.len - 1] ^= 0xFF;
+    try testing.expectError(error.LoopChecksum, parseLoaded(testing.allocator, mt, bad_st, g));
+
+    // 2. Non-finite BF16 (0x7FC0 NaN) with matching SHA -> LoopNonFinite
+    const nan_st = try testing.allocator.dupe(u8, b.st);
+    defer testing.allocator.free(nan_st);
+    nan_st[nan_st.len - 2] = 0xC0;
+    nan_st[nan_st.len - 1] = 0x7F;
+    var mt_nan = mt;
+    std.crypto.hash.sha2.Sha256.hash(nan_st, &mt_nan.sha256, .{});
+    try testing.expectError(error.LoopNonFinite, parseLoaded(testing.allocator, mt_nan, nan_st, g));
+
+    // 3. Wrong tensor_count -> LoopTensorCount
+    var mt_tc = mt;
+    mt_tc.tensor_count += 1;
+    try testing.expectError(error.LoopTensorCount, parseLoaded(testing.allocator, mt_tc, b.st, g));
+
+    // 4. Core/coda past model layers -> LoopCore
+    var g_small = g;
+    g_small.layers = 7;
+    try testing.expectError(error.LoopCore, parseLoaded(testing.allocator, mt, b.st, g_small));
+
+    // 5. Wrong hidden_size -> LoopShape
+    var g_dim = g;
+    g_dim.hidden_size = 32;
+    try testing.expectError(error.LoopShape, parseLoaded(testing.allocator, mt, b.st, g_dim));
+
+    // 6. Wrong format -> LoopFormat
+    try testing.expectError(error.LoopFormat, parseMeta(testing.allocator, "{\"format\":\"other\"}"));
+}
+
+test "qwen4_loop: visit mapping, directory discovery, default-off invariant, and header-only resident estimate" {
+    const g = testGeom();
+    const b = try makeSyntheticBundle(testing.allocator, g, 2, 2, 6, &.{3}, .core_exit, .mul_ref_rms, 2, true, 0.0, .prev, .global, true, .bfloat16);
+    defer testing.allocator.free(b.json);
+    defer testing.allocator.free(b.st);
+    const mt = try parseMeta(testing.allocator, b.json);
+
+    // Visit mapping for layers=8, core=[2,6), depth=3: 8 + 2*4 = 16 visits.
+    try testing.expectEqual(@as(usize, 0), extraLayers(mt, 1));
+    try testing.expectEqual(@as(usize, 8), extraLayers(mt, 3));
+    try testing.expectEqual(@as(usize, 16), visits(mt, 8, 3));
+    const expected_layers = [_]usize{ 0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 2, 3, 4, 5, 6, 7 };
+    for (expected_layers, 0..) |exp, v| try testing.expectEqual(exp, visitLayer(mt, 3, v));
+    try testing.expectEqual(@as(usize, 0), visitOf(mt, 3, 0, 0));
+    try testing.expectEqual(@as(usize, 2), visitOf(mt, 3, 0, 2));
+    try testing.expectEqual(@as(usize, 6), visitOf(mt, 3, 1, 2));
+    try testing.expectEqual(@as(usize, 10), visitOf(mt, 3, 2, 2));
+    try testing.expectEqual(@as(usize, 14), visitOf(mt, 3, 0, 6));
+
+    // Disk round-trip + baked `<model_dir>/loop/` discovery + default-off invariant.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, baked_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/" ++ manifest_filename, .data = b.json });
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/" ++ weights_filename, .data = b.st });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    const model_dir = path_buf[0..root_len];
+
+    try testing.expect(hasBakedAdapter(io, model_dir));
+    // Default-off: `!spec.isRequested()` returns null without probing.
+    try testing.expect((try resolveDirForSpec(testing.allocator, io, model_dir, .{})) == null);
+    const resolved = (try resolveDirForSpec(testing.allocator, io, model_dir, .{ .enabled = true })).?;
+    defer testing.allocator.free(resolved);
+
+    var loaded = try load(testing.allocator, io, resolved, g);
+    defer loaded.deinit();
+    const est = try estimateResidentBytesFromDir(testing.allocator, io, resolved);
+    try testing.expectEqual(loaded.residentBytes(), est);
+}

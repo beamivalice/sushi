@@ -2,6 +2,7 @@
 //! head marks, and shared QSA arm/probe primitives. Imports ZERO sibling `src/qwen4/*.zig` files.
 
 const trunk_mod = @import("../trunk.zig");
+const kv_cache = @import("../kv_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const std = @import("std");
 const mlx = @import("../mlx.zig");
@@ -161,6 +162,9 @@ pub const QsaEntryAccel = struct {
     /// Cooler rotating alternates for verify rollback when a snapshot shares the primary buffer.
     key_alt: mlx_pages.InPlace = .none,
     pooled_alt: mlx_pages.InPlace = .none,
+    /// Heap-allocated extra-pass state for Cooler looped reasoning (`T >= 2`, core layers only).
+    /// Strictly `null` (`0 B` heap) when loop is off (`T = 1`).
+    loop_extra: ?*LoopLayerExtra = null,
 
     pub fn freeBuffers(self: *QsaEntryAccel) void {
         self.key_buf.deinit();
@@ -169,6 +173,10 @@ pub const QsaEntryAccel = struct {
         self.pooled_alt.deinit();
         if (self.score_bank.ctx != null) _ = mlx.mlx_array_free(self.score_bank);
         self.score_buf.deinit();
+        if (self.loop_extra) |le| {
+            le.deinit();
+            self.loop_extra = null;
+        }
         self.key_buf = .none;
         self.key_alt = .none;
         self.key_rows = 0;
@@ -181,6 +189,679 @@ pub const QsaEntryAccel = struct {
     }
 };
 
+/// Per-core-layer heap-allocated state for extra loop passes `p = 1..depth-1`.
+/// For core GDN layers: `extra_ssm[0..depth-1]` holds conv/SSM state, fixed rings, and spec captures.
+/// For core QSA layers: `extra_ssm[0..depth-1]` holds QSA key-history/pooled banks and `extra_kv` holds KV entries.
+/// Zero heap bytes when loop is off (`QsaEntryAccel.loop_extra == null`).
+pub const LoopLayerExtra = struct {
+    gpa: std.mem.Allocator,
+    extra_ssm: []SSMCacheEntry = &.{},
+    extra_kv: ?KVCache = null,
+    /// Packed extra-pass snapshot arrays stashed by infallible `restoreQsaAux` and unpacked on stream `s`.
+    pending_a: mlx.mlx_array = .{ .ctx = null },
+    pending_b: mlx.mlx_array = .{ .ctx = null },
+    pending_is_qsa: bool = false,
+    pending_pos: usize = 0,
+    /// Borrowed pointers to core GDN layers' `LoopLayerExtra` attached on the first QSA layer
+    /// so `rollbackQsaAux` automatically rolls back extra-pass GDN slots during MTP verify rollback.
+    rollback_gdn_peers: []?*LoopLayerExtra = &.{},
+
+    pub fn freeFixed(self: *LoopLayerExtra) void {
+        for (self.extra_ssm) |*e| ssm_cache.ssmFreeFixed(e);
+    }
+
+    pub fn freeSpecCaptures(self: *LoopLayerExtra) void {
+        for (self.extra_ssm) |*e| ssmFreeSpecCapture(e);
+    }
+
+    pub fn clearPending(self: *LoopLayerExtra) void {
+        if (self.pending_a.ctx != null) _ = mlx.mlx_array_free(self.pending_a);
+        if (self.pending_b.ctx != null) _ = mlx.mlx_array_free(self.pending_b);
+        self.pending_a = .{ .ctx = null };
+        self.pending_b = .{ .ctx = null };
+        self.pending_is_qsa = false;
+        self.pending_pos = 0;
+    }
+
+    pub fn deinit(self: *LoopLayerExtra) void {
+        const gpa = self.gpa;
+        self.clearPending();
+        if (self.rollback_gdn_peers.len > 0) gpa.free(self.rollback_gdn_peers);
+        for (self.extra_ssm) |*e| {
+            ssmFreeSpecCapture(e);
+            ssm_cache.ssmFreeFixed(e);
+            if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+            if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+            ssmFreeQsaState(e);
+        }
+        if (self.extra_ssm.len > 0) gpa.free(self.extra_ssm);
+        if (self.extra_kv) |*kv| kv.deinit();
+        gpa.destroy(self);
+    }
+
+    pub fn bytes(self: *const LoopLayerExtra) u64 {
+        var total: u64 = arrayBytes(self.pending_a) + arrayBytes(self.pending_b);
+        for (self.extra_ssm) |*e| {
+            total += ssmEntryBytes(e);
+            for (e.conv_fixed) |a| if (a) |arr| {
+                total += arrayBytes(arr);
+            };
+            for (e.ssm_fixed) |a| if (a) |arr| {
+                total += arrayBytes(arr);
+            };
+            inline for (.{ e.spec_state_fixed, e.spec_conv_fixed, e.spec_a_fixed, e.spec_ab_fixed, e.spec_b_fixed }) |a| {
+                if (a) |arr| total += arrayBytes(arr);
+            }
+        }
+        if (self.extra_kv) |*kv| total += ssm_cache.kvEntriesBytes(kv.entries);
+        return total;
+    }
+
+    pub fn appendEval(self: *const LoopLayerExtra, vec: mlx.mlx_vector_array) void {
+        for (self.extra_ssm) |*e| ssm_cache.appendEvalArrays(vec, e);
+        if (self.extra_kv) |*kv| {
+            for (kv.entries) |e| {
+                if (!e.initialized) continue;
+                inline for (.{ e.keys.array, e.values.array, e.keys_scales.array, e.keys_biases.array, e.values_scales.array, e.values_biases.array }) |arr| {
+                    if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
+                }
+            }
+        }
+    }
+};
+
+pub fn loopExtraOf(e: *SSMCacheEntry) ?*LoopLayerExtra {
+    const acc = e.aux_ext.get(QsaEntryAccel, &qsa_accel_vtable) orelse return null;
+    return acc.loop_extra;
+}
+
+pub fn loopExtraOfConst(e: *const SSMCacheEntry) ?*const LoopLayerExtra {
+    const acc = e.aux_ext.getConst(QsaEntryAccel, &qsa_accel_vtable) orelse return null;
+    return acc.loop_extra;
+}
+
+/// Ensures `entry` owns a `LoopLayerExtra` sized for `extra_passes` (`depth - 1`).
+/// When `kv_cfg_opt != null` (QSA layer), also ensures `extra_kv` matches `kv_cfg_opt`.
+pub fn ensureLoopLayerExtra(
+    entry: *SSMCacheEntry,
+    gpa: std.mem.Allocator,
+    extra_passes: usize,
+    kv_cfg_opt: ?trunk_mod.KVQuantConfig,
+) !*LoopLayerExtra {
+    const acc = qsaAccel(entry);
+    if (acc.loop_extra) |le| {
+        const ssm_ok = le.extra_ssm.len == extra_passes;
+        if (ssm_ok) {
+            if (kv_cfg_opt) |cfg| {
+                if (le.extra_kv) |*kv| {
+                    if (kv.entries.len == extra_passes and kv.config.scheme == cfg.scheme and kv.config.bits == cfg.bits and kv.config.group_size == cfg.group_size) return le;
+                    kv.deinit();
+                    le.extra_kv = try KVCache.initWithConfig(le.gpa, @intCast(extra_passes), cfg);
+                    return le;
+                } else if (extra_passes > 0) {
+                    le.extra_kv = try KVCache.initWithConfig(le.gpa, @intCast(extra_passes), cfg);
+                    return le;
+                }
+            } else if (le.extra_kv == null) {
+                return le;
+            }
+        }
+        // Preserve any pending restored snapshot across re-sizing (e.g. after `restoreQsaAux`).
+        const pa = le.pending_a;
+        const pb = le.pending_b;
+        const pq = le.pending_is_qsa;
+        const pp = le.pending_pos;
+        le.pending_a = .{ .ctx = null };
+        le.pending_b = .{ .ctx = null };
+        le.deinit();
+        acc.loop_extra = null;
+        const fresh = try allocLoopLayerExtra(gpa, extra_passes, kv_cfg_opt);
+        fresh.pending_a = pa;
+        fresh.pending_b = pb;
+        fresh.pending_is_qsa = pq;
+        fresh.pending_pos = pp;
+        acc.loop_extra = fresh;
+        return fresh;
+    }
+    const fresh = try allocLoopLayerExtra(gpa, extra_passes, kv_cfg_opt);
+    acc.loop_extra = fresh;
+    return fresh;
+}
+
+fn allocLoopLayerExtra(gpa: std.mem.Allocator, extra_passes: usize, kv_cfg_opt: ?trunk_mod.KVQuantConfig) !*LoopLayerExtra {
+    const le = try gpa.create(LoopLayerExtra);
+    errdefer gpa.destroy(le);
+    le.* = .{ .gpa = gpa };
+    if (extra_passes > 0) {
+        le.extra_ssm = try gpa.alloc(SSMCacheEntry, extra_passes);
+        for (le.extra_ssm) |*e| e.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+    }
+    errdefer if (le.extra_ssm.len > 0) gpa.free(le.extra_ssm);
+    if (kv_cfg_opt) |cfg| {
+        if (extra_passes > 0) {
+            le.extra_kv = try KVCache.initWithConfig(gpa, @intCast(extra_passes), cfg);
+        }
+    }
+    return le;
+}
+
+/// Clears any borrowed core-GDN rollback peer pointers on `first_qsa_layer` before reallocating
+/// core `LoopLayerExtra` structs, preventing stale pointers on a mid-loop allocation failure.
+pub fn clearLoopRollbackPeers(entries: []SSMCacheEntry, first_qsa_layer: usize) void {
+    if (first_qsa_layer >= entries.len) return;
+    const le = loopExtraOf(&entries[first_qsa_layer]) orelse return;
+    if (le.rollback_gdn_peers.len > 0) {
+        le.gpa.free(le.rollback_gdn_peers);
+        le.rollback_gdn_peers = &.{};
+    }
+}
+
+/// True when `entry` carries axis-0 stacked (`[1 + extra_passes, ...]`) QSA history arrays
+/// left by a direct `restoreSsmCheckpoint` (e.g. latest-checkpoint RAM hit or SSD with no overlay).
+pub fn entryHasStackedLoopQsa(entry: *const SSMCacheEntry, extra_passes: usize) bool {
+    if (extra_passes == 0) return false;
+    const want: c_int = @intCast(1 + extra_passes);
+    if (entry.qsa_pooled.ctx != null) {
+        const ps = mlx.getShape(entry.qsa_pooled);
+        if (ps.len == 3 and ps[0] == want) return true;
+    }
+    if (entry.aux_state.ctx != null) {
+        const ash = mlx.getShape(entry.aux_state);
+        if (ash.len == 3 and ash[0] == want) return true;
+    }
+    return false;
+}
+
+/// Links all core GDN layers' `LoopLayerExtra` pointers onto the first QSA layer's `LoopLayerExtra`
+/// so `rollbackQsaAux` rolls back BOTH extra-pass QSA and extra-pass GDN slots on MTP verify rollback.
+pub fn linkLoopRollbackPeers(entries: []SSMCacheEntry, gpa: std.mem.Allocator, first_qsa_layer: usize, core_start: usize, core_end: usize) !void {
+    if (first_qsa_layer >= entries.len) return;
+    const carrier = qsaAccel(&entries[first_qsa_layer]);
+    const carrier_le = carrier.loop_extra orelse blk: {
+        const le = try allocLoopLayerExtra(gpa, 0, null);
+        carrier.loop_extra = le;
+        break :blk le;
+    };
+    var count: usize = 0;
+    for (core_start..@min(core_end, entries.len)) |li| {
+        if (loopExtraOf(&entries[li])) |le| {
+            if (le.extra_kv == null and le.extra_ssm.len > 0) count += 1;
+        }
+    }
+    if (carrier_le.rollback_gdn_peers.len > 0) {
+        carrier_le.gpa.free(carrier_le.rollback_gdn_peers);
+        carrier_le.rollback_gdn_peers = &.{};
+    }
+    if (count == 0) return;
+    const peers = try carrier_le.gpa.alloc(?*LoopLayerExtra, count);
+    var idx: usize = 0;
+    for (core_start..@min(core_end, entries.len)) |li| {
+        if (loopExtraOf(&entries[li])) |le| {
+            if (le.extra_kv == null and le.extra_ssm.len > 0) {
+                peers[idx] = le;
+                idx += 1;
+            }
+        }
+    }
+    carrier_le.rollback_gdn_peers = peers;
+}
+
+/// Explicitly rolls back all extra-pass GDN and QSA slots attached to `entries` after an MTP verify
+/// of `verify_len` tokens with `accepted` accepted drafts.
+pub fn rollbackLoopExtra(entries: []SSMCacheEntry, accepted: u32, verify_len: u32, keep_kv_pos: usize, s: mlx.mlx_stream) !void {
+    for (entries) |*e| {
+        const le = loopExtraOf(e) orelse continue;
+        if (le.extra_kv) |*kv| {
+            var max_off: usize = kv.step;
+            for (kv.entries) |ke| max_off = @max(max_off, ke.offset);
+            if (max_off > keep_kv_pos) {
+                kv.step = max_off;
+                try kv.truncate(keep_kv_pos, s);
+            }
+            for (le.extra_ssm) |*xs| {
+                if (ssmAuxIsQsaHistory(xs)) try rollbackQsaAux(xs, accepted, verify_len, s);
+            }
+        } else {
+            for (le.extra_ssm) |*xs| {
+                try ssmRollbackFromCapture(xs, accepted, verify_len, s);
+            }
+        }
+    }
+}
+
+/// Frees stale transient spec-capture arrays on all extra-pass GDN slots (safe/idempotent).
+pub fn freeLoopExtraSpecCaptures(entries: []SSMCacheEntry) void {
+    for (entries) |*e| {
+        if (loopExtraOf(e)) |le| le.freeSpecCaptures();
+    }
+}
+
+const LOOP_QKV_MAGIC: u32 = 0x51344B56; // "Q4KV"
+
+fn packQuantKvSide(
+    gpa: std.mem.Allocator,
+    entries: []const trunk_mod.KVCacheEntry,
+    is_keys: bool,
+    keep_pos: usize,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
+    const e_cnt: u32 = @intCast(entries.len);
+    const first_arr = if (is_keys) entries[0].keys.array else entries[0].values.array;
+    const first_sc = if (is_keys) entries[0].keys_scales.array else entries[0].values_scales.array;
+    const sh = mlx.getShape(first_arr);
+    const ssh = mlx.getShape(first_sc);
+    const kv_h: u32 = @intCast(sh[1]);
+    const pos: u32 = @intCast(@min(keep_pos, entries[0].offset));
+    const hd_q: u32 = @intCast(sh[3]);
+    const ng: u32 = @intCast(ssh[3]);
+
+    const q_elems = @as(usize, kv_h) * pos * hd_q;
+    const sb_elems = @as(usize, kv_h) * pos * ng;
+    const per_pass_bytes = q_elems * 4 + sb_elems * 2 + sb_elems * 2;
+    const hdr_bytes: usize = 6 * 4;
+    const total = hdr_bytes + @as(usize, e_cnt) * per_pass_bytes;
+    const buf = try gpa.alloc(u8, total);
+    defer gpa.free(buf);
+    const hdr = [_]u32{ LOOP_QKV_MAGIC, e_cnt, kv_h, pos, hd_q, ng };
+    for (hdr, 0..) |v, i| std.mem.writeInt(u32, buf[i * 4 ..][0..4], v, .little);
+
+    var cursor: usize = hdr_bytes;
+    for (entries) |ent| {
+        const qa_full = if (is_keys) ent.keys.array else ent.values.array;
+        const sa_full = if (is_keys) ent.keys_scales.array else ent.values_scales.array;
+        const ba_full = if (is_keys) ent.keys_biases.array else ent.values_biases.array;
+
+        var qa = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qa);
+        var sa = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sa);
+        var ba = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ba);
+        try mlx.check(mlx.mlx_slice(&qa, qa_full, &.{ 0, 0, 0, 0 }, 4, &.{ 1, @intCast(kv_h), @intCast(pos), @intCast(hd_q) }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+        try mlx.check(mlx.mlx_slice(&sa, sa_full, &.{ 0, 0, 0, 0 }, 4, &.{ 1, @intCast(kv_h), @intCast(pos), @intCast(ng) }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+        try mlx.check(mlx.mlx_slice(&ba, ba_full, &.{ 0, 0, 0, 0 }, 4, &.{ 1, @intCast(kv_h), @intCast(pos), @intCast(ng) }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+        const qc = try materializedOwnedCopy(s, qa);
+        defer _ = mlx.mlx_array_free(qc);
+        const sc = try materializedOwnedCopy(s, sa);
+        defer _ = mlx.mlx_array_free(sc);
+        const bc = try materializedOwnedCopy(s, ba);
+        defer _ = mlx.mlx_array_free(bc);
+        try mlx.check(mlx.mlx_array_eval(qc));
+        try mlx.check(mlx.mlx_array_eval(sc));
+        try mlx.check(mlx.mlx_array_eval(bc));
+
+        const q_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint32(qc) orelse return error.MlxError);
+        const s_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_bfloat16(sc) orelse return error.MlxError);
+        const b_ptr: [*]const u8 = @ptrCast(mlx.mlx_array_data_bfloat16(bc) orelse return error.MlxError);
+        @memcpy(buf[cursor .. cursor + q_elems * 4], q_ptr[0 .. q_elems * 4]);
+        cursor += q_elems * 4;
+        @memcpy(buf[cursor .. cursor + sb_elems * 2], s_ptr[0 .. sb_elems * 2]);
+        cursor += sb_elems * 2;
+        @memcpy(buf[cursor .. cursor + sb_elems * 2], b_ptr[0 .. sb_elems * 2]);
+        cursor += sb_elems * 2;
+    }
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    return mlx.newData(buf.ptr, &.{@intCast(total)}, .uint8);
+}
+
+fn packExtraKvSide(
+    gpa: std.mem.Allocator,
+    kv: *const KVCache,
+    is_keys: bool,
+    keep_pos: usize,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (kv.entries.len == 0 or !kv.entries[0].initialized or keep_pos == 0) return .{ .ctx = null };
+    if (kv.config.scheme != .off) return packQuantKvSide(gpa, kv.entries, is_keys, keep_pos, s);
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var slices = try gpa.alloc(mlx.mlx_array, kv.entries.len);
+    defer {
+        for (slices) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        gpa.free(slices);
+    }
+    @memset(slices, .{ .ctx = null });
+    for (kv.entries, 0..) |ent, i| {
+        const full = if (is_keys) ent.keys.array else ent.values.array;
+        const sh = mlx.getShape(full);
+        const pos: c_int = @intCast(@min(keep_pos, ent.offset));
+        var sl = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(sl);
+        try mlx.check(mlx.mlx_slice(&sl, full, &.{ 0, 0, 0, 0 }, 4, &.{ sh[0], sh[1], pos, sh[3] }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+        slices[i] = sl;
+        _ = mlx.mlx_vector_array_append_value(vec, sl);
+    }
+    var cat = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(cat);
+    try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
+    const owned = try materializedOwnedCopy(s, cat);
+    _ = mlx.mlx_array_free(cat);
+    return owned;
+}
+
+/// Packs all extra-pass GDN states and extra-pass QSA KV/history states from `entries` onto `cp`
+/// so both RAM `HotPrefixCache` and SSD `DiskTier` persist & restore looped state losslessly.
+pub fn attachLoopExtraToCheckpoint(cp: *SSMCheckpoint, entries: []const SSMCacheEntry, s: mlx.mlx_stream) !void {
+    if (cp.layers.len != entries.len) return error.SsmCheckpointLayerMismatch;
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
+    var any = false;
+    for (cp.layers, entries) |*dst, *src| {
+        const le = loopExtraOfConst(src) orelse continue;
+        if (le.extra_ssm.len == 0) continue;
+        if (le.extra_kv) |*kv| {
+            // Core QSA layer: pack extra-pass K/V into unused `dst.conv_state` / `dst.ssm_state`,
+            // and stack axis-0 extra-pass QSA raw-key leftover onto `dst.aux_state` (and pooled onto `dst.qsa_pooled`).
+            if (cp.pos > 0 and kv.entries.len > 0 and kv.entries[0].initialized) {
+                const pk = try packExtraKvSide(le.gpa, kv, true, cp.pos, s);
+                errdefer if (pk.ctx != null) {
+                    _ = mlx.mlx_array_free(pk);
+                };
+                const pv = try packExtraKvSide(le.gpa, kv, false, cp.pos, s);
+                errdefer if (pv.ctx != null) {
+                    _ = mlx.mlx_array_free(pv);
+                };
+                if (dst.conv_state.ctx != null) _ = mlx.mlx_array_free(dst.conv_state);
+                if (dst.ssm_state.ctx != null) _ = mlx.mlx_array_free(dst.ssm_state);
+                dst.conv_state = pk;
+                dst.ssm_state = pv;
+                dst.qsa_rows = @intCast(cp.pos);
+                any = true;
+            }
+            if (dst.aux_state.ctx != null and mlx.getShape(dst.aux_state)[0] == 1) {
+                const keep: c_int = @intCast(cp.pos);
+                const vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(vec);
+                _ = mlx.mlx_vector_array_append_value(vec, dst.aux_state);
+                var extras = try le.gpa.alloc(mlx.mlx_array, le.extra_ssm.len);
+                defer {
+                    for (extras) |a| if (a.ctx != null) {
+                        _ = mlx.mlx_array_free(a);
+                    };
+                    le.gpa.free(extras);
+                }
+                @memset(extras, .{ .ctx = null });
+                var ok = true;
+                for (le.extra_ssm, 0..) |*xs, i| {
+                    if (xs.aux_state.ctx == null) {
+                        ok = false;
+                        break;
+                    }
+                    extras[i] = try qsaLeftoverAt(xs.aux_state, qsaHistoryRows(xs), keep, xs.qsa_ratio, s);
+                    if (extras[i].ctx == null) {
+                        ok = false;
+                        break;
+                    }
+                    _ = mlx.mlx_vector_array_append_value(vec, extras[i]);
+                }
+                if (ok) {
+                    var stacked = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(stacked);
+                    try mlx.check(mlx.mlx_concatenate_axis(&stacked, vec, 0, s));
+                    const owned = try materializedOwnedCopy(s, stacked);
+                    _ = mlx.mlx_array_free(stacked);
+                    _ = mlx.mlx_array_free(dst.aux_state);
+                    dst.aux_state = owned;
+                    any = true;
+                }
+            }
+        } else if (le.extra_ssm[0].conv_state.ctx != null and le.extra_ssm[0].ssm_state.ctx != null) {
+            // Core GDN layer: stack `[E, K-1, C]` conv into `dst.aux_state` and `[E, hv, dv, dk]` ssm into `dst.qsa_pooled`.
+            const cvec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(cvec);
+            const svec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(svec);
+            var ok = true;
+            for (le.extra_ssm) |*xs| {
+                if (xs.conv_state.ctx == null or xs.ssm_state.ctx == null) {
+                    ok = false;
+                    break;
+                }
+                _ = mlx.mlx_vector_array_append_value(cvec, xs.conv_state);
+                _ = mlx.mlx_vector_array_append_value(svec, xs.ssm_state);
+            }
+            if (ok) {
+                var c_cat = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(c_cat);
+                try mlx.check(mlx.mlx_concatenate_axis(&c_cat, cvec, 0, s));
+                const c_own = try materializedOwnedCopy(s, c_cat);
+                _ = mlx.mlx_array_free(c_cat);
+                errdefer _ = mlx.mlx_array_free(c_own);
+
+                var s_cat = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(s_cat);
+                try mlx.check(mlx.mlx_concatenate_axis(&s_cat, svec, 0, s));
+                const s_own = try materializedOwnedCopy(s, s_cat);
+                _ = mlx.mlx_array_free(s_cat);
+
+                if (dst.aux_state.ctx != null) _ = mlx.mlx_array_free(dst.aux_state);
+                if (dst.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(dst.qsa_pooled);
+                dst.aux_state = c_own;
+                dst.qsa_pooled = s_own;
+                any = true;
+            }
+        }
+    }
+    if (!any) return;
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var n: usize = 0;
+    for (cp.layers) |*l| {
+        inline for (.{ l.conv_state, l.ssm_state, l.aux_state, l.qsa_pooled }) |arr| {
+            if (arr.ctx != null) {
+                _ = mlx.mlx_vector_array_append_value(vec, arr);
+                n += 1;
+            }
+        }
+    }
+    if (n > 0) try mlx.check(mlx.mlx_eval(vec));
+}
+
+/// Unpacks any stashed extra-pass snapshot arrays on `entry` (left by `restoreQsaAux`) into its live
+/// `extra_ssm` / `extra_kv` slots on stream `s`, and splits any axis-0 stacked `[1 + E, ...]` QSA
+/// `aux_state`/`qsa_pooled` history (when `HotPrefixCache.restore` or `DiskTier` skipped `applyQsaHistoryAt`).
+pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
+    const le = loopExtraOf(entry) orelse return;
+    const has_pending = le.pending_a.ctx != null and le.pending_b.ctx != null;
+    const has_stacked_qsa = le.extra_kv != null and entryHasStackedLoopQsa(entry, le.extra_ssm.len);
+    if (!has_pending and !has_stacked_qsa) return;
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
+
+    if (has_pending) {
+        defer le.clearPending();
+        if (!le.pending_is_qsa) {
+            // Core GDN: pending_a = [E, K-1, C], pending_b = [E, hv, dv, dk]
+            const csh = mlx.getShape(le.pending_a);
+            const ssh = mlx.getShape(le.pending_b);
+            if (csh.len != 3 or ssh.len != 4 or @as(usize, @intCast(csh[0])) != le.extra_ssm.len or @as(usize, @intCast(ssh[0])) != le.extra_ssm.len) return;
+            for (le.extra_ssm, 0..) |*xs, i| {
+                const p: c_int = @intCast(i);
+                var cv = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cv);
+                try mlx.check(mlx.mlx_slice(&cv, le.pending_a, &.{ p, 0, 0 }, 3, &.{ p + 1, csh[1], csh[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+                const co = try materializedOwnedCopy(s, cv);
+                errdefer _ = mlx.mlx_array_free(co);
+                var sv = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sv);
+                try mlx.check(mlx.mlx_slice(&sv, le.pending_b, &.{ p, 0, 0, 0 }, 4, &.{ p + 1, ssh[1], ssh[2], ssh[3] }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+                const so = try materializedOwnedCopy(s, sv);
+                if (xs.conv_state.ctx != null) _ = mlx.mlx_array_free(xs.conv_state);
+                if (xs.ssm_state.ctx != null) _ = mlx.mlx_array_free(xs.ssm_state);
+                xs.conv_state = co;
+                xs.ssm_state = so;
+                xs.initialized = true;
+            }
+            return;
+        }
+
+        // Core QSA: unpack extra-pass K/V into `le.extra_kv`.
+        if (le.extra_kv) |*kv| if (kv.entries.len > 0) {
+            if (mlx.mlx_array_dtype(le.pending_a) == .uint8 and mlx.mlx_array_ndim(le.pending_a) == 1) {
+                // Quantized KV U8 pack: validate identical 24-byte header, positive dims, and exact byte length.
+                try mlx.check(mlx.mlx_array_eval(le.pending_a));
+                try mlx.check(mlx.mlx_array_eval(le.pending_b));
+                const ka = mlx.mlx_array_data_uint8(le.pending_a) orelse return error.MlxError;
+                const va = mlx.mlx_array_data_uint8(le.pending_b) orelse return error.MlxError;
+                const klen = mlx.mlx_array_size(le.pending_a);
+                const vlen = mlx.mlx_array_size(le.pending_b);
+                if (klen < 24 or vlen != klen) return error.MlxError;
+                if (!std.mem.eql(u8, ka[0..24], va[0..24])) return error.MlxError;
+                const magic = std.mem.readInt(u32, ka[0..4], .little);
+                if (magic != LOOP_QKV_MAGIC) return error.MlxError;
+                const e_cnt = std.mem.readInt(u32, ka[4..8], .little);
+                const kv_h = std.mem.readInt(u32, ka[8..12], .little);
+                const pos = std.mem.readInt(u32, ka[12..16], .little);
+                const hd_q = std.mem.readInt(u32, ka[16..20], .little);
+                const ng = std.mem.readInt(u32, ka[20..24], .little);
+                if (e_cnt == 0 or kv_h == 0 or pos == 0 or hd_q == 0 or ng == 0) return error.MlxError;
+                if (e_cnt != kv.entries.len) return error.MlxError;
+                const q_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.MlxError, hd_q) catch return error.MlxError;
+                const sb_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.MlxError, ng) catch return error.MlxError;
+                const q_bytes = std.math.mul(usize, q_elems, 4) catch return error.MlxError;
+                const sb_bytes = std.math.mul(usize, sb_elems, 2) catch return error.MlxError;
+                const per_pass = std.math.add(usize, q_bytes, std.math.mul(usize, sb_bytes, 2) catch return error.MlxError) catch return error.MlxError;
+                const total = std.math.add(usize, 24, std.math.mul(usize, e_cnt, per_pass) catch return error.MlxError) catch return error.MlxError;
+                if (total != klen) return error.MlxError;
+                var cur: usize = 24;
+                const host = mlx.engine.enter(s);
+                defer host.end();
+                for (kv.entries) |*ent| {
+                    kv_cache.resetKVEntry(ent);
+                    const q_sh = [_]c_int{ 1, @intCast(kv_h), @intCast(pos), @intCast(hd_q) };
+                    const sb_sh = [_]c_int{ 1, @intCast(kv_h), @intCast(pos), @intCast(ng) };
+                    ent.keys = .{ .array = try mlx.newData(ka + cur, &q_sh, .uint32) };
+                    ent.values = .{ .array = try mlx.newData(va + cur, &q_sh, .uint32) };
+                    cur += q_bytes;
+                    ent.keys_scales = .{ .array = try mlx.newData(ka + cur, &sb_sh, .bfloat16) };
+                    ent.values_scales = .{ .array = try mlx.newData(va + cur, &sb_sh, .bfloat16) };
+                    cur += sb_bytes;
+                    ent.keys_biases = .{ .array = try mlx.newData(ka + cur, &sb_sh, .bfloat16) };
+                    ent.values_biases = .{ .array = try mlx.newData(va + cur, &sb_sh, .bfloat16) };
+                    cur += sb_bytes;
+                    ent.offset = pos;
+                    ent.initialized = true;
+                    ent.shared_view = false;
+                }
+                kv.step = pos;
+            } else {
+                // Dense BF16 [E, kv_h, pos, hd].
+                const ksh = mlx.getShape(le.pending_a);
+                const vsh = mlx.getShape(le.pending_b);
+                if (ksh.len != 4 or vsh.len != 4 or @as(usize, @intCast(ksh[0])) != kv.entries.len) return;
+                const pos: usize = @intCast(ksh[2]);
+                for (kv.entries, 0..) |*ent, i| {
+                    const p: c_int = @intCast(i);
+                    var kv_k = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(kv_k);
+                    try mlx.check(mlx.mlx_slice(&kv_k, le.pending_a, &.{ p, 0, 0, 0 }, 4, &.{ p + 1, ksh[1], ksh[2], ksh[3] }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+                    const ko = try materializedOwnedCopy(s, kv_k);
+                    errdefer _ = mlx.mlx_array_free(ko);
+                    var kv_v = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(kv_v);
+                    try mlx.check(mlx.mlx_slice(&kv_v, le.pending_b, &.{ p, 0, 0, 0 }, 4, &.{ p + 1, vsh[1], vsh[2], vsh[3] }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+                    const vo = try materializedOwnedCopy(s, kv_v);
+                    kv_cache.resetKVEntry(ent);
+                    ent.keys = .{ .array = ko };
+                    ent.values = .{ .array = vo };
+                    ent.offset = pos;
+                    ent.initialized = true;
+                    ent.shared_view = false;
+                }
+                kv.step = pos;
+            }
+        };
+    }
+
+    // Split any axis-0 stacked `[1 + E, ...]` QSA `qsa_pooled` / `aux_state` restored directly from a
+    // latest checkpoint (RAM `HotPrefixCache.restore` when `qsaHistorySource == null`, or SSD with no overlay).
+    if (has_stacked_qsa) {
+        const want: c_int = @intCast(1 + le.extra_ssm.len);
+        const acc = qsaAccel(entry);
+        const hist_rows = entry.qsa_hist_rows;
+        const ratio = entry.qsa_ratio;
+
+        if (entry.qsa_pooled.ctx != null) {
+            const ps = mlx.getShape(entry.qsa_pooled);
+            if (ps.len == 3 and ps[0] == want) {
+                const src_pooled = entry.qsa_pooled;
+                defer _ = mlx.mlx_array_free(src_pooled);
+                entry.qsa_pooled = .{ .ctx = null };
+                acc.pooled_buf.deinit();
+                acc.pooled_buf = .none;
+                acc.pooled_blocks = 0;
+
+                var p0 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(p0);
+                try mlx.check(mlx.mlx_slice(&p0, src_pooled, &.{ 0, 0, 0 }, 3, &.{ 1, ps[1], ps[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+                entry.qsa_pooled = try materializedOwnedCopy(s, p0);
+                acc.pooled_blocks = ps[1];
+
+                for (le.extra_ssm, 0..) |*xs, pi| {
+                    const p_row: c_int = @intCast(pi + 1);
+                    const xacc = qsaAccel(xs);
+                    xacc.pooled_buf.deinit();
+                    xacc.pooled_buf = .none;
+                    if (xs.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(xs.qsa_pooled);
+                    xs.qsa_pooled = .{ .ctx = null };
+                    var pv = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(pv);
+                    try mlx.check(mlx.mlx_slice(&pv, src_pooled, &.{ p_row, 0, 0 }, 3, &.{ p_row + 1, ps[1], ps[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+                    xs.qsa_pooled = try materializedOwnedCopy(s, pv);
+                    xs.qsa_ratio = ratio;
+                    xs.qsa_hist_rows = hist_rows;
+                    xacc.pooled_blocks = ps[1];
+                }
+            }
+        }
+
+        if (entry.aux_state.ctx != null) {
+            const ash = mlx.getShape(entry.aux_state);
+            if (ash.len == 3 and ash[0] == want) {
+                const src_aux = entry.aux_state;
+                defer _ = mlx.mlx_array_free(src_aux);
+                entry.aux_state = .{ .ctx = null };
+                acc.key_buf.deinit();
+                acc.key_buf = .none;
+                acc.key_rows = 0;
+
+                if (ash[1] > 0) {
+                    var a0 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(a0);
+                    try mlx.check(mlx.mlx_slice(&a0, src_aux, &.{ 0, 0, 0 }, 3, &.{ 1, ash[1], ash[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+                    entry.aux_state = try materializedOwnedCopy(s, a0);
+                    acc.key_rows = ash[1];
+                }
+
+                for (le.extra_ssm, 0..) |*xs, pi| {
+                    const p_row: c_int = @intCast(pi + 1);
+                    const xacc = qsaAccel(xs);
+                    xacc.key_buf.deinit();
+                    xacc.key_buf = .none;
+                    if (xs.aux_state.ctx != null) _ = mlx.mlx_array_free(xs.aux_state);
+                    xs.aux_state = .{ .ctx = null };
+                    if (ash[1] > 0) {
+                        var av = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(av);
+                        try mlx.check(mlx.mlx_slice(&av, src_aux, &.{ p_row, 0, 0 }, 3, &.{ p_row + 1, ash[1], ash[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+                        xs.aux_state = try materializedOwnedCopy(s, av);
+                        xacc.key_rows = ash[1];
+                    } else {
+                        xacc.key_rows = 0;
+                    }
+                    xs.qsa_ratio = ratio;
+                    xs.qsa_hist_rows = hist_rows;
+                }
+            }
+        }
+    }
+}
+
 const empty_qsa_accel: QsaEntryAccel = .{};
 
 pub const qsa_accel_vtable: ssm_cache.AuxVTable = .{
@@ -190,6 +871,7 @@ pub const qsa_accel_vtable: ssm_cache.AuxVTable = .{
             inline for (.{ acc.key_buf.array, acc.pooled_buf.array, acc.score_bank, acc.score_buf.array }) |arr| {
                 if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
             }
+            if (acc.loop_extra) |le| le.appendEval(vec);
         }
     }.f,
     .zero_fixed = struct {
@@ -204,6 +886,7 @@ pub const qsa_accel_vtable: ssm_cache.AuxVTable = .{
             const acc: *QsaEntryAccel = @ptrCast(@alignCast(raw));
             acc.key_alt.deinit();
             acc.pooled_alt.deinit();
+            if (acc.loop_extra) |le| le.freeFixed();
         }
     }.f,
     .free_state = struct {
@@ -243,12 +926,42 @@ pub fn clearQsaReservation(e: *SSMCacheEntry) void {
 
 pub fn qsaEntryAuxBytes(e: *const SSMCacheEntry) u64 {
     const acc = qsaAccelConst(e);
+    const loop_bytes: u64 = if (acc.loop_extra) |le| le.bytes() else 0;
     return qsaRawKeyBytes(e) +
         arrayBytes(if (acc.pooled_buf.array.ctx != null) acc.pooled_buf.array else e.qsa_pooled) +
-        arrayBytes(if (acc.score_buf.array.ctx != null) acc.score_buf.array else acc.score_bank);
+        arrayBytes(if (acc.score_buf.array.ctx != null) acc.score_buf.array else acc.score_bank) +
+        loop_bytes;
+}
+
+fn stashPendingLoop(dst: *SSMCacheEntry, a: *mlx.mlx_array, b: *mlx.mlx_array, is_qsa: bool, pos: usize) void {
+    const acc = qsaAccel(dst);
+    const le = acc.loop_extra orelse blk: {
+        const fresh = allocLoopLayerExtra(std.heap.c_allocator, 0, null) catch return;
+        acc.loop_extra = fresh;
+        break :blk fresh;
+    };
+    le.clearPending();
+    le.pending_a = a.*;
+    le.pending_b = b.*;
+    le.pending_is_qsa = is_qsa;
+    le.pending_pos = pos;
+    a.* = .{ .ctx = null };
+    b.* = .{ .ctx = null };
 }
 
 fn restoreQsaAux(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot) void {
+    // 1. Loop core GDN layer: `snap.initialized` + non-empty `conv_state` with extra 3D conv in `aux_state`
+    //    and extra 4D ssm (`[E, hv, dv, dk]`) in `qsa_pooled` (QSA pooled banks are always 3D `[B, blocks, idx_hd]`).
+    if (snap.initialized and snap.conv_state.ctx != null and mlx.mlx_array_size(snap.conv_state) > 0 and
+        snap.aux_state.ctx != null and snap.qsa_pooled.ctx != null and mlx.mlx_array_ndim(snap.qsa_pooled) == 4)
+    {
+        stashPendingLoop(dst, &dst.aux_state, &dst.qsa_pooled, false, 0);
+        return;
+    }
+    // 2. Loop core QSA layer: `!snap.initialized` with extra K/V packed in `conv_state` / `ssm_state`.
+    if (!snap.initialized and snap.qsa_rows > 0 and snap.conv_state.ctx != null and snap.ssm_state.ctx != null) {
+        stashPendingLoop(dst, &dst.conv_state, &dst.ssm_state, true, @intCast(snap.qsa_rows));
+    }
     if (snap.aux_state.ctx == null and snap.qsa_pooled.ctx == null) return;
     const acc = qsaAccel(dst);
     if (snap.aux_state.ctx != null) {
@@ -284,12 +997,40 @@ fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.
             const owned = try materializedOwnedCopy(s, view);
             const pooled = entry.qsa_pooled;
             entry.qsa_pooled = .{ .ctx = null };
+            // Preserve `loop_extra` across ring reslice (only free pass-0 QSA buffers).
+            const saved_loop = if (entry.aux_ext.get(QsaEntryAccel, &qsa_accel_vtable)) |acc| blk: {
+                const le = acc.loop_extra;
+                acc.loop_extra = null;
+                break :blk le;
+            } else null;
             ssmFreeQsaState(entry);
+            if (saved_loop) |le| qsaAccel(entry).loop_extra = le;
             entry.qsa_pooled = pooled;
             entry.aux_state = owned;
             qsaAccel(entry).key_rows = new_held;
             entry.qsa_hist_rows = keep;
             try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
+        }
+    }
+    // Roll back extra-pass QSA KV/history on this layer and any linked core GDN peers.
+    if (loopExtraOf(entry)) |le| {
+        if (le.extra_kv) |*kv| {
+            const keep_pos: usize = @intCast(@max(keep, 0));
+            var max_off: usize = kv.step;
+            for (kv.entries) |ke| max_off = @max(max_off, ke.offset);
+            if (max_off > keep_pos) {
+                kv.step = max_off;
+                try kv.truncate(keep_pos, s);
+            }
+            for (le.extra_ssm) |*xs| {
+                if (ssmAuxIsQsaHistory(xs)) try rollbackQsaAux(xs, accepted, verify_len, s);
+            }
+        }
+        for (le.rollback_gdn_peers) |peer_opt| {
+            const peer = peer_opt orelse continue;
+            for (peer.extra_ssm) |*xs| {
+                try ssmRollbackFromCapture(xs, accepted, verify_len, s);
+            }
         }
     }
 }
@@ -1470,7 +2211,14 @@ pub fn qsaHistoryRows(e: *const SSMCacheEntry) c_int {
 }
 
 /// `ssmAuxIsQsaHistory` over a snapshot layer.
+/// Distinguishes loop core GDN layers (which pack extra-pass conv/ssm into `aux_state`/`qsa_pooled`
+/// with `initialized == true` and `qsa_rows == 0`) from loop core QSA layers (which pack extra-pass
+/// K/V into `conv_state`/`ssm_state` with `initialized == false` and `qsa_rows > 0`).
 pub fn snapshotHasQsaHistory(l: *const SSMCacheEntrySnapshot) bool {
+    // Loop core GDN layers pack 4D extra-pass `ssm_state` (`[E, hv, dv, dk]`) into `qsa_pooled` alongside
+    // `initialized = true` + `aux_state`; real/synthetic QSA pooled banks are always 3D (`[B, blocks, idx_hd]`).
+    if (l.initialized and l.aux_state.ctx != null and l.qsa_pooled.ctx != null and mlx.mlx_array_ndim(l.qsa_pooled) == 4) return false;
+    if (!l.initialized and l.qsa_rows > 0 and (l.aux_state.ctx != null or l.qsa_pooled.ctx != null)) return true;
     return ssmAuxIsQsaHistory(&.{
         .conv_state = l.conv_state,
         .ssm_state = l.ssm_state,
@@ -1492,7 +2240,7 @@ pub fn checkpointHasQsaHistory(cp: *const SSMCheckpoint) bool {
 /// the bank's home": a mid-block snap says yes on the leftover alone.
 pub fn checkpointHasQsaPooled(cp: *const SSMCheckpoint) bool {
     for (cp.layers) |*l| {
-        if (l.qsa_pooled.ctx != null) return true;
+        if (snapshotHasQsaHistory(l) and l.qsa_pooled.ctx != null) return true;
     }
     return false;
 }
@@ -1681,7 +2429,47 @@ fn attachQsaHistoryToLatestMode(cps: []SSMCheckpoint, live: []const SSMCacheEntr
             dst.qsa_pooled = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_array_set(&dst.qsa_pooled, src.qsa_pooled));
             try truncatePooled(&dst.qsa_pooled, keep, src.qsa_ratio, s, false);
-            if (materialize and dst.qsa_pooled.ctx != null) {
+            var stacked_ok = false;
+            if (loopExtraOfConst(src)) |le| if (le.extra_kv != null and le.extra_ssm.len > 0 and dst.qsa_pooled.ctx != null) {
+                // Stack extra-pass pooled banks along axis 0 (`[1 + E, nb, idx_hd]`) so SSD/RAM round-trips all passes.
+                const pvec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(pvec);
+                _ = mlx.mlx_vector_array_append_value(pvec, dst.qsa_pooled);
+                var ex_p = try le.gpa.alloc(mlx.mlx_array, le.extra_ssm.len);
+                defer {
+                    for (ex_p) |a| if (a.ctx != null) {
+                        _ = mlx.mlx_array_free(a);
+                    };
+                    le.gpa.free(ex_p);
+                }
+                @memset(ex_p, .{ .ctx = null });
+                var ok = true;
+                for (le.extra_ssm, 0..) |*xs, i| {
+                    if (xs.qsa_pooled.ctx == null) {
+                        ok = false;
+                        break;
+                    }
+                    ex_p[i] = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_array_set(&ex_p[i], xs.qsa_pooled));
+                    try truncatePooled(&ex_p[i], keep, xs.qsa_ratio, s, false);
+                    if (ex_p[i].ctx == null) {
+                        ok = false;
+                        break;
+                    }
+                    _ = mlx.mlx_vector_array_append_value(pvec, ex_p[i]);
+                }
+                if (ok) {
+                    var stacked = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(stacked);
+                    try mlx.check(mlx.mlx_concatenate_axis(&stacked, pvec, 0, s));
+                    const own = try materializedOwnedCopy(s, stacked);
+                    _ = mlx.mlx_array_free(stacked);
+                    _ = mlx.mlx_array_free(dst.qsa_pooled);
+                    dst.qsa_pooled = own;
+                    stacked_ok = true;
+                }
+            };
+            if (!stacked_ok and materialize and dst.qsa_pooled.ctx != null) {
                 const own = try materializedOwnedCopy(s, dst.qsa_pooled);
                 _ = mlx.mlx_array_free(dst.qsa_pooled);
                 dst.qsa_pooled = own;
@@ -1690,6 +2478,8 @@ fn attachQsaHistoryToLatestMode(cps: []SSMCheckpoint, live: []const SSMCacheEntr
         dst.qsa_ratio = src.qsa_ratio;
         copied += 1;
     }
+    // Also attach extra-pass GDN/QSA KV states if `cp` came from `handOverSsmCheckpoint` without them yet.
+    try attachLoopExtraToCheckpoint(cp, live, s);
     if (copied == 0) return;
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
@@ -1737,9 +2527,10 @@ pub fn keepOnlyLatestQsaHistory(cps: []SSMCheckpoint) void {
     }
 }
 
-/// Free the pooled QSA banks `cp` carries.
+/// Free the pooled QSA banks `cp` carries (preserving loop extra-pass GDN states stored on GDN layers).
 pub fn dropQsaHistory(cp: *SSMCheckpoint) void {
     for (cp.layers) |*l| {
+        if (!snapshotHasQsaHistory(l)) continue;
         if (l.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(l.qsa_pooled);
         l.qsa_pooled = .{ .ctx = null };
     }
@@ -1776,10 +2567,13 @@ pub fn applyQsaHistoryAt(entries: []SSMCacheEntry, src_cp: *const SSMCheckpoint,
             break :blk keep;
         };
         if (src_hist < keep) return error.QsaHistoryGap;
-        const own = dst.aux_state;
+        var own = dst.aux_state;
         dst.aux_state = .{ .ctx = null };
-        // A failure below hands the entry its own leftover back, for the caller's reset to free.
-        errdefer dst.aux_state = own;
+        // A failure below hands the entry its own leftover back (never a freed handle), for the caller's reset to free.
+        errdefer if (own.ctx != null) {
+            if (dst.aux_state.ctx != null) _ = mlx.mlx_array_free(dst.aux_state);
+            dst.aux_state = own;
+        };
         const acc = qsaAccel(dst);
         acc.key_buf.deinit();
         acc.key_buf = .none;
@@ -1790,24 +2584,81 @@ pub fn applyQsaHistoryAt(entries: []SSMCacheEntry, src_cp: *const SSMCheckpoint,
         dst.qsa_pooled = .{ .ctx = null };
         acc.pooled_blocks = 0;
         const ratio = @max(src.qsa_ratio, 1);
+        const stacked_passes: c_int = blk: {
+            if (src.qsa_pooled.ctx != null) {
+                const ps = mlx.getShape(src.qsa_pooled);
+                if (ps.len >= 1 and ps[0] > 1) break :blk ps[0];
+            }
+            if (src.aux_state.ctx != null) {
+                const ash = mlx.getShape(src.aux_state);
+                if (ash.len >= 1 and ash[0] > 1) break :blk ash[0];
+            }
+            if (own.ctx != null) {
+                const osh = mlx.getShape(own);
+                if (osh.len >= 1 and osh[0] > 1) break :blk osh[0];
+            }
+            break :blk 1;
+        };
         if (src.qsa_pooled.ctx != null) {
             const ps = mlx.getShape(src.qsa_pooled);
             const need_blocks = @divTrunc(keep, ratio);
             if (ps.len < 2 or ps[1] < need_blocks) return error.QsaHistoryGap;
-            if (materialize) {
+            if (stacked_passes > 1) {
+                var p0 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(p0);
+                try mlx.check(mlx.mlx_slice(&p0, src.qsa_pooled, &.{ 0, 0, 0 }, 3, &.{ 1, ps[1], ps[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+                dst.qsa_pooled = try materializedOwnedCopy(s, p0);
+            } else if (materialize) {
                 dst.qsa_pooled = try materializedOwnedCopy(s, src.qsa_pooled);
             } else {
                 dst.qsa_pooled = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_array_set(&dst.qsa_pooled, src.qsa_pooled));
             }
-            try truncatePooled(&dst.qsa_pooled, keep, ratio, s, materialize);
+            try truncatePooled(&dst.qsa_pooled, keep, ratio, s, materialize or stacked_passes > 1);
         }
-        const from_src = try qsaLeftoverAt(src.aux_state, src_hist, keep, ratio, s);
+        const from_src = blk: {
+            if (stacked_passes > 1 and src.aux_state.ctx != null) {
+                const ash = mlx.getShape(src.aux_state);
+                if (ash.len == 3 and ash[0] >= stacked_passes and ash[1] > 0) {
+                    var a0 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(a0);
+                    try mlx.check(mlx.mlx_slice(&a0, src.aux_state, &.{ 0, 0, 0 }, 3, &.{ 1, ash[1], ash[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+                    break :blk try qsaLeftoverAt(a0, src_hist, keep, ratio, s);
+                }
+            }
+            break :blk try qsaLeftoverAt(src.aux_state, src_hist, keep, ratio, s);
+        };
+        // Keep stacked `own` alive through extra-pass slicing when `from_src == null` (earlier checkpoint
+        // whose `pos < src.pos` falls outside `src`'s raw-key ring), then free it cleanly.
+        var stacked_own: mlx.mlx_array = .{ .ctx = null };
+        defer if (stacked_own.ctx != null) {
+            _ = mlx.mlx_array_free(stacked_own);
+        };
         if (from_src.ctx != null) {
-            if (own.ctx != null) _ = mlx.mlx_array_free(own);
+            if (own.ctx != null) {
+                _ = mlx.mlx_array_free(own);
+                own = .{ .ctx = null };
+            }
             dst.aux_state = from_src;
+        } else if (own.ctx != null) {
+            const osh = mlx.getShape(own);
+            if (stacked_passes > 1 and osh.len == 3 and osh[0] >= stacked_passes) {
+                if (osh[1] > 0) {
+                    var o0 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(o0);
+                    try mlx.check(mlx.mlx_slice(&o0, own, &.{ 0, 0, 0 }, 3, &.{ 1, osh[1], osh[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+                    dst.aux_state = try materializedOwnedCopy(s, o0);
+                } else {
+                    dst.aux_state = .{ .ctx = null };
+                }
+                stacked_own = own;
+                own = .{ .ctx = null };
+            } else {
+                dst.aux_state = own;
+                own = .{ .ctx = null };
+            }
         } else {
-            dst.aux_state = if (own.ctx != null) own else .{ .ctx = null };
+            dst.aux_state = .{ .ctx = null };
         }
         dst.qsa_ratio = src.qsa_ratio;
         dst.qsa_hist_rows = keep;
@@ -1815,6 +2666,58 @@ pub fn applyQsaHistoryAt(entries: []SSMCacheEntry, src_cp: *const SSMCheckpoint,
         if (dst.qsa_pooled.ctx != null) {
             const ps = mlx.getShape(dst.qsa_pooled);
             acc.pooled_blocks = if (ps.len >= 2) ps[1] else 0;
+        }
+        // Unpack extra-pass QSA history slices (`rows 1..stacked_passes`) into `loop_extra.extra_ssm`!
+        if (stacked_passes > 1) {
+            const extra_n: usize = @intCast(stacked_passes - 1);
+            const le = try ensureLoopLayerExtra(dst, std.heap.c_allocator, extra_n, null);
+            for (le.extra_ssm, 0..) |*xs, pi| {
+                const p_row: c_int = @intCast(pi + 1);
+                const xacc = qsaAccel(xs);
+                xacc.key_buf.deinit();
+                xacc.key_buf = .none;
+                xacc.key_rows = 0;
+                xacc.pooled_buf.deinit();
+                xacc.pooled_buf = .none;
+                if (xs.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(xs.qsa_pooled);
+                xs.qsa_pooled = .{ .ctx = null };
+                if (xs.aux_state.ctx != null) _ = mlx.mlx_array_free(xs.aux_state);
+                xs.aux_state = .{ .ctx = null };
+                if (src.qsa_pooled.ctx != null) {
+                    const ps = mlx.getShape(src.qsa_pooled);
+                    if (ps[0] > p_row) {
+                        var pv = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(pv);
+                        try mlx.check(mlx.mlx_slice(&pv, src.qsa_pooled, &.{ p_row, 0, 0 }, 3, &.{ p_row + 1, ps[1], ps[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+                        xs.qsa_pooled = try materializedOwnedCopy(s, pv);
+                        try truncatePooled(&xs.qsa_pooled, keep, ratio, s, true);
+                    }
+                }
+                if (from_src.ctx != null and src.aux_state.ctx != null) {
+                    const ash = mlx.getShape(src.aux_state);
+                    if (ash.len == 3 and ash[0] > p_row and ash[1] > 0) {
+                        var av = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(av);
+                        try mlx.check(mlx.mlx_slice(&av, src.aux_state, &.{ p_row, 0, 0 }, 3, &.{ p_row + 1, ash[1], ash[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+                        xs.aux_state = try qsaLeftoverAt(av, src_hist, keep, ratio, s);
+                    }
+                } else if (stacked_own.ctx != null) {
+                    const osh = mlx.getShape(stacked_own);
+                    if (osh.len == 3 and osh[0] > p_row and osh[1] > 0) {
+                        var ov = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(ov);
+                        try mlx.check(mlx.mlx_slice(&ov, stacked_own, &.{ p_row, 0, 0 }, 3, &.{ p_row + 1, osh[1], osh[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+                        xs.aux_state = try materializedOwnedCopy(s, ov);
+                    }
+                }
+                xs.qsa_ratio = src.qsa_ratio;
+                xs.qsa_hist_rows = keep;
+                xacc.key_rows = if (xs.aux_state.ctx != null) mlx.getShape(xs.aux_state)[1] else 0;
+                if (xs.qsa_pooled.ctx != null) {
+                    const ps = mlx.getShape(xs.qsa_pooled);
+                    xacc.pooled_blocks = if (ps.len >= 2) ps[1] else 0;
+                }
+            }
         }
     }
 }

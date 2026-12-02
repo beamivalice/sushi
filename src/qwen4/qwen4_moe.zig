@@ -40,6 +40,127 @@ pub fn mtpMoeRows(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx
     return self.moeSharedGateTail(expert_sum, gate_logit, down);
 }
 
+/// Flash-Next MoE + shared-expert forward with optional Cooler-native loop LoRAs:
+/// - `mlp.gate.lora_proj` added onto router logits BEFORE top-k (`router_override`)
+/// - `mlp.shared_expert.{gate_proj, up_proj}` sharing ONE stacked `loraDown` on `x` with `mlp.gate.lora_proj`
+/// - `mlp.shared_expert.down_proj` on the SwiGLU activation
+/// Zero overhead when `lora == null or !lora.?.hasAnyMoe()`.
+pub const MoeStreamArg = struct {
+    ctx: *trunk_mod.ForwardCtx,
+    layer: u16,
+    deferred: ?*?Trunk.StreamMoe = null,
+};
+
+pub fn moeMlpWithLora(
+    self: *Trunk,
+    x: mlx.mlx_array,
+    mw: *const MoeMlpWeights,
+    stream_ctx: ?MoeStreamArg,
+    lora: ?*const qwen4_common.LayerLoraGpu,
+) !mlx.mlx_array {
+    const l = lora orelse {
+        return if (stream_ctx) |sc|
+            self.moeMLP2WithRouter(x, x, mw, null, false, .{ .ctx = sc.ctx, .layer = sc.layer, .deferred = sc.deferred }, null)
+        else
+            self.moeMLP(x, mw);
+    };
+    if (!l.hasAnyMoe()) {
+        return if (stream_ctx) |sc|
+            self.moeMLP2WithRouter(x, x, mw, null, false, .{ .ctx = sc.ctx, .layer = sc.layer, .deferred = sc.deferred }, null)
+        else
+            self.moeMLP(x, mw);
+    }
+
+    var mid = mlx.mlx_array_new();
+    defer if (mid.ctx != null) {
+        _ = mlx.mlx_array_free(mid);
+    };
+    if (l.hasMoeIn()) {
+        mid = try qwen4_common.computeStackedMid(self.s, x, l.moe_in_a_t);
+    }
+
+    var router_override: ?mlx.mlx_array = null;
+    defer if (router_override) |r| {
+        _ = mlx.mlx_array_free(r);
+    };
+    if (l.moe_gate.present()) {
+        var rl = try mw.router.apply(self.linearCtx(), x);
+        errdefer _ = mlx.mlx_array_free(rl);
+        try qwen4_common.applyStackedMidUpInto(self.s, &rl, mid, l.moe_gate);
+        router_override = rl;
+    }
+
+    const has_shared_lora = l.hasSharedMoe() and !qwen4Standin().moe_shared;
+    const routed_out = if (stream_ctx) |sc|
+        try self.moeMLP2WithRouter(x, x, mw, router_override, has_shared_lora, .{ .ctx = sc.ctx, .layer = sc.layer, .deferred = sc.deferred }, null)
+    else
+        try self.moeMLP2WithRouter(x, x, mw, router_override, has_shared_lora, null, null);
+    if (!has_shared_lora) return routed_out;
+    defer _ = mlx.mlx_array_free(routed_out);
+
+    var sg = try self.qmatmul(x, &mw.shared_gate);
+    defer _ = mlx.mlx_array_free(sg);
+    var su = try self.qmatmul(x, &mw.shared_up);
+    defer _ = mlx.mlx_array_free(su);
+    try qwen4_common.applyStackedMidUpInto(self.s, &sg, mid, l.shared_gate);
+    try qwen4_common.applyStackedMidUpInto(self.s, &su, mid, l.shared_up);
+
+    const act = try self.swiglu(sg, su);
+    defer _ = mlx.mlx_array_free(act);
+    var sd = try self.qmatmul(act, &mw.shared_down);
+    defer _ = mlx.mlx_array_free(sd);
+    try qwen4_common.applyStandaloneLoraInto(self.s, &sd, act, l.shared_down);
+
+    if (mw.shared_expert_gate != .absent) {
+        const gate_logit = try self.moeSharedGateLogit(x, mw);
+        defer _ = mlx.mlx_array_free(gate_logit);
+        return self.moeSharedGateTail(routed_out, gate_logit, sd);
+    }
+    var sum = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(sum);
+    try mlx.check(mlx.mlx_add(&sum, routed_out, sd, self.s));
+    return sum;
+}
+
+/// Joined decode/verify row MoE with optional loop LoRAs.
+/// Falls straight through to `self.moeVerifyRows` with 0 overhead when `lora == null or !lora.?.hasAnyMoe()`.
+pub fn moeRowsWithLora(
+    self: *Trunk,
+    inputs: []const mlx.mlx_array,
+    mw: *const MoeMlpWeights,
+    lora: ?*const qwen4_common.LayerLoraGpu,
+) ![]mlx.mlx_array {
+    const l = lora orelse return self.moeVerifyRows(inputs, mw);
+    if (!l.hasAnyMoe()) return self.moeVerifyRows(inputs, mw);
+
+    const vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var joined = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(joined);
+    try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
+
+    const joined_out = try moeMlpWithLora(self, joined, mw, null, l);
+    defer _ = mlx.mlx_array_free(joined_out);
+
+    const out = try self.allocator.alloc(mlx.mlx_array, inputs.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |v| _ = mlx.mlx_array_free(v);
+        self.allocator.free(out);
+    }
+    const out_dim = mlx.getShape(joined_out)[2];
+    var off: c_int = 0;
+    for (inputs, out) |inp, *slot| {
+        const w = mlx.getShape(inp)[1];
+        slot.* = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(slot.*);
+        try mlx.check(mlx.mlx_slice(slot, joined_out, &.{ 0, off, 0 }, 3, &.{ 1, off + w, out_dim }, 3, &.{ 1, 1, 1 }, 3, self.s));
+        off += w;
+        built += 1;
+    }
+    return out;
+}
+
 pub fn forwardDenseMlpRows(self: *Trunk, inputs: []const mlx.mlx_array, dw: *const DenseMlpWeights) ![]mlx.mlx_array {
     const out = try self.allocator.alloc(mlx.mlx_array, inputs.len);
     var built: usize = 0;

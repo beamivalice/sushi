@@ -1,0 +1,1374 @@
+//! GPU parity and integration tests for Qwen3.8-Flash-Next Cooler-native looped reasoning
+//! (`src/qwen4/qwen4_loop.zig`, `src/qwen4/qwen4_loop_rt.zig`, `src/tensor/loop_ops.zig`).
+//! Uses tiny synthetic in-test adapters (zero binary blobs) on `QWEN4_STQ_TINY`.
+
+const std = @import("std");
+const testing = std.testing;
+const mlx = @import("../mlx.zig");
+const tensor_core = @import("../tensor/core.zig");
+const loop_ops = @import("../tensor/loop_ops.zig");
+const loop_spec = @import("../loop_spec.zig");
+const model_mod = @import("../model.zig");
+const trunk_mod = @import("../trunk.zig");
+const arch_handle = @import("../arch/handle.zig");
+const arch_sched = @import("../arch/sched.zig");
+const prefix_arch = @import("../arch/prefix.zig");
+const pc = @import("../prefix_cache.zig");
+const kv_disk_cache = @import("../kv_disk_cache.zig");
+const contract = @import("../cooler_contract_test.zig");
+const test_support = @import("../test_support.zig");
+const qwen4_loop = @import("qwen4_loop.zig");
+const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_prefix = @import("qwen4_prefix.zig");
+const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
+const Slot = @import("qwen4_test_support.zig").Qwen4TestSlot;
+
+const io = std.Io.Threaded.global_single_threaded.io();
+
+fn bf16FromF32(v: f32) u16 {
+    const bits: u32 = @bitCast(v);
+    const round = bits + 0x7FFF + ((bits >> 16) & 1);
+    return @truncate(round >> 16);
+}
+
+fn f32FromBf16(w: u16) f32 {
+    return @bitCast(@as(u32, w) << 16);
+}
+
+fn f16FromF32(v: f32) u16 {
+    return @bitCast(@as(f16, @floatCast(v)));
+}
+
+fn f32FromF16(w: u16) f32 {
+    return @floatCast(@as(f16, @bitCast(w)));
+}
+
+fn wordFromF32(wdt: qwen4_loop.WeightDtype, v: f32) u16 {
+    return switch (wdt) {
+        .bfloat16 => bf16FromF32(v),
+        .float16 => f16FromF32(v),
+    };
+}
+
+fn f32FromWord(wdt: qwen4_loop.WeightDtype, w: u16) f32 {
+    return switch (wdt) {
+        .bfloat16 => f32FromBf16(w),
+        .float16 => f32FromF16(w),
+    };
+}
+
+fn nextUnit(rng: *std.Random.SplitMix64, scale: f32) f32 {
+    const u = rng.next();
+    const frac: f32 = @as(f32, @floatFromInt(u & 0xFFFF)) / 65536.0;
+    return (frac * 2.0 - 1.0) * scale;
+}
+
+fn patternedF32Bytes(gpa: std.mem.Allocator, n: usize, rng: *std.Random.SplitMix64, base: f32, scale: f32) ![]u8 {
+    const out = try gpa.alloc(u8, n * 4);
+    for (0..n) |i| {
+        const v: f32 = base + nextUnit(rng, scale);
+        std.mem.writeInt(u32, out[i * 4 ..][0..4], @bitCast(v), .little);
+    }
+    return out;
+}
+
+fn patternedWordBytes(gpa: std.mem.Allocator, n: usize, wdt: qwen4_loop.WeightDtype, rng: *std.Random.SplitMix64, scale: f32) ![]u8 {
+    const out = try gpa.alloc(u8, n * 2);
+    for (0..n) |i| {
+        const w = wordFromF32(wdt, nextUnit(rng, scale));
+        std.mem.writeInt(u16, out[i * 2 ..][0..2], w, .little);
+    }
+    return out;
+}
+
+fn zeroWordBytes(gpa: std.mem.Allocator, n: usize) ![]u8 {
+    const out = try gpa.alloc(u8, n * 2);
+    @memset(out, 0);
+    return out;
+}
+
+const SyntheticOpts = struct {
+    seed: u64 = 0x51A5_7001,
+    num_passes: u32 = 2,
+    core_start: u32 = 3,
+    core_end: u32 = 6,
+    mixer_layers: []const u32 = &.{ 3, 4, 5 },
+    mixer_source: qwen4_loop.MixerSource = .core_exit,
+    s_hat_mode: qwen4_loop.SHatMode = .mul_ref_rms,
+    coda_lora_layers: u32 = 2,
+    coda_has_gate_lora: bool = true,
+    zero_router_lora: bool = false,
+    cd_omega: f32 = 0.25,
+    cd_ref: loop_spec.CdRef = .prev,
+    cd_rms_mode: qwen4_loop.CdRmsMode = .global,
+    has_dflash_bridges: bool = true,
+    wdt: qwen4_loop.WeightDtype = .bfloat16,
+    rank_entry: usize = 4,
+    rank_mixer: usize = 4,
+    rank_lora: usize = 2,
+};
+
+fn geomOfConfig(cfg: *const model_mod.ModelConfig) qwen4_loop.Geometry {
+    return .{
+        .layers = cfg.num_hidden_layers,
+        .full_attention_interval = cfg.full_attention_interval,
+        .hidden_size = cfg.hidden_size,
+        .hc_count = cfg.hc_count,
+        .num_attention_heads = cfg.num_attention_heads,
+        .num_key_value_heads = cfg.num_key_value_heads,
+        .head_dim = cfg.head_dim,
+        .linear_num_key_heads = cfg.linear_num_key_heads,
+        .linear_num_value_heads = cfg.linear_num_value_heads,
+        .linear_key_head_dim = cfg.linear_key_head_dim,
+        .linear_value_head_dim = cfg.linear_value_head_dim,
+        .num_experts = cfg.num_experts,
+        .shared_expert_intermediate_size = cfg.shared_expert_intermediate_size,
+    };
+}
+
+fn writeSyntheticAdapterDir(
+    gpa: std.mem.Allocator,
+    dir: std.Io.Dir,
+    sub: []const u8,
+    geom: qwen4_loop.Geometry,
+    opts: SyntheticOpts,
+) ![]u8 {
+    try dir.createDirPath(io, sub);
+    var sub_dir = try dir.openDir(io, sub, .{});
+    defer sub_dir.close(io);
+
+    var rng = std.Random.SplitMix64.init(opts.seed);
+    var owned_names = std.ArrayList([]u8).empty;
+    defer {
+        for (owned_names.items) |s| gpa.free(s);
+        owned_names.deinit(gpa);
+    }
+    var owned_bufs = std.ArrayList([]u8).empty;
+    defer {
+        for (owned_bufs.items) |b| gpa.free(b);
+        owned_bufs.deinit(gpa);
+    }
+    var owned_shapes = std.ArrayList([2]usize).empty;
+    defer owned_shapes.deinit(gpa);
+    var tensors = std.ArrayList(qwen4_loop.TestTensor).empty;
+    defer tensors.deinit(gpa);
+
+    const addF32 = struct {
+        fn f(g: std.mem.Allocator, names: *std.ArrayList([]u8), bufs: *std.ArrayList([]u8), shapes: *std.ArrayList([2]usize), ts: *std.ArrayList(qwen4_loop.TestTensor), r: *std.Random.SplitMix64, name: []const u8, d0: usize, d1: usize, base: f32, scale: f32) !void {
+            const n = try g.dupe(u8, name);
+            try names.append(g, n);
+            const b = try patternedF32Bytes(g, d0 * d1, r, base, scale);
+            try bufs.append(g, b);
+            try shapes.append(g, .{ d0, d1 });
+            try ts.append(g, .{ .name = n, .dtype = "F32", .shape = &.{ d0, d1 }, .bytes = b });
+        }
+    }.f;
+
+    const addW = struct {
+        fn f(g: std.mem.Allocator, names: *std.ArrayList([]u8), bufs: *std.ArrayList([]u8), shapes: *std.ArrayList([2]usize), ts: *std.ArrayList(qwen4_loop.TestTensor), r: *std.Random.SplitMix64, name: []const u8, dt: qwen4_loop.WeightDtype, d0: usize, d1: usize, scale: f32, force_zero: bool) !void {
+            const n = try g.dupe(u8, name);
+            try names.append(g, n);
+            const b = if (force_zero) try zeroWordBytes(g, d0 * d1) else try patternedWordBytes(g, d0 * d1, dt, r, scale);
+            try bufs.append(g, b);
+            try shapes.append(g, .{ d0, d1 });
+            try ts.append(g, .{ .name = n, .dtype = dt.safetensorsTag(), .shape = &.{ d0, d1 }, .bytes = b });
+        }
+    }.f;
+
+    const hc: usize = geom.hc_count;
+    const d: usize = geom.hidden_size;
+
+    try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, "workspace_entry.norm_s.weight", hc, d, 0.0, 0.15);
+    try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, "workspace_entry.norm_a.weight", hc, d, 0.0, 0.15);
+    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, "workspace_entry.entry_a_t", opts.wdt, 2 * hc * d, opts.rank_entry, 0.08, false);
+    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, "workspace_entry.entry_b_t", opts.wdt, opts.rank_entry, hc * d, 0.08, false);
+
+    var p: u32 = 1;
+    while (p < opts.num_passes) : (p += 1) {
+        var kb: [128]u8 = undefined;
+        try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.workspace_entry.gs_tanh", .{p}) catch unreachable, hc, d, 0.25, 0.1);
+        try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.workspace_entry.gm", .{p}) catch unreachable, hc, d, 0.15, 0.05);
+    }
+
+    for (opts.mixer_layers) |lid| {
+        var kb: [128]u8 = undefined;
+        try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "mixer.{d}.norm.weight", .{lid}) catch unreachable, hc, d, 0.0, 0.15);
+        try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "mixer.{d}.mix_a_t", .{lid}) catch unreachable, opts.wdt, hc * d, opts.rank_mixer, 0.08, false);
+        try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "mixer.{d}.mix_b_t", .{lid}) catch unreachable, opts.wdt, opts.rank_mixer, hc * d, 0.08, false);
+        p = 1;
+        while (p < opts.num_passes) : (p += 1) {
+            try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.one_plus_dkappa", .{ p, lid }) catch unreachable, hc, d, 1.0, 0.1);
+            try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.gamma", .{ p, lid }) catch unreachable, hc, d, 0.12, 0.05);
+        }
+    }
+
+    p = 1;
+    while (p < opts.num_passes) : (p += 1) {
+        var lid = opts.core_start;
+        while (lid < opts.core_end) : (lid += 1) {
+            const full = geom.isFullAttn(lid);
+            for (std.enums.values(qwen4_loop.Target)) |tgt| {
+                if (tgt.isGdn() and full) continue;
+                if (tgt.isFullAttn() and !full) continue;
+                const dims = try geom.dimsForTarget(tgt);
+                var kb: [160]u8 = undefined;
+                const is_router = (tgt == .moe_gate);
+                const scale: f32 = if (is_router) 0.45 else 0.05;
+                // Advance RNG identically whether zero_router_lora is set or not so non-router tensors match bit-for-bit!
+                var rng_copy = rng;
+                if (is_router and opts.zero_router_lora) {
+                    const tmp_a = try patternedWordBytes(gpa, dims[0] * opts.rank_lora, opts.wdt, &rng, scale);
+                    gpa.free(tmp_a);
+                    const tmp_b = try patternedWordBytes(gpa, opts.rank_lora * dims[1], opts.wdt, &rng, scale);
+                    gpa.free(tmp_b);
+                    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng_copy, std.fmt.bufPrint(&kb, "pass.{d}.layers.{d}.{s}.a_t", .{ p, lid, tgt.suffix() }) catch unreachable, opts.wdt, dims[0], opts.rank_lora, scale, true);
+                    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng_copy, std.fmt.bufPrint(&kb, "pass.{d}.layers.{d}.{s}.b_eff_t", .{ p, lid, tgt.suffix() }) catch unreachable, opts.wdt, opts.rank_lora, dims[1], scale, true);
+                } else {
+                    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.layers.{d}.{s}.a_t", .{ p, lid, tgt.suffix() }) catch unreachable, opts.wdt, dims[0], opts.rank_lora, scale, false);
+                    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.layers.{d}.{s}.b_eff_t", .{ p, lid, tgt.suffix() }) catch unreachable, opts.wdt, opts.rank_lora, dims[1], scale, false);
+                }
+            }
+        }
+    }
+
+    var lid = opts.core_end;
+    while (lid < opts.core_end + opts.coda_lora_layers) : (lid += 1) {
+        const full = geom.isFullAttn(lid);
+        for (std.enums.values(qwen4_loop.Target)) |tgt| {
+            if (tgt.isGdn() and full) continue;
+            if (tgt.isFullAttn() and !full) continue;
+            if (tgt == .moe_gate and !opts.coda_has_gate_lora) continue;
+            const dims = try geom.dimsForTarget(tgt);
+            var kb: [160]u8 = undefined;
+            const is_router = (tgt == .moe_gate);
+            const scale: f32 = if (is_router) 0.45 else 0.05;
+            var rng_copy = rng;
+            if (is_router and opts.zero_router_lora) {
+                const tmp_a = try patternedWordBytes(gpa, dims[0] * opts.rank_lora, opts.wdt, &rng, scale);
+                gpa.free(tmp_a);
+                const tmp_b = try patternedWordBytes(gpa, opts.rank_lora * dims[1], opts.wdt, &rng, scale);
+                gpa.free(tmp_b);
+                try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng_copy, std.fmt.bufPrint(&kb, "coda.layers.{d}.{s}.a_t", .{ lid, tgt.suffix() }) catch unreachable, opts.wdt, dims[0], opts.rank_lora, scale, true);
+                try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng_copy, std.fmt.bufPrint(&kb, "coda.layers.{d}.{s}.b_eff_t", .{ lid, tgt.suffix() }) catch unreachable, opts.wdt, opts.rank_lora, dims[1], scale, true);
+            } else {
+                try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "coda.layers.{d}.{s}.a_t", .{ lid, tgt.suffix() }) catch unreachable, opts.wdt, dims[0], opts.rank_lora, scale, false);
+                try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "coda.layers.{d}.{s}.b_eff_t", .{ lid, tgt.suffix() }) catch unreachable, opts.wdt, opts.rank_lora, dims[1], scale, false);
+            }
+        }
+    }
+
+    if (opts.has_dflash_bridges) {
+        try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, "dflash_bridges.0.weight", opts.wdt, d, d, 0.05, false);
+    }
+
+    for (tensors.items, 0..) |*t, idx| t.shape = &owned_shapes.items[idx];
+
+    const st = try qwen4_loop.buildSafetensors(gpa, tensors.items);
+    defer gpa.free(st);
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(st, &sha, .{});
+    const sha_hex = std.fmt.bytesToHex(sha, .lower);
+
+    var jbuf = std.ArrayList(u8).empty;
+    defer jbuf.deinit(gpa);
+    try jbuf.print(gpa,
+        \\{{"format":"{s}","sha256":"{s}","num_passes":{d},"core_start":{d},"core_end":{d},"hc_count":{d},"hidden_size":{d},"mixer_layers":[
+    , .{ qwen4_loop.format, sha_hex, opts.num_passes, opts.core_start, opts.core_end, geom.hc_count, geom.hidden_size });
+    for (opts.mixer_layers, 0..) |m, idx| {
+        if (idx > 0) try jbuf.append(gpa, ',');
+        try jbuf.print(gpa, "{d}", .{m});
+    }
+    try jbuf.print(gpa,
+        \\],"mixer_source":"{s}","s_hat_mode":"{s}","coda_lora_layers":{d},"loop_cd_omega":{d},"loop_cd_ref":"{s}","loop_cd_rms_mode":"{s}","has_dflash_bridges":{s},"dtype":"{s}","tensor_count":{d}}}
+    , .{
+        if (opts.mixer_source == .core_exit) "core_exit" else "layer_tap",
+        if (opts.s_hat_mode == .mul_ref_rms) "mul_ref_rms" else "rms_match",
+        opts.coda_lora_layers,
+        opts.cd_omega,
+        if (opts.cd_ref == .prev) "prev" else "first",
+        if (opts.cd_rms_mode == .global) "global" else "per_stream",
+        if (opts.has_dflash_bridges) "true" else "false",
+        if (opts.wdt == .bfloat16) "bfloat16" else "float16",
+        tensors.items.len,
+    });
+
+    try sub_dir.writeFile(io, .{ .sub_path = qwen4_loop.manifest_filename, .data = jbuf.items });
+    try sub_dir.writeFile(io, .{ .sub_path = qwen4_loop.weights_filename, .data = st });
+
+    var rp_buf: [512]u8 = undefined;
+    const rp = rp_buf[0..try sub_dir.realPath(io, &rp_buf)];
+    return gpa.dupe(u8, rp);
+}
+
+fn readF32Owned(gpa: std.mem.Allocator, arr: mlx.mlx_array, s: mlx.mlx_stream) ![]f32 {
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
+    var wide = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wide);
+    try mlx.check(mlx.mlx_astype(&wide, arr, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(wide));
+    const n: usize = @intCast(mlx.mlx_array_size(wide));
+    const out = try gpa.alloc(f32, n);
+    @memcpy(out, mlx.mlx_array_data_float32(wide).?[0..n]);
+    return out;
+}
+
+fn readBf16BitsHash(arr: mlx.mlx_array, s: mlx.mlx_stream) !u64 {
+    const owned_wide = mlx.engine.widePhase();
+    defer owned_wide.end();
+    var wide = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wide);
+    try mlx.check(mlx.mlx_astype(&wide, arr, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(wide));
+    const n: usize = @intCast(mlx.mlx_array_size(wide));
+    const slice = mlx.mlx_array_data_float32(wide).?[0..n];
+    for (slice) |v| try testing.expect(std.math.isFinite(v));
+    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(slice));
+}
+
+fn maxAbsDiff(a: []const f32, b: []const f32) f32 {
+    std.debug.assert(a.len == b.len);
+    var m: f32 = 0;
+    for (a, b) |x, y| {
+        const d = @abs(x - y);
+        if (d > m) m = d;
+    }
+    return m;
+}
+
+fn expectArraysClose(gpa: std.mem.Allocator, expected: mlx.mlx_array, actual: mlx.mlx_array, s: mlx.mlx_stream, tol: f32) !void {
+    const a = try readF32Owned(gpa, expected, s);
+    defer gpa.free(a);
+    const b = try readF32Owned(gpa, actual, s);
+    defer gpa.free(b);
+    try testing.expectEqual(a.len, b.len);
+    for (a, b) |x, y| {
+        try testing.expect(std.math.isFinite(x));
+        try testing.expect(std.math.isFinite(y));
+    }
+    const diff = maxAbsDiff(a, b);
+    try testing.expect(diff <= tol);
+}
+
+fn makeArrFromF32(s: mlx.mlx_stream, data: []const f32, shape: []const c_int, dt: mlx.mlx_dtype) !mlx.mlx_array {
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const f = try mlx.newData(data.ptr, shape, .float32);
+    if (dt == .float32) return f;
+    defer _ = mlx.mlx_array_free(f);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_astype(&out, f, dt, s));
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
+/// Independent CPU F32 reference for `FourStreamWorkspaceEntry` (`entry_a_t: [2*hc*D, r]` with
+/// rows `0..hc*D = ns`, `hc*D..2*hc*D = na`, `entry_b_t: [r, hc*D]`, `gs_tanh`, `gm`).
+fn refWorkspaceEntry(
+    gpa: std.mem.Allocator,
+    loaded: *const qwen4_loop.Loaded,
+    anchor: []const f32,
+    prev: []const f32,
+    rows: usize,
+    pass: usize,
+) ![]f32 {
+    const hc: usize = loaded.meta.hc_count;
+    const d: usize = loaded.meta.hidden_size;
+    const r: usize = loaded.entry.rank;
+    const wdt = loaded.meta.dtype;
+    const p_slot = loaded.meta.passSlot(pass);
+    const eps: f32 = 1e-6;
+
+    const out = try gpa.alloc(f32, rows * hc * d);
+    errdefer gpa.free(out);
+    const ns_flat = try gpa.alloc(f32, hc * d);
+    defer gpa.free(ns_flat);
+    const na_flat = try gpa.alloc(f32, hc * d);
+    defer gpa.free(na_flat);
+    const s_hat_buf = try gpa.alloc(f32, hc * d);
+    defer gpa.free(s_hat_buf);
+    const mid = try gpa.alloc(f32, r);
+    defer gpa.free(mid);
+
+    for (0..rows) |row| {
+        const base = row * hc * d;
+        for (0..hc) |h| {
+            const off = h * d;
+            var ss_a: f32 = 0;
+            var ss_p: f32 = 0;
+            for (0..d) |i| {
+                const av = anchor[base + off + i];
+                const pv = prev[base + off + i];
+                ss_a += av * av;
+                ss_p += pv * pv;
+            }
+            const rms_a = @sqrt(ss_a / @as(f32, @floatFromInt(d)) + eps);
+            const rms_p = @sqrt(ss_p / @as(f32, @floatFromInt(d)) + eps);
+            var ss_ns: f32 = 0;
+            for (0..d) |i| {
+                const av = anchor[base + off + i];
+                const pv = prev[base + off + i];
+                const nsv = (pv / rms_p) * (1.0 + loaded.entry.norm_s[off + i]);
+                const nav = (av / rms_a) * (1.0 + loaded.entry.norm_a[off + i]);
+                ns_flat[off + i] = f32FromWord(wdt, wordFromF32(wdt, nsv));
+                na_flat[off + i] = f32FromWord(wdt, wordFromF32(wdt, nav));
+                s_hat_buf[off + i] = nsv;
+                ss_ns += nsv * nsv;
+            }
+            const s_scale: f32 = switch (loaded.meta.s_hat_mode) {
+                .mul_ref_rms => rms_a,
+                .rms_match => rms_a / @sqrt(ss_ns / @as(f32, @floatFromInt(d)) + eps),
+            };
+            for (0..d) |i| {
+                const av = anchor[base + off + i];
+                const gs = loaded.entry.gs_tanh[p_slot][off + i];
+                const sh = s_hat_buf[off + i] * s_scale;
+                s_hat_buf[off + i] = av + gs * (sh - av);
+            }
+        }
+        // mid = [ns_flat, na_flat] @ entry_a_t
+        for (0..r) |k| {
+            var acc: f32 = 0;
+            for (0..hc * d) |j| {
+                acc += ns_flat[j] * f32FromWord(wdt, loaded.entry.entry_a_t[j * r + k]);
+            }
+            for (0..hc * d) |j| {
+                acc += na_flat[j] * f32FromWord(wdt, loaded.entry.entry_a_t[(hc * d + j) * r + k]);
+            }
+            mid[k] = acc;
+        }
+        // out = s_hat + gm * (mid @ entry_b_t)
+        for (0..hc * d) |j| {
+            var delta: f32 = 0;
+            for (0..r) |k| {
+                delta += mid[k] * f32FromWord(wdt, loaded.entry.entry_b_t[k * hc * d + j]);
+            }
+            out[base + j] = s_hat_buf[j] + loaded.entry.gm[p_slot][j] * delta;
+        }
+    }
+    return out;
+}
+
+/// Independent CPU F32 reference for `GroupedCrossPassMixer`.
+fn refCrossMix(
+    gpa: std.mem.Allocator,
+    loaded: *const qwen4_loop.Loaded,
+    h_cur: []const f32,
+    m_src: []const f32,
+    rows: usize,
+    lid: u32,
+    pass: usize,
+) ![]f32 {
+    const midx = loaded.meta.mixerIndexOf(lid).?;
+    const mx = &loaded.mixers[midx];
+    const hc: usize = loaded.meta.hc_count;
+    const d: usize = loaded.meta.hidden_size;
+    const r: usize = mx.rank;
+    const wdt = loaded.meta.dtype;
+    const p_slot = loaded.meta.passSlot(pass);
+    const eps: f32 = 1e-6;
+
+    const out = try gpa.alloc(f32, rows * hc * d);
+    errdefer gpa.free(out);
+    const u_flat = try gpa.alloc(f32, hc * d);
+    defer gpa.free(u_flat);
+    const mid = try gpa.alloc(f32, r);
+    defer gpa.free(mid);
+
+    for (0..rows) |row| {
+        const base = row * hc * d;
+        for (0..hc) |h| {
+            const off = h * d;
+            var ss: f32 = 0;
+            for (0..d) |i| {
+                const v = m_src[base + off + i];
+                ss += v * v;
+            }
+            const rms = @sqrt(ss / @as(f32, @floatFromInt(d)) + eps);
+            for (0..d) |i| {
+                const u = (m_src[base + off + i] / rms) * (1.0 + mx.norm[off + i]);
+                u_flat[off + i] = f32FromWord(wdt, wordFromF32(wdt, u));
+            }
+        }
+        for (0..r) |k| {
+            var acc: f32 = 0;
+            for (0..hc * d) |j| acc += u_flat[j] * f32FromWord(wdt, mx.mix_a_t[j * r + k]);
+            mid[k] = acc;
+        }
+        for (0..hc * d) |j| {
+            var delta: f32 = 0;
+            for (0..r) |k| delta += mid[k] * f32FromWord(wdt, mx.mix_b_t[k * hc * d + j]);
+            out[base + j] = mx.one_plus_dkappa[p_slot][j] * h_cur[base + j] + mx.gamma[p_slot][j] * delta;
+        }
+    }
+    return out;
+}
+
+/// Independent CPU F32 reference for `LoopCD-Hidden` (`.global` and `.per_stream`).
+fn refLoopCd(
+    gpa: std.mem.Allocator,
+    final_h: []const f32,
+    ref_h: []const f32,
+    rows: usize,
+    hc: usize,
+    d: usize,
+    omega: f32,
+    thinking_mask: u32,
+    mode: qwen4_loop.CdRmsMode,
+) ![]f32 {
+    const out = try gpa.alloc(f32, rows * hc * d);
+    const eps: f32 = 1e-6;
+    const s_dim: usize = if (mode == .per_stream) hc else 1;
+    const w_dim: usize = if (mode == .per_stream) d else hc * d;
+    for (0..rows) |row| {
+        const apply = (omega != 0.0) and (thinking_mask == 0xFFFF_FFFF or (row < 32 and (((thinking_mask >> @intCast(row)) & 1) != 0)));
+        for (0..s_dim) |s_i| {
+            const base = (row * s_dim + s_i) * w_dim;
+            if (!apply) {
+                @memcpy(out[base..][0..w_dim], final_h[base..][0..w_dim]);
+                continue;
+            }
+            var ss_f: f32 = 0;
+            var ss_c: f32 = 0;
+            for (0..w_dim) |j| {
+                const fv = final_h[base + j];
+                const rv = ref_h[base + j];
+                const cv = fv + omega * (fv - rv);
+                out[base + j] = cv;
+                ss_f += fv * fv;
+                ss_c += cv * cv;
+            }
+            const ratio = @sqrt(ss_f / @as(f32, @floatFromInt(w_dim)) + eps) / @sqrt(ss_c / @as(f32, @floatFromInt(w_dim)) + eps);
+            for (0..w_dim) |j| out[base + j] *= ratio;
+        }
+    }
+    return out;
+}
+
+test "qwen4 loop ops: crossUpMix and crossUpMixInto match crossMix across bf16/f16 decode and wide prefill" {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer arch_handle.engineHoldEnd();
+
+    const a = testing.allocator;
+    const s = mlx.engine.stream();
+    const hc: usize = 4;
+    const d: usize = 32;
+    const r: usize = 4;
+
+    var rng = std.Random.SplitMix64.init(0xC055_0111);
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        for ([_]usize{ 1, 2, 36 }) |l| {
+            const h_f32 = try a.alloc(f32, l * hc * d);
+            defer a.free(h_f32);
+            const m_f32 = try a.alloc(f32, l * hc * d);
+            defer a.free(m_f32);
+            const nw_f32 = try a.alloc(f32, hc * d);
+            defer a.free(nw_f32);
+            const k_f32 = try a.alloc(f32, hc * d);
+            defer a.free(k_f32);
+            const g_f32 = try a.alloc(f32, hc * d);
+            defer a.free(g_f32);
+            const at_f32 = try a.alloc(f32, hc * r * d);
+            defer a.free(at_f32);
+            const b_f32 = try a.alloc(f32, hc * r * d);
+            defer a.free(b_f32);
+
+            for (h_f32) |*v| v.* = nextUnit(&rng, 1.0);
+            for (m_f32) |*v| v.* = nextUnit(&rng, 1.0);
+            for (nw_f32) |*v| v.* = nextUnit(&rng, 0.2);
+            for (k_f32) |*v| v.* = 1.0 + nextUnit(&rng, 0.15);
+            for (g_f32) |*v| v.* = 0.2 + nextUnit(&rng, 0.1);
+            for (at_f32) |*v| v.* = nextUnit(&rng, 0.15);
+            for (b_f32) |*v| v.* = nextUnit(&rng, 0.15);
+
+            const sh_x = [_]c_int{ @intCast(l), @intCast(hc), @intCast(d) };
+            const sh_hd = [_]c_int{ @intCast(hc), @intCast(d) };
+            const sh_w = [_]c_int{ @intCast(hc), @intCast(r), @intCast(d) };
+
+            const h_arr = try makeArrFromF32(s, h_f32, &sh_x, dt);
+            defer _ = mlx.mlx_array_free(h_arr);
+            const m_arr = try makeArrFromF32(s, m_f32, &sh_x, dt);
+            defer _ = mlx.mlx_array_free(m_arr);
+            const nw_arr = try makeArrFromF32(s, nw_f32, &sh_hd, .float32);
+            defer _ = mlx.mlx_array_free(nw_arr);
+            const k_arr = try makeArrFromF32(s, k_f32, &sh_hd, .float32);
+            defer _ = mlx.mlx_array_free(k_arr);
+            const g_arr = try makeArrFromF32(s, g_f32, &sh_hd, .float32);
+            defer _ = mlx.mlx_array_free(g_arr);
+            const at_arr = try makeArrFromF32(s, at_f32, &sh_w, dt);
+            defer _ = mlx.mlx_array_free(at_arr);
+            const b_arr = try makeArrFromF32(s, b_f32, &sh_w, dt);
+            defer _ = mlx.mlx_array_free(b_arr);
+
+            const ref_out = try loop_ops.crossMix(s, h_arr, m_arr, .{
+                .one_plus_dk = k_arr,
+                .gamma = g_arr,
+                .a_t = at_arr,
+                .b = b_arr,
+                .norm_w = nw_arr,
+                .eps = 1e-6,
+            });
+            defer _ = mlx.mlx_array_free(ref_out);
+
+            const u = try loop_ops.rmsNormOnePlus(s, m_arr, nw_arr, dt, 1e-6, k_arr);
+            defer _ = mlx.mlx_array_free(u);
+            const mid = try loop_ops.loraDownStream(s, u, at_arr);
+            defer _ = mlx.mlx_array_free(mid);
+
+            const up_out = try loop_ops.crossUpMix(s, h_arr, mid, b_arr, k_arr, g_arr);
+            defer _ = mlx.mlx_array_free(up_out);
+            try expectArraysClose(a, ref_out, up_out, s, 1e-5);
+
+            const h_copy = try makeArrFromF32(s, h_f32, &sh_x, dt);
+            defer _ = mlx.mlx_array_free(h_copy);
+            const into_out = try loop_ops.crossUpMixInto(s, h_copy, mid, b_arr, k_arr, g_arr);
+            defer _ = mlx.mlx_array_free(into_out);
+            try expectArraysClose(a, ref_out, into_out, s, 1e-5);
+        }
+    }
+}
+
+test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollback/prefix-SSD, and 0 late pipelines (QWEN4_STQ_TINY)" {
+    try contract.qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+
+            // 1. Stock load (loop off) -> baseline prefill + 4 decode steps + diskLayoutKey == null.
+            var stock_prefill_hash: u64 = 0;
+            var stock_decode_hashes: [4]u64 = undefined;
+            var geom: qwen4_loop.Geometry = undefined;
+            const prompt_len: usize = @min(ids.len, 16);
+            const prompt = try a.alloc(i32, prompt_len);
+            defer a.free(prompt);
+            for (prompt, ids[0..prompt_len]) |*d, t| d.* = @intCast(t);
+            const dec_toks = [4]i32{ prompt[1 % prompt_len], prompt[3 % prompt_len], prompt[5 % prompt_len], prompt[7 % prompt_len] };
+
+            {
+                var ld: contract.Load = undefined;
+                try ld.prepare(Q, dir, true);
+                geom = geomOfConfig(&ld.config);
+                try ld.loadServed(dir);
+                defer _ = ld.close();
+
+                try testing.expect(!ld.config.loop.active);
+                try testing.expectEqual(@as(u32, 1), ld.config.loop.depth);
+                const stock_key = try prefix_arch.diskLayoutKey(a, &ld.config, dir, ld.xfm);
+                defer if (stock_key) |k| a.free(k);
+                try testing.expect(stock_key == null);
+
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+
+                const slot = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer slot.deinit(a);
+                slot.ctx.skip_lm_head = true;
+                const h = try slot.forward(ld.xfm, prompt);
+                defer _ = mlx.mlx_array_free(h);
+                stock_prefill_hash = try readBf16BitsHash(h, ld.xfm.s);
+                slot.ctx.skip_lm_head = false;
+                for (dec_toks, 0..) |tok, i| {
+                    const logits = try slot.forward(ld.xfm, &.{tok});
+                    defer _ = mlx.mlx_array_free(logits);
+                    stock_decode_hashes[i] = try readBf16BitsHash(logits, ld.xfm.s);
+                }
+            }
+
+            // Write synthetic default_t2 adapter (full router LoRA) + zero-router-LoRA control adapter.
+            const adapter_dir = try writeSyntheticAdapterDir(a, tmp.dir, "default_t2", geom, .{});
+            defer a.free(adapter_dir);
+            const adapter_no_router_dir = try writeSyntheticAdapterDir(a, tmp.dir, "default_t2_norouter", geom, .{ .zero_router_lora = true });
+            defer a.free(adapter_no_router_dir);
+
+            // 2. T=1 bypass (`depth = 1`) -> BIT-EXACT stock prefill & decode!
+            {
+                var ld: contract.Load = undefined;
+                try ld.prepare(Q, dir, true);
+                ld.config.loop.spec = .{ .dir = adapter_dir, .depth = 1 };
+                ld.config.loop.source = .flag;
+                try ld.loadServed(dir);
+                defer _ = ld.close();
+
+                try testing.expect(!ld.config.loop.active);
+                try testing.expectEqual(@as(u32, 1), ld.config.loop.depth);
+
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+
+                const slot = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer slot.deinit(a);
+                slot.ctx.skip_lm_head = true;
+                const h = try slot.forward(ld.xfm, prompt);
+                defer _ = mlx.mlx_array_free(h);
+                try testing.expectEqual(stock_prefill_hash, try readBf16BitsHash(h, ld.xfm.s));
+                slot.ctx.skip_lm_head = false;
+                for (dec_toks, 0..) |tok, i| {
+                    const logits = try slot.forward(ld.xfm, &.{tok});
+                    defer _ = mlx.mlx_array_free(logits);
+                    try testing.expectEqual(stock_decode_hashes[i], try readBf16BitsHash(logits, ld.xfm.s));
+                }
+            }
+
+            // 3. T=2 zero-router-LoRA control -> grab decode hash to verify router LoRA shifts logits.
+            var norouter_decode0_hash: u64 = 0;
+            var norouter_key: []u8 = &.{};
+            defer a.free(norouter_key);
+            {
+                var ld: contract.Load = undefined;
+                try ld.prepare(Q, dir, true);
+                ld.config.loop.spec = .{ .dir = adapter_no_router_dir, .depth = 2 };
+                ld.config.loop.source = .flag;
+                try ld.loadServed(dir);
+                defer _ = ld.close();
+
+                norouter_key = (try prefix_arch.diskLayoutKey(a, &ld.config, dir, ld.xfm)).?;
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+
+                const slot = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer slot.deinit(a);
+                slot.ctx.enable_thinking = true;
+                slot.ctx.skip_lm_head = true;
+                const h = try slot.forward(ld.xfm, prompt);
+                _ = mlx.mlx_array_free(h);
+                slot.ctx.skip_lm_head = false;
+                const logits = try slot.forward(ld.xfm, &.{dec_toks[0]});
+                defer _ = mlx.mlx_array_free(logits);
+                norouter_decode0_hash = try readBf16BitsHash(logits, ld.xfm.s);
+            }
+
+            // 4. Full T=2 default_t2 served Cooler load (with warmLoad + sealLedger!).
+            var ld: contract.Load = undefined;
+            try ld.prepare(Q, dir, true);
+            ld.config.loop.spec = .{ .dir = adapter_dir, .depth = 2 };
+            ld.config.loop.source = .flag;
+            try ld.loadServed(dir);
+            var closed = false;
+            defer if (!closed) {
+                _ = ld.close();
+            };
+
+            try testing.expect(ld.onEngine());
+            try testing.expect(ld.config.loop.active);
+            try testing.expectEqual(@as(u32, 2), ld.config.loop.depth);
+            try testing.expectEqual(@as(u32, 2), ld.config.loop.trained_passes);
+            try testing.expectApproxEqAbs(@as(f32, 0.25), ld.config.loop.cd_omega, 1e-6);
+            try testing.expectEqual(loop_spec.CdRef.prev, ld.config.loop.cd_ref);
+
+            const t2_key = (try prefix_arch.diskLayoutKey(a, &ld.config, dir, ld.xfm)).?;
+            defer a.free(t2_key);
+            try testing.expect(!std.mem.eql(u8, t2_key, norouter_key));
+
+            const late_before = tensor_core.pipelines_late;
+
+            // 4a. Independent CPU F32 reference parity for workspace entry, cross-mix, and LoopCD!
+            {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                const wp = mlx.engine.widePhase();
+                defer wp.end();
+                const lp = ld.xfm.arch_state.qwen4.loop.?;
+                var loaded = try qwen4_loop.load(a, io, adapter_dir, geom);
+                defer loaded.deinit();
+
+                const rows: usize = 2;
+                const hc: usize = geom.hc_count;
+                const d: usize = geom.hidden_size;
+                var rng = std.Random.SplitMix64.init(0xBEEF_0001);
+                const anc_f32 = try a.alloc(f32, rows * hc * d);
+                defer a.free(anc_f32);
+                const prv_f32 = try a.alloc(f32, rows * hc * d);
+                defer a.free(prv_f32);
+                for (anc_f32) |*v| v.* = f32FromBf16(bf16FromF32(nextUnit(&rng, 1.0)));
+                for (prv_f32) |*v| v.* = f32FromBf16(bf16FromF32(nextUnit(&rng, 1.0)));
+
+                const sh = [_]c_int{ @intCast(rows), 1, @intCast(hc * d) };
+                const anc_arr = try makeArrFromF32(ld.xfm.s, anc_f32, &sh, .bfloat16);
+                defer _ = mlx.mlx_array_free(anc_arr);
+                const prv_arr = try makeArrFromF32(ld.xfm.s, prv_f32, &sh, .bfloat16);
+                defer _ = mlx.mlx_array_free(prv_arr);
+
+                const gpu_entry = try lp.applyEntry(ld.xfm.s, anc_arr, prv_arr, 1);
+                defer _ = mlx.mlx_array_free(gpu_entry);
+                const cpu_entry = try refWorkspaceEntry(a, &loaded, anc_f32, prv_f32, rows, 1);
+                defer a.free(cpu_entry);
+                const gpu_entry_f32 = try readF32Owned(a, gpu_entry, ld.xfm.s);
+                defer a.free(gpu_entry_f32);
+                try testing.expect(maxAbsDiff(cpu_entry, gpu_entry_f32) < 2.5e-2);
+
+                var gpu_mix = try makeArrFromF32(ld.xfm.s, anc_f32, &sh, .bfloat16);
+                defer _ = mlx.mlx_array_free(gpu_mix);
+                try lp.applyCrossMixInto(ld.xfm.s, &gpu_mix, prv_arr, 3, 1);
+                const cpu_mix = try refCrossMix(a, &loaded, anc_f32, prv_f32, rows, 3, 1);
+                defer a.free(cpu_mix);
+                const gpu_mix_f32 = try readF32Owned(a, gpu_mix, ld.xfm.s);
+                defer a.free(gpu_mix_f32);
+                try testing.expect(maxAbsDiff(cpu_mix, gpu_mix_f32) < 2.5e-2);
+
+                // Mixed thinking_mask: row 0 thinking (bit 0 = 1), row 1 non-thinking (bit 1 = 0).
+                const gpu_cd = try lp.applyLoopCd(ld.xfm.s, anc_arr, prv_arr, 0b01);
+                defer _ = mlx.mlx_array_free(gpu_cd);
+                const cpu_cd = try refLoopCd(a, anc_f32, prv_f32, rows, hc, d, lp.cd_omega, 0b01, lp.meta.loop_cd_rms_mode);
+                defer a.free(cpu_cd);
+                const gpu_cd_f32 = try readF32Owned(a, gpu_cd, ld.xfm.s);
+                defer a.free(gpu_cd_f32);
+                try testing.expect(maxAbsDiff(cpu_cd, gpu_cd_f32) < 2e-2);
+            }
+
+            // 4b. Solo decode (thinking=true & thinking=false) + router LoRA shift + joined mixed-mask decode!
+            var solo_think_f32: [2][]f32 = .{ &.{}, &.{} };
+            defer for (solo_think_f32) |sl| if (sl.len > 0) a.free(sl);
+            var solo_nothink_f32: [2][]f32 = .{ &.{}, &.{} };
+            defer for (solo_nothink_f32) |sl| if (sl.len > 0) a.free(sl);
+            var cold_after_prompt_hashes: [3]u64 = undefined;
+
+            {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+
+                // Solo row A (enable_thinking = true)
+                const sl_t = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer sl_t.deinit(a);
+                sl_t.ctx.enable_thinking = true;
+                sl_t.ctx.skip_lm_head = true;
+                const h_t = try sl_t.forward(ld.xfm, prompt);
+                const t2_prefill_hash = try readBf16BitsHash(h_t, ld.xfm.s);
+                _ = mlx.mlx_array_free(h_t);
+                try testing.expect(t2_prefill_hash != stock_prefill_hash);
+                sl_t.ctx.skip_lm_head = false;
+
+                // Continue solo row A for 3 decode steps (always free logits promptly to release decode_logits_fixed ring!)
+                for (0..3) |step| {
+                    const logits = try sl_t.forward(ld.xfm, &.{dec_toks[step]});
+                    defer _ = mlx.mlx_array_free(logits);
+                    cold_after_prompt_hashes[step] = try readBf16BitsHash(logits, ld.xfm.s);
+                    if (step < 2) {
+                        solo_think_f32[step] = try readF32Owned(a, logits, ld.xfm.s);
+                    }
+                }
+                // Prove router LoRA (`mlp.gate.lora_proj`) actually shifted logits vs zero-router control!
+                try testing.expect(cold_after_prompt_hashes[0] != norouter_decode0_hash);
+                try testing.expect(cold_after_prompt_hashes[0] != stock_decode_hashes[0]);
+
+                // Solo row B (enable_thinking = false)
+                const sl_nt = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer sl_nt.deinit(a);
+                sl_nt.ctx.enable_thinking = false;
+                sl_nt.ctx.skip_lm_head = true;
+                const h_nt = try sl_nt.forward(ld.xfm, prompt);
+                _ = mlx.mlx_array_free(h_nt);
+                sl_nt.ctx.skip_lm_head = false;
+                var nothink0_hash: u64 = 0;
+                for (0..2) |step| {
+                    const logits = try sl_nt.forward(ld.xfm, &.{dec_toks[step]});
+                    defer _ = mlx.mlx_array_free(logits);
+                    if (step == 0) nothink0_hash = try readBf16BitsHash(logits, ld.xfm.s);
+                    solo_nothink_f32[step] = try readF32Owned(a, logits, ld.xfm.s);
+                }
+                // Thinking vs non-thinking must differ (LoopCD-Hidden gated by thinking_mask)!
+                try testing.expect(cold_after_prompt_hashes[0] != nothink0_hash);
+
+                // Joined 2-row decode (`forwardQwen4DecodeRows`) with MIXED thinking_mask (row 0 = true, row 1 = false)!
+                const j0 = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer j0.deinit(a);
+                const j1 = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer j1.deinit(a);
+                j0.ctx.enable_thinking = true;
+                j1.ctx.enable_thinking = false;
+                j0.ctx.skip_lm_head = true;
+                j1.ctx.skip_lm_head = true;
+                const jh0 = try j0.forward(ld.xfm, prompt);
+                _ = mlx.mlx_array_free(jh0);
+                const jh1 = try j1.forward(ld.xfm, prompt);
+                _ = mlx.mlx_array_free(jh1);
+                j0.ctx.skip_lm_head = false;
+                j1.ctx.skip_lm_head = false;
+
+                for (0..2) |step| {
+                    j0.bindPass(1);
+                    j1.bindPass(1);
+                    const next_toks = [_]u32{ @intCast(dec_toks[step]), @intCast(dec_toks[step]) };
+                    const ctxs = [_]*trunk_mod.ForwardCtx{ &j0.ctx, &j1.ctx };
+                    const joined_out = try qwen4_forward.forwardQwen4DecodeRows(ld.xfm, &next_toks, &ctxs, null);
+                    defer {
+                        for (joined_out) |v| _ = mlx.mlx_array_free(v);
+                        a.free(joined_out);
+                    }
+                    const j0_f32 = try readF32Owned(a, joined_out[0], ld.xfm.s);
+                    defer a.free(j0_f32);
+                    const j1_f32 = try readF32Owned(a, joined_out[1], ld.xfm.s);
+                    defer a.free(j1_f32);
+                    try testing.expect(maxAbsDiff(solo_think_f32[step], j0_f32) <= 1e-3);
+                    try testing.expect(maxAbsDiff(solo_nothink_f32[step], j1_f32) <= 1e-3);
+                }
+
+                // 4c. Prefix-cache RAM (`HotPrefixCache.commitWithSsm` + `lookupAndRestore`: latest cp AND earlier cp
+                //     with non-zero `pos % qsa_ratio`) & SSD `DiskTier` restore -> match unsplit cold forward!
+                {
+                    // Build a 24-token sequence (`pos1 = 15` has `15 % 4 = 3` QSA leftover rows; `pos2 = 24` has `24 % 4 = 0`).
+                    const pos1: usize = 15;
+                    const pos2: usize = 24;
+                    var seq24_i32: [pos2]i32 = undefined;
+                    var seq24_u32: [pos2]u32 = undefined;
+                    for (0..pos2) |i| {
+                        const tok = ids[i % ids.len];
+                        seq24_u32[i] = tok;
+                        seq24_i32[i] = @intCast(tok);
+                    }
+                    // Cold baseline after pos1 = 15 (decode 2 tokens) and after pos2 = 24 (decode 2 tokens).
+                    var cold15_hashes: [2]u64 = undefined;
+                    {
+                        const c15 = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                        defer c15.deinit(a);
+                        c15.ctx.enable_thinking = true;
+                        c15.ctx.skip_lm_head = true;
+                        _ = mlx.mlx_array_free(try c15.forward(ld.xfm, seq24_i32[0..pos1]));
+                        c15.ctx.skip_lm_head = false;
+                        for (0..2) |step| {
+                            const logits = try c15.forward(ld.xfm, &.{dec_toks[step]});
+                            defer _ = mlx.mlx_array_free(logits);
+                            cold15_hashes[step] = try readBf16BitsHash(logits, ld.xfm.s);
+                        }
+                    }
+
+                    // 4c-1. Latest-checkpoint RAM `HotPrefixCache.restore` (`cps.len == 1`, `pos1 = 15`,
+                    //       `qsaHistorySource == null` -> `applyQsaHistoryAt` NOT called -> `unpackPendingLoopExtra`
+                    //       must split stacked `[1+E, ...]` `aux_state` and `qsa_pooled`!).
+                    {
+                        const snap15 = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                        defer snap15.deinit(a);
+                        snap15.ctx.enable_thinking = true;
+                        snap15.ctx.skip_lm_head = true;
+                        _ = mlx.mlx_array_free(try snap15.forward(ld.xfm, seq24_i32[0..pos1]));
+
+                        const cps1 = try a.alloc(trunk_mod.SSMCheckpoint, 1);
+                        cps1[0] = (try qwen4_prefix.captureCheckpoint(a, ld.xfm, &snap15.ctx, pos1, false)).?;
+                        try qwen4_qsa_state.attachQsaHistoryToLatest(cps1, snap15.entries, ld.xfm.s);
+
+                        var hc_ram = pc.HotPrefixCache.initWithMem(a, 128, 0);
+                        defer hc_ram.deinit();
+                        hc_ram.qsa_history_required = true;
+                        {
+                            const wp = mlx.engine.widePhase();
+                            defer wp.end();
+                            _ = try hc_ram.commitWithSsm(&snap15.cache, seq24_u32[0..pos1], false, cps1, null, null);
+                        }
+                        try testing.expectEqual(@as(usize, 1), hc_ram.entries.items.len);
+
+                        var q15_plus: [pos1 + 1]u32 = undefined;
+                        @memcpy(q15_plus[0..pos1], seq24_u32[0..pos1]);
+                        q15_plus[pos1] = @intCast(dec_toks[0]);
+
+                        const ram_latest = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                        defer ram_latest.deinit(a);
+                        ram_latest.ctx.enable_thinking = true;
+                        const hit = blk_lu: {
+                            const wp = mlx.engine.widePhase();
+                            defer wp.end();
+                            break :blk_lu try hc_ram.lookupAndRestore(&ram_latest.cache, &ram_latest.off, ram_latest.entries, ld.xfm.s, &q15_plus, false, 0, null, null);
+                        };
+                        try testing.expectEqual(pos1, hit.matched);
+                        for (0..2) |step| {
+                            const logits = try ram_latest.forward(ld.xfm, &.{dec_toks[step]});
+                            defer _ = mlx.mlx_array_free(logits);
+                            try testing.expectEqual(cold15_hashes[step], try readBf16BitsHash(logits, ld.xfm.s));
+                        }
+                    }
+
+                    // 4c-2. Earlier-checkpoint RAM `HotPrefixCache.restore` (`cps = [cp@15, cp@24]`, restoring at
+                    //       `pos1 = 15` with non-zero `15 % 4 = 3` while `cp@24` has `24 % 4 = 0` leftover rows so
+                    //       `from_src == null` and `applyQsaHistoryAt` must split stacked `own` across passes!).
+                    {
+                        const snap24 = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                        defer snap24.deinit(a);
+                        snap24.ctx.enable_thinking = true;
+                        snap24.ctx.skip_lm_head = true;
+                        _ = mlx.mlx_array_free(try snap24.forward(ld.xfm, seq24_i32[0..pos1]));
+                        var cp15 = (try qwen4_prefix.captureCheckpoint(a, ld.xfm, &snap24.ctx, pos1, false)).?;
+                        errdefer cp15.deinit(a);
+                        _ = mlx.mlx_array_free(try snap24.forward(ld.xfm, seq24_i32[pos1..pos2]));
+                        var cp24 = (try qwen4_prefix.captureCheckpoint(a, ld.xfm, &snap24.ctx, pos2, false)).?;
+                        errdefer cp24.deinit(a);
+
+                        const cps2 = try a.alloc(trunk_mod.SSMCheckpoint, 2);
+                        cps2[0] = cp15;
+                        cps2[1] = cp24;
+                        try qwen4_qsa_state.attachQsaHistoryToLatest(cps2, snap24.entries, ld.xfm.s);
+
+                        var hc_ram2 = pc.HotPrefixCache.initWithMem(a, 128, 0);
+                        defer hc_ram2.deinit();
+                        hc_ram2.qsa_history_required = true;
+                        {
+                            const wp = mlx.engine.widePhase();
+                            defer wp.end();
+                            _ = try hc_ram2.commitWithSsm(&snap24.cache, &seq24_u32, false, cps2, null, null);
+                        }
+                        try testing.expectEqual(@as(usize, 1), hc_ram2.entries.items.len);
+
+                        // Query diverging at index 15 (`seq24_u32[15] ^ 1`) forces restore at earlier checkpoint `pos1 = 15`!
+                        var q_div: [pos1 + 1]u32 = undefined;
+                        @memcpy(q_div[0..pos1], seq24_u32[0..pos1]);
+                        q_div[pos1] = seq24_u32[pos1] ^ 1;
+
+                        const ram_early = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                        defer ram_early.deinit(a);
+                        ram_early.ctx.enable_thinking = true;
+                        const hit = blk_lu: {
+                            const wp = mlx.engine.widePhase();
+                            defer wp.end();
+                            break :blk_lu try hc_ram2.lookupAndRestore(&ram_early.cache, &ram_early.off, ram_early.entries, ld.xfm.s, &q_div, false, 0, null, null);
+                        };
+                        try testing.expectEqual(pos1, hit.matched);
+                        for (0..2) |step| {
+                            const logits = try ram_early.forward(ld.xfm, &.{dec_toks[step]});
+                            defer _ = mlx.mlx_array_free(logits);
+                            try testing.expectEqual(cold15_hashes[step], try readBf16BitsHash(logits, ld.xfm.s));
+                        }
+                    }
+
+                    // 4c-3. Corrupt/truncated quantized-KV U8 pack header must be rejected cleanly with `error.MlxError`.
+                    {
+                        const wp = mlx.engine.widePhase();
+                        defer wp.end();
+                        var bad_entry = trunk_mod.SSMCacheEntry{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+                        defer qwen4_qsa_state.ssmFreeQsaState(&bad_entry);
+                        const le = try qwen4_qsa_state.ensureLoopLayerExtra(&bad_entry, a, 1, ld.xfm.cache.config);
+                        var bad_hdr: [24]u8 = @splat(0);
+                        std.mem.writeInt(u32, bad_hdr[0..4], 0x51344B56, .little);
+                        std.mem.writeInt(u32, bad_hdr[4..8], 1, .little); // e_cnt = 1
+                        std.mem.writeInt(u32, bad_hdr[8..12], 2, .little); // kv_h = 2
+                        std.mem.writeInt(u32, bad_hdr[12..16], 16, .little); // pos = 16
+                        std.mem.writeInt(u32, bad_hdr[16..20], 64, .little); // hd_q = 64
+                        std.mem.writeInt(u32, bad_hdr[20..24], 4, .little); // ng = 4 -> requires > 24 bytes!
+                        const host = mlx.engine.enter(ld.xfm.s);
+                        le.pending_a = try mlx.newData(&bad_hdr, &[_]c_int{24}, .uint8);
+                        le.pending_b = try mlx.newData(&bad_hdr, &[_]c_int{24}, .uint8);
+                        host.end();
+                        le.pending_is_qsa = true;
+                        try testing.expectError(error.MlxError, qwen4_qsa_state.unpackPendingLoopExtra(&bad_entry, ld.xfm.s));
+                    }
+
+                    // SSD DiskTier round-trip at MIN_PERSIST_TOKENS (512): also exercises wide-prefill loop kernels!
+                    const ssd_len: usize = kv_disk_cache.MIN_PERSIST_TOKENS;
+                    const p512_i32 = try a.alloc(i32, ssd_len);
+                    defer a.free(p512_i32);
+                    const p512_u32 = try a.alloc(u32, ssd_len);
+                    defer a.free(p512_u32);
+                    for (0..ssd_len) |i| {
+                        const tok = ids[i % ids.len];
+                        p512_u32[i] = tok;
+                        p512_i32[i] = @intCast(tok);
+                    }
+                    const cold512 = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                    defer cold512.deinit(a);
+                    cold512.ctx.enable_thinking = true;
+                    cold512.ctx.skip_lm_head = true;
+                    const pf_chunk: usize = @max(@as(usize, ld.config.static_prefill_chunk), 1);
+                    var pf_off: usize = 0;
+                    while (pf_off < ssd_len) {
+                        const step = @min(pf_chunk, ssd_len - pf_off);
+                        _ = mlx.mlx_array_free(try cold512.forward(ld.xfm, p512_i32[pf_off .. pf_off + step]));
+                        pf_off += step;
+                    }
+                    cold512.ctx.skip_lm_head = false;
+
+                    var cps512 = [_]trunk_mod.SSMCheckpoint{(try qwen4_prefix.captureCheckpoint(a, ld.xfm, &cold512.ctx, ssd_len, false)).?};
+                    defer cps512[0].deinit(a);
+                    try qwen4_qsa_state.attachQsaHistoryToLatest(&cps512, cold512.entries, ld.xfm.s);
+
+                    var ssd_tmp = testing.tmpDir(.{ .iterate = true });
+                    defer ssd_tmp.cleanup();
+                    var ssd_buf: [512]u8 = undefined;
+                    const ssd_base = ssd_buf[0..try ssd_tmp.dir.realPath(io, &ssd_buf)];
+                    var hc_cache = pc.HotPrefixCache.initWithMem(a, 0, 0);
+                    hc_cache.ssd_first = true;
+                    hc_cache.disk = try kv_disk_cache.DiskTier.init(a, io, ssd_base, t2_key, 0, 128);
+                    defer hc_cache.deinit();
+                    hc_cache.disk.?.arrays_on = ld.xfm.s;
+                    hc_cache.disk.?.ssd_first = true;
+                    hc_cache.disk.?.ssm_max_per_entry = kv_disk_cache.SSM_DISK_MAX_PER_ENTRY;
+                    hc_cache.disk.?.armTestSpace(256 << 30, 1 << 40);
+                    {
+                        const wp = mlx.engine.widePhase();
+                        defer wp.end();
+                        _ = try hc_cache.disk.?.appendCommit(cold512.cache.entries, ssd_len, cold512.cache.config, p512_u32, false, &cps512, ld.xfm.s);
+                    }
+                    try testing.expectEqual(@as(u64, 0), hc_cache.disk.?.writeErrors());
+                    try testing.expectEqual(@as(usize, 1), hc_cache.disk.?.entries.items.len);
+
+                    var cold512_hashes: [2]u64 = undefined;
+                    for (0..2) |step| {
+                        const logits = try cold512.forward(ld.xfm, &.{dec_toks[step]});
+                        defer _ = mlx.mlx_array_free(logits);
+                        cold512_hashes[step] = try readBf16BitsHash(logits, ld.xfm.s);
+                    }
+
+                    const ssd_slot = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                    defer ssd_slot.deinit(a);
+                    ssd_slot.ctx.enable_thinking = true;
+                    const restored_pos = blk_rst: {
+                        const wp = mlx.engine.widePhase();
+                        defer wp.end();
+                        break :blk_rst try hc_cache.disk.?.restoreIntoHybrid(&ssd_slot.cache, ssd_slot.entries, 0, @intCast(ssd_len), ld.xfm.s);
+                    };
+                    try testing.expectEqual(@as(u32, @intCast(ssd_len)), restored_pos);
+                    ssd_slot.off = ssd_len;
+                    for (0..2) |step| {
+                        const logits = try ssd_slot.forward(ld.xfm, &.{dec_toks[step]});
+                        defer _ = mlx.mlx_array_free(logits);
+                        try testing.expectEqual(cold512_hashes[step], try readBf16BitsHash(logits, ld.xfm.s));
+                    }
+                }
+
+                // 4d. MTP verify block (4 tokens, capture_ssm_seq = true) + partial-accept rollback (accepted = 1)
+                //     -> subsequent decode matches fresh sequential decode over `prompt + dec_toks[0..2]`!
+                {
+                    const v_slot = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                    defer v_slot.deinit(a);
+                    v_slot.ctx.enable_thinking = true;
+                    v_slot.ctx.skip_lm_head = true;
+                    const vh = try v_slot.forward(ld.xfm, prompt);
+                    _ = mlx.mlx_array_free(vh);
+                    v_slot.ctx.skip_lm_head = false;
+
+                    // Verify block of 4 tokens (`dec_toks[0..4]`) with SSM capture enabled.
+                    v_slot.ctx.capture_ssm_seq = true;
+                    const v_logits = try v_slot.forward(ld.xfm, &dec_toks);
+                    _ = mlx.mlx_array_free(v_logits);
+                    v_slot.ctx.capture_ssm_seq = false;
+
+                    // Accept 1 draft token (keep 2 tokens: dec_toks[0], dec_toks[1]; roll back dec_toks[2], dec_toks[3]).
+                    const accepted: u32 = 1;
+                    const verify_len: u32 = 4;
+                    const keep_len: usize = prompt_len + 1 + accepted;
+                    {
+                        const wp = mlx.engine.widePhase();
+                        defer wp.end();
+                        try v_slot.cache.truncate(keep_len, ld.xfm.s);
+                        for (v_slot.entries) |*e| {
+                            try trunk_mod.ssm_cache.ssmRollbackFromCaptureWith(e, accepted, verify_len, ld.xfm.s, &qwen4_qsa_state.ssm_hooks);
+                        }
+                    }
+                    v_slot.off = keep_len;
+
+                    // Decode dec_toks[2] after rollback -> must match cold sequential decode step 2 (`cold_after_prompt_hashes[2]`)!
+                    const after_rb = try v_slot.forward(ld.xfm, &.{dec_toks[2]});
+                    defer _ = mlx.mlx_array_free(after_rb);
+                    try testing.expectEqual(cold_after_prompt_hashes[2], try readBf16BitsHash(after_rb, ld.xfm.s));
+                }
+            }
+
+            // 4e. Assert 0 late pipelines after sealLedger and 0 MLX calls on teardown!
+            try testing.expectEqual(late_before, tensor_core.pipelines_late);
+            closed = true;
+            const mlx_calls = ld.close();
+            try testing.expectEqual(@as(u64, 0), mlx_calls);
+        }
+    }.run);
+}
+
+test "qwen4 loop: T=3 sft_v21_t3 (rms_match + layer_tap + per_stream + F16 adapter) & depth>trained_passes clamping (QWEN4_STQ_TINY)" {
+    try contract.qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+
+            const prompt_len: usize = @min(ids.len, 12);
+            const prompt = try a.alloc(i32, prompt_len);
+            defer a.free(prompt);
+            for (prompt, ids[0..prompt_len]) |*d, t| d.* = @intCast(t);
+            const tok0 = prompt[2 % prompt_len];
+
+            var geom: qwen4_loop.Geometry = undefined;
+            {
+                var probe: contract.Load = undefined;
+                try probe.prepare(Q, dir, true);
+                geom = geomOfConfig(&probe.config);
+                probe.config.deinit(a);
+            }
+
+            const adapter_dir = try writeSyntheticAdapterDir(a, tmp.dir, "sft_v21_t3", geom, .{
+                .seed = 0x5F72_1733,
+                .num_passes = 3,
+                .core_start = 3,
+                .core_end = 6,
+                .mixer_layers = &.{ 3, 5 },
+                .mixer_source = .layer_tap,
+                .s_hat_mode = .rms_match,
+                .coda_lora_layers = 2,
+                .coda_has_gate_lora = false,
+                .cd_omega = 0.35,
+                .cd_ref = .first,
+                .cd_rms_mode = .per_stream,
+                .has_dflash_bridges = false,
+                .wdt = .float16,
+            });
+            defer a.free(adapter_dir);
+
+            var t3_key: []u8 = &.{};
+            defer a.free(t3_key);
+            var t3_decode_hash: u64 = 0;
+
+            // T = 3 served Cooler load with F16 adapter on BF16 model!
+            {
+                var ld: contract.Load = undefined;
+                try ld.prepare(Q, dir, true);
+                ld.config.loop.spec = .{ .dir = adapter_dir, .depth = 3 };
+                ld.config.loop.source = .flag;
+                try ld.loadServed(dir);
+                var closed = false;
+                defer if (!closed) {
+                    _ = ld.close();
+                };
+
+                try testing.expect(ld.onEngine());
+                try testing.expect(ld.config.loop.active);
+                try testing.expectEqual(@as(u32, 3), ld.config.loop.depth);
+                try testing.expectEqual(@as(u32, 3), ld.config.loop.trained_passes);
+                try testing.expectApproxEqAbs(@as(f32, 0.35), ld.config.loop.cd_omega, 1e-6);
+                try testing.expectEqual(loop_spec.CdRef.first, ld.config.loop.cd_ref);
+
+                t3_key = (try prefix_arch.diskLayoutKey(a, &ld.config, dir, ld.xfm)).?;
+                const late_before = tensor_core.pipelines_late;
+
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+
+                // CPU reference parity for `rms_match` + `per_stream` LoopCD + F16 adapter weights on BF16 streams!
+                {
+                    const wp = mlx.engine.widePhase();
+                    defer wp.end();
+                    const lp = ld.xfm.arch_state.qwen4.loop.?;
+                    var loaded = try qwen4_loop.load(a, io, adapter_dir, geom);
+                    defer loaded.deinit();
+
+                    const rows: usize = 2;
+                    const hc: usize = geom.hc_count;
+                    const d: usize = geom.hidden_size;
+                    var rng = std.Random.SplitMix64.init(0xCAFE_0003);
+                    const anc_f32 = try a.alloc(f32, rows * hc * d);
+                    defer a.free(anc_f32);
+                    const prv_f32 = try a.alloc(f32, rows * hc * d);
+                    defer a.free(prv_f32);
+                    for (anc_f32) |*v| v.* = f32FromBf16(bf16FromF32(nextUnit(&rng, 1.0)));
+                    for (prv_f32) |*v| v.* = f32FromBf16(bf16FromF32(nextUnit(&rng, 1.0)));
+
+                    const sh = [_]c_int{ @intCast(rows), 1, @intCast(hc * d) };
+                    const anc_arr = try makeArrFromF32(ld.xfm.s, anc_f32, &sh, .bfloat16);
+                    defer _ = mlx.mlx_array_free(anc_arr);
+                    const prv_arr = try makeArrFromF32(ld.xfm.s, prv_f32, &sh, .bfloat16);
+                    defer _ = mlx.mlx_array_free(prv_arr);
+
+                    const gpu_entry = try lp.applyEntry(ld.xfm.s, anc_arr, prv_arr, 2);
+                    defer _ = mlx.mlx_array_free(gpu_entry);
+                    const cpu_entry = try refWorkspaceEntry(a, &loaded, anc_f32, prv_f32, rows, 2);
+                    defer a.free(cpu_entry);
+                    const gpu_entry_f32 = try readF32Owned(a, gpu_entry, ld.xfm.s);
+                    defer a.free(gpu_entry_f32);
+                    try testing.expect(maxAbsDiff(cpu_entry, gpu_entry_f32) < 2.5e-2);
+
+                    const gpu_cd = try lp.applyLoopCd(ld.xfm.s, anc_arr, prv_arr, 0b10);
+                    defer _ = mlx.mlx_array_free(gpu_cd);
+                    const cpu_cd = try refLoopCd(a, anc_f32, prv_f32, rows, hc, d, lp.cd_omega, 0b10, .per_stream);
+                    defer a.free(cpu_cd);
+                    const gpu_cd_f32 = try readF32Owned(a, gpu_cd, ld.xfm.s);
+                    defer a.free(gpu_cd_f32);
+                    try testing.expect(maxAbsDiff(cpu_cd, gpu_cd_f32) < 2e-2);
+                }
+
+                // Solo prefill + decode + joined mixed-mask decode.
+                const sl0 = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer sl0.deinit(a);
+                sl0.ctx.enable_thinking = true;
+                sl0.ctx.skip_lm_head = true;
+                const h0 = try sl0.forward(ld.xfm, prompt);
+                _ = mlx.mlx_array_free(h0);
+                sl0.ctx.skip_lm_head = false;
+                const solo0 = try sl0.forward(ld.xfm, &.{tok0});
+                defer _ = mlx.mlx_array_free(solo0);
+                t3_decode_hash = try readBf16BitsHash(solo0, ld.xfm.s);
+
+                const sl1 = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer sl1.deinit(a);
+                sl1.ctx.enable_thinking = false;
+                sl1.ctx.skip_lm_head = true;
+                const h1 = try sl1.forward(ld.xfm, prompt);
+                _ = mlx.mlx_array_free(h1);
+                sl1.ctx.skip_lm_head = false;
+                const solo1 = try sl1.forward(ld.xfm, &.{tok0});
+                defer _ = mlx.mlx_array_free(solo1);
+
+                const j0 = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer j0.deinit(a);
+                const j1 = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer j1.deinit(a);
+                j0.ctx.enable_thinking = true;
+                j1.ctx.enable_thinking = false;
+                j0.ctx.skip_lm_head = true;
+                j1.ctx.skip_lm_head = true;
+                _ = mlx.mlx_array_free(try j0.forward(ld.xfm, prompt));
+                _ = mlx.mlx_array_free(try j1.forward(ld.xfm, prompt));
+                j0.ctx.skip_lm_head = false;
+                j1.ctx.skip_lm_head = false;
+
+                j0.bindPass(1);
+                j1.bindPass(1);
+                const next_toks = [_]u32{ @intCast(tok0), @intCast(tok0) };
+                const ctxs = [_]*trunk_mod.ForwardCtx{ &j0.ctx, &j1.ctx };
+                const joined = try qwen4_forward.forwardQwen4DecodeRows(ld.xfm, &next_toks, &ctxs, null);
+                defer {
+                    for (joined) |v| _ = mlx.mlx_array_free(v);
+                    a.free(joined);
+                }
+                try expectArraysClose(a, solo0, joined[0], ld.xfm.s, 1e-3);
+                try expectArraysClose(a, solo1, joined[1], ld.xfm.s, 1e-3);
+
+                try testing.expectEqual(late_before, tensor_core.pipelines_late);
+                closed = true;
+                try testing.expectEqual(@as(u64, 0), ld.close());
+            }
+
+            // T = 4 (> trained_passes = 3): pass weights clamp to pass 2, distinct diskLayoutKey, distinct output!
+            {
+                var ld: contract.Load = undefined;
+                try ld.prepare(Q, dir, true);
+                ld.config.loop.spec = .{ .dir = adapter_dir, .depth = 4 };
+                ld.config.loop.source = .flag;
+                try ld.loadServed(dir);
+                defer _ = ld.close();
+
+                try testing.expectEqual(@as(u32, 4), ld.config.loop.depth);
+                try testing.expectEqual(@as(u32, 3), ld.config.loop.trained_passes);
+                const t4_key = (try prefix_arch.diskLayoutKey(a, &ld.config, dir, ld.xfm)).?;
+                defer a.free(t4_key);
+                try testing.expect(!std.mem.eql(u8, t3_key, t4_key));
+
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+
+                const sl = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer sl.deinit(a);
+                sl.ctx.enable_thinking = true;
+                sl.ctx.skip_lm_head = true;
+                _ = mlx.mlx_array_free(try sl.forward(ld.xfm, prompt));
+                sl.ctx.skip_lm_head = false;
+                const logits = try sl.forward(ld.xfm, &.{tok0});
+                defer _ = mlx.mlx_array_free(logits);
+                try testing.expect(try readBf16BitsHash(logits, ld.xfm.s) != t3_decode_hash);
+            }
+        }
+    }.run);
+}
