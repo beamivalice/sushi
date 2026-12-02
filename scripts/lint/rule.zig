@@ -80,25 +80,31 @@ fn evalStaticString(arena: std.mem.Allocator, tree: *const Ast, start: Ast.Node.
     return null;
 }
 
+/// If `node` is an `@import(...)` builtin call, returns its token and statically resolved target
+/// (`null` when the argument is non-literal or unresolvable). Returns `null` if `node` is not `@import`.
+pub fn importCall(arena: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index) std.mem.Allocator.Error!?Import {
+    switch (tree.nodeTag(node)) {
+        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {},
+        else => return null,
+    }
+    const tok = tree.nodeMainToken(node);
+    if (!std.mem.eql(u8, tree.tokenSlice(tok), "@import")) return null;
+    var buf: [2]Ast.Node.Index = undefined;
+    const params = tree.builtinCallParams(&buf, node);
+    const target = if (params) |p|
+        if (p.len == 1) try evalStaticString(arena, tree, p[0], 0) else null
+    else
+        null;
+    return .{ .token = tok, .target = target };
+}
+
 /// Every `@import(...)` call in `tree` across all AST nodes (top-level decls, function bodies,
 /// `comptime` blocks, nested containers, and `test` blocks), ordered by source token.
 pub fn collectImports(arena: std.mem.Allocator, tree: *const Ast) !std.ArrayList(Import) {
     var list: std.ArrayList(Import) = .empty;
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
-        switch (tree.nodeTag(node)) {
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {},
-            else => continue,
-        }
-        const tok = tree.nodeMainToken(node);
-        if (!std.mem.eql(u8, tree.tokenSlice(tok), "@import")) continue;
-        var buf: [2]Ast.Node.Index = undefined;
-        const params = tree.builtinCallParams(&buf, node);
-        const target = if (params) |p|
-            if (p.len == 1) try evalStaticString(arena, tree, p[0], 0) else null
-        else
-            null;
-        try list.append(arena, .{ .token = tok, .target = target });
+        if (try importCall(arena, tree, node)) |imp| try list.append(arena, imp);
     }
     std.mem.sort(Import, list.items, {}, struct {
         fn less(_: void, a: Import, b: Import) bool {

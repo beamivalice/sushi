@@ -5,6 +5,7 @@ const model_mod = @import("../model.zig");
 const bills = @import("../bills.zig");
 const bills_policy = @import("../bills_policy.zig");
 const bills_mlx = @import("../bills_mlx.zig");
+const bills_ledger = @import("../bills_ledger.zig");
 const bills_server_state = @import("../server_state.zig");
 const fixtures = @import("../bills_fixtures_test.zig");
 const glm5_generate = @import("glm5_generate.zig");
@@ -49,7 +50,7 @@ test "GLM admission bills the checkpoints and assistant window a request keeps; 
     try std.testing.expectEqual(@as(u64, 0), bills_policy.ctxSizingCacheReserve(&cfg));
     try std.testing.expectEqual(ctx_off, bills_mlx.memoryContextAtChunk(&cfg, 8, 120 << 30, 100 << 30, 2048));
     // A warm restore at 61440 captures only over its own span: the prompt-end checkpoint (the grid point 65536 is past the loop's end).
-    try std.testing.expectEqual(per_cp, bills_mlx.retainedSsmCheckpointBytes(&cfg, 65536, 61440, 2048));
+    try std.testing.expectEqual(per_cp, bills_ledger.retainedSsmCheckpointBytes(&cfg, 65536, 61440, 2048));
     try std.testing.expect(bills_mlx.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, .{ .matched_tokens = 61440, .checkpoints = cap }) < on);
 }
 
@@ -73,8 +74,8 @@ test "GLM bills two KDA states, not eight, while its prefill moves each to SSD a
     const per_cp = cfg.ssmCheckpointBytes();
     const window = cfg.dflash.window_bytes;
     const cap = glm5_prefix.checkpointMax(16);
-    const keeps = bills_mlx.WarmPrefix{ .checkpoints = cap };
-    const releases = bills_mlx.WarmPrefix{ .checkpoints = cap, .released = true };
+    const keeps = bills_policy.WarmPrefix{ .checkpoints = cap };
+    const releases = bills_policy.WarmPrefix{ .checkpoints = cap, .released = true };
     // 65,536 tokens capture 7 grid points and the prompt end: eight held before, two now.
     try std.testing.expectEqual(8 * per_cp + window, glm_bill.glmPrefixStateBytes(&cfg, 65536, keeps));
     try std.testing.expectEqual(2 * per_cp + window, glm_bill.glmPrefixStateBytes(&cfg, 65536, releases));
@@ -112,13 +113,13 @@ test "a thought point is one more checkpoint state in the bill: every Qwen reque
     qwen.expert_layout = .exl3_k4;
     const q_per = qwen.ssmCheckpointBytes();
     try t.expect(q_per > 0);
-    try t.expectEqual(q_per, bills_mlx.thoughtPointBytes(&qwen, .{ .thought = true }));
-    try t.expectEqual(@as(u64, 0), bills_mlx.thoughtPointBytes(&qwen, .{}));
+    try t.expectEqual(q_per, bills_policy.thoughtPointBytes(&qwen, .{ .thought = true }));
+    try t.expectEqual(@as(u64, 0), bills_policy.thoughtPointBytes(&qwen, .{}));
     const q_terms = bills.prefillRequestTerms(&qwen, 4096, 1024, 8, 512, .{ .thought = true });
-    try t.expectEqual(bills_mlx.retainedSsmCheckpointBytes(&qwen, 4096, 0, 512) + q_per, q_terms.checkpoint_bytes);
-    try t.expectEqual(bills_mlx.retainedSsmCheckpointBytes(&qwen, 4096, 0, 512), bills.prefillRequestTerms(&qwen, 4096, 1024, 8, 512, .{}).checkpoint_bytes);
+    try t.expectEqual(bills_ledger.retainedSsmCheckpointBytes(&qwen, 4096, 0, 512) + q_per, q_terms.checkpoint_bytes);
+    try t.expectEqual(bills_ledger.retainedSsmCheckpointBytes(&qwen, 4096, 0, 512), bills.prefillRequestTerms(&qwen, 4096, 1024, 8, 512, .{}).checkpoint_bytes);
     bills_server_state.ssm_checkpoint_stride = 0;
-    try t.expectEqual(@as(u64, 0), bills_mlx.thoughtPointBytes(&qwen, .{ .thought = true }));
+    try t.expectEqual(@as(u64, 0), bills_policy.thoughtPointBytes(&qwen, .{ .thought = true }));
     bills_server_state.ssm_checkpoint_stride = 256;
 
     var glm = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
@@ -190,7 +191,7 @@ test "GLM admission bills the commit's row copy, so a long generation cannot com
                 return e;
             };
             // A long prompt's checkpoints are priced by its prefill alone: the copy is smaller than its transient.
-            const warm = bills_mlx.WarmPrefix{ .checkpoints = cap };
+            const warm = bills_policy.WarmPrefix{ .checkpoints = cap };
             try std.testing.expect(glm_bill.glmCommitStateBytes(&cfg, seq, warm, 8) <= glm_bill.glm5TransientBytes(&cfg, seq, 2048, 8) +| glm_bill.glmPrefixStateBytes(&cfg, seq, warm));
             // SSD-only: checkpoints, window and the writer's staged bytes, no rows at any length.
             if (!ram) try std.testing.expectEqual(@as(u64, @min(oracle.events, cap)) * per_cp + cfg.dflash.window_bytes + staged, glm_bill.glmCommitStateBytes(&cfg, seq, warm, 8));

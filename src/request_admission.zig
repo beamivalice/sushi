@@ -4,6 +4,7 @@
 const std = @import("std");
 const arch_handle = @import("arch/handle.zig");
 const bills = @import("bills.zig");
+const bills_policy = @import("bills_policy.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const decode_constraints = @import("decode_constraints.zig");
 const generate_mod = @import("generate.zig");
@@ -193,7 +194,7 @@ pub fn checkAttentionMemory(
     enable_mtp: bool,
     media: ?*const vision_queue.DeferredMedia,
 ) !bool {
-    const kv = kv_override orelse bills.configuredKvQuantFor(config);
+    const kv = kv_override orelse bills_policy.configuredKvQuantFor(config);
     var kv_buf: [384]u8 = undefined;
     if (try static_bill.kvRefusal(&kv_buf, config, kv)) |msg| {
         if (is_anthropic) {

@@ -268,7 +268,7 @@ const LateUnwireHeadroom = struct {
     var req: usize = 0;
     var reads: u32 = 0;
     var borrowed = false;
-    fn headroom(_: *const model_mod.ModelConfig) @import("bills_mlx.zig").Headroom {
+    fn headroom(_: *const model_mod.ModelConfig) @import("bills_policy.zig").Headroom {
         const need = @import("dsv41/dsv41_borrow.zig").forward_need;
         if (req == 0 and !borrowed and need > 0) {
             reads += 1;

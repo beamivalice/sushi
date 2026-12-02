@@ -5,6 +5,7 @@ const log = @import("../log.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const pool_class = @import("../tensor/pool_class.zig");
 const engram = @import("../engram.zig");
+const bills_policy = @import("../bills_policy.zig");
 
 pub const max_layers = 64;
 pub const max_engram = engram.max_modules;
@@ -236,7 +237,7 @@ pub const Config = struct {
     /// Both carry the bill's one margin; the row stores are made at the request's last row, so neither grows one.
     pub fn forwardCap(self: *const Config, rows: u64, seq: u64) u64 {
         const ctx = @max(seq, 1);
-        if (rows > verify_rows) return wide_bytes.bytes(self, rows, ctx) +| BILL_MARGIN_BYTES;
+        if (rows > verify_rows) return wide_bytes.bytes(self, rows, ctx) +| bills_policy.BILL_MARGIN_BYTES;
         return narrow_rows * ctx * 4 * score_copies +| cap_fixed_bytes;
     }
 
@@ -398,10 +399,8 @@ pub const gate_tile_rows: u64 = 2048;
 pub const dsv41_pool_bytes: u64 = 1 << 30;
 /// The small tensors and tables a forward holds whatever its rows: the 0.12 GiB a decode forward was measured to hold.
 pub const forward_held_bytes: u64 = 123 << 20;
-/// The bill's one safety margin, by the name and value `bills.zig` gives the shared one, which replaces it.
-pub const BILL_MARGIN_BYTES: u64 = 256 << 20;
 /// What a decode or verify forward's cap carries beyond its scores and its context.
-pub const cap_fixed_bytes: u64 = forward_held_bytes + BILL_MARGIN_BYTES;
+pub const cap_fixed_bytes: u64 = forward_held_bytes + bills_policy.BILL_MARGIN_BYTES;
 const score_copies: u64 = 3;
 /// Rows of a wide chunk one attention span takes: a span's scores and gathered rows are freed before the next.
 pub const attn_span: u64 = 256;
@@ -798,7 +797,7 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
             defer nax.end();
             exl3_kernels.int8_prefill_force = true;
             exl3_kernels.int8_moe_force = true;
-            const got_i8 = k.c.forwardCap(k.rows, k.rows) - BILL_MARGIN_BYTES;
+            const got_i8 = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             errdefer std.debug.print("{d} rows i8: shape sum {d}\n", .{ k.rows, got_i8 });
             try testing.expectEqual(k.i8_shapes, got_i8);
         }
@@ -807,13 +806,13 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
             defer no_nax.end();
             exl3_kernels.int8_prefill_force = true;
             exl3_kernels.int8_moe_force = true;
-            const got_nonax = k.c.forwardCap(k.rows, k.rows) - BILL_MARGIN_BYTES;
+            const got_nonax = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             errdefer std.debug.print("{d} rows non-nax: shape sum {d}\n", .{ k.rows, got_nonax });
             try testing.expectEqual(k.shapes, got_nonax);
         }
         exl3_kernels.int8_prefill_force = false;
         exl3_kernels.int8_moe_force = false;
-        const got_f16 = k.c.forwardCap(k.rows, k.rows) - BILL_MARGIN_BYTES;
+        const got_f16 = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
         errdefer std.debug.print("{d} rows f16: shape sum {d}\n", .{ k.rows, got_f16 });
         try testing.expectEqual(k.shapes, got_f16);
     }
@@ -846,9 +845,9 @@ test "dsv41 forward cap: a resident plan's route makes no spill pool, so its wid
         exl3_kernels.int8_moe_force = i8_on;
         for (cases) |k| {
             k.c.spill_pools = true;
-            const streamed = k.c.forwardCap(k.rows, k.rows) - BILL_MARGIN_BYTES;
+            const streamed = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             k.c.spill_pools = false;
-            const got = k.c.forwardCap(k.rows, k.rows) - BILL_MARGIN_BYTES;
+            const got = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
             const want = if (i8_on) k.i8_shapes else k.shapes;
             errdefer std.debug.print("{d} rows (i8={}): resident shape sum {d}, streamed {d}\n", .{ k.rows, i8_on, got, streamed });
             try testing.expectEqual(want, got);

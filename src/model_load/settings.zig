@@ -16,7 +16,9 @@ const expert_plan = @import("../expert_plan.zig");
 const spec_types = @import("../spec_types.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const prefill_plan = @import("../prefill_plan.zig");
-const bills = @import("../bills.zig");
+const bills_policy = @import("../bills_policy.zig");
+const bills_ledger = @import("../bills_ledger.zig");
+const bills_mlx = @import("../bills_mlx.zig");
 const bills_machine = @import("../bills_machine.zig");
 const bills_refusal = @import("../bills_refusal.zig");
 const streaming_budget_mod = @import("../streaming_budget.zig");
@@ -145,13 +147,13 @@ pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuan
         .mtp_min_depth = if (depth_bounds.active.min > 1) depth_bounds.active.min else 0,
         .mtp_max_depth = depth_bounds.active.max,
     })) |why| return .{ .err = error.LaunchFlagUnsupported, .line = why };
-    switch (bills.prefillChunkBounds(buf, config)) {
+    switch (bills_ledger.prefillChunkBounds(buf, config)) {
         .refused => |line| return .{ .err = if (settings_resolve.chunkBounds(config).refused.fromFile()) error.PrefillChunkSettingRefused else error.LaunchFlagUnsupported, .line = line },
         .bounds => {},
     }
     if (contextWindowRefusal(buf, config, ctx_flag)) |line| return .{ .err = error.ContextSizeAboveWindow, .line = line };
     if (contextKvTokensRefusal(buf, config, ctx_flag)) |line| return .{ .err = error.ContextSizeAboveKvTokens, .line = line };
-    if (use == .serves) if (bills.ledgerWindowRefusal(buf, config, ctx_flag)) |line| return .{ .err = error.ContextSizeAboveWindow, .line = line };
+    if (use == .serves) if (bills_ledger.ledgerWindowRefusal(buf, config, ctx_flag)) |line| return .{ .err = error.ContextSizeAboveWindow, .line = line };
     return null;
 }
 
@@ -203,7 +205,7 @@ pub fn mtpLoadLine(buf: []u8, state: []const u8, why: []const u8, source: []cons
 /// The SSD tier's hold grid: the checkpoint stride's base, so a point the checkpoint grid made is never off the hold grid
 /// (a named `--prefill-chunk-max 2048` holds 2048-grid points; a bound-free load keeps the 8192 it always had).
 pub fn ssdHoldStride(config: *const ModelConfig, stride: u32) u32 {
-    return @intCast(prefill_plan.effectiveSsmCheckpointStride(stride, bills.checkpointStrideBase(config)));
+    return @intCast(prefill_plan.effectiveSsmCheckpointStride(stride, bills_ledger.checkpointStrideBase(config)));
 }
 
 /// The load's vision choice: `--vision`/`--no-vision` (process-wide, so cold loads honour it
@@ -258,7 +260,7 @@ pub const PreflightServing = struct { serving: ?services_mod.LoadServingBill, ne
 pub fn preflightServing(config: *const ModelConfig, weights: u64, mtp_on: bool, avail: bills_machine.SushiAvailable, bill_fn: ?services_mod.LoadServingBillFn) PreflightServing {
     const resident = weights;
     const serving = if (bill_fn) |bill| bill(config, if (avail.bytes) |b| b -| resident else 0) else null;
-    return .{ .serving = serving, .needed = bills.loadRequirementBytes(config, weights, mtp_on, if (serving) |b| b.needed else 0) };
+    return .{ .serving = serving, .needed = bills_mlx.loadRequirementBytes(config, weights, mtp_on, if (serving) |b| b.needed else 0) };
 }
 
 /// Whether the model's family ships a smaller quantized pack than `model_dir`.
@@ -472,10 +474,10 @@ test "an explicit launch flag outranks model-settings.json for MTP and KV" {
 
 test "the width a load warms its spec verify at is the one it resolved, a file kv_quant included" {
     var cfg = ModelConfig{ .model_type = "qwen4_exp" };
-    try testing.expectEqual(KVQuantConfig.engine_default, bills.kvCacheForLaunch(&cfg, null).config);
+    try testing.expectEqual(KVQuantConfig.engine_default, bills_policy.kvCacheForLaunch(&cfg, null).config);
     cfg.overrides.kv_quant = KVQuantConfig.affine(4);
-    try testing.expectEqual(KVQuantConfig.affine(4), bills.kvCacheForLaunch(&cfg, null).config);
-    try testing.expectEqual(KVQuantConfig.affine(6), bills.kvCacheForLaunch(&cfg, KVQuantConfig.affine(6)).config);
+    try testing.expectEqual(KVQuantConfig.affine(4), bills_policy.kvCacheForLaunch(&cfg, null).config);
+    try testing.expectEqual(KVQuantConfig.affine(6), bills_policy.kvCacheForLaunch(&cfg, KVQuantConfig.affine(6)).config);
 }
 
 test "a model-settings kv_quant the MLA latent cannot store is dropped at stamping, never a refused load" {
@@ -790,7 +792,7 @@ test "a context above an applied max_kv_tokens is refused as the cap, one above 
         var cl = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
         cl.cooler.for_test = true;
         cl.max_kv_tokens = 4096;
-        try testing.expect(bills.ledgerWindowRefusal(&buf, &cl, 16384) == null);
+        try testing.expect(bills_ledger.ledgerWindowRefusal(&buf, &cl, 16384) == null);
 
         cl.serve_defaults.context = 200_000;
         applyModelSettings(&cl, .{ .max_kv_tokens = 220_000 });
@@ -808,7 +810,7 @@ test "a fixed context past what the ledger serves is refused before the load rea
     var c = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
     c.serve_defaults.context = 200_000;
     c.cooler.for_test = true;
-    try testing.expect(bills.ledgerArch(&c));
+    try testing.expect(bills_ledger.ledgerArch(&c));
     // Inside the model's window, past its default context: after a whole load the ledger's seal blamed memory for it.
     const r = launchRefusal(&buf, &c, null, 262_144, false) orelse return error.TestExpectedRefusal;
     try testing.expectEqual(error.ContextSizeAboveWindow, r.err);

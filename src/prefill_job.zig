@@ -261,7 +261,7 @@ pub const PrefillJob = struct {
         // 255K ctx otherwise). nextChunkEnd already shortens a chunk to land
         // on stride boundaries, so a capped chunk stays compatible.
         // The stride covers the chunk and the load's hold grid (`bills.walkStrideBase`), the bills' own reading.
-        const cp_stride_base: usize = @import("bills_mlx.zig").walkStrideBase(&xfm.config, PREFILL_CHUNK, options.adaptive_chunk_width);
+        const cp_stride_base: usize = @import("bills_ledger.zig").walkStrideBase(&xfm.config, PREFILL_CHUNK, options.adaptive_chunk_width);
         const ssm_cp_stride: usize = if (!want_ssm_cp)
             0
         else if (arch_request != null)
@@ -369,7 +369,7 @@ pub const PrefillJob = struct {
         // so the whole request's capacity is reserved before the first chunk writes: a long prefill's peak carried a
         // second copy of everything so far (~7.75 GB at 458k on qwen4_exp, #353). Same number the admission guard
         // billed (`KVCache.reservedTokens`), in ABSOLUTE positions: `prompt_ids` is the tail after a prefix-cache hit.
-        const past_end = @import("bills_mlx.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = mtp_active });
+        const past_end = @import("bills_policy.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = mtp_active });
         const reserved_tokens = try generate_mod.reserveRequestCapacity(ctx.cache, &xfm.config, total_ctx_for_chunk, max_tokens, default_chunk, past_end, s);
         try prefix_arch.bindRows(xfm, &ctx, ctx.cache.end_tokens);
         // The arch's own per-request buffers reserve at the same length; the head reserves its own KV and QSA

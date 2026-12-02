@@ -2,7 +2,7 @@
 const std = @import("std");
 const mimo_config = @import("mimo_config.zig");
 const model_mod = @import("../model.zig");
-const bills = @import("../bills.zig");
+const bills_mlx = @import("../bills_mlx.zig");
 const fp8_block = @import("../fp8_block.zig");
 const mimo_mtp = @import("mimo_mtp.zig");
 const mtp_mod = @import("../mtp.zig");
@@ -76,5 +76,5 @@ pub fn loadWarmup(config: *const model_mod.ModelConfig, mtp_on: bool) ?u64 {
 }
 
 test "the bill's dense-rebuild key count is the MiMo decode arms' floor" {
-    try std.testing.expectEqual(bills.DECODE_REBUILD_KEYS_MAX, mimo_forward.mimoGlobalDecodeRebuildMaxKeys());
+    try std.testing.expectEqual(bills_mlx.DECODE_REBUILD_KEYS_MAX, mimo_forward.mimoGlobalDecodeRebuildMaxKeys());
 }

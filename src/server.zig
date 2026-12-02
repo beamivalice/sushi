@@ -51,23 +51,26 @@ const metrics_history = @import("metrics_history.zig");
 const gpu_clock_live = @import("gpu_clock_live.zig");
 const settings_api = @import("settings_api.zig");
 const bills = @import("bills.zig");
+const bills_policy = @import("bills_policy.zig");
+const bills_ledger = @import("bills_ledger.zig");
+const bills_mlx = @import("bills_mlx.zig");
 const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const streaming_budget = @import("streaming_budget.zig");
 const gpu_mem = @import("gpu_mem.zig");
 
-const manualContext = bills.manualContext;
-const resolvedPrefixCacheMem = bills.resolvedPrefixCacheMem;
-const clearResolvedPrefixCacheMem = bills.clearResolvedPrefixCacheMem;
-const diskAsk = bills.diskAsk;
-const diskTierOn = bills.diskTierOn;
-const effectiveSsmCheckpointStride = bills.effectiveSsmCheckpointStride;
-const getEffectiveContextLength = bills.getEffectiveContextLength;
+const manualContext = bills_policy.manualContext;
+const resolvedPrefixCacheMem = bills_policy.resolvedPrefixCacheMem;
+const clearResolvedPrefixCacheMem = bills_policy.clearResolvedPrefixCacheMem;
+const diskAsk = bills_policy.diskAsk;
+const diskTierOn = bills_policy.diskTierOn;
+const effectiveSsmCheckpointStride = bills_policy.effectiveSsmCheckpointStride;
+const getEffectiveContextLength = bills_mlx.getEffectiveContextLength;
 const warnUserWireLimit = bills_refusal.warnUserWireLimit;
 const mlxCacheLimitBytes = bills_machine.mlxCacheLimitBytes;
 const loadServingBill = bills.loadServingBill;
 const requestPrefillChunkNow = bills.requestPrefillChunkNow;
-const adaptivePrefillChunkEnabled = bills.adaptivePrefillChunkEnabled;
+const adaptivePrefillChunkEnabled = bills_ledger.adaptivePrefillChunkEnabled;
 const adaptivePrefillWidenStillFits = bills.adaptivePrefillWidenStillFits;
 const adaptivePrefillWidthNow = bills.adaptivePrefillWidthNow;
 const prefillFitsNow = bills.prefillFitsNow;
@@ -333,7 +336,7 @@ pub fn serve(
         }
     } else if (server_state.prefix_cache_capacity > 0) {
         var line_buf: [192]u8 = undefined;
-        log.info("{s}\n", .{bills.hotCacheDisabledLine(&line_buf, server_state.prefix_cache_ram_enabled, diskTierOn(config), config.full_attention_interval > 0)});
+        log.info("{s}\n", .{bills_policy.hotCacheDisabledLine(&line_buf, server_state.prefix_cache_ram_enabled, diskTierOn(config), config.full_attention_interval > 0)});
     }
 
     // `--max-concurrent N` is honored when the model can ride the batched
@@ -373,8 +376,8 @@ pub fn serve(
         const ctx = model_settings.contextPick(server_state.server_config.max_context_size, config.overrides.ctx);
         log.info("Context size: {d} tokens ({s})\n", .{ ctx.value, settings_resolve.sourceLabel(ctx.source, "--ctx-size") });
     } else {
-        const memory_ctx = bills.computeMemoryContext(config);
-        const memory_allows = bills.safeAutoContext(memory_ctx);
+        const memory_ctx = bills_mlx.computeMemoryContext(config);
+        const memory_allows = bills_policy.safeAutoContext(memory_ctx);
         const rope_ctx = config.contextCap();
         if (config.defaultContext() > 0 and pinned == config.defaultContext()) {
             log.info("Context size: {d} tokens (auto: the model's default; memory would allow {d}) [pinned]\n", .{ pinned, memory_ctx });
@@ -382,7 +385,7 @@ pub fn serve(
             // The checkpoint's own maximum binds; memory had room to spare.
             log.info("Context size: {d} tokens (auto: the model's maximum; memory would allow {d}) [pinned]\n", .{ pinned, memory_allows });
         } else {
-            log.info("Context size: {d} tokens (auto: {d}% of the {d}-token memory ceiling, reserving headroom) [pinned]\n", .{ pinned, bills.auto_ctx_safety_pct, memory_ctx });
+            log.info("Context size: {d} tokens (auto: {d}% of the {d}-token memory ceiling, reserving headroom) [pinned]\n", .{ pinned, bills_policy.auto_ctx_safety_pct, memory_ctx });
         }
     }
 
@@ -1976,7 +1979,7 @@ test "a streamed --vision load proves its largest image encode beside the budget
     var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
     if (!arch_media.claimed(&cfg)) return;
     cfg.expert_streaming = true;
-    const kv = bills.expertStreamingPlannedKvBytes(&cfg);
+    const kv = bills_mlx.expertStreamingPlannedKvBytes(&cfg);
     try std.testing.expectEqual(kv, streaming_budget.expertStreamingBesideBudgetBytes(&cfg));
     cfg.expert_vision_encode_bytes = arch_media.largestImageEncodeBytes(&cfg);
     try std.testing.expect(cfg.expert_vision_encode_bytes > 1 << 30);

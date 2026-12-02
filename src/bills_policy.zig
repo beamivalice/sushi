@@ -9,6 +9,7 @@ const arch_spec = @import("arch/spec.zig");
 const arch_registry = @import("arch/registry.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const cooler_side = @import("cooler_side.zig");
+const sushi_exl3 = @import("sushi_exl3");
 const trunk = @import("trunk.zig");
 const model_mod = @import("model.zig");
 const model_settings = @import("model_settings.zig");
@@ -18,6 +19,8 @@ const kv_disk_cache = @import("kv_disk_cache.zig");
 const disk_placement = @import("disk_placement.zig");
 const expert_plan = @import("expert_plan.zig");
 const mtp_mod = @import("mtp.zig");
+const gpu_mem = @import("gpu_mem.zig");
+const pool_class = @import("tensor/pool_class.zig");
 const launch_state = @import("server_state.zig");
 const bills_machine = @import("bills_machine.zig");
 const testing = std.testing;
@@ -711,11 +714,10 @@ pub fn expertStreamingGateBytes(resident_bytes: u64, cache_bytes: u64, fill_peak
 /// takes for it: the Qwen STQ 2.75 cut's 227 MiB of rows take 232.
 pub fn rerankCoarseBill(split: model_mod.ResidentSplit, config: *const model_mod.ModelConfig, mtp_on: bool, coarse_bits: u32) u64 {
     if (!mtp_on or split.mtp == 0 or coarse_bits == 0 or split.stq_head) return 0;
-    if (!@import("cooler_side.zig").onEngine(config))
+    if (!cooler_side.onEngine(config))
         return mtp_mod.rerankCoarseBytes(@intCast(config.vocab_size), @intCast(config.hidden_size), coarse_bits);
     const rows: u64 = config.vocab_size;
     const hidden: u64 = config.hidden_size;
-    const pool_class = @import("tensor/pool_class.zig");
     return pool_class.poolBytes(rows * hidden * coarse_bits / 8) + 2 * pool_class.poolBytes(rows * (hidden / 64) * 2);
 }
 
@@ -741,6 +743,604 @@ pub fn warmReach(config: *const model_mod.ModelConfig, chunk: u64) u64 {
 /// served warm needs `warm_need_bytes` (`warmNeedBytes`) free.
 pub fn streamedLoadRequirementBytes(resident_bytes: u64, cache_bytes: u64, fill_peak_bytes: u64, bounce_bytes: u64, warm_need_bytes: u64) u64 {
     return expertStreamingGateBytes(resident_bytes, cache_bytes, fill_peak_bytes, bounce_bytes) +| warm_need_bytes;
+}
+
+/// The one safety margin a Sushi Cooler bill carries, added once to its exact bytes: allocator granularity and the
+/// small tensors no term names. Fixed, since none of that scales with the context.
+pub const BILL_MARGIN_BYTES: u64 = bills_machine.DEFAULT_BILL_MARGIN_BYTES;
+
+/// The margin a request's or a chunk's bill adds: Cooler's one named margin; an MLX bill's net is inside its terms.
+pub fn billMargin(config: *const model_mod.ModelConfig) u64 {
+    return if (cooler_side.onEngine(config)) BILL_MARGIN_BYTES else 0;
+}
+
+/// The net the bill adds over its summed terms, in sixteenths (16 = none, 20 = the quarter). Sushi Cooler owns its
+/// memory, so its bill is the exact bytes plus `BILL_MARGIN_BYTES`, never a net.
+pub fn billUplift16ths(config: *const model_mod.ModelConfig, seq: u64) u64 {
+    if (cooler_side.onEngine(config)) return 16;
+    return fittedNet16ths(config, seq);
+}
+
+/// The net the fitted transient terms were measured under; a chunk's cost keeps it until those terms are exact.
+pub fn fittedNet16ths(config: *const model_mod.ModelConfig, seq: u64) u64 {
+    return if (config.longCtxGated() and seq <= MEASURED_NET_MAX_TOKENS) 16 else 20;
+}
+
+/// The bf16 copy a source FP8 linear dequantizes into when a forward is wider than its GEMV.
+pub fn fp8DequantScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
+    return archHook("fp8Scratch", u64, config, .{fwd}) orelse 0;
+}
+
+/// Bytes per (query, key) the QSA prefill holds for ONE live layer past the
+/// indexer budget: the `[S, kv]` bool mask, its additive copy for the sdpa
+/// arm, and the f32 indexer scores over kv/4 blocks (4 bytes/block = 1/key).
+const QSA_MASK_BYTES_PER_KEY: u64 = 4;
+
+/// qwen4_exp sparse attention materializes a `[S, kv]` mask per layer that
+/// no envelope term models: 4096 x 25k keys = 410 MB, and a tight box met it
+/// as a Metal OOM at 25k+. Zero for every arch without an indexer. The sizer
+/// bills it at kv = chunk (no prompt yet); the admission guard at the real
+/// prompt length.
+pub fn qsaMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) u64 {
+    if (config.indexer_budget == 0) return 0;
+    // Prefill widths gather by block index (row-chunked score sheet, no
+    // [S, kv] mask); decode/verify widths still build the dense mask.
+    if (archHook("gatheredMaskBytes", u64, config, .{ fwd, kv })) |bytes| return bytes;
+    const mask = QSA_MASK_BYTES_PER_KEY * fwd * kv;
+    return if (cooler_side.onEngine(config)) mask else mask * 5 / 4;
+}
+
+/// Bytes per prefill row an EXL3 MoE layer holds at its down projection (`rate_groups.moePrefill`), f16 over every
+/// sorted row: the gate and up inputs, the gate, up and SwiGLU planes, and the down plane, each as tall as every
+/// sorted row. MLX, or a streamed bank, holds a down plane per pool and their combine where there is more than one;
+/// a streamed bank serves a group as two pools.
+pub fn rateGroupedPrefillBytesPerRow(config: *const model_mod.ModelConfig) u64 {
+    if (config.expert_layout != .exl3_k4) return 0;
+    const groups: u64 = config.expert_rate_groups;
+    const pools: u64 = if (config.expert_streaming) @min(2 * groups, sushi_exl3.group_layout.max_groups) else groups;
+    // On the engine a resident bank's groups write one plane (`rate_groups.groupedGemm`); a streamed bank's are planes.
+    const one_plane = cooler_side.onEngine(config) and !config.expert_streaming;
+    const down: u64 = if (one_plane or pools == 1) 1 else pools + 1;
+    const top_k: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
+    const h: u64 = config.hidden_size;
+    const i: u64 = config.moe_intermediate_size;
+    if (sushi_exl3.kernels.int8MoeActive() and @rem(h, 128) == 0 and @rem(i, 128) == 0) {
+        return top_k * (2 * (h + h / 32) + down * h * 2 + 2 * i * 2 + (i + i / 32));
+    }
+    return top_k * 2 * (h * (2 + down) + 3 * i);
+}
+
+pub fn prefillFfnWidth(config: *const model_mod.ModelConfig) u64 {
+    const per_tok: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
+    const moe_w: u64 = @as(u64, config.moe_intermediate_size) * per_tok +
+        config.shared_expert_intermediate_size;
+    const dense_w: u64 = if (config.intermediate_size_declared) config.intermediate_size else 0;
+    const w = @max(dense_w, moe_w);
+    return if (w > 0) w else config.intermediate_size;
+}
+
+/// Whether `affine_int8_nax` is enabled and supported on the active hardware.
+pub fn affineInt8NaxAvailable() bool {
+    return @import("affine_int8_nax.zig").enabled() and @import("nax_gate.zig").verifyQmmNaxAvailable();
+}
+
+/// Widest input dimension of any dense affine projection that may enter `affine_int8_nax`.
+pub fn maxDenseAffineInDim(config: *const model_mod.ModelConfig) u64 {
+    if (config.affine_prefill.scanned) return config.affine_prefill.max_int8_dense_in;
+    const hidden: u64 = config.hidden_size;
+    const hc_dim: u64 = if (config.hc_count > 1) @as(u64, config.hc_count) *| hidden else 0;
+    const gdn_out_dim: u64 = @as(u64, config.linear_num_value_heads) *| @as(u64, config.linear_value_head_dim);
+    const heads: u64 = config.num_attention_heads;
+    const attn_o_dim: u64 = heads *| @as(u64, config.head_dim);
+    const attn_v_dim: u64 = heads *| @as(u64, config.v_head_dim);
+    const attn_gv_dim: u64 = heads *| @as(u64, config.global_v_head_dim);
+    return @max(
+        @max(hidden, prefillFfnWidth(config)),
+        @max(@max(hc_dim, gdn_out_dim), @max(attn_o_dim, @max(attn_v_dim, attn_gv_dim))),
+    );
+}
+
+/// Whether `affine_int8_nax` handles every affine projection of this model on the active machine,
+/// unpacking weights in threadgroup SRAM with zero decoded BF16 weight matrix.
+pub fn affineInt8NaxCoversConfig(config: *const model_mod.ModelConfig) bool {
+    const affine_int8 = @import("affine_int8_nax.zig");
+    if (!affineInt8NaxAvailable() or config.affine_prefill.has_dq_fallback) return false;
+    if (config.affine_prefill.scanned) return config.affine_prefill.has_int8_dense;
+    return config.quant_mode == .affine and affine_int8.covers(config.quant_bits, config.quant_group_size);
+}
+
+/// Quantized activation scratch (`xq` + `xs`, plus grouped MoE `offsets`) held by
+/// `affine_int8_nax` on NAX-eligible prefill forwards (`fwd >= MIN_M`).
+pub fn affineInt8ScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
+    const affine_int8 = @import("affine_int8_nax.zig");
+    if (!affineInt8NaxAvailable()) return 0;
+
+    var dense_possible = false;
+    var moe_possible = false;
+    var dense_in: u64 = 0;
+    var moe_in: u64 = 0;
+
+    if (config.affine_prefill.scanned) {
+        dense_possible = config.affine_prefill.has_int8_dense;
+        moe_possible = config.affine_prefill.has_int8_moe;
+        dense_in = config.affine_prefill.max_int8_dense_in;
+        moe_in = config.affine_prefill.max_int8_moe_in;
+    } else {
+        const base_int8 = (config.quant_mode == .affine and affine_int8.covers(config.quant_bits, config.quant_group_size)) or config.affine_prefill.has_int8_dense;
+        dense_possible = base_int8;
+        moe_possible = base_int8 and config.isMoe() and !config.expert_streaming and config.expert_layout != .exl3_k4;
+        if (dense_possible) dense_in = maxDenseAffineInDim(config);
+        if (moe_possible) moe_in = @max(@max(@as(u64, config.hidden_size), @as(u64, config.expert_hidden)), @as(u64, config.moe_intermediate_size));
+    }
+
+    const dense_gs: u32 = if (config.affine_prefill.scanned)
+        (if (config.affine_prefill.min_int8_dense_gs != 0) config.affine_prefill.min_int8_dense_gs else 64)
+    else if (config.quant_mode == .affine and config.quant_group_size == 128 and !config.affine_prefill.has_int8_gs64)
+        128
+    else
+        64;
+    const moe_gs: u32 = if (config.affine_prefill.scanned)
+        (if (config.affine_prefill.min_int8_moe_gs != 0) config.affine_prefill.min_int8_moe_gs else 64)
+    else if (config.quant_mode == .affine and config.quant_group_size == 128 and !config.affine_prefill.has_int8_gs64)
+        128
+    else
+        64;
+
+    var bytes: u64 = 0;
+    if (dense_possible and fwd >= affine_int8.MIN_M and dense_in >= dense_gs) {
+        bytes +|= affine_int8.scratchBytesForGroup(fwd, dense_in, dense_gs);
+    }
+    if (moe_possible and config.num_experts > 0 and moe_in >= moe_gs) {
+        const top_k: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
+        const sorted_rows = fwd *| top_k;
+        if (sorted_rows >= 64 and sorted_rows / @as(u64, config.num_experts) >= affine_int8.GATHER_MIN_AVG_ROWS) {
+            bytes +|= affine_int8.groupedScratchBytesForGroup(sorted_rows, moe_in, config.num_experts, moe_gs);
+        }
+    }
+    return bytes;
+}
+
+/// What a warm turn already holds. A RAM hot-cache restore hands the slot the entry's KV
+/// buffers without allocating another copy, so `available` is already net of them and
+/// billing them again refused a 786k warm turn whose own entry was resident. KV only: the
+/// QSA history is privatised on restore. Credited only while the prefix fits the destination
+/// capacity (a grow allocates a fresh buffer beside the protected entry).
+pub const WarmPrefix = struct {
+    /// Prompt rows the hot cache restored. 0 = cold.
+    matched_tokens: u64 = 0,
+    /// Tokens of capacity the restored buffers hold (`KVCache.residentCapacityTokens`). The
+    /// connection thread passes 0 and defers the warm decision to the inference thread.
+    capacity_tokens: u64 = 0,
+    /// Did the restore check out its entry (`prefix_cache.upFrontTakeEligible`, or `checkoutRestored`)? A shared restore
+    /// is copied whole by the first append, so crediting it is an under-bill.
+    will_donate: bool = false,
+    mtp_on: bool = false,
+    /// KDA checkpoints a GLM request keeps for the prefix cache. Only the inference thread's
+    /// admission pass bills them, and it keeps fewer rather than refuse.
+    checkpoints: u32 = 0,
+    /// The prefill moves each checkpoint to SSD as it is produced and frees the RAM copy, so at most
+    /// `glm5_prefix.checkpoint_ram_held` states are in RAM at once.
+    released: bool = false,
+    /// The request takes a thought point mid-decode: one more checkpoint state, held to its commit.
+    thought: bool = false,
+
+    /// Rows of KV this request will not allocate: the capacity of the buffers it takes over, which it writes in place
+    /// past the rows it shares (a partial take's too: the record drops the rows past its keep, the slot keeps the
+    /// buffers), up to its reservation. The cache bills those buffers until the slot ends. The grow's own cost is
+    /// `reserved - credited` plus `PrefillRequestTerms.grow_coexist_bytes`. `will_donate` gates the whole credit.
+    pub fn creditedRows(self: WarmPrefix, reserved: u64) u64 {
+        if (!self.will_donate) return 0;
+        if (self.matched_tokens == 0) return 0;
+        return @min(self.capacity_tokens, reserved);
+    }
+
+    /// Does this append grow the buffers at all? The per-layer grow fires on `offset + new_len
+    /// > capacity`; a reservation above the prompt allocates nothing by itself.
+    pub fn grows(self: WarmPrefix, seq: u64) bool {
+        if (!self.will_donate or self.matched_tokens == 0) return false;
+        return seq > self.capacity_tokens;
+    }
+
+    /// Does the reservation outgrow restored buffers that hold the whole prompt? Then no append
+    /// in the prefill grows them; `KVCache.growToReservation` does, before the first chunk.
+    pub fn decodeOutgrows(self: WarmPrefix, seq: u64, reserved: u64) bool {
+        if (self.matched_tokens == 0) return false;
+        return seq <= self.capacity_tokens and reserved > self.capacity_tokens;
+    }
+};
+
+/// Whether a request's bill holds the MTP head's cache: it runs MTP, or MTP is forced and no DFlash2 drafter outranks it.
+pub fn headBilled(config: *const model_mod.ModelConfig, warm: WarmPrefix) bool {
+    return warm.mtp_on or (forceMtpFor(config) and !config.dflash.loaded);
+}
+
+/// Rows a speculative round writes past the reply's last row: the drafts of its widest verify, the MTP head's depth or
+/// a block drafter's block less its anchor. The trunk's cache, its history and the head's grow to them.
+pub fn speculativeRowsPastEnd(config: *const model_mod.ModelConfig, warm: WarmPrefix) u64 {
+    if (headBilled(config, warm)) return mtp_mod.MAX_DEPTH;
+    if (config.dflash.loaded and !arch_config.fact(config, "own_dflash_bill")) return @import("sampler_draw.zig").max_rows - 1;
+    return 0;
+}
+
+/// The checkpoint state a thinking request holds past its prefill's, for the arch that takes one.
+pub fn thoughtPointBytes(config: *const model_mod.ModelConfig, warm: WarmPrefix) u64 {
+    return archHook("thoughtPoint", u64, config, .{warm}) orelse 0;
+}
+
+/// The most checkpoint states a request holds at once when its arch runs an SSD tier; null = every one stays in RAM.
+pub fn ssmResidentCap(config: *const model_mod.ModelConfig) ?u64 {
+    return archHook("residentCheckpointCap", u64, config, .{});
+}
+
+/// The recurrent states a speculative round's capture keeps past the new state, by the arch's rule.
+pub fn roundCaptureBytes(config: *const model_mod.ModelConfig) u64 {
+    return (archHook("roundCaptureStates", u64, config, .{}) orelse 0) *| config.ssmCheckpointBytes();
+}
+
+/// On a Cooler load each cache buffer is held at its pool size class: at least a 16 KiB page for small buffers
+/// (`pool_class.poolBytes`) and at most a sixteenth over its bytes for multi-buffer sums or large buffers.
+pub fn pooledCacheBytes(config: *const model_mod.ModelConfig, bytes: u64) u64 {
+    if (!cooler_side.onEngine(config)) return bytes;
+    const class_bytes: u64 = if (std.math.cast(usize, bytes)) |n|
+        pool_class.poolBytes(n)
+    else
+        bytes;
+    return @max(bytes +| bytes / 16, class_bytes);
+}
+
+/// Tokens of cache capacity a request reserves at admission (prompt + generation + one chunk
+/// of slack); `KVCache.reserve_tokens` allocates it on the first grow so the prefill never
+/// runs a second grow. The guard and the allocator are the same number by construction.
+pub fn reservedCacheTokens(seq: u64, max_tokens: u64, chunk: u64, ctx: u64) u64 {
+    return trunk.KVCache.reservedTokens(seq, max_tokens, chunk, ctx);
+}
+
+/// What the request asks of its cache's growth: its reservation and its last row. On Sushi Cooler the reservation is the
+/// last row (`prefill_plan.reservedPrefillTokens`), whatever the prompt; on MLX a long prompt's prompt, reply and a chunk,
+/// a shorter one of several chunks its own length. The one hold `cacheCapacityTokens` and `decodeRegrowBytesAt` price.
+pub fn requestHold(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, chunk: u64, ctx: u64, past_end: u64) trunk.Hold {
+    const reserves = config.reservesKvCapacity();
+    // An empty request still runs a one-row forward, and every hold names an end (`trunk.Hold`).
+    const end = @max(trunk.KVCache.requestEnd(seq, max_tokens, ctx, past_end), seq, 1);
+    if (reserves and cooler_side.onEngine(config)) return .{ .reserve = end, .end = end };
+    const long = if (reserves) reservedCacheTokens(seq, max_tokens, chunk, ctx) else 0;
+    return .{
+        .reserve = if (long > 0) long else if (reserves and seq > chunk) seq else 0,
+        .end = end,
+    };
+}
+
+/// The bytes one row takes in each buffer of attention layer `li`'s cache, at `kv_bits`: K and V (codes), then the BF16
+/// scales and biases of each group of 64 (`kvBytesPerTokenAtBits`).
+pub fn layerBufferRowBytes(config: *const model_mod.ModelConfig, li: u32, kv_bits: u64) [4]u64 {
+    const k: u64 = @as(u64, config.layerKVHeads(li)) * config.layerHeadDim(li) * 2;
+    const v: u64 = @as(u64, config.layerKVHeads(li)) * config.layerVHeadDim(li) * 2;
+    return if (kv_bits >= 16) .{ k, v, 0, 0 } else .{ k * kv_bits / 16, v * kv_bits / 16, k / 64, v / 64 };
+}
+
+/// Tokens of capacity a request's cache holds by its last row (`KVCache.heldRows` at the request's end, the bound every
+/// grow lands under from any start, restored or cold): its reservation (a long prompt's prompt, reply and a chunk; a
+/// shorter one of several chunks its own length, `prefill_plan.reservedPrefillTokens`), else the prompt, its reply and
+/// the `past_end` rows a speculative round writes past the reply's last (`speculativeRowsPastEnd`). Null `paged_bits`:
+/// the QSA history, which grows on the policy alone in pooled rows. What the bill and the commit count.
+pub fn cacheCapacityTokens(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, chunk: u64, ctx: u64, past_end: u64, paged_bits: ?u64) u64 {
+    return cacheCapacityTokensForHold(config, requestHold(config, seq, max_tokens, chunk, ctx, past_end), paged_bits);
+}
+
+pub fn cacheCapacityTokensForHold(config: *const model_mod.ModelConfig, hold: trunk.Hold, paged_bits: ?u64) u64 {
+    const KV = trunk.KVCache;
+    // The QSA history grows in pooled rows of `indexer_compress_ratio` tokens (`qsaKeyAppendPlan`).
+    const ratio: u64 = @max(config.indexer_compress_ratio, 1);
+    const kv_bits = paged_bits orelse return KV.heldRows(0, (hold.end +| ratio - 1) / ratio, hold.per(ratio), &.{}) *| ratio;
+    if (cooler_side.onEngine(config)) return KV.heldRows(0, hold.end, hold, &.{});
+    var most: u64 = KV.heldRows(0, hold.end, hold, &.{});
+    var seen: [4][4]u64 = undefined;
+    var n_seen: usize = 0;
+    var li: u32 = 0;
+    while (li < config.num_hidden_layers) : (li += 1) {
+        if (!config.isGlobalLayer(li)) continue;
+        const parts = layerBufferRowBytes(config, li, kv_bits);
+        var dup = false;
+        for (seen[0..n_seen]) |p| if (std.mem.eql(u64, &p, &parts)) {
+            dup = true;
+            break;
+        };
+        if (dup) continue;
+        if (n_seen < seen.len) {
+            seen[n_seen] = parts;
+            n_seen += 1;
+        }
+        most = @max(most, KV.heldRows(0, hold.end, hold, &parts));
+    }
+    return most;
+}
+
+/// A buffer of `row` bytes a row that must still grow after the prompt's prefill rebuilds, at its last regrow, a buffer of its
+/// final capacity from its old rows and a zero tail; none where the prompt's capacity holds the request's last row. `grid`:
+/// the page grid its rows land on (none: any rows).
+pub fn lastRegrowBytes(config: *const model_mod.ModelConfig, start: u64, seq: u64, hold: trunk.Hold, grid: []const u64, row: u64) u64 {
+    const KV = trunk.KVCache;
+    if (KV.heldRows(start, seq, hold, grid) >= hold.end) return 0;
+    return pooledCacheBytes(config, KV.heldRows(0, hold.end, hold, grid) *| row);
+}
+
+/// What a decode step that passes the cap of a ringed arch's sliding layers holds beside their live rings: every layer's ring
+/// grows past its cap by the cache's rule, then compacts into a fresh ring of its cap that the kept rows are copied into, in
+/// the one graph of the forward, so the old ring, the grown buffer, the fresh ring, the kept rows and the row the step appends
+/// are alive at once, less the live ring they settle to. The most MLX can hold: it frees a layer's old rings as its command buffers complete. Each
+/// step passes the cap again, so a ringed arch bills it at every prompt; zero for an arch that rings nothing.
+pub fn ringCompactionBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
+    const rows = config.swaRingTokens();
+    if (rows == 0) return 0;
+    const KV = trunk.KVCache;
+    // The old ring, the grown buffer (the row the step appends is in it), the fresh ring and the kept rows, and the appended row's own rows.
+    const alive = rows +| KV.nextCapacityPolicy(@intCast(rows), @intCast(rows + 1)) +| KV.ringKeep(config.sliding_window) +| 1;
+    return kvBytesPerTokenAtBits(config.swaRingBytes(), kv_bits) / rows *| alive;
+}
+
+/// What a decode step's regrow holds past the grown cache the request's storage prices at its last row (`cacheStorageAt`),
+/// given the request's effective context `ctx`.
+pub fn decodeRegrowBytesAt(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, ctx: u64, warm: WarmPrefix) u64 {
+    if (!config.reservesKvCapacity()) return 0;
+    const hold = requestHold(config, seq, max_tokens, chunk, ctx, speculativeRowsPastEnd(config, warm));
+    const head = headBilled(config, warm);
+    const head_bits = if (head) archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config) else 0;
+    return decodeRegrowBytesForHold(config, seq, kv_bits, warm, hold, head, head_bits);
+}
+
+pub fn decodeRegrowBytesForHold(config: *const model_mod.ModelConfig, seq: u64, kv_bits: u64, warm: WarmPrefix, hold: trunk.Hold, head: bool, head_bits: u64) u64 {
+    if (!config.reservesKvCapacity()) return 0;
+    const start = if (warm.matched_tokens > 0) warm.capacity_tokens else 0;
+    var most: u64 = ringCompactionBytes(config, kv_bits);
+    // `pagedRows(rows, grid) >= rows`, so once the unpaged policy already holds `hold.end`, every buffer's regrow is 0.
+    if (hold.end > 0 and trunk.KVCache.heldRows(start, seq, hold, &.{}) >= hold.end) return most;
+    // The head's cache grows inside its forward's graph, which keeps every buffer's old copy and tail beside the new; it holds
+    // the shape of the trunk's first attention layer. The two never coexist: the trunk's grows ahead of its forward.
+    var head_row: u64 = if (head) mtpHeadKvBytesPerToken(config) else 0;
+    const on_engine = cooler_side.onEngine(config);
+    var last: ?[4]u64 = null;
+    var li: u32 = 0;
+    while (li < config.num_hidden_layers) : (li += 1) {
+        if (!config.isKvPerTokenLayer(li)) continue;
+        const parts = layerBufferRowBytes(config, li, kv_bits);
+        if (head_row > 0) {
+            const head_parts = layerBufferRowBytes(config, li, head_bits);
+            most = @max(most, lastRegrowBytes(config, start, seq, hold, if (on_engine) &.{} else &head_parts, head_row));
+            head_row = 0;
+        }
+        if (last) |p| if (std.mem.eql(u64, &p, &parts)) continue;
+        last = parts;
+        most = @max(most, lastRegrowBytes(config, start, seq, hold, if (on_engine) &.{} else &parts, std.mem.max(u64, &parts)));
+    }
+    return most;
+}
+
+/// The pooled QSA banks a commit copies into its checkpoint for a history of `keep_rows` rows (the blocks
+/// `ssm_cache.truncatePooled` keeps), a bank per layer, each at the pool's size class. Zero where the arch keeps no such history.
+pub fn commitQsaCopyBytes(config: *const model_mod.ModelConfig, keep_rows: u64) u64 {
+    return commitQsaCopyBytesFor(config, keep_rows, false);
+}
+
+pub fn commitQsaCopyBytesFor(config: *const model_mod.ModelConfig, keep_rows: u64, with_head: bool) u64 {
+    const trunk_banks: u64 = if (config.qsaHistoryBytesPerToken() > 0) config.attnCacheLayerCount() else 0;
+    const head_banks: u64 = if (with_head and config.indexer_head_dim > 0) 1 else 0;
+    const banks: u64 = @max(trunk_banks, head_banks);
+    if (banks == 0) return 0;
+    // `keptPooledBlocks` in u64: the max-context search asks rows past a c_int.
+    const blocks: u64 = keep_rows / @max(config.indexer_compress_ratio, 1);
+    return banks *| pooledCacheBytes(config, blocks *| config.qsaPooledRowBytes());
+}
+
+/// What a Sushi Cooler request's commit holds past the state it has, at its dearest copy, given effective context `ctx`.
+/// Nothing on MLX, which commits the capacity it holds.
+pub fn commitTrimBytesAt(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, ctx: u64, warm: WarmPrefix) u64 {
+    if (!config.reservesKvCapacity() or !cooler_side.onEngine(config)) return 0;
+    const hold = requestHold(config, seq, max_tokens, chunk, ctx, speculativeRowsPastEnd(config, warm));
+    const head = headBilled(config, warm);
+    const head_bits = if (head) archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config) else 0;
+    return commitTrimBytesForHold(config, kv_bits, hold, head, head_bits);
+}
+
+pub fn commitTrimBytesForHold(config: *const model_mod.ModelConfig, kv_bits: u64, hold: trunk.Hold, head_init: bool, head_bits: u64) u64 {
+    if (!config.reservesKvCapacity() or !cooler_side.onEngine(config)) return 0;
+    const rows = trunk.KVCache.heldRows(0, hold.end, hold, &.{}) -| 1;
+    var head = head_init;
+    var widest: u64 = 0;
+    var li: u32 = 0;
+    while (li < config.num_hidden_layers) : (li += 1) {
+        if (!config.isKvPerTokenLayer(li)) continue;
+        widest = @max(widest, std.mem.max(u64, &layerBufferRowBytes(config, li, kv_bits)));
+        if (head) {
+            widest = @max(widest, std.mem.max(u64, &layerBufferRowBytes(config, li, head_bits)));
+            head = false;
+        }
+    }
+    const qsa_head = head_init and mtpHeadQsaRingBytes(config) > 0;
+    return @max(pooledCacheBytes(config, rows *| widest), commitQsaCopyBytesFor(config, hold.end, qsa_head));
+}
+
+/// The per-token storage of a request's cache at the rows it holds by its last (`cacheCapacityTokens`), each buffer at
+/// the pool's size class: what the bill prices and what admission commits (`cacheCommitBytesAt`) are these terms.
+pub const CacheStorage = struct {
+    rows: u64,
+    kv: u64,
+    /// The out-of-cache history (`statePerTokenBilled`) and, where the head is billed, the head's.
+    state: u64,
+    head_kv: u64,
+    /// What a decode regrow of the KV holds past the cache at its last row (`decodeRegrowBytesAt`).
+    regrow: u64,
+};
+
+pub fn cacheStorageAt(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, ctx: u64, warm: WarmPrefix) CacheStorage {
+    const past = speculativeRowsPastEnd(config, warm);
+    const hold = requestHold(config, seq, max_tokens, chunk, ctx, past);
+    const head = headBilled(config, warm);
+    const head_bits = if (head) archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config) else 0;
+    const kv_per_tok = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
+    return cacheStorageForHold(config, seq, kv_bits, warm, hold, head, head_bits, kv_per_tok);
+}
+
+pub fn cacheStorageForHold(config: *const model_mod.ModelConfig, seq: u64, kv_bits: u64, warm: WarmPrefix, hold: trunk.Hold, head: bool, head_bits: u64, kv_per_tok: u64) CacheStorage {
+    // Each buffer grows on its own steps: the KV and the head's on MLX's page grid at their bits, the history on the policy.
+    const rows = @max(cacheCapacityTokensForHold(config, hold, kv_bits), seq);
+    const head_state: u64 = if (head) mtpHeadStateBytesPerToken(config) else 0;
+    const state_per_tok = statePerTokenBilled(config) +| head_state;
+    const state_rows = if (state_per_tok > 0) @max(cacheCapacityTokensForHold(config, hold, null), seq) else 0;
+    const head_kv_per_tok: u64 = if (head) mtpHeadKvBytesPerToken(config) else 0;
+    const head_rows = if (head_kv_per_tok > 0)
+        (if (head_bits == kv_bits) rows else @max(cacheCapacityTokensForHold(config, hold, head_bits), seq))
+    else
+        0;
+    return .{
+        .rows = rows,
+        .kv = pooledCacheBytes(config, rows *| kv_per_tok),
+        .state = if (state_per_tok > 0) pooledCacheBytes(config, state_rows *| state_per_tok) else 0,
+        .head_kv = if (head_kv_per_tok > 0) pooledCacheBytes(config, head_rows *| head_kv_per_tok) else 0,
+        .regrow = decodeRegrowBytesForHold(config, seq, kv_bits, warm, hold, head, head_bits),
+    };
+}
+
+/// What a request commits at admission where its arch's bill opts in (`commitsCache`), given effective context `ctx`:
+/// its cache's storage as its bill prices it (`cacheStorageAt`), the MTP head's where the request runs it.
+pub fn cacheCommitBytesAt(config: *const model_mod.ModelConfig, prompt_len: u64, max_tokens: u64, kv_bits: u64, chunk: u64, ctx: u64, mtp_on: bool) u64 {
+    const st = cacheStorageAt(config, prompt_len, max_tokens, kv_bits, chunk, ctx, .{ .mtp_on = mtp_on });
+    return st.kv +| st.state +| st.head_kv;
+}
+
+/// The rows each cache buffer is regrown to when a chunk of `width` rows at `kv_len` passes what the cache holds (`room`):
+/// the allocators' own growth rule (`KVCache.heldRows`), the KV's in tokens and the history's in rows of
+/// `indexer_compress_ratio` tokens, as tokens. 0 where the buffer has the rows already, or where the request's commit holds them.
+const ChunkGrowth = struct { kv_rows: u64, state_rows: u64 };
+
+fn chunkGrowth(config: *const model_mod.ModelConfig, width: u64, kv_len: u64, room: trunk.Room) ChunkGrowth {
+    const KV = trunk.KVCache;
+    const ratio: u64 = @max(config.indexer_compress_ratio, 1);
+    const end = kv_len +| width;
+    const kv_cap = kv_len +| room.kv_free;
+    const state_cap = (kv_len +| ratio - 1) / ratio +| room.state_free;
+    const state_need = (end +| ratio - 1) / ratio;
+    const state_hold = room.hold.per(ratio);
+    // A reserved request's admission commit (`cacheCommitBytesAt`) already holds the rows its reservation grows the cache
+    // to: only a regrow past them is the chunk's.
+    const kv_commit: u64 = if (room.hold.reserve > 0) KV.heldRows(0, room.hold.reserve, room.hold, &.{}) else 0;
+    const state_commit: u64 = if (room.hold.reserve > 0) KV.heldRows(0, state_hold.reserve, state_hold, &.{}) else 0;
+    const kv_rows = if (end <= kv_cap) 0 else KV.heldRows(kv_cap, end, room.hold, &.{});
+    const state_rows = if (state_need <= state_cap) 0 else KV.heldRows(state_cap, state_need, state_hold, &.{});
+    return .{
+        .kv_rows = if (kv_rows <= kv_commit) 0 else kv_rows,
+        .state_rows = if (state_rows <= state_commit) 0 else state_rows *| ratio,
+    };
+}
+
+/// What a chunk's rows add to the cache. On a Cooler load a buffer that outgrows its capacity is replaced by one of the
+/// rows the allocators' growth rule makes of it from the capacity it holds now (`room`), held at its pool size class
+/// (`pooledCacheBytes`) beside the old one, which the pool's in-use reading already counts: the whole new buffer is
+/// what the chunk takes. A cache with the rows to spare grows nothing.
+pub fn chunkGrowthBytes(config: *const model_mod.ModelConfig, kv_bits: u64, width: u64, kv_len: u64, room: trunk.Room) u64 {
+    // An arch whose rows are not the KV cache's grows them by its own rule, from the capacity it holds.
+    if (archHook("chunkGrowthBytes", u64, config, .{ kv_bits, width, kv_len, room })) |bytes| return bytes;
+    const kv_tok = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
+    const state_tok = statePerTokenBilled(config);
+    if (!cooler_side.onEngine(config)) return width *| (kv_tok +| state_tok);
+    const grown = chunkGrowth(config, width, kv_len, room);
+    return pooledCacheBytes(config, grown.kv_rows *| kv_tok) +| pooledCacheBytes(config, grown.state_rows *| state_tok);
+}
+
+/// The room a cache gives the chunk after the one `chunkGrowth` priced, which grew it to those rows: a cold cache's, which the
+/// policy alone grows (a reservation's rows are its commit's, which this does not walk).
+pub fn roomAfter(config: *const model_mod.ModelConfig, width: u64, kv_len: u64, room: trunk.Room) trunk.Room {
+    if (archHook("roomAfter", trunk.Room, config, .{ width, kv_len, room })) |after| return after;
+    const ratio: u64 = @max(config.indexer_compress_ratio, 1);
+    const grown = chunkGrowth(config, width, kv_len, room);
+    const end = kv_len +| width;
+    const kv_cap = if (grown.kv_rows > 0) grown.kv_rows else kv_len +| room.kv_free;
+    const state_cap = if (grown.state_rows > 0) grown.state_rows / ratio else (kv_len +| ratio - 1) / ratio +| room.state_free;
+    return .{ .kv_free = kv_cap -| end, .state_free = state_cap -| (end +| ratio - 1) / ratio, .hold = room.hold };
+}
+
+/// The decoder pools a prefill may still release for its working set (`ModelConfig.expert_borrow_bytes`); 0 where the arch lends none.
+pub fn borrowableBytes(config: *const model_mod.ModelConfig) u64 {
+    return @atomicLoad(u64, &config.expert_borrow_bytes, .monotonic);
+}
+
+/// What this model's next prefill takes its working set from: the pools it may still release and those already lent out
+/// of it, whose lessee it becomes (`leaseHolderHeadroomNow` counts them free). A request bill and a chunk's width cost
+/// net this out, and the live reading they are compared with holds the lent pools off (`promisedActive`): each pool is
+/// moved once.
+pub fn lendableBytes(config: *const model_mod.ModelConfig) u64 {
+    return borrowableBytes(config) +| @atomicLoad(u64, &config.expert_lent_bytes, .monotonic);
+}
+
+/// What an arch keeps parked beside its active bytes that no forward of it may take (DeepSeek's decode pool and the
+/// engine's free buffers); 0 elsewhere.
+fn parkedBytes(config: *const model_mod.ModelConfig, engine_free: u64) u64 {
+    return archHook("parkedBytes", u64, config, .{engine_free}) orelse 0;
+}
+
+/// One reading of the memory a forward, an encode or a pool's read-back may take now. `live` is the ceiling less the
+/// bytes in use, staged and parked; `reusable` the engine's free buffers `live` counted out as parked, which a forward
+/// or an encode under its own cap on the engine reuses before it asks for more (`reusableUnderCap`).
+pub const Headroom = struct {
+    live: u64,
+    reusable: u64 = 0,
+
+    /// What a forward or an encode of `need` bytes may take.
+    pub fn forNeed(self: Headroom, need: u64) u64 {
+        return self.live +| @min(self.reusable, need);
+    }
+
+    /// The bound a need is compared against: a need fits exactly when it is at most this (`forNeed`'s fixed point).
+    pub fn bound(self: Headroom) u64 {
+        return self.live +| self.reusable;
+    }
+};
+
+/// The ceiling less what is in use and staged, before an arch's parked bytes (`liveHeadroomFrom`).
+pub fn prefillHeadroomFrom(ceiling: u64, active: u64, staged_host: u64) u64 {
+    return ceiling -| active -| staged_host;
+}
+
+/// PURE half of `prefillHeadroomNow`.
+pub fn liveHeadroomFrom(config: *const model_mod.ModelConfig, ceiling: u64, active: u64, staged_host: u64, engine_free: u64) u64 {
+    return prefillHeadroomFrom(ceiling, active, staged_host) -| parkedBytes(config, engine_free);
+}
+
+/// PURE: the one `Headroom` every live check reads, over the readings.
+pub fn headroomFrom(config: *const model_mod.ModelConfig, ceiling: u64, active: u64, staged_host: u64, engine_free: u64) Headroom {
+    return .{
+        .live = liveHeadroomFrom(config, ceiling, active, staged_host, engine_free),
+        .reusable = archHook("reusableUnderCap", u64, config, .{engine_free}) orelse 0,
+    };
+}
+
+/// `headroomFrom` over the live readings, the lent decoder pools held off (`promisedActive`).
+pub fn headroomNow(config: *const model_mod.ModelConfig, staged_host: u64) Headroom {
+    const active_mem: usize = gpu_mem.activeBytes();
+    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config), staged_host, gpu_mem.engineFree());
+}
+
+/// The one reading that counts lent decoder pools free: their lessee's (DeepSeek's borrow, for its prefill's releases
+/// and its read-back), and only its OWN (`ModelConfig.expert_lent_bytes`), whose own forwards take them back. Another
+/// model's stay in use, as for every promise.
+pub fn leaseHolderHeadroomNow(config: *const model_mod.ModelConfig) Headroom {
+    const active_mem: usize = gpu_mem.activeBytes();
+    const own = @atomicLoad(u64, &config.expert_lent_bytes, .monotonic);
+    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config) -| own, 0, gpu_mem.engineFree());
+}
+
+/// What admission compares a request's bill against: the live headroom, plus the parked bytes the bill holds itself
+/// (an arch's `billedParkedBytes`: DeepSeek's decode pool on MLX, none on Cooler) and the engine's free buffers its
+/// forwards reuse under their caps (`Headroom.bound`), so admission and every live check read one number.
+pub fn admissionAvailableFor(config: *const model_mod.ModelConfig, ceiling: u64, active: u64, engine_free: u64) u64 {
+    const billed = archHook("billedParkedBytes", u64, config, .{}) orelse 0;
+    const reusable = archHook("reusableUnderCap", u64, config, .{engine_free}) orelse 0;
+    return admissionAvailable(ceiling, active) -| (parkedBytes(config, engine_free) -| billed -| reusable);
+}
+
+/// What a context is priced against at a reading (`memoryContextAtChunk`, an arch's `requestBillContextUpper`): admission's
+/// own available with no engine buffer free, the least it reads at that ceiling, less the cache's share.
+pub fn contextBudget(config: *const model_mod.ModelConfig, ceiling: u64, active: u64) u64 {
+    return admissionAvailableFor(config, ceiling, active, 0) -| ctxCacheShare(ceiling, active, ctxSizingCacheReserve(config));
 }
 
 test "effectiveSsmCheckpointStride: zero capacity disables both tiers, RAM-off preserves disk" {
@@ -1200,4 +1800,106 @@ test "settings precedence: the SSD ask names who set it" {
         try testing.expectEqual(r.explicit, ask.explicit());
         try testing.expectEqualStrings(r.name, ask.sourceName());
     }
+}
+
+test "prefillFfnWidth: a declared MoE width beats the struct default, which is only a fallback" {
+    const t = std.testing;
+    // DSV4's config ships NO intermediate_size at all, so the struct default
+    // (15360) was billed as though declared. The width the config DOES state is
+    // top_k(6) x moe_intermediate(2048) — a chunk gathers that many expert rows
+    // per token, so billing the bare 2048 would UNDER-bill 3x, and under-
+    // billing ends in an uncatchable Metal OOM rather than a 400.
+    var moe = model_mod.ModelConfig{};
+    moe.intermediate_size = 15360; // struct default, never seen in the JSON
+    moe.intermediate_size_declared = false;
+    moe.moe_intermediate_size = 2048;
+    moe.num_experts_per_tok = 6;
+    moe.shared_expert_intermediate_size = 0;
+    try t.expectEqual(@as(u64, 12288), prefillFfnWidth(&moe));
+
+    // The shared expert runs on every token too, so it adds rather than maxes.
+    var shared = moe;
+    shared.shared_expert_intermediate_size = 1024;
+    try t.expectEqual(@as(u64, 13312), prefillFfnWidth(&shared));
+
+    // A dense checkpoint is unaffected: no MoE width, declared ffn wins.
+    var dense = model_mod.ModelConfig{};
+    dense.intermediate_size = 13312;
+    dense.intermediate_size_declared = true;
+    dense.moe_intermediate_size = 0;
+    dense.num_experts_per_tok = 0;
+    try t.expectEqual(@as(u64, 13312), prefillFfnWidth(&dense));
+
+    // A checkpoint that DECLARES a dense ffn keeps the conservative @max — a
+    // hybrid with dense layers really does run the wider one.
+    var declared = moe;
+    declared.intermediate_size_declared = true;
+    try t.expectEqual(@as(u64, 15360), prefillFfnWidth(&declared));
+
+    // Declares nothing: the struct default is all we have, so it still wins.
+    var bare = model_mod.ModelConfig{};
+    bare.intermediate_size = 15360;
+    bare.intermediate_size_declared = false;
+    bare.moe_intermediate_size = 0;
+    bare.shared_expert_intermediate_size = 0;
+    try t.expectEqual(@as(u64, 15360), prefillFfnWidth(&bare));
+}
+
+test "a takeover's warm credit is the capacity it writes in place, up to the reservation, and a share's is none" {
+    const t = std.testing;
+    // The taken buffers hold the last turn's reservation past the rows this prompt shares: none of it is asked again.
+    const taken = WarmPrefix{ .matched_tokens = 2_985, .capacity_tokens = 3_840, .will_donate = true };
+    try t.expectEqual(@as(u64, 3_840), taken.creditedRows(4_096));
+    // A reservation inside the buffers is the whole credit.
+    try t.expectEqual(@as(u64, 3_500), taken.creditedRows(3_500));
+    const shared = WarmPrefix{ .matched_tokens = 2_985, .capacity_tokens = 3_840, .will_donate = false };
+    try t.expectEqual(@as(u64, 0), shared.creditedRows(4_096));
+    const cold = WarmPrefix{ .matched_tokens = 0, .capacity_tokens = 3_840, .will_donate = true };
+    try t.expectEqual(@as(u64, 0), cold.creditedRows(4_096));
+}
+
+test "BILL_MARGIN_BYTES stays unified with bills_machine.DEFAULT_BILL_MARGIN_BYTES and pooledCacheBytes covers pool size classes" {
+    try testing.expectEqual(bills_machine.DEFAULT_BILL_MARGIN_BYTES, BILL_MARGIN_BYTES);
+
+    var cooler_cfg = model_mod.ModelConfig{ .model_type = "hy_v4_flash" };
+    cooler_side.forTest(&cooler_cfg, true);
+    var mlx_cfg = model_mod.ModelConfig{ .model_type = "qwen3_moe" };
+    cooler_side.forTest(&mlx_cfg, false);
+
+    try testing.expectEqual(@as(u64, 0), pooledCacheBytes(&cooler_cfg, 0));
+    try testing.expectEqual(@as(u64, 0), pooledCacheBytes(&mlx_cfg, 0));
+
+    // Sub-256 KiB Cooler buffers must never under-bill their actual 16 KiB-paged pool size class, while
+    // large/multi-buffer totals retain their +1/16 headroom and MLX bills remain exact.
+    const samples = [_]u64{
+        1,
+        1024,
+        15_419,
+        15_420,
+        16_383,
+        16_384,
+        16_385,
+        66_560,
+        131_072,
+        131_073,
+        262_143,
+        262_144,
+        262_145,
+        1 << 20,
+        32 << 20,
+    };
+    var prev: u64 = 0;
+    for (samples) |bytes| {
+        const billed = pooledCacheBytes(&cooler_cfg, bytes);
+        const class_bytes: u64 = pool_class.poolBytes(@intCast(bytes));
+        try testing.expect(billed >= class_bytes);
+        try testing.expect(billed >= bytes +| bytes / 16);
+        try testing.expect(billed >= prev);
+        prev = billed;
+        try testing.expectEqual(bytes, pooledCacheBytes(&mlx_cfg, bytes));
+    }
+    try testing.expectEqual(@as(u64, 16_384), pooledCacheBytes(&cooler_cfg, 1));
+    try testing.expectEqual(@as(u64, 81_920), pooledCacheBytes(&cooler_cfg, 66_560));
+    try testing.expectEqual(@as(u64, (32 << 20) + ((32 << 20) / 16)), pooledCacheBytes(&cooler_cfg, 32 << 20));
+    try testing.expectEqual(std.math.maxInt(u64), pooledCacheBytes(&cooler_cfg, std.math.maxInt(u64)));
 }

@@ -9,6 +9,7 @@ const cooler_side = @import("cooler_side.zig");
 const model_mod = @import("model.zig");
 const model_settings = @import("model_settings.zig");
 const ledger_mod = @import("ledger.zig");
+const prefill_plan = @import("prefill_plan.zig");
 const launch_state = @import("server_state.zig");
 const bills_machine = @import("bills_machine.zig");
 const bills_policy = @import("bills_policy.zig");
@@ -294,6 +295,140 @@ pub fn ledgerDesiredBudgetFor(config: *const model_mod.ModelConfig, held_bytes: 
     const per_req = ledgerRequestBeforeLoad(config, ctx_tokens) orelse 0;
     return held_bytes +| ledgerBesideLoadBytesFor(config, arena_floor_bytes) +|
         @as(u64, @max(1, config.max_concurrent)) *| per_req;
+}
+
+/// Static-bill ledger warm request bill at `chunk`-row chunks; null for loads off the ledger.
+pub fn ledgerWarmRequestBill(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?u64 {
+    const t = ledgerTermsAt(config, kv_bits, chunk) orelse return null;
+    return t.at(bills_policy.warmReach(config, chunk));
+}
+
+/// Test seam: false makes the load-time pin the width again.
+pub var per_request_chunk_override: ?bool = null;
+
+pub fn perRequestPrefillChunkEnabled(config: *const model_mod.ModelConfig) bool {
+    if (!config.perRequestPrefillChunk()) return false;
+    return per_request_chunk_override orelse true;
+}
+
+/// Test seam: false turns the per-chunk adaptive width off.
+pub var adaptive_chunk_override: ?bool = null;
+
+/// The per-chunk adaptive width: subordinate to the per-request gate, and only where the bounds leave the width a
+/// choice: min == max pins it and turns widening off.
+pub fn adaptivePrefillChunkEnabled(config: *const model_mod.ModelConfig) bool {
+    // Arch first: the cheapest and most selective, and this runs once per chunk boundary.
+    if (!config.perRequestPrefillChunk()) return false;
+    if (!perRequestPrefillChunkEnabled(config)) return false;
+    const b = chunkBoundsOf(config);
+    if (b.min >= b.max) return false;
+    return adaptive_chunk_override orelse true;
+}
+
+/// The narrowest width a request can step down to on the per-request ladder: its floor. Null where the width is pinned
+/// (no ladder).
+pub fn perRequestFloorWidth(config: *const model_mod.ModelConfig) ?u32 {
+    if (!perRequestPrefillChunkEnabled(config)) return null;
+    return chunkBoundsOf(config).min;
+}
+
+/// The prefill width the load-time clamp reserves for: the ladder floor on an arch that
+/// re-bills its width per request (the load-time reserve is a promise to the first request
+/// only). A given min raises that floor; ungated archs keep the sizer's rung.
+pub fn clampReserveWidth(config: *const model_mod.ModelConfig, pinned_width: u32) u32 {
+    return perRequestFloorWidth(config) orelse pinned_width;
+}
+
+/// The widest rung a request may take.
+pub fn ladderTop(config: *const model_mod.ModelConfig) u32 {
+    return chunkBoundsOf(config).max;
+}
+
+/// The width one ladder rung forwards at. `long_ctx_gated = false` asks what the rung would be
+/// without the long-context gate, i.e. the width the load-time machine cap still bounds.
+pub fn rungWidth(config: *const model_mod.ModelConfig, seq: u64, rung: u32, long_ctx_gated: bool) u64 {
+    const b = chunkBoundsOf(config);
+    return @min(
+        @as(u64, prefill_plan.requestPrefillChunk(
+            config.prefillScoreHeadDim(),
+            config.num_attention_heads,
+            @intCast(seq),
+            config.has_sliding_window,
+            config.isMoe(),
+            long_ctx_gated,
+            rung,
+            checkpointStrideBase(config),
+            b.max_given,
+        )),
+        @as(u64, std.math.maxInt(u32)),
+    );
+}
+
+/// The width a ladder rung actually forwards at for this prompt.
+pub fn widthForRung(cfg: *const model_mod.ModelConfig, seq: u64, rung: u32) u32 {
+    return @intCast(rungWidth(cfg, seq, rung, cfg.longCtxGated()));
+}
+
+/// The widest width a served request's ladder forwards at a short prompt: the model's max, bounded as a request's rung
+/// is. A load's served warm takes this width, not the global default.
+pub fn widestServedRung(config: *const model_mod.ModelConfig) u32 {
+    if (config.static_prefill_chunk != 0) return config.static_prefill_chunk;
+    return @intCast(rungWidth(config, 1, chunkBoundsOf(config).max, config.longCtxGated()));
+}
+
+/// The width the max-context search prices a context at: the per-request floor, else the load's pin, else the max.
+pub fn sushiContextWidth(config: *const model_mod.ModelConfig, context: u32) u64 {
+    if (config.static_prefill_chunk != 0) return config.static_prefill_chunk;
+    const b = chunkBoundsOf(config);
+    const rung: u32 = perRequestFloorWidth(config) orelse
+        (if (config.pinned_prefill_chunk > 0) config.pinned_prefill_chunk else b.max);
+    return rungWidth(config, context, rung, config.longCtxGated());
+}
+
+/// The widest forward a request of `seq` tokens, `matched` of them restored, runs at `chunk` (`prefill_plan.widestForward`:
+/// the chunk loop's own cut, a tail it absorbs included), never under the chunk: the rows every forward-width term of
+/// its bill prices.
+pub fn requestForwardRows(config: *const model_mod.ModelConfig, seq: u64, chunk: u64, matched: u64) u64 {
+    // A fixed chunk merges no tail (`prefill_plan.chunkEndFor`).
+    if (config.static_prefill_chunk != 0) return @min(chunk, @max(seq, 1));
+    const widest = prefill_plan.widestForward(@intCast(seq -| matched -| 1), @intCast(@max(chunk, 1)), adaptivePrefillChunkEnabled(config));
+    return @max(@min(chunk, @max(seq, 1)), widest);
+}
+
+/// What a prefill's checkpoint stride covers at `chunk`: the chunk and the load's hold grid (`checkpointStrideBase`,
+/// `model_load.ssdHoldStride`), so a chunk narrower than the grid neither splits on its own boundaries nor takes a
+/// point the SSD tier would hold off its grid. Only a per-request loop that cannot widen (`widens` false) strides at
+/// its chunk alone.
+pub fn walkStrideBase(config: *const model_mod.ModelConfig, chunk: usize, widens: bool) usize {
+    if (perRequestPrefillChunkEnabled(config) and !widens) return chunk;
+    return @max(chunk, checkpointStrideBase(config));
+}
+
+/// The stride a prefill at `chunk` walks and checkpoints at from the launch's `stride` (`Generator.PrefillJob`), which
+/// every bill of its checkpoints mirrors; 0 when it takes none.
+pub fn walkStride(config: *const model_mod.ModelConfig, stride: usize, chunk: u64) u64 {
+    return prefill_plan.effectiveSsmCheckpointStride(stride, walkStrideBase(config, @intCast(chunk), adaptivePrefillChunkEnabled(config)));
+}
+
+/// Bytes of SSM checkpoints a prefill is still holding at its last chunk (~1.9 GB on a 36-layer
+/// GDN trunk, billed at zero before #353). Mirrors the prefill loop's stride. `matched` is the
+/// restored prefix: a warm prefill captures only over `seq - matched` (the entry's own
+/// checkpoints are already resident and merged, never re-allocated).
+pub fn retainedSsmCheckpointBytes(config: *const model_mod.ModelConfig, seq: u64, matched: u64, chunk: u64) u64 {
+    const per_cp = config.ssmCheckpointBytes();
+    const launch_stride = bills_policy.launchCheckpointStride(config);
+    if (per_cp == 0 or launch_stride == 0) return 0;
+    if (bills_policy.archHook("retainedCheckpoints", u64, config, .{ seq, matched })) |bytes| return bytes;
+    const stride: u64 = walkStride(config, launch_stride, chunk);
+    if (stride == 0) return 0;
+    // Stride-aligned capture positions in `(matched, seq]` plus the always-on end-of-prompt
+    // snapshot, the only capture a warm append shorter than one stride makes.
+    const span: u64 = seq -| @min(matched, seq);
+    var n: u64 = seq / stride -| @min(matched, seq) / stride;
+    if (prefill_plan.endSnapshotTaken(@intCast(span), matched > 0, prefill_plan.SSM_SNAPSHOT_BACKOFF)) n += 1;
+    if (launch_state.ssm_checkpoint_max > 0) n = @min(n, launch_state.ssm_checkpoint_max);
+    if (bills_policy.ssmResidentCap(config)) |cap| n = @min(n, cap);
+    return n * per_cp;
 }
 
 test "a load's width sits inside its bounds: the max caps the sizer, a given min it cannot hold refuses by name" {

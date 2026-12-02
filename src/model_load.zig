@@ -43,6 +43,8 @@ const arch_state = @import("arch/arch_state.zig");
 const tp = @import("tp.zig");
 const bills = @import("bills.zig");
 const bills_ledger = @import("bills_ledger.zig");
+const bills_policy = @import("bills_policy.zig");
+const bills_mlx = @import("bills_mlx.zig");
 const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const streaming_budget_mod = @import("streaming_budget.zig");
@@ -142,9 +144,9 @@ pub fn ssdHoldStride(config: *const ModelConfig, stride: u32) u32 {
     return settings.ssdHoldStride(config, stride);
 }
 
-/// Pre-load weight byte estimate for callers that still query `model_load`; new callers use `bills.gateEstimateBytes`.
+/// Pre-load weight byte estimate for callers that still query `model_load`; new callers use `bills_policy.gateEstimateBytes`.
 pub fn gateEstimateBytes(bytes_on_disk: ?u64, num_layers: u32, hidden_size: u32) u64 {
-    return bills.gateEstimateBytes(bytes_on_disk, num_layers, hidden_size);
+    return bills_policy.gateEstimateBytes(bytes_on_disk, num_layers, hidden_size);
 }
 
 /// Does the pack in `model_dir` ship the head its arch drafts with: Flash-Next's MTP head, MiMo's heads, DeepSeek's DSpark stages?
@@ -422,17 +424,17 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         {
             const mtp_for_fit = settings.mtpChoiceFor(params.mtp, params.config).on;
             const fit_need = streaming_budget_mod.expertStreamingFitNeed(params.config, 0, streaming_resident_bytes.?);
-            const min_want = @max(fit_need, bills.loadRequirementBytes(params.config, streaming_resident_bytes.?, mtp_for_fit, 0));
+            const min_want = @max(fit_need, bills_mlx.loadRequirementBytes(params.config, streaming_resident_bytes.?, mtp_for_fit, 0));
             const target_want: u64 = if (active_budget.mode == .total_memory and active_budget.bytes > 0)
                 @max(active_budget.bytes, min_want)
             else
-                min_want +| bills.ledgerBesideLoadBytes(params.config);
+                min_want +| bills_mlx.ledgerBesideLoadBytes(params.config);
             _ = cooler_lifecycle.cedeDonorsToFit(sch.allocator, sch.registry, params.entry.id, &txn, params.config, params.warmup_eager, target_want, min_want, true, donor_protect.hook());
         }
         if (params.expert_cache_fit_resolver) |fit| if (fit(params.config, streaming_resident_bytes.?)) |refused| {
             var refusal = refused.refusal;
             refusal.smaller_pack = settings.smallerPackOf(params.model_dir);
-            const ref_readings = bills_machine.FitReadings.nowForWithCedable(bills.ledgerArch(params.config), sch.registry.cedableLedgerBytes(params.entry.id));
+            const ref_readings = bills_machine.FitReadings.nowForWithCedable(bills_ledger.ledgerArch(params.config), sch.registry.cedableLedgerBytes(params.entry.id));
             if (active_budget.mode == .total_memory) {
                 const fits_t = if (planned_pack) |*pk| streaming_budget_mod.memoryBudgetThatFits(active_budget.tenths, pk, load_vision, 0, settings.mtpChoiceFor(params.mtp, params.config).on, ref_readings) else 0;
                 refusal.knob = .{ .memory_budget = .{ .tenths = active_budget.tenths, .fits_tenths = fits_t, .from_flag = active_budget.origin == .flag } };
@@ -494,12 +496,12 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         var serving = priced.serving;
         var needed = priced.needed;
         if (avail_bytes != null) {
-            const is_ledger = bills.ledgerArch(params.config);
+            const is_ledger = bills_ledger.ledgerArch(params.config);
             const want_preflight: u64 = if (is_ledger)
                 (if (params.config.expert_memory_budget_tenths > 0)
                     @max(streaming_budget_mod.memoryBudgetTenthsToBytes(params.config.expert_memory_budget_tenths), needed)
                 else
-                    @max(bills.ledgerDesiredBudget(params.config, weights_bytes), needed))
+                    @max(bills_mlx.ledgerDesiredBudget(params.config, weights_bytes), needed))
             else
                 needed;
             if (cooler_lifecycle.cedeDonorsToFit(sch.allocator, sch.registry, params.entry.id, &txn, params.config, params.warmup_eager, want_preflight, needed, false, donor_protect.hook())) {
@@ -542,12 +544,12 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 .total_ram = reader.readings.ceiling.total_ram,
                 .smaller_pack = settings.smallerPackOf(params.model_dir),
             };
-            const ref_readings = bills_machine.FitReadings.nowForWithCedable(bills.ledgerArch(params.config), sch.registry.cedableLedgerBytes(params.entry.id));
+            const ref_readings = bills_machine.FitReadings.nowForWithCedable(bills_ledger.ledgerArch(params.config), sch.registry.cedableLedgerBytes(params.entry.id));
             if (params.config.expert_streaming and active_budget.mode == .total_memory and active_budget.tenths > 0) {
                 const fits_t = if (planned_pack) |*pk| streaming_budget_mod.memoryBudgetThatFits(active_budget.tenths, pk, load_vision, weights_bytes -| planned_resident, mtp_on, ref_readings) else 0;
                 refusal.knob = .{ .memory_budget = .{ .tenths = active_budget.tenths, .fits_tenths = fits_t, .from_flag = active_budget.origin == .flag } };
             } else if (serving) |b| {
-                const maximum: u32 = if (avail < bills.loadRequirementBytes(params.config, weights_bytes, mtp_on, 0)) 0 else b.max_context;
+                const maximum: u32 = if (avail < bills_mlx.loadRequirementBytes(params.config, weights_bytes, mtp_on, 0)) 0 else b.max_context;
                 sch.registry.mutex.lockUncancelable(sch.io);
                 const context = model_registry_mod.MemoryContextRefusal{ .requested = b.requested_context, .maximum = maximum, .needed = needed, .available = avail, .kv_bits = b.kv_bits, .chunk = b.chunk, .smaller_pack = params.config.smaller_pack };
                 params.entry.memory_context_refusal = context;
@@ -606,7 +608,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     try weights_mod.bindTokenizerRuntime(params.config, params.tok, params.chat_config, xfm_ptr);
 
-    const kv_cache = bills.kvCacheForLaunch(params.config, params.kv_quant);
+    const kv_cache = bills_policy.kvCacheForLaunch(params.config, params.kv_quant);
     const load_ctx = model_settings.contextPick(sch.ctx_size_flag, params.config.overrides.ctx);
     var ctx_buf: [16]u8 = undefined;
     log.info("[kv-cache] {s} ({s}); ctx {s} ({s})\n", .{
@@ -663,7 +665,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const target: u64 = if (params.config.expert_memory_budget_tenths > 0)
             streaming_budget_mod.memoryBudgetTenthsToBytes(params.config.expert_memory_budget_tenths)
         else
-            bills.ledgerDesiredBudget(params.config, txn.engine_before.heldSince());
+            bills_mlx.ledgerDesiredBudget(params.config, txn.engine_before.heldSince());
         const shortfall = static_bill.budgetShortfall(txn.engine_before, target);
         if (shortfall > 0) _ = cooler_lifecycle.cedeDonorsIdleOnly(sch.registry, params.entry.id, &txn, shortfall);
     }
@@ -730,14 +732,14 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
 
     const bytes_resident: u64 = if (params.config.expert_streaming)
-        bills.expertStreamingGateBytes(
+        bills_policy.expertStreamingGateBytes(
             streaming_resident_bytes.?,
             params.config.expert_cache_bytes,
-            bills.loadStagingBytes(params.config, params.config.expert_fill_peak_bytes, params.config.expert_workspace_bytes),
+            bills_policy.loadStagingBytes(params.config, params.config.expert_fill_peak_bytes, params.config.expert_workspace_bytes),
             params.config.expert_bounce_bytes,
         )
     else
-        bills.residentWeightBytes(
+        bills_policy.residentWeightBytes(
             streaming_resident_bytes,
             entry.bytes_on_disk,
             if (streaming_resident_bytes == null and entry.bytes_on_disk == 0) streaming.modelDiskBytes(sch.io, params.model_dir) else 0,
@@ -771,7 +773,7 @@ fn applySyncedPrefillChunk(load_cfg: *ModelConfig, xfm_cfg: *ModelConfig, synced
     xfm_cfg.pinned_prefill_chunk = synced_chunk;
     xfm_cfg.interleave_prefill_chunk = interleave;
     if (load_cfg.static_ledger) |led| {
-        if (bills.ledgerTermsAt(load_cfg, bills.defaultKvBits(load_cfg), synced_chunk)) |terms| {
+        if (bills_ledger.ledgerTermsAt(load_cfg, bills_policy.defaultKvBits(load_cfg), synced_chunk)) |terms| {
             led.terms = terms;
         }
     }

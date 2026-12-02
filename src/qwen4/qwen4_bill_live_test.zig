@@ -2,6 +2,7 @@
 const bills = @import("../bills.zig");
 const bills_policy = @import("../bills_policy.zig");
 const bills_mlx = @import("../bills_mlx.zig");
+const bills_ledger = @import("../bills_ledger.zig");
 const bills_machine = @import("../bills_machine.zig");
 const bills_refusal = @import("../bills_refusal.zig");
 const fixtures = @import("../bills_fixtures_test.zig");
@@ -72,19 +73,19 @@ test "chooseRequestPrefillChunk: WIDEST that fits, at the boundary" {
     const kv_bits: u64 = 8;
     const seq: u64 = 300_000;
     const pin = cfg.pinned_prefill_chunk;
-    const floor_width: u32 = bills_mlx.widthForRung(&cfg, seq, bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1]);
+    const floor_width: u32 = bills_ledger.widthForRung(&cfg, seq, bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1]);
 
     var prev_width: u32 = 0;
     var distinct: usize = 0;
     for (bills_policy.PREFILL_CHUNK_LADDER) |rung| {
-        if (rung > bills_mlx.ladderTop(&cfg)) continue; // above the arch's start width
-        const width = bills_mlx.widthForRung(&cfg, seq, rung);
+        if (rung > bills_ledger.ladderTop(&cfg)) continue; // above the arch's start width
+        const width = bills_ledger.widthForRung(&cfg, seq, rung);
         if (width == prev_width) continue; // a rung this arch narrows onto a width already walked
         prev_width = width;
         distinct += 1;
         const bill = bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, width, .{});
         // A rung the long-context gate widened is taken only past its margin.
-        const needed = if (width > bills_mlx.rungWidth(&cfg, seq, rung, false))
+        const needed = if (width > bills_ledger.rungWidth(&cfg, seq, rung, false))
             bill * (100 + bills_mlx.PREFILL_WIDE_RUNG_MARGIN_PCT) / 100
         else
             bill;
@@ -115,8 +116,8 @@ test "chooseRequestPrefillChunk: the rung the gate widened clears its bill by th
     const narrow_bill = bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, 4096, .{});
     try t.expect(wide_bill > narrow_bill);
     // 8192 is a width only the gate offers: ungated, this rung forwards at 4096.
-    try t.expectEqual(@as(u32, 8192), bills_mlx.widthForRung(&cfg, seq, 8192));
-    try t.expectEqual(@as(u64, 4096), bills_mlx.rungWidth(&cfg, seq, 8192, false));
+    try t.expectEqual(@as(u32, 8192), bills_ledger.widthForRung(&cfg, seq, 8192));
+    try t.expectEqual(@as(u64, 4096), bills_ledger.rungWidth(&cfg, seq, 8192, false));
 
     // Only a given `--prefill-chunk-max 8192` offers the rung past the 4096 start width.
     const with_margin = wide_bill * (100 + bills_mlx.PREFILL_WIDE_RUNG_MARGIN_PCT) / 100;
@@ -174,10 +175,10 @@ test "chooseRequestPrefillChunk: the explicit flag caps it, the gate outranks it
     sr.launch = .{};
 
     // Kill switch: the load-time pin for every request.
-    bills_mlx.per_request_chunk_override = false;
-    defer bills_mlx.per_request_chunk_override = null;
+    bills_ledger.per_request_chunk_override = false;
+    defer bills_ledger.per_request_chunk_override = null;
     try t.expectEqual(pin, bills_mlx.chooseRequestPrefillChunk(&cfg, 300_000, 2048, kv_bits, roomy, pin, .{}));
-    bills_mlx.per_request_chunk_override = null;
+    bills_ledger.per_request_chunk_override = null;
 
     // Another arch keeps the load-time pin exactly.
     var other = fixtures.qwen4RequestTestConfig();
@@ -198,8 +199,8 @@ test "admission tries the ladder DOWN before refusing: a prompt that fits only a
     const kv_bits: u64 = 8;
     const seq: u64 = 384_000;
     const pin = cfg.pinned_prefill_chunk;
-    const floor_width = bills_mlx.widthForRung(&cfg, seq, bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1]);
-    const pin_width = bills_mlx.widthForRung(&cfg, seq, pin);
+    const floor_width = bills_ledger.widthForRung(&cfg, seq, bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1]);
+    const pin_width = bills_ledger.widthForRung(&cfg, seq, pin);
 
     try t.expect(pin_width > floor_width);
     const at_floor = bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, floor_width, .{});
@@ -213,11 +214,11 @@ test "admission tries the ladder DOWN before refusing: a prompt that fits only a
     try t.expect(bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, floor_width, .{}) <= available);
 
     // Gate off: the load-time pin does not fit.
-    bills_mlx.per_request_chunk_override = false;
-    defer bills_mlx.per_request_chunk_override = null;
+    bills_ledger.per_request_chunk_override = false;
+    defer bills_ledger.per_request_chunk_override = null;
     try t.expectEqual(pin, bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, available, pin, .{}));
     try t.expect(bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, pin_width, .{}) > available);
-    bills_mlx.per_request_chunk_override = null;
+    bills_ledger.per_request_chunk_override = null;
 
     // A given min == max pins the ladder to one width, which turns the per-chunk widening off: the pick is the floor.
     const saved_launch = settings_resolve.launch;
@@ -240,14 +241,14 @@ test "the post-eviction re-ask never exceeds what live memory affords, and never
     const kv_bits: u64 = 8;
     const seq: u64 = 383_000;
     const pin: u32 = 512;
-    const floor_width = bills_mlx.widthForRung(&cfg, seq, bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1]);
+    const floor_width = bills_ledger.widthForRung(&cfg, seq, bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1]);
 
     // Pre-eviction: nothing on the ladder fits, the chooser hands back the floor.
     const admitted = bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, 0, pin, .{});
     try t.expectEqual(floor_width, admitted);
 
     // Post-eviction, with the cache's bytes returned: a wider rung fits.
-    const roomy: u64 = bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, bills_mlx.widthForRung(&cfg, seq, 4096), .{});
+    const roomy: u64 = bills_mlx.prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, bills_ledger.widthForRung(&cfg, seq, 4096), .{});
     const reasked = bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, roomy, pin, .{});
     try t.expect(reasked > admitted);
     try t.expectEqual(reasked, slot_admission.postEvictionPrefillChunk(admitted, reasked).width);
@@ -266,8 +267,8 @@ test "the post-eviction re-ask never exceeds what live memory affords, and never
     try t.expectEqual(pin, other_post);
     try t.expectEqual(pin, slot_admission.postEvictionPrefillChunk(other_pre, other_post).width);
 
-    bills_mlx.per_request_chunk_override = false;
-    defer bills_mlx.per_request_chunk_override = null;
+    bills_ledger.per_request_chunk_override = false;
+    defer bills_ledger.per_request_chunk_override = null;
     const off_pre = bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, 0, pin, .{});
     const off_post = bills_mlx.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, roomy, pin, .{});
     try t.expectEqual(pin, slot_admission.postEvictionPrefillChunk(off_pre, off_post).width);
@@ -369,7 +370,7 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     const kv_bits: u64 = 8;
     const seq: u64 = 448_604;
     const max_tokens: u32 = @intCast(bills_mlx.getEffectiveContextLength(&cfg) - seq);
-    const shared = bills_mlx.WarmPrefix{ .matched_tokens = 448_531, .capacity_tokens = 448_531, .will_donate = false };
+    const shared = bills_policy.WarmPrefix{ .matched_tokens = 448_531, .capacity_tokens = 448_531, .will_donate = false };
     const affine_int8 = @import("../affine_int8_nax.zig");
     const nax_gate = @import("../nax_gate.zig");
     const saved_nax = affine_int8.override;
@@ -386,7 +387,7 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     if (nax_gate.verifyQmmNaxAvailable()) {
         affine_int8.override = true;
         const nax_needed = bills_mlx.prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 512, shared);
-        try t.expectEqual(needed + bills_mlx.affineInt8ScratchBytes(&cfg, 512), nax_needed);
+        try t.expectEqual(needed + bills_policy.affineInt8ScratchBytes(&cfg, 512), nax_needed);
         try t.expectEqual(@as(u64, 17_508), nax_needed / mb);
         try t.expect(nax_needed <= lifted -| footprint);
     }
@@ -699,7 +700,7 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
 const Refused = struct { tried: u32 = 0, refused: u32 = 0, worst: u64 = 0, worst_prompt: u64 = 0 };
 
 /// The splits of `named` that the width admission picks at `budget` refuses, served at `named`, and the worst overshoot.
-fn refusedSplits(cfg: *const model_mod.ModelConfig, named: u64, budget: u64, warm: bills_mlx.WarmPrefix) Refused {
+fn refusedSplits(cfg: *const model_mod.ModelConfig, named: u64, budget: u64, warm: bills_policy.WarmPrefix) Refused {
     var probe = cfg.*;
     probe.pinned_context = @intCast(named);
     var r: Refused = .{};
@@ -730,7 +731,7 @@ test "Flash-Next: the context the auto search names at a budget is admitted at e
         for (targets) |target| for ([_]i64{ -3, 0 }) |nudge| {
             cfg.pinned_context = 0;
             cfg.pinned_prefill_chunk = pin;
-            const w: bills_mlx.WarmPrefix = .{ .mtp_on = bills_policy.mtpHeadDefaultOn(cfg) };
+            const w: bills_policy.WarmPrefix = .{ .mtp_on = bills_policy.mtpHeadDefaultOn(cfg) };
             // A budget about a prompt of `target` tokens alone, at the width a request of it runs.
             const base = bills_mlx.prefillNeededAtChunk(cfg, target, 0, 8, bills_mlx.chooseRequestPrefillChunk(cfg, target, 0, 8, std.math.maxInt(u64) / 4, pin, w), w);
             const budget: u64 = @intCast(@as(i64, @intCast(base)) + nudge * (1 << 20));
@@ -789,7 +790,7 @@ test "under a declared wired limit the RAM hot-cache budget leaves the unplanned
     const floor = bills_machine.currentGpuMemoryCeiling(active);
     const kv_bits = bills_policy.defaultKvBits(&cfg);
     const ctx_kv = bills_policy.sessionBytesPerToken(&cfg, kv_bits) *| 262_144 +| bills_policy.slotRingBytes(&cfg, kv_bits);
-    const reserve = bills_mlx.prefillTransientReserve(&cfg, kv_bits, bills_mlx.clampReserveWidth(&cfg, cfg.pinned_prefill_chunk));
+    const reserve = bills_mlx.prefillTransientReserve(&cfg, kv_bits, bills_ledger.clampReserveWidth(&cfg, cfg.pinned_prefill_chunk));
     errdefer std.debug.print("ceiling {d} MiB: hot cache {d} MiB + active {d} MiB + 262,144-token KV {d} MiB + reserve {d} MiB = {d} MiB\n", .{ floor / MiB, budget / MiB, active / MiB, ctx_kv / MiB, reserve / MiB, (budget + active + ctx_kv + reserve) / MiB });
     try t.expectEqual(@as(u64, 55_296) * MiB, floor);
     try t.expect(budget +| active +| ctx_kv +| reserve <= floor);
@@ -834,7 +835,7 @@ test "Flash-Next prefill reserve: producer -> int8 fusion credits NAX+INT8 activ
         defer no_nax.end();
         affine_int8.override = true;
         try t.expectEqual(@as(u64, 0), qwen4_bill.qwen4ProducerFusionSavedBytes(&cfg, 1024));
-        try t.expect(qwen4_bill.transientReserve(&cfg, kv_bits, 1024, 4096) == null);
+        try t.expect(qwen4_bill.transientReserveCredit(&cfg, 1024) == null);
     }
 
     // 2. NAX + INT8 active:
@@ -849,7 +850,7 @@ test "Flash-Next prefill reserve: producer -> int8 fusion credits NAX+INT8 activ
         var cfg_mtp = cfg;
         cfg_mtp.overrides.mtp = true;
         try t.expectEqual(@as(u64, 0), qwen4_bill.qwen4ProducerFusionSavedBytes(&cfg_mtp, 1024));
-        try t.expect(qwen4_bill.transientReserve(&cfg_mtp, kv_bits, 1024, 4096) == null);
+        try t.expect(qwen4_bill.transientReserveCredit(&cfg_mtp, 1024) == null);
 
         affine_int8.override = false;
         const off_res = bills_mlx.prefillTransientReserveAtKv(&cfg, kv_bits, 1024, 4096);
@@ -857,7 +858,7 @@ test "Flash-Next prefill reserve: producer -> int8 fusion credits NAX+INT8 activ
 
         affine_int8.override = true;
         const saved = qwen4_bill.qwen4ProducerFusionSavedBytes(&cfg, 1024);
-        const unfused_i8 = bills_mlx.affineInt8ScratchBytes(&cfg, 1024);
+        const unfused_i8 = bills_policy.affineInt8ScratchBytes(&cfg, 1024);
         try t.expect(saved > 0 and saved < unfused_i8);
         const on_res = bills_mlx.prefillTransientReserveAtKv(&cfg, kv_bits, 1024, 4096);
         try t.expect(on_res >= off_res);

@@ -708,7 +708,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
     defer sv.deinit();
     const hc = &sv.entry.prefix_cache.?;
     const store = @import("dsv41_store.zig");
-    const bills_mlx = @import("../bills_mlx.zig");
+    const bills_policy = @import("../bills_policy.zig");
     const trunk = @import("../trunk.zig");
 
     const prompt_a = try a.alloc(u32, 620);
@@ -742,7 +742,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
         arch_sched.restoreEnd(slot_b, xfm);
         try testing.expect(slot_b.cache.step > 0);
         try testing.expect(r_b.state != null);
-        const past_end = bills_mlx.speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot_b.enable_mtp and slot_b.mtp != null });
+        const past_end = bills_policy.speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot_b.enable_mtp and slot_b.mtp != null });
         const end_b: usize = @intCast(trunk.KVCache.requestEnd(slot_b.full_prompt.len, slot_b.max_tokens, slot_b.full_prompt.len +| slot_b.max_tokens, past_end));
         for (r_b.state.?.layers, 0..) |*ls, li| {
             const want: usize = @intCast(m.cfg.storeRows(li, end_b));

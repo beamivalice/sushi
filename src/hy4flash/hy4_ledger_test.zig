@@ -1031,3 +1031,40 @@ test "hy4 ledger: visionEncodeArenaFloor and warmFloorChunkBytes bound the live 
     no_vis.keeps_tower = false;
     try testing.expectEqual(@as(u64, 0), hy4_ledger.visionEncodeArenaFloor(&no_vis));
 }
+
+test "hy4 bill: before its load a request on the ledger is priced by one function at the widest chunk the load may fix: the default and the planned context's, and the warm's longest" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var config = try @import("../model.zig").parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    defer config.deinit(a);
+    @import("../cooler_side.zig").forTest(&config, true);
+    const widest = @import("../arch/config.zig").staticChunkMax(&config);
+    const terms = bills_ledger.ledgerTermsAt(&config, bills_policy.defaultKvBits(&config), widest).?;
+    const planned = terms.at(bills_ledger.expertStreamingPlannedSeq(&config));
+    try testing.expectEqual(terms.at(config.defaultContext()), bills.defaultRequestBill(&config));
+    try testing.expectEqual(planned, bills_mlx.expertStreamingPlannedKvBytes(&config));
+    try testing.expectEqual(planned, bills_mlx.expertStreamingServingBytes(&config));
+    // The warm runs its longest request at the chunk the load fixes, which the widest bounds.
+    try testing.expectEqual(terms.at(bills_policy.warmLongestPrompt(&config, widest) + bills_policy.WARM_REPLY_TOKENS), bills_mlx.warmNeedBytes(&config));
+}
+
+test "hy4 bill: prefillChunkCost honors chunkTransientFloor on release config when keeps_tower is set" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var config = try @import("../model.zig").parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
+    defer config.deinit(a);
+    config.cooler.for_test = true;
+    const hy4_ledger = @import("hy4_ledger.zig");
+    config.keeps_tower = false;
+    try testing.expectEqual(
+        bills_mlx.prefillTransientReserveAtKv(&config, 8, 512, 0) +| bills_policy.chunkGrowthBytes(&config, 8, 512, 0, .{}),
+        bills_mlx.prefillChunkCost(&config, 8, 512, 0, .{}),
+    );
+    config.keeps_tower = true;
+    const floor = hy4_ledger.visionEncodeArenaFloor(&config);
+    try testing.expectEqual(
+        floor +| bills_policy.chunkGrowthBytes(&config, 8, 512, 0, .{}),
+        bills_mlx.prefillChunkCost(&config, 8, 512, 0, .{}),
+    );
+    try testing.expect(bills_mlx.prefillChunkCost(&config, 8, 4096, 0, .{}) > floor);
+}

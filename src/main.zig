@@ -6,6 +6,7 @@ const http_conn = @import("http_conn.zig");
 const request_arm = @import("request_arm.zig");
 const request_policy = @import("request_policy.zig");
 const bills = @import("bills.zig");
+const bills_policy = @import("bills_policy.zig");
 const build_options = @import("build_options");
 // pub: src/exl3 reaches mlx, log and io_util through its host root.
 pub const mlx = @import("mlx.zig");
@@ -1324,7 +1325,7 @@ fn runCli(init: std.process.Init) !void {
             .memory_budget_tenths = memory_budget_tenths,
             .ssd_budget_bytes = ssd_budget_bytes,
             .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
-            .ssm_checkpoint_stride = bills.effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, server_state.prefix_cache_capacity, server_state.prefix_cache_ram_enabled, server_state.prefix_cache_disk_bytes),
+            .ssm_checkpoint_stride = bills_policy.effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, server_state.prefix_cache_capacity, server_state.prefix_cache_ram_enabled, server_state.prefix_cache_disk_bytes),
             .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
             .tokenize_cache_entries = request_policy.tokenize_cache_entries,
             .metrics = metrics_mod.current(),
@@ -1375,7 +1376,7 @@ fn runCli(init: std.process.Init) !void {
         // Honor --kv-quant in offline mode too. The serve path threads this
         // through Slot caches via the scheduler; here we swap the
         // Trunk's own legacy cache to match.
-        const kv_cache = bills.kvCacheForLaunch(config, kv_quant_flag);
+        const kv_cache = bills_policy.kvCacheForLaunch(config, kv_quant_flag);
         log.info("[kv-cache] {s} ({s})\n", .{ kv_cache.label(), kv_cache.sourceName() });
         const mtp_choice = load_settings.mtpChoiceFor(mtp_flag, config);
         log.info("[mtp] {s} ({s})\n", .{ mtp_choice.label(), mtp_choice.sourceName() });

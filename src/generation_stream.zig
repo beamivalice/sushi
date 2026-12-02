@@ -22,6 +22,7 @@ const vision_queue = @import("vision_queue.zig");
 const slot_admission = @import("slot_admission.zig");
 const model_registry_mod = @import("model_registry.zig");
 const bills_mod = @import("bills.zig");
+const bills_mlx = @import("bills_mlx.zig");
 const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
 const forward_refusal_mod = @import("forward_refusal.zig");
@@ -2792,8 +2793,8 @@ test "Sushi quant memory request refusal prices the actual KV width and MTP, and
     var cfg = fixtures.qwen4RequestTestConfig();
     cfg.expert_layout = .exl3_k4;
     const chunk: u64 = 1024;
-    const budget = bills_mod.prefillNeededAtChunk(&cfg, 64000, 0, 4, chunk, .{});
-    const bill = bills_mod.AdmissionBill{ .needed = bills_mod.prefillNeededAtChunk(&cfg, 128000, 32000, 4, chunk, .{}), .available = budget, .chunk = chunk };
+    const budget = bills_mlx.prefillNeededAtChunk(&cfg, 64000, 0, 4, chunk, .{});
+    const bill = bills_mod.AdmissionBill{ .needed = bills_mlx.prefillNeededAtChunk(&cfg, 128000, 32000, 4, chunk, .{}), .available = budget, .chunk = chunk };
     const refusal = bills_mod.requestContextRefusal(&cfg, 128000, 32000, trunk.KVQuantConfig.affine(4), bill, .{}).?;
     try std.testing.expectEqual(@as(u64, 4), refusal.kv_bits);
     try std.testing.expectEqual(@as(u32, 64000), refusal.maximum);
