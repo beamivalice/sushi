@@ -866,16 +866,15 @@ pub fn buildNaxFragsFc(a: std.mem.Allocator) ![]u8 {
         \\      } else {
         \\        const uint prev_i = (N >= 38u) ? (last - 1u) : (last == 0u ? W - 1u : last - 1u);
         \\        uint w_last, pw, p2;
-        \\        if ((N == 40u || N == 48u || N == 56u) && prev_i > 0u) {
-        \\          if ((prev_i & 1u) == 0u) {
-        \\            const uint2 pair = *(const device uint2 *)(words + prev_i);
-        \\            pw = pair.x; w_last = pair.y;
-        \\            p2 = words[prev_i - 1u];
-        \\          } else {
-        \\            const uint2 pair = *(const device uint2 *)(words + prev_i - 1u);
-        \\            p2 = pair.x; pw = pair.y;
-        \\            w_last = words[last];
-        \\          }
+        \\        if ((N & 3u) == 0u) {
+        \\          const uint even = prev_i & ~1u;
+        \\          const bool odd = (prev_i & 1u) != 0u;
+        \\          const uint third_i = odd ? last : (prev_i == 0u ? (W - 1u) : (prev_i - 1u));
+        \\          const uint2 pair = *(const device uint2 *)(words + even);
+        \\          const uint third = words[third_i];
+        \\          p2 = odd ? pair.x : third;
+        \\          pw = odd ? pair.y : pair.x;
+        \\          w_last = odd ? third : pair.y;
         \\        } else {
         \\          w_last = words[last];
         \\          pw = words[prev_i];

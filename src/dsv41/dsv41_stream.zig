@@ -242,30 +242,69 @@ pub const StqStream = struct {
     }
 
     /// Warms `settleOpaque`'s non-expanded fused shared reduce (`sushi_exl3_down_reduce_fused_shared`) at decode widths
-    /// (both non-NAX `rows=1` and NAX `rows=3` shared paths) so a full speculative miss never compiles inside a request.
+    /// (`rows=1`, NAX shared `rows=3`, and `rows=DECODE_ROWS_MAX` so the `9..16`-row BF16 routed+shared NAX arm
+    /// precompiles `.prep`, `.mid`, BF16 `sharedGemm`, and BF16 routed GEMMs before Cooler seals) across every
+    /// distinct `(shared_dec, shared_rates, routed_rate_mask)` layer combination.
     pub fn warmDecodeFallback(self: *StqStream, m: *const model.Model) !void {
         if (!m.onEngine() or m.act != .bfloat16) return;
         const engine = self.engine;
-        const li = for (engine.layers, 0..) |*layer, i| {
-            if (layer.active and layer.grouped != null) break i;
-        } else return;
-        const rb = &engine.layers[li].grouped.?.cache_ragged;
-        if (rb.experts == 0) return;
-        var sc = Scope.plain(engine.allocator, mlx.engine.stream());
-        defer sc.deinit();
-        const host = mlx.engine.enter(sc.s);
-        defer host.end();
+        const WarmKey = struct {
+            dec: ?exl3.format.Decode,
+            sn: [3]c_int,
+            routed_mask: u128,
+        };
+        var seen: [64]WarmKey = undefined;
+        var seen_n: usize = 0;
+        var warmed_first = false;
         const k: usize = self.cfg.top_k;
-        for ([_]usize{ 1, 3 }) |rows| {
-            if (rows > exl3.kernels.DECODE_ROWS_MAX) continue;
-            const ids = try engine.allocator.alloc(i32, rows * k);
-            defer engine.allocator.free(ids);
-            for (ids, 0..) |*id, i| id.* = @intCast(i % rb.experts);
-            const x = try sc.zeros(&.{ @intCast(rows), @intCast(self.cfg.dim) }, .bfloat16);
-            const slots = try sc.ints(ids, &.{ @intCast(rows), @intCast(k) });
-            const wts = try sc.zeros(&.{ @intCast(rows), @intCast(k) }, .float32);
-            const out = try moe_mod.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = m.sharedLayer(li, null) });
-            try sc_mod.evalAll(&.{out});
+        for (engine.layers, 0..) |*layer, li| {
+            if (!layer.active or layer.grouped == null) continue;
+            const rb = &layer.grouped.?.cache_ragged;
+            if (rb.experts == 0) continue;
+            var rmask: u128 = 0;
+            for (0..rb.count) |g| {
+                for (rb.rates[g]) |n| if (n < 128) {
+                    rmask |= @as(u128, 1) << @intCast(n);
+                };
+            }
+            const key: WarmKey = if (w_mod.sharedBank(&m.layers[li])) |se| .{
+                .dec = se.dec,
+                .sn = .{
+                    mlx.getShape(se.bank.gate.trellis)[3],
+                    mlx.getShape(se.bank.up.trellis)[3],
+                    mlx.getShape(se.bank.down.trellis)[3],
+                },
+                .routed_mask = rmask,
+            } else .{ .dec = null, .sn = .{ 0, 0, 0 }, .routed_mask = rmask };
+            var dup = false;
+            for (seen[0..seen_n]) |prev| if (std.meta.eql(prev, key)) {
+                dup = true;
+                break;
+            };
+            if (dup) continue;
+            if (seen_n < seen.len) {
+                seen[seen_n] = key;
+                seen_n += 1;
+            }
+            var sc = Scope.plain(engine.allocator, mlx.engine.stream());
+            defer sc.deinit();
+            const host = mlx.engine.enter(sc.s);
+            defer host.end();
+            const first_rows = [_]usize{ 1, 3, exl3.kernels.DECODE_ROWS_MAX };
+            const extra_rows = [_]usize{exl3.kernels.DECODE_ROWS_MAX};
+            const widths: []const usize = if (!warmed_first) &first_rows else &extra_rows;
+            warmed_first = true;
+            for (widths) |rows| {
+                if (rows > exl3.kernels.DECODE_ROWS_MAX) continue;
+                const ids = try engine.allocator.alloc(i32, rows * k);
+                defer engine.allocator.free(ids);
+                for (ids, 0..) |*id, i| id.* = @intCast(i % rb.experts);
+                const x = try sc.zeros(&.{ @intCast(rows), @intCast(self.cfg.dim) }, .bfloat16);
+                const slots = try sc.ints(ids, &.{ @intCast(rows), @intCast(k) });
+                const wts = try sc.zeros(&.{ @intCast(rows), @intCast(k) }, .float32);
+                const out = try moe_mod.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = m.sharedLayer(li, null) });
+                try sc_mod.evalAll(&.{out});
+            }
         }
     }
 

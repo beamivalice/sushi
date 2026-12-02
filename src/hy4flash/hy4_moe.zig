@@ -74,6 +74,8 @@ pub const MoeCtx = struct {
     prefetch_n: u8,
     prefetch_m: u8,
     tap: ?*const fwd.Tap,
+    /// Allows `9..16`-row routed MoE calls to take the sorted BF16 NAX path (false keeps SIMD exactness).
+    routed_nax: bool = true,
 };
 
 pub fn dropLastMoeAcc(last_moe_acc: *?Arr) void {
@@ -343,7 +345,7 @@ fn moeStqRouted(ctx: MoeCtx, o: *Ops, x: Arr, m: fwd.Moe, g: fwd.MoeGeometry, rb
     try fwd.At.input(at, .expert_in, lat);
     const picks = rm.slots orelse r.picks;
     const routed_dt: mlx.mlx_dtype = if (mlx.getShape(x)[0] > 1 and at == null and fwd.linearInputDtype(m.lat_up) == .bfloat16) .bfloat16 else .float32;
-    const routed = try o.own(try hy4_stq.routedAs(o.s, ctx.quant.expert.?, g.swiglu_limit, rb, lat, picks, r.weights, routed_dt));
+    const routed = try o.own(try hy4_stq.routedAsWith(o.s, ctx.quant.expert.?, g.swiglu_limit, rb, lat, picks, r.weights, routed_dt, ctx.routed_nax));
     const fin = try fwd.moeFinishBack(o, x_bf, m, g, routed, at, back);
     return .{ .y = try o.contiguous(fin.y), .expanded = fin.expanded, .next = fin.next };
 }
@@ -528,7 +530,7 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
         var go: Ops = .{ .s = o.s };
         defer go.deinit();
         const pk = try go.own(try mlx.newData(slots.ptr, &[_]c_int{ shape[0], shape[1] }, .uint32));
-        const acc = try o.own(try hy4_stq.routed(o.s, dec, g.swiglu_limit, rb, lat, pk, r.weights));
+        const acc = try o.own(try hy4_stq.routedAsWith(o.s, dec, g.swiglu_limit, rb, lat, pk, r.weights, .float32, ctx.routed_nax));
         const fin = try o.contiguous(try fwd.moeFinishWithShared(o, x, m, g, acc, shared_opt.?, null));
         if (pred_logits) |pl_arr| {
             if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
@@ -575,7 +577,7 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
             const w = try go.binary(.mul, r.weights, mask);
             var ko: Ops = .{ .s = o.s };
             defer ko.deinit();
-            const part = try ko.own(try hy4_stq.routed(ko.s, dec, g.swiglu_limit, rb, lat, pk, w));
+            const part = try ko.own(try hy4_stq.routedAsWith(ko.s, dec, g.swiglu_limit, rb, lat, pk, w, .float32, ctx.routed_nax));
             const val = try ko.binary(.add, sum, part);
             try fwd.landRowsAsync(&ko, &sum, val, row_ids);
         }

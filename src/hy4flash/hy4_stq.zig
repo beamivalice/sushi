@@ -385,6 +385,11 @@ pub fn routed(s: mlx.mlx_stream, dec: exl3.format.Decode, limit: f32, rb: *const
 
 /// `routed` with its output in `out_dt`: BF16 where the next launch reads BF16, with no cast between.
 pub fn routedAs(s: mlx.mlx_stream, dec: exl3.format.Decode, limit: f32, rb: *const exl3.Ragged, lat: Arr, picks: Arr, weights: Arr, out_dt: mlx.mlx_dtype) !Arr {
+    return routedAsWith(s, dec, limit, rb, lat, picks, weights, out_dt, true);
+}
+
+/// `routedAs` with explicit `routed_nax` opt-in for `9..16`-row non-bit-exact sorted BF16 NAX MoE paths.
+pub fn routedAsWith(s: mlx.mlx_stream, dec: exl3.format.Decode, limit: f32, rb: *const exl3.Ragged, lat: Arr, picks: Arr, weights: Arr, out_dt: mlx.mlx_dtype, routed_nax: bool) !Arr {
     var o: Ops = .{ .s = s };
     defer o.deinit();
     const sh = mlx.getShape(picks);
@@ -397,7 +402,10 @@ pub fn routedAs(s: mlx.mlx_stream, dec: exl3.format.Decode, limit: f32, rb: *con
     try dec.requireTable();
     exl3.kernels.setDecodeParams(dec);
     const y = if (@as(usize, @intCast(t)) <= exl3.kernels.DECODE_ROWS_MAX)
-        try o.own(try exl3.rate_groups.moeDecodeClamped(s, x, rb, flat, scores, k, .float32, null, null, lim))
+        try o.own(try exl3.rate_groups.moeDecodeClampedWith(s, x, rb, flat, scores, k, .float32, null, null, lim, .{
+            .routed_nax_off = !routed_nax,
+            .nax_out_dtype = out_dt,
+        }))
     else
         try o.own(try exl3.rate_groups.moePrefillEarlyTo(s, x, rb, flat, scores, k, lim, null, out_dt));
     return o.result(try o.reshape(try o.cast(y, out_dt), &.{ t, mlx.getShape(lat)[1] }));

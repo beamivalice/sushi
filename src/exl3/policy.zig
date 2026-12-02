@@ -12,6 +12,11 @@ pub const DECODE_ROWS_MAX: usize = 16;
 pub const PROJECT_ROWS_MAX: c_int = 8;
 /// Maximum rows a single NAX 16-row MMA tile serves on the same sums.
 pub const NAX_ROWS_MAX: c_int = 16;
+/// Minimum rows for redirecting narrow ragged MoE decode onto the sorted BF16 NAX GEMM arm
+/// (strictly above `PROJECT_ROWS_MAX` so `1..8`-row verify blocks keep SIMD decode exactness).
+pub const ROUTED_NAX_MIN_ROWS: c_int = PROJECT_ROWS_MAX + 1;
+/// Minimum flat slots (`rows * topk`) where sorted BF16 NAX beats `group = 2` SIMD decode on matrix-unit GPUs.
+pub const ROUTED_NAX_MIN_SLOTS: c_int = 96;
 /// Maximum rows served by the gated shared-expert rider chain.
 pub const GATED_FOLD_MAX_ROWS: c_int = NAX_ROWS_MAX;
 /// Maximum top-k per row held by the finish-reduce threadgroup (one simdgroup per slot).
@@ -79,6 +84,8 @@ pub const Overrides = struct {
     pair_selfprep: bool = false,
     /// Disables multi-row NAX shared expert.
     shared_nax_off: bool = false,
+    /// Disables `9..16`-row sorted BF16 NAX routing (preserves one-row SIMD decode sum order).
+    routed_nax_off: bool = false,
     /// Runtime NAX compile/launch failure latch.
     gemm_nax_failed: bool = false,
     /// Overrides fused grid ordering (`true` = shared part listed first).
@@ -124,6 +131,8 @@ pub const DecodePolicy = struct {
     shared_rows_span: c_int,
     /// Whether fused stages place the shared part's threadgroups ahead of the routed part's.
     shared_first: bool,
+    /// Whether `9..16`-row routed decode redirects to the existing sorted BF16 NAX prefill chain (`0` new kernels).
+    routed_nax_prefill: bool,
 };
 
 /// Resolved decode/verify/prefill policy for a uniform-rate EXL3 MoE bank.
@@ -366,6 +375,33 @@ pub fn sharedRowsSpan(rows: c_int) c_int {
     };
 }
 
+/// Whether a `9..16`-row ragged MoE decode call (`rows >= 9`, `nslots >= 96`) should redirect onto the
+/// existing sorted BF16 NAX prefill chain instead of `group = 2` SIMD decode.
+///
+/// Requires matrix-unit hardware (`matrix_g17`), 128-aligned `(hidden, inter)`, GPU counting-sort
+/// expert capacity (`1..GPU_WINDOW_MAX_EXPERTS`), valid `topk`, and no exactness/test overrides
+/// (`routed_nax_off`, `funnel_off`, `prepared`, `group`, or `shared_nax_off` on `.ungated_fused`).
+pub fn routedNaxPrefillOn(
+    mode: SharedMode,
+    geo: Geometry,
+    rows: c_int,
+    nslots: c_int,
+    profile: device.Profile,
+    overrides: Overrides,
+) bool {
+    if (mode == .gated_rider) return false;
+    if (!naxAvailable(profile, overrides)) return false;
+    if (overrides.routed_nax_off or overrides.funnel_off or overrides.prepared != null or overrides.group != null) return false;
+    if (mode == .ungated_fused and overrides.shared_nax_off) return false;
+    if (geo.prefill_only or !tileMajorAdmitted(geo, overrides.funnel_off)) return false;
+    if (rows < ROUTED_NAX_MIN_ROWS or rows > @as(c_int, @intCast(DECODE_ROWS_MAX))) return false;
+    if (nslots < ROUTED_NAX_MIN_SLOTS) return false;
+    if (geo.hidden <= 0 or geo.inter <= 0 or @rem(geo.hidden, 128) != 0 or @rem(geo.inter, 128) != 0) return false;
+    if (geo.experts <= 0 or geo.experts > GPU_WINDOW_MAX_EXPERTS) return false;
+    if (geo.topk < 1 or geo.topk > maxTopkFor(mode)) return false;
+    return true;
+}
+
 /// Fast, zero-FFI bank/geometry pre-check before querying tensor shapes/dtypes on hot decode paths.
 pub fn modeAdmitsBank(mode: SharedMode, geo: Geometry, overrides: Overrides) bool {
     if (geo.prefill_only or !tileMajorAdmitted(geo, overrides.funnel_off)) return false;
@@ -401,6 +437,7 @@ pub fn decodePolicy(
     var group: c_int = 0;
     var shared_nax: bool = false;
     var shared_first: bool = false;
+    var routed_nax_prefill: bool = false;
 
     switch (mode) {
         .none => {
@@ -409,6 +446,7 @@ pub fn decodePolicy(
             pair_kind = if (prepared) .prepared else .fused;
             down_kind = if (prepared) .prepared else .fused;
             group = if (eligible) raggedGroup(geo, rows, nslots, prepared, overrides) else 0;
+            routed_nax_prefill = eligible and routedNaxPrefillOn(.none, geo, rows, nslots, profile, overrides);
         },
         .ungated_fused => {
             eligible = bank_admitted and rows >= 1 and rows <= @as(c_int, @intCast(DECODE_ROWS_MAX));
@@ -418,6 +456,7 @@ pub fn decodePolicy(
             group = if (eligible) raggedGroup(geo, rows, nslots, true, overrides) else 0;
             shared_nax = eligible and sharedNaxActive(geo, rows, profile, has_shared_scales, overrides);
             shared_first = overrides.shared_first orelse true;
+            routed_nax_prefill = eligible and routedNaxPrefillOn(.ungated_fused, geo, rows, nslots, profile, overrides);
         },
         .gated_rider => {
             eligible = bank_admitted and rows >= 1 and rows <= GATED_FOLD_MAX_ROWS;
@@ -452,6 +491,7 @@ pub fn decodePolicy(
         .shared_down_nsplit = if (shared_nax) sharedDownNsplit(geo.inter) else 1,
         .shared_rows_span = sharedRowsSpan(rows),
         .shared_first = shared_first,
+        .routed_nax_prefill = routed_nax_prefill,
     };
 }
 
@@ -966,4 +1006,44 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         const g = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, true, null, .{});
         try t.expect(!g.nax and g.tgrp == 2 and g.kph == 4);
     }
+}
+
+test "exl3 policy: routed NAX prefill gate enforces rows>=9, slots>=96, hardware NAX, alignment, capacity, and exactness overrides" {
+    const t = std.testing;
+    const g_lat: Geometry = .{ .hidden = 1536, .inter = 1536, .experts = 512, .topk = 16, .tile_major = true };
+    const g_mid: Geometry = .{ .hidden = 3072, .inter = 1536, .experts = 256, .topk = 8, .tile_major = true };
+    const g_wide8: Geometry = .{ .hidden = 5120, .inter = 1536, .experts = 256, .topk = 8, .tile_major = true };
+    const g_wide6: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 384, .topk = 6, .tile_major = true };
+
+    // Row and slot crossover thresholds on matrix-unit GPUs.
+    for ([_]c_int{ 1, 4, 8, 9, 12, 16, 17 }) |rows| {
+        try t.expectEqual(rows >= 9 and rows <= 16, decodePolicy(.none, g_lat, rows, rows * 16, prof_m5_ultra, false, .{}).routed_nax_prefill);
+        try t.expectEqual(rows >= 12 and rows <= 16, decodePolicy(.none, g_mid, rows, rows * 8, prof_m5_max, false, .{}).routed_nax_prefill);
+        try t.expectEqual(rows >= 12 and rows <= 16, decodePolicy(.ungated_fused, g_wide8, rows, rows * 8, prof_m5_ultra, true, .{}).routed_nax_prefill);
+        try t.expectEqual(rows == 16, decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_ultra, true, .{}).routed_nax_prefill);
+        // .gated_rider never redirects to routed NAX prefill.
+        try t.expect(!routedNaxPrefillOn(.gated_rider, g_lat, rows, rows * 16, prof_m5_ultra, .{}));
+    }
+
+    // Non-NAX GPUs (M1..M4), OS floor, QA withhold, failure latch, and explicit overrides keep SIMD decode.
+    try t.expect(!routedNaxPrefillOn(.none, g_lat, 12, 192, prof_m4_max, .{}));
+    try t.expect(!routedNaxPrefillOn(.none, g_lat, 12, 192, prof_m1_max, .{}));
+    try t.expect(!routedNaxPrefillOn(.none, g_lat, 12, 192, device.Profile.from("applegpu_g17d", .{ .major = 26, .minor = 1 }, false), .{}));
+    try t.expect(!routedNaxPrefillOn(.none, g_lat, 12, 192, device.Profile.from("applegpu_g17d", ok_os, true), .{}));
+    try t.expect(!routedNaxPrefillOn(.none, g_lat, 12, 192, prof_m5_ultra, .{ .gemm_nax_failed = true }));
+    try t.expect(!routedNaxPrefillOn(.none, g_lat, 12, 192, prof_m5_ultra, .{ .routed_nax_off = true }));
+    try t.expect(!routedNaxPrefillOn(.none, g_lat, 12, 192, prof_m5_ultra, .{ .funnel_off = true }));
+    try t.expect(!routedNaxPrefillOn(.none, g_lat, 12, 192, prof_m5_ultra, .{ .prepared = true }));
+    try t.expect(!routedNaxPrefillOn(.none, g_lat, 12, 192, prof_m5_ultra, .{ .group = 2 }));
+    try t.expect(!routedNaxPrefillOn(.ungated_fused, g_wide8, 12, 96, prof_m5_ultra, .{ .shared_nax_off = true }));
+    // shared_nax_off on .none does not block standalone routed NAX; routed_nax_off does.
+    try t.expect(routedNaxPrefillOn(.none, g_lat, 12, 192, prof_m5_ultra, .{ .shared_nax_off = true }));
+
+    // Geometry guards: 128-alignment, expert capacity 1..512, topk bounds, prefill_only.
+    try t.expect(!routedNaxPrefillOn(.none, .{ .hidden = 5120, .inter = 576, .experts = 256, .topk = 8 }, 16, 128, prof_m5_ultra, .{}));
+    try t.expect(!routedNaxPrefillOn(.none, .{ .hidden = 1536, .inter = 1536, .experts = 0, .topk = 16 }, 16, 256, prof_m5_ultra, .{}));
+    try t.expect(!routedNaxPrefillOn(.none, .{ .hidden = 1536, .inter = 1536, .experts = 513, .topk = 16 }, 16, 256, prof_m5_ultra, .{}));
+    try t.expect(!routedNaxPrefillOn(.none, .{ .hidden = 1536, .inter = 1536, .experts = 512, .topk = 16, .prefill_only = true }, 16, 256, prof_m5_ultra, .{}));
+    try t.expect(!routedNaxPrefillOn(.ungated_fused, .{ .hidden = 5120, .inter = 2304, .experts = 256, .topk = 32 }, 16, 512, prof_m5_ultra, .{}));
+    try t.expect(routedNaxPrefillOn(.none, .{ .hidden = 1536, .inter = 1536, .experts = 512, .topk = 32 }, 16, 512, prof_m5_ultra, .{}));
 }

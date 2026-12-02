@@ -2610,6 +2610,13 @@ test "exl3 PAIR1 prefill GEMM holds the host-decode parity bar on the NAX, simdg
     }
 }
 
+test "exl3 PAIR1 branch-free aligned uint2+uint NAX loads match host decode across every 4-multiple rate" {
+    if (!kernels.gemmNaxOn()) return error.SkipZigTest;
+    for ([_]u32{ 28, 36, 40, 44, 48, 52, 56, 60 }) |n| {
+        try sortedGemmParity(.{ .n = n }, PAIR1_W16, 32, 3700 + n);
+    }
+}
+
 test "exl3 PAIR1 decode chain matches the host SwiGLU reference and the host tile decode" {
     try fusedChainMatchesHost(exl3.fixtures.k2p5_mcg, .{ .n = 40 }, PAIR1_W16);
     try fusedChainMatchesHost(exl3.fixtures.k4, exl3.Rate.fromK(4), PAIR1_W16);

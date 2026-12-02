@@ -93,9 +93,12 @@ guards, funnel/tile-major admission, and `NAX_TUNED` / `NAX_ULTRA_K6` dense-rows
     ([perf-baselines](perf-baselines.md#m5u-stq27)).
   - simdgroup-matrix group: one or two 32-bit funnels, split at the widest weight whose first codeword still fits.
   - NAX fragment: one funnel per quad of weights; above n50 a quad's codewords pass 32 bits, and the funnel reads 64
-    bits from three words. PAIR1 at n40, n48 and n56 builds a lane's four odd codewords from its three words, and n80
-    its four pairs from four adjacent words, one funnel each (`nax_k5_frag`: the sorted prefill and the K5 trunk rows;
-    [perf-baselines](perf-baselines.md#m5u-stq27)).
+    bits from three words. PAIR1 at every 4-multiple rate `(N & 3) == 0` (`n = 28, 36, 40, 44, 48, 52, 56, 60`, since
+    `W = N/2` is even and each tile is 8-byte aligned) loads its three words via a **branch-free** aligned `uint2` +
+    scalar `uint` load (`nax_wfrag_k` / `nax_wfrag_fc`) rather than a lane-divergent `if (prev_i > 0u)` branch (which
+    serialized device loads and cut `n = 40/48/56` NAX throughput ~2.1x on M5 Ultra; the branch-free form recovers
+    2.08x–2.26x and shrinks `sushi.metallib` by `-7,568 B`), and n80 builds its four pairs from four adjacent words,
+    one funnel each (`nax_k5_frag`: the sorted prefill and the K5 trunk rows; [perf-baselines](perf-baselines.md#m5u-stq27)).
 - **The window is a pack field** (`expert_quant.window`, absent = 16, 8..16 admitted): the codeword is masked to the
   window in the one helper every weight kernel inlines, and kernel slots are keyed by codebook AND window. A w16
   bitstream decodes to different weights at every other window, so a window can never come from a flag.
@@ -309,6 +312,22 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   512 experts (one window threadgroup). The folded DeepSeek chain (`moePrefillSharedFusedEarly`, up to 6 groups) skips the
   combine: its mid and finish kernels take every group's plane and read a row from the plane of its expert's group
   (`meta[eid * 8 + 3]`), the bytes the combine copied.
+- **Zero-bloat `9..16`-row routed-MoE BF16 NAX path (`policy.routedNaxPrefillOn`)**: on matrix-unit GPUs (`matrix_g17`),
+  `rate_groups.moeDecodeClampedWith` and `moeDecodeClampedSharedFusedWith` redirect `rows = 9..16` (strictly past the
+  `1..8` verify window) whenever `nslots = rows * topk >= 96`, `(hidden, inter)` are 128-multiples, and `experts <= 512`
+  directly onto the existing precompiled sorted BF16 NAX prefill chain (`force_bf16 = true` for both routed and shared,
+  keeping `< 0.5%` relative RMS parity and **0 new `sushi.metallib` functions**). Exactness and fused-tail guards keep
+  SIMD decode whenever `routed_nax_off`, `shared_nax_off`, `keep != null`, `expand != null`, `limit < 0`
+  (`moeDecodePostSiluClamped`), `funnel_off`, `prepared_force`, or `group_force` is set; `root.moeRagged` stays on SIMD
+  decode (`routed_nax_off = true`) so `verify_rows` and separate-shared callers keep one-row exactness, `dsv41_stream.warmDecodeFallback` warms
+  `rows = DECODE_ROWS_MAX` before Cooler seals, and Hy4-Flash joined ticks (`hy4_joined.zig`) opt in on unseeded
+  non-greedy batches (`rows_lm_head_nax = true`) while exact/greedy joined ticks keep byte-identical SIMD decode.
+  On M5 Ultra (`tile_major = true`, Cooler stream, `zipf_8agent`, post-`PAIR1` branch-free fix): BF16 NAX beats `group=2`
+  SIMD decode by **-13.5% to -37.0%** on Hy4-Flash latent (`1536x1536, E=512, k=16`, `r=9..16`: `346.5->299.9`,
+  `464.8->353.7`, `565.0->355.8 us`), **-8.5% to -22.7%** on `3072x1536, k=8` (`r=12..16`), **-8.1% to -23.2%** on
+  DSv4.1-256 (`5120x1536, k=8`, `r=12..16`), and **-11.2% to -12.2%** on DSv4.1-Flash (`5120x2304, k=6`, `r=16`), while
+  also cutting `rows = 24..32` by **-26% to -64.6%** vs SIMD (`INT8` sorted NAX is +28%–43% slower than BF16 NAX across
+  `rows = 8..32` because `BM=64` idles 3/4 simdgroups).
 - **`moeGroups` is not a served path (ubench only)**: it decodes every out-of-group slot at local expert 0
   with weight 0, sums each group's slots in f32 and adds the group totals in f32. Its output differs from the
   served path by at most one rounding of the output dtype; a KLD gate judges that.
