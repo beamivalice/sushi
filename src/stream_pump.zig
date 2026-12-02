@@ -178,7 +178,7 @@ pub fn run(
         const evs = try rs.pushChunk(allocator, cfg.tok, token_text, reply_over);
         if (evs.len > 0) try sink.emitEvents(evs);
 
-        if (stream.ws_mode == null and rs.gated_stream and stream.keepaliveDue()) {
+        if (cfg.keepalive_style != .none and stream.ws_mode == null and rs.gated_stream and stream.keepaliveDue()) {
             const beat_evs = try rs.onKeepalive(allocator, stream.io, cfg.tok);
             if (beat_evs.len > 0) {
                 sink.emitEvents(beat_evs) catch {
@@ -583,7 +583,7 @@ test "StreamPump.run dynamically follows ts.slot across thought continuation" {
 test "sendStreamIdleFor dispatches sse_comment and anthropic_ping styles cleanly" {
     const wait = slot_admission.QueueWait{ .ahead = 1, .running_prompt = 100, .running_generated = 50, .running_max = 1000, .tps = 0 };
 
-    for ([_]generation_stream.KeepaliveStyle{ .sse_comment, .anthropic_ping }) |style| {
+    for ([_]generation_stream.KeepaliveStyle{ .sse_comment, .anthropic_ping, .none }) |style| {
         var sv: [2]std.posix.fd_t = undefined;
         try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
         defer _ = std.c.close(sv[1]);
@@ -606,6 +606,7 @@ test "sendStreamIdleFor dispatches sse_comment and anthropic_ping styles cleanly
                 const ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
                 try testing.expectEqualStrings(": queued behind 1 request(s); running 50 of 1000 tokens\n\n" ++ ping ++ ping, raw);
             },
+            .none => try testing.expectEqualStrings("", raw),
         }
     }
 }

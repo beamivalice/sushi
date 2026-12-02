@@ -126,7 +126,30 @@ pub fn requestCacheKey(root: std.json.ObjectMap) u64 {
     };
     if (root.get("system")) |v| return hashTextValue(v) orelse 0;
     if (root.get("instructions")) |v| return hashTextValue(v) orelse 0;
+    if (root.get("systemInstruction") orelse root.get("system_instruction")) |v| return hashGeminiSystemValue(v) orelse 0;
     return 0;
+}
+
+fn hashGeminiSystemValue(v: std.json.Value) ?u64 {
+    return switch (v) {
+        .string => |t| if (t.len == 0) null else std.hash.Wyhash.hash(3, t),
+        .object => |obj| blk: {
+            const parts = obj.get("parts") orelse break :blk null;
+            if (parts != .array) break :blk null;
+            var h = std.hash.Wyhash.init(3);
+            var n: usize = 0;
+            for (parts.array.items) |part| {
+                if (part != .object) continue;
+                const tv = part.object.get("text") orelse continue;
+                if (tv != .string or tv.string.len == 0) continue;
+                if (n > 0) h.update("\n");
+                h.update(tv.string);
+                n += 1;
+            }
+            break :blk if (n == 0) null else h.final();
+        },
+        else => null,
+    };
 }
 
 fn hashTextValue(v: std.json.Value) ?u64 {
@@ -371,7 +394,7 @@ test "tokenIdFault names the first entry that is no token id" {
 
 
 /// A tool name the call markup can carry: no whitespace, quote, angle bracket or control byte, at most 128 long.
-fn toolNameCarriable(name: []const u8) bool {
+pub fn toolNameCarriable(name: []const u8) bool {
     if (name.len == 0 or name.len > 128) return false;
     for (name) |c| switch (c) {
         0...0x20, 0x7f, '<', '>', '"' => return false,
@@ -877,5 +900,27 @@ test "M-44: toolsFault enforces max tools cap across top-level and namespace too
         const why = toolsFault(&buf, parsed.value, .responses) orelse return error.ExpectedNamespaceToolsCapFault;
         try testing.expect(std.mem.indexOf(u8, why, "'tools'") != null);
     }
+}
+
+test "requestCacheKey hashes Gemini systemInstruction text parts" {
+    const a = testing.allocator;
+    var p1 = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"systemInstruction":{"parts":[{"text":"alpha"},{"text":"beta"}]}}
+    , .{});
+    defer p1.deinit();
+    var p2 = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"system":"alpha\nbeta"}
+    , .{});
+    defer p2.deinit();
+    var p3 = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"systemInstruction":{"parts":[{"text":"other"}]}}
+    , .{});
+    defer p3.deinit();
+    const k1 = requestCacheKey(p1.value.object);
+    const k2 = requestCacheKey(p2.value.object);
+    const k3 = requestCacheKey(p3.value.object);
+    try testing.expect(k1 != 0);
+    try testing.expectEqual(k1, k2);
+    try testing.expect(k1 != k3);
 }
 

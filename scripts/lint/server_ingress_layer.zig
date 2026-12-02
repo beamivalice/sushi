@@ -10,12 +10,12 @@
 //!   L1: `ws.zig`, `http.zig`
 //!   L2: `http_conn.zig`, `request_parse.zig`, `reply.zig`
 //!   L3: `request_fields.zig`, `tool_progress.zig`, `request_arm.zig`
-//!   L4: `responses.zig`, `reply_stream.zig`
+//!   L4: `responses.zig`, `reply_stream.zig`, `gemini.zig`
 //!   L5: `request_policy.zig`, `request_media.zig`, `request_admission.zig`, `web_tools.zig`
 //!   L6: `generation_stream.zig`
 //!   L7: `stream_pump.zig`, `request_ingress.zig`, `models_api.zig`, `downloads.zig`
 //!   L8: `completions.zig`, `chat_completions.zig`, `anthropic.zig`, `responses_api.zig`,
-//!       `settings_api.zig`
+//!       `gemini_api.zig`, `settings_api.zig`
 //!   L9: `server.zig`
 //!   L10: `server_test.zig`
 const std = @import("std");
@@ -48,6 +48,7 @@ const layers = [_]Layer{
     .{ .path = "src/request_arm.zig", .rank = 3 },
     .{ .path = "src/responses.zig", .rank = 4 },
     .{ .path = "src/reply_stream.zig", .rank = 4 },
+    .{ .path = "src/gemini.zig", .rank = 4 },
     .{ .path = "src/request_policy.zig", .rank = 5 },
     .{ .path = "src/request_media.zig", .rank = 5 },
     .{ .path = "src/request_admission.zig", .rank = 5 },
@@ -61,6 +62,7 @@ const layers = [_]Layer{
     .{ .path = "src/chat_completions.zig", .rank = 8 },
     .{ .path = "src/anthropic.zig", .rank = 8 },
     .{ .path = "src/responses_api.zig", .rank = 8 },
+    .{ .path = "src/gemini_api.zig", .rank = 8 },
     .{ .path = "src/settings_api.zig", .rank = 8 },
     .{ .path = "src/server.zig", .rank = 9 },
     .{ .path = "src/server_test.zig", .rank = 10 },
@@ -74,6 +76,7 @@ const host_leaves = [_][]const u8{
     "src/http.zig",
     "src/request_arm.zig",
     "src/web_tools.zig",
+    "src/gemini.zig",
 };
 
 const host_parse_leaves = [_][]const u8{
@@ -86,6 +89,7 @@ const generative_surfaces = [_][]const u8{
     "src/chat_completions.zig",
     "src/anthropic.zig",
     "src/responses_api.zig",
+    "src/gemini_api.zig",
 };
 
 const duplicate_escaper_fns = [_][]const u8{

@@ -5488,3 +5488,77 @@ test "server: declined SSD tier re-arms on per-model prefix_cache_disk_gb edit a
     }.run);
     try testing.expect(Scenario.checked > 0);
 }
+
+test "gemini_api: server route dispatch returns Gemini error envelopes for 401, 404, 405, and 400" {
+    const t = std.testing;
+    var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    const prev_sch = server_state.global_scheduler;
+    defer server_state.global_scheduler = prev_sch;
+    server_state.global_scheduler = &sch;
+
+    // 404 on unknown :action (with slash model ID) before any model load.
+    {
+        const raw = try serveOneForTest(
+            "POST /v1beta/models/org/local-model:embedContent HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        defer t.allocator.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 404 Not Found\r\n"));
+        const body = responseBody(raw);
+        try t.expect(std.mem.indexOf(u8, body, "\"code\":404") != null);
+        try t.expect(std.mem.indexOf(u8, body, "\"status\":\"NOT_FOUND\"") != null);
+    }
+
+    // 405 on GET /v1beta/models/... with Gemini error envelope.
+    {
+        const raw = try serveOneForTest(
+            "GET /v1beta/models/org/local-model:generateContent HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        defer t.allocator.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 405 Method Not Allowed\r\n"));
+        try t.expect(std.mem.indexOf(u8, raw, "Allow: POST\r\n") != null);
+        const body = responseBody(raw);
+        try t.expect(std.mem.indexOf(u8, body, "\"code\":405") != null);
+        try t.expect(std.mem.indexOf(u8, body, "\"status\":\"INVALID_ARGUMENT\"") != null);
+    }
+
+    // 400 on empty body for POST /v1beta/models/...:generateContent before any model load.
+    {
+        const raw = try serveOneForTest(
+            "POST /v1beta/models/org/local-model:generateContent HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        );
+        defer t.allocator.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 Bad Request\r\n"));
+        const body = responseBody(raw);
+        try t.expect(std.mem.indexOf(u8, body, "\"code\":400") != null);
+        try t.expect(std.mem.indexOf(u8, body, "\"status\":\"INVALID_ARGUMENT\"") != null);
+    }
+
+    // 401 UNAUTHENTICATED without key under strict auth, and accepted with x-goog-api-key.
+    {
+        const prev_key = server_state.g_api_key;
+        const prev_strict = server_state.g_api_key_strict;
+        defer {
+            server_state.g_api_key = prev_key;
+            server_state.g_api_key_strict = prev_strict;
+        }
+        server_state.g_api_key = "s3cret";
+        server_state.g_api_key_strict = true;
+
+        const denied = try serveOneForTest(
+            "POST /v1beta/models/org/local-model:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        defer t.allocator.free(denied);
+        try t.expect(std.mem.startsWith(u8, denied, "HTTP/1.1 401 Unauthorized\r\n"));
+        const dbody = responseBody(denied);
+        try t.expect(std.mem.indexOf(u8, dbody, "\"code\":401") != null);
+        try t.expect(std.mem.indexOf(u8, dbody, "\"status\":\"UNAUTHENTICATED\"") != null);
+
+        const authed = try serveOneForTest(
+            "POST /v1beta/models/org/local-model:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: localhost\r\nx-goog-api-key: s3cret\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        defer t.allocator.free(authed);
+        // Passes auth and reaches model routing (503 no default model loaded in empty test registry).
+        try t.expect(std.mem.startsWith(u8, authed, "HTTP/1.1 503 Service Unavailable\r\n"));
+        try t.expect(std.mem.indexOf(u8, responseBody(authed), "\"status\":\"UNAVAILABLE\"") != null);
+    }
+}

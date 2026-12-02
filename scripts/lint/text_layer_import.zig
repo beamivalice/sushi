@@ -98,6 +98,8 @@ const forbidden_exact = [_][]const u8{
     "src/sampler.zig",
     "src/server.zig",
     "src/anthropic.zig",
+    "src/gemini.zig",
+    "src/gemini_api.zig",
     "src/chat_completions.zig",
     "src/completions.zig",
     "src/main.zig",

@@ -12,12 +12,16 @@ const testing = std.testing;
 /// Thin re-export for callers outside the HTTP surface (e.g. `prefix_cache_admin.zig`).
 pub const jsonEscape = json_text.jsonEscape;
 
-/// The error envelope a request's API takes: OpenAI's `{"error":{...}}` or Anthropic's `{"type":"error",...}`.
-pub const Api = enum { openai, anthropic };
+/// The error envelope a request's API takes: OpenAI's `{"error":{...}}`, Anthropic's `{"type":"error",...}`,
+/// or Gemini's `{"error":{"code":N,"message":...,"status":"..."}}`.
+pub const Api = enum { openai, anthropic, gemini };
 
-/// The one predicate of a request's API: every path under `/v1/messages` is Anthropic's, its 401 and 404 included.
+/// The one predicate of a request's API: `/v1/messages` is Anthropic's, `/v1beta/models` is Gemini's,
+/// their 401 and 404 included.
 pub fn apiOfPath(path: []const u8) Api {
-    return if (std.mem.eql(u8, path, "/v1/messages") or std.mem.startsWith(u8, path, "/v1/messages/")) .anthropic else .openai;
+    if (std.mem.eql(u8, path, "/v1/messages") or std.mem.startsWith(u8, path, "/v1/messages/")) return .anthropic;
+    if (std.mem.eql(u8, path, "/v1beta/models") or std.mem.startsWith(u8, path, "/v1beta/models/")) return .gemini;
+    return .openai;
 }
 
 pub const BindConfig = struct {
@@ -114,7 +118,7 @@ pub fn logHttpResponse(status: []const u8, content_type: []const u8, body: []con
 /// Standard CORS methods and SDK request headers advertised on open API routes
 /// (origin-restricted routes omit wildcard CORS entirely via `Conn.cors_restricted`).
 pub const CORS_ALLOW_METHODS = "POST, GET, DELETE, OPTIONS";
-pub const CORS_ALLOW_HEADERS = "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, x-stainless-lang, x-stainless-package-version, x-stainless-os, x-stainless-arch, x-stainless-runtime, x-stainless-runtime-version, x-stainless-retry-count, x-stainless-timeout, x-stainless-helper-method";
+pub const CORS_ALLOW_HEADERS = "Content-Type, Authorization, x-api-key, x-goog-api-key, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, x-stainless-lang, x-stainless-package-version, x-stainless-os, x-stainless-arch, x-stainless-runtime, x-stainless-runtime-version, x-stainless-retry-count, x-stainless-timeout, x-stainless-helper-method";
 
 /// The `Access-Control-Allow-Headers` value each SSE surface advertises.
 pub const SSE_ALLOW_HEADERS_DEFAULT = CORS_ALLOW_HEADERS;
@@ -269,6 +273,9 @@ pub const ErrorEnvelope = struct {
             .anthropic => std.fmt.allocPrint(allocator,
                 \\{{"type":"error","error":{{"type":"{s}","message":{s}}}}}
             , .{ self.types.anthropic, esc }),
+            .gemini => std.fmt.allocPrint(allocator,
+                \\{{"error":{{"code":{d},"message":{s},"status":"{s}"}}}}
+            , .{ self.status, esc, geminiErrorStatus(self.status) }),
         };
     }
 
@@ -308,6 +315,13 @@ pub const ErrorEnvelope = struct {
             \\{{"type":"error","code":"{s}","message":{s},"param":null}}
         , .{ self.types.openai, esc });
     }
+
+    /// The terminal SSE frame of a Gemini `:streamGenerateContent` error after headers were sent.
+    pub fn geminiStreamFrame(self: ErrorEnvelope, allocator: std.mem.Allocator) ![]u8 {
+        const body_bytes = try self.body(allocator, .gemini);
+        defer allocator.free(body_bytes);
+        return std.fmt.allocPrint(allocator, "data: {s}\n\n", .{body_bytes});
+    }
 };
 
 /// A code as written in a body: its number, or `null`.
@@ -325,6 +339,19 @@ pub fn anthropicErrorType(status: u32) []const u8 {
         413 => "request_too_large",
         429 => "rate_limit_error",
         else => if (status >= 500) "api_error" else "invalid_request_error",
+    };
+}
+
+/// Gemini's canonical gRPC status string for an HTTP status code.
+pub fn geminiErrorStatus(status: u32) []const u8 {
+    return switch (status) {
+        400 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        429 => "RESOURCE_EXHAUSTED",
+        503 => "UNAVAILABLE",
+        else => if (status >= 500) "INTERNAL" else "INVALID_ARGUMENT",
     };
 }
 
@@ -463,4 +490,33 @@ test "an error envelope is the same bytes in every frame and API" {
     const class = try refused.body(a, .anthropic);
     defer a.free(class);
     try testing.expectEqualStrings("{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"gone\"}}", class);
+
+    const gem = try e.body(a, .gemini);
+    defer a.free(gem);
+    try testing.expectEqualStrings("{\"error\":{\"code\":429,\"message\":" ++ quoted ++ ",\"status\":\"RESOURCE_EXHAUSTED\"}}", gem);
+    const gem_refused = try refused.body(a, .gemini);
+    defer a.free(gem_refused);
+    try testing.expectEqualStrings("{\"error\":{\"code\":404,\"message\":\"gone\",\"status\":\"NOT_FOUND\"}}", gem_refused);
+    const gem_sse = try e.geminiStreamFrame(a);
+    defer a.free(gem_sse);
+    try testing.expectEqualStrings("data: {\"error\":{\"code\":429,\"message\":" ++ quoted ++ ",\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n", gem_sse);
+}
+
+test "apiOfPath and geminiErrorStatus classify Gemini routes and gRPC status codes" {
+    try testing.expectEqual(Api.gemini, apiOfPath("/v1beta/models"));
+    try testing.expectEqual(Api.gemini, apiOfPath("/v1beta/models/local:generateContent"));
+    try testing.expectEqual(Api.gemini, apiOfPath("/v1beta/models/org/repo:streamGenerateContent"));
+    try testing.expectEqual(Api.anthropic, apiOfPath("/v1/messages"));
+    try testing.expectEqual(Api.anthropic, apiOfPath("/v1/messages/count_tokens"));
+    try testing.expectEqual(Api.openai, apiOfPath("/v1/chat/completions"));
+    try testing.expectEqual(Api.openai, apiOfPath("/v1/models"));
+
+    try testing.expectEqualStrings("INVALID_ARGUMENT", geminiErrorStatus(400));
+    try testing.expectEqualStrings("UNAUTHENTICATED", geminiErrorStatus(401));
+    try testing.expectEqualStrings("PERMISSION_DENIED", geminiErrorStatus(403));
+    try testing.expectEqualStrings("NOT_FOUND", geminiErrorStatus(404));
+    try testing.expectEqualStrings("RESOURCE_EXHAUSTED", geminiErrorStatus(429));
+    try testing.expectEqualStrings("UNAVAILABLE", geminiErrorStatus(503));
+    try testing.expectEqualStrings("INTERNAL", geminiErrorStatus(500));
+    try testing.expectEqualStrings("INVALID_ARGUMENT", geminiErrorStatus(413));
 }

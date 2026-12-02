@@ -39,6 +39,7 @@ test {
     _ = @import("cli_flags.zig");
     _ = @import("completions.zig");
     _ = @import("downloads.zig");
+    _ = @import("gemini_api.zig");
     _ = @import("generation_stream.zig");
     _ = @import("http_conn.zig");
     _ = @import("http_head.zig");

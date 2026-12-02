@@ -37,6 +37,8 @@ const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
 const anthropic = @import("anthropic.zig");
 const completions = @import("completions.zig");
+const gemini = @import("gemini.zig");
+const gemini_api = @import("gemini_api.zig");
 const responses_api = @import("responses_api.zig");
 const generation_stream = @import("generation_stream.zig");
 const http_conn = @import("http_conn.zig");
@@ -397,6 +399,7 @@ pub fn serve(
         log.info("  POST /v1/responses/compact\n", .{});
         log.info("  GET  /v1/responses/{{id}}\n", .{});
         log.info("  DEL  /v1/responses/{{id}}\n", .{});
+        log.info("  POST /v1beta/models/{{model}}:generateContent | :streamGenerateContent | :countTokens (Gemini)\n", .{});
         log.info("  POST /tokenize\n", .{});
         log.info("  POST /detokenize\n\n", .{});
         var chat_url_buf: [96]u8 = undefined;
@@ -984,7 +987,7 @@ pub fn handleConnection(
             }
         },
         // Model-backed routes proceed to model resolution below.
-        .props, .chat_completions, .completions, .messages, .messages_count_tokens, .tokenize, .detokenize => {},
+        .props, .chat_completions, .completions, .messages, .messages_count_tokens, .gemini_models, .tokenize, .detokenize => {},
     };
 
     // ── Resolve target model via scheduler (`ensureLoaded`).
@@ -999,6 +1002,13 @@ pub fn handleConnection(
         try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Unknown endpoint", 404);
         return;
     };
+    var gemini_model_buf: [512]u8 = undefined;
+    const gemini_route: ?gemini.ModelAction = if (matched.id == .gemini_models) blk: {
+        break :blk gemini.parseModelAction(path, &gemini_model_buf) orelse {
+            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Unknown Gemini model endpoint (expected /v1beta/models/{model}:generateContent, :streamGenerateContent, or :countTokens)", 404);
+            return;
+        };
+    } else null;
     // Extract and decode the top-level `"model"` key via RFC-8259 JSON scanning
     // (decodes escaped keys like `"\u006dodel"` and escaped values like Swift's
     // `org\/repo` or `\u002f`, skips nested `"model"` keys, and rejects duplicate
@@ -1008,7 +1018,11 @@ pub fn handleConnection(
     const is_text_gen = matched.isTextGen(method);
     const is_tok_post = matched.isTokenizePost(method);
     const body_model_id: ?[]const u8 = switch (extracted_model) {
-        .empty => null,
+        .empty => if (matched.id == .gemini_models) {
+            log.warn("{s} {s} -> 400 (empty request body)\n", .{ method, path });
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+            return;
+        } else null,
         .ok => |m| m.value,
         .duplicate_model => {
             log.warn("{s} {s} -> 400 (duplicate top-level model key)\n", .{ method, path });
@@ -1031,7 +1045,8 @@ pub fn handleConnection(
         } else null,
     };
     var query_model_buf: [512]u8 = undefined;
-    const requested_model_id = (try routeModel(allocator, stream, registry, body_model_id orelse request_parse.queryModel(&query_model_buf, raw_path) orelse "")) orelse return;
+    const target_model_id = if (gemini_route) |gr| gr.model else (body_model_id orelse request_parse.queryModel(&query_model_buf, raw_path) orelse "");
+    const requested_model_id = (try routeModel(allocator, stream, registry, target_model_id)) orelse return;
     // A text-gen route aimed at a KNOWN non-text model is refused before the load it would cost; the post-load
     // `text_gen_reject` below stays the authoritative crash barrier.
     if (is_text_gen and try refuseNonTextModel(allocator, stream, registry, requested_model_id)) return;
@@ -1070,6 +1085,7 @@ pub fn handleConnection(
         .completions => try completions.handleCompletions(allocator, stream, request_body, lm),
         .messages => try anthropic.handleAnthropicMessages(allocator, stream, request_body, lm),
         .messages_count_tokens => try anthropic.handleAnthropicCountTokens(allocator, stream, request_body, lm),
+        .gemini_models => try gemini_api.handleGemini(allocator, stream, raw_path, request_body, lm, gemini_route.?.action),
         .responses => {
             std.debug.assert(is_post);
             try responses_api.handleResponses(allocator, stream, request_body, lm, .{});

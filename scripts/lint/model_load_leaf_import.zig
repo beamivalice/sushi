@@ -20,6 +20,8 @@ const forbidden_files = [_][]const u8{
     "src/server.zig",
     "src/http_conn.zig",
     "src/anthropic.zig",
+    "src/gemini.zig",
+    "src/gemini_api.zig",
     "src/responses_api.zig",
     "src/generation_stream.zig",
     "src/completions.zig",

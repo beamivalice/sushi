@@ -21,6 +21,7 @@ pub const RouteId = enum {
     responses,
     responses_compact,
     responses_item,
+    gemini_models,
     models,
     models_load_preview,
     models_rescan,
@@ -119,9 +120,10 @@ pub const table = [_]Spec{
     .{ .id = .tools, .pattern = "/v1/tools", .allow = "POST" },
     .{ .id = .update, .pattern = "/v1/update", .allow = "POST" },
 
-    // Prefix routes (`/v1/responses/{id}`, `/v1/models/{id}`).
+    // Prefix routes (`/v1/responses/{id}`, `/v1/models/{id}`, `/v1beta/models/{model}:{action}`).
     .{ .id = .responses_item, .pattern = "/v1/responses/", .match = .prefix, .allow = "GET, HEAD, DELETE", .cross_origin = .always },
     .{ .id = .models_item, .pattern = "/v1/models/", .match = .prefix, .allow = "GET, HEAD" },
+    .{ .id = .gemini_models, .pattern = "/v1beta/models/", .match = .prefix, .allow = "POST", .text_gen_post = true },
 };
 
 /// Resolve `path` (query string already stripped) against the route table, checking exact
@@ -242,4 +244,23 @@ test "http_routes: text-gen, status, auth-exempt, and cross-origin classificatio
 test "H-06: stored Responses item and compact routes require cross-origin protection" {
     try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/v1/responses/resp_abc"));
     try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/v1/responses/compact"));
+}
+
+test "http_routes: Gemini /v1beta/models prefix route matches POST text-gen and rejects GET" {
+    const cases = [_][]const u8{
+        "/v1beta/models/local-pack:generateContent",
+        "/v1beta/models/org/slash-model:streamGenerateContent",
+        "/v1beta/models/local-pack:countTokens",
+    };
+    for (cases) |path| {
+        const matched = find(path) orelse return error.RouteNotFound;
+        try testing.expectEqual(RouteId.gemini_models, matched.id);
+        try testing.expectEqualStrings("POST", matched.allow);
+        try testing.expect(methodAllowed(matched.allow, "POST"));
+        try testing.expect(!methodAllowed(matched.allow, "GET"));
+        try testing.expect(isTextGenRoute("POST", path));
+        try testing.expect(!isTextGenRoute("GET", path));
+        try testing.expectEqual(CrossOriginGuard.none, crossOriginGuard(path));
+        try testing.expect(!matched.restrictsCors());
+    }
 }
