@@ -167,7 +167,7 @@ pub const RuntimeSetupArgs = struct {
 /// MTP head KV quant, GPU wired-memory policy, and JIT closure compilation.
 pub fn applyRuntimeSetup(args: RuntimeSetupArgs) !void {
     if (args.kv_quant.scheme != .off or args.xfm.cache.config.scheme != args.kv_quant.scheme) {
-        try args.xfm.cache.reinit(args.config.num_hidden_layers, args.kv_quant);
+        try args.xfm.cache.reinit(args.config.num_hidden_layers + args.config.loop_extra_layers, args.kv_quant);
     }
     if (args.mtp_head_kv_quant) |flag| Trunk.mtp_head_kv_quant_flag = flag;
     if (args.profile.appliesHeadKvQuant()) {

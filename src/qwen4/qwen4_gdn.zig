@@ -3459,6 +3459,29 @@ fn holdSpecReplay(ssm: *SSMCacheEntry, geo: gdn_decode.Geometry, inputs: gdn_dec
 
 /// Stage 1: Resolve or compute GDN input projections (`qkv`, `z`, `a`, `b`), taking ownership of
 /// caller-supplied `projected` slices when present.
+/// Adds the adapter's separate `in_proj_a`/`in_proj_b` deltas to one packed `[B,S,2*Hv]` projection.
+fn loopLoraPackedAb(self: *Trunk, li: u32, x: mlx.mlx_array, proj: *GdnProjected) !void {
+    const da = (try self.loopLoraDelta(li, "linear_attn.in_proj_a", x)) orelse return;
+    defer _ = mlx.mlx_array_free(da);
+    const db = (try self.loopLoraDelta(li, "linear_attn.in_proj_b", x)) orelse return;
+    defer _ = mlx.mlx_array_free(db);
+    const arr = [_]mlx.mlx_array{ da, db };
+    const vec = mlx.mlx_vector_array_new_data(&arr, 2);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var both = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(both);
+    try mlx.check(mlx.mlx_concatenate_axis(&both, vec, 2, self.s));
+    var sum = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(sum);
+    try mlx.check(mlx.mlx_add(&sum, proj.a, both, self.s));
+    _ = mlx.mlx_array_free(proj.a);
+    _ = mlx.mlx_array_free(proj.b);
+    proj.a = sum;
+    sum = .{ .ctx = null };
+    proj.b = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_array_set(&proj.b, proj.a));
+}
+
 fn projectGdnInputs(
     self: *Trunk,
     x: mlx.mlx_array,
@@ -3523,6 +3546,7 @@ fn tryGdnDecodeRecur(
     inv_sqrt_sc: mlx.mlx_array,
 ) !?mlx.mlx_array {
     const cfg = &self.config;
+    if (self.loop_pass > 0 or self.loop_coda) return null;
     if (!(dims.batch == 1 and dims.kernel == 4 and ssm.initialized and ssm.conv_state.ctx != null and
         ssm.ssm_state.ctx != null and (if (self.spec_capture_ssm) dims.seq_len >= 2 else dims.seq_len == 1) and
         !cfg.kda_vector_gate and !qwen4Standin().gdn_recur and
@@ -3989,7 +4013,7 @@ fn finishGdnOutput(
     const cfg = &self.config;
     // Fused epilogue -> int8: rms_norm(y) * gate(z) -> (xq, xs) straight into `la.out`,
     // eliminating the `[B, S, Hv*128]` BF16 buffer and freeing `y_bthd`/`z_proj` before `la.out`.
-    if (!dims.skip_output and trunk_mod.linear_tap == null and dims.dv == 128 and dims.batch > 0 and dims.seq_len > 0 and
+    if (self.loop_pass == 0 and !self.loop_coda and !dims.skip_output and trunk_mod.linear_tap == null and dims.dv == 128 and dims.batch > 0 and dims.seq_len > 0 and
         mlx.mlx_array_dtype(y_bthd.*) == .bfloat16 and mlx.mlx_array_dtype(z_proj.*) == .bfloat16 and
         mlx.mlx_array_dtype(la.norm_w) == .bfloat16)
     {
@@ -4014,7 +4038,7 @@ fn finishGdnOutput(
         if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
         if (try gdnNormGateFused(self.s, y_bthd.*, z_proj.*, 0, dims.value_dim, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, dims.num_v_heads, dims.dv, dims.batch, dims.seq_len)) |flat| {
             defer _ = mlx.mlx_array_free(flat);
-            return if (dims.skip_output) standinRef(flat) else self.qmatmul(flat, &la.out);
+            return if (dims.skip_output) standinRef(flat) else self.loopLoraOwn(self.loop_layer, "linear_attn.out_proj", flat, try self.qmatmul(flat, &la.out));
         }
     }
 
@@ -4041,7 +4065,7 @@ fn finishGdnOutput(
     defer _ = mlx.mlx_array_free(out_flat);
     try mlx.check(mlx.mlx_reshape(&out_flat, out_gated, &out_flat_shape, 3, self.s));
 
-    return if (dims.skip_output) standinRef(out_flat) else self.qmatmul(out_flat, &la.out);
+    return if (dims.skip_output) standinRef(out_flat) else self.loopLoraOwn(self.loop_layer, "linear_attn.out_proj", out_flat, try self.qmatmul(out_flat, &la.out));
 }
 
 /// Takes ownership of supplied projection slices; recurrent state remains per request.
@@ -4081,6 +4105,19 @@ pub fn gatedDeltaNetProjected(
 
     var proj = try projectGdnInputs(self, x, la, dims, projected);
     defer proj.deinit();
+
+    // Recurrent-depth adapter: the extra passes add the rank-16 deltas on top of the frozen base projections.
+    if (self.loop_pass > 0 or self.loop_coda) {
+        const li: u32 = @intCast(layer_idx);
+        proj.qkv = try self.loopLoraOwn(li, "linear_attn.in_proj_qkv", x, proj.qkv);
+        proj.z = try self.loopLoraOwn(li, "linear_attn.in_proj_z", x, proj.z);
+        if (proj.ab_packed) {
+            try loopLoraPackedAb(self, li, x, &proj);
+        } else {
+            proj.a = try self.loopLoraOwn(li, "linear_attn.in_proj_a", x, proj.a);
+            proj.b = try self.loopLoraOwn(li, "linear_attn.in_proj_b", x, proj.b);
+        }
+    }
 
     try prepareSharedConstants(self);
     const inv_scale_sq = self.arch_state.qwen4.gdn_q_scale.?;

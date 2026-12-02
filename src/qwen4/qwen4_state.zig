@@ -19,6 +19,8 @@ const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_qsa = @import("qwen4_qsa.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
+const qwen4_loop = @import("qwen4_loop.zig");
+const loop_spec = @import("../loop_spec.zig");
 const qwen4_plan = @import("qwen4_plan_exec.zig");
 const model = @import("../model.zig");
 const Trunk = trunk.Trunk;
@@ -43,6 +45,8 @@ pub const State = struct {
     qsa_score_bank_builds: usize = 0,
     /// The MTP head, loaded when the pack carries `mtp.*`.
     mtp: ?qwen4_mtp.Qwen4Mtp = null,
+    /// The recurrent-depth adapter (`--loop` or `<model-dir>/loop/`), when it is a looped pack.
+    loop: ?*qwen4_loop.Adapter = null,
     /// Whose per-request state the head currently holds (`qwen4MtpActivate`).
     mtp_owner: ?*qwen4_mtp.Qwen4MtpState = null,
     /// GatedDeltaNet decode constants, built on first use: ones([dk]) for the parameter-free rms_norm, the bf16
@@ -79,6 +83,19 @@ pub const State = struct {
     /// one model-owned piece, and the scheduler makes the slot that uses it exclusive (`slotExclusiveDecode`).
     pub fn sharesReadonly(self: *const State) bool {
         return self.model != null;
+    }
+
+    /// The loop adapter's LoRA delta for one visit (`arch_state.loopLoraDelta` dispatches here).
+    pub fn loopLoraDelta(self: *State, t: *Trunk, pass: u32, coda: bool, layer: u32, subkey: []const u8, x: mlx.mlx_array) !?mlx.mlx_array {
+        const lp = self.loop orelse return null;
+        var buf: [192]u8 = undefined;
+        const key = if (coda)
+            std.fmt.bufPrint(&buf, "coda.layers.{d}.{s}", .{ layer, subkey }) catch return null
+        else if (pass > 0)
+            std.fmt.bufPrint(&buf, "pass.{d}.layers.{d}.{s}", .{ pass, layer, subkey }) catch return null
+        else
+            return null;
+        return lp.loraDelta(t.s, key, x);
     }
 
     /// GDN per-position capture, the PLE window and token capture and the positional QSA key histories
@@ -157,6 +174,8 @@ pub const State = struct {
         self.qsa_pooled_rope.deinit();
         if (self.mtp) |*m| m.deinit(allocator);
         self.mtp = null;
+        if (self.loop) |l| l.deinit();
+        self.loop = null;
         self.mtp_owner = null;
         self.mixer = null;
         if (self.model) |st| {
@@ -278,6 +297,40 @@ pub const Ctx = struct {
 fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
     const allocator = args.allocator;
     const config = args.config.*;
+    const config_mut = @constCast(args.config);
+    var loop: ?*qwen4_loop.Adapter = null;
+    if (config.loop.spec.isRequested()) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const model_dir: []const u8 = if (config.ngram_table_path) |p| std.fs.path.dirname(p) orelse "" else if (config.expert_source_dir) |d| d else "";
+        const dir = (loop_spec.resolveDirForSpec(allocator, io, model_dir, config.loop.spec) catch null) orelse {
+            log.err("[qwen4] --loop: no readable loop adapter under {s}/loop or the given directory\n", .{model_dir});
+            return error.LoopManifestMissing;
+        };
+        defer allocator.free(dir);
+        loop = try qwen4_loop.Adapter.load(io, allocator, dir);
+        const ad = loop.?;
+        if (ad.num_passes < 2 or ad.core_end <= ad.core_start) {
+            ad.deinit();
+            loop = null;
+            return error.LoopManifestMissing;
+        }
+        if (config.loop.spec.depth) |d| if (d != ad.num_passes) {
+            log.err("[qwen4] --loop-depth {d}: this export ships {d} passes; the adapter's trained depth is what runs\n", .{ d, ad.num_passes });
+            ad.deinit();
+            loop = null;
+            return error.LoopDepthUnsupported;
+        };
+        config_mut.loop.active = true;
+        config_mut.loop.depth = ad.num_passes;
+        config_mut.loop.trained_passes = ad.num_passes;
+        config_mut.loop.cd_omega = ad.loop_cd_omega;
+        config_mut.loop.cd_ref = config.loop.spec.cd_ref;
+        config_mut.loop_core_start = ad.core_start;
+        config_mut.loop_core_end = ad.core_end;
+        config_mut.loop_extra_layers = (ad.num_passes - 1) * (ad.core_end - ad.core_start);
+        log.info("[qwen4] loop adapter: T={d}, core {d}..{d}, hc={d}, hidden={d}, mixers={d}, loopcd omega={d}\n", .{ ad.num_passes, ad.core_start, ad.core_end, ad.hc, ad.hidden, ad.mixer_layers.len, ad.loop_cd_omega });
+    }
+    errdefer if (loop) |l| l.deinit();
     const weights = args.weights;
     const prefix = args.prefix;
     const name_buf = args.name_buf;
@@ -375,6 +428,7 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
         .model = st,
         .mixer = mixer,
         .mtp = mtp,
+        .loop = loop,
         .decode_async_ladder = qwen4_common.qwen4DecodeLadderStride(
             if (std.c.getenv("SUSHI_DECODE_ASYNC_LADDER")) |v| std.mem.span(v) else null,
         ),

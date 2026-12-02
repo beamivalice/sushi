@@ -44,6 +44,9 @@ pub const CaptureLayers = struct {
 pub const ForwardCtx = struct {
     cache: *KVCache,
     moe_seq_offset: *usize,
+    /// Added to every KV-cache layer index: a looped pack's extra core pass parks its full-attention layers past the base pass's.
+    cache_layer_offset: u32 = 0,
+    /// `ssm_entries[0..num_hidden_layers]` plus the loop's extra core-pass state; checkpoints cover the whole slice.
     ssm_entries: ?[]SSMCacheEntry,
     ssm_member_gen: u64 = 0,
     /// The arch's own per-forward context (`arch/arch_state.zig`): a field per enabled arch.

@@ -475,6 +475,10 @@ pub const Trunk = struct {
     /// at construction from `SUSHI_DECODE_ASYNC_LADDER` — a per-layer
     /// getenv would cost more than the overlap it buys.
     decode_async_ladder: u32 = 0,
+    /// Recurrent-depth loop visit state (0/off for a plain pass), read by `loopLoraOwn`.
+    loop_pass: u32 = 0,
+    loop_coda: bool = false,
+    loop_layer: u32 = 0,
 
     scalars: ScalarConsts = .{},
     /// Reserved-token suppression mask (`[vocab]` bool, true = never
@@ -544,6 +548,23 @@ pub const Trunk = struct {
     pub const deinit = model_handle.deinit;
     pub const resetCache = model_handle.resetCache;
     pub const warmup = model_handle.warmup;
+
+    /// The loop adapter's LoRA delta for `subkey` at the current visit; null on a plain pack or pass 0.
+    pub fn loopLoraDelta(self: *Trunk, layer: u32, subkey: []const u8, x: mlx.mlx_array) !?mlx.mlx_array {
+        return arch_state_mod.loopLoraDelta(self, self.loop_pass, self.loop_coda, layer, subkey, x);
+    }
+
+    /// Adds the loop adapter's LoRA delta for `subkey` to `y` (frees and replaces it when a delta exists).
+    pub fn loopLoraOwn(self: *Trunk, layer: u32, subkey: []const u8, x: mlx.mlx_array, y: mlx.mlx_array) !mlx.mlx_array {
+        if (self.loop_pass == 0 and !self.loop_coda) return y;
+        const d = (try self.loopLoraDelta(layer, subkey, x)) orelse return y;
+        defer _ = mlx.mlx_array_free(d);
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_add(&out, y, d, self.s));
+        _ = mlx.mlx_array_free(y);
+        return out;
+    }
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights) !Trunk {
         // The thread's default GPU stream, not a dedicated one: mlx streams are thread-local.
@@ -691,7 +712,7 @@ pub const Trunk = struct {
         }
 
         // Cache for KV (standard models use all entries, MoE only uses full-attn layers)
-        var cache = try KVCache.init(allocator, config.num_hidden_layers);
+        var cache = try KVCache.init(allocator, config.num_hidden_layers + config.loop_extra_layers);
         errdefer cache.deinit();
         if (config.swaRingTokens() > 0) cache.setSwaRing(config.sliding_window);
 
@@ -1038,7 +1059,7 @@ fn scanAffinePrefillProfile(
     /// The arch-neutral part of `resetCache`: KV cache and SSM entries back to empty.
     pub fn resetTrunk(self: *Trunk) !void {
         const prev_config = self.cache.config;
-        try self.cache.reinit(self.config.num_hidden_layers, prev_config);
+        try self.cache.reinit(self.config.num_hidden_layers + self.config.loop_extra_layers, prev_config);
         if (self.ssm_entries) |entries| {
             for (entries) |*e| {
                 ssmFreeSpecCapture(e);

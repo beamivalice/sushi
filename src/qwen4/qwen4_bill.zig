@@ -52,7 +52,8 @@ pub const joined_round_states: u64 = 2;
 /// Request terms on the static ledger for Flash-Next (`bills.ledgerArch`).
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?ledger.RequestTerms {
     const attn_layers: u64 = config.attnCacheLayerCount();
-    const linear_layers: u64 = @as(u64, config.num_hidden_layers) -| attn_layers;
+    const billed_layers: u64 = config.attnCacheLayersBilled();
+    const linear_layers: u64 = config.linearLayersBilled();
     const trunk_kv = bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
     const has_qsa = config.indexer_budget > 0 and config.indexer_head_dim > 0;
     // `qwen4_store.ensureQsaLayerFixed` allocates one sole `qsa_pooled_buf` per layer (no `qsa_pooled_alt`)
@@ -60,8 +61,8 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const trunk_qsa = config.qsaHistoryBytesPerToken() +| config.qsaScoreBankBytesPerToken();
     const has_mtp = bills_policy.mtpHeadDefaultOn(config);
     const head_bits: u64 = if (has_mtp and qwen4_common.mtpHeadKvQuantEnabled()) kv_bits else 16;
-    const head_kv = if (has_mtp and attn_layers > 0) bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken() / attn_layers, head_bits) else 0;
-    const head_qsa = if (has_mtp and attn_layers > 0) trunk_qsa / attn_layers else 0;
+    const head_kv = if (has_mtp and billed_layers > 0) bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken() / billed_layers, head_bits) else 0;
+    const head_qsa = if (has_mtp and billed_layers > 0) trunk_qsa / billed_layers else 0;
 
     const raw_rate = trunk_kv +| trunk_qsa +| head_kv +| head_qsa;
     const rate = @max(raw_rate +| (std.math.divCeil(u64, raw_rate, pool_class.steps) catch unreachable), 1);
@@ -145,7 +146,7 @@ pub fn gatheredMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64
 
 /// Per-token bytes of the MTP head's own KV at the scheme it was LOADED with, billed once per request when MTP is on.
 pub fn headKvPerToken(config: *const model_mod.ModelConfig) ?u64 {
-    const n = config.attnCacheLayerCount();
+    const n = config.attnCacheLayersBilled();
     if (n == 0) return 0;
     return bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken() / n, headKvBits(config).?);
 }
@@ -157,13 +158,13 @@ pub fn headKvBits(config: *const model_mod.ModelConfig) ?u64 {
 }
 
 pub fn headQsaRing(config: *const model_mod.ModelConfig) ?u64 {
-    const n = config.attnCacheLayerCount();
+    const n = config.attnCacheLayersBilled();
     if (n == 0) return 0;
     return config.qsaRingBytes() / n;
 }
 
 pub fn headStatePerToken(config: *const model_mod.ModelConfig) ?u64 {
-    const n = config.attnCacheLayerCount();
+    const n = config.attnCacheLayersBilled();
     if (n == 0) return 0;
     return bills_policy.statePerTokenBilled(config) / n;
 }

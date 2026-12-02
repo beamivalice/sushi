@@ -318,6 +318,17 @@ pub const InitArgs = struct {
 
 /// Fills the state of the arch `args.config` names, last in the trunk's construction: nothing after it can fail, so a
 /// `State.init` that fails releases what it made. Returns the expert engine of a streamed load.
+/// The loop adapter's LoRA delta for one visit; null on a plain pack, pass 0, or an arch without a looped decoder.
+pub fn loopLoraDelta(t: *Trunk, pass: u32, coda: bool, layer: u32, subkey: []const u8, x: mlx.mlx_array) !?mlx.mlx_array {
+    inline for (tags) |tg| {
+        if (t.arch == tg) return if (comptime has(Decl(tg, "State"), "loopLoraDelta"))
+            try @field(t.arch_state, @tagName(tg)).loopLoraDelta(t, pass, coda, layer, subkey, x)
+        else
+            null;
+    }
+    return null;
+}
+
 pub fn initState(s: *State, args: InitArgs) !?Trunk.ExpertStreamParts {
     const tag = arch_config.tagOf(args.config) orelse return null;
     return switch (tag) {

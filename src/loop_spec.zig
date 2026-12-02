@@ -417,6 +417,33 @@ test "loop spec: hasBakedAdapter and resolveDir detect both loop.json and loop_a
     try testing.expectEqualStrings(found2, explicit);
 }
 
+pub const MlxSpan = struct { passes: u32, core_start: u32, core_end: u32 };
+
+fn jsonU32(v: ?std.json.Value) ?u32 {
+    return switch (v orelse return null) {
+        .integer => |i| std.math.cast(u32, i),
+        else => null,
+    };
+}
+
+/// Reads the pre-folded MLX loop adapter's span (`loop_adapter_mlx.json`): its trained pass count and repeated core.
+/// Null when the file is missing or malformed; the arch's loader validates the full payload and its tensors.
+pub fn readMlxSpan(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) ?MlxSpan {
+    var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return null;
+    defer d.close(io);
+    const raw = d.readFileAlloc(io, "loop_adapter_mlx.json", gpa, .limited(1 << 20)) catch return null;
+    defer gpa.free(raw);
+    var doc = std.json.parseFromSlice(std.json.Value, gpa, raw, .{}) catch return null;
+    defer doc.deinit();
+    if (doc.value != .object) return null;
+    const o = doc.value.object;
+    const passes = jsonU32(o.get("num_passes")) orelse return null;
+    const lo = jsonU32(o.get("core_start")) orelse return null;
+    const hi = jsonU32(o.get("core_end")) orelse return null;
+    if (passes < 2 or hi <= lo) return null;
+    return .{ .passes = passes, .core_start = lo, .core_end = hi };
+}
+
 test "loop spec: LoopCD reference extrapolates past the last pass at its RMS and is identity at omega 0" {
     try testing.expectEqual(@as(?usize, 0), cdRefPass(0.25, .first, 3));
     for ([_]usize{ 2, 3, 4 }) |t| try testing.expectEqual(@as(?usize, t - 2), cdRefPass(0.15, .prev, t));

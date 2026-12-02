@@ -472,7 +472,7 @@ pub fn loadPrimaryCpuState(
     };
     server_state.loop_flag = launch.loop;
     load_settings.applyModelSettings(config, model_settings_mod.overrideFor(allocator, io, model_dir));
-    load_settings.stampLoopAvailability(io, config, model_dir);
+    load_settings.stampLoopAvailability(allocator, io, config, model_dir);
     if (effort_mod.think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
         var choices: [std.enums.values(effort_mod.Effort).len]effort_mod.Effort = undefined;
         if (effort_mod.resolve(served.slice(), e)) |pick| {

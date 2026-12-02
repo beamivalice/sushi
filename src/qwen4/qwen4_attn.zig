@@ -268,7 +268,7 @@ fn gatedFullAttnImpl(
     const flat_shape = [_]c_int{ batch, seq_len, h_count * hd };
 
     // A stacked trellis q/k/v is one launch at the decode widths.
-    var stacked = if (projected == null) try stackedAttnProjections(self, x, fa) else null;
+    var stacked = if (projected == null and self.loop_pass == 0 and !self.loop_coda) try stackedAttnProjections(self, x, fa) else null;
     defer if (stacked) |*values| values.deinit();
     const given: ?*const AttnVerifyInputs = if (stacked) |*values| values else projected;
     const owns_qkv = given == null or (stacked == null and owns_projected);
@@ -384,6 +384,13 @@ fn gatedFullAttnImpl(
     defer if (gate.ctx != null) {
         _ = mlx.mlx_array_free(gate);
     };
+
+    // Recurrent-depth adapter: extra passes add the rank-16 deltas to the frozen q/k/v projections.
+    if ((self.loop_pass > 0 or self.loop_coda) and owns_qkv) {
+        q_proj = try self.loopLoraOwn(layer, "self_attn.q_proj", x, q_proj.?);
+        k_proj = try self.loopLoraOwn(layer, "self_attn.k_proj", x, k_proj.?);
+        v_proj = try self.loopLoraOwn(layer, "self_attn.v_proj", x, v_proj.?);
+    }
 
     if (cfg.attn_output_gate) {
         // Reshape the Q-proj output to [B, S, H, D*2]
@@ -623,7 +630,7 @@ fn gatedFullAttnImpl(
                 defer self.allocator.free(kv_len_buf);
                 var kv_max: c_int = 0;
                 for (slots, 0..) |slot_ctx, i| {
-                    dense_views[i] = try slot_ctx.cache.denseView(layer, self.s);
+                    dense_views[i] = try slot_ctx.cache.denseView(layer + ctx.cache_layer_offset, self.s);
                     const klen: c_int = mlx.getShape(dense_views[i].k)[2];
                     kv_len_buf[i] = klen;
                     if (klen > kv_max) kv_max = klen;
@@ -657,7 +664,7 @@ fn gatedFullAttnImpl(
     }
 
     // Each arm that reads the dense pair builds it (`dense`): the packed gathers read only the quant triples.
-    var kv_view = try cache.updatePacked(layer, k_rope.?, v_t.?, self.s, 0);
+    var kv_view = try cache.updatePacked(layer + ctx.cache_layer_offset, k_rope.?, v_t.?, self.s, 0);
     defer kv_view.deinit();
     const kv_len = kv_view.kShape()[2];
     if (layer == 3) if (qwen4_common.qwen4_trace) |tr| {
@@ -812,7 +819,7 @@ fn gatedAttnTailWithGatePack(
     // Fused transpose (+ optional sigmoid output gate) -> int8 -> fa.o: eliminates the
     // `[B, S, H*D]` BF16 activation buffer, strided copy, and standalone `quantizeRows`,
     // freeing `attn_out`/`gate`/`q_gate_r` before `fa.o` allocates its output.
-    if (!skip_output and trunk_mod.linear_tap == null and attn_out.ctx != null and
+    if (self.loop_pass == 0 and !self.loop_coda and !skip_output and trunk_mod.linear_tap == null and attn_out.ctx != null and
         flat_shape[0] > 0 and flat_shape[1] > 0 and flat_shape[2] > 0)
     {
         const rows: usize = @as(usize, @intCast(flat_shape[0])) * @as(usize, @intCast(flat_shape[1]));
@@ -855,7 +862,7 @@ fn gatedAttnTailWithGatePack(
             defer _ = mlx.mlx_array_free(gated);
             try mlx.check(mlx.mlx_reshape(&gated, gated_4d, &flat_shape, 3, self.s));
             if (skip_output) return standinRef(gated);
-            return self.qmatmul(gated, &fa.o);
+            return self.loopLoraOwn(self.loop_layer, "self_attn.o_proj", gated, try self.qmatmul(gated, &fa.o));
         }
         var gate_sig = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(gate_sig);
@@ -867,14 +874,14 @@ fn gatedAttnTailWithGatePack(
         defer _ = mlx.mlx_array_free(gated);
         try mlx.check(mlx.mlx_reshape(&gated, gated_4d, &flat_shape, 3, self.s));
         if (skip_output) return standinRef(gated);
-        return self.qmatmul(gated, &fa.o);
+        return self.loopLoraOwn(self.loop_layer, "self_attn.o_proj", gated, try self.qmatmul(gated, &fa.o));
     }
 
     var attn_flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(attn_flat);
     try mlx.check(mlx.mlx_reshape(&attn_flat, attn_t, &flat_shape, 3, self.s));
     if (skip_output) return standinRef(attn_flat);
-    return self.qmatmul(attn_flat, &fa.o);
+    return self.loopLoraOwn(self.loop_layer, "self_attn.o_proj", attn_flat, try self.qmatmul(attn_flat, &fa.o));
 }
 
 pub const VerifyRowsKind = enum { attention, gdn };

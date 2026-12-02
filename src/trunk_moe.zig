@@ -227,8 +227,10 @@ fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?Ro
 // ── Sparse MoE MLP ──
 
 fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
-    if (try arch_moe.routerLogits(self, router_x, mw)) |logits| return logits;
-    return mw.router.apply(self.linearCtx(), router_x);
+    if (try arch_moe.routerLogits(self, router_x, mw)) |logits|
+        return self.loopLoraOwn(self.loop_layer, "mlp.gate.lora_proj", router_x, logits);
+    const logits = try mw.router.apply(self.linearCtx(), router_x);
+    return self.loopLoraOwn(self.loop_layer, "mlp.gate.lora_proj", router_x, logits);
 }
 
 /// Gate/up/geglu/down of the shared expert. Only `.verify_rows` declines (null);
@@ -297,25 +299,29 @@ pub fn moeSharedDown(self: *Trunk, comptime proj: trunk_kernels.SharedProjKind, 
     defer if (joined_was) |was| {
         _ = @import("sushi_exl3").trunk.joinedRows(was);
     };
-    const stacked = try self.stackedPair(x, mw.shared_gate_up_stack);
-    if (proj == .verify_rows and mw.shared_gate_up_stack != null and stacked == null) return null;
+    const looping = self.loop_pass > 0 or self.loop_coda;
+    const stacked = if (looping) null else try self.stackedPair(x, mw.shared_gate_up_stack);
+    if (!looping and proj == .verify_rows and mw.shared_gate_up_stack != null and stacked == null) return null;
     var shared_pair: [2]mlx.mlx_array = undefined;
     const use_shared = stacked == null and proj == .qmatmul;
     if (use_shared) try trunk_ops.qmatmulShared(self, x, &.{ &mw.shared_gate, &mw.shared_up }, &shared_pair);
     var gate = if (stacked) |pair| pair[0] else if (use_shared) shared_pair[0] else (try moeSharedProject(self, proj, x, &mw.shared_gate, widths)) orelse return null;
+    gate = try self.loopLoraOwn(self.loop_layer, "mlp.shared_expert.gate_proj", x, gate);
     defer if (gate.ctx != null) {
         _ = mlx.mlx_array_free(gate);
     };
     var up = if (stacked) |pair| pair[1] else if (use_shared) shared_pair[1] else (try moeSharedProject(self, proj, x, &mw.shared_up, widths)) orelse return null;
+    up = try self.loopLoraOwn(self.loop_layer, "mlp.shared_expert.up_proj", x, up);
     defer if (up.ctx != null) {
         _ = mlx.mlx_array_free(up);
     };
-    if (proj == .qmatmul) {
+    if (proj == .qmatmul and !looping) {
         if (try trunk_ops.swigluDownPreQuant(self, &gate, &up, &mw.shared_down)) |out| return out;
     }
     const act = try trunk_ops.computeGeglu(self, gate, up);
     defer _ = mlx.mlx_array_free(act);
-    return moeSharedProject(self, proj, act, &mw.shared_down, widths);
+    const down = (try moeSharedProject(self, proj, act, &mw.shared_down, widths)) orelse return null;
+    return try self.loopLoraOwn(self.loop_layer, "mlp.shared_expert.down_proj", act, down);
 }
 
 fn moeSharedProject(self: *Trunk, comptime proj: trunk_kernels.SharedProjKind, x: mlx.mlx_array, lin: *const Linear, widths: []const c_int) !?mlx.mlx_array {
@@ -1641,7 +1647,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
     const prefix = config.weight_prefix;
     const moe_layers = try allocator.alloc(MoeLayerWeights, config.num_hidden_layers);
     errdefer allocator.free(moe_layers);
-    const ssm_entries = try allocator.alloc(SSMCacheEntry, config.num_hidden_layers);
+    const ssm_entries = try allocator.alloc(SSMCacheEntry, config.num_hidden_layers + config.loop_extra_layers);
     errdefer allocator.free(ssm_entries);
     var owned_bf16: std.ArrayList(mlx.mlx_array) = .empty;
     errdefer {
@@ -2086,6 +2092,12 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             .initialized = false,
         };
     }
+    // The looped adapter's extra core-pass entries are allocated beside the backbone's; initialize them too.
+    for (ssm_entries[config.num_hidden_layers..]) |*e| e.* = .{
+        .conv_state = mlx.mlx_array_new(),
+        .ssm_state = mlx.mlx_array_new(),
+        .initialized = false,
+    };
 
     if (hyper_connected) {
         const has_ple = try allocator.alloc(bool, moe_layers.len);

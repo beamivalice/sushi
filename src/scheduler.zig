@@ -136,14 +136,14 @@ const SlotDeps = struct {
     pub const MemoryContextRefusal = model_registry_mod.MemoryContextRefusal;
 
     pub fn initCache(allocator: std.mem.Allocator, config: *const model_mod.ModelConfig, kv_quant_config: trunk.KVQuantConfig) !trunk.KVCache {
-        var cache = try trunk.KVCache.initWithConfig(allocator, config.num_hidden_layers, kv_quant_config);
+        var cache = try trunk.KVCache.initWithConfig(allocator, config.num_hidden_layers + config.loop_extra_layers, kv_quant_config);
         if (config.swaRingTokens() > 0) cache.setSwaRing(config.sliding_window);
         return cache;
     }
 
     pub fn initSsmEntries(allocator: std.mem.Allocator, config: *const model_mod.ModelConfig) !?[]trunk.SSMCacheEntry {
         if (!config.needsSsmEntries()) return null;
-        const entries = try allocator.alloc(trunk.SSMCacheEntry, config.num_hidden_layers);
+        const entries = try allocator.alloc(trunk.SSMCacheEntry, config.num_hidden_layers + config.loop_extra_layers);
         for (entries) |*e| {
             e.* = .{
                 .conv_state = mlx.mlx_array_new(),
@@ -1755,7 +1755,7 @@ pub const Scheduler = struct {
         var owned_active: bool = true;
         defer if (owned_active) model_load.freeCpuState(self.allocator, &owned);
         load_settings.applyModelSettings(owned.config, settings);
-        load_settings.stampLoopAvailability(self.io, owned.config, entry.path);
+        load_settings.stampLoopAvailability(self.allocator, self.io, owned.config, entry.path);
         if (comptime @import("builtin").is_test) if (self.test_on_cooler) |on| @import("cooler_side.zig").forTest(owned.config, on);
         var launch_buf: [384]u8 = undefined;
         if (load_settings.launchRefusal(&launch_buf, owned.config, self.kv_quant, self.ctx_size_flag, trunk.Trunk.mtp_head_kv_quant_flag)) |r| {

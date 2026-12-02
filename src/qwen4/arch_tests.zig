@@ -14,6 +14,7 @@ pub const tests = .{
     @import("qwen4_query_count_test.zig"),
     @import("qwen4_hc_gate_test.zig"),
     @import("qwen4_hc.zig"),
+    @import("qwen4_loop.zig"),
     @import("gdn_decode.zig"),
     @import("qwen4_qsa.zig"),
     @import("qwen4_qsa_attn.zig"),

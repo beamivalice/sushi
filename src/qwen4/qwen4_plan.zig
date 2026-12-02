@@ -89,11 +89,12 @@ const DrySlot = struct {
 
     fn init(xfm: *Trunk, gpa: std.mem.Allocator, kv: KVQuantConfig, has_mtp: bool) !*DrySlot {
         const n_layers: u32 = xfm.config.num_hidden_layers;
+        const n_state: u32 = n_layers + xfm.config.loop_extra_layers;
         const sl = try gpa.create(DrySlot);
         errdefer gpa.destroy(sl);
-        var cache = try KVCache.initWithConfig(gpa, n_layers, kv);
+        var cache = try KVCache.initWithConfig(gpa, n_state, kv);
         errdefer cache.deinit();
-        const entries = try gpa.alloc(SSMCacheEntry, n_layers);
+        const entries = try gpa.alloc(SSMCacheEntry, n_state);
         errdefer gpa.free(entries);
         for (entries) |*e| e.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
         var head: ?*qwen4_mtp.Qwen4MtpState = null;

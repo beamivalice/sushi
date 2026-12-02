@@ -104,6 +104,9 @@ const arm_padded: u8 = 0;
 const arm_rows: u8 = 1;
 
 pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?sched.BatchArm {
+    // A looped pack's decode runs the extra core pass with its own state and LoRA; the grouped row/padded kernels run
+    // the base pass only, so slots serialize through the loop-aware single-row forward.
+    if (xfm.arch_state.qwen4.loop != null) return null;
     if (!(qwen4_forward.supportsBatchedGdnDecode(xfm) and qwen4_forward.batchedGdnReady(xfm, ctxs))) return null;
     // A per-row tick moves each slot's `moe_seq_offset` itself; the padded batch leaves it to the scheduler.
     const rows = qwen4_forward.supportsBatchedQwen4Rows(xfm);

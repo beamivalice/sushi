@@ -493,7 +493,7 @@ pub fn diskBytesPerToken(config: *const model_mod.ModelConfig, kv_bits: u64) u64
     const points = (config.ssmCheckpointBytes() +| kv_disk_cache.POINT_GRID - 1) / kv_disk_cache.POINT_GRID;
     const rows = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| config.qsaHistoryBytesPerToken() +| points;
     if (arch_config.fact(config, "kda_state") or !config.longCtxGated() or !mtpHeadDefaultOn(config)) return rows;
-    const layers = config.attnCacheLayerCount();
+    const layers = config.attnCacheLayersBilled();
     if (layers == 0) return rows;
     return rows +| mtpHeadKvBytesPerToken(config) +| config.qsaHistoryBytesPerToken() / layers;
 }
@@ -1135,7 +1135,7 @@ pub fn commitQsaCopyBytes(config: *const model_mod.ModelConfig, keep_rows: u64) 
 }
 
 pub fn commitQsaCopyBytesFor(config: *const model_mod.ModelConfig, keep_rows: u64, with_head: bool) u64 {
-    const trunk_banks: u64 = if (config.qsaHistoryBytesPerToken() > 0) config.attnCacheLayerCount() else 0;
+    const trunk_banks: u64 = if (config.qsaHistoryBytesPerToken() > 0) config.attnCacheLayersBilled() else 0;
     const head_banks: u64 = if (with_head and config.indexer_head_dim > 0) 1 else 0;
     const banks: u64 = @max(trunk_banks, head_banks);
     if (banks == 0) return 0;

@@ -944,12 +944,13 @@ pub const SpecWarmSlot = struct {
     pub fn init(xfm: *Trunk, kv_config: KVQuantConfig, rows: usize) !*SpecWarmSlot {
         const alloc = xfm.allocator;
         const n_layers = xfm.config.num_hidden_layers;
+        const n_state = n_layers + xfm.config.loop_extra_layers;
         const sl = try alloc.create(SpecWarmSlot);
         errdefer alloc.destroy(sl);
-        var cache = try KVCache.initWithConfig(alloc, n_layers, kv_config);
+        var cache = try KVCache.initWithConfig(alloc, n_state, kv_config);
         errdefer cache.deinit();
         cache.bound(rows);
-        sl.* = .{ .cache = cache, .entries = try alloc.alloc(SSMCacheEntry, n_layers) };
+        sl.* = .{ .cache = cache, .entries = try alloc.alloc(SSMCacheEntry, n_state) };
         for (sl.entries) |*e| e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
         prefix_arch.aux.reserveQsaHistoryWithHead(sl.entries, null, .{ .end = rows });
         sl.ctx = .{

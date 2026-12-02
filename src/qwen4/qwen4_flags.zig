@@ -38,6 +38,8 @@ pub const help = [_]flags.HelpChunk{
     },
 };
 
+pub const supports_loop = true;
+
 pub const think_rank = 2;
 pub const think_help = "Qwen off|low|medium|xhigh; ";
 pub const think_refusal = "Qwen off|low|medium|xhigh";

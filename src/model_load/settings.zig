@@ -169,11 +169,19 @@ pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuan
 
 /// Stamps `config.loop.baked_available` by probing `<model_dir>/loop/` ONLY when `arch_flags.supportsLoop(config)` is true.
 /// Non-loop architectures never touch the filesystem.
-pub fn stampLoopAvailability(io: std.Io, config: *ModelConfig, model_dir: []const u8) void {
-    config.loop.baked_available = if (arch_flags.supportsLoop(config))
-        loop_spec.hasBakedAdapter(io, model_dir)
-    else
-        false;
+pub fn stampLoopAvailability(gpa: std.mem.Allocator, io: std.Io, config: *ModelConfig, model_dir: []const u8) void {
+    const supported = arch_flags.supportsLoop(config);
+    config.loop.baked_available = if (supported) loop_spec.hasBakedAdapter(io, model_dir) else false;
+    // Stamp a pre-folded MLX adapter's span before the bills run, so admission sizes the extra core passes.
+    if (!supported or !config.loop.spec.isRequested()) return;
+    const dir = (loop_spec.resolveDirForSpec(gpa, io, model_dir, config.loop.spec) catch return) orelse return;
+    defer gpa.free(dir);
+    const span = loop_spec.readMlxSpan(gpa, io, dir) orelse return;
+    const depth = config.loop.spec.effectiveDepth(span.passes, false);
+    config.loop_core_start = span.core_start;
+    config.loop_core_end = span.core_end;
+    config.loop_extra_layers = (depth -| 1) * (span.core_end - span.core_start);
+    log.info("[loop] adapter {s}: core {d}..{d}, {d} passes ({d} extra state layers)\n", .{ dir, span.core_start, span.core_end, depth, config.loop_extra_layers });
 }
 
 /// The load lines for each setting and flag the model takes no effect from.
@@ -951,7 +959,7 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
     // Non-loop arch: never probes baked adapter, refuses `--loop` via launchRefusal, ignores model-settings loop.
     if (@import("../arch/registry.zig").ofModelType("glm5_next") != null) {
         var glm = ModelConfig{ .model_type = "glm5_next" };
-        stampLoopAvailability(io, &glm, root);
+        stampLoopAvailability(testing.allocator, io, &glm, root);
         try testing.expect(!glm.loop.baked_available);
 
         server_state.loop_flag = .{ .enabled = true, .loop_flag_given = true };
@@ -969,7 +977,7 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
     // Loop-capable arch: probes baked adapter, stamps resolved LoopSpec from model-settings.json and launch flags.
     if (@import("../arch/registry.zig").ofModelType("deepseek_v41") != null) {
         var ds = ModelConfig{ .model_type = "deepseek_v41" };
-        stampLoopAvailability(io, &ds, root);
+        stampLoopAvailability(testing.allocator, io, &ds, root);
         try testing.expect(ds.loop.baked_available);
 
         server_state.loop_flag = .{};
