@@ -2687,13 +2687,14 @@ test "server: a completions reply's usage carries the cache details chat's does"
 test "server: a Responses continuation keeps the history it continues when that response is deleted mid-generation" {
     try eachArch(4, .{ .long_replies = true, .shared = true }, struct {
         fn run() !void {
-            const r1 = try request("POST", "/v1/responses", "{\"model\":\"tiny\",\"input\":\"remember the word salmon please\",\"max_output_tokens\":4,\"temperature\":0}");
+            const r1 = try request("POST", "/v1/responses", "{\"model\":\"tiny\",\"input\":\"remember the word salmon please\",\"max_output_tokens\":1,\"temperature\":0}");
             defer gpa.free(r1);
             const id1 = try respId(r1);
             var b: [512]u8 = undefined;
             const fd = try connect();
             defer _ = std.c.close(fd);
-            try send(fd, "POST", "/v1/responses", try std.fmt.bufPrint(&b, "{{\"model\":\"tiny\",\"previous_response_id\":\"{s}\",\"input\":\"which word was it\",\"max_output_tokens\":120,\"temperature\":0,\"stream\":true}}", .{id1}));
+            // 36 SSE delta events (~11 KB) exceed `buffered(fd)` (4 KB) by >2.5x without decoding 120 tokens.
+            try send(fd, "POST", "/v1/responses", try std.fmt.bufPrint(&b, "{{\"model\":\"tiny\",\"previous_response_id\":\"{s}\",\"input\":\"which word was it\",\"max_output_tokens\":36,\"temperature\":0,\"stream\":true}}", .{id1}));
             const head = try readUntil(fd, "delta");
             defer gpa.free(head);
             // The client reads no more until the delete has answered, so the stream stands in a blocked write.

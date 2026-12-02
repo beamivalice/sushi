@@ -6907,21 +6907,146 @@ fn checkAffineFcFullMatrix(
 ) !void {
     try mlx.requireGpu();
     const a = std.testing.allocator;
+    const metal = @import("../metal.zig");
+    const matmul = @import("matmul.zig");
+    const manifest = @import("../pipeline_manifest.zig");
+    const pipeline_cache = @import("pipeline_cache.zig");
     named_failures = 0;
 
-    const OpsBuilder = struct {
-        fn quantPart(comptime group: c_int, comptime bits: c_int, comptime at: usize) fn (S, []const A) anyerror!A {
-            return struct {
-                fn f(s: S, in: []const A) !A {
-                    var v: V = mlx.mlx_vector_array_new();
-                    defer _ = mlx.mlx_vector_array_free(v);
-                    try mlx.check(mlx.mlx_quantize(&v, in[0], mlx.mlx_optional_int.some(group), mlx.mlx_optional_int.some(bits), "affine", .{}, s));
-                    var o: A = .{};
-                    try mlx.check(mlx.mlx_vector_array_get(&o, v, at));
-                    return o;
-                }
-            }.f;
+    // Pre-specialize all Cooler affine FC PSOs in parallel across CPU cores instead of compiling
+    // ~390 Metal AIR -> AGX pipelines one at a time on the test thread.
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        var recipes: std.ArrayList(manifest.Recipe) = .empty;
+        const has_nax = (try matmul.gpu()).nax;
+        const groups = [_]i32{ 32, 64, 128 };
+        const all_bits = [_]i32{ 2, 3, 4, 5, 6, 8 };
+        const pow2_bits = [_]i32{ 2, 4, 8 };
+
+        const addRecipe = struct {
+            fn push(
+                list: *std.ArrayList(manifest.Recipe),
+                alloc: std.mem.Allocator,
+                function: []const u8,
+                key: []const u8,
+                flags: []const metal.Flag,
+                ints: []const metal.IntConstant,
+            ) !void {
+                try list.append(alloc, .{
+                    .kind = .stock_flags,
+                    .function = function,
+                    .key = key,
+                    .flags = if (flags.len > 0) try alloc.dupe(metal.Flag, flags) else &.{},
+                    .ints = if (ints.len > 0) try alloc.dupe(metal.IntConstant, ints) else &.{},
+                });
+            }
+        }.push;
+
+        const cName = struct {
+            fn of(dt: mlx.mlx_dtype) []const u8 {
+                return switch (dt) {
+                    .float32 => "float",
+                    .float16 => "float16_t",
+                    .bfloat16 => "bfloat16_t",
+                    else => unreachable,
+                };
+            }
+        }.of;
+
+        for (quant_dtypes) |dt| {
+            const ct = cName(dt);
+            for (groups) |gs| for (all_bits) |bits| {
+                const gb = [_]metal.IntConstant{
+                    .{ .index = stock.affine_fc_group, .value = gs },
+                    .{ .index = stock.affine_fc_bits, .value = bits },
+                };
+                try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_quantize_fc_{s}", .{ct}), try std.fmt.allocPrint(aa, "affine_quantize_{s}_gs_{d}_b_{d}", .{ ct, gs, bits }), &.{}, &gb);
+                try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_dequantize_fc_{s}", .{ct}), try std.fmt.allocPrint(aa, "affine_dequantize_{s}_gs_{d}_b_{d}", .{ ct, gs, bits }), &.{}, &gb);
+            };
         }
+
+        for (matmul_dtypes) |dt| {
+            const ct = cName(dt);
+            for (groups) |gs| {
+                for (all_bits) |bits| {
+                    const gb = [_]metal.IntConstant{
+                        .{ .index = stock.affine_fc_group, .value = gs },
+                        .{ .index = stock.affine_fc_bits, .value = bits },
+                    };
+                    for ([_][]const u8{ "qmv_fast", "qmv", "gather_qmv_fast", "gather_qmv" }) |stem| {
+                        try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_{s}_fc_{s}", .{ stem, ct }), try std.fmt.allocPrint(aa, "affine_{s}_{s}_gs_{d}_b_{d}", .{ stem, ct, gs, bits }), &.{}, &gb);
+                    }
+                    for ([_]i32{ 2, 3, 4, 5 }) |nv| {
+                        const gbn = [_]metal.IntConstant{
+                            .{ .index = stock.affine_fc_group, .value = gs },
+                            .{ .index = stock.affine_fc_bits, .value = bits },
+                            .{ .index = stock.affine_fc_nv, .value = nv },
+                        };
+                        try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_qmv_wide_fc_{s}_kl_8", .{ct}), try std.fmt.allocPrint(aa, "affine_qmv_wide_{s}_gs_{d}_b_{d}_nv_{d}_kl_8", .{ ct, gs, bits, nv }), &.{}, &gbn);
+                    }
+                    for ([_]bool{ false, true }) |al| {
+                        const fl = [_]metal.Flag{.{ .index = stock.affine_fc_aligned, .value = al }};
+                        const al_s = if (al) "true" else "false";
+                        try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_qmm_t_splitk_fc_{s}", .{ct}), try std.fmt.allocPrint(aa, "affine_qmm_t_splitk_{s}_gs_{d}_b_{d}_alN_{s}", .{ ct, gs, bits, al_s }), &fl, &gb);
+                        if (!has_nax or gs == 32) {
+                            try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_qmm_t_fc_{s}", .{ct}), try std.fmt.allocPrint(aa, "affine_qmm_t_{s}_gs_{d}_b_{d}_alN_{s}", .{ ct, gs, bits, al_s }), &fl, &gb);
+                        }
+                        if (has_nax) for ([_]usize{ 32, 64 }) |bm| {
+                            try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm }), try std.fmt.allocPrint(aa, "affine_qmm_t_nax_{s}_gs_{d}_b_{d}_bm{d}_bn64_bk64_wm2_wn2_alN_{s}", .{ ct, gs, bits, bm, al_s }), &fl, &gb);
+                        };
+                    }
+                    if (has_nax) {
+                        for ([_]usize{ 32, 64 }) |bm| for ([_]bool{ false, true }) |al_n| {
+                            const fl = [_]metal.Flag{
+                                .{ .index = stock.affine_fc_align_n, .value = al_n },
+                                .{ .index = stock.affine_fc_align_k, .value = true },
+                            };
+                            try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_gather_qmm_rhs_nax_fc_nt_{s}_bm_{d}_bn_64_bk_64_wm_2_wn_2", .{ ct, bm }), try std.fmt.allocPrint(aa, "affine_gather_qmm_rhs_nax_nt_{s}_gs_{d}_b_{d}_bm_{d}_bn_64_bk_64_wm_2_wn_2_align_N_{c}_align_K_t", .{ ct, gs, bits, bm, @as(u8, if (al_n) 't' else 'n') }), &fl, &gb);
+                        };
+                        if (gs == 32) {
+                            const fl = [_]metal.Flag{
+                                .{ .index = stock.affine_fc_align_n, .value = false },
+                                .{ .index = stock.affine_fc_align_k, .value = false },
+                            };
+                            try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_gather_qmm_rhs_nax_fc_nt_{s}_bm_32_bn_64_bk_64_wm_2_wn_2", .{ct}), try std.fmt.allocPrint(aa, "affine_gather_qmm_rhs_nax_nt_{s}_gs_{d}_b_{d}_bm_32_bn_64_bk_64_wm_2_wn_2_align_N_n_align_K_n", .{ ct, gs, bits }), &fl, &gb);
+                        }
+                    } else {
+                        for ([_]bool{ false, true }) |al_n| {
+                            const fl = [_]metal.Flag{
+                                .{ .index = stock.affine_fc_align_n, .value = al_n },
+                                .{ .index = stock.affine_fc_align_k, .value = true },
+                            };
+                            try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_gather_qmm_rhs_fc_nt_{s}_bm_16_bn_32_bk_32_wm_1_wn_2", .{ct}), try std.fmt.allocPrint(aa, "affine_gather_qmm_rhs_nt_{s}_gs_{d}_b_{d}_bm_16_bn_32_bk_32_wm_1_wn_2_align_N_{c}_align_K_t", .{ ct, gs, bits, @as(u8, if (al_n) 't' else 'n') }), &fl, &gb);
+                        }
+                    }
+                }
+                for (pow2_bits) |bits| {
+                    const gbd128 = [_]metal.IntConstant{
+                        .{ .index = stock.affine_fc_group, .value = gs },
+                        .{ .index = stock.affine_fc_bits, .value = bits },
+                        .{ .index = stock.affine_fc_d, .value = 128 },
+                    };
+                    try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_qmv_quad_fc_{s}", .{ct}), try std.fmt.allocPrint(aa, "affine_qmv_quad_{s}_gs_{d}_b_{d}_d_128", .{ ct, gs, bits }), &.{}, &gbd128);
+                    if (gs <= 64) {
+                        const gbd64 = [_]metal.IntConstant{
+                            .{ .index = stock.affine_fc_group, .value = gs },
+                            .{ .index = stock.affine_fc_bits, .value = bits },
+                            .{ .index = stock.affine_fc_d, .value = 64 },
+                        };
+                        try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_qmv_quad_fc_{s}", .{ct}), try std.fmt.allocPrint(aa, "affine_qmv_quad_{s}_gs_{d}_b_{d}_d_64", .{ ct, gs, bits }), &.{}, &gbd64);
+                    }
+                }
+            }
+        }
+
+        const n_workers: usize = @min(std.Thread.getCpuCount() catch 8, 16);
+        const report = pipeline_cache.finish(try pipeline_cache.start(recipes.items, n_workers));
+        try t_std.expectEqual(@as(usize, 0), report.failed);
+    }
+
+    const OpsBuilder = struct {
         fn dequant(comptime group: c_int, comptime bits: c_int) fn (S, []const A) anyerror!A {
             return struct {
                 fn f(s: S, in: []const A) !A {
@@ -6930,6 +7055,49 @@ fn checkAffineFcFullMatrix(
                     return o;
                 }
             }.f;
+        }
+        fn checkQuantAllParts(label: []const u8, w_in: A, comptime group: c_int, comptime bits: c_int) !void {
+            const was = route.enabled;
+            route.enabled = true;
+            defer route.enabled = was;
+            const gpu = mlx.gpuStream();
+            defer _ = mlx.mlx_stream_free(gpu);
+            var vecs: [2]V = .{ mlx.mlx_vector_array_new(), mlx.mlx_vector_array_new() };
+            defer for (vecs) |v| {
+                _ = mlx.mlx_vector_array_free(v);
+            };
+            var parts: [2][3]A = .{ .{ .{}, .{}, .{} }, .{ .{}, .{}, .{} } };
+            defer for (parts) |row| for (row) |arr| {
+                if (arr.ctx != null) _ = mlx.mlx_array_free(arr);
+            };
+            for ([_]S{ gpu, core.stream() }, 0..) |s, which| {
+                try mlx.check(mlx.mlx_quantize(&vecs[which], w_in, mlx.mlx_optional_int.some(group), mlx.mlx_optional_int.some(bits), "affine", .{}, s));
+                const eval_v = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(eval_v);
+                inline for (0..3) |at| {
+                    var raw: A = .{};
+                    defer _ = mlx.mlx_array_free(raw);
+                    try mlx.check(mlx.mlx_vector_array_get(&raw, vecs[which], at));
+                    try mlx.check(mlx.mlx_contiguous(&parts[which][at], raw, false, s));
+                    _ = mlx.mlx_vector_array_append_value(eval_v, parts[which][at]);
+                }
+                try mlx.check(mlx.mlx_eval(eval_v));
+            }
+            inline for (0..3) |at| {
+                const ok = blk: {
+                    t_std.expect(!core.isOurs(parts[0][at])) catch break :blk false;
+                    t_std.expect(core.isOurs(parts[1][at])) catch break :blk false;
+                    t_std.expectEqual(mlx.mlx_array_dtype(parts[0][at]), mlx.mlx_array_dtype(parts[1][at])) catch break :blk false;
+                    t_std.expectEqualSlices(c_int, mlx.getShape(parts[0][at]), mlx.getShape(parts[1][at])) catch break :blk false;
+                    const n = mlx.mlx_array_size(parts[0][at]) * mlx.mlx_array_itemsize(parts[0][at]);
+                    if (n > 0) t_std.expectEqualSlices(u8, mlx.mlx_array_data_uint8(parts[0][at]).?[0..n], mlx.mlx_array_data_uint8(parts[1][at]).?[0..n]) catch break :blk false;
+                    break :blk true;
+                };
+                if (!ok) {
+                    std.debug.print("{s} part{d}: mismatch\n", .{ label, at });
+                    named_failures += 1;
+                }
+            }
         }
     };
 
@@ -6955,13 +7123,12 @@ fn checkAffineFcFullMatrix(
             _ = mlx.mlx_array_free(w_in);
         };
         inline for (.{ 32, 64, 128 }) |group| inline for (.{ 2, 3, 4, 5, 6, 8 }) |bits| {
-            inline for (0..3) |at| {
-                try expectNamed(
-                    std.fmt.bufPrint(&name, "quantize {s} g{d} b{d} part{d}", .{ @tagName(dt), group, bits, at }) catch "case",
-                    OpsBuilder.quantPart(group, bits, at),
-                    &.{w_in},
-                );
-            }
+            try OpsBuilder.checkQuantAllParts(
+                std.fmt.bufPrint(&name, "quantize {s} g{d} b{d}", .{ @tagName(dt), group, bits }) catch "case",
+                w_in,
+                group,
+                bits,
+            );
             const wt = try AffineWeight.make(1, 4, 256, bits, group, dt);
             defer wt.free();
             try expectNamed(
@@ -7015,6 +7182,13 @@ fn checkAffineFcFullMatrix(
         defer _ = mlx.mlx_array_free(x_s48_96);
         const x_s256_128 = try floatArray(256 * 128, &.{ 256, 1, 128 }, 4, -2, dt);
         defer _ = mlx.mlx_array_free(x_s256_128);
+        var x_wide: [4]A = .{ .{}, .{}, .{}, .{} };
+        defer for (x_wide) |xw| {
+            if (xw.ctx != null) _ = mlx.mlx_array_free(xw);
+        };
+        for ([_]usize{ 2, 3, 4, 5 }, 0..) |nv, wi| {
+            x_wide[wi] = try floatArray(nv * 256, &.{ @intCast(nv), 256 }, 4, -2, dt);
+        }
 
         inline for (.{ 32, 64, 128 }) |group| inline for (.{ 2, 3, 4, 5, 6, 8 }) |bits| {
             // 1. qmv_fast (m=1, k=512, n=64) + split-K aligned (m=m_split, k=512, n=64).
@@ -7051,16 +7225,12 @@ fn checkAffineFcFullMatrix(
             {
                 const wt_al = try AffineWeight.make(1, 64, 256, bits, group, dt);
                 defer wt_al.free();
-                for ([_]usize{ 2, 3, 4, 5 }) |nv| {
-                    const xw = try floatArray(nv * 256, &.{ @intCast(nv), 256 }, 4, -2, dt);
-                    defer _ = mlx.mlx_array_free(xw);
-                    try expectNamed(std.fmt.bufPrint(&name, "qmv_wide {s} g{d} b{d} nv{d}", .{ @tagName(dt), group, bits, nv }) catch "case", affineProduct(group, bits).product, &.{ xw, wt_al.w, wt_al.scales, wt_al.biases });
+                for ([_]usize{ 2, 3, 4, 5 }, 0..) |nv, wi| {
+                    try expectNamed(std.fmt.bufPrint(&name, "qmv_wide {s} g{d} b{d} nv{d}", .{ @tagName(dt), group, bits, nv }) catch "case", affineProduct(group, bits).product, &.{ x_wide[wi], wt_al.w, wt_al.scales, wt_al.biases });
                 }
                 const wt_un = try AffineWeight.make(1, 50, 256, bits, group, dt);
                 defer wt_un.free();
-                const xw4 = try floatArray(4 * 256, &.{ 4, 256 }, 4, -2, dt);
-                defer _ = mlx.mlx_array_free(xw4);
-                try expectNamed(std.fmt.bufPrint(&name, "qmv_wide_un {s} g{d} b{d} nv4", .{ @tagName(dt), group, bits }) catch "case", affineProduct(group, bits).product, &.{ xw4, wt_un.w, wt_un.scales, wt_un.biases });
+                try expectNamed(std.fmt.bufPrint(&name, "qmv_wide_un {s} g{d} b{d} nv4", .{ @tagName(dt), group, bits }) catch "case", affineProduct(group, bits).product, &.{ x_wide[2], wt_un.w, wt_un.scales, wt_un.biases });
             }
             // 6. qmm_t_nax bm=32 (m=20, k=128, split=1): aligned n=8256 & unaligned n=8220.
             for ([_]usize{ 8256, 8220 }) |n_bm32| {
