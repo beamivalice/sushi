@@ -9,6 +9,7 @@ Every change — feature, bugfix, refactor, build improvement, doc rule, or test
 ```text
 branch (isolated worktree)
   -> implement + TDD + local verification
+  -> quick test-speed pass (<= 10 min on added/touched tests, zero coverage loss)
   -> 1 clean human squash commit -> push -> open PR
   -> independent review: DeepReview (default) OR FastTrack (pure test-speed PRs only)
   -> fix loop (if REQUEST_CHANGES: fix P0/P1/P2 + regression test -> force-push -> delta review)
@@ -50,6 +51,7 @@ branch (isolated worktree)
 
 ### 3. PR Hygiene (Before Requesting Review)
 
+- **Quick test-optimization pass (`<= 10 min`, mandatory):** before submitting any PR, run one fast pass over newly added or modified tests to trim avoidable slowness (redundant cold warms/prefills, serial PSO compiles, over-long decode/sweep loops) without weakening coverage, tolerances, or standalone `-Dtest-filter=` behavior.
 - **1 clean human squash commit**, rebased onto current `origin/main`.
 - Author/committer is the responsible human (external PRs keep the contributor's GitHub identity); **zero** AI `Co-Authored-By` trailers.
 - **Zero** `docs/private/` references or local machine paths (`tests/test_no_local_paths.sh`), valid doc/test links (`tests/test_doc_links.sh`), `CLAUDE.md` strictly `< 30 KB`, and matching `docs/` updated in the same PR.
