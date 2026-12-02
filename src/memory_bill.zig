@@ -29,6 +29,7 @@ const arch_media = @import("arch/media.zig");
 const arch_memory_bill = @import("arch/memory_bill.zig");
 const kv_quant = @import("kv_quant.zig");
 const model_settings = @import("model_settings.zig");
+const prefix_policy = @import("prefix_policy.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const server_state = @import("server_state.zig");
 const trunk_mod = @import("trunk.zig");
@@ -62,6 +63,8 @@ pub const Options = struct {
     prefill_chunk_max: ?u32 = null,
     prefill_chunk_min: ?u32 = null,
     max_concurrent: u32 = 1,
+    prefix_cache_disk: ?prefix_policy.DiskCacheAsk = null,
+    prefix_cache_mem: ?prefix_policy.RamCacheAsk = null,
     wired_margin_bytes: ?u64 = null,
     drop_expert: u16 = 0,
     arch: arch_memory_bill.Options = .{},
@@ -157,6 +160,26 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
             if (n == 0 or n > 64)
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected integer in 1..64" } };
             opts.max_concurrent = n;
+        } else if (std.mem.eql(u8, a, "--prefix-cache-disk")) {
+            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected '<n>{KB,MB,GB}' or '0'/'off'" } };
+            i += 1;
+            const bytes = prefix_policy.parseSizeArg(args[i]) catch
+                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected '<n>{KB,MB,GB}' or '0'/'off'" } };
+            opts.prefix_cache_disk = .{
+                .mode = if (bytes == 0) .off else .cap,
+                .bytes = bytes,
+                .source = .flag,
+            };
+        } else if (std.mem.eql(u8, a, "--prefix-cache-mem")) {
+            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected '<n>{KB,MB,GB}' or '0'/'off'" } };
+            i += 1;
+            const bytes = prefix_policy.parseSizeArg(args[i]) catch
+                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected '<n>{KB,MB,GB}' or '0'/'off'" } };
+            opts.prefix_cache_mem = .{
+                .enabled = bytes > 0,
+                .bytes = bytes,
+                .source = .flag,
+            };
         } else if (std.mem.eql(u8, a, "--wired-margin-gib")) {
             if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected integer in 0..32" } };
             i += 1;
@@ -581,6 +604,8 @@ const ScopedGlobals = struct {
     max_conc: ?u32,
     kv: ?kv_quant.KVQuantConfig,
     mtp: ?bool,
+    prefix_disk_flag: ?prefix_policy.DiskCacheAsk,
+    prefix_mem_flag: ?prefix_policy.RamCacheAsk,
     chunk_max: ?u32,
     chunk_min: ?u32,
     mtp_kv: bool,
@@ -601,6 +626,8 @@ const ScopedGlobals = struct {
             .max_conc = server_state.max_concurrent_flag,
             .kv = server_state.configured_kv_quant,
             .mtp = server_state.configured_mtp,
+            .prefix_disk_flag = server_state.prefix_cache_disk_flag,
+            .prefix_mem_flag = server_state.prefix_cache_mem_flag,
             .chunk_max = settings_resolve.launch.prefill_chunk_max,
             .chunk_min = settings_resolve.launch.prefill_chunk_min,
             .mtp_kv = trunk_mod.Trunk.mtp_head_kv_quant_flag,
@@ -630,6 +657,8 @@ const ScopedGlobals = struct {
         server_state.max_concurrent_flag = self.max_conc;
         server_state.configured_kv_quant = self.kv;
         server_state.configured_mtp = self.mtp;
+        server_state.prefix_cache_disk_flag = self.prefix_disk_flag;
+        server_state.prefix_cache_mem_flag = self.prefix_mem_flag;
         settings_resolve.launch.prefill_chunk_max = self.chunk_max;
         settings_resolve.launch.prefill_chunk_min = self.chunk_min;
         trunk_mod.Trunk.mtp_head_kv_quant_flag = self.mtp_kv;
@@ -656,11 +685,14 @@ fn applyOptionGlobals(config: *ModelConfig, opts: Options, machine: MachineProfi
     server_state.max_concurrent_flag = opts.max_concurrent;
     server_state.configured_kv_quant = opts.kv_quant_flag;
     server_state.configured_mtp = opts.mtp_flag;
+    server_state.prefix_cache_disk_flag = opts.prefix_cache_disk;
+    server_state.prefix_cache_mem_flag = opts.prefix_cache_mem;
     settings_resolve.launch.prefill_chunk_max = opts.prefill_chunk_max;
     settings_resolve.launch.prefill_chunk_min = opts.prefill_chunk_min;
     arch_memory_bill.applyGlobals(opts.arch);
     trunk_mod.Trunk.mtp_head_kv_quant_flag = opts.mtp_head_kv_quant;
     bills_machine.bill_margin_override = machine.margin.bytes;
+    settings_resolve.resolvePrefixCache(config);
 }
 
 fn resolvePackDir(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
@@ -1403,6 +1435,7 @@ pub fn compute(
     );
 
     settings_resolve.resolveConcurrency(&config);
+    settings_resolve.resolvePrefixCache(&config);
     report.max_concurrent = @max(1, config.max_concurrent);
 
     report.weights_and_slots_total_bytes = report.weights_resident_total_bytes +| report.expert_cache_bytes +| report.expert_stream_scratch_bytes;
@@ -1798,6 +1831,10 @@ test "memory-bill: parseArgs handles flags, help, missing pack, invalid values, 
     try testing.expectEqual(error.BadValue, parseArgs(&.{ "/tmp/pack", "--kv-quant", "3" }).err.code);
     try testing.expectEqual(error.BadValue, parseArgs(&.{ "/tmp/pack", "--prefill-chunk-max", "777" }).err.code);
     try testing.expectEqual(error.BadValue, parseArgs(&.{ "/tmp/pack", "--max-concurrent", "0" }).err.code);
+    try testing.expectEqual(error.MissingValue, parseArgs(&.{ "/tmp/pack", "--prefix-cache-disk" }).err.code);
+    try testing.expectEqual(error.BadValue, parseArgs(&.{ "/tmp/pack", "--prefix-cache-disk", "bogus" }).err.code);
+    try testing.expectEqual(error.MissingValue, parseArgs(&.{ "/tmp/pack", "--prefix-cache-mem" }).err.code);
+    try testing.expectEqual(error.BadValue, parseArgs(&.{ "/tmp/pack", "--prefix-cache-mem", "bogus" }).err.code);
     try testing.expectEqual(error.ConflictingFlags, parseArgs(&.{ "/tmp/pack", "--memory-budget-gb", "20", "--ssd-budget-gb", "16" }).err.code);
     try testing.expectEqual(error.ConflictingFlags, parseArgs(&.{ "/tmp/pack", "--vision", "--no-vision" }).err.code);
     try testing.expectEqual(error.ConflictingFlags, parseArgs(&.{ "/tmp/pack", "--mtp", "--no-mtp" }).err.code);
@@ -1815,6 +1852,10 @@ test "memory-bill: parseArgs handles flags, help, missing pack, invalid values, 
         "--no-mtp",
         "--max-concurrent",
         "2",
+        "--prefix-cache-disk",
+        "off",
+        "--prefix-cache-mem",
+        "4GB",
         "--prefill-chunk-min",
         "512",
         "--prefill-chunk-max",
@@ -1830,6 +1871,10 @@ test "memory-bill: parseArgs handles flags, help, missing pack, invalid values, 
     try testing.expectEqual(@as(?bool, false), ok.vision_flag);
     try testing.expectEqual(@as(?bool, false), ok.mtp_flag);
     try testing.expectEqual(@as(u32, 2), ok.max_concurrent);
+    try testing.expectEqual(.off, ok.prefix_cache_disk.?.mode);
+    try testing.expectEqual(@as(u64, 0), ok.prefix_cache_disk.?.bytes);
+    try testing.expect(ok.prefix_cache_mem.?.enabled);
+    try testing.expectEqual(@as(u64, 4 * GiB), ok.prefix_cache_mem.?.bytes);
     try testing.expectEqual(@as(?u32, 512), ok.prefill_chunk_min);
     try testing.expectEqual(@as(?u32, 4096), ok.prefill_chunk_max);
     try testing.expectEqual(@as(?u64, 2 * GiB), ok.wired_margin_bytes);

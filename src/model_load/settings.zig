@@ -57,7 +57,10 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     config.overrides.prefill_chunk_min = o.prefill_chunk_min;
     config.overrides.max_concurrent = o.max_concurrent;
     config.overrides.max_kv_tokens = o.max_kv_tokens;
+    config.overrides.prefix_cache_disk_gb = o.prefix_cache_disk_gb;
+    config.overrides.prefix_cache_mem_tenths = o.prefix_cache_mem_tenths;
     settings_resolve.resolveConcurrency(config);
+    settings_resolve.resolvePrefixCache(config);
     if (yarnFactorIgnoredLine(config, o.yarn_factor)) |line| log.warn("{s}\n", .{line});
     if (streaming_budget_mod.resolveBudget(0, 0, config.overrides.memory_budget_tenths, config.overrides.ssd_budget_gb, config.supportsExpertStreaming()).setting_ignored) {
         if (config.overrides.memory_budget_tenths > 0)

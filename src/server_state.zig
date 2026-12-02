@@ -8,8 +8,8 @@ const trunk = @import("trunk.zig");
 const scheduler_mod = @import("scheduler.zig");
 const model_registry_mod = @import("model_registry.zig");
 const vision_queue = @import("vision_queue.zig");
-const disk_placement = @import("disk_placement.zig");
 const kv_disk_writer = @import("kv_disk_writer.zig");
+const prefix_policy = @import("prefix_policy.zig");
 
 const ModelRegistry = model_registry_mod.ModelRegistry;
 
@@ -201,48 +201,40 @@ pub var global_registry: ?*ModelRegistry = null;
 /// Edit chip then switches them for itself.
 pub var g_web_edit: bool = false;
 
-/// Whether prefix reuse is configured at all: 1 when RAM retention or the SSD tier is on, 0 only when both are off.
-/// Not a count: the hot cache keeps what its memory holds.
-pub var prefix_cache_capacity: u32 = 1;
-/// RAM retention is opt-in: `--prefix-cache-mem` turns it on, `0` or `off` keeps it off.
-pub var prefix_cache_ram_enabled: bool = false;
+/// `--prefix-cache-disk` as given at launch; null = unflagged (`<model>.prefix_cache_disk_gb`, else
+/// `server.prefix_cache_disk_gb`, else automatic per-model sizing capped at 20 GiB).
+pub var prefix_cache_disk_flag: ?prefix_policy.DiskCacheAsk = null;
 
-/// The RAM tier's byte budget, read only where RAM retention is on (`--prefix-cache-mem`). The cache
-/// evicts LRU entries on commit until `current_kv_bytes + new_bytes <= prefix_cache_mem_bytes`. 0
-/// disables the byte budget (the machine's headroom and a model's `max_kv_tokens` still apply).
-pub var prefix_cache_mem_bytes: u64 = PREFIX_CACHE_MEM_DEFAULT;
+/// `--prefix-cache-mem` as given at launch; null = unflagged (`<model>.prefix_cache_mem_gb`, else
+/// `server.prefix_cache_mem_gb`, else off).
+pub var prefix_cache_mem_flag: ?prefix_policy.RamCacheAsk = null;
+
 pub const PREFIX_CACHE_MEM_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
-/// `.flag` once `--prefix-cache-mem` is given: the operator's number is used as given, even when it equals the default.
-pub var prefix_cache_mem_source: setting_source.Source = .default;
 
-/// `--prefix-cache-mem 0` (or `off`) is "no RAM retention".
-pub fn ramRetentionForMemArg(mem_bytes: u64) bool {
-    return mem_bytes > 0;
+const no_server_cache_file = std.math.maxInt(u32);
+var server_disk_cache_gb = std.atomic.Value(u32).init(no_server_cache_file);
+var server_ram_cache_tenths = std.atomic.Value(u32).init(no_server_cache_file);
+
+/// Saved `server.prefix_cache_disk_gb` (whole GiB; `0` = off, `null` = auto 20 GiB cap).
+/// Initialized at startup from `model-settings.json` and updated live by `POST /v1/settings`.
+pub fn setServerDiskCacheGb(gb: ?u32) void {
+    server_disk_cache_gb.store(gb orelse no_server_cache_file, .monotonic);
 }
 
-test "ramRetentionForMemArg: a zero budget keeps RAM retention off" {
-    try std.testing.expect(!ramRetentionForMemArg(0));
-    try std.testing.expect(ramRetentionForMemArg(1 << 30));
+pub fn serverDiskCacheGb() ?u32 {
+    const v = server_disk_cache_gb.load(.monotonic);
+    return if (v == no_server_cache_file) null else v;
 }
 
-/// The SSD tier's byte ask (`--prefix-cache-disk`, 0 = off). Committed KV prefixes persist as chunked
-/// safetensors under `~/.sushi/kv-cache/<model-fingerprint>` and are restored across restarts instead
-/// of recomputed, LRU-evicted to the budget. Unnamed, the ask is the 20 GB ceiling and the tier is on;
-/// `prefixCacheDiskForLoad` sizes the real budget per model (the Swift app's Settings toggle passes the flag).
-pub var prefix_cache_disk_bytes: u64 = disk_placement.DEFAULT_DISK_CAP;
-/// Who named the ask: `--prefix-cache-disk` (`.flag`) or `server.prefix_cache_disk_gb` (`.model_settings`) make the
-/// number the budget as given; `.default` leaves it to the per-model sizing.
-pub var prefix_cache_disk_source: setting_source.Source = .default;
+/// Saved `server.prefix_cache_mem_gb` in tenths of GiB (`0` = off, `null` = default off).
+/// Initialized at startup from `model-settings.json` and updated live by `POST /v1/settings`.
+pub fn setServerRamCacheTenths(tenths: ?u32) void {
+    server_ram_cache_tenths.store(tenths orelse no_server_cache_file, .monotonic);
+}
 
-/// The settings API's write. Publishes the bytes before a named source, so a reader that sees the source sees its number.
-pub fn setDiskAsk(bytes: u64, source: setting_source.Source) void {
-    if (source != .default) {
-        @atomicStore(u64, &prefix_cache_disk_bytes, bytes, .monotonic);
-        @atomicStore(setting_source.Source, &prefix_cache_disk_source, source, .release);
-    } else {
-        @atomicStore(setting_source.Source, &prefix_cache_disk_source, source, .release);
-        @atomicStore(u64, &prefix_cache_disk_bytes, bytes, .monotonic);
-    }
+pub fn serverRamCacheTenths() ?u32 {
+    const v = server_ram_cache_tenths.load(.monotonic);
+    return if (v == no_server_cache_file) null else v;
 }
 
 /// The SSD writer's permit, sized once from host RAM at startup (`kv_disk_writer.permitForRam`); the

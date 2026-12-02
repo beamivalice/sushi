@@ -369,9 +369,9 @@ test "the advertised Flash-Next context is the largest one the request bill admi
     const saved_ctx = launch_state.server_config.max_context_size;
     defer launch_state.server_config.max_context_size = saved_ctx;
     launch_state.server_config.max_context_size = 0;
-    const saved_disk = launch_state.prefix_cache_disk_bytes;
-    defer launch_state.prefix_cache_disk_bytes = saved_disk;
-    launch_state.prefix_cache_disk_bytes = 20 << 30;
+    const saved_disk = launch_state.prefix_cache_disk_flag;
+    defer launch_state.prefix_cache_disk_flag = saved_disk;
+    launch_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
     const saved_mtp = launch_state.configured_mtp;
     defer launch_state.configured_mtp = saved_mtp;
     launch_state.configured_mtp = false;
@@ -1234,9 +1234,9 @@ test "a 32 GB Mac's lean Flash-Next budget on MLX admits the context it advertis
     const saved_ctx = launch_state.server_config.max_context_size;
     defer launch_state.server_config.max_context_size = saved_ctx;
     launch_state.server_config.max_context_size = 0;
-    const saved_disk = launch_state.prefix_cache_disk_bytes;
-    defer launch_state.prefix_cache_disk_bytes = saved_disk;
-    launch_state.prefix_cache_disk_bytes = 20 << 30;
+    const saved_disk = launch_state.prefix_cache_disk_flag;
+    defer launch_state.prefix_cache_disk_flag = saved_disk;
+    launch_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
     const saved_mtp = launch_state.configured_mtp;
     defer launch_state.configured_mtp = saved_mtp;
     launch_state.configured_mtp = false;
@@ -2012,34 +2012,31 @@ test "a request bills SSM checkpoints only where its prefill takes them: no cach
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     const cfg = fixtures.qwen4ExpLive364kConfig();
-    const saved = .{ launch_state.ssm_checkpoint_stride, launch_state.ssm_checkpoint_max, launch_state.prefix_cache_capacity };
+    const saved = .{ launch_state.ssm_checkpoint_stride, launch_state.ssm_checkpoint_max };
     defer {
         launch_state.ssm_checkpoint_stride = saved[0];
         launch_state.ssm_checkpoint_max = saved[1];
-        launch_state.prefix_cache_capacity = saved[2];
     }
     launch_state.ssm_checkpoint_stride = 256;
     launch_state.ssm_checkpoint_max = 16;
     const per_cp = cfg.ssmCheckpointBytes();
     const seq: u64 = 250_000;
     const thinking = WarmPrefix{ .thought = true };
-    // Each row is a launch: the entry count, whether RAM retention is on, the SSD ask, and whether the walk takes snapshots.
-    const Launch = struct { capacity: u32, ram: bool, disk: u64, takes: bool };
+    // Each row is a launch: whether RAM retention is on, the SSD ask, and whether the walk takes snapshots.
+    const Launch = struct { ram: bool, disk: u64, takes: bool };
     for ([_]Launch{
-        .{ .capacity = 32, .ram = true, .disk = 0, .takes = true },
-        .{ .capacity = 32, .ram = false, .disk = 20 << 30, .takes = true },
-        .{ .capacity = 0, .ram = true, .disk = 20 << 30, .takes = false },
-        .{ .capacity = 0, .ram = false, .disk = 0, .takes = false },
-        .{ .capacity = 32, .ram = false, .disk = 0, .takes = false },
+        .{ .ram = true, .disk = 0, .takes = true },
+        .{ .ram = false, .disk = 20 << 30, .takes = true },
+        .{ .ram = true, .disk = 20 << 30, .takes = true },
+        .{ .ram = false, .disk = 0, .takes = false },
     }) |l| {
-        launch_state.prefix_cache_capacity = l.capacity;
         const tiers = TierGuard.pin(l.ram, l.disk);
         defer tiers.restore();
         // The stride `main` hands the load, which the scheduler's walk takes where the cache is attached.
-        const walk_stride = bills_policy.effectiveSsmCheckpointStride(launch_state.ssm_checkpoint_stride, l.capacity, l.ram, l.disk);
+        const walk_stride = bills_policy.effectiveSsmCheckpointStride(launch_state.ssm_checkpoint_stride, l.ram, l.disk);
         try t.expectEqual(walk_stride, bills_policy.launchCheckpointStride(&cfg));
         try t.expectEqual(l.takes, prefill_plan.shouldCheckpointSsmPrefill(walk_stride, true, false));
-        errdefer std.debug.print("launch capacity={d} ram={} disk={d}: walk takes={}\n", .{ l.capacity, l.ram, l.disk, l.takes });
+        errdefer std.debug.print("launch ram={} disk={d}: walk takes={}\n", .{ l.ram, l.disk, l.takes });
         const held = retainedSsmCheckpointBytes(&cfg, seq, 0, 512);
         const terms = prefillRequestTerms(&cfg, seq, 8192, 8, 512, thinking);
         if (l.takes) {

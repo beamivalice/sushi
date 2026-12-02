@@ -42,11 +42,11 @@ pub const ColdLoadDisk = struct {
     stride: u32,
 };
 
-/// The SSD ask and checkpoint stride a cold load starts with: the settings as they are now, since
-/// `POST /v1/settings` may have changed the ask since boot. `raw_stride` is the launch stride before the ask gates it.
-pub fn coldLoadDisk(storage: services_mod.StorageHooks, raw_stride: u32, capacity: u32, ram_enabled: bool) ColdLoadDisk {
-    const ask = storage.currentDiskAsk();
-    return .{ .bytes = ask.bytes, .stride = storage.ssmCheckpointStride(raw_stride, capacity, ram_enabled, ask.bytes) };
+/// The SSD ask and checkpoint stride a cold load starts with for `config`: the model's resolved plan
+/// as of now, since `POST /v1/settings` may have changed server or model settings since boot.
+pub fn coldLoadDisk(storage: services_mod.StorageHooks, config: *const model_mod.ModelConfig, raw_stride: u32) ColdLoadDisk {
+    const ask = storage.currentDiskAskFor(config);
+    return .{ .bytes = ask.bytes, .stride = storage.ssmCheckpointStride(raw_stride, config.prefix_cache.plan.ram.enabled, ask.bytes) };
 }
 
 fn warnPastStore(len: usize) void {
@@ -101,11 +101,7 @@ pub fn LoadRequestFor(comptime FitResolver: type) type {
         load_vision: bool = false,
         warmup_eager: bool = true,
         kv_quant: ?trunk.KVQuantConfig = null,
-        prefix_cache_capacity: u32 = 1,
-        prefix_cache_ram_enabled: bool = true,
-        prefix_cache_mem_bytes: u64 = 0,
         prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64 = null,
-        prefix_cache_disk_bytes: u64 = 0,
         prefix_cache_disk_resolver: ?DiskResolver = null,
         memory_budget_tenths: u32 = 0,
         ssd_budget_bytes: u64 = 0,
@@ -243,6 +239,9 @@ pub fn hotCacheMemForLoad(
     return resolve(config, requested, .{}, ssd_idle_out);
 }
 
+pub const ParkedBytesFn = *const fn (*LoadedModel) u64;
+pub const AppendSeatedSessionsFn = *const fn (*LoadedModel, []metrics_mod.Session, *usize) void;
+
 pub const ResidencyTarget = struct {
     io: std.Io,
     registry: *ModelRegistry,
@@ -252,23 +251,26 @@ pub const ResidencyTarget = struct {
     digest_mu: *std.Io.Mutex,
     cached_sessions: []metrics_mod.Session,
     cached_session_count: *usize,
+    /// Optional arch callback reporting parked seat bytes on `.seats`-backed models (injected by scheduler.zig).
+    parked_beside_live: ?ParkedBytesFn = null,
+    /// Optional arch callback appending `.cached` session rows for parked seats (injected by scheduler.zig).
+    append_seated_sessions: ?AppendSeatedSessionsFn = null,
 };
 
 pub const BudgetReviseTarget = struct {
     residency: ResidencyTarget,
     current_model: ?*LoadedModel,
-    prefix_cache_mem_bytes: u64,
     prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64,
     budget_revise_gen: *std.atomic.Value(u64),
     sync_parked: *const fn (*LoadedModel) void,
 };
 
-/// Re-clamps every resident model's hot-cache budget after residency changed, excluding each cache's own entries.
+/// Re-clamps every resident model's hot-cache budget after residency changed, using each model's own
+/// resolved RAM ask and excluding its own resident snapshot or parked-seat bytes.
 pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
     defer _ = target.budget_revise_gen.fetchAdd(1, .release);
     const resolve = target.prefix_cache_mem_resolver orelse return;
     target.residency.registry.mutex.lockUncancelable(target.residency.io);
-    // The resolver publishes the process-global budget the admission guard reads, so the current model goes last.
     for ([_]bool{ false, true }) |current_pass| {
         var it = target.residency.registry.entries.valueIterator();
         while (it.next()) |entry_ptr| {
@@ -276,11 +278,19 @@ pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
             if ((entry == target.current_model) != current_pass) continue;
             if (entry.state != .ready) continue;
             const hc = if (entry.prefix_cache) |*h| h else continue;
-            if (!hc.ram_enabled) continue;
+            if (!hc.ram_enabled and !hc.seats_ram_enabled) continue;
             const config = entry.config orelse continue;
+            const ram_ask = config.prefix_cache.plan.ram.bytes;
             var idle: u64 = 0;
-            hc.setBudget(resolve(config, target.prefix_cache_mem_bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &idle));
-            hc.ssd_idle_mem = idle;
+            if (hc.seats_ram_enabled) {
+                const seated = if (target.residency.parked_beside_live) |f| f(entry) else 0;
+                const cap = resolve(config, ram_ask, .{ .exclude_bytes = seated, .quiet = true }, &idle);
+                hc.seat_ram_cap = cap;
+                config.prefix_cache.setResolvedRamBytes(cap);
+            } else {
+                hc.setBudget(resolve(config, ram_ask, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &idle));
+                hc.ssd_idle_mem = idle;
+            }
             target.sync_parked(entry);
         }
     }
@@ -290,14 +300,18 @@ pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
 
 /// Republishes RAM hot-cache gauges, SSD tier stats, and (when `--metrics` is active) cached session rows.
 pub fn publishHotCacheResidency(target: ResidencyTarget) void {
-    cache_stats.process.setHotBytes(publishModelGauges(target.io, target.registry));
+    cache_stats.process.setHotBytes(publishModelGaugesWith(target.io, target.registry, target.parked_beside_live));
     publishDiskStats(target.io, target.registry, target.storage, target.tiers_declined);
-    if (target.metrics != null) publishCachedSessions(target.io, target.registry, target.digest_mu, target.cached_sessions, target.cached_session_count);
+    if (target.metrics != null) publishCachedSessionsWith(target.io, target.registry, target.digest_mu, target.cached_sessions, target.cached_session_count, target.append_seated_sessions);
 }
 
 /// Every model's `hot_gauge` from its own cache, none for a model that is not ready; returns ready models' sum.
 /// Caller must not hold `registry.mutex`.
 pub fn publishModelGauges(io: std.Io, registry: *ModelRegistry) u64 {
+    return publishModelGaugesWith(io, registry, null);
+}
+
+pub fn publishModelGaugesWith(io: std.Io, registry: *ModelRegistry, parked_beside_live: ?ParkedBytesFn) u64 {
     registry.mutex.lockUncancelable(io);
     defer registry.mutex.unlock(io);
     var sum: u64 = 0;
@@ -305,13 +319,14 @@ pub fn publishModelGauges(io: std.Io, registry: *ModelRegistry) u64 {
     while (it.next()) |entry_ptr| {
         const entry = entry_ptr.*;
         const hc: ?*prefix_cache_mod.HotPrefixCache = if (entry.state != .ready) null else if (entry.prefix_cache) |*h| h else null;
-        entry.hot_gauge.publish(entry.allocator, io, hc);
-        if (hc) |h| sum += h.residentBytes();
+        const seated: u64 = if (hc) |h| (if (h.seats_ram_enabled) (if (parked_beside_live) |f| f(entry) else 0) else 0) else 0;
+        entry.hot_gauge.publishWithExtra(entry.allocator, io, hc, seated);
+        if (hc) |h| sum += h.residentBytes() +| seated;
     }
     return sum;
 }
 
-/// Publishes every ready model's hot-cache entries into `cached_sessions` under `digest_mu`.
+/// Publishes every ready model's hot-cache entries (and parked seats on `.seats`-backed models) into `cached_sessions` under `digest_mu`.
 /// Caller must not hold `registry.mutex`.
 pub fn publishCachedSessions(
     io: std.Io,
@@ -320,8 +335,20 @@ pub fn publishCachedSessions(
     cached_sessions: []metrics_mod.Session,
     cached_session_count: *usize,
 ) void {
+    publishCachedSessionsWith(io, registry, digest_mu, cached_sessions, cached_session_count, null);
+}
+
+pub fn publishCachedSessionsWith(
+    io: std.Io,
+    registry: *ModelRegistry,
+    digest_mu: *std.Io.Mutex,
+    cached_sessions: []metrics_mod.Session,
+    cached_session_count: *usize,
+    append_seated_sessions: ?AppendSeatedSessionsFn,
+) void {
     var rows: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined;
     var n: usize = 0;
+    const cap = @min(rows.len, cached_sessions.len);
     {
         registry.mutex.lockUncancelable(io);
         defer registry.mutex.unlock(io);
@@ -331,12 +358,16 @@ pub fn publishCachedSessions(
             if (entry.state != .ready) continue;
             const hc = if (entry.prefix_cache) |*h| h else continue;
             for (hc.entries.items) |*e| {
-                if (n == rows.len or n == cached_sessions.len) break :outer;
+                if (n == cap) break :outer;
                 const len: u32 = @intCast(@min(e.tokens.len, std.math.maxInt(u32)));
                 rows[n] = .init(entry.id, .cached, len, len, 0, e.kv_bytes);
                 rows[n].entry_id = e.id;
                 n += 1;
             }
+            if (hc.seats_ram_enabled) if (append_seated_sessions) |append| {
+                append(entry, rows[0..cap], &n);
+                if (n == cap) break :outer;
+            };
         }
     }
     digest_mu.lockUncancelable(io);
@@ -354,7 +385,6 @@ pub fn publishDiskStats(
 ) void {
     registry.mutex.lockUncancelable(io);
     defer registry.mutex.unlock(io);
-    const asked = storage.currentDiskAsk().bytes > 0;
     var declined: u32 = 0;
     defer tiers_declined.store(declined, .release);
     var it = registry.entries.valueIterator();
@@ -364,9 +394,9 @@ pub fn publishDiskStats(
         if (entry.state == .loading or entry.state == .evicting) continue;
         var snap: model_registry_mod.DiskStats.Snapshot = .{};
         if (entry.state == .ready) {
-            if (asked) if (entry.config) |c| {
-                if (c.prefix_cache_disk_declined) declined += 1;
-            };
+            if (entry.config) |c| {
+                if (c.prefix_cache.diskDeclined() and storage.currentDiskAskFor(c).enabled()) declined += 1;
+            }
             if (entry.prefix_cache) |*hc| if (hc.disk) |*d| {
                 snap = .{
                     .budget = d.max_bytes,
@@ -394,22 +424,15 @@ pub fn rearmCheckDue(
 /// Builds the cache-attach settings used when re-arming declined SSD tiers.
 pub fn cacheAttach(
     comptime Attach: type,
-    storage: services_mod.StorageHooks,
-    capacity: u32,
-    ram_enabled: bool,
-    mem_bytes: u64,
     mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64,
     disk_resolver: ?DiskResolver,
     ssm_checkpoint_stride: u32,
     ssm_checkpoint_max: u32,
 ) Attach {
     return .{
-        .capacity = capacity,
-        .ram_enabled = ram_enabled,
-        .mem_bytes = mem_bytes,
         .mem_resolver = mem_resolver,
         .disk_resolver = disk_resolver,
-        .ssm_checkpoint_stride = coldLoadDisk(storage, ssm_checkpoint_stride, capacity, ram_enabled).stride,
+        .ssm_checkpoint_stride = ssm_checkpoint_stride,
         .ssm_checkpoint_max = ssm_checkpoint_max,
     };
 }
@@ -440,7 +463,7 @@ pub fn rearmDeclinedTiers(
         while (it.next()) |entry_ptr| {
             const entry = entry_ptr.*;
             const config = entry.config orelse continue;
-            if (entry.state != .ready or !config.prefix_cache_disk_declined or n == found.len) continue;
+            if (entry.state != .ready or !config.prefix_cache.diskDeclined() or n == found.len) continue;
             found[n] = entry;
             n += 1;
         }
@@ -547,25 +570,26 @@ const testing = std.testing;
 test "control_plane: a cold load takes the SSD ask and checkpoint stride the settings hold now, not the boot snapshot" {
     const State = struct {
         var ask_bytes: u64 = 0;
-        fn ask() services_mod.DiskAsk {
-            return .{ .bytes = ask_bytes, .source = .model_settings };
+        fn ask(_: *const model_mod.ModelConfig) services_mod.DiskAsk {
+            return .{ .mode = if (ask_bytes == 0) .off else .cap, .bytes = ask_bytes, .source = .server_key };
         }
-        fn stride(raw: u32, _: u32, _: bool, disk_bytes: u64) u32 {
-            return if (disk_bytes > 0) raw else 0;
+        fn stride(raw: u32, ram_enabled: bool, disk_bytes: u64) u32 {
+            return if (ram_enabled or disk_bytes > 0) raw else 0;
         }
     };
     const storage: services_mod.StorageHooks = .{
         .disk_ask = &State.ask,
         .effective_ssm_stride = &State.stride,
     };
+    var cfg: model_mod.ModelConfig = .{};
 
     State.ask_bytes = 0;
-    const off = coldLoadDisk(storage, 256, 32, false);
+    const off = coldLoadDisk(storage, &cfg, 256);
     try testing.expectEqual(@as(u64, 0), off.bytes);
     try testing.expectEqual(@as(u32, 0), off.stride);
 
     State.ask_bytes = 40 << 30;
-    const on = coldLoadDisk(storage, 256, 32, false);
+    const on = coldLoadDisk(storage, &cfg, 256);
     try testing.expectEqual(@as(u64, 40 << 30), on.bytes);
     try testing.expectEqual(@as(u32, 256), on.stride);
 }
@@ -729,6 +753,10 @@ test "control_plane: reviseHotCacheBudgets orders current_model last, excludes r
 
     var cfg_a: model_mod.ModelConfig = .{ .model_type = "qwen4_exp" };
     var cfg_b: model_mod.ModelConfig = .{ .model_type = "qwen4_exp" };
+    cfg_a.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 1000, .source = .model_key };
+    cfg_a.prefix_cache.stamped = true;
+    cfg_b.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 1200, .source = .model_key };
+    cfg_b.prefix_cache.stamped = true;
     const a = try reg.registerStub("a", "/a", 1);
     const b = try reg.registerStub("b", "/b", 1);
     a.state = .ready;
@@ -796,7 +824,6 @@ test "control_plane: reviseHotCacheBudgets orders current_model last, excludes r
             .cached_session_count = &cached_count,
         },
         .current_model = b,
-        .prefix_cache_mem_bytes = 1000,
         .prefix_cache_mem_resolver = Hooks.resolve,
         .budget_revise_gen = &gen,
         .sync_parked = Hooks.syncParked,
@@ -810,7 +837,7 @@ test "control_plane: reviseHotCacheBudgets orders current_model last, excludes r
     try testing.expectEqual(@as(u64, 300), Hooks.order_excludes[0]);
     try testing.expectEqual(@as(u64, 500), Hooks.order_excludes[1]);
     try testing.expectEqual(@as(u64, 700), a.prefix_cache.?.max_kv_bytes);
-    try testing.expectEqual(@as(u64, 500), b.prefix_cache.?.max_kv_bytes);
+    try testing.expectEqual(@as(u64, 700), b.prefix_cache.?.max_kv_bytes);
     try testing.expectEqual(@as(u64, 42), b.prefix_cache.?.ssd_idle_mem);
     try testing.expectEqual(@as(usize, 1), cached_count);
     try testing.expectEqual(@as(u32, 4), cached_sessions[0].context_tokens);
@@ -821,8 +848,8 @@ test "control_plane: rearmDeclinedTiers skips held models, rearms idle ones, and
     var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 0, null);
     defer reg.deinit();
 
-    var cfg_busy: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .prefix_cache_disk_declined = true };
-    var cfg_idle: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .prefix_cache_disk_declined = true };
+    var cfg_busy: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .prefix_cache = .{ .disk_declined = true } };
+    var cfg_idle: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .prefix_cache = .{ .disk_declined = true } };
     const busy = try reg.registerStub("busy", "/busy", 1);
     const idle = try reg.registerStub("idle", "/idle", 1);
     busy.state = .ready;
@@ -848,7 +875,7 @@ test "control_plane: rearmDeclinedTiers skips held models, rearms idle ones, and
         fn rearm(_: std.mem.Allocator, _: std.Io, entry: *LoadedModel, _: StubAttach, why: []const u8) bool {
             rearmed_id = entry.id;
             rearm_why = why;
-            entry.config.?.prefix_cache_disk_declined = false;
+            entry.config.?.prefix_cache.setDiskDeclined(false);
             return true;
         }
         fn flushResident(_: *LoadedModel, _: []const u8) void {
@@ -891,7 +918,6 @@ test "control_plane: rearmDeclinedTiers skips held models, rearms idle ones, and
                 .cached_session_count = &cached_count,
             },
             .current_model = idle,
-            .prefix_cache_mem_bytes = 0,
             .prefix_cache_mem_resolver = null,
             .budget_revise_gen = &gen,
             .sync_parked = Hooks.syncParked,
@@ -904,11 +930,114 @@ test "control_plane: rearmDeclinedTiers skips held models, rearms idle ones, and
     try testing.expectEqualStrings("SSD-cache setting changed", Hooks.rearm_why.?);
     try testing.expectEqual(sched_policy.rearmWaitNs(true), wait_ns);
     try testing.expectEqual(@as(u64, 1), gen.load(.acquire));
-    try testing.expectEqual(@as(u32, 0), declined.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), declined.load(.acquire));
 
     var live_unflushed = std.atomic.Value(bool).init(true);
     flushLiveStates(testing.io, reg, &live_unflushed, "idle", Hooks.flushResident, Hooks.syncParked);
     try testing.expect(!live_unflushed.load(.acquire));
     try testing.expectEqual(@as(usize, 2), Hooks.flushed);
     try testing.expectEqual(@as(usize, 2), Hooks.synced);
+}
+
+test "control_plane: reviseHotCacheBudgets isolates per-model RAM asks across snapshots, seats, and RAM-off models" {
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 0, null);
+    defer reg.deinit();
+
+    var cfg_snap: model_mod.ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .prefix_cache = .{
+            .stamped = true,
+            .plan = .{
+                .disk = .{ .mode = .off, .bytes = 0, .source = .model_key },
+                .ram = .{ .enabled = true, .bytes = 2 << 30, .source = .model_key },
+            },
+        },
+    };
+    var cfg_seat: model_mod.ModelConfig = .{
+        .model_type = "hy_v4_flash",
+        .prefix_cache = .{
+            .stamped = true,
+            .plan = .{
+                .disk = .{ .mode = .off, .bytes = 0, .source = .model_key },
+                .ram = .{ .enabled = true, .bytes = 4 << 30, .source = .model_key },
+            },
+        },
+    };
+    var cfg_off: model_mod.ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .prefix_cache = .{
+            .stamped = true,
+            .plan = .{
+                .disk = .{ .mode = .cap, .bytes = 10 << 30, .source = .model_key },
+                .ram = .{ .enabled = false, .bytes = 0, .source = .model_key },
+            },
+        },
+    };
+
+    const e_snap = try reg.registerStub("snap", "/snap", 1);
+    const e_seat = try reg.registerStub("seat", "/seat", 1);
+    const e_off = try reg.registerStub("off", "/off", 1);
+    e_snap.state = .ready;
+    e_seat.state = .ready;
+    e_off.state = .ready;
+    e_snap.config = &cfg_snap;
+    e_seat.config = &cfg_seat;
+    e_off.config = &cfg_off;
+    e_snap.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 10 << 30);
+    e_seat.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+    e_seat.prefix_cache.?.seats_ram_enabled = true;
+    e_seat.prefix_cache.?.seat_ram_cap = 10 << 30;
+    e_off.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+    defer {
+        e_snap.prefix_cache.?.deinit();
+        e_seat.prefix_cache.?.deinit();
+        e_off.prefix_cache.?.deinit();
+        e_snap.prefix_cache = null;
+        e_seat.prefix_cache = null;
+        e_off.prefix_cache = null;
+        e_snap.state = .unloaded;
+        e_seat.state = .unloaded;
+        e_off.state = .unloaded;
+        e_snap.config = null;
+        e_seat.config = null;
+        e_off.config = null;
+    }
+
+    const Hooks = struct {
+        fn resolve(config: *model_mod.ModelConfig, requested: u64, _: BudgetRevise, _: *u64) u64 {
+            const clamped = requested / 2;
+            config.prefix_cache.setResolvedRamBytes(clamped);
+            return clamped;
+        }
+        fn syncParked(_: *LoadedModel) void {}
+    };
+
+    var gen = std.atomic.Value(u64).init(0);
+    var declined = std.atomic.Value(u32).init(0);
+    var digest_mu: std.Io.Mutex = .init;
+    var cached_sessions: [4]metrics_mod.Session = undefined;
+    var cached_count: usize = 0;
+
+    reviseHotCacheBudgets(.{
+        .residency = .{
+            .io = testing.io,
+            .registry = reg,
+            .storage = .{},
+            .tiers_declined = &declined,
+            .metrics = null,
+            .digest_mu = &digest_mu,
+            .cached_sessions = &cached_sessions,
+            .cached_session_count = &cached_count,
+        },
+        .current_model = e_snap,
+        .prefix_cache_mem_resolver = Hooks.resolve,
+        .budget_revise_gen = &gen,
+        .sync_parked = Hooks.syncParked,
+    });
+
+    try testing.expectEqual(@as(u64, 1 << 30), e_snap.prefix_cache.?.max_kv_bytes);
+    try testing.expectEqual(@as(u64, 1 << 30), cfg_snap.prefix_cache.resolvedRamBytes());
+    try testing.expectEqual(@as(u64, 2 << 30), e_seat.prefix_cache.?.seat_ram_cap);
+    try testing.expectEqual(@as(u64, 2 << 30), cfg_seat.prefix_cache.resolvedRamBytes());
+    try testing.expect(!cfg_off.prefix_cache.hasResolvedRamBytes());
 }

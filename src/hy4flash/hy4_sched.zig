@@ -958,6 +958,21 @@ pub fn parkState(slot: *@import("../scheduler.zig").Slot) void {
     const had_logits = r.logits_fixed[0] != null or r.logits_fixed[1] != null;
     if (had_logits) r.freeLogits();
     if (had_logits or mlx.engine.poolFree() > 0) group_sched.syncAndTrim();
+    if (hc.seats_ram_enabled and hc.seat_ram_cap > 0) {
+        const parked = hy4_prefix.parkedBytes(m, hc);
+        if (parked > hc.seat_ram_cap) {
+            const rule = @import("../prefix_cache.zig").MediaRule{
+                .vision_key = slot.vision_key,
+                .media_start = slot.media_start,
+                .chain = slot.media_chain,
+            };
+            const live_tokens = hc.arch.hy4flash.recs[seat_idx].tokens.items;
+            if (hy4_prefix.releaseSeats(hc, m, parked - hc.seat_ram_cap, live_tokens, slot.has_tools, rule.limits(), slot.cache.config) > 0) {
+                group_sched.syncAndTrim();
+                @import("../static_bill.zig").syncParked(slot.model);
+            }
+        }
+    }
 }
 
 /// The request over the model's state finished with `tokens`: the live record's tokens and the tools and media they
@@ -973,7 +988,7 @@ pub fn publishLive(sch: *@import("../scheduler.zig").Scheduler, slot: *@import("
     const live = hy4_prefix.liveFor(hc, m) orelse return hy4_prefix.writeEndPoint(hc, m, &slot.cache, tokens, slot.has_tools, media, slot.restored_disk);
     hy4_prefix.publishLive(hc, m, tokens, slot.has_tools, media);
     // A point only in RAM reaches SSD on the idle flush, if no other request takes the state first.
-    if (live.unflushed(if (hc.disk) |*d| d else null)) sch.live_unflushed.store(true, .release);
+    if (hc.disk != null and live.unflushed(if (hc.disk) |*d| d else null)) sch.live_unflushed.store(true, .release);
 }
 
 /// The state the model holds outside its hot cache's entries, which a running request's slot bills (the request's own

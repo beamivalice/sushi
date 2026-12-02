@@ -36,7 +36,7 @@ test "cooler contract: a Cooler prefill's chunks before the tail project no logi
 }
 
 /// One launch of the prefix cache, as `main` hands it to a load.
-const CacheLaunch = struct { capacity: u32, ram: bool, disk: u64 };
+const CacheLaunch = struct { ram: bool, disk: u64 };
 
 /// What a load's prefill took and what its bill held, from the same launch: the checkpoints a 700-token prefill took at
 /// the stride the scheduler's walk reads off the entry the launch attached (`walkCheckpointStride`), and the checkpoint
@@ -47,15 +47,23 @@ fn checkpointsTakenAndBilled(ld: *Load, dir: []const u8, ids: []const u32, launc
     const bills_ledger = @import("bills_ledger.zig");
     const server_state = @import("server_state.zig");
     const registry_mod = @import("model_registry.zig");
-    const saved = .{ server_state.prefix_cache_capacity, server_state.prefix_cache_ram_enabled, server_state.prefix_cache_disk_bytes };
-    defer {
-        server_state.prefix_cache_capacity = saved[0];
-        server_state.prefix_cache_ram_enabled = saved[1];
-        server_state.prefix_cache_disk_bytes = saved[2];
-    }
-    server_state.prefix_cache_capacity = launch.capacity;
-    server_state.prefix_cache_ram_enabled = launch.ram;
-    server_state.prefix_cache_disk_bytes = launch.disk;
+    const saved_pc = ld.config.prefix_cache;
+    defer ld.config.prefix_cache = saved_pc;
+    ld.config.prefix_cache = .{
+        .stamped = true,
+        .plan = .{
+            .disk = .{
+                .mode = if (launch.disk > 0) .cap else .off,
+                .bytes = launch.disk,
+                .source = .flag,
+            },
+            .ram = .{
+                .enabled = launch.ram,
+                .bytes = if (launch.ram) 1 << 30 else 0,
+                .source = .flag,
+            },
+        },
+    };
 
     var reg = try registry_mod.ModelRegistry.init(a, io, null, 3, 0, null);
     defer reg.deinit();
@@ -71,14 +79,11 @@ fn checkpointsTakenAndBilled(ld: *Load, dir: []const u8, ids: []const u32, launc
     // The stride `main` hands the load; no SSD tier is attached here, so a launch with one is out of this cell.
     std.debug.assert(launch.disk == 0);
     @import("model_load/prefix_attach.zig").attachPrefixCache(a, io, entry, .{
-        .capacity = launch.capacity,
-        .ram_enabled = launch.ram,
-        .mem_bytes = if (launch.ram) 1 << 30 else 0,
         .mem_resolver = null,
         .disk_resolver = null,
-        .ssm_checkpoint_stride = bills_policy.effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, launch.capacity, launch.ram, launch.disk),
+        .ssm_checkpoint_stride = bills_policy.effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, launch.ram, launch.disk),
         .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
-    }, launch.disk, .load);
+    }, .load);
 
     const walk = @import("scheduler.zig").walkCheckpointStride(entry);
     var long: [700]u32 = undefined;
@@ -105,28 +110,19 @@ fn checkpointsTakenAndBilled(ld: *Load, dir: []const u8, ids: []const u32, launc
 test "cooler contract: a hybrid prefill with the prefix cache off takes no checkpoint and its bill holds none, and with a RAM cache both hold the ones it takes" {
     try qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            const server_state = @import("server_state.zig");
             var ld: Load = undefined;
             try ld.openLight(Q, dir, true);
             defer _ = ld.close();
             const per_cp = ld.config.ssmCheckpointBytes();
             if (per_cp == 0) return error.SkipZigTest;
-            // The launch settings the bill reads are the ones `main` handed the load.
-            const saved = .{ server_state.prefix_cache_capacity, server_state.prefix_cache_ram_enabled, server_state.prefix_cache_disk_bytes };
-            defer {
-                server_state.prefix_cache_capacity = saved[0];
-                server_state.prefix_cache_ram_enabled = saved[1];
-                server_state.prefix_cache_disk_bytes = saved[2];
-            }
             for ([_]CacheLaunch{
-                .{ .capacity = 4, .ram = true, .disk = 0 },
-                .{ .capacity = 0, .ram = true, .disk = 0 },
-                .{ .capacity = 4, .ram = false, .disk = 0 },
+                .{ .ram = true, .disk = 0 },
+                .{ .ram = false, .disk = 0 },
             }) |launch| {
                 const got = try checkpointsTakenAndBilled(&ld, dir, ids, launch);
-                errdefer std.debug.print("cooler contract: capacity {d} ram {} disk {d}: the walk strides {d}, took {d}, the bill strides {d} and holds {d} B of {d} B a state\n", .{ launch.capacity, launch.ram, launch.disk, got.walk, got.taken, got.bill_stride, got.billed, per_cp });
+                errdefer std.debug.print("cooler contract: ram {} disk {d}: the walk strides {d}, took {d}, the bill strides {d} and holds {d} B of {d} B a state\n", .{ launch.ram, launch.disk, got.walk, got.taken, got.bill_stride, got.billed, per_cp });
                 try testing.expectEqual(got.walk, got.bill_stride);
-                if (launch.capacity > 0 and launch.ram) {
+                if (launch.ram) {
                     try testing.expect(got.taken > 0);
                     try testing.expect(got.billed >= got.taken * per_cp);
                 } else {

@@ -1532,19 +1532,19 @@ test "hy4 prefix: a restore point taken just after image ids (dead to Engram, re
 /// The launch settings a served prefill keeps restore points under: RAM retention on, the stride and cap's defaults.
 const ServedPoints = struct {
     const state = @import("../server_state.zig");
-    saved: struct { u32, u32, u32, bool },
+    const prefix_policy = @import("../prefix_policy.zig");
+    saved: struct { u32, u32, ?prefix_policy.RamCacheAsk },
 
     fn set() ServedPoints {
-        const was: ServedPoints = .{ .saved = .{ state.ssm_checkpoint_stride, state.ssm_checkpoint_max, state.prefix_cache_capacity, state.prefix_cache_ram_enabled } };
+        const was: ServedPoints = .{ .saved = .{ state.ssm_checkpoint_stride, state.ssm_checkpoint_max, state.prefix_cache_mem_flag } };
         state.ssm_checkpoint_stride = state.SSM_CHECKPOINT_STRIDE_DEFAULT;
         state.ssm_checkpoint_max = 16;
-        state.prefix_cache_capacity = 32;
-        state.prefix_cache_ram_enabled = true;
+        state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
         return was;
     }
 
     fn restore(self: ServedPoints) void {
-        state.ssm_checkpoint_stride, state.ssm_checkpoint_max, state.prefix_cache_capacity, state.prefix_cache_ram_enabled = self.saved;
+        state.ssm_checkpoint_stride, state.ssm_checkpoint_max, state.prefix_cache_mem_flag = self.saved;
     }
 };
 

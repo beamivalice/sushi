@@ -282,10 +282,9 @@ test "SSD-first is gated on a DISK TIER: with --prefix-cache-disk off, qwen4_exp
     const t = std.testing;
     var cfg = fixtures.qwen4RequestTestConfig();
 
-    const orig_disk = launch_state.prefix_cache_disk_bytes;
-    defer launch_state.prefix_cache_disk_bytes = orig_disk;
-    // `prefixCacheMemForLoad` publishes into a process global; put it back or a later test reads it.
-    defer bills_policy.clearResolvedPrefixCacheMem();
+    const orig_disk = launch_state.prefix_cache_disk_flag;
+    defer launch_state.prefix_cache_disk_flag = orig_disk;
+    defer cfg.prefix_cache.clearResolvedRamBytes();
     const orig_over = prefix_cache_mod.ssd_first_override;
     defer prefix_cache_mod.ssd_first_override = orig_over;
     prefix_cache_mod.ssd_first_override = true; // the env switch is not what is on trial
@@ -311,13 +310,13 @@ test "SSD-first is gated on a DISK TIER: with --prefix-cache-disk off, qwen4_exp
     cfg.pinned_context = 0;
     const ask: u64 = 4 * 1024 * 1024 * 1024;
 
-    launch_state.prefix_cache_disk_bytes = 0;
+    launch_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
     var idle_off: u64 = 12345;
     const ram_arm = bills.prefixCacheMemForLoad(&cfg, ask, .{}, &idle_off);
     try t.expectEqual(@as(u64, 0), idle_off);
     try t.expect(ram_arm <= ask);
 
-    launch_state.prefix_cache_disk_bytes = 64 * 1024 * 1024 * 1024;
+    launch_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 64 * 1024 * 1024 * 1024, .source = .flag };
     var idle_on: u64 = 0;
     const ssd_arm = bills.prefixCacheMemForLoad(&cfg, ask, .{}, &idle_on);
     try t.expect(ssd_arm > ask);
@@ -755,13 +754,13 @@ test "under a declared wired limit the RAM hot-cache budget leaves the unplanned
     const MiB: u64 = 1 << 20;
     const GiB: u64 = 1 << 30;
     var cfg = fixtures.qwen4RequestTestConfig();
-    defer bills_policy.clearResolvedPrefixCacheMem();
-    const orig_disk = launch_state.prefix_cache_disk_bytes;
-    defer launch_state.prefix_cache_disk_bytes = orig_disk;
-    launch_state.prefix_cache_disk_bytes = 0; // the RAM arm
-    const orig_src = launch_state.prefix_cache_mem_source;
-    defer launch_state.prefix_cache_mem_source = orig_src;
-    launch_state.prefix_cache_mem_source = .flag; // `--prefix-cache-mem 64GB`
+    defer cfg.prefix_cache.clearResolvedRamBytes();
+    const orig_disk = launch_state.prefix_cache_disk_flag;
+    defer launch_state.prefix_cache_disk_flag = orig_disk;
+    launch_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag }; // the RAM arm
+    const orig_mem = launch_state.prefix_cache_mem_flag;
+    defer launch_state.prefix_cache_mem_flag = orig_mem;
+    launch_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = 64 * GiB, .source = .flag }; // `--prefix-cache-mem 64GB`
     const orig_ctx = launch_state.server_config.max_context_size;
     defer launch_state.server_config.max_context_size = orig_ctx;
     launch_state.server_config.max_context_size = 262_144;

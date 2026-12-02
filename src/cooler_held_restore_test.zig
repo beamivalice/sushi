@@ -54,38 +54,19 @@ test "cooler contract: a served Cooler request that restores from the SSD tier s
     }.run);
 }
 
-test "cooler contract: with the SSD tier off a served model reuses a repeated prompt from RAM, or keeps no RAM entries and says so where its RAM points would hold no state" {
+test "cooler contract: with the SSD tier off a served model reuses a repeated prompt from RAM" {
     try eachArch(struct {
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
-            const log = @import("log.zig");
-            const path = "/tmp/sushi-ram-only-restore.log";
-            _ = std.c.unlink(path);
-            try log.openFile(path, 0);
-            defer {
-                log.closeFile();
-                _ = std.c.unlink(path);
-            }
             var long: [700]u32 = undefined;
             for (&long, 0..) |*t, i| t.* = ids[i % ids.len];
             const ld = try heldLoad(C, dir);
             var sv: Served = undefined;
             try sv.initRamOnly(ld, dir, 1 << 30);
             defer sv.deinit();
-            if (@import("arch/prefix.zig").ramHoldsNoState(ld.xfm)) {
-                try testing.expect(sv.entry.prefix_cache == null);
-                var buf: [4096]u8 = undefined;
-                const fd = std.c.open(path, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-                try testing.expect(fd >= 0);
-                defer _ = std.c.close(fd);
-                const n = std.c.read(fd, &buf, buf.len);
-                const text = buf[0..if (n > 0) @intCast(n) else 0];
-                errdefer std.debug.print("cooler contract: the load said:\n{s}\n", .{text});
-                var want_buf: [160]u8 = undefined;
-                const want = try std.fmt.bufPrint(&want_buf, "[prefix-cache] {s} restores a prompt only from the SSD tier, which is off: it keeps no RAM prefix entries", .{ld.config.model_type});
-                try testing.expect(std.mem.indexOf(u8, text, want) != null);
-                return;
-            }
+            try testing.expect(sv.entry.prefix_cache != null);
+            try testing.expect(ld.config.prefix_cache.isRamActive());
+            try testing.expectEqual(@as(u64, 1 << 30), ld.config.prefix_cache.resolvedRamBytes());
             var cold_from: u32 = 0;
             var cold = try sv.request(&long, 8, &cold_from);
             defer cold.deinit(a);
@@ -95,6 +76,65 @@ test "cooler contract: with the SSD tier off a served model reuses a repeated pr
             errdefer std.debug.print("cooler contract: the repeated prompt reused {d} tokens from RAM\n", .{sv.reused});
             try testing.expect(sv.reused > 0);
             try testing.expectEqualSlices(u32, cold.items, warm.items);
+        }
+    }.run);
+}
+
+test "cooler contract: with both SSD and RAM tiers off a served model attaches no cache and serves repeated prompts cold" {
+    try eachArch(struct {
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            var long: [700]u32 = undefined;
+            for (&long, 0..) |*t, i| t.* = ids[i % ids.len];
+            const ld = try heldLoad(C, dir);
+            var sv: Served = undefined;
+            try sv.initRamOnly(ld, dir, 0);
+            defer sv.deinit();
+            try testing.expect(sv.entry.prefix_cache == null);
+            try testing.expectEqual(@as(u32, 0), sv.entry.ssm_checkpoint_stride);
+            try testing.expect(!ld.config.prefix_cache.isRamActive());
+            try testing.expectEqual(@as(u64, 0), ld.config.prefix_cache.resolvedRamBytes());
+            var cold_from: u32 = 0;
+            var cold = try sv.request(&long, 8, &cold_from);
+            defer cold.deinit(a);
+            var second_from: u32 = 0;
+            var second = try sv.request(&long, 8, &second_from);
+            defer second.deinit(a);
+            try testing.expectEqual(@as(u32, 0), sv.reused);
+            try testing.expectEqualSlices(u32, cold.items, second.items);
+        }
+    }.run);
+}
+
+test "cooler contract: a seated model with seat-RAM enabled evicts its parked seat when seat_ram_cap is tighter than the parked state" {
+    const prefix_arch = @import("arch/prefix.zig");
+    try eachArch(struct {
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            const ld = try heldLoad(C, dir);
+            if (prefix_arch.ramBacking(ld.xfm) != .seats) return error.SkipZigTest;
+            var long: [700]u32 = undefined;
+            for (&long, 0..) |*t, i| t.* = ids[i % ids.len];
+            var sv: Served = undefined;
+            try sv.initRamOnly(ld, dir, 1 << 30);
+            defer sv.deinit();
+            const hc = &sv.entry.prefix_cache.?;
+            try testing.expect(hc.seats_ram_enabled);
+            try testing.expect(!hc.ram_enabled);
+            try testing.expectEqual(@as(u64, 1 << 30), hc.seat_ram_cap);
+
+            // Tighter than any parked seat: parkState trims/releases the parked seat immediately after request 1.
+            hc.seat_ram_cap = 1;
+            var f1: u32 = 0;
+            var first = try sv.request(&long, 8, &f1);
+            defer first.deinit(a);
+            try testing.expectEqual(@as(u64, 0), prefix_arch.parkedSeatBytes(ld.xfm, 0) orelse 0);
+
+            var f2: u32 = 0;
+            var second = try sv.request(&long, 8, &f2);
+            defer second.deinit(a);
+            try testing.expectEqual(@as(u32, 0), sv.reused);
+            try testing.expectEqualSlices(u32, first.items, second.items);
         }
     }.run);
 }

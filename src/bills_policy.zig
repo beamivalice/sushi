@@ -15,6 +15,7 @@ const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
 const model_settings = @import("model_settings.zig");
 const log = @import("log.zig");
+const prefix_policy = @import("prefix_policy.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
 const disk_placement = @import("disk_placement.zig");
@@ -95,44 +96,55 @@ pub fn manualContext(config: *const model_mod.ModelConfig) u32 {
     return model_settings.contextPick(launch_state.server_config.max_context_size, config.overrides.ctx).value;
 }
 
-/// What the hot cache was actually given for the loaded model, after `clampedPrefixCacheMem`.
-/// Every post-load reserve reads it through `resolvedPrefixCacheMem()`. Atomic: written on the
-/// inference thread, read from connection threads. `maxInt(u64)` is the unresolved sentinel,
-/// not 0 (`--prefix-cache-mem 0` under SSD-first publishes a real zero).
-const HOT_CACHE_MEM_UNRESOLVED: u64 = std.math.maxInt(u64);
+pub const DiskAsk = prefix_policy.DiskCacheAsk;
+pub const RamAsk = prefix_policy.RamCacheAsk;
 
-var hot_cache_mem_resolved = std.atomic.Value(u64).init(HOT_CACHE_MEM_UNRESOLVED);
-
-/// The hot-cache byte budget every post-load reserve must bill: the clamp's answer once loaded, the raw ask before.
-pub fn resolvedPrefixCacheMem() u64 {
-    if (launch_state.prefix_cache_capacity == 0 or !launch_state.prefix_cache_ram_enabled) return 0;
-    const v = hot_cache_mem_resolved.load(.monotonic);
-    return if (v != HOT_CACHE_MEM_UNRESOLVED) v else launch_state.prefix_cache_mem_bytes;
+/// Server-scope SSD prefix-cache ask (for UI/settings views when no specific model is selected).
+pub fn serverDiskAsk() DiskAsk {
+    return settings_resolve.serverDiskAsk();
 }
 
-/// Publish the clamp's answer (inference thread, end of a load); `clearResolvedPrefixCacheMem`
-/// resets it on unload so the next model does not inherit this one's budget.
-pub fn publishResolvedPrefixCacheMem(v: u64) void {
-    hot_cache_mem_resolved.store(v, .monotonic);
+/// Server-scope RAM prefix-cache ask (for UI/settings views when no specific model is selected).
+pub fn serverRamAsk() RamAsk {
+    return settings_resolve.serverRamAsk();
 }
 
-pub fn clearResolvedPrefixCacheMem() void {
-    hot_cache_mem_resolved.store(HOT_CACHE_MEM_UNRESOLVED, .monotonic);
+/// THIS model's resolved SSD prefix-cache ask: once stamped onto `config.prefix_cache` at load it
+/// stays isolated from later server-wide edits; an unstamped test config resolves live.
+pub fn diskAskFor(config: *const model_mod.ModelConfig) DiskAsk {
+    return if (config.prefix_cache.stamped) config.prefix_cache.plan.disk else settings_resolve.diskCacheAsk(config);
 }
 
-pub const DiskAsk = @import("scheduler/services.zig").DiskAsk;
-
-/// The ask as of now. `POST /v1/settings` changes it from a connection thread while loads and bills read it, so
-/// every read after boot comes through here.
-pub fn diskAsk() DiskAsk {
-    const source = @atomicLoad(settings_resolve.Source, &launch_state.prefix_cache_disk_source, .acquire);
-    return .{ .bytes = @atomicLoad(u64, &launch_state.prefix_cache_disk_bytes, .monotonic), .source = source };
+/// THIS model's resolved RAM prefix-cache ask: once stamped onto `config.prefix_cache` at load it
+/// stays isolated from later server-wide edits; an unstamped test config resolves live.
+pub fn ramAskFor(config: *const model_mod.ModelConfig) RamAsk {
+    return if (config.prefix_cache.stamped) config.prefix_cache.plan.ram else settings_resolve.ramCacheAsk(config);
 }
 
-/// Does THIS model run with an SSD tier? The launch asked for one and its load did not decline it
-/// (`ModelConfig.prefix_cache_disk_declined`); every bill, budget and checkpoint policy reads this.
+/// Does THIS model run with an SSD tier? The model's plan asked for one and its load did not
+/// decline it (`ModelConfig.prefix_cache.disk_declined`); every bill, budget and checkpoint policy reads this.
 pub fn diskTierOn(config: *const model_mod.ModelConfig) bool {
-    return diskAsk().bytes > 0 and !config.prefix_cache_disk_declined;
+    return diskAskFor(config).enabled() and !config.prefix_cache.diskDeclined();
+}
+
+/// Does THIS model enable the RAM prefix-cache tier?
+pub fn ramTierOn(config: *const model_mod.ModelConfig) bool {
+    return ramAskFor(config).enabled;
+}
+
+/// Requested RAM prefix-cache byte budget for THIS model (0 when RAM tier is off).
+pub fn ramAskBytesFor(config: *const model_mod.ModelConfig) u64 {
+    const ask = ramAskFor(config);
+    return if (ask.enabled) ask.bytes else 0;
+}
+
+/// Post-clamp hot-cache byte budget billed for THIS model: the clamp's answer once resolved, the
+/// model's raw RAM ask before load, and 0 when RAM retention is off for this model.
+pub fn resolvedPrefixCacheMemFor(config: *const model_mod.ModelConfig) u64 {
+    const ask = ramAskFor(config);
+    if (!ask.enabled) return 0;
+    if (config.prefix_cache.hasResolvedRamBytes()) return config.prefix_cache.resolvedRamBytes();
+    return ask.bytes;
 }
 
 /// The most one held restore point's file takes on a load whose tier holds its points off the grid in RAM: the
@@ -154,7 +166,7 @@ pub fn heldPointBytes(config: *const model_mod.ModelConfig) u64 {
 /// points through, or the launch keeps no SSD-first tier.
 pub fn heldPointsBudget(config: *const model_mod.ModelConfig) u64 {
     if (!@import("arch/prefix.zig").holdsOffGridPoints(config) or launchCheckpointStride(config) == 0) return 0;
-    if (!prefix_cache_mod.ssdFirstActive(config, diskTierOn(config), launch_state.prefix_cache_ram_enabled)) return 0;
+    if (!prefix_cache_mod.ssdFirstActive(config, diskTierOn(config), ramTierOn(config))) return 0;
     return @as(u64, @max(1, config.max_concurrent)) *| kv_disk_cache.HELD_POINTS_PER_REQUEST *| heldPointBytes(config);
 }
 
@@ -176,22 +188,22 @@ pub fn hotCacheDisabledLine(buf: []u8, ram_enabled: bool, disk_on: bool, full_at
     return text catch "Hot prefix cache: disabled";
 }
 
-/// The disk bytes the SSD-tier-dependent policies read: the launch ask, or 0 for a model whose tier is off.
+/// The disk bytes the SSD-tier-dependent policies read: this model's ask, or 0 when its tier is off.
 pub fn diskBytesFor(config: *const model_mod.ModelConfig) u64 {
-    return if (diskTierOn(config)) diskAsk().bytes else 0;
+    return if (diskTierOn(config)) diskAskFor(config).bytes else 0;
 }
 
-/// SSM checkpoints feed reusable prefix tiers; zero capacity disables all reuse.
-pub fn effectiveSsmCheckpointStride(stride: u32, cache_capacity: u32, ram_enabled: bool, disk_bytes: u64) u32 {
-    if (cache_capacity == 0 or (!ram_enabled and disk_bytes == 0)) return 0;
+/// SSM checkpoints feed reusable prefix tiers; 0 when both tiers are off.
+pub fn effectiveSsmCheckpointStride(stride: u32, ram_enabled: bool, disk_bytes: u64) u32 {
+    if (!ram_enabled and disk_bytes == 0) return 0;
     return stride;
 }
 
-/// The SSM checkpoint stride a model's prefill walks at under the launch's tiers, 0 when it takes none: the one
+/// The SSM checkpoint stride a model's prefill walks at under its resolved tiers, 0 when it takes none: the one
 /// reading every bill of a checkpoint (a prefill's, a thought point's, a restore point's) asks, so a bill holds
-/// checkpoints only where the walk takes them (`main` hands the load this same stride).
+/// checkpoints only where the walk takes them.
 pub fn launchCheckpointStride(config: *const model_mod.ModelConfig) u32 {
-    return effectiveSsmCheckpointStride(launch_state.ssm_checkpoint_stride, launch_state.prefix_cache_capacity, launch_state.prefix_cache_ram_enabled, diskBytesFor(config));
+    return effectiveSsmCheckpointStride(launch_state.ssm_checkpoint_stride, ramTierOn(config), diskBytesFor(config));
 }
 
 /// Percentage of the memory-derived ceiling we actually admit as context when
@@ -414,9 +426,9 @@ pub const CTX_SIZING_CACHE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 /// ungated archs so their advertised `context_length` does not move. None when RAM retention
 /// is off or the model's hot cache never loads.
 pub fn legacyPrefixCacheAsk(config: *const model_mod.ModelConfig) u64 {
-    if (launch_state.prefix_cache_capacity == 0 or !launch_state.prefix_cache_ram_enabled) return 0;
+    if (!ramTierOn(config)) return 0;
     if (!prefix_cache_mod.HotPrefixCache.shouldUse(config, launchCheckpointStride(config) > 0)) return 0;
-    return launch_state.prefix_cache_mem_bytes; // legacy_ask_read
+    return ramAskBytesFor(config); // legacy_ask_read
 }
 
 /// An arch whose auto context is the largest one its request bill admits, and that has none pinned yet.
@@ -503,7 +515,7 @@ pub fn ctxCacheShare(ceiling: u64, active_mem: u64, reserve: u64) u64 {
 /// the raw `--prefix-cache-mem`. Both load-time wrappers must pass the same value.
 pub fn ctxSizingCacheReserve(config: *const model_mod.ModelConfig) u64 {
     if (archHook("cacheReserve", u64, config, .{})) |reserve| return reserve;
-    if (launch_state.prefix_cache_capacity == 0 or !launch_state.prefix_cache_ram_enabled) return 0;
+    if (!ramTierOn(config)) return 0;
     return if (config.longCtxGated()) CTX_SIZING_CACHE_RESERVE else legacyPrefixCacheAsk(config);
 }
 
@@ -1344,13 +1356,12 @@ pub fn contextBudget(config: *const model_mod.ModelConfig, ceiling: u64, active:
     return admissionAvailableFor(config, ceiling, active, 0) -| ctxCacheShare(ceiling, active, ctxSizingCacheReserve(config));
 }
 
-test "effectiveSsmCheckpointStride: zero capacity disables both tiers, RAM-off preserves disk" {
-    try std.testing.expectEqual(@as(u32, 0), effectiveSsmCheckpointStride(256, 0, true, 4 << 30));
-    try std.testing.expectEqual(@as(u32, 0), effectiveSsmCheckpointStride(256, 0, false, 4 << 30));
-    try std.testing.expectEqual(@as(u32, 256), effectiveSsmCheckpointStride(256, 32, true, 0));
-    try std.testing.expectEqual(@as(u32, 256), effectiveSsmCheckpointStride(256, 32, false, 4 << 30));
-    try std.testing.expectEqual(@as(u32, 0), effectiveSsmCheckpointStride(256, 32, false, 0));
-    try std.testing.expectEqual(@as(u32, 0), effectiveSsmCheckpointStride(0, 32, true, 0));
+test "effectiveSsmCheckpointStride: either tier preserves stride, both tiers off disables checkpoints" {
+    try std.testing.expectEqual(@as(u32, 256), effectiveSsmCheckpointStride(256, true, 4 << 30));
+    try std.testing.expectEqual(@as(u32, 256), effectiveSsmCheckpointStride(256, true, 0));
+    try std.testing.expectEqual(@as(u32, 256), effectiveSsmCheckpointStride(256, false, 4 << 30));
+    try std.testing.expectEqual(@as(u32, 0), effectiveSsmCheckpointStride(256, false, 0));
+    try std.testing.expectEqual(@as(u32, 0), effectiveSsmCheckpointStride(0, true, 0));
 }
 
 test "the hot-cache boot line names RAM retention and the SSD tier before the attention layout" {
@@ -1602,10 +1613,11 @@ test "kvBytesPerTokenAtBits: the KV bill follows the CONFIGURED quant width" {
 }
 
 test "prefix cache defaults: no RAM retention, an unnamed SSD tier on" {
-    try testing.expect(!launch_state.prefix_cache_ram_enabled);
-    try testing.expectEqual(@as(u64, 0), resolvedPrefixCacheMem());
-    try testing.expect(launch_state.prefix_cache_mem_source == .default and launch_state.prefix_cache_disk_source == .default);
-    try testing.expectEqual(disk_placement.DEFAULT_DISK_CAP, launch_state.prefix_cache_disk_bytes);
+    const cfg = model_mod.ModelConfig{};
+    try testing.expect(!ramTierOn(&cfg));
+    try testing.expectEqual(@as(u64, 0), resolvedPrefixCacheMemFor(&cfg));
+    try testing.expect(ramAskFor(&cfg).source == .default and diskAskFor(&cfg).source == .default);
+    try testing.expectEqual(disk_placement.DEFAULT_DISK_CAP, diskAskFor(&cfg).bytes);
 }
 
 test "ssdFirstPrefixCacheMem: the active session's KV is billed ONCE and is the floor" {
@@ -1669,17 +1681,18 @@ test "resolvedContextForLoad: an auto boot bills the session it will serve, not 
     try t.expectEqual(cap, resolvedContextForLoad(0, 0, active + 900_000 * MiB, active, 0, transient, per_tok, cap, 0));
 }
 
-test "resolvedPrefixCacheMem: RAM-off bills zero despite a configured disk tier" {
-    const capacity = launch_state.prefix_cache_capacity;
-    const ram = launch_state.prefix_cache_ram_enabled;
-    defer launch_state.prefix_cache_capacity = capacity;
-    defer launch_state.prefix_cache_ram_enabled = ram;
-    launch_state.prefix_cache_capacity = 8;
-    launch_state.prefix_cache_ram_enabled = false;
-    try testing.expectEqual(@as(u64, 0), resolvedPrefixCacheMem());
-    launch_state.prefix_cache_ram_enabled = true;
-    launch_state.prefix_cache_capacity = 0;
-    try testing.expectEqual(@as(u64, 0), resolvedPrefixCacheMem());
+test "resolvedPrefixCacheMemFor: RAM-off bills zero despite a configured disk tier" {
+    var cfg = model_mod.ModelConfig{};
+    cfg.prefix_cache.stamped = true;
+    cfg.prefix_cache.plan = .{
+        .disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .model_key },
+        .ram = .{ .enabled = false, .bytes = 0, .source = .default },
+    };
+    try testing.expectEqual(@as(u64, 0), resolvedPrefixCacheMemFor(&cfg));
+    cfg.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 4 << 30, .source = .model_key };
+    try testing.expectEqual(@as(u64, 4 << 30), resolvedPrefixCacheMemFor(&cfg));
+    cfg.prefix_cache.setResolvedRamBytes(2 << 30);
+    try testing.expectEqual(@as(u64, 2 << 30), resolvedPrefixCacheMemFor(&cfg));
 }
 
 test "auto context on a room of about 1.8 GB neither advertises a few tokens nor lets the cache reserve eat it" {
@@ -1783,24 +1796,37 @@ test "settings precedence: a prefix-cache number the operator named is used as g
 }
 
 test "settings precedence: the SSD ask names who set it" {
-    const saved_bytes = launch_state.prefix_cache_disk_bytes;
-    const saved_source = launch_state.prefix_cache_disk_source;
+    const saved_flag = launch_state.prefix_cache_disk_flag;
+    const saved_srv = launch_state.serverDiskCacheGb();
     defer {
-        launch_state.prefix_cache_disk_bytes = saved_bytes;
-        launch_state.prefix_cache_disk_source = saved_source;
+        launch_state.prefix_cache_disk_flag = saved_flag;
+        launch_state.setServerDiskCacheGb(saved_srv);
     }
-    const rows = [_]struct { source: settings_resolve.Source, explicit: bool, name: []const u8 }{
-        .{ .source = .default, .explicit = false, .name = "--prefix-cache-disk" },
-        .{ .source = .flag, .explicit = true, .name = "--prefix-cache-disk" },
-        .{ .source = .model_settings, .explicit = true, .name = "model-settings.json" },
-    };
-    for (rows) |r| {
-        launch_state.setDiskAsk(40 << 30, r.source);
-        const ask = diskAsk();
-        try testing.expectEqual(@as(u64, 40 << 30), ask.bytes);
-        try testing.expectEqual(r.explicit, ask.explicit());
-        try testing.expectEqualStrings(r.name, ask.sourceName());
-    }
+    launch_state.prefix_cache_disk_flag = null;
+    launch_state.setServerDiskCacheGb(null);
+    const bare = model_mod.ModelConfig{};
+    const def = diskAskFor(&bare);
+    try testing.expectEqual(disk_placement.DEFAULT_DISK_CAP, def.bytes);
+    try testing.expect(!def.explicit());
+    try testing.expectEqualStrings("default", def.sourceName());
+
+    launch_state.setServerDiskCacheGb(40);
+    const srv = diskAskFor(&bare);
+    try testing.expectEqual(@as(u64, 40) << 30, srv.bytes);
+    try testing.expect(srv.explicit());
+    try testing.expectEqualStrings("model-settings.json", srv.sourceName());
+
+    const per_model = model_mod.ModelConfig{ .overrides = .{ .prefix_cache_disk_gb = 12 } };
+    const mk = diskAskFor(&per_model);
+    try testing.expectEqual(@as(u64, 12) << 30, mk.bytes);
+    try testing.expect(mk.explicit());
+    try testing.expectEqualStrings("model-settings.json", mk.sourceName());
+
+    launch_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 40 << 30, .source = .flag };
+    const fl = diskAskFor(&per_model);
+    try testing.expectEqual(@as(u64, 40) << 30, fl.bytes);
+    try testing.expect(fl.explicit());
+    try testing.expectEqualStrings("--prefix-cache-disk", fl.sourceName());
 }
 
 test "prefillFfnWidth: a declared MoE width beats the struct default, which is only a fallback" {

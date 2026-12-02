@@ -109,7 +109,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const per_cp = config.ssmCheckpointBytes();
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
-    const disk_on = stride > 0 and bills_policy.diskTierOn(config) and !bills_server_state.prefix_cache_ram_enabled;
+    const disk_on = stride > 0 and bills_policy.diskTierOn(config) and !bills_policy.ramTierOn(config);
     const copy_cap: u64 = if (disk_on) bills_server_state.disk_writer_permit_bytes else 0;
     // With a disk tier, `ssmCheckpointCap` caps prefill retention to `SSM_RESIDENT_MAX - 1`, so peak simultaneous
     // checkpoints (pre-thin or with 1 thought point during decode) is `SSM_RESIDENT_MAX`, never `SSM_RESIDENT_MAX + 1`.

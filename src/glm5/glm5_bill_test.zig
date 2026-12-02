@@ -17,25 +17,23 @@ test "GLM admission bills the checkpoints and assistant window a request keeps; 
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
     cfg.dflash.capture_bytes_per_token = (5 * 4096 + 2 * 4096) * 2 + 5 * 8 * 128 * 4;
-    const saved = .{ bills_server_state.prefix_cache_capacity, bills_server_state.ssm_checkpoint_stride, bills_server_state.ssm_checkpoint_max };
-    const tiers = fixtures.TierGuard.pin(true, 0);
+    const saved = .{ bills_server_state.ssm_checkpoint_stride, bills_server_state.ssm_checkpoint_max };
+    const tiers = fixtures.TierGuard.pin(false, 0);
     defer tiers.restore();
     defer {
-        bills_server_state.prefix_cache_capacity = saved[0];
-        bills_server_state.ssm_checkpoint_stride = saved[1];
-        bills_server_state.ssm_checkpoint_max = saved[2];
+        bills_server_state.ssm_checkpoint_stride = saved[0];
+        bills_server_state.ssm_checkpoint_max = saved[1];
     }
     bills_server_state.ssm_checkpoint_stride = 256;
     bills_server_state.ssm_checkpoint_max = 16;
     const per_cp = cfg.ssmCheckpointBytes();
     try std.testing.expectEqual(@as(u64, 147_619_840), per_cp);
-    bills_server_state.prefix_cache_capacity = 0;
     const off = bills_mlx.prefillNeededAtChunk(&cfg, 65536, 1024, 8, 2048, .{ .checkpoints = 8 });
     const sizer_off = bills_mlx.prefillTransientReserve(&cfg, 8, 2048);
     const ctx_off = bills_mlx.memoryContextAtChunk(&cfg, 8, 120 << 30, 100 << 30, 2048);
     const cap = glm5_prefix.checkpointMax(16);
     try std.testing.expectEqual(@as(u64, 0), glm_bill.glmPrefixStateBytes(&cfg, 65536, .{ .checkpoints = cap }));
-    bills_server_state.prefix_cache_capacity = 32;
+    bills_server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = bills_server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
     // Every 8192-token grid point and the prompt end, thinned to the GLM cap; the newest
     // copy exists before each thin.
     const held = @as(u64, glm_bill.glmPrefillSchedule(65536, 0, cap).peak) * per_cp + cfg.dflash.window_bytes;
@@ -58,19 +56,17 @@ test "GLM bills two KDA states, not eight, while its prefill moves each to SSD a
     var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
-    const saved = .{ bills_server_state.prefix_cache_capacity, bills_server_state.ssm_checkpoint_stride, bills_server_state.ssm_checkpoint_max, bills_server_state.prefix_cache_disk_bytes, bills_server_state.prefix_cache_ram_enabled };
+    const saved = .{ bills_server_state.ssm_checkpoint_stride, bills_server_state.ssm_checkpoint_max, bills_server_state.prefix_cache_disk_flag, bills_server_state.prefix_cache_mem_flag };
     defer {
-        bills_server_state.prefix_cache_capacity = saved[0];
-        bills_server_state.ssm_checkpoint_stride = saved[1];
-        bills_server_state.ssm_checkpoint_max = saved[2];
-        bills_server_state.prefix_cache_disk_bytes = saved[3];
-        bills_server_state.prefix_cache_ram_enabled = saved[4];
+        bills_server_state.ssm_checkpoint_stride = saved[0];
+        bills_server_state.ssm_checkpoint_max = saved[1];
+        bills_server_state.prefix_cache_disk_flag = saved[2];
+        bills_server_state.prefix_cache_mem_flag = saved[3];
     }
     bills_server_state.ssm_checkpoint_stride = 256;
     bills_server_state.ssm_checkpoint_max = 16;
-    bills_server_state.prefix_cache_capacity = 32;
-    bills_server_state.prefix_cache_disk_bytes = 12 << 30;
-    bills_server_state.prefix_cache_ram_enabled = false;
+    bills_server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 12 << 30, .source = .flag };
+    bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
     const per_cp = cfg.ssmCheckpointBytes();
     const window = cfg.dflash.window_bytes;
     const cap = glm5_prefix.checkpointMax(16);
@@ -94,19 +90,17 @@ test "a thought point is one more checkpoint state in the bill: every Qwen reque
 
     try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
-    const saved = .{ bills_server_state.prefix_cache_capacity, bills_server_state.ssm_checkpoint_stride, bills_server_state.ssm_checkpoint_max, bills_server_state.prefix_cache_disk_bytes, bills_server_state.prefix_cache_ram_enabled };
+    const saved = .{ bills_server_state.ssm_checkpoint_stride, bills_server_state.ssm_checkpoint_max, bills_server_state.prefix_cache_disk_flag, bills_server_state.prefix_cache_mem_flag };
     defer {
-        bills_server_state.prefix_cache_capacity = saved[0];
-        bills_server_state.ssm_checkpoint_stride = saved[1];
-        bills_server_state.ssm_checkpoint_max = saved[2];
-        bills_server_state.prefix_cache_disk_bytes = saved[3];
-        bills_server_state.prefix_cache_ram_enabled = saved[4];
+        bills_server_state.ssm_checkpoint_stride = saved[0];
+        bills_server_state.ssm_checkpoint_max = saved[1];
+        bills_server_state.prefix_cache_disk_flag = saved[2];
+        bills_server_state.prefix_cache_mem_flag = saved[3];
     }
     bills_server_state.ssm_checkpoint_stride = 256;
     bills_server_state.ssm_checkpoint_max = 16;
-    bills_server_state.prefix_cache_capacity = 32;
-    bills_server_state.prefix_cache_disk_bytes = 12 << 30;
-    bills_server_state.prefix_cache_ram_enabled = false;
+    bills_server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 12 << 30, .source = .flag };
+    bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
 
     var qwen = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer qwen.deinit(t.allocator);
@@ -132,8 +126,7 @@ test "a thought point is one more checkpoint state in the bill: every Qwen reque
     // A request that takes no thought point, keeps no checkpoints, or has no tier to take one bills nothing.
     try t.expectEqual(@as(u64, 0), glm_bill.glmThoughtPointBytes(&glm, .{ .checkpoints = 8 }));
     try t.expectEqual(@as(u64, 0), glm_bill.glmThoughtPointBytes(&glm, .{ .thought = true }));
-    bills_server_state.prefix_cache_capacity = 0;
-    bills_server_state.prefix_cache_disk_bytes = 0;
+    bills_server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
     try t.expectEqual(@as(u64, 0), glm_bill.glmThoughtPointBytes(&glm, .{ .checkpoints = 8, .thought = true }));
 }
 
@@ -144,25 +137,21 @@ test "GLM admission bills the commit's row copy, so a long generation cannot com
     var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
-    const saved = .{ bills_server_state.prefix_cache_capacity, bills_server_state.ssm_checkpoint_stride, bills_server_state.prefix_cache_disk_bytes, bills_server_state.prefix_cache_ram_enabled, bills_server_state.prefix_cache_mem_bytes };
+    const saved = .{ bills_server_state.ssm_checkpoint_stride, bills_server_state.prefix_cache_disk_flag, bills_server_state.prefix_cache_mem_flag };
     defer {
-        bills_server_state.prefix_cache_capacity = saved[0];
-        bills_server_state.ssm_checkpoint_stride = saved[1];
-        bills_server_state.prefix_cache_disk_bytes = saved[2];
-        bills_server_state.prefix_cache_ram_enabled = saved[3];
-        bills_server_state.prefix_cache_mem_bytes = saved[4];
+        bills_server_state.ssm_checkpoint_stride = saved[0];
+        bills_server_state.prefix_cache_disk_flag = saved[1];
+        bills_server_state.prefix_cache_mem_flag = saved[2];
     }
     bills_server_state.ssm_checkpoint_stride = 256;
-    bills_server_state.prefix_cache_capacity = 32;
-    bills_server_state.prefix_cache_mem_bytes = glm_bill.PREFIX_CACHE_MEM_DEFAULT;
     const per_cp = cfg.ssmCheckpointBytes();
     const row_bytes = bills_policy.sessionBytesPerToken(&cfg, 8);
     const cap = glm5_prefix.checkpointMax(16);
     const Arm = struct { ram: bool, disk: u64 };
     for ([_]Arm{ .{ .ram = true, .disk = 0 }, .{ .ram = false, .disk = 12 << 30 }, .{ .ram = true, .disk = 12 << 30 } }) |arm| {
         const ram = arm.ram;
-        bills_server_state.prefix_cache_ram_enabled = ram;
-        bills_server_state.prefix_cache_disk_bytes = arm.disk;
+        bills_server_state.prefix_cache_mem_flag = .{ .enabled = ram, .bytes = if (ram) glm_bill.PREFIX_CACHE_MEM_DEFAULT else 0, .source = .flag };
+        bills_server_state.prefix_cache_disk_flag = .{ .mode = if (arm.disk > 0) .cap else .off, .bytes = arm.disk, .source = .flag };
         const staged: u64 = 0;
         for ([_]u64{ 64, 131_072, 900_000, 1_040_000 }) |seq| {
             const max_tokens: u32 = @intCast(bills_mlx.getEffectiveContextLength(&cfg) - seq);
@@ -176,7 +165,7 @@ test "GLM admission bills the commit's row copy, so a long generation cannot com
             // The SSD tier copies none: its flush reads the request's own rows.
             const copied_len = if (!ram) 0 else glm5_prefix.glmCommitLenFor(
                 .min_span_recency,
-                bills_policy.resolvedPrefixCacheMem(),
+                bills_policy.resolvedPrefixCacheMemFor(&cfg),
                 false,
                 oracle.newest,
                 row_bytes,
@@ -197,9 +186,9 @@ test "GLM admission bills the commit's row copy, so a long generation cannot com
             if (!ram) try std.testing.expectEqual(@as(u64, @min(oracle.events, cap)) * per_cp + cfg.dflash.window_bytes + staged, glm_bill.glmCommitStateBytes(&cfg, seq, warm, 8));
             // Both tiers: the RAM tier's copy; the disk tier adds no term of its own here.
             if (ram and arm.disk > 0) {
-                bills_server_state.prefix_cache_disk_bytes = 0;
+                bills_server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
                 const ram_only = glm_bill.glmCommitStateBytes(&cfg, seq, warm, 8);
-                bills_server_state.prefix_cache_disk_bytes = arm.disk;
+                bills_server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = arm.disk, .source = .flag };
                 try std.testing.expectEqual(ram_only, glm_bill.glmCommitStateBytes(&cfg, seq, warm, 8));
             }
         }

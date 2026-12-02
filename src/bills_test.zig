@@ -911,21 +911,21 @@ test "prefillHeadroomNow subtracts the SSD writer's staged HOST bytes" {
 
 
 test "the published hot-cache budget is retired when the cache is dropped" {
-    // The budget is per model, the global is process-wide.
     const t = std.testing;
+    var cfg = model_mod.ModelConfig{};
     const tiers = fixtures.TierGuard.pin(true, 0);
     defer tiers.restore();
-    bills_policy.publishResolvedPrefixCacheMem(4096);
-    try t.expectEqual(@as(u64, 4096), bills_policy.resolvedPrefixCacheMem());
-    bills_policy.clearResolvedPrefixCacheMem();
+    cfg.prefix_cache.setResolvedRamBytes(4096);
+    try t.expectEqual(@as(u64, 4096), bills_policy.resolvedPrefixCacheMemFor(&cfg));
+    cfg.prefix_cache.clearResolvedRamBytes();
     // Back to the ask, the honest pre-load answer.
-    try t.expectEqual(launch_state.prefix_cache_mem_bytes, bills_policy.resolvedPrefixCacheMem());
+    try t.expectEqual(launch_state.PREFIX_CACHE_MEM_DEFAULT, bills_policy.resolvedPrefixCacheMemFor(&cfg));
 
     // A resolved zero is a real budget (`--prefix-cache-mem 0` under SSD-first); the sentinel is maxInt.
-    bills_policy.publishResolvedPrefixCacheMem(0);
-    try t.expectEqual(@as(u64, 0), bills_policy.resolvedPrefixCacheMem());
-    bills_policy.clearResolvedPrefixCacheMem();
-    try t.expectEqual(launch_state.prefix_cache_mem_bytes, bills_policy.resolvedPrefixCacheMem());
+    cfg.prefix_cache.setResolvedRamBytes(0);
+    try t.expectEqual(@as(u64, 0), bills_policy.resolvedPrefixCacheMemFor(&cfg));
+    cfg.prefix_cache.clearResolvedRamBytes();
+    try t.expectEqual(launch_state.PREFIX_CACHE_MEM_DEFAULT, bills_policy.resolvedPrefixCacheMemFor(&cfg));
 }
 
 
@@ -1061,12 +1061,12 @@ test "an SSD tier bounds the checkpoints a Qwen prefill holds, at both GDN width
         try t.expectEqual(per_cp, bills_ledger.retainedSsmCheckpointBytes(&cfg, 300, 0, 512));
         // A tier that did not come up bills as without one: with RAM retention off no cache attaches, so no checkpoint
         // is taken, and with it on every one stays in RAM.
-        cfg.prefix_cache_disk_declined = true;
+        cfg.prefix_cache.setDiskDeclined(true);
         try t.expectEqual(@as(u64, 0), bills_ledger.retainedSsmCheckpointBytes(&cfg, seq, 0, 512));
         const declined_with_ram = fixtures.TierGuard.pin(true, 20 << 30);
         try t.expectEqual(@as(u64, 16) * per_cp, bills_ledger.retainedSsmCheckpointBytes(&cfg, seq, 0, 512));
         declined_with_ram.restore();
-        cfg.prefix_cache_disk_declined = false;
+        cfg.prefix_cache.setDiskDeclined(false);
         ssd_only.restore();
 
         // A RAM tier beside the SSD one keeps its entry's newest two out of the same states.
@@ -1083,8 +1083,6 @@ test "ctxSizingCacheReserve: the advertised context is unchanged on every other 
     // and an agent CLI budgets against that number for a whole session.
     const t = std.testing;
     const GiB: u64 = 1 << 30;
-    const saved = launch_state.prefix_cache_mem_bytes;
-    defer launch_state.prefix_cache_mem_bytes = saved;
     const tiers = fixtures.TierGuard.pin(true, 0);
     defer tiers.restore();
 
@@ -1093,13 +1091,13 @@ test "ctxSizingCacheReserve: the advertised context is unchanged on every other 
     other.model_type = "not_a_served_arch";
 
     for ([_]u64{ 0, 2 * GiB, 10 * GiB, 60 * GiB }) |ask| {
-        launch_state.prefix_cache_mem_bytes = ask;
+        launch_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = ask, .source = .flag };
         try t.expectEqual(bills_policy.CTX_SIZING_CACHE_RESERVE, bills_policy.ctxSizingCacheReserve(&q4));
         try t.expectEqual(ask, bills_policy.ctxSizingCacheReserve(&other));
     }
 
     // At the default ask the two agree: a default boot is unchanged on every arch.
-    launch_state.prefix_cache_mem_bytes = bills_policy.CTX_SIZING_CACHE_RESERVE;
+    launch_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = bills_policy.CTX_SIZING_CACHE_RESERVE, .source = .flag };
     try t.expectEqual(bills_policy.ctxSizingCacheReserve(&q4), bills_policy.ctxSizingCacheReserve(&other));
 
     // The reserve really moves the advertised context on the ungated arch.
@@ -1420,15 +1418,15 @@ test "mimo_v2 with an SSD tier bills a restored global layer beside its first gr
     // the restore, so with a disk tier it bills one eval window of that coexistence.
     const t = std.testing;
     const cfg = fixtures.mimoV2FlashBillConfig();
-    const saved = launch_state.prefix_cache_disk_bytes;
-    defer launch_state.prefix_cache_disk_bytes = saved;
+    const saved = launch_state.prefix_cache_disk_flag;
+    defer launch_state.prefix_cache_disk_flag = saved;
     const seq: u64 = 400_000;
     const kv_bits: u64 = 8;
     const kv_per_tok = bills_policy.kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), kv_bits);
     const one_layer = seq * kv_per_tok / cfg.kvPerTokenLayerCount();
-    launch_state.prefix_cache_disk_bytes = 0;
+    launch_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
     try t.expectEqual(@as(u64, 0), bills.prefillRequestTerms(&cfg, seq, 8192, kv_bits, 2048, .{}).grow_coexist_bytes);
-    launch_state.prefix_cache_disk_bytes = 20 << 30;
+    launch_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
     const window = bills_mlx.attnLayersPerEvalWindow(&cfg, trunk.Trunk.MOE_EVAL_EVERY_N_LAYERS);
     try t.expect(window >= 1);
     try t.expectEqual(one_layer * window, bills.prefillRequestTerms(&cfg, seq, 8192, kv_bits, 2048, .{}).grow_coexist_bytes);
@@ -1650,43 +1648,37 @@ test "MiMo MTP state bill is constant and follows retained storage" {
 
 test "disabled prefix cache: sizing releases the cache reserve on every arch" {
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
-    const saved_capacity = launch_state.prefix_cache_capacity;
-    const saved_ask = launch_state.prefix_cache_mem_bytes;
-    defer launch_state.prefix_cache_capacity = saved_capacity;
-    defer launch_state.prefix_cache_mem_bytes = saved_ask;
-    const saved_ram = launch_state.prefix_cache_ram_enabled;
-    defer launch_state.prefix_cache_ram_enabled = saved_ram;
+    const saved_disk = launch_state.prefix_cache_disk_flag;
+    const saved_mem = launch_state.prefix_cache_mem_flag;
+    defer {
+        launch_state.prefix_cache_disk_flag = saved_disk;
+        launch_state.prefix_cache_mem_flag = saved_mem;
+    }
     var gated = fixtures.longCtxTestConfig();
     var other = fixtures.longCtxTestConfig();
     other.model_type = "not_a_served_arch";
     const configs = [_]*model_mod.ModelConfig{ &gated, &other };
     for ([_]u64{ 0, 2 << 30, 60 << 30 }) |ask| {
-        launch_state.prefix_cache_mem_bytes = ask;
-        launch_state.prefix_cache_capacity = 0;
+        launch_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = ask, .source = .flag };
+        launch_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
         for (configs) |cfg| {
             try testing.expectEqual(@as(u64, 0), bills_policy.ctxSizingCacheReserve(cfg));
         }
         try testing.expectEqual(@as(u64, 0), bills_policy.legacyPrefixCacheAsk(&other));
-        launch_state.prefix_cache_capacity = 32;
-        launch_state.prefix_cache_ram_enabled = false;
+        launch_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
         for (configs) |cfg| {
             try testing.expectEqual(@as(u64, 0), bills_policy.ctxSizingCacheReserve(cfg));
         }
         try testing.expectEqual(@as(u64, 0), bills_policy.legacyPrefixCacheAsk(&other));
-        launch_state.prefix_cache_ram_enabled = true;
     }
-    launch_state.prefix_cache_capacity = 32;
-    launch_state.prefix_cache_ram_enabled = true;
-    launch_state.prefix_cache_mem_bytes = 10 << 30;
+    launch_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = 10 << 30, .source = .flag };
     try testing.expectEqual(bills_policy.CTX_SIZING_CACHE_RESERVE, bills_policy.ctxSizingCacheReserve(&gated));
-    try testing.expectEqual(launch_state.prefix_cache_mem_bytes, bills_policy.ctxSizingCacheReserve(&other));
-    try testing.expectEqual(launch_state.prefix_cache_mem_bytes, bills_policy.legacyPrefixCacheAsk(&other));
+    try testing.expectEqual(@as(u64, 10 << 30), bills_policy.ctxSizingCacheReserve(&other));
+    try testing.expectEqual(@as(u64, 10 << 30), bills_policy.legacyPrefixCacheAsk(&other));
     try testing.expectEqual(@as(u64, 8 << 30), bills_policy.defaultPrefixCacheAskFor(&other, launch_state.PREFIX_CACHE_MEM_DEFAULT, false, 8 << 30));
     // `--prefix-cache-mem off --prefix-cache-disk 12GB` keeps no idle RAM.
-    const saved_disk = launch_state.prefix_cache_disk_bytes;
-    defer launch_state.prefix_cache_disk_bytes = saved_disk;
-    launch_state.prefix_cache_disk_bytes = 12 << 30;
-    launch_state.prefix_cache_ram_enabled = false;
+    launch_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 12 << 30, .source = .flag };
+    launch_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
     try testing.expectEqual(@as(u64, 0), bills_policy.legacyPrefixCacheAsk(&other));
 }
 
@@ -2688,13 +2680,13 @@ test "bill pin: the SSD ask and tier" {
         21474836480, 0, 21474836480, 0, 0,           1, 21474836480, 0,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
-            const ask = bills_policy.diskAsk();
+            const ask = bills_policy.diskAskFor(c);
             g.add(ask.bytes);
             g.add(ask.explicit());
-            g.add(ask.source == .model_settings);
+            g.add(ask.source == .model_key or ask.source == .server_key);
             g.add(bills_policy.diskTierOn(c));
             g.add(bills_policy.diskBytesFor(c));
-            g.add(bills_policy.resolvedPrefixCacheMem());
+            g.add(bills_policy.resolvedPrefixCacheMemFor(c));
         }
     }.run);
 }
@@ -2705,9 +2697,9 @@ test "a warm restore whose buffers hold the prompt but not the reservation bills
     // seq <= C < R: the prefill grows each KV layer to R before it writes, one eval at a time
     // (`KVCache.growToReservation`), so only one window's C-row buffers are alive beside the new.
     const t = std.testing;
-    const saved_disk = launch_state.prefix_cache_disk_bytes;
-    defer launch_state.prefix_cache_disk_bytes = saved_disk;
-    launch_state.prefix_cache_disk_bytes = 0;
+    const saved_disk = launch_state.prefix_cache_disk_flag;
+    defer launch_state.prefix_cache_disk_flag = saved_disk;
+    launch_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
     var q4 = fixtures.qwen4RequestTestConfig();
     q4.pinned_context = 1 << 20;
     const mimo = fixtures.mimoV2FlashBillConfig();

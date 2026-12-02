@@ -128,6 +128,10 @@ pub const LoadOverrides = struct {
     max_concurrent: ?u32 = null,
     /// The per-model `max_kv_tokens`; null/0 = no cap.
     max_kv_tokens: ?u64 = null,
+    /// Per-model `prefix_cache_disk_gb` (whole GiB; 0 = off, null = inherit server/default).
+    prefix_cache_disk_gb: ?u32 = null,
+    /// Per-model `prefix_cache_mem_gb` in tenths of GiB (0 = off, null = inherit server/default).
+    prefix_cache_mem_tenths: ?u32 = null,
     /// model-settings.json `ssd_prefetch`; the flag wins (`ssdPrefetchPct`).
     ssd_prefetch: ?u8 = null,
     /// model-settings.json arch Cooler setting (`ds41_cooler`, `qwen_cooler`, ...); the flag wins (`coolerChoice`).
@@ -535,9 +539,9 @@ pub const ModelConfig = struct {
     /// assistant's config before load. Its stored weights are in the resident load bill.
     dflash: DFlashLoad = .{},
 
-    /// Set at load when this model's SSD prefix tier was wanted and did not come up (no room on the
-    /// volume, an unreadable fingerprint, a failed init): every bill and budget then runs as without a disk.
-    prefix_cache_disk_declined: bool = false,
+    /// Per-model prefix-cache policy and runtime state (plan, SSD decline flag, resolved RAM cap,
+    /// and active RAM backing status). Stamped at load so concurrent models never cross-talk.
+    prefix_cache: prefix_policy.PrefixCacheState = .{},
 
     // Explicit layer type map (true = full/global attention)
     has_explicit_layer_types: bool = false,

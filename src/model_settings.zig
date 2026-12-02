@@ -194,13 +194,18 @@ pub const Override = struct {
     max_concurrent: ?u32 = null,
     /// The most prompt + max_tokens this model's live and retained slots may hold; null/0 = no cap.
     max_kv_tokens: ?u64 = null,
+    /// Per-model SSD prefix-cache cap in whole GiB (`0` = off, null = inherit `server.prefix_cache_disk_gb` / default).
+    prefix_cache_disk_gb: ?u32 = null,
+    /// Per-model RAM prefix-cache budget in tenths of GiB (`0` = off, null = inherit `server.prefix_cache_mem_gb` / default).
+    prefix_cache_mem_tenths: ?u32 = null,
 
     pub fn isEmpty(o: Override) bool {
         return o.ctx_size == null and o.kv_quant == null and o.mtp == null and
             o.memory_budget_gb == null and o.ssd_budget_gb == null and o.ssd_prefetch == null and o.preserve_thinking == null and
             o.vision == null and o.ds41_cooler == null and o.qwen_cooler == null and o.max_tokens == null and o.yarn_factor == null and o.expert_cache_bias == null and
             o.prefill_chunk_max == null and o.prefill_chunk_min == null and
-            o.max_concurrent == null and o.max_kv_tokens == null;
+            o.max_concurrent == null and o.max_kv_tokens == null and
+            o.prefix_cache_disk_gb == null and o.prefix_cache_mem_tenths == null;
     }
 };
 
@@ -291,6 +296,12 @@ fn fromValue(v: std.json.Value) Override {
     };
     if (obj.get("max_kv_tokens")) |g| if (accepts("max_kv_tokens", g)) {
         o.max_kv_tokens = @intCast(g.integer);
+    };
+    if (obj.get("prefix_cache_disk_gb")) |g| if (accepts("prefix_cache_disk_gb", g)) {
+        o.prefix_cache_disk_gb = @intCast(g.integer);
+    };
+    if (obj.get("prefix_cache_mem_gb")) |g| if (parsePrefixCacheMemJsonTenths(g)) |tenths| {
+        o.prefix_cache_mem_tenths = tenths;
     };
     if (obj.get("yarn_factor")) |g| if (accepts("yarn_factor", g)) {
         o.yarn_factor = std.fmt.parseInt(u8, yarnChoice(g).?, 10) catch unreachable;
@@ -424,7 +435,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         _ = warnRejected(model_path, obj, &model_keys);
         _ = warnRemoved(model_path, obj);
     }
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} yarn_factor={d} expert_cache_bias={d} prefill_chunk_max={?d} prefill_chunk_min={?d}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} yarn_factor={d} expert_cache_bias={d} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -442,6 +453,9 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         o.expert_cache_bias orelse 0,
         o.prefill_chunk_max,
         o.prefill_chunk_min,
+        o.prefix_cache_disk_gb,
+        if (o.prefix_cache_mem_tenths) |t| t / 10 else null,
+        if (o.prefix_cache_mem_tenths) |t| t % 10 else null,
     });
     return o;
 }
@@ -473,21 +487,26 @@ pub const KeySpec = struct {
     normalize: ?*const fn (std.json.Value) ?[]const u8 = null,
 };
 
-/// Parse a JSON number for `memory_budget_gb` into exact tenths of GiB (`1..5120`, i.e., `0.1..512.0` GiB
-/// with at most 1 decimal digit); returns null on invalid type, out-of-range, or > 1 decimal digit.
-pub fn parseMemoryBudgetJsonTenths(v: std.json.Value) ?u32 {
+/// Parse a JSON number with at most 1 decimal digit into exact tenths within `[min_tenths, max_tenths]`;
+/// returns null on invalid type, out-of-range, or > 1 decimal digit.
+pub fn parseTenthsJson(v: std.json.Value, min_tenths: u32, max_tenths: u32) ?u32 {
+    const max_whole: i64 = @intCast(max_tenths / 10);
     switch (v) {
         .integer => |i| {
-            if (i < 1 or i > 512) return null;
-            return @intCast(i * 10);
+            if (i < 0 or i > max_whole) return null;
+            const tenths: u64 = @intCast(i * 10);
+            if (tenths < min_tenths or tenths > max_tenths) return null;
+            return @intCast(tenths);
         },
         .float => |f| {
-            if (!std.math.isFinite(f) or f < 0.05 or f > 512.05) return null;
+            const min_f: f64 = @as(f64, @floatFromInt(min_tenths)) / 10.0 - 0.05;
+            const max_f: f64 = @as(f64, @floatFromInt(max_tenths)) / 10.0 + 0.05;
+            if (!std.math.isFinite(f) or f < min_f or f > max_f) return null;
             const scaled = f * 10.0;
             const rounded = @round(scaled);
             if (@abs(scaled - rounded) > 1e-6) return null;
             const tenths: i64 = @intFromFloat(rounded);
-            if (tenths < 1 or tenths > 5120) return null;
+            if (tenths < @as(i64, min_tenths) or tenths > @as(i64, max_tenths)) return null;
             return @intCast(tenths);
         },
         .number_string => |s| {
@@ -501,7 +520,7 @@ pub fn parseMemoryBudgetJsonTenths(v: std.json.Value) ?u32 {
             for (whole_slice) |c| {
                 if (c < '0' or c > '9') return null;
                 whole = whole * 10 + (c - '0');
-                if (whole > 512) return null;
+                if (whole > @as(u64, @intCast(max_whole))) return null;
             }
             var frac: u64 = 0;
             if (dot) |d| {
@@ -510,11 +529,23 @@ pub fn parseMemoryBudgetJsonTenths(v: std.json.Value) ?u32 {
                 frac = fc - '0';
             }
             const tenths = whole * 10 + frac;
-            if (tenths == 0 or tenths > 5120) return null;
+            if (tenths < min_tenths or tenths > max_tenths) return null;
             return @intCast(tenths);
         },
         else => return null,
     }
+}
+
+/// Parse a JSON number for `memory_budget_gb` into exact tenths of GiB (`1..5120`, i.e., `0.1..512.0` GiB
+/// with at most 1 decimal digit); returns null on invalid type, out-of-range, or > 1 decimal digit.
+pub fn parseMemoryBudgetJsonTenths(v: std.json.Value) ?u32 {
+    return parseTenthsJson(v, 1, 5120);
+}
+
+/// Parse a JSON number for `prefix_cache_mem_gb` into exact tenths of GiB (`0..5120`, i.e., `0` or `0.1..512.0` GiB
+/// with at most 1 decimal digit); returns null on invalid type, out-of-range, or > 1 decimal digit.
+pub fn parsePrefixCacheMemJsonTenths(v: std.json.Value) ?u32 {
+    return parseTenthsJson(v, 0, 5120);
 }
 
 /// Represent tenths of GiB as a JSON number value (`46` for 460, `45.5` for 455).
@@ -567,12 +598,15 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "prefill_chunk_min", .kind = .choice, .choices = &chunk_choices, .normalize = chunkChoice },
     .{ .name = "max_concurrent", .kind = .int, .min = 1, .max = sched_policy.MAX_BATCH_GROUP },
     .{ .name = "max_kv_tokens", .kind = .int, .min = 0, .max = std.math.maxInt(u32) },
+    .{ .name = "prefix_cache_disk_gb", .kind = .int, .min = 0, .max = 1 << 20 },
+    .{ .name = "prefix_cache_mem_gb", .kind = .number, .min = 0, .max = 512, .max_decimals = 1 },
 };
 
 /// Server-wide keys, under the file's `"server"` object (a model's key is its absolute path, so the two never meet).
 pub const server_keys = [_]KeySpec{
     .{ .name = "models_dir", .kind = .choice },
     .{ .name = "prefix_cache_disk_gb", .kind = .int, .min = 0, .max = 1 << 20 },
+    .{ .name = "prefix_cache_mem_gb", .kind = .number, .min = 0, .max = 512, .max_decimals = 1 },
     .{ .name = "update_check", .kind = .bool },
     .{ .name = "pack_update_check", .kind = .bool },
     .{ .name = "skip_mem_preflight", .kind = .bool },
@@ -916,7 +950,9 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
         },
         .number => {
             if (spec.max_decimals == 1) {
-                if (parseMemoryBudgetJsonTenths(v) == null) return error.InvalidSetting;
+                const min_tenths: u32 = @intFromFloat(@round(spec.min * 10.0));
+                const max_tenths: u32 = @intFromFloat(@round(spec.max * 10.0));
+                if (parseTenthsJson(v, min_tenths, max_tenths) == null) return error.InvalidSetting;
                 return;
             }
             const x: f64 = switch (v) {
@@ -1017,6 +1053,8 @@ pub fn writeSectionsLocked(alloc: std.mem.Allocator, io: std.Io, link_path: []co
 pub const Server = struct {
     models_dir: ?[]const u8 = null,
     prefix_cache_disk_gb: ?u32 = null,
+    /// Server-wide RAM prefix-cache budget in tenths of GiB (`0` = off, null = default off).
+    prefix_cache_mem_tenths: ?u32 = null,
     /// The automatic sushi release check; null = the file says nothing.
     update_check: ?bool = null,
     /// The automatic pack revision check.
@@ -1071,8 +1109,12 @@ pub fn server(self: *const Settings) Server {
     if (sec.get("models_dir")) |v| if (v == .string and std.fs.path.isAbsolute(v.string)) {
         out.models_dir = v.string;
     };
-    if (sec.get("prefix_cache_disk_gb")) |v| if (v == .integer and v.integer >= 0 and v.integer <= server_keys[1].max) {
+    const disk_max = comptime findKey(&server_keys, "prefix_cache_disk_gb").?.max;
+    if (sec.get("prefix_cache_disk_gb")) |v| if (v == .integer and v.integer >= 0 and @as(f64, @floatFromInt(v.integer)) <= disk_max) {
         out.prefix_cache_disk_gb = @intCast(v.integer);
+    };
+    if (sec.get("prefix_cache_mem_gb")) |v| if (parsePrefixCacheMemJsonTenths(v)) |tenths| {
+        out.prefix_cache_mem_tenths = tenths;
     };
     if (sec.get("update_check")) |v| if (v == .bool) {
         out.update_check = v.bool;
@@ -1184,6 +1226,7 @@ pub const LaunchLocks = struct {
     models: [model_keys.len]Lock = @splat(.{}),
     models_dir: Lock = .{},
     prefix_cache_disk_gb: Lock = .{},
+    prefix_cache_mem_gb: Lock = .{},
     update_check: Lock = .{},
     pack_update_check: Lock = .{},
     skip_mem_preflight: Lock = .{},
@@ -2054,4 +2097,59 @@ test "model_settings: memory_budget_gb accepts 1-decimal-digit GiB and is mutual
         .{ .key = "mtp", .value = .{ .bool = true } },
         .{ .key = "memory_budget_gb", .value = null },
     }, &buf) == null);
+}
+
+test "model_settings: prefix_cache_disk_gb (int) and prefix_cache_mem_gb (tenths) validate and load on server and model scopes" {
+    const t = std.testing;
+    var s = try parse(t.allocator,
+        \\{
+        \\  "server": {"prefix_cache_disk_gb": 40, "prefix_cache_mem_gb": 4.5},
+        \\  "/m/a": {"prefix_cache_disk_gb": 0, "prefix_cache_mem_gb": 0},
+        \\  "/m/b": {"prefix_cache_disk_gb": 12, "prefix_cache_mem_gb": 16},
+        \\  "/m/c": {"prefix_cache_disk_gb": "auto", "prefix_cache_mem_gb": 0.05},
+        \\  "/m/d": {"prefix_cache_disk_gb": -1, "prefix_cache_mem_gb": 512.1},
+        \\  "/m/e": {"prefix_cache_disk_gb": 1.5, "prefix_cache_mem_gb": 512.0}
+        \\}
+    );
+    defer s.deinit();
+
+    const srv = server(&s);
+    try t.expectEqual(@as(?u32, 40), srv.prefix_cache_disk_gb);
+    try t.expectEqual(@as(?u32, 45), srv.prefix_cache_mem_tenths);
+
+    const a = s.lookup("/m/a");
+    try t.expectEqual(@as(?u32, 0), a.prefix_cache_disk_gb);
+    try t.expectEqual(@as(?u32, 0), a.prefix_cache_mem_tenths);
+    try t.expect(!a.isEmpty());
+
+    const b = s.lookup("/m/b");
+    try t.expectEqual(@as(?u32, 12), b.prefix_cache_disk_gb);
+    try t.expectEqual(@as(?u32, 160), b.prefix_cache_mem_tenths);
+
+    // Invalid spellings rejected cleanly: "auto" and float for disk, 2 decimals / >512 for mem.
+    try t.expectEqual(@as(?u32, null), s.lookup("/m/c").prefix_cache_disk_gb);
+    try t.expectEqual(@as(?u32, null), s.lookup("/m/c").prefix_cache_mem_tenths);
+    try t.expectEqual(@as(?u32, null), s.lookup("/m/d").prefix_cache_disk_gb);
+    try t.expectEqual(@as(?u32, null), s.lookup("/m/d").prefix_cache_mem_tenths);
+    try t.expectEqual(@as(?u32, null), s.lookup("/m/e").prefix_cache_disk_gb);
+    try t.expectEqual(@as(?u32, 5120), s.lookup("/m/e").prefix_cache_mem_tenths);
+
+    // Editor validation matches loader rules: 0 allowed for prefix_cache_mem_gb, still rejected for memory_budget_gb.
+    const mem_model = findKey(&model_keys, "prefix_cache_mem_gb").?;
+    const mem_srv = findKey(&server_keys, "prefix_cache_mem_gb").?;
+    const disk_model = findKey(&model_keys, "prefix_cache_disk_gb").?;
+    const mb_spec = findKey(&model_keys, "memory_budget_gb").?;
+    try validate(mem_model, .{ .integer = 0 });
+    try validate(mem_model, .{ .float = 0.0 });
+    try validate(mem_model, .{ .float = 2.5 });
+    try validate(mem_srv, .{ .integer = 0 });
+    try validate(mem_srv, .{ .float = 512.0 });
+    try t.expectError(error.InvalidSetting, validate(mem_model, .{ .float = -0.1 }));
+    try t.expectError(error.InvalidSetting, validate(mem_model, .{ .float = 1.25 }));
+    try t.expectError(error.InvalidSetting, validate(mem_model, .{ .float = 512.1 }));
+    try t.expectError(error.InvalidSetting, validate(mb_spec, .{ .integer = 0 }));
+    try validate(disk_model, .{ .integer = 0 });
+    try validate(disk_model, .{ .integer = 100 });
+    try t.expectError(error.InvalidSetting, validate(disk_model, .{ .string = "auto" }));
+    try t.expectError(error.InvalidSetting, validate(disk_model, .{ .integer = -1 }));
 }

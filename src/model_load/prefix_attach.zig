@@ -11,6 +11,7 @@ const arch_config = @import("../arch/config.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const disk_placement = @import("../disk_placement.zig");
 const bills_policy = @import("../bills_policy.zig");
+const settings_resolve = @import("../settings_resolve.zig");
 const static_bill = @import("../static_bill.zig");
 const server_state = @import("../server_state.zig");
 const control_plane = @import("../scheduler/control_plane.zig");
@@ -26,12 +27,10 @@ const testing = std.testing;
 /// and refusal lines for a load: a re-arm check logs only when it arms.
 pub const DiskResolver = *const fn (*ModelConfig, []const u8, u64, bool) ?disk_placement.DefaultDiskBudget;
 
-/// What a model's prefix-cache attach is sized from: the launch's cache settings, read alike by the load and by a
-/// later re-arm of a tier the load declined.
+/// What a model's prefix-cache attach is sized from: the resolvers and checkpoint limits, read alike
+/// by the load and by a later re-arm of a tier the load declined. Per-model disk and RAM budgets live
+/// on `config.prefix_cache.plan`.
 pub const CacheAttach = struct {
-    capacity: u32,
-    ram_enabled: bool,
-    mem_bytes: u64,
     mem_resolver: ?*const fn (*ModelConfig, u64, BudgetRevise, *u64) u64,
     disk_resolver: ?DiskResolver,
     ssm_checkpoint_stride: u32,
@@ -48,31 +47,35 @@ fn diskLayoutKey(allocator: std.mem.Allocator, config: *const ModelConfig, model
     return if (config.cacheLayoutNamespace()) |tag| try allocator.dupe(u8, tag) else null;
 }
 
-/// Brings up the model's SSD tier and the hot prefix cache hanging off it, and bills the tier on the config.
-/// `entry` has its config, path and handle; `disk_bytes` is the SSD ask. Infallible, as the load calls it after the
-/// entry took its pointers: a tier that fails to come up is declined. A re-arm of a declined tier logs nothing when it
-/// fails and leaves the config declined; one that finds the cache built (a RAM tier) attaches the tier to it.
-pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *LoadedModel, p: CacheAttach, disk_bytes: u64, mode: AttachMode) void {
+/// Brings up the model's SSD tier and the hot prefix cache hanging off it, and records tier state on
+/// `config.prefix_cache`. `entry` has its config, path and handle. Infallible, as the load calls it
+/// after the entry took its pointers: a tier that fails to come up is declined. A re-arm of a
+/// declined tier logs nothing when it fails and leaves the config declined; one that finds the cache
+/// built (a RAM tier) attaches the tier to it.
+pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *LoadedModel, p: CacheAttach, mode: AttachMode) void {
     const config = entry.config.?;
     const xfm: ?*trunk.Trunk = if (entry.handle) |h| arch_handle.trunk(h) else null;
     const failed: log.Level = if (mode == .rearm) .debug else .warn;
-    // Hybrid recurrent archs are accepted iff `ssm_checkpoint_stride > 0`: with per-stride SSM checkpoints we can
+    const disk_ask = bills_policy.diskAskFor(config);
+    const ram_ask = bills_policy.ramAskFor(config);
+    const disk_bytes = if (disk_ask.enabled()) disk_ask.bytes else 0;
+    const plan_any = disk_ask.enabled() or ram_ask.enabled;
+    const effective_stride = bills_policy.effectiveSsmCheckpointStride(p.ssm_checkpoint_stride, ram_ask.enabled, disk_bytes);
+    // Hybrid recurrent archs are accepted iff `effective_stride > 0`: with per-stride SSM checkpoints we can
     // rewind both KV and SSM to a snapshotted prefix; without them we keep the single-slot path.
-    const enable_ssm_cps = p.ssm_checkpoint_stride > 0;
-    var ram_prefix_cache = p.ram_enabled;
+    const enable_ssm_cps = effective_stride > 0;
     const has_ssm_layers = config.full_attention_interval > 0;
     const disk_ok = !has_ssm_layers or enable_ssm_cps;
-    const cache_applies = p.capacity > 0 and
+    const cache_applies = plan_any and
         prefix_cache_mod.HotPrefixCache.shouldUse(config, enable_ssm_cps);
     // The SSD tier comes up BEFORE anything is sized for it: whether this model has one decides its
     // RAM semantics (SSD-first or not), its bills and its checkpoint capture. A tier that was wanted
     // and did not come up (no room, an unreadable fingerprint, a failed init) is recorded on the config,
     // so every bill reads the same answer as `--prefix-cache-disk off`.
     var disk_tier: ?kv_disk_cache.DiskTier = null;
-    if (mode == .load and p.capacity > 0 and disk_bytes == 0) {
-        const ask = bills_policy.diskAsk();
+    if (mode == .load and disk_bytes == 0) {
         var off_buf: [96]u8 = undefined;
-        if (ask.explicit()) log.info("{s}\n", .{disk_placement.diskOffLine(&off_buf, 0, "", ask.sourceName())});
+        if (disk_ask.explicit()) log.info("{s}\n", .{disk_placement.diskOffLine(&off_buf, 0, "", disk_ask.sourceName())});
     }
     if (cache_applies and disk_bytes > 0 and disk_ok) attach: {
         const layout = diskLayoutKey(allocator, config, entry.path, xfm) catch |err| {
@@ -115,61 +118,78 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
     }
     if (spec_failed) disk_tier = null;
     if (mode == .rearm and disk_tier == null) return;
-    config.prefix_cache_disk_declined = disk_bytes > 0 and disk_tier == null;
+    config.prefix_cache.setDiskDeclined(disk_bytes > 0 and disk_tier == null);
     const disk_prefix_cache = disk_tier != null;
-    if (cache_applies and ram_prefix_cache) if (xfm) |x| if (prefix_arch.ramHoldsNoState(x)) {
-        if (!disk_prefix_cache) {
-            log.info("[prefix-cache] {s} restores a prompt only from the SSD tier, which is off: it keeps no RAM prefix entries\n", .{config.model_type});
-        }
-        ram_prefix_cache = false;
-    };
-    const traits = prefix_arch.traits(config, ram_prefix_cache);
+    const ram_backing: prefix_arch.RamBacking = if (xfm) |x| prefix_arch.ramBacking(x) else .snapshots;
+    const snapshots_ram = cache_applies and ram_ask.enabled and ram_backing == .snapshots;
+    const seats_ram = cache_applies and ram_ask.enabled and ram_backing == .seats;
+    const ram_active = snapshots_ram or seats_ram;
+    const traits = prefix_arch.traits(config, snapshots_ram);
     if (disk_tier) |*tier| {
         tier.cp_thin = traits.disk_cp_thin;
         tier.ssm_max_per_entry = traits.disk_ssm_max_per_entry;
-        if (prefix_cache_mod.ssdFirstActive(config, true, ram_prefix_cache)) {
-            tier.hold_stride = settings.ssdHoldStride(config, p.ssm_checkpoint_stride);
+        if (prefix_cache_mod.ssdFirstActive(config, true, snapshots_ram)) {
+            tier.hold_stride = settings.ssdHoldStride(config, effective_stride);
         }
         // Now that `grown` (`setDiskGrownSpec`) and `hold_stride` are configured, enforce the startup cap so
         // off-grid points are thinned on the true grid before any whole conversation is evicted.
         tier.enforceBudget();
     }
-    if (cache_applies and (ram_prefix_cache or disk_prefix_cache)) {
+    if (cache_applies and (ram_active or disk_prefix_cache)) {
         if (entry.prefix_cache == null) {
             // The weights are resident here, so the resolver's active-memory read is honest.
             // Disk-only mode retains no reusable KV in RAM, so it asks for no RAM budget.
             var ssd_idle_mem: u64 = 0;
-            const clamped_prefix_mem = control_plane.hotCacheMemForLoad(ram_prefix_cache, p.mem_resolver, config, p.mem_bytes, &ssd_idle_mem);
-            if (ram_prefix_cache) {
-                // On an SSD-first arch `--prefix-cache-mem` is the idle allowance beside the live session.
-                const ram_bytes = if (prefix_cache_mod.ssdFirstActive(config, disk_prefix_cache, ram_prefix_cache)) ssd_idle_mem else clamped_prefix_mem;
-                log.info("Allocating {d:.1} GB RAM for the prefix cache (--prefix-cache-mem)\n", .{@as(f64, @floatFromInt(ram_bytes)) / (1024.0 * 1024.0 * 1024.0)});
+            const clamped_prefix_mem = control_plane.hotCacheMemForLoad(ram_active, p.mem_resolver, config, ram_ask.bytes, &ssd_idle_mem);
+            if (seats_ram) {
+                log.info("Allocating {d:.1} GB RAM for the prefix cache ({s})\n", .{ @as(f64, @floatFromInt(clamped_prefix_mem)) / (1024.0 * 1024.0 * 1024.0), ram_ask.sourceName() });
+                entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(allocator, 0, 0);
+                entry.prefix_cache.?.seats_ram_enabled = true;
+                entry.prefix_cache.?.seat_ram_cap = clamped_prefix_mem;
+                config.prefix_cache.setResolvedRamBytes(clamped_prefix_mem);
+                config.prefix_cache.setRamActive(true);
+            } else {
+                if (snapshots_ram) {
+                    // On an SSD-first arch `--prefix-cache-mem` is the idle allowance beside the live session.
+                    const ram_bytes = if (prefix_cache_mod.ssdFirstActive(config, disk_prefix_cache, snapshots_ram)) ssd_idle_mem else clamped_prefix_mem;
+                    log.info("Allocating {d:.1} GB RAM for the prefix cache ({s})\n", .{ @as(f64, @floatFromInt(ram_bytes)) / (1024.0 * 1024.0 * 1024.0), ram_ask.sourceName() });
+                    if (!config.prefix_cache.hasResolvedRamBytes()) config.prefix_cache.setResolvedRamBytes(ram_bytes);
+                    config.prefix_cache.setRamActive(true);
+                } else {
+                    config.prefix_cache.setRamActive(false);
+                    config.prefix_cache.clearResolvedRamBytes();
+                }
+                entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(
+                    allocator,
+                    if (snapshots_ram) config.max_concurrent else 0,
+                    clamped_prefix_mem,
+                );
             }
-            entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(
-                allocator,
-                if (ram_prefix_cache) config.max_concurrent else 0,
-                clamped_prefix_mem,
-            );
             entry.prefix_cache.?.qsa_history_required = traits.qsa_history_required;
             entry.prefix_cache.?.cp_thin = traits.ram_cp_thin;
             entry.prefix_cache.?.ssd_idle_mem = ssd_idle_mem;
-        } else if (ram_prefix_cache and mode == .rearm) {
+        } else if (ram_active and mode == .rearm) {
             // The RAM cache was built while the SSD tier was declined (so `ssd_idle_mem` resolved to 0 under
-            // non-SSD-first semantics). Re-resolve now that `prefix_cache_disk_declined` is cleared so SSD-first
-            // `spillIdleEntries` keeps the configured `--prefix-cache-mem` idle allowance.
+            // non-SSD-first semantics). Re-resolve now that `disk_declined` is cleared so SSD-first
+            // `spillIdleEntries` keeps the configured RAM idle allowance.
             const hc = &entry.prefix_cache.?;
             var ssd_idle_mem: u64 = 0;
             const budget = if (p.mem_resolver) |resolve|
-                resolve(config, p.mem_bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &ssd_idle_mem)
+                resolve(config, ram_ask.bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &ssd_idle_mem)
             else
-                p.mem_bytes;
-            hc.setBudget(budget);
-            hc.ssd_idle_mem = ssd_idle_mem;
+                ram_ask.bytes;
+            if (seats_ram) {
+                hc.seat_ram_cap = budget;
+                config.prefix_cache.setResolvedRamBytes(budget);
+            } else {
+                hc.setBudget(budget);
+                hc.ssd_idle_mem = ssd_idle_mem;
+            }
             hc.qsa_history_required = traits.qsa_history_required;
             hc.cp_thin = traits.ram_cp_thin;
             static_bill.syncParked(entry);
         }
-        if (ram_prefix_cache) entry.prefix_cache.?.setMaxEntries(config.max_concurrent);
+        if (snapshots_ram) entry.prefix_cache.?.setMaxEntries(config.max_concurrent);
         // On the ledger a session a request stays in RAM for its next turn, as parked bytes admission takes back.
         entry.prefix_cache.?.session_floor = if (config.static_ledger != null) config.max_concurrent else 1;
         if (disk_tier) |tier| {
@@ -184,7 +204,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
         entry.prefix_cache.?.ssd_first = prefix_cache_mod.ssdFirstActive(
             config,
             entry.prefix_cache.?.disk != null,
-            ram_prefix_cache,
+            snapshots_ram,
         );
         // Every tier writes off the inference thread, so a commit lands whole after the response.
         if (entry.prefix_cache.?.disk) |*d| {
@@ -193,7 +213,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
         }
         if (entry.prefix_cache.?.ssd_first) {
             entry.prefix_cache.?.disk.?.ssd_first = true;
-            entry.prefix_cache.?.disk.?.hold_stride = settings.ssdHoldStride(config, p.ssm_checkpoint_stride);
+            entry.prefix_cache.?.disk.?.hold_stride = settings.ssdHoldStride(config, effective_stride);
             if (traits.holds_off_grid_points) {
                 entry.prefix_cache.?.disk.?.held_cap = bills_policy.heldPointsBudget(config);
                 entry.prefix_cache.?.disk.?.held_slack = bills_policy.heldPointBytes(config);
@@ -201,30 +221,37 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             // Startup sweep of strays + root-wide LRU across sibling fingerprints.
             entry.prefix_cache.?.disk.?.sweepSiblings();
         }
-        entry.ssm_checkpoint_stride = p.ssm_checkpoint_stride;
+        entry.ssm_checkpoint_stride = effective_stride;
         const cp_max = prefix_arch.checkpointMax(config, p.ssm_checkpoint_max);
         entry.ssm_checkpoint_max = cp_max;
         // The cache re-applies the cap after a replace-path merge; without this
         // it defaults to 0 (unlimited) and multi-turn entries grow unbounded.
         entry.prefix_cache.?.ssm_checkpoint_max = cp_max;
+    } else if (entry.prefix_cache == null) {
+        entry.ssm_checkpoint_stride = 0;
+        config.prefix_cache.setRamActive(false);
+        config.prefix_cache.clearResolvedRamBytes();
     }
 }
 
 /// Attaches the SSD tier a load declined, on the inference thread with no request holding the model: the tier, the
-/// cache that hangs off it if the load built none, and the bill, which reads `prefix_cache_disk_declined`. Quiet
+/// cache that hangs off it if the load built none, and the bill, which reads `prefix_cache.disk_declined`. Quiet
 /// until it arms; true when it did. A non-explicit ask waits for the volume to leave room above the reserve.
 pub fn rearmDiskTier(allocator: std.mem.Allocator, io: std.Io, entry: *LoadedModel, p: CacheAttach, why: []const u8) bool {
     const config = entry.config orelse return false;
-    if (!config.prefix_cache_disk_declined) return false;
-    const ask = bills_policy.diskAsk();
-    if (ask.bytes == 0) return false;
+    if (!config.prefix_cache.diskDeclined()) return false;
+    if (config.prefix_cache.stamped and config.overrides.prefix_cache_disk_gb == null) {
+        config.prefix_cache.plan.disk = settings_resolve.diskCacheAsk(config);
+    }
+    const ask = bills_policy.diskAskFor(config);
+    if (!ask.enabled()) return false;
     if (!ask.explicit()) {
         const base = disk_placement.defaultBaseDir(allocator) catch return false;
         defer allocator.free(base);
         if (p.space_probe(base)) |v| if (disk_placement.freeDiskRoom(v.free) == 0) return false;
     }
-    attachPrefixCache(allocator, io, entry, p, ask.bytes, .rearm);
-    if (config.prefix_cache_disk_declined) return false;
+    attachPrefixCache(allocator, io, entry, p, .rearm);
+    if (config.prefix_cache.diskDeclined()) return false;
     const d = &entry.prefix_cache.?.disk.?;
     log.info("[disk-cache] re-armed ({s}): {d:.1} GB at {s}\n", .{ why, @as(f64, @floatFromInt(d.max_bytes)) / (1024.0 * 1024.0 * 1024.0), d.root });
     return true;
@@ -275,8 +302,24 @@ const AttachFixture = struct {
         self.tmp.cleanup();
     }
 
-    fn settings(ram: bool) CacheAttach {
-        return .{ .capacity = 4, .ram_enabled = ram, .mem_bytes = 0, .mem_resolver = null, .disk_resolver = null, .ssm_checkpoint_stride = 0, .ssm_checkpoint_max = 16 };
+    fn settings() CacheAttach {
+        return .{ .mem_resolver = null, .disk_resolver = null, .ssm_checkpoint_stride = 0, .ssm_checkpoint_max = 16 };
+    }
+
+    fn setPlan(self: *AttachFixture, ram_enabled: bool, ram_bytes: u64, disk_bytes: u64) void {
+        self.config.prefix_cache.plan = .{
+            .disk = .{
+                .mode = if (disk_bytes == 0) .off else .cap,
+                .bytes = disk_bytes,
+                .source = .flag,
+            },
+            .ram = .{
+                .enabled = ram_enabled,
+                .bytes = ram_bytes,
+                .source = if (ram_enabled) .flag else .default,
+            },
+        };
+        self.config.prefix_cache.stamped = true;
     }
 };
 
@@ -284,9 +327,10 @@ test "attachPrefixCache: SSD-only builds a tier-only cache with the tier's polic
     var f: AttachFixture = undefined;
     try f.init();
     defer f.deinit();
-    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(false), 1 << 30, .load);
+    f.setPlan(false, 0, 1 << 30);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
 
-    try testing.expect(!f.config.prefix_cache_disk_declined);
+    try testing.expect(!f.config.prefix_cache.diskDeclined());
     const hc = &f.entry.prefix_cache.?;
     const disk = &hc.disk.?;
     try testing.expect(!hc.ram_enabled);
@@ -312,13 +356,14 @@ test "attachPrefixCache: at a load, an allocation that fails in the tier's grown
         defer f.deinit();
         f.config.model_type = "deepseek_v41";
         f.config.dsv41 = own;
-        var s = AttachFixture.settings(false);
+        f.setPlan(false, 0, 1 << 30);
+        var s = AttachFixture.settings();
         s.ssm_checkpoint_stride = 512;
         var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
-        attachPrefixCache(failing.allocator(), testing.io, f.entry, s, 1 << 30, .load);
+        attachPrefixCache(failing.allocator(), testing.io, f.entry, s, .load);
         if (!failing.has_induced_failure) break;
         induced += 1;
-        try testing.expectEqual(f.entry.prefix_cache == null, f.config.prefix_cache_disk_declined);
+        try testing.expectEqual(f.entry.prefix_cache == null, f.config.prefix_cache.diskDeclined());
     }
     try testing.expect(induced > 0);
 }
@@ -327,7 +372,8 @@ test "attachPrefixCache: a tier attached at a load publishes its namespace, so t
     var f: AttachFixture = undefined;
     try f.init();
     defer f.deinit();
-    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(false), 1 << 30, .load);
+    f.setPlan(false, 0, 1 << 30);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
     const disk = &f.entry.prefix_cache.?.disk.?;
     const ns = disk_placement.namespaceOfRoot(disk.root, disk.private_root);
     try testing.expect(ns != 0);
@@ -338,9 +384,10 @@ test "attachPrefixCache: RAM beside the tier keeps the RAM cache and the legacy 
     var f: AttachFixture = undefined;
     try f.init();
     defer f.deinit();
-    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(true), 1 << 30, .load);
+    f.setPlan(true, 1 << 30, 1 << 30);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
 
-    try testing.expect(!f.config.prefix_cache_disk_declined);
+    try testing.expect(!f.config.prefix_cache.diskDeclined());
     const hc = &f.entry.prefix_cache.?;
     try testing.expect(hc.ram_enabled);
     try testing.expectEqual(@as(usize, kv_disk_cache.SSM_DISK_MAX_PER_ENTRY_LEGACY), hc.disk.?.ssm_max_per_entry);
@@ -355,12 +402,13 @@ test "attachPrefixCache: the RAM cache keeps as many conversations as the model'
     var l: @import("../ledger.zig").Ledger = .{};
     f.config.static_ledger = &l;
     defer f.config.static_ledger = null;
-    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(true), 0, .load);
+    f.setPlan(true, 1 << 30, 0);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
     try testing.expectEqual(@as(u32, 1), f.entry.prefix_cache.?.max_entries);
     try testing.expectEqual(@as(u32, 1), f.entry.prefix_cache.?.session_floor);
 
     f.config.max_concurrent = 3;
-    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(true), 0, .load);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
     try testing.expectEqual(@as(u32, 3), f.entry.prefix_cache.?.max_entries);
     try testing.expectEqual(@as(u32, 3), f.entry.prefix_cache.?.session_floor);
 }
@@ -384,13 +432,14 @@ test "attachPrefixCache: a reload with a smaller max_concurrent drops conversati
     try f.init();
     defer f.deinit();
     f.config.max_concurrent = 4;
-    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(true), 0, .load);
+    f.setPlan(true, 1 << 30, 0);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
     const hc = &f.entry.prefix_cache.?;
     for (1..5) |i| try testing.expect(try retainAttachConversation(hc, @intCast(i)));
     try testing.expectEqual(@as(usize, 4), hc.entries.items.len);
 
     f.config.max_concurrent = 1;
-    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(true), 0, .load);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     try testing.expectEqual(@as(u32, 4), hc.entries.items[0].tokens[0]);
 }
@@ -400,13 +449,14 @@ test "attachPrefixCache: a shrink leaves a conversation a live slot has checked 
     try f.init();
     defer f.deinit();
     f.config.max_concurrent = 4;
-    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(true), 0, .load);
+    f.setPlan(true, 1 << 30, 0);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
     const hc = &f.entry.prefix_cache.?;
     for (1..5) |i| try testing.expect(try retainAttachConversation(hc, @intCast(i)));
     hc.entries.items[0].checkout = .{ .slot = 7, .kind = .whole };
 
     f.config.max_concurrent = 1;
-    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(true), 0, .load);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
     // The checked-out entry occupies the whole new count, so every evictable one goes.
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     try testing.expect(hc.entries.items[0].checkout != null);
@@ -422,15 +472,16 @@ test "attachPrefixCache: a tier the resolver refuses is recorded as declined, an
     var f: AttachFixture = undefined;
     try f.init();
     defer f.deinit();
-    var s = AttachFixture.settings(false);
+    f.setPlan(false, 0, 1 << 30);
+    var s = AttachFixture.settings();
     s.disk_resolver = Refuse.resolve;
-    attachPrefixCache(testing.allocator, testing.io, f.entry, s, 1 << 30, .load);
-    try testing.expect(f.config.prefix_cache_disk_declined);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
+    try testing.expect(f.config.prefix_cache.diskDeclined());
     try testing.expect(f.entry.prefix_cache == null);
 
-    s.ram_enabled = true;
-    attachPrefixCache(testing.allocator, testing.io, f.entry, s, 1 << 30, .load);
-    try testing.expect(f.config.prefix_cache_disk_declined);
+    f.setPlan(true, 1 << 30, 1 << 30);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
+    try testing.expect(f.config.prefix_cache.diskDeclined());
     try testing.expect(f.entry.prefix_cache.?.ram_enabled);
     try testing.expect(f.entry.prefix_cache.?.disk == null);
     try testing.expect(!f.entry.prefix_cache.?.ssd_first);
@@ -440,8 +491,9 @@ test "attachPrefixCache: an SSD ask of zero declines nothing and builds no SSD-o
     var f: AttachFixture = undefined;
     try f.init();
     defer f.deinit();
-    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(false), 0, .load);
-    try testing.expect(!f.config.prefix_cache_disk_declined);
+    f.setPlan(false, 0, 0);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
+    try testing.expect(!f.config.prefix_cache.diskDeclined());
     try testing.expect(f.entry.prefix_cache == null);
 }
 
@@ -455,13 +507,17 @@ const RoomProbe = struct {
     }
 };
 
-/// A load that declined its SSD tier (the resolver refused), with the ask `source` and a volume probe of `free`.
-fn declinedFixture(f: *AttachFixture, ram: bool, source: @import("../setting_source.zig").Source, free: u64) !CacheAttach {
-    server_state.setDiskAsk(1 << 30, source);
-    var s = AttachFixture.settings(ram);
+/// A load that declined its SSD tier (the resolver refused), with a volume probe of `free`.
+fn declinedFixture(f: *AttachFixture, ram: bool, ram_bytes: u64, free: u64) !CacheAttach {
+    f.config.prefix_cache.plan = .{
+        .disk = .{ .mode = .auto, .bytes = 1 << 30, .source = .default },
+        .ram = .{ .enabled = ram, .bytes = ram_bytes, .source = if (ram) .flag else .default },
+    };
+    f.config.prefix_cache.stamped = true;
+    var s = AttachFixture.settings();
     s.disk_resolver = RoomProbe.refuse;
-    attachPrefixCache(testing.allocator, testing.io, f.entry, s, 1 << 30, .load);
-    try testing.expect(f.config.prefix_cache_disk_declined);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
+    try testing.expect(f.config.prefix_cache.diskDeclined());
     RoomProbe.free = free;
     s.disk_resolver = null;
     s.space_probe = RoomProbe.probe;
@@ -469,59 +525,80 @@ fn declinedFixture(f: *AttachFixture, ram: bool, source: @import("../setting_sou
 }
 
 test "rearmDiskTier: a declined SSD tier stays off without room above the reserve and arms when it returns" {
-    const saved = bills_policy.diskAsk();
-    defer server_state.setDiskAsk(saved.bytes, saved.source);
+    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_srv_disk = server_state.serverDiskCacheGb();
+    defer {
+        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.setServerDiskCacheGb(saved_srv_disk);
+    }
+    server_state.prefix_cache_disk_flag = null;
+    server_state.setServerDiskCacheGb(null);
+
     var f: AttachFixture = undefined;
     try f.init();
     defer f.deinit();
-    var s = try declinedFixture(&f, false, .default, disk_placement.DISK_FREE_RESERVE);
+    var s = try declinedFixture(&f, false, 0, disk_placement.DISK_FREE_RESERVE);
 
     try testing.expect(!rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
-    try testing.expect(f.config.prefix_cache_disk_declined);
+    try testing.expect(f.config.prefix_cache.diskDeclined());
     try testing.expect(f.entry.prefix_cache == null);
 
     RoomProbe.free = disk_placement.DISK_FREE_RESERVE + (8 << 30);
     s.disk_resolver = RoomProbe.refuse;
     try testing.expect(!rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
-    try testing.expect(f.config.prefix_cache_disk_declined);
+    try testing.expect(f.config.prefix_cache.diskDeclined());
     try testing.expect(f.entry.prefix_cache == null);
 
     s.disk_resolver = null;
     try testing.expect(rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
-    try testing.expect(!f.config.prefix_cache_disk_declined);
+    try testing.expect(!f.config.prefix_cache.diskDeclined());
     const disk = &f.entry.prefix_cache.?.disk.?;
-    try testing.expectEqual(@as(u64, 1 << 30), disk.max_bytes);
+    try testing.expectEqual(disk_placement.DEFAULT_DISK_CAP, disk.max_bytes);
     try testing.expect(disk.writer != null);
     try testing.expectEqual(f.entry.prefix_cache.?.ssd_first, disk.ssd_first);
     try testing.expect(!rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
 }
 
 test "rearmDiskTier: an SSD size named in settings arms a declined tier on a full volume, a size of zero does not" {
-    const saved = bills_policy.diskAsk();
-    defer server_state.setDiskAsk(saved.bytes, saved.source);
+    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_srv_disk = server_state.serverDiskCacheGb();
+    defer {
+        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.setServerDiskCacheGb(saved_srv_disk);
+    }
+    server_state.prefix_cache_disk_flag = null;
+    server_state.setServerDiskCacheGb(null);
+
     var f: AttachFixture = undefined;
     try f.init();
     defer f.deinit();
-    const s = try declinedFixture(&f, false, .default, 0);
+    const s = try declinedFixture(&f, false, 0, 0);
     try testing.expect(!rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
 
-    server_state.setDiskAsk(0, .model_settings);
+    server_state.setServerDiskCacheGb(0);
     try testing.expect(!rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
-    try testing.expect(f.config.prefix_cache_disk_declined);
+    try testing.expect(f.config.prefix_cache.diskDeclined());
 
-    server_state.setDiskAsk(2 << 30, .model_settings);
+    server_state.setServerDiskCacheGb(2);
     try testing.expect(rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
-    try testing.expect(!f.config.prefix_cache_disk_declined);
+    try testing.expect(!f.config.prefix_cache.diskDeclined());
     try testing.expectEqual(@as(u64, 2 << 30), f.entry.prefix_cache.?.disk.?.max_bytes);
 }
 
 test "rearmDiskTier: a RAM cache the load built keeps its object and entries when the tier joins it" {
-    const saved = bills_policy.diskAsk();
-    defer server_state.setDiskAsk(saved.bytes, saved.source);
+    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_srv_disk = server_state.serverDiskCacheGb();
+    defer {
+        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.setServerDiskCacheGb(saved_srv_disk);
+    }
+    server_state.prefix_cache_disk_flag = null;
+    server_state.setServerDiskCacheGb(null);
+
     var f: AttachFixture = undefined;
     try f.init();
     defer f.deinit();
-    const s = try declinedFixture(&f, true, .default, disk_placement.DISK_FREE_RESERVE + (8 << 30));
+    const s = try declinedFixture(&f, true, 1 << 30, disk_placement.DISK_FREE_RESERVE + (8 << 30));
     const before = &f.entry.prefix_cache.?;
     try testing.expect(before.disk == null);
 
@@ -533,12 +610,19 @@ test "rearmDiskTier: a RAM cache the load built keeps its object and entries whe
 }
 
 test "rearmDiskTier: re-resolves ssd_idle_mem when SSD-first arms onto an existing RAM cache" {
-    const saved = bills_policy.diskAsk();
-    defer server_state.setDiskAsk(saved.bytes, saved.source);
+    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_srv_disk = server_state.serverDiskCacheGb();
+    defer {
+        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.setServerDiskCacheGb(saved_srv_disk);
+    }
+    server_state.prefix_cache_disk_flag = null;
+    server_state.setServerDiskCacheGb(null);
+
     const Resolver = struct {
         fn resolve(cfg: *ModelConfig, asked: u64, _: BudgetRevise, ssd_idle_out: *u64) u64 {
             // Mirror production `resolvePrefixCacheMem`: idle allowance is only nonzero once SSD is active.
-            ssd_idle_out.* = if (cfg.prefix_cache_disk_declined) 0 else asked;
+            ssd_idle_out.* = if (cfg.prefix_cache.diskDeclined()) 0 else asked;
             return asked;
         }
     };
@@ -548,21 +632,24 @@ test "rearmDiskTier: re-resolves ssd_idle_mem when SSD-first arms onto an existi
     if (@import("../arch/registry.zig").ofModelType("hy_v4_flash") != null) {
         f.config.model_type = "hy_v4_flash";
     }
-    server_state.setDiskAsk(1 << 30, .default);
-    var s = AttachFixture.settings(true);
-    s.mem_bytes = 256 << 20;
+    f.config.prefix_cache.plan = .{
+        .disk = .{ .mode = .auto, .bytes = 1 << 30, .source = .default },
+        .ram = .{ .enabled = true, .bytes = 256 << 20, .source = .flag },
+    };
+    f.config.prefix_cache.stamped = true;
+    var s = AttachFixture.settings();
     s.mem_resolver = Resolver.resolve;
     s.disk_resolver = RoomProbe.refuse;
     s.ssm_checkpoint_stride = 256;
-    attachPrefixCache(testing.allocator, testing.io, f.entry, s, 1 << 30, .load);
-    try testing.expect(f.config.prefix_cache_disk_declined);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
+    try testing.expect(f.config.prefix_cache.diskDeclined());
     try testing.expectEqual(@as(u64, 0), f.entry.prefix_cache.?.ssd_idle_mem);
 
     RoomProbe.free = disk_placement.DISK_FREE_RESERVE + (8 << 30);
     s.disk_resolver = null;
     s.space_probe = RoomProbe.probe;
     try testing.expect(rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
-    try testing.expect(!f.config.prefix_cache_disk_declined);
+    try testing.expect(!f.config.prefix_cache.diskDeclined());
     try testing.expectEqual(@as(u64, 256 << 20), f.entry.prefix_cache.?.ssd_idle_mem);
 }
 
@@ -572,9 +659,10 @@ test "attachPrefixCache: hy4flash keeps disk_checkpoint_cap 160, min_span_recenc
     try f.init();
     defer f.deinit();
     f.config.model_type = "hy_v4_flash";
-    var s = AttachFixture.settings(true);
+    f.setPlan(true, 1 << 30, 1 << 30);
+    var s = AttachFixture.settings();
     s.ssm_checkpoint_stride = 256;
-    attachPrefixCache(testing.allocator, testing.io, f.entry, s, 1 << 30, .load);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
     const hc = &f.entry.prefix_cache.?;
     try testing.expect(hc.ssd_first);
     try testing.expectEqual(trunk.ThinPolicy.min_span_recency, hc.cp_thin);

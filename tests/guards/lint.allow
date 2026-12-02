@@ -26,7 +26,6 @@ json-unchecked-shape src/encoder/layer_stage.zig:patchedSourceConfig sushi conve
 json-unchecked-shape src/encoder/layer_stage.zig:copyRenamedShard sushi convert over a source checkpoint: the converter is not served
 json-unchecked-shape src/encoder/slice.zig:sliceQwen sushi convert over a source checkpoint: the converter is not served
 json-unchecked-shape src/glm5/glm5_kld_capture.zig:auditHeaders the files loop over the same weight_map refused a value that is not a string
-json-unchecked-shape src/settings_api.zig:applyCacheBudget a server edit passed model_settings.validate, an int from 0 to 2^20
 json-unchecked-shape src/model_settings.zig:fromValue accepts() runs validate, which checks each key's kind and range
 owned-insert-arg src/downloads.zig:render the list and its copies live in the render's arena
 owned-insert-arg src/model_settings.zig:writeSectionsLocked the sections and their keys live in the write's arena

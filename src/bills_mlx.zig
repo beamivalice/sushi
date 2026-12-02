@@ -448,7 +448,7 @@ pub fn sizerPrefillChunkNow(config: *const model_mod.ModelConfig) u32 {
     const ceiling = bills_machine.currentGpuMemoryCeiling(active_now);
     const active_mem: usize = bills_machine.promisedActive(active_now, config);
     const kv_bits: u64 = bills_policy.defaultKvBits(config);
-    const hot_cache_ask = if (config.longCtxGated()) bills_policy.resolvedPrefixCacheMem() else bills_policy.legacyPrefixCacheAsk(config);
+    const hot_cache_ask = if (config.longCtxGated()) bills_policy.resolvedPrefixCacheMemFor(config) else bills_policy.legacyPrefixCacheAsk(config);
     return billedPrefillChunk(config, kv_bits, ceiling, active_mem, sizerCtxKvBytes(config, kv_bits), hot_cache_ask, 0);
 }
 
@@ -471,9 +471,9 @@ pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
         // A pin outlives any lease: the lent decoder pools are in use (`promisedActive`).
         const active_mem: usize = bills_machine.promisedActive(active_now, config);
         const kv_bits: u64 = bills_policy.defaultKvBits(config);
-        // Which ask: the gated arch reads the resolved budget; every other arch reads the raw
-        // ask as before (the accessor would pin a second model against the first's budget).
-        const hot_cache_ask = if (config.longCtxGated()) bills_policy.resolvedPrefixCacheMem() else bills_policy.legacyPrefixCacheAsk(config);
+        // Which ask: the gated arch reads this model's resolved budget; every other arch reads the raw
+        // ask as before.
+        const hot_cache_ask = if (config.longCtxGated()) bills_policy.resolvedPrefixCacheMemFor(config) else bills_policy.legacyPrefixCacheAsk(config);
         const b = bills_ledger.chunkBoundsOf(config);
         // The sizer's width inside the bounds the load was given: the max caps it, and the floor never bills under a
         // width the sizer proved this machine holds (a given min it cannot hold refuses the load, `refuseLoadChunkBelowMin`).

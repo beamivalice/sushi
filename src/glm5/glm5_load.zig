@@ -130,7 +130,7 @@ pub fn logLoad(config: *const ModelConfig, kv: trunk_mod.KVQuantConfig, mtp_on: 
     else
         "on: packed sparse and B1/B3 attention, NAX index scores, KDA cluster, A6 dense-once, MLA head batches"});
     if (mtp_on) log.warn("[glm] MTP head is not integrated with serving; MTP off\n", .{});
-    if (params.prefix_cache_capacity > 0 and params.ssm_checkpoint_stride > 0) log.info("[glm] prefix cache: KDA checkpoints every 8192 tokens and at the prompt end (<= {d} held in memory, {d} MiB each)\n", .{ glm5_prefix.checkpointMax(params.ssm_checkpoint_max), config.ssmCheckpointBytes() >> 20 });
+    if (bills_policy.launchCheckpointStride(config) > 0 and params.ssm_checkpoint_stride > 0) log.info("[glm] prefix cache: KDA checkpoints every 8192 tokens and at the prompt end (<= {d} held in memory, {d} MiB each)\n", .{ glm5_prefix.checkpointMax(params.ssm_checkpoint_max), config.ssmCheckpointBytes() >> 20 });
 }
 
 pub fn warmUbench(allocator: std.mem.Allocator, xfm: *Trunk, kv: trunk_mod.KVQuantConfig, tok: *tokenizer_mod.Tokenizer) void {

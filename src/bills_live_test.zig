@@ -103,15 +103,13 @@ test "GLM near the top of its context keeps fewer checkpoints at the start width
     var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
-    const saved = .{ launch_state.prefix_cache_capacity, launch_state.ssm_checkpoint_stride, launch_state.ssm_checkpoint_max };
+    const saved = .{ launch_state.ssm_checkpoint_stride, launch_state.ssm_checkpoint_max };
     defer {
-        launch_state.prefix_cache_capacity = saved[0];
-        launch_state.ssm_checkpoint_stride = saved[1];
-        launch_state.ssm_checkpoint_max = saved[2];
+        launch_state.ssm_checkpoint_stride = saved[0];
+        launch_state.ssm_checkpoint_max = saved[1];
     }
     launch_state.ssm_checkpoint_stride = 256;
     launch_state.ssm_checkpoint_max = 16;
-    launch_state.prefix_cache_capacity = 32;
     const seq: u64 = 1_040_000;
     const width: u64 = bills_ledger.rungWidth(&cfg, seq, cfg.prefillStartWidth(), false);
     // Free memory admits the prompt with its prompt-end checkpoint and one grid copy, no more.
@@ -518,7 +516,7 @@ test "a request's prefill phase and its decode phase less the decode transient n
     const edge = trunk.KVCache.RESERVE_MIN_TOKENS;
     var falls: u32 = 0;
     for ([_]bool{ false, true }) |tier| {
-        const guard = fixtures.TierGuard.pin(false, if (tier) launch_state.prefix_cache_disk_bytes else 0);
+        const guard = fixtures.TierGuard.pin(false, if (tier) bills_policy.serverDiskAsk().bytes else 0);
         defer guard.restore();
         for (cfgs) |*c| for ([_]bool{ false, true }) |mtp| for ([_]u64{ 512, 8192 }) |chunk| for ([_]u64{ 16_383, 32_768, 70_001, 262_144 }) |ctx| {
             const warm: bills_policy.WarmPrefix = .{ .mtp_on = mtp };

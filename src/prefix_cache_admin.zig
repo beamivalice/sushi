@@ -9,6 +9,7 @@ const disk_placement = @import("disk_placement.zig");
 const prefix_vfs = @import("prefix_vfs.zig");
 const model_registry_mod = @import("model_registry.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
+const prefix_policy = @import("prefix_policy.zig");
 const http_conn = @import("http_conn.zig");
 const server_state = @import("server_state.zig");
 
@@ -187,6 +188,8 @@ pub const ClearRequest = struct {
     action: enum { clear, set_cap } = .clear,
     /// `set_cap`: the new operator ceiling; the tier re-derives its budget and evicts down to it.
     cap_bytes: u64 = 0,
+    /// `set_cap`: when set, stamped onto `entry.config.prefix_cache.plan.disk` on the inference thread.
+    disk_ask: ?prefix_policy.DiskCacheAsk = null,
     outcome: ClearOutcome = .not_loaded,
     freed_bytes: u64 = 0,
     entries_removed: u32 = 0,
@@ -215,6 +218,9 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
         const entries = d.entryCount();
         d.operator_cap = req.cap_bytes;
         d.refreshDiskBudget();
+        if (req.disk_ask) |ask| if (entry.config) |c| {
+            c.prefix_cache.plan.disk = ask;
+        };
         @import("static_bill.zig").syncParked(entry);
         req.entries_removed = @intCast(entries -| d.entryCount());
         req.outcome = .cleared;

@@ -527,15 +527,8 @@ pub const Scheduler = struct {
     /// `LoadParams.ctx_size`, retained so every load resolves its context
     /// against the launch flag (`model_settings.contextPick`).
     ctx_size_flag: u32,
-    /// Launch-flag prefix-cache settings, retained so COLD-LOADED models
-    /// (`ensureLoaded` → /v1/load-model, model switches) get the same
-    /// prefix-cache behavior as the `--model` primary. Pre-plumbing these
-    /// were hardcoded to (1, 0, stride 0) on the cold path, which silently
-    /// crippled warm reuse — and disabled it entirely on hybrids — after
-    /// every model switch.
-    prefix_cache_capacity: u32,
-    prefix_cache_ram_enabled: bool,
-    prefix_cache_mem_bytes: u64,
+    /// Prefix-cache budget resolvers retained for cold loads and re-clamping; each model's own
+    /// disk and RAM asks live on `ModelConfig.prefix_cache.plan`.
     prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64,
     prefix_cache_disk_resolver: ?prefix_attach.DiskResolver,
     memory_budget_tenths: u32 = 0,
@@ -741,9 +734,6 @@ pub const Scheduler = struct {
             .drafter_block_size = 0,
             .kv_quant = params.kv_quant,
             .ctx_size_flag = params.ctx_size,
-            .prefix_cache_capacity = params.prefix_cache_capacity,
-            .prefix_cache_ram_enabled = params.prefix_cache_ram_enabled,
-            .prefix_cache_mem_bytes = params.prefix_cache_mem_bytes,
             .prefix_cache_mem_resolver = params.prefix_cache_mem_resolver,
             .prefix_cache_disk_resolver = params.prefix_cache_disk_resolver,
             .memory_budget_tenths = params.memory_budget_tenths,
@@ -901,7 +891,6 @@ pub const Scheduler = struct {
             }
         }
         self.current_model = null;
-        self.services.storage.invalidateHotCacheBudget();
         if (self.load_error_name) |n| self.allocator.free(n);
 
         self.allocator.destroy(self);
@@ -911,6 +900,20 @@ pub const Scheduler = struct {
     /// runs when the accept loop next sees it, up to a second later: no waiting request is admitted in that gap.
     fn refusingLocked(self: *const Scheduler) bool {
         return self.draining or self.shutdown.load(.acquire) or self.services.shutdownRequested();
+    }
+
+    fn appendSeatedCachedSessions(entry: *LoadedModel, out: []metrics_mod.Session, n: *usize) void {
+        const hc = if (entry.prefix_cache) |*h| h else return;
+        const xfm: ?*trunk.Trunk = if (entry.handle) |h| arch_handle.trunk(h) else null;
+        var i: usize = 0;
+        while (@import("arch/prefix.zig").liveRecord(&hc.arch, i)) |rec| : (i += 1) {
+            if (n.* >= out.len) return;
+            if (!rec.ready or rec.tokens.len == 0) continue;
+            const bytes: u64 = if (xfm) |x| (@import("arch/prefix.zig").parkedSeatBytes(x, i) orelse continue) else 0;
+            const len: u32 = @intCast(@min(rec.tokens.len, std.math.maxInt(u32)));
+            out[n.*] = .init(entry.id, .cached, len, len, 0, bytes);
+            n.* += 1;
+        }
     }
 
     fn residencyTarget(self: *Scheduler) control_plane.ResidencyTarget {
@@ -923,6 +926,8 @@ pub const Scheduler = struct {
             .digest_mu = &self.digest_mu,
             .cached_sessions = &self.cached_sessions,
             .cached_session_count = &self.cached_session_count,
+            .parked_beside_live = sched.parkedBesideLive,
+            .append_seated_sessions = appendSeatedCachedSessions,
         };
     }
 
@@ -930,7 +935,6 @@ pub const Scheduler = struct {
         return .{
             .residency = self.residencyTarget(),
             .current_model = self.current_model,
-            .prefix_cache_mem_bytes = self.prefix_cache_mem_bytes,
             .prefix_cache_mem_resolver = self.prefix_cache_mem_resolver,
             .budget_revise_gen = &self.budget_revise_gen,
             .sync_parked = @import("static_bill.zig").syncParked,
@@ -1592,7 +1596,7 @@ pub const Scheduler = struct {
         }
 
         // ── Stage 2: build + post LoadRequest, wait for completion.
-        const cold_disk = coldLoadDisk(self.services.storage, self.ssm_checkpoint_stride, self.prefix_cache_capacity, self.prefix_cache_ram_enabled);
+        const cold_disk = coldLoadDisk(self.services.storage, owned.config, self.ssm_checkpoint_stride);
         if (comptime @import("builtin").is_test) owned.config.test_skip_warm = self.test_skip_warm;
         var req = LoadRequest{
             .entry = entry,
@@ -1609,14 +1613,7 @@ pub const Scheduler = struct {
             .load_vision = load_settings.coldLoadVision(owned.config, false),
             .warmup_eager = true,
             .kv_quant = self.kv_quant,
-            // Cold loads get the SAME prefix-cache configuration as the
-            // startup model — pre-plumbing these were (1, 0, stride 0),
-            // which silently degraded warm reuse after every model switch.
-            .prefix_cache_capacity = self.prefix_cache_capacity,
-            .prefix_cache_ram_enabled = self.prefix_cache_ram_enabled,
-            .prefix_cache_mem_bytes = self.prefix_cache_mem_bytes,
             .prefix_cache_mem_resolver = self.prefix_cache_mem_resolver,
-            .prefix_cache_disk_bytes = cold_disk.bytes,
             .prefix_cache_disk_resolver = self.prefix_cache_disk_resolver,
             .memory_budget_tenths = self.memory_budget_tenths,
             .ssd_budget_bytes = self.ssd_budget_bytes,
@@ -1873,9 +1870,6 @@ pub const Scheduler = struct {
             .drafter_block_size = 0,
             .kv_quant = null,
             .ctx_size_flag = 0,
-            .prefix_cache_capacity = 0,
-            .prefix_cache_ram_enabled = false,
-            .prefix_cache_mem_bytes = 0,
             .prefix_cache_mem_resolver = null,
             .prefix_cache_disk_resolver = null,
             .memory_budget_tenths = 0,
@@ -2073,10 +2067,6 @@ fn rearmCheckDue(sch: *const Scheduler) bool {
 fn cacheAttach(sch: *const Scheduler) prefix_attach.CacheAttach {
     return control_plane.cacheAttach(
         prefix_attach.CacheAttach,
-        sch.services.storage,
-        sch.prefix_cache_capacity,
-        sch.prefix_cache_ram_enabled,
-        sch.prefix_cache_mem_bytes,
         sch.prefix_cache_mem_resolver,
         sch.prefix_cache_disk_resolver,
         sch.ssm_checkpoint_stride,
@@ -2840,7 +2830,12 @@ fn publishLiveKvResidency(sch: *Scheduler) void {
     }
     // What the current model keeps between requests: a live slot of it bills that (`modelStateBytes`), else it is
     // here; the conversations it parks beside its running requests are here either way.
-    if (sch.current_model) |m| bytes += if (current_billed) sched.parkedBesideLive(m) else sched.parkedStateBytes(m);
+    // Models whose parked seats are accounted in the RAM prefix cache (`seats_ram_enabled`) publish them through
+    // `hot_bytes` instead so `/props` `processKvCacheBytes` (`hot_bytes + resident_live_kv_bytes`) never double-counts.
+    if (sch.current_model) |m| {
+        const seats_in_hot = if (m.prefix_cache) |*hc| hc.seats_ram_enabled else false;
+        if (!seats_in_hot) bytes += if (current_billed) sched.parkedBesideLive(m) else sched.parkedStateBytes(m);
+    }
     sch.resident_live_kv_bytes.store(bytes, .monotonic);
 }
 
@@ -6163,9 +6158,6 @@ fn coldLoadTestScheduler(reg: *ModelRegistry) Scheduler {
     sch.primary_model_dir = "";
     sch.ssm_checkpoint_stride = 0;
     sch.ssm_checkpoint_max = 0;
-    sch.prefix_cache_capacity = 0;
-    sch.prefix_cache_ram_enabled = false;
-    sch.prefix_cache_mem_bytes = 0;
     sch.prefix_cache_mem_resolver = null;
     sch.prefix_cache_disk_resolver = null;
     sch.expert_cache_fit_resolver = null;
@@ -8143,22 +8135,28 @@ test "two schedulers hold distinct Services and test seams without cross-talk" {
 
 test "coldLoadDisk with bills takes the SSD ask and the checkpoint stride the settings hold now, not the boot snapshot" {
     const server_state = @import("server_state.zig");
-    const saved = bills_policy.diskAsk();
-    defer server_state.setDiskAsk(saved.bytes, saved.source);
+    const saved_flag = server_state.prefix_cache_disk_flag;
+    const saved_srv = server_state.serverDiskCacheGb();
+    defer {
+        server_state.prefix_cache_disk_flag = saved_flag;
+        server_state.setServerDiskCacheGb(saved_srv);
+    }
+    server_state.prefix_cache_disk_flag = null;
 
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.services.storage = .{
-        .disk_ask = &bills_policy.diskAsk,
+        .disk_ask = &bills_policy.diskAskFor,
         .effective_ssm_stride = &bills_policy.effectiveSsmCheckpointStride,
     };
+    var cfg: model_mod.ModelConfig = .{};
 
-    server_state.setDiskAsk(0, .model_settings);
-    const off = coldLoadDisk(sch.services.storage, 256, 32, false);
+    server_state.setServerDiskCacheGb(0);
+    const off = coldLoadDisk(sch.services.storage, &cfg, 256);
     try testing.expectEqual(@as(u64, 0), off.bytes);
     try testing.expectEqual(@as(u32, 0), off.stride);
 
-    server_state.setDiskAsk(40 << 30, .model_settings);
-    const on = coldLoadDisk(sch.services.storage, 256, 32, false);
+    server_state.setServerDiskCacheGb(40);
+    const on = coldLoadDisk(sch.services.storage, &cfg, 256);
     try testing.expectEqual(@as(u64, 40 << 30), on.bytes);
     try testing.expectEqual(@as(u32, 256), on.stride);
 }

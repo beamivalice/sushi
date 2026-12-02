@@ -264,13 +264,13 @@ test "the default request bill at 1M tokens is the borrowed bill plus the decode
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
     config.num_attention_heads = 64;
-    const saved = .{ bills_server_state.prefix_cache_ram_enabled, bills_server_state.prefix_cache_disk_bytes };
+    const saved = .{ bills_server_state.prefix_cache_mem_flag, bills_server_state.prefix_cache_disk_flag };
     defer {
-        bills_server_state.prefix_cache_ram_enabled = saved[0];
-        bills_server_state.prefix_cache_disk_bytes = saved[1];
+        bills_server_state.prefix_cache_mem_flag = saved[0];
+        bills_server_state.prefix_cache_disk_flag = saved[1];
     }
-    bills_server_state.prefix_cache_ram_enabled = false;
-    bills_server_state.prefix_cache_disk_bytes = 20 << 30;
+    bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+    bills_server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
     const bill = bills.defaultRequestBill(&config);
     // dsv41-memory: 2.9 GB at 1M with the prefill borrowed (state, writer in flight, rings, x5/4, the decode cap), plus the
     // 1 GiB decode pool the ledger parks beside it.
@@ -287,14 +287,14 @@ test "with its decoder pools lendable, DeepSeek at --ssd-budget-gb 117 with DSpa
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
     config.num_attention_heads = 64;
-    const saved = .{ bills_server_state.prefix_cache_ram_enabled, bills_server_state.prefix_cache_disk_bytes };
+    const saved = .{ bills_server_state.prefix_cache_mem_flag, bills_server_state.prefix_cache_disk_flag };
     defer {
-        bills_server_state.prefix_cache_ram_enabled = saved[0];
-        bills_server_state.prefix_cache_disk_bytes = saved[1];
+        bills_server_state.prefix_cache_mem_flag = saved[0];
+        bills_server_state.prefix_cache_disk_flag = saved[1];
     }
     // The served default: no RAM tier, the SSD tier on, so restore points go to SSD as a prefill takes them.
-    bills_server_state.prefix_cache_ram_enabled = false;
-    bills_server_state.prefix_cache_disk_bytes = 20 << 30;
+    bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+    bills_server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
     const MB: u64 = 1 << 20;
     // The budget-100 boot on wired 124000 read a 122,170 MiB ceiling and 100,328 MiB active; 17 GiB more at 117.
     const ceiling: u64 = 122_170 * MB;
@@ -758,13 +758,13 @@ test "DeepSeek: a request at the advertised context is admitted at the readings 
     config.max_position_embeddings = 1_048_576;
     config.num_attention_heads = 64;
     config.expert_fill_peak_bytes = bills_policy.billedFillPeakBytes(&config, 9_911 << 20);
-    const saved = .{ bills_server_state.prefix_cache_ram_enabled, bills_server_state.prefix_cache_disk_bytes };
+    const saved = .{ bills_server_state.prefix_cache_mem_flag, bills_server_state.prefix_cache_disk_flag };
     defer {
-        bills_server_state.prefix_cache_ram_enabled = saved[0];
-        bills_server_state.prefix_cache_disk_bytes = saved[1];
+        bills_server_state.prefix_cache_mem_flag = saved[0];
+        bills_server_state.prefix_cache_disk_flag = saved[1];
     }
-    bills_server_state.prefix_cache_ram_enabled = false;
-    bills_server_state.prefix_cache_disk_bytes = 20 << 30;
+    bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+    bills_server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
     const MiB: u64 = 1 << 20;
     const GiB: u64 = 1 << 30;
     var bad: u32 = 0;
@@ -925,16 +925,16 @@ test "DeepSeek: a request's bill never falls as its prompt grows within a contex
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
     const launch = bills_server_state;
-    const saved = .{ launch.prefix_cache_ram_enabled, launch.ssm_checkpoint_stride };
+    const saved = .{ launch.prefix_cache_mem_flag, launch.ssm_checkpoint_stride };
     defer {
-        launch.prefix_cache_ram_enabled = saved[0];
+        launch.prefix_cache_mem_flag = saved[0];
         launch.ssm_checkpoint_stride = saved[1];
     }
     launch.ssm_checkpoint_stride = 2048;
     var falls: u32 = 0;
     for ([_]bool{ false, true }) |engine| for ([_]bool{ false, true }) |ram| for ([_]u64{ 2048, 8192 }) |chunk| for ([_]u64{ 9_000, 131_072, 1_000_000 }) |ctx| {
         config.cooler.for_test = engine;
-        launch.prefix_cache_ram_enabled = ram;
+        launch.prefix_cache_mem_flag = .{ .enabled = ram, .bytes = if (ram) launch.PREFIX_CACHE_MEM_DEFAULT else 0, .source = .flag };
         config.pinned_context = @intCast(ctx);
         var prev: u64 = 0;
         var p: u64 = 1;

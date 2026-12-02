@@ -1850,23 +1850,20 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
     pack.streamed.overrides.max_concurrent = 4;
     pack.streamed.max_concurrent = 4;
 
-    const saved_disk = bills_server_state.prefix_cache_disk_bytes;
-    const saved_ram = bills_server_state.prefix_cache_ram_enabled;
-    const saved_cap = bills_server_state.prefix_cache_capacity;
+    const saved_disk = bills_server_state.prefix_cache_disk_flag;
+    const saved_ram = bills_server_state.prefix_cache_mem_flag;
     const saved_stride = bills_server_state.ssm_checkpoint_stride;
     const saved_min_chunk = settings_resolve.launch.prefill_chunk_min;
     defer {
-        bills_server_state.prefix_cache_disk_bytes = saved_disk;
-        bills_server_state.prefix_cache_ram_enabled = saved_ram;
-        bills_server_state.prefix_cache_capacity = saved_cap;
+        bills_server_state.prefix_cache_disk_flag = saved_disk;
+        bills_server_state.prefix_cache_mem_flag = saved_ram;
         bills_server_state.ssm_checkpoint_stride = saved_stride;
         settings_resolve.launch.prefill_chunk_min = saved_min_chunk;
     }
 
     // 1. Enable SSD-first tier with max_concurrent=4 so heldPointsBill > 0 (committed on `bill.host` at seal).
-    bills_server_state.prefix_cache_disk_bytes = 64 * GiB;
-    bills_server_state.prefix_cache_ram_enabled = false;
-    bills_server_state.prefix_cache_capacity = 4;
+    bills_server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 64 * GiB, .source = .flag };
+    bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
     bills_server_state.ssm_checkpoint_stride = 8192;
     settings_resolve.launch.prefill_chunk_min = null;
 
@@ -2088,8 +2085,8 @@ test "bill pin: the machine-limit arithmetic" {
     got.add(bills_machine.wireLimitMbFor(100 * fixtures.pin_gib));
     got.add(rowSsdBudgetGb(96 * fixtures.pin_gib, 80));
     got.add(rowSsdBudgetGb(0, 80));
-    got.add(bills_policy.effectiveSsmCheckpointStride(256, 32, false, 4 * fixtures.pin_gib));
-    got.add(bills_policy.effectiveSsmCheckpointStride(256, 0, true, 4 * fixtures.pin_gib));
+    got.add(bills_policy.effectiveSsmCheckpointStride(256, false, 4 * fixtures.pin_gib));
+    got.add(bills_policy.effectiveSsmCheckpointStride(256, false, 0));
     try fixtures.pinEq("machineLimits", &.{
         32212254720, 107374182400, 124755378176, 95563022336, 0,          107374182400, 118111600640, 1,
         0,           92160,        1073741824,   1480589312,  650117120,  32212254720,  96636764160,  0,

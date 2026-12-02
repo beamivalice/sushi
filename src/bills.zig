@@ -291,7 +291,7 @@ pub fn ssdFirstBudgetForLoad(
     quiet: bool,
 ) ?u64 {
     // The predicate, shared with the spill site: without a disk tier the mode's floor would be RAM the server cannot use.
-    if (launch_state.prefix_cache_capacity == 0 or !prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), launch_state.prefix_cache_ram_enabled)) return null;
+    if (!prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config))) return null;
     const budget = bills_policy.ssdFirstPrefixCacheMem(
         requested,
         ceiling,
@@ -302,7 +302,7 @@ pub fn ssdFirstBudgetForLoad(
     // Publish the cache's cost BEYOND the live session, not the whole budget: `budget` includes
     // `ctx_kv`, and `computeMemoryContext` subtracts the published figure, so publishing the
     // whole would bill the session twice and halve the auto-context.
-    bills_policy.publishResolvedPrefixCacheMem(budget -| ctx_kv);
+    config.prefix_cache.setResolvedRamBytes(budget -| ctx_kv);
     // The idle allowance, handed to the cache for `spillIdleEntries` to enforce.
     idle_out.* = budget -| ctx_kv;
     // On this arch `--prefix-cache-mem` is the idle allowance, not the whole cache; say so once.
@@ -328,7 +328,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     // A load on the ledger: what its RAM tier keeps is what the model parks on the ledger's lines, which admission
     // releases before a request that does not fit beside it (`static_bill.admit`); the ask stands as given.
     if (config.static_ledger != null) {
-        bills_policy.publishResolvedPrefixCacheMem(requested);
+        config.prefix_cache.setResolvedRamBytes(requested);
         return requested;
     }
     // Arch gate: the budget resolver changed three inputs at once (static ceiling, the
@@ -343,7 +343,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
             ctx_tokens +| bills_policy.slotRingBytes(config, kv_bits);
         // Context sizing and the chunk pin read the raw ask, so neither moves with this one.
         const one = bills_mlx.oneSessionFor(config, kv_bits, ceiling, active_mem, bills_policy.pageCacheClaims(), ctx_tokens, chunk);
-        const ask = bills_policy.defaultPrefixCacheAskFor(config, requested, launch_state.prefix_cache_mem_source != .default, one.ask());
+        const ask = bills_policy.defaultPrefixCacheAskFor(config, requested, bills_policy.ramAskFor(config).explicit(), one.ask());
         const clamped = bills_policy.clampedPrefixCacheMem(
             ask,
             ceiling,
@@ -351,7 +351,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
             ctx_kv,
             bills_mlx.prefillTransientReserve(config, kv_bits, chunk),
         );
-        bills_policy.publishResolvedPrefixCacheMem(clamped);
+        config.prefix_cache.setResolvedRamBytes(clamped);
         if (revise.quiet) return clamped;
         if (ask != requested) bills_policy.logOneSessionAsk(ask, ctx_tokens, one);
         if (ask > 0 and clamped < ask) {
@@ -377,7 +377,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     const ctx_tokens = bills_mlx.ramFirstContextForLoad(config, kv_bits, active_mem, pinned);
     // Static ceiling, not the live one: the budget must be reproducible boot to boot.
     const one = bills_mlx.oneSessionFor(config, kv_bits, planning, active_mem, bills_policy.pageCacheClaims(), ctx_tokens, bills_ledger.clampReserveWidth(config, pinned));
-    const ask = bills_policy.defaultPrefixCacheAskFor(config, requested, launch_state.prefix_cache_mem_source != .default, one.ask());
+    const ask = bills_policy.defaultPrefixCacheAskFor(config, requested, bills_policy.ramAskFor(config).explicit(), one.ask());
     const plan = bills_mlx.planHotCache(
         config,
         kv_bits,
@@ -388,7 +388,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
         ask,
         pinned,
     );
-    bills_policy.publishResolvedPrefixCacheMem(plan.budget);
+    config.prefix_cache.setResolvedRamBytes(plan.budget);
     if (revise.quiet) return plan.budget;
     // With no declared limit, say so when free RAM binds below the working set right now, but do not shrink the budget.
     const runtime: u64 = bills_machine.currentGpuMemoryCeiling(active_mem);
@@ -417,7 +417,7 @@ pub fn diskContextForLoad(config: *model_mod.ModelConfig) u64 {
 pub fn prefixCacheDiskForLoad(config: *model_mod.ModelConfig, dir: []const u8, held: u64, quiet: bool) ?disk_placement.DefaultDiskBudget {
     const kv_bits = bills_policy.defaultKvBits(config);
     const bpt = bills_policy.diskBytesPerToken(config, kv_bits);
-    const ask = bills_policy.diskAsk();
+    const ask = bills_policy.diskAskFor(config);
     const ctx = if (ask.explicit()) 0 else diskContextForLoad(config);
     // An unreadable volume is no reason to refuse: the tier re-checks before every store.
     const free: u64 = if (disk_placement.volumeSpaceNear(dir)) |v| v.free else std.math.maxInt(u64);

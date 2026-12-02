@@ -645,7 +645,7 @@ All four routes sit behind `--api-key` like the other admin routes, and a reques
   flag's own syntax such as `512MB`, `source` `flag|file|default`, `locked`; the size also carries `effective_bytes`, the
   largest running tier's cap or, with none running, the ask; `ask_bytes`, the number the next load starts from; `default_bytes`, the size an unset key asks for (a load may
   take less to fit its context or the free space); and
-  `running_tiers`, `[{model, cap_bytes, used_bytes}]`), `gpu_limit` (null when the RAM is unknown: `total_ram_bytes`;
+  `running_tiers`, `[{model, cap_bytes, used_bytes}]`), `server.prefix_cache_mem_gb` (`file` 0..512 with `max_decimals: 1` or null, `flag` when `--prefix-cache-mem` pins it, `source`, `locked`, `ask_bytes`, `default_bytes: 0`, `min: 0`, `max: 512`, `max_decimals: 1`, `applies`: `"applies at each model's next load; a model's own value outranks it"`), `gpu_limit` (null when the RAM is unknown: `total_ram_bytes`;
   `iogpu_mb`, `global_user_wire_bytes`, `user_wire_bytes`, the three sysctls as they read on this request, `iogpu_mb` 0 =
   the macOS default; `in_use_mb`, the GPU limit this process read at start; `standard_mb`, the RAM less 4 GiB; `command`,
   the one `sudo sysctl` line that sets all three to it; `applies`), the
@@ -680,10 +680,7 @@ All four routes sit behind `--api-key` like the other admin routes, and a reques
   folder a 400 naming why (`models_dir: <the picker's reason>`), an unknown model a 404, a settings file that is not a JSON object a 409; every key is checked before anything
   is written, and the write is a temp file plus rename (through a symlinked settings file, to its target; a model section is found
   without regard to a trailing slash in its key). A key a launch flag pins is still written (it applies at a start
-  without the flag) and reported with the flag's source. Per-model keys are stamped at load, so they apply at the model's next
-  load (the page offers the reload). `prefix_cache_disk_gb` reaches the running tiers at once (the tier re-derives its budget
-  and evicts down to it) and every later load, cold loads included; the answer says "applied to the running tiers" only
-  when a tier was resized, else "applies at the next model load"; 0 and removal apply at the next load. `models_dir`
+  without the flag) and reported with the flag's source; `--prefix-cache-disk` and `--prefix-cache-mem` lock both the `server` key and every model's own key. Per-model keys include `prefix_cache_disk_gb` (whole GiB `0..1048576`; `0` = SSD off, `null` = inherit `server.prefix_cache_disk_gb`) and `prefix_cache_mem_gb` (`0..512`, `max_decimals: 1`; `0` = RAM off, `null` = inherit `server.prefix_cache_mem_gb`), stamped at load so they apply at the model's next load (the page offers the reload). Saving `server.prefix_cache_disk_gb` (> 0, unlocked) resizes running tiers that inherit from the server at once (skipping loaded models with an explicit per-model `prefix_cache_disk_gb`), and every later load, cold loads included; the answer says "applied to the running tiers" only when a tier was resized, else "applies at the next model load"; 0 and removal apply at the next load. Saving `<model>.prefix_cache_disk_gb` (unlocked) on a loaded model with an active `DiskTier` (`namespace != 0`) and positive effective disk ask resizes that model's `DiskTier` immediately (`applied.model: "applied to the running tier"`) and updates its in-memory config override so no reload is needed; `0 <-> >0` transitions and `prefix_cache_mem_gb` edits apply at the model's next load. `models_dir`
   triggers a rescan that adds the folder's models, also on a `--model`-only server, and says how many added (a rescan
   also drops an unheld model whose folder is gone; the boot discovery follows it at the next start).
 - The page shows both in its **Models** (`/models`: a list with a detail form per model: size, load/unload, settings, a

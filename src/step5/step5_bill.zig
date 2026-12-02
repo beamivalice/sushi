@@ -186,14 +186,9 @@ pub fn joinedRowsCap(config: *const model_mod.ModelConfig) u64 {
 
 /// SSD write-through copy permit for restore points (0 when off or RAM prefix cache is active).
 pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
-    const base = bills_policy.effectiveSsmCheckpointStride(
-        server_state.ssm_checkpoint_stride,
-        server_state.prefix_cache_capacity,
-        server_state.prefix_cache_ram_enabled,
-        bills_policy.diskBytesFor(config),
-    );
+    const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
-    if (stride == 0 or server_state.prefix_cache_ram_enabled or bills_policy.diskBytesFor(config) == 0) return 0;
+    if (stride == 0 or bills_policy.ramTierOn(config) or bills_policy.diskBytesFor(config) == 0) return 0;
     return server_state.disk_writer_permit_bytes;
 }
 
