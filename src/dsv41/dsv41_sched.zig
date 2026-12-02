@@ -893,7 +893,13 @@ pub fn writeThrough(
 ) bool {
     _ = entry_id;
     const dsv = arch_handle.trunk(slot.model.handle orelse return false).arch_state.dsv41.model orelse return false;
-    if (skipLoopCdPrefix(dsv, slot)) return true;
+    if (skipLoopCdPrefix(dsv, slot)) {
+        // Nothing is staged, but a point at or past `MIN_PERSIST_TOKENS` was captured sharing the request's own row
+        // buffers (`captureShared`): it goes now, as `writeThroughChain` releases it, or the next chunk's append copies
+        // every shared buffer inside its plan's wide band and the forward fails `PlanEscape`.
+        for (cps) |*cp| cp.release();
+        return true;
+    }
     const lent = lendSlot(slot);
     defer if (lent) |l| l.end();
     hc.commit_restored = slot.restored_disk;
@@ -980,12 +986,16 @@ test "a non-thinking DeepSeek slot under armed LoopCD-Hidden bypasses prefix res
     try std.testing.expect(sched.restoreTarget(&slot, &xfm) == null);
     try std.testing.expect(slot.exec_phase.prefilling.skip_prefix_cache);
 
-    // 2. writeThrough returns true (no-op) without touching prefix cache or live points.
+    // 2. writeThrough returns true without touching prefix cache or live points, and releases every point the prefill
+    //    captured sharing the request's rows (a held one makes the next chunk copy them inside its wide band: PlanEscape).
     var hc = prefix_cache.HotPrefixCache.init(gpa, 1 << 20);
     defer hc.deinit();
     var entry_id: ?u64 = null;
     const prompt = [_]u32{ 1, 2, 3, 4 };
-    try std.testing.expect(writeThrough(&hc, &slot, &entry_id, &prompt, .{}, &.{}, true, undefined));
+    var wt_cps = [_]transformer.SSMCheckpoint{ .{ .pos = 2, .layers = try gpa.alloc(@import("../ssm_cache.zig").SSMCacheEntrySnapshot, 0) }, .{ .pos = 4, .layers = try gpa.alloc(@import("../ssm_cache.zig").SSMCacheEntrySnapshot, 0) } };
+    defer for (&wt_cps) |*cp| cp.deinit(gpa);
+    try std.testing.expect(writeThrough(&hc, &slot, &entry_id, &prompt, .{}, &wt_cps, true, undefined));
+    for (&wt_cps) |*cp| try std.testing.expect(cp.isReleased());
     try std.testing.expectEqual(@as(usize, 0), hc.entries.items.len);
     try std.testing.expect(!dsv41_prefix.liveOf(&hc).ready);
 

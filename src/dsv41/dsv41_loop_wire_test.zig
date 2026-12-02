@@ -16,6 +16,9 @@ const model_weights = @import("../model_weights.zig");
 const kv_cache = @import("../kv_cache.zig");
 const cooler_side = @import("../cooler_side.zig");
 const test_support = @import("../test_support.zig");
+const model_registry = @import("../model_registry.zig");
+const prefix_cache = @import("../prefix_cache.zig");
+const sched = @import("../arch/sched.zig");
 const exl3 = @import("sushi_exl3");
 
 const arch = @import("arch.zig");
@@ -28,6 +31,7 @@ const dsv41_model = @import("dsv41_model.zig");
 const dsv41_pipelines = @import("dsv41_pipelines.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
+const dsv41_sched = @import("dsv41_sched.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_store = @import("dsv41_store.zig");
@@ -1031,4 +1035,72 @@ test "dsv41 loop wire: D97 sealed plans warm with 0 late pipelines, 0 PlanEscape
     }
     // Zero late pipelines compiled after warm/seal!
     try testing.expectEqual(pipelines_sealed, core.pipelines);
+}
+
+test "dsv41 loop wire: a non-thinking request under armed LoopCD releases its shared prefill point at write-through, so the next sealed wide chunk copies no row buffer (0 PlanEscape) (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+
+    var tiny_cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_skip_wt", &tiny_cfg, .{});
+    defer gpa.free(exp_dir);
+
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.35 }, false, true);
+    defer srv.deinit();
+    const m = srv.model();
+    try testing.expect(m.loop.?.cdArmed());
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 128);
+
+    const plans = try dsv41_plan.record(m, gpa, reach, 24, 0);
+    m.plans = plans;
+    try dsv41_plan.makeArena(m, plans);
+    try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
+    try dsv41_warm.warmKernelsFor(m, .all);
+    _ = try m.ensurePlaceholder();
+
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+    try dsv41_model.reserveNew(m, reach);
+
+    var ids: [40]u32 = undefined;
+    for (&ids, 0..) |*t, i| t.* = @intCast(1 + 4 * i);
+    {
+        const lg = try dsv41_plan.wide(m, ids[0..20], .last, null);
+        _ = mlx.mlx_array_free(lg);
+    }
+
+    // A prefill point past `MIN_PERSIST_TOKENS` with write-through armed shares the request's rows (`captureShared`).
+    var cps = [1]trunk_mod.SSMCheckpoint{try dsv41_prefix.captureShared(gpa, m, 20)};
+    defer cps[0].deinit(gpa);
+
+    // The serving pool is sealed: an ask the wide chunk keeps past its band is `PlanEscape`.
+    const pool_was = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(pool_was) catch {};
+
+    var xfm = test_support.testTrunk("deepseek_v41");
+    var lm: model_registry.LoadedModel = undefined;
+    var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" });
+    slot.enable_thinking = false;
+    xfm.arch_state.dsv41.model = m;
+    var hc = prefix_cache.HotPrefixCache.init(gpa, 1 << 20);
+    defer hc.deinit();
+    var entry_id: ?u64 = null;
+    try testing.expect(dsv41_sched.writeThrough(&hc, &slot, &entry_id, ids[0..20], .{}, &cps, false, dsv41_model.stateStream(m)));
+    try testing.expect(cps[0].isReleased());
+    try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
+
+    {
+        const lg = try dsv41_plan.wide(m, ids[20..40], .last, null);
+        defer _ = mlx.mlx_array_free(lg);
+        _ = try evalSlice(lg);
+    }
+    try testing.expectEqual(@as(usize, 40), (try dsv41_model.currentState(m)).?.n);
 }

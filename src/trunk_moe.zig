@@ -466,7 +466,7 @@ pub fn moeVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const Moe
     var routed = mw.*;
     routed.shared_expert_gate = .absent;
     routed.shared_gate_vec = .{ .ctx = null };
-    const joined_sum = try self.moeMLP2WithRouter(joined_input, joined_input, &routed, joined_router, true, null, null);
+    const joined_sum = try moeMLP2WithRouterMode(self, joined_input, joined_input, &routed, joined_router, true, true, null, null);
     defer _ = mlx.mlx_array_free(joined_sum);
     var widths: [MAX_BATCH_ROWS]c_int = undefined;
     for (inputs, 0..) |input, i| widths[i] = mlx.getShape(input)[1];
@@ -1108,6 +1108,13 @@ pub fn moeMLP2(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx.mlx_array
 }
 
 pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx.mlx_array, mw: *const MoeMlpWeights, router_override: ?mlx.mlx_array, skip_shared: bool, stream_ctx: ?MoeStreamCtx, routing_override: ?MoeRoutingOverride) !mlx.mlx_array {
+    return moeMLP2WithRouterMode(self, router_x, expert_x_in, mw, router_override, skip_shared, false, stream_ctx, routing_override);
+}
+
+/// `moeMLP2WithRouter` stating whether `expert_x` is joined decode/verify rows (`moeVerifyRows`, a loop LoRA's
+/// `moeRowsWithLora`): only those take the decode-width expert kernels and grouped verify features at any row count.
+/// A router override with the shared expert skipped is no such claim: a loop LoRA's wide prefill passes both.
+pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx.mlx_array, mw: *const MoeMlpWeights, router_override: ?mlx.mlx_array, skip_shared: bool, verify_rows: bool, stream_ctx: ?MoeStreamCtx, routing_override: ?MoeRoutingOverride) !mlx.mlx_array {
     const cfg = &self.config;
     // DIAGNOSTIC (SUSHI_DISPATCH_PROBE=N): inject N extra small
     // elementwise kernels per MoE layer and read the slope. Multiplying by
@@ -1272,7 +1279,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             };
             return moeExl3(self, expert_x, mw, inds, norm_scores, false, down, logit);
         }
-        const y = try moeExl3(self, expert_x, mw, inds, norm_scores, skip_shared and router_override != null, if (fold_shared) shared else null, null);
+        const y = try moeExl3(self, expert_x, mw, inds, norm_scores, verify_rows, if (fold_shared) shared else null, null);
         if (moeDumpDir() != null) {
             moeDumpTensor(self.s, "y", forward_diag.moe_dump_layer, y);
         }
@@ -1344,7 +1351,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     var moe_reduced = false;
     var cost_arm: u8 = 4;
 
-    const grouped_rows = skip_shared and router_override != null and B == 1 and S >= 2 and S <= 128 and moeRowsFusedEnabled() and !arch_kernels.moeStandin().moe_gateup and !arch_kernels.moeStandin().moe_down;
+    const grouped_rows = verify_rows and B == 1 and S >= 2 and S <= 128 and moeRowsFusedEnabled() and !arch_kernels.moeStandin().moe_gateup and !arch_kernels.moeStandin().moe_down;
     if (imx == null and (grouped_rows or moeDecodeDispatchArm(B, S, K) == .rows) and
         useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
         try moeDecodeGatherQmvRows(self, &down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S))
@@ -1363,7 +1370,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         defer _ = mlx.mlx_array_free(flat_inds);
         try mlx.check(mlx.mlx_reshape(&flat_inds, inds, &flat_shape, 1, self.s));
 
-        const route_pack = if (self.verifyFeatureEnabled(.routing, skip_shared, B, S)) try verifyRoutePack(self.s, flat_inds, K) else null;
+        const route_pack = if (self.verifyFeatureEnabled(.routing, verify_rows, B, S)) try verifyRoutePack(self.s, flat_inds, K) else null;
         var inv_order = if (route_pack) |value| value.inverse else mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(inv_order);
         var sorted_inds = if (route_pack) |value| value.sorted else mlx.mlx_array_new();
@@ -1400,7 +1407,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         defer if (indexed_lhs.ctx != null) {
             _ = mlx.mlx_array_free(indexed_lhs);
         };
-        const input_view = if (self.verifyFeatureEnabled(.routing, skip_shared, B, S) and
+        const input_view = if (self.verifyFeatureEnabled(.routing, verify_rows, B, S) and
             gate_qp.bits == 4 and up_qp.bits == 4 and gate_qp.group_size == 64 and up_qp.group_size == 64 and
             gate_qp.mode == .affine and up_qp.mode == .affine and
             mlx.getShape(mw.switch_gate_w)[0] == mlx.getShape(mw.switch_up_w)[0])
@@ -1460,7 +1467,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             );
 
             const fused_down = if (imx == null and self.config.hidden_act == .silu and self.closures.geglu == null and
-                !self.verifyFeatureEnabled(.down_reduce, skip_shared, B, S) and
+                !self.verifyFeatureEnabled(.down_reduce, verify_rows, B, S) and
                 mw.switch_down_s.ctx != null and mlx.streamIsGpu(self.s))
                 try fusedSortedExpertDown(self.s, &gate_out_3d, &up_out_3d, sorted_inds, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, down_qp)
             else
@@ -1491,7 +1498,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 var act_exp = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(act_exp);
                 try mlx.check(mlx.mlx_expand_dims(&act_exp, expert_act, -2, self.s));
-                const paired = if (self.verifyFeatureEnabled(.down_reduce, skip_shared, B, S) and down_qp.bits == 4 and down_qp.group_size == 64 and down_qp.mode == .affine)
+                const paired = if (self.verifyFeatureEnabled(.down_reduce, verify_rows, B, S) and down_qp.bits == 4 and down_qp.group_size == 64 and down_qp.mode == .affine)
                     try verifyExpertReuse(self.s, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, sorted_inds)
                 else
                     null;
@@ -1513,7 +1520,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         defer _ = mlx.mlx_array_free(down_squeezed);
         try mlx.check(mlx.mlx_squeeze(&down_squeezed, down_3d, self.s)); // [N, hidden]
 
-        const fused_sum = if (self.verifyFeatureEnabled(.down_reduce, skip_shared, B, S))
+        const fused_sum = if (self.verifyFeatureEnabled(.down_reduce, verify_rows, B, S))
             try verifyExpertReduce(self.s, down_squeezed, inv_order, norm_scores)
         else
             null;

@@ -930,6 +930,81 @@ test "exl3 MoE answers the shared-expert standin with the routed sum" {
     }
 }
 
+test "exl3 loop LoRA MoE: a router + shared-expert LoRA wide prefill keeps the prefill expert kernels; only joined rows run as verify rows" {
+    // A loop LoRA's wide prefill passes a router override AND skips the shared expert (its LoRA path runs it), which
+    // once read as joined verify rows: every one of a 4096-row chunk's rows took the one-row decode kernel.
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was_engine = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_engine);
+    const prev_st = qwen4_common.qwen4_standin_override;
+    defer qwen4_common.qwen4_standin_override = prev_st;
+    qwen4_common.qwen4_standin_override = .{};
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const gpu = mlx.gpuStream();
+    const rows: usize = expert_exl3_kernels.DECODE_ROWS_MAX * 2 + 8;
+    var h = try Exl3MoeHarness.initDtype(a, gpu, rows, 97, .bfloat16);
+    defer h.deinit();
+    h.xfm.allocator = t.allocator;
+    const es = mlx.engine.stream();
+    h.xfm.s = es;
+    defer h.xfm.s = gpu;
+
+    const D: c_int = @intCast(Exl3MoeHarness.dim);
+    const E: c_int = @intCast(Exl3MoeHarness.E);
+    const r: c_int = 4;
+    const Mk = struct {
+        fn bf16(st: mlx.mlx_stream, data: []const f32, shape: []const c_int) !mlx.mlx_array {
+            const host = mlx.engine.enter(st);
+            defer host.end();
+            const f = try mlx.newData(data.ptr, shape, .float32);
+            defer _ = mlx.mlx_array_free(f);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, f, .bfloat16, st));
+            try mlx.check(mlx.mlx_array_eval(out));
+            return out;
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(97);
+    const a_host = try a.alloc(f32, @intCast(3 * r * D));
+    for (a_host) |*v| v.* = (prng.random().float(f32) * 2 - 1) * 0.05;
+    const zeros = try a.alloc(f32, @intCast(r * D));
+    @memset(zeros, 0);
+    // One stacked down-projection on `x` for the router and the shared expert's gate/up; zero ups keep the sum exact.
+    var lora: qwen4_common.LayerLoraGpu = .{};
+    defer lora.deinit();
+    lora.moe_in_a_t = try Mk.bf16(es, a_host, &.{ 3 * r, D });
+    lora.moe_gate = .{ .b = try Mk.bf16(es, zeros[0..@intCast(r * E)], &.{ r, E }), .rank = r, .r_off = 0 };
+    lora.shared_gate = .{ .b = try Mk.bf16(es, zeros, &.{ r, D }), .rank = r, .r_off = r };
+    lora.shared_up = .{ .b = try Mk.bf16(es, zeros, &.{ r, D }), .rank = r, .r_off = 2 * r };
+    try t.expect(lora.moe_gate.present() and lora.hasSharedMoe());
+
+    const was = trunk_mod.mtp_verify_expert_rows_calls;
+    const wide = try qwen4_moe.moeMlpWithLora(&h.xfm, h.x, &h.mw, null, &lora);
+    defer _ = mlx.mlx_array_free(wide);
+    try mlx.check(mlx.mlx_array_eval(wide));
+    try t.expectEqual(was, trunk_mod.mtp_verify_expert_rows_calls);
+
+    var parts: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+    defer for (parts) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    try mlx.check(mlx.mlx_slice(&parts[0], h.x, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 3, D }, 3, &[_]c_int{ 1, 1, 1 }, 3, gpu));
+    try mlx.check(mlx.mlx_slice(&parts[1], h.x, &[_]c_int{ 0, 3, 0 }, 3, &[_]c_int{ 1, 5, D }, 3, &[_]c_int{ 1, 1, 1 }, 3, gpu));
+    for (parts) |p| try mlx.check(mlx.mlx_array_eval(p));
+    const joined = try qwen4_moe.moeRowsWithLora(&h.xfm, &parts, &h.mw, &lora);
+    defer {
+        for (joined) |v| _ = mlx.mlx_array_free(v);
+        t.allocator.free(joined);
+    }
+    for (joined) |v| try mlx.check(mlx.mlx_array_eval(v));
+    try t.expectEqual(was + 1, trunk_mod.mtp_verify_expert_rows_calls);
+}
+
 test "exl3 resident decode folds the shared-expert gate tail into the finish reduce" {
     const t = std.testing;
     const s = mlx.gpuStream();

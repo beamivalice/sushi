@@ -205,13 +205,15 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "mtp window", if (config.mtp_expert_quant) |m| @backingInt(m.window) else 0xff },  .{ "mtp table", if (config.mtp_expert_quant) |m| m.table orelse 0xff else 0xff },
         .{ "mtp rate", if (config.mtp_expert_quant) |m| m.rate.n else 0 },                    .{ "mtp tile order", if (config.mtp_expert_quant) |m| @backingInt(m.tile_order) else 0xff },
     }) |f| d.addInt(f[0], f[1]);
-    if (config.loop.active) {
+    // The loop as the launch asked for it: the scope is read before `qwen4_loop_rt.loadForConfig` makes it active, and
+    // reads the same once it is, so a stock and a looped load of one pack never share a manifest or a warm marker.
+    const lp = config.loop;
+    if (lp.spec.isRequested() or lp.active) {
         d.addInt("loop active", 1);
-        d.addInt("loop depth", config.loop.depth);
-        d.addInt("loop trained", config.loop.trained_passes);
-        d.addInt("loop cd omega", @as(u32, @bitCast(config.loop.cd_omega)));
-        d.addInt("loop cd ref", @backingInt(config.loop.cd_ref));
-        if (config.loop.spec.dir) |ldir| d.add("loop dir", ldir);
+        d.addInt("loop depth", lp.spec.depth orelse 0);
+        d.addInt("loop cd omega", @as(u32, @bitCast(lp.spec.cd_omega)));
+        d.addInt("loop cd ref", @backingInt(lp.spec.cd_ref));
+        if (lp.spec.dir) |ldir| d.add("loop dir", ldir);
     }
     @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
     return d.hex();
@@ -423,6 +425,37 @@ pub const memory_bill = struct {
         use.qwen_gdn_16 = state.gdn_f32 == false;
     }
 };
+
+test "qwen4 coolerPipelineScope keys a looped load apart from stock before the loop loads, and the same after" {
+    const base: Config = .{ .model_type = "qwen4_exp", .num_hidden_layers = 4, .hidden_size = 256, .num_experts = 8 };
+    const specs = [_]@import("../loop_spec.zig").LoopSpec{
+        .{},
+        .{ .enabled = true, .dir = "/loops/default_t2", .depth = 2 },
+        .{ .enabled = true, .dir = "/loops/default_t2", .depth = 3 },
+        .{ .enabled = true, .dir = "/loops/default_t2", .cd_omega = 0.3, .cd_omega_given = true },
+        .{ .enabled = true, .dir = "/loops/other", .depth = 2 },
+    };
+    var keys: [specs.len][16]u8 = undefined;
+    for (specs, &keys) |spec, *key| {
+        var cfg = base;
+        cfg.loop.spec = spec;
+        // `model_load.beginPipelinesAsync` reads the scope here: no loop is active yet.
+        try std.testing.expect(!cfg.loop.active);
+        key.* = coolerPipelineScope(&cfg);
+        // The loaded loop leaves the key as the load began it (the manifest the warm writes is the one it read).
+        if (spec.isRequested()) {
+            cfg.loop.active = true;
+            cfg.loop.depth = spec.depth orelse 2;
+            cfg.loop.trained_passes = 3;
+            cfg.loop.cd_omega = spec.cd_omega;
+            try std.testing.expectEqualSlices(u8, key, &coolerPipelineScope(&cfg));
+        }
+    }
+    for (keys, 0..) |a, i| for (keys[i + 1 ..]) |b| try std.testing.expect(!std.mem.eql(u8, &a, &b));
+    // Stock and looped warm markers follow their scopes apart.
+    const kv = @import("../kv_quant.zig").KVQuantConfig.engine_default;
+    try std.testing.expect(!std.mem.eql(u8, &trunkWarmMarker(keys[0], kv), &trunkWarmMarker(keys[1], kv)));
+}
 
 test "a model stamped as qwen4 is dispatched to qwen4" {
     const tag = registry.ofModelType(model_types[0]) orelse return;
