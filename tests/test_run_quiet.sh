@@ -20,7 +20,7 @@ PORT="${1:-11321}"
 
 if [ ! -x "$BIN" ]; then
     echo "SKIP: $BIN not found — build first: zig build -Doptimize=ReleaseFast"
-    exit 0
+    exit 3
 fi
 
 SCRATCH=$(mktemp -d)

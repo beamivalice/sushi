@@ -36,11 +36,11 @@ check() {
 
 if [ ! -d "$MODEL" ]; then
     echo "SKIP: model dir not found: $MODEL"
-    exit 0
+    exit 3
 fi
 if [ ! -x "$BINARY" ]; then
     echo "SKIP: binary not found: $BINARY (build with: zig build -Doptimize=ReleaseFast)"
-    exit 0
+    exit 3
 fi
 
 if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN | grep -q LISTEN; then

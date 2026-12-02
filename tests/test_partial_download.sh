@@ -21,7 +21,7 @@ set -u
 BIN="${SUSHI_BIN:-./zig-out/bin/sushi}"
 if [ ! -x "$BIN" ]; then
     echo "SKIP: $BIN not found — build first: zig build -Doptimize=ReleaseFast"
-    exit 0
+    exit 3
 fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 

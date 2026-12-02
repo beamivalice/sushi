@@ -5,7 +5,6 @@
 //! input is the previous layer's output through the new trunk and the pack's experts (`Capture.stqLayer`). What a
 //! 128 trellis tile cannot hold (the GDN `a` and `b` gates, the hyper-connection mixes) stays as the pack stores it.
 const std = @import("std");
-const io_util = @import("mlx_host").io_util;
 const api = @import("sushi_exl3");
 const capture_mod = @import("capture.zig");
 const driver = @import("driver.zig");
@@ -195,21 +194,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, cap: *captur
     }
     if (!exists(io, base, trunk_mod.head_shard)) return error.TrunkBaseUnsupported;
 
-    try io_util.makeDirPath(io, opts.out_dir);
-    var out = try cwd.openDir(io, opts.out_dir, .{ .iterate = true });
+    var out = try pack.openOutputDir(io, opts.out_dir, opts.resuming);
     defer out.close(io);
-    var empty = true;
-    {
-        var it = out.iterate();
-        empty = (try it.next(io)) == null;
-    }
-    if (!empty and !opts.resuming) return error.OutputNotEmpty;
     const key = try policyKey(allocator, opts, served.config);
     defer allocator.free(key);
-    if (empty) {
+    if (!opts.resuming) {
         try writeProgress(allocator, io, out, .{ .policy = key });
     } else {
-        if (exists(io, out, "config.json")) return error.ResumePackComplete;
         const raw = out.readFileAlloc(io, progress_name, allocator, .limited(1 << 20)) catch return error.ResumeNothingToResume;
         defer allocator.free(raw);
         const stored = std.json.parseFromSlice(Progress, allocator, raw, .{}) catch return error.ResumeNothingToResume;

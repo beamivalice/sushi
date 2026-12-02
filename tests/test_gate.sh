@@ -96,7 +96,7 @@ git_status=$([ -z "$gs_out" ] && echo clean || echo "dirty:$gs_out")
 echo "zig $step $PWD mlx_src=$mlx_src git_status=$git_status QWEN4_STQ_TINY=${QWEN4_STQ_TINY:-unset} DSV41_EPI_TINY=${DSV41_EPI_TINY:-unset} args=$*" >> "$STUB_CALLS"
 if [ "$step" = build ]; then touch "$STUB_CALLS.build-started"; fi
 [ "${STUB_FAIL:-}" = "$step" ] && { echo "error: stub $step failed"; exit 1; }
-# unified build (lint + ubench + test-build + test-plan): the two binaries (their bytes from STUB_BIN_<name>) and the plan beside them.
+# unified build (install + lint + ubench + test-build + test-plan): the two binaries (their bytes from STUB_BIN_<name>) and the plan beside them.
 if [ "$step" = build ]; then
   mkdir -p zig-out/tests zig-out/lib
   printf '%s' "${STUB_BIN_HOST:-host v1}" > zig-out/tests/test-host
@@ -196,7 +196,7 @@ has "the test step declares the Qwen cut that the fixture envs name" "$(grep '^z
 ok "  and keeps zig's default job count on the M5 row" "$(grep '^zig test ' "$CALLS" | grep -c -- ' -j')" "0"
 has "the record holds a summary line" "$(field "$REC" summary)" "2/3 tests passed"
 ok "unified build front-end, then the test step" "$(grep -E '^zig ' "$CALLS" | cut -d' ' -f1-2 | tr '\n' ',')" "zig build,zig test,"
-has "  the unified build runs lint, ubench, test-build and test-plan with the test step's flags" "$(grep '^zig build ' "$CALLS")" "args=build lint ubench test-build test-plan -Doptimize=ReleaseFast"
+has "  the unified build runs install (sushi + sushibar), lint, ubench, test-build and test-plan with the test step's flags" "$(grep '^zig build ' "$CALLS")" "args=build install lint ubench test-build test-plan -Doptimize=ReleaseFast"
 ok "the gate keeps each run step's key" "$(cut -f1 "$GATE_DIR/$SHA1.logs/step-keys.tsv" 2> /dev/null | tr '\n' ',')" "test-host,test-rest,"
 ok "the steps run in the gate dir's one worktree path, so a rebuild of the same code is the same binary" "$(sed -n 's/^zig build \([^ ]*\) .*/\1/p' "$CALLS")" "$GATE_DIR/worktree"
 has "the worktree borrows lib/mlx-src/mlx for sushi.metallib" "$(grep '^zig build ' "$CALLS")" "mlx_src=yes"
@@ -314,6 +314,7 @@ ok "  the passes" "$(field "$CREC" build_summary.tests_passed)" "2"
 ok "  the total" "$(field "$CREC" build_summary.tests_total)" "3"
 ok "  the skips" "$(field "$CREC" build_summary.skipped)" "1"
 ok "  the unified build and the guards still run" "$(grep -c -E '^(zig build|guards) ' "$CALLS")" "2"
+has "  including install (shipped binaries) on --continue" "$(grep '^zig build ' "$CALLS")" "args=build install "
 gate STUB_BIN_REST="rest v2" -- --continue "$PRIOR" HEAD
 ok "a step whose binary changed runs again" "$(skips)" "test-host,"
 ok "  and the record lists only the reused one" "$(field "$GATE_DIR/$SHA3.json" reused.steps.1 > /dev/null && echo two || echo one)" "one"

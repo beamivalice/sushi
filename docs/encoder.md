@@ -232,11 +232,11 @@ The proof is layer 0 of Qwen3.8-Flash-Next, 1M calibration tokens, pin 128, on t
 
 The pack is built in `--out` directly. Every file is written under a temp name and renamed, and `config.json` and the index
 come last, so an interrupted pack has no `config.json` and does not load. `convert-progress.json` records the policy (encoder
-version, rate, codebook, window, trunk, calibration, minimum rows, a float32 factor, the pin pass unless 128) and which phases are done; `--resume` refuses a directory
+version, rate, codebook, window, trunk, calibration, minimum rows, a float32 factor, the pin pass unless 128) and which phases are done; `--resume` refuses a missing, empty, or stateless `--out` with `ResumeNothingToResume` (never creating a directory or silently starting fresh), refuses a directory
 whose policy differs, and skips every layer whose shard is complete (a shard is complete when its header and its size agree,
 at any size; under `--trunk gptq` the layer's `trunk-LNN.safetensors` must be there too, and for the last layer the head,
-`trunk-head.safetensors`, which only that layer's advance writes). The file is deleted when the pack is complete, before the
-scratch files, and `--resume` into a directory that already holds `config.json` stops with `ResumePackComplete` and touches
+`trunk-head.safetensors`, which only that layer's advance writes). The file is deleted when the pack is complete, after `config.json`
+is renamed into place and before the scratch files (`.capture/`, DeepSeek's `.dspark/`), and `--resume` into a directory that already holds `config.json` stops with `ResumePackComplete` and touches
 nothing.
 A resumed capture reloads the next layer's saved boundary (`.capture/hidden-N.bin`, 21 GB at 1M tokens), which is read and
 written in 1 GiB pieces: macOS refuses one read or write of 2 GiB or more.
@@ -435,7 +435,7 @@ experts PAIR1 at `--drafter-experts-k`, default K2, one group). `trunk_quant.k` 
 most `--trunk-k` and `--drafter-k`); every rate is read from the bank's own shape, and each shard stamps `k` at the rate its banks hold
 (`model-globals` the head's K6, trunk shards `--trunk-k`, DSpark trunk shards `--drafter-k`). The Engram
 tables are cloned copy-on-write as `engram-model-*` (outside the resident loader's `model*` scan). The config gains `expert_quant`
-and `trunk_quant`; it is written last. `SUSHI_ENCODER_DSV41_LAYERS=0,5` converts only those layers and writes no config.
+and `trunk_quant`; it is written last, after which `convert-progress.json` and the `.dspark/` resume cache are deleted automatically (both remain intact if encoding stops or fails early so `--resume` can continue). `SUSHI_ENCODER_DSV41_LAYERS=0,5` converts only those layers and writes no config.
 
 <a id="hy4-flash"></a>
 ## Hy4-Flash
@@ -480,7 +480,7 @@ drafter's banks' (default the trunk's; stamped as `drafter_quant` and the `model
 PAIR1 (K1.5 to K4). `SUSHI_ENCODER_HY4_LAYERS=<L,...>` writes only those layers' shards and times each (one-layer timings). `--resume` continues an interrupted Hy4 pack in `--out`: every shard is published whole under its final name, so an
 experts, trunk, drafter or globals shard stamped with this run's `pack_revision` is kept and the rest are written as an
 uninterrupted run writes them (the resumed pack is that run's byte for byte); the Engram clones are made again; a shard of
-another revision is `ResumeRevisionMismatch`, an experts shard in the other tile order than the run writes `ResumeTileOrderMismatch`, a pack with its `config.json` `ResumePackComplete`, and a non-empty `--out`
+another revision is `ResumeRevisionMismatch`, an experts shard in the other tile order than the run writes `ResumeTileOrderMismatch`, a missing, empty, or shardless `--out` `ResumeNothingToResume`, a pack with its `config.json` `ResumePackComplete`, and a non-empty `--out`
 without `--resume` `OutputNotEmpty`. The trunk banks are rounded only once every expert layer is written, so a stop in
 the trunk phase keeps the expert layers and rounds the trunk again.
 The config gains `expert_quant` and `trunk_quant` (each with `hessian`: `none`, `identity` or `capture`),

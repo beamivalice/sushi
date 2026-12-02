@@ -5,9 +5,23 @@ const qwen4_mtp = @import("qwen4_mtp.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const model = @import("../model.zig");
 const imatrix = @import("../imatrix.zig");
+const kld = @import("../kld.zig");
 const trunk_mod = @import("../trunk.zig");
 
 pub const imatrix_naming = imatrix.Naming{ .layer_prefix = "model.language_model.layers." };
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+/// Pre-load setup for `sushi kld` on Flash-Next:
+/// - Teacher captures enforce `MLX_ENABLE_TF32=0` so FP32 router, norm, and GDN/QSA gate products stay full FP32
+///   on NAX GPUs, refusing a non-zero `MLX_ENABLE_TF32` or a process whose MLX already read TF32 on.
+pub fn beforeLoad(_: *model.ModelConfig, opts: kld.Options) !void {
+    if (opts.command != .capture) return;
+    if (std.c.getenv("MLX_ENABLE_TF32")) |v| {
+        if (!std.mem.eql(u8, std.mem.span(v), "0")) return error.Qwen4KldNeedsTf32Off;
+    } else if (setenv("MLX_ENABLE_TF32", "0", 0) != 0) return error.Qwen4KldEnvironmentFailed;
+    if (try @import("../tensor/matmul.zig").rereadTf32()) return error.Qwen4KldTf32AlreadyRead;
+}
 
 /// Block boundaries precede the final mixer and keep every hyper-connection stream.
 pub fn hiddenCaptureWidth(config: *const model.ModelConfig) usize {
@@ -20,9 +34,76 @@ pub fn afterLoad(xfm: *trunk_mod.Trunk, config: model.ModelConfig, kv: trunk_mod
     qwen4_hc.compileQwen4Hc(xfm);
 }
 
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
 test "a hidden-capture row is the hidden size times every hyper-connection stream" {
     const config = model.ModelConfig{ .model_type = "qwen4_exp", .hidden_size = 2560, .hc_count = 4 };
     try std.testing.expectEqual(@as(usize, 10240), hiddenCaptureWidth(&config));
     const plain = model.ModelConfig{ .model_type = "qwen4_exp", .hidden_size = 2560 };
     try std.testing.expectEqual(@as(usize, 2560), hiddenCaptureWidth(&plain));
+}
+
+test "kld: qwen4_exp capture refuses TF32=1, sets TF32=0 cleanly, refuses already-read TF32, and leaves compare unrestricted" {
+    const a = std.testing.allocator;
+    const offline = @import("../arch/offline.zig");
+    const matmul = @import("../tensor/matmul.zig");
+    const saved = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved) |v| {
+        _ = setenv("MLX_ENABLE_TF32", v, 1);
+        a.free(v);
+    } else {
+        _ = unsetenv("MLX_ENABLE_TF32");
+    };
+    defer {
+        matmul.cacheTf32ForTest(null);
+        matmul.mlx_tf32_for_test = null;
+    }
+
+    var config = model.ModelConfig{ .model_type = "qwen4_exp" };
+    _ = setenv("MLX_ENABLE_TF32", "1", 1);
+    try std.testing.expectError(error.Qwen4KldNeedsTf32Off, offline.beforeLoad(&config, .{}));
+    try offline.beforeLoad(&config, .{ .command = .compare });
+
+    _ = unsetenv("MLX_ENABLE_TF32");
+    matmul.cacheTf32ForTest(true);
+    matmul.mlx_tf32_for_test = false;
+    try offline.beforeLoad(&config, .{ .command = .capture });
+    try std.testing.expectEqualStrings("0", std.mem.span(std.c.getenv("MLX_ENABLE_TF32").?));
+    try std.testing.expect(!(try matmul.gpu()).tf32);
+    try std.testing.expect(!matmul.tf32Units());
+
+    // Teacher baseline.json stamps tf32=false once beforeLoad enforces TF32 off.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const fixture_mod = @import("../kld_fixture.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try fixture_mod.writeBaseline(a, io, root, .{
+        .label = "qwen-teacher",
+        .model = "/m",
+        .run = "qwen-teacher",
+        .kv_cache_format = "bf16",
+        .inference_profile = "greedy",
+        .prompt_set = "standard4",
+        .ssd_budget_gb = 0,
+        .tokens_per_prompt = 4,
+        .top_k = 10,
+        .elapsed_secs = 0.1,
+    }, &.{});
+    try kld.stampBaselineTf32(a, io, root, kld.captureTf32Enabled());
+    {
+        const raw = try tmp.dir.readFileAlloc(io, "baseline.json", a, .limited(1 << 20));
+        defer a.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(false, parsed.value.object.get("tf32").?.bool);
+    }
+
+    if ((try matmul.gpu()).nax) {
+        _ = unsetenv("MLX_ENABLE_TF32");
+        matmul.cacheTf32ForTest(true);
+        matmul.mlx_tf32_for_test = true;
+        try std.testing.expectError(error.Qwen4KldTf32AlreadyRead, offline.beforeLoad(&config, .{ .command = .capture }));
+    }
 }
