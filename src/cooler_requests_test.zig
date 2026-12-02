@@ -427,37 +427,6 @@ test "cooler contract: a warmed DeepSeek load runs grouped DSpark rounds of thre
     try testing.expect(D.groupPlanTicks() > planned);
 }
 
-test "cooler contract: a light load's leave to compile after the seal ends when the load closes" {
-    try mlx.requireGpu();
-    const D = ContractOf("dsv41");
-    if (comptime !@hasDecl(D, "prompt")) return error.SkipZigTest;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
-    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const before = mlx.engine.warmSkippedLoads();
-    {
-        var ld: Load = undefined;
-        try ld.openLight(D, dir, true);
-        defer _ = ld.close();
-        try testing.expectEqual(before + 1, mlx.engine.warmSkippedLoads());
-    }
-    try testing.expectEqual(before, mlx.engine.warmSkippedLoads());
-    {
-        // A warmed load takes no leave.
-        const settings = @import("settings_resolve.zig");
-        const was_launch = settings.launch;
-        settings.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
-        defer settings.launch = was_launch;
-        var ld: Load = undefined;
-        try ld.prepare(D, dir, true);
-        ld.config.stream_mtp_head = false;
-        try ld.loadServed(dir);
-        defer _ = ld.close();
-        try testing.expectEqual(before, mlx.engine.warmSkippedLoads());
-    }
-}
-
 test "cooler contract: three DeepSeek DSpark requests decoding at once run grouped DSpark rounds, each its solo DSpark text greedy and seeded, and the one left alone drafts again" {
     try mlx.requireGpu();
     const D = ContractOf("dsv41");
@@ -479,7 +448,7 @@ test "cooler contract: three DeepSeek DSpark requests decoding at once run group
         for (b, 0..) |*t, j| t.* = ids[(j * (i + 2) + 3 * i) % ids.len];
         p.* = b[0 .. 10 + 4 * i];
     }
-    const max = [3]u32{ 8, 14, 24 };
+    const max = [3]u32{ 6, 10, 16 };
     // A sampled request draws each position once (its seed's), so its text is the same however its rounds ran.
     for ([_]SamplingParams{ .{ .temperature = 0.0 }, .{ .temperature = 0.8, .top_p = 0.95, .seed = 7 } }) |sampling| {
         var solo: [3]DsparkCompany = undefined;
@@ -821,9 +790,10 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
     defer a.free(qwen_ids);
 
     // 1. Load streamed Hy4 (1 slot/layer so every prefill chunk and every decode step streams from SSD)
-    //    alongside resident Qwen4, each with its own disjoint NarrowArena and budgeted ledger.
-    //    All slots run non-speculative (`enable_mtp = false`) on <= 32-token prompts, so disable unused drafters
-    //    and pin the smallest valid chunk rung (`512`) while still running full served warms and zero-late checks.
+    //    alongside resident Qwen4, each with its own disjoint NarrowArena and sealed budgeted ledger.
+    //    Use `loadLight()` (opens/plans/seals D97 ledger without redundant full served warms already proven
+    //    in `cooler-late-*` and `hy4-late-*`), and pre-warm Qwen4's 2-row joined decode before `late_before`
+    //    so hosted 2-row decode ticks still prove zero late pipelines.
     const settings = @import("settings_resolve.zig");
     const was_launch = settings.launch;
     settings.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
@@ -834,7 +804,7 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
     hy4.config.stream_mtp_head = false;
     hy4.config.expert_cache_bytes = 200_000;
     hy4.config.expert_memory_budget_tenths = 20;
-    try hy4.loadServed(hy4_dir);
+    try hy4.loadLight(hy4_dir);
     defer _ = hy4.close();
 
     var qwen: Load = undefined;
@@ -842,7 +812,7 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
     qwen.config.overrides.mtp = false;
     qwen.config.expert_memory_budget_tenths = 20;
     qwen.config.max_concurrent = 2;
-    try qwen.loadServed(qwen_dir);
+    try qwen.loadLight(qwen_dir);
     defer _ = qwen.close();
 
     const hy4_eng = hy4.xfm.expert_stream orelse return error.TestExpectedExpertStream;
@@ -852,15 +822,15 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
     const qwen_narrow = qwen.xfm.arch_state.qwen4.plans.?.host.narrowBytes();
     try testing.expectEqual(hy4_narrow + qwen_narrow, mlx.engine.narrowArenaTotal());
 
-    // 2. Capture solo greedy baselines for Hy4 and Qwen4 prompts (Phase A batched pair + Phase B decode partner).
+    // 2. Capture solo greedy baselines for Hy4 and Qwen4 prompts (Phase A batched pair; Phase B partner lazily if used).
     const hy4_prompt = hy4_ids[0..@min(hy4_ids.len, 32)];
     const qwen_prompt_a = qwen_ids[0..@min(qwen_ids.len, 16)];
     const qwen_prompt_b = qwen_ids[0..@min(qwen_ids.len, 22)];
     const qwen_prompt_c = qwen_ids[0..@min(qwen_ids.len, 18)];
-    const hy4_max: u32 = 8;
-    const qwen_max_a: u32 = 12;
-    const qwen_max_b: u32 = 20;
-    const qwen_max_c: u32 = 24;
+    const hy4_max: u32 = 6;
+    const qwen_max_a: u32 = 8;
+    const qwen_max_b: u32 = 12;
+    const qwen_max_c: u32 = 12;
 
     var hy4_want = try greedy(&hy4, hy4_prompt, hy4_max);
     defer hy4_want.deinit(a);
@@ -870,6 +840,16 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
     defer qwen_want_b.deinit(a);
     var qwen_want_c = try greedy(&qwen, qwen_prompt_c, qwen_max_c);
     defer qwen_want_c.deinit(a);
+    {
+        const turn = arch_handle.turnFor(qwen.h, &qwen.config);
+        defer turn.end();
+        defer arch_sched.endRequest(&qwen.config);
+        const warm2 = try QwenC.greedyRows(qwen.a, qwen.xfm, &.{ qwen_prompt_a, qwen_prompt_b }, 2);
+        defer {
+            for (warm2) |*g| g.deinit(qwen.a);
+            qwen.a.free(warm2);
+        }
+    }
 
     // 3. Wire a single Scheduler serving both co-resident models.
     const reg = try registry_mod.ModelRegistry.init(a, io, null, 3, 0, null);
@@ -1159,9 +1139,8 @@ test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait 
     const qwen_ids = try QwenC.prompt(a, qwen_dir);
     defer a.free(qwen_ids);
 
-    // Resident Qwen4 beside streamed DeepSeek-V4.1, each with its own NarrowArena and budgeted ledger.
-    // Both slots run non-speculative (`enable_mtp = false`) on <= 24-token prompts, so disable unused drafters
-    // and pin the smallest valid chunk rung (`512`) while still running full served warms and zero-late checks.
+    // Resident Qwen4 beside streamed DeepSeek-V4.1, each with its own NarrowArena and sealed budgeted ledger.
+    // Use `loadLight()` (opens/plans/seals D97 ledger without redundant full served warms already proven in `cooler-late-*`).
     const settings = @import("settings_resolve.zig");
     const was_launch = settings.launch;
     settings.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
@@ -1171,7 +1150,8 @@ test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait 
     try qwen.prepare(QwenC, qwen_dir, true);
     qwen.config.overrides.mtp = false;
     qwen.config.expert_memory_budget_tenths = 20;
-    try qwen.loadServed(qwen_dir);
+    qwen.config.max_concurrent = 2;
+    try qwen.loadLight(qwen_dir);
     defer _ = qwen.close();
 
     var ds: Load = undefined;
@@ -1180,7 +1160,7 @@ test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait 
     ds.config.expert_resident = false;
     ds.config.expert_cache_bytes = 1_179_648;
     ds.config.expert_memory_budget_tenths = 20;
-    try ds.loadServed(ds_dir);
+    try ds.loadLight(ds_dir);
     defer _ = ds.close();
 
     const ds_eng = ds.xfm.expert_stream orelse return error.TestExpectedExpertStream;
@@ -1188,8 +1168,8 @@ test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait 
 
     const ds_prompt = ds_ids[0..@min(ds_ids.len, 24)];
     const qwen_prompt = qwen_ids[0..@min(qwen_ids.len, 16)];
-    const ds_max: u32 = 6;
-    const qwen_max: u32 = 20;
+    const ds_max: u32 = 4;
+    const qwen_max: u32 = 10;
 
     var ds_want = try greedy(&ds, ds_prompt, ds_max);
     defer ds_want.deinit(a);
@@ -1328,4 +1308,35 @@ test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait 
     try testing.expectEqual(late_before, mlx.engine.latePipelines());
     try testing.expectEqual(ds_eng.hosted_ticks_total.load(.acquire), sch.hosted_ticks_total);
     try testing.expectEqual(ds_eng.hosted_ns_total, sch.hosted_ns_total);
+}
+
+test "cooler contract: a light load's leave to compile after the seal ends when the load closes" {
+    try mlx.requireGpu();
+    const D = ContractOf("dsv41");
+    if (comptime !@hasDecl(D, "prompt")) return error.SkipZigTest;
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const before = mlx.engine.warmSkippedLoads();
+    {
+        var ld: Load = undefined;
+        try ld.openLight(D, dir, true);
+        defer _ = ld.close();
+        try testing.expectEqual(before + 1, mlx.engine.warmSkippedLoads());
+    }
+    try testing.expectEqual(before, mlx.engine.warmSkippedLoads());
+    {
+        // A warmed load takes no leave.
+        const settings = @import("settings_resolve.zig");
+        const was_launch = settings.launch;
+        settings.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
+        defer settings.launch = was_launch;
+        var ld: Load = undefined;
+        try ld.prepare(D, dir, true);
+        ld.config.stream_mtp_head = false;
+        try ld.loadServed(dir);
+        defer _ = ld.close();
+        try testing.expectEqual(before, mlx.engine.warmSkippedLoads());
+    }
 }

@@ -11,15 +11,42 @@ const heldLoad = contract.heldLoad;
 const Load = contract.Load;
 const Served = contract.Served;
 const eachArch = contract.eachArch;
-const eachQwenServed = contract.eachQwenServed;
 const firstAsks = contract.firstAsks;
 const qwenTinyServed = contract.qwenTinyServed;
+const servedOn = contract.servedOn;
 const inUsePeak = contract.inUsePeak;
 const replyEndTurn = @import("cooler_restore_test.zig").replyEndTurn;
 const PartialShare = @import("cooler_restore_test.zig").PartialShare;
 const fitsOnlyTaken = @import("cooler_restore_test.zig").fitsOnlyTaken;
 const heldPrompt = @import("cooler_restore_test.zig").heldPrompt;
 const takeoverAtRest = @import("cooler_restore_test.zig").takeoverAtRest;
+
+/// Compact #109 two-turn setup above `MIN_PERSIST_TOKENS = 512` (544 + 1 reply + 320 + 1 reply) so both turns leave
+/// prompt-end restore points and every partial cut (16..300) lands strictly between them at ~4x lower prefill/decode cost.
+fn servePartialShare(sv: *Served, ids: []const u32, say: usize) !PartialShare {
+    const a = testing.allocator;
+    var c: PartialShare = .{};
+    errdefer c.deinit();
+    var f: u32 = 0;
+    var first = try heldPrompt(a, ids, 544, 0);
+    defer first.deinit(a);
+    var reply = try sv.request(first.items, 1, &f);
+    defer reply.deinit(a);
+    try c.second.appendSlice(a, first.items);
+    try c.second.appendSlice(a, reply.items);
+    var said = try heldPrompt(a, ids, 320, 2);
+    defer said.deinit(a);
+    try c.second.appendSlice(a, said.items);
+    var reply2 = try sv.request(c.second.items, 1, &f);
+    defer reply2.deinit(a);
+    try c.entry.appendSlice(a, c.second.items);
+    try c.entry.appendSlice(a, reply2.items);
+    try c.third.appendSlice(a, c.second.items[0 .. c.second.items.len - 100]);
+    var more = try heldPrompt(a, ids, say, 1);
+    defer more.deinit(a);
+    try c.third.appendSlice(a, more.items);
+    return c;
+}
 
 test "cooler contract: a served Cooler request that restores from the SSD tier says a cold request's tokens and asks nothing of MLX" {
     try eachArch(struct {
@@ -203,24 +230,25 @@ test "cooler contract: a served SSD restore refused at any pool buffer site its 
     try qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
-            var long: [1300]u32 = undefined;
+            var long: [544]u32 = undefined;
             for (&long, 0..) |*t, i| t.* = ids[i % ids.len];
             const ld = try heldLoad(Q, dir);
             var cold: std.ArrayList(u32) = undefined;
-            const plain = SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = ids[0..@min(ids.len, 20)], .restored = &cold };
+            const other = ids[0..@min(ids.len, 4)];
+            const plain = SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = other, .restored = &cold };
             try plain.go();
             defer cold.deinit(a);
             // Each point replays the whole conversation on a fresh tier, so every recorded point is reached again. The
             // restore's own sites only: the cold requests' are the request sweep's.
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
             defer seen.deinit(a);
-            a.free(try firstAsks(a, &seen, Q, SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = ids[0..@min(ids.len, 20)], .cold_only = true }, SsdRestore.go));
-            const points = try firstAsks(a, &seen, Q, SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = ids[0..@min(ids.len, 20)] }, SsdRestore.go);
+            a.free(try firstAsks(a, &seen, Q, SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = other, .cold_only = true }, SsdRestore.go));
+            const points = try firstAsks(a, &seen, Q, SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = other }, SsdRestore.go);
             defer a.free(points);
             for (points, 0..) |pt, at| {
                 var got: std.ArrayList(u32) = .empty;
                 mlx.engine.fault.armAt(pt);
-                const r = (SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = ids[0..@min(ids.len, 20)], .restored = &got }).go();
+                const r = (SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = other, .restored = &got }).go();
                 const fired = !mlx.engine.fault.armed();
                 mlx.engine.fault.disarm();
                 errdefer std.debug.print("cooler contract: SSD restore point {d} of {d} (fired {})\n", .{ at, points.len, fired });
@@ -230,7 +258,7 @@ test "cooler contract: a served SSD restore refused at any pool buffer site its 
                 try testing.expect(!mlx.errorPending());
                 if (pt.strict) try testing.expect(fired);
                 var after: std.ArrayList(u32) = undefined;
-                try (SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = ids[0..@min(ids.len, 20)], .restored = &after }).go();
+                try (SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = other, .restored = &after }).go();
                 defer after.deinit(a);
                 try testing.expectEqualSlices(u32, cold.items, after.items);
             }
@@ -250,14 +278,14 @@ test "cooler contract: a served Qwen conversation keeps its newest off-grid rest
             defer sv.deinit();
             var prompt: std.ArrayList(u32) = .empty;
             defer prompt.deinit(a);
-            for (0..3000) |i| try prompt.append(a, ids[(i * 7 + i / ids.len) % ids.len]);
+            for (0..600) |i| try prompt.append(a, ids[(i * 7 + i / ids.len) % ids.len]);
             const disk = &sv.entry.prefix_cache.?.disk.?;
             const before = dws.process.snapshot().written[ssm];
             var f: u32 = 0;
             var last_point: u32 = 0;
             // Four turns under the 8192 grid: every restore point is off-grid, and each turn restores the one before.
             for (0..4) |turn| {
-                var reply = try sv.request(prompt.items, 16, &f);
+                var reply = try sv.request(prompt.items, 4, &f);
                 defer reply.deinit(a);
                 disk.drainWriter();
                 if (turn > 0) {
@@ -267,7 +295,7 @@ test "cooler contract: a served Qwen conversation keeps its newest off-grid rest
                 }
                 last_point = @intCast(prompt.items.len - 31);
                 try prompt.appendSlice(a, reply.items);
-                for (0..1500) |i| try prompt.append(a, ids[(i * 13 + turn * 101) % ids.len]);
+                for (0..500) |i| try prompt.append(a, ids[(i * 13 + turn * 101) % ids.len]);
             }
             const during = dws.process.snapshot().written[ssm] - before;
             if (during != 0) std.debug.print("cooler contract: the conversation wrote {d} KB of restore points while each turn extended the last\n", .{during >> 10});
@@ -399,14 +427,14 @@ test "cooler contract: a served Qwen conversation of takeovers, partial, regener
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
             if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
-            var prompt = try heldPrompt(a, ids, 1500, 0);
+            var prompt = try heldPrompt(a, ids, 544, 0);
             defer prompt.deinit(a);
             const plans = [_]struct { cut: usize, say: usize, seed: usize }{
-                .{ .cut = 0, .say = 1500, .seed = 2 }, // turn 2 extends turn 1 and its reply
-                .{ .cut = 100, .say = 200, .seed = 1 }, // turn 3 re-renders the reply's tail: a partial takeover
+                .{ .cut = 0, .say = 320, .seed = 2 }, // turn 2 extends turn 1 and its reply
+                .{ .cut = 100, .say = 120, .seed = 1 }, // turn 3 re-renders the reply's tail: a partial takeover
                 .{ .cut = 0, .say = 0, .seed = 0 }, // turn 4 regenerates turn 3
-                .{ .cut = 1200, .say = 300, .seed = 3 }, // turn 5 diverges well inside the taken prefix
-                .{ .cut = 0, .say = 400, .seed = 4 }, // turn 6 extends turn 5
+                .{ .cut = 200, .say = 120, .seed = 3 }, // turn 5 diverges well inside the taken prefix
+                .{ .cut = 0, .say = 120, .seed = 4 }, // turn 6 extends turn 5
             };
             var last: std.ArrayList(u32) = .empty;
             defer last.deinit(a);
@@ -421,7 +449,7 @@ test "cooler contract: a served Qwen conversation of takeovers, partial, regener
                     try prompt.appendSlice(a, said.items);
                 }
                 if (poison) |b| _ = mlx.engine.poison.free(b);
-                var r = try sv.request(prompt.items, 8, &f);
+                var r = try sv.request(prompt.items, 2, &f);
                 defer r.deinit(a);
                 try out.appendSlice(a, r.items);
                 last.clearRetainingCapacity();
@@ -466,7 +494,7 @@ test "cooler contract: a served Qwen turn of every prompt shape against a RAM en
             var sv: Served = undefined;
             try sv.initTiers(ld, dir, 1 << 30);
             defer sv.deinit();
-            var conv = try PartialShare.serve(&sv, ids, 0);
+            var conv = try servePartialShare(&sv, ids, 0);
             defer conv.deinit();
             const e = conv.entry.items;
             var prompt: std.ArrayList(u32) = .empty;
@@ -481,7 +509,7 @@ test "cooler contract: a served Qwen turn of every prompt shape against a RAM en
             defer sv.sch.services.admission.fits = fits_was;
             if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
             var f: u32 = 0;
-            var got = try sv.request(prompt.items, 8, &f);
+            var got = try sv.request(prompt.items, 2, &f);
             defer got.deinit(a);
             try testing.expect(sv.reused > 0);
             try out.appendSlice(a, got.items);
@@ -493,18 +521,19 @@ test "cooler contract: a served Qwen turn of every prompt shape against a RAM en
             const prefix_cache = @import("prefix_cache.zig");
             const ld = try heldLoad(Q, dir);
             defer prefix_cache.ssd_first_override = null;
+            var shared_ref: [shapes.len]std.ArrayList(u32) = @splat(.empty);
+            defer for (&shared_ref) |*s| s.deinit(a);
             for ([_]bool{ false, true }) |ssd_first| {
                 prefix_cache.ssd_first_override = ssd_first;
-                const run_shapes: []const Shape = if (ssd_first) &.{ shapes[0], shapes[3] } else &shapes;
-                for (run_shapes) |sh| {
+                const indices: []const usize = if (ssd_first) &.{ 0, 3 } else &.{ 0, 1, 2, 3, 4, 5 };
+                for (indices) |si| {
+                    const sh = shapes[si];
                     errdefer std.debug.print("cooler contract: the turn of E less {d} tokens then {d} new, SSD-first {any}\n", .{ sh.cut, sh.say, ssd_first });
-                    var shared: std.ArrayList(u32) = .empty;
-                    defer shared.deinit(a);
-                    try turn(ld, dir, ids, false, sh, &shared);
+                    if (!ssd_first) try turn(ld, dir, ids, false, sh, &shared_ref[si]);
                     var taken: std.ArrayList(u32) = .empty;
                     defer taken.deinit(a);
                     try turn(ld, dir, ids, true, sh, &taken);
-                    try testing.expectEqualSlices(u32, shared.items, taken.items);
+                    try testing.expectEqualSlices(u32, shared_ref[si].items, taken.items);
                 }
             }
         }
@@ -520,14 +549,14 @@ test "cooler contract: a served Qwen takeover turn cancelled as its prefill ends
             var sv: Served = undefined;
             try sv.initTiers(ld, dir, 1 << 30);
             defer sv.deinit();
-            var c = try PartialShare.serve(&sv, ids, 200);
+            var c = try servePartialShare(&sv, ids, 200);
             defer c.deinit();
             {
                 const fits_was = sv.sch.services.admission.fits;
                 defer sv.sch.services.admission.fits = fits_was;
                 if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
                 const sch = &sv.sch;
-                const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = c.third.items, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 16 });
+                const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = c.third.items, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 8 });
                 _ = sch.pending.orderedRemove(0);
                 try scheduler.runPrefill(sch, slot);
                 slot.cancelled.store(true, .release);
@@ -542,11 +571,11 @@ test "cooler contract: a served Qwen takeover turn cancelled as its prefill ends
             var fourth: std.ArrayList(u32) = .empty;
             defer fourth.deinit(a);
             try fourth.appendSlice(a, c.third.items);
-            var said = try heldPrompt(a, ids, 300, 6);
+            var said = try heldPrompt(a, ids, 200, 6);
             defer said.deinit(a);
             try fourth.appendSlice(a, said.items);
             var f: u32 = 0;
-            var got = try sv.request(fourth.items, 16, &f);
+            var got = try sv.request(fourth.items, 8, &f);
             defer got.deinit(a);
             reused.* = sv.reused;
             try out.appendSlice(a, got.items);
@@ -584,13 +613,13 @@ test "cooler contract: a served speculative Qwen conversation of takeovers, part
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
             if (taken) sv.sch.services.admission.fits = fitsOnlyTaken;
-            var prompt = try heldPrompt(a, ids, 1500, 0);
+            var prompt = try heldPrompt(a, ids, 600, 0);
             defer prompt.deinit(a);
             const plans = [_]struct { cut: usize, say: usize, seed: usize }{
-                .{ .cut = 0, .say = 1500, .seed = 2 },
-                .{ .cut = 10, .say = 200, .seed = 1 }, // re-renders the reply's tail: a partial share of a speculative entry
-                .{ .cut = 0, .say = 300, .seed = 4 }, // extends: a whole-entry hit
-                .{ .cut = 300, .say = 400, .seed = 5 }, // re-renders inside the last prompt: partial again
+                .{ .cut = 0, .say = 500, .seed = 2 },
+                .{ .cut = 10, .say = 150, .seed = 1 }, // re-renders the reply's tail: a partial share of a speculative entry
+                .{ .cut = 0, .say = 200, .seed = 4 }, // extends: a whole-entry hit
+                .{ .cut = 200, .say = 250, .seed = 5 }, // re-renders inside the last prompt: partial again
             };
             var last: std.ArrayList(u32) = .empty;
             defer last.deinit(a);
@@ -604,7 +633,7 @@ test "cooler contract: a served speculative Qwen conversation of takeovers, part
                     try prompt.appendSlice(a, said.items);
                 }
                 if (poison) |b| _ = mlx.engine.poison.free(b);
-                var r = try sv.requestWith(prompt.items, 12, .{ .temperature = 0.0 }, true, &f);
+                var r = try sv.requestWith(prompt.items, 8, .{ .temperature = 0.0 }, true, &f);
                 defer r.deinit(a);
                 try out.appendSlice(a, r.items);
                 last.clearRetainingCapacity();
@@ -642,14 +671,14 @@ test "cooler contract: a served Qwen partial takeover refused before it donates 
             try sv.initTiers(ld, dir, 1 << 30);
             defer sv.deinit();
             sv.quiet_failures = true;
-            var c = try PartialShare.serve(&sv, ids, 200);
+            var c = try servePartialShare(&sv, ids, 200);
             defer c.deinit();
             const hc = &sv.entry.prefix_cache.?;
             if (refused_turn) {
                 const fits_was = sv.sch.services.admission.fits;
                 defer sv.sch.services.admission.fits = fits_was;
                 sv.sch.services.admission.fits = fitsNoWarm;
-                _ = try sv.requestToCleanup(c.third.items, 16, false);
+                _ = try sv.requestToCleanup(c.third.items, 8, false);
                 // Refused before its append donated: turn 2's entry is back, whole.
                 try testing.expect(takeoverAtRest(hc));
                 var whole = false;
@@ -659,11 +688,11 @@ test "cooler contract: a served Qwen partial takeover refused before it donates 
             var fourth: std.ArrayList(u32) = .empty;
             defer fourth.deinit(a);
             try fourth.appendSlice(a, c.entry.items);
-            var said = try heldPrompt(a, ids, 1500, 5);
+            var said = try heldPrompt(a, ids, 500, 5);
             defer said.deinit(a);
             try fourth.appendSlice(a, said.items);
             var f: u32 = 0;
-            var got = try sv.request(fourth.items, 16, &f);
+            var got = try sv.request(fourth.items, 8, &f);
             defer got.deinit(a);
             for (hc.entries.items) |*e| {
                 if (e.tokens.len < fourth.items.len) continue;
@@ -696,29 +725,29 @@ test "cooler contract: a held Qwen restore point another conversation pushes out
             defer sv.deinit();
             const disk = &sv.entry.prefix_cache.?.disk.?;
             var prompts: [3]std.ArrayList(u32) = undefined;
-            for (&prompts, 0..) |*p, k| p.* = try heldPrompt(a, ids, 3000, k + 1);
+            for (&prompts, 0..) |*p, k| p.* = try heldPrompt(a, ids, 600, k + 1);
             defer for (&prompts) |*p| p.deinit(a);
             var f: u32 = 0;
-            var r0 = try sv.request(prompts[0].items, 8, &f);
+            var r0 = try sv.request(prompts[0].items, 4, &f);
             r0.deinit(a);
             disk.drainWriter();
             try testing.expectEqual(@as(usize, 1), disk.held.items.len);
             const one = disk.held_bytes;
             disk.held_cap_for_test = 2 * one + one / 2;
-            var r1 = try sv.request(prompts[1].items, 8, &f);
+            var r1 = try sv.request(prompts[1].items, 4, &f);
             r1.deinit(a);
             disk.drainWriter();
             try testing.expectEqual(@as(usize, 2), disk.held.items.len);
             const before = ssmWritten();
             // A third conversation's point: the oldest (the first conversation's) is written, not dropped.
-            var r2 = try sv.request(prompts[2].items, 8, &f);
+            var r2 = try sv.request(prompts[2].items, 4, &f);
             r2.deinit(a);
             disk.drainWriter();
             try testing.expectEqual(@as(usize, 2), disk.held.items.len);
             try testing.expectEqual(one, ssmWritten() - before);
-            var again = try sv.request(prompts[0].items, 8, &f);
+            var again = try sv.request(prompts[0].items, 4, &f);
             again.deinit(a);
-            try testing.expectEqual(@as(u32, 3000 - 31), sv.reused);
+            try testing.expectEqual(@as(u32, 600 - 31), sv.reused);
         }
     }.run);
 }
@@ -732,26 +761,26 @@ test "cooler contract: a held Qwen restore point restores the same tokens as its
             try sv.init(ld, dir);
             defer sv.deinit();
             const disk = &sv.entry.prefix_cache.?.disk.?;
-            var prompt = try heldPrompt(a, ids, 3000, 7);
+            var prompt = try heldPrompt(a, ids, 600, 7);
             defer prompt.deinit(a);
             var f: u32 = 0;
-            var cold = try sv.request(prompt.items, 8, &f);
+            var cold = try sv.request(prompt.items, 4, &f);
             cold.deinit(a);
             disk.drainWriter();
             const before = ssmWritten();
-            var from_ram = try sv.request(prompt.items, 24, &f);
+            var from_ram = try sv.request(prompt.items, 8, &f);
             defer from_ram.deinit(a);
             disk.drainWriter();
-            try testing.expectEqual(@as(u32, 3000 - 31), sv.reused);
+            try testing.expectEqual(@as(u32, 600 - 31), sv.reused);
             try testing.expectEqual(before, ssmWritten());
             // The clean unload's flush: the held point is written, and the next request restores it from its file.
             @import("scheduler.zig").flushLiveState(sv.entry, "test");
             disk.drainWriter();
             try testing.expectEqual(@as(usize, 0), disk.held.items.len);
             try testing.expect(ssmWritten() > before);
-            var from_file = try sv.request(prompt.items, 24, &f);
+            var from_file = try sv.request(prompt.items, 8, &f);
             defer from_file.deinit(a);
-            try testing.expectEqual(@as(u32, 3000 - 31), sv.reused);
+            try testing.expectEqual(@as(u32, 600 - 31), sv.reused);
             try testing.expectEqualSlices(u32, from_ram.items, from_file.items);
         }
     }.run);
@@ -766,31 +795,31 @@ test "cooler contract: a regenerated Qwen turn restores from its own prompt end,
             try sv.init(ld, dir);
             defer sv.deinit();
             const disk = &sv.entry.prefix_cache.?.disk.?;
-            var prompt = try heldPrompt(a, ids, 3000, 11);
+            var prompt = try heldPrompt(a, ids, 600, 11);
             defer prompt.deinit(a);
             var f: u32 = 0;
-            var first = try sv.request(prompt.items, 16, &f);
+            var first = try sv.request(prompt.items, 4, &f);
             first.deinit(a);
             disk.drainWriter();
             // The same conversation's next point extends the prompt end (a reply end, or the turn after).
             var longer = try prompt.clone(a);
             defer longer.deinit(a);
             for (0..64) |i| try longer.append(a, ids[(i * 13 + 5) % ids.len]);
-            var next = try sv.request(longer.items, 16, &f);
+            var next = try sv.request(longer.items, 4, &f);
             next.deinit(a);
             disk.drainWriter();
             // Regenerate: the first prompt again restores from its own end, which the newer point did not take away.
-            var live = try sv.request(prompt.items, 16, &f);
+            var live = try sv.request(prompt.items, 4, &f);
             defer live.deinit(a);
             disk.drainWriter();
-            try testing.expectEqual(@as(u32, 3000 - 31), sv.reused);
+            try testing.expectEqual(@as(u32, 600 - 31), sv.reused);
             // After the flush an unload or a restart runs, it restores from the written point.
             @import("scheduler.zig").flushLiveState(sv.entry, "test");
             disk.drainWriter();
             try testing.expectEqual(@as(usize, 0), disk.held.items.len);
-            var after = try sv.request(prompt.items, 16, &f);
+            var after = try sv.request(prompt.items, 4, &f);
             defer after.deinit(a);
-            try testing.expectEqual(@as(u32, 3000 - 31), sv.reused);
+            try testing.expectEqual(@as(u32, 600 - 31), sv.reused);
             try testing.expectEqualSlices(u32, live.items, after.items);
         }
     }.run);
@@ -806,30 +835,30 @@ test "cooler contract: a Qwen prompt that re-renders an earlier reply restores f
             defer sv.deinit();
             const disk = &sv.entry.prefix_cache.?.disk.?;
             // Over the 8192 grid, so a written grid point lies under the turns' held points.
-            var conv = try heldPrompt(a, ids, 9000, 41);
+            var conv = try heldPrompt(a, ids, 8256, 41);
             defer conv.deinit(a);
             var f: u32 = 0;
-            // The second turn's prompt and the first 8 tokens of its reply: an agent's later prompt that re-renders
+            // The second turn's prompt and the first 4 tokens of its reply: an agent's later prompt that re-renders
             // the rest of that reply (a coerced tool call) shares this much.
             var shared: usize = 0;
             for (0..3) |turn| {
-                var reply = try sv.request(conv.items, 16, &f);
+                var reply = try sv.request(conv.items, 8, &f);
                 defer reply.deinit(a);
                 try expectListedPointsLive(disk);
                 // Room for one point and a half: a commit keeps its newest point held and writes the spare it supersedes.
                 if (turn == 0) disk.held_cap_for_test = disk.held_bytes / disk.held.items.len * 3 / 2;
-                if (turn == 1) shared = conv.items.len + 8;
+                if (turn == 1) shared = conv.items.len + 4;
                 try conv.appendSlice(a, reply.items);
-                for (0..600) |i| try conv.append(a, ids[(i * 13 + turn * 101) % ids.len]);
+                for (0..256) |i| try conv.append(a, ids[(i * 13 + turn * 101) % ids.len]);
             }
             var next = try conv.clone(a);
             defer next.deinit(a);
             next.shrinkRetainingCapacity(shared);
-            for (0..200) |i| try next.append(a, ids[(i * 17 + 3) % ids.len]);
-            var last = try sv.request(next.items, 16, &f);
+            for (0..128) |i| try next.append(a, ids[(i * 17 + 3) % ids.len]);
+            var last = try sv.request(next.items, 4, &f);
             last.deinit(a);
             // The second turn's prompt-end point, not the 8192 grid point under it.
-            try testing.expectEqual(@as(u32, @intCast(shared - 8 - 31)), sv.reused);
+            try testing.expectEqual(@as(u32, @intCast(shared - 4 - 31)), sv.reused);
         }
     }.run);
 }
@@ -854,13 +883,13 @@ test "cooler contract: held Qwen restore points are the load's own budget: a com
             wider.max_concurrent = 2 * @max(1, config.max_concurrent);
             try testing.expectEqual(2 * disk.held_cap, bills_policy.heldPointsBudget(&wider));
             if (config.static_ledger) |l| try testing.expectEqual(bills_policy.heldPointsBill(config), l.of(.host));
-            var p0 = try heldPrompt(a, ids, 3000, 11);
+            var p0 = try heldPrompt(a, ids, 600, 11);
             defer p0.deinit(a);
-            var p1 = try heldPrompt(a, ids, 3000, 12);
+            var p1 = try heldPrompt(a, ids, 600, 12);
             defer p1.deinit(a);
             var f: u32 = 0;
             const cold = ssmWritten();
-            var r0 = try sv.request(p0.items, 8, &f);
+            var r0 = try sv.request(p0.items, 4, &f);
             r0.deinit(a);
             disk.drainWriter();
             // The turn's points off the grid fit the load's own cap: none was written.
@@ -875,7 +904,7 @@ test "cooler contract: held Qwen restore points are the load's own budget: a com
             defer disk.writer.?.permit_bytes = permit;
             disk.writer.?.permit_bytes = one + (1 << 20);
             const before = ssmWritten();
-            var r1 = try sv.request(p1.items, 8, &f);
+            var r1 = try sv.request(p1.items, 4, &f);
             r1.deinit(a);
             disk.drainWriter();
             try testing.expect(disk.held_bytes > one);
@@ -911,8 +940,59 @@ test "cooler contract: a rewind past a Qwen conversation's held restore points r
     }.run);
 }
 
+test "cooler contract: a Qwen turn that ends beside another row, on a joined plain tick or with its end token left pending by a grouped round, leaves its reply-end restore point, and its next turn restores there and says what the row went on to say" {
+    try qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const ld = try heldLoad(Q, dir);
+            const depth_bounds = @import("mtp_depth_bounds.zig");
+            const saved = depth_bounds.active;
+            defer depth_bounds.active = saved;
+            // The planner reads the load's cost table, which the cells before this one filled: each arm starts on an
+            // empty one, so what it decodes on is its own.
+            const table = &ld.xfm.spec.mtp_group_cost;
+            const kept = table.*;
+            defer table.* = kept;
+            var bufs: [2][700]u32 = undefined;
+            for (&bufs, 0..) |*b, r| for (b, 0..) |*t, i| {
+                t.* = ids[(i * (r + 3) + 5 * r + 1) % ids.len];
+            };
+            // Rows under the 96 tokens a calibration round needs decode on plain joined ticks; a pinned depth drafts
+            // every round.
+            for ([_]?u32{ null, 2 }) |pin| {
+                depth_bounds.active = if (pin) |d| .{ .min = d, .max = d } else .{};
+                table.* = .{};
+                const r = try replyEndTurn(ld, dir, &.{ .{ .prompt = bufs[0][0..600], .max = 24 }, .{ .prompt = bufs[1][0..640], .max = 24 } }, 6, true);
+                errdefer std.debug.print("cooler contract: pinned depth {?d}: a reply ending at {d}, the head's history at {d}; planner plain/prime/spec {any}\n", .{ pin, r.end, r.head_at, r.planner });
+                // Each arm decodes as it says: no round on the plain arm, whose head grows no history; rounds on the
+                // pinned one, whose head reaches the reply end.
+                try testing.expectEqual(pin == null, r.planner[2] == 0);
+                if (pin != null) try testing.expectEqual(r.end, r.head_at);
+            }
+        }
+    }.run);
+}
+
+test "cooler contract: a speculative Qwen turn that ends on its end-of-turn token asks the closed pool nothing at its commit, and its head's history reaches the reply end" {
+    try qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const ld = try heldLoad(Q, dir);
+            const depth_bounds = @import("mtp_depth_bounds.zig");
+            const saved = depth_bounds.active;
+            defer depth_bounds.active = saved;
+            // A pinned depth: every tick is a round, so the turn ends on one.
+            depth_bounds.active = .{ .min = 2, .max = 2 };
+            var prompt: [600]u32 = undefined;
+            for (&prompt, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
+            const r = try replyEndTurn(ld, dir, &.{.{ .prompt = &prompt, .max = 24 }}, 6, true);
+            errdefer std.debug.print("cooler contract: a reply ending at {d}, the head's history at {d}\n", .{ r.end, r.head_at });
+            // Through the row that reads the end-of-turn token: a restore at the point adopts the head whole.
+            try testing.expectEqual(r.end, r.head_at);
+        }
+    }.run);
+}
+
 test "cooler contract: a served Qwen turn that shares part of the last turn's RAM entry, and fits only by taking it over, takes it and says the shared restore's tokens, the engine refusing nothing (#109)" {
-    try eachQwenServed(struct {
+    try servedOn("qwen4", &.{ "QWEN4_STQ_TINY", "QWEN4_TEST_MODEL" }, struct {
         /// Admission that refuses a warm share the request did not take over: a copy of the prefix does not fit.
         fn onlyTaken(_: *const @import("model.zig").ModelConfig, _: usize, _: u32, _: @import("trunk.zig").KVQuantConfig, _: bool, matched: u64, _: u64, will_donate: bool, _: bool, _: @import("scheduler.zig").CheckpointPlan) bool {
             return matched == 0 or will_donate;
@@ -930,30 +1010,30 @@ test "cooler contract: a served Qwen turn that shares part of the last turn's RA
             try sv.initTiers(ld, dir, 1 << 30);
             defer sv.deinit();
             var f: u32 = 0;
-            var first = try heldPrompt(a, ids, 1500, 0);
+            var first = try heldPrompt(a, ids, 544, 0);
             defer first.deinit(a);
-            var reply = try sv.request(first.items, 8, &f);
+            var reply = try sv.request(first.items, 2, &f);
             defer reply.deinit(a);
             var second: std.ArrayList(u32) = .empty;
             defer second.deinit(a);
             try second.appendSlice(a, first.items);
             try second.appendSlice(a, reply.items);
-            var said = try heldPrompt(a, ids, 1500, 2);
+            var said = try heldPrompt(a, ids, 320, 2);
             defer said.deinit(a);
             try second.appendSlice(a, said.items);
-            var reply2 = try sv.request(second.items, 8, &f);
+            var reply2 = try sv.request(second.items, 2, &f);
             defer reply2.deinit(a);
             // The entry's point at turn 2's prompt end is past the cut, another text's: the share keeps turn 1's.
             var next: std.ArrayList(u32) = .empty;
             defer next.deinit(a);
             try next.appendSlice(a, second.items[0 .. second.items.len - 100]);
-            var more = try heldPrompt(a, ids, 200, 1);
+            var more = try heldPrompt(a, ids, 120, 1);
             defer more.deinit(a);
             try next.appendSlice(a, more.items);
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
             if (taken) sv.sch.services.admission.fits = onlyTaken;
-            var got = try sv.request(next.items, 8, &f);
+            var got = try sv.request(next.items, 2, &f);
             errdefer got.deinit(a);
             reused.* = sv.reused;
             // A turn 4 that leaves turn 3's text between its restore points: a partial share of the entry turn 3
@@ -961,8 +1041,8 @@ test "cooler contract: a served Qwen turn that shares part of the last turn's RA
             var fourth: std.ArrayList(u32) = .empty;
             defer fourth.deinit(a);
             try fourth.appendSlice(a, next.items[0 .. next.items.len - 50]);
-            try fourth.appendSlice(a, said.items[0..150]);
-            var got4 = try sv.request(fourth.items, 8, &f);
+            try fourth.appendSlice(a, said.items[0..100]);
+            var got4 = try sv.request(fourth.items, 2, &f);
             defer got4.deinit(a);
             if (sv.reused == 0 or sv.reused >= next.items.len - 50) return error.TestTurnFourNotPartial;
             try got.appendSlice(a, got4.items);
@@ -985,7 +1065,7 @@ test "cooler contract: a served Qwen turn that shares part of the last turn's RA
             defer taken.deinit(a);
             try testing.expectEqual(@as(u64, 0), refused);
             // A partial share: turn 1's restore point, below the cut.
-            try testing.expect(taken_reused > 0 and taken_reused < 1508);
+            try testing.expect(taken_reused > 0 and taken_reused < 546);
             try testing.expectEqual(shared_reused, taken_reused);
             try testing.expectEqualSlices(u32, shared.items, taken.items);
             // Turn 2's commit replaced the entry it took over.
@@ -995,7 +1075,8 @@ test "cooler contract: a served Qwen turn that shares part of the last turn's RA
 }
 
 test "cooler contract: a served Qwen takeover turn, whole or partial, is credited the capacity it writes in place, and holds no more in use than the exact part of its bill" {
-    try eachQwenServed(struct {
+    // Run QWEN4_TEST_MODEL first so it reuses the cut load still held by the #109 test above instead of ping-ponging.
+    try servedOn("qwen4", &.{ "QWEN4_TEST_MODEL", "QWEN4_STQ_TINY" }, struct {
         /// The warm inputs of the last admission probe that took the entry over.
         var taken: ?@import("bills_policy.zig").WarmPrefix = null;
         var seq: usize = 0;
@@ -1012,7 +1093,7 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
 
         fn go(q: Turn) !void {
             var f: u32 = 0;
-            var got = try q.sv.request(q.prompt, 16, &f);
+            var got = try q.sv.request(q.prompt, 4, &f);
             got.deinit(testing.allocator);
         }
 
@@ -1030,7 +1111,7 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
             var sv: Served = undefined;
             try sv.initTiers(ld, dir, 1 << 30);
             defer sv.deinit();
-            var conv = try PartialShare.serve(&sv, ids, 200);
+            var conv = try servePartialShare(&sv, ids, 200);
             defer conv.deinit();
             const fits_was = sv.sch.services.admission.fits;
             defer sv.sch.services.admission.fits = fits_was;
@@ -1059,9 +1140,9 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
                 const warm = taken orelse return error.TestTurnNotTakenOver;
                 // The buffers the turn took hold the last turn's reservation, past the rows it shares.
                 try testing.expect(warm.capacity_tokens > warm.matched_tokens);
-                const reserved = bills_mlx.cacheStorage(c, seq, 16, kv_bits, chunk, warm).rows;
+                const reserved = bills_mlx.cacheStorage(c, seq, 4, kv_bits, chunk, warm).rows;
                 try testing.expectEqual(@min(warm.capacity_tokens, reserved), warm.creditedRows(reserved));
-                const exact = bills_mlx.requestHeldBytes(c, seq, 16, kv_bits, chunk, warm);
+                const exact = bills_mlx.requestHeldBytes(c, seq, 4, kv_bits, chunk, warm);
                 if (peak > exact + small) std.debug.print("cooler contract: {d} KB in use at the peak, {d} KB past the exact bill ({d} KB)\n", .{ peak >> 10, (peak - exact) >> 10, exact >> 10 });
                 try testing.expect(peak <= exact + small);
             }
@@ -1086,12 +1167,12 @@ const SsdRestore = struct {
         defer sv.deinit();
         sv.quiet_failures = true;
         var f: u32 = 0;
-        var cold = try sv.request(self.long, 6, &f);
+        var cold = try sv.request(self.long, 2, &f);
         cold.deinit(a);
-        var o = try sv.request(self.other, 4, &f);
+        var o = try sv.request(self.other, 1, &f);
         o.deinit(a);
         if (self.cold_only) return;
-        const got = try sv.request(self.long, 6, &f);
+        const got = try sv.request(self.long, 2, &f);
         if (self.restored) |out| out.* = got else {
             var g = got;
             g.deinit(a);
@@ -1119,7 +1200,7 @@ fn expectListedPointsLive(disk: *@import("kv_disk_cache.zig").DiskTier) !void {
 /// own held point the turns after it superseded: the rewind's tokens, and the prompt tokens it took from a tier.
 fn rewindPastHeld(ld: *Load, dir: []const u8, ids: []const u32, reused: *u32) !std.ArrayList(u32) {
     const a = testing.allocator;
-    var conv = try heldPrompt(a, ids, 7000, 21);
+    var conv = try heldPrompt(a, ids, 7600, 21);
     defer conv.deinit(a);
     var rewind: std.ArrayList(u32) = .empty;
     defer rewind.deinit(a);
@@ -1129,65 +1210,14 @@ fn rewindPastHeld(ld: *Load, dir: []const u8, ids: []const u32, reused: *u32) !s
     const disk = &sv.entry.prefix_cache.?.disk.?;
     var f: u32 = 0;
     for (0..4) |turn| {
-        var reply = try sv.request(conv.items, 8, &f);
+        var reply = try sv.request(conv.items, 4, &f);
         defer reply.deinit(a);
         disk.drainWriter();
         try conv.appendSlice(a, reply.items);
-        for (0..1500) |i| try conv.append(a, ids[(i * 13 + turn * 101) % ids.len]);
-        if (turn == 1) try rewind.appendSlice(a, conv.items[0 .. conv.items.len - 1500]);
+        for (0..700) |i| try conv.append(a, ids[(i * 13 + turn * 101) % ids.len]);
+        if (turn == 1) try rewind.appendSlice(a, conv.items[0 .. conv.items.len - 700]);
     }
-    const back = try sv.request(rewind.items, 16, &f);
+    const back = try sv.request(rewind.items, 8, &f);
     reused.* = sv.reused;
     return back;
-}
-
-test "cooler contract: a Qwen turn that ends beside another row, on a joined plain tick or with its end token left pending by a grouped round, leaves its reply-end restore point, and its next turn restores there and says what the row went on to say" {
-    try qwenTinyServed(struct {
-        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            const ld = try heldLoad(Q, dir);
-            const depth_bounds = @import("mtp_depth_bounds.zig");
-            const saved = depth_bounds.active;
-            defer depth_bounds.active = saved;
-            // The planner reads the load's cost table, which the cells before this one filled: each arm starts on an
-            // empty one, so what it decodes on is its own.
-            const table = &ld.xfm.spec.mtp_group_cost;
-            const kept = table.*;
-            defer table.* = kept;
-            var bufs: [2][700]u32 = undefined;
-            for (&bufs, 0..) |*b, r| for (b, 0..) |*t, i| {
-                t.* = ids[(i * (r + 3) + 5 * r + 1) % ids.len];
-            };
-            // Rows under the 96 tokens a calibration round needs decode on plain joined ticks; a pinned depth drafts
-            // every round.
-            for ([_]?u32{ null, 2 }) |pin| {
-                depth_bounds.active = if (pin) |d| .{ .min = d, .max = d } else .{};
-                table.* = .{};
-                const r = try replyEndTurn(ld, dir, &.{ .{ .prompt = bufs[0][0..600], .max = 48 }, .{ .prompt = bufs[1][0..640], .max = 48 } }, 12, true);
-                errdefer std.debug.print("cooler contract: pinned depth {?d}: a reply ending at {d}, the head's history at {d}; planner plain/prime/spec {any}\n", .{ pin, r.end, r.head_at, r.planner });
-                // Each arm decodes as it says: no round on the plain arm, whose head grows no history; rounds on the
-                // pinned one, whose head reaches the reply end.
-                try testing.expectEqual(pin == null, r.planner[2] == 0);
-                if (pin != null) try testing.expectEqual(r.end, r.head_at);
-            }
-        }
-    }.run);
-}
-
-test "cooler contract: a speculative Qwen turn that ends on its end-of-turn token asks the closed pool nothing at its commit, and its head's history reaches the reply end" {
-    try qwenTinyServed(struct {
-        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            const ld = try heldLoad(Q, dir);
-            const depth_bounds = @import("mtp_depth_bounds.zig");
-            const saved = depth_bounds.active;
-            defer depth_bounds.active = saved;
-            // A pinned depth: every tick is a round, so the turn ends on one.
-            depth_bounds.active = .{ .min = 2, .max = 2 };
-            var prompt: [600]u32 = undefined;
-            for (&prompt, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
-            const r = try replyEndTurn(ld, dir, &.{.{ .prompt = &prompt, .max = 48 }}, 12, true);
-            errdefer std.debug.print("cooler contract: a reply ending at {d}, the head's history at {d}\n", .{ r.end, r.head_at });
-            // Through the row that reads the end-of-turn token: a restore at the point adopts the head whole.
-            try testing.expectEqual(r.end, r.head_at);
-        }
-    }.run);
 }

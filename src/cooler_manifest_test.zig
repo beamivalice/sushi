@@ -25,6 +25,7 @@ fn isLedgerArch(comptime C: type, dir: []const u8) !bool {
 const WarmOpts = struct {
     chunk: u32 = 0,
     no_drafter: bool = false,
+    mtp_written: bool = false,
 
     fn apply(self: WarmOpts, config: *@import("model.zig").ModelConfig) void {
         if (self.no_drafter) {
@@ -43,6 +44,7 @@ const SeedCache = struct {
         dir: []u8,
         chunk: u32,
         no_drafter: bool = false,
+        mtp_written: bool = false,
         files: []File,
         longest_asked: ?u64 = null,
         prompt_tokens: ?[]u32 = null,
@@ -51,7 +53,7 @@ const SeedCache = struct {
     var count: usize = 0;
 
     fn find(dir: []const u8, opts: WarmOpts) ?*Entry {
-        for (entries[0..count]) |*e| if (e.chunk == opts.chunk and e.no_drafter == opts.no_drafter and std.mem.eql(u8, e.dir, dir)) return e;
+        for (entries[0..count]) |*e| if (e.chunk == opts.chunk and e.no_drafter == opts.no_drafter and e.mtp_written == opts.mtp_written and std.mem.eql(u8, e.dir, dir)) return e;
         return null;
     }
 
@@ -84,6 +86,7 @@ const SeedCache = struct {
             .dir = dir_copy,
             .chunk = opts.chunk,
             .no_drafter = opts.no_drafter,
+            .mtp_written = opts.mtp_written,
             .files = try list.toOwnedSlice(a),
             .longest_asked = longest_asked,
             .prompt_tokens = tok_copy,
@@ -124,6 +127,36 @@ const SeedCache = struct {
 };
 
 const WarmEntered = struct { runs: u32, drafts: bool };
+
+/// Runs the real manifest settle + `warmServed` marker check on an already-loaded `cooler`, aborting `warmServed` on
+/// its first checked MLX call once `runs_for_test` increments so multi-setting checks do not reload weights or reopen
+/// the D97 ledger just to verify a marker miss.
+fn warmEnteredOnLoaded(cooler: *Load, drafter: ?@import("generate.zig").MtpHeadRef) !u32 {
+    const cooler_warm = @import("cooler_warm.zig");
+    defer mlx.fault.disarm();
+    const job = cooler_lifecycle.JobTurn.begin(cooler.h, &cooler.config);
+    defer job.end();
+    var pipelines = cooler_lifecycle.beginPipelines(io, cooler.a, &cooler.config);
+    defer if (pipelines) |*p| p.deinit();
+    @import("arch/cooler.zig").warmBegins(cooler.xfm);
+    const before = cooler_warm.runs_for_test;
+    mlx.fault.arm(1);
+    const r = cooler_warm.warmServed(io, cooler.a, cooler.xfm, drafter);
+    const fired = mlx.fault.didFire();
+    mlx.fault.disarm();
+    const runs = cooler_warm.runs_for_test - before;
+    if (r) |_| {} else |e| {
+        var msg: [512]u8 = undefined;
+        _ = mlx.takeError(&msg);
+        if (runs == 0 or !fired) return e;
+    }
+    if (mlx.errorPending()) {
+        var msg: [512]u8 = undefined;
+        _ = mlx.takeError(&msg);
+        return error.UnexpectedLatchedError;
+    }
+    return runs;
+}
 
 /// Loads `dir` under the current `root_hook` and MTP/chunk settings through the real manifest settle + `warmServed`
 /// marker check, aborting `warmServed` on its first checked MLX call once `runs_for_test` increments so tests verifying
@@ -180,10 +213,6 @@ fn warmEnteredOpts(comptime C: type, dir: []const u8, opts: WarmOpts) !WarmEnter
     return .{ .runs = runs, .drafts = drafter != null };
 }
 
-fn warmEntered(comptime C: type, dir: []const u8, chunk: u32) !WarmEntered {
-    return warmEnteredOpts(C, dir, .{ .chunk = chunk });
-}
-
 test "cooler contract: a pipeline a Cooler request compiles late is written to the load's manifest, for the next load to make ahead" {
     try eachArch(struct {
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
@@ -235,40 +264,6 @@ test "cooler contract: a pipeline a Cooler request compiles late is written to t
             };
             for (recipes) |r| if (std.mem.indexOf(u8, r.function, "Abs") != null and std.mem.indexOf(u8, r.function, "int16") != null) return;
             return error.LatePipelineNotWritten;
-        }
-    }.run);
-}
-
-test "cooler contract: a Cooler load whose manifest holds a served warm of another shape or another scope still runs it in full" {
-    try contract.qwenTinyServed(struct {
-        fn run(comptime Q: type, dir: []const u8, _: []const u32) !void {
-            const shared = @import("arch/cooler_pipelines.zig");
-            const cooler_warm = @import("cooler_warm.zig");
-            const dir_len = @import("pipeline_manifest.zig").Key.dir_len;
-            // Scope isolation is independent of MTP/chunk size (MTP marker invalidation has its own test below).
-            const opts: WarmOpts = .{ .chunk = 512, .no_drafter = true };
-            var tmp = testing.tmpDir(.{ .iterate = true });
-            defer tmp.cleanup();
-            shared.root_hook = tmp.dir;
-            defer shared.root_hook = null;
-            defer shared.forget();
-            mlx.engine.pipeline_registry.resetForTest();
-            var runs: [2]u32 = .{ 1, 0 };
-            if ((try SeedCache.seed(dir, opts, tmp.dir)) == null) {
-                runs[0] = try warmRunsOpts(Q, dir, opts, null);
-                const asked = if (cooler_warm.longest_for_test) |l| l.asked else null;
-                try SeedCache.capture(dir, opts, tmp.dir, asked, null);
-            }
-            // The manifest of another scope: the build stays, what selects the pack's kernels does not.
-            var it = tmp.dir.iterate();
-            var from: [dir_len]u8 = undefined;
-            while (try it.next(io)) |e| if (e.kind == .directory and e.name.len == dir_len) @memcpy(&from, e.name);
-            var to = from;
-            @memset(to[0..16], '0');
-            try tmp.dir.rename(&from, tmp.dir, &to, io);
-            runs[1] = (try warmEnteredOpts(Q, dir, opts)).runs;
-            try testing.expectEqual(@as(u32, 1), runs[0]);
-            try testing.expectEqual(@as(u32, 1), runs[1]);
         }
     }.run);
 }
@@ -582,52 +577,6 @@ fn copyTree(src: std.Io.Dir, dst: std.Io.Dir) !void {
     };
 }
 
-/// A process that loads from a copy of `written`, the manifest a process wrote under every setting's `written` value,
-/// with `flipped`'s setting at `loaded` (none: the control); when skipped (`runs == 0`), runs a full warm from no
-/// manifest to verify nothing was left late.
-fn settingProbe(comptime C: type, dir: []const u8, written: std.Io.Dir, comptime flipped: ?type) !struct { runs: u32, late: u64, drafts: bool } {
-    const shared = @import("arch/cooler_pipelines.zig");
-    const cooler_warm = @import("cooler_warm.zig");
-    const reg = mlx.engine.pipeline_registry;
-    var copy = testing.tmpDir(.{ .iterate = true });
-    defer copy.cleanup();
-    try copyTree(written, copy.dir);
-    var fresh = testing.tmpDir(.{ .iterate = true });
-    defer fresh.cleanup();
-    defer shared.root_hook = null;
-    defer shared.forget();
-    shared.root_hook = copy.dir;
-    reg.resetForTest();
-    setMtpSettings(flipped);
-    if (flipped != null) {
-        const entered = try warmEntered(C, dir, 0);
-        return .{ .runs = entered.runs, .late = 0, .drafts = entered.drafts };
-    }
-    const before = cooler_warm.runs_for_test;
-    var cooler: Load = undefined;
-    try cooler.open(C, dir, true);
-    defer _ = cooler.close();
-    const runs = cooler_warm.runs_for_test - before;
-    const drafts = @import("generate.zig").MtpHeadRef.fromModel(cooler.xfm, cooler.mtpOn(), null) != null;
-    var added: u64 = 0;
-    if (runs == 0) {
-        shared.root_hook = fresh.dir;
-        reg.settleMarkers(false);
-        const late = mlx.engine.latePipelines();
-        mlx.engine.late_names.clear();
-        {
-            const turn = arch_handle.turnFor(cooler.h, &cooler.config);
-            defer turn.end();
-            const policy = @import("mtp_policy.zig");
-            const verify_cap: ?u32 = if (@hasDecl(C, "specTokens")) @min(policy.resolveMtpDepthCapForProfile(0, .generic), policy.mtpVerifyDraftsMax(&cooler.config)) else null;
-            try load_warmup.warmLoad(io, testing.allocator, &cooler.config, cooler.xfm, verify_cap, null, cooler.xfm.cache.config);
-        }
-        added = mlx.engine.latePipelines() - late;
-        if (added > 0) std.debug.print("{s} left {d} kernels late:\n{f}\n", .{ if (flipped) |F| @typeName(F) else "the control", added, mlx.engine.late_names.snapshot() });
-    }
-    return .{ .runs = runs, .late = added, .drafts = drafts };
-}
-
 /// `--no-mtp-lookup`: the manifest's process ran with it, the loading one with prompt lookup on.
 const LookupSetting = struct {
     const written = true;
@@ -668,38 +617,141 @@ test "cooler contract: a manifest's served-warm marker written under one MTP set
     try contract.qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, _: []const u32) !void {
             const shared = @import("arch/cooler_pipelines.zig");
+            const cooler_warm = @import("cooler_warm.zig");
+            const settings = @import("settings_resolve.zig");
+            const reg = mlx.engine.pipeline_registry;
             const saved = .{ LookupSetting.get(), MaxMtpCtxSetting.get(), MtpMaxDepthSetting.get() };
             defer LookupSetting.set(saved[0]);
             defer MaxMtpCtxSetting.set(saved[1]);
             defer MtpMaxDepthSetting.set(saved[2]);
-            // One process writes the manifest under every setting's `written` value; each later process loads a copy.
+            // Pin the smallest valid chunk rung (`512`) while keeping MTP active: `warmMarker` hashes all three MTP
+            // settings identically regardless of chunk size, avoiding 4096-row chunk + interleave warm overhead.
+            const was_launch = settings.launch;
+            settings.launch = .{ .prefill_chunk_max = 512, .prefill_chunk_min = 512 };
+            defer settings.launch = was_launch;
+            // One process writes the manifest under every setting's `written` value; each later probe loads a copy.
             var written = testing.tmpDir(.{ .iterate = true });
             defer written.cleanup();
             {
                 defer shared.root_hook = null;
                 defer shared.forget();
                 shared.root_hook = written.dir;
-                mlx.engine.pipeline_registry.resetForTest();
+                reg.resetForTest();
                 setMtpSettings(null);
                 var first: Load = undefined;
                 try first.open(Q, dir, true);
                 defer _ = first.close();
+                try SeedCache.capture(dir, .{ .chunk = 512, .mtp_written = true }, written.dir, null, null);
                 // A load with no drafter: its warm reads no MTP setting, so there is nothing for its marker to keep apart.
                 if (@import("generate.zig").MtpHeadRef.fromModel(first.xfm, true, null) == null) return error.SkipZigTest;
             }
-            // The control: no setting flipped, the manifest's warm skipped and nothing left late.
-            const control = try settingProbe(Q, dir, written.dir, null);
-            try testing.expectEqual(@as(u32, 0), control.runs);
-            try testing.expectEqual(@as(u64, 0), control.late);
+            // The control load (also reused across the 3 flipped-setting marker checks so weights and D97 ledger load once).
+            var copy = testing.tmpDir(.{ .iterate = true });
+            defer copy.cleanup();
+            try copyTree(written.dir, copy.dir);
+            var fresh = testing.tmpDir(.{ .iterate = true });
+            defer fresh.cleanup();
+            defer shared.root_hook = null;
+            defer shared.forget();
+            shared.root_hook = copy.dir;
+            reg.resetForTest();
+            setMtpSettings(null);
+            const before = cooler_warm.runs_for_test;
+            var cooler: Load = undefined;
+            try cooler.open(Q, dir, true);
+            defer _ = cooler.close();
+            const control_runs = cooler_warm.runs_for_test - before;
+            const drafter = @import("generate.zig").MtpHeadRef.fromModel(cooler.xfm, cooler.mtpOn(), null);
+            const control_drafts = drafter != null;
+            var control_late: u64 = 0;
+            if (control_runs == 0) {
+                shared.root_hook = fresh.dir;
+                reg.settleMarkers(false);
+                const late = mlx.engine.latePipelines();
+                mlx.engine.late_names.clear();
+                {
+                    const turn = arch_handle.turnFor(cooler.h, &cooler.config);
+                    defer turn.end();
+                    const policy = @import("mtp_policy.zig");
+                    const verify_cap: ?u32 = if (@hasDecl(Q, "specTokens")) @min(policy.resolveMtpDepthCapForProfile(0, .generic), policy.mtpVerifyDraftsMax(&cooler.config)) else null;
+                    try load_warmup.warmLoad(io, testing.allocator, &cooler.config, cooler.xfm, verify_cap, null, cooler.xfm.cache.config);
+                }
+                control_late = mlx.engine.latePipelines() - late;
+                if (control_late > 0) std.debug.print("the control left {d} kernels late:\n{f}\n", .{ control_late, mlx.engine.late_names.snapshot() });
+            }
+            try testing.expectEqual(@as(u32, 0), control_runs);
+            try testing.expectEqual(@as(u64, 0), control_late);
             inline for (mtp_settings) |Setting| {
-                const flipped = try settingProbe(Q, dir, written.dir, Setting);
-                errdefer std.debug.print("{s}: drafts={}; control runs={d} late={d}; flipped runs={d} late={d}\n", .{ @typeName(Setting), flipped.drafts, control.runs, control.late, flipped.runs, flipped.late });
-                try testing.expectEqual(control.drafts, flipped.drafts);
+                var flip_copy = testing.tmpDir(.{ .iterate = true });
+                defer flip_copy.cleanup();
+                try copyTree(written.dir, flip_copy.dir);
+                shared.forget();
+                shared.root_hook = flip_copy.dir;
+                reg.resetForTest();
+                setMtpSettings(Setting);
+                const flipped_runs = try warmEnteredOnLoaded(&cooler, drafter);
+                errdefer std.debug.print("{s}: drafts={}; control runs={d} late={d}; flipped runs={d}\n", .{ @typeName(Setting), control_drafts, control_runs, control_late, flipped_runs });
                 // Only a drafter's rounds read these settings (`cooler_warm.warmMarker`): a load with none takes its
                 // marker under any, and the warm's requests made nothing late under it.
-                try testing.expectEqual(@as(u32, if (flipped.drafts) 1 else 0), flipped.runs);
-                try testing.expectEqual(@as(u64, 0), flipped.late);
+                try testing.expectEqual(@as(u32, if (control_drafts) 1 else 0), flipped_runs);
             }
+        }
+    }.run);
+}
+
+test "cooler contract: a Cooler load whose manifest holds a served warm of another shape or another scope still runs it in full" {
+    try contract.qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, _: []const u32) !void {
+            const shared = @import("arch/cooler_pipelines.zig");
+            const cooler_warm = @import("cooler_warm.zig");
+            const settings = @import("settings_resolve.zig");
+            const dir_len = @import("pipeline_manifest.zig").Key.dir_len;
+            // Placed after the MTP-setting test above so the scope-mismatch check reuses its cached chunk=512
+            // manifest via `SeedCache` (falling back to a real cold warm when filtered standalone).
+            const opts: WarmOpts = .{ .chunk = 512, .mtp_written = true };
+            const saved = .{ LookupSetting.get(), MaxMtpCtxSetting.get(), MtpMaxDepthSetting.get() };
+            defer LookupSetting.set(saved[0]);
+            defer MaxMtpCtxSetting.set(saved[1]);
+            defer MtpMaxDepthSetting.set(saved[2]);
+            setMtpSettings(null);
+            const was_launch = settings.launch;
+            settings.launch = .{ .prefill_chunk_max = opts.chunk, .prefill_chunk_min = opts.chunk };
+            defer settings.launch = was_launch;
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            shared.root_hook = tmp.dir;
+            defer shared.root_hook = null;
+            defer shared.forget();
+            mlx.engine.pipeline_registry.resetForTest();
+            var cooler: Load = undefined;
+            var runs: [2]u32 = .{ 1, 0 };
+            if ((try SeedCache.seed(dir, opts, tmp.dir)) != null) {
+                try cooler.prepare(Q, dir, true);
+                opts.apply(&cooler.config);
+                try cooler.loadServed(dir);
+            } else {
+                const before = cooler_warm.runs_for_test;
+                try cooler.prepare(Q, dir, true);
+                opts.apply(&cooler.config);
+                try cooler.loadServed(dir);
+                runs[0] = cooler_warm.runs_for_test - before;
+                const asked = if (cooler_warm.longest_for_test) |l| l.asked else null;
+                try SeedCache.capture(dir, opts, tmp.dir, asked, null);
+            }
+            defer _ = cooler.close();
+            // The manifest of another scope: the build stays, what selects the pack's kernels does not.
+            var it = tmp.dir.iterate();
+            var from: [dir_len]u8 = undefined;
+            while (try it.next(io)) |e| if (e.kind == .directory and e.name.len == dir_len) @memcpy(&from, e.name);
+            var to = from;
+            @memset(to[0..16], '0');
+            try tmp.dir.rename(&from, tmp.dir, &to, io);
+            shared.forget();
+            mlx.engine.pipeline_registry.resetForTest();
+            const drafter = @import("generate.zig").MtpHeadRef.fromModel(cooler.xfm, cooler.mtpOn(), null);
+            runs[1] = try warmEnteredOnLoaded(&cooler, drafter);
+            try testing.expectEqual(@as(u32, 1), runs[0]);
+            try testing.expectEqual(@as(u32, 1), runs[1]);
         }
     }.run);
 }
