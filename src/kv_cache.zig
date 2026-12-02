@@ -4422,9 +4422,19 @@ test "the compaction of a ringed arch's sliding layers in a decode step on MLX h
         _ = try mlxPeakOver(s, Step, .{ .cache = &cache, .cfg = &cfg, .add = cap, .s = s });
         var dearest: u64 = 0;
         var rows: usize = cap;
-        while (rows < cap + 3 * ModelConfig.SWA_RING_SLACK) : (rows += 1) {
+        const end = cap + 3 * ModelConfig.SWA_RING_SLACK;
+        while (rows < end) {
+            // Jump straight to the ring cap when headroom remains: only the 1-row step past `cap` compacts.
+            const headroom = cap -| cache.entries[1].offset;
+            if (headroom > 0) {
+                const fill = @min(headroom, end - rows);
+                try (Step{ .cache = &cache, .cfg = &cfg, .add = fill, .s = s }).run();
+                rows += fill;
+                if (rows >= end) break;
+            }
             const before = KVCache.bufferCapacity(cache.entries[1].keys.array);
             const peak = try mlxPeakOver(s, Step, .{ .cache = &cache, .cfg = &cfg, .add = 1, .s = s });
+            rows += 1;
             // A step past the ring's cap compacts every sliding layer's buffers.
             if (cache.entries[1].offset < before) {
                 compactions += 1;

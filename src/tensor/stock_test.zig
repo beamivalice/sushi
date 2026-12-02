@@ -3413,6 +3413,39 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     const has_nax = @import("sushi_exl3").device.current().has(.matrix_g17);
     var res: catalog.Resolved = undefined;
 
+    // Collect every resolved PSO check across sections 1..15 and specialize them in parallel so
+    // Metal compiles the ~164 AIR -> AGX specializations across cores instead of one at a time.
+    const SpecProbe = struct {
+        fn_name: [512]u8 = undefined,
+        fn_len: usize = 0,
+        flags: [catalog.max_fc_bools]metal.Flag = undefined,
+        n_flags: usize = 0,
+        ints: [catalog.max_fc_ints]metal.IntConstant = undefined,
+        n_ints: usize = 0,
+        min_threads: usize = 0,
+
+        fn queue(list: *std.ArrayList(@This()), r: *const catalog.Resolved, min_threads: usize) !void {
+            var p: @This() = .{ .min_threads = min_threads };
+            const name = r.fnName();
+            if (name.len >= p.fn_name.len) return error.TensorShape;
+            @memcpy(p.fn_name[0..name.len], name);
+            p.fn_name[name.len] = 0;
+            p.fn_len = name.len;
+            for (r.flagSlice(), 0..) |f, i| p.flags[i] = .{ .index = f.index, .value = f.value };
+            p.n_flags = r.n_flags;
+            for (r.intSlice(), 0..) |c, i| p.ints[i] = .{ .index = c.index, .value = c.value };
+            p.n_ints = r.n_ints;
+            try list.append(testing.allocator, p);
+        }
+
+        fn zname(self: *const @This()) [:0]const u8 {
+            return self.fn_name[0..self.fn_len :0];
+        }
+    };
+    var probes: std.ArrayList(SpecProbe) = .empty;
+    defer probes.deinit(testing.allocator);
+    try probes.ensureTotalCapacity(testing.allocator, 180);
+
     // 1. tg_caps.topk (32 vs 33) on sushi_exl3_down_reduce.
     const red_ins = [_]catalog.RuntimeInput{
         .{ .name = "inner", .dtype = .float16 },
@@ -3426,7 +3459,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "TOPK", .value = .{ .int = exl3_mod.tg_caps.topk } },
     };
     try testing.expect(catalog.resolve("sushi_exl3_down_reduce", &red_ins, &.{.bfloat16}, &red_ok, &res));
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     var red_bad = red_ok;
     red_bad[2] = .{ .name = "TOPK", .value = .{ .int = exl3_mod.tg_caps.topk + 1 } };
     try testing.expect(!catalog.resolve("sushi_exl3_down_reduce", &red_ins, &.{.bfloat16}, &red_bad, &res));
@@ -3452,7 +3485,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "S_DOWN_NSPLIT", .value = .{ .int = 1 } },
     };
     try testing.expect(catalog.resolve("sushi_exl3_down_reduce_fused_shared", &redf_ins, &.{.bfloat16}, &redf_ok, &res));
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     var redf_bad = redf_ok;
     redf_bad[4] = .{ .name = "TOPK", .value = .{ .int = exl3_mod.tg_caps.topk_fused + 1 } };
     try testing.expect(!catalog.resolve("sushi_exl3_down_reduce_fused_shared", &redf_ins, &.{.bfloat16}, &redf_bad, &res));
@@ -3468,7 +3501,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "EXPERTS", .value = .{ .int = exl3_mod.tg_caps.experts } },
     };
     try testing.expect(catalog.resolve("sushi_exl3_gpu_windows", &win_ins, &.{ .uint32, .uint32, .uint32 }, &win_ok, &res));
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     var win_bad = win_ok;
     win_bad[1] = .{ .name = "EXPERTS", .value = .{ .int = exl3_mod.tg_caps.experts + 1 } };
     try testing.expect(!catalog.resolve("sushi_exl3_gpu_windows", &win_ins, &.{ .uint32, .uint32, .uint32 }, &win_bad, &res));
@@ -3492,7 +3525,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "FUNNEL", .value = .{ .int = 1 } },
     };
     try testing.expect(catalog.resolve("sushi_exl3_pair_gemv", &pg_ins, &.{ .float32, .float32 }, &pg_ok, &res));
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     var pg_t = pg_ok;
     pg_t[2] = .{ .name = "IDIM", .value = .{ .int = 8192 } };
     pg_t[4] = .{ .name = "NSPLIT", .value = .{ .int = 2 } }; // 2 * 4096 = 8192 > 7680
@@ -3517,7 +3550,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "FUNNEL", .value = .{ .int = 1 } },
     };
     try testing.expect(catalog.resolve("sushi_exl3_down_prepared", &dp_ins, &.{.float16}, &dp_ok, &res));
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     var dp_bad = dp_ok;
     dp_bad[2] = .{ .name = "IDIM", .value = .{ .int = exl3_mod.tg_caps.down_prepared + 128 } };
     try testing.expect(!catalog.resolve("sushi_exl3_down_prepared", &dp_ins, &.{.float16}, &dp_bad, &res));
@@ -3540,11 +3573,11 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "CLAMP_LIMIT", .value = .{ .int = 7 } },
     };
     try testing.expect(catalog.resolve("sushi_exl3_clamped_middle_down", &cmd_ins, &.{.float16}, &cmd_ok, &res));
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     var cmd_post = cmd_ok;
     cmd_post[4] = .{ .name = "CLAMP_LIMIT", .value = .{ .int = 256 + 7 } };
     try testing.expect(catalog.resolve("sushi_exl3_clamped_middle_down", &cmd_ins, &.{.float16}, &cmd_post, &res));
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     var cmd_bad = cmd_ok;
     cmd_bad[2] = .{ .name = "IDIM", .value = .{ .int = exl3_mod.tg_caps.clamped_mid_prepared + 128 } };
     try testing.expect(!catalog.resolve("sushi_exl3_clamped_middle_down", &cmd_ins, &.{.float16}, &cmd_bad, &res));
@@ -3567,7 +3600,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "SB3", .value = .{ .int = exl3_mod.tg_caps.rms_fin } },
     };
     try testing.expect(catalog.resolve("sushi_exl3_rows_finish_rms", &rms_ins, &.{.bfloat16}, &rms_ok, &res));
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     var rms_bad = rms_ok;
     rms_bad[4] = .{ .name = "NORM", .value = .{ .int = exl3_mod.tg_caps.rms_fin + 128 } };
     try testing.expect(!catalog.resolve("sushi_exl3_rows_finish_rms", &rms_ins, &.{.bfloat16}, &rms_bad, &res));
@@ -3593,7 +3626,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "QAT", .value = .{ .int = 2048 } },
     };
     try testing.expect(catalog.resolve("sushi_exl3_rows_finish_rms_ring", &ring_ins, &.{ .bfloat16, .bfloat16 }, &ring_ok, &res));
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     var ring_bad = ring_ok;
     ring_bad[5] = .{ .name = "KV_D", .value = .{ .int = exl3_mod.tg_caps.rms_kfin + 128 } };
     try testing.expect(!catalog.resolve("sushi_exl3_rows_finish_rms_ring", &ring_ins, &.{ .bfloat16, .bfloat16 }, &ring_bad, &res));
@@ -3612,7 +3645,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "HC", .value = .{ .int = exl3_mod.tg_caps.expand_hc } },
     };
     try testing.expect(catalog.resolve("sushi_exl3_rows_finish_expand", &exp_ins, &.{.bfloat16}, &exp_ok, &res));
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     var exp_bad = exp_ok;
     exp_bad[3] = .{ .name = "HC", .value = .{ .int = exl3_mod.tg_caps.expand_hc + 1 } };
     try testing.expect(!catalog.resolve("sushi_exl3_rows_finish_expand", &exp_ins, &.{.bfloat16}, &exp_bad, &res));
@@ -3636,7 +3669,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         if (fc.index == 41 and fc.value == 0) saw_clamp0 = true;
     }
     try testing.expect(saw_clamp0);
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     try testing.expect(!catalog.resolve("sushi_exl3_rg_mid_clamp-1", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
     try testing.expect(catalog.resolve("sushi_exl3_rg_mid_pclamp7", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
     var saw_pclamp7 = false;
@@ -3644,7 +3677,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         if (fc.index == 41 and fc.value == 263) saw_pclamp7 = true;
     }
     try testing.expect(saw_pclamp7);
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     try testing.expect(!catalog.resolve("sushi_exl3_rg_mid_pclamp0", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
     try testing.expect(!catalog.resolve("sushi_exl3_rg_mid_pclamp129", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
     try testing.expect(!catalog.resolve("sushi_exl3_rg_mid_pclamp-7", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
@@ -3675,7 +3708,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         if (fc.index == 41 and fc.value == 263) saw_down_pclamp7 = true;
     }
     try testing.expect(saw_down_pclamp7);
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     const fz_mid_p_ins = [_]catalog.RuntimeInput{
         .{ .name = "ig", .dtype = .float32 },
         .{ .name = "iu", .dtype = .float32 },
@@ -3709,7 +3742,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         if (fc.index == 41 and fc.value == 263) saw_fz_pclamp7 = true;
     }
     try testing.expect(saw_fz_pclamp7);
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 32);
+    try SpecProbe.queue(&probes, &res, 32);
     var fz_mid_psnax_ins = fz_mid_p_ins;
     fz_mid_psnax_ins[6].dtype = .float32;
     fz_mid_psnax_ins[7].dtype = .float32;
@@ -3732,7 +3765,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         if (fc.index == 41 and fc.value == 263) saw_fz_snax_pclamp7 = true;
     }
     try testing.expect(saw_fz_snax_pclamp7);
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 32);
+    try SpecProbe.queue(&probes, &res, 32);
 
     // 9. sushi_exl3_k4_gemm_sorted accepts int32 eids via idxSlot.
     const gs_ins = [_]catalog.RuntimeInput{
@@ -3749,7 +3782,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "WIN", .value = .{ .int = 32 } },
     };
     try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_sorted", &gs_ins, &.{.float16}, &gs_targs, &res));
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
 
     // 10. sushi_exl3_rows_nax_thru_counted_rms enforces ROWS * CHUNK <= 4096 and ODIM <= 4096.
     if (has_nax) {
@@ -3781,7 +3814,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
             .{ .name = "SB3", .value = .{ .int = 4096 } },
         };
         try testing.expect(catalog.resolve("sushi_exl3_rows_nax_thru_counted_rms", &cnt_rms_ins, &.{ .float32, .float32, .uint32 }, &cnt_rms_ok, &res));
-        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+        try SpecProbe.queue(&probes, &res, 128);
         var cnt_rms_bad = cnt_rms_ok;
         cnt_rms_bad[10] = .{ .name = "CHUNK", .value = .{ .int = 640 } }; // 8 * 640 = 5120 > 4096
         try testing.expect(!catalog.resolve("sushi_exl3_rows_nax_thru_counted_rms", &cnt_rms_ins, &.{ .float32, .float32, .uint32 }, &cnt_rms_bad, &res));
@@ -3799,7 +3832,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
             .{ .name = "OUT_T", .value = .{ .dtype = dt } },
         };
         try testing.expect(catalog.resolve("sushi_group_splitk_accum", &gacc_ins, &.{dt}, &gacc_targs, &res));
-        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+        try SpecProbe.queue(&probes, &res, 128);
     }
 
     // 12. Shared fc_filter guards: vqmm_ks K_PARTS <= 8, vqmm_nax BITS in {4,5,6,8} & KCONST%GS==0, and non-panicking invalid BITS/NPT.
@@ -3818,7 +3851,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "K_PARTS", .value = .{ .int = 8 } },
     };
     try testing.expect(catalog.resolve("sushi_vqmm_ks_m2_n4", &vq_ins, &.{.bfloat16}, &vq_ok, &res));
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     var vq_bad = vq_ok;
     vq_bad[3] = .{ .name = "K_PARTS", .value = .{ .int = 9 } };
     try testing.expect(!catalog.resolve("sushi_vqmm_ks_m2_n4", &vq_ins, &.{.bfloat16}, &vq_bad, &res));
@@ -3901,7 +3934,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "E_size", .dtype = .int32, .scalar = true },
     };
     try testing.expect(catalog.resolve("sushi_affine_gather_offsets", &goff_ins, &.{.int32}, &.{}, &res));
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     for ([_]@import("metallib_spec.zig").Dtype{ .bfloat16, .float16 }) |dt| {
         const q_ins = [_]catalog.RuntimeInput{.{ .name = "x", .dtype = dt }};
         var q_res128: catalog.Resolved = undefined;
@@ -3918,9 +3951,9 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
             .{ .name = "GS", .value = .{ .int = 32 } },
         };
         try testing.expect(catalog.resolve("sushi_affine_int8_quant", &q_ins, &.{ .int8, .float32 }, &q_targs64, &res));
-        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
+        try SpecProbe.queue(&probes, &res, 256);
         try testing.expect(catalog.resolve("sushi_affine_int8_quant", &q_ins, &.{ .int8, .float32 }, &q_targs128, &q_res128));
-        try testing.expect((try specializeMaxThreads(dev, l, &q_res128)) >= 256);
+        try SpecProbe.queue(&probes, &q_res128, 256);
         try testing.expect(!std.mem.eql(u8, res.hashKey(), q_res128.hashKey()));
         try testing.expect(!catalog.resolve("sushi_affine_int8_quant", &q_ins, &.{ .int8, .float32 }, &q_bad_gs, &res));
 
@@ -3959,15 +3992,15 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
                         .{ .name = "ALIGNED_N", .value = .{ .boolean = aligned_n } },
                     };
                     try testing.expect(catalog.resolve("sushi_affine_int8_qmm_nax", &qmm_ins, &.{dt}, &targs64, &res));
-                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+                    try SpecProbe.queue(&probes, &res, 128);
                     try testing.expect(catalog.resolve("sushi_affine_int8_qmm_nax", &qmm_ins, &.{dt}, &targs128, &res128));
-                    try testing.expect((try specializeMaxThreads(dev, l, &res128)) >= 128);
+                    try SpecProbe.queue(&probes, &res128, 128);
                     try testing.expect(!std.mem.eql(u8, res.hashKey(), res128.hashKey()));
 
                     try testing.expect(catalog.resolve("sushi_affine_int8_gather_qmm_nax", &gqmm_ins, &.{dt}, &targs64, &res));
-                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+                    try SpecProbe.queue(&probes, &res, 128);
                     try testing.expect(catalog.resolve("sushi_affine_int8_gather_qmm_nax", &gqmm_ins, &.{dt}, &targs128, &res128));
-                    try testing.expect((try specializeMaxThreads(dev, l, &res128)) >= 128);
+                    try SpecProbe.queue(&probes, &res128, 128);
                     try testing.expect(!std.mem.eql(u8, res.hashKey(), res128.hashKey()));
                 }
             }
@@ -4065,7 +4098,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
 
     // 14. Track I3 fp8_block & mxfp8 INT8 NAX kernels resolve and compile PSOs across bf16/f16 and ALIGNED_N.
     try testing.expect(catalog.resolve("sushi_fp8_gather_offsets", &goff_ins, &.{.int32}, &.{}, &res));
-    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try SpecProbe.queue(&probes, &res, 128);
     for ([_]@import("metallib_spec.zig").Dtype{ .bfloat16, .float16 }) |dt| {
         const fq_ins = [_]catalog.RuntimeInput{.{ .name = "x", .dtype = dt }};
         for ([_]i32{ 32, 128 }) |gs| {
@@ -4074,7 +4107,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
                 .{ .name = "GS", .value = .{ .int = gs } },
             };
             try testing.expect(catalog.resolve("sushi_fp8_int8_quant", &fq_ins, &.{ .int8, .float32 }, &fq_targs, &res));
-            try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
+            try SpecProbe.queue(&probes, &res, 256);
         }
 
         if (has_nax) {
@@ -4119,13 +4152,13 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
                         .{ .name = "ALIGNED_N", .value = .{ .boolean = aligned_n } },
                     };
                     try testing.expect(catalog.resolve("sushi_fp8_block_int8_qmm_nax", &bq_ins, &.{dt}, &targs, &res));
-                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= min_threads);
+                    try SpecProbe.queue(&probes, &res, min_threads);
                     try testing.expect(catalog.resolve("sushi_fp8_block_int8_gather_qmm_nax", &bgq_ins, &.{dt}, &targs, &res));
-                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= min_threads);
+                    try SpecProbe.queue(&probes, &res, min_threads);
                     try testing.expect(catalog.resolve("sushi_mxfp8_int8_qmm_nax", &mq_ins, &.{dt}, &targs, &res));
-                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= min_threads);
+                    try SpecProbe.queue(&probes, &res, min_threads);
                     try testing.expect(catalog.resolve("sushi_mxfp8_int8_gather_qmm_nax", &mgq_ins, &.{dt}, &targs, &res));
-                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= min_threads);
+                    try SpecProbe.queue(&probes, &res, min_threads);
 
                     const targs3 = [_]catalog.RuntimeTarg{
                         .{ .name = "T", .value = .{ .dtype = dt } },
@@ -4139,7 +4172,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
                         .{ .name = "VSB", .value = .{ .int = 0x3f800000 } },
                     };
                     try testing.expect(catalog.resolve("sushi_fp8_block_int8_qmm3_nax", &bq_ins, &.{ dt, dt, dt }, &targs3, &res));
-                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= min_threads);
+                    try SpecProbe.queue(&probes, &res, min_threads);
                 }
             }
         }
@@ -4170,9 +4203,9 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
                 .{ .name = "GS", .value = .{ .int = gs } },
             };
             try testing.expect(catalog.resolve("sushi_affine_rmsnorm_int8_quant", &rn_ins, &.{ .int8, .float32 }, &rn_targs, &res));
-            try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 512);
+            try SpecProbe.queue(&probes, &res, 512);
             try testing.expect(catalog.resolve("sushi_affine_add_rmsnorm_int8_quant", &arn_ins, &.{ dt, .int8, .float32 }, &rn_targs, &res));
-            try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 512);
+            try SpecProbe.queue(&probes, &res, 512);
             for ([_]bool{ false, true }) |clamp| {
                 const sw_targs = [_]catalog.RuntimeTarg{
                     .{ .name = "T", .value = .{ .dtype = dt } },
@@ -4180,7 +4213,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
                     .{ .name = "CLAMP", .value = .{ .boolean = clamp } },
                 };
                 try testing.expect(catalog.resolve("sushi_affine_swiglu_int8_quant", &sw_ins, &.{ .int8, .float32 }, &sw_targs, &res));
-                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
+                try SpecProbe.queue(&probes, &res, 256);
             }
         }
         const bad_aff_targs = [_]catalog.RuntimeTarg{
@@ -4195,9 +4228,9 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
                 .{ .name = "GS", .value = .{ .int = gs } },
             };
             try testing.expect(catalog.resolve("sushi_fp8_rmsnorm_int8_quant", &rn_ins, &.{ .int8, .float32 }, &rn_targs, &res));
-            try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 512);
+            try SpecProbe.queue(&probes, &res, 512);
             try testing.expect(catalog.resolve("sushi_fp8_add_rmsnorm_int8_quant", &arn_ins, &.{ dt, .int8, .float32 }, &rn_targs, &res));
-            try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 512);
+            try SpecProbe.queue(&probes, &res, 512);
             for ([_]bool{ false, true }) |clamp| {
                 const sw_targs = [_]catalog.RuntimeTarg{
                     .{ .name = "T", .value = .{ .dtype = dt } },
@@ -4205,7 +4238,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
                     .{ .name = "CLAMP", .value = .{ .boolean = clamp } },
                 };
                 try testing.expect(catalog.resolve("sushi_fp8_swiglu_int8_quant", &sw_ins, &.{ .int8, .float32 }, &sw_targs, &res));
-                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
+                try SpecProbe.queue(&probes, &res, 256);
             }
         }
         const bad_fp8_targs = [_]catalog.RuntimeTarg{
@@ -4213,6 +4246,55 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
             .{ .name = "GS", .value = .{ .int = 64 } },
         };
         try testing.expect(!catalog.resolve("sushi_fp8_rmsnorm_int8_quant", &rn_ins, &.{ .int8, .float32 }, &bad_fp8_targs, &res));
+    }
+
+    const Ctx = struct {
+        dev: *const metal.Device,
+        mlib: metal.Library,
+        items: []const SpecProbe,
+        next: std.atomic.Value(usize) = .init(0),
+        failed: std.atomic.Value(usize) = .init(0),
+        first_bad: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+        first_tg: std.atomic.Value(usize) = .init(0),
+
+        fn run(self: *@This()) void {
+            while (true) {
+                const i = self.next.fetchAdd(1, .monotonic);
+                if (i >= self.items.len) return;
+                const pr = &self.items[i];
+                const p = self.dev.pipelineOfConstants(self.mlib, pr.zname(), pr.flags[0..pr.n_flags], pr.ints[0..pr.n_ints]) catch {
+                    _ = self.failed.fetchAdd(1, .monotonic);
+                    _ = self.first_bad.cmpxchgStrong(std.math.maxInt(usize), i, .acq_rel, .monotonic);
+                    continue;
+                };
+                defer p.release();
+                if (p.max_threads < pr.min_threads) {
+                    _ = self.failed.fetchAdd(1, .monotonic);
+                    if (self.first_bad.cmpxchgStrong(std.math.maxInt(usize), i, .acq_rel, .monotonic) == null) {
+                        self.first_tg.store(p.max_threads, .release);
+                    }
+                }
+            }
+        }
+    };
+
+    var ctx: Ctx = .{ .dev = dev, .mlib = l, .items = probes.items };
+    const n_workers: usize = @min(std.Thread.getCpuCount() catch 8, 16);
+    var workers: [16]std.Thread = undefined;
+    var started: usize = 0;
+    for (workers[0..n_workers]) |*w| {
+        w.* = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch break;
+        started += 1;
+    }
+    if (started == 0) Ctx.run(&ctx);
+    for (workers[0..started]) |w| w.join();
+    if (ctx.failed.load(.acquire) != 0) {
+        const bad_idx = ctx.first_bad.load(.acquire);
+        const bad = &probes.items[bad_idx];
+        std.debug.print("stock metallib probe failed ({d}/{d}): {s} got max_threads={d} want>={d}\n", .{
+            ctx.failed.load(.acquire), probes.items.len, bad.zname(), ctx.first_tg.load(.acquire), bad.min_threads,
+        });
+        return error.StockMetallibProbeFailed;
     }
 }
 
