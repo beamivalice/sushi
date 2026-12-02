@@ -139,8 +139,7 @@ pub fn serverServices() services_mod.Services {
         },
         .storage = .{
             .load_serving_bill = &bills.loadServingBill,
-            .hot_cache_budget_invalidate = &bills_policy.clearResolvedPrefixCacheMem,
-            .disk_ask = &bills_policy.diskAsk,
+            .disk_ask = &bills_policy.diskAskFor,
             .effective_ssm_stride = &bills_policy.effectiveSsmCheckpointStride,
         },
         .thinking = .{
@@ -287,17 +286,17 @@ pub fn serve(
     // using the per-LoadParams capacity + byte budget. Surface a friendly
     // log line so users see whether the cache engaged.
     if (scheduler.hotPrefixCache() != null) {
-        if (!server_state.prefix_cache_ram_enabled and bills_policy.diskTierOn(config)) {
+        if (!config.prefix_cache.isRamActive() and bills_policy.diskTierOn(config)) {
             log.info("Prefix cache: SSD ONLY (RAM retention off)\n", .{});
-        } else if (bills_policy.resolvedPrefixCacheMem() > 0) {
-            const cap_mb = @as(f64, @floatFromInt(bills_policy.resolvedPrefixCacheMem())) / (1024.0 * 1024.0);
+        } else if (bills_policy.resolvedPrefixCacheMemFor(config) > 0) {
+            const cap_mb = @as(f64, @floatFromInt(bills_policy.resolvedPrefixCacheMemFor(config))) / (1024.0 * 1024.0);
             log.info("Hot prefix cache: ENABLED (mem-cap={d:.1} MB, {d} conversations = max_concurrent)\n", .{ cap_mb, config.max_concurrent });
         } else {
             log.info("Hot prefix cache: ENABLED (mem-cap=unlimited, {d} conversations = max_concurrent)\n", .{config.max_concurrent});
         }
-    } else if (server_state.prefix_cache_capacity > 0) {
+    } else if (boots_model) {
         var line_buf: [192]u8 = undefined;
-        log.info("{s}\n", .{bills_policy.hotCacheDisabledLine(&line_buf, server_state.prefix_cache_ram_enabled, bills_policy.diskTierOn(config), config.full_attention_interval > 0)});
+        log.info("{s}\n", .{bills_policy.hotCacheDisabledLine(&line_buf, bills_policy.ramTierOn(config), bills_policy.diskTierOn(config), config.full_attention_interval > 0)});
     }
 
     // `--max-concurrent N` is honored when the model can ride the batched

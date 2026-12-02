@@ -142,9 +142,9 @@ pub fn logitsBytes(c: *const hy4_config.Config, joined: u64) u64 {
 /// this); with none, a point is its position alone, its live point a slot `pointsBytes` bills. 0 where no checkpoint
 /// is taken.
 pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
-    const base = bills_policy.effectiveSsmCheckpointStride(bills_server_state.ssm_checkpoint_stride, bills_server_state.prefix_cache_capacity, bills_server_state.prefix_cache_ram_enabled, bills_policy.diskBytesFor(config));
+    const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
-    if (stride == 0 or bills_server_state.prefix_cache_ram_enabled or bills_policy.diskBytesFor(config) == 0) return 0;
+    if (stride == 0 or bills_policy.ramTierOn(config) or bills_policy.diskBytesFor(config) == 0) return 0;
     return bills_server_state.disk_writer_permit_bytes;
 }
 
@@ -456,10 +456,17 @@ test "hy4 bill: a request's copy of its state is billed at its own size up to th
     try testing.expectEqual(pointsBytes(&c, kv, @import("arch.zig").drafterOn(&config)), terms.points);
     try testing.expectEqual(2 * state_4k + terms.points, terms.at(4096));
     try testing.expectEqual(terms.per_token * 900_000 + terms.fixed + terms.copy_cap + terms.points, terms.at(900_000));
-    // Where no checkpoint is written there is no copy.
+    // Where no checkpoint is written (disk declined or disk off) there is no SSD copy.
     var ram = config;
-    ram.prefix_cache_disk_declined = true;
+    ram.prefix_cache.setDiskDeclined(true);
     try testing.expectEqual(@as(u64, 0), ledgerTerms(&ram, kv, 8192).?.copy_cap);
+    var ram_only = config;
+    ram_only.prefix_cache.stamped = true;
+    ram_only.prefix_cache.plan = .{
+        .disk = .{ .mode = .off, .bytes = 0, .source = .model_key },
+        .ram = .{ .enabled = true, .bytes = 4 << 30, .source = .model_key },
+    };
+    try testing.expectEqual(@as(u64, 0), ledgerTerms(&ram_only, kv, 8192).?.copy_cap);
 }
 
 test "hy4 bill: a joining load's logits pair is billed at the joined cap, a one-row load's at a verify block's" {

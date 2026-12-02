@@ -347,9 +347,20 @@ pub fn restorePointModel(xfm: *trunk.Trunk) bool {
     return xfm.arch_state.step5.model != null;
 }
 
-pub fn ramHoldsNoState(xfm: *trunk.Trunk) bool {
-    const m = xfm.arch_state.step5.model orelse return false;
-    return m.serves_requests;
+/// A served Step-5 model stores reusable RAM prefix state in its parked seats (`m.seats`),
+/// rather than detached copies inside `HotPrefixCache.entries`.
+pub fn ramBacking(xfm: *trunk.Trunk) prefix_arch.RamBacking {
+    const m = xfm.arch_state.step5.model orelse return .snapshots;
+    return if (m.serves_requests) .seats else .snapshots;
+}
+
+/// Resident bytes held by parked seat `i`, or null when unseated, out-of-range, empty, or held by a running request.
+pub fn parkedSeatBytes(xfm: *trunk.Trunk, i: usize) ?u64 {
+    const m = xfm.arch_state.step5.model orelse return null;
+    if (!m.serves_requests or i >= m.seats.len) return null;
+    const seat = &m.seats[i];
+    if (seat.holder != null or seat.req.pos == 0) return null;
+    return requestHeldBytes(&seat.req);
 }
 
 pub const checkpoint_cap: u32 = prefix_controller.default_checkpoint_cap;

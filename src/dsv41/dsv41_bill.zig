@@ -32,7 +32,7 @@ pub fn checkpointReserve(config: *const model_mod.ModelConfig, seq: u64, chunk: 
     // SSD-first, a point the tier takes shares the request's rows and leaves RAM as the writer copies it: what is in
     // flight is the writer's bounded host buffer, and the fixed rings each point copies; the deepest few of those
     // stay in RAM as the next turn's rollback points (`dsv41_prefix.Live`).
-    if (seq >= kv_disk_cache.MIN_PERSIST_TOKENS and prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_server_state.prefix_cache_ram_enabled))
+    if (seq >= kv_disk_cache.MIN_PERSIST_TOKENS and prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config)))
         return @min(bills_server_state.disk_writer_permit_bytes, one) +| (1 + @as(u64, dsv41_prefix.live_point_cap)) *| c.stateFixedBytes(config.drafterOn());
     const held = @min(@as(u64, dsv41_prefix.checkpointMax(bills_server_state.ssm_checkpoint_max)), seq / stride + 1) + 1;
     return held *| one;
@@ -242,7 +242,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const points = point_slots *| point_slot_bytes;
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
-    const copy_cap: u64 = if (stride == 0 or bills_server_state.prefix_cache_ram_enabled or bills_policy.diskBytesFor(config) == 0) 0 else bills_server_state.disk_writer_permit_bytes;
+    const copy_cap: u64 = if (stride == 0 or bills_policy.ramTierOn(config) or bills_policy.diskBytesFor(config) == 0) 0 else bills_server_state.disk_writer_permit_bytes;
     return .{
         .per_token = rate,
         .fixed = live_rings +| floors +| logits_fixed +| owners_fixed,

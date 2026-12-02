@@ -9,7 +9,13 @@ const arch_sched = @import("arch/sched.zig");
 const cooler_side = @import("cooler_side.zig");
 const sched_policy = @import("sched_policy.zig");
 const prefill_plan = @import("prefill_plan.zig");
+const prefix_policy = @import("prefix_policy.zig");
+const disk_placement = @import("disk_placement.zig");
 const status = @import("status.zig");
+
+comptime {
+    std.debug.assert(prefix_policy.DEFAULT_DISK_CAP == disk_placement.DEFAULT_DISK_CAP);
+}
 
 /// Where a load's value for one key came from. A request's own field outranks all of them.
 pub const Source = setting_source.Source;
@@ -167,6 +173,81 @@ pub fn resolveConcurrency(config: *model_mod.ModelConfig) void {
     if (cap > 0 and config.pinned_context > cap) config.pinned_context = cap;
     config.max_concurrent_source = pick.source;
     config.max_concurrent = if (arch_config.exclusiveDecode(config)) 1 else @min(pick.value, maxConcurrentCapFor(config));
+}
+
+/// Server-scope SSD ask (flag > `server.prefix_cache_disk_gb` > default auto 20 GiB cap).
+pub fn serverDiskAsk() prefix_policy.DiskCacheAsk {
+    if (server_state.prefix_cache_disk_flag) |f| return f;
+    if (server_state.serverDiskCacheGb()) |gb| {
+        return .{
+            .mode = if (gb == 0) .off else .cap,
+            .bytes = @as(u64, gb) << 30,
+            .source = .server_key,
+        };
+    }
+    return .{
+        .mode = .auto,
+        .bytes = prefix_policy.DEFAULT_DISK_CAP,
+        .source = .default,
+    };
+}
+
+/// Server-scope RAM ask (flag > `server.prefix_cache_mem_gb` > default off).
+pub fn serverRamAsk() prefix_policy.RamCacheAsk {
+    if (server_state.prefix_cache_mem_flag) |f| return f;
+    if (server_state.serverRamCacheTenths()) |t| {
+        return .{
+            .enabled = t > 0,
+            .bytes = prefix_policy.tenthsGbToBytes(t),
+            .source = .server_key,
+        };
+    }
+    return .{
+        .enabled = false,
+        .bytes = 0,
+        .source = .default,
+    };
+}
+
+/// 4-tier SSD prefix-cache resolution (`--prefix-cache-disk` > `<model>.prefix_cache_disk_gb` >
+/// `server.prefix_cache_disk_gb` > default auto 20 GiB cap).
+pub fn diskCacheAsk(config: *const model_mod.ModelConfig) prefix_policy.DiskCacheAsk {
+    if (server_state.prefix_cache_disk_flag) |f| return f;
+    if (config.overrides.prefix_cache_disk_gb) |gb| {
+        return .{
+            .mode = if (gb == 0) .off else .cap,
+            .bytes = @as(u64, gb) << 30,
+            .source = .model_key,
+        };
+    }
+    return serverDiskAsk();
+}
+
+/// 4-tier RAM prefix-cache resolution (`--prefix-cache-mem` > `<model>.prefix_cache_mem_gb` >
+/// `server.prefix_cache_mem_gb` > default off).
+pub fn ramCacheAsk(config: *const model_mod.ModelConfig) prefix_policy.RamCacheAsk {
+    if (server_state.prefix_cache_mem_flag) |f| return f;
+    if (config.overrides.prefix_cache_mem_tenths) |t| {
+        return .{
+            .enabled = t > 0,
+            .bytes = prefix_policy.tenthsGbToBytes(t),
+            .source = .model_key,
+        };
+    }
+    return serverRamAsk();
+}
+
+pub fn prefixCachePlan(config: *const model_mod.ModelConfig) prefix_policy.PrefixCachePlan {
+    return .{
+        .disk = diskCacheAsk(config),
+        .ram = ramCacheAsk(config),
+    };
+}
+
+/// Stamps the resolved per-model prefix-cache plan onto `config.prefix_cache`.
+pub fn resolvePrefixCache(config: *model_mod.ModelConfig) void {
+    config.prefix_cache.plan = prefixCachePlan(config);
+    config.prefix_cache.stamped = true;
 }
 
 const testing = std.testing;
@@ -373,4 +454,85 @@ test "snapStaticChunkRung snaps every width down to a valid static_chunk_rungs e
         try testing.expectEqual(c.want, got);
         try testing.expect(isStaticChunkRung(got));
     }
+}
+
+test "settings precedence: prefix_cache_disk and prefix_cache_mem obey flag > model_key > server_key > default" {
+    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_mem_flag = server_state.prefix_cache_mem_flag;
+    const saved_srv_disk = server_state.serverDiskCacheGb();
+    const saved_srv_mem = server_state.serverRamCacheTenths();
+    defer {
+        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.prefix_cache_mem_flag = saved_mem_flag;
+        server_state.setServerDiskCacheGb(saved_srv_disk);
+        server_state.setServerRamCacheTenths(saved_srv_mem);
+    }
+
+    server_state.prefix_cache_disk_flag = null;
+    server_state.prefix_cache_mem_flag = null;
+    server_state.setServerDiskCacheGb(null);
+    server_state.setServerRamCacheTenths(null);
+
+    // 1. Defaults: SSD auto (20 GiB cap), RAM off.
+    var cfg: model_mod.ModelConfig = .{};
+    const p_def = prefixCachePlan(&cfg);
+    try testing.expectEqual(.auto, p_def.disk.mode);
+    try testing.expectEqual(prefix_policy.DEFAULT_DISK_CAP, p_def.disk.bytes);
+    try testing.expectEqual(.default, p_def.disk.source);
+    try testing.expect(!p_def.disk.explicit());
+    try testing.expect(p_def.disk.enabled());
+    try testing.expect(!p_def.ram.enabled);
+    try testing.expectEqual(@as(u64, 0), p_def.ram.bytes);
+    try testing.expectEqual(.default, p_def.ram.source);
+    try testing.expect(p_def.anyEnabled());
+
+    // 2. Server keys override defaults.
+    server_state.setServerDiskCacheGb(50);
+    server_state.setServerRamCacheTenths(45); // 4.5 GiB
+    const p_srv = prefixCachePlan(&cfg);
+    try testing.expectEqual(.cap, p_srv.disk.mode);
+    try testing.expectEqual(@as(u64, 50) << 30, p_srv.disk.bytes);
+    try testing.expectEqual(.server_key, p_srv.disk.source);
+    try testing.expect(p_srv.disk.explicit());
+    try testing.expect(p_srv.ram.enabled);
+    try testing.expectEqual(prefix_policy.tenthsGbToBytes(45), p_srv.ram.bytes);
+    try testing.expectEqual(.server_key, p_srv.ram.source);
+
+    // 3. Model keys override server keys, including explicit 0 opt-out when server > 0.
+    cfg.overrides.prefix_cache_disk_gb = 0;
+    cfg.overrides.prefix_cache_mem_tenths = 0;
+    const p_mod_off = prefixCachePlan(&cfg);
+    try testing.expectEqual(.off, p_mod_off.disk.mode);
+    try testing.expectEqual(@as(u64, 0), p_mod_off.disk.bytes);
+    try testing.expectEqual(.model_key, p_mod_off.disk.source);
+    try testing.expect(p_mod_off.disk.explicit());
+    try testing.expect(!p_mod_off.disk.enabled());
+    try testing.expect(!p_mod_off.ram.enabled);
+    try testing.expectEqual(@as(u64, 0), p_mod_off.ram.bytes);
+    try testing.expectEqual(.model_key, p_mod_off.ram.source);
+    try testing.expect(!p_mod_off.anyEnabled());
+
+    // 4. Model keys can also set positive caps while server is off.
+    server_state.setServerDiskCacheGb(0);
+    server_state.setServerRamCacheTenths(0);
+    cfg.overrides.prefix_cache_disk_gb = 12;
+    cfg.overrides.prefix_cache_mem_tenths = 80; // 8.0 GiB
+    resolvePrefixCache(&cfg);
+    try testing.expect(cfg.prefix_cache.stamped);
+    try testing.expectEqual(@as(u64, 12) << 30, cfg.prefix_cache.plan.disk.bytes);
+    try testing.expectEqual(@as(u64, 8) << 30, cfg.prefix_cache.plan.ram.bytes);
+    try testing.expect(cfg.prefix_cache.plan.ram.enabled);
+
+    // 5. CLI flags outrank both model keys and server keys.
+    server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = 3 << 30, .source = .flag };
+    const p_flag = prefixCachePlan(&cfg);
+    try testing.expectEqual(.off, p_flag.disk.mode);
+    try testing.expectEqual(.flag, p_flag.disk.source);
+    try testing.expectEqualStrings("--prefix-cache-disk", p_flag.disk.sourceName());
+    try testing.expect(p_flag.ram.enabled);
+    try testing.expectEqual(@as(u64, 3) << 30, p_flag.ram.bytes);
+    try testing.expectEqual(.flag, p_flag.ram.source);
+    try testing.expectEqualStrings("--prefix-cache-mem", p_flag.ram.sourceName());
+    try testing.expect(p_flag.anyEnabled());
 }

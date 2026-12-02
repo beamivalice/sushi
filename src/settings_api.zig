@@ -27,6 +27,7 @@ const update_mod = @import("update.zig");
 const pack_update = @import("pack_update.zig");
 const effort_mod = @import("effort.zig");
 const bills_machine = @import("bills_machine.zig");
+const prefix_policy = @import("prefix_policy.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const status_mod = @import("status.zig");
 
@@ -58,8 +59,10 @@ pub const ServerView = struct {
     boot_roots: []const []const u8,
     /// Resolved Hugging Face Hub cache path (`HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`), or null.
     hf_cache_dir: ?[]const u8 = null,
-    /// The server-wide ask, which loads without a number of their own start from.
+    /// The server-wide SSD ask, which loads without a number of their own start from.
     ask_bytes: u64,
+    /// The server-wide RAM prefix cache ask (0 = off by default).
+    ram_ask_bytes: u64 = 0,
     /// `--think <word>`, which pins each family's default word it binds.
     think: ?effort_mod.Effort = null,
     /// This Mac's RAM and the `iogpu.wired_limit_mb` this process read at start, in bytes (0 = unknown / undeclared).
@@ -88,6 +91,8 @@ fn overrideValue(o: model_settings.Override, name: []const u8) ?std.json.Value {
     if (eql(u8, name, "prefill_chunk_min")) return if (o.prefill_chunk_min) |v| .{ .integer = v } else null;
     if (eql(u8, name, "max_concurrent")) return if (o.max_concurrent) |v| .{ .integer = v } else null;
     if (eql(u8, name, "max_kv_tokens")) return if (o.max_kv_tokens) |v| .{ .integer = @intCast(v) } else null;
+    if (eql(u8, name, "prefix_cache_disk_gb")) return if (o.prefix_cache_disk_gb) |v| .{ .integer = v } else null;
+    if (eql(u8, name, "prefix_cache_mem_gb")) return if (o.prefix_cache_mem_tenths) |v| model_settings.tenthsJsonValue(v) else null;
     return null;
 }
 
@@ -109,6 +114,8 @@ fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
         .prefill_chunk_min = config.overrides.prefill_chunk_min,
         .max_concurrent = config.overrides.max_concurrent,
         .max_kv_tokens = config.overrides.max_kv_tokens,
+        .prefix_cache_disk_gb = config.overrides.prefix_cache_disk_gb,
+        .prefix_cache_mem_tenths = config.overrides.prefix_cache_mem_tenths,
     };
     arch_flags.putCoolerSetting(config, &o, config.overrides.cooler);
     return o;
@@ -135,6 +142,21 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
     o.prefill_chunk_min = settings_resolve.defaultChunkMin(widest);
     o.max_concurrent = bare.max_concurrent;
     o.max_kv_tokens = bare.max_kv_tokens;
+    o.prefix_cache_disk_gb = switch (bare.prefix_cache.plan.disk.mode) {
+        .off => 0,
+        .auto, .cap => blk: {
+            const b = bare.prefix_cache.plan.disk.bytes;
+            break :blk if (b >= (1 << 30)) @intCast(b >> 30) else null;
+        },
+    };
+    o.prefix_cache_mem_tenths = if (!bare.prefix_cache.plan.ram.enabled)
+        0
+    else if (server_state.prefix_cache_mem_flag == null)
+        server_state.serverRamCacheTenths()
+    else blk: {
+        const tenths_u64 = (bare.prefix_cache.plan.ram.bytes * 10 + (1 << 29)) >> 30;
+        break :blk @intCast(@min(@as(u64, 5120), @max(@as(u64, 1), tenths_u64)));
+    };
     arch_flags.putCoolerSetting(&bare, &o, bare.coolerChoice().on);
     return o;
 }
@@ -369,6 +391,14 @@ pub fn render(
         try w.print(",\"cap_bytes\":{d},\"used_bytes\":{d}}}", .{ t.cap_bytes, t.used_bytes });
     };
     try w.writeAll("],\"applies\":\"a running tier takes a new size at once and evicts down to it; 0 (off) and removing the key apply at the next load\"}");
+    const mem_pinned = locks.prefix_cache_mem_gb.set;
+    try w.writeAll(",\"prefix_cache_mem_gb\":{\"file\":");
+    try writeJson(w, if (srv.prefix_cache_mem_tenths) |t| model_settings.tenthsJsonValue(t) else @as(?std.json.Value, null));
+    try w.writeAll(",\"flag\":");
+    if (mem_pinned) try writeJson(w, locks.prefix_cache_mem_gb.text()) else try w.writeAll("null");
+    try w.print(",\"source\":\"{s}\",\"locked\":{},\"ask_bytes\":{d},\"default_bytes\":0,\"min\":0,\"max\":512,\"max_decimals\":1,\"applies\":\"applies at each model's next load; a model's own value outranks it\"}}", .{
+        if (mem_pinned) "flag" else if (srv.prefix_cache_mem_tenths != null) "file" else "default", mem_pinned, view.ram_ask_bytes,
+    });
     try writeToggle(w, "update_check", srv.update_check, &locks.update_check, true);
     try writeToggle(w, "pack_update_check", srv.pack_update_check, &locks.pack_update_check, true);
     try writeToggle(w, "skip_mem_preflight", srv.skip_mem_preflight, &locks.skip_mem_preflight, false);
@@ -740,7 +770,8 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
         .default_models_dir = default_dir,
         .boot_roots = roots,
         .hf_cache_dir = hf_dir,
-        .ask_bytes = bills_policy.diskAsk().bytes,
+        .ask_bytes = bills_policy.serverDiskAsk().bytes,
+        .ram_ask_bytes = bills_policy.serverRamAsk().bytes,
         .think = effort_mod.think_effort_flag,
         .total_ram = status_mod.getTotalMemBytes(),
         .wired_in_use = bills_machine.ceilingNow().declared orelse 0,
@@ -811,8 +842,8 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
         }
     }
 
-    const live: Live = .{ .sch = sch, .io = stream.io, .path = path, .model = model_entry };
-    const saved = save(live, arena, stream.io, path, plan, model_path, model_fit) catch |err| return writeFailed(allocator, stream, err);
+    var live: Live = .{ .sch = sch, .io = stream.io, .path = path, .model = model_entry };
+    const saved = save(&live, arena, stream.io, path, plan, model_path, model_fit) catch |err| return writeFailed(allocator, stream, err);
     const messages = switch (saved) {
         .refused => |message| {
             try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_setting", message, 400);
@@ -841,7 +872,13 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
     if (plan.model_edits.len > 0) {
         if (!first) try w.writeAll(",");
         try w.writeAll("\"model\":");
-        try writeJson(w, if (model_loaded) "saved; the loaded model uses it after a reload" else "saved; applies at the model's next load");
+        const model_msg = if (live.model_disk_resized)
+            (if (plan.model_edits.len == 1) "applied to the running tier" else "saved; the SSD cache resized now, other settings apply after a reload")
+        else if (model_loaded)
+            "saved; the loaded model uses it after a reload"
+        else
+            "saved; applies at the model's next load";
+        try writeJson(w, model_msg);
     }
     try w.print("}},\"model_loaded\":{}}}", .{model_loaded});
     try http_conn.sendResponse(stream, "200 OK", "application/json", out.written());
@@ -855,32 +892,37 @@ const Live = struct {
     path: []const u8,
     /// The entry the request resolved: a save reaches it with no second lookup by path.
     model: ?*model_registry_mod.LoadedModel,
+    model_disk_resized: bool = false,
 
-    fn write(self: Live, arena: std.mem.Allocator, sections: []const model_settings.SectionEdits) !void {
+    fn write(self: *Live, arena: std.mem.Allocator, sections: []const model_settings.SectionEdits) !void {
         return model_settings.writeSectionsLocked(arena, self.io, self.path, sections);
     }
 
-    fn forgetAll(self: Live) void {
+    fn forgetAll(self: *Live) void {
         self.sch.registry.forgetLoadFailures();
     }
 
-    fn forgetModel(self: Live) void {
+    fn forgetModel(self: *Live) void {
         if (self.model) |entry| self.sch.registry.forgetLoadFailure(entry);
     }
 
-    fn cacheBudget(self: Live, value: ?std.json.Value) []const u8 {
+    fn cacheBudget(self: *Live, value: ?std.json.Value) []const u8 {
         return applyCacheBudget(self.sch, value);
     }
 
-    fn modelsDir(self: Live, arena: std.mem.Allocator) []const u8 {
+    fn modelCacheBudget(self: *Live, value: ?std.json.Value) void {
+        if (self.model) |entry| self.model_disk_resized = applyModelCacheBudget(self.sch, entry, value);
+    }
+
+    fn modelsDir(self: *Live, arena: std.mem.Allocator) []const u8 {
         return applyModelsDir(self.sch, arena.alloc(u8, 160) catch return "saved; models rescanned");
     }
 
-    fn hfCache(self: Live, arena: std.mem.Allocator) []const u8 {
+    fn hfCache(self: *Live, arena: std.mem.Allocator) []const u8 {
         return applyHfCache(self.sch, arena.alloc(u8, 160) catch return "saved; models rescanned");
     }
 
-    fn rearmDisk(self: Live) void {
+    fn rearmDisk(self: *Live) void {
         self.sch.requestDiskRearm();
     }
 };
@@ -908,6 +950,10 @@ fn serverKeyMoves(locks: *const model_settings.LaunchLocks, was: model_settings.
     const now_int: ?u32 = if (e.value) |v| if (v == .integer) std.math.cast(u32, v.integer) else null else null;
     if (eql(u8, e.key, "models_dir")) return !locks.models_dir.set and !sameText(was.models_dir, if (e.value) |v| v.string else null);
     if (eql(u8, e.key, "prefix_cache_disk_gb")) return !locks.prefix_cache_disk_gb.set and differs(u32, was.prefix_cache_disk_gb, now_int, @intCast(disk_placement.DEFAULT_DISK_CAP >> 30));
+    if (eql(u8, e.key, "prefix_cache_mem_gb")) {
+        const now_tenths: ?u32 = if (e.value) |v| model_settings.parsePrefixCacheMemJsonTenths(v) else null;
+        return !locks.prefix_cache_mem_gb.set and differs(u32, was.prefix_cache_mem_tenths, now_tenths, 0);
+    }
     if (eql(u8, e.key, "skip_mem_preflight")) return !locks.skip_mem_preflight.set and differs(bool, was.skip_mem_preflight, if (e.value) |v| v.bool else null, false);
     if (eql(u8, e.key, "max_request_mb")) return differs(u32, was.max_request_mb, now_int, model_settings.default_max_request_mb);
     if (eql(u8, e.key, "wired_margin_gib")) return !locks.wired_margin_gib.set and differs(u32, was.wired_margin_gib, now_int, model_settings.default_wired_margin_gib);
@@ -931,6 +977,7 @@ fn modelKeyMoves(arena: std.mem.Allocator, locks: *const model_settings.LaunchLo
 fn applyServerEdit(host: anytype, arena: std.mem.Allocator, locks: *const model_settings.LaunchLocks, e: Edit, moved: bool) []const u8 {
     const eql = std.mem.eql;
     if (eql(u8, e.key, "prefix_cache_disk_gb")) return host.cacheBudget(e.value);
+    if (eql(u8, e.key, "prefix_cache_mem_gb")) return applyServerRamCache(locks, e.value);
     if (eql(u8, e.key, "update_check") or eql(u8, e.key, "pack_update_check")) return applyUpdateCheck(locks, e.key, e.value);
     if (eql(u8, e.key, "skip_mem_preflight")) return applySkipMemPreflight(locks, e.value);
     if (eql(u8, e.key, "continue_after_thought")) return applyContinueAfterThought(locks, e.value);
@@ -982,6 +1029,12 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
         message.* = applyServerEdit(host, arena, locks, e, moved);
         if (moved and reachesLoad(e.key)) forget_all = true;
     }
+    for (plan.model_edits) |e| {
+        if (std.mem.eql(u8, e.key, "prefix_cache_disk_gb")) {
+            host.modelCacheBudget(e.value);
+            break;
+        }
+    }
     for (effort_mod.families) |f| {
         if (!plan.effort[@intFromEnum(f)].named) continue;
         effort_mod.publish(f, next[@intFromEnum(f)]);
@@ -1014,13 +1067,13 @@ fn savesSsdTier(plan: Plan) bool {
 
 /// Whether saving `key` changes what a load or its preflight reads, so a model that failed to load deserves another try.
 pub fn reachesLoad(key: []const u8) bool {
-    const reads = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "skip_mem_preflight", "wired_margin_gib" };
+    const reads = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib" };
     for (reads) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
-    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "skip_mem_preflight", "wired_margin_gib" }) |key| {
+    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
     for ([_][]const u8{ "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
@@ -1036,11 +1089,11 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
         try std.testing.expect(reachesSsdTier(key));
         try std.testing.expect(reachesLoad(key));
     }
-    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "models_dir", "skip_mem_preflight", "port" }) |key| try std.testing.expect(!reachesSsdTier(key));
+    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "models_dir", "skip_mem_preflight", "port", "prefix_cache_mem_gb" }) |key| try std.testing.expect(!reachesSsdTier(key));
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -1058,13 +1111,22 @@ fn cacheBudgetMessage(running_tiers_resized: usize) []const u8 {
     return if (running_tiers_resized > 0) "applied to the running tiers" else "saved; applies at the next model load";
 }
 
-/// The new SSD tier size reaches the running tiers at once and every later load; the launch flag, when given, keeps the number it set.
+/// Whether a loaded model inherits `server.prefix_cache_disk_gb` for live resizes (no explicit per-model override).
+fn inheritsServerDiskCap(config: ?*const model_mod.ModelConfig) bool {
+    const c = config orelse return true;
+    return c.overrides.prefix_cache_disk_gb == null;
+}
+
+/// The new SSD tier size reaches the running tiers that inherit from the server at once and every later load;
+/// models with an explicit per-model `prefix_cache_disk_gb` keep their own cap, and a launch flag keeps its size.
 fn applyCacheBudget(sch: *@import("scheduler.zig").Scheduler, value: ?std.json.Value) []const u8 {
+    const gb: ?u32 = if (value) |v| std.math.cast(u32, v.integer) else null;
+    server_state.setServerDiskCacheGb(gb);
     if (model_settings.launch_locks.prefix_cache_disk_gb.set) return "saved; the --prefix-cache-disk flag still sets the size until a start without it";
-    const gb: ?u64 = if (value) |v| @intCast(v.integer) else null;
-    server_state.setDiskAsk(if (gb) |g| g << 30 else disk_placement.DEFAULT_DISK_CAP, if (gb != null) .model_settings else .default);
-    const bytes = (gb orelse 0) << 30;
-    if (gb == null or bytes == 0) return cacheBudgetMessage(0);
+    const g = gb orelse return cacheBudgetMessage(0);
+    if (g == 0) return cacheBudgetMessage(0);
+    const bytes = @as(u64, g) << 30;
+    const ask: prefix_policy.DiskCacheAsk = .{ .mode = .cap, .bytes = bytes, .source = .server_key };
     var tiers = std.ArrayList(*model_registry_mod.LoadedModel).empty;
     defer tiers.deinit(sch.allocator);
     {
@@ -1072,15 +1134,51 @@ fn applyCacheBudget(sch: *@import("scheduler.zig").Scheduler, value: ?std.json.V
         defer sch.registry.mutex.unlock(sch.io);
         var it = sch.registry.entries.valueIterator();
         while (it.next()) |p| {
-            if (p.*.state == .ready and p.*.disk_stats.snapshot().namespace != 0) tiers.append(sch.allocator, p.*) catch {};
+            const e = p.*;
+            if (e.state != .ready or e.disk_stats.snapshot().namespace == 0) continue;
+            if (!inheritsServerDiskCap(e.config)) continue;
+            tiers.append(sch.allocator, e) catch {};
         }
     }
     var resized: usize = 0;
     for (tiers.items) |e| {
-        const r = sch.prefixAdmin(.{ .entry = e, .action = .set_cap, .cap_bytes = bytes }) catch break;
+        const r = sch.prefixAdmin(.{ .entry = e, .action = .set_cap, .cap_bytes = bytes, .disk_ask = ask }) catch break;
         if (r.outcome == .cleared) resized += 1;
     }
     return cacheBudgetMessage(resized);
+}
+
+/// The launch flag outranks the saved value inside `settings_resolve.ramCacheAsk`, so a save under it is kept and not applied.
+fn applyServerRamCache(locks: *const model_settings.LaunchLocks, value: ?std.json.Value) []const u8 {
+    const tenths: ?u32 = if (value) |v| model_settings.parsePrefixCacheMemJsonTenths(v) else null;
+    server_state.setServerRamCacheTenths(tenths);
+    if (locks.prefix_cache_mem_gb.set) return "saved; the --prefix-cache-mem flag still sets the size until a start without it";
+    return "saved; applies at each model's next load";
+}
+
+/// Resizes one ready model's running SSD tier immediately when its per-model `prefix_cache_disk_gb`
+/// moves to an active positive cap (or clears back to an active inherited server/default cap).
+/// Transitions `0 <-> >0` apply at that model's next load.
+fn applyModelCacheBudget(sch: *@import("scheduler.zig").Scheduler, entry: *model_registry_mod.LoadedModel, value: ?std.json.Value) bool {
+    if (model_settings.launch_locks.prefix_cache_disk_gb.set) return false;
+    const model_gb: ?u32 = if (value) |v| std.math.cast(u32, v.integer) else null;
+    const probe: model_mod.ModelConfig = .{ .overrides = .{ .prefix_cache_disk_gb = model_gb } };
+    const ask = settings_resolve.diskCacheAsk(&probe);
+    if (!ask.enabled()) return false;
+    const can_resize = blk: {
+        sch.registry.mutex.lockUncancelable(sch.io);
+        defer sch.registry.mutex.unlock(sch.io);
+        break :blk entry.state == .ready and entry.disk_stats.snapshot().namespace != 0;
+    };
+    if (!can_resize) return false;
+    const r = sch.prefixAdmin(.{ .entry = entry, .action = .set_cap, .cap_bytes = ask.bytes, .disk_ask = ask }) catch return false;
+    if (r.outcome != .cleared) return false;
+    sch.registry.mutex.lockUncancelable(sch.io);
+    defer sch.registry.mutex.unlock(sch.io);
+    if (entry.state == .ready) if (entry.config) |c| {
+        c.overrides.prefix_cache_disk_gb = model_gb;
+    };
+    return true;
 }
 
 /// The loops read the published value before each look, so a toggle needs no restart; null (key removed) is the default, on.
@@ -2343,7 +2441,7 @@ const TestHost = struct {
     skip_at_forget: bool = false,
     max_request_at_forget: usize = 0,
 
-    const Event = enum { write, cache_budget, models_dir, hf_cache, forget_all, forget_model, rearm };
+    const Event = enum { write, cache_budget, model_cache_budget, models_dir, hf_cache, forget_all, forget_model, rearm };
 
     fn note(self: *TestHost, e: Event) void {
         self.events[self.n_events] = e;
@@ -2383,6 +2481,10 @@ const TestHost = struct {
         return "tier";
     }
 
+    fn modelCacheBudget(self: *TestHost, _: ?std.json.Value) void {
+        self.note(.model_cache_budget);
+    }
+
     fn modelsDir(self: *TestHost, _: std.mem.Allocator) []const u8 {
         self.note(.models_dir);
         return "rescanned";
@@ -2403,6 +2505,10 @@ const SavedGlobals = struct {
     skip: bool,
     max_request: usize,
     flag: ?u64,
+    disk_flag: ?prefix_policy.DiskCacheAsk,
+    mem_flag: ?prefix_policy.RamCacheAsk,
+    server_disk_gb: ?u32,
+    server_ram_tenths: ?u32,
     locks: model_settings.LaunchLocks,
 
     fn take() SavedGlobals {
@@ -2410,6 +2516,10 @@ const SavedGlobals = struct {
             .skip = scheduler.skipMemPreflight(),
             .max_request = server_state.max_request_bytes.load(.monotonic),
             .flag = server_state.wired_margin_flag_bytes,
+            .disk_flag = server_state.prefix_cache_disk_flag,
+            .mem_flag = server_state.prefix_cache_mem_flag,
+            .server_disk_gb = server_state.serverDiskCacheGb(),
+            .server_ram_tenths = server_state.serverRamCacheTenths(),
             .locks = model_settings.launch_locks,
         };
     }
@@ -2418,6 +2528,10 @@ const SavedGlobals = struct {
         scheduler.setSkipMemPreflight(self.skip);
         server_state.max_request_bytes.store(self.max_request, .monotonic);
         server_state.wired_margin_flag_bytes = self.flag;
+        server_state.prefix_cache_disk_flag = self.disk_flag;
+        server_state.prefix_cache_mem_flag = self.mem_flag;
+        server_state.setServerDiskCacheGb(self.server_disk_gb);
+        server_state.setServerRamCacheTenths(self.server_ram_tenths);
         server_state.setWiredMarginFile(null);
         server_state.setMaxConcurrentFile(null);
         model_settings.launch_locks = self.locks;
@@ -2718,4 +2832,112 @@ test "settings api: unloaded stubFit uses static hardware concurrency cap instea
         try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = 4 } }}) == null);
         try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = 5 } }}) != null);
     }
+}
+
+test "settings api: server and per-model prefix_cache_disk_gb and prefix_cache_mem_gb render, validate, save, and respect flag locks" {
+    const globals = SavedGlobals.take();
+    defer globals.restore();
+    server_state.prefix_cache_disk_flag = null;
+    server_state.prefix_cache_mem_flag = null;
+    server_state.setServerDiskCacheGb(null);
+    server_state.setServerRamCacheTenths(null);
+    model_settings.launch_locks = .{};
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Validation: disk is strictly int >= 0 (no "auto"); mem is number 0..512 with max 1 decimal.
+    try testing.expectEqual(@as(i64, 0), parseRequest(a, "{\"model\":\"m\",\"set\":{\"prefix_cache_disk_gb\":0}}").ok.model_edits[0].value.?.integer);
+    try testing.expectEqual(@as(i64, 15), parseRequest(a, "{\"model\":\"m\",\"set\":{\"prefix_cache_disk_gb\":15}}").ok.model_edits[0].value.?.integer);
+    try testing.expect(parseRequest(a, "{\"model\":\"m\",\"set\":{\"prefix_cache_disk_gb\":null}}").ok.model_edits[0].value == null);
+    try expectRejected("{\"model\":\"m\",\"set\":{\"prefix_cache_disk_gb\":\"auto\"}}", 400, "invalid_setting");
+    try expectRejected("{\"model\":\"m\",\"set\":{\"prefix_cache_disk_gb\":1.5}}", 400, "invalid_setting");
+    try expectRejected("{\"model\":\"m\",\"set\":{\"prefix_cache_disk_gb\":-1}}", 400, "invalid_setting");
+
+    try testing.expectEqual(@as(i64, 0), parseRequest(a, "{\"server\":{\"prefix_cache_mem_gb\":0}}").ok.server_edits[0].value.?.integer);
+    try testing.expectApproxEqAbs(@as(f64, 2.5), parseRequest(a, "{\"server\":{\"prefix_cache_mem_gb\":2.5}}").ok.server_edits[0].value.?.float, 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, 0.1), parseRequest(a, "{\"model\":\"m\",\"set\":{\"prefix_cache_mem_gb\":0.1}}").ok.model_edits[0].value.?.float, 1e-6);
+    try testing.expectEqual(@as(i64, 512), parseRequest(a, "{\"model\":\"m\",\"set\":{\"prefix_cache_mem_gb\":512}}").ok.model_edits[0].value.?.integer);
+    try expectRejected("{\"server\":{\"prefix_cache_mem_gb\":1.25}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"prefix_cache_mem_gb\":512.1}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"prefix_cache_mem_gb\":-1}}", 400, "invalid_setting");
+    try expectRejected("{\"model\":\"m\",\"set\":{\"prefix_cache_mem_gb\":\"off\"}}", 400, "invalid_setting");
+
+    // Server save updates serverRamCacheTenths and forgets load failures only when the effective value moves.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [600]u8 = undefined;
+    const path = try savedFile(&tmp, &path_buf, null);
+    {
+        var host: TestHost = .{ .io = testing.io, .path = path };
+        const res = try save(&host, a, testing.io, path, parseRequest(a, "{\"server\":{\"prefix_cache_mem_gb\":2.5}}").ok, "", null);
+        try testing.expect(res == .saved);
+        try testing.expectEqual(@as(?u32, 25), server_state.serverRamCacheTenths());
+        try testing.expectEqualSlices(TestHost.Event, &.{ .write, .forget_all }, host.events[0..host.n_events]);
+    }
+    // Saving 2.5 again moves nothing; saving under a launch flag updates the file but forgets nothing.
+    {
+        var host: TestHost = .{ .io = testing.io, .path = path };
+        try testing.expect(try save(&host, a, testing.io, path, parseRequest(a, "{\"server\":{\"prefix_cache_mem_gb\":2.5}}").ok, "", null) == .saved);
+        try testing.expectEqual(@as(usize, 0), host.count(.forget_all));
+    }
+    {
+        model_settings.launch_locks.prefix_cache_mem_gb.pin("4 GB", .{});
+        defer model_settings.launch_locks = .{};
+        var host: TestHost = .{ .io = testing.io, .path = path };
+        const res = try save(&host, a, testing.io, path, parseRequest(a, "{\"server\":{\"prefix_cache_mem_gb\":1}}").ok, "", null);
+        try testing.expect(res == .saved);
+        try testing.expect(std.mem.startsWith(u8, res.saved[0], "saved; the --prefix-cache-mem flag still"));
+        try testing.expectEqual(@as(usize, 0), host.count(.forget_all));
+    }
+
+    // Per-model prefix_cache_disk_gb save triggers model_cache_budget + forget_model + rearm;
+    // per-model prefix_cache_mem_gb save triggers forget_model without rearm.
+    {
+        var host: TestHost = .{ .io = testing.io, .path = path };
+        try testing.expect(try save(&host, a, testing.io, path, parseRequest(a, "{\"model\":\"m\",\"set\":{\"prefix_cache_disk_gb\":8}}").ok, "/m/a", null) == .saved);
+        try testing.expectEqualSlices(TestHost.Event, &.{ .write, .model_cache_budget, .forget_model, .rearm }, host.events[0..host.n_events]);
+    }
+    {
+        var host: TestHost = .{ .io = testing.io, .path = path };
+        try testing.expect(try save(&host, a, testing.io, path, parseRequest(a, "{\"model\":\"m\",\"set\":{\"prefix_cache_mem_gb\":3.5}}").ok, "/m/a", null) == .saved);
+        try testing.expectEqualSlices(TestHost.Event, &.{ .write, .forget_model }, host.events[0..host.n_events]);
+    }
+
+    // Render includes server.prefix_cache_mem_gb, per-model keys/loaded_with/defaults, and server-inherited defaults.
+    server_state.setServerDiskCacheGb(30);
+    server_state.setServerRamCacheTenths(25);
+    var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .overrides = .{ .prefix_cache_disk_gb = 8, .prefix_cache_mem_tenths = 35 } };
+    try testing.expect(!inheritsServerDiskCap(&cfg));
+    const bare_cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
+    try testing.expect(inheritsServerDiskCap(&bare_cfg));
+    const def = resolvedDefaults(&cfg);
+    try testing.expectEqual(@as(?u32, 30), def.prefix_cache_disk_gb);
+    try testing.expectEqual(@as(?u32, 25), def.prefix_cache_mem_tenths);
+    const loaded = loadedWith(&cfg);
+    try testing.expectEqual(@as(?u32, 8), loaded.prefix_cache_disk_gb);
+    try testing.expectEqual(@as(?u32, 35), loaded.prefix_cache_mem_tenths);
+
+    var file = try model_settings.parse(a, "{\"server\":{\"prefix_cache_disk_gb\":30,\"prefix_cache_mem_gb\":2.5},\"/m/a\":{\"prefix_cache_disk_gb\":8,\"prefix_cache_mem_gb\":0}}");
+    defer file.deinit();
+    const locks: model_settings.LaunchLocks = .{};
+    const rows = [_]ModelRow{.{ .id = "a", .path = "/m/a", .state = "ready", .bytes = 5, .loaded = loaded, .defaults = def }};
+    const body = try render(a, "/h/s.json", &file, &rows, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 30 << 30, .ram_ask_bytes = prefix_policy.tenthsGbToBytes(25) });
+    defer a.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    const srv_mem = parsed.value.object.get("server").?.object.get("prefix_cache_mem_gb").?.object;
+    try testing.expectApproxEqAbs(@as(f64, 2.5), srv_mem.get("file").?.float, 1e-6);
+    try testing.expectEqualStrings("file", srv_mem.get("source").?.string);
+    try testing.expect(!srv_mem.get("locked").?.bool);
+    try testing.expectEqual(@as(i64, @intCast(prefix_policy.tenthsGbToBytes(25))), srv_mem.get("ask_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 0), srv_mem.get("default_bytes").?.integer);
+    const m0 = parsed.value.object.get("models").?.array.items[0].object;
+    try testing.expectEqual(@as(i64, 8), m0.get("loaded_with").?.object.get("prefix_cache_disk_gb").?.integer);
+    try testing.expectApproxEqAbs(@as(f64, 3.5), m0.get("loaded_with").?.object.get("prefix_cache_mem_gb").?.float, 1e-6);
+    try testing.expectEqual(@as(i64, 30), m0.get("defaults").?.object.get("prefix_cache_disk_gb").?.integer);
+    try testing.expectApproxEqAbs(@as(f64, 2.5), m0.get("defaults").?.object.get("prefix_cache_mem_gb").?.float, 1e-6);
+    try testing.expectEqual(@as(i64, 8), m0.get("settings").?.object.get("prefix_cache_disk_gb").?.object.get("file").?.integer);
+    try testing.expectEqual(@as(i64, 0), m0.get("settings").?.object.get("prefix_cache_mem_gb").?.object.get("file").?.integer);
 }

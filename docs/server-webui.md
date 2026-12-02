@@ -111,6 +111,7 @@ and the page tooltip share them.
 - Qwen3.8 Inference: the same checkbox for `qwen_cooler`, under its own heading; `--qwen-mlx-engine` locks it. Each arch's
   Cooler key is offered only on that arch's models (`model_settings.Fit.cooler_setting`). Both Cooler opt-out controls
   (`ds41_cooler`, `qwen_cooler`) are temporary `1.x` legacy controls (through `1.9`) that will be removed in Sushi `2.0` when MLX is removed.
+- Prompt cache (`GROUP_OF` `"Prompt cache"`): every model page shows `prefix_cache_disk_gb` (SSD prompt cache in whole GiB, `0` = off, empty inherits the server default; resizes a loaded model's active SSD tier at once) and `prefix_cache_mem_gb` (RAM prompt cache in GiB with up to 1 decimal place, `0` = off, empty inherits the server default) outside the More settings fold; `--prefix-cache-disk` and `--prefix-cache-mem` lock both the server controls and every model's own controls.
 
 ## Tooltips
 
@@ -160,7 +161,7 @@ and the page tooltip share them.
 - Settings groups its cards under small uppercase section labels (`.sec-h`): GPU memory (`#wiredCard`: `#wiredNow` with the three wire limits as they read now, refetched when the window regains focus as after Terminal, `#wiredWarn` with a restart line while `iogpu` differs from the limit sushi started with, `#wiredSet` with the `sudo sysctl` wired-limit
   command: copy button, a MB box that defaults to the Mac's memory in GB less 4 and is saved in the browser under
   `sushi-wired-limit-mb`, never on the server, plus `#marginSet` for `server.wired_margin_gib`; hidden when the RAM is unknown), Storage (Model discovery for the opt-in
-  Hugging Face Hub cache toggle `server.hf_cache`, and SSD cache),
+  Hugging Face Hub cache toggle `server.hf_cache`, and `#cacheCard` Prompt cache with SSD Assigned space `#cacheSet` for `server.prefix_cache_disk_gb` and RAM cache size `#cacheMemSet` for `server.prefix_cache_mem_gb`),
   Inference (Thinking effort), Server (port `#portCard`, HTTP requests `#requestCard` with request size limit `#requestSet` and max concurrent requests `#concurrentSet` for `server.max_concurrent`, Replies `#repliesCard` with `#thoughtSet` for `server.continue_after_thought`, Memory `#memoryCard` with `#memorySet` for `server.skip_mem_preflight`, automatic update checks `#updatesCard`, about `#aboutCard`).
 - The models folder is chosen on the Models page: the header shows the folders in use, **Change folder…** opens the
   chat's folder picker (`/v1/tools` browse, so this Mac's page on a loopback bind; elsewhere a typed absolute path is

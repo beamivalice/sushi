@@ -442,6 +442,8 @@ pub const memory_bill_usage =
     \\  --prefill-chunk-max <n>   Upper prefill chunk rung (512|1024|2048|4096|8192)
     \\  --prefill-chunk-min <n>   Lower prefill chunk rung (512|1024|2048|4096|8192)
     \\  --max-concurrent <n>      Concurrent request slots to budget (1..64, default 1)
+    \\  --prefix-cache-disk <sz>  SSD prefix cache cap (<n>{KB,MB,GB} or 0/off)
+    \\  --prefix-cache-mem <sz>   RAM prefix cache budget (<n>{KB,MB,GB} or 0/off)
     \\  --wired-margin-gib <n>    Safety margin under iogpu.wired_limit_mb (0..32 GiB)
     \\  --qwen-gdn <16|32>        GDN recurrent state width
     \\  --drop-expert <n>         Drop n lowest-usage routed experts per layer (mult of 8)

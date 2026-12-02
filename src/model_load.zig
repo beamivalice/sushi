@@ -91,11 +91,7 @@ pub const LoadParams = struct {
     load_vision: bool = false,
     warmup_eager: bool = true,
     kv_quant: ?trunk.KVQuantConfig = null,
-    prefix_cache_capacity: u32 = 1,
-    prefix_cache_ram_enabled: bool = true,
-    prefix_cache_mem_bytes: u64 = 0,
     prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64 = null,
-    prefix_cache_disk_bytes: u64 = 0,
     prefix_cache_disk_resolver: ?prefix_attach.DiskResolver = null,
     memory_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64 = 0,
@@ -718,14 +714,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         .mtp_cost_surface = mtp_cost_surface,
     });
     prefix_attach.attachPrefixCache(sch.allocator, sch.io, entry, .{
-        .capacity = params.prefix_cache_capacity,
-        .ram_enabled = params.prefix_cache_ram_enabled,
-        .mem_bytes = params.prefix_cache_mem_bytes,
         .mem_resolver = params.prefix_cache_mem_resolver,
         .disk_resolver = params.prefix_cache_disk_resolver,
         .ssm_checkpoint_stride = params.ssm_checkpoint_stride,
         .ssm_checkpoint_max = params.ssm_checkpoint_max,
-    }, params.prefix_cache_disk_bytes, .load);
+    }, .load);
     if (params.tokenize_cache_entries > 0) {
         entry.tokenize_cache = tokenize_cache_mod.TokenizeCache.init(
             sch.allocator,
@@ -796,7 +789,6 @@ fn dropViewsOf(sch: *Scheduler, entry: *LoadedModel) void {
     if (sch.current_model != entry) return;
     sch.current_model = null;
     scheduler_mod.publishHotCacheResidency(sch);
-    sch.services.storage.invalidateHotCacheBudget();
 }
 
 pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {

@@ -33,7 +33,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-kv-cache](engine-k
 | `src/restore_dump.zig`, `src/restore_tape.zig` | Prefix-cache restore diagnostics (`tests/diff_restore_dump.py`) and deterministic JSONL restore/tier/gen tape (`SUSHI_RESTORE_TAPE`, `tests/diff_restore_tape.py`) |
 | `src/glm5/glm5_prefix.zig` | GLM restore points and the `HotPrefixCache` arms and tests that serve them: KDA checkpoints, MLA rows, their SSD layout ([GLM](glm5-prefix-cache.md#glm)) |
 | `src/dsv41/dsv41_prefix.zig` | DeepSeek-V4.1 restore points and the `HotPrefixCache` arms and tests that serve them: the whole request state as one checkpoint, both tiers ([DeepSeek](dsv41-arch.md#prefix-cache)) |
-| `src/hy4flash/hy4_prefix.zig` | Hy4-Flash restore points (`row_span = 8192`, `setDiskGrownSpec`), per-seat `Lives` / `rollbackLive`, `ramHoldsNoState`, and direct-to-`Rows` SSD restore (`[hy4-prefix]`) |
+| `src/hy4flash/hy4_prefix.zig` | Hy4-Flash restore points (`row_span = 8192`, `setDiskGrownSpec`), per-seat `Lives` / `rollbackLive`, `ramBacking` (`.seats` when served), `parkedSeatBytes`, and direct-to-`Rows` SSD restore (`[hy4-prefix]`) |
 | `src/qwen4/qwen4_prefix.zig` | Flash-Next: the QSA-history section of a hybrid SSD record (`qwen4_disk_qsa.zig`), the QSA / GDN-replay accelerators of an SSM entry, the in-checkpoint MTP head's adoption |
 | `src/mimo2/mimo2_prefix.zig` | MiMo: no state of its own; the sliding ring is a cache kind the hot cache and the SSD tier serve ([ring](#basics)) |
 
@@ -343,10 +343,11 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
 <a id="defaults"></a>
 ## Defaults: SSD tier on, RAM tier off
 
-- **RAM retention is opt-in.** Unnamed, `server.prefix_cache_ram_enabled` is false and the RAM budget is 0 bytes for
-  every served model; `--prefix-cache-mem <n>` turns it on and `--prefix-cache-mem 0` (or `off`) keeps it off. Launch flag > default; `model-settings.json` has no prefix-cache key. With RAM off every model runs
-  SSD-first (`prefix_cache.ssdFirstActive`: a disk tier and RAM off).
-- **The SSD tier is on and sized per model at load** (`server.prefixCacheDiskForLoad` through
+- **Per-model 4-tier resolution (`flag > model_key > server_key > default`).** Both tiers resolve per model at load (`settings_resolve.resolvePrefixCache` → `ModelConfig.prefix_cache.plan`) so co-loaded models never cross-talk:
+  - **RAM tier (opt-in, default off)**: `--prefix-cache-mem <size|off>` > `<model>.prefix_cache_mem_gb` (`0..512`, up to 1 decimal place; `0` = explicitly off, `null` = inherit) > `server.prefix_cache_mem_gb` > default off (`0` bytes).
+  - **SSD tier (default on, auto formula capped at 20 GiB)**: `--prefix-cache-disk <size|off>` > `<model>.prefix_cache_disk_gb` (whole GiB `0..1048576`; `0` = off, `null` = inherit) > `server.prefix_cache_disk_gb` > default auto formula (`20 GiB` cap).
+  With RAM off and SSD on, a model runs SSD-first (`prefix_cache.ssdFirstActive`).
+- **The SSD tier is sized per model at load** (`bills.prefixCacheDiskForLoad` through
   `LoadParams.prefix_cache_disk_resolver`, the pure `disk_placement.resolveDiskBudget`):
   `min(32 x context x bytes_per_token + 2 GB, 20 GB, free disk - 4 GB)`. **Sizes are binary: 1 GB = 1 GiB and 1 KB = 1 KiB**, as
   `--prefix-cache-disk 20GB` is read; every `GB` and `KB` in the lines, the logs and the page is that unit.
@@ -368,7 +369,7 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
     still stores.
   - **The tier comes up before anything is sized for it.** `doLoadOnInferenceThread` resolves and attaches it first; a
     tier that was wanted and did not come up (no room, a fingerprint or init failure) sets
-    `ModelConfig.prefix_cache_disk_declined`, and `server.diskTierOn(config)` then answers as `--prefix-cache-disk off`
+    `ModelConfig.prefix_cache.disk_declined`, and `bills_policy.diskTierOn(config)` then answers as `--prefix-cache-disk off`
     for the RAM sizing (`ssdFirstBudgetForLoad`, `reviseHotCacheBudgets`), GLM's writer and checkpoint bills, MiMo's
     restore coexistence and checkpoint capture. With no tier and no RAM the model gets no cache object at all.
     `attachPrefixCache` (`src/model_load/prefix_attach.zig`) is the one function that brings the tier and its cache up, with the
@@ -380,7 +381,7 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
     some ready model is declined (`sched_policy.REARM_PROBE_NS`; the parked loop wakes for it), and never otherwise;
     a model a request holds is looked at again after 5 s. A check that fails is silent (the resolver runs `quiet`, a
     fingerprint or init failure logs at debug); one that succeeds logs `[disk-cache] re-armed (<why>): <n> GB at <dir>`
-    and clears `prefix_cache_disk_declined` in the same step as the tier and cache come up, so every bill (they read
+    and clears `prefix_cache.disk_declined` in the same step as the tier and cache come up, so every bill (they read
     the flag, `diskTierOn`) rises with the storage. A model whose load built a RAM cache keeps it and its entries and
     gains the tier (SSD-first on an arch that takes it); one that built none gets the cache, writer, sweep and
     checkpoint caps a load would give it. The context pinned at load is not re-derived.
@@ -420,10 +421,11 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
 `--prefix-cache-mem off --prefix-cache-disk 10GB` (the default arrangement, with a sized budget) keeps reusable text
 prefixes on SSD without retaining idle KV snapshots in the RAM cache. The live request still needs KV memory, and queued disk writes can hold
 buffers temporarily. No reuse at all is `--prefix-cache-mem off --prefix-cache-disk off`.
-A served restore-point model whose `HotPrefixCache.entries` hold no RAM snapshots (Hy4-Flash: `prefix_arch.ramHoldsNoState` returns `m.serves_requests`, so `captureCheckpoint` keeps a point's state only for the SSD write-through and keeps no `HotPrefixCache.entries` RAM snapshots; with the SSD tier off, the load logs
-`[prefix-cache] <model> restores a prompt only from the SSD tier, which is off: it keeps no RAM prefix entries`) still retains per-seat `Live` records in RAM (`hy4_prefix.Lives`, `record_point_cap = 8`, `Model.live_point_cap = 4`) to serve in-place continuation/rollback (`rollbackLive`), flushing off-grid points to SSD on seat handover/eviction (`flushLive`). DeepSeek's RAM points copy their state, so it reuses from RAM alone.
+A served restore-point model chooses its RAM backing via `prefix_arch.ramBacking(xfm)` (`.snapshots` vs `.seats`):
+- **`.snapshots`** (Qwen3.8, GLM-5.3, MiMo, DeepSeek-V4.1): stores detached prompt snapshots in `HotPrefixCache.entries` bounded by `max_kv_bytes`.
+- **`.seats`** (served Hy4-Flash): keeps reusable state parked in its preallocated live seats (`m.seats.len == config.max_concurrent`, per-seat `Live` records with `record_point_cap = 8`, `Model.live_point_cap = 4`) rather than duplicating into `HotPrefixCache.entries`. When RAM caching is enabled (even with the SSD tier off: `--prefix-cache-disk off --prefix-cache-mem <size>` or per-model `prefix_cache_disk_gb: 0, prefix_cache_mem_gb: <n>`), `attachPrefixCache` enables `hc.seats_ram_enabled = true` with clamped `hc.seat_ram_cap`, `hy4_sched.parkState` enforces `seat_ram_cap` via `hy4_prefix.releaseSeats`, `reviseHotCacheBudgets` re-clamps `seat_ram_cap`, and `/props` + dashboard telemetry report parked-seat residency under `hot_bytes` without double-counting in `resident_live_kv_bytes`. When both SSD and RAM tiers are off, `entry.prefix_cache` is `null` and `parkState` resets seats cold.
 With RAM and disk disabled, SSM checkpoint capture is disabled too. `/props` reports
-`settings.prefix_cache.ram_enabled=false` and `mem_bytes=0` when RAM retention is off.
+`settings.prefix_cache.ram_enabled=false` and `mem_bytes=0` when RAM retention is off for that model.
 Context and prefill-chunk sizing also reserve zero idle-cache bytes in this mode, regardless
 of `--prefix-cache-mem`; live KV and temporary SSD write buffers still consume memory.
 

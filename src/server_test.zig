@@ -292,9 +292,6 @@ const SharedServer = struct {
             .no_initial_load = true,
             .load_vision = false,
             .warmup_eager = false,
-            .prefix_cache_capacity = server_state.prefix_cache_capacity,
-            .prefix_cache_ram_enabled = server_state.prefix_cache_ram_enabled,
-            .prefix_cache_mem_bytes = server_state.prefix_cache_mem_bytes,
             .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
             .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
             .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
@@ -602,9 +599,6 @@ fn withServer(tmp: *testing.TmpDir, ssd_budget_gb: ?u32, max_concurrent: u32, ne
         .no_initial_load = true,
         .load_vision = false,
         .warmup_eager = false,
-        .prefix_cache_capacity = server_state.prefix_cache_capacity,
-        .prefix_cache_ram_enabled = server_state.prefix_cache_ram_enabled,
-        .prefix_cache_mem_bytes = server_state.prefix_cache_mem_bytes,
         .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
         .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
         .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
@@ -3351,12 +3345,12 @@ test "server: a shutdown during an unload's drain ends the unload and the reques
 }
 
 test "server: a load that fails after evicting the model in use leaves no view of the evicted model, so its retry serves" {
-    const ram_was = server_state.prefix_cache_ram_enabled;
-    defer server_state.prefix_cache_ram_enabled = ram_was;
+    const ram_was = server_state.prefix_cache_mem_flag;
+    defer server_state.prefix_cache_mem_flag = ram_was;
     const Scenario = struct {
         var failed_loads: u32 = 0;
     };
-    server_state.prefix_cache_ram_enabled = true;
+    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
     try eachArch(4, .{ .tiny2 = true, .max_resident = 1 }, struct {
         var revise_before: u64 = 0;
         fn revisedAfterLoad() bool {
@@ -3398,9 +3392,9 @@ test "server: a load that fails after evicting the model in use leaves no view o
 }
 
 test "server: a model loaded beside the current one with no hot cache of its own leaves no view of the other's cache, which then unloads" {
-    const ram_was = server_state.prefix_cache_ram_enabled;
-    defer server_state.prefix_cache_ram_enabled = ram_was;
-    server_state.prefix_cache_ram_enabled = false;
+    const ram_was = server_state.prefix_cache_mem_flag;
+    defer server_state.prefix_cache_mem_flag = ram_was;
+    server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
     const Scenario = struct {
         var seen: u32 = 0;
     };
@@ -3443,9 +3437,9 @@ test "server: a model loaded beside the current one with no hot cache of its own
 test "server: a request for the model that is not current is credited only with its own model's hot cache" {
     // Of the served archs only Qwen's admission evicts its hot cache: a build without it has nothing to check.
     try @import("test_note.zig").needArchs(&.{"qwen4"});
-    const ram_was = server_state.prefix_cache_ram_enabled;
-    defer server_state.prefix_cache_ram_enabled = ram_was;
-    server_state.prefix_cache_ram_enabled = true;
+    const ram_was = server_state.prefix_cache_mem_flag;
+    defer server_state.prefix_cache_mem_flag = ram_was;
+    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
     const Scenario = struct {
         var seen: u32 = 0;
     };
@@ -3482,9 +3476,9 @@ test "server: a request for the model that is not current is credited only with 
 }
 
 test "server: a load that fails after a setting saved during it answers its own failure's name, and the next request loads" {
-    const ram_was = server_state.prefix_cache_ram_enabled;
-    defer server_state.prefix_cache_ram_enabled = ram_was;
-    server_state.prefix_cache_ram_enabled = true;
+    const ram_was = server_state.prefix_cache_mem_flag;
+    defer server_state.prefix_cache_mem_flag = ram_was;
+    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
     const Scenario = struct {
         var failed: u32 = 0;
     };
@@ -3538,9 +3532,9 @@ test "server: a load that fails after a setting saved during it answers its own 
 }
 
 test "server: a cold load asked while another model's load runs keeps --max-resident-models" {
-    const ram_was = server_state.prefix_cache_ram_enabled;
-    defer server_state.prefix_cache_ram_enabled = ram_was;
-    server_state.prefix_cache_ram_enabled = true;
+    const ram_was = server_state.prefix_cache_mem_flag;
+    defer server_state.prefix_cache_mem_flag = ram_was;
+    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
     const Scenario = struct {
         var held: u32 = 0;
     };
@@ -5109,4 +5103,90 @@ test "M-16: plain GET /v1/responses without Upgrade websocket is rejected before
     const head_resp = try serveOneForTest("HEAD /v1/responses?model=/nonexistent/path HTTP/1.1\r\n\r\n");
     defer t.allocator.free(head_resp);
     try t.expect(std.mem.startsWith(u8, head_resp, "HTTP/1.1 405 "));
+}
+
+test "server: per-model prefix_cache_disk_gb and prefix_cache_mem_gb isolate co-loaded models and scope live SSD resizes" {
+    const disk_flag_was = server_state.prefix_cache_disk_flag;
+    const mem_flag_was = server_state.prefix_cache_mem_flag;
+    const srv_disk_was = server_state.serverDiskCacheGb();
+    const srv_mem_was = server_state.serverRamCacheTenths();
+    defer {
+        server_state.prefix_cache_disk_flag = disk_flag_was;
+        server_state.prefix_cache_mem_flag = mem_flag_was;
+        server_state.setServerDiskCacheGb(srv_disk_was);
+        server_state.setServerRamCacheTenths(srv_mem_was);
+    }
+    server_state.prefix_cache_disk_flag = null;
+    server_state.prefix_cache_mem_flag = null;
+    server_state.setServerDiskCacheGb(null);
+    server_state.setServerRamCacheTenths(null);
+
+    const Scenario = struct {
+        var checked: u32 = 0;
+    };
+    try eachArch(4, .{ .cold = true, .tiny2 = true, .max_resident = 2, .co_loads = true }, struct {
+        fn run() !void {
+            defer {
+                server_state.setServerDiskCacheGb(null);
+                server_state.setServerRamCacheTenths(null);
+            }
+            // Configure Model A (`tiny`) as RAM-only (disk=0, mem=1.5 GiB) and Model B (`tiny2`) as SSD-only (disk=10 GiB, mem=0).
+            const s1 = try request("POST", "/v1/settings", "{\"model\":\"tiny\",\"set\":{\"prefix_cache_disk_gb\":0,\"prefix_cache_mem_gb\":1.5}}");
+            defer gpa.free(s1);
+            if (!std.mem.startsWith(u8, s1, "HTTP/1.1 200")) return error.SettingsSaveFailed;
+
+            const s2 = try request("POST", "/v1/settings", "{\"model\":\"tiny2\",\"set\":{\"prefix_cache_disk_gb\":10,\"prefix_cache_mem_gb\":0}}");
+            defer gpa.free(s2);
+            if (!std.mem.startsWith(u8, s2, "HTTP/1.1 200")) return error.SettingsSaveFailed;
+
+            // Load and serve both models side-by-side.
+            const r1 = try request("POST", "/v1/completions", "{\"model\":\"tiny\",\"prompt\":\"the river runs to the sea and on and on\",\"max_tokens\":4,\"temperature\":0}");
+            defer gpa.free(r1);
+            if (!std.mem.startsWith(u8, r1, "HTTP/1.1 200")) return error.ModelAFailed;
+
+            const r2 = try request("POST", "/v1/completions", "{\"model\":\"tiny2\",\"prompt\":\"the mountain stands above the valley\",\"max_tokens\":4,\"temperature\":0}");
+            defer gpa.free(r2);
+            if (!std.mem.startsWith(u8, r2, "HTTP/1.1 200")) return error.ModelBFailed;
+
+            // Inspect `/props?model=tiny` vs `/props?model=tiny2` — zero cross-talk between per-model plans.
+            const p1 = try request("GET", "/props?model=tiny", "");
+            defer gpa.free(p1);
+            const p2 = try request("GET", "/props?model=tiny2", "");
+            defer gpa.free(p2);
+
+            const j1 = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(p1), .{});
+            defer j1.deinit();
+            const j2 = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(p2), .{});
+            defer j2.deinit();
+
+            const pc1 = j1.value.object.get("settings").?.object.get("prefix_cache").?.object;
+            const pc2 = j2.value.object.get("settings").?.object.get("prefix_cache").?.object;
+            try testing.expect(pc1.get("ram_enabled").?.bool);
+            try testing.expect(pc1.get("mem_bytes").?.integer > 0);
+            try testing.expectEqual(@as(i64, 0), pc1.get("disk_bytes").?.integer);
+
+            try testing.expect(!pc2.get("ram_enabled").?.bool);
+            try testing.expectEqual(@as(i64, 0), pc2.get("mem_bytes").?.integer);
+            const disk2_before = pc2.get("disk_bytes").?.integer;
+            if (disk2_before > 0) {
+                // Server-wide SSD edit must NOT clobber `tiny2`, which has an explicit per-model `prefix_cache_disk_gb: 10`.
+                const srv_edit = try request("POST", "/v1/settings", "{\"server\":{\"prefix_cache_disk_gb\":25}}");
+                defer gpa.free(srv_edit);
+                try testing.expect(std.mem.startsWith(u8, srv_edit, "HTTP/1.1 200"));
+                const reg = server_state.global_registry.?;
+                const tiny2 = reg.entries.get("tiny2").?;
+                try testing.expectEqual(@as(u64, 10) << 30, tiny2.prefix_cache.?.disk.?.operator_cap);
+
+                // Per-model SSD edit DOES resize `tiny2` live immediately and stamps its override.
+                const mod_edit = try request("POST", "/v1/settings", "{\"model\":\"tiny2\",\"set\":{\"prefix_cache_disk_gb\":3}}");
+                defer gpa.free(mod_edit);
+                try testing.expect(std.mem.startsWith(u8, mod_edit, "HTTP/1.1 200"));
+                try testing.expect(std.mem.indexOf(u8, bodyOf(mod_edit), "applied to the running tier") != null);
+                try testing.expectEqual(@as(u64, 3) << 30, tiny2.prefix_cache.?.disk.?.operator_cap);
+                try testing.expectEqual(@as(?u32, 3), tiny2.config.?.overrides.prefix_cache_disk_gb);
+            }
+            Scenario.checked += 1;
+        }
+    }.run);
+    try testing.expect(Scenario.checked > 0);
 }

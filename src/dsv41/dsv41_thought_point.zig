@@ -173,7 +173,7 @@ pub fn publishLive(sch: *Scheduler, slot: *Slot, hc: *prefix_cache_mod.HotPrefix
     if (kept) log.info("[dsv41-prefix] restore point behind the reply at {d}\n", .{tokens.len});
     hc.commit_media_chain = slot.media_chain;
     const unflushed = dsv41_prefix.publishLiveDsv41(hc, dsv, tokens, slot.has_tools, media, slot.cache.config) catch |e| return log.err("[dsv41-prefix] the request's record not published: {s}\n", .{@errorName(e)});
-    if (unflushed) sch.live_unflushed.store(true, .release);
+    if (hc.disk != null and unflushed) sch.live_unflushed.store(true, .release);
 }
 
 /// A joined request with no seat keeps no live record: the restore point behind the reply goes straight to the SSD

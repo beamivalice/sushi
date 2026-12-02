@@ -8,7 +8,6 @@ const http = @import("http.zig");
 const http_conn = @import("http_conn.zig");
 const request_policy = @import("request_policy.zig");
 const bills = @import("bills.zig");
-const bills_policy = @import("bills_policy.zig");
 const bills_machine = @import("bills_machine.zig");
 const mlx = @import("mlx.zig");
 const model_mod = @import("model.zig");
@@ -129,10 +128,14 @@ fn resolveDefaultModelsRoot(
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     var file = model_settings_mod.load(allocator, io, model_settings_mod.defaultPath(&path_buf));
     defer file.deinit();
-    if (server_state.prefix_cache_disk_source == .default) if (model_settings_mod.server(&file).prefix_cache_disk_gb) |gb| {
-        server_state.prefix_cache_disk_bytes = @as(u64, gb) << 30;
-        server_state.prefix_cache_disk_source = .model_settings;
+    const srv = model_settings_mod.server(&file);
+    server_state.setServerDiskCacheGb(srv.prefix_cache_disk_gb);
+    server_state.setServerRamCacheTenths(srv.prefix_cache_mem_tenths);
+    if (server_state.prefix_cache_disk_flag == null) if (srv.prefix_cache_disk_gb) |gb| {
         log.info("[model-settings] server.prefix_cache_disk_gb {d} sets the SSD prefix cache budget\n", .{gb});
+    };
+    if (server_state.prefix_cache_mem_flag == null) if (srv.prefix_cache_mem_tenths) |t| {
+        log.info("[model-settings] server.prefix_cache_mem_gb {d}.{d} sets the RAM prefix cache budget\n", .{ t / 10, t % 10 });
     };
 }
 
@@ -628,16 +631,12 @@ pub fn runModelServe(
         .mtp_depth = depth_bounds.active.max,
         .load_vision = load_vision,
         .kv_quant = launch.kv_quant_flag,
-        .prefix_cache_capacity = server_state.prefix_cache_capacity,
-        .prefix_cache_ram_enabled = server_state.prefix_cache_ram_enabled,
-        .prefix_cache_mem_bytes = server_state.prefix_cache_mem_bytes,
         .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
-        .prefix_cache_disk_bytes = server_state.prefix_cache_disk_bytes,
         .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
         .memory_budget_tenths = launch.memory_budget_tenths,
         .ssd_budget_bytes = launch.ssd_budget_bytes,
         .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
-        .ssm_checkpoint_stride = bills_policy.effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, server_state.prefix_cache_capacity, server_state.prefix_cache_ram_enabled, server_state.prefix_cache_disk_bytes),
+        .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
         .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
         .tokenize_cache_entries = request_policy.tokenize_cache_entries,
         .metrics = metrics_mod.current(),
@@ -741,16 +740,6 @@ pub fn runHeadlessServe(
         .kv_quant = launch.kv_quant_flag,
         .mtp = launch.mtp_flag,
         .mtp_head_kv_quant = trunk.Trunk.mtp_head_kv_quant_flag,
-        // Seed the scheduler's prefix-cache config from the server globals so
-        // on-demand (headless/discover-mode) loads get the SAME hot prefix
-        // cache as a `--model` startup load. Previously hardcoded to 0, which
-        // left `Scheduler.prefix_cache_capacity == 0` → every model loaded via
-        // `ensureLoaded` skipped `HotPrefixCache` init → cross-turn KV reuse
-        // was silently dead for the entire headless serving mode (the default
-        // `serve` path). Mirrors the LoadParams built in `runModelServe()`.
-        .prefix_cache_capacity = server_state.prefix_cache_capacity,
-        .prefix_cache_ram_enabled = server_state.prefix_cache_ram_enabled,
-        .prefix_cache_mem_bytes = server_state.prefix_cache_mem_bytes,
         .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
         .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
         .memory_budget_tenths = launch.memory_budget_tenths,

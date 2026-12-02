@@ -111,7 +111,12 @@ pub const HotCacheGauge = struct {
     /// Publishes `hc` (null: the model holds none). An allocation failure keeps the previous digests: a stale digest is
     /// a hint, an empty one credits bytes that exist.
     pub fn publish(self: *HotCacheGauge, allocator: std.mem.Allocator, io: std.Io, hc: ?*const HotPrefixCache) void {
-        const residency: u64 = if (hc) |c| c.residentBytes() else 0;
+        self.publishWithExtra(allocator, io, hc, 0);
+    }
+
+    /// `publish`, adding `extra_resident` bytes held by a `.seats`-backed RAM prefix tier.
+    pub fn publishWithExtra(self: *HotCacheGauge, allocator: std.mem.Allocator, io: std.Io, hc: ?*const HotPrefixCache, extra_resident: u64) void {
+        const residency: u64 = (if (hc) |c| c.residentBytes() else 0) +| extra_resident;
         // `digests` exclude checked-out entries, so `digest_residency` must exclude checked-out bytes too;
         // otherwise `reclaimableFor` over-credits checked-out entries as reclaimable.
         const evictable: u64 = if (hc) |c| c.evictableBytes() else 0;
@@ -210,8 +215,14 @@ pub const HotPrefixCache = struct {
     /// Deprecated 1.x no-op kept for out-of-scope arch test compatibility; removed in 2.0.
     hybrid: bool = false,
     /// Whether completed requests retain reusable KV in RAM. The live slot still owns its
-    /// working KV; false keeps reusable prefixes only on the SSD tier.
+    /// working KV; false keeps reusable prefixes only on the SSD tier (or in `.seats` when
+    /// `seats_ram_enabled` is true).
     ram_enabled: bool = true,
+    /// True when RAM prefix retention is backed by parked model seats (`.seats`, e.g. served Hy4-Flash)
+    /// rather than detached copies in `entries`. `ram_enabled` stays false so `entries` holds 0 copies.
+    seats_ram_enabled: bool = false,
+    /// Byte cap enforced over parked seats when `seats_ram_enabled` is true (0 = uncapped).
+    seat_ram_cap: u64 = 0,
     /// SSD-first mode; set by the scheduler at load.
     ssd_first: bool = false,
     /// SSD-first: the RAM allowance for idle entries (the resolved `--prefix-cache-mem`).

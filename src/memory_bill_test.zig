@@ -918,3 +918,48 @@ test "memory-bill: --max-concurrent resolves via server_state flag, scales host 
     // Global flag must be restored after compute().
     try testing.expectEqual(@as(?u32, 1), server_state.max_concurrent_flag);
 }
+
+test "memory-bill: --prefix-cache-disk off and --prefix-cache-mem drop host restore points and restore globals" {
+    if (comptime !@hasField(arch_registry.Tag, "qwen4")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    const m_ultra = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try createStaticLedgerFixture(a, io, tmp.dir);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const saved_disk = server_state.prefix_cache_disk_flag;
+    const saved_mem = server_state.prefix_cache_mem_flag;
+    defer {
+        server_state.prefix_cache_disk_flag = saved_disk;
+        server_state.prefix_cache_mem_flag = saved_mem;
+    }
+
+    var r_default = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false }, m_ultra);
+    defer r_default.deinit(a);
+    try testing.expect(r_default.host_restore_points_bytes > 0);
+
+    var r_disk_off = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .vision_flag = false,
+        .prefix_cache_disk = .{ .mode = .off, .bytes = 0, .source = .flag },
+    }, m_ultra);
+    defer r_disk_off.deinit(a);
+    try testing.expectEqual(@as(u64, 0), r_disk_off.host_restore_points_bytes);
+    try testing.expect(r_disk_off.model_bill_bytes < r_default.model_bill_bytes);
+
+    var r_ram_only = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .vision_flag = false,
+        .prefix_cache_disk = .{ .mode = .off, .bytes = 0, .source = .flag },
+        .prefix_cache_mem = .{ .enabled = true, .bytes = 4 * GiB, .source = .flag },
+    }, m_ultra);
+    defer r_ram_only.deinit(a);
+    try testing.expectEqual(@as(u64, 0), r_ram_only.host_restore_points_bytes);
+
+    try testing.expectEqual(saved_disk, server_state.prefix_cache_disk_flag);
+    try testing.expectEqual(saved_mem, server_state.prefix_cache_mem_flag);
+}

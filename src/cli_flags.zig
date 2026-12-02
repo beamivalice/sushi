@@ -356,23 +356,30 @@ pub fn parseLaunchArgs(
             // bare numbers (bytes), a suffix of `MB`/`GB`/`KB` (case-
             // insensitive); `0`/`off` keeps RAM retention off.
             i += 1;
-            server_state.prefix_cache_mem_bytes = parseSizeArg(args[i]) catch {
+            const bytes = parseSizeArg(args[i]) catch {
                 log.err("--prefix-cache-mem: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
-            server_state.prefix_cache_mem_source = .flag;
-            server_state.prefix_cache_ram_enabled = server_state.ramRetentionForMemArg(server_state.prefix_cache_mem_bytes);
+            server_state.prefix_cache_mem_flag = .{
+                .enabled = bytes > 0,
+                .bytes = bytes,
+                .source = .flag,
+            };
         } else if (std.mem.eql(u8, args[i], "--prefix-cache-disk") and flag_value.follows(args, i)) {
             // SSD tier for the hot prefix cache: previously-seen prefixes are
             // persisted as chunked safetensors and restored across restarts
             // and RAM evictions instead of recomputed. Byte budget with the
             // same size grammar as --prefix-cache-mem; `0`/`off` disables.
             i += 1;
-            server_state.prefix_cache_disk_bytes = parseSizeArg(args[i]) catch {
+            const bytes = parseSizeArg(args[i]) catch {
                 log.err("--prefix-cache-disk: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
-            server_state.prefix_cache_disk_source = .flag;
+            server_state.prefix_cache_disk_flag = .{
+                .mode = if (bytes == 0) .off else .cap,
+                .bytes = bytes,
+                .source = .flag,
+            };
         } else if (std.mem.eql(u8, args[i], "--preserve-thinking") and flag_value.follows(args, i)) {
             i += 1;
             model_settings_mod.preserve_thinking_flag = request_arm.parseOnOff(args[i]) orelse {
@@ -580,8 +587,6 @@ pub fn validateAndFinalize(
         log.err("--drafter-min-depth {d} is above --drafter-max-depth {d}\n", .{ lo, hi });
         std.process.exit(1);
     };
-    // The hot cache keeps no entry-count limit; this is its "reuse configured" bit, on when either tier is.
-    server_state.prefix_cache_capacity = if (server_state.prefix_cache_ram_enabled or server_state.prefix_cache_disk_bytes > 0) 1 else 0;
     depth_bounds.validate(depth_bounds.active) catch {
         log.err("--mtp-min-depth {d} is above --mtp-max-depth {d}\n", .{ depth_bounds.active.min, depth_bounds.active.max });
         std.process.exit(1);
@@ -652,9 +657,17 @@ pub fn pinLaunchFlags(given: struct {
     if (given.serve_default_max_tokens > 0) locks.modelMut("max_tokens").pin("{d}", .{given.serve_default_max_tokens});
     if (given.vision) |v| locks.modelMut("vision").pin("{s}", .{if (v) "on" else "off"});
     if (model_parse.configOverridesSetRope()) locks.modelMut("yarn_factor").pin("--config-overrides", .{});
-    if (server_state.prefix_cache_disk_source != .default) {
+    if (server_state.prefix_cache_disk_flag) |disk| {
         var size_buf: [32]u8 = undefined;
-        locks.prefix_cache_disk_gb.pin("{s}", .{model_settings_mod.sizeText(&size_buf, server_state.prefix_cache_disk_bytes)});
+        const text = model_settings_mod.sizeText(&size_buf, disk.bytes);
+        locks.prefix_cache_disk_gb.pin("{s}", .{text});
+        locks.modelMut("prefix_cache_disk_gb").pin("{s}", .{text});
+    }
+    if (server_state.prefix_cache_mem_flag) |ram| {
+        var size_buf: [32]u8 = undefined;
+        const text = model_settings_mod.sizeText(&size_buf, ram.bytes);
+        locks.prefix_cache_mem_gb.pin("{s}", .{text});
+        locks.modelMut("prefix_cache_mem_gb").pin("{s}", .{text});
     }
     if (server_state.wired_margin_flag_bytes) |b| locks.wired_margin_gib.pin("{d}", .{b >> 30});
     if (server_state.max_concurrent_flag) |n| {
@@ -682,26 +695,9 @@ fn flagInt(comptime T: type, flag: []const u8, text: []const u8, min: T) T {
 
 /// Parse a size-style CLI argument: bare integer = bytes, suffix `KB`/`MB`/
 /// `GB` (case-insensitive) multiplies by 1024^N, "0"/"off" = 0. Used by
-/// `--prefix-cache-mem`; returns `error.InvalidSize` on malformed input.
+/// `--prefix-cache-mem` and `--prefix-cache-disk`; returns `error.InvalidSize` on malformed input.
 pub fn parseSizeArg(s: []const u8) !u64 {
-    if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "0")) return 0;
-    var end: usize = s.len;
-    var mult: u64 = 1;
-    if (std.mem.endsWith(u8, s, "GB") or std.mem.endsWith(u8, s, "gb")) {
-        end -= 2;
-        mult = 1024 * 1024 * 1024;
-    } else if (std.mem.endsWith(u8, s, "MB") or std.mem.endsWith(u8, s, "mb")) {
-        end -= 2;
-        mult = 1024 * 1024;
-    } else if (std.mem.endsWith(u8, s, "KB") or std.mem.endsWith(u8, s, "kb")) {
-        end -= 2;
-        mult = 1024;
-    } else if (std.mem.endsWith(u8, s, "B") or std.mem.endsWith(u8, s, "b")) {
-        end -= 1;
-    }
-    if (end == 0) return error.InvalidSize;
-    const n = std.fmt.parseInt(u64, s[0..end], 10) catch return error.InvalidSize;
-    return std.math.mul(u64, n, mult) catch error.InvalidSize;
+    return @import("prefix_policy.zig").parseSizeArg(s);
 }
 
 test "parseSizeArg refuses a size that overflows 64 bits instead of wrapping it" {
@@ -840,6 +836,33 @@ test "launch flags: --max-concurrent pins the saved server key and every model's
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expectEqualStrings("4", model_settings_mod.launch_locks.max_concurrent.text());
     try std.testing.expectEqualStrings("4", model_settings_mod.launch_locks.model("max_concurrent").?.text());
+}
+
+test "launch flags: --prefix-cache-disk and --prefix-cache-mem pin both the server key and every model's own key" {
+    const saved = model_settings_mod.launch_locks;
+    const disk_was = server_state.prefix_cache_disk_flag;
+    const mem_was = server_state.prefix_cache_mem_flag;
+    defer {
+        model_settings_mod.launch_locks = saved;
+        server_state.prefix_cache_disk_flag = disk_was;
+        server_state.prefix_cache_mem_flag = mem_was;
+    }
+    model_settings_mod.launch_locks = .{};
+    server_state.prefix_cache_disk_flag = null;
+    server_state.prefix_cache_mem_flag = null;
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.prefix_cache_disk_gb.set);
+    try std.testing.expect(!model_settings_mod.launch_locks.model("prefix_cache_disk_gb").?.set);
+    try std.testing.expect(!model_settings_mod.launch_locks.prefix_cache_mem_gb.set);
+    try std.testing.expect(!model_settings_mod.launch_locks.model("prefix_cache_mem_gb").?.set);
+
+    server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = 4 << 30, .source = .flag };
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expectEqualStrings("0", model_settings_mod.launch_locks.prefix_cache_disk_gb.text());
+    try std.testing.expectEqualStrings("0", model_settings_mod.launch_locks.model("prefix_cache_disk_gb").?.text());
+    try std.testing.expectEqualStrings("4GB", model_settings_mod.launch_locks.prefix_cache_mem_gb.text());
+    try std.testing.expectEqualStrings("4GB", model_settings_mod.launch_locks.model("prefix_cache_mem_gb").?.text());
 }
 
 test "a launch margin of 0 pins the saved setting instead of leaving it free" {

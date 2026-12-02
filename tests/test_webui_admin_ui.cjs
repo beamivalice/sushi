@@ -29,6 +29,8 @@ const KEYS = [
   { name: 'prefill_chunk_max', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192'] },
   { name: 'prefill_chunk_min', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192'] },
   { name: 'max_concurrent', type: 'int', min: 1, max: 32 }, { name: 'max_kv_tokens', type: 'int', min: 0, max: 4294967295 },
+  { name: 'prefix_cache_disk_gb', type: 'int', min: 0, max: 1048576 },
+  { name: 'prefix_cache_mem_gb', type: 'number', min: 0, max: 512, max_decimals: 1 },
 ];
 const keyState = (extra = {}) => ({ file: null, flag: null, source: 'default', locked: false, ...extra });
 const BASE_KEYS = ['ctx_size', 'kv_quant', 'mtp', 'preserve_thinking', 'max_tokens', 'max_concurrent'];
@@ -51,6 +53,7 @@ function makeServer(opts = {}) {
     server: {
       models_dir: { default: '/h/.sushi/models', boot_roots: ['/models'], file: null, flag: '', source: 'default', locked: !!opts.dirLocked, applies: 'models are rescanned at once' },
       prefix_cache_disk_gb: { file: 100, flag: null, source: 'file', locked: false, effective_bytes: 100 * GiB, ask_bytes: 100 * GiB, applies: 'a running tier takes a new size at once and evicts down to it; 0 (off) and removing the key apply at the next load' },
+      prefix_cache_mem_gb: { file: null, flag: null, source: 'default', locked: false, ask_bytes: 0, default_bytes: 0, min: 0, max: 512, max_decimals: 1, applies: "applies at each model's next load; a model's own value outranks it" },
       update_check: { file: null, flag: null, default: true, source: 'default', locked: false, applies: 'applies at once' },
       pack_update_check: { file: null, flag: null, default: true, source: 'default', locked: false, applies: 'applies at once' },
       skip_mem_preflight: { file: null, flag: null, default: false, source: 'default', locked: false, applies: 'applies at once' },
@@ -97,7 +100,11 @@ function makeServer(opts = {}) {
           if (opts.limits && body.set && 'max_concurrent' in body.set && body.set.max_concurrent !== null) return route.fulfill(json({ error: { message: 'max_concurrent is not supported by this model' } }, 400));
           for (const [k, v] of Object.entries(body.set ?? {})) if (m) m.settings[k] = keyState({ file: v, source: v === null ? 'default' : 'file' });
           if (body.server && 'models_dir' in body.server && body.server.models_dir !== null && !(body.server.models_dir in state.folders)) return route.fulfill(json({ error: { message: 'models_dir: no such folder' } }, 400));
-          for (const [k, v] of Object.entries(body.server ?? {})) { state.server[k] = { ...state.server[k], file: v, source: v === null ? 'default' : 'file' }; if (k === 'prefix_cache_disk_gb') state.server[k].effective_bytes = state.server[k].ask_bytes = (v ?? 20) * GiB; }
+          for (const [k, v] of Object.entries(body.server ?? {})) {
+            state.server[k] = { ...state.server[k], file: v, source: v === null ? 'default' : 'file' };
+            if (k === 'prefix_cache_disk_gb') state.server[k].effective_bytes = state.server[k].ask_bytes = (v ?? 20) * GiB;
+            if (k === 'prefix_cache_mem_gb') state.server[k].ask_bytes = Math.round((v ?? 0) * GiB);
+          }
           const cacheNote = body.server?.prefix_cache_disk_gb ? 'applied to the running tiers' : 'saved; applies at the next model load';
           return route.fulfill(json({ applied: Object.fromEntries(Object.keys(body.set ?? body.server ?? {}).map((k) => [k, k === 'prefix_cache_disk_gb' ? cacheNote : 'saved'])), model_loaded: m?.state === 'ready' }));
         }
@@ -1313,7 +1320,7 @@ async function main() {
       });
     // A plain-worded setting or badge keeps its engineering name in the tooltip: the model-settings.json key and the launch flag.
     const FLAGS = { ctx_size: '--ctx-size', kv_quant: '--kv-quant', mtp: '--mtp', memory_budget_gb: '--memory-budget-gb', ssd_budget_gb: '--ssd-budget-gb', ssd_prefetch: '--ssd-prefetch',
-      preserve_thinking: '--preserve-thinking', vision: '--vision', ds41_cooler: '--ds41-mlx-engine', expert_cache_bias: '--expert-cache-bias', max_tokens: '--max-tokens', prefix_cache_disk_gb: '--prefix-cache-disk', models_dir: null, port: '--port',
+      preserve_thinking: '--preserve-thinking', vision: '--vision', ds41_cooler: '--ds41-mlx-engine', expert_cache_bias: '--expert-cache-bias', max_tokens: '--max-tokens', prefix_cache_disk_gb: '--prefix-cache-disk', prefix_cache_mem_gb: '--prefix-cache-mem', models_dir: null, port: '--port',
       prefill_chunk_max: '--prefill-chunk-max', prefill_chunk_min: '--prefill-chunk-min',
       update_check: '--no-update-check', pack_update_check: '--no-update-check', skip_mem_preflight: '--skip-mem-preflight', hf_cache: '--hf-cache' };
     const WORDS = { memory_budget_gb: /total memory budget/, ssd_budget_gb: /expert/, ssd_prefetch: /prefetch/, expert_cache_bias: /expert cache bias/ };
@@ -1352,7 +1359,7 @@ async function main() {
         s.state.cache.namespaces.push({ id: 'dddddddd44444444', bytes: Math.round(3 * GiB), entries: 2, newest_mtime: Date.now() / 1000 - 5 * 86400, model: null, stale: true, held_by_other_process: false, tier: null });
       } }, async ({ page }) => {
         await page.waitForSelector('.set .lab');
-        if (path === '/settings') assert.equal(await page.textContent('#cacheCard .card-h'), 'Prompt cache (SSD)');
+        if (path === '/settings') assert.equal(await page.textContent('#cacheCard .card-h'), 'Prompt cache');
         else {
           const labels = await page.$$eval('.set', (rows) => Object.fromEntries(rows.map((r) => [r.dataset.key, r.querySelector('.lab [data-tip]')?.textContent])));
           assert.deepEqual([labels.kv_quant, labels.mtp, labels.vision], ['KV cache precision', 'Speculative decoding', 'Vision (image input)']);
@@ -1825,7 +1832,7 @@ async function main() {
           heading: g?.querySelector('h4')?.textContent ?? null,
           inDetails: !!g?.closest('details'),
           keys: [...(g?.querySelectorAll('.set') ?? [])].map((r) => r.dataset.key),
-          labels: [...(g?.querySelectorAll('.set .lab [data-tip]') ?? [])].map((n) => n.textContent),
+          labels: [...(g?.querySelectorAll('.set .lab > [data-tip]') ?? [])].map((n) => n.textContent),
         };
       });
       assert.equal(ctxGroup.heading, 'Context & KV cache');
@@ -2203,6 +2210,65 @@ async function main() {
       await page.waitForTimeout(300);
       const shown = await page.evaluate(() => ({ hidden: document.getElementById('keyOverlay').hidden, err: document.getElementById('keyError').textContent }));
       assert.equal(shown.hidden, true, `the key K is accepted, yet the overlay is back saying "${shown.err}"`);
+    });
+    await scenario('Settings RAM cache size validates decimals, saves, and respects --prefix-cache-mem lock', { path: '/settings' }, async ({ page, server }) => {
+      await page.waitForSelector('#cacheMemGb');
+      assert.equal(await page.getAttribute('#cacheMemGb', 'placeholder'), 'Default (Off)');
+      assert.equal(await page.isVisible('#cacheMemSave'), false);
+      await page.fill('#cacheMemGb', '1.25');
+      assert.equal(await page.getAttribute('#cacheMemGb', 'aria-invalid'), 'true');
+      assert.equal(await page.isDisabled('#cacheMemSave'), true);
+      await page.fill('#cacheMemGb', '2.5');
+      assert.equal(await page.getAttribute('#cacheMemGb', 'aria-invalid'), 'false');
+      assert.equal(await page.isDisabled('#cacheMemSave'), false);
+      await page.click('#cacheMemSave');
+      await page.waitForSelector('#cacheMemSave', { state: 'hidden' });
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1), { server: { prefix_cache_mem_gb: 2.5 } });
+      await page.fill('#cacheMemGb', '0');
+      await page.click('#cacheMemSave');
+      await page.waitForSelector('#cacheMemSave', { state: 'hidden' });
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1), { server: { prefix_cache_mem_gb: 0 } });
+    });
+    await scenario('a launch flag --prefix-cache-mem locks the Settings RAM cache input and shows its value', { path: '/settings', setup: (s) => {
+      Object.assign(s.state.server.prefix_cache_mem_gb, { file: 2.5, flag: '4 GB', source: 'flag', locked: true, ask_bytes: 4 * GiB });
+    } }, async ({ page }) => {
+      await page.waitForSelector('#cacheMemGb');
+      assert.equal(await page.isDisabled('#cacheMemGb'), true);
+      assert.equal(await page.inputValue('#cacheMemGb'), '4 GB');
+      assert.match(await page.textContent('.set[data-key="prefix_cache_mem_gb"] .help'), /--prefix-cache-mem 4 GB/);
+    });
+    await scenario('per-model SSD and RAM prompt cache settings sit under Prompt cache, show inherited defaults, validate, save, and lock under flags', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'prefix_cache_disk_gb', 'prefix_cache_mem_gb'];
+      s.state.models[0].defaults = { ...(s.state.models[0].defaults ?? {}), prefix_cache_disk_gb: 100, prefix_cache_mem_gb: 0 };
+    } }, async ({ page, server }) => {
+      await page.waitForSelector(`${row('prefix_cache_disk_gb')} input`);
+      const grp = await page.evaluate(() => {
+        const d = document.querySelector('.set[data-key="prefix_cache_disk_gb"]')?.closest('.grp');
+        return { heading: d?.querySelector('h4')?.textContent ?? null, inDetails: !!d?.closest('details'), keys: [...(d?.querySelectorAll('.set') ?? [])].map((r) => r.dataset.key) };
+      });
+      assert.equal(grp.heading, 'Prompt cache');
+      assert.equal(grp.inDetails, false);
+      assert.deepEqual(grp.keys, ['prefix_cache_disk_gb', 'prefix_cache_mem_gb']);
+      assert.equal(await page.getAttribute(`${row('prefix_cache_disk_gb')} input`, 'placeholder'), 'Default (100)');
+      assert.equal(await page.getAttribute(`${row('prefix_cache_mem_gb')} input`, 'placeholder'), 'Default (Off)');
+      await page.fill(`${row('prefix_cache_mem_gb')} input`, '1.25');
+      assert.equal(await page.getAttribute(`${row('prefix_cache_mem_gb')} input`, 'aria-invalid'), 'true');
+      await page.fill(`${row('prefix_cache_disk_gb')} input`, '0');
+      await page.fill(`${row('prefix_cache_mem_gb')} input`, '3.5');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="prefix_cache_mem_gb"] .badges')?.textContent.includes('Saved'));
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1), { model: 'Qwen-A', set: { prefix_cache_disk_gb: 0, prefix_cache_mem_gb: 3.5 } });
+    });
+    await scenario('launch flags lock per-model SSD and RAM prompt cache settings', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'prefix_cache_disk_gb', 'prefix_cache_mem_gb'];
+      s.state.models[0].settings.prefix_cache_disk_gb = keyState({ flag: 'off', source: 'flag', locked: true });
+      s.state.models[0].settings.prefix_cache_mem_gb = keyState({ flag: '4 GB', source: 'flag', locked: true });
+    } }, async ({ page }) => {
+      await page.waitForSelector(`${row('prefix_cache_disk_gb')} input`);
+      assert.equal(await page.isDisabled(`${row('prefix_cache_disk_gb')} input`), true);
+      assert.equal(await page.inputValue(`${row('prefix_cache_disk_gb')} input`), 'off');
+      assert.equal(await page.isDisabled(`${row('prefix_cache_mem_gb')} input`), true);
+      assert.equal(await page.inputValue(`${row('prefix_cache_mem_gb')} input`), '4 GB');
     });
     if (failures.length) throw new Error(`${failures.length} admin scenario(s) failed:\n  ${failures.join('\n  ')}`);
     console.log('Web UI admin views (browser): passed');

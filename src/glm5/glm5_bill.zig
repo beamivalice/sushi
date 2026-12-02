@@ -266,8 +266,8 @@ pub fn glmCommitStateBytes(config: *const model_mod.ModelConfig, seq: u64, warm:
     if (bills_policy.launchCheckpointStride(config) == 0 or warm.checkpoints == 0) return 0;
     const sched = glmPrefillSchedule(seq, warm.matched_tokens, warm.checkpoints);
     const rows = @as(u64, sched.newest) * bills_policy.sessionBytesPerToken(config, kv_bits);
-    const bound = bills_policy.resolvedPrefixCacheMem();
-    const copied: u64 = if (!server_state.prefix_cache_ram_enabled) 0 else if (bound == 0) rows else @min(rows, bound);
+    const bound = bills_policy.resolvedPrefixCacheMemFor(config);
+    const copied: u64 = if (!bills_policy.ramTierOn(config)) 0 else if (bound == 0) rows else @min(rows, bound);
     const window: u64 = if (config.dflash.loaded) config.dflash.window_bytes else 0;
     const listed = @min(sched.events, warm.checkpoints);
     const kept = @as(u64, if (warm.released) @min(listed, glm5_prefix.checkpoint_ram_held) else listed) * config.ssmCheckpointBytes();
@@ -400,13 +400,11 @@ test "a model whose SSD tier did not come up bills and budgets as with --prefix-
     var glm = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
     glm.dflash.loaded = true;
     glm.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
-    const saved = .{ server_state.prefix_cache_capacity, server_state.ssm_checkpoint_stride, server_state.ssm_checkpoint_max };
+    const saved = .{ server_state.ssm_checkpoint_stride, server_state.ssm_checkpoint_max };
     defer {
-        server_state.prefix_cache_capacity = saved[0];
-        server_state.ssm_checkpoint_stride = saved[1];
-        server_state.ssm_checkpoint_max = saved[2];
+        server_state.ssm_checkpoint_stride = saved[0];
+        server_state.ssm_checkpoint_max = saved[1];
     }
-    server_state.prefix_cache_capacity = 32;
     server_state.ssm_checkpoint_stride = 256;
     server_state.ssm_checkpoint_max = 16;
     const warm: bills_policy.WarmPrefix = .{ .checkpoints = 4 };
@@ -418,13 +416,13 @@ test "a model whose SSD tier did not come up bills and budgets as with --prefix-
     const with_tier = glmCommitStateBytes(&glm, 65536, warm, 8);
     try t.expect(with_tier > 0);
     // Declined at load (no room, a failed init): the same answers as an explicit `--prefix-cache-disk off`.
-    glm.prefix_cache_disk_declined = true;
+    glm.prefix_cache.setDiskDeclined(true);
     try t.expect(!bills_policy.diskTierOn(&glm));
-    server_state.prefix_cache_disk_bytes = 0;
-    glm.prefix_cache_disk_declined = false;
+    server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    glm.prefix_cache.setDiskDeclined(false);
     const off_flag = .{ glmCommitStateBytes(&glm, 65536, warm, 8), glmPrefixStateBytes(&glm, 65536, warm) };
-    server_state.prefix_cache_disk_bytes = 20 << 30;
-    glm.prefix_cache_disk_declined = true;
+    server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
+    glm.prefix_cache.setDiskDeclined(true);
     try t.expectEqual(off_flag[0], glmCommitStateBytes(&glm, 65536, warm, 8));
     try t.expectEqual(off_flag[1], glmPrefixStateBytes(&glm, 65536, warm));
     try t.expectEqual(@as(u64, 0), off_flag[0]);
@@ -434,10 +432,10 @@ test "a model whose SSD tier did not come up bills and budgets as with --prefix-
     const saved_over = prefix_cache_mod.ssd_first_override;
     defer prefix_cache_mod.ssd_first_override = saved_over;
     prefix_cache_mod.ssd_first_override = true;
-    server_state.prefix_cache_ram_enabled = true;
+    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
     var idle: u64 = 0;
     try t.expect(bills.ssdFirstBudgetForLoad(&cfg, 1 << 30, 100 << 30, 40 << 30, 4 << 30, 1 << 30, &idle, true) != null);
-    cfg.prefix_cache_disk_declined = true;
+    cfg.prefix_cache.setDiskDeclined(true);
     try t.expect(bills.ssdFirstBudgetForLoad(&cfg, 1 << 30, 100 << 30, 40 << 30, 4 << 30, 1 << 30, &idle, true) == null);
 }
 
@@ -490,16 +488,14 @@ test "GLM raw FP8 scratch bills all pending projections only beyond direct decod
 test "GLM billed checkpoint peak equals the checkpoints its prefill captures, whatever stride is configured" {
     var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.dflash.loaded = false;
-    const saved = .{ server_state.prefix_cache_capacity, server_state.ssm_checkpoint_stride, server_state.prefix_cache_disk_bytes, server_state.prefix_cache_ram_enabled };
+    const saved = .{ server_state.ssm_checkpoint_stride, server_state.prefix_cache_disk_flag, server_state.prefix_cache_mem_flag };
     defer {
-        server_state.prefix_cache_capacity = saved[0];
-        server_state.ssm_checkpoint_stride = saved[1];
-        server_state.prefix_cache_disk_bytes = saved[2];
-        server_state.prefix_cache_ram_enabled = saved[3];
+        server_state.ssm_checkpoint_stride = saved[0];
+        server_state.prefix_cache_disk_flag = saved[1];
+        server_state.prefix_cache_mem_flag = saved[2];
     }
-    server_state.prefix_cache_capacity = 32;
-    server_state.prefix_cache_disk_bytes = 0;
-    server_state.prefix_cache_ram_enabled = true;
+    server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    server_state.prefix_cache_mem_flag = .{ .enabled = true, .bytes = server_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag };
     const per_cp = cfg.ssmCheckpointBytes();
     const Case = struct { seq: u64, matched: u64 };
     const cases = [_]Case{
@@ -530,26 +526,25 @@ test "GLM SSD-only bills its checkpoints and window, no writer term (the shared 
     var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     cfg.dflash.loaded = true;
     cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
-    const saved = .{ server_state.prefix_cache_capacity, server_state.ssm_checkpoint_stride, server_state.ssm_checkpoint_max, server_state.prefix_cache_disk_bytes, server_state.prefix_cache_ram_enabled };
+    const saved = .{ server_state.ssm_checkpoint_stride, server_state.ssm_checkpoint_max, server_state.prefix_cache_disk_flag, server_state.prefix_cache_mem_flag };
     defer {
-        server_state.prefix_cache_capacity = saved[0];
-        server_state.ssm_checkpoint_stride = saved[1];
-        server_state.ssm_checkpoint_max = saved[2];
-        server_state.prefix_cache_disk_bytes = saved[3];
-        server_state.prefix_cache_ram_enabled = saved[4];
+        server_state.ssm_checkpoint_stride = saved[0];
+        server_state.ssm_checkpoint_max = saved[1];
+        server_state.prefix_cache_disk_flag = saved[2];
+        server_state.prefix_cache_mem_flag = saved[3];
     }
     server_state.ssm_checkpoint_stride = 256;
     server_state.ssm_checkpoint_max = 16;
-    server_state.prefix_cache_capacity = 0;
+    server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
     const sizer_off = bills_mlx.prefillTransientReserve(&cfg, 8, 2048);
-    server_state.prefix_cache_capacity = 32;
-    server_state.prefix_cache_disk_bytes = 12 << 30;
-    server_state.prefix_cache_ram_enabled = false;
+    server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 12 << 30, .source = .flag };
+    server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
     const held = @as(u64, glmPrefillSchedule(65536, 0, glm5_prefix.checkpointMax(16)).peak) * cfg.ssmCheckpointBytes() + cfg.dflash.window_bytes;
     try std.testing.expectEqual(held, glmPrefixStateBytes(&cfg, 65536, .{ .checkpoints = glm5_prefix.checkpointMax(16) }));
     try std.testing.expectEqual(@as(u64, 0), glmPrefixStateBytes(&cfg, 65536, .{}));
     try std.testing.expectEqual(@as(u64, 0), bills_policy.ctxSizingCacheReserve(&cfg));
-    try std.testing.expectEqual(@as(u64, 0), bills_policy.resolvedPrefixCacheMem());
+    try std.testing.expectEqual(@as(u64, 0), bills_policy.resolvedPrefixCacheMemFor(&cfg));
     try std.testing.expectEqual(sizer_off, bills_mlx.prefillTransientReserve(&cfg, 8, 2048));
 }
 

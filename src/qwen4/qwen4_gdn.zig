@@ -2982,6 +2982,7 @@ fn conv1dTailRetentionDelta(batch: c_int, seq: c_int, cdim: c_int, kernel: c_int
     var xfm: Trunk = undefined;
     xfm.s = s;
     xfm.spec_capture_ssm = false;
+    xfm.arch_state = .{};
 
     var prng = std.Random.DefaultPrng.init(0xC0A1_7A11);
     const x = try attn256RandBf16(prng.random(), &[_]c_int{ batch, seq, cdim }, s);
@@ -3047,6 +3048,7 @@ fn conv1dBitCopy(batch: c_int, seq: c_int, cdim: c_int, kernel: c_int, compact: 
     var xfm: Trunk = undefined;
     xfm.s = s;
     xfm.spec_capture_ssm = false;
+    xfm.arch_state = .{};
     var prng = std.Random.DefaultPrng.init(0xB17E_C0DE);
     const x = try attn256RandBf16(prng.random(), &[_]c_int{ batch, seq, cdim }, s);
     defer _ = mlx.mlx_array_free(x);
@@ -3073,6 +3075,7 @@ fn conv1dTwoChunk(batch: c_int, t1: c_int, t2: c_int, cdim: c_int, kernel: c_int
     var xfm: Trunk = undefined;
     xfm.s = s;
     xfm.spec_capture_ssm = false;
+    xfm.arch_state = .{};
     var prng = std.Random.DefaultPrng.init(0xA11C_EDED);
     const x1 = try attn256RandBf16(prng.random(), &[_]c_int{ batch, t1, cdim }, s);
     defer _ = mlx.mlx_array_free(x1);

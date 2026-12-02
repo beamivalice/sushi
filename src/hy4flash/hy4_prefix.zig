@@ -387,11 +387,20 @@ pub fn restorePointModel(xfm: *trunk.Trunk) bool {
     return xfm.arch_state.hy4flash.model != null;
 }
 
-/// A served model's stored points keep their state only for the SSD write-through (`captureCheckpoint`): what it keeps
-/// in RAM is its seats' live states, so a RAM tier's entries alone never restore.
-pub fn ramHoldsNoState(xfm: *trunk.Trunk) bool {
-    const m = xfm.arch_state.hy4flash.model orelse return false;
-    return m.serves_requests;
+/// A served Hy4-Flash model stores reusable RAM prefix state in its parked seats (`m.seats`),
+/// rather than detached copies inside `HotPrefixCache.entries`.
+pub fn ramBacking(xfm: *trunk.Trunk) prefix_arch.RamBacking {
+    const m = xfm.arch_state.hy4flash.model orelse return .snapshots;
+    return if (m.serves_requests) .seats else .snapshots;
+}
+
+/// Resident bytes held by parked seat `i`, or null when unseated, out-of-range, empty, or held by a running request.
+pub fn parkedSeatBytes(xfm: *trunk.Trunk, i: usize) ?u64 {
+    const m = xfm.arch_state.hy4flash.model orelse return null;
+    if (!m.serves_requests or i >= m.seats.len) return null;
+    const seat = &m.seats[i];
+    if (seat.holder != null or seat.req.pos == 0) return null;
+    return requestHeldBytes(&seat.req);
 }
 
 /// Restore points one prefill or one RAM entry lists: positions, their state released once a write-through has taken

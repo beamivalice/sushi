@@ -791,6 +791,7 @@ pub const Served = struct {
     entry: *registry_mod.LoadedModel,
     tok: Tokenizer,
     sch: scheduler.Scheduler,
+    saved_prefix_cache: @import("prefix_policy.zig").PrefixCacheState = .{},
     /// The last request's prompt tokens taken from a cache tier or the live state.
     reused: u32 = 0,
     /// A fault sweep refuses requests on purpose: their failures are expected, not news.
@@ -830,6 +831,22 @@ pub const Served = struct {
         self.entry = try self.reg.registerStub("contract", dir, 1);
         self.tok = Tokenizer.initEmpty(a);
         self.entry.config = &ld.config;
+        self.saved_prefix_cache = ld.config.prefix_cache;
+        ld.config.prefix_cache = .{
+            .plan = .{
+                .disk = .{
+                    .mode = if (disk_bytes == 0) .off else .cap,
+                    .bytes = disk_bytes,
+                    .source = .flag,
+                },
+                .ram = .{
+                    .enabled = ram_bytes > 0,
+                    .bytes = ram_bytes,
+                    .source = if (ram_bytes > 0) .flag else .default,
+                },
+            },
+            .stamped = true,
+        };
         self.entry.handle = ld.h;
         self.entry.tokenizer = &self.tok;
         errdefer self.release();
@@ -837,14 +854,11 @@ pub const Served = struct {
         defer _ = unsetenv("SUSHI_PREFIX_CACHE_DIR");
         const server_state = @import("server_state.zig");
         prefix_attach.attachPrefixCache(a, io, self.entry, .{
-            .capacity = 4,
-            .ram_enabled = ram_bytes > 0,
-            .mem_bytes = ram_bytes,
             .mem_resolver = null,
             .disk_resolver = null,
             .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
             .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
-        }, disk_bytes, .load);
+        }, .load);
         self.sch = scheduler.submitTestScheduler(a, 2);
         self.sch.kv_quant = null;
         self.sch.metrics = null;
@@ -875,6 +889,7 @@ pub const Served = struct {
         if (self.entry.prefix_cache != null and self.entry.handle != null) self.releaseParked();
         if (self.entry.prefix_cache) |*hc| hc.deinit();
         self.entry.prefix_cache = null;
+        if (self.entry.config) |c| c.prefix_cache = self.saved_prefix_cache;
         self.entry.config = null;
         self.entry.handle = null;
         self.entry.tokenizer = null;

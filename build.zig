@@ -207,7 +207,7 @@ pub fn build(b: *std.Build) void {
     const host_filters = if (test_filter) |user| hostUserFilters(b, user) else hostFilters(b);
     const count_guard = addCountGuard(b, target);
     if (host_filters.len > 0) {
-        const host_tests = b.addTest(.{ .name = "test-host", .root_module = host_mod, .filters = host_filters, .test_runner = testRunner(b), .max_rss = 5 * gib });
+        const host_tests = b.addTest(.{ .name = "test-host", .root_module = host_mod, .filters = host_filters, .test_runner = testRunner(b), .max_rss = 6 * gib });
         test_build.dependOn(&b.addInstallArtifact(host_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
         if (runs.add(host_tests, host_tests.name, &.{}, false, host_run_gib, false, .{ null, null, null })) |run_host_tests| {
             test_host_step.dependOn(&run_host_tests.step);
@@ -314,7 +314,7 @@ pub fn build(b: *std.Build) void {
 
     const encoder_tests = b.addTest(.{
         .test_runner = testRunner(b),
-        .max_rss = 6 * gib,
+        .max_rss = 7 * gib,
         .name = "test-encoder",
         .root_module = encoder_mod,
         .filters = test_filter orelse &.{},
@@ -719,7 +719,7 @@ const test_domains = [_]TestDomain{
         "model_load",     "model_registry",  "ngram_store",           "owned_weights", "pack_index",    "tests",        "tp",             "transient_peak",
         "vision_common",  "repack_stamp_test",
     } },
-    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 10, .run_gib = 5, .weight = 20, .needs_version = true, .needs_encoder = true, .files = &.{
+    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 5, .weight = 20, .needs_version = true, .needs_encoder = true, .files = &.{
         "anthropic",         "bench",          "byte_budget",       "chat_completions", "cli",            "cli_flags",      "completions",  "downloads",
         "generation_stream", "http_conn",      "http_head",         "launch",           "main",           "metrics",      "model_settings",
         "models_api",        "request_admission", "request_ingress", "request_media",   "request_policy", "responses",    "responses_api",

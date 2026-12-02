@@ -6,7 +6,7 @@ const model_registry = @import("../model_registry.zig");
 const decode_constraints = @import("../text/decode_constraints.zig");
 const generate_mod = @import("../generate.zig");
 const mtp_plan = @import("../mtp_plan.zig");
-const setting_source = @import("../setting_source.zig");
+const prefix_policy = @import("../prefix_policy.zig");
 const spec_kind = @import("../spec_kind.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const trunk = @import("../trunk.zig");
@@ -70,18 +70,7 @@ pub const MediaFault = struct {
 pub const MediaRefusal = MediaFault;
 
 /// Configured SSD prefix-cache ask and where that setting originated.
-pub const DiskAsk = struct {
-    bytes: u64 = 0,
-    source: setting_source.Source = .default,
-
-    pub fn explicit(self: DiskAsk) bool {
-        return self.source != .default;
-    }
-
-    pub fn sourceName(self: DiskAsk) []const u8 {
-        return if (self.source == .model_settings) "model-settings.json" else "--prefix-cache-disk";
-    }
-};
+pub const DiskAsk = prefix_policy.DiskCacheAsk;
 
 pub const AdmissionFitsFn = *const fn (
     config: *const model_mod.ModelConfig,
@@ -159,9 +148,8 @@ pub const VisionEncodeBillFn = *const fn (config: *const model_mod.ModelConfig, 
 pub const VisionFitFaultFn = *const fn (config: *const model_mod.ModelConfig, images: []const chat.ImageData, videos: []const chat.VideoData, rows: usize, available: u64) ?MediaRefusal;
 
 pub const LoadServingBillFn = *const fn (config: *const model_mod.ModelConfig, budget: u64) ?LoadServingBill;
-pub const HotCacheBudgetInvalidateFn = *const fn () void;
-pub const DiskAskFn = *const fn () DiskAsk;
-pub const EffectiveSsmStrideFn = *const fn (raw_stride: u32, capacity: u32, ram_enabled: bool, disk_bytes: u64) u32;
+pub const DiskAskFn = *const fn (config: *const model_mod.ModelConfig) DiskAsk;
+pub const EffectiveSsmStrideFn = *const fn (raw_stride: u32, ram_enabled: bool, disk_bytes: u64) u32;
 
 pub const LoopCloseBoundFn = *const fn (
     allocator: std.mem.Allocator,
@@ -215,33 +203,27 @@ pub const VisionHooks = struct {
     }
 };
 
-/// Serving memory bill, hot-cache invalidation, and SSD cache policy hooks.
+/// Serving memory bill and SSD cache policy hooks.
 pub const StorageHooks = struct {
     load_serving_bill: ?LoadServingBillFn = null,
-    hot_cache_budget_invalidate: ?HotCacheBudgetInvalidateFn = null,
     disk_ask: ?DiskAskFn = null,
     effective_ssm_stride: ?EffectiveSsmStrideFn = null,
 
     pub fn withDefaults(self: StorageHooks, defaults: StorageHooks) StorageHooks {
         return .{
             .load_serving_bill = self.load_serving_bill orelse defaults.load_serving_bill,
-            .hot_cache_budget_invalidate = self.hot_cache_budget_invalidate orelse defaults.hot_cache_budget_invalidate,
             .disk_ask = self.disk_ask orelse defaults.disk_ask,
             .effective_ssm_stride = self.effective_ssm_stride orelse defaults.effective_ssm_stride,
         };
     }
 
-    pub fn invalidateHotCacheBudget(self: StorageHooks) void {
-        if (self.hot_cache_budget_invalidate) |f| f();
+    pub fn currentDiskAskFor(self: StorageHooks, config: *const model_mod.ModelConfig) DiskAsk {
+        if (self.disk_ask) |f| return f(config);
+        return config.prefix_cache.plan.disk;
     }
 
-    pub fn currentDiskAsk(self: StorageHooks) DiskAsk {
-        if (self.disk_ask) |f| return f();
-        return .{};
-    }
-
-    pub fn ssmCheckpointStride(self: StorageHooks, raw_stride: u32, capacity: u32, ram_enabled: bool, disk_bytes: u64) u32 {
-        if (self.effective_ssm_stride) |f| return f(raw_stride, capacity, ram_enabled, disk_bytes);
+    pub fn ssmCheckpointStride(self: StorageHooks, raw_stride: u32, ram_enabled: bool, disk_bytes: u64) u32 {
+        if (self.effective_ssm_stride) |f| return f(raw_stride, ram_enabled, disk_bytes);
         return raw_stride;
     }
 };
@@ -349,26 +331,24 @@ test "services default to safe null hooks and no-op dispatch" {
     try std.testing.expect(s.vision.encode_bill == null);
     try std.testing.expect(s.vision.fit_fault == null);
     try std.testing.expect(s.storage.load_serving_bill == null);
-    try std.testing.expect(s.storage.hot_cache_budget_invalidate == null);
     try std.testing.expect(s.storage.disk_ask == null);
     try std.testing.expect(s.storage.effective_ssm_stride == null);
     try std.testing.expect(s.thinking.loop_close_bound == null);
     try std.testing.expect(s.activity.note_activity == null);
     try std.testing.expect(s.shutdown_flag == null);
 
-    s.storage.invalidateHotCacheBudget();
     s.activity.noteActivity();
     try std.testing.expect(!s.shutdownRequested());
-    const ask = s.storage.currentDiskAsk();
-    try std.testing.expectEqual(@as(u64, 0), ask.bytes);
+    var cfg: model_mod.ModelConfig = .{};
+    const ask = s.storage.currentDiskAskFor(&cfg);
+    try std.testing.expectEqual(prefix_policy.DEFAULT_DISK_CAP, ask.bytes);
     try std.testing.expect(!ask.explicit());
-    try std.testing.expectEqual(@as(u32, 32), s.storage.ssmCheckpointStride(32, 128, false, 0));
+    try std.testing.expectEqual(@as(u32, 32), s.storage.ssmCheckpointStride(32, false, 0));
 }
 
 test "services withDefaults preserves overrides and backfills nulls" {
     const DefaultHooks = struct {
         var activity_calls: u32 = 0;
-        var invalidated: u32 = 0;
 
         fn fitsDefault(
             _: *const model_mod.ModelConfig,
@@ -389,19 +369,15 @@ test "services withDefaults preserves overrides and backfills nulls" {
             return .{ .needed = 100, .available = 200 };
         }
 
-        fn invalidate() void {
-            invalidated += 1;
-        }
-
         fn note() void {
             activity_calls += 1;
         }
 
-        fn ask() DiskAsk {
-            return .{ .bytes = 4096, .source = .flag };
+        fn ask(_: *const model_mod.ModelConfig) DiskAsk {
+            return .{ .mode = .cap, .bytes = 4096, .source = .flag };
         }
 
-        fn stride(_: u32, _: u32, _: bool, _: u64) u32 {
+        fn stride(_: u32, _: bool, _: u64) u32 {
             return 64;
         }
     };
@@ -437,7 +413,6 @@ test "services withDefaults preserves overrides and backfills nulls" {
     };
 
     DefaultHooks.activity_calls = 0;
-    DefaultHooks.invalidated = 0;
     var default_shutdown = std.atomic.Value(bool).init(true);
 
     const defaults: Services = .{
@@ -446,7 +421,6 @@ test "services withDefaults preserves overrides and backfills nulls" {
             .numbers = &DefaultHooks.numbersDefault,
         },
         .storage = .{
-            .hot_cache_budget_invalidate = &DefaultHooks.invalidate,
             .disk_ask = &DefaultHooks.ask,
             .effective_ssm_stride = &DefaultHooks.stride,
         },
@@ -475,14 +449,12 @@ test "services withDefaults preserves overrides and backfills nulls" {
     const with_override_flag = Services.withDefaults(.{ .shutdown_flag = &override_shutdown }, defaults);
     try std.testing.expect(with_override_flag.shutdownRequested());
 
-    merged.storage.invalidateHotCacheBudget();
     merged.activity.noteActivity();
-    try std.testing.expectEqual(@as(u32, 1), DefaultHooks.invalidated);
     try std.testing.expectEqual(@as(u32, 1), DefaultHooks.activity_calls);
-    const got_ask = merged.storage.currentDiskAsk();
+    const got_ask = merged.storage.currentDiskAskFor(&cfg);
     try std.testing.expectEqual(@as(u64, 4096), got_ask.bytes);
     try std.testing.expect(got_ask.explicit());
-    try std.testing.expectEqual(@as(u32, 64), merged.storage.ssmCheckpointStride(16, 128, true, got_ask.bytes));
+    try std.testing.expectEqual(@as(u32, 64), merged.storage.ssmCheckpointStride(16, true, got_ask.bytes));
 }
 
 test "distinct Services instances dispatch independently without cross-talk" {
@@ -505,8 +477,8 @@ test "distinct Services instances dispatch independently without cross-talk" {
         fn note() void {
             hits += 1;
         }
-        fn ask() DiskAsk {
-            return .{ .bytes = 1024, .source = .flag };
+        fn ask(_: *const model_mod.ModelConfig) DiskAsk {
+            return .{ .mode = .cap, .bytes = 1024, .source = .flag };
         }
     };
     const HooksB = struct {
@@ -528,8 +500,8 @@ test "distinct Services instances dispatch independently without cross-talk" {
         fn note() void {
             hits += 10;
         }
-        fn ask() DiskAsk {
-            return .{ .bytes = 8192, .source = .model_settings };
+        fn ask(_: *const model_mod.ModelConfig) DiskAsk {
+            return .{ .mode = .cap, .bytes = 8192, .source = .server_key };
         }
     };
 
@@ -565,6 +537,6 @@ test "distinct Services instances dispatch independently without cross-talk" {
     try std.testing.expectEqual(@as(u32, 1), HooksA.hits);
     try std.testing.expectEqual(@as(u32, 10), HooksB.hits);
 
-    try std.testing.expectEqualStrings("--prefix-cache-disk", a_services.storage.currentDiskAsk().sourceName());
-    try std.testing.expectEqualStrings("model-settings.json", b_services.storage.currentDiskAsk().sourceName());
+    try std.testing.expectEqualStrings("--prefix-cache-disk", a_services.storage.currentDiskAskFor(&cfg).sourceName());
+    try std.testing.expectEqualStrings("model-settings.json", b_services.storage.currentDiskAskFor(&cfg).sourceName());
 }

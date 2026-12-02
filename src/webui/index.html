@@ -1017,12 +1017,13 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
       <div class="card-b"><div id="hfCacheSet"></div></div>
     </section>
     <section class="card" id="cacheCard" hidden>
-      <div class="card-h">Prompt cache (SSD)</div>
+      <div class="card-h">Prompt cache</div>
       <div class="card-b">
         <div class="usage"><span id="cacheUsage"></span><span id="cacheFree"></span></div>
         <div class="meter" role="meter" aria-label="Prompt cache used" aria-valuemin="0" aria-valuemax="100" id="cacheMeter"><span id="cacheBar"></span></div>
         <div class="kv" id="cacheKv"></div>
         <div id="cacheSet"></div>
+        <div id="cacheMemSet"></div>
       </div>
       <div class="tablewrap"><table class="tbl">
         <thead><tr><th>Model</th><th class="n"><span class="tip-u" tabindex="0" data-tip="Bytes this model's cache takes on the SSD.">Size</span></th><th><span class="tip-u" tabindex="0" data-term="newest_mtime" data-tip="When its newest entry was written.">Last used</span></th><th class="n adv"><span class="tip-u" tabindex="0" data-term="prefix cache entries" data-tip="Saved conversations a later request can reuse.">Entries</span></th><th class="adv"><span class="tip-u" tabindex="0" data-term="cache namespace id" data-tip="Names this cache. A new sushi version or a changed model starts a new one; the old one becomes unused.">ID</span></th><th class="n adv"><span class="tip-u" tabindex="0" data-term="tier use (used_bytes / cap_bytes)" data-tip="A loaded model's part of the cache space: used of its limit.">Share used</span></th><th class="n adv"><span class="tip-u" tabindex="0" data-term="written_bytes" data-tip="Bytes this model's cache has written to the SSD since the server started.">Written</span></th><th class="n adv"><span class="tip-u" tabindex="0" data-term="write rate (bytes/s of written_bytes)" data-tip="Bytes written per second between the last two refreshes; idle when nothing was written.">Write rate</span></th><th></th></tr></thead>
@@ -4076,6 +4077,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "1 suits most setups (subsequent requests wait their turn). Raise it to serve multiple chats in parallel when you have enough KV cache memory. Takes effect the next time the model loads.", ""],
     max_kv_tokens: ["Total KV cache (tokens)", "Maximum KV cache tokens this model may hold across all running requests and cached conversations combined. Empty means no cap.", "",
       "Caps total KV cache tokens shared by active requests and cached prompts. A request that would pass the cap waits; a single request larger than the cap is refused. Takes effect the next time the model loads.", "max KV tokens"],
+    prefix_cache_disk_gb: ["SSD prompt cache (GiB)", "Disk space for saved prompts for this model, in GiB. 0 turns the SSD tier off; empty uses the server default. Resizes a loaded model's SSD tier at once.", "--prefix-cache-disk",
+      "How much SSD space this model's saved prompts may use, in GiB. 0 turns off SSD persistence for this model; empty inherits the server default.", "SSD prefix cache size"],
+    prefix_cache_mem_gb: ["RAM prompt cache (GiB)", "RAM budget for hot in-memory prompt reuse for this model, in GiB (up to 1 decimal place). 0 turns RAM caching off; empty uses the server default.", "--prefix-cache-mem",
+      "How much RAM this model may keep for instant prompt reuse without SSD reads. 0 turns off the RAM tier for this model; empty inherits the server default. Takes effect the next time the model loads.", "RAM prefix cache size"],
   };
   const CONTEXT_KEYS = ["ctx_size", "kv_quant", "max_kv_tokens", "max_concurrent"];
   const COMMON = ["mtp", "vision", "memory_budget_gb", "max_tokens", "yarn_factor"];
@@ -4085,6 +4090,20 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const defaultLabel = (m, spec) => {
     if (spec.name === "yarn_factor") return "Model default";
     if (spec.name === "max_kv_tokens" && !Number(m.defaults?.[spec.name] ?? 0)) return "No cap";
+    if (spec.name === "prefix_cache_disk_gb") {
+      const v = m.defaults?.prefix_cache_disk_gb;
+      if (v != null) return Number(v) === 0 ? "Default (Off)" : `Default (${Number(v).toLocaleString("en-US")})`;
+      const srv = A.settings?.server?.prefix_cache_disk_gb;
+      if (srv) return !srv.ask_bytes ? "Default (Off)" : `Default (${+(srv.ask_bytes / GiB).toFixed(2)})`;
+      return "Default";
+    }
+    if (spec.name === "prefix_cache_mem_gb") {
+      const v = m.defaults?.prefix_cache_mem_gb;
+      if (v != null) return Number(v) === 0 ? "Default (Off)" : `Default (${Number(v).toLocaleString("en-US")})`;
+      const srv = A.settings?.server?.prefix_cache_mem_gb;
+      if (srv) return !srv.ask_bytes ? "Default (Off)" : `Default (${+(srv.ask_bytes / GiB).toFixed(1)})`;
+      return "Default (Off)";
+    }
     const v = m.defaults?.[spec.name];
     if (v == null) return "Default";
     if (spec.type === "bool") return `Default (${v ? "On" : "Off"})`;
@@ -4116,7 +4135,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     get cache() { return this.stores.cache.value; },
     // The cache's failure counts only while the page wants the cache.
     get error() { const e = this.stores.settings.error ?? (needCache() ? this.stores.cache.error : null); return e && adminErrorText(e); },
-    sel: null, auto: null, leaving: false, passNav: false, form: null, per: new Map(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, dirText: null, portText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, tbody: "",
+    sel: null, auto: null, leaving: false, passNav: false, form: null, per: new Map(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, cacheMemText: null, dirText: null, portText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, tbody: "",
     busy: new Set(), wsample: null, rates: new Map() };
   const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, moreOpen: null, saveError: "" }); return A.per.get(id); };
 
@@ -4430,7 +4449,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   // The page that takes a report of a breaking bug.
   const ISSUES_URL = "https://github.com/beamivalice/sushi/issues/new";
   // A key's settings group: its rows sit under this heading, outside the "More settings" fold.
-  const GROUP_OF = { ds41_cooler: "DeepSeek 4.1 Inference", qwen_cooler: "Qwen3.8 Inference" };
+  const GROUP_OF = { prefix_cache_disk_gb: "Prompt cache", prefix_cache_mem_gb: "Prompt cache", ds41_cooler: "DeepSeek 4.1 Inference", qwen_cooler: "Qwen3.8 Inference" };
   // A control for one key: a segmented Default/On/Off, a select, or a text box. `lock` disables it (showing the launch flag's
   // value when it has one); `allow` limits a select to the choices this model supports.
   function control(spec, onChange) {
@@ -4670,7 +4689,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       try {
         const r = await postJson("/v1/settings", { model: F.id, set });
         noteSaved(F, set);
-        const done = r.model_loaded ? `Saved. Reload ${F.id} to use them.` : `Saved. Applies the next time ${F.id} loads.`;
+        const done = r.applied?.model === "applied to the running tier" ? "Saved. Applied to the running tier." : r.model_loaded ? `Saved. Reload ${F.id} to use them.` : `Saved. Applies the next time ${F.id} loads.`;
         toast(lowered ? `${done} ${lowered}` : done);
       } catch (e) {
         // A refusal that names a setting belongs on that setting's row; either way it is shown there, not as a toast.
@@ -4679,7 +4698,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         shown = key ? F.sets.get(key).row : F.saveErr;
       }
     });
-    await invalidate({ models: true, settings: true, failures: !shown && F.id });
+    await invalidate({ models: true, settings: true, cache: !shown && "prefix_cache_disk_gb" in set, failures: !shown && F.id });
     shown?.scrollIntoView({ block: "nearest" });
   }
 
@@ -4785,6 +4804,14 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const cacheSave = h("button", { class: "btn sm primary", id: "cacheSave", type: "button", text: "Save", onclick: saveCache });
   cacheRow.ctl.append(h("div", { class: "row-in" }, cacheIn, cacheUnit, cacheSave), cacheRow.bad, cacheWarn);
   q("cacheSet").replaceWith(cacheRow.row);
+
+  const MEM_GB_SPEC = { type: "number", min: 0, max: 512, max_decimals: 1 };
+  const cacheMemRow = setRow("prefix_cache_mem_gb", "RAM cache size", "cacheMemGb", "How much RAM saved prompts may keep in memory for instant reuse without SSD reads, in GiB. Empty or 0 turns the RAM cache off by default; a model's own setting outranks it.", keyTerm("prefix_cache_mem_gb", "RAM prefix cache size"));
+  const cacheMemIn = h("input", { id: "cacheMemGb", type: "text", inputmode: "decimal", autocomplete: "off", placeholder: "Default (Off)", "aria-label": "RAM prompt cache size in GiB", oninput: () => { A.cacheMemText = cacheMemIn.value; typed("prefix_cache_mem_gb"); renderCacheMem(A.settings.server.prefix_cache_mem_gb); }, onkeydown: (e) => enterTo(cacheMemSave)(e) });
+  const cacheMemUnit = h("span", { class: "muted", text: "GiB" });
+  const cacheMemSave = h("button", { class: "btn sm primary", id: "cacheMemSave", type: "button", text: "Save", onclick: saveCacheMem });
+  cacheMemRow.ctl.append(h("div", { class: "row-in" }, cacheMemIn, cacheMemUnit, cacheMemSave), cacheMemRow.bad);
+  q("cacheMemSet").replaceWith(cacheMemRow.row);
 
   // The default port: where `sushi --serve` binds without --port, and what sushibar and `sushi launch` target.
   const PORT_SPEC = { type: "int", min: 1, max: 65535 };
@@ -5005,7 +5032,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         const r = await postJson("/v1/settings", { server: { [key]: value } });
         typed(key);
         toast(typeof r.applied?.[key] === "string" && r.applied[key] ? sentence(r.applied[key]) : text);
-        if (key === "port") A.portText = null; else if (key === "prefix_cache_disk_gb") A.cacheText = null; else if (key === "max_request_mb") A.requestText = null; else if (key === "max_concurrent") A.concurrentText = null; else if (key === "wired_margin_gib") A.marginText = null;
+        if (key === "port") A.portText = null; else if (key === "prefix_cache_disk_gb") A.cacheText = null; else if (key === "prefix_cache_mem_gb") A.cacheMemText = null; else if (key === "max_request_mb") A.requestText = null; else if (key === "max_concurrent") A.concurrentText = null; else if (key === "wired_margin_gib") A.marginText = null;
         saved = true;
       } catch (e) {
         A.serr[key] = adminErrorText(e);
@@ -5020,6 +5047,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (v.value === 0 && !(await confirmAction({ title: "Turn the prompt cache off?", body: "Takes effect at the next model load; existing caches stay on disk until cleared.", confirm: "Turn off" }))) return;
     saveServer("prefix_cache_disk_gb", v.value, v.value === null ? "Back to the default size." : "Saved.", cacheSave, "Saving…");
   }
+  async function saveCacheMem() {
+    const v = adminControlValue(MEM_GB_SPEC, cacheMemIn.value);
+    if (!v.ok) return;
+    saveServer("prefix_cache_mem_gb", v.value, v.value === null ? "Back to the default (off)." : "Saved.", cacheMemSave, "Saving…");
+  }
   function renderSettings() {
     const s = A.settings, c = A.cache;
     if (!s) return;
@@ -5033,10 +5065,29 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     renderEffort(s.effort);
     setText(q("settingsFile"), `Saved in ${s.file}`);
     if (c) renderCache(c, s.server.prefix_cache_disk_gb);
+    if (s.server.prefix_cache_mem_gb) renderCacheMem(s.server.prefix_cache_mem_gb);
     if (s.server.port) renderPort(s.server.port);
     if (s.server.max_request_mb) renderRequestLimit(s.server.max_request_mb);
     if (s.server.max_concurrent) renderConcurrent(s.server.max_concurrent);
     renderToggles(s.server);
+  }
+  function renderCacheMem(mem) {
+    const busy = (b) => b.getAttribute("aria-busy") === "true";
+    const locked = !!mem.locked, file = adminFileText(mem.file);
+    badges(cacheMemRow.badge, mem, mem.applies);
+    const shown = locked ? adminFileText(mem.flag) || (mem.ask_bytes ? adminBytes(mem.ask_bytes) : "off") : file;
+    if (A.cacheMemText === shown) A.cacheMemText = null;
+    if ((locked || A.cacheMemText === null) && cacheMemIn.value !== shown) cacheMemIn.value = shown;
+    if (cacheMemIn.placeholder !== "Default (Off)") cacheMemIn.placeholder = "Default (Off)";
+    setHidden(cacheMemUnit, locked);
+    setText(cacheMemRow.help, locked ? flagHelp("prefix_cache_mem_gb", mem.flag) : "RAM budget for hot in-memory prompt reuse across models without their own value. Empty or 0 turns RAM caching off at each model's next load.");
+    const text = cacheMemIn.value.trim(), parsed = adminControlValue(MEM_GB_SPEC, text), dirty = !locked && text !== file;
+    cacheMemIn.disabled = locked;
+    setHidden(cacheMemSave, !dirty);
+    cacheMemSave.disabled = !dirty || !parsed.ok || busy(cacheMemSave);
+    if (!busy(cacheMemSave)) setText(cacheMemSave, text === "" ? "Use default" : "Save");
+    setText(cacheMemRow.bad, (dirty && text && !parsed.ok ? "Enter a number from 0 to 512 with at most 1 decimal digit (0 turns RAM caching off)." : "") || A.serr.prefix_cache_mem_gb || "");
+    cacheMemIn.setAttribute("aria-invalid", String(!!cacheMemRow.bad.textContent));
   }
   function renderCache(c, gb) {
     const cap = gb.effective_bytes, used = c.total_bytes, busy = (b) => b.getAttribute("aria-busy") === "true", clearing = A.busy.size > 0;

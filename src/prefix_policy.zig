@@ -6,6 +6,150 @@
 
 const std = @import("std");
 
+/// The unnamed SSD budget's default ceiling (20 GiB). Must match `disk_placement.DEFAULT_DISK_CAP`.
+pub const DEFAULT_DISK_CAP: u64 = 20 * 1024 * 1024 * 1024;
+
+/// 4-tier setting provenance (`flag > model_key > server_key > default`).
+pub const TierSource = enum { flag, model_key, server_key, default };
+
+/// Exact bytes for a GiB budget expressed in tenths (`floor(tenths * GiB / 10)`).
+pub fn tenthsGbToBytes(tenths: u32) u64 {
+    if (tenths == 0) return 0;
+    if (tenths % 10 == 0) return @as(u64, tenths / 10) << 30;
+    return (@as(u64, tenths) << 30) / 10;
+}
+
+/// Parse a size-style CLI argument: bare integer = bytes, suffix `KB`/`MB`/`GB` (case-insensitive)
+/// multiplies by 1024^N, `"0"`/`"off"` = 0. Shared by `--prefix-cache-mem`, `--prefix-cache-disk`,
+/// and `sushi memory-bill`.
+pub fn parseSizeArg(s: []const u8) error{InvalidSize}!u64 {
+    if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "0")) return 0;
+    var end: usize = s.len;
+    var mult: u64 = 1;
+    if (std.mem.endsWith(u8, s, "GB") or std.mem.endsWith(u8, s, "gb")) {
+        end -= 2;
+        mult = 1024 * 1024 * 1024;
+    } else if (std.mem.endsWith(u8, s, "MB") or std.mem.endsWith(u8, s, "mb")) {
+        end -= 2;
+        mult = 1024 * 1024;
+    } else if (std.mem.endsWith(u8, s, "KB") or std.mem.endsWith(u8, s, "kb")) {
+        end -= 2;
+        mult = 1024;
+    } else if (std.mem.endsWith(u8, s, "B") or std.mem.endsWith(u8, s, "b")) {
+        end -= 1;
+    }
+    if (end == 0) return error.InvalidSize;
+    const n = std.fmt.parseInt(u64, s[0..end], 10) catch return error.InvalidSize;
+    return std.math.mul(u64, n, mult) catch error.InvalidSize;
+}
+
+/// Resolved SSD prefix-cache ask for one model (`--prefix-cache-disk` > `<model>.prefix_cache_disk_gb` >
+/// `server.prefix_cache_disk_gb` > auto 20 GiB cap).
+pub const DiskCacheAsk = struct {
+    mode: enum { auto, off, cap } = .auto,
+    bytes: u64 = DEFAULT_DISK_CAP,
+    source: TierSource = .default,
+
+    pub fn explicit(self: DiskCacheAsk) bool {
+        return self.mode != .auto;
+    }
+
+    pub fn enabled(self: DiskCacheAsk) bool {
+        return self.mode != .off and self.bytes > 0;
+    }
+
+    pub fn sourceName(self: DiskCacheAsk) []const u8 {
+        return switch (self.source) {
+            .flag => "--prefix-cache-disk",
+            .model_key, .server_key => "model-settings.json",
+            .default => "default",
+        };
+    }
+};
+
+/// Resolved RAM prefix-cache ask for one model (`--prefix-cache-mem` > `<model>.prefix_cache_mem_gb` >
+/// `server.prefix_cache_mem_gb` > off).
+pub const RamCacheAsk = struct {
+    enabled: bool = false,
+    bytes: u64 = 0,
+    source: TierSource = .default,
+
+    pub fn explicit(self: RamCacheAsk) bool {
+        return self.source != .default;
+    }
+
+    pub fn sourceName(self: RamCacheAsk) []const u8 {
+        return switch (self.source) {
+            .flag => "--prefix-cache-mem",
+            .model_key, .server_key => "model-settings.json",
+            .default => "default",
+        };
+    }
+};
+
+/// Complete resolved prefix-cache policy for one model across SSD and RAM tiers.
+pub const PrefixCachePlan = struct {
+    disk: DiskCacheAsk = .{},
+    ram: RamCacheAsk = .{},
+
+    pub fn anyEnabled(self: PrefixCachePlan) bool {
+        return self.disk.enabled() or self.ram.enabled;
+    }
+};
+
+/// Per-model prefix-cache policy and runtime state stamped onto `ModelConfig`.
+/// Fields read across threads (`/props` on connection threads while the inference thread attaches
+/// or re-clamps) use monotonic atomic accessors so struct copies remain trivial and race-free.
+pub const PrefixCacheState = struct {
+    plan: PrefixCachePlan = .{},
+    /// True once `settings_resolve.resolvePrefixCache` stamped `plan` for this load.
+    stamped: bool = false,
+    /// Set at load when this model's SSD tier was wanted and could not come up (no room on the
+    /// volume, unreadable fingerprint, failed init): re-armable between requests.
+    disk_declined: bool = false,
+    /// True once `setResolvedRamBytes` published a post-clamp RAM budget for this model (distinguishes
+    /// a clamped/SSD-first `0` from "not yet resolved").
+    ram_resolved: bool = false,
+    /// Post-clamp RAM budget for this model (bytes).
+    resolved_ram_bytes: u64 = 0,
+    /// True once `attachPrefixCache` activates snapshot RAM or seat-RAM on this model.
+    ram_active: bool = false,
+
+    pub fn diskDeclined(self: *const PrefixCacheState) bool {
+        return @atomicLoad(bool, &self.disk_declined, .monotonic);
+    }
+
+    pub fn setDiskDeclined(self: *PrefixCacheState, v: bool) void {
+        @atomicStore(bool, &self.disk_declined, v, .monotonic);
+    }
+
+    pub fn hasResolvedRamBytes(self: *const PrefixCacheState) bool {
+        return @atomicLoad(bool, &self.ram_resolved, .acquire);
+    }
+
+    pub fn resolvedRamBytes(self: *const PrefixCacheState) u64 {
+        return @atomicLoad(u64, &self.resolved_ram_bytes, .monotonic);
+    }
+
+    pub fn setResolvedRamBytes(self: *PrefixCacheState, bytes: u64) void {
+        @atomicStore(u64, &self.resolved_ram_bytes, bytes, .monotonic);
+        @atomicStore(bool, &self.ram_resolved, true, .release);
+    }
+
+    pub fn clearResolvedRamBytes(self: *PrefixCacheState) void {
+        @atomicStore(bool, &self.ram_resolved, false, .release);
+        @atomicStore(u64, &self.resolved_ram_bytes, 0, .monotonic);
+    }
+
+    pub fn isRamActive(self: *const PrefixCacheState) bool {
+        return @atomicLoad(bool, &self.ram_active, .monotonic);
+    }
+
+    pub fn setRamActive(self: *PrefixCacheState, active: bool) void {
+        @atomicStore(bool, &self.ram_active, active, .monotonic);
+    }
+};
+
 /// Rows below the prompt end a ring checkpoint keeps past its window: the
 /// next turn's match lands a few tokens short of the prompt when the
 /// template re-renders the generation suffix (`prefill_plan.SSM_SNAPSHOT_BACKOFF`).

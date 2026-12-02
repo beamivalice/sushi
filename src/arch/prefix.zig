@@ -321,11 +321,23 @@ pub fn restorePointModel(xfm: *trunk.Trunk) bool {
     }
 }
 
-/// Whether the loaded model's RAM tier would hold its restore points without their state, so only the SSD tier can
-/// serve a restore.
-pub fn ramHoldsNoState(xfm: *trunk.Trunk) bool {
+/// How a loaded model's RAM prefix tier holds reusable state:
+/// `.snapshots` = detached copies inside `HotPrefixCache.entries`;
+/// `.seats` = live per-seat request state parked in-place (served Hy4-Flash / Step-5).
+pub const RamBacking = enum { snapshots, seats };
+
+/// How `xfm`'s RAM prefix tier stores reusable state.
+pub fn ramBacking(xfm: *trunk.Trunk) RamBacking {
     switch (registry.handleOf(xfm)) {
-        inline else => |m, t| return if (comptime @hasDecl(P(t), "ramHoldsNoState")) P(t).ramHoldsNoState(m) else false,
+        inline else => |m, t| return if (comptime @hasDecl(P(t), "ramBacking")) P(t).ramBacking(m) else .snapshots,
+    }
+}
+
+/// Resident bytes held by parked seat `seat_idx` on a `.seats`-backed model; null if the seat is
+/// empty, currently held by an active request, or the arch has no seated backing.
+pub fn parkedSeatBytes(xfm: *trunk.Trunk, seat_idx: usize) ?u64 {
+    switch (registry.handleOf(xfm)) {
+        inline else => |m, t| return if (comptime @hasDecl(P(t), "parkedSeatBytes")) P(t).parkedSeatBytes(m, seat_idx) else null,
     }
 }
 
@@ -444,11 +456,10 @@ comptime {
             if (!@hasDecl(Pref, "disk_checkpoint_cap") or Pref.disk_checkpoint_cap < 64)
                 @compileError(@tagName(t) ++ " declares State + setDiskGrownSpec without prefix.disk_checkpoint_cap >= 64");
         }
-        // Any arch whose RAM points hold no state must be SSD-first capable so `--prefix-cache-mem > 0`
-        // cannot silently turn off SSD-first write-through on it.
-        if (@hasDecl(Pref, "ramHoldsNoState")) {
+        // Any arch declaring custom `ramBacking` must be SSD-first capable or long-context gated.
+        if (@hasDecl(Pref, "ramBacking")) {
             if (!(facts.ssd_first_capable or facts.long_ctx_gated))
-                @compileError(@tagName(t) ++ " declares prefix.ramHoldsNoState without ssd_first_capable or long_ctx_gated");
+                @compileError(@tagName(t) ++ " declares prefix.ramBacking without ssd_first_capable or long_ctx_gated");
         }
     }
 }

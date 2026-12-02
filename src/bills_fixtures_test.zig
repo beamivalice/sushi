@@ -235,19 +235,28 @@ pub const LoadBillFixtures = struct {
 /// Pins the cache tiers a bill test is about. The defaults (no RAM tier, an SSD tier) bill differently:
 /// SSD-first stages the writer's flush and a ringed arch bills its restore's coexistence.
 pub const TierGuard = struct {
-    ram: bool,
-    disk: u64,
+    disk_flag: ?@import("prefix_policy.zig").DiskCacheAsk,
+    mem_flag: ?@import("prefix_policy.zig").RamCacheAsk,
 
     pub fn pin(ram: bool, disk: u64) TierGuard {
-        const saved: TierGuard = .{ .ram = launch_state.prefix_cache_ram_enabled, .disk = launch_state.prefix_cache_disk_bytes };
-        launch_state.prefix_cache_ram_enabled = ram;
-        launch_state.prefix_cache_disk_bytes = disk;
+        const saved: TierGuard = .{
+            .disk_flag = launch_state.prefix_cache_disk_flag,
+            .mem_flag = launch_state.prefix_cache_mem_flag,
+        };
+        launch_state.prefix_cache_mem_flag = if (ram)
+            .{ .enabled = true, .bytes = launch_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag }
+        else
+            .{ .enabled = false, .bytes = 0, .source = .flag };
+        launch_state.prefix_cache_disk_flag = if (disk > 0)
+            .{ .mode = .cap, .bytes = disk, .source = .flag }
+        else
+            .{ .mode = .off, .bytes = 0, .source = .flag };
         return saved;
     }
 
     pub fn restore(self: TierGuard) void {
-        launch_state.prefix_cache_ram_enabled = self.ram;
-        launch_state.prefix_cache_disk_bytes = self.disk;
+        launch_state.prefix_cache_disk_flag = self.disk_flag;
+        launch_state.prefix_cache_mem_flag = self.mem_flag;
     }
 };
 

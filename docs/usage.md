@@ -274,7 +274,9 @@ authors recommend; `--ctx-size` and `--max-tokens` still override them.
 ### Common flags
 
 - `--prefix-cache-disk 20GB` sizes the SSD prefix cache (on by default, capped at 20 GB); `--prefix-cache-mem 1GB` also
-  keeps prefixes in RAM, as many conversations as the model's `max_concurrent` within that budget.
+  keeps prefixes in RAM, as many conversations as the model's `max_concurrent` within that budget. Both tiers can also be
+  configured per model or server-wide in `model-settings.json` and the WebUI (`prefix_cache_disk_gb`, `prefix_cache_mem_gb`),
+  with precedence `--flag` > per-model key > `server` key > default; `sushi memory-bill` accepts both flags too.
 - Each model's settings take `max_concurrent` (max concurrent requests, default 1; empty takes the server Settings' Max concurrent requests, else
   1; `--max-concurrent N` outranks both; a value is held to the model's own batch width: Qwen `8` resident, GLM `4` resident, MiMo `4`, DeepSeek `16` NAX / `8` non-NAX or streamed `min(hw_max, slots / top_k)` when `slots >= 2 * top_k`, Hy4-Flash `16` NAX / `8` non-NAX or streamed `min(hw_max, slots / top_k)` when `slots >= 2 * top_k`; when RAM retention is enabled via `--prefix-cache-mem`, its RAM prefix cache keeps that many conversations) and
   `max_kv_tokens` (a shared token budget for that model's running requests and its kept conversations; empty is no
