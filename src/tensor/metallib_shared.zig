@@ -25,6 +25,7 @@ const affine_int8 = @import("../affine_int8_nax.zig");
 const dflash_conv = @import("../dflash_conv.zig");
 const dflash_qmv = @import("../dflash_qmv.zig");
 const kv_quant = @import("../kv_quant.zig");
+const loop_ops = @import("loop_ops.zig");
 
 const KernelSpec = custom.KernelSpec;
 const ParamSpec = custom.ParamSpec;
@@ -1884,6 +1885,60 @@ const static_specs = [_]KernelSpec{
             .{ .name = "CTR", .kind = .fc_int },
         },
     },
+    // ── src/tensor/loop_ops.zig (2 fc_dtype fused decode+prefill recurrent-depth loop kernels) ──
+    .{
+        .name = "sushi_loop_proj",
+        .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
+        .source = if (custom.is_codegen) loop_ops.LOOP_PROJ_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "base", .ty = par("T") },
+            .{ .name = "aux", .ty = par("T") },
+            .{ .name = "mid", .ty = par("FT") },
+            .{ .name = "b", .ty = par("WT") },
+            .{ .name = "p0", .ty = par("FT") },
+            .{ .name = "p1", .ty = par("FT") },
+            .{ .name = "p2", .ty = par("FT") },
+            .{ .name = "stats", .ty = par("FT") },
+            .{ .name = "scale", .ty = fix(.float32), .scalar = true },
+            .{ .name = "flags", .ty = fix(.int32), .scalar = true },
+            .{ .name = "eps_s", .ty = fix(.float32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "OP", .kind = .fc_int, .ints = &.{ 0, 1, 2, 3, 4, 5 } },
+            .{ .name = "LAYOUT", .kind = .fc_int, .ints = &.{ 0, 1, 2 } },
+            .{ .name = "GROUPED_W", .kind = .fc_bool },
+            .{ .name = "TILE_M", .kind = .fc_int, .ints = &.{ 1, 4 } },
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "WT", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "FT", .kind = .fc_dtype, .dtypes = &floats },
+        },
+    },
+    .{
+        .name = "sushi_loop_entry_norm_concat",
+        .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
+        .source = if (custom.is_codegen) loop_ops.ENTRY_NORM_CONCAT_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "anchor", .ty = par("T") },
+            .{ .name = "prev", .ty = par("T") },
+            .{ .name = "norm_s_w", .ty = par("NSW") },
+            .{ .name = "norm_a_w", .ty = par("NAW") },
+            .{ .name = "eps", .ty = fix(.float32), .scalar = true },
+            .{ .name = "modes", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "cat", .ty = par("OT") },
+            .{ .name = "stats", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "NSW", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "NAW", .kind = .fc_dtype, .dtypes = &floats },
+        },
+    },
+
     .{
         .name = "sushi_test_engine_probe",
         .source =
