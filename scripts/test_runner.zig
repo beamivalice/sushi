@@ -1,8 +1,9 @@
 //! Sushi's test runner: Zig 0.17.1's default runner (`lib/compiler/test_runner.zig`, MIT), unchanged but for `runTest`,
 //! which asks after every test whether the engine is at rest (`sushi_after_each`, exported where the engine is built)
 //! and fails the test that left it otherwise, by name, before the next one starts, for the per-test log that
-//! `main` reads from `SUSHI_TEST_LOG` and `SUSHI_TEST_STEP` (`zig build test -Dtest-log=<path>`), and for the run step's
-//! selection, `SUSHI_TEST_SELECT`.
+//! `main` reads from `SUSHI_TEST_LOG` and `SUSHI_TEST_STEP` (`zig build test -Dtest-log=<path>`), for the run step's
+//! selection (`SUSHI_TEST_SELECT`), and for the deadlock-free POSIX `flock` resource-lane throttle
+//! (`--lane=cpu|gpu|pso`, `--gpu-slots=<N>`, `--pso-slots=<N>`, disabled by `SUSHI_TEST_SLOTS=0`).
 const builtin = @import("builtin");
 
 const std = @import("std");
@@ -143,6 +144,152 @@ fn closeInheritedFds() void {
     }
 }
 
+const SlotLane = enum { cpu, gpu, pso };
+
+const SlotConfig = struct {
+    lane: SlotLane = .gpu,
+    gpu_slots: u32 = 0,
+    pso_slots: u32 = 0,
+    enabled: bool = true,
+};
+
+var slot_cfg: SlotConfig = .{};
+
+/// Deadlock-free POSIX `flock` slot pool bounding concurrent Metal/GPU and PSO-compiling test processes.
+/// Strict total lock order `pso < gpu`: `.gpu` steps never request `pso`, and `.pso` steps always acquire `pso`
+/// before `gpu`. Fds use `O_CLOEXEC` so child processes never inherit them, and the kernel releases locks on exit/crash.
+const SlotLease = struct {
+    cfg: SlotConfig,
+    acquired: bool = false,
+    pso_fd: ?c_int = null,
+    gpu_fd: ?c_int = null,
+
+    fn acquireOnce(self: *SlotLease) void {
+        if (self.acquired) return;
+        self.acquired = true;
+        if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return;
+        if (!self.cfg.enabled) return;
+        const need_pso = self.cfg.lane == .pso and self.cfg.pso_slots > 0;
+        const need_gpu = self.cfg.lane != .cpu and self.cfg.gpu_slots > 0;
+        if (!need_pso and !need_gpu) return;
+
+        const dir_fd = openSlotDir() orelse return;
+        defer _ = close(dir_fd);
+
+        if (need_pso) {
+            self.pso_fd = acquireSlot(dir_fd, "pso", self.cfg.pso_slots) orelse return;
+        }
+        if (need_gpu) {
+            self.gpu_fd = acquireSlot(dir_fd, "gpu", self.cfg.gpu_slots) orelse {
+                self.release();
+                return;
+            };
+        }
+    }
+
+    fn release(self: *SlotLease) void {
+        if (self.gpu_fd) |fd| {
+            _ = close(fd);
+            self.gpu_fd = null;
+        }
+        if (self.pso_fd) |fd| {
+            _ = close(fd);
+            self.pso_fd = null;
+        }
+    }
+
+    fn openSlotDir() ?c_int {
+        const uid = std.c.getuid();
+        var path_buf: [64]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&path_buf, "/tmp/sushi-test-slots-{d}", .{uid}, 0) catch return null;
+        const dir_flags: std.posix.O = .{
+            .ACCMODE = .RDONLY,
+            .DIRECTORY = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        };
+        for (0..2) |_| {
+            const mk_rc = std.c.mkdir(path.ptr, 0o700);
+            if (mk_rc != 0) {
+                switch (std.posix.errno(mk_rc)) {
+                    .EXIST => {},
+                    else => return null,
+                }
+            }
+            const dir_fd = openRetry(path.ptr, dir_flags, 0) orelse continue;
+            var st: std.c.Stat = undefined;
+            if (std.c.fstat(dir_fd, &st) != 0 or st.uid != uid or (st.mode & std.c.S.IFMT) != std.c.S.IFDIR) {
+                _ = close(dir_fd);
+                return null;
+            }
+            if ((st.mode & 0o077) != 0 and std.c.fchmod(dir_fd, 0o700) != 0) {
+                _ = close(dir_fd);
+                return null;
+            }
+            return dir_fd;
+        }
+        return null;
+    }
+
+    fn acquireSlot(dir_fd: c_int, prefix: []const u8, count: u32) ?c_int {
+        const file_flags: std.posix.O = .{
+            .ACCMODE = .RDWR,
+            .CREAT = true,
+            .CLOEXEC = true,
+            .NOFOLLOW = true,
+        };
+        const lock_op: c_int = std.posix.LOCK.EX | std.posix.LOCK.NB;
+        var name_buf: [32]u8 = undefined;
+        const pid: u64 = @intCast(@max(std.c.getpid(), 0));
+        const start: u32 = @intCast(pid % count);
+        while (true) {
+            var i: u32 = 0;
+            var open_failures: u32 = 0;
+            while (i < count) : (i += 1) {
+                const slot = (start + i) % count;
+                const name = std.fmt.bufPrintSentinel(&name_buf, "{s}.{d}", .{ prefix, slot }, 0) catch return null;
+                const fd = openAtRetry(dir_fd, name.ptr, file_flags, 0o600) orelse {
+                    open_failures += 1;
+                    continue;
+                };
+                while (true) {
+                    const rc = std.c.flock(fd, lock_op);
+                    if (rc == 0) return fd;
+                    switch (std.posix.errno(rc)) {
+                        .INTR => continue,
+                        .AGAIN => {
+                            _ = close(fd);
+                            break;
+                        },
+                        else => {
+                            _ = close(fd);
+                            return null;
+                        },
+                    }
+                }
+            }
+            if (open_failures == count) return null;
+            runner_threaded_io.sleep(.fromMilliseconds(5), .awake) catch {};
+        }
+    }
+
+    fn openRetry(path: [*:0]const u8, flags: std.posix.O, mode: std.c.mode_t) ?c_int {
+        while (true) {
+            const rc = std.c.open(path, flags, mode);
+            if (rc >= 0) return rc;
+            if (std.posix.errno(rc) != .INTR) return null;
+        }
+    }
+
+    fn openAtRetry(dir_fd: c_int, name: [*:0]const u8, flags: std.posix.O, mode: std.c.mode_t) ?c_int {
+        while (true) {
+            const rc = std.c.openat(dir_fd, name, flags, mode);
+            if (rc >= 0) return rc;
+            if (std.posix.errno(rc) != .INTR) return null;
+        }
+    }
+};
+
 /// The run step's own variables arrive as `--env=NAME=VALUE`, not in the environment the build runner hands the process:
 /// a run step's environment is a snapshot taken at configure, and a cached configure replays it, so a variable set at
 /// this invocation would never reach the test. The process keeps the invocation's environment as it is now and takes
@@ -282,9 +429,23 @@ pub fn main(start: std.process.Init.Minimal) void {
             opt_cache_dir = arg["--cache-dir=".len..];
         } else if (std.mem.startsWith(u8, arg, "--env=")) {
             // Taken by `applyStepEnv` above.
+        } else if (std.mem.startsWith(u8, arg, "--lane=")) {
+            const raw = arg["--lane=".len..];
+            slot_cfg.lane = std.meta.stringToEnum(SlotLane, raw) orelse
+                panic("invalid --lane value: {s} (expected cpu, gpu, or pso)", .{raw});
+        } else if (std.mem.startsWith(u8, arg, "--gpu-slots=")) {
+            slot_cfg.gpu_slots = std.fmt.parseUnsigned(u32, arg["--gpu-slots=".len..], 10) catch
+                panic("unable to parse --gpu-slots value: {s}", .{arg["--gpu-slots=".len..]});
+        } else if (std.mem.startsWith(u8, arg, "--pso-slots=")) {
+            slot_cfg.pso_slots = std.fmt.parseUnsigned(u32, arg["--pso-slots=".len..], 10) catch
+                panic("unable to parse --pso-slots value: {s}", .{arg["--pso-slots=".len..]});
         } else {
             panic("unrecognized command line argument: {s}", .{arg});
         }
+    }
+
+    if (init.environ.getPosix("SUSHI_TEST_SLOTS")) |raw| {
+        if (std.mem.eql(u8, raw, "0")) slot_cfg.enabled = false;
     }
 
     if (init.environ.getPosix("SUSHI_TEST_LOG")) |path| {
@@ -311,6 +472,8 @@ pub fn main(start: std.process.Init.Minimal) void {
 
 fn mainServer(init: std.process.Init.Minimal) !void {
     @disableInstrumentation();
+    var slots: SlotLease = .{ .cfg = slot_cfg };
+    defer slots.release();
     stdin_reader = .initStreaming(.stdin(), runner_threaded_io, &stdin_buffer);
     stdout_writer = .initStreaming(.stdout(), runner_threaded_io, &stdout_buffer);
     var server: std.zig.Server = .{
@@ -325,6 +488,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
             .exit => {
                 const ok = afterAll();
                 logDone();
+                slots.release();
                 return std.process.exit(if (ok) 0 else 1);
             },
             .query_test_metadata => {
@@ -375,6 +539,9 @@ fn mainServer(init: std.process.Init.Minimal) !void {
 
                 // let the build server know we're starting the test now
                 try server.serveStringMessage(.test_started, &.{});
+                // Acquire lazily after `.query_test_metadata` and `.test_started` so Zig's 60s
+                // runner response timeout never kills a process queued behind a long GPU/PSO pole.
+                slots.acquireOnce();
 
                 const TestResults = std.zig.Server.Message.TestResults;
                 var status: TestResults.Status = if (runTest(test_fn.func)) |v| s: {
@@ -509,6 +676,9 @@ fn mainTerminal(init: std.process.Init.Minimal) void {
     const have_tty = Io.File.stderr().isTty(runner_threaded_io) catch unreachable;
 
     var leaks: usize = 0;
+    var slots: SlotLease = .{ .cfg = slot_cfg };
+    defer slots.release();
+    if (selected_tests.len > 0) slots.acquireOnce();
     for (selected_tests, 0..) |fn_index, i| {
         const test_fn = builtin.test_functions[fn_index];
         testing.allocator_instance = .init(std.heap.page_allocator, .{
@@ -572,6 +742,7 @@ fn mainTerminal(init: std.process.Init.Minimal) void {
     root_node.end();
     if (!afterAll()) fail_count += 1;
     logDone();
+    slots.release();
     if (ok_count == selected_tests.len) {
         std.debug.print("All {d} tests passed.\n", .{ok_count});
     } else {

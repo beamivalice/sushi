@@ -72,7 +72,7 @@ cp "$ROOT/tests/gate.sh" "$REPO/tests/" 2> /dev/null
 cp "$ROOT/tests/lib/fixture_envs.sh" "$ROOT/tests/lib/test_log.py" "$ROOT/tests/lib/test_keys.py" "$REPO/tests/lib/" 2> /dev/null
 cp "$ROOT/scripts/gpu-lock.sh" "$REPO/scripts/" 2> /dev/null
 printf '%s\n' 'const test_log = b.option([]const u8, "test-log", "");' 'const cut = b.option(bool, "fixture-cut", "");' \
-  'const skip = b.option([]const []const u8, "test-skip-step", "");' > "$REPO/build.zig"
+  'const skip = b.option([]const []const u8, "test-skip-step", "");' 'const profile = b.option(TestProfile, "test-profile", "");' > "$REPO/build.zig"
 echo 'tracked, as the real lib/ is' > "$REPO/lib/stb_image.h"
 # The guards wait for the unified build step to start: run sequentially after it instead of beside it, they find it never did.
 cat > "$REPO/tests/hermetic_guards.sh" << 'EOF'
@@ -191,7 +191,8 @@ has "the end summary holds the per-step table" "$OUT" "  test-rest              
 has "  and the slowest tests" "$OUT" '      0.3 s  test-rest                                    second: "quoted" test'
 has "the test step logs to the gate's logs dir" "$(grep '^zig test ' "$CALLS")" "-Dtest-log=$GATE_DIR/$SHA1.logs/tests.tsv"
 has "the test step runs under the M5 row's 72 GiB" "$(grep '^zig test ' "$CALLS")" "--maxrss 77309411328"
-has "the gate names its budget" "$OUT" "test budget 72 GiB (hw.memsize 128 GiB)"
+has "the test step takes the 80g profile for a 72 GiB budget" "$(grep '^zig test ' "$CALLS")" "-Dtest-profile=80g"
+has "the gate names its budget" "$OUT" "test budget 72 GiB (hw.memsize 128 GiB), profile 80g"
 has "the test step declares the Qwen cut that the fixture envs name" "$(grep '^zig test ' "$CALLS")" "-Dfixture-cut=true"
 ok "  and keeps zig's default job count on the M5 row" "$(grep '^zig test ' "$CALLS" | grep -c -- ' -j')" "0"
 has "the record holds a summary line" "$(field "$REC" summary)" "2/3 tests passed"
@@ -253,15 +254,34 @@ ok "  writing no record" "$(ls "$GATE_DIR"/*.json 2> /dev/null | wc -l | tr -d '
 echo "── the test budget ──"
 gate STUB_MEMSIZE=274877906944 -- HEAD
 has "a 256 GiB box takes the 256 GiB Ultra row's 192 GiB" "$(grep '^zig test ' "$CALLS")" "--maxrss 206158430208"
-has "  and names it" "$OUT" "test budget 192 GiB (hw.memsize 256 GiB)"
+has "  and the 200g profile" "$(grep '^zig test ' "$CALLS")" "-Dtest-profile=200g"
+has "  and names it" "$OUT" "test budget 192 GiB (hw.memsize 256 GiB), profile 200g"
 ok "  and keeps zig's default job count on the 256 GiB Ultra row" "$(grep '^zig test ' "$CALLS" | grep -c -- ' -j')" "0"
 gate STUB_MEMSIZE=206158430208 -- HEAD
 has "a 192 GiB box takes the 192 GiB row's 144 GiB" "$(grep '^zig test ' "$CALLS")" "--maxrss 154618822656"
+has "  and the 200g profile" "$(grep '^zig test ' "$CALLS")" "-Dtest-profile=200g"
 gate STUB_MEMSIZE=34359738368 -- HEAD
 has "a 32 GiB box takes the M1 row's 20 GiB" "$(grep '^zig test ' "$CALLS")" "--maxrss 21474836480"
+has "  and the 32g profile" "$(grep '^zig test ' "$CALLS")" "-Dtest-profile=32g"
 has "  and its 8 jobs" "$(grep '^zig test ' "$CALLS")" " -j8 "
 gate STUB_MEMSIZE=137438953472 -- --test-budget-gib 30 HEAD
 has "--test-budget-gib sets the budget" "$(grep '^zig test ' "$CALLS")" "--maxrss 32212254720"
+has "  and derives the 32g profile when budget < 64" "$(grep '^zig test ' "$CALLS")" "-Dtest-profile=32g"
+gate STUB_MEMSIZE=137438953472 -- --test-budget-gib 64 --test-profile auto HEAD
+has "--test-budget-gib 64 with --test-profile auto derives the 80g profile" "$(grep '^zig test ' "$CALLS")" "-Dtest-profile=80g"
+gate STUB_MEMSIZE=274877906944 -- --test-profile 80g HEAD
+has "--test-profile 80g overrides a 256 GiB box's default" "$(grep '^zig test ' "$CALLS")" "-Dtest-profile=80g"
+gate STUB_MEMSIZE=137438953472 -- --test-profile 32g HEAD
+has "--test-profile 32g passes -Dtest-profile=32g" "$(grep '^zig test ' "$CALLS")" "-Dtest-profile=32g"
+gate STUB_MEMSIZE=137438953472 -- --test-profile off HEAD
+has "--test-profile off passes -Dtest-profile=off" "$(grep '^zig test ' "$CALLS")" "-Dtest-profile=off"
+gate -- --test-profile bogus HEAD
+ok "an unknown --test-profile refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
+has "  naming it" "$OUT" "--test-profile bogus"
+ok "  before any step" "$(grep -c -E '^(zig|guards) ' "$CALLS")" "0"
+gate -- --test-profile
+ok "a bare --test-profile refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
+ok "  before any step" "$(grep -c -E '^(zig|guards) ' "$CALLS")" "0"
 gate STUB_MEMSIZE=17179869184 -- HEAD
 ok "a box under every row refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
 has "  naming --test-budget-gib" "$OUT" "--test-budget-gib"
@@ -324,6 +344,10 @@ ok "  the total" "$(field "$CREC" build_summary.tests_total)" "3"
 ok "  the skips" "$(field "$CREC" build_summary.skipped)" "1"
 ok "  the unified build and the guards still run" "$(grep -c -E '^(zig build|guards) ' "$CALLS")" "2"
 has "  including install (shipped binaries) on --continue" "$(grep '^zig build ' "$CALLS")" "args=build install "
+gate -- --test-profile 200g --continue "$PRIOR" HEAD
+ok "a continued gate across --test-profile 80g -> 200g passes" "$RC" "0"
+ok "  still reusing every unchanged step" "$(skips)" "test-host,test-rest,"
+has "  while passing the new profile to zig build test" "$(grep '^zig test ' "$CALLS")" "-Dtest-profile=200g"
 gate STUB_BIN_REST="rest v2" -- --continue "$PRIOR" HEAD
 ok "a step whose binary changed runs again" "$(skips)" "test-host,"
 ok "  and the record lists only the reused one" "$(field "$GATE_DIR/$SHA3.json" reused.steps.1 > /dev/null && echo two || echo one)" "one"
@@ -408,6 +432,14 @@ has "  naming lib/mlx-src/mlx" "$OUT" "lib/mlx-src/mlx"
 ok "  before any step" "$(grep -c -E '^(zig|guards) ' "$CALLS")" "0"
 ok "  and removing its worktree" "$(worktrees)" "1"
 mv "$REPO/lib/mlx-src/mlx.bak" "$REPO/lib/mlx-src/mlx"
+
+printf '%s\n' 'const test_log = b.option([]const u8, "test-log", "");' 'const cut = b.option(bool, "fixture-cut", "");' \
+  'const skip = b.option([]const []const u8, "test-skip-step", "");' > "$REPO/build.zig"
+g -C "$REPO" commit -qam "no-profile"
+gate -- HEAD
+ok "a commit whose build.zig has no -Dtest-profile refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
+has "  naming it" "$OUT" "-Dtest-profile"
+ok "  before any step" "$(grep -c -E '^(zig|guards) ' "$CALLS")" "0"
 
 echo 'const test_log = b.option([]const u8, "test-log", "");' > "$REPO/build.zig"
 g -C "$REPO" commit -qam "three"

@@ -1,11 +1,13 @@
 #!/bin/bash
 # sushi-test: tier=tool
 # The local release gate: every check a local run can prove, run once on one commit in a clean worktree of it.
-#   tests/gate.sh [--test-budget-gib N] [--continue <prior-ref>] [<ref>]
+#   tests/gate.sh [--test-budget-gib N] [--test-profile auto|80g|200g|32g|off] [--continue <prior-ref>] [<ref>]
 #                             the ref as this repo has it (default origin/main: fetch first); N is the build and test
 #                             step's memory budget (zig build --maxrss), by default the box's row: 192 GiB on 256 GiB
 #                             or more (the 256 GiB M5 Ultra), 144 GiB on 192 GiB or more, 72 GiB on 96 GiB or more
 #                             (the M5 Max), 20 GiB and -j8 on 32 GiB or more (the M1 Max); a smaller box names N itself
+#   --test-profile <profile>  resource-lane concurrency profile passed as -Dtest-profile=<profile> to `zig build test`
+#                             (default auto: derived from the budget: >= 144 GiB -> 200g, >= 64 GiB -> 80g, < 64 -> 32g)
 #   --continue <prior-ref>    reuses a prior gate run's per-test results for every test run step whose key is the
 #                             same (tests/lib/test_keys.py: its binary's code and data, its env, sushi.metallib and
 #                             src/tensor/metallib/*.h when the step uses it, the box, lib/mlx, tracked runtime test
@@ -37,12 +39,20 @@ die() { echo "gate.sh: $*" >&2; exit 1; }
 
 REF=""
 BUDGET_GIB=""
+TEST_PROFILE="auto"
 CONTINUE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --test-budget-gib)
       [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "refused: --test-budget-gib ${2:-} is not a whole number of GiB"
       BUDGET_GIB=$2
+      shift 2
+      ;;
+    --test-profile)
+      case "${2:-}" in
+        auto|80g|200g|32g|off) TEST_PROFILE=$2 ;;
+        *) die "refused: --test-profile ${2:-} must be one of: auto, 80g, 200g, 32g, off" ;;
+      esac
       shift 2
       ;;
     --continue)
@@ -96,7 +106,16 @@ elif [ "$MEM_GIB" -ge 32 ]; then
 else
   die "refused: no test budget row for a $MEM_GIB GiB box; name one with --test-budget-gib N"
 fi
-echo "gate: test budget $BUDGET_GIB GiB ($BUDGET_FROM)${JOBS[*]+, ${JOBS[*]}}"
+if [ "$TEST_PROFILE" = auto ]; then
+  if [ "$BUDGET_GIB" -ge 144 ]; then
+    TEST_PROFILE=200g
+  elif [ "$BUDGET_GIB" -ge 64 ]; then
+    TEST_PROFILE=80g
+  else
+    TEST_PROFILE=32g
+  fi
+fi
+echo "gate: test budget $BUDGET_GIB GiB ($BUDGET_FROM)${JOBS[*]+, ${JOBS[*]}}, profile $TEST_PROFILE"
 
 WT="$GATE_DIR/worktree"
 WT_PID="$GATE_DIR/worktree.pid"
@@ -142,6 +161,7 @@ cd "$WT"
 grep -q '"test-log"' build.zig || die "refused: $SHA's build.zig has no -Dtest-log, which the gate's per-test log needs"
 grep -q '"fixture-cut"' build.zig || die "refused: $SHA's build.zig has no -Dfixture-cut, which declares the Qwen cut's memory"
 grep -q '"test-skip-step"' build.zig || die "refused: $SHA's build.zig has no test-plan and -Dtest-skip-step, which --continue keys and skips by"
+grep -q '"test-profile"' build.zig || die "refused: $SHA's build.zig has no -Dtest-profile, which the gate's resource-lane throttle needs"
 # shellcheck source=lib/fixture_envs.sh
 source tests/lib/fixture_envs.sh || die "refused: tests/lib/fixture_envs.sh failed (above)"
 for v in $SUSHI_FIXTURE_ENVS; do
@@ -232,7 +252,7 @@ run_tests() {
   t0=$(date +%s)
   taskpolicy -a zig build test -Doptimize=ReleaseFast --summary all --cache-dir "$ZIG_CACHE" \
     --maxrss $((BUDGET_GIB << 30)) ${JOBS[@]+"${JOBS[@]}"} ${CUT[@]+"${CUT[@]}"} ${skips[@]+"${skips[@]}"} \
-    "-Dtest-log=$TEST_LOG" > "$LOGS/test.log" 2>&1 || rc=$?
+    "-Dtest-profile=$TEST_PROFILE" "-Dtest-log=$TEST_LOG" > "$LOGS/test.log" 2>&1 || rc=$?
   touch "$LOGS/tests.done"
   wait "$FOLLOW_PID" || true
   FOLLOW_PID=""
