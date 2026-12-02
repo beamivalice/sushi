@@ -168,10 +168,11 @@ PACK_MARKS = ("SkipZigTest", "getenv", "packPath")
 
 
 def host_files(root):
-    path = os.path.join(root, "src/tests_host.zig")
-    with open(path) as f:
-        text = f.read()
-    listed = {"src/" + p for p in re.findall(r'_ = @import\("([^"]+\.zig)"\);', text)}
+    listed = set()
+    for path in sorted(glob.glob(os.path.join(root, "src/tests_host*.zig"))):
+        with open(path) as f:
+            text = f.read()
+        listed |= {"src/" + p for p in re.findall(r'_ = @import\("([^"]+\.zig)"\);', text)}
     # An arch_tests.zig lists its own host files in `pub const host_tests = .{ @import("<file>.zig"), ... };`.
     for arch_zig in glob.glob(os.path.join(root, "src/*/arch_tests.zig")):
         with open(arch_zig) as f:

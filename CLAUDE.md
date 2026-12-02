@@ -109,8 +109,8 @@ Zig 0.17.1 (`scripts/fetch-zig.sh` -> `.zig-toolchain/`) + **Sushi Cooler** (`sr
 `MTLBinaryArchive` `archive.bin`), Zig chat templates (`src/template/`), min macOS 26.2. Boxes, macOS 27: M5 Max 128 GB
 (40-core GPU) and M5 Ultra 256 GB (64-core GPU, ~2x bandwidth, holds DeepSeek STQ resident, never throttles); numbers compare only per box.
 
-- **ALWAYS `zig build -Doptimize=ReleaseFast`, never bare `zig build`** (Debug is 2–4× slower ⇒ fake regressions).
-  `zig build test` does NOT refresh `zig-out/bin/sushi`: rebuild before any live A/B.
+- **ALWAYS `zig build -Doptimize=ReleaseFast`, never bare `zig build`** (Debug is 2–4× slower ⇒ fake regressions; `ReleaseFast`
+  defaults to `-Dstrip=true`, pass `-Dstrip=false` for DWARF). `zig build test` does NOT refresh `zig-out/bin/sushi`: rebuild before live A/Bs.
 - `zig build` builds `sushi`, `sushibar`, and `zig-out/lib/sushi.metallib` in parallel (`zig build sushi-metallib` builds the library
   alone). `sushi.metallib` precompiles every Cooler kernel (stock MLX, `ops`/chains, EXL3/shared/arch); Cooler never compiles Metal source at runtime or falls back to `mlx.metallib`.
 - Dry pipeline discovery (`manifest.bin`, `archive.bin`, `<key>.plan.bin` via `cooler_pipelines.zig` / `pipeline_manifest.zig`)
@@ -119,6 +119,8 @@ Zig 0.17.1 (`scripts/fetch-zig.sh` -> `.zig-toolchain/`) + **Sushi Cooler** (`sr
 - **Legacy MLX (cut off in Sushi 2.0):** `mlx + mlx-c` (`lib/mlx/` built NAX-enabled by `scripts/build-mlx.sh`, FFI `src/mlx.zig`, patches in `patches/`) are frozen `1.x` transition aids only (GLM, MiMo, encoder, Qwen/DeepSeek opt-outs); no new MLX patches or features ([engine-mlx-gotchas](docs/engine-mlx-gotchas.md#host-overhead), [process-measurement](docs/process-measurement.md#build-environment-notes)).
 - Worktrees lack `.zig-toolchain/`, `lib/mlx/`, and `lib/mlx-src/` (required by `build.zig` for `sushi.metallib` headers and
   whole-file MLX units): symlink them from the main checkout (`lib/mlxc-src/` only if rebuilding legacy `lib/mlx/`). After a toolchain/SDK change `rm -rf .zig-cache`.
+- **Shared Zig cache (`--cache-dir <dir>/zig-cache` / `ZIG_LOCAL_CACHE_DIR`):** add `<dir>/lib/mlx -> <main>/lib/mlx` for
+  `@loader_path/../../../lib/mlx/lib` (`tests/gate.sh`); pure-Zig targets hit across worktrees, C/MLX targets hit at a fixed worktree path.
 
 ## Testing — TDD is mandatory
 

@@ -1,5 +1,4 @@
 const std = @import("std");
-const test_note = @import("../test_note.zig");
 const testTrunk = @import("../test_support.zig").testTrunk;
 const arch_handle = @import("../arch/handle.zig");
 const sched_policy = @import("../sched_policy.zig");
@@ -112,18 +111,14 @@ test "visionChoiceFor: DeepSeek-V4.1 loads its tower by default streamed or resi
 }
 
 test "a streamed DeepSeek load bills its union workspace and MLX pool and no fill peak" {
-
-    try test_note.needArchs(&.{"qwen4"});
     const fill: u64 = 9_911 << 20;
     const workspace: u64 = 3_525 << 20;
     const ds = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true };
-    const qwen = ModelConfig{ .model_type = "qwen4_exp", .expert_streaming = true };
-    const mimo = ModelConfig{ .model_type = "mimo_v2", .expert_streaming = true };
+    const other = ModelConfig{ .model_type = "not_a_served_arch", .expert_streaming = true };
     try testing.expectEqual(@as(u64, 0), billedFillPeakBytes(&ds, fill));
     try testing.expect(ds.expertPoolBytes() > 0);
     try testing.expectEqual(workspace + ds.expertPoolBytes(), loadStagingBytes(&ds, billedFillPeakBytes(&ds, fill), workspace));
-    try testing.expectEqual(@as(u64, 0), loadStagingBytes(&qwen, billedFillPeakBytes(&qwen, fill), workspace));
-    try testing.expectEqual(fill, loadStagingBytes(&mimo, billedFillPeakBytes(&mimo, fill), workspace));
+    try testing.expectEqual(fill, loadStagingBytes(&other, billedFillPeakBytes(&other, fill), workspace));
 }
 
 /// DeepSeek's decode state outside the slot request: the state the model parks between requests (a running request's

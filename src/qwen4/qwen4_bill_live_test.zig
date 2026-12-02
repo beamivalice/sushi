@@ -893,3 +893,31 @@ test "Flash-Next prefill reserve: producer -> int8 fusion credits NAX+INT8 activ
         try t.expect(fp8_on > 0 and fp8_on < fp8_off);
     }
 }
+
+test "a thought point is one more checkpoint state in the bill: every Qwen request" {
+    const t = std.testing;
+    const saved = .{ launch_state.ssm_checkpoint_stride, launch_state.ssm_checkpoint_max, launch_state.prefix_cache_disk_flag, launch_state.prefix_cache_mem_flag };
+    defer {
+        launch_state.ssm_checkpoint_stride = saved[0];
+        launch_state.ssm_checkpoint_max = saved[1];
+        launch_state.prefix_cache_disk_flag = saved[2];
+        launch_state.prefix_cache_mem_flag = saved[3];
+    }
+    launch_state.ssm_checkpoint_stride = 256;
+    launch_state.ssm_checkpoint_max = 16;
+    launch_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 12 << 30, .source = .flag };
+    launch_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+
+    var qwen = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
+    defer qwen.deinit(t.allocator);
+    qwen.expert_layout = .exl3_k4;
+    const q_per = qwen.ssmCheckpointBytes();
+    try t.expect(q_per > 0);
+    try t.expectEqual(q_per, bills_policy.thoughtPointBytes(&qwen, .{ .thought = true }));
+    try t.expectEqual(@as(u64, 0), bills_policy.thoughtPointBytes(&qwen, .{}));
+    const q_terms = prefillRequestTerms(&qwen, 4096, 1024, 8, 512, .{ .thought = true });
+    try t.expectEqual(bills_ledger.retainedSsmCheckpointBytes(&qwen, 4096, 0, 512) + q_per, q_terms.checkpoint_bytes);
+    try t.expectEqual(bills_ledger.retainedSsmCheckpointBytes(&qwen, 4096, 0, 512), prefillRequestTerms(&qwen, 4096, 1024, 8, 512, .{}).checkpoint_bytes);
+    launch_state.ssm_checkpoint_stride = 0;
+    try t.expectEqual(@as(u64, 0), bills_policy.thoughtPointBytes(&qwen, .{ .thought = true }));
+}

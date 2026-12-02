@@ -25,7 +25,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / 'zig-out/tests/test-host'
+BINARY = ROOT / 'zig-out/tests/test-host-text'
 
 
 def python_render(case):
