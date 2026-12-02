@@ -28,6 +28,78 @@ pub const BUDGET_PROBE_TTL_MS: i64 = 30 * 1000;
 pub const BUDGET_PROBE_NEAR_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const metaVersionFor = disk_format.metaVersionFor;
 
+var cut_write_failures: std.atomic.Value(u64) = .init(0);
+
+/// Number of `cutEntryTo` persistence failures (`tokens.bin` or `meta.json`) that triggered entry removal.
+pub fn cutWriteFailures() u64 {
+    return cut_write_failures.load(.monotonic);
+}
+
+/// Rate-limit failure warnings: log on the first failure, powers of two up to 1024, then every 1024th.
+fn shouldWarnFailure(count: u64) bool {
+    if (count == 0) return false;
+    if (count <= 1024) return (count & (count - 1)) == 0;
+    return count % 1024 == 0;
+}
+
+/// Stack-buffered path builder for one entry directory (`<root>/e<id>/...`).
+/// Formats `<root>/e<id>/` once into `buf` and writes only the filename tail in place,
+/// eliminating heap allocation and OOM fallback guesses on entry path construction.
+pub const EntryPath = struct {
+    buf: [std.fs.max_path_bytes]u8 = undefined,
+    prefix_len: usize,
+
+    pub fn init(root: []const u8, id: u64) error{NameTooLong}!EntryPath {
+        var self: EntryPath = .{ .prefix_len = 0 };
+        const pre = std.fmt.bufPrint(&self.buf, "{s}/e{d}/", .{ root, id }) catch return error.NameTooLong;
+        self.prefix_len = pre.len;
+        return self;
+    }
+
+    /// `<root>/e<id>/` (with trailing slash; for writer prefix fencing/draining).
+    pub fn dirSlash(self: *const EntryPath) []const u8 {
+        return self.buf[0..self.prefix_len];
+    }
+
+    /// `<root>/e<id>` (without trailing slash; for mkdir/deleteTree).
+    pub fn dir(self: *const EntryPath) []const u8 {
+        return self.buf[0 .. self.prefix_len - 1];
+    }
+
+    /// Formats `<root>/e<id>/<fmt>` in place; valid until the next formatting call on `self`.
+    pub fn format(self: *EntryPath, comptime fmt: []const u8, args: anytype) error{NameTooLong}![]const u8 {
+        const tail = std.fmt.bufPrint(self.buf[self.prefix_len..], fmt, args) catch return error.NameTooLong;
+        return self.buf[0 .. self.prefix_len + tail.len];
+    }
+
+    /// `<root>/e<id>/<name>` in place; valid until the next formatting call on `self`.
+    pub fn file(self: *EntryPath, name: []const u8) error{NameTooLong}![]const u8 {
+        if (name.len > self.buf.len - self.prefix_len) return error.NameTooLong;
+        @memcpy(self.buf[self.prefix_len..][0..name.len], name);
+        return self.buf[0 .. self.prefix_len + name.len];
+    }
+
+    pub fn chunk(self: *EntryPath, idx: anytype) error{NameTooLong}![]const u8 {
+        return self.format("c{d:0>6}.safetensors", .{idx});
+    }
+
+    pub fn ssm(self: *EntryPath, pos: anytype) error{NameTooLong}![]const u8 {
+        return self.format("s{d:0>7}.safetensors", .{pos});
+    }
+
+    pub fn ring(self: *EntryPath, pos: anytype) error{NameTooLong}![]const u8 {
+        return self.format("r{d:0>7}.safetensors", .{pos});
+    }
+
+    pub fn grown(self: *EntryPath, idx1: usize) error{NameTooLong}![]const u8 {
+        return self.format("g{d:0>5}.safetensors", .{idx1});
+    }
+
+    pub fn seg(self: *EntryPath, letter: u8, idx: usize) error{NameTooLong}![]const u8 {
+        return self.format("{c}{d:0>5}.safetensors", .{ letter, idx });
+    }
+};
+
 pub fn Ops(comptime DiskTier: type) type {
     return struct {
         /// Deletes the plain-file `e<id>` records a `real` tier left under this root: the content-addressed layer never
@@ -156,8 +228,8 @@ pub fn Ops(comptime DiskTier: type) type {
 
         pub fn chunkOnDisk(self: *DiskTier, e: *const IndexEntry, chunk: u32) bool {
             if (chunk >= e.chunk_bytes.len) return true;
-            const cp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ self.root, e.id, chunk }) catch return true;
-            defer self.allocator.free(cp);
+            var ep = EntryPath.init(self.root, e.id) catch return false;
+            const cp = ep.chunk(chunk) catch return false;
             const st = self.fs.stat(cp) orelse return false;
             return st.size == e.chunk_bytes[chunk];
         }
@@ -168,10 +240,10 @@ pub fn Ops(comptime DiskTier: type) type {
             for (self.entries.items) |*e| {
                 if (e.id != id) continue;
                 if (e.poisoned) return false;
+                var ep = EntryPath.init(self.root, id) catch return false;
                 for (e.chunk_bytes, 0..) |want, i| {
                     if (want == 0) return false;
-                    const cp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ self.root, id, i }) catch return false;
-                    defer self.allocator.free(cp);
+                    const cp = ep.chunk(i) catch return false;
                     const st = self.fs.stat(cp) orelse return false;
                     if (st.size != want) return false;
                 }
@@ -191,12 +263,11 @@ pub fn Ops(comptime DiskTier: type) type {
         /// Wait only for the files of entry `id`.
         pub fn drainEntry(self: *DiskTier, id: u64) void {
             const w = self.writer orelse return;
-            const pre = std.fmt.allocPrint(self.allocator, "{s}/e{d}/", .{ self.root, id }) catch {
+            const ep = EntryPath.init(self.root, id) catch {
                 w.drain();
                 return;
             };
-            defer self.allocator.free(pre);
-            w.drainPrefix(pre);
+            w.drainPrefix(ep.dirSlash());
         }
 
 
@@ -276,9 +347,8 @@ pub fn Ops(comptime DiskTier: type) type {
             while (true) {
                 const id = self.next_id;
                 self.next_id += 1;
-                const dir = try std.fmt.allocPrint(self.allocator, "{s}/e{d}", .{ self.root, id });
-                defer self.allocator.free(dir);
-                self.fs.mkdirExclusive(dir) catch |err| switch (err) {
+                const ep = try EntryPath.init(self.root, id);
+                self.fs.mkdirExclusive(ep.dir()) catch |err| switch (err) {
                     error.PathAlreadyExists => continue,
                     else => return err,
                 };
@@ -289,12 +359,12 @@ pub fn Ops(comptime DiskTier: type) type {
 
         /// A manifest's segment list checked against the files: null unless every one is there at its size.
         pub fn scanSegs(self: *DiskTier, id: u64, letter: u8, sm: disk_format.SegsMeta) ?struct { segs: []SideSeg, inherited: u32, own_bytes: u64 } {
+            var ep = EntryPath.init(self.root, id) catch return null;
             const list = self.allocator.alloc(SideSeg, sm.files.len) catch return null;
             var own: u64 = 0;
             for (sm.files, list, 0..) |fv, *dst, j| {
                 const sg = disk_format.segItem(fv) orelse break;
-                const pp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/{c}{d:0>5}.safetensors", .{ self.root, id, letter, j }) catch break;
-                defer self.allocator.free(pp);
+                const pp = ep.seg(letter, j) catch break;
                 if (self.fs.size(pp) != sg.bytes) break;
                 dst.* = sg;
                 if (j >= sm.inherited) own += sg.bytes;
@@ -344,31 +414,30 @@ pub fn Ops(comptime DiskTier: type) type {
             var e = self.entries.swapRemove(idx);
             dropHeldOf(self, e.id);
             // Fenced first: what its writer had staged for the directory is discarded, not counted.
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
-            if (std.fmt.bufPrint(&buf, "{s}/e{d}/", .{ self.root, e.id })) |dir_abs| {
-                if (self.writer) |w| w.fence(dir_abs);
+            if (EntryPath.init(self.root, e.id)) |ep| {
+                if (self.writer) |w| w.fence(ep.dirSlash());
             } else |_| {}
             self.total_bytes -|= bytesFreedByRemoving(self, &e);
             deleteEntryDir(self, e.id);
             freeIndexEntryOwned(self, &e);
         }
 
+        fn statIfPath(self: *const DiskTier, path_res: error{NameTooLong}![]const u8) ?kv_disk_fs.Stat {
+            const p = path_res catch return null;
+            return self.fs.stat(p);
+        }
+
         /// Bytes deleting `e`'s directory returns to the volume: its non-chunk files plus every
         /// chunk file nobody else links (`nlink == 1`). The filesystem is the refcount. Reads only: the eviction asks it of
         /// every entry to pick its victim (`evictionVictim`).
         pub fn bytesFreedByRemoving(self: *const DiskTier, e: *const IndexEntry) u64 {
-            const dir_abs = std.fmt.allocPrint(self.allocator, "{s}/e{d}/", .{ self.root, e.id }) catch return e.bytes;
-            defer self.allocator.free(dir_abs);
+            var ep_opt: ?EntryPath = EntryPath.init(self.root, e.id) catch null;
             var freed: u64 = @as(u64, e.tokens.len) * 4 + e.spec_bytes;
             for ([_][]const SideSeg{ e.spec_segs, e.qsa_segs }, [_]u32{ e.spec_segs_inherited, e.qsa_segs_inherited }, "pq") |segs, inh, letter| {
                 for (segs, 0..) |sg, j| {
-                    const sp = std.fmt.allocPrint(self.allocator, "{s}{c}{d:0>5}.safetensors", .{ dir_abs, letter, j }) catch {
-                        freed += sg.bytes;
-                        continue;
-                    };
-                    defer self.allocator.free(sp);
-                    if (self.fs.stat(sp)) |st| {
-                        if (st.nlink <= 1) freed += st.size;
+                    const st = if (ep_opt) |*ep| statIfPath(self, ep.seg(letter, j)) else null;
+                    if (st) |s| {
+                        if (s.nlink <= 1) freed += s.size;
                     } else if (j >= inh) {
                         freed += sg.bytes;
                     }
@@ -376,38 +445,26 @@ pub fn Ops(comptime DiskTier: type) type {
             }
             for (e.ssm_bytes) |b| freed += b;
             for (e.grown, 0..) |gb, i| {
-                const gp = std.fmt.allocPrint(self.allocator, "{s}g{d:0>5}.safetensors", .{ dir_abs, i + 1 }) catch {
-                    freed += gb;
-                    continue;
-                };
-                defer self.allocator.free(gp);
-                if (self.fs.stat(gp)) |st| {
-                    if (st.nlink <= 1) freed += st.size;
+                const st = if (ep_opt) |*ep| statIfPath(self, ep.grown(i + 1)) else null;
+                if (st) |s| {
+                    if (s.nlink <= 1) freed += s.size;
                 } else if (i >= e.inherited_grown) {
                     freed += gb;
                 }
             }
             for (e.rings) |r| freed += r.bytes;
             if (e.qsa_history_bytes > 0) {
-                if (std.fmt.allocPrint(self.allocator, "{s}qsa.safetensors", .{dir_abs})) |qp| {
-                    defer self.allocator.free(qp);
-                    if (self.fs.stat(qp)) |st| {
-                        if (st.nlink <= 1) freed += st.size;
-                    } else if (!e.inherited_qsa) {
-                        freed += e.qsa_history_bytes;
-                    }
-                } else |_| {
-                    if (!e.inherited_qsa) freed += e.qsa_history_bytes;
+                const st = if (ep_opt) |*ep| statIfPath(self, ep.file("qsa.safetensors")) else null;
+                if (st) |s| {
+                    if (s.nlink <= 1) freed += s.size;
+                } else if (!e.inherited_qsa) {
+                    freed += e.qsa_history_bytes;
                 }
             }
             for (e.chunk_bytes, 0..) |cb, i| {
-                const cp = std.fmt.allocPrint(self.allocator, "{s}c{d:0>6}.safetensors", .{ dir_abs, i }) catch {
-                    freed += cb;
-                    continue;
-                };
-                defer self.allocator.free(cp);
-                if (self.fs.stat(cp)) |st| {
-                    if (st.nlink <= 1) freed += st.size;
+                const st = if (ep_opt) |*ep| statIfPath(self, ep.chunk(i)) else null;
+                if (st) |s| {
+                    if (s.nlink <= 1) freed += s.size;
                 } else if (i >= e.inherited_chunks) {
                     freed += cb;
                 }
@@ -422,22 +479,16 @@ pub fn Ops(comptime DiskTier: type) type {
         const DiskSizeReport = struct { freed: u64, logical: u64 };
 
         fn diskBytesFreedAndLogical(self: *const DiskTier, e: *const IndexEntry) DiskSizeReport {
-            const dir_abs = std.fmt.allocPrint(self.allocator, "{s}/e{d}/", .{ self.root, e.id }) catch return .{ .freed = e.bytes, .logical = e.bytes };
-            defer self.allocator.free(dir_abs);
+            var ep_opt: ?EntryPath = EntryPath.init(self.root, e.id) catch null;
             const own_base: u64 = @as(u64, e.tokens.len) * 4 + e.spec_bytes;
             var freed: u64 = own_base;
             var logical: u64 = own_base;
             for ([_][]const SideSeg{ e.spec_segs, e.qsa_segs }, [_]u32{ e.spec_segs_inherited, e.qsa_segs_inherited }, "pq") |segs, inh, letter| {
                 for (segs, 0..) |sg, j| {
-                    const sp = std.fmt.allocPrint(self.allocator, "{s}{c}{d:0>5}.safetensors", .{ dir_abs, letter, j }) catch {
-                        logical += sg.bytes;
-                        if (j >= inh) freed += sg.bytes;
-                        continue;
-                    };
-                    defer self.allocator.free(sp);
-                    if (self.fs.stat(sp)) |st| {
-                        logical += st.size;
-                        if (st.nlink <= 1) freed += st.size;
+                    const st = if (ep_opt) |*ep| statIfPath(self, ep.seg(letter, j)) else null;
+                    if (st) |s| {
+                        logical += s.size;
+                        if (s.nlink <= 1) freed += s.size;
                     } else {
                         logical += sg.bytes;
                         if (j >= inh) freed += sg.bytes;
@@ -447,30 +498,20 @@ pub fn Ops(comptime DiskTier: type) type {
             for (e.ssm_positions, e.ssm_bytes) |pos, b| {
                 // A point held in RAM occupies no SSD bytes; removing `e` frees nothing on SSD for it.
                 if (heldIndex(self, e.id, pos) != null) continue;
-                const sp = std.fmt.allocPrint(self.allocator, "{s}s{d:0>7}.safetensors", .{ dir_abs, pos }) catch {
-                    logical += b;
-                    freed += b;
-                    continue;
-                };
-                defer self.allocator.free(sp);
-                if (self.fs.stat(sp)) |st| {
-                    logical += st.size;
-                    if (st.nlink <= 1) freed += st.size;
+                const st = if (ep_opt) |*ep| statIfPath(self, ep.ssm(pos)) else null;
+                if (st) |s| {
+                    logical += s.size;
+                    if (s.nlink <= 1) freed += s.size;
                 } else {
                     logical += b;
                     freed += b;
                 }
             }
             for (e.grown, 0..) |gb, i| {
-                const gp = std.fmt.allocPrint(self.allocator, "{s}g{d:0>5}.safetensors", .{ dir_abs, i + 1 }) catch {
-                    logical += gb;
-                    if (i >= e.inherited_grown) freed += gb;
-                    continue;
-                };
-                defer self.allocator.free(gp);
-                if (self.fs.stat(gp)) |st| {
-                    logical += st.size;
-                    if (st.nlink <= 1) freed += st.size;
+                const st = if (ep_opt) |*ep| statIfPath(self, ep.grown(i + 1)) else null;
+                if (st) |s| {
+                    logical += s.size;
+                    if (s.nlink <= 1) freed += s.size;
                 } else {
                     logical += gb;
                     if (i >= e.inherited_grown) freed += gb;
@@ -481,30 +522,20 @@ pub fn Ops(comptime DiskTier: type) type {
                 freed += r.bytes;
             }
             if (e.qsa_history_bytes > 0) {
-                if (std.fmt.allocPrint(self.allocator, "{s}qsa.safetensors", .{dir_abs})) |qp| {
-                    defer self.allocator.free(qp);
-                    if (self.fs.stat(qp)) |st| {
-                        logical += st.size;
-                        if (st.nlink <= 1) freed += st.size;
-                    } else {
-                        logical += e.qsa_history_bytes;
-                        if (!e.inherited_qsa) freed += e.qsa_history_bytes;
-                    }
-                } else |_| {
+                const st = if (ep_opt) |*ep| statIfPath(self, ep.file("qsa.safetensors")) else null;
+                if (st) |s| {
+                    logical += s.size;
+                    if (s.nlink <= 1) freed += s.size;
+                } else {
                     logical += e.qsa_history_bytes;
                     if (!e.inherited_qsa) freed += e.qsa_history_bytes;
                 }
             }
             for (e.chunk_bytes, 0..) |cb, i| {
-                const cp = std.fmt.allocPrint(self.allocator, "{s}c{d:0>6}.safetensors", .{ dir_abs, i }) catch {
-                    logical += cb;
-                    if (i >= e.inherited_chunks) freed += cb;
-                    continue;
-                };
-                defer self.allocator.free(cp);
-                if (self.fs.stat(cp)) |st| {
-                    logical += st.size;
-                    if (st.nlink <= 1) freed += st.size;
+                const st = if (ep_opt) |*ep| statIfPath(self, ep.chunk(i)) else null;
+                if (st) |s| {
+                    logical += s.size;
+                    if (s.nlink <= 1) freed += s.size;
                 } else {
                     logical += cb;
                     if (i >= e.inherited_chunks) freed += cb;
@@ -517,10 +548,9 @@ pub fn Ops(comptime DiskTier: type) type {
         pub fn deleteEntryDir(self: *DiskTier, id: u64) void {
             // Epoch fence, the one removal site: staged bytes for this directory are discarded.
             // Format into a stack buffer so OOM can never degrade `w.fence(dir_abs)` into a global `w.fence(null)`.
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
-            const dir_abs = std.fmt.bufPrint(&buf, "{s}/e{d}/", .{ self.root, id }) catch return;
-            if (self.writer) |w| w.fence(dir_abs);
-            self.fs.deleteTree(dir_abs[0 .. dir_abs.len - 1]);
+            const ep = EntryPath.init(self.root, id) catch return;
+            if (self.writer) |w| w.fence(ep.dirSlash());
+            self.fs.deleteTree(ep.dir());
             self.fs.reclaim();
         }
 
@@ -639,7 +669,7 @@ pub fn Ops(comptime DiskTier: type) type {
             };
             log.info("  [disk-cache] cut the last entry e{d} to {d} tokens for the {d:.1} MB byte budget\n", .{ e.id, target, mib(self.max_bytes) });
             cutEntryTo(self, 0, target);
-            if (budgetBytes(self) <= self.max_bytes) {
+            if (self.entries.items.len == 0 or budgetBytes(self) <= self.max_bytes) {
                 self.budget_deferred = false;
                 return;
             }
@@ -721,19 +751,17 @@ pub fn Ops(comptime DiskTier: type) type {
         pub fn cutEntryTo(self: *DiskTier, idx: usize, p: u32) void {
             const e = &self.entries.items[idx];
             if (p > e.tokens.len) return;
-            var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const dir_abs = std.fmt.bufPrint(&dir_buf, "{s}/e{d}/", .{ self.root, e.id }) catch return;
+            const ep_dir = EntryPath.init(self.root, e.id) catch return;
+            var ep = ep_dir;
             const tokens = self.allocator.dupe(u32, e.tokens[0..p]) catch return;
-            if (self.writer) |w| w.fence(dir_abs);
+            if (self.writer) |w| w.fence(ep_dir.dirSlash());
             // Compute kept row segments BEFORE shrinking `e.ssm_positions` so an entry whose checkpoints are all
             // dropped (`pos > p`) keeps 0 segments rather than falling back to `p / grown_span`.
             const keep_grown = keepGrownForCut(e, p);
             var freed: u64 = 0;
             const keep: usize = @min((@as(usize, p) + self.chunk_tokens - 1) / self.chunk_tokens, e.chunk_bytes.len);
-            var name_buf: [32]u8 = undefined;
             for (keep..e.chunk_bytes.len) |i| {
-                const name = std.fmt.bufPrint(&name_buf, "c{d:0>6}.safetensors", .{i}) catch continue;
-                freed += deleteCountFreed(self, dir_abs, name);
+                if (ep.chunk(i)) |cp| freed += deletePathCountFreed(self, cp) else |_| {}
                 if (i >= e.inherited_chunks) e.bytes -|= e.chunk_bytes[i];
             }
             disk_format.shrinkOwned(u64, self.allocator, &e.chunk_bytes, &e.chunk_bytes_cap, keep);
@@ -744,10 +772,9 @@ pub fn Ops(comptime DiskTier: type) type {
                     if (heldIndex(self, e.id, pos)) |hi| {
                         dropHeldAt(self, hi);
                         freed += cb;
-                    } else {
-                        const name = std.fmt.bufPrint(&name_buf, "s{d:0>7}.safetensors", .{pos}) catch continue;
-                        freed += deleteCountFreed(self, dir_abs, name);
-                    }
+                    } else if (ep.ssm(pos)) |sp| {
+                        freed += deletePathCountFreed(self, sp);
+                    } else |_| {}
                     e.bytes -|= cb;
                     continue;
                 }
@@ -760,8 +787,7 @@ pub fn Ops(comptime DiskTier: type) type {
             w = 0;
             for (e.rings) |r| {
                 if (r.pos > p) {
-                    const name = std.fmt.bufPrint(&name_buf, "r{d:0>7}.safetensors", .{r.pos}) catch continue;
-                    freed += deleteCountFreed(self, dir_abs, name);
+                    if (ep.ring(r.pos)) |rp| freed += deletePathCountFreed(self, rp) else |_| {}
                     e.bytes -|= r.bytes;
                     continue;
                 }
@@ -771,18 +797,16 @@ pub fn Ops(comptime DiskTier: type) type {
             disk_format.shrinkOwned(RingFile, self.allocator, &e.rings, &e.rings_cap, w);
             if (e.grown.len > 0 and e.grown_span > 0) {
                 for (e.grown[keep_grown..], keep_grown..) |gb, i| {
-                    const name = std.fmt.bufPrint(&name_buf, "g{d:0>5}.safetensors", .{i + 1}) catch continue;
-                    freed += deleteCountFreed(self, dir_abs, name);
+                    if (ep.grown(i + 1)) |gp| freed += deletePathCountFreed(self, gp) else |_| {}
                     if (i >= e.inherited_grown) e.bytes -|= gb;
                 }
                 disk_format.shrinkOwned(u64, self.allocator, &e.grown, &e.grown_cap, keep_grown);
                 if (e.inherited_grown > e.grown.len) e.inherited_grown = @intCast(e.grown.len);
             }
             // The spec describes the whole record; a cut record carries none (as the commit-time cut does).
-            freed += deleteCountFreed(self, dir_abs, "spec.safetensors");
+            if (ep.file("spec.safetensors")) |sp| freed += deletePathCountFreed(self, sp) else |_| {}
             for (0..e.spec_segs.len) |j| {
-                const name = std.fmt.bufPrint(&name_buf, "p{d:0>5}.safetensors", .{j}) catch continue;
-                freed += deleteCountFreed(self, dir_abs, name);
+                if (ep.seg('p', j)) |sp| freed += deletePathCountFreed(self, sp) else |_| {}
             }
             e.bytes -|= e.spec_bytes;
             const spec_inh = @min(e.spec_segs_inherited, e.spec_segs.len);
@@ -796,7 +820,7 @@ pub fn Ops(comptime DiskTier: type) type {
             // Trim or invalidate QSA history past `p` so stale rows from the cut tail
             // can never survive on disk and corrupt a subsequent diverged continuation.
             var qsa_added: u64 = 0;
-            trimOrInvalidateQsaOnCut(self, e, dir_abs, p, &freed, &qsa_added);
+            trimOrInvalidateQsaOnCut(self, e, &ep_dir, p, &freed, &qsa_added);
             const tail: u64 = @as(u64, e.tokens.len - p) * 4;
             self.allocator.free(e.tokens);
             e.tokens = tokens;
@@ -808,14 +832,42 @@ pub fn Ops(comptime DiskTier: type) type {
                 e.media_start = null;
             };
             e.last_used = bump(self);
-            e.meta_dirty = false;
             self.total_bytes = (self.total_bytes -| (freed +| tail)) +| qsa_added;
             if (self.entries.items.len == 1) e.bytes = self.total_bytes;
-            var tpath_buf: [std.fs.max_path_bytes]u8 = undefined;
-            if (std.fmt.bufPrint(&tpath_buf, "{s}tokens.bin", .{dir_abs})) |tpath| {
-                self.fs.writeAt(tpath, true, 0, std.mem.sliceAsBytes(e.tokens), e.tokens.len * 4) catch {};
-            } else |_| {}
-            writeMeta(self, e.*) catch {};
+
+            const tpath = ep.file("tokens.bin") catch |err| {
+                handleCutWriteFailure(self, idx, e.id, "tokens.bin", err);
+                return;
+            };
+            const tok_bytes = std.mem.sliceAsBytes(e.tokens);
+            self.fs.writeAt(tpath, true, 0, tok_bytes, tok_bytes.len) catch |err| {
+                self.stats.recordFailed(tok_bytes.len);
+                handleCutWriteFailure(self, idx, e.id, "tokens.bin", err);
+                return;
+            };
+            self.stats.recordWritten(.meta, tok_bytes.len);
+            // Write meta.json synchronously (writer was already fenced above) so disk-full/IO errors
+            // cannot silently leave stale pre-cut metadata pointing at deleted chunks.
+            writeMetaSync(self, e.*) catch |err| {
+                handleCutWriteFailure(self, idx, e.id, "meta.json", err);
+                return;
+            };
+            e.meta_dirty = false;
+        }
+
+        fn handleCutWriteFailure(self: *DiskTier, idx: usize, id: u64, file_name: []const u8, err: anyerror) void {
+            const n = cut_write_failures.fetchAdd(1, .monotonic) + 1;
+            if (shouldWarnFailure(n)) {
+                log.warn("  [disk-cache] e{d}: writing cut {s} failed ({s}, failures={d}) — removing inconsistent entry\n", .{
+                    id,
+                    file_name,
+                    @errorName(err),
+                    n,
+                });
+            }
+            // Tail chunks/points were already unlinked; remove the entry wholesale so restart never
+            // loads stale longer `tokens.bin` or `meta.json` pointing at deleted files.
+            removeAt(self, idx);
         }
 
         fn safetensorsDtypeBytes(dtype: []const u8) ?usize {
@@ -1062,7 +1114,7 @@ pub fn Ops(comptime DiskTier: type) type {
         fn trimOrInvalidateQsaOnCut(
             self: *DiskTier,
             e: *IndexEntry,
-            dir_abs: []const u8,
+            ep_dir: *const EntryPath,
             p: u32,
             freed: *u64,
             added: *u64,
@@ -1071,9 +1123,9 @@ pub fn Ops(comptime DiskTier: type) type {
             const segs_exceed = e.qsa_segs.len > 0 and (self.seg_span == 0 or p == 0 or @as(u64, e.qsa_segs.len) * self.seg_span >= p);
             if (e.qsa_history_rows <= p and !segs_exceed) return;
 
-            var name_buf: [32]u8 = undefined;
-            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const qpath = std.fmt.bufPrint(&path_buf, "{s}qsa.safetensors", .{dir_abs}) catch null;
+            var ep_qsa = ep_dir.*;
+            var ep_seg = ep_dir.*;
+            const qpath = ep_qsa.file("qsa.safetensors") catch null;
 
             // Attempt lossless in-place trim so the cut entry stays restorable at <= p with zero stale tail rows.
             trim_blk: {
@@ -1090,8 +1142,7 @@ pub fn Ops(comptime DiskTier: type) type {
                 var seg_raw: ?[]u8 = null;
                 defer if (seg_raw) |sr| self.allocator.free(sr);
                 const pooled_raw: []const u8 = if (keep_segs == e.qsa_segs.len) qraw else blk: {
-                    var sp_buf: [std.fs.max_path_bytes]u8 = undefined;
-                    const sp = std.fmt.bufPrint(&sp_buf, "{s}q{d:0>5}.safetensors", .{ dir_abs, keep_segs }) catch break :trim_blk;
+                    const sp = ep_seg.seg('q', keep_segs) catch break :trim_blk;
                     seg_raw = self.fs.readSafetensorsAlloc(self.allocator, sp, 64 * 1024 * 1024) orelse break :trim_blk;
                     break :blk seg_raw.?;
                 };
@@ -1103,7 +1154,7 @@ pub fn Ops(comptime DiskTier: type) type {
                     &.{};
 
                 // Unlink old qsa.safetensors first so a hard-linked sibling's inode is never mutated.
-                freed.* += deleteCountFreed(self, dir_abs, "qsa.safetensors");
+                freed.* += deletePathCountFreed(self, qpath.?);
                 const new_bytes = self.fs.saveSafetensorsBytesNow(qpath.?, trimmed, .qsa) catch {
                     if (keep_segs > 0) self.allocator.free(kept_segs);
                     // Old qsa.safetensors was already unlinked; fall through to full invalidation.
@@ -1114,8 +1165,7 @@ pub fn Ops(comptime DiskTier: type) type {
                     break :trim_blk;
                 };
                 for (keep_segs..e.qsa_segs.len) |j| {
-                    const name = std.fmt.bufPrint(&name_buf, "q{d:0>5}.safetensors", .{j}) catch continue;
-                    freed.* += deleteCountFreed(self, dir_abs, name);
+                    if (ep_seg.seg('q', j)) |sp| freed.* += deletePathCountFreed(self, sp) else |_| {}
                     if (j >= e.qsa_segs_inherited) e.bytes -|= e.qsa_segs[j].bytes;
                 }
                 if (!e.inherited_qsa) e.bytes -|= e.qsa_history_bytes;
@@ -1131,10 +1181,9 @@ pub fn Ops(comptime DiskTier: type) type {
             }
 
             // Fallback: invalidate QSA files wholesale so zero stale rows past `p` survive.
-            freed.* += deleteCountFreed(self, dir_abs, "qsa.safetensors");
+            if (qpath) |qp| freed.* += deletePathCountFreed(self, qp);
             for (0..e.qsa_segs.len) |j| {
-                const name = std.fmt.bufPrint(&name_buf, "q{d:0>5}.safetensors", .{j}) catch continue;
-                freed.* += deleteCountFreed(self, dir_abs, name);
+                if (ep_seg.seg('q', j)) |sp| freed.* += deletePathCountFreed(self, sp) else |_| {}
             }
             if (!e.inherited_qsa) e.bytes -|= e.qsa_history_bytes;
             const qsa_inh = @min(e.qsa_segs_inherited, e.qsa_segs.len);
@@ -1147,13 +1196,17 @@ pub fn Ops(comptime DiskTier: type) type {
             e.inherited_qsa = false;
         }
 
+        fn deletePathCountFreed(self: *DiskTier, path: []const u8) u64 {
+            const st = self.fs.stat(path) orelse return 0;
+            self.fs.deleteFile(path);
+            return if (st.nlink <= 1) st.size else 0;
+        }
+
         /// Bytes deleting `<dir_abs><name>` returns to the volume: its size when it is the last link, else 0.
         pub fn deleteCountFreed(self: *DiskTier, dir_abs: []const u8, name: []const u8) u64 {
             var path_buf: [std.fs.max_path_bytes]u8 = undefined;
             const path = std.fmt.bufPrint(&path_buf, "{s}{s}", .{ dir_abs, name }) catch return 0;
-            const st = self.fs.stat(path) orelse return 0;
-            self.fs.deleteFile(path);
-            return if (st.nlink <= 1) st.size else 0;
+            return deletePathCountFreed(self, path);
         }
 
         /// Before a whole record goes for room: every record gives up its restore points off the grid but its newest
@@ -1262,14 +1315,14 @@ pub fn Ops(comptime DiskTier: type) type {
         }
 
         pub fn writeMeta(self: *DiskTier, e: IndexEntry) !void {
-            var buf = std.ArrayList(u8).empty;
-            defer buf.deinit(self.allocator);
-            try renderMeta(self, &buf, e);
-
-            const final_path = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/meta.json", .{ self.root, e.id });
-            // One owner per branch: the staged branch hands `final_path` over on every path (a `defer`
-            // does not cancel an enclosing `errdefer`, and that was a double free on ENOSPC).
             if (self.writer) |w| {
+                var buf = std.ArrayList(u8).empty;
+                defer buf.deinit(self.allocator);
+                try renderMeta(self, &buf, e);
+                var ep = try EntryPath.init(self.root, e.id);
+                // One owner per branch: the staged branch hands `final_path` over on every path (a `defer`
+                // does not cancel an enclosing `errdefer`, and that was a double free on ENOSPC).
+                const final_path = try self.allocator.dupe(u8, try ep.file("meta.json"));
                 // The index rides the same FIFO queue as the chunks, so it is the last file to land.
                 // Its rendering is handed over, not copied, once the permit has room for it.
                 w.waitForRoom(buf.items.len);
@@ -1279,9 +1332,17 @@ pub fn Ops(comptime DiskTier: type) type {
                 };
                 return self.fs.stageBytes(w, final_path, bytes, .meta);
             }
-            defer self.allocator.free(final_path);
-            const tmp_path = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/meta.json.{d}.tmp", .{ self.root, e.id, std.c.getpid() });
-            defer self.allocator.free(tmp_path);
+            return writeMetaSync(self, e);
+        }
+
+        fn writeMetaSync(self: *DiskTier, e: IndexEntry) !void {
+            var buf = std.ArrayList(u8).empty;
+            defer buf.deinit(self.allocator);
+            try renderMeta(self, &buf, e);
+            var ep = try EntryPath.init(self.root, e.id);
+            var ep_tmp = ep;
+            const final_path = try ep.file("meta.json");
+            const tmp_path = try ep_tmp.format("meta.json.{d}.tmp", .{std.c.getpid()});
             errdefer self.stats.recordFailed(buf.items.len);
             try self.fs.writeRenamed(tmp_path, final_path, buf.items);
             self.stats.recordWritten(.meta, buf.items.len);
@@ -1352,62 +1413,31 @@ pub fn Ops(comptime DiskTier: type) type {
         /// Re-bill a scanned entry's chunk files against the inodes already counted this scan: the
         /// first entry to see an inode pays for it.
         pub fn billChunksOnce(self: *DiskTier, e: *IndexEntry, seen: *std.AutoHashMap(u64, void)) void {
+            var ep_opt: ?EntryPath = EntryPath.init(self.root, e.id) catch null;
             var billed: u64 = @as(u64, e.tokens.len) * 4 + e.spec_bytes;
             for ([_][]const SideSeg{ e.spec_segs, e.qsa_segs }, "pq") |segs, letter| {
                 for (segs, 0..) |sg, j| {
-                    const sp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/{c}{d:0>5}.safetensors", .{ self.root, e.id, letter, j }) catch {
-                        billed += sg.bytes;
-                        continue;
-                    };
-                    defer self.allocator.free(sp);
-                    billed += billSharedFile(&self.fs, sp, sg.bytes, seen);
+                    billed += if (ep_opt) |*ep| billSharedPath(&self.fs, ep.seg(letter, j), sg.bytes, seen) else sg.bytes;
                 }
             }
             for (e.ssm_bytes) |b| billed += b;
             for (e.grown, 0..) |gb, i| {
-                const gp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/g{d:0>5}.safetensors", .{ self.root, e.id, i + 1 }) catch {
-                    billed += gb;
-                    continue;
-                };
-                defer self.allocator.free(gp);
-                billed += billSharedFile(&self.fs, gp, gb, seen);
+                billed += if (ep_opt) |*ep| billSharedPath(&self.fs, ep.grown(i + 1), gb, seen) else gb;
             }
             for (e.rings) |r| billed += r.bytes;
             if (e.qsa_history_bytes > 0) {
-                if (std.fmt.allocPrint(self.allocator, "{s}/e{d}/qsa.safetensors", .{ self.root, e.id })) |qp| {
-                    defer self.allocator.free(qp);
-                    if (self.fs.stat(qp)) |st| {
-                        if (st.nlink <= 1) {
-                            billed += st.size;
-                        } else {
-                            const ino: u64 = @intCast(st.inode);
-                            if (seen.getOrPut(ino)) |gop| {
-                                if (!gop.found_existing) billed += st.size;
-                            } else |_| {
-                                billed += st.size;
-                            }
-                        }
-                    } else if (!e.inherited_qsa) {
-                        billed += e.qsa_history_bytes;
-                    }
-                } else |_| {
-                    if (!e.inherited_qsa) billed += e.qsa_history_bytes;
-                }
+                const missing: u64 = if (e.inherited_qsa) 0 else e.qsa_history_bytes;
+                billed += if (ep_opt) |*ep| billSharedPath(&self.fs, ep.file("qsa.safetensors"), missing, seen) else missing;
             }
             for (e.chunk_bytes, 0..) |cb, i| {
-                const cp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ self.root, e.id, i }) catch {
-                    billed += cb;
-                    continue;
-                };
-                defer self.allocator.free(cp);
-                billed += billSharedFile(&self.fs, cp, cb, seen);
+                billed += if (ep_opt) |*ep| billSharedPath(&self.fs, ep.chunk(i), cb, seen) else cb;
             }
             e.bytes = billed;
         }
 
         pub fn loadEntry(self: *DiskTier, id: u64) ?struct { e: IndexEntry, mtime: i128 } {
-            const meta_path = std.fmt.allocPrint(self.allocator, "{s}/e{d}/meta.json", .{ self.root, id }) catch return null;
-            defer self.allocator.free(meta_path);
+            var ep = EntryPath.init(self.root, id) catch return null;
+            const meta_path = ep.file("meta.json") catch return null;
 
             const stat = self.fs.stat(meta_path) orelse return null;
             const content = self.fs.readAlloc(self.allocator, meta_path, 64 * 1024) orelse return null;
@@ -1447,8 +1477,7 @@ pub fn Ops(comptime DiskTier: type) type {
             var valid_chunks: u64 = 0;
             while (valid_chunks < n_chunks) : (valid_chunks += 1) {
                 const want = disk_format.valueU64(chunk_bytes_items[@intCast(valid_chunks)]) orelse break;
-                const cp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ self.root, id, valid_chunks }) catch return null;
-                defer self.allocator.free(cp);
+                const cp = ep.chunk(valid_chunks) catch return null;
                 const have = self.fs.size(cp) orelse break;
                 if (have != want) break;
             }
@@ -1463,11 +1492,10 @@ pub fn Ops(comptime DiskTier: type) type {
             for (chunk_bytes, 0..) |*cb, i| cb.* = disk_format.valueU64(chunk_bytes_items[i]).?;
 
             // Token record.
-            const tokens_path = std.fmt.allocPrint(self.allocator, "{s}/e{d}/tokens.bin", .{ self.root, id }) catch {
+            const tokens_path = ep.file("tokens.bin") catch {
                 self.allocator.free(chunk_bytes);
                 return null;
             };
-            defer self.allocator.free(tokens_path);
             const raw = self.fs.readAlloc(self.allocator, tokens_path, 64 * 1024 * 1024) orelse {
                 self.allocator.free(chunk_bytes);
                 return null;
@@ -1507,8 +1535,7 @@ pub fn Ops(comptime DiskTier: type) type {
                 grown_inherited = gm.inherited orelse break :grown_blk;
                 for (grown_recorded, 1..) |bv, j| {
                     const want = disk_format.valueU64(bv) orelse break;
-                    const gp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/g{d:0>5}.safetensors", .{ self.root, id, j }) catch break;
-                    defer self.allocator.free(gp);
+                    const gp = ep.grown(j) catch break;
                     const have = self.fs.size(gp) orelse break;
                     if (have != want) break;
                     grown_valid = j;
@@ -1534,8 +1561,7 @@ pub fn Ops(comptime DiskTier: type) type {
                 const szrec = item.bytes;
                 if (pos == 0 or pos > kv_len) continue; // beyond the salvaged KV → unusable
                 if (grown_recorded.len > 0 and pos / grown_rec_span > grown_valid) continue; // its rows are in a lost segment
-                const sp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/s{d:0>7}.safetensors", .{ self.root, id, pos }) catch continue;
-                defer self.allocator.free(sp);
+                const sp = ep.ssm(pos) catch continue;
                 const have = self.fs.size(sp) orelse continue;
                 if (have != szrec) continue; // truncated mid-flush — drop this position
                 pos_list.append(self.allocator, @intCast(pos)) catch continue;
@@ -1611,8 +1637,7 @@ pub fn Ops(comptime DiskTier: type) type {
                     const rows = item.rows;
                     const szrec = item.bytes;
                     if (pos > kv_len or rows == 0 or rows > pos) continue;
-                    const rp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/r{d:0>7}.safetensors", .{ self.root, id, pos }) catch continue;
-                    defer self.allocator.free(rp);
+                    const rp = ep.ring(pos) catch continue;
                     const have = self.fs.size(rp) orelse continue;
                     if (have != szrec) continue; // truncated mid-flush — drop this position
                     list.append(self.allocator, .{ .pos = pos, .rows = rows, .bytes = szrec }) catch continue;
@@ -1650,8 +1675,7 @@ pub fn Ops(comptime DiskTier: type) type {
             if (man.qsa_history) |qh| qh_blk: {
                 const rec_bytes = qh.bytes;
                 const rec_rows = qh.rows;
-                const qp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/qsa.safetensors", .{ self.root, id }) catch break :qh_blk;
-                defer self.allocator.free(qp);
+                const qp = ep.file("qsa.safetensors") catch break :qh_blk;
                 const have = self.fs.size(qp) orelse break :qh_blk;
                 if (have != rec_bytes) {
                     log.info("  [disk-cache] e{d}: qsa history size mismatch — dropping the history\n", .{id});
@@ -1685,8 +1709,7 @@ pub fn Ops(comptime DiskTier: type) type {
                 // Spare segments a spec-less commit kept: no sidecar, no spec.
                 const spare = rec_bytes == 0;
                 if (!spare) {
-                    const sp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/spec.safetensors", .{ self.root, id }) catch break :parse_spec;
-                    defer self.allocator.free(sp);
+                    const sp = ep.file("spec.safetensors") catch break :parse_spec;
                     const have = self.fs.size(sp) orelse break :parse_spec;
                     if (have != rec_bytes) {
                         log.info("  [disk-cache] e{d}: spec sidecar size mismatch — dropping the spec\n", .{id});
@@ -1720,8 +1743,12 @@ pub fn Ops(comptime DiskTier: type) type {
                 total += rec_bytes + seg_total;
             }
 
-            const vision_key: u64 = if (man.media) |md| md.key else 0;
-            const media_start: ?u32 = if (man.media) |md| md.start else null;
+            var vision_key: u64 = if (man.media) |md| md.key else 0;
+            var media_start: ?u32 = if (man.media) |md| md.start else null;
+            if (media_start) |ms| if (ms >= kv_len) {
+                vision_key = 0;
+                media_start = null;
+            };
 
             const grown = self.allocator.alloc(u64, grown_valid) catch {
                 self.allocator.free(tokens);
@@ -1769,6 +1796,11 @@ pub fn Ops(comptime DiskTier: type) type {
             };
         }
 
+        fn billSharedPath(fs: *const kv_disk_fs.Fs, path_res: error{NameTooLong}![]const u8, missing: u64, seen: *std.AutoHashMap(u64, void)) u64 {
+            const p = path_res catch return missing;
+            return billSharedFile(fs, p, missing, seen);
+        }
+
         /// What a scanned file adds to the bill: its size the first time its inode is seen, 0 after (hard links), `missing` if gone.
         fn billSharedFile(fs: *const kv_disk_fs.Fs, path: []const u8, missing: u64, seen: *std.AutoHashMap(u64, void)) u64 {
             const st = fs.stat(path) orelse return missing;
@@ -1782,9 +1814,8 @@ pub fn Ops(comptime DiskTier: type) type {
         /// answers false (its writes were synchronous).
         pub fn entryWritesPending(self: *DiskTier, id: u64) bool {
             const w = self.writer orelse return false;
-            const pre = std.fmt.allocPrint(self.allocator, "{s}/e{d}/", .{ self.root, id }) catch return true;
-            defer self.allocator.free(pre);
-            return w.pendingPrefix(pre);
+            const ep = EntryPath.init(self.root, id) catch return false;
+            return w.pendingPrefix(ep.dirSlash());
         }
 
         pub fn isRestoringEntry(self: *const DiskTier, id: u64) bool {
@@ -1846,8 +1877,8 @@ pub fn Ops(comptime DiskTier: type) type {
 
         pub fn deleteSsmFile(self: *DiskTier, id: u64, pos: u32) void {
             if (heldIndex(self, id, pos)) |i| return dropHeldAt(self, i);
-            const path = std.fmt.allocPrint(self.allocator, "{s}/e{d}/s{d:0>7}.safetensors", .{ self.root, id, pos }) catch return;
-            defer self.allocator.free(path);
+            var ep = EntryPath.init(self.root, id) catch return;
+            const path = ep.ssm(pos) catch return;
             // A staged checkpoint may still be in the writer's queue; fence it before deleting, or
             // the write lands a file no index names.
             if (self.writer) |w| w.fence(path);
@@ -1910,8 +1941,8 @@ pub fn Ops(comptime DiskTier: type) type {
                     if (p <= own or (best != null and p <= best.?.pos)) continue;
                     // Skip held or unlanded points so they cannot shadow a lower landed point that CAN be bequeathed.
                     if (heldIndex(self, dead.id, p) != null) continue;
-                    var pb: [std.fs.max_path_bytes]u8 = undefined;
-                    const old_abs = std.fmt.bufPrint(&pb, "{s}/e{d}/s{d:0>7}.safetensors", .{ self.root, dead.id, p }) catch continue;
+                    var ep = EntryPath.init(self.root, dead.id) catch continue;
+                    const old_abs = ep.ssm(p) catch continue;
                     if (self.writer) |w| if (w.isPending(old_abs)) continue;
                     if (self.fs.size(old_abs) != b) continue;
                     // Past `media_cap` on a split tier, only a grid point whose every segment is a hard link
@@ -1932,15 +1963,15 @@ pub fn Ops(comptime DiskTier: type) type {
         /// Do `a` and `b` hold the same bytes for every row a restore at `p` reads: the same KV chunk files,
         /// the same row segments on a split tier, and on a QSA record the same history segments?
         pub fn sameRowsBelow(self: *DiskTier, a: *const IndexEntry, b: *const IndexEntry, p: u32) bool {
+            var ep_a = EntryPath.init(self.root, a.id) catch return false;
+            var ep_b = EntryPath.init(self.root, b.id) catch return false;
             if (!self.points_hold_state or a.chunk_bytes.len > 0 or b.chunk_bytes.len > 0) {
                 if (self.chunk_tokens == 0) return false;
                 const n_chunks: usize = @intCast((@as(u64, p) + self.chunk_tokens - 1) / self.chunk_tokens);
                 if (a.chunk_bytes.len < n_chunks or b.chunk_bytes.len < n_chunks) return false;
                 for (0..n_chunks) |i| {
-                    var pa: [1024]u8 = undefined;
-                    var pb: [1024]u8 = undefined;
-                    const fa = std.fmt.bufPrint(&pa, "{s}/e{d}/c{d:0>6}.safetensors", .{ self.root, a.id, i }) catch return false;
-                    const fb = std.fmt.bufPrint(&pb, "{s}/e{d}/c{d:0>6}.safetensors", .{ self.root, b.id, i }) catch return false;
+                    const fa = ep_a.chunk(i) catch return false;
+                    const fb = ep_b.chunk(i) catch return false;
                     const sa = self.fs.stat(fa) orelse return false;
                     const sb = self.fs.stat(fb) orelse return false;
                     if (sa.inode != sb.inode) return false;
@@ -1953,10 +1984,8 @@ pub fn Ops(comptime DiskTier: type) type {
                 const k = p / a.grown_span;
                 if (a.grown.len < k or b.grown.len < k) return false;
                 for (1..k + 1) |j| {
-                    var pa: [1024]u8 = undefined;
-                    var pb: [1024]u8 = undefined;
-                    const fa = std.fmt.bufPrint(&pa, "{s}/e{d}/g{d:0>5}.safetensors", .{ self.root, a.id, j }) catch return false;
-                    const fb = std.fmt.bufPrint(&pb, "{s}/e{d}/g{d:0>5}.safetensors", .{ self.root, b.id, j }) catch return false;
+                    const fa = ep_a.grown(j) catch return false;
+                    const fb = ep_b.grown(j) catch return false;
                     const sa = self.fs.stat(fa) orelse return false;
                     const sb = self.fs.stat(fb) orelse return false;
                     if (sa.inode != sb.inode) return false;
@@ -1974,10 +2003,10 @@ pub fn Ops(comptime DiskTier: type) type {
         pub fn linkPointInto(self: *DiskTier, from: u64, heir_idx: usize, pos: u32, bytes: u64) !void {
             const heir = &self.entries.items[heir_idx];
             if (std.mem.indexOfScalar(u32, heir.ssm_positions, pos) != null) return error.PointAlreadyListed;
-            var ab: [std.fs.max_path_bytes]u8 = undefined;
-            var nb: [std.fs.max_path_bytes]u8 = undefined;
-            const old_abs = try std.fmt.bufPrint(&ab, "{s}/e{d}/s{d:0>7}.safetensors", .{ self.root, from, pos });
-            const new_abs = try std.fmt.bufPrint(&nb, "{s}/e{d}/s{d:0>7}.safetensors", .{ self.root, heir.id, pos });
+            var ep_old = try EntryPath.init(self.root, from);
+            var ep_new = try EntryPath.init(self.root, heir.id);
+            const old_abs = try ep_old.ssm(pos);
+            const new_abs = try ep_new.ssm(pos);
             if (self.writer) |w| if (w.isPending(old_abs)) return error.PointNotLanded;
             if (self.fs.size(old_abs) != bytes) return error.PointNotLanded;
             try self.fs.hardLink(old_abs, new_abs);

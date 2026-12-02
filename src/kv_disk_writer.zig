@@ -111,6 +111,8 @@ pub const Writer = struct {
     bytes_written: u64 = 0,
     files_dropped: u64 = 0,
     write_errors: u64 = 0,
+    /// Failed attempts to record a landed ticket in `landings` (e.g. OOM). Under `mutex`.
+    landing_record_failures: u64 = 0,
     /// Time the producer spent blocked on the permit.
     waited_ns: u64 = 0,
     /// Most host bytes staged and in flight at once.
@@ -662,6 +664,12 @@ pub const Writer = struct {
         return self.files_written;
     }
 
+    pub fn landingRecordFailures(self: *Writer) u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.landing_record_failures;
+    }
+
     /// Caller holds the mutex.
     fn recordLandingLocked(self: *Writer, ticket: u64, bytes: u64) void {
         if (!self.record_landings) return;
@@ -670,7 +678,16 @@ pub const Writer = struct {
             return;
         };
         if (self.landings.items.len >= MAX_LANDINGS) _ = self.landings.orderedRemove(0);
-        self.landings.append(self.allocator, .{ .ticket = ticket, .bytes = bytes }) catch {};
+        self.landings.append(self.allocator, .{ .ticket = ticket, .bytes = bytes }) catch |err| {
+            self.landing_record_failures += 1;
+            if (shouldWarnFailure(self.landing_record_failures)) {
+                log.warn("  [disk-cache] recording landed bytes for ticket {d} failed ({s}, failures={d})\n", .{
+                    ticket,
+                    @errorName(err),
+                    self.landing_record_failures,
+                });
+            }
+        };
     }
 
     /// The pack and journal bytes op `ticket` landed, once; null if unknown or already taken.
@@ -803,6 +820,13 @@ pub const Writer = struct {
         }
     }
 };
+
+/// Rate-limit failure warnings: log on the first failure, powers of two up to 1024, then every 1024th.
+fn shouldWarnFailure(count: u64) bool {
+    if (count == 0) return false;
+    if (count <= 1024) return (count & (count - 1)) == 0;
+    return count % 1024 == 0;
+}
 
 /// Journal then publish: after this the op is visible. Returns the journal bytes.
 fn finishSteps(sink: OpSink, ticket: u64) !u64 {
@@ -1719,4 +1743,26 @@ test "kv_disk_writer: multi-part abort-once, broken_tickets cleanup, fenceTicket
         // A ticket the writer never saw returns false so the caller knows to abort it in the VFS.
         try testing.expect(!w.fenceTicket(99));
     }
+}
+
+test "kv_disk_writer: recordLandingLocked allocation failure increments landing_record_failures without losing stored stats" {
+    var fake = FakeSink.init(testing.io);
+    defer fake.deinit();
+    var stats: write_stats.Stats = .{};
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var w = Writer.init(failing.allocator(), testing.io);
+    defer w.deinit();
+    w.stats = &stats;
+    w.record_landings = true;
+
+    const n1 = try w.landNow(fake.sink(), 1, .meta);
+    try testing.expectEqual(@as(u64, 1100), n1);
+    try testing.expectEqual(@as(u64, 1100), stats.snapshot().totalStored());
+    try testing.expectEqual(@as(?u64, null), w.takeLanding(1));
+    try testing.expectEqual(@as(u64, 1), w.landingRecordFailures());
+
+    const n2 = try w.landNow(fake.sink(), 2, .kv);
+    try testing.expectEqual(@as(u64, 1100), n2);
+    try testing.expectEqual(@as(u64, 2200), stats.snapshot().totalStored());
+    try testing.expectEqual(@as(u64, 2), w.landingRecordFailures());
 }
