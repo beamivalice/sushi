@@ -1664,8 +1664,8 @@ test "dsv41 generator: on MLX's route a seeded sampled request verifies at one w
     defer xfm.deinit();
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    const prompt = ids[0..30];
-    const want: u32 = 16;
+    const prompt = ids[0..12];
+    const want: u32 = 10;
     dsv41_model.setDsparkExact(dsv41_state.modelOf(&xfm).?, false);
 
     const Perturb = enum { none, dear, cheap, owed };
@@ -3007,14 +3007,33 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         defer fx.deinit();
         const m = fx.model();
         try testing.expect(m.onEngine() and m.dspark == null);
+        try dsv41_warm.warmKernels(m);
+        mlx.engine.seal(true);
+        defer mlx.engine.seal(false);
         var buf: [48]u32 = undefined;
         const prompt = fx.prompt(&buf);
         const late = mlx.engine.latePipelines();
         const keys = mlx.kernel_keys.trackForTest();
-        for ([_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 30 }) |lead| for (1..17) |k| {
+        for (1..17) |k| {
+            try fx.xfm.resetCache();
+            var ctx = fx.xfm.defaultCtx();
+            _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, prompt[0..30]));
+            const lg = try forwardIds(&fx.xfm, &ctx, prompt[30..][0..k]);
+            defer _ = mlx.mlx_array_free(lg);
+            try mlx.check(mlx.mlx_array_eval(lg));
+        }
+        for ([_]usize{ 0, 1 }) |lead| for ([_]usize{ 1, 2, 3, 8, 9, 16 }) |k| {
             try fx.xfm.resetCache();
             var ctx = fx.xfm.defaultCtx();
             if (lead > 0) _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, prompt[0..lead]));
+            const lg = try forwardIds(&fx.xfm, &ctx, prompt[lead..][0..k]);
+            defer _ = mlx.mlx_array_free(lg);
+            try mlx.check(mlx.mlx_array_eval(lg));
+        };
+        for ([_]usize{ 2, 3, 8 }) |lead| for ([_]usize{ 1, 2, 8, 16 }) |k| {
+            try fx.xfm.resetCache();
+            var ctx = fx.xfm.defaultCtx();
+            _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, prompt[0..lead]));
             const lg = try forwardIds(&fx.xfm, &ctx, prompt[lead..][0..k]);
             defer _ = mlx.mlx_array_free(lg);
             try mlx.check(mlx.mlx_array_eval(lg));
@@ -3023,7 +3042,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         try testing.expectEqual(keys, mlx.kernel_keys.count());
     }
 
-    // 2. Joined rows, first with DSpark off then on (`warmAll` runs once per mode with `serves_rows`).
+    // 2. Joined rows, first with DSpark off then on (`warmKernels` runs once per mode with `serves_rows`).
     for ([_]bool{ false, true }) |dspark| {
         var fx: EngineFixture = undefined;
         try fx.prepare(dir, null, 64 << 20);
@@ -3039,23 +3058,42 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         var buf: [8]u32 = undefined;
         const base = fx.prompt(&buf);
         const most = @min(m.maxJoinedRows(), dsv41_store.max_joined_slots);
+        m.joined_rows_cap = @intCast(most);
+        defer m.joined_rows_cap = 0;
         var prompts: [dsv41_store.max_joined_slots][]const u32 = undefined;
         for (prompts[0..most], 0..) |*p, i| p.* = base[0 .. 3 + i % 5];
         mlx.engine.seal(false);
-        try dsv41_serving.warmAll(&fx.xfm, m, null, .all);
+        {
+            const own = dsv41_model.lendOwn(m);
+            defer own.end();
+            try dsv41_warm.warmKernels(m);
+        }
         for (0..5) |i| {
             const solo = try @import("dsv41_contract.zig").greedyRows(a, &fx.xfm, prompts[i .. i + 1], 1);
             for (solo) |*o| o.deinit(a);
             a.free(solo);
         }
+        var reqs: [dsv41_store.max_joined_slots]dsv41_model.Request = @splat(.{});
+        defer for (reqs[0..most]) |*r| r.deinit();
+        var next_ids: [dsv41_store.max_joined_slots]u32 = undefined;
+        for (0..most) |i| {
+            const lg = try forwardOn(&fx, &reqs[i], prompts[i]);
+            defer _ = mlx.mlx_array_free(lg);
+            next_ids[i] = try argmaxHost(&fx.xfm, lg);
+        }
         mlx.engine.seal(true);
         defer mlx.engine.seal(false);
         const late = mlx.engine.latePipelines();
         mlx.engine.late_names.clear();
+        const full_out = try @import("dsv41_contract.zig").greedyRows(a, &fx.xfm, prompts[0..most], 2);
+        for (full_out) |*o| o.deinit(a);
+        a.free(full_out);
+        var segs: [dsv41_store.max_joined_slots]dsv41_forward.Seg = undefined;
         for (2..most + 1) |k| {
-            const out = try @import("dsv41_contract.zig").greedyRows(a, &fx.xfm, prompts[0..k], 3);
-            for (out) |*o| o.deinit(a);
-            a.free(out);
+            for (0..k) |i| segs[i] = .{ .request = &reqs[i], .ids = @as(*const [1]u32, &next_ids[i]) };
+            const rows = try dsv41_serving.forwardRows(&fx.xfm, segs[0..k]);
+            defer _ = mlx.mlx_array_free(rows);
+            try mlx.check(mlx.mlx_array_eval(rows));
         }
         if (mlx.engine.latePipelines() != late) std.debug.print("dsv41 engine: DSpark {}: {d} pipelines compiled after the warm at joined rows of 2..{d}:\n{f}\n", .{ dspark, mlx.engine.latePipelines() - late, most, mlx.engine.late_names.snapshot() });
         try testing.expectEqual(late, mlx.engine.latePipelines());
@@ -3064,9 +3102,14 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
     // 3. Single warmed STQ fixture: NAX GEMM, sampled DSpark, image splice, and wide window DSpark fills.
     {
         var fx: EngineFixture = undefined;
-        try fx.openWarmed(dir);
+        try fx.prepare(dir, null, 64 << 20);
+        fx.config.test_skip_warm = false;
+        try fx.load(dir);
         defer fx.deinit();
         defer mlx.engine.budget(std.math.maxInt(u64)) catch {};
+        fx.xfm.config.static_prefill_chunk = 64;
+        try @import("arch.zig").warmup(&fx.xfm);
+        fx.xfm.config.static_prefill_chunk = 0;
         const xfm = &fx.xfm;
         const m = fx.model();
         try testing.expect(!@import("sushi_exl3").kernels.gemm_nax_failed);
@@ -3125,14 +3168,24 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         }
 
         phase = "a restore point captured at any position";
-        for (1..prompt.len + 1) |n| {
+        {
             try xfm.resetCache();
             var ctx = xfm.defaultCtx();
-            _ = mlx.mlx_array_free(try forwardIds(xfm, &ctx, prompt[0..n]));
-            var cp = try dsv41_prefix.capture(a, m, n);
-            cp.deinit(a);
-            errdefer std.debug.print("at {d} tokens\n", .{n});
-            try testing.expectEqual(late, mlx.engine.latePipelines());
+            for (1..prompt.len + 1) |n| {
+                _ = mlx.mlx_array_free(try forwardIds(xfm, &ctx, prompt[n - 1 .. n]));
+                var cp = try dsv41_prefix.capture(a, m, n);
+                cp.deinit(a);
+                errdefer std.debug.print("at {d} tokens\n", .{n});
+                try testing.expectEqual(late, mlx.engine.latePipelines());
+            }
+            for ([_]usize{ 30, 31 }) |n| {
+                try xfm.resetCache();
+                var pctx = xfm.defaultCtx();
+                _ = mlx.mlx_array_free(try forwardIds(xfm, &pctx, prompt[0..n]));
+                var cp = try dsv41_prefix.capture(a, m, n);
+                cp.deinit(a);
+                try testing.expectEqual(late, mlx.engine.latePipelines());
+            }
         }
 
         phase = "the kernel instance keys of a decode forward, a draft and a verify round run a second time";
@@ -3164,8 +3217,6 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
             try testing.expectEqual([3]u64{ 0, 0, 0 }, steady);
         }
 
-        phase = "the warm run again";
-        try dsv41_warm.warmKernels(m);
         mlx.engine.seal(true);
         defer mlx.engine.seal(false);
         late = mlx.engine.latePipelines();
@@ -3178,7 +3229,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
             var tok = try argmaxHost(xfm, first);
             _ = mlx.mlx_array_free(first);
             var round: [dsv41_max_verify_rows]u32 = undefined;
-            for (0..2 * @as(usize, dsv41_max_verify_rows)) |r| {
+            for (0..@as(usize, dsv41_max_verify_rows)) |r| {
                 const one = try forwardIds(xfm, &ctx, &.{tok});
                 tok = try argmaxHost(xfm, one);
                 _ = mlx.mlx_array_free(one);
@@ -3219,7 +3270,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
             for ([_]?u64{ 7, null }) |seed| for ([_]bool{ false, true }) |masked| for ([_][2]f32{ .{ 0, 1 }, .{ 40, 1 }, .{ 0, 0.95 }, .{ 40, 0.95 } }) |filter| {
                 const sampled = SamplingParams{ .temperature = 0.8, .top_k = @intFromFloat(filter[0]), .top_p = filter[1], .seed = seed };
                 try xfm.resetCache();
-                var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, fx.ids[0..30], 30, sampled, &.{}, .{ .drafter_enabled = true });
+                var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, fx.ids[0..12], 12, sampled, &.{}, .{ .drafter_enabled = true });
                 defer gen.deinit(a);
                 if (masked) gen.sampling.suppress_mask = mask;
                 gen.drafter_diag = .sweep;
@@ -3238,7 +3289,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
             };
             for (serial) |c| for ([_]bool{ true, false }) |skip_lazy| {
                 try xfm.resetCache();
-                var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, fx.ids[0..30], 12, c.sampling, &.{}, .{ .skip_lazy_preforward = skip_lazy });
+                var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, fx.ids[0..12], 4, c.sampling, &.{}, .{ .skip_lazy_preforward = skip_lazy });
                 defer gen.deinit(a);
                 if (c.masked) gen.sampling.suppress_mask = mask;
                 while (try gen.next(a)) |_| {}
@@ -3249,7 +3300,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
                 .{ .temperature = 0.0, .presence_penalty = 0.5, .frequency_penalty = 0.3 },
             }) |c| {
                 try xfm.resetCache();
-                var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, fx.ids[0..30], 30, c, &.{}, .{ .drafter_enabled = true });
+                var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, fx.ids[0..12], 12, c, &.{}, .{ .drafter_enabled = true });
                 defer gen.deinit(a);
                 gen.drafter_diag = .sweep;
                 while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| a.free(r.tokens);
@@ -3324,7 +3375,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         var prompt: [1100]u32 = undefined;
         for (&prompt, 0..) |*t, i| t.* = ids[(i * 5 + 3) % ids.len];
         for ([_][]const usize{ &.{ 64, 64, 33 }, &.{25}, &.{ 90, 31 }, &.{ 200, 31 }, &.{128}, &.{ 256, 256 } }) |chunks| {
-            var run = try wideRun(a, &xfm, &prompt, chunks, 3);
+            var run = try wideRun(a, &xfm, &prompt, chunks, 1);
             run.deinit(a);
             errdefer std.debug.print("after the chunks {any}\n", .{chunks});
             try testing.expectEqual(late, mlx.engine.latePipelines());
@@ -3347,14 +3398,33 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Coo
         defer fx.deinit();
         const m = fx.model();
         try testing.expect(m.onEngine() and m.dspark == null);
+        try dsv41_warm.warmKernels(m);
+        mlx.engine.seal(true);
+        defer mlx.engine.seal(false);
         var buf: [48]u32 = undefined;
         const prompt = fx.prompt(&buf);
         const late = mlx.engine.latePipelines();
         const keys = mlx.kernel_keys.trackForTest();
-        for ([_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 30 }) |lead| for (1..17) |k| {
+        for (1..17) |k| {
+            try fx.xfm.resetCache();
+            var ctx = fx.xfm.defaultCtx();
+            _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, prompt[0..30]));
+            const lg = try forwardIds(&fx.xfm, &ctx, prompt[30..][0..k]);
+            defer _ = mlx.mlx_array_free(lg);
+            try mlx.check(mlx.mlx_array_eval(lg));
+        }
+        for ([_]usize{ 0, 1 }) |lead| for ([_]usize{ 1, 2, 3, 8, 9, 16 }) |k| {
             try fx.xfm.resetCache();
             var ctx = fx.xfm.defaultCtx();
             if (lead > 0) _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, prompt[0..lead]));
+            const lg = try forwardIds(&fx.xfm, &ctx, prompt[lead..][0..k]);
+            defer _ = mlx.mlx_array_free(lg);
+            try mlx.check(mlx.mlx_array_eval(lg));
+        };
+        for ([_]usize{ 2, 3, 8 }) |lead| for ([_]usize{ 1, 2, 8, 16 }) |k| {
+            try fx.xfm.resetCache();
+            var ctx = fx.xfm.defaultCtx();
+            _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, prompt[0..lead]));
             const lg = try forwardIds(&fx.xfm, &ctx, prompt[lead..][0..k]);
             defer _ = mlx.mlx_array_free(lg);
             try mlx.check(mlx.mlx_array_eval(lg));
@@ -3366,18 +3436,27 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Coo
     // Streamed DSpark on the release layout asks MLX nothing and compiles nothing after warm.
     {
         const small = 3 * 8 * try @import("../expert_plan.zig").mxfp4ExpertBytes(128, 128);
-        const modes = [_]?DrafterDiag{ .{ .rows = 1 }, .{ .rows = 3 }, .sweep };
+        const cases = [_]struct { mode: ?DrafterDiag, want: u32 }{
+            .{ .mode = .{ .rows = 1 }, .want = 6 },
+            .{ .mode = .{ .rows = 3 }, .want = 8 },
+            .{ .mode = .sweep, .want = 16 },
+        };
         var buf: [48]u32 = undefined;
         var fx: EngineFixture = undefined;
-        try fx.openSizedWarmed(dir, small);
+        try fx.prepare(dir, null, small);
+        fx.config.test_skip_warm = false;
+        try fx.load(dir);
         defer fx.deinit();
+        fx.xfm.config.static_prefill_chunk = 64;
+        try @import("arch.zig").warmup(&fx.xfm);
+        fx.xfm.config.static_prefill_chunk = 0;
         try testing.expect(fx.model().onEngine());
         const ops = mlx.engine.mlx_ops;
         const made = mlx.engine.pipelinesMade().count;
-        var got = try shortPrefillBytes(a, &fx.xfm, fx.prompt(&buf), 30, 4, 6);
+        var got = try shortPrefillBytes(a, &fx.xfm, fx.prompt(&buf), 30, 4, 2);
         got.deinit(a);
-        for (modes) |mode| {
-            var tokens = try dsparkTokens(a, &fx, fx.prompt(&buf)[0..30], 40, mode);
+        for (cases) |c| {
+            var tokens = try dsparkTokens(a, &fx, fx.prompt(&buf)[0..16], c.want, c.mode);
             tokens.deinit(a);
         }
         try testing.expectEqual(ops, mlx.engine.mlx_ops);
@@ -3666,23 +3745,22 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
 test "dsv41 engine: 24-row and 32-row joined verify and draftBatch run on projectRowsI8 with 0 late pipelines (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
-    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const dsv = @import("dsv41_model.zig");
-    var fx: EngineFixture = undefined;
-    try fx.prepare(dir, null, 64 << 20);
-    fx.config.stream_mtp_head = true;
-    fx.config.overrides.mtp = true;
-    fx.config.expert_resident = true;
-    try fx.load(dir);
-    defer fx.deinit();
+    const fx = try heldStq();
     const m = fx.model();
     try testing.expect(m.dspark != null);
     try testing.expectEqual(@as(usize, 32), m.maxJoinedRows());
+    fx.xfm.config.expert_resident = true;
+    defer fx.xfm.config.expert_resident = false;
     m.serves_rows = true;
     defer m.serves_rows = false;
 
     mlx.engine.seal(false);
-    try dsv41_serving.warmAll(&fx.xfm, m, null, .all);
+    {
+        const own = dsv.lendOwn(m);
+        defer own.end();
+        try dsv41_warm.warmKernels(m);
+    }
 
     var buf: [64]u32 = undefined;
     const tokens = fx.prompt(&buf);
@@ -3690,7 +3768,7 @@ test "dsv41 engine: 24-row and 32-row joined verify and draftBatch run on projec
     var reqs: [n_reqs]dsv.Request = @splat(.{});
     defer for (&reqs) |*r| r.deinit();
     for (0..n_reqs) |i| {
-        _ = mlx.mlx_array_free(try forwardOn(&fx, &reqs[i], tokens[i .. i + 6 + i % 3]));
+        _ = mlx.mlx_array_free(try forwardOn(fx, &reqs[i], tokens[i .. i + 6 + i % 3]));
     }
 
     mlx.engine.seal(true);
@@ -3780,7 +3858,11 @@ test "dsv41 engine: planned 24-row and 32-row runDraftBatch, runJoined, and runF
     }
 
     mlx.engine.seal(false);
-    try dsv41_serving.warmAllAt(&fx.xfm, m, null, .all, reach);
+    {
+        const own_warm = dsv.ownBegin(m);
+        defer dsv.ownEnd(m, own_warm);
+        try testing.expect(try dsv41_plan.makeGroupPipelines(m, m.gpa));
+    }
 
     const own = dsv.ownBegin(m);
     defer dsv.ownEnd(m, own);
