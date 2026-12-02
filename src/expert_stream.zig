@@ -114,6 +114,9 @@ pub const Options = struct {
     defer_resident_load: bool = false,
     /// Pre-opened checkpoint catalog to avoid re-reading `index.json` and shard headers.
     catalog: ?*const CheckpointCatalog = null,
+    /// Optional visit-to-physical-layer schedule (`visit_layers[visit] = physical_layer`).
+    /// When null (default), visits map 1:1 to physical layers (`0..layers.len - 1`) with zero extra allocations.
+    visit_layers: ?[]const u16 = null,
 };
 
 /// Every engine's lent decoder pools (`Engine.lentOutstanding`), the process's: a promise that outlives a lease counts
@@ -187,6 +190,9 @@ const drop_quality_floor = 0.5;
 
 pub const PickScore = prefetch_mod.PickScore;
 pub const rankPicks = prefetch_mod.rankPicks;
+pub const VisitTarget = prefetch_mod.VisitTarget;
+pub const VisitSchedule = prefetch_mod.VisitSchedule;
+pub const VisitSpecCache = prefetch_mod.VisitSpecCache;
 
 /// Host bias source for `initPrefetchBiases`.
 pub const BiasSource = union(enum) {
@@ -268,6 +274,10 @@ pub const Engine = struct {
     read_reported: u64 = 0,
     store: ExpertStore,
     layers: []LayerState,
+    /// Optional owned visit-to-physical-layer schedule (`null` when visits map 1:1 to `layers`).
+    visit_layers: ?[]u16 = null,
+    /// Per-visit speculative pick cache (allocated only when `visit_layers != null`).
+    visit_spec: VisitSpecCache = .{},
     s: mlx.mlx_stream,
     forward_count: u64 = 0,
     io_pool: ?*io_mod.FillPool = null,
@@ -388,6 +398,8 @@ pub const Engine = struct {
         errdefer engine.age_log.deinit(allocator);
         errdefer engine.route_scratch.deinit(allocator);
         errdefer engine.fill_scratch.deinit(allocator);
+        errdefer if (engine.visit_layers) |vl| allocator.free(vl);
+        errdefer engine.visit_spec.deinit(allocator);
         const fds = try allocator.alloc(std.c.fd_t, engine.store.fileCount());
         for (fds, 0..) |*fd, i| fd.* = engine.store.fdAt(i);
         engine.fds = fds;
@@ -407,6 +419,12 @@ pub const Engine = struct {
             for (layers[0..initialized]) |*layer| if (layer.active) layer.cache.deinit();
             engine.layers = &.{};
             allocator.free(layers);
+        }
+        if (opts.visit_layers) |vl| {
+            if (vl.len > std.math.maxInt(u16) + 1) return error.InvalidVisitSchedule;
+            for (vl) |layer_idx| if (layer_idx >= geometry.layers) return error.InvalidVisitSchedule;
+            engine.visit_layers = try allocator.dupe(u16, vl);
+            engine.visit_spec = try VisitSpecCache.init(allocator, vl.len);
         }
         const allot = if (plan.resident) null else try store_mod.profiledAllot(allocator, model_dir, &engine.store, geometry, plan);
         defer if (allot) |bytes| allocator.free(bytes);
@@ -563,6 +581,9 @@ pub const Engine = struct {
         self.releaseSlabs();
         for (self.layers) |*layer| if (layer.active) layer.cache.deinit();
         self.allocator.free(self.layers);
+        if (self.visit_layers) |vl| self.allocator.free(vl);
+        self.visit_layers = null;
+        self.visit_spec.deinit(self.allocator);
         self.age_log.deinit(self.allocator);
         self.route_scratch.deinit(self.allocator);
         self.fill_scratch.deinit(self.allocator);
@@ -850,6 +871,12 @@ pub const Engine = struct {
         return .{ .slots = layer.spec_slots, .raw = layer.spec_raw, .starved = layer.cache.swap_starved, .host = layer.spec_host, .operands = operands };
     }
 
+    /// `specRoute` resolved through the optional visit schedule (`visitLayer(visit)`).
+    pub fn specRouteVisit(self: *Engine, visit: usize) !?SpecRoute {
+        const layer = self.visitLayer(visit) orelse return null;
+        return self.specRoute(layer);
+    }
+
     pub const GroupedSpec = struct {
         /// int32 [experts]: the global slot per expert, 0 where the host map says -1.
         slots: mlx.mlx_array,
@@ -865,6 +892,12 @@ pub const Engine = struct {
         const layer = self.groupedLayer(layer_index) orelse return null;
         try layer.refreshSpec(self.allocator, self.s, self.cache_bias);
         return .{ .slots = layer.spec_slots, .host = layer.spec_host, .bank = &layer.grouped.?.cache_ragged };
+    }
+
+    /// `specGrouped` resolved through the optional visit schedule (`visitLayer(visit)`).
+    pub fn specGroupedVisit(self: *Engine, visit: usize) !?GroupedSpec {
+        const layer = self.visitLayer(visit) orelse return null;
+        return self.specGrouped(layer);
     }
 
     /// Pre-allocates and fixes every active layer's GPU cache map at load so planned decode executions overwrite it in
@@ -1417,6 +1450,58 @@ pub const Engine = struct {
         }
     }
 
+    /// Active visit-to-physical-layer schedule (`visit_layers == null` maps 1:1 to `0..layers.len - 1`).
+    pub fn visitSchedule(self: *const Engine) VisitSchedule {
+        return .{ .layer_count = self.layers.len, .visit_layers = self.visit_layers };
+    }
+
+    /// Number of logical visits in one forward (`layers.len` when no visit schedule is set).
+    pub fn visitCount(self: *const Engine) usize {
+        return self.visitSchedule().visitCount();
+    }
+
+    /// Physical layer executed at logical `visit` (`visit` itself when no visit schedule is set).
+    pub fn visitLayer(self: *const Engine, visit: usize) ?u16 {
+        return self.visitSchedule().visitLayer(visit);
+    }
+
+    /// Installs or clears an optional visit-to-physical-layer schedule. Quiesces in-flight prefetch jobs first
+    /// and allocates per-visit speculative pick storage only when `visit_layers != null`.
+    pub fn setVisitSchedule(self: *Engine, visit_layers: ?[]const u16) !void {
+        self.prefetchQuiesce();
+        if (visit_layers) |vl| {
+            if (vl.len > std.math.maxInt(u16) + 1) return error.InvalidVisitSchedule;
+            for (vl) |layer_idx| if (layer_idx >= self.layers.len) return error.InvalidVisitSchedule;
+            const duped = try self.allocator.dupe(u16, vl);
+            errdefer self.allocator.free(duped);
+            const cache = try VisitSpecCache.init(self.allocator, vl.len);
+            if (self.visit_layers) |old| self.allocator.free(old);
+            self.visit_spec.deinit(self.allocator);
+            self.visit_layers = duped;
+            self.visit_spec = cache;
+            return;
+        }
+        if (self.visit_layers) |old| self.allocator.free(old);
+        self.visit_layers = null;
+        self.visit_spec.deinit(self.allocator);
+    }
+
+    /// Lookahead visit and physical layer targeted `lead` visits ahead of `visit`.
+    pub fn prefetchLookaheadTarget(self: *const Engine, visit: usize, lead: usize) ?VisitTarget {
+        return self.visitSchedule().lookaheadTarget(visit, lead);
+    }
+
+    /// Records speculative ranked candidates for `visit` in the per-visit cache (no-op when no visit schedule is set).
+    pub fn recordVisitPicks(self: *Engine, visit: usize, cand: []const u16, score: []const f32, rows: usize, n: usize) void {
+        const layer = self.visitLayer(visit) orelse return;
+        self.visit_spec.record(visit, layer, cand, score, rows, n);
+    }
+
+    /// Returns the last recorded speculative candidates for `visit`, or null if none exist.
+    pub fn visitSpecPicks(self: *const Engine, visit: usize) ?*const VisitSpecCache.Entry {
+        return self.visit_spec.get(visit);
+    }
+
     /// Ranks speculative router predictions `pred_logits` on the host using `mode` + `bias` + optional
     /// cache-bias penalty and submits the resulting prefetch job for `pred_layer`. Best-effort: drops
     /// any newly latched MLX error on host readback.
@@ -1425,6 +1510,38 @@ pub const Engine = struct {
         comptime mode: PickScore,
         s: mlx.mlx_stream,
         pred_layer: usize,
+        pred_logits: mlx.mlx_array,
+        bias: []const f32,
+        top_k: usize,
+        prefetch_n: u8,
+        prefetch_m: u8,
+    ) void {
+        self.issueRankedPrefetchImpl(mode, s, pred_layer, null, pred_logits, bias, top_k, prefetch_n, prefetch_m);
+    }
+
+    /// `issueRankedPrefetch` addressed by logical `pred_visit` through the active visit schedule: resolves
+    /// `pred_visit -> physical_layer`, records the ranked picks under `pred_visit`, and queues the prefetch.
+    pub fn issueRankedPrefetchVisit(
+        self: *Engine,
+        comptime mode: PickScore,
+        s: mlx.mlx_stream,
+        pred_visit: usize,
+        pred_logits: mlx.mlx_array,
+        bias: []const f32,
+        top_k: usize,
+        prefetch_n: u8,
+        prefetch_m: u8,
+    ) void {
+        const pred_layer = self.visitLayer(pred_visit) orelse return;
+        self.issueRankedPrefetchImpl(mode, s, pred_layer, pred_visit, pred_logits, bias, top_k, prefetch_n, prefetch_m);
+    }
+
+    fn issueRankedPrefetchImpl(
+        self: *Engine,
+        comptime mode: PickScore,
+        s: mlx.mlx_stream,
+        pred_layer: usize,
+        pred_visit: ?usize,
         pred_logits: mlx.mlx_array,
         bias: []const f32,
         top_k: usize,
@@ -1448,7 +1565,11 @@ pub const Engine = struct {
         var cand: [max_rows * cand_max]u16 = undefined;
         var score: [max_rows * cand_max]f32 = undefined;
         for (0..rows) |r| rankPicks(mode, logits[r * e_num ..][0..e_num], bias, pen, cand[r * n ..][0..n], score[r * n ..][0..n]);
-        self.prefetch(@intCast(pred_layer), cand[0 .. rows * n], score[0 .. rows * n], rows, n, prefetch_m);
+        if (pred_visit) |visit| {
+            self.prefetchVisit(visit, cand[0 .. rows * n], score[0 .. rows * n], rows, n, prefetch_m);
+        } else {
+            self.prefetch(@intCast(pred_layer), cand[0 .. rows * n], score[0 .. rows * n], rows, n, prefetch_m);
+        }
     }
 
     fn stopPrefetch(self: *Engine) void {
@@ -1465,6 +1586,12 @@ pub const Engine = struct {
         const pf = self.prefetcher orelse return false;
         if (!self.prefetchable(layer)) return false;
         return pf.nextAffords();
+    }
+
+    /// `canPrefetch` resolved through the active visit schedule (`visitLayer(visit)`).
+    pub fn canPrefetchVisit(self: *const Engine, visit: usize) bool {
+        const layer = self.visitLayer(visit) orelse return false;
+        return self.canPrefetch(layer);
     }
 
     fn smallestExpertBytes(self: *const Engine) u64 {
@@ -1486,10 +1613,21 @@ pub const Engine = struct {
         return state.grouped != null and state.active and !state.borrowed and state.resident_map.ctx == null and state.slabs.len == quant.component_count;
     }
 
-    /// The layers a prediction made `lead` layers ahead can fill.
+    /// The visits/layers a prediction made `lead` steps ahead can fill. Identical to `lead..layers.len` when
+    /// `visit_layers == null`.
     pub fn prefetchTargets(self: *const Engine, lead: usize) usize {
+        const sched = self.visitSchedule();
+        if (sched.visit_layers == null) {
+            var count: usize = 0;
+            for (lead..self.layers.len) |layer| count += @intFromBool(self.prefetchable(@intCast(layer)));
+            return count;
+        }
         var count: usize = 0;
-        for (lead..self.layers.len) |layer| count += @intFromBool(self.prefetchable(@intCast(layer)));
+        const n_visits = sched.visitCount();
+        for (0..n_visits) |v| {
+            const target = sched.lookaheadTarget(v, lead) orelse continue;
+            count += @intFromBool(self.prefetchable(target.layer));
+        }
         return count;
     }
 
@@ -1510,6 +1648,42 @@ pub const Engine = struct {
         pf.tryEnqueue(layer, cand, score, rows, n, m);
     }
 
+    /// Records speculative picks under logical `visit` (when a visit schedule is active) and queues a prefetch job
+    /// for `visitLayer(visit)`.
+    pub fn prefetchVisit(self: *Engine, visit: usize, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) void {
+        const layer = self.visitLayer(visit) orelse return;
+        if (rows == 0 or rows > Prefetcher.rows_max or n == 0 or n > Prefetcher.cand_max or cand.len != rows * n or score.len != cand.len) return;
+        self.visit_spec.record(visit, layer, cand, score, rows, n);
+        if (self.warm_cache_only) return;
+        const pf = self.prefetcher orelse return;
+        if (!self.prefetchable(layer)) return;
+        pf.tryEnqueueForVisit(@intCast(visit), layer, cand, score, rows, n, m);
+    }
+
+    /// Resolves `lookaheadTarget(visit, lead)` and submits `cand`/`score` for the target visit's physical layer,
+    /// returning that physical layer or `null` when no safe lookahead target exists.
+    pub fn prefetchLookahead(self: *Engine, visit: usize, lead: usize, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) ?u16 {
+        const target = self.prefetchLookaheadTarget(visit, lead) orelse return null;
+        self.prefetchVisit(target.visit, cand, score, rows, n, m);
+        return target.layer;
+    }
+
+    /// Submits a prefetch for the lookahead visit `visit + lead` using previously recorded per-visit speculative picks,
+    /// returning the target physical layer or `null` when no target or cached entry exists.
+    pub fn prefetchFromVisitCache(self: *Engine, visit: usize, lead: usize, m: usize) ?u16 {
+        const target = self.prefetchLookaheadTarget(visit, lead) orelse return null;
+        const entry = self.visit_spec.get(target.visit) orelse return null;
+        if (entry.layer != target.layer) return null;
+        if (!self.warm_cache_only) {
+            if (self.prefetcher) |pf| {
+                if (self.prefetchable(target.layer)) {
+                    pf.tryEnqueueForVisit(@intCast(target.visit), target.layer, entry.candidates(), entry.scores(), entry.rows, entry.n, m);
+                }
+            }
+        }
+        return target.layer;
+    }
+
     /// Blocks until no prefetch job reads or writes `layer`'s cache.
     pub fn prefetchPending(self: *const Engine, layer: u16) bool {
         const pf = self.prefetcher orelse return false;
@@ -1519,6 +1693,12 @@ pub const Engine = struct {
     pub fn prefetchWait(self: *Engine, layer: u16) void {
         const pf = self.prefetcher orelse return;
         pf.waitLayer(layer);
+    }
+
+    /// `prefetchWait` resolved through the active visit schedule (`visitLayer(visit)`).
+    pub fn prefetchWaitVisit(self: *Engine, visit: usize) void {
+        const layer = self.visitLayer(visit) orelse return;
+        self.prefetchWait(layer);
     }
 
     /// Blocks until every prefetch job is done.
@@ -4080,13 +4260,11 @@ fn checkMimoExl3Streaming(model_type: []const u8, runtime: bool) !void {
 }
 
 test "MiMo EXL3 streaming CPU geometry ledger and slab ids cross the dense prefix" {
-
     try test_note.needArchs(&.{"mimo2"});
     try checkMimoExl3Streaming("mimo_v2", false);
 }
 
 test "MiMo EXL3 streaming imported slabs warm and reuse different layer rates" {
-
     try test_note.needArchs(&.{"mimo2"});
     try checkMimoExl3Streaming("mimo_v2", true);
 }
@@ -5551,4 +5729,65 @@ test "expert stream bf16_split skips dense prefix and trailing dense layer, impo
         try t.expect(dry_ws.quantOperand(.down_w).ctx != null);
     }
     try t.expectEqual(fills_before, engine.fill_experts_total);
+}
+
+test "expert stream: visit schedule isolates per-visit speculative picks and prefetches repeated layers without thrashing" {
+    const t = std.testing;
+    var pools: OneSlotPools = undefined;
+    try pools.open(t.allocator);
+    defer pools.close();
+    const eng = &pools.eng;
+
+    // Default (visit_layers == null): 1:1 with physical layers, zero visit_spec allocations.
+    try t.expectEqual(@as(?[]u16, null), eng.visit_layers);
+    try t.expectEqual(@as(usize, 0), eng.visit_spec.entries.len);
+    try t.expectEqual(@as(usize, 3), eng.visitCount());
+    try t.expectEqual(@as(?u16, 1), eng.visitLayer(1));
+    try t.expectEqual(@as(?u16, null), eng.visitLayer(3));
+    try t.expectEqual(@as(usize, 2), eng.prefetchTargets(1));
+
+    // Invalid physical layer or > 65536 visits in schedule is refused without mutating state.
+    try expectError(error.InvalidVisitSchedule, eng.setVisitSchedule(&.{ 0, 1, 9 }));
+    const too_many = try t.allocator.alloc(u16, @as(usize, std.math.maxInt(u16)) + 2);
+    defer t.allocator.free(too_many);
+    @memset(too_many, 0);
+    try expectError(error.InvalidVisitSchedule, eng.setVisitSchedule(too_many));
+    try t.expectEqual(@as(?[]u16, null), eng.visit_layers);
+
+    // Install repeated-layer visit schedule: physical layers 1 and 2 each run twice.
+    const sched = [_]u16{ 0, 1, 2, 1, 2 };
+    try eng.setVisitSchedule(&sched);
+    try t.expectEqual(@as(usize, 5), eng.visitCount());
+    try t.expectEqual(@as(?u16, 1), eng.visitLayer(1));
+    try t.expectEqual(@as(?u16, 1), eng.visitLayer(3));
+    try t.expectEqual(@as(usize, 4), eng.prefetchTargets(1));
+    // With lead = 2 only visit 0 -> visit 2 (L2) avoids active-layer collision.
+    try t.expectEqual(@as(usize, 1), eng.prefetchTargets(2));
+
+    // Record distinct speculative picks for L1 pass 0 (visit 1) vs L1 pass 1 (visit 3).
+    eng.recordVisitPicks(1, &.{0}, &.{0.9}, 1, 1);
+    eng.recordVisitPicks(3, &.{2}, &.{0.8}, 1, 1);
+    try t.expectEqualSlices(u16, &.{0}, eng.visitSpecPicks(1).?.candidates());
+    try t.expectEqualSlices(u16, &.{2}, eng.visitSpecPicks(3).?.candidates());
+
+    // Lookahead prefetch from visit 0 loads pass 0's pick (expert 0) into L1;
+    // lookahead from visit 2 loads pass 1's distinct pick (expert 2) into L1.
+    try eng.startPrefetch(PrefetchCredit.unmetered);
+    const l_pass0 = eng.prefetchFromVisitCache(0, 1, 1);
+    try t.expectEqual(@as(?u16, 1), l_pass0);
+    eng.prefetchWaitVisit(1);
+    const gl1 = eng.layers[1].grouped.?;
+    try t.expect(gl1.caches[gl1.groups.groupOf(0)].expert_to_slot[0 - gl1.groups.base[gl1.groups.groupOf(0)]] >= 0);
+
+    const l_pass1 = eng.prefetchFromVisitCache(2, 1, 1);
+    try t.expectEqual(@as(?u16, 1), l_pass1);
+    eng.prefetchWaitVisit(3);
+    try t.expect(gl1.caches[gl1.groups.groupOf(2)].expert_to_slot[2 - gl1.groups.base[gl1.groups.groupOf(2)]] >= 0);
+
+    // Clearing the schedule frees visit_layers & visit_spec cleanly and restores 1:1 behavior.
+    try eng.setVisitSchedule(null);
+    try t.expectEqual(@as(?[]u16, null), eng.visit_layers);
+    try t.expectEqual(@as(usize, 0), eng.visit_spec.entries.len);
+    try t.expectEqual(@as(usize, 3), eng.visitCount());
+    try t.expectEqual(@as(usize, 2), eng.prefetchTargets(1));
 }

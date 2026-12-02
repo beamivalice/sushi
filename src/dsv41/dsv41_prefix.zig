@@ -94,11 +94,13 @@ pub fn reset(m: State) void {
 pub fn stateDigest(m: State, h: *std.crypto.hash.sha2.Sha256, _: mlx.mlx_stream) !void {
     const st = try model.ensureState(m);
     h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, st.n)));
-    const slots = try m.gpa.alloc(store.Slot, dsv41_snapshot.slotCount(m));
+    const base_slots = dsv41_snapshot.slotCount(m);
+    const slots = try m.gpa.alloc(store.Slot, base_slots + st.extra_rings.len);
     defer m.gpa.free(slots);
     @memset(slots, store.nil_slot);
-    try dsv41_snapshot.captureStateShared(m, slots);
+    try dsv41_snapshot.captureStateShared(m, slots[0..base_slots]);
     defer for (slots) |*sl| dsv41_snapshot.freeSlot(sl);
+    if (st.extra_rings.len > 0) try store.captureExtraSlots(st, slots[base_slots..], true, model.stateStream(m));
     for (slots) |sl| for (sl) |a| try restore_dump.feedArray(h, a, m.s);
 }
 
@@ -116,7 +118,13 @@ pub fn handover(self: *pc.HotPrefixCache, m: State, _: mlx.mlx_stream) void {
 /// (the aux and pooled fields mean a QSA history to the cache, so they stay empty). A slot array the
 /// state does not hold is a one-byte placeholder, which keeps every field a real array for the file format.
 pub fn snapshotLayers(m: *const model.Model) usize {
-    return 2 * dsv41_snapshot.slotCount(m);
+    const extra = if (model.currentState(m) catch null) |st| st.extra_rings.len else 0;
+    return 2 * (dsv41_snapshot.slotCount(m) + extra);
+}
+
+/// Snapshot layer count for a config with `extra_layers` pass window rings (0 extra when loop is off).
+pub fn snapshotLayersWithExtra(c: *const cfg_mod.Config, dspark: bool, extra_layers: usize) usize {
+    return 2 * store.slotCountWithExtra(c, dspark, extra_layers);
 }
 
 fn placeholder() mlx.HostArrayRefused!mlx.mlx_array {
@@ -156,11 +164,18 @@ pub fn captureShared(allocator: std.mem.Allocator, m: *model.Model, pos: usize) 
 }
 
 fn captureWith(allocator: std.mem.Allocator, m: *model.Model, pos: usize, share: bool) !transformer.SSMCheckpoint {
-    if ((try model.ensureState(m)).n != pos) return error.Dsv41CachePositionMismatch;
-    const slots = try allocator.alloc(store.Slot, dsv41_snapshot.slotCount(m));
+    const st = try model.ensureState(m);
+    if (st.n != pos) return error.Dsv41CachePositionMismatch;
+    const base_slots = dsv41_snapshot.slotCount(m);
+    const extra = st.extra_rings.len;
+    const slots = try allocator.alloc(store.Slot, base_slots + extra);
     defer allocator.free(slots);
     @memset(slots, store.nil_slot);
-    try if (share) dsv41_snapshot.captureStateShared(m, slots) else dsv41_snapshot.captureState(m, slots);
+    try if (share) dsv41_snapshot.captureStateShared(m, slots[0..base_slots]) else dsv41_snapshot.captureState(m, slots[0..base_slots]);
+    if (extra > 0) {
+        errdefer for (slots[0..base_slots]) |*sl| dsv41_snapshot.freeSlot(sl);
+        try store.captureExtraSlots(st, slots[base_slots..], share, model.stateStream(m));
+    }
     if (m.onEngine()) {
         const ph = m.placeholder orelse try m.ensurePlaceholder();
         return fromSlots(allocator, slots, pos, ph);
@@ -170,6 +185,221 @@ fn captureWith(allocator: std.mem.Allocator, m: *model.Model, pos: usize, share:
     defer host.end();
     mlx.engine.room(&.{1});
     return fromSlots(allocator, slots, pos, null);
+}
+
+/// Captures a `store.State` (backbone rings/stores, DSpark rings, and `extra_rings` when present) directly into an
+/// `SSMCheckpoint` (0 extra layers written when `st.extra_rings.len == 0`).
+pub fn captureStateToCheckpoint(
+    allocator: std.mem.Allocator,
+    st: *const store.State,
+    c: *const cfg_mod.Config,
+    share: bool,
+    placeholder_src: ?mlx.mlx_array,
+    s: mlx.mlx_stream,
+) !transformer.SSMCheckpoint {
+    const base_slots = 2 * c.layers + st.ds.len;
+    const slots = try allocator.alloc(store.Slot, base_slots + st.extra_rings.len);
+    defer allocator.free(slots);
+    @memset(slots, store.nil_slot);
+    {
+        errdefer for (slots) |*sl| dsv41_snapshot.freeSlot(sl);
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        const copy_small = !(mlx.engine.isStream(s) and share);
+        const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+        defer if (owned) |o| o.end();
+        if (mlx.engine.isStream(s) and !share) {
+            const lens = try allocator.alloc(usize, 7 * st.layers.len + st.ds.len);
+            defer allocator.free(lens);
+            @memset(lens, 0);
+            for (st.layers, 0..) |*ls, li| {
+                const of = lens[7 * li ..][0..7];
+                of[0] = store.rowBytes(ls.win.buf.array, ls.win.cap);
+                of[1] = store.rowBytes(ls.pend_kv, store.rowsOf(ls.pend_kv));
+                of[2] = store.rowBytes(ls.pend_gate, store.rowsOf(ls.pend_gate));
+                for ([_]?store.Rows{ ls.comp, ls.idx_k }, 0..) |rows, k| if (rows) |r| {
+                    of[3 + 2 * k] = store.rowBytes(r.buf.array, r.used);
+                    of[4 + 2 * k] = store.rowBytes(r.sbuf.array, r.used);
+                };
+            }
+            for (st.ds, 0..) |r, si| lens[7 * st.layers.len + si] = store.rowBytes(r.buf.array, r.cap);
+            mlx.engine.room(lens);
+        }
+        const evals = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(evals);
+        for (st.layers, 0..) |*ls, li| {
+            const a = &slots[2 * li];
+            if (copy_small) {
+                a[0] = try store.ownedRows(ls.win.buf.array, ls.win.cap, s);
+                a[1] = try store.ownedRows(ls.pend_kv, store.rowsOf(ls.pend_kv), s);
+                a[2] = try store.ownedRows(ls.pend_gate, store.rowsOf(ls.pend_gate), s);
+            } else {
+                try store.shareInto(&a[0], ls.win.buf.array);
+                try store.shareInto(&a[1], ls.pend_kv);
+                try store.shareInto(&a[2], ls.pend_gate);
+            }
+            const b = &slots[2 * li + 1];
+            if (ls.comp) |r| {
+                b[0] = try if (share) store.headRows(r.buf.array, r.used, s) else store.ownedRows(r.buf.array, r.used, s);
+                b[1] = try if (share) store.headRows(r.sbuf.array, r.used, s) else store.ownedRows(r.sbuf.array, r.used, s);
+            }
+            if (ls.idx_k) |r| {
+                b[2] = try if (share) store.headRows(r.buf.array, r.used, s) else store.ownedRows(r.buf.array, r.used, s);
+                b[3] = try if (share) store.headRows(r.sbuf.array, r.used, s) else store.ownedRows(r.sbuf.array, r.used, s);
+            }
+        }
+        for (st.ds, 0..) |r, si| {
+            if (copy_small) {
+                slots[2 * st.layers.len + si][0] = try store.ownedRows(r.buf.array, r.cap, s);
+            } else {
+                try store.shareInto(&slots[2 * st.layers.len + si][0], r.buf.array);
+            }
+        }
+        for (slots[0..base_slots]) |sl| for (sl) |x| if (x.ctx != null) try mlx.check(mlx.mlx_vector_array_append_value(evals, x));
+        try mlx.check(mlx.mlx_eval(evals));
+        if (st.extra_rings.len > 0) try store.captureExtraSlots(st, slots[base_slots..], share, s);
+    }
+    if (placeholder_src != null) return fromSlots(allocator, slots, st.n, placeholder_src);
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    mlx.engine.room(&.{1});
+    return fromSlots(allocator, slots, st.n, null);
+}
+
+fn validateRowSlot(rows_opt: ?store.Rows, buf: mlx.mlx_array, sbuf: mlx.mlx_array, want: usize) !void {
+    const r = rows_opt orelse {
+        if (store.present(buf) or store.present(sbuf)) return error.Dsv41CheckpointMismatch;
+        return;
+    };
+    const used: usize = if (store.present(buf)) store.dim(buf, 0) else 0;
+    if (used != want) return error.Dsv41CheckpointMismatch;
+    if (used == 0) return;
+    const cols: usize = if (r.pack != null) r.width / 2 else r.width;
+    if (store.dim(buf, 1) != cols) return error.Dsv41CheckpointMismatch;
+    if (r.pack) |pk| {
+        if (!store.present(sbuf) or store.dim(sbuf, 0) != used or store.dim(sbuf, 1) != r.width / pk.group) return error.Dsv41CheckpointMismatch;
+    }
+}
+
+fn restoreRowsInto(r: *store.Rows, buf: mlx.mlx_array, sbuf: mlx.mlx_array, want: usize, s: mlx.mlx_stream, on_engine: bool) !void {
+    const used: usize = if (store.present(buf)) store.dim(buf, 0) else 0;
+    if (used != want or (r.pack != null and used > 0 and !store.present(sbuf))) return error.Dsv41CheckpointMismatch;
+    if (used == 0) {
+        r.used = 0;
+        return;
+    }
+    if (on_engine) {
+        try r.reserveFor(@max(r.goal, used), s);
+        const next0 = blk: {
+            var up0 = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(up0);
+            break :blk try r.buf.write(&up0, buf, &.{ 0, 0 }, &.{ store.ci(used), store.ci(store.dim(buf, 1)) }, s);
+        };
+        _ = mlx.mlx_array_free(r.buf.array);
+        r.buf = next0;
+        try next0.landed(s);
+        if (r.pack != null) {
+            const next1 = blk: {
+                var up1 = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(up1);
+                break :blk try r.sbuf.write(&up1, sbuf, &.{ 0, 0 }, &.{ store.ci(used), store.ci(store.dim(sbuf, 1)) }, s);
+            };
+            _ = mlx.mlx_array_free(r.sbuf.array);
+            r.sbuf = next1;
+            try next1.landed(s);
+        }
+        r.used = used;
+        return;
+    }
+    try store.shareBuf(&r.buf, buf, .paged);
+    try store.shareBuf(&r.sbuf, sbuf, .paged);
+    r.used = used;
+    r.cap = used;
+}
+
+/// Restores a `store.State`'s backbone rings, open pooling groups (`pend_kv`/`pend_gate`), row stores
+/// (`comp`/`idx_k`), DSpark rings, and `extra_rings` from an `SSMCheckpoint` produced by `captureStateToCheckpoint`.
+/// Validates every slot's shape and row count before mutating; resets `st` on any mid-restore failure.
+pub fn restoreStateFromCheckpoint(
+    st: *store.State,
+    c: *const cfg_mod.Config,
+    cp: *const transformer.SSMCheckpoint,
+    on_engine: bool,
+    s: mlx.mlx_stream,
+) !void {
+    if (st.layers.len != c.layers) return error.Dsv41CheckpointMismatch;
+    const base_slots = 2 * c.layers + st.ds.len;
+    const total_slots = base_slots + st.extra_rings.len;
+    if (cp.layers.len != 2 * total_slots) return error.Dsv41CheckpointMismatch;
+    const slots = try st.gpa.alloc(store.Slot, total_slots);
+    defer st.gpa.free(slots);
+    for (slots, 0..) |*sl, i| {
+        const lo = cp.layers[2 * i];
+        const hi = cp.layers[2 * i + 1];
+        sl.* = .{ lo.conv_state, lo.ssm_state, hi.conv_state, hi.ssm_state };
+    }
+    for (st.layers, 0..) |*ls, li| {
+        const a = slots[2 * li];
+        const b = slots[2 * li + 1];
+        if (!store.present(a[0]) or store.dim(a[0], 0) != ls.win.cap or store.dim(a[0], 1) != ls.win.width) return error.Dsv41CheckpointMismatch;
+        const r = c.ratios[li];
+        const open_want: usize = if (ls.comp != null and r > 1) cp.pos % r else 0;
+        const pend_n: usize = if (store.present(a[1])) store.rowsOf(a[1]) else 0;
+        const gate_n: usize = if (store.present(a[2])) store.rowsOf(a[2]) else 0;
+        if (pend_n != open_want or gate_n != open_want) return error.Dsv41CheckpointMismatch;
+        if (open_want > 0 and (store.dim(a[1], 1) != c.head_dim or store.dim(a[2], 1) != c.head_dim)) return error.Dsv41CheckpointMismatch;
+        const want_rows: usize = if (r > 0) cp.pos / r else 0;
+        try validateRowSlot(ls.comp, b[0], b[1], want_rows);
+        try validateRowSlot(ls.idx_k, b[2], b[3], want_rows);
+    }
+    for (st.ds, 0..) |*ring, si| {
+        const a = slots[2 * c.layers + si][0];
+        if (!store.present(a) or store.dim(a, 0) != ring.cap or store.dim(a, 1) != ring.width) return error.Dsv41CheckpointMismatch;
+    }
+    for (st.extra_rings, 0..) |*ls, ei| {
+        const a = slots[base_slots + ei][0];
+        if (!store.present(a) or store.dim(a, 0) != ls.win.cap or store.dim(a, 1) != ls.win.width) return error.Dsv41CheckpointMismatch;
+    }
+    const owned = if (on_engine) mlx.engine.widePhase() else null;
+    defer if (owned) |o| o.end();
+    errdefer st.reset();
+    for (st.layers, 0..) |*ls, li| {
+        const a = slots[2 * li];
+        const b = slots[2 * li + 1];
+        const r = c.ratios[li];
+        const want_rows: usize = if (r > 0) cp.pos / r else 0;
+        if (on_engine) {
+            try ls.win.writeAll(a[0], s);
+            ls.win.dt = mlx.mlx_array_dtype(a[0]);
+            if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
+            if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
+            ls.pend_kv = store.none;
+            ls.pend_gate = store.none;
+            if (c.isKvSource(li) and r > 1) {
+                if (store.present(a[1])) {
+                    try store.writeFixed(&ls.pend_kv_buf, a[1], &.{ store.ci(r - 1), store.ci(c.head_dim) }, s);
+                    ls.pend_kv = try store.headRows(ls.pend_kv_buf.?, store.rowsOf(a[1]), s);
+                }
+                if (store.present(a[2])) {
+                    try store.writeFixed(&ls.pend_gate_buf, a[2], &.{ store.ci(r - 1), store.ci(c.head_dim) }, s);
+                    ls.pend_gate = try store.headRows(ls.pend_gate_buf.?, store.rowsOf(a[2]), s);
+                }
+            }
+        } else {
+            try store.shareBuf(&ls.win.buf, a[0], .ring);
+            ls.win.dt = mlx.mlx_array_dtype(a[0]);
+            try store.shareInto(&ls.pend_kv, a[1]);
+            try store.shareInto(&ls.pend_gate, a[2]);
+        }
+        if (ls.comp) |*rows| try restoreRowsInto(rows, b[0], b[1], want_rows, s, on_engine);
+        if (ls.idx_k) |*rows| try restoreRowsInto(rows, b[2], b[3], want_rows, s, on_engine);
+    }
+    for (st.ds, 0..) |*ring, si| {
+        const a = slots[2 * c.layers + si][0];
+        if (on_engine) try ring.writeAll(a, s) else try store.shareBuf(&ring.buf, a, .ring);
+    }
+    if (st.extra_rings.len > 0) try store.restoreExtraSlots(st, slots[base_slots..], on_engine, s);
+    st.n = cp.pos;
 }
 
 /// The checkpoint that takes ownership of the arrays in `slots`, which are freed on a failure.
@@ -203,10 +433,18 @@ fn fromSlots(allocator: std.mem.Allocator, slots: []store.Slot, pos: usize, plac
 
 /// A kept point of the live state as the checkpoint `captureShared` took there, its rows views of the live ones.
 fn captureLive(allocator: std.mem.Allocator, m: *model.Model, p: *const LivePoint) !transformer.SSMCheckpoint {
+    const base_slots = dsv41_snapshot.slotCount(m);
+    if (p.slots.len < base_slots) return error.Dsv41CheckpointMismatch;
     const slots = try allocator.alloc(store.Slot, p.slots.len);
     defer allocator.free(slots);
     @memset(slots, store.nil_slot);
-    try dsv41_snapshot.captureLiveShared(m, p.slots, p.pos, slots);
+    try dsv41_snapshot.captureLiveShared(m, p.slots[0..base_slots], p.pos, slots[0..base_slots]);
+    if (p.slots.len > base_slots) {
+        errdefer for (slots) |*sl| dsv41_snapshot.freeSlot(sl);
+        for (p.slots[base_slots..], slots[base_slots..]) |src, *dst| {
+            for (0..3) |k| try store.shareInto(&dst[k], src[k]);
+        }
+    }
     if (m.onEngine()) {
         const ph = m.placeholder orelse try m.ensurePlaceholder();
         return fromSlots(allocator, slots, p.pos, ph);
@@ -219,15 +457,38 @@ fn captureLive(allocator: std.mem.Allocator, m: *model.Model, p: *const LivePoin
 
 /// Makes the request's state `cp` over the first `cp.pos` of `ids`; the checkpoint's arrays are shared.
 pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []const u32) !void {
-    if (cp.layers.len != snapshotLayers(m)) return error.Dsv41CheckpointMismatch;
-    const slots = try m.gpa.alloc(store.Slot, cp.layers.len / 2);
+    const base_slots = dsv41_snapshot.slotCount(m);
+    if (cp.layers.len < 2 * base_slots or cp.layers.len % 2 != 0) return error.Dsv41CheckpointMismatch;
+    const total_slots = cp.layers.len / 2;
+    const extra = total_slots - base_slots;
+    if (model.currentState(m) catch null) |cur| {
+        if (cur.extra_rings.len > 0 and extra != cur.extra_rings.len) return error.Dsv41CheckpointMismatch;
+    }
+    const slots = try m.gpa.alloc(store.Slot, total_slots);
     defer m.gpa.free(slots);
     for (slots, 0..) |*sl, i| {
         const lo = cp.layers[2 * i];
         const hi = cp.layers[2 * i + 1];
         sl.* = .{ lo.conv_state, lo.ssm_state, hi.conv_state, hi.ssm_state };
     }
-    try dsv41_snapshot.restoreState(m, slots, cp.pos, ids);
+    const expected_cap = m.cfg.window + (if (m.dspark != null) cfg_mod.ring_slack else 0);
+    for (slots[base_slots..]) |sl| {
+        if (!store.present(sl[0]) or store.dim(sl[0], 0) != expected_cap or store.dim(sl[0], 1) != m.cfg.head_dim) {
+            return error.Dsv41CheckpointMismatch;
+        }
+        if (m.onEngine() and mlx.mlx_array_dtype(sl[0]) != m.act) return error.Dsv41CheckpointMismatch;
+    }
+    errdefer dsv41_model.resetState(m);
+    try dsv41_snapshot.restoreState(m, slots[0..base_slots], cp.pos, ids);
+    if (extra > 0) {
+        const st = try model.ensureState(m);
+        const s = model.stateStream(m);
+        if (st.extra_rings.len == 0) {
+            try st.initExtraRings(extra, expected_cap, m.cfg.head_dim, mlx.mlx_array_dtype(slots[base_slots][0]), s);
+            if (m.onEngine()) try store.ensureFixedOwners(st, &m.cfg, m.act, m.dspark != null, s);
+        }
+        try store.restoreExtraSlots(st, slots[base_slots..], m.onEngine(), s);
+    }
 }
 
 /// Restore points a finished request keeps in RAM beside its live state: the deepest few, a point's fixed arrays only.
@@ -309,7 +570,8 @@ pub const Live = struct {
     /// On Cooler with pre-allocated `Points` slots, copies into a free slot instead of retaining references to live
     /// state arrays or allocating from the pool.
     pub fn keep(self: *Live, allocator: std.mem.Allocator, m: *model.Model, cp: *const transformer.SSMCheckpoint, disk_id: ?u64) !void {
-        const n_slots = dsv41_snapshot.slotCount(m);
+        const extra = if (model.currentState(m) catch null) |st| st.extra_rings.len else 0;
+        const n_slots = dsv41_snapshot.slotCount(m) + extra;
         if (cp.layers.len != 2 * n_slots) return error.Dsv41CheckpointMismatch;
         const slots = try self.preparePointSlot(allocator, n_slots, cp.pos);
         errdefer {
@@ -349,7 +611,7 @@ pub const Live = struct {
     pub fn keepRestoredFromState(self: *Live, allocator: std.mem.Allocator, m: *model.Model, pos: usize, disk_id: ?u64) !void {
         const st = try model.ensureState(m);
         if (st.n != pos) return error.Dsv41CachePositionMismatch;
-        const slots = try self.preparePointSlot(allocator, dsv41_snapshot.slotCount(m), pos);
+        const slots = try self.preparePointSlot(allocator, dsv41_snapshot.slotCount(m) + st.extra_rings.len, pos);
         errdefer {
             for (slots) |*sl| dsv41_snapshot.freeSlot(sl);
             allocator.free(slots);
@@ -427,9 +689,24 @@ pub const Live = struct {
     /// point, which its retry rolls back to again and a handover flushes.
     pub fn rollback(self: *Live, allocator: std.mem.Allocator, m: *model.Model, idx: usize, prompt: []const u32) !void {
         const p = self.points.items[idx];
+        const base_slots = dsv41_snapshot.slotCount(m);
+        const st = if ((try model.liveSlot(m)).*) |*s| s else return error.Dsv41NoLiveState;
+        if (p.slots.len != base_slots + st.extra_rings.len) return error.Dsv41CheckpointMismatch;
+        for (st.extra_rings, p.slots[base_slots..]) |*ls, sl| {
+            if (!store.present(sl[0]) or store.dim(sl[0], 0) != ls.win.cap or store.dim(sl[0], 1) != ls.win.width) {
+                return error.Dsv41CheckpointMismatch;
+            }
+            if (m.onEngine() and mlx.mlx_array_dtype(sl[0]) != ls.win.dt) return error.Dsv41CheckpointMismatch;
+        }
         const kept = try allocator.dupe(u32, self.tokens[0..p.pos]);
         errdefer allocator.free(kept);
-        try dsv41_snapshot.rollbackState(m, p.slots, p.pos, prompt);
+        {
+            errdefer dsv41_model.resetState(m);
+            try dsv41_snapshot.rollbackState(m, p.slots[0..base_slots], p.pos, prompt);
+            if (p.slots.len > base_slots) {
+                try store.rollbackExtraSlots(st, p.slots[base_slots..], m.onEngine(), model.stateStream(m));
+            }
+        }
         self.dropPointsPast(allocator, p.pos);
         allocator.free(self.tokens);
         self.tokens = kept;
@@ -450,7 +727,7 @@ pub fn markRows(cache: *transformer.KVCache, s: mlx.mlx_stream) !void {
     transformer.resetKVEntry(e);
     // A slot's cache takes the engine's KV scheme whatever the pack says, and a quantized entry owns six buffers.
     const slots = [_]*mlx_pages.InPlace{ &e.keys, &e.values, &e.keys_scales, &e.keys_biases, &e.values_scales, &e.values_biases };
-    for (slots[0 .. if (cache.config.scheme == .off) 2 else 6]) |slot| {
+    for (slots[0..if (cache.config.scheme == .off) 2 else 6]) |slot| {
         slot.deinit();
         const zeros = blk: {
             var made = mlx.mlx_array_new();
@@ -514,9 +791,14 @@ pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *transformer.Trunk, 
 /// Gives the SSD tier this model's split of its restore points.
 /// On Cooler, marks `points_hold_state = true` so commits persist without allocating `[1, 1, n, 1]` row marker arrays.
 pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, disk: *kv_disk_cache.DiskTier) !void {
+    return setDiskGrownSpecWithExtra(allocator, config, disk, 0);
+}
+
+/// `setDiskGrownSpec` with `extra_layers` pass window rings (0 extra when loop is off).
+pub fn setDiskGrownSpecWithExtra(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, disk: *kv_disk_cache.DiskTier, extra_layers: usize) !void {
     if (@import("../cooler_side.zig").onEngine(config)) disk.points_hold_state = true;
     const c = config.dsv41 orelse return;
-    const divs = try rowDivisors(allocator, &c, config.drafterOn());
+    const divs = try rowDivisorsWithExtra(allocator, &c, config.drafterOn(), extra_layers);
     defer allocator.free(divs);
     try disk.setGrownSpec(row_span, divs, c.stateBytesPerToken());
 }
@@ -531,13 +813,25 @@ pub fn reserveRequest(m: State, prompt: usize, max_tokens: u64, past_end: u64) !
 /// SSD bytes one cached token adds to an entry: its rows once, and its share of the fixed arrays of the restore
 /// point on each `row_span`.
 pub fn diskBytesPerToken(c: *const @import("dsv41_config.zig").Config, dspark: bool) u64 {
-    return c.stateBytesPerToken() +| (c.stateFixedBytes(dspark) +| row_span - 1) / row_span;
+    return diskBytesPerTokenWithExtra(c, dspark, 0);
+}
+
+/// `diskBytesPerToken` including `extra_layers` pass window rings (bit-exact identical when `extra_layers == 0`).
+pub fn diskBytesPerTokenWithExtra(c: *const @import("dsv41_config.zig").Config, dspark: bool, extra_layers: usize) u64 {
+    const slack: u64 = if (dspark) cfg_mod.ring_slack else 0;
+    const extra_fixed: u64 = @as(u64, extra_layers) *| (@as(u64, c.window) +| slack) *| @as(u64, c.head_dim) *| 2;
+    return c.stateBytesPerToken() +| (c.stateFixedBytes(dspark) +| extra_fixed +| row_span - 1) / row_span;
 }
 
 /// The SSD tier's split of this model's restore points (`kv_disk_cache.GrownSpec`): per snapshot layer the tokens
 /// per row of the rows it holds, 0 for a layer of fixed arrays. Caller frees.
 pub fn rowDivisors(allocator: std.mem.Allocator, c: *const @import("dsv41_config.zig").Config, dspark: bool) ![]u32 {
-    const divs = try allocator.alloc(u32, 2 * store.slotCountFor(c, dspark));
+    return rowDivisorsWithExtra(allocator, c, dspark, 0);
+}
+
+/// `rowDivisors` including `extra_layers` pass window rings (fixed arrays, divisor 0; bit-exact identical when `extra_layers == 0`).
+pub fn rowDivisorsWithExtra(allocator: std.mem.Allocator, c: *const @import("dsv41_config.zig").Config, dspark: bool, extra_layers: usize) ![]u32 {
+    const divs = try allocator.alloc(u32, 2 * store.slotCountWithExtra(c, dspark, extra_layers));
     @memset(divs, 0);
     for (0..c.layers) |li| {
         const r = store.rowRatios(c, li);
@@ -547,9 +841,28 @@ pub fn rowDivisors(allocator: std.mem.Allocator, c: *const @import("dsv41_config
     return divs;
 }
 
+/// Looped-decoder prefix-cache namespace salt: default (`depth <= 1 and digest == 0`) leaves keys bit-exact
+/// unchanged so stock non-loop boots keep their existing SSD/RAM namespace.
+pub const LoopKey = struct {
+    digest: u64 = 0,
+    depth: u32 = 1,
+    cd_omega_bits: u32 = 0,
+    cd_ref: u8 = 0,
+
+    pub fn active(self: LoopKey) bool {
+        return self.depth > 1 or self.digest != 0;
+    }
+};
+
 /// The SSD namespace of a loaded DeepSeek model: `layoutKey` over the boot's arms, TP world size, and the expert drop list it names,
 /// and the Engram token map it runs (the pack's `engram_token_map.json` or the built-in one): every Engram row reads it.
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, model_dir: []const u8, xfm: *transformer.Trunk) !?[]u8 {
+    return diskLayoutKeyWithLoop(allocator, config, model_dir, xfm, .{});
+}
+
+/// `diskLayoutKey` salted with `loop_key` so looped and stock prefix entries never collide on SSD/RAM.
+/// Bit-exact identical to `diskLayoutKey` when `loop_key.depth <= 1 and loop_key.digest == 0`.
+pub fn diskLayoutKeyWithLoop(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, model_dir: []const u8, xfm: *transformer.Trunk, loop_key: LoopKey) !?[]u8 {
     var drop: ?expert_usage.Drop = if (config.drop_expert == 0) null else try expert_usage.load(allocator, model_dir, config.expertDropRequest());
     defer if (drop) |*d| d.deinit();
     const m = xfm.arch_state.dsv41.model.?;
@@ -560,7 +873,7 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
         pl.size
     else
         1;
-    const key = try layoutKey(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.expertCacheBias(), tp_world_size);
+    const key = try layoutKeyWithLoop(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.expertCacheBias(), tp_world_size, loop_key);
     if (m.token_map.len == 0) return key;
     defer allocator.free(key);
     return try std.fmt.allocPrint(allocator, "{s}-map{x:0>16}", .{ key, std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(m.token_map)) });
@@ -574,6 +887,11 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
 /// kernel paths, so each world size keeps its own `-tp<N>` namespace (dsv41 state is replicated across ranks, not rank-sharded). A single-node boot with
 /// none of these keeps `namespaceTag`.
 pub fn layoutKey(allocator: std.mem.Allocator, dspark: bool, attn_nax: bool, fused: bool, dspark_exact: bool, drop: ?*const expert_usage.Drop, pick_tolerance: f32, hc_mix_nax: bool, cache_bias: f32, tp_world_size: u32) ![]u8 {
+    return layoutKeyWithLoop(allocator, dspark, attn_nax, fused, dspark_exact, drop, pick_tolerance, hc_mix_nax, cache_bias, tp_world_size, .{});
+}
+
+/// `layoutKey` salted with `loop_key`. Bit-exact identical to `layoutKey` when `loop_key.depth <= 1 and loop_key.digest == 0`.
+pub fn layoutKeyWithLoop(allocator: std.mem.Allocator, dspark: bool, attn_nax: bool, fused: bool, dspark_exact: bool, drop: ?*const expert_usage.Drop, pick_tolerance: f32, hc_mix_nax: bool, cache_bias: f32, tp_world_size: u32, loop_key: LoopKey) ![]u8 {
     var key = std.ArrayList(u8).empty;
     errdefer key.deinit(allocator);
     try key.appendSlice(allocator, namespaceTag(dspark));
@@ -585,6 +903,12 @@ pub fn layoutKey(allocator: std.mem.Allocator, dspark: bool, attn_nax: bool, fus
     if (pick_tolerance > 0) try key.print(allocator, "-pick{x:0>8}", .{@as(u32, @bitCast(pick_tolerance))});
     if (cache_bias > 0) try key.print(allocator, "-cbias{x:0>8}", .{@as(u32, @bitCast(cache_bias))});
     if (tp_world_size > 1) try key.print(allocator, "-tp{d}", .{tp_world_size});
+    if (loop_key.active()) {
+        try key.print(allocator, "-loop{x:0>16}-T{d}", .{ loop_key.digest, loop_key.depth });
+        if (loop_key.cd_omega_bits != 0 or loop_key.cd_ref != 0) {
+            try key.print(allocator, "-cd{x:0>8}-r{d}", .{ loop_key.cd_omega_bits, loop_key.cd_ref });
+        }
+    }
     return key.toOwnedSlice(allocator);
 }
 
@@ -632,9 +956,18 @@ const Into = struct {
     fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: @import("../prefix_vfs_tensors.zig").Named) anyerror!?[]u8 {
         const self: *Into = @ptrCast(@alignCast(ctx));
         if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) return null;
-        if (li >= self.counts.len) return self.fail(error.Dsv41CheckpointMismatch);
+        const base_snap = 2 * dsv41_snapshot.slotCount(self.m);
+        if (li < base_snap) {
+            if (li >= self.counts.len) return self.fail(error.Dsv41CheckpointMismatch);
+            const out = dsv41_snapshot.restoreDest(self.m, li, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
+            self.counts[li][field] += @intCast(t.shape[0]);
+            return out;
+        }
+        const st = (model.currentState(self.m) catch |e| return self.fail(e)) orelse return self.fail(error.Dsv41CheckpointMismatch);
+        const ei = li - base_snap;
+        if (ei >= st.restore_extra_counts.len) return self.fail(error.Dsv41CheckpointMismatch);
         const out = dsv41_snapshot.restoreDest(self.m, li, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
-        self.counts[li][field] += @intCast(t.shape[0]);
+        st.restore_extra_counts[ei][field] += @intCast(t.shape[0]);
         return out;
     }
 
@@ -654,7 +987,18 @@ fn planDiskInto(d: *kv_disk_cache.DiskTier, m: State, idx: usize, pos: u32, into
 /// The state stands at the point `job` read, over `ids` (`restoreEnd`).
 fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, job: *kv_disk_cache.DiskTier.PointJob, into: *const Into, ids: []const u32) !void {
     try d.endPoint(job, target_cache, model.stateStream(m));
-    try dsv41_snapshot.restoreEnd(m, job.pos, ids, into.counts[0..snapshotLayers(m)]);
+    const base_snap = 2 * dsv41_snapshot.slotCount(m);
+    const st = (try model.currentState(m)) orelse return error.Dsv41NoLiveState;
+    if (st.extra_rings.len == 0) {
+        try dsv41_snapshot.restoreEnd(m, job.pos, ids, into.counts[0..base_snap]);
+        return;
+    }
+    const total = base_snap + st.restore_extra_counts.len;
+    const all_counts = try m.gpa.alloc([2]usize, total);
+    defer m.gpa.free(all_counts);
+    @memcpy(all_counts[0..base_snap], into.counts[0..base_snap]);
+    @memcpy(all_counts[base_snap..], st.restore_extra_counts);
+    try dsv41_snapshot.restoreEnd(m, job.pos, ids, all_counts);
 }
 
 /// Entry `idx`'s point at `pos` read whole into `m`'s state, which then stands at it.
@@ -1214,4 +1558,308 @@ test "dsv41 Live.preparePointSlot preserves rollback anchor when open and writeT
     writeThroughDsv41(&hc, &dummy_model, &dummy_cache, &.{ 1, 2 }, false, .{}, &.{}, .chunk);
     try testing.expectEqual(@as(?kv_disk_cache.RestoredRows, null), hc.commit_restored);
     try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
+}
+
+test "diskLayoutKeyWithLoop: bit-exact invariant when loop is off and strictly distinct across (digest, depth, omega, ref)" {
+    const a = testing.allocator;
+    const tp = @import("../tp.zig");
+    const saved_planned = tp.planned_size;
+    defer tp.planned_size = saved_planned;
+    tp.planned_size = 1;
+
+    var mdl: dsv41_model.Model = undefined;
+    mdl.attn_nax = true;
+    mdl.fused = true;
+    mdl.dspark_exact = true;
+    mdl.hc_mix_nax = true;
+    mdl.token_map = &.{};
+
+    var xfm: transformer.Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.arch_state.dsv41.model = &mdl;
+    const cfg: @import("../model.zig").ModelConfig = .{ .model_type = "deepseek_v41" };
+
+    const stock = (try diskLayoutKey(a, &cfg, "", &xfm)).?;
+    defer a.free(stock);
+    const default_loop = (try diskLayoutKeyWithLoop(a, &cfg, "", &xfm, .{})).?;
+    defer a.free(default_loop);
+    const depth0 = (try diskLayoutKeyWithLoop(a, &cfg, "", &xfm, .{ .digest = 0, .depth = 0, .cd_omega_bits = 0x3f800000, .cd_ref = 1 })).?;
+    defer a.free(depth0);
+    try testing.expectEqualStrings(stock, default_loop);
+    try testing.expectEqualStrings(stock, depth0);
+
+    // Active loop variants: every distinct (digest, depth, cd_omega_bits, cd_ref) yields a distinct key.
+    const variants = [_]LoopKey{
+        .{ .digest = 0x1111, .depth = 1 }, // control adapter at depth 1
+        .{ .digest = 0x1111, .depth = 2 },
+        .{ .digest = 0x1111, .depth = 3 },
+        .{ .digest = 0x2222, .depth = 2 },
+        .{ .digest = 0x1111, .depth = 2, .cd_omega_bits = 0x3f800000, .cd_ref = 0 },
+        .{ .digest = 0x1111, .depth = 2, .cd_omega_bits = 0x40000000, .cd_ref = 0 },
+        .{ .digest = 0x1111, .depth = 2, .cd_omega_bits = 0x3f800000, .cd_ref = 1 },
+        .{ .digest = 0x1111, .depth = 2, .cd_omega_bits = 0, .cd_ref = 1 },
+    };
+    var keys: [variants.len][]u8 = undefined;
+    var made: usize = 0;
+    defer for (keys[0..made]) |k| a.free(k);
+    for (variants, 0..) |lk, i| {
+        keys[i] = (try diskLayoutKeyWithLoop(a, &cfg, "", &xfm, lk)).?;
+        made += 1;
+        try testing.expect(!std.mem.eql(u8, stock, keys[i]));
+    }
+    for (keys, 0..) |x, i| {
+        for (keys[i + 1 ..]) |y| try testing.expect(!std.mem.eql(u8, x, y));
+    }
+
+    // rowDivisorsWithExtra and diskBytesPerTokenWithExtra stay bit-exact when extra_layers == 0.
+    var dcfg: cfg_mod.Config = .{ .layers = 2, .window = 8, .head_dim = 4, .kv_sources = 0b01 };
+    dcfg.ratios[0] = 4;
+    dcfg.ratios[1] = 1;
+    const divs0 = try rowDivisors(a, &dcfg, false);
+    defer a.free(divs0);
+    const divs_zero = try rowDivisorsWithExtra(a, &dcfg, false, 0);
+    defer a.free(divs_zero);
+    const divs_two = try rowDivisorsWithExtra(a, &dcfg, false, 2);
+    defer a.free(divs_two);
+    try testing.expectEqualSlices(u32, divs0, divs_zero);
+    try testing.expectEqual(divs0.len + 4, divs_two.len);
+    try testing.expectEqualSlices(u32, &.{ 0, 0, 0, 0 }, divs_two[divs0.len..]);
+    try testing.expectEqual(diskBytesPerToken(&dcfg, false), diskBytesPerTokenWithExtra(&dcfg, false, 0));
+    try testing.expect(diskBytesPerTokenWithExtra(&dcfg, false, 2) >= diskBytesPerToken(&dcfg, false));
+}
+
+test "dsv41 prefix: extra_rings checkpoint persist/restore round-trip and zero extra layers when loop is off" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var c: cfg_mod.Config = .{ .layers = 2, .window = 4, .head_dim = 4, .kv_sources = 0, .index_sources = 0 };
+    c.ratios[0] = 1;
+    c.ratios[1] = 1;
+
+    const layers = try testing.allocator.alloc(store.LState, 2);
+    layers[0] = .{ .win = try store.Ring.init(c.window, c.head_dim, .float32, s) };
+    layers[1] = .{ .win = try store.Ring.init(c.window, c.head_dim, .float32, s) };
+    var st: store.State = .{ .gpa = testing.allocator, .layers = layers, .n = 3 };
+    defer st.deinit();
+
+    // Non-loop: 0 extra layers in SSMCheckpoint.
+    var cp0 = try captureStateToCheckpoint(testing.allocator, &st, &c, false, null, s);
+    defer cp0.deinit(testing.allocator);
+    try testing.expectEqual(snapshotLayersWithExtra(&c, false, 0), cp0.layers.len);
+
+    // Looped: attach 2 extra rings with distinct payloads, persist to SSMCheckpoint, overwrite state, and restore.
+    try st.initExtraRings(2, c.window, c.head_dim, .float32, s);
+    const writeF32 = struct {
+        fn run(ring: *store.Ring, start: f32, stream: mlx.mlx_stream) !void {
+            var vals: [16]f32 = undefined;
+            for (&vals, 0..) |*v, i| v.* = start + @as(f32, @floatFromInt(i));
+            const src = blk: {
+                const host = mlx.engine.enter(stream);
+                defer host.end();
+                break :blk try mlx.newData(&vals, &[_]c_int{ 4, 4 }, .float32);
+            };
+            defer _ = mlx.mlx_array_free(src);
+            try ring.writeAll(src, stream);
+        }
+    }.run;
+    const readF32 = struct {
+        fn run(ring: *const store.Ring, stream: mlx.mlx_stream) ![16]f32 {
+            var sc = store.Scope.plain(testing.allocator, stream);
+            defer sc.deinit();
+            const v = try ring.read(&sc, 0, ring.cap);
+            const cont = try sc.contiguous(v);
+            try mlx.check(mlx.mlx_array_eval(cont));
+            var out: [16]f32 = undefined;
+            @memcpy(&out, (mlx.mlx_array_data_float32(cont) orelse return error.HostRead)[0..16]);
+            return out;
+        }
+    }.run;
+
+    try writeF32(&st.layers[0].win, 10.0, s);
+    try writeF32(&st.layers[1].win, 20.0, s);
+    try writeF32(&st.extra_rings[0].win, 110.0, s);
+    try writeF32(&st.extra_rings[1].win, 220.0, s);
+
+    var cp_loop = try captureStateToCheckpoint(testing.allocator, &st, &c, false, null, s);
+    defer cp_loop.deinit(testing.allocator);
+    try testing.expectEqual(snapshotLayersWithExtra(&c, false, 2), cp_loop.layers.len);
+    // Non-loop checkpoint must not restore into a looped state.
+    try testing.expectError(error.Dsv41CheckpointMismatch, restoreStateFromCheckpoint(&st, &c, &cp0, true, s));
+
+    // Overwrite all rings and reset position, then restore from cp_loop.
+    try writeF32(&st.layers[0].win, 0.0, s);
+    try writeF32(&st.layers[1].win, 0.0, s);
+    try writeF32(&st.extra_rings[0].win, 0.0, s);
+    try writeF32(&st.extra_rings[1].win, 0.0, s);
+    st.n = 0;
+
+    try restoreStateFromCheckpoint(&st, &c, &cp_loop, true, s);
+    try testing.expectEqual(@as(usize, 3), st.n);
+    try testing.expectEqual(@as(f32, 10.0), (try readF32(&st.layers[0].win, s))[0]);
+    try testing.expectEqual(@as(f32, 20.0), (try readF32(&st.layers[1].win, s))[0]);
+    try testing.expectEqual(@as(f32, 110.0), (try readF32(&st.extra_rings[0].win, s))[0]);
+    try testing.expectEqual(@as(f32, 220.0), (try readF32(&st.extra_rings[1].win, s))[0]);
+    try testing.expectEqual(@as(f32, 235.0), (try readF32(&st.extra_rings[1].win, s))[15]);
+
+    // Fresh-state looped `restore()` (m.dec_state == null) initializes extra_rings and rejects malformed extra slots atomically.
+    var mdl: dsv41_model.Model = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = c,
+        .on_engine = true,
+        .act = .float32,
+        .qat_on = false,
+        .embed = undefined,
+        .head = undefined,
+        .norm = store.none,
+        .layers = &.{},
+        .rope_plain = undefined,
+        .rope_yarn = undefined,
+    };
+    defer if (mdl.dec_state) |*ds| ds.deinit();
+    const ids = [_]u32{ 11, 22, 33 };
+    try restore(&mdl, &cp_loop, &ids);
+    try testing.expect(mdl.dec_state != null);
+    try testing.expectEqual(@as(usize, 3), mdl.dec_state.?.n);
+    try testing.expectEqual(@as(usize, 2), mdl.dec_state.?.extra_rings.len);
+    try testing.expectEqual(@as(f32, 110.0), (try readF32(&mdl.dec_state.?.extra_rings[0].win, s))[0]);
+    try testing.expectEqual(@as(f32, 220.0), (try readF32(&mdl.dec_state.?.extra_rings[1].win, s))[0]);
+
+    // Malformed extra slot shape is rejected BEFORE mutating existing state.
+    var bad_ring = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bad_ring);
+    try mlx.check(mlx.mlx_zeros(&bad_ring, &[_]c_int{ 2, 4 }, 2, .float32, s));
+    var bad_layers = try testing.allocator.dupe(transformer.SSMCacheEntrySnapshot, cp_loop.layers);
+    defer testing.allocator.free(bad_layers);
+    bad_layers[2 * (2 * c.layers)].conv_state = bad_ring;
+    const bad_cp: transformer.SSMCheckpoint = .{ .pos = 1, .layers = bad_layers };
+    try testing.expectError(error.Dsv41CheckpointMismatch, restore(&mdl, &bad_cp, &ids));
+    try testing.expectEqual(@as(usize, 3), mdl.dec_state.?.n);
+    try testing.expectEqual(@as(f32, 110.0), (try readF32(&mdl.dec_state.?.extra_rings[0].win, s))[0]);
+
+    // Live.rollback rejects mismatched extra slot count before mutating live state.
+    var live: Live = .{};
+    defer live.deinit(testing.allocator);
+    live.tokens = try testing.allocator.dupe(u32, &ids);
+    const short_slots = try testing.allocator.alloc(store.Slot, 2 * c.layers);
+    @memset(short_slots, store.nil_slot);
+    try live.points.append(testing.allocator, .{ .pos = 1, .slots = short_slots });
+    try testing.expectError(error.Dsv41CheckpointMismatch, live.rollback(testing.allocator, &mdl, 0, &ids));
+    try testing.expectEqual(@as(usize, 3), mdl.dec_state.?.n);
+}
+
+test "dsv41 prefix: captureStateToCheckpoint and restoreStateFromCheckpoint preserve comp, idx_k, pend_kv, pend_gate, and extra_rings" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var c: cfg_mod.Config = .{
+        .layers = 2,
+        .window = 4,
+        .head_dim = 4,
+        .index_head_dim = 4,
+        .kv_sources = 0b01,
+        .index_sources = 0b01,
+    };
+    c.ratios[0] = 4;
+    c.ratios[1] = 1;
+
+    const layers = try testing.allocator.alloc(store.LState, 2);
+    layers[0] = .{
+        .win = try store.Ring.init(c.window, c.head_dim, .float32, s),
+        .comp = .{ .width = c.head_dim, .dtype = .float32, .pack = null },
+        .idx_k = .{ .width = c.index_head_dim, .dtype = .float32, .pack = null },
+    };
+    layers[1] = .{ .win = try store.Ring.init(c.window, c.head_dim, .float32, s) };
+    var st: store.State = .{ .gpa = testing.allocator, .layers = layers, .n = 5 };
+    defer st.deinit();
+    try st.initExtraRings(1, c.window, c.head_dim, .float32, s);
+    try store.reserveState(&st, &c, .float32, false, true, 8, s);
+
+    // Populate comp (1 row for pos=5, r=4), idx_k (1 row), pend_kv/pend_gate (1 row = 5 % 4), and extra_rings[0].
+    const makeRow = struct {
+        fn run(vals: [4]f32, stream: mlx.mlx_stream) !mlx.mlx_array {
+            const host = mlx.engine.enter(stream);
+            defer host.end();
+            return try mlx.newData(&vals, &[_]c_int{ 1, 4 }, .float32);
+        }
+    }.run;
+    {
+        var sc = store.Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+        const comp_row = try makeRow(.{ 1.5, 2.5, 3.5, 4.5 }, s);
+        defer _ = mlx.mlx_array_free(comp_row);
+        const idx_row = try makeRow(.{ 5.5, 6.5, 7.5, 8.5 }, s);
+        defer _ = mlx.mlx_array_free(idx_row);
+        try st.layers[0].comp.?.append(&sc, comp_row);
+        try st.layers[0].idx_k.?.append(&sc, idx_row);
+    }
+    {
+        const pk = try makeRow(.{ 9.25, 10.25, 11.25, 12.25 }, s);
+        defer _ = mlx.mlx_array_free(pk);
+        const pg = try makeRow(.{ 13.75, 14.75, 15.75, 16.75 }, s);
+        defer _ = mlx.mlx_array_free(pg);
+        try store.writeFixed(&st.layers[0].pend_kv_buf, pk, &.{ 3, 4 }, s);
+        try store.writeFixed(&st.layers[0].pend_gate_buf, pg, &.{ 3, 4 }, s);
+        st.layers[0].pend_kv = try store.headRows(st.layers[0].pend_kv_buf.?, 1, s);
+        st.layers[0].pend_gate = try store.headRows(st.layers[0].pend_gate_buf.?, 1, s);
+    }
+    {
+        var ev: [16]f32 = undefined;
+        for (&ev, 0..) |*v, i| v.* = 50.0 + @as(f32, @floatFromInt(i));
+        const src = blk: {
+            const host = mlx.engine.enter(s);
+            defer host.end();
+            break :blk try mlx.newData(&ev, &[_]c_int{ 4, 4 }, .float32);
+        };
+        defer _ = mlx.mlx_array_free(src);
+        try st.extra_rings[0].win.writeAll(src, s);
+    }
+
+    var cp = try captureStateToCheckpoint(testing.allocator, &st, &c, false, null, s);
+    defer cp.deinit(testing.allocator);
+
+    // Wipe state completely, then restore and verify comp, idx_k, pend_kv, pend_gate, and extra_rings[0].
+    st.reset();
+    try testing.expectEqual(@as(usize, 0), st.n);
+    try testing.expectEqual(@as(usize, 0), st.layers[0].comp.?.used);
+    try testing.expectEqual(@as(usize, 0), st.layers[0].idx_k.?.used);
+    try testing.expect(st.layers[0].pend_kv.ctx == null);
+
+    try restoreStateFromCheckpoint(&st, &c, &cp, true, s);
+    try testing.expectEqual(@as(usize, 5), st.n);
+    try testing.expectEqual(@as(usize, 1), st.layers[0].comp.?.used);
+    try testing.expectEqual(@as(usize, 1), st.layers[0].idx_k.?.used);
+    try testing.expectEqual(@as(usize, 1), store.rowsOf(st.layers[0].pend_kv));
+    try testing.expectEqual(@as(usize, 1), store.rowsOf(st.layers[0].pend_gate));
+
+    const readFirst4 = struct {
+        fn run(arr: mlx.mlx_array, stream: mlx.mlx_stream) ![4]f32 {
+            var sc = store.Scope.plain(testing.allocator, stream);
+            defer sc.deinit();
+            const cont = try sc.contiguous(arr);
+            try mlx.check(mlx.mlx_array_eval(cont));
+            var out: [4]f32 = undefined;
+            @memcpy(&out, (mlx.mlx_array_data_float32(cont) orelse return error.HostRead)[0..4]);
+            return out;
+        }
+    }.run;
+    {
+        var sc = store.Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+        try testing.expectEqualSlices(f32, &.{ 1.5, 2.5, 3.5, 4.5 }, &(try readFirst4(try st.layers[0].comp.?.rows(&sc, 1), s)));
+        try testing.expectEqualSlices(f32, &.{ 5.5, 6.5, 7.5, 8.5 }, &(try readFirst4(try st.layers[0].idx_k.?.rows(&sc, 1), s)));
+    }
+    try testing.expectEqualSlices(f32, &.{ 9.25, 10.25, 11.25, 12.25 }, &(try readFirst4(st.layers[0].pend_kv, s)));
+    try testing.expectEqualSlices(f32, &.{ 13.75, 14.75, 15.75, 16.75 }, &(try readFirst4(st.layers[0].pend_gate, s)));
+    try testing.expectEqualSlices(f32, &.{ 50.0, 51.0, 52.0, 53.0 }, &(try readFirst4(st.extra_rings[0].win.buf.array, s)));
 }

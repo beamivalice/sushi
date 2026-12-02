@@ -336,6 +336,12 @@ pub const Verify = struct {
     /// A pooling compressor's rows from its open group's first token on, as the chunk left them before it cut a new group.
     pend_kv: []A,
     pend_gate: []A,
+    /// Matching snapshots for `State.extra_rings` when `extra_rings.len > 0` (empty = 0 extra allocs when loop is off).
+    extra_rings: []LState = &.{},
+    extra_comp_used: []usize = &.{},
+    extra_idx_used: []usize = &.{},
+    extra_pend_kv: []A = &.{},
+    extra_pend_gate: []A = &.{},
     mh: A = none,
     /// True once `finishVerifyJoined` / `commitMain` has overwritten a wrapped slot in `st.ds` (which has cap `window`
     /// with no slack), so `abortVerifyReq` must fall back to `resetState` rather than returning stale stage rows.
@@ -346,21 +352,35 @@ pub const Verify = struct {
 /// buffers with zero pool allocations and keep live state buffers `sole`.
 pub const Points = struct {
     cap: usize,
+    gpa: ?std.mem.Allocator = null,
     slots: [point_slots]PointSlot = @splat(.{}),
 
     pub const PointSlot = struct {
         /// Per layer: `[win, pend_kv, pend_gate]`.
         layers: [cfg_mod.max_layers][3]?A = @splat(@splat(null)),
+        /// Per extra pass ring (`State.extra_rings`): `[win, pend_kv, pend_gate]`, heap-allocated only when `extra_rings.len > 0`.
+        extra_rings: [][3]?A = &.{},
         /// Per DSpark stage: stage window ring.
         ds: [cfg_mod.max_targets]?A = @splat(null),
 
-        fn deinit(self: *PointSlot, n_layers: usize, n_ds: usize) void {
+        fn deinitExtra(self: *PointSlot, gpa: ?std.mem.Allocator) void {
+            if (self.extra_rings.len == 0) return;
+            for (self.extra_rings) |*row| fixed_ring.freeSlice(row);
+            if (gpa) |a| a.free(self.extra_rings);
+            self.extra_rings = &.{};
+        }
+
+        fn deinit(self: *PointSlot, gpa: ?std.mem.Allocator, n_layers: usize, n_ds: usize) void {
             for (self.layers[0..n_layers]) |*row| fixed_ring.freeSlice(row);
+            self.deinitExtra(gpa);
             fixed_ring.freeSlice(self.ds[0..n_ds]);
         }
 
         fn isFree(self: *const PointSlot, n_layers: usize, n_ds: usize) !bool {
             for (self.layers[0..n_layers]) |row| for (row) |x| if (x) |a| {
+                if (!try mlx.engine.sole(a)) return false;
+            };
+            for (self.extra_rings) |row| for (row) |x| if (x) |a| {
                 if (!try mlx.engine.sole(a)) return false;
             };
             for (self.ds[0..n_ds]) |x| if (x) |a| {
@@ -371,7 +391,7 @@ pub const Points = struct {
     };
 
     pub fn deinit(self: *Points, n_layers: usize, n_ds: usize) void {
-        for (self.slots[0..self.cap]) |*sl| sl.deinit(n_layers, n_ds);
+        for (self.slots[0..self.cap]) |*sl| sl.deinit(self.gpa, n_layers, n_ds);
     }
 
     pub fn allocSlot(self: *Points, n_layers: usize, n_ds: usize) !usize {
@@ -411,6 +431,10 @@ pub const State = struct {
     n: usize = 0,
     reach: usize = 0,
     layers: []LState,
+    /// Heap-allocated extra window rings for looped passes (q >= 1); empty when loop is off (0 extra allocs).
+    extra_rings: []LState = &.{},
+    /// Per-extra-ring SSD restore row counts (`2 * extra_rings.len`), allocated only when `extra_rings.len > 0`.
+    restore_extra_counts: [][2]usize = &.{},
     /// The request's compressed token ids (Engram look-back).
     hist: std.ArrayList(u32) = .empty,
     /// Per DSpark stage: the window of the main stream's keys for the committed positions.
@@ -432,14 +456,209 @@ pub const State = struct {
     /// Rank 0 restored/rolled back this state since its last forward; the next TP forward syncs Rank 1+.
     tp_sync_needed: bool = false,
 
+    /// Allocates `count` heap-owned pass window rings (`extra_rings`) for looped passes `q >= 1` using `self.gpa`.
+    /// When `count == 0`, releases any existing extra rings and performs zero allocations.
+    pub fn initExtraRings(self: *State, count: usize, cap: usize, width: usize, dt: mlx.mlx_dtype, s: S) !void {
+        self.deinitExtraRings();
+        if (count == 0) return;
+        const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+        defer if (owned) |o| o.end();
+        const rings = try self.gpa.alloc(LState, count);
+        var made: usize = 0;
+        errdefer {
+            for (rings[0..made]) |*l| l.deinit();
+            self.gpa.free(rings);
+        }
+        const counts = try self.gpa.alloc([2]usize, 2 * count);
+        errdefer self.gpa.free(counts);
+        @memset(counts, .{ 0, 0 });
+        for (rings) |*l| {
+            l.* = .{ .win = try Ring.init(cap, width, dt, s) };
+            made += 1;
+        }
+        self.extra_rings = rings;
+        self.restore_extra_counts = counts;
+    }
+
+    /// Frees `extra_rings` and any associated extra point/restore buffers cleanly using `self.gpa`.
+    pub fn deinitExtraRings(self: *State) void {
+        if (self.points) |pts| {
+            const pa = pts.gpa orelse self.gpa;
+            for (pts.slots[0..pts.cap]) |*sl| sl.deinitExtra(pa);
+        }
+        if (self.restore_extra_counts.len != 0) {
+            self.gpa.free(self.restore_extra_counts);
+            self.restore_extra_counts = &.{};
+        }
+        if (self.extra_rings.len != 0) {
+            for (self.extra_rings) |*l| l.deinit();
+            self.gpa.free(self.extra_rings);
+            self.extra_rings = &.{};
+        }
+    }
+
+    /// Clears dynamic per-request fields on `extra_rings` while keeping their pre-allocated ring buffers.
+    pub fn resetExtraRings(self: *State) void {
+        for (self.extra_rings) |*ls| {
+            if (ls.comp) |*r| r.truncate(0);
+            if (ls.idx_k) |*r| r.truncate(0);
+            if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
+            if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
+            ls.pend_kv = none;
+            ls.pend_gate = none;
+        }
+        if (self.restore_extra_counts.len != 0) @memset(self.restore_extra_counts, .{ 0, 0 });
+    }
+
+    /// Resets per-request state fields in place (backbone layers and `extra_rings`), keeping buffer allocations.
+    pub fn reset(self: *State) void {
+        self.dropVerify();
+        self.n = 0;
+        self.owner = 0;
+        self.main_lazy = false;
+        self.bound_fresh = false;
+        self.hist.clearRetainingCapacity();
+        for (self.layers) |*ls| {
+            if (ls.comp) |*r| r.truncate(0);
+            if (ls.idx_k) |*r| r.truncate(0);
+            if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
+            if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
+            ls.pend_kv = none;
+            ls.pend_gate = none;
+        }
+        self.resetExtraRings();
+    }
+
+    /// Swaps pass `q >= 1` window ring `extra_idx` into `self.layers[backbone_layer].win` (pair with `defer`
+    /// swap-back so MLA attention never branches on `extra_rings` and backbone `comp`/`idx_k`/`pend_*` stay untouched).
+    pub fn swapPassRing(self: *State, backbone_layer: usize, extra_idx: usize) void {
+        std.debug.assert(backbone_layer < self.layers.len);
+        std.debug.assert(extra_idx < self.extra_rings.len);
+        std.mem.swap(Ring, &self.layers[backbone_layer].win, &self.extra_rings[extra_idx].win);
+    }
+
+    /// Snapshots `extra_rings` onto an open `Verify` handle so DSpark verify rollback restores pass `q >= 1`
+    /// rings identically to backbone rings. No-op with 0 allocations when `extra_rings.len == 0`.
+    pub fn initVerifyExtra(self: *State, s: S) !void {
+        const v = &(self.verify orelse return error.Dsv41NoVerify);
+        const n = self.extra_rings.len;
+        if (n == 0 or v.extra_rings.len != 0) return;
+        const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+        defer if (owned) |o| o.end();
+        if (mlx.engine.isStream(s)) {
+            const lens = try self.gpa.alloc(usize, 3 * n);
+            defer self.gpa.free(lens);
+            for (self.extra_rings, 0..) |*ls, i| {
+                const of = lens[3 * i ..][0..3];
+                of[0] = rowBytes(ls.win.buf.array, ls.win.cap);
+                of[1] = rowBytes(ls.pend_kv, rowsOf(ls.pend_kv));
+                of[2] = rowBytes(ls.pend_gate, rowsOf(ls.pend_gate));
+            }
+            mlx.engine.room(lens);
+        }
+        const rings = try self.gpa.alloc(LState, n);
+        var made: usize = 0;
+        errdefer {
+            for (rings[0..made]) |*l| l.deinit();
+            self.gpa.free(rings);
+        }
+        const comp_used = try self.gpa.alloc(usize, n);
+        errdefer self.gpa.free(comp_used);
+        const idx_used = try self.gpa.alloc(usize, n);
+        errdefer self.gpa.free(idx_used);
+        const pend_kv = try self.gpa.alloc(A, n);
+        errdefer self.gpa.free(pend_kv);
+        const pend_gate = try self.gpa.alloc(A, n);
+        errdefer self.gpa.free(pend_gate);
+        @memset(pend_kv, none);
+        @memset(pend_gate, none);
+        var p_made: usize = 0;
+        errdefer {
+            for (pend_kv[0..p_made]) |a| if (a.ctx != null) {
+                _ = mlx.mlx_array_free(a);
+            };
+            for (pend_gate[0..p_made]) |a| if (a.ctx != null) {
+                _ = mlx.mlx_array_free(a);
+            };
+        }
+        for (self.extra_rings, 0..) |*ls, i| {
+            var snap = try Ring.init(ls.win.cap, ls.win.width, ls.win.dt, s);
+            errdefer snap.deinit();
+            if (mlx.engine.isStream(s)) {
+                try snap.writeAll(ls.win.buf.array, s);
+            } else {
+                const copy = try ownedRows(ls.win.buf.array, ls.win.cap, s);
+                errdefer _ = mlx.mlx_array_free(copy);
+                try mlx.check(mlx.mlx_array_eval(copy));
+                snap.replace(copy);
+            }
+            rings[i] = .{ .win = snap };
+            made += 1;
+            comp_used[i] = if (ls.comp) |r| r.used else 0;
+            idx_used[i] = if (ls.idx_k) |r| r.used else 0;
+            pend_kv[i] = try ownedRows(ls.pend_kv, rowsOf(ls.pend_kv), s);
+            pend_gate[i] = try ownedRows(ls.pend_gate, rowsOf(ls.pend_gate), s);
+            p_made += 1;
+        }
+        v.extra_rings = rings;
+        v.extra_comp_used = comp_used;
+        v.extra_idx_used = idx_used;
+        v.extra_pend_kv = pend_kv;
+        v.extra_pend_gate = pend_gate;
+    }
+
+    /// Restores `extra_rings` from the open `Verify` snapshot (`initVerifyExtra`). No-op when `extra_rings.len == 0`.
+    pub fn rollbackVerifyExtra(self: *State, s: S) !void {
+        const v = &(self.verify orelse return error.Dsv41NoVerify);
+        const n = self.extra_rings.len;
+        if (n == 0) return;
+        if (v.extra_rings.len != n or v.extra_comp_used.len != n or v.extra_idx_used.len != n or v.extra_pend_kv.len != n or v.extra_pend_gate.len != n) {
+            return error.Dsv41CheckpointMismatch;
+        }
+        for (self.extra_rings, v.extra_rings, 0..) |*ls, *snap, i| {
+            if (mlx.engine.isStream(s)) {
+                try ls.win.writeAll(snap.win.buf.array, s);
+            } else {
+                try shareBuf(&ls.win.buf, snap.win.buf.array, .ring);
+            }
+            ls.win.dt = snap.win.dt;
+            if (ls.comp) |*r| r.used = v.extra_comp_used[i];
+            if (ls.idx_k) |*r| r.used = v.extra_idx_used[i];
+            if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
+            if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
+            ls.pend_kv = none;
+            ls.pend_gate = none;
+            if (present(v.extra_pend_kv[i])) {
+                if (mlx.engine.isStream(s) and ls.pend_kv_buf != null) {
+                    const bs = mlx.getShape(ls.pend_kv_buf.?);
+                    try writeFixed(&ls.pend_kv_buf, v.extra_pend_kv[i], &.{ bs[0], bs[1] }, s);
+                    ls.pend_kv = try headRows(ls.pend_kv_buf.?, rowsOf(v.extra_pend_kv[i]), s);
+                } else {
+                    try shareInto(&ls.pend_kv, v.extra_pend_kv[i]);
+                }
+            }
+            if (present(v.extra_pend_gate[i])) {
+                if (mlx.engine.isStream(s) and ls.pend_gate_buf != null) {
+                    const bs = mlx.getShape(ls.pend_gate_buf.?);
+                    try writeFixed(&ls.pend_gate_buf, v.extra_pend_gate[i], &.{ bs[0], bs[1] }, s);
+                    ls.pend_gate = try headRows(ls.pend_gate_buf.?, rowsOf(v.extra_pend_gate[i]), s);
+                } else {
+                    try shareInto(&ls.pend_gate, v.extra_pend_gate[i]);
+                }
+            }
+        }
+    }
+
     pub fn deinit(self: *State) void {
         const nl = self.layers.len;
         const n_ds = self.ds.len;
+        self.dropVerify();
         if (self.points) |pts| {
             pts.deinit(nl, n_ds);
             self.gpa.destroy(pts);
             self.points = null;
         }
+        self.deinitExtraRings();
         fixed_ring.freeSlice(self.verify_pend_kv[0..nl]);
         fixed_ring.freeSlice(self.verify_pend_gate[0..nl]);
         fixed_ring.freeOne(&self.verify_mh);
@@ -449,7 +668,6 @@ pub const State = struct {
         for (self.ds) |*r| r.deinit();
         self.gpa.free(self.ds);
         self.hist.deinit(self.gpa);
-        self.dropVerify();
     }
 
     pub fn dropVerify(self: *State) void {
@@ -460,6 +678,18 @@ pub const State = struct {
         for (v.pend_gate) |x| if (x.ctx != null) {
             _ = mlx.mlx_array_free(x);
         };
+        for (v.extra_rings) |*l| l.deinit();
+        if (v.extra_rings.len != 0) self.gpa.free(v.extra_rings);
+        for (v.extra_pend_kv) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
+        for (v.extra_pend_gate) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
+        if (v.extra_comp_used.len != 0) self.gpa.free(v.extra_comp_used);
+        if (v.extra_idx_used.len != 0) self.gpa.free(v.extra_idx_used);
+        if (v.extra_pend_kv.len != 0) self.gpa.free(v.extra_pend_kv);
+        if (v.extra_pend_gate.len != 0) self.gpa.free(v.extra_pend_gate);
         if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
         self.gpa.free(v.comp_used);
         self.gpa.free(v.idx_used);
@@ -483,6 +713,11 @@ pub fn stateBytes(st: *const State) u64 {
         if (l.comp) |r| bytes += arrayBytes(r.buf.array) + arrayBytes(r.sbuf.array);
         if (l.idx_k) |r| bytes += arrayBytes(r.buf.array) + arrayBytes(r.sbuf.array);
     }
+    for (st.extra_rings) |*l| {
+        bytes += arrayBytes(l.win.buf.array) + arrayBytes(l.pend_kv) + arrayBytes(l.pend_gate);
+        if (l.comp) |r| bytes += arrayBytes(r.buf.array) + arrayBytes(r.sbuf.array);
+        if (l.idx_k) |r| bytes += arrayBytes(r.buf.array) + arrayBytes(r.sbuf.array);
+    }
     for (st.ds) |r| bytes += arrayBytes(r.buf.array);
     return bytes;
 }
@@ -500,6 +735,13 @@ pub fn heldBytes(st: *const State) u64 {
         bytes += held(l.pend_kv_buf orelse l.pend_kv);
         bytes += held(l.pend_gate_buf orelse l.pend_gate);
     }
+    for (st.extra_rings) |*l| {
+        bytes += held(l.win.buf.array);
+        if (l.comp) |r| bytes += held(r.buf.array) + held(r.sbuf.array);
+        if (l.idx_k) |r| bytes += held(r.buf.array) + held(r.sbuf.array);
+        bytes += held(l.pend_kv_buf orelse l.pend_kv);
+        bytes += held(l.pend_gate_buf orelse l.pend_gate);
+    }
     for (st.ds) |r| bytes += held(r.buf.array);
     for (st.verify_pend_kv[0..st.layers.len], st.verify_pend_gate[0..st.layers.len]) |kv, gate| {
         if (kv) |a| bytes += held(a);
@@ -512,6 +754,9 @@ pub fn heldBytes(st: *const State) u64 {
     };
     if (st.points) |pts| for (pts.slots[0..pts.cap]) |*slot| {
         for (slot.layers[0..st.layers.len]) |row| for (row) |x| if (x) |a| {
+            bytes += held(a);
+        };
+        for (slot.extra_rings) |row| for (row) |x| if (x) |a| {
             bytes += held(a);
         };
         for (slot.ds[0..st.ds.len]) |x| if (x) |a| {
@@ -677,6 +922,11 @@ pub fn slotCountFor(c: *const cfg_mod.Config, dspark: bool) usize {
     return 2 * c.layers + (if (dspark) c.n_mtp else 0);
 }
 
+/// `slotCount` including `extra_layers` pass window rings (0 extra when loop is off).
+pub fn slotCountWithExtra(c: *const cfg_mod.Config, dspark: bool, extra_layers: usize) usize {
+    return slotCountFor(c, dspark) + extra_layers;
+}
+
 /// Ensures `st` has every fixed owner (`pend_kv_buf`, `pend_gate_buf`, `verify_*`, `Points` slots) and row stores
 /// sized for a request reaching `reach` tokens. Enters `widePhase()` on Cooler so persistent owner allocations pass a
 /// closed pool cleanly.
@@ -734,7 +984,7 @@ pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtyp
     }
     if (st.points == null) {
         const pts = try st.gpa.create(Points);
-        pts.* = .{ .cap = point_slots };
+        pts.* = .{ .cap = point_slots, .gpa = st.gpa };
         errdefer {
             pts.deinit(c.layers, st.ds.len);
             st.gpa.destroy(pts);
@@ -754,15 +1004,32 @@ pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtyp
         }
         st.points = pts;
     }
+    if (st.extra_rings.len > 0) if (st.points) |pts| {
+        const pa = pts.gpa orelse st.gpa;
+        pts.gpa = pa;
+        for (pts.slots[0..pts.cap]) |*slot| {
+            if (slot.extra_rings.len == st.extra_rings.len) continue;
+            slot.deinitExtra(pa);
+            const extra = try pa.alloc([3]?A, st.extra_rings.len);
+            @memset(extra, .{ null, null, null });
+            slot.extra_rings = extra;
+            errdefer slot.deinitExtra(pa);
+            for (st.extra_rings, 0..) |*ls, ei| {
+                slot.extra_rings[ei][0] = (try mlx_pages.ringBuffer(&.{ ci(ls.win.cap), ci(ls.win.width) }, ls.win.dt, s)).array;
+            }
+        }
+    };
 }
 
-/// Copies the small state (`win`, `pend_kv`, `pend_gate`, `ds`) of `st` into an unused `Points` slot on `st` and
-/// returns refcounted handles in `out` (`slotCountFor` slots, `nil_slot`-initialized by caller).
+/// Copies the small state (`win`, `pend_kv`, `pend_gate`, `ds`, and `extra_rings` when present) of `st` into an
+/// unused `Points` slot on `st` and returns refcounted handles in `out` (`slotCountWithExtra` slots, `nil_slot`-initialized).
 pub fn captureFixedSlot(st: *State, c: *const cfg_mod.Config, s: S, out: []Slot) !void {
-    if (out.len < 2 * c.layers + st.ds.len) return error.Dsv41CheckpointMismatch;
+    const base = 2 * c.layers + st.ds.len;
+    if (out.len < base + st.extra_rings.len) return error.Dsv41CheckpointMismatch;
     const pts = st.points orelse return error.Dsv41NoPointSlots;
     const slot_idx = try pts.allocSlot(c.layers, st.ds.len);
     const slot = &pts.slots[slot_idx];
+    if (st.extra_rings.len > 0 and slot.extra_rings.len != st.extra_rings.len) return error.Dsv41CheckpointMismatch;
     errdefer for (out) |*sl| for (sl) |*x| {
         if (x.ctx != null) _ = mlx.mlx_array_free(x.*);
         x.* = none;
@@ -789,15 +1056,21 @@ pub fn captureFixedSlot(st: *State, c: *const cfg_mod.Config, s: S, out: []Slot)
         try writeFixed(&slot.ds[si], ring.buf.array, &.{ ci(ring.cap), ci(ring.width) }, s);
         try shareInto(&out[2 * c.layers + si][0], slot.ds[si].?);
     }
+    for (st.extra_rings, 0..) |*ls, ei| {
+        try writeFixed(&slot.extra_rings[ei][0], ls.win.buf.array, &.{ ci(ls.win.cap), ci(ls.win.width) }, s);
+        try shareInto(&out[base + ei][0], slot.extra_rings[ei][0].?);
+    }
 }
 
-/// Copies `slots` (an SSM checkpoint's small arrays `[win, pend_kv, pend_gate, ds]`) into an unused `Points` slot on
-/// `st`, returning refcounted views into that slot in `out` so the source arrays can be released immediately.
+/// Copies `slots` (an SSM checkpoint's small arrays `[win, pend_kv, pend_gate, ds, extra_rings]`) into an unused
+/// `Points` slot on `st`, returning refcounted views into that slot in `out` so the source arrays can be released immediately.
 pub fn copyCheckpointIntoFixedSlot(st: *State, c: *const cfg_mod.Config, src_slots: []const Slot, s: S, out: []Slot) !void {
-    if (src_slots.len < 2 * c.layers + st.ds.len or out.len < 2 * c.layers + st.ds.len) return error.Dsv41CheckpointMismatch;
+    const base = 2 * c.layers + st.ds.len;
+    if (src_slots.len < base + st.extra_rings.len or out.len < base + st.extra_rings.len) return error.Dsv41CheckpointMismatch;
     const pts = st.points orelse return error.Dsv41NoPointSlots;
     const slot_idx = try pts.allocSlot(c.layers, st.ds.len);
     const slot = &pts.slots[slot_idx];
+    if (st.extra_rings.len > 0 and slot.extra_rings.len != st.extra_rings.len) return error.Dsv41CheckpointMismatch;
     errdefer for (out) |*sl| for (sl) |*x| {
         if (x.ctx != null) _ = mlx.mlx_array_free(x.*);
         x.* = none;
@@ -829,31 +1102,101 @@ pub fn copyCheckpointIntoFixedSlot(st: *State, c: *const cfg_mod.Config, src_slo
         try writeFixed(&slot.ds[si], src_d, &.{ ci(c.window), ci(c.head_dim) }, s);
         try shareInto(&out[2 * c.layers + si][0], slot.ds[si].?);
     }
+    for (st.extra_rings, 0..) |*ls, ei| {
+        const src_e = src_slots[base + ei][0];
+        if (!present(src_e)) return error.Dsv41CheckpointMismatch;
+        try writeFixed(&slot.extra_rings[ei][0], src_e, &.{ ci(ls.win.cap), ci(ls.win.width) }, s);
+        try shareInto(&out[base + ei][0], slot.extra_rings[ei][0].?);
+    }
+}
+
+/// Captures `st.extra_rings` into `out_extra` (`nil_slot`-initialized, length `st.extra_rings.len`).
+/// No-op with 0 allocations when `st.extra_rings.len == 0`.
+pub fn captureExtraSlots(st: *const State, out_extra: []Slot, share: bool, s: S) !void {
+    if (out_extra.len != st.extra_rings.len) return error.Dsv41CheckpointMismatch;
+    if (st.extra_rings.len == 0) return;
+    errdefer for (out_extra) |*sl| for (sl) |*x| {
+        if (x.ctx != null) _ = mlx.mlx_array_free(x.*);
+        x.* = none;
+    };
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const copy_small = !(mlx.engine.isStream(s) and share);
+    const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned) |o| o.end();
+    if (mlx.engine.isStream(s) and !share) {
+        const lens = try st.gpa.alloc(usize, 3 * st.extra_rings.len);
+        defer st.gpa.free(lens);
+        for (st.extra_rings, 0..) |*ls, i| {
+            const of = lens[3 * i ..][0..3];
+            of[0] = rowBytes(ls.win.buf.array, ls.win.cap);
+            of[1] = rowBytes(ls.pend_kv, rowsOf(ls.pend_kv));
+            of[2] = rowBytes(ls.pend_gate, rowsOf(ls.pend_gate));
+        }
+        mlx.engine.room(lens);
+    }
+    const evals = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(evals);
+    for (st.extra_rings, out_extra) |*ls, *sl| {
+        if (copy_small) {
+            sl[0] = try ownedRows(ls.win.buf.array, ls.win.cap, s);
+            sl[1] = try ownedRows(ls.pend_kv, rowsOf(ls.pend_kv), s);
+            sl[2] = try ownedRows(ls.pend_gate, rowsOf(ls.pend_gate), s);
+        } else {
+            try shareInto(&sl[0], ls.win.buf.array);
+            try shareInto(&sl[1], ls.pend_kv);
+            try shareInto(&sl[2], ls.pend_gate);
+        }
+        for (sl.*) |x| if (x.ctx != null) try mlx.check(mlx.mlx_vector_array_append_value(evals, x));
+    }
+    try mlx.check(mlx.mlx_eval(evals));
+}
+
+/// Restores `st.extra_rings` from `src_extra` (length `st.extra_rings.len`). Atomic validation before mutating.
+pub fn restoreExtraSlots(st: *State, src_extra: []const Slot, on_engine: bool, s: S) !void {
+    if (src_extra.len != st.extra_rings.len) return error.Dsv41CheckpointMismatch;
+    if (st.extra_rings.len == 0) return;
+    for (st.extra_rings, src_extra) |*ls, sl| {
+        if (!present(sl[0]) or dim(sl[0], 0) != ls.win.cap or dim(sl[0], 1) != ls.win.width) return error.Dsv41CheckpointMismatch;
+    }
+    for (st.extra_rings, src_extra) |*ls, sl| {
+        if (on_engine) {
+            try ls.win.writeAll(sl[0], s);
+        } else {
+            try shareBuf(&ls.win.buf, sl[0], .ring);
+        }
+        ls.win.dt = mlx.mlx_array_dtype(sl[0]);
+        if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
+        if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
+        ls.pend_kv = none;
+        ls.pend_gate = none;
+        if (present(sl[1])) try shareInto(&ls.pend_kv, sl[1]);
+        if (present(sl[2])) try shareInto(&ls.pend_gate, sl[2]);
+    }
+}
+
+/// Rolls back `st.extra_rings` to `src_extra` (a live restore point's extra window rings).
+pub fn rollbackExtraSlots(st: *State, src_extra: []const Slot, on_engine: bool, s: S) !void {
+    return restoreExtraSlots(st, src_extra, on_engine, s);
 }
 
 /// Empties `st` in place for `restoreBegin`: keeps all ring/row/point/fixed allocations so a subsequent
 /// `DiskTier.beginPoint` writes into `st`'s own buffers with zero pool asks.
 pub fn emptyForRestore(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, on_engine: bool, pos: usize, s: S) !void {
-    st.dropVerify();
-    st.n = 0;
-    st.owner = 0;
-    st.main_lazy = false;
-    st.bound_fresh = false;
-    st.hist.clearRetainingCapacity();
-    for (st.layers) |*ls| {
-        if (ls.comp) |*r| r.truncate(0);
-        if (ls.idx_k) |*r| r.truncate(0);
-        if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
-        if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
-        ls.pend_kv = none;
-        ls.pend_gate = none;
-    }
+    st.reset();
     const need_reach = @max(pos, st.reach);
     try reserveState(st, c, act, has_dspark, on_engine, need_reach, s);
     // Replace any shared live rings so hostWritable writes into sole buffers.
     const owned = mlx.engine.widePhase();
     defer owned.end();
     for (st.layers) |*ls| {
+        if (!try mlx.engine.sole(ls.win.buf.array)) {
+            const fresh = try mlx_pages.ringBuffer(&.{ ci(ls.win.cap), ci(ls.win.width) }, ls.win.dt, s);
+            ls.win.deinit();
+            ls.win.buf = fresh;
+        }
+    }
+    for (st.extra_rings) |*ls| {
         if (!try mlx.engine.sole(ls.win.buf.array)) {
             const fresh = try mlx_pages.ringBuffer(&.{ ci(ls.win.cap), ci(ls.win.width) }, ls.win.dt, s);
             ls.win.deinit();
@@ -872,7 +1215,8 @@ pub fn emptyForRestore(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype,
 /// Target slice inside `st` for `DiskTier.beginPoint` at snapshot layer `snap_li`, `field` (`0` conv / `1` ssm),
 /// starting at `row`, with element `dtype` and `shape`. Zero pool asks.
 pub fn restoreDest(st: *State, c: *const cfg_mod.Config, snap_li: usize, field: u1, row: usize, dtype: mlx.mlx_dtype, shape: []const c_int) ![]u8 {
-    if (shape.len != 2 or shape[0] < 0 or shape[1] < 0 or snap_li >= 2 * (2 * c.layers + st.ds.len)) return error.Dsv41CheckpointMismatch;
+    const base_slots = 2 * c.layers + st.ds.len;
+    if (shape.len != 2 or shape[0] < 0 or shape[1] < 0 or snap_li >= 2 * (base_slots + st.extra_rings.len)) return error.Dsv41CheckpointMismatch;
     const slot_idx = snap_li / 2;
     const half = snap_li % 2;
     const k = 2 * half + @as(usize, field);
@@ -902,12 +1246,25 @@ pub fn restoreDest(st: *State, c: *const cfg_mod.Config, snap_li: usize, field: 
                 else => unreachable,
             }
         }
-    } else {
+    } else if (slot_idx < base_slots) {
         const si = slot_idx - 2 * c.layers;
         if (k != 0) return error.Dsv41CheckpointMismatch;
         whole = true;
         exact_rows = true;
         block = st.ds[si].buf.array;
+    } else {
+        const ei = slot_idx - base_slots;
+        const ls = &st.extra_rings[ei];
+        whole = true;
+        switch (k) {
+            0 => {
+                block = ls.win.buf.array;
+                exact_rows = true;
+            },
+            1 => block = ls.pend_kv_buf,
+            2 => block = ls.pend_gate_buf,
+            else => return error.Dsv41CheckpointMismatch,
+        }
     }
     const b = block orelse return error.Dsv41CheckpointMismatch;
     if (b.ctx == null) return error.Dsv41CheckpointMismatch;
@@ -927,9 +1284,10 @@ pub fn restoreDest(st: *State, c: *const cfg_mod.Config, snap_li: usize, field: 
 /// Validates every tensor field written by `DiskTier.beginPoint` and advances `st.n = pos`, populating `st.hist`
 /// and setting open pooling group views (`pend_kv`/`pend_gate`) + row store `.used` counts.
 pub fn restoreEnd(st: *State, c: *const cfg_mod.Config, has_hash: bool, compress_id_ctx: anytype, comptime compressFn: fn (@TypeOf(compress_id_ctx), u32) u32, pos: usize, ids: []const u32, counts: []const [2]usize, s: S) !void {
-    const n_slots = 2 * c.layers + st.ds.len;
+    const base_slots = 2 * c.layers + st.ds.len;
+    const n_slots = base_slots + st.extra_rings.len;
     if (ids.len < pos or counts.len != 2 * n_slots) return error.Dsv41CheckpointMismatch;
-    // Validate every layer and stage count before mutating any state so a mismatch leaves `st` untouched.
+    // Validate every layer, stage, and extra ring count before mutating any state so a mismatch leaves `st` untouched.
     for (st.layers, 0..) |*ls, li| {
         const a0 = counts[4 * li];
         const a1 = counts[4 * li + 1];
@@ -953,6 +1311,11 @@ pub fn restoreEnd(st: *State, c: *const cfg_mod.Config, has_hash: bool, compress
         const d0 = counts[2 * (2 * c.layers + si)];
         const d1 = counts[2 * (2 * c.layers + si) + 1];
         if (d0[0] != ring.cap or d0[1] != 0 or d1[0] != 0 or d1[1] != 0) return error.Dsv41CheckpointMismatch;
+    }
+    for (st.extra_rings, 0..) |*ls, ei| {
+        const e0 = counts[2 * (base_slots + ei)];
+        const e1 = counts[2 * (base_slots + ei) + 1];
+        if (e0[0] != ls.win.cap or e0[1] != 0 or e1[0] != 0 or e1[1] != 0) return error.Dsv41CheckpointMismatch;
     }
     if (has_hash) try st.hist.ensureTotalCapacity(st.gpa, pos);
     var pend_kv: [cfg_mod.max_layers]A = @splat(none);
@@ -1345,4 +1708,180 @@ test "dsv41 store: PassFixed decouples 16 joined slots from 32-row narrow buffer
     try testing.expectEqual(@as(usize, 16), pf.urows.len);
     try testing.expectEqual(@as(usize, 16), pf.cand_i32.len);
     try testing.expectEqual(@as(usize, 16), pf.cand_bool.len);
+}
+
+fn readRingF32(sc: *Scope, ring: *const Ring, out: []f32) !void {
+    const view = try ring.read(sc, 0, ring.cap);
+    const cont = try sc.contiguous(view);
+    try mlx.check(mlx.mlx_array_eval(cont));
+    const got = (mlx.mlx_array_data_float32(cont) orelse return error.HostRead)[0..out.len];
+    @memcpy(out, got);
+}
+
+fn writeRingConstF32(ring: *Ring, base: f32, s: S) !void {
+    var vals: [16]f32 = undefined;
+    const total = ring.cap * ring.width;
+    for (0..total) |i| vals[i] = base + @as(f32, @floatFromInt(i));
+    const src = blk: {
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        break :blk try mlx.newData(vals[0..total].ptr, &[_]c_int{ ci(ring.cap), ci(ring.width) }, .float32);
+    };
+    defer _ = mlx.mlx_array_free(src);
+    try ring.writeAll(src, s);
+}
+
+test "dsv41 store: extra_rings init, swapPassRing, Verify rollback, Points snapshot/restore, and zero-alloc when off" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var c: cfg_mod.Config = .{
+        .layers = 2,
+        .window = 4,
+        .head_dim = 4,
+        .kv_sources = 0,
+        .index_sources = 0,
+    };
+    c.ratios[0] = 1;
+    c.ratios[1] = 1;
+
+    const layers = try testing.allocator.alloc(LState, 2);
+    layers[0] = .{ .win = try Ring.init(c.window, c.head_dim, .float32, s) };
+    layers[1] = .{ .win = try Ring.init(c.window, c.head_dim, .float32, s) };
+    var st: State = .{ .gpa = testing.allocator, .layers = layers };
+    defer st.deinit();
+
+    // Loop OFF (extra_layers == 0): zero extra allocations and identical bytes.
+    const bytes_before = stateBytes(&st);
+    try st.initExtraRings(0, c.window, c.head_dim, .float32, s);
+    try testing.expectEqual(@as(usize, 0), st.extra_rings.len);
+    try testing.expectEqual(@as(usize, 0), st.restore_extra_counts.len);
+    try testing.expectEqual(bytes_before, stateBytes(&st));
+    try ensureFixedOwners(&st, &c, .float32, false, s);
+    try testing.expectEqual(@as(usize, 0), st.points.?.slots[0].extra_rings.len);
+
+    // Loop ON: allocate 2 extra pass rings and verify bytes accounting and Points extra_rings allocation.
+    try st.initExtraRings(2, c.window, c.head_dim, .float32, s);
+    try testing.expectEqual(@as(usize, 2), st.extra_rings.len);
+    try testing.expect(stateBytes(&st) > bytes_before);
+    try ensureFixedOwners(&st, &c, .float32, false, s);
+    try testing.expectEqual(@as(usize, 2), st.points.?.slots[0].extra_rings.len);
+
+    // Distinct payloads in backbone layer 1 and extra_rings[0], [1].
+    try writeRingConstF32(&st.layers[0].win, 10.0, s);
+    try writeRingConstF32(&st.layers[1].win, 100.0, s);
+    try writeRingConstF32(&st.extra_rings[0].win, 200.0, s);
+    try writeRingConstF32(&st.extra_rings[1].win, 300.0, s);
+
+    // swapPassRing round-trip: pass 1 writes through st.layers[1] without branching, then swaps back cleanly.
+    var got: [16]f32 = undefined;
+    {
+        st.swapPassRing(1, 0);
+        defer st.swapPassRing(1, 0);
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+        try readRingF32(&sc, &st.layers[1].win, &got);
+        try testing.expectEqual(@as(f32, 200.0), got[0]);
+        try writeRingConstF32(&st.layers[1].win, 250.0, s);
+    }
+    {
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+        try readRingF32(&sc, &st.layers[1].win, &got);
+        try testing.expectEqual(@as(f32, 100.0), got[0]);
+        try readRingF32(&sc, &st.extra_rings[0].win, &got);
+        try testing.expectEqual(@as(f32, 250.0), got[0]);
+    }
+
+    // Verify rollback preserves extra_rings[0..2] identically.
+    st.verify = .{
+        .n0 = 2,
+        .rows = 2,
+        .comp_used = try testing.allocator.alloc(usize, 2),
+        .idx_used = try testing.allocator.alloc(usize, 2),
+        .pend_kv = try testing.allocator.alloc(A, 2),
+        .pend_gate = try testing.allocator.alloc(A, 2),
+    };
+    @memset(st.verify.?.comp_used, 0);
+    @memset(st.verify.?.idx_used, 0);
+    @memset(st.verify.?.pend_kv, none);
+    @memset(st.verify.?.pend_gate, none);
+    try st.initVerifyExtra(s);
+    try writeRingConstF32(&st.extra_rings[0].win, 999.0, s);
+    try writeRingConstF32(&st.extra_rings[1].win, 888.0, s);
+    try st.rollbackVerifyExtra(s);
+    st.dropVerify();
+    {
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+        try readRingF32(&sc, &st.extra_rings[0].win, &got);
+        try testing.expectEqual(@as(f32, 250.0), got[0]);
+        try readRingF32(&sc, &st.extra_rings[1].win, &got);
+        try testing.expectEqual(@as(f32, 300.0), got[0]);
+    }
+
+    // Points snapshot & restore via captureFixedSlot + copyCheckpointIntoFixedSlot + restoreExtraSlots.
+    const n_slots = slotCountWithExtra(&c, false, st.extra_rings.len);
+    const snap = try testing.allocator.alloc(Slot, n_slots);
+    defer {
+        for (snap) |*sl| for (sl) |*x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x.*);
+        };
+        testing.allocator.free(snap);
+    }
+    @memset(snap, nil_slot);
+    try captureFixedSlot(&st, &c, s, snap);
+
+    const copied = try testing.allocator.alloc(Slot, n_slots);
+    defer {
+        for (copied) |*sl| for (sl) |*x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x.*);
+        };
+        testing.allocator.free(copied);
+    }
+    @memset(copied, nil_slot);
+    try copyCheckpointIntoFixedSlot(&st, &c, snap, s, copied);
+
+    // Mutate extra rings, then restore from the fixed point slot.
+    try writeRingConstF32(&st.extra_rings[0].win, 777.0, s);
+    try writeRingConstF32(&st.extra_rings[1].win, 666.0, s);
+    try restoreExtraSlots(&st, copied[2 * c.layers ..], true, s);
+    {
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+        try readRingF32(&sc, &st.extra_rings[0].win, &got);
+        try testing.expectEqual(@as(f32, 250.0), got[0]);
+        try readRingF32(&sc, &st.extra_rings[1].win, &got);
+        try testing.expectEqual(@as(f32, 300.0), got[0]);
+    }
+
+    // restoreDest & restoreEnd support extra_rings and reject mismatched extra counts atomically.
+    const base_snap = 2 * (2 * c.layers);
+    const dst_bytes = try restoreDest(&st, &c, base_snap, 0, 0, .float32, &.{ ci(c.window), ci(c.head_dim) });
+    try testing.expectEqual(c.window * c.head_dim * @sizeOf(f32), dst_bytes.len);
+    try testing.expectError(error.Dsv41CheckpointMismatch, restoreDest(&st, &c, base_snap + 4, 0, 0, .float32, &.{ ci(c.window), ci(c.head_dim) }));
+
+    const idFn = struct {
+        fn f(_: void, t: u32) u32 {
+            return t;
+        }
+    }.f;
+    const ids = [_]u32{ 1, 2, 3 };
+    var counts: [12][2]usize = @splat(.{ 0, 0 });
+    counts[0][0] = c.window;
+    counts[4][0] = c.window;
+    counts[8][0] = c.window;
+    counts[10][0] = c.window - 1; // mismatched extra ring 1 count
+    try testing.expectError(error.Dsv41CheckpointMismatch, restoreEnd(&st, &c, false, {}, idFn, 3, &ids, &counts, s));
+    try testing.expectEqual(@as(usize, 0), st.n);
+    counts[10][0] = c.window;
+    try restoreEnd(&st, &c, false, {}, idFn, 3, &ids, &counts, s);
+    try testing.expectEqual(@as(usize, 3), st.n);
+    st.reset();
+    try testing.expectEqual(@as(usize, 0), st.n);
 }
