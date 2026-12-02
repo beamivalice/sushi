@@ -105,14 +105,17 @@ const Phase = struct {
     /// `run` recorded dry after `setup` runs for real, once under each fill; the trace kept.
     fn probe(p: *Phase, m: anytype, _: anytype, setup: anytype, run: anytype) !void {
         const a = testing.allocator;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
         var recs: [2]plan.Recorder = undefined;
         var made: usize = 0;
         defer for (recs[0..made]) |*r| r.deinit();
         for ([_]core.Fill{ .zeros, .ramp }) |fill| {
             try setup.go(m);
-            recs[made] = plan.Recorder.begin(a);
+            recs[made] = plan.Recorder.begin(if (made == 0) a else sa);
             made += 1;
-            var driver: plan.Driver = .{ .gpa = a };
+            var driver: plan.Driver = .{ .gpa = sa };
             defer driver.deinit();
             try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = fill } }, &recs[made - 1]);
             defer m.reset();
@@ -131,8 +134,11 @@ const Phase = struct {
 
     /// Each probe sizes cleanly via `plan.region.need`.
     fn quiet(p: *const Phase) !void {
+        var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+        defer scratch.deinit();
         for (p.traces.items) |*t| {
-            const n = try plan.region.need(testing.allocator, t, plan.region.default_alignment);
+            _ = scratch.reset(.retain_capacity);
+            const n = try plan.region.need(scratch.allocator(), t, plan.region.default_alignment);
             try testing.expect(n.scratch > 0);
         }
     }
@@ -282,23 +288,63 @@ fn oneRow(m: anytype, ids: []const u32, p: usize, planned: bool, out: []f32) !st
     return .{ .asks = after.asks - before.asks, .executions = after.executions - before.executions, .barriers = after.barriers - before.barriers };
 }
 
-/// At each of `positions`, after a real prefill of the rows before it: a one-row forward on the arena gives the pool's
-/// bytes in one execution and asks the pool for nothing, poison and canaries on.
+/// At each of `positions` (strictly increasing), advancing incrementally from 0 on both pool and arena with the
+/// exact same prefill chunks so KV/SSM and expert-cache states match bit-for-bit at every `p`: each one-row forward
+/// on the arena gives the pool's bytes in one execution and asks the pool for nothing, poison and canaries on.
 fn arenaMatchesPool(a: std.mem.Allocator, m: anytype, ids: []const u32, positions: []const usize) !void {
     try testing.expect(m.plans != null);
+    const saved = m.plans;
+    defer m.plans = saved;
     const vocab: usize = @intCast(m.config.vocab);
-    const got = try a.alloc(f32, 2 * vocab);
+    const pool_all = try a.alloc(f32, positions.len * vocab);
+    defer a.free(pool_all);
+    const got = try a.alloc(f32, vocab);
     defer a.free(got);
     core.arena_check.byte = 0xFF;
     defer core.arena_check.byte = null;
     const hits = core.arena_check.hits;
-    for (positions) |p| {
-        const pool = try oneRow(m, ids, p, false, got[0..vocab]);
-        const arena = try oneRow(m, ids, p, true, got[vocab..]);
-        try testing.expectEqual(@as(u64, 0), pool.executions);
-        try testing.expectEqual(@as(u64, 1), arena.executions);
-        try testing.expectEqual(@as(u64, 0), arena.asks);
-        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got[0..vocab]), std.mem.sliceAsBytes(got[vocab..]));
+
+    // Pass 1: pool reference at each position in `positions`.
+    m.plans = null;
+    m.reset();
+    if (m.experts) |e| resetExpertCaches(e);
+    try m.reserveFor(ids.len);
+    var cur: usize = 0;
+    for (positions, 0..) |p, i| {
+        if (p > cur) _ = mlx.mlx_array_free(try m.forwardReadout(ids[cur..p], .none));
+        mlx.engine.close();
+        const before = core.stats();
+        const lg = try hy4_plan.run(m, ids[p .. p + 1], null, .last);
+        defer _ = mlx.mlx_array_free(lg);
+        try mlx.check(mlx.mlx_array_eval(lg));
+        @memcpy(pool_all[i * vocab ..][0..vocab], (mlx.mlx_array_data_float32(lg) orelse return error.TestNoLogits)[0..vocab]);
+        try testing.expectEqual(@as(u64, 0), core.stats().executions - before.executions);
+        cur = p + 1;
+    }
+
+    // Pass 2: planned narrow arena at each position in `positions`, bit-for-bit against Pass 1.
+    m.plans = saved;
+    m.reset();
+    if (m.experts) |e| resetExpertCaches(e);
+    try m.reserveFor(ids.len);
+    cur = 0;
+    for (positions, 0..) |p, i| {
+        if (p > cur) {
+            m.plans = null;
+            _ = mlx.mlx_array_free(try m.forwardReadout(ids[cur..p], .none));
+            m.plans = saved;
+        }
+        mlx.engine.close();
+        const before = core.stats();
+        const lg = try hy4_plan.run(m, ids[p .. p + 1], null, .last);
+        defer _ = mlx.mlx_array_free(lg);
+        try mlx.check(mlx.mlx_array_eval(lg));
+        @memcpy(got, (mlx.mlx_array_data_float32(lg) orelse return error.TestNoLogits)[0..vocab]);
+        const after = core.stats();
+        try testing.expectEqual(@as(u64, 1), after.executions - before.executions);
+        try testing.expectEqual(@as(u64, 0), after.asks - before.asks);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(pool_all[i * vocab ..][0..vocab]), std.mem.sliceAsBytes(got));
+        cur = p + 1;
     }
     try testing.expectEqual(hits, core.arena_check.hits);
 }
@@ -350,14 +396,9 @@ fn oneBlock(a: std.mem.Allocator, m: anytype, ids: []const u32, p: usize, rows: 
     const before = core.stats();
     const lg = try hy4_plan.run(m, ids[p .. p + rows], null, .all);
     defer _ = mlx.mlx_array_free(lg);
-    try mlx.check(mlx.mlx_array_eval(lg));
-    try out.appendSlice(a, std.mem.sliceAsBytes((mlx.mlx_array_data_float32(lg) orelse return error.TestNoLogits)[0..mlx.mlx_array_size(lg)]));
+    try appendHost(a, lg, out);
     const h = m.req().last_hidden orelse return error.TestNoHandover;
-    var hc = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(hc);
-    try mlx.check(mlx.mlx_astype(&hc, h, .float32, m.s));
-    try mlx.check(mlx.mlx_array_eval(hc));
-    try out.appendSlice(a, std.mem.sliceAsBytes((mlx.mlx_array_data_float32(hc) orelse return error.TestNoHandover)[0..mlx.mlx_array_size(hc)]));
+    try appendHost(a, h, out);
     const after = core.stats();
     return .{ .asks = after.asks - before.asks, .executions = after.executions - before.executions };
 }
@@ -507,13 +548,17 @@ fn expectSweep(a: std.mem.Allocator, m: anytype, p: *hy4_plan.Plans) !void {
 /// the region of `p`.
 fn expectInRegion(a: std.mem.Allocator, m: anytype, p: *hy4_plan.Plans, t: usize, n: usize, check_none: bool) !void {
     if (n + t > p.reach) return;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
     const Readout = @TypeOf(m.*).Readout;
     const readouts: []const Readout = if (check_none) &.{ .none, .last } else &.{.last};
     for (readouts) |readout| {
-        var passes = try hy4_plan.recordChecked(m, a, .{ .rows = t, .readout = readout, .keep_hidden = m.keep_hidden, .kv = p.kv, .n = n, .phase = .wide }, p.reach);
+        _ = scratch.reset(.retain_capacity);
+        const sa = scratch.allocator();
+        var passes = try hy4_plan.recordChecked(m, sa, .{ .rows = t, .readout = readout, .keep_hidden = m.keep_hidden, .kv = p.kv, .n = n, .phase = .wide }, p.reach);
         defer passes.deinit();
         for (passes.traces) |*tr| {
-            const need = try plan.region.needWithGuard(a, tr, p.alignment, p.guard);
+            const need = try plan.region.needWithGuard(sa, tr, p.alignment, p.guard);
             errdefer std.debug.print("a forward of {d} rows at {d} ({t}) asks scratch {d} B, host {d} B; the region of {d}-row chunks holds {d} B, host {d} B\n", .{ t, n, readout, need.scratch, need.host, p.region_rows, p.region.scratch, p.region.host });
             try testing.expect(need.scratch <= p.region.scratch and need.host <= p.region.host);
         }
@@ -1294,6 +1339,42 @@ test "hy4 plan: a load-width prefill chunk in the deep zone read out by a readou
     try testing.expect(core.stats().wide_last_high <= p.region.scratch);
 }
 
+test "hy4 plan: dry probes perform zero disk Engram shard reads and zero prefetches across forward, joined, and wide phases (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const engram = @import("../engram.zig");
+    const h = try hy4_held.acquire(.stq_openLight);
+    const ld = h.ld;
+    const turn = hy4_contract.openTurn(ld.h, &ld.config);
+    defer turn.end();
+    defer @import("../arch/sched.zig").endRequest(&ld.config);
+
+    const m = ld.xfm.arch_state.hy4flash.model.?;
+    var reads = std.atomic.Value(u64).init(0);
+    var tables: usize = 0;
+    for (m.engram_store) |*e| if (e.disk) |*d| {
+        d.rows_read = &reads;
+        tables += 1;
+    };
+    defer for (m.engram_store) |*e| if (e.disk) |*d| {
+        d.rows_read = null;
+    };
+    try testing.expect(tables > 0);
+
+    const starts0 = engram.Prefetch.starts_for_test.load(.monotonic);
+    const kv = m.req().kv;
+    const reach: usize = 64;
+
+    var p_fwd = try hy4_plan.recordChecked(m, testing.allocator, .{ .rows = 1, .readout = .last, .keep_hidden = false, .kv = kv, .n = 4, .phase = .forward }, reach);
+    defer p_fwd.deinit();
+    var p_joined = try hy4_plan.recordChecked(m, testing.allocator, .{ .rows = 2, .readout = .last, .keep_hidden = false, .kv = kv, .n = 4, .phase = .joined }, reach);
+    defer p_joined.deinit();
+    var p_wide = try hy4_plan.recordChecked(m, testing.allocator, .{ .rows = 24, .readout = .last, .keep_hidden = false, .kv = kv, .n = 0, .phase = .wide }, reach);
+    defer p_wide.deinit();
+
+    try testing.expectEqual(@as(u64, 0), engram.Prefetch.starts_for_test.load(.monotonic) - starts0);
+    try testing.expectEqual(@as(u64, 0), reads.load(.monotonic));
+}
+
 // ============================================================================
 // Group 4: stq_resident
 // ============================================================================
@@ -1781,10 +1862,15 @@ test "hy4 plan: a joined tick wider than the book's joined width is refused by n
     const m = ld.xfm.arch_state.hy4flash.model.?;
     defer m.reset();
     const load_plans = m.plans.?;
-    defer m.plans = load_plans;
+    const prev_logits_rows = m.logits_rows;
+    defer {
+        m.plans = load_plans;
+        m.logits_rows = prev_logits_rows;
+    }
     var short = try hy4_plan.record(m, a, 10, null, load_plans.kv, null, 4);
     defer {
         m.plans = load_plans;
+        m.logits_rows = prev_logits_rows;
         short.deinit(a);
     }
     m.plans = short;
@@ -1799,6 +1885,215 @@ test "hy4 plan: a joined tick wider than the book's joined width is refused by n
         sg.* = .{ .request = r, .id = 0 };
     }
     try testing.expectError(error.Hy4RowsWidth, hy4_plan.beginJoined(m, &segs));
+}
+
+test "hy4 plan: grouped DFly2 verify schedules 24 and 32 joined rows (8x3, 8x4, 16x2, asymmetric 27) on the closed narrow arena with zero escapes, zero wide asks, and zero late pipelines (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const max_joined: usize = @intCast(fwd.joinedRowsMax());
+    if (max_joined <= hy4_sched_mod.max_concurrent_slots) return error.SkipZigTest;
+
+    const held = try hy4_held.acquire(.stq_resident);
+    const ids = try hy4_contract.prompt(a, held.dir);
+    defer a.free(ids);
+    const ld = held.ld;
+    const m = ld.xfm.arch_state.hy4flash.model.?;
+    const drafter = if (ld.xfm.arch_state.hy4flash.drafter) |*d| d else return error.SkipZigTest;
+    const p = m.plans orelse return error.Hy4ModelMissing;
+    try testing.expectEqual(max_joined, p.joined);
+    try testing.expectEqual(@as(c_int, @intCast(hy4_sched_mod.max_concurrent_slots)), m.logits_rows);
+
+    const turn = hy4_contract.openTurn(ld.h, &ld.config);
+    defer turn.end();
+    defer @import("../arch/sched.zig").endRequest(&ld.config);
+    defer m.reset();
+
+    const max_slots = hy4_sched_mod.max_concurrent_slots;
+    const vocab: usize = @intCast(m.config.vocab);
+    const GemmScope = @import("sushi_exl3").linear.GemmScope;
+    const hy4_joined = @import("hy4_joined.zig");
+
+    // Precompute solo verify reference logits for each (depth, width) pair using the planned narrow arena.
+    const Case = struct { name: []const u8, widths: []const usize };
+    const cases = [_]Case{
+        .{ .name = "8x3=24", .widths = &.{ 3, 3, 3, 3, 3, 3, 3, 3 } },
+        .{ .name = "8x4=32", .widths = &.{ 4, 4, 4, 4, 4, 4, 4, 4 } },
+        .{ .name = "16x2=32", .widths = &.{ 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 } },
+        .{ .name = "asym27", .widths = &.{ 4, 4, 4, 3, 3, 3, 3, 3 } },
+    };
+
+    const reqs = try a.alloc(hy4_model_mod.Request, max_slots);
+    defer a.free(reqs);
+    var made_reqs: usize = 0;
+    defer for (reqs[0..made_reqs]) |*r| r.deinit();
+    for (0..max_slots) |i| {
+        reqs[i] = try hy4_model_mod.Request.init(a, 0);
+        reqs[i].kv = p.kv;
+        made_reqs = i + 1;
+    }
+
+    const solo_req = try a.create(hy4_model_mod.Request);
+    defer a.destroy(solo_req);
+    solo_req.* = try hy4_model_mod.Request.init(a, 0);
+    solo_req.kv = p.kv;
+    defer solo_req.deinit();
+
+    const prev_keep = m.keep_hidden;
+    m.keep_hidden = true;
+    defer m.keep_hidden = prev_keep;
+
+    // 1. Batched DFly2 draftBatch at k=8 (n_use=3 -> 32 rows) and k=16 (n_use=1 -> 32 rows) on the sealed closed arena.
+    {
+        for (0..max_slots) |i| {
+            const depth: usize = 4 + (i * 3) % 24;
+            reqs[i].reset();
+            const lent = m.lend(&reqs[i]);
+            defer lent.end();
+            try m.reserveFor(depth + 8);
+            const pre = try hy4_plan.run(m, ids[0..depth], null, .last);
+            _ = mlx.mlx_array_free(pre);
+        }
+        const pool_was = core.poolGate();
+        try core.closePool(.refuse);
+        defer core.closePool(pool_was) catch {};
+        const late0 = mlx.engine.latePipelines();
+        const st0 = core.stats();
+        for ([_]struct { k: usize, n_use: usize }{ .{ .k = 8, .n_use = 3 }, .{ .k = max_slots, .n_use = 1 } }) |dc| {
+            var ptrs: [max_slots]*hy4_model_mod.Request = undefined;
+            var t1s: [max_slots]u32 = undefined;
+            var out: [max_slots]@import("hy4_dfly.zig").Drafter.Draft = undefined;
+            for (0..dc.k) |i| {
+                ptrs[i] = &reqs[i];
+                t1s[i] = ids[(4 + i) % ids.len];
+            }
+            try hy4_plan.runDraftBatch(m, drafter, ptrs[0..dc.k], t1s[0..dc.k], dc.n_use, out[0..dc.k]);
+            defer for (out[0..dc.k]) |*dr| dr.deinit();
+            for (0..dc.k) |i| {
+                try testing.expectEqual(dc.n_use + 1, out[i].ids.len);
+                try testing.expectEqual(t1s[i], out[i].ids[0]);
+                for (out[i].ids[1..]) |id| try testing.expect(id < m.config.vocab);
+            }
+        }
+        const st1 = core.stats();
+        try testing.expectEqual(st0.closed_asks, st1.closed_asks);
+        try testing.expectEqual(st0.wide_asks, st1.wide_asks);
+        try testing.expectEqual(st0.wide_executions, st1.wide_executions);
+        try testing.expectEqual(late0, mlx.engine.latePipelines());
+    }
+
+    // 2. Grouped DFly2 verify ticks across 24, 27, and 32 joined rows on the sealed closed narrow arena.
+    for (cases) |tc| {
+        const k = tc.widths.len;
+        var total_rows: usize = 0;
+        for (tc.widths) |w| total_rows += w;
+        try testing.expect(total_rows > max_slots and total_rows <= max_joined);
+
+        const solo_logits = try a.alloc(f32, total_rows * vocab);
+        defer a.free(solo_logits);
+        var tok_buf: [max_slots][8]u32 = undefined;
+        var row_off: usize = 0;
+
+        for (0..k) |i| {
+            const depth: usize = 4 + (i * 5) % 24;
+            const w = tc.widths[i];
+            for (0..w) |j| tok_buf[i][j] = ids[(depth + j) % ids.len];
+            // Solo reference logits for slot i.
+            {
+                solo_req.reset();
+                const lent = m.lend(solo_req);
+                defer lent.end();
+                try m.reserveFor(depth + w + 2);
+                _ = mlx.mlx_array_free(try hy4_plan.run(m, ids[0..depth], null, .last));
+                const lg = try hy4_plan.run(m, tok_buf[i][0..w], null, .all);
+                defer _ = mlx.mlx_array_free(lg);
+                try mlx.check(mlx.mlx_array_eval(lg));
+                const raw = (mlx.mlx_array_data_float32(lg) orelse return error.TestNoLogits)[0 .. w * vocab];
+                @memcpy(solo_logits[row_off * vocab ..][0 .. w * vocab], raw);
+            }
+            // Prefill slot i for the grouped tick.
+            {
+                reqs[i].reset();
+                const lent = m.lend(&reqs[i]);
+                defer lent.end();
+                try m.reserveFor(depth + w + 2);
+                _ = mlx.mlx_array_free(try hy4_plan.run(m, ids[0..depth], null, .last));
+            }
+            row_off += w;
+        }
+
+        var groups: [max_slots]hy4_joined.Group = undefined;
+        for (0..k) |i| groups[i] = .{ .request = &reqs[i], .ids = tok_buf[i][0..tc.widths[i]] };
+
+        const pool_was = core.poolGate();
+        try core.closePool(.refuse);
+        defer core.closePool(pool_was) catch {};
+        const late0 = mlx.engine.latePipelines();
+        const st0 = core.stats();
+        var views: [max_slots]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        var made_views: usize = 0;
+        defer for (views[0..made_views]) |v| {
+            _ = mlx.mlx_array_free(v);
+        };
+        {
+            var guard = try hy4_plan.beginJoinedGroups(m, groups[0..k]);
+            defer guard.deinit();
+            {
+                const gs = try GemmScope.begin();
+                defer gs.end();
+                const all = try hy4_joined.extendGroups(m, groups[0..k]);
+                defer _ = mlx.mlx_array_free(all);
+                var start: usize = 0;
+                for (groups[0..k], 0..) |g, gi| {
+                    const w_i = g.ids.len;
+                    views[gi] = try hy4_joined.writeGroupBlock(g.request, all, @intCast(start), @intCast(start + w_i), m.logits_rows, ld.xfm.s);
+                    made_views = gi + 1;
+                    start += w_i;
+                }
+            }
+            try hy4_plan.endJoinedGroups(&guard, groups[0..k]);
+        }
+
+        const st1 = core.stats();
+        errdefer std.debug.print("hy4 plan row32 {s}: closed_asks={d} wide_asks={d} wide_exec={d} late={d}\n", .{
+            tc.name,
+            st1.closed_asks - st0.closed_asks,
+            st1.wide_asks - st0.wide_asks,
+            st1.wide_executions - st0.wide_executions,
+            mlx.engine.latePipelines() - late0,
+        });
+        try testing.expectEqual(st0.closed_asks, st1.closed_asks);
+        try testing.expectEqual(st0.wide_asks, st1.wide_asks);
+        try testing.expectEqual(st0.wide_executions, st1.wide_executions);
+        try testing.expectEqual(late0, mlx.engine.latePipelines());
+
+        var num: f64 = 0;
+        var den: f64 = 0;
+        var dot: f64 = 0;
+        var g_norm: f64 = 0;
+        var check_off: usize = 0;
+        for (0..k) |gi| {
+            const w_i = tc.widths[gi];
+            try mlx.check(mlx.mlx_array_eval(views[gi]));
+            const got = (mlx.mlx_array_data_float32(views[gi]) orelse return error.TestNoLogits)[0 .. w_i * vocab];
+            const want = solo_logits[check_off * vocab ..][0 .. w_i * vocab];
+            for (got, want) |g, s_val| {
+                try testing.expect(std.math.isFinite(g));
+                const gf: f64 = g;
+                const sf: f64 = s_val;
+                const diff = gf - sf;
+                num += diff * diff;
+                den += sf * sf;
+                g_norm += gf * gf;
+                dot += gf * sf;
+            }
+            check_off += w_i;
+        }
+        const rms = @sqrt(num / den);
+        const cos = dot / @sqrt(g_norm * den);
+        errdefer std.debug.print("hy4 plan row32 {s}: logit relRms={d:.5} cos={d:.5}\n", .{ tc.name, rms, cos });
+        // Full 6-layer synthetic-code STQ forward (`projectRowsI8` + `moePrefillEarlyTo`): bounded RMS and high cosine similarity.
+        try testing.expect(std.math.isFinite(rms) and std.math.isFinite(cos) and cos > 0.85);
+    }
 }
 
 // ============================================================================
@@ -2287,250 +2582,5 @@ test "hy4 plan: streamed STQ wide and narrow forwards reclaim host ring per laye
             const got = (mlx.mlx_array_data_float32(arena_lg) orelse return error.TestNoLogits)[0 .. 8 * vocab];
             try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
         }
-    }
-}
-
-test "hy4 plan: dry probes perform zero disk Engram shard reads and zero prefetches across forward, joined, and wide phases (HY4_STQ_TINY)" {
-    try mlx.requireGpu();
-    const engram = @import("../engram.zig");
-    const h = try hy4_held.acquire(.stq_openLight);
-    const ld = h.ld;
-    const turn = hy4_contract.openTurn(ld.h, &ld.config);
-    defer turn.end();
-    defer @import("../arch/sched.zig").endRequest(&ld.config);
-
-    const m = ld.xfm.arch_state.hy4flash.model.?;
-    var reads = std.atomic.Value(u64).init(0);
-    var tables: usize = 0;
-    for (m.engram_store) |*e| if (e.disk) |*d| {
-        d.rows_read = &reads;
-        tables += 1;
-    };
-    defer for (m.engram_store) |*e| if (e.disk) |*d| {
-        d.rows_read = null;
-    };
-    try testing.expect(tables > 0);
-
-    const starts0 = engram.Prefetch.starts_for_test.load(.monotonic);
-    const kv = m.req().kv;
-    const reach: usize = 64;
-
-    var p_fwd = try hy4_plan.recordChecked(m, testing.allocator, .{ .rows = 1, .readout = .last, .keep_hidden = false, .kv = kv, .n = 4, .phase = .forward }, reach);
-    defer p_fwd.deinit();
-    var p_joined = try hy4_plan.recordChecked(m, testing.allocator, .{ .rows = 2, .readout = .last, .keep_hidden = false, .kv = kv, .n = 4, .phase = .joined }, reach);
-    defer p_joined.deinit();
-    var p_wide = try hy4_plan.recordChecked(m, testing.allocator, .{ .rows = 24, .readout = .last, .keep_hidden = false, .kv = kv, .n = 0, .phase = .wide }, reach);
-    defer p_wide.deinit();
-
-    try testing.expectEqual(@as(u64, 0), engram.Prefetch.starts_for_test.load(.monotonic) - starts0);
-    try testing.expectEqual(@as(u64, 0), reads.load(.monotonic));
-}
-
-test "hy4 plan: grouped DFly2 verify schedules 24 and 32 joined rows (8x3, 8x4, 16x2, asymmetric 27) on the closed narrow arena with zero escapes, zero wide asks, and zero late pipelines (HY4_STQ_TINY)" {
-    try mlx.requireGpu();
-    const a = testing.allocator;
-    const max_joined: usize = @intCast(fwd.joinedRowsMax());
-    if (max_joined <= hy4_sched_mod.max_concurrent_slots) return error.SkipZigTest;
-
-    const held = try hy4_held.acquire(.stq_resident);
-    const ids = try hy4_contract.prompt(a, held.dir);
-    defer a.free(ids);
-    const ld = held.ld;
-    const m = ld.xfm.arch_state.hy4flash.model.?;
-    const drafter = if (ld.xfm.arch_state.hy4flash.drafter) |*d| d else return error.SkipZigTest;
-    const p = m.plans orelse return error.Hy4ModelMissing;
-    try testing.expectEqual(max_joined, p.joined);
-    try testing.expectEqual(@as(c_int, @intCast(hy4_sched_mod.max_concurrent_slots)), m.logits_rows);
-
-    const turn = hy4_contract.openTurn(ld.h, &ld.config);
-    defer turn.end();
-    defer @import("../arch/sched.zig").endRequest(&ld.config);
-    defer m.reset();
-
-    const max_slots = hy4_sched_mod.max_concurrent_slots;
-    const vocab: usize = @intCast(m.config.vocab);
-    const GemmScope = @import("sushi_exl3").linear.GemmScope;
-    const hy4_joined = @import("hy4_joined.zig");
-
-    // Precompute solo verify reference logits for each (depth, width) pair using the planned narrow arena.
-    const Case = struct { name: []const u8, widths: []const usize };
-    const cases = [_]Case{
-        .{ .name = "8x3=24", .widths = &.{ 3, 3, 3, 3, 3, 3, 3, 3 } },
-        .{ .name = "8x4=32", .widths = &.{ 4, 4, 4, 4, 4, 4, 4, 4 } },
-        .{ .name = "16x2=32", .widths = &.{ 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 } },
-        .{ .name = "asym27", .widths = &.{ 4, 4, 4, 3, 3, 3, 3, 3 } },
-    };
-
-    const reqs = try a.alloc(hy4_model_mod.Request, max_slots);
-    defer a.free(reqs);
-    var made_reqs: usize = 0;
-    defer for (reqs[0..made_reqs]) |*r| r.deinit();
-    for (0..max_slots) |i| {
-        reqs[i] = try hy4_model_mod.Request.init(a, 0);
-        reqs[i].kv = p.kv;
-        made_reqs = i + 1;
-    }
-
-    const solo_req = try a.create(hy4_model_mod.Request);
-    defer a.destroy(solo_req);
-    solo_req.* = try hy4_model_mod.Request.init(a, 0);
-    solo_req.kv = p.kv;
-    defer solo_req.deinit();
-
-    const prev_keep = m.keep_hidden;
-    m.keep_hidden = true;
-    defer m.keep_hidden = prev_keep;
-
-    // 1. Batched DFly2 draftBatch at k=8 (n_use=3 -> 32 rows) and k=16 (n_use=1 -> 32 rows) on the sealed closed arena.
-    {
-        for (0..max_slots) |i| {
-            const depth: usize = 4 + (i * 3) % 24;
-            reqs[i].reset();
-            const lent = m.lend(&reqs[i]);
-            defer lent.end();
-            try m.reserveFor(depth + 8);
-            const pre = try hy4_plan.run(m, ids[0..depth], null, .last);
-            _ = mlx.mlx_array_free(pre);
-        }
-        const pool_was = core.poolGate();
-        try core.closePool(.refuse);
-        defer core.closePool(pool_was) catch {};
-        const late0 = mlx.engine.latePipelines();
-        const st0 = core.stats();
-        for ([_]struct { k: usize, n_use: usize }{ .{ .k = 8, .n_use = 3 }, .{ .k = max_slots, .n_use = 1 } }) |dc| {
-            var ptrs: [max_slots]*hy4_model_mod.Request = undefined;
-            var t1s: [max_slots]u32 = undefined;
-            var out: [max_slots]@import("hy4_dfly.zig").Drafter.Draft = undefined;
-            for (0..dc.k) |i| {
-                ptrs[i] = &reqs[i];
-                t1s[i] = ids[(4 + i) % ids.len];
-            }
-            try hy4_plan.runDraftBatch(m, drafter, ptrs[0..dc.k], t1s[0..dc.k], dc.n_use, out[0..dc.k]);
-            defer for (out[0..dc.k]) |*dr| dr.deinit();
-            for (0..dc.k) |i| {
-                try testing.expectEqual(dc.n_use + 1, out[i].ids.len);
-                try testing.expectEqual(t1s[i], out[i].ids[0]);
-                for (out[i].ids[1..]) |id| try testing.expect(id < m.config.vocab);
-            }
-        }
-        const st1 = core.stats();
-        try testing.expectEqual(st0.closed_asks, st1.closed_asks);
-        try testing.expectEqual(st0.wide_asks, st1.wide_asks);
-        try testing.expectEqual(st0.wide_executions, st1.wide_executions);
-        try testing.expectEqual(late0, mlx.engine.latePipelines());
-    }
-
-    // 2. Grouped DFly2 verify ticks across 24, 27, and 32 joined rows on the sealed closed narrow arena.
-    for (cases) |tc| {
-        const k = tc.widths.len;
-        var total_rows: usize = 0;
-        for (tc.widths) |w| total_rows += w;
-        try testing.expect(total_rows > max_slots and total_rows <= max_joined);
-
-        const solo_logits = try a.alloc(f32, total_rows * vocab);
-        defer a.free(solo_logits);
-        var tok_buf: [max_slots][8]u32 = undefined;
-        var row_off: usize = 0;
-
-        for (0..k) |i| {
-            const depth: usize = 4 + (i * 5) % 24;
-            const w = tc.widths[i];
-            for (0..w) |j| tok_buf[i][j] = ids[(depth + j) % ids.len];
-            // Solo reference logits for slot i.
-            {
-                solo_req.reset();
-                const lent = m.lend(solo_req);
-                defer lent.end();
-                try m.reserveFor(depth + w + 2);
-                _ = mlx.mlx_array_free(try hy4_plan.run(m, ids[0..depth], null, .last));
-                const lg = try hy4_plan.run(m, tok_buf[i][0..w], null, .all);
-                defer _ = mlx.mlx_array_free(lg);
-                try mlx.check(mlx.mlx_array_eval(lg));
-                const raw = (mlx.mlx_array_data_float32(lg) orelse return error.TestNoLogits)[0 .. w * vocab];
-                @memcpy(solo_logits[row_off * vocab ..][0 .. w * vocab], raw);
-            }
-            // Prefill slot i for the grouped tick.
-            {
-                reqs[i].reset();
-                const lent = m.lend(&reqs[i]);
-                defer lent.end();
-                try m.reserveFor(depth + w + 2);
-                _ = mlx.mlx_array_free(try hy4_plan.run(m, ids[0..depth], null, .last));
-            }
-            row_off += w;
-        }
-
-        var groups: [max_slots]hy4_joined.Group = undefined;
-        for (0..k) |i| groups[i] = .{ .request = &reqs[i], .ids = tok_buf[i][0..tc.widths[i]] };
-
-        const pool_was = core.poolGate();
-        try core.closePool(.refuse);
-        defer core.closePool(pool_was) catch {};
-        const late0 = mlx.engine.latePipelines();
-        const st0 = core.stats();
-        var views: [max_slots]mlx.mlx_array = @splat(mlx.mlx_array_new());
-        var made_views: usize = 0;
-        defer for (views[0..made_views]) |v| {
-            _ = mlx.mlx_array_free(v);
-        };
-        {
-            var guard = try hy4_plan.beginJoinedGroups(m, groups[0..k]);
-            defer guard.deinit();
-            {
-                const gs = try GemmScope.begin();
-                defer gs.end();
-                const all = try hy4_joined.extendGroups(m, groups[0..k]);
-                defer _ = mlx.mlx_array_free(all);
-                var start: usize = 0;
-                for (groups[0..k], 0..) |g, gi| {
-                    const w_i = g.ids.len;
-                    views[gi] = try hy4_joined.writeGroupBlock(g.request, all, @intCast(start), @intCast(start + w_i), m.logits_rows, ld.xfm.s);
-                    made_views = gi + 1;
-                    start += w_i;
-                }
-            }
-            try hy4_plan.endJoinedGroups(&guard, groups[0..k]);
-        }
-
-        const st1 = core.stats();
-        errdefer std.debug.print("hy4 plan row32 {s}: closed_asks={d} wide_asks={d} wide_exec={d} late={d}\n", .{
-            tc.name,
-            st1.closed_asks - st0.closed_asks,
-            st1.wide_asks - st0.wide_asks,
-            st1.wide_executions - st0.wide_executions,
-            mlx.engine.latePipelines() - late0,
-        });
-        try testing.expectEqual(st0.closed_asks, st1.closed_asks);
-        try testing.expectEqual(st0.wide_asks, st1.wide_asks);
-        try testing.expectEqual(st0.wide_executions, st1.wide_executions);
-        try testing.expectEqual(late0, mlx.engine.latePipelines());
-
-        var num: f64 = 0;
-        var den: f64 = 0;
-        var dot: f64 = 0;
-        var g_norm: f64 = 0;
-        var check_off: usize = 0;
-        for (0..k) |gi| {
-            const w_i = tc.widths[gi];
-            try mlx.check(mlx.mlx_array_eval(views[gi]));
-            const got = (mlx.mlx_array_data_float32(views[gi]) orelse return error.TestNoLogits)[0 .. w_i * vocab];
-            const want = solo_logits[check_off * vocab ..][0 .. w_i * vocab];
-            for (got, want) |g, s_val| {
-                try testing.expect(std.math.isFinite(g));
-                const gf: f64 = g;
-                const sf: f64 = s_val;
-                const diff = gf - sf;
-                num += diff * diff;
-                den += sf * sf;
-                g_norm += gf * gf;
-                dot += gf * sf;
-            }
-            check_off += w_i;
-        }
-        const rms = @sqrt(num / den);
-        const cos = dot / @sqrt(g_norm * den);
-        errdefer std.debug.print("hy4 plan row32 {s}: logit relRms={d:.5} cos={d:.5}\n", .{ tc.name, rms, cos });
-        // Full 6-layer synthetic-code STQ forward (`projectRowsI8` + `moePrefillEarlyTo`): bounded RMS and high cosine similarity.
-        try testing.expect(std.math.isFinite(rms) and std.math.isFinite(cos) and cos > 0.85);
     }
 }

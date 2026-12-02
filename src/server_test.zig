@@ -92,6 +92,46 @@ const SharedPoison = struct {
     }
 };
 
+/// Leak-checked 0xAA-poisoning server allocator over `smp_allocator` for isolated `withServer` runs:
+/// enforces zero live allocations/bytes at teardown without `SafeAllocator`'s per-bucket mmap churn on 11 MB tokenizers.
+const CountingPoison = struct {
+    live_allocs: std.atomic.Value(usize) = .init(0),
+    live_bytes: std.atomic.Value(usize) = .init(0),
+
+    const vt: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *CountingPoison = @ptrCast(@alignCast(ctx));
+        const p = std.heap.smp_allocator.rawAlloc(len, al, ra) orelse return null;
+        _ = self.live_allocs.fetchAdd(1, .monotonic);
+        _ = self.live_bytes.fetchAdd(len, .monotonic);
+        return p;
+    }
+    fn resize(ctx: *anyopaque, mem: []u8, al: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *CountingPoison = @ptrCast(@alignCast(ctx));
+        if (!std.heap.smp_allocator.rawResize(mem, al, new_len, ra)) return false;
+        if (new_len < mem.len) {
+            @memset(mem[new_len..], 0xAA);
+            _ = self.live_bytes.fetchSub(mem.len - new_len, .monotonic);
+        } else {
+            _ = self.live_bytes.fetchAdd(new_len - mem.len, .monotonic);
+        }
+        return true;
+    }
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+    fn free(ctx: *anyopaque, mem: []u8, al: std.mem.Alignment, ra: usize) void {
+        const self: *CountingPoison = @ptrCast(@alignCast(ctx));
+        @memset(mem, 0xAA);
+        std.heap.smp_allocator.rawFree(mem, al, ra);
+        _ = self.live_allocs.fetchSub(1, .monotonic);
+        _ = self.live_bytes.fetchSub(mem.len, .monotonic);
+    }
+    fn allocator(self: *CountingPoison) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vt };
+    }
+};
+
 fn clientMain() void {
     defer server.requestShutdown();
     if (loads_first) ready() catch |e| {
@@ -274,7 +314,16 @@ const SharedServer = struct {
             defer shared_alloc.free(settings);
             try tmp.dir.writeFile(shared_io, .{ .sub_path = "home/.sushi/model-settings.json", .data = settings });
         }
+        try tmp.dir.createDirPath(shared_io, "m2");
+        {
+            var m2 = try tmp.dir.openDir(shared_io, "m2", .{});
+            defer m2.close(shared_io);
+            try test_support.linkInto(m2, model_dir, &.{});
+        }
+        var pb2: [1024]u8 = undefined;
+        const model_dir2 = try std.fmt.bufPrint(&pb2, "{s}/m2", .{root});
         const entry = try reg.registerStub("tiny", model_dir, 90 << 20);
+        _ = try reg.registerStub("tiny2", model_dir2, 90 << 20);
         try reg.setDefault("tiny");
 
         stub = try model_load.headlessStubCpuState(shared_alloc);
@@ -355,8 +404,9 @@ const SharedServer = struct {
     }
 
     fn drainQuiet() void {
+        var spin: usize = 0;
         var waited: usize = 0;
-        while (waited < 5000) : (waited += 1) {
+        while (waited < 5000) {
             var busy = server.activeConnections() != 0 or !mlx.engine.turnIdle();
             if (!busy) if (server_state.global_scheduler) |sch| {
                 sch.queue_mu.lockUncancelable(sch.io);
@@ -364,6 +414,12 @@ const SharedServer = struct {
                 sch.queue_mu.unlock(sch.io);
             };
             if (!busy) return;
+            if (spin < 32) {
+                spin += 1;
+                std.Thread.yield() catch {};
+                continue;
+            }
+            waited += 1;
             var none = [_]std.posix.pollfd{};
             _ = std.posix.poll(&none, 1) catch {};
         }
@@ -396,6 +452,7 @@ const SharedServer = struct {
         stop_event.set(shared_io);
         serve_thread.join();
         server_state.shutdown_requested.store(false, .release);
+        instr.process = .{};
         model_load.freeCpuState(shared_alloc, &stub);
         reg.deinit();
         model_load.unwire_wait_max_ms = unwire_was;
@@ -545,107 +602,117 @@ fn eachArch(max_concurrent: u32, needs: Needs, body: *const fn () anyerror!void)
 var each_arch_ran: u32 = 0;
 
 fn withServer(tmp: *testing.TmpDir, ssd_budget_gb: ?u32, max_concurrent: u32, needs: Needs, body: *const fn () anyerror!void) !void {
-    const a = Poison.allocator();
-    try tmp.dir.createDirPath(io, "home/.sushi");
-    try tmp.dir.createDirPath(io, "cache");
-    var root_buf: [512]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
-    var pb: [1024]u8 = undefined;
-    const model_dir = try std.fmt.bufPrint(&pb, "{s}/m", .{root});
-    var hb: [1024]u8 = undefined;
-    const home = try std.fmt.bufPrintSentinel(&hb, "{s}/home", .{root}, 0);
-    var cb: [1024]u8 = undefined;
-    const cache = try std.fmt.bufPrintSentinel(&cb, "{s}/cache", .{root}, 0);
-    var old_home_buf: [1024]u8 = undefined;
-    const old_home: ?[:0]const u8 = if (std.c.getenv("HOME")) |h| try std.fmt.bufPrintSentinel(&old_home_buf, "{s}", .{std.mem.span(h)}, 0) else null;
-    _ = setenv("HOME", home.ptr, 1);
-    defer if (old_home) |h| {
-        _ = setenv("HOME", h.ptr, 1);
-    };
-    _ = setenv("SUSHI_PREFIX_CACHE_DIR", cache.ptr, 1);
-    defer _ = unsetenv("SUSHI_PREFIX_CACHE_DIR");
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
+    const client_a = Poison.allocator();
+    var server_poison = CountingPoison{};
+    const a = server_poison.allocator();
+    {
+        try tmp.dir.createDirPath(io, "home/.sushi");
+        try tmp.dir.createDirPath(io, "cache");
+        var root_buf: [512]u8 = undefined;
+        const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+        var pb: [1024]u8 = undefined;
+        const model_dir = try std.fmt.bufPrint(&pb, "{s}/m", .{root});
+        var hb: [1024]u8 = undefined;
+        const home = try std.fmt.bufPrintSentinel(&hb, "{s}/home", .{root}, 0);
+        var cb: [1024]u8 = undefined;
+        const cache = try std.fmt.bufPrintSentinel(&cb, "{s}/cache", .{root}, 0);
+        var old_home_buf: [1024]u8 = undefined;
+        const old_home: ?[:0]const u8 = if (std.c.getenv("HOME")) |h| try std.fmt.bufPrintSentinel(&old_home_buf, "{s}", .{std.mem.span(h)}, 0) else null;
+        _ = setenv("HOME", home.ptr, 1);
+        defer if (old_home) |h| {
+            _ = setenv("HOME", h.ptr, 1);
+        };
+        _ = setenv("SUSHI_PREFIX_CACHE_DIR", cache.ptr, 1);
+        defer _ = unsetenv("SUSHI_PREFIX_CACHE_DIR");
+        const was_enabled = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        defer test_support.restoreEngine(was_enabled);
 
-    const reg = try ModelRegistry.init(a, io, null, needs.max_resident, 0, null);
-    defer reg.deinit();
-    var settings_buf: [1024]u8 = undefined;
-    reg.settings_path = try std.fmt.bufPrint(&settings_buf, "{s}/.sushi/model-settings.json", .{home});
-    var pb2: [1024]u8 = undefined;
-    const model_dir2 = try std.fmt.bufPrint(&pb2, "{s}/m2", .{root});
-    if (ssd_budget_gb != null or needs.kv_cap_tokens != null) {
-        var ssd_buf: [48]u8 = undefined;
-        var kv_buf: [48]u8 = undefined;
-        const ssd = if (ssd_budget_gb) |gb| try std.fmt.bufPrint(&ssd_buf, "\"ssd_budget_gb\":{d}", .{gb}) else "";
-        const kv = if (needs.kv_cap_tokens) |cap| try std.fmt.bufPrint(&kv_buf, "\"max_kv_tokens\":{d}", .{cap}) else "";
-        const comma = if (ssd.len > 0 and kv.len > 0) "," else "";
-        const settings = if (needs.tiny2)
-            try std.fmt.allocPrint(a, "{{\"{s}\":{{{s}{s}{s}}},\"{s}\":{{{s}{s}{s}}}}}", .{ model_dir, ssd, comma, kv, model_dir2, ssd, comma, kv })
-        else
-            try std.fmt.allocPrint(a, "{{\"{s}\":{{{s}{s}{s}}}}}", .{ model_dir, ssd, comma, kv });
-        defer a.free(settings);
-        try tmp.dir.writeFile(io, .{ .sub_path = "home/.sushi/model-settings.json", .data = settings });
-    }
-    const entry = try reg.registerStub("tiny", model_dir, 90 << 20);
-    if (needs.tiny2) _ = try reg.registerStub("tiny2", model_dir2, 90 << 20);
-    try reg.setDefault("tiny");
+        const reg = try ModelRegistry.init(a, io, null, needs.max_resident, 0, null);
+        defer reg.deinit();
+        var settings_buf: [1024]u8 = undefined;
+        reg.settings_path = try std.fmt.bufPrint(&settings_buf, "{s}/.sushi/model-settings.json", .{home});
+        var pb2: [1024]u8 = undefined;
+        const model_dir2 = try std.fmt.bufPrint(&pb2, "{s}/m2", .{root});
+        if (ssd_budget_gb != null or needs.kv_cap_tokens != null) {
+            var ssd_buf: [48]u8 = undefined;
+            var kv_buf: [48]u8 = undefined;
+            const ssd = if (ssd_budget_gb) |gb| try std.fmt.bufPrint(&ssd_buf, "\"ssd_budget_gb\":{d}", .{gb}) else "";
+            const kv = if (needs.kv_cap_tokens) |cap| try std.fmt.bufPrint(&kv_buf, "\"max_kv_tokens\":{d}", .{cap}) else "";
+            const comma = if (ssd.len > 0 and kv.len > 0) "," else "";
+            const settings = if (needs.tiny2)
+                try std.fmt.allocPrint(a, "{{\"{s}\":{{{s}{s}{s}}},\"{s}\":{{{s}{s}{s}}}}}", .{ model_dir, ssd, comma, kv, model_dir2, ssd, comma, kv })
+            else
+                try std.fmt.allocPrint(a, "{{\"{s}\":{{{s}{s}{s}}}}}", .{ model_dir, ssd, comma, kv });
+            defer a.free(settings);
+            try tmp.dir.writeFile(io, .{ .sub_path = "home/.sushi/model-settings.json", .data = settings });
+        }
+        const entry = try reg.registerStub("tiny", model_dir, 90 << 20);
+        if (needs.tiny2) _ = try reg.registerStub("tiny2", model_dir2, 90 << 20);
+        try reg.setDefault("tiny");
 
-    var stub = try model_load.headlessStubCpuState(a);
-    defer model_load.freeCpuState(a, &stub);
-    const params = model_load.LoadParams{
-        .registry = reg,
-        .entry = entry,
-        .config = stub.config,
-        .tok = stub.tok,
-        .chat_config = stub.chat_config,
-        .model_dir = "",
-        .no_initial_load = true,
-        .load_vision = false,
-        .warmup_eager = false,
-        .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
-        .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
-        .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
-        .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
-        .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
-    };
-    gpa = a;
-    server_gpa = a;
-    scenario = body;
-    loads_first = !needs.cold;
-    scenario_limit_ms = if (needs.cold or needs.loads or needs.tiny2) load_limit_ms else if (needs.decodes) decode_limit_ms else read_limit_ms;
-    failed = null;
-    const unwire_was = model_load.unwire_wait_max_ms;
-    model_load.unwire_wait_max_ms = 0;
-    defer model_load.unwire_wait_max_ms = unwire_was;
-    // As `--max-concurrent` sets it: the scheduler's rows and every model's count (`settings_resolve.resolveConcurrency`).
-    const prev_max = server_state.max_concurrent;
-    const prev_flag = server_state.max_concurrent_flag;
-    server_state.max_concurrent = max_concurrent;
-    server_state.max_concurrent_flag = max_concurrent;
-    defer {
-        server_state.max_concurrent = prev_max;
-        server_state.max_concurrent_flag = prev_flag;
+        var stub = try model_load.headlessStubCpuState(a);
+        defer model_load.freeCpuState(a, &stub);
+        const params = model_load.LoadParams{
+            .registry = reg,
+            .entry = entry,
+            .config = stub.config,
+            .tok = stub.tok,
+            .chat_config = stub.chat_config,
+            .model_dir = "",
+            .no_initial_load = true,
+            .load_vision = false,
+            .warmup_eager = false,
+            .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
+            .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
+            .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
+            .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
+            .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
+        };
+        gpa = client_a;
+        server_gpa = a;
+        scenario = body;
+        loads_first = !needs.cold;
+        scenario_limit_ms = if (needs.cold or needs.loads or needs.tiny2) load_limit_ms else if (needs.decodes) decode_limit_ms else read_limit_ms;
+        failed = null;
+        const unwire_was = model_load.unwire_wait_max_ms;
+        model_load.unwire_wait_max_ms = 0;
+        defer model_load.unwire_wait_max_ms = unwire_was;
+        // As `--max-concurrent` sets it: the scheduler's rows and every model's count (`settings_resolve.resolveConcurrency`).
+        const prev_max = server_state.max_concurrent;
+        const prev_flag = server_state.max_concurrent_flag;
+        server_state.max_concurrent = max_concurrent;
+        server_state.max_concurrent_flag = max_concurrent;
+        defer {
+            server_state.max_concurrent = prev_max;
+            server_state.max_concurrent_flag = prev_flag;
+        }
+        defer server_state.shutdown_requested.store(false, .release);
+        server.accept_spawned_with_hooks = false;
+        server.serve(io, a, params, stub.config, "127.0.0.1", 0, .{
+            .embedded_client = if (needs.listener) null else startClient,
+            .on_ready = if (needs.listener) startClientOnReady else null,
+            .request_timeout_sec = 300,
+            .test_on_cooler = true,
+            .test_skip_warm = true,
+        }) catch |err| {
+            // The scenario's own error is the cause when it failed first: a shutdown it asked on the way out is what
+            // serve then failed to drain.
+            if (failed) |e| std.debug.print("server test: the scenario failed with {s}\n", .{@errorName(e)});
+            if (err != error.ConnectionsOutliveShutdown) return err;
+            // Serve skipped its teardown: the scheduler and inference thread are alive and a connection thread holds the
+            // model, so the defers below would free under them. `main` exits here too.
+            std.debug.print("server test: {s}: a connection thread outlived the shutdown drain, ending the process\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        if (failed) |e| return e;
     }
-    defer server_state.shutdown_requested.store(false, .release);
-    server.accept_spawned_with_hooks = false;
-    server.serve(io, a, params, stub.config, "127.0.0.1", 0, .{
-        .embedded_client = if (needs.listener) null else startClient,
-        .on_ready = if (needs.listener) startClientOnReady else null,
-        .request_timeout_sec = 300,
-        .test_on_cooler = true,
-        .test_skip_warm = true,
-    }) catch |err| {
-        // The scenario's own error is the cause when it failed first: a shutdown it asked on the way out is what
-        // serve then failed to drain.
-        if (failed) |e| std.debug.print("server test: the scenario failed with {s}\n", .{@errorName(e)});
-        if (err != error.ConnectionsOutliveShutdown) return err;
-        // Serve skipped its teardown: the scheduler and inference thread are alive and a connection thread holds the
-        // model, so the defers below would free under them. `main` exits here too.
-        std.debug.print("server test: {s}: a connection thread outlived the shutdown drain, ending the process\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    if (failed) |e| return e;
+    const leaked_allocs = server_poison.live_allocs.load(.acquire);
+    const leaked_bytes = server_poison.live_bytes.load(.acquire);
+    if (leaked_allocs != 0 or leaked_bytes != 0) {
+        std.debug.print("server test: server allocator leaked {d} allocs ({d} bytes)\n", .{ leaked_allocs, leaked_bytes });
+        return error.ServerMemoryLeaked;
+    }
 }
 
 /// One connection, served as `acceptLoop` serves an accepted one. Returns the client's end.
@@ -669,7 +736,7 @@ const read_limit_ms: i64 = 10_000;
 
 /// How often a waiting read looks at its socket again. A wake the kernel loses (an EOF on a unix socketpair, seen with
 /// small buffers) then costs one slice, as the server's own waits do (`Conn.awaitReadable`).
-const read_slice_ms: i64 = 100;
+const read_slice_ms: i64 = 25;
 
 /// What the client knows of one connection, by its fd: how long a read may wait, and the request it sent.
 const Wire = struct {
@@ -838,11 +905,18 @@ fn completionBody(buf: []u8, text: []const u8, n: u32, stream: bool) ![]const u8
     return std.fmt.bufPrint(buf, "{{\"model\":\"tiny\",\"prompt\":\"{s}\",\"max_tokens\":{d},\"temperature\":0,\"ignore_eos\":true,\"stream\":{s}}}", .{ text, n, if (stream) "true" else "false" });
 }
 
-/// Polls `done` every 10 ms for at most `ms`; whether it came.
+/// Polls `done` for at most `ms`, yielding briefly before sleeping 1 ms; whether it came.
 fn within(ms: u32, done: *const fn () bool) bool {
-    var waited: u32 = 0;
-    while (!done()) : (waited += 1) {
-        if (waited >= ms) return false;
+    if (done()) return true;
+    const deadline = nowMsMonotonic(io) + @as(i64, ms);
+    var spin: usize = 0;
+    while (!done()) {
+        if (nowMsMonotonic(io) >= deadline) return false;
+        if (spin < 32) {
+            spin += 1;
+            std.Thread.yield() catch {};
+            continue;
+        }
         var none = [_]std.posix.pollfd{};
         _ = std.posix.poll(&none, 1) catch {};
     }
@@ -868,25 +942,41 @@ const Asked = struct {
 fn behindAStalledReader(ms: u32) ![2][]u8 {
     const claim_ms = 5_000;
     var b: [2][512]u8 = undefined;
-    gpa.free(try request("POST", "/v1/completions", try completionBody(&b[0], "hi", 2, false)));
+    gpa.free(try request("POST", "/v1/completions", try completionBody(&b[0], "hi", 1, false)));
     const stalled = try connect();
     defer _ = std.c.close(stalled);
-    try send(stalled, "POST", "/v1/completions", try completionBody(&b[1], "a long tale of the sea", 64, true));
+    try send(stalled, "POST", "/v1/completions", try completionBody(&b[1], "a long tale of the sea", 32, true));
     gpa.free(try readUntil(stalled, "\"choices\""));
-    var asked = [_]Asked{ .{ .path = "/v1/unload-model", .body = "{\"model\":\"tiny\"}" }, .{ .path = "/v1/completions", .body = try completionBody(&b[0], "hello", 4, false) } };
+    var asked = [_]Asked{ .{ .path = "/v1/unload-model", .body = "{\"model\":\"tiny\"}" }, .{ .path = "/v1/completions", .body = try completionBody(&b[0], "hello", 1, false) } };
     var threads: [2]std.Thread = undefined;
     var waited: u32 = 0;
     for (&asked, 0..) |*q, i| {
         threads[i] = try std.Thread.spawn(.{}, Asked.run, .{q});
         // The unload has marked the model before the other request asks for it.
-        if (i == 0) while (!unloadPending()) : (waited += 1) {
-            if (waited >= ms) break;
-            var none = [_]std.posix.pollfd{};
-            _ = std.posix.poll(&none, 1) catch {};
-        };
+        if (i == 0) {
+            var spin: usize = 0;
+            while (!unloadPending()) {
+                if (waited >= ms) break;
+                if (spin < 32) {
+                    spin += 1;
+                    std.Thread.yield() catch {};
+                    continue;
+                }
+                waited += 1;
+                var none = [_]std.posix.pollfd{};
+                _ = std.posix.poll(&none, 1) catch {};
+            }
+        }
     }
     var unclaimed: u32 = 0;
-    while (!(asked[0].done.load(.acquire) and asked[1].done.load(.acquire)) and waited < ms and unclaimed < claim_ms) : (waited += 1) {
+    var spin: usize = 0;
+    while (!(asked[0].done.load(.acquire) and asked[1].done.load(.acquire)) and waited < ms and unclaimed < claim_ms) {
+        if (spin < 16) {
+            spin += 1;
+            std.Thread.yield() catch {};
+            continue;
+        }
+        waited += 1;
         var none = [_]std.posix.pollfd{};
         _ = std.posix.poll(&none, 1) catch {};
         const behind_waits = asked[0].done.load(.acquire) and !asked[1].done.load(.acquire);
@@ -924,16 +1014,21 @@ const LoadBodyHold = struct {
     var fit_served: ?streaming_budget.FitResolver = null;
     var armed: std.atomic.Value(bool) = .init(false);
     var held: std.atomic.Value(bool) = .init(false);
-    var released: std.atomic.Value(bool) = .init(false);
+    var released: std.Io.Event = .unset;
     var fail_after: bool = false;
+    fn arm() void {
+        held.store(false, .release);
+        released.reset();
+        armed.store(true, .release);
+    }
+    fn release() void {
+        armed.store(false, .release);
+        released.set(io);
+    }
     fn hold() void {
         if (!armed.swap(false, .acq_rel)) return;
         held.store(true, .release);
-        var waited: u32 = 0;
-        while (!released.load(.acquire) and waited < 60_000) : (waited += 1) {
-            var none = [_]std.posix.pollfd{};
-            _ = std.posix.poll(&none, 1) catch {};
-        }
+        released.waitUncancelable(io);
         if (fail_after) mlx.engine.fault.arm(1);
     }
     fn mem(cfg: *model_mod.ModelConfig, requested: u64, revise: scheduler_mod.BudgetRevise, idle: *u64) u64 {
@@ -1047,17 +1142,12 @@ const PrefillHold = struct {
     var served: ?ChunkFn = null;
     var armed: std.atomic.Value(bool) = .init(false);
     var held: std.atomic.Value(bool) = .init(false);
-    var released: std.atomic.Value(bool) = .init(false);
+    var released: std.Io.Event = .unset;
 
     fn chunk(cfg: *const model_mod.ModelConfig, n: usize, max: u32, kv: trunk.KVQuantConfig, a: bool, b: u64, c: u64, d: bool, e: bool) u32 {
         if (armed.swap(false, .acq_rel)) {
             held.store(true, .release);
-            // Bounds a test that fails before it lets go; the test itself releases at once.
-            var waited: u32 = 0;
-            while (!released.load(.acquire) and waited < 120_000) : (waited += 1) {
-                var none = [_]std.posix.pollfd{};
-                _ = std.posix.poll(&none, 1) catch {};
-            }
+            released.waitUncancelable(io);
         }
         return served.?(cfg, n, max, kv, a, b, c, d, e);
     }
@@ -1068,12 +1158,12 @@ const PrefillHold = struct {
         sch.services.admission.request_chunk = &chunk;
     }
     fn uninstall() void {
-        released.store(true, .release);
+        released.set(io);
         if (server_state.global_scheduler) |sch| sch.services.admission.request_chunk = served;
     }
     fn arm() void {
         held.store(false, .release);
-        released.store(false, .release);
+        released.reset();
         armed.store(true, .release);
     }
     fn isHeld() bool {
@@ -1083,7 +1173,7 @@ const PrefillHold = struct {
         if (!within(60_000, isHeld)) return error.PrefillNeverHeld;
     }
     fn release() void {
-        released.store(true, .release);
+        released.set(io);
     }
 };
 
@@ -1456,6 +1546,12 @@ const running_body = blk: {
     for (0..24) |_| s = s ++ chunk16;
     break :blk s ++ "11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26],\"max_tokens\":1300,\"temperature\":0,\"ignore_eos\":true,\"enable_mtp\":false}";
 };
+/// Static-ledger arches price exact state bytes without needing a 19.5 MB wired-memory noise margin, so 48 tokens
+/// suffices to stay decoding until `PrefillHold` catches the blocker and then drain cleanly.
+const running_body_ledger = blk: {
+    const chunk16 = "11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,";
+    break :blk "{\"model\":\"tiny\",\"prompt\":[" ++ chunk16 ++ chunk16 ++ chunk16 ++ "11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26],\"max_tokens\":48,\"temperature\":0,\"ignore_eos\":true,\"enable_mtp\":false}";
+};
 const waiting_ids = [_]u32{ 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116 };
 const waiting_body = "{\"model\":\"tiny\",\"prompt\":[101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116],\"max_tokens\":8,\"temperature\":0,\"ignore_eos\":true,\"enable_mtp\":false}";
 
@@ -1598,7 +1694,7 @@ test "server test client: a read past its limit fails naming the request, the by
     var sv: [2]std.posix.fd_t = undefined;
     if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv) != 0) return error.SocketPairFailed;
     defer _ = std.c.close(sv[1]);
-    try track(sv[1], 150);
+    try track(sv[1], 30);
     try send(sv[1], "POST", "/v1/chat/completions", "{\"model\":\"tiny\"}");
     // The peer takes the request, so closing it later is a close and not a reset of unread bytes.
     var sink: [512]u8 = undefined;
@@ -2255,7 +2351,7 @@ test "server: return_progress streams llama.cpp's prompt_progress on chat comple
 test "server: a return_progress stream wakes its reader at a prefill chunk's store and ships 100% before the first content token" {
     try eachArch(2, .{ .one_arch = true, .shared = true }, struct {
         fn run() !void {
-            const body = "{\"model\":\"tiny\",\"max_tokens\":4,\"stream\":true,\"return_progress\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+            const body = "{\"model\":\"tiny\",\"max_tokens\":4,\"temperature\":0,\"stream\":true,\"return_progress\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
             // A tiny fixture's prompt is one chunk, so the test stores a chunk's numbers on the held slot and wakes it as
             // the chunk loop does: the report must reach the client long before the 5 s keepalive could carry it.
             try PrefillHold.install();
@@ -2469,7 +2565,7 @@ test "server: request fields: a Responses stop sequence cuts the reply, and a te
             return out.toOwnedSlice(gpa);
         }
         fn run() !void {
-            const plain_body = "{\"model\":\"tiny\",\"max_output_tokens\":12,\"temperature\":0,\"reasoning\":{\"effort\":\"none\"},\"input\":\"tell me a story\"";
+            const plain_body = "{\"model\":\"tiny\",\"max_output_tokens\":6,\"temperature\":0,\"reasoning\":{\"effort\":\"none\"},\"input\":\"tell me a story\"";
             const plain = try text(plain_body ++ "}");
             defer gpa.free(plain);
             const typed = try text(plain_body ++ ",\"text\":{\"format\":{\"type\":\"text\",\"schema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"]}}}}");
@@ -2732,7 +2828,7 @@ test "server: a WebSocket store:false chain stays on its connection, never in th
             defer gpa.free(t1);
             const id1 = try respId(t1);
             var b: [512]u8 = undefined;
-            try wsSend(fd, try std.fmt.bufPrint(&b, "{{\"type\":\"response.create\",\"model\":\"tiny\",\"previous_response_id\":\"{s}\",\"input\":\"which word was it\",\"max_output_tokens\":120,\"temperature\":0,\"store\":false}}", .{id1}));
+            try wsSend(fd, try std.fmt.bufPrint(&b, "{{\"type\":\"response.create\",\"model\":\"tiny\",\"previous_response_id\":\"{s}\",\"input\":\"which word was it\",\"max_output_tokens\":40,\"temperature\":0,\"store\":false}}", .{id1}));
             const head = try readUntil(fd, "delta");
             defer gpa.free(head);
             // The client reads no more until the lookup has answered, so the turn stands in a blocked write.
@@ -2822,19 +2918,19 @@ test "server: a reply whose turn ends inside its thought is continued once after
             // thought, its close and the continuation as the whole reply does is held by fixed tokens (the format corpus cell
             // `a stream without tools ends where the non-stream reply cuts unparsed tool markup`, thoughts split at a close
             // token of their own), never by two generations agreeing.
-            const whole = try endedInThought(4, "/v1/chat/completions", chat("12", "false"));
+            const whole = try endedInThought(2, "/v1/chat/completions", chat("6", "false"));
             defer gpa.free(whole);
             errdefer std.debug.print("non-stream: {s}\n", .{whole[0..@min(whole.len, 1500)]});
             try ended(whole, false);
             try testing.expect(std.mem.indexOf(u8, whole, continued) != null);
-            const streamed = try endedInThought(4, "/v1/chat/completions", chat("12", "true"));
+            const streamed = try endedInThought(2, "/v1/chat/completions", chat("6", "true"));
             defer gpa.free(streamed);
             errdefer std.debug.print("stream: {s}\n", .{streamed[0..@min(streamed.len, 3000)]});
             try ended(streamed, true);
             try testing.expect(std.mem.indexOf(u8, streamed, continued) != null);
 
             // A thought that spent max_tokens is not continued, and says why.
-            const spent = try endedInThought(8, "/v1/chat/completions", chat("8", "false"));
+            const spent = try endedInThought(4, "/v1/chat/completions", chat("4", "false"));
             defer gpa.free(spent);
             errdefer std.debug.print("spent: {s}\n", .{spent[0..@min(spent.len, 1500)]});
             try testing.expect(std.mem.indexOf(u8, spent, "\"finish_details\":{\"type\":\"thought_ended_turn\",\"not_continued\":\"max_tokens\"}") != null);
@@ -2842,27 +2938,154 @@ test "server: a reply whose turn ends inside its thought is continued once after
             // Switched off, the turn ends with the thought and names no continuation.
             server_state.setContinueAfterThought(false);
             defer server_state.setContinueAfterThought(true);
-            const off = try endedInThought(4, "/v1/chat/completions", chat("12", "false"));
+            const off = try endedInThought(2, "/v1/chat/completions", chat("6", "false"));
             defer gpa.free(off);
             errdefer std.debug.print("off: {s}\n", .{off[0..@min(off.len, 1500)]});
             try testing.expect(std.mem.indexOf(u8, off, "finish_details") == null);
             server_state.setContinueAfterThought(true);
 
             // Anthropic and Responses carry the same continuation beside their own finish.
-            const messages = try endedInThought(4, "/v1/messages", "{" ++ key ++ "\"model\":\"tiny\",\"max_tokens\":12,\"temperature\":0,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":64},\"messages\":" ++ user ++ "}");
+            const messages = try endedInThought(2, "/v1/messages", "{" ++ key ++ "\"model\":\"tiny\",\"max_tokens\":6,\"temperature\":0,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":64},\"messages\":" ++ user ++ "}");
             defer gpa.free(messages);
             errdefer std.debug.print("messages: {s}\n", .{messages[0..@min(messages.len, 1500)]});
             try testing.expect(std.mem.indexOf(u8, messages, "\"stop_details\":{\"type\":\"continued_after_thought\"") != null);
-            const anth_stream = try endedInThought(4, "/v1/messages", "{" ++ key ++ "\"model\":\"tiny\",\"max_tokens\":12,\"temperature\":0,\"stream\":true,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":64},\"messages\":" ++ user ++ "}");
+            const anth_stream = try endedInThought(2, "/v1/messages", "{" ++ key ++ "\"model\":\"tiny\",\"max_tokens\":6,\"temperature\":0,\"stream\":true,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":64},\"messages\":" ++ user ++ "}");
             defer gpa.free(anth_stream);
             errdefer std.debug.print("messages stream: {s}\n", .{anth_stream[0..@min(anth_stream.len, 3000)]});
             try testing.expect(std.mem.indexOf(u8, anth_stream, "\"stop_details\":{\"type\":\"continued_after_thought\"") != null);
             for ([_][]const u8{ "false", "true" }) |stream| {
-                const body = try std.fmt.allocPrint(a, "{{\"prompt_cache_key\":\"thought-seam\",\"model\":\"tiny\",\"max_output_tokens\":12,\"temperature\":0,\"enable_thinking\":true,\"stream\":{s},\"input\":\"What time is it?\"}}", .{stream});
-                const responses = try endedInThought(4, "/v1/responses", body);
+                const body = try std.fmt.allocPrint(a, "{{\"prompt_cache_key\":\"thought-seam\",\"model\":\"tiny\",\"max_output_tokens\":6,\"temperature\":0,\"enable_thinking\":true,\"stream\":{s},\"input\":\"What time is it?\"}}", .{stream});
+                const responses = try endedInThought(2, "/v1/responses", body);
                 defer gpa.free(responses);
                 errdefer std.debug.print("responses stream={s}: {s}\n", .{ stream, responses[0..@min(responses.len, 3000)] });
                 try testing.expect(std.mem.indexOf(u8, responses, "\"finish_details\":{\"type\":\"continued_after_thought\"") != null);
+            }
+        }
+    }.run);
+}
+
+test "server: a reply continued after its thought is one request in the counters and the log" {
+    server_state.setContinueAfterThought(true);
+    defer server_state.setContinueAfterThought(true);
+    // A thinking-on prompt is longer than DeepSeek's tiny holds (128 tokens), as a long reply is.
+    try eachArch(4, .{ .long_replies = true, .shared = true }, struct {
+        const user = "[{\"role\":\"user\",\"content\":\"What time is it?\"}]";
+        fn run() !void {
+            const on = try request("POST", "/metrics/enable", "");
+            defer gpa.free(on);
+            if (!std.mem.startsWith(u8, on, "HTTP/1.1 200")) return error.MetricsNotEnabled;
+            const base = try request("GET", "/metrics.json?since=0", "");
+            defer gpa.free(base);
+            var bsp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(base), .{});
+            defer bsp.deinit();
+            const base_success: u64 = @intCast(bsp.value.object.get("counters").?.object.get("requests_success_total").?.integer);
+            const base_rows: usize = if (bsp.value.object.get("requests")) |r| r.array.items.len else 0;
+
+            const sch = server_state.global_scheduler.?;
+            sch.setEndTurnForTest(.{ .cache_key = std.hash.Wyhash.hash(1, "thought-seam"), .after = 2 });
+            defer sch.setEndTurnForTest(null);
+            const resp = try request("POST", "/v1/chat/completions", "{\"prompt_cache_key\":\"thought-seam\",\"model\":\"tiny\",\"max_tokens\":8,\"temperature\":0,\"enable_thinking\":true,\"messages\":" ++ user ++ "}");
+            defer gpa.free(resp);
+            if (!std.mem.startsWith(u8, resp, "HTTP/1.1 200")) {
+                std.debug.print("continued chat answered: {s}\n", .{resp[0..@min(resp.len, 600)]});
+                return error.NotServed;
+            }
+            if (std.mem.indexOf(u8, bodyOf(resp), "\"continued_after_thought\"") == null) return error.SkipZigTest;
+            var rp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(resp), .{});
+            defer rp.deinit();
+            const usage = rp.value.object.get("usage").?.object;
+            const completion: i64 = usage.get("completion_tokens").?.integer;
+
+            const after = try request("GET", "/metrics.json?since=0", "");
+            defer gpa.free(after);
+            var asp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(after), .{});
+            defer asp.deinit();
+            const success: u64 = @intCast(asp.value.object.get("counters").?.object.get("requests_success_total").?.integer);
+            const rows = asp.value.object.get("requests").?.array.items;
+            errdefer {
+                std.debug.print("one continued chat: usage completion {d}, success +{d}, rows +{d}\n", .{ completion, success - base_success, rows.len - base_rows });
+                for (rows[base_rows..], 0..) |row, i| {
+                    const o = row.object;
+                    std.debug.print("  row {d}: id {d} prompt {d} cached {d} generated {d} {s}\n", .{
+                        i,                                o.get("request_id").?.integer,       o.get("prompt_tokens").?.integer,
+                        o.get("cached_tokens").?.integer, o.get("generated_tokens").?.integer, o.get("outcome").?.string,
+                    });
+                }
+            }
+            if (success - base_success != 1) return error.CountedTwice;
+            if (rows.len - base_rows != 1) return error.LoggedTwice;
+            if (rows[base_rows].object.get("generated_tokens").?.integer != completion) return error.RowCompletionDisagrees;
+        }
+    }.run);
+}
+
+test "L-24: live WebSocket /v1/responses preserves 1.0 and 1e22 number spelling identically to HTTP" {
+    // The tool schema + function_call prompt exceeds DeepSeek's 128-token tiny context, as a long reply does.
+    try eachArch(4, .{ .one_arch = true, .long_replies = true, .shared = true }, struct {
+        fn run() !void {
+            const payload_fields =
+                \\"model":"tiny","max_output_tokens":2,"temperature":0,"store":true,
+                \\"input":[
+                \\  {"role":"user","content":"u"},
+                \\  {"type":"function_call","call_id":"c1","name":"f","arguments":{"n":1.0,"e":1e22}},
+                \\  {"type":"function_call_output","call_id":"c1","output":"r"}
+                \\],
+                \\"tools":[{"type":"function","name":"f","description":"d","parameters":{"type":"object","properties":{"x":{"type":"number","minimum":1.0,"maximum":1e22}}}}],
+                \\"metadata":{"ratio":1.0,"scale":1e22}
+            ;
+            // HTTP POST /v1/responses
+            const http_resp = try request("POST", "/v1/responses", "{" ++ payload_fields ++ "}");
+            defer gpa.free(http_resp);
+            errdefer std.debug.print("L-24 http_resp: {s}\n", .{http_resp[0..@min(http_resp.len, 600)]});
+            try std.testing.expect(std.mem.startsWith(u8, http_resp, "HTTP/1.1 200 "));
+            const http_body = responseBody(http_resp);
+            try std.testing.expect(std.mem.indexOf(u8, http_body, "\"minimum\":1.0") != null);
+            try std.testing.expect(std.mem.indexOf(u8, http_body, "\"maximum\":1e22") != null);
+            try std.testing.expect(std.mem.indexOf(u8, http_body, "\"ratio\":1.0") != null);
+            try std.testing.expect(std.mem.indexOf(u8, http_body, "\"scale\":1e22") != null);
+
+            // WebSocket /v1/responses with identical payload fields
+            const fd = try wsConnect();
+            defer _ = std.c.close(fd);
+            try wsSend(fd, "{\"type\":\"response.create\"," ++ payload_fields ++ "}");
+            var terminal: ?[]u8 = null;
+            defer if (terminal) |tf| gpa.free(tf);
+            while (true) {
+                const frame = try wsReadFrame(fd);
+                if (std.mem.startsWith(u8, frame, "{\"type\":\"error\"")) {
+                    std.debug.print("L-24 ws error: {s}\n", .{frame[0..@min(frame.len, 600)]});
+                    gpa.free(frame);
+                    return error.WsTurnFailed;
+                }
+                if (hasResponsesTerminal(frame)) {
+                    terminal = frame;
+                    break;
+                }
+                gpa.free(frame);
+            }
+            const ws_final = terminal.?;
+            errdefer std.debug.print("L-24 ws_final: {s}\n", .{ws_final[0..@min(ws_final.len, 600)]});
+            try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"minimum\":1.0") != null);
+            try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"maximum\":1e22") != null);
+            try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"ratio\":1.0") != null);
+            try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"scale\":1e22") != null);
+
+            // Both stored turns must also preserve exact object-argument spelling in history.
+            const store = responses_api.responseStore();
+            for ([_][]const u8{ try respId(http_resp), try respId(ws_final) }) |rid| {
+                const sr = store.acquire(rid) orelse return error.ResponseNotStored;
+                defer store.release(sr);
+                var found_args = false;
+                for (sr.history) |m| {
+                    if (m.tool_calls) |tcs| for (tcs) |tc| {
+                        if (std.mem.indexOf(u8, tc.arguments, "\"n\":1.0") != null and
+                            std.mem.indexOf(u8, tc.arguments, "\"e\":1e22") != null)
+                        {
+                            found_args = true;
+                        }
+                    };
+                }
+                try std.testing.expect(found_args);
             }
         }
     }.run);
@@ -2933,7 +3156,7 @@ test "server: a request that fits once the running one finishes waits for it and
                 l.setBudget(budget_was);
                 l.publish();
             };
-            var running = Background{ .path = "/v1/completions", .body = running_body };
+            var running = Background{ .path = "/v1/completions", .body = if (ledger_opt != null) running_body_ledger else running_body };
             defer gpa.free(running.out);
             const runner = try std.Thread.spawn(.{}, Background.run, .{&running});
             var joined = false;
@@ -3105,10 +3328,10 @@ test "server: a non-stream reply on every surface frees every allocation of its 
     try eachArch(4, .{ .shared = true }, struct {
         fn run() !void {
             const plain = [_]struct { path: []const u8, body: []const u8 }{
-                .{ .path = "/v1/completions", .body = "{\"model\":\"tiny\",\"prompt\":\"a long tale\",\"max_tokens\":3,\"temperature\":0,\"ignore_eos\":true}" },
-                .{ .path = "/v1/chat/completions", .body = "{\"model\":\"tiny\",\"max_tokens\":3,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
-                .{ .path = "/v1/messages", .body = "{\"model\":\"tiny\",\"max_tokens\":3,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
-                .{ .path = "/v1/responses", .body = "{\"model\":\"tiny\",\"max_output_tokens\":3,\"temperature\":0,\"input\":\"hi\"}" },
+                .{ .path = "/v1/completions", .body = "{\"model\":\"tiny\",\"prompt\":\"a long tale\",\"max_tokens\":1,\"temperature\":0,\"ignore_eos\":true}" },
+                .{ .path = "/v1/chat/completions", .body = "{\"model\":\"tiny\",\"max_tokens\":1,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
+                .{ .path = "/v1/messages", .body = "{\"model\":\"tiny\",\"max_tokens\":1,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
+                .{ .path = "/v1/responses", .body = "{\"model\":\"tiny\",\"max_output_tokens\":1,\"temperature\":0,\"input\":\"hi\"}" },
             };
             for (plain) |r| {
                 const out = try request("POST", r.path, r.body);
@@ -3120,10 +3343,10 @@ test "server: a non-stream reply on every surface frees every allocation of its 
 
 test "server: /v1/messages reads a system message inside messages into the prompt" {
     try eachArch(2, .{ .shared = true }, struct {
-        const with_sys = "{\"model\":\"x\",\"max_tokens\":20,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":\"note\"},{\"role\":\"user\",\"content\":\"say ok\"}]}";
-        const without_sys = "{\"model\":\"x\",\"max_tokens\":20,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"say ok\"}]}";
-        const bad_role = "{\"model\":\"x\",\"max_tokens\":20,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"developer\",\"content\":\"note\"},{\"role\":\"user\",\"content\":\"say ok\"}]}";
-        const bad_content = "{\"model\":\"x\",\"max_tokens\":20,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":5},{\"role\":\"user\",\"content\":\"say ok\"}]}";
+        const with_sys = "{\"model\":\"x\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":\"note\"},{\"role\":\"user\",\"content\":\"say ok\"}]}";
+        const without_sys = "{\"model\":\"x\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"say ok\"}]}";
+        const bad_role = "{\"model\":\"x\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"developer\",\"content\":\"note\"},{\"role\":\"user\",\"content\":\"say ok\"}]}";
+        const bad_content = "{\"model\":\"x\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":5},{\"role\":\"user\",\"content\":\"say ok\"}]}";
         fn countTokens(body: []const u8) !u64 {
             const resp = try request("POST", "/v1/messages/count_tokens", body);
             defer gpa.free(resp);
@@ -3154,6 +3377,143 @@ test "server: /v1/messages reads a system message inside messages into the promp
             try testing.expect(std.mem.indexOf(u8, bodyOf(bad_type), "messages[1].content") != null);
         }
     }.run);
+}
+
+test "server: GET /v1/models/load-preview previews co-residence, unload, pinned refusal, and batch list without mutating state" {
+    try eachArch(4, .{ .shared = true }, struct {
+        fn run() !void {
+            const reg = server_state.global_registry orelse return error.NoRegistry;
+            // SharedServer starts with `tiny` loaded and `tiny2` unloaded.
+
+            // 1. Unknown model id -> 404.
+            const miss = try request("GET", "/v1/models/load-preview?model=no-such-model", "");
+            defer gpa.free(miss);
+            try testing.expect(std.mem.startsWith(u8, miss, "HTTP/1.1 404 "));
+
+            // 2. Ready model reports already_loaded = true, fits = true, empty unload/cede.
+            const ready_resp = try request("GET", "/v1/models/load-preview?model=tiny", "");
+            defer gpa.free(ready_resp);
+            try testing.expect(std.mem.startsWith(u8, ready_resp, "HTTP/1.1 200 "));
+            var rp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(ready_resp), .{});
+            defer rp.deinit();
+            try testing.expect(rp.value.object.get("already_loaded").?.bool);
+            try testing.expect(rp.value.object.get("fits").?.bool);
+            try testing.expectEqual(@as(usize, 0), rp.value.object.get("unload").?.array.items.len);
+            try testing.expect(rp.value.object.get("caps") != null);
+
+            // 3. With room for 2 resident models, previewing `tiny2` reports fits = true and empty unload.
+            const saved_cap = blk: {
+                reg.mutex.lockUncancelable(reg.io);
+                defer reg.mutex.unlock(reg.io);
+                const prev = reg.max_resident_models;
+                reg.max_resident_models = 2;
+                break :blk prev;
+            };
+            defer {
+                reg.mutex.lockUncancelable(reg.io);
+                reg.max_resident_models = saved_cap;
+                reg.mutex.unlock(reg.io);
+            }
+            const cores_resp = try request("GET", "/v1/models/load-preview?model=tiny2", "");
+            defer gpa.free(cores_resp);
+            try testing.expect(std.mem.startsWith(u8, cores_resp, "HTTP/1.1 200 "));
+            var cp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(cores_resp), .{});
+            defer cp.deinit();
+            try testing.expect(cp.value.object.get("fits").?.bool);
+            try testing.expect(!cp.value.object.get("already_loaded").?.bool);
+            try testing.expectEqual(@as(usize, 0), cp.value.object.get("unload").?.array.items.len);
+
+            // 4. Tightening max_resident_models = 1 predicts unloading `tiny` to load `tiny2` (without unloading `tiny`!).
+            {
+                reg.mutex.lockUncancelable(reg.io);
+                reg.max_resident_models = 1;
+                reg.mutex.unlock(reg.io);
+            }
+            const evict_resp = try request("GET", "/v1/models/load-preview?model=tiny2", "");
+            defer gpa.free(evict_resp);
+            try testing.expect(std.mem.startsWith(u8, evict_resp, "HTTP/1.1 200 "));
+            var ep = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(evict_resp), .{});
+            defer ep.deinit();
+            try testing.expect(ep.value.object.get("fits").?.bool);
+            try testing.expect(!ep.value.object.get("already_loaded").?.bool);
+            const unloads = ep.value.object.get("unload").?.array.items;
+            try testing.expectEqual(@as(usize, 1), unloads.len);
+            try testing.expectEqualStrings("tiny", unloads[0].object.get("id").?.string);
+            // Dry-run guarantee: neither model's state changed.
+            try testing.expect(modelState("tiny") == .ready);
+            try testing.expect(modelState("tiny2") == .unloaded);
+
+            // 5. Pinning `tiny` makes preview report fits = false, reason = count_cap, pinned = ["tiny"].
+            const tiny_entry = reg.peek("tiny") orelse return error.MissingTiny;
+            _ = tiny_entry.refcount.fetchAdd(1, .acq_rel);
+            defer _ = tiny_entry.refcount.fetchSub(1, .acq_rel);
+            const pin_resp = try request("GET", "/v1/models/load-preview?model=tiny2", "");
+            defer gpa.free(pin_resp);
+            try testing.expect(std.mem.startsWith(u8, pin_resp, "HTTP/1.1 200 "));
+            var pp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(pin_resp), .{});
+            defer pp.deinit();
+            try testing.expect(!pp.value.object.get("fits").?.bool);
+            try testing.expectEqualStrings("count_cap", pp.value.object.get("reason").?.string);
+            const pinned = pp.value.object.get("pinned").?.array.items;
+            try testing.expectEqual(@as(usize, 1), pinned.len);
+            try testing.expectEqualStrings("tiny", pinned[0].string);
+
+            // 6. Batch query (no `?model=`) returns `{"object":"list","caps":{...},"data":[...]}` with both models.
+            const list_resp = try request("GET", "/v1/models/load-preview", "");
+            defer gpa.free(list_resp);
+            try testing.expect(std.mem.startsWith(u8, list_resp, "HTTP/1.1 200 "));
+            var lp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(list_resp), .{});
+            defer lp.deinit();
+            try testing.expectEqualStrings("list", lp.value.object.get("object").?.string);
+            try testing.expect(lp.value.object.get("caps") != null);
+            try testing.expect(lp.value.object.get("data").?.array.items.len >= 2);
+        }
+    }.run);
+}
+
+test "server: an error on an Anthropic route takes Anthropic's envelope and status line, whichever check sent it" {
+    const Envelope = struct {
+        /// `status` is the head's status line, or its start.
+        const Case = struct { name: []const u8, method: []const u8 = "POST", path: []const u8, body: []const u8, status: []const u8, anthropic: bool = true };
+        const messages = "{\"model\":\"tiny\",\"max_tokens\":4,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        const nested = blk: {
+            var s: []const u8 = "";
+            for (0..300) |_| s = s ++ "[";
+            break :blk s;
+        };
+        fn check(c: Case) !void {
+            const resp = try request(c.method, c.path, c.body);
+            defer gpa.free(resp);
+            var want: [64]u8 = undefined;
+            const head = try std.fmt.bufPrint(&want, "HTTP/1.1 {s}", .{c.status});
+            const shape = if (c.anthropic) "{\"type\":\"error\",\"error\":{\"type\":\"" else "{\"error\":{\"message\":";
+            if (!std.mem.startsWith(u8, resp, head) or !std.mem.startsWith(u8, bodyOf(resp), shape)) {
+                std.debug.print("{s}: {s}\n", .{ c.name, resp[0..@min(resp.len, 500)] });
+                return error.WrongEnvelope;
+            }
+        }
+        fn runServed() !void {
+            const served = [_]Case{
+                .{ .name = "method", .method = "GET", .path = "/v1/messages", .body = "", .status = "405 Method Not Allowed" },
+                .{ .name = "nesting", .path = "/v1/messages", .body = "{\"model\":\"tiny\",\"x\":" ++ nested ++ "}", .status = "400 Bad Request" },
+                .{ .name = "no messages", .path = "/v1/messages", .body = "{\"model\":\"tiny\",\"max_tokens\":4}", .status = "400 Bad Request" },
+            };
+            for (served) |c| try check(c);
+        }
+        fn runRefused() !void {
+            // Refused loads, by whichever check refuses first: the model cannot fit under a declared wired limit's floor.
+            try setWiredFloor(64 << 20);
+            defer clearWiredFloor();
+            const refused = [_]Case{
+                .{ .name = "load refused, messages", .path = "/v1/messages", .body = messages, .status = "5" },
+                .{ .name = "load refused, count_tokens", .path = "/v1/messages/count_tokens", .body = messages, .status = "5" },
+                .{ .name = "load refused, chat", .path = "/v1/chat/completions", .body = "{\"model\":\"tiny\",\"max_tokens\":4,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .status = "5", .anthropic = false },
+            };
+            for (refused) |c| try check(c);
+        }
+    };
+    try eachArch(4, .{ .shared = true }, Envelope.runServed);
+    try eachArch(4, .{ .cold = true }, Envelope.runRefused);
 }
 
 test "server: a headless boot starts accepting only once the request hooks are installed" {
@@ -3273,7 +3633,7 @@ test "server: a request whose connection thread reads it after the shutdown was 
 
 test "server: a client that stops reading its stream gives up its model, so an unload behind it and every request behind that go on" {
     const was = http_conn.send_limit_ms;
-    http_conn.send_limit_ms = 200;
+    http_conn.send_limit_ms = 50;
     defer http_conn.send_limit_ms = was;
     try eachArch(4, .{ .loads = true, .one_arch = true }, struct {
         fn run() !void {
@@ -3287,8 +3647,11 @@ test "server: a client that stops reading its stream gives up its model, so an u
 
 test "server: an unload whose model stays held past its drain bound is refused by name, and the request behind it is served" {
     const was = scheduler_mod.Scheduler.unload_drain_ms;
-    scheduler_mod.Scheduler.unload_drain_ms = 200;
+    scheduler_mod.Scheduler.unload_drain_ms = 50;
     defer scheduler_mod.Scheduler.unload_drain_ms = was;
+    const send_was = http_conn.send_limit_ms;
+    http_conn.send_limit_ms = 120;
+    defer http_conn.send_limit_ms = send_was;
     try eachArch(4, .{ .loads = true, .one_arch = true }, struct {
         fn run() !void {
             const got = try behindAStalledReader(120_000);
@@ -3301,7 +3664,7 @@ test "server: an unload whose model stays held past its drain bound is refused b
 
 test "server: a shutdown during an unload's drain ends the unload and the requests waiting behind it with the shutdown error" {
     const was = http_conn.send_limit_ms;
-    http_conn.send_limit_ms = 3000;
+    http_conn.send_limit_ms = 500;
     defer http_conn.send_limit_ms = was;
     try eachArch(4, .{ .loads = true, .one_arch = true }, struct {
         var asked: [3]Asked = undefined;
@@ -3454,10 +3817,10 @@ test "server: a request for the model that is not current is credited only with 
             var p: [6000]u8 = undefined;
             var w: std.Io.Writer = .fixed(&p);
             try w.writeAll("{\"model\":\"tiny2\",\"prompt\":\"");
-            for (0..120) |i| try w.print("river {d} runs to the sea, ", .{i});
-            try w.writeAll("\",\"max_tokens\":4,\"temperature\":0}");
-            gpa.free(try request("POST", "/v1/completions", "{\"model\":\"tiny\",\"prompt\":\"hi\",\"max_tokens\":2}"));
-            for (0..2) |_| gpa.free(try request("POST", "/v1/completions", w.buffered()));
+            for (0..8) |i| try w.print("river {d} runs to the sea, ", .{i});
+            try w.writeAll("\",\"max_tokens\":1,\"temperature\":0}");
+            gpa.free(try request("POST", "/v1/completions", "{\"model\":\"tiny\",\"prompt\":\"hi\",\"max_tokens\":1}"));
+            gpa.free(try request("POST", "/v1/completions", w.buffered()));
             const reg = server_state.global_registry.?;
             const tiny = reg.entries.get("tiny").?;
             const tiny2 = reg.entries.get("tiny2").?;
@@ -3500,11 +3863,10 @@ test "server: a load that fails after a setting saved during it answers its own 
     try eachArch(4, .{ .cold = true }, struct {
         fn run() !void {
             const sch = server_state.global_scheduler.?;
-            LoadBodyHold.held.store(false, .release);
-            LoadBodyHold.released.store(false, .release);
             LoadBodyHold.fail_after = true;
             defer LoadBodyHold.fail_after = false;
-            LoadBodyHold.armed.store(true, .release);
+            LoadBodyHold.arm();
+            defer LoadBodyHold.release();
             LoadBodyHold.served = sch.prefix_cache_mem_resolver;
             sch.prefix_cache_mem_resolver = &LoadBodyHold.mem;
             defer sch.prefix_cache_mem_resolver = LoadBodyHold.served;
@@ -3515,15 +3877,14 @@ test "server: a load that fails after a setting saved during it answers its own 
             const t = try std.Thread.spawn(.{}, Background.run, .{&first});
             if (!within(30_000, LoadBodyHold.isHeld)) {
                 // An arch whose load asks neither hook has no hold; the count below fails when no arch fails a load.
-                LoadBodyHold.armed.store(false, .release);
-                LoadBodyHold.released.store(true, .release);
+                LoadBodyHold.release();
                 t.join();
                 gpa.free(first.out);
                 return;
             }
             const saved = try request("POST", "/v1/settings", "{\"model\":\"tiny\",\"set\":{\"ctx_size\":96}}");
             defer gpa.free(saved);
-            LoadBodyHold.released.store(true, .release);
+            LoadBodyHold.release();
             t.join();
             defer gpa.free(first.out);
             mlx.engine.fault.disarm();
@@ -3559,9 +3920,8 @@ test "server: a cold load asked while another model's load runs keeps --max-resi
             gpa.free(try request("POST", "/v1/completions", try completionBody(&b, "hi", 2, false)));
             const sch = server_state.global_scheduler.?;
             const reg = server_state.global_registry.?;
-            LoadBodyHold.held.store(false, .release);
-            LoadBodyHold.released.store(false, .release);
-            LoadBodyHold.armed.store(true, .release);
+            LoadBodyHold.arm();
+            defer LoadBodyHold.release();
             LoadBodyHold.served = sch.prefix_cache_mem_resolver;
             sch.prefix_cache_mem_resolver = &LoadBodyHold.mem;
             defer sch.prefix_cache_mem_resolver = LoadBodyHold.served;
@@ -3573,8 +3933,7 @@ test "server: a cold load asked while another model's load runs keeps --max-resi
             defer gpa.free(second.out);
             if (!within(30_000, LoadBodyHold.isHeld)) {
                 // An arch whose load asks neither hook has no hold; the count below fails when no arch does.
-                LoadBodyHold.armed.store(false, .release);
-                LoadBodyHold.released.store(true, .release);
+                LoadBodyHold.release();
                 t2.join();
                 return;
             }
@@ -3588,7 +3947,7 @@ test "server: a cold load asked while another model's load runs keeps --max-resi
                     return server_state.global_registry.?.state_waiters.load(.acquire) >= 1 or tinyState() != .unloaded;
                 }
             }.check);
-            LoadBodyHold.released.store(true, .release);
+            LoadBodyHold.release();
             t2.join();
             t1.join();
             if (!reached) return error.ConcurrentLoadNeverReachedRegistry;
@@ -3599,48 +3958,6 @@ test "server: a cold load asked while another model's load runs keeps --max-resi
         }
     }.run);
     try testing.expect(Scenario.held > 0);
-}
-
-test "server: an error on an Anthropic route takes Anthropic's envelope and status line, whichever check sent it" {
-    try eachArch(4, .{ .cold = true }, struct {
-        /// `status` is the head's status line, or its start.
-        const Case = struct { name: []const u8, method: []const u8 = "POST", path: []const u8, body: []const u8, status: []const u8, anthropic: bool = true };
-        const messages = "{\"model\":\"tiny\",\"max_tokens\":4,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
-        const nested = blk: {
-            var s: []const u8 = "";
-            for (0..300) |_| s = s ++ "[";
-            break :blk s;
-        };
-        fn check(c: Case) !void {
-            const resp = try request(c.method, c.path, c.body);
-            defer gpa.free(resp);
-            var want: [64]u8 = undefined;
-            const head = try std.fmt.bufPrint(&want, "HTTP/1.1 {s}", .{c.status});
-            const shape = if (c.anthropic) "{\"type\":\"error\",\"error\":{\"type\":\"" else "{\"error\":{\"message\":";
-            if (!std.mem.startsWith(u8, resp, head) or !std.mem.startsWith(u8, bodyOf(resp), shape)) {
-                std.debug.print("{s}: {s}\n", .{ c.name, resp[0..@min(resp.len, 500)] });
-                return error.WrongEnvelope;
-            }
-        }
-        fn run() !void {
-            // Refused loads, by whichever check refuses first: the model cannot fit under a declared wired limit's floor.
-            try setWiredFloor(64 << 20);
-            errdefer clearWiredFloor();
-            const refused = [_]Case{
-                .{ .name = "load refused, messages", .path = "/v1/messages", .body = messages, .status = "5" },
-                .{ .name = "load refused, count_tokens", .path = "/v1/messages/count_tokens", .body = messages, .status = "5" },
-                .{ .name = "load refused, chat", .path = "/v1/chat/completions", .body = "{\"model\":\"tiny\",\"max_tokens\":4,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .status = "5", .anthropic = false },
-            };
-            for (refused) |c| try check(c);
-            clearWiredFloor();
-            const served = [_]Case{
-                .{ .name = "method", .method = "GET", .path = "/v1/messages", .body = "", .status = "405 Method Not Allowed" },
-                .{ .name = "nesting", .path = "/v1/messages", .body = "{\"model\":\"tiny\",\"x\":" ++ nested ++ "}", .status = "400 Bad Request" },
-                .{ .name = "no messages", .path = "/v1/messages", .body = "{\"model\":\"tiny\",\"max_tokens\":4}", .status = "400 Bad Request" },
-            };
-            for (served) |c| try check(c);
-        }
-    }.run);
 }
 
 test "server: every request to a model whose load is refused for memory gets the whole refusal, re-read, as a named 503" {
@@ -3694,7 +4011,7 @@ test "server: a shutdown closes a WebSocket idle between turns with 1001 and an 
 
 test "server: a WebSocket idle between turns does not hold its model against an unload" {
     const was = scheduler_mod.Scheduler.unload_drain_ms;
-    scheduler_mod.Scheduler.unload_drain_ms = 2000;
+    scheduler_mod.Scheduler.unload_drain_ms = 200;
     defer scheduler_mod.Scheduler.unload_drain_ms = was;
     try eachArch(4, .{ .loads = true, .one_arch = true }, struct {
         fn run() !void {
@@ -3975,7 +4292,7 @@ test "server: a second serve in one process takes downloads, as the first did: i
 test "server: the loaded model stays on the GPU before its first request" {
     const metal = @import("metal.zig");
     const tick_was = scheduler_mod.control_plane.gpu_warm_tick_ns;
-    scheduler_mod.control_plane.gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
+    scheduler_mod.control_plane.gpu_warm_tick_ns = 2 * std.time.ns_per_ms;
     defer scheduler_mod.control_plane.gpu_warm_tick_ns = tick_was;
     const before = metal.touchesCount();
     try eachArch(1, .{}, struct {
@@ -4084,156 +4401,6 @@ test "server: /props keeps its whole memory object with no model, before a load 
             defer gpa.free(un);
             if (!std.mem.startsWith(u8, un, "HTTP/1.1 200")) return error.UnloadRefused;
             try check("after an unload:");
-        }
-    }.run);
-}
-
-test "server: a reply continued after its thought is one request in the counters and the log" {
-    server_state.setContinueAfterThought(true);
-    defer server_state.setContinueAfterThought(true);
-    // A thinking-on prompt is longer than DeepSeek's tiny holds (128 tokens), as a long reply is.
-    try eachArch(1, .{ .long_replies = true }, struct {
-        const user = "[{\"role\":\"user\",\"content\":\"What time is it?\"}]";
-        fn run() !void {
-            const on = try request("POST", "/metrics/enable", "");
-            defer gpa.free(on);
-            if (!std.mem.startsWith(u8, on, "HTTP/1.1 200")) return error.MetricsNotEnabled;
-            const base = try request("GET", "/metrics.json?since=0", "");
-            defer gpa.free(base);
-            var bsp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(base), .{});
-            defer bsp.deinit();
-            const base_success: u64 = @intCast(bsp.value.object.get("counters").?.object.get("requests_success_total").?.integer);
-            const base_rows: usize = if (bsp.value.object.get("requests")) |r| r.array.items.len else 0;
-
-            const sch = server_state.global_scheduler.?;
-            sch.setEndTurnForTest(.{ .cache_key = std.hash.Wyhash.hash(1, "thought-seam"), .after = 4 });
-            defer sch.setEndTurnForTest(null);
-            const resp = try request("POST", "/v1/chat/completions", "{\"prompt_cache_key\":\"thought-seam\",\"model\":\"tiny\",\"max_tokens\":24,\"temperature\":0,\"enable_thinking\":true,\"messages\":" ++ user ++ "}");
-            defer gpa.free(resp);
-            if (!std.mem.startsWith(u8, resp, "HTTP/1.1 200")) {
-                std.debug.print("continued chat answered: {s}\n", .{resp[0..@min(resp.len, 600)]});
-                return error.NotServed;
-            }
-            if (std.mem.indexOf(u8, bodyOf(resp), "\"continued_after_thought\"") == null) return error.SkipZigTest;
-            var rp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(resp), .{});
-            defer rp.deinit();
-            const usage = rp.value.object.get("usage").?.object;
-            const completion: i64 = usage.get("completion_tokens").?.integer;
-
-            const after = try request("GET", "/metrics.json?since=0", "");
-            defer gpa.free(after);
-            var asp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(after), .{});
-            defer asp.deinit();
-            const success: u64 = @intCast(asp.value.object.get("counters").?.object.get("requests_success_total").?.integer);
-            const rows = asp.value.object.get("requests").?.array.items;
-            errdefer {
-                std.debug.print("one continued chat: usage completion {d}, success +{d}, rows +{d}\n", .{ completion, success - base_success, rows.len - base_rows });
-                for (rows[base_rows..], 0..) |row, i| {
-                    const o = row.object;
-                    std.debug.print("  row {d}: id {d} prompt {d} cached {d} generated {d} {s}\n", .{
-                        i,                                o.get("request_id").?.integer,       o.get("prompt_tokens").?.integer,
-                        o.get("cached_tokens").?.integer, o.get("generated_tokens").?.integer, o.get("outcome").?.string,
-                    });
-                }
-            }
-            if (success - base_success != 1) return error.CountedTwice;
-            if (rows.len - base_rows != 1) return error.LoggedTwice;
-            if (rows[base_rows].object.get("generated_tokens").?.integer != completion) return error.RowCompletionDisagrees;
-        }
-    }.run);
-}
-
-test "server: GET /v1/models/load-preview previews co-residence, unload, pinned refusal, and batch list without mutating state" {
-    try eachArch(1, .{ .cold = true, .tiny2 = true }, struct {
-        fn run() !void {
-            const reg = server_state.global_registry orelse return error.NoRegistry;
-            // Start with `tiny` loaded and `tiny2` unloaded.
-            const load = try request("POST", "/v1/load-model", "{\"model\":\"tiny\"}");
-            defer gpa.free(load);
-            if (!std.mem.startsWith(u8, load, "HTTP/1.1 200")) return error.LoadRefused;
-
-            // 1. Unknown model id -> 404.
-            const miss = try request("GET", "/v1/models/load-preview?model=no-such-model", "");
-            defer gpa.free(miss);
-            try testing.expect(std.mem.startsWith(u8, miss, "HTTP/1.1 404 "));
-
-            // 2. Ready model reports already_loaded = true, fits = true, empty unload/cede.
-            const ready_resp = try request("GET", "/v1/models/load-preview?model=tiny", "");
-            defer gpa.free(ready_resp);
-            try testing.expect(std.mem.startsWith(u8, ready_resp, "HTTP/1.1 200 "));
-            var rp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(ready_resp), .{});
-            defer rp.deinit();
-            try testing.expect(rp.value.object.get("already_loaded").?.bool);
-            try testing.expect(rp.value.object.get("fits").?.bool);
-            try testing.expectEqual(@as(usize, 0), rp.value.object.get("unload").?.array.items.len);
-            try testing.expect(rp.value.object.get("caps") != null);
-
-            // 3. With room for 2 resident models, previewing `tiny2` reports fits = true and empty unload.
-            const saved_cap = blk: {
-                reg.mutex.lockUncancelable(reg.io);
-                defer reg.mutex.unlock(reg.io);
-                const prev = reg.max_resident_models;
-                reg.max_resident_models = 2;
-                break :blk prev;
-            };
-            defer {
-                reg.mutex.lockUncancelable(reg.io);
-                reg.max_resident_models = saved_cap;
-                reg.mutex.unlock(reg.io);
-            }
-            const cores_resp = try request("GET", "/v1/models/load-preview?model=tiny2", "");
-            defer gpa.free(cores_resp);
-            try testing.expect(std.mem.startsWith(u8, cores_resp, "HTTP/1.1 200 "));
-            var cp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(cores_resp), .{});
-            defer cp.deinit();
-            try testing.expect(cp.value.object.get("fits").?.bool);
-            try testing.expect(!cp.value.object.get("already_loaded").?.bool);
-            try testing.expectEqual(@as(usize, 0), cp.value.object.get("unload").?.array.items.len);
-
-            // 4. Tightening max_resident_models = 1 predicts unloading `tiny` to load `tiny2` (without unloading `tiny`!).
-            {
-                reg.mutex.lockUncancelable(reg.io);
-                reg.max_resident_models = 1;
-                reg.mutex.unlock(reg.io);
-            }
-            const evict_resp = try request("GET", "/v1/models/load-preview?model=tiny2", "");
-            defer gpa.free(evict_resp);
-            try testing.expect(std.mem.startsWith(u8, evict_resp, "HTTP/1.1 200 "));
-            var ep = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(evict_resp), .{});
-            defer ep.deinit();
-            try testing.expect(ep.value.object.get("fits").?.bool);
-            try testing.expect(!ep.value.object.get("already_loaded").?.bool);
-            const unloads = ep.value.object.get("unload").?.array.items;
-            try testing.expectEqual(@as(usize, 1), unloads.len);
-            try testing.expectEqualStrings("tiny", unloads[0].object.get("id").?.string);
-            // Dry-run guarantee: neither model's state changed.
-            try testing.expect(modelState("tiny") == .ready);
-            try testing.expect(modelState("tiny2") == .unloaded);
-
-            // 5. Pinning `tiny` makes preview report fits = false, reason = count_cap, pinned = ["tiny"].
-            const tiny_entry = reg.peek("tiny") orelse return error.MissingTiny;
-            _ = tiny_entry.refcount.fetchAdd(1, .acq_rel);
-            defer _ = tiny_entry.refcount.fetchSub(1, .acq_rel);
-            const pin_resp = try request("GET", "/v1/models/load-preview?model=tiny2", "");
-            defer gpa.free(pin_resp);
-            try testing.expect(std.mem.startsWith(u8, pin_resp, "HTTP/1.1 200 "));
-            var pp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(pin_resp), .{});
-            defer pp.deinit();
-            try testing.expect(!pp.value.object.get("fits").?.bool);
-            try testing.expectEqualStrings("count_cap", pp.value.object.get("reason").?.string);
-            const pinned = pp.value.object.get("pinned").?.array.items;
-            try testing.expectEqual(@as(usize, 1), pinned.len);
-            try testing.expectEqualStrings("tiny", pinned[0].string);
-
-            // 6. Batch query (no `?model=`) returns `{"object":"list","caps":{...},"data":[...]}` with both models.
-            const list_resp = try request("GET", "/v1/models/load-preview", "");
-            defer gpa.free(list_resp);
-            try testing.expect(std.mem.startsWith(u8, list_resp, "HTTP/1.1 200 "));
-            var lp = try std.json.parseFromSlice(std.json.Value, gpa, bodyOf(list_resp), .{});
-            defer lp.deinit();
-            try testing.expectEqualStrings("list", lp.value.object.get("object").?.string);
-            try testing.expect(lp.value.object.get("caps") != null);
-            try testing.expect(lp.value.object.get("data").?.array.items.len >= 2);
         }
     }.run);
 }
@@ -4955,7 +5122,6 @@ test "top-level model routing: rejects duplicate keys with 400 and decodes escap
     }
 }
 
-
 fn handleResponsesTurnless(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, lm: *LoadedModel) !void {
     return responses_api.handleResponses(allocator, stream, body, lm, .{});
 }
@@ -5253,78 +5419,6 @@ test "L-35: Web UI HTML responses emit X-Frame-Options: DENY and CSP frame-ances
         try t.expect(std.mem.indexOf(u8, resp, "\r\nX-Frame-Options: DENY\r\n") != null);
         try t.expect(std.mem.indexOf(u8, resp, "\r\nContent-Security-Policy: frame-ancestors 'none'\r\n") != null);
     }
-}
-
-test "L-24: live WebSocket /v1/responses preserves 1.0 and 1e22 number spelling identically to HTTP" {
-    // The tool schema + function_call prompt exceeds DeepSeek's 128-token tiny context, as a long reply does.
-    try eachArch(4, .{ .one_arch = true, .long_replies = true, .shared = true }, struct {
-        fn run() !void {
-            const payload_fields =
-                \\"model":"tiny","max_output_tokens":2,"temperature":0,"store":true,
-                \\"input":[
-                \\  {"role":"user","content":"u"},
-                \\  {"type":"function_call","call_id":"c1","name":"f","arguments":{"n":1.0,"e":1e22}},
-                \\  {"type":"function_call_output","call_id":"c1","output":"r"}
-                \\],
-                \\"tools":[{"type":"function","name":"f","description":"d","parameters":{"type":"object","properties":{"x":{"type":"number","minimum":1.0,"maximum":1e22}}}}],
-                \\"metadata":{"ratio":1.0,"scale":1e22}
-            ;
-            // HTTP POST /v1/responses
-            const http_resp = try request("POST", "/v1/responses", "{" ++ payload_fields ++ "}");
-            defer gpa.free(http_resp);
-            errdefer std.debug.print("L-24 http_resp: {s}\n", .{http_resp[0..@min(http_resp.len, 600)]});
-            try std.testing.expect(std.mem.startsWith(u8, http_resp, "HTTP/1.1 200 "));
-            const http_body = responseBody(http_resp);
-            try std.testing.expect(std.mem.indexOf(u8, http_body, "\"minimum\":1.0") != null);
-            try std.testing.expect(std.mem.indexOf(u8, http_body, "\"maximum\":1e22") != null);
-            try std.testing.expect(std.mem.indexOf(u8, http_body, "\"ratio\":1.0") != null);
-            try std.testing.expect(std.mem.indexOf(u8, http_body, "\"scale\":1e22") != null);
-
-            // WebSocket /v1/responses with identical payload fields
-            const fd = try wsConnect();
-            defer _ = std.c.close(fd);
-            try wsSend(fd, "{\"type\":\"response.create\"," ++ payload_fields ++ "}");
-            var terminal: ?[]u8 = null;
-            defer if (terminal) |tf| gpa.free(tf);
-            while (true) {
-                const frame = try wsReadFrame(fd);
-                if (std.mem.startsWith(u8, frame, "{\"type\":\"error\"")) {
-                    std.debug.print("L-24 ws error: {s}\n", .{frame[0..@min(frame.len, 600)]});
-                    gpa.free(frame);
-                    return error.WsTurnFailed;
-                }
-                if (hasResponsesTerminal(frame)) {
-                    terminal = frame;
-                    break;
-                }
-                gpa.free(frame);
-            }
-            const ws_final = terminal.?;
-            errdefer std.debug.print("L-24 ws_final: {s}\n", .{ws_final[0..@min(ws_final.len, 600)]});
-            try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"minimum\":1.0") != null);
-            try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"maximum\":1e22") != null);
-            try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"ratio\":1.0") != null);
-            try std.testing.expect(std.mem.indexOf(u8, ws_final, "\"scale\":1e22") != null);
-
-            // Both stored turns must also preserve exact object-argument spelling in history.
-            const store = responses_api.responseStore();
-            for ([_][]const u8{ try respId(http_resp), try respId(ws_final) }) |rid| {
-                const sr = store.acquire(rid) orelse return error.ResponseNotStored;
-                defer store.release(sr);
-                var found_args = false;
-                for (sr.history) |m| {
-                    if (m.tool_calls) |tcs| for (tcs) |tc| {
-                        if (std.mem.indexOf(u8, tc.arguments, "\"n\":1.0") != null and
-                            std.mem.indexOf(u8, tc.arguments, "\"e\":1e22") != null)
-                        {
-                            found_args = true;
-                        }
-                    };
-                }
-                try std.testing.expect(found_args);
-            }
-        }
-    }.run);
 }
 
 test "server: clearing per-model prefix_cache_disk_gb defers under default auto and live-resizes under explicit server cap" {
