@@ -218,11 +218,15 @@ test "step5 mtp: PyTorch CPU oracle parity (solo, full prefill, chunked sync, ro
     try mlx.requireGpu();
     step5_held.releaseHeld();
     var sub: []const u8 = "init";
-    errdefer std.debug.print("step5 mtp oracle parity failed at sub={s}\n", .{sub});
+    var skipped = false;
+    errdefer if (!skipped) std.debug.print("step5 mtp oracle parity failed at sub={s}\n", .{sub});
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
 
-    var tiny = try MtpTiny.open(s);
+    var tiny = MtpTiny.open(s) catch |err| {
+        if (err == error.SkipZigTest) skipped = true;
+        return err;
+    };
     defer tiny.close();
 
     const m = try step5_model.Model.init(testing.allocator, tiny.config, &tiny.pack, s);
@@ -1198,12 +1202,16 @@ test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match se
     try mlx.requireGpu();
     const a = testing.allocator;
     var stage: []const u8 = "open";
-    errdefer {
+    var skipped = false;
+    errdefer if (!skipped) {
         var eb: [512]u8 = undefined;
         std.debug.print("step5 mtp e2e failed at stage={s}: {s}\n", .{ stage, mlx.takeError(&eb) orelse "none" });
-    }
+    };
 
-    const held = try step5_held.acquire(.bf16_mtp_resident);
+    const held = step5_held.acquire(.bf16_mtp_resident) catch |err| {
+        if (err == error.SkipZigTest) skipped = true;
+        return err;
+    };
     const cooler = held.ld;
     const dir = held.dir;
     stage = "checks";

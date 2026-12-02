@@ -361,7 +361,7 @@ pub fn build(b: *std.Build) void {
         test_build.dependOn(&b.addInstallArtifact(encoder_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
         if (runs.add(encoder_tests, encoder_tests.name, &.{}, false, 7, false, .gpu, .{ null, null, null })) |run_encoder| {
             run_encoder.addArg("--env=SUSHI_METALLIB=/dev/null");
-            scheduled_runs.append(b.allocator, .{ .run = run_encoder, .weight = 52 }) catch @panic("OOM");
+            scheduled_runs.append(b.allocator, .{ .run = run_encoder, .weight = 45 }) catch @panic("OOM");
             count_guards.append(b.allocator, countGuard(b, count_guard, encoder_tests)) catch @panic("OOM");
         }
     }
@@ -701,14 +701,14 @@ const test_domains = [_]TestDomain{
         .steps = &.{
             // Non-cut cooler steps (measured <= 2 GiB on tiny fixtures) declare `.holds_cut = false` so they do not
             // reserve 12 GiB cut slots and starve actual cut steps under `--maxrss`.
-            .{ .name = "cooler-pool", .files = &.{"cooler_pool_test"}, .weight = 73 },
+            .{ .name = "cooler-pool", .files = &.{"cooler_pool_test"}, .weight = 34 },
             // The manifest's cells warm whole loads: beside the load step, not after it.
-            .{ .name = "cooler-manifest", .files = &.{"cooler_manifest_test"}, .holds_cut = false, .run_gib = 5, .weight = 53 },
+            .{ .name = "cooler-manifest", .files = &.{"cooler_manifest_test"}, .holds_cut = false, .run_gib = 4, .weight = 25 },
             // The fault sweeps, each family's longest cells, split in two and run beside their family's step.
-            .{ .name = "cooler-load-fault-mlx", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5, .weight = 65 },
-            .{ .name = "cooler-load-fault-pool", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .exclude_tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5, .weight = 60 },
-            .{ .name = "cooler-load", .files = &.{ "cooler_contract_test", "cooler_load_test" }, .holds_cut = false, .run_gib = 5, .weight = 38 },
-            .{ .name = "cooler-prefill-bill", .files = &.{"cooler_prefill_bill_test"}, .holds_cut = false, .run_gib = 3, .lane = .gpu, .weight = 8 },
+            .{ .name = "cooler-load-fault-mlx", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5, .weight = 40 },
+            .{ .name = "cooler-load-fault-pool", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .exclude_tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5, .weight = 34 },
+            .{ .name = "cooler-load", .files = &.{ "cooler_contract_test", "cooler_load_test" }, .holds_cut = false, .run_gib = 4, .weight = 18 },
+            .{ .name = "cooler-prefill-bill", .files = &.{"cooler_prefill_bill_test"}, .holds_cut = false, .run_gib = 2, .lane = .gpu, .weight = 2 },
             // Every test of the file runs alone (`alone_tests`).
             .{ .name = "cooler-late", .files = &.{"cooler_late_test"} },
             .{ .name = "cooler-late-hy4", .files = &.{"hy4flash/hy4_late_test"}, .holds_cut = false, .env = hy4_tf32_off },
@@ -728,12 +728,12 @@ const test_domains = [_]TestDomain{
         .steps = &.{
             // A served load per fixture held across the step's request-level cells (`heldLoad`), apart from the cells
             // that make their own loads.
-            .{ .name = "cooler-held-requests", .files = &.{"cooler_held_requests_test"}, .weight = 71 },
-            .{ .name = "cooler-held-restore", .files = &.{"cooler_held_restore_test"}, .weight = 59 },
-            .{ .name = "cooler-requests-fault-spec", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 5, .weight = 37 },
-            .{ .name = "cooler-requests-fault-rows", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .exclude_tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 5, .weight = 52 },
-            .{ .name = "cooler-requests", .files = &.{"cooler_requests_test"}, .holds_cut = false, .run_gib = 5, .weight = 46 },
-            .{ .name = "cooler-restore", .files = &.{"cooler_restore_test"}, .holds_cut = false, .run_gib = 5, .weight = 38 },
+            .{ .name = "cooler-held-requests", .files = &.{"cooler_held_requests_test"}, .weight = 24 },
+            .{ .name = "cooler-held-restore", .files = &.{"cooler_held_restore_test"}, .weight = 30 },
+            .{ .name = "cooler-requests-fault-spec", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 4, .weight = 14 },
+            .{ .name = "cooler-requests-fault-rows", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .exclude_tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 4, .weight = 10 },
+            .{ .name = "cooler-requests", .files = &.{"cooler_requests_test"}, .holds_cut = false, .run_gib = 4, .weight = 20 },
+            .{ .name = "cooler-restore", .files = &.{"cooler_restore_test"}, .holds_cut = false, .run_gib = 4, .weight = 16 },
         },
     },
     .{
@@ -744,11 +744,11 @@ const test_domains = [_]TestDomain{
         .compile_gib = 10,
         .run_gib = 9,
         .steps = &.{
-            .{ .name = "test-deepseek-generate", .group = "test-deepseek-generate", .files = &.{"dsv41/dsv41_generate_test"}, .run_gib = 3, .weight = 87 },
-            .{ .name = "test-deepseek-generate-kld", .group = "test-deepseek-generate", .files = &.{"dsv41/kld_capture"}, .run_gib = 3, .weight = 52 },
-            .{ .name = "test-deepseek-core-model", .group = "test-deepseek-core", .files = &.{ "dsv41/dsv41_model_test", "dsv41/dsv41_kernels", "dsv41/dsv41_vision" }, .run_gib = 9, .weight = 40 },
-            .{ .name = "test-deepseek-core", .group = "test-deepseek-core", .rest = true, .run_gib = 6, .weight = 45 },
-            .{ .name = "test-deepseek-stream", .files = &.{"dsv41/dsv41_stream"}, .run_gib = 3, .weight = 58 },
+            .{ .name = "test-deepseek-generate", .group = "test-deepseek-generate", .files = &.{"dsv41/dsv41_generate_test"}, .run_gib = 3, .weight = 62 },
+            .{ .name = "test-deepseek-generate-kld", .group = "test-deepseek-generate", .files = &.{"dsv41/kld_capture"}, .run_gib = 3, .weight = 33 },
+            .{ .name = "test-deepseek-core-model", .group = "test-deepseek-core", .files = &.{ "dsv41/dsv41_model_test", "dsv41/dsv41_kernels", "dsv41/dsv41_vision" }, .run_gib = 9, .weight = 34 },
+            .{ .name = "test-deepseek-core", .group = "test-deepseek-core", .rest = true, .run_gib = 3, .weight = 36 },
+            .{ .name = "test-deepseek-stream", .files = &.{"dsv41/dsv41_stream"}, .run_gib = 3, .weight = 25 },
         },
     },
     .{
@@ -760,7 +760,7 @@ const test_domains = [_]TestDomain{
         .compile_gib = 7,
         .run_gib = 6,
         .steps = &.{
-            .{ .name = "test-qwen-core", .rest = true, .weight = 82 },
+            .{ .name = "test-qwen-core", .rest = true, .weight = 65 },
             .{
                 .name = "test-qwen-qsa",
                 .files = &.{
@@ -770,12 +770,12 @@ const test_domains = [_]TestDomain{
                 },
                 .holds_cut = false,
                 .run_gib = 4,
-                .weight = 40,
+                .weight = 32,
             },
         },
     },
-    .{ .name = "glm", .root = "src/tests_glm.zig", .scoped_arch = "glm5", .folders = &.{"glm5"}, .compile_gib = 7, .run_gib = 3, .metallib = false, .weight = 55 },
-    .{ .name = "mimo", .root = "src/tests_mimo.zig", .scoped_arch = "mimo2", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false, .weight = 13 },
+    .{ .name = "glm", .root = "src/tests_glm.zig", .scoped_arch = "glm5", .folders = &.{"glm5"}, .compile_gib = 7, .run_gib = 3, .metallib = false, .weight = 58 },
+    .{ .name = "mimo", .root = "src/tests_mimo.zig", .scoped_arch = "mimo2", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false, .weight = 14 },
     // Cold compile peaks at 8.85 GB: 9 GiB leaves 9% over it.
     .{
         .name = "hy4",
@@ -787,10 +787,10 @@ const test_domains = [_]TestDomain{
         .needs_encoder = true,
         .env = hy4_tf32_off,
         .steps = &.{
-            .{ .name = "test-hy4-stq", .files = &.{ "hy4flash/hy4_stq_test", "hy4flash/hy4_layer_major", "hy4flash/hy4_oracle_test" }, .weight = 64 },
-            .{ .name = "test-hy4-plan", .files = &.{ "hy4flash/hy4_plan_test", "hy4flash/hy4_plan_audit_test" }, .weight = 65 },
-            .{ .name = "test-hy4-request", .files = &.{ "hy4flash/hy4_request_test", "hy4flash/hy4_ledger_test" }, .weight = 59 },
-            .{ .name = "test-hy4-core", .rest = true, .weight = 38 },
+            .{ .name = "test-hy4-stq", .files = &.{ "hy4flash/hy4_stq_test", "hy4flash/hy4_layer_major", "hy4flash/hy4_oracle_test" }, .weight = 28 },
+            .{ .name = "test-hy4-plan", .files = &.{ "hy4flash/hy4_plan_test", "hy4flash/hy4_plan_audit_test" }, .weight = 39 },
+            .{ .name = "test-hy4-request", .files = &.{ "hy4flash/hy4_request_test", "hy4flash/hy4_ledger_test" }, .weight = 34 },
+            .{ .name = "test-hy4-core", .rest = true, .weight = 20 },
         },
     },
     .{
@@ -801,13 +801,13 @@ const test_domains = [_]TestDomain{
         .compile_gib = 8,
         .run_gib = 3,
         .env = step5_tf32_off,
-        .weight = 25,
+        .weight = 10,
     },
     .{
         .name = "kernels",
         .root = "src/tests_kernels.zig",
         .folders = &.{ "tensor", "tensor/plan" },
-        .run_gib = 6,
+        .run_gib = 4,
         .lane = .pso,
         .files = &.{
             "affine_int8_nax", "attn_kernels",       "dflash_conv",    "dflash_qmv", "expert_bf16_kernels", "fp8_block",    "fp8_int8_nax", "hc_kernels",
@@ -815,30 +815,30 @@ const test_domains = [_]TestDomain{
             "moe_router",      "moe_stream_compute", "mtp_dense_rows", "mtp_qmv",    "nax_gate",            "sampler_draw", "verify_moe",   "verify_qmm",
         },
         .steps = &.{
-            .{ .name = "test-kernels-core", .rest = true, .run_gib = 6, .weight = 79 },
-            .{ .name = "test-kernels-affine-f16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_f16_tests, .run_gib = 4, .weight = 23 },
-            .{ .name = "test-kernels-affine-bf16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_bf16_tests, .run_gib = 4, .weight = 15 },
-            .{ .name = "test-kernels-route", .files = &.{"tensor/route_test"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 4, .weight = 28 },
+            .{ .name = "test-kernels-core", .rest = true, .run_gib = 4, .weight = 60 },
+            .{ .name = "test-kernels-affine-f16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_f16_tests, .run_gib = 2, .weight = 16 },
+            .{ .name = "test-kernels-affine-bf16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_bf16_tests, .run_gib = 2, .weight = 25 },
+            .{ .name = "test-kernels-route", .files = &.{"tensor/route_test"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 3, .weight = 22 },
         },
     },
-    .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 10, .run_gib = 2, .weight = 24, .folders = &.{"scheduler"}, .files = &.{
+    .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 10, .run_gib = 2, .weight = 14, .folders = &.{"scheduler"}, .files = &.{
         "arm_trial", "degenerate", "dflash",         "dflash_round", "drafter_round", "forward_diag", "generate",    "group_sched",        "hc_prefill",   "kv_cache",
         "kv_quant",  "mtp",        "mtp_plan",       "mtp_policy",   "mtp_round",     "mtp_tick",     "prefill_job", "prefill_plan",       "restore_dump", "row_store",
         "sampler",   "scheduler_test", "slot_admission", "slot_outcome", "spec_commit",   "spec_types",   "ssm_cache",   "trunk_helpers_test", "trunk_stq",    "trunk_test",
     } },
     // `tests` is the `load` domain's root: its own test only names the files `test-load` reaches.
-    .{ .name = "load", .root = "src/tests.zig", .folders = &.{ "arch", "expert_stream", "model_load" }, .compile_gib = 8, .run_gib = 7, .weight = 29, .files = &.{
+    .{ .name = "load", .root = "src/tests.zig", .folders = &.{ "arch", "expert_stream", "model_load" }, .compile_gib = 8, .run_gib = 7, .weight = 24, .files = &.{
         "arch_host_stub", "bills_live_test", "cooler_side", "cooler_warm",   "engram",         "exl3_flat_layout_test", "expert_io",         "expert_store",   "expert_stream",
         "hidden_capture", "imatrix",         "kld",         "layer_weights", "model_test",     "model_discovery",       "model_load",        "model_registry", "ngram_store",
         "owned_weights",  "pack_index",      "tests",       "tp",            "transient_peak", "vision_common",         "repack_stamp_test",
     } },
-    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 5, .weight = 82, .needs_version = true, .needs_encoder = true, .files = &.{
+    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 3, .weight = 32, .needs_version = true, .needs_encoder = true, .files = &.{
         "anthropic",   "bench",             "byte_budget",     "chat_completions", "cli",            "cli_flags", "completions",   "downloads",
         "gemini_api",  "generation_stream", "http_conn",       "http_head",        "launch",         "main",      "metrics",       "model_settings",
         "models_api",  "request_admission", "request_ingress", "request_media",    "request_policy", "responses", "responses_api", "server",
         "server_test", "settings_api",      "sleep_inhibit",   "status",           "stream_pump",    "version",   "vision_queue",
     } },
-    .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .run_gib = 2, .weight = 40, .files = &.{
+    .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .run_gib = 2, .weight = 24, .files = &.{
         "disk_placement",                "disk_placement_test",     "dsv41/dsv41_prefix_cache_test", "glm5/glm5_prefix_cache_test",
         "kv_disk_fs",                    "kv_disk_index_test",      "kv_disk_persist_test",          "kv_disk_restore_test",
         "live_points",                   "prefix_cache",            "prefix_cache_admin",            "prefix_cache_commit_test",
@@ -850,24 +850,24 @@ const test_domains = [_]TestDomain{
 /// Tests that run alone, each in a process of its own (a step named `step`), left out of their file's step: what they
 /// prove holds only on state the process starts with. `name` is the test's name in `src/<file>.zig`.
 const alone_tests = [_]AloneTest{
-    .{ .step = "cooler-late-qwen-tinies", .holds_cut = false, .run_gib = 2, .weight = 85, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen tinies" },
-    .{ .step = "cooler-late-qwen-cut", .weight = 29, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen cut" },
-    .{ .step = "cooler-late-dsv41", .holds_cut = false, .weight = 17, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on DeepSeek" },
-    .{ .step = "cooler-late-dsv41-group-dspark", .holds_cut = false, .weight = 18, .file = "cooler_requests_test", .name = "cooler contract: a warmed DeepSeek load runs grouped DSpark rounds of three requests on its plans and compiles nothing in them" },
-    .{ .step = "cooler-late-hy4", .holds_cut = false, .weight = 21, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Hy4" },
+    .{ .step = "cooler-late-qwen-tinies", .holds_cut = false, .run_gib = 2, .weight = 46, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen tinies" },
+    .{ .step = "cooler-late-qwen-cut", .weight = 16, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen cut" },
+    .{ .step = "cooler-late-dsv41", .holds_cut = false, .weight = 26, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on DeepSeek" },
+    .{ .step = "cooler-late-dsv41-group-dspark", .holds_cut = false, .weight = 14, .file = "cooler_requests_test", .name = "cooler contract: a warmed DeepSeek load runs grouped DSpark rounds of three requests on its plans and compiles nothing in them" },
+    .{ .step = "cooler-late-hy4", .holds_cut = false, .weight = 14, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Hy4" },
     .{ .step = "cooler-late-step5", .holds_cut = false, .env = step5_tf32_off, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Step5" },
-    .{ .step = "cooler-late-lend", .holds_cut = false, .weight = 18, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's warm, and after one whose served warm its manifest skipped, a prefill that lends decoder pools compiles no kernel" },
+    .{ .step = "cooler-late-lend", .holds_cut = false, .weight = 14, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's warm, and after one whose served warm its manifest skipped, a prefill that lends decoder pools compiles no kernel" },
     .{ .step = "deepseek-late-new-row-count", .file = "dsv41/dsv41_kernels", .name = "dsv41 kernels: a new row count, pick count, split count or context width compiles no new Metal library" },
-    .{ .step = "deepseek-late-group-dspark-plans", .weight = 13, .file = "dsv41/dsv41_close_test", .name = "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans cover every way a tick splits the joined rows, keeps its blocks' rows and drafts, at each depth and at a load of few joined rows (DSV41_STQ_TINY)" },
-    .{ .step = "deepseek-late-stq", .weight = 25, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSpark, image splice, and streamed wide chunks compile nothing after warm (DSV41_STQ_TINY)" },
-    .{ .step = "deepseek-late-release-layout", .weight = 11, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Cooler with no drafter and with DSpark on a streamed cache asks MLX nothing and compiles nothing after warm (DSV41_TINY)" },
-    .{ .step = "deepseek-late-manifest", .weight = 10, .file = "dsv41/dsv41_pipelines", .name = "dsv41 pipelines: a load with no manifest writes one with the wide chunks' recipes, and a load from it skips the engine's forwards, serves the same tokens and compiles none inside a prompt or tiled index scan (DSV41_STQ_TINY)" },
-    .{ .step = "hy4-late-bf16-served", .holds_cut = false, .weight = 4, .env = hy4_tf32_off, .file = "hy4flash/hy4_late_test", .name = "hy4 late: after a Cooler load's served warm, a chunk's short last span and an image request's encode and prompt prefill compile no kernel (HY4_BF16_TINY)" },
-    .{ .step = "hy4-late-stq-served", .holds_cut = false, .weight = 6, .env = hy4_tf32_off, .file = "hy4flash/hy4_late_test", .name = "hy4 late: after a Cooler load's served warm, a chunk's short last span, an image splice, a 2..8-row verify and joined ticks compile no kernel (HY4_STQ_TINY)" },
+    .{ .step = "deepseek-late-group-dspark-plans", .weight = 8, .file = "dsv41/dsv41_close_test", .name = "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans cover every way a tick splits the joined rows, keeps its blocks' rows and drafts, at each depth and at a load of few joined rows (DSV41_STQ_TINY)" },
+    .{ .step = "deepseek-late-stq", .weight = 12, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSpark, image splice, and streamed wide chunks compile nothing after warm (DSV41_STQ_TINY)" },
+    .{ .step = "deepseek-late-release-layout", .weight = 12, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Cooler with no drafter and with DSpark on a streamed cache asks MLX nothing and compiles nothing after warm (DSV41_TINY)" },
+    .{ .step = "deepseek-late-manifest", .weight = 2, .file = "dsv41/dsv41_pipelines", .name = "dsv41 pipelines: a load with no manifest writes one with the wide chunks' recipes, and a load from it skips the engine's forwards, serves the same tokens and compiles none inside a prompt or tiled index scan (DSV41_STQ_TINY)" },
+    .{ .step = "hy4-late-bf16-served", .holds_cut = false, .weight = 10, .env = hy4_tf32_off, .file = "hy4flash/hy4_late_test", .name = "hy4 late: after a Cooler load's served warm, a chunk's short last span and an image request's encode and prompt prefill compile no kernel (HY4_BF16_TINY)" },
+    .{ .step = "hy4-late-stq-served", .holds_cut = false, .weight = 16, .env = hy4_tf32_off, .file = "hy4flash/hy4_late_test", .name = "hy4 late: after a Cooler load's served warm, a chunk's short last span, an image splice, a 2..8-row verify and joined ticks compile no kernel (HY4_STQ_TINY)" },
     .{ .step = "hy4-late-span-tail-warm", .holds_cut = false, .weight = 4, .env = hy4_tf32_off, .file = "hy4flash/hy4_late_test", .name = "hy4 late: the kernel warm alone makes every pipeline a chunk's short last span takes through the gate and W_o, at every width a rows arm serves (HY4_STQ_TINY)" },
-    .{ .step = "hy4-late-tower-bf16", .file = "hy4flash/hy4_vision_test", .name = "hy4 vision: a Cooler load's tower warms before the seal, so an image of any grid compiles nothing inside a request, at the release's widths, its matrices BF16" },
+    .{ .step = "hy4-late-tower-bf16", .weight = 14, .file = "hy4flash/hy4_vision_test", .name = "hy4 vision: a Cooler load's tower warms before the seal, so an image of any grid compiles nothing inside a request, at the release's widths, its matrices BF16" },
     .{ .step = "hy4-late-tower-affine", .weight = 2, .file = "hy4flash/hy4_vision_test", .name = "hy4 vision: a Cooler load's tower warms before the seal, so an image of any grid compiles nothing inside a request, at the release's widths, its matrices affine 8" },
-    .{ .step = "hy4-late-embed-gather", .weight = 3, .file = "hy4flash/hy4_stq_test", .name = "hy4 stq: after warmKernels a GPU embedding gather of any block count, in any order, makes no pipeline (HY4_STQ_TINY, HY4_BF16_TINY_STQ)" },
+    .{ .step = "hy4-late-embed-gather", .weight = 6, .file = "hy4flash/hy4_stq_test", .name = "hy4 stq: after warmKernels a GPU embedding gather of any block count, in any order, makes no pipeline (HY4_STQ_TINY, HY4_BF16_TINY_STQ)" },
     .{ .step = "hy4-late-vision-image", .weight = 2, .file = "hy4flash/hy4_vision_test", .name = "hy4 vision: after warmKernels an image prompt's prefill makes no pipeline a text prefill of its width did not (HY4_BF16_TINY)" },
     .{ .step = "step5-late-bf16-served", .holds_cut = false, .run_gib = 5, .weight = 5, .env = step5_tf32_off, .file = "step5/step5_late_test", .name = "step5 late: after a Cooler load's served warm, image encode + splice and joined ticks compile no kernel (STEP5_BF16_TINY)" },
     .{ .step = "qwen-late-gdn-captured-verify", .holds_cut = false, .file = "qwen4/gdn_decode", .name = "gdn recur: on the engine before the seal a captured verify makes the replay kernel at each count up to its own" },
@@ -988,7 +988,7 @@ const RunStep = struct {
 /// Steps with `weight >= long_pole_min_weight` launch in Wave 1 at t=0 (before `lint_step` finishes), so their RSS
 /// claim precedes fast/alone steps under `Maker.zig`'s shuffled graph and LIFO `memory_blocked_steps` stack.
 /// Balanced across `<= 6` `.pso` and `<= 6` `.gpu` poles within the 72 GiB M5 Max tier so `--maxrss 80G` never starves either lane.
-const long_pole_min_weight: u16 = 64;
+const long_pole_min_weight: u16 = 35;
 
 /// The RSS a step that loads the Qwen cut declares: its measured peak is 10 GB. `--maxrss` (the box's RAM) runs as
 /// many steps at once as their declared bounds fit, so a bound past the peak keeps steps waiting.
@@ -1779,13 +1779,13 @@ const exl3_test_bins = [_]Exl3Bin{
         .lane = .pso,
         .files = &.{ "expert_exl3_kernels_test", "expert_exl3", "rate_groups_test", "project_rows", "coop_rows2", "prefill_grid", "sorted_windows", "geometry_5120x2304_test" },
         .steps = &.{
-            .{ .name = "test-exl3-experts-groups", .group = "test-exl3-experts-groups", .rest = true, .run_gib = 6, .weight = 50 },
-            .{ .name = "test-exl3-experts-groups-rows", .group = "test-exl3-experts-groups", .files = &.{ "rate_groups_test", "project_rows" }, .run_gib = 6, .weight = 55 },
-            .{ .name = "test-exl3-experts-kernels", .group = "test-exl3-experts-kernels", .files = &.{"expert_exl3_kernels_test"}, .exclude_tests = &exl3_experts_kernels_nax_tests, .run_gib = 6, .weight = 74 },
-            .{ .name = "test-exl3-experts-kernels-nax", .group = "test-exl3-experts-kernels", .files = &.{"expert_exl3_kernels_test"}, .tests = &exl3_experts_kernels_nax_tests, .run_gib = 6, .weight = 62 },
+            .{ .name = "test-exl3-experts-groups", .group = "test-exl3-experts-groups", .rest = true, .run_gib = 3, .weight = 20 },
+            .{ .name = "test-exl3-experts-groups-rows", .group = "test-exl3-experts-groups", .files = &.{ "rate_groups_test", "project_rows" }, .run_gib = 6, .weight = 48 },
+            .{ .name = "test-exl3-experts-kernels", .group = "test-exl3-experts-kernels", .files = &.{"expert_exl3_kernels_test"}, .exclude_tests = &exl3_experts_kernels_nax_tests, .run_gib = 4, .weight = 42 },
+            .{ .name = "test-exl3-experts-kernels-nax", .group = "test-exl3-experts-kernels", .files = &.{"expert_exl3_kernels_test"}, .tests = &exl3_experts_kernels_nax_tests, .run_gib = 3, .weight = 24 },
         },
     },
-    .{ .area = "trunk", .compile_gib = 2, .run_gib = 8, .cut = true, .weight = 45, .files = &.{ "linear", "trunk", "trunk_gemm" } },
+    .{ .area = "trunk", .compile_gib = 2, .run_gib = 4, .cut = true, .weight = 26, .files = &.{ "linear", "trunk", "trunk_gemm" } },
     // Compiles 57 Metal kernels via `mlx_fast_metal_kernel` (cold shard up to ~24s).
     .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = false, .lane = .pso, .weight = 20, .files = &.{ "root", "device", "policy", "kernel_source", "codebook_tables", "side_cache", "layout", "pack" } },
 };
