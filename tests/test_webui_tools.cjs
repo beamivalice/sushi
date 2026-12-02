@@ -27,8 +27,17 @@ assert.equal(wire[1].tool_calls[0].id, 'c1');
 assert.equal(wire[1].reasoning_content, 'Look it up');
 assert.equal(wire[2].tool_call_id, 'c1');
 console.log('Web UI tools: passed');
-const urlStart = script.indexOf('const MAX_QUIET_URL_PATH =');
+const urlStart = script.indexOf('const OUTBOUND_HOST_ALLOWLIST =');
 vm.runInContext(script.slice(urlStart, script.indexOf('const imagePreviewCache =', urlStart)), context);
+assert.equal(context.webOutboundNeedsApproval('http://localhost:8080/a'), false, 'loopback stays clean of external-exfil prompt');
+assert.equal(context.webOutboundNeedsApproval('http://127.0.0.1:12345/a'), false, 'IPv4 loopback stays clean of external-exfil prompt');
+assert.equal(context.webOutboundNeedsApproval('http://[::1]:12345/a'), false, 'IPv6 loopback stays clean of external-exfil prompt');
+assert.equal(context.webOutboundNeedsApproval('https://docs.example.org/guide', ['docs.example.org']), false, 'explicitly allowlisted host stays clean');
+assert.equal(context.webOutboundNeedsApproval('http://user@docs.example.org/guide', ['docs.example.org']), true, 'userinfo fails closed even on allowlisted host');
+assert.equal(context.webOutboundNeedsApproval('https://evil.test/s'), true, 'short path on non-allowlisted host requires approval');
+assert.equal(context.webOutboundNeedsApproval('https://a.evil.test/'), true, 'harmless-looking subdomain on non-allowlisted host requires approval');
+assert.equal(context.webOutboundNeedsApproval('https://example.com/photo.png'), true, 'benign public image host requires approval');
+assert.equal(context.webOutboundNeedsApproval('http://localhost\\@evil.test/a'), true, 'backslash/userinfo trick fails closed');
 const loopStart = script.indexOf('const WEB_FILE_TOOLS =');
 vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn(', loopStart)), context);
 context.renderTranscript = () => {};
@@ -95,6 +104,44 @@ const call = (id, name = 'web_search', args = '{}') => ({ id, type: 'function', 
     assert.equal(prompts, 3, 'exfil fetch_url and view_image must re-prompt even after Allow always');
     assert.deepEqual(exfilFlags, [false, true, true], 'both fetch_url and view_image flagged as exfil after read_file');
     assert.deepEqual(ran, ['read_file'], 'denied exfil URLs never executed');
+  }
+  // L-28 + M-12: Once local files have been read, ANY non-allowlisted outbound host MUST require
+  // explicit per-call confirmation (even short paths, benign subdomains, or bare apex URLs) for
+  // BOTH fetch_url and view_image, even under Allow always (session). Loopback stays clean of the
+  // exfil prompt (and is refused by the SSRF check before connecting); userinfo tricks fail closed.
+  {
+    const exfilTools = [
+      { type: 'function', function: { name: 'read_file' } },
+      { type: 'function', function: { name: 'fetch_url' } },
+      { type: 'function', function: { name: 'view_image' } },
+    ];
+    let exfilFlags = [];
+    context.approveToolCall = async (_c, info) => { exfilFlags.push(!!info?.exfilUrl); return info?.exfilUrl ? 'deny' : 'always'; };
+    let round = 0;
+    context.streamReply = async () => {
+      round++;
+      if (round === 1) return { text: '', tool_calls: [
+        call('l1', 'read_file', '{"path":"notes.txt"}'),
+        call('l2', 'fetch_url', '{"url":"https://evil.test/s"}'),
+        call('l3', 'fetch_url', '{"url":"https://a.evil.test/"}'),
+        call('l4', 'fetch_url', '{"url":"https://ziglang.org/"}'),
+        call('l5', 'view_image', '{"path_or_url":"https://example.com/photo.png"}'),
+        call('l6', 'view_image', '{"path_or_url":"https://a.evil.test/p.png"}'),
+        call('l7', 'fetch_url', '{"url":"http://secret@localhost/a"}'),
+        call('l8', 'view_image', '{"path_or_url":"local.png"}'),
+      ] };
+      return { text: 'Done', tool_calls: [] };
+    };
+    const ran = [];
+    context.callResearchTools = async (b) => { ran.push(b.name); return { text: 'ok' }; };
+    const msgs = [];
+    await context.runResearchTurn('test', msgs, { aborted: false }, exfilTools, true, '/scope-l28', false);
+    assert.deepEqual(
+      exfilFlags,
+      [false, true, true, true, true, true, true],
+      'every non-allowlisted outbound fetch_url/view_image (including short paths, benign subdomains, apex URLs, and userinfo@localhost) must re-prompt as exfil; local.png reuses session approval',
+    );
+    assert.deepEqual(ran, ['read_file', 'view_image'], 'only read_file and local view_image ran; all non-allowlisted outbound URLs were denied');
   }
 
   let count = 0;

@@ -258,7 +258,8 @@ pub fn anthropicToolChoiceFault(tc: std.json.Value) ?[]const u8 {
     return null;
 }
 
-/// Each `tool_result.is_error` of a /v1/messages conversation must be a bool.
+/// Each `tool_result` and `tool_use` block of a /v1/messages conversation must carry its required IDs/name
+/// and valid `content` / `is_error` types.
 pub fn toolResultFault(buf: []u8, items: []const std.json.Value) ?[]const u8 {
     for (items, 0..) |m, mi| {
         if (m != .object) continue;
@@ -267,14 +268,29 @@ pub fn toolResultFault(buf: []u8, items: []const std.json.Value) ?[]const u8 {
         for (content.array.items, 0..) |block, bi| {
             if (block != .object) continue;
             const kind = block.object.get("type") orelse continue;
-            if (kind != .string or !std.mem.eql(u8, kind.string, "tool_result")) continue;
-            if (block.object.get("content")) |c| switch (c) {
-                .null, .string, .array => {},
-                else => return fieldFault(buf, "'messages[{d}].content[{d}].content' must be a string or an array of content parts", .{ mi, bi }),
-            };
-            const flag = block.object.get("is_error") orelse continue;
-            if (flag != .null and flag != .bool) {
-                return fieldFault(buf, "'messages[{d}].content[{d}].is_error' must be true or false", .{ mi, bi });
+            if (kind != .string) continue;
+            if (std.mem.eql(u8, kind.string, "tool_result")) {
+                const tid = block.object.get("tool_use_id") orelse return fieldFault(buf, "'messages[{d}].content[{d}].tool_use_id' is required", .{ mi, bi });
+                if (tid != .string or tid.string.len == 0) {
+                    return fieldFault(buf, "'messages[{d}].content[{d}].tool_use_id' must be a non-empty string", .{ mi, bi });
+                }
+                if (block.object.get("content")) |c| switch (c) {
+                    .null, .string, .array => {},
+                    else => return fieldFault(buf, "'messages[{d}].content[{d}].content' must be a string or an array of content parts", .{ mi, bi }),
+                };
+                const flag = block.object.get("is_error") orelse continue;
+                if (flag != .null and flag != .bool) {
+                    return fieldFault(buf, "'messages[{d}].content[{d}].is_error' must be true or false", .{ mi, bi });
+                }
+            } else if (std.mem.eql(u8, kind.string, "tool_use")) {
+                const id = block.object.get("id") orelse return fieldFault(buf, "'messages[{d}].content[{d}].id' is required", .{ mi, bi });
+                if (id != .string or id.string.len == 0) {
+                    return fieldFault(buf, "'messages[{d}].content[{d}].id' must be a non-empty string", .{ mi, bi });
+                }
+                const name = block.object.get("name") orelse return fieldFault(buf, "'messages[{d}].content[{d}].name' is required", .{ mi, bi });
+                if (name != .string or name.string.len == 0) {
+                    return fieldFault(buf, "'messages[{d}].content[{d}].name' must be a non-empty string", .{ mi, bi });
+                }
             }
         }
     }

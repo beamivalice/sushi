@@ -2264,7 +2264,7 @@ const ReplDriver = struct {
     input: *repl_input.Input,
     tools: repl_tools.Context,
     requests: usize = 0,
-    /// Set once a file tool has run: from then on an outbound URL that can carry data out needs the user's yes.
+    /// Set once a file tool has run: from then on any non-allowlisted outbound host needs the user's yes.
     file_content_seen: bool = false,
 
     fn complete(ptr: *anyopaque, body: []const u8) anyerror!Reply {
@@ -2282,10 +2282,10 @@ const ReplDriver = struct {
         try d.w.flush();
         if (try repl_tools.fetchNeedingApproval(d.allocator, name, args_json, d.file_content_seen)) |url| {
             defer d.allocator.free(url);
-            const question = try std.fmt.allocPrint(d.allocator, "\nThe model wants to fetch {s}\nThis URL can carry what it read from your files to that site. Allow?", .{url});
+            const question = try std.fmt.allocPrint(d.allocator, "\nThe model wants to contact {s}\nLocal files have been read in this session, so outbound requests to non-allowlisted hosts require your approval. Allow?", .{url});
             defer d.allocator.free(question);
             if (!try d.input.confirm(d.allocator, d.w, question))
-                return .{ .text = try d.allocator.dupe(u8, "refused: the user did not allow this fetch because the URL could send file contents out; use a URL without a query string and with a short path") };
+                return .{ .text = try d.allocator.dupe(u8, "refused: the user did not allow this outbound request while local file contents are in the session") };
         }
         if (repl_tools.isFileTool(name)) d.file_content_seen = true;
         return repl_tools.run(d.tools, name, args_json);

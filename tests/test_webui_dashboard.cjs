@@ -961,6 +961,28 @@ async function expertCard(browser) {
     await context.close();
   }
   {
+    // L-98: the 15s pollServer refresh must pass lastData.experts to renderCards so the card never flickers to "Not reported".
+    const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData: { expert_stream: counters(1000, 800, 4 * GiB) } }, true);
+    await adv(page, 2500, 500);
+    await page.waitForSelector('#dashExperts .hb');
+    await page.evaluate(() => {
+      window.__expertSawNotReported = false;
+      const el = document.getElementById('dashExperts');
+      const obs = new MutationObserver(() => {
+        if (/Not reported/.test(el.textContent)) window.__expertSawNotReported = true;
+      });
+      obs.observe(el, { childList: true, subtree: true, characterData: true });
+    });
+    const propsBefore = await page.evaluate(() => window.__stub.calls.filter((c) => c.path === '/props').length);
+    await adv(page, 16000, 1000);
+    const propsAfter = await page.evaluate(() => window.__stub.calls.filter((c) => c.path === '/props').length);
+    assert.ok(propsAfter > propsBefore, `pollServer ran after 15s (${propsBefore} -> ${propsAfter})`);
+    assert.equal(await page.evaluate(() => window.__expertSawNotReported), false, 'expert streaming card must never flicker to "Not reported" on 15s pollServer refresh');
+    assert.match(await page.textContent('#dashExperts'), /In memory/, 'expert streaming bars stayed rendered');
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+  {
     const off = { engines: 0, cache_bytes: 0, forwards: 0, forward_ns: 0, routes: 0, hits: 0, fill_bytes: 0, fill_ns: 0, ssd_read_bytes: 0 };
     const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData: { expert_stream: off } });
     await page.waitForFunction(() => /streams its experts/.test(document.getElementById('dashExperts').textContent));

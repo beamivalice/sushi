@@ -91,6 +91,16 @@ const checks = async function () {
     assert(last.querySelectorAll('em > strong').length === 1 && last.querySelectorAll('strong').length === 2 && last.querySelectorAll('em').length === 2, 'triple stars');
     assert(last.textContent === 'both and bold and it', `stray stars: ${last.textContent}`);
   });
+  await test('L-36: literal U+E000/U+E001 sentinels and 3500 nested blockquotes render without crashing', () => {
+    const sentinelHost = el('div');
+    sentinelHost.appendChild(renderMarkdown('before \uE0005\uE001 `code` \uE0000\uE001 after'));
+    assert(sentinelHost.querySelector('code')?.textContent === 'code', 'real code span survived');
+    assert(sentinelHost.textContent.includes('before') && sentinelHost.textContent.includes('after'), 'surrounding text survived');
+    const quoteHost = el('div');
+    quoteHost.appendChild(renderMarkdown('>'.repeat(3500) + ' deep'));
+    assert(quoteHost.querySelectorAll('blockquote').length >= 1 && quoteHost.querySelectorAll('blockquote').length <= 32, 'deep blockquote is depth-capped');
+    assert(quoteHost.textContent.includes('deep'), 'deep blockquote text survived');
+  });
   document.title = failures ? `${failures} FAILED` : 'All renderer checks passed';
   results.prepend(el('h2', null, document.title));
 };

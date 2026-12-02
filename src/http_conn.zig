@@ -527,18 +527,29 @@ pub fn writeMaxTokensCutHeader(stream: *Conn) !void {
     try stream.writeAllNoFlush("\r\nAccess-Control-Expose-Headers: X-Sushi-Max-Tokens-Cut\r\n");
 }
 
-const CORS_WILDCARD_HEADERS = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n";
+const CORS_WILDCARD_HEADERS = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: " ++ http.CORS_ALLOW_METHODS ++ "\r\nAccess-Control-Allow-Headers: " ++ http.CORS_ALLOW_HEADERS ++ "\r\n";
 
 /// A response whose head carries `extra_headers` (complete `Name: value\r\n` lines), then closes: the 405's
-/// `Allow` and a 503's `Retry-After`.
+/// `Allow`, a 503's `Retry-After`, or the Web UI's clickjacking headers.
 pub fn sendResponseWithHeaders(stream: *Conn, status: []const u8, content_type: []const u8, body: []const u8, extra_headers: []const u8) !void {
     http.logHttpResponse(status, content_type, body);
+    try sendResponseWithHeadersInner(stream, status, content_type, body, extra_headers);
+}
+
+/// Like `sendResponseWithHeaders`, without dumping the response body to the debug log
+/// (for large static payloads like the embedded Web UI HTML page).
+pub fn sendResponseQuietWithHeaders(stream: *Conn, status: []const u8, content_type: []const u8, body: []const u8, extra_headers: []const u8) !void {
+    if (log.isDebug()) log.debug("[http] <- {s} {s} body={d}b (scrape; body not logged)\n", .{ status, content_type, body.len });
+    try sendResponseWithHeadersInner(stream, status, content_type, body, extra_headers);
+}
+
+fn sendResponseWithHeadersInner(stream: *Conn, status: []const u8, content_type: []const u8, body: []const u8, extra_headers: []const u8) !void {
     if (stream.ws_mode) |bridge| {
         if (body.len > 0) try bridge.sendText(body);
         return;
     }
     const cors = if (stream.cors_restricted) "" else CORS_WILDCARD_HEADERS;
-    var hdr_buf: [768]u8 = undefined;
+    var hdr_buf: [1024]u8 = undefined;
     const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}Connection: close\r\n{s}\r\n", .{
         status, content_type, body.len, extra_headers, cors,
     }) catch return error.Overflow;
@@ -591,7 +602,7 @@ pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []con
     }
 
     const cors = if (stream.cors_restricted) "" else CORS_WILDCARD_HEADERS;
-    var hdr_buf: [512]u8 = undefined;
+    var hdr_buf: [1024]u8 = undefined;
     const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n{s}", .{
         status,
         content_type,
@@ -1144,7 +1155,7 @@ pub fn sendSseHeaders(stream: *Conn, kind: []const u8, allow_headers: []const u8
         "Connection: close\r\n");
     if (!stream.cors_restricted) {
         try stream.writeAllNoFlush("Access-Control-Allow-Origin: *\r\n" ++
-            "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n" ++
+            "Access-Control-Allow-Methods: " ++ http.CORS_ALLOW_METHODS ++ "\r\n" ++
             "Access-Control-Allow-Headers: ");
         try stream.writeAllNoFlush(allow_headers);
         try stream.writeAllNoFlush("\r\n");
@@ -1368,9 +1379,9 @@ fn expectCloseWaitsForPeer(close_delimited: bool, stop_server: bool) !void {
     };
 
     // The reader gets the whole response and then EOF ...
-    var buf: [512]u8 = undefined;
+    var buf: [2048]u8 = undefined;
     var got: usize = 0;
-    while (true) {
+    while (got < buf.len) {
         const n = std.c.recv(sv[1], &buf[got], buf.len - got, 0);
         if (n <= 0) break;
         got += @intCast(n);
@@ -2599,5 +2610,51 @@ test "readRequest: chunked head exceeding max_request_bytes is refused 413 and e
         _ = std.c.send(sv[1], partial.ptr, partial.len, 0);
         const got = try readRequestWithin(t.allocator, &conn, 0);
         try t.expect(got == .stalled);
+    }
+}
+
+test "L-25: CORS headers allow Anthropic and OpenAI SDK headers and DELETE on open routes while keeping restricted routes excluded" {
+    const t = std.testing;
+    // Open route response (e.g. OPTIONS preflight on /v1/messages or /v1/chat/completions).
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        conn.cors_restricted = false;
+        try sendResponse(&conn, "204 No Content", "text/plain", "");
+        _ = std.c.close(sv[0]);
+        var buf: [2048]u8 = undefined;
+        const raw = readAllFromPair(sv[1], &buf);
+        try t.expect(std.mem.indexOf(u8, raw, "Access-Control-Allow-Origin: *\r\n") != null);
+        try t.expect(std.mem.indexOf(u8, raw, "DELETE") != null);
+        for ([_][]const u8{
+            "Content-Type",
+            "Authorization",
+            "x-api-key",
+            "anthropic-version",
+            "anthropic-dangerous-direct-browser-access",
+            "x-stainless-lang",
+            "x-stainless-os",
+            "x-stainless-runtime",
+        }) |hdr| {
+            try t.expect(std.mem.indexOf(u8, raw, hdr) != null);
+        }
+    }
+    // Restricted route (e.g. /v1/responses/{id}, /v1/responses/compact, /v1/tools) must still omit wildcard CORS.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        conn.cors_restricted = true;
+        try sendResponse(&conn, "204 No Content", "text/plain", "");
+        _ = std.c.close(sv[0]);
+        var buf: [2048]u8 = undefined;
+        const raw = readAllFromPair(sv[1], &buf);
+        try t.expect(std.mem.indexOf(u8, raw, "Access-Control-Allow-Origin:") == null);
+        try t.expect(std.mem.indexOf(u8, raw, "Access-Control-Allow-Headers:") == null);
     }
 }

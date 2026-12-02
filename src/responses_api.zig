@@ -243,10 +243,12 @@ pub fn handleResponsesCompact(
     var pi = responses_mod.parseInput(allocator, input_val, instructions, prev_messages, null, .{}) catch |err| {
         log.warn("POST /v1/responses/compact -> 400 (input parse: {s})\n", .{@errorName(err)});
         var msg_buf: [128]u8 = undefined;
-        const msg = if (err == error.TooManyInputItems)
-            request_parse.fieldFault(&msg_buf, "'input' may have at most {d} items", .{responses_mod.MAX_INPUT_ITEMS})
-        else
-            "Failed to parse input";
+        const msg = switch (err) {
+            error.TooManyInputItems => request_parse.fieldFault(&msg_buf, "'input' may have at most {d} items", .{responses_mod.MAX_INPUT_ITEMS}),
+            error.MissingCallId => "'call_id' is required and must be a non-empty string",
+            error.MissingToolName => "'name' is required and must be a non-empty string",
+            else => "Failed to parse input",
+        };
         try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
         return;
     };
@@ -607,10 +609,12 @@ fn prepareResponsesPrompt(
     out.pi = responses_mod.parseInput(allocator, input_val, cfg.instructions, prev_messages, request_media.decodeImageUrlInto, request_media.visionPreprocFromConfig(config)) catch |err| {
         log.warn("POST /v1/responses -> 400 (input parse: {s})\n", .{@errorName(err)});
         var msg_buf: [128]u8 = undefined;
-        const msg = if (err == error.TooManyInputItems)
-            request_parse.fieldFault(&msg_buf, "'input' may have at most {d} items", .{responses_mod.MAX_INPUT_ITEMS})
-        else
-            "Failed to parse input";
+        const msg = switch (err) {
+            error.TooManyInputItems => request_parse.fieldFault(&msg_buf, "'input' may have at most {d} items", .{responses_mod.MAX_INPUT_ITEMS}),
+            error.MissingCallId => "'call_id' is required and must be a non-empty string",
+            error.MissingToolName => "'name' is required and must be a non-empty string",
+            else => "Failed to parse input",
+        };
         try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
         return false;
     };
@@ -5112,4 +5116,96 @@ test "M-15: WsLocalCache enforces byte budget and evicts LRU before count cap" {
     tight.evict("w1");
     tight.evict("w3");
     try t.expectEqual(@as(usize, 0), tight.used_bytes);
+}
+
+test "L-24: WebSocket /v1/responses preserves exact number spelling (1.0, 1e22) matching HTTP" {
+    const a = testing.allocator;
+    const shared_fields =
+        \\"model":"m",
+        \\"input":[
+        \\  {"role":"user","content":"u"},
+        \\  {"type":"function_call","call_id":"c1","name":"f","arguments":{"n":1.0,"e":1e22,"t":1e-7,"z":-0.0,"p":2.50}},
+        \\  {"type":"function_call_output","call_id":"c1","output":"r"}
+        \\],
+        \\"tools":[{"type":"function","name":"f","description":"d","parameters":{"type":"object","properties":{"x":{"type":"number","minimum":1.0,"maximum":1e22}}}}],
+        \\"text":{"format":{"type":"json_schema","name":"s","schema":{"type":"object","properties":{"v":{"type":"number","minimum":1.0,"maximum":1e22}}}}},
+        \\"metadata":{"ratio":1.0,"scale":1e22}
+    ;
+    const http_body = "{" ++ shared_fields ++ "}";
+    const ws_frame = "{\"type\":\"response.create\"," ++ shared_fields ++ "}";
+
+    const http_doc = switch (try request_model.parseBodyObject(a, http_body)) {
+        .ok => |d| d,
+        else => return error.UnexpectedParseFailure,
+    };
+    defer http_doc.deinit();
+    const ws_doc = switch (try request_model.parseBodyObject(a, ws_frame)) {
+        .ok => |d| d,
+        else => return error.UnexpectedParseFailure,
+    };
+    defer ws_doc.deinit();
+
+    // Input items (including function_call object arguments), tools, schema instruction, and echoed envelopes
+    // must match byte-for-byte between HTTP and WS and preserve exact client number spelling (1.0, 1e22).
+    var http_pi = try responses_mod.parseInput(a, http_doc.object.get("input").?, null, null, null, .{});
+    defer http_pi.deinit();
+    var ws_pi = try responses_mod.parseInput(a, ws_doc.object.get("input").?, null, null, null, .{});
+    defer ws_pi.deinit();
+    try testing.expectEqual(http_pi.messages.items.len, ws_pi.messages.items.len);
+    const http_args = http_pi.messages.items[1].tool_calls.?[0].arguments;
+    const ws_args = ws_pi.messages.items[1].tool_calls.?[0].arguments;
+    try testing.expectEqualStrings(http_args, ws_args);
+    try testing.expect(std.mem.indexOf(u8, ws_args, "\"n\":1.0") != null);
+    try testing.expect(std.mem.indexOf(u8, ws_args, "\"e\":1e22") != null);
+    try testing.expect(std.mem.indexOf(u8, ws_args, "\"z\":-0.0") != null);
+    try testing.expect(std.mem.indexOf(u8, ws_args, "\"p\":2.50") != null);
+
+    const http_tools = try responses_mod.buildToolsJson(a, http_doc.object.get("tools").?.array);
+    defer a.free(http_tools);
+    const ws_tools = try responses_mod.buildToolsJson(a, ws_doc.object.get("tools").?.array);
+    defer a.free(ws_tools);
+    try testing.expectEqualStrings(http_tools, ws_tools);
+    try testing.expect(std.mem.indexOf(u8, ws_tools, "\"minimum\":1.0") != null);
+    try testing.expect(std.mem.indexOf(u8, ws_tools, "\"maximum\":1e22") != null);
+
+    const http_tools_echo = try renderResponsesToolsEcho(a, http_doc.object.get("tools"));
+    defer a.free(http_tools_echo);
+    const ws_tools_echo = try renderResponsesToolsEcho(a, ws_doc.object.get("tools"));
+    defer a.free(ws_tools_echo);
+    try testing.expectEqualStrings(http_tools_echo, ws_tools_echo);
+    try testing.expect(std.mem.indexOf(u8, ws_tools_echo, "\"minimum\":1.0") != null);
+    try testing.expect(std.mem.indexOf(u8, ws_tools_echo, "\"maximum\":1e22") != null);
+
+    const http_text_echo = try renderResponsesTextEcho(a, http_doc.object);
+    defer a.free(http_text_echo);
+    const ws_text_echo = try renderResponsesTextEcho(a, ws_doc.object);
+    defer a.free(ws_text_echo);
+    try testing.expectEqualStrings(http_text_echo, ws_text_echo);
+    try testing.expect(std.mem.indexOf(u8, ws_text_echo, "\"minimum\":1.0") != null);
+    try testing.expect(std.mem.indexOf(u8, ws_text_echo, "\"maximum\":1e22") != null);
+
+    const http_meta_echo = try renderResponsesMetadataEcho(a, http_doc.object);
+    defer a.free(http_meta_echo);
+    const ws_meta_echo = try renderResponsesMetadataEcho(a, ws_doc.object);
+    defer a.free(ws_meta_echo);
+    try testing.expectEqualStrings(http_meta_echo, ws_meta_echo);
+    try testing.expect(std.mem.indexOf(u8, ws_meta_echo, "\"ratio\":1.0") != null);
+    try testing.expect(std.mem.indexOf(u8, ws_meta_echo, "\"scale\":1e22") != null);
+
+    const ws_schema = responses_mod.parseTextFormat(ws_doc.object.get("text")).schema_value;
+    const http_schema = responses_mod.parseTextFormat(http_doc.object.get("text")).schema_value;
+    const http_instr = try buildResponsesJsonInstruction(a, http_schema, false);
+    defer a.free(http_instr);
+    const ws_instr = try buildResponsesJsonInstruction(a, ws_schema, false);
+    defer a.free(ws_instr);
+    try testing.expectEqualStrings(http_instr, ws_instr);
+    try testing.expect(std.mem.indexOf(u8, ws_instr, "\"minimum\":1.0") != null);
+    try testing.expect(std.mem.indexOf(u8, ws_instr, "\"maximum\":1e22") != null);
+
+    // Confirm the test is non-vacuous: default `.parse_numbers = true` respells 1.0/1e22 lossily.
+    const lossy = try std.json.parseFromSlice(std.json.Value, a, ws_frame, .{});
+    defer lossy.deinit();
+    const lossy_tools = try responses_mod.buildToolsJson(a, lossy.value.object.get("tools").?.array);
+    defer a.free(lossy_tools);
+    try testing.expect(!std.mem.eql(u8, ws_tools, lossy_tools));
 }

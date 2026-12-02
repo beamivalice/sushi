@@ -33,8 +33,8 @@ const trickling = (count, gap = 100) => async (req, res) => {
   if (!res.destroyed) finish(res);
 };
 
-async function startStub({ models = [model()], chat = replying('hello'), tools = () => ({ edit_default: false }), port = 0 } = {}) {
-  const state = { models, chat, tools, calls: [] };
+async function startStub({ models = [model()], chat = replying('hello'), tools = () => ({ edit_default: false }), settings = null, onUnload = null, onLoad = null, port = 0 } = {}) {
+  const state = { models, chat, tools, settings, onUnload, onLoad, calls: [] };
   const server = http.createServer(async (req, res) => {
     const p = new URL(req.url, 'http://x').pathname;
     let body = ''; for await (const piece of req) body += piece;
@@ -46,7 +46,10 @@ async function startStub({ models = [model()], chat = replying('hello'), tools =
       case '/props': return json({ settings: { version: '9.9.9', mtp: {}, prefix_cache: {} }, memory: { available_bytes: 5e9, total_bytes: 2 ** 37 }, batching: {} });
       case '/v1/tools': return json(await state.tools(JSON.parse(body || '{}')));
       case '/v1/chat/completions': return state.chat(req, res, JSON.parse(body || '{}'));
-      case '/v1/load-model': return json({ ok: true });
+      case '/v1/load-model': if (state.onLoad) state.onLoad(JSON.parse(body || '{}')); return json({ ok: true });
+      case '/v1/unload-model': if (state.onUnload) state.onUnload(JSON.parse(body || '{}')); return json({ ok: true });
+      case '/v1/settings': return json(state.settings ?? { server: {}, models: state.models.map((m) => ({ id: m.id, state: m.state, settings: {}, loaded_with: m.loaded_with ?? null })) });
+      case '/v1/prefix-cache': return json({ namespaces: [] });
       case '/metrics.json': return json({ counters: {}, gauges: {}, histograms: {}, sessions: [] });
       default: return json({}, 404);
     }
@@ -878,6 +881,165 @@ test('a read over before 2 s, or a server that sends no progress, shows no bar',
   assert.equal(await other.page.locator('.msg.assistant .read-progress').count(), 0, 'no progress sent: no bar');
   assert.equal(await other.page.textContent('.msg.assistant'), 'hello', 'and the bubble is as it is today');
   await other.context.close(); await plain.close();
+});
+
+test('L-36: persisted transcript with U+E000/U+E001 sentinels, 3500 nested quotes, or a broken message still renders later messages', async ({ browser }) => {
+  const stub = await startStub();
+  const seeded = seedChats(chatOf('l36', 'Resilient', [
+    { role: 'user', content: 'first' },
+    { role: 'assistant', content: 'sentinel \uE0005\uE001 and `ok`' },
+    { role: 'assistant', content: '>'.repeat(3500) + ' nested quote' },
+    { role: 'assistant', content: 'surviving tail message' },
+  ]));
+  const { page, context, errors } = await open(browser, stub, { storage: seeded });
+  await page.click('.conv-item');
+  await page.waitForFunction(() => document.getElementById('chatMessages').textContent.includes('surviving tail message'));
+  const text = await page.textContent('#chatMessages');
+  assert.match(text, /sentinel/, 'message with U+E000/U+E001 rendered');
+  assert.match(text, /nested quote/, '3500-deep blockquote rendered');
+  assert.match(text, /surviving tail message/, 'subsequent messages were not wiped');
+  assert.equal(await page.locator('.msg.assistant code').first().textContent(), 'ok');
+  assert.deepEqual(errors, [], 'no uncaught pageerror on persisted transcript reload');
+
+  // Verify per-message try/catch fallback: even if renderMarkdown throws on one message, it falls back
+  // to escaped plain text and later messages still render cleanly.
+  const isolated = await page.evaluate(() => {
+    const orig = renderMarkdown;
+    let calls = 0;
+    renderMarkdown = (t) => {
+      calls++;
+      if (t.includes('BOOM')) throw new Error('synthetic render failure');
+      return orig(t);
+    };
+    try {
+      currentChat.messages = [
+        { role: 'assistant', content: '<b>BOOM</b>' },
+        { role: 'assistant', content: 'tail after throw' },
+      ];
+      renderTranscript();
+      const msgs = [...document.querySelectorAll('#chatMessages .msg.assistant .content')];
+      return {
+        count: msgs.length,
+        firstHtml: msgs[0]?.innerHTML ?? '',
+        firstText: msgs[0]?.textContent ?? '',
+        secondText: msgs[1]?.textContent ?? '',
+      };
+    } finally {
+      renderMarkdown = orig;
+    }
+  });
+  assert.equal(isolated.count, 2, 'both the failed message fallback and the subsequent message rendered');
+  assert.equal(isolated.firstText, '<b>BOOM</b>', 'fallback preserves plain text');
+  assert.ok(!isolated.firstHtml.includes('<b>BOOM</b>'), 'fallback escapes HTML instead of injecting markup');
+  assert.equal(isolated.secondText, 'tail after throw', 'subsequent message rendered after isolated render error');
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
+test('L-97: confirming Unload or Reload (including Reload now) while streaming aborts the active reply first', async ({ browser }) => {
+  const closedEvents = [];
+  let streamRes = null;
+  let streamStarted = null;
+  let onUnloadCalled = 0;
+  let onLoadCalled = 0;
+  const stub = await startStub({
+    models: [model({ id: 'Chat-A', loaded_with: { ctx_size: 4096 } })],
+    settings: {
+      server: {},
+      model_keys: [{ name: 'ctx_size', kind: 'u32', min: 256, max: 131072 }],
+      models: [{ id: 'Chat-A', state: 'ready', settings: { ctx_size: { file: 4096, source: 'file' } }, loaded_with: { ctx_size: 4096 } }],
+    },
+    chat: (req, res) => {
+      head(res);
+      delta(res, 'streaming ');
+      streamRes = res;
+      res.on('close', () => { if (!res.writableEnded) closedEvents.push('aborted'); });
+      if (streamStarted) streamStarted();
+    },
+    onUnload: () => { onUnloadCalled++; },
+    onLoad: () => { onLoadCalled++; },
+  });
+  const { page, context, errors } = await open(browser, stub);
+  const startStream = async () => {
+    closedEvents.length = 0;
+    const ready = new Promise((r) => { streamStarted = r; });
+    await page.click('#navChat');
+    await send(page, 'keep streaming');
+    await ready;
+    await page.waitForSelector('#stopButton:not([hidden])');
+    await page.evaluate(() => { window.__watchedSignal = chatAbort.signal; });
+  };
+
+  // 1) Unload while streaming: Cancel keeps streaming; Confirm aborts chatAbort AND unloads.
+  await startStream();
+  await page.click('#navModels');
+  await page.waitForSelector('#modelsDetail button:text-is("Unload")');
+  await page.click('#modelsDetail button:text-is("Unload")');
+  await page.waitForSelector('#confirmDialog[open]');
+  assert.match(await page.textContent('#cdTitle'), /Unload Chat-A\?/);
+  assert.match(await page.textContent('#cdBody'), /The reply being written will stop/);
+  await page.click('#cdCancel');
+  assert.equal(onUnloadCalled, 0, 'cancelling Unload does not unload');
+  assert.equal(await page.evaluate(() => Boolean(chatAbort) && !window.__watchedSignal.aborted), true, 'cancelling Unload keeps streaming');
+  await page.click('#modelsDetail button:text-is("Unload")');
+  await page.waitForSelector('#confirmDialog[open]');
+  await page.click('#cdOk');
+  await page.waitForFunction(() => chatAbort === null && window.__watchedSignal.aborted === true);
+  for (let i = 0; i < 40 && onUnloadCalled < 1; i++) await sleep(25);
+  assert.equal(onUnloadCalled, 1, 'confirmed Unload called /v1/unload-model');
+  await page.waitForFunction(() => document.getElementById('stopButton').hidden);
+  for (let i = 0; i < 40 && closedEvents.length === 0; i++) await sleep(25);
+  assert.equal(closedEvents.length >= 1, true, 'confirming Unload actually aborted the live chat stream');
+  streamRes?.end();
+
+  // 2) Reload while streaming: Cancel keeps streaming; Confirm aborts chatAbort AND reloads.
+  await startStream();
+  await page.click('#navModels');
+  await page.waitForSelector('#modelsDetail button:text-is("Reload")');
+  await page.click('#modelsDetail button:text-is("Reload")');
+  await page.waitForSelector('#confirmDialog[open]');
+  assert.match(await page.textContent('#cdTitle'), /Reload Chat-A\?/);
+  assert.match(await page.textContent('#cdBody'), /The reply being written will stop/);
+  await page.click('#cdCancel');
+  assert.equal(onLoadCalled, 0, 'cancelling Reload does not reload');
+  assert.equal(await page.evaluate(() => Boolean(chatAbort) && !window.__watchedSignal.aborted), true, 'cancelling Reload keeps streaming');
+  await page.click('#modelsDetail button:text-is("Reload")');
+  await page.waitForSelector('#confirmDialog[open]');
+  await page.click('#cdOk');
+  await page.waitForFunction(() => chatAbort === null && window.__watchedSignal.aborted === true);
+  for (let i = 0; i < 40 && onLoadCalled < 1; i++) await sleep(25);
+  assert.equal(onLoadCalled, 1, 'confirmed Reload called /v1/load-model');
+  for (let i = 0; i < 40 && closedEvents.length === 0; i++) await sleep(25);
+  assert.equal(closedEvents.length >= 1, true, 'confirming Reload actually aborted the live chat stream');
+  streamRes?.end();
+
+  // 3) Reload now callout while streaming: also confirms and aborts chatAbort before reloading.
+  stub.settings.models[0].settings.ctx_size = { file: 8192, source: 'file' };
+  const second = await open(browser, stub);
+  {
+    closedEvents.length = 0;
+    const ready = new Promise((r) => { streamStarted = r; });
+    await send(second.page, 'keep streaming');
+    await ready;
+    await second.page.waitForSelector('#stopButton:not([hidden])');
+    await second.page.evaluate(() => { window.__watchedSignal = chatAbort.signal; });
+    await second.page.click('#navModels');
+    await second.page.waitForSelector('#modelsDetail .callout:not([hidden]) button:text-is("Reload now")');
+    await second.page.click('#modelsDetail .callout:not([hidden]) button:text-is("Reload now")');
+    await second.page.waitForSelector('#confirmDialog[open]');
+    assert.match(await second.page.textContent('#cdTitle'), /Reload Chat-A\?/);
+    await second.page.click('#cdOk');
+    await second.page.waitForFunction(() => chatAbort === null && window.__watchedSignal.aborted === true);
+    for (let i = 0; i < 40 && onLoadCalled < 2; i++) await sleep(25);
+    assert.equal(onLoadCalled, 2, 'confirmed Reload now called /v1/load-model');
+    for (let i = 0; i < 40 && closedEvents.length === 0; i++) await sleep(25);
+    assert.equal(closedEvents.length >= 1, true, 'confirming Reload now actually aborted the live chat stream');
+    streamRes?.end();
+    assert.deepEqual(second.errors, []);
+    await second.context.close();
+  }
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
 });
 
 async function main() {
