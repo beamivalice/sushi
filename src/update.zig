@@ -5,13 +5,12 @@
 
 const std = @import("std");
 const io_util = @import("io_util.zig");
-const version_mod = @import("version.zig");
 const log = @import("log.zig");
 
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 
-pub const version = version_mod.current;
+pub const version: []const u8 = @import("version_options").version;
 const repo = "beamivalice/sushi";
 pub const asset = "sushi-bin-macos-arm64.tar.gz";
 const asset_sha = asset ++ ".sha256";

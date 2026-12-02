@@ -17,113 +17,13 @@
 
 const std = @import("std");
 const mlx = @import("mlx.zig");
-const settings_resolve = @import("settings_resolve.zig");
+const kv_quant_config = @import("kv_quant_config.zig");
 
-/// KV-cache storage scheme.
-///   * `off`      — dense bf16.
-///   * `affine`   — group-wise affine quant via `mlx_quantize`/`mlx_dequantize`.
-pub const Scheme = enum { off, affine };
-
-/// Configuration for the cache's storage backend. Stored on `KVCache.config`
-/// and switched on at every read/write boundary.
-pub const KVQuantConfig = struct {
-    scheme: Scheme,
-    /// Affine: 4, 6 or 8. Ignored when `scheme == .off`.
-    bits: u8,
-    /// Affine group size — number of consecutive elements that share one
-    /// scale+bias pair along the last axis. mlx-c convention is 64 for
-    /// 4-, 6- and 8-bit weights; we match that.
-    group_size: u32,
-
-    pub const dense: KVQuantConfig = .{ .scheme = .off, .bits = 0, .group_size = 0 };
-    /// What a load stores at when neither `--kv-quant` nor `model-settings.json` names a scheme.
-    pub const engine_default: KVQuantConfig = .{ .scheme = .affine, .bits = 8, .group_size = 64 };
-
-    /// Affine widths the cache stores and every packed reader serves.
-    pub fn supportedBits(bits: u8) bool {
-        return bits == 4 or bits == 6 or bits == 8;
-    }
-
-    pub fn affine(bits: u8) KVQuantConfig {
-        std.debug.assert(supportedBits(bits));
-        return .{ .scheme = .affine, .bits = bits, .group_size = 64 };
-    }
-
-    pub fn isQuant(self: KVQuantConfig) bool {
-        return self.scheme != .off;
-    }
-
-    /// The wire vocabulary shared by the per-request `kv_quant` body field and
-    /// `model-settings.json`: "off"/0/16 (BF16), "4", "6", "8". Null = unrecognized.
-    pub fn fromJsonValue(v: std.json.Value) ?KVQuantConfig {
-        switch (v) {
-            .string => |s| {
-                if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "16")) return dense;
-                if (std.mem.eql(u8, s, "4")) return affine(4);
-                if (std.mem.eql(u8, s, "6")) return affine(6);
-                if (std.mem.eql(u8, s, "8")) return affine(8);
-                return null;
-            },
-            .integer => |i| {
-                if (i == 0 or i == 16) return dense;
-                if (i == 4) return affine(4);
-                if (i == 6) return affine(6);
-                if (i == 8) return affine(8);
-                return null;
-            },
-            else => return null,
-        }
-    }
-
-    /// The same vocabulary, for reporting (`/v1/models` `meta.kv_quant`).
-    pub fn wireName(self: KVQuantConfig) []const u8 {
-        return switch (self.scheme) {
-            .off => "off",
-            .affine => switch (self.bits) {
-                4 => "4",
-                6 => "6",
-                else => "8",
-            },
-        };
-    }
-};
-
-/// uint32 words one row of `dim` values packs into; a layout that rounds is never a cache's.
-pub fn packedWords(dim: c_int, bits: u8) c_int {
-    return @divTrunc(dim * @as(c_int, bits), 32);
-}
-
-/// Values a packed row of `words` uint32 words holds; the inverse of `packedWords`.
-pub fn unpackedDim(words: c_int, bits: u8) c_int {
-    return @divTrunc(words * 32, @as(c_int, bits));
-}
-
-/// The KV scheme a load stores at, with its provenance: `--kv-quant` > per-model setting >
-/// `KVQuantConfig.engine_default`. A request's own `kv_quant` outranks all of them.
-pub const KvCacheChoice = struct {
-    config: KVQuantConfig,
-    source: settings_resolve.Source,
-
-    pub fn resolve(flag: ?KVQuantConfig, file: ?KVQuantConfig) KvCacheChoice {
-        const p = settings_resolve.resolve(KVQuantConfig, flag, file, KVQuantConfig.engine_default);
-        return .{ .config = p.value, .source = p.source };
-    }
-
-    pub fn label(self: KvCacheChoice) []const u8 {
-        return switch (self.config.scheme) {
-            .off => "off",
-            .affine => switch (self.config.bits) {
-                4 => "kv4",
-                6 => "kv6",
-                else => "kv8",
-            },
-        };
-    }
-
-    pub fn sourceName(self: KvCacheChoice) []const u8 {
-        return settings_resolve.sourceLabel(self.source, "--kv-quant");
-    }
-};
+pub const Scheme = kv_quant_config.Scheme;
+pub const KVQuantConfig = kv_quant_config.KVQuantConfig;
+pub const packedWords = kv_quant_config.packedWords;
+pub const unpackedDim = kv_quant_config.unpackedDim;
+pub const KvCacheChoice = kv_quant_config.KvCacheChoice;
 
 /// One quantized K or V triple. Layout for input shape `[..., D]`:
 ///   q      : `[..., D * bits / 32]` uint32   (packed)
@@ -730,7 +630,6 @@ test "every model, GLM included, defaults to kv8 and 16 selects BF16" {
 
 test "appendAffineInPlace: bit-exact parity with quantizeAffine + slice_update across bits 4/6/8, gs 32/64/128, strided and asymmetric K/V" {
     try mlx.requireGpu();
-    const core = @import("tensor/core.zig");
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer mlx.engine.enabled = was;
@@ -869,9 +768,9 @@ test "appendAffineInPlace: bit-exact parity with quantizeAffine + slice_update a
         }
 
         // Fused in-place: 1 single dispatch, 0 copies.
-        const d0 = core.stats().dispatches;
+        const d0 = mlx.engine.stats().dispatches;
         try appendAffineInPlace(s, new_k, new_v, &dsts, @intCast(off), @intCast(cap), c.gs, c.bits);
-        try testing.expectEqual(@as(u64, 1), core.stats().dispatches - d0);
+        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - d0);
 
         for (0..6) |i| {
             const got_b = try readBytes(ta, dsts[i], s);

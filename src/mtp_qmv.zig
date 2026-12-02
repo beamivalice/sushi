@@ -3,6 +3,7 @@ const mlx = @import("mlx.zig");
 const side_cache = @import("sushi_exl3").side_cache;
 const device = @import("sushi_exl3").device;
 const dense_rows = @import("mtp_dense_rows.zig");
+const kv_quant_config = @import("kv_quant_config.zig");
 
 // Each row retains MLX qmv's lane assignment, affine dot, accumulation order and bf16 rounding.
 pub const SOURCE =
@@ -298,7 +299,7 @@ pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
     const k = xs[xs.len - 1];
     const n = ws[0];
     if (k <= 0 or n <= 0 or ws[1] <= 0 or ss[1] <= 0 or mlx.mlx_array_dtype(w) != .uint32) return null;
-    const geom = @import("expert_quant.zig").affineGeomFromShapes(@intCast(ws[1]), @intCast(ss[1]), @intCast(k)) orelse return null;
+    const geom = kv_quant_config.affineGeomFromShapes(@intCast(ws[1]), @intCast(ss[1]), @intCast(k)) orelse return null;
     if (geom.bits != 8 or ss[0] != n or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
     const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(k));
     if (rows < 2 or rows > 32) return null;

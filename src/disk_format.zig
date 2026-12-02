@@ -4,7 +4,7 @@
 //! manifest version (`docs/engine-prefix-cache.md`, "SSD record format"). Host tier: no MLX array.
 
 const std = @import("std");
-const kv_quant = @import("kv_quant.zig");
+const kv_quant = @import("kv_quant_config.zig");
 
 /// One persisted ring restore point: the ringed layers' rows `[pos - rows, pos)`.
 pub const RingFile = struct { pos: u32, rows: u32, bytes: u64 };

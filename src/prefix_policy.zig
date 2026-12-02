@@ -6,6 +6,11 @@
 
 const std = @import("std");
 
+/// Rows below the prompt end a ring checkpoint keeps past its window: the
+/// next turn's match lands a few tokens short of the prompt when the
+/// template re-renders the generation suffix (`prefill_plan.SSM_SNAPSHOT_BACKOFF`).
+pub const SWA_RING_CHECKPOINT_BACKOFF: u64 = 30;
+
 /// Which retention policy a checkpoint list is thinned with. The span-preserving thin moves
 /// where a warm turn restores from and was measured on the long-context archs only, so the policy is chosen
 /// by `longCtxGated()` at each site and the ungated value names that site's previous

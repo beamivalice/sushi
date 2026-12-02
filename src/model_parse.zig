@@ -301,20 +301,10 @@ pub fn parseGenerationDefaultsFromJson(content: []const u8) error{InvalidGenerat
     return gd;
 }
 
-/// Launch-time JSON deep-merged into every `config.json` before it is parsed,
-/// set once from `--config-overrides`. vLLM's `--hf-overrides` analogue: the
-/// only way to re-shape a checkpoint's declared geometry — most often to scale
-/// its rope and widen the context — without editing the model directory, and
-/// therefore the way to A/B a scaling experiment on identical weights.
-var config_overrides: ?[]const u8 = null;
+const setting_source = @import("setting_source.zig");
 
-pub fn setConfigOverrides(raw: ?[]const u8) void {
-    config_overrides = raw;
-}
-
-pub fn getConfigOverrides() ?[]const u8 {
-    return config_overrides;
-}
+pub const setConfigOverrides = setting_source.setConfigOverrides;
+pub const getConfigOverrides = setting_source.getConfigOverrides;
 
 /// Deep-merge `overrides` into a config.json document: objects merge key by key
 /// — so `{"text_config":{"rope_parameters":{"rope_type":"yarn","factor":4}}}`
@@ -378,7 +368,7 @@ pub fn yarnOverrideDoc(allocator: std.mem.Allocator, content: []const u8, factor
 
 /// Whether `--config-overrides` names the RoPE or the window, which then outrank a per-model `yarn_factor`.
 pub fn configOverridesSetRope() bool {
-    const raw = config_overrides orelse return false;
+    const raw = getConfigOverrides() orelse return false;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), raw, .{}) catch return false;
@@ -415,7 +405,7 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
     // The launch-time overrides apply to EVERY parse (primary load, on-demand
     // load, discovery stubs), so the advertised context and the loaded model
     // can never disagree about what window the checkpoint has.
-    const merged: ?[]const u8 = if (config_overrides) |ov| blk: {
+    const merged: ?[]const u8 = if (getConfigOverrides()) |ov| blk: {
         break :blk try mergeConfigJson(allocator, per_model orelse content, ov);
     } else null;
     defer if (merged) |m| allocator.free(m);

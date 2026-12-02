@@ -5,7 +5,7 @@ const model_mod = @import("../model.zig");
 const model_registry = @import("../model_registry.zig");
 const decode_constraints = @import("../decode_constraints.zig");
 const mtp_plan = @import("../mtp_plan.zig");
-const settings_resolve = @import("../settings_resolve.zig");
+const setting_source = @import("../setting_source.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const trunk = @import("../trunk.zig");
 
@@ -70,7 +70,7 @@ pub const MediaRefusal = MediaFault;
 /// Configured SSD prefix-cache ask and where that setting originated.
 pub const DiskAsk = struct {
     bytes: u64 = 0,
-    source: settings_resolve.Source = .default,
+    source: setting_source.Source = .default,
 
     pub fn explicit(self: DiskAsk) bool {
         return self.source != .default;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const kv_quant_config = @import("kv_quant_config.zig");
 const test_note = @import("test_note.zig");
 const io_mod = @import("expert_io.zig");
 const arch_config = @import("arch/config.zig");
@@ -74,39 +75,10 @@ pub const Geometry = struct {
 
 pub const SourceSpan = pack.SourceSpan;
 
-pub const QuantGeom = struct {
-    bits: u32,
-    group_size: u32,
-};
-
-/// Affine (bits, group_size) from PACKED shapes alone: a row holds `w_cols * 32`
-/// packed bits over `in_dim` values and `s_cols` scale groups cover them.
-/// The bit width `w_cols` U32 columns pack `in_dim` weights at, when it is one
-/// this build reads.
-pub fn affineBitsFromPacked(w_cols: u64, in_dim: u64) ?u32 {
-    if (w_cols == 0 or in_dim == 0) return null;
-    const packed_bits = std.math.mul(u64, w_cols, 32) catch return null;
-    if (packed_bits % in_dim != 0) return null;
-    return switch (packed_bits / in_dim) {
-        2, 3, 4, 5, 6, 8 => |bits| @intCast(bits),
-        else => null,
-    };
-}
-
-/// The group size `s_cols` scale columns cover `in_dim` weights at.
-pub fn affineGroupFromScales(s_cols: u64, in_dim: u64) ?u32 {
-    if (s_cols == 0 or in_dim == 0 or in_dim % s_cols != 0) return null;
-    return switch (in_dim / s_cols) {
-        32, 64, 128 => |gs| @intCast(gs),
-        else => null,
-    };
-}
-
-pub fn affineGeomFromShapes(w_cols: u64, s_cols: u64, in_dim: u64) ?QuantGeom {
-    const bits = affineBitsFromPacked(w_cols, in_dim) orelse return null;
-    const gs = affineGroupFromScales(s_cols, in_dim) orelse return null;
-    return .{ .bits = bits, .group_size = gs };
-}
+pub const QuantGeom = kv_quant_config.QuantGeom;
+pub const affineBitsFromPacked = kv_quant_config.affineBitsFromPacked;
+pub const affineGroupFromScales = kv_quant_config.affineGroupFromScales;
+pub const affineGeomFromShapes = kv_quant_config.affineGeomFromShapes;
 
 /// Native MiMo MXFP4 is a biasless packed pair, not affine quantization:
 /// U32 weights carry four-bit values and U8 e8m0 scales cover groups of 32.

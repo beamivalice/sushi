@@ -716,11 +716,11 @@ const test_domains = [_]TestDomain{
         "server_test",       "settings_api",   "sleep_inhibit",     "status",           "stream_pump",    "version",      "vision_queue",
     } },
     .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .run_gib = 2, .weight = 10, .files = &.{
-        "disk_placement",          "dsv41/dsv41_prefix_cache_test", "glm5/glm5_prefix_cache_test", "kv_disk_fs",
-        "kv_disk_index_test",      "kv_disk_persist_test",          "kv_disk_restore_test",        "live_points",
-        "prefix_cache",            "prefix_cache_admin",            "prefix_cache_commit_test",    "prefix_cache_evict_test",
-        "prefix_cache_index_test", "prefix_vfs_tensors_test",       "qwen4/qwen4_disk_qsa",        "qwen4/qwen4_prefix_cache_test",
-        "safetensors",
+        "disk_placement",          "disk_placement_test",           "dsv41/dsv41_prefix_cache_test", "glm5/glm5_prefix_cache_test",
+        "kv_disk_fs",              "kv_disk_index_test",            "kv_disk_persist_test",          "kv_disk_restore_test",
+        "live_points",             "prefix_cache",                  "prefix_cache_admin",            "prefix_cache_commit_test",
+        "prefix_cache_evict_test", "prefix_cache_index_test",       "prefix_vfs_tensors_test",       "qwen4/qwen4_disk_qsa",
+        "qwen4/qwen4_prefix_cache_test", "safetensors",
     } },
 };
 

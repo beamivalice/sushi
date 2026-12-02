@@ -1,6 +1,6 @@
 //! GLM's launch face (the `flags` slot of `arch.zig`): its words for `--think`, and where its cache differs from the shared rules.
 const std = @import("std");
-const kv_quant = @import("../kv_quant.zig");
+const kv_quant = @import("../kv_quant_config.zig");
 
 pub const think_rank = 0;
 pub const think_help = "GLM low|high|max (default high);\n";

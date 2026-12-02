@@ -1,7 +1,7 @@
 //! Hy4-Flash's launch face (the `flags` slot of `arch.zig`): its words for `--think`, the KV widths its latent cache
 //! stores, and the DFly2 MTP depth cap.
 const std = @import("std");
-const kv_quant = @import("../kv_quant.zig");
+const kv_quant = @import("../kv_quant_config.zig");
 const model = @import("../model.zig");
 const flags = @import("../arch/flags.zig");
 const hy4_config = @import("hy4_config.zig");

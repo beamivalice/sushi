@@ -399,10 +399,7 @@ pub fn cachedScalarInt(v: c_int) error{ HostArrayRefused, CacheFillDry }!mlx.mlx
     return @import("sushi_exl3").side_cache.int(@intFromBool(mlx.engine.active), v);
 }
 
-pub var verify_qmm_override: ?bool = null;
-pub fn verifyQmmEnabled() bool {
-    return verify_qmm_override orelse true;
-}
+pub const verifyQmmEnabled = nax_gate.verifyQmmEnabled;
 
 pub const VqmmLane = enum { none, splitk, msg, nax };
 

@@ -1,4 +1,8 @@
 //! Hot prefix cache lookup, restorability ranking, restore orchestration, and residency digests.
+//!
+//! Strictly acyclic leaf (Rank 3): depends only on `prefix_cache_types.zig`, `prefix_cache_evict.zig`,
+//! `restore_dump.zig`, and `kv_disk_cache.zig`. Never imports `prefix_cache.zig`, `prefix_cache_commit.zig`,
+//! or `prefix_cache_admin.zig`.
 
 const std = @import("std");
 const mlx = @import("mlx.zig");
@@ -10,7 +14,8 @@ const log = @import("log.zig");
 const restore_dump = @import("restore_dump.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const prefix_policy = @import("prefix_policy.zig");
-const pc = @import("prefix_cache.zig");
+const types = @import("prefix_cache_types.zig");
+const prefix_cache_evict = @import("prefix_cache_evict.zig");
 
 const KVCache = trunk_mod.KVCache;
 const KVCacheSnapshot = trunk_mod.KVCacheSnapshot;
@@ -22,23 +27,30 @@ const checkpointHasQsaPooled = prefix_arch.aux.checkpointHasQsaPooled;
 const entriesHaveQsaHistory = prefix_arch.aux.entriesHaveQsaHistory;
 const qsaRestoreSatisfiesForward = prefix_arch.aux.qsaRestoreSatisfiesForward;
 
-const HotPrefixCache = pc.HotPrefixCache;
-const Entry = pc.Entry;
-const Recurrent = pc.Recurrent;
-const RamMatch = pc.RamMatch;
-const MediaSpan = pc.MediaSpan;
-const MediaRule = pc.MediaRule;
-const MatchProbe = pc.MatchProbe;
-const LookupResult = pc.LookupResult;
-const DiskArm = pc.DiskArm;
-const DflashSnap = pc.DflashSnap;
-const DflashTarget = pc.DflashTarget;
-const specAdoptPlan = pc.specAdoptPlan;
-const crossKeyBoundary = pc.crossKeyBoundary;
-const missKind = pc.missKind;
-const MIN_CANCELLED_COMMIT_TOKENS = pc.MIN_CANCELLED_COMMIT_TOKENS;
-const RING_RESTORE_MIN_TOKENS = pc.RING_RESTORE_MIN_TOKENS;
-const restoreWouldPinEntry = HotPrefixCache.restoreWouldPinEntry;
+const Entry = types.Entry;
+const Recurrent = types.Recurrent;
+const RamMatch = types.RamMatch;
+const MediaSpan = types.MediaSpan;
+const MediaRule = types.MediaRule;
+const MatchProbe = types.MatchProbe;
+const LookupResult = types.LookupResult;
+const DiskArm = types.DiskArm;
+const DflashSnap = types.DflashSnap;
+const DflashTarget = types.DflashTarget;
+const specAdoptPlan = types.specAdoptPlan;
+const crossKeyBoundary = types.crossKeyBoundary;
+const missKind = types.missKind;
+const MIN_CANCELLED_COMMIT_TOKENS = types.MIN_CANCELLED_COMMIT_TOKENS;
+const RING_RESTORE_MIN_TOKENS = types.RING_RESTORE_MIN_TOKENS;
+const restoreWouldPinEntry = prefix_cache_evict.restoreWouldPinEntry;
+
+pub const RestoreKey = types.RestoreKey;
+pub const EntryDigest = types.EntryDigest;
+pub const DIGEST_PREFIX_TOKENS = types.DIGEST_PREFIX_TOKENS;
+pub const prefixFingerprint = types.prefixFingerprint;
+pub const reclaimableFromDigests = types.reclaimableFromDigests;
+pub const highestCheckpointAtOrBelow = types.highestCheckpointAtOrBelow;
+pub const resetSsmEntries = types.resetSsmEntries;
 
 /// Restore a committed speculative-side cache (DFlash context or MTP
 /// history) into the caller's cache, clamped to the trunk's restored
@@ -115,23 +127,6 @@ pub fn diskRestoreSpec(
     });
 }
 
-/// The largest checkpoint whose `pos ≤ limit` (checkpoints are sorted
-/// ascending). Shared by the RAM restore and the RAM-vs-disk fairness
-/// comparison — both need the effective restorable length of a hybrid
-/// entry, which is the highest snapshotted position ≤ the token match, NOT
-/// the raw match length (SSM state only exists at snapshotted positions).
-pub fn highestCheckpointAtOrBelow(cps: []const SSMCheckpoint, limit: usize) ?*const SSMCheckpoint {
-    var picked: ?*const SSMCheckpoint = null;
-    for (cps) |*cp| {
-        // A deinit'd stub (`shedCheckpointsToFit`'s realloc-failure
-        // leftover) has zero layers and restores nothing — skip it.
-        if (cp.layers.len == 0 or cp.isReleased()) continue;
-        if (cp.pos > limit) break;
-        picked = cp;
-    }
-    return picked;
-}
-
 /// Why a restore stops short of the match: the request that committed `e` left no point at its end, or the
 /// prompt diverges inside the entry past its last point below the match.
 pub fn lostReason(e: *const Entry, shared: usize, restored: usize) []const u8 {
@@ -174,49 +169,6 @@ pub fn qsaHistorySource(cps: []const SSMCheckpoint, restored: *const SSMCheckpoi
     return null;
 }
 
-/// Reset every SSM entry to the uninitialized (cold) state. Used on every
-/// miss / failed-restore path so a subsequent prefill starts from a clean
-/// recurrent state instead of stale conv/ssm buffers.
-pub fn resetSsmEntries(entries: []SSMCacheEntry) void {
-    for (entries) |*ssm| {
-        trunk_mod.ssm_cache.ssmFreeFixed(ssm);
-        _ = mlx.mlx_array_free(ssm.conv_state);
-        _ = mlx.mlx_array_free(ssm.ssm_state);
-        ssm.conv_state = mlx.mlx_array_new();
-        ssm.ssm_state = mlx.mlx_array_new();
-        ssm.initialized = false;
-        prefix_arch.aux.ssmFreeQsaState(ssm);
-        ssm.ple_prev_valid = false;
-    }
-    trunk_mod.ssmDetachFromGroup(entries);
-}
-
-/// Find the entry with the longest EFFECTIVELY RESTORABLE prefix shared
-/// with `prompt_ids` and matching `(has_tools, quant_config)`. For a hybrid
-/// target that means the highest SSM checkpoint at or below the raw token
-/// match; a longer raw match with no usable checkpoint must not hide an
-/// older entry that can actually restore. Returns the entry index and raw
-/// shared-prefix length; null if no entry matches the key. Wave 1.A:
-/// the config filter exists because cross-config buffer layouts differ
-/// — a slot running `kv_quant=4` cannot restore from an entry committed
-/// in dense (or 8-bit) mode and vice versa. The full `KVQuantConfig`
-/// (scheme + bits + group_size) is compared because `Scheme.affine`
-/// covers BOTH 4-bit and 8-bit packings: filtering on `Scheme` alone
-/// would let a 4-bit entry alias to an 8-bit slot and crash SDPA on
-/// restore. Different media keys may share only the text state before
-/// the earliest known media-placeholder boundary; without a boundary the
-/// lookup stays conservative and rejects the entry. See
-/// `tests/test_kv_quant_per_request.sh`.
-/// What a request shares with a retained entry besides tokens, for the entry to serve it.
-pub const RestoreKey = struct {
-    has_tools: bool,
-    vision_key: u64,
-    media_start: ?usize,
-    media_chain: []const MediaSpan,
-    quant_config: kv_quant.KVQuantConfig,
-    require_ssm_checkpoint: bool,
-};
-
 /// How many leading tokens of a `prompt_len`-token prompt the entry `e` may serve a request of `key`, or null when it
 /// serves none: the ONE compatibility read of the lookup and of admission's credit, so the two cannot disagree. A
 /// checked-out entry's buffers belong to another slot (its snapshot is empty), and an entry committed under another
@@ -231,45 +183,6 @@ pub fn servedSpan(e: *const Entry, key: RestoreKey, prompt_len: usize) ?usize {
         span = @min(span, crossKeyBoundary(e.vision_key, e.media_start, key.media_start, key.media_chain) orelse return null);
     }
     return span;
-}
-
-pub fn findBestRestorableMatch(
-    self: *const HotPrefixCache,
-    prompt_ids: []const u32,
-    has_tools: bool,
-    vision_key: u64,
-    media_start: ?usize,
-    media_chain: []const MediaSpan,
-    quant_config: kv_quant.KVQuantConfig,
-    require_ssm_checkpoint: bool,
-    probe: ?*MatchProbe,
-) ?RamMatch {
-    const key: RestoreKey = .{ .has_tools = has_tools, .vision_key = vision_key, .media_start = media_start, .media_chain = media_chain, .quant_config = quant_config, .require_ssm_checkpoint = require_ssm_checkpoint };
-    var best: prefix_policy.BestMatch = .{};
-    for (self.entries.items, 0..) |*e, i| {
-        const max_shared = servedSpan(e, key, prompt_ids.len) orelse continue;
-        const shared = prefix_policy.commonPrefixLen(e.tokens, prompt_ids, max_shared);
-
-        // Record the RAW match before the restorability filter can drop
-        // this candidate — a null return with a long raw match is the
-        // expensive miss, and the only place that fact still exists.
-        if (probe) |p| {
-            p.candidates += 1;
-            if (shared > p.best_raw) p.best_raw = shared;
-        }
-
-        // An un-restorable ringed or QSA-gap candidate stays eligible at 0, so any healthy covering
-        // entry strictly outranks it while a lookup with nothing better still surfaces the named miss/gap.
-        const effective = if (require_ssm_checkpoint) blk: {
-            const cps = e.ssm_checkpoints orelse continue;
-            if (highestCoveringCheckpoint(cps, shared)) |cp| break :blk cp.pos;
-            if (highestCheckpointAtOrBelow(cps, shared) != null) break :blk 0;
-            continue;
-        } else if (ringRestore(e, shared, prompt_ids.len)) |rr| rr.len else 0;
-        best.offer(i, effective, shared);
-    }
-    if (best.idx) |idx| return .{ .idx = idx, .shared = best.shared };
-    return null;
 }
 
 pub const RingRestore = struct { len: usize, cp: ?*const KVCacheSnapshot };
@@ -294,99 +207,6 @@ pub fn clampLen(len: usize, prompt_len: usize) usize {
     return if (len == prompt_len and len > 1) len - 1 else len;
 }
 
-pub fn findBestMatch(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, vision_key: u64, quant_config: kv_quant.KVQuantConfig) ?RamMatch {
-    const match = self.findBestRestorableMatch(prompt_ids, has_tools, vision_key, null, &.{}, quant_config, false, null) orelse return null;
-    return .{ .idx = match.idx, .shared = match.shared };
-}
-
-/// Try to restore a matching entry into `target_cache`. On success, returns
-/// the matched prefix length. On miss, fully resets `target_cache` and
-/// returns 0. Caller should prefill the trailing tokens after this.
-///
-/// The `target_*` parameters generalize the legacy single-slot path
-/// (`xfm.cache`, `xfm.moe_seq_offset`, `xfm.ssm_entries`) so Phase 2
-/// per-slot caches can reuse the same restore machinery.
-pub fn lookupAndRestore(
-    self: *HotPrefixCache,
-    target_cache: *KVCache,
-    target_moe_seq_offset: *usize,
-    target_ssm_entries: ?[]SSMCacheEntry,
-    s: mlx.mlx_stream,
-    prompt_ids: []const u32,
-    has_tools: bool,
-    vision_key: u64,
-    dflash_target: ?DflashTarget,
-    mtp_target: ?DflashTarget,
-) !LookupResult {
-    return self.lookupAndRestoreWithMedia(
-        target_cache,
-        target_moe_seq_offset,
-        target_ssm_entries,
-        s,
-        prompt_ids,
-        has_tools,
-        vision_key,
-        null,
-        &.{},
-        dflash_target,
-        mtp_target,
-        null,
-        false,
-    );
-}
-
-/// The checkout-capable entry point: `slot_id` names the slot that will own the restored buffers.
-pub fn lookupAndRestoreForSlot(
-    self: *HotPrefixCache,
-    target_cache: *KVCache,
-    target_moe_seq_offset: *usize,
-    target_ssm_entries: ?[]SSMCacheEntry,
-    s: mlx.mlx_stream,
-    prompt_ids: []const u32,
-    has_tools: bool,
-    vision_key: u64,
-    media_start: ?usize,
-    dflash_target: ?DflashTarget,
-    mtp_target: ?DflashTarget,
-    slot_id: usize,
-) !LookupResult {
-    return self.lookupAndRestoreWithMedia(
-        target_cache,
-        target_moe_seq_offset,
-        target_ssm_entries,
-        s,
-        prompt_ids,
-        has_tools,
-        vision_key,
-        media_start,
-        &.{},
-        dflash_target,
-        mtp_target,
-        slot_id,
-        false,
-    );
-}
-
-pub fn lookupAndRestoreWithMedia(
-    self: *HotPrefixCache,
-    target_cache: *KVCache,
-    target_moe_seq_offset: *usize,
-    target_ssm_entries: ?[]SSMCacheEntry,
-    s: mlx.mlx_stream,
-    prompt_ids: []const u32,
-    has_tools: bool,
-    vision_key: u64,
-    media_start: ?usize,
-    media_chain: []const MediaSpan,
-    dflash_target: ?DflashTarget,
-    mtp_target: ?DflashTarget,
-    slot_id: ?usize,
-    skip: bool,
-) !LookupResult {
-    const rec: Recurrent = if (target_ssm_entries) |e| .{ .ssm = e } else .none;
-    return self.lookupImpl(target_cache, target_moe_seq_offset, rec, s, prompt_ids, has_tools, vision_key, media_start, media_chain, dflash_target, mtp_target, slot_id, skip, &.{}, .whole);
-}
-
 /// An unreadable or corrupt file fails the same way on every later lookup, so its entry dies;
 /// a coverage miss (no checkpoint, QSA gap) can still serve a shorter prefix, so it stays, and so does an entry
 /// whose restore was refused for memory (`refusals_before`: `mlx.memoryRefusals()` as the restore began).
@@ -404,571 +224,11 @@ pub fn poisonUnreadable(d: *kv_disk_cache.DiskTier, idx: usize, err: anyerror, r
     }
 }
 
-pub fn lookupImpl(
-    self: *HotPrefixCache,
-    target_cache: *KVCache,
-    target_moe_seq_offset: *usize,
-    rec: Recurrent,
-    caller_stream: mlx.mlx_stream,
-    prompt_ids: []const u32,
-    has_tools: bool,
-    vision_key: u64,
-    media_start: ?usize,
-    /// The request's media blocks (`MediaSpan`); an entry holding a prefix
-    /// of them restores up to the first block it lacks.
-    media_chain: []const MediaSpan,
-    dflash_target: ?DflashTarget,
-    mtp_target: ?DflashTarget,
-    /// Restore by move: non-null opts this request into the checkout (the caller promises
-    /// `releaseCheckout` on every path that ends the slot).
-    slot_id: ?usize,
-    skip: bool,
-    /// Entry ids whose buffers another live sibling slot still shares (`shared_view` / pre-append);
-    /// up-front checkout declines for any id in this set so donation never loses sole ownership.
-    live_shared_ids: []const u64,
-    disk_arm: DiskArm,
-) !LookupResult {
-    if (self.pending_restore != null) return error.RestoreBusy;
-    const s = self.arrays_on orelse caller_stream;
-    self.last_restored_entry_id = 0;
-    self.last_restored_snapshot_gen = 0;
-    self.last_restored_disk_id = null;
-    self.last_restored_held = false;
-    self.last_restored_live = false;
-    if (rec == .arch) try prefix_arch.checkLent(rec.arch);
-    if (skip) {
-        if (rec == .arch) prefix_arch.handover(self, rec.arch, s);
-        try target_cache.truncate(0, s);
-        rec.reset();
-        target_moe_seq_offset.* = 0;
-        return .{ .matched = 0, .full_match = false };
-    }
-    // Each disk record carries the media chain its rows were computed under (manifest v10), so
-    // these limits hold every candidate to what the ONE rule (`crossKeyBoundary`) allows: the
-    // whole prefix under an equal key, up to the first block it lacks when its chain is this
-    // request's first k blocks, and otherwise the text before either side's first media row.
-    // The rule is load-bearing in BOTH directions — placeholder ids are ordinary vocabulary
-    // entries, so tokens can match past a boundary while the rows there are the other side's
-    // pixels.
-    const media_rule: MediaRule = .{ .vision_key = vision_key, .media_start = media_start, .chain = media_chain };
-    const media_limits = media_rule.limits();
-    var probe: MatchProbe = .{};
-    const match = self.findBestRestorableMatch(
-        prompt_ids,
-        has_tools,
-        vision_key,
-        media_start,
-        media_chain,
-        target_cache.config,
-        rec.hybrid(),
-        &probe,
-    );
-
-    if (rec == .arch) {
-        if (prefix_arch.rollbackLive(self, rec.arch, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, match)) |res| return res;
-    }
-
-    // ── SSD tier: consult when it can beat the RAM match meaningfully
-    // (fresh boot, post-eviction). Phase 3 handles hybrid targets too —
-    // the tier persists per-position SSM checkpoints beside the KV chunks
-    // and restores both.
-    if (self.disk) |*d| disk: {
-        if (disk_arm == .off) break :disk;
-        if (rec == .arch) {
-            const ram_eff: usize = if (match) |m| blk: {
-                const cps = self.entries.items[m.idx].ssm_checkpoints orelse break :blk 0;
-                const cp = highestCoveringCheckpoint(cps, m.shared) orelse break :blk 0;
-                break :blk cp.pos;
-            } else 0;
-            if (prefix_arch.restoreDisk(self, d, rec.arch, target_cache, ram_eff, prompt_ids, has_tools, media_limits, dflash_target, s, disk_arm == .stepped)) |res| {
-                if (!res.pending) target_moe_seq_offset.* = res.matched;
-                return res;
-            }
-            break :disk;
-        }
-        const disk_limit: u32 = std.math.lossyCast(u32, prompt_ids.len);
-        // A ringed cache restores only at a ring file: the chunks hold its other layers alone.
-        if (target_cache.swa_ring_window > 0) {
-            const ram_eff: usize = if (match) |m| blk: {
-                const rr = ringRestore(&self.entries.items[m.idx], m.shared, prompt_ids.len) orelse break :blk 0;
-                break :blk rr.len;
-            } else 0;
-            const rm = d.bestRingMatch(prompt_ids, has_tools, target_cache.config, disk_limit, target_cache.swa_ring_window, media_limits) orelse break :disk;
-            if (@as(usize, rm.at) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
-            const full_match = rm.at == prompt_ids.len;
-            const final_len: u32 = if (full_match and rm.at > 1) rm.at - 1 else rm.at;
-            const sw = io_util.Stopwatch.init(d.io);
-            const refusals = mlx.memoryRefusals();
-            d.restoreIntoRinged(target_cache, rm.idx, rm.pos, final_len, s) catch |err| {
-                log.warn("  [disk-cache] ring restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
-                poisonUnreadable(d, rm.idx, err, refusals);
-                target_cache.truncate(0, s) catch {};
-                break :disk;
-            };
-            target_moe_seq_offset.* = final_len;
-            self.last_restored_disk_id = d.entries.items[rm.idx].id;
-            log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (ring@{d})\n", .{ final_len, prompt_ids.len, sw.read() / std.time.ns_per_ms, rm.pos });
-            const disk_mtp = diskRestoreSpec(d, rm.idx, mtp_target, final_len, s, .mtp);
-            return .{
-                .matched = final_len,
-                .full_match = full_match,
-                .dflash_base = diskRestoreSpec(d, rm.idx, dflash_target, final_len, s, .dflash),
-                .mtp_base = disk_mtp,
-            };
-        }
-        const dm = d.bestMatch(prompt_ids, has_tools, target_cache.config, media_limits) orelse {
-            // Silent no-entry misses are why a 40 GB disk tier looked
-            // dead in a live post-mortem (2026-09-07): nothing in the
-            // log ever said the tier was consulted and found nothing.
-            if (d.entryCount() > 0)
-                log.debug("  [disk-cache] lookup miss: {d} entries on disk, none share a token prefix under this (tools, quant) key\n", .{d.entryCount()});
-            break :disk;
-        };
-        const usable: u32 = @min(dm.usable, disk_limit);
-
-        if (rec.ssmEntries()) |ssm_entries| {
-            // Hybrid: compare EFFECTIVE restorable positions — the largest
-            // SSM checkpoint ≤ the match on each tier, not the raw prefix
-            // length (KV alone is useless without matching SSM state).
-            // The disk side ranks entries by that checkpoint too (#312's
-            // RAM lesson: a longer raw match whose checkpoints sit past
-            // the divergence restores nothing — and it must not shadow a
-            // shorter entry with a higher restorable position).
-            const ram_eff: usize = if (match) |m| blk: {
-                const e = &self.entries.items[m.idx];
-                const cps = e.ssm_checkpoints orelse break :blk 0;
-                const cp = highestCoveringCheckpoint(cps, m.shared) orelse break :blk 0;
-                break :blk cp.pos;
-            } else 0;
-            const hm = d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, disk_limit, media_limits) orelse break :disk;
-            const disk_cp = hm.cp;
-            if (@as(usize, disk_cp) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
-            const sw = io_util.Stopwatch.init(d.io);
-            const refusals = mlx.memoryRefusals();
-            const restored = d.restoreIntoHybrid(target_cache, ssm_entries, hm.idx, disk_cp, s) catch |err| {
-                log.warn("  [disk-cache] hybrid restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
-                poisonUnreadable(d, hm.idx, err, refusals);
-                // A failed restore can leave the cache AND ssm entries
-                // half-rebuilt; reset both before the fall-through.
-                target_cache.truncate(0, s) catch {};
-                resetSsmEntries(ssm_entries);
-                break :disk;
-            };
-            if (self.qsa_history_required and !(entriesHaveQsaHistory(ssm_entries) and qsaRestoreSatisfiesForward(ssm_entries, restored))) {
-                log.warn("  [disk-cache] hybrid restore carries no QSA history — falling back to RAM/cold path\n", .{});
-                target_cache.truncate(0, s) catch {};
-                resetSsmEntries(ssm_entries);
-                break :disk;
-            }
-            // A checkpoint is always ≤ prompt_len−1, so a hybrid restore
-            // never takes the full-match branch (same as the RAM path).
-            target_moe_seq_offset.* = restored;
-            self.last_restored_disk_id = d.entries.items[hm.idx].id;
-            const ms = sw.read() / std.time.ns_per_ms;
-            const lost = @as(usize, hm.usable) -| restored;
-            self.last_restored_held = d.last_point_held;
-            log.info("  [disk-cache] restored {d}/{d} tokens from {s} in {d}ms (ssm@{d}), matched {d}, lost {d}{s}\n", .{
-                restored, prompt_ids.len, if (d.last_point_held) "a held restore point (RAM)" else "SSD", ms, disk_cp, hm.usable, lost, if (lost > 0) ": no-point" else "",
-            });
-            const disk_mtp = diskRestoreSpec(d, hm.idx, mtp_target, restored, s, .mtp);
-            return .{
-                .matched = restored,
-                .full_match = false,
-                // The spec sidecar of the entry the TRUNK came from: `dm` ranks by raw
-                // length, `hm` by restorable checkpoint, so they routinely differ.
-                .dflash_base = diskRestoreSpec(d, hm.idx, dflash_target, restored, s, .dflash),
-                .mtp_base = disk_mtp,
-                .slot_owned = true,
-                .disk_restore = .{ .id = d.entries.items[hm.idx].id, .rows = @intCast(restored) },
-            };
-        }
-
-        const ram_len: usize = if (match) |m| m.shared else 0;
-        if (usable <= ram_len) break :disk;
-        if (usable - ram_len < kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
-        // `usable` is `dm.usable` clamped to the entry's kv_len (see
-        // DiskTier.bestMatch) and to the request's media boundary, so it
-        // IS the restorable length — restore
-        // only the chunks covering it. Loading the whole entry
-        // (restoreInto) would read a long stored prefix in full to serve a
-        // short shared prefix, making a diverged-prefix "hit" slower than a
-        // cold miss.
-        const effective: usize = usable;
-        const full_match = effective == prompt_ids.len;
-        const final_len: usize = if (full_match and effective > 1) effective - 1 else effective;
-        const sw = io_util.Stopwatch.init(d.io);
-        const refusals = mlx.memoryRefusals();
-        d.restorePrefixInto(target_cache, dm.idx, @intCast(final_len), s) catch |err| {
-            log.warn("  [disk-cache] restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
-            poisonUnreadable(d, dm.idx, err, refusals);
-            // A failed restore can leave a half-rebuilt cache; reset it.
-            target_cache.truncate(0, s) catch {};
-            break :disk;
-        };
-        target_moe_seq_offset.* = final_len;
-        self.last_restored_disk_id = d.entries.items[dm.idx].id;
-        const ms = sw.read() / std.time.ns_per_ms;
-        log.info("  [disk-cache] restored {d}/{d} tokens from SSD ({d} chunks) in {d}ms\n", .{ final_len, prompt_ids.len, d.chunks_loaded_last, ms });
-        const disk_mtp = diskRestoreSpec(d, dm.idx, mtp_target, final_len, s, .mtp);
-        return .{
-            .matched = final_len,
-            .full_match = full_match,
-            .dflash_base = diskRestoreSpec(d, dm.idx, dflash_target, final_len, s, .dflash),
-            .mtp_base = disk_mtp,
-            .slot_owned = true,
-            .disk_restore = .{ .id = d.entries.items[dm.idx].id, .rows = @intCast(final_len) },
-        };
-    }
-
-    if (match == null) {
-        try target_cache.truncate(0, s);
-        rec.reset();
-        target_moe_seq_offset.* = 0;
-        // The filter dropped every candidate. This arm used to be silent,
-        // so a 393k-token prompt that the cache almost had cold-prefilled
-        // for 560 s with no `[hot-cache]` line at all. Same phrasing as
-        // the one-entry miss below — one string to grep for.
-        switch (missKind(probe.candidates, probe.best_raw)) {
-            .cold => {},
-            .no_checkpoint => log.info(
-                "  [hot-cache] hybrid miss (no checkpoint ≤ {d} of {d} in {d} entries); cold prefill\n",
-                .{ probe.best_raw, prompt_ids.len, probe.candidates },
-            ),
-        }
-        return .{ .matched = 0, .full_match = false };
-    }
-    const m = match.?;
-    const e = &self.entries.items[m.idx];
-    // Decline a restore that is a lien (`restoreWouldPinEntry`), before the bump and before
-    // `last_restored_entry_id`; weighed on the DELIVERABLE share (a hybrid is clamped to its
-    // highest checkpoint at or below the match). SSD-first only.
-    const deliverable = deliverableShare(e.ssm_checkpoints, rec.hybrid(), m.shared);
-    if (self.ssd_first and restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable)) {
-        try target_cache.truncate(0, s);
-        rec.reset();
-        target_moe_seq_offset.* = 0;
-        log.info("  [hot-cache] declined a {d}-token restore ({d} deliverable) from a {d}-token entry ({d} MB): the share is a lien on the whole entry; cold prefill\n", .{
-            m.shared,
-            deliverable,
-            e.tokens.len,
-            e.kv_bytes / (1024 * 1024),
-        });
-        return .{ .matched = 0, .full_match = false };
-    }
-    // A full reuse re-forwards the last token; a one-token prompt has nothing before it.
-    if (prompt_ids.len == 1) {
-        try target_cache.truncate(0, s);
-        rec.reset();
-        target_moe_seq_offset.* = 0;
-        return .{ .matched = 0, .full_match = false };
-    }
-    const would_full = m.shared == prompt_ids.len and m.shared > 1;
-    const restore_cap: usize = blk: {
-        if (!rec.hybrid() or !would_full) break :blk m.shared;
-        const cps = e.ssm_checkpoints orelse break :blk m.shared;
-        const cp = highestCoveringCheckpoint(cps, m.shared) orelse break :blk m.shared;
-        if (cp.pos == m.shared) break :blk m.shared - 1;
-        break :blk m.shared;
-    };
-    if (e.ssm_checkpoints) |cps| {
-        if (highestCoveringCheckpoint(cps, restore_cap) == null and highestCheckpointAtOrBelow(cps, restore_cap) != null) {
-            // Record the broken entry's identity so `dropQsaGapEntry` can locate and evict it before cold retry.
-            self.last_restored_entry_id = e.id;
-            self.last_restored_snapshot_gen = e.snapshot_gen;
-            target_cache.truncate(0, s) catch {};
-            rec.reset();
-            target_moe_seq_offset.* = 0;
-            return error.QsaHistoryGap;
-        }
-    }
-    const used_before_restore = e.last_used;
-    e.last_used = self.bumpCounter();
-    // Identity of the entry this request runs on: evicting it frees nothing (shared buffers).
-    self.last_restored_entry_id = e.id;
-    self.last_restored_snapshot_gen = e.snapshot_gen;
-    self.last_restored_shared = m.shared;
-
-    // The sole caller reads an error as "no match" and cold-prefills the whole prompt, so a
-    // failed restore must hand back an EMPTY cache, never a half-bound one.
-    errdefer {
-        target_cache.truncate(0, s) catch {};
-        rec.reset();
-        target_moe_seq_offset.* = 0;
-        self.last_restored_entry_id = 0;
-        self.last_restored_snapshot_gen = 0;
-        e.last_used = used_before_restore;
-    }
-    try target_cache.restore(&e.snapshot);
-
-    // Hybrid path: if the entry carries SSM checkpoints, restore the SSM
-    // state at the largest stride-aligned position ≤ m.shared and clamp
-    // the effective matched length to that position. KV is positionally
-    // trimmable; SSM is only restorable at the snapshotted positions.
-    // The two MUST stay in sync, so we rewind KV further too.
-    var dump = restore_dump.RestoreDumpMeta{ .kind = "restore", .pos = 0 };
-    var effective_matched: usize = restore_cap;
-    if (rec == .arch) {
-        effective_matched = try prefix_arch.restoreEntry(self, rec.arch, e, restore_cap, prompt_ids);
-        if (effective_matched == 0) rec.reset();
-    } else if (rec.ssmEntries()) |entries| {
-        if (e.ssm_checkpoints) |cps| {
-            if (highestCoveringCheckpoint(cps, restore_cap)) |cp| {
-                try restoreSsmCheckpoint(entries, cp, s);
-                effective_matched = cp.pos;
-                const bank = qsaHistorySource(cps, cp);
-                if (bank) |src| {
-                    try applyQsaHistoryAt(entries, src, cp.pos, s, false);
-                }
-                const ring_rows: c_int = blk: {
-                    for (entries) |*ent| {
-                        if (ent.aux_state.ctx == null) continue;
-                        const sh = mlx.getShape(ent.aux_state);
-                        if (sh.len >= 2) break :blk sh[1];
-                    }
-                    break :blk 0;
-                };
-                dump.cp = cp.pos;
-                dump.bank_from = if (bank) |b| b.pos else cp.pos;
-                dump.source = if (bank == null) "own" else "donor";
-                dump.entry_idx = m.idx + 1;
-                dump.entry_count = self.entries.items.len;
-                log.debug("  [hot-cache] restore pos={d} cp={d} bank_from=cp@{d} ring_rows={d} source={s}\n", .{
-                    effective_matched,
-                    dump.cp,
-                    dump.bank_from,
-                    ring_rows,
-                    dump.source,
-                });
-                if (self.qsa_history_required and !(entriesHaveQsaHistory(entries) and qsaRestoreSatisfiesForward(entries, effective_matched))) {
-                    resetSsmEntries(entries);
-                    effective_matched = 0;
-                }
-            } else {
-                // No checkpoint at or before this prefix length — reset
-                // SSM and treat the match as zero-effective (we have to
-                // cold-prefill anyway because SSM state would be wrong).
-                resetSsmEntries(entries);
-                effective_matched = 0;
-            }
-        } else {
-            // Hybrid model without checkpoints (e.g., committed pre-Phase-1).
-            // Reset and treat as cold prefill — we can't safely reuse.
-            resetSsmEntries(entries);
-            effective_matched = 0;
-        }
-    } else if (ringRestore(e, restore_cap, prompt_ids.len)) |rr| {
-        if (rr.cp) |cp| {
-            try target_cache.restoreRing(cp);
-            effective_matched = rr.len;
-            log.info("  [hot-cache] ring checkpoint @{d} serves the match of {d} (the entry's ring ends at {d})\n", .{ cp.step, m.shared, e.snapshot.step });
-        }
-    }
-    target_moe_seq_offset.* = effective_matched;
-
-    // Miss path (hybrid without a usable checkpoint, and the QSA-history
-    // decline that funnels into it): also reset KV.
-    if (effective_matched == 0) {
-        try target_cache.truncate(0, s);
-        // A 0-token outcome is not a restore: the marker was set above the restore (the hybrid
-        // clamp needs the entry live) and would otherwise shield a fully reclaimable entry from
-        // the admission pass. Promoted, the entry would make a usable one the next eviction victim.
-        self.last_restored_entry_id = 0;
-        self.last_restored_snapshot_gen = 0;
-        e.last_used = used_before_restore;
-        log.info("  [hot-cache] hybrid miss (no checkpoint ≤ {d} of {d}); cold prefill\n", .{ m.shared, prompt_ids.len });
-        return .{ .matched = 0, .full_match = false };
-    }
-
-    const full_match = effective_matched == prompt_ids.len;
-    const final_len: usize = if (full_match and effective_matched > 1) effective_matched - 1 else effective_matched;
-
-    // ALWAYS clamp the restored cache to the matched length. The old guard
-    // (`final_len < e.tokens.len`) skipped this on a WHOLE-entry match — but a
-    // snapshot can be committed with a KV buffer LONGER than its logical token
-    // count: PLD/speculative decode leaves stale draft positions in the buffer
-    // past the committed step, and `commit` snapshots them. Restoring that
-    // (then skipping the truncate) left `cache.offset` AHEAD of the matched
-    // length that generation tracks (`moe_seq_offset`) — a silent drift that
-    // corrupts RoPE positions and CRASHES the sliding-window prefill mask
-    // (`broadcast_shapes` mask-vs-KV mismatch). truncate is a no-op when the buffer is
-    // already `final_len`, so unconditional clamping is safe and restores the
-    // invariant cache.offset == matched. The stale KV tail has no matching
-    // token id, so the match can never reach into it — discarding it is correct.
-    target_cache.truncate(final_len, s) catch |err| {
-        // A ringed sliding layer holds a window, not a prefix: a clamp below
-        // the rows it kept cannot be served, so this match is not restorable
-        // and the request cold-prefills.
-        log.warn("  [hot-cache] clamp to {d} declined: {s}; cold prefill\n", .{ final_len, @errorName(err) });
-        try target_cache.truncate(0, s);
-        rec.reset();
-        target_moe_seq_offset.* = 0;
-        self.last_restored_entry_id = 0;
-        self.last_restored_snapshot_gen = 0;
-        // Nothing was restored: promoted, this entry made a usable one the next eviction victim.
-        e.last_used = used_before_restore;
-        return .{ .matched = 0, .full_match = false };
-    };
-
-    const full_reuse = full_match and effective_matched > 1;
-    const matched = if (full_reuse) effective_matched - 1 else effective_matched;
-    if (full_reuse) {
-        target_moe_seq_offset.* = matched;
-        log.info("  [hot-cache] full reuse {d}/{d}, re-forwarding last token\n", .{ matched, prompt_ids.len });
-    } else {
-        log.info("  [hot-cache] reused {d}/{d} tokens (matched {d}; entry {d}/{d}; lost {d}{s}{s})\n", .{
-            effective_matched,                              prompt_ids.len,                             m.shared, m.idx + 1, self.entries.items.len, m.shared -| effective_matched,
-            if (m.shared > effective_matched) ": " else "", lostReason(e, m.shared, effective_matched),
-        });
-    }
-    var res: LookupResult = .{
-        .matched = matched,
-        .full_match = full_match,
-        .dflash_base = restoreDflash(e, dflash_target, matched, s),
-        .mtp_base = restoreMtp(e, mtp_target, matched, s),
-        .entry_id = e.id,
-        .whole_entry = m.shared == e.tokens.len,
-    };
-    res.checked_out = self.checkoutIfEligible(m.idx, m.shared, slot_id, live_shared_ids);
-    dump.pos = res.matched;
-    dump.mtp_base = res.mtp_base;
-    dump.entry_idx = m.idx + 1;
-    dump.entry_count = self.entries.items.len;
-    _ = restore_dump.dumpRestoreIfEnabled(target_cache, rec.ssmEntries(), s, dump);
-    return res;
-}
-
-/// Prompt tokens the entries retained in RAM hold, never one a live slot has checked out (that slot's own
-/// reservation already holds it). What a model's `max_kv_tokens` pool counts beside its live slots; the SSD
-/// tier's records hold nothing in RAM and are not counted.
-pub fn retainedTokens(self: *const HotPrefixCache) u64 {
-    var tokens: u64 = 0;
-    for (self.entries.items) |e| {
-        if (e.checkout != null) continue;
-        tokens +|= e.tokens.len;
-    }
-    return tokens;
-}
-
 /// The entry a request of `key` with `prompt` will restore whole: the longest retained entry the lookup may serve it
 /// from (`servedSpan`) whose tokens are a prefix of it. Its tokens are inside the request's own reservation, so the pool
 /// must not count them a second time; it must also never be evicted for that request. An entry the lookup would reject
 /// or cut short earns no credit: its tokens stay in the pool's count.
 pub const RestoreMatch = struct { id: u64 = 0, tokens: u64 = 0 };
-
-pub fn restoreEntry(self: *const HotPrefixCache, prompt: []const u32, key: RestoreKey) RestoreMatch {
-    if (prompt.len <= 1) return .{};
-    const m = self.findBestRestorableMatch(
-        prompt,
-        key.has_tools,
-        key.vision_key,
-        key.media_start,
-        key.media_chain,
-        key.quant_config,
-        key.require_ssm_checkpoint,
-        null,
-    ) orelse return .{};
-    const e = &self.entries.items[m.idx];
-    if (m.shared != e.tokens.len) return .{};
-    // Parity with `lookupImpl`: an SSD-first hybrid entry whose deliverable checkpoint is a lien is declined at lookup.
-    const deliverable = deliverableShare(e.ssm_checkpoints, key.require_ssm_checkpoint, m.shared);
-    if (self.ssd_first and restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable)) return .{};
-    const cap = clampLen(m.shared, prompt.len);
-    if (key.require_ssm_checkpoint) {
-        const cps = e.ssm_checkpoints orelse return .{};
-        if (highestCoveringCheckpoint(cps, cap) == null) return .{};
-    } else if (ringRestore(e, m.shared, prompt.len) == null) {
-        return .{};
-    }
-    return .{ .id = e.id, .tokens = e.tokens.len };
-}
-
-/// Bytes an eviction pass can prove it will get back: the residency minus the largest
-/// single entry (a restore pins at most one, and the guard cannot know which).
-pub fn reclaimableBytes(self: *const HotPrefixCache) u64 {
-    var largest: u64 = 0;
-    // A checked-out entry is neither restorable nor evictable; it comes off the base.
-    var checked_out: u64 = 0;
-    for (self.entries.items) |*e| {
-        if (e.checkout != null) {
-            checked_out += e.kv_bytes;
-            continue;
-        }
-        largest = @max(largest, e.kv_bytes);
-    }
-    return self.current_kv_bytes -| checked_out -| largest;
-}
-
-/// One resident entry, reduced to what a connection thread may know about it (it may never
-/// dereference `hot_prefix_cache`). `fingerprint` hashes the first `DIGEST_PREFIX_TOKENS`
-/// ids, the restore floor; a shorter entry can never be pinned and gets no digest.
-pub const EntryDigest = struct {
-    fingerprint: u64,
-    len: u32,
-    kv_bytes: u64,
-};
-
-pub const DIGEST_PREFIX_TOKENS: usize = MIN_CANCELLED_COMMIT_TOKENS;
-
-/// FNV-1a over the first `DIGEST_PREFIX_TOKENS` ids; null under the restore floor.
-pub fn prefixFingerprint(tokens: []const u32) ?u64 {
-    if (tokens.len < DIGEST_PREFIX_TOKENS) return null;
-    var h: u64 = 0xcbf29ce484222325;
-    for (tokens[0..DIGEST_PREFIX_TOKENS]) |t| {
-        h ^= t;
-        h *%= 0x100000001b3;
-    }
-    return h;
-}
-
-/// Snapshot the resident entries for publication. Caller owns the slice.
-pub fn digestsAlloc(self: *const HotPrefixCache, allocator: std.mem.Allocator) ![]EntryDigest {
-    var out = std.ArrayList(EntryDigest).empty;
-    errdefer out.deinit(allocator);
-    for (self.entries.items) |*e| {
-        if (e.checkout != null) continue;
-        const fp = prefixFingerprint(e.tokens) orelse continue;
-        try out.append(allocator, .{
-            .fingerprint = fp,
-            .len = @intCast(@min(e.tokens.len, std.math.maxInt(u32))),
-            .kv_bytes = e.kv_bytes,
-        });
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-/// The connection thread's half of the rule: residency minus the largest entry this prompt
-/// could restore from. The pin condition is the fingerprint match alone (a longer record
-/// still restores, clamped); over-crediting is the unsafe direction.
-pub fn reclaimableFromDigests(
-    digests: []const EntryDigest,
-    residency: u64,
-    prompt_fingerprint: ?u64,
-) u64 {
-    const fp = prompt_fingerprint orelse return residency;
-    var pinned: u64 = 0;
-    for (digests) |d| {
-        if (d.fingerprint == fp) pinned = @max(pinned, d.kv_bytes);
-    }
-    return residency -| pinned;
-}
-
-/// `reclaimableBytes` with the prompt in hand: only an entry this prompt could restore from
-/// is unevictable. Conservative on both counts (key filters not applied, the LARGEST match
-/// withheld), so never larger than the truth and never smaller than `reclaimableBytes()`.
-pub fn reclaimableBytesFor(self: *const HotPrefixCache, prompt_tokens: []const u32) u64 {
-    var pinned: u64 = 0;
-    var checked_out: u64 = 0;
-    for (self.entries.items) |*e| {
-        if (e.checkout != null) {
-            checked_out += e.kv_bytes;
-            continue;
-        }
-        const shared = prefix_policy.commonPrefixLen(e.tokens, prompt_tokens, @min(e.tokens.len, prompt_tokens.len));
-        if (shared < MIN_CANCELLED_COMMIT_TOKENS) continue;
-        pinned = @max(pinned, e.kv_bytes);
-    }
-    return self.current_kv_bytes -| checked_out -| pinned;
-}
 
 /// Tokens of a stored record a text-only prompt may follow: a record with media shares only the text before its
 /// first media placeholder (`media_start`); one with no recorded start shares nothing.
@@ -977,89 +237,749 @@ fn textOnlyRecordTokens(tokens: []const u32, vision_key: u64, media_start: ?usiz
     return tokens[0..@min(media_start orelse 0, tokens.len)];
 }
 
-/// A stamp of the token records `respelledPrompt` reads: it moves when one is added, extended, replaced, rewritten
-/// in place, dropped, or flips eligibility (`checkout`, `poisoned`, `ready`, `has_tools`, `quant`, media boundary).
-pub fn recordsStamp(self: *const HotPrefixCache) u64 {
-    var h = std.hash.Wyhash.init(0);
-    const add = struct {
-        fn run(
-            w: *std.hash.Wyhash,
-            tokens: []const u32,
-            eligible: bool,
+pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () bool) type {
+    const evict = prefix_cache_evict.Ops(HotPrefixCache, restoreMoveEnabled);
+    return struct {
+
+        pub fn findBestRestorableMatch(
+            self: *const HotPrefixCache,
+            prompt_ids: []const u32,
             has_tools: bool,
-            quant: kv_quant.KVQuantConfig,
             vision_key: u64,
             media_start: ?usize,
-            id: u64,
-            gen: u64,
-        ) void {
-            const flags: u8 = (@as(u8, @intFromBool(eligible)) << 0) |
-                (@as(u8, @intFromBool(has_tools)) << 1) |
-                (@as(u8, @intFromBool(media_start != null)) << 2);
-            w.update(&.{flags});
-            const q_scheme = @intFromEnum(quant.scheme);
-            w.update(std.mem.asBytes(&q_scheme));
-            w.update(std.mem.asBytes(&quant.bits));
-            w.update(std.mem.asBytes(&quant.group_size));
-            w.update(std.mem.asBytes(&vision_key));
-            const ms: usize = media_start orelse 0;
-            w.update(std.mem.asBytes(&ms));
-            w.update(std.mem.asBytes(&id));
-            w.update(std.mem.asBytes(&gen));
-            const usable = textOnlyRecordTokens(tokens, vision_key, media_start);
-            w.update(std.mem.asBytes(&usable.len));
-            w.update(std.mem.sliceAsBytes(usable));
-        }
-    }.run;
-    for (self.entries.items) |*e| add(&h, e.tokens, e.checkout == null, e.has_tools, e.quant_config, e.vision_key, e.media_start, e.id, e.snapshot_gen);
-    if (self.pending_disk) |*p| add(&h, p.tokens, true, p.has_tools, p.snapshot.config, p.media.key, if (p.media.start) |m| @as(usize, m) else null, 0, 0);
-    if (self.disk) |*d| for (d.entries.items) |*e| add(&h, e.tokens, !e.poisoned, e.has_tools, e.quant, e.vision_key, if (e.media_start) |m| @as(usize, m) else null, e.id, 0);
-    var i: usize = 0;
-    while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) add(&h, r.tokens, r.ready, r.has_tools, r.quant, r.vision_key, r.media_start, 0, 0);
-    return h.final();
-}
+            media_chain: []const MediaSpan,
+            quant_config: kv_quant.KVQuantConfig,
+            require_ssm_checkpoint: bool,
+            probe: ?*MatchProbe,
+        ) ?RamMatch {
+            const key: RestoreKey = .{ .has_tools = has_tools, .vision_key = vision_key, .media_start = media_start, .media_chain = media_chain, .quant_config = quant_config, .require_ssm_checkpoint = require_ssm_checkpoint };
+            var best: prefix_policy.BestMatch = .{};
+            for (self.entries.items, 0..) |*e, i| {
+                const max_shared = servedSpan(e, key, prompt_ids.len) orelse continue;
+                const shared = prefix_policy.commonPrefixLen(e.tokens, prompt_ids, max_shared);
 
-/// `prompt` as the record it follows furthest spells it (`prefix_policy.respellMatch`), over every token record the
-/// cache keeps that a text-only request under `has_tools` and `quant` can restore from: its non-checked-out RAM entries,
-/// a commit waiting for the SSD tier, the tier's entries and the arch's ready live records. Null where no record reaches
-/// further by its bytes than one does token for token: the prompt is then already the spelling every match site
-/// (admission, the RAM index, the SSD tier, the live states, the commit) should read. Caller owns the result.
-pub fn respelledPrompt(self: *const HotPrefixCache, a: std.mem.Allocator, prompt: []const u32, has_tools: bool, quant: kv_quant.KVQuantConfig, sp: prefix_policy.Speller) !?[]u32 {
-    const Best = struct { m: prefix_policy.Respelled = .{}, record: []const u32 = &.{} };
-    var best: Best = .{};
-    const consider = struct {
-        fn run(b: *Best, al: std.mem.Allocator, p: []const u32, record: []const u32, s: prefix_policy.Speller) !void {
-            if (record.len == 0) return;
-            // A record the speller cannot read (an id with no text) is no record to follow; the others still are.
-            const m = prefix_policy.respellMatch(al, p, record, s) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return,
+                // Record the RAW match before the restorability filter can drop
+                // this candidate — a null return with a long raw match is the
+                // expensive miss, and the only place that fact still exists.
+                if (probe) |p| {
+                    p.candidates += 1;
+                    if (shared > p.best_raw) p.best_raw = shared;
+                }
+
+                // An un-restorable ringed or QSA-gap candidate stays eligible at 0, so any healthy covering
+                // entry strictly outranks it while a lookup with nothing better still surfaces the named miss/gap.
+                const effective = if (require_ssm_checkpoint) blk: {
+                    const cps = e.ssm_checkpoints orelse continue;
+                    if (highestCoveringCheckpoint(cps, shared)) |cp| break :blk cp.pos;
+                    if (highestCheckpointAtOrBelow(cps, shared) != null) break :blk 0;
+                    continue;
+                } else if (ringRestore(e, shared, prompt_ids.len)) |rr| rr.len else 0;
+                best.offer(i, effective, shared);
+            }
+            if (best.idx) |idx| return .{ .idx = idx, .shared = best.shared };
+            return null;
+        }
+
+        pub fn findBestMatch(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, vision_key: u64, quant_config: kv_quant.KVQuantConfig) ?RamMatch {
+            const match = findBestRestorableMatch(self, prompt_ids, has_tools, vision_key, null, &.{}, quant_config, false, null) orelse return null;
+            return .{ .idx = match.idx, .shared = match.shared };
+        }
+
+        /// Try to restore a matching entry into `target_cache`. On success, returns
+        /// the matched prefix length. On miss, fully resets `target_cache` and
+        /// returns 0. Caller should prefill the trailing tokens after this.
+        ///
+        /// The `target_*` parameters generalize the legacy single-slot path
+        /// (`xfm.cache`, `xfm.moe_seq_offset`, `xfm.ssm_entries`) so Phase 2
+        /// per-slot caches can reuse the same restore machinery.
+        pub fn lookupAndRestore(
+            self: *HotPrefixCache,
+            target_cache: *KVCache,
+            target_moe_seq_offset: *usize,
+            target_ssm_entries: ?[]SSMCacheEntry,
+            s: mlx.mlx_stream,
+            prompt_ids: []const u32,
+            has_tools: bool,
+            vision_key: u64,
+            dflash_target: ?DflashTarget,
+            mtp_target: ?DflashTarget,
+        ) !LookupResult {
+            return lookupAndRestoreWithMedia(self, 
+                target_cache,
+                target_moe_seq_offset,
+                target_ssm_entries,
+                s,
+                prompt_ids,
+                has_tools,
+                vision_key,
+                null,
+                &.{},
+                dflash_target,
+                mtp_target,
+                null,
+                false,
+            );
+        }
+
+        /// The checkout-capable entry point: `slot_id` names the slot that will own the restored buffers.
+        pub fn lookupAndRestoreForSlot(
+            self: *HotPrefixCache,
+            target_cache: *KVCache,
+            target_moe_seq_offset: *usize,
+            target_ssm_entries: ?[]SSMCacheEntry,
+            s: mlx.mlx_stream,
+            prompt_ids: []const u32,
+            has_tools: bool,
+            vision_key: u64,
+            media_start: ?usize,
+            dflash_target: ?DflashTarget,
+            mtp_target: ?DflashTarget,
+            slot_id: usize,
+        ) !LookupResult {
+            return lookupAndRestoreWithMedia(self, 
+                target_cache,
+                target_moe_seq_offset,
+                target_ssm_entries,
+                s,
+                prompt_ids,
+                has_tools,
+                vision_key,
+                media_start,
+                &.{},
+                dflash_target,
+                mtp_target,
+                slot_id,
+                false,
+            );
+        }
+
+        pub fn lookupAndRestoreWithMedia(
+            self: *HotPrefixCache,
+            target_cache: *KVCache,
+            target_moe_seq_offset: *usize,
+            target_ssm_entries: ?[]SSMCacheEntry,
+            s: mlx.mlx_stream,
+            prompt_ids: []const u32,
+            has_tools: bool,
+            vision_key: u64,
+            media_start: ?usize,
+            media_chain: []const MediaSpan,
+            dflash_target: ?DflashTarget,
+            mtp_target: ?DflashTarget,
+            slot_id: ?usize,
+            skip: bool,
+        ) !LookupResult {
+            const rec: Recurrent = if (target_ssm_entries) |e| .{ .ssm = e } else .none;
+            return lookupImpl(self, target_cache, target_moe_seq_offset, rec, s, prompt_ids, has_tools, vision_key, media_start, media_chain, dflash_target, mtp_target, slot_id, skip, &.{}, .whole);
+        }
+
+        pub fn lookupImpl(
+            self: *HotPrefixCache,
+            target_cache: *KVCache,
+            target_moe_seq_offset: *usize,
+            rec: Recurrent,
+            caller_stream: mlx.mlx_stream,
+            prompt_ids: []const u32,
+            has_tools: bool,
+            vision_key: u64,
+            media_start: ?usize,
+            /// The request's media blocks (`MediaSpan`); an entry holding a prefix
+            /// of them restores up to the first block it lacks.
+            media_chain: []const MediaSpan,
+            dflash_target: ?DflashTarget,
+            mtp_target: ?DflashTarget,
+            /// Restore by move: non-null opts this request into the checkout (the caller promises
+            /// `releaseCheckout` on every path that ends the slot).
+            slot_id: ?usize,
+            skip: bool,
+            /// Entry ids whose buffers another live sibling slot still shares (`shared_view` / pre-append);
+            /// up-front checkout declines for any id in this set so donation never loses sole ownership.
+            live_shared_ids: []const u64,
+            disk_arm: DiskArm,
+        ) !LookupResult {
+            if (self.pending_restore != null) return error.RestoreBusy;
+            const s = self.arrays_on orelse caller_stream;
+            self.last_restored_entry_id = 0;
+            self.last_restored_snapshot_gen = 0;
+            self.last_restored_disk_id = null;
+            self.last_restored_held = false;
+            self.last_restored_live = false;
+            if (rec == .arch) try prefix_arch.checkLent(rec.arch);
+            if (skip) {
+                if (rec == .arch) prefix_arch.handover(self, rec.arch, s);
+                try target_cache.truncate(0, s);
+                rec.reset();
+                target_moe_seq_offset.* = 0;
+                return .{ .matched = 0, .full_match = false };
+            }
+            // Each disk record carries the media chain its rows were computed under (manifest v10), so
+            // these limits hold every candidate to what the ONE rule (`crossKeyBoundary`) allows: the
+            // whole prefix under an equal key, up to the first block it lacks when its chain is this
+            // request's first k blocks, and otherwise the text before either side's first media row.
+            // The rule is load-bearing in BOTH directions — placeholder ids are ordinary vocabulary
+            // entries, so tokens can match past a boundary while the rows there are the other side's
+            // pixels.
+            const media_rule: MediaRule = .{ .vision_key = vision_key, .media_start = media_start, .chain = media_chain };
+            const media_limits = media_rule.limits();
+            var probe: MatchProbe = .{};
+            const match = findBestRestorableMatch(self, 
+                prompt_ids,
+                has_tools,
+                vision_key,
+                media_start,
+                media_chain,
+                target_cache.config,
+                rec.hybrid(),
+                &probe,
+            );
+
+            if (rec == .arch) {
+                if (prefix_arch.rollbackLive(self, rec.arch, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, match)) |res| return res;
+            }
+
+            // ── SSD tier: consult when it can beat the RAM match meaningfully
+            // (fresh boot, post-eviction). Phase 3 handles hybrid targets too —
+            // the tier persists per-position SSM checkpoints beside the KV chunks
+            // and restores both.
+            if (self.disk) |*d| disk: {
+                if (disk_arm == .off) break :disk;
+                if (rec == .arch) {
+                    const ram_eff: usize = if (match) |m| blk: {
+                        const cps = self.entries.items[m.idx].ssm_checkpoints orelse break :blk 0;
+                        const cp = highestCoveringCheckpoint(cps, m.shared) orelse break :blk 0;
+                        break :blk cp.pos;
+                    } else 0;
+                    if (prefix_arch.restoreDisk(self, d, rec.arch, target_cache, ram_eff, prompt_ids, has_tools, media_limits, dflash_target, s, disk_arm == .stepped)) |res| {
+                        if (!res.pending) target_moe_seq_offset.* = res.matched;
+                        return res;
+                    }
+                    break :disk;
+                }
+                const disk_limit: u32 = std.math.lossyCast(u32, prompt_ids.len);
+                // A ringed cache restores only at a ring file: the chunks hold its other layers alone.
+                if (target_cache.swa_ring_window > 0) {
+                    const ram_eff: usize = if (match) |m| blk: {
+                        const rr = ringRestore(&self.entries.items[m.idx], m.shared, prompt_ids.len) orelse break :blk 0;
+                        break :blk rr.len;
+                    } else 0;
+                    const rm = d.bestRingMatch(prompt_ids, has_tools, target_cache.config, disk_limit, target_cache.swa_ring_window, media_limits) orelse break :disk;
+                    if (@as(usize, rm.at) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
+                    const full_match = rm.at == prompt_ids.len;
+                    const final_len: u32 = if (full_match and rm.at > 1) rm.at - 1 else rm.at;
+                    const sw = io_util.Stopwatch.init(d.io);
+                    const refusals = mlx.memoryRefusals();
+                    d.restoreIntoRinged(target_cache, rm.idx, rm.pos, final_len, s) catch |err| {
+                        log.warn("  [disk-cache] ring restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
+                        poisonUnreadable(d, rm.idx, err, refusals);
+                        target_cache.truncate(0, s) catch {};
+                        break :disk;
+                    };
+                    target_moe_seq_offset.* = final_len;
+                    self.last_restored_disk_id = d.entries.items[rm.idx].id;
+                    log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (ring@{d})\n", .{ final_len, prompt_ids.len, sw.read() / std.time.ns_per_ms, rm.pos });
+                    const disk_mtp = diskRestoreSpec(d, rm.idx, mtp_target, final_len, s, .mtp);
+                    return .{
+                        .matched = final_len,
+                        .full_match = full_match,
+                        .dflash_base = diskRestoreSpec(d, rm.idx, dflash_target, final_len, s, .dflash),
+                        .mtp_base = disk_mtp,
+                    };
+                }
+                const dm = d.bestMatch(prompt_ids, has_tools, target_cache.config, media_limits) orelse {
+                    // Silent no-entry misses are why a 40 GB disk tier looked
+                    // dead in a live post-mortem (2026-09-07): nothing in the
+                    // log ever said the tier was consulted and found nothing.
+                    if (d.entryCount() > 0)
+                        log.debug("  [disk-cache] lookup miss: {d} entries on disk, none share a token prefix under this (tools, quant) key\n", .{d.entryCount()});
+                    break :disk;
+                };
+                const usable: u32 = @min(dm.usable, disk_limit);
+
+                if (rec.ssmEntries()) |ssm_entries| {
+                    // Hybrid: compare EFFECTIVE restorable positions — the largest
+                    // SSM checkpoint ≤ the match on each tier, not the raw prefix
+                    // length (KV alone is useless without matching SSM state).
+                    // The disk side ranks entries by that checkpoint too (#312's
+                    // RAM lesson: a longer raw match whose checkpoints sit past
+                    // the divergence restores nothing — and it must not shadow a
+                    // shorter entry with a higher restorable position).
+                    const ram_eff: usize = if (match) |m| blk: {
+                        const e = &self.entries.items[m.idx];
+                        const cps = e.ssm_checkpoints orelse break :blk 0;
+                        const cp = highestCoveringCheckpoint(cps, m.shared) orelse break :blk 0;
+                        break :blk cp.pos;
+                    } else 0;
+                    const hm = d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, disk_limit, media_limits) orelse break :disk;
+                    const disk_cp = hm.cp;
+                    if (@as(usize, disk_cp) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
+                    const sw = io_util.Stopwatch.init(d.io);
+                    const refusals = mlx.memoryRefusals();
+                    const restored = d.restoreIntoHybrid(target_cache, ssm_entries, hm.idx, disk_cp, s) catch |err| {
+                        log.warn("  [disk-cache] hybrid restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
+                        poisonUnreadable(d, hm.idx, err, refusals);
+                        // A failed restore can leave the cache AND ssm entries
+                        // half-rebuilt; reset both before the fall-through.
+                        target_cache.truncate(0, s) catch {};
+                        resetSsmEntries(ssm_entries);
+                        break :disk;
+                    };
+                    if (self.qsa_history_required and !(entriesHaveQsaHistory(ssm_entries) and qsaRestoreSatisfiesForward(ssm_entries, restored))) {
+                        log.warn("  [disk-cache] hybrid restore carries no QSA history — falling back to RAM/cold path\n", .{});
+                        target_cache.truncate(0, s) catch {};
+                        resetSsmEntries(ssm_entries);
+                        break :disk;
+                    }
+                    // A checkpoint is always ≤ prompt_len−1, so a hybrid restore
+                    // never takes the full-match branch (same as the RAM path).
+                    target_moe_seq_offset.* = restored;
+                    self.last_restored_disk_id = d.entries.items[hm.idx].id;
+                    const ms = sw.read() / std.time.ns_per_ms;
+                    const lost = @as(usize, hm.usable) -| restored;
+                    self.last_restored_held = d.last_point_held;
+                    log.info("  [disk-cache] restored {d}/{d} tokens from {s} in {d}ms (ssm@{d}), matched {d}, lost {d}{s}\n", .{
+                        restored, prompt_ids.len, if (d.last_point_held) "a held restore point (RAM)" else "SSD", ms, disk_cp, hm.usable, lost, if (lost > 0) ": no-point" else "",
+                    });
+                    const disk_mtp = diskRestoreSpec(d, hm.idx, mtp_target, restored, s, .mtp);
+                    return .{
+                        .matched = restored,
+                        .full_match = false,
+                        // The spec sidecar of the entry the TRUNK came from: `dm` ranks by raw
+                        // length, `hm` by restorable checkpoint, so they routinely differ.
+                        .dflash_base = diskRestoreSpec(d, hm.idx, dflash_target, restored, s, .dflash),
+                        .mtp_base = disk_mtp,
+                        .slot_owned = true,
+                        .disk_restore = .{ .id = d.entries.items[hm.idx].id, .rows = @intCast(restored) },
+                    };
+                }
+
+                const ram_len: usize = if (match) |m| m.shared else 0;
+                if (usable <= ram_len) break :disk;
+                if (usable - ram_len < kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
+                // `usable` is `dm.usable` clamped to the entry's kv_len (see
+                // DiskTier.bestMatch) and to the request's media boundary, so it
+                // IS the restorable length — restore
+                // only the chunks covering it. Loading the whole entry
+                // (restoreInto) would read a long stored prefix in full to serve a
+                // short shared prefix, making a diverged-prefix "hit" slower than a
+                // cold miss.
+                const effective: usize = usable;
+                const full_match = effective == prompt_ids.len;
+                const final_len: usize = if (full_match and effective > 1) effective - 1 else effective;
+                const sw = io_util.Stopwatch.init(d.io);
+                const refusals = mlx.memoryRefusals();
+                d.restorePrefixInto(target_cache, dm.idx, @intCast(final_len), s) catch |err| {
+                    log.warn("  [disk-cache] restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
+                    poisonUnreadable(d, dm.idx, err, refusals);
+                    // A failed restore can leave a half-rebuilt cache; reset it.
+                    target_cache.truncate(0, s) catch {};
+                    break :disk;
+                };
+                target_moe_seq_offset.* = final_len;
+                self.last_restored_disk_id = d.entries.items[dm.idx].id;
+                const ms = sw.read() / std.time.ns_per_ms;
+                log.info("  [disk-cache] restored {d}/{d} tokens from SSD ({d} chunks) in {d}ms\n", .{ final_len, prompt_ids.len, d.chunks_loaded_last, ms });
+                const disk_mtp = diskRestoreSpec(d, dm.idx, mtp_target, final_len, s, .mtp);
+                return .{
+                    .matched = final_len,
+                    .full_match = full_match,
+                    .dflash_base = diskRestoreSpec(d, dm.idx, dflash_target, final_len, s, .dflash),
+                    .mtp_base = disk_mtp,
+                    .slot_owned = true,
+                    .disk_restore = .{ .id = d.entries.items[dm.idx].id, .rows = @intCast(final_len) },
+                };
+            }
+
+            if (match == null) {
+                try target_cache.truncate(0, s);
+                rec.reset();
+                target_moe_seq_offset.* = 0;
+                // The filter dropped every candidate. This arm used to be silent,
+                // so a 393k-token prompt that the cache almost had cold-prefilled
+                // for 560 s with no `[hot-cache]` line at all. Same phrasing as
+                // the one-entry miss below — one string to grep for.
+                switch (missKind(probe.candidates, probe.best_raw)) {
+                    .cold => {},
+                    .no_checkpoint => log.info(
+                        "  [hot-cache] hybrid miss (no checkpoint ≤ {d} of {d} in {d} entries); cold prefill\n",
+                        .{ probe.best_raw, prompt_ids.len, probe.candidates },
+                    ),
+                }
+                return .{ .matched = 0, .full_match = false };
+            }
+            const m = match.?;
+            const e = &self.entries.items[m.idx];
+            // Decline a restore that is a lien (`restoreWouldPinEntry`), before the bump and before
+            // `last_restored_entry_id`; weighed on the DELIVERABLE share (a hybrid is clamped to its
+            // highest checkpoint at or below the match). SSD-first only.
+            const deliverable = deliverableShare(e.ssm_checkpoints, rec.hybrid(), m.shared);
+            if (self.ssd_first and restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable)) {
+                try target_cache.truncate(0, s);
+                rec.reset();
+                target_moe_seq_offset.* = 0;
+                log.info("  [hot-cache] declined a {d}-token restore ({d} deliverable) from a {d}-token entry ({d} MB): the share is a lien on the whole entry; cold prefill\n", .{
+                    m.shared,
+                    deliverable,
+                    e.tokens.len,
+                    e.kv_bytes / (1024 * 1024),
+                });
+                return .{ .matched = 0, .full_match = false };
+            }
+            // A full reuse re-forwards the last token; a one-token prompt has nothing before it.
+            if (prompt_ids.len == 1) {
+                try target_cache.truncate(0, s);
+                rec.reset();
+                target_moe_seq_offset.* = 0;
+                return .{ .matched = 0, .full_match = false };
+            }
+            const would_full = m.shared == prompt_ids.len and m.shared > 1;
+            const restore_cap: usize = blk: {
+                if (!rec.hybrid() or !would_full) break :blk m.shared;
+                const cps = e.ssm_checkpoints orelse break :blk m.shared;
+                const cp = highestCoveringCheckpoint(cps, m.shared) orelse break :blk m.shared;
+                if (cp.pos == m.shared) break :blk m.shared - 1;
+                break :blk m.shared;
             };
-            // The furthest reach wins; of two that reach as far, the one that needs no respelling.
-            if (m.prompt > b.m.prompt or (m.prompt == b.m.prompt and b.m.changed and !m.changed)) b.* = .{ .m = m, .record = record };
+            if (e.ssm_checkpoints) |cps| {
+                if (highestCoveringCheckpoint(cps, restore_cap) == null and highestCheckpointAtOrBelow(cps, restore_cap) != null) {
+                    // Record the broken entry's identity so `dropQsaGapEntry` can locate and evict it before cold retry.
+                    self.last_restored_entry_id = e.id;
+                    self.last_restored_snapshot_gen = e.snapshot_gen;
+                    target_cache.truncate(0, s) catch {};
+                    rec.reset();
+                    target_moe_seq_offset.* = 0;
+                    return error.QsaHistoryGap;
+                }
+            }
+            const used_before_restore = e.last_used;
+            e.last_used = types.bumpCounter(&self.counter);
+            // Identity of the entry this request runs on: evicting it frees nothing (shared buffers).
+            self.last_restored_entry_id = e.id;
+            self.last_restored_snapshot_gen = e.snapshot_gen;
+            self.last_restored_shared = m.shared;
+
+            // The sole caller reads an error as "no match" and cold-prefills the whole prompt, so a
+            // failed restore must hand back an EMPTY cache, never a half-bound one.
+            errdefer {
+                target_cache.truncate(0, s) catch {};
+                rec.reset();
+                target_moe_seq_offset.* = 0;
+                self.last_restored_entry_id = 0;
+                self.last_restored_snapshot_gen = 0;
+                e.last_used = used_before_restore;
+            }
+            try target_cache.restore(&e.snapshot);
+
+            // Hybrid path: if the entry carries SSM checkpoints, restore the SSM
+            // state at the largest stride-aligned position ≤ m.shared and clamp
+            // the effective matched length to that position. KV is positionally
+            // trimmable; SSM is only restorable at the snapshotted positions.
+            // The two MUST stay in sync, so we rewind KV further too.
+            var dump = restore_dump.RestoreDumpMeta{ .kind = "restore", .pos = 0 };
+            var effective_matched: usize = restore_cap;
+            if (rec == .arch) {
+                effective_matched = try prefix_arch.restoreEntry(self, rec.arch, e, restore_cap, prompt_ids);
+                if (effective_matched == 0) rec.reset();
+            } else if (rec.ssmEntries()) |entries| {
+                if (e.ssm_checkpoints) |cps| {
+                    if (highestCoveringCheckpoint(cps, restore_cap)) |cp| {
+                        try restoreSsmCheckpoint(entries, cp, s);
+                        effective_matched = cp.pos;
+                        const bank = qsaHistorySource(cps, cp);
+                        if (bank) |src| {
+                            try applyQsaHistoryAt(entries, src, cp.pos, s, false);
+                        }
+                        const ring_rows: c_int = blk: {
+                            for (entries) |*ent| {
+                                if (ent.aux_state.ctx == null) continue;
+                                const sh = mlx.getShape(ent.aux_state);
+                                if (sh.len >= 2) break :blk sh[1];
+                            }
+                            break :blk 0;
+                        };
+                        dump.cp = cp.pos;
+                        dump.bank_from = if (bank) |b| b.pos else cp.pos;
+                        dump.source = if (bank == null) "own" else "donor";
+                        dump.entry_idx = m.idx + 1;
+                        dump.entry_count = self.entries.items.len;
+                        log.debug("  [hot-cache] restore pos={d} cp={d} bank_from=cp@{d} ring_rows={d} source={s}\n", .{
+                            effective_matched,
+                            dump.cp,
+                            dump.bank_from,
+                            ring_rows,
+                            dump.source,
+                        });
+                        if (self.qsa_history_required and !(entriesHaveQsaHistory(entries) and qsaRestoreSatisfiesForward(entries, effective_matched))) {
+                            resetSsmEntries(entries);
+                            effective_matched = 0;
+                        }
+                    } else {
+                        // No checkpoint at or before this prefix length — reset
+                        // SSM and treat the match as zero-effective (we have to
+                        // cold-prefill anyway because SSM state would be wrong).
+                        resetSsmEntries(entries);
+                        effective_matched = 0;
+                    }
+                } else {
+                    // Hybrid model without checkpoints (e.g., committed pre-Phase-1).
+                    // Reset and treat as cold prefill — we can't safely reuse.
+                    resetSsmEntries(entries);
+                    effective_matched = 0;
+                }
+            } else if (ringRestore(e, restore_cap, prompt_ids.len)) |rr| {
+                if (rr.cp) |cp| {
+                    try target_cache.restoreRing(cp);
+                    effective_matched = rr.len;
+                    log.info("  [hot-cache] ring checkpoint @{d} serves the match of {d} (the entry's ring ends at {d})\n", .{ cp.step, m.shared, e.snapshot.step });
+                }
+            }
+            target_moe_seq_offset.* = effective_matched;
+
+            // Miss path (hybrid without a usable checkpoint, and the QSA-history
+            // decline that funnels into it): also reset KV.
+            if (effective_matched == 0) {
+                try target_cache.truncate(0, s);
+                // A 0-token outcome is not a restore: the marker was set above the restore (the hybrid
+                // clamp needs the entry live) and would otherwise shield a fully reclaimable entry from
+                // the admission pass. Promoted, the entry would make a usable one the next eviction victim.
+                self.last_restored_entry_id = 0;
+                self.last_restored_snapshot_gen = 0;
+                e.last_used = used_before_restore;
+                log.info("  [hot-cache] hybrid miss (no checkpoint ≤ {d} of {d}); cold prefill\n", .{ m.shared, prompt_ids.len });
+                return .{ .matched = 0, .full_match = false };
+            }
+
+            const full_match = effective_matched == prompt_ids.len;
+            const final_len: usize = if (full_match and effective_matched > 1) effective_matched - 1 else effective_matched;
+
+            // ALWAYS clamp the restored cache to the matched length. The old guard
+            // (`final_len < e.tokens.len`) skipped this on a WHOLE-entry match — but a
+            // snapshot can be committed with a KV buffer LONGER than its logical token
+            // count: PLD/speculative decode leaves stale draft positions in the buffer
+            // past the committed step, and `commit` snapshots them. Restoring that
+            // (then skipping the truncate) left `cache.offset` AHEAD of the matched
+            // length that generation tracks (`moe_seq_offset`) — a silent drift that
+            // corrupts RoPE positions and CRASHES the sliding-window prefill mask
+            // (`broadcast_shapes` mask-vs-KV mismatch). truncate is a no-op when the buffer is
+            // already `final_len`, so unconditional clamping is safe and restores the
+            // invariant cache.offset == matched. The stale KV tail has no matching
+            // token id, so the match can never reach into it — discarding it is correct.
+            target_cache.truncate(final_len, s) catch |err| {
+                // A ringed sliding layer holds a window, not a prefix: a clamp below
+                // the rows it kept cannot be served, so this match is not restorable
+                // and the request cold-prefills.
+                log.warn("  [hot-cache] clamp to {d} declined: {s}; cold prefill\n", .{ final_len, @errorName(err) });
+                try target_cache.truncate(0, s);
+                rec.reset();
+                target_moe_seq_offset.* = 0;
+                self.last_restored_entry_id = 0;
+                self.last_restored_snapshot_gen = 0;
+                // Nothing was restored: promoted, this entry made a usable one the next eviction victim.
+                e.last_used = used_before_restore;
+                return .{ .matched = 0, .full_match = false };
+            };
+
+            const full_reuse = full_match and effective_matched > 1;
+            const matched = if (full_reuse) effective_matched - 1 else effective_matched;
+            if (full_reuse) {
+                target_moe_seq_offset.* = matched;
+                log.info("  [hot-cache] full reuse {d}/{d}, re-forwarding last token\n", .{ matched, prompt_ids.len });
+            } else {
+                log.info("  [hot-cache] reused {d}/{d} tokens (matched {d}; entry {d}/{d}; lost {d}{s}{s})\n", .{
+                    effective_matched,                              prompt_ids.len,                             m.shared, m.idx + 1, self.entries.items.len, m.shared -| effective_matched,
+                    if (m.shared > effective_matched) ": " else "", lostReason(e, m.shared, effective_matched),
+                });
+            }
+            var res: LookupResult = .{
+                .matched = matched,
+                .full_match = full_match,
+                .dflash_base = restoreDflash(e, dflash_target, matched, s),
+                .mtp_base = restoreMtp(e, mtp_target, matched, s),
+                .entry_id = e.id,
+                .whole_entry = m.shared == e.tokens.len,
+            };
+            res.checked_out = evict.checkoutIfEligible(self, m.idx, m.shared, slot_id, live_shared_ids);
+            dump.pos = res.matched;
+            dump.mtp_base = res.mtp_base;
+            dump.entry_idx = m.idx + 1;
+            dump.entry_count = self.entries.items.len;
+            _ = restore_dump.dumpRestoreIfEnabled(target_cache, rec.ssmEntries(), s, dump);
+            return res;
         }
-    }.run;
-    for (self.entries.items) |*e| {
-        if (e.checkout == null and e.has_tools == has_tools and std.meta.eql(e.quant_config, quant)) {
-            try consider(&best, a, prompt, textOnlyRecordTokens(e.tokens, e.vision_key, e.media_start), sp);
+
+        /// Prompt tokens the entries retained in RAM hold, never one a live slot has checked out (that slot's own
+        /// reservation already holds it). What a model's `max_kv_tokens` pool counts beside its live slots; the SSD
+        /// tier's records hold nothing in RAM and are not counted.
+        pub fn retainedTokens(self: *const HotPrefixCache) u64 {
+            var tokens: u64 = 0;
+            for (self.entries.items) |e| {
+                if (e.checkout != null) continue;
+                tokens +|= e.tokens.len;
+            }
+            return tokens;
         }
-    }
-    if (self.pending_disk) |*p| {
-        if (p.has_tools == has_tools and std.meta.eql(p.snapshot.config, quant)) {
-            try consider(&best, a, prompt, textOnlyRecordTokens(p.tokens, p.media.key, if (p.media.start) |m| @as(usize, m) else null), sp);
+
+        pub fn restoreEntry(self: *const HotPrefixCache, prompt: []const u32, key: RestoreKey) RestoreMatch {
+            if (prompt.len <= 1) return .{};
+            const m = findBestRestorableMatch(self, 
+                prompt,
+                key.has_tools,
+                key.vision_key,
+                key.media_start,
+                key.media_chain,
+                key.quant_config,
+                key.require_ssm_checkpoint,
+                null,
+            ) orelse return .{};
+            const e = &self.entries.items[m.idx];
+            if (m.shared != e.tokens.len) return .{};
+            // Parity with `lookupImpl`: an SSD-first hybrid entry whose deliverable checkpoint is a lien is declined at lookup.
+            const deliverable = deliverableShare(e.ssm_checkpoints, key.require_ssm_checkpoint, m.shared);
+            if (self.ssd_first and restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable)) return .{};
+            const cap = clampLen(m.shared, prompt.len);
+            if (key.require_ssm_checkpoint) {
+                const cps = e.ssm_checkpoints orelse return .{};
+                if (highestCoveringCheckpoint(cps, cap) == null) return .{};
+            } else if (ringRestore(e, m.shared, prompt.len) == null) {
+                return .{};
+            }
+            return .{ .id = e.id, .tokens = e.tokens.len };
         }
-    }
-    if (self.disk) |*d| for (d.entries.items) |*e| {
-        if (!e.poisoned and e.has_tools == has_tools and std.meta.eql(e.quant, quant)) {
-            try consider(&best, a, prompt, textOnlyRecordTokens(e.tokens, e.vision_key, if (e.media_start) |m| @as(usize, m) else null), sp);
+
+        /// Bytes an eviction pass can prove it will get back: the residency minus the largest
+        /// single entry (a restore pins at most one, and the guard cannot know which).
+        pub fn reclaimableBytes(self: *const HotPrefixCache) u64 {
+            var largest: u64 = 0;
+            // A checked-out entry is neither restorable nor evictable; it comes off the base.
+            var checked_out: u64 = 0;
+            for (self.entries.items) |*e| {
+                if (e.checkout != null) {
+                    checked_out += e.kv_bytes;
+                    continue;
+                }
+                largest = @max(largest, e.kv_bytes);
+            }
+            return self.current_kv_bytes -| checked_out -| largest;
+        }
+
+        /// Snapshot the resident entries for publication. Caller owns the slice.
+        pub fn digestsAlloc(self: *const HotPrefixCache, allocator: std.mem.Allocator) ![]EntryDigest {
+            var out = std.ArrayList(EntryDigest).empty;
+            errdefer out.deinit(allocator);
+            for (self.entries.items) |*e| {
+                if (e.checkout != null) continue;
+                const fp = prefixFingerprint(e.tokens) orelse continue;
+                try out.append(allocator, .{
+                    .fingerprint = fp,
+                    .len = @intCast(@min(e.tokens.len, std.math.maxInt(u32))),
+                    .kv_bytes = e.kv_bytes,
+                });
+            }
+            return out.toOwnedSlice(allocator);
+        }
+
+        /// `reclaimableBytes` with the prompt in hand: only an entry this prompt could restore from
+        /// is unevictable. Conservative on both counts (key filters not applied, the LARGEST match
+        /// withheld), so never larger than the truth and never smaller than `reclaimableBytes()`.
+        pub fn reclaimableBytesFor(self: *const HotPrefixCache, prompt_tokens: []const u32) u64 {
+            var pinned: u64 = 0;
+            var checked_out: u64 = 0;
+            for (self.entries.items) |*e| {
+                if (e.checkout != null) {
+                    checked_out += e.kv_bytes;
+                    continue;
+                }
+                const shared = prefix_policy.commonPrefixLen(e.tokens, prompt_tokens, @min(e.tokens.len, prompt_tokens.len));
+                if (shared < MIN_CANCELLED_COMMIT_TOKENS) continue;
+                pinned = @max(pinned, e.kv_bytes);
+            }
+            return self.current_kv_bytes -| checked_out -| pinned;
+        }
+
+        /// A stamp of the token records `respelledPrompt` reads: it moves when one is added, extended, replaced, rewritten
+        /// in place, dropped, or flips eligibility (`checkout`, `poisoned`, `ready`, `has_tools`, `quant`, media boundary).
+        pub fn recordsStamp(self: *const HotPrefixCache) u64 {
+            var h = std.hash.Wyhash.init(0);
+            const add = struct {
+                fn run(
+                    w: *std.hash.Wyhash,
+                    tokens: []const u32,
+                    eligible: bool,
+                    has_tools: bool,
+                    quant: kv_quant.KVQuantConfig,
+                    vision_key: u64,
+                    media_start: ?usize,
+                    id: u64,
+                    gen: u64,
+                ) void {
+                    const flags: u8 = (@as(u8, @intFromBool(eligible)) << 0) |
+                        (@as(u8, @intFromBool(has_tools)) << 1) |
+                        (@as(u8, @intFromBool(media_start != null)) << 2);
+                    w.update(&.{flags});
+                    const q_scheme = @intFromEnum(quant.scheme);
+                    w.update(std.mem.asBytes(&q_scheme));
+                    w.update(std.mem.asBytes(&quant.bits));
+                    w.update(std.mem.asBytes(&quant.group_size));
+                    w.update(std.mem.asBytes(&vision_key));
+                    const ms: usize = media_start orelse 0;
+                    w.update(std.mem.asBytes(&ms));
+                    w.update(std.mem.asBytes(&id));
+                    w.update(std.mem.asBytes(&gen));
+                    const usable = textOnlyRecordTokens(tokens, vision_key, media_start);
+                    w.update(std.mem.asBytes(&usable.len));
+                    w.update(std.mem.sliceAsBytes(usable));
+                }
+            }.run;
+            for (self.entries.items) |*e| add(&h, e.tokens, e.checkout == null, e.has_tools, e.quant_config, e.vision_key, e.media_start, e.id, e.snapshot_gen);
+            if (self.pending_disk) |*p| add(&h, p.tokens, true, p.has_tools, p.snapshot.config, p.media.key, if (p.media.start) |m| @as(usize, m) else null, 0, 0);
+            if (self.disk) |*d| for (d.entries.items) |*e| add(&h, e.tokens, !e.poisoned, e.has_tools, e.quant, e.vision_key, if (e.media_start) |m| @as(usize, m) else null, e.id, 0);
+            var i: usize = 0;
+            while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) add(&h, r.tokens, r.ready, r.has_tools, r.quant, r.vision_key, r.media_start, 0, 0);
+            return h.final();
+        }
+
+        /// `prompt` as the record it follows furthest spells it (`prefix_policy.respellMatch`), over every token record the
+        /// cache keeps that a text-only request under `has_tools` and `quant` can restore from: its non-checked-out RAM entries,
+        /// a commit waiting for the SSD tier, the tier's entries and the arch's ready live records. Null where no record reaches
+        /// further by its bytes than one does token for token: the prompt is then already the spelling every match site
+        /// (admission, the RAM index, the SSD tier, the live states, the commit) should read. Caller owns the result.
+        pub fn respelledPrompt(self: *const HotPrefixCache, a: std.mem.Allocator, prompt: []const u32, has_tools: bool, quant: kv_quant.KVQuantConfig, sp: prefix_policy.Speller) !?[]u32 {
+            const Best = struct { m: prefix_policy.Respelled = .{}, record: []const u32 = &.{} };
+            var best: Best = .{};
+            const consider = struct {
+                fn run(b: *Best, al: std.mem.Allocator, p: []const u32, record: []const u32, s: prefix_policy.Speller) !void {
+                    if (record.len == 0) return;
+                    // A record the speller cannot read (an id with no text) is no record to follow; the others still are.
+                    const m = prefix_policy.respellMatch(al, p, record, s) catch |e| switch (e) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return,
+                    };
+                    // The furthest reach wins; of two that reach as far, the one that needs no respelling.
+                    if (m.prompt > b.m.prompt or (m.prompt == b.m.prompt and b.m.changed and !m.changed)) b.* = .{ .m = m, .record = record };
+                }
+            }.run;
+            for (self.entries.items) |*e| {
+                if (e.checkout == null and e.has_tools == has_tools and std.meta.eql(e.quant_config, quant)) {
+                    try consider(&best, a, prompt, textOnlyRecordTokens(e.tokens, e.vision_key, e.media_start), sp);
+                }
+            }
+            if (self.pending_disk) |*p| {
+                if (p.has_tools == has_tools and std.meta.eql(p.snapshot.config, quant)) {
+                    try consider(&best, a, prompt, textOnlyRecordTokens(p.tokens, p.media.key, if (p.media.start) |m| @as(usize, m) else null), sp);
+                }
+            }
+            if (self.disk) |*d| for (d.entries.items) |*e| {
+                if (!e.poisoned and e.has_tools == has_tools and std.meta.eql(e.quant, quant)) {
+                    try consider(&best, a, prompt, textOnlyRecordTokens(e.tokens, e.vision_key, if (e.media_start) |m| @as(usize, m) else null), sp);
+                }
+            };
+            var i: usize = 0;
+            while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) {
+                if (r.ready and r.has_tools == has_tools and std.meta.eql(r.quant, quant)) {
+                    try consider(&best, a, prompt, textOnlyRecordTokens(r.tokens, r.vision_key, r.media_start), sp);
+                }
+            }
+            if (!best.m.changed) return null;
+            return try prefix_policy.respelled(a, prompt, best.record, best.m);
         }
     };
-    var i: usize = 0;
-    while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) {
-        if (r.ready and r.has_tools == has_tools and std.meta.eql(r.quant, quant)) {
-            try consider(&best, a, prompt, textOnlyRecordTokens(r.tokens, r.vision_key, r.media_start), sp);
-        }
-    }
-    if (!best.m.changed) return null;
-    return try prefix_policy.respelled(a, prompt, best.record, best.m);
 }

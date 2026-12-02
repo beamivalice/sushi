@@ -51,7 +51,6 @@
 
 const std = @import("std");
 const mlx = @import("mlx.zig");
-const kv_quant = @import("kv_quant.zig");
 const trunk = @import("trunk.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const io_util = @import("io_util.zig");
@@ -59,246 +58,51 @@ const disk_writer = @import("kv_disk_writer.zig");
 const write_stats = @import("disk_write_stats.zig");
 const log = @import("log.zig");
 const disk_placement = @import("disk_placement.zig");
-const disk_format = @import("disk_format.zig");
 const kv_disk_fs = @import("kv_disk_fs.zig");
+const kv_disk_types = @import("kv_disk_types.zig");
 const kv_disk_restore = @import("kv_disk_restore.zig");
 const kv_disk_persist = @import("kv_disk_persist.zig");
 const kv_disk_index = @import("kv_disk_index.zig");
 const kv_disk_helpers_test = @import("kv_disk_helpers_test.zig");
 
-/// Restoring from disk only happens when it beats the best RAM match by at
-/// least this many tokens — a disk read + rebuild is only worth it when it
-/// replaces a meaningful amount of prefill.
-pub const MIN_DISK_ADVANTAGE_TOKENS: u32 = 256;
-
-/// Entries shorter than this are never persisted (a short prefix re-prefills
-/// in well under the restore cost).
-pub const MIN_PERSIST_TOKENS: u32 = 512;
-
-pub const DEFAULT_CHUNK_TOKENS: u32 = 1024;
-
-/// Budget floor for a decline-spill's flush: the client is already gone, so
-/// the only cost is the synchronous write itself (~2-4 s at SSD speeds); the
-/// tier's byte budget and LRU eviction are the real bounds. Sized to bank a
-/// 122k-token hybrid candidate's KV in one spill.
-pub const DECLINE_SPILL_FLUSH_FLOOR: u64 = 4 * 1024 * 1024 * 1024;
-
-/// Tokens between the restore points every arch keeps on SSD: the absolute multiples, beside each prompt's end.
-pub const POINT_GRID: u32 = 8192;
-
-/// Max persisted SSM checkpoint positions per entry: the whole grid to 1M tokens plus the prompt-end points.
-/// Thinning past it is span-preserving (`trunk.positionDropIndex`): the lowest and the newest survive.
-/// The tier's byte budget, not this count, bounds what a long conversation keeps (`DiskTier.pointBudget`).
-pub const SSM_DISK_MAX_PER_ENTRY: usize = 160;
-
-/// Rows per whole segment of a growing sidecar: the MTP history's rows go to `p<j>.safetensors` files of this many,
-/// written once and kept while their bytes hold, and the sidecar keeps the rows past the last one.
-pub const SIDE_SEG_SPAN: u32 = 8192;
-pub const SideSeg = disk_format.SideSeg;
-
-/// The cap every arch outside the long-context gate keeps.
-pub const SSM_DISK_MAX_PER_ENTRY_LEGACY: usize = 8;
-
-/// Ring restore points one entry keeps on disk (~16 MiB each at kv8), thinned (`thinRingPositions`).
-pub const RING_DISK_MAX_PER_ENTRY: usize = 8;
-
-/// How a tier stores a restore point whose arrays grow with the prompt (compressed rows). Every `span`
-/// tokens of rows go once per entry into `g<n>.safetensors`; a point's own file keeps its fixed arrays and the rows
-/// past its last whole span, so a restore reads the point and the first `pos / span` segments.
-pub const GrownSpec = struct {
-    span: u32,
-    /// Tokens per row of each snapshot layer's arrays; 0 marks a fixed layer.
-    divs: []const u32,
-    /// Row bytes one token adds across the growing layers.
-    row_bytes: u64,
-};
-
-pub const IndexEntry = disk_format.IndexEntry;
-
-/// The restore points off its grid a tier keeps in RAM for each conversation it serves at once, as their files'
-/// bytes, instead of writing them: a prompt's end and the newer point over it
-/// (`DiskTier.held_cap`; docs/engine-prefix-cache.md#held-points).
-pub const HELD_POINTS_PER_REQUEST: u64 = 2;
-
-/// One restore point kept in RAM as its file's bytes (`serializeSafetensors`), listed in entry `id`'s positions.
-/// `spare`: a point a newer one of its conversation extends, kept so a regenerate of its turn, or a prompt that
-/// re-renders the reply after it, restores from it; the first written when the held points pass the cap.
-pub const HeldPoint = struct { id: u64, pos: u32, bytes: []u8, spare: bool = false };
-pub const PointKey = struct { id: u64, pos: u32 };
-pub const RingFile = disk_format.RingFile;
-
-/// What a commit of a ringed cache adds: its sliding layers hold only a window, so the entry
-/// persists restore points instead, at the persisted length off the cache's own ring and at
-/// each checkpoint's `step`.
-pub const RingCommit = struct {
-    window: u32,
-    cps: []const trunk.KVCacheSnapshot = &.{},
-};
-
-/// `bestRingMatch`'s result: the entry, the ring file, and the length it restores to.
-pub const RingMatch = struct { idx: usize, pos: u32, at: u32 };
-
-pub const SpecMeta = disk_format.SpecMeta;
-pub const SpecHeadMeta = disk_format.SpecHeadMeta;
-
-/// What `appendCommitWithSpec` reads to persist one spec snapshot — the same
-/// snapshot-shaped parts the trunk flush takes, plus the base position.
-pub const SpecCommit = struct {
-    entries: []const trunk.KVCacheEntry,
-    step: usize,
-    config: kv_quant.KVQuantConfig,
-    base_pos: usize,
-    /// In-checkpoint MTP head: the QSA aux half, persisted alongside the KV.
-    head_aux: ?*const trunk.SSMCacheEntrySnapshot = null,
-    head_pos_base: c_int = 0,
-    head_marks: []const trunk.QsaHeadMark = &.{},
-};
-
-/// What a commit actually achieved on disk. The old bool meant "nothing more to write", and
-/// every silent skip returned it too, so `spillIdleEntries` dropped RAM copies that had no
-/// disk copy at all. Only one of the three outcomes is a promise.
-pub const PersistOutcome = enum {
-    /// The tier holds the full prefix. The only value that may license discarding the RAM copy.
-    persisted,
-    /// Real bytes landed but the entry is not whole yet; the next commit resumes.
-    partial,
-    /// Nothing was written and nothing is promised.
-    skipped,
-
-    /// "Nothing more for the caller to write", the old bool's meaning.
-    pub fn nothingPending(self: PersistOutcome) bool {
-        return self != .partial;
-    }
-};
-
-/// The KV extent one commit would persist, in tokens: clamped to the token record (the cache
-/// runs 1-2 positions ahead on EOS turns), from the initialized layers' offset, not `step`
-/// (0 on GDN hybrids). Shared by the commit and `holdsFullPrefix`.
-pub fn anyInitialized(kv_entries: []const trunk.KVCacheEntry) bool {
-    for (kv_entries) |*entry| if (entry.initialized) return true;
-    return false;
-}
-
-pub fn persistTargetLen(
-    kv_entries: []const trunk.KVCacheEntry,
-    step: usize,
-    tokens_len: usize,
-) usize {
-    var max_off: usize = 0;
-    var any = false;
-    for (kv_entries) |*entry| {
-        if (!entry.initialized) continue;
-        any = true;
-        if (!entry.ringed and entry.offset > max_off) max_off = entry.offset;
-    }
-    // A cache whose state lives elsewhere (a request-held state) holds no rows to persist.
-    if (!any) return 0;
-    return @min(@max(step, max_off), tokens_len);
-}
-
-pub const SpecKind = enum { dflash, mtp };
-
-/// What a lookup may share from each persisted entry, parallel to `DiskTier.entries`. The media
-/// rule has ONE owner, `prefix_cache.crossKeyBoundary`; the tier stores the identity (v10) and
-/// applies the ceilings that rule produces, so it never learns what a pixel is. An empty slice
-/// leaves every entry unconstrained, which is what a text-only request wants.
-pub const MediaLimits = struct {
-    /// Null leaves every entry unconstrained, which is what a text-only request wants.
-    rule: ?Rule = null,
-
-    pub const UNBOUNDED: u32 = std.math.maxInt(u32);
-
-    /// The caller's rule, closed over the request's own media chain.
-    pub const Rule = struct {
-        ctx: *const anyopaque,
-        /// What a record holding media `(vision_key, media_start)` may share; null = nothing.
-        limitFor: *const fn (ctx: *const anyopaque, vision_key: u64, media_start: ?u32) ?u32,
-    };
-
-    /// The tokens a record holding media `(vision_key, media_start)` may share with the request: 0 when none.
-    pub fn ceilingFor(self: MediaLimits, vision_key: u64, media_start: ?u32) usize {
-        const r = self.rule orelse return UNBOUNDED;
-        return r.limitFor(r.ctx, vision_key, media_start) orelse 0;
-    }
-
-    /// `e`'s ceiling, or null when it may share nothing at all.
-    pub fn at(self: MediaLimits, e: *const IndexEntry) ?u32 {
-        const r = self.rule orelse return UNBOUNDED;
-        return r.limitFor(r.ctx, e.vision_key, e.media_start);
-    }
-};
-
-/// A request's prefix as an SSD restore left it: rows `[0, rows)` read from entry `id`'s chunk files.
-pub const RestoredRows = struct { id: u64, rows: u32 };
-
-pub const Match = struct {
-    idx: usize,
-    /// Shared-prefix length clamped to kv_len — the positions a restore can
-    /// actually rebuild.
-    usable: u32,
-};
-
-/// `bestHybridMatch`'s result: the winning entry, its usable prefix, and the
-/// restorable checkpoint position (≤ usable) that won it the race.
-pub const HybridMatch = struct { idx: usize, usable: u32, cp: u32 };
-
-pub fn nbytesOf(a: mlx.mlx_array) u64 {
-    return @as(u64, mlx.mlx_array_size(a)) * @as(u64, mlx.mlx_array_itemsize(a));
-}
-
-/// The header allowance per file and per tensor in `DiskTier.entryBytesAt`'s estimate.
-pub const FILE_OVERHEAD_BYTES: u64 = 512;
-pub const TENSOR_OVERHEAD_BYTES: u64 = 128;
-
-pub fn mib(b: u64) f64 {
-    return @as(f64, @floatFromInt(b)) / (1024.0 * 1024.0);
-}
-
-/// A KV layer's buffers: keys, values and, when quantized, their scales and biases.
-pub fn layerArrays(e: *const trunk.KVCacheEntry) [6]mlx.mlx_array {
-    return .{ e.keys.array, e.values.array, e.keys_scales.array, e.keys_biases.array, e.values_scales.array, e.values_biases.array };
-}
-
-/// Bytes per token row of a `[1, H, rows, D]` buffer; 0 for an empty one.
-pub fn rowBytes(a: mlx.mlx_array) u64 {
-    if (a.ctx == null) return 0;
-    const sh = mlx.getShape(a);
-    if (sh.len != 4 or sh[2] <= 0) return 0;
-    return nbytesOf(a) / @as(u64, @intCast(sh[2]));
-}
-
-pub fn checkpointFileBytes(cp: *const trunk.SSMCheckpoint) u64 {
-    var n: u64 = FILE_OVERHEAD_BYTES + cp.released_bytes;
-    for (cp.layers) |*l| for ([_]mlx.mlx_array{ l.conv_state, l.ssm_state, l.aux_state, l.qsa_pooled }) |a| {
-        if (a.ctx != null) n += nbytesOf(a) + TENSOR_OVERHEAD_BYTES;
-    };
-    return n;
-}
-
-pub fn specFileBytes(sc_opt: ?SpecCommit) u64 {
-    const sc = sc_opt orelse return 0;
-    var n: u64 = FILE_OVERHEAD_BYTES;
-    for (sc.entries) |*e| {
-        if (!e.initialized) continue;
-        for (layerArrays(e)) |a| n += rowBytes(a) * sc.step + TENSOR_OVERHEAD_BYTES;
-    }
-    if (sc.head_aux) |h| for ([_]mlx.mlx_array{ h.aux_state, h.qsa_pooled }) |a| {
-        if (a.ctx != null) n += nbytesOf(a) + TENSOR_OVERHEAD_BYTES;
-    };
-    return n;
-}
-
-/// Rows `[r0, r1)` of `src` along `axis`.
-pub fn sliceAxis(out: *mlx.mlx_array, src: mlx.mlx_array, axis: usize, r0: c_int, r1: c_int, s: mlx.mlx_stream) !void {
-    const shape = mlx.getShape(src);
-    var st: [8]c_int = @splat(0);
-    var sp: [8]c_int = undefined;
-    const sd: [8]c_int = @splat(1);
-    for (shape, 0..) |d, i| sp[i] = d;
-    st[axis] = r0;
-    sp[axis] = r1;
-    try mlx.check(mlx.mlx_slice(out, src, &st, shape.len, &sp, shape.len, &sd, shape.len, s));
-}
+pub const MIN_DISK_ADVANTAGE_TOKENS = kv_disk_types.MIN_DISK_ADVANTAGE_TOKENS;
+pub const MIN_PERSIST_TOKENS = kv_disk_types.MIN_PERSIST_TOKENS;
+pub const DEFAULT_CHUNK_TOKENS = kv_disk_types.DEFAULT_CHUNK_TOKENS;
+pub const DECLINE_SPILL_FLUSH_FLOOR = kv_disk_types.DECLINE_SPILL_FLUSH_FLOOR;
+pub const POINT_GRID = kv_disk_types.POINT_GRID;
+pub const SSM_DISK_MAX_PER_ENTRY = kv_disk_types.SSM_DISK_MAX_PER_ENTRY;
+pub const SIDE_SEG_SPAN = kv_disk_types.SIDE_SEG_SPAN;
+pub const SideSeg = kv_disk_types.SideSeg;
+pub const SSM_DISK_MAX_PER_ENTRY_LEGACY = kv_disk_types.SSM_DISK_MAX_PER_ENTRY_LEGACY;
+pub const RING_DISK_MAX_PER_ENTRY = kv_disk_types.RING_DISK_MAX_PER_ENTRY;
+pub const GrownSpec = kv_disk_types.GrownSpec;
+pub const IndexEntry = kv_disk_types.IndexEntry;
+pub const HELD_POINTS_PER_REQUEST = kv_disk_types.HELD_POINTS_PER_REQUEST;
+pub const HeldPoint = kv_disk_types.HeldPoint;
+pub const PointKey = kv_disk_types.PointKey;
+pub const RingFile = kv_disk_types.RingFile;
+pub const RingCommit = kv_disk_persist.RingCommit;
+pub const RingMatch = kv_disk_types.RingMatch;
+pub const SpecMeta = kv_disk_types.SpecMeta;
+pub const SpecHeadMeta = kv_disk_types.SpecHeadMeta;
+pub const SpecCommit = kv_disk_persist.SpecCommit;
+pub const PersistOutcome = kv_disk_types.PersistOutcome;
+pub const anyInitialized = kv_disk_persist.anyInitialized;
+pub const persistTargetLen = kv_disk_persist.persistTargetLen;
+pub const SpecKind = kv_disk_types.SpecKind;
+pub const MediaLimits = kv_disk_types.MediaLimits;
+pub const RestoredRows = kv_disk_types.RestoredRows;
+pub const Match = kv_disk_types.Match;
+pub const HybridMatch = kv_disk_types.HybridMatch;
+pub const nbytesOf = kv_disk_persist.nbytesOf;
+pub const FILE_OVERHEAD_BYTES = kv_disk_types.FILE_OVERHEAD_BYTES;
+pub const TENSOR_OVERHEAD_BYTES = kv_disk_types.TENSOR_OVERHEAD_BYTES;
+pub const mib = kv_disk_types.mib;
+pub const layerArrays = kv_disk_persist.layerArrays;
+pub const rowBytes = kv_disk_persist.rowBytes;
+pub const checkpointFileBytes = kv_disk_persist.checkpointFileBytes;
+pub const specFileBytes = kv_disk_persist.specFileBytes;
+pub const sliceAxis = kv_disk_persist.sliceAxis;
 
 pub const DiskTier = struct {
     allocator: std.mem.Allocator,
@@ -410,13 +214,7 @@ pub const DiskTier = struct {
     /// Every file operation under `root`: the plain files or the content-addressed layer.
     fs: kv_disk_fs.Fs,
 
-    /// Optional startup knobs for `initWith`: `hold_stride` lets startup `enforceBudget()` thin off-grid points on the
-    /// tier's grid; `defer_budget` skips `enforceBudget()` in `initWith` when the caller configures `grown`/`hold_stride`
-    /// immediately after and calls `enforceBudget()` itself.
-    pub const InitOptions = struct {
-        hold_stride: u32 = 0,
-        defer_budget: bool = false,
-    };
+    pub const InitOptions = kv_disk_types.InitOptions;
 
     /// Create the tier rooted at `<base>/<fingerprint>` and scan whatever
     /// already exists there. Crash leftovers (no meta.json) are deleted. When another live tier
@@ -544,15 +342,6 @@ pub const DiskTier = struct {
         return w.writeErrorCount();
     }
 
-    /// Non-blocking: does entry `id` still have files staged or in flight? An unarmed tier
-    /// answers false (its writes were synchronous).
-    pub fn entryWritesPending(self: *DiskTier, id: u64) bool {
-        const w = self.writer orelse return false;
-        const pre = std.fmt.allocPrint(self.allocator, "{s}/e{d}/", .{ self.root, id }) catch return true;
-        defer self.allocator.free(pre);
-        return w.pendingPrefix(pre);
-    }
-
     /// Frees the RAM state of every checkpoint in `cps` (ascending by position) but the newest one still
     /// held, after waiting for its file to leave the writer: staged for entry `id`, the file is the
     /// restore point from then on. A checkpoint the tier did not take, or whose write failed, is not
@@ -650,207 +439,203 @@ pub const DiskTier = struct {
         return self.entries.items.len;
     }
 
-    pub fn isRestoringEntry(self: *const DiskTier, id: u64) bool {
-        const r = self.restoring orelse return false;
-        return r.id == id;
-    }
-
-    pub fn restoringPos(self: *const DiskTier, id: u64) ?u32 {
-        const r = self.restoring orelse return null;
-        return if (r.id == id) r.pos else null;
-    }
-
+    const index_ops = kv_disk_index.Ops(DiskTier);
+    const restore_ops = kv_disk_restore.Ops(DiskTier, prefix_arch);
+    const persist_ops = kv_disk_persist.Ops(DiskTier, prefix_arch, chunkShareEnabled);
 
     // ── Lookup & Restore (kv_disk_restore.zig) ──
-    pub const bestMatch = kv_disk_restore.bestMatch;
-    pub const bestHybridMatch = kv_disk_restore.bestHybridMatch;
-    pub const bestRingMatch = kv_disk_restore.bestRingMatch;
-    pub const ringPointsHeld = kv_disk_restore.ringPointsHeld;
-    pub const restoreIntoRinged = kv_disk_restore.restoreIntoRinged;
-    pub const loadRingFile = kv_disk_restore.loadRingFile;
-    pub const restoreInto = kv_disk_restore.restoreInto;
-    pub const restorePrefixInto = kv_disk_restore.restorePrefixInto;
-    pub const restoreIntoHybrid = kv_disk_restore.restoreIntoHybrid;
-    pub const restoreIntoKda = kv_disk_restore.restoreIntoKda;
-    pub const restoreCheckpointInto = kv_disk_restore.restoreCheckpointInto;
+    pub const bestMatch = restore_ops.bestMatch;
+    pub const bestHybridMatch = restore_ops.bestHybridMatch;
+    pub const bestRingMatch = restore_ops.bestRingMatch;
+    pub const ringPointsHeld = restore_ops.ringPointsHeld;
+    pub const restoreIntoRinged = restore_ops.restoreIntoRinged;
+    pub const loadRingFile = restore_ops.loadRingFile;
+    pub const restoreInto = restore_ops.restoreInto;
+    pub const restorePrefixInto = restore_ops.restorePrefixInto;
+    pub const restoreIntoHybrid = restore_ops.restoreIntoHybrid;
+    pub const restoreIntoKda = restore_ops.restoreIntoKda;
+    pub const restoreCheckpointInto = restore_ops.restoreCheckpointInto;
     pub const PointSink = kv_disk_restore.PointSink;
-    pub const PointJob = kv_disk_restore.PointJob;
-    pub const beginPoint = kv_disk_restore.beginPoint;
-    pub const endPoint = kv_disk_restore.endPoint;
-    pub const planPoint = kv_disk_restore.planPoint;
-    pub const PointRead = kv_disk_restore.PointRead;
-    pub const metaValue = kv_disk_restore.metaValue;
-    pub const highestSsmPosAtOrBelow = kv_disk_restore.highestSsmPosAtOrBelow;
-    pub const tokenRecordMatches = kv_disk_restore.tokenRecordMatches;
-    pub const restoreKvInto = kv_disk_restore.restoreKvInto;
-    pub const restoredRows = kv_disk_restore.restoredRows;
-    pub const joinGrownSegments = kv_disk_restore.joinGrownSegments;
-    pub const Reading = kv_disk_restore.Reading;
-    pub const reading = kv_disk_restore.reading;
-    pub const loadSsmFile = kv_disk_restore.loadSsmFile;
-    pub const specStampMatches = kv_disk_restore.specStampMatches;
-    pub const loadSpecSnap = kv_disk_restore.loadSpecSnap;
-    pub const joinSegments = kv_disk_restore.joinSegments;
-    pub const getSpecArray = kv_disk_restore.getSpecArray;
+    pub const PointJob = restore_ops.PointJob;
+    pub const beginPoint = restore_ops.beginPoint;
+    pub const endPoint = restore_ops.endPoint;
+    pub const planPoint = restore_ops.planPoint;
+    pub const PointRead = restore_ops.PointRead;
+    pub const metaValue = restore_ops.metaValue;
+    pub const highestSsmPosAtOrBelow = index_ops.highestSsmPosAtOrBelow;
+    pub const tokenRecordMatches = restore_ops.tokenRecordMatches;
+    pub const restoreKvInto = restore_ops.restoreKvInto;
+    pub const restoredRows = restore_ops.restoredRows;
+    pub const joinGrownSegments = restore_ops.joinGrownSegments;
+    pub const Reading = restore_ops.Reading;
+    pub const reading = restore_ops.reading;
+    pub const loadSsmFile = restore_ops.loadSsmFile;
+    pub const specStampMatches = restore_ops.specStampMatches;
+    pub const loadSpecSnap = restore_ops.loadSpecSnap;
+    pub const joinSegments = restore_ops.joinSegments;
+    pub const getSpecArray = restore_ops.getSpecArray;
 
     // ── Commit & Persistence (kv_disk_persist.zig) ──
-    pub const appendCommit = kv_disk_persist.appendCommit;
-    pub const CommitParams = kv_disk_persist.CommitParams;
-    pub const CommitOpts = kv_disk_persist.CommitOpts;
-    pub const appendCommitWith = kv_disk_persist.appendCommitWith;
-    pub const appendCommitBounded = kv_disk_persist.appendCommitBounded;
-    pub const appendCommitWithSpec = kv_disk_persist.appendCommitWithSpec;
-    pub const appendCommitWithRing = kv_disk_persist.appendCommitWithRing;
-    pub const appendCommitWhole = kv_disk_persist.appendCommitWhole;
-    pub const appendCommitPieces = kv_disk_persist.appendCommitPieces;
-    pub const storeProgress = kv_disk_persist.storeProgress;
-    pub const PointStorage = kv_disk_persist.PointStorage;
-    pub const pointStorage = kv_disk_persist.pointStorage;
-    pub const pointVolumeBytes = kv_disk_persist.pointVolumeBytes;
-    pub const budgetTarget = kv_disk_persist.budgetTarget;
-    pub const pointBudget = kv_disk_persist.pointBudget;
-    pub const pointFileBytes = kv_disk_persist.pointFileBytes;
-    pub const entryBytesAt = kv_disk_persist.entryBytesAt;
-    pub const appendCommitWithSpecBounded = kv_disk_persist.appendCommitWithSpecBounded;
-    pub const holdsFullPrefix = kv_disk_persist.holdsFullPrefix;
-    pub const fullPrefixEntryId = kv_disk_persist.fullPrefixEntryId;
-    pub const appendSsmOnly = kv_disk_persist.appendSsmOnly;
-    pub const SpecSidecarResult = kv_disk_persist.SpecSidecarResult;
-    pub const specWorkPending = kv_disk_persist.specWorkPending;
-    pub const writeSpecSidecar = kv_disk_persist.writeSpecSidecar;
-    pub const SegPrev = kv_disk_persist.SegPrev;
-    pub const SegResult = kv_disk_persist.SegResult;
-    pub const Growth = kv_disk_persist.Growth;
-    pub const specGrowth = kv_disk_persist.specGrowth;
-    pub const writeSegments = kv_disk_persist.writeSegments;
-    pub const rowsFrom = kv_disk_persist.rowsFrom;
-    pub const imageHash = kv_disk_persist.imageHash;
-    pub const linkSeg = kv_disk_persist.linkSeg;
-    pub const linkSegFile = kv_disk_persist.linkSegFile;
-    pub const deleteSegFiles = kv_disk_persist.deleteSegFiles;
-    pub const appendSpecTensors = kv_disk_persist.appendSpecTensors;
-    pub const appendSpecArray = kv_disk_persist.appendSpecArray;
-    pub const appendSpecSlice = kv_disk_persist.appendSpecSlice;
-    pub const NamedTensor = kv_disk_persist.NamedTensor;
-    pub const freeNamed = kv_disk_persist.freeNamed;
-    pub const writeChunkFile = kv_disk_persist.writeChunkFile;
-    pub const appendLayerSlices = kv_disk_persist.appendLayerSlices;
-    pub const saveNamed = kv_disk_persist.saveNamed;
-    pub const TensorViews = kv_disk_persist.TensorViews;
-    pub const tensorViews = kv_disk_persist.tensorViews;
-    pub const saveSync = kv_disk_persist.saveSync;
-    pub const appendSlice = kv_disk_persist.appendSlice;
-    pub const MetaPair = kv_disk_persist.MetaPair;
-    pub const no_meta = kv_disk_persist.no_meta;
-    pub const serializeNamed = kv_disk_persist.serializeNamed;
-    pub const encodeNamed = kv_disk_persist.encodeNamed;
-    pub const dataLen = kv_disk_persist.dataLen;
-    pub const SsmPersistResult = kv_disk_persist.SsmPersistResult;
-    pub const growable = kv_disk_persist.growable;
-    pub const pointSegments = kv_disk_persist.pointSegments;
-    pub const grownRows = kv_disk_persist.grownRows;
-    pub const sliceRows = kv_disk_persist.sliceRows;
-    pub const writeGrownSegment = kv_disk_persist.writeGrownSegment;
-    pub const growSegments = kv_disk_persist.growSegments;
-    pub const findCp = kv_disk_persist.findCp;
-    pub const ssmTargetPositions = kv_disk_persist.ssmTargetPositions;
-    pub const StoreTarget = kv_disk_persist.StoreTarget;
-    pub const CommitMedia = kv_disk_persist.CommitMedia;
-    pub const commitShares = kv_disk_persist.commitShares;
-    pub const commitSharesWithChain = kv_disk_persist.commitSharesWithChain;
-    pub const selectStoreTarget = kv_disk_persist.selectStoreTarget;
-    pub const ssmWorkPending = kv_disk_persist.ssmWorkPending;
-    pub const persistSsmCheckpoints = kv_disk_persist.persistSsmCheckpoints;
-    pub const writeSsmFile = kv_disk_persist.writeSsmFile;
-    pub const writePoint = kv_disk_persist.writePoint;
-    pub const encodePoint = kv_disk_persist.encodePoint;
-    pub const QsaHistoryResult = kv_disk_persist.QsaHistoryResult;
-    pub const deleteSsmFile = kv_disk_persist.deleteSsmFile;
-    pub const RingSource = kv_disk_persist.RingSource;
-    pub const ringFileBytes = kv_disk_persist.ringFileBytes;
-    pub const ringRowsAt = kv_disk_persist.ringRowsAt;
-    pub const ringSources = kv_disk_persist.ringSources;
-    pub const ringSourceAt = kv_disk_persist.ringSourceAt;
-    pub const ringTargetPositions = kv_disk_persist.ringTargetPositions;
-    pub const thinRingPositions = kv_disk_persist.thinRingPositions;
-    pub const ringWorkPending = kv_disk_persist.ringWorkPending;
-    pub const ringsEqual = kv_disk_persist.ringsEqual;
-    pub const persistRings = kv_disk_persist.persistRings;
-    pub const writeRingFile = kv_disk_persist.writeRingFile;
-    pub const deleteRingFile = kv_disk_persist.deleteRingFile;
-    pub const heldCap = kv_disk_persist.heldCap;
-    pub const holdsPosition = kv_disk_persist.holdsPosition;
-    pub const heldIndex = kv_disk_persist.heldIndex;
-    pub const holdPoint = kv_disk_persist.holdPoint;
-    pub const heldMatchFor = kv_disk_persist.heldMatchFor;
-    pub const heldExtendedBy = kv_disk_persist.heldExtendedBy;
-    pub const dropHeldAt = kv_disk_persist.dropHeldAt;
-    pub const dropHeldOf = kv_disk_persist.dropHeldOf;
-    pub const unlistPoint = kv_disk_persist.unlistPoint;
-    pub const flushHeldAt = kv_disk_persist.flushHeldAt;
-    pub const settleHeld = kv_disk_persist.settleHeld;
-    pub const fitHeld = kv_disk_persist.fitHeld;
-    pub const flushHeld = kv_disk_persist.flushHeld;
-    pub const chunkShareDonor = kv_disk_persist.chunkShareDonor;
-    pub const segmentDonor = kv_disk_persist.segmentDonor;
-    pub const restoredSegmentSource = kv_disk_persist.restoredSegmentSource;
-    pub const ChunkDonor = kv_disk_persist.ChunkDonor;
-    pub const restoredSource = kv_disk_persist.restoredSource;
-    pub const linkInheritedChunks = kv_disk_persist.linkInheritedChunks;
-    pub const linkInheritedSegments = kv_disk_persist.linkInheritedSegments;
-    pub const unlinkSegment = kv_disk_persist.unlinkSegment;
-    pub const chunkLanded = kv_disk_persist.chunkLanded;
-    pub const unlinkChunkRange = kv_disk_persist.unlinkChunkRange;
-    pub const bequeathPoint = kv_disk_persist.bequeathPoint;
-    pub const sameRowsBelow = kv_disk_persist.sameRowsBelow;
-    pub const linkPointInto = kv_disk_persist.linkPointInto;
+    pub const appendCommit = persist_ops.appendCommit;
+    pub const CommitParams = persist_ops.CommitParams;
+    pub const CommitOpts = persist_ops.CommitOpts;
+    pub const appendCommitWith = persist_ops.appendCommitWith;
+    pub const appendCommitBounded = persist_ops.appendCommitBounded;
+    pub const appendCommitWithSpec = persist_ops.appendCommitWithSpec;
+    pub const appendCommitWithRing = persist_ops.appendCommitWithRing;
+    pub const appendCommitWhole = persist_ops.appendCommitWhole;
+    pub const appendCommitPieces = persist_ops.appendCommitPieces;
+    pub const storeProgress = persist_ops.storeProgress;
+    pub const PointStorage = persist_ops.PointStorage;
+    pub const pointStorage = persist_ops.pointStorage;
+    pub const pointVolumeBytes = persist_ops.pointVolumeBytes;
+    pub const budgetTarget = persist_ops.budgetTarget;
+    pub const pointBudget = persist_ops.pointBudget;
+    pub const pointFileBytes = persist_ops.pointFileBytes;
+    pub const entryBytesAt = persist_ops.entryBytesAt;
+    pub const appendCommitWithSpecBounded = persist_ops.appendCommitWithSpecBounded;
+    pub const holdsFullPrefix = persist_ops.holdsFullPrefix;
+    pub const fullPrefixEntryId = persist_ops.fullPrefixEntryId;
+    pub const appendSsmOnly = persist_ops.appendSsmOnly;
+    pub const SpecSidecarResult = persist_ops.SpecSidecarResult;
+    pub const specWorkPending = persist_ops.specWorkPending;
+    pub const writeSpecSidecar = persist_ops.writeSpecSidecar;
+    pub const SegPrev = persist_ops.SegPrev;
+    pub const SegResult = persist_ops.SegResult;
+    pub const Growth = kv_disk_types.Growth;
+    pub const specGrowth = kv_disk_types.specGrowth;
+    pub const writeSegments = persist_ops.writeSegments;
+    pub const rowsFrom = persist_ops.rowsFrom;
+    pub const imageHash = persist_ops.imageHash;
+    pub const linkSeg = persist_ops.linkSeg;
+    pub const linkSegFile = persist_ops.linkSegFile;
+    pub const deleteSegFiles = persist_ops.deleteSegFiles;
+    pub const appendSpecTensors = persist_ops.appendSpecTensors;
+    pub const appendSpecArray = persist_ops.appendSpecArray;
+    pub const appendSpecSlice = persist_ops.appendSpecSlice;
+    pub const NamedTensor = persist_ops.NamedTensor;
+    pub const freeNamed = persist_ops.freeNamed;
+    pub const writeChunkFile = persist_ops.writeChunkFile;
+    pub const appendLayerSlices = persist_ops.appendLayerSlices;
+    pub const saveNamed = persist_ops.saveNamed;
+    pub const TensorViews = persist_ops.TensorViews;
+    pub const tensorViews = persist_ops.tensorViews;
+    pub const saveSync = persist_ops.saveSync;
+    pub const appendSlice = persist_ops.appendSlice;
+    pub const MetaPair = persist_ops.MetaPair;
+    pub const no_meta = persist_ops.no_meta;
+    pub const serializeNamed = persist_ops.serializeNamed;
+    pub const encodeNamed = persist_ops.encodeNamed;
+    pub const dataLen = persist_ops.dataLen;
+    pub const SsmPersistResult = persist_ops.SsmPersistResult;
+    pub const growable = persist_ops.growable;
+    pub const pointSegments = persist_ops.pointSegments;
+    pub const grownRows = persist_ops.grownRows;
+    pub const sliceRows = persist_ops.sliceRows;
+    pub const writeGrownSegment = persist_ops.writeGrownSegment;
+    pub const growSegments = persist_ops.growSegments;
+    pub const findCp = persist_ops.findCp;
+    pub const ssmTargetPositions = persist_ops.ssmTargetPositions;
+    pub const StoreTarget = kv_disk_types.StoreTarget;
+    pub const CommitMedia = kv_disk_types.CommitMedia;
+    pub const commitShares = kv_disk_types.commitShares;
+    pub const commitSharesWithChain = kv_disk_types.commitSharesWithChain;
+    pub const selectStoreTarget = persist_ops.selectStoreTarget;
+    pub const ssmWorkPending = persist_ops.ssmWorkPending;
+    pub const persistSsmCheckpoints = persist_ops.persistSsmCheckpoints;
+    pub const writeSsmFile = persist_ops.writeSsmFile;
+    pub const writePoint = persist_ops.writePoint;
+    pub const encodePoint = persist_ops.encodePoint;
+    pub const QsaHistoryResult = kv_disk_types.QsaHistoryResult;
+    pub const deleteSsmFile = index_ops.deleteSsmFile;
+    pub const RingSource = persist_ops.RingSource;
+    pub const ringFileBytes = persist_ops.ringFileBytes;
+    pub const ringRowsAt = persist_ops.ringRowsAt;
+    pub const ringSources = persist_ops.ringSources;
+    pub const ringSourceAt = persist_ops.ringSourceAt;
+    pub const ringTargetPositions = persist_ops.ringTargetPositions;
+    pub const thinRingPositions = persist_ops.thinRingPositions;
+    pub const ringWorkPending = persist_ops.ringWorkPending;
+    pub const ringsEqual = persist_ops.ringsEqual;
+    pub const persistRings = persist_ops.persistRings;
+    pub const writeRingFile = persist_ops.writeRingFile;
+    pub const deleteRingFile = persist_ops.deleteRingFile;
+    pub const heldCap = persist_ops.heldCap;
+    pub const holdsPosition = persist_ops.holdsPosition;
+    pub const heldIndex = index_ops.heldIndex;
+    pub const holdPoint = persist_ops.holdPoint;
+    pub const heldMatchFor = persist_ops.heldMatchFor;
+    pub const heldExtendedBy = persist_ops.heldExtendedBy;
+    pub const dropHeldAt = index_ops.dropHeldAt;
+    pub const dropHeldOf = index_ops.dropHeldOf;
+    pub const unlistPoint = index_ops.unlistPoint;
+    pub const flushHeldAt = persist_ops.flushHeldAt;
+    pub const settleHeld = persist_ops.settleHeld;
+    pub const fitHeld = persist_ops.fitHeld;
+    pub const flushHeld = persist_ops.flushHeld;
+    pub const chunkShareDonor = persist_ops.chunkShareDonor;
+    pub const segmentDonor = persist_ops.segmentDonor;
+    pub const restoredSegmentSource = persist_ops.restoredSegmentSource;
+    pub const ChunkDonor = kv_disk_types.ChunkDonor;
+    pub const restoredSource = persist_ops.restoredSource;
+    pub const linkInheritedChunks = persist_ops.linkInheritedChunks;
+    pub const linkInheritedSegments = persist_ops.linkInheritedSegments;
+    pub const unlinkSegment = persist_ops.unlinkSegment;
+    pub const chunkLanded = persist_ops.chunkLanded;
+    pub const unlinkChunkRange = persist_ops.unlinkChunkRange;
+    pub const bequeathPoint = index_ops.bequeathPoint;
+    pub const sameRowsBelow = index_ops.sameRowsBelow;
+    pub const linkPointInto = index_ops.linkPointInto;
 
     // ── Index, Budget, GC & Scan (kv_disk_index.zig) ──
-    pub const dropPlainRecords = kv_disk_index.dropPlainRecords;
-    pub const harvestWriteFailures = kv_disk_index.harvestWriteFailures;
-    pub const entryIdFromPath = kv_disk_index.entryIdFromPath;
-    pub const holdsPoint = kv_disk_index.holdsPoint;
-    pub const poisonId = kv_disk_index.poisonId;
-    pub const poisonEntry = kv_disk_index.poisonEntry;
-    pub const poisonAll = kv_disk_index.poisonAll;
-    pub const dropPoisonedEntries = kv_disk_index.dropPoisonedEntries;
-    pub const chunkOnDisk = kv_disk_index.chunkOnDisk;
-    pub const entryWholeOnDisk = kv_disk_index.entryWholeOnDisk;
-    pub const entryPoisoned = kv_disk_index.entryPoisoned;
-    pub const drainEntry = kv_disk_index.drainEntry;
-    pub const freeIndexEntryOwned = kv_disk_index.freeIndexEntryOwned;
+    pub const entryWritesPending = index_ops.entryWritesPending;
+    pub const isRestoringEntry = index_ops.isRestoringEntry;
+    pub const restoringPos = index_ops.restoringPos;
+    pub const dropPlainRecords = index_ops.dropPlainRecords;
+    pub const harvestWriteFailures = index_ops.harvestWriteFailures;
+    pub const entryIdFromPath = index_ops.entryIdFromPath;
+    pub const holdsPoint = index_ops.holdsPoint;
+    pub const poisonId = index_ops.poisonId;
+    pub const poisonEntry = index_ops.poisonEntry;
+    pub const poisonAll = index_ops.poisonAll;
+    pub const dropPoisonedEntries = index_ops.dropPoisonedEntries;
+    pub const chunkOnDisk = index_ops.chunkOnDisk;
+    pub const entryWholeOnDisk = index_ops.entryWholeOnDisk;
+    pub const entryPoisoned = index_ops.entryPoisoned;
+    pub const drainEntry = index_ops.drainEntry;
+    pub const freeIndexEntryOwned = index_ops.freeIndexEntryOwned;
     pub const BUDGET_PROBE_TTL_MS = kv_disk_index.BUDGET_PROBE_TTL_MS;
     pub const BUDGET_PROBE_NEAR_CAP_BYTES = kv_disk_index.BUDGET_PROBE_NEAR_CAP_BYTES;
-    pub const refreshDiskBudget = kv_disk_index.refreshDiskBudget;
-    pub const refreshDiskBudgetIfDue = kv_disk_index.refreshDiskBudgetIfDue;
-    pub const sweepSiblings = kv_disk_index.sweepSiblings;
-    pub const claimEntryId = kv_disk_index.claimEntryId;
-    pub const scanSegs = kv_disk_index.scanSegs;
-    pub const invalidateAll = kv_disk_index.invalidateAll;
-    pub const invalidateNewest = kv_disk_index.invalidateNewest;
-    pub const bump = kv_disk_index.bump;
-    pub const removeAt = kv_disk_index.removeAt;
-    pub const bytesFreedByRemoving = kv_disk_index.bytesFreedByRemoving;
-    pub const budgetBytes = kv_disk_index.budgetBytes;
-    pub const thinOffGridPoints = kv_disk_index.thinOffGridPoints;
-    pub const pointGrid = kv_disk_persist.pointGrid;
-    pub const pointGridFor = kv_disk_persist.pointGridFor;
-    pub const dropSuperseded = kv_disk_persist.dropSuperseded;
-    pub const evictionVictim = kv_disk_index.evictionVictim;
-    pub const deleteEntryDir = kv_disk_index.deleteEntryDir;
-    pub const diskBytes = kv_disk_index.diskBytes;
-    pub const enforceBudget = kv_disk_index.enforceBudget;
-    pub const entryCutTarget = kv_disk_index.entryCutTarget;
-    pub const cutBytes = kv_disk_index.cutBytes;
-    pub const cutEntryTo = kv_disk_index.cutEntryTo;
-    pub const deleteCountFreed = kv_disk_index.deleteCountFreed;
-    pub const gcToBudget = kv_disk_index.gcToBudget;
-    pub const writeMeta = kv_disk_index.writeMeta;
+    pub const refreshDiskBudget = index_ops.refreshDiskBudget;
+    pub const refreshDiskBudgetIfDue = index_ops.refreshDiskBudgetIfDue;
+    pub const sweepSiblings = index_ops.sweepSiblings;
+    pub const claimEntryId = index_ops.claimEntryId;
+    pub const scanSegs = index_ops.scanSegs;
+    pub const invalidateAll = index_ops.invalidateAll;
+    pub const invalidateNewest = index_ops.invalidateNewest;
+    pub const bump = index_ops.bump;
+    pub const removeAt = index_ops.removeAt;
+    pub const bytesFreedByRemoving = index_ops.bytesFreedByRemoving;
+    pub const budgetBytes = index_ops.budgetBytes;
+    pub const thinOffGridPoints = index_ops.thinOffGridPoints;
+    pub const pointGrid = index_ops.pointGrid;
+    pub const pointGridFor = index_ops.pointGridFor;
+    pub const dropSuperseded = index_ops.dropSuperseded;
+    pub const evictionVictim = index_ops.evictionVictim;
+    pub const deleteEntryDir = index_ops.deleteEntryDir;
+    pub const diskBytes = index_ops.diskBytes;
+    pub const enforceBudget = index_ops.enforceBudget;
+    pub const entryCutTarget = index_ops.entryCutTarget;
+    pub const cutBytes = index_ops.cutBytes;
+    pub const cutEntryTo = index_ops.cutEntryTo;
+    pub const deleteCountFreed = index_ops.deleteCountFreed;
+    pub const gcToBudget = index_ops.gcToBudget;
+    pub const writeMeta = index_ops.writeMeta;
     pub const metaVersionFor = kv_disk_index.metaVersionFor;
-    pub const renderMeta = kv_disk_index.renderMeta;
-    pub const scan = kv_disk_index.scan;
-    pub const billChunksOnce = kv_disk_index.billChunksOnce;
-    pub const loadEntry = kv_disk_index.loadEntry;
+    pub const renderMeta = index_ops.renderMeta;
+    pub const scan = index_ops.scan;
+    pub const billChunksOnce = index_ops.billChunksOnce;
+    pub const loadEntry = index_ops.loadEntry;
 
     pub const linkInheritedQsa = prefix_arch.disk.linkInheritedQsa;
     pub const loadQsaHistoryFile = prefix_arch.disk.loadQsaHistoryFile;
@@ -860,30 +645,9 @@ pub const DiskTier = struct {
     pub const writeQsaHistoryFile = prefix_arch.disk.writeQsaHistoryFile;
 };
 
-/// Bytes of an entry's files that are never shared: tokens.bin, the SSM checkpoints and the spec sidecar.
-pub fn nonChunkBytes(e: *const IndexEntry) u64 {
-    var n: u64 = @as(u64, e.tokens.len) * 4 + e.spec_bytes;
-    for (e.spec_segs[@min(e.spec_segs_inherited, e.spec_segs.len)..]) |sg| n += sg.bytes;
-    for (e.qsa_segs[@min(e.qsa_segs_inherited, e.qsa_segs.len)..]) |sg| n += sg.bytes;
-    for (e.ssm_bytes) |b| n += b;
-    for (e.grown[@min(e.inherited_grown, e.grown.len)..]) |b| n += b;
-    for (e.rings) |r| n += r.bytes;
-    if (!e.inherited_qsa) n += e.qsa_history_bytes;
-    return n;
-}
-
-pub fn clampAdd(base: u64, delta: i64) u64 {
-    const v: i128 = @as(i128, base) + @as(i128, delta);
-    return if (v < 0) 0 else @intCast(v);
-}
-
-/// Length of the longest common prefix of two token slices.
-pub fn commonPrefixLen(a: []const u32, b: []const u32) usize {
-    const n = @min(a.len, b.len);
-    var i: usize = 0;
-    while (i < n and a[i] == b[i]) : (i += 1) {}
-    return i;
-}
+pub const nonChunkBytes = kv_disk_types.nonChunkBytes;
+pub const clampAdd = kv_disk_types.clampAdd;
+pub const commonPrefixLen = kv_disk_types.commonPrefixLen;
 
 /// Test seam: false makes every commit write all its chunks instead of hard-linking a donor's.
 pub var chunk_share_override: ?bool = null;
