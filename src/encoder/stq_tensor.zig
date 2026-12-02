@@ -35,7 +35,7 @@ pub const Options = struct {
     stq_path: []const u8 = "",
     hessians_path: []const u8 = "",
     rate: format.Rate = .{ .n = 64 },
-    dec: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = null },
+    dec: format.Decode = .{ .codebook = .spec1, .window = .w16, .table = null },
     tile_order: format.TileOrder = .pair_major,
     pin_pass: u32 = encode.default_pin_pass,
     seed: u64 = 0,
@@ -262,7 +262,7 @@ const StqTensorMeta = struct {
     n: u32 = 0,
     codebook: format.Codebook = .spec1,
     table_name: []const u8 = "",
-    window: format.Window = .w15,
+    window: format.Window = .w16,
     tile_order: format.TileOrder = .pair_major,
     transposed: bool = true,
 
@@ -1275,7 +1275,7 @@ test "stq_tensor: quantize (pair_major + pack), verify, and dequantize round-tri
     const src_path = try std.fmt.allocPrint(t.allocator, "{s}/src.safetensors", .{tmp_abs});
     defer t.allocator.free(src_path);
 
-    const spec1_tid = codebook_tables.indexOf("spec1-w15");
+    const spec1_tid = codebook_tables.indexOf("spec1-w16");
     const pair1_tid = codebook_tables.indexOf("pair1-w16-v1");
 
     const cases = [_]struct {
@@ -1285,7 +1285,7 @@ test "stq_tensor: quantize (pair_major + pack), verify, and dequantize round-tri
         order: format.TileOrder,
         max_nmse: f64,
     }{
-        .{ .tag = "spec1_pm", .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1_tid }, .rate = .{ .n = 64 }, .order = .pair_major, .max_nmse = 0.012 },
+        .{ .tag = "spec1_pm", .dec = .{ .codebook = .spec1, .window = .w16, .table = spec1_tid }, .rate = .{ .n = 64 }, .order = .pair_major, .max_nmse = 0.012 },
         .{ .tag = "pair1_pack", .dec = .{ .codebook = .pair1, .window = .w16, .table = pair1_tid }, .rate = .{ .n = 32 }, .order = .pack, .max_nmse = 0.11 },
     };
 
@@ -1373,7 +1373,7 @@ test "stq_tensor: quantize (pair_major + pack), verify, and dequantize round-tri
         .out_path = stq_h_path,
         .hessians_path = h_path,
         .rate = .{ .n = 64 },
-        .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1_tid },
+        .dec = .{ .codebook = .spec1, .window = .w16, .table = spec1_tid },
         .tile_order = .pair_major,
         .pin_pass = 64,
         .min_numel = 1024,

@@ -281,8 +281,8 @@ pub const USAGE =
     \\  --stq <file|dir>        with --verify, the STQ file or directory to check
     \\  --k <K>                 bits per weight, 1.5 to 8 in 0.125 steps (default 4)
     \\  --codebook <name>       spec1 (default), pair1, std1, mcg, mul1 (stq-/exl3- prefix accepted)
-    \\  --codebook-table <name> table name (default: spec1-w15, pair1-w16-v1, or std1)
-    \\  --window <12..16>       trellis window (default 15; 16 for pair1)
+    \\  --codebook-table <name> table name (default: spec1-w16 for K<=4 / spec1-w15 for K>4, pair1-w16-v1, or std1)
+    \\  --window <12..16>       trellis window (default 16 for spec1/pair1; 15 for std1/mcg/mul1)
     \\  --tile-order <order>    pair-major (default, 16 KiB aligned .trellis_pm) or pack (.trellis)
     \\  --pin-pass <16..128>    search pin-pass width (default 64)
     \\  --hessians <file>       optional .safetensors of [in,in] Grams for LDLQ (default: fast H=I)
@@ -399,7 +399,7 @@ fn parseStqArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     var o = Options{ .subcommand = .stq };
     var cb: format.Codebook = .spec1;
     var table: ?*const codebook_tables.Table = null;
-    var win: format.Window = .w15;
+    var win: format.Window = .w16;
     var win_given = false;
     var n: u32 = 64;
     var deq = false;
@@ -534,9 +534,13 @@ fn parseStqArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             if (format.pair1Pair(.{ .n = n }) == null) return error.Pair1RateUnsupported;
             if (table == null) table = codebook_tables.lookup("pair1-w16-v1");
         } else if (cb == .spec1) {
+            if (!win_given) win = if (table) |tb| tb.window else .w16;
             if (table == null) table = codebook_tables.lookup(if (win == .w16 and n <= 64) "spec1-w16" else "spec1-w15");
         } else if (cb == .std1) {
+            if (!win_given) win = .w15;
             if (table == null) table = codebook_tables.lookup("std1");
+        } else {
+            if (!win_given) win = .w15;
         }
         if (table) |tb| {
             if (tb.codebook != cb) return error.CodebookTableMismatch;
@@ -1532,8 +1536,26 @@ test "convert cli: stq parses quantize, dequantize, verify, tile-order, and defa
     try t.expectEqual(format.Codebook.spec1, q.stq.dec.codebook);
     try t.expectEqual(format.TileOrder.pair_major, q.stq.tile_order);
     try t.expectEqual(@as(u32, 64), q.stq.rate.n);
-    try t.expectEqual(format.Window.w15, q.stq.dec.window);
+    try t.expectEqual(format.Window.w16, q.stq.dec.window);
+    try t.expectEqualStrings("spec1-w16", codebook_tables.tables[q.stq.dec.table.?].name);
     try t.expect(q.stq.transpose);
+
+    const q15 = try expectParse(&.{ "stq", "--in", "a", "--out", "b", "--window", "15" });
+    try t.expectEqual(format.Window.w15, q15.stq.dec.window);
+    try t.expectEqualStrings("spec1-w15", codebook_tables.tables[q15.stq.dec.table.?].name);
+
+    const qt15 = try expectParse(&.{ "stq", "--in", "a", "--out", "b", "--codebook-table", "spec1-w15" });
+    try t.expectEqual(format.Window.w15, qt15.stq.dec.window);
+    try t.expectEqualStrings("spec1-w15", codebook_tables.tables[qt15.stq.dec.table.?].name);
+
+    const q6 = try expectParse(&.{ "stq", "--in", "a", "--out", "b", "--k", "6" });
+    try t.expectEqual(@as(u32, 96), q6.stq.rate.n);
+    try t.expectEqual(format.Window.w16, q6.stq.dec.window);
+    try t.expectEqualStrings("spec1-w15", codebook_tables.tables[q6.stq.dec.table.?].name);
+
+    const qmcg = try expectParse(&.{ "stq", "--in", "a", "--out", "b", "--codebook", "mcg" });
+    try t.expectEqual(format.Codebook.mcg, qmcg.stq.dec.codebook);
+    try t.expectEqual(format.Window.w15, qmcg.stq.dec.window);
 
     const p1 = try expectParse(&.{ "stq", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "2", "--tile-order", "pack", "--no-transpose", "--include", "*.weight", "--exclude", "*norm*" });
     try t.expectEqual(format.Codebook.pair1, p1.stq.dec.codebook);
