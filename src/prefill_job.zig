@@ -1401,6 +1401,7 @@ pub fn generate(
         .prompt_tokens = gen.prompt_tokens,
         .completion_tokens = gen.completion_tokens,
         .finish_reason = gen.finish_reason,
+        .finish_details = gen.finish_details,
         .prefill_tps = prefill_tps,
         .decode_tps = decode_tps,
     };

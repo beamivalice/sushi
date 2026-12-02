@@ -165,13 +165,15 @@ const SlotDeps = struct {
 
     pub fn freeSsmEntries(allocator: std.mem.Allocator, model: *model_registry_mod.LoadedModel, entries: []trunk.SSMCacheEntry, on_deinit: bool) void {
         if (on_deinit) {
-            if (model.handle) |h| arch_state.dropGroup(arch_handle.trunk(h), entries);
+            if (model.handle) |h| arch_state.dropGroup(arch_handle.trunk(h), entries) catch |err| {
+                log.err("[scheduler] ssm group drop failed during deinit ({s}) model={s}\n", .{ mlx.settledErrorName(err), model.id });
+            };
         }
         for (entries) |*e| {
             if (on_deinit) trunk.ssmFreeSpecCapture(e);
             trunk.ssm_cache.ssmFreeFixed(e);
-            _ = mlx.mlx_array_free(e.conv_state);
-            _ = mlx.mlx_array_free(e.ssm_state);
+            if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+            if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
             arch_prefix.aux.ssmFreeQsaState(e);
         }
         allocator.free(entries);
@@ -1008,6 +1010,61 @@ pub const Scheduler = struct {
         self.in_flight += 1;
         self.queue_cond.broadcast(self.io);
         return slot;
+    }
+
+    /// Atomically hands `old_slot` (a completed thought-head slot) off to the cleanup queue and
+    /// enqueues its once-only continuation `params` without waiting on `in_flight >= queue_cap`.
+    /// Net change to `in_flight` is zero, preventing queue deadlocks when `queue_cap` requests are
+    /// all in flight while immediately releasing `old_slot`'s GPU state and `live_hold` reservation.
+    pub fn replaceForContinuation(self: *Scheduler, old_slot: *Slot, params: SubmitParams) !*Slot {
+        const cont = self.initSlot(params) catch |err| {
+            if (params.vision_embeddings) |ve| self.orphanVision(ve);
+            if (params.deferred_media) |d| d.deinit();
+            return err;
+        };
+        // The slot may own GPU arrays that only the inference thread frees.
+        errdefer self.abandon(cont);
+
+        self.queue_mu.lockUncancelable(self.io);
+        defer self.queue_mu.unlock(self.io);
+
+        if (self.refusingLocked()) return error.Shutdown;
+        waitPassesOut(self, &old_slot.in_pass);
+        if (self.refusingLocked()) return error.Shutdown;
+
+        try self.prefilling.ensureUnusedCapacity(self.allocator, self.in_flight + 1);
+        cont.request_id = params.request_id orelse self.takeRequestId();
+        try self.pending.append(self.allocator, cont);
+        if (comptime @import("builtin").is_test) {
+            self.submitted_for_test += 1;
+            if (self.end_turn_for_test) |e| if (e.cache_key == params.cache_key) {
+                self.end_turn_for_test = null;
+                cont.max_tokens = @min(cont.max_tokens, e.after);
+                cont.end_turn_at_cap_for_test = true;
+            };
+        }
+
+        // Infallible handoff: detach `old_slot`, remove it from active lists, hand over metrics,
+        // and queue it for cleanup on the inference thread while keeping `in_flight` unchanged.
+        old_slot.detached.store(true, .release);
+        var i: usize = 0;
+        while (i < self.pending.items.len) : (i += 1) {
+            if (self.pending.items[i] == old_slot) {
+                _ = self.pending.orderedRemove(i);
+                break;
+            }
+        }
+        i = 0;
+        while (i < self.decoding.items.len) : (i += 1) {
+            if (self.decoding.items[i] == old_slot) {
+                _ = self.decoding.orderedRemove(i);
+                break;
+            }
+        }
+        slot_outcome.handOver(old_slot);
+        self.pushCleanupLocked(old_slot);
+        self.queue_cond.broadcast(self.io);
+        return cont;
     }
 
     fn abandon(self: *Scheduler, slot: *Slot) void {
@@ -2774,6 +2831,7 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
             }
         }
     };
+    dropSsmGroupsBeforeDeinit(sch, slots);
     deinitSlotsReturningPool(slots);
     const cooler = @import("arch/cooler.zig");
     for (models[0..n]) |c| cooler.rest(c);
@@ -2782,6 +2840,72 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     slot_admission.releaseHoldLocked(sch, freed);
+}
+
+/// Fails and evicts any live decoding slots on `model` whose SSM state was part of a batched
+/// group whose teardown drop/repack failed, so no request can continue with desynchronized state.
+fn evictFailedSsmGroupSlots(sch: *Scheduler, model: *model_registry_mod.LoadedModel, err: anyerror) void {
+    evictFailedSsmGroupSlotsWith(sch, model, err, releaseNativeStateWith);
+}
+
+fn evictFailedSsmGroupSlotsWith(
+    sch: *Scheduler,
+    model: *model_registry_mod.LoadedModel,
+    err: anyerror,
+    comptime release_fn: fn (*Slot, []const u8) void,
+) void {
+    const err_name = mlx.settledErrorName(err);
+    var evicted: [32]*Slot = undefined;
+    while (true) {
+        var n_evicted: usize = 0;
+        {
+            sch.queue_mu.lockUncancelable(sch.io);
+            defer sch.queue_mu.unlock(sch.io);
+            var i: usize = 0;
+            while (i < sch.decoding.items.len and n_evicted < evicted.len) {
+                const live = sch.decoding.items[i];
+                if (live.model == model and live.ssm_entries != null) {
+                    _ = sch.decoding.orderedRemove(i);
+                    // Hold a pass reference across post-unlock finalization so concurrent
+                    // `Scheduler.complete`/`quiesce` waits in `waitPassesOut` until `markError` lands.
+                    _ = live.in_pass.fetchAdd(1, .seq_cst);
+                    evicted[n_evicted] = live;
+                    n_evicted += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if (n_evicted > 0) {
+                if (sch.decoding.items.len == 0) sch.resetJoinedGauge();
+                publishLiveKvResidency(sch);
+            }
+        }
+        if (n_evicted == 0) break;
+        {
+            defer sch.leavePassBatch(evicted[0..n_evicted]);
+            for (evicted[0..n_evicted]) |live| {
+                log.err("[scheduler] evicting decoding slot after ssm group drop failure ({s}) model={s} req={d}\n", .{ err_name, model.id, live.request_id });
+                release_fn(live, "ssm group drop failed");
+                live.markError(err_name);
+            }
+            sch.queue_mu.lockUncancelable(sch.io);
+            publishLiveKvResidency(sch);
+            sch.queue_mu.unlock(sch.io);
+        }
+    }
+}
+
+fn dropSsmGroupsBeforeDeinit(sch: *Scheduler, slots: []const *Slot) void {
+    for (slots) |s| {
+        const entries = s.ssm_entries orelse continue;
+        const h = s.model.handle orelse continue;
+        const turn = arch_handle.turnFor(s.model.handle, s.model.config);
+        defer turn.end();
+        arch_state.dropGroup(arch_handle.trunk(h), entries) catch |err| {
+            log.err("[scheduler] ssm group drop failed on slot teardown ({s}) model={s} req={d}\n", .{ mlx.settledErrorName(err), s.model.id, s.request_id });
+            evictFailedSsmGroupSlots(sch, s.model, err);
+        };
+    }
 }
 
 pub fn cleanupSlot(sch: *Scheduler, s: *Slot) void {
@@ -8461,4 +8585,124 @@ test "Scheduler.init frees load_error_name on startup load refusal" {
         .model_dir = "/nonexistent",
         .no_initial_load = false,
     }, 1));
+}
+
+test "M-21: evictFailedSsmGroupSlots fails and removes affected SSM decoding slots without touching unrelated slots" {
+    const a = testing.allocator;
+    var sch = Scheduler.initForTest(testing.io, a);
+    defer sch.decoding.deinit(a);
+
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    var model_a: LoadedModel = undefined;
+    model_a.id = "qwen-a";
+    model_a.config = &cfg;
+    model_a.handle = null;
+    model_a.prefix_cache = null;
+    var model_b: LoadedModel = undefined;
+    model_b.id = "other-b";
+    model_b.config = &cfg;
+    model_b.handle = null;
+    model_b.prefix_cache = null;
+
+    var dummy_entries = [_]trunk.SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
+    var s_affected = Slot.initForTest(testing.io, a, &model_a);
+    defer if (s_affected.error_code) |c| a.free(c);
+    s_affected.ssm_entries = &dummy_entries;
+    var s_no_ssm = Slot.initForTest(testing.io, a, &model_a);
+    defer if (s_no_ssm.error_code) |c| a.free(c);
+    var s_other = Slot.initForTest(testing.io, a, &model_b);
+    defer if (s_other.error_code) |c| a.free(c);
+    s_other.ssm_entries = &dummy_entries;
+
+    try sch.decoding.appendSlice(a, &.{ &s_affected, &s_no_ssm, &s_other });
+    evictFailedSsmGroupSlots(&sch, &model_a, error.OutOfMemory);
+
+    try testing.expectEqual(@as(usize, 2), sch.decoding.items.len);
+    try testing.expectEqual(&s_no_ssm, sch.decoding.items[0]);
+    try testing.expectEqual(&s_other, sch.decoding.items[1]);
+    try testing.expect(s_affected.error_code != null);
+    try testing.expectEqualStrings("OutOfMemory", s_affected.error_code.?);
+    try testing.expectEqual(@as(u32, 0), s_affected.in_pass.load(.acquire));
+    try testing.expectEqual(@as(?[]const u8, null), s_no_ssm.error_code);
+    try testing.expectEqual(@as(?[]const u8, null), s_other.error_code);
+}
+
+test "M-21: evictFailedSsmGroupSlots holds Slot.in_pass across finalization so complete() waits until markError lands" {
+    const a = testing.allocator;
+    var sch = Scheduler.initForTest(testing.io, a);
+    defer sch.decoding.deinit(a);
+
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    var model_a: LoadedModel = undefined;
+    model_a.id = "qwen-a";
+    model_a.config = &cfg;
+    model_a.handle = null;
+    model_a.prefix_cache = null;
+
+    var dummy_entries = [_]trunk.SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
+    var slot = Slot.initForTest(testing.io, a, &model_a);
+    defer if (slot.error_code) |c| a.free(c);
+    slot.bindCtxForTest();
+    slot.ssm_entries = &dummy_entries;
+    defer _ = sch.popCleanupLocked();
+    try sch.decoding.append(a, &slot);
+
+    const Harness = struct {
+        var sch_ptr: *Scheduler = undefined;
+        var slot_ptr: *Slot = undefined;
+        var entered_release: std.atomic.Value(bool) = .init(false);
+        var completer_done: std.atomic.Value(bool) = .init(false);
+        var finalized_before_complete: bool = false;
+        var saw_error_on_return: bool = false;
+        var timed_out: bool = false;
+        var held_in_pass: u32 = 0;
+
+        fn completer() void {
+            var wait: @import("test_wait.zig").Bounded = .{ .what = "M-21 evictFailedSsmGroupSlots entered_release" };
+            while (!entered_release.load(.acquire)) wait.tick() catch return;
+            sch_ptr.complete(slot_ptr);
+            saw_error_on_return = slot_ptr.error_code != null;
+            completer_done.store(true, .release);
+        }
+
+        fn hookRelease(sl: *Slot, reason: []const u8) void {
+            entered_release.store(true, .release);
+            var wait: @import("test_wait.zig").Bounded = .{ .what = "M-21 evictFailedSsmGroupSlots complete contention" };
+            while (!completer_done.load(.acquire) and sch_ptr.pass_waiters.load(.acquire) == 0) {
+                wait.tick() catch {
+                    timed_out = true;
+                    break;
+                };
+            }
+            held_in_pass = sl.in_pass.load(.acquire);
+            finalized_before_complete = !completer_done.load(.acquire);
+            releaseNativeStateWith(sl, reason);
+        }
+    };
+
+    Harness.sch_ptr = &sch;
+    Harness.slot_ptr = &slot;
+    Harness.entered_release = .init(false);
+    Harness.completer_done = .init(false);
+    Harness.finalized_before_complete = false;
+    Harness.saw_error_on_return = false;
+    Harness.timed_out = false;
+    Harness.held_in_pass = 0;
+
+    var joined = false;
+    const th = try std.Thread.spawn(.{}, Harness.completer, .{});
+    defer if (!joined) th.join();
+
+    evictFailedSsmGroupSlotsWith(&sch, &model_a, error.OutOfMemory, Harness.hookRelease);
+    th.join();
+    joined = true;
+
+    try testing.expect(!Harness.timed_out);
+    try testing.expect(Harness.finalized_before_complete);
+    try testing.expect(Harness.saw_error_on_return);
+    try testing.expectEqual(@as(u32, 1), Harness.held_in_pass);
+    try testing.expectEqual(@as(u32, 0), slot.in_pass.load(.acquire));
+    try testing.expect(slot.isDetached());
+    try testing.expectEqualStrings("OutOfMemory", slot.error_code.?);
+    try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
 }

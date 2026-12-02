@@ -167,8 +167,8 @@ pub fn releaseGroup(t: *Trunk, ctx: *ForwardCtx) !void {
 }
 
 /// The slot whose `entries` these are leaves the batched decode group for good.
-pub fn dropGroup(t: *Trunk, entries: []trunk.SSMCacheEntry) void {
-    trunkHook("dropGroup", .{ t, entries });
+pub fn dropGroup(t: *Trunk, entries: []trunk.SSMCacheEntry) !void {
+    try trunkHookTry("dropGroup", .{ t, entries });
 }
 
 /// Fills what a forward over lazy ids left for the host (`ForwardCtx.lazy_ids`), syncing on the ids.

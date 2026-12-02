@@ -33,6 +33,10 @@ pub fn shouldParseToolCalls(finish_details: ?[]const u8) bool {
 pub const thought_continued = "continued_after_thought";
 /// The continuation then stopped on a repetition loop.
 pub const thought_loop = "repetition_loop_after_thought";
+/// Generation ended because the `--timeout` stall clock expired with no token progress.
+pub const timeout_details = "timeout";
+/// A thought continuation ended because the `--timeout` stall clock expired.
+pub const thought_timeout = "timeout_after_thought";
 
 /// Why a reply whose turn ended inside its thought was not continued.
 pub const ThoughtKept = enum {
@@ -61,17 +65,19 @@ pub const ThoughtKept = enum {
 pub fn thoughtDetailsJson(details: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, details, thought_continued)) return "{\"type\":\"continued_after_thought\",\"message\":\"continued after the thought ended the turn\"}";
     if (std.mem.eql(u8, details, thought_loop)) return "{\"type\":\"repetition_loop\",\"continued_after_thought\":true}";
+    if (std.mem.eql(u8, details, timeout_details)) return "{\"type\":\"timeout\"}";
+    if (std.mem.eql(u8, details, thought_timeout)) return "{\"type\":\"timeout\",\"continued_after_thought\":true}";
     inline for (comptime std.enums.values(ThoughtKept)) |k| {
         if (std.mem.eql(u8, details, k.details())) return "{\"type\":\"thought_ended_turn\",\"not_continued\":\"" ++ @tagName(k) ++ "\"}";
     }
     return null;
 }
 
-/// The thought's details object as a field named `key`, with its leading comma, or "" when `details` names none: the
-/// surfaces whose finish carries no `finish_details` (Anthropic's `stop_details`, the Responses object).
+/// The thought's or timeout's details object as a field named `key`, with its leading comma, or "" when `details`
+/// names none: the surfaces whose finish carries no `finish_details` (Anthropic's `stop_details`, the Responses object).
 pub fn thoughtDetailsField(comptime key: []const u8, details: ?[]const u8) []const u8 {
     const d = details orelse return "";
-    inline for ([_][]const u8{ thought_continued, thought_loop } ++ kept_details) |v| {
+    inline for ([_][]const u8{ thought_continued, thought_loop, timeout_details, thought_timeout } ++ kept_details) |v| {
         if (std.mem.eql(u8, d, v)) return ",\"" ++ key ++ "\":" ++ comptime thoughtDetailsJson(v).?;
     }
     return "";
@@ -2106,4 +2112,23 @@ test "closed thought quoting an opener never fabricates or hides declined bare c
             try testing.expectEqualStrings("A\nB", split.content);
         }
     }
+}
+
+test "L-84: thoughtDetailsField emits timeout for Anthropic stop_details and Responses finish_details" {
+    try testing.expectEqualStrings(
+        ",\"stop_details\":{\"type\":\"timeout\"}",
+        thoughtDetailsField("stop_details", "timeout"),
+    );
+    try testing.expectEqualStrings(
+        ",\"finish_details\":{\"type\":\"timeout\"}",
+        thoughtDetailsField("finish_details", "timeout"),
+    );
+    try testing.expectEqualStrings(
+        ",\"stop_details\":{\"type\":\"timeout\",\"continued_after_thought\":true}",
+        thoughtDetailsField("stop_details", "timeout_after_thought"),
+    );
+    try testing.expectEqualStrings(
+        ",\"finish_details\":{\"type\":\"timeout\",\"continued_after_thought\":true}",
+        thoughtDetailsField("finish_details", "timeout_after_thought"),
+    );
 }

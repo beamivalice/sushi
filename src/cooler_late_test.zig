@@ -79,7 +79,7 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
     // 2. Widest chunk and past-budget sparse-indexer checks (when the arch has an indexer budget).
     const budget: usize = cooler.config.indexer_budget;
     if (budget > 0) {
-        const depth_cap = mtp_policy.mtpDepthCapForProfile(0, true, .generic);
+        const depth_cap = mtp_policy.mtpDepthCapForSurface(0, true, .generic);
         const widest = @min(@max(depth_cap, mtp_policy.mtpLookupDraftCap(&cooler.config)), mtp_policy.mtpVerifyDraftsMax(&cooler.config));
         // A chunk of 4096 rows is what a short prompt's request takes; a cycle of 61 tokens is what prompt lookup drafts.
         const wide = try a.alloc(u32, 4097);

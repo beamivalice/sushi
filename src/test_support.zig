@@ -184,7 +184,9 @@ pub const Exl3MoeHarness = struct {
 /// A hand-built Trunk with its config and arch state defined, which every arch dispatch reads; every other field is
 /// undefined, so a test sets what its code path reads. `arch_handle.fixtureHandle` stamps the arch.
 pub fn testTrunk(model_type: []const u8) Trunk {
+    const arch_registry = @import("arch/registry.zig");
     var xfm: Trunk = undefined;
+    xfm.arch = arch_registry.ofModelType(model_type) orelse arch_registry.default orelse std.meta.tags(arch_registry.Tag)[0];
     xfm.config = .{ .model_type = model_type };
     xfm.arch_state = .{};
     return xfm;
