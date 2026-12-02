@@ -213,7 +213,7 @@ pub fn serverRamAsk() prefix_policy.RamCacheAsk {
 /// `server.prefix_cache_disk_gb` > default auto 20 GiB cap).
 pub fn diskCacheAsk(config: *const model_mod.ModelConfig) prefix_policy.DiskCacheAsk {
     if (server_state.prefix_cache_disk_flag) |f| return f;
-    if (config.overrides.prefix_cache_disk_gb) |gb| {
+    if (config.prefix_cache.modelDiskGbOr(config.overrides.prefix_cache_disk_gb)) |gb| {
         return .{
             .mode = if (gb == 0) .off else .cap,
             .bytes = @as(u64, gb) << 30,
@@ -246,7 +246,10 @@ pub fn prefixCachePlan(config: *const model_mod.ModelConfig) prefix_policy.Prefi
 
 /// Stamps the resolved per-model prefix-cache plan onto `config.prefix_cache`.
 pub fn resolvePrefixCache(config: *model_mod.ModelConfig) void {
-    config.prefix_cache.plan = prefixCachePlan(config);
+    config.prefix_cache.setModelDiskGb(config.overrides.prefix_cache_disk_gb);
+    const plan = prefixCachePlan(config);
+    config.prefix_cache.plan = plan;
+    config.prefix_cache.setDiskAsk(plan.disk);
     config.prefix_cache.stamped = true;
 }
 
@@ -519,9 +522,16 @@ test "settings precedence: prefix_cache_disk and prefix_cache_mem obey flag > mo
     cfg.overrides.prefix_cache_mem_tenths = 80; // 8.0 GiB
     resolvePrefixCache(&cfg);
     try testing.expect(cfg.prefix_cache.stamped);
-    try testing.expectEqual(@as(u64, 12) << 30, cfg.prefix_cache.plan.disk.bytes);
+    try testing.expectEqual(@as(u64, 12) << 30, cfg.prefix_cache.diskAsk().bytes);
     try testing.expectEqual(@as(u64, 8) << 30, cfg.prefix_cache.plan.ram.bytes);
     try testing.expect(cfg.prefix_cache.plan.ram.enabled);
+    // Live atomic override updates diskCacheAsk without mutating load-time cfg.overrides.
+    cfg.prefix_cache.setModelDiskGb(5);
+    try testing.expectEqual(@as(u64, 5) << 30, diskCacheAsk(&cfg).bytes);
+    try testing.expectEqual(@as(?u32, 12), cfg.overrides.prefix_cache_disk_gb);
+    cfg.prefix_cache.setModelDiskGb(null);
+    try testing.expectEqual(.off, diskCacheAsk(&cfg).mode);
+    try testing.expectEqual(.server_key, diskCacheAsk(&cfg).source);
 
     // 5. CLI flags outrank both model keys and server keys.
     server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };

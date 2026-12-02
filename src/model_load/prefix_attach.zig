@@ -240,11 +240,14 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
 pub fn rearmDiskTier(allocator: std.mem.Allocator, io: std.Io, entry: *LoadedModel, p: CacheAttach, why: []const u8) bool {
     const config = entry.config orelse return false;
     if (!config.prefix_cache.diskDeclined()) return false;
-    if (config.prefix_cache.stamped and config.overrides.prefix_cache_disk_gb == null) {
-        config.prefix_cache.plan.disk = settings_resolve.diskCacheAsk(config);
+    if (config.prefix_cache.stamped) {
+        config.prefix_cache.setDiskAsk(settings_resolve.diskCacheAsk(config));
     }
     const ask = bills_policy.diskAskFor(config);
-    if (!ask.enabled()) return false;
+    if (!ask.enabled()) {
+        config.prefix_cache.setDiskDeclined(false);
+        return false;
+    }
     if (!ask.explicit()) {
         const base = disk_placement.defaultBaseDir(allocator) catch return false;
         defer allocator.free(base);
@@ -307,18 +310,20 @@ const AttachFixture = struct {
     }
 
     fn setPlan(self: *AttachFixture, ram_enabled: bool, ram_bytes: u64, disk_bytes: u64) void {
+        const disk_ask: @import("../prefix_policy.zig").DiskCacheAsk = .{
+            .mode = if (disk_bytes == 0) .off else .cap,
+            .bytes = disk_bytes,
+            .source = .flag,
+        };
         self.config.prefix_cache.plan = .{
-            .disk = .{
-                .mode = if (disk_bytes == 0) .off else .cap,
-                .bytes = disk_bytes,
-                .source = .flag,
-            },
+            .disk = disk_ask,
             .ram = .{
                 .enabled = ram_enabled,
                 .bytes = ram_bytes,
                 .source = if (ram_enabled) .flag else .default,
             },
         };
+        self.config.prefix_cache.setDiskAsk(disk_ask);
         self.config.prefix_cache.stamped = true;
     }
 };
@@ -509,10 +514,12 @@ const RoomProbe = struct {
 
 /// A load that declined its SSD tier (the resolver refused), with a volume probe of `free`.
 fn declinedFixture(f: *AttachFixture, ram: bool, ram_bytes: u64, free: u64) !CacheAttach {
+    const disk_ask: @import("../prefix_policy.zig").DiskCacheAsk = .{ .mode = .auto, .bytes = 1 << 30, .source = .default };
     f.config.prefix_cache.plan = .{
-        .disk = .{ .mode = .auto, .bytes = 1 << 30, .source = .default },
+        .disk = disk_ask,
         .ram = .{ .enabled = ram, .bytes = ram_bytes, .source = if (ram) .flag else .default },
     };
+    f.config.prefix_cache.setDiskAsk(disk_ask);
     f.config.prefix_cache.stamped = true;
     var s = AttachFixture.settings();
     s.disk_resolver = RoomProbe.refuse;
@@ -559,7 +566,7 @@ test "rearmDiskTier: a declined SSD tier stays off without room above the reserv
     try testing.expect(!rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
 }
 
-test "rearmDiskTier: an SSD size named in settings arms a declined tier on a full volume, a size of zero does not" {
+test "rearmDiskTier: an SSD size named in settings arms a declined tier on a full volume, a size of zero clears decline without arming" {
     const saved_disk_flag = server_state.prefix_cache_disk_flag;
     const saved_srv_disk = server_state.serverDiskCacheGb();
     defer {
@@ -569,20 +576,32 @@ test "rearmDiskTier: an SSD size named in settings arms a declined tier on a ful
     server_state.prefix_cache_disk_flag = null;
     server_state.setServerDiskCacheGb(null);
 
-    var f: AttachFixture = undefined;
-    try f.init();
-    defer f.deinit();
-    const s = try declinedFixture(&f, false, 0, 0);
-    try testing.expect(!rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
+    {
+        var f: AttachFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const s = try declinedFixture(&f, false, 0, 0);
+        try testing.expect(!rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
+        try testing.expect(f.config.prefix_cache.diskDeclined());
 
-    server_state.setServerDiskCacheGb(0);
-    try testing.expect(!rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
-    try testing.expect(f.config.prefix_cache.diskDeclined());
+        server_state.setServerDiskCacheGb(0);
+        try testing.expect(!rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
+        try testing.expect(!f.config.prefix_cache.diskDeclined());
+        try testing.expect(!bills_policy.diskAskFor(&f.config).enabled());
+        try testing.expect(f.entry.prefix_cache == null);
+    }
 
-    server_state.setServerDiskCacheGb(2);
-    try testing.expect(rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
-    try testing.expect(!f.config.prefix_cache.diskDeclined());
-    try testing.expectEqual(@as(u64, 2 << 30), f.entry.prefix_cache.?.disk.?.max_bytes);
+    {
+        server_state.setServerDiskCacheGb(null);
+        var f: AttachFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const s = try declinedFixture(&f, false, 0, 0);
+        server_state.setServerDiskCacheGb(2);
+        try testing.expect(rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
+        try testing.expect(!f.config.prefix_cache.diskDeclined());
+        try testing.expectEqual(@as(u64, 2 << 30), f.entry.prefix_cache.?.disk.?.max_bytes);
+    }
 }
 
 test "rearmDiskTier: a RAM cache the load built keeps its object and entries when the tier joins it" {
@@ -668,4 +687,89 @@ test "attachPrefixCache: hy4flash keeps disk_checkpoint_cap 160, min_span_recenc
     try testing.expectEqual(trunk.ThinPolicy.min_span_recency, hc.cp_thin);
     try testing.expectEqual(trunk.ThinPolicy.min_span_recency, hc.disk.?.cp_thin);
     try testing.expectEqual(@as(usize, 160), hc.disk.?.ssm_max_per_entry);
+}
+
+test "rearmDiskTier: per-model prefix_cache_disk_gb arms a declined auto tier on a full volume, and lowering or disabling a declined explicit cap stops retrying the old cap" {
+    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_srv_disk = server_state.serverDiskCacheGb();
+    defer {
+        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.setServerDiskCacheGb(saved_srv_disk);
+    }
+    server_state.prefix_cache_disk_flag = null;
+    server_state.setServerDiskCacheGb(null);
+
+    // (a) Declined .auto model on a full volume given explicit per-model 4 GiB now arms cleanly.
+    {
+        var f: AttachFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const s = try declinedFixture(&f, false, 0, 0);
+        try testing.expect(!rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
+        f.config.prefix_cache.setModelDiskGb(4);
+        try testing.expect(rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
+        try testing.expect(!f.config.prefix_cache.diskDeclined());
+        try testing.expectEqual(@as(u64, 4 << 30), f.entry.prefix_cache.?.disk.?.max_bytes);
+        try testing.expectEqual(@as(u64, 4 << 30), bills_policy.diskAskFor(&f.config).bytes);
+    }
+
+    // (b1) Declined explicit 500 GiB model lowered to 5 GiB re-resolves and arms at 5 GiB instead of retrying 500 GiB.
+    const CapGate = struct {
+        var calls: u32 = 0;
+        var last_bytes: u64 = 0;
+        fn resolve(cfg: *ModelConfig, _: []const u8, _: u64, _: bool) ?disk_placement.DefaultDiskBudget {
+            calls += 1;
+            const ask = bills_policy.diskAskFor(cfg);
+            last_bytes = ask.bytes;
+            if (ask.bytes > (10 << 30)) return null;
+            return .{ .bytes = ask.bytes, .bound = .flag, .cap = ask.bytes };
+        }
+    };
+    {
+        CapGate.calls = 0;
+        CapGate.last_bytes = 0;
+        var f: AttachFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        f.config.overrides.prefix_cache_disk_gb = 500;
+        settings_resolve.resolvePrefixCache(&f.config);
+        var s = AttachFixture.settings();
+        s.disk_resolver = CapGate.resolve;
+        attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
+        try testing.expect(f.config.prefix_cache.diskDeclined());
+        try testing.expectEqual(@as(u64, 500 << 30), CapGate.last_bytes);
+
+        f.config.prefix_cache.setModelDiskGb(5);
+        try testing.expect(rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
+        try testing.expect(!f.config.prefix_cache.diskDeclined());
+        try testing.expectEqual(@as(u64, 5 << 30), CapGate.last_bytes);
+        try testing.expectEqual(@as(u64, 5 << 30), f.entry.prefix_cache.?.disk.?.max_bytes);
+        // Load-time override stays immutable while live atomic override carries 5 GiB.
+        try testing.expectEqual(@as(?u32, 500), f.config.overrides.prefix_cache_disk_gb);
+        try testing.expectEqual(@as(?u32, 5), f.config.prefix_cache.modelDiskGbOr(f.config.overrides.prefix_cache_disk_gb));
+    }
+
+    // (b2) Declined explicit 500 GiB model set to 0 clears disk_declined and stops retrying 500 GiB.
+    {
+        CapGate.calls = 0;
+        CapGate.last_bytes = 0;
+        var f: AttachFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        f.config.overrides.prefix_cache_disk_gb = 500;
+        settings_resolve.resolvePrefixCache(&f.config);
+        var s = AttachFixture.settings();
+        s.disk_resolver = CapGate.resolve;
+        attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
+        try testing.expect(f.config.prefix_cache.diskDeclined());
+        const calls_after_load = CapGate.calls;
+
+        f.config.prefix_cache.setModelDiskGb(0);
+        try testing.expect(!rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
+        try testing.expect(!f.config.prefix_cache.diskDeclined());
+        try testing.expect(!bills_policy.diskAskFor(&f.config).enabled());
+        try testing.expectEqual(calls_after_load, CapGate.calls);
+        try testing.expect(!rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
+        try testing.expectEqual(calls_after_load, CapGate.calls);
+    }
 }

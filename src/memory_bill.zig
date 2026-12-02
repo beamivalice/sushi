@@ -606,6 +606,8 @@ const ScopedGlobals = struct {
     mtp: ?bool,
     prefix_disk_flag: ?prefix_policy.DiskCacheAsk,
     prefix_mem_flag: ?prefix_policy.RamCacheAsk,
+    server_disk_gb: ?u32,
+    server_ram_tenths: ?u32,
     chunk_max: ?u32,
     chunk_min: ?u32,
     mtp_kv: bool,
@@ -628,6 +630,8 @@ const ScopedGlobals = struct {
             .mtp = server_state.configured_mtp,
             .prefix_disk_flag = server_state.prefix_cache_disk_flag,
             .prefix_mem_flag = server_state.prefix_cache_mem_flag,
+            .server_disk_gb = server_state.serverDiskCacheGb(),
+            .server_ram_tenths = server_state.serverRamCacheTenths(),
             .chunk_max = settings_resolve.launch.prefill_chunk_max,
             .chunk_min = settings_resolve.launch.prefill_chunk_min,
             .mtp_kv = trunk_mod.Trunk.mtp_head_kv_quant_flag,
@@ -643,6 +647,8 @@ const ScopedGlobals = struct {
             .arch = arch_memory_bill.saveGlobals(),
         };
         log.setLevel(.err);
+        server_state.setServerDiskCacheGb(null);
+        server_state.setServerRamCacheTenths(null);
         bills_machine.static_ceiling_override = machine.working_set_bytes;
         bills_machine.wired_limit_mb_override = if (machine.wired_limit_declared_bytes) |w| w >> 20 else 0;
         bills_machine.wired_floor_logged.store(true, .monotonic);
@@ -659,6 +665,8 @@ const ScopedGlobals = struct {
         server_state.configured_mtp = self.mtp;
         server_state.prefix_cache_disk_flag = self.prefix_disk_flag;
         server_state.prefix_cache_mem_flag = self.prefix_mem_flag;
+        server_state.setServerDiskCacheGb(self.server_disk_gb);
+        server_state.setServerRamCacheTenths(self.server_ram_tenths);
         settings_resolve.launch.prefill_chunk_max = self.chunk_max;
         settings_resolve.launch.prefill_chunk_min = self.chunk_min;
         trunk_mod.Trunk.mtp_head_kv_quant_flag = self.mtp_kv;

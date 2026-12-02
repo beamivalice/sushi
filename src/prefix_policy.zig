@@ -46,7 +46,9 @@ pub fn parseSizeArg(s: []const u8) error{InvalidSize}!u64 {
 /// Resolved SSD prefix-cache ask for one model (`--prefix-cache-disk` > `<model>.prefix_cache_disk_gb` >
 /// `server.prefix_cache_disk_gb` > auto 20 GiB cap).
 pub const DiskCacheAsk = struct {
-    mode: enum { auto, off, cap } = .auto,
+    pub const Mode = enum { auto, off, cap };
+
+    mode: Mode = .auto,
     bytes: u64 = DEFAULT_DISK_CAP,
     source: TierSource = .default,
 
@@ -98,9 +100,17 @@ pub const PrefixCachePlan = struct {
 };
 
 /// Per-model prefix-cache policy and runtime state stamped onto `ModelConfig`.
-/// Fields read across threads (`/props` on connection threads while the inference thread attaches
-/// or re-clamps) use monotonic atomic accessors so struct copies remain trivial and race-free.
+/// Fields mutated live across threads (`/props`, `/v1/settings`, bills, `set_cap`, and `rearmDiskTier`)
+/// use atomic accessors so `plan` and `ModelConfig.overrides` stay immutable after load and live
+/// updates never tear or data-race.
 pub const PrefixCacheState = struct {
+    /// Sentinel: live per-model `prefix_cache_disk_gb` has not been published via `setModelDiskGb`;
+    /// readers fall back to the immutable load-time `config.overrides.prefix_cache_disk_gb`.
+    const model_disk_uninit: u32 = std.math.maxInt(u32);
+    /// Sentinel: live per-model `prefix_cache_disk_gb` was explicitly set/cleared to `null` (inherit).
+    const model_disk_none: u32 = std.math.maxInt(u32) - 1;
+
+    /// Load-time stamped plan (immutable once published to the registry).
     plan: PrefixCachePlan = .{},
     /// True once `settings_resolve.resolvePrefixCache` stamped `plan` for this load.
     stamped: bool = false,
@@ -114,6 +124,124 @@ pub const PrefixCacheState = struct {
     resolved_ram_bytes: u64 = 0,
     /// True once `attachPrefixCache` activates snapshot RAM or seat-RAM on this model.
     ram_active: bool = false,
+    /// Sequence counter for torn-free cross-thread `setDiskAsk` / `diskAsk` updates.
+    /// 0 = never published live (fall back to load-time `plan.disk`); odd = write in progress;
+    /// even non-zero = consistent snapshot in `disk_live_bytes` + `disk_live_meta`.
+    disk_seq: u32 = 0,
+    /// Live SSD ask byte budget paired with `disk_live_meta` under `disk_seq`.
+    disk_live_bytes: u64 = 0,
+    /// Packed `(mode << 2) | source` for the live SSD ask paired with `disk_live_bytes`.
+    disk_live_meta: u8 = 0,
+    /// Atomic live per-model `prefix_cache_disk_gb` override (`model_disk_uninit` = fall back to
+    /// load-time override, `model_disk_none` = explicit `null` inherit, else GiB cap).
+    model_disk_gb: u32 = model_disk_uninit,
+
+    fn encodeDiskMeta(ask: DiskCacheAsk) u8 {
+        const m: u8 = switch (ask.mode) {
+            .auto => 0,
+            .off => 1,
+            .cap => 2,
+        };
+        const s: u8 = switch (ask.source) {
+            .flag => 0,
+            .model_key => 1,
+            .server_key => 2,
+            .default => 3,
+        };
+        return (m << 2) | s;
+    }
+
+    fn decodeDiskMeta(meta: u8, bytes: u64) DiskCacheAsk {
+        const mode: DiskCacheAsk.Mode = switch ((meta >> 2) & 0x3) {
+            0 => .auto,
+            1 => .off,
+            else => .cap,
+        };
+        const source: TierSource = switch (meta & 0x3) {
+            0 => .flag,
+            1 => .model_key,
+            2 => .server_key,
+            else => .default,
+        };
+        return .{ .mode = mode, .bytes = bytes, .source = source };
+    }
+
+    /// Publishes an updated SSD ask atomically without mutating load-time `plan.disk`.
+    pub fn setDiskAsk(self: *PrefixCacheState, ask: DiskCacheAsk) void {
+        var seq = @atomicLoad(u32, &self.disk_seq, .seq_cst);
+        while (true) {
+            if (seq & 1 == 1) {
+                std.atomic.spinLoopHint();
+                seq = @atomicLoad(u32, &self.disk_seq, .seq_cst);
+                continue;
+            }
+            if (@cmpxchgWeak(u32, &self.disk_seq, seq, seq +% 1, .seq_cst, .seq_cst)) |cur| {
+                seq = cur;
+                continue;
+            }
+            break;
+        }
+        @atomicStore(u64, &self.disk_live_bytes, ask.bytes, .seq_cst);
+        @atomicStore(u8, &self.disk_live_meta, encodeDiskMeta(ask), .seq_cst);
+        const next_even = seq +% 2;
+        @atomicStore(u32, &self.disk_seq, if (next_even == 0) 2 else next_even, .seq_cst);
+    }
+
+    /// Reads the live SSD ask atomically, falling back to load-time `plan.disk` before any live publish.
+    pub fn diskAsk(self: *const PrefixCacheState) DiskCacheAsk {
+        while (true) {
+            const before = @atomicLoad(u32, &self.disk_seq, .seq_cst);
+            if (before == 0) return self.plan.disk;
+            if (before & 1 == 1) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            const bytes = @atomicLoad(u64, &self.disk_live_bytes, .seq_cst);
+            const meta = @atomicLoad(u8, &self.disk_live_meta, .seq_cst);
+            if (@atomicLoad(u32, &self.disk_seq, .seq_cst) == before) {
+                return decodeDiskMeta(meta, bytes);
+            }
+        }
+    }
+
+    /// Atomically publishes this model's live `prefix_cache_disk_gb` override (`null` = inherit server/default).
+    pub fn setModelDiskGb(self: *PrefixCacheState, gb: ?u32) void {
+        const encoded: u32 = if (gb) |v| blk: {
+            std.debug.assert(v < model_disk_none);
+            break :blk v;
+        } else model_disk_none;
+        @atomicStore(u32, &self.model_disk_gb, encoded, .release);
+    }
+
+    /// Atomically reads this model's live `prefix_cache_disk_gb` override if published, falling back
+    /// to the immutable load-time `fallback` (`config.overrides.prefix_cache_disk_gb`) otherwise.
+    pub fn modelDiskGbOr(self: *const PrefixCacheState, fallback: ?u32) ?u32 {
+        const v = @atomicLoad(u32, &self.model_disk_gb, .acquire);
+        if (v == model_disk_uninit) return fallback;
+        if (v == model_disk_none) return null;
+        return v;
+    }
+
+    /// Returns a race-free value snapshot of every field via atomic loads (for copying `ModelConfig`
+    /// on connection threads without racing against live inference-thread mutations).
+    pub fn snapshot(self: *const PrefixCacheState) PrefixCacheState {
+        const live_disk = self.diskAsk();
+        const ram_res = self.hasResolvedRamBytes();
+        const ram_bytes = if (ram_res) self.resolvedRamBytes() else 0;
+        const model_gb_raw = @atomicLoad(u32, &self.model_disk_gb, .acquire);
+        return .{
+            .plan = .{ .disk = live_disk, .ram = self.plan.ram },
+            .stamped = self.stamped,
+            .disk_declined = self.diskDeclined(),
+            .ram_resolved = ram_res,
+            .resolved_ram_bytes = ram_bytes,
+            .ram_active = self.isRamActive(),
+            .disk_seq = 0,
+            .disk_live_bytes = 0,
+            .disk_live_meta = 0,
+            .model_disk_gb = model_gb_raw,
+        };
+    }
 
     pub fn diskDeclined(self: *const PrefixCacheState) bool {
         return @atomicLoad(bool, &self.disk_declined, .monotonic);
@@ -896,4 +1024,112 @@ test "respelling: a mismatch at token 0 stops within one step without pre-scanni
     r_bound[respell_step + 1] = 1;
     const mb = try respellMatch(a, &p_bound, &r_bound, TestWords.speller);
     try t.expectEqual(Respelled{ .record = r_bound.len, .prompt = p_bound.len, .changed = true }, mb);
+}
+
+test "PrefixCacheState: atomic diskAsk, modelDiskGbOr, and snapshot stay torn-free across threads" {
+    const t = std.testing;
+    // 1. Sequential round-trip + fallback + wraparound edge cases.
+    var st: PrefixCacheState = .{
+        .plan = .{
+            .disk = .{ .mode = .cap, .bytes = 7 << 30, .source = .model_key },
+            .ram = .{ .enabled = true, .bytes = 2 << 30, .source = .server_key },
+        },
+        .stamped = true,
+    };
+    // Before any live publish, diskAsk() falls back to load-time plan.disk and modelDiskGbOr falls back to fallback.
+    try t.expectEqual(DiskCacheAsk{ .mode = .cap, .bytes = 7 << 30, .source = .model_key }, st.diskAsk());
+    try t.expectEqual(@as(?u32, 7), st.modelDiskGbOr(7));
+    try t.expectEqual(@as(?u32, null), st.modelDiskGbOr(null));
+
+    // Explicit live null overrides a non-null load-time fallback; explicit 0 and positive caps round-trip cleanly.
+    st.setModelDiskGb(null);
+    try t.expectEqual(@as(?u32, null), st.modelDiskGbOr(7));
+    st.setModelDiskGb(0);
+    try t.expectEqual(@as(?u32, 0), st.modelDiskGbOr(7));
+    st.setModelDiskGb(12);
+    try t.expectEqual(@as(?u32, 12), st.modelDiskGbOr(null));
+
+    // setDiskAsk updates live ask without mutating load-time plan.disk, including across u32 wraparound.
+    const next_ask: DiskCacheAsk = .{ .mode = .off, .bytes = 0, .source = .server_key };
+    st.setDiskAsk(next_ask);
+    try t.expectEqual(next_ask, st.diskAsk());
+    try t.expectEqual(@as(u64, 7 << 30), st.plan.disk.bytes);
+    st.disk_seq = std.math.maxInt(u32) - 1;
+    const wrapped_ask: DiskCacheAsk = .{ .mode = .cap, .bytes = 9 << 30, .source = .flag };
+    st.setDiskAsk(wrapped_ask);
+    try t.expectEqual(@as(u32, 2), st.disk_seq);
+    try t.expectEqual(wrapped_ask, st.diskAsk());
+
+    // Snapshot captures live atomic fields into a clean standalone copy.
+    st.setDiskDeclined(true);
+    st.setResolvedRamBytes(1 << 30);
+    st.setRamActive(true);
+    const snap = st.snapshot();
+    try t.expectEqual(wrapped_ask, snap.diskAsk());
+    try t.expectEqual(@as(?u32, 12), snap.modelDiskGbOr(null));
+    try t.expect(snap.diskDeclined());
+    try t.expect(snap.hasResolvedRamBytes());
+    try t.expectEqual(@as(u64, 1 << 30), snap.resolvedRamBytes());
+    try t.expect(snap.isRamActive());
+
+    // 2. Concurrent multi-thread stress: distinct (mode, bytes, source) tuples must never tear.
+    const asks = [_]DiskCacheAsk{
+        .{ .mode = .auto, .bytes = DEFAULT_DISK_CAP, .source = .default },
+        .{ .mode = .off, .bytes = 0, .source = .model_key },
+        .{ .mode = .cap, .bytes = 0x1234_5678_9abc_def0, .source = .flag },
+        .{ .mode = .cap, .bytes = 5 << 30, .source = .server_key },
+    };
+    const overrides = [_]?u32{ null, 0, 4, 500 };
+
+    var shared: PrefixCacheState = .{ .stamped = true };
+    var started = std.atomic.Value(u32).init(0);
+    var stop = std.atomic.Value(bool).init(false);
+    var torn = std.atomic.Value(u32).init(0);
+
+    const Writer = struct {
+        fn run(s: *PrefixCacheState, ready: *std.atomic.Value(u32), done: *const std.atomic.Value(bool), seed: usize) void {
+            _ = ready.fetchAdd(1, .release);
+            var i: usize = seed;
+            while (!done.load(.acquire)) : (i +%= 1) {
+                s.setDiskAsk(asks[i % asks.len]);
+                s.setModelDiskGb(overrides[i % overrides.len]);
+                s.setDiskDeclined((i & 1) == 0);
+                s.setResolvedRamBytes(@as(u64, @intCast((i % 8) + 1)) << 20);
+                s.setRamActive((i & 2) != 0);
+            }
+        }
+    };
+    const Reader = struct {
+        fn validAsk(a: DiskCacheAsk) bool {
+            for (asks) |want| {
+                if (a.mode == want.mode and a.bytes == want.bytes and a.source == want.source) return true;
+            }
+            return false;
+        }
+        fn validOverride(v: ?u32) bool {
+            for (overrides) |want| if (v == want) return true;
+            return false;
+        }
+        fn run(s: *const PrefixCacheState, bad: *std.atomic.Value(u32)) void {
+            for (0..20_000) |_| {
+                if (!validAsk(s.diskAsk())) _ = bad.fetchAdd(1, .monotonic);
+                if (!validOverride(s.modelDiskGbOr(null))) _ = bad.fetchAdd(1, .monotonic);
+                const snap_i = s.snapshot();
+                if (!validAsk(snap_i.diskAsk())) _ = bad.fetchAdd(1, .monotonic);
+                if (!validOverride(snap_i.modelDiskGbOr(null))) _ = bad.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    const w1 = try std.Thread.spawn(.{}, Writer.run, .{ &shared, &started, &stop, 0 });
+    const w2 = try std.Thread.spawn(.{}, Writer.run, .{ &shared, &started, &stop, 2 });
+    while (started.load(.acquire) < 2) std.atomic.spinLoopHint();
+    const r1 = try std.Thread.spawn(.{}, Reader.run, .{ &shared, &torn });
+    const r2 = try std.Thread.spawn(.{}, Reader.run, .{ &shared, &torn });
+    r1.join();
+    r2.join();
+    stop.store(true, .release);
+    w1.join();
+    w2.join();
+    try t.expectEqual(@as(u32, 0), torn.load(.acquire));
 }

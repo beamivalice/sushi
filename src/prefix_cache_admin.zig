@@ -188,7 +188,7 @@ pub const ClearRequest = struct {
     action: enum { clear, set_cap } = .clear,
     /// `set_cap`: the new operator ceiling; the tier re-derives its budget and evicts down to it.
     cap_bytes: u64 = 0,
-    /// `set_cap`: when set, stamped onto `entry.config.prefix_cache.plan.disk` on the inference thread.
+    /// `set_cap`: when set, published atomically onto `entry.config.prefix_cache` on the inference thread.
     disk_ask: ?prefix_policy.DiskCacheAsk = null,
     outcome: ClearOutcome = .not_loaded,
     freed_bytes: u64 = 0,
@@ -219,7 +219,7 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
         d.operator_cap = req.cap_bytes;
         d.refreshDiskBudget();
         if (req.disk_ask) |ask| if (entry.config) |c| {
-            c.prefix_cache.plan.disk = ask;
+            c.prefix_cache.setDiskAsk(ask);
         };
         @import("static_bill.zig").syncParked(entry);
         req.entries_removed = @intCast(entries -| d.entryCount());
