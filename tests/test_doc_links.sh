@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 hits=$(git grep -n -o -I -E 'tests/[A-Za-z0-9_./-]+\.(sh|py|cjs|mjs|json|md|jinja|txt|csv)' -- \
-    docs CLAUDE.md README.md CONTRIBUTING.md src .github tests/CLAUDE.md || true)
+    docs CLAUDE.md AGENTS.md README.md CONTRIBUTING.md src .github tests/CLAUDE.md || true)
 
 status=0
 while IFS=: read -r file line path; do
