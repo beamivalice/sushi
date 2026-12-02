@@ -1,0 +1,888 @@
+//! Launch-flag parsing, validation, and settings-lock pinning for `sushi` (`src/main.zig`).
+//!
+//! Rank 0 leaf in the CLI DAG (never imports `main.zig`, `cli_dispatch.zig`, `cli_serve.zig`,
+//! or `cli_offline.zig`). Preserves exact flag spellings, error messages, exit codes, and
+//! settings-API lock pinning.
+const std = @import("std");
+const settings_resolve = @import("settings_resolve.zig");
+const http = @import("http.zig");
+const request_arm = @import("request_arm.zig");
+const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
+const arch_config = @import("arch/config.zig");
+const arch_flags = @import("arch/flags.zig");
+const trunk = @import("trunk.zig");
+const generate_mod = @import("generate.zig");
+const mtp_mod = @import("mtp.zig");
+const depth_bounds = @import("mtp_depth_bounds.zig");
+const dflash_mod = @import("dflash.zig");
+const server_state = @import("server_state.zig");
+const streaming_budget = @import("streaming_budget.zig");
+const bills_machine = @import("bills_machine.zig");
+const bills_refusal = @import("bills_refusal.zig");
+const scheduler_mod = @import("scheduler.zig");
+const expert_plan = @import("expert_plan.zig");
+const model_settings_mod = @import("model_settings.zig");
+const cli_mod = @import("cli.zig");
+const help = @import("help.zig");
+const flag_value = @import("flag_value.zig");
+const log = @import("log.zig");
+const sleep_inhibit_mod = @import("sleep_inhibit.zig");
+const parent_watch = @import("parent_watch.zig");
+
+pub const DEFAULT_MODEL_DIR = ""; // pass --model <path> to specify
+
+/// The ServerConfig fields both boot modes take from the parsed launch flags; a mode
+/// adds only what is its own (`on_ready`, `default_force_mtp`).
+pub const LaunchServe = struct {
+    ctx_size: u32,
+    timeout: u32,
+    max_tokens: u32,
+    temperature: ?f32,
+    top_p: ?f32,
+    top_k: ?u32,
+
+    pub fn serverConfig(self: LaunchServe) server_state.ServerConfig {
+        return .{
+            .max_context_size = self.ctx_size,
+            .request_timeout_sec = self.timeout,
+            .default_max_tokens = self.max_tokens,
+            .default_temperature = self.temperature,
+            .default_top_p = self.top_p,
+            .default_top_k = self.top_k,
+        };
+    }
+};
+
+/// All parsed CLI launch flags for serve, run, bench, and offline single-prompt modes.
+pub const LaunchArgs = struct {
+    model_dir: []const u8 = DEFAULT_MODEL_DIR,
+    models_root: ?[]const u8 = null, // --model-dir for plan 05 discovery
+    // Additional `--model-dir` folders, scanned after the first. Fixed-size:
+    // a handful of library folders is the shape this serves, and a bound the
+    // parser enforces beats an allocation the arg loop has to unwind.
+    extra_roots: [7][]const u8 = undefined,
+    extra_roots_n: usize = 0,
+    port_flag: ?u16 = null,
+    host_flag: ?[]const u8 = null,
+    host: []const u8 = "",
+    port: u16 = 0,
+    // `--log-file <path|off>`. null = default (`~/.sushi/logs/sushi-<port>.log`).
+    log_file_arg: ?[]const u8 = null,
+    parent_pid: ?std.posix.pid_t = null,
+    no_update_check: bool = false,
+    hf_cache: bool = false,
+    skip_mem_preflight: bool = false,
+    no_continue_after_thought: bool = false,
+    serve_mode: bool = false,
+    serve_explicit: bool = false,
+    stream_mode: bool = false,
+    tool_flag_given: bool = false,
+    prompt: ?[]const u8 = null,
+    max_tokens: u32 = 100,
+    // Serve-mode default for requests that omit max_tokens (0 = flag not given).
+    serve_default_max_tokens: u32 = 0,
+    // Serve-mode sampling defaults for requests that omit the field
+    // (request > flag > model generation_config.json > hardcoded). `--temp`
+    // doubles as the offline --prompt sampling temp, so track whether it was
+    // explicitly given — only then does it become the serve default.
+    temp_flag: ?f32 = null,
+    top_p_flag: ?f32 = null,
+    top_k_flag: ?u32 = null,
+    ctx_size: u32 = 0, // 0 = use model default
+    timeout: u32 = 300, // seconds, 0 = no timeout
+    no_vision: bool = false,
+    vision: bool = false,
+    drafter_dir: ?[]const u8 = null, // Path to a DFlash2 assistant checkpoint
+    no_drafter: bool = false, // --no-drafter: never load one, merged-in ones included
+    // `--mtp` / `--no-mtp`, the last one given. `--mtp` also forces the head on where requests do not default to
+    // it: an SSD-streamed pack and inherited MoE arches (server.defaultEnableMtp).
+    mtp_flag: ?bool = null,
+    mtp_on: bool = false,
+    no_mtp: bool = false,
+    kv_quant_flag: ?trunk.KVQuantConfig = null,
+    // Plan 05 Phase D: multi-model caps. Defaults aim for "comfortable on
+    // 32–64 GB systems running small models". Override via the
+    // CLI flags below; the Swift app exposes them under Advanced settings.
+    max_resident_models: u32 = 3,
+    max_resident_mem_flag: ?u64 = null, // null = auto (80% of wired limit at startup)
+    idle_evict_secs: ?u32 = null,
+    metrics_enabled: bool = true,
+    log_level_flag: ?log.Level = null,
+    decode_share_flag: ?[]const u8 = null,
+    tp_rank_flag: ?u32 = null,
+    tp_size_flag: ?u32 = null,
+    tp_coord_flag: ?[]const u8 = null,
+    ibv_devices_flag: ?[]const u8 = null,
+    memory_budget_tenths: u32 = 0,
+    ssd_budget_bytes: u64 = 0,
+    run_opts: cli_mod.ReplOptions = .{},
+
+    pub fn launchServe(self: *const LaunchArgs) LaunchServe {
+        return .{
+            .ctx_size = self.ctx_size,
+            .timeout = self.timeout,
+            .max_tokens = self.serve_default_max_tokens,
+            .temperature = self.temp_flag,
+            .top_p = self.top_p_flag,
+            .top_k = self.top_k_flag,
+        };
+    }
+
+    pub fn temperature(self: *const LaunchArgs) f32 {
+        return self.temp_flag orelse 0.0;
+    }
+};
+
+pub const ParseResult = union(enum) {
+    print_version,
+    print_guest_manifest,
+    print_help,
+    ok: LaunchArgs,
+};
+
+pub const ValidationContext = struct {
+    has_bench_run: bool,
+    has_run_model_dir: bool,
+    use_default_models_root: bool,
+};
+
+/// Parses launch flags starting at `args[arg_start..]`. Exits 1 on invalid/unrecognized flags.
+pub fn parseLaunchArgs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    arg_start: usize,
+) ParseResult {
+    var out: LaunchArgs = .{};
+    var i: usize = arg_start;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--version")) {
+            return .print_version;
+        } else if (std.mem.eql(u8, args[i], "--guest-manifest")) {
+            return .print_guest_manifest;
+        } else if (std.mem.eql(u8, args[i], "--help") or std.mem.eql(u8, args[i], "-h")) {
+            return .print_help;
+        } else if (std.mem.eql(u8, args[i], "--model") and flag_value.follows(args, i)) {
+            i += 1;
+            out.model_dir = cli_mod.resolveRelativeDir(allocator, io, args[i]) orelse args[i];
+        } else if (std.mem.eql(u8, args[i], "--port") and flag_value.follows(args, i)) {
+            i += 1;
+            out.port_flag = flag_value.parsePort(args[i]) orelse {
+                log.err("--port: expected an integer in 1..65535; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--host") and flag_value.follows(args, i)) {
+            i += 1;
+            out.host_flag = args[i];
+        } else if (std.mem.eql(u8, args[i], "--serve")) {
+            out.serve_mode = true;
+            out.serve_explicit = true;
+        } else if (std.mem.eql(u8, args[i], "--think")) {
+            const f = cli_mod.parseThinkFlag(if (i + 1 < args.len) args[i + 1] else null) catch {
+                log.err("--think requires a model-supported value: " ++ help.think_values ++ "\n", .{});
+                std.process.exit(1);
+            };
+            out.run_opts.think = f.think;
+            if (f.consumed) i += 1;
+        } else if (std.mem.eql(u8, args[i], "--tool") and flag_value.follows(args, i)) {
+            i += 1;
+            out.run_opts.tools = cli_mod.parseToolSwitch(args[i]) orelse {
+                log.err("--tool takes on or off, not '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            out.tool_flag_given = true;
+        } else if (std.mem.eql(u8, args[i], "--edit") and flag_value.follows(args, i)) {
+            i += 1;
+            out.run_opts.edit = cli_mod.parseToolSwitch(args[i]) orelse {
+                log.err("--edit takes on or off, not '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            server_state.g_web_edit = out.run_opts.edit;
+        } else if (std.mem.eql(u8, args[i], "--stream")) {
+            out.stream_mode = true;
+        } else if (cli_mod.isPromptFlag(args[i]) and flag_value.follows(args, i)) {
+            i += 1;
+            out.prompt = args[i];
+        } else if (std.mem.eql(u8, args[i], "--max-tokens") and flag_value.follows(args, i)) {
+            i += 1;
+            out.max_tokens = flagInt(u32, "--max-tokens", args[i], 1);
+            out.serve_default_max_tokens = out.max_tokens;
+        } else if (std.mem.eql(u8, args[i], "--temp") and flag_value.follows(args, i)) {
+            i += 1;
+            out.temp_flag = flag_value.parseTemperature(args[i]) orelse {
+                log.err("--temp: expected a number of at least 0; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--top-p") and flag_value.follows(args, i)) {
+            i += 1;
+            out.top_p_flag = flag_value.parseTopP(args[i]) orelse {
+                log.err("--top-p: expected a number above 0 and at most 1; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--top-k") and flag_value.follows(args, i)) {
+            i += 1;
+            out.top_k_flag = flagInt(u32, "--top-k", args[i], 0);
+        } else if (std.mem.eql(u8, args[i], "--ctx-size") and flag_value.follows(args, i)) {
+            i += 1;
+            out.ctx_size = flagInt(u32, "--ctx-size", args[i], 0);
+        } else if (std.mem.eql(u8, args[i], "--config-overrides") and flag_value.follows(args, i)) {
+            // vLLM's `--hf-overrides` analogue. Applied the moment the flag is
+            // seen, so no config.json is ever parsed without it — the loaded
+            // model, the registry stubs and `/v1/models` all agree on the
+            // resulting document. Validated here so a typo names the flag
+            // instead of surfacing as a model-load parse error.
+            i += 1;
+            if (!configOverridesJsonValid(args[i])) {
+                log.err("--config-overrides: expected a JSON object; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            }
+            model_parse.setConfigOverrides(args[i]);
+            log.info("[args] config-overrides: {s}\n", .{args[i]});
+        } else if (std.mem.eql(u8, args[i], "--timeout") and flag_value.follows(args, i)) {
+            i += 1;
+            out.timeout = flagInt(u32, "--timeout", args[i], 0);
+        } else if (std.mem.eql(u8, args[i], "--no-vision")) {
+            out.no_vision = true;
+        } else if (std.mem.eql(u8, args[i], "--vision")) {
+            out.vision = true;
+        } else if (std.mem.eql(u8, args[i], "--vision-bf16")) {
+            @import("vision_common.zig").vision_bf16 = true;
+        } else if (std.mem.eql(u8, args[i], "--no-prevent-sleep")) {
+            sleep_inhibit_mod.setEnabled(false);
+        } else if (std.mem.eql(u8, args[i], "--skip-mem-preflight")) {
+            out.skip_mem_preflight = true;
+        } else if (std.mem.eql(u8, args[i], "--no-continue-after-thought")) {
+            out.no_continue_after_thought = true;
+        } else if (std.mem.eql(u8, args[i], "--no-tool-autocorrect")) {
+            server_state.g_tool_autocorrect = false;
+        } else if (cli_mod.isNoMtpLookupFlag(args[i])) {
+            generate_mod.mtp_lookup_disabled = true;
+        } else if (std.mem.eql(u8, args[i], "--drafter") and flag_value.follows(args, i)) {
+            i += 1;
+            out.drafter_dir = args[i];
+            settings_resolve.launch.drafter = true;
+        } else if (std.mem.eql(u8, args[i], "--metrics")) {
+            out.metrics_enabled = true;
+        } else if (std.mem.eql(u8, args[i], "--no-metrics")) {
+            out.metrics_enabled = false;
+        } else if (std.mem.eql(u8, args[i], "--api-key") and flag_value.follows(args, i)) {
+            i += 1;
+            if (args[i].len == 0) {
+                log.err("--api-key: the key is empty, so the server would start without authentication; leave the flag out to run open\n", .{});
+                std.process.exit(1);
+            }
+            // Borrowed from argv (lives for the process).
+            server_state.g_api_key = args[i];
+        } else if (std.mem.eql(u8, args[i], "--api-key-strict")) {
+            server_state.g_api_key_strict = true;
+        } else if (std.mem.eql(u8, args[i], "--api-key-env") and flag_value.follows(args, i)) {
+            i += 1;
+            // The key comes from a named environment variable so argv does not carry it. getenv needs a
+            // null-terminated name; the copy lives for the process, like the argv borrow --api-key uses.
+            const name = std.fmt.allocPrintSentinel(allocator, "{s}", .{args[i]}, 0) catch null;
+            const key: []const u8 = if (name) |name_z| (if (std.c.getenv(name_z.ptr)) |value| std.mem.span(value) else "") else "";
+            if (key.len == 0) {
+                log.err("--api-key-env: environment variable '{s}' is unset or empty, so the server would start without authentication\n", .{args[i]});
+                std.process.exit(1);
+            }
+            server_state.g_api_key = key;
+        } else if (std.mem.eql(u8, args[i], "--drafter-min-depth") or std.mem.eql(u8, args[i], "--drafter-max-depth")) {
+            const is_min = std.mem.eql(u8, args[i], "--drafter-min-depth");
+            i += 1;
+            const text: []const u8 = if (i < args.len) args[i] else "";
+            const n = dflash_mod.parseDrafterDepth(text) catch {
+                log.err("{s}: expected an integer in {d}..{d}; got '{s}'\n", .{ args[i - 1], dflash_mod.DRAFTER_DEPTH_MIN, dflash_mod.DRAFTER_DEPTH_MAX, text });
+                std.process.exit(1);
+            };
+            if (is_min) dflash_mod.drafter_min_depth = n else dflash_mod.drafter_max_depth = n;
+        } else if (std.mem.eql(u8, args[i], "--no-drafter")) {
+            out.no_drafter = true;
+        } else if (std.mem.eql(u8, args[i], "--no-mtp")) {
+            out.no_mtp = true;
+        } else if (std.mem.eql(u8, args[i], "--mtp")) {
+            out.mtp_on = true;
+        } else if (std.mem.eql(u8, args[i], "--mtp-min-depth") or std.mem.eql(u8, args[i], "--mtp-max-depth")) {
+            const is_min = std.mem.eql(u8, args[i], "--mtp-min-depth");
+            i += 1;
+            const text: []const u8 = if (i < args.len) args[i] else "";
+            const n = depth_bounds.parseDepth(text, mtp_mod.MAX_DEPTH) catch {
+                log.err("{s}: expected an integer in 1..{d}; got '{s}'\n", .{ args[i - 1], mtp_mod.MAX_DEPTH, text });
+                std.process.exit(1);
+            };
+            if (is_min) depth_bounds.active.min = n else depth_bounds.active.max = n;
+        } else if (std.mem.eql(u8, args[i], "--max-mtp-ctx") and flag_value.follows(args, i)) {
+            i += 1;
+            generate_mod.max_mtp_ctx = flagInt(u32, "--max-mtp-ctx", args[i], 0);
+        } else if (std.mem.eql(u8, args[i], "--log-level") and flag_value.follows(args, i)) {
+            i += 1;
+            const level = log.Level.fromString(args[i]) orelse {
+                log.err("--log-level: expected error, warn, info or debug; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            log.setLevel(level);
+            out.log_level_flag = level;
+        } else if (std.mem.eql(u8, args[i], "--log-file") and flag_value.follows(args, i)) {
+            i += 1;
+            out.log_file_arg = args[i];
+        } else if (std.mem.eql(u8, args[i], "--parent-pid") and flag_value.follows(args, i)) {
+            i += 1;
+            out.parent_pid = parent_watch.parseArg(args[i]) catch {
+                log.err("--parent-pid: expected a process id above 1; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            server_state.host_managed = true;
+        } else if (std.mem.eql(u8, args[i], "--no-update-check")) {
+            out.no_update_check = true;
+        } else if (std.mem.eql(u8, args[i], "--hf-cache")) {
+            out.hf_cache = true;
+        } else if (std.mem.eql(u8, args[i], "--rank") and flag_value.follows(args, i)) {
+            i += 1;
+            out.tp_rank_flag = flagInt(u32, "--rank", args[i], 0);
+        } else if (std.mem.eql(u8, args[i], "--world-size") and flag_value.follows(args, i)) {
+            i += 1;
+            out.tp_size_flag = flagInt(u32, "--world-size", args[i], 1);
+        } else if (std.mem.eql(u8, args[i], "--tp-coord") and flag_value.follows(args, i)) {
+            i += 1;
+            out.tp_coord_flag = args[i];
+        } else if (std.mem.eql(u8, args[i], "--ibv-devices") and flag_value.follows(args, i)) {
+            i += 1;
+            out.ibv_devices_flag = args[i];
+        } else if (removedFlagRefusal(args[i])) |line| {
+            log.err("{s}\n", .{line});
+            std.process.exit(1);
+        } else if (std.mem.eql(u8, args[i], "--prefix-cache-mem") and flag_value.follows(args, i)) {
+            // Wave 1.B — KV-bytes budget for the hot prefix cache. Accepts
+            // bare numbers (bytes), a suffix of `MB`/`GB`/`KB` (case-
+            // insensitive); `0`/`off` keeps RAM retention off.
+            i += 1;
+            server_state.prefix_cache_mem_bytes = parseSizeArg(args[i]) catch {
+                log.err("--prefix-cache-mem: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            server_state.prefix_cache_mem_source = .flag;
+            server_state.prefix_cache_ram_enabled = server_state.ramRetentionForMemArg(server_state.prefix_cache_mem_bytes);
+        } else if (std.mem.eql(u8, args[i], "--prefix-cache-disk") and flag_value.follows(args, i)) {
+            // SSD tier for the hot prefix cache: previously-seen prefixes are
+            // persisted as chunked safetensors and restored across restarts
+            // and RAM evictions instead of recomputed. Byte budget with the
+            // same size grammar as --prefix-cache-mem; `0`/`off` disables.
+            i += 1;
+            server_state.prefix_cache_disk_bytes = parseSizeArg(args[i]) catch {
+                log.err("--prefix-cache-disk: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            server_state.prefix_cache_disk_source = .flag;
+        } else if (std.mem.eql(u8, args[i], "--preserve-thinking") and flag_value.follows(args, i)) {
+            i += 1;
+            model_settings_mod.preserve_thinking_flag = request_arm.parseOnOff(args[i]) orelse {
+                log.err("--preserve-thinking: expected on or off; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--ssm-checkpoint-max") and flag_value.follows(args, i)) {
+            i += 1;
+            server_state.ssm_checkpoint_max = flagInt(u32, "--ssm-checkpoint-max", args[i], 0);
+        } else if (std.mem.eql(u8, args[i], "--wired-margin-gib") and flag_value.follows(args, i)) {
+            i += 1;
+            server_state.wired_margin_flag_bytes = bills_machine.parseWiredMarginGib(args[i]) catch {
+                log.err("--wired-margin-gib: expected an integer {d}..{d}, got '{s}'\n", .{ model_settings_mod.wired_margin_gib_min, model_settings_mod.wired_margin_gib_max, args[i] });
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--expert-pick-tolerance") and flag_value.follows(args, i)) {
+            i += 1;
+            expert_plan.pick_tolerance = expert_plan.parsePickTolerance(args[i]) catch {
+                log.err("--expert-pick-tolerance: expected a number from 0 to 0.6, got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--expert-cache-bias") and flag_value.follows(args, i)) {
+            i += 1;
+            model_settings_mod.expert_cache_bias_flag = expert_plan.parseCacheBias(args[i]) catch {
+                log.err("--expert-cache-bias: expected a number from 0 to {d}, got '{s}'\n", .{ expert_plan.MAX_CACHE_BIAS, args[i] });
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--prefill-decode-share") and flag_value.follows(args, i)) {
+            i += 1;
+            out.decode_share_flag = args[i];
+        } else if (std.mem.eql(u8, args[i], "--max-concurrent") and flag_value.follows(args, i)) {
+            i += 1;
+            server_state.max_concurrent = flagInt(u32, "--max-concurrent", args[i], 1);
+            server_state.max_concurrent_flag = server_state.max_concurrent;
+        } else if (std.mem.eql(u8, args[i], "--model-dir") and flag_value.follows(args, i)) {
+            // REPEATABLE. A user's library can live in more than one place (the
+            // app's download folder, an external drive, an LM Studio tree), and
+            // with one root the others are invisible to /v1/models even though
+            // the picker lists them. Extras past the cap are refused loudly —
+            // silently dropping a folder the user asked us to scan is the
+            // silent-flag-eater class.
+            i += 1;
+            if (out.models_root == null) {
+                out.models_root = args[i];
+            } else if (out.extra_roots_n < out.extra_roots.len) {
+                out.extra_roots[out.extra_roots_n] = args[i];
+                out.extra_roots_n += 1;
+            } else {
+                log.err("--model-dir: at most {d} folders (got one more: {s})\n", .{ out.extra_roots.len + 1, args[i] });
+                std.process.exit(1);
+            }
+        } else if (std.mem.eql(u8, args[i], "--max-resident-models") and flag_value.follows(args, i)) {
+            // Plan 05 Phase D: cap on .ready entries in the registry.
+            // ensureLoaded evicts LRU before loading when this would be exceeded.
+            i += 1;
+            out.max_resident_models = flagInt(u32, "--max-resident-models", args[i], 1);
+        } else if (std.mem.eql(u8, args[i], "--max-resident-mem") and flag_value.follows(args, i)) {
+            // Plan 05 Phase D: cap on summed resident bytes. Accepts the
+            // same suffixes as --prefix-cache-mem. "auto" (null, the default)
+            // → 80% of mlx_set_wired_limit at server start; 0 disables the cap.
+            i += 1;
+            if (std.mem.eql(u8, args[i], "auto")) {
+                out.max_resident_mem_flag = null;
+            } else {
+                out.max_resident_mem_flag = parseSizeArg(args[i]) catch {
+                    log.err("--max-resident-mem: expected '<n>{{MB,GB,KB}}' or 'auto'; got '{s}'\n", .{args[i]});
+                    std.process.exit(1);
+                };
+            }
+        } else if (std.mem.eql(u8, args[i], "--gpu-warm-secs") and flag_value.follows(args, i)) {
+            i += 1;
+            scheduler_mod.control_plane.gpu_warm_secs = std.fmt.parseInt(u32, args[i], 10) catch {
+                log.err("--gpu-warm-secs: expected a whole number of seconds, got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--idle-evict-secs") and flag_value.follows(args, i)) {
+            // Idle eviction window. When set, `server.idleEvictLoop` unloads
+            // .ready entries (refcount==0) whose last_used_ms is older than
+            // this. Default off — eviction is on-demand only.
+            i += 1;
+            const n = flagInt(u32, "--idle-evict-secs", args[i], 0);
+            out.idle_evict_secs = if (n > 0) n else null;
+        } else if (std.mem.eql(u8, args[i], "--kv-quant") and flag_value.follows(args, i)) {
+            i += 1;
+            out.kv_quant_flag = trunk.KVQuantConfig.fromJsonValue(.{ .string = args[i] }) orelse {
+                log.err("--kv-quant: expected one of {{16, 8, 6, 4}} (16 = BF16, also `off`); got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--memory-budget-gb") and flag_value.follows(args, i)) {
+            i += 1;
+            out.memory_budget_tenths = streaming_budget.parseMemoryBudgetGbTenths(args[i]) catch {
+                log.err("--memory-budget-gb: expected a number in 0.1..512.0 with at most 1 decimal digit; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--ssd-budget-gb") and flag_value.follows(args, i)) {
+            i += 1;
+            out.ssd_budget_bytes = streaming_budget.parseSsdBudgetGb(args[i]) catch {
+                log.err("--ssd-budget-gb: expected an integer in 1..512; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--ssd-prefetch") and flag_value.follows(args, i)) {
+            i += 1;
+            model_mod.ssd_prefetch = model_mod.parseSsdPrefetch(args[i]) orelse {
+                log.err("--ssd-prefetch: expected an integer in 0..100; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (arch_flags.parseOption(args, &i)) |parsed| {
+            switch (parsed) {
+                .applied => {},
+                .refused => |r| {
+                    log.err("{s}: {s}; got '{s}'\n", .{ r.name, r.expected, r.got });
+                    std.process.exit(1);
+                },
+            }
+        } else {
+            // Nothing above consumed it. This loop used to end here with no
+            // else at all, so an unrecognized argument was dropped in SILENCE
+            // — `--model=<path>` (the '='-joined form none of the arms match)
+            // booted a clean-looking headless server that then auto-picked
+            // some other model. A launcher that ignores what it was asked for
+            // is worse than one that refuses to start.
+            const reason = cli_mod.classifyUnparsedArg(args[i], !flag_value.follows(args, i));
+            log.err("unrecognized argument '{s}' — {s}\n", .{ args[i], reason.hint() });
+            std.process.exit(1);
+        }
+    }
+    return .{ .ok = out };
+}
+
+/// Validates cross-flag constraints, resolves host/port binding, pins settings-API launch locks,
+/// and validates draft-depth and wired-margin bounds.
+pub fn validateAndFinalize(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    parsed: *LaunchArgs,
+    ctx: ValidationContext,
+) !void {
+    streaming_budget.checkBudgetFlagConflict(streaming_budget.memoryBudgetTenthsToBytes(parsed.memory_budget_tenths), parsed.ssd_budget_bytes) catch {
+        log.err("{s}\n", .{streaming_budget.budget_flags_conflict_msg});
+        std.process.exit(1);
+    };
+    parsed.mtp_flag = model_settings_mod.onOffFlagFrom(parsed.mtp_on, parsed.no_mtp) catch {
+        log.err("--mtp and --no-mtp conflict; pass one\n", .{});
+        std.process.exit(1);
+    };
+    model_settings_mod.vision_flag = model_settings_mod.onOffFlagFrom(parsed.vision, parsed.no_vision) catch {
+        log.err("--vision and --no-vision conflict; pass one\n", .{});
+        std.process.exit(1);
+    };
+    if (settings_resolve.launch.prefill_chunk_min) |lo| if (settings_resolve.launch.prefill_chunk_max) |hi| if (lo > hi) {
+        log.err("--prefill-chunk-min {d} is above --prefill-chunk-max {d}\n", .{ lo, hi });
+        std.process.exit(1);
+    };
+
+    if (ctx.has_bench_run and (parsed.host_flag != null or parsed.port_flag != null or parsed.prompt != null)) {
+        log.err("sushi bench --model: --host, --port and --prompt do not apply, it starts no server\n", .{});
+        std.process.exit(1);
+    }
+    if (parsed.tool_flag_given and !ctx.has_run_model_dir) {
+        log.err("--tool: only valid with `sushi run <model>`\n", .{});
+        std.process.exit(1);
+    }
+    if (parsed.stream_mode and parsed.prompt == null) {
+        log.err("--stream: only valid with --prompt\n", .{});
+        std.process.exit(1);
+    }
+
+    if (parsed.prompt != null and (parsed.serve_explicit or (ctx.use_default_models_root and !ctx.has_run_model_dir) or parsed.host_flag != null or parsed.port_flag != null or parsed.run_opts.tools)) {
+        log.err("--prompt/-p cannot be combined with serve, --serve, --host, --port, or --tool on; it uses a private local listener and exits after one reply.\n", .{});
+        return error.PromptModeConflict;
+    }
+    const bind = if (parsed.prompt != null or ctx.has_bench_run)
+        http.resolveBind(parsed.host_flag, 0, server_state.default_port)
+    else
+        http.resolveBind(parsed.host_flag, parsed.port_flag, model_settings_mod.defaultPort(allocator, io));
+    parsed.host = bind.host;
+    parsed.port = bind.port;
+
+    if (parsed.decode_share_flag) |text| {
+        scheduler_mod.prefill_decode_share = @import("sched_policy.zig").parseDecodeShare(text) catch {
+            log.err("--prefill-decode-share: expected a number from 0 to 0.9; got '{s}'\n", .{text});
+            std.process.exit(1);
+        };
+        log.info("[prefill] decode share: configured={d}, effective={d} (--prefill-decode-share)\n", .{
+            scheduler_mod.prefill_decode_share, scheduler_mod.prefillDecodeShare(),
+        });
+    }
+
+    pinLaunchFlags(.{
+        .ctx_size = parsed.ctx_size,
+        .kv_quant = if (parsed.kv_quant_flag) |q| q.wireName() else null,
+        .mtp = parsed.mtp_flag,
+        .vision = if (parsed.vision) true else if (parsed.no_vision) false else null,
+        .models_dir = parsed.models_root,
+        .no_update_check = parsed.no_update_check,
+        .skip_mem_preflight = parsed.skip_mem_preflight,
+        .no_continue_after_thought = parsed.no_continue_after_thought,
+        .hf_cache = parsed.hf_cache,
+        .port = parsed.port_flag,
+        .memory_budget_tenths = parsed.memory_budget_tenths,
+        .ssd_budget_bytes = parsed.ssd_budget_bytes,
+        .serve_default_max_tokens = parsed.serve_default_max_tokens,
+    });
+    if (dflash_mod.drafter_min_depth) |lo| if (dflash_mod.drafter_max_depth) |hi| if (lo > hi) {
+        log.err("--drafter-min-depth {d} is above --drafter-max-depth {d}\n", .{ lo, hi });
+        std.process.exit(1);
+    };
+    // The hot cache keeps no entry-count limit; this is its "reuse configured" bit, on when either tier is.
+    server_state.prefix_cache_capacity = if (server_state.prefix_cache_ram_enabled or server_state.prefix_cache_disk_bytes > 0) 1 else 0;
+    depth_bounds.validate(depth_bounds.active) catch {
+        log.err("--mtp-min-depth {d} is above --mtp-max-depth {d}\n", .{ depth_bounds.active.min, depth_bounds.active.max });
+        std.process.exit(1);
+    };
+    var margin_buf: [bills_machine.WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
+    if (bills_machine.wiredMarginRefusal(&margin_buf, bills_machine.ceilingNow())) |why| {
+        log.err("{s}\n", .{why});
+        std.process.exit(1);
+    }
+}
+
+/// `--config-overrides` takes a JSON OBJECT (every field it names is merged into
+/// config.json). Parsed here purely to fail the launch on a typo; the merge
+/// itself happens per-config in `model.parseConfigFromJson`.
+fn configOverridesJsonValid(raw: []const u8) bool {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), raw, .{}) catch return false;
+    return v == .object;
+}
+
+/// The line a removed launch flag refuses with, naming both replacements and their values; null for any other argument.
+pub fn removedFlagRefusal(arg: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, arg, "--prefix-cache-entries") or std.mem.startsWith(u8, arg, "--prefix-cache-entries="))
+        return "--prefix-cache-entries is removed: a model's RAM prefix cache keeps as many finished conversations as its max_concurrent; set max_concurrent (--max-concurrent), and --prefix-cache-mem or the model's max_kv_tokens to bound its memory";
+    if (!std.mem.eql(u8, arg, "--prefill-chunk") and !std.mem.startsWith(u8, arg, "--prefill-chunk=")) return null;
+    return "--prefill-chunk is removed: use --prefill-chunk-max <n> and --prefill-chunk-min <n> (" ++ settings_resolve.static_chunk_rungs_text ++ ")";
+}
+
+/// Records which launch flags were given, so the settings API shows their keys locked: a flag outranks the file.
+pub fn pinLaunchFlags(given: struct {
+    ctx_size: u32,
+    kv_quant: ?[]const u8,
+    mtp: ?bool,
+    vision: ?bool,
+    models_dir: ?[]const u8,
+    no_update_check: bool,
+    skip_mem_preflight: bool = false,
+    no_continue_after_thought: bool = false,
+    hf_cache: bool = false,
+    port: ?u16 = null,
+    memory_budget_tenths: u32 = 0,
+    ssd_budget_bytes: u64 = 0,
+    serve_default_max_tokens: u32 = 0,
+}) void {
+    const locks = &model_settings_mod.launch_locks;
+    if (given.ctx_size > 0) locks.modelMut("ctx_size").pin("{d}", .{given.ctx_size});
+    if (given.kv_quant) |q| locks.modelMut("kv_quant").pin("{s}", .{q});
+    if (given.mtp) |m| locks.modelMut("mtp").pin("{s}", .{if (m) "on" else "off"});
+    if (given.memory_budget_tenths != 0) {
+        var mbuf: [16]u8 = undefined;
+        const text = bills_refusal.formatTenthsGb(&mbuf, given.memory_budget_tenths);
+        locks.modelMut("memory_budget_gb").pin("{s}", .{text});
+        locks.modelMut("ssd_budget_gb").pin("--memory-budget-gb {s}", .{text});
+    }
+    if (given.ssd_budget_bytes != 0) {
+        locks.modelMut("ssd_budget_gb").pin("{d}", .{given.ssd_budget_bytes >> 30});
+        locks.modelMut("memory_budget_gb").pin("--ssd-budget-gb {d}", .{given.ssd_budget_bytes >> 30});
+    }
+    if (model_mod.ssd_prefetch) |p| locks.modelMut("ssd_prefetch").pin("{d}", .{p});
+    inline for (comptime std.meta.tags(arch_config.Tag)) |t| {
+        if (comptime arch_config.coolerOptOut(t)) |o| if (model_mod.cooler_off.contains(t)) locks.modelMut(o.setting).pin("{s}", .{o.flag});
+    }
+    if (model_settings_mod.preserve_thinking_flag) |p| locks.modelMut("preserve_thinking").pin("{s}", .{if (p) "on" else "off"});
+    if (model_settings_mod.expert_cache_bias_flag) |b| locks.modelMut("expert_cache_bias").pin("{d}", .{b});
+    if (settings_resolve.launch.prefill_chunk_max) |n| locks.modelMut("prefill_chunk_max").pin("{d}", .{n});
+    if (settings_resolve.launch.prefill_chunk_min) |n| locks.modelMut("prefill_chunk_min").pin("{d}", .{n});
+    if (given.serve_default_max_tokens > 0) locks.modelMut("max_tokens").pin("{d}", .{given.serve_default_max_tokens});
+    if (given.vision) |v| locks.modelMut("vision").pin("{s}", .{if (v) "on" else "off"});
+    if (model_parse.configOverridesSetRope()) locks.modelMut("yarn_factor").pin("--config-overrides", .{});
+    if (server_state.prefix_cache_disk_source != .default) {
+        var size_buf: [32]u8 = undefined;
+        locks.prefix_cache_disk_gb.pin("{s}", .{model_settings_mod.sizeText(&size_buf, server_state.prefix_cache_disk_bytes)});
+    }
+    if (server_state.wired_margin_flag_bytes) |b| locks.wired_margin_gib.pin("{d}", .{b >> 30});
+    if (server_state.max_concurrent_flag) |n| {
+        locks.max_concurrent.pin("{d}", .{n});
+        locks.modelMut("max_concurrent").pin("{d}", .{n});
+    }
+    if (given.models_dir) |d| locks.models_dir.pin("{s}", .{d});
+    if (given.port) |p| locks.port.pin("{d}", .{p});
+    if (given.skip_mem_preflight) locks.skip_mem_preflight.pin("--skip-mem-preflight", .{});
+    if (given.no_continue_after_thought) locks.continue_after_thought.pin("--no-continue-after-thought", .{});
+    if (given.hf_cache) locks.hf_cache.pin("--hf-cache", .{});
+    if (given.no_update_check) {
+        locks.update_check.pin("--no-update-check", .{});
+        locks.pack_update_check.pin("--no-update-check", .{});
+    }
+}
+
+/// A flag's whole-number value, or a named error and exit: a bad value never falls back to a default.
+fn flagInt(comptime T: type, flag: []const u8, text: []const u8, min: T) T {
+    return cli_mod.parseFlagInt(T, text, min) orelse {
+        log.err("{s}: expected a whole number of at least {d}; got '{s}'\n", .{ flag, min, text });
+        std.process.exit(1);
+    };
+}
+
+/// Parse a size-style CLI argument: bare integer = bytes, suffix `KB`/`MB`/
+/// `GB` (case-insensitive) multiplies by 1024^N, "0"/"off" = 0. Used by
+/// `--prefix-cache-mem`; returns `error.InvalidSize` on malformed input.
+pub fn parseSizeArg(s: []const u8) !u64 {
+    if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "0")) return 0;
+    var end: usize = s.len;
+    var mult: u64 = 1;
+    if (std.mem.endsWith(u8, s, "GB") or std.mem.endsWith(u8, s, "gb")) {
+        end -= 2;
+        mult = 1024 * 1024 * 1024;
+    } else if (std.mem.endsWith(u8, s, "MB") or std.mem.endsWith(u8, s, "mb")) {
+        end -= 2;
+        mult = 1024 * 1024;
+    } else if (std.mem.endsWith(u8, s, "KB") or std.mem.endsWith(u8, s, "kb")) {
+        end -= 2;
+        mult = 1024;
+    } else if (std.mem.endsWith(u8, s, "B") or std.mem.endsWith(u8, s, "b")) {
+        end -= 1;
+    }
+    if (end == 0) return error.InvalidSize;
+    const n = std.fmt.parseInt(u64, s[0..end], 10) catch return error.InvalidSize;
+    return std.math.mul(u64, n, mult) catch error.InvalidSize;
+}
+
+test "parseSizeArg refuses a size that overflows 64 bits instead of wrapping it" {
+    try std.testing.expectEqual(@as(u64, 3 * 1024 * 1024 * 1024), try parseSizeArg("3GB"));
+    try std.testing.expectEqual(@as(u64, 0), try parseSizeArg("off"));
+    try std.testing.expectError(error.InvalidSize, parseSizeArg("99999999999999999GB"));
+    try std.testing.expectError(error.InvalidSize, parseSizeArg("x"));
+}
+
+test "both boot modes build their server defaults from the same launch flags" {
+    const launch = LaunchServe{
+        .ctx_size = 32768,
+        .timeout = 77,
+        .max_tokens = 4096,
+        .temperature = 0.3,
+        .top_p = 0.8,
+        .top_k = 20,
+    };
+    const cfg = launch.serverConfig();
+    try std.testing.expectEqual(@as(?f32, 0.3), cfg.default_temperature);
+    try std.testing.expectEqual(@as(?f32, 0.8), cfg.default_top_p);
+    try std.testing.expectEqual(@as(?u32, 20), cfg.default_top_k);
+    try std.testing.expectEqual(@as(u32, 4096), cfg.default_max_tokens);
+    try std.testing.expectEqual(@as(u32, 32768), cfg.max_context_size);
+
+    var unset = launch;
+    unset.temperature = null;
+    unset.top_p = null;
+    unset.top_k = null;
+    const none = unset.serverConfig();
+    try std.testing.expectEqual(@as(?f32, null), none.default_temperature);
+    try std.testing.expectEqual(@as(?u32, null), none.default_top_k);
+}
+
+test "launch flags: --prefill-chunk is gone and refuses by name, naming both replacements and their values" {
+    try std.testing.expectEqualStrings("--prefill-chunk is removed: use --prefill-chunk-max <n> and --prefill-chunk-min <n> (512, 1024, 2048, 4096 or 8192 rows)", removedFlagRefusal("--prefill-chunk").?);
+    try std.testing.expectEqualStrings("--prefill-chunk is removed: use --prefill-chunk-max <n> and --prefill-chunk-min <n> (512, 1024, 2048, 4096 or 8192 rows)", removedFlagRefusal("--prefill-chunk=4096").?);
+    try std.testing.expect(removedFlagRefusal("--prefill-chunk-max") == null);
+    try std.testing.expect(removedFlagRefusal("--prefill-chunk-min") == null);
+}
+
+test "launch flags: --prefix-cache-entries is gone and refuses by name, naming what replaces it" {
+    const want = "--prefix-cache-entries is removed: a model's RAM prefix cache keeps as many finished conversations as its max_concurrent; set max_concurrent (--max-concurrent), and --prefix-cache-mem or the model's max_kv_tokens to bound its memory";
+    try std.testing.expectEqualStrings(want, removedFlagRefusal("--prefix-cache-entries").?);
+    try std.testing.expectEqualStrings(want, removedFlagRefusal("--prefix-cache-entries=32").?);
+    try std.testing.expect(removedFlagRefusal("--prefix-cache-mem") == null);
+}
+
+test "launch flags: --prefill-chunk-max and --prefill-chunk-min pin their keys, and no flag leaves them free" {
+    const saved = model_settings_mod.launch_locks;
+    defer model_settings_mod.launch_locks = saved;
+    const launch_was = settings_resolve.launch;
+    defer settings_resolve.launch = launch_was;
+    model_settings_mod.launch_locks = .{};
+    settings_resolve.launch = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.model("prefill_chunk_max").?.set);
+    try std.testing.expect(!model_settings_mod.launch_locks.model("prefill_chunk_min").?.set);
+    settings_resolve.launch = .{ .prefill_chunk_max = 4096, .prefill_chunk_min = 512 };
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expectEqualStrings("4096", model_settings_mod.launch_locks.model("prefill_chunk_max").?.text());
+    try std.testing.expectEqualStrings("512", model_settings_mod.launch_locks.model("prefill_chunk_min").?.text());
+}
+
+test "launch flags: --port pins server.port as typed, and no flag leaves it free" {
+    const saved = model_settings_mod.launch_locks;
+    defer model_settings_mod.launch_locks = saved;
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.port.set);
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .port = 8080 });
+    try std.testing.expectEqualStrings("8080", model_settings_mod.launch_locks.port.text());
+}
+
+test "launch flags: --no-update-check pins both automatic update checks, and no flag pins neither" {
+    const saved = model_settings_mod.launch_locks;
+    defer model_settings_mod.launch_locks = saved;
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.update_check.set);
+    try std.testing.expect(!model_settings_mod.launch_locks.pack_update_check.set);
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = true });
+    try std.testing.expectEqualStrings("--no-update-check", model_settings_mod.launch_locks.update_check.text());
+    try std.testing.expectEqualStrings("--no-update-check", model_settings_mod.launch_locks.pack_update_check.text());
+}
+
+test "launch flags: --skip-mem-preflight pins server.skip_mem_preflight, and no flag leaves it free" {
+    const saved = model_settings_mod.launch_locks;
+    defer model_settings_mod.launch_locks = saved;
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.skip_mem_preflight.set);
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .skip_mem_preflight = true });
+    try std.testing.expectEqualStrings("--skip-mem-preflight", model_settings_mod.launch_locks.skip_mem_preflight.text());
+}
+
+test "launch flags: --hf-cache pins server.hf_cache, and no flag leaves it free" {
+    const saved = model_settings_mod.launch_locks;
+    defer model_settings_mod.launch_locks = saved;
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.hf_cache.set);
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .hf_cache = true });
+    try std.testing.expectEqualStrings("--hf-cache", model_settings_mod.launch_locks.hf_cache.text());
+}
+
+test "launch flags: --wired-margin-gib pins server.wired_margin_gib to the flag's value, and no flag leaves it free" {
+    const saved = model_settings_mod.launch_locks;
+    const flag_was = server_state.wired_margin_flag_bytes;
+    defer {
+        model_settings_mod.launch_locks = saved;
+        server_state.wired_margin_flag_bytes = flag_was;
+    }
+    model_settings_mod.launch_locks = .{};
+    server_state.wired_margin_flag_bytes = null;
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.wired_margin_gib.set);
+    server_state.wired_margin_flag_bytes = 5 << 30;
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expectEqualStrings("5", model_settings_mod.launch_locks.wired_margin_gib.text());
+}
+
+test "launch flags: --max-concurrent pins the saved server key and every model's own key, and no flag leaves both free" {
+    const saved = model_settings_mod.launch_locks;
+    const flag_was = server_state.max_concurrent_flag;
+    defer {
+        model_settings_mod.launch_locks = saved;
+        server_state.max_concurrent_flag = flag_was;
+    }
+    model_settings_mod.launch_locks = .{};
+    server_state.max_concurrent_flag = null;
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.max_concurrent.set);
+    try std.testing.expect(!model_settings_mod.launch_locks.model("max_concurrent").?.set);
+    server_state.max_concurrent_flag = 4;
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expectEqualStrings("4", model_settings_mod.launch_locks.max_concurrent.text());
+    try std.testing.expectEqualStrings("4", model_settings_mod.launch_locks.model("max_concurrent").?.text());
+}
+
+test "a launch margin of 0 pins the saved setting instead of leaving it free" {
+    const saved = model_settings_mod.launch_locks;
+    const flag_was = server_state.wired_margin_flag_bytes;
+    defer {
+        model_settings_mod.launch_locks = saved;
+        server_state.wired_margin_flag_bytes = flag_was;
+    }
+    model_settings_mod.launch_locks = .{};
+    server_state.wired_margin_flag_bytes = 0;
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(model_settings_mod.launch_locks.wired_margin_gib.set);
+    try std.testing.expectEqualStrings("0", model_settings_mod.launch_locks.wired_margin_gib.text());
+}
+
+test "launch flags: --config-overrides pins yarn_factor only when it names the RoPE or the window" {
+    const saved = model_settings_mod.launch_locks;
+    defer model_settings_mod.launch_locks = saved;
+    defer model_parse.setConfigOverrides(null);
+    model_settings_mod.launch_locks = .{};
+    model_parse.setConfigOverrides("{\"text_config\":{\"num_experts_per_tok\":4}}");
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.model("yarn_factor").?.set);
+    model_parse.setConfigOverrides("{\"text_config\":{\"rope_parameters\":{\"factor\":4}}}");
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expectEqualStrings("--config-overrides", model_settings_mod.launch_locks.model("yarn_factor").?.text());
+}
+
+test "launch flags: each arch's Sushi Cooler opt-out flag pins that arch's model setting, and no flag leaves it free" {
+    const saved_off = model_mod.cooler_off;
+    defer model_mod.cooler_off = saved_off;
+    const saved = model_settings_mod.launch_locks;
+    defer model_settings_mod.launch_locks = saved;
+    inline for (comptime std.meta.tags(arch_config.Tag)) |t| {
+        if (comptime arch_config.coolerOptOut(t)) |o| {
+            model_settings_mod.launch_locks = .{};
+            model_mod.cooler_off = .empty;
+            pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+            try std.testing.expect(!model_settings_mod.launch_locks.model(o.setting).?.set);
+            model_mod.cooler_off.insert(t);
+            pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+            try std.testing.expectEqualStrings(o.flag, model_settings_mod.launch_locks.model(o.setting).?.text());
+        }
+    }
+}

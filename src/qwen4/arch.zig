@@ -328,6 +328,51 @@ pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     return .{ .drop_expert = !bf16, .stq_experts = !bf16, .cache_bias = !bf16 };
 }
 
+pub const memory_bill = struct {
+    pub const envelope_arch: []const u8 = "qwen4";
+
+    pub const OptionState = struct {
+        gdn_f32: ?bool = null,
+    };
+
+    pub const SavedGlobals = struct {
+        gdn_f32: bool = true,
+    };
+
+    pub fn parseFlag(state: *OptionState, args: []const []const u8, i: *usize) ?@import("../arch/memory_bill.zig").FlagParseResult {
+        const a = args[i.*];
+        if (!std.mem.eql(u8, a, "--qwen-gdn")) return null;
+        if (!@import("../flag_value.zig").follows(args, i.*)) {
+            return .{ .err = .{ .code = .missing_value, .flag = a, .detail = "expected 16 or 32" } };
+        }
+        i.* += 1;
+        if (std.mem.eql(u8, args[i.*], "16")) {
+            state.gdn_f32 = false;
+        } else if (std.mem.eql(u8, args[i.*], "32")) {
+            state.gdn_f32 = true;
+        } else {
+            return .{ .err = .{ .code = .bad_value, .flag = a, .detail = "expected 16 or 32" } };
+        }
+        return .consumed;
+    }
+
+    pub fn saveGlobals() SavedGlobals {
+        return .{ .gdn_f32 = @import("../model.zig").qwen_gdn_f32 };
+    }
+
+    pub fn applyGlobals(state: OptionState) void {
+        if (state.gdn_f32) |f32_on| @import("../model.zig").qwen_gdn_f32 = f32_on;
+    }
+
+    pub fn restoreGlobals(saved: SavedGlobals) void {
+        @import("../model.zig").qwen_gdn_f32 = saved.gdn_f32;
+    }
+
+    pub fn fillFlagUse(state: OptionState, use: *@import("../arch/flags.zig").LaunchFlagUse) void {
+        use.qwen_gdn_16 = state.gdn_f32 == false;
+    }
+};
+
 test "a model stamped as qwen4 is dispatched to qwen4" {
     const tag = registry.ofModelType(model_types[0]) orelse return;
     var xfm: Trunk = undefined;

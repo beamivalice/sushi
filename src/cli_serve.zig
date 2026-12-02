@@ -1,0 +1,772 @@
+//! Server-boot environment preparation, primary CPU-state loading, headless serve, and primary
+//! model serve runners (`src/main.zig`).
+//!
+//! Rank 1 leaf in the CLI DAG (imports `cli_flags.zig` only among CLI modules; never imports
+//! `main.zig`, `cli_dispatch.zig`, or `cli_offline.zig`).
+const std = @import("std");
+const http = @import("http.zig");
+const http_conn = @import("http_conn.zig");
+const request_policy = @import("request_policy.zig");
+const bills = @import("bills.zig");
+const bills_policy = @import("bills_policy.zig");
+const bills_machine = @import("bills_machine.zig");
+const mlx = @import("mlx.zig");
+const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
+const effort_mod = @import("effort.zig");
+const tokenizer_mod = @import("tokenizer.zig");
+const trunk = @import("trunk.zig");
+const model_discovery = @import("model_discovery.zig");
+const model_registry_mod = @import("model_registry.zig");
+const depth_bounds = @import("mtp_depth_bounds.zig");
+const chat_mod = @import("chat.zig");
+const server_mod = @import("server.zig");
+const server_state = @import("server_state.zig");
+const streaming_budget = @import("streaming_budget.zig");
+const scheduler_mod = @import("scheduler.zig");
+const model_load = @import("model_load.zig");
+const load_settings = @import("model_load/settings.zig");
+const model_settings_mod = @import("model_settings.zig");
+const cli_mod = @import("cli.zig");
+const cli_error = @import("cli_error.zig");
+const cli_flags = @import("cli_flags.zig");
+const arch_packs = @import("arch/packs.zig");
+const bench_mod = @import("bench.zig");
+const log = @import("log.zig");
+const metrics_mod = @import("metrics.zig");
+const sleep_inhibit_mod = @import("sleep_inhibit.zig");
+const parent_watch = @import("parent_watch.zig");
+const update_mod = @import("update.zig");
+
+const isGgufPath = model_discovery.isGgufModelPath;
+
+/// `sushi run` REPL thread: chats against the in-process server over
+/// its own Ollama /api/chat endpoint, then brings the server down cleanly
+/// (SIGTERM → the serve loop's shutdown path) when the user exits.
+fn replThreadMain(allocator: std.mem.Allocator, io: std.Io, port: u16, opts: cli_mod.ReplOptions) void {
+    cli_mod.runRepl(allocator, io, port, opts) catch |err| {
+        log.warn("chat REPL exited: {s}\n", .{@errorName(err)});
+    };
+    std.posix.raise(std.posix.SIG.TERM) catch {};
+}
+
+pub const PromptClient = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    body: []const u8,
+    stream: bool,
+    err: ?anyerror = null,
+
+    fn ready(port: u16) !std.Thread {
+        return std.Thread.spawn(.{}, run, .{ prompt_client.?, port });
+    }
+
+    fn run(self: *PromptClient, port: u16) void {
+        defer server_mod.requestShutdown();
+        cli_mod.runPrompt(self.allocator, self.io, port, self.body, self.stream, server_state.g_api_key) catch |err| {
+            self.err = err;
+        };
+    }
+};
+var prompt_client: ?*PromptClient = null;
+
+/// Registry resident-memory cap: the user's explicit value, or 80% of mlx's
+/// wired limit at startup (mirrors the MLX serve block). 0 = query failed →
+/// unlimited (the count cap still applies).
+fn autoResidentMemBytes(flag: ?u64) u64 {
+    if (flag) |bytes| return bytes;
+    return @as(u64, mlx.maxRecommendedWorkingSet()) * 4 / 5;
+}
+
+/// Owned environment state initialized by `prepareServeEnv` and torn down in LIFO order on exit.
+pub const ServeEnv = struct {
+    default_models_root_storage: ?[]u8 = null,
+    hf_root_storage: ?[]u8 = null,
+    discovery_storage: ?model_discovery.DiscoveryResult = null,
+    prompt_body: ?[]u8 = null,
+    prompt_state: ?PromptClient = null,
+
+    pub fn deinit(self: *ServeEnv, allocator: std.mem.Allocator) void {
+        if (self.discovery_storage) |*d| d.deinit();
+        log.closeFile();
+        prompt_client = null;
+        if (self.prompt_body) |body| allocator.free(body);
+        if (self.hf_root_storage) |r| allocator.free(r);
+        if (self.default_models_root_storage) |r| allocator.free(r);
+        self.* = .{};
+    }
+};
+
+fn resolveDefaultModelsRoot(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *ServeEnv,
+    launch: *cli_flags.LaunchArgs,
+    use_default_models_root: bool,
+) !void {
+    // An unspecified `--model-dir` falls back to the shared models root that
+    // `pull`/`list`/the app already agree on. Gated so `--model <path> --serve`
+    // still serves exactly the one model it named (cli.shouldDefaultModelsRoot).
+    if (launch.models_root == null and cli_mod.shouldDefaultModelsRoot(.{
+        .subcommand = use_default_models_root,
+        .serve_mode = launch.serve_mode,
+        .has_explicit_model = launch.model_dir.len > 0,
+    })) {
+        const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+        env.default_models_root_storage = try cli_mod.modelsRootPath(allocator, home);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var file = model_settings_mod.load(allocator, io, model_settings_mod.defaultPath(&path_buf));
+        defer file.deinit();
+        if (model_settings_mod.server(&file).models_dir) |dir| {
+            if (std.Io.Dir.openDirAbsolute(io, dir, .{})) |d| {
+                d.close(io);
+                allocator.free(env.default_models_root_storage.?);
+                env.default_models_root_storage = try allocator.dupe(u8, dir);
+            } else |err| log.warn("[model-settings] server.models_dir {s} cannot be opened ({s}), using the default models directory\n", .{ dir, @import("repl_tools.zig").folderOpenRefusal(err) catch |e| @errorName(e) });
+        }
+        launch.models_root = env.default_models_root_storage;
+    }
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var file = model_settings_mod.load(allocator, io, model_settings_mod.defaultPath(&path_buf));
+    defer file.deinit();
+    if (server_state.prefix_cache_disk_source == .default) if (model_settings_mod.server(&file).prefix_cache_disk_gb) |gb| {
+        server_state.prefix_cache_disk_bytes = @as(u64, gb) << 30;
+        server_state.prefix_cache_disk_source = .model_settings;
+        log.info("[model-settings] server.prefix_cache_disk_gb {d} sets the SSD prefix cache budget\n", .{gb});
+    };
+}
+
+fn openServeLogFile(
+    launch: *cli_flags.LaunchArgs,
+    bench_run: ?*bench_mod.InProcess,
+    repl_after_serve: bool,
+) !void {
+    // Persist the server log. The macOS app only keeps stderr in a 64 KB
+    // in-memory ring, so a server that crashed or was restarted takes its
+    // history with it — exactly when you need it (see the 2026-07-08 pi
+    // session post-mortem). Serving paths only; `pull`/`list` stay quiet.
+    //
+    // NOTE: opened AFTER `--log-level` is parsed (so the level gates what
+    // reaches disk) and BEFORE model discovery/loading (so weight-load and
+    // auto-context lines land in the file).
+    if (bench_run) |r| {
+        try r.prepare();
+        if (launch.log_file_arg == null) launch.log_file_arg = try r.logPath();
+    }
+    if (launch.serve_mode or repl_after_serve) {
+        var log_path_buf: [1024]u8 = undefined;
+        const chosen: ?[]const u8 = if (launch.log_file_arg) |a|
+            (if (std.mem.eql(u8, a, "off") or std.mem.eql(u8, a, "none")) null else a)
+        else if (std.c.getenv("HOME")) |h|
+            log.defaultLogPath(&log_path_buf, std.mem.span(h), launch.port) catch null
+        else
+            null;
+        if (chosen) |p| {
+            if (log.openFile(p, log.default_max_bytes)) |_| {
+                log.info("Logging to {s} (rotates at {d} MB)\n", .{ p, log.default_max_bytes / (1024 * 1024) });
+            } else |e| {
+                log.warn("could not open log file {s}: {s} (stderr only)\n", .{ p, @errorName(e) });
+            }
+        }
+    }
+}
+
+fn applyServerSettings(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    launch: *const cli_flags.LaunchArgs,
+    bench_run: ?*bench_mod.InProcess,
+) bool {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var file = model_settings_mod.load(allocator, io, model_settings_mod.defaultPath(&path_buf));
+    defer file.deinit();
+    const srv = model_settings_mod.server(&file);
+    scheduler_mod.setSkipMemPreflight(model_settings_mod.skipMemPreflight(launch.skip_mem_preflight, srv.skip_mem_preflight).value);
+    server_state.setMaxRequestMb(srv.max_request_mb);
+    server_state.setWiredMarginFile(srv.wired_margin_gib);
+    server_state.setMaxConcurrentFile(srv.max_concurrent);
+    server_state.setContinueAfterThought(model_settings_mod.continueAfterThought(launch.no_continue_after_thought, srv.continue_after_thought).value);
+    const hf_cache_on = model_settings_mod.hfCache(launch.hf_cache, srv.hf_cache).value;
+    const serving = launch.serve_mode and launch.prompt == null and bench_run == null;
+    if (serving) update_mod.startDailyCheck(io, launch.no_update_check, srv.update_check);
+    cli_mod.configurePackUpdates(io, serving and !launch.no_update_check, model_settings_mod.autoCheck(launch.no_update_check, srv.pack_update_check).value);
+    return hf_cache_on;
+}
+
+fn discoverServeModels(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *ServeEnv,
+    launch: *const cli_flags.LaunchArgs,
+    hf_cache_on: bool,
+) void {
+    // Plan 05 Phase 1: model discovery. When --model-dir is passed, scan
+    // the directory for subdirectories containing config.json. The
+    // discovered list is published via /v1/models.
+    if (launch.models_root == null and !(launch.hf_cache and launch.serve_mode)) return;
+
+    // Every `--model-dir`, first-wins on a repeated id (see
+    // `discoverModelsWithHf` for why de-dup is not optional here).
+    var roots_buf: [8][]const u8 = undefined;
+    var roots_n: usize = 0;
+    if (launch.models_root) |root| {
+        roots_buf[0] = root;
+        roots_n = 1;
+        for (launch.extra_roots[0..launch.extra_roots_n]) |r| {
+            roots_buf[roots_n] = r;
+            roots_n += 1;
+        }
+    }
+    const roots = roots_buf[0..roots_n];
+    if (hf_cache_on) {
+        env.hf_root_storage = model_discovery.hfHubCacheRoot(allocator) catch null;
+    }
+    const hf_extra_root: ?[]const u8 = if (env.hf_root_storage) |hf| blk: {
+        const hf_trim = std.mem.trimEnd(u8, hf, "/");
+        for (roots) |r| {
+            if (std.mem.eql(u8, std.mem.trimEnd(u8, r, "/"), hf_trim)) break :blk null;
+        }
+        break :blk hf;
+    } else null;
+    env.discovery_storage = model_discovery.discoverModelsWithHf(io, allocator, roots, hf_extra_root) catch |err| blk: {
+        log.warn("--model-dir scan failed: {s}\n", .{@errorName(err)});
+        break :blk null;
+    };
+    if (env.discovery_storage) |*d| {
+        if (d.models.len > 0) {
+            const hf_extra: usize = if (hf_extra_root != null) 1 else 0;
+            if (roots.len + hf_extra == 1) {
+                const only = if (roots.len == 1) roots[0] else hf_extra_root.?;
+                log.info("Discovered {d} model(s) under {s}:\n", .{ d.models.len, only });
+            } else {
+                log.info("Discovered {d} model(s) under {d} folders:\n", .{ d.models.len, roots.len + hf_extra });
+                for (roots) |r| log.info("  (scanning {s})\n", .{r});
+                if (hf_extra_root) |hf| log.info("  (scanning {s})\n", .{hf});
+            }
+            for (d.models) |m| {
+                if (m.bytes_on_disk) |b| {
+                    log.info("  - {s} ({d:.1} GB)\n", .{ m.id, @as(f64, @floatFromInt(b)) / 1_073_741_824.0 });
+                } else {
+                    log.info("  - {s}\n", .{m.id});
+                }
+            }
+            // No auto-select: when `--model` is omitted but `--model-dir` is
+            // present, the server starts HEADLESS (no primary model). All
+            // discovered models are registered as stubs and load on demand via
+            // `/v1/load-model` — chat OR media.
+        }
+    }
+}
+
+/// Prepares the serving/offline runtime environment (subcommand plumbing, effort tables,
+/// prompt client, default models root, log file, model-settings defaults, parent watchdog,
+/// model discovery, port availability check, REPL thread, metrics, and GGUF format refusal).
+pub fn prepareServeEnv(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *ServeEnv,
+    launch: *cli_flags.LaunchArgs,
+    run_model_dir: ?[]const u8,
+    use_default_models_root: bool,
+    bench_run: ?*bench_mod.InProcess,
+    repl_after_serve: *bool,
+) !void {
+    // Subcommand plumbing: `run <model>` supplies the model dir + serve
+    // mode; `run`/`serve` default the discovery root to ~/.sushi/models
+    // so every pulled model is loadable by name (Ollama-style).
+    if (run_model_dir) |d| {
+        launch.model_dir = d;
+        launch.serve_mode = true;
+    }
+    if (use_default_models_root) launch.serve_mode = true;
+    if (launch.prompt != null) {
+        if (launch.model_dir.len == 0) {
+            log.err("--prompt/-p requires --model <path> or run <model>\n", .{});
+            return error.PromptModelRequired;
+        }
+        launch.serve_mode = true;
+        repl_after_serve.* = false;
+    }
+    effort_mod.think_effort_flag = if (launch.run_opts.think == .effort) launch.run_opts.think.effort else null;
+    model_settings_mod.loadEffortTables(allocator, io);
+    if (launch.prompt) |text| {
+        env.prompt_body = try cli_mod.buildPromptBody(allocator, text, launch.run_opts.think, .{
+            .max_tokens = launch.max_tokens,
+            .temperature = launch.temperature(),
+            .top_p = launch.top_p_flag orelse 1.0,
+            .top_k = launch.top_k_flag orelse 0,
+        });
+        env.prompt_state = .{
+            .allocator = allocator,
+            .io = io,
+            .body = env.prompt_body.?,
+            .stream = launch.stream_mode,
+        };
+        prompt_client = &env.prompt_state.?;
+    }
+
+    try resolveDefaultModelsRoot(allocator, io, env, launch, use_default_models_root);
+
+    // `sushi run` on a TTY quiets logs to warn (unless --log-level was
+    // given) BEFORE the models-root scan below — discovery's per-directory
+    // `[discovery] skip …` info lines would otherwise spam the chat REPL.
+    if (repl_after_serve.* and launch.log_level_flag == null) log.setLevel(.warn);
+
+    try openServeLogFile(launch, bench_run, repl_after_serve.*);
+    if (launch.ssd_budget_bytes > 0) log.warnYellow(streaming_budget.ssd_budget_flag_deprecated_msg);
+    const hf_cache_on = applyServerSettings(allocator, io, launch, bench_run);
+
+    if (launch.parent_pid) |pid| {
+        parent_watch.start(pid) catch |err| {
+            log.err("--parent-pid: cannot start the watchdog: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+    }
+
+    discoverServeModels(allocator, io, env, launch, hf_cache_on);
+
+    // In serve mode, check if the port is already in use before loading the model
+    // (model loading takes seconds — fail fast instead of wasting time)
+    if (launch.serve_mode and bench_run == null) {
+        http_conn.ensurePortFree(io, launch.host, launch.port) catch |err| {
+            var msg_buf: [512]u8 = undefined;
+            if (http.startupRefusal(err, launch.host, launch.port, &msg_buf)) |msg| {
+                log.err("{s}\n", .{msg});
+                std.process.exit(1);
+            }
+            return err;
+        };
+    }
+
+    // `sushi run` on a TTY: chat REPL on a side thread. It polls
+    // /health until the model is up, then drives the server's own
+    // /v1/chat/completions (SSE) endpoint. (Logs were already quieted to warn above,
+    // before discovery, so streamed tokens aren't interleaved with [info]
+    // lines.)
+    if (repl_after_serve.* and launch.serve_mode) {
+        const t = std.Thread.spawn(.{}, replThreadMain, .{ allocator, io, launch.port, launch.run_opts }) catch |err| blk: {
+            log.warn("could not start chat REPL: {s}\n", .{@errorName(err)});
+            break :blk null;
+        };
+        if (t) |thread| thread.detach();
+    }
+
+    // Observability: the process-wide core is on before serving; `--no-metrics` keeps it off
+    // until POST /metrics/enable. Every LoadParams builder reads it back as the scheduler's initial sink.
+    if (launch.metrics_enabled) _ = metrics_mod.process.enable();
+
+    // An unsupported file format is refused by name before any config.json read.
+    if (isGgufPath(io, launch.model_dir)) {
+        log.err("[load] {s}: unsupported model format. Serve an MLX safetensors checkpoint (" ++ arch_packs.served_types_or ++ ").\n", .{launch.model_dir});
+        std.process.exit(1);
+    }
+}
+
+/// Prints version/launch args, initializes Metal GPU default device and RNG seed, and settles
+/// the MLX allocator and SSD disk-writer permit before loading weights or entering headless serve.
+pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_version: []const u8) !void {
+    // Print MLX version
+    var ver = mlx.mlx_string_new();
+    defer _ = mlx.mlx_string_free(ver);
+    try mlx.check(mlx.mlx_version(&ver));
+    log.info("sushi {s} (MLX {s})\n", .{ app_version, mlx.mlx_string_data(ver) });
+
+    // Echo the resolved arguments — makes drafter/target mismatches obvious
+    // from the log without having to scroll through the whole launch line in
+    // the parent's process listing.
+    log.info("[args] model: {s}\n", .{launch.model_dir});
+    if (launch.drafter_dir) |dir| {
+        log.info("[args] drafter: {s}\n", .{dir});
+    } else {
+        log.debug("[args] drafter: <none>\n", .{});
+    }
+    if (launch.serve_mode) {
+        log.info("[args] serve: {s}:{d}, ctx-size={d}, vision={s}, prevent-sleep={}\n", .{
+            launch.host,
+            launch.port,
+            launch.ctx_size,
+            if (launch.vision) "--vision" else if (launch.no_vision) "--no-vision" else "default",
+            sleep_inhibit_mod.isEnabled(),
+        });
+    }
+    if (launch.kv_quant_flag) |kv| switch (kv.scheme) {
+        .off => log.info("[args] kv-quant: off\n", .{}),
+        .affine => log.info("[args] kv-quant: affine {d}-bit (group={d})\n", .{ kv.bits, kv.group_size }),
+    } else {
+        log.info("[args] kv-quant: model default (resolved at load)\n", .{});
+    }
+
+    // Set GPU as default
+    var metal_avail: bool = false;
+    try mlx.check(mlx.mlx_metal_is_available(&metal_avail));
+    log.info("Metal GPU: {}\n", .{metal_avail});
+
+    if (metal_avail) {
+        const gpu_dev = mlx.mlx_device_new_type(.gpu, 0);
+        defer _ = mlx.mlx_device_free(gpu_dev);
+        try mlx.check(mlx.mlx_set_default_device(gpu_dev));
+    }
+
+    // Seed MLX RNG with current wall-clock time for non-deterministic sampling
+    _ = mlx.mlx_random_seed(@intCast(std.Io.Timestamp.now(io, .real).toMilliseconds()));
+    // The process's MLX setup ends here: MLX's allocator is read, so a load that is the engine's finds it known and
+    // asks MLX nothing (the device was asked above every command, `settleDeviceReads`).
+    if (metal_avail) {
+        mlx.noteAllocator();
+    }
+    server_state.disk_writer_permit_bytes = @import("kv_disk_writer.zig").permitForRam(@import("status.zig").getTotalMemBytes());
+}
+
+/// Heap-allocated primary model CPU state (`ModelConfig`, `Tokenizer`, `ChatConfig`).
+/// Ownership transfers to `ModelRegistry` once `entry.config != null` in serve mode; otherwise
+/// freed by `deinit` (including offline mode and early serve failures).
+pub const PrimaryCpuState = struct {
+    config: *model_mod.ModelConfig,
+    tok: *tokenizer_mod.Tokenizer,
+    chat_config: *chat_mod.ChatConfig,
+    owned_by_registry: bool = false,
+
+    pub fn deinit(self: *PrimaryCpuState, allocator: std.mem.Allocator) void {
+        if (self.owned_by_registry) return;
+        self.chat_config.deinit();
+        allocator.destroy(self.chat_config);
+        self.tok.deinit();
+        allocator.destroy(self.tok);
+        self.config.deinit(allocator);
+        allocator.destroy(self.config);
+        self.owned_by_registry = true;
+    }
+};
+
+/// Parses `config.json`, applies TP/model-settings overrides, validates `--think` effort,
+/// loads tokenizer & chat config, merges chat EOS/stop tokens, and sets `keeps_tower`.
+pub fn loadPrimaryCpuState(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    launch: *const cli_flags.LaunchArgs,
+) !PrimaryCpuState {
+    const model_dir = launch.model_dir;
+
+    const config_storage = try allocator.create(model_mod.ModelConfig);
+    config_storage.* = std.mem.zeroes(model_mod.ModelConfig);
+    errdefer {
+        config_storage.deinit(allocator);
+        allocator.destroy(config_storage);
+    }
+    config_storage.* = model_parse.parseConfig(io, allocator, model_dir) catch |err| {
+        log.err("cannot read the model at {s}: {s}{s}\n", .{ model_dir, cli_error.describe(err), if (err == error.FileNotFound) " (a model is a folder holding config.json)" else "" });
+        std.process.exit(1);
+    };
+    const config = config_storage;
+    config.tp_rank = launch.tp_rank_flag;
+    config.tp_size = launch.tp_size_flag;
+    config.tp_coord = launch.tp_coord_flag;
+    config.ibv_devices = launch.ibv_devices_flag;
+    load_settings.applyModelSettings(config, model_settings_mod.overrideFor(allocator, io, model_dir));
+    if (effort_mod.think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
+        var choices: [std.enums.values(effort_mod.Effort).len]effort_mod.Effort = undefined;
+        if (effort_mod.resolve(served.slice(), e)) |pick| {
+            if (pick.rerouted_from) |from| log.info("[effort] " ++ effort_mod.effort_reroute_notice ++ "\n", .{ config.model_type, @tagName(from), @tagName(pick.arm.effort) });
+        } else {
+            var w = std.Io.Writer.Allocating.init(allocator);
+            defer w.deinit();
+            try cli_mod.writeEffortRefusal(&w.writer, @tagName(e), config.model_type, effort_mod.listedWords(served.slice(), &choices));
+            log.err("--think: {s}\n", .{w.written()});
+            std.process.exit(1);
+        }
+    };
+    if (config.fp8_block128_trunk) {
+        log.info("Model: {s} ({d} layers, {d}-dim, raw FP8 E4M3FN block128 trunk)\n", .{ config.model_type, config.num_hidden_layers, config.hidden_size });
+    } else {
+        log.info("Model: {s} ({d} layers, {d}-dim, head_dim={d}, {d}h/{d}kv, {d}-bit {s} quant)\n", .{
+            config.model_type,
+            config.num_hidden_layers,
+            config.hidden_size,
+            config.head_dim,
+            config.num_attention_heads,
+            config.num_key_value_heads,
+            config.quant_bits,
+            @tagName(config.quant_mode),
+        });
+    }
+
+    log.info("Loading tokenizer...\n", .{});
+    const tok = try allocator.create(tokenizer_mod.Tokenizer);
+    tok.* = tokenizer_mod.loadTokenizer(io, allocator, model_dir) catch |err| {
+        allocator.destroy(tok);
+        log.err("failed to load tokenizer from {s}: {s} (incomplete download? `sushi pull` the model again to resume, or delete the dir)\n", .{ model_dir, cli_error.describe(err) });
+        std.process.exit(1);
+    };
+    errdefer {
+        tok.deinit();
+        allocator.destroy(tok);
+    }
+
+    const chat_config = try allocator.create(chat_mod.ChatConfig);
+    chat_config.* = chat_mod.loadChatConfig(io, allocator, model_dir, config.model_type) catch |err| {
+        allocator.destroy(chat_config);
+        return err;
+    };
+    errdefer {
+        chat_config.deinit();
+        allocator.destroy(chat_config);
+    }
+
+    // Merge the tokenizer's chat-terminator EOS into the stop set — ALWAYS,
+    // even when config.json already specified an eos_token_id. Some checkpoints
+    // (e.g. Qwen2.5-Coder-7B) set config.json eos_token_id to <|endoftext|>
+    // (151643) but their chat template ends turns with <|im_end|> (151645);
+    // stopping only on config's id leaks <|im_end|> into the output (breaks
+    // structured-JSON / tool-calling). Additive + dedup-guarded: this can only
+    // ADD a model-declared stop token, never remove one.
+    if (chat_config.eos_token) |eos_str| {
+        if (tok.special_tokens.get(eos_str)) |eos_id| {
+            if (!config.isEosToken(eos_id)) {
+                config.addEosToken(eos_id);
+                log.info("EOS token from tokenizer: {s} (id={d})\n", .{ eos_str, eos_id });
+            }
+        }
+    }
+    // Also add <|endoftext|> if it exists and wasn't already added.
+    if (tok.special_tokens.get("<|endoftext|>")) |eot_id| {
+        if (!config.isEosToken(eot_id)) {
+            config.addEosToken(eot_id);
+        }
+    }
+
+    // Treat <pad> as a stop token, but only if it's not token ID 0
+    // (ID 0 can be produced spuriously by models under long/confusing prompts)
+    if (tok.special_tokens.get("<pad>")) |pad_id| {
+        if (pad_id > 0 and !config.isEosToken(pad_id)) {
+            config.addEosToken(pad_id);
+            log.info("Added <pad> as stop token (id={d})\n", .{pad_id});
+        }
+    }
+
+    const load_vision = config.has_vision and !launch.no_vision;
+    config.keeps_tower = load_vision;
+
+    return .{
+        .config = config,
+        .tok = tok,
+        .chat_config = chat_config,
+    };
+}
+
+/// Primary-model serve mode: builds `ModelRegistry`, registers the launch folder, hands CPU state
+/// to the inference thread, and enters `server.serve`.
+pub fn runModelServe(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    env: *ServeEnv,
+    launch: *const cli_flags.LaunchArgs,
+    cpu: *PrimaryCpuState,
+    bench_run: ?*bench_mod.InProcess,
+) !void {
+    const discovery_for_registry = env.discovery_storage;
+    env.discovery_storage = null; // ownership moves to the registry
+
+    // Plan 05 Phase D: compute the effective max_resident_mem. When the
+    // user didn't pass an explicit cap, derive 80% of mlx's wired limit
+    // (mlx_set_wired_limit returns a value the platform considers safe
+    // for sustained GPU work). The wired limit was already applied in
+    // the inference thread's load path; here we mirror that calculation
+    // so the registry's eviction gate stays in sync. 0 disables the cap.
+    const effective_max_resident_mem = autoResidentMemBytes(launch.max_resident_mem_flag);
+    if (effective_max_resident_mem > 0) {
+        log.info("[registry] max_resident_models={d}, max_resident_mem={d:.1} GB\n", .{
+            launch.max_resident_models,
+            @as(f64, @floatFromInt(effective_max_resident_mem)) / 1_073_741_824.0,
+        });
+    } else {
+        log.info("[registry] max_resident_models={d}, max_resident_mem=unlimited\n", .{launch.max_resident_models});
+    }
+
+    const registry = try model_registry_mod.ModelRegistry.init(
+        allocator,
+        io,
+        discovery_for_registry,
+        launch.max_resident_models,
+        effective_max_resident_mem,
+        launch.idle_evict_secs,
+    );
+    defer registry.deinit();
+    registry.mem_cap_binds_alone = launch.max_resident_mem_flag != null;
+    registry.static_ceiling_bytes = bills_machine.ceilingNowStatic().planning();
+
+    // Register the loaded model. Use the pre-registered discovery entry
+    // when available (so id/path/bytes_on_disk are consistent across
+    // /v1/models listings); otherwise create a fresh stub.
+    const entry = try registry.registerLaunchFolder(launch.model_dir);
+    try registry.setDefault(entry.id);
+
+    // Ownership-transfer defer: registry takes ownership of
+    // config/tok/chat_config IF the inference-thread load installed
+    // them on `entry` (entry.config != null). Declared AFTER
+    // registry.deinit so it fires BEFORE it on scope exit — by the
+    // time registry.deinit walks the entry we've already decided who
+    // owns the heap pointers, so the caller's cpu.deinit can no-op.
+    defer if (entry.config != null) {
+        cpu.owned_by_registry = true;
+    };
+
+    const load_vision = cpu.config.has_vision and !launch.no_vision;
+    const params = model_load.LoadParams{
+        .registry = registry,
+        .entry = entry,
+        .config = cpu.config,
+        .tok = cpu.tok,
+        .chat_config = cpu.chat_config,
+        .model_dir = launch.model_dir,
+        .ctx_size = launch.ctx_size,
+        .drafter_dir = launch.drafter_dir orelse "",
+        .no_drafter = launch.no_drafter,
+        .mtp = launch.mtp_flag,
+        .mtp_head_kv_quant = trunk.Trunk.mtp_head_kv_quant_flag,
+        .mtp_depth = depth_bounds.active.max,
+        .load_vision = load_vision,
+        .kv_quant = launch.kv_quant_flag,
+        .prefix_cache_capacity = server_state.prefix_cache_capacity,
+        .prefix_cache_ram_enabled = server_state.prefix_cache_ram_enabled,
+        .prefix_cache_mem_bytes = server_state.prefix_cache_mem_bytes,
+        .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
+        .prefix_cache_disk_bytes = server_state.prefix_cache_disk_bytes,
+        .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
+        .memory_budget_tenths = launch.memory_budget_tenths,
+        .ssd_budget_bytes = launch.ssd_budget_bytes,
+        .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
+        .ssm_checkpoint_stride = bills_policy.effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, server_state.prefix_cache_capacity, server_state.prefix_cache_ram_enabled, server_state.prefix_cache_disk_bytes),
+        .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
+        .tokenize_cache_entries = request_policy.tokenize_cache_entries,
+        .metrics = metrics_mod.current(),
+    };
+    const launch_serve = launch.launchServe();
+    var serve_cfg = launch_serve.serverConfig();
+    serve_cfg.on_ready = if (launch.prompt != null) PromptClient.ready else null;
+    serve_cfg.embedded_client = if (bench_run != null) bench_mod.embeddedClient else null;
+    serve_cfg.default_force_mtp = launch.mtp_flag == true;
+    server_mod.serve(io, allocator, params, cpu.config, launch.host, launch.port, serve_cfg) catch |err| {
+        // A connection thread outlived the shutdown and still holds what main's defers would free.
+        if (err == error.ConnectionsOutliveShutdown) std.process.exit(1);
+        return err;
+    };
+    if (env.prompt_state) |ps| if (ps.err) |err| return err;
+    if (bench_run) |r| if (r.err) |err| return err;
+}
+
+/// Headless serve mode: start with NO primary model. The registry holds all
+/// discovery stubs; chat AND media models load on demand via `/v1/load-model`
+/// (or a request targeting a discovered id), coexisting under one memory
+/// budget. The scheduler's borrowed-view fields are seeded from a throwaway
+/// stub that's never installed on an entry (`no_initial_load`).
+pub fn runHeadlessServe(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    env: *ServeEnv,
+    launch: *const cli_flags.LaunchArgs,
+    app_version: []const u8,
+) !void {
+    const discovery = env.discovery_storage;
+    env.discovery_storage = null; // ownership moves to the registry
+    const launch_serve = launch.launchServe();
+
+    log.info("sushi {s} (headless — models load on demand)\n", .{app_version});
+    log.info("[args] serve: {s}:{d}\n", .{ launch.host, launch.port });
+
+    var stub = try model_load.headlessStubCpuState(allocator);
+    defer model_load.freeCpuState(allocator, &stub);
+
+    const effective_max_resident_mem = autoResidentMemBytes(launch.max_resident_mem_flag);
+    if (effective_max_resident_mem > 0) {
+        log.info("[registry] max_resident_models={d}, max_resident_mem={d:.1} GB\n", .{ launch.max_resident_models, @as(f64, @floatFromInt(effective_max_resident_mem)) / 1_073_741_824.0 });
+    } else {
+        log.info("[registry] max_resident_models={d}, max_resident_mem=unlimited\n", .{launch.max_resident_models});
+    }
+
+    const registry = try model_registry_mod.ModelRegistry.init(allocator, io, discovery, launch.max_resident_models, effective_max_resident_mem, launch.idle_evict_secs);
+    defer registry.deinit();
+    registry.mem_cap_binds_alone = launch.max_resident_mem_flag != null;
+    registry.static_ceiling_bytes = bills_machine.ceilingNowStatic().planning();
+
+    // Carrier entry for LoadParams (required field), never loaded here
+    // (`no_initial_load`). Prefer a discovered stub (so it's listed in
+    // /v1/models); else a throwaway placeholder — headless is valid with empty
+    // discovery because the app loads media/chat models by ABSOLUTE PATH via
+    // /v1/load-model (registerByPath), regardless of what --model-dir scans.
+    // No default is set, so a request that omits `model` gets a clean 503
+    // until a model is loaded.
+    var placeholder = model_registry_mod.LoadedModel{
+        .allocator = allocator,
+        .id = "",
+        .path = "",
+        .bytes_on_disk = null,
+        .arch_hint = .static(""),
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+    const carrier: *model_registry_mod.LoadedModel = blk: {
+        var it = registry.entries.valueIterator();
+        if (it.next()) |e| break :blk e.*;
+        log.info("Headless: no models under --model-dir; load by path via /v1/load-model.\n", .{});
+        break :blk &placeholder;
+    };
+
+    const params = model_load.LoadParams{
+        .registry = registry,
+        .entry = carrier,
+        .config = stub.config,
+        .tok = stub.tok,
+        .chat_config = stub.chat_config,
+        .model_dir = "",
+        .ctx_size = launch_serve.ctx_size,
+        .drafter_dir = launch.drafter_dir orelse "",
+        .no_drafter = launch.no_drafter,
+        .no_initial_load = true,
+        .load_vision = false,
+        .warmup_eager = false,
+        .kv_quant = launch.kv_quant_flag,
+        .mtp = launch.mtp_flag,
+        .mtp_head_kv_quant = trunk.Trunk.mtp_head_kv_quant_flag,
+        // Seed the scheduler's prefix-cache config from the server globals so
+        // on-demand (headless/discover-mode) loads get the SAME hot prefix
+        // cache as a `--model` startup load. Previously hardcoded to 0, which
+        // left `Scheduler.prefix_cache_capacity == 0` → every model loaded via
+        // `ensureLoaded` skipped `HotPrefixCache` init → cross-turn KV reuse
+        // was silently dead for the entire headless serving mode (the default
+        // `serve` path). Mirrors the LoadParams built in `runModelServe()`.
+        .prefix_cache_capacity = server_state.prefix_cache_capacity,
+        .prefix_cache_ram_enabled = server_state.prefix_cache_ram_enabled,
+        .prefix_cache_mem_bytes = server_state.prefix_cache_mem_bytes,
+        .prefix_cache_mem_resolver = bills.prefixCacheMemForLoad,
+        .prefix_cache_disk_resolver = bills.prefixCacheDiskForLoad,
+        .memory_budget_tenths = launch.memory_budget_tenths,
+        .ssd_budget_bytes = launch.ssd_budget_bytes,
+        .expert_cache_fit_resolver = streaming_budget.expertCacheFitForLoad,
+        .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
+        .ssm_checkpoint_max = server_state.ssm_checkpoint_max,
+        .tokenize_cache_entries = request_policy.tokenize_cache_entries,
+        .metrics = metrics_mod.current(),
+    };
+
+    var serve_cfg = launch_serve.serverConfig();
+    // On-demand MLX loads auto-attach an MTP sidecar (MTP is on unless a flag or the
+    // file says off), so the MoE force flag has to reach this path too.
+    serve_cfg.default_force_mtp = launch.mtp_flag == true;
+    server_mod.serve(io, allocator, params, stub.config, launch.host, launch.port, serve_cfg) catch |err| {
+        // A connection thread outlived the shutdown and still holds what main's defers would free.
+        if (err == error.ConnectionsOutliveShutdown) std.process.exit(1);
+        return err;
+    };
+}

@@ -80,6 +80,8 @@ const rules = .{
     @import("arch_model_leaf_import.zig"),
     @import("cache_cycle_layer.zig"),
     @import("model_layer_import.zig"),
+    @import("memory_bill_arch_seam.zig"),
+    @import("cli_layer_import.zig"),
 };
 
 const skipped_dirs = [_][]const u8{ "zig-cache", ".zig-cache", "zig-out", "lib" };

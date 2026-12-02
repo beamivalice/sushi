@@ -57,6 +57,7 @@ test {
     _ = @import("bills_mlx.zig");
     _ = @import("streaming_budget.zig");
     _ = @import("memory_bill.zig");
+    _ = @import("memory_bill_test.zig");
     _ = @import("effort.zig");
     _ = @import("reasoning_protocol.zig");
     _ = @import("decode_constraints.zig");
@@ -73,6 +74,7 @@ test {
     _ = @import("arch/seats.zig");
     _ = @import("arch/prefix_controller.zig");
     _ = @import("arch/flags.zig");
+    _ = @import("arch/memory_bill.zig");
     _ = @import("help.zig");
     _ = @import("flag_value.zig");
     _ = @import("cli_error.zig");
