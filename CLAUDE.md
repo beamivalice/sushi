@@ -2,7 +2,7 @@ The engine is your own code base and you will keep working on this, any defect y
 
 # Sushi — project context for AI
 
-A native Zig engine (`1.9.0-dev2` in `build.zig.zon`) for Apple Silicon serving Qwen3.8-Flash-Next (`qwen4_exp`), GLM-5.3-Flash (`glm5_next`),
+A native Zig engine (`1.9.0-dev3` in `build.zig.zon`) for Apple Silicon serving Qwen3.8-Flash-Next (`qwen4_exp`), GLM-5.3-Flash (`glm5_next`),
 DeepSeek-V4.1-Flash (`deepseek_v41`), Hy4-Flash (`hy_v4_flash`, from 1.8.0), and experimental Step-5 (`step5_vl`, unshipped — no published STQ pack yet); MiMo-V2.6-Flash (`mimo_v2`) is unsupported from 1.5.1 (never
 release-gated). **Sushi Cooler** is the primary Metal engine: Hy4-Flash (`DFly2`, `kv8`, `16`/`8` NAX/SIMD rows or `streamedRowsCap`) and Step-5 (`MTP-3`, `kv8`/`kv6`/`kv4`, `16`/`8` NAX/SIMD rows or `streamedRowsCap`) are
 Cooler-only; Qwen (`rowCap 8`, MTP, `kv8`) and DeepSeek (`DSpark`, `16`/`8` resident or `streamedRowsCap` when `slots >= 2 * top_k`)
@@ -82,12 +82,13 @@ that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`, 
 | [docs/perf-baselines.md](docs/perf-baselines.md) | method, roofline, shared EXL3 kernel timings, release ladders |
 | [docs/perf-gpu-power.md](docs/perf-gpu-power.md) | GPU efficiency against clock, the power ceiling macOS moves, a 60 W limit walk; sushi never limits the GPU |
 | [docs/ane_research.md](docs/ane_research.md) | M5 Max ANE (`h17g`) vs GPU NAX cleanroom Zig probes, `IOReport` privilege audit, ObjC ABI/error & oracle patterns |
-| [docs/bench/v1.8.0/summary.md](docs/bench/v1.8.0/summary.md) | release context ladders (`v1.4.0–v1.8.0`) and per-model benchmark reports |
+| [docs/bench/v1.9.0-dev3/summary.md](docs/bench/v1.9.0-dev3/summary.md) | release context ladders (`v1.4.0–v1.9.0-dev3`) and per-model benchmark reports |
 | [docs/quality-kld.md](docs/quality-kld.md) | `kld` tool, teacher fixtures, the 16x512 reading, lossless teacher rule |
 | [docs/process-ubench.md](docs/process-ubench.md) | `sushi-ubench`: microbench registry, CLI, rungs x arms tables, JSON and compare, the quiet-box steps it takes |
 | [docs/process-measurement.md](docs/process-measurement.md) | GPU lock, binary stamp, QoS, cooling, waiting, baseline lookup, recording, release bench, build environment |
 | [docs/process-bug-hunt.md](docs/process-bug-hunt.md) | bug hunt: surfaces, hunters and scratch tests, report, synthesis (refactor vs normal fix), closing findings |
 | [docs/process-pr-review.md](docs/process-pr-review.md) | PR flow (`branch -> PR -> DeepReview or FastTrack -> fix -> merge`), build & swarm review gates |
+| [docs/process-test-optimization.md](docs/process-test-optimization.md) | test profiles (`80g`/`200g`), `flock` lanes, LPT waves, `-Dstrip`, M5 Ultra timings, pre-PR speed checklist |
 | [docs/testsuite.md](docs/testsuite.md) | what a test may be, tiers (`test-host`, gpu, pack, bench), placement, how a test is built, what a change runs |
 | [tests/CLAUDE.md](tests/CLAUDE.md) | the integration-test matrix (auto-loads in `tests/`) |
 

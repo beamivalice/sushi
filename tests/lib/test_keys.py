@@ -35,7 +35,7 @@ LINKEDIT_DATA = (0x26, 0x29, 0x80000033, 0x80000034)
 ZEROFILL = (0x1, 0xC, 0x12)
 ENV_PREFIXES = ("SUSHI_", "MLX_", "QWEN", "DSV41", "GLM", "MIMO", "HY4", "STEP5")
 # Per-run paths and the gate's own switches, which no test reads.
-ENV_SKIP = re.compile(r"^(SUSHI_TEST_LOG|SUSHI_GATE_.*)$")
+ENV_SKIP = re.compile(r"^(SUSHI_TEST_LOG|SUSHI_TEST_SLOTS|SUSHI_GATE_.*)$")
 
 
 def normalized(path):

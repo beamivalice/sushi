@@ -1506,7 +1506,7 @@ pub const Model = struct {
             if (p.take(0, module, 0)) |raw| {
                 defer raw.deinit(self.gpa);
                 return d.dequant(raw, mine.len, self.s);
-            } else |_| {}
+            } else |e| if (e == error.EngramReadTimeout) return e;
         }
         if (try d.tryReadCached(self.gpa, mine)) |raw| {
             defer raw.deinit(self.gpa);

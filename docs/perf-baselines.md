@@ -1191,6 +1191,17 @@ Spec OFF (`--no-mtp`), tok/s (`75a20f8b` vs `a22fe330` and `b18faea6` code `4k/3
   first EOS (`96.14%` top-1, bit-exact to `a22fe330`), `-3.00%` better than `b18faea6`'s M5 Ultra reading `0.020555`
   ([quality-kld](quality-kld.md#hy4-eight-category)).
 
+## v1.9.0-dev3 release context ladder
+
+[Version summary and per-model reports](bench/v1.9.0-dev3/summary.md), 2026-12-03, Apple M5 Ultra 256 GB, 6 packs:
+Qwen STQ 4bpw, Qwen STQ 2bpw, Qwen 2bpw, DeepSeek STQ 2.7bpw, Hy4-Flash STQ 4bpw and GLM-5.3-Flash 2.4bpw, 4k to 128k,
+one binary from `59f6b4f18` (SHA `fa8baa6a`), shipping defaults, no cooldown, 0 late PSO and 0 PlanEscape across all
+runs. Code 4k decode 271.8 / 271.1 / 197.9 (MTP), 139.7 (DSpark), 156.8 (DFly2) and 100.2 (DFlash) tok/s. Against
+v1.8.0: Qwen STQ 4bpw prefill +7.1% to +10.5% through 64k, DeepSeek STQ 2.7bpw prefill +11.6% to +39.2% from 8k to 128k
+and decode +0.5% to +13.4% at 5 of 6 rungs, Hy4-Flash STQ 4bpw prefill up to +21.8% and decode +7.2% to +28.7% at 5 of
+6 rungs. Summary also includes the 10-arm looped-reasoning A/B (`59f6b4f18`, 16k prefill/decode, `c=4`, 6/6 tools, `T=1`
+bit-exact, 0 late PSO / 0 PlanEscape).
+
 ## v1.8.0 release context ladder
 
 [Version summary and per-model reports](bench/v1.8.0/summary.md), 2026-11-26, Apple M5 Ultra 256 GB, STQ packs only:
