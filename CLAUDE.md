@@ -86,6 +86,7 @@ that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`, 
 | [docs/process-ubench.md](docs/process-ubench.md) | `sushi-ubench`: microbench registry, CLI, rungs x arms tables, JSON and compare, the quiet-box steps it takes |
 | [docs/process-measurement.md](docs/process-measurement.md) | GPU lock, binary stamp, QoS, cooling, waiting, baseline lookup, recording, release bench, build environment |
 | [docs/process-bug-hunt.md](docs/process-bug-hunt.md) | bug hunt: surfaces, hunters and scratch tests, report, synthesis (refactor vs normal fix), closing findings |
+| [docs/process-pr-review.md](docs/process-pr-review.md) | PR flow (`branch -> PR -> DeepReview or FastTrack -> fix -> merge`), build & swarm review gates |
 | [docs/testsuite.md](docs/testsuite.md) | what a test may be, tiers (`test-host`, gpu, pack, bench), placement, how a test is built, what a change runs |
 | [tests/CLAUDE.md](tests/CLAUDE.md) | the integration-test matrix (auto-loads in `tests/`) |
 
@@ -267,37 +268,19 @@ commit + settings beside every new number; raw-file paths go to `docs/private/me
 - Confirm load lines (`[kv-cache]`, `[mtp]`, engagement lines) match the arm. Report 8-cat 16x512 KLD to first EOS
   (prose-only is gate only); teachers carry no lossy step.
 
-**Coordinator.** Reports partial work to the owner every :00 and :30 while work runs; relays owner decisions and rule
-changes to ALL live workers at once; checks each landing updated its matching doc, and this index when a doc appears.
+**PR & review** ([process-pr-review](docs/process-pr-review.md), [AGENTS.md](AGENTS.md)). Flow: `branch (worktree) -> PR -> DeepReview or FastTrack -> fix -> squash-merge -> cleanup`; authors never self-merge.
+- **DeepReview** (default — all prod/build/lint/bugfix/kernel/structural PRs): independent reviewer audits diff & invariants, runs local builds/tests (`0B`), approves only at 0 open P0/P1/P2.
+- **FastTrack** (≤ 10 min — pure test-speed PRs, 0 prod edits): independent reviewer checks coverage integrity & correctness and runs targeted modified filters + `zig build lint` + `tests/suite_guards.py` (`0B`); 0 open P0/P1/P2.
 
-**Remote CI.** Only `release.yml`: a clean checkout builds, packages, signs. Every other check runs locally: a
-landing's subset, the full suite at a series' end, `tests/gate.sh` on the commit a release cuts.
+**Coordinator & workers.** Coordinator reports partial work every :00/:30, relays owner rules to ALL live workers, verifies doc/index updates, and merges approved PRs. Workers report progress/blockers, commit per step, never push/merge unless told, and update matching docs. Remote CI is `release.yml` only; tests run locally (`tests/gate.sh` on release cut).
 
-**Workers.** Report progress and blockers to the coordinator; commit per step; don't push or merge unless told; put new
-knowledge in the matching doc in the branch.
+**Agent memory.** Save nothing unless owner asks: rules here, knowledge in `docs/`, deferred work in `docs/private/future.md`.
 
-**Agent memory.** Nothing is saved to agent memory unless the owner says so: a rule goes in this file, knowledge in
-`docs/`, deferred work in `docs/private/future.md`.
+**Bug hunt** ([process-bug-hunt](docs/process-bug-hunt.md)). Close new code with a hunt before phase done: 3 hunters in separate worktrees write/run scratch tests on tiny fixtures, reporting bug classes + siblings without fixing; coordinator refactors repeating classes or fixes one-offs; every finding closes by fix+test (never argument/deferral); one wave per agent.
 
-**Bug hunt** ([process-bug-hunt](docs/process-bug-hunt.md)). New code is closed by a hunt before its phase is called done.
-- Three hunters unless the owner sets otherwise, one surface each, each in its own worktree at the head, write and
-  run scratch tests on the tiny fixtures; they report, never fix, and name the bug class and its sibling sites for
-  every finding.
-- The coordinator synthesizes: per component, refactor when the class repeats, has siblings or is made possible by
-  the structure; a normal fix only for a one-off. The long-term codebase decides, not today's diff.
-- A finding closes by a fix with its regression test, or a test proving the contract: never by argument, never by
-  moving it to a later phase. A class a rule can name becomes a lint rule.
-- One wave per agent: a hunter or fixer that finishes its round or its batch of findings retires, and a fresh agent
-  takes the next surface or batch (no queues carried across waves); the owner sets the team size. A fixer on LOW or
-  MED findings in one area may take more tickets there; the coordinator decides which.
+**Clean up.** After merge, delete worktree + local/remote branch. Stop started processes by PID and clear temp files under `~/.sushi/runs/` and `~/.claude/jobs/` (keep raw files cited by committed numbers).
 
-**Clean up.** Once a branch lands, remove its worktree and branch (local and remote). When a job ends, stop by PID every
-process it started (servers, watchers, `tail -F`, samplers) and delete what it made under `~/.sushi/runs/` and
-`~/.claude/jobs/`, keeping only the raw files a committed number cites; packs need the owner.
-
-**Growth policy (ENFORCED).** This file holds rules and links only and stays under 30 KB; every rule bullet is
-≤ 3 lines. Knowledge, measurements and war stories go to `docs/` (converter knowledge to `docs/private/`); commit
-messages carry the story of a change.
+**Growth policy (ENFORCED).** Rules and links only, strictly < 30 KB, ≤ 3 lines per bullet. Knowledge/war stories go to `docs/` (converter notes to `docs/private/`); commits carry change history.
 
 ## Licensing
 
