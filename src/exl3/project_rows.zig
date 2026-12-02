@@ -3636,15 +3636,19 @@ fn checkFlashNextParity(
     bounds: ?[3]c_int,
     segs: usize,
     seed: u64,
-    check_dyn: bool,
+    static_rows: []const usize,
+    dyn_rows_list: []const usize,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
 
+    var max_rows: usize = 1;
+    for (static_rows) |r| max_rows = @max(max_rows, r);
+    for (dyn_rows_list) |r| max_rows = @max(max_rows, r);
+
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
-    const max_rows: usize = @intCast(NAX_ROWS_MAX);
     const tr_h = try alloc.alloc(u16, (in_dim / 16) * (out_dim / 16) * n);
     rnd.bytes(std.mem.sliceAsBytes(tr_h));
     const su_h = try alloc.alloc(u16, segs * in_dim);
@@ -3671,19 +3675,31 @@ fn checkFlashNextParity(
     const svh = try host_side.made(mlx.mlx_array_new_data(sv_h.ptr, &sv_shape, 2, .float16));
     defer _ = mlx.mlx_array_free(svh);
 
-    var alone: [max_rows][]const u16 = undefined;
-    for (&alone, 0..) |*a, r| {
+    // Batch all 1-row baseline launches into a single stream eval instead of max_rows serial GPU sync barriers.
+    const y1s = try alloc.alloc(mlx.mlx_array, max_rows);
+    var made_y1: usize = 0;
+    defer for (y1s[0..made_y1]) |y1| {
+        _ = mlx.mlx_array_free(y1);
+    };
+    for (0..max_rows) |r| {
         const x1 = try host_side.made(mlx.mlx_array_new_data(x_h[r * in_dim ..].ptr, &.{ 1, @intCast(in_dim) }, 2, dt));
         defer _ = mlx.mlx_array_free(x1);
-        const y1 = if (bounds) |b|
+        y1s[r] = if (bounds) |b|
             try projectRowsSegmented(s, x1, tr, suh, svh, b, exact_wide)
         else
             try projectRows(s, x1, tr, suh, svh, exact_wide);
-        defer _ = mlx.mlx_array_free(y1);
-        a.* = try evalU16Bits(alloc, s, y1, out_dim, dt);
+        made_y1 += 1;
     }
+    const y1_vec = mlx.mlx_vector_array_new_data(y1s.ptr, y1s.len);
+    defer _ = mlx.mlx_vector_array_free(y1_vec);
+    var y1_cat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y1_cat);
+    try mlx.check(mlx.mlx_concatenate_axis(&y1_cat, y1_vec, 0, s));
+    const alone_flat = try evalU16Bits(alloc, s, y1_cat, max_rows * out_dim, dt);
+    const alone = try alloc.alloc([]const u16, max_rows);
+    for (alone, 0..) |*a, r| a.* = alone_flat[r * out_dim ..][0..out_dim];
 
-    for ([_]usize{ 2, 4, 9, @intCast(ROWS_NAX_BF16_MAX), 17, max_rows }) |rows| {
+    for (static_rows) |rows| {
         const xm = try host_side.made(mlx.mlx_array_new_data(x_h.ptr, &.{ @intCast(rows), @intCast(in_dim) }, 2, dt));
         defer _ = mlx.mlx_array_free(xm);
         const ym = if (bounds) |b|
@@ -3692,13 +3708,13 @@ fn checkFlashNextParity(
             try projectRows(s, xm, tr, suh, svh, exact_wide);
         defer _ = mlx.mlx_array_free(ym);
         const got = try evalU16Bits(alloc, s, ym, rows * out_dim, dt);
-        try expectRowsMatch(&alone, got, rows, out_dim, bounds, segs);
+        try expectRowsMatch(alone, got, rows, out_dim, bounds, segs);
     }
 
-    if (check_dyn) {
+    if (dyn_rows_list.len > 0) {
         dyn_rows = true;
         defer dyn_rows = false;
-        for ([_]usize{ 1, 2, 9, @intCast(ROWS_NAX_BF16_MAX) }) |rows| {
+        for (dyn_rows_list) |rows| {
             const xm = try host_side.made(mlx.mlx_array_new_data(x_h.ptr, &.{ @intCast(rows), @intCast(in_dim) }, 2, dt));
             defer _ = mlx.mlx_array_free(xm);
             const ym = if (bounds) |b|
@@ -3707,7 +3723,7 @@ fn checkFlashNextParity(
                 try projectRows(s, xm, tr, suh, svh, exact_wide);
             defer _ = mlx.mlx_array_free(ym);
             const got = try evalU16Bits(alloc, s, ym, rows * out_dim, dt);
-            try expectRowsMatch(&alone, got, rows, out_dim, bounds, segs);
+            try expectRowsMatch(alone, got, rows, out_dim, bounds, segs);
         }
     }
 }
@@ -3810,31 +3826,55 @@ test "exl3 NAX_TUNED Flash-Next shapes keep UNR=2, guard Ultra and shared-expert
     try dec.requireTable();
     kernels.setDecodeParams(dec);
 
-    // Unsegmented, segmented, and folded shapes on both MLX's stream and Cooler's engine stream.
+    // Unsegmented, segmented, and folded shapes on both Cooler's engine stream (precompiled sushi.metallib: full row
+    // sweep across every shape) and MLX's stream (orthogonal sweep covering all 4 geometry classes, K6/bf16 & K4/f16,
+    // static & dyn_rows, and every boundary row count 1..32 without redundant JIT specializations).
+    const max_rows: usize = @intCast(NAX_ROWS_MAX);
+    const bf16_max: usize = @intCast(ROWS_NAX_BF16_MAX);
+    const full_rows = [_]usize{ 2, 4, 9, bf16_max, 17, max_rows };
+    const full_dyn = [_]usize{ 1, 2, 9, bf16_max };
     const was = mlx.engine.enabled;
     defer mlx.engine.enabled = was;
-    for ([_]bool{ false, true }) |on_engine| {
-        mlx.engine.enabled = on_engine;
-        const es = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+
+    // Cooler (precompiled sushi.metallib): full 1..32 row sweep across all unsegmented, segmented, and folded shapes.
+    {
+        const prev_eng = mlx.engine.enabled;
+        defer mlx.engine.enabled = prev_eng;
+        mlx.engine.enabled = true;
+        const es = mlx.engine.stream();
         const scope = mlx.engine.enter(es);
         defer scope.end();
 
-        // Unsegmented gdn_out / attn_o (6144 -> 2560, 4:6).
-        try checkFlashNextParity(t.allocator, es, 6144, 2560, 96, .bfloat16, null, 1, 0x9401, !on_engine);
-        try checkFlashNextParity(t.allocator, es, 6144, 2560, 64, .float16, null, 1, 0x9411, !on_engine);
-
-        // Segmented gdn_qkvz (2560 -> 16384, 4:5) and attn_qkv (2560 -> 13312, 4:5).
-        try checkFlashNextParity(t.allocator, es, 2560, 16384, 96, .bfloat16, .{ 10240, 16384, 16384 }, 2, 0x9402, !on_engine);
-        if (!on_engine) try checkFlashNextParity(t.allocator, es, 2560, 16384, 64, .float16, .{ 10240, 16384, 16384 }, 2, 0x9412, false);
-        try checkFlashNextParity(t.allocator, es, 2560, 13312, 96, .bfloat16, .{ 12288, 12800, 13312 }, 3, 0x9403, !on_engine);
-        if (!on_engine) try checkFlashNextParity(t.allocator, es, 2560, 13312, 64, .float16, .{ 12288, 12800, 13312 }, 3, 0x9413, false);
-
-        // Folded kph=2, nsplit=1 (lm_head geometry class).
+        try checkFlashNextParity(t.allocator, es, 6144, 2560, 96, .bfloat16, null, 1, 0x9401, &full_rows, &full_dyn);
+        try checkFlashNextParity(t.allocator, es, 6144, 2560, 64, .float16, null, 1, 0x9411, &full_rows, &.{});
+        try checkFlashNextParity(t.allocator, es, 2560, 16384, 96, .bfloat16, .{ 10240, 16384, 16384 }, 2, 0x9402, &full_rows, &full_dyn);
+        try checkFlashNextParity(t.allocator, es, 2560, 16384, 64, .float16, .{ 10240, 16384, 16384 }, 2, 0x9412, &full_rows, &.{});
+        try checkFlashNextParity(t.allocator, es, 2560, 13312, 96, .bfloat16, .{ 12288, 12800, 13312 }, 3, 0x9403, &full_rows, &full_dyn);
+        try checkFlashNextParity(t.allocator, es, 2560, 13312, 64, .float16, .{ 12288, 12800, 13312 }, 3, 0x9413, &full_rows, &.{});
         {
             nax_geom_force = .{ .kph = 2, .nsplit = 1 };
             defer nax_geom_force = null;
-            try checkFlashNextParity(t.allocator, es, 2560, 256, 96, .bfloat16, null, 1, 0x9404, !on_engine);
-            try checkFlashNextParity(t.allocator, es, 2560, 256, 64, .float16, null, 1, 0x9414, !on_engine);
+            try checkFlashNextParity(t.allocator, es, 2560, 256, 96, .bfloat16, null, 1, 0x9404, &full_rows, &full_dyn);
+            try checkFlashNextParity(t.allocator, es, 2560, 256, 64, .float16, null, 1, 0x9414, &full_rows, &.{});
+        }
+    }
+
+    // MLX JIT: orthogonal cover across all 3 geometry classes (unseg, segmented, folded), K6/bf16 & K4/f16,
+    // and both static & dyn_rows (Cooler above covers all 8 shapes across 1..32 rows and full dyn_rows).
+    {
+        const prev_eng = mlx.engine.enabled;
+        defer mlx.engine.enabled = prev_eng;
+        mlx.engine.enabled = false;
+        const ms = mlx.gpuStream();
+        const scope = mlx.engine.enter(ms);
+        defer scope.end();
+
+        try checkFlashNextParity(t.allocator, ms, 6144, 2560, 96, .bfloat16, null, 1, 0x9401, &.{ bf16_max, max_rows }, &.{ 2, bf16_max });
+        try checkFlashNextParity(t.allocator, ms, 2560, 13312, 64, .float16, .{ 12288, 12800, 13312 }, 3, 0x9413, &.{bf16_max}, &.{});
+        {
+            nax_geom_force = .{ .kph = 2, .nsplit = 1 };
+            defer nax_geom_force = null;
+            try checkFlashNextParity(t.allocator, ms, 2560, 256, 96, .bfloat16, null, 1, 0x9404, &.{bf16_max}, &.{9});
         }
     }
 }

@@ -1229,8 +1229,10 @@ test "exl3 rate groups: the shared expert riding the decode launches at DeepSeek
 
 test "exl3 rate groups: NAX shared expert matches lane reference and redo across TP4/TP2/TP1 widths and 3..16 rows" {
     const t = std.testing;
-    const s = mlx.gpuStream();
-    if (!mlx.streamIsGpu(s) or !kernels.gemmNaxOn()) return error.SkipZigTest;
+    const ms = mlx.gpuStream();
+    if (!mlx.streamIsGpu(ms) or !kernels.gemmNaxOn()) return error.SkipZigTest;
+    const was_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = was_eng;
     defer kernels.setDecodeParams(.mul1);
     defer {
         rg.prepared_force = null;
@@ -1241,34 +1243,68 @@ test "exl3 rate groups: NAX shared expert matches lane reference and redo across
     const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 40, 40, 40 } };
     const experts = [_]u32{ 4, 4 };
     const Case = struct { inter: usize, rows: []const usize };
-    for ([_]Case{
-        .{ .inter = 512, .rows = &.{ 3, 6 } },
-        .{ .inter = 1152, .rows = &.{ 8, 9 } },
-        .{ .inter = 2304, .rows = &.{ 12, 16 } },
-    }) |c| {
+
+    // 1. Cooler (precompiled sushi.metallib) covers all 3 TP4/TP2/TP1 widths (512, 1152, 2304),
+    //    all 6 row counts (3, 6, 8, 9, 12, 16), all variants, expand, and redo.
+    {
+        const prev_eng = mlx.engine.enabled;
+        defer mlx.engine.enabled = prev_eng;
+        mlx.engine.enabled = true;
+        const es = mlx.engine.stream();
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+
+        for ([_]Case{
+            .{ .inter = 512, .rows = &.{ 3, 6 } },
+            .{ .inter = 1152, .rows = &.{ 8, 9 } },
+            .{ .inter = 2304, .rows = &.{ 12, 16 } },
+        }) |c| {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            var f = try sharedLayer(arena.allocator(), es, 1024, c.inter, &rates, &experts, 6, 0xe1 + c.inter);
+            defer f.deinit();
+            var se = try sharedOf(&f);
+            defer freeBank(&se.bank);
+            for (c.rows) |rows| {
+                try f.redraw(arena.allocator(), rows, 400, null, 0xe1 + c.inter + rows);
+                try sharedFusedCase(t.allocator, es, &f, se, 0xe1 + c.inter + rows, .{
+                    .all_variants = rows == 6,
+                    .with_expand = rows == 6 or rows == 16,
+                    .first = rows >= 8,
+                    .use_bound = rows >= 8,
+                });
+                if (rows == 6) try redoCaseSteps(t.allocator, es, &f, se, &.{
+                    .{ .kind = .two, .folded = false },
+                    .{ .kind = .all, .folded = true },
+                });
+                if (rows == 16) try redoCaseSteps(t.allocator, es, &f, se, &.{
+                    .{ .kind = .three, .folded = true },
+                    .{ .kind = .all, .folded = false },
+                });
+            }
+        }
+    }
+
+    // 2. MLX JIT path verification for NAX shared expert (Cooler above covers all 3 widths, 6 row counts, expand, and redo).
+    {
+        const prev_eng = mlx.engine.enabled;
+        defer mlx.engine.enabled = prev_eng;
+        mlx.engine.enabled = false;
+        const scope = host_side.enter(ms);
+        defer scope.end();
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
-        var f = try sharedLayer(arena.allocator(), s, 1024, c.inter, &rates, &experts, 6, 0xe1 + c.inter);
+        var f = try sharedLayer(arena.allocator(), ms, 1024, 512, &rates, &experts, 6, 0xe1 + 512);
         defer f.deinit();
         var se = try sharedOf(&f);
         defer freeBank(&se.bank);
-        for (c.rows) |rows| {
-            try f.redraw(arena.allocator(), rows, 400, null, 0xe1 + c.inter + rows);
-            try sharedFusedCase(t.allocator, s, &f, se, 0xe1 + c.inter + rows, .{
-                .all_variants = rows == 6,
-                .with_expand = rows == 6 or rows == 16,
-                .first = rows >= 8,
-                .use_bound = rows >= 8,
-            });
-            if (rows == 6) try redoCaseSteps(t.allocator, s, &f, se, &.{
-                .{ .kind = .two, .folded = false },
-                .{ .kind = .all, .folded = true },
-            });
-            if (rows == 16) try redoCaseSteps(t.allocator, s, &f, se, &.{
-                .{ .kind = .three, .folded = true },
-                .{ .kind = .all, .folded = false },
-            });
-        }
+        try f.redraw(arena.allocator(), 6, 400, null, 0xe1 + 512 + 6);
+        try sharedFusedCase(t.allocator, ms, &f, se, 0xe1 + 512 + 6, .{
+            .all_variants = false,
+            .with_expand = false,
+            .first = true,
+            .use_bound = true,
+        });
     }
 }
 
@@ -1654,14 +1690,19 @@ fn freeBank(b: *root.Bank) void {
 
 test "exl3 rate groups: prefill rows hold the f32-truth bar for every codebook, past 24 groups" {
     const t = std.testing;
-    const s = mlx.gpuStream();
-    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const ms = mlx.gpuStream();
+    if (!mlx.streamIsGpu(ms)) return error.SkipZigTest;
+    const was_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = was_eng;
+    defer kernels.setDecodeParams(.mul1);
+
     const few = [_][3]u32{ .{ 24, 24, 24 }, .{ 24, 24, 48 }, .{ 48, 48, 48 } };
     const four_rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 }, .{ 48, 48, 48 }, .{ 64, 40, 64 } };
     var many: [26][3]u32 = undefined;
     for (&many, 0..) |*r, i| r.* = four_rates[i % four_rates.len];
-    // Mirror the decode codebook sweep: every codebook runs against f32 truth, both pack and tile-major run on
-    // the production tabled/pair codebooks (spec1, pair1) and the 26-group per-rate spec1 bank (>24 groups).
+    // Mirror the decode codebook sweep: every codebook runs against f32 truth on Cooler (precompiled sushi.metallib),
+    // both pack and tile-major run on the production tabled/pair codebooks (spec1, pair1) and the 26-group per-rate
+    // spec1 bank (>24 groups), plus MLX JIT cross-checks both scalar/pack (spec1 w15) and pair/tile-major (pair1 w16).
     const per_cb_tm = [_][]const bool{
         &.{false},
         &.{true},
@@ -1678,31 +1719,70 @@ test "exl3 rate groups: prefill rows hold the f32-truth bar for every codebook, 
         // A row picks 8 distinct experts, so the three groups of the shared layouts hold 2 + 3 + 4 of them.
         var experts: [rg.max_groups]u32 = undefined;
         for (experts[0..rates.len], 0..) |*e, i| e.* = 2 + @as(u32, @intCast(i % 3));
-        var f = try Fixture.init(alloc, s, .{ .hidden = 512, .inter = 256, .rates = rates, .experts = experts[0..rates.len], .rows = 20, .topk = 8, .banks = .{ 0.0126, 1.03, 0.0083, 1.009 }, .x_scale = 40 });
-        defer f.deinit();
-        var tm: ?rg.Ragged = null;
-        defer if (tm) |*m| m.deinit();
-        const want = try hostTruth(alloc, &f, dec);
-        const x3 = try rg.reshaped(s, f.x, &.{ 20, 1, 512 });
-        defer _ = mlx.mlx_array_free(x3);
-        const ids = try rg.reshaped(s, f.slots, &.{ 20, 1, 8 });
-        defer _ = mlx.mlx_array_free(ids);
-        const sc = try rg.reshaped(s, f.scores, &.{ 20, 1, 8 });
-        defer _ = mlx.mlx_array_free(sc);
-        defer kernels.setDecodeParams(.mul1);
-        for (orders) |use_tm| {
-            const rb: *const rg.Ragged = if (use_tm) blk: {
-                if (tm == null) tm = try rg.tileMajorCopy(s, &f.rb);
-                break :blk &tm.?;
-            } else &f.rb;
-            const y = try root.moeRagged(s, x3, rb, ids, sc, dec, false, null, null);
-            defer _ = mlx.mlx_array_free(y);
-            var cy = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(cy);
-            const got = try toF32(s, y, &cy);
-            for (got) |v| try t.expect(std.math.isFinite(v));
-            const bar: f64 = if (rg.rateGroupsInt8Serves(&f.rb, dec)) 0.03 else 0.01;
-            try t.expect(relRms(got, want) < bar);
+        const spec: Spec = .{ .hidden = 512, .inter = 256, .rates = rates, .experts = experts[0..rates.len], .rows = 20, .topk = 8, .banks = .{ 0.0126, 1.03, 0.0083, 1.009 }, .x_scale = 40 };
+
+        var want: []f32 = &.{};
+        var bar: f64 = 0.01;
+
+        // 1. Cooler (precompiled sushi.metallib, non-nested scope): full codebook x tile-order sweep incl. 26-group bank.
+        {
+            const prev_eng = mlx.engine.enabled;
+            defer mlx.engine.enabled = prev_eng;
+            mlx.engine.enabled = true;
+            const es = mlx.engine.stream();
+            const es_scope = mlx.engine.enter(es);
+            defer es_scope.end();
+
+            var f = try Fixture.init(alloc, es, spec);
+            defer f.deinit();
+            var tm: ?rg.Ragged = null;
+            defer if (tm) |*m| m.deinit();
+            want = try hostTruth(alloc, &f, dec);
+            const x3 = try rg.reshaped(es, f.x, &.{ 20, 1, 512 });
+            defer _ = mlx.mlx_array_free(x3);
+            const ids = try rg.reshaped(es, f.slots, &.{ 20, 1, 8 });
+            defer _ = mlx.mlx_array_free(ids);
+            const sc = try rg.reshaped(es, f.scores, &.{ 20, 1, 8 });
+            defer _ = mlx.mlx_array_free(sc);
+            bar = if (rg.rateGroupsInt8Serves(&f.rb, dec)) 0.03 else 0.01;
+            for (orders) |use_tm| {
+                const rb: *const rg.Ragged = if (use_tm) blk: {
+                    if (tm == null) tm = try rg.tileMajorCopy(es, &f.rb);
+                    break :blk &tm.?;
+                } else &f.rb;
+                const y = try root.moeRagged(es, x3, rb, ids, sc, dec, false, null, null);
+                defer _ = mlx.mlx_array_free(y);
+                var cy = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cy);
+                const got = try toF32(es, y, &cy);
+                for (got) |v| try t.expect(std.math.isFinite(v));
+                try t.expect(relRms(got, want) < bar);
+            }
+        }
+
+        // 2. MLX JIT cross-check (strictly outside Cooler scope) on scalar/pack (spec1 w15) and pair/tm (pair1 w16).
+        if (which == 2 or which == 4) {
+            const prev_eng_mlx = mlx.engine.enabled;
+            defer mlx.engine.enabled = prev_eng_mlx;
+            mlx.engine.enabled = false;
+            var fm = try Fixture.init(alloc, ms, spec);
+            defer fm.deinit();
+            var tm_m: ?rg.Ragged = if (which == 4) try rg.tileMajorCopy(ms, &fm.rb) else null;
+            defer if (tm_m) |*m| m.deinit();
+            const rb_m: *const rg.Ragged = if (tm_m) |*m| m else &fm.rb;
+            const x3_m = try rg.reshaped(ms, fm.x, &.{ 20, 1, 512 });
+            defer _ = mlx.mlx_array_free(x3_m);
+            const ids_m = try rg.reshaped(ms, fm.slots, &.{ 20, 1, 8 });
+            defer _ = mlx.mlx_array_free(ids_m);
+            const sc_m = try rg.reshaped(ms, fm.scores, &.{ 20, 1, 8 });
+            defer _ = mlx.mlx_array_free(sc_m);
+            const y_m = try root.moeRagged(ms, x3_m, rb_m, ids_m, sc_m, dec, false, null, null);
+            defer _ = mlx.mlx_array_free(y_m);
+            var cy_m = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cy_m);
+            const got_m = try toF32(ms, y_m, &cy_m);
+            for (got_m) |v| try t.expect(std.math.isFinite(v));
+            try t.expect(relRms(got_m, want) < bar);
         }
     }
 }
