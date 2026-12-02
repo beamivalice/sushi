@@ -1914,7 +1914,7 @@ pub const specs: []const KernelSpec = &.{
 
     // ── src/hc_kernels.zig & src/sparse_select.zig: DSv41-only kernels (7 SIMD + 2 NAX) ──
     .{
-        .name = "dsv41_hc_mix_nax",
+        .name = "sushi_hc_mix_nax",
         .nax = true,
         .header = metal_def.NAX_HEADER ++ hck.HC_HEADER,
         .source = hck.HC_MIX_NAX_SOURCE,
@@ -1936,7 +1936,7 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = hcMixNaxFcFilter,
     },
     .{
-        .name = "dsv41_hc_stage",
+        .name = "sushi_hc_stage",
         .header = hck.HC_HEADER,
         .source = hck.HC_STAGE_SOURCE,
         .inputs = &.{
@@ -1961,7 +1961,7 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = hcStageFcFilter,
     },
     .{
-        .name = "dsv41_hc_stage_x",
+        .name = "sushi_hc_stage_x",
         .header = hck.HC_HEADER,
         .source = hck.HC_STAGE_X_SOURCE,
         .inputs = &.{
@@ -1990,7 +1990,7 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = hcStageFcFilter,
     },
     .{
-        .name = "dsv41_hc_stage_z",
+        .name = "sushi_hc_stage_z",
         .header = hck.HC_HEADER,
         .source = hck.HC_STAGE_Z_SOURCE,
         .inputs = &.{
@@ -2018,8 +2018,7 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = hcStageZFcFilter,
     },
     .{
-        .name = "dsv41_hc_split",
-        .disambig = "2in",
+        .name = "sushi_hc_split",
         .source = hck.HC_SPLIT_SOURCE,
         .inputs = &.{
             .{ .name = "z", .ty = fix(.float32) },
@@ -2036,7 +2035,7 @@ pub const specs: []const KernelSpec = &.{
         },
     },
     .{
-        .name = "dsv41_hc_norm",
+        .name = "sushi_hc_norm",
         .source = hck.HC_NORM_SOURCE,
         .inputs = &.{
             .{ .name = "z", .ty = fix(.float32) },
@@ -2059,7 +2058,7 @@ pub const specs: []const KernelSpec = &.{
         },
     },
     .{
-        .name = "dsv41_hc_expand",
+        .name = "sushi_hc_expand",
         .source = hck.HC_EXPAND_SOURCE,
         .inputs = &.{
             .{ .name = "x", .ty = par("T") },
@@ -2075,7 +2074,7 @@ pub const specs: []const KernelSpec = &.{
         },
     },
     .{
-        .name = "dsv41_index_tile",
+        .name = "sushi_index_tile",
         .source = sparse.IDX_TILE_SOURCE,
         .inputs = &.{
             .{ .name = "q", .ty = par("T") },
@@ -2096,7 +2095,7 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = indexTileFcFilter,
     },
     .{
-        .name = "dsv41_index_tile_nax",
+        .name = "sushi_index_tile_nax",
         .nax = true,
         .header = if (custom.is_codegen) metal_def.NAX_HEADER else "",
         .source = if (custom.is_codegen) sparse.IDX_TILE_NAX_SOURCE else "",

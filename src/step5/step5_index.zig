@@ -504,7 +504,7 @@ pub const idx_select_source: [:0]const u8 = "#pragma clang fp contract(off)\n" +
     \\}
     \\const int n = visible;
     \\const auto xr = x + size_t(row) * size_t(x_shape[1]);
-    \\#define ELEM(i) dsv41_key(xr[i])
+    \\#define ELEM(i) sushi_key(xr[i])
     \\#define EMIT(p, i) dst[(p)] = int(i) | (RSIZE << 24)
     \\
 ++ sparse.TOPK_BODY ++
@@ -528,7 +528,7 @@ pub const idx_select_chunk_source: [:0]const u8 = "#pragma clang fp contract(off
     \\const size_t c0 = size_t(visible) * size_t(sp) / size_t(S);
     \\const int n = int(size_t(visible) * size_t(sp + 1) / size_t(S) - c0);
     \\const auto xr = x + size_t(row) * size_t(x_shape[1]) + c0;
-    \\#define ELEM(i) dsv41_key(xr[i])
+    \\#define ELEM(i) sushi_key(xr[i])
     \\#define EMIT(p, i) cand[(size_t(row) * size_t(S) + size_t(sp)) * size_t(kk[0]) + (p)] = int(c0) + (i)
     \\
 ++ sparse.TOPK_BODY;
@@ -547,7 +547,7 @@ pub const idx_select_merge_source: [:0]const u8 = "#pragma clang fp contract(off
     \\const int n = ids_shape[1];
     \\const auto xr = x + size_t(row) * size_t(x_shape[1]);
     \\const auto ir = ids + size_t(row) * size_t(n);
-    \\#define ELEM(i) dsv41_key(xr[ir[i]])
+    \\#define ELEM(i) sushi_key(xr[ir[i]])
     \\#define EMIT(p, i) dst[(p)] = ir[i] | (RSIZE << 24)
     \\
 ++ sparse.TOPK_BODY ++

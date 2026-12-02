@@ -489,7 +489,7 @@ test "hy4 cooler: where the GPU grants a top-k kernel fewer than 1,024 threads a
         mlx.engine.kernel.grant_cap = std.math.maxInt(usize);
         mlx.engine.kernel.grant_cap_name = "";
     }
-    for ([_][]const u8{ "dsv41_topk", "sushi_hy4_index_pick" }) |name| {
+    for ([_][]const u8{ "sushi_topk", "sushi_hy4_index_pick" }) |name| {
         sparse.topk_tg = 1024;
         hy4_index.pick_tg = null;
         mlx.engine.kernel.grant_cap = 512;

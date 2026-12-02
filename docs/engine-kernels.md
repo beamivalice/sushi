@@ -288,7 +288,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   would be 2^-9. The error against the CPU f32 `attnCore` is 4e-6 to 1.3e-5 of peak, the GPU `attnCore` 3.5e-4 to 7e-4
   (its f32 matmul keeps ~11 bits).
 - An f32 operand that is not a bf16 value reaches the unit the same way, scaled first so the low part is a normal
-  half (`dsv41_hc_mix_nax`: the weights times 1024 as two halves, 6e-7 of peak against the f64 truth where the strict
+  half (`sushi_hc_mix_nax`: the weights times 1024 as two halves, 6e-7 of peak against the f64 truth where the strict
   ALU sum reads 2.5e-7). A sum of squares of the same rows stays on the ALUs and crosses lanes by `simd_shuffle_xor`.
 - A matrix's per-lane (row, column) is `fm = (lane / 4 & 4) + (lane / 2) % 4`, `fn = (lane / 4 & 2) * 2 + (lane % 2) * 2`
   with `thread_elements()`: the online rescale and the output store use it instead of a threadgroup round trip.
@@ -570,7 +570,7 @@ parameters rather than `.ct_int` / `.ct_bool` build-time sweeps ([sushi.metallib
   threadgroup_y = min(8, R)); longer columns pre-sum at stride 8 or in trees, so a serial mirror declines past 8.
 - On an M5 (NAX) MLX's f32 `matmul` is TF32-class: both operands keep their top 10 mantissa bits (truncated, not
   rounded), the products are exact, and a K = 4 sum is `(p0 + p1) + (p2 + p3)`. A kernel that reproduces such a matmul
-  truncates the operands the same way and is bit-identical (DeepSeek's `hcExpand`, `dsv41_hc_expand`); a fma chain, a
+  truncates the operands the same way and is bit-identical (DeepSeek's `hcExpand`, `sushi_hc_expand`); a fma chain, a
   sequential sum or round-to-nearest operands differ in 9% of bf16 and every f32 element. A true-f32 GPU (M1) does not
   match, so the fused arm is gated by a load probe against the chain.
 - A kernel that reproduces MLX's single-row reduction inside a wider (or narrower) threadgroup runs MLX's threads as

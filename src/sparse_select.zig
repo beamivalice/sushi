@@ -1,7 +1,6 @@
 //! The sparse-select kernels Sushi Cooler's archs share: the indexer's relu-weighted scores over cached keys (one
 //! thread a key, or a matrix tile for a wide block) and the top-k of each row (one threadgroup a row, or split in
-//! chunks and merged; ties to the lower index). Each launch takes a stream and returns an array the caller frees;
-//! pipeline names keep their first arch's prefix, so the warm manifests' recipes do not move.
+//! chunks and merged; ties to the lower index). Each launch takes a stream and returns an array the caller frees.
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const metal_def = @import("metal_def.zig");
@@ -148,7 +147,7 @@ pub const TOPK_PRE =
 pub const TOPK_SOURCE = TOPK_PRE ++
     \\const int l = threadgroup_position_in_grid.y, n = x_shape[1];
     \\const auto xr = x + size_t(l) * n;
-    \\#define ELEM(i) dsv41_key(xr[i])
+    \\#define ELEM(i) sushi_key(xr[i])
     \\#define EMIT(p, i) out[size_t(l) * K + (p)] = (i)
     \\
 ++ TOPK_BODY;
@@ -159,7 +158,7 @@ pub const TOPK_CHUNK_SOURCE = TOPK_PRE ++
     \\const size_t c0 = size_t(N) * g / G;
     \\const int n = int(size_t(N) * (g + 1) / G - c0);
     \\const auto xr = x + size_t(l) * N + c0;
-    \\#define ELEM(i) dsv41_key(xr[i])
+    \\#define ELEM(i) sushi_key(xr[i])
     \\#define EMIT(p, i) out[(size_t(l) * G + g) * kk[0] + (p)] = int(c0) + (i)
     \\
 ++ TOPK_BODY;
@@ -168,7 +167,7 @@ pub const TOPK_CHUNK_SOURCE = TOPK_PRE ++
 pub const TOPK_BELOW_SOURCE = TOPK_PRE ++
     \\const int l = threadgroup_position_in_grid.y, n = x_shape[1];
     \\const auto xr = x + size_t(l) * n;
-    \\#define ELEM(i) dsv41_key(xr[i])
+    \\#define ELEM(i) sushi_key(xr[i])
     \\#define EMIT(p, i) out[size_t(l) * K + (p)] = (int(i) < lens[l] ? int(i) : -1)
     \\
 ++ TOPK_BODY;
@@ -178,13 +177,13 @@ pub const TOPK_MERGE_SOURCE = TOPK_PRE ++
     \\const int l = threadgroup_position_in_grid.y, n = ids_shape[1];
     \\const auto xr = x + size_t(l) * x_shape[1];
     \\const auto ir = ids + size_t(l) * n;
-    \\#define ELEM(i) dsv41_key(xr[ir[i]])
+    \\#define ELEM(i) sushi_key(xr[ir[i]])
     \\#define EMIT(p, i) out[size_t(l) * kk[0] + (p)] = ir[i]
     \\
 ++ TOPK_BODY;
 
 pub const TOPK_HEADER = metal_keys.HEADER ++
-    \\inline uint dsv41_key(float f) { return sushi_float_key_nan_high(f); }
+    \\inline uint sushi_key(float f) { return sushi_float_key_nan_high(f); }
 ;
 
 /// The indexer's scores `[L, nb]`: sum over heads of weight * relu(q_h . k_n), a weight being its projection times
@@ -349,14 +348,14 @@ pub const IDX_TILE_SOURCE =
     \\  }
 ;
 
-var topk_def = Def{ .name = "dsv41_topk", .ins = &.{ "x", "kk" }, .outs = &.{"out"}, .source = TOPK_SOURCE, .header = TOPK_HEADER };
-var topk_below_def = Def{ .name = "dsv41_topk_below", .ins = &.{ "x", "kk", "lens" }, .outs = &.{"out"}, .source = TOPK_BELOW_SOURCE, .header = TOPK_HEADER };
-var topk_chunk_def = Def{ .name = "dsv41_topk_chunk", .ins = &.{ "x", "kk" }, .outs = &.{"out"}, .source = TOPK_CHUNK_SOURCE, .header = TOPK_HEADER };
-var topk_merge_def = Def{ .name = "dsv41_topk_merge", .ins = &.{ "x", "ids", "kk" }, .outs = &.{"out"}, .source = TOPK_MERGE_SOURCE, .header = TOPK_HEADER };
-var idx_score_def = Def{ .name = "dsv41_index_scores", .ins = &.{ "q", "keys", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_SCORE_SOURCE };
-var idx_tile_def = Def{ .name = "dsv41_index_tile", .ins = &.{ "q", "keys", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_TILE_SOURCE };
+var topk_def = Def{ .name = "sushi_topk", .ins = &.{ "x", "kk" }, .outs = &.{"out"}, .source = TOPK_SOURCE, .header = TOPK_HEADER };
+var topk_below_def = Def{ .name = "sushi_topk_below", .ins = &.{ "x", "kk", "lens" }, .outs = &.{"out"}, .source = TOPK_BELOW_SOURCE, .header = TOPK_HEADER };
+var topk_chunk_def = Def{ .name = "sushi_topk_chunk", .ins = &.{ "x", "kk" }, .outs = &.{"out"}, .source = TOPK_CHUNK_SOURCE, .header = TOPK_HEADER };
+var topk_merge_def = Def{ .name = "sushi_topk_merge", .ins = &.{ "x", "ids", "kk" }, .outs = &.{"out"}, .source = TOPK_MERGE_SOURCE, .header = TOPK_HEADER };
+var idx_score_def = Def{ .name = "sushi_index_scores", .ins = &.{ "q", "keys", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_SCORE_SOURCE };
+var idx_tile_def = Def{ .name = "sushi_index_tile", .ins = &.{ "q", "keys", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_TILE_SOURCE };
 
-/// `IDX_TILE_SOURCE` on the matrix units (`dsv41_nax_mma<16, 32>`) for IH=32, IHD=128, bf16 operands: 8 query rows
+/// `IDX_TILE_SOURCE` on the matrix units (`sushi_nax_mma<16, 32>`) for IH=32, IHD=128, bf16 operands: 8 query rows
 /// per threadgroup (1 per simdgroup) share each cooperatively loaded 32-key tile in transposed threadgroup memory,
 /// keeping every query head in registers across IT=4 steps (128 keys) and reducing all 32 heads via 3 register
 /// shuffles with zero threadgroup scratch and zero reduction barriers.
@@ -377,7 +376,7 @@ pub const IDX_TILE_NAX_SOURCE =
     \\  return;
     \\}
     \\const int seen = l < L ? ((meta[0] + l + 1) / meta[1] - meta[2]) : 0;
-    \\const short r0 = dsv41_nax_r(lane, 0), cb = dsv41_nax_c(lane, 0);
+    \\const short r0 = sushi_nax_r(lane, 0), cb = sushi_nax_c(lane, 0);
     \\bfloat a[4][2][16];
     \\float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
     \\if (l < L) {
@@ -450,8 +449,8 @@ pub const IDX_TILE_NAX_SOURCE =
     \\        b[4] = b1[0]; b[5] = b1[1]; b[6] = b1[2]; b[7] = b1[3];
     \\        b[8] = b2[0]; b[9] = b2[1]; b[10] = b2[2]; b[11] = b2[3];
     \\        b[12] = b3[0]; b[13] = b3[1]; b[14] = b3[2]; b[15] = b3[3];
-    \\        dsv41_nax_mma<16, 32>(c0, a[g][0], b);
-    \\        dsv41_nax_mma<16, 32>(c1, a[g][1], b);
+    \\        sushi_nax_mma<16, 32>(c0, a[g][0], b);
+    \\        sushi_nax_mma<16, 32>(c1, a[g][1], b);
     \\      }
     \\      float s[4];
     \\      #pragma clang loop unroll(full)
@@ -477,7 +476,7 @@ pub const IDX_TILE_NAX_SOURCE =
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\}
 ;
-var idx_tile_nax_def = Def{ .name = "dsv41_index_tile_nax", .ins = &.{ "q", "keys", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_TILE_NAX_SOURCE, .header = metal_def.NAX_HEADER };
+var idx_tile_nax_def = Def{ .name = "sushi_index_tile_nax", .ins = &.{ "q", "keys", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_TILE_NAX_SOURCE, .header = metal_def.NAX_HEADER };
 
 /// Threads a top-k threadgroup runs; `probeTopk` halves it where the GPU caps a kernel lower.
 pub var topk_tg: usize = 1024;
@@ -595,7 +594,7 @@ pub fn indexTileFits(ih: usize, ihd: usize, nb: usize) bool {
     return nb > 0 and ih >= 8 and ih <= 64 and ih % 8 == 0 and ihd >= 8 and ihd <= 128 and ihd % 8 == 0;
 }
 
-/// Threadgroup SRAM bucket for `dsv41_index_scores` (`qs[QS_CAP]`), keeping Hy4 at 8 KiB and DS41/GLM-5 at 16 KiB.
+/// Threadgroup SRAM bucket for `sushi_index_scores` (`qs[QS_CAP]`), keeping Hy4 at 8 KiB and DS41/GLM-5 at 16 KiB.
 pub fn indexScoresQsCap(ih: usize, ihd: usize) usize {
     const elems = ih * ihd;
     return if (elems <= 2048) 2048 else if (elems <= 4096) 4096 else 8192;

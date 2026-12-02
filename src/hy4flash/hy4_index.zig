@@ -214,7 +214,7 @@ pub const pick_source: [:0]const u8 = "#pragma clang fp contract(off)\n" ++ spar
     \\    keep[size_t(l) * width + at] = reads;
     \\  }
     \\};
-    \\#define ELEM(i) dsv41_key(xr[i])
+    \\#define ELEM(i) sushi_key(xr[i])
     \\#define EMIT(p, i) emit(uint(p), static_cast<float>(i))
     \\
 ++ sparse.TOPK_BODY ++
@@ -672,7 +672,7 @@ pub const wide_score_nax_source: [:0]const u8 =
     \\  *(threadgroup B4*)(kh[0] + kn * K_STR + c4) = B4(bfloat16_t(kv[0]), bfloat16_t(kv[1]), bfloat16_t(kv[2]), bfloat16_t(kv[3]));
     \\}
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\const int r0 = int(dsv41_nax_r(lane, 0)), c0 = int(dsv41_nax_c(lane, 0));
+    \\const int r0 = int(sushi_nax_r(lane, 0)), c0 = int(sushi_nax_c(lane, 0));
     \\const device float* q_l = (l < L) ? (q + size_t(l) * size_t(IH) * size_t(IHD)) : q;
     \\int buf = 0;
     \\for (int k0 = 0; k0 < IHD; k0 += BK, buf ^= 1) {

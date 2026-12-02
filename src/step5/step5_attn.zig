@@ -32,10 +32,10 @@ pub fn useNax() bool {
 // ── Shared NAX Header ────────────────────────────────────────────────────────────────────────────
 
 pub const nax_header: [:0]const u8 = metal_def.NAX_HEADER ++
-    \\inline short s5_nax_r(ushort lane, int i) { return dsv41_nax_r(lane, i); }
-    \\inline short s5_nax_c(ushort lane, int i) { return dsv41_nax_c(lane, i); }
+    \\inline short s5_nax_r(ushort lane, int i) { return sushi_nax_r(lane, i); }
+    \\inline short s5_nax_c(ushort lane, int i) { return sushi_nax_c(lane, i); }
     \\template <int N, int KK, typename AT, typename BT>
-    \\inline void s5_nax_mma(thread float* c, thread const AT* a, thread const BT* b) { dsv41_nax_mma<N, KK>(c, a, b); }
+    \\inline void s5_nax_mma(thread float* c, thread const AT* a, thread const BT* b) { sushi_nax_mma<N, KK>(c, a, b); }
     \\
 ;
 

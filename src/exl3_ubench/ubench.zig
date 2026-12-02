@@ -892,7 +892,7 @@ pub fn sharedFoldDsv41(run: *report.Run) anyerror!void {
 
 // ---- dsv41.reduce_expand: the decode reduce writing the new hyper-connection stream ----
 
-/// `dsv41_hc_expand`'s arithmetic (one thread an output element), the standalone expand the fold removes.
+/// `sushi_hc_expand`'s arithmetic (one thread an output element), the standalone expand the fold removes.
 const BENCH_EXPAND_SOURCE: [:0]const u8 =
     \\#pragma clang fp contract(off)
     \\const int d = int(thread_position_in_grid.x), l = int(thread_position_in_grid.y), k = int(thread_position_in_grid.z);

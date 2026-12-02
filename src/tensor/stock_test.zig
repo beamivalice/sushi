@@ -930,7 +930,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
 
     var res: catalog.Resolved = undefined;
 
-    // 1. dsv41_hc_mix & hc_ident_mix_expand: valid R/M/HC/TG + OOB rejection.
+    // 1. sushi_hc_mix & hc_ident_mix_expand: valid R/M/HC/TG + OOB rejection.
     const hc_mix_ins = [_]catalog.RuntimeInput{
         .{ .name = "x", .dtype = .bfloat16 },
         .{ .name = "fn", .dtype = .float32 },
@@ -944,7 +944,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         .{ .name = "M", .value = .{ .int = 12 } },
         .{ .name = "HC", .value = .{ .int = 4 } },
     };
-    try testing.expect(catalog.resolve("dsv41_hc_mix", &hc_mix_ins, &.{.float32}, &hc_mix_ok, &res));
+    try testing.expect(catalog.resolve("sushi_hc_mix", &hc_mix_ins, &.{.float32}, &hc_mix_ok, &res));
     try checkPso(dev, l, &res, min_threads);
     const hc_ident_ins = [_]catalog.RuntimeInput{
         .{ .name = "h", .dtype = .float32 },
@@ -964,11 +964,11 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
             .{ .name = "M", .value = .{ .int = bad[2] } },
             .{ .name = "HC", .value = .{ .int = bad[3] } },
         };
-        try testing.expect(!catalog.resolve("dsv41_hc_mix", &hc_mix_ins, &.{.float32}, &targs, &res));
+        try testing.expect(!catalog.resolve("sushi_hc_mix", &hc_mix_ins, &.{.float32}, &targs, &res));
         try testing.expect(!catalog.resolve("hc_ident_mix_expand", &hc_ident_ins, &.{ .float32, .float32 }, &targs, &res));
     }
 
-    // 2. dsv41_index_scores: valid QS_CAP/IH/IHD + OOB rejection.
+    // 2. sushi_index_scores: valid QS_CAP/IH/IHD + OOB rejection.
     const idx_ins = [_]catalog.RuntimeInput{
         .{ .name = "q", .dtype = .float32 },
         .{ .name = "keys", .dtype = .bfloat16 },
@@ -982,7 +982,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         .{ .name = "IHD", .value = .{ .int = 128 } },
         .{ .name = "KT", .value = .{ .dtype = .bfloat16 } },
     };
-    try testing.expect(catalog.resolve("dsv41_index_scores", &idx_ins, &.{.float32}, &idx_ok, &res));
+    try testing.expect(catalog.resolve("sushi_index_scores", &idx_ins, &.{.float32}, &idx_ok, &res));
     try checkPso(dev, l, &res, min_threads);
     for ([_][3]i32{ .{ 2048, 32, 128 }, .{ 8192, 65, 128 }, .{ 8192, 32, 136 } }) |bad| {
         const targs = [_]catalog.RuntimeTarg{
@@ -991,7 +991,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
             .{ .name = "IHD", .value = .{ .int = bad[2] } },
             .{ .name = "KT", .value = .{ .dtype = .bfloat16 } },
         };
-        try testing.expect(!catalog.resolve("dsv41_index_scores", &idx_ins, &.{.float32}, &targs, &res));
+        try testing.expect(!catalog.resolve("sushi_index_scores", &idx_ins, &.{.float32}, &targs, &res));
     }
 
     // 3. sushi_attn_qsa256_qsplit: valid BITS ∈ {2,3,4,6,8}, BK ∈ {16,32}, DK/DV + OOB rejection.
