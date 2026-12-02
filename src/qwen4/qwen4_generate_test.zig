@@ -24,7 +24,6 @@ const testing = std.testing;
 const expectError = @import("../test_expect.zig").expectError;
 const sampler = @import("../sampler.zig");
 const SamplingParams = sampler.SamplingParams;
-const proposalTestRead = sampler.proposalTestRead;
 const sampleRows = sampler.sampleRows;
 const mtp_plan = @import("../mtp_plan.zig");
 const ThoughtPoint = mtp_plan.ThoughtPoint;
@@ -332,6 +331,31 @@ const MtpChainTestSlot = struct {
         return open;
     }
 
+    fn queueEqual(list: *std.ArrayList(mlx.mlx_array), alloc: std.mem.Allocator, a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !void {
+        if (a.ctx == null or b.ctx == null) {
+            try testing.expect(a.ctx == null and b.ctx == null);
+            return;
+        }
+        var same = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(same);
+        try mlx.check(mlx.mlx_array_equal(&same, a, b, false, s));
+        try list.append(alloc, same);
+    }
+
+    fn flushEqual(list: *std.ArrayList(mlx.mlx_array)) !void {
+        if (list.items.len == 0) return;
+        const vec = mlx.mlx_vector_array_new_data(list.items.ptr, list.items.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_eval(vec));
+        for (list.items) |same| {
+            var yes = false;
+            try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+            try testing.expect(yes);
+        }
+        for (list.items) |same| _ = mlx.mlx_array_free(same);
+        list.clearRetainingCapacity();
+    }
+
     fn equal(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream, name: []const u8) !void {
         if (a.ctx == null or b.ctx == null) {
             try testing.expect(a.ctx == null and b.ctx == null);
@@ -445,12 +469,17 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
                 } else {
                     for (gens[0..n], batch_ptrs[0..n]) |g, state| try mtp_round.mtpRoundVerify(g, state);
                 }
+                var eq_batch: std.ArrayList(mlx.mlx_array) = .empty;
+                defer {
+                    for (eq_batch.items) |arr| _ = mlx.mlx_array_free(arr);
+                    eq_batch.deinit(a);
+                }
                 for (0..n) |i| {
                     const bs = batch_ptrs[i];
                     errdefer std.debug.print("[mtp compare] N={d} depth={d} round={d} row={d}\n", .{ n, depth, round, i });
                     try testing.expectEqual(depth, bs.chain.m);
-                    for (ss[i].?.chain.draft_arrs[0..depth], bs.chain.draft_arrs[0..depth]) |x, y| try MtpChainTestSlot.equal(x, y, xfm.s, "x");
-                    try MtpChainTestSlot.equal(ss[i].?.verify_logits, bs.verify_logits, xfm.s, "ss[i].?.verify_logits");
+                    for (ss[i].?.chain.draft_arrs[0..depth], bs.chain.draft_arrs[0..depth]) |x, y| try MtpChainTestSlot.queueEqual(&eq_batch, a, x, y, xfm.s);
+                    try MtpChainTestSlot.queueEqual(&eq_batch, a, ss[i].?.verify_logits, bs.verify_logits, xfm.s);
                     const sg = &solo[i].?.gen.?;
                     results[i] = try mtp_round.mtpRoundFinish(sg, a, &ss[i].?);
                     try testing.expect(results[i] != null);
@@ -461,26 +490,27 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
                     try testing.expectEqual(sg.next_token_id, gens[i].next_token_id);
                     try testing.expectEqual(sg.mtp_accepted_tokens, gens[i].mtp_accepted_tokens);
                     try testing.expectEqual(solo[i].?.off, batch[i].?.off);
-                    try MtpChainTestSlot.equal(sg.last_hidden, gens[i].last_hidden, xfm.s, "sg.last_hidden");
+                    try MtpChainTestSlot.queueEqual(&eq_batch, a, sg.last_hidden, gens[i].last_hidden, xfm.s);
                     const sh = sg.mtp_hist_stash orelse return error.MissingSoloStash;
                     const bh = gens[i].mtp_hist_stash orelse return error.MissingBatchStash;
                     try testing.expectEqual(sh.off0, bh.off0);
-                    try MtpChainTestSlot.equal(sh.ids, bh.ids, xfm.s, "sh.ids");
-                    try MtpChainTestSlot.equal(sh.hidden, bh.hidden, xfm.s, "sh.hidden");
+                    try MtpChainTestSlot.queueEqual(&eq_batch, a, sh.ids, bh.ids, xfm.s);
+                    try MtpChainTestSlot.queueEqual(&eq_batch, a, sh.hidden, bh.hidden, xfm.s);
                     const hs = sg.mtp_cache.?.as("qwen4").batchState();
                     const hb = gens[i].mtp_cache.?.as("qwen4").batchState();
                     try testing.expectEqual(hs.meta(), hb.meta());
-                    try MtpChainTestSlot.equal(hs.entry.aux_state, hb.entry.aux_state, xfm.s, "hs.entry.aux_state");
-                    try MtpChainTestSlot.equal(hs.entry.qsa_pooled, hb.entry.qsa_pooled, xfm.s, "hs.entry.qsa_pooled");
+                    try MtpChainTestSlot.queueEqual(&eq_batch, a, hs.entry.aux_state, hb.entry.aux_state, xfm.s);
+                    try MtpChainTestSlot.queueEqual(&eq_batch, a, hs.entry.qsa_pooled, hb.entry.qsa_pooled, xfm.s);
                     for (solo[i].?.entries, batch[i].?.entries) |se, be| {
-                        try MtpChainTestSlot.equal(se.conv_state, be.conv_state, xfm.s, "se.conv_state");
-                        try MtpChainTestSlot.equal(se.ssm_state, be.ssm_state, xfm.s, "se.ssm_state");
-                        try MtpChainTestSlot.equal(se.aux_state, be.aux_state, xfm.s, "se.aux_state");
-                        try MtpChainTestSlot.equal(se.qsa_pooled, be.qsa_pooled, xfm.s, "se.qsa_pooled");
+                        try MtpChainTestSlot.queueEqual(&eq_batch, a, se.conv_state, be.conv_state, xfm.s);
+                        try MtpChainTestSlot.queueEqual(&eq_batch, a, se.ssm_state, be.ssm_state, xfm.s);
+                        try MtpChainTestSlot.queueEqual(&eq_batch, a, se.aux_state, be.aux_state, xfm.s);
+                        try MtpChainTestSlot.queueEqual(&eq_batch, a, se.qsa_pooled, be.qsa_pooled, xfm.s);
                         try testing.expectEqual(se.ple_prev_valid, be.ple_prev_valid);
                         if (se.ple_prev_valid) try testing.expectEqualSlices(u32, &se.ple_prev, &be.ple_prev);
                     }
                 }
+                try MtpChainTestSlot.flushEqual(&eq_batch);
             }
         }
     }
@@ -528,16 +558,38 @@ test "sampled qwen4 chains hand the verify the density each depth drew from (QWE
         fn chain(c: *const spec_types.MtpPreDraft, s: mlx.mlx_stream) !void {
             const qs = c.q_probs orelse return error.ExpectedProposalRows;
             try testing.expectEqual(c.m, c.n_qp);
+            var sums: [mtp_mod.MAX_DEPTH]mlx.mlx_array = @splat(.{ .ctx = null });
+            var probs: [mtp_mod.MAX_DEPTH]mlx.mlx_array = @splat(.{ .ctx = null });
+            defer for (0..c.m) |i| {
+                if (sums[i].ctx != null) _ = mlx.mlx_array_free(sums[i]);
+                if (probs[i].ctx != null) _ = mlx.mlx_array_free(probs[i]);
+            };
+            const ev = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(ev);
             for (0..c.m) |i| {
-                const shape = mlx.getShape(qs[i]);
-                const q = try proposalTestRead(testing.allocator, qs[i], @intCast(shape[shape.len - 1]), s);
-                defer testing.allocator.free(q);
-                const id_read = try proposalTestRead(testing.allocator, c.draft_arrs[i], 1, s);
-                defer testing.allocator.free(id_read);
-                const id: usize = @intFromFloat(id_read[0]);
-                var sum: f64 = 0;
-                for (q) |v| sum += v;
-                try testing.expect(@abs(sum - 1.0) < 1e-3 and q[id] > 0);
+                var q32 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(q32);
+                try mlx.check(mlx.mlx_astype(&q32, qs[i], .float32, s));
+                sums[i] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_sum(&sums[i], q32, false, s));
+                var flat = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(flat);
+                try mlx.check(mlx.mlx_reshape(&flat, q32, &[_]c_int{@intCast(mlx.mlx_array_size(q32))}, 1, s));
+                var idx = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(idx);
+                try mlx.check(mlx.mlx_astype(&idx, c.draft_arrs[i], .uint32, s));
+                probs[i] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_take_axis(&probs[i], flat, idx, 0, s));
+                _ = mlx.mlx_vector_array_append_value(ev, sums[i]);
+                _ = mlx.mlx_vector_array_append_value(ev, probs[i]);
+            }
+            try mlx.check(mlx.mlx_eval(ev));
+            for (0..c.m) |i| {
+                var sum: f32 = 0;
+                try mlx.check(mlx.mlx_array_item_float32(&sum, sums[i]));
+                var p: f32 = 0;
+                try mlx.check(mlx.mlx_array_item_float32(&p, probs[i]));
+                try testing.expect(@abs(sum - 1.0) < 1e-3 and p > 0);
             }
         }
     };
@@ -1761,39 +1813,42 @@ test "PrefillJob DFlash stepping, mid-prefill abort, and fault unwind (QWEN4_STQ
             var map = safetensors.Loaded.init(alloc);
             defer map.deinit();
             const putZeros = struct {
-                fn f(m: *safetensors.Loaded, key: []const u8, shape: []const c_int, st: mlx.mlx_stream) !void {
+                fn f(m: *safetensors.Loaded, ev: mlx.mlx_vector_array, key: []const u8, shape: []const c_int, st: mlx.mlx_stream) !void {
                     var arr = mlx.mlx_array_new();
                     errdefer _ = mlx.mlx_array_free(arr);
                     try mlx.check(mlx.mlx_zeros(&arr, shape.ptr, @intCast(shape.len), .bfloat16, st));
-                    try mlx.check(mlx.mlx_array_eval(arr));
+                    _ = mlx.mlx_vector_array_append_value(ev, arr);
                     try m.put(key, arr);
                 }
             }.f;
             const putOnes = struct {
-                fn f(m: *safetensors.Loaded, key: []const u8, len: c_int, st: mlx.mlx_stream) !void {
+                fn f(m: *safetensors.Loaded, ev: mlx.mlx_vector_array, key: []const u8, len: c_int, st: mlx.mlx_stream) !void {
                     var arr = mlx.mlx_array_new();
                     errdefer _ = mlx.mlx_array_free(arr);
                     const sh = [_]c_int{len};
                     try mlx.check(mlx.mlx_ones(&arr, &sh, 1, .bfloat16, st));
-                    try mlx.check(mlx.mlx_array_eval(arr));
+                    _ = mlx.mlx_vector_array_append_value(ev, arr);
                     try m.put(key, arr);
                 }
             }.f;
+            const ev = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(ev);
             const h: c_int = @intCast(hidden);
-            try putZeros(&map, "encoder.fc.weight", &.{ h, 2 * h }, s);
-            try putOnes(&map, "encoder.output_norm_enc.weight", h, s);
-            try putOnes(&map, "norm.weight", h, s);
-            try putOnes(&map, "layers.0.input_layernorm.weight", h, s);
-            try putOnes(&map, "layers.0.post_attention_layernorm.weight", h, s);
-            try putZeros(&map, "layers.0.self_attn.q_proj.weight", &.{ 128, h }, s);
-            try putOnes(&map, "layers.0.self_attn.q_norm.weight", 32, s);
-            try putZeros(&map, "layers.0.self_attn.k_proj.weight", &.{ 64, h }, s);
-            try putOnes(&map, "layers.0.self_attn.k_norm.weight", 32, s);
-            try putZeros(&map, "layers.0.self_attn.v_proj.weight", &.{ 64, h }, s);
-            try putZeros(&map, "layers.0.self_attn.o_proj.weight", &.{ h, 128 }, s);
-            try putZeros(&map, "layers.0.mlp.gate_proj.weight", &.{ h, h }, s);
-            try putZeros(&map, "layers.0.mlp.up_proj.weight", &.{ h, h }, s);
-            try putZeros(&map, "layers.0.mlp.down_proj.weight", &.{ h, h }, s);
+            try putZeros(&map, ev, "encoder.fc.weight", &.{ h, 2 * h }, s);
+            try putOnes(&map, ev, "encoder.output_norm_enc.weight", h, s);
+            try putOnes(&map, ev, "norm.weight", h, s);
+            try putOnes(&map, ev, "layers.0.input_layernorm.weight", h, s);
+            try putOnes(&map, ev, "layers.0.post_attention_layernorm.weight", h, s);
+            try putZeros(&map, ev, "layers.0.self_attn.q_proj.weight", &.{ 128, h }, s);
+            try putOnes(&map, ev, "layers.0.self_attn.q_norm.weight", 32, s);
+            try putZeros(&map, ev, "layers.0.self_attn.k_proj.weight", &.{ 64, h }, s);
+            try putOnes(&map, ev, "layers.0.self_attn.k_norm.weight", 32, s);
+            try putZeros(&map, ev, "layers.0.self_attn.v_proj.weight", &.{ 64, h }, s);
+            try putZeros(&map, ev, "layers.0.self_attn.o_proj.weight", &.{ h, 128 }, s);
+            try putZeros(&map, ev, "layers.0.mlp.gate_proj.weight", &.{ h, h }, s);
+            try putZeros(&map, ev, "layers.0.mlp.up_proj.weight", &.{ h, h }, s);
+            try putZeros(&map, ev, "layers.0.mlp.down_proj.weight", &.{ h, h }, s);
+            try mlx.check(mlx.mlx_eval(ev));
             _ = try map.writeFile(io, st_path, s);
         }
 
@@ -1808,7 +1863,7 @@ test "PrefillJob DFlash stepping, mid-prefill abort, and fault unwind (QWEN4_STQ
             var tmp_dir = testing.tmpDir(.{});
             defer tmp_dir.cleanup();
             var path_buf: [512]u8 = undefined;
-            const dir_path = path_buf[0 .. try tmp_dir.dir.realPathFile(io, ".", &path_buf)];
+            const dir_path = path_buf[0..try tmp_dir.dir.realPathFile(io, ".", &path_buf)];
             // `nextChunkEnd` merges remainders <= TAIL_MERGE_MAX (512) when non-adaptive; add +2 past 2*chunk_w + TAIL_MERGE_MAX
             // so two full chunks run before the merged final prefix chunk, and size the sliding window past the whole prefix.
             const prompt_len = 2 * chunk_w + prefill_plan.TAIL_MERGE_MAX + 2;

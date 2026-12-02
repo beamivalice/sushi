@@ -1444,6 +1444,94 @@ fn maxAbsDiff(a: []const f32, b: []const f32) f32 {
 /// budget — both covered by the sweep below.
 const GdnCase = struct { B: c_int, T: c_int, Hk: c_int, Hv: c_int, Dv: c_int, tb: u32, in_dtype: mlx.mlx_dtype = .bfloat16, state_dtype: mlx.mlx_dtype = .bfloat16 };
 
+/// GPU bit-exact equality + finiteness flag for test parity assertions (equivalent to `qkvExpectBitsEqual`, batchable).
+fn gdnBitEqualFlag(s: mlx.mlx_stream, a: mlx.mlx_array, b: mlx.mlx_array) !mlx.mlx_array {
+    const sa = mlx.getShape(a);
+    const sb = mlx.getShape(b);
+    try testing.expectEqualSlices(c_int, sa, sb);
+    const dt = mlx.mlx_array_dtype(a);
+    try testing.expectEqual(dt, mlx.mlx_array_dtype(b));
+    const view_dt: mlx.mlx_dtype = switch (dt) {
+        .float32 => .uint32,
+        .bfloat16, .float16 => .uint16,
+        else => return error.UnsupportedDtype,
+    };
+    var ac = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ac);
+    var bc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bc);
+    try mlx.check(mlx.mlx_contiguous(&ac, a, false, s));
+    try mlx.check(mlx.mlx_contiguous(&bc, b, false, s));
+    var av = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(av);
+    var bv = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bv);
+    try mlx.check(mlx.mlx_view(&av, ac, view_dt, s));
+    try mlx.check(mlx.mlx_view(&bv, bc, view_dt, s));
+    var eq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_array_equal(&eq, av, bv, false, s));
+    var fa = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(fa);
+    var fb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(fb);
+    try mlx.check(mlx.mlx_isfinite(&fa, ac, s));
+    try mlx.check(mlx.mlx_isfinite(&fb, bc, s));
+    var fin_ab = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(fin_ab);
+    try mlx.check(mlx.mlx_logical_and(&fin_ab, fa, fb, s));
+    var all_fin = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(all_fin);
+    try mlx.check(mlx.mlx_all(&all_fin, fin_ab, false, s));
+    var ok = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(ok);
+    try mlx.check(mlx.mlx_logical_and(&ok, eq, all_fin, s));
+    return ok;
+}
+
+/// Exact numerical equality (rejecting NaN) as a lazy scalar bool for batched test evaluation.
+fn gdnEqFlag(s: mlx.mlx_stream, a: mlx.mlx_array, b: mlx.mlx_array) !mlx.mlx_array {
+    var eq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_equal(&eq, a, b, s));
+    var all = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(all);
+    try mlx.check(mlx.mlx_all(&all, eq, false, s));
+    return all;
+}
+
+/// Lazy f32 max-abs-diff scalar for batched test evaluation.
+fn gdnMaxDiffScalar(s: mlx.mlx_stream, a: mlx.mlx_array, b: mlx.mlx_array) !mlx.mlx_array {
+    var a32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a32);
+    var b32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b32);
+    try mlx.check(mlx.mlx_astype(&a32, a, .float32, s));
+    try mlx.check(mlx.mlx_astype(&b32, b, .float32, s));
+    var diff = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(diff);
+    try mlx.check(mlx.mlx_subtract(&diff, a32, b32, s));
+    var adiff = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(adiff);
+    try mlx.check(mlx.mlx_abs(&adiff, diff, s));
+    var mx = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(mx);
+    try mlx.check(mlx.mlx_max(&mx, adiff, false, s));
+    return mx;
+}
+
+fn gdnEvalFlags(flags: []const mlx.mlx_array) !void {
+    if (flags.len == 0) return;
+    const vec = mlx.mlx_vector_array_new_data(flags.ptr, flags.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    try mlx.check(mlx.mlx_eval(vec));
+    for (flags) |f| {
+        var ok = false;
+        try mlx.check(mlx.mlx_array_item_bool(&ok, f));
+        try testing.expect(ok);
+    }
+}
+
 /// Runs one geometry through host ref + stock + blocked and asserts the
 /// blocked kernel is no less accurate than the stock kernel it replaces.
 fn gdnBlockedParityCase(case: GdnCase, s: mlx.mlx_stream) !void {
@@ -1525,13 +1613,38 @@ fn gdnBlockedParityCase(case: GdnCase, s: mlx.mlx_stream) !void {
     try mlx.check(mlx.mlx_astype(&beta, b32, case.in_dtype, s));
     try mlx.check(mlx.mlx_astype(&st, st32, case.state_dtype, s));
 
-    const stock = try gdnRunYState(.stock, 16, q, kk, v, g, beta, st, B, T, Hk, Hv, Dk, Dv, s);
-    defer _ = mlx.mlx_array_free(stock.y);
-    defer _ = mlx.mlx_array_free(stock.state);
-    const stock_y = try evalToF32(al, stock.y, vn, s);
-    defer al.free(stock_y);
-    const stock_st = try evalToF32(al, stock.state, sn, s);
-    defer al.free(stock_st);
+    const routes = [_]GdnRoute{ .stock, .blocked, .pipelined };
+    var outs: [routes.len]GdnRunOut = undefined;
+    var made_outs: usize = 0;
+    defer for (outs[0..made_outs]) |o| {
+        _ = mlx.mlx_array_free(o.y);
+        _ = mlx.mlx_array_free(o.state);
+    };
+    var f32_arrs: [routes.len * 2]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (f32_arrs) |arr| {
+        if (arr.ctx != null) _ = mlx.mlx_array_free(arr);
+    };
+    for (routes, 0..) |route, ri| {
+        outs[ri] = try gdnRunYState(route, if (route == .stock) 16 else case.tb, q, kk, v, g, beta, st, B, T, Hk, Hv, Dk, Dv, s);
+        made_outs += 1;
+        if (ri > 0) try testing.expectEqual(case.state_dtype, mlx.mlx_array_dtype(outs[ri].state));
+        inline for (.{ outs[ri].y, outs[ri].state }, 0..) |src, oi| {
+            var c_arr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c_arr);
+            try mlx.check(mlx.mlx_contiguous(&c_arr, src, false, s));
+            var dst = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(dst);
+            try mlx.check(mlx.mlx_astype(&dst, c_arr, .float32, s));
+            f32_arrs[ri * 2 + oi] = dst;
+        }
+    }
+    {
+        const vec = mlx.mlx_vector_array_new_data(&f32_arrs, f32_arrs.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_eval(vec));
+    }
+    const stock_y = (mlx.mlx_array_data_float32(f32_arrs[0]) orelse return error.InvalidDtype)[0..vn];
+    const stock_st = (mlx.mlx_array_data_float32(f32_arrs[1]) orelse return error.InvalidDtype)[0..sn];
     // No-worse-than-reference: the blocked kernel's error vs the f64 ground
     // truth must not exceed the stock kernel's (both bf16-out; 1.5x headroom
     // covers fp32 summation-order differences, gross bugs blow way past it).
@@ -1541,15 +1654,9 @@ fn gdnBlockedParityCase(case: GdnCase, s: mlx.mlx_stream) !void {
     for (ref.state) |x| try testing.expect(std.math.isFinite(x));
     const stock_y_err = maxAbsDiff(stock_y, ref.y);
     const stock_st_err = maxAbsDiff(stock_st, ref.state);
-    for ([_]GdnRoute{ .blocked, .pipelined }) |route| {
-        const got = try gdnRunYState(route, case.tb, q, kk, v, g, beta, st, B, T, Hk, Hv, Dk, Dv, s);
-        defer _ = mlx.mlx_array_free(got.y);
-        defer _ = mlx.mlx_array_free(got.state);
-        try testing.expectEqual(case.state_dtype, mlx.mlx_array_dtype(got.state));
-        const got_y = try evalToF32(al, got.y, vn, s);
-        defer al.free(got_y);
-        const got_st = try evalToF32(al, got.state, sn, s);
-        defer al.free(got_st);
+    for (routes[1..], 1..) |route, ri| {
+        const got_y = (mlx.mlx_array_data_float32(f32_arrs[ri * 2]) orelse return error.InvalidDtype)[0..vn];
+        const got_st = (mlx.mlx_array_data_float32(f32_arrs[ri * 2 + 1]) orelse return error.InvalidDtype)[0..sn];
         for (got_y) |x| try testing.expect(std.math.isFinite(x));
         for (got_st) |x| try testing.expect(std.math.isFinite(x));
         const y_err = maxAbsDiff(got_y, ref.y);
@@ -1761,25 +1868,35 @@ fn gdnPreworkCase(gate_dt: mlx.mlx_dtype) !void {
     const dt_bias = try attn256RandBf16(rnd, &hv_shape, s);
     defer _ = mlx.mlx_array_free(dt_bias);
 
+    const max_seq: c_int = 8703;
+    const qkv_full = try test_support.testRandUniformBf16(rnd, &.{ 1, max_seq, c_dim }, -0.5, 0.5, s);
+    defer _ = mlx.mlx_array_free(qkv_full);
+    const z_full = try test_support.testRandUniformBf16(rnd, &.{ 1, max_seq, value_dim }, -0.5, 0.5, s);
+    defer _ = mlx.mlx_array_free(z_full);
+    // Wide-range b/a so the gate's exp/log1p branches are all exercised.
+    const b_full = try test_support.testRandUniformBf16(rnd, &.{ 1, max_seq, hv }, -8.0, 8.0, s);
+    defer _ = mlx.mlx_array_free(b_full);
+    const a_full = try test_support.testRandUniformBf16(rnd, &.{ 1, max_seq, hv }, -8.0, 8.0, s);
+    defer _ = mlx.mlx_array_free(a_full);
+    const st_shape = [_]c_int{ 1, 3, c_dim };
+    const conv_state_rand = try test_support.testRandUniformBf16(rnd, &st_shape, -0.5, 0.5, s);
+    defer _ = mlx.mlx_array_free(conv_state_rand);
+    var conv_state_zero = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(conv_state_zero);
+    try mlx.check(mlx.mlx_zeros(&conv_state_zero, &st_shape, 3, .bfloat16, s));
+    const w_shape = [_]c_int{ c_dim, 4, 1 };
+    const conv_w = try test_support.testRandUniformBf16(rnd, &w_shape, -0.5, 0.5, s);
+    defer _ = mlx.mlx_array_free(conv_w);
+
     for ([_]c_int{ 1, 2, 3, 5, 9, 17, 65, 513, 8703 }) |seq| {
         const qkv_shape = [_]c_int{ 1, seq, c_dim };
-        const qkv = try attn256RandBf16(rnd, &qkv_shape, s);
+        const qkv = try gdnRecurRows(qkv_full, 0, seq, s);
         defer _ = mlx.mlx_array_free(qkv);
-        const st_shape = [_]c_int{ 1, 3, c_dim };
-        const conv_state = if (seq == 17) blk: {
-            var zero = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_zeros(&zero, &st_shape, 3, .bfloat16, s));
-            break :blk zero;
-        } else try attn256RandBf16(rnd, &st_shape, s);
-        defer _ = mlx.mlx_array_free(conv_state);
-        const w_shape = [_]c_int{ c_dim, 4, 1 };
-        const conv_w = try attn256RandBf16(rnd, &w_shape, s);
-        defer _ = mlx.mlx_array_free(conv_w);
+        const conv_state = if (seq == 17) conv_state_zero else conv_state_rand;
         const ba_shape = [_]c_int{ 1, seq, hv };
-        // Wide-range b/a so the gate's exp/log1p branches are all exercised.
-        const b_in = try attn256RandBf16Scaled(rnd, &ba_shape, 16.0, s);
+        const b_in = try gdnRecurRows(b_full, 0, seq, s);
         defer _ = mlx.mlx_array_free(b_in);
-        const a_in = try attn256RandBf16Scaled(rnd, &ba_shape, 16.0, s);
+        const a_in = try gdnRecurRows(a_full, 0, seq, s);
         defer _ = mlx.mlx_array_free(a_in);
 
         const pre = (try gdnPreworkFused(s, .{
@@ -1811,6 +1928,17 @@ fn gdnPreworkCase(gate_dt: mlx.mlx_dtype) !void {
         defer _ = mlx.mlx_array_free(pre.conv_state);
         defer _ = mlx.mlx_array_free(pre.g);
         defer _ = mlx.mlx_array_free(pre.beta);
+
+        var eq_flags: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+        var n_eq: usize = 0;
+        defer for (eq_flags[0..n_eq]) |f| {
+            _ = mlx.mlx_array_free(f);
+        };
+        var gate_diffs: [2]mlx.mlx_array = @splat(.{ .ctx = null });
+        var n_gd: usize = 0;
+        defer for (gate_diffs[0..n_gd]) |f| {
+            _ = mlx.mlx_array_free(f);
+        };
 
         // Composed reference — the production chain, op for op.
         var conv_input = mlx.mlx_array_new();
@@ -1850,7 +1978,8 @@ fn gdnPreworkCase(gate_dt: mlx.mlx_dtype) !void {
             defer _ = mlx.mlx_array_free(v_heads);
             const v_shape = [_]c_int{ 1, seq, hv, dv };
             try mlx.check(mlx.mlx_reshape(&v_heads, v_flat, &v_shape, 4, s));
-            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pre.v, v_heads, s));
+            eq_flags[n_eq] = try gdnEqFlag(s, pre.v, v_heads);
+            n_eq += 1;
         }
         inline for (.{
             .{ @as(c_int, 0), key_dim, hk, dk, q_scale, pre.q },
@@ -1871,31 +2000,48 @@ fn gdnPreworkCase(gate_dt: mlx.mlx_dtype) !void {
             var scaled = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(scaled);
             try mlx.check(mlx.mlx_multiply(&scaled, nrm, case[4], s));
-            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(case[5], scaled, s));
+            eq_flags[n_eq] = try gdnEqFlag(s, case[5], scaled);
+            n_eq += 1;
         }
-        try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pre.conv_state, ref_state, s));
+        eq_flags[n_eq] = try gdnEqFlag(s, pre.conv_state, ref_state);
+        n_eq += 1;
 
         // Gate + beta against the graph chain.
         const g_ref = try gdnGateChain(A_log, a_in, dt_bias, gate_dt, s);
         defer _ = mlx.mlx_array_free(g_ref);
-        try gdnGateExpectClose(pre.g, g_ref, gate_dt, s);
+        try testing.expectEqual(gate_dt, mlx.mlx_array_dtype(pre.g));
+        try testing.expectEqual(gate_dt, mlx.mlx_array_dtype(g_ref));
+        if (gate_dt == .bfloat16) {
+            eq_flags[n_eq] = try gdnEqFlag(s, pre.g, g_ref);
+            n_eq += 1;
+        } else {
+            gate_diffs[n_gd] = try gdnMaxDiffScalar(s, pre.g, g_ref);
+            n_gd += 1;
+        }
         if (gate_dt == xfm.config.gdnGateDtype()) {
             const g_compiled = try computeGdnGate(&xfm, A_log, a_in, dt_bias);
             defer _ = mlx.mlx_array_free(g_compiled);
-            try gdnGateExpectClose(pre.g, g_compiled, gate_dt, s);
+            try testing.expectEqual(gate_dt, mlx.mlx_array_dtype(g_compiled));
+            if (gate_dt == .bfloat16) {
+                eq_flags[n_eq] = try gdnEqFlag(s, pre.g, g_compiled);
+                n_eq += 1;
+            } else {
+                gate_diffs[n_gd] = try gdnMaxDiffScalar(s, pre.g, g_compiled);
+                n_gd += 1;
+            }
         }
         var beta_ref = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(beta_ref);
         try mlx.check(mlx.mlx_sigmoid(&beta_ref, b_in, s));
-        try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pre.beta, beta_ref, s));
+        eq_flags[n_eq] = try gdnEqFlag(s, pre.beta, beta_ref);
+        n_eq += 1;
 
         // Folded layout: [qkv | z | b | a] rows read through offsets must
         // reproduce the unfolded call exactly.
         var raw = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(raw);
         {
-            const z_shape = [_]c_int{ 1, seq, value_dim };
-            const z = try attn256RandBf16(rnd, &z_shape, s);
+            const z = try gdnRecurRows(z_full, 0, seq, s);
             defer _ = mlx.mlx_array_free(z);
             const arr = [_]mlx.mlx_array{ qkv, z, b_in, a_in };
             const vec = mlx.mlx_vector_array_new_data(&arr, 4);
@@ -1933,20 +2079,21 @@ fn gdnPreworkCase(gate_dt: mlx.mlx_dtype) !void {
         defer _ = mlx.mlx_array_free(pre2.g);
         defer _ = mlx.mlx_array_free(pre2.beta);
         inline for (.{ .{ pre.q, pre2.q }, .{ pre.k, pre2.k }, .{ pre.v, pre2.v }, .{ pre.conv_state, pre2.conv_state }, .{ pre.g, pre2.g }, .{ pre.beta, pre2.beta } }) |pair| {
-            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(pair[0], pair[1], s));
+            eq_flags[n_eq] = try gdnEqFlag(s, pair[0], pair[1]);
+            n_eq += 1;
         }
 
         // Batched arm (B=2 merged slots): row 0 of the batched outputs is
         // bit-identical to the single-batch outputs above; row 1 to a
         // second slot's own single-batch run.
         if (seq <= 8 or seq == 65) {
-            const qkv_b = try attn256RandBf16(rnd, &qkv_shape, s);
+            const qkv_b = try test_support.testRandUniformBf16(rnd, &qkv_shape, -0.5, 0.5, s);
             defer _ = mlx.mlx_array_free(qkv_b);
-            const st_b = try attn256RandBf16(rnd, &st_shape, s);
+            const st_b = try test_support.testRandUniformBf16(rnd, &st_shape, -0.5, 0.5, s);
             defer _ = mlx.mlx_array_free(st_b);
-            const b_b = try attn256RandBf16Scaled(rnd, &ba_shape, 16.0, s);
+            const b_b = try test_support.testRandUniformBf16(rnd, &ba_shape, -8.0, 8.0, s);
             defer _ = mlx.mlx_array_free(b_b);
-            const a_b = try attn256RandBf16Scaled(rnd, &ba_shape, 16.0, s);
+            const a_b = try test_support.testRandUniformBf16(rnd, &ba_shape, -8.0, 8.0, s);
             defer _ = mlx.mlx_array_free(a_b);
             const cat0 = struct {
                 fn f(st: mlx.mlx_stream, x0: mlx.mlx_array, x1: mlx.mlx_array) !mlx.mlx_array {
@@ -2000,9 +2147,26 @@ fn gdnPreworkCase(gate_dt: mlx.mlx_dtype) !void {
                 defer _ = mlx.mlx_array_free(r0);
                 const r1 = try row0(s, tri[0], 1);
                 defer _ = mlx.mlx_array_free(r1);
-                try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(r0, tri[1], s));
-                try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(r1, tri[2], s));
+                eq_flags[n_eq] = try gdnEqFlag(s, r0, tri[1]);
+                n_eq += 1;
+                eq_flags[n_eq] = try gdnEqFlag(s, r1, tri[2]);
+                n_eq += 1;
             }
+        }
+        const ev = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ev);
+        for (eq_flags[0..n_eq]) |f| _ = mlx.mlx_vector_array_append_value(ev, f);
+        for (gate_diffs[0..n_gd]) |f| _ = mlx.mlx_vector_array_append_value(ev, f);
+        try mlx.check(mlx.mlx_eval(ev));
+        for (eq_flags[0..n_eq]) |f| {
+            var ok = false;
+            try mlx.check(mlx.mlx_array_item_bool(&ok, f));
+            try testing.expect(ok);
+        }
+        for (gate_diffs[0..n_gd]) |f| {
+            var d: f32 = 0;
+            try mlx.check(mlx.mlx_array_item_float32(&d, f));
+            try testing.expect(d <= 1e-6);
         }
     }
 
@@ -2011,12 +2175,7 @@ fn gdnPreworkCase(gate_dt: mlx.mlx_dtype) !void {
         const qkv_shape = [_]c_int{ 1, 2, c_dim };
         const qkv = try attn256RandBf16(rnd, &qkv_shape, s);
         defer _ = mlx.mlx_array_free(qkv);
-        const st_shape = [_]c_int{ 1, 3, c_dim };
-        const conv_state = try attn256RandBf16(rnd, &st_shape, s);
-        defer _ = mlx.mlx_array_free(conv_state);
-        const w_shape = [_]c_int{ c_dim, 4, 1 };
-        const conv_w = try attn256RandBf16(rnd, &w_shape, s);
-        defer _ = mlx.mlx_array_free(conv_w);
+        const conv_state = conv_state_rand;
         const ba_shape = [_]c_int{ 1, 2, hv };
         const ba = try attn256RandBf16(rnd, &ba_shape, s);
         defer _ = mlx.mlx_array_free(ba);
@@ -2297,19 +2456,18 @@ fn gdnPreworkBatchedCase(gate_dt: mlx.mlx_dtype) !void {
     }
 }
 
-/// Uniform [-scale/2, scale/2) drawn in f32, then cast: an f32 array keeps every mantissa bit.
+/// Uniform [-scale/2, scale/2) generated lazily on GPU: an f32 array keeps every mantissa bit.
 fn gdnRecurRand(rnd: std.Random, shape: []const c_int, scale: f32, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
-    var n: usize = 1;
-    for (shape) |d| n *= @intCast(d);
-    const data = try testing.allocator.alloc(f32, n);
-    defer testing.allocator.free(data);
-    for (data) |*x| x.* = (rnd.float(f32) - 0.5) * scale;
-    const f32arr = try mlx.newData(data.ptr, shape, .float32);
-    if (dt == .float32) return f32arr;
-    defer _ = mlx.mlx_array_free(f32arr);
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, rnd.int(u64)));
+    const lo = mlx.mlx_array_new_float(-0.5 * scale);
+    defer _ = mlx.mlx_array_free(lo);
+    const hi = mlx.mlx_array_new_float(0.5 * scale);
+    defer _ = mlx.mlx_array_free(hi);
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_astype(&out, f32arr, dt, s));
+    try mlx.check(mlx.mlx_random_uniform(&out, lo, hi, shape.ptr, shape.len, dt, key, s));
     return out;
 }
 
@@ -2415,6 +2573,16 @@ fn gdnRecurParityCase(s: mlx.mlx_stream, hk: c_int, hv: c_int, t_len: c_int, fol
     defer got.deinit();
 
     if (folded) {
+        var flags: std.ArrayList(mlx.mlx_array) = .empty;
+        defer {
+            for (flags.items) |f| _ = mlx.mlx_array_free(f);
+            flags.deinit(testing.allocator);
+        }
+        const vec = mlx.mlx_vector_array_new_data(&.{ conv_state, qkv }, 2);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var conv_input = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(conv_input);
+        try mlx.check(mlx.mlx_concatenate_axis(&conv_input, vec, 1, s));
         for ([_]bool{ false, true }) |swish| {
             var available = false;
             if (!swish) {
@@ -2434,25 +2602,27 @@ fn gdnRecurParityCase(s: mlx.mlx_stream, hk: c_int, hv: c_int, t_len: c_int, fol
             }
             const want = (try gdnNormGateFused(s, got.y, z, 0, value_dim, norm_w, eps_arr, swish, hv, dv, 1, t_len)) orelse return error.FusedDeclined;
             defer _ = mlx.mlx_array_free(want);
-            try qkvExpectBitsEqual(s, want, f.gated);
-            try qkvExpectBitsEqual(s, got.conv_state, f.conv_state);
-            try qkvExpectBitsEqual(s, got.ssm_state, f.ssm_state);
+            try flags.append(testing.allocator, try gdnBitEqualFlag(s, want, f.gated));
+            try flags.append(testing.allocator, try gdnBitEqualFlag(s, got.conv_state, f.conv_state));
+            try flags.append(testing.allocator, try gdnBitEqualFlag(s, got.ssm_state, f.ssm_state));
             var t: c_int = 0;
             while (t + 1 < t_len) : (t += 1) {
                 const a_row = try gdnRecurRowsAxis0(got.state_seq, t, s);
                 defer _ = mlx.mlx_array_free(a_row);
                 const b_row = try gdnRecurRowsAxis0(f.state_seq, t, s);
                 defer _ = mlx.mlx_array_free(b_row);
-                try qkvExpectBitsEqual(s, a_row, b_row);
+                try flags.append(testing.allocator, try gdnBitEqualFlag(s, a_row, b_row));
             }
-            const vec = mlx.mlx_vector_array_new_data(&.{ conv_state, qkv }, 2);
-            defer _ = mlx.mlx_vector_array_free(vec);
-            var conv_input = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(conv_input);
-            try mlx.check(mlx.mlx_concatenate_axis(&conv_input, vec, 1, s));
-            try qkvExpectBitsEqual(s, conv_input, f.conv_input);
+            try flags.append(testing.allocator, try gdnBitEqualFlag(s, conv_input, f.conv_input));
         }
+        try gdnEvalFlags(flags.items);
         return;
+    }
+
+    var flags: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (flags.items) |f| _ = mlx.mlx_array_free(f);
+        flags.deinit(testing.allocator);
     }
 
     const pre = (try gdnPreworkFused(s, .{ .gate_dtype = gate_dt, .qkv = qkv, .qkv_off = 0, .qkv_stride = c_dim, .b = b_in, .b_off = 0, .b_stride = hv, .a = a_in, .a_off = 0, .a_stride = hv, .A_log = A_log, .dt_bias = dt_bias, .conv_state = conv_state, .conv_w = conv_w, .q_scale = q_scale, .k_scale = k_scale, .hk = hk, .hv = hv, .dk = dk, .dv = dv, .seq = t_len })) orelse return error.FusedDeclined;
@@ -2468,11 +2638,14 @@ fn gdnRecurParityCase(s: mlx.mlx_stream, hk: c_int, hv: c_int, t_len: c_int, fol
     defer _ = mlx.mlx_array_free(flat_ref);
     const flat = (try gdnNormGateFused(s, got.y, z, 0, value_dim, norm_w, eps_arr, false, hv, dv, 1, t_len)) orelse return error.FusedDeclined;
     defer _ = mlx.mlx_array_free(flat);
-    try qkvExpectBitsEqual(s, ref[0], got.y);
-    try qkvExpectBitsEqual(s, flat_ref, flat);
-    try qkvExpectBitsEqual(s, pre.conv_state, got.conv_state);
-    try qkvExpectBitsEqual(s, ref[1], got.ssm_state);
-    if (!capture) return;
+    try flags.append(testing.allocator, try gdnBitEqualFlag(s, ref[0], got.y));
+    try flags.append(testing.allocator, try gdnBitEqualFlag(s, flat_ref, flat));
+    try flags.append(testing.allocator, try gdnBitEqualFlag(s, pre.conv_state, got.conv_state));
+    try flags.append(testing.allocator, try gdnBitEqualFlag(s, ref[1], got.ssm_state));
+    if (!capture) {
+        try gdnEvalFlags(flags.items);
+        return;
+    }
 
     // Serial decode token by token: its state after token t is capture row t (the rollback
     // source), its conv state the rollback's conv slice, and after the last token the final state.
@@ -2509,10 +2682,10 @@ fn gdnRecurParityCase(s: mlx.mlx_stream, hk: c_int, hv: c_int, t_len: c_int, fol
         state = try gdnRecurRef(one.ssm_state);
         const y_t = try gdnRecurRows(got.y, t, t + 1, s);
         defer _ = mlx.mlx_array_free(y_t);
-        try qkvExpectBitsEqual(s, y_t, one.y);
+        try flags.append(testing.allocator, try gdnBitEqualFlag(s, y_t, one.y));
         if (t + 1 == t_len) {
-            try qkvExpectBitsEqual(s, got.ssm_state, state);
-            try qkvExpectBitsEqual(s, got.conv_state, conv);
+            try flags.append(testing.allocator, try gdnBitEqualFlag(s, got.ssm_state, state));
+            try flags.append(testing.allocator, try gdnBitEqualFlag(s, got.conv_state, conv));
             break;
         }
         var row_t = mlx.mlx_array_new();
@@ -2520,11 +2693,12 @@ fn gdnRecurParityCase(s: mlx.mlx_stream, hk: c_int, hv: c_int, t_len: c_int, fol
         const seq_view = try gdnRecurRowsAxis0(got.state_seq, t, s);
         defer _ = mlx.mlx_array_free(seq_view);
         try mlx.check(mlx.mlx_reshape(&row_t, seq_view, &[_]c_int{ 1, hv, dv, dk }, 4, s));
-        try qkvExpectBitsEqual(s, row_t, state);
+        try flags.append(testing.allocator, try gdnBitEqualFlag(s, row_t, state));
         const conv_t = try gdnRecurRows(conv_input, 1 + t, 4 + t, s);
         defer _ = mlx.mlx_array_free(conv_t);
-        try qkvExpectBitsEqual(s, conv_t, conv);
+        try flags.append(testing.allocator, try gdnBitEqualFlag(s, conv_t, conv));
     }
+    try gdnEvalFlags(flags.items);
 }
 
 /// `x[i]` on axis 0, kept as a leading 1.
@@ -2560,11 +2734,16 @@ fn gdnRecurArms(xfm: *Trunk, la: *const LinearAttnWeights, chain: *SSMCacheEntry
     errdefer _ = mlx.mlx_array_free(out);
     try testing.expect(engaged.*);
     if (capture and gdnVerifyFoldFor(seq) and !gdn_decode.foldDeclined(seq)) try testing.expect(gdn_verify_fold_engaged);
-    try qkvExpectBitsEqual(s, out_chain, out);
-    try qkvExpectBitsEqual(s, chain.conv_state, fused.conv_state);
-    try qkvExpectBitsEqual(s, chain.ssm_state, fused.ssm_state);
+    var flags: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (flags.items) |f| _ = mlx.mlx_array_free(f);
+        flags.deinit(testing.allocator);
+    }
+    try flags.append(testing.allocator, try gdnBitEqualFlag(s, out_chain, out));
+    try flags.append(testing.allocator, try gdnBitEqualFlag(s, chain.conv_state, fused.conv_state));
+    try flags.append(testing.allocator, try gdnBitEqualFlag(s, chain.ssm_state, fused.ssm_state));
     if (capture) {
-        try qkvExpectBitsEqual(s, chain.spec_conv_input, fused.spec_conv_input);
+        try flags.append(testing.allocator, try gdnBitEqualFlag(s, chain.spec_conv_input, fused.spec_conv_input));
         // Capture verifies outside `gdnVerifyFoldFor` store only their final state and rollback replays.
         const replays = !gdnVerifyFoldFor(seq) or gdn_decode.foldDeclined(seq);
         try testing.expectEqual(replays, fused.spec_replay.held());
@@ -2575,9 +2754,10 @@ fn gdnRecurArms(xfm: *Trunk, la: *const LinearAttnWeights, chain: *SSMCacheEntry
             defer _ = mlx.mlx_array_free(ra);
             const rb = try gdnRecurRowsAxis0(fused.spec_state_seq, i, s);
             defer _ = mlx.mlx_array_free(rb);
-            try qkvExpectBitsEqual(s, ra, rb);
+            try flags.append(testing.allocator, try gdnBitEqualFlag(s, ra, rb));
         }
     }
+    try gdnEvalFlags(flags.items);
     return out;
 }
 
@@ -2716,6 +2896,11 @@ fn gdnRecurLayerCase(wide: bool, projs: []const GdnProjections) !void {
             defer _ = mlx.mlx_array_free(out);
 
             // Accepting rows 0..j rolls back to what serial decode of those rows holds.
+            var rb_flags: std.ArrayList(mlx.mlx_array) = .empty;
+            defer {
+                for (rb_flags.items) |f| _ = mlx.mlx_array_free(f);
+                rb_flags.deinit(testing.allocator);
+            }
             var j: c_int = 0;
             while (j < seq) : (j += 1) {
                 const x_j = try gdnRecurRows(x, j, j + 1, s);
@@ -2726,10 +2911,10 @@ fn gdnRecurLayerCase(wide: bool, projs: []const GdnProjections) !void {
                 defer _ = mlx.mlx_array_free(out_j);
                 const row_j = try gdnRecurRows(out, j, j + 1, s);
                 defer _ = mlx.mlx_array_free(row_j);
-                try qkvExpectBitsEqual(s, row_j, out_j);
+                try rb_flags.append(testing.allocator, try gdnBitEqualFlag(s, row_j, out_j));
                 if (j + 1 == seq) {
-                    try qkvExpectBitsEqual(s, fused.ssm_state, serial.ssm_state);
-                    try qkvExpectBitsEqual(s, fused.conv_state, serial.conv_state);
+                    try rb_flags.append(testing.allocator, try gdnBitEqualFlag(s, fused.ssm_state, serial.ssm_state));
+                    try rb_flags.append(testing.allocator, try gdnBitEqualFlag(s, fused.conv_state, serial.conv_state));
                     break;
                 }
                 for ([_]*SSMCacheEntry{ &chain, &fused }) |e| {
@@ -2763,10 +2948,11 @@ fn gdnRecurLayerCase(wide: bool, projs: []const GdnProjections) !void {
                         _ = mlx.mlx_array_free(back.ssm_state);
                     }
                     try ssmRollbackFromCapture(&back, @intCast(j), @intCast(seq), s);
-                    try qkvExpectBitsEqual(s, back.ssm_state, serial.ssm_state);
-                    try qkvExpectBitsEqual(s, back.conv_state, serial.conv_state);
+                    try rb_flags.append(testing.allocator, try gdnBitEqualFlag(s, back.ssm_state, serial.ssm_state));
+                    try rb_flags.append(testing.allocator, try gdnBitEqualFlag(s, back.conv_state, serial.conv_state));
                 }
             }
+            try gdnEvalFlags(rb_flags.items);
             ssmFreeSpecCapture(&chain);
             ssmFreeSpecCapture(&fused);
         }
@@ -5107,7 +5293,7 @@ test "conv1dWithCache compact conv_state is bit-identical across two chunks" {
     try conv1dExpectBitEqual(off.conv_state, on.conv_state, s);
 }
 
-fn expectQuantBitEqual(s: mlx.mlx_stream, want: PreQuantActivation, got: PreQuantActivation) !void {
+fn checkQuantPairEvaluated(want: PreQuantActivation, got: PreQuantActivation) !void {
     const wq = switch (want) {
         .affine => |a| a.xq,
         .fp8 => |f| f.xq,
@@ -5124,12 +5310,6 @@ fn expectQuantBitEqual(s: mlx.mlx_stream, want: PreQuantActivation, got: PreQuan
         .affine => |a| a.xs,
         .fp8 => |f| f.xs,
     };
-    try testing.expectEqualSlices(c_int, mlx.getShape(wq), mlx.getShape(gq));
-    try testing.expectEqualSlices(c_int, mlx.getShape(ws), mlx.getShape(gs));
-    const vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ wq, gq, ws, gs }, 4);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    try mlx.check(mlx.mlx_eval(vec));
-    _ = mlx.mlx_synchronize(s);
     const nq = mlx.mlx_array_size(wq);
     try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(wq).?[0..nq], mlx.mlx_array_data_uint8(gq).?[0..nq]);
     const ns = mlx.mlx_array_size(ws);
@@ -5203,6 +5383,16 @@ test "GDN norm-gate -> int8: bit-exact parity across affine/fp8/mxfp8, swish/sig
             try mlx.check(mlx.mlx_array_eval(y));
             try mlx.check(mlx.mlx_array_eval(z));
 
+            const Pair = struct { want: PreQuantActivation, got: PreQuantActivation };
+            var pairs: [2 * plans.len]Pair = undefined;
+            var n_pairs: usize = 0;
+            defer for (pairs[0..n_pairs]) |p| {
+                p.want.deinit();
+                p.got.deinit();
+            };
+            const eval_vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(eval_vec);
+
             for ([_]bool{ false, true }) |swish| {
                 const flat_ref = (try gdnNormGateFused(s, y, z, z_off, z_stride, norm_w, eps_arr, swish, hv, dv, batch, seq)) orelse return error.FusedDeclined;
                 defer _ = mlx.mlx_array_free(flat_ref);
@@ -5224,15 +5414,41 @@ test "GDN norm-gate -> int8: bit-exact parity across affine/fp8/mxfp8, swish/sig
                         },
                         .none => unreachable,
                     };
-                    defer want.deinit();
+                    errdefer want.deinit();
 
                     const calls_before = gdn_normgate_int8_calls;
                     const got = (try gdnNormGatePreQuant(s, y, z, z_off, z_stride, norm_w, eps_arr, swish, hv, dv, batch, seq, plan)) orelse return error.TestUnexpectedResult;
-                    defer got.deinit();
+                    errdefer got.deinit();
                     try testing.expectEqual(calls_before + 1, gdn_normgate_int8_calls);
-                    try expectQuantBitEqual(s, want, got);
+                    const wq = switch (want) {
+                        .affine => |a| a.xq,
+                        .fp8 => |f| f.xq,
+                    };
+                    const ws = switch (want) {
+                        .affine => |a| a.xs,
+                        .fp8 => |f| f.xs,
+                    };
+                    const gq = switch (got) {
+                        .affine => |a| a.xq,
+                        .fp8 => |f| f.xq,
+                    };
+                    const gs = switch (got) {
+                        .affine => |a| a.xs,
+                        .fp8 => |f| f.xs,
+                    };
+                    try testing.expectEqualSlices(c_int, mlx.getShape(wq), mlx.getShape(gq));
+                    try testing.expectEqualSlices(c_int, mlx.getShape(ws), mlx.getShape(gs));
+                    _ = mlx.mlx_vector_array_append_value(eval_vec, wq);
+                    _ = mlx.mlx_vector_array_append_value(eval_vec, gq);
+                    _ = mlx.mlx_vector_array_append_value(eval_vec, ws);
+                    _ = mlx.mlx_vector_array_append_value(eval_vec, gs);
+                    pairs[n_pairs] = .{ .want = want, .got = got };
+                    n_pairs += 1;
                 }
             }
+            try mlx.check(mlx.mlx_eval(eval_vec));
+            _ = mlx.mlx_synchronize(s);
+            for (pairs[0..n_pairs]) |p| try checkQuantPairEvaluated(p.want, p.got);
             // Guard checks: invalid dv, plan=.none, and non-NAX fallback all decline cleanly.
             try testing.expect((try gdnNormGatePreQuant(s, y, z, z_off, z_stride, norm_w, eps_arr, false, hv, 64, batch, seq, .affine_g64)) == null);
             try testing.expect((try gdnNormGatePreQuant(s, y, z, z_off, z_stride, norm_w, eps_arr, false, hv, dv, batch, seq, .none)) == null);
