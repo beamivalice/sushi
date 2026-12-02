@@ -23,7 +23,7 @@ const group_policy = @import("../group_spec_policy.zig");
 const group_sched = @import("../group_sched.zig");
 const Generator = @import("../generate.zig").Generator;
 
-pub var groups_on_for_test: bool = true;
+var groups_on_for_test: bool = true;
 
 pub fn initRequest(allocator: std.mem.Allocator, config: *const model.ModelConfig) !?step5_model.Request {
     if (config.step5) |c| return step5_model.Request.initServed(allocator, c, @import("../bills_policy.zig").configuredKvQuantFor(config));
