@@ -39,4 +39,4 @@ pub fn whitespace(cp: u21) bool {
 const ranges = [_]Range{
 '''
 text+=''.join(f'    .{{ .first = 0x{a:x}, .last = 0x{b:x}, .category = .{cat} }},\n' for a,b,cat in rows)+'};\n'
-(Path(__file__).resolve().parents[1]/'src/tokenizer_unicode.zig').write_text(text)
+(Path(__file__).resolve().parents[1]/'src/text/tokenizer_unicode.zig').write_text(text)

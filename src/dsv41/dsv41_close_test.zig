@@ -15,7 +15,7 @@ const static_bill = @import("../static_bill.zig");
 const sampler = @import("../sampler.zig");
 const Generator = @import("../generate.zig").Generator;
 const prefill_job = @import("../prefill_job.zig");
-const Tokenizer = @import("../tokenizer.zig").Tokenizer;
+const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
 const arch_handle = @import("../arch/handle.zig");
 const arch_sched = @import("../arch/sched.zig");
 

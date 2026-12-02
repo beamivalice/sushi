@@ -10,7 +10,7 @@ const tool_schema = @import("tool_schema.zig");
 const server_state = @import("server_state.zig");
 const log = @import("log.zig");
 const stop_seq_mod = @import("stop_sequences.zig");
-const json_text = @import("json_text.zig");
+const json_text = @import("text/json_text.zig");
 
 /// Finish reason for a response whose generated text yielded tool calls.
 /// A TRUNCATED generation ("length": max_tokens or the request timeout) must

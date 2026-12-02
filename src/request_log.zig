@@ -3,7 +3,7 @@
 //! The page reads per-request speeds from here instead of differencing counters between polls, which merges two
 //! requests that finish between one pair of polls.
 const std = @import("std");
-const json_text = @import("json_text.zig");
+const json_text = @import("text/json_text.zig");
 const spec_stats = @import("spec_stats.zig");
 
 pub const capacity: usize = 128;

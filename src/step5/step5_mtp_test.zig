@@ -851,7 +851,7 @@ test "step5 mtp: end-to-end Cooler speculative rounds and grouped MTP-3 match se
         defer turn.end();
         defer arch_sched.endRequest(&cooler.config);
         {
-            var tok = @import("../tokenizer.zig").Tokenizer.initEmpty(a);
+            var tok = @import("../text/tokenizer.zig").Tokenizer.initEmpty(a);
             defer tok.deinit();
             try cooler.xfm.resetCache();
             var gen = try @import("../prefill_job.zig").initWithOptions(

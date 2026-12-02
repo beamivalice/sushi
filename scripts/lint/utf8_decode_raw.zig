@@ -1,5 +1,5 @@
 //! Rule `utf8-decode-raw`: a call of `std.unicode.utf8Decode` (or its `2`/`3`/`4`/`AllowSurrogateHalf` forms) outside
-//! `src/utf8_seq.zig`. They are `unreachable` on a slice shorter than its lead byte announces, which a character cut
+//! `src/text/utf8_seq.zig`. They are `unreachable` on a slice shorter than its lead byte announces, which a character cut
 //! by a segment end gives; `utf8_seq.decode` answers null. Token scan of the parsed file, no Sema.
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -8,7 +8,7 @@ const rule = @import("rule.zig");
 pub const name = "utf8-decode-raw";
 pub const reason = "a raw utf8Decode on a cut character is unreachable (UB in ReleaseFast); use utf8_seq.decode";
 
-const owner_file = "src/utf8_seq.zig";
+const owner_file = "src/text/utf8_seq.zig";
 
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
     if (std.mem.eql(u8, report.file, owner_file)) return;

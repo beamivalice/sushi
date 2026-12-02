@@ -664,7 +664,7 @@ pub fn cleanupSlot(sch: anytype, s: anytype, comptime ops: anytype) void {
 const StubModel = struct {
     handle: ?arch_handle.Handle = null,
     config: ?*model_mod.ModelConfig = null,
-    tokenizer: ?*const @import("../tokenizer.zig").Tokenizer = null,
+    tokenizer: ?*const @import("../text/tokenizer.zig").Tokenizer = null,
     prefix_cache: ?prefix_cache_mod.HotPrefixCache = null,
 };
 

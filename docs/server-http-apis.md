@@ -444,7 +444,7 @@ launch flag is gone ([flags](flags.md#removed)). Built-in GLM and DeepSeek words
 - The grammar has no size limit: enum members, properties (seen bits on a stack beside the frames) and key length are
   unbounded. `minLength`/`maxLength` count code points (a surrogate pair is one), and a key or enum string is matched by
   decoded value, so an escape spells the same name; every other enum member matches its canonical JSON text.
-- Code: `src/json_schema.zig` / `src/json_grammar.zig` / `src/token_mask.zig` / `src/regex.zig` (schema IR →
+- Code: `src/text/json_schema.zig` / `src/text/json_grammar.zig` / `src/text/token_mask.zig` / `src/text/regex.zig` (schema IR →
   streaming grammar → per-token mask), `src/reasoning_protocol.zig`.
 
 - `/props.settings.prefix_cache` = `{ram_enabled, mem_bytes, disk_bytes, disk_used_bytes, disk_entries, volume}`: `disk_bytes` is

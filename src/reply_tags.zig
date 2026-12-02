@@ -6,7 +6,7 @@
 //! `think_tags`, `tool_calls`, `tool_schema`, and `chat` layer strictly above it.
 const std = @import("std");
 const testing = std.testing;
-const tokenizer_mod = @import("tokenizer.zig");
+const tokenizer_mod = @import("text/tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 
 /// Bytes every reading search has covered on this thread (the tool-call reading and the think-tag passes beside it): a

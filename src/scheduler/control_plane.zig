@@ -18,7 +18,7 @@ const model_registry_mod = @import("../model_registry.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const sched_policy = @import("../sched_policy.zig");
 const services_mod = @import("services.zig");
-const tokenizer_mod = @import("../tokenizer.zig");
+const tokenizer_mod = @import("../text/tokenizer.zig");
 const trunk = @import("../trunk.zig");
 
 const LoadedModel = model_registry_mod.LoadedModel;

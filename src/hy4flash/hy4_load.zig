@@ -201,7 +201,7 @@ pub fn keptWith(c: *const @import("hy4_config.zig").Config, streamed: bool, visi
 
 /// DIAGNOSTIC (`SUSHI_HY4_DFLY_PROBE=<tokens>[,<every>]`, `SUSHI_HY4_DFLY_PROBE_TEXT=<abs path>`, read once at load):
 /// DFly2's teacher-forced acceptance on a load that keeps its drafter (`hy4_dfly.probe`), logged as `[dfly-probe]`.
-pub fn warmUbench(allocator: std.mem.Allocator, xfm: *@import("../trunk.zig").Trunk, kv: @import("../kv_quant.zig").KVQuantConfig, tok: *@import("../tokenizer.zig").Tokenizer) void {
+pub fn warmUbench(allocator: std.mem.Allocator, xfm: *@import("../trunk.zig").Trunk, kv: @import("../kv_quant.zig").KVQuantConfig, tok: *@import("../text/tokenizer.zig").Tokenizer) void {
     const raw = std.c.getenv("SUSHI_HY4_DFLY_PROBE") orelse return;
     dflyProbe(allocator, xfm, kv, std.mem.sliceTo(raw, 0), tok) catch |err| log.warn("[dfly-probe] failed: {s}\n", .{@errorName(err)});
 }
@@ -240,7 +240,7 @@ pub fn ubenchDropMark(xfm: *@import("../trunk.zig").Trunk) void {
     }
 }
 
-fn dflyProbe(gpa: std.mem.Allocator, xfm: *@import("../trunk.zig").Trunk, kv: @import("../kv_quant.zig").KVQuantConfig, spec: []const u8, tok: *@import("../tokenizer.zig").Tokenizer) !void {
+fn dflyProbe(gpa: std.mem.Allocator, xfm: *@import("../trunk.zig").Trunk, kv: @import("../kv_quant.zig").KVQuantConfig, spec: []const u8, tok: *@import("../text/tokenizer.zig").Tokenizer) !void {
     const dfly = @import("hy4_dfly.zig");
     const st = &xfm.arch_state.hy4flash;
     const m = st.model orelse return error.Hy4ModelMissing;

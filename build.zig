@@ -971,7 +971,7 @@ fn scanTestFiles(b: *std.Build, model: ?TestModel) []TestFile {
             files.append(b.allocator, .{ .path = path, .prefix = prefix, .names = names, .in_scope = in_scope, .host = host }) catch @panic("OOM");
         }
     }
-    // Host files outside the scanned folders (src/template/) are reached by the MLX root too.
+    // Host files outside the scanned folders (src/template/, src/text/) are reached by the MLX root too.
     for (host_paths) |path| {
         const folder = testFolder(path);
         const scanned = for (test_dirs) |d| {

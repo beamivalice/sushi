@@ -9,7 +9,7 @@ pub const fixtures = @import("step5_fixtures.zig");
 
 /// The release's tokenizer.json spells DeepSeek-V4.x's pre-tokenizer exactly (its three Isolated Splits and a
 /// ByteLevel with `use_regex = false`; no normalizer), so it shares `src/tokenizer_deepseek.zig`.
-pub const pretokenizer = @import("../tokenizer_deepseek.zig").face;
+pub const pretokenizer = @import("../text/tokenizer_deepseek.zig").face;
 
 /// The 400 body of a request that thinks off, which Step-5's original template cannot do (it always opens `<think>`).
 pub const think_off_refusal = "Step-5 supports thinking low, medium, high; thinking off is not supported by its original template.";

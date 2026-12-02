@@ -6,7 +6,7 @@ const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const prefill_job = @import("../prefill_job.zig");
-const Tokenizer = @import("../tokenizer.zig").Tokenizer;
+const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
 
 pub const fixtures = [_][:0]const u8{ "HY4_BF16_TINY", "HY4_STQ_TINY" };
 

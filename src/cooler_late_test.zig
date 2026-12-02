@@ -250,7 +250,7 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
         const turn = arch_handle.turnFor(cooler.h, &cooler.config);
         defer turn.end();
         defer arch_sched.endRequest(&cooler.config);
-        var tok = @import("tokenizer.zig").Tokenizer.initEmpty(a);
+        var tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(a);
         defer tok.deinit();
         try cooler.xfm.resetCache();
         var job = try prefill_job.PrefillJob.init(io, a, cooler.xfm, &tok, prompt, 2, .{ .temperature = 0 }, &.{}, .{ .pinned_prefill_chunk = cooler.config.static_prefill_chunk });
@@ -284,7 +284,7 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
             const turn = arch_handle.turnFor(cooler.h, &cooler.config);
             defer turn.end();
             defer arch_sched.endRequest(&cooler.config);
-            var tok = @import("tokenizer.zig").Tokenizer.initEmpty(a);
+            var tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(a);
             defer tok.deinit();
             try cooler.xfm.resetCache();
             var job = try @import("prefill_job.zig").PrefillJob.init(io, a, cooler.xfm, &tok, prompt, 4, .{ .temperature = 0 }, &.{}, .{ .pinned_prefill_chunk = chunk });
@@ -358,7 +358,7 @@ fn checkLateDenseFollowUp(comptime C: type, dir: []const u8, ids: []const u32) !
     const turn = arch_handle.turnFor(cooler.h, &cooler.config);
     defer turn.end();
     defer arch_sched.endRequest(&cooler.config);
-    var tok = @import("tokenizer.zig").Tokenizer.initEmpty(a);
+    var tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(a);
     defer tok.deinit();
     try cooler.xfm.resetCache();
     var job = try @import("prefill_job.zig").PrefillJob.init(io, a, cooler.xfm, &tok, prompt, 4, .{ .temperature = 0 }, &.{}, .{ .pinned_prefill_chunk = chunk });

@@ -100,7 +100,7 @@ test "HotPrefixCache: findBestMatch returns longest shared prefix" {
 }
 
 test "HotPrefixCache: a prompt that renders the last reply in the tokenizer's merged tokens is respelled as the entry that holds the reply, and then matches it to the reply's end" {
-    const tokenizer_mod = @import("tokenizer.zig");
+    const tokenizer_mod = @import("text/tokenizer.zig");
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -172,7 +172,7 @@ test "HotPrefixCache: a prompt that renders the last reply in the tokenizer's me
 }
 
 test "HotPrefixCache: respelledPrompt skips ineligible records (pending_disk quant, checkout, media ceiling) and recordsStamp tracks eligibility flips" {
-    const tokenizer_mod = @import("tokenizer.zig");
+    const tokenizer_mod = @import("text/tokenizer.zig");
     const prefix_cache_evict = @import("prefix_cache_evict.zig");
     const prefix_arch = @import("arch/prefix.zig");
     const a = testing.allocator;

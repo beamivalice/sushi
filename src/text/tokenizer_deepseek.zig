@@ -4,7 +4,7 @@
 const std = @import("std");
 const utf8_seq = @import("utf8_seq.zig");
 const uni = @import("tokenizer_unicode.zig");
-const tokenizer = @import("tokenizer.zig");
+const pretok_json = @import("pretok_json.zig");
 
 pub const digits_regex = "\\p{N}{1,3}";
 pub const cjk_regex = "[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+";
@@ -24,7 +24,7 @@ pub const face = struct {
         const regexes = [_][]const u8{ digits_regex, cjk_regex, main_regex };
         for (regexes, list.array.items[0..3]) |want, node| {
             if (node != .object) return false;
-            const rx = tokenizer.splitRegexOf(node) orelse return false;
+            const rx = pretok_json.splitRegexOf(node) orelse return false;
             const behavior = node.object.get("behavior") orelse return false;
             const invert = node.object.get("invert") orelse return false;
             if (!std.mem.eql(u8, rx, want) or behavior != .string or !std.mem.eql(u8, behavior.string, "Isolated") or invert != .bool or invert.bool) return false;

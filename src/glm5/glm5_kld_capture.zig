@@ -7,7 +7,7 @@ const model_weights = @import("../model_weights.zig");
 const kld = @import("../kld.zig");
 const fixture_mod = @import("../kld_fixture.zig");
 const util = @import("../kld_capture_util.zig");
-const tokenizer_mod = @import("../tokenizer.zig");
+const tokenizer_mod = @import("../text/tokenizer.zig");
 const mlx = @import("../mlx.zig");
 const native = @import("glm5_diagnostic.zig");
 const forward = @import("glm5_forward.zig");
@@ -677,7 +677,7 @@ fn run(a: std.mem.Allocator, io: std.Io, cfg: *const model.ModelConfig, opts: kl
     var prompts = try fixture_mod.loadPrompts(a, io, opts.prompts, opts.limit);
     defer prompts.deinit();
     if (prompts.items.len == 0) return error.NoPromptsFound;
-    var tok = try @import("../tokenizer.zig").loadTokenizer(io, a, opts.model_dir);
+    var tok = try @import("../text/tokenizer.zig").loadTokenizer(io, a, opts.model_dir);
     defer tok.deinit();
     const inputs = try a.alloc([]u32, prompts.items.len);
     defer a.free(inputs);

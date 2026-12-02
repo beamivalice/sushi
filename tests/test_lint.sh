@@ -487,9 +487,10 @@ printf '%s\n' 'const std = @import("std");' 'fn f(s: []const u8) u21 {' '    ret
 expect_red "a raw utf8Decode on a slice" "src/p.zig:3:24 \[utf8-decode-raw\] f: std.unicode.utf8Decode: decode with utf8_seq.decode"
 
 tree
-printf '%s\n' 'const std = @import("std");' 'pub fn decode(s: []const u8) ?u21 {' '    return std.unicode.utf8Decode(s) catch null;' '}' > "$TMP/t/src/utf8_seq.zig"
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const std = @import("std");' 'pub fn decode(s: []const u8) ?u21 {' '    return std.unicode.utf8Decode(s) catch null;' '}' > "$TMP/t/src/text/utf8_seq.zig"
 printf '%s\n' 'const std = @import("std");' 'fn f(s: []const u8) usize {' '    return std.unicode.utf8ByteSequenceLength(s[0]) catch 1;' '}' > "$TMP/t/src/p.zig"
-expect_green "utf8_seq.zig itself, and utf8ByteSequenceLength elsewhere"
+expect_green "text/utf8_seq.zig itself, and utf8ByteSequenceLength elsewhere"
 
 # rule refusing-eager
 tree
@@ -1259,19 +1260,21 @@ printf '%s\n' 'const std = @import("std");' 'pub fn ok() void { _ = std; }' > "$
 printf '%s\n' 'const rt = @import("reply_tags.zig");' 'pub fn ok() void { _ = rt; }' > "$TMP/t/src/tool_syntax.zig"
 printf '%s\n' 'const rt = @import("reply_tags.zig");' 'const ts = @import("tool_syntax.zig");' 'pub fn ok() void { _ = rt; _ = ts; }' > "$TMP/t/src/tool_reading.zig"
 printf '%s\n' 'const tr = @import("tool_reading.zig");' 'pub fn ok() void { _ = tr; }' > "$TMP/t/src/think_tags.zig"
-printf '%s\n' 'const tr = @import("tool_reading.zig");' 'const jt = @import("json_text.zig");' 'pub fn ok() void { _ = tr; _ = jt; }' > "$TMP/t/src/tool_calls.zig"
+printf '%s\n' 'const tr = @import("tool_reading.zig");' 'const jt = @import("text/json_text.zig");' 'pub fn ok() void { _ = tr; _ = jt; }' > "$TMP/t/src/tool_calls.zig"
 printf '%s\n' 'const tc = @import("tool_calls.zig");' 'const tt = @import("think_tags.zig");' 'pub fn ok() void { _ = tc; _ = tt; }' > "$TMP/t/src/tool_schema.zig"
 printf '%s\n' 'const ts = @import("tool_schema.zig");' 'const ac = @import("arch/chat.zig");' 'pub fn ok() void { _ = ts; _ = ac; }' > "$TMP/t/src/chat.zig"
 expect_green "strictly downward chat-parse-layer DAG imports and rank-5 arch/chat.zig"
 
 # rule generate-layer-import
 tree
-printf '%s\n' 'const mlx = @import("mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/decode_constraints.zig"
-expect_red "decode_constraints importing mlx.zig" 'src/decode_constraints.zig:1:13 \[generate-layer-import\] -: forbidden runtime @import("mlx.zig")'
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/text/decode_constraints.zig"
+expect_red "decode_constraints importing mlx.zig" 'src/text/decode_constraints.zig:1:13 \[generate-layer-import\] -: forbidden runtime @import("../mlx.zig")'
 
 tree
-printf '%s\n' 'const sampler = @import("sampler.zig");' 'pub fn f() void { _ = sampler; }' > "$TMP/t/src/decode_constraints.zig"
-expect_red "decode_constraints importing sampler.zig" 'src/decode_constraints.zig:1:17 \[generate-layer-import\] -: forbidden upward/peer @import("sampler.zig")'
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const sampler = @import("../sampler.zig");' 'pub fn f() void { _ = sampler; }' > "$TMP/t/src/text/decode_constraints.zig"
+expect_red "decode_constraints importing sampler.zig" 'src/text/decode_constraints.zig:1:17 \[generate-layer-import\] -: forbidden upward/peer @import("../sampler.zig")'
 
 tree
 printf '%s\n' 'const gen = @import("generate.zig");' 'pub fn f() void { _ = gen; }' > "$TMP/t/src/sampler.zig"
@@ -1308,12 +1311,12 @@ printf '%s\n' 'const mp = @import("../mtp_policy.zig");' 'pub fn f() void { _ = 
 expect_red "arch/drafter importing mtp_policy.zig" 'src/arch/drafter.zig:1:12 \[generate-layer-import\] -: forbidden drafter-seam @import("../mtp_policy.zig")'
 
 tree
-mkdir -p "$TMP/t/src/arch"
-printf '%s\n' 'pub fn ok() void {}' > "$TMP/t/src/decode_constraints.zig"
+mkdir -p "$TMP/t/src/arch" "$TMP/t/src/text"
+printf '%s\n' 'pub fn ok() void {}' > "$TMP/t/src/text/decode_constraints.zig"
 printf '%s\n' 'pub fn ok() void {}' > "$TMP/t/src/spec_types.zig"
-printf '%s\n' 'const dc = @import("decode_constraints.zig");' 'const st = @import("spec_types.zig");' 'pub fn ok() void { _ = dc; _ = st; }' > "$TMP/t/src/sampler.zig"
-printf '%s\n' 'const dc = @import("decode_constraints.zig");' 'const s = @import("sampler.zig");' 'pub fn ok() void { _ = dc; _ = s; }' > "$TMP/t/src/mtp_plan.zig"
-printf '%s\n' 'const dc = @import("decode_constraints.zig");' 'const st = @import("spec_types.zig");' 'const s = @import("sampler.zig");' 'const p = @import("mtp_plan.zig");' 'pub fn ok() void { _ = dc; _ = st; _ = s; _ = p; }' > "$TMP/t/src/generate.zig"
+printf '%s\n' 'const dc = @import("text/decode_constraints.zig");' 'const st = @import("spec_types.zig");' 'pub fn ok() void { _ = dc; _ = st; }' > "$TMP/t/src/sampler.zig"
+printf '%s\n' 'const dc = @import("text/decode_constraints.zig");' 'const s = @import("sampler.zig");' 'pub fn ok() void { _ = dc; _ = s; }' > "$TMP/t/src/mtp_plan.zig"
+printf '%s\n' 'const dc = @import("text/decode_constraints.zig");' 'const st = @import("spec_types.zig");' 'const s = @import("sampler.zig");' 'const p = @import("mtp_plan.zig");' 'pub fn ok() void { _ = dc; _ = st; _ = s; _ = p; }' > "$TMP/t/src/generate.zig"
 printf '%s\n' 'const st = @import("spec_types.zig");' 'const s = @import("sampler.zig");' 'const g = @import("generate.zig");' 'pub fn ok() void { _ = st; _ = s; _ = g; }' > "$TMP/t/src/mtp_policy.zig"
 printf '%s\n' 'const g = @import("generate.zig");' 'const mp = @import("mtp_policy.zig");' 'pub fn ok() void { _ = g; _ = mp; }' > "$TMP/t/src/mtp_round.zig"
 printf '%s\n' 'const g = @import("generate.zig");' 'const mp = @import("mtp_policy.zig");' 'pub fn ok() void { _ = g; _ = mp; }' > "$TMP/t/src/prefill_job.zig"
@@ -1838,8 +1841,9 @@ printf '%s\n' 'const hc = @import("http_conn.zig");' 'pub fn f() void { _ = hc; 
 expect_red "http_routes upward import of http_conn.zig" 'src/http_routes.zig:1:12 \[server-ingress-layer\] -: layer violation @import("http_conn.zig"): rank 0 cannot import rank 2'
 
 tree
-printf '%s\n' 'const mlx = @import("mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/json_text.zig"
-expect_red "json_text host-leaf MLX import" 'src/json_text.zig:1:13 \[server-ingress-layer\] -: forbidden runtime @import("mlx.zig"): host-tier leaf src/json_text.zig must stay MLX/engine-free'
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/text/json_text.zig"
+expect_red "json_text host-leaf MLX import" 'src/text/json_text.zig:1:13 \[server-ingress-layer\] -: forbidden runtime @import("../mlx.zig"): host-tier leaf src/text/json_text.zig must stay MLX/engine-free'
 
 tree
 printf '%s\n' 'const cc = @import("chat_completions.zig");' 'pub fn f() void { _ = cc; }' > "$TMP/t/src/request_ingress.zig"
@@ -1847,7 +1851,7 @@ expect_red "request_ingress upward import of chat_completions.zig" 'src/request_
 
 tree
 printf '%s\n' 'pub fn jsonEscape() void {}' > "$TMP/t/src/http.zig"
-expect_red "duplicate JSON escaper fn in http.zig" 'src/http.zig:1:8 \[server-ingress-layer\] jsonEscape: duplicate JSON escaper fn jsonEscape: consolidate into src/json_text.zig'
+expect_red "duplicate JSON escaper fn in http.zig" 'src/http.zig:1:8 \[server-ingress-layer\] jsonEscape: duplicate JSON escaper fn jsonEscape: consolidate into src/text/json_text.zig'
 
 tree
 printf '%s\n' 'pub const ROUTE_PATHS = [_][]const u8{"/health"};' 'pub fn f() []const []const u8 { return &ROUTE_PATHS; }' > "$TMP/t/src/http_conn.zig"
@@ -1858,10 +1862,11 @@ printf '%s\n' 'const ra = @import("request_admission.zig");' 'pub fn handle() vo
 expect_red "direct admit-and-arm bypass in L8 chat_completions.zig" 'src/chat_completions.zig:2:27 \[server-ingress-layer\] handle: direct call checkAttentionMemory(\.\.\.) in L8 surface: route through src/request_ingress.zig'
 
 tree
+mkdir -p "$TMP/t/src/text"
 printf '%s\n' 'pub fn ok() void {}' > "$TMP/t/src/server_state.zig"
-printf '%s\n' 'pub fn jsonEscape() void {}' > "$TMP/t/src/json_text.zig"
+printf '%s\n' 'pub fn jsonEscape() void {}' > "$TMP/t/src/text/json_text.zig"
 printf '%s\n' 'pub const ROUTE_PATHS = [_][]const u8{"/health"};' 'pub fn ok() []const []const u8 { return &ROUTE_PATHS; }' > "$TMP/t/src/http_routes.zig"
-printf '%s\n' 'const ss = @import("server_state.zig");' 'const jt = @import("json_text.zig");' 'pub const jsonEscape = jt.jsonEscape;' 'pub fn ok() void { _ = ss; _ = jt; }' > "$TMP/t/src/http.zig"
+printf '%s\n' 'const ss = @import("server_state.zig");' 'const jt = @import("text/json_text.zig");' 'pub const jsonEscape = jt.jsonEscape;' 'pub fn ok() void { _ = ss; _ = jt; }' > "$TMP/t/src/http.zig"
 printf '%s\n' 'const h = @import("http.zig");' 'const hr = @import("http_routes.zig");' 'pub fn ok() void { _ = h; _ = hr; }' > "$TMP/t/src/http_conn.zig"
 printf '%s\n' 'const h = @import("http.zig");' 'pub fn ok() void { _ = h; }' > "$TMP/t/src/request_arm.zig"
 printf '%s\n' 'const hc = @import("http_conn.zig");' 'const ss = @import("server_state.zig");' 'pub fn ok() void { _ = hc; _ = ss; }' > "$TMP/t/src/web_tools.zig"
@@ -2051,7 +2056,7 @@ expect_green "allowed downward DAG imports in cache-cycle-layer stay green"
 
 # full-AST import evasion probes across all layering rules (fn body, comptime, grouped, escaped, concat, non-literal)
 tree
-mkdir -p "$TMP/t/src/scheduler" "$TMP/t/src/tensor" "$TMP/t/src/expert_stream" "$TMP/t/src/qwen4" "$TMP/t/src/exl3" "$TMP/t/src/model_load" "$TMP/t/src/dsv41"
+mkdir -p "$TMP/t/src/scheduler" "$TMP/t/src/tensor" "$TMP/t/src/expert_stream" "$TMP/t/src/qwen4" "$TMP/t/src/exl3" "$TMP/t/src/model_load" "$TMP/t/src/dsv41" "$TMP/t/src/text"
 printf '%s\n' \
   'pub fn f() void {' \
   '    const a = @import(("../server.zig"));' \
@@ -2065,7 +2070,7 @@ printf '%s\n' \
 printf '%s\n' \
   'pub fn f() void { const S = struct { const c = @import(("chat.zig")); }; _ = S; }' > "$TMP/t/src/think_tags.zig"
 printf '%s\n' \
-  'comptime { _ = @import("mlx" ++ ".zig"); }' > "$TMP/t/src/decode_constraints.zig"
+  'comptime { _ = @import("../mlx" ++ ".zig"); }' > "$TMP/t/src/text/decode_constraints.zig"
 printf '%s\n' \
   'pub fn f() void { _ = @import(("core\x2ezig")); }' > "$TMP/t/src/tensor/storage.zig"
 printf '%s\n' \
@@ -2094,7 +2099,7 @@ expect_red "concatenated string @import in fn body" 'src/scheduler/evade.zig:4:1
 expect_red "non-literal @import fails closed" 'src/scheduler/evade.zig:6:15 \[scheduler-leaf-import\] f: forbidden non-literal @import(...)'
 expect_red "comptime block @import" 'src/scheduler/evade.zig:9:16 \[scheduler-leaf-import\] -: forbidden leaf @import("../scheduler.zig")'
 expect_red "chat-parse-layer nested struct grouped @import in fn body" 'src/think_tags.zig:1:48 \[chat-parse-layer\] f: layer violation @import("chat.zig")'
-expect_red "generate-layer-import comptime concat @import" 'src/decode_constraints.zig:1:16 \[generate-layer-import\] -: forbidden runtime @import("mlx.zig")'
+expect_red "generate-layer-import comptime concat @import" 'src/text/decode_constraints.zig:1:16 \[generate-layer-import\] -: forbidden runtime @import("../mlx.zig")'
 expect_red "tensor-leaf-import grouped escaped @import in fn body" 'src/tensor/storage.zig:1:23 \[tensor-leaf-import\] f: forbidden leaf @import("core.zig")'
 expect_red "expert-stream-leaf-import concat @import in fn body" 'src/expert_stream/store.zig:1:23 \[expert-stream-leaf-import\] f: forbidden leaf @import("../server.zig")'
 expect_red "qwen4-forward-leaf-import comptime grouped @import" 'src/qwen4/qwen4_common.zig:1:16 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("qwen4_forward.zig")'
@@ -2237,6 +2242,87 @@ printf '%s\n' 'pub const x: u32 = 1;' > "$TMP/t/src/cli_flags.zig"
 printf '%s\n' 'const cf = @import("cli_flags.zig"); pub fn f() u32 { return cf.x; }' > "$TMP/t/src/cli_serve.zig"
 printf '%s\n' 'const cf = @import("cli_flags.zig"); const cs = @import("cli_serve.zig"); pub fn f() u32 { return cf.x + cs.f(); }' > "$TMP/t/src/main.zig"
 expect_green "allowed downward CLI DAG imports stay green"
+
+# rule text-layer-import
+tree
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const pj = @import("pretok_json.zig");' 'pub fn f() void { _ = pj; }' > "$TMP/t/src/text/utf8_seq.zig"
+expect_red "text/utf8_seq must remain std-only leaf" 'src/text/utf8_seq.zig:1:12 \[text-layer-import\] -: forbidden leaf @import("pretok_json.zig"): src/text/utf8_seq.zig must remain a std-only leaf'
+
+tree
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const t = @import("tokenizer.zig");' 'pub fn f() void { _ = t; }' > "$TMP/t/src/text/segment_cache.zig"
+expect_red "text/segment_cache may only import cache_stats.zig" 'src/text/segment_cache.zig:1:11 \[text-layer-import\] -: forbidden leaf @import("tokenizer.zig"): src/text/segment_cache.zig may only import src/cache_stats.zig'
+
+tree
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const tok = @import("tokenizer.zig");' 'pub fn f() void { _ = tok; }' > "$TMP/t/src/text/tokenizer_deepseek.zig"
+expect_red "text/tokenizer_deepseek cannot import tokenizer.zig (cycle prevention)" 'src/text/tokenizer_deepseek.zig:1:13 \[text-layer-import\] -: forbidden text-layer upward/peer @import("tokenizer.zig"): rank 1 cannot import rank 2'
+
+tree
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const log = @import("../log.zig");' 'pub fn f() void { _ = log; }' > "$TMP/t/src/text/json_schema.zig"
+expect_red "pure text leaf json_schema cannot import external .zig" 'src/text/json_schema.zig:1:13 \[text-layer-import\] -: forbidden external @import("../log.zig"): pure text leaf src/text/json_schema.zig may only import lower-ranked src/text/ leaves'
+
+tree
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const rg = @import("row_grammar.zig");' 'pub fn f() void { _ = rg; }' > "$TMP/t/src/text/decode_constraints.zig"
+expect_red "text/decode_constraints cannot import peer row_grammar.zig" 'src/text/decode_constraints.zig:1:12 \[text-layer-import\] -: forbidden text-layer upward/peer @import("row_grammar.zig"): rank 4 cannot import rank 4'
+
+tree
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'pub fn f() void { _ = @import("../mlx" ++ ".zig"); }' > "$TMP/t/src/text/tokenizer.zig"
+expect_red "text/tokenizer cannot import mlx.zig (comptime concat)" 'src/text/tokenizer.zig:1:23 \[text-layer-import\] f: forbidden runtime/upper @import("../mlx.zig")'
+
+tree
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const sched = @import("../scheduler.zig");' 'pub fn f() void { _ = sched; }' > "$TMP/t/src/text/tokenize_cache.zig"
+expect_red "text/tokenize_cache cannot import scheduler.zig" 'src/text/tokenize_cache.zig:1:15 \[text-layer-import\] -: forbidden runtime/upper @import("../scheduler.zig")'
+
+tree
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const ac = @import("../arch/chat.zig");' 'pub fn f() void { _ = ac; }' > "$TMP/t/src/text/row_grammar.zig"
+expect_red "text/row_grammar cannot import arch/chat.zig" 'src/text/row_grammar.zig:1:12 \[text-layer-import\] -: forbidden runtime/upper @import("../arch/chat.zig")'
+
+tree
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const ac = @import("../arch/cooler.zig");' 'pub fn f() void { _ = ac; }' > "$TMP/t/src/text/tokenizer.zig"
+expect_red "text/tokenizer cannot import arch/cooler.zig" 'src/text/tokenizer.zig:1:12 \[text-layer-import\] -: forbidden runtime/upper @import("../arch/cooler.zig")'
+
+tree
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const d = @import("../dsv41/dsv41_model.zig");' 'pub fn f() void { _ = d; }' > "$TMP/t/src/text/tokenizer.zig"
+expect_red "text/tokenizer cannot import concrete arch folder" 'src/text/tokenizer.zig:1:11 \[text-layer-import\] -: forbidden runtime/upper @import("../dsv41/dsv41_model.zig")'
+
+tree
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'pub fn f() void { const p = "regex.zig"; _ = @import(p); }' > "$TMP/t/src/text/json_schema.zig"
+expect_red "text-layer-import non-literal @import fails closed" 'src/text/json_schema.zig:1:46 \[text-layer-import\] f: forbidden non-literal @import(...)'
+
+tree
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'pub fn f() void {}' > "$TMP/t/src/text/rogue.zig"
+expect_red "unranked file under src/text/ fails" 'src/text/rogue.zig:1:1 \[text-layer-import\] -: unranked file under src/text/: register src/text/rogue.zig'
+
+tree
+mkdir -p "$TMP/t/src/text"
+printf '%s\n' 'const std = @import("std"); pub fn ok() void { _ = std; }' > "$TMP/t/src/text/utf8_seq.zig"
+printf '%s\n' 'const std = @import("std"); pub fn ok() void { _ = std; }' > "$TMP/t/src/text/regex.zig"
+printf '%s\n' 'const std = @import("std"); pub fn ok() void { _ = std; }' > "$TMP/t/src/text/pretok_json.zig"
+printf '%s\n' 'pub const x: u8 = 0;' > "$TMP/t/src/text/tokenizer_unicode.zig"
+printf '%s\n' 'pub const x: u8 = 0;' > "$TMP/t/src/text/tokenizer_nfc_tables.zig"
+printf '%s\n' 'const cs = @import("../cache_stats.zig"); pub fn ok() void { _ = cs; }' > "$TMP/t/src/text/segment_cache.zig"
+printf '%s\n' 'const t = @import("tokenizer_nfc_tables.zig"); pub fn ok() void { _ = t; }' > "$TMP/t/src/text/tokenizer_nfc.zig"
+printf '%s\n' 'const u = @import("utf8_seq.zig"); const uni = @import("tokenizer_unicode.zig"); const pj = @import("pretok_json.zig"); pub fn ok() void { _ = u; _ = uni; _ = pj; }' > "$TMP/t/src/text/tokenizer_deepseek.zig"
+printf '%s\n' 'const r = @import("regex.zig"); pub fn ok() void { _ = r; }' > "$TMP/t/src/text/json_schema.zig"
+printf '%s\n' 'const u = @import("utf8_seq.zig"); const js = @import("json_schema.zig"); pub fn ok() void { _ = u; _ = js; }' > "$TMP/t/src/text/json_grammar.zig"
+printf '%s\n' 'const u = @import("utf8_seq.zig"); const pj = @import("pretok_json.zig"); const sc = @import("segment_cache.zig"); const nfc = @import("tokenizer_nfc.zig"); const ac = @import("../arch/chat.zig"); const pp = @import("../prefix_policy.zig"); pub fn ok() void { _ = u; _ = pj; _ = sc; _ = nfc; _ = ac; _ = pp; }' > "$TMP/t/src/text/tokenizer.zig"
+printf '%s\n' 'const js = @import("json_schema.zig"); const jg = @import("json_grammar.zig"); const tok = @import("tokenizer.zig"); pub fn ok() void { _ = js; _ = jg; _ = tok; }' > "$TMP/t/src/text/token_mask.zig"
+printf '%s\n' 'const u = @import("utf8_seq.zig"); const rt = @import("../reply_tags.zig"); pub fn ok() void { _ = u; _ = rt; }' > "$TMP/t/src/text/json_text.zig"
+printf '%s\n' 'const ch = @import("../chat.zig"); pub fn ok() void { _ = ch; }' > "$TMP/t/src/text/tokenize_cache.zig"
+printf '%s\n' 'const js = @import("json_schema.zig"); const jg = @import("json_grammar.zig"); const tm = @import("token_mask.zig"); const rp = @import("../reasoning_protocol.zig"); pub fn ok() void { _ = js; _ = jg; _ = tm; _ = rp; }' > "$TMP/t/src/text/decode_constraints.zig"
+printf '%s\n' 'const js = @import("json_schema.zig"); const jg = @import("json_grammar.zig"); const tm = @import("token_mask.zig"); const rp = @import("../reasoning_protocol.zig"); const log = @import("../log.zig"); pub fn ok() void { _ = js; _ = jg; _ = tm; _ = rp; _ = log; }' > "$TMP/t/src/text/row_grammar.zig"
+expect_green "allowed strictly downward src/text/ DAG and host-tier imports stay green"
 
 # the allowlist
 tree

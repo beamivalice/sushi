@@ -37,7 +37,7 @@ const dsv_source = @import("dsv41_source.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const imatrix_capture = @import("../imatrix.zig");
 const trunk_mod = @import("../trunk.zig");
-const tokenizer_mod = @import("../tokenizer.zig");
+const tokenizer_mod = @import("../text/tokenizer.zig");
 const expert_plan = @import("../expert_plan.zig");
 const expert_metrics = @import("../expert_stream/metrics.zig");
 const util = @import("../kld_capture_util.zig");
@@ -1310,7 +1310,7 @@ const TinyLoaded = struct {
         config.expert_cache_bytes = 3 * config.num_hidden_layers * try dsv_stream.expertBytes(&config.dsv41.?);
         config.expert_source_dir = try a.dupe(u8, root);
         config.test_skip_warm = true;
-        self.loaded = .{ .allocator = a, .io = io, .config = config, .tok = try @import("../tokenizer.zig").loadTokenizer(io, a, root), .chat_config = undefined, .weights = undefined, .xfm = undefined };
+        self.loaded = .{ .allocator = a, .io = io, .config = config, .tok = try @import("../text/tokenizer.zig").loadTokenizer(io, a, root), .chat_config = undefined, .weights = undefined, .xfm = undefined };
         errdefer self.loaded.tok.deinit();
         self.loaded.weights = try model_weights.loadWeightsForConfig(io, a, root, &self.loaded.config, false);
         errdefer self.loaded.weights.deinit();

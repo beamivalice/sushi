@@ -441,7 +441,7 @@ fn servedRounds(a: std.mem.Allocator, ld: *contract.Load, prompt: []const u32, n
     const saved = m.plans;
     if (!planned) m.plans = null;
     defer m.plans = saved;
-    var tok = @import("../tokenizer.zig").Tokenizer.initEmpty(a);
+    var tok = @import("../text/tokenizer.zig").Tokenizer.initEmpty(a);
     defer tok.deinit();
     try ld.xfm.resetCache();
     var gen = try @import("../prefill_job.zig").initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, ld.xfm, &tok, prompt, n, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });

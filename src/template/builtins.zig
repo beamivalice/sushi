@@ -4,7 +4,7 @@
 //! Apache-2.0, see NOTICE), and the names only it has (the `strip` filter, `str.indent`, `list.append`) follow its
 //! routines in its `value.cpp`.
 const std = @import("std");
-const utf8_seq = @import("../utf8_seq.zig");
+const utf8_seq = @import("../text/utf8_seq.zig");
 const value = @import("value.zig");
 const tojson = @import("tojson.zig");
 const render = @import("render.zig");

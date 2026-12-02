@@ -12,9 +12,9 @@ const std = @import("std");
 const testing = std.testing;
 const zig_template = @import("template/template.zig");
 const chat = @import("chat.zig");
-const json_text = @import("json_text.zig");
+const json_text = @import("text/json_text.zig");
 const arch_chat = @import("arch/chat.zig");
-const tokenizer_mod = @import("tokenizer.zig");
+const tokenizer_mod = @import("text/tokenizer.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const format_corpus = @import("format_corpus_test.zig");
 const arch_fx = @import("arch_fixtures_test.zig");
@@ -945,7 +945,7 @@ test "template oracle: a prompt encoded through the segment cache is the prompt 
     const served = try servedTemplates(a, arena, &toks);
     const requests = try corpusRequests(arena);
     const Call = struct { r: Request, arm: Arm, want: []const u32 };
-    const segment_cache = @import("segment_cache.zig");
+    const segment_cache = @import("text/segment_cache.zig");
     var checked: usize = 0;
     for (served) |s| {
         const tok = s.tok orelse continue;

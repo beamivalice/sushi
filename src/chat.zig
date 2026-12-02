@@ -4,9 +4,9 @@ const media_mode = @import("arch/media_mode.zig");
 const effort_mod = @import("effort.zig");
 const arch_chat = @import("arch/chat.zig");
 const template_engine = @import("template/template.zig");
-const tokenizer_mod = @import("tokenizer.zig");
+const tokenizer_mod = @import("text/tokenizer.zig");
 const log = @import("log.zig");
-const utf8_seq = @import("utf8_seq.zig");
+const utf8_seq = @import("text/utf8_seq.zig");
 const reply_tags = @import("reply_tags.zig");
 const tool_syntax = @import("tool_syntax.zig");
 
@@ -4909,7 +4909,7 @@ fn clearMemoAndCache(cc: *ChatConfig, tok: *Tokenizer) void {
 }
 
 test "formatChat: running out of memory at any allocation is OutOfMemory or the same ids, cold or warm, and the next call gives them" {
-    const segment_cache_mod = @import("segment_cache.zig");
+    const segment_cache_mod = @import("text/segment_cache.zig");
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

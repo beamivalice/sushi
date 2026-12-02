@@ -46,6 +46,7 @@ const shared_subdirs = [_][]const u8{
     "sushibar",
     "template",
     "tensor",
+    "text",
     "tp",
     "webui",
 };

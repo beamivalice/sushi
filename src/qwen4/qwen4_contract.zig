@@ -215,7 +215,7 @@ fn lastArgmax(xfm: *Trunk, logits: mlx.mlx_array) !u32 {
 
 const generate = @import("../generate.zig");
 const Generator = generate.Generator;
-const Tokenizer = @import("../tokenizer.zig").Tokenizer;
+const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
 
 /// Whether the load holds the MTP head the fixture ships.
 pub fn headLoaded(xfm: *Trunk) bool {

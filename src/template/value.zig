@@ -2,7 +2,7 @@
 //! `repr`, and the conversion of JSON input as `json.loads` reads it.
 const std = @import("std");
 const builtin = @import("builtin");
-const utf8_seq = @import("../utf8_seq.zig");
+const utf8_seq = @import("../text/utf8_seq.zig");
 const ast = @import("ast.zig");
 const pyfloat = @import("tojson.zig");
 

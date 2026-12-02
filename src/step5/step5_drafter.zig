@@ -92,7 +92,7 @@ pub fn finishGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
 
 pub const Hooks = struct {
     pub const Draft = step5_mtp.Draft;
-    pub const row_grammar = @import("../row_grammar.zig");
+    pub const row_grammar = @import("../text/row_grammar.zig");
     pub const max_verify_rows: u8 = max_rows;
     pub const diag_env = "SUSHI_STEP5_MTP_ROWS";
     /// Drafts of the widest exact verify block (`max_rows - 1 = 3` for MTP-3).

@@ -106,7 +106,7 @@ fn specRounds(
     diag: @import("../drafter_rows.zig").Diag,
 ) !std.ArrayList(u32) {
     if (xfm.arch_state.step5.drafter == null) return error.SkipZigTest;
-    var tok = @import("../tokenizer.zig").Tokenizer.initEmpty(a);
+    var tok = @import("../text/tokenizer.zig").Tokenizer.initEmpty(a);
     defer tok.deinit();
     try xfm.resetCache();
     var gen = try @import("../prefill_job.zig").initWithOptions(

@@ -2,7 +2,7 @@
 //! confined file reads, image viewing, and — when the user turns editing on — file writes.
 
 const std = @import("std");
-const regex = @import("regex.zig");
+const regex = @import("text/regex.zig");
 
 // ── Safety ──────────────────────────────────────────────────────────────
 

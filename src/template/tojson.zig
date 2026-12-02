@@ -1,7 +1,7 @@
 //! Python's float `repr` and `json.dumps` as transformers' `tojson` calls it (ensure_ascii, indent, separators,
 //! sort_keys): an integer prints exactly at any size, a float as Python's shortest repr.
 const std = @import("std");
-const utf8_seq = @import("../utf8_seq.zig");
+const utf8_seq = @import("../text/utf8_seq.zig");
 const value = @import("value.zig");
 
 const Value = value.Value;

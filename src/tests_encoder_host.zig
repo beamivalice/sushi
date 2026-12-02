@@ -3,7 +3,7 @@
 pub const mlx = @import("mlx.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
-pub const tokenizer = @import("tokenizer.zig");
+pub const tokenizer = @import("text/tokenizer.zig");
 pub const kld = @import("kld.zig");
 pub const imatrix = @import("imatrix.zig");
 pub const model_handle = @import("model_handle.zig");

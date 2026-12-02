@@ -4,7 +4,7 @@
 //! every thread that formats a prompt shares it under one lock. Pageable host memory: reported in `cache_stats`,
 //! never billed against the wired limit (docs/engine-memory-admission.md).
 const std = @import("std");
-const cache_stats = @import("cache_stats.zig");
+const cache_stats = @import("../cache_stats.zig");
 
 /// What one model's cache may hold: segment bytes, their ids and each entry's bookkeeping.
 pub const default_budget: usize = 64 << 20;

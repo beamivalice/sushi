@@ -1,7 +1,7 @@
 //! Tokens of a template as Jinja2's lexer reads them under transformers' settings: newlines normalized and one
 //! trailing newline dropped, `trim_blocks` and `lstrip_blocks` on, `-` strips and `+` keeps whitespace.
 const std = @import("std");
-const utf8_seq = @import("../utf8_seq.zig");
+const utf8_seq = @import("../text/utf8_seq.zig");
 const value = @import("value.zig");
 
 const Allocator = std.mem.Allocator;

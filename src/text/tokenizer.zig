@@ -1,9 +1,11 @@
 const std = @import("std");
-const log = @import("log.zig");
-const io_util = @import("io_util.zig");
+const log = @import("../log.zig");
+const io_util = @import("../io_util.zig");
 const unicode_props = @import("tokenizer_unicode.zig");
-const arch_chat = @import("arch/chat.zig");
-const template_engine = @import("template/template.zig");
+const arch_chat = @import("../arch/chat.zig");
+const template_engine = @import("../template/template.zig");
+const prefix_policy = @import("../prefix_policy.zig");
+const pretok_json = @import("pretok_json.zig");
 const segment_cache_mod = @import("segment_cache.zig");
 const utf8_seq = @import("utf8_seq.zig");
 const nfc = @import("tokenizer_nfc.zig");
@@ -555,7 +557,7 @@ pub const Tokenizer = struct {
     }
 
     /// The tokenizer as a prompt is respelled by (`prefix_policy.respellMatch`): an added token bounds a run of text.
-    pub fn speller(self: *const Tokenizer) @import("prefix_policy.zig").Speller {
+    pub fn speller(self: *const Tokenizer) prefix_policy.Speller {
         const S = struct {
             fn special(ctx: *const anyopaque, id: u32) bool {
                 const tok: *const Tokenizer = @ptrCast(@alignCast(ctx));
@@ -1508,23 +1510,12 @@ fn isIndividualDigitsRule(node: std.json.Value) bool {
     return ind == .bool and ind.bool;
 }
 
-pub fn splitRegexOf(node: std.json.Value) ?[]const u8 {
-    const obj = node.object;
-    const ty = obj.get("type") orelse return null;
-    if (ty != .string or !std.mem.eql(u8, ty.string, "Split")) return null;
-    const pat = obj.get("pattern") orelse return null;
-    if (pat != .object) return null;
-    const rx = pat.object.get("Regex") orelse return null;
-    if (rx != .string) return null;
-    return rx.string;
-}
-
 /// The digit rule is a BRANCH, not necessarily the whole pattern: DeepSeek-V4
 /// gives `\p{N}{1,3}` its own Split entry, while GLM buries it in one combined
 /// alternation. An exact-match test reads the combined spelling as per-digit,
 /// which puts every number in the prompt off-distribution.
 fn splitRegexIsDigits13(node: std.json.Value) bool {
-    const rx = splitRegexOf(node) orelse return false;
+    const rx = pretok_json.splitRegexOf(node) orelse return false;
     return std.mem.indexOf(u8, rx, "\\p{N}{1,3}") != null;
 }
 
@@ -1559,7 +1550,7 @@ fn parseMergePair(merge_val: std.json.Value) ?Tokenizer.MergePair {
 pub const PackTokenizer = struct { tok: Tokenizer, stops: []const u32 };
 
 pub fn packTokenizerForTests(a: std.mem.Allocator, arena: std.mem.Allocator, pack: []const u8) !PackTokenizer {
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, @embedFile("fixtures/chat_added_tokens.json"), .{});
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, @embedFile("../fixtures/chat_added_tokens.json"), .{});
     const entry = (parsed.object.get(pack) orelse return error.UnknownPack).object;
     const added = entry.get("added").?.array.items;
     var tok = try byteTokenizerForTests(a, arena, &.{});
@@ -2158,7 +2149,7 @@ test "reservedOutputIds: every flagged special exempt yields empty set" {
 /// the selected model's grammar, not a language-wide heuristic.
 pub fn checkTokenizerRuleFixtures() !void {
     const a = testing.allocator;
-    const fixture = try std.json.parseFromSlice(std.json.Value, a, @embedFile("fixtures/tokenizer-rules.json"), .{});
+    const fixture = try std.json.parseFromSlice(std.json.Value, a, @embedFile("../fixtures/tokenizer-rules.json"), .{});
     defer fixture.deinit();
     for (fixture.value.array.items) |entry| {
         const content = try std.json.Stringify.valueAlloc(a, entry.object.get("tokenizer").?, .{});
@@ -2217,7 +2208,7 @@ fn wordRulesFromSplit(node: std.json.Value) WordRules {
     const behavior = node.object.get("behavior") orelse return .legacy;
     const invert = node.object.get("invert") orelse return .legacy;
     if (behavior != .string or !std.mem.eql(u8, behavior.string, "Isolated") or invert != .bool or invert.bool) return .legacy;
-    const rx = splitRegexOf(node) orelse return .legacy;
+    const rx = pretok_json.splitRegexOf(node) orelse return .legacy;
     if (std.mem.eql(u8, rx, lettersSplit) or std.mem.eql(u8, rx, letters3Split)) return .letters;
     if (std.mem.eql(u8, rx, marksSplit)) return .letters_marks;
     return .legacy;
@@ -2269,7 +2260,7 @@ fn matchRuleTrailingWhitespace(text: []const u8, start: usize, rules: WordRules)
 
 test "tokenizer per-model selection requires exact supported pipeline" {
     const a = testing.allocator;
-    const fixture = try std.json.parseFromSlice(std.json.Value, a, @embedFile("fixtures/tokenizer-rules.json"), .{});
+    const fixture = try std.json.parseFromSlice(std.json.Value, a, @embedFile("../fixtures/tokenizer-rules.json"), .{});
     defer fixture.deinit();
     for (fixture.value.array.items) |entry| {
         const rule = entry.object.get("rule").?.string;
@@ -2857,7 +2848,7 @@ test "encode: a lead byte cut off at the end of a segment is read as one byte, w
 test "Qwen pack: request text in NFD encodes as transformers encodes it, and an NFD reply keeps the ids it was generated as" {
     const a = testing.allocator;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try @import("test_models.zig").packPath(&buf, "Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw");
+    const dir = try @import("../test_models.zig").packPath(&buf, "Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw");
     var tok = loadTokenizer(testing.io, a, dir) catch return error.SkipZigTest;
     defer tok.deinit();
     try testing.expect(tok.nfc_input);

@@ -3,7 +3,7 @@
 //! never compiles this file (the check below fails any build that does).
 const std = @import("std");
 const builtin = @import("builtin");
-const json_text = @import("json_text.zig");
+const json_text = @import("text/json_text.zig");
 const template_engine = @import("template/template.zig");
 const Value = template_engine.Value;
 

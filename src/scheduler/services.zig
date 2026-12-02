@@ -3,10 +3,10 @@ const chat = @import("../chat.zig");
 const log = @import("../log.zig");
 const model_mod = @import("../model.zig");
 const model_registry = @import("../model_registry.zig");
-const decode_constraints = @import("../decode_constraints.zig");
+const decode_constraints = @import("../text/decode_constraints.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const setting_source = @import("../setting_source.zig");
-const tokenizer_mod = @import("../tokenizer.zig");
+const tokenizer_mod = @import("../text/tokenizer.zig");
 const trunk = @import("../trunk.zig");
 
 /// Per-slot checkpoint retention summary passed into memory admission checks.

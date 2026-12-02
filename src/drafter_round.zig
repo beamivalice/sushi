@@ -10,7 +10,7 @@
 //!   round's meter.
 const std = @import("std");
 const drafter_rows = @import("drafter_rows.zig");
-const decode_constraints = @import("decode_constraints.zig");
+const decode_constraints = @import("text/decode_constraints.zig");
 const generate_mod = @import("generate.zig");
 const mtp_round = @import("mtp_round.zig");
 const spec_types = @import("spec_types.zig");
@@ -808,7 +808,7 @@ test "epoch-move suppression: drafter_round skips timing updates on epoch_moved 
         pub const max_verify_rows: usize = 4;
         pub const copy_narrow: usize = 4;
         pub const diag_env = "SUSHI_TEST_DRAFTER_DIAG";
-        pub const row_grammar = @import("row_grammar.zig");
+        pub const row_grammar = @import("text/row_grammar.zig");
         pub const Draft = struct {
             ids: []const u32,
             conf: []const f32,
@@ -961,7 +961,7 @@ test "drafter_round: clamps copy and extendStage verify width to narrowVerifyMax
         pub const max_verify_rows: u8 = 16;
         pub const copy_narrow: usize = 8;
         pub const diag_env = "SUSHI_TEST_DRAFTER_DIAG";
-        pub const row_grammar = @import("row_grammar.zig");
+        pub const row_grammar = @import("text/row_grammar.zig");
         pub const Draft = struct {
             ids: []const u32,
             conf: []const f32,
@@ -998,7 +998,7 @@ test "drafter_round: clamps copy and extendStage verify width to narrowVerifyMax
     };
     const R = Rounds(StubAdapter);
 
-    var empty_tok = @import("tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    var empty_tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
     defer empty_tok.deinit();
     var xfm = @import("test_support.zig").testTrunk("");
     var gen: Generator = undefined;
@@ -1075,7 +1075,7 @@ test "drafter_round: measuredRound clamps draftMeasured pre-draft to --mtp-max-d
         pub const max_verify_rows: u8 = 8;
         pub const copy_narrow: usize = 5;
         pub const diag_env = "SUSHI_TEST_DRAFTER_DIAG";
-        pub const row_grammar = @import("row_grammar.zig");
+        pub const row_grammar = @import("text/row_grammar.zig");
         pub const Draft = struct {
             ids: []const u32,
             conf: []const f32,

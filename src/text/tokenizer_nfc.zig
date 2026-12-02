@@ -119,7 +119,7 @@ fn compose(cps: []u21) usize {
 
 test "nfc: every oracle case composes as Python's unicodedata does" {
     const a = std.testing.allocator;
-    const parsed = try std.json.parseFromSlice([]const [2][]const u8, a, @embedFile("fixtures/nfc_cases.json"), .{});
+    const parsed = try std.json.parseFromSlice([]const [2][]const u8, a, @embedFile("../fixtures/nfc_cases.json"), .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.len > 1000);
     for (parsed.value) |c| {

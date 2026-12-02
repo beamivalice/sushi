@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the NFC tables (`src/tokenizer_nfc_tables.zig`) and their oracle cases (`src/fixtures/nfc_cases.json`)
+"""Generate the NFC tables (`src/text/tokenizer_nfc_tables.zig`) and their oracle cases (`src/fixtures/nfc_cases.json`)
 with Python 3.14 / Unicode 16.0, the version `gen-tokenizer-unicode.py` reads.
 """
 import json
@@ -53,7 +53,7 @@ text += ['    ' + ', '.join(f'0x{x:x}' for x in flat[i:i + 12]) + ',\n' for i in
 text += ['};\n', 'pub const pairs = [_]Pair{\n']
 text += [f'    .{{ .first = 0x{a:x}, .second = 0x{b:x}, .composite = 0x{c:x} }},\n' for a, b, c in compose]
 text += ['};\n']
-(root / 'src/tokenizer_nfc_tables.zig').write_text(''.join(text))
+(root / 'src/text/tokenizer_nfc_tables.zig').write_text(''.join(text))
 
 # Oracle cases: every canonical decomposition, Hangul jamo runs, and marks in shuffled orders on varied bases.
 rng = random.Random(16)

@@ -1889,7 +1889,7 @@ test "hy4_sched: groupForward clamps draft_w before draftBatch for max depth, dr
     var off0: usize = 0;
     var off1: usize = 0;
 
-    var empty_tok = @import("../tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    var empty_tok = @import("../text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
     defer empty_tok.deinit();
 
     var sch = Scheduler.initForTest(testing.io, testing.allocator);
