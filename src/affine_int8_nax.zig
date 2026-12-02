@@ -2063,7 +2063,6 @@ fn quantizeActivationRefF32(s: mlx.mlx_stream, x: mlx.mlx_array, k: c_int, group
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_reshape(&out, deq, &[_]c_int{ rows, k }, 2, s));
-    try mlx.check(mlx.mlx_array_eval(out));
     return out;
 }
 
@@ -2098,16 +2097,24 @@ fn fp32AffineRef(s: mlx.mlx_stream, x32: mlx.mlx_array, w: mlx.mlx_array, sc: ml
     var y = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_matmul(&y, x32, wt, s));
-    try mlx.check(mlx.mlx_array_eval(y));
     return y;
 }
 
-fn relL2Err(al: std.mem.Allocator, s: mlx.mlx_stream, got: mlx.mlx_array, ref: mlx.mlx_array) !f64 {
-    const n = mlx.mlx_array_size(ref);
-    const gf = try test_support.evalToF32(al, got, n, s);
-    defer al.free(gf);
-    const rf = try test_support.evalToF32(al, ref, n, s);
-    defer al.free(rf);
+fn f32Contig(s: mlx.mlx_stream, a: mlx.mlx_array) !mlx.mlx_array {
+    var f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f);
+    if (mlx.mlx_array_dtype(a) == .float32) {
+        try mlx.check(mlx.mlx_array_set(&f, a));
+    } else {
+        try mlx.check(mlx.mlx_astype(&f, a, .float32, s));
+    }
+    var c = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_contiguous(&c, f, false, s));
+    return c;
+}
+
+fn relL2FromSlices(gf: []const f32, rf: []const f32) f64 {
     var num: f64 = 0;
     var den: f64 = 0;
     for (gf, rf) |g, r| {
@@ -2118,11 +2125,68 @@ fn relL2Err(al: std.mem.Allocator, s: mlx.mlx_stream, got: mlx.mlx_array, ref: m
     return if (den > 0) @sqrt(num / den) else @sqrt(num);
 }
 
+fn relL2Err(al: std.mem.Allocator, s: mlx.mlx_stream, got: mlx.mlx_array, ref: mlx.mlx_array) !f64 {
+    _ = al;
+    const gc = try f32Contig(s, got);
+    defer _ = mlx.mlx_array_free(gc);
+    const rc = try f32Contig(s, ref);
+    defer _ = mlx.mlx_array_free(rc);
+    const vec = mlx.mlx_vector_array_new_data(&.{ gc, rc }, 2);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    try mlx.check(mlx.mlx_eval(vec));
+    const n = mlx.mlx_array_size(rc);
+    const gf = (mlx.mlx_array_data_float32(gc) orelse return error.F32Unreadable)[0..n];
+    const rf = (mlx.mlx_array_data_float32(rc) orelse return error.F32Unreadable)[0..n];
+    return relL2FromSlices(gf, rf);
+}
+
+const RelL2Pair = struct {
+    got: mlx.mlx_array,
+    ref: mlx.mlx_array,
+    limit: f64,
+    exact_zero: bool = false,
+};
+
+fn expectRelL2Batch(s: mlx.mlx_stream, pairs: []const RelL2Pair) !void {
+    if (pairs.len == 0) return;
+    var gc_buf: [64]mlx.mlx_array = undefined;
+    var rc_buf: [64]mlx.mlx_array = undefined;
+    std.debug.assert(pairs.len <= gc_buf.len);
+    var made: usize = 0;
+    defer for (0..made) |i| {
+        _ = mlx.mlx_array_free(gc_buf[i]);
+        _ = mlx.mlx_array_free(rc_buf[i]);
+    };
+    const eval_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(eval_vec);
+    for (pairs) |p| {
+        const gc = try f32Contig(s, p.got);
+        errdefer _ = mlx.mlx_array_free(gc);
+        const rc = try f32Contig(s, p.ref);
+        gc_buf[made] = gc;
+        rc_buf[made] = rc;
+        made += 1;
+        try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, gc));
+        try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, rc));
+    }
+    try mlx.check(mlx.mlx_eval(eval_vec));
+    for (pairs, 0..) |p, i| {
+        const n = mlx.mlx_array_size(rc_buf[i]);
+        const gf = (mlx.mlx_array_data_float32(gc_buf[i]) orelse return error.F32Unreadable)[0..n];
+        const rf = (mlx.mlx_array_data_float32(rc_buf[i]) orelse return error.F32Unreadable)[0..n];
+        const rel = relL2FromSlices(gf, rf);
+        if (p.exact_zero) {
+            try testing.expect(rel == 0.0);
+        } else {
+            try testing.expect(rel < p.limit);
+        }
+    }
+}
+
 test "affine_int8_nax: 4/5/6/8-bit dense parity across bf16/f16, gs=64/128, and aligned/unaligned M,N" {
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
-    const al = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x12A8);
     const rnd = prng.random();
 
@@ -2130,55 +2194,81 @@ test "affine_int8_nax: 4/5/6/8-bit dense parity across bf16/f16, gs=64/128, and 
     const cases = [_]ShapeCase{
         .{ .m = 300, .k = 512, .n = 512 }, // unaligned M, aligned wide N (direct matmul)
         .{ .m = 256, .k = 256, .n = 515 }, // aligned M, unaligned wide N%4!=0 (direct matmul)
-        .{ .m = 256, .k = 128, .n = 65 },  // aligned M, narrow N>64 with N%4!=0 (shared path)
+        .{ .m = 256, .k = 128, .n = 65 }, // aligned M, narrow N>64 with N%4!=0 (shared path)
         .{ .m = 277, .k = 128, .n = 130 }, // unaligned M, narrow N>64 with N%4==2 (shared path)
         .{ .m = 277, .k = 128, .n = 100 }, // unaligned M and narrow N
-        .{ .m = 256, .k = 64, .n = 64 },   // single K=64 group (gs=64 only)
+        .{ .m = 256, .k = 64, .n = 64 }, // single K=64 group (gs=64 only)
     };
-    for ([_]u32{ 64, 128 }) |gs| {
-        for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
-            for ([_]u32{ 4, 5, 6, 8 }) |bits| {
-                for (cases) |c| {
-                    if (@mod(c.k, @as(c_int, @intCast(gs))) != 0) continue;
-                    const w_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ c.n, c.k }, 1.0, s);
-                    defer _ = mlx.mlx_array_free(w_bf);
-                    const q = try quantizeAffineWeight(s, w_bf, dt, gs, bits);
+    // Build synthetic weights/activations once per shape and reuse across (gs, dt, bits).
+    var w_bfs: [cases.len]mlx.mlx_array = undefined;
+    var x_bfs: [cases.len]mlx.mlx_array = undefined;
+    var base_made: usize = 0;
+    defer for (0..base_made) |ci| {
+        _ = mlx.mlx_array_free(w_bfs[ci]);
+        _ = mlx.mlx_array_free(x_bfs[ci]);
+    };
+    for (cases, 0..) |c, ci| {
+        w_bfs[ci] = try test_support.attn256RandBf16Scaled(rnd, &.{ c.n, c.k }, 1.0, s);
+        x_bfs[ci] = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, c.m, c.k }, 1.0, s);
+        base_made += 1;
+    }
+
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        var xs: [cases.len]mlx.mlx_array = undefined;
+        var x2s: [cases.len]mlx.mlx_array = undefined;
+        var dt_made: usize = 0;
+        defer for (0..dt_made) |ci| {
+            _ = mlx.mlx_array_free(xs[ci]);
+            _ = mlx.mlx_array_free(x2s[ci]);
+        };
+        for (cases, 0..) |c, ci| {
+            xs[ci] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&xs[ci], x_bfs[ci], dt, s));
+            x2s[ci] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_reshape(&x2s[ci], xs[ci], &.{ c.m, c.k }, 2, s));
+            dt_made += 1;
+        }
+
+        for ([_]u32{ 64, 128 }) |gs| {
+            var pairs: [cases.len * 4]RelL2Pair = undefined;
+            var n_pairs: usize = 0;
+            defer for (pairs[0..n_pairs]) |p| {
+                _ = mlx.mlx_array_free(p.got);
+                _ = mlx.mlx_array_free(p.ref);
+            };
+            for (cases, 0..) |c, ci| {
+                if (@mod(c.k, @as(c_int, @intCast(gs))) != 0) continue;
+                const xq_ref = try quantizeActivationRefF32(s, x2s[ci], c.k, gs);
+                defer _ = mlx.mlx_array_free(xq_ref);
+                const qa_narrow: ?QuantizedActivation = if (c.n < @as(c_int, @intCast(MIN_UNSHARED_N)))
+                    (try quantizeRows(s, xs[ci], gs, false)) orelse return error.ExpectedQuant
+                else
+                    null;
+                defer if (qa_narrow) |qa| qa.deinit();
+
+                for ([_]u32{ 4, 5, 6, 8 }) |bits| {
+                    const q = try quantizeAffineWeight(s, w_bfs[ci], dt, gs, bits);
                     defer freeTriple(q);
-
-                    const x_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, c.m, c.k }, 1.0, s);
-                    defer _ = mlx.mlx_array_free(x_bf);
-                    var x = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(x);
-                    try mlx.check(mlx.mlx_astype(&x, x_bf, dt, s));
-
-                    var x2 = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(x2);
-                    try mlx.check(mlx.mlx_reshape(&x2, x, &.{ c.m, c.k }, 2, s));
-                    const xq_ref = try quantizeActivationRefF32(s, x2, c.k, gs);
-                    defer _ = mlx.mlx_array_free(xq_ref);
                     const truth = try fp32AffineRef(s, xq_ref, q[0], q[1], q[2], bits, gs);
-                    defer _ = mlx.mlx_array_free(truth);
+                    errdefer _ = mlx.mlx_array_free(truth);
 
                     const before = engaged;
-                    const got = if (c.n >= @as(c_int, @intCast(MIN_UNSHARED_N)))
-                        (try matmul(s, x, q[0], q[1], q[2], bits, gs)) orelse return error.ExpectedInt8Nax
-                    else blk: {
+                    const got = if (qa_narrow) |qa| blk: {
                         // Narrow standalone N < MIN_UNSHARED_N declines direct matmul() to avoid paying
                         // unshared quantizeRows overhead, while matmulQuantized() handles shared reuse.
-                        try testing.expect((try matmul(s, x, q[0], q[1], q[2], bits, gs)) == null);
-                        const qa = (try quantizeRows(s, x, gs, false)) orelse return error.ExpectedQuant;
-                        defer qa.deinit();
-                        break :blk (try matmulQuantized(s, qa, mlx.getShape(x), q[0], q[1], q[2], bits, gs)) orelse return error.ExpectedInt8Nax;
-                    };
-                    defer _ = mlx.mlx_array_free(got);
+                        try testing.expect((try matmul(s, xs[ci], q[0], q[1], q[2], bits, gs)) == null);
+                        break :blk (try matmulQuantized(s, qa, mlx.getShape(xs[ci]), q[0], q[1], q[2], bits, gs)) orelse return error.ExpectedInt8Nax;
+                    } else (try matmul(s, xs[ci], q[0], q[1], q[2], bits, gs)) orelse return error.ExpectedInt8Nax;
+                    errdefer _ = mlx.mlx_array_free(got);
                     try testing.expectEqual(before + 1, engaged);
                     try testing.expectEqualSlices(c_int, &.{ 1, c.m, c.n }, mlx.getShape(got));
                     try testing.expectEqual(dt, mlx.mlx_array_dtype(got));
 
-                    const rel = try relL2Err(al, s, got, truth);
-                    try testing.expect(rel < 3.5e-3);
+                    pairs[n_pairs] = .{ .got = got, .ref = truth, .limit = 3.5e-3 };
+                    n_pairs += 1;
                 }
             }
+            try expectRelL2Batch(s, pairs[0..n_pairs]);
         }
     }
 
@@ -2213,7 +2303,6 @@ test "affine_int8_nax: grouped MoE prefill matches stock gather_qmm_rhs across 4
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
-    const al = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x9A7B);
     const rnd = prng.random();
 
@@ -2228,36 +2317,42 @@ test "affine_int8_nax: grouped MoE prefill matches stock gather_qmm_rhs across 4
     const rhs = mlx.mlx_array_new_data(&host_inds, &.{rows}, 1, .uint32);
     defer _ = mlx.mlx_array_free(rhs);
 
-    for ([_]u32{ 64, 128 }) |gs| {
-        for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+    const w_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ experts, n, k }, 1.0, s);
+    defer _ = mlx.mlx_array_free(w_bf);
+    const x_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ rows, 1, k }, 1.0, s);
+    defer _ = mlx.mlx_array_free(x_bf);
+
+    var pairs: [16]RelL2Pair = undefined;
+    var n_pairs: usize = 0;
+    defer for (pairs[0..n_pairs]) |p| {
+        _ = mlx.mlx_array_free(p.got);
+        _ = mlx.mlx_array_free(p.ref);
+    };
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_astype(&x, x_bf, dt, s));
+        for ([_]u32{ 64, 128 }) |gs| {
             for ([_]u32{ 4, 5, 6, 8 }) |bits| {
-                const w_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ experts, n, k }, 1.0, s);
-                defer _ = mlx.mlx_array_free(w_bf);
                 const q = try quantizeAffineWeight(s, w_bf, dt, gs, bits);
                 defer freeTriple(q);
 
-                const x_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ rows, 1, k }, 1.0, s);
-                defer _ = mlx.mlx_array_free(x_bf);
-                var x = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(x);
-                try mlx.check(mlx.mlx_astype(&x, x_bf, dt, s));
-
                 const before = gather_engaged;
                 const got = (try gatherMatmul(s, x, q[0], q[1], q[2], .{}, rhs, bits, gs, true)) orelse return error.ExpectedGatherInt8Nax;
-                defer _ = mlx.mlx_array_free(got);
+                errdefer _ = mlx.mlx_array_free(got);
                 try testing.expectEqual(before + 1, gather_engaged);
 
                 var stock_y = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(stock_y);
+                errdefer _ = mlx.mlx_array_free(stock_y);
                 try mlx.check(mlx.mlx_gather_qmm(&stock_y, x, q[0], q[1], q[2], .{}, rhs, true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", true, s));
-                try mlx.check(mlx.mlx_array_eval(stock_y));
 
-                const rel = try relL2Err(al, s, got, stock_y);
                 // Includes both int8 activation quantization noise (~0.008 at 1/127) and output rounding.
-                try testing.expect(rel < 2.0e-2);
+                pairs[n_pairs] = .{ .got = got, .ref = stock_y, .limit = 2.0e-2 };
+                n_pairs += 1;
             }
         }
     }
+    try expectRelL2Batch(s, pairs[0..n_pairs]);
 }
 
 test "affine_int8_nax: shared activation reuse matches per-projection quantize" {
@@ -2593,11 +2688,11 @@ test "affine_int8_nax: NaN and Inf activation edge cases propagate cleanly witho
         // Row 0 must be NaN (never suppressed by fmax with finite siblings).
         for (out_f[0..@intCast(n)]) |v| try testing.expect(std.math.isNan(v));
         // Rows 1 and 2 must be non-NaN Inf (depending on weight sign at col, never poisoned to NaN by Inf * 0).
-        for (out_f[@intCast(n) .. @intCast(2 * n)]) |v| try testing.expect(std.math.isInf(v));
-        for (out_f[@intCast(2 * n) .. @intCast(3 * n)]) |v| try testing.expect(std.math.isInf(v));
+        for (out_f[@intCast(n)..@intCast(2 * n)]) |v| try testing.expect(std.math.isInf(v));
+        for (out_f[@intCast(2 * n)..@intCast(3 * n)]) |v| try testing.expect(std.math.isInf(v));
         // Row 3 (all finite 1.0) and Row 8 (paired with Row 0 NaN in NAX tile) must remain finite.
-        for (out_f[@intCast(3 * n) .. @intCast(4 * n)]) |v| try testing.expect(std.math.isFinite(v));
-        for (out_f[@intCast(8 * n) .. @intCast(9 * n)]) |v| try testing.expect(std.math.isFinite(v));
+        for (out_f[@intCast(3 * n)..@intCast(4 * n)]) |v| try testing.expect(std.math.isFinite(v));
+        for (out_f[@intCast(8 * n)..@intCast(9 * n)]) |v| try testing.expect(std.math.isFinite(v));
     }
 }
 
@@ -2720,7 +2815,6 @@ test "affine_int8_nax: A/B/B/A microbench across (4/5/6/8, 64/128) vs stock qmm 
         }
     }
 }
-
 
 test "affine_int8_nax: tiny and huge finite bf16 ranges and multi-group NaN/Inf across JIT and metallib" {
     try mlx.requireGpu();
@@ -3089,7 +3183,7 @@ test "affine_int8_nax: production K=2560 and K=10240 multi-threadgroup quantizer
         for ([_]u32{ 64, 128 }) |gs| {
             for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
                 for ([_]u32{ 4, 8 }) |bits| {
-                    const seed: u64 = 0x2560 +% @as(u64, @intCast(k)) *% 17 +% gs *% 31 +% bits +% @as(u64, @intCast(@intFromEnum(dt)));
+                    const seed: u64 = 0x2560 +% @as(u64, @intCast(k)) *% 17 +% gs *% 31 +% bits +% @as(u64, @intCast(@backingInt(dt)));
                     var jit_f: []f32 = undefined;
                     var truth_f: []f32 = undefined;
                     {
@@ -3413,39 +3507,73 @@ test "affine_int8_nax: fused SwiGLU -> int8 (unclamped + clamped) parity across 
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
-    const al = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x51A8);
     const rnd = prng.random();
 
+    const m: c_int = 259;
+    const k: c_int = 512;
+    const n: c_int = 530;
+    const g_raw = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, m, k }, 4.0, s);
+    defer _ = mlx.mlx_array_free(g_raw);
+    const u_raw = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, m, k }, 4.0, s);
+    defer _ = mlx.mlx_array_free(u_raw);
+    const w_raw = try test_support.attn256RandBf16Scaled(rnd, &.{ n, k }, 0.25, s);
+    defer _ = mlx.mlx_array_free(w_raw);
+
+    const experts: c_int = 4;
+    const total_rows: c_int = 256;
+    const k_moe: c_int = 256;
+    const n_moe: c_int = 512;
+    const g3_raw = try test_support.attn256RandBf16Scaled(rnd, &.{ total_rows, 1, k_moe }, 3.0, s);
+    defer _ = mlx.mlx_array_free(g3_raw);
+    const u3_raw = try test_support.attn256RandBf16Scaled(rnd, &.{ total_rows, 1, k_moe }, 3.0, s);
+    defer _ = mlx.mlx_array_free(u3_raw);
+    const w3_raw = try test_support.attn256RandBf16Scaled(rnd, &.{ experts, n_moe, k_moe }, 0.25, s);
+    defer _ = mlx.mlx_array_free(w3_raw);
+
+    var inds_host: [256]u32 = undefined;
+    for (&inds_host, 0..) |*v, i| v.* = @intCast(i / 64);
+    const rhs_idx = mlx.mlx_array_new_data(&inds_host, &[_]c_int{total_rows}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(rhs_idx);
+    const offsets = try gatherOffsets(s, rhs_idx, total_rows, experts);
+    defer _ = mlx.mlx_array_free(offsets);
+
+    var pairs: [12]RelL2Pair = undefined;
+    var n_pairs: usize = 0;
+    defer for (pairs[0..n_pairs]) |p| {
+        _ = mlx.mlx_array_free(p.got);
+        _ = mlx.mlx_array_free(p.ref);
+    };
+
     for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        var g = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(g);
+        var u = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(u);
+        try mlx.check(mlx.mlx_astype(&g, g_raw, dt, s));
+        try mlx.check(mlx.mlx_astype(&u, u_raw, dt, s));
+
+        var g3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(g3);
+        var up3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(up3);
+        try mlx.check(mlx.mlx_astype(&g3, g3_raw, dt, s));
+        try mlx.check(mlx.mlx_astype(&up3, u3_raw, dt, s));
+
+        const act3_ref = try swigluRef(s, g3, up3, null);
+        defer _ = mlx.mlx_array_free(act3_ref);
+
         for ([_]u32{ 64, 128 }) |gs| {
+            const qw = try quantizeAffineWeight(s, w_raw, dt, gs, 4);
+            defer freeTriple(qw);
             for ([_]?f32{ null, 10.0 }) |clamp_lim| {
-                const m: c_int = 259;
-                const k: c_int = 512;
-                const n: c_int = 530;
-                const g_raw = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, m, k }, 4.0, s);
-                defer _ = mlx.mlx_array_free(g_raw);
-                const u_raw = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, m, k }, 4.0, s);
-                defer _ = mlx.mlx_array_free(u_raw);
-                var g = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(g);
-                var u = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(u);
-                try mlx.check(mlx.mlx_astype(&g, g_raw, dt, s));
-                try mlx.check(mlx.mlx_astype(&u, u_raw, dt, s));
-
-                const w_raw = try test_support.attn256RandBf16Scaled(rnd, &.{ n, k }, 0.25, s);
-                defer _ = mlx.mlx_array_free(w_raw);
-                const qw = try quantizeAffineWeight(s, w_raw, dt, gs, 4);
-                defer freeTriple(qw);
-
                 // Unfused baseline: SwiGLU BF16/F16 -> quantizeRows -> matmulQuantized.
                 const act_ref = try swigluRef(s, g, u, clamp_lim);
                 defer _ = mlx.mlx_array_free(act_ref);
                 const qa_ref = (try quantizeRows(s, act_ref, gs, false)).?;
                 defer qa_ref.deinit();
                 const y_unfused = (try matmulQuantized(s, qa_ref, &.{ 1, m, k }, qw[0], qw[1], qw[2], 4, gs)).?;
-                defer _ = mlx.mlx_array_free(y_unfused);
+                errdefer _ = mlx.mlx_array_free(y_unfused);
 
                 // Fused: quantizeSwigluRows -> qmatmulPreQuant (zero standalone quantizeRows).
                 const q_before = quant_calls;
@@ -3455,54 +3583,30 @@ test "affine_int8_nax: fused SwiGLU -> int8 (unclamped + clamped) parity across 
                 try testing.expectEqual(q_before, quant_calls);
                 try testing.expectEqual(sw_before + 1, fused_swiglu_quant_calls);
                 const y_fused = (try qmatmulPreQuant(s, qa_fused, &.{ 1, m, k }, qw[0], qw[1], qw[2], 4, gs)).?;
-                defer _ = mlx.mlx_array_free(y_fused);
+                errdefer _ = mlx.mlx_array_free(y_fused);
 
-                const err = try relL2Err(al, s, y_fused, y_unfused);
-                try testing.expect(err == 0.0);
+                pairs[n_pairs] = .{ .got = y_fused, .ref = y_unfused, .limit = 0.0, .exact_zero = true };
+                n_pairs += 1;
             }
 
             // Grouped sorted MoE: quantizeSwigluRows(grouped_pad=true) -> gatherQmmPreQuant.
-            const experts: c_int = 4;
-            const total_rows: c_int = 256;
-            const k_moe: c_int = 256;
-            const n_moe: c_int = 512;
-            const g3_raw = try test_support.attn256RandBf16Scaled(rnd, &.{ total_rows, 1, k_moe }, 3.0, s);
-            defer _ = mlx.mlx_array_free(g3_raw);
-            const u3_raw = try test_support.attn256RandBf16Scaled(rnd, &.{ total_rows, 1, k_moe }, 3.0, s);
-            defer _ = mlx.mlx_array_free(u3_raw);
-            var g3 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(g3);
-            var up3 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(up3);
-            try mlx.check(mlx.mlx_astype(&g3, g3_raw, dt, s));
-            try mlx.check(mlx.mlx_astype(&up3, u3_raw, dt, s));
-            const w3_raw = try test_support.attn256RandBf16Scaled(rnd, &.{ experts, n_moe, k_moe }, 0.25, s);
-            defer _ = mlx.mlx_array_free(w3_raw);
             const qw3 = try quantizeAffineWeight(s, w3_raw, dt, gs, 6);
             defer freeTriple(qw3);
-
-            var inds_host: [256]u32 = undefined;
-            for (&inds_host, 0..) |*v, i| v.* = @intCast(i / 64);
-            const rhs_idx = mlx.mlx_array_new_data(&inds_host, &[_]c_int{total_rows}, 1, .uint32);
-            defer _ = mlx.mlx_array_free(rhs_idx);
             try testing.expect(canGatherQuantized(@intCast(total_rows), experts, k_moe, dt, qw3[0], qw3[1], qw3[2], 6, gs, true));
 
-            const act3_ref = try swigluRef(s, g3, up3, null);
-            defer _ = mlx.mlx_array_free(act3_ref);
             const y3_unfused = (try gatherMatmul(s, act3_ref, qw3[0], qw3[1], qw3[2], .{}, rhs_idx, 6, gs, true)).?;
-            defer _ = mlx.mlx_array_free(y3_unfused);
+            errdefer _ = mlx.mlx_array_free(y3_unfused);
 
             const qa3 = (try quantizeSwigluRows(s, g3, up3, gs, true, null)).?;
             defer qa3.deinit();
-            const offsets = try gatherOffsets(s, rhs_idx, total_rows, experts);
-            defer _ = mlx.mlx_array_free(offsets);
             const y3_fused = (try gatherQmmPreQuant(s, qa3, offsets, qw3[0], qw3[1], qw3[2], 6, gs)).?;
-            defer _ = mlx.mlx_array_free(y3_fused);
+            errdefer _ = mlx.mlx_array_free(y3_fused);
 
-            const err3 = try relL2Err(al, s, y3_fused, y3_unfused);
-            try testing.expect(err3 < 1e-3);
+            pairs[n_pairs] = .{ .got = y3_fused, .ref = y3_unfused, .limit = 1e-3 };
+            n_pairs += 1;
         }
     }
+    try expectRelL2Batch(s, pairs[0..n_pairs]);
 }
 
 test "affine_int8_nax: fused RMSNorm and Add+RMSNorm -> int8 parity across single-pass and multi-pass K" {

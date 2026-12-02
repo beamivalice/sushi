@@ -14,17 +14,111 @@ const device = @import("sushi_exl3").device;
 const Tensor = core.Tensor;
 const Dtype = core.Dtype;
 
-fn specializeMaxThreads(d: *const metal.Device, lib_h: metal.Library, r: *const @import("../metallib_catalog.zig").Resolved) !usize {
+/// Collects resolved or raw FC PSO specialization checks and compiles them in parallel across worker threads.
+const PsoBatch = struct {
     const catalog = @import("../metallib_catalog.zig");
-    var fbuf: [512]u8 = undefined;
-    const fname = try std.fmt.bufPrintSentinel(&fbuf, "{s}", .{r.fnName()}, 0);
-    var flags: [catalog.max_fc_bools]metal.Flag = undefined;
-    for (r.flagSlice(), 0..) |f, i| flags[i] = .{ .index = f.index, .value = f.value };
-    var ints_fc: [catalog.max_fc_ints]metal.IntConstant = undefined;
-    for (r.intSlice(), 0..) |c, i| ints_fc[i] = .{ .index = c.index, .value = c.value };
-    const p = try d.pipelineOfConstants(lib_h, fname, flags[0..r.n_flags], ints_fc[0..r.n_ints]);
-    return p.max_threads;
-}
+
+    const Item = struct {
+        fn_name: [512]u8 = undefined,
+        fn_len: usize = 0,
+        flags: [catalog.max_fc_bools]metal.Flag = undefined,
+        n_flags: usize = 0,
+        ints: [catalog.max_fc_ints]metal.IntConstant = undefined,
+        n_ints: usize = 0,
+        min_threads: usize = 0,
+        exact: bool = false,
+
+        fn zname(self: *const @This()) [:0]const u8 {
+            return self.fn_name[0..self.fn_len :0];
+        }
+    };
+
+    items: std.ArrayList(Item) = .empty,
+
+    fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        self.items.deinit(alloc);
+    }
+
+    fn addResolved(self: *@This(), alloc: std.mem.Allocator, r: *const catalog.Resolved, min_threads: usize) !void {
+        var it: Item = .{ .min_threads = min_threads };
+        const name = r.fnName();
+        if (name.len >= it.fn_name.len) return error.TensorShape;
+        @memcpy(it.fn_name[0..name.len], name);
+        it.fn_name[name.len] = 0;
+        it.fn_len = name.len;
+        for (r.flagSlice(), 0..) |f, i| it.flags[i] = .{ .index = f.index, .value = f.value };
+        it.n_flags = r.n_flags;
+        for (r.intSlice(), 0..) |c, i| it.ints[i] = .{ .index = c.index, .value = c.value };
+        it.n_ints = r.n_ints;
+        try self.items.append(alloc, it);
+    }
+
+    fn addRaw(self: *@This(), alloc: std.mem.Allocator, fn_name: []const u8, flags: []const metal.Flag, ints: []const metal.IntConstant, min_threads: usize, exact: bool) !void {
+        var it: Item = .{ .min_threads = min_threads, .exact = exact };
+        if (fn_name.len >= it.fn_name.len or flags.len > it.flags.len or ints.len > it.ints.len) return error.TensorShape;
+        @memcpy(it.fn_name[0..fn_name.len], fn_name);
+        it.fn_name[fn_name.len] = 0;
+        it.fn_len = fn_name.len;
+        @memcpy(it.flags[0..flags.len], flags);
+        it.n_flags = flags.len;
+        @memcpy(it.ints[0..ints.len], ints);
+        it.n_ints = ints.len;
+        try self.items.append(alloc, it);
+    }
+
+    fn verify(self: *const @This(), dev: *const metal.Device, mlib: metal.Library) !void {
+        if (self.items.items.len == 0) return;
+        const Ctx = struct {
+            dev: *const metal.Device,
+            mlib: metal.Library,
+            items: []const Item,
+            next: std.atomic.Value(usize) = .init(0),
+            failed: std.atomic.Value(usize) = .init(0),
+            first_bad: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+            first_tg: std.atomic.Value(usize) = .init(0),
+
+            fn run(c: *@This()) void {
+                while (true) {
+                    const i = c.next.fetchAdd(1, .monotonic);
+                    if (i >= c.items.len) return;
+                    const it = &c.items[i];
+                    const p = c.dev.pipelineOfConstants(c.mlib, it.zname(), it.flags[0..it.n_flags], it.ints[0..it.n_ints]) catch {
+                        _ = c.failed.fetchAdd(1, .monotonic);
+                        _ = c.first_bad.cmpxchgStrong(std.math.maxInt(usize), i, .acq_rel, .monotonic);
+                        continue;
+                    };
+                    defer p.release();
+                    const ok = if (it.exact) p.max_threads == it.min_threads else p.max_threads >= it.min_threads;
+                    if (!ok) {
+                        _ = c.failed.fetchAdd(1, .monotonic);
+                        if (c.first_bad.cmpxchgStrong(std.math.maxInt(usize), i, .acq_rel, .monotonic) == null) {
+                            c.first_tg.store(p.max_threads, .release);
+                        }
+                    }
+                }
+            }
+        };
+        var ctx: Ctx = .{ .dev = dev, .mlib = mlib, .items = self.items.items };
+        const n_workers: usize = @min(@min(std.Thread.getCpuCount() catch 8, 16), self.items.items.len);
+        var workers: [16]std.Thread = undefined;
+        var started: usize = 0;
+        for (workers[0..n_workers]) |*w| {
+            w.* = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch break;
+            started += 1;
+        }
+        if (started == 0) ctx.run();
+        for (workers[0..started]) |w| w.join();
+        errdefer {
+            const bad = ctx.first_bad.load(.acquire);
+            if (bad < self.items.items.len) {
+                std.debug.print("PSO batch fail #{d}: {s} max_threads={d} want>={d}\n", .{
+                    bad, self.items.items[bad].zname(), ctx.first_tg.load(.acquire), self.items.items[bad].min_threads,
+                });
+            }
+        }
+        try testing.expectEqual(@as(usize, 0), ctx.failed.load(.acquire));
+    }
+};
 
 fn readU16(t: *const Tensor) ![]const u16 {
     const b = try core.hostRead(t);
@@ -48,7 +142,6 @@ test "stock metallib: metallibPath resolves sushi.metallib and never mlx.metalli
     try testing.expect(std.mem.endsWith(u8, path, "/sushi.metallib"));
     try testing.expect(!std.mem.endsWith(u8, path, "/mlx.metallib"));
     try testing.expect(std.c.access(path.ptr, std.c.F_OK) == 0);
-
 }
 
 test "stock metallib: every kernel src/tensor can construct across all GPU classes exists in sushi.metallib" {
@@ -148,7 +241,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         check.fmt("gemv_wide_{s}_nv{d}_kl{d}", .{ t, nv, kl });
     };
     const gemv_blocks = [_][6]usize{
-        .{ 1, 8, 1, 32, 4, 4 }, .{ 1, 8, 1, 32, 1, 4 }, .{ 1, 1, 8, 4, 4, 4 }, .{ 1, 1, 8, 4, 1, 4 },
+        .{ 1, 8, 1, 32, 4, 4 }, .{ 1, 8, 1, 32, 1, 4 }, .{ 1, 1, 8, 4, 4, 4 },  .{ 1, 1, 8, 4, 1, 4 },
         .{ 4, 1, 1, 32, 1, 4 }, .{ 4, 1, 1, 32, 4, 4 }, .{ 8, 1, 1, 32, 4, 4 },
     };
     const gemv_gather_blocks = [_][6]usize{
@@ -585,6 +678,8 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
         .{ .name = "trellis", .dtype = .uint16, .scalar = false },
         .{ .name = "slots", .dtype = .uint32, .scalar = false },
     };
+    var pso_batch: PsoBatch = .{};
+    defer pso_batch.deinit(testing.allocator);
     // One rate per distinct smat_group_fc leaf arm (7 scalar + 3 PAIR1).
     for ([_]i32{ 16, 38, 58, 64, 86, 110, 126 }) |n_smat| {
         const smat_targs = [_]catalog.RuntimeTarg{
@@ -594,7 +689,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
             .{ .name = "WIN", .value = .{ .int = 32 } },
         };
         try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_simdmat_spec1_w15_t37f72431", &gemm_ins, &.{.float16}, &smat_targs, &res));
-        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
+        try pso_batch.addResolved(testing.allocator, &res, 256);
     }
     // One rate per distinct exl3_lane_fc arm + exl3_lane_word_fc shift bucket (6 scalar).
     for ([_]i32{ 16, 38, 42, 80, 110, 126 }) |n_lane| {
@@ -615,7 +710,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
             .{ .name = "SB3", .value = .{ .int = 512 } },
         };
         try testing.expect(catalog.resolve("sushi_exl3_rows_spec1_w15_t37f72431", &rows_ins, &.{.bfloat16}, &rsimd_targs, &res));
-        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
+        try pso_batch.addResolved(testing.allocator, &res, 256);
 
         const p_targs = [_]catalog.RuntimeTarg{
             .{ .name = "NHW", .value = .{ .int = n_lane } },
@@ -627,7 +722,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
             .{ .name = "FUNNEL", .value = .{ .int = 1 } },
         };
         try testing.expect(catalog.resolve("sushi_exl3_pair_gemv_spec1_w15_t37f72431", &pair_ins, &.{ .float32, .float32 }, &p_targs, &res));
-        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
+        try pso_batch.addResolved(testing.allocator, &res, 256);
 
         const d_targs = [_]catalog.RuntimeTarg{
             .{ .name = "NHW", .value = .{ .int = n_lane } },
@@ -638,7 +733,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
             .{ .name = "FUNNEL", .value = .{ .int = 1 } },
         };
         try testing.expect(catalog.resolve("sushi_exl3_k4_down_fused_spec1_w15_t37f72431", &down_ins, &.{.float16}, &d_targs, &res));
-        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
+        try pso_batch.addResolved(testing.allocator, &res, 256);
 
         const coop_targs = [_]catalog.RuntimeTarg{
             .{ .name = "NHW", .value = .{ .int = n_lane } },
@@ -649,7 +744,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
             .{ .name = "SERIAL_REDUCTION", .value = .{ .int = 1 } },
         };
         try testing.expect(catalog.resolve("sushi_exl3_group2_spec1_w15_t37f72431", &coop_ins, &.{.float16}, &coop_targs, &res));
-        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
+        try pso_batch.addResolved(testing.allocator, &res, 256);
     }
     // One rate per distinct nax_wfrag_fc leaf arm (9 scalar + 5 PAIR1).
     if (has_nax) {
@@ -661,7 +756,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
                 .{ .name = "WIN", .value = .{ .int = 32 } },
             };
             try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_nax_spec1_w15_t37f72431", &gemm_ins, &.{.float16}, &nax_targs, &res));
-            try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
+            try pso_batch.addResolved(testing.allocator, &res, 256);
         }
     }
     // `sushi_exl3_k4_gemm_simdmat` launches 128 threads; non-NAX GPUs (M1 Max) grant 576 on PAIR1.
@@ -674,7 +769,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
             .{ .name = "WIN", .value = .{ .int = 32 } },
         };
         try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_simdmat_pair1", &gemm_ins, &.{.float16}, &smat_targs, &res));
-        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= min_smat_p1);
+        try pso_batch.addResolved(testing.allocator, &res, min_smat_p1);
     }
     if (has_nax) {
         for ([_]i32{ 24, 32, 36, 56, 64 }) |n_p1| {
@@ -685,9 +780,10 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
                 .{ .name = "WIN", .value = .{ .int = 32 } },
             };
             try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_nax_pair1", &gemm_ins, &.{.float16}, &nax_targs, &res));
-            try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+            try pso_batch.addResolved(testing.allocator, &res, 640);
         }
     }
+    try pso_batch.verify(dev, l);
 }
 
 test "stock metallib: precompiled FC_NHW readers match host bit-for-bit across scalar and PAIR1 leaf arms" {
@@ -922,9 +1018,11 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
     // down-reduce): an M1 Max grants them 384 to 576, so a GPU without matrix units holds them to what they ask.
     const min_narrow: usize = if (has_nax) 1024 else 256;
 
+    var pso_batch: PsoBatch = .{};
+    defer pso_batch.deinit(testing.allocator);
     const checkPso = struct {
-        fn run(d: *const metal.Device, lib_h: metal.Library, r: *const catalog.Resolved, floor: usize) !void {
-            try testing.expect((try specializeMaxThreads(d, lib_h, r)) >= floor);
+        fn run(batch: *PsoBatch, r: *const catalog.Resolved, floor: usize) !void {
+            try batch.addResolved(testing.allocator, r, floor);
         }
     }.run;
 
@@ -945,7 +1043,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         .{ .name = "HC", .value = .{ .int = 4 } },
     };
     try testing.expect(catalog.resolve("sushi_hc_mix", &hc_mix_ins, &.{.float32}, &hc_mix_ok, &res));
-    try checkPso(dev, l, &res, min_threads);
+    try checkPso(&pso_batch, &res, min_threads);
     const hc_ident_ins = [_]catalog.RuntimeInput{
         .{ .name = "h", .dtype = .float32 },
         .{ .name = "y", .dtype = .bfloat16 },
@@ -956,7 +1054,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         .{ .name = "eps", .dtype = .float32 },
     };
     try testing.expect(catalog.resolve("hc_ident_mix_expand", &hc_ident_ins, &.{ .float32, .float32 }, &hc_mix_ok, &res));
-    try checkPso(dev, l, &res, min_threads);
+    try checkPso(&pso_batch, &res, min_threads);
     for ([_][4]i32{ .{ 1024, 5, 12, 4 }, .{ 1024, 2, 16, 4 }, .{ 1024, 2, 12, 9 }, .{ 2048, 2, 12, 4 }, .{ 32, 4, 12, 4 } }) |bad| {
         const targs = [_]catalog.RuntimeTarg{
             .{ .name = "TG", .value = .{ .int = bad[0] } },
@@ -983,7 +1081,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         .{ .name = "KT", .value = .{ .dtype = .bfloat16 } },
     };
     try testing.expect(catalog.resolve("sushi_index_scores", &idx_ins, &.{.float32}, &idx_ok, &res));
-    try checkPso(dev, l, &res, min_threads);
+    try checkPso(&pso_batch, &res, min_threads);
     for ([_][3]i32{ .{ 2048, 32, 128 }, .{ 8192, 65, 128 }, .{ 8192, 32, 136 } }) |bad| {
         const targs = [_]catalog.RuntimeTarg{
             .{ .name = "QS_CAP", .value = .{ .int = bad[0] } },
@@ -1023,14 +1121,14 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         var t = qsplit_ok;
         t[5] = .{ .name = "BITS", .value = .{ .int = bits } };
         try testing.expect(catalog.resolve("sushi_attn_qsa256_qsplit", &qsplit_ins, &.{ .float32, .float32 }, &t, &res));
-        try checkPso(dev, l, &res, min_narrow);
+        try checkPso(&pso_batch, &res, min_narrow);
     }
     var qsplit_bk32 = qsplit_ok;
     qsplit_bk32[3] = .{ .name = "BK", .value = .{ .int = 32 } };
     qsplit_bk32[8] = .{ .name = "DK", .value = .{ .int = 64 } };
     qsplit_bk32[9] = .{ .name = "DV", .value = .{ .int = 64 } };
     try testing.expect(catalog.resolve("sushi_attn_qsa256_qsplit", &qsplit_ins, &.{ .float32, .float32 }, &qsplit_bk32, &res));
-    try checkPso(dev, l, &res, min_narrow);
+    try checkPso(&pso_batch, &res, min_narrow);
     for ([_][4]i32{ .{ 5, 64, 256, 256 }, .{ 8, 64, 320, 256 }, .{ 8, 64, 256, 264 }, .{ 8, 12, 256, 256 }, .{ 8, 64, 252, 256 } }) |bad| {
         const targs = [_]catalog.RuntimeTarg{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
@@ -1069,7 +1167,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         .{ .name = "VSB", .value = .{ .int = 0 } },
     };
     try testing.expect(catalog.resolve("sushi_fp8_block_gemv", &fp8_ins, &.{.bfloat16}, &fp8_ok, &res));
-    try checkPso(dev, l, &res, min_narrow);
+    try checkPso(&pso_batch, &res, min_narrow);
     const fp8_bad_m = [_]catalog.RuntimeTarg{
         .{ .name = "M", .value = .{ .int = 9 } },
         .{ .name = "NR", .value = .{ .int = 2 } },
@@ -1103,7 +1201,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         .{ .name = "VSB", .value = .{ .int = 0 } },
     };
     try testing.expect(catalog.resolve("sushi_fp8_block_gemv_staged", &fp8_ins, &.{.bfloat16}, &fp8_st_ok, &res));
-    try checkPso(dev, l, &res, min_narrow);
+    try checkPso(&pso_batch, &res, min_narrow);
     var fp8_st_bad = fp8_st_ok;
     fp8_st_bad[0] = .{ .name = "M", .value = .{ .int = 17 } };
     try testing.expect(!catalog.resolve("sushi_fp8_block_gemv_staged", &fp8_ins, &.{.bfloat16}, &fp8_st_bad, &res));
@@ -1129,7 +1227,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         .{ .name = "KP", .value = .{ .int = 256 } },
     };
     try testing.expect(catalog.resolve("sushi_moe_gather_qmv_downred", &dr_ins, &.{.bfloat16}, &dr_ok, &res));
-    try checkPso(dev, l, &res, min_narrow);
+    try checkPso(&pso_batch, &res, min_narrow);
     var dr_bad = dr_ok;
     dr_bad[2] = .{ .name = "BITS", .value = .{ .int = 5 } };
     try testing.expect(!catalog.resolve("sushi_moe_gather_qmv_downred", &dr_ins, &.{.bfloat16}, &dr_bad, &res));
@@ -1160,11 +1258,11 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         .{ .name = "STAGE", .value = .{ .int = 1 } },
     };
     try testing.expect(catalog.resolve("sushi_expert_bf16_down_reduce", &bf16_dr_ins, &.{.bfloat16}, &bf16_dr_ok, &res));
-    try checkPso(dev, l, &res, min_threads);
+    try checkPso(&pso_batch, &res, min_threads);
     var bf16_dr_npt3 = bf16_dr_ok;
     bf16_dr_npt3[5] = .{ .name = "NPT", .value = .{ .int = 3 } };
     try testing.expect(catalog.resolve("sushi_expert_bf16_down_reduce", &bf16_dr_ins, &.{.bfloat16}, &bf16_dr_npt3, &res));
-    try checkPso(dev, l, &res, min_threads);
+    try checkPso(&pso_batch, &res, min_threads);
     var bf16_dr_bad = bf16_dr_ok;
     bf16_dr_bad[5] = .{ .name = "NPT", .value = .{ .int = 16 } };
     try testing.expect(!catalog.resolve("sushi_expert_bf16_down_reduce", &bf16_dr_ins, &.{.bfloat16}, &bf16_dr_bad, &res));
@@ -1207,13 +1305,14 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         .{ .name = "SPLIT", .value = .{ .int = 1 } },
     };
     try testing.expect(catalog.resolve("mtp_serial_qmv8_rows_stream", &mtp_st_ins, &.{.bfloat16}, &mtp_st_ok, &res));
-    try checkPso(dev, l, &res, min_threads);
+    try checkPso(&pso_batch, &res, min_threads);
     var mtp_st_bad = mtp_st_ok;
     mtp_st_bad[6] = .{ .name = "MT", .value = .{ .int = 8 } };
     try testing.expect(!catalog.resolve("mtp_serial_qmv8_rows_stream", &mtp_st_ins, &.{.bfloat16}, &mtp_st_bad, &res));
     mtp_st_bad = mtp_st_ok;
     mtp_st_bad[5] = .{ .name = "SG", .value = .{ .int = 1 } }; // SPLIT=1 requires even SG >= 2
     try testing.expect(!catalog.resolve("mtp_serial_qmv8_rows_stream", &mtp_st_ins, &.{.bfloat16}, &mtp_st_bad, &res));
+    try pso_batch.verify(dev, l);
 }
 
 test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom, and GPU bit-exact decode" {
@@ -1317,6 +1416,8 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
         .{ .a_tag = "pair1_w16", .a_cls = "24x0_32x0_40x0", .b_tag = "pair1_w16", .b_is_p1 = true, .b_rates = &.{ 24, 42, 56, 64 } },
     };
 
+    var pso_batch: PsoBatch = .{};
+    defer pso_batch.deinit(testing.allocator);
     for (ab_pairs) |ab| {
         const b_dig = if (ab.b_is_p1) "" else "_t37f72431";
         for (ab.b_rates) |bn| {
@@ -1351,7 +1452,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 try testing.expect(have.contains(res.fnName()));
                 try assertDisjointFcs(&res);
                 if (bn == ab.b_rates[0] or (m.suf.len == 0 and bn == ab.b_rates[ab.b_rates.len - 1])) {
-                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+                    try pso_batch.addResolved(testing.allocator, &res, 640);
                 }
             }
 
@@ -1395,7 +1496,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     try testing.expect(have.contains(res.fnName()));
                     try assertDisjointFcs(&res);
                     if (bn == ab.b_rates[0] or (unr == 2 and bn == ab.b_rates[ab.b_rates.len - 1])) {
-                        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+                        try pso_batch.addResolved(testing.allocator, &res, 640);
                     }
                 }
 
@@ -1439,7 +1540,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     try testing.expect(have.contains(res.fnName()));
                     try assertDisjointFcs(&res);
                     if (bn == ab.b_rates[0]) {
-                        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+                        try pso_batch.addResolved(testing.allocator, &res, 640);
                     }
                 }
 
@@ -1485,7 +1586,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     try testing.expect(have.contains(res.fnName()));
                     try assertDisjointFcs(&res);
                     if (bn == ab.b_rates[0]) {
-                        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+                        try pso_batch.addResolved(testing.allocator, &res, 640);
                     }
                 }
             }
@@ -1519,7 +1620,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             try testing.expect(have.contains(res.fnName()));
             try assertDisjointFcs(&res);
             if (p1_n == 24 or p1_n == 42 or p1_n == 56 or p1_n == 64) {
-                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+                try pso_batch.addResolved(testing.allocator, &res, 640);
             }
         }
     }
@@ -1678,7 +1779,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
         try testing.expect(catalog.resolve("sushi_exl3_fz_pair_pair1_w16_sspec1_w15_n80_t37f72431_24x32_40x56_g0_snax_tm", &fz_pair_snax_ins, &.{ .float32, .float32, .float32, .float32 }, &bad_pair_snax, &res));
         try testing.expect(have.contains(res.fnName()));
         try assertDisjointFcs(&res);
-        if (has_nax) try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+        if (has_nax) try pso_batch.addResolved(testing.allocator, &res, 640);
         // PREP_F TG overflow on rg_fold_down_tr (`S_ROWS * S_CHUNK = 16 * 512 > 4096`)
         const bad_rg_tr = [_]catalog.RuntimeTarg{
             .{ .name = "OTPT", .value = .{ .int = 2 } },
@@ -1772,7 +1873,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
         try testing.expect(catalog.resolve("sushi_exl3_rg_mid_clamp10", fz_mid_ins[0..6], &.{.float16}, &rg_mid_targs, &res));
         try testing.expectEqual(@as(usize, 0), res.n_flags);
         try assertDisjointFcs(&res);
-        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+        try pso_batch.addResolved(testing.allocator, &res, 640);
 
         // Wave 1 multi-row H128 prep/finish, fz_prep_snax, and split-proj rg_pair_prepared_g2 resolution + headroom.
         const prep_h128_ins = [_]catalog.RuntimeInput{
@@ -1781,14 +1882,14 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "slots", .dtype = .uint32 },
         };
         try testing.expect(catalog.resolve("sushi_exl3_prepare_h128", &prep_h128_ins, &.{.float16}, &.{.{ .name = "IDIM", .value = .{ .int = 5120 } }}, &res));
-        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+        try pso_batch.addResolved(testing.allocator, &res, 640);
         const fin_h128_ins = [_]catalog.RuntimeInput{
             .{ .name = "inner", .dtype = .float16 },
             .{ .name = "svh", .dtype = .float16 },
             .{ .name = "slots", .dtype = .uint32 },
         };
         try testing.expect(catalog.resolve("sushi_exl3_finish_h128", &fin_h128_ins, &.{.bfloat16}, &.{ .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } }, .{ .name = "ODIM", .value = .{ .int = 5120 } } }, &res));
-        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+        try pso_batch.addResolved(testing.allocator, &res, 640);
         const fz_prep_ins = [_]catalog.RuntimeInput{
             .{ .name = "x", .dtype = .bfloat16 },
             .{ .name = "suhg", .dtype = .float16 },
@@ -1813,7 +1914,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
         };
         try testing.expect(catalog.resolve("sushi_exl3_fz_prep_snax", &fz_prep_ins, &.{ .float16, .float16, .float16 }, &fz_prep_targs, &res));
-        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+        try pso_batch.addResolved(testing.allocator, &res, 640);
         const rg_pp_g2_targs = [_]catalog.RuntimeTarg{
             .{ .name = "GROUP", .value = .{ .int = 2 } },
             .{ .name = "OTPT", .value = .{ .int = 2 } },
@@ -1826,8 +1927,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
         };
         try testing.expect(catalog.resolve("sushi_exl3_rg_pair_prepared_pair1_w16_g2_24x32_40x56_tm", fz_pair_snax_ins[0..5], &.{ .float32, .float32 }, &rg_pp_g2_targs, &res));
         try assertDisjointFcs(&res);
-        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+        try pso_batch.addResolved(testing.allocator, &res, 640);
     }
+    try pso_batch.verify(dev, l);
 
     // 2. Live GPU bit-for-bit decode verification on converted fused Part B (SIMD lane/one/shared_rows + NAX snax)
     //    and single-rate Part A (`gated_fold_down`).
@@ -2350,7 +2452,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     defer core.release(tr_bg_nax);
                     var bu_nax_buf: [64 * 128]u16 = @splat(0);
                     const bu_nax_slice = bu_nax_buf[0 .. 64 * cc.b_n];
-                    @memcpy(bu_nax_slice[0 .. cc.b_n], bu_slice[0 .. cc.b_n]);
+                    @memcpy(bu_nax_slice[0..cc.b_n], bu_slice[0..cc.b_n]);
                     const tr_bu_nax = try core.fromHost(std.mem.sliceAsBytes(bu_nax_slice), .uint16, &.{ 8, 8, @as(c_int, @intCast(cc.b_n)) });
                     defer core.release(tr_bu_nax);
                     const fz_pair_snax_names = &[_][]const u8{ "prep", "tg", "tu", "slots", "meta", "s_xg", "s_xu", "s_tg", "s_tu" };
@@ -2668,10 +2770,11 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
     const catalog = @import("../metallib_catalog.zig");
     const has_nax = @import("sushi_exl3").device.current().has(.matrix_g17);
 
+    var pso_batch: PsoBatch = .{};
+    defer pso_batch.deinit(testing.allocator);
     const checkPair = struct {
         fn run(
-            d: *const metal.Device,
-            mlib: metal.Library,
+            batch: *PsoBatch,
             name: []const u8,
             ins: []const catalog.RuntimeInput,
             outs: []const catalog.Dtype,
@@ -2703,7 +2806,7 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
                 }
                 @memcpy(prev_hash_buf[0..res.hashKey().len], res.hashKey());
                 prev_hash_len = res.hashKey().len;
-                try testing.expect((try specializeMaxThreads(d, mlib, &res)) >= min_threads);
+                try batch.addResolved(testing.allocator, &res, min_threads);
             }
             for (bad) |otpt| {
                 slice[otpt_idx].value = .{ .int = otpt };
@@ -2715,17 +2818,17 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
 
     // 1. Single-rate down_fused & pair_gemv (OTPT in {1, 2})
     const down_ins = [_]catalog.RuntimeInput{
-        .{ .name = "ig", .dtype = .float32 },      .{ .name = "iu", .dtype = .float32 },
-        .{ .name = "trellis", .dtype = .uint16 },  .{ .name = "svhg", .dtype = .float16 },
-        .{ .name = "svhu", .dtype = .float16 },    .{ .name = "suhd", .dtype = .float16 },
+        .{ .name = "ig", .dtype = .float32 },     .{ .name = "iu", .dtype = .float32 },
+        .{ .name = "trellis", .dtype = .uint16 }, .{ .name = "svhg", .dtype = .float16 },
+        .{ .name = "svhu", .dtype = .float16 },   .{ .name = "suhd", .dtype = .float16 },
         .{ .name = "slots", .dtype = .uint32 },
     };
     const down_targs = [_]catalog.RuntimeTarg{
-        .{ .name = "NHW", .value = .{ .int = 48 } },  .{ .name = "OTPT", .value = .{ .int = 1 } },
+        .{ .name = "NHW", .value = .{ .int = 48 } },   .{ .name = "OTPT", .value = .{ .int = 1 } },
         .{ .name = "IDIM", .value = .{ .int = 512 } }, .{ .name = "ODIM", .value = .{ .int = 512 } },
         .{ .name = "NSPLIT", .value = .{ .int = 1 } }, .{ .name = "FUNNEL", .value = .{ .int = 1 } },
     };
-    try checkPair(dev, l, "sushi_exl3_k4_down_fused_pair1_w15", &down_ins, &.{.float16}, &down_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
+    try checkPair(&pso_batch, "sushi_exl3_k4_down_fused_pair1_w15", &down_ins, &.{.float16}, &down_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
 
     // 2. Clamped middle down (OTPT in {1, 4, 8})
     const cmd_ins = [_]catalog.RuntimeInput{
@@ -2735,11 +2838,11 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
         .{ .name = "slots", .dtype = .uint32 },
     };
     const cmd_targs = [_]catalog.RuntimeTarg{
-        .{ .name = "NHW", .value = .{ .int = 48 } },         .{ .name = "OTPT", .value = .{ .int = 1 } },
-        .{ .name = "IDIM", .value = .{ .int = 512 } },       .{ .name = "ODIM", .value = .{ .int = 512 } },
+        .{ .name = "NHW", .value = .{ .int = 48 } },        .{ .name = "OTPT", .value = .{ .int = 1 } },
+        .{ .name = "IDIM", .value = .{ .int = 512 } },      .{ .name = "ODIM", .value = .{ .int = 512 } },
         .{ .name = "CLAMP_LIMIT", .value = .{ .int = 7 } },
     };
-    try checkPair(dev, l, "sushi_exl3_clamped_middle_down_pair1_w15", &cmd_ins, &.{.float16}, &cmd_targs, 1, &.{ 1, 4, 8 }, &.{ 0, 2, 3, 16 }, 640);
+    try checkPair(&pso_batch, "sushi_exl3_clamped_middle_down_pair1_w15", &cmd_ins, &.{.float16}, &cmd_targs, 1, &.{ 1, 4, 8 }, &.{ 0, 2, 3, 16 }, 640);
 
     // 3. Mixed-rate rg_pair_prepared g2 (OTPT in {1, 2}); wider g4/g8/g16 buckets are trimmed from sushi.metallib.
     const rg_pp_ins = [_]catalog.RuntimeInput{
@@ -2748,12 +2851,12 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
         .{ .name = "meta", .dtype = .uint32 },
     };
     const rg_g2_targs = [_]catalog.RuntimeTarg{
-        .{ .name = "GROUP", .value = .{ .int = 2 } },  .{ .name = "OTPT", .value = .{ .int = 1 } },
-        .{ .name = "NSPLIT", .value = .{ .int = 1 } }, .{ .name = "TOPK", .value = .{ .int = 6 } },
+        .{ .name = "GROUP", .value = .{ .int = 2 } },   .{ .name = "OTPT", .value = .{ .int = 1 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 1 } },  .{ .name = "TOPK", .value = .{ .int = 6 } },
         .{ .name = "IDIM", .value = .{ .int = 2048 } }, .{ .name = "ODIM", .value = .{ .int = 1024 } },
-        .{ .name = "FUNNEL", .value = .{ .int = 1 } }, .{ .name = "NSLOTS", .value = .{ .int = 36 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },  .{ .name = "NSLOTS", .value = .{ .int = 36 } },
     };
-    try checkPair(dev, l, "sushi_exl3_rg_pair_prepared_pair1_w15_g2_32x32_48x48_tm", &rg_pp_ins, &.{ .float32, .float32 }, &rg_g2_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
+    try checkPair(&pso_batch, "sushi_exl3_rg_pair_prepared_pair1_w15_g2_32x32_48x48_tm", &rg_pp_ins, &.{ .float32, .float32 }, &rg_g2_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
 
     for ([_]struct { g: i32, name: []const u8 }{
         .{ .g = 4, .name = "sushi_exl3_rg_pair_prepared_pair1_w15_g4_32x32_48x48_tm" },
@@ -2768,29 +2871,29 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
 
     // 4. Fused DSv41 fz_down SIMD and NAX (OTPT in {1, 2})
     const fz_down_ins = [_]catalog.RuntimeInput{
-        .{ .name = "middle", .dtype = .float16 },  .{ .name = "trellis", .dtype = .uint16 },
-        .{ .name = "slots", .dtype = .uint32 },    .{ .name = "meta", .dtype = .uint32 },
-        .{ .name = "s_x", .dtype = .float16 },     .{ .name = "s_trellis", .dtype = .uint16 },
+        .{ .name = "middle", .dtype = .float16 }, .{ .name = "trellis", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },   .{ .name = "meta", .dtype = .uint32 },
+        .{ .name = "s_x", .dtype = .float16 },    .{ .name = "s_trellis", .dtype = .uint16 },
         .{ .name = "s_slots", .dtype = .uint32 },
     };
     const fz_down_targs = [_]catalog.RuntimeTarg{
-        .{ .name = "OTPT", .value = .{ .int = 1 } },        .{ .name = "NSPLIT", .value = .{ .int = 1 } },
-        .{ .name = "IDIM", .value = .{ .int = 2304 } },     .{ .name = "ODIM", .value = .{ .int = 5120 } },
-        .{ .name = "FUNNEL", .value = .{ .int = 1 } },      .{ .name = "S_IDIM", .value = .{ .int = 2304 } },
-        .{ .name = "S_ODIM", .value = .{ .int = 5120 } },   .{ .name = "S_NHW", .value = .{ .int = 48 } },
-        .{ .name = "S_ROWS", .value = .{ .int = 6 } },      .{ .name = "S_SHARED_ROWS", .value = .{ .int = 2 } },
-        .{ .name = "FZ_AX", .value = .{ .int = 160 } },     .{ .name = "FZ_AY", .value = .{ .int = 6 } },
-        .{ .name = "FZ_BX", .value = .{ .int = 160 } },     .{ .name = "FZ_BY", .value = .{ .int = 2 } },
-        .{ .name = "FZ_NA", .value = .{ .int = 960 } },     .{ .name = "FZ_NB", .value = .{ .int = 320 } },
+        .{ .name = "OTPT", .value = .{ .int = 1 } },       .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+        .{ .name = "IDIM", .value = .{ .int = 2304 } },    .{ .name = "ODIM", .value = .{ .int = 5120 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },     .{ .name = "S_IDIM", .value = .{ .int = 2304 } },
+        .{ .name = "S_ODIM", .value = .{ .int = 5120 } },  .{ .name = "S_NHW", .value = .{ .int = 48 } },
+        .{ .name = "S_ROWS", .value = .{ .int = 6 } },     .{ .name = "S_SHARED_ROWS", .value = .{ .int = 2 } },
+        .{ .name = "FZ_AX", .value = .{ .int = 160 } },    .{ .name = "FZ_AY", .value = .{ .int = 6 } },
+        .{ .name = "FZ_BX", .value = .{ .int = 160 } },    .{ .name = "FZ_BY", .value = .{ .int = 2 } },
+        .{ .name = "FZ_NA", .value = .{ .int = 960 } },    .{ .name = "FZ_NB", .value = .{ .int = 320 } },
         .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
     };
-    try checkPair(dev, l, "sushi_exl3_fz_down_pair1_w15_spair1_w15_n48_32x0_48x0_g0_tm", &fz_down_ins, &.{ .float16, .float16 }, &fz_down_targs, 0, &.{ 1, 2 }, &.{ 0, 3 }, 640);
+    try checkPair(&pso_batch, "sushi_exl3_fz_down_pair1_w15_spair1_w15_n48_32x0_48x0_g0_tm", &fz_down_ins, &.{ .float16, .float16 }, &fz_down_targs, 0, &.{ 1, 2 }, &.{ 0, 3 }, 640);
 
     if (has_nax) {
         const fz_snax_ins = [_]catalog.RuntimeInput{
-            .{ .name = "middle", .dtype = .float16 },    .{ .name = "trellis", .dtype = .uint16 },
-            .{ .name = "slots", .dtype = .uint32 },      .{ .name = "meta", .dtype = .uint32 },
-            .{ .name = "s_x", .dtype = .float16 },       .{ .name = "s_trellis", .dtype = .uint16 },
+            .{ .name = "middle", .dtype = .float16 }, .{ .name = "trellis", .dtype = .uint16 },
+            .{ .name = "slots", .dtype = .uint32 },   .{ .name = "meta", .dtype = .uint32 },
+            .{ .name = "s_x", .dtype = .float16 },    .{ .name = "s_trellis", .dtype = .uint16 },
             .{ .name = "s_svh", .dtype = .float16 },
         };
         const fz_snax_targs = [_]catalog.RuntimeTarg{
@@ -2810,8 +2913,9 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
             .{ .name = "FZ_BY", .value = .{ .int = 2 } },     .{ .name = "FZ_NA", .value = .{ .int = 960 } },
             .{ .name = "FZ_NB", .value = .{ .int = 320 } },   .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
         };
-        try checkPair(dev, l, "sushi_exl3_fz_down_pair1_w15_spair1_w15_n48_32x0_48x0_g2_snax_tm", &fz_snax_ins, &.{ .float16, .float32 }, &fz_snax_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
+        try checkPair(&pso_batch, "sushi_exl3_fz_down_pair1_w15_spair1_w15_n48_32x0_48x0_g2_snax_tm", &fz_snax_ins, &.{ .float16, .float32 }, &fz_snax_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
     }
+    try pso_batch.verify(dev, l);
 }
 
 test "stock metallib: folded ops_all FC resolution, key disjointness, PSO occupancy, GPU parity, and archive.bin round-trip" {
@@ -2959,19 +3063,21 @@ test "stock metallib: folded ops_all FC resolution, key disjointness, PSO occupa
     const f_b012 = [_]metal.Flag{ .{ .index = spec.fc_bool_base, .value = false }, .{ .index = spec.fc_bool_base + 1, .value = false }, .{ .index = spec.fc_bool_base + 2, .value = true } };
     const f_g3_on = [_]metal.Flag{.{ .index = spec.fc_g3, .value = true }};
     const f_g3_off = [_]metal.Flag{.{ .index = spec.fc_g3, .value = false }};
-    const i_add = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinSameOp.add) }};
-    const i_fdiv = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinSameOp.floor_divide) }};
-    const i_ple = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinSameOp.chain_ple_gate) }};
-    const i_eqnan = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinCmpOp.eq_nan) }};
-    const i_silu = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.UnSameOp.chain_silu) }};
-    const i_sga = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.TernSameOp.chain_sigmoid_gated_add) }};
-    const i_to_b1 = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.Dtype.bool_) }};
+    const i_add = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(spec.BinSameOp.add) }};
+    const i_fdiv = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(spec.BinSameOp.floor_divide) }};
+    const i_ple = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(spec.BinSameOp.chain_ple_gate) }};
+    const i_eqnan = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(spec.BinCmpOp.eq_nan) }};
+    const i_silu = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(spec.UnSameOp.chain_silu) }};
+    const i_sga = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(spec.TernSameOp.chain_sigmoid_gated_add) }};
+    const i_to_b1 = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(spec.Dtype.bool_) }};
     const i_isfin = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = spec.cast_op_isfinite }};
-    const i_to_f32 = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.Dtype.float32) }};
-    const i_rsum = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.RedOp.sum) }};
-    const i_rmax = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.RedOp.max) }};
-    const i_idx32 = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.Dtype.int32) }};
+    const i_to_f32 = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(spec.Dtype.float32) }};
+    const i_rsum = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(spec.RedOp.sum) }};
+    const i_rmax = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(spec.RedOp.max) }};
+    const i_idx32 = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(spec.Dtype.int32) }};
 
+    var pso_batch: PsoBatch = .{};
+    defer pso_batch.deinit(testing.allocator);
     for ([_]SpecProbe{
         .{ .fn_name = "sushi_ops_bin_same_v_f32", .flags = &f_b01_on, .ints = &i_add },
         .{ .fn_name = "sushi_ops_bin_same_i32_i32", .flags = &f_g3_on, .ints = &i_fdiv },
@@ -2995,10 +3101,9 @@ test "stock metallib: folded ops_all FC resolution, key disjointness, PSO occupa
         .{ .fn_name = "sushi_ops_zeros_v_w2" },
         .{ .fn_name = "sushi_ops_concat3_w2" },
     }) |pr| {
-        const p = try dev.pipelineOfConstants(l, pr.fn_name, pr.flags, pr.ints);
-        defer p.release();
-        try testing.expectEqual(@as(usize, 1024), p.max_threads);
+        try pso_batch.addRaw(testing.allocator, pr.fn_name, pr.flags, pr.ints, 1024, true);
     }
+    try pso_batch.verify(dev, l);
 
     const target_keys = [_][]const u8{
         "sushi_ops_bin_add_v0_f32_f32_f32",
@@ -4435,9 +4540,10 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
         };
 
         var ctx: Ctx = .{ .dev = dev, .mlib = l, .items = probes.items };
-        var workers: [8]std.Thread = undefined;
+        const n_workers: usize = @min(std.Thread.getCpuCount() catch 8, 16);
+        var workers: [16]std.Thread = undefined;
         var started: usize = 0;
-        for (&workers) |*w| {
+        for (workers[0..n_workers]) |*w| {
             w.* = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch break;
             started += 1;
         }
@@ -4655,7 +4761,7 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
         for (target_keys) |tk| stock.forget(tk);
         const arch = try cache.openArchive(archive_path);
         defer arch.release();
-        const report = cache.finish(try cache.startWithArchive(loaded.recipes, 4, arch));
+        const report = cache.finish(try cache.startWithArchive(loaded.recipes, @min(std.Thread.getCpuCount() catch 4, 8), arch));
         try testing.expectEqual(target_keys.len, report.made);
         try testing.expectEqual(@as(usize, 0), report.failed);
         try testing.expectEqual(@as(usize, 0), report.archive_missed);
@@ -4826,6 +4932,8 @@ test "stock metallib: sushi_rg_fold pair_split, pair_prepared, and down_prepared
     };
     const tms = [_][]const u8{ "", "_tm" };
 
+    var pso_batch: PsoBatch = .{};
+    defer pso_batch.deinit(testing.allocator);
     for (codecs) |cd| {
         for (tms) |tm| {
             // 1. Affine + Trellis `pair_split` (both KSPAN <= 1280 and KSPAN > 1280 buckets) & `pair_prepared`
@@ -4870,7 +4978,7 @@ test "stock metallib: sushi_rg_fold pair_split, pair_prepared, and down_prepared
                             try testing.expect(catalog.resolve(nm, ins, outs, &targs, &res));
                             try testing.expect(have.contains(res.fnName()));
                             try assertDisjointFcs(&res);
-                            try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+                            try pso_batch.addResolved(testing.allocator, &res, 128);
                         }
                         // Trellis shared expert
                         {
@@ -4925,7 +5033,7 @@ test "stock metallib: sushi_rg_fold pair_split, pair_prepared, and down_prepared
                             try testing.expect(have.contains(res.fnName()));
                             try assertDisjointFcs(&res);
                             if (has_nax) {
-                                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+                                try pso_batch.addResolved(testing.allocator, &res, 640);
                             }
                         }
                     }
@@ -4957,7 +5065,7 @@ test "stock metallib: sushi_rg_fold pair_split, pair_prepared, and down_prepared
                 try testing.expect(catalog.resolve(nm, &ins, &.{ .float16, .bfloat16 }, &targs, &res));
                 try testing.expect(have.contains(res.fnName()));
                 try assertDisjointFcs(&res);
-                try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+                try pso_batch.addResolved(testing.allocator, &res, 128);
             }
             {
                 const nm = try std.fmt.bufPrint(&nbuf, "sushi_rg_fold_down_prepared_{s}_{s}{s}_tr_spec1_w15_n96_96_t37f72431", .{ cd.tag, cd.cls_down, tm });
@@ -4999,11 +5107,12 @@ test "stock metallib: sushi_rg_fold pair_split, pair_prepared, and down_prepared
                 try testing.expect(have.contains(res.fnName()));
                 try assertDisjointFcs(&res);
                 if (has_nax) {
-                    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+                    try pso_batch.addResolved(testing.allocator, &res, 640);
                 }
             }
         }
     }
+    try pso_batch.verify(dev, l);
 
     // 3. Negative guards: down_prepared rejects `_logit`, and pair_split rejects 2*KSPAN > tg_caps.pair_prepared.
     {
