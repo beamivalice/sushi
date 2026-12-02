@@ -135,29 +135,202 @@ test "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans co
     const turn = arch_handle.turnFor(ld.h, &ld.config);
     defer turn.end();
 
+    const ProbeKey = struct {
+        phase: dsv41_plan.Phase,
+        want: @FieldType(dsv41_plan.Probe, "want"),
+        draft_heads: @FieldType(dsv41_plan.Probe, "draft_heads"),
+        rows: u16,
+        keep: u16,
+        n: usize,
+        at: usize,
+        ns_len: u8,
+        len: u8,
+        acc_len: u8,
+        flags: u8,
+        groups: [16]u8 = @splat(0),
+        accepteds: [16]u8 = @splat(0),
+
+        fn of(probe: dsv41_plan.Probe) ?@This() {
+            if (probe.groups.len > 16 or probe.accepteds.len > 16 or probe.ns.len > std.math.maxInt(u8) or probe.rows > std.math.maxInt(u16) or probe.keep > std.math.maxInt(u16)) return null;
+            const at: usize = if (probe.ns.len > 0) probe.ns[0] else 0;
+            for (probe.ns) |x| if (x != at) return null;
+            var k: @This() = .{
+                .phase = probe.phase,
+                .want = probe.want,
+                .draft_heads = probe.draft_heads,
+                .rows = @intCast(probe.rows),
+                .keep = @intCast(probe.keep),
+                .n = probe.n,
+                .at = at,
+                .ns_len = @intCast(probe.ns.len),
+                .len = @intCast(probe.groups.len),
+                .acc_len = @intCast(probe.accepteds.len),
+                .flags = (@as(u8, @intFromBool(probe.verify))) |
+                    (@as(u8, @intFromBool(probe.has_img)) << 1) |
+                    (@as(u8, @intFromBool(probe.ced_skip)) << 2) |
+                    (@as(u8, @intFromBool(probe.route_spec)) << 3) |
+                    (@as(u8, @intFromBool(probe.lazy_head)) << 4) |
+                    (@as(u8, @intFromBool(probe.lm_head_nax)) << 5) |
+                    (@as(u8, @intFromBool(probe.draft_short)) << 6),
+            };
+            for (probe.groups, 0..) |g, i| {
+                if (g > std.math.maxInt(u8)) return null;
+                k.groups[i] = @intCast(g);
+            }
+            for (probe.accepteds, 0..) |acc, i| {
+                if (acc > std.math.maxInt(u8)) return null;
+                k.accepteds[i] = @intCast(acc);
+            }
+            return k;
+        }
+    };
+
+    const DedupMake = struct {
+        seen: *std.AutoHashMapUnmanaged(ProbeKey, void),
+
+        pub fn run(self: @This(), model: *dsv41_model.Model, gpa: std.mem.Allocator, reach: usize, probe: dsv41_plan.Probe) !void {
+            if (ProbeKey.of(probe)) |key| {
+                const gop = try self.seen.getOrPut(gpa, key);
+                if (gop.found_existing) return;
+            }
+            try (dsv41_plan.Make{}).run(model, gpa, reach, probe);
+        }
+    };
+
+    const featKey = struct {
+        fn pack(tag: u8, di: u8, a: usize, b: usize, c: usize) u64 {
+            return (@as(u64, tag) << 40) | (@as(u64, di) << 32) |
+                (@as(u64, @intCast(a)) << 20) | (@as(u64, @intCast(b)) << 10) | @as(u64, @intCast(c));
+        }
+    }.pack;
+
+    var exact_seen: std.AutoHashMapUnmanaged(ProbeKey, void) = .empty;
+    defer exact_seen.deinit(testing.allocator);
+    const dedup_make: DedupMake = .{ .seen = &exact_seen };
+
     const Every = struct {
         ticks: dsv41_plan.GroupTicks,
+        make: DedupMake,
         at: usize = 0,
+        di: u8 = 0,
         drafting: bool = false,
         seen: usize = 0,
+        fwd_feats: std.AutoHashMapUnmanaged(u64, void) = .empty,
+        fin_feats: std.AutoHashMapUnmanaged(u64, void) = .empty,
+        drf_feats: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.fwd_feats.deinit(self.ticks.gpa);
+            self.fin_feats.deinit(self.ticks.gpa);
+            self.drf_feats.deinit(self.ticks.gpa);
+        }
+
+        fn markUnseen(map: *std.AutoHashMapUnmanaged(u64, void), gpa: std.mem.Allocator, feats: []const u64) !bool {
+            var any_new = false;
+            for (feats) |f| {
+                if (!map.contains(f)) any_new = true;
+            }
+            if (!any_new) return false;
+            for (feats) |f| try map.put(gpa, f, {});
+            return true;
+        }
 
         fn visit(self: *@This(), parts: []const u32) !void {
-            const make = dsv41_plan.Make{};
+            const gpa = self.ticks.gpa;
+            var total: usize = 0;
+            for (parts) |w| total += w;
             if (self.drafting) {
+                var feats: [64]u64 = undefined;
+                var nf: usize = 0;
+                feats[nf] = featKey(0, self.di, parts.len, total, 0);
+                nf += 1;
+                var wmask: u32 = 0;
+                for (parts) |w| {
+                    const bit = @as(u32, 1) << @intCast(w);
+                    if ((wmask & bit) == 0) {
+                        wmask |= bit;
+                        feats[nf] = featKey(1, self.di, total, w, 0);
+                        nf += 1;
+                        feats[nf] = featKey(2, self.di, parts.len, w, 0);
+                        nf += 1;
+                    }
+                }
+                if (parts.len >= 2 and parts.len <= 8) {
+                    for (0..parts[0]) |step| {
+                        var na: usize = 0;
+                        for (parts) |w| if (step < w) {
+                            na += 1;
+                        };
+                        feats[nf] = featKey(3, self.di, step, na, 0);
+                        nf += 1;
+                    }
+                }
+                if (!try markUnseen(&self.drf_feats, gpa, feats[0..nf])) return;
                 self.seen += 1;
-                return self.ticks.drafts(parts, self.at, make);
+                return self.ticks.drafts(parts, self.at, self.make);
             }
             // Non-increasing: the blocks lead. A tick with no block is a plain one.
             var k: usize = 0;
             while (k < parts.len and parts[k] >= 2) k += 1;
             if (k == 0) return;
-            self.seen += 1;
-            try self.ticks.forward(parts, self.at, make);
+            {
+                var feats: [64]u64 = undefined;
+                var nf: usize = 0;
+                const plain = parts.len - k;
+                feats[nf] = featKey(0, self.di, parts.len, total, 0);
+                nf += 1;
+                feats[nf] = featKey(1, self.di, parts.len, plain, 0);
+                nf += 1;
+                var wmask: u32 = 0;
+                for (parts) |w| {
+                    const bit = @as(u32, 1) << @intCast(w);
+                    if ((wmask & bit) == 0) {
+                        wmask |= bit;
+                        feats[nf] = featKey(2, self.di, total, w, 0);
+                        nf += 1;
+                        feats[nf] = featKey(3, self.di, parts.len, w, 0);
+                        nf += 1;
+                    }
+                }
+                if (try markUnseen(&self.fwd_feats, gpa, feats[0..nf])) {
+                    self.seen += 1;
+                    try self.ticks.forward(parts, self.at, self.make);
+                }
+            }
             var accepteds: [16]usize = undefined;
             // Every block keeping up to the same count of drafts, then counts that differ by block.
             for (0..parts[0] + 2) |pattern| {
-                for (accepteds[0..k], parts[0..k], 0..) |*acc, w, i| acc.* = if (pattern < parts[0]) @min(w - 1, pattern) else (i + pattern) % w;
-                try self.ticks.finish(parts[0..k], accepteds[0..k], self.at, make);
+                var total_kept: usize = 0;
+                var any_trimmed = false;
+                var all_trimmed = true;
+                for (accepteds[0..k], parts[0..k], 0..) |*acc, w, i| {
+                    acc.* = if (pattern < parts[0]) @min(w - 1, pattern) else (i + pattern) % w;
+                    const keep = acc.* + 1;
+                    total_kept += keep;
+                    if (keep < w) any_trimmed = true else all_trimmed = false;
+                }
+                var feats: [24]u64 = undefined;
+                var nf: usize = 0;
+                feats[nf] = featKey(0, self.di, k, total_kept, 0);
+                nf += 1;
+                feats[nf] = featKey(1, self.di, k, @intFromBool(any_trimmed), @intFromBool(all_trimmed));
+                nf += 1;
+                for (parts[0..k], accepteds[0..k]) |w, acc| {
+                    const f = featKey(2, self.di, total_kept, w, acc + 1);
+                    var dup = false;
+                    for (feats[2..nf]) |prev| if (prev == f) {
+                        dup = true;
+                        break;
+                    };
+                    if (!dup) {
+                        feats[nf] = f;
+                        nf += 1;
+                    }
+                }
+                if (try markUnseen(&self.fin_feats, gpa, feats[0..nf])) {
+                    self.seen += 1;
+                    try self.ticks.finish(parts[0..k], accepteds[0..k], self.at, self.make);
+                }
             }
         }
 
@@ -166,8 +339,9 @@ test "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans co
         fn all(self: *@This(), joined: usize) !void {
             self.ticks.joined = joined;
             var buf: [16]u32 = undefined;
-            for (self.ticks.depths(true)) |depth| {
+            for (self.ticks.depths(true), 0..) |depth, di| {
                 self.at = depth orelse continue;
+                self.di = @intCast(di);
                 self.drafting = false;
                 for (2..@min(joined, 17)) |n| try eachSplit(n, joined, @intCast(self.ticks.blockMax()), &buf, 0, self);
                 self.drafting = true;
@@ -175,7 +349,8 @@ test "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans co
             }
         }
     };
-    var every: Every = .{ .ticks = .{ .m = m, .gpa = testing.allocator, .reach = p.reach, .joined = p.joined } };
+    var every: Every = .{ .ticks = .{ .m = m, .gpa = testing.allocator, .reach = p.reach, .joined = p.joined }, .make = dedup_make };
+    defer every.deinit();
     core.dry_makes = true;
     defer core.dry_makes = false;
     // The fewest rows a streamed load joins, then the load's own: at each, what `covering` (which `makeGroupPipelines`
@@ -183,10 +358,10 @@ test "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans co
     for ([_]usize{ 3, 4, 5, 6, 7, p.joined }) |joined| {
         if (joined > p.joined) continue;
         var pass: dsv41_plan.GroupTicks = .{ .m = m, .gpa = testing.allocator, .reach = p.reach, .joined = joined };
-        try pass.covering(dsv41_plan.Make{});
+        try pass.covering(dedup_make);
         const made = core.pipelines;
         const seen = every.seen;
-        try pass.widest(dsv41_plan.Make{});
+        try pass.widest(dedup_make);
         try every.all(joined);
         try testing.expect(every.seen > seen);
         errdefer std.debug.print("dsv41 plans: at {d} joined rows {d} ticks made {d} pipelines the load's pass left\n", .{ joined, every.seen - seen, core.pipelines - made });
