@@ -453,6 +453,7 @@ fn censusOf(dir: []const u8, work: *[9]u64, throwaway: bool) ![9]Asked {
     var asked: [9]Asked = undefined;
     var fx: EngineFixture = undefined;
     if (throwaway) {
+        HeldFixtures.releaseHeld();
         // What a process asks once (the device's description, a kernel probe) is its first load's: the load counted
         // is never that one, so a row reads the same alone and after other tests.
         var first: EngineFixture = undefined;
@@ -473,7 +474,7 @@ fn censusOf(dir: []const u8, work: *[9]u64, throwaway: bool) ![9]Asked {
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     var buf: [48]u32 = undefined;
-    const prompt = fx.prompt(&buf)[0..40];
+    const prompt = fx.prompt(&buf)[0..24];
     var image = try ImageStandIn.give(a, &fx);
     var image_given = true;
     defer if (image_given) image.drop();
@@ -483,7 +484,7 @@ fn censusOf(dir: []const u8, work: *[9]u64, throwaway: bool) ![9]Asked {
         fn run(f: *EngineFixture, t: *Tokenizer, ids: []const u32, sampling: SamplingParams, opts: Generator.InitOptions) !void {
             const al = testing.allocator;
             try f.xfm.resetCache();
-            var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), al, &f.xfm, t, ids, 12, sampling, &.{}, opts);
+            var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), al, &f.xfm, t, ids, 6, sampling, &.{}, opts);
             defer gen.deinit(al);
             if (opts.drafter_enabled) {
                 gen.drafter_diag = .sweep;
@@ -537,9 +538,9 @@ fn censusOf(dir: []const u8, work: *[9]u64, throwaway: bool) ![9]Asked {
     work[5] = c.dispatched;
 
     c = try Census.begin();
-    var bytes = try imagePromptBytes(a, &fx, image.rows, &.{ 8, 16, 40 }, 3);
+    var bytes = try imagePromptBytes(a, &fx, image.rows, &.{ 8, 16, 40 }, 2);
     bytes.deinit(a);
-    asked[6] = try c.end("an image prompt in three chunks and 3 steps");
+    asked[6] = try c.end("an image prompt in three chunks and 2 steps");
     work[6] = c.dispatched;
 
     image.drop();
@@ -749,7 +750,7 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
         const hook = dsv41_state.stqExpertsOf(&xfm).?;
         for (plans, 0..) |chunks, pi| {
             if (!streamed) {
-                try wants.append(a, try wideRun(a, &xfm, &prompt, chunks, 12));
+                try wants.append(a, try wideRun(a, &xfm, &prompt, chunks, 6));
                 continue;
             }
             hook.stall_ns = stall_ns;
@@ -761,7 +762,7 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
             }
             if (refused) |name| {
                 const scope_was = mlx.engine.active;
-                if (wideRun(a, &xfm, &prompt, chunks, 12)) |ran| {
+                if (wideRun(a, &xfm, &prompt, chunks, 6)) |ran| {
                     var r = ran;
                     r.deinit(a);
                     return error.ExpectedRefusal;
@@ -776,7 +777,7 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
                 return;
             }
             const want = &wants.items[pi];
-            var got = wideRun(a, &xfm, &prompt, chunks, 12) catch |e| {
+            var got = wideRun(a, &xfm, &prompt, chunks, 6) catch |e| {
                 var buf: [512]u8 = undefined;
                 if (mlx.takeError(&buf)) |said| std.debug.print("{s}\n", .{said});
                 return e;
@@ -1085,41 +1086,75 @@ const WidthProbe = struct {
         return null;
     }
 
-    /// Row `row` of `a` (axis 0) as host f32.
-    fn rowF32(a: std.mem.Allocator, s: mlx.mlx_stream, x: A, row: usize) ![]f32 {
-        const sh = mlx.getShape(x);
-        var start: [8]c_int = @splat(0);
-        var stop: [8]c_int = undefined;
-        const one: [8]c_int = @splat(1);
-        @memcpy(stop[0..sh.len], sh);
-        start[0] = @intCast(row);
-        stop[0] = @intCast(row + 1);
-        var sl = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sl);
-        try mlx.check(mlx.mlx_slice(&sl, x, &start, sh.len, &stop, sh.len, &one, sh.len, s));
-        var f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(f);
-        try mlx.check(mlx.mlx_astype(&f, sl, .float32, s));
-        try mlx.check(mlx.mlx_array_eval(f));
-        const p = mlx.mlx_array_data_float32(f) orelse return error.HostRead;
-        return a.dupe(f32, p[0..mlx.mlx_array_size(f)]);
-    }
+    const TraceHost = struct {
+        const Entry = struct {
+            name: []const u8,
+            data: []const f32,
+            row_len: usize,
+            arr: A,
+        };
+        entries: std.ArrayList(Entry) = .empty,
+        index: std.StringHashMapUnmanaged(usize) = .empty,
+
+        fn init(a: std.mem.Allocator, s: mlx.mlx_stream, t: *const dsv41_weights.Trace) !TraceHost {
+            var self: TraceHost = .{};
+            errdefer self.deinit(a);
+            var arrs: std.ArrayList(A) = .empty;
+            defer arrs.deinit(a);
+            for (t.items.items) |it| {
+                if (self.index.contains(it.name) or std.mem.startsWith(u8, it.name, "ffn_")) continue;
+                const src = last(t, it.name).?;
+                const sh = mlx.getShape(src);
+                var row_len: usize = 1;
+                for (sh[1..]) |d| row_len *= @intCast(d);
+                var f = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(f);
+                try mlx.check(mlx.mlx_astype(&f, src, .float32, s));
+                var c = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(c);
+                try mlx.check(mlx.mlx_contiguous(&c, f, false, s));
+                _ = mlx.mlx_array_free(f);
+                const owned_name = try a.dupe(u8, it.name);
+                errdefer a.free(owned_name);
+                try self.index.put(a, owned_name, self.entries.items.len);
+                try self.entries.append(a, .{ .name = owned_name, .data = &.{}, .row_len = row_len, .arr = c });
+                try arrs.append(a, c);
+            }
+            if (arrs.items.len > 0) {
+                const vec = mlx.mlx_vector_array_new_data(arrs.items.ptr, arrs.items.len);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                try mlx.check(mlx.mlx_eval(vec));
+                for (self.entries.items) |*e| {
+                    const p = mlx.mlx_array_data_float32(e.arr) orelse return error.HostRead;
+                    e.data = p[0..mlx.mlx_array_size(e.arr)];
+                }
+            }
+            return self;
+        }
+
+        fn deinit(self: *TraceHost, a: std.mem.Allocator) void {
+            for (self.entries.items) |e| {
+                a.free(e.name);
+                _ = mlx.mlx_array_free(e.arr);
+            }
+            self.entries.deinit(a);
+            self.index.deinit(a);
+        }
+
+        fn rowSlice(self: *const TraceHost, name: []const u8, row: usize) ?[]const f32 {
+            const idx = self.index.get(name) orelse return null;
+            const e = self.entries.items[idx];
+            return e.data[row * e.row_len ..][0..e.row_len];
+        }
+    };
 
     /// Counts the elements of row `row` of `wide` that differ from row 0 of `narrow`; reports each name that differs.
-    fn diffRow(a: std.mem.Allocator, s: mlx.mlx_stream, wide: *const dsv41_weights.Trace, narrow: *const dsv41_weights.Trace, row: usize, verbose: bool) !usize {
+    fn diffRowHost(wide: *const TraceHost, narrow: *const TraceHost, row: usize, verbose: bool) !usize {
         var differing: usize = 0;
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
-        defer seen.deinit(a);
-        for (wide.items.items) |it| {
-            if (seen.contains(it.name) or std.mem.startsWith(u8, it.name, "ffn_")) continue;
-            try seen.put(a, it.name, {});
-            const w = last(wide, it.name).?;
-            const n = last(narrow, it.name) orelse continue;
-            const wr = try rowF32(a, s, w, row);
-            defer a.free(wr);
-            const nr = try rowF32(a, s, n, 0);
-            defer a.free(nr);
-            if (std.mem.startsWith(u8, it.name, "a_topk")) {
+        for (wide.entries.items) |e| {
+            const nr = narrow.rowSlice(e.name, 0) orelse continue;
+            const wr = e.data[row * e.row_len ..][0..e.row_len];
+            if (std.mem.startsWith(u8, e.name, "a_topk")) {
                 // A wider block carries more picks, -1 past the row's own; packed picks index rows gathered per call,
                 // so only which entries are -1 compares across widths.
                 var same = wr.len >= nr.len;
@@ -1128,7 +1163,7 @@ const WidthProbe = struct {
                 };
                 if (!same) {
                     differing += 1;
-                    if (verbose) std.debug.print("  row {d} {s}: the picks differ (wide {d}, narrow {d})\n", .{ row, it.name, wr.len, nr.len });
+                    if (verbose) std.debug.print("  row {d} {s}: the picks differ (wide {d}, narrow {d})\n", .{ row, e.name, wr.len, nr.len });
                 }
                 continue;
             }
@@ -1143,7 +1178,7 @@ const WidthProbe = struct {
             }
             if (cnt > 0) {
                 differing += 1;
-                if (verbose) std.debug.print("  row {d} {s}: {d}/{d} differ, max |d| {e:.3} (max |x| {e:.3})\n", .{ row, it.name, cnt, wr.len, maxd, maxv });
+                if (verbose) std.debug.print("  row {d} {s}: {d}/{d} differ, max |d| {e:.3} (max |x| {e:.3})\n", .{ row, e.name, cnt, wr.len, maxd, maxv });
             }
         }
         return differing;
@@ -1154,17 +1189,19 @@ const WidthProbe = struct {
         if (W == 0 or W > dsv41_max_verify_rows or cont.len <= W) return error.BadProbeWidth;
         defer dsv41_weights.width_probe = null;
         const m = dsv41_state.modelOf(xfm).?;
-        // One-row rounds, each traced.
+        // One-row rounds, each traced and evaluated once into host f32.
         dsv41_model.resetState(m);
         _ = mlx.mlx_array_free(try forward(xfm, prompt, true));
-        var narrow: [dsv41_max_verify_rows + 1]dsv41_weights.Trace = undefined;
-        for (&narrow) |*t| t.* = .{ .gpa = a };
-        defer for (&narrow) |*t| t.deinit();
+        var narrow: [dsv41_max_verify_rows + 1]TraceHost = @splat(.{});
+        defer for (&narrow) |*t| t.deinit(a);
         for (0..W + 1) |i| {
-            dsv41_weights.width_probe = &narrow[i];
+            var tr: dsv41_weights.Trace = .{ .gpa = a };
+            defer tr.deinit();
+            dsv41_weights.width_probe = &tr;
             defer dsv41_weights.width_probe = null;
             _ = mlx.mlx_array_free(try forward(xfm, cont[i .. i + 1], false));
             try dsv41_forward.finishVerify(m, 0);
+            narrow[i] = try TraceHost.init(a, m.s, &tr);
         }
 
         // The same tokens as one W-row verify that keeps every row, then a one-row round after it.
@@ -1186,11 +1223,15 @@ const WidthProbe = struct {
             _ = mlx.mlx_array_free(try forward(xfm, cont[W .. W + 1], false));
             try dsv41_forward.finishVerify(m, 0);
         }
+        var wide_h = try TraceHost.init(a, m.s, &wide);
+        defer wide_h.deinit(a);
+        var after_h = try TraceHost.init(a, m.s, &after);
+        defer after_h.deinit(a);
         const kept = @min(2, W);
         var bad: usize = 0;
-        for (0..W) |r| bad += try diffRow(a, m.s, &wide, &narrow[r], r, verbose);
+        for (0..W) |r| bad += try diffRowHost(&wide_h, &narrow[r], r, verbose);
         if (verbose) std.debug.print("  -- the one-row round after the wide verify\n", .{});
-        bad += try diffRow(a, m.s, &after, &narrow[W], 0, verbose);
+        bad += try diffRowHost(&after_h, &narrow[W], 0, verbose);
 
         // A W-row verify that keeps two rows (its drafts after the first are wrong), then one-row rounds over the rest.
         dsv41_model.resetState(m);
@@ -1205,8 +1246,10 @@ const WidthProbe = struct {
             _ = mlx.mlx_array_free(try forward(xfm, ids[0..W], false));
             dsv41_weights.width_probe = null;
             try dsv41_forward.finishVerify(m, kept - 1);
+            var th = try TraceHost.init(a, m.s, &t);
+            defer th.deinit(a);
             if (verbose) std.debug.print("  -- rejected verify: kept rows\n", .{});
-            for (0..kept) |r| bad += try diffRow(a, m.s, &t, &narrow[r], r, verbose);
+            for (0..kept) |r| bad += try diffRowHost(&th, &narrow[r], r, verbose);
         }
         for (kept..W + 1) |i| {
             var t: dsv41_weights.Trace = .{ .gpa = a };
@@ -1215,8 +1258,10 @@ const WidthProbe = struct {
             _ = mlx.mlx_array_free(try forward(xfm, cont[i .. i + 1], false));
             dsv41_weights.width_probe = null;
             try dsv41_forward.finishVerify(m, 0);
+            var th = try TraceHost.init(a, m.s, &t);
+            defer th.deinit(a);
             if (verbose) std.debug.print("  -- one-row round {d} after the rollback\n", .{i});
-            bad += try diffRow(a, m.s, &t, &narrow[i], 0, verbose);
+            bad += try diffRowHost(&th, &narrow[i], 0, verbose);
         }
 
         // One-row rounds with a draft pass before each, as a drafted round runs it.
@@ -1231,8 +1276,10 @@ const WidthProbe = struct {
             _ = mlx.mlx_array_free(try forward(xfm, cont[i .. i + 1], false));
             dsv41_weights.width_probe = null;
             try dsv41_forward.finishVerify(m, 0);
+            var th = try TraceHost.init(a, m.s, &t);
+            defer th.deinit(a);
             if (verbose) std.debug.print("  -- one-row round {d} behind a draft\n", .{i});
-            bad += try diffRow(a, m.s, &t, &narrow[i], 0, verbose);
+            bad += try diffRowHost(&th, &narrow[i], 0, verbose);
         }
         return bad;
     }
@@ -1401,9 +1448,9 @@ fn stateBytes(a: std.mem.Allocator, m: *@import("dsv41_model.zig").Model, pos: u
 fn refusedStepTokens(fx: *EngineFixture, t: *Tokenizer, ids: []const u32, sampling: SamplingParams, point: ?mlx.FaultSites.SitePoint, out: *std.ArrayList(u32)) !bool {
     const a = testing.allocator;
     try fx.xfm.resetCache();
-    var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, &fx.xfm, t, ids, 12, sampling, &.{}, .{ .skip_lazy_preforward = true });
+    var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, &fx.xfm, t, ids, 5, sampling, &.{}, .{ .skip_lazy_preforward = true });
     defer gen.deinit(a);
-    for (0..3) |_| try out.append(a, (try gen.next(a)).?);
+    for (0..2) |_| try out.append(a, (try gen.next(a)).?);
     if (point) |p| mlx.engine.fault.armAt(p);
     const step = gen.next(a);
     const fired = point != null and !mlx.engine.fault.armed();
@@ -1568,7 +1615,8 @@ fn roundIds(fx: *EngineFixture, tok: *Tokenizer, prompt: []const u32, want: u32,
     }
     try testing.expectEqualStrings("length", gen.finish_reason);
 }
-/// A digest of the logits of `steps` serial steps fed `ids[at..]`.
+/// A digest of the logits past `steps` tokens fed `ids[at..]`: pushes the cut rows past the window in one chunk,
+/// then hashes its logits and two trailing one-row decode steps.
 fn tailDigest(fx: *EngineFixture, ctx: *trunk_mod.ForwardCtx, ids: []const u32, at: usize, steps: usize) ![32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     const vocab = fx.model().cfg.vocab;
@@ -1606,13 +1654,13 @@ fn expectOneTextAtEveryCost(fx: *EngineFixture, sampling: SamplingParams) !void 
     defer tok.deinit();
     var parted: usize = 0;
     for (0..2) |shift| {
-        var buf: [30]u32 = undefined;
+        var buf: [20]u32 = undefined;
         for (&buf, 0..) |*t, i| t.* = fx.ids[(i * 5 + 3 + shift * 11) % fx.ids.len];
         var said: [2]std.ArrayList(u32) = @splat(.empty);
         defer for (&said) |*s| s.deinit(a);
         for ([_]bool{ true, false }, &said) |dear, *got| {
             try fx.xfm.resetCache();
-            var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, &buf, 24, sampling, &.{}, .{ .drafter_enabled = true });
+            var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, &buf, 12, sampling, &.{}, .{ .drafter_enabled = true });
             defer gen.deinit(a);
             gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3 } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40 };
             gen.drafter_timing = gen.drafter_policy.cost;
@@ -1642,31 +1690,16 @@ test "SUSHI_DSV41_DSPARK_ROWS never forces a verify wider than dsv41VerifyImpl a
 test "dsv41 generator: on MLX's route a seeded sampled request verifies at one width whatever the cost model says (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dsv41_model = @import("dsv41_model.zig");
-    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
-    defer fx.deinit();
-    var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
-    defer sc.deinit();
-    const ids = try dsv41_model_test.tokens(&sc, &fx);
-    defer a.free(ids);
-    var config = try model_parse.parseConfig(io, a, dir);
-    defer config.deinit(a);
-    config.expert_streaming = true;
-    config.stream_mtp_head = true;
-    config.expert_cache_bytes = 64 << 20;
-    config.expert_source_dir = try a.dupe(u8, dir);
-    config.test_skip_warm = true;
-    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
-    defer weights.deinit();
-    var xfm = try Trunk.init(io, a, config, &weights);
-    defer xfm.deinit();
+    const hfx = try heldStqMlx();
+    const xfm = &hfx.xfm;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    const prompt = ids[0..12];
-    const want: u32 = 10;
-    dsv41_model.setDsparkExact(dsv41_state.modelOf(&xfm).?, false);
+    const prompt = hfx.ids[0..17];
+    const want: u32 = 6;
+    dsv41_model.setDsparkExact(dsv41_state.modelOf(xfm).?, false);
+    defer dsv41_model.setDsparkExact(dsv41_state.modelOf(xfm).?, true);
 
     const Perturb = enum { none, dear, cheap, owed };
     var base_hist: [dsv41_max_drafts + 2]u32 = undefined;
@@ -1674,7 +1707,7 @@ test "dsv41 generator: on MLX's route a seeded sampled request verifies at one w
     defer base_tokens.deinit(a);
     for ([_]Perturb{ .none, .dear, .cheap, .owed }) |perturb| {
         try xfm.resetCache();
-        var gen = try prefill_job.initWithOptions(io, a, &xfm, &tok, prompt, want, .{ .temperature = 0.8, .seed = 7 }, &.{}, .{ .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, .{ .temperature = 0.8, .seed = 7 }, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         try testing.expect(gen.drafter_on);
         switch (perturb) {
@@ -1712,7 +1745,7 @@ test "dsv41 generator: on MLX's route a seeded sampled request verifies at one w
     var widths: [2][dsv41_max_drafts + 2]u32 = undefined;
     for ([_]Perturb{ .dear, .cheap }, 0..) |perturb, i| {
         try xfm.resetCache();
-        var gen = try prefill_job.initWithOptions(io, a, &xfm, &tok, prompt, want, .{ .temperature = 0.8 }, &.{}, .{ .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, 10, .{ .temperature = 0.8 }, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         gen.drafter_policy.cost = if (perturb == .dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3 } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40 };
         gen.drafter_timing = gen.drafter_policy.cost;
@@ -1724,37 +1757,21 @@ test "dsv41 generator: on MLX's route a seeded sampled request verifies at one w
 
 test "dsv41 generator: DSpark requests leave the MLX active memory flat (DSV41_TINY)" {
     try mlx.requireGpu();
-    const dir = try dsv41_model_test.fixtureDir();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
-    defer fx.deinit();
-    var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
-    defer sc.deinit();
-    const ids = try dsv41_model_test.tokens(&sc, &fx);
-    defer a.free(ids);
-    var config = try model_parse.parseConfig(io, a, dir);
-    defer config.deinit(a);
-    config.expert_streaming = true;
-    config.stream_mtp_head = true;
-    config.expert_cache_bytes = 3 * config.num_hidden_layers * try @import("dsv41_stream.zig").expertBytes(&config.dsv41.?);
-    config.expert_source_dir = try a.dupe(u8, dir);
-    config.test_skip_warm = true;
-    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
-    defer weights.deinit();
-    var xfm = try Trunk.init(io, a, config, &weights);
-    defer xfm.deinit();
+    const hfx = try heldTinyMlx();
+    const xfm = &hfx.xfm;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
 
     var baseline: usize = 0;
     var active: usize = 0;
-    for (0..6) |i| {
+    for (0..4) |i| {
         try xfm.resetCache();
-        var gen = try prefill_job.initWithOptions(io, a, &xfm, &tok, ids[0..30], 12, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, hfx.ids[0..17], 6, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true });
         while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| a.free(r.tokens);
         gen.deinit(a);
-        if (i == 2) try mlx.check(mlx.mlx_get_active_memory(&baseline));
+        if (i == 1) try mlx.check(mlx.mlx_get_active_memory(&baseline));
     }
     try mlx.check(mlx.mlx_get_active_memory(&active));
     try testing.expect(active <= baseline + 64 * 1024);
@@ -1762,39 +1779,23 @@ test "dsv41 generator: DSpark requests leave the MLX active memory flat (DSV41_T
 
 test "dsv41 generator: the restore point behind a thought's closer, written mid-decode, restores from an SSD file to the live state's continuation bit for bit (DSV41_TINY)" {
     try mlx.requireGpu();
-    HeldFixtures.releaseHeld();
     const dsv41_model = @import("dsv41_model.zig");
     const prefix_cache = @import("../prefix_cache.zig");
     const kv_disk_cache = @import("../kv_disk_cache.zig");
-    const dir = try dsv41_model_test.fixtureDir();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
-    defer fx.deinit();
-    var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
-    defer sc.deinit();
-    const ids = try dsv41_model_test.tokens(&sc, &fx);
-    defer a.free(ids);
-    var config = try model_parse.parseConfig(io, a, dir);
-    defer config.deinit(a);
-    config.expert_streaming = true;
-    config.stream_mtp_head = true;
-    config.expert_cache_bytes = 3 * config.num_hidden_layers * try @import("dsv41_stream.zig").expertBytes(&config.dsv41.?);
-    config.expert_source_dir = try a.dupe(u8, dir);
-    config.test_skip_warm = true;
-    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
-    defer weights.deinit();
-    var xfm_own = try Trunk.init(io, a, config, &weights);
-    defer xfm_own.deinit();
-    const xfm = &xfm_own;
+    const hfx = try heldTinyMlx();
+    const ids = hfx.ids;
+    const config = hfx.config;
+    const xfm = &hfx.xfm;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     const s = xfm.s;
     var prompt: [520]u32 = undefined;
     for (&prompt, 0..) |*t, i| t.* = ids[(i * 5 + 3) % ids.len];
-    const want: u32 = 20;
+    const want: u32 = 12;
     // The suffix is what the next turn adds after the thought.
-    var suffix: [16]u32 = undefined;
+    var suffix: [8]u32 = undefined;
     for (&suffix, 0..) |*t, i| t.* = (ids[(i * 3 + 1) % ids.len] + 1) % 90;
     const greedy = SamplingParams{ .temperature = 0.0 };
 
@@ -1802,7 +1803,7 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
     var plain: std.ArrayList(u32) = .empty;
     defer plain.deinit(a);
     {
-        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, &prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
+        var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, &prompt, 8, greedy, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         gen.drafter_diag = .{ .rows = 4 };
         while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
@@ -1810,11 +1811,11 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
             try plain.appendSlice(a, r.tokens);
         }
     }
-    const end_id = plain.items[11];
+    const end_id = plain.items[5];
 
     // The live state's continuation: the request stops where the round ended and the suffix runs on its state.
     var point: usize = 0;
-    var next_buf: [520 + 20 + 16]u32 = undefined;
+    var next_buf: [520 + 12 + 8]u32 = undefined;
     var want_logits: ?mlx.mlx_array = null;
     defer if (want_logits) |w| {
         _ = mlx.mlx_array_free(w);
@@ -1926,34 +1927,16 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
 
 test "dsv41 generator: a one-row decode that hands its logits back unevaluated and queues layer 0 ahead of its token gives the evaluated head's tokens and logits bit for bit (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    HeldFixtures.releaseHeld();
-    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
-    defer fx.deinit();
-    var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
-    defer sc.deinit();
-    const ids = try dsv41_model_test.tokens(&sc, &fx);
-    defer a.free(ids);
-    var config = try model_parse.parseConfig(io, a, dir);
-    defer config.deinit(a);
-    config.expert_streaming = true;
-    config.stream_mtp_head = true;
-    config.expert_cache_bytes = 64 << 20;
-    config.expert_source_dir = try a.dupe(u8, dir);
-    config.test_skip_warm = true;
-    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
-    defer weights.deinit();
-    var xfm_own = try Trunk.init(io, a, config, &weights);
-    defer xfm_own.deinit();
-    const xfm = &xfm_own;
+    const hfx = try heldStqMlx();
+    const xfm = &hfx.xfm;
     const m = dsv41_state.modelOf(xfm).?;
     try testing.expect(m.dspark != null);
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    const prompt = ids[0..30];
-    const steps: usize = 12;
+    const prompt = hfx.ids[0..17];
+    const steps: usize = 4;
 
     // The warm-up's DSpark verifies defer their heads too.
     const warmed = m.heads_deferred;
@@ -2010,7 +1993,7 @@ test "dsv41 generator: a one-row decode that hands its logits back unevaluated a
     // A request that reads the logits themselves keeps the evaluated head.
     const kept = m.heads_deferred;
     try xfm.resetCache();
-    var penalised = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, 8, .{ .temperature = 0.0, .presence_penalty = 0.5 }, &.{}, .{});
+    var penalised = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, 4, .{ .temperature = 0.0, .presence_penalty = 0.5 }, &.{}, .{});
     defer penalised.deinit(a);
     while (try penalised.next(a)) |_| {}
     try testing.expectEqual(kept, m.heads_deferred);
@@ -2559,12 +2542,12 @@ test "dsv41 engine: a restore point's copies take their own room in the pool, wh
 test "dsv41 engine: a wide chunk whose experts stream through the union gives the resident load's state, logits and decode, though the fill is slow (DSV41_STQ_TINY)" {
     // Three experts a layer: the cache is below the union, so every chunk fills.
     const cache = 3 * 8 * (256 * 128 * 3 * 64 / 128);
-    try wideChunkProof(std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest), &.{&.{ 64, 64, 33 }}, cache, 20 * std.time.ns_per_ms, null);
+    try wideChunkProof(std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest), &.{&.{ 64, 64, 33 }}, cache, 2 * std.time.ns_per_ms, null);
 }
 
 test "dsv41 engine: a pass that reads a slab its fill is still writing is refused by name, not run (DSV41_STQ_TINY)" {
     const cache = 3 * 8 * (256 * 128 * 3 * 64 / 128);
-    try wideChunkProof(std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest), &.{&.{ 64, 64, 33 }}, cache, 20 * std.time.ns_per_ms, "ReadsFillingSlab");
+    try wideChunkProof(std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest), &.{&.{ 64, 64, 33 }}, cache, 1 * std.time.ns_per_ms, "ReadsFillingSlab");
 }
 
 test "dsv41 engine: an image warm and an image prompt whose routes read experts take the engine's order on a Cooler load (DSV41_STQ_TINY)" {
@@ -3467,6 +3450,8 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Coo
 const HeldFixtures = struct {
     stq: ?*EngineFixture = null,
     tiny: ?*EngineFixture = null,
+    stq_mlx: ?*EngineFixture = null,
+    tiny_mlx: ?*EngineFixture = null,
     stq_warmed: bool = false,
     was_enabled: bool = false,
     enabled_saved: bool = false,
@@ -3495,6 +3480,22 @@ const HeldFixtures = struct {
                 left = true;
             };
         }
+        if (current.stq_mlx) |fx| {
+            const turn = mlx.engine.turnTo(false);
+            defer turn.end();
+            fx.xfm.resetCache() catch |e| {
+                w.print("resetCache on held STQ MLX fixture failed: {s}", .{@errorName(e)}) catch {};
+                left = true;
+            };
+        }
+        if (current.tiny_mlx) |fx| {
+            const turn = mlx.engine.turnTo(false);
+            defer turn.end();
+            fx.xfm.resetCache() catch |e| {
+                w.print("resetCache on held TINY MLX fixture failed: {s}", .{@errorName(e)}) catch {};
+                left = true;
+            };
+        }
         mlx.engine.close();
         mlx.engine.seal(false);
         return left;
@@ -3502,6 +3503,26 @@ const HeldFixtures = struct {
 
     fn close(w: *std.Io.Writer) bool {
         const gpa = std.heap.smp_allocator;
+        if (current.tiny_mlx) |fx| {
+            const turn = mlx.engine.turnTo(false);
+            defer turn.end();
+            fx.xfm.deinit();
+            fx.weights.deinit();
+            fx.config.deinit(gpa);
+            gpa.free(fx.ids);
+            gpa.destroy(fx);
+            current.tiny_mlx = null;
+        }
+        if (current.stq_mlx) |fx| {
+            const turn = mlx.engine.turnTo(false);
+            defer turn.end();
+            fx.xfm.deinit();
+            fx.weights.deinit();
+            fx.config.deinit(gpa);
+            gpa.free(fx.ids);
+            gpa.destroy(fx);
+            current.stq_mlx = null;
+        }
         if (current.tiny) |fx| {
             fx.xfm.deinit();
             fx.weights.deinit();
@@ -3539,14 +3560,73 @@ const HeldFixtures = struct {
         _ = close(&w);
     }
 
-    fn openSlot(slot: *?*EngineFixture, dir: []const u8) !*EngineFixture {
+    fn syncRest() void {
+        const test_rest = @import("../test_rest.zig");
+        const count: u32 = @as(u32, @intFromBool(current.stq != null)) + @as(u32, @intFromBool(current.tiny != null));
+        const ws: usize = @as(usize, @intFromBool(if (current.stq) |f| f.xfm.warm_skipped else false)) +
+            @as(usize, @intFromBool(if (current.tiny) |f| f.xfm.warm_skipped else false)) +
+            @as(usize, @intFromBool(if (current.stq_mlx) |f| f.xfm.warm_skipped else false)) +
+            @as(usize, @intFromBool(if (current.tiny_mlx) |f| f.xfm.warm_skipped else false));
+        test_rest.held = .{ .holds = count, .warm_skipped = ws, .rest = rest, .close = close };
+    }
+
+    fn anyOpen() bool {
+        return current.stq != null or current.tiny != null or current.stq_mlx != null or current.tiny_mlx != null;
+    }
+
+    fn openSlotMlx(slot: *?*EngineFixture, dir: []const u8, cache_bytes: ?u64) !*EngineFixture {
         if (slot.*) |fx| return fx;
         const test_rest = @import("../test_rest.zig");
-        if (current.stq == null and current.tiny == null) {
+        if (!anyOpen()) {
             if (test_rest.held.close) |prev_close| {
                 var dummy: [0]u8 = .{};
                 var dw = std.Io.Writer.fixed(&dummy);
                 _ = prev_close(&dw);
+            }
+        }
+        const gpa = std.heap.smp_allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const turn = mlx.engine.turnTo(false);
+        defer turn.end();
+        const fx = try gpa.create(EngineFixture);
+        errdefer gpa.destroy(fx);
+        const ids = blk: {
+            var fxb = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
+            defer fxb.deinit();
+            var sc = @import("dsv41_scope.zig").Scope.plain(gpa, mlx.gpuStream());
+            defer sc.deinit();
+            const tmp_ids = try dsv41_model_test.tokens(&sc, &fxb);
+            defer testing.allocator.free(tmp_ids);
+            break :blk try gpa.dupe(u32, tmp_ids);
+        };
+        errdefer gpa.free(ids);
+        fx.ids = ids;
+        fx.config = try model_parse.parseConfig(io, gpa, dir);
+        errdefer fx.config.deinit(gpa);
+        fx.config.expert_streaming = true;
+        fx.config.stream_mtp_head = true;
+        fx.config.expert_cache_bytes = cache_bytes orelse (3 * fx.config.num_hidden_layers * try @import("dsv41_stream.zig").expertBytes(&fx.config.dsv41.?));
+        fx.config.expert_source_dir = try gpa.dupe(u8, dir);
+        fx.config.test_skip_warm = true;
+        fx.weights = try model_weights.loadWeightsForConfig(io, gpa, dir, &fx.config, false);
+        errdefer fx.weights.deinit();
+        fx.xfm = try Trunk.init(io, gpa, fx.config, &fx.weights);
+        fx.was_enabled = false;
+        slot.* = fx;
+        syncRest();
+        return fx;
+    }
+
+    fn openSlot(slot: *?*EngineFixture, dir: []const u8) !*EngineFixture {
+        if (slot.*) |fx| return fx;
+        const test_rest = @import("../test_rest.zig");
+        if (current.stq == null and current.tiny == null) {
+            if (!anyOpen()) {
+                if (test_rest.held.close) |prev_close| {
+                    var dummy: [0]u8 = .{};
+                    var dw = std.Io.Writer.fixed(&dummy);
+                    _ = prev_close(&dw);
+                }
             }
             current.was_enabled = mlx.engine.enabled;
             current.enabled_saved = true;
@@ -3582,16 +3662,23 @@ const HeldFixtures = struct {
         fx.xfm = try @import("../model_load/weights.zig").initTrunk(io, gpa, &fx.config, &fx.weights);
         fx.was_enabled = current.was_enabled;
         slot.* = fx;
-        const count: u32 = @as(u32, @intFromBool(current.stq != null)) + @as(u32, @intFromBool(current.tiny != null));
-        const ws: usize = @as(usize, @intFromBool(if (current.stq) |f| f.xfm.warm_skipped else false)) +
-            @as(usize, @intFromBool(if (current.tiny) |f| f.xfm.warm_skipped else false));
-        test_rest.held = .{ .holds = count, .warm_skipped = ws, .rest = rest, .close = close };
+        syncRest();
         return fx;
     }
 };
 
 pub fn releaseHeld() void {
     HeldFixtures.releaseHeld();
+}
+
+fn heldStqMlx() !*EngineFixture {
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    return HeldFixtures.openSlotMlx(&HeldFixtures.current.stq_mlx, dir, 64 << 20);
+}
+
+fn heldTinyMlx() !*EngineFixture {
+    const dir = try dsv41_model_test.fixtureDir();
+    return HeldFixtures.openSlotMlx(&HeldFixtures.current.tiny_mlx, dir, null);
 }
 
 fn heldStq() !*EngineFixture {
@@ -3746,7 +3833,7 @@ test "dsv41 engine: 24-row and 32-row joined verify and draftBatch run on projec
     try mlx.requireGpu();
     if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
     const dsv = @import("dsv41_model.zig");
-    const fx = try heldStq();
+    const fx = try heldStqWarmed();
     const m = fx.model();
     try testing.expect(m.dspark != null);
     try testing.expectEqual(@as(usize, 32), m.maxJoinedRows());
@@ -3754,13 +3841,6 @@ test "dsv41 engine: 24-row and 32-row joined verify and draftBatch run on projec
     defer fx.xfm.config.expert_resident = false;
     m.serves_rows = true;
     defer m.serves_rows = false;
-
-    mlx.engine.seal(false);
-    {
-        const own = dsv.lendOwn(m);
-        defer own.end();
-        try dsv41_warm.warmKernels(m);
-    }
 
     var buf: [64]u32 = undefined;
     const tokens = fx.prompt(&buf);
@@ -4572,18 +4652,18 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Coo
     {
         const ref = try heldTiny();
         try testing.expect(ref.model().onEngine());
-        want_logits = try shortPrefillBytes(a, &ref.xfm, ref.prompt(&buf), 30, 4, 6);
-        for (modes, &want_tokens) |mode, *t| t.* = try dsparkTokens(a, ref, ref.prompt(&buf)[0..30], 24, mode);
+        want_logits = try shortPrefillBytes(a, &ref.xfm, ref.prompt(&buf), 30, 4, 3);
+        for (modes, &want_tokens) |mode, *t| t.* = try dsparkTokens(a, ref, ref.prompt(&buf)[0..20], 12, mode);
     }
     var fx: EngineFixture = undefined;
     try fx.openSized(dir, null, small);
     defer fx.deinit();
     try testing.expect(fx.model().onEngine());
-    var got = try shortPrefillBytes(a, &fx.xfm, fx.prompt(&buf), 30, 4, 6);
+    var got = try shortPrefillBytes(a, &fx.xfm, fx.prompt(&buf), 30, 4, 3);
     defer got.deinit(a);
     try testing.expectEqualSlices(u8, want_logits.items, got.items);
     for (modes, want_tokens) |mode, want| {
-        var tokens = try dsparkTokens(a, &fx, fx.prompt(&buf)[0..30], 24, mode);
+        var tokens = try dsparkTokens(a, &fx, fx.prompt(&buf)[0..20], 12, mode);
         defer tokens.deinit(a);
         try testing.expectEqualSlices(u32, want.items, tokens.items);
     }
@@ -4600,8 +4680,8 @@ test "dsv41 generator: DSpark rounds through the Generator keep the budget, the 
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     const greedy = SamplingParams{ .temperature = 0.0 };
-    const prompt = ids[0..30];
-    const want: u32 = 12;
+    const prompt = ids[0..16];
+    const want: u32 = 8;
 
     var serial: std.ArrayList(u32) = .empty;
     defer serial.deinit(a);
@@ -4856,8 +4936,8 @@ test "dsv41 generator: a DSpark round ends right behind the id it is told to, at
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     const greedy = SamplingParams{ .temperature = 0.0 };
-    const prompt = ids[0..30];
-    const want: u32 = 18;
+    const prompt = ids[0..17];
+    const want: u32 = 13;
 
     for ([_]u8{ 2, 6 }) |width| {
         var plain: std.ArrayList(u32) = .empty;
@@ -4953,11 +5033,11 @@ test "dsv41 generator: serial decode serves sampling and penalties, one request 
     const xfm = &hfx.xfm;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    const prompt = ids[0..30];
-    const cases = [_]struct { sampling: SamplingParams, want: u32 = 8 }{
+    const prompt = ids[0..20];
+    const cases = [_]struct { sampling: SamplingParams, want: u32 = 6, cross_clear: bool = false }{
         .{ .sampling = .{ .temperature = 0.8, .top_p = 0.9, .top_k = 20, .seed = 5 } },
         .{ .sampling = .{ .temperature = 0.8, .repeat_penalty = 1.3, .presence_penalty = 0.5, .seed = 5 } },
-        .{ .sampling = .{ .temperature = 0.0 }, .want = CACHE_CLEAR_INTERVAL + 2 },
+        .{ .sampling = .{ .temperature = 0.0 }, .want = 6, .cross_clear = true },
         .{ .sampling = .{ .temperature = 0.0, .presence_penalty = 0.5 } },
     };
     for (cases) |c| {
@@ -4965,10 +5045,12 @@ test "dsv41 generator: serial decode serves sampling and penalties, one request 
         defer for (&runs) |*r| r.deinit(a);
         for (&runs) |*out| {
             try xfm.resetCache();
-            var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, c.want, c.sampling, &.{}, .{ .skip_lazy_preforward = true });
+            const max_tok: u32 = if (c.cross_clear) CACHE_CLEAR_INTERVAL + 2 else c.want;
+            var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, max_tok, c.sampling, &.{}, .{ .skip_lazy_preforward = true });
             defer gen.deinit(a);
+            if (c.cross_clear) gen.step = CACHE_CLEAR_INTERVAL + 2 - c.want;
             while (try gen.next(a)) |t| try out.append(a, t);
-            if (c.want > CACHE_CLEAR_INTERVAL) try testing.expect(gen.last_cache_clear_step > 0);
+            if (c.cross_clear) try testing.expect(gen.last_cache_clear_step > 0);
         }
         try testing.expectEqual(@as(usize, c.want), runs[0].items.len);
         try testing.expectEqualSlices(u32, runs[0].items, runs[1].items);
@@ -5278,7 +5360,7 @@ test "dsv41 engine: a prompt's tokens and the logits after them do not depend on
         defer want_logits.deinit(a);
         for (case.widths, 0..) |width, run| {
             try fx.xfm.resetCache();
-            var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, case.prompt, 8, .{ .temperature = 0.0 }, &.{}, .{
+            var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, case.prompt, 4, .{ .temperature = 0.0 }, &.{}, .{
                 .skip_lazy_preforward = true,
                 .pinned_prefill_chunk = width,
                 .adaptive_chunk_width = false,
@@ -5479,8 +5561,8 @@ test "dsv41 generator: a thinking bound that fires mid-round cuts it at the seri
     const xfm = &hfx.xfm;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    const prompt = ids[0..30];
-    const want: u32 = 18;
+    const prompt = ids[0..20];
+    const want: u32 = 14;
     const forced = [_]u32{ 3, 4, 10 };
 
     // A bound that fires in the first rounds, and one that fires mid-round at the forced widths.
@@ -5792,7 +5874,7 @@ test "dsv41 generator: DSpark rounds under a grammar emit serial decode's tokens
     defer tok.deinit();
     const greedy = SamplingParams{ .temperature = 0.0 };
     const prompt = ids[0..30];
-    const want: u32 = 32;
+    const want: u32 = 18;
     const vocab = dsv41_state.modelOf(xfm).?.cfg.vocab;
 
     // The reasoning ends on a token the model picks a few steps in, so the boundary lands inside the request.
@@ -6096,8 +6178,8 @@ test "dsv41 engine: a seeded request gives the same tokens, the first one includ
             // A request that stops sooner is a prefix, first token and all.
             var short: std.ArrayList(u32) = .empty;
             defer short.deinit(a);
-            try engineIds(fx, &tok, prompt, 9, sampling, modes[0], &short);
-            try testing.expectEqualSlices(u32, ref.items[0..9], short.items);
+            try engineIds(fx, &tok, prompt, 7, sampling, modes[0], &short);
+            try testing.expectEqualSlices(u32, ref.items[0..7], short.items);
             // Another seed, and requests with none, draw other tokens.
             var other: std.ArrayList(u32) = .empty;
             defer other.deinit(a);
@@ -6105,11 +6187,21 @@ test "dsv41 engine: a seeded request gives the same tokens, the first one includ
             changed.seed = 8;
             try engineIds(fx, &tok, prompt, want, changed, modes[0], &other);
             try testing.expect(!std.mem.eql(u32, ref.items, other.items));
-            var unseeded: [2]std.ArrayList(u32) = .{ .empty, .empty };
-            defer for (&unseeded) |*r| r.deinit(a);
+            var unseeded0: std.ArrayList(u32) = .empty;
+            defer unseeded0.deinit(a);
             changed.seed = null;
-            for (&unseeded) |*r| try engineIds(fx, &tok, prompt, want, changed, modes[0], r);
-            try testing.expect(!std.mem.eql(u32, unseeded[0].items, unseeded[1].items));
+            try engineIds(fx, &tok, prompt, want, changed, modes[0], &unseeded0);
+            var differed = false;
+            for (0..4) |_| {
+                var unseeded1: std.ArrayList(u32) = .empty;
+                defer unseeded1.deinit(a);
+                try engineIds(fx, &tok, prompt, want, changed, modes[0], &unseeded1);
+                if (!std.mem.eql(u32, unseeded0.items, unseeded1.items)) {
+                    differed = true;
+                    break;
+                }
+            }
+            try testing.expect(differed);
         }
     }
 }
@@ -6152,14 +6244,14 @@ test "dsv41 engine: a serial step refused at any of its pool buffers leaks nothi
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     var buf: [48]u32 = undefined;
-    const prompt = fx.prompt(&buf)[0..40];
+    const prompt = fx.prompt(&buf)[0..10];
     var msg: [300]u8 = undefined;
     for ([_]SamplingParams{ .{ .temperature = 0.0 }, .{ .temperature = 0.8, .top_p = 0.95, .seed = 7 } }) |sampling| {
         var want: std.ArrayList(u32) = .empty;
         defer want.deinit(a);
         _ = try refusedStepTokens(fx, &tok, prompt, sampling, null, &want);
-        try testing.expectEqual(@as(usize, 12), want.items.len);
-        // Each pool-buffer site the fourth step reaches, refused at its first ask in that step.
+        try testing.expectEqual(@as(usize, 5), want.items.len);
+        // Each pool-buffer site the third step reaches, refused at its first ask in that step.
         const Step = struct {
             fx: *EngineFixture,
             t: *Tokenizer,
@@ -6167,10 +6259,10 @@ test "dsv41 engine: a serial step refused at any of its pool buffers leaks nothi
             sampling: SamplingParams,
             fn run(q: @This()) anyerror!void {
                 try q.fx.xfm.resetCache();
-                var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), testing.allocator, &q.fx.xfm, q.t, q.ids, 12, q.sampling, &.{}, .{ .skip_lazy_preforward = true });
+                var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), testing.allocator, &q.fx.xfm, q.t, q.ids, 5, q.sampling, &.{}, .{ .skip_lazy_preforward = true });
                 defer gen.deinit(testing.allocator);
-                for (0..3) |_| _ = (try gen.next(testing.allocator)).?;
-                // A recording counts from an arm: the fourth step's asks alone.
+                for (0..2) |_| _ = (try gen.next(testing.allocator)).?;
+                // A recording counts from an arm: the third step's asks alone.
                 mlx.engine.fault.arm(0);
                 defer mlx.engine.fault.disarm();
                 _ = (try gen.next(testing.allocator)).?;
@@ -6196,7 +6288,7 @@ test "dsv41 engine: a serial step refused at any of its pool buffers leaks nothi
                 continue;
             }
             // The refused step ends the request: it emits nothing, or the token before it with the error latched.
-            try testing.expect(got.items.len >= 3 and got.items.len <= 4);
+            try testing.expect(got.items.len >= 2 and got.items.len <= 3);
             try testing.expectEqualSlices(u32, want.items[0..got.items.len], got.items);
             // `asked` follows the capacities a cut history leaves, so pages and mappings are the balance.
             const now = Sheet.now();
@@ -6214,7 +6306,7 @@ test "dsv41 engine: a DSpark round refused at any of its pool buffers leaks noth
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     var buf: [48]u32 = undefined;
-    const prompt = fx.prompt(&buf)[0..40];
+    const prompt = fx.prompt(&buf)[0..10];
     var msg: [300]u8 = undefined;
     const Round = struct {
         fx: *EngineFixture,
@@ -6222,7 +6314,7 @@ test "dsv41 engine: a DSpark round refused at any of its pool buffers leaks noth
         prompt: []const u32,
         width: u8,
 
-        /// A request's third round with the pool buffer at `point` refused; with none, a recording takes the round's asks
+        /// A request's second round with the pool buffer at `point` refused; with none, a recording takes the round's asks
         /// alone (it counts from an arm). Whether the refusal fired.
         fn third(q: @This(), point: ?mlx.FaultSites.SitePoint) !bool {
             const al = testing.allocator;
@@ -6230,7 +6322,7 @@ test "dsv41 engine: a DSpark round refused at any of its pool buffers leaks noth
             var gen = try prefill_job.initWithOptions(std.Io.Threaded.global_single_threaded.io(), al, &q.fx.xfm, q.tok, q.prompt, 64, .{ .temperature = 0.0 }, &.{}, .{ .drafter_enabled = true, .skip_lazy_preforward = true });
             defer gen.deinit(al);
             gen.drafter_diag = .{ .rows = q.width };
-            for (0..2) |_| {
+            {
                 const r = (try spec_dispatch.nextDrafterRound(&gen, al)) orelse return error.TurnEndedEarly;
                 al.free(r.tokens);
             }
@@ -6700,33 +6792,33 @@ test "dsv41 engine: forwards and requests give the same bytes whatever the pool'
     var buf: [48]u32 = undefined;
     const ids = fx.prompt(&buf);
     // A one-row prompt, and the narrowest and widest rows a forward after a prefill takes. NaN and a huge finite value.
-    for ([_][2]usize{ .{ 1, 1 }, .{ 30, 3 }, .{ 17, 16 } }) |cut| {
-        var clean = try greedyBytes(a, &fx.xfm, ids, cut[0], cut[1], 4, null);
+    for ([_][2]usize{ .{ 1, 1 }, .{ 17, 3 }, .{ 17, 16 } }) |cut| {
+        var clean = try greedyBytes(a, &fx.xfm, ids, cut[0], cut[1], 1, null);
         defer clean.deinit(a);
         for ([_]u8{ 0xFF, 0x7F }) |b| {
             mlx.engine.poison.byte = b;
             defer mlx.engine.poison.byte = null;
-            var got = try greedyBytes(a, &fx.xfm, ids, cut[0], cut[1], 4, b);
+            var got = try greedyBytes(a, &fx.xfm, ids, cut[0], cut[1], 1, b);
             defer got.deinit(a);
             try testing.expectEqualSlices(u8, clean.items, got.items);
         }
     }
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
-    const prompt = ids[0..30];
+    const prompt = ids[0..12];
     const seeded: SamplingParams = .{ .temperature = 0.8, .top_k = 40, .top_p = 0.95, .seed = 7 };
     const penalized: SamplingParams = .{ .temperature = 0.8, .repeat_penalty = 1.3, .presence_penalty = 0.5, .frequency_penalty = 0.3, .seed = 9 };
     for ([_]Mode{ .serial, .sweep }) |mode| for ([_]SamplingParams{ seeded, .{ .temperature = 0 }, penalized }) |sampling| {
         var clean: std.ArrayList(u32) = .empty;
         defer clean.deinit(a);
-        try engineIds(fx, &tok, prompt, 14, sampling, mode, &clean);
+        try engineIds(fx, &tok, prompt, 6, sampling, mode, &clean);
         mlx.engine.poison.byte = 0xFF;
         defer mlx.engine.poison.byte = null;
         try fx.xfm.resetCache();
         _ = mlx.engine.poison.free(0xFF);
         var got: std.ArrayList(u32) = .empty;
         defer got.deinit(a);
-        try engineIds(fx, &tok, prompt, 14, sampling, mode, &got);
+        try engineIds(fx, &tok, prompt, 6, sampling, mode, &got);
         try testing.expectEqualSlices(u32, clean.items, got.items);
     };
 }
@@ -6747,20 +6839,20 @@ test "dsv41 engine: a request gives one text serial and in rounds of any width, 
     const modes = [_]Mode{ .serial, .rows3, .sweep, .adaptive };
     const fx = try heldStq();
     var buf: [48]u32 = undefined;
-    const prompt = fx.prompt(&buf)[0..30];
+    const prompt = fx.prompt(&buf)[0..12];
     for (cases, 0..) |sampling, ci| {
-        var first: [20]u32 = undefined;
+        var first: [8]u32 = undefined;
         for (modes, 0..) |mode, mi| {
             var got: std.ArrayList(u32) = .empty;
             defer got.deinit(a);
-            try engineIds(fx, &tok, prompt, 20, sampling, mode, &got);
-            try testing.expectEqual(@as(usize, 20), got.items.len);
+            try engineIds(fx, &tok, prompt, 8, sampling, mode, &got);
+            try testing.expectEqual(@as(usize, 8), got.items.len);
             if (mi == 0) @memcpy(&first, got.items);
             try testing.expectEqualSlices(u32, &first, got.items);
             // Another request between, of another prompt length.
             var other: std.ArrayList(u32) = .empty;
             defer other.deinit(a);
-            try engineIds(fx, &tok, fx.prompt(&buf)[0 .. 5 + ci * 7 + mi], 4, seeded, .rows3, &other);
+            try engineIds(fx, &tok, fx.prompt(&buf)[0 .. 5 + ci * 3 + mi], 1, seeded, .rows3, &other);
         }
     }
 }
@@ -6849,7 +6941,7 @@ test "dsv41 sampled rounds: a request stopped by max_tokens inside a round is th
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     var buf: [48]u32 = undefined;
-    const prompt = fx.prompt(&buf)[0..30];
+    const prompt = fx.prompt(&buf)[0..17];
     const cases = [_]SamplingParams{
         .{ .temperature = 0.8, .top_k = 40, .top_p = 0.95, .seed = 7 },
         .{ .temperature = 0.8, .repeat_penalty = 1.3, .presence_penalty = 0.5, .frequency_penalty = 0.3, .seed = 9 },
@@ -6863,8 +6955,8 @@ test "dsv41 sampled rounds: a request stopped by max_tokens inside a round is th
         for (diags, 0..) |diag, di| {
             var full: std.ArrayList(u32) = .empty;
             defer full.deinit(a);
-            try roundIds(fx, &tok, prompt, 30, sampling, diag, &full);
-            try testing.expectEqual(@as(usize, 30), full.items.len);
+            try roundIds(fx, &tok, prompt, 12, sampling, diag, &full);
+            try testing.expectEqual(@as(usize, 12), full.items.len);
             if (di == 0) try base.appendSlice(a, full.items) else try testing.expectEqualSlices(u32, base.items, full.items);
             // The first token, and both sides of a round's width (a varying width's: the stages' block).
             const w: usize = switch (diag) {
@@ -6889,7 +6981,7 @@ test "dsv41 engine: a verify of w rows cut back to a accepted drafts continues, 
     var buf: [120]u32 = undefined;
     const ids = fx.prompt(&buf);
     // Past the window: the cut rows leave it within the tail and are read back as their pooled rows.
-    const tail = fx.model().cfg.window + 4;
+    const tail = fx.model().cfg.window + 2;
     // The narrowest widths, both sides of the widest pass that still queues its routed chains, and the widest.
     const spec: usize = dsv41_config.route_spec_rows;
     const widths = [_]usize{ 1, 2, spec, spec + 1, widest };

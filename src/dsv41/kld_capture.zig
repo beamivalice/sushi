@@ -1360,6 +1360,11 @@ const Recorder = struct {
     down: [][]f64,
     experts: usize,
     inter: usize,
+    record_sums: bool = true,
+    record_mlp: bool = true,
+    record_head: bool = true,
+    record_routes: bool = true,
+    record_down: bool = true,
 
     fn init(a: std.mem.Allocator, s: mlx.mlx_stream, dc: *const dsv_cfg.Config) !Recorder {
         const layers: usize = dc.layers;
@@ -1396,7 +1401,7 @@ const Recorder = struct {
 
     fn input(ctx: *anyopaque, layer: usize, kind: dsv.TapKind, x: A) anyerror!void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));
-        if (kind == .head_in) {
+        if (kind == .head_in and self.record_head) {
             var hsc = Scope.plain(self.a, self.s);
             defer hsc.deinit();
             const bytes = try hostBytes(self.a, self.s, try hsc.astype(x, .bfloat16));
@@ -1404,11 +1409,14 @@ const Recorder = struct {
             try self.head.appendSlice(self.a, bytes);
         }
         if (kind == .ffn_in or kind == .dspark_in) {
-            const bytes = try hostBytes(self.a, self.s, x);
-            defer self.a.free(bytes);
-            try (if (kind == .ffn_in) &self.mlp[layer] else &self.drafter_rows[layer]).appendSlice(self.a, bytes);
+            if (self.record_mlp) {
+                const bytes = try hostBytes(self.a, self.s, x);
+                defer self.a.free(bytes);
+                try (if (kind == .ffn_in) &self.mlp[layer] else &self.drafter_rows[layer]).appendSlice(self.a, bytes);
+            }
             if (kind == .dspark_in) return;
         }
+        if (!self.record_sums) return;
         var sc = Scope.plain(self.a, self.s);
         defer sc.deinit();
         const shape = mlx.getShape(x);
@@ -1426,15 +1434,24 @@ const Recorder = struct {
         for (0..groups) |g| for (0..rows) |r| {
             const row = host[(r * groups + g) * width ..][0..width];
             const acc = sums[g * width * width ..][0 .. width * width];
-            for (0..width) |i| for (0..width) |j| {
-                acc[i * width + j] += @as(f64, row[i]) * row[j];
-            };
+            for (0..width) |i| {
+                const ri: f64 = row[i];
+                const acc_row = acc[i * width ..][0..width];
+                for (i..width) |j| acc_row[j] += ri * row[j];
+            }
         };
+        for (0..groups) |g| {
+            const acc = sums[g * width * width ..][0 .. width * width];
+            for (0..width) |i| for (0..i) |j| {
+                acc[i * width + j] = acc[j * width + i];
+            };
+        }
         self.rows[layer][k] += rows;
     }
 
     fn routes(ctx: *anyopaque, layer: usize, idx: A, wts: A) anyerror!void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));
+        if (!self.record_routes) return;
         const ids = try hostBytes(self.a, self.s, idx);
         defer self.a.free(ids);
         for (0..ids.len / 4) |i| {
@@ -1448,6 +1465,7 @@ const Recorder = struct {
 
     fn expertAct(ctx: *anyopaque, layer: usize, act: A, ids: A) anyerror!void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));
+        if (!self.record_down) return;
         var sc = Scope.plain(self.a, self.s);
         defer sc.deinit();
         const x = try sc_mod.hostF32(try sc.contiguous(try sc.astype(act, .float32)));
@@ -1988,6 +2006,10 @@ test "deepseek_v41 layer-major capture: head rows are the head's input for every
 
     var rec = try Recorder.init(a, m.s, &m.cfg);
     defer rec.deinit();
+    rec.record_sums = false;
+    rec.record_mlp = false;
+    rec.record_routes = false;
+    rec.record_down = false;
     m.tap = rec.tap();
     defer m.tap = null;
     const want_logits = try windowMajorLogits(a, m, windows, 4);
@@ -2083,6 +2105,10 @@ test "deepseek_v41 layer-major capture on the composed op chains writes the imat
 
     var rec = try Recorder.init(a, m.s, &m.cfg);
     defer rec.deinit();
+    rec.record_sums = false;
+    rec.record_mlp = false;
+    rec.record_head = false;
+    rec.record_routes = false;
     m.tap = rec.tap();
     defer m.tap = null;
     const want_logits = try windowMajorLogits(a, m, windows, 4);
