@@ -607,9 +607,7 @@ fn getGemmNaxKernel() !mlx.mlx_fast_metal_kernel {
 fn gemmNaxSlot(dec: exl3.Decode, order: TileOrder) *?mlx.mlx_fast_metal_kernel {
     const ref = nax_reference_override and order == .pack;
     const slots = if (ref) &gemm_nax_ref_kernel else if (order == .tile_major) &gemm_nax_tm_kernel else &gemm_nax_kernel;
-    return switch (dec.codebook) {
-        inline else => |cb| &slots[kernel_src.slotRow(cb, false)][dec.window.index()],
-    };
+    return &slots[kernel_src.slotRow(dec.codebook, false)][dec.window.index()];
 }
 
 /// Whether the NAX GEMM kernel of `dec` and `order` is built and proven.
@@ -638,74 +636,52 @@ pub fn takeGemmNaxForTest(dec: exl3.Decode, order: TileOrder) TakenGemmNax {
 /// launch, so its proof would prove nothing: a kernel not yet proven there is refused, and the load proves it first
 /// (`prepareGemmNax`).
 fn getGemmNaxKernelFor(order: TileOrder, s: mlx.mlx_stream) !mlx.mlx_fast_metal_kernel {
-    @setEvalBranchQuota(100_000);
     const ref = nax_reference_override and order == .pack;
     const slots = if (ref) &gemm_nax_ref_kernel else if (order == .tile_major) &gemm_nax_tm_kernel else &gemm_nax_kernel;
-    switch (active_decode.codebook) {
-        inline else => |cb| switch (active_decode.window) {
-            inline else => |win| {
-                const unfolded = @import("builtin").is_test and kernel_src.foldScale(cb) != 1 and unfolded_for_test;
-                const slot = &slots[kernel_src.slotRow(cb, unfolded)][win.index()];
-                if (slot.*) |k| return k;
-                if (host_side.dry()) return error.Exl3KernelProofDry;
-                var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-                defer arena.deinit();
-                const alloc = arena.allocator();
-                const header = try kernel_src.withTableRows(alloc, cb, if (unfolded) kernel_src.naxHeaderUnfolded(cb, win) else kernel_src.naxHeader(cb, win));
-                const kernel = (if (ref)
-                    if (unfolded)
-                        buildNaxGemmKernel(src_f16.GEMM_NAX_REFERENCE_SOURCE, header, (try kernel_src.tableKernelName(alloc, cb, comptime "sushi_exl3_k4_gemm_nax_ref" ++ kernel_src.cbSuffix(cb) ++ "_unfolded" ++ kernel_src.winSuffix(win))).ptr, s)
-                    else
-                        buildNaxGemmKernel(src_f16.GEMM_NAX_REFERENCE_SOURCE, header, (try kernel_src.tableKernelName(alloc, cb, comptime "sushi_exl3_k4_gemm_nax_ref" ++ kernel_src.cbSuffix(cb) ++ kernel_src.winSuffix(win))).ptr, s)
-                else if (order == .tile_major)
-                    if (unfolded)
-                        buildNaxGemmKernel(src_f16.GEMM_NAX_TM_SOURCE, header, (try kernel_src.tableKernelName(alloc, cb, comptime "sushi_exl3_k4_gemm_nax_tm" ++ kernel_src.cbSuffix(cb) ++ "_unfolded" ++ kernel_src.winSuffix(win))).ptr, s)
-                    else
-                        buildNaxGemmKernel(src_f16.GEMM_NAX_TM_SOURCE, header, (try kernel_src.tableKernelName(alloc, cb, comptime "sushi_exl3_k4_gemm_nax_tm" ++ kernel_src.cbSuffix(cb) ++ kernel_src.winSuffix(win))).ptr, s)
-                else if (unfolded)
-                    buildNaxGemmKernel(src_f16.GEMM_NAX_SOURCE, header, (try kernel_src.tableKernelName(alloc, cb, comptime "sushi_exl3_k4_gemm_nax" ++ kernel_src.cbSuffix(cb) ++ "_unfolded" ++ kernel_src.winSuffix(win))).ptr, s)
-                else
-                    buildNaxGemmKernel(src_f16.GEMM_NAX_SOURCE, header, (try kernel_src.tableKernelName(alloc, cb, comptime "sushi_exl3_k4_gemm_nax" ++ kernel_src.cbSuffix(cb) ++ kernel_src.winSuffix(win))).ptr, s)) orelse {
-                    if (host_side.of(s) == 1) return error.MetalKernelCompileFailed;
-                    gemm_nax_failed = true;
-                    log.info("[exl3-gemm] NAX arm declined (kernel probe failed); the sorted GEMM serves prefill\n", .{});
-                    return error.MetalKernelCompileFailed;
-                };
-                slot.* = kernel;
-                return kernel;
-            },
-        },
-    }
+    const cb = active_decode.codebook;
+    const win = active_decode.window;
+    const unfolded = @import("builtin").is_test and kernel_src.foldScale(cb) != 1 and unfolded_for_test;
+    const slot = &slots[kernel_src.slotRow(cb, unfolded)][win.index()];
+    if (slot.*) |k| return k;
+    if (host_side.dry()) return error.Exl3KernelProofDry;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const header = try kernel_src.codebookHeader(alloc, cb, win, unfolded, src_f16.GEMM_NAX_INCLUDES, src_f16.GEMM_NAX_FRAGS);
+    const base: [:0]const u8 = if (ref) "sushi_exl3_k4_gemm_nax_ref" else if (order == .tile_major) "sushi_exl3_k4_gemm_nax_tm" else "sushi_exl3_k4_gemm_nax";
+    const source: [:0]const u8 = if (ref) src_f16.GEMM_NAX_REFERENCE_SOURCE else if (order == .tile_major) src_f16.GEMM_NAX_TM_SOURCE else src_f16.GEMM_NAX_SOURCE;
+    const name = try kernel_src.codebookKernelName(alloc, cb, win, base, unfolded);
+    const kernel = buildNaxGemmKernel(source, header, name.ptr, s) orelse {
+        if (host_side.of(s) == 1) return error.MetalKernelCompileFailed;
+        gemm_nax_failed = true;
+        log.info("[exl3-gemm] NAX arm declined (kernel probe failed); the sorted GEMM serves prefill\n", .{});
+        return error.MetalKernelCompileFailed;
+    };
+    slot.* = kernel;
+    return kernel;
 }
 
 fn getGemmNaxI8KernelFor(order: TileOrder, s: mlx.mlx_stream) !mlx.mlx_fast_metal_kernel {
-    @setEvalBranchQuota(100_000);
     const slots = if (order == .tile_major) &gemm_nax_i8_tm_kernel else &gemm_nax_i8_kernel;
-    switch (active_decode.codebook) {
-        inline else => |cb| switch (active_decode.window) {
-            inline else => |win| {
-                const slot = &slots[kernel_src.slotRow(cb, false)][win.index()];
-                if (slot.*) |k| return k;
-                if (host_side.dry()) return error.Exl3KernelProofDry;
-                var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-                defer arena.deinit();
-                const alloc = arena.allocator();
-                const header = try kernel_src.withTableRows(alloc, cb, kernel_src.naxHeader(cb, win));
-                const name = if (order == .tile_major)
-                    try kernel_src.tableKernelName(alloc, cb, comptime "sushi_exl3_k4_gemm_nax_i8_tm" ++ kernel_src.cbSuffix(cb) ++ kernel_src.winSuffix(win))
-                else
-                    try kernel_src.tableKernelName(alloc, cb, comptime "sushi_exl3_k4_gemm_nax_i8" ++ kernel_src.cbSuffix(cb) ++ kernel_src.winSuffix(win));
-                const source = if (order == .tile_major) src_i8.GEMM_NAX_I8_TM_SOURCE else src_i8.GEMM_NAX_I8_SOURCE;
-                const kernel = buildNaxI8GemmKernel(source, header, name.ptr, s) orelse {
-                    if (host_side.of(s) == 1) return error.MetalKernelCompileFailed;
-                    gemm_nax_i8_failed = true;
-                    return error.MetalKernelCompileFailed;
-                };
-                slot.* = kernel;
-                return kernel;
-            },
-        },
-    }
+    const cb = active_decode.codebook;
+    const win = active_decode.window;
+    const slot = &slots[kernel_src.slotRow(cb, false)][win.index()];
+    if (slot.*) |k| return k;
+    if (host_side.dry()) return error.Exl3KernelProofDry;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const header = try kernel_src.codebookHeader(alloc, cb, win, false, src_f16.GEMM_NAX_INCLUDES, src_f16.GEMM_NAX_FRAGS);
+    const base: [:0]const u8 = if (order == .tile_major) "sushi_exl3_k4_gemm_nax_i8_tm" else "sushi_exl3_k4_gemm_nax_i8";
+    const name = try kernel_src.codebookKernelName(alloc, cb, win, base, false);
+    const source = if (order == .tile_major) src_i8.GEMM_NAX_I8_TM_SOURCE else src_i8.GEMM_NAX_I8_SOURCE;
+    const kernel = buildNaxI8GemmKernel(source, header, name.ptr, s) orelse {
+        if (host_side.of(s) == 1) return error.MetalKernelCompileFailed;
+        gemm_nax_i8_failed = true;
+        return error.MetalKernelCompileFailed;
+    };
+    slot.* = kernel;
+    return kernel;
 }
 
 fn buildNaxI8GemmKernel(source: [:0]const u8, header: [:0]const u8, name: [*:0]const u8, s: mlx.mlx_stream) ?mlx.mlx_fast_metal_kernel {
@@ -1186,28 +1162,23 @@ fn gemmSortedI8Into(
 }
 
 fn getDenseNaxI8KernelFor(s: mlx.mlx_stream) !mlx.mlx_fast_metal_kernel {
-    @setEvalBranchQuota(100_000);
-    switch (active_decode.codebook) {
-        inline else => |cb| switch (active_decode.window) {
-            inline else => |win| {
-                const slot = &dense_nax_i8_kernel[kernel_src.slotRow(cb, false)][win.index()];
-                if (slot.*) |k| return k;
-                if (host_side.dry()) return error.Exl3KernelProofDry;
-                var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-                defer arena.deinit();
-                const alloc = arena.allocator();
-                const header = try kernel_src.withTableRows(alloc, cb, kernel_src.naxHeader(cb, win));
-                const name = try kernel_src.tableKernelName(alloc, cb, comptime "sushi_exl3_dense_nax_i8" ++ kernel_src.cbSuffix(cb) ++ kernel_src.winSuffix(win));
-                const kernel = buildDenseNaxI8Kernel(src_i8.GEMM_NAX_I8_DENSE_SOURCE, header, name.ptr, s) orelse {
-                    if (host_side.of(s) == 1) return error.MetalKernelCompileFailed;
-                    gemm_nax_i8_failed = true;
-                    return error.MetalKernelCompileFailed;
-                };
-                slot.* = kernel;
-                return kernel;
-            },
-        },
-    }
+    const cb = active_decode.codebook;
+    const win = active_decode.window;
+    const slot = &dense_nax_i8_kernel[kernel_src.slotRow(cb, false)][win.index()];
+    if (slot.*) |k| return k;
+    if (host_side.dry()) return error.Exl3KernelProofDry;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const header = try kernel_src.codebookHeader(alloc, cb, win, false, src_f16.GEMM_NAX_INCLUDES, src_f16.GEMM_NAX_FRAGS);
+    const name = try kernel_src.codebookKernelName(alloc, cb, win, "sushi_exl3_dense_nax_i8", false);
+    const kernel = buildDenseNaxI8Kernel(src_i8.GEMM_NAX_I8_DENSE_SOURCE, header, name.ptr, s) orelse {
+        if (host_side.of(s) == 1) return error.MetalKernelCompileFailed;
+        gemm_nax_i8_failed = true;
+        return error.MetalKernelCompileFailed;
+    };
+    slot.* = kernel;
+    return kernel;
 }
 
 fn buildDenseNaxI8Kernel(source: [:0]const u8, header: [:0]const u8, name: [*:0]const u8, s: mlx.mlx_stream) ?mlx.mlx_fast_metal_kernel {
@@ -3354,7 +3325,7 @@ pub const Group2Support = struct {
     pub const lane_middle = downLanePrepare;
     pub const lane_down = downLaneCoop;
     pub const fused_middle_down = clampedMiddleDownCoop;
-    pub fn makeKernel(storage: *Slots, comptime name: [:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+    pub fn makeKernel(storage: *Slots, name: [:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8) !mlx.mlx_fast_metal_kernel {
         return kernel_src.codebookKernel(storage, name, ins, outs, source);
     }
 };
@@ -3373,19 +3344,14 @@ pub const PrefillGridSupport = struct {
         return true;
     }
     pub fn makeKernel(kernel_source: [:0]const u8, dec: exl3.Decode) !mlx.mlx_fast_metal_kernel {
-        @setEvalBranchQuota(20_000);
         const had_error = mlx.errorPending();
         defer mlx.dropLatchedErrorUnless(had_error);
-        switch (dec.codebook) {
-            inline else => |cb| switch (dec.window) {
-                inline else => |win| {
-                    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-                    defer arena.deinit();
-                    const alloc = arena.allocator();
-                    return buildNaxGemmKernel(kernel_source, try kernel_src.withTableRows(alloc, cb, kernel_src.naxHeader(cb, win)), (try kernel_src.tableKernelName(alloc, cb, comptime "sushi_prefill_grid_transpose" ++ kernel_src.cbSuffix(cb) ++ kernel_src.winSuffix(win))).ptr, mlx.gpuStream()) orelse error.MetalKernelCompileFailed;
-                },
-            },
-        }
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const header = try kernel_src.codebookHeader(alloc, dec.codebook, dec.window, false, src_f16.GEMM_NAX_INCLUDES, src_f16.GEMM_NAX_FRAGS);
+        const name = try kernel_src.codebookKernelName(alloc, dec.codebook, dec.window, "sushi_prefill_grid_transpose", false);
+        return buildNaxGemmKernel(kernel_source, header, name.ptr, mlx.gpuStream()) orelse error.MetalKernelCompileFailed;
     }
 };
 

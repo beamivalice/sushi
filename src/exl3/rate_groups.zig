@@ -467,11 +467,7 @@ const KernelEntry = struct {
 var kernel_cache: std.ArrayList(KernelEntry) = .empty;
 
 fn header(alloc: std.mem.Allocator, dec: exl3.Decode) ![:0]const u8 {
-    return switch (dec.codebook) {
-        inline else => |cb| switch (dec.window) {
-            inline else => |win| kernel_src.withTableRows(alloc, cb, comptime kernel_src.codebookHelpers(cb, win)),
-        },
-    };
+    return kernel_src.codebookHeader(alloc, dec.codebook, dec.window, false, "", "");
 }
 
 /// A kernel per (codebook, window, table, rate classes): the name spells all four, since MLX keys its

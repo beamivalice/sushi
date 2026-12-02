@@ -56,11 +56,7 @@ fn codecHeader(alloc: std.mem.Allocator, dec: exl3.Decode) ![:0]const u8 {
     const prev = kernels.activeDecode();
     kernels.setDecodeParams(dec);
     defer kernels.setDecodeParams(prev);
-    return switch (dec.codebook) {
-        inline else => |cb| switch (dec.window) {
-            inline else => |win| kernel_src.withTableRows(alloc, cb, comptime kernel_src.codebookHelpers(cb, win)),
-        },
-    };
+    return kernel_src.codebookHeader(alloc, dec.codebook, dec.window, false, "", "");
 }
 
 fn ints(alloc: std.mem.Allocator, g: project_rows.RowsGeom, in_dim: c_int, out_dim: c_int, bound: c_int, rows: c_int, n: u32, extra: []const fuse.IntArg) ![]const fuse.IntArg {
