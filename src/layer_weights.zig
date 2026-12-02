@@ -165,6 +165,9 @@ pub const DenseMlpWeights = struct {
 pub const MoeMlpWeights = struct {
     /// A rate-grouped EXL3 layer's banks; its handles are the transformer's to free.
     exl3_ragged: ?sushi_exl3.Ragged = null,
+    /// Per-layer EXL3/STQ decoder (allows an MTP head to carry a different codebook/window than the trunk);
+    /// null falls back to `config.expertDecode()`.
+    exl3_decode: ?expert_exl3.Decode = null,
     switch_gate_w: mlx.mlx_array,
     switch_gate_s: mlx.mlx_array,
     switch_gate_b: mlx.mlx_array,

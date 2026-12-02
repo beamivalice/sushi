@@ -76,3 +76,64 @@ test "sushi coder a rate-grouped Flash-Next pack passes the streaming preflight,
     cfg.num_experts = 512;
     try t.expectError(error.Exl3RaggedStreamingUnsupported, validateExl3Pack(t.io, alloc, buf[0..len], &cfg));
 }
+
+test "sushi coder qwen mtp_expert_quant validates an MTP head wider than trunk expert_quant" {
+    const t = std.testing;
+    const exl3 = @import("sushi_exl3");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var tensors: std.ArrayList(TestTensor) = .empty;
+    var entries: std.ArrayList(TestIndexEntry) = .empty;
+    for ([_]struct { base: []const u8, n: u64 }{
+        .{ .base = "language_model.model.layers.0", .n = 40 },
+        .{ .base = "language_model.mtp.layers.0", .n = 64 },
+    }) |item| {
+        try tensors.append(alloc, .{
+            .key = try std.fmt.allocPrint(alloc, "{s}.mlp.gate.weight", .{item.base}),
+            .dtype = "BF16",
+            .shape = try alloc.dupe(u64, &.{ 4, 128 }),
+            .bytes = try testBf16Bytes(alloc, 4 * 128, 0x3f80),
+        });
+        for ([_][]const u8{ "gate", "up", "down" }) |proj| {
+            for ([_][]const u8{ "trellis", "suh", "svh" }, 0..) |part, i| {
+                try tensors.append(alloc, .{
+                    .key = try std.fmt.allocPrint(alloc, "{s}.mlp.switch_mlp.{s}_proj.{s}", .{ item.base, proj, part }),
+                    .dtype = if (i == 0) "U16" else "F16",
+                    .shape = if (i == 0) try alloc.dupe(u64, &.{ 4, 8, 8, item.n }) else try alloc.dupe(u64, &.{ 4, 128 }),
+                    .bytes = try testBf16Bytes(alloc, @intCast(if (i == 0) 4 * 8 * 8 * item.n else 4 * 128), 0),
+                });
+            }
+        }
+    }
+    for (tensors.items) |tensor| try entries.append(alloc, .{ .key = tensor.key, .file = "mixed.safetensors" });
+    try writeTestShard(t.io, alloc, tmp.dir, "mixed.safetensors", tensors.items);
+    try writeTestIndex(t.io, alloc, tmp.dir, entries.items);
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(t.io, &buf);
+    var cfg = model.ModelConfig{
+        .model_type = "qwen4_exp",
+        .expert_layout = .exl3_k4,
+        .expert_quant_rate = .{ .n = 40 },
+        .expert_quant_codebook = .pair1,
+        .expert_quant_window = .w16,
+        .num_hidden_layers = 1,
+        .num_experts = 4,
+        .num_experts_per_tok = 2,
+        .hidden_size = 128,
+        .moe_intermediate_size = 128,
+    };
+    try t.expectError(error.Exl3TrellisGeometry, validateExl3Pack(t.io, alloc, buf[0..len], &cfg));
+    cfg.mtp_expert_quant = .{
+        .rate = .{ .n = 64 },
+        .codebook = .spec1,
+        .window = .w15,
+        .table = exl3.codebook_tables.indexOf("spec1-w15"),
+        .rates = exl3.codebook_tables.lookup("spec1-w15").?.rates(),
+    };
+    try validateExl3Pack(t.io, alloc, buf[0..len], &cfg);
+}

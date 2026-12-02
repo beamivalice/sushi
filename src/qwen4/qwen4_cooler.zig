@@ -3,11 +3,13 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
 
-/// An STQ pack: its routed experts are trellis banks of the STQ codebook, its trunk affine or STQ banks.
+/// An STQ pack: its routed experts are trellis banks of an STQ codebook (`std1`, `spec1`, `pair1`), its trunk affine
+/// or STQ banks, and its optional `mtp_quant` an STQ codebook.
 pub fn isStq(config: *const ModelConfig) bool {
-    if (config.expert_layout != .exl3_k4 or config.expert_quant_codebook != .spec1) return false;
+    if (config.expert_layout != .exl3_k4 or !config.expert_quant_codebook.hasTable()) return false;
+    if (config.mtp_expert_quant) |m| if (!m.codebook.hasTable()) return false;
     const t = config.trunk_quant orelse return true;
-    return t.codebook == .spec1;
+    return t.codebook.hasTable();
 }
 
 /// The formats a Flash-Next load runs on Sushi Cooler, and no other: an STQ pack (trellis experts and trunk) and the
@@ -35,6 +37,14 @@ test "qwen4 cooler: an STQ pack and the BF16 checkpoint take the engine, no othe
     try std.testing.expect(cooler_side.sideOf(&c) == .engine);
     c.trunk_quant = .{ .codebook = .spec1 };
     try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    c.expert_quant_codebook = .pair1;
+    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .spec1, .window = .w15 };
+    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .mcg, .window = .w15 };
+    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    c.mtp_expert_quant = null;
+    c.expert_quant_codebook = .spec1;
     c.cooler.ask = .flag;
     try std.testing.expect(cooler_side.sideOf(&c) == .mlx_by_flag);
     c.cooler.ask = .setting;

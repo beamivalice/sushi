@@ -97,6 +97,9 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         const exl3_kernels = @import("sushi_exl3").kernels;
         if (config.expert_layout == .exl3_k4) {
             try exl3_kernels.prepareGemmNax(config.expertDecode(), if (config.expert_tile_order == .pair_major) .tile_major else .pack, s);
+            if (config.mtp_expert_quant) |m| {
+                try exl3_kernels.prepareGemmNax(config.mtpExpertDecode(), if (m.tile_order == .pair_major) .tile_major else .pack, s);
+            }
         }
         if (config.trunk_quant) |dec| try exl3_kernels.prepareGemmNax(dec, .pack, s);
     }
@@ -167,6 +170,11 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "rates", @truncate(config.expert_quant_rates orelse 0) },                          .{ "tile order", @backingInt(config.expert_tile_order) },
         .{ "quant bits", config.quant_bits },                                                 .{ "quant group", config.quant_group_size },
         .{ "trunk codebook", if (config.trunk_quant) |t| @backingInt(t.codebook) else 0xff },
+        .{ "mtp codebook", if (config.mtp_expert_quant) |m| @backingInt(m.codebook) else 0xff },
+        .{ "mtp window", if (config.mtp_expert_quant) |m| @backingInt(m.window) else 0xff },
+        .{ "mtp table", if (config.mtp_expert_quant) |m| m.table orelse 0xff else 0xff },
+        .{ "mtp rate", if (config.mtp_expert_quant) |m| m.rate.n else 0 },
+        .{ "mtp tile order", if (config.mtp_expert_quant) |m| @backingInt(m.tile_order) else 0xff },
     }) |f| d.addInt(f[0], f[1]);
     @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
     return d.hex();

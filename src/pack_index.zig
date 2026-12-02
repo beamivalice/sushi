@@ -460,7 +460,8 @@ pub fn validateExl3Source(source: *const SourceIndex, alloc: Allocator, config: 
             var it = source.tensors.keyIterator();
             while (it.next()) |key| {
                 if (std.mem.startsWith(u8, key.*, probe)) {
-                    _ = try validateExl3Layer(source, alloc, config, head);
+                    const head_cfg = config.withMtpExpertQuant();
+                    _ = try validateExl3Layer(source, alloc, &head_cfg, head);
                     break;
                 }
             }

@@ -1089,13 +1089,13 @@ fn moeDecodeGatherQmvRows(
 /// expert_x: input for expert computation (possibly normalized).
 fn moeExl3(self: *Trunk, expert_x: mlx.mlx_array, mw: *const MoeMlpWeights, inds: mlx.mlx_array, scores: mlx.mlx_array, verify_rows: bool, shared: ?mlx.mlx_array, shared_gate: ?mlx.mlx_array) !mlx.mlx_array {
     if (verify_rows) trunk.mtp_verify_expert_rows_calls +%= 1;
-    if (mw.exl3_ragged) |*rb| return sushi_exl3.moeRagged(self.s, expert_x, rb, inds, scores, self.config.expertDecode(), verify_rows, shared, shared_gate);
+    const dec = mw.exl3_decode orelse self.config.expertDecode();
+    if (mw.exl3_ragged) |*rb| return sushi_exl3.moeRagged(self.s, expert_x, rb, inds, scores, dec, verify_rows, shared, shared_gate);
     const bank = sushi_exl3.Bank{
         .gate = .{ .trellis = mw.switch_gate_w, .suh = mw.switch_gate_s, .svh = mw.switch_gate_b },
         .up = .{ .trellis = mw.switch_up_w, .suh = mw.switch_up_s, .svh = mw.switch_up_b },
         .down = .{ .trellis = mw.switch_down_w, .suh = mw.switch_down_s, .svh = mw.switch_down_b },
     };
-    const dec = self.config.expertDecode();
     if (shared) |value| {
         if (shared_gate) |logit| return sushi_exl3.moeWithGatedShared(self.s, expert_x, bank, inds, scores, dec, verify_rows, value, logit);
         return sushi_exl3.moeWithShared(self.s, expert_x, bank, inds, scores, dec, verify_rows, value);
@@ -1261,7 +1261,8 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             defer if (made_logit) {
                 _ = mlx.mlx_array_free(fold_logit);
             };
-            if (try @import("moe_shared_fold.zig").folded(self.s, expert_x, mw, inds, norm_scores, self.config.expertDecode(), self.config.trunk_quant, fold_logit)) |folded| return folded;
+            const dec = mw.exl3_decode orelse self.config.expertDecode();
+            if (try @import("moe_shared_fold.zig").folded(self.s, expert_x, mw, inds, norm_scores, dec, self.config.trunk_quant, fold_logit)) |folded| return folded;
             const down = (try self.moeSharedDown(.qmatmul, expert_x, mw, &.{})).?;
             defer _ = mlx.mlx_array_free(down);
             const own_logit = fold_logit.ctx == null;
@@ -1940,6 +1941,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             lw.mlp = .{ .moe = .{
                 .router = try Linear.bind(&config, router_w, router_s, router_b),
                 .exl3_ragged = switch_bank.ragged,
+                .exl3_decode = if (exl3) config.expertDecode() else null,
                 .switch_gate_w = switch_bank.gate_w,
                 .switch_gate_s = switch_bank.gate_s,
                 .switch_gate_b = switch_bank.gate_b,
@@ -2027,6 +2029,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 .shared_gate_up_stack = sh_stack,
                 .router = try Linear.bind(&config, router_w, router_s, router_b),
                 .exl3_ragged = switch_bank.ragged,
+                .exl3_decode = if (exl3) config.expertDecode() else null,
                 .switch_gate_w = switch_bank.gate_w,
                 .switch_gate_s = switch_bank.gate_s,
                 .switch_gate_b = switch_bank.gate_b,

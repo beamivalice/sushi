@@ -285,6 +285,9 @@ pub const ModelConfig = struct {
     trunk_quant: ?expert_exl3.Decode = null,
     /// The trunk banks' rate (`trunk_quant.k`), for the pack's label; null for an all-affine trunk.
     trunk_quant_rate: ?expert_exl3.Rate = null,
+    /// Optional routed-expert quantization spec for the MTP head when its banks differ from `expert_quant`
+    /// (e.g. a K=4 `spec1` MTP head beside K=2.5 `pair1` trunk experts); null inherits `expert_quant`.
+    mtp_expert_quant: ?sushi_exl3.Spec = null,
     expert_source_dir: ?[]u8 = null,
     /// `SUSHI_NGRAM_BF16_DIR`: serve the PLE n-gram table from the ORIGINAL bf16
     /// shards in this HF checkpoint dir instead of the pack's quantized `ngram_table.bin`
@@ -1176,6 +1179,29 @@ pub const ModelConfig = struct {
     /// MXFP4 or EXL3 experts, so both take the source loader.
     pub fn expertDecode(self: *const ModelConfig) expert_exl3.Decode {
         return .{ .codebook = self.expert_quant_codebook, .window = self.expert_quant_window, .table = self.expert_quant_table };
+    }
+
+    /// Routed-expert decoder for the MTP head: `mtp_expert_quant` when present, else `expertDecode()`.
+    pub fn mtpExpertDecode(self: *const ModelConfig) expert_exl3.Decode {
+        if (self.mtp_expert_quant) |m| {
+            return .{ .codebook = m.codebook, .window = m.window, .table = m.table };
+        }
+        return self.expertDecode();
+    }
+
+    /// Shallow copy whose routed-expert quantization fields follow `mtp_expert_quant` when set.
+    /// Used when validating or binding the MTP head's own MoE layer.
+    pub fn withMtpExpertQuant(self: ModelConfig) ModelConfig {
+        var out = self;
+        if (self.mtp_expert_quant) |m| {
+            out.expert_quant_rate = m.rate;
+            out.expert_quant_codebook = m.codebook;
+            out.expert_quant_window = m.window;
+            out.expert_quant_table = m.table;
+            out.expert_quant_rates = m.rates;
+            out.expert_tile_order = m.tile_order;
+        }
+        return out;
     }
 
     /// The long-context blast-radius predicate: every long-context mechanism (KV

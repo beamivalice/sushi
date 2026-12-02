@@ -126,7 +126,7 @@ pub const Qwen4Mtp = struct {
 pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, name_buf: *[256]u8, s: mlx.mlx_stream) !?Qwen4Mtp {
     const mtp_prefix = "language_model.mtp";
     if (weights.get(mtp_prefix ++ ".fc_hidden.weight") == null) return null;
-    var mcfg = config;
+    var mcfg = config.withMtpExpertQuant();
     mcfg.weight_prefix = mtp_prefix;
     mcfg.num_hidden_layers = 1;
     mcfg.full_attention_interval = 1; // layer 0 is the full-attention layer

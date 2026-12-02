@@ -101,6 +101,16 @@ pub fn parseFamily(config: *ModelConfig, root: std.json.ObjectMap, cfg_obj: std.
         config.trunk_quant = .{ .codebook = spec.codebook, .window = spec.window, .table = spec.table };
         config.trunk_quant_rate = spec.rate;
     }
+    if (cfgField(root, "mtp_quant")) |block| {
+        var spec = sushi_exl3.parseQuantBlock(block) catch return error.InvalidQwen4ConfigField;
+        if (!spec.codebook.hasTable()) return error.InvalidQwen4ConfigField;
+        if (block.object.get("tile_order")) |v| {
+            if (v != .string) return error.Exl3TileOrderUnsupported;
+            spec.tile_order = sushi_exl3.format.TileOrder.fromName(v.string) orelse return error.Exl3TileOrderUnsupported;
+            if (spec.tile_order == .pair_major) return error.Exl3TileOrderUnsupported;
+        }
+        config.mtp_expert_quant = spec;
+    }
     try validateQwen4Config(config);
 }
 
@@ -809,4 +819,29 @@ test "qwen4_exp config: a geometry the forward divides by or indexes with is a n
 test "qwen4PleInstalledAt accepts the MTP head's deliberate -1 and still refuses a stray PLE" {
     try testing.expect(qwen4PleInstalledAt(&.{false}, -1));
     try testing.expect(!qwen4PleInstalledAt(&.{true}, -1));
+}
+
+test "qwen4_exp config: optional mtp_quant parses tabled STQ spec and rejects non-STQ or pair_major" {
+    const t = testing;
+    const base = "\"model_type\":\"qwen4_exp\",\"hidden_size\":2560,\"num_hidden_layers\":48,\"head_dim\":256," ++
+        "\"full_attention_interval\":4,\"num_attention_heads\":24,\"num_key_value_heads\":2," ++
+        "\"num_experts\":512,\"num_experts_per_tok\":10,\"moe_intermediate_size\":640," ++
+        "\"hc_count\":4,\"hc_lowrank\":320,\"ple_embed_dim\":2560,\"vocab_size\":248320," ++ QWEN4_GOOD_FIELDS;
+    const ok_json = "{" ++ base ++ ",\"mtp_quant\":{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}}";
+    const c = try parseConfigFromJson(t.allocator, ok_json);
+    const mq = c.mtp_expert_quant orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(u32, 64), mq.rate.n);
+    try t.expectEqual(sushi_exl3.format.Codebook.spec1, mq.codebook);
+    try t.expectEqual(sushi_exl3.format.Window.w15, mq.window);
+    try t.expect(mq.table != null);
+    try t.expectEqual(sushi_exl3.format.TileOrder.pack, mq.tile_order);
+    const mcfg = c.withMtpExpertQuant();
+    try t.expectEqual(@as(u32, 64), mcfg.expert_quant_rate.n);
+    try t.expectEqual(sushi_exl3.format.Codebook.spec1, mcfg.expert_quant_codebook);
+
+    const bad_exl3 = "{" ++ base ++ ",\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\",\"window\":15}}";
+    try expectError(error.InvalidQwen4ConfigField, parseConfigFromJson(t.allocator, bad_exl3));
+
+    const bad_pm = "{" ++ base ++ ",\"mtp_quant\":{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\",\"tile_order\":\"pair_major\"}}";
+    try expectError(error.Exl3TileOrderUnsupported, parseConfigFromJson(t.allocator, bad_pm));
 }

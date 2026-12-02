@@ -290,6 +290,10 @@ A `qwen4_exp` pack may store dense trunk projections as trellis banks, the DeepS
 A pack without `trunk_quant` is read exactly as before.
 - `trunk_quant`: an STQ block (a tabled codebook; EXL3 codebooks are `InvalidQwen4ConfigField`). Its table must hold a row
   for every bank's rate (`Exl3CodebookTableRateMissing`: STD1 stops at K4); `k` is the widest bank, the head included.
+- `mtp_quant` (optional): an STQ block describing `language_model.mtp.layers.0.mlp.switch_mlp.*` when the MTP head's
+  routed experts use a different codebook, window, or rate ceiling than `expert_quant` (for example, a K=4 `spec1-w15`
+  MTP head shipped beside K=2.5 `pair1-w16-v1` routed layers). Omitted inherits `expert_quant`. Non-STQ codebooks are
+  `InvalidQwen4ConfigField`; `tile_order: "pair_major"` is `Exl3TileOrderUnsupported`.
 - A projection `<base>` stored as `<base>.trellis` U16 `[in/16, out/16, n]`, `<base>.suh` F16 `[in]`, `<base>.svh` F16
   `[out]` replaces `<base>.weight`, `.scales` and `.biases`, which the index must not list beside it. Each bank's rate is its
   own `n`; both sides on the 128 grid. The choice is per tensor:
