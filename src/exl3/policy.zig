@@ -10,15 +10,17 @@ const device = @import("device.zig");
 pub const DECODE_ROWS_MAX: usize = 16;
 /// Maximum rows a single SIMD multi-row dense projection serves.
 pub const PROJECT_ROWS_MAX: c_int = 8;
-/// Maximum rows a single NAX 16-row MMA tile serves on the same sums.
-pub const NAX_ROWS_MAX: c_int = 16;
+/// Maximum rows a single legacy BF16 NAX 16-row MMA tile serves (`ROWS_NAX_SOURCE`).
+pub const ROWS_NAX_BF16_MAX: c_int = 16;
+/// Maximum joined decode rows served on NAX hardware (`1..16` BF16 NAX tile, `17..32` INT8 NAX row-32 or 2x16 BF16 fallback).
+pub const NAX_ROWS_MAX: c_int = 32;
 /// Minimum rows for redirecting narrow ragged MoE decode onto the sorted BF16 NAX GEMM arm
 /// (strictly above `PROJECT_ROWS_MAX` so `1..8`-row verify blocks keep SIMD decode exactness).
 pub const ROUTED_NAX_MIN_ROWS: c_int = PROJECT_ROWS_MAX + 1;
 /// Minimum flat slots (`rows * topk`) where sorted BF16 NAX beats `group = 2` SIMD decode on matrix-unit GPUs.
 pub const ROUTED_NAX_MIN_SLOTS: c_int = 96;
 /// Maximum rows served by the gated shared-expert rider chain.
-pub const GATED_FOLD_MAX_ROWS: c_int = NAX_ROWS_MAX;
+pub const GATED_FOLD_MAX_ROWS: c_int = ROWS_NAX_BF16_MAX;
 /// Maximum top-k per row held by the finish-reduce threadgroup (one simdgroup per slot).
 pub const REDUCE_MAX_TOPK: c_int = 32;
 /// Default member bucket for expert-grouped multi-row decode (pairs keep two output tiles per TG).
@@ -165,8 +167,10 @@ pub const RowsMode = struct {
     wide: bool = false,
     /// Input arrives f32, rounds to bf16 on read, and stores bf16-rounded f32 outputs.
     thru_bf16: bool = false,
-    /// When `exact` is set and `rows > PROJECT_ROWS_MAX`, allows vocab-head shapes onto one NAX launch (`<= 16` rows).
+    /// When `exact` is set and `rows > PROJECT_ROWS_MAX`, allows vocab-head shapes onto one NAX launch (`<= 16` rows) or row-32 INT8 NAX (`17..32` rows).
     lm_head_nax: bool = false,
+    /// Routes `17..32`-row dense projections through precompiled INT8 NAX (`sushi_exl3_dense_row32_i8`) when eligible instead of `2x16` BF16 chunks.
+    i8_row32: bool = false,
 };
 
 /// Resolved launch geometry for a dense multi-row trellis projection (`project_rows`).
@@ -346,7 +350,7 @@ pub fn raggedGroup(geo: Geometry, rows: c_int, nslots: c_int, prepared: bool, ov
 /// `inter >= 512`, both `hidden` and `inter` 128-multiples, shared scales present, NAX available).
 pub fn sharedNaxActive(geo: Geometry, rows: c_int, profile: device.Profile, has_shared_scales: bool, overrides: Overrides) bool {
     return naxAvailable(profile, overrides) and !overrides.shared_nax_off and
-        rows >= 3 and rows <= NAX_ROWS_MAX and
+        rows >= 3 and rows <= ROWS_NAX_BF16_MAX and
         geo.hidden > 0 and geo.inter >= 512 and
         @rem(geo.inter, 128) == 0 and @rem(geo.hidden, 128) == 0 and
         has_shared_scales;
@@ -958,7 +962,7 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         const scope = device.withProfile(prof_m5_max);
         defer scope.end();
         const p = device.current();
-        try t.expectEqual(@as(c_int, 16), rowsMax(exact_wide, p, .{}));
+        try t.expectEqual(@as(c_int, 32), rowsMax(exact_wide, p, .{}));
         try t.expectEqual(@as(c_int, 8), rowsMax(exact_wide, p, .{ .gemm_nax_failed = true }));
 
         const g_5120 = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, null, null, .{});

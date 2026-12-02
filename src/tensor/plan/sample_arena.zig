@@ -215,8 +215,13 @@ pub fn mixes(gpa: std.mem.Allocator, st: *const State) ![]Mix {
 }
 
 /// Worst-case envelope mixes probed at load time to size the narrow arena quickly.
-pub fn envelopeMixes(gpa: std.mem.Allocator, st: *const State, comptime probe_grammar_off: bool) ![]Mix {
+/// When `solo_rows_cap > 0`, solo `.verdict` probes are capped at `solo_rows_cap` so architectures whose grouped
+/// verify ceiling `st.rows_max` exceeds one request's solo block (e.g. DSv4.1 with `rows_max = 32` and solo
+/// `ring_slack = 16`) keep solo envelopes within per-request logits/ids storage while `recordGroupedVerdicts`
+/// covers grouped rows up to `st.rows_max`.
+pub fn envelopeMixes(gpa: std.mem.Allocator, st: *const State, comptime probe_grammar_off: bool, comptime solo_rows_cap: usize) ![]Mix {
     const suppress = st.masks.suppress != null;
+    const solo_max: u8 = if (solo_rows_cap > 0) @min(st.rows_max, @as(u8, @intCast(solo_rows_cap))) else st.rows_max;
     var list: std.ArrayList(Mix) = .empty;
     errdefer list.deinit(gpa);
     const grammars: []const bool = if (probe_grammar_off) &.{ false, true } else &.{true};
@@ -230,7 +235,7 @@ pub fn envelopeMixes(gpa: std.mem.Allocator, st: *const State, comptime probe_gr
                 .additive = true,
                 .grammar = grammar,
             });
-            if (st.rows_max > 0) {
+            if (solo_max > 0) {
                 try list.append(gpa, .{
                     .entry = .verdict,
                     .rows = 1,
@@ -240,10 +245,10 @@ pub fn envelopeMixes(gpa: std.mem.Allocator, st: *const State, comptime probe_gr
                     .additive = true,
                     .grammar = grammar,
                 });
-                if (st.rows_max > 1) {
+                if (solo_max > 1) {
                     try list.append(gpa, .{
                         .entry = .verdict,
-                        .rows = st.rows_max,
+                        .rows = solo_max,
                         .suppress = suppress,
                         .greedy = greedy,
                         .repeat = true,
@@ -457,7 +462,7 @@ pub fn recordEnvelopes(
     const t0 = load_clock.now();
     try initState(cfg, st, vocab_size, s, masks, rows_max);
     errdefer st.deinit();
-    const envs = try envelopeMixes(gpa, st, cfg.probe_grammar_off);
+    const envs = try envelopeMixes(gpa, st, cfg.probe_grammar_off, max_verdict_rows);
     defer gpa.free(envs);
     var sample_need: plan.region.Need = .{};
     for (envs) |mix| {

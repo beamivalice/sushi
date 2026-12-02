@@ -33,7 +33,7 @@ const fwd = @import("step5_forward.zig");
 const Arr = mlx.mlx_array;
 
 pub const max_layers: usize = 3;
-pub const max_batch_slots: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+pub const max_batch_slots: usize = @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX);
 
 const none: Arr = .{ .ctx = null };
 const kv_group_size: u64 = 64;

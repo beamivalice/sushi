@@ -1290,10 +1290,17 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   An Engram layer with an STQ table gathers every request's ids at once and projects them in one launch
   (`joinedEngram`), the bytes each request's lookup gives; a tap, a profile or a DSpark target layer keeps its own.
   The joined rows' head is one vocabulary projection and one wait for all of them, and the engine joins up to 16
-  parts in one concatenate dispatch. The attention input (`wq_a`, `wkv` and a ratio-1 compressor's `wkv`, `attnQuery`)
-  takes its stacked one-launch projection up to `maxJoinedRows` on a joined forward, the launch a solo step takes:
-  separate launches past 8 rows sum in another order, and 9 to 16 joined rows differed from solo before 1.7.4. A
-  single request's DSpark verify takes the same projection up to its widest copy round (16 rows), so an adaptive
+  concurrent requests (`dsv41_store.max_joined_slots = 16`, `dsv41_sched.rowCap <= 16`) spanning up to `maxJoinedRows`
+  total rows (`32` on M5 NAX, `8` on SIMD-only). At `1..16` rows, every projection takes its exact single-launch arm
+  (bit-exact with solo); at `17..32` joined rows (grouped DSpark verify & `draftBatch`, e.g. `c = 8` × 4 rows/slot),
+  contiguous dense EXL3 projections (`wq_b`, `wo_a`, `wo_b`, `lm_head`, `ds.main_proj`, `engram.wkv`, indexer) route
+  through precompiled `projectRowsI8` (`sushi_exl3_dense_row32_i8`, 0 new `sushi.metallib` functions) unless
+  `exact_matmul = true`, stacked `attnIn` / `comp.shared` chunk cleanly via `projectRowsSegmented` (`2×16` BF16), and
+  MoE runs `moePrefillSharedFusedEarly` (INT8 NAX without per-layer GPU sync on resident Cooler layers). `PassFixed`
+  decouples per-slot arrays (`max_joined_slots = 16`, per-slot width `slot_row_cap = 17`) from 32-row narrow stream
+  buffers (`narrow_cap = 32`), and per-request `logits_fixed` stays at `ring_slack` (`16`) rows while `dsv41_plan.GroupTicks`
+  sizes `p.narrow` and warms all `17..32`-row joined/draft/finish pipelines with 0 late compilations. A
+  single request's DSpark verify takes the exact 16-row projection up to its widest copy round (`ring_slack = 16` rows), so an adaptive
   stream equals serial decode there too (before 1.7.4 it parted at token 8,293 of an 8k code reply on 2.7bpw, 8,303 on
   1.75bpw).
 - **A load that joins rows keeps each conversation's state live on a seat** (`serves_rows`, `Model.seats`,
@@ -1340,9 +1347,10 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   legacy MLX opt-out — cut in 2.0 — keeps one request at a time): when the expert plan holds every routed expert
   (`ModelConfig.expert_resident`, from `CachePlan.resident`; only an STQ pack's rate-grouped store can), or when a
   streamed STQ load holds at least `2 * top_k` slots per layer (`arch/sched.streamedRowsCap > 1`, fitting a joined
-  tick in one cache working set without intra-tick eviction), one forward carries up to `joinedRows` requests
-  (up to `maxJoinedRows`: 16 with matrix units, 8 without; or `min(maxJoinedRows, slots / top_k)` streamed), each its
-  solo step's bytes, and every one-row step takes the exact arm; tighter streamed caches stay at 1. The load
+  tick in one cache working set without intra-tick eviction), one forward carries up to `min(joinedRows, 16)` concurrent
+  requests spanning up to `joinedRows` total rows (`maxJoinedRows`: 32 with matrix units, 8 without; or
+  `min(maxJoinedRows, slots / top_k)` streamed), each its
+  solo step's bytes at `<= 16` rows and INT8 row-32 NAX (`projectRowsI8`) across `17..32` grouped DSpark rows; tighter streamed caches stay at 1. The load
   sets `serves_rows` (`dsv41_serving.applyRows`), is no longer one
   request at a time (`ownsModuleDecodeState`), and the scheduler's plain decode tick joins the slots
   (`dsv41_sched.batchedForward` over `forwardRows`, each slot's position moved as its solo step would). A slot joins

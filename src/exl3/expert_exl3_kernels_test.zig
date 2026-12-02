@@ -4697,15 +4697,15 @@ fn evalAsF32Slice(alloc: std.mem.Allocator, s: mlx.mlx_stream, arr: mlx.mlx_arra
     return out;
 }
 
-/// Exact reference via `projectRows` split into `<= NAX_ROWS_MAX` halves so any `rows <= 32` and `groups >= 1`
+/// Exact reference via `projectRows` split into `<= ROWS_NAX_BF16_MAX` halves so any `rows <= 32` and `groups >= 1`
 /// gets an independent production-kernel baseline.
 fn projectRowsRef(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, groups: usize, rows: usize) !mlx.mlx_array {
     const mode: project_rows.Mode = .{ .exact = true };
-    if (rows <= @as(usize, @intCast(project_rows.NAX_ROWS_MAX))) {
+    if (rows <= @as(usize, @intCast(project_rows.ROWS_NAX_BF16_MAX))) {
         return project_rows.projectRows(s, x, trellis, suh, svh, mode);
     }
     const in_dim = mlx.getShape(x)[1];
-    const half: c_int = project_rows.NAX_ROWS_MAX;
+    const half: c_int = project_rows.ROWS_NAX_BF16_MAX;
     const rows_i: c_int = @intCast(rows);
     var per_grp = try std.heap.page_allocator.alloc(mlx.mlx_array, groups);
     defer std.heap.page_allocator.free(per_grp);

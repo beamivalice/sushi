@@ -344,7 +344,12 @@ pub const Model = struct {
             .prefill => .{},
             .step => .{ .exact = (self.dspark != null and self.dspark_exact) or self.serves_rows },
             .verify => .{ .exact = self.dspark_exact, .wide = true },
-            .rows => .{ .exact = true, .wide = true, .lm_head_nax = self.rows_lm_head_nax orelse !self.dspark_exact },
+            .rows => .{
+                .exact = true,
+                .wide = true,
+                .lm_head_nax = self.rows_lm_head_nax orelse !self.dspark_exact,
+                .i8_row32 = !w_mod.exact_matmul,
+            },
         };
     }
 
@@ -365,7 +370,7 @@ pub const Model = struct {
     /// linears leave the multi-row arm past `PROJECT_ROWS_MAX` for the sorted GEMM and its other sum order. Its rows
     /// are their one-row step's bits on a `widthExact` layout only.
     pub fn exactVerifyRows(self: *const Model) usize {
-        return @intCast(exl3.project_rows.rowsMax(self.rowsOf(.verify)));
+        return @intCast(@min(exl3.project_rows.rowsMax(self.rowsOf(.verify)), exl3.project_rows.ROWS_NAX_BF16_MAX));
     }
 
     /// The model's forwards are `kind`'s from here to `Armed.end`, which puts back what it found. The one writer of

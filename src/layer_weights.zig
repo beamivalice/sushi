@@ -195,7 +195,7 @@ pub const MoeMlpWeights = struct {
     route_scale: f32 = 1.0,
     /// The folded shared expert's launch geometry per row count (index rows - 1). L-qwen4 fills it once at load, so the
     /// launches take it instead of reading the arrays again on every token; null until then.
-    shared_geo: [@intCast(sushi_exl3.project_rows.NAX_ROWS_MAX)]?sushi_exl3.riders_gated.Geometry = @splat(null),
+    shared_geo: [@intCast(sushi_exl3.policy.GATED_FOLD_MAX_ROWS)]?sushi_exl3.riders_gated.Geometry = @splat(null),
     /// A one-bank EXL3 layer's routed launch shape, read at load for the shared-expert fold.
     routed_shape: ?sushi_exl3.fold_gated.BankShape = null,
     /// The routed gate, up and down banks' (bits, group size, mode), solved at load from the arrays above. Null for a

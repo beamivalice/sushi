@@ -231,7 +231,9 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
         if (drafts) owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((max_r - 1 + dsv41_config.ring_slack) * @as(u64, c.head_dim) * 4));
     }
     const joined = coolerJoinedMax(config);
-    const logits_rows: u64 = @max(@as(u64, dsv41_config.verify_rows), joined);
+    // Per-request `logits_fixed` stays capped at `ring_slack` (`m.logits_rows = 16`): `runJoined` copies only each
+    // request's own slice (`<= ring_slack`), even when joined ticks span up to 32 total rows across slots.
+    const logits_rows: u64 = @max(@as(u64, dsv41_config.verify_rows), @min(joined, dsv41_config.ring_slack));
     const logits_fixed: u64 = 2 *| pool_class.poolBytes(@intCast(logits_rows * @as(u64, c.vocab) * 4));
     // `dsv41_store.ensureFixedOwners` pre-allocates `point_slots` fixed point slots, plus per-layer `pend_*_buf`,
     // `verify_pend_*`, `verify_mh`, and `spec_undo` scratch owners.

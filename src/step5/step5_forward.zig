@@ -29,9 +29,9 @@ const Arr = mlx.mlx_array;
 /// Test seam: toggle custom Metal kernels vs pure stock-op reference path on GPU streams.
 pub var kernels_on: bool = true;
 
-/// Maximum concurrent decode rows joined in one tick (16 with NAX matrix units, 8 on SIMD).
+/// Maximum concurrent decode rows joined in one tick (capped at 16 on NAX, 8 on SIMD).
 pub fn joinedRowsMax() c_int {
-    return exl3.project_rows.rowsMax(.{ .exact = true, .wide = true });
+    return @min(exl3.project_rows.rowsMax(.{ .exact = true, .wide = true }), exl3.project_rows.ROWS_NAX_BF16_MAX);
 }
 
 /// Widest solo speculative verify window (pending `t1` + up to 3 MTP drafts).

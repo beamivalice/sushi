@@ -44,6 +44,9 @@ pub const SPAN: usize = cfg_mod.attn_span;
 /// is throughput-bound and keeps the matmul chains.
 pub const NARROW_ROWS: usize = @intCast(cfg_mod.narrow_rows);
 
+/// Maximum total rows in a joined decode/verify pass (`NAX_ROWS_MAX`, 32 on M5 NAX).
+pub const JOINED_NARROW_ROWS: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+
 /// Tests: MLX's quantized matmul rounds its f32 inputs (about 5e-4 relative), so the tight f32 bar
 /// dequantizes the weights and runs a plain matmul instead.
 pub var exact_matmul: bool = false;
