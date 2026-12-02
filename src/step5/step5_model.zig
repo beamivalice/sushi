@@ -419,27 +419,8 @@ pub const Model = struct {
         pending: [max_layers]u8 = @splat(0),
     };
 
-    pub const Seat = struct {
-        req: Request = .{},
-        holder: ?*Request = null,
-        used: u64 = 0,
-        turn: arch_seats.Turn = .{},
-    };
-
-    pub const Lent = struct {
-        model: *Model,
-        was: ?*Request,
-        was_own: bool = false,
-
-        pub fn end(self: Lent) void {
-            self.model.bound = self.was;
-            self.model.own_lent = self.was_own;
-        }
-
-        pub fn endForward(self: Lent) void {
-            if (self.model.serves_requests) self.end();
-        }
-    };
+    pub const Seat = arch_seats.Seat(Request);
+    pub const Lent = arch_seats.Lent(Request);
 
     // ── Seats & Request Binding ──────────────────────────────────────────────────────────────────
 
@@ -457,64 +438,30 @@ pub const Model = struct {
     }
 
     pub fn takeSeat(self: *Model, r: *Request, i: usize) void {
-        const seat = &self.seats[i];
-        std.debug.assert(seat.holder == null and r.seat == null and r.pos == 0 and self.bound != r);
         r.ensureInit(self.config);
-        self.seat_clock += 1;
-        seat.used = self.seat_clock;
-        seat.holder = r;
-        std.mem.swap(Request, r, &seat.req);
-        std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
-        std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
-        seat.req.seat = r.seat;
-        seat.req.model = null;
-        r.seat = @intCast(i);
-        r.model = self;
-        r.pending_turn = .{};
-        r.reach = 0;
+        arch_seats.swapTake(Request, Model, Arr, self.seats, &self.seat_clock, self.bound, self, r, i);
     }
 
     pub fn parkSeat(self: *Model, r: *Request) void {
-        const seat = &self.seats[r.seat orelse return];
-        std.debug.assert(seat.holder == r);
+        const seat_idx = r.seat orelse return;
+        std.debug.assert(self.seats[seat_idx].holder == r);
         if (r.marked or r.pos == 0) {
             r.marked = false;
             r.reset();
         }
-        if (self.bound == r) self.bound = null;
-        seat.holder = null;
-        if (r.pos > 0) {
-            self.seat_clock += 1;
-            seat.used = self.seat_clock;
-        } else {
-            seat.turn = .{};
-        }
-        std.mem.swap(Request, r, &seat.req);
-        std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
-        std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
-        seat.req.model = null;
-        seat.req.pending_turn = .{};
-        r.pending_turn = .{};
-        r.seat = null;
+        arch_seats.swapPark(Request, Arr, self.seats, &self.seat_clock, &self.bound, r);
     }
 
     pub fn isParkedSeat(self: *const Model, r: *const Request) bool {
-        const i = r.seat orelse return false;
-        return i < self.seats.len and &self.seats[i].req == r;
+        return arch_seats.isParked(Request, self.seats, r);
     }
 
     pub fn dropSeat(self: *Model, i: usize) void {
-        if (i >= self.seats.len) return;
-        const seat = &self.seats[i];
-        if (seat.holder != null) return;
-        seat.req.reset();
-        seat.turn = .{};
+        arch_seats.drop(Request, self.seats, i);
     }
 
     pub fn keepsRecord(self: *const Model) bool {
-        if (!self.serves_requests) return true;
-        const r = self.bound orelse return false;
-        return r.seat != null;
+        return arch_seats.keepsRecord(Request, self.serves_requests, self.bound);
     }
 
     pub fn bind(self: *Model, r: *Request) void {
@@ -530,19 +477,13 @@ pub const Model = struct {
     }
 
     pub fn lend(self: *Model, r: *Request) Lent {
-        const was: Lent = .{ .model = self, .was = self.bound, .was_own = self.own_lent };
         r.ensureInit(self.config);
         r.model = self;
-        self.bound = r;
-        self.own_lent = false;
-        return was;
+        return Lent.lend(&self.bound, &self.own_lent, &self.serves_requests, r);
     }
 
     pub fn lendOwn(self: *Model) Lent {
-        const was: Lent = .{ .model = self, .was = self.bound, .was_own = self.own_lent };
-        self.bound = null;
-        self.own_lent = true;
-        return was;
+        return Lent.lendOwn(&self.bound, &self.own_lent, &self.serves_requests);
     }
 
     pub fn lendFor(self: *Model, r: ?*Request) ?Lent {
@@ -554,7 +495,7 @@ pub const Model = struct {
     }
 
     pub fn checkLent(self: *const Model) !void {
-        if (self.serves_requests and self.bound == null and !self.own_lent) return error.Step5NoBoundRequest;
+        if (!arch_seats.isLent(self.serves_requests, self.bound != null, self.own_lent)) return error.Step5NoBoundRequest;
     }
 
     pub fn req(self: *Model) *Request {
@@ -892,44 +833,18 @@ pub const Model = struct {
     }
 
     pub fn initPrefetchBias(self: *Model) !void {
-        var o: Ops = .{ .s = self.s };
-        defer o.deinit();
-        var layers: [max_layers]usize = undefined;
-        var bfs: [max_layers]Arr = undefined;
-        var count: usize = 0;
+        var sources: [max_layers]expert_stream.BiasSource = @splat(.skip);
         for (0..self.config.num_hidden_layers) |l| {
-            const moe = switch (self.layers[l].ffn) {
-                .moe => |m| m,
-                .dense => continue,
-            };
-            if (self.router_bias_host[l] != null) continue;
-            if (moe.router_bias) |rb| {
-                bfs[count] = try o.contiguous(try o.cast(rb, .float32));
-                layers[count] = l;
-                count += 1;
-            } else {
-                const zeros = try self.gpa.alloc(f32, self.config.moe_num_experts);
-                @memset(zeros, 0);
-                self.router_bias_host[l] = zeros;
+            switch (self.layers[l].ffn) {
+                .moe => |moe| sources[l] = if (moe.router_bias) |rb| .{ .tensor = rb } else .{ .zeros = self.config.moe_num_experts },
+                .dense => {},
             }
         }
-        if (count == 0) return;
-        const vec = mlx.mlx_vector_array_new_data(&bfs, count);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        try mlx.check(mlx.mlx_eval(vec));
-        for (layers[0..count], bfs[0..count]) |l, bf| {
-            const raw = try mlx.hostResult(f32, bf, null);
-            const copy = try self.gpa.alloc(f32, raw.len);
-            @memcpy(copy, raw);
-            self.router_bias_host[l] = copy;
-        }
+        try expert_stream.initPrefetchBiases(self.gpa, self.s, sources[0..self.config.num_hidden_layers], self.router_bias_host[0..self.config.num_hidden_layers]);
     }
 
     fn freePrefetchBias(self: *Model) void {
-        for (&self.router_bias_host) |*slot| {
-            if (slot.*) |b| self.gpa.free(b);
-            slot.* = null;
-        }
+        expert_stream.freePrefetchBiases(self.gpa, &self.router_bias_host);
     }
 
     fn packRowsOwned(self: *Model, parts: []const Arr, s: mlx.mlx_stream) !Arr {
@@ -1017,19 +932,10 @@ pub const Model = struct {
 
     // ── Logits & Input Fixed Blocks (D19 / D97) ──────────────────────────────────────────────────
 
-    pub const RowsLmHeadNax = struct {
-        m: *Model,
-        prev: ?bool,
-
-        pub fn end(self: RowsLmHeadNax) void {
-            self.m.rows_lm_head_nax = self.prev;
-        }
-    };
+    pub const RowsLmHeadNax = arch_seats.ScopedOptBool;
 
     pub fn pushRowsLmHeadNax(self: *Model, v: ?bool) RowsLmHeadNax {
-        const saved: RowsLmHeadNax = .{ .m = self, .prev = self.rows_lm_head_nax };
-        self.rows_lm_head_nax = v;
-        return saved;
+        return arch_seats.ScopedOptBool.push(&self.rows_lm_head_nax, v);
     }
 
     pub fn makeLogitsBlocks(self: *Model) !void {
@@ -1159,12 +1065,7 @@ pub const Model = struct {
     pub fn idsInput(self: *Model, ids: []const i32) !Arr {
         if (ids.len > ids_rows) return error.Step5IdsPastBlock;
         const block = self.ids_fixed orelse return error.Step5IdsBlockMissing;
-        const host = std.mem.bytesAsSlice(u32, try mlx.engine.hostWritable(block));
-        for (host[0..ids.len], ids) |*d, v| d.* = @bitCast(v);
-        var view = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(view);
-        try mlx.check(mlx.mlx_slice(&view, block, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, ci(ids.len) }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
-        return view;
+        return fixed_ring.idsInputU32(block, ids, self.s);
     }
 
     // ── Embedding & Splice ───────────────────────────────────────────────────────────────────────
@@ -3019,45 +2920,10 @@ fn f32ToBf16Rne(v: f32) u16 {
 /// Ranks speculative next-layer router picks by `sigmoid(logit) + router_bias + cache_penalty`, descending;
 /// ignores NaN scores and fills unfilled slots with `maxInt(u16)` / `-inf` (skipped by `Engine.rankedWanted`).
 pub fn rankStep5Picks(logits: []const f32, bias: []const f32, penalty: ?[]const f32, out: []u16, best: []f32) void {
-    if (out.len == 0) return;
-    var filled: usize = 0;
-    for (logits, bias, 0..) |x, b, e| {
-        const sig = 1.0 / (1.0 + std.math.exp(-x));
-        const score = sig + b + (if (penalty) |p| p[e] else 0);
-        if (std.math.isNan(score)) continue;
-        if (filled == out.len and score <= best[filled - 1]) continue;
-        var at_i = if (filled < out.len) filled else filled - 1;
-        while (at_i > 0 and best[at_i - 1] < score) : (at_i -= 1) {
-            best[at_i] = best[at_i - 1];
-            out[at_i] = out[at_i - 1];
-        }
-        best[at_i] = score;
-        out[at_i] = @intCast(e);
-        if (filled < out.len) filled += 1;
-    }
-    for (filled..out.len) |i| {
-        out[i] = std.math.maxInt(u16);
-        best[i] = -std.math.inf(f32);
-    }
+    expert_stream.rankPicks(.sigmoid, logits, bias, penalty, out, best);
 }
 
 fn issueStep5Prefetch(self: *const Model, engine: *expert_stream.Engine, pred_layer: usize, pred_logits: Arr, top_k: usize) void {
-    if (mlx.engine.dryOn()) return;
-    const had_error = mlx.errorPending();
-    defer mlx.dropLatchedErrorUnless(had_error);
-    if (!mlx.engine.isStream(self.s)) mlx.check(mlx.mlx_array_eval(pred_logits)) catch return;
-    const logits = mlx.hostResult(f32, pred_logits, null) catch return;
     const bias = self.router_bias_host[pred_layer] orelse return;
-    const rows: usize = @intCast(mlx.getShape(pred_logits)[0]);
-    const e_num = bias.len;
-    if (rows == 0 or rows > 16 or logits.len != rows * e_num) return;
-    var pen_stack: [1024]f32 = undefined;
-    const pen: ?[]const f32 = if (e_num <= pen_stack.len and engine.prefetchPenalty(@intCast(pred_layer), pen_stack[0..e_num])) pen_stack[0..e_num] else null;
-    const cand_max: usize = 12;
-    const n: usize = @min(if (pen != null) @min(@as(usize, self.prefetch_n), top_k) else @as(usize, self.prefetch_n), cand_max, e_num);
-    if (n == 0) return;
-    var cand: [16 * cand_max]u16 = undefined;
-    var score: [16 * cand_max]f32 = undefined;
-    for (0..rows) |r| rankStep5Picks(logits[r * e_num ..][0..e_num], bias, pen, cand[r * n ..][0..n], score[r * n ..][0..n]);
-    engine.prefetch(@intCast(pred_layer), cand[0 .. rows * n], score[0 .. rows * n], rows, n, self.prefetch_m);
+    engine.issueRankedPrefetch(.sigmoid, self.s, pred_layer, pred_logits, bias, top_k, self.prefetch_n, self.prefetch_m);
 }

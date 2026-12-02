@@ -13,7 +13,6 @@ const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_config = @import("dsv41_config.zig");
 const expert_stream_mod = @import("../expert_stream.zig");
 const expert_metrics = @import("../expert_stream/metrics.zig");
-const PrefetchCredit = @import("../prefetch_plan.zig").PrefetchCredit;
 const sushi_exl3 = @import("sushi_exl3");
 const expert_exl3_kernels = sushi_exl3.kernels;
 const expert_quant_mod = @import("../expert_quant.zig");
@@ -491,30 +490,10 @@ fn prefetchIgnoredLine(config: *const ModelConfig) ?[]const u8 {
 /// Starts the expert prefetch at `pct` percent of the read rate the serving pool measures now, or none at 0 or on a
 /// resident load. A failure to start leaves the load without a prefetch.
 fn startExpertPrefetch(engine: *expert_stream_mod.Engine, mdl: *dsv41_model.Model, pct: u8) !void {
-    if (pct == 0) {
-        log.info("[dsv41] expert prefetch off (--ssd-prefetch 0)\n", .{});
-        return;
+    if (engine.startPrefetchWithProbe("[dsv41]", pct, prefetch_lead_rows, false)) |probe| {
+        mdl.prefetch_lead_rows = prefetch_lead_rows;
+        expert_stream_mod.Engine.logPrefetchOn("[dsv41]", pct, probe, null);
     }
-    if (engine.plan.resident) {
-        log.info("[dsv41] expert prefetch off (every routed expert is resident)\n", .{});
-        return;
-    }
-    const probe = engine.probeReadRate() catch |e| {
-        log.warn("[dsv41] expert prefetch off: the read-rate probe failed ({s})\n", .{@errorName(e)});
-        return;
-    };
-    if (probe.max_bps <= 0) {
-        log.warn("[dsv41] expert prefetch off: the read-rate probe read nothing\n", .{});
-        return;
-    }
-    const targets = engine.prefetchTargets(prefetch_lead_rows);
-    const credit = PrefetchCredit.init(pct, probe.max_bps, targets);
-    engine.startPrefetch(credit) catch |e| {
-        log.warn("[dsv41] expert prefetch off: {s}\n", .{@errorName(e)});
-        return;
-    };
-    mdl.prefetch_lead_rows = prefetch_lead_rows;
-    log.info("[dsv41] expert prefetch on: {d}% of {d:.1} GB/s (probe k2/k4/k8 {d:.1}/{d:.1}/{d:.1} GB/s)\n", .{ pct, probe.max_bps / 1e9, probe.bps[0] / 1e9, probe.bps[1] / 1e9, probe.bps[2] / 1e9 });
 }
 
 /// Whether the chunk's CED decoder tail is read by nothing (`dsv41_forward.extendState`): no restore point at its end,

@@ -14,7 +14,8 @@ const qat_mod = @import("dsv41_qat.zig");
 const exl3 = @import("sushi_exl3");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const tp = @import("../tp.zig");
-const prefetch_cand_max = @import("../expert_stream/prefetch.zig").Prefetcher.cand_max;
+const prefetch_mod = @import("../expert_stream/prefetch.zig");
+const prefetch_cand_max = prefetch_mod.Prefetcher.cand_max;
 const w_mod = @import("dsv41_weights.zig");
 
 const A = sc_mod.A;
@@ -665,20 +666,7 @@ fn predictLogits(sc: *Scope, ctx: MoeCtx, h: A, j: usize) !A {
 /// The `out.len` experts of `logits` with the highest router pick score (sqrt-softplus plus the pick bias and optional
 /// cache-bias penalty), best first; `best` receives their scores.
 fn rankPicks(logits: []const f32, bias: []const f32, penalty: ?[]const f32, out: []u16, best: []f32) void {
-    var filled: usize = 0;
-    for (logits, bias, 0..) |x, b, e| {
-        const soft = if (x > 20) x else std.math.log1p(std.math.exp(x));
-        const score = @sqrt(soft) + b + (if (penalty) |p| p[e] else 0);
-        if (filled == out.len and score <= best[filled - 1]) continue;
-        var at = if (filled < out.len) filled else filled - 1;
-        while (at > 0 and best[at - 1] < score) : (at -= 1) {
-            best[at] = best[at - 1];
-            out[at] = out[at - 1];
-        }
-        best[at] = score;
-        out[at] = @intCast(e);
-        if (filled < out.len) filled += 1;
-    }
+    prefetch_mod.rankPicks(.sqrt_softplus, logits, bias, penalty, out, best);
 }
 
 /// Hands the stream the experts the prefetch layer's router is expected to pick, ranked from `u.pred`.

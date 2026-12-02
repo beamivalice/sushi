@@ -1425,19 +1425,9 @@ fn layerTypesHash(xfm: *const Trunk) [16]u8 {
 }
 
 pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
-    var d: manifest.Digest = .{};
-    d.add("plan envelope arch", envelope_arch);
-    d.addInt("plan envelope version", manifest.envelope_version);
-    d.add("manifest scope", &in.manifest_key.scope);
-    d.add("manifest build", &in.manifest_key.build);
-    d.addInt("reach", in.reach);
-    d.addInt("joined", if (in.joined > 1) @min(in.joined, MAX_BATCH_ROWS) else 0);
-    d.addInt("kv scheme", @intFromEnum(in.kv.scheme));
-    d.addInt("kv bits", in.kv.bits);
-    d.addInt("kv group", in.kv.group_size);
-    d.addInt("mtp kv scheme", @intFromEnum(in.mtp_head_kv.scheme));
-    d.addInt("mtp kv bits", in.mtp_head_kv.bits);
-    d.addInt("mtp kv group", in.mtp_head_kv.group_size);
+    var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, in.manifest_key, in.reach, in.joined, MAX_BATCH_ROWS);
+    cooler_pipelines.addEnvelopeKv(&d, "kv ", in.kv);
+    cooler_pipelines.addEnvelopeKv(&d, "mtp kv ", in.mtp_head_kv);
     d.addInt("has mtp", @intFromBool(in.has_mtp));
     d.addInt("mtp max depth", mtp_mod.MAX_DEPTH);
     d.addInt("max concurrent", in.max_concurrent);
@@ -1643,14 +1633,7 @@ pub fn restoreFromEnvelope(
     if (xfm.expert_stream) |eng| try eng.fixSpecMaps();
     try qwen4_sample_plan.initCached(xfm, p, masks);
 
-    const narrow_layout = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
-    const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
-    log.info("[qwen4-plan] loaded cached envelope ({d} KB scratch, {d} KB host ring, {d} wide widths) in {d} ms; skipped dry probes\n", .{
-        narrow_layout.scratch >> 10,
-        narrow_layout.host >> 10,
-        env.wide.len,
-        ms,
-    });
+    cooler_pipelines.logEnvelopeRestored("[qwen4-plan]", p.narrow, p.alignment, env.wide.len, t0, "; skipped dry probes");
     return p;
 }
 

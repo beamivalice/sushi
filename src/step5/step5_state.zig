@@ -101,23 +101,14 @@ pub const State = struct {
 /// Moves every entry of `from` except vision tower (`vision_model.*`) and projector (`vit_large_projector.*`) tensors
 /// into a new map owned by the caller. Vision/projector tensors stay in `from` for the shared `VisionEncoder`.
 pub fn takeWeights(allocator: std.mem.Allocator, from: *model_weights.Weights, c: *const @import("step5_config.zig").Config) !*model_weights.Weights {
-    const own = try allocator.create(model_weights.Weights);
-    own.* = model_weights.Weights.init(allocator);
-    errdefer {
-        own.deinit();
-        allocator.destroy(own);
-    }
-    try own.map.ensureTotalCapacity(from.map.count());
-    var it = from.map.iterator();
-    while (it.next()) |e| {
-        if (@import("step5_census.zig").roleOf(c, e.key_ptr.*)) |r| {
-            if (r.role == .vision or r.role == .projector) continue;
-        } else |_| {}
-        own.map.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
-    }
-    var moved = own.map.iterator();
-    while (moved.next()) |e| _ = from.map.remove(e.key_ptr.*);
-    return own;
+    const Config = @import("step5_config.zig").Config;
+    const keep = struct {
+        fn f(ctx: *const anyopaque, key: []const u8) bool {
+            const cfg: *const Config = @ptrCast(@alignCast(ctx));
+            if (@import("step5_census.zig").roleOf(cfg, key)) |r| return r.role != .vision and r.role != .projector else |_| return true;
+        }
+    }.f;
+    return from.takeFiltered(allocator, c, keep);
 }
 
 /// Drops an open verify's mark, if any; with `reset`, resets model state too (round failed mid-way).

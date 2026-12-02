@@ -88,21 +88,14 @@ pub const State = struct {
 /// Moves every entry of `from` but the vision tower's into a new map the caller owns. The tower stays in `from`, the
 /// map the shared loader builds its vision encoder from; `deinit` of `from` frees nothing the model reads.
 pub fn takeWeights(allocator: std.mem.Allocator, from: *model_weights.Weights, c: *const @import("hy4_config.zig").Config) !*model_weights.Weights {
-    const own = try allocator.create(model_weights.Weights);
-    own.* = model_weights.Weights.init(allocator);
-    errdefer {
-        own.deinit();
-        allocator.destroy(own);
-    }
-    try own.map.ensureTotalCapacity(from.map.count());
-    var it = from.map.iterator();
-    while (it.next()) |e| {
-        if (@import("hy4_census.zig").roleOf(c, e.key_ptr.*)) |r| if (r.role == .vision) continue else {} else |_| {}
-        own.map.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
-    }
-    var moved = own.map.iterator();
-    while (moved.next()) |e| _ = from.map.remove(e.key_ptr.*);
-    return own;
+    const Config = @import("hy4_config.zig").Config;
+    const keep = struct {
+        fn f(ctx: *const anyopaque, key: []const u8) bool {
+            const cfg: *const Config = @ptrCast(@alignCast(ctx));
+            if (@import("hy4_census.zig").roleOf(cfg, key)) |r| return r.role != .vision else |_| return true;
+        }
+    }.f;
+    return from.takeFiltered(allocator, c, keep);
 }
 
 /// Drops an open verify's mark, if any; with `reset` the model's state too (a round that failed mid-way).

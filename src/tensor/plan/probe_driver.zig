@@ -1,11 +1,36 @@
-//! Shared Cooler dry-probe driver, two-fill parity verifier, and region-need folding
-//! (`qwen4`, `dsv41`, `hy4flash`, `encode_media`).
+//! Shared Cooler dry-probe driver, two-fill parity verifier, token-id probe fillers, and region-need folding.
 //!
 //! Pure host tier: zero MLX imports.
 const std = @import("std");
+const log = @import("../../log.zig");
 const plan = @import("plan_api.zig");
 const plan_trace = @import("plan_trace.zig");
 const region = @import("plan_region.zig");
+
+/// Input token pattern used across two-fill dry-probe parity sweeps.
+pub const Ids = enum { zeros, spread };
+
+/// Fills `ids` with either all zeroes (`.zeros`) or deterministic non-image spread tokens
+/// `(i * stride + 3) % vocab` (`.spread`), skipping `image_id` when non-zero.
+pub fn fillSpreadIds(ids: []u32, kind: Ids, vocab: u32, image_id: u32, stride: usize) void {
+    const v_mod: u32 = @max(vocab, 2);
+    switch (kind) {
+        .zeros => @memset(ids, 0),
+        .spread => for (ids, 0..) |*id, i| {
+            var tok: u32 = @intCast((i * stride + 3) % v_mod);
+            if (image_id != 0 and tok == image_id) tok = (tok + 1) % v_mod;
+            id.* = tok;
+        },
+    }
+}
+
+/// Logs a two-fill dry-probe mismatch (`ProbeDataSteers`) under `log_tag`.
+pub fn logDataSteers(log_tag: []const u8, rows: usize, n: usize, mm: Mismatch) void {
+    switch (mm) {
+        .pass_count => |pc| log.err("{s} a forward of {d} rows at {d} records {d} passes over one input and {d} over another: its data steers a choice no `plan.choose` declares\n", .{ log_tag, rows, n, pc.first, pc.second }),
+        .trace => |tr| log.err("{s} a forward of {d} rows at {d} records two shapes over two inputs (pass {d}, {t} at {d}: {d} B against {d} B): its data steers a size no `plan.bound` declares\n", .{ log_tag, rows, n, tr.pass, tr.diff.what, tr.diff.at, tr.first_bytes, tr.second_bytes }),
+    }
+}
 
 /// Owned traces produced by driving one dry probe across every reachable `plan.choose` branch.
 pub const Passes = struct {
@@ -236,4 +261,15 @@ test "probe_driver: recordChecked passes identical fills and reports pass_count 
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "probe_driver: fillSpreadIds handles zeros, spread stride, and skips image_id" {
+    const t = std.testing;
+    var ids: [5]u32 = @splat(99);
+    fillSpreadIds(&ids, .zeros, 100, 3, 7919);
+    try t.expectEqualSlices(u32, &.{ 0, 0, 0, 0, 0 }, &ids);
+
+    fillSpreadIds(&ids, .spread, 10, 3, 7);
+    // raw: (0*7+3)%10=3 -> skipped to 4; (1*7+3)%10=0; (2*7+3)%10=7; (3*7+3)%10=4; (4*7+3)%10=1.
+    try t.expectEqualSlices(u32, &.{ 4, 0, 7, 4, 1 }, &ids);
 }

@@ -7,7 +7,6 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model_weights = @import("../model_weights.zig");
 const engram_mod = @import("../engram.zig");
-const Ops = @import("../mlx_ops.zig").Ops;
 const trunk_stq = @import("../trunk_stq.zig");
 const fwd = @import("hy4_forward.zig");
 const hy4_config = @import("hy4_config.zig");
@@ -351,36 +350,17 @@ pub fn initPrefetchBias(
     layers: *const [max_layers]Layer,
     router_bias_host: *[max_layers]?[]f32,
 ) !void {
-    var o: Ops = .{ .s = s };
-    defer o.deinit();
-    var layer_ids: [max_layers]usize = undefined;
-    var bfs: [max_layers]Arr = undefined;
-    var count: usize = 0;
+    const expert_stream = @import("../expert_stream.zig");
+    var sources: [max_layers]expert_stream.BiasSource = @splat(.skip);
     for (0..config.layers) |l| {
-        const m = switch (layers[l].ffn) {
-            .moe => |moe| moe,
-            .dense => continue,
-        };
-        if (router_bias_host[l] != null) continue;
-        bfs[count] = try o.contiguous(try o.cast(m.router.bias, .float32));
-        layer_ids[count] = l;
-        count += 1;
+        switch (layers[l].ffn) {
+            .moe => |moe| sources[l] = .{ .tensor = moe.router.bias },
+            .dense => {},
+        }
     }
-    if (count == 0) return;
-    const vec = mlx.mlx_vector_array_new_data(&bfs, count);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    try mlx.check(mlx.mlx_eval(vec));
-    for (layer_ids[0..count], bfs[0..count]) |l, bf| {
-        const raw = try mlx.hostResult(f32, bf, null);
-        const copy = try gpa.alloc(f32, raw.len);
-        @memcpy(copy, raw);
-        router_bias_host[l] = copy;
-    }
+    try expert_stream.initPrefetchBiases(gpa, s, sources[0..config.layers], router_bias_host[0..config.layers]);
 }
 
 pub fn freePrefetchBias(gpa: std.mem.Allocator, router_bias_host: *[max_layers]?[]f32) void {
-    for (router_bias_host) |*slot| {
-        if (slot.*) |b| gpa.free(b);
-        slot.* = null;
-    }
+    @import("../expert_stream.zig").freePrefetchBiases(gpa, router_bias_host);
 }

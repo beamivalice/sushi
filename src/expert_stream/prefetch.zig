@@ -458,6 +458,71 @@ pub const Prefetcher = struct {
     }
 };
 
+/// Router activation used to rank speculative expert-prefetch candidates on the host.
+pub const PickScore = enum {
+    /// `sigmoid(logit) + bias + penalty`.
+    sigmoid,
+    /// `sqrt(softplus(logit)) + bias + penalty` (with `softplus(x) = x` for `x > 20`).
+    sqrt_softplus,
+};
+
+/// Ranks the `out.len` highest-scoring experts of `logits` (plus `bias` and optional cache-bias
+/// `penalty`) descending into `out` and `best`. Skips NaN scores and fills any unfilled tail slots
+/// with `maxInt(u16)` / `-inf` (skipped as held by `Prefetcher.Host.rankedWanted`).
+pub fn rankPicks(
+    comptime mode: PickScore,
+    logits: []const f32,
+    bias: []const f32,
+    penalty: ?[]const f32,
+    out: []u16,
+    best: []f32,
+) void {
+    if (out.len == 0) return;
+    var filled: usize = 0;
+    for (logits, bias, 0..) |x, b, e| {
+        const base: f32 = switch (mode) {
+            .sigmoid => 1.0 / (1.0 + std.math.exp(-x)),
+            .sqrt_softplus => @sqrt(if (x > 20) x else std.math.log1p(std.math.exp(x))),
+        };
+        const score = base + b + (if (penalty) |p| p[e] else 0);
+        if (std.math.isNan(score)) continue;
+        if (filled == out.len and score <= best[filled - 1]) continue;
+        var at_i = if (filled < out.len) filled else filled - 1;
+        while (at_i > 0 and best[at_i - 1] < score) : (at_i -= 1) {
+            best[at_i] = best[at_i - 1];
+            out[at_i] = out[at_i - 1];
+        }
+        best[at_i] = score;
+        out[at_i] = @intCast(e);
+        if (filled < out.len) filled += 1;
+    }
+    for (filled..out.len) |i| {
+        out[i] = std.math.maxInt(u16);
+        best[i] = -std.math.inf(f32);
+    }
+}
+
+test "prefetcher: rankPicks ranks sigmoid and sqrt_softplus descending, skips NaNs, and fills sentinels" {
+    const t = std.testing;
+    const nan = std.math.nan(f32);
+    const logits = [_]f32{ 0.0, nan, 2.0, -2.0 };
+    const bias = [_]f32{ 0.1, 10.0, 0.0, 0.5 };
+    const pen = [_]f32{ 0.0, 0.0, -0.5, 0.2 };
+    var out: [4]u16 = undefined;
+    var best: [4]f32 = undefined;
+    rankPicks(.sigmoid, &logits, &bias, &pen, &out, &best);
+    // e=3: sig(-2)+0.7 ≈ 0.8192, e=0: sig(0)+0.1 = 0.6, e=2: sig(2)-0.5 ≈ 0.3808, e=1: NaN -> sentinel.
+    try t.expectEqualSlices(u16, &.{ 3, 0, 2, std.math.maxInt(u16) }, &out);
+    try t.expect(best[0] > best[1] and best[1] > best[2]);
+    try t.expectEqual(-std.math.inf(f32), best[3]);
+
+    var out_sp: [2]u16 = undefined;
+    var best_sp: [2]f32 = undefined;
+    rankPicks(.sqrt_softplus, &.{ 25.0, 0.0, 4.0 }, &.{ 0.0, 0.0, 0.0 }, null, &out_sp, &best_sp);
+    try t.expectEqualSlices(u16, &.{ 0, 2 }, &out_sp);
+    try t.expectApproxEqAbs(@as(f32, 5.0), best_sp[0], 1e-5);
+}
+
 test "prefetcher: touches inspects busy layer and wrapped job ring accurately" {
     const t = std.testing;
     var pf: Prefetcher = .{

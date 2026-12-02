@@ -74,6 +74,170 @@ pub fn release(views: []const View, spare: ?usize) ?usize {
     return if (!views[s].held and views[s].parked) s else null;
 }
 
+/// One live seat slot holding a parked conversation's request state between turns.
+pub fn Seat(comptime Request: type) type {
+    return struct {
+        /// The parked request: holds state while no slot runs it and is lent where read parked (a flush).
+        req: Request = .{},
+        /// The slot request currently running this seat's conversation.
+        holder: ?*Request = null,
+        /// The model's `seat_clock` when this seat was last taken or parked.
+        used: u64 = 0,
+        /// The last request seated here.
+        turn: Turn = .{},
+    };
+}
+
+/// Scoped borrow guard restoring `(bound, own_lent)` on `end()` (or `endForward()` for multi-request loads).
+pub fn Lent(comptime Request: type) type {
+    return struct {
+        const Self = @This();
+        bound_ptr: *?*Request,
+        own_lent_ptr: *bool,
+        serves_multi_ptr: *const bool,
+        was: ?*Request,
+        was_own: bool = false,
+
+        pub fn capture(bound: *?*Request, own_lent: *bool, serves_multi: *const bool) Self {
+            return .{
+                .bound_ptr = bound,
+                .own_lent_ptr = own_lent,
+                .serves_multi_ptr = serves_multi,
+                .was = bound.*,
+                .was_own = own_lent.*,
+            };
+        }
+
+        pub fn lend(bound: *?*Request, own_lent: *bool, serves_multi: *const bool, r: *Request) Self {
+            const was = capture(bound, own_lent, serves_multi);
+            bound.* = r;
+            own_lent.* = false;
+            return was;
+        }
+
+        pub fn lendOwn(bound: *?*Request, own_lent: *bool, serves_multi: *const bool) Self {
+            const was = capture(bound, own_lent, serves_multi);
+            bound.* = null;
+            own_lent.* = true;
+            return was;
+        }
+
+        pub fn end(self: Self) void {
+            self.bound_ptr.* = self.was;
+            self.own_lent_ptr.* = self.was_own;
+        }
+
+        /// Closes a forward's scope: multi-request loads unwind on every forward, while single-request loads stay bound.
+        pub fn endForward(self: Self) void {
+            if (self.serves_multi_ptr.*) self.end();
+        }
+    };
+}
+
+/// True when the model currently has a valid request state lent (always true on single-request loads).
+pub fn isLent(serves_multi: bool, has_bound: bool, own_lent: bool) bool {
+    return !serves_multi or has_bound or own_lent;
+}
+
+/// True when the active request keeps a live prefix record (always on single-request loads; seated requests only when multi).
+pub fn keepsRecord(comptime Request: type, serves_multi: bool, bound: ?*const Request) bool {
+    if (!serves_multi) return true;
+    const r = bound orelse return false;
+    return r.seat != null;
+}
+
+/// True when `r` is the parked backing `Request` inside `seats` (not a live slot request holding it).
+pub fn isParked(comptime Request: type, seats: []const Seat(Request), r: *const Request) bool {
+    const i = r.seat orelse return false;
+    return i < seats.len and &seats[i].req == r;
+}
+
+/// Resets what seat `i` parks; a held seat's state belongs to its running request and stays.
+pub fn drop(comptime Request: type, seats: []Seat(Request), i: usize) void {
+    if (i >= seats.len) return;
+    const seat = &seats[i];
+    if (seat.holder != null) return;
+    seat.req.reset();
+    seat.turn = .{};
+}
+
+/// Whole-request seat take for models whose `Request` owns its full KV/history state inline:
+/// swaps `r` with `seats[i].req` while keeping `logits_fixed`/`logits_turn` pinned to the slot request.
+pub fn swapTake(
+    comptime Request: type,
+    comptime Model: type,
+    comptime Arr: type,
+    seats: []Seat(Request),
+    seat_clock: *u64,
+    bound: ?*const Request,
+    m: *Model,
+    r: *Request,
+    i: usize,
+) void {
+    const seat = &seats[i];
+    std.debug.assert(seat.holder == null and r.seat == null and r.pos == 0 and bound != r);
+    seat_clock.* += 1;
+    seat.used = seat_clock.*;
+    seat.holder = r;
+    std.mem.swap(Request, r, &seat.req);
+    // Logits rings belong to the slot's Request, never to the parked seat: a cancelled slot's
+    // Generator may still hold a pending logits view until cleanup/deinit.
+    std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
+    std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
+    seat.req.seat = @intCast(i);
+    seat.req.model = null;
+    r.seat = @intCast(i);
+    r.model = m;
+    r.pending_turn = .{};
+    // Never carry the evicted conversation's `reach` into the new request's lookup.
+    r.reach = 0;
+}
+
+/// Whole-request seat park matching `swapTake`: parks `r`'s state back on its seat and restores the empty
+/// slot request while keeping `logits_fixed`/`logits_turn` pinned to `r`.
+pub fn swapPark(
+    comptime Request: type,
+    comptime Arr: type,
+    seats: []Seat(Request),
+    seat_clock: *u64,
+    bound: *?*Request,
+    r: *Request,
+) void {
+    const seat = &seats[r.seat orelse return];
+    std.debug.assert(seat.holder == r);
+    if (bound.* == r) bound.* = null;
+    seat.holder = null;
+    if (r.pos > 0) {
+        seat_clock.* += 1;
+        seat.used = seat_clock.*;
+    } else {
+        seat.turn = .{};
+    }
+    std.mem.swap(Request, r, &seat.req);
+    std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
+    std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
+    seat.req.model = null;
+    seat.req.pending_turn = .{};
+    r.pending_turn = .{};
+    r.seat = null;
+}
+
+/// Concrete scoped override guard for an optional boolean flag (e.g. `rows_lm_head_nax`).
+pub const ScopedOptBool = struct {
+    ptr: *?bool,
+    prev: ?bool,
+
+    pub fn push(ptr: *?bool, v: ?bool) ScopedOptBool {
+        const saved: ScopedOptBool = .{ .ptr = ptr, .prev = ptr.* };
+        ptr.* = v;
+        return saved;
+    }
+
+    pub fn end(self: ScopedOptBool) void {
+        self.ptr.* = self.prev;
+    }
+};
+
 test "a new request takes the seat its prompt continues, else an empty one, else the least recently used, never a held one" {
     const t = std.testing;
     // The conversation it continues furthest wins over an empty seat and over a newer conversation.
@@ -122,4 +286,90 @@ test "admission releases parked seats least recently used first, and the waiting
     // Nothing parked, or only what a running request holds.
     try t.expectEqual(@as(?usize, null), release(&.{ .{}, .{ .held = true, .parked = true } }, null));
     try t.expectEqual(@as(?usize, null), release(&.{ .{}, .{ .held = true, .parked = true } }, 1));
+}
+
+test "Seat/Lent/swapTake/swapPark/ScopedOptBool preserve logits pins, borrow restoration, and parked predicates" {
+    const t = std.testing;
+    const Fixtures = struct {
+        const MockModel = struct {
+            bound: ?*MockReq = null,
+            own_lent: bool = false,
+            serves_multi: bool = true,
+            seat_clock: u64 = 0,
+            rows_lm_head_nax: ?bool = null,
+            seats: [2]Seat(MockReq) = .{ .{ .req = .{ .seat = 0 } }, .{ .req = .{ .seat = 1 } } },
+        };
+        const MockReq = struct {
+            model: ?*MockModel = null,
+            seat: ?u8 = null,
+            pos: usize = 0,
+            reach: usize = 0,
+            pending_turn: Turn = .{},
+            logits_fixed: [2]?u32 = .{ null, null },
+            logits_turn: u1 = 0,
+            fn reset(self: *@This()) void {
+                self.pos = 0;
+            }
+        };
+    };
+    const MockModel = Fixtures.MockModel;
+    const MockReq = Fixtures.MockReq;
+
+    var m: MockModel = .{};
+    try t.expect(!isLent(m.serves_multi, m.bound != null, m.own_lent));
+    try t.expect(!keepsRecord(MockReq, m.serves_multi, m.bound));
+    try t.expect(isParked(MockReq, &m.seats, &m.seats[0].req));
+
+    var r1: MockReq = .{ .logits_fixed = .{ 11, 12 }, .logits_turn = 1 };
+    m.seats[0].req.pos = 7;
+    m.seats[0].req.reach = 99;
+    swapTake(MockReq, MockModel, u32, &m.seats, &m.seat_clock, m.bound, &m, &r1, 0);
+    try t.expectEqual(@as(usize, 7), r1.pos);
+    try t.expectEqual(@as(usize, 0), r1.reach);
+    try t.expectEqual(@as(?u8, 0), r1.seat);
+    try t.expectEqual([2]?u32{ 11, 12 }, r1.logits_fixed);
+    try t.expectEqual(@as(u1, 1), r1.logits_turn);
+    try t.expectEqual(@as(?*MockReq, &r1), m.seats[0].holder);
+    try t.expect(!isParked(MockReq, &m.seats, &r1));
+
+    const l1 = Lent(MockReq).lend(&m.bound, &m.own_lent, &m.serves_multi, &r1);
+    try t.expect(isLent(m.serves_multi, m.bound != null, m.own_lent));
+    try t.expect(keepsRecord(MockReq, m.serves_multi, m.bound));
+    {
+        const l2 = Lent(MockReq).lendOwn(&m.bound, &m.own_lent, &m.serves_multi);
+        try t.expect(m.bound == null and m.own_lent);
+        try t.expect(isLent(m.serves_multi, m.bound != null, m.own_lent));
+        l2.endForward();
+    }
+    try t.expectEqual(@as(?*MockReq, &r1), m.bound);
+    try t.expect(!m.own_lent);
+    l1.end();
+    try t.expect(m.bound == null and !m.own_lent);
+
+    r1.pos = 15;
+    swapPark(MockReq, u32, &m.seats, &m.seat_clock, &m.bound, &r1);
+    try t.expectEqual(@as(?u8, null), r1.seat);
+    try t.expectEqual(@as(usize, 0), r1.pos);
+    try t.expectEqual([2]?u32{ 11, 12 }, r1.logits_fixed);
+    try t.expectEqual(@as(usize, 15), m.seats[0].req.pos);
+    try t.expectEqual(@as(?*MockReq, null), m.seats[0].holder);
+
+    drop(MockReq, &m.seats, 0);
+    try t.expectEqual(@as(usize, 0), m.seats[0].req.pos);
+
+    // Default-initialized seat (without pre-populated `req.seat`) still tags both `r` and backing `seat.req` with `i`.
+    m.seats[1] = .{};
+    var r2: MockReq = .{};
+    swapTake(MockReq, MockModel, u32, &m.seats, &m.seat_clock, m.bound, &m, &r2, 1);
+    try t.expectEqual(@as(?u8, 1), r2.seat);
+    try t.expectEqual(@as(?u8, 1), m.seats[1].req.seat);
+    try t.expect(isParked(MockReq, &m.seats, &m.seats[1].req));
+    swapPark(MockReq, u32, &m.seats, &m.seat_clock, &m.bound, &r2);
+    try t.expectEqual(@as(?u8, null), r2.seat);
+    try t.expectEqual(@as(?u8, 1), m.seats[1].req.seat);
+
+    const g = ScopedOptBool.push(&m.rows_lm_head_nax, true);
+    try t.expectEqual(@as(?bool, true), m.rows_lm_head_nax);
+    g.end();
+    try t.expectEqual(@as(?bool, null), m.rows_lm_head_nax);
 }

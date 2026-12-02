@@ -1,7 +1,7 @@
 //! Unified D97 static-arena lifecycle (per-model narrow arena + shared wide arena), tail-aliasing mount, and RAII
 //! narrow/wide execution guards.
 //!
-//! Eliminates the per-architecture copy-paste bug class across DS41, Qwen4, and Hy4-Flash:
+//! Eliminates per-architecture copy-paste across all Cooler architectures:
 //! - `mount` allocates this load's dedicated per-model narrow arena AND mounts the shared wide arena + optional
 //!   resident-gated tail-aliasing with full errdefer rollback (`releaseAliasedLayers` + `narrowArenaDestroy` + `arenaRelease`).
 //! - `deinit` ALWAYS unaliases expert layers, destroys the per-model narrow arena, and releases the shared wide arena
@@ -40,6 +40,33 @@ pub fn aliasEngineForServingWith(comptime AliasEngine: type, engine: ?*AliasEngi
     if (!eng.plan.resident) return eng;
     if (comptime builtin.is_test) if (force_alias_for_test or extra_force) return eng;
     return null;
+}
+
+/// Logs a wide-region overflow refusal when `core.refused_wide` is latched and returns `true`.
+pub fn logWideRefusal(log_tag: []const u8, rows: usize, at: usize, region_rows: usize) bool {
+    const r = core.refused_wide orelse return false;
+    log.err("{s} a forward of {d} rows at {d} asked {d} KB of the region's {s}, past the {d} KB the load holds (measured at {d}-row chunks)\n", .{
+        log_tag,
+        rows,
+        at,
+        r.asked >> 10,
+        if (r.host) "host ring" else "scratch",
+        r.room >> 10,
+        region_rows,
+    });
+    return true;
+}
+
+/// Logs the standard static-arena ready summary after `ArenaHost.mount`.
+pub fn logArenaReady(log_tag: []const u8, layout: region.Layout, narrow_bytes: u64, wide_rows: usize) void {
+    log.info("{s} arena ready: wide scratch {d} KB, host ring {d} KB x {d}; own narrow {d} KB (wide chunk {d})\n", .{
+        log_tag,
+        layout.g >> 10,
+        layout.h >> 10,
+        layout.replicas,
+        narrow_bytes >> 10,
+        wide_rows,
+    });
 }
 
 /// Production `ArenaHost` wired to `tensor/core.zig`, `plan_api.zig`, and `expert_stream.Engine`.

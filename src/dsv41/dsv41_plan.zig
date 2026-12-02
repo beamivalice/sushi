@@ -108,27 +108,17 @@ pub const Plans = struct {
     }
 };
 
-pub const Ids = enum { zeros, spread };
+pub const Ids = plan.probe.Ids;
 
 pub const Passes = plan.probe.Passes;
 
 fn spreadIds(c: *const cfg_mod.Config, ids: []u32, kind: Ids, has_img: bool) void {
-    const vocab = @max(c.vocab, 2);
     if (has_img and c.image_token_id != 0 and ids.len > 1) {
         ids[0] = 0;
         for (ids[1..]) |*t| t.* = c.image_token_id;
         return;
     }
-    switch (kind) {
-        .zeros => @memset(ids, 0),
-        .spread => {
-            for (ids, 0..) |*t, i| {
-                var tok: u32 = @intCast((i * 7 + 3) % vocab);
-                if (c.image_token_id != 0 and tok == c.image_token_id) tok = (tok + 1) % vocab;
-                t.* = tok;
-            }
-        },
-    }
+    plan.probe.fillSpreadIds(ids, kind, c.vocab, c.image_token_id, 7);
 }
 
 fn dryPend(m: *const Model, st: *store_mod.State, n: usize) !void {
@@ -1938,13 +1928,7 @@ fn modelFlagsMask(m: *const Model) u32 {
 }
 
 pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
-    var d: manifest.Digest = .{};
-    d.add("plan envelope arch", envelope_arch);
-    d.addInt("plan envelope version", manifest.envelope_version);
-    d.add("manifest scope", &in.manifest_key.scope);
-    d.add("manifest build", &in.manifest_key.build);
-    d.addInt("reach", in.reach);
-    d.addInt("joined", if (in.joined > 1) @min(in.joined, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))) else 0);
+    var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, in.manifest_key, in.reach, in.joined, @intCast(exl3.project_rows.NAX_ROWS_MAX));
     d.addInt("chunk max", in.chunk_max);
     d.addInt("lazy head", @intFromBool(in.lazy_head));
     d.addInt("route spec", @intFromBool(in.route_spec));
@@ -2097,14 +2081,7 @@ pub fn restoreFromEnvelope(
     try cooler_pipelines.restoreWideEntries(gpa, &p.wide_cache, env.wide);
     try @import("dsv41_sample_plan.zig").initCached(m, p, masks);
 
-    const narrow_layout = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
-    const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
-    log.info("[dsv41-plan] loaded cached envelope ({d} KB scratch, {d} KB host ring, {d} wide widths) in {d} ms; skipped dry probes\n", .{
-        narrow_layout.scratch >> 10,
-        narrow_layout.host >> 10,
-        env.wide.len,
-        ms,
-    });
+    cooler_pipelines.logEnvelopeRestored("[dsv41-plan]", p.narrow, p.alignment, env.wide.len, t0, "; skipped dry probes");
     return p;
 }
 

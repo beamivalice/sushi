@@ -1,5 +1,5 @@
 //! Shared Cooler fixed-ring buffer ownership, sole-slot selection, and in-place retention primitives
-//! (`qwen4`, `dsv41`, `hy4flash`, `ssm_cache`, `sample_arena`).
+//! across static-bill architectures and sample/cache arenas.
 //!
 //! All live outputs that must outlive `core.endNarrow()` / `core.endWide()` copy into pre-allocated
 //! ring owners outside the scratch arena so no arena allocation escapes and sealed pools receive zero asks.
@@ -251,6 +251,17 @@ pub fn writeGroupBlock(blocks: *[2]?Arr, turn_ptr: *u1, joined: Arr, start: c_in
     const shape = [3]c_int{ 1, stop - start, vocab };
     try mlx.check(mlx.mlx_reshape(&out, view, &shape, 3, s));
     return out;
+}
+
+/// Copies `ids` (`i32` slice) as `u32` into pre-allocated `[1, max_rows]` u32 ring block `block` in place
+/// and returns a `[1, ids.len]` zero-copy slice view.
+pub fn idsInputU32(block: Arr, ids: []const i32, s: mlx.mlx_stream) !Arr {
+    const host = std.mem.bytesAsSlice(u32, try mlx.engine.hostWritable(block));
+    for (host[0..ids.len], ids) |*d, v| d.* = @bitCast(v);
+    var view = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(view);
+    try mlx.check(mlx.mlx_slice(&view, block, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, @intCast(ids.len) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    return view;
 }
 
 test "fixed_ring: ensureCap and ensureSlice reuse matching capacity, grow on mismatch, and freeSlice clears slots" {

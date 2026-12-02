@@ -185,6 +185,74 @@ pub const Prepared = struct {
 /// Below this share of the routed rows kept, a drop's answers say nothing of the model's quality (`kept_share`).
 const drop_quality_floor = 0.5;
 
+pub const PickScore = prefetch_mod.PickScore;
+pub const rankPicks = prefetch_mod.rankPicks;
+
+/// Host bias source for `initPrefetchBiases`.
+pub const BiasSource = union(enum) {
+    skip,
+    tensor: mlx.mlx_array,
+    zeros: usize,
+};
+
+/// Evaluates per-layer router bias tensors into contiguous host `[]f32` slices in `out`,
+/// skipping already-populated entries and zero-filling `.zeros` entries.
+pub fn initPrefetchBiases(
+    gpa: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    sources: []const BiasSource,
+    out: []?[]f32,
+) !void {
+    std.debug.assert(sources.len == out.len);
+    const layer_ids = try gpa.alloc(usize, sources.len);
+    defer gpa.free(layer_ids);
+    const bfs = try gpa.alloc(mlx.mlx_array, sources.len);
+    defer gpa.free(bfs);
+    var count: usize = 0;
+    defer for (bfs[0..count]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+
+    for (sources, 0..) |src, l| {
+        if (out[l] != null) continue;
+        switch (src) {
+            .skip => {},
+            .zeros => |n| {
+                const z = try gpa.alloc(f32, n);
+                @memset(z, 0);
+                out[l] = z;
+            },
+            .tensor => |arr| {
+                var casted = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(casted);
+                try mlx.check(mlx.mlx_astype(&casted, arr, .float32, s));
+                var contig = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(contig);
+                try mlx.check(mlx.mlx_contiguous(&contig, casted, false, s));
+                bfs[count] = contig;
+                layer_ids[count] = l;
+                count += 1;
+            },
+        }
+    }
+    if (count == 0) return;
+    const vec = mlx.mlx_vector_array_new_data(bfs.ptr, count);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    try mlx.check(mlx.mlx_eval(vec));
+    for (layer_ids[0..count], bfs[0..count]) |l, bf| {
+        const raw = try mlx.hostResult(f32, bf, null);
+        out[l] = try gpa.dupe(f32, raw);
+    }
+}
+
+/// Frees all host router-bias slices allocated by `initPrefetchBiases`.
+pub fn freePrefetchBiases(gpa: std.mem.Allocator, biases: []?[]f32) void {
+    for (biases) |*slot| {
+        if (slot.*) |b| gpa.free(b);
+        slot.* = null;
+    }
+}
+
 pub const Engine = struct {
     allocator: std.mem.Allocator,
     geometry: Geometry,
@@ -1284,6 +1352,103 @@ pub const Engine = struct {
             .cache_snapshots = &self.cache_snapshots,
         };
         self.prefetcher = try Prefetcher.create(host, serving, credit, self.smallestExpertBytes());
+    }
+
+    /// Probes SSD read rate and starts the expert prefetcher at `pct`% of measured bandwidth for
+    /// predictions `lead_rows` layers ahead. Returns the probe reading when started, or `null` when
+    /// disabled, resident, targetless (when `check_targets_zero`), or when probe/start fails (logged).
+    pub fn startPrefetchWithProbe(
+        self: *Engine,
+        tag: []const u8,
+        pct: u8,
+        lead_rows: u8,
+        check_targets_zero: bool,
+    ) ?ProbeReading {
+        if (pct == 0) {
+            log.info("{s} expert prefetch off (--ssd-prefetch 0)\n", .{tag});
+            return null;
+        }
+        if (self.plan.resident) {
+            log.info("{s} expert prefetch off (every routed expert is resident)\n", .{tag});
+            return null;
+        }
+        const targets = self.prefetchTargets(lead_rows);
+        if (check_targets_zero and targets == 0) {
+            log.info("{s} expert prefetch off (no rate-grouped streamed layers)\n", .{tag});
+            return null;
+        }
+        const probe = self.probeReadRate() catch |e| {
+            log.warn("{s} expert prefetch off: the read-rate probe failed ({s})\n", .{ tag, @errorName(e) });
+            return null;
+        };
+        if (probe.max_bps <= 0) {
+            log.warn("{s} expert prefetch off: the read-rate probe read nothing\n", .{tag});
+            return null;
+        }
+        const credit = PrefetchCredit.init(pct, probe.max_bps, targets);
+        self.startPrefetch(credit) catch |e| {
+            log.warn("{s} expert prefetch off: {s}\n", .{ tag, @errorName(e) });
+            return null;
+        };
+        return probe;
+    }
+
+    /// Logs the standard startup banner once `startPrefetchWithProbe` and model bias init succeed.
+    pub fn logPrefetchOn(tag: []const u8, pct: u8, probe: ProbeReading, lead_rows: ?u8) void {
+        if (lead_rows) |lead| {
+            log.info("{s} expert prefetch on: {d}% of {d:.1} GB/s (probe k2/k4/k8 {d:.1}/{d:.1}/{d:.1} GB/s, lead={d})\n", .{
+                tag,
+                pct,
+                probe.max_bps / 1e9,
+                probe.bps[0] / 1e9,
+                probe.bps[1] / 1e9,
+                probe.bps[2] / 1e9,
+                lead,
+            });
+        } else {
+            log.info("{s} expert prefetch on: {d}% of {d:.1} GB/s (probe k2/k4/k8 {d:.1}/{d:.1}/{d:.1} GB/s)\n", .{
+                tag,
+                pct,
+                probe.max_bps / 1e9,
+                probe.bps[0] / 1e9,
+                probe.bps[1] / 1e9,
+                probe.bps[2] / 1e9,
+            });
+        }
+    }
+
+    /// Ranks speculative router predictions `pred_logits` on the host using `mode` + `bias` + optional
+    /// cache-bias penalty and submits the resulting prefetch job for `pred_layer`. Best-effort: drops
+    /// any newly latched MLX error on host readback.
+    pub fn issueRankedPrefetch(
+        self: *Engine,
+        comptime mode: PickScore,
+        s: mlx.mlx_stream,
+        pred_layer: usize,
+        pred_logits: mlx.mlx_array,
+        bias: []const f32,
+        top_k: usize,
+        prefetch_n: u8,
+        prefetch_m: u8,
+    ) void {
+        if (mlx.engine.dryOn()) return;
+        const had_error = mlx.errorPending();
+        defer mlx.dropLatchedErrorUnless(had_error);
+        if (!mlx.engine.isStream(s)) mlx.check(mlx.mlx_array_eval(pred_logits)) catch return;
+        const logits = mlx.hostResult(f32, pred_logits, null) catch return;
+        const rows: usize = @intCast(mlx.getShape(pred_logits)[0]);
+        const e_num = bias.len;
+        const max_rows: usize = Prefetcher.rows_max;
+        if (rows == 0 or rows > max_rows or logits.len != rows * e_num) return;
+        var pen_stack: [1024]f32 = undefined;
+        const pen: ?[]const f32 = if (e_num <= pen_stack.len and self.prefetchPenalty(@intCast(pred_layer), pen_stack[0..e_num])) pen_stack[0..e_num] else null;
+        const cand_max: usize = Prefetcher.cand_max;
+        const n: usize = @min(if (pen != null) @min(@as(usize, prefetch_n), top_k) else @as(usize, prefetch_n), cand_max, e_num);
+        if (n == 0) return;
+        var cand: [max_rows * cand_max]u16 = undefined;
+        var score: [max_rows * cand_max]f32 = undefined;
+        for (0..rows) |r| rankPicks(mode, logits[r * e_num ..][0..e_num], bias, pen, cand[r * n ..][0..n], score[r * n ..][0..n]);
+        self.prefetch(@intCast(pred_layer), cand[0 .. rows * n], score[0 .. rows * n], rows, n, prefetch_m);
     }
 
     fn stopPrefetch(self: *Engine) void {

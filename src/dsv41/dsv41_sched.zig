@@ -72,16 +72,7 @@ pub fn allowsHostedNarrow(slot: *const Slot) bool {
     const xfm = arch_handle.trunk(h);
     const m = xfm.arch_state.dsv41.model orelse return false;
     const p = m.plans orelse return false;
-    if (p.host.narrow_arena == null) return false;
-    if (slot.legacy_gen) |*g| {
-        if (g.drafter_on) {
-            if (!dsv41_plan.groupPlanned(m)) return false;
-            const verify_max = dsv41_plan.groupVerifyMax(m);
-            if (g.drafter_diag != .off) return false;
-            if (g.drafter_copy_rows) |cr| if (cr > verify_max) return false;
-        }
-    }
-    return true;
+    return group_sched.allowsHostedNarrow(slot, p.host.narrow_arena != null, true, dsv41_plan.groupPlanned(m), dsv41_plan.groupVerifyMax(m));
 }
 
 pub fn sampleJoinedRows(
@@ -411,19 +402,11 @@ const GroupTraits = struct {
         for (batch, reqs, 0..) |slot, req, i| {
             if (!wants_draft[i]) continue;
             const gen = &slot.legacy_gen.?;
-            const rem = gen.max_tokens -| gen.completion_tokens;
-            var max_d = @min(m.cfg.dspark.block, @min(cap - n, rem -| 1));
+            const max_d = group_sched.slotMaxDrafts(gen, m.cfg.dspark.block, std.math.maxInt(usize), cap, n);
             var min_d: usize = 1;
             switch (gen.drafter_diag) {
-                .rows => |r| {
-                    max_d = @min(max_d, r -| 1);
-                    min_d = @min(max_d, @max(@as(usize, 1), r -| 1));
-                },
-                .off, .log => {
-                    max_d = @min(max_d, gen.drafter_policy.range.max_rows -| 1);
-                    if (gen.drafter_policy.draftLimit()) |lim| max_d = @min(max_d, lim);
-                    min_d = @min(max_d, @max(@as(usize, 1), gen.drafter_policy.range.min_rows -| 1));
-                },
+                .rows => |r| min_d = @min(max_d, @max(@as(usize, 1), r -| 1)),
+                .off, .log => min_d = @min(max_d, @max(@as(usize, 1), gen.drafter_policy.range.min_rows -| 1)),
                 .sweep => {},
             }
             if (max_d == 0) continue;
@@ -795,17 +778,11 @@ pub fn parkState(slot: *Slot) void {
 
 /// The restore has reads left that call nothing of the model (`sched.restorePause`): the lend goes, the seat stays.
 pub fn restorePause(slot: *Slot, xfm: *Trunk) void {
-    const dsv = xfm.arch_state.dsv41.model orelse return;
-    if (!dsv.serves_rows) return;
-    std.debug.assert(dsv.bound == slotRequest(slot));
-    dsv41_model.unbindRows(dsv, null);
+    group_sched.restorePause(RestoreHooks, slot, xfm);
 }
 
 pub fn restoreResume(slot: *Slot, xfm: *Trunk) void {
-    const dsv = xfm.arch_state.dsv41.model orelse return;
-    if (!dsv.serves_rows) return;
-    std.debug.assert(dsv.bound == null);
-    _ = dsv41_model.lendFor(dsv, slotRequest(slot));
+    group_sched.restoreResume(RestoreHooks, slot, xfm);
 }
 
 const RestoreHooks = struct {
@@ -821,6 +798,12 @@ const RestoreHooks = struct {
     }
     pub fn assertBound(dsv: *dsv41_model.Model, slot: *Slot) void {
         std.debug.assert(dsv.bound == slotRequest(slot));
+    }
+    pub fn assertUnbound(dsv: *dsv41_model.Model) void {
+        std.debug.assert(dsv.bound == null);
+    }
+    pub fn lendRestore(dsv: *dsv41_model.Model, slot: *Slot) void {
+        _ = dsv41_model.lendFor(dsv, slotRequest(slot));
     }
     pub fn clearLiveAndReset(slot: *Slot, dsv: *dsv41_model.Model) void {
         if (slot.model.prefix_cache) |*hc| if (dsv41_prefix.liveFor(hc, dsv)) |live| live.clear(hc.allocator);
