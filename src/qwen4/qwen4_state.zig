@@ -16,14 +16,11 @@ const qwen4_gdn = @import("qwen4_gdn.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
-const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_qsa = @import("qwen4_qsa.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
-const qwen4_plan = @import("qwen4_plan.zig");
+const qwen4_plan = @import("qwen4_plan_exec.zig");
 const model = @import("../model.zig");
-const mtp_mod = @import("../mtp.zig");
-const sushi_exl3 = @import("sushi_exl3");
 const Trunk = trunk.Trunk;
 
 /// The model-lifetime state.
@@ -223,7 +220,7 @@ pub const Ctx = struct {
     /// Which QSA arm served each full-attention call of this request: the `[qsa-arms]` line is a per-request meter
     /// (`logMeters`), and a batched forward notes each call on every slot's own ctx. The MTP head's forward builds its
     /// own ctx, so its QSA layer is not in the trunk's tally.
-    qsa_arms: qwen4_qsa_attn.QsaArmCounts = .{},
+    qsa_arms: qwen4_qsa_state.QsaArmCounts = .{},
     /// MTP head: its one QSA entry, not `ssm_entries[layer]`, and the absolute position of its key row 0. Null/0 on
     /// the trunk.
     qsa_entry: ?*trunk.SSMCacheEntry = null,
@@ -274,11 +271,7 @@ pub const Ctx = struct {
 
     /// The widest verify block whose rows keep their decode tick's arithmetic: a trellis trunk's linears keep a row's
     /// one-row arm only to `rowsMax` rows, past which they take the sorted GEMM; an affine trunk's, at every width.
-    pub fn verifyRowsMax(config: *const model.ModelConfig) ?usize {
-        if (config.trunk_quant == null) return null;
-        const rows = sushi_exl3.project_rows.rowsMax(.{ .exact = true, .wide = true });
-        return @min(mtp_mod.MAX_DEPTH + 1, @as(usize, @intCast(rows)));
-    }
+    pub const verifyRowsMax = qwen4_gdn.verifyRowsMax;
 };
 
 /// `owned_bf16` takes the mixer's pre-transposed arrays so the trunk frees them with its own.

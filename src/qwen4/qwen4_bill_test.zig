@@ -66,6 +66,7 @@ const qsaMaskBytes = bills_policy.qsaMaskBytes;
 const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
+const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const request_policy = @import("../request_policy.zig");
 const reservedCacheTokens = bills_policy.reservedCacheTokens;
 const resolvePrefillChunk = bills_mlx.resolvePrefillChunk;
@@ -98,10 +99,10 @@ pub fn qsaScoreFusedOffGuard() struct {
 /// The incidents these bills reproduce ran an engine that rebuilt the whole kv8 cache per layer.
 pub fn qsaWholeRebuildGuard() struct {
     pub fn deinit(_: @This()) void {
-        qwen4_qsa_attn.qsa_attn_kernel_override = null;
+        qwen4_qsa_state.qsa_attn_kernel_override = null;
     }
 } {
-    qwen4_qsa_attn.qsa_attn_kernel_override = false;
+    qwen4_qsa_state.qsa_attn_kernel_override = false;
     return .{};
 }
 
@@ -635,12 +636,12 @@ test "qsaMaskBytes: a qwen4_exp twin bills the QSA mask and steps a rung the sam
     const gathered_composed = qsaMaskBytes(&gathering, 4096, 250_000);
     try t.expect(gathered_composed > 0);
     try t.expect(gathered_composed < 4 * 4096 * 250_000);
-    try t.expectEqual(qwen4_qsa_attn.qsaPrefillTransientBytes(4, 4096, 250_000, 4, 128), gathered_composed);
+    try t.expectEqual(qwen4_qsa_select.qsaPrefillTransientBytes(4, 4096, 250_000, 4, 128), gathered_composed);
     matrix.end();
     matrix = @import("sushi_exl3").device.forceMatrix(null);
     qwen4_qsa_select.qsa_score_fused_override = true;
     const gathered_fused = qsaMaskBytes(&gathering, 4096, 250_000);
-    try t.expectEqual(qwen4_qsa_attn.qsaPrefillTransientBytes(4, 4096, 250_000, 4, 128), gathered_fused);
+    try t.expectEqual(qwen4_qsa_select.qsaPrefillTransientBytes(4, 4096, 250_000, 4, 128), gathered_fused);
     if (qwen4_qsa_select.qsaScoreFusedActive()) {
         try t.expect(gathered_fused < gathered_composed);
     }
@@ -1203,9 +1204,9 @@ test "a QSA arch's kv-quant dequant scratch follows the widest forward that stil
     // A short prompt never rebuilds more than it stores.
     try t.expectEqual(@as(u64, 1000) * layer_bytes, kvDequantScratchBytes(&cfg, 1000, 16));
     // Either kill switch brings the whole-cache rebuild (the generic term) back.
-    qwen4_qsa_attn.qsa_attn_kernel_override = false;
+    qwen4_qsa_state.qsa_attn_kernel_override = false;
     try t.expectEqual(@as(u64, 0), kvDequantScratchBytes(&cfg, seq, 16));
-    qwen4_qsa_attn.qsa_attn_kernel_override = null;
+    qwen4_qsa_state.qsa_attn_kernel_override = null;
     qwen4_qsa_gather.qsa_gather_override = false;
     defer qwen4_qsa_gather.qsa_gather_override = null;
     try t.expectEqual(@as(u64, 0), kvDequantScratchBytes(&cfg, seq, 16));

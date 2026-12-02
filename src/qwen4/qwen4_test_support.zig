@@ -220,7 +220,7 @@ pub fn logicalSsmCapture(s: mlx.mlx_stream, entry: *const SSMCacheEntry) !mlx.ml
         };
         var i: c_int = 1;
         while (i < rows) : (i += 1) {
-            const state = try gdn_decode.replayState(entry.spec_replay, entry.spec_conv_input, i, s);
+            const state = try entry.spec_replay.replayState(entry.spec_conv_input, i, s);
             defer _ = mlx.mlx_array_free(state);
             parts[built] = mlx.mlx_array_new();
             built += 1;

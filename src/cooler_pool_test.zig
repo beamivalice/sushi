@@ -61,15 +61,14 @@ fn requirePoolCapDir(comptime C: type, dir: []const u8) !void {
 }
 
 fn resetQwenHeld(ld: *Load) !void {
+    const prefix_arch = @import("arch/prefix.zig");
     try ld.xfm.resetCache();
     if (ld.xfm.ssm_entries) |entries| for (entries) |*e| {
-        e.qsa_reserve_rows = 0;
-        e.qsa_end_rows = 0;
+        prefix_arch.aux.clearQsaReservation(e);
     };
     if (comptime @hasField(@TypeOf(ld.xfm.arch_state), "qwen4")) {
         if (ld.xfm.arch_state.qwen4.mtp) |*m| {
-            m.entry.qsa_reserve_rows = 0;
-            m.entry.qsa_end_rows = 0;
+            prefix_arch.aux.clearQsaReservation(&m.entry);
         }
     }
 }

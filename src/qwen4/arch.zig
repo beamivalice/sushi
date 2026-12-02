@@ -51,8 +51,8 @@ pub const prefix = @import("qwen4_prefix.zig"); // slot:prefix (S2c)
 pub const bill = @import("qwen4_bill.zig"); // slot:bill (S2d)
 
 pub const kernels = struct {
-    pub const batchedGatherOn = qwen4_qsa_gather.qsaBatchedGatherOn;
-    pub const batchedGatherFloor = qwen4_qsa_gather.qsaBatchedGatherFloor;
+    pub const batchedGatherOn = @import("qwen4_qsa_attn.zig").qsaBatchedGatherOn;
+    pub const batchedGatherFloor = @import("qwen4_qsa_attn.zig").qsaBatchedGatherFloor;
     pub const scoreFusedFor = qwen4_qsa_select.qsaScoreFusedActiveFor;
     pub const warmEnvCaches = @import("qwen4_qsa_attn.zig").warmQsaEnvCaches;
     pub const diagArmed = @import("qwen4_profile_env.zig").profileArmed;

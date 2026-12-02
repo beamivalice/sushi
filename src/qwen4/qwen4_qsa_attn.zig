@@ -1,5 +1,10 @@
+//! Tier 2 QSA attention kernels: split-K sparse attention, decode/verify/batched gather
+//! orchestration, and block-to-mask expansion. Imports only Tiers 0-1 (`qwen4_qsa_state`,
+//! `qwen4_qsa_select`, `qwen4_qsa_gather`), `qwen4_common`, and `qwen4_attn_kernels`.
+
 const trunk_mod = @import("../trunk.zig");
 const qwen4_attn_kernels = @import("qwen4_attn_kernels.zig");
+const qwen4_common = @import("qwen4_common.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const trunk_helpers_test = @import("../trunk_helpers_test.zig");
 const attn_kernels = @import("../attn_kernels.zig");
@@ -8,13 +13,6 @@ const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const kv_quant = @import("../kv_quant.zig");
-const qwen4_qsa = @import("qwen4_qsa.zig");
-const noteQsaArmForSlots = qwen4_qsa.noteQsaArmForSlots;
-const qsaAlignedSparseAttn = qwen4_qsa.qsaAlignedSparseAttn;
-const qsaBatchedGatherAttn = qwen4_qsa.qsaBatchedGatherAttn;
-const qsaPooledRowContiguous = qwen4_qsa.qsaPooledRowContiguous;
-const qsaScoreFusedEligibleFrom = qwen4_qsa.qsaScoreFusedEligibleFrom;
-const qsaScoreSheet = qwen4_qsa.qsaScoreSheet;
 const KVQuantConfig = kv_quant.KVQuantConfig;
 const model_mod = @import("../model.zig");
 const log = @import("../log.zig");
@@ -35,23 +33,48 @@ const KVCache = trunk_mod.KVCache;
 const KvPrefixView = trunk_mod.KvPrefixView;
 const QSA_ATTN_BK = trunk_mod.QSA_ATTN_BK;
 const QsaAttnCfgKey = trunk_mod.QsaAttnCfgKey;
-const QsaBlockFixture = qwen4_qsa_gather.QsaBlockFixture;
 const SSMCacheEntry = trunk_mod.SSMCacheEntry;
 const ShapeKey = trunk_mod.ShapeKey;
 const bf16Scalar = trunk_mod.bf16Scalar;
-const gatherQsa256 = qwen4_qsa_gather.gatherQsa256;
 const maxAbsDiffF32 = trunk_helpers_test.maxAbsDiffF32;
-const qsaDecodeGatherEnabled = qwen4_qsa_gather.qsaDecodeGatherEnabled;
-const qsaDecodeGatherIdsHost = qwen4_qsa_gather.qsaDecodeGatherIdsHost;
-const qsaGatherEnabled = qwen4_qsa_gather.qsaGatherEnabled;
-const qsaScoreFusedActiveFor = qwen4_qsa_select.qsaScoreFusedActiveFor;
-const qsaScoreRowsPerChunk = qwen4_qsa_select.qsaScoreRowsPerChunk;
-const qsaScoreSheetComposed = qwen4_qsa_select.qsaScoreSheetComposed;
-const qsaSelectKernelEnabled = qwen4_qsa_select.qsaSelectKernelEnabled;
 const sliceAttentionSeq = trunk_mod.sliceAttentionSeq;
 const splitKAttnDispatch = trunk_mod.splitKAttnDispatch;
 const splitMaskedSdpa256 = qwen4_attn_kernels.splitMaskedSdpa256;
+const qwen4Standin = qwen4_common.qwen4Standin;
+// Tier 0 (`qwen4_qsa_state`)
+const OneShotBits = qwen4_qsa_state.OneShotBits;
+const QsaArm = qwen4_qsa_state.QsaArm;
+const QsaArmCounts = qwen4_qsa_state.QsaArmCounts;
+const QsaDecline = qwen4_qsa_state.QsaDecline;
+const QsaDeclineReason = qwen4_qsa_state.QsaDeclineReason;
+const qsaAttnKernelEnabled = qwen4_qsa_state.qsaAttnKernelEnabled;
+const qsaEngagedBit = qwen4_qsa_state.qsaEngagedBit;
+const qsaWidthBucket = qwen4_qsa_state.qsaWidthBucket;
 const ssmFreeQsaState = qwen4_qsa_state.ssmFreeQsaState;
+// Tier 1a (`qwen4_qsa_select`)
+const QSA_SCORE_SHEET_BUDGET_MB_DEFAULT = qwen4_qsa_select.QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
+const QSA_SCORE_SHEET_BUDGET_MB_MAX = qwen4_qsa_select.QSA_SCORE_SHEET_BUDGET_MB_MAX;
+const qsaPooledRowContiguous = qwen4_qsa_select.qsaPooledRowContiguous;
+const qsaPrefillTransientBytes = qwen4_qsa_select.qsaPrefillTransientBytes;
+const qsaScoreFusedActiveFor = qwen4_qsa_select.qsaScoreFusedActiveFor;
+const qsaScoreFusedEligibleFrom = qwen4_qsa_select.qsaScoreFusedEligibleFrom;
+const qsaScoreRowsPerChunk = qwen4_qsa_select.qsaScoreRowsPerChunk;
+const qsaScoreSheet = qwen4_qsa_select.qsaScoreSheet;
+const qsaScoreSheetBudget = qwen4_qsa_select.qsaScoreSheetBudget;
+const qsaScoreSheetComposed = qwen4_qsa_select.qsaScoreSheetComposed;
+const qsaScoreSheetMbFrom = qwen4_qsa_select.qsaScoreSheetMbFrom;
+// Tier 1b (`qwen4_qsa_gather`)
+const QsaBlockFixture = qwen4_qsa_gather.QsaBlockFixture;
+const fusedSdpa256Masked = qwen4_qsa_gather.fusedSdpa256Masked;
+const gatherQsa256 = qwen4_qsa_gather.gatherQsa256;
+const gatherQsa256Packed = qwen4_qsa_gather.gatherQsa256Packed;
+const qsaBatchedGatherEnabled = qwen4_qsa_gather.qsaBatchedGatherEnabled;
+const qsaDecodeGatherEnabled = qwen4_qsa_gather.qsaDecodeGatherEnabled;
+const qsaDecodeGatherIdsHost = qwen4_qsa_gather.qsaDecodeGatherIdsHost;
+const qsaGatherEnabled = qwen4_qsa_gather.qsaGatherEnabled;
+const qsaGatherMinKv = qwen4_qsa_gather.qsaGatherMinKv;
+const qsaGatherRowL = qwen4_qsa_gather.qsaGatherRowL;
+const qsaGatherRowPos = qwen4_qsa_gather.qsaGatherRowPos;
 
 /// Measured split count (M5 Max, qwen4_exp, kv 62k, 8-bit KV, 12 counterbalanced boots):
 /// every count 8..64 beats the union gather by 5-13%, only S=6's 16-vs-32 clears the noise
@@ -177,12 +200,6 @@ pub fn qsaAttnBk() c_int {
     return v;
 }
 
-pub var qsa_attn_kernel_override: ?bool = null;
-
-pub fn qsaAttnKernelEnabled() bool {
-    return qsa_attn_kernel_override orelse true;
-}
-
 pub fn qsaAttnCfgBuilds() usize {
     return attn_kernels.qsa_attn_cfgs.builds;
 }
@@ -267,156 +284,8 @@ pub fn qsaSparseAttn(
     return out;
 }
 
-/// One-shot gate keyed by a small bit index. `take` returns true the FIRST
-/// time each bit is asked for.
-pub const OneShotBits = struct {
-    seen: u32 = 0,
-
-    pub fn take(self: *OneShotBits, bit: u5) bool {
-        const m: u32 = @as(u32, 1) << bit;
-        if (self.seen & m != 0) return false;
-        self.seen |= m;
-        return true;
-    }
-    pub fn reset(self: *OneShotBits) void {
-        self.seen = 0;
-    }
-};
-
-/// Which arm served one qwen4_exp full-attention call.
-pub const QsaArm = enum(u2) { mask = 0, decode_gather = 1, verify_gather = 2, prefill_gather = 3 };
-
-/// Query-width bucket: decode (1), verify (2 .. FUSED256_MIN_Q_LEN-1),
-/// prefill (>= FUSED256_MIN_Q_LEN). The meters are one-shot PER BUCKET so a
-/// decode-width engagement at 16k cannot vouch for a verify-width call at
-/// 62k — which is exactly the confusion a single global bool created.
-pub fn qsaWidthBucket(seq_len: c_int) u2 {
-    if (seq_len <= 1) return 0;
-    if (seq_len < FUSED256_MIN_Q_LEN) return 1;
-    return 2;
-}
-
-/// Why a gather arm handed the call back to the dense mask.
-pub const QsaDeclineReason = enum(u5) {
-    disabled,
-    width,
-    geometry,
-    dtype,
-    kv_floor,
-    no_win,
-    quant_layout,
-    gather_shape,
-
-    pub fn text(self: QsaDeclineReason) []const u8 {
-        return switch (self) {
-            .disabled => "kill switch",
-            .width => "query width not this arm's",
-            .geometry => "geometry",
-            .dtype => "dtype",
-            .kv_floor => "kv below the arm's floor",
-            .no_win => "no sparsity win (gathered rows >= kv)",
-            .quant_layout => "quant triple layout",
-            .gather_shape => "gathered slab shape",
-        };
-    }
-};
-
-/// Decline reporter threaded through one gather call: `no(reason)` logs at
-/// most once per (arm, reason) for the process and hands the caller the
-/// decline. `s`/`kv` are filled in as soon as the guards learn them (-1 =
-/// not yet known at that guard).
-pub const QsaDecline = struct {
-    bits: *OneShotBits,
-    arm: []const u8,
-    s: c_int = -1,
-    kv: c_int = -1,
-
-    pub fn no(self: *QsaDecline, r: QsaDeclineReason) ?mlx.mlx_array {
-        if (self.bits.take(@backingInt(r))) {
-            log.info(
-                "[{s}] declined: {s} (S={d} kv={d}) — the dense [S, kv] mask arm serves this call\n",
-                .{ self.arm, r.text(), self.s, self.kv },
-            );
-        }
-        return null;
-    }
-};
-
-/// Per-request tally of which arm served each full-attention call. One
-/// increment per attention layer; read and reset where the request's
-/// `[qsa-arms]` line is emitted. It lives on the REQUEST's `ForwardCtx`
-/// (the Generator's own), never on the shared Trunk: qwen4 text slots
-/// batch-decode on one Trunk and a cold prefill interleaves with other
-/// slots' decode ticks, so a Trunk-level tally prints the union of
-/// every concurrent slot and leaves the next finisher an empty one.
-pub const QsaArmCounts = struct {
-    mask: u32 = 0,
-    decode: u32 = 0,
-    verify: u32 = 0,
-    prefill: u32 = 0,
-
-    pub fn note(self: *QsaArmCounts, arm: QsaArm) void {
-        switch (arm) {
-            .mask => self.mask +|= 1,
-            .decode_gather => self.decode +|= 1,
-            .verify_gather => self.verify +|= 1,
-            .prefill_gather => self.prefill +|= 1,
-        }
-    }
-    /// A gather served the call: which gather is the query WIDTH's business.
-    pub fn noteGather(self: *QsaArmCounts, seq_len: c_int) void {
-        self.note(switch (qsaWidthBucket(seq_len)) {
-            0 => .decode_gather,
-            1 => .verify_gather,
-            else => .prefill_gather,
-        });
-    }
-    pub fn total(self: QsaArmCounts) u32 {
-        return self.mask +| self.decode +| self.verify +| self.prefill;
-    }
-    /// Read and clear this request's tally. Null when nothing was counted
-    /// (not a QSA arch, or below the sparse budget) so a caller never prints
-    /// a meaningless `qsa=mask 0/0`.
-    pub fn take(self: *QsaArmCounts) ?QsaArmCounts {
-        const c = self.*;
-        self.reset();
-        if (c.total() == 0) return null;
-        return c;
-    }
-    /// The arm that served the most calls; null when nothing was counted.
-    /// Ties break toward the CHEAPEST arm that could have run so a tie never
-    /// reads as "the mask arm is fine".
-    pub fn majority(self: QsaArmCounts) ?QsaArm {
-        if (self.total() == 0) return null;
-        var best: QsaArm = .mask;
-        var best_n: u32 = self.mask;
-        if (self.decode >= best_n) {
-            best = .decode_gather;
-            best_n = self.decode;
-        }
-        if (self.verify >= best_n) {
-            best = .verify_gather;
-            best_n = self.verify;
-        }
-        if (self.prefill >= best_n) {
-            best = .prefill_gather;
-            best_n = self.prefill;
-        }
-        return best;
-    }
-    pub fn reset(self: *QsaArmCounts) void {
-        self.* = .{};
-    }
-};
-
-/// Engagement meters, one-shot per (arm, width bucket): bit = arm*4 + bucket.
-pub var qsa_engaged_bits: OneShotBits = .{};
 var qsa_decode_decline_bits: OneShotBits = .{};
 var qsa_verify_decline_bits: OneShotBits = .{};
-
-pub fn qsaEngagedBit(arm: QsaArm, seq_len: c_int) u5 {
-    return @as(u5, @backingInt(arm)) * 4 + @as(u5, qsaWidthBucket(seq_len));
-}
 
 /// take_axis + materialized copy: quantized kernels (dequantize included)
 /// misread the strided view take hands back, so the gather-then-dequantize
@@ -628,7 +497,7 @@ pub fn qsaDecodeGatherAttn(
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out, q_rope, gk, gv, attn_scale, "array", add4, .{ .ctx = null }, false, s));
-    if (qsa_engaged_bits.take(qsaEngagedBit(.decode_gather, qs[2]))) {
+    if (qwen4_qsa_state.qsa_engaged_bits.take(qsaEngagedBit(.decode_gather, qs[2]))) {
         log.info("[qsa-decode-gather] engaged (S={d} kv={d} rows={d})\n", .{ qs[2], kv, gathered_len });
     }
     return out;
@@ -1121,7 +990,7 @@ pub fn qsaVerifyGatherAttn(
     } else {
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out, q_rope, gk, gv, attn_scale, "array", add4, .{ .ctx = null }, false, s));
     }
-    if (qsa_engaged_bits.take(qsaEngagedBit(.verify_gather, seq_len))) {
+    if (qwen4_qsa_state.qsa_engaged_bits.take(qsaEngagedBit(.verify_gather, seq_len))) {
         log.info("[qsa-verify-gather] engaged (S={d} kv={d} rows={d})\n", .{ seq_len, kv, geom.rows });
     }
     return out;
@@ -1230,91 +1099,187 @@ pub fn qsaMaskFromBlockSel(s: mlx.mlx_stream, blk_sel: mlx.mlx_array, offset: c_
     return mask;
 }
 
-/// Bound on the per-chunk [n_idx, rows, nb] f32 indexer score sheet: the
-/// prefill selection runs in row chunks so 4096 rows x 64k blocks x 4 heads
-/// (4.3 GB at 256k) never materializes at once.
-///
-/// A lever because at long context it decides the prefill's row chunk: at kv 383k (nb ~95.8k)
-/// 256 MB leaves room for ~171 rows, so a 4096-token chunk is re-split into 24 indexer passes.
-/// `SUSHI_QSA_SCORE_SHEET_MB` moves it; the forward and the memory bill both read it
-/// through `qsaScoreRowsPerChunk`, so a wider sheet is billed, never just spent.
-pub const QSA_SCORE_SHEET_BUDGET_MB_DEFAULT: u64 = 256;
-
-/// Upper bound on the lever: a fat-fingered value must become a named 400, not a Metal OOM.
-pub const QSA_SCORE_SHEET_BUDGET_MB_MAX: u64 = 4096;
-
-var qsa_score_sheet_mb_cached: ?u64 = null;
-/// Test seam: bypass the env read entirely.
-pub var qsa_score_sheet_mb_override: ?u64 = null;
-var qsa_score_sheet_logged: bool = false;
-
-/// Resolve the raw env value to a megabyte count: absent/0 = default, above the cap clamps.
-pub fn qsaScoreSheetMbFrom(raw: ?[]const u8) u64 {
-    const text = raw orelse return QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
-    if (text.len == 0) return QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
-    const parsed = std.fmt.parseInt(u64, text, 10) catch return QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
-    if (parsed == 0) return QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
-    return @min(parsed, QSA_SCORE_SHEET_BUDGET_MB_MAX);
+pub fn qsaBatchedGatherOn(seq_len: c_int) bool {
+    const st = qwen4Standin();
+    if (st.attn_qsa or st.attn_sdpa) return false;
+    if (!qsaBatchedGatherEnabled()) return false;
+    if (!qsaGatherEnabled()) return false;
+    if (seq_len <= 1) return qsaDecodeGatherEnabled();
+    return qsaVerifyGatherEnabled();
 }
 
-/// The live sheet budget in bytes. Read once, logged once when not the default.
-pub fn qsaScoreSheetBudget() u64 {
-    if (qsa_score_sheet_mb_override) |mb| return mb << 20;
-    if (qsa_score_sheet_mb_cached) |mb| return mb << 20;
-    const raw = std.c.getenv("SUSHI_QSA_SCORE_SHEET_MB");
-    const mb = qsaScoreSheetMbFrom(if (raw) |r| std.mem.sliceTo(r, 0) else null);
-    qsa_score_sheet_mb_cached = mb;
-    if (mb != QSA_SCORE_SHEET_BUDGET_MB_DEFAULT and !qsa_score_sheet_logged) {
-        qsa_score_sheet_logged = true;
-        log.info("[qsa] score sheet budget: {d} MB (SUSHI_QSA_SCORE_SHEET_MB; default {d})\n", .{ mb, QSA_SCORE_SHEET_BUDGET_MB_DEFAULT });
+pub fn qsaBatchedGatherFloor(seq_len: c_int, quantized: bool) c_int {
+    if (seq_len >= 2) return @max(qsaGatherMinKv(), qsaVerifyGatherMinKvFor(quantized));
+    return qsaGatherMinKv();
+}
+
+/// Past the split-K widths: gather the packed cache in place when the cache exceeds the dense
+/// rebuild cap (`QSA_DENSE_REBUILD_MAX_KV`) or when each packed row is staged at most
+/// `QSA_PACKED_GATHER_MAX_REUSE` times.
+pub fn qsaPackedGatherServes(seq_len: c_int, kv: c_int, kb: c_int, ratio: c_int) bool {
+    if (seq_len <= 0 or kv <= 0 or kb <= 0 or ratio <= 0) return false;
+    if (kv > QSA_DENSE_REBUILD_MAX_KV) return true;
+    const staged: u64 = @as(u64, @intCast(seq_len)) * @as(u64, @intCast(kb)) * @as(u64, @intCast(ratio));
+    return staged <= QSA_PACKED_GATHER_MAX_REUSE * @as(u64, @intCast(kv));
+}
+
+/// One batched call serves every slot in the group with the SAME arm (the
+/// stacked-mask SDPA), so it counts once on each participating slot's own
+/// tally — a single shared counter would report the group as one request.
+pub fn noteQsaArmForSlots(slots: []const *ForwardCtx, arm: QsaArm) void {
+    for (slots) |slot_ctx| slot_ctx.arch_ctx.qwen4.qsa_arms.note(arm);
+}
+
+/// Rows still inside the indexer's budget read the dense prefix (`view.dense`); past it the rows read the quant triples.
+pub fn qsaAlignedSparseAttn(s: mlx.mlx_stream, q: mlx.mlx_array, view: *DenseKVView, blocks: mlx.mlx_array, ratio: c_int, scale: f32, budget: c_int) !?mlx.mlx_array {
+    const width = mlx.getShape(q)[2];
+    const length = view.kShape()[2];
+    const cut = std.math.clamp(budget + ratio - 1 - (length - width), 0, width);
+    if (budget <= 0 or cut == 0) return qsaSparseAttn(s, q, view, blocks, ratio, scale);
+    if (width >= FUSED256_MIN_Q_LEN) return null;
+    try view.dense(s);
+    var parts: [FUSED256_MIN_Q_LEN]mlx.mlx_array = @splat(.{});
+    var count: usize = 0;
+    defer for (parts[0..count]) |part| {
+        _ = mlx.mlx_array_free(part);
+    };
+    var row: c_int = 0;
+    while (row < cut) : (row += 1) {
+        const qr = try sliceAttentionSeq(s, q, row, row + 1);
+        defer _ = mlx.mlx_array_free(qr);
+        var prefix = try KvPrefixView.init(s, view.*, length - width + row + 1);
+        defer prefix.deinit();
+        parts[count] = mlx.mlx_array_new();
+        count += 1;
+        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&parts[count - 1], qr, prefix.view.k, prefix.view.v, scale, "", .{ .ctx = null }, .{ .ctx = null }, false, s));
     }
-    return mb << 20;
-}
-
-pub fn qsaScoreRowsPerChunkFor(per_row: u64, rows: u64) u64 {
-    if (per_row == 0) return rows;
-    return @max(16, @min(rows, qsaScoreSheetBudget() / per_row));
-}
-
-pub fn qsaScoreRowsPerChunkFused(n_idx: u64, nb: u64, rows: u64, fused: bool) u64 {
-    const per_row: u64 = if (fused) nb * 4 else n_idx * nb * 4;
-    return qsaScoreRowsPerChunkFor(per_row, rows);
-}
-
-/// Prefill transient of the block-gathered QSA path for ONE live layer.
-/// Composed: matmul out + relu per head + scores + argpartition temps + selection.
-/// Fused: the [rows,nb] f32 sheet (×4 when the select kernel is off) + selection.
-pub fn qsaPrefillTransientBytes(n_idx: u64, fwd: u64, kv: u64, ratio: u64, idx_hd: u64) u64 {
-    if (ratio == 0) return 0;
-    const nb = kv / ratio;
-    const fused = qsaScoreFusedActiveFor(1, @intCast(n_idx), @intCast(idx_hd));
-    const cells = qsaBilledSheetCells(n_idx, nb, fwd, fused);
-    if (fused) {
-        const select_mult: u64 = if (qsaSelectKernelEnabled()) 1 else 4;
-        return cells * 4 * select_mult + fwd * @min(nb, 512) * 4;
+    if (cut < width) {
+        const qr = try sliceAttentionSeq(s, q, cut, width);
+        defer _ = mlx.mlx_array_free(qr);
+        var br = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(br);
+        try mlx.check(mlx.mlx_slice(&br, blocks, &[_]c_int{ 0, cut, 0 }, 3, &[_]c_int{ 1, width, mlx.getShape(blocks)[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        parts[count] = (try qsaSparseAttn(s, qr, view, br, ratio, scale)) orelse return null;
+        count += 1;
     }
-    return cells * 4 * (n_idx * 2 + 4) + fwd * @min(nb, 512) * 4;
+    const vector = mlx.mlx_vector_array_new_data(&parts, count);
+    defer _ = mlx.mlx_vector_array_free(vector);
+    var result = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(result);
+    try mlx.check(mlx.mlx_concatenate_axis(&result, vector, 2, s));
+    return result;
 }
 
-/// The score sheet's cells (rows x blocks) as billed: the forward's (`qsaScoreRowsPerChunkFused`), except that where the
-/// budget bounds the rows they are billed at the budget's cells, which the forward's never pass. The forward's rows x
-/// blocks falls as the history grows past a row of the budget; this never does, so no shorter prompt bills more.
-pub fn qsaBilledSheetCells(n_idx: u64, nb: u64, fwd: u64, fused: bool) u64 {
-    const per_cell: u64 = if (fused) 4 else n_idx * 4;
-    if (per_cell == 0 or nb == 0) return fwd * nb;
-    // The forward's floor of 16 rows, then its rows up to the budget.
-    return @max(16 * nb, @min(fwd * nb, qsaScoreSheetBudget() / per_cell));
-}
-
-/// The same select on the engine of our own, which chains the head weighting into the score: composed, the matmul's
-/// `[n_idx, rows, nb]` f32 sheet, its weighted relu and the head sum; fused, the sheet once; then the selection.
-pub fn qsaPrefillTransientBytesEngine(n_idx: u64, fwd: u64, kv: u64, ratio: u64, idx_hd: u64) u64 {
-    if (ratio == 0) return 0;
-    const nb = kv / ratio;
-    const fused = qsaScoreFusedActiveFor(1, @intCast(n_idx), @intCast(idx_hd));
-    const cells = qsaBilledSheetCells(n_idx, nb, fwd, fused);
-    const sheet: u64 = if (fused) cells * 4 else cells * 4 * (2 * n_idx + 1);
-    return sheet + fwd * @min(nb, 512) * 4;
+pub fn qsaBatchedGatherAttn(
+    allocator: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    q_rope: mlx.mlx_array,
+    views: []DenseKVView,
+    blocks: []const mlx.mlx_array,
+    masks: []const mlx.mlx_array,
+    ratio: c_int,
+    attn_scale: f32,
+    out_arms: []QsaArm,
+    budget: c_int,
+) !mlx.mlx_array {
+    const qs = mlx.getShape(q_rope);
+    const n: usize = @intCast(qs[0]);
+    const seq_len: c_int = qs[2];
+    const h_count: c_int = qs[1];
+    const hd: c_int = qs[3];
+    if (views.len != n or blocks.len != n) return error.QsaBatchedGatherLen;
+    if (masks.len != 0 and masks.len != n) return error.QsaBatchedGatherLen;
+    if (out_arms.len != 0 and out_arms.len != n) return error.QsaBatchedGatherLen;
+    const standin_sdpa = qwen4Standin().attn_sdpa;
+    var outs = try allocator.alloc(mlx.mlx_array, n);
+    defer allocator.free(outs);
+    var built: usize = 0;
+    errdefer {
+        var fi: usize = 0;
+        while (fi < built) : (fi += 1) _ = mlx.mlx_array_free(outs[fi]);
+    }
+    for (views, blocks, 0..) |*kv_view, blk, i| {
+        const slot_mask: mlx.mlx_array = if (i < masks.len) masks[i] else .{ .ctx = null };
+        const i_c: c_int = @intCast(i);
+        var q_slot = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_slot);
+        try mlx.check(mlx.mlx_slice(
+            &q_slot,
+            q_rope,
+            &[_]c_int{ i_c, 0, 0, 0 },
+            4,
+            &[_]c_int{ i_c + 1, h_count, seq_len, hd },
+            4,
+            &[_]c_int{ 1, 1, 1, 1 },
+            4,
+            s,
+        ));
+        var gathered: ?mlx.mlx_array = null;
+        const qsa_ok = blk.ctx != null and slot_mask.ctx == null and !standin_sdpa;
+        if (qsa_ok and qsaSparseAttnServes(kv_view.has_quant_triple, seq_len)) {
+            gathered = try qsaAlignedSparseAttn(s, q_slot, kv_view, blk, ratio, attn_scale, budget);
+        }
+        if (gathered == null and qsa_ok and seq_len == 1) {
+            gathered = try qsaDecodeGatherAttn(s, q_slot, kv_view, blk, ratio, attn_scale);
+        }
+        if (gathered == null and qsa_ok and seq_len >= 2 and seq_len < FUSED256_MIN_Q_LEN) {
+            gathered = try qsaVerifyGatherAttn(s, q_slot, kv_view, blk, ratio, attn_scale);
+        }
+        if (gathered == null and qsa_ok and seq_len >= FUSED256_MIN_Q_LEN and kv_view.has_quant_triple) {
+            gathered = if (qsaPackedGatherServes(seq_len, kv_view.kShape()[2], mlx.getShape(blk)[2], ratio))
+                try gatherQsa256Packed(s, q_slot, kv_view, attn_scale, blk, ratio)
+            else blk: {
+                try kv_view.dense(s);
+                break :blk try gatherQsa256(s, q_slot, kv_view.k, kv_view.v, attn_scale, blk, ratio);
+            };
+        }
+        if (gathered) |g| {
+            outs[i] = g;
+            built = i + 1;
+            if (out_arms.len == n) out_arms[i] = switch (qsaWidthBucket(seq_len)) {
+                0 => .decode_gather,
+                1 => .verify_gather,
+                else => .prefill_gather,
+            };
+            continue;
+        }
+        // The mask and causal arms read the whole dense range.
+        try kv_view.dense(s);
+        var mask_tmp: mlx.mlx_array = .{ .ctx = null };
+        defer if (mask_tmp.ctx != null) {
+            _ = mlx.mlx_array_free(mask_tmp);
+        };
+        const mask: mlx.mlx_array = if (slot_mask.ctx != null) slot_mask else if (blk.ctx != null) blk: {
+            mask_tmp = try qsaMaskFromBlocks(s, blk, mlx.getShape(kv_view.k)[2], ratio);
+            break :blk mask_tmp;
+        } else .{ .ctx = null };
+        outs[i] = mlx.mlx_array_new();
+        built = i + 1;
+        if (out_arms.len == n) out_arms[i] = .mask;
+        if (mask.ctx != null) {
+            if (try fusedSdpa256Masked(s, q_slot, kv_view.k, kv_view.v, attn_scale, mask)) |fused| {
+                _ = mlx.mlx_array_free(outs[i]);
+                outs[i] = fused;
+            } else if (try splitMaskedSdpa256(s, q_slot, kv_view.k, kv_view.v, attn_scale, mask)) |split_out| {
+                _ = mlx.mlx_array_free(outs[i]);
+                outs[i] = split_out;
+            } else {
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&outs[i], q_slot, kv_view.k, kv_view.v, attn_scale, "array", mask, .{ .ctx = null }, false, s));
+            }
+        } else {
+            const none = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(none);
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&outs[i], q_slot, kv_view.k, kv_view.v, attn_scale, "causal", none, .{ .ctx = null }, false, s));
+        }
+    }
+    const vec = mlx.mlx_vector_array_new_data(outs.ptr, n);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var stacked = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(stacked);
+    try mlx.check(mlx.mlx_concatenate_axis(&stacked, vec, 0, s));
+    var fi: usize = 0;
+    while (fi < built) : (fi += 1) _ = mlx.mlx_array_free(outs[fi]);
+    return stacked;
 }
 
 /// Two bf16 ulps at the reference's own scale.
@@ -1355,152 +1320,6 @@ pub fn attn256Cosine(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !f32
     }
     if (na == 0 or nb == 0) return error.ZeroNorm;
     return @floatCast(dot / (@sqrt(na) * @sqrt(nb)));
-}
-
-fn qsaGatherRowL(p: c_int, kb: c_int, ratio: c_int) c_int {
-    const complete: c_int = @divTrunc(p + 1, ratio);
-    const sel_len: c_int = @min(complete, kb) * ratio;
-    const tail_start: c_int = complete * ratio;
-    return sel_len + p + 1 - tail_start;
-}
-
-fn qsaGatherRowPos(blk_row: []const i32, vi: c_int, p: c_int, kb: c_int, ratio: c_int) u32 {
-    const complete: c_int = @divTrunc(p + 1, ratio);
-    const sel_len: c_int = @min(complete, kb) * ratio;
-    const tail_start: c_int = complete * ratio;
-    if (vi < sel_len) {
-        const b: c_int = @divTrunc(vi, ratio);
-        return @intCast(blk_row[@intCast(b)] * ratio + (vi - b * ratio));
-    }
-    return @intCast(tail_start + (vi - sel_len));
-}
-
-pub fn qsaGatherF32Reference(
-    q: mlx.mlx_array,
-    k: mlx.mlx_array,
-    v: mlx.mlx_array,
-    scale: f32,
-    blocks: mlx.mlx_array,
-    ratio: c_int,
-    stream: mlx.mlx_stream,
-) !mlx.mlx_array {
-    const qs = mlx.getShape(q);
-    const ks = mlx.getShape(k);
-    const bs = mlx.getShape(blocks);
-    const B = qs[0];
-    const Hq = qs[1];
-    const qL = qs[2];
-    const hd = qs[3];
-    const Hk = ks[1];
-    const kL = ks[2];
-    const kb = bs[2];
-    const gqa: c_int = @divTrunc(Hq, Hk);
-    if (B != 1) return error.ShapeMismatch;
-    try mlx.check(mlx.mlx_array_eval(blocks));
-    const bp = mlx.mlx_array_data_int32(blocks) orelse return error.InvalidDtype;
-    const nq: usize = @intCast(qL);
-    const nkb: usize = @intCast(kb);
-    var lmax: c_int = 1;
-    for (0..nq) |si| {
-        const p: c_int = kL - qL + @as(c_int, @intCast(si));
-        lmax = @max(lmax, qsaGatherRowL(p, kb, ratio));
-    }
-    const nl: usize = @intCast(lmax);
-    const ta = std.heap.page_allocator;
-    const idx = try ta.alloc(u32, nq * nl);
-    defer ta.free(idx);
-    const vis = try ta.alloc(bool, nq * nl);
-    defer ta.free(vis);
-    @memset(idx, 0);
-    @memset(vis, false);
-    for (0..nq) |si| {
-        const p: c_int = kL - qL + @as(c_int, @intCast(si));
-        const L = qsaGatherRowL(p, kb, ratio);
-        const row = bp[si * nkb .. si * nkb + nkb];
-        var vi: c_int = 0;
-        while (vi < L) : (vi += 1) {
-            idx[si * nl + @as(usize, @intCast(vi))] = qsaGatherRowPos(row, vi, p, kb, ratio);
-            vis[si * nl + @as(usize, @intCast(vi))] = true;
-        }
-    }
-    const ishape = [_]c_int{ qL, lmax };
-    const vshape = [_]c_int{ 1, 1, qL, lmax };
-    const idx_arr = try mlx.newData(idx.ptr, &ishape, .uint32);
-    defer _ = mlx.mlx_array_free(idx_arr);
-    const vis_arr = try mlx.newData(vis.ptr, &vshape, .bool_);
-    defer _ = mlx.mlx_array_free(vis_arr);
-
-    var q32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q32);
-    var k32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(k32);
-    var v32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(v32);
-    try mlx.check(mlx.mlx_astype(&q32, q, .float32, stream));
-    try mlx.check(mlx.mlx_astype(&k32, k, .float32, stream));
-    try mlx.check(mlx.mlx_astype(&v32, v, .float32, stream));
-
-    var kg = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(kg);
-    var vg = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(vg);
-    try mlx.check(mlx.mlx_take_axis(&kg, k32, idx_arr, 2, stream));
-    try mlx.check(mlx.mlx_take_axis(&vg, v32, idx_arr, 2, stream));
-
-    var kge = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(kge);
-    var vge = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(vge);
-    try mlx.check(mlx.mlx_expand_dims(&kge, kg, 2, stream));
-    try mlx.check(mlx.mlx_expand_dims(&vge, vg, 2, stream));
-    const bcast_shape = [_]c_int{ B, Hk, gqa, qL, lmax, hd };
-    var kgb = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(kgb);
-    var vgb = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(vgb);
-    try mlx.check(mlx.mlx_broadcast_to(&kgb, kge, &bcast_shape, 6, stream));
-    try mlx.check(mlx.mlx_broadcast_to(&vgb, vge, &bcast_shape, 6, stream));
-    const gshape = [_]c_int{ B, Hq, qL, lmax, hd };
-    var kgr = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(kgr);
-    var vgr = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(vgr);
-    try mlx.check(mlx.mlx_reshape(&kgr, kgb, &gshape, 5, stream));
-    try mlx.check(mlx.mlx_reshape(&vgr, vgb, &gshape, 5, stream));
-
-    var qe = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(qe);
-    try mlx.check(mlx.mlx_expand_dims(&qe, q32, 3, stream));
-    var dots = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(dots);
-    try mlx.check(mlx.mlx_multiply(&dots, qe, kgr, stream));
-    var scores_u = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(scores_u);
-    try mlx.check(mlx.mlx_sum_axis(&scores_u, dots, 4, false, stream));
-    const scl = try mlx.newFloat(scale);
-    defer _ = mlx.mlx_array_free(scl);
-    var scores = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(scores);
-    try mlx.check(mlx.mlx_multiply(&scores, scores_u, scl, stream));
-
-    const ninf = try mlx.newFloat(-std.math.inf(f32));
-    defer _ = mlx.mlx_array_free(ninf);
-    var masked = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(masked);
-    try mlx.check(mlx.mlx_where(&masked, vis_arr, scores, ninf, stream));
-    var probs = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(probs);
-    try mlx.check(mlx.mlx_softmax_axis(&probs, masked, 3, true, stream));
-    var pe = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pe);
-    try mlx.check(mlx.mlx_expand_dims(&pe, probs, 4, stream));
-    var wv = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wv);
-    try mlx.check(mlx.mlx_multiply(&wv, pe, vgr, stream));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_sum_axis(&out, wv, 3, false, stream));
-    return out;
 }
 
 pub fn qsaBoostLastTileK(
@@ -2719,8 +2538,8 @@ test "qsa sparse attn: the width gate, the kill switch and the quant preconditio
         const ok = (try qsaSparseAttn(s, q6, &dv, bl6, ratio, 1.0)) orelse return error.SparseAttnDeclined;
         _ = mlx.mlx_array_free(ok);
         {
-            qsa_attn_kernel_override = false;
-            defer qsa_attn_kernel_override = null;
+            qwen4_qsa_state.qsa_attn_kernel_override = false;
+            defer qwen4_qsa_state.qsa_attn_kernel_override = null;
             try std.testing.expect((try qsaSparseAttn(s, q6, &dv, bl6, ratio, 1.0)) == null);
         }
         var dense_view = DenseKVView{ .k = kd, .v = vd, .owned = false };
@@ -2870,12 +2689,12 @@ test "qsa score sheet budget: the env parser, and the row chunk it buys at nb 95
     const n_idx: u64 = 4;
     const nb: u64 = 383205 / 4;
     const chunk: u64 = 4096;
-    const prev = qsa_score_sheet_mb_override;
-    defer qsa_score_sheet_mb_override = prev;
+    const prev = qwen4_qsa_select.qsa_score_sheet_mb_override;
+    defer qwen4_qsa_select.qsa_score_sheet_mb_override = prev;
 
-    qsa_score_sheet_mb_override = 256;
+    qwen4_qsa_select.qsa_score_sheet_mb_override = 256;
     const rows_256 = qsaScoreRowsPerChunk(n_idx, nb, chunk, 128);
-    qsa_score_sheet_mb_override = 1024;
+    qwen4_qsa_select.qsa_score_sheet_mb_override = 1024;
     const rows_1024 = qsaScoreRowsPerChunk(n_idx, nb, chunk, 128);
 
     try t.expectEqual(@as(u64, (256 << 20) / (4 * nb * 4)), rows_256);
@@ -2890,14 +2709,14 @@ test "qsa score sheet budget: the env parser, and the row chunk it buys at nb 95
     try t.expectEqual(@as(u64, 6), passes(rows_1024, chunk));
 
     // A wider sheet must be billed: the admission guard reads the same budget, at the cells it buys.
-    qsa_score_sheet_mb_override = 256;
+    qwen4_qsa_select.qsa_score_sheet_mb_override = 256;
     const bill_256 = qsaPrefillTransientBytes(n_idx, chunk, 383205, 4, 128);
-    qsa_score_sheet_mb_override = 1024;
+    qwen4_qsa_select.qsa_score_sheet_mb_override = 1024;
     const bill_1024 = qsaPrefillTransientBytes(n_idx, chunk, 383205, 4, 128);
     try t.expect(bill_1024 > bill_256);
     try t.expectEqual(((1024 << 20) / (n_idx * 4) - (256 << 20) / (n_idx * 4)) * 4 * (n_idx * 2 + 4), bill_1024 - bill_256);
 
-    qsa_score_sheet_mb_override = 4096;
+    qwen4_qsa_select.qsa_score_sheet_mb_override = 4096;
     try t.expectEqual(@as(u64, 64), qsaScoreRowsPerChunk(n_idx, 1024, 64, 128));
     try t.expectEqual(@as(u64, 16), qsaScoreRowsPerChunk(n_idx, 1 << 30, 4096, 128));
 }
@@ -2910,14 +2729,14 @@ test "qsa score fused: unsupported indexer geometry falls back to the composed c
     xfm.allocator = testing.allocator;
     xfm.arch_state.qwen4.qsa_score_bank_builds = 0;
     const saved_fused = qwen4_qsa_select.qsa_score_fused_override;
-    const saved_sheet = qsa_score_sheet_mb_override;
+    const saved_sheet = qwen4_qsa_select.qsa_score_sheet_mb_override;
     const matrix = @import("sushi_exl3").device.forceMatrix(null);
     defer {
         qwen4_qsa_select.qsa_score_fused_override = saved_fused;
         matrix.end();
-        qsa_score_sheet_mb_override = saved_sheet;
+        qwen4_qsa_select.qsa_score_sheet_mb_override = saved_sheet;
     }
-    qsa_score_sheet_mb_override = QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
+    qwen4_qsa_select.qsa_score_sheet_mb_override = QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
     qwen4_qsa_select.qsa_score_fused_override = true;
 
     const fwd: u64 = 4096;
@@ -2955,53 +2774,52 @@ test "qsa score fused: unsupported indexer geometry falls back to the composed c
     const nb: c_int = 32;
     const rows: c_int = 4;
     {
-        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_end_rows = test_request_end };
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .aux_ext = qwen4_qsa_state.qsaAccelSlot(.{ .end_rows = test_request_end, .reserve_rows = 256 }) };
         defer ssmFreeQsaState(&entry);
         entry.qsa_ratio = 4;
-        entry.qsa_reserve_rows = 256;
         const pooled = try attn256RandBf16(rnd, &[_]c_int{ 1, nb, 128 }, s);
         defer _ = mlx.mlx_array_free(pooled);
-        try qwen4_qsa.qsaAppendPooled(&xfm, &entry, pooled, 0);
+        try qwen4_qsa_state.qsaAppendPooled(&xfm, &entry, pooled, 0);
         const fused = qsaScoreFusedActiveFor(1, 2, 128);
         try testing.expect(!fused);
-        _ = try qwen4_qsa.qsaScoreOperand(&xfm, &entry, 1, nb, 128, fused);
-        try testing.expect(entry.qsa_score_bank.ctx != null);
+        _ = try qwen4_qsa_state.qsaScoreOperand(&xfm, &entry, 1, nb, 128, fused);
+        const bank = qwen4_qsa_state.qsaAccelConst(&entry).score_bank;
+        try testing.expect(bank.ctx != null);
         const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, rows, 128 }, s);
         defer _ = mlx.mlx_array_free(q);
-        const sheet = try qsaScoreSheet(s, q, pooled, entry.qsa_score_bank, fused);
+        const sheet = try qsaScoreSheet(s, q, pooled, bank, fused);
         defer _ = mlx.mlx_array_free(sheet);
-        const want = try qsaScoreSheetComposed(s, q, entry.qsa_score_bank);
+        const want = try qsaScoreSheetComposed(s, q, bank);
         defer _ = mlx.mlx_array_free(want);
         try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(sheet, want, s));
     }
     {
-        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_end_rows = test_request_end };
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .aux_ext = qwen4_qsa_state.qsaAccelSlot(.{ .end_rows = test_request_end, .reserve_rows = 256 }) };
         defer ssmFreeQsaState(&entry);
         entry.qsa_ratio = 4;
-        entry.qsa_reserve_rows = 256;
         const pooled = try attn256RandBf16(rnd, &[_]c_int{ 1, nb, 64 }, s);
         defer _ = mlx.mlx_array_free(pooled);
-        try qwen4_qsa.qsaAppendPooled(&xfm, &entry, pooled, 0);
+        try qwen4_qsa_state.qsaAppendPooled(&xfm, &entry, pooled, 0);
         const fused = qsaScoreFusedActiveFor(1, 4, 64);
         try testing.expect(!fused);
-        _ = try qwen4_qsa.qsaScoreOperand(&xfm, &entry, 1, nb, 64, fused);
-        try testing.expect(entry.qsa_score_bank.ctx != null);
+        _ = try qwen4_qsa_state.qsaScoreOperand(&xfm, &entry, 1, nb, 64, fused);
+        const bank = qwen4_qsa_state.qsaAccelConst(&entry).score_bank;
+        try testing.expect(bank.ctx != null);
         const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, rows, 64 }, s);
         defer _ = mlx.mlx_array_free(q);
-        const sheet = try qsaScoreSheet(s, q, pooled, entry.qsa_score_bank, fused);
+        const sheet = try qsaScoreSheet(s, q, pooled, bank, fused);
         defer _ = mlx.mlx_array_free(sheet);
-        const want = try qsaScoreSheetComposed(s, q, entry.qsa_score_bank);
+        const want = try qsaScoreSheetComposed(s, q, bank);
         defer _ = mlx.mlx_array_free(want);
         try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(sheet, want, s));
     }
     {
-        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_end_rows = test_request_end };
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .aux_ext = qwen4_qsa_state.qsaAccelSlot(.{ .end_rows = test_request_end, .reserve_rows = 256 }) };
         defer ssmFreeQsaState(&entry);
         entry.qsa_ratio = 4;
-        entry.qsa_reserve_rows = 256;
         const pooled = try attn256RandBf16(rnd, &[_]c_int{ 1, nb, 128 }, s);
         defer _ = mlx.mlx_array_free(pooled);
-        try qwen4_qsa.qsaAppendPooled(&xfm, &entry, pooled, 0);
+        try qwen4_qsa_state.qsaAppendPooled(&xfm, &entry, pooled, 0);
         try mlx.check(mlx.mlx_array_eval(pooled));
         const q_bf = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, rows, 128 }, s);
         defer _ = mlx.mlx_array_free(q_bf);
@@ -3011,11 +2829,12 @@ test "qsa score fused: unsupported indexer geometry falls back to the composed c
         const fused = qsaScoreFusedEligibleFrom(q32, entry.qsa_pooled) and
             qsaPooledRowContiguous(entry.qsa_pooled) and mlx.streamIsGpu(s);
         try testing.expect(!fused);
-        _ = try qwen4_qsa.qsaScoreOperand(&xfm, &entry, 1, nb, 128, fused);
-        try testing.expect(entry.qsa_score_bank.ctx != null);
-        const sheet = try qsaScoreSheet(s, q32, pooled, entry.qsa_score_bank, fused);
+        _ = try qwen4_qsa_state.qsaScoreOperand(&xfm, &entry, 1, nb, 128, fused);
+        const bank = qwen4_qsa_state.qsaAccelConst(&entry).score_bank;
+        try testing.expect(bank.ctx != null);
+        const sheet = try qsaScoreSheet(s, q32, pooled, bank, fused);
         defer _ = mlx.mlx_array_free(sheet);
-        const want = try qsaScoreSheetComposed(s, q32, entry.qsa_score_bank);
+        const want = try qsaScoreSheetComposed(s, q32, bank);
         defer _ = mlx.mlx_array_free(want);
         try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(sheet, want, s));
     }
@@ -3025,16 +2844,16 @@ test "QSA verify rows are bit-identical to decode at both KV tile sizes" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     const a = testing.allocator;
-    const old_kernel = qsa_attn_kernel_override;
+    const old_kernel = qwen4_qsa_state.qsa_attn_kernel_override;
     const old_decode = qwen4_qsa_gather.qsa_decode_gather_override;
     const old_verify = qsa_verify_gather_override;
     const old_bk = qsa_attn_bk_override;
     const old_split = qsa_attn_nsplit_override;
-    qsa_attn_kernel_override = true;
+    qwen4_qsa_state.qsa_attn_kernel_override = true;
     qwen4_qsa_gather.qsa_decode_gather_override = true;
     qsa_verify_gather_override = true;
     qsa_attn_nsplit_override = 16;
-    defer qsa_attn_kernel_override = old_kernel;
+    defer qwen4_qsa_state.qsa_attn_kernel_override = old_kernel;
     defer qwen4_qsa_gather.qsa_decode_gather_override = old_decode;
     defer qsa_verify_gather_override = old_verify;
     defer qsa_attn_bk_override = old_bk;

@@ -41,7 +41,6 @@ const msvQmvRows = moe_gqmv.msvQmvRows;
 const scalarOf = mlx_util.scalarOf;
 const ssmConcatAxis0 = mlx_util.concatAxis0;
 const ssmFreeSpecCapture = ssm_cache.ssmFreeSpecCapture;
-const ssmSnapshot = ssm_cache.ssmSnapshot;
 const ssmSnapshotDeinit = ssm_cache.ssmSnapshotDeinit;
 const transposeBf16Weight = mlx_util.transposeBf16Weight;
 const KVQuantConfig = kv_quant.KVQuantConfig;
@@ -1037,17 +1036,9 @@ pub const VerifyLaps = struct {
 
 pub const VerifyRollback = struct {
     const KvMark = struct { offset: usize, initialized: bool };
-    const SavedQsaPooled = union(enum) {
-        /// Snapshot owns the pooled blocks directly (or `.ctx == null` when `keep_blocks == 0`).
-        owned: mlx.mlx_array,
-        /// `capture` dropped `snap.qsa_pooled` so `entry.qsa_pooled_buf` kept sole ownership for in-place appends;
-        /// `restore` re-slices `qsa_pooled_buf` (swapping back from `qsa_pooled_alt` if verify swapped them).
-        reslice_buf: struct { buf_ctx: ?*anyopaque, blocks: c_int },
-    };
     const SavedSsm = struct {
         snap: SSMCacheEntrySnapshot,
-        key_buf_ctx: ?*anyopaque,
-        pooled: SavedQsaPooled,
+        qsa: prefix_arch.aux.VerifyQsaSaved,
     };
 
     allocator: std.mem.Allocator,
@@ -1065,31 +1056,11 @@ pub const VerifyRollback = struct {
         const entries = ctx.ssm_entries orelse &.{};
         const states = try xfm.allocator.alloc(SavedSsm, entries.len);
         for (entries, states) |*entry, *saved| {
-            var snap = ssmSnapshot(entry, xfm.s);
-            const keep_blocks: c_int = if (snap.qsa_ratio > 0) @divTrunc(snap.qsa_rows, snap.qsa_ratio) else 0;
-            // Pre-allocated `qsa_pooled_buf` is append-only across a verify forward (like KV):
-            // drop the snapshot's handle only when `qsa_pooled_buf` actually backs `keep_blocks`,
-            // so the forward retains sole ownership and `restore` can safely re-slice it.
-            const can_reslice_pooled = entry.qsa_pooled_buf.array.ctx != null and
-                (keep_blocks == 0 or (snap.qsa_pooled.ctx != null and
-                    entry.qsa_pooled_blocks == keep_blocks and
-                    mlx.getShape(snap.qsa_pooled)[1] == keep_blocks and
-                    mlx.getShape(entry.qsa_pooled_buf.array)[1] >= keep_blocks));
-            const pooled: SavedQsaPooled = if (can_reslice_pooled) blk: {
-                if (snap.qsa_pooled.ctx != null) {
-                    _ = mlx.mlx_array_free(snap.qsa_pooled);
-                    snap.qsa_pooled = .{ .ctx = null };
-                }
-                break :blk .{ .reslice_buf = .{ .buf_ctx = entry.qsa_pooled_buf.array.ctx, .blocks = keep_blocks } };
-            } else blk: {
-                const owned = snap.qsa_pooled;
-                snap.qsa_pooled = .{ .ctx = null };
-                break :blk .{ .owned = owned };
-            };
+            var snap = ssm_cache.ssmSnapshotWith(entry, xfm.s, prefix_arch.aux.ssm_hooks);
+            const qsa = prefix_arch.aux.verifyQsaCapture(entry, &snap);
             saved.* = .{
                 .snap = snap,
-                .key_buf_ctx = entry.qsa_key_buf.array.ctx,
-                .pooled = pooled,
+                .qsa = qsa,
             };
         }
         return .{ .allocator = xfm.allocator, .xfm = xfm, .ctx = ctx, .kv_marks = marks, .cache_step = ctx.cache.step, .ssm = states, .offset = ctx.moe_seq_offset.* };
@@ -1128,54 +1099,7 @@ pub const VerifyRollback = struct {
                 saved.snap.aux_state = .{ .ctx = null };
                 entry.qsa_ratio = saved.snap.qsa_ratio;
                 entry.qsa_hist_rows = saved.snap.qsa_rows;
-                if (entry.aux_state.ctx == null) {
-                    entry.qsa_key_rows = 0;
-                } else if (entry.qsa_key_buf.array.ctx != null and entry.qsa_key_buf.array.ctx == saved.key_buf_ctx) {
-                    entry.qsa_key_rows = mlx.getShape(entry.aux_state)[1];
-                } else if (saved.key_buf_ctx != null and entry.qsa_key_alt.array.ctx == saved.key_buf_ctx) {
-                    std.mem.swap(@TypeOf(entry.qsa_key_buf), &entry.qsa_key_buf, &entry.qsa_key_alt);
-                    entry.qsa_key_rows = mlx.getShape(entry.aux_state)[1];
-                } else if (entry.qsa_key_buf.array.ctx == null) {
-                    entry.qsa_key_rows = mlx.getShape(entry.aux_state)[1];
-                } else {
-                    entry.qsa_key_rows = 0;
-                }
-                switch (saved.pooled) {
-                    .reslice_buf => |rb| {
-                        if (entry.qsa_pooled_buf.array.ctx != rb.buf_ctx and rb.buf_ctx != null and entry.qsa_pooled_alt.array.ctx == rb.buf_ctx) {
-                            std.mem.swap(@TypeOf(entry.qsa_pooled_buf), &entry.qsa_pooled_buf, &entry.qsa_pooled_alt);
-                        }
-                        if (entry.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(entry.qsa_pooled);
-                        entry.qsa_pooled = .{ .ctx = null };
-                        entry.qsa_pooled_blocks = 0;
-                        if (rb.blocks > 0 and entry.qsa_pooled_buf.array.ctx != null and mlx.getShape(entry.qsa_pooled_buf.array)[1] >= rb.blocks) {
-                            const owned = if (mlx.engine.isStream(self.xfm.s)) mlx.engine.widePhase() else null;
-                            defer if (owned) |w| w.end();
-                            const sh = mlx.getShape(entry.qsa_pooled_buf.array);
-                            var view = mlx.mlx_array_new();
-                            if (mlx.mlx_slice(&view, entry.qsa_pooled_buf.array, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ sh[0], rb.blocks, sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.xfm.s) == 0) {
-                                entry.qsa_pooled = view;
-                                entry.qsa_pooled_blocks = rb.blocks;
-                            } else {
-                                _ = mlx.mlx_array_free(view);
-                            }
-                        }
-                    },
-                    .owned => |*owned_pooled| {
-                        if (entry.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(entry.qsa_pooled);
-                        entry.qsa_pooled = owned_pooled.*;
-                        owned_pooled.* = .{ .ctx = null };
-                        entry.qsa_pooled_blocks = if (entry.qsa_pooled_buf.array.ctx != null)
-                            0
-                        else if (entry.qsa_pooled.ctx != null)
-                            mlx.getShape(entry.qsa_pooled)[1]
-                        else
-                            0;
-                    },
-                }
-                if (entry.qsa_score_bank.ctx != null) _ = mlx.mlx_array_free(entry.qsa_score_bank);
-                entry.qsa_score_bank = .{ .ctx = null };
-                entry.qsa_score_blocks = 0;
+                prefix_arch.aux.verifyQsaRestore(entry, &saved.qsa, self.xfm.s);
             }
         }
         self.ctx.ssm_member_gen = ssm_cache.nextSsmMemberGen();
@@ -1186,13 +1110,7 @@ pub const VerifyRollback = struct {
         self.allocator.free(self.kv_marks);
         for (self.ssm) |*saved| {
             ssmSnapshotDeinit(&saved.snap);
-            switch (saved.pooled) {
-                .owned => |*arr| {
-                    if (arr.ctx != null) _ = mlx.mlx_array_free(arr.*);
-                    arr.* = .{ .ctx = null };
-                },
-                .reslice_buf => {},
-            }
+            prefix_arch.aux.verifyQsaDeinit(&saved.qsa);
         }
         self.allocator.free(self.ssm);
     }

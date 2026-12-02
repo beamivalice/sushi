@@ -6,7 +6,7 @@ const sample_arena = plan.sample_arena;
 const sampler = @import("../sampler.zig");
 const mtp_mod = @import("../mtp.zig");
 const trunk_mod = @import("../trunk.zig");
-const qwen4_plan = @import("qwen4_plan.zig");
+const qwen4_plan = @import("qwen4_plan_exec.zig");
 
 const Trunk = trunk_mod.Trunk;
 const Plans = qwen4_plan.Plans;

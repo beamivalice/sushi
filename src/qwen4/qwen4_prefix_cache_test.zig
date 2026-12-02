@@ -149,8 +149,8 @@ fn pcSsmDiffField(s: mlx.mlx_stream, a: []const SSMCacheEntry, b: []const SSMCac
         if (!std.mem.eql(u32, &la.ple_prev, &lb.ple_prev)) return "ple_prev";
         if (la.qsa_ratio != lb.qsa_ratio) return "qsa_ratio";
         if (la.qsa_hist_rows != lb.qsa_hist_rows) return "qsa_hist_rows";
-        if (la.qsa_key_rows != lb.qsa_key_rows) return "qsa_key_rows";
-        if (la.qsa_pooled_blocks != lb.qsa_pooled_blocks) return "qsa_pooled_blocks";
+        if (qwen4_qsa_state.qsaAccelConst(la).key_rows != qwen4_qsa_state.qsaAccelConst(lb).key_rows) return "qsa_key_rows";
+        if (qwen4_qsa_state.qsaAccelConst(la).pooled_blocks != qwen4_qsa_state.qsaAccelConst(lb).pooled_blocks) return "qsa_pooled_blocks";
         pcArrEqual(s, la.conv_state, lb.conv_state) catch return "conv_state";
         pcArrEqual(s, la.ssm_state, lb.ssm_state) catch return "ssm_state";
         pcArrEqual(s, la.qsa_pooled, lb.qsa_pooled) catch return "qsa_pooled";
@@ -631,7 +631,7 @@ test "HotPrefixCache: a handed-off QSA history commits, restores and bills exact
         try testing.expectEqual(@as(usize, 4), r.matched);
         try testing.expect(target[0].aux_state.ctx == null);
         try testing.expectEqual(@as(c_int, 4), target[0].qsa_hist_rows);
-        try testing.expectEqual(@as(c_int, 1), target[0].qsa_pooled_blocks);
+        try testing.expectEqual(@as(c_int, 1), qwen4_qsa_state.qsaAccelConst(&target[0]).pooled_blocks);
         restored_val[arm] = 0;
     }
     try testing.expectEqual(restored_val[0], restored_val[1]);
@@ -1385,8 +1385,8 @@ test "HotPrefixCache: sliced qsa bank apply at backoff matches the full bank at 
     pcQsaExpectViewEqual(s, &from_full[0], &cold[0], @intCast(B)) catch {
         std.debug.print("sliced-apply residue fail K=full field=cold_view hist={d}/{d} blocks={d}\n", .{
             from_full[0].qsa_hist_rows,
-            from_full[0].qsa_key_rows,
-            from_full[0].qsa_pooled_blocks,
+            qwen4_qsa_state.qsaAccelConst(&from_full[0]).key_rows,
+            qwen4_qsa_state.qsaAccelConst(&from_full[0]).pooled_blocks,
         });
         return error.TestExpectedEqual;
     };
@@ -1412,11 +1412,11 @@ test "HotPrefixCache: sliced qsa bank apply at backoff matches the full bank at 
                 K,
                 field,
                 from_full[0].qsa_hist_rows,
-                from_full[0].qsa_key_rows,
+                qwen4_qsa_state.qsaAccelConst(&from_full[0]).key_rows,
                 from_sliced[0].qsa_hist_rows,
-                from_sliced[0].qsa_key_rows,
-                from_full[0].qsa_pooled_blocks,
-                from_sliced[0].qsa_pooled_blocks,
+                qwen4_qsa_state.qsaAccelConst(&from_sliced[0]).key_rows,
+                qwen4_qsa_state.qsaAccelConst(&from_full[0]).pooled_blocks,
+                qwen4_qsa_state.qsaAccelConst(&from_sliced[0]).pooled_blocks,
             });
             return error.TestExpectedEqual;
         }
@@ -1525,9 +1525,9 @@ test "HotPrefixCache: heir restore at backoff matches the donor bit for bit" {
             donor_hit.matched,
             heir_hit.matched,
             heir_restored[0].qsa_hist_rows,
-            heir_restored[0].qsa_key_rows,
+            qwen4_qsa_state.qsaAccelConst(&heir_restored[0]).key_rows,
             donor_restored[0].qsa_hist_rows,
-            donor_restored[0].qsa_key_rows,
+            qwen4_qsa_state.qsaAccelConst(&donor_restored[0]).key_rows,
         });
         return error.TestExpectedEqual;
     }

@@ -57,11 +57,11 @@ const splitMaskedSdpa256 = qwen4_attn_kernels.splitMaskedSdpa256;
 const fusedSdpa256Masked = qwen4_qsa_gather.fusedSdpa256Masked;
 const gatherQsa256 = qwen4_qsa_gather.gatherQsa256;
 const gatherQsa256Packed = qwen4_qsa_gather.gatherQsa256Packed;
-const noteQsaArmForSlots = qwen4_qsa.noteQsaArmForSlots;
-const qsaAlignedSparseAttn = qwen4_qsa.qsaAlignedSparseAttn;
+const noteQsaArmForSlots = qwen4_qsa_attn.noteQsaArmForSlots;
+const qsaAlignedSparseAttn = qwen4_qsa_attn.qsaAlignedSparseAttn;
 const qsaDecodeGatherAttn = qwen4_qsa_attn.qsaDecodeGatherAttn;
 const qsaMaskFromBlocks = qwen4_qsa_attn.qsaMaskFromBlocks;
-const qsaPackedGatherServes = qwen4_qsa.qsaPackedGatherServes;
+const qsaPackedGatherServes = qwen4_qsa_attn.qsaPackedGatherServes;
 const qsaSparseAttnServes = qwen4_qsa_attn.qsaSparseAttnServes;
 const qsaVerifyGatherAttn = qwen4_qsa_attn.qsaVerifyGatherAttn;
 

@@ -179,7 +179,7 @@ fn step(t: Head, id_arr: mlx.mlx_array, hidden: mlx.mlx_array, rope_offset: c_in
 }
 
 pub fn appendHistory(t: Head, _: *Trunk, cache: *Cache, token_ids: []const u32, hidden: mlx.mlx_array, rope_offset: c_int, mrope_ctx: ?mtp_mod.MropeContext, allocator: std.mem.Allocator) !void {
-    const plan_mod = @import("qwen4_plan.zig");
+    const plan_mod = @import("qwen4_plan_exec.zig");
     const store_mod = @import("qwen4_store.zig");
     cache.activate();
     if (t.arch_state.qwen4.plans != null and @import("../tensor/plan/plan_api.zig").session.mode == .off) {

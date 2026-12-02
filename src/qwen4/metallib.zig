@@ -10,7 +10,6 @@ const gdn_dec = @import("gdn_decode.zig");
 const qgdn = @import("qwen4_gdn.zig");
 const qsel = @import("qwen4_qsa_select.zig");
 const qgat = @import("qwen4_qsa_gather.zig");
-const qsa = @import("qwen4_qsa.zig");
 const qhc = @import("qwen4_hc.zig");
 const qattn_k = @import("qwen4_attn_kernels.zig");
 
@@ -758,11 +757,11 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = qsaRatioFilter,
     },
 
-    // ── qwen4_qsa.zig (3 SIMD kernels) ──
+    // ── qwen4_qsa_select.zig (3 SIMD select kernels) ──
     .{
         .name = "sushi_qsa_select",
-        .header = qsa.QSA_SELECT_KERNEL_HEADER,
-        .source = qsa.QSA_SELECT_KERNEL_SOURCE,
+        .header = qsel.QSA_SELECT_KERNEL_HEADER,
+        .source = qsel.QSA_SELECT_KERNEL_SOURCE,
         .inputs = &.{
             .{ .name = "scores", .ty = fix(.float32) },
             .{ .name = "bounds", .ty = fix(.int32) },
@@ -773,8 +772,8 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_qsa_select_split_local",
-        .header = qsa.QSA_SELECT_KERNEL_HEADER,
-        .source = qsa.QSA_SELECT_SPLIT_LOCAL_SOURCE,
+        .header = qsel.QSA_SELECT_KERNEL_HEADER,
+        .source = qsel.QSA_SELECT_SPLIT_LOCAL_SOURCE,
         .inputs = &.{
             .{ .name = "scores", .ty = fix(.float32) },
             .{ .name = "bounds", .ty = fix(.int32) },
@@ -785,8 +784,8 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_qsa_select_split_merge",
-        .header = qsa.QSA_SELECT_KERNEL_HEADER,
-        .source = qsa.QSA_SELECT_SPLIT_MERGE_SOURCE,
+        .header = qsel.QSA_SELECT_KERNEL_HEADER,
+        .source = qsel.QSA_SELECT_SPLIT_MERGE_SOURCE,
         .inputs = &.{
             .{ .name = "scores", .ty = fix(.float32) },
             .{ .name = "local_ids", .ty = fix(.int32) },

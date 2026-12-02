@@ -1,3 +1,6 @@
+//! Tier 1a QSA leaf: fused block scoring, top-k radix selection, score-sheet budget policy,
+//! and pooled-key norm/RoPE kernels. Inside `src/qwen4/`, imports ONLY `qwen4_qsa_state.zig`.
+
 const trunk_mod = @import("../trunk.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const moe_gqmv = @import("../moe_gqmv.zig");
@@ -5,31 +8,12 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const arm_trial = @import("../arm_trial.zig");
 const mrope = @import("../mrope.zig");
-const qwen4_qsa = @import("qwen4_qsa.zig");
-const QSA_SELECT_SPLIT_MAX_ROWS = qwen4_qsa.QSA_SELECT_SPLIT_MAX_ROWS;
-const qsaAllBlocksVisible = qwen4_qsa.qsaAllBlocksVisible;
-const qsaDumpQsaBlocks = qwen4_qsa.qsaDumpQsaBlocks;
-const qsaScoreFused = qwen4_qsa.qsaScoreFused;
-const qsaScoreFusedEligible = qwen4_qsa.qsaScoreFusedEligible;
-const qsaSelectComposedOps = qwen4_qsa.qsaSelectComposedOps;
-const qsaSelectDigitBits = qwen4_qsa.qsaSelectDigitBits;
-const qsaSelectSplitServes = qwen4_qsa.qsaSelectSplitServes;
-const qsaSelectTgFor = qwen4_qsa.qsaSelectTgFor;
-const qsaSelectTopBlocks = qwen4_qsa.qsaSelectTopBlocks;
-const qsaSelectTopBlocksSplit = qwen4_qsa.qsaSelectTopBlocksSplit;
-const qsaVisibleBoundsHost = qwen4_qsa.qsaVisibleBoundsHost;
 const model_mod = @import("../model.zig");
 const log = @import("../log.zig");
 const testing = std.testing;
-const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
-const OneShotBits = qwen4_qsa_attn.OneShotBits;
-const QSA_SCORE_SHEET_BUDGET_MB_DEFAULT = qwen4_qsa_attn.QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
-const qsaPrefillTransientBytes = qwen4_qsa_attn.qsaPrefillTransientBytes;
-const qsaScoreRowsPerChunkFor = qwen4_qsa_attn.qsaScoreRowsPerChunkFor;
-const qsaScoreRowsPerChunkFused = qwen4_qsa_attn.qsaScoreRowsPerChunkFused;
-const qsaWidthBucket = qwen4_qsa_attn.qsaWidthBucket;
-const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
-const qsaProbeBitEqual = qwen4_qsa_gather.qsaProbeBitEqual;
+const OneShotBits = qwen4_qsa_state.OneShotBits;
+const qsaWidthBucket = qwen4_qsa_state.qsaWidthBucket;
+const qsaProbeBitEqual = qwen4_qsa_state.qsaProbeBitEqual;
 const test_support = @import("../test_support.zig");
 const testTrunk = test_support.testTrunk;
 const attn256MaxDiff = test_support.attn256MaxDiff;
@@ -37,15 +21,13 @@ const attn256RandBf16 = test_support.attn256RandBf16;
 const qsaArraysAllEqual = test_support.qsaArraysAllEqual;
 const qwen4ReadF32 = test_support.qwen4ReadF32;
 const testRandUniformBf16 = test_support.testRandUniformBf16;
-const ForwardCtx = trunk_mod.ForwardCtx;
-const FullAttnWeights = trunk_mod.FullAttnWeights;
-const KVCache = trunk_mod.KVCache;
 const MoeDecodeDispatchArm = trunk_mod.MoeDecodeDispatchArm;
 const QSA_SCORE_KERNEL_HEADER = trunk_mod.QSA_SCORE_KERNEL_HEADER;
 const QsaCfgCache = trunk_mod.QsaCfgCache;
 const SSMCacheEntry = trunk_mod.SSMCacheEntry;
 const Trunk = trunk_mod.Trunk;
 const VqmmLane = trunk_mod.VqmmLane;
+const diagEnvValueOn = trunk_mod.diagEnvValueOn;
 const moeDecodeDispatchArm = trunk_mod.moeDecodeDispatchArm;
 const qsaProbeAllFinite = trunk_mod.qsaProbeAllFinite;
 const qsaProbeCorruptFirst = trunk_mod.qsaProbeCorruptFirst;
@@ -54,6 +36,910 @@ const ssmFreeQsaState = qwen4_qsa_state.ssmFreeQsaState;
 const verifyQmmNaxAvailable = trunk_mod.verifyQmmNaxAvailable;
 const vqmmLaneFor = trunk_mod.vqmmLaneFor;
 const yarnSpec = trunk_mod.yarnSpec;
+
+// ── Fused QSA top-k block select (sushi_qsa_select) ──
+//
+// The composed arm is ~10 dependent dispatches per attention layer (~0.31 ms/layer at kv
+// 62.7k); this kernel is one dispatch: one threadgroup per query row, an MSD radix select
+// over the f32 score's monotone ordinal, then an index-ordered compaction. Semantics are
+// `qsaChunkSelect`'s: top-K visible blocks per row, ties to the LOWER index (torch.topk),
+// emitted ascending, INT_MAX past the row's count. The tie rule is exact where the composed
+// arm's `b * 1e-7` bias only approximates it.
+pub const QSA_SELECT_KERNEL_HEADER =
+    \\// Monotone f32 -> uint32: ascending order preserved, NaN above every
+    \\// number, -0.0 and +0.0 the SAME key (torch compares them equal, and a
+    \\// relu sum can produce either).
+    \\inline uint sushi_qsa_ord(float v) {
+    \\  if (metal::isnan(v)) { return 0xFFFFFFFFu; }
+    \\  if (v == 0.0f) { return 0x80000000u; }
+    \\  uint u = as_type<uint>(v);
+    \\  return (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
+    \\}
+    \\
+;
+
+/// One threadgroup per query row. 1. MSD radix select over the 32-bit ordinal (the DIGITS
+/// template picks 11/11/10-bit digits at prefill widths or four 8-bit digits at decode widths,
+/// where each level's fixed cost, not the walk, is the bill) counting only visible blocks,
+/// stopping early when a bin's count is exactly what is still needed. 2. Compaction: selected
+/// iff `ord > T`, or `ord == T` with rank below `need_eq`; the output slot is the count of
+/// selected elements with a smaller index (a simd prefix scan per chunk), so the output is
+/// born sorted. 3. Rows with `bounds[row] <= K` are `0 .. bounds-1` then INT_MAX.
+/// Threadgroup memory ~8.3 KiB at 2048 bins, ~1.3 KiB at 256.
+pub const QSA_SELECT_SHARED =
+    \\const uint TGN   = (uint)TGS;
+    \\constexpr uint SIMDW = 32u;
+    \\const uint NSIMD = TGN / SIMDW;
+    \\const uint NLEV  = (DIGITS == 8) ? 4u : 3u;
+    \\const uint KTOP  = (uint)K;
+    \\constexpr int  SENTINEL = 2147483647;
+    \\#ifndef SUSHI_METALLIB
+    \\static_assert(NSIMD <= SIMDW);
+    \\#endif
+    \\
+    \\#ifdef SUSHI_METALLIB
+    \\threadgroup metal::atomic_uint hist8[256];
+    \\threadgroup metal::atomic_uint hist11[2048];
+    \\threadgroup metal::atomic_uint* hist = (DIGITS == 8) ? hist8 : hist11;
+    \\threadgroup uint sgs[64];
+    \\#else
+    \\constexpr uint BINS = (DIGITS == 8) ? 256u : 2048u;
+    \\threadgroup metal::atomic_uint hist[BINS];
+    \\threadgroup uint sgs[2u * NSIMD];
+    \\#endif
+    \\threadgroup uint sh[4];
+    \\
+    \\const uint row  = threadgroup_position_in_grid.y;
+    \\const uint tid  = thread_position_in_threadgroup.x;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg   = simdgroup_index_in_threadgroup;
+    \\
+;
+
+// One radix-select body composed into three kernels (single row, row slice, merge) so a
+// fix to the digit walk or the tie rule lands once; the kernels differ only in setup.
+pub const QSA_SELECT_RADIX_BODY =
+    \\uint pref = 0u;
+    \\uint fixed = 0u;
+    \\uint need = KTOP;
+    \\uint T = 0u;
+    \\uint need_eq = 0u;
+    \\
+    \\for (uint lv = 0u; lv < NLEV; ++lv) {
+    \\  const uint width = (DIGITS == 8) ? 8u : ((lv == 2u) ? 10u : 11u);
+    \\  const uint nbins = 1u << width;
+    \\  const uint shift = 32u - fixed - width;
+    \\  const uint hi_b  = (fixed == 0u) ? 31u : (32u - fixed);
+    \\
+    \\  for (uint b = tid; b < nbins; b += TGN) metal::atomic_store_explicit(&hist[b], 0u, metal::memory_order_relaxed);
+    \\  if (tid == 0u) { sh[0] = 0u; sh[1] = 0u; sh[2] = 0u; }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\
+    \\  uint last_d = 0xFFFFFFFFu;
+    \\  uint run = 0u;
+    \\  for (uint base = SEL_LO; base < SEL_HI; base += TGN) {
+    \\    const uint i = base + tid;
+    \\    uint u = 0u;
+    \\    int out_idx = SENTINEL;
+    \\    uint ok = 0u;
+    \\    SEL_LOAD(i, u, out_idx, ok)
+    \\    if (ok != 0u) {
+    \\      if (!(fixed != 0u && (u >> hi_b) != pref)) {
+    \\        const uint d = (u >> shift) & (nbins - 1u);
+    \\        if (d == last_d) { run += 1u; }
+    \\        else {
+    \\          if (run != 0u) metal::atomic_fetch_add_explicit(&hist[last_d], run, metal::memory_order_relaxed);
+    \\          last_d = d;
+    \\          run = 1u;
+    \\        }
+    \\      }
+    \\    }
+    \\  }
+    \\  if (run != 0u) metal::atomic_fetch_add_explicit(&hist[last_d], run, metal::memory_order_relaxed);
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\
+    \\  if (sg == 0u) {
+    \\    const uint chunk = nbins / SIMDW;
+    \\    const uint base  = nbins - (lane + 1u) * chunk;
+    \\    uint tot = 0u;
+    \\    for (uint j = 0u; j < chunk; ++j) tot += metal::atomic_load_explicit(&hist[base + j], metal::memory_order_relaxed);
+    \\    const uint pre = metal::simd_prefix_exclusive_sum(tot);
+    \\    if (pre < need && need <= pre + tot) {
+    \\      uint acc = pre;
+    \\      for (uint jj = chunk; jj > 0u; --jj) {
+    \\        const uint bidx = base + jj - 1u;
+    \\        const uint c = metal::atomic_load_explicit(&hist[bidx], metal::memory_order_relaxed);
+    \\        if (acc + c >= need) { sh[0] = bidx; sh[1] = acc; sh[2] = c; break; }
+    \\        acc += c;
+    \\      }
+    \\    }
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  const uint d_sel   = sh[0];
+    \\  const uint above_w = sh[1];
+    \\  const uint cnt_d   = sh[2];
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\
+    \\  need = need - above_w;
+    \\  pref = (pref << width) | d_sel;
+    \\  fixed += width;
+    \\  if (cnt_d == need || fixed >= 32u) {
+    \\    T = (fixed >= 32u) ? pref : (pref << (32u - fixed));
+    \\    need_eq = need;
+    \\    break;
+    \\  }
+    \\}
+    \\
+    \\for (uint base = 0u; base < KTOP; base += TGN) {
+    \\  const uint i = base + tid;
+    \\  if (i < KTOP) outp[i] = SENTINEL;
+    \\}
+    \\threadgroup_barrier(metal::mem_flags::mem_device);
+    \\
+    \\uint run_gt = 0u;
+    \\uint run_eq = 0u;
+    \\for (uint base = SEL_LO; base < SEL_HI; base += TGN) {
+    \\  const uint i = base + tid;
+    \\  uint gtf = 0u;
+    \\  uint e = 0u;
+    \\  int out_idx = SENTINEL;
+    \\  uint u = 0u;
+    \\  uint ok = 0u;
+    \\  SEL_LOAD(i, u, out_idx, ok)
+    \\  if (ok != 0u) {
+    \\    gtf = (u > T) ? 1u : 0u;
+    \\    e = (u == T) ? 1u : 0u;
+    \\  }
+    \\  const uint pg = metal::simd_prefix_exclusive_sum(gtf);
+    \\  const uint pe = metal::simd_prefix_exclusive_sum(e);
+    \\  const uint sg_g = metal::simd_sum(gtf);
+    \\  const uint sg_e = metal::simd_sum(e);
+    \\  if (lane == 0u) { sgs[sg] = sg_g; sgs[NSIMD + sg] = sg_e; }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  uint off_g = 0u, off_e = 0u, tot_g = 0u, tot_e = 0u;
+    \\  {
+    \\    const uint a = (lane < NSIMD) ? sgs[lane] : 0u;
+    \\    const uint b = (lane < NSIMD) ? sgs[NSIMD + lane] : 0u;
+    \\    const uint pa = metal::simd_prefix_exclusive_sum(a);
+    \\    const uint pb = metal::simd_prefix_exclusive_sum(b);
+    \\    off_g = metal::simd_shuffle(pa, sg);
+    \\    off_e = metal::simd_shuffle(pb, sg);
+    \\    tot_g = metal::simd_sum(a);
+    \\    tot_e = metal::simd_sum(b);
+    \\  }
+    \\  const uint gb = run_gt + off_g + pg;
+    \\  const uint eb = run_eq + off_e + pe;
+    \\  if (ok != 0u) {
+    \\    if (gtf != 0u) {
+    \\      const uint pos = gb + metal::min(eb, need_eq);
+    \\      if (pos < KTOP) outp[pos] = out_idx;
+    \\    } else if (e != 0u && eb < need_eq) {
+    \\      const uint pos = gb + eb;
+    \\      if (pos < KTOP) outp[pos] = out_idx;
+    \\    }
+    \\  }
+    \\  run_gt += tot_g;
+    \\  run_eq += tot_e;
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (run_gt + metal::min(run_eq, need_eq) >= KTOP) break;
+    \\}
+;
+
+pub const QSA_SELECT_SINGLE_SETUP =
+    \\const uint nb = (uint)scores_shape[2];
+    \\const int  vbi = bounds[row];
+    \\const uint vb  = (vbi > 0) ? (uint)vbi : 0u;
+    \\const device float* sc = scores + (ulong)row * (ulong)nb;
+    \\device int* outp = ids + (ulong)row * (ulong)KTOP;
+    \\if (vb <= KTOP) {
+    \\  for (uint i = tid; i < KTOP; i += TGN) outp[i] = (i < vb) ? int(i) : SENTINEL;
+    \\  return;
+    \\}
+    \\#define SEL_LO 0u
+    \\#define SEL_HI vb
+    \\#define SEL_LOAD(i, u, out_idx, ok) { ok = 0u; out_idx = SENTINEL; if ((i) < SEL_HI) { out_idx = int(i); u = sushi_qsa_ord(sc[i]); ok = 1u; } }
+    \\
+;
+
+pub const QSA_SELECT_SLICE_SETUP =
+    \\const uint g    = threadgroup_position_in_grid.x;
+    \\const uint G    = threadgroups_per_grid.x;
+    \\const uint nb = (uint)scores_shape[2];
+    \\const int  vbi = bounds[row];
+    \\const uint vb  = (vbi > 0) ? (uint)vbi : 0u;
+    \\const uint lo  = (uint)(((ulong)g * (ulong)vb) / (ulong)G);
+    \\const uint hi  = (uint)(((ulong)(g + 1u) * (ulong)vb) / (ulong)G);
+    \\const uint nsl = hi - lo;
+    \\const device float* sc = scores + (ulong)row * (ulong)nb;
+    \\device int* outp = ids + (((ulong)row * (ulong)G) + (ulong)g) * (ulong)KTOP;
+    \\if (nsl <= KTOP) {
+    \\  for (uint i = tid; i < KTOP; i += TGN) outp[i] = (i < nsl) ? int(lo + i) : SENTINEL;
+    \\  return;
+    \\}
+    \\#define SEL_LO lo
+    \\#define SEL_HI hi
+    \\#define SEL_LOAD(i, u, out_idx, ok) { ok = 0u; out_idx = SENTINEL; if ((i) < SEL_HI) { out_idx = int(i); u = sushi_qsa_ord(sc[i]); ok = 1u; } }
+    \\
+;
+
+// Candidates arrive ascending by ORIGINAL index with SENTINEL slots skipped, never sorted
+// in; that is what resolves a cross-slice tie at the K-th ordinal to the lowest index. Every
+// simd reduction below runs in a uniform base-stepped loop: a divergent simd_sum is undefined.
+pub const QSA_SELECT_MERGE_SETUP =
+    \\const uint nb = (uint)scores_shape[2];
+    \\const uint nc = (uint)local_ids_shape[2];
+    \\const device float* sc = scores + (ulong)row * (ulong)nb;
+    \\const device int* loc = local_ids + (ulong)row * (ulong)nc;
+    \\device int* outp = ids + (ulong)row * (ulong)KTOP;
+    \\
+    \\uint nvalid = 0u;
+    \\for (uint base = 0u; base < nc; base += TGN) {
+    \\  const uint i = base + tid;
+    \\  uint v = 0u;
+    \\  if (i < nc) v = (loc[i] != SENTINEL) ? 1u : 0u;
+    \\  nvalid += metal::simd_sum(v);
+    \\}
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\if (lane == 0u) sgs[sg] = nvalid;
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\{
+    \\  const uint a = (lane < NSIMD) ? sgs[lane] : 0u;
+    \\  nvalid = metal::simd_sum(a);
+    \\}
+    \\
+    \\if (nvalid <= KTOP) {
+    \\  for (uint i = tid; i < KTOP; i += TGN) outp[i] = SENTINEL;
+    \\  threadgroup_barrier(metal::mem_flags::mem_device);
+    \\  uint run = 0u;
+    \\  for (uint base = 0u; base < nc; base += TGN) {
+    \\    const uint i = base + tid;
+    \\    uint gtf = 0u;
+    \\    int idx = SENTINEL;
+    \\    if (i < nc) {
+    \\      idx = loc[i];
+    \\      gtf = (idx != SENTINEL) ? 1u : 0u;
+    \\    }
+    \\    const uint pg = metal::simd_prefix_exclusive_sum(gtf);
+    \\    const uint sg_g = metal::simd_sum(gtf);
+    \\    if (lane == 0u) sgs[sg] = sg_g;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    uint off_g = 0u, tot_g = 0u;
+    \\    {
+    \\      const uint a = (lane < NSIMD) ? sgs[lane] : 0u;
+    \\      const uint pa = metal::simd_prefix_exclusive_sum(a);
+    \\      off_g = metal::simd_shuffle(pa, sg);
+    \\      tot_g = metal::simd_sum(a);
+    \\    }
+    \\    const uint pos = run + off_g + pg;
+    \\    if (gtf != 0u && pos < KTOP) outp[pos] = idx;
+    \\    run += tot_g;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  }
+    \\  return;
+    \\}
+    \\#define SEL_LO 0u
+    \\#define SEL_HI nc
+    \\#define SEL_LOAD(i, u, out_idx, ok) { ok = 0u; out_idx = SENTINEL; if ((i) < SEL_HI) { out_idx = loc[i]; if (out_idx != SENTINEL) { u = sushi_qsa_ord(sc[out_idx]); ok = 1u; } } }
+    \\
+;
+
+pub const QSA_SELECT_KERNEL_SOURCE = std.fmt.comptimePrint("{s}{s}{s}", .{ QSA_SELECT_SHARED, QSA_SELECT_SINGLE_SETUP, QSA_SELECT_RADIX_BODY });
+
+pub const QSA_SELECT_SPLIT_LOCAL_SOURCE = std.fmt.comptimePrint("{s}{s}{s}", .{ QSA_SELECT_SHARED, QSA_SELECT_SLICE_SETUP, QSA_SELECT_RADIX_BODY });
+
+pub const QSA_SELECT_SPLIT_MERGE_SOURCE = std.fmt.comptimePrint("{s}{s}{s}", .{ QSA_SELECT_SHARED, QSA_SELECT_MERGE_SETUP, QSA_SELECT_RADIX_BODY });
+
+/// Threads per row-threadgroup.
+pub const QSA_SELECT_TG_DEFAULT: c_int = 1024;
+
+// A row's threadgroup is a per-shape choice: the wide passes of a prefill chunk run more
+// rows concurrently at 256 threads, a narrow pass wants 512, and the decode widths keep
+// 1024 (the split kernels size their own slices). Outputs are identical at every width.
+pub fn qsaSelectTgFor(rows: c_int) c_int {
+    if (rows >= 256) return 256;
+    if (rows >= 64) return 512;
+    return QSA_SELECT_TG_DEFAULT;
+}
+
+pub var qsa_select_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+
+pub fn getQsaSelectKernel() !mlx.mlx_fast_metal_kernel {
+    if (qsa_select_kernel_cached) |kk| return kk;
+    const input_names = [_][*:0]const u8{ "scores", "bounds" };
+    const output_names = [_][*:0]const u8{"ids"};
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "sushi_qsa_select",
+        in_vec,
+        out_vec,
+        QSA_SELECT_KERNEL_SOURCE,
+        QSA_SELECT_KERNEL_HEADER,
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qsa_select_kernel_cached = kernel;
+    return kernel;
+}
+
+pub fn getQsaSelectSplitLocalKernel() !mlx.mlx_fast_metal_kernel {
+    if (qsa_select_split_local_kernel_cached) |kk| return kk;
+    const input_names = [_][*:0]const u8{ "scores", "bounds" };
+    const output_names = [_][*:0]const u8{"ids"};
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "sushi_qsa_select_split_local",
+        in_vec,
+        out_vec,
+        QSA_SELECT_SPLIT_LOCAL_SOURCE,
+        QSA_SELECT_KERNEL_HEADER,
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qsa_select_split_local_kernel_cached = kernel;
+    return kernel;
+}
+
+pub fn getQsaSelectSplitMergeKernel() !mlx.mlx_fast_metal_kernel {
+    if (qsa_select_split_merge_kernel_cached) |kk| return kk;
+    const input_names = [_][*:0]const u8{ "scores", "local_ids" };
+    const output_names = [_][*:0]const u8{"ids"};
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "sushi_qsa_select_split_merge",
+        in_vec,
+        out_vec,
+        QSA_SELECT_SPLIT_MERGE_SOURCE,
+        QSA_SELECT_KERNEL_HEADER,
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qsa_select_split_merge_kernel_cached = kernel;
+    return kernel;
+}
+
+pub var qsa_select_engaged_bits: OneShotBits = .{};
+
+pub var qsa_index_score_graphs: usize = 0;
+
+pub var qsa_index_select_graphs: usize = 0;
+
+/// Per-row first-not-fully-visible block index (`b < (p+1)/ratio`). `all_vis` is the caller's
+/// own `qsaAllBlocksVisible` claim, honored verbatim so both arms answer the same question.
+pub fn qsaVisibleBoundsHost(out: []i32, row0: c_int, rows: c_int, nb: c_int, ratio: c_int, all_vis: bool) void {
+    const n: usize = @intCast(rows);
+    var r: usize = 0;
+    while (r < n) : (r += 1) {
+        if (all_vis) {
+            out[r] = nb;
+            continue;
+        }
+        const p: c_int = row0 + @as(c_int, @intCast(r));
+        const complete: c_int = if (p < 0) 0 else @divTrunc(p + 1, ratio);
+        out[r] = @min(nb, complete);
+    }
+}
+
+/// Fused replacement for the composed selection tail: f32 `[1, rows, nb]` scores + int32
+/// `[rows]` bounds -> sorted int32 `[1, rows, kb]` selection. Null = declined.
+pub fn qsaSelectTopBlocks(
+    s: mlx.mlx_stream,
+    scores: mlx.mlx_array,
+    bounds: mlx.mlx_array,
+    kb: c_int,
+) !?mlx.mlx_array {
+    if (!qsaSelectKernelEnabled()) return null;
+    if (!mlx.streamIsGpu(s)) return null;
+    if (scores.ctx == null or bounds.ctx == null) return null;
+    if (mlx.mlx_array_dtype(scores) != .float32 or mlx.mlx_array_dtype(bounds) != .int32) return null;
+    if (mlx.mlx_array_ndim(scores) != 3 or mlx.mlx_array_ndim(bounds) != 1) return null;
+    const ssh = mlx.getShape(scores);
+    const bsh = mlx.getShape(bounds);
+    if (ssh[0] != 1) return null;
+    const rows = ssh[1];
+    const nb = ssh[2];
+    if (rows <= 0 or nb <= 0 or bsh[0] != rows) return null;
+    if (kb <= 0 or kb > nb) return null;
+    if (@as(i64, rows) * nb < 8) return null;
+    try makeSelectAhead(s, kb);
+
+    qsa_select_used_split = false;
+    if (qsaSelectSplitEnabled() and qsaSelectSplitServes(rows, nb, kb)) {
+        if (try qsaSelectTopBlocksSplit(s, scores, bounds, kb, rows, nb)) |picks| {
+            qsa_select_used_split = true;
+            return picks;
+        }
+    } else try makeSplitAhead(s, kb);
+
+    const kernel = getQsaSelectKernel() catch return null;
+    const tg = qsaSelectTgFor(rows);
+    const digits = qsaSelectDigitBits(rows);
+    const key = QsaSelectCfgKey{ .rows = rows, .k = kb, .tg = tg, .digits = digits };
+    const sel_cfgs: [1]mlx.mlx_fast_metal_kernel_config = qsa_select_cfgs.get(key) orelse blk: {
+        const config = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
+        const o_shape = [_]c_int{ 1, rows, kb };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &o_shape, 3, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, tg, rows, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, tg, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TGS", tg));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "K", kb));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DIGITS", digits));
+        qsa_select_cfgs.put(key, .{config});
+        break :blk .{config};
+    };
+
+    const inputs_arr = [_]mlx.mlx_array{ scores, bounds };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, sel_cfgs[0], s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
+    qsa_index_select_graphs += 1;
+    if (qsa_select_engaged_bits.take(qsaWidthBucket(rows))) {
+        log.info(
+            "[qsa-select] engaged (S={d} nb={d} k={d} tg={d})\n",
+            .{ rows, nb, kb, tg },
+        );
+    }
+    return out;
+}
+
+pub const QSA_SELECT_SPLIT_MIN_NB: c_int = 24576;
+
+pub const QSA_SELECT_SPLIT_MAX_ROWS: c_int = 15;
+
+pub const QSA_SELECT_SPLIT_G: c_int = 16;
+
+pub var qsa_select_digits_override: ?c_int = null;
+
+pub fn qsaSelectDigitBits(rows: c_int) c_int {
+    if (qsa_select_digits_override) |v| {
+        if (v == 8 or v == 11) return v;
+    }
+    if (rows <= QSA_SELECT_SPLIT_MAX_ROWS) return 8;
+    return 11;
+}
+
+pub var qsa_select_used_split: bool = false;
+
+pub fn qsaSelectSplitServes(rows: c_int, nb: c_int, kb: c_int) bool {
+    if (rows < 1 or rows > QSA_SELECT_SPLIT_MAX_ROWS) return false;
+    if (nb < QSA_SELECT_SPLIT_MIN_NB) return false;
+    if (kb <= 0 or kb > nb) return false;
+    const span = std.math.mul(c_int, kb, QSA_SELECT_SPLIT_G) catch return false;
+    const twice = std.math.mul(c_int, span, 2) catch return false;
+    return twice <= nb;
+}
+
+pub var qsa_select_split_local_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+
+/// The block budgets whose split pipelines the engine made ahead (`makeSplitAhead`).
+var split_made: [8]c_int = @splat(0);
+
+/// Before the seal, on the engine, a block budget's first select makes the select at every row class the selectors
+/// pick (`qsaSelectTgFor`, `qsaSelectDigitBits`): a forward's rows, a chunk's remainder among them, take any count.
+pub fn makeSelectAhead(s: mlx.mlx_stream, kb: c_int) anyerror!void {
+    if (!qsaSelectKernelEnabled() or mlx.engine.sealed() or !mlx.engine.isStream(s)) return;
+    if (@import("../tensor/plan/plan_api.zig").session.mode == .dry) return;
+    const slot = for (&select_made) |*k| {
+        if (k.* == kb) return;
+        if (k.* == 0) break k;
+    } else return;
+    slot.* = kb;
+    const nb = kb + 1;
+    var class: [2]c_int = .{ 0, 0 };
+    // Past every breakpoint of both selectors.
+    var rows: c_int = 1;
+    while (rows <= 4096) : (rows += 1) {
+        const here = [2]c_int{ qsaSelectTgFor(rows), qsaSelectDigitBits(rows) };
+        if (std.mem.eql(c_int, &here, &class)) continue;
+        class = here;
+        const n: usize = @intCast(rows * nb);
+        const sheet = try std.heap.page_allocator.alloc(f32, n);
+        defer std.heap.page_allocator.free(sheet);
+        @memset(sheet, 0);
+        const bound = try std.heap.page_allocator.alloc(i32, @intCast(rows));
+        defer std.heap.page_allocator.free(bound);
+        @memset(bound, nb);
+        const mk = mlx.engine.makers(true);
+        defer mk.end();
+        const scores = try mlx.newData(sheet.ptr, &[_]c_int{ 1, rows, nb }, .float32);
+        defer _ = mlx.mlx_array_free(scores);
+        const bounds = try mlx.newData(bound.ptr, &[_]c_int{rows}, .int32);
+        defer _ = mlx.mlx_array_free(bounds);
+        if (try qsaSelectTopBlocks(s, scores, bounds, kb)) |picks| _ = mlx.mlx_array_free(picks);
+    }
+}
+
+var select_made: [8]c_int = @splat(0);
+
+fn makeSplitAhead(s: mlx.mlx_stream, kb: c_int) !void {
+    if (!qsaSelectSplitEnabled() or mlx.engine.sealed() or !mlx.engine.isStream(s)) return;
+    if (@import("../tensor/plan/plan_api.zig").session.mode == .dry) return;
+    const slot = for (&split_made) |*k| {
+        if (k.* == kb) return;
+        if (k.* == 0) break k;
+    } else return;
+    slot.* = kb;
+    const nb = @max(QSA_SELECT_SPLIT_MIN_NB, kb * QSA_SELECT_SPLIT_G * 2);
+    const sheet = try std.heap.page_allocator.alloc(f32, @intCast(nb));
+    defer std.heap.page_allocator.free(sheet);
+    @memset(sheet, 0);
+    const mk = mlx.engine.makers(true);
+    defer mk.end();
+    const scores = try mlx.newData(sheet.ptr, &[_]c_int{ 1, 1, nb }, .float32);
+    defer _ = mlx.mlx_array_free(scores);
+    var bound = [_]i32{nb};
+    const bounds = try mlx.newData(&bound, &[_]c_int{1}, .int32);
+    defer _ = mlx.mlx_array_free(bounds);
+    if (try qsaSelectTopBlocksSplit(s, scores, bounds, kb, 1, nb)) |picks| _ = mlx.mlx_array_free(picks);
+}
+
+pub var qsa_select_split_merge_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+
+pub var qsa_select_split_engaged_bits: OneShotBits = .{};
+
+pub fn qsaSelectTopBlocksSplit(
+    s: mlx.mlx_stream,
+    scores: mlx.mlx_array,
+    bounds: mlx.mlx_array,
+    kb: c_int,
+    rows: c_int,
+    nb: c_int,
+) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s)) return null;
+    const g = QSA_SELECT_SPLIT_G;
+    const loc_count = std.math.mul(c_int, kb, g) catch return null;
+    const local_kernel = getQsaSelectSplitLocalKernel() catch return null;
+    const merge_kernel = getQsaSelectSplitMergeKernel() catch return null;
+    const slice_tg: c_int = 512;
+    const merge_tg: c_int = QSA_SELECT_TG_DEFAULT;
+    const digits = qsaSelectDigitBits(rows);
+    const key = QsaSelectSplitCfgKey{ .rows = rows, .k = kb, .slice_tg = slice_tg, .merge_tg = merge_tg, .digits = digits };
+    const cfgs: [2]mlx.mlx_fast_metal_kernel_config = qsa_select_split_cfgs.get(key) orelse blk: {
+        const local_cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(local_cfg);
+        const local_shape = [_]c_int{ 1, rows, loc_count };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(local_cfg, &local_shape, 3, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(local_cfg, slice_tg * g, rows, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(local_cfg, slice_tg, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(local_cfg, "TGS", slice_tg));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(local_cfg, "K", kb));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(local_cfg, "DIGITS", digits));
+        const merge_cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(merge_cfg);
+        const o_shape = [_]c_int{ 1, rows, kb };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(merge_cfg, &o_shape, 3, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(merge_cfg, merge_tg, rows, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(merge_cfg, merge_tg, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(merge_cfg, "TGS", merge_tg));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(merge_cfg, "K", kb));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(merge_cfg, "DIGITS", digits));
+        qsa_select_split_cfgs.put(key, .{ local_cfg, merge_cfg });
+        break :blk .{ local_cfg, merge_cfg };
+    };
+
+    const local_in = [_]mlx.mlx_array{ scores, bounds };
+    const local_in_vec = mlx.mlx_vector_array_new_data(&local_in, local_in.len);
+    defer _ = mlx.mlx_vector_array_free(local_in_vec);
+    var local_out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(local_out_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&local_out_vec, local_kernel, local_in_vec, cfgs[0], s));
+    if (mlx.mlx_vector_array_size(local_out_vec) != 1) return error.MetalKernelBadOutputCount;
+    var local_ids = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(local_ids);
+    try mlx.check(mlx.mlx_vector_array_get(&local_ids, local_out_vec, 0));
+
+    const merge_in = [_]mlx.mlx_array{ scores, local_ids };
+    const merge_in_vec = mlx.mlx_vector_array_new_data(&merge_in, merge_in.len);
+    defer _ = mlx.mlx_vector_array_free(merge_in_vec);
+    var merge_out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(merge_out_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&merge_out_vec, merge_kernel, merge_in_vec, cfgs[1], s));
+    if (mlx.mlx_vector_array_size(merge_out_vec) != 1) return error.MetalKernelBadOutputCount;
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, merge_out_vec, 0));
+    if (qsa_select_split_engaged_bits.take(qsaWidthBucket(rows))) {
+        log.info(
+            "[qsa-select] engaged (split G={d} S={d} nb={d} k={d} tg={d})\n",
+            .{ g, rows, nb, kb, slice_tg },
+        );
+    }
+    return out;
+}
+
+pub var qsa_dump_blocks_path_override: ?[]const u8 = null;
+
+pub var qsa_dump_blocks_cached: ?[]const u8 = null;
+
+pub var qsa_dump_blocks_read: bool = false;
+
+pub fn qsaScoreFusedEligible(batch: c_int, n_idx: c_int, idx_hd: c_int, q_dt: mlx.mlx_dtype, pooled_dt: mlx.mlx_dtype) bool {
+    return qsaScoreFusedActiveFor(batch, n_idx, idx_hd) and
+        q_dt == .bfloat16 and pooled_dt == .bfloat16;
+}
+
+pub fn qsaScoreFusedEligibleFrom(q: mlx.mlx_array, pooled: mlx.mlx_array) bool {
+    if (q.ctx == null or pooled.ctx == null) return false;
+    if (mlx.mlx_array_ndim(q) != 4 or mlx.mlx_array_ndim(pooled) != 3) return false;
+    const qs = mlx.getShape(q);
+    const ps = mlx.getShape(pooled);
+    if (qs[2] <= 0 or ps[1] <= 0) return false;
+    if (qs[3] != ps[2]) return false;
+    return qsaScoreFusedEligible(qs[0], qs[1], qs[3], mlx.mlx_array_dtype(q), mlx.mlx_array_dtype(pooled));
+}
+
+pub fn qsaPooledRowContiguous(pooled: mlx.mlx_array) bool {
+    if (mlx.mlx_array_ndim(pooled) != 3) return false;
+    const ps = mlx.getShape(pooled);
+    if (ps[0] != 1 or ps[2] != 128) return false;
+    const st = mlx.mlx_array_strides(pooled);
+    return st[2] == 1 and st[1] == 128;
+}
+
+pub fn qsaScoreFused(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array) !?mlx.mlx_array {
+    try qsaScoreFusedArm(s);
+    if (!qsaScoreFusedEligibleFrom(q, pooled)) return null;
+    if (!mlx.streamIsGpu(s)) return null;
+    if (!qsaPooledRowContiguous(pooled)) return null;
+    return try qsaScoreFusedDispatch(s, q, pooled);
+}
+
+pub fn qsaScoreSheet(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array, k32t: mlx.mlx_array, fused: bool) !mlx.mlx_array {
+    if (fused) {
+        return (try qsaScoreFused(s, q, pooled)) orelse error.QsaScoreFusedDeclined;
+    }
+    if (k32t.ctx == null) return error.QsaScoreBankMissing;
+    return qsaScoreSheetComposed(s, q, k32t);
+}
+
+pub fn qsaDumpBlocksPath() ?[]const u8 {
+    if (qsa_dump_blocks_path_override) |p| {
+        if (p.len == 0 or p[0] == '0') return null;
+        return p;
+    }
+    if (qsa_dump_blocks_read) return qsa_dump_blocks_cached;
+    qsa_dump_blocks_read = true;
+    const raw = std.c.getenv("QWEN4_DUMP_QSA_BLOCKS") orelse return null;
+    if (!diagEnvValueOn(raw)) return null;
+    const s = std.mem.sliceTo(raw, 0);
+    qsa_dump_blocks_cached = s;
+    return s;
+}
+
+pub fn qsaDumpQsaBlocks(layer: u32, row0: c_int, rows: c_int, kb: c_int, blocks: mlx.mlx_array) void {
+    const path = qsaDumpBlocksPath() orelse return;
+    if (blocks.ctx == null) return;
+    if (mlx.mlx_array_eval(blocks) != 0) return;
+    var contig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(contig);
+    const s = mlx.gpuStream();
+    if (mlx.mlx_contiguous(&contig, blocks, false, s) != 0) return;
+    if (mlx.mlx_array_eval(contig) != 0) return;
+    const data = mlx.mlx_array_data_int32(contig) orelse return;
+    const n = mlx.mlx_array_size(contig);
+    var path_z: [1024]u8 = undefined;
+    if (path.len == 0 or path.len >= path_z.len) return;
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    const fd = std.c.open(@ptrCast(&path_z), .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+    }, @as(std.c.mode_t, 0o644));
+    if (fd < 0) return;
+    defer _ = std.c.close(fd);
+    var hdr: [128]u8 = undefined;
+    const header = std.fmt.bufPrint(&hdr, "layer={d} row0={d} rows={d} kb={d}\n", .{ layer, row0, rows, kb }) catch return;
+    _ = std.c.write(fd, header.ptr, header.len);
+    var buf: [32]u8 = undefined;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const piece = if (i == 0)
+            std.fmt.bufPrint(&buf, "{d}", .{data[i]}) catch return
+        else
+            std.fmt.bufPrint(&buf, " {d}", .{data[i]}) catch return;
+        _ = std.c.write(fd, piece.ptr, piece.len);
+    }
+    _ = std.c.write(fd, "\n", 1);
+}
+
+// ── The composed selection arm (the kernel's reference) ──
+
+/// Does every complete-block visibility check pass for every query row of a call starting at
+/// cache position `offset`? Block `b` is complete at `p` iff `b*ratio + ratio - 1 <= p`, so
+/// the whole sheet is all-true iff `offset >= nb*ratio-1`. Always true at decode width.
+pub fn qsaAllBlocksVisible(offset: c_int, nb: c_int, ratio: c_int) bool {
+    return offset >= nb * ratio - 1;
+}
+
+/// argpartition of the visibility-masked scores; a tiny index-ascending bias reproduces
+/// torch.topk's lower-index-wins. A null-ctx `vis3` skips the mask op (all visible).
+pub fn qsaTopBlocksOps(s: mlx.mlx_stream, scores: mlx.mlx_array, vis3: mlx.mlx_array, tie_bias: mlx.mlx_array, nb: c_int, block_topk: c_int) !mlx.mlx_array {
+    var biased = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(biased);
+    try mlx.check(mlx.mlx_subtract(&biased, scores, tie_bias, s));
+    if (vis3.ctx == null) {
+        var part_all = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(part_all);
+        try mlx.check(mlx.mlx_argpartition_axis(&part_all, biased, nb - block_topk, -1, s));
+        return part_all;
+    }
+    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
+    defer _ = mlx.mlx_array_free(neg_inf);
+    var masked = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(masked);
+    try mlx.check(mlx.mlx_where(&masked, vis3, biased, neg_inf, s));
+    var part = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(part);
+    try mlx.check(mlx.mlx_argpartition_axis(&part, masked, nb - block_topk, -1, s));
+    return part;
+}
+
+/// Sort a `[1, rows, kb]` pick list ascending, mapping rejected picks to INT_MAX first.
+pub fn qsaSortWithInvisible(s: mlx.mlx_stream, top_idx: mlx.mlx_array, vis3: mlx.mlx_array, all_vis: bool) !mlx.mlx_array {
+    var sorted = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(sorted);
+    if (all_vis) {
+        try mlx.check(mlx.mlx_sort_axis(&sorted, top_idx, -1, s));
+        return sorted;
+    }
+    const int_max = try mlx.newInt(std.math.maxInt(i32));
+    defer _ = mlx.mlx_array_free(int_max);
+    var picked_vis = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(picked_vis);
+    try mlx.check(mlx.mlx_take_along_axis(&picked_vis, vis3, top_idx, -1, s));
+    var sel = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sel);
+    try mlx.check(mlx.mlx_where(&sel, picked_vis, top_idx, int_max, s));
+    try mlx.check(mlx.mlx_sort_axis(&sorted, sel, -1, s));
+    return sorted;
+}
+
+/// The composed arm the fused kernel replaces, end to end.
+pub fn qsaSelectComposedOps(s: mlx.mlx_stream, scores: mlx.mlx_array, vis3: mlx.mlx_array, tie_bias: mlx.mlx_array, rows: c_int, nb: c_int, kb: c_int, block_topk: c_int, all_vis: bool) !mlx.mlx_array {
+    const strides3 = [_]c_int{ 1, 1, 1 };
+    const part = try qsaTopBlocksOps(s, scores, vis3, tie_bias, nb, block_topk);
+    defer _ = mlx.mlx_array_free(part);
+    var tail = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tail);
+    try mlx.check(mlx.mlx_slice(&tail, part, &[_]c_int{ 0, 0, nb - kb }, 3, &[_]c_int{ 1, rows, nb }, 3, &strides3, 3, s));
+    var top_idx = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(top_idx);
+    try mlx.check(mlx.mlx_astype(&top_idx, tail, .int32, s));
+    return qsaSortWithInvisible(s, top_idx, vis3, all_vis);
+}
+
+// ── Score sheet budget and transient sizing policy ──
+
+pub const QSA_SCORE_SHEET_BUDGET_MB_DEFAULT: u64 = 256;
+
+/// Upper bound on the lever: a fat-fingered value must become a named 400, not a Metal OOM.
+pub const QSA_SCORE_SHEET_BUDGET_MB_MAX: u64 = 4096;
+
+var qsa_score_sheet_mb_cached: ?u64 = null;
+/// Test seam: bypass the env read entirely.
+pub var qsa_score_sheet_mb_override: ?u64 = null;
+var qsa_score_sheet_logged: bool = false;
+
+/// Resolve the raw env value to a megabyte count: absent/0 = default, above the cap clamps.
+pub fn qsaScoreSheetMbFrom(raw: ?[]const u8) u64 {
+    const text = raw orelse return QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
+    if (text.len == 0) return QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
+    const parsed = std.fmt.parseInt(u64, text, 10) catch return QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
+    if (parsed == 0) return QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
+    return @min(parsed, QSA_SCORE_SHEET_BUDGET_MB_MAX);
+}
+
+/// The live sheet budget in bytes. Read once, logged once when not the default.
+pub fn qsaScoreSheetBudget() u64 {
+    if (qsa_score_sheet_mb_override) |mb| return mb << 20;
+    if (qsa_score_sheet_mb_cached) |mb| return mb << 20;
+    const raw = std.c.getenv("SUSHI_QSA_SCORE_SHEET_MB");
+    const mb = qsaScoreSheetMbFrom(if (raw) |r| std.mem.sliceTo(r, 0) else null);
+    qsa_score_sheet_mb_cached = mb;
+    if (mb != QSA_SCORE_SHEET_BUDGET_MB_DEFAULT and !qsa_score_sheet_logged) {
+        qsa_score_sheet_logged = true;
+        log.info("[qsa] score sheet budget: {d} MB (SUSHI_QSA_SCORE_SHEET_MB; default {d})\n", .{ mb, QSA_SCORE_SHEET_BUDGET_MB_DEFAULT });
+    }
+    return mb << 20;
+}
+
+pub fn qsaScoreRowsPerChunkFor(per_row: u64, rows: u64) u64 {
+    if (per_row == 0) return rows;
+    return @max(16, @min(rows, qsaScoreSheetBudget() / per_row));
+}
+
+pub fn qsaScoreRowsPerChunkFused(n_idx: u64, nb: u64, rows: u64, fused: bool) u64 {
+    const per_row: u64 = if (fused) nb * 4 else n_idx * nb * 4;
+    return qsaScoreRowsPerChunkFor(per_row, rows);
+}
+
+/// Prefill transient of the block-gathered QSA path for ONE live layer.
+/// Composed: matmul out + relu per head + scores + argpartition temps + selection.
+/// Fused: the [rows,nb] f32 sheet (×4 when the select kernel is off) + selection.
+pub fn qsaPrefillTransientBytes(n_idx: u64, fwd: u64, kv: u64, ratio: u64, idx_hd: u64) u64 {
+    if (ratio == 0) return 0;
+    const nb = kv / ratio;
+    const fused = qsaScoreFusedActiveFor(1, @intCast(n_idx), @intCast(idx_hd));
+    const cells = qsaBilledSheetCells(n_idx, nb, fwd, fused);
+    if (fused) {
+        const select_mult: u64 = if (qsaSelectKernelEnabled()) 1 else 4;
+        return cells * 4 * select_mult + fwd * @min(nb, 512) * 4;
+    }
+    return cells * 4 * (n_idx * 2 + 4) + fwd * @min(nb, 512) * 4;
+}
+
+/// The score sheet's cells (rows x blocks) as billed.
+pub fn qsaBilledSheetCells(n_idx: u64, nb: u64, fwd: u64, fused: bool) u64 {
+    const per_cell: u64 = if (fused) 4 else n_idx * 4;
+    if (per_cell == 0 or nb == 0) return fwd * nb;
+    return @max(16 * nb, @min(fwd * nb, qsaScoreSheetBudget() / per_cell));
+}
+
+/// The same select on the engine of our own, which chains the head weighting into the score.
+pub fn qsaPrefillTransientBytesEngine(n_idx: u64, fwd: u64, kv: u64, ratio: u64, idx_hd: u64) u64 {
+    if (ratio == 0) return 0;
+    const nb = kv / ratio;
+    const fused = qsaScoreFusedActiveFor(1, @intCast(n_idx), @intCast(idx_hd));
+    const cells = qsaBilledSheetCells(n_idx, nb, fwd, fused);
+    const sheet: u64 = if (fused) cells * 4 else cells * 4 * (2 * n_idx + 1);
+    return sheet + fwd * @min(nb, 512) * 4;
+}
+
+// ── Pooled-key norm and composed RoPE helpers ──
+
+/// Arm seam for the parity tests and the fwd-ubench A/B: false runs the composed chain.
+pub var qsa_pool_rope_fused_override: ?bool = null;
+
+pub fn qsaPoolRopeFusedEnabled() bool {
+    return qsa_pool_rope_fused_override orelse true;
+}
+
+/// `rms_norm(bf16(mean_f32(kb4, axis 2)), w)` → `[B, nb, D]`.
+pub fn qsaPoolNorm(self: *Trunk, kb4: mlx.mlx_array, norm_w: mlx.mlx_array) !mlx.mlx_array {
+    var kb_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(kb_f32);
+    try mlx.check(mlx.mlx_astype(&kb_f32, kb4, .float32, self.s));
+    var pooled_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pooled_f32);
+    try mlx.check(mlx.mlx_mean_axis(&pooled_f32, kb_f32, 2, false, self.s));
+    var pooled = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pooled);
+    try mlx.check(mlx.mlx_astype(&pooled, pooled_f32, .bfloat16, self.s));
+    return self.rmsNorm(pooled, norm_w);
+}
+
+/// Scalar partial RoPE of the normed pooled keys `pn [B, nb, D]`, row i at cos/sin row i.
+pub fn qsaPooledRopeComposed(self: *Trunk, pn: mlx.mlx_array, rope_dims: c_int, cosv: mlx.mlx_array, sinv: mlx.mlx_array) !mlx.mlx_array {
+    const sh = mlx.getShape(pn);
+    var pn4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pn4);
+    try mlx.check(mlx.mlx_expand_dims(&pn4, pn, 1, self.s));
+    const roped = try self.ropeApplyCosSin(pn4, rope_dims, cosv, sinv);
+    defer _ = mlx.mlx_array_free(roped);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_reshape(&out, roped, &[_]c_int{ sh[0], sh[1], sh[2] }, 3, self.s));
+    return out;
+}
 
 /// Keyed on what the config reads: output `[1, rows, kb]`, grid `(tg, rows, 1)`, templates
 /// TGS and K. `nb` is a runtime shape (it advances every `ratio` decode tokens).
@@ -132,7 +1018,7 @@ pub fn qsaScoreFusedArm(s: mlx.mlx_stream) !void {
     const side = arm_trial.sideOf(s);
     if (qsa_score_trial.tried(side)) return;
     if (!qsaScoreFusedEnabled() or !verifyQmmNaxAvailable() or !qsaScoreTf32Enabled()) return;
-    qsa_score_trial.set(side, try arm_trial.run(s, qwen4_qsa_gather.probeTrial(qsaScoreFusedRunProbe), .{s}));
+    qsa_score_trial.set(side, try arm_trial.run(s, qwen4_qsa_state.probeTrial(qsaScoreFusedRunProbe), .{s}));
 }
 
 pub fn qsaScoreFusedActiveFor(batch: c_int, n_idx: c_int, idx_hd: c_int) bool {
@@ -753,7 +1639,7 @@ pub fn qsaPoolNormRopeFused(
 }
 
 /// Elements whose bits differ; bf16 and f16 widen to f32 exactly, so ±0 and NaN payloads count.
-fn qsaPoolBitMismatches(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !usize {
+pub fn qsaPoolBitMismatches(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !usize {
     try testing.expectEqual(mlx.mlx_array_dtype(a), mlx.mlx_array_dtype(b));
     try testing.expectEqualSlices(c_int, mlx.getShape(a), mlx.getShape(b));
     var ac = mlx.mlx_array_new();
@@ -772,7 +1658,7 @@ fn qsaPoolBitMismatches(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !
 }
 
 /// Raw index keys `[B, nb, ratio, 128]` with magnitudes spread over 10^lo..10^hi and random signs.
-fn qsaPoolTestKeys(rnd: std.Random, b: c_int, nb: c_int, ratio: c_int, lo_exp: f32, hi_exp: f32, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn qsaPoolTestKeys(rnd: std.Random, b: c_int, nb: c_int, ratio: c_int, lo_exp: f32, hi_exp: f32, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     const shape = [_]c_int{ b, nb, ratio, 128 };
     const data = try testing.allocator.alloc(f32, @intCast(b * nb * ratio * 128));
     defer testing.allocator.free(data);
@@ -810,7 +1696,7 @@ fn qsaPoolCancelKeys(rnd: std.Random, nb: c_int, ratio: c_int, s: mlx.mlx_stream
 
 /// The served Flash-Next indexer: 4 x 128 index heads, ratio 4, rope theta 1e7 on 64 of 256 dims,
 /// and (`yarn`) the packs' YaRN x4 over 262144 with its bf16 mscale on the cos/sin table.
-const QsaPoolTestTrunk = struct {
+pub const QsaPoolTestTrunk = struct {
     t: Trunk,
     inv: [32]f64,
     freqs: mlx.mlx_array,
@@ -866,9 +1752,9 @@ const QsaPoolTestTrunk = struct {
         const cs = try self.cosSin(base, sh[2], sh[1]);
         defer _ = mlx.mlx_array_free(cs.cos);
         defer _ = mlx.mlx_array_free(cs.sin);
-        const pn = try qwen4_qsa.qsaPoolNorm(t, kb4, norm_w);
+        const pn = try qsaPoolNorm(t, kb4, norm_w);
         defer _ = mlx.mlx_array_free(pn);
-        const want = try qwen4_qsa.qsaPooledRopeComposed(t, pn, 64, cs.cos, cs.sin);
+        const want = try qsaPooledRopeComposed(t, pn, 64, cs.cos, cs.sin);
         defer _ = mlx.mlx_array_free(want);
         const got = (try qsaPoolNormRopeFused(t.s, kb4, norm_w, t.config.rms_norm_eps, cs.cos, cs.sin, 64)) orelse return error.FusedDeclined;
         defer _ = mlx.mlx_array_free(got);
@@ -878,7 +1764,7 @@ const QsaPoolTestTrunk = struct {
 };
 
 /// Random f32 score sheet (the reference's own dtype).
-fn qsaRandScoresF32(rnd: std.Random, shape: []const c_int) !mlx.mlx_array {
+pub fn qsaRandScoresF32(rnd: std.Random, shape: []const c_int) !mlx.mlx_array {
     var n: usize = 1;
     for (shape) |d| n *= @intCast(d);
     const data = try std.testing.allocator.alloc(f32, n);
@@ -892,7 +1778,7 @@ fn qsaRandScoresF32(rnd: std.Random, shape: []const c_int) !mlx.mlx_array {
 }
 
 /// The `[1, rows, nb]` bool visibility sheet the composed arm masks with, free of a Trunk.
-fn qsaVisSheetForTest(s: mlx.mlx_stream, row0: c_int, rows: c_int, nb: c_int, ratio: c_int) !mlx.mlx_array {
+pub fn qsaVisSheetForTest(s: mlx.mlx_stream, row0: c_int, rows: c_int, nb: c_int, ratio: c_int) !mlx.mlx_array {
     var blk_end = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(blk_end);
     try mlx.check(mlx.mlx_arange(&blk_end, @floatFromInt(ratio - 1), @floatFromInt(nb * ratio), @floatFromInt(ratio), .int32, s));
@@ -915,7 +1801,7 @@ fn qsaVisSheetForTest(s: mlx.mlx_stream, row0: c_int, rows: c_int, nb: c_int, ra
 }
 
 /// `QsaBlockConsts.tie_bias` without the cache: `b * 1e-7`.
-fn qsaTieBiasForTest(s: mlx.mlx_stream, nb: c_int) !mlx.mlx_array {
+pub fn qsaTieBiasForTest(s: mlx.mlx_stream, nb: c_int) !mlx.mlx_array {
     var idx = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(idx);
     try mlx.check(mlx.mlx_arange(&idx, 0, @floatFromInt(nb), 1.0, .float32, s));
@@ -1033,13 +1919,13 @@ test "qsa select on the engine before the seal makes the split's pipelines, so a
         var b = [_]i32{64};
         const bounds = mlx.mlx_array_new_data(&b, &[_]c_int{1}, 1, .int32);
         defer _ = mlx.mlx_array_free(bounds);
-        const picks = (try qwen4_qsa.qsaSelectTopBlocks(s, scores, bounds, kb)) orelse return error.SelectKernelDeclined;
+        const picks = (try qsaSelectTopBlocks(s, scores, bounds, kb)) orelse return error.SelectKernelDeclined;
         _ = mlx.mlx_array_free(picks);
     }
     mlx.engine.seal(true);
     defer mlx.engine.seal(false);
     const late = mlx.engine.latePipelines();
-    const nb: c_int = qwen4_qsa.QSA_SELECT_SPLIT_MIN_NB;
+    const nb: c_int = QSA_SELECT_SPLIT_MIN_NB;
     const wide_host = try testing.allocator.alloc(f32, @intCast(nb));
     defer testing.allocator.free(wide_host);
     for (wide_host, 0..) |*v, i| v.* = @floatFromInt(i % 977);
@@ -1050,9 +1936,9 @@ test "qsa select on the engine before the seal makes the split's pipelines, so a
     var b = [_]i32{nb};
     const bounds = mlx.mlx_array_new_data(&b, &[_]c_int{1}, 1, .int32);
     defer _ = mlx.mlx_array_free(bounds);
-    const picks = (try qwen4_qsa.qsaSelectTopBlocks(s, scores, bounds, kb)) orelse return error.SelectKernelDeclined;
+    const picks = (try qsaSelectTopBlocks(s, scores, bounds, kb)) orelse return error.SelectKernelDeclined;
     defer _ = mlx.mlx_array_free(picks);
-    try testing.expect(qwen4_qsa.qsa_select_used_split);
+    try testing.expect(qsa_select_used_split);
     try testing.expectEqual(late, mlx.engine.latePipelines());
 }
 
@@ -1079,7 +1965,7 @@ test "qsa select before the seal, at the one row class a warm's wide chunk takes
         defer _ = mlx.mlx_array_free(scores);
         const bounds = mlx.mlx_array_new_data(bound.ptr, &[_]c_int{rows}, 1, .int32);
         defer _ = mlx.mlx_array_free(bounds);
-        const picks = (try qwen4_qsa.qsaSelectTopBlocks(s, scores, bounds, kb)) orelse return error.SelectKernelDeclined;
+        const picks = (try qsaSelectTopBlocks(s, scores, bounds, kb)) orelse return error.SelectKernelDeclined;
         _ = mlx.mlx_array_free(picks);
     }
     mlx.engine.seal(true);
@@ -1100,7 +1986,7 @@ test "qsa select before the seal, at the one row class a warm's wide chunk takes
         defer _ = mlx.mlx_array_free(scores);
         const bounds = mlx.mlx_array_new_data(bound.ptr, &[_]c_int{rows}, 1, .int32);
         defer _ = mlx.mlx_array_free(bounds);
-        const picks = (try qwen4_qsa.qsaSelectTopBlocks(s, scores, bounds, kb)) orelse return error.SelectKernelDeclined;
+        const picks = (try qsaSelectTopBlocks(s, scores, bounds, kb)) orelse return error.SelectKernelDeclined;
         _ = mlx.mlx_array_free(picks);
     }
     try testing.expectEqual(late, mlx.engine.latePipelines());
@@ -1287,161 +2173,6 @@ test "qsa pooled keys: block counts 1, 2, 7 and 512 share one fused pipeline" {
     }
 }
 
-// Bar: the indexer's own upkeep (ring tails joined to the new rows, block-aligned strided views,
-// rope bases at `pos_base + nb_cached*ratio`) leaves the same pooled bank with the kernel on or off.
-test "qsa pooled keys: the pooled bank after prefill, decode and verify is bit-identical with the kernel on and off" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    defer qwen4_qsa.qsa_pool_rope_fused_override = null;
-    var tr: QsaPoolTestTrunk = undefined;
-    try tr.init(s, true);
-    defer tr.deinit();
-    var prng = std.Random.DefaultPrng.init(0xB4_2CE);
-    const rnd = prng.random();
-    const none: mlx.mlx_array = .{ .ctx = null };
-    var fa: FullAttnWeights = .{ .q_w = none, .q_s = none, .q_b = none, .k_w = none, .k_s = none, .k_b = none, .v_w = none, .v_s = none, .v_b = none, .o_w = none, .o_s = none, .o_b = none, .q_norm = none, .k_norm = none };
-    fa.idx_k_norm = try testRandUniformBf16(rnd, &[_]c_int{128}, 0.25, 1.75, s);
-    defer _ = mlx.mlx_array_free(fa.idx_k_norm);
-    var cache = try KVCache.init(testing.allocator, 1);
-    defer cache.deinit();
-    cache.bound(test_request_end);
-    var seq_off: usize = 0;
-    var ctx: ForwardCtx = .{ .cache = &cache, .moe_seq_offset = &seq_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-    // A 37-row prefill leaves a 1-row tail; 36 is block-aligned, so its later 4-row verifies read strided views.
-    const widths = [_][]const c_int{ &.{ 37, 1, 1, 1, 3, 3, 3, 5, 5, 5, 5, 1, 2 }, &.{ 36, 4, 4, 1, 1, 1, 1, 5, 3, 3, 5, 4 } };
-    for ([_]c_int{ 0, 262_101, 999_937 }) |pos_base| for (widths) |seq| {
-        var arms: [2]SSMCacheEntry = @splat(.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_end_rows = test_request_end });
-        defer for (&arms) |*e| ssmFreeQsaState(e);
-        const launched = qsa_pool_rope_dispatches;
-        var offset: c_int = 0;
-        for (seq) |w| {
-            const qk = try qsaPoolTestKeys(rnd, 1, 1, w, -1, 0.5, .bfloat16, s);
-            defer _ = mlx.mlx_array_free(qk);
-            var qk3 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(qk3);
-            const wide = try attn256RandBf16(rnd, &[_]c_int{ 1, w, 4 * 128 }, s);
-            defer _ = mlx.mlx_array_free(wide);
-            var raw = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(raw);
-            try mlx.check(mlx.mlx_reshape(&raw, qk, &[_]c_int{ 1, w, 128 }, 3, s));
-            const parts = [_]mlx.mlx_array{ wide, raw };
-            const vec = mlx.mlx_vector_array_new_data(&parts, 2);
-            defer _ = mlx.mlx_vector_array_free(vec);
-            try mlx.check(mlx.mlx_concatenate_axis(&qk3, vec, 2, s));
-            for (&arms, [_]bool{ true, false }) |*e, fused| {
-                qwen4_qsa.qsa_pool_rope_fused_override = fused;
-                const m = try qwen4_qsa.qsaMaskFromQk(&tr.t, &ctx, qk3, &fa, e, offset, pos_base, 1, w, 0);
-                if (m.ctx != null) _ = mlx.mlx_array_free(m);
-            }
-            offset += w;
-        }
-        try testing.expect(qsa_pool_rope_dispatches > launched);
-        try testing.expectEqual(@as(c_int, @divTrunc(offset, 4)), mlx.getShape(arms[0].qsa_pooled)[1]);
-        try testing.expectEqual(@as(usize, 0), try qsaPoolBitMismatches(arms[0].qsa_pooled, arms[1].qsa_pooled, s));
-    };
-}
-
-test "qsa mask: the all-visible skip must not hand a NULL sheet to an mlx op (kv just past the budget)" {
-    // `mlx_logical_and(&blk_sel, picked, vis3)` in the nb > block_topk arm passed the null
-    // all-visible sheet straight to mlx-c and killed the process. At decode width all-visible
-    // is always true, so every generated token past kv = (block_topk + 1) * ratio crashed.
-    // Bar: where the predicate claims all-visible, the real sheet is all-true and the null-sheet
-    // arm produces the same mask.
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    const ratio: c_int = 4;
-    const batch: c_int = 1;
-    var prng = std.Random.DefaultPrng.init(0x2068_B0DE);
-    const rnd = prng.random();
-
-    var checked_skip: usize = 0;
-    // 2049..2051 sit just below the selection boundary; 2052 is the first kv that can crash.
-    for ([_]c_int{ 2049, 2052, 2068, 2100, 4100 }) |kv| {
-        // `nb` is the complete-block count, floor(kv/ratio).
-        const nb = @divTrunc(kv, ratio);
-        for ([_]c_int{ 1, 31, 1024 }) |seq_len| {
-            if (seq_len > kv) continue;
-            const offset = kv - seq_len;
-            if (!qsaAllBlocksVisible(offset, nb, ratio)) continue;
-            const topk_buf = [_]c_int{ nb, nb + 4, nb - 1, nb - 8, 512 };
-
-            for (topk_buf) |block_topk| {
-                if (block_topk <= 0) continue;
-                const scores = try qsaRandScoresF32(rnd, &[_]c_int{ batch, seq_len, nb });
-                defer _ = mlx.mlx_array_free(scores);
-                const tie = try qsaTieBiasForTest(s, nb);
-                defer _ = mlx.mlx_array_free(tie);
-                const sheet = try qsaVisSheetForTest(s, offset, seq_len, nb, ratio);
-                defer _ = mlx.mlx_array_free(sheet);
-
-                const ref = try qwen4_qsa.qsaSelectMaskOps(std.testing.allocator, s, scores, sheet, tie, offset, seq_len, kv, nb, ratio, block_topk, batch);
-                defer _ = mlx.mlx_array_free(ref);
-                try mlx.check(mlx.mlx_array_eval(ref));
-
-                if (!qsaAllBlocksVisible(offset, nb, ratio)) continue;
-                var ones = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(ones);
-                try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{ 1, seq_len, nb }, 3, .bool_, s));
-                try std.testing.expect(try qsaArraysAllEqual(sheet, ones, s));
-                const null_vis = mlx.mlx_array{ .ctx = null };
-                const got = try qwen4_qsa.qsaSelectMaskOps(std.testing.allocator, s, scores, null_vis, tie, offset, seq_len, kv, nb, ratio, block_topk, batch);
-                defer _ = mlx.mlx_array_free(got);
-                try std.testing.expect(try qsaArraysAllEqual(got, ref, s));
-                checked_skip += 1;
-            }
-        }
-    }
-    errdefer std.debug.print("[qsa-boundary] all-visible skip exercised in {d} cases\n", .{checked_skip});
-    try std.testing.expect(checked_skip >= 8);
-}
-
-test "qsa selection: the mask arm and the gather path use ONE tie rule" {
-    // Two selection paths with two different tie rules would let two slots with identical
-    // scores attend different blocks. The signal: the mask arm now dispatches the select kernel.
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    const ta = std.testing.allocator;
-    const ratio: c_int = 4;
-    const batch: c_int = 1;
-    // All-visible at width S needs S <= (kv % ratio) + 1, so kv must not be a multiple of ratio.
-    const seq_len: c_int = 4;
-    const kv: c_int = 4099;
-    const nb = @divTrunc(kv, ratio);
-    // 511 so this test owns a config key no other test builds.
-    const block_topk: c_int = 511;
-    var prng = std.Random.DefaultPrng.init(0x71E5_10FF);
-    const rnd = prng.random();
-
-    const scores = try qsaRandScoresF32(rnd, &[_]c_int{ batch, seq_len, nb });
-    defer _ = mlx.mlx_array_free(scores);
-    const tie = try qsaTieBiasForTest(s, nb);
-    defer _ = mlx.mlx_array_free(tie);
-    const offset = kv - seq_len;
-    try std.testing.expect(qsaAllBlocksVisible(offset, nb, ratio));
-    const null_vis = mlx.mlx_array{ .ctx = null };
-
-    const before = qsaSelectCfgBuilds();
-    const got = try qwen4_qsa.qsaSelectMaskOps(ta, s, scores, null_vis, tie, offset, seq_len, kv, nb, ratio, block_topk, batch);
-    defer _ = mlx.mlx_array_free(got);
-    try mlx.check(mlx.mlx_array_eval(got));
-    // A build, not a hit: this key is unique to this test, so the counter moving IS the dispatch.
-    try std.testing.expect(qsaSelectCfgBuilds() > before);
-
-    try std.testing.expectEqual(@as(usize, 4), @as(usize, @intCast(mlx.mlx_array_ndim(got))));
-    const gsh = mlx.getShape(got);
-    try std.testing.expectEqual(batch, gsh[0]);
-    try std.testing.expectEqual(seq_len, gsh[2]);
-    try std.testing.expectEqual(kv, gsh[3]);
-
-    // With the kernel off both arms fall to the chain: still one rule.
-    qsa_select_kernel_override = false;
-    defer qsa_select_kernel_override = null;
-    const chain = try qwen4_qsa.qsaSelectMaskOps(ta, s, scores, null_vis, tie, offset, seq_len, kv, nb, ratio, block_topk, batch);
-    defer _ = mlx.mlx_array_free(chain);
-    try mlx.check(mlx.mlx_array_eval(chain));
-    try std.testing.expectEqual(kv, mlx.getShape(chain)[3]);
-}
-
 test "qsa boundary: past (block_topk+1)*ratio EVERY decode step reaches the all-visible skip" {
     // At decode width offset = kv-1 and nb = floor(kv/ratio), so the all-visible claim holds at
     // every kv and the skip is gated by `nb > block_topk` alone.
@@ -1474,62 +2205,6 @@ test "qsa visibility: decode width is ALWAYS all-visible; a prefill chunk's FIRS
     try testing.expect(!qsaAllBlocksVisible(2050, 513, ratio));
     try testing.expect(!qsaAllBlocksVisible(0, 513, ratio));
     try testing.expect(qsaAllBlocksVisible(0, 0, ratio));
-}
-
-test "qsa visibility skip: bit-identical selection where it is an identity, and a REAL difference where it is not" {
-    // Where every block is visible the two arms must agree bit for bit; where they are not,
-    // the arms must differ (else a blanket "always skip" would pass).
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-
-    var t = testTrunk("qwen4_exp");
-    t.s = s;
-    t.allocator = testing.allocator;
-    t.arch_state.qwen4.qsa_consts = .{};
-    defer t.arch_state.qwen4.qsa_consts.deinit();
-
-    const ratio: c_int = 4;
-    const nb: c_int = 24;
-    const block_topk: c_int = 8;
-    const rows: c_int = 6;
-    var prng = std.Random.DefaultPrng.init(0x5EED_9E11);
-    const rnd = prng.random();
-    var sc_buf: [@as(usize, @intCast(rows)) * @as(usize, @intCast(nb))]f32 = undefined;
-    for (&sc_buf) |*v| v.* = if (rnd.boolean()) 0.0 else rnd.float(f32) * 4.0;
-    const sc_shape = [_]c_int{ 1, rows, nb };
-    const scores = mlx.mlx_array_new_data(&sc_buf, &sc_shape, 3, .float32);
-    defer _ = mlx.mlx_array_free(scores);
-    const none = mlx.mlx_array{ .ctx = null };
-
-    const row0_all: c_int = nb * ratio - 1;
-    try testing.expect(qsaAllBlocksVisible(row0_all, nb, ratio));
-    const a = try qwen4_qsa.qsaChunkSelect(&t, scores, none, row0_all, rows, nb, ratio, block_topk, block_topk, true);
-    defer _ = mlx.mlx_array_free(a);
-    const b = try qwen4_qsa.qsaChunkSelect(&t, scores, none, row0_all, rows, nb, ratio, block_topk, block_topk, false);
-    defer _ = mlx.mlx_array_free(b);
-    try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(a, b, s));
-
-    // One row earlier is not all-visible: the two arms must disagree.
-    const row0_partial: c_int = 4;
-    try testing.expect(!qsaAllBlocksVisible(row0_partial, nb, ratio));
-    const c = try qwen4_qsa.qsaChunkSelect(&t, scores, none, row0_partial, rows, nb, ratio, block_topk, block_topk, true);
-    defer _ = mlx.mlx_array_free(c);
-    const d = try qwen4_qsa.qsaChunkSelect(&t, scores, none, row0_partial, rows, nb, ratio, block_topk, block_topk, false);
-    defer _ = mlx.mlx_array_free(d);
-    try testing.expect(try attn256MaxDiff(c, d, s) > 0.0);
-
-    // The `nb <= block_topk` arm takes the same skip.
-    var ar = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ar);
-    try mlx.check(mlx.mlx_arange(&ar, 0, @floatFromInt(nb), 1.0, .int32, s));
-    var canonical = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(canonical);
-    try mlx.check(mlx.mlx_reshape(&canonical, ar, &[_]c_int{ 1, 1, nb }, 3, s));
-    const e = try qwen4_qsa.qsaChunkSelect(&t, scores, canonical, row0_all, rows, nb, ratio, nb, nb, true);
-    defer _ = mlx.mlx_array_free(e);
-    const f = try qwen4_qsa.qsaChunkSelect(&t, scores, canonical, row0_all, rows, nb, ratio, nb, nb, false);
-    defer _ = mlx.mlx_array_free(f);
-    try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(e, f, s));
 }
 
 test "qsa block constants: one build per nb, not one per full-attention layer" {
@@ -1992,11 +2667,11 @@ test "qsa select split: declines above the width floor and below the nb floor" {
     };
 
     try Run.once(s, ta, 16, 65536);
-    try testing.expect(!qwen4_qsa.qsa_select_used_split);
+    try testing.expect(!qsa_select_used_split);
     try Run.once(s, ta, 1, 2048);
-    try testing.expect(!qwen4_qsa.qsa_select_used_split);
+    try testing.expect(!qsa_select_used_split);
     try Run.once(s, ta, 1, 24576);
-    try testing.expect(qwen4_qsa.qsa_select_used_split);
+    try testing.expect(qsa_select_used_split);
 }
 
 test "qsa select split: kill switch off uses the single-threadgroup kernel" {
@@ -2027,11 +2702,11 @@ test "qsa select split: kill switch off uses the single-threadgroup kernel" {
 
     qsa_select_split_override = false;
     try Run.once(s, ta, 1, 65536);
-    try testing.expect(!qwen4_qsa.qsa_select_used_split);
+    try testing.expect(!qsa_select_used_split);
 
     qsa_select_split_override = true;
     try Run.once(s, ta, 1, 65536);
-    try testing.expect(qwen4_qsa.qsa_select_used_split);
+    try testing.expect(qsa_select_used_split);
 }
 
 test "qsa select split: the config is cached per FULL shape and rebuilt when rows change" {
@@ -2063,7 +2738,7 @@ test "qsa select split: the config is cached per FULL shape and rebuilt when row
     };
 
     try Run.once(s, ta, 1, 65536, k);
-    try testing.expect(qwen4_qsa.qsa_select_used_split);
+    try testing.expect(qsa_select_used_split);
     const base = qsaSelectSplitCfgBuilds();
     for (0..3) |_| try Run.once(s, ta, 1, 65536, k);
     try testing.expectEqual(base, qsaSelectSplitCfgBuilds());
@@ -2076,20 +2751,20 @@ test "qsa select split: the config is cached per FULL shape and rebuilt when row
 }
 
 test "qsa select: the digit scheme is a pure function of rows" {
-    const saved_digits = qwen4_qsa.qsa_select_digits_override;
-    defer qwen4_qsa.qsa_select_digits_override = saved_digits;
-    qwen4_qsa.qsa_select_digits_override = null;
+    const saved_digits = qsa_select_digits_override;
+    defer qsa_select_digits_override = saved_digits;
+    qsa_select_digits_override = null;
     try testing.expectEqual(@as(c_int, 8), qsaSelectDigitBits(1));
     try testing.expectEqual(@as(c_int, 8), qsaSelectDigitBits(7));
     try testing.expectEqual(@as(c_int, 8), qsaSelectDigitBits(15));
     try testing.expectEqual(@as(c_int, 11), qsaSelectDigitBits(16));
     try testing.expectEqual(@as(c_int, 11), qsaSelectDigitBits(256));
     try testing.expectEqual(@as(c_int, 11), qsaSelectDigitBits(4096));
-    qwen4_qsa.qsa_select_digits_override = 8;
+    qsa_select_digits_override = 8;
     try testing.expectEqual(@as(c_int, 8), qsaSelectDigitBits(256));
-    qwen4_qsa.qsa_select_digits_override = 11;
+    qsa_select_digits_override = 11;
     try testing.expectEqual(@as(c_int, 11), qsaSelectDigitBits(1));
-    qwen4_qsa.qsa_select_digits_override = null;
+    qsa_select_digits_override = null;
 
     try mlx.requireGpu();
     const s = mlx.gpuStream();
@@ -2120,12 +2795,12 @@ test "qsa select: the digit scheme is a pure function of rows" {
         }
     };
 
-    qwen4_qsa.qsa_select_digits_override = 11;
+    qsa_select_digits_override = 11;
     try Run.once(s, ta, rows, nb, kk);
     const base = qsaSelectCfgBuilds();
     try Run.once(s, ta, rows, nb, kk);
     try testing.expectEqual(base, qsaSelectCfgBuilds());
-    qwen4_qsa.qsa_select_digits_override = 8;
+    qsa_select_digits_override = 8;
     try Run.once(s, ta, rows, nb, kk);
     try testing.expectEqual(base + 1, qsaSelectCfgBuilds());
     try Run.once(s, ta, rows, nb, kk);
@@ -2136,10 +2811,10 @@ test "qsa select: 8-bit digits are the exact top-k" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     const ta = testing.allocator;
-    const saved_digits = qwen4_qsa.qsa_select_digits_override;
+    const saved_digits = qsa_select_digits_override;
     const saved_split = qsa_select_split_override;
     defer {
-        qwen4_qsa.qsa_select_digits_override = saved_digits;
+        qsa_select_digits_override = saved_digits;
         qsa_select_split_override = saved_split;
     }
     const k: c_int = 512;
@@ -2211,11 +2886,11 @@ test "qsa select: 8-bit digits are the exact top-k" {
                     defer _ = mlx.mlx_array_free(bounds);
 
                     qsa_select_split_override = false;
-                    qwen4_qsa.qsa_select_digits_override = 11;
+                    qsa_select_digits_override = 11;
                     const ref11 = (try qsaSelectTopBlocks(s, scores, bounds, k)) orelse return error.SelectKernelDeclined;
                     defer _ = mlx.mlx_array_free(ref11);
 
-                    qwen4_qsa.qsa_select_digits_override = 8;
+                    qsa_select_digits_override = 8;
                     const single8 = (try qsaSelectTopBlocks(s, scores, bounds, k)) orelse return error.SelectKernelDeclined;
                     defer _ = mlx.mlx_array_free(single8);
                     if (!try qsaIdsBitEqual(s, ref11, single8)) {
@@ -2530,14 +3205,14 @@ test "qsa score kernel: TF32 off declines" {
 
 test "qsa score fused: the bill follows the predicate" {
     const saved_fused = qsa_score_fused_override;
-    const saved_sheet = qwen4_qsa_attn.qsa_score_sheet_mb_override;
+    const saved_sheet = qsa_score_sheet_mb_override;
     var matrix = @import("sushi_exl3").device.forceMatrix(false);
     defer {
         qsa_score_fused_override = saved_fused;
         matrix.end();
-        qwen4_qsa_attn.qsa_score_sheet_mb_override = saved_sheet;
+        qsa_score_sheet_mb_override = saved_sheet;
     }
-    qwen4_qsa_attn.qsa_score_sheet_mb_override = QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
+    qsa_score_sheet_mb_override = QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
     const n_idx: u64 = 4;
     const fwd: u64 = 4096;
     const nb: u64 = 262144;
@@ -2599,14 +3274,14 @@ test "qsa score fused: sizing policy" {
     try testing.expectEqual(@as(u32, 64), qsaScoreNsh(64, 1, .base));
     try testing.expectEqual(@as(u32, 32), qsaScoreNsh(1024, 8, .h4));
     const saved_fused = qsa_score_fused_override;
-    const saved_sheet = qwen4_qsa_attn.qsa_score_sheet_mb_override;
+    const saved_sheet = qsa_score_sheet_mb_override;
     const matrix = @import("sushi_exl3").device.forceMatrix(null);
     defer {
         qsa_score_fused_override = saved_fused;
         matrix.end();
-        qwen4_qsa_attn.qsa_score_sheet_mb_override = saved_sheet;
+        qsa_score_sheet_mb_override = saved_sheet;
     }
-    qwen4_qsa_attn.qsa_score_sheet_mb_override = QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
+    qsa_score_sheet_mb_override = QSA_SCORE_SHEET_BUDGET_MB_DEFAULT;
     const composed = qsaScoreRowsPerChunkFor(4 * 262144 * 4, 4096);
     const fused = qsaScoreRowsPerChunkFor(262144 * 4, 4096);
     try testing.expectEqual(composed * 4, fused);
@@ -2662,16 +3337,15 @@ test "qsa score fused: no bank is built under the fused arm" {
     xfm.s = s;
     xfm.allocator = testing.allocator;
     xfm.arch_state.qwen4.qsa_score_bank_builds = 0;
-    var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_end_rows = test_request_end };
+    var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .aux_ext = qwen4_qsa_state.qsaAccelSlot(.{ .end_rows = test_request_end, .reserve_rows = 256 }) };
     defer ssmFreeQsaState(&entry);
     entry.qsa_ratio = 4;
-    entry.qsa_reserve_rows = 256;
     var prng = std.Random.DefaultPrng.init(0xBA11);
     const hd: c_int = 128;
     const nb: c_int = 32;
     const pooled = try attn256RandBf16(prng.random(), &[_]c_int{ 1, nb, hd }, s);
     defer _ = mlx.mlx_array_free(pooled);
-    try qwen4_qsa.qsaAppendPooled(&xfm, &entry, pooled, 0);
+    try qwen4_qsa_state.qsaAppendPooled(&xfm, &entry, pooled, 0);
     const saved_fused = qsa_score_fused_override;
     var matrix = @import("sushi_exl3").device.forceMatrix(false);
     defer {
@@ -2679,20 +3353,21 @@ test "qsa score fused: no bank is built under the fused arm" {
         matrix.end();
     }
     qsa_score_fused_override = false;
-    _ = try qwen4_qsa.qsaScoreOperand(&xfm, &entry, 1, nb, hd, false);
-    try testing.expect(entry.qsa_score_bank.ctx != null);
-    if (entry.qsa_score_bank.ctx != null) _ = mlx.mlx_array_free(entry.qsa_score_bank);
-    entry.qsa_score_bank = .{ .ctx = null };
-    entry.qsa_score_buf.deinit();
-    entry.qsa_score_buf = .none;
-    entry.qsa_score_blocks = 0;
+    _ = try qwen4_qsa_state.qsaScoreOperand(&xfm, &entry, 1, nb, hd, false);
+    const qa = qwen4_qsa_state.qsaAccel(&entry);
+    try testing.expect(qa.score_bank.ctx != null);
+    if (qa.score_bank.ctx != null) _ = mlx.mlx_array_free(qa.score_bank);
+    qa.score_bank = .{ .ctx = null };
+    qa.score_buf.deinit();
+    qa.score_buf = .none;
+    qa.score_blocks = 0;
     qsa_score_fused_override = true;
     matrix.end();
     matrix = @import("sushi_exl3").device.forceMatrix(null);
     try qsaScoreFusedArm(mlx.gpuStream());
     if (qsaScoreFusedActive()) {
-        _ = try qwen4_qsa.qsaScoreOperand(&xfm, &entry, 1, nb, hd, true);
-        try testing.expect(entry.qsa_score_bank.ctx == null);
+        _ = try qwen4_qsa_state.qsaScoreOperand(&xfm, &entry, 1, nb, hd, true);
+        try testing.expect(qwen4_qsa_state.qsaAccelConst(&entry).score_bank.ctx == null);
     }
 }
 
@@ -2708,8 +3383,8 @@ test "qsa score fused: dump hook writes a parseable line" {
     const root_len = try tmp.dir.realPath(io, &path_buf);
     var file_buf: [1024]u8 = undefined;
     const path = try std.fmt.bufPrint(&file_buf, "{s}/qsa-blocks.txt", .{path_buf[0..root_len]});
-    qwen4_qsa.qsa_dump_blocks_path_override = path;
-    defer qwen4_qsa.qsa_dump_blocks_path_override = null;
+    qsa_dump_blocks_path_override = path;
+    defer qsa_dump_blocks_path_override = null;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     qsa_score_fused_override = true;

@@ -14,6 +14,7 @@ const trunk_mod = @import("../trunk.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
 const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
+const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const qwen4_gdn = @import("qwen4_gdn.zig");
 const ledger = @import("../ledger.zig");
 const kv_cache = @import("../kv_cache.zig");
@@ -138,8 +139,8 @@ pub fn denseRebuildRows(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
 pub fn gatheredMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) ?u64 {
     if (fwd < trunk_mod.FUSED256_MIN_Q_LEN or !qwen4_qsa_gather.qsaGatherEnabled()) return null;
     if (@import("../cooler_side.zig").onEngine(config))
-        return qwen4_qsa_attn.qsaPrefillTransientBytesEngine(config.indexer_n_heads, fwd, kv, config.indexer_compress_ratio, config.indexer_head_dim);
-    return qwen4_qsa_attn.qsaPrefillTransientBytes(config.indexer_n_heads, fwd, kv, config.indexer_compress_ratio, config.indexer_head_dim);
+        return qwen4_qsa_select.qsaPrefillTransientBytesEngine(config.indexer_n_heads, fwd, kv, config.indexer_compress_ratio, config.indexer_head_dim);
+    return qwen4_qsa_select.qsaPrefillTransientBytes(config.indexer_n_heads, fwd, kv, config.indexer_compress_ratio, config.indexer_head_dim);
 }
 
 /// Per-token bytes of the MTP head's own KV at the scheme it was LOADED with, billed once per request when MTP is on.

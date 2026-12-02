@@ -1477,15 +1477,85 @@ expect_red "metallib upward import of qwen4_forward.zig" 'src/qwen4/metallib.zig
 
 tree
 mkdir -p "$TMP/t/src/qwen4"
+printf '%s\n' 'const qs = @import("qwen4_state.zig");' 'pub fn f() void { _ = qs; }' > "$TMP/t/src/qwen4/qwen4_gdn.zig"
+expect_red "decoupled qwen4_gdn leaf upward import of qwen4_state.zig" 'src/qwen4/qwen4_gdn.zig:1:12 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("qwen4_state.zig")'
+
+tree
+mkdir -p "$TMP/t/src/qwen4"
+printf '%s\n' 'const qp = @import("qwen4_plan.zig");' 'pub fn f() void { _ = qp; }' > "$TMP/t/src/qwen4/qwen4_forward.zig"
+expect_red "qwen4_forward importing qwen4_plan.zig (top-level)" 'src/qwen4/qwen4_forward.zig:1:12 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("qwen4_plan.zig")'
+
+tree
+mkdir -p "$TMP/t/src/qwen4"
+printf '%s\n' 'pub fn f() void {' '    const qp = @import("qwen4_plan.zig");' '    _ = qp;' '}' > "$TMP/t/src/qwen4/qwen4_forward.zig"
+expect_red "qwen4_forward importing qwen4_plan.zig (fn-body)" 'src/qwen4/qwen4_forward.zig:2:16 \[qwen4-forward-leaf-import\] f: forbidden leaf @import("qwen4_plan.zig")'
+
+tree
+mkdir -p "$TMP/t/src/qwen4"
+printf '%s\n' 'const qp = @import("qwen4_plan.zig");' 'pub fn f() void { _ = qp; }' > "$TMP/t/src/qwen4/qwen4_mtp.zig"
+expect_red "qwen4_mtp importing qwen4_plan.zig" 'src/qwen4/qwen4_mtp.zig:1:12 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("qwen4_plan.zig")'
+
+tree
+mkdir -p "$TMP/t/src/qwen4"
+printf '%s\n' 'const qp = @import("qwen4_plan.zig");' 'pub fn f() void { _ = qp; }' > "$TMP/t/src/qwen4/qwen4_plan_exec.zig"
+expect_red "qwen4_plan_exec upward import of qwen4_plan.zig" 'src/qwen4/qwen4_plan_exec.zig:1:12 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("qwen4_plan.zig")'
+
+tree
+mkdir -p "$TMP/t/src/qwen4"
+printf '%s\n' 'const qs = @import("qwen4_qsa.zig");' 'pub fn f() void { _ = qs; }' > "$TMP/t/src/qwen4/qwen4_qsa_state.zig"
+expect_red "qwen4_qsa_state Tier-0 leaf importing qwen4_qsa.zig" 'src/qwen4/qwen4_qsa_state.zig:1:12 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("qwen4_qsa.zig")'
+
+tree
+mkdir -p "$TMP/t/src/qwen4"
+printf '%s\n' 'const qg = @import("qwen4_qsa_gather.zig");' 'pub fn f() void { _ = qg; }' > "$TMP/t/src/qwen4/qwen4_qsa_select.zig"
+expect_red "qwen4_qsa_select Tier-1a lateral import of qwen4_qsa_gather.zig" 'src/qwen4/qwen4_qsa_select.zig:1:12 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("qwen4_qsa_gather.zig")'
+
+tree
+mkdir -p "$TMP/t/src/qwen4"
+printf '%s\n' 'const qa = @import("qwen4_qsa_attn.zig");' 'pub fn f() void { _ = qa; }' > "$TMP/t/src/qwen4/qwen4_qsa_gather.zig"
+expect_red "qwen4_qsa_gather Tier-1b upward import of qwen4_qsa_attn.zig" 'src/qwen4/qwen4_qsa_gather.zig:1:12 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("qwen4_qsa_attn.zig")'
+
+tree
+mkdir -p "$TMP/t/src/qwen4"
+printf '%s\n' 'const q = @import("qwen4_qsa.zig");' 'pub fn f() void { _ = q; }' > "$TMP/t/src/qwen4/qwen4_qsa_attn.zig"
+expect_red "qwen4_qsa_attn Tier-2 upward import of qwen4_qsa.zig" 'src/qwen4/qwen4_qsa_attn.zig:1:11 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("qwen4_qsa.zig")'
+
+tree
+mkdir -p "$TMP/t/src/qwen4"
+printf '%s\n' 'const qf = @import("qwen4_store.zig");' 'pub fn f() void { _ = qf; }' > "$TMP/t/src/qwen4/qwen4_qsa.zig"
+expect_red "qwen4_qsa Tier-3 upward import of qwen4_store.zig" 'src/qwen4/qwen4_qsa.zig:1:12 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("qwen4_store.zig")'
+
+tree
+printf '%s\n' 'const ap = @import("arch/prefix.zig");' 'pub fn f() void { _ = ap; }' > "$TMP/t/src/ssm_cache.zig"
+expect_red "ssm_cache leaf importing arch/prefix.zig" 'src/ssm_cache.zig:1:12 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("arch/prefix.zig")'
+
+tree
+printf '%s\n' 'const q = @import("qwen4/qwen4_qsa_state.zig");' 'pub fn f() void { _ = q; }' > "$TMP/t/src/ssm_cache.zig"
+expect_red "ssm_cache leaf importing qwen4/qwen4_qsa_state.zig" 'src/ssm_cache.zig:1:11 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("qwen4/qwen4_qsa_state.zig")'
+
+tree
+printf '%s\n' 'const ts = @import("test_support.zig");' 'pub fn f() void { _ = ts; }' > "$TMP/t/src/ssm_cache.zig"
+expect_red "ssm_cache leaf importing test_support.zig" 'src/ssm_cache.zig:1:12 \[qwen4-forward-leaf-import\] -: forbidden leaf @import("test_support.zig")'
+
+tree
+mkdir -p "$TMP/t/src/qwen4"
+printf '%s\n' 'const std = @import("std");' 'const mlx = @import("mlx.zig");' 'const fr = @import("tensor/plan/fixed_ring.zig");' 'pub fn ok() void { _ = std; _ = mlx; _ = fr; }' > "$TMP/t/src/ssm_cache.zig"
 printf '%s\n' 'const std = @import("std");' 'const mlx = @import("../mlx.zig");' 'pub fn ok() void { _ = std; _ = mlx; }' > "$TMP/t/src/qwen4/qwen4_common.zig"
 printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn ok() void { _ = mlx; }' > "$TMP/t/src/qwen4/qwen4_attn_kernels.zig"
+printf '%s\n' 'const sc = @import("../ssm_cache.zig");' 'pub fn ok() void { _ = sc; }' > "$TMP/t/src/qwen4/qwen4_qsa_state.zig"
+printf '%s\n' 'const qs = @import("qwen4_qsa_state.zig");' 'pub fn ok() void { _ = qs; }' > "$TMP/t/src/qwen4/qwen4_qsa_select.zig"
+printf '%s\n' 'const qs = @import("qwen4_qsa_state.zig");' 'pub fn ok() void { _ = qs; }' > "$TMP/t/src/qwen4/qwen4_qsa_gather.zig"
+printf '%s\n' 'const qs = @import("qwen4_qsa_state.zig");' 'const qsl = @import("qwen4_qsa_select.zig");' 'const qg = @import("qwen4_qsa_gather.zig");' 'const qc = @import("qwen4_common.zig");' 'const qk = @import("qwen4_attn_kernels.zig");' 'pub fn ok() void { _ = qs; _ = qsl; _ = qg; _ = qc; _ = qk; }' > "$TMP/t/src/qwen4/qwen4_qsa_attn.zig"
+printf '%s\n' 'const qs = @import("qwen4_qsa_state.zig");' 'const qsl = @import("qwen4_qsa_select.zig");' 'const qg = @import("qwen4_qsa_gather.zig");' 'const qa = @import("qwen4_qsa_attn.zig");' 'const qc = @import("qwen4_common.zig");' 'pub fn ok() void { _ = qs; _ = qsl; _ = qg; _ = qa; _ = qc; }' > "$TMP/t/src/qwen4/qwen4_qsa.zig"
+printf '%s\n' 'const qc = @import("qwen4_common.zig");' 'pub fn ok() void { _ = qc; }' > "$TMP/t/src/qwen4/qwen4_plan_exec.zig"
 printf '%s\n' 'const qc = @import("qwen4_common.zig");' 'const qk = @import("qwen4_attn_kernels.zig");' 'const qg = @import("qwen4_gdn.zig");' 'pub fn ok() void { _ = qc; _ = qk; _ = qg; }' > "$TMP/t/src/qwen4/qwen4_attn.zig"
 printf '%s\n' 'const qc = @import("qwen4_common.zig");' 'const qh = @import("qwen4_hc.zig");' 'pub fn ok() void { _ = qc; _ = qh; }' > "$TMP/t/src/qwen4/qwen4_moe.zig"
-printf '%s\n' 'const qc = @import("qwen4_common.zig");' 'const qa = @import("qwen4_attn.zig");' 'const qm = @import("qwen4_moe.zig");' 'const qp = @import("qwen4_plan.zig");' 'pub fn ok() void { _ = qc; _ = qa; _ = qm; _ = qp; }' > "$TMP/t/src/qwen4/qwen4_mtp.zig"
+printf '%s\n' 'const qc = @import("qwen4_common.zig");' 'const qa = @import("qwen4_attn.zig");' 'const qm = @import("qwen4_moe.zig");' 'const qp = @import("qwen4_plan_exec.zig");' 'pub fn ok() void { _ = qc; _ = qa; _ = qm; _ = qp; }' > "$TMP/t/src/qwen4/qwen4_mtp.zig"
+printf '%s\n' 'const qp = @import("qwen4_plan_exec.zig");' 'pub fn ok() void { _ = qp; }' > "$TMP/t/src/qwen4/qwen4_forward.zig"
 printf '%s\n' 'const qc = @import("qwen4_common.zig");' 'pub fn ok() void { _ = qc; }' > "$TMP/t/src/qwen4/qwen4_hc.zig"
 printf '%s\n' 'const qk = @import("qwen4_attn_kernels.zig");' 'pub fn ok() void { _ = qk; }' > "$TMP/t/src/qwen4/metallib.zig"
 printf '%s\n' 'const qf = @import("qwen4_forward.zig");' 'pub fn ok() void { _ = qf; }' > "$TMP/t/src/qwen4/qwen4_sched.zig"
-expect_green "valid acyclic qwen4 forward leaf DAG and upper caller import of qwen4_forward.zig"
+expect_green "valid acyclic ssm_cache, 4-tier QSA DAG, plan_exec, and qwen4 forward leaf DAG"
 
 # rule exl3-layer-import
 tree

@@ -7,14 +7,13 @@ const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const kv_quant = @import("../kv_quant.zig");
 const moe_gqmv = @import("../moe_gqmv.zig");
-const ssm_cache = @import("../ssm_cache.zig");
 
 const Trunk = trunk_mod.Trunk;
 const ForwardCtx = trunk_mod.ForwardCtx;
 const KVCache = trunk_mod.KVCache;
 const SSMCacheEntry = trunk_mod.SSMCacheEntry;
 const KVQuantConfig = kv_quant.KVQuantConfig;
-const QsaHeadMarkSet = ssm_cache.QsaHeadMarkSet;
+const QsaHeadMarkSet = trunk_mod.QsaHeadMarkSet;
 const ProfClock = trunk_mod.ProfClock;
 const constTableAs = trunk_mod.constTableAs;
 const diagEnvOn = trunk_mod.diagEnvOn;
