@@ -1,6 +1,7 @@
 //! Hy4-Flash's samples on the arena (D97 everywhere), backed by `sample_arena`.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const exl3 = @import("sushi_exl3");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
@@ -16,6 +17,7 @@ const Arr = mlx.mlx_array;
 
 pub const token_slots = sample_arena.token_slots;
 pub const max_verdict_rows: usize = @import("hy4_drafter.zig").max_rows;
+pub const max_group_verdict_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
 pub const State = sample_arena.State;
 pub const Masks = sample_arena.Masks;
 pub const Probe = sample_arena.Probe;
@@ -58,7 +60,9 @@ pub fn forced(m: *Model, id: u32) !?Arr {
 
 /// Mixes used to envelope sample demand (`hy4_sample_plan.record`) and verified by tests.
 pub fn mixes(gpa: std.mem.Allocator, st: *const State) ![]Mix {
-    return sample_arena.mixes(gpa, st);
+    var solo = st.*;
+    solo.rows_max = @min(st.rows_max, @as(u8, @intCast(max_verdict_rows)));
+    return sample_arena.mixes(gpa, &solo);
 }
 
 pub fn makeInputs(m: *Model, st: *const State, gpa: std.mem.Allocator, probe: Probe) !Inputs {
@@ -86,23 +90,23 @@ pub fn makeTokens(m: *Model, st: *State) !void {
     try sample_arena.makeTokens(st, m.s);
 }
 
-/// Maximum verdict rows sized into the narrow sample arena (`verify_rows_max` solo, `p.joined` grouped).
+/// Maximum verdict rows sized into the narrow sample arena (`verify_rows_max` solo, `p.joined` grouped up to 32).
 pub fn sampleRowsMax(m: *const Model, p: *const Plans) u8 {
     if (p.drafter == null) return 0;
     const single: usize = @min(@as(usize, @intCast(fwd.verify_rows_max)), max_verdict_rows);
-    const group: usize = if (p.joined > 1 and m.logits_rows >= 2) @min(p.joined, max_verdict_rows) else 0;
+    const group: usize = if (p.joined > 1 and m.logits_rows >= 2) @min(p.joined, max_group_verdict_rows) else 0;
     return @intCast(@max(single, group));
 }
 
 fn recordGroupedVerdicts(m: *Model, p: *Plans, masks: Masks) !void {
     if (p.drafter == null or p.joined < 4 or m.config.dfly.draft == 0) return;
-    const cap = @min(p.joined, max_verdict_rows);
+    const cap = @min(p.joined, max_group_verdict_rows);
     const v_max = @min(
         @min(@as(usize, m.config.dfly.draft) + 1, @as(usize, @intCast(fwd.verify_rows_max))),
         @min(cap, @as(usize, @intCast(@max(m.logits_rows, 0)))),
     );
     try sample_arena.recordGroupedVerdicts(
-        max_verdict_rows,
+        max_group_verdict_rows,
         token_cfg,
         @import("hy4_drafter.zig").rounds,
         m.logits_fixed[0].?,
@@ -288,11 +292,21 @@ test "hy4 sample plan: sampleRowsMax covers grouped joined rows without clamping
     p.drafter = &dummy_drafter;
     try testing.expectEqual(@as(u8, 16), sampleRowsMax(&m, &p));
 
+    // Grouped DFly2 verdicts widen to 32 rows while solo `mixes` stays capped at `max_verdict_rows` (16).
+    p.joined = 32;
+    try testing.expectEqual(@as(u8, 32), sampleRowsMax(&m, &p));
+    var st_32: State = .{ .rows_max = 32, .planned = true };
+    const solo_mixes = try mixes(testing.allocator, &st_32);
+    defer testing.allocator.free(solo_mixes);
+    for (solo_mixes) |mx| try testing.expect(mx.rows <= max_verdict_rows);
+
     p.joined = 0;
     m.logits_rows = fwd.verify_rows_max;
     try testing.expectEqual(@as(u8, @intCast(fwd.verify_rows_max)), sampleRowsMax(&m, &p));
 
-    var cuts: [max_verdict_rows]usize = undefined;
+    var cuts: [max_group_verdict_rows]usize = undefined;
     const n = sample_arena.fillAscendingCuts(16, 8, &cuts);
     try testing.expectEqualSlices(usize, &.{ 2, 3, 4, 5 }, cuts[0..n]);
+    const n32 = sample_arena.fillAscendingCuts(32, 6, &cuts);
+    try testing.expectEqualSlices(usize, &.{ 2, 3, 4, 5, 6 }, cuts[0..n32]);
 }

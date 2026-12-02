@@ -359,7 +359,7 @@ pub fn groupRows(drafts: usize, cap: usize, slots: usize) usize {
 }
 
 pub fn joinedRowsMax() c_int {
-    return @min(@as(c_int, @intCast(@import("../arch/sched.zig").hwJoinedRowsMax())), hy4_gemv.max_rows);
+    return @intCast(@import("../arch/sched.zig").hwJoinedRowsMax());
 }
 
 /// Whether a block (a verify block, or one span of a chunk) of `rows` rows takes the one-row shapes row by row, so
@@ -437,10 +437,11 @@ pub fn linearNormed(o: *Ops, x: Arr, lin: Lin, w: Arr, eps: f32) !Arr {
     return linearNormedAs(o, x, lin, w, eps, .float32);
 }
 
-/// Whether a linear may take `x` as stored: a BF16 or plain weight, a BF16 input, or rows past a verify block's width;
-/// a decode or verify row through an STQ bank keeps its BF16 product in the launch.
+/// Whether a linear may take `x` as stored: a BF16 or plain weight, a BF16 input, or rows past the BF16 multi-row
+/// arm (`ROWS_NAX_BF16_MAX = 16`, where `17..32`-row `projectRowsI8` and wide GEMM natively consume/produce BF16);
+/// a `1..16`-row decode/verify/joined step through an STQ bank keeps its BF16 product in the launch.
 fn storedCheap(x: Arr, lin: Lin) bool {
-    return lin.stq == null or mlx.mlx_array_dtype(x) == .bfloat16 or mlx.getShape(x)[0] > 16;
+    return lin.stq == null or mlx.mlx_array_dtype(x) == .bfloat16 or mlx.getShape(x)[0] > @import("sushi_exl3").project_rows.ROWS_NAX_BF16_MAX;
 }
 
 fn linearNormedAs(o: *Ops, x: Arr, lin: Lin, w: Arr, eps: f32, out_dt: mlx.mlx_dtype) !Arr {
@@ -457,15 +458,23 @@ pub fn linearF32(o: *Ops, x: Arr, w: Arr) !Arr {
     return linearF32As(o, x, w, null);
 }
 
+/// `linearF32` for prefill spans: rows past `hy4_row.max_rows` take the Steel GEMM path (`rows_as = t`) rather than
+/// `2x16` joined `hy4_row` chunking, so per-span `recalledAt(32)` and hoisted `indexPrepare(64..4096, span=32)` match
+/// bit-for-bit via 1-dispatch `matmulRowsAs` with zero 512-row cliff.
+fn linearF32Prefill(o: *Ops, x: Arr, w: Arr) !Arr {
+    const t = mlx.getShape(x)[0];
+    return linearF32As(o, x, w, if (t > hy4_row.max_rows) t else null);
+}
+
 /// `linearF32` over `x`'s rows in launches of `span` rows each (`linearF32As`), the tail its own: a row's bytes do not
 /// depend on how many rows run beside it.
 pub fn linearF32Spans(o: *Ops, x: Arr, w: Arr, span: c_int) !Arr {
     const t = mlx.getShape(x)[0];
-    if (t <= span) return linearF32(o, x, w);
+    if (t <= span) return linearF32Prefill(o, x, w);
     const full = t - @rem(t, span);
     if (full == t) return linearF32As(o, x, w, span);
-    const whole = if (full > span) try linearF32As(o, try o.slice(x, 0, 0, full), w, span) else try linearF32(o, try o.slice(x, 0, 0, full), w);
-    return o.concat(&.{ whole, try linearF32(o, try o.slice(x, 0, full, t), w) }, 0);
+    const whole = if (full > span) try linearF32As(o, try o.slice(x, 0, 0, full), w, span) else try linearF32Prefill(o, try o.slice(x, 0, 0, full), w);
+    return o.concat(&.{ whole, try linearF32Prefill(o, try o.slice(x, 0, full, t), w) }, 0);
 }
 
 fn linearF32As(o: *Ops, x: Arr, w: Arr, rows_as: ?c_int) !Arr {
@@ -473,9 +482,32 @@ fn linearF32As(o: *Ops, x: Arr, w: Arr, rows_as: ?c_int) !Arr {
     const n: usize = @intCast(shape[0]);
     const k: usize = @intCast(shape[1]);
     const x32 = try o.cast(x, .float32);
-    // One row reads a BF16 weight as stored, with the widened product's bytes.
-    if ((rows_as == null or mlx.getShape(x32)[0] == 1) and hy4_row.applies(o.s, x32, w)) return o.own(try hy4_row.rowF32(o.s, try o.contiguous(x32), w));
-    const by_row_cap: c_int = @min(joinedRowsMax(), hy4_absorb.joined_max_rows);
+    const t = mlx.getShape(x32)[0];
+    // One row (up to `hy4_row.max_rows`) reads a BF16 weight as stored, with the widened product's bytes.
+    if ((rows_as == null or t == 1) and hy4_row.applies(o.s, x32, w)) return o.own(try hy4_row.rowF32(o.s, try o.contiguous(x32), w));
+    // At 17..32 joined rows (`rows_as == null`), chunk into at most 2 `hy4_row.max_rows` (16) slices so
+    // router/indexer/Engram/BF16-head stay bit-exact with 1-row solo decode without widening `w` to f32.
+    if (rows_as == null and t > hy4_row.max_rows and t <= joinedRowsMax()) {
+        const chunk = hy4_row.max_rows;
+        const max_chunks: usize = (@as(usize, @intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX)) + @as(usize, @intCast(chunk)) - 1) / @as(usize, @intCast(chunk));
+        var ob: Ops = .{ .s = o.s };
+        defer ob.deinit();
+        const xc = try ob.contiguous(x32);
+        const head_x = try ob.slice(xc, 0, 0, chunk);
+        if (hy4_row.applies(o.s, head_x, w)) {
+            var parts: [max_chunks]Arr = undefined;
+            var n_parts: usize = 0;
+            var r0: c_int = 0;
+            while (r0 < t) : (r0 += chunk) {
+                const r1 = @min(t, r0 + chunk);
+                const sl = if (r0 == 0) head_x else try ob.slice(xc, 0, r0, r1);
+                parts[n_parts] = try ob.own(try hy4_row.rowF32(o.s, try ob.contiguous(sl), w));
+                n_parts += 1;
+            }
+            return o.own(try ob.result(try ob.concat(parts[0..n_parts], 0)));
+        }
+    }
+    const by_row_cap: c_int = @min(joinedRowsMax(), hy4_row.max_rows);
     var per: usize = @max(1, widen_block_bytes / (k * 4));
     if (per >= n) {
         var ob: Ops = .{ .s = o.s };
@@ -2185,7 +2217,7 @@ pub fn recall(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: Indexer
 pub fn recallAt(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: IndexerGeometry, p0: c_int) !Recall {
     const t = mlx.getShape(x)[0];
     const groups = mlx.getShape(pooled)[0];
-    const q_rows = try linearF32(o, q_resid, w.query);
+    const q_rows = try linearF32Prefill(o, q_resid, w.query);
     const scale = std.math.pow(f32, @floatFromInt(g.heads * g.dim), -0.5);
     const take = @min(g.group_topk - 1, groups);
     if (select_kernels_on and mlx.streamIsGpu(o.s) and take > 0) {
@@ -2198,7 +2230,7 @@ pub fn recallAt(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: Index
     const q = try rope(o, try o.transpose(try o.reshape(q_rows, &.{ t, g.heads, g.dim }), &.{ 1, 0, 2 }), g.rope, g.theta, p0);
     const k = try rotateGroupKeys(o, pooled, g);
     const relu = try o.binary(.max, try o.binary(.mm, q, try o.transpose(try o.cast(k, .float32), &.{ 1, 0 })), try o.scalar(0, .float32)); // [H, T, G]
-    const hw = try o.binary(.mul, try linearF32(o, x, w.head_weight), try o.scalar(scale, .float32)); // [T, H]
+    const hw = try o.binary(.mul, try linearF32Prefill(o, x, w.head_weight), try o.scalar(scale, .float32)); // [T, H]
     const logits = try o.reduce(try o.binary(.mul, relu, try o.reshape(try o.transpose(hw, &.{ 1, 0 }), &.{ g.heads, t, 1 })), 0, false, false); // [T, G]
     const own = try o.reshape(try o.binary(.floor_div, try arangeFrom(o, p0, t), try o.scalar(@floatFromInt(g.ratio), .float32)), &.{ t, 1 });
     const later = try o.slot();
@@ -2234,7 +2266,7 @@ fn indexLogitsFrom(o: *Ops, q_rows: Arr, hw: Arr, pooled: Arr, g: IndexerGeometr
 
 /// `recallAt`'s scores on a GPU stream over the query projection's rows `q_rows` [T, H·d] f32.
 fn indexLogits(o: *Ops, x: Arr, q_rows: Arr, pooled: Arr, w: Indexer, g: IndexerGeometry, p0: c_int) !Arr {
-    const hw = try o.cast(try linearF32(o, x, w.head_weight), .float32);
+    const hw = try o.cast(try linearF32Prefill(o, x, w.head_weight), .float32);
     return indexLogitsFrom(o, q_rows, hw, pooled, g, p0);
 }
 
@@ -2292,7 +2324,7 @@ pub fn recalledAt(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: Ind
     const t = mlx.getShape(x)[0];
     const take = @min(g.group_topk - 1, mlx.getShape(pooled)[0]);
     if (index_kernel_on and chain_kernels_on and select_kernels_on and mlx.streamIsGpu(o.s) and take > 0) {
-        const logits = try indexLogits(o, x, try linearF32(o, q_resid, w.query), pooled, w, g, p0);
+        const logits = try indexLogits(o, x, try linearF32Prefill(o, q_resid, w.query), pooled, w, g, p0);
         if (hy4_index.pickApplies(o.s, logits, take)) {
             const r = try hy4_index.pick(o.s, logits, take, p0, n, g.ratio);
             _ = try o.own(r.groups);
@@ -2829,6 +2861,7 @@ test "hy4 attention spans: at the release's gate and W_o shapes the whole spans'
     const Case = struct { in: c_int, out: c_int, span: c_int, rows: c_int };
     for ([_]Case{
         .{ .in = 3072, .out = 16384, .span = 256, .rows = 600 },
+        .{ .in = 3072, .out = 8192, .span = 64, .rows = 140 },
         .{ .in = 3072, .out = 8192, .span = 32, .rows = 100 },
         .{ .in = 8192, .out = 3072, .span = 32, .rows = 100 },
     }) |c| {
@@ -2880,9 +2913,30 @@ test "hy4 attention spans: at the release's gate and W_o shapes the whole spans'
             }
             const n = mlx.mlx_array_size(got[0]);
             try testing.expectEqual(n, mlx.mlx_array_size(got[1]));
-            const a: [*]const u16 = @ptrCast(mlx.mlx_array_data_bfloat16(got[0]) orelse return error.Unreadable);
-            const b: [*]const u16 = @ptrCast(mlx.mlx_array_data_bfloat16(got[1]) orelse return error.Unreadable);
-            try testing.expectEqualSlices(u16, a[0..n], b[0..n]);
+            // Past the STQ multi-row arm (and for all BF16 spans), whole spans and per-span launches match byte-for-byte.
+            // At `span <= NAX_ROWS_MAX` (32) on an INT8-served STQ bank, per-span `linearStored(32)` takes K-split
+            // `projectRowsI8` while whole spans (`96 > 32`) take 1-pass `innerDenseNaxI8`, matching within 1-2 ULPs.
+            if (lin.stq == null or exl3.trunk.gemmRows(@intCast(c.span), true)) {
+                const a: [*]const u16 = @ptrCast(mlx.mlx_array_data_bfloat16(got[0]) orelse return error.Unreadable);
+                const b: [*]const u16 = @ptrCast(mlx.mlx_array_data_bfloat16(got[1]) orelse return error.Unreadable);
+                try testing.expectEqualSlices(u16, a[0..n], b[0..n]);
+            } else {
+                const f0 = try o.contiguous(try o.cast(got[0], .float32));
+                const f1 = try o.contiguous(try o.cast(got[1], .float32));
+                try mlx.check(mlx.mlx_array_eval(f0));
+                try mlx.check(mlx.mlx_array_eval(f1));
+                const v0 = (mlx.mlx_array_data_float32(f0) orelse return error.Unreadable)[0..n];
+                const v1 = (mlx.mlx_array_data_float32(f1) orelse return error.Unreadable)[0..n];
+                var num: f64 = 0;
+                var den: f64 = 0;
+                for (v0, v1) |x0, x1| {
+                    try testing.expect(std.math.isFinite(x0) and std.math.isFinite(x1));
+                    const d = @as(f64, x0) - @as(f64, x1);
+                    num += d * d;
+                    den += @as(f64, x0) * @as(f64, x0);
+                }
+                try testing.expect(@sqrt(num / den) < 1e-3);
+            }
         }
     }
 }
@@ -3162,12 +3216,12 @@ test "hy4 indexer spans: hoisted projections and rope match per-span recalledAt 
     const g: IndexerGeometry = .{ .heads = 16, .dim = 128, .rope = 64, .ratio = 4, .group_topk = 512, .theta = 1e7, .eps = 1e-5 };
     const span: c_int = 32;
     const p0: c_int = 4096;
-    const groups: c_int = 1048;
     const q_lora: c_int = 1024;
     const d_model: c_int = 3072;
 
-    for ([_]c_int{ 96, 70 }) |t| {
+    for ([_]c_int{ 50, 70, 96, 576, 594 }) |t| {
         const n = p0 + t;
+        const groups: c_int = @divFloor(n, g.ratio) + 4;
         var o: Ops = .{ .s = es };
         defer o.deinit();
         const x = try ihcValues(&o, &.{ t, d_model }, @intCast(t + 101), 0.5);
@@ -3186,8 +3240,8 @@ test "hy4 indexer spans: hoisted projections and rope match per-span recalledAt 
         for ([_]Arr{ x, q_resid, pooled, w.query, w.head_weight }) |a| try mlx.check(mlx.mlx_array_eval(a));
 
         const d0 = mlx.engine.stats().dispatches;
-        var want_rows: [4]Arr = undefined;
-        var want_keep: [4]Arr = undefined;
+        var want_rows: [32]Arr = undefined;
+        var want_keep: [32]Arr = undefined;
         var ns: usize = 0;
         var r0: c_int = 0;
         while (r0 < t) : (r0 += span) {
@@ -3205,8 +3259,8 @@ test "hy4 indexer spans: hoisted projections and rope match per-span recalledAt 
 
         const d1 = mlx.engine.stats().dispatches;
         const idx = (try indexPrepare(&o, x, q_resid, pooled, w, g, p0, 0, span)).?;
-        var got_rows: [4]Arr = undefined;
-        var got_keep: [4]Arr = undefined;
+        var got_rows: [32]Arr = undefined;
+        var got_keep: [32]Arr = undefined;
         ns = 0;
         r0 = 0;
         while (r0 < t) : (r0 += span) {

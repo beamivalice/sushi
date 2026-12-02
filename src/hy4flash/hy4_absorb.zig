@@ -756,7 +756,7 @@ fn getKernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, inputs: []c
 /// The geometry of one layer's `kv_b` [heads · (nope + v), latent].
 pub const Geometry = struct { heads: c_int, nope: c_int, v: c_int, latent: c_int };
 pub const max_rows: c_int = 8;
-pub const joined_max_rows: c_int = 16;
+pub const joined_max_rows: c_int = @import("sushi_exl3").project_rows.NAX_ROWS_MAX;
 
 fn appliesCap(s: mlx.mlx_stream, kv_b: Arr, g: Geometry, rows: c_int, cap: c_int) bool {
     return rows >= 1 and rows <= cap and mlx.streamIsGpu(s) and mlx.mlx_array_dtype(kv_b) == .bfloat16 and

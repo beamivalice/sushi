@@ -203,20 +203,30 @@ fn applyWideDecoded(o: *Ops, x: Arr, b: Bank) !?Arr {
     return try applyPreparedStored(o, prepared, b);
 }
 
+/// Test seam: forces `17..32`-row dense STQ projections onto exact `2x16` BF16 / `ceil(R/8)` SIMD chunks instead
+/// of precompiled `projectRowsI8` (`Mode.i8_row32`).
+pub var exact_row32: bool = false;
+
 /// `x · Wᵀ` through the bank as f32: the rows rounded to BF16 (the kernels' input, as the BF16 forward rounds them), the
 /// kernel's sums, the result rounded to BF16 and widened.
 pub fn apply(o: *Ops, x: Arr, b: Bank) !Arr {
     return applyWith(o, x, b, false);
 }
 
-/// `apply` with explicit `lm_head_nax` opt-in for `9..16`-row non-bit-exact `lm_head` paths.
+/// `apply` with explicit `lm_head_nax` opt-in for `9..16`-row non-bit-exact `lm_head` paths; `17..32`-row joined
+/// projections route through precompiled `projectRowsI8` (`Mode.i8_row32`) unless `exact_row32` is set.
 pub fn applyWith(o: *Ops, x: Arr, b: Bank, lm_head_nax: bool) !Arr {
+    if (row32Wide(x)) {
+        const y = try applyRow32Stored(o, x, b, lm_head_nax);
+        return o.cast(y, .float32);
+    }
     if (!joinedWide(x)) if (try applyWideDecoded(o, x, b)) |y| return o.cast(y, .float32);
     return o.own(try trunk_stq.matmulThruBf16With(o.s, x, b.w, b.suh, b.svh, b.dec, wideRows(x), lm_head_nax));
 }
 
 /// `apply` before its widening: the kernel's BF16 rows, f32 rows read through bf16 in the launch where it serves.
 pub fn applyStored(o: *Ops, x: Arr, b: Bank) !Arr {
+    if (row32Wide(x)) return applyRow32Stored(o, x, b, false);
     if (!joinedWide(x)) {
         if (try applyWideDecoded(o, x, b)) |y| return y;
         if (mlx.mlx_array_dtype(x) == .float32) return o.own(try trunk_stq.matmulThruBf16Stored(o.s, x, b.w, b.suh, b.svh, b.dec));
@@ -225,8 +235,22 @@ pub fn applyStored(o: *Ops, x: Arr, b: Bank) !Arr {
     return o.own(try trunk_stq.matmul(o.s, try o.cast(x, .bfloat16), b.w, b.suh, b.svh, b.dec, true));
 }
 
+fn applyRow32Stored(o: *Ops, x: Arr, b: Bank, lm_head_nax: bool) !Arr {
+    const xb = try o.cast(x, .bfloat16);
+    const opts: exl3.linear.Opts = .{
+        .rows = .{ .exact = true, .wide = true, .lm_head_nax = lm_head_nax, .i8_row32 = !exact_row32 },
+        .decoded_billed = true,
+    };
+    return o.own(try exl3.linear.linearWith(o.s, xb, .{ .trellis = b.w, .suh = b.suh, .svh = b.svh }, b.dec, opts));
+}
+
 fn wideRows(x: Arr) bool {
     return joinedWide(x);
+}
+
+fn row32Wide(x: Arr) bool {
+    const sh = mlx.getShape(x);
+    return sh.len == 2 and sh[0] > exl3.project_rows.ROWS_NAX_BF16_MAX and sh[0] <= @import("hy4_forward.zig").joinedRowsMax();
 }
 
 fn joinedWide(x: Arr) bool {

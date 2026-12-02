@@ -155,11 +155,15 @@ const SeededPool = struct {
     kv: usize,
     reach: usize,
     count: usize = 0,
-    reqs: [max_cap]hy4_model.Request = undefined,
-    pts: [max_cap]@import("hy4_kv.zig").Point = undefined,
+    reqs: []hy4_model.Request = &.{},
+    pts: []@import("hy4_kv.zig").Point = &.{},
 
     fn init(m: *hy4_model.Model, n_reqs: usize, kv: usize, reach: usize) !SeededPool {
-        var pool: SeededPool = .{ .m = m, .kv = kv, .reach = reach };
+        const reqs = try m.gpa.alloc(hy4_model.Request, n_reqs);
+        errdefer m.gpa.free(reqs);
+        const pts = try m.gpa.alloc(@import("hy4_kv.zig").Point, n_reqs);
+        errdefer m.gpa.free(pts);
+        var pool: SeededPool = .{ .m = m, .kv = kv, .reach = reach, .reqs = reqs, .pts = pts };
         errdefer pool.deinit();
         const vocab: u32 = @intCast(m.config.vocab);
         for (0..n_reqs) |i| {
@@ -177,6 +181,10 @@ const SeededPool = struct {
 
     fn deinit(self: *SeededPool) void {
         for (self.reqs[0..self.count]) |*r| r.deinit();
+        if (self.reqs.len > 0) self.m.gpa.free(self.reqs);
+        if (self.pts.len > 0) self.m.gpa.free(self.pts);
+        self.reqs = &.{};
+        self.pts = &.{};
         self.count = 0;
     }
 

@@ -102,19 +102,22 @@ pub fn sampleJoinedRows(
 ) !bool {
     const m = xfm.arch_state.hy4flash.model orelse return false;
     const p = m.plans orelse return false;
-    const batch_cap: usize = if (p.sample.rows_max >= 2) p.sample.rows_max else if (m.logits_rows >= 2) p.joined else 0;
+    const sample_cap = @import("hy4_sample_plan.zig").max_verdict_rows;
+    const batch_cap: usize = if (p.sample.rows_max >= 2)
+        @min(@as(usize, p.sample.rows_max), sample_cap)
+    else if (m.logits_rows >= 2)
+        @min(p.joined, sample_cap)
+    else
+        0;
     return @import("../arch/cooler.zig").sampleJoinedRows(xfm, &p.sample, batch_cap, gens, rows, params, out);
 }
 
-/// Hy4-Flash caps joined decode at `hy4_gemv.max_rows` (16) until Hy4-Flash Stage 2 widens its GEMV, plans, and bill.
-pub const row_cap_override: sched.RowCapOverride = .{
-    .rows = @intCast(@import("hy4_gemv.zig").max_rows),
-    .why = "Hy4-Flash GEMV and joined verify cap at 16 rows",
-};
+/// Maximum concurrent request slots (decoupled from the 32-row grouped DFly2 verify ceiling).
+pub const max_concurrent_slots: usize = @import("hy4_config.zig").max_concurrent_slots;
 
-/// A resident Hy4-Flash Cooler load joins requests up to `min(hwJoinedRowsMax, hy4_gemv.max_rows)`; a streamed Cooler
-/// load joins up to `min(hwJoinedRowsMax, hy4_gemv.max_rows, slots / top_k)` rows when the expert cache holds at least
-/// `2 * top_k` slots per layer (fitting one tick in a single route group without intra-tick eviction), else stays exclusive (1 row).
+/// A resident Hy4-Flash Cooler load joins requests up to `hwJoinedRowsMax` (32 on M5 NAX, 8 on SIMD); a streamed
+/// Cooler load joins up to `min(hwJoinedRowsMax, slots / top_k)` rows when the expert cache holds at least `2 * top_k`
+/// slots per layer (fitting one tick in a single route group without intra-tick eviction), else stays exclusive (1 row).
 pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
     const c = config.hy4flash;
     const exclusive_why = "its routed experts stream from SSD with fewer than 2 * top_k cached slots per layer, or its decode runs off Sushi Cooler";
@@ -124,8 +127,7 @@ pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
         .top_k = if (c) |h| h.top_k else 0,
         .cache_slots = config.expert_cache_slots,
         .on_engine = @import("../cooler_side.zig").onEngine(config),
-        .override = row_cap_override,
-        .resident_note = "each row its own request's exact step; a next turn restores from the SSD tier",
+        .resident_note = "each row its own request's exact step up to 16 rows and INT8 row-32 NAX for 17..32 grouped verify rows; a next turn restores from the SSD tier",
         .streamed_note = "streamed expert cache holds >= 2 * top_k slots/layer; joined rows amortize dense trunk and coalesce SSD fills",
         .streamed_why = exclusive_why,
         .mlx_why = exclusive_why,
@@ -133,7 +135,7 @@ pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
 }
 
 pub fn rowCap(config: *const model.ModelConfig) ?usize {
-    return group_sched.rowCapFrom(coolerRows(config).rows);
+    return group_sched.rowCapFrom(@min(coolerRows(config).rows, max_concurrent_slots));
 }
 
 pub fn padsBatch(config: *const model.ModelConfig) bool {
@@ -274,7 +276,7 @@ fn joinedCap(xfm: *const Trunk, m: *const hy4_model.Model) usize {
     if (m.plans) |p| return p.joined;
     const cfg_cap = coolerRows(&xfm.config).rows;
     if (cfg_cap > 1) return cfg_cap;
-    return @min(sched.hwJoinedRowsMax(), row_cap_override.rows);
+    return sched.hwJoinedRowsMax();
 }
 
 fn slotMaxDrafts(gen: *const Generator, block_drafts: u32, cap: usize, n: usize) usize {
@@ -384,7 +386,7 @@ const GroupTraits = struct {
     }
 
     pub fn plainRowsCap(_: Model) usize {
-        return @intCast(@import("hy4_forward.zig").joinedRowsMax());
+        return @min(@as(usize, @intCast(@import("hy4_forward.zig").joinedRowsMax())), max_concurrent_slots);
     }
 
     pub fn draftBlockLen(m: Model) usize {
@@ -392,7 +394,7 @@ const GroupTraits = struct {
     }
 
     pub fn groupFitsCap(m: Model, cap: usize, n: usize) bool {
-        return groupBudget(@intCast(m.config.dfly.draft), cap, n) >= 2;
+        return n <= max_concurrent_slots and groupBudget(@intCast(m.config.dfly.draft), cap, n) >= 2;
     }
 
     pub fn groupEligible(gen: *const Generator) bool {
@@ -1050,7 +1052,8 @@ test "hy4 rows: a group's rows are its drafts plus one, capped by the joined row
 test "hy4 rows: a resident Cooler load declares the shared ops' joined rows, its cap and batching, a streamed load one row" {
     const testTrunk = @import("../test_support.zig").testTrunk;
     const want: usize = @intCast(@import("hy4_forward.zig").joinedRowsMax());
-    try std.testing.expectEqual(if (@import("sushi_exl3").kernels.gemmNaxOn()) @as(usize, 16) else 8, want);
+    const want_slots: usize = @min(want, max_concurrent_slots);
+    try std.testing.expectEqual(if (@import("sushi_exl3").kernels.gemmNaxOn()) @as(usize, 32) else 8, want);
     var config = model.ModelConfig{ .model_type = "hy_v4_flash" };
     config.expert_resident = true;
     config.cooler.for_test = true;
@@ -1058,7 +1061,7 @@ test "hy4 rows: a resident Cooler load declares the shared ops' joined rows, its
     try std.testing.expectEqual(want, resident.rows);
     try std.testing.expect(resident.note != null);
     try std.testing.expect(batches(&config));
-    try std.testing.expectEqual(@as(?usize, want), rowCap(&config));
+    try std.testing.expectEqual(@as(?usize, want_slots), rowCap(&config));
     try std.testing.expect(!padsBatch(&config));
     config.cooler.for_test = false;
     try std.testing.expectEqual(want, coolerRows(&config).rows);
@@ -1067,15 +1070,16 @@ test "hy4 rows: a resident Cooler load declares the shared ops' joined rows, its
     try std.testing.expect(!batches(&config));
     try std.testing.expectEqual(@as(?usize, null), rowCap(&config));
     // Streamed Cooler load with >= 2 * top_k slots/layer joins min(hwJoinedRowsMax, slots / top_k) rows.
-    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(512, 16, 0, 16));
-    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(512, 16, 31, 16));
-    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(512, 16, 32, 16));
-    try std.testing.expectEqual(@as(usize, 8), sched.streamedRowsCap(512, 16, 128, 16));
-    try std.testing.expectEqual(@as(usize, 16), sched.streamedRowsCap(512, 16, 256, 16));
-    try std.testing.expectEqual(@as(usize, 16), sched.streamedRowsCap(512, 16, 390, 16));
-    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(8, 2, 3, 16));
-    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(8, 2, 4, 16));
-    try std.testing.expectEqual(@as(usize, 3), sched.streamedRowsCap(8, 2, 6, 16));
+    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(512, 16, 0, 32));
+    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(512, 16, 31, 32));
+    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(512, 16, 32, 32));
+    try std.testing.expectEqual(@as(usize, 8), sched.streamedRowsCap(512, 16, 128, 32));
+    try std.testing.expectEqual(@as(usize, 16), sched.streamedRowsCap(512, 16, 256, 32));
+    try std.testing.expectEqual(@as(usize, 24), sched.streamedRowsCap(512, 16, 390, 32));
+    try std.testing.expectEqual(@as(usize, 32), sched.streamedRowsCap(512, 16, 512, 32));
+    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(8, 2, 3, 32));
+    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(8, 2, 4, 32));
+    try std.testing.expectEqual(@as(usize, 3), sched.streamedRowsCap(8, 2, 6, 32));
     config.hy4flash = try @import("hy4_config.zig").parseText(@import("hy4_config.zig").release_file);
     config.cooler.for_test = true;
     config.expert_cache_slots = 31;
@@ -1084,17 +1088,20 @@ test "hy4 rows: a resident Cooler load declares the shared ops' joined rows, its
     config.expert_cache_slots = 128;
     try std.testing.expectEqual(@min(want, @as(usize, 8)), coolerRows(&config).rows);
     try std.testing.expect(batches(&config));
-    try std.testing.expectEqual(@as(?usize, @min(want, @as(usize, 8))), rowCap(&config));
+    try std.testing.expectEqual(@as(?usize, @min(want_slots, @as(usize, 8))), rowCap(&config));
     config.expert_cache_slots = 390;
+    try std.testing.expectEqual(@min(want, @as(usize, 24)), coolerRows(&config).rows);
+    try std.testing.expectEqual(@as(?usize, want_slots), rowCap(&config));
+    config.expert_cache_slots = 512;
     try std.testing.expectEqual(want, coolerRows(&config).rows);
-    try std.testing.expectEqual(@as(?usize, want), rowCap(&config));
+    try std.testing.expectEqual(@as(?usize, want_slots), rowCap(&config));
     var xfm = testTrunk("hy_v4_flash");
     var lm: @import("../model_registry.zig").LoadedModel = undefined;
     var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "hy_v4_flash" });
     try std.testing.expectEqual(sched.TickClass.none, sched.tickClass(&slot));
 }
 
-test "hy4 rows: without matrix units the joined rows stay 8, the SIMD arm's width, and with them 16" {
+test "hy4 rows: without matrix units the joined rows stay 8, the SIMD arm's width, and with them 32 across up to 16 concurrent slots" {
     var config = model.ModelConfig{ .model_type = "hy_v4_flash" };
     config.expert_resident = true;
     config.cooler.for_test = true;
@@ -1103,12 +1110,52 @@ test "hy4 rows: without matrix units the joined rows stay 8, the SIMD arm's widt
         defer scope.end();
         try std.testing.expectEqual(@as(usize, 8), @import("hy4_plan.zig").joinedRows(&config));
         try std.testing.expectEqual(@as(?usize, 8), rowCap(&config));
+        try std.testing.expectEqual(@as(?usize, 8), sched.staticRowCap(&config));
     }
     const scope = @import("sushi_exl3").device.forceMatrix(true);
     defer scope.end();
     try std.testing.expectEqual(@as(usize, 32), sched.hwJoinedRowsMax());
-    try std.testing.expectEqual(@as(usize, 16), @import("hy4_plan.zig").joinedRows(&config));
-    try std.testing.expectEqual(@as(?usize, 16), rowCap(&config));
+    try std.testing.expectEqual(@as(usize, 32), @import("hy4_plan.zig").joinedRows(&config));
+    try std.testing.expectEqual(@as(?usize, max_concurrent_slots), rowCap(&config));
+    try std.testing.expectEqual(@as(?usize, max_concurrent_slots), sched.staticRowCap(&config));
+}
+
+test "hy4 rows: c = 8 and c = 16 grouped DFly2 schedule up to 32 rows while rowCap caps concurrent slots at 16" {
+    const hy4_plan = @import("hy4_plan.zig");
+    try std.testing.expectEqual(@as(usize, 16), max_concurrent_slots);
+    try std.testing.expectEqual(@as(usize, 6), groupBudget(5, 32, 4));
+    try std.testing.expectEqual(@as(usize, 6), groupBudget(5, 32, 5));
+    try std.testing.expectEqual(@as(usize, 5), groupBudget(5, 32, 6));
+    try std.testing.expectEqual(@as(usize, 4), groupBudget(5, 32, 8));
+    try std.testing.expectEqual(@as(usize, 2), groupBudget(5, 32, 16));
+    try std.testing.expectEqual(@as(usize, 5), hy4_plan.groupDraftWidth(5, 32, 4));
+    try std.testing.expectEqual(@as(usize, 5), hy4_plan.groupDraftWidth(5, 32, 5));
+    try std.testing.expectEqual(@as(usize, 4), hy4_plan.groupDraftWidth(5, 32, 6));
+    try std.testing.expectEqual(@as(usize, 3), hy4_plan.groupDraftWidth(5, 32, 8));
+    try std.testing.expectEqual(@as(usize, 1), hy4_plan.groupDraftWidth(5, 32, 16));
+
+    var templates: [hy4_plan.max_group_templates][max_rows]u16 = undefined;
+    var allowed: [hy4_plan.max_group_templates]bool = @splat(true);
+    const high_p = [_]f32{ 0.95, 0.93, 0.91, 0.89, 0.87 };
+
+    // c = 8 schedules 8 x 4 = 32 rows (> 16).
+    const cnt8 = hy4_plan.groupWidthTemplates(5, 32, 8, &templates);
+    try std.testing.expect(cnt8 > 0 and cnt8 < hy4_plan.max_group_templates);
+    const probs8: [8][]const f32 = @splat(&high_p);
+    const perm8 = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const picked8 = pickPlannedTemplate(8, templates[0..cnt8], allowed[0..cnt8], &perm8, &.{ 1, 1, 1, 1, 1, 1, 1, 1 }, &.{ 4, 4, 4, 4, 4, 4, 4, 4 }, &probs8, 35.0, 0.8, true).?;
+    try std.testing.expectEqualSlices(u16, &.{ 4, 4, 4, 4, 4, 4, 4, 4 }, templates[picked8][0..8]);
+
+    // c = 16 schedules 16 x 2 = 32 rows (> 16).
+    const cnt16 = hy4_plan.groupWidthTemplates(5, 32, 16, &templates);
+    try std.testing.expect(cnt16 > 0 and cnt16 < hy4_plan.max_group_templates);
+    const probs16: [16][]const f32 = @splat(&high_p);
+    const perm16 = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    const min16: [16]usize = @splat(1);
+    const max16: [16]usize = @splat(2);
+    const picked16 = pickPlannedTemplate(16, templates[0..cnt16], allowed[0..cnt16], &perm16, &min16, &max16, &probs16, 45.0, 0.8, true).?;
+    const want16: [16]u16 = @splat(2);
+    try std.testing.expectEqualSlices(u16, &want16, templates[picked16][0..16]);
 }
 
 test "hy4 rows: planned group templates are sorted descending within cap and pickPlannedTemplate favors mixed code+prose" {

@@ -232,19 +232,19 @@ test "hy4 late: after a Cooler load's served warm, a chunk's short last span, an
     }
     errdefer if (first_verify) |fv| std.debug.print("hy4 late: from pre={d}, block={d} on, a verify compiled:\n{f}", .{ fv.pre, fv.block, mlx.engine.late_names.snapshot() });
 
-    // 4. Joined ticks narrowing across every joined width (moved from hy4_request_test).
-    const rows = @import("hy4_plan.zig").joinedRows(&cooler.config);
+    // 4. Joined ticks narrowing across every concurrent slot width, plus 32-row grouped DFly2 verify when DFly2 is loaded.
+    const rows = @import("hy4_sched.zig").rowCap(&cooler.config) orelse 1;
     if (rows >= 2) {
         const prompt_ids = try hy4_contract.prompt(a, dir);
         defer a.free(prompt_ids);
         var sv: contract.Served = undefined;
         try sv.init(&cooler, dir);
         defer sv.deinit();
-        const max_rows = exl3.project_rows.NAX_ROWS_MAX;
+        const max_slots = @import("hy4_sched.zig").max_concurrent_slots;
         sv.sch.queue_cap = @intCast(rows);
         const mtp = @import("../arch/handle.zig").trunk(sv.entry.handle.?).arch_state.hy4flash.drafter != null;
         const grouped = fwd.grouped_chains_for_test;
-        var slots: [max_rows]*contract.Served.scheduler.Slot = undefined;
+        var slots: [max_slots]*contract.Served.scheduler.Slot = undefined;
         var made: usize = 0;
         defer for (0..made) |i| endSlot(&sv, slots[i]);
         for (0..rows) |i| {
@@ -254,8 +254,8 @@ test "hy4 late: after a Cooler load's served warm, a chunk's short last span, an
             try sv.sch.decoding.append(a, slots[i]);
         }
         var ticks: usize = 0;
-        while (ticks < 4 * max_rows) : (ticks += 1) {
-            var act: [max_rows]*contract.Served.scheduler.Slot = undefined;
+        while (ticks < 4 * max_slots) : (ticks += 1) {
+            var act: [max_slots]*contract.Served.scheduler.Slot = undefined;
             var k: usize = 0;
             for (slots[0..made]) |s| if (s.joinsTick()) {
                 act[k] = s;
@@ -267,6 +267,45 @@ test "hy4 late: after a Cooler load's served warm, a chunk's short last span, an
         }
         for (slots[0..made]) |s| try testing.expect(s.error_code == null);
         try testing.expect(fwd.grouped_chains_for_test > grouped);
+
+        // When DFly2 is loaded and joined rows exceed 16, also exercise 8x4 = 32 and 16x2 = 32 grouped DFly2 verify ticks
+        // inside the sealed turn to guarantee 0 late pipelines on the 17..32-row INT8/prefill-MoE/absorb paths.
+        const joined_rows = @import("hy4_plan.zig").joinedRows(&cooler.config);
+        if (mtp and joined_rows > max_slots) {
+            for (0..made) |i| endSlot(&sv, slots[i]);
+            made = 0;
+            const g_slots = @min(joined_rows / 2, max_slots);
+            for (0..g_slots) |i| {
+                slots[i] = try submitPending(&sv, prompt_ids[i % 4 .. @min(prompt_ids.len, 12 + i % 4)], 6, true);
+                made = i + 1;
+                try contract.Served.scheduler.runPrefill(&sv.sch, slots[i]);
+                try sv.sch.decoding.append(a, slots[i]);
+            }
+            const knobs = @import("hy4_sched_knobs.zig");
+            const was_g = knobs.groups_on_for_test;
+            knobs.groups_on_for_test = true;
+            defer knobs.groups_on_for_test = was_g;
+            const g_before = knobs.group_ticks_for_test;
+            // First 8 slots (8x4 = 32 rows), then all `g_slots` (16x2 = 32 rows) and remaining ticks to completion.
+            if (made >= 8) {
+                try contract.Served.scheduler.runDecodeTick(&sv.sch, slots[0..8]);
+                contract.Served.scheduler.cullDecoding(&sv.sch);
+            }
+            var gticks: usize = 0;
+            while (gticks < 24) : (gticks += 1) {
+                var act: [max_slots]*contract.Served.scheduler.Slot = undefined;
+                var k: usize = 0;
+                for (slots[0..made]) |s| if (s.joinsTick()) {
+                    act[k] = s;
+                    k += 1;
+                };
+                if (k == 0) break;
+                try contract.Served.scheduler.runDecodeTick(&sv.sch, act[0..k]);
+                contract.Served.scheduler.cullDecoding(&sv.sch);
+            }
+            for (slots[0..made]) |s| try testing.expect(s.error_code == null);
+            try testing.expect(knobs.group_ticks_for_test > g_before);
+        }
     }
 
     try testing.expectEqual(late, mlx.engine.latePipelines());

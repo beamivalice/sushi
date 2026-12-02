@@ -22,13 +22,15 @@ const exl3 = @import("sushi_exl3");
 const Model = hy4_model.Model;
 const Request = hy4_model.Request;
 
-/// A joined tick at each width 2..`rows` over requests at the load's kv, once per attention arm (each row's own, the
-/// grouped chain forced): the kernels of both are made here, at load, never inside the first such tick.
+/// A joined tick at each width 2..`min(rows, max_concurrent_slots)` over requests at the load's kv, once per attention
+/// arm (each row's own, the grouped chain forced): the kernels of both are made here, at load, never inside the first such tick.
 pub fn warmJoined(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
-    const cap = @min(rows, @as(usize, @intCast(fwd.joinedRowsMax())));
+    const max_plain = @min(@as(usize, @intCast(fwd.joinedRowsMax())), @import("hy4_config.zig").max_concurrent_slots);
+    const cap = @min(rows, max_plain);
     if (cap < 2) return;
-    const max_rows = exl3.project_rows.NAX_ROWS_MAX;
-    var reqs: [max_rows]Request = undefined;
+    const GemmScope = exl3.linear.GemmScope;
+    const reqs = try self.gpa.alloc(Request, cap);
+    defer self.gpa.free(reqs);
     var made: usize = 0;
     defer for (reqs[0..made]) |*r| r.deinit();
     for (0..cap) |i| {
@@ -42,7 +44,7 @@ pub fn warmJoined(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
         const logits = try self.forward(&.{0});
         _ = mlx.mlx_array_free(logits);
     }
-    var segs: [max_rows]hy4_joined.Seg = undefined;
+    var segs: [@import("hy4_config.zig").max_concurrent_slots]hy4_joined.Seg = undefined;
     var w: usize = 2;
     while (w <= cap) : (w += 1) {
         for (0..w) |i| segs[i] = .{ .request = &reqs[i], .id = 0 };
@@ -53,6 +55,8 @@ pub fn warmJoined(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
             for ([_]bool{ false, true }) |grouped| {
                 self.warm_grouped = grouped;
                 defer self.warm_grouped = false;
+                const scope = try GemmScope.begin();
+                defer scope.end();
                 if (self.experts) |e| e.beginForward();
                 defer if (self.experts) |e| e.finishForward(w);
                 const out = try hy4_joined.extendRows(self, segs[0..w]);
@@ -99,16 +103,19 @@ pub fn warmDrafter(self: *Model, drafter: *const hy4_dfly.Drafter, kv: kv_quant.
     }
 }
 
-/// Warms `draftBatch` and `extendGroups` across every planned grouped-DFly2 width `(slots, n_use)` and every
-/// distinct template row width `w >= 2` so no grouped speculative tick ever compiles a late Metal pipeline.
+/// Warms `draftBatch` and `extendGroups` across every planned grouped-DFly2 width `(slots, n_use)`, every distinct
+/// template row width `w >= 2`, and every total grouped row width `17..cap` (`projectRowsI8` + `moePrefillEarlyTo`
+/// + `hy4_absorb` `R = 17..32`) so no grouped speculative tick ever compiles a late Metal pipeline.
 pub fn warmJoinedGroups(self: *Model, drafter: *const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig) !void {
     const cap = @min(rows, @as(usize, @intCast(fwd.joinedRowsMax())));
-    if (cap < 2) return;
+    if (cap < 4) return;
     const Drafter = hy4_dfly.Drafter;
     const GemmScope = exl3.linear.GemmScope;
     const max_g: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
-    const max_slots = @min(cap, Drafter.max_batch_slots);
-    var reqs: [Drafter.max_batch_slots]Request = undefined;
+    const max_slots = @min(cap / 2, Drafter.max_batch_slots);
+    if (max_slots < 2) return;
+    const reqs = try self.gpa.alloc(Request, max_slots);
+    defer self.gpa.free(reqs);
     var made: usize = 0;
     defer for (reqs[0..made]) |*r| r.deinit();
     const keep_was = self.keep_hidden;
@@ -181,6 +188,39 @@ pub fn warmJoinedGroups(self: *Model, drafter: *const hy4_dfly.Drafter, rows: us
             const out = try hy4_joined.extendGroups(self, groups[0..2]);
             defer _ = mlx.mlx_array_free(out);
             try mlx.check(mlx.mlx_array_eval(out));
+        }
+    }
+    // Warm every total grouped verify row width past `max_concurrent_slots` (`17..cap`) so asymmetric templates
+    // never compile `hy4_absorb(R)`, `projectRowsI8`, or `moePrefillEarlyTo` late on the first live 17..32-row tick.
+    const row_lo: usize = @import("hy4_config.zig").max_concurrent_slots;
+    const v_max = @min(@as(usize, self.config.dfly.draft) + 1, @as(usize, @intCast(fwd.verify_rows_max)));
+    if (cap > row_lo and v_max >= 2) {
+        for (row_lo + 1..cap + 1) |total_rows| {
+            const k: usize = @max(2, (total_rows + v_max - 1) / v_max);
+            if (k > max_slots) continue;
+            var rem = total_rows;
+            for (0..k) |i| {
+                const slots_left = k - i;
+                const wi = @min(v_max, (rem + slots_left - 1) / slots_left);
+                groups[i] = .{ .request = &reqs[i], .ids = zeros[0..wi] };
+                rem -= wi;
+            }
+            for ([_]bool{ false, true }) |nax| {
+                if (nax and !exl3.kernels.gemmNaxOn()) continue;
+                const push = self.pushRowsLmHeadNax(if (nax) true else null);
+                defer push.end();
+                for ([_]bool{ false, true }) |grouped| {
+                    self.warm_grouped = grouped;
+                    defer self.warm_grouped = false;
+                    const scope = try GemmScope.begin();
+                    defer scope.end();
+                    if (self.experts) |e| e.beginForward();
+                    defer if (self.experts) |e| e.finishForward(total_rows);
+                    const out = try hy4_joined.extendGroups(self, groups[0..k]);
+                    defer _ = mlx.mlx_array_free(out);
+                    try mlx.check(mlx.mlx_array_eval(out));
+                }
+            }
         }
     }
 }
@@ -292,6 +332,8 @@ fn warmSpanTails(self: *Model) !void {
                 }
                 var rows: c_int = 1;
                 while (!exl3.trunk.gemmRows(@intCast(rows), true)) : (rows += 1) {
+                    const gscope = if (rows > exl3.project_rows.ROWS_NAX_BF16_MAX) try exl3.linear.GemmScope.begin() else null;
+                    defer if (gscope) |sc| sc.end();
                     var o: Ops = .{ .s = self.s };
                     defer o.deinit();
                     const x = try o.slot();
@@ -475,11 +517,14 @@ fn warmSpanTails(self: *Model) !void {
         }
     }
     if (self.lm_head_stq) |bank| {
-        // Each width a readout takes: a verify block's, and a joined tick's up to what the load's logits blocks hold.
+        // Each width a readout takes: a verify block's, and a joined/grouped tick's up to `joinedRowsMax()`.
+        const head_max = @max(fwd.verify_rows_max, @max(self.logits_rows, fwd.joinedRowsMax()));
         var rows: c_int = 2;
-        while (rows <= @max(fwd.verify_rows_max, self.logits_rows)) : (rows += 1) {
+        while (rows <= head_max) : (rows += 1) {
             for ([_]bool{ false, true }) |nax| {
                 if (nax and (rows <= exl3.project_rows.PROJECT_ROWS_MAX or !exl3.kernels.gemmNaxOn())) continue;
+                const gscope = if (rows > exl3.project_rows.ROWS_NAX_BF16_MAX) try exl3.linear.GemmScope.begin() else null;
+                defer if (gscope) |sc| sc.end();
                 var o: Ops = .{ .s = self.s };
                 defer o.deinit();
                 const x = try o.slot();

@@ -130,7 +130,9 @@ pub fn hiddenBytes(c: *const hy4_config.Config) u64 {
 }
 
 pub fn logitsBytes(c: *const hy4_config.Config, joined: u64) u64 {
-    const rows: u64 = @max(@as(u64, @intCast(@import("hy4_forward.zig").verify_rows_max)), joined);
+    // Per-request `logits_fixed` stays capped at `max_concurrent_slots` (`m.logits_rows <= 16`): `writeGroupBlock`
+    // copies only each request's own slice (`<= verify_rows_max`), even when grouped DFly2 verify spans up to 32 rows.
+    const rows: u64 = @max(@as(u64, @intCast(@import("hy4_forward.zig").verify_rows_max)), @min(joined, @as(u64, hy4_config.max_concurrent_slots)));
     var s: Sum = .{};
     s.add(2, rows * @as(u64, c.vocab) * f32b);
     return s.total;
@@ -469,7 +471,7 @@ test "hy4 bill: a request's copy of its state is billed at its own size up to th
     try testing.expectEqual(@as(u64, 0), ledgerTerms(&ram_only, kv, 8192).?.copy_cap);
 }
 
-test "hy4 bill: a joining load's logits pair is billed at the joined cap, a one-row load's at a verify block's" {
+test "hy4 bill: a joining load's per-request logits pair caps at max_concurrent_slots (16) even when joined reaches 32" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
@@ -486,15 +488,17 @@ test "hy4 bill: a joining load's logits pair is billed at the joined cap, a one-
         joined = @intCast(@import("hy4_plan.zig").joinedRows(&config));
         break :blk ledgerTerms(&config, kv, 4096).?;
     };
-    try testing.expect(joined > verify);
+    try testing.expectEqual(@as(u64, 32), joined);
     const one = blk: {
         const scope = @import("sushi_exl3").device.forceMatrix(false);
         defer scope.end();
         try testing.expectEqual(verify, @as(u64, @intCast(@import("hy4_plan.zig").joinedRows(&config))));
         break :blk ledgerTerms(&config, kv, 4096).?;
     };
+    const billed_rows: u64 = @min(joined, @as(u64, hy4_config.max_concurrent_slots));
+    try testing.expectEqual(@as(u64, 16), billed_rows);
     const row: usize = @intCast(@as(u64, c.vocab) * f32b);
-    const want = 2 * (pool_class.poolBytes(@as(usize, @intCast(joined)) * row) - pool_class.poolBytes(@as(usize, @intCast(verify)) * row));
+    const want = 2 * (pool_class.poolBytes(@as(usize, @intCast(billed_rows)) * row) - pool_class.poolBytes(@as(usize, @intCast(verify)) * row));
     try testing.expectEqual(@as(u64, want), v.fixed - one.fixed);
 }
 

@@ -13,6 +13,8 @@ const hy4_config = @import("hy4_config.zig");
 const hy4_stq = @import("hy4_stq.zig");
 const hy4_weights = @import("hy4_weights.zig");
 const exl3 = @import("sushi_exl3");
+const prefetch_rows_max: usize = @import("../expert_stream/prefetch.zig").Prefetcher.rows_max;
+const prefetch_cand_max: usize = @import("../expert_stream/prefetch.zig").Prefetcher.cand_max;
 
 const Arr = mlx.mlx_array;
 const max_layers = hy4_config.max_layers;
@@ -399,14 +401,15 @@ fn issueHy4Prefetch(ctx: MoeCtx, engine: *expert_stream.Engine, pred_layer: usiz
     const bias = ctx.router_bias_host[pred_layer] orelse return;
     const rows: usize = @intCast(mlx.getShape(pred_logits)[0]);
     const E = bias.len;
-    if (rows == 0 or rows > 16 or logits.len != rows * E) return;
+    const max_prefetch_rows: usize = @min(@as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX)), prefetch_rows_max);
+    if (rows == 0 or rows > max_prefetch_rows or logits.len != rows * E) return;
     var pen_stack: [512]f32 = undefined;
     const pen: ?[]const f32 = if (E <= pen_stack.len and engine.prefetchPenalty(@intCast(pred_layer), pen_stack[0..E])) pen_stack[0..E] else null;
-    const cand_max: usize = 12;
+    const cand_max: usize = prefetch_cand_max;
     const n: usize = @min(if (pen != null) @min(@as(usize, ctx.prefetch_n), top_k) else @as(usize, ctx.prefetch_n), cand_max, E);
     if (n == 0) return;
-    var cand: [16 * cand_max]u16 = undefined;
-    var score: [16 * cand_max]f32 = undefined;
+    var cand: [max_prefetch_rows * cand_max]u16 = undefined;
+    var score: [max_prefetch_rows * cand_max]f32 = undefined;
     for (0..rows) |r| rankHy4Picks(logits[r * E ..][0..E], bias, pen, cand[r * n ..][0..n], score[r * n ..][0..n]);
     engine.prefetch(@intCast(pred_layer), cand[0 .. rows * n], score[0 .. rows * n], rows, n, ctx.prefetch_m);
 }
@@ -421,16 +424,18 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
     defer ctx.stream_scratch.in_use = false;
     const dry = mlx.engine.dryOn();
     const rows_in: usize = @intCast(mlx.getShape(x)[0]);
+    const joined_max: usize = @intCast(fwd.joinedRowsMax());
+    const pred_rows_max: usize = @min(joined_max, prefetch_rows_max);
     const pred_layer: ?usize = blk: {
-        if (at != null or ctx.prefetch_lead_rows == 0 or rows_in == 0 or rows_in > exl3.kernels.DECODE_ROWS_MAX) break :blk null;
+        if (at != null or ctx.prefetch_lead_rows == 0 or rows_in == 0 or rows_in > pred_rows_max) break :blk null;
         const target = l + ctx.prefetch_lead_rows;
         if (target >= ctx.config.layers or ctx.layers[target].ffn != .moe) break :blk null;
         if (!dry and !engine.canPrefetch(@intCast(target))) break :blk null;
         break :blk target;
     };
     // `--expert-cache-bias`: a decode-width pick favours the experts the layer's cache holds; a prefill chunk is exact.
-    if (mlx.engine.isStream(o.s) and !dry and rows_in <= exl3.kernels.DECODE_ROWS_MAX and engine.cache_bias > 0 and ctx.prefetch_lead_rows > 0 and engine.prefetchPending(@intCast(l))) try mlx.engine.submit();
-    const pen = if (rows_in <= exl3.kernels.DECODE_ROWS_MAX) try cachePenalty(ctx.gpa, ctx.stream_scratch, o, engine, l, m.router) else null;
+    if (mlx.engine.isStream(o.s) and !dry and rows_in <= joined_max and engine.cache_bias > 0 and ctx.prefetch_lead_rows > 0 and engine.prefetchPending(@intCast(l))) try mlx.engine.submit();
+    const pen = if (rows_in <= joined_max) try cachePenalty(ctx.gpa, ctx.stream_scratch, o, engine, l, m.router) else null;
     const r = try fwd.route(o, x, try fwd.cacheBiased(o, m.router, pen), g.top_k, g.scale);
     const picks_c = if (mlx.mlx_array_dtype(r.picks) == .uint32) try o.contiguous(r.picks) else try o.contiguous(try o.cast(r.picks, .uint32));
     // Predict layer `l + prefetch_lead_rows` router logits in pass 1 alongside `route(l)` so reading them after
@@ -449,7 +454,7 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
     try fwd.At.input(at, .expert_in, lat);
     const shape = mlx.getShape(r.weights);
     const dec = ctx.quant.expert.?;
-    const is_wide = shape[0] > exl3.kernels.DECODE_ROWS_MAX;
+    const is_wide = shape[0] > fwd.joinedRowsMax();
     const use_split = at == null and is_wide and engine.grouped_union.len == expert_stream.quant.component_count;
     // Start the independent shared expert before blocking on `hostPicksAsyncInto` so GPU runs it alongside router/SSD wait.
     const shared_opt: ?Arr = if (at == null) try fwd.moeShared(o, x, m, null) else null;
@@ -567,7 +572,7 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
             std.log.err("hy_v4_flash: layer {d}'s streamed experts are not a rate-group bank", .{l});
             return error.Hy4ExpertLayout;
         };
-        const skip_slot: ?u32 = if (is_wide) @intCast(rb.experts) else null;
+        const skip_slot: ?u32 = if (@as(usize, @intCast(shape[0])) > exl3.kernels.DECODE_ROWS_MAX) @intCast(rb.experts) else null;
         for (prepared.remapped, groups, slots) |v, gv, *d| d.* = if (gv == gi) v else (skip_slot orelse v);
         {
             var go: Ops = .{ .s = o.s };

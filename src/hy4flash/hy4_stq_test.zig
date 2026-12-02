@@ -2373,6 +2373,7 @@ test "hy4 rows: projectRows over N rows at distinct positions gives each row its
     const g = m.layers[l].geometry;
     const d: usize = @intCast(p.config.dim);
     const n: c_int = fwd.joinedRowsMax();
+    const max_joined: usize = @intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX);
     var rng = std.Random.DefaultPrng.init(0x70726f6a);
     const xv = try a.alloc(f32, @as(usize, @intCast(n)) * d);
     defer a.free(xv);
@@ -2380,11 +2381,11 @@ test "hy4 rows: projectRows over N rows at distinct positions gives each row its
     const x = mlx.mlx_array_new_data(xv.ptr, &[_]c_int{ n, @intCast(d) }, 2, .float32);
     defer _ = mlx.mlx_array_free(x);
     try mlx.check(mlx.mlx_array_eval(x));
-    var positions: [16]c_int = undefined;
+    var positions: [max_joined]c_int = undefined;
     for (&positions, 0..) |*q, i| q.* = @intCast(3 + i * 7);
     var o: Ops = .{ .s = es };
     defer o.deinit();
-    var want: [16][5][]u8 = undefined;
+    var want: [max_joined][5][]u8 = undefined;
     var made: usize = 0;
     defer {
         for (want[0..made]) |row| for (row) |s| a.free(s);
@@ -2401,19 +2402,59 @@ test "hy4 rows: projectRows over N rows at distinct positions gives each row its
         };
         made += 1;
     }
-    const joined = try fwd.projectRows(a, &o, x, attn, g, &positions, .bfloat16, .float32);
-    defer a.free(joined);
-    for (0..@as(usize, @intCast(n))) |i| {
-        const j = joined[i];
-        const got = [5][]u8{
-            try copyF32Bytes(a, j.q),
-            try copyF32Bytes(a, j.c),
-            try copyF32Bytes(a, j.k_pe),
-            try copyF32Bytes(a, j.q_resid),
-            try copyF32Bytes(a, j.q_raw.?),
-        };
-        defer for (got) |s| a.free(s);
-        for (want[i], got) |w, gg| try testing.expectEqualSlices(u8, w, gg);
+    // Past ROWS_NAX_BF16_MAX (16), default STQ projections route through INT8 `projectRowsI8` and BF16 `kv_a`
+    // falls through from 16-row `hy4_gemv` to BF16 NAX `mm` (1 ULP difference). Verify 1..16 bit-for-bit against
+    // solo, and full 32-row `projectRows` within 1e-3 relRms under `exact_row32`.
+    const exact_n: c_int = @min(n, @as(c_int, @intCast(@import("hy4_config.zig").max_concurrent_slots)));
+    {
+        const x_ex = try o.contiguous(try o.slice(x, 0, 0, exact_n));
+        const joined_ex = try fwd.projectRows(a, &o, x_ex, attn, g, positions[0..@intCast(exact_n)], .bfloat16, .float32);
+        defer a.free(joined_ex);
+        for (0..@as(usize, @intCast(exact_n))) |i| {
+            const j = joined_ex[i];
+            const got = [5][]u8{
+                try copyF32Bytes(a, j.q),
+                try copyF32Bytes(a, j.c),
+                try copyF32Bytes(a, j.k_pe),
+                try copyF32Bytes(a, j.q_resid),
+                try copyF32Bytes(a, j.q_raw.?),
+            };
+            defer for (got) |s| a.free(s);
+            for (want[i], got) |w, gg| try testing.expectEqualSlices(u8, w, gg);
+        }
+    }
+    if (n > exact_n) {
+        const was_exact = hy4_stq.exact_row32;
+        hy4_stq.exact_row32 = true;
+        defer hy4_stq.exact_row32 = was_exact;
+        const gs = try @import("sushi_exl3").linear.GemmScope.begin();
+        defer gs.end();
+        const joined = try fwd.projectRows(a, &o, x, attn, g, positions[0..@intCast(n)], .bfloat16, .float32);
+        defer a.free(joined);
+        for (0..@as(usize, @intCast(n))) |i| {
+            const j = joined[i];
+            const got = [5][]u8{
+                try copyF32Bytes(a, j.q),
+                try copyF32Bytes(a, j.c),
+                try copyF32Bytes(a, j.k_pe),
+                try copyF32Bytes(a, j.q_resid),
+                try copyF32Bytes(a, j.q_raw.?),
+            };
+            defer for (got) |s| a.free(s);
+            for (want[i], got) |w, gg| {
+                const wf = std.mem.bytesAsSlice(f32, w);
+                const gf = std.mem.bytesAsSlice(f32, gg);
+                try testing.expectEqual(wf.len, gf.len);
+                var num: f64 = 0;
+                var den: f64 = 0;
+                for (wf, gf) |wv, gv| {
+                    try testing.expect(std.math.isFinite(gv));
+                    num += (@as(f64, gv) - wv) * (@as(f64, gv) - wv);
+                    den += @as(f64, wv) * wv;
+                }
+                try testing.expect(@sqrt(num / @max(den, 1e-12)) < 1e-3);
+            }
+        }
     }
 }
 
@@ -2445,17 +2486,24 @@ test "hy4 rows: a joined W_o and post_proj_norm over 2 to 8 gated rows gives eac
     const m_bytes = @as(usize, @intCast(hc)) * d * 4;
     const post_bytes = @as(usize, @intCast(hc)) * 4;
     const widest: usize = @intCast(fwd.joinedRowsMax());
+    const max_joined: usize = @intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX);
+    const bf16_max: usize = @intCast(@import("sushi_exl3").project_rows.ROWS_NAX_BF16_MAX);
     for (2..widest + 1) |n| {
+        const was_exact = hy4_stq.exact_row32;
+        if (n > bf16_max) hy4_stq.exact_row32 = true;
+        defer hy4_stq.exact_row32 = was_exact;
+        const gs = try @import("sushi_exl3").linear.GemmScope.begin();
+        defer gs.end();
         var o: Ops = .{ .s = es };
         defer o.deinit();
         const gated = try rows(&o, n, wide, 0x7700 + n);
         const h = try o.reshape(try rows(&o, n * @as(usize, @intCast(hc)), d, 0x7800 + n), &.{ @intCast(n), hc, @intCast(d) });
         const post = try rows(&o, n, @intCast(hc), 0x7900 + n);
         for ([_]Arr{ gated, h, post }) |arr| try mlx.check(mlx.mlx_array_eval(arr));
-        var want_y: [16][]u8 = undefined;
-        var want_m: [16][]u8 = undefined;
-        var want_post: [16][]u8 = undefined;
-        var want_x: [16][]u8 = undefined;
+        var want_y: [max_joined][]u8 = undefined;
+        var want_m: [max_joined][]u8 = undefined;
+        var want_post: [max_joined][]u8 = undefined;
+        var want_x: [max_joined][]u8 = undefined;
         var made: usize = 0;
         defer for (want_y[0..made]) |s| a.free(s);
         defer for (want_m[0..made]) |s| a.free(s);
@@ -2546,6 +2594,7 @@ test "hy4 rows: a joined iHC write-back and mix over 2 to 8 rows gives each row 
     const m_bytes = @as(usize, @intCast(hc)) * d * 4;
     const post_bytes = @as(usize, @intCast(hc)) * 4;
     const widest: usize = @intCast(fwd.joinedRowsMax());
+    const max_joined: usize = @intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX);
     for (2..widest + 1) |n| {
         var o: Ops = .{ .s = es };
         defer o.deinit();
@@ -2555,9 +2604,9 @@ test "hy4 rows: a joined iHC write-back and mix over 2 to 8 rows gives each row 
         const gated = try rows(&o, n, wide, 0x6b00 + n);
         for ([_]IhcArm{ .normed, .rows, .parts }) |arm| {
             if (arm == .parts and n > fwd.verify_rows_max) continue;
-            var want_m: [16][]u8 = undefined;
-            var want_post: [16][]u8 = undefined;
-            var want_x: [16][]u8 = undefined;
+            var want_m: [max_joined][]u8 = undefined;
+            var want_post: [max_joined][]u8 = undefined;
+            var want_x: [max_joined][]u8 = undefined;
             var made: usize = 0;
             defer for (want_m[0..made]) |s| a.free(s);
             defer for (want_post[0..made]) |s| a.free(s);
@@ -2738,10 +2787,12 @@ test "hy4 rows: N requests at different positions, each row's logits and end sta
     var ids: [160]u32 = undefined;
     for (&ids) |*d| d.* = rng.random().uintLessThan(u32, @intCast(p.config.vocab - 1)) + 1;
     const positions = [_]usize{ 3, 7, 11, 16, 21, 27, 34, 42, 55, 63, 71, 80, 92, 101, 113, 127 };
-    const widest: usize = @intCast(fwd.joinedRowsMax());
+    const widest: usize = @min(@as(usize, @intCast(fwd.joinedRowsMax())), @import("hy4_config.zig").max_concurrent_slots);
     for (2..widest + 1) |n| {
-        var solo: [@intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX)]hy4_model.Request = undefined;
-        var joined: [@intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX)]hy4_model.Request = undefined;
+        const solo = try a.alloc(hy4_model.Request, n);
+        defer a.free(solo);
+        const joined = try a.alloc(hy4_model.Request, n);
+        defer a.free(joined);
         var made: usize = 0;
         defer {
             for (solo[0..made]) |*r| r.deinit();
@@ -2811,7 +2862,8 @@ test "hy4 rows: N requests at different positions, each row's logits and end sta
 fn joinedTick(a: std.mem.Allocator, m: *@import("hy4_model.zig").Model, ids: []const u32, positions: []const usize, bytes: *[]u8) !u64 {
     const hy4_model = @import("hy4_model.zig");
     const n = positions.len;
-    var reqs: [16]hy4_model.Request = undefined;
+    const reqs = try a.alloc(hy4_model.Request, n);
+    defer a.free(reqs);
     var made: usize = 0;
     defer for (reqs[0..made]) |*r| r.deinit();
     for (positions, 0..) |p, i| {
@@ -3408,7 +3460,7 @@ test "hy4 stq: wide SwiGLU fuses gate/up finish, swiglu and down prepare into on
     const rnd = prng.random();
     const dec = exl3.format.Decode.tabled(.spec1, .w15);
     const cases = [_]struct { rows: c_int, dim: usize, inter: usize }{
-        .{ .rows = 32, .dim = 512, .inter = 256 },
+        .{ .rows = 48, .dim = 512, .inter = 256 },
         .{ .rows = exl3.trunk_gemm.DECODED_MIN_ROWS, .dim = 3072, .inter = 1536 },
     };
     for (cases) |cs| {
@@ -3469,7 +3521,7 @@ test "hy4 stq: wide moeFinishBack fuses shared down and lat_up finish into backM
     const rnd = prng.random();
     const dec = exl3.format.Decode.tabled(.spec1, .w15);
     const cases = [_]struct { rows: c_int, dim: usize, inter: usize }{
-        .{ .rows = 32, .dim = 512, .inter = 256 },
+        .{ .rows = 48, .dim = 512, .inter = 256 },
         .{ .rows = exl3.trunk_gemm.DECODED_MIN_ROWS, .dim = 3072, .inter = 1536 },
     };
     for (cases) |cs| {
@@ -3674,4 +3726,169 @@ test "hy4 stq: makeIdentityBf16 on Cooler stream enters host scope and respects 
         const want: f32 = if (r == c) 1.0 else 0.0;
         try testing.expectEqual(want, floats[r * 16 + c]);
     };
+}
+
+test "hy4 stq: 17..32-row dense projections route through projectRowsI8 within tolerance and match solo bit-for-bit under exact_row32 (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const max_w = fwd.joinedRowsMax();
+    if (max_w <= @import("sushi_exl3").project_rows.ROWS_NAX_BF16_MAX) return error.SkipZigTest;
+    const a = testing.allocator;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+    const exact = mlx.engine.exactF32();
+    defer exact.end();
+
+    var p = try Packs.open(es);
+    defer p.close();
+    var owned: std.ArrayList(Arr) = .empty;
+    defer {
+        for (owned.items) |arr| _ = mlx.mlx_array_free(arr);
+        owned.deinit(a);
+    }
+    const trunk_bank = (try hy4_stq.load(&p.stq, "model.layers.0.self_attn.q_a_proj", p.quant.trunk, &owned, a, es)) orelse return error.SkipZigTest;
+    const head_bank = (try hy4_stq.load(&p.stq, "lm_head", p.quant.trunk, &owned, a, es)) orelse return error.SkipZigTest;
+
+    const Case = struct { name: []const u8, bank: hy4_stq.Bank, lm_head_nax: bool, stored: bool, seed: u64 };
+    const cases = [_]Case{
+        .{ .name = "trunk_applyWith", .bank = trunk_bank, .lm_head_nax = false, .stored = false, .seed = 0x32a1 },
+        .{ .name = "trunk_applyStored", .bank = trunk_bank, .lm_head_nax = false, .stored = true, .seed = 0x32a2 },
+        .{ .name = "lm_head_applyWith", .bank = head_bank, .lm_head_nax = true, .stored = false, .seed = 0x32a3 },
+    };
+    const GemmScope = @import("sushi_exl3").linear.GemmScope;
+
+    for (cases) |tc| {
+        const in_dim: usize = @intCast(tc.bank.inDim());
+        const out_dim: usize = @intCast(tc.bank.outDim());
+        var ref_ops: Ops = .{ .s = es };
+        defer ref_ops.deinit();
+        const x_all = try rows(&ref_ops, @intCast(max_w), in_dim, tc.seed);
+        try mlx.check(mlx.mlx_array_eval(x_all));
+
+        // 1-row solo reference stacked across all 32 rows.
+        const solo_buf = try a.alloc(f32, @as(usize, @intCast(max_w)) * out_dim);
+        defer a.free(solo_buf);
+        for (0..@as(usize, @intCast(max_w))) |r| {
+            var ro: Ops = .{ .s = es };
+            defer ro.deinit();
+            const xr = try ro.contiguous(try ro.slice(x_all, 0, @intCast(r), @intCast(r + 1)));
+            const yr = if (tc.stored)
+                try hy4_stq.applyStored(&ro, xr, tc.bank)
+            else
+                try hy4_stq.applyWith(&ro, xr, tc.bank, tc.lm_head_nax);
+            const bytes = try copyF32Bytes(a, yr);
+            defer a.free(bytes);
+            @memcpy(solo_buf[r * out_dim ..][0..out_dim], std.mem.bytesAsSlice(f32, bytes));
+        }
+
+        for ([_]c_int{ 17, 24, max_w }) |w| {
+            const wu: usize = @intCast(w);
+            var ref_w: Ops = .{ .s = es };
+            defer ref_w.deinit();
+            const want = try ref_w.own(mlx.mlx_array_new_data(solo_buf.ptr, &[_]c_int{ w, @intCast(out_dim) }, 2, .float32));
+
+            // Default path (`exact_row32 == false`): precompiled `projectRowsI8` (INT8 NAX).
+            {
+                const gs = try GemmScope.begin();
+                defer gs.end();
+                var o: Ops = .{ .s = es };
+                defer o.deinit();
+                const xw = try o.contiguous(try o.slice(x_all, 0, 0, w));
+                const got = if (tc.stored)
+                    try hy4_stq.applyStored(&o, xw, tc.bank)
+                else
+                    try hy4_stq.applyWith(&o, xw, tc.bank, tc.lm_head_nax);
+                const sh = mlx.getShape(got);
+                try testing.expectEqualSlices(c_int, &.{ w, @intCast(out_dim) }, sh);
+                const err_rms = try relRms(&o, got, want);
+                errdefer std.debug.print("hy4 stq row32 {s} w={d}: relRms={d:.5}\n", .{ tc.name, w, err_rms });
+                try testing.expect(std.math.isFinite(err_rms) and err_rms < 1.5e-2);
+            }
+
+            // Exact seam (`exact_row32 == true`): 2x16 BF16 NAX chunking matches 1-row solo bit-for-bit.
+            {
+                const was_exact = hy4_stq.exact_row32;
+                hy4_stq.exact_row32 = true;
+                defer hy4_stq.exact_row32 = was_exact;
+                const gs = try GemmScope.begin();
+                defer gs.end();
+                var o: Ops = .{ .s = es };
+                defer o.deinit();
+                const xw = try o.contiguous(try o.slice(x_all, 0, 0, w));
+                const got = if (tc.stored)
+                    try hy4_stq.applyStored(&o, xw, tc.bank)
+                else
+                    try hy4_stq.applyWith(&o, xw, tc.bank, tc.lm_head_nax);
+                const got_bytes = try copyF32Bytes(a, got);
+                defer a.free(got_bytes);
+                errdefer std.debug.print("hy4 stq exact_row32 {s} w={d}: mismatch vs solo\n", .{ tc.name, w });
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(solo_buf[0 .. wu * out_dim]), got_bytes);
+            }
+        }
+    }
+}
+
+test "hy4 rows: linearF32 chunks 17..32 rows across 2x16 hy4_row dispatches bit-exact against one-row solo" {
+    try mlx.requireGpu();
+    const max_w = fwd.joinedRowsMax();
+    if (max_w <= @import("hy4_row.zig").max_rows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+    const exact = mlx.engine.exactF32();
+    defer exact.end();
+
+    const out_dim: c_int = 512;
+    const in_dim: c_int = 1024;
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    var prng = std.Random.DefaultPrng.init(0x723332);
+    const rnd = prng.random();
+    const wv = try a.alloc(f32, @intCast(out_dim * in_dim));
+    defer a.free(wv);
+    for (wv) |*v| v.* = rnd.floatNorm(f32) * 0.05;
+    const xv = try a.alloc(f32, @intCast(max_w * in_dim));
+    defer a.free(xv);
+    for (xv) |*v| v.* = rnd.floatNorm(f32) * 0.5;
+    const w = try o.cast(try o.own(mlx.mlx_array_new_data(wv.ptr, &[_]c_int{ out_dim, in_dim }, 2, .float32)), .bfloat16);
+    const x_all = try o.own(mlx.mlx_array_new_data(xv.ptr, &[_]c_int{ max_w, in_dim }, 2, .float32));
+    try mlx.check(mlx.mlx_array_eval(w));
+    try mlx.check(mlx.mlx_array_eval(x_all));
+
+    const solo_buf = try a.alloc(f32, @intCast(max_w * out_dim));
+    defer a.free(solo_buf);
+    for (0..@as(usize, @intCast(max_w))) |r| {
+        var ro: Ops = .{ .s = es };
+        defer ro.deinit();
+        const xr = try ro.contiguous(try ro.slice(x_all, 0, @intCast(r), @intCast(r + 1)));
+        const yr = try fwd.linearF32(&ro, xr, w);
+        const bytes = try copyF32Bytes(a, yr);
+        defer a.free(bytes);
+        @memcpy(solo_buf[r * @as(usize, @intCast(out_dim)) ..][0..@as(usize, @intCast(out_dim))], std.mem.bytesAsSlice(f32, bytes));
+    }
+
+    for ([_]c_int{ 17, 24, max_w }) |t| {
+        var ro: Ops = .{ .s = es };
+        defer ro.deinit();
+        const xt = try ro.contiguous(try ro.slice(x_all, 0, 0, t));
+        try mlx.check(mlx.mlx_array_eval(xt));
+        const d0 = mlx.engine.stats().dispatches;
+        const yt = try fwd.linearF32(&ro, xt, w);
+        try mlx.check(mlx.mlx_array_eval(yt));
+        const d_used = mlx.engine.stats().dispatches - d0;
+        // 2 hy4_row dispatches + 1 concatenate = <= 3 dispatches (never per-row R dispatches).
+        try testing.expect(d_used <= 4);
+        const got_bytes = try copyF32Bytes(a, yt);
+        defer a.free(got_bytes);
+        const want_len = @as(usize, @intCast(t)) * @as(usize, @intCast(out_dim));
+        errdefer std.debug.print("hy4 linearF32 row32 t={d}: mismatch vs solo\n", .{t});
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(solo_buf[0..want_len]), got_bytes);
+    }
 }

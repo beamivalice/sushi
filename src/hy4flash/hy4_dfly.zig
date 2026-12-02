@@ -242,7 +242,7 @@ pub const Drafter = struct {
         };
     }
 
-    pub const max_batch_slots: usize = @intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX);
+    pub const max_batch_slots: usize = @import("hy4_config.zig").max_concurrent_slots;
 
     /// Batched DFly2 draft across `reqs.len` concurrent requests in ONE joined pass through all 5 DFly2 layers
     /// (reading DFly2 weights once instead of N times) and only `n_use = @min(max_drafts, c.dfly.draft)` steps of the

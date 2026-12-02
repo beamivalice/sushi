@@ -966,9 +966,10 @@ pub const Model = struct {
         };
         if (found != mods) return null;
         const cols = hash.cols();
-        if (total <= 16 and cols <= engram_mod.MAX_COLS) {
+        const max_cache_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
+        if (total <= max_cache_rows and cols <= engram_mod.MAX_COLS) {
             var all_cached = true;
-            var mine_buf: [16 * engram_mod.MAX_COLS]u32 = undefined;
+            var mine_buf: [max_cache_rows * engram_mod.MAX_COLS]u32 = undefined;
             for (0..mods) |mi| {
                 const cache = tables_buf[mi].cache orelse {
                     all_cached = false;

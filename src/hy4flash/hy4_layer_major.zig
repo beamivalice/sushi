@@ -127,22 +127,51 @@ pub fn reserveBytes(c: *const hy4_config.Config, rows: u64, window: u64) u64 {
     return window + layer_state + sumsInFlight(c) + ffnBatchBytes(c) + @import("../bills_policy.zig").BILL_MARGIN_BYTES;
 }
 
+/// Peak simultaneous bytes a dry trace holds on the live Metal pool (each non-external ask rounded up to its
+/// `pool_class` bucket, min 16 KiB): `plan.region.need` packs tightly at 256 B alignment for bump arenas, whereas
+/// layer-major capture runs unplanned on the pool.
+fn tracePoolPeak(t: *const @import("../tensor/plan/plan_trace.zig").Trace) u64 {
+    const pool_class = @import("../tensor/pool_class.zig");
+    var live: u64 = 0;
+    var peak: u64 = 0;
+    for (t.events) |ev| switch (ev) {
+        .ask => |ref| {
+            const ak = t.asks[ref];
+            if (!ak.external) {
+                live +|= pool_class.poolBytes(@intCast(ak.bytes));
+                peak = @max(peak, live);
+            }
+        },
+        .free => |ref| {
+            const ak = t.asks[ref];
+            if (!ak.external) live -|= pool_class.poolBytes(@intCast(ak.bytes));
+        },
+        .wait => {},
+    };
+    return peak;
+}
+
 /// What the forwards of a window of `rows` tokens ask past its state, at BF16 KV, measured on the loaded model dry
 /// (D104): the capture runs the window in pieces of `chunk` rows (`runBatch`), each after the ones before it, so the
-/// most the recordings of those pieces hold at once (`plan.region.need`).
+/// most the recordings of those pieces hold at once (`plan.region.need`, or `tracePoolPeak` where pool-class page
+/// rounding exceeds tight 256 B packing).
 pub fn windowBytes(m: *hy4_model.Model, gpa: std.mem.Allocator, rows: u64, chunk: u64) !u64 {
     const hy4_plan = @import("hy4_plan.zig");
     const plan = @import("../tensor/plan/plan_api.zig");
     // A piece of a few rows takes the wide hyper-connection pipelines, which a dry recording needs latched (D20).
     try m.probeWide();
     var most: plan.region.Need = .{};
+    var peak_pool: u64 = 0;
     var at: u64 = 0;
     while (at < rows) : (at += chunk) {
         var passes = try hy4_plan.recordChecked(m, gpa, .{ .rows = @intCast(@min(chunk, rows - at)), .readout = .none, .keep_hidden = false, .kv = .dense, .n = @intCast(at), .phase = .wide }, @intCast(rows));
         defer passes.deinit();
-        for (passes.traces) |*t| most = most.max(try plan.region.need(gpa, t, plan.region.default_alignment));
+        for (passes.traces) |*t| {
+            most = most.max(try plan.region.need(gpa, t, plan.region.default_alignment));
+            peak_pool = @max(peak_pool, tracePoolPeak(t));
+        }
     }
-    return most.scratch +| most.host;
+    return @max(most.scratch +| most.host, peak_pool);
 }
 
 /// The cheapest budget the streamed load accepts: what stays resident, the all-experts union a batch pins, one token's
