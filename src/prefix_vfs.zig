@@ -470,6 +470,13 @@ fn punchHole(f: File, off: u64, len: u64) std.posix.E {
     return std.posix.errno(std.c.fcntl(f.handle, std.c.F.PUNCHHOLE, &ph));
 }
 
+/// Rate-limit failure warnings: log on the first failure, powers of two up to 1024, then every 1024th.
+fn shouldWarnFailure(count: u64) bool {
+    if (count == 0) return false;
+    if (count <= 1024) return (count & (count - 1)) == 0;
+    return count % 1024 == 0;
+}
+
 // ---------------------------------------------------------------- the VFS
 
 pub const Vfs = struct {
@@ -512,10 +519,23 @@ pub const Vfs = struct {
     holes: std.ArrayList(Hole) = .empty,
     /// The volume refused a punch: from then on a dead byte goes only with its pack.
     holes_refused: bool = false,
+    /// Compaction failures observed in auto-compaction and explicit `compact` calls.
+    compact_failures: std.atomic.Value(u64) = .init(0),
+    /// Pack unlink failures in `dropPack` and recovery stray-pack cleanup (excluding `FileNotFound`).
+    pack_delete_failures: std.atomic.Value(u64) = .init(0),
+    /// Set once a failed `commit` also fails to roll back the journal (`setLength`): all subsequent writes
+    /// immediately return `error.VfsBroken`.
+    broken: std.atomic.Value(bool) = .init(false),
     /// Test seam: the next step the gate names waits there until the test opens it.
     gate: if (builtin.is_test) ?*Gate else void = if (builtin.is_test) null else {},
     /// Test seam: `reclaim` stops after this many punches, as a crash between two of them would.
     punch_limit: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {},
+    /// Test seam: fail the next `apply` call inside `commit` with `error.OutOfMemory`.
+    fail_apply_once: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    /// Test seam: fail journal rollback `setLength` in `commit` with `error.InputOutput`.
+    fail_rollback_set_length: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    /// Test seam: fail file writes whose path contains this substring with `error.NoSpaceLeft`.
+    fail_write_substr: if (builtin.is_test) ?[]const u8 else void = if (builtin.is_test) null else {},
 
     pub fn open(allocator: Allocator, io: std.Io, root: []const u8, opts: Options) !*Vfs {
         const packs_path = try std.fmt.allocPrint(allocator, "{s}/v/packs", .{root});
@@ -647,6 +667,8 @@ pub const Vfs = struct {
     pub fn hold(self: *Vfs, path: []const u8, mode: HoldMode, payload: OwnedPayload) !Ticket {
         errdefer payload.deinit(self.allocator);
         if (self.opts.read_only) return error.AccessDenied;
+        if (self.isBroken()) return error.VfsBroken;
+        try self.checkInjectedWriteFail(path);
         const c = try split(path);
         if (c.n == 0) return error.InvalidPath;
         const a = self.allocator;
@@ -660,6 +682,7 @@ pub const Vfs = struct {
         held.appendAssumeCapacity(payload);
         self.lock();
         defer self.unlock();
+        if (self.isBroken()) return error.VfsBroken;
         const id = self.next_ticket;
         try self.tickets.put(a, id, .{ .path = owned, .mode = switch (mode) {
             .create => .create,
@@ -678,6 +701,10 @@ pub const Vfs = struct {
         for (payload.segments) |sg| size += sg.bytes.len;
         self.lock();
         defer self.unlock();
+        if (self.isBroken()) {
+            payload.deinit(a);
+            return error.VfsBroken;
+        }
         const st = self.tickets.getPtr(id) orelse {
             payload.deinit(a);
             return 0;
@@ -693,6 +720,10 @@ pub const Vfs = struct {
     pub fn hashBlocks(self: *Vfs, id: u64) !void {
         const a = self.allocator;
         self.lock();
+        if (self.isBroken()) {
+            self.unlock();
+            return error.VfsBroken;
+        }
         const st0 = self.tickets.getPtr(id) orelse {
             self.unlock();
             return error.UnknownTicket;
@@ -718,6 +749,7 @@ pub const Vfs = struct {
         for (payload.segments, addrs) |sg, *ad| ad.* = addrOf(sg.bytes);
         self.lock();
         defer self.unlock();
+        if (self.isBroken()) return error.VfsBroken;
         const st = self.tickets.getPtr(id) orelse return error.UnknownTicket;
         st.hashed = .{ .payload = payload, .addrs = addrs };
     }
@@ -729,6 +761,7 @@ pub const Vfs = struct {
         const a = self.allocator;
         self.lock();
         defer self.unlock();
+        if (self.isBroken()) return error.VfsBroken;
         const st = self.tickets.getPtr(id) orelse return error.UnknownTicket;
         if (st.fill != null) return error.NotFilled;
         // A ticket staged with its bytes (`stage*`) appended them then; they count where it lands.
@@ -783,6 +816,10 @@ pub const Vfs = struct {
     pub fn fillBlocks(self: *Vfs, id: u64) !void {
         const a = self.allocator;
         self.lock();
+        if (self.isBroken()) {
+            self.unlock();
+            return error.VfsBroken;
+        }
         const st0 = self.tickets.getPtr(id) orelse {
             self.unlock();
             return error.UnknownTicket;
@@ -830,6 +867,10 @@ pub const Vfs = struct {
         if (failed) |e| {
             self.unplace(fill.slots);
             return e;
+        }
+        if (self.isBroken()) {
+            self.unplace(fill.slots);
+            return error.VfsBroken;
         }
         const st = self.tickets.getPtr(id) orelse {
             self.unplace(fill.slots);
@@ -911,6 +952,7 @@ pub const Vfs = struct {
     pub fn journalRecord(self: *Vfs, id: u64) !u64 {
         self.lock();
         errdefer self.unlock();
+        if (self.isBroken()) return error.VfsBroken;
         const st = self.tickets.getPtr(id) orelse return error.UnknownTicket;
         if (st.held.items.len != 0 or st.hashed != null) return error.NotAppended;
         if (st.fill != null) return error.NotFilled;
@@ -1024,9 +1066,7 @@ pub const Vfs = struct {
         defer arena.deinit();
         var st = self.tickets.fetchRemove(id).?.value;
         self.applyPrepared(p.rec, p.prep);
-        if (self.journal_len >= @max(self.opts.compact_min_bytes, 2 * self.snapshot_len)) {
-            self.compactLocked() catch {};
-        }
+        self.autoCompactLocked();
         self.releaseAll(st.exts);
         self.allocator.free(st.path);
         self.allocator.free(st.exts);
@@ -1079,6 +1119,8 @@ pub const Vfs = struct {
         if (self.opts.read_only) return error.AccessDenied;
         self.lock();
         defer self.unlock();
+        if (self.isBroken()) return error.VfsBroken;
+        try self.checkInjectedWriteFail(path);
         const vn = try self.fileAt(path);
         if (bytes.len == 0) return;
         try self.splice(path, vn, off, bytes);
@@ -1088,6 +1130,8 @@ pub const Vfs = struct {
         if (self.opts.read_only) return error.AccessDenied;
         self.lock();
         defer self.unlock();
+        if (self.isBroken()) return error.VfsBroken;
+        try self.checkInjectedWriteFail(path);
         const a = self.allocator;
         const vn = try self.fileAt(path);
         if (len == vn.size) return;
@@ -1304,6 +1348,7 @@ pub const Vfs = struct {
     pub fn link(self: *Vfs, from: []const u8, to: []const u8) !void {
         self.lock();
         defer self.unlock();
+        if (self.isBroken()) return error.VfsBroken;
         const cf = try split(from);
         const ct = try split(to);
         const src = try self.find(cf.slice()) orelse return error.FileNotFound;
@@ -1322,6 +1367,7 @@ pub const Vfs = struct {
     pub fn unlink(self: *Vfs, path: []const u8) !void {
         self.lock();
         defer self.unlock();
+        if (self.isBroken()) return error.VfsBroken;
         const c = try split(path);
         const node = try self.find(c.slice()) orelse return error.FileNotFound;
         if (node == .dir) return error.IsDir;
@@ -1333,6 +1379,7 @@ pub const Vfs = struct {
     pub fn rename(self: *Vfs, from: []const u8, to: []const u8) !void {
         self.lock();
         defer self.unlock();
+        if (self.isBroken()) return error.VfsBroken;
         const cf = try split(from);
         const ct = try split(to);
         if (cf.n == 0 or ct.n == 0) return error.InvalidPath;
@@ -1360,6 +1407,7 @@ pub const Vfs = struct {
     pub fn mkdirp(self: *Vfs, path: []const u8) !void {
         self.lock();
         defer self.unlock();
+        if (self.isBroken()) return error.VfsBroken;
         const c = try split(path);
         var cur = self.root;
         for (0..c.n) |i| {
@@ -1381,6 +1429,7 @@ pub const Vfs = struct {
     pub fn mkdirExclusive(self: *Vfs, path: []const u8) !void {
         self.lock();
         defer self.unlock();
+        if (self.isBroken()) return error.VfsBroken;
         const c = try split(path);
         if (c.n == 0) return error.PathAlreadyExists;
         const at = try self.parentOf(c.slice());
@@ -1394,6 +1443,7 @@ pub const Vfs = struct {
     pub fn deleteTree(self: *Vfs, path: []const u8) !void {
         self.lock();
         defer self.unlock();
+        if (self.isBroken()) return error.VfsBroken;
         const c = try split(path);
         if (c.n == 0) return error.InvalidPath;
         _ = (try self.find(c.slice())) orelse return;
@@ -1445,6 +1495,7 @@ pub const Vfs = struct {
         if (self.opts.read_only) return error.AccessDenied;
         self.lock();
         defer self.unlock();
+        if (self.isBroken()) return error.VfsBroken;
         const c = try split(path);
         const node = try self.find(c.slice()) orelse return error.FileNotFound;
         if (node == .dir) return;
@@ -1526,6 +1577,7 @@ pub const Vfs = struct {
         if (self.opts.read_only) return 0;
         self.lock();
         defer self.unlock();
+        if (self.isBroken()) return 0;
         var freed: u64 = 0;
         var done: usize = 0;
         for (self.holes.items) |h| {
@@ -1620,17 +1672,88 @@ pub const Vfs = struct {
         return self.kind_stats[@intFromEnum(kind)];
     }
 
+    pub fn compactFailures(self: *const Vfs) u64 {
+        return self.compact_failures.load(.monotonic);
+    }
+
+    pub fn packDeleteFailures(self: *const Vfs) u64 {
+        return self.pack_delete_failures.load(.monotonic);
+    }
+
+    pub fn isBroken(self: *const Vfs) bool {
+        return self.broken.load(.acquire);
+    }
+
+    fn checkInjectedWriteFail(self: *const Vfs, path: []const u8) !void {
+        if (builtin.is_test) {
+            if (self.fail_write_substr) |sub| {
+                if (std.mem.indexOf(u8, path, sub) != null) return error.NoSpaceLeft;
+            }
+        }
+    }
+
+    fn recordCompactFailure(self: *Vfs, err: anyerror) void {
+        const n = self.compact_failures.fetchAdd(1, .monotonic) + 1;
+        if (shouldWarnFailure(n)) {
+            log.warn("  [disk-cache] journal compaction failed ({s}, failures={d}, journal={d} B)\n", .{
+                @errorName(err),
+                n,
+                self.journal_len,
+            });
+        }
+    }
+
+    fn autoCompactLocked(self: *Vfs) void {
+        if (self.journal_len < @max(self.opts.compact_min_bytes, 2 * self.snapshot_len)) return;
+        // A failed compaction leaves the old snapshot and the journal intact; the next commit retries.
+        self.compactLocked() catch |err| self.recordCompactFailure(err);
+    }
+
+    fn deletePackFile(self: *Vfs, id: u32, reason: []const u8) void {
+        var name_buf: [32]u8 = undefined;
+        const name = packName(&name_buf, id);
+        self.vdir.deleteFile(self.io, name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => {
+                const n = self.pack_delete_failures.fetchAdd(1, .monotonic) + 1;
+                if (shouldWarnFailure(n)) {
+                    log.warn("  [disk-cache] deleting {s} pack {s} failed ({s}, failures={d})\n", .{
+                        reason,
+                        name,
+                        @errorName(err),
+                        n,
+                    });
+                }
+            },
+        };
+    }
+
+    fn markBroken(self: *Vfs, rb_err: anyerror, apply_err: anyerror) void {
+        if (!self.broken.swap(true, .acq_rel)) {
+            log.warn("  [disk-cache] VFS marked broken after failed journal rollback ({s} while unwinding {s}): subsequent writes disabled\n", .{
+                @errorName(rb_err),
+                @errorName(apply_err),
+            });
+        }
+    }
+
     /// Folds the journal into a fresh snapshot, atomically.
     pub fn compact(self: *Vfs) !void {
+        if (self.opts.read_only) return error.AccessDenied;
         self.lock();
         defer self.unlock();
-        try self.compactLocked();
+        self.compactLocked() catch |err| {
+            if (err != error.AccessDenied and err != error.VfsBroken) self.recordCompactFailure(err);
+            return err;
+        };
     }
 
     // ------------------------------------------------------------ staging and blocks
 
     fn stageImpl(self: *Vfs, path: []const u8, mode: Mode, p: Payload) !Ticket {
         if (self.opts.read_only) return error.AccessDenied;
+        if (self.isBroken()) return error.VfsBroken;
+        try self.checkInjectedWriteFail(path);
         const c = try split(path);
         if (c.n == 0) return error.InvalidPath;
         const a = self.allocator;
@@ -1640,6 +1763,7 @@ pub const Vfs = struct {
 
         self.lock();
         defer self.unlock();
+        if (self.isBroken()) return error.VfsBroken;
         const fresh = try self.internLocked(p.kind, p.segments, addrs);
         errdefer {
             self.releaseAll(fresh.exts);
@@ -1659,6 +1783,7 @@ pub const Vfs = struct {
 
     /// One pinned extent per non-empty segment: an existing block is shared, a new one is appended to the pack.
     fn internLocked(self: *Vfs, kind: Kind, segs: []const Segment, addrs: []const Addr) !Interned {
+        if (self.isBroken()) return error.VfsBroken;
         const a = self.allocator;
         var exts: std.ArrayList(Ext) = .empty;
         errdefer {
@@ -1885,8 +2010,7 @@ pub const Vfs = struct {
                 } else sl.dropped = true;
             };
         }
-        var name_buf: [32]u8 = undefined;
-        self.vdir.deleteFile(self.io, packName(&name_buf, id)) catch {};
+        if (kv.value.on_disk) self.deletePackFile(id, "dead");
         if (self.active == id) self.active = null;
     }
 
@@ -2129,14 +2253,23 @@ pub const Vfs = struct {
 
     // ------------------------------------------------------------ journal
 
+    fn rollbackJournalLength(self: *Vfs, prev_len: u64) !void {
+        if (builtin.is_test and self.fail_rollback_set_length) return error.InputOutput;
+        try self.journal.setLength(self.io, prev_len);
+    }
+
     /// Journals `rec`, applies it, and compacts when the journal has outgrown the snapshot.
     fn commit(self: *Vfs, rec: Rec) !u64 {
+        if (self.isBroken()) return error.VfsBroken;
         const prev_len = self.journal_len;
         const prev_seq = self.seq;
         const n = try self.journalAppend(rec);
         self.settle(rec) catch |err| {
             // Roll back the appended journal frame so memory and journal stay in sync on OOM/error.
-            self.journal.setLength(self.io, prev_len) catch {};
+            self.rollbackJournalLength(prev_len) catch |rb_err| {
+                self.markBroken(rb_err, err);
+                return err;
+            };
             self.journal_len = prev_len;
             self.seq = prev_seq;
             return err;
@@ -2146,6 +2279,7 @@ pub const Vfs = struct {
 
     fn journalAppend(self: *Vfs, rec: Rec) !u64 {
         if (self.opts.read_only) return error.AccessDenied;
+        if (self.isBroken()) return error.VfsBroken;
         var e: Enc = .{ .a = self.allocator, .list = self.scratch };
         defer {
             self.scratch = e.list;
@@ -2163,13 +2297,14 @@ pub const Vfs = struct {
     /// Applies a journaled record, then folds the journal into the snapshot if it has outgrown it.
     fn settle(self: *Vfs, rec: Rec) !void {
         try self.apply(rec);
-        if (self.journal_len >= @max(self.opts.compact_min_bytes, 2 * self.snapshot_len)) {
-            // A failed compaction leaves the old snapshot and the journal intact; the next commit retries.
-            self.compactLocked() catch {};
-        }
+        self.autoCompactLocked();
     }
 
     fn apply(self: *Vfs, rec: Rec) !void {
+        if (builtin.is_test and self.fail_apply_once) {
+            self.fail_apply_once = false;
+            return error.OutOfMemory;
+        }
         const a = self.allocator;
         switch (rec) {
             .mkdir => |m| {
@@ -2380,6 +2515,7 @@ pub const Vfs = struct {
 
     fn compactLocked(self: *Vfs) !void {
         if (self.opts.read_only) return error.AccessDenied;
+        if (self.isBroken()) return error.VfsBroken;
         const a = self.allocator;
         var e: Enc = .{ .a = a };
         defer e.list.deinit(a);
@@ -2572,8 +2708,7 @@ pub const Vfs = struct {
         }
         if (ro) return;
         for (stray.items) |id| {
-            var name_buf: [32]u8 = undefined;
-            self.vdir.deleteFile(self.io, packName(&name_buf, id)) catch {};
+            self.deletePackFile(id, "stray");
             self.next_pack = @max(self.next_pack, id +| 1);
         }
         var dead: std.ArrayList(u32) = .empty;
@@ -4597,4 +4732,413 @@ test "prefix_vfs: OOM during journalRecord or commit leaves journal and in-memor
     defer v2.close();
     try testing.expect(v2.stat("x") != null);
     try testing.expect(v2.stat("y") == null);
+}
+
+test "prefix_vfs: compaction failures in publishTicket and settle increment compact_failures cleanly" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+
+    const v = try openAt(&env, .{ .compact_min_bytes = 1 });
+    defer v.close();
+    try testing.expectEqual(@as(u64, 0), v.compactFailures());
+
+    // Block `snapshot.tmp` creation with a directory so `compactLocked` fails with a real OS error (`error.IsDir`).
+    const blocker = try env.path("vfs/v/snapshot.tmp", .{});
+    defer ta.free(blocker);
+    try io_util.makeDirPath(tio, blocker);
+    var blocker_removed = false;
+    defer if (!blocker_removed) {
+        if (Dir.openDirAbsolute(tio, std.fs.path.dirname(blocker).?, .{})) |d| {
+            var vdir = d;
+            defer vdir.close(tio);
+            vdir.deleteTree(tio, "snapshot.tmp") catch {};
+        } else |_| {}
+    };
+
+    // 1) `settle` auto-compaction path (`mkdirp` -> `commit` -> `settle` -> `compactLocked`).
+    try v.mkdirp("d1");
+    try testing.expectEqual(@as(u64, 1), v.compactFailures());
+    try testing.expect(v.journal_len > 0);
+
+    // 2) `publishTicket` auto-compaction path (`create` -> `publish` -> `publishTicket` -> `compactLocked`).
+    const payload = try blob(512, 81);
+    defer ta.free(payload);
+    _ = try v.create("d1/f", onePayload(.kv, payload));
+    try testing.expectEqual(@as(u64, 2), v.compactFailures());
+    try testing.expect(v.journal_len > 0);
+
+    // Removing the blocker allows the next auto-compaction to succeed without incrementing failures further.
+    {
+        var vdir = try Dir.openDirAbsolute(tio, std.fs.path.dirname(blocker).?, .{});
+        defer vdir.close(tio);
+        try vdir.deleteTree(tio, "snapshot.tmp");
+        blocker_removed = true;
+    }
+    try v.mkdirp("d2");
+    try testing.expectEqual(@as(u64, 2), v.compactFailures());
+    try testing.expectEqual(@as(u64, 0), v.journal_len);
+
+    // Rate-limit helper logs on failure 1, powers of two up to 1024, then every 1024th.
+    try testing.expect(!shouldWarnFailure(0));
+    try testing.expect(shouldWarnFailure(1));
+    try testing.expect(shouldWarnFailure(2));
+    try testing.expect(!shouldWarnFailure(3));
+    try testing.expect(shouldWarnFailure(4));
+    try testing.expect(shouldWarnFailure(1024));
+    try testing.expect(!shouldWarnFailure(1025));
+    try testing.expect(shouldWarnFailure(2048));
+}
+
+test "prefix_vfs: pack delete failures in dropPack and stray recovery increment pack_delete_failures" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+
+    const packs_dir = try env.path("vfs/v/packs", .{});
+    defer ta.free(packs_dir);
+    var packs_z_buf: [Dir.max_path_bytes + 1]u8 = undefined;
+    @memcpy(packs_z_buf[0..packs_dir.len], packs_dir);
+    packs_z_buf[packs_dir.len] = 0;
+    const packs_z: [*:0]const u8 = @ptrCast(&packs_z_buf);
+    defer _ = std.c.chmod(packs_z, 0o700);
+
+    // 1) `dropPack` delete failure when `packs/` denies unlink.
+    {
+        const v = try openAt(&env, .{});
+        defer v.close();
+        const data = try blob(4096, 82);
+        defer ta.free(data);
+        _ = try v.create("a", onePayload(.kv, data));
+        try testing.expectEqual(@as(u64, 0), v.packDeleteFailures());
+        try testing.expectEqual(@as(c_int, 0), std.c.chmod(packs_z, 0o500));
+        try v.unlink("a");
+        try testing.expectEqual(@as(u64, 1), v.packDeleteFailures());
+        _ = std.c.chmod(packs_z, 0o700);
+    }
+
+    // 2) `attachPacks` stray pack cleanup delete failure on open.
+    {
+        var pdir = try Dir.openDirAbsolute(tio, packs_dir, .{});
+        defer pdir.close(tio);
+        try pdir.writeFile(tio, .{ .sub_path = "99.pack", .data = "stray" });
+    }
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(packs_z, 0o500));
+    {
+        const v2 = try openAt(&env, .{});
+        defer v2.close();
+        try testing.expect(v2.packDeleteFailures() >= 1);
+    }
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(packs_z, 0o700));
+
+    // 3) Clean reopen deletes stray packs with 0 pack delete failures (and ignores already-deleted dead packs).
+    {
+        const v3 = try openAt(&env, .{});
+        defer v3.close();
+        try testing.expectEqual(@as(u64, 0), v3.packDeleteFailures());
+        try testing.expectEqual(@as(usize, 0), try packCount(&env));
+    }
+}
+
+test "prefix_vfs: failed apply with failed rollback setLength marks VFS broken and rejects subsequent commits with VfsBroken" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+
+    const v = try openAt(&env, .{});
+    defer v.close();
+    const ok_bytes = try blob(2048, 83);
+    defer ta.free(ok_bytes);
+    _ = try v.create("ok", onePayload(.kv, ok_bytes));
+
+    // Part 1: apply fails, rollback `setLength` SUCCEEDS -> VFS stays healthy and subsequent commits work.
+    const len_before = v.journal_len;
+    v.fail_apply_once = true;
+    try testing.expectError(error.OutOfMemory, v.mkdirp("rolled_back"));
+    try testing.expect(!v.isBroken());
+    try testing.expect(v.stat("rolled_back") == null);
+    try testing.expectEqual(len_before, v.journal_len);
+    try v.mkdirp("after_ok");
+    try testing.expect(v.stat("after_ok") != null);
+
+    // Part 2: apply fails AND rollback `setLength` fails -> VFS is marked broken and all subsequent writes return VfsBroken.
+    v.fail_apply_once = true;
+    v.fail_rollback_set_length = true;
+    try testing.expectError(error.OutOfMemory, v.mkdirp("doomed"));
+    try testing.expect(v.isBroken());
+    try testing.expect(v.stat("doomed") == null);
+
+    try testing.expectError(error.VfsBroken, v.mkdirp("next"));
+    try testing.expectError(error.VfsBroken, v.mkdirExclusive("next2"));
+    try testing.expectError(error.VfsBroken, v.create("f", onePayload(.kv, ok_bytes)));
+    try testing.expectError(error.VfsBroken, v.replace("ok", onePayload(.kv, ok_bytes)));
+    try testing.expectError(error.VfsBroken, v.writeBytes("w", .meta, ok_bytes));
+    try testing.expectError(error.VfsBroken, v.appendBytes("ok", 0, "abc"));
+    try testing.expectError(error.VfsBroken, v.setLength("ok", 16));
+    try testing.expectError(error.VfsBroken, v.link("ok", "ok_link"));
+    try testing.expectError(error.VfsBroken, v.unlink("ok"));
+    try testing.expectError(error.VfsBroken, v.rename("ok", "ok_moved"));
+    try testing.expectError(error.VfsBroken, v.deleteTree("after_ok"));
+    try testing.expectError(error.VfsBroken, v.touch("ok", v.nowNs()));
+    try testing.expectError(error.VfsBroken, v.compact());
+    {
+        const seg_copy = try ta.dupe(u8, "held");
+        const segs = try ta.alloc(Segment, 1);
+        segs[0] = .{ .bytes = seg_copy };
+        try testing.expectError(error.VfsBroken, v.hold("h", .replace, .{ .kind = .meta, .segments = segs }));
+    }
+    try testing.expectEqual(@as(u64, 0), v.reclaim());
+
+    // Existing committed data remains readable while writes stay disabled.
+    const got = try v.readBytes(ta, "ok");
+    defer ta.free(got);
+    try testing.expectEqualSlices(u8, ok_bytes, got);
+}
+
+test "prefix_vfs: concurrent mutators racing markBroken see VfsBroken under lock without writing packs or punching holes" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+
+    const v = try openAt(&env, .{});
+    defer v.close();
+
+    try v.mkdirp("existing_dir");
+    const ok_bytes = try blob(4096, 91);
+    defer ta.free(ok_bytes);
+    _ = try v.create("ok", onePayload(.kv, ok_bytes));
+
+    // Queue at least one whole punchable dead page so a raced `reclaim()` would punch if not gated under lock.
+    const dead_bytes = try blob(65536, 92);
+    defer ta.free(dead_bytes);
+    const keep_bytes = try blob(4096, 93);
+    defer ta.free(keep_bytes);
+    _ = try v.create("dead", onePayload(.kv, dead_bytes));
+    _ = try v.create("keep", onePayload(.kv, keep_bytes));
+    try v.unlink("dead");
+    try testing.expect(v.holes.items.len > 0);
+
+    // Hold two live tickets: one for `holdPart` and one parked in unlocked `hashBlocks` via `Gate`.
+    const t_part = blk: {
+        const seg_copy = try ta.dupe(u8, "part0");
+        errdefer ta.free(seg_copy);
+        const segs = try ta.alloc(Segment, 1);
+        errdefer ta.free(segs);
+        segs[0] = .{ .bytes = seg_copy };
+        break :blk try v.hold("held_target", .create, .{ .kind = .meta, .segments = segs });
+    };
+    defer v.abortTicket(t_part.id);
+
+    const t_hash = blk: {
+        const seg_copy = try ta.dupe(u8, "hash_target_bytes");
+        errdefer ta.free(seg_copy);
+        const segs = try ta.alloc(Segment, 1);
+        errdefer ta.free(segs);
+        segs[0] = .{ .bytes = seg_copy };
+        break :blk try v.hold("hash_target", .create, .{ .kind = .meta, .segments = segs });
+    };
+    defer v.abortTicket(t_hash.id);
+
+    const fresh_stage = try blob(4096, 94);
+    defer ta.free(fresh_stage);
+    const fresh_append = try blob(2048, 95);
+    defer ta.free(fresh_append);
+
+    const owned_hold = blk: {
+        const seg_copy = try ta.dupe(u8, "raced_hold_bytes");
+        errdefer ta.free(seg_copy);
+        const segs = try ta.alloc(Segment, 1);
+        errdefer ta.free(segs);
+        segs[0] = .{ .bytes = seg_copy };
+        break :blk OwnedPayload{ .kind = .meta, .segments = segs };
+    };
+    const owned_part = blk: {
+        const seg_copy = try ta.dupe(u8, "raced_part_bytes");
+        errdefer ta.free(seg_copy);
+        const segs = try ta.alloc(Segment, 1);
+        errdefer ta.free(segs);
+        segs[0] = .{ .bytes = seg_copy };
+        break :blk OwnedPayload{ .kind = .meta, .segments = segs };
+    };
+
+    const packTotal = struct {
+        fn run(vfs: *Vfs) u64 {
+            var total: u64 = 0;
+            var it = vfs.packs.valueIterator();
+            while (it.next()) |p| total += p.size;
+            return total;
+        }
+    }.run;
+
+    const blocks_before = v.blocks.count();
+    const holes_before = v.holes.items.len;
+    const tickets_before = v.tickets.count();
+    const pack_bytes_before = packTotal(v);
+
+    const Shared = struct {
+        v: *Vfs,
+        started: std.atomic.Value(usize) = .init(0),
+        fresh_stage: []const u8,
+        fresh_append: []const u8,
+        ok_len: u64,
+        part_ticket: u64,
+        hash_ticket: u64,
+        owned_hold: OwnedPayload,
+        owned_part: OwnedPayload,
+
+        res_stage: anyerror!Ticket = error.Unexpected,
+        res_reclaim: u64 = std.math.maxInt(u64),
+        res_hold: anyerror!Ticket = error.Unexpected,
+        res_hold_part: anyerror!u64 = error.Unexpected,
+        res_hash: anyerror!void = error.Unexpected,
+        res_append: anyerror!void = error.Unexpected,
+        res_set_len: anyerror!void = error.Unexpected,
+        res_mkdirp: anyerror!void = error.Unexpected,
+        res_deltree: anyerror!void = error.Unexpected,
+        res_rename: anyerror!void = error.Unexpected,
+        res_touch: anyerror!void = error.Unexpected,
+        res_link: anyerror!void = error.Unexpected,
+        res_unlink: anyerror!void = error.Unexpected,
+        res_mkdir_excl: anyerror!void = error.Unexpected,
+
+        fn wStage(s: *@This()) void {
+            _ = s.started.fetchAdd(1, .release);
+            s.res_stage = s.v.stageCreate("raced_stage", onePayload(.kv, s.fresh_stage));
+        }
+        fn wReclaim(s: *@This()) void {
+            _ = s.started.fetchAdd(1, .release);
+            s.res_reclaim = s.v.reclaim();
+        }
+        fn wHold(s: *@This()) void {
+            _ = s.started.fetchAdd(1, .release);
+            s.res_hold = s.v.hold("raced_hold", .create, s.owned_hold);
+        }
+        fn wHoldPart(s: *@This()) void {
+            _ = s.started.fetchAdd(1, .release);
+            s.res_hold_part = s.v.holdPart(s.part_ticket, s.owned_part);
+        }
+        fn wHash(s: *@This()) void {
+            s.res_hash = s.v.hashBlocks(s.hash_ticket);
+        }
+        fn wAppend(s: *@This()) void {
+            _ = s.started.fetchAdd(1, .release);
+            s.res_append = s.v.appendBytes("ok", 0, s.fresh_append);
+        }
+        fn wSetLen(s: *@This()) void {
+            _ = s.started.fetchAdd(1, .release);
+            s.res_set_len = s.v.setLength("ok", s.ok_len);
+        }
+        fn wMkdirp(s: *@This()) void {
+            _ = s.started.fetchAdd(1, .release);
+            s.res_mkdirp = s.v.mkdirp("existing_dir");
+        }
+        fn wDeltree(s: *@This()) void {
+            _ = s.started.fetchAdd(1, .release);
+            s.res_deltree = s.v.deleteTree("missing");
+        }
+        fn wRename(s: *@This()) void {
+            _ = s.started.fetchAdd(1, .release);
+            s.res_rename = s.v.rename("ok", "ok");
+        }
+        fn wTouch(s: *@This()) void {
+            _ = s.started.fetchAdd(1, .release);
+            s.res_touch = s.v.touch("existing_dir", 12345);
+        }
+        fn wLink(s: *@This()) void {
+            _ = s.started.fetchAdd(1, .release);
+            s.res_link = s.v.link("missing", "raced_link");
+        }
+        fn wUnlink(s: *@This()) void {
+            _ = s.started.fetchAdd(1, .release);
+            s.res_unlink = s.v.unlink("existing_dir");
+        }
+        fn wMkdirExcl(s: *@This()) void {
+            _ = s.started.fetchAdd(1, .release);
+            s.res_mkdir_excl = s.v.mkdirExclusive("existing_dir");
+        }
+    };
+
+    var sh: Shared = .{
+        .v = v,
+        .fresh_stage = fresh_stage,
+        .fresh_append = fresh_append,
+        .ok_len = ok_bytes.len,
+        .part_ticket = t_part.id,
+        .hash_ticket = t_hash.id,
+        .owned_hold = owned_hold,
+        .owned_part = owned_part,
+    };
+
+    // Park `hashBlocks` inside its unlocked hashing phase before acquiring `v.lock()`.
+    var hash_gate: Gate = .{ .at = .hash };
+    v.gate = &hash_gate;
+    const hash_thread = try std.Thread.spawn(.{}, Shared.wHash, .{&sh});
+    while (!hash_gate.entered.load(.acquire)) {
+        std.Io.sleep(tio, .fromMilliseconds(1), .real) catch {};
+    }
+
+    // Hold the VFS lock so every spawned worker passes any unlocked `isBroken()` pre-check and blocks on `v.lock()`.
+    v.lock();
+    var locked = true;
+    defer if (locked) v.unlock();
+    hash_gate.open.store(true, .release);
+
+    const threads = [_]std.Thread{
+        try std.Thread.spawn(.{}, Shared.wStage, .{&sh}),
+        try std.Thread.spawn(.{}, Shared.wReclaim, .{&sh}),
+        try std.Thread.spawn(.{}, Shared.wHold, .{&sh}),
+        try std.Thread.spawn(.{}, Shared.wHoldPart, .{&sh}),
+        try std.Thread.spawn(.{}, Shared.wAppend, .{&sh}),
+        try std.Thread.spawn(.{}, Shared.wSetLen, .{&sh}),
+        try std.Thread.spawn(.{}, Shared.wMkdirp, .{&sh}),
+        try std.Thread.spawn(.{}, Shared.wDeltree, .{&sh}),
+        try std.Thread.spawn(.{}, Shared.wRename, .{&sh}),
+        try std.Thread.spawn(.{}, Shared.wTouch, .{&sh}),
+        try std.Thread.spawn(.{}, Shared.wLink, .{&sh}),
+        try std.Thread.spawn(.{}, Shared.wUnlink, .{&sh}),
+        try std.Thread.spawn(.{}, Shared.wMkdirExcl, .{&sh}),
+    };
+
+    while (sh.started.load(.acquire) < threads.len) {
+        std.Io.sleep(tio, .fromMilliseconds(1), .real) catch {};
+    }
+    // Give workers time to complete unlocked pre-work (hashing/allocs) and park on `v.mutex`.
+    std.Io.sleep(tio, .fromMilliseconds(20), .real) catch {};
+
+    // Trigger failed apply + failed rollback `setLength` while holding `v.lock()` -> marks VFS broken.
+    v.fail_apply_once = true;
+    v.fail_rollback_set_length = true;
+    try testing.expectError(error.OutOfMemory, v.commit(.{ .mkdir = .{ .path = "doomed", .ino = v.next_ino } }));
+    try testing.expect(v.isBroken());
+
+    v.unlock();
+    locked = false;
+
+    hash_thread.join();
+    for (threads) |t| t.join();
+
+    // Clean up any accidentally-created tickets before assertions so RED failures don't also trigger leak noise.
+    if (sh.res_stage) |t| v.abortTicket(t.id) else |_| {}
+    if (sh.res_hold) |t| v.abortTicket(t.id) else |_| {}
+
+    try testing.expectError(error.VfsBroken, sh.res_stage);
+    try testing.expectEqual(@as(u64, 0), sh.res_reclaim);
+    try testing.expectError(error.VfsBroken, sh.res_hold);
+    try testing.expectError(error.VfsBroken, sh.res_hold_part);
+    try testing.expectError(error.VfsBroken, sh.res_hash);
+    try testing.expectError(error.VfsBroken, sh.res_append);
+    try testing.expectError(error.VfsBroken, sh.res_set_len);
+    try testing.expectError(error.VfsBroken, sh.res_mkdirp);
+    try testing.expectError(error.VfsBroken, sh.res_deltree);
+    try testing.expectError(error.VfsBroken, sh.res_rename);
+    try testing.expectError(error.VfsBroken, sh.res_touch);
+    try testing.expectError(error.VfsBroken, sh.res_link);
+    try testing.expectError(error.VfsBroken, sh.res_unlink);
+    try testing.expectError(error.VfsBroken, sh.res_mkdir_excl);
+
+    try testing.expectEqual(blocks_before, v.blocks.count());
+    try testing.expectEqual(holes_before, v.holes.items.len);
+    try testing.expectEqual(tickets_before, v.tickets.count());
+    try testing.expectEqual(pack_bytes_before, packTotal(v));
+    try testing.expect(v.tickets.get(t_hash.id).?.hashed == null);
 }

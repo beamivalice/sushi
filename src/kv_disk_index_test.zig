@@ -2695,3 +2695,304 @@ test "DiskTier: cutBytes excludes RAM-held points so enforceBudget cuts a sole s
     try testing.expect(tier.heldIndex(1, p2) == null);
     try testing.expectEqual(held_sz, tier.held_bytes);
 }
+
+test "DiskTier: chunkOnDisk, entryWholeOnDisk, bytesFreedByRemoving, and evictionVictim stay exact under zero-alloc FailingAllocator" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-zero-alloc-paths", 0, 128);
+    defer tier.deinit();
+
+    const chunk_sz: usize = 32 * 1024;
+    const missing_sz: u64 = 1024;
+    const chunk_data = try testing.allocator.alloc(u8, chunk_sz);
+    defer testing.allocator.free(chunk_data);
+    @memset(chunk_data, 0x5A);
+
+    var toks: [512]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
+
+    const d1 = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+    defer testing.allocator.free(d1);
+    const d2 = try std.fmt.allocPrint(testing.allocator, "{s}/e2", .{tier.root});
+    defer testing.allocator.free(d2);
+    const d3 = try std.fmt.allocPrint(testing.allocator, "{s}/e3", .{tier.root});
+    defer testing.allocator.free(d3);
+    try tier.fs.mkdirExclusive(d1);
+    try tier.fs.mkdirExclusive(d2);
+    try tier.fs.mkdirExclusive(d3);
+
+    // e1 (donor): c0..c2 exist and are hard-linked into e3 (nlink=2); c3 is MISSING on disk.
+    for (0..3) |ci| {
+        const p1 = try std.fmt.allocPrint(testing.allocator, "{s}/c{d:0>6}.safetensors", .{ d1, ci });
+        defer testing.allocator.free(p1);
+        const p3 = try std.fmt.allocPrint(testing.allocator, "{s}/c{d:0>6}.safetensors", .{ d3, ci });
+        defer testing.allocator.free(p3);
+        try tier.fs.writeInPlace(p1, chunk_data, .kv);
+        try tier.fs.hardLink(p1, p3);
+    }
+    // e2 (independent): c0..c1 both exist with nlink=1 (whole on disk).
+    for (0..2) |ci| {
+        const p2 = try std.fmt.allocPrint(testing.allocator, "{s}/c{d:0>6}.safetensors", .{ d2, ci });
+        defer testing.allocator.free(p2);
+        try tier.fs.writeInPlace(p2, chunk_data, .kv);
+    }
+
+    const e1_cb = [_]u64{ chunk_sz, chunk_sz, chunk_sz, missing_sz };
+    const e2_cb = [_]u64{ chunk_sz, chunk_sz };
+    const e3_cb = [_]u64{ chunk_sz, chunk_sz, chunk_sz };
+    try tier.entries.append(testing.allocator, .{
+        .id = 1,
+        .tokens = try testing.allocator.dupe(u32, &toks),
+        .kv_len = 512,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = toks.len * 4 + 3 * chunk_sz + missing_sz,
+        .chunk_bytes = try testing.allocator.dupe(u64, &e1_cb),
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 1,
+    });
+    try tier.entries.append(testing.allocator, .{
+        .id = 2,
+        .tokens = try testing.allocator.dupe(u32, &toks),
+        .kv_len = 256,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = toks.len * 4 + 2 * chunk_sz,
+        .chunk_bytes = try testing.allocator.dupe(u64, &e2_cb),
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 2,
+    });
+    try tier.entries.append(testing.allocator, .{
+        .id = 3,
+        .tokens = try testing.allocator.dupe(u32, &toks),
+        .kv_len = 384,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = toks.len * 4,
+        .inherited_chunks = 3,
+        .chunk_bytes = try testing.allocator.dupe(u64, &e3_cb),
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 3,
+    });
+
+    // Zero-alloc FailingAllocator: every path query must stay exact with zero heap allocations.
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const saved_alloc = tier.allocator;
+    tier.allocator = failing.allocator();
+    defer tier.allocator = saved_alloc;
+
+    // Missing chunk c3 MUST report absent (never guess true on OOM); present chunk c0 reports present.
+    try testing.expect(tier.chunkOnDisk(&tier.entries.items[0], 0));
+    try testing.expect(!tier.chunkOnDisk(&tier.entries.items[0], 3));
+    // Whole entry e2 MUST report whole (never guess false on OOM); incomplete e1 reports false.
+    try testing.expect(tier.entryWholeOnDisk(2));
+    try testing.expect(!tier.entryWholeOnDisk(1));
+    // Shared chunks c0..c2 (nlink=2) must NOT be counted as freed; only tokens + unlanded c3 count.
+    const want_e1_freed: u64 = toks.len * 4 + missing_sz;
+    try testing.expectEqual(want_e1_freed, tier.bytesFreedByRemoving(&tier.entries.items[0]));
+    // Eviction must skip linked donor e1 (frees ~3 KiB of ~99 KiB logical) and pick independent e2 (idx 1).
+    try testing.expectEqual(@as(?usize, 1), tier.evictionVictim(chunk_sz));
+    try testing.expectEqual(@as(usize, 0), failing.alloc_index);
+}
+
+test "EntryPath: formats every entry file path without heap allocation and returns NameTooLong on overflow" {
+    const EntryPath = @import("kv_disk_index.zig").EntryPath;
+    var ep = try EntryPath.init("/cache/fp", 42);
+    try testing.expectEqualStrings("/cache/fp/e42", ep.dir());
+    try testing.expectEqualStrings("/cache/fp/e42/", ep.dirSlash());
+    try testing.expectEqualStrings("/cache/fp/e42/meta.json", try ep.file("meta.json"));
+    try testing.expectEqualStrings("/cache/fp/e42/tokens.bin", try ep.file("tokens.bin"));
+    try testing.expectEqualStrings("/cache/fp/e42/qsa.safetensors", try ep.file("qsa.safetensors"));
+    try testing.expectEqualStrings("/cache/fp/e42/spec.safetensors", try ep.file("spec.safetensors"));
+    try testing.expectEqualStrings("/cache/fp/e42/c000000.safetensors", try ep.chunk(0));
+    try testing.expectEqualStrings("/cache/fp/e42/c000042.safetensors", try ep.chunk(42));
+    try testing.expectEqualStrings("/cache/fp/e42/s0000512.safetensors", try ep.ssm(512));
+    try testing.expectEqualStrings("/cache/fp/e42/r0000700.safetensors", try ep.ring(700));
+    try testing.expectEqualStrings("/cache/fp/e42/g00001.safetensors", try ep.grown(1));
+    try testing.expectEqualStrings("/cache/fp/e42/p00003.safetensors", try ep.seg('p', 3));
+    try testing.expectEqualStrings("/cache/fp/e42/q00000.safetensors", try ep.seg('q', 0));
+    try testing.expectEqualStrings("/cache/fp/e42/meta.json.1234.tmp", try ep.format("meta.json.{d}.tmp", .{1234}));
+    // Prefix remains intact across repeated in-place tail rewrites.
+    try testing.expectEqualStrings("/cache/fp/e42", ep.dir());
+    try testing.expectEqualStrings("/cache/fp/e42/", ep.dirSlash());
+
+    // Overflow during init: root + "/e1/" > max_path_bytes.
+    var long_root: [std.fs.max_path_bytes]u8 = @splat('a');
+    long_root[0] = '/';
+    try testing.expectError(error.NameTooLong, EntryPath.init(&long_root, 1));
+    try testing.expectError(error.NameTooLong, EntryPath.init(long_root[0 .. std.fs.max_path_bytes - 3], 1));
+
+    // Exact-fit prefix leaves 0 bytes for any non-empty filename tail.
+    var tight = try EntryPath.init(long_root[0 .. std.fs.max_path_bytes - 4], 1);
+    try testing.expectEqual(std.fs.max_path_bytes, tight.dirSlash().len);
+    try testing.expectError(error.NameTooLong, tight.file("a"));
+    try testing.expectError(error.NameTooLong, tight.chunk(0));
+
+    // Room for short name, overflow for longer chunk filename.
+    var near = try EntryPath.init(long_root[0 .. std.fs.max_path_bytes - 14], 1);
+    try testing.expectEqual(std.fs.max_path_bytes - 1, (try near.file("meta.json")).len);
+    try testing.expectError(error.NameTooLong, near.chunk(0));
+    try testing.expectError(error.NameTooLong, near.ssm(128));
+}
+
+test "DiskTier: cutEntryTo write failure on tokens.bin or meta.json never leaves stale metadata pointing at deleted chunks on restart" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    const Case = struct {
+        fp: []const u8,
+        chunk_tokens: u32,
+        n_tokens: usize,
+        cut_to: u32,
+        ssm_positions: []const u32,
+        fail_substr: []const u8,
+        use_writer: bool,
+    };
+    const cases = [_]Case{
+        // 1) tokens.bin write fails during cutEntryTo (deletes c2, c3, s512; stale tokens.bin would stay on disk).
+        .{ .fp = "fp-cut-fail-tok", .chunk_tokens = 128, .n_tokens = 512, .cut_to = 256, .ssm_positions = &.{ 256, 512 }, .fail_substr = "tokens.bin", .use_writer = false },
+        // 2) meta.json write fails during cutEntryTo (deletes c2, c3, s512; stale meta.json would point at deleted chunks).
+        .{ .fp = "fp-cut-fail-meta", .chunk_tokens = 128, .n_tokens = 512, .cut_to = 256, .ssm_positions = &.{ 256, 512 }, .fail_substr = "meta.json", .use_writer = false },
+        // 3) Disk full: BOTH tokens.bin and meta.json fail while cut keeps all 2 chunks (p=700 <= 2*512) and deletes s1024.
+        // Without the fix, reopen loads stale kv_len=1024 and stale tokens.len=1024!
+        .{ .fp = "fp-cut-fail-both", .chunk_tokens = 512, .n_tokens = 1024, .cut_to = 700, .ssm_positions = &.{ 700, 1024 }, .fail_substr = "e1/", .use_writer = false },
+        // 4) meta.json write fails with background writer armed: cutEntryTo must still detect and invalidate synchronously.
+        .{ .fp = "fp-cut-fail-writer", .chunk_tokens = 128, .n_tokens = 512, .cut_to = 256, .ssm_positions = &.{ 256, 512 }, .fail_substr = "meta.json", .use_writer = true },
+    };
+
+    var chunk_stub: [4096]u8 = undefined;
+    var ssm_stub: [512]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xC07E_0004);
+    const rng = prng.random();
+
+    const kv_disk_index = @import("kv_disk_index.zig");
+    const fails_before = kv_disk_index.cutWriteFailures();
+    for (cases, 1..) |c, case_idx| {
+        {
+            var tier = try DiskTier.init(testing.allocator, io, base, c.fp, 0, c.chunk_tokens);
+            defer tier.deinit();
+            if (c.use_writer) tier.enableBackgroundWriter();
+
+            const d1 = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+            defer testing.allocator.free(d1);
+            try tier.fs.mkdirExclusive(d1);
+
+            const toks = try testing.allocator.alloc(u32, c.n_tokens);
+            for (toks, 0..) |*t, i| t.* = @intCast(i + 10);
+            const tpath = try std.fmt.allocPrint(testing.allocator, "{s}/tokens.bin", .{d1});
+            defer testing.allocator.free(tpath);
+            try tier.fs.writeAt(tpath, true, 0, std.mem.sliceAsBytes(toks), toks.len * 4);
+
+            const n_chunks: usize = c.n_tokens / c.chunk_tokens;
+            const cbytes = try testing.allocator.alloc(u64, n_chunks);
+            for (0..n_chunks) |ci| {
+                rng.bytes(&chunk_stub);
+                const cp = try std.fmt.allocPrint(testing.allocator, "{s}/c{d:0>6}.safetensors", .{ d1, ci });
+                defer testing.allocator.free(cp);
+                try tier.fs.writeInPlace(cp, &chunk_stub, .kv);
+                cbytes[ci] = chunk_stub.len;
+            }
+            const spos = try testing.allocator.dupe(u32, c.ssm_positions);
+            const sbytes = try testing.allocator.alloc(u64, c.ssm_positions.len);
+            for (c.ssm_positions, 0..) |pos, si| {
+                rng.bytes(&ssm_stub);
+                const sp = try std.fmt.allocPrint(testing.allocator, "{s}/s{d:0>7}.safetensors", .{ d1, pos });
+                defer testing.allocator.free(sp);
+                try tier.fs.writeInPlace(sp, &ssm_stub, .ssm);
+                sbytes[si] = ssm_stub.len;
+            }
+            const total: u64 = toks.len * 4 + n_chunks * chunk_stub.len + c.ssm_positions.len * ssm_stub.len;
+            const entry: IndexEntry = .{
+                .id = 1,
+                .tokens = toks,
+                .kv_len = @intCast(c.n_tokens),
+                .has_tools = false,
+                .quant = .dense,
+                .bytes = total,
+                .chunk_bytes = cbytes,
+                .ssm_positions = spos,
+                .ssm_bytes = sbytes,
+                .last_used = 1,
+            };
+            try tier.entries.append(testing.allocator, entry);
+            tier.total_bytes = total;
+            try tier.writeMeta(entry);
+            tier.drainWriter();
+
+            // Inject write failure during cutEntryTo.
+            tier.fs.vfs.fail_write_substr = c.fail_substr;
+            defer tier.fs.vfs.fail_write_substr = null;
+            tier.cutEntryTo(0, c.cut_to);
+
+            // Inconsistent entry MUST be removed cleanly in memory and on disk (never left with stale meta.json).
+            try testing.expectEqual(fails_before + case_idx, kv_disk_index.cutWriteFailures());
+            try testing.expectEqual(@as(usize, 0), tier.entryCount());
+            try testing.expectEqual(@as(u64, 0), tier.total_bytes);
+            const meta_path = try std.fmt.allocPrint(testing.allocator, "{s}/meta.json", .{d1});
+            defer testing.allocator.free(meta_path);
+            try testing.expect(tier.fs.stat(meta_path) == null);
+        }
+
+        // Reopen cleanly: restart MUST NEVER load stale/inconsistent metadata pointing at deleted chunks.
+        var reopened = try DiskTier.init(testing.allocator, io, base, c.fp, 0, c.chunk_tokens);
+        defer reopened.deinit();
+        try testing.expectEqual(@as(usize, 0), reopened.entryCount());
+    }
+
+    // Also verify enforceBudget survives a cutEntryTo write failure without indexing an empty entry list.
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-cut-fail-enforce", 0, 128);
+        defer tier.deinit();
+        const d1 = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+        defer testing.allocator.free(d1);
+        try tier.fs.mkdirExclusive(d1);
+        const toks = try testing.allocator.alloc(u32, 512);
+        for (toks, 0..) |*t, i| t.* = @intCast(i + 10);
+        const tpath = try std.fmt.allocPrint(testing.allocator, "{s}/tokens.bin", .{d1});
+        defer testing.allocator.free(tpath);
+        try tier.fs.writeAt(tpath, true, 0, std.mem.sliceAsBytes(toks), toks.len * 4);
+        const cbytes = try testing.allocator.alloc(u64, 4);
+        for (0..4) |ci| {
+            rng.bytes(&chunk_stub);
+            const cp = try std.fmt.allocPrint(testing.allocator, "{s}/c{d:0>6}.safetensors", .{ d1, ci });
+            defer testing.allocator.free(cp);
+            try tier.fs.writeInPlace(cp, &chunk_stub, .kv);
+            cbytes[ci] = chunk_stub.len;
+        }
+        const total: u64 = toks.len * 4 + 4 * chunk_stub.len;
+        const entry: IndexEntry = .{
+            .id = 1,
+            .tokens = toks,
+            .kv_len = 512,
+            .has_tools = false,
+            .quant = .dense,
+            .bytes = total,
+            .chunk_bytes = cbytes,
+            .ssm_positions = &.{},
+            .ssm_bytes = &.{},
+            .last_used = 1,
+        };
+        try tier.entries.append(testing.allocator, entry);
+        tier.total_bytes = total;
+        try tier.writeMeta(entry);
+        // Cap fits 2 chunks + 256 tokens, forcing enforceBudget to call cutEntryTo(0, 256).
+        tier.max_bytes = 2 * chunk_stub.len + 256 * 4;
+        try testing.expect(tier.budgetBytes() > tier.max_bytes);
+        tier.fs.vfs.fail_write_substr = "meta.json";
+        defer tier.fs.vfs.fail_write_substr = null;
+        tier.enforceBudget();
+        try testing.expectEqual(@as(usize, 0), tier.entryCount());
+        try testing.expectEqual(@as(u64, 0), tier.budgetBytes());
+        try testing.expect(!tier.budget_deferred);
+    }
+}
