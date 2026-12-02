@@ -1,5 +1,6 @@
 const std = @import("std");
 const log = @import("log.zig");
+const json_schema = @import("text/json_schema.zig");
 const reply_tags = @import("reply_tags.zig");
 const tool_syntax = @import("tool_syntax.zig");
 const tool_calls_mod = @import("tool_calls.zig");
@@ -64,6 +65,10 @@ const SchemaTypes = struct {
     items: [4][]const u8 = undefined,
     len: usize = 0,
 
+    fn isFull(self: *const SchemaTypes) bool {
+        return self.len == self.items.len;
+    }
+
     fn add(self: *SchemaTypes, t: []const u8) void {
         if (std.mem.eql(u8, t, "null") or self.len == self.items.len) return;
         for (self.items[0..self.len]) |have| if (std.mem.eql(u8, have, t)) return;
@@ -78,27 +83,99 @@ const SchemaTypes = struct {
 
 const schema_ref_depth = 8;
 
+const VisitedRef = struct {
+    ref: []const u8,
+    min_depth: u8,
+};
+
+/// Per-property cycle breaker and `$ref` memoization backed by the caller's shared `SchemaVisitBudget`.
+const TypeCollectState = struct {
+    budget: *json_schema.SchemaVisitBudget,
+    active_refs: [schema_ref_depth + 1][]const u8 = undefined,
+    active_len: usize = 0,
+    done_refs: [128]VisitedRef = undefined,
+    done_len: usize = 0,
+
+    fn isActive(self: *const TypeCollectState, ref: []const u8) bool {
+        for (self.active_refs[0..self.active_len]) |r| {
+            if (std.mem.eql(u8, r, ref)) return true;
+        }
+        return false;
+    }
+
+    fn alreadyDoneAtOrShallower(self: *const TypeCollectState, ref: []const u8, depth: u8) bool {
+        for (self.done_refs[0..self.done_len]) |entry| {
+            if (std.mem.eql(u8, entry.ref, ref)) return entry.min_depth <= depth;
+        }
+        return false;
+    }
+
+    fn markDone(self: *TypeCollectState, ref: []const u8, depth: u8) void {
+        for (self.done_refs[0..self.done_len]) |*entry| {
+            if (std.mem.eql(u8, entry.ref, ref)) {
+                if (depth < entry.min_depth) entry.min_depth = depth;
+                return;
+            }
+        }
+        if (self.done_len < self.done_refs.len) {
+            self.done_refs[self.done_len] = .{ .ref = ref, .min_depth = depth };
+            self.done_len += 1;
+        }
+    }
+};
+
 /// The non-null JSON types a property declares, in declaration order. `"type"` may be a union
 /// array; without one, `anyOf`/`oneOf` contribute every branch, `allOf` its first typed branch,
 /// and a local `$ref` into `$defs`/`definitions` of `root` its target. Odd/absent → empty,
-/// which means "leave the value alone".
-fn collectJsonTypes(prop: std.json.Value, root: std.json.ObjectMap, out: *SchemaTypes, depth: u8) void {
+/// which means "leave the value alone". Exhausting `state.budget` fails closed (clears `out`).
+fn collectJsonTypes(
+    prop: std.json.Value,
+    root: std.json.ObjectMap,
+    out: *SchemaTypes,
+    state: *TypeCollectState,
+    depth: u8,
+) void {
+    if (out.isFull()) return;
+    if (!state.budget.consume()) {
+        out.len = 0;
+        return;
+    }
     if (prop != .object or depth > schema_ref_depth) return;
     if (prop.object.get("type")) |t| {
         switch (t) {
             .string => |s| out.add(s),
-            .array => |arr| for (arr.items) |item| if (item == .string) out.add(item.string),
+            .array => |arr| for (arr.items) |item| {
+                if (out.isFull()) break;
+                if (!state.budget.consume()) {
+                    out.len = 0;
+                    return;
+                }
+                if (item == .string) out.add(item.string);
+            },
             else => {},
         }
         return;
     }
     if (prop.object.get("$ref")) |r| {
         if (r != .string) return;
+        if (state.isActive(r.string) or state.alreadyDoneAtOrShallower(r.string, depth)) return;
         inline for (.{ "#/$defs/", "#/definitions/" }) |prefix| {
             if (std.mem.startsWith(u8, r.string, prefix)) {
                 const defs = root.get(prefix[2 .. prefix.len - 1]) orelse return;
                 if (defs != .object) return;
-                if (defs.object.get(r.string[prefix.len..])) |target| collectJsonTypes(target, root, out, depth + 1);
+                if (defs.object.get(r.string[prefix.len..])) |target| {
+                    if (state.active_len < state.active_refs.len) {
+                        state.active_refs[state.active_len] = r.string;
+                        state.active_len += 1;
+                        defer state.active_len -= 1;
+                        collectJsonTypes(target, root, out, state, depth + 1);
+                        if (state.budget.exhausted()) {
+                            out.len = 0;
+                        } else {
+                            state.markDone(r.string, depth);
+                        }
+                    }
+                }
                 return;
             }
         }
@@ -106,22 +183,45 @@ fn collectJsonTypes(prop: std.json.Value, root: std.json.ObjectMap, out: *Schema
     }
     inline for (.{ "anyOf", "oneOf" }) |key| {
         if (prop.object.get(key)) |branches| {
-            if (branches == .array) for (branches.array.items) |b| collectJsonTypes(b, root, out, depth + 1);
+            if (branches == .array) for (branches.array.items) |b| {
+                if (out.isFull() or state.budget.exhausted()) break;
+                collectJsonTypes(b, root, out, state, depth + 1);
+            };
+            if (state.budget.exhausted()) out.len = 0;
             return;
         }
     }
     if (prop.object.get("allOf")) |branches| {
         if (branches == .array) for (branches.array.items) |b| {
-            collectJsonTypes(b, root, out, depth + 1);
+            if (state.budget.exhausted()) {
+                out.len = 0;
+                return;
+            }
+            collectJsonTypes(b, root, out, state, depth + 1);
+            if (state.budget.exhausted()) {
+                out.len = 0;
+                return;
+            }
             if (out.len > 0) return;
         };
     }
 }
 
-/// The first type a property declares (see `collectJsonTypes`), or null.
-fn declaredJsonType(prop: std.json.Value, root: std.json.ObjectMap) ?[]const u8 {
+fn collectPropertyTypes(
+    prop: std.json.Value,
+    root: std.json.ObjectMap,
+    budget: *json_schema.SchemaVisitBudget,
+) SchemaTypes {
     var types = SchemaTypes{};
-    collectJsonTypes(prop, root, &types, 0);
+    var state: TypeCollectState = .{ .budget = budget };
+    collectJsonTypes(prop, root, &types, &state, 0);
+    if (budget.exhausted()) types.len = 0;
+    return types;
+}
+
+/// The first type a property declares (see `collectJsonTypes`), or null.
+fn declaredJsonType(prop: std.json.Value, root: std.json.ObjectMap, budget: *json_schema.SchemaVisitBudget) ?[]const u8 {
+    const types = collectPropertyTypes(prop, root, budget);
     return if (types.len > 0) types.items[0] else null;
 }
 
@@ -294,11 +394,11 @@ pub fn toolCallConformsToSchema(
     defer parsed.deinit();
     if (parsed.value != .object) return true;
 
+    var budget: json_schema.SchemaVisitBudget = .{};
     var it = parsed.value.object.iterator();
     while (it.next()) |entry| {
         const prop = props.get(entry.key_ptr.*) orelse continue;
-        var types = SchemaTypes{};
-        collectJsonTypes(prop, params, &types, 0);
+        const types = collectPropertyTypes(prop, params, &budget);
         if (types.len == 0) continue;
         for (types.slice()) |want| {
             if (jsonTypeMatches(entry.value_ptr.*, want)) break;
@@ -330,11 +430,12 @@ pub fn requiredParamIsBuried(
     defer parsed.deinit();
     if (parsed.value != .object) return false;
 
+    var budget: json_schema.SchemaVisitBudget = .{};
     for (required_v.array.items) |req_v| {
         if (req_v != .string) continue;
         const name = req_v.string;
         if (parsed.value.object.get(name) != null) continue;
-        const want = declaredJsonType(props.get(name) orelse continue, params) orelse continue;
+        const want = declaredJsonType(props.get(name) orelse continue, params, &budget) orelse continue;
         if (!isScalarJsonType(want)) continue;
 
         var it = parsed.value.object.iterator();
@@ -397,12 +498,12 @@ pub fn coerceToolArgsToSchema(
             docs.deinit(allocator);
         }
 
+        var budget: json_schema.SchemaVisitBudget = .{};
         var changed = false;
         var it = parsed.value.object.iterator();
         while (it.next()) |entry| {
             const prop = props.get(entry.key_ptr.*) orelse continue;
-            var types = SchemaTypes{};
-            collectJsonTypes(prop, params, &types, 0);
+            const types = collectPropertyTypes(prop, params, &budget);
             if (types.len == 0) continue;
             // Among several candidates a value that already fits one is kept.
             if (types.len > 1) {
@@ -537,13 +638,14 @@ pub fn hoistMisplacedRequiredParams(
         defer parsed.deinit();
         if (parsed.value != .object) continue;
 
+        var budget: json_schema.SchemaVisitBudget = .{};
         var changed = false;
         for (required_v.array.items) |req_v| {
             if (req_v != .string) continue;
             const name = req_v.string; // borrows from `tools`, which outlives the Stringify
             if (parsed.value.object.get(name) != null) continue; // present — nothing misplaced
 
-            const want = declaredJsonType(props.get(name) orelse continue, params) orelse continue;
+            const want = declaredJsonType(props.get(name) orelse continue, params, &budget) orelse continue;
             if (!isScalarJsonType(want)) continue;
 
             // Probe every declared container WITHOUT mutating: a value found in
@@ -2104,4 +2206,161 @@ test "parseHermesToolCall: the schema types a space-padded scalar, the call carr
     const typed = (try parseForRequest(allocator, text, tools, .{ .reading = .text, .allow_parallel = true, .autocorrect = true, .dialect = .function_tag })).?;
     defer freeParsedCalls(typed);
     try testing.expectEqualStrings("{\"path\":\"./src\",\"limit\":5,\"recursive\":true}", typed[0].arguments);
+}
+
+test "wide anyOf + $ref DAG completes in bounded time via shared visit budget and memoization (M-36)" {
+    const a = testing.allocator;
+
+    // 1. Wide anyOf + $ref DAG: b=200, depth=10 (previously spun for ~18 minutes).
+    {
+        const b: usize = 200;
+        const depth: usize = 10;
+        var tools_buf = std.ArrayList(u8).empty;
+        defer tools_buf.deinit(a);
+        try tools_buf.appendSlice(a, "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[");
+        for (0..b) |j| {
+            if (j > 0) try tools_buf.append(a, ',');
+            try tools_buf.appendSlice(a, "{\"$ref\":\"#/$defs/D1\"}");
+        }
+        try tools_buf.appendSlice(a, "]}},\"$defs\":{");
+        for (1..depth) |lvl| {
+            if (lvl > 1) try tools_buf.append(a, ',');
+            try tools_buf.print(a, "\"D{d}\":{{\"anyOf\":[", .{lvl});
+            for (0..b) |j| {
+                if (j > 0) try tools_buf.append(a, ',');
+                try tools_buf.print(a, "{{\"$ref\":\"#/$defs/D{d}\"}}", .{lvl + 1});
+            }
+            try tools_buf.appendSlice(a, "]}");
+        }
+        try tools_buf.print(a, ",\"D{d}\":{{}}}}}}}}}}]", .{depth});
+        // Verify fixture JSON parses cleanly and directly assert bounded traversal work.
+        var parsed_tools = try std.json.parseFromSlice(std.json.Value, a, tools_buf.items, .{});
+        defer parsed_tools.deinit();
+        const params = toolParametersFor(parsed_tools.value, "f").?;
+        const prop_x = propertiesOf(params).?.get("x").?;
+        var budget: json_schema.SchemaVisitBudget = .{};
+        const t_walk = std.Io.Clock.awake.now(testing.io);
+        const collected = collectPropertyTypes(prop_x, params, &budget);
+        const walk_ns = t_walk.durationTo(std.Io.Clock.awake.now(testing.io)).toNanoseconds();
+        try testing.expectEqual(@as(usize, 0), collected.len);
+        try testing.expect(budget.visited <= 2000);
+        try testing.expect(walk_ns < 5 * std.time.ns_per_ms);
+
+        var calls = [_]ParsedToolCall{.{
+            .name = try a.dupe(u8, "f"),
+            .arguments = try a.dupe(u8, "{\"x\":\"123\"}"),
+        }};
+        defer {
+            a.free(calls[0].name);
+            a.free(calls[0].arguments);
+        }
+        try coerceToolArgsToSchema(a, &calls, tools_buf.items);
+        try testing.expectEqualStrings("{\"x\":\"123\"}", calls[0].arguments);
+        try testing.expect(toolCallConformsToSchema(a, calls[0], tools_buf.items));
+    }
+
+    // 2. Budget exhaustion on distinct non-repeating branches fails closed (does not coerce partially).
+    {
+        var tools_buf = std.ArrayList(u8).empty;
+        defer tools_buf.deinit(a);
+        try tools_buf.appendSlice(a, "[{\"type\":\"function\",\"function\":{\"name\":\"g\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[");
+        // First branch declares integer, followed by > max_schema_visits empty branches so budget exhausts.
+        try tools_buf.appendSlice(a, "{\"type\":\"integer\"}");
+        for (0..json_schema.max_schema_visits + 32) |_| {
+            try tools_buf.appendSlice(a, ",{}");
+        }
+        try tools_buf.appendSlice(a, "]}}}}}]");
+        var check = try std.json.parseFromSlice(std.json.Value, a, tools_buf.items, .{});
+        check.deinit();
+
+        var calls = [_]ParsedToolCall{.{
+            .name = try a.dupe(u8, "g"),
+            .arguments = try a.dupe(u8, "{\"x\":\"42\"}"),
+        }};
+        defer {
+            a.free(calls[0].name);
+            a.free(calls[0].arguments);
+        }
+        try coerceToolArgsToSchema(a, &calls, tools_buf.items);
+        // Budget exhaustion clears collected types (fail closed: value left untouched rather than guessing).
+        try testing.expectEqualStrings("{\"x\":\"42\"}", calls[0].arguments);
+    }
+
+    // 3. Direct $ref cycle breaks cleanly and two properties sharing a $ref both resolve independently.
+    {
+        const tools_json =
+            \\[{"type":"function","function":{"name":"h","parameters":{"type":"object",
+            \\"properties":{"a":{"$ref":"#/$defs/N"},"b":{"$ref":"#/$defs/N"},"loop":{"$ref":"#/$defs/C"}},
+            \\"$defs":{"N":{"type":"integer"},"C":{"anyOf":[{"$ref":"#/$defs/C"},{"$ref":"#/$defs/C"}]}}}}}]
+        ;
+        var calls = [_]ParsedToolCall{.{
+            .name = try a.dupe(u8, "h"),
+            .arguments = try a.dupe(u8, "{\"a\":\"7\",\"b\":\"8\",\"loop\":\"ok\"}"),
+        }};
+        defer {
+            a.free(calls[0].name);
+            a.free(calls[0].arguments);
+        }
+        try coerceToolArgsToSchema(a, &calls, tools_json);
+        try testing.expectEqualStrings("{\"a\":7,\"b\":8,\"loop\":\"ok\"}", calls[0].arguments);
+    }
+
+    // 4. Saturated done_refs[128] + wide non-object (`null`) and depth-8 `anyOf` branches cannot bypass budget.
+    {
+        var tools_buf = std.ArrayList(u8).empty;
+        defer tools_buf.deinit(a);
+        try tools_buf.appendSlice(a, "[{\"type\":\"function\",\"function\":{\"name\":\"b\",\"parameters\":{\"type\":\"object\",\"properties\":{");
+        // Property x: 128 filler refs to saturate done_refs[128], then 200 refs to BOMB (5000 null branches).
+        try tools_buf.appendSlice(a, "\"x\":{\"anyOf\":[");
+        for (0..128) |i| {
+            if (i > 0) try tools_buf.append(a, ',');
+            try tools_buf.print(a, "{{\"$ref\":\"#/$defs/D{d}\"}}", .{i});
+        }
+        for (0..200) |_| {
+            try tools_buf.appendSlice(a, ",{\"$ref\":\"#/$defs/BOMB\"}");
+        }
+        try tools_buf.appendSlice(a, "]},");
+        // Property y: nested to depth == schema_ref_depth (8), then a wide array of `{}` branches.
+        try tools_buf.appendSlice(a, "\"y\":{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[");
+        for (0..5000) |j| {
+            if (j > 0) try tools_buf.append(a, ',');
+            try tools_buf.appendSlice(a, "{}");
+        }
+        try tools_buf.appendSlice(a, "]}]}]}]}]}]}]}]}},\"$defs\":{");
+        for (0..128) |i| {
+            if (i > 0) try tools_buf.append(a, ',');
+            try tools_buf.print(a, "\"D{d}\":{{}}", .{i});
+        }
+        try tools_buf.appendSlice(a, ",\"BOMB\":{\"anyOf\":[");
+        for (0..5000) |j| {
+            if (j > 0) try tools_buf.append(a, ',');
+            try tools_buf.appendSlice(a, "null");
+        }
+        try tools_buf.appendSlice(a, "]}}}}}]");
+
+        var parsed_tools = try std.json.parseFromSlice(std.json.Value, a, tools_buf.items, .{});
+        defer parsed_tools.deinit();
+        const params = toolParametersFor(parsed_tools.value, "b").?;
+        const props = propertiesOf(params).?;
+
+        // Non-object (`null`) branches inside BOMB must charge the budget and stop at max_schema_visits.
+        var budget_x: json_schema.SchemaVisitBudget = .{};
+        const t_x = std.Io.Clock.awake.now(testing.io);
+        const res_x = collectPropertyTypes(props.get("x").?, params, &budget_x);
+        const ns_x = t_x.durationTo(std.Io.Clock.awake.now(testing.io)).toNanoseconds();
+        try testing.expectEqual(@as(usize, 0), res_x.len);
+        try testing.expect(budget_x.exhausted());
+        try testing.expectEqual(json_schema.max_schema_visits, budget_x.visited);
+        try testing.expect(ns_x < 5 * std.time.ns_per_ms);
+
+        // Depth > schema_ref_depth branches inside y must also charge the budget and stop at max_schema_visits.
+        var budget_y: json_schema.SchemaVisitBudget = .{};
+        const t_y = std.Io.Clock.awake.now(testing.io);
+        const res_y = collectPropertyTypes(props.get("y").?, params, &budget_y);
+        const ns_y = t_y.durationTo(std.Io.Clock.awake.now(testing.io)).toNanoseconds();
+        try testing.expectEqual(@as(usize, 0), res_y.len);
+        try testing.expect(budget_y.exhausted());
+        try testing.expectEqual(json_schema.max_schema_visits, budget_y.visited);
+        try testing.expect(ns_y < 5 * std.time.ns_per_ms);
+    }
 }

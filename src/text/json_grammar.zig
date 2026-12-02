@@ -197,7 +197,10 @@ const Frame = struct {
 
 // ── Grammar ───────────────────────────────────────────────────────────────────
 
-const MAX_STACK = 64;
+pub const MAX_STACK = 64;
+comptime {
+    std.debug.assert(MAX_STACK == schema_mod.max_schema_depth);
+}
 /// Consecutive free-whitespace bytes the grammar admits between tokens.
 pub const MAX_FREE_WS = 16;
 
@@ -399,10 +402,7 @@ fn advanceOneInner(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         return freeWhitespace(g);
     }
 
-    if (g.stack.items.len > MAX_STACK) {
-        g.dead = true;
-        return .reject;
-    }
+    if (g.stack.items.len > MAX_STACK) return .reject;
 
     const frame = g.top();
     return switch (frame.sub) {
@@ -630,14 +630,18 @@ fn nextUnit(name: []const u8, pos: u32, high: u16) ?u16 {
 const PropertyNames = struct {
     node: *const Node,
     seen: []const u64,
+    stack_len: usize,
 
     fn name(self: PropertyNames, i: u32) []const u8 {
         return self.node.obj_properties[i].name;
     }
 
-    /// A key may name a property once, and never one whose schema is `false`.
+    /// A key may name a property once, never one whose schema is `false`,
+    /// and only when the remaining stack frames fit `schema.min_depth`.
     fn eligible(self: PropertyNames, i: u32) bool {
-        return self.node.obj_properties[i].schema.kind != .never and !isSeen(self.seen, i);
+        const s = self.node.obj_properties[i].schema;
+        if (s.kind == .never or isSeen(self.seen, i)) return false;
+        return self.stack_len + 1 + s.min_depth <= MAX_STACK;
     }
 };
 
@@ -913,6 +917,19 @@ fn stepEnumString(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
 
 // ── object ────────────────────────────────────────────────────────────────────
 
+/// Opening `{` or `[` requires at least 1 frame of headroom (and `schema.min_depth` when the
+/// container has mandatory nested values) so the grammar never enters a dead-end container.
+fn canOpenContainer(g: *const Grammar) bool {
+    const need: usize = @max(@as(usize, 1), g.topConst().schema.min_depth);
+    return g.stack.items.len + need <= MAX_STACK;
+}
+
+/// Whether the container on top of `g.stack` may push a child frame for `child_schema`
+/// and still have enough frames (`<= MAX_STACK`) to satisfy `child_schema.min_depth`.
+fn canAcceptChild(g: *const Grammar, child_schema: *const Node) bool {
+    return g.stack.items.len + 1 + child_schema.min_depth <= MAX_STACK;
+}
+
 fn seenWords(n_props: usize) usize {
     return (n_props + 63) / 64;
 }
@@ -922,16 +939,25 @@ fn isSeen(seen: []const u64, i: u32) bool {
 }
 
 fn startObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
-    if (byte != '{') return .reject;
+    if (byte != '{' or !canOpenContainer(g)) return .reject;
     const seen_at: u32 = @intCast(g.seen.items.len);
     try g.seen.appendNTimes(g.gpa, 0, seenWords(g.top().schema.obj_properties.len));
     g.top().sub = .{ .in_object = .{ .phase = .expect_first_key_or_close, .seen_at = seen_at } };
     return .consumed;
 }
 
-/// Some key can still be opened: a free-form one, or a property not yet seen.
-fn keyRemains(schema: *const Node, o: ObjectState) bool {
-    return schema.obj_additional or o.seen_count < schema.obj_open;
+/// Some key can still be opened: a free-form one, or an eligible property not yet seen.
+fn keyRemains(g: *const Grammar, schema: *const Node, o: ObjectState) bool {
+    if (g.stack.items.len + 1 + schema.obj_max_prop_min_depth <= MAX_STACK) {
+        return schema.obj_additional or o.seen_count < schema.obj_open;
+    }
+    if (g.stack.items.len >= MAX_STACK) return false;
+    if (schema.obj_additional and canAcceptChild(g, schema.obj_additional_schema orelse anyNode())) return true;
+    const seen = g.seen.items[o.seen_at..][0..seenWords(schema.obj_properties.len)];
+    for (schema.obj_properties, 0..) |p, idx| {
+        if (p.schema.kind != .never and !isSeen(seen, @intCast(idx)) and canAcceptChild(g, p.schema)) return true;
+    }
+    return false;
 }
 
 fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
@@ -947,7 +973,7 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             }
             if (byte != '"') return .reject;
             // A key with no property left to match and no free-form keys is a dead end.
-            if (!keyRemains(schema, o)) return .reject;
+            if (!keyRemains(g, schema, o)) return .reject;
             o.phase = .in_key;
             o.key = .{};
             o.key_match = .{ .lo = 0, .hi = @intCast(schema.obj_properties.len) };
@@ -955,8 +981,13 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             return .consumed;
         },
         .in_key => {
-            const names: PropertyNames = .{ .node = schema, .seen = g.seen.items[o.seen_at..][0..seenWords(schema.obj_properties.len)] };
-            var sink: MatchSink(PropertyNames) = .{ .m = &o.key_match, .names = names, .free = schema.obj_additional };
+            const names: PropertyNames = .{
+                .node = schema,
+                .seen = g.seen.items[o.seen_at..][0..seenWords(schema.obj_properties.len)],
+                .stack_len = g.stack.items.len,
+            };
+            const free = schema.obj_additional and canAcceptChild(g, schema.obj_additional_schema orelse anyNode());
+            var sink: MatchSink(PropertyNames) = .{ .m = &o.key_match, .names = names, .free = free };
             switch (stepStr(&o.key, byte, &sink)) {
                 .reject => return .reject,
                 .consumed => {},
@@ -977,8 +1008,11 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         .expect_value => {
             var child = schema.obj_additional_schema orelse anyNode();
             if (o.current_prop) |idx| {
+                child = schema.obj_properties[idx].schema;
+            }
+            if (!canAcceptChild(g, child)) return .reject;
+            if (o.current_prop) |idx| {
                 const prop = schema.obj_properties[idx];
-                child = prop.schema;
                 g.seen.items[o.seen_at + idx / 64] |= @as(u64, 1) << @intCast(idx % 64);
                 o.seen_count += 1;
                 o.required_seen += @intFromBool(prop.required);
@@ -995,7 +1029,7 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
                 // expect_key state it leads to has no legal byte at all — an
                 // empty mask, which the sampler cannot express. Reject here so
                 // `}` stays the only way out.
-                if (!keyRemains(schema, o)) return .reject;
+                if (!keyRemains(g, schema, o)) return .reject;
                 o.phase = .expect_key;
                 g.top().sub = .{ .in_object = o };
                 return .consumed;
@@ -1013,7 +1047,7 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
 // ── array ─────────────────────────────────────────────────────────────────────
 
 fn startArray(g: *Grammar, byte: u8) StepResult {
-    if (byte != '[') return .reject;
+    if (byte != '[' or !canOpenContainer(g)) return .reject;
     g.top().sub = .{ .in_array = .{ .phase = .expect_first_value_or_close } };
     return .consumed;
 }
@@ -1030,25 +1064,28 @@ fn stepArray(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
                 return .consumed;
             }
             if (schema.arr_max_items) |max| if (a.count >= max) return .reject;
+            const child = schema.arr_items orelse anyNode();
+            if (!canAcceptChild(g, child)) return .reject;
             a.phase = .after_value;
             a.count += 1;
             g.top().sub = .{ .in_array = a };
-            const child = schema.arr_items orelse anyNode();
             try g.stack.append(g.gpa, .{ .schema = child, .sub = .expect_value });
             return .{ .replay = byte };
         },
         .expect_value => {
             if (schema.arr_max_items) |max| if (a.count >= max) return .reject;
+            const child = schema.arr_items orelse anyNode();
+            if (!canAcceptChild(g, child)) return .reject;
             a.phase = .after_value;
             a.count += 1;
             g.top().sub = .{ .in_array = a };
-            const child = schema.arr_items orelse anyNode();
             try g.stack.append(g.gpa, .{ .schema = child, .sub = .expect_value });
             return .{ .replay = byte };
         },
         .after_value => {
             if (byte == ',') {
                 if (schema.arr_max_items) |max| if (a.count >= max) return .reject;
+                if (!canAcceptChild(g, schema.arr_items orelse anyNode())) return .reject;
                 a.phase = .expect_value;
                 g.top().sub = .{ .in_array = a };
                 return .consumed;
@@ -1563,6 +1600,11 @@ test "no reachable grammar state is a dead end" {
         "{\"type\":\"object\",\"required\":[\"b\"],\"additionalProperties\":{\"type\":\"integer\"}}",
         "{\"type\":\"array\",\"items\":false}",
         "{\"enum\":[1,10,1.5,\"1\",\"😀\"]}",
+        "{}",
+        "{\"type\":\"array\",\"items\":{\"$ref\":\"#\"}}",
+        "{\"type\":\"object\",\"properties\":{\"c\":{\"$ref\":\"#\"},\"v\":{\"type\":\"integer\"}},\"required\":[\"v\"],\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"c\":{\"$ref\":\"#\"},\"meta\":{\"type\":\"object\",\"additionalProperties\":false}},\"required\":[\"meta\"],\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"c\":{\"$ref\":\"#\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\"},\"minItems\":1}},\"additionalProperties\":false}",
     };
     for (schemas) |src| {
         var schema = try parseSchema(testing.allocator, src);
@@ -1736,4 +1778,168 @@ test "the grammar enforces enums and objects past 64 members and names past 256 
     const long: [300]u8 = @splat('k');
     const long_schema = "{\"type\":\"object\",\"properties\":{\"" ++ long ++ "\":{\"type\":\"null\"}},\"required\":[\"" ++ long ++ "\"]}";
     try testing.expect(try conforms(a, long_schema, "{\"" ++ long ++ "\":null}"));
+}
+
+test "nesting at MAX_STACK - 1 masks { and [ so constraints stay alive through closing (M-01)" {
+    const a = testing.allocator;
+
+    // 1. Free-form JSON (`{}` -> any): 63 nested `[`s leave only scalar values and `]`.
+    {
+        var schema = try parseSchema(a, "{}");
+        defer schema.deinit();
+        var g = try Grammar.init(a, &schema);
+        defer g.deinit();
+
+        for (0..MAX_STACK - 1) |_| try testing.expect(try g.acceptByte('['));
+        try testing.expectEqual(@as(usize, MAX_STACK - 1), g.stack.items.len);
+        try testing.expect(!g.isDead());
+
+        const mask = try g.allowedBytes();
+        try testing.expect(!mask.contains('['));
+        try testing.expect(!mask.contains('{'));
+        try testing.expect(mask.contains(']'));
+        try testing.expect(mask.contains('1'));
+        try testing.expect(mask.contains('"'));
+        try testing.expect(mask.contains('t'));
+
+        try testing.expect(!try g.acceptByte('['));
+        try testing.expect(!try g.acceptByte('{'));
+        try testing.expect(!g.isDead());
+
+        try feed(&g, "1");
+        for (0..MAX_STACK - 1) |_| try testing.expect(try g.acceptByte(']'));
+        try testing.expect(!g.isDead());
+        try testing.expect(g.isComplete());
+    }
+
+    // 2. Free-form object (`additionalProperties: true`): 63 nested `{"a":` masks `{`/`[` before frame 64.
+    {
+        var schema = try parseSchema(a, "{\"type\":\"object\",\"additionalProperties\":true}");
+        defer schema.deinit();
+        var g = try Grammar.init(a, &schema);
+        defer g.deinit();
+
+        for (0..MAX_STACK - 1) |_| try feed(&g, "{\"a\":");
+        try testing.expectEqual(@as(usize, MAX_STACK - 1), g.stack.items.len);
+        try testing.expect(!g.isDead());
+
+        const mask = try g.allowedBytes();
+        try testing.expect(!mask.contains('{'));
+        try testing.expect(!mask.contains('['));
+        try testing.expect(mask.contains('t'));
+        try testing.expect(mask.contains('"'));
+        try testing.expect(mask.contains('1'));
+
+        try testing.expect(!try g.acceptByte('{'));
+        try testing.expect(!try g.acceptByte('['));
+        try testing.expect(!g.isDead());
+
+        try feed(&g, "true");
+        for (0..MAX_STACK - 1) |_| try testing.expect(try g.acceptByte('}'));
+        try testing.expect(!g.isDead());
+        try testing.expect(g.isComplete());
+    }
+
+    // 3. Recursive typed array and object schemas stay dead-end-free at depth 63.
+    {
+        var arr_schema = try parseSchema(a, "{\"type\":\"array\",\"items\":{\"$ref\":\"#\"}}");
+        defer arr_schema.deinit();
+        var g = try Grammar.init(a, &arr_schema);
+        defer g.deinit();
+
+        for (0..MAX_STACK - 1) |_| try testing.expect(try g.acceptByte('['));
+        const mask = try g.allowedBytes();
+        try testing.expect(!mask.contains('['));
+        try testing.expect(!mask.contains('{'));
+        try testing.expect(mask.contains(']'));
+        for (0..MAX_STACK - 1) |_| try testing.expect(try g.acceptByte(']'));
+        try testing.expect(!g.isDead());
+        try testing.expect(g.isComplete());
+    }
+    {
+        var obj_schema = try parseSchema(
+            a,
+            "{\"type\":\"object\",\"properties\":{\"c\":{\"$ref\":\"#\"},\"v\":{\"type\":\"integer\"}},\"required\":[\"v\"],\"additionalProperties\":false}",
+        );
+        defer obj_schema.deinit();
+        var g = try Grammar.init(a, &obj_schema);
+        defer g.deinit();
+
+        for (0..MAX_STACK - 2) |_| try feed(&g, "{\"c\":");
+        try testing.expect(try g.acceptByte('{'));
+        try testing.expectEqual(@as(usize, MAX_STACK - 1), g.stack.items.len);
+        // At depth 63, `"c"` requires a nested object at frame 64 and must be masked out; only `"v"` is eligible.
+        try testing.expect(try g.acceptByte('"'));
+        const key_mask = try g.allowedBytes();
+        try testing.expect(key_mask.contains('v'));
+        try testing.expect(!key_mask.contains('c'));
+        try feed(&g, "v\":1");
+        const after_mask = try g.allowedBytes();
+        try testing.expect(!after_mask.contains(','));
+        try testing.expect(after_mask.contains('}'));
+        try testing.expect(try g.acceptByte('}'));
+        for (0..MAX_STACK - 2) |_| try feed(&g, ",\"v\":1}");
+        try testing.expect(!g.isDead());
+        try testing.expect(g.isComplete());
+    }
+}
+
+test "required nested container and minItems>=1 container array stay dead-end-free via min_depth (M-01)" {
+    const a = testing.allocator;
+
+    // Repro 1: recursive object with a required nested object property (`meta`, min_depth=1 -> root min_depth=2).
+    // At frame 62 (`len == MAX_STACK - 2`), `"c"` (min_depth=2 -> 63+2 > 64) must be masked out while `"meta"` fits.
+    {
+        var schema = try parseSchema(
+            a,
+            "{\"type\":\"object\",\"properties\":{\"c\":{\"$ref\":\"#\"},\"meta\":{\"type\":\"object\",\"additionalProperties\":false}},\"required\":[\"meta\"],\"additionalProperties\":false}",
+        );
+        defer schema.deinit();
+        var g = try Grammar.init(a, &schema);
+        defer g.deinit();
+
+        for (0..MAX_STACK - 3) |_| try feed(&g, "{\"c\":");
+        try testing.expect(try g.acceptByte('{'));
+        try testing.expectEqual(@as(usize, MAX_STACK - 2), g.stack.items.len);
+
+        try testing.expect(try g.acceptByte('"'));
+        const key_mask = try g.allowedBytes();
+        try testing.expect(key_mask.contains('m'));
+        try testing.expect(!key_mask.contains('c'));
+
+        try feed(&g, "meta\":{}");
+        const after_mask = try g.allowedBytes();
+        try testing.expect(!after_mask.contains(','));
+        try testing.expect(after_mask.contains('}'));
+        try testing.expect(try g.acceptByte('}'));
+        for (0..MAX_STACK - 3) |_| try feed(&g, ",\"meta\":{}}");
+        try testing.expect(!g.isDead());
+        try testing.expect(g.isComplete());
+    }
+
+    // Repro 2: recursive object with optional `items` array (`minItems:1`, `items:{type:object}`, min_depth=2).
+    // At frame 62 (`len == MAX_STACK - 2`), `"items"` (63+2 > 64) must be masked out so it cannot dead-end at frame 63.
+    {
+        var schema = try parseSchema(
+            a,
+            "{\"type\":\"object\",\"properties\":{\"c\":{\"$ref\":\"#\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\"},\"minItems\":1}},\"additionalProperties\":false}",
+        );
+        defer schema.deinit();
+        var g = try Grammar.init(a, &schema);
+        defer g.deinit();
+
+        for (0..MAX_STACK - 3) |_| try feed(&g, "{\"c\":");
+        try testing.expect(try g.acceptByte('{'));
+        try testing.expectEqual(@as(usize, MAX_STACK - 2), g.stack.items.len);
+
+        try testing.expect(try g.acceptByte('"'));
+        const key_mask = try g.allowedBytes();
+        try testing.expect(key_mask.contains('c'));
+        try testing.expect(!key_mask.contains('i'));
+        try feed(&g, "c\":{}");
+        try testing.expect(try g.acceptByte('}'));
+        for (0..MAX_STACK - 3) |_| try testing.expect(try g.acceptByte('}'));
+        try testing.expect(!g.isDead());
+        try testing.expect(g.isComplete());
+    }
 }

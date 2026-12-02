@@ -23,20 +23,23 @@ const std = @import("std");
 pub const Error = error{
     InvalidPattern,
     UnsupportedConstruct,
+    RegexTooDeep,
     OutOfMemory,
 };
 
 const StateIndex = u32;
 
-/// Counted-quantifier bound and NFA size cap: a pattern is untrusted input and each repeat clones its atom.
-const max_repeat: u32 = 1000;
-const max_states: usize = 1 << 15;
+/// Counted-quantifier bound, NFA size cap, and parenthesized group depth cap:
+/// patterns are untrusted input and each repeat clones its atom.
+pub const max_repeat: u32 = 1000;
+pub const max_states: usize = 4096;
+pub const max_parse_depth: u16 = 64;
 
 const Transition = union(enum) {
     /// Matches a specific byte.
     byte: u8,
-    /// Matches any byte where bitset[byte/8] & (1 << byte%8) != 0.
-    class: ByteClass,
+    /// Index into `Nfa.classes`; matches any byte where bitset[byte/8] & (1 << byte%8) != 0.
+    class: u32,
     /// Matches without consuming input (epsilon).
     epsilon,
 };
@@ -82,12 +85,28 @@ const Edge = struct {
 
 pub const Nfa = struct {
     states: []State,
+    classes: []ByteClass,
     start: StateIndex,
+
+    /// Populate `out` with the initial epsilon-closed state set using caller-provided `worklist`
+    /// (`worklist.len >= self.states.len`). Zero allocations.
+    pub fn startStatesInto(self: *const Nfa, out: *StateSet, worklist: []StateIndex) void {
+        out.clear();
+        addClosureWorklist(self, out, worklist, self.start);
+    }
 
     /// Initial state set (after applying epsilon-closure).
     pub fn startStates(self: *const Nfa, arena: std.mem.Allocator) Error!StateSet {
         var ss: StateSet = try .initEmpty(arena, self.states.len);
-        try addClosure(self, &ss, arena, self.start);
+        errdefer ss.deinit(arena);
+        var stack_wl: [512]StateIndex = undefined;
+        const heap_wl: ?[]StateIndex = if (self.states.len > stack_wl.len)
+            try arena.alloc(StateIndex, self.states.len)
+        else
+            null;
+        defer if (heap_wl) |wl| arena.free(wl);
+        const wl: []StateIndex = heap_wl orelse stack_wl[0..self.states.len];
+        self.startStatesInto(&ss, wl);
         return ss;
     }
 
@@ -99,31 +118,64 @@ pub const Nfa = struct {
         return false;
     }
 
-    /// Step the state set by one input byte. Returns a new (allocated) state set.
-    /// Caller frees with `set.deinit(arena)`.
-    pub fn step(self: *const Nfa, current: *const StateSet, byte: u8, arena: std.mem.Allocator) Error!StateSet {
-        var next: StateSet = try .initEmpty(arena, self.states.len);
+    /// Step `current` by one input byte into pre-allocated `next` using caller-provided
+    /// `worklist` (`worklist.len >= self.states.len`). Zero allocations.
+    pub fn stepInto(
+        self: *const Nfa,
+        current: *const StateSet,
+        byte: u8,
+        next: *StateSet,
+        worklist: []StateIndex,
+    ) void {
+        next.clear();
         var it = current.iterator();
         while (it.next()) |s_idx| {
             for (self.states[s_idx].out) |edge| {
                 const matched = switch (edge.transition) {
                     .byte => |b| b == byte,
-                    .class => |c| c.contains(byte),
+                    .class => |cls_idx| self.classes[cls_idx].contains(byte),
                     .epsilon => false,
                 };
-                if (matched) try addClosure(self, &next, arena, edge.target);
+                if (matched) addClosureWorklist(self, next, worklist, edge.target);
             }
         }
+    }
+
+    /// Step the state set by one input byte. Returns a new (allocated) state set.
+    /// Caller frees with `set.deinit(arena)`.
+    pub fn step(self: *const Nfa, current: *const StateSet, byte: u8, arena: std.mem.Allocator) Error!StateSet {
+        var next: StateSet = try .initEmpty(arena, self.states.len);
+        errdefer next.deinit(arena);
+        var stack_wl: [512]StateIndex = undefined;
+        const heap_wl: ?[]StateIndex = if (self.states.len > stack_wl.len)
+            try arena.alloc(StateIndex, self.states.len)
+        else
+            null;
+        defer if (heap_wl) |wl| arena.free(wl);
+        const wl: []StateIndex = heap_wl orelse stack_wl[0..self.states.len];
+        self.stepInto(current, byte, &next, wl);
         return next;
     }
 };
 
-fn addClosure(nfa: *const Nfa, set: *StateSet, arena: std.mem.Allocator, state: StateIndex) Error!void {
-    if (set.contains(state)) return;
-    try set.add(arena, state);
-    for (nfa.states[state].out) |edge| {
-        if (edge.transition == .epsilon) {
-            try addClosure(nfa, set, arena, edge.target);
+/// Iterative epsilon-closure using a bounded caller-supplied worklist (no recursion, no allocation).
+/// Every state index transitions from unset to set at most once, so `worklist.len >= nfa.states.len`
+/// can never overflow.
+fn addClosureWorklist(nfa: *const Nfa, set: *StateSet, worklist: []StateIndex, start: StateIndex) void {
+    if (set.contains(start)) return;
+    set.bits.set(start);
+    var sp: usize = 0;
+    worklist[sp] = start;
+    sp += 1;
+    while (sp > 0) {
+        sp -= 1;
+        const state = worklist[sp];
+        for (nfa.states[state].out) |edge| {
+            if (edge.transition == .epsilon and !set.contains(edge.target)) {
+                set.bits.set(edge.target);
+                worklist[sp] = edge.target;
+                sp += 1;
+            }
         }
     }
 }
@@ -138,6 +190,10 @@ pub const StateSet = struct {
 
     pub fn deinit(self: *StateSet, arena: std.mem.Allocator) void {
         self.bits.deinit(arena);
+    }
+
+    pub fn clear(self: *StateSet) void {
+        self.bits.unsetAll();
     }
 
     pub fn contains(self: *const StateSet, idx: StateIndex) bool {
@@ -172,9 +228,11 @@ const Frag = struct {
 const Builder = struct {
     arena: std.mem.Allocator,
     states: std.ArrayListUnmanaged(State) = .empty,
+    classes: std.ArrayListUnmanaged(ByteClass) = .empty,
+    state_limit: usize = max_states,
 
     fn newState(self: *Builder) Error!StateIndex {
-        if (self.states.items.len >= max_states) return error.InvalidPattern;
+        if (self.states.items.len >= self.state_limit) return error.InvalidPattern;
         try self.states.append(self.arena, .{ .out = &.{}, .accept = false });
         return @intCast(self.states.items.len - 1);
     }
@@ -197,7 +255,9 @@ const Builder = struct {
     fn class(self: *Builder, c: ByteClass) Error!Frag {
         const s0 = try self.newState();
         const s1 = try self.newState();
-        try self.addEdge(s0, .{ .class = c }, s1);
+        try self.classes.append(self.arena, c);
+        const cls_idx: u32 = @intCast(self.classes.items.len - 1);
+        try self.addEdge(s0, .{ .class = cls_idx }, s1);
         return .{ .start = s0, .accept = s1 };
     }
 
@@ -267,30 +327,31 @@ const Parser = struct {
         return c;
     }
 
-    fn parseExpr(self: *Parser) Error!Frag {
-        var left = try self.parseConcat();
+    fn parseExpr(self: *Parser, depth: u16) Error!Frag {
+        if (depth > max_parse_depth) return error.RegexTooDeep;
+        var left = try self.parseConcat(depth);
         while (self.peek()) |c| {
             if (c != '|') break;
             _ = self.next();
-            const right = try self.parseConcat();
+            const right = try self.parseConcat(depth);
             left = try self.b.alt(left, right);
         }
         return left;
     }
 
-    fn parseConcat(self: *Parser) Error!Frag {
+    fn parseConcat(self: *Parser, depth: u16) Error!Frag {
         var result: ?Frag = null;
         while (self.peek()) |c| {
             if (c == '|' or c == ')') break;
-            const atom = try self.parseAtomQuantified();
+            const atom = try self.parseAtomQuantified(depth);
             result = if (result) |r| try self.b.concat(r, atom) else atom;
         }
         return result orelse try self.b.empty();
     }
 
-    fn parseAtomQuantified(self: *Parser) Error!Frag {
+    fn parseAtomQuantified(self: *Parser, depth: u16) Error!Frag {
         const atom_start = self.pos;
-        const atom = try self.parseAtom();
+        const atom = try self.parseAtom(depth);
         const atom_end = self.pos;
         if (self.peek()) |c| {
             switch (c) {
@@ -309,7 +370,7 @@ const Parser = struct {
                     self.consumeLazyOrPossessive();
                     return try self.b.opt(atom);
                 },
-                '{' => return try self.parseCounted(atom, atom_start, atom_end),
+                '{' => return try self.parseCounted(atom, atom_start, atom_end, depth),
                 else => {},
             }
         }
@@ -326,12 +387,12 @@ const Parser = struct {
     /// Re-parse the atom span to produce a fresh, independent NFA fragment.
     /// We use a sub-parser over the saved span — atoms are self-contained
     /// (groups balance their own parens), so this is safe.
-    fn cloneAtom(self: *Parser, atom_start: usize, atom_end: usize) Error!Frag {
+    fn cloneAtom(self: *Parser, atom_start: usize, atom_end: usize, depth: u16) Error!Frag {
         var sub: Parser = .{ .src = self.src[atom_start..atom_end], .pos = 0, .b = self.b };
-        return try sub.parseAtom();
+        return try sub.parseAtom(depth);
     }
 
-    fn parseCounted(self: *Parser, atom: Frag, atom_start: usize, atom_end: usize) Error!Frag {
+    fn parseCounted(self: *Parser, atom: Frag, atom_start: usize, atom_end: usize, depth: u16) Error!Frag {
         _ = self.next(); // consume '{'
         const n_start = self.pos;
         while (self.peek()) |c| {
@@ -359,7 +420,7 @@ const Parser = struct {
         var result = if (n == 0) try self.b.empty() else atom;
         var i: u32 = 1;
         while (i < n) : (i += 1) {
-            const cloned = try self.cloneAtom(atom_start, atom_end);
+            const cloned = try self.cloneAtom(atom_start, atom_end, depth);
             result = try self.b.concat(result, cloned);
         }
 
@@ -368,28 +429,29 @@ const Parser = struct {
             const optional_count = max - n;
             var j: u32 = 0;
             while (j < optional_count) : (j += 1) {
-                const cloned = try self.cloneAtom(atom_start, atom_end);
+                const cloned = try self.cloneAtom(atom_start, atom_end, depth);
                 const opt_frag = try self.b.opt(cloned);
                 result = try self.b.concat(result, opt_frag);
             }
         } else {
-            const tail = try self.cloneAtom(atom_start, atom_end);
+            const tail = try self.cloneAtom(atom_start, atom_end, depth);
             const star_frag = try self.b.star(tail);
             result = try self.b.concat(result, star_frag);
         }
         return result;
     }
 
-    fn parseAtom(self: *Parser) Error!Frag {
+    fn parseAtom(self: *Parser, depth: u16) Error!Frag {
         const c = self.next() orelse return error.InvalidPattern;
         switch (c) {
             '(' => {
+                if (depth >= max_parse_depth) return error.RegexTooDeep;
                 // Optional non-capturing prefix `?:` is allowed and ignored.
                 if (self.peek() == @as(?u8, '?')) {
                     _ = self.next();
                     if (self.next() != ':') return error.UnsupportedConstruct;
                 }
-                const inner = try self.parseExpr();
+                const inner = try self.parseExpr(depth + 1);
                 if (self.next() != ')') return error.InvalidPattern;
                 return inner;
             },
@@ -537,33 +599,55 @@ fn fillBuiltinClass(c: u8, cls: *ByteClass) void {
     }
 }
 
-/// Compile a regex pattern. Returns an NFA owned by `arena`.
-pub fn compile(arena: std.mem.Allocator, pattern: []const u8) Error!*const Nfa {
-    var b: Builder = .{ .arena = arena };
+/// Compile a regex pattern with an explicit NFA state ceiling (`<= max_states`).
+/// Returns an NFA owned by `arena`.
+pub fn compileWithStateLimit(arena: std.mem.Allocator, pattern: []const u8, state_limit: usize) Error!*const Nfa {
+    const cap = @min(max_states, state_limit);
+    if (cap == 0) return error.InvalidPattern;
+    var b: Builder = .{ .arena = arena, .state_limit = cap };
     var p: Parser = .{ .src = pattern, .b = &b };
-    const frag = try p.parseExpr();
+    const frag = try p.parseExpr(0);
     if (p.peek() != null) return error.InvalidPattern;
     b.states.items[frag.accept].accept = true;
 
     const nfa = try arena.create(Nfa);
     nfa.* = .{
         .states = try b.states.toOwnedSlice(arena),
+        .classes = try b.classes.toOwnedSlice(arena),
         .start = frag.start,
     };
     return nfa;
 }
 
-/// Convenience: full-match a complete string against a pattern.
+/// Compile a regex pattern. Returns an NFA owned by `arena`.
+pub fn compile(arena: std.mem.Allocator, pattern: []const u8) Error!*const Nfa {
+    return compileWithStateLimit(arena, pattern, max_states);
+}
+
+/// Convenience: full-match a complete string against a pattern using two pre-allocated
+/// ping-pong state buffers (O(states) memory, zero per-byte heap growth).
 pub fn match(arena: std.mem.Allocator, nfa: *const Nfa, input: []const u8) Error!bool {
-    var states = try nfa.startStates(arena);
-    defer states.deinit(arena);
+    var cur: StateSet = try .initEmpty(arena, nfa.states.len);
+    defer cur.deinit(arena);
+    var next: StateSet = try .initEmpty(arena, nfa.states.len);
+    defer next.deinit(arena);
+
+    var stack_wl: [512]StateIndex = undefined;
+    const heap_wl: ?[]StateIndex = if (nfa.states.len > stack_wl.len)
+        try arena.alloc(StateIndex, nfa.states.len)
+    else
+        null;
+    defer if (heap_wl) |wl| arena.free(wl);
+    const wl: []StateIndex = heap_wl orelse stack_wl[0..nfa.states.len];
+
+    nfa.startStatesInto(&cur, wl);
+    if (cur.isEmpty()) return false;
     for (input) |c| {
-        const next = try nfa.step(&states, c, arena);
-        states.deinit(arena);
-        states = next;
-        if (states.isEmpty()) return false;
+        nfa.stepInto(&cur, c, &next, wl);
+        std.mem.swap(StateSet, &cur, &next);
+        if (cur.isEmpty()) return false;
     }
-    return nfa.isAccepting(&states);
+    return nfa.isAccepting(&cur);
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -708,4 +792,70 @@ test "repeat counts and NFA size are capped" {
     try testing.expectError(error.InvalidPattern, compile(a, "a{4000000}"));
     try testing.expectError(error.InvalidPattern, compile(a, "(((a{100}){100}){100})"));
     _ = try compile(a, "a{1000}");
+}
+
+test "deeply nested regex groups fail cleanly instead of overflowing stack (M-05)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 25,000 nested `(` previously caused SIGBUS / stack overflow on a 16 MiB stack.
+    const payload = try testing.allocator.alloc(u8, 25_000);
+    defer testing.allocator.free(payload);
+    @memset(payload, '(');
+    try testing.expectError(error.RegexTooDeep, compile(a, payload));
+
+    // Exact max_parse_depth balanced groups compile; max_parse_depth + 1 is refused.
+    var ok_buf: [2 * max_parse_depth + 1]u8 = undefined;
+    @memset(ok_buf[0..max_parse_depth], '(');
+    ok_buf[max_parse_depth] = 'a';
+    @memset(ok_buf[max_parse_depth + 1 ..], ')');
+    const nfa = try compile(a, &ok_buf);
+    try testing.expect(try match(a, nfa, "a"));
+
+    var too_deep: [2 * (max_parse_depth + 1) + 1]u8 = undefined;
+    @memset(too_deep[0 .. max_parse_depth + 1], '(');
+    too_deep[max_parse_depth + 1] = 'a';
+    @memset(too_deep[max_parse_depth + 2 ..], ')');
+    try testing.expectError(error.RegexTooDeep, compile(a, &too_deep));
+}
+
+test "matching a 1 MiB input uses constant O(states) memory without per-byte arena bloat (M-04)" {
+    var compile_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer compile_arena.deinit();
+    const nfa = try compile(compile_arena.allocator(), "[a-z]+a{50}");
+
+    const input = try testing.allocator.alloc(u8, 1024 * 1024);
+    defer testing.allocator.free(input);
+    @memset(input, 'a');
+
+    // A 4 KiB fixed-buffer arena is plenty for O(states) ping-pong buffers,
+    // whereas per-byte StateSet allocations would require tens of MiB.
+    var buf: [4 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var match_arena = std.heap.ArenaAllocator.init(fba.allocator());
+    defer match_arena.deinit();
+    try testing.expect(try match(match_arena.allocator(), nfa, input));
+    try testing.expect(fba.end_index < 2 * 1024);
+
+    // Also exercise heap worklist (> 512 states) with long epsilon chain (`a{0,1000}` -> 4001 states).
+    const big_nfa = try compile(compile_arena.allocator(), "a{0,1000}");
+    try testing.expect(big_nfa.states.len > 512);
+    var big_buf: [32 * 1024]u8 = undefined;
+    var big_fba = std.heap.FixedBufferAllocator.init(&big_buf);
+    var big_arena = std.heap.ArenaAllocator.init(big_fba.allocator());
+    defer big_arena.deinit();
+    try testing.expect(try match(big_arena.allocator(), big_nfa, "aaaaaaaaaa"));
+    try testing.expect(!try match(big_arena.allocator(), big_nfa, input));
+}
+
+test "single pattern state count and caller state limits are enforced (M-88)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 3 * a{1000} needs 6000 states, exceeding the tightened per-pattern cap (4096).
+    try testing.expectError(error.InvalidPattern, compile(a, "a{1000}a{1000}a{1000}"));
+    try testing.expectError(error.InvalidPattern, compileWithStateLimit(a, "a{100}", 100));
+    const ok = try compileWithStateLimit(a, "a{10}", 64);
+    try testing.expect(ok.states.len <= 64);
 }

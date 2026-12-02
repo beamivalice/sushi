@@ -81,6 +81,12 @@ pub const Node = struct {
 
     // any_of (and one_of)
     any_of_options: []const *const Node = &.{},
+
+    /// Minimum additional stack frames below this node's own frame needed to emit a conforming value
+    /// (0 for scalars/`any`/`any_of`/`enum_`, >= 1 for containers, capped at `max_schema_depth + 1`).
+    min_depth: u8 = 0,
+    /// Maximum `min_depth` among an object's non-`never` properties and `additionalProperties` schema.
+    obj_max_prop_min_depth: u8 = 0,
 };
 
 pub const Schema = struct {
@@ -97,6 +103,32 @@ pub const Schema = struct {
 
 /// Deepest schema-within-schema nesting `parse` accepts.
 pub const max_schema_depth: usize = 64;
+/// Maximum total schema nodes visited in one parse or tool-schema traversal.
+pub const max_schema_visits: usize = 4096;
+/// Maximum raw entries accepted in a `"type": [...]` list before deduplication.
+pub const max_type_list_len: usize = 16;
+/// Maximum compiled regex `pattern` constraints per schema.
+pub const max_schema_patterns: usize = 64;
+/// Maximum cumulative compiled NFA states across all `pattern`s in one schema.
+pub const max_schema_regex_states: usize = 8192;
+
+/// Shared global node-visit budget for JSON Schema traversal (`json_schema.zig` and `tool_schema.zig`).
+/// Caps total visited schema nodes across branching (`anyOf`/`oneOf`/`allOf`), `$ref` hops,
+/// `type` lists, object properties, and array items so adversarial DAGs fail closed in bounded time.
+pub const SchemaVisitBudget = struct {
+    visited: usize = 0,
+    limit: usize = max_schema_visits,
+
+    pub fn consume(self: *SchemaVisitBudget) bool {
+        if (self.visited >= self.limit) return false;
+        self.visited += 1;
+        return true;
+    }
+
+    pub fn exhausted(self: *const SchemaVisitBudget) bool {
+        return self.visited >= self.limit;
+    }
+};
 
 pub const ParseError = error{
     InvalidSchema,
@@ -136,6 +168,10 @@ pub fn parseExplained(gpa: std.mem.Allocator, value: std.json.Value, detail: ?*D
     // The root is the `#` ref, so a recursive ref back to it lands on this node.
     schema.root = try parseRef(&ctx, "#", 0);
     if (schema.root.kind == .never) return ctx.invalid("the schema is false: no value conforms", .{});
+    computeMinDepths(ctx.nodes.items);
+    if (@as(usize, 1) + schema.root.min_depth > max_schema_depth) {
+        return ctx.invalid("schema requires nesting deeper than {d} frames", .{max_schema_depth});
+    }
     schema.relaxed = ctx.relaxed;
     return schema;
 }
@@ -144,8 +180,25 @@ const Ctx = struct {
     arena: std.mem.Allocator,
     root: std.json.Value,
     refs: std.StringHashMapUnmanaged(*Node) = .empty,
+    nodes: std.ArrayListUnmanaged(*Node) = .empty,
+    budget: SchemaVisitBudget = .{},
+    pattern_count: usize = 0,
+    regex_states_used: usize = 0,
     detail: ?*Detail = null,
     relaxed: ?[]const u8 = null,
+
+    fn allocNode(self: *Ctx, val: Node) ParseError!*Node {
+        const node = try self.arena.create(Node);
+        node.* = val;
+        try self.nodes.append(self.arena, node);
+        return node;
+    }
+
+    fn consumeVisit(self: *Ctx) ParseError!void {
+        if (!self.budget.consume()) {
+            return self.invalid("schema exceeds maximum node visit budget ({d})", .{self.budget.limit});
+        }
+    }
 
     fn refuse(self: *Ctx, err: ParseError, comptime fmt: []const u8, args: anytype) ParseError {
         if (self.detail) |d| d.set(fmt, args);
@@ -163,9 +216,65 @@ const Ctx = struct {
     /// A construct the grammar cannot enforce becomes `any`, and the first one is named for the strict gate.
     fn relax(self: *Ctx, comptime fmt: []const u8, args: anytype) ParseError!*const Node {
         if (self.relaxed == null) self.relaxed = try std.fmt.allocPrint(self.arena, fmt, args);
-        return leaf(self.arena, .any);
+        return self.allocNode(.{ .kind = .any });
     }
 };
+
+/// Compute exact minimum required container depth on every node via monotonic fixed-point
+/// relaxation (terminates in `<= cap + 1` passes over the `<= max_schema_visits` node graph).
+fn computeMinDepths(nodes: []*Node) void {
+    const cap: u8 = @intCast(max_schema_depth + 1);
+    for (nodes) |n| {
+        n.min_depth = switch (n.kind) {
+            .never => cap,
+            .array, .object => 1,
+            .any, .any_of, .null_, .boolean, .integer, .number, .string, .enum_ => 0,
+        };
+        n.obj_max_prop_min_depth = 0;
+    }
+    var iter: usize = 0;
+    while (iter <= cap) : (iter += 1) {
+        var changed = false;
+        for (nodes) |n| {
+            var want: u8 = n.min_depth;
+            switch (n.kind) {
+                .array => {
+                    if ((n.arr_min_items orelse 0) > 0) {
+                        const child_d: u8 = if (n.arr_items) |it| it.min_depth else 0;
+                        const req: u8 = @min(cap, child_d +| 1);
+                        if (req > want) want = req;
+                    }
+                },
+                .object => {
+                    for (n.obj_properties) |p| {
+                        if (!p.required) continue;
+                        const req: u8 = @min(cap, p.schema.min_depth +| 1);
+                        if (req > want) want = req;
+                    }
+                },
+                else => {},
+            }
+            if (want != n.min_depth) {
+                n.min_depth = want;
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+    for (nodes) |n| {
+        if (n.kind != .object) continue;
+        var max_child: u8 = if (n.obj_additional)
+            (if (n.obj_additional_schema) |s| s.min_depth else 0)
+        else
+            0;
+        for (n.obj_properties) |p| {
+            if (p.schema.kind != .never and p.schema.min_depth > max_child) {
+                max_child = p.schema.min_depth;
+            }
+        }
+        n.obj_max_prop_min_depth = max_child;
+    }
+}
 
 /// A client's name or value cut to what a message can carry.
 fn clip(s: []const u8) []const u8 {
@@ -175,19 +284,26 @@ fn clip(s: []const u8) []const u8 {
 /// The slot is memoised before its target parses, so a recursive ref points back at it;
 /// the grammar only follows a child when it descends into it.
 fn parseRef(ctx: *Ctx, ref: []const u8, depth: usize) ParseError!*const Node {
+    try ctx.consumeVisit();
     if (ctx.refs.get(ref)) |slot| return slot;
-    var target = resolvePointer(ctx.root, ref) orelse return ctx.relax("$ref '{s}' does not resolve to a local schema", .{clip(ref)});
+    var cur_ref = ref;
+    var target = resolvePointer(ctx.root, cur_ref) orelse return ctx.relax("$ref '{s}' does not resolve to a local schema", .{clip(ref)});
     var hops: u8 = 0;
     while (target == .object) : (hops += 1) {
         const next = target.object.get("$ref") orelse break;
         if (next != .string) break;
         if (hops == 16) return ctx.relax("$ref '{s}' never reaches a schema", .{clip(ref)});
-        target = resolvePointer(ctx.root, next.string) orelse return ctx.relax("$ref '{s}' does not resolve to a local schema", .{clip(next.string)});
+        cur_ref = next.string;
+        if (ctx.refs.get(cur_ref)) |existing| {
+            try ctx.refs.put(ctx.arena, ref, existing);
+            return existing;
+        }
+        target = resolvePointer(ctx.root, cur_ref) orelse return ctx.relax("$ref '{s}' does not resolve to a local schema", .{clip(cur_ref)});
     }
-    const slot = try ctx.arena.create(Node);
     // What a ref back into this slot reads while its target parses: a cycle is never the schema `false`.
-    slot.* = .{ .kind = .any };
+    const slot = try ctx.allocNode(.{ .kind = .any });
     try ctx.refs.put(ctx.arena, ref, slot);
+    if (!std.mem.eql(u8, cur_ref, ref)) try ctx.refs.put(ctx.arena, cur_ref, slot);
     slot.* = (try parseNode(ctx, target, depth)).*;
     return slot;
 }
@@ -216,16 +332,11 @@ fn resolvePointer(root: std.json.Value, ref: []const u8) ?std.json.Value {
     return node;
 }
 
-fn leaf(arena: std.mem.Allocator, kind: Kind) ParseError!*const Node {
-    const node = try arena.create(Node);
-    node.* = .{ .kind = kind };
-    return node;
-}
-
 fn parseNode(ctx: *Ctx, value: std.json.Value, depth: usize) ParseError!*const Node {
     const arena = ctx.arena;
+    try ctx.consumeVisit();
     if (depth > max_schema_depth) return ctx.invalid("schema nesting is deeper than {d}", .{max_schema_depth});
-    if (value == .bool) return leaf(arena, if (value.bool) .any else .never);
+    if (value == .bool) return ctx.allocNode(.{ .kind = if (value.bool) .any else .never });
     if (value != .object) return ctx.invalid("a schema must be an object or a boolean", .{});
     const obj = value.object;
 
@@ -244,21 +355,44 @@ fn parseNode(ctx: *Ctx, value: std.json.Value, depth: usize) ParseError!*const N
         return makeEnum(ctx, v.array.items);
     }
 
-    // type — may be a string or an array of strings. Array form compiles to anyOf.
+    // type — may be a string or an array of strings. Array form deduplicates and compiles to anyOf.
     // Unspecified type — `any`: consumers allow any JSON value.
-    const type_val = obj.get("type") orelse return leaf(arena, .any);
+    const type_val = obj.get("type") orelse return ctx.allocNode(.{ .kind = .any });
 
     if (type_val == .array) {
         if (type_val.array.items.len == 0) return ctx.invalid("'type' lists no type", .{});
-        var options = try arena.alloc(*const Node, type_val.array.items.len);
-        for (type_val.array.items, 0..) |t, i| {
-            if (t != .string) return ctx.invalid("'type' must be a string or an array of strings", .{});
-            // Synthesize a single-type schema by cloning `obj` minus the `type` array.
-            options[i] = try parseSingleType(ctx, obj, t.string, depth);
+        if (type_val.array.items.len > max_type_list_len) {
+            return ctx.invalid("'type' lists more than {d} entries", .{max_type_list_len});
         }
-        const node = try arena.create(Node);
-        node.* = .{ .kind = .any_of, .any_of_options = options };
-        return node;
+        // Deduplicate type names in declaration order so repeated entries (e.g. ["object","object"])
+        // never re-parse the same object/array subtree exponentially.
+        var unique: [7][]const u8 = undefined;
+        var n_unique: usize = 0;
+        for (type_val.array.items) |t| {
+            if (t != .string) return ctx.invalid("'type' must be a string or an array of strings", .{});
+            var dup = false;
+            for (unique[0..n_unique]) |prev| {
+                if (std.mem.eql(u8, prev, t.string)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            if (n_unique == unique.len) {
+                return ctx.unsupported("type '{s}' is not supported", .{t.string[0..@min(t.string.len, 48)]});
+            }
+            unique[n_unique] = t.string;
+            n_unique += 1;
+        }
+        if (n_unique == 1) {
+            return try parseSingleType(ctx, obj, unique[0], depth);
+        }
+        var options = try arena.alloc(*const Node, n_unique);
+        for (unique[0..n_unique], 0..) |t_name, i| {
+            try ctx.consumeVisit();
+            options[i] = try parseSingleType(ctx, obj, t_name, depth);
+        }
+        return ctx.allocNode(.{ .kind = .any_of, .any_of_options = options });
     }
     if (type_val != .string) return ctx.invalid("'type' must be a string or an array of strings", .{});
     return try parseSingleType(ctx, obj, type_val.string, depth);
@@ -267,6 +401,9 @@ fn parseNode(ctx: *Ctx, value: std.json.Value, depth: usize) ParseError!*const N
 fn parseAnyOf(ctx: *Ctx, key: []const u8, v: std.json.Value, depth: usize) ParseError!*const Node {
     const arena = ctx.arena;
     if (v != .array or v.array.items.len == 0) return ctx.invalid("'{s}' must be a non-empty array", .{key});
+    if (v.array.items.len > ctx.budget.limit -| ctx.budget.visited) {
+        return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+    }
     var options = try arena.alloc(*const Node, v.array.items.len);
     var n: usize = 0;
     for (v.array.items) |item| {
@@ -276,14 +413,12 @@ fn parseAnyOf(ctx: *Ctx, key: []const u8, v: std.json.Value, depth: usize) Parse
         n += 1;
     }
     if (n == 0) return ctx.invalid("every '{s}' option is false: no value conforms", .{key});
-    const node = try arena.create(Node);
-    node.* = .{ .kind = .any_of, .any_of_options = options[0..n] };
-    return node;
+    return ctx.allocNode(.{ .kind = .any_of, .any_of_options = options[0..n] });
 }
 
 fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8, depth: usize) ParseError!*const Node {
     const arena = ctx.arena;
-    const node = try arena.create(Node);
+    const node = try ctx.allocNode(.{ .kind = .any });
 
     if (std.mem.eql(u8, t, "null")) {
         node.* = .{ .kind = .null_ };
@@ -301,8 +436,20 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8, depth: usi
         var pattern_nfa: ?*const regex.Nfa = null;
         if (obj.get("pattern")) |pv| {
             if (pv != .string) return ctx.invalid("'pattern' must be a string", .{});
-            pattern_nfa = regex.compile(arena, pv.string) catch
-                return ctx.refuse(error.InvalidPattern, "string 'pattern' {s} does not compile", .{pv.string[0..@min(pv.string.len, 48)]});
+            if (ctx.pattern_count >= max_schema_patterns) {
+                return ctx.refuse(error.InvalidPattern, "schema exceeds maximum of {d} string 'pattern' constraints", .{max_schema_patterns});
+            }
+            const remaining = max_schema_regex_states -| ctx.regex_states_used;
+            if (remaining == 0) {
+                return ctx.refuse(error.InvalidPattern, "schema exceeds maximum compiled 'pattern' state budget ({d})", .{max_schema_regex_states});
+            }
+            pattern_nfa = regex.compileWithStateLimit(arena, pv.string, remaining) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.RegexTooDeep => ctx.refuse(error.InvalidPattern, "string 'pattern' nesting exceeds maximum depth {d}", .{regex.max_parse_depth}),
+                else => ctx.refuse(error.InvalidPattern, "string 'pattern' {s} does not compile or exceeds state budget", .{pv.string[0..@min(pv.string.len, 48)]}),
+            };
+            ctx.pattern_count += 1;
+            ctx.regex_states_used += pattern_nfa.?.states.len;
         }
         const min = try readCount(ctx, obj, "minLength");
         const max = try readCount(ctx, obj, "maxLength");
@@ -350,7 +497,11 @@ fn parseObject(ctx: *Ctx, obj: std.json.ObjectMap, depth: usize) ParseError!Node
     var required: std.StringArrayHashMapUnmanaged(void) = .empty;
     if (obj.get("required")) |r| {
         if (r != .array) return ctx.invalid("'required' must be an array of strings", .{});
+        if (r.array.items.len > ctx.budget.limit -| ctx.budget.visited) {
+            return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+        }
         for (r.array.items) |item| {
+            try ctx.consumeVisit();
             if (item != .string) return ctx.invalid("'required' must be an array of strings", .{});
             try required.put(arena, item.string, {});
         }
@@ -359,6 +510,9 @@ fn parseObject(ctx: *Ctx, obj: std.json.ObjectMap, depth: usize) ParseError!Node
         if (pv != .object) return ctx.invalid("'properties' must be an object", .{});
         break :blk pv.object;
     } else .empty;
+    if (declared.count() > ctx.budget.limit -| ctx.budget.visited) {
+        return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+    }
 
     var props: std.ArrayListUnmanaged(Property) = .empty;
     try props.ensureTotalCapacity(arena, declared.count() + required.count());
@@ -373,7 +527,7 @@ fn parseObject(ctx: *Ctx, obj: std.json.ObjectMap, depth: usize) ParseError!Node
     for (required.keys()) |name| {
         if (declared.contains(name)) continue;
         if (!additional) return ctx.invalid("required '{s}' is not in 'properties' and 'additionalProperties' is false", .{clip(name)});
-        props.appendAssumeCapacity(.{ .name = try arena.dupe(u8, name), .schema = extra orelse try leaf(arena, .any), .required = true });
+        props.appendAssumeCapacity(.{ .name = try arena.dupe(u8, name), .schema = extra orelse try ctx.allocNode(.{ .kind = .any }), .required = true });
     }
     // Sorted by bytes: the grammar narrows a key being typed to a run of this list.
     std.mem.sort(Property, props.items, {}, lessThanProperty);
@@ -402,6 +556,9 @@ fn lessThanBytes(_: void, a: []const u8, b: []const u8) bool {
 fn makeEnum(ctx: *Ctx, items: []const std.json.Value) ParseError!*const Node {
     const arena = ctx.arena;
     if (items.len == 0) return ctx.invalid("'enum' lists no value", .{});
+    if (items.len > ctx.budget.limit -| ctx.budget.visited) {
+        return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+    }
     var n_strings: usize = 0;
     for (items) |v| n_strings += @intFromBool(v == .string);
     const strings = try arena.alloc([]const u8, n_strings);
@@ -410,11 +567,12 @@ fn makeEnum(ctx: *Ctx, items: []const std.json.Value) ParseError!*const Node {
     var l: usize = 0;
     for (items) |v| {
         if (v == .string) {
+            try ctx.consumeVisit();
             strings[s] = try arena.dupe(u8, v.string);
             s += 1;
         } else {
-            literals[l] = canonicalJson(arena, v) catch |err| return switch (err) {
-                error.InvalidSchema => ctx.invalid("an 'enum' value nests deeper than {d}", .{max_schema_depth}),
+            literals[l] = canonicalJson(ctx, v) catch |err| return switch (err) {
+                error.InvalidSchema => if (ctx.detail != null and ctx.detail.?.len > 0) error.InvalidSchema else ctx.invalid("an 'enum' value nests deeper than {d}", .{max_schema_depth}),
                 else => err,
             };
             l += 1;
@@ -422,21 +580,21 @@ fn makeEnum(ctx: *Ctx, items: []const std.json.Value) ParseError!*const Node {
     }
     std.mem.sort([]const u8, strings, {}, lessThanBytes);
     std.mem.sort([]const u8, literals, {}, lessThanBytes);
-    const node = try arena.create(Node);
-    node.* = .{ .kind = .enum_, .enum_strings = strings, .enum_literals = literals };
-    return node;
+    return ctx.allocNode(.{ .kind = .enum_, .enum_strings = strings, .enum_literals = literals });
 }
 
 /// Render a `std.json.Value` to canonical JSON text (no extraneous whitespace).
 /// Used so the grammar can prefix-match against allowed enum/const literals byte-by-byte.
-fn canonicalJson(arena: std.mem.Allocator, value: std.json.Value) ParseError![]const u8 {
+fn canonicalJson(ctx: *Ctx, value: std.json.Value) ParseError![]const u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(arena);
-    try writeCanonical(arena, &buf, value, 0);
-    return try buf.toOwnedSlice(arena);
+    errdefer buf.deinit(ctx.arena);
+    try writeCanonical(ctx, &buf, value, 0);
+    return try buf.toOwnedSlice(ctx.arena);
 }
 
-fn writeCanonical(arena: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), value: std.json.Value, depth: usize) ParseError!void {
+fn writeCanonical(ctx: *Ctx, buf: *std.ArrayListUnmanaged(u8), value: std.json.Value, depth: usize) ParseError!void {
+    const arena = ctx.arena;
+    try ctx.consumeVisit();
     if (depth > max_schema_depth) return error.InvalidSchema;
     switch (value) {
         .null => try buf.appendSlice(arena, "null"),
@@ -450,14 +608,20 @@ fn writeCanonical(arena: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), va
         },
         .string => |s| try writeJsonString(arena, buf, s),
         .array => |arr| {
+            if (arr.items.len > ctx.budget.limit -| ctx.budget.visited) {
+                return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+            }
             try buf.append(arena, '[');
             for (arr.items, 0..) |item, i| {
                 if (i > 0) try buf.append(arena, ',');
-                try writeCanonical(arena, buf, item, depth + 1);
+                try writeCanonical(ctx, buf, item, depth + 1);
             }
             try buf.append(arena, ']');
         },
         .object => |o| {
+            if (o.count() > ctx.budget.limit -| ctx.budget.visited) {
+                return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+            }
             try buf.append(arena, '{');
             // Sorted keys for deterministic output
             var keys = arena.alloc([]const u8, o.count()) catch return error.OutOfMemory;
@@ -470,7 +634,7 @@ fn writeCanonical(arena: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), va
                 if (j > 0) try buf.append(arena, ',');
                 try writeJsonString(arena, buf, k);
                 try buf.append(arena, ':');
-                try writeCanonical(arena, buf, o.get(k).?, depth + 1);
+                try writeCanonical(ctx, buf, o.get(k).?, depth + 1);
             }
             try buf.append(arena, '}');
         },
@@ -816,5 +980,176 @@ test "a bound spelled as a whole float or as the client's digits is read" {
         defer s.deinit();
         try testing.expectEqual(@as(?u32, 1), s.root.str_min_len);
         try testing.expectEqual(@as(?u32, std.math.maxInt(u32)), s.root.str_max_len);
+    }
+}
+
+test "25-level nested duplicate type array parses in bounded time and memory (M-43)" {
+    const a = testing.allocator;
+    // Exact 25-level nested {"type":["object","object"],"properties":{"a":...}} (~1.3 KiB)
+    // previously exploded to 2^25 (~33.5M) parses and ~9 GiB RAM.
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    defer src.deinit(a);
+    const levels: usize = 25;
+    for (0..levels) |_| {
+        try src.appendSlice(a, "{\"type\":[\"object\",\"object\"],\"properties\":{\"a\":");
+    }
+    try src.appendSlice(a, "{\"type\":\"string\"}");
+    for (0..levels) |_| try src.appendSlice(a, "}}");
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, src.items, .{});
+    defer parsed.deinit();
+
+    // Bounded 256 KiB buffer catches any exponential allocation immediately without blowing host RAM.
+    const cap_buf = try a.alloc(u8, 256 * 1024);
+    defer a.free(cap_buf);
+    var fba = std.heap.FixedBufferAllocator.init(cap_buf);
+
+    const t0 = std.Io.Clock.awake.now(testing.io);
+    var s = try parse(fba.allocator(), parsed.value);
+    defer s.deinit();
+    const elapsed_ns = t0.durationTo(std.Io.Clock.awake.now(testing.io)).toNanoseconds();
+
+    try testing.expect(elapsed_ns < 5 * std.time.ns_per_ms);
+    try testing.expect(fba.end_index < 64 * 1024);
+    // Deduplicating ["object","object"] collapses to a single object node chain of depth 25.
+    var cur = s.root;
+    for (0..levels) |_| {
+        try testing.expectEqual(Kind.object, cur.kind);
+        try testing.expectEqual(@as(usize, 1), cur.obj_properties.len);
+        cur = cur.obj_properties[0].schema;
+    }
+    try testing.expectEqual(Kind.string, cur.kind);
+}
+
+test "schema pattern count, cumulative regex state budget, and deep regex nesting are refused (M-88, M-05)" {
+    const a = testing.allocator;
+
+    // 1. Pattern count cap: 65 distinct properties each with a tiny pattern.
+    {
+        var src: std.ArrayListUnmanaged(u8) = .empty;
+        defer src.deinit(a);
+        try src.appendSlice(a, "{\"type\":\"object\",\"properties\":{");
+        for (0..65) |i| {
+            if (i > 0) try src.append(a, ',');
+            try src.print(a, "\"p{d}\":{{\"type\":\"string\",\"pattern\":\"[a-z]+\"}}", .{i});
+        }
+        try src.appendSlice(a, "}}");
+        const v = try std.json.parseFromSlice(std.json.Value, a, src.items, .{});
+        defer v.deinit();
+        var detail: Detail = .{};
+        try testing.expectError(error.InvalidPattern, parseExplained(a, v.value, &detail));
+        try testing.expect(std.mem.indexOf(u8, detail.text(), "pattern") != null);
+    }
+
+    // 2. Cumulative regex state budget across patterns: 5 * a{1000} = 10,000 states > 8,192.
+    {
+        var src: std.ArrayListUnmanaged(u8) = .empty;
+        defer src.deinit(a);
+        try src.appendSlice(a, "{\"type\":\"object\",\"properties\":{");
+        for (0..5) |i| {
+            if (i > 0) try src.append(a, ',');
+            try src.print(a, "\"p{d}\":{{\"type\":\"string\",\"pattern\":\"a{{1000}}\"}}", .{i});
+        }
+        try src.appendSlice(a, "}}");
+        const v = try std.json.parseFromSlice(std.json.Value, a, src.items, .{});
+        defer v.deinit();
+        var detail: Detail = .{};
+        try testing.expectError(error.InvalidPattern, parseExplained(a, v.value, &detail));
+        try testing.expect(std.mem.indexOf(u8, detail.text(), "pattern") != null);
+    }
+
+    // 3. Deeply nested regex pattern inside schema is refused cleanly as InvalidPattern.
+    {
+        var src: std.ArrayListUnmanaged(u8) = .empty;
+        defer src.deinit(a);
+        try src.appendSlice(a, "{\"type\":\"string\",\"pattern\":\"");
+        for (0..1000) |_| try src.append(a, '(');
+        try src.appendSlice(a, "\"}");
+        const v = try std.json.parseFromSlice(std.json.Value, a, src.items, .{});
+        defer v.deinit();
+        var detail: Detail = .{};
+        try testing.expectError(error.InvalidPattern, parseExplained(a, v.value, &detail));
+        try testing.expect(std.mem.indexOf(u8, detail.text(), "pattern") != null);
+    }
+}
+
+test "type list length cap and global SchemaVisitBudget refuse adversarial branching schemas (M-43)" {
+    const a = testing.allocator;
+
+    // Raw type array exceeding max_type_list_len is refused even if entries are valid strings.
+    {
+        var src: std.ArrayListUnmanaged(u8) = .empty;
+        defer src.deinit(a);
+        try src.appendSlice(a, "{\"type\":[");
+        for (0..max_type_list_len + 1) |i| {
+            if (i > 0) try src.append(a, ',');
+            try src.appendSlice(a, "\"string\"");
+        }
+        try src.appendSlice(a, "]}");
+        const v = try std.json.parseFromSlice(std.json.Value, a, src.items, .{});
+        defer v.deinit();
+        var detail: Detail = .{};
+        try testing.expectError(error.InvalidSchema, parseExplained(a, v.value, &detail));
+        try testing.expect(std.mem.indexOf(u8, detail.text(), "'type'") != null);
+    }
+
+    // Wide schema exceeding max_schema_visits is refused cleanly by SchemaVisitBudget.
+    {
+        var src: std.ArrayListUnmanaged(u8) = .empty;
+        defer src.deinit(a);
+        try src.appendSlice(a, "{\"type\":\"object\",\"properties\":{");
+        for (0..max_schema_visits + 16) |i| {
+            if (i > 0) try src.append(a, ',');
+            try src.print(a, "\"k{d}\":{{\"type\":\"integer\"}}", .{i});
+        }
+        try src.appendSlice(a, "}}");
+        const v = try std.json.parseFromSlice(std.json.Value, a, src.items, .{});
+        defer v.deinit();
+        var detail: Detail = .{};
+        const t0 = std.Io.Clock.awake.now(testing.io);
+        try testing.expectError(error.InvalidSchema, parseExplained(a, v.value, &detail));
+        const elapsed_ns = t0.durationTo(std.Io.Clock.awake.now(testing.io)).toNanoseconds();
+        try testing.expect(elapsed_ns < 50 * std.time.ns_per_ms);
+        try testing.expect(std.mem.indexOf(u8, detail.text(), "budget") != null);
+    }
+
+    // Large object inside `const`/`enum` fails budget pre-check BEFORE allocating/sorting all keys.
+    {
+        var src: std.ArrayListUnmanaged(u8) = .empty;
+        defer src.deinit(a);
+        try src.appendSlice(a, "{\"const\":{");
+        for (0..max_schema_visits + 64) |i| {
+            if (i > 0) try src.append(a, ',');
+            try src.print(a, "\"k{d}\":1", .{i});
+        }
+        try src.appendSlice(a, "}}");
+        const v = try std.json.parseFromSlice(std.json.Value, a, src.items, .{});
+        defer v.deinit();
+        // A 4 KiB buffer is far smaller than arena.alloc([]const u8, 4160) (~66 KiB), so
+        // pre-checking the budget before allocating returns InvalidSchema rather than OutOfMemory.
+        var small_buf: [4 * 1024]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&small_buf);
+        var detail: Detail = .{};
+        try testing.expectError(error.InvalidSchema, parseExplained(fba.allocator(), v.value, &detail));
+        try testing.expect(std.mem.indexOf(u8, detail.text(), "budget") != null);
+    }
+
+    // Unsatisfiable recursive container cycles requiring > max_schema_depth frames are refused at parse time.
+    {
+        for ([_][]const u8{
+            "{\"type\":\"array\",\"items\":{\"$ref\":\"#\"},\"minItems\":1}",
+            "{\"type\":\"object\",\"properties\":{\"c\":{\"$ref\":\"#\"}},\"required\":[\"c\"]}",
+        }) |bad_schema| {
+            const v = try std.json.parseFromSlice(std.json.Value, a, bad_schema, .{});
+            defer v.deinit();
+            var detail: Detail = .{};
+            const got = parseExplained(a, v.value, &detail);
+            if (got) |s| {
+                var owned = s;
+                owned.deinit();
+            } else |_| {}
+            try testing.expectError(error.InvalidSchema, got);
+            try testing.expect(std.mem.indexOf(u8, detail.text(), "nesting") != null);
+        }
     }
 }
