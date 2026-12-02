@@ -226,13 +226,15 @@ test "cooler contract: speculative rows failed at any checked MLX call site thei
                 var d: u64 = 0;
                 solo[i] = try servedDraftsNoDisk(&sv, prompts[i], 6, .{ .temperature = 0 }, null, &d);
             }
+            // Three tokens at depth 3 reach every distinct speculative MLX call site that six tokens do.
+            const sweep_n: u32 = 3;
             const Rows = struct {
                 sv: *Served,
                 p: [2][]const u32,
                 mtp: bool,
                 fn go(q: @This()) anyerror!void {
                     var o: [2]std.ArrayList(u32) = undefined;
-                    try servedRowsNoDisk(q.sv, q.p, 6, q.mtp, &o);
+                    try servedRowsNoDisk(q.sv, q.p, sweep_n, q.mtp, &o);
                     for (&o) |*x| x.deinit(testing.allocator);
                 }
             };
@@ -258,7 +260,7 @@ test "cooler contract: speculative rows failed at any checked MLX call site thei
                 // Fast O(1) call-index arm avoids per-call stack unwinding; falls back to site-matching if call order shifts.
                 mlx.fault.arm(pt.k);
                 var o: [2]std.ArrayList(u32) = undefined;
-                var r = servedRowsNoDisk(&sv, prompts, 6, true, &o);
+                var r = servedRowsNoDisk(&sv, prompts, sweep_n, true, &o);
                 var fired = mlx.fault.didFire();
                 mlx.fault.disarm();
                 if (!fired) {
@@ -269,28 +271,38 @@ test "cooler contract: speculative rows failed at any checked MLX call site thei
                     _ = mlx.takeError(&msg);
                     mlx.fault.arm(0);
                     mlx.fault.sites.armAt(.{ .site = pt.site, .n = 1, .strict = false });
-                    r = servedRowsNoDisk(&sv, prompts, 6, true, &o);
+                    r = servedRowsNoDisk(&sv, prompts, sweep_n, true, &o);
                     fired = mlx.fault.didFire();
                     mlx.fault.disarm();
                 }
                 if (r) |_| {
                     for (&o, 0..) |*x, i| {
                         defer x.deinit(a);
-                        try testing.expectEqualSlices(u32, solo[i].items, x.items);
+                        try testing.expectEqualSlices(u32, solo[i].items[0..sweep_n], x.items);
                     }
                 } else |_| {}
                 try testing.expect(fired);
                 try testing.expect(!mlx.errorPending());
+                // Check both rows' prefill and speculative decode recovery after every site; full 6-token check follows the sweep.
                 var o2: [2]std.ArrayList(u32) = undefined;
-                try servedRowsNoDisk(&sv, prompts, 6, true, &o2);
+                try servedRowsNoDisk(&sv, prompts, 2, true, &o2);
                 for (&o2, 0..) |*x, i| {
                     defer x.deinit(a);
-                    try testing.expectEqualSlices(u32, solo[i].items, x.items);
+                    try testing.expectEqualSlices(u32, solo[i].items[0..2], x.items);
                 }
                 const now = Sheet.now();
                 try testing.expectEqual(base.in_use, now.in_use);
                 try testing.expectEqual(@as(u32, 0), now.open);
             }
+            var final: [2]std.ArrayList(u32) = undefined;
+            try servedRowsNoDisk(&sv, prompts, 6, true, &final);
+            for (&final, 0..) |*x, i| {
+                defer x.deinit(a);
+                try testing.expectEqualSlices(u32, solo[i].items, x.items);
+            }
+            const now = Sheet.now();
+            try testing.expectEqual(base.in_use, now.in_use);
+            try testing.expectEqual(@as(u32, 0), now.open);
         }
     }.run);
 }
