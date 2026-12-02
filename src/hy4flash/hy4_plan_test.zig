@@ -1332,8 +1332,10 @@ test "hy4 plan: joined ticks of 2, 3 and 8 requests at different positions run a
         .{ 4, 17, 13, 0, 0, 0, 0, 0 },
         .{ 3, 5, 7, 9, 13, 17, 20, 1 },
     };
-    var solo: [3][8]hy4_model_mod.Request = undefined;
-    var joined: [3][8]hy4_model_mod.Request = undefined;
+    const solo = try a.create([3][8]hy4_model_mod.Request);
+    defer a.destroy(solo);
+    const joined = try a.create([3][8]hy4_model_mod.Request);
+    defer a.destroy(joined);
     var made: [3]usize = @splat(0);
     defer for (0..3) |k| for (0..made[k]) |i| {
         solo[k][i].deinit();
@@ -1529,8 +1531,10 @@ test "hy4 plan: joined ticks of 9, 12 and 16 requests run as executions of their
         for (0..n) |i| picks[k][i] = (2 * i + k + 1) % 32;
     }
     try testing.expect(p.joined >= 16);
-    var solo: [3][16]hy4_model_mod.Request = undefined;
-    var joined: [3][16]hy4_model_mod.Request = undefined;
+    const solo = try a.create([3][16]hy4_model_mod.Request);
+    defer a.destroy(solo);
+    const joined = try a.create([3][16]hy4_model_mod.Request);
+    defer a.destroy(joined);
     var made: [3]usize = @splat(0);
     defer for (0..3) |k| for (0..made[k]) |i| {
         solo[k][i].deinit();
