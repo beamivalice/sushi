@@ -230,6 +230,9 @@ fn logDone() void {
 
 pub const std_options: std.Options = .{
     .logFn = log,
+    // Keep frame-pointer unwinding active even when `-Dstrip=true` strips DWARF
+    // (aarch64-macos ABI preserves x29 frame pointers with zero DWARF).
+    .allow_stack_tracing = true,
 };
 
 var log_err_count: usize = 0;

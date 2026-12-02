@@ -20,9 +20,23 @@ export DSV41_EPI_TINY="$SUSHI_FIXTURES/dsv41-epi-tiny"
 export HY4_BF16_TINY="$SUSHI_FIXTURES/hy4-bf16-tiny"
 export HY4_STQ_TINY="$SUSHI_FIXTURES/hy4-stq-tiny"
 export HY4_BF16_TINY_STQ="$SUSHI_FIXTURES/hy4-bf16-tiny-stq"
-export STEP5_BF16_TINY="$SUSHI_FIXTURES/step5-bf16-tiny"
-export STEP5_BF16_TINY_MTP="$SUSHI_FIXTURES/step5-bf16-tiny-mtp"
-export STEP5_BF16_TINY_STQ="$SUSHI_FIXTURES/step5-bf16-tiny-stq"
-export STEP5_STQ_TINY="$SUSHI_FIXTURES/step5-stq-tiny"
 export QWEN4_TEST_MODEL="$SUSHI_FIXTURES/qwen4-stq-cut"
-SUSHI_FIXTURE_ENVS="QWEN4_STQ_TINY QWEN4_BF16_TINY DSV41_STQ_TINY DSV41_STQ_TINY_PM DSV41_TINY DSV41_EPI_TINY HY4_BF16_TINY HY4_STQ_TINY HY4_BF16_TINY_STQ STEP5_BF16_TINY STEP5_BF16_TINY_MTP STEP5_BF16_TINY_STQ STEP5_STQ_TINY QWEN4_TEST_MODEL"
+SUSHI_FIXTURE_ENVS="QWEN4_STQ_TINY QWEN4_BF16_TINY DSV41_STQ_TINY DSV41_STQ_TINY_PM DSV41_TINY DSV41_EPI_TINY HY4_BF16_TINY HY4_STQ_TINY HY4_BF16_TINY_STQ QWEN4_TEST_MODEL"
+
+# Experimental Step-5 tinies are optional: export and include each in SUSHI_FIXTURE_ENVS only when its folder exists
+# (unsetting any stale value when absent) so boxes without step5-*-tiny skip cleanly instead of failing with FileNotFound.
+for _pair in \
+  "STEP5_BF16_TINY:step5-bf16-tiny" \
+  "STEP5_BF16_TINY_MTP:step5-bf16-tiny-mtp" \
+  "STEP5_BF16_TINY_STQ:step5-bf16-tiny-stq" \
+  "STEP5_STQ_TINY:step5-stq-tiny"; do
+  _var="${_pair%%:*}"
+  _dir="$SUSHI_FIXTURES/${_pair#*:}"
+  if [ -d "$_dir" ]; then
+    export "$_var=$_dir"
+    SUSHI_FIXTURE_ENVS="$SUSHI_FIXTURE_ENVS $_var"
+  else
+    unset "$_var"
+  fi
+done
+unset _pair _var _dir

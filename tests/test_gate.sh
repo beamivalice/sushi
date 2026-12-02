@@ -211,6 +211,15 @@ has "the guards' own zig build keeps its cache in the gate dir" "$(grep '^guards
 has "the test step sees the fixture envs" "$(grep '^zig test ' "$CALLS")" "QWEN4_STQ_TINY=$QWEN_TINY"
 has "  DSV41_EPI_TINY among them" "$(grep '^zig test ' "$CALLS")" "DSV41_EPI_TINY=$TMP/models/tiny-models/dsv41-epi-tiny"
 ok "the record names DSV41_EPI_TINY's fixture" "$(field "$REC" fixtures.DSV41_EPI_TINY)" "$TMP/models/tiny-models/dsv41-epi-tiny"
+ok "missing optional STEP5_BF16_TINY is omitted from the record" "$(field "$REC" fixtures.STEP5_BF16_TINY > /dev/null && echo yes || echo no)" "no"
+ok "fixture_envs.sh clears stale STEP5_BF16_TINY when its folder is absent" "$(
+  STEP5_BF16_TINY=/stale/path bash -euo pipefail -c 'source "$1"; echo "${STEP5_BF16_TINY:-unset}|$SUSHI_FIXTURE_ENVS"' _ "$REPO/tests/lib/fixture_envs.sh" | grep -c '^unset|'
+)" "1"
+mkdir -p "$TMP/models/tiny-models/step5-bf16-tiny"
+ok "fixture_envs.sh exports optional STEP5_BF16_TINY and registers it when present" "$(
+  bash -euo pipefail -c 'source "$1"; echo "${STEP5_BF16_TINY:-unset}|$SUSHI_FIXTURE_ENVS"' _ "$REPO/tests/lib/fixture_envs.sh" | grep -c "^$TMP/models/tiny-models/step5-bf16-tiny|.*STEP5_BF16_TINY"
+)" "1"
+rmdir "$TMP/models/tiny-models/step5-bf16-tiny"
 for s in build test; do
   has "zig build $s keeps its cache in the gate dir" "$(grep "^zig $s " "$CALLS")" "--cache-dir $GATE_DIR/zig-cache"
 done
