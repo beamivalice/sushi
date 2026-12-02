@@ -126,10 +126,10 @@ pub fn launchCounted(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []co
 /// The fragment layout and the 16-row matrix-unit product the NAX kernels share.
 pub const NAX_HEADER =
     \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-    \\inline short dsv41_nax_r(ushort lane, int i) { const short qid = short(lane) >> 2; return ((qid & 4) | ((short(lane) >> 1) & 3)) + (i >> 2) * 8; }
-    \\inline short dsv41_nax_c(ushort lane, int i) { const short qid = short(lane) >> 2; return ((qid & 2) | (short(lane) & 1)) * 4 + (i & 3); }
+    \\inline short sushi_nax_r(ushort lane, int i) { const short qid = short(lane) >> 2; return ((qid & 4) | ((short(lane) >> 1) & 3)) + (i >> 2) * 8; }
+    \\inline short sushi_nax_c(ushort lane, int i) { const short qid = short(lane) >> 2; return ((qid & 2) | (short(lane) & 1)) * 4 + (i & 3); }
     \\template <int N, int KK, typename AT, typename BT>
-    \\inline void dsv41_nax_mma(thread float* c, thread const AT* a, thread const BT* b) {
+    \\inline void sushi_nax_mma(thread float* c, thread const AT* a, thread const BT* b) {
     \\  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, N, KK, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     \\  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
     \\  auto ca = op.template get_left_input_cooperative_tensor<AT, BT, float>();

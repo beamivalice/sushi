@@ -83,7 +83,8 @@ fn classifyKernel(k: core.KernelStat, prof_steps: usize, total_rows: usize) Stag
     if (hasAny(k.name, &.{
         "dsv41_attn",
         "dsv41_index",
-        "dsv41_topk",
+        "sushi_index",
+        "sushi_topk",
         "dsv41_cand",
         "dsv41_rope",
         "dsv41_kv",
@@ -112,7 +113,7 @@ fn classifyKernel(k: core.KernelStat, prof_steps: usize, total_rows: usize) Stag
         "sushi_exl3_prefill_reduce",
         "dsv41_moe_",
     })) return .moe_routed;
-    if (is_linear or hasAny(k.name, &.{ "dsv41_hc_", "dsv41_engram", "sushi_exl3_moe_" })) return .trunk_shared;
+    if (is_linear or hasAny(k.name, &.{ "dsv41_hc_", "sushi_hc_", "dsv41_engram", "sushi_exl3_moe_" })) return .trunk_shared;
     return .other;
 }
 

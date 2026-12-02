@@ -411,7 +411,7 @@ const static_specs = [_]KernelSpec{
 
     // ── src/hc_kernels.zig (5 shared kernels; DSv41-only HC kernels live in src/dsv41/metallib.zig) ──
     .{
-        .name = "dsv41_hc_mix",
+        .name = "sushi_hc_mix",
         .header = hc.HC_HEADER,
         .source = hc.HC_MIX_SOURCE,
         .inputs = &.{
@@ -558,7 +558,7 @@ const static_specs = [_]KernelSpec{
 
     // ── src/sparse_select.zig (5 shared kernels; DSv41 index_tile kernels live in src/dsv41/metallib.zig) ──
     .{
-        .name = "dsv41_topk",
+        .name = "sushi_topk",
         .header = sparse.TOPK_HEADER,
         .source = sparse.TOPK_SOURCE,
         .inputs = &.{
@@ -569,7 +569,7 @@ const static_specs = [_]KernelSpec{
         .params = &.{.{ .name = "TG", .kind = .fc_int }},
     },
     .{
-        .name = "dsv41_topk_below",
+        .name = "sushi_topk_below",
         .header = sparse.TOPK_HEADER,
         .source = sparse.TOPK_BELOW_SOURCE,
         .inputs = &.{
@@ -581,7 +581,7 @@ const static_specs = [_]KernelSpec{
         .params = &.{.{ .name = "TG", .kind = .fc_int }},
     },
     .{
-        .name = "dsv41_topk_chunk",
+        .name = "sushi_topk_chunk",
         .header = sparse.TOPK_HEADER,
         .source = sparse.TOPK_CHUNK_SOURCE,
         .inputs = &.{
@@ -592,7 +592,7 @@ const static_specs = [_]KernelSpec{
         .params = &.{.{ .name = "TG", .kind = .fc_int }},
     },
     .{
-        .name = "dsv41_topk_merge",
+        .name = "sushi_topk_merge",
         .header = sparse.TOPK_HEADER,
         .source = sparse.TOPK_MERGE_SOURCE,
         .inputs = &.{
@@ -604,7 +604,7 @@ const static_specs = [_]KernelSpec{
         .params = &.{.{ .name = "TG", .kind = .fc_int }},
     },
     .{
-        .name = "dsv41_index_scores",
+        .name = "sushi_index_scores",
         .source = sparse.IDX_SCORE_SOURCE,
         .inputs = &.{
             .{ .name = "q", .ty = fix(.float32) },

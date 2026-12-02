@@ -118,7 +118,7 @@ mixes, sinks and the gate bias f32. Each backbone layer sits in its own shard (~
   (`index_stream_tile`, 32768) scores one tile of keys at a time with the matrix kernel (unpacking only that tile) and folds
   each tile's top-k into a running top-k, so no `[rows, keys]` scores exist. The candidate source folds its block maxima
   the same way into its mask, and later layers mask each tile with theirs. The picks are the whole row's, order and ties
-  included: the running ids precede the tile's, so the merged row's ties go to the lower id as `dsv41_topk` does. A
+  included: the running ids precede the tile's, so the merged row's ties go to the lower id as `sushi_topk` does. A
   tile scores the bits of the whole list's columns (`indexScoresTile` takes the tile's key offset, a multiple of the
   kernel's key tile). A decode-width block (up to 16 rows) scores the packed index keys directly
   (`indexScoresPacked`), with no unpacked copy. A trace run keeps the whole scores.
@@ -179,13 +179,13 @@ mixes, sinks and the gate bias f32. Each backbone layer sits in its own shard (~
   last-token step ran 0.5 s and 0.7 s longer (595.6 against 700.9 tok/s; chunks 2 and 3 equal at 2508 and 1019 ms; not
   isolated, likely the new kernels' first compile); a cold prefill fill reads 6.9-8.8 GB/s against 7.5-9.3. Adaptive DSpark 61.0 against 62.5 with a
   different row mix (1.46 against 1.71 tokens a round), inside the boot-to-boot spread.
-- **Hyper-connection folds** (a narrow block whose attention does not fold; the [fold stack](#fused-kernels) moves the split onto the attention launch): the FFN stage (`dsv41_hc_stage_z`) splits the attention's mixes itself, one simdgroup in each
-  threadgroup, so the attention side has no `dsv41_hc_split` dispatch (a layer less; on e4c87be5 serial `--no-mtp` 47.9
+- **Hyper-connection folds** (a narrow block whose attention does not fold; the [fold stack](#fused-kernels) moves the split onto the attention launch): the FFN stage (`sushi_hc_stage_z`) splits the attention's mixes itself, one simdgroup in each
+  threadgroup, so the attention side has no `sushi_hc_split` dispatch (a layer less; on e4c87be5 serial `--no-mtp` 47.9
   tok/s at 4.7k against 47.8, the same 600 greedy tokens: a tie that removes 40 dispatches; one boot, GPU lock, QUIET,
   fans max, die 48 C, taskpolicy -a). The FFN-side split and expand stay: the FFN output's `hcExpand` is the MLX op chain,
   whose f32 matmul is TF32-class (rms error 7.6e-4 against the f64 truth, the `_x` kernel's arithmetic 4.6e-8; 9% of bf16
   and every f32 element differ), so folding it into the next stage's decode kernel changes output bytes and needs the KLD
-  gate. A wide block instead runs the chain's own arithmetic in one pass (`dsv41_hc_expand`: operands truncated to 10
+  gate. A wide block instead runs the chain's own arithmetic in one pass (`sushi_hc_expand`: operands truncated to 10
   mantissa bits, exact products, `(p0 + p1) + (p2 + p3)`, bit-identical), which is why it is not a KLD matter.
   Measured on c5fec957 plus this change (kernel bench, quiet box, AC, `taskpolicy -a`, 9 rounds): the expand of 2048 rows 3.4 ms to 0.6, the
   FFN stage (expand + mix + norm) 5.1 to 2.2; at 512 rows 2.1 to 0.4 and 1.7 to 0.7. End to end, resident 32K stage profile
@@ -193,7 +193,7 @@ mixes, sinks and the gate bias f32. Each backbone layer sits in its own shard (~
   max): the 2048 chunk ending at 30,720 ran `hc_ffn` 132.7 + 10.4 (encoder + decoder) to 50.1 + 6.6 ms and `expand` 95.2 + 8.6
   to 12.4 + 4.2, total 2,000.6 to 1,854.2 ms; the 32,768-token prefill 1,015.6 to 1,107.7 tok/s. What is left of the stage
   (mix and norm, 1.6 ms of the 2.2 per layer) keeps its reduction order, so it is not fused further.
-  The wide mix (`dsv41_hc_mix`, 1.5 of that stage's 1.7 ms at 2048 rows, the rest norm 0.2 and split 0.1) took the
+  The wide mix (`sushi_hc_mix`, 1.5 of that stage's 1.7 ms at 2048 rows, the rest norm 0.2 and split 0.1) took the
   largest share of the stage, and its tile, not a fold, was the lever: every (row, mix) dot keeps its order whatever tile
   runs it, so the tile (`hc_mix_tile`) moves only time. Quiet and contended ubench rungs of `dsv41.hc_stages` at 2048
   rows: 4 rows x 6 mixes 1.5 ms, 2 x 12 1.0, 2 x 24 1.2, 3 x 12 1.2, 1 x 12 1.6, 4 x 12 1.4, 8 x 6 2.0, 16 x 3 3.6; with
@@ -205,7 +205,7 @@ mixes, sinks and the gate bias f32. Each backbone layer sits in its own shard (~
   rows within 5%. End to end, resident 32K stage profile (`--drop-expert 128 --ssd-budget-gb 94`, one boot each, A e7a7571c, B
   this change, GPU lock, QUIET, fans max): the 2048 chunk ending at 28,672 ran `hc_attn` 40.1 to 31.7 ms and `hc_ffn` 50.8
   to 42.3, total 1,342.4 to 1,327.3 ms; the 32,768-token prefill 1,458.0 to 1,486.2 tok/s.
-  The mix then moved to the matrix units (`dsv41_hc_mix_nax`): it is a `[rows, 20480] x [24, 20480]` product, which the
+  The mix then moved to the matrix units (`sushi_hc_mix_nax`): it is a `[rows, 20480] x [24, 20480]` product, which the
   ALU kernel ran as strict-order FMAs. The mix weights are f32 and not bf16 values, so they reach the unit times 1024 as a
   high and a low half part (two `32 x 16` products a step, about 22 bits kept); the sum of squares stays on the ALUs. The
   order of the sum is not the stage kernel's, so a wide block's mixes differ from the same rows at decode width in
@@ -213,7 +213,7 @@ mixes, sinks and the gate bias f32. Each backbone layer sits in its own shard (~
   ([prefix cache](#prefix-cache)). `dsv41.hc_stages` at 2048 rows (clean tree, quiet, AC,
   `taskpolicy -a`, 9 rounds, arms interleaved): mix 1.0 to 0.2 ms, the attention stage 1.2 to 0.4, the FFN stage 2.0 to 1.0;
   512 rows 0.3 to 0.1, 0.3 to 0.1 and 0.4 to 0.3. Fast bench and the KLD reading: [perf-baselines](perf-baselines.md), [quality-kld](quality-kld.md).
-  `dsv41_hc_expand` runs one thread an output element (grid z = copy, same expression and order per element, bytes equal
+  `sushi_hc_expand` runs one thread an output element (grid z = copy, same expression and order per element, bytes equal
   the one-thread-a-column grid at 1 to 512 rows, D 40 to 5120, stream magnitudes 1e-3 to 400). `dsv41.hc_expand_decode`, one
   decode row x 40 chained calls (quiet, AC, `taskpolicy -a`, 31 rounds, 76583044 plus this change): 9.14 us a call to 8.90 (paired 0.973,
   23 of 31 rounds), a chain of `x + 1` 7.76 us, so the kernel body above dispatch is about 1.4 us and the grid recovers
@@ -289,7 +289,7 @@ cache) and writes the manifest; the second is the rerun that reads it:
 Up to the end of one 48-token greedy request the same-key load runs 56961 engine dispatches in 3570 command buffers, the
 no-manifest load 192341 in 13458: the engine's warm forwards are about 135000 dispatches and 9900 command buffers, and
 GPU busy time falls from 7100 ms to 1120 ms (the request included in both). The manifest holds 480 recipes, among them
-the three decode glue kernels (`dsv41_route_split_slots`, `dsv41_rope_kv_ring`, `dsv41_topk_below`).
+the three decode glue kernels (`dsv41_route_split_slots`, `dsv41_rope_kv_ring`, `sushi_topk_below`).
 
 A manifest of another build recompiles its recipes on 8 threads first: 464 recipes in 2507 ms on a new binary's cold
 cache, against 17568 ms in one thread's order, and the full warm that follows then took 21.2 s (an earlier step of this
@@ -628,24 +628,24 @@ exp/cos/sin are MLX's (`precise`), so an elementwise kernel is bit-identical to 
 |---|---|---|---|
 | `dsv41_moe_gu`, `dsv41_moe_dn` | routed gate/up/SwiGLU/down, sum, shared expert, hyper-connection expand | one token (decode) | no further from an f64 truth than the chain; bf16 within 2 ulps of its peak |
 | `dsv41_moe_act`, `dsv41_moe_combine` | the SwiGLU x weight and the unsort/sum/shared add of the sorted-gather MoE | many rows (prefill) | bit for bit |
-| `dsv41_gate`, `dsv41_route`, `dsv41_topk`, `dsv41_topk_chunk`, `dsv41_topk_merge` | router logits (the router read as stored, bf16, and widened in the kernel), softplus scores/top-k/normalize, the indexer's top-k (a decode block over 131072+ scores splits each row over 8 chunks and merges their picks) | route: always; gate: <= 16 rows; topk: GPU | gate vs f64 truth; route experts equal, best first, an equal score to the lower expert, weights within 2e-6; topk the same set, ties to the lower index, the split the one-threadgroup picks in the same order |
+| `dsv41_gate`, `dsv41_route`, `sushi_topk`, `sushi_topk_chunk`, `sushi_topk_merge` | router logits (the router read as stored, bf16, and widened in the kernel), softplus scores/top-k/normalize, the indexer's top-k (a decode block over 131072+ scores splits each row over 8 chunks and merges their picks) | route: always; gate: <= 16 rows; topk: GPU | gate vs f64 truth; route experts equal, best first, an equal score to the lower expert, weights within 2e-6; topk the same set, ties to the lower index, the split the one-threadgroup picks in the same order |
 | `dsv41_dense_f32x` | the f32 matmul of the compressor projections and of the indexer's head weights | decode rows | vs f64 truth; a row keeps its bytes at every width (`a row's head weights`) |
 | `dsv41_rope_tail`, `dsv41_kv_row` | `rotate` plus the QAT round trip (q, indexer q/k, compressed latent, inverse rotation of the heads); the window row's rms norm, rotation and fp8 round trip | every width | bit for bit (rms in MLX's accumulation order) |
 | `dsv41_rope_kv` | `dsv41_kv_row` and the query's `dsv41_rope_tail` as one launch (the window rows in the first threadgroups, the rotation after) | the attention sublayer when the query and the window row share a dtype and the profiler is off | bit for bit both kernels (`dsv41 rope kv`) |
-| `dsv41_route_split` | `dsv41_route` and the FFN stage's `dsv41_hc_split`: the grid's second threadgroup of a row is the split | a narrow FFN stage whose mixes are still unsplit (`HcMix.z`) | bit for bit both kernels (`dsv41 route split`) |
+| `dsv41_route_split` | `dsv41_route` and the FFN stage's `sushi_hc_split`: the grid's second threadgroup of a row is the split | a narrow FFN stage whose mixes are still unsplit (`HcMix.z`) | bit for bit both kernels (`dsv41 route split`) |
 | `dsv41_route_split_slots` | `dsv41_route_split` and the `take` of a layer's slot map by its picks (the cache map of a queued layer, the resident map of a resident one): the picks' slots leave beside them as `Routes.local` | a decode FFN stage whose layer has such a map | bit for bit (`dsv41 route split: with a slot map ...`) |
 | `dsv41_rope_kv_ring` | `dsv41_rope_kv` and the `slice_update` that writes the window row into the ring: the launch gives the ring after the write (rows copied 16 bytes a thread, the written slots `pos % cap` skipped) | a decode block whose heads read the ring, the ring in the activation dtype | bit for bit, wrapped slots included (`dsv41 rope kv ring: ...`) |
-| `dsv41_topk_below` | `dsv41_topk` and the `where(picks < lens, picks, -1)` mask of the index scan's picks (2 dispatches) | the index scan's top-k in one threadgroup a row (`topkSplits` 1) | bit for bit (`dsv41 topk below: ...`) |
+| `sushi_topk_below` | `sushi_topk` and the `where(picks < lens, picks, -1)` mask of the index scan's picks (2 dispatches) | the index scan's top-k in one threadgroup a row (`topkSplits` 1) | bit for bit (`dsv41 topk below: ...`) |
 | `dsv41_unpack_picks` | a decode block's picks of the packed store: the id clamp, two gathers, FP4 unpack, mask and row numbering (7 dispatches a layer) | `packedPicks` when the picked rows are handed over unpacked (decode, narrow blocks) | bytes: rows and ids of `packedPicksOps` over both FP4 stores, clamped and masked ids |
 | `dsv41_attn_decode`, `_split`, `_merge`, `_decode_ride`, `_split_ride` | one token's window and selected-row attention with the sink and the folded inverse rotation (1..8 splits of 160 rows; with `ratio` a row splits its own `min(K, (pos + 1) / ratio)` picks, so it is its one-row step's bytes in a verify block); with `OG` the heads leave grouped `[og, L, H / og * D]`; `_ride` also splits the attention stage's hc mixes in one more threadgroup a row | one token or a verify block | every split no further from the f64 truth than the chain; the folded rotation bit for bit; the attention output's fp8 round trip (`qat_fp8`, QAT on) folded into the kernel is the separate round trip's bytes |
 | `dsv41_attn_fused` (`_fp4`) | a wide span's whole `attnCore`: window band and picked rows read by index (`_fp4`: straight from the packed FP4 store), online f32 softmax with the sink, no gathered rows or logits | wide chunks (more than 16 rows) on the GPU stream, bf16 activations, 16 divides the heads | 4e-6 to 1.3e-5 of peak against the CPU f32 `attnCore`, where the GPU `attnCore` is 3.5e-4 to 7e-4; the tiny oracle (4 heads) never engages it |
 | `dsv41_attn_nax` (`_fp4`) | `dsv41_attn_fused`'s two products on NAX `matmul2d` fragments (arm `Model.attn_nax`, on where `attnNaxFits` and the load's trial pass); the same tiling, f32 softmax, sink, high + low bf16 P, epilogue store and packed rows; the scores take the keys as the left operand, so a tile's key fragments are read once for both products | the fused kernel's wide chunks on an M5 (`attnNaxFits`: heads multiple of 16, width a multiple of 256) | 3.0e-6 to 6.6e-6 of peak against the CPU f32 `attnCore` (the fused kernel 3.1e-6 to 1.3e-5 on the same cases); packed rows and the epilogue store equal the NAX gather and op chain byte for byte |
 | `dsv41_attn_softmax` | the f16 arm of a wide span (`Model.attn_f16`, off) | wide spans, window + picks <= 1024 columns | within 1/64 of peak of the f32 chain (bf16 outputs); f16 scores change output, so it waits for a KLD run |
-| `dsv41_index_scores`, `dsv41_index_scores_fp4`, `dsv41_index_tile` (`_fp4` also as `dsv41_index_scores_nax`, `_nax_gather` on the matrix units) | the indexer's relu-weighted scores over key tiles, with the unseen groups at -inf | scalar up to 16 rows (`_fp4` reads the packed keys), matrix tiles when 8 divides the heads and the width | scalar and tile no further from the f64 truth than the chain; `_fp4` the unpacked keys' scores bit for bit; a tile scored at its key offset the whole list's columns bit for bit |
-| `dsv41_hc_stage`, `dsv41_hc_stage_x`, `dsv41_hc_stage_z`, `dsv41_hc_split` | `hcMixes`, the previous-mix collapse and rms norm, and (`_x`) the `hcExpand` that feeds the FFN stage; the Sinkhorn split on one simdgroup; `_z` takes the attention's mixes and splits them in every threadgroup (no `dsv41_hc_split` dispatch after the attention stage) | up to 16 rows | mixes and normed collapse no further from the f64 truth than the chain; the expanded stream likewise; the split to 2e-6 of the thread-per-row split; `_z` bit for bit the split kernel plus `_x` (1, 3, 16 rows, bf16 and f32) |
-| `dsv41_hc_mix`, `dsv41_hc_norm` | the same for a wide block (a tile of rows and mixes a threadgroup; split + collapse + norm) | more than 16 rows; the mix where `dsv41_hc_mix_nax` does not serve | bit for bit the stage's z, split and normed collapse |
-| `dsv41_hc_mix_nax` (`Model.hc_mix_nax`) | the wide mix on the matrix units: 16 rows a threadgroup, 16 simdgroups each summing a sixteenth of the stream, the f32 mix weights as two half parts | more than 16 rows, a bf16 stream whose width times copies 256 divides, at most 32 mixes, where the load's trial against `dsv41_hc_mix` passes | within 2e-6 of the peak of the f64 truth (the ALU kernel is within 1e-6); a row's bytes are the same wherever it sits in a block |
-| `dsv41_hc_expand` | `hcExpand`'s op chain (post x y + comb^T x) on a wide block: the stream in one pass, one thread an output element (grid z = copy) | any rows, GPU stream, 4 copies, where `probeHc` finds the GPU's f32 matmul TF32-class and the kernel equal to the chain | bit for bit the chain (bf16 and f32; 1 to 4096 rows; D 40 to 5120) |
+| `sushi_index_scores`, `dsv41_index_scores_fp4`, `sushi_index_tile` (`_fp4` also as `dsv41_index_scores_nax`, `_nax_gather` on the matrix units) | the indexer's relu-weighted scores over key tiles, with the unseen groups at -inf | scalar up to 16 rows (`_fp4` reads the packed keys), matrix tiles when 8 divides the heads and the width | scalar and tile no further from the f64 truth than the chain; `_fp4` the unpacked keys' scores bit for bit; a tile scored at its key offset the whole list's columns bit for bit |
+| `sushi_hc_stage`, `sushi_hc_stage_x`, `sushi_hc_stage_z`, `sushi_hc_split` | `hcMixes`, the previous-mix collapse and rms norm, and (`_x`) the `hcExpand` that feeds the FFN stage; the Sinkhorn split on one simdgroup; `_z` takes the attention's mixes and splits them in every threadgroup (no `sushi_hc_split` dispatch after the attention stage) | up to 16 rows | mixes and normed collapse no further from the f64 truth than the chain; the expanded stream likewise; the split to 2e-6 of the thread-per-row split; `_z` bit for bit the split kernel plus `_x` (1, 3, 16 rows, bf16 and f32) |
+| `sushi_hc_mix`, `sushi_hc_norm` | the same for a wide block (a tile of rows and mixes a threadgroup; split + collapse + norm) | more than 16 rows; the mix where `sushi_hc_mix_nax` does not serve | bit for bit the stage's z, split and normed collapse |
+| `sushi_hc_mix_nax` (`Model.hc_mix_nax`) | the wide mix on the matrix units: 16 rows a threadgroup, 16 simdgroups each summing a sixteenth of the stream, the f32 mix weights as two half parts | more than 16 rows, a bf16 stream whose width times copies 256 divides, at most 32 mixes, where the load's trial against `sushi_hc_mix` passes | within 2e-6 of the peak of the f64 truth (the ALU kernel is within 1e-6); a row's bytes are the same wherever it sits in a block |
+| `sushi_hc_expand` | `hcExpand`'s op chain (post x y + comb^T x) on a wide block: the stream in one pass, one thread an output element (grid z = copy) | any rows, GPU stream, 4 copies, where `probeHc` finds the GPU's f32 matmul TF32-class and the kernel equal to the chain | bit for bit the chain (bf16 and f32; 1 to 4096 rows; D 40 to 5120) |
 | `dsv41_engram` | the Engram gate chain after `wkv`, one threadgroup a (row, copy) | any rows on the GPU stream (the op chain's f32 copies of the stream were ~670 MB each at 8192 rows) | bit for bit (MLX's row-reduction order), up to 2048 rows on MLX's stream and the engine's |
 
 `dsv41_unpack_picks` (decode picks glue, 7 dispatches to 1): `sushi-ubench run dsv41.picks_glue` (62f2245d code, quiet, 9 rounds of 40 dependent layers, `taskpolicy -a`, AC, GPU lock; 512 picks of 512-wide FP4 rows with holes, median us a layer including a 4 us link): op chain 26.7 / 23.0 / 18.6 / 23.0 to kernel 16.1 / 14.9 / 12.2 / 15.1 at 1024 and 16384 rows x 1 and 4 query rows; 27.1 to 23.3 at 262144 rows. One kernel a layer; bytes equal to the chain.
@@ -690,10 +690,10 @@ and measured as one set. A one-row forward goes from 998 to 918 dispatches, a th
 - The attention stage's hc split rides the attention launch as one more threadgroup a row (`dsv41_attn_decode_ride`,
   `dsv41_attn_split_ride`). The carrier must outlast the 9 us split: on the 7 us rotation launch it added 0.9 us.
 - `wo_b`'s finish expands the stream with that split (`sushi_exl3_rows_finish_expand`, the `_x` stage's fma chain), so
-  the FFN stage is the plain `dsv41_hc_stage` over it: no expand rebuilt in 25 threadgroups (14.5 against 10 us at one
+  the FFN stage is the plain `sushi_hc_stage` over it: no expand rebuilt in 25 threadgroups (14.5 against 10 us at one
   row, 27.6 against 12.9 at three). A block whose attention does not fold (a DSpark stage, a tapped or traced run, a
   verify block whose rows take different split counts, an output projection that is not a trellis) keeps
-  `dsv41_hc_stage_z`.
+  `sushi_hc_stage_z`.
 - The heads leave the attention kernels grouped (`OG`), as `wo_a`'s banks read them, and from two rows `wo_a`'s
   finish lays its banks side by side in each row (`linearGroupedRows`): the two transposed copies of a verify block
   are gone.
@@ -729,7 +729,7 @@ kernels), AC, pack `DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw`:
 
 `SUSHI_DSV41_COMPOSED=1` (a diagnostic, read at load) runs the op chains instead and the load logs
 `[dsv41] fused kernels on|off`: the teacher arm of the KLD A/B. The hyper-connection kernels run at 1024 threads a
-threadgroup and halve it at load where the GPU caps them lower (`probeHc`), which also compares `dsv41_hc_expand` with the
+threadgroup and halve it at load where the GPU caps them lower (`probeHc`), which also compares `sushi_hc_expand` with the
 chain on random streams and leaves it off where they differ.
 
 The f32 matmul and `quantized_matmul` of MLX carry noise the kernels do not (about 3e-5 of the peak on a decode FFN), so

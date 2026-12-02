@@ -1764,8 +1764,8 @@ pub const ATTN_EPI_HEADER = qat_mod.QAT_HEADER ++
 ;
 
 /// Fragments of the matrix units (MetalPerformancePrimitives `matmul2d`, as MLX's `steel/attn/nax.h`): a simdgroup
-/// holds a 16 x 16 fragment as 8 elements, rows `dsv41_nax_r` (lane, i) and columns `dsv41_nax_c` (lane, i), four
-/// contiguous columns a row. `dsv41_nax_mma` runs one 16 x N x KK multiply-accumulate on register fragments (one of N and
+/// holds a 16 x 16 fragment as 8 elements, rows `sushi_nax_r` (lane, i) and columns `sushi_nax_c` (lane, i), four
+/// contiguous columns a row. `sushi_nax_mma` runs one 16 x N x KK multiply-accumulate on register fragments (one of N and
 /// KK is 32): `a` is 16 x KK, `b` KK x N, a dimension of 32 two consecutive 16-wide fragments.
 pub const ATTN_NAX_HEADER = metal_def.NAX_HEADER ++ "\n" ++ VEC_LOAD_HEADER;
 
@@ -1802,12 +1802,12 @@ const ATTN_NAX_HEAD =
     \\  for (int ks = 0; ks < QS_CAP; ++ks) {
     \\    if (ks >= QS) break;
     \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 16; ++i) qt[hb][ks][i] = q[(size_t(l) * H + h0 + hb * 16 + dsv41_nax_c(lane, i % 8)) * D + d0 + ks * 32 + (i / 8) * 16 + dsv41_nax_r(lane, i % 8)];
+    \\    for (int i = 0; i < 16; ++i) qt[hb][ks][i] = q[(size_t(l) * H + h0 + hb * 16 + sushi_nax_c(lane, i % 8)) * D + d0 + ks * 32 + (i / 8) * 16 + sushi_nax_r(lane, i % 8)];
     \\  }
     \\  #pragma clang loop unroll(full)
     \\  for (int i = 0; i < OF_CAP * 8; ++i) { if (i >= OF * 8) break; o[hb][i] = 0.0f; }
     \\}
-    \\const short nr0 = dsv41_nax_r(lane, 0), nc0 = dsv41_nax_c(lane, 0);
+    \\const short nr0 = sushi_nax_r(lane, 0), nc0 = sushi_nax_c(lane, 0);
 ;
 
 /// Direct-to-register key fragment load for NAX attention (unpacked `keys` + `comp`): each simdgroup loads only its
@@ -1941,7 +1941,7 @@ const ATTN_NAX_TAIL =
     \\  for (int ks = 0; ks < QS_CAP; ++ks) {
     \\    if (ks >= QS) break;
     \\    #pragma clang loop unroll(full)
-    \\    for (int hb = 0; hb < HBLK; ++hb) dsv41_nax_mma<16, 32>(s[hb], kf[ks], qt[hb][ks]);
+    \\    for (int hb = 0; hb < HBLK; ++hb) sushi_nax_mma<16, 32>(s[hb], kf[ks], qt[hb][ks]);
     \\  }
     \\  #pragma clang loop unroll(full)
     \\  for (int hb = 0; hb < HBLK; ++hb) {
@@ -2001,19 +2001,19 @@ const ATTN_NAX_TAIL =
     \\    #pragma clang loop unroll(full)
     \\    for (int g = 0; g < QS_CAP; ++g) {
     \\      if (g >= QS) break;
-    \\      dsv41_nax_mma<32, 16>(o[hb] + g * 16, al, kf[g]);
-    \\      dsv41_nax_mma<32, 16>(o[hb] + g * 16, ah, kf[g]);
+    \\      sushi_nax_mma<32, 16>(o[hb] + g * 16, al, kf[g]);
+    \\      sushi_nax_mma<32, 16>(o[hb] + g * 16, ah, kf[g]);
     \\    }
     \\  }
     \\}
     \\if (sub == 0) rl[hh] = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\const int cc0 = dsv41_nax_c(lane, 0);
+    \\const int cc0 = sushi_nax_c(lane, 0);
     \\#pragma clang loop unroll(full)
     \\for (int hb = 0; hb < HBLK; ++hb) {
     \\  #pragma clang loop unroll(full)
     \\  for (int hs = 0; hs < 2; ++hs) {
-    \\    const int row = hb * 16 + dsv41_nax_r(lane, hs * 4);
+    \\    const int row = hb * 16 + sushi_nax_r(lane, hs * 4);
     \\    const float inv = rl[row];
     \\    const int head = h0 + row;
     \\    if (EPI) {
@@ -2173,11 +2173,11 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\for (int ks = 0; ks < QS_CAP; ++ks) {
         \\  if (ks >= QS) break;
         \\  #pragma clang loop unroll(full)
-        \\  for (int i = 0; i < 16; ++i) qt[ks][i] = q[(size_t(l) * H + h0 + dsv41_nax_c(lane, i % 8)) * D + d0 + ks * 32 + (i / 8) * 16 + dsv41_nax_r(lane, i % 8)];
+        \\  for (int i = 0; i < 16; ++i) qt[ks][i] = q[(size_t(l) * H + h0 + sushi_nax_c(lane, i % 8)) * D + d0 + ks * 32 + (i / 8) * 16 + sushi_nax_r(lane, i % 8)];
         \\}
         \\#pragma clang loop unroll(full)
         \\for (int i = 0; i < OF_CAP * 8; ++i) { if (i >= OF * 8) break; o[i] = 0.0f; }
-        \\const short nr0 = dsv41_nax_r(lane, 0), nc0 = dsv41_nax_c(lane, 0);
+        \\const short nr0 = sushi_nax_r(lane, 0), nc0 = sushi_nax_c(lane, 0);
         \\for (int t0 = t_lo; t0 < t_hi; t0 += KT) {
         \\  const int t = t0 + int(lane % KT);
         \\  int row_source = -1;
@@ -2195,7 +2195,7 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\  #pragma clang loop unroll(full)
         \\  for (int i = 0; i < 8; ++i) s[i] = 0.0f;
         \\  #pragma clang loop unroll(full)
-        \\  for (int ks = 0; ks < QS_CAP; ++ks) { if (ks >= QS) break; dsv41_nax_mma<16, 32>(s, kf[ks], qt[ks]); }
+        \\  for (int ks = 0; ks < QS_CAP; ++ks) { if (ks >= QS) break; sushi_nax_mma<16, 32>(s, kf[ks], qt[ks]); }
         \\  *(threadgroup float4*)(sp + (int(sg) * KT + int(nr0)) * SP_STRIDE + int(nc0)) = float4(s[0], s[1], s[2], s[3]);
         \\  *(threadgroup float4*)(sp + (int(sg) * KT + int(nr0) + 8) * SP_STRIDE + int(nc0)) = float4(s[4], s[5], s[6], s[7]);
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
@@ -2236,8 +2236,8 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\  #pragma clang loop unroll(full)
         \\  for (int g = 0; g < QS_CAP; ++g) {
         \\    if (g >= QS) break;
-        \\    dsv41_nax_mma<32, 16>(o + g * 16, al, kf[g]);
-        \\    dsv41_nax_mma<32, 16>(o + g * 16, ah, kf[g]);
+        \\    sushi_nax_mma<32, 16>(o + g * 16, al, kf[g]);
+        \\    sushi_nax_mma<32, 16>(o + g * 16, ah, kf[g]);
         \\  }
         \\}
     ++ "\n" ++ (if (split_k)
@@ -2246,10 +2246,10 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\  pm[base] = (m > -INFINITY) ? (m * INV_LOG2E) : -INFINITY;
         \\  pl[base] = lsum;
         \\}
-        \\const int cc0 = dsv41_nax_c(lane, 0);
+        \\const int cc0 = sushi_nax_c(lane, 0);
         \\#pragma clang loop unroll(full)
         \\for (int hs = 0; hs < 2; ++hs) {
-        \\  const int head = h0 + dsv41_nax_r(lane, hs * 4);
+        \\  const int head = h0 + sushi_nax_r(lane, hs * 4);
         \\  const size_t base = (size_t(l) * H + head) * S + sp_idx;
         \\  device float* dst = pacc + base * D + d0 + cc0;
         \\  #pragma clang loop unroll(full)
@@ -2263,10 +2263,10 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
     else
         \\if (sub == 0) rl[hh] = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
         \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\const int cc0 = dsv41_nax_c(lane, 0);
+        \\const int cc0 = sushi_nax_c(lane, 0);
         \\#pragma clang loop unroll(full)
         \\for (int hs = 0; hs < 2; ++hs) {
-        \\  const int row = dsv41_nax_r(lane, hs * 4);
+        \\  const int row = sushi_nax_r(lane, hs * 4);
         \\  const float inv = rl[row];
         \\  const int head = h0 + row;
         \\  float v[OF_CAP][4];
@@ -2361,11 +2361,11 @@ fn attnDsparkNaxSource(comptime ride: bool) [:0]const u8 {
         \\for (int ks = 0; ks < QS_CAP; ++ks) {
         \\  if (ks >= QS) break;
         \\  #pragma clang loop unroll(full)
-        \\  for (int i = 0; i < 16; ++i) qt[ks][i] = q[(size_t(l) * H + h0 + dsv41_nax_c(lane, i % 8)) * D + d0 + ks * 32 + (i / 8) * 16 + dsv41_nax_r(lane, i % 8)];
+        \\  for (int i = 0; i < 16; ++i) qt[ks][i] = q[(size_t(l) * H + h0 + sushi_nax_c(lane, i % 8)) * D + d0 + ks * 32 + (i / 8) * 16 + sushi_nax_r(lane, i % 8)];
         \\}
         \\#pragma clang loop unroll(full)
         \\for (int i = 0; i < OF_CAP * 8; ++i) { if (i >= OF * 8) break; o[i] = 0.0f; }
-        \\const short nr0 = dsv41_nax_r(lane, 0), nc0 = dsv41_nax_c(lane, 0);
+        \\const short nr0 = sushi_nax_r(lane, 0), nc0 = sushi_nax_c(lane, 0);
         \\for (int t0 = 0; t0 < total; t0 += KT) {
         \\  const int t_r0 = t0 + int(nr0), t_r1 = t_r0 + 8;
         \\  auto kv_row = [&](int t) {
@@ -2377,7 +2377,7 @@ fn attnDsparkNaxSource(comptime ride: bool) [:0]const u8 {
         \\  #pragma clang loop unroll(full)
         \\  for (int i = 0; i < 8; ++i) s[i] = 0.0f;
         \\  #pragma clang loop unroll(full)
-        \\  for (int ks = 0; ks < QS_CAP; ++ks) { if (ks >= QS) break; dsv41_nax_mma<16, 32>(s, kf[ks], qt[ks]); }
+        \\  for (int ks = 0; ks < QS_CAP; ++ks) { if (ks >= QS) break; sushi_nax_mma<16, 32>(s, kf[ks], qt[ks]); }
         \\  *(threadgroup float4*)(sp + (int(sg) * KT + int(nr0)) * SP_STRIDE + int(nc0)) = float4(s[0], s[1], s[2], s[3]);
         \\  *(threadgroup float4*)(sp + (int(sg) * KT + int(nr0) + 8) * SP_STRIDE + int(nc0)) = float4(s[4], s[5], s[6], s[7]);
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
@@ -2418,16 +2418,16 @@ fn attnDsparkNaxSource(comptime ride: bool) [:0]const u8 {
         \\  #pragma clang loop unroll(full)
         \\  for (int g = 0; g < QS_CAP; ++g) {
         \\    if (g >= QS) break;
-        \\    dsv41_nax_mma<32, 16>(o + g * 16, al, kf[g]);
-        \\    dsv41_nax_mma<32, 16>(o + g * 16, ah, kf[g]);
+        \\    sushi_nax_mma<32, 16>(o + g * 16, al, kf[g]);
+        \\    sushi_nax_mma<32, 16>(o + g * 16, ah, kf[g]);
         \\  }
         \\}
         \\if (sub == 0) rl[hh] = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
         \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\const int cc0 = dsv41_nax_c(lane, 0);
+        \\const int cc0 = sushi_nax_c(lane, 0);
         \\#pragma clang loop unroll(full)
         \\for (int hs = 0; hs < 2; ++hs) {
-        \\  const int row = dsv41_nax_r(lane, hs * 4);
+        \\  const int row = sushi_nax_r(lane, hs * 4);
         \\  const float inv = rl[row];
         \\  const int head = h0 + row;
         \\  float v[OF_CAP][4];
@@ -3031,14 +3031,14 @@ const IDX_NAX_COMMON =
     \\threadgroup float4 scr[NSG_CAP * 256];
     \\const int rs = int(sg) / SPR, ks = int(sg) % SPR, l = l0 + rs;
     \\if (l >= L) return;
-    \\const short r0 = dsv41_nax_r(lane, 0), cb = dsv41_nax_c(lane, 0);
+    \\const short r0 = sushi_nax_r(lane, 0), cb = sushi_nax_c(lane, 0);
     \\half a[4][2][16];
     \\#pragma clang loop unroll(full)
     \\for (int g = 0; g < 4; ++g)
     \\  #pragma clang loop unroll(full)
     \\  for (int hh = 0; hh < 2; ++hh)
     \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 16; ++i) a[g][hh][i] = qa[((size_t(l) * 32 + hh * 16 + dsv41_nax_r(lane, i % 8)) * 4 + g) * 32 + (i / 8) * 16 + dsv41_nax_c(lane, i % 8)];
+    \\    for (int i = 0; i < 16; ++i) a[g][hh][i] = qa[((size_t(l) * 32 + hh * 16 + sushi_nax_r(lane, i % 8)) * 4 + g) * 32 + (i / 8) * 16 + sushi_nax_c(lane, i % 8)];
     \\wtp[sg * 32 + lane] = (float(w[size_t(l) * 32 + lane]) * wsc[0]) * pq[size_t(l) * 32 + lane];
     \\metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\const int sq = sqr[l];
@@ -3102,7 +3102,7 @@ const IDX_NAX_COMMON =
     \\      #pragma clang loop unroll(full)
     \\      for (int i = 0; i < 8; ++i) c[hh][i] = 0.0f;
     \\      #pragma clang loop unroll(full)
-    \\      for (int g = 0; g < 4; ++g) dsv41_nax_mma<16, 32>(c[hh], a[g][hh], b[g]);
+    \\      for (int g = 0; g < 4; ++g) sushi_nax_mma<16, 32>(c[hh], a[g][hh], b[g]);
     \\    }
     \\    #pragma clang loop unroll(full)
     \\    for (int rr = 0; rr < 4; ++rr)
@@ -7169,7 +7169,7 @@ test "dsv41 topk: the load's probe launches every top-k kernel, so one the GPU g
         mlx.engine.kernel.grant_cap = std.math.maxInt(usize);
         mlx.engine.kernel.grant_cap_name = "";
     }
-    for ([_][]const u8{ "dsv41_topk_below", "dsv41_topk_chunk", "dsv41_topk_merge", "dsv41_topk" }) |name| {
+    for ([_][]const u8{ "sushi_topk_below", "sushi_topk_chunk", "sushi_topk_merge", "sushi_topk" }) |name| {
         sel.topk_tg = 1024;
         mlx.engine.kernel.grant_cap = 512;
         mlx.engine.kernel.grant_cap_name = name;
@@ -7931,7 +7931,7 @@ test "dsv41 metallib: FC specs resolve valid parameters, reject OOB, and hold PS
         .{ .name = "ND", .value = .{ .int = 5 } },
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
     };
-    try testing.expect(catalog.resolve("dsv41_hc_stage", &hc_st_ins, &.{ .bfloat16, .float32 }, &hc_st_ok, &res));
+    try testing.expect(catalog.resolve("sushi_hc_stage", &hc_st_ins, &.{ .bfloat16, .float32 }, &hc_st_ok, &res));
     try checkPso(dev, lib, &res, min_threads);
     const hc_stz_ins = [_]catalog.RuntimeInput{
         .{ .name = "x", .dtype = .bfloat16 },
@@ -7944,18 +7944,18 @@ test "dsv41 metallib: FC specs resolve valid parameters, reject OOB, and hold PS
         .{ .name = "eps", .dtype = .float32 },
     };
     const hc_stz_ok = hc_st_ok ++ [_]catalog.RuntimeTarg{.{ .name = "ITERS", .value = .{ .int = 20 } }};
-    try testing.expect(catalog.resolve("dsv41_hc_stage_z", &hc_stz_ins, &.{ .bfloat16, .float32, .bfloat16 }, &hc_stz_ok, &res));
+    try testing.expect(catalog.resolve("sushi_hc_stage_z", &hc_stz_ins, &.{ .bfloat16, .float32, .bfloat16 }, &hc_stz_ok, &res));
     try checkPso(dev, lib, &res, min_threads);
     var hc_stz_bad = hc_stz_ok;
     hc_stz_bad[4] = .{ .name = "ITERS", .value = .{ .int = 0 } };
-    try testing.expect(!catalog.resolve("dsv41_hc_stage_z", &hc_stz_ins, &.{ .bfloat16, .float32, .bfloat16 }, &hc_stz_bad, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_stage_z", &hc_stz_ins, &.{ .bfloat16, .float32, .bfloat16 }, &hc_stz_bad, &res));
     const hc_st_narrow = [_]catalog.RuntimeTarg{
         .{ .name = "TG", .value = .{ .int = 256 } },
         .{ .name = "HC", .value = .{ .int = 4 } },
         .{ .name = "ND", .value = .{ .int = 20 } },
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
     };
-    try testing.expect(catalog.resolve("dsv41_hc_stage", &hc_st_ins, &.{ .bfloat16, .float32 }, &hc_st_narrow, &res));
+    try testing.expect(catalog.resolve("sushi_hc_stage", &hc_st_ins, &.{ .bfloat16, .float32 }, &hc_st_narrow, &res));
     try checkPso(dev, lib, &res, 256);
     for ([_][3]i32{ .{ 1024, 8, 5 }, .{ 1024, 4, 33 }, .{ 2048, 4, 5 }, .{ 1024, 4, 0 } }) |bad| {
         const targs = [_]catalog.RuntimeTarg{
@@ -7964,7 +7964,7 @@ test "dsv41 metallib: FC specs resolve valid parameters, reject OOB, and hold PS
             .{ .name = "ND", .value = .{ .int = bad[2] } },
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         };
-        try testing.expect(!catalog.resolve("dsv41_hc_stage", &hc_st_ins, &.{ .bfloat16, .float32 }, &targs, &res));
+        try testing.expect(!catalog.resolve("sushi_hc_stage", &hc_st_ins, &.{ .bfloat16, .float32 }, &targs, &res));
     }
     const tile_ins = [_]catalog.RuntimeInput{
         .{ .name = "q", .dtype = .bfloat16 },
@@ -7979,7 +7979,7 @@ test "dsv41 metallib: FC specs resolve valid parameters, reject OOB, and hold PS
         .{ .name = "KT", .value = .{ .int = 64 } },
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
     };
-    try testing.expect(catalog.resolve("dsv41_index_tile", &tile_ins, &.{.float32}, &tile_ok, &res));
+    try testing.expect(catalog.resolve("sushi_index_tile", &tile_ins, &.{.float32}, &tile_ok, &res));
     try checkPso(dev, lib, &res, min_threads);
     for ([_][2]i32{ .{ 72, 128 }, .{ 12, 128 }, .{ 32, 136 } }) |bad| {
         const targs = [_]catalog.RuntimeTarg{
@@ -7988,7 +7988,7 @@ test "dsv41 metallib: FC specs resolve valid parameters, reject OOB, and hold PS
             .{ .name = "KT", .value = .{ .int = 64 } },
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         };
-        try testing.expect(!catalog.resolve("dsv41_index_tile", &tile_ins, &.{.float32}, &targs, &res));
+        try testing.expect(!catalog.resolve("sushi_index_tile", &tile_ins, &.{.float32}, &targs, &res));
     }
     if (nax_gate.verifyQmmNaxAvailable()) {
         const mix_nax_ins = [_]catalog.RuntimeInput{
@@ -8005,10 +8005,10 @@ test "dsv41 metallib: FC specs resolve valid parameters, reject OOB, and hold PS
             .{ .name = "HC", .value = .{ .int = 4 } },
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         };
-        try testing.expect(catalog.resolve("dsv41_hc_mix_nax", &mix_nax_ins, &.{.float32}, &mix_nax_ok, &res));
+        try testing.expect(catalog.resolve("sushi_hc_mix_nax", &mix_nax_ins, &.{.float32}, &mix_nax_ok, &res));
         try checkPso(dev, lib, &res, 512);
         const tile_nax_ok = [_]catalog.RuntimeTarg{.{ .name = "IT", .value = .{ .int = 4 } }};
-        try testing.expect(catalog.resolve("dsv41_index_tile_nax", &tile_ins, &.{.float32}, &tile_nax_ok, &res));
+        try testing.expect(catalog.resolve("sushi_index_tile_nax", &tile_ins, &.{.float32}, &tile_nax_ok, &res));
         try checkPso(dev, lib, &res, 256);
     }
 

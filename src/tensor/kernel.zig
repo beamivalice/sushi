@@ -717,8 +717,8 @@ test "kernel: a dry pass that makes its pipelines leaves a real launch of the sa
 test "kernel: two kernels launched in turn through one config each take their own pipeline" {
     try mlx.requireGpu();
     const sparse = @import("../sparse_select.zig");
-    const full = try Def.create("dsv41_topk", &.{ "x", "kk" }, &.{"out"}, sparse.TOPK_SOURCE, sparse.TOPK_HEADER, true, false);
-    const chunk = try Def.create("dsv41_topk_chunk", &.{ "x", "kk" }, &.{"out"}, sparse.TOPK_CHUNK_SOURCE, sparse.TOPK_HEADER, true, false);
+    const full = try Def.create("sushi_topk", &.{ "x", "kk" }, &.{"out"}, sparse.TOPK_SOURCE, sparse.TOPK_HEADER, true, false);
+    const chunk = try Def.create("sushi_topk_chunk", &.{ "x", "kk" }, &.{"out"}, sparse.TOPK_CHUNK_SOURCE, sparse.TOPK_HEADER, true, false);
     const vals = [_]f32{ 1, 2, 3, 4, 10, 20, 30, 40 };
     const x = try core.fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{ 1, 8 });
     defer core.release(x);

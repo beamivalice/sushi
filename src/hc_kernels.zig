@@ -1,6 +1,5 @@
 //! The hyper-connection stage kernels (mix, collapse and norm, split, expand) Sushi Cooler's archs share. Each
-//! launch takes a stream and returns arrays the caller frees; pipeline names keep their first arch's prefix, so the
-//! warm manifests' recipes do not move.
+//! launch takes a stream and returns arrays the caller frees.
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const metal_def = @import("metal_def.zig");
@@ -25,7 +24,7 @@ fn ci(v: usize) c_int {
 
 /// A mix's index into the three scales (pre, post, comb) the checkpoint ships.
 pub const HC_HEADER =
-    \\inline int dsv41_scale_at(int m, int hc) { return m < hc ? 0 : (m < 2 * hc ? 1 : 2); }
+    \\inline int sushi_scale_at(int m, int hc) { return m < hc ? 0 : (m < 2 * hc ? 1 : 2); }
 ;
 
 /// `hcMixes`' projection: per row, the mixing logits of the flattened stream, rms-scaled, times scale plus base.
@@ -79,7 +78,7 @@ pub const HC_MIX_SOURCE =
     \\  const int r = int(tid) / M, j = int(tid) % M;
     \\  float a = 0.0f, b = 0.0f;
     \\  for (int g = 0; g < TG / 32; ++g) { a += t_d[r][j][g]; b += t_s[r][g]; }
-    \\  if (l0 + r < L) z[(l0 + r) * MIX + m0 + j] = a * metal::precise::rsqrt(b / float(N) + eps[0]) * scale[dsv41_scale_at(m0 + j, HC)] + base[m0 + j];
+    \\  if (l0 + r < L) z[(l0 + r) * MIX + m0 + j] = a * metal::precise::rsqrt(b / float(N) + eps[0]) * scale[sushi_scale_at(m0 + j, HC)] + base[m0 + j];
     \\}
 ;
 
@@ -93,9 +92,9 @@ pub const HC_MIX_NAX_SOURCE =
     \\const int l0 = threadgroup_position_in_grid.x * 16;
     \\const int STEPS = NK / 16 / NSG;
     \\const int k0 = int(sg) * STEPS * 16;
-    \\const int ra = metal::min(l0 + int(dsv41_nax_r(lane, 0)), L - 1), rb = metal::min(l0 + int(dsv41_nax_r(lane, 4)), L - 1);
-    \\const device T* xa = x + size_t(ra) * NK + k0 + dsv41_nax_c(lane, 0);
-    \\const device T* xb = x + size_t(rb) * NK + k0 + dsv41_nax_c(lane, 0);
+    \\const int ra = metal::min(l0 + int(sushi_nax_r(lane, 0)), L - 1), rb = metal::min(l0 + int(sushi_nax_r(lane, 4)), L - 1);
+    \\const device T* xa = x + size_t(ra) * NK + k0 + sushi_nax_c(lane, 0);
+    \\const device T* xb = x + size_t(rb) * NK + k0 + sushi_nax_c(lane, 0);
     \\float d[16];
     \\#pragma clang loop unroll(full)
     \\for (int i = 0; i < 16; ++i) d[i] = 0.0f;
@@ -107,14 +106,14 @@ pub const HC_MIX_NAX_SOURCE =
     \\  half bh[16], bl[16];
     \\  #pragma clang loop unroll(full)
     \\  for (int i = 0; i < 16; ++i) {
-    \\    const int mix = (i / 8) * 16 + dsv41_nax_c(lane, i % 8);
-    \\    const float f = mix < MIXN ? fn[size_t(mix) * NK + k0 + s * 16 + dsv41_nax_r(lane, i % 8)] * 1024.0f : 0.0f;
+    \\    const int mix = (i / 8) * 16 + sushi_nax_c(lane, i % 8);
+    \\    const float f = mix < MIXN ? fn[size_t(mix) * NK + k0 + s * 16 + sushi_nax_r(lane, i % 8)] * 1024.0f : 0.0f;
     \\    const half hi = half(f);
     \\    bh[i] = hi;
     \\    bl[i] = half(f - float(hi));
     \\  }
-    \\  dsv41_nax_mma<32, 16>(d, a, bl);
-    \\  dsv41_nax_mma<32, 16>(d, a, bh);
+    \\  sushi_nax_mma<32, 16>(d, a, bl);
+    \\  sushi_nax_mma<32, 16>(d, a, bh);
     \\  #pragma clang loop unroll(full)
     \\  for (int j = 0; j < 4; ++j) {
     \\    const float va = float(a[j]), vb = float(a[4 + j]);
@@ -129,16 +128,16 @@ pub const HC_MIX_NAX_SOURCE =
     \\threadgroup float t_d[NSG][16][MIXN], t_s[NSG][16];
     \\#pragma clang loop unroll(full)
     \\for (int i = 0; i < 16; ++i) {
-    \\  const int col = (i / 8) * 16 + dsv41_nax_c(lane, i % 8);
-    \\  if (col < MIXN) t_d[sg][dsv41_nax_r(lane, i % 8)][col] = d[i];
+    \\  const int col = (i / 8) * 16 + sushi_nax_c(lane, i % 8);
+    \\  if (col < MIXN) t_d[sg][sushi_nax_r(lane, i % 8)][col] = d[i];
     \\}
-    \\if ((lane & 9) == 0) { t_s[sg][dsv41_nax_r(lane, 0)] = ssa; t_s[sg][dsv41_nax_r(lane, 4)] = ssb; }
+    \\if ((lane & 9) == 0) { t_s[sg][sushi_nax_r(lane, 0)] = ssa; t_s[sg][sushi_nax_r(lane, 4)] = ssb; }
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\if (tid < 16 * MIXN) {
     \\  const int r = tid / MIXN, j = tid % MIXN;
     \\  float a = 0.0f, b = 0.0f;
     \\  for (int g = 0; g < NSG; ++g) { a += t_d[g][r][j]; b += t_s[g][r]; }
-    \\  if (l0 + r < L) z[(l0 + r) * MIX + j] = (a * (1.0f / 1024.0f)) * metal::precise::rsqrt(b / float(NK) + eps[0]) * scale[dsv41_scale_at(j, HC)] + base[j];
+    \\  if (l0 + r < L) z[(l0 + r) * MIX + j] = (a * (1.0f / 1024.0f)) * metal::precise::rsqrt(b / float(NK) + eps[0]) * scale[sushi_scale_at(j, HC)] + base[j];
     \\}
 ;
 
@@ -286,7 +285,7 @@ const HC_STAGE_TAIL =
     \\if (tid == 0) {
     \\  float a = 0.0f, b = 0.0f;
     \\  for (int g = 0; g < TG / 32; ++g) { a += t_a[g]; b += t_b[g]; }
-    \\  z[l * ((2 + HC) * HC) + m] = a * metal::precise::rsqrt(b / float(N) + eps[0]) * scale[dsv41_scale_at(m, HC)] + base[m];
+    \\  z[l * ((2 + HC) * HC) + m] = a * metal::precise::rsqrt(b / float(N) + eps[0]) * scale[sushi_scale_at(m, HC)] + base[m];
     \\}
 ;
 
@@ -365,13 +364,13 @@ pub const HC_STAGE_SOURCE = HC_STAGE_HEAD ++ HC_COEF_PLAIN ++ HC_STAGE_LOOP ++ H
 pub const HC_STAGE_X_SOURCE = HC_STAGE_HEAD ++ HC_COEF_ARRAYS ++ HC_STAGE_LOOP ++ HC_STAGE_LOAD_EXPAND ++ HC_STAGE_TAIL;
 pub const HC_STAGE_Z_SOURCE = HC_STAGE_HEAD ++ HC_COEF_Z ++ HC_STAGE_LOOP ++ HC_STAGE_LOAD_EXPAND ++ HC_STAGE_TAIL;
 
-var hc_mix_def = Def{ .name = "dsv41_hc_mix", .ins = &.{ "x", "fn", "scale", "base", "eps" }, .outs = &.{"z"}, .source = HC_MIX_SOURCE, .header = HC_HEADER };
-var hc_mix_nax_def = Def{ .name = "dsv41_hc_mix_nax", .ins = &.{ "x", "fn", "scale", "base", "eps" }, .outs = &.{"z"}, .source = HC_MIX_NAX_SOURCE, .header = metal_def.NAX_HEADER ++ HC_HEADER };
-var hc_stage_def = Def{ .name = "dsv41_hc_stage", .ins = &.{ "x", "cpre", "w", "fn", "scale", "base", "eps" }, .outs = &.{ "h_out", "z" }, .source = HC_STAGE_SOURCE, .header = HC_HEADER };
-var hc_stage_x_def = Def{ .name = "dsv41_hc_stage_x", .ins = &.{ "x", "y", "spost", "scomb", "cpre", "w", "fn", "scale", "base", "eps" }, .outs = &.{ "h_out", "z", "x1" }, .source = HC_STAGE_X_SOURCE, .header = HC_HEADER };
-var hc_stage_z_def = Def{ .name = "dsv41_hc_stage_z", .ins = &.{ "x", "y", "za", "w", "fn", "scale", "base", "eps" }, .outs = &.{ "h_out", "z", "x1" }, .source = HC_STAGE_Z_SOURCE, .header = HC_HEADER };
-var hc_split_def = Def{ .name = "dsv41_hc_split", .ins = &.{ "z", "eps" }, .outs = &.{ "pre", "post", "comb" }, .source = HC_SPLIT_SOURCE };
-var hc_norm_def = Def{ .name = "dsv41_hc_norm", .ins = &.{ "z", "x", "cpre", "w", "eps" }, .outs = &.{ "pre", "post", "comb", "h_out" }, .source = HC_NORM_SOURCE };
+var hc_mix_def = Def{ .name = "sushi_hc_mix", .ins = &.{ "x", "fn", "scale", "base", "eps" }, .outs = &.{"z"}, .source = HC_MIX_SOURCE, .header = HC_HEADER };
+var hc_mix_nax_def = Def{ .name = "sushi_hc_mix_nax", .ins = &.{ "x", "fn", "scale", "base", "eps" }, .outs = &.{"z"}, .source = HC_MIX_NAX_SOURCE, .header = metal_def.NAX_HEADER ++ HC_HEADER };
+var hc_stage_def = Def{ .name = "sushi_hc_stage", .ins = &.{ "x", "cpre", "w", "fn", "scale", "base", "eps" }, .outs = &.{ "h_out", "z" }, .source = HC_STAGE_SOURCE, .header = HC_HEADER };
+var hc_stage_x_def = Def{ .name = "sushi_hc_stage_x", .ins = &.{ "x", "y", "spost", "scomb", "cpre", "w", "fn", "scale", "base", "eps" }, .outs = &.{ "h_out", "z", "x1" }, .source = HC_STAGE_X_SOURCE, .header = HC_HEADER };
+var hc_stage_z_def = Def{ .name = "sushi_hc_stage_z", .ins = &.{ "x", "y", "za", "w", "fn", "scale", "base", "eps" }, .outs = &.{ "h_out", "z", "x1" }, .source = HC_STAGE_Z_SOURCE, .header = HC_HEADER };
+var hc_split_def = Def{ .name = "sushi_hc_split", .ins = &.{ "z", "eps" }, .outs = &.{ "pre", "post", "comb" }, .source = HC_SPLIT_SOURCE };
+var hc_norm_def = Def{ .name = "sushi_hc_norm", .ins = &.{ "z", "x", "cpre", "w", "eps" }, .outs = &.{ "pre", "post", "comb", "h_out" }, .source = HC_NORM_SOURCE };
 
 /// `hcExpand`'s op chain as one pass: `out[k] = post[k] * y + sum_j comb[j, k] * x[j]`. The chain's f32 matmul is
 /// TF32-class on a NAX GPU: both operands keep their top 10 mantissa bits (truncated), the four products are exact, and
@@ -394,7 +393,7 @@ pub const HC_EXPAND_SOURCE =
     \\}
 ;
 
-var hc_expand_def = Def{ .name = "dsv41_hc_expand", .ins = &.{ "x", "y", "post", "comb" }, .outs = &.{"out"}, .source = HC_EXPAND_SOURCE };
+var hc_expand_def = Def{ .name = "sushi_hc_expand", .ins = &.{ "x", "y", "post", "comb" }, .outs = &.{"out"}, .source = HC_EXPAND_SOURCE };
 
 /// Threads a hyper-connection threadgroup runs; an arch's probe halves it where the GPU caps register-heavy kernels lower.
 pub const hc_tg_widest: usize = 1024;
