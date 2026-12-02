@@ -196,10 +196,11 @@ stacked bank per projection with its own rate, read from its own trellis shape.
   with one `(multiplier, mask)` row per bank rate and must name their codebook table (`codebook_table`, `codebook_digest`). `std1` is the
   standardized codec: its one table `std1` holds the pair `0x840C1F37`/`0x8FFE8FD0` at every rate, the pair every pack used before the
   per-rate tables, and decodes at every `window` 8..16. `spec1` is the special per-rate, per-window codec: `spec1-w15`
-  (digest `37f72431`, every even n 16..128, so K1 to K8) or `spec1-w16` (n 24..64), the table's window being where it
+  (digest `37f72431`, every even n 16..128, so K1 to K8) or `spec1-w16` (digest `a8acacfc`, every even n 16..128, so K1 to K8), the table's window being where it
   was tuned, so a SPEC1 pack may use any `window` 8..16. Each table holds one row per even n of its own run; a bank
-  rate outside it is `Exl3CodebookTableRateMissing`. `spec1-w15` grew from n 24..64 (digest `2ac2594d`) with those rows
-  unchanged: a config still stamped `2ac2594d` is `Exl3CodebookTableLegacyConfig`, re-stamped by sashimi's
+  rate outside it is `Exl3CodebookTableRateMissing`. `spec1-w15` grew from n 24..64 (digest `2ac2594d`) and `spec1-w16`
+  grew from n 24..64 (digest `753ffa03`) with those rows unchanged: a config still stamped with either superseded digest
+  is `Exl3CodebookTableLegacyConfig`, re-stamped by sashimi's
   `codebook_table_migrate.py` (config only, no shard is touched). A pack that names no table
   is refused, a table's old name (`s1-w15`, `s1-w16`, `s1-global`, `sushi1-*`, `beta-*`) is `Exl3CodebookTableLegacyConfig`,
   a config carrying the global pair as `beta_multiplier` and `beta_mask` is `Exl3CodebookTableLegacyConfig` too: sashimi's
@@ -240,7 +241,7 @@ under, as for `exl3`, and must itself be a rate the table has a row for.
 |---|---|---|---|---|
 | `std1` | `std1` | any 8..16 | 24..64 | `c5dba171` |
 | `spec1-w15` | `spec1` | any 8..16 | 16..128 (K1 to K8) | `37f72431` |
-| `spec1-w16` | `spec1` | any 8..16 | 24..64 | `753ffa03` |
+| `spec1-w16` | `spec1` | any 8..16 | 16..128 (K1 to K8) | `a8acacfc` |
 | `pair1-w16-v1` | `pair1` | 16 only | 24..64 | `c089b4eb` |
 
 - A table holds one row of constants per even n of its own range; a bank at a rate outside it is
@@ -257,8 +258,8 @@ under, as for `exl3`, and must itself be a rate the table has a row for.
   `Exl3CodebookTableDigestMismatch`, `Exl3CodebookTableWindowMismatch`, `Exl3CodebookTableCodebookMismatch` (the table
   is for another codebook), `Exl3CodebookTableRateMissing`, `Exl3CodebookTableUndecodable` (a PAIR1 table whose
   rows the kernels have not compiled), and `Exl3CodebookTableLegacyConfig`: a digest this build retired. `spec1-w15`
-  held n24..64 under digest `2ac2594d` before it grew to n16..128; its rows at n24..64 are unchanged, and only the
-  config's digest field changes for a pack to load.
+  held n24..64 under digest `2ac2594d` and `spec1-w16` held n24..64 under digest `753ffa03` before growing to n16..128;
+  their rows at n24..64 are unchanged, and only the config's digest field changes for a pack to load.
 
 The parser trusts no field: a wrong JSON type or a value outside its field's range is `InvalidConfigField`
 (`cfgField`/`cfgInt`/`cfgF32`), a JSON `null` leaves the default (`sliding_window: null` still disables), and a

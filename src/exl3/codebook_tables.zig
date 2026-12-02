@@ -103,7 +103,7 @@ const Pair = struct { u32, u32 };
 const shipped = [_]Table{
     .{ .name = "pair1-w16-v1", .codebook = .pair1, .window = .w16, .digest = "c089b4eb", .fields = 4, .rows = &compiledRows(.pair1) },
     .{ .name = "spec1-w15", .codebook = .spec1, .window = .w15, .digest = "37f72431", .fields = 2, .n_lo = 16, .rows = &tabledRows(w15Pairs()), .superseded = &.{"2ac2594d"} },
-    .{ .name = "spec1-w16", .codebook = .spec1, .window = .w16, .digest = "753ffa03", .fields = 2, .rows = &tabledRows(w16Pairs()) },
+    .{ .name = "spec1-w16", .codebook = .spec1, .window = .w16, .digest = "a8acacfc", .fields = 2, .n_lo = 16, .rows = &tabledRows(w16Pairs()), .superseded = &.{"753ffa03"} },
     .{ .name = "std1", .codebook = .std1, .window = .w15, .digest = "c5dba171", .fields = 2, .rows = &tabledRows(@as([k4_count]Pair, @splat(global_pair))) },
 };
 
@@ -171,9 +171,14 @@ fn w15Pairs() [57]Pair {
     };
 }
 
-/// The searched set at window 16, n = 24..64 (sashimi's `spec1-w16`).
-fn w16Pairs() [k4_count]Pair {
+/// The searched set at window 16, n = 16..128 (sashimi's `spec1-w16`, `docs/s1-per-rate/s1-w16-final.csv`). Its rows
+/// n = 24..64 are the 21-row table it extends (digest `753ffa03`), so a pack stamped with that digest decodes the same.
+fn w16Pairs() [57]Pair {
     return .{
+        .{ 0x84851707, 0x8ffe8ad0 },
+        .{ 0x7b7f1635, 0x8ffe8bd0 },
+        .{ 0x79a0e3c5, 0x8ffe8ac0 },
+        .{ 0x899d2319, 0x8ffe8bd8 },
         .{ 0x862d1c19, 0x8fee8c30 },
         .{ 0x862d1d37, 0x8fee8c30 },
         .{ 0x862d1d37, 0x8ffe8c10 },
@@ -195,6 +200,38 @@ fn w16Pairs() [k4_count]Pair {
         .{ 0x84081f6f, 0x8ffe8fc0 },
         .{ 0x84081f25, 0x8ffe8fe0 },
         .{ 0x83f81f6f, 0x8ff48fc0 },
+        .{ 0x83f81f6f, 0x8ff68fe0 },
+        .{ 0x83f81f6f, 0x8fee8fe0 },
+        .{ 0x7e2beff9, 0x8fe18fe6 },
+        .{ 0x84081f91, 0x8ffe8fd4 },
+        .{ 0x80081e93, 0x8fea8ff0 },
+        .{ 0x84081fb7, 0x8ff28ffd },
+        .{ 0x84069f27, 0x8fe48fd0 },
+        .{ 0x80040719, 0x8ff08ff8 },
+        .{ 0xd0001bcf, 0x8ffa8ffc },
+        .{ 0xd0001bcf, 0x8ff68ffc },
+        .{ 0xb0001bef, 0x8fde8ff6 },
+        .{ 0x80001b61, 0x8ffe8ffd },
+        .{ 0x80001b9f, 0x8ffe8ff0 },
+        .{ 0x80001bcf, 0x8fde8ffc },
+        .{ 0x8000189f, 0x8fee8fe0 },
+        .{ 0xc0001b27, 0x8ff88ff4 },
+        .{ 0xd0001a91, 0x8ffe8ff0 },
+        .{ 0xb0001bef, 0x8ffe8fe4 },
+        .{ 0xd0001871, 0x8fdc8ff8 },
+        .{ 0xd0001871, 0x8ffe8ff8 },
+        .{ 0xd0001871, 0x8ffc8fff },
+        .{ 0xd0001871, 0x8ffc8fff },
+        .{ 0xb00018ef, 0x8ff48ffc },
+        .{ 0x30001867, 0x8ffe8ffe },
+        .{ 0xb00018ef, 0x8ffa8ff8 },
+        .{ 0xb00018ef, 0x8ffe8ff8 },
+        .{ 0xb00018ef, 0x8ffe8ff9 },
+        .{ 0xb00018ef, 0x8ffc8ff8 },
+        .{ 0xb00018ef, 0x8ffe8ff8 },
+        .{ 0x40001809, 0x8ffe8ffc },
+        .{ 0xb00018bf, 0x8ffe8ffc },
+        .{ 0x80001871, 0x8ffc8ffa },
     };
 }
 
@@ -295,14 +332,18 @@ test "every table keeps its pinned digest, and the tables from before K8 one row
         try t.expectEqualStrings(table.digest, &digestOfTable(table));
         try t.expect(table.decodable());
     }
-    for ([_][]const u8{ "pair1-w16-v1", "spec1-w16", "std1" }) |name| {
+    for ([_][]const u8{ "pair1-w16-v1", "std1" }) |name| {
         try t.expectEqual(@as(usize, 21), lookup(name).?.rows.len);
         try t.expectEqual(@as(u32, 24), lookup(name).?.n_lo);
+    }
+    for ([_][]const u8{ "spec1-w15", "spec1-w16" }) |name| {
+        try t.expectEqual(@as(usize, 57), lookup(name).?.rows.len);
+        try t.expectEqual(@as(u32, 16), lookup(name).?.n_lo);
     }
     try t.expectEqualStrings("c089b4eb", lookup("pair1-w16-v1").?.digest);
     try t.expectEqualStrings("37f72431", lookup("spec1-w15").?.digest);
     try t.expectEqualStrings("c5dba171", lookup("std1").?.digest);
-    try t.expectEqualStrings("753ffa03", lookup("spec1-w16").?.digest);
+    try t.expectEqualStrings("a8acacfc", lookup("spec1-w16").?.digest);
     for (legacy_table_names) |old| try t.expect(lookup(old) == null);
     const s1 = lookup("spec1-w15").?;
     try t.expectEqual(Row{ 0x84c1cf49, 0x8fe08b47, 0, 0 }, s1.row(.{ .n = 24 }).?);
@@ -338,7 +379,8 @@ test "a SPEC1 table is data: any rows decode, and the shipping per-rate tables v
     const w16 = lookup("spec1-w16").?;
     try t.expect(!std.mem.eql(u32, w16.row(.{ .n = 24 }).?[0..2], w16.row(.{ .n = 32 }).?[0..2]));
     try t.expect(!std.mem.eql(u32, w16.row(.{ .n = 32 }).?[0..2], w16.row(.{ .n = 64 }).?[0..2]));
-    try t.expectEqual(w16.rows[8][0], tabledPair(index(w16), .{ .n = 40 }).?.mult);
+    try t.expect(tabledPair(index(w16), .{ .n = 14 }) == null and tabledPair(index(w16), .{ .n = 130 }) == null);
+    try t.expectEqual(w16.rows[12][0], tabledPair(index(w16), .{ .n = 40 }).?.mult);
 }
 
 fn resolveText(raw: []const u8, codebook: format.Codebook, window: format.Window) Refusal!*const Table {
@@ -371,8 +413,9 @@ test "a config names its table and every refusal is named" {
         .{ .raw = "{\"codebook_table\":\"std1\",\"codebook_digest\":\"2ac2594d\"}", .cb = .std1, .w = .w15, .want = error.Exl3CodebookTableDigestMismatch },
         .{ .raw = "{\"codebook_table\":\"std1\",\"codebook_digest\":\"c5dba171\"}", .cb = .spec1, .w = .w15, .want = error.Exl3CodebookTableCodebookMismatch },
         .{ .raw = "{}", .cb = .spec1, .w = .w15, .want = error.Exl3CodebookTableUnknown },
-        // spec1-w15 before it grew to n = 16..128: re-stamped by tool.
+        // spec1-w15 and spec1-w16 before they grew to n = 16..128: re-stamped by tool.
         .{ .raw = "{\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"2ac2594d\"}", .cb = .spec1, .w = .w15, .want = error.Exl3CodebookTableLegacyConfig },
+        .{ .raw = "{\"codebook_table\":\"spec1-w16\",\"codebook_digest\":\"753ffa03\"}", .cb = .spec1, .w = .w16, .want = error.Exl3CodebookTableLegacyConfig },
     }) |c| try t.expectError(c.want, resolveText(c.raw, c.cb, c.w));
 }
 
@@ -416,11 +459,25 @@ test "std1 stops at K4 while spec1-w15 reaches K1 and K8" {
     for ([_]u32{ 24, 36, 64 }) |n| try t.expect(std1.row(.{ .n = n }) != null);
 }
 
-test "spec1-w16 is the searched set at window 16" {
+test "spec1-w16 is the searched set at window 16 across n = 16..128" {
     const t = std.testing;
     const table = lookup("spec1-w16").?;
     try t.expect(table.codebook == .spec1 and table.window == .w16 and table.fields == 2);
+    try t.expectEqualStrings("a8acacfc", table.digest);
+    try t.expectEqual(@as(usize, 57), table.rows.len);
     for (std.enums.values(format.Window)) |w| try t.expect(table.admits(w));
+    // The 21-row version it replaced, digest 753ffa03, is its rows at n = 24..64.
+    var ns: [k4_count]u32 = undefined;
+    for (&ns, 0..) |*n, i| n.* = k4_lo + 2 * @as(u32, @intCast(i));
+    try t.expectEqualStrings("753ffa03", &digestOf(2, &ns, table.rows[(k4_lo - table.n_lo) / 2 ..][0..k4_count]));
+    try t.expectEqual(Row{ 0x84851707, 0x8ffe8ad0, 0, 0 }, table.row(.{ .n = 16 }).?);
+    try t.expectEqual(Row{ 0x899d2319, 0x8ffe8bd8, 0, 0 }, table.row(.{ .n = 22 }).?);
+    try t.expectEqual(Row{ 0x83f81f6f, 0x8ff68fe0, 0, 0 }, table.row(.{ .n = 66 }).?);
+    try t.expectEqual(Row{ 0x80040719, 0x8ff08ff8, 0, 0 }, table.row(.{ .n = 80 }).?);
+    try t.expectEqual(Row{ 0xc0001b27, 0x8ff88ff4, 0, 0 }, table.row(.{ .n = 96 }).?);
+    try t.expectEqual(Row{ 0x30001867, 0x8ffe8ffe, 0, 0 }, table.row(.{ .n = 112 }).?);
+    try t.expectEqual(Row{ 0x80001871, 0x8ffc8ffa, 0, 0 }, table.row(.{ .n = 128 }).?);
+    try t.expect(format.Rate.fromK(8).in(table.rates()) and format.Rate.fromK(1).in(table.rates()));
     const searched = [_]Pair{
         .{ 0x862d1c19, 0x8fee8c30 },
         .{ 0x862d1d37, 0x8fee8c30 },
@@ -444,7 +501,7 @@ test "spec1-w16 is the searched set at window 16" {
         .{ 0x84081f25, 0x8ffe8fe0 },
         .{ 0x83f81f6f, 0x8ff48fc0 },
     };
-    for (searched, 0..) |p, i| try t.expectEqual(Row{ p[0], p[1], 0, 0 }, table.rows[i]);
+    for (searched, 0..) |p, i| try t.expectEqual(Row{ p[0], p[1], 0, 0 }, table.row(.{ .n = k4_lo + 2 * @as(u32, @intCast(i)) }).?);
 }
 
 test "spec1-w15 holds the searched pairs at every rate" {

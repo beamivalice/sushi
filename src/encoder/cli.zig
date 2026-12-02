@@ -281,7 +281,7 @@ pub const USAGE =
     \\  --stq <file|dir>        with --verify, the STQ file or directory to check
     \\  --k <K>                 bits per weight, 1.5 to 8 in 0.125 steps (default 4)
     \\  --codebook <name>       spec1 (default), pair1, std1, mcg, mul1 (stq-/exl3- prefix accepted)
-    \\  --codebook-table <name> table name (default: spec1-w16 for K<=4 / spec1-w15 for K>4, pair1-w16-v1, or std1)
+    \\  --codebook-table <name> table name (default: spec1-w16, spec1-w15, pair1-w16-v1, or std1)
     \\  --window <12..16>       trellis window (default 16 for spec1/pair1; 15 for std1/mcg/mul1)
     \\  --tile-order <order>    pair-major (default, 16 KiB aligned .trellis_pm) or pack (.trellis)
     \\  --pin-pass <16..128>    search pin-pass width (default 64)
@@ -535,7 +535,7 @@ fn parseStqArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             if (table == null) table = codebook_tables.lookup("pair1-w16-v1");
         } else if (cb == .spec1) {
             if (!win_given) win = if (table) |tb| tb.window else .w16;
-            if (table == null) table = codebook_tables.lookup(if (win == .w16 and n <= 64) "spec1-w16" else "spec1-w15");
+            if (table == null) table = codebook_tables.lookup(if (win == .w16) "spec1-w16" else "spec1-w15");
         } else if (cb == .std1) {
             if (!win_given) win = .w15;
             if (table == null) table = codebook_tables.lookup("std1");
@@ -1551,7 +1551,12 @@ test "convert cli: stq parses quantize, dequantize, verify, tile-order, and defa
     const q6 = try expectParse(&.{ "stq", "--in", "a", "--out", "b", "--k", "6" });
     try t.expectEqual(@as(u32, 96), q6.stq.rate.n);
     try t.expectEqual(format.Window.w16, q6.stq.dec.window);
-    try t.expectEqualStrings("spec1-w15", codebook_tables.tables[q6.stq.dec.table.?].name);
+    try t.expectEqualStrings("spec1-w16", codebook_tables.tables[q6.stq.dec.table.?].name);
+
+    const q8 = try expectParse(&.{ "stq", "--in", "a", "--out", "b", "--k", "8" });
+    try t.expectEqual(@as(u32, 128), q8.stq.rate.n);
+    try t.expectEqual(format.Window.w16, q8.stq.dec.window);
+    try t.expectEqualStrings("spec1-w16", codebook_tables.tables[q8.stq.dec.table.?].name);
 
     const qmcg = try expectParse(&.{ "stq", "--in", "a", "--out", "b", "--codebook", "mcg" });
     try t.expectEqual(format.Codebook.mcg, qmcg.stq.dec.codebook);

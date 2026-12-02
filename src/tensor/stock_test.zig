@@ -524,7 +524,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
         .{ .suf = "_mcg", .min_n = 16, .max_n = 128 },
         .{ .suf = "_alpha", .min_n = 16, .max_n = 128 },
         .{ .suf = "_spec1_w15_t37f72431", .min_n = 16, .max_n = 128 },
-        .{ .suf = "_spec1_t753ffa03", .min_n = 24, .max_n = 64 },
+        .{ .suf = "_spec1_ta8acacfc", .min_n = 16, .max_n = 128 },
         .{ .suf = "_std1_tc5dba171", .min_n = 24, .max_n = 64 },
     };
 
@@ -1664,18 +1664,24 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
         try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_smcg_w16_n14_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         bad_targs[7].value = .{ .int = 130 };
         try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_smcg_w16_n130_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        // std1 (`c5dba171`) and spec1-w16 (`753ffa03`) only cover 24..64: reject out-of-table rates on Part B and Part A
+        // std1 (`c5dba171`) only covers 24..64; spec1-w16 (`a8acacfc`) covers 16..128 (old `753ffa03` rejected)
         bad_targs[7].value = .{ .int = 16 };
         try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_sstd1_w15_n16_tc5dba171_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(catalog.resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w16_n16_ta8acacfc_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w16_n16_t753ffa03_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         bad_targs[7].value = .{ .int = 66 };
         try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_sstd1_w15_n66_tc5dba171_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w16_n66_t753ffa03_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(catalog.resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w16_n66_ta8acacfc_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        bad_targs[7].value = .{ .int = 14 };
+        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w16_n14_ta8acacfc_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        bad_targs[7].value = .{ .int = 130 };
+        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w16_n130_ta8acacfc_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         bad_targs[7].value = .{ .int = 32 };
         try testing.expect(!catalog.resolve("sushi_exl3_fz_down_std1_w15_tc5dba171_smcg_w16_n32_16x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         try testing.expect(!catalog.resolve("sushi_exl3_fz_down_std1_w15_tc5dba171_smcg_w16_n32_80x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_spec1_w16_t753ffa03_smcg_w16_n32_16x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_spec1_w16_t753ffa03_smcg_w16_n32_80x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(catalog.resolve("sushi_exl3_fz_down_spec1_w16_ta8acacfc_smcg_w16_n32_16x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(catalog.resolve("sushi_exl3_fz_down_spec1_w16_ta8acacfc_smcg_w16_n32_80x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_exl3_fz_down_spec1_w16_t753ffa03_smcg_w16_n32_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         // Codebook/digest mismatches (spec1 + std1 digest, std1 + spec1 digest, spec1 + pair1 digest)
         try testing.expect(!catalog.resolve("sushi_exl3_fz_down_spec1_w15_tc5dba171_smcg_w16_n32_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         try testing.expect(!catalog.resolve("sushi_exl3_fz_down_std1_w15_t37f72431_smcg_w16_n32_32x0_g0", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
