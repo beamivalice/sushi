@@ -463,10 +463,12 @@ pub fn loadPrimaryCpuState(
         std.process.exit(1);
     };
     const config = config_storage;
-    config.tp_rank = launch.tp_rank_flag;
-    config.tp_size = launch.tp_size_flag;
-    config.tp_coord = launch.tp_coord_flag;
-    config.ibv_devices = launch.ibv_devices_flag;
+    config.tp = .{
+        .rank = launch.tp_rank_flag,
+        .size = launch.tp_size_flag,
+        .coord = launch.tp_coord_flag,
+        .ibv_devices = launch.ibv_devices_flag,
+    };
     load_settings.applyModelSettings(config, model_settings_mod.overrideFor(allocator, io, model_dir));
     if (effort_mod.think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
         var choices: [std.enums.values(effort_mod.Effort).len]effort_mod.Effort = undefined;

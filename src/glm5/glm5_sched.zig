@@ -110,11 +110,11 @@ pub fn commitOwn(
     prompt_len: usize,
 ) bool {
     const request = slotRequest(slot) orelse return false;
-    const window: ?trunk_mod.KVCache = if (gen) |g| if (g.native_prefill_window) |*w|
+    const window: ?trunk_mod.KVCache = if (gen) |g| if (g.native_dflash.prefill_window) |*w|
         .{ .entries = w.snapshot.entries, .step = w.snapshot.step, .allocator = w.snapshot.allocator, .config = w.snapshot.config }
     else
         null else null;
-    const dflash: ?prefix_cache.DflashCommit = if (window) |*w| .{ .cache = w, .base_pos = gen.?.native_prefill_window.?.base_pos } else null;
+    const dflash: ?prefix_cache.DflashCommit = if (window) |*w| .{ .cache = w, .base_pos = gen.?.native_dflash.prefill_window.?.base_pos } else null;
     rows_tick.commitGlmSlot(hc, slot, request, tokens, cps, dflash, prompt_len);
     return true;
 }
@@ -145,7 +145,7 @@ pub fn nativeDflashArmed(slot: *const Slot) bool {
 }
 
 pub fn thoughtGrid(gen: *const Generator) ?u32 {
-    return if (gen.native_dflash) @intCast(glm5_prefix.pool_size) else null;
+    return if (gen.native_dflash.enabled) @intCast(glm5_prefix.pool_size) else null;
 }
 
 test "an arch with a native request restores into it with the assistant context and releases it when the thread lets go" {

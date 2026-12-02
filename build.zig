@@ -824,7 +824,7 @@ const test_domains = [_]TestDomain{
     .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 10, .run_gib = 2, .weight = 24, .folders = &.{"scheduler"}, .files = &.{
         "arm_trial", "degenerate", "dflash",         "dflash_round", "drafter_round", "forward_diag", "generate",    "group_sched",        "hc_prefill",   "kv_cache",
         "kv_quant",  "mtp",        "mtp_plan",       "mtp_policy",   "mtp_round",     "mtp_tick",     "prefill_job", "prefill_plan",       "restore_dump", "row_store",
-        "sampler",   "scheduler",  "slot_admission", "slot_outcome", "spec_commit",   "spec_types",   "ssm_cache",   "trunk_helpers_test", "trunk_stq",    "trunk_test",
+        "sampler",   "scheduler_test", "slot_admission", "slot_outcome", "spec_commit",   "spec_types",   "ssm_cache",   "trunk_helpers_test", "trunk_stq",    "trunk_test",
     } },
     // `tests` is the `load` domain's root: its own test only names the files `test-load` reaches.
     .{ .name = "load", .root = "src/tests.zig", .folders = &.{ "arch", "expert_stream", "model_load" }, .compile_gib = 8, .run_gib = 7, .weight = 29, .files = &.{

@@ -442,7 +442,7 @@ pub var accept_spawned_with_hooks: bool = false;
 fn requestHooksReady(scheduler: *const scheduler_mod.Scheduler, post_load_hooks_ready: bool) bool {
     const admission = scheduler.services.admission;
     return post_load_hooks_ready and
-        scheduler.started.load(.acquire) and
+        scheduler.startup.started.load(.acquire) and
         arch_serve.isInstalled() and
         admission.fits != null and
         admission.numbers != null and
@@ -2135,7 +2135,7 @@ test "requestHooksReady requires services, startup completion, arch_serve.instal
     try std.testing.expect(!requestHooksReady(&sch, false));
     try std.testing.expect(!requestHooksReady(&sch, true));
 
-    sch.started.store(true, .release);
+    sch.startup.started.store(true, .release);
     try std.testing.expect(!requestHooksReady(&sch, false));
     try std.testing.expect(!requestHooksReady(&sch, true));
 

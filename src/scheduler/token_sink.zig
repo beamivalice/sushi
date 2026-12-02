@@ -338,17 +338,31 @@ pub fn emitBatchedRow(target: *Target, gen: *Generator, emit: u32, sampled: ?i32
     return checkRowLookaheadStop(target, gen, "batch");
 }
 
-const GenGuardOps = struct {
+const GuardOps = struct {
+    ctx: ?*anyopaque = null,
     spec: services_mod.SpecHooks = .{},
+    force_constraint_transition: *const fn (?*anyopaque, *Generator, std.mem.Allocator) anyerror!Generator.ConstraintRecovery = defaultForceConstraintTransition,
+    commit_forced_tokens: *const fn (?*anyopaque, *Generator, std.mem.Allocator, []const u32) anyerror!Generator.ForcedCommit = defaultCommitForcedTokens,
+    resume_after_forced: *const fn (?*anyopaque, services_mod.SpecHooks, *Generator, std.mem.Allocator) anyerror!spec_kind.ResumeOutcome = defaultResumeAfterForced,
 
-    fn forceConstraintTransition(_: @This(), gen: *Generator, allocator: std.mem.Allocator) !Generator.ConstraintRecovery {
+    fn defaultForceConstraintTransition(_: ?*anyopaque, gen: *Generator, allocator: std.mem.Allocator) anyerror!Generator.ConstraintRecovery {
         return gen.forceConstraintTransition(allocator);
     }
-    fn commitForcedTokens(_: @This(), gen: *Generator, allocator: std.mem.Allocator, forced: []const u32) !Generator.ForcedCommit {
+    fn defaultCommitForcedTokens(_: ?*anyopaque, gen: *Generator, allocator: std.mem.Allocator, forced: []const u32) anyerror!Generator.ForcedCommit {
         return gen.commitForcedTokens(allocator, forced);
     }
-    fn resumeAfterForced(self: @This(), gen: *Generator, allocator: std.mem.Allocator) !spec_kind.ResumeOutcome {
-        return self.spec.resumeAfterForced(gen, allocator);
+    fn defaultResumeAfterForced(_: ?*anyopaque, spec: services_mod.SpecHooks, gen: *Generator, allocator: std.mem.Allocator) anyerror!spec_kind.ResumeOutcome {
+        return spec.resumeAfterForced(gen, allocator);
+    }
+
+    fn forceConstraintTransition(self: GuardOps, gen: *Generator, allocator: std.mem.Allocator) !Generator.ConstraintRecovery {
+        return self.force_constraint_transition(self.ctx, gen, allocator);
+    }
+    fn commitForcedTokens(self: GuardOps, gen: *Generator, allocator: std.mem.Allocator, forced: []const u32) !Generator.ForcedCommit {
+        return self.commit_forced_tokens(self.ctx, gen, allocator, forced);
+    }
+    fn resumeAfterForced(self: GuardOps, gen: *Generator, allocator: std.mem.Allocator) !spec_kind.ResumeOutcome {
+        return self.resume_after_forced(self.ctx, self.spec, gen, allocator);
     }
 };
 
@@ -361,7 +375,7 @@ pub fn runLoopGuards(
     thinking: services_mod.ThinkingHooks,
     spec: services_mod.SpecHooks,
 ) !GuardOutcome {
-    return runLoopGuardsWith(target, gen, in_hosted_tick, thinking, GenGuardOps{ .spec = spec });
+    return runLoopGuardsWith(target, gen, in_hosted_tick, thinking, .{ .spec = spec });
 }
 
 fn runLoopGuardsWith(
@@ -369,7 +383,7 @@ fn runLoopGuardsWith(
     gen: *Generator,
     in_hosted_tick: bool,
     thinking: services_mod.ThinkingHooks,
-    ops: anytype,
+    ops: GuardOps,
 ) !GuardOutcome {
     if (!in_hosted_tick) target.hosted_needs_toplevel.* = false;
     const loop_guard_start = gen.loopGuardStart();
@@ -392,8 +406,7 @@ fn runLoopGuardsWith(
         // Never cut silently: log tier and trim point alongside the request id.
         log.warn("[loop-stop] degenerate tail loop cut after {d} generated tokens (finish_reason={s} details={s} tier={s} trim_start={d}) req={d}\n", .{
             gen.generated_ids.items.len, stop.finish_reason, stop.finish_details,
-            @tagName(stop.tier),         stop.trim_start,
-            target.request_id,
+            @tagName(stop.tier),         stop.trim_start,    target.request_id,
         });
         return .{ .finish = .{
             .reason = resolveCapReason(target.end_turn_at_cap_for_test, target.eos_token_ids, gen, stop.finish_reason),
@@ -409,7 +422,7 @@ fn closeThoughtOnLoopWith(
     gen: *Generator,
     in_hosted_tick: bool,
     thinking: services_mod.ThinkingHooks,
-    ops: anytype,
+    ops: GuardOps,
 ) !?GuardOutcome {
     var lazy: ?decode_constraints.ThinkBound = null;
     defer if (lazy) |b| target.allocator.free(b.forced);
@@ -436,7 +449,7 @@ fn thinkBoundTickWith(
     target: *Target,
     gen: *Generator,
     in_hosted_tick: bool,
-    ops: anytype,
+    ops: GuardOps,
 ) !GuardOutcome {
     const tb = gen.sampling.think_bound orelse return .proceed;
     tb.observe(gen.generated_ids.items);
@@ -462,7 +475,7 @@ fn commitThoughtCloseWith(
     target: *Target,
     gen: *Generator,
     forced: []const u32,
-    ops: anytype,
+    ops: GuardOps,
 ) !GuardOutcome {
     const r = try ops.commitForcedTokens(gen, target.allocator, forced);
     defer target.allocator.free(r.emitted);
@@ -835,6 +848,29 @@ const TestGuardOps = struct {
         }
         return if (self.mtp_resumed) .{ .resumed = null } else .refused;
     }
+
+    fn guardOps(self: *@This()) GuardOps {
+        const Wrap = struct {
+            fn force(ctx: ?*anyopaque, gen: *Generator, allocator: std.mem.Allocator) anyerror!Generator.ConstraintRecovery {
+                const s: *TestGuardOps = @ptrCast(@alignCast(ctx.?));
+                return s.forceConstraintTransition(gen, allocator);
+            }
+            fn commit(ctx: ?*anyopaque, gen: *Generator, allocator: std.mem.Allocator, forced: []const u32) anyerror!Generator.ForcedCommit {
+                const s: *TestGuardOps = @ptrCast(@alignCast(ctx.?));
+                return s.commitForcedTokens(gen, allocator, forced);
+            }
+            fn res(ctx: ?*anyopaque, _: services_mod.SpecHooks, gen: *Generator, allocator: std.mem.Allocator) anyerror!spec_kind.ResumeOutcome {
+                const s: *TestGuardOps = @ptrCast(@alignCast(ctx.?));
+                return s.resumeAfterForced(gen, allocator);
+            }
+        };
+        return .{
+            .ctx = self,
+            .force_constraint_transition = Wrap.force,
+            .commit_forced_tokens = Wrap.commit,
+            .resume_after_forced = Wrap.res,
+        };
+    }
 };
 
 test "token_sink: loop guard recovery vs cut, constraint activation, and think-bound close" {
@@ -851,7 +887,7 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
         defer fix.deinit();
         var target = fix.target();
         var ops = FakeOps{};
-        switch (try runLoopGuardsWith(&target, &gen, false, .{}, &ops)) {
+        switch (try runLoopGuardsWith(&target, &gen, false, .{}, ops.guardOps())) {
             .finish => |d| {
                 try testing.expectEqualStrings("stop", d.reason);
                 try testing.expectEqualStrings("repetition_loop", d.details.?);
@@ -878,7 +914,7 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
         var target = fix.target();
         var ops = FakeOps{ .commit_emitted = &.{ 99, 100 } };
 
-        try testing.expectEqual(GuardOutcome.spent, try runLoopGuardsWith(&target, &gen, false, .{}, &ops));
+        try testing.expectEqual(GuardOutcome.spent, try runLoopGuardsWith(&target, &gen, false, .{}, ops.guardOps()));
         try testing.expectEqual(@as(u32, 1), ops.commit_calls);
         try testing.expect(tb.fired);
         try testing.expect(gen.think_closed_by_loop);
@@ -904,7 +940,7 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
         var target = fix.target();
         var ops = FakeOps{};
 
-        try testing.expectEqual(GuardOutcome.spent, try runLoopGuardsWith(&target, &gen, true, .{}, &ops));
+        try testing.expectEqual(GuardOutcome.spent, try runLoopGuardsWith(&target, &gen, true, .{}, ops.guardOps()));
         try testing.expect(fix.hosted_needs_toplevel);
         try testing.expect(!tb.fired);
         try testing.expectEqual(@as(u32, 0), ops.commit_calls);
@@ -913,7 +949,7 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
         gen.drafter_on = true;
         ops.commit_emitted = &.{99};
         ops.drafter_resumed = 100;
-        try testing.expectEqual(GuardOutcome.spent, try runLoopGuardsWith(&target, &gen, false, .{}, &ops));
+        try testing.expectEqual(GuardOutcome.spent, try runLoopGuardsWith(&target, &gen, false, .{}, ops.guardOps()));
         try testing.expect(!fix.hosted_needs_toplevel);
         try testing.expect(tb.fired);
         try testing.expect(!gen.spec_disabled_runtime);
@@ -941,7 +977,7 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
         defer fix.deinit();
         var target = fix.target();
         var ops = FakeOps{ .constraint_recovery = .{ .committed = 777 } };
-        try testing.expectEqual(GuardOutcome.spent, try runLoopGuardsWith(&target, &gen, false, .{}, &ops));
+        try testing.expectEqual(GuardOutcome.spent, try runLoopGuardsWith(&target, &gen, false, .{}, ops.guardOps()));
         try testing.expectEqualSlices(u32, &.{777}, fix.tokens.items);
         try testing.expectEqual(gen.completion_tokens, fix.completion_tokens);
     }
@@ -986,7 +1022,7 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
         defer fix.deinit();
         var target = fix.target();
         var ops = FakeOps{};
-        try testing.expectEqual(GuardOutcome.proceed, try runLoopGuardsWith(&target, &gen, false, .{}, &ops));
+        try testing.expectEqual(GuardOutcome.proceed, try runLoopGuardsWith(&target, &gen, false, .{}, ops.guardOps()));
         try testing.expect(tb.fired);
         try testing.expectEqual(@as(u32, 0), ops.commit_calls);
     }
@@ -1048,7 +1084,7 @@ test "token_sink: closeThoughtOnLoopWith lazily initializes think_bound via Thin
     var ops = TestGuardOps{ .commit_emitted = &.{ 99, 100 } };
     const thinking: services_mod.ThinkingHooks = .{ .loop_close_bound = &Hook.closeBound };
 
-    try testing.expectEqual(GuardOutcome.spent, try runLoopGuardsWith(&target, &gen, false, thinking, &ops));
+    try testing.expectEqual(GuardOutcome.spent, try runLoopGuardsWith(&target, &gen, false, thinking, ops.guardOps()));
     try testing.expectEqual(@as(u32, 1), Hook.calls);
     try testing.expectEqual(@as(u32, 1), ops.commit_calls);
     try testing.expect(gen.think_closed_by_loop);

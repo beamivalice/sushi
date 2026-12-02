@@ -151,56 +151,23 @@ pub fn AdminCmdFor(comptime LoadReq: type, comptime ClearReq: type) type {
     };
 }
 
-/// Hands `cmd` to the inference thread through `queue`, refused once a shutdown was asked.
-pub fn post(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    queue_mu: *std.Io.Mutex,
-    queue_cond: *std.Io.Condition,
-    queue: anytype,
-    cmd: anytype,
-    refusing_ctx: anytype,
-    comptime is_refusing: fn (@TypeOf(refusing_ctx)) bool,
-) (error{Shutdown} || std.mem.Allocator.Error)!void {
-    queue_mu.lockUncancelable(io);
-    defer queue_mu.unlock(io);
-    if (is_refusing(refusing_ctx)) return error.Shutdown;
-    try queue.append(allocator, cmd);
-    queue_cond.broadcast(io);
-}
+/// Concrete shutdown/drain gate checked under `queue_mu` before admitting admin commands.
+pub const ShutdownGate = struct {
+    draining: *const bool,
+    shutdown: *const std.atomic.Value(bool),
+    external_shutdown: ?*const std.atomic.Value(bool) = null,
 
-/// Pops the oldest queued `AdminCmd` only when `settled` (`cleanup_head == null and abandoned == null`)
-/// holds under `queue_mu` (`docs/server-lifecycle.md#threads`).
-pub fn popSettledLocked(queue: anytype, settled: bool) ?std.meta.Elem(@TypeOf(queue.items)) {
-    if (!settled or queue.items.len == 0) return null;
-    return queue.orderedRemove(0);
-}
+    pub fn isRefusing(self: ShutdownGate) bool {
+        return self.draining.* or self.shutdown.load(.acquire) or (if (self.external_shutdown) |flag| flag.load(.acquire) else false);
+    }
+};
 
-/// Ends every queued admin waiter with the shutdown status so requesters roll back and free what they hold.
-pub fn failQueuedWaiters(io: std.Io, queue: anytype) void {
-    for (queue.items) |cmd| switch (cmd) {
-        .load_model => |req| finishLoadShutdown(io, req),
-        .unload_model => |req| finishWaiterShutdown(io, req),
-        .prefix_admin => |req| finishWaiterShutdown(io, req),
-    };
-    queue.clearRetainingCapacity();
-}
-
-fn finishLoadShutdown(io: std.Io, req: anytype) void {
-    req.done_mu.lockUncancelable(io);
-    req.outcome = .shutdown;
-    req.done = true;
-    req.done_cond.broadcast(io);
-    req.done_mu.unlock(io);
-}
-
-fn finishWaiterShutdown(io: std.Io, req: anytype) void {
-    req.done_mu.lockUncancelable(io);
-    req.shutdown = true;
-    req.done = true;
-    req.done_cond.broadcast(io);
-    req.done_mu.unlock(io);
-}
+/// Cohesive declined-SSD-tier re-arm probe state embedded on `Scheduler`.
+pub const RearmState = struct {
+    forced: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    sw: io_util.Stopwatch,
+    wait_ns: u64 = 0,
+};
 
 pub const CommandResult = struct {
     worked: bool = false,
@@ -208,21 +175,106 @@ pub const CommandResult = struct {
     budget_changed: bool = false,
 };
 
-/// Dispatches one popped `AdminCmd` to caller-provided inference-thread executors.
-pub fn runCommand(cmd: anytype, ctx: anytype, comptime handlers: anytype) CommandResult {
-    return switch (cmd) {
-        .load_model => |req| .{
-            .worked = handlers.runLoad(ctx, req),
-            .budget_changed = true,
-        },
-        .unload_model => |req| blk: {
-            handlers.runUnload(ctx, req);
-            break :blk .{ .unloaded = true, .budget_changed = true };
-        },
-        .prefix_admin => |req| blk: {
-            handlers.runClear(ctx, req);
-            break :blk .{};
-        },
+/// Unified inference-thread control-plane command queue (`load_model`, `unload_model`, `prefix_admin`),
+/// parameterized on `LoadReq` and `ClearReq` to preserve strict leaf acyclicity with zero `anytype`.
+pub fn AdminQueueFor(comptime LoadReq: type, comptime ClearReq: type) type {
+    const Cmd = AdminCmdFor(LoadReq, ClearReq);
+    return struct {
+        const Self = @This();
+        pub const Command = Cmd;
+
+        pub const Handlers = struct {
+            ctx: *anyopaque,
+            run_load: *const fn (*anyopaque, *LoadReq) bool,
+            run_unload: *const fn (*anyopaque, *UnloadRequest) void,
+            run_clear: *const fn (*anyopaque, *ClearReq) void,
+        };
+
+        items: std.ArrayList(Cmd) = .empty,
+
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            self.items.deinit(allocator);
+        }
+
+        pub fn len(self: *const Self) usize {
+            return self.items.items.len;
+        }
+
+        /// Hands `cmd` to the inference thread through this queue, refused once a shutdown was asked.
+        pub fn post(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            queue_mu: *std.Io.Mutex,
+            queue_cond: *std.Io.Condition,
+            cmd: Cmd,
+            gate: ShutdownGate,
+        ) (error{Shutdown} || std.mem.Allocator.Error)!void {
+            queue_mu.lockUncancelable(io);
+            defer queue_mu.unlock(io);
+            if (gate.isRefusing()) return error.Shutdown;
+            try self.items.append(allocator, cmd);
+            queue_cond.broadcast(io);
+        }
+
+        /// Pops the oldest queued `AdminCmd` only when `settled` (`cleanup_head == null and abandoned == null`)
+        /// holds under `queue_mu` (`docs/server-lifecycle.md#threads`).
+        pub fn popSettledLocked(self: *Self, settled: bool) ?Cmd {
+            if (!settled or self.items.items.len == 0) return null;
+            return self.items.orderedRemove(0);
+        }
+
+        /// Ends every queued admin waiter with the shutdown status so requesters roll back and free what they hold.
+        pub fn failQueuedWaiters(self: *Self, io: std.Io) void {
+            for (self.items.items) |cmd| switch (cmd) {
+                .load_model => |req| finishLoadShutdown(io, req),
+                .unload_model => |req| finishUnloadShutdown(io, req),
+                .prefix_admin => |req| finishClearShutdown(io, req),
+            };
+            self.items.clearRetainingCapacity();
+        }
+
+        /// Dispatches one popped `AdminCmd` to caller-provided inference-thread executors.
+        pub fn runCommand(cmd: Cmd, handlers: Handlers) CommandResult {
+            return switch (cmd) {
+                .load_model => |req| .{
+                    .worked = handlers.run_load(handlers.ctx, req),
+                    .budget_changed = true,
+                },
+                .unload_model => |req| blk: {
+                    handlers.run_unload(handlers.ctx, req);
+                    break :blk .{ .unloaded = true, .budget_changed = true };
+                },
+                .prefix_admin => |req| blk: {
+                    handlers.run_clear(handlers.ctx, req);
+                    break :blk .{};
+                },
+            };
+        }
+
+        fn finishLoadShutdown(io: std.Io, req: *LoadReq) void {
+            req.done_mu.lockUncancelable(io);
+            req.outcome = .shutdown;
+            req.done = true;
+            req.done_cond.broadcast(io);
+            req.done_mu.unlock(io);
+        }
+
+        fn finishUnloadShutdown(io: std.Io, req: *UnloadRequest) void {
+            req.done_mu.lockUncancelable(io);
+            req.shutdown = true;
+            req.done = true;
+            req.done_cond.broadcast(io);
+            req.done_mu.unlock(io);
+        }
+
+        fn finishClearShutdown(io: std.Io, req: *ClearReq) void {
+            req.done_mu.lockUncancelable(io);
+            req.shutdown = true;
+            req.done = true;
+            req.done_cond.broadcast(io);
+            req.done_mu.unlock(io);
+        }
     };
 }
 
@@ -412,13 +464,11 @@ pub fn publishDiskStats(
 }
 
 pub fn rearmCheckDue(
-    rearm_forced: *const std.atomic.Value(bool),
+    rearm: *const RearmState,
     tiers_declined: *const std.atomic.Value(u32),
-    rearm_sw: *const io_util.Stopwatch,
-    rearm_wait_ns: u64,
 ) bool {
     const declined = tiers_declined.load(.acquire);
-    return sched_policy.rearmDue(rearm_forced.load(.acquire), declined, if (declined > 0) rearm_sw.read() else 0, rearm_wait_ns);
+    return sched_policy.rearmDue(rearm.forced.load(.acquire), declined, if (declined > 0) rearm.sw.read() else 0, rearm.wait_ns);
 }
 
 /// Builds the cache-attach settings used when re-arming declined SSD tiers.
@@ -442,16 +492,14 @@ pub fn cacheAttach(
 pub fn rearmDeclinedTiers(
     comptime Attach: type,
     allocator: std.mem.Allocator,
-    rearm_forced: *std.atomic.Value(bool),
+    rearm: *RearmState,
     tiers_declined: *std.atomic.Value(u32),
-    rearm_sw: *io_util.Stopwatch,
-    rearm_wait_ns: *u64,
     attach: Attach,
     revise_target: BudgetReviseTarget,
     rearm_disk_tier: *const fn (std.mem.Allocator, std.Io, *LoadedModel, Attach, []const u8) bool,
 ) void {
-    if (!rearmCheckDue(rearm_forced, tiers_declined, rearm_sw, rearm_wait_ns.*)) return;
-    const forced = rearm_forced.swap(false, .acq_rel);
+    if (!rearmCheckDue(rearm, tiers_declined)) return;
+    const forced = rearm.forced.swap(false, .acq_rel);
     const registry = revise_target.residency.registry;
     const io = revise_target.residency.io;
     var found: [16]*LoadedModel = undefined;
@@ -478,8 +526,8 @@ pub fn rearmDeclinedTiers(
         if (!rearm_disk_tier(allocator, io, entry, attach, if (forced) "SSD-cache setting changed" else "free space returned")) continue;
         armed = true;
     }
-    rearm_wait_ns.* = sched_policy.rearmWaitNs(busy);
-    rearm_sw.reset();
+    rearm.wait_ns = sched_policy.rearmWaitNs(busy);
+    rearm.sw.reset();
     if (!armed) return;
     reviseHotCacheBudgets(revise_target);
     // `reviseHotCacheBudgets` already publishes residency when a resolver is present.
@@ -620,18 +668,16 @@ test "control_plane: single AdminCmd queue preserves FIFO order, enforces drain 
         done_cond: std.Io.Condition = .init,
     };
     const LoadReq = LoadRequestFor(DummyFit);
-    const Cmd = AdminCmdFor(LoadReq, ClearReq);
+    const Queue = AdminQueueFor(LoadReq, ClearReq);
+    const Cmd = Queue.Command;
 
-    var queue: std.ArrayList(Cmd) = .empty;
+    var queue: Queue = .{};
     defer queue.deinit(testing.allocator);
     var mu: std.Io.Mutex = .init;
     var cond: std.Io.Condition = .init;
-    var refusing = false;
-    const Refusing = struct {
-        fn check(r: *const bool) bool {
-            return r.*;
-        }
-    };
+    var draining = false;
+    var shutdown_flag = std.atomic.Value(bool).init(false);
+    const gate: ShutdownGate = .{ .draining = &draining, .shutdown = &shutdown_flag };
 
     var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
     defer reg.deinit();
@@ -647,51 +693,60 @@ test "control_plane: single AdminCmd queue preserves FIFO order, enforces drain 
     var unload_req = UnloadRequest{ .entry = e };
     var clear_req = ClearReq{ .id = 9 };
 
-    try post(testing.allocator, testing.io, &mu, &cond, &queue, Cmd{ .load_model = &load_req }, &refusing, Refusing.check);
-    try post(testing.allocator, testing.io, &mu, &cond, &queue, Cmd{ .unload_model = &unload_req }, &refusing, Refusing.check);
-    try post(testing.allocator, testing.io, &mu, &cond, &queue, Cmd{ .prefix_admin = &clear_req }, &refusing, Refusing.check);
+    try queue.post(testing.allocator, testing.io, &mu, &cond, Cmd{ .load_model = &load_req }, gate);
+    try queue.post(testing.allocator, testing.io, &mu, &cond, Cmd{ .unload_model = &unload_req }, gate);
+    try queue.post(testing.allocator, testing.io, &mu, &cond, Cmd{ .prefix_admin = &clear_req }, gate);
 
     // Barrier: unsettled cleanup/abandoned refuses every admin pop.
-    try testing.expect(popSettledLocked(&queue, false) == null);
-    try testing.expectEqual(@as(usize, 3), queue.items.len);
+    try testing.expect(queue.popSettledLocked(false) == null);
+    try testing.expectEqual(@as(usize, 3), queue.len());
 
     // Settled: pops in strict FIFO order across all 3 variants and runs via runCommand.
     const Order = struct {
         calls: [3]u8 = .{ 0, 0, 0 },
         n: usize = 0,
-        fn runLoad(self: *@This(), _: *LoadReq) bool {
+        fn runLoad(raw: *anyopaque, _: *LoadReq) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls[self.n] = 'L';
             self.n += 1;
             return true;
         }
-        fn runUnload(self: *@This(), _: *UnloadRequest) void {
+        fn runUnload(raw: *anyopaque, _: *UnloadRequest) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls[self.n] = 'U';
             self.n += 1;
         }
-        fn runClear(self: *@This(), _: *ClearReq) void {
+        fn runClear(raw: *anyopaque, _: *ClearReq) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls[self.n] = 'C';
             self.n += 1;
         }
     };
     var order: Order = .{};
-    const r1 = runCommand(popSettledLocked(&queue, true).?, &order, Order);
+    const handlers: Queue.Handlers = .{
+        .ctx = &order,
+        .run_load = Order.runLoad,
+        .run_unload = Order.runUnload,
+        .run_clear = Order.runClear,
+    };
+    const r1 = Queue.runCommand(queue.popSettledLocked(true).?, handlers);
     try testing.expect(r1.worked and r1.budget_changed and !r1.unloaded);
-    const r2 = runCommand(popSettledLocked(&queue, true).?, &order, Order);
+    const r2 = Queue.runCommand(queue.popSettledLocked(true).?, handlers);
     try testing.expect(!r2.worked and r2.budget_changed and r2.unloaded);
-    const r3 = runCommand(popSettledLocked(&queue, true).?, &order, Order);
+    const r3 = Queue.runCommand(queue.popSettledLocked(true).?, handlers);
     try testing.expect(!r3.worked and !r3.budget_changed and !r3.unloaded);
-    try testing.expect(popSettledLocked(&queue, true) == null);
+    try testing.expect(queue.popSettledLocked(true) == null);
     try testing.expectEqualStrings("LUC", &order.calls);
 
     // Shutdown: post refuses; failQueuedWaiters wakes and marks every variant.
-    try post(testing.allocator, testing.io, &mu, &cond, &queue, Cmd{ .load_model = &load_req }, &refusing, Refusing.check);
-    try post(testing.allocator, testing.io, &mu, &cond, &queue, Cmd{ .unload_model = &unload_req }, &refusing, Refusing.check);
-    try post(testing.allocator, testing.io, &mu, &cond, &queue, Cmd{ .prefix_admin = &clear_req }, &refusing, Refusing.check);
-    refusing = true;
-    try testing.expectError(error.Shutdown, post(testing.allocator, testing.io, &mu, &cond, &queue, Cmd{ .unload_model = &unload_req }, &refusing, Refusing.check));
+    try queue.post(testing.allocator, testing.io, &mu, &cond, Cmd{ .load_model = &load_req }, gate);
+    try queue.post(testing.allocator, testing.io, &mu, &cond, Cmd{ .unload_model = &unload_req }, gate);
+    try queue.post(testing.allocator, testing.io, &mu, &cond, Cmd{ .prefix_admin = &clear_req }, gate);
+    draining = true;
+    try testing.expectError(error.Shutdown, queue.post(testing.allocator, testing.io, &mu, &cond, Cmd{ .unload_model = &unload_req }, gate));
 
-    failQueuedWaiters(testing.io, &queue);
-    try testing.expectEqual(@as(usize, 0), queue.items.len);
+    queue.failQueuedWaiters(testing.io);
+    try testing.expectEqual(@as(usize, 0), queue.len());
     try testing.expect(load_req.done);
     try testing.expectEqual(model_registry_mod.LoadAttempt.Outcome.shutdown, load_req.outcome);
     try testing.expect(unload_req.done and unload_req.shutdown);
@@ -729,15 +784,19 @@ test "control_plane: hot-tier bytes gauge sums ready models and disk-stats prese
 }
 
 test "control_plane: rearmCheckDue and gpuWarmSecs / effectiveGpuWarmParkNs" {
-    var forced = std.atomic.Value(bool).init(false);
+    var rearm: RearmState = .{
+        .forced = std.atomic.Value(bool).init(false),
+        .sw = io_util.Stopwatch.init(testing.io),
+        .wait_ns = sched_policy.REARM_PROBE_NS,
+    };
     var declined = std.atomic.Value(u32).init(1);
-    const sw = io_util.Stopwatch.init(testing.io);
-    try testing.expect(!rearmCheckDue(&forced, &declined, &sw, sched_policy.REARM_PROBE_NS));
-    forced.store(true, .release);
-    try testing.expect(rearmCheckDue(&forced, &declined, &sw, sched_policy.REARM_PROBE_NS));
-    forced.store(false, .release);
+    try testing.expect(!rearmCheckDue(&rearm, &declined));
+    rearm.forced.store(true, .release);
+    try testing.expect(rearmCheckDue(&rearm, &declined));
+    rearm.forced.store(false, .release);
     declined.store(0, .release);
-    try testing.expect(!rearmCheckDue(&forced, &declined, &sw, 0));
+    rearm.wait_ns = 0;
+    try testing.expect(!rearmCheckDue(&rearm, &declined));
 
     try testing.expectEqual(gpu_warm_secs, gpuWarmSecs());
     const was = gpu_warm_tick_ns;
@@ -889,10 +948,12 @@ test "control_plane: rearmDeclinedTiers skips held models, rearms idle ones, and
     Hooks.flushed = 0;
     Hooks.synced = 0;
 
-    var forced = std.atomic.Value(bool).init(true);
+    var rearm: RearmState = .{
+        .forced = std.atomic.Value(bool).init(true),
+        .sw = io_util.Stopwatch.init(testing.io),
+        .wait_ns = sched_policy.REARM_PROBE_NS,
+    };
     var declined = std.atomic.Value(u32).init(2);
-    var sw = io_util.Stopwatch.init(testing.io);
-    var wait_ns: u64 = sched_policy.REARM_PROBE_NS;
     var gen = std.atomic.Value(u64).init(0);
     var digest_mu: std.Io.Mutex = .init;
     var cached_sessions: [4]metrics_mod.Session = undefined;
@@ -901,10 +962,8 @@ test "control_plane: rearmDeclinedTiers skips held models, rearms idle ones, and
     rearmDeclinedTiers(
         StubAttach,
         testing.allocator,
-        &forced,
+        &rearm,
         &declined,
-        &sw,
-        &wait_ns,
         .{},
         .{
             .residency = .{
@@ -925,10 +984,10 @@ test "control_plane: rearmDeclinedTiers skips held models, rearms idle ones, and
         Hooks.rearm,
     );
 
-    try testing.expect(!forced.load(.acquire));
+    try testing.expect(!rearm.forced.load(.acquire));
     try testing.expectEqualStrings("idle", Hooks.rearmed_id.?);
     try testing.expectEqualStrings("SSD-cache setting changed", Hooks.rearm_why.?);
-    try testing.expectEqual(sched_policy.rearmWaitNs(true), wait_ns);
+    try testing.expectEqual(sched_policy.rearmWaitNs(true), rearm.wait_ns);
     try testing.expectEqual(@as(u64, 1), gen.load(.acquire));
     try testing.expectEqual(@as(u32, 1), declined.load(.acquire));
 

@@ -152,6 +152,14 @@ pub const CoolerPolicy = struct {
     for_test: ?bool = null,
 };
 
+/// Tensor-parallel CLI/env overrides (Cooler JACCL).
+pub const TpOverrides = struct {
+    rank: ?u32 = null,
+    size: ?u32 = null,
+    coord: ?[]const u8 = null,
+    ibv_devices: ?[]const u8 = null,
+};
+
 /// Summary of affine INT8 NAX vs fallback DQ weight routing across a model's linear banks.
 /// Pre-load JSON parsing sets override presence flags; `Trunk.init` stamps `scanned = true` and exact widths.
 pub const AffinePrefillProfile = struct {
@@ -612,10 +620,7 @@ pub const ModelConfig = struct {
     has_final_norm: bool = true, // false when a hyper-connection mixer replaces model.norm
 
     // Tensor parallel CLI/env overrides (Cooler JACCL)
-    tp_rank: ?u32 = null,
-    tp_size: ?u32 = null,
-    tp_coord: ?[]const u8 = null,
-    ibv_devices: ?[]const u8 = null,
+    tp: TpOverrides = .{},
 
     /// Copies `ModelConfig` without racing non-atomic loads over fields mutated live via atomics
     /// (`prefix_cache`, `expert_borrow_bytes`, `expert_lent_bytes`).
@@ -1067,7 +1072,7 @@ pub const ModelConfig = struct {
 
     pub fn tpSlicePlan(self: *const ModelConfig) !?@import("tp/slice_plan.zig").SlicePlan {
         const tp_slice = @import("tp/slice_plan.zig");
-        const rs = try tp_slice.resolveRankSize(self.tp_rank, self.tp_size, self.ibv_devices);
+        const rs = try tp_slice.resolveRankSize(self.tp.rank, self.tp.size, self.tp.ibv_devices);
         if (rs.size <= 1) return null;
         if (comptime !@hasField(arch_config.Tag, "dsv41")) return error.SushiTpUnsupportedArch;
         const d = self.dsv41 orelse return error.SushiTpUnsupportedArch;

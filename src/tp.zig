@@ -1019,13 +1019,13 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
 
     // ModelConfig.tpSlicePlan propagates bad ibv-devices and invalid TP geometry instead of catch null.
     var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
-    cfg.ibv_devices = "/nonexistent/sushi-tp-missing.json";
+    cfg.tp.ibv_devices = "/nonexistent/sushi-tp-missing.json";
     try t.expectError(error.SushiTpDevicesFileError, cfg.tpSlicePlan());
-    cfg.ibv_devices = valid_mesh2;
-    cfg.tp_rank = 2; // rank >= size
+    cfg.tp.ibv_devices = valid_mesh2;
+    cfg.tp.rank = 2; // rank >= size
     try t.expectError(error.SushiTpGeometry, cfg.tpSlicePlan());
     if (comptime @hasField(@import("arch/config.zig").Tag, "dsv41")) {
-        cfg.tp_rank = 0;
+        cfg.tp.rank = 0;
         cfg.dsv41 = .{ .o_groups = 8, .moe_inter = 100, .vocab = 129280 }; // moe_inter not % 128
         try t.expectError(error.SushiTpGeometry, cfg.tpSlicePlan());
         cfg.dsv41 = .{ .o_groups = 8, .moe_inter = 1152, .vocab = 129280 };

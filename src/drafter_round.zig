@@ -975,9 +975,8 @@ test "drafter_round: clamps copy and extendStage verify width to narrowVerifyMax
     gen.generated_ids = .empty;
     defer gen.generated_ids.deinit(testing.allocator);
     try gen.generated_ids.appendSlice(testing.allocator, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 });
-    gen.mtp_lookup_idx = null;
-    gen.mtp_lookup_gen = 0;
-    defer if (gen.mtp_lookup_idx) |*idx| idx.deinit();
+    gen.mtp_lookup = .{};
+    defer if (gen.mtp_lookup.idx) |*idx| idx.deinit();
 
     // Unsuspended: copy drafts and extendStage both widen beyond narrowVerifyMax (5).
     var drafts: [16]u32 = undefined;

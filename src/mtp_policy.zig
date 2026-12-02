@@ -122,26 +122,26 @@ pub fn mtpDepthDecision(current: u32, configured: u32, rate: f32, window_rounds:
 /// Windowed adaptive-depth update, called once per nextMtp round with
 /// that round's (drafted, accepted) counts.
 pub fn updateMtpDepth(self: *Generator, drafted: u32, accepted: u32) void {
-    const idx = self.mtp_window_idx % MTP_DEPTH_WINDOW;
-    self.mtp_window_drafted[idx] = @intCast(drafted);
-    self.mtp_window_accepted[idx] = @intCast(accepted);
-    self.mtp_window_idx += 1;
-    if (self.mtp_promote_cooldown > 0) self.mtp_promote_cooldown -= 1;
-    if (self.mtp_rounds_since_switch < MTP_DEPTH_SWITCH_WARMUP) {
-        self.mtp_rounds_since_switch += 1;
+    const idx = self.mtp_window.idx % MTP_DEPTH_WINDOW;
+    self.mtp_window.drafted[idx] = @intCast(drafted);
+    self.mtp_window.accepted[idx] = @intCast(accepted);
+    self.mtp_window.idx += 1;
+    if (self.mtp_window.promote_cooldown > 0) self.mtp_window.promote_cooldown -= 1;
+    if (self.mtp_window.rounds_since_switch < MTP_DEPTH_SWITCH_WARMUP) {
+        self.mtp_window.rounds_since_switch += 1;
         return;
     }
-    const n = @min(self.mtp_window_idx, MTP_DEPTH_WINDOW);
+    const n = @min(self.mtp_window.idx, MTP_DEPTH_WINDOW);
     var drafted_sum: u32 = 0;
     var accepted_sum: u32 = 0;
     var i: u32 = 0;
     while (i < n) : (i += 1) {
-        drafted_sum += self.mtp_window_drafted[i];
-        accepted_sum += self.mtp_window_accepted[i];
+        drafted_sum += self.mtp_window.drafted[i];
+        accepted_sum += self.mtp_window.accepted[i];
     }
     if (drafted_sum == 0) return;
     const rate = @as(f32, @floatFromInt(accepted_sum)) / @as(f32, @floatFromInt(drafted_sum));
-    const decided = mtpDepthDecision(self.mtp_depth_current, self.mtp_depth, rate, n, self.mtp_promote_cooldown > 0);
+    const decided = mtpDepthDecision(self.mtp_depth_current, self.mtp_depth, rate, n, self.mtp_window.promote_cooldown > 0);
     const next_depth = if (decided == 0) 0 else depth_bounds.clampWidth(decided, depth_bounds.floorFor(depth_bounds.active, self.mtp_depth), self.mtp_depth);
     if (next_depth == self.mtp_depth_current) return;
     if (next_depth == 0) {
@@ -154,11 +154,11 @@ pub fn updateMtpDepth(self: *Generator, drafted: u32, accepted: u32) void {
         return;
     }
     log.debug("  [mtp-depth] {d} -> {d} (windowed per-draft rate {d:.2})\n", .{ self.mtp_depth_current, next_depth, rate });
-    if (next_depth < self.mtp_depth_current) self.mtp_promote_cooldown = MTP_PROMOTE_COOLDOWN;
+    if (next_depth < self.mtp_depth_current) self.mtp_window.promote_cooldown = MTP_PROMOTE_COOLDOWN;
     self.mtp_depth_current = next_depth;
-    self.mtp_rounds_since_switch = 0;
+    self.mtp_window.rounds_since_switch = 0;
     // Reset both windows so the new depth is judged on its own rounds.
-    self.mtp_window_idx = 0;
+    self.mtp_window.idx = 0;
     self.mtp_price.reset();
 }
 
@@ -1085,7 +1085,7 @@ pub fn mtpRoundPlanInner(self: *Generator) MtpRoundPlan {
     // chunk-A sync is an expensive fraction of the round (mtpExtDryThresholdFor).
     const dry_threshold = mtpExtDryThresholdFor(self.mtp_ev_sync_ms, self.mtp_ev_round_ms);
     if (plan.m_hi > plan.m_lo and
-        !mtpExtDryAllows(&self.mtp_ext_dry_streak, &self.mtp_ext_cooldown, dry_threshold))
+        !mtpExtDryAllows(&self.mtp_ext.dry_streak, &self.mtp_ext.cooldown, dry_threshold))
     {
         plan.m_hi = plan.m_lo;
         plan.tau_ln = 0.0;
@@ -1223,15 +1223,15 @@ pub fn updateMtpEvRound(self: *Generator, drafted: u32, accepted: u32) void {
         updateMtpDepth(self, drafted, accepted);
         // Warmup may evaluate several depths. None of that mixed evidence
         // belongs in the post-warmup depth-one sticky-disable window.
-        if (self.mtp_ev_rounds == MTP_EV_WARMUP_ROUNDS) self.mtp_window_idx = 0;
+        if (self.mtp_ev_rounds == MTP_EV_WARMUP_ROUNDS) self.mtp_window.idx = 0;
         return;
     }
     // EV owns promotion/demotion. Sticky-disable is judged only from a
     // full, homogeneous window of first-draft outcomes at base depth one.
     const rate = mtpFloorDisableObserve(
-        &self.mtp_window_drafted,
-        &self.mtp_window_accepted,
-        &self.mtp_window_idx,
+        &self.mtp_window.drafted,
+        &self.mtp_window.accepted,
+        &self.mtp_window.idx,
         self.mtp_ev_m_lo_prev,
         drafted,
         accepted,
@@ -2844,11 +2844,11 @@ fn mtpEvTestGenerator() Generator {
     var g: Generator = undefined;
     g.mtp_depth = MTP_ADAPTIVE_DEFAULT_CAP;
     g.mtp_depth_current = 1;
-    g.mtp_window_drafted = @splat(0);
-    g.mtp_window_accepted = @splat(0);
-    g.mtp_window_idx = 0;
-    g.mtp_rounds_since_switch = 0;
-    g.mtp_promote_cooldown = 0;
+    g.mtp_window.drafted = @splat(0);
+    g.mtp_window.accepted = @splat(0);
+    g.mtp_window.idx = 0;
+    g.mtp_window.rounds_since_switch = 0;
+    g.mtp_window.promote_cooldown = 0;
     g.mtp_ev_accept = @splat(MTP_EV_PRIOR);
     g.mtp_ev_rounds = MTP_EV_WARMUP_ROUNDS;
     g.mtp_ev_m_lo_prev = 1;
@@ -2861,8 +2861,8 @@ test "updateMtpEvRound: sticky disable uses the first draft at base depth one" {
     var good = mtpEvTestGenerator();
     for (0..MTP_DEPTH_WINDOW * 2) |_| updateMtpEvRound(&good, 8, 1);
     try testing.expect(!good.spec_disabled_runtime);
-    for (good.mtp_window_drafted) |sample| try testing.expectEqual(@as(u8, 1), sample);
-    for (good.mtp_window_accepted) |sample| try testing.expectEqual(@as(u8, 1), sample);
+    for (good.mtp_window.drafted) |sample| try testing.expectEqual(@as(u8, 1), sample);
+    for (good.mtp_window.accepted) |sample| try testing.expectEqual(@as(u8, 1), sample);
 
     var bad = mtpEvTestGenerator();
     for (0..MTP_DEPTH_WINDOW - 1) |_| {
@@ -2876,18 +2876,18 @@ test "updateMtpEvRound: sticky disable uses the first draft at base depth one" {
 test "updateMtpEvRound: warmup and wider base rounds reset floor evidence" {
     var g = mtpEvTestGenerator();
     g.mtp_ev_rounds = MTP_EV_WARMUP_ROUNDS - 1;
-    g.mtp_window_idx = 7;
+    g.mtp_window.idx = 7;
     updateMtpEvRound(&g, 4, 0);
     try testing.expectEqual(MTP_EV_WARMUP_ROUNDS, g.mtp_ev_rounds);
-    try testing.expectEqual(@as(u32, 0), g.mtp_window_idx);
+    try testing.expectEqual(@as(u32, 0), g.mtp_window.idx);
 
     for (0..MTP_DEPTH_WINDOW - 1) |_| updateMtpEvRound(&g, 1, 0);
     try testing.expect(!g.spec_disabled_runtime);
-    try testing.expectEqual(MTP_DEPTH_WINDOW - 1, g.mtp_window_idx);
+    try testing.expectEqual(MTP_DEPTH_WINDOW - 1, g.mtp_window.idx);
 
     g.mtp_ev_m_lo_prev = 2;
     updateMtpEvRound(&g, 4, 0);
-    try testing.expectEqual(@as(u32, 0), g.mtp_window_idx);
+    try testing.expectEqual(@as(u32, 0), g.mtp_window.idx);
     try testing.expect(!g.spec_disabled_runtime);
 }
 

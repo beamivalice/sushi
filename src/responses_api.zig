@@ -3175,8 +3175,8 @@ test "responses stream arms may_continue and single-counts metrics across contin
     gen1.mtp = null;
     gen1.dflash = null;
     gen1.mtp_attempted = 0;
-    gen1.mtp_lookup_rounds = 0;
-    gen1.dflash_attempted = 0;
+    gen1.mtp_lookup = .{};
+    gen1.dflash_state = .{};
     gen1.eos_token_ids = &eos;
     gen1.stop_token = eos_id;
     gen1.pending = null;

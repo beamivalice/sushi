@@ -33,31 +33,10 @@ const ModelConfig = model.ModelConfig;
 /// The request state a slot owns beside its KV cache (`arch_state.SlotRequest`).
 pub const NativeRequest = arch_state.SlotRequest;
 
-pub const ThoughtPoint = enum {
-    off,
-    always,
-    /// Only a request that runs the arch's MTP head.
-    with_mtp,
-};
+pub const ThoughtPoint = @import("../scheduler/slot.zig").ThoughtPoint;
 
 /// Per-config facts the scheduler reads on every tick, so a slot holds them from admission (`Slot.facts`).
-pub const Facts = struct {
-    /// Batched rows pad to the attention layers' true kv length, and the pad-waste cap sorts by it.
-    long_ctx: bool = false,
-    /// With an SSD tier behind the cache, a request lists at most `SSM_RESIDENT_MAX` checkpoints.
-    caps_ssm_checkpoints: bool = false,
-    thought_point: ThoughtPoint = .off,
-    /// Admission bills the request's recurrent checkpoints, and fewer where they do not fit.
-    bills_checkpoints: bool = false,
-    /// A write-through prefill moves each checkpoint to SSD and drops its RAM copy.
-    releases_checkpoints: bool = false,
-    /// A restore point is a full copy of the state, so it goes to SSD however short the new span.
-    always_write_through: bool = false,
-    /// The rows one batched forward carries, when the arch bounds it (`rowCap`).
-    row_cap: ?usize = null,
-    /// A batched group's forward pads every slot to the longest (`padsBatch`).
-    pads_batch: bool = true,
-};
+pub const Facts = @import("../scheduler/slot.zig").Facts;
 
 pub const TickClass = @import("../sched_policy.zig").TickClass;
 
@@ -71,15 +50,7 @@ pub const BatchArm = struct {
 };
 
 /// Where a hot-cache lookup restores an arch whose state is not the slot's SSM entries.
-pub const RestoreTarget = struct {
-    rec: pc.Recurrent,
-    /// The restore carries the assistant context.
-    takes_dflash: bool = false,
-    /// The restore carries the MTP head's history.
-    takes_mtp: bool = false,
-    /// The restore log line's prefix.
-    log_tag: []const u8 = "[prefix]",
-};
+pub const RestoreTarget = @import("../scheduler/prefill_driver.zig").RestoreTarget;
 
 /// What a loaded model's cold-load bill needs from the loader.
 pub const ColdLoad = struct {
@@ -95,11 +66,7 @@ pub const ColdLoad = struct {
 };
 
 /// The committed MTP head of an arch whose head rides the trunk's own cache.
-pub const HeadParts = struct {
-    entry: ?*const trunk.SSMCacheEntry = null,
-    pos_base: c_int = 0,
-    marks: []const trunk.QsaHeadMark = &.{},
-};
+pub const HeadParts = @import("../scheduler/prefix_ops.zig").HeadParts;
 
 fn S(comptime t: Tag) type {
     return registry.Mod(t).sched;

@@ -158,19 +158,19 @@ pub fn packShipsMtpHead(io: std.Io, allocator: std.mem.Allocator, model_type: []
 // ── Startup / load signaling & CPU state ──
 
 pub fn signalStarted(sch: *Scheduler) void {
-    sch.started_mu.lockUncancelable(sch.io);
-    defer sch.started_mu.unlock(sch.io);
-    sch.started.store(true, .release);
-    sch.started_cond.broadcast(sch.io);
+    sch.startup.mu.lockUncancelable(sch.io);
+    defer sch.startup.mu.unlock(sch.io);
+    sch.startup.started.store(true, .release);
+    sch.startup.cond.broadcast(sch.io);
 }
 
 /// The startup load passed every refusal that runs before its weights: `Scheduler.init` returns and the server
 /// listens while the rest of the load runs.
 pub fn signalPrechecked(sch: *Scheduler) void {
-    sch.started_mu.lockUncancelable(sch.io);
-    defer sch.started_mu.unlock(sch.io);
-    sch.prechecked = true;
-    sch.started_cond.broadcast(sch.io);
+    sch.startup.mu.lockUncancelable(sch.io);
+    defer sch.startup.mu.unlock(sch.io);
+    sch.startup.prechecked = true;
+    sch.startup.cond.broadcast(sch.io);
 }
 
 /// `SUSHI_TEST_LOAD_DELAY_MS=<ms>` holds the startup load after its refusals, so a test can observe the server
@@ -183,9 +183,9 @@ fn startupLoadDelayMs() u64 {
 /// Set the load_error_name + flip load_failed. Best-effort dupe; on OOM the
 /// parent still sees `load_failed=true` and surfaces "unknown".
 pub fn recordLoadError(sch: *Scheduler, err_name: []const u8) void {
-    if (sch.load_error_name) |old| sch.allocator.free(old);
-    sch.load_error_name = sch.allocator.dupe(u8, err_name) catch null;
-    sch.load_failed.store(true, .release);
+    if (sch.startup.load_error_name) |old| sch.allocator.free(old);
+    sch.startup.load_error_name = sch.allocator.dupe(u8, err_name) catch null;
+    sch.startup.load_failed.store(true, .release);
 }
 
 /// Pre-loaded CPU state bundle built on a connection thread (file I/O + parse, no GPU) ahead of posting a LoadRequest.
@@ -324,10 +324,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     try model_mod.archGate(params.config);
     _ = try params.config.tpSlicePlan();
     _ = try tp.validateConfig(.{
-        .rank = params.config.tp_rank,
-        .world_size = params.config.tp_size,
-        .coordinator = params.config.tp_coord,
-        .ibv_devices = params.config.ibv_devices,
+        .rank = params.config.tp.rank,
+        .world_size = params.config.tp.size,
+        .coordinator = params.config.tp.coord,
+        .ibv_devices = params.config.tp.ibv_devices,
     });
     const job = cooler_lifecycle.JobTurn.begin(null, params.config);
     defer job.end();
@@ -677,10 +677,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     try cooler_lifecycle.openLedger(params.config, xfm_ptr, txn.engine_before, params.warmup_eager, if (txn.vision_ptr) |v| if (v.tower) |*tw| tw else null else null);
 
     try tp.setConfig(sch.allocator, .{
-        .rank = params.config.tp_rank,
-        .world_size = params.config.tp_size,
-        .coordinator = params.config.tp_coord,
-        .ibv_devices = params.config.ibv_devices,
+        .rank = params.config.tp.rank,
+        .world_size = params.config.tp.size,
+        .coordinator = params.config.tp.coord,
+        .ibv_devices = params.config.tp.ibv_devices,
         .config_digest = params.config.tpConfigDigest(),
     });
     try tp.init(sch.allocator);

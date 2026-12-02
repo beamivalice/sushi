@@ -269,6 +269,33 @@ pub fn ExecPhaseFor(comptime PrefillDriver: type, comptime SalvageSink: type) ty
     };
 }
 
+/// Whether and when an arch records a thought restore point behind `</think>`.
+pub const ThoughtPoint = enum {
+    off,
+    always,
+    /// Only a request that runs the arch's MTP head.
+    with_mtp,
+};
+
+/// Per-config facts the scheduler reads on every tick, so a slot holds them from admission (`Slot.facts`).
+pub const Facts = struct {
+    /// Batched rows pad to the attention layers' true kv length, and the pad-waste cap sorts by it.
+    long_ctx: bool = false,
+    /// With an SSD tier behind the cache, a request lists at most `SSM_RESIDENT_MAX` checkpoints.
+    caps_ssm_checkpoints: bool = false,
+    thought_point: ThoughtPoint = .off,
+    /// Admission bills the request's recurrent checkpoints, and fewer where they do not fit.
+    bills_checkpoints: bool = false,
+    /// A write-through prefill moves each checkpoint to SSD and drops its RAM copy.
+    releases_checkpoints: bool = false,
+    /// A restore point is a full copy of the state, so it goes to SSD however short the new span.
+    always_write_through: bool = false,
+    /// The rows one batched forward carries, when the arch bounds it (`rowCap`).
+    row_cap: ?usize = null,
+    /// A batched group's forward pads every slot to the longest (`padsBatch`).
+    pads_batch: bool = true,
+};
+
 /// Options governing one `finalizeSlotOnce` / `runFinalizeOnce` invocation.
 pub const FinalizeMode = struct {
     /// Close any active `SlotPrefill` driver before commit/release/phase transition.
@@ -282,43 +309,44 @@ pub const FinalizeMode = struct {
     terminate_phase: bool = true,
 };
 
+/// Concrete finalization target and callback bundle for `runFinalizeOnce`.
+pub const FinalizeOps = struct {
+    sch: ?*anyopaque = null,
+    slot: *anyopaque,
+    prefix_committed: *bool,
+    state_released: *bool,
+    begin_turn: ?*const fn (slot: *anyopaque) void = null,
+    end_turn: ?*const fn (slot: *anyopaque) void = null,
+    close_prefill: ?*const fn (slot: *anyopaque) void = null,
+    commit: ?*const fn (sch: ?*anyopaque, slot: *anyopaque) void = null,
+    release: *const fn (slot: *anyopaque, reason: []const u8) void,
+    enter_terminated: ?*const fn (slot: *anyopaque) void = null,
+};
+
 /// Unified idempotent slot finalization core shared by production `prefix_ops.finalizeSlotOnce`
 /// and host-tier unit tests. Enforces strict ordering:
-///   1. Acquire engine turn (`ops.beginTurn`)
-///   2. Close active `SlotPrefill` driver (`ops.closePrefill`) if requested
-///   3. Prefix commit at most once (`slot.prefix_committed`), strictly BEFORE release
-///   4. Request/checkout/ledger state release at most once (`slot.state_released`)
+///   1. Acquire engine turn (`ops.begin_turn`, if provided)
+///   2. Close active `SlotPrefill` driver (`ops.close_prefill`) if requested
+///   3. Prefix commit at most once (`ops.prefix_committed`), strictly BEFORE release
+///   4. Request/checkout/ledger state release at most once (`ops.state_released`)
 ///   5. Phase transition to `.terminated` (preserving deferred-commit state)
-pub fn runFinalizeOnce(
-    sch: anytype,
-    slot: anytype,
-    mode: FinalizeMode,
-    comptime ops: anytype,
-    custom_commit: ?*const fn (@TypeOf(sch), @TypeOf(slot)) void,
-) void {
-    const turn = ops.beginTurn(slot);
-    defer turn.end();
+pub fn runFinalizeOnce(ops: FinalizeOps, mode: FinalizeMode) void {
+    if (ops.begin_turn) |begin| begin(ops.slot);
+    defer if (ops.end_turn) |end| end(ops.slot);
 
-    if (mode.close_prefill) ops.closePrefill(slot);
+    if (mode.close_prefill) if (ops.close_prefill) |close| close(ops.slot);
 
-    if (mode.commit and !slot.prefix_committed) {
-        slot.prefix_committed = true;
-        if (custom_commit) |cb| {
-            cb(sch, slot);
-        } else {
-            ops.commit(sch, slot);
-        }
+    if (mode.commit and !ops.prefix_committed.*) {
+        ops.prefix_committed.* = true;
+        if (ops.commit) |commit| commit(ops.sch, ops.slot);
     }
 
-    if (mode.release and !slot.state_released) {
-        slot.state_released = true;
-        ops.release(slot, mode.release_reason);
+    if (mode.release and !ops.state_released.*) {
+        ops.state_released.* = true;
+        ops.release(ops.slot, mode.release_reason);
     }
 
-    if (mode.terminate_phase) {
-        const Child = std.meta.Child(@TypeOf(slot));
-        if (@hasDecl(Child, "enterTerminated")) _ = slot.enterTerminated();
-    }
+    if (mode.terminate_phase) if (ops.enter_terminated) |term| term(ops.slot);
 }
 
 /// First dynamic image or video placeholder in `tokens`; null when the prompt carries no media.
@@ -421,7 +449,7 @@ pub fn SlotFor(comptime Deps: type) type {
         /// Arch per-request state beside the KV cache (`ctx.arch_ctx` points here).
         request: ?Deps.NativeRequest = null,
         /// Per-config arch facts resolved once at admission.
-        facts: Deps.Facts = .{},
+        facts: Facts = .{},
         /// Ringed cache restore points (`.fork` and `.prompt_end`); moved on commit or freed in `deinit`.
         ring_cps: Deps.RingCps = .{},
         ctx: Deps.ForwardCtx,
@@ -665,7 +693,7 @@ pub fn SlotFor(comptime Deps: type) type {
         /// Free everything the slot owns. Safe only on the inference thread after `complete`
         /// has waited out all passes and queued the slot for cleanup.
         pub fn deinit(self: *Self) void {
-            Deps.closePrefill(self);
+            Deps.closePrefill(@ptrCast(self));
             Deps.markTablesStale(self.model);
             if (self.legacy_gen) |*gen| gen.deinit(self.allocator);
             self.exec_phase.deinitSalvage();
@@ -1464,7 +1492,6 @@ const HostDeps = struct {
     pub const NativeRequest = struct {
         pub fn deinit(_: *@This()) void {}
     };
-    pub const Facts = struct {};
     pub const DeferredMedia = struct {
         pub fn deinit(_: *@This()) void {}
     };
@@ -1492,7 +1519,8 @@ const HostDeps = struct {
         return .{};
     }
     pub fn bindForwardCtx(_: *ForwardCtx, _: *KVCache, _: *usize, _: ?[]SSMCacheEntry, _: ?MlxArray, _: MropeSpec) void {}
-    pub fn closePrefill(slot: anytype) void {
+    pub fn closePrefill(raw: *anyopaque) void {
+        const slot: *HostSlot = @ptrCast(@alignCast(raw));
         if (slot.prefillDriver()) |d| {
             d.closed = true;
             slot.setPrefillDriver(null);
@@ -1676,16 +1704,13 @@ test "slot: runFinalizeOnce enforces close->commit->release->terminate ordering 
             return self.events[0..self.len];
         }
     };
-    const Turn = struct {
-        pub fn end(_: @This()) void {}
-    };
     const Ops = struct {
         var trace: *Trace = undefined;
-        pub fn beginTurn(_: *HostSlot) Turn {
+        fn beginTurn(_: *anyopaque) void {
             trace.turns += 1;
-            return .{};
         }
-        pub fn closePrefill(slot: *HostSlot) void {
+        fn closePrefill(raw: *anyopaque) void {
+            const slot: *HostSlot = @ptrCast(@alignCast(raw));
             if (slot.prefillDriver()) |d| {
                 d.closed = true;
                 slot.setPrefillDriver(null);
@@ -1693,13 +1718,30 @@ test "slot: runFinalizeOnce enforces close->commit->release->terminate ordering 
                 trace.push('P');
             }
         }
-        pub fn commit(_: *Trace, _: *HostSlot) void {
+        fn commit(_: ?*anyopaque, _: *anyopaque) void {
             trace.commits += 1;
             trace.push('C');
         }
-        pub fn release(_: *HostSlot, _: []const u8) void {
+        fn release(_: *anyopaque, _: []const u8) void {
             trace.releases += 1;
             trace.push('R');
+        }
+        fn enterTerminated(raw: *anyopaque) void {
+            const slot: *HostSlot = @ptrCast(@alignCast(raw));
+            _ = slot.enterTerminated();
+        }
+        fn forSlot(tr: *Trace, slot: *HostSlot) FinalizeOps {
+            return .{
+                .sch = tr,
+                .slot = slot,
+                .prefix_committed = &slot.prefix_committed,
+                .state_released = &slot.state_released,
+                .begin_turn = beginTurn,
+                .close_prefill = closePrefill,
+                .commit = commit,
+                .release = release,
+                .enter_terminated = enterTerminated,
+            };
         }
     };
 
@@ -1713,7 +1755,7 @@ test "slot: runFinalizeOnce enforces close->commit->release->terminate ordering 
         var drv = HostDriver{};
         s.setPrefillDriver(&drv);
         s.cancelledPrefillSink().* = .{ .forwarded = 512 };
-        runFinalizeOnce(&tr, &s, .{ .commit = true, .release = true, .release_reason = "cancelled" }, Ops, null);
+        runFinalizeOnce(Ops.forSlot(&tr, &s), .{ .commit = true, .release = true, .release_reason = "cancelled" });
         try testing.expect(drv.closed);
         try testing.expect(s.prefillDriver() == null);
         try testing.expect(s.prefix_committed);
@@ -1722,7 +1764,7 @@ test "slot: runFinalizeOnce enforces close->commit->release->terminate ordering 
         try testing.expectEqualStrings("PCR", tr.str());
 
         // Subsequent cleanup call is strictly idempotent.
-        runFinalizeOnce(&tr, &s, .{ .commit = true, .release = true, .release_reason = "slot cleanup" }, Ops, null);
+        runFinalizeOnce(Ops.forSlot(&tr, &s), .{ .commit = true, .release = true, .release_reason = "slot cleanup" });
         try testing.expectEqualStrings("PCR", tr.str());
     }
 
@@ -1733,8 +1775,8 @@ test "slot: runFinalizeOnce enforces close->commit->release->terminate ordering 
         var s = HostSlot.initForTest(testing.io, testing.allocator, &model);
         const dec = s.enterDecoding();
         dec.was_pad_only = false;
-        runFinalizeOnce(&tr, &s, .{ .commit = true, .release = true, .release_reason = reason }, Ops, null);
-        runFinalizeOnce(&tr, &s, .{ .commit = true, .release = true, .release_reason = "slot cleanup" }, Ops, null);
+        runFinalizeOnce(Ops.forSlot(&tr, &s), .{ .commit = true, .release = true, .release_reason = reason });
+        runFinalizeOnce(Ops.forSlot(&tr, &s), .{ .commit = true, .release = true, .release_reason = "slot cleanup" });
         try testing.expectEqualStrings("CR", tr.str());
         try testing.expect(!s.wasPadOnly());
     }
@@ -1748,8 +1790,8 @@ test "slot: runFinalizeOnce enforces close->commit->release->terminate ordering 
         var drv = HostDriver{};
         s.setPrefillDriver(&drv);
         s.markError("OutOfMemory");
-        runFinalizeOnce(&tr, &s, .{ .commit = false, .release = true, .release_reason = "prefill error" }, Ops, null);
-        runFinalizeOnce(&tr, &s, .{ .commit = false, .release = true, .release_reason = "slot cleanup" }, Ops, null);
+        runFinalizeOnce(Ops.forSlot(&tr, &s), .{ .commit = false, .release = true, .release_reason = "prefill error" });
+        runFinalizeOnce(Ops.forSlot(&tr, &s), .{ .commit = false, .release = true, .release_reason = "slot cleanup" });
         try testing.expectEqualStrings("PR", tr.str());
         try testing.expect(!s.prefix_committed);
         try testing.expect(s.state_released);
@@ -1764,14 +1806,14 @@ test "slot: runFinalizeOnce enforces close->commit->release->terminate ordering 
         dec.was_pad_only = false;
         s.cancel();
         // Cull releases state and transitions to `.terminated` while preserving `was_pad_only == false`.
-        runFinalizeOnce(&tr, &s, .{ .commit = false, .release = true, .release_reason = "slot release" }, Ops, null);
+        runFinalizeOnce(Ops.forSlot(&tr, &s), .{ .commit = false, .release = true, .release_reason = "slot release" });
         try testing.expectEqualStrings("R", tr.str());
         try testing.expect(!s.prefix_committed);
         try testing.expect(s.state_released);
         try testing.expect(!s.wasPadOnly());
         // Cleanup commits once and skips redundant release.
-        runFinalizeOnce(&tr, &s, .{ .commit = true, .release = false }, Ops, null);
-        runFinalizeOnce(&tr, &s, .{ .commit = true, .release = true, .release_reason = "slot cleanup" }, Ops, null);
+        runFinalizeOnce(Ops.forSlot(&tr, &s), .{ .commit = true, .release = false });
+        runFinalizeOnce(Ops.forSlot(&tr, &s), .{ .commit = true, .release = true, .release_reason = "slot cleanup" });
         try testing.expectEqualStrings("RC", tr.str());
         try testing.expect(s.prefix_committed);
     }
@@ -1779,20 +1821,30 @@ test "slot: runFinalizeOnce enforces close->commit->release->terminate ordering 
 
 test "slot: finalizeSlotOnce preserves heldExclusive, record_held/may_continue, and in_pass guard invariants" {
     const DummyOps = struct {
-        const Turn = struct {
-            pub fn end(_: @This()) void {}
-        };
-        pub fn beginTurn(_: *HostSlot) Turn {
-            return .{};
-        }
-        pub fn closePrefill(slot: *HostSlot) void {
+        fn closePrefill(raw: *anyopaque) void {
+            const slot: *HostSlot = @ptrCast(@alignCast(raw));
             if (slot.prefillDriver()) |d| {
                 d.closed = true;
                 slot.setPrefillDriver(null);
             }
         }
-        pub fn commit(_: *u32, _: *HostSlot) void {}
-        pub fn release(_: *HostSlot, _: []const u8) void {}
+        fn commit(_: ?*anyopaque, _: *anyopaque) void {}
+        fn release(_: *anyopaque, _: []const u8) void {}
+        fn enterTerminated(raw: *anyopaque) void {
+            const slot: *HostSlot = @ptrCast(@alignCast(raw));
+            _ = slot.enterTerminated();
+        }
+        fn forSlot(slot: *HostSlot) FinalizeOps {
+            return .{
+                .slot = slot,
+                .prefix_committed = &slot.prefix_committed,
+                .state_released = &slot.state_released,
+                .close_prefill = closePrefill,
+                .commit = commit,
+                .release = release,
+                .enter_terminated = enterTerminated,
+            };
+        }
     };
 
     // Invariant A: `heldExclusive` over prefilling, decoding, and intrusive `cleanup_head`.
@@ -1807,17 +1859,16 @@ test "slot: finalizeSlotOnce preserves heldExclusive, record_held/may_continue, 
         var dec_cancelled = HostSlot.initForTest(testing.io, testing.allocator, &excl_model);
         _ = dec_cancelled.enterDecoding();
         dec_cancelled.cancel();
-        var dummy_ctx: u32 = 0;
-        runFinalizeOnce(&dummy_ctx, &dec_cancelled, .{ .commit = false, .release = true }, DummyOps, null);
+        runFinalizeOnce(DummyOps.forSlot(&dec_cancelled), .{ .commit = false, .release = true });
         // Cancelled slot has finalized state release, yet remains uncommitted/unfinished in cleanup_head.
         var finished_q = HostSlot.initForTest(testing.io, testing.allocator, &excl_model);
         _ = finished_q.enterDecoding();
-        runFinalizeOnce(&dummy_ctx, &finished_q, .{ .commit = true, .release = true }, DummyOps, null);
+        runFinalizeOnce(DummyOps.forSlot(&finished_q), .{ .commit = true, .release = true });
         finished_q.markFinished("stop");
         var errored_q = HostSlot.initForTest(testing.io, testing.allocator, &excl_model);
         defer if (errored_q.error_code) |c| if (c.ptr != static_error_name.ptr) testing.allocator.free(c);
         errored_q.markError("MlxFailure");
-        runFinalizeOnce(&dummy_ctx, &errored_q, .{ .commit = false, .release = true }, DummyOps, null);
+        runFinalizeOnce(DummyOps.forSlot(&errored_q), .{ .commit = false, .release = true });
 
         // Link cleanup_head: dec_cancelled -> finished_q -> errored_q.
         dec_cancelled.cleanup_next = &finished_q;
@@ -1846,8 +1897,7 @@ test "slot: finalizeSlotOnce preserves heldExclusive, record_held/may_continue, 
         const Recorder = struct {
             counted: u32 = 0,
             fn finish(self: *@This(), slot: *HostSlot, reason: []const u8) void {
-                var dummy: u32 = 0;
-                runFinalizeOnce(&dummy, slot, .{ .commit = true, .release = true, .release_reason = reason }, DummyOps, null);
+                runFinalizeOnce(DummyOps.forSlot(slot), .{ .commit = true, .release = true, .release_reason = reason });
                 if (slot.may_continue and std.mem.eql(u8, reason, "stop")) {
                     slot.record_held = true;
                 } else if (!slot.metrics_recorded) {
@@ -1869,8 +1919,7 @@ test "slot: finalizeSlotOnce preserves heldExclusive, record_held/may_continue, 
                 slot.metrics_recorded = true;
             }
             fn cleanupCount(self: *@This(), slot: *HostSlot) void {
-                var dummy: u32 = 0;
-                runFinalizeOnce(&dummy, slot, .{ .commit = false, .release = true }, DummyOps, null);
+                runFinalizeOnce(DummyOps.forSlot(slot), .{ .commit = false, .release = true });
                 if (!slot.metrics_recorded) {
                     slot.metrics_recorded = true;
                     self.counted += 1;
@@ -1948,8 +1997,7 @@ test "slot: finalizeSlotOnce preserves heldExclusive, record_held/may_continue, 
         while (sync.waiters.load(.seq_cst) == 0) try wait.tick();
 
         // Inference thread runs finalization while holding `in_pass == 1`, then releases pass.
-        var dummy: u32 = 0;
-        runFinalizeOnce(&dummy, &s, .{ .commit = true, .release = true, .release_reason = "stop" }, DummyOps, null);
+        runFinalizeOnce(DummyOps.forSlot(&s), .{ .commit = true, .release = true, .release_reason = "stop" });
         s.markFinished("stop");
         if (s.in_pass.fetchSub(1, .seq_cst) == 1 and sync.waiters.load(.seq_cst) > 0) {
             sync.mu.lockUncancelable(testing.io);
