@@ -336,12 +336,6 @@ const bash_tool_schema =
     \\[{"type":"function","function":{"name":"bash","description":"Run a shell command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}]
 ;
 
-/// MiniCPM5's own headline example tool — reused by the minicpm5 corpus
-/// entries below (single-arg happy path, undeclared-param pass-through).
-const shell_tool_schema =
-    \\[{"type":"function","function":{"name":"shell","description":"Run a shell command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}]
-;
-
 pub const corpus = [_]Expect{
     .{
         .family = "qwen",
@@ -528,58 +522,6 @@ pub const corpus = [_]Expect{
         .raw = "<|channel>\nThe answer is 42.",
         .thinking = true,
         .content_exact = "The answer is 42.",
-    },
-    .{
-        // Live 2026-07-16 soak: gemma-4-26B degenerated into a bare 1-token
-        // <tool_call|> CLOSE with NO <|tool_call> opener (a "no tools needed"
-        // probe with tools present, temp 0.7). parseToolCalls found no call, so
-        // the orphan control token used to leak as the WHOLE content. A tool
-        // CLOSE is never valid at the tail of content (universal no-tag-leak).
-        .family = "gemma4",
-        .name = "orphan <tool_call|> close never leaks into content",
-        .raw = "<tool_call|>",
-        .content_exact = "",
-    },
-    .{
-        // BUG 4 (2026-06-10 pi session, verbatim capture): the LAST string
-        // value lost its closing <|"|> delimiter and carried a stray markdown
-        // backtick. The unterminated-string scan used to run to end of body,
-        // so the parsed path was literally "mlx_pi1.html`}" — and pi created
-        // a file with that name on disk. Path must round-trip byte-exact.
-        .family = "gemma4",
-        .name = "unterminated <|\"|> string must not swallow the closing brace",
-        .raw = "<|tool_call>call:write{content:<|\"|><!DOCTYPE html><html></html><|\"|>,path:<|\"|>mlx_pi1.html`}<tool_call|>",
-        .tool_name = "write",
-        .tool_arg_key = "path",
-        .tool_arg_value = "mlx_pi1.html",
-    },
-    .{
-        .family = "gemma4",
-        .name = "tool call after closed thought channel",
-        .raw = "<|channel>thought\nLet me check the weather<channel|>\n<|tool_call>call:get_weather{\"city\": \"Paris\"}<tool_call|>",
-        .thinking = true,
-        .tool_name = "get_weather",
-        .tool_count = 1,
-        .tool_arg_key = "city",
-        .tool_arg_value = "Paris",
-    },
-    .{
-        // Model mixes JSON-style quoted keys with Gemma's <|"|> delimiters.
-        .family = "gemma4",
-        .name = "quoted keys with custom string delimiters",
-        .raw = "<|tool_call>call:shell{\"command\":<|\"|>ls -la<|\"|>}<tool_call|>",
-        .tool_name = "shell",
-        .tool_arg_key = "command",
-        .tool_arg_value = "ls -la",
-    },
-    .{
-        // Jinja literal-brace artifact: args wrapped in {{ }}.
-        .family = "gemma4",
-        .name = "double-brace wrapped args unwrap",
-        .raw = "<|tool_call>call:shell{{\"command\": \"pwd\"}}<tool_call|>",
-        .tool_name = "shell",
-        .tool_arg_key = "command",
-        .tool_arg_value = "pwd",
     },
     // ── DSV4-Flash (self-closing XML-attribute tool form) ───────────────────
     .{
@@ -924,27 +866,6 @@ pub const corpus = [_]Expect{
         .tool_arg_value = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n<title>Brevard, NC</title>\n</head>\n</html>",
     },
     .{
-        .family = "gemma4",
-        .name = "Gemma 4 call:writeFile{json} with raw newlines + inner quotes",
-        .raw = "<|tool_call>call:writeFile{\"path\":\"page.html\",\"content\":\"<div class=\"box\">\nhello\n</div>\"}<tool_call|>",
-        .tool_name = "writeFile",
-        .tool_arg_key = "content",
-        .tool_arg_value = "<div class=\"box\">\nhello\n</div>",
-    },
-    .{
-        // Live gemma-4-e4b-it-4bit (test_tool_matrix_small.sh): on a big HTML
-        // page it DROPPED the opening <|"|> on `content` but kept the closing
-        // one. Pre-fix the bare-value scan cut content at the viewport meta's
-        // comma and shredded the rest into bogus keys → invalid args; the
-        // closing <|"|> (followed by `,path`) is the true boundary.
-        .family = "gemma4",
-        .name = "Gemma 4 dropped opening <|\"|> on big content keeps full file",
-        .raw = "<|tool_call>call:write_file{content:<!DOCTYPE html>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n<style>body{margin:0}</style>\n</html><|\"|>,path:<|\"|>mars.html<|\"|>}<tool_call|>",
-        .tool_name = "write_file",
-        .tool_arg_key = "content",
-        .tool_arg_value = "<!DOCTYPE html>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n<style>body{margin:0}</style>\n</html>",
-    },
-    .{
         // Windows path / regex in content — `\U`, `\d` are invalid JSON escapes
         // that strict parse rejects; looseRepair treats them as literal
         // backslashes (the model meant a path, not an escape).
@@ -1135,59 +1056,14 @@ pub const corpus = [_]Expect{
     // path" and the model, blind to its own serialized request, re-emits the same
     // call. The universal buried-param invariant below pins the whole class.
     .{
-        // Live pi session 2026-07-13 (gemma-4-26B-A4B-it-qat-4bit, us_presidents):
-        // three consecutive rejections, each a full multi-thousand-token
-        // generation, then the model abandoned `edit` and rewrote the entire file
-        // with `write`. The raw pre-parse bytes were not dumped (the server was
-        // not at --log-level debug), so the tag wrapper here is reconstructed; the
-        // ARGUMENT SHAPE it produces is the verbatim captured one (pinned
-        // byte-for-byte by the hoistMisplacedRequiredParams tests in tool_schema.zig).
-        .family = "gemma4",
+        .family = "shared",
         .name = "required `path` buried in the edits items is hoisted to the top level",
-        .raw = "<|tool_call>call:edit{edits:[{oldText:<|\"|>old line<|\"|>,newText:<|\"|>new line<|\"|>," ++
-            "path:<|\"|>us_presidents/generate_site.sh<|\"|>}]}<tool_call|>",
+        .raw = "<tool_call>{\"name\":\"edit\",\"arguments\":{\"edits\":[{\"oldText\":\"old line\",\"newText\":\"new line\"," ++
+            "\"path\":\"us_presidents/generate_site.sh\"}]}}</tool_call>",
         .tools_json = pi_edit_tool_schema,
         .tool_name = "edit",
         .tool_arg_key = "path",
         .tool_arg_value = "us_presidents/generate_site.sh",
-    },
-    // ── Loop-stop truncated Gemma call (partial-value salvage class) ────────
-    // Class: the server's degenerate-tail-loop guard (scheduler.runSingleDecodeTick)
-    // cuts a repetition-looping generation mid-tool-call, so a Gemma-format
-    // call arrives with an unterminated value, no `}`, and no <tool_call|>.
-    // The salvage must recover the tool NAME and DROP the fragment value — the
-    // Hermes-truncation rule ("a half-written file is worse than a re-issued
-    // write") now applied to the Gemma arm too. The cut itself reports
-    // finish_reason "stop" with repetition_loop details; HTTP handlers suppress
-    // tool parsing for that cause instead of exposing the salvaged fragment.
-    .{
-        // Live 2026-07-14 (pi → gemma-4-26B-A4B-it-qat-4bit, plang/php.html):
-        // the model looped "server-side scripting language, " (a ~6-token
-        // cycle) inside `content`; the guard cut at its 16-rep threshold
-        // mid-word. `path` was never generated — no parse layer can conjure
-        // it; what must NOT happen is the 1.1 KB loop fragment shipping as a
-        // real argument (pi echoed it back into context verbatim).
-        .family = "gemma4",
-        .name = "loop-stop truncated write: fragment content dropped, name recovered",
-        .raw = "<|tool_call>call:write{content:<|\"|><!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <title>PHP</title>\n</head>\n<body>\n    <p>PHP is a widely-used general-purpose scripting language. It is a server-side scripting language, server-side scripting language, server-side scripting language, server-",
-        .tools_json = write_read_tools_schema,
-        .tool_name = "write",
-        .tool_arg_absent = "content",
-    },
-    .{
-        // The ordering that would CORRUPT a file: `path` completed BEFORE the
-        // cut. Pre-fix salvage = {path, <partial garbage>} — schema-valid, so
-        // the client writes the fragment to a real file and reports success.
-        // The complete path survives; the fragment never ships.
-        .family = "gemma4",
-        .name = "loop-stop truncated write after complete path: path kept, fragment dropped",
-        .raw = "<|tool_call>call:write{path:<|\"|>plang/php.html<|\"|>,content:<|\"|><!DOCTYPE html>\n<p>PHP is a server-side scripting language, server-side scripting language, server-",
-        .tools_json = write_read_tools_schema,
-        .tool_name = "write",
-        .tool_count = 1,
-        .tool_arg_key = "path",
-        .tool_arg_value = "plang/php.html",
-        .tool_arg_absent = "content",
     },
     // ── Negatives ────────────────────────────────────────────────────────────
     .{
@@ -1633,149 +1509,6 @@ pub const corpus = [_]Expect{
         .tool_arg_key = "content",
         .tool_arg_value = "a </arg_value> b",
     },
-
-    // ── MiniCPM5 V3 XML (`<function name="X"><param name="K">V</param></function>`) ──
-    .{
-        .family = "minicpm5",
-        .name = "single string arg (shell pwd)",
-        .raw = "<function name=\"shell\">\n  <param name=\"command\">pwd</param>\n</function>",
-        .tools_json = shell_tool_schema,
-        .tool_name = "shell",
-        .tool_count = 1,
-        .tool_arg_key = "command",
-        .tool_arg_value = "pwd",
-    },
-    .{
-        .family = "minicpm5",
-        .name = "shell echo hello",
-        .raw = "<function name=\"shell\">\n  <param name=\"command\">echo hello</param>\n</function>",
-        .tools_json = shell_tool_schema,
-        .tool_name = "shell",
-        .tool_count = 1,
-        .tool_arg_key = "command",
-        .tool_arg_value = "echo hello",
-    },
-    .{
-        .family = "minicpm5",
-        .name = "git status",
-        .raw = "<function name=\"shell\">\n  <param name=\"command\">git status</param>\n</function>",
-        .tools_json = shell_tool_schema,
-        .tool_name = "shell",
-        .tool_count = 1,
-        .tool_arg_key = "command",
-        .tool_arg_value = "git status",
-    },
-    .{
-        .family = "minicpm5",
-        .name = "CDATA-wrapped param value kept verbatim",
-        .raw = "<function name=\"write_file\">\n  <param name=\"path\"><![CDATA[notes.txt]]></param>\n  <param name=\"content\"><![CDATA[line one\nline <two> & \"three\"]]></param>\n</function>",
-        .tool_name = "write_file",
-        .tool_count = 1,
-        .tool_arg_key = "content",
-        .tool_arg_value = "line one\nline <two> & \"three\"",
-    },
-    .{
-        .family = "minicpm5",
-        .name = "two sequential calls, no wrapper",
-        .raw = "<function name=\"shell\">\n  <param name=\"command\">pwd</param>\n</function>\n<function name=\"shell\">\n  <param name=\"command\">ls -la</param>\n</function>",
-        .tools_json = shell_tool_schema,
-        .tool_count = 2,
-        .tool_arg_key = "command",
-        .tool_arg_value = "pwd",
-        .last_tool_arg_value = "ls -la",
-    },
-    .{
-        .family = "minicpm5",
-        .name = "undeclared function name is kept (not silently guessed away)",
-        .raw = "<function name=\"delete_everything\">\n  <param name=\"path\">/</param>\n</function>",
-        .tools_json = write_read_tools_schema,
-        .tool_name = "delete_everything",
-        .tool_count = 1,
-        .tool_arg_key = "path",
-        .tool_arg_value = "/",
-    },
-    .{
-        .family = "minicpm5",
-        .name = "missing required param is never fabricated",
-        .raw = "<function name=\"write\">\n  <param name=\"path\">notes.txt</param>\n</function>",
-        .tools_json = write_read_tools_schema,
-        .tool_name = "write",
-        .tool_arg_key = "path",
-        .tool_arg_value = "notes.txt",
-        .tool_arg_absent = "content",
-    },
-    .{
-        .family = "minicpm5",
-        .name = "undeclared param passes through untouched",
-        .raw = "<function name=\"shell\">\n  <param name=\"command\">pwd</param>\n  <param name=\"timeout_ms\">5000</param>\n</function>",
-        .tools_json = shell_tool_schema,
-        .tool_name = "shell",
-        .tool_arg_key = "timeout_ms",
-        .tool_arg_value = "5000",
-    },
-    .{
-        .family = "minicpm5",
-        .name = "duplicate param — first occurrence wins",
-        .raw = "<function name=\"shell\">\n  <param name=\"command\">pwd</param>\n  <param name=\"command\">ls -la</param>\n</function>",
-        .tools_json = shell_tool_schema,
-        .tool_name = "shell",
-        .tool_count = 1,
-        .tool_arg_key = "command",
-        .tool_arg_value = "pwd",
-    },
-    // ---- LIVE captures: mlx-community/MiniCPM5-1B-OptiQ-4bit, verbatim raw
-    // model output via SUSHI_RAW_DUMP_FILE. The hand-written fixtures above
-    // use a multi-line layout; the model actually emits VALUE-ADJACENT, so
-    // these pin the real shape rather than our formatting of it.
-    .{
-        .family = "minicpm5",
-        .name = "LIVE: parameterised call, value-adjacent",
-        .raw = "<function name=\"shell\"><param name=\"command\">git status</param></function>",
-        .tool_name = "shell",
-        .tool_arg_key = "command",
-        .tool_arg_value = "git status",
-    },
-    .{
-        .family = "minicpm5",
-        .name = "LIVE: zero-argument call, closed empty body",
-        .raw = "<function name=\"get_time\"></function>",
-        .tool_name = "get_time",
-    },
-    .{
-        .family = "minicpm5",
-        .name = "LIVE: two consecutive calls separated by a newline",
-        .raw = "<function name=\"shell\"><param name=\"command\">get_time</param></function>\n<function name=\"shell\"><param name=\"command\">ls -la</param></function>",
-        .tool_name = "shell",
-        .tool_arg_key = "command",
-        .tool_arg_value = "get_time",
-    },
-    .{
-        .family = "minicpm5",
-        .name = "LIVE: truncated at max_tokens, ZERO completed params",
-        .raw = "<function name=\"shell\"><param name=\"command\">git status",
-        .tool_name = "shell",
-    },
-    .{
-        .family = "minicpm5",
-        .name = "malformed: dropped attribute quote never guesses a call",
-        .raw = "<function name=\"shell>\n  <param name=\"command\">pwd</param>\n</function>\nI'll run that now.",
-        .no_tool_calls = true,
-    },
-    .{
-        .family = "minicpm5",
-        .name = "prose before and after a call",
-        .raw = "Sure, let me check the working directory.\n<function name=\"shell\">\n  <param name=\"command\">pwd</param>\n</function>\nDone — see the result above.",
-        .tools_json = shell_tool_schema,
-        .tool_name = "shell",
-        .tool_arg_key = "command",
-        .tool_arg_value = "pwd",
-    },
-    .{
-        .family = "minicpm5",
-        .name = "plain prose, and function-like tags are not mistaken for a call",
-        .raw = "Wrap the config in a <functional> or <function-like> block — this is just prose, no call here.",
-        .no_tool_calls = true,
-    },
     .{
         // Cut before any close tag with a package.json as the `content` value.
         .family = "qwen",
@@ -1884,17 +1617,10 @@ pub const corpus = [_]Expect{
 };
 
 /// Control tags that must never appear in visible content, regardless of
-/// family. `<|"|>` is Gemma 4's string delimiter; the rest are think/tool
-/// markers from every supported template family.
+/// family — think/tool markers from every supported template family.
 const leak_tags = [_][]const u8{
-    "<think>",      "</think>",    "<|channel>", "<channel|>",
-    "<|tool_call",  "<tool_call",  "<|\"|>",
-    // MiniCPM5 V3 attribute XML. Deliberately the ATTRIBUTE-BEARING spellings,
-    // never a bare `<function`: the corpus carries `<functional>` prose that
-    // must keep flowing, and a guard that fails on ordinary words is a guard
-    // nobody can keep green.
-        "<function name=",
-    "<param name=", "</function>", "</param>",
+    "<think>",     "</think>", "<|channel>", "<channel|>",
+    "<tool_call",  "</function>",
     // DeepSeek-V4 DSML marker (covers invoke/parameter/tool_calls forms).
     "<｜DSML｜",
     "</｜DSML｜",
@@ -1905,7 +1631,6 @@ const leak_tags = [_][]const u8{
 /// out here so the guard fails if the cut list is narrowed.
 const reasoning_leak_tags = [_][]const u8{
     "<｜DSML｜",
-    "<|tool_call",
     "<tool_call",
 };
 
@@ -2224,9 +1949,9 @@ test "format corpus: no flush boundary lands inside a tool-call opener, any fami
     //     prose word `<functional`, which must FLUSH — asserting over
     //     no_tool_calls entries would demand the gate suppress ordinary text.
     const gate_split_markers = [_][]const u8{
-        "<tool_call", "<|tool_call",
+        "<tool_call",
         "<｜DSML｜",
-        "<function",  "<invoke",
+        "<function=", "<invoke",
     };
     var checked: usize = 0;
     for (corpus) |entry| {
@@ -2373,14 +2098,6 @@ pub const dialects = [_]Dialect{
         .value = "a.txt",
     },
     .{
-        .family = "gemma4",
-        .dialect = "channel tool_call",
-        .raw = "<|tool_call>call:write_file{path:<|\"|>a.txt<|\"|>,content:<|\"|>hi<|\"|>}<tool_call|>",
-        .name = "write_file",
-        .key = "path",
-        .value = "a.txt",
-    },
-    .{
         // The checkpoint's own template renders parameter values with no newline framing.
         .family = "mimo-v2.6",
         .dialect = "tool_call wrapper + unframed <function=> body",
@@ -2444,12 +2161,10 @@ const dialect_calls = [_][]const u8{
     hy4_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>" ++ hy4_close,
     hy4_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tokyo</arg_value:opensource></tool_call:opensource>" ++ hy4_close,
     "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\"}}\n</tool_call>",
-    "<|tool_call>call:get_weather{city:<|\"|>Tokyo<|\"|>}<tool_call|>",
     "<\u{ff5c}DSML\u{ff5c}tool_calls>\n<\u{ff5c}DSML\u{ff5c}invoke name=\"get_weather\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"city\" string=\"true\">Tokyo</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>\n</\u{ff5c}DSML\u{ff5c}tool_calls>",
     "<\u{ff5c}DSML\u{ff5c}invoke name=\"get_weather\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"city\" string=\"true\">Tokyo</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>",
     "<function_calls>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Tokyo</parameter>\n</invoke>\n</function_calls>",
     "<invoke name=\"get_weather\">\n<parameter name=\"city\">Tokyo</parameter>\n</invoke>",
-    "<function name=\"get_weather\"><param name=\"city\">Tokyo</param></function>",
     "<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>",
     "<tool name=\"get_weather\">{\"city\": \"Tokyo\"}</tool>",
     "<tool_request>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\"}}</tool_request>",
@@ -2600,7 +2315,6 @@ test "format corpus: a call that lost its last value's close is declined and nam
         .{ .open = "<" ++ dsml ++ "tool_calls>\n", .whole = "<" ++ dsml ++ "invoke name=\"get_weather\">\n<" ++ dsml ++ "parameter name=\"city\" string=\"true\">{s}</" ++ dsml ++ "parameter>\n</" ++ dsml ++ "invoke>\n", .lost = "<" ++ dsml ++ "invoke name=\"get_weather\">\n<" ++ dsml ++ "parameter name=\"city\" string=\"true\">{s}\n</" ++ dsml ++ "invoke>\n", .close = "</" ++ dsml ++ "tool_calls>" },
         .{ .open = "", .whole = "<invoke name=\"get_weather\">\n<parameter name=\"city\">{s}</parameter>\n</invoke>\n", .lost = "<invoke name=\"get_weather\">\n<parameter name=\"city\">{s}\n</invoke>\n", .close = "" },
         .{ .open = "<function_calls>\n", .whole = "<invoke name=\"get_weather\">\n<parameter name=\"city\">{s}</parameter>\n</invoke>\n", .lost = "<invoke name=\"get_weather\">\n<parameter name=\"city\">{s}\n</invoke>\n", .close = "</function_calls>" },
-        .{ .open = "", .whole = "<function name=\"get_weather\"><param name=\"city\">{s}</param></function>\n", .lost = "<function name=\"get_weather\"><param name=\"city\">{s}</function>\n", .close = "" },
     };
     for (shapes) |shape| for ([_][]const u8{ "stop", "length" }) |finish| {
         const paris = try std.mem.replaceOwned(u8, allocator, shape.whole, "{s}", "Paris");
@@ -2713,10 +2427,8 @@ const closer_in_value_calls = [_][]const u8{
     hy4_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>a </tool_call> b</arg_value></tool_call>" ++ hy4_close,
     hy4_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>a </tool_calls:opensource> b</arg_value:opensource></tool_call:opensource>" ++ hy4_close,
     hy4_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>print('</tool_call:opensource>')</arg_value:opensource></tool_call:opensource>" ++ hy4_close,
-    "<|tool_call>call:get_weather{city:<|\"|>a <tool_call|> b<|\"|>}<tool_call|>",
     "<\u{ff5c}DSML\u{ff5c}tool_calls>\n<\u{ff5c}DSML\u{ff5c}invoke name=\"get_weather\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"city\" string=\"true\">a </\u{ff5c}DSML\u{ff5c}invoke> b</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>\n</\u{ff5c}DSML\u{ff5c}tool_calls>",
     "<function_calls>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">a </invoke> b</parameter>\n</invoke>\n</function_calls>",
-    "<function name=\"get_weather\"><param name=\"city\">a </function> b</param></function>",
     "<tool name=\"get_weather\">{\"city\": \"a </tool> b\"}</tool>",
     "<tool_request>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"a </tool_request> b\"}}</tool_request>",
 };
@@ -2785,10 +2497,8 @@ test "format corpus: a closer a parameter value spells ships the whole value in 
         "a </tool_call> b",
         "a </tool_calls:opensource> b",
         "print('</tool_call:opensource>')",
-        "a <tool_call|> b",
         "a </\u{ff5c}DSML\u{ff5c}invoke> b",
         "a </invoke> b",
-        "a </function> b",
         "a </tool> b",
         "a </tool_request> b",
     };
@@ -3590,7 +3300,6 @@ test "format corpus: a stream without tools ends where the non-stream reply cuts
         .{ .raw = "Plan.\n" ++ qwen_call ++ "\n</think>\n\nDone.", .opened = true },
         .{ .raw = "Plan.</think>Use the <tool_call> tag, 2 < 3 and <b>bold</b>.", .opened = true },
         .{ .raw = "Plan.</think>It costs <5 and <tool is a word, then <tool_call", .opened = true },
-        .{ .raw = "Hello <function name=\"x\"><param name=\"p\">1</param></function>", .opened = false },
         .{ .raw = "Hello <invoke name=\"x\"><parameter name=\"p\">1</parameter></invoke>", .opened = false },
     };
     const whole = [_][]const u8{ "<think>", "</think>" };
@@ -4173,7 +3882,7 @@ test "format corpus: a function name the client forces is its text in the prompt
 
 test "format corpus: an opener the model wrote and nothing more is a cut call: declined, no markup in the content, stream and non-stream alike" {
     const allocator = testing.allocator;
-    const openers = [_][]const u8{ "<tool_call>", "<tool_call>\n", "<|tool_call>", "<|tool_call>call:", "<tool_call>get_wea", "<\u{ff5c}DSML\u{ff5c}tool_calls>\n" };
+    const openers = [_][]const u8{ "<tool_call>", "<tool_call>\n", "<tool_call>get_wea", "<\u{ff5c}DSML\u{ff5c}tool_calls>\n" };
     const stops = [_][]const u8{"STOP"};
     for (openers) |opener| for ([_][]const u8{ "stop", "length", "cancelled" }) |finish| for ([_][]const u8{ "", "STOP and more" }) |after| {
         const text = try std.mem.concat(allocator, u8, &.{ "Let me check.\n", opener, after });
@@ -4233,12 +3942,10 @@ test "format corpus: the reading is linear in the text: quoted and prose openers
     try testing.expect(work[1] <= 5 * work[0] / 2);
 }
 
-test "format corpus: a string value that ends in a brace right before a spelled closer ships whole, in Gemma and JSON bodies" {
+test "format corpus: a string value that ends in a brace right before a spelled closer ships whole, in JSON bodies" {
     const allocator = testing.allocator;
     const Case = struct { call: []const u8, value: []const u8 };
     const cases = [_]Case{
-        .{ .call = "<|tool_call>call:write_file{path:<|\"|>a.rs<|\"|>,content:<|\"|>fn f() {}<tool_call|> tail<|\"|>}<tool_call|>", .value = "fn f() {}<tool_call|> tail" },
-        .{ .call = "<|tool_call>call:write_file{content:<|\"|>{}<tool_call|><|\"|>,path:<|\"|>a.rs<|\"|>}<tool_call|>", .value = "{}<tool_call|>" },
         .{ .call = "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"a\", \"content\": \"x = {}</tool_call> y\"}}\n</tool_call>", .value = "x = {}</tool_call> y" },
         .{ .call = "<tool>{\"name\": \"write_file\", \"arguments\": {\"path\": \"a\", \"content\": \"{}</tool> y\"}}</tool>", .value = "{}</tool> y" },
     };
@@ -4413,10 +4120,8 @@ test "r173-f-span-cut-call: a call cut after a stray backtick is declined and na
         "<tool_call>\n<function=get_weather>\n<parameter=city>\nTok",
         "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tok",
         hy4_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tok",
-        "<|tool_call>call:get_weather{city:<|\"|>Tok",
         "<" ++ dsml ++ "tool_calls>\n<" ++ dsml ++ "invoke name=\"get_weather\">\n<" ++ dsml ++ "parameter name=\"city\" string=\"true\">Tok",
         "<function_calls>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Tok",
-        "<function name=\"get_weather\">\n<param name=\"city\">Tok",
         "<tool name=\"get_weather\">{\"arguments\": {\"city\": \"Tok",
     };
     for (bodies) |body| for ([_][]const u8{ "stop", "length", "cancelled" }) |finish| {
@@ -4446,13 +4151,11 @@ test "r173-f-callend-linear: a value that spells its call's closer thousands of 
     const Case = struct { head: []const u8, spelled: []const u8, tail: []const u8 };
     const cases = [_]Case{
         .{ .head = "<tool_call>{\"name\": \"write_file\", \"arguments\": {\"path\": \"a\", \"content\": \"", .spelled = "</tool_call> x", .tail = "\"}}</tool_call>" },
-        .{ .head = "<|tool_call>call:write_file{path:<|\"|>a<|\"|>,content:<|\"|>", .spelled = "<tool_call|> x", .tail = "<|\"|>}<tool_call|>" },
         .{ .head = "<tool_call>\n<function=write_file>\n<parameter=path>\na\n</parameter>\n<parameter=content>\n", .spelled = "</function></tool_call> x", .tail = "\n</parameter>\n</function>\n</tool_call>" },
         .{ .head = "<tool_call>write_file<arg_key>content</arg_key><arg_value>", .spelled = "</tool_call> x", .tail = "</arg_value></tool_call>" },
         .{ .head = hy4_open ++ "<tool_call>write_file<arg_key>content</arg_key><arg_value>", .spelled = "</tool_call> x", .tail = "</arg_value></tool_call>" },
         .{ .head = "<" ++ dsml ++ "invoke name=\"write_file\">\n<" ++ dsml ++ "parameter name=\"content\" string=\"true\">", .spelled = "</" ++ dsml ++ "invoke> x", .tail = "</" ++ dsml ++ "parameter>\n</" ++ dsml ++ "invoke>" },
         .{ .head = "<invoke name=\"write_file\">\n<parameter name=\"content\">", .spelled = "</invoke> x", .tail = "</parameter>\n</invoke>" },
-        .{ .head = "<function name=\"write_file\">\n<param name=\"content\">", .spelled = "</function> x", .tail = "</param>\n</function>" },
     };
     for (cases) |c| {
         var work: [2]usize = undefined;
@@ -4892,7 +4595,6 @@ const structure_cells = [_]StructureCell{
     .{ .name = "a channel close quoted in the thought", .readings = &token_readings, .reasoning = "That's for close: `</think>` (8), `<channel|>` (10), this function only holds back a partial", .content = "answer", .tokens = &.{ "That's for close: `", "</", "think", ">", "` (8), `", "<", "channel", "|>", "` (10), this function only holds back a partial", tk_close, "answer" } },
     .{ .name = "a channel close with no quote in the thought", .readings = &token_readings, .reasoning = "the tag <channel|> closes Gemma's thought", .content = "answer", .tokens = &.{ "the tag ", "<channel|>", " closes Gemma's thought", tk_close, "answer" } },
     .{ .name = "a channel thought opener in the thought and in the answer", .readings = &token_readings, .reasoning = "Gemma opens with <|channel>thought and we do not", .content = "It opens with <|channel>thought\nand closes with <channel|>", .tokens = &.{ "Gemma opens with ", "<|channel>", "thought", " and we do not", tk_close, "It opens with ", "<|channel>", "thought", "\nand closes with ", "<channel|>" } },
-    .{ .name = "Gemma's tool closer in the answer is prose", .readings = &token_readings, .reasoning = "t", .content = "Gemma ends calls with <tool_call|> here.", .tokens = &.{ "t", tk_close, "Gemma ends calls with ", "<tool_call|>", " here." } },
     // The opener is the model's token: plain pieces that spell it are text wherever they stand.
     .{ .name = "a whole call spelled by plain pieces in the thought", .readings = &.{.call_token}, .reasoning = "an example: <tool_call>{\"name\": \"x\", \"arguments\": {}}</tool_call> and more", .content = "answer", .tokens = &.{ "an example: ", "<", "tool_call", ">", "{\"name\": \"x\", \"arguments\": {}}", "</tool_call>", " and more", tk_close, "answer" } },
     .{ .name = "an opener spelled by plain pieces in the answer", .readings = &.{.call_token}, .reasoning = "t", .content = "The <tool_call> tag opens a call.", .tokens = &.{ "t", tk_close, "The ", "<", "tool", "_call", ">", " tag opens a call." } },
@@ -4989,8 +4691,6 @@ const call_token_cells = [_]CallTokenCell{
     .{ .name = "a call the generation left open is declined, never shipped", .dialect = .function_tag, .calls = &.{}, .text = "t" ++ tk_close ++ "Reading." ++ tk_call ++ "\n<function=read_file>\n<parameter=path>\na.t", .content = "Reading." },
     .{ .name = "function-tag value containing literal close and bare tool_call plus function tag round-trips", .dialect = .function_tag, .calls = &.{"write_file"}, .argument = "</parameter><tool_call>x</tool_call>\\n<function=other><parameter=a>1", .text = "t" ++ tk_close ++ tk_call ++ "\n<function=write_file>\n<parameter=content>\n</parameter><tool_call>x</tool_call>\n<function=other><parameter=a>1\n</parameter>\n</function>\n</tool_call>" },
     .{ .name = "arg_key value containing literal close and bare tool_call before a real second call token round-trips", .dialect = .arg_key, .calls = &.{ "write_file", "read_file" }, .text = "t" ++ tk_close ++ tk_call ++ "write_file<arg_key>content</arg_key><arg_value></arg_value><tool_call>x</tool_call></arg_value></tool_call>" ++ tk_call ++ "read_file<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>" },
-    .{ .name = "Gemma example call before a real arg_key call leaves the real call intact", .dialect = .arg_key, .calls = &.{"read_file"}, .content = "Example:", .text = "t" ++ tk_close ++ "Example: <|tool_call>call:x{}<tool_call|> " ++ tk_call ++ "read_file<arg_key>path</arg_key><arg_value>a.txt</arg_value></tool_call>" },
-    .{ .name = "Gemma example call before a real opensource arg_key call leaves the real call intact", .dialect = .arg_key, .calls = &.{"read_file"}, .content = "Example:", .text = "t" ++ tk_close ++ "Example: <|tool_call>call:x{}<tool_call|> " ++ tk_lead ++ "<tool_calls:opensource>\n" ++ tk_lead ++ "<tool_call:opensource>read_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.txt</arg_value:opensource></tool_call:opensource>\n</tool_calls:opensource>" },
     .{ .name = "multi-thought unfinished opener and stray closer before a real call keeps both thoughts and parses the call", .dialect = .function_tag, .calls = &.{"read_file"}, .reasoning = "plan1 <tool_call> intro\n\nplan2 </tool_call> tail2", .content = "A\nB", .text = "plan1 " ++ tk_call ++ " intro" ++ tk_close ++ "A" ++ tk_open ++ "plan2 </tool_call> tail2" ++ tk_close ++ "B" ++ tk_call ++ fn_read },
 };
 
@@ -5061,7 +4761,7 @@ test "format corpus: a call opens only at the model's opener token: what plain p
         try testing.expect(fn_reader_ended.next() == null);
 
         // Exact byte-for-byte content round-trip even with an unclosed foreign opener after the literal `</tool_call>`.
-        const fn_foreign_payload = "</parameter><tool_call>x</tool_call>\n<|tool_call>call:other{a:1";
+        const fn_foreign_payload = "</parameter><tool_call>x</tool_call>\n<｜DSML｜invoke name=\"other\"><｜DSML｜parameter name=\"a\" string=\"true\">1";
         const fn_foreign_raw = "t" ++ tk_close ++ tk_call ++ "\n<function=write_file>\n<parameter=content>\n" ++ fn_foreign_payload ++ "\n</parameter>\n</function>\n</tool_call>";
         const fn_settled = try reply_mod.settle(allocator, .{ .text = fn_foreign_raw, .source = .whole, .finish_reason = "stop", .finish_details = null }, .{
             .reading = .call_token,
@@ -5118,7 +4818,7 @@ test "format corpus: a call opens only at the model's opener token: what plain p
 
         // And when an arg_key value contains an unclosed foreign opener after literal `</arg_value><tool_call>x</tool_call>`,
         // neither the value nor the real second call token is spliced as a defect.
-        const ak_foreign_payload = "</arg_value><tool_call>x</tool_call>\n<|tool_call>call:z{";
+        const ak_foreign_payload = "</arg_value><tool_call>x</tool_call>\n<｜DSML｜invoke name=\"z\">";
         const ak_foreign_raw = "t" ++ tk_close ++ tk_call ++ "write_file<arg_key>content</arg_key><arg_value>" ++ ak_foreign_payload ++ "</arg_value></tool_call>" ++ ak_call2;
         const ak_fs = try reply_mod.settle(allocator, .{ .text = ak_foreign_raw, .source = .whole, .finish_reason = "stop", .finish_details = null }, .{
             .reading = .call_token,
@@ -5459,40 +5159,6 @@ test "format corpus fuzz: .text reading plain and tools streams match whole repl
             if (lc == null or lc.?.pos >= open_pos) {
                 try expectStreamMatchesReply(.text, allocator, raw.items, tokens, false);
             }
-        }
-    }
-}
-
-test "streamShouldBufferForTools: the gate is a strict SUPERSET of parseMiniCpm5ToolCalls" {
-    // The load-bearing invariant, checked by DERIVATION rather than by a
-    // hand-listed set: for every text the parser turns into a real call, every
-    // prefix from the marker onward must hold. Any prefix that flushed would be
-    // content already on the wire (SSE is append-only) followed by the same call
-    // arriving properly at end of stream.
-    const accepted = [_][]const u8{
-        "<function name=\"shell\">\n  <param name=\"command\">pwd</param>\n</function>",
-        "<function name=\"get_weather\">\n  <param name=\"city\">Paris</param>\n  <param name=\"unit\">c</param>\n</function>",
-        "<function foo name=\"x\"><param name=\"a\">1</param></function>",
-    };
-    for (accepted) |text| {
-        const calls = (try tool_calls_mod.parseToolCalls(testing.allocator, text)) orelse {
-            std.debug.print("fixture is not parser-accepted: '{s}'\n", .{text});
-            return error.ExpectedToolCall;
-        };
-        defer {
-            for (calls) |tc| {
-                testing.allocator.free(tc.name);
-                testing.allocator.free(tc.arguments);
-            }
-            testing.allocator.free(calls);
-        }
-        const start = std.mem.indexOf(u8, text, "<function").?;
-        var end = start + 2; // shortest rung the ladder covers
-        while (end <= text.len) : (end += 1) {
-            testing.expect(think_tags.streamShouldBufferForTools(.text, text[start..end])) catch |e| {
-                std.debug.print("gate flushed a prefix of an ACCEPTED call: '{s}'\n", .{text[start..end]});
-                return e;
-            };
         }
     }
 }

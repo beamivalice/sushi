@@ -41,8 +41,7 @@ const hermes_closers = [_][]const u8{ "</tool_call>", "</tool_calls>", "</tool>"
 
 /// Every dialect `parseToolCallsAs` reads.
 pub const families = [_]Family{
-    .{ .openers = &.{"<|tool_call"}, .closers = &.{"<tool_call|>"}, .body_reads = gemmaReadsAsCall, .values = .gemma },
-    .{ .openers = &.{"<tool_call"}, .closers = &hermes_closers, .not_openers = &.{ "<tool_call|>", "<tool_calls:opensource>", "<tool_call:opensource>" }, .body_reads = wrapperReadsAsCall, .values = .wrapper, .body_closers = &.{"</function>"}, .token_opener = true },
+    .{ .openers = &.{"<tool_call"}, .closers = &hermes_closers, .not_openers = &.{ "<tool_calls:opensource>", "<tool_call:opensource>" }, .body_reads = wrapperReadsAsCall, .values = .wrapper, .body_closers = &.{"</function>"}, .token_opener = true },
     .{ .openers = &.{ "<tool>", "<tool ", "<tool\t", "<tool\n", "<tool_request" }, .closers = &hermes_closers, .reads_as_call = genericToolTagReadsAsCall, .values = .wrapper, .body_closers = &.{"</function>"} },
     .{
         .openers = &.{ "<｜DSML｜tool_calls", "<｜DSML｜ tool_calls", "<｜DSML｜calls", "<｜DSML｜ calls", "<｜DSML｜function_calls", "<｜DSML｜ function_calls" },
@@ -53,7 +52,7 @@ pub const families = [_]Family{
     .{ .openers = &.{ "<｜DSML｜invoke", "<｜DSML｜ invoke" }, .closers = &.{ "</｜DSML｜invoke>", "</｜DSML｜ invoke>" }, .body_reads = dsmlInvokeReadsAsCall, .values = .dsml },
     .{ .openers = &.{FUNCTION_CALLS_TAG}, .closers = &.{"</function_calls>"}, .values = .invoke, .container = true },
     .{ .openers = &.{BARE_INVOKE.invoke}, .closers = &.{BARE_INVOKE.invoke_close}, .reads_as_call = invokeReadsAsCall, .values = .invoke },
-    .{ .openers = &.{"<function"}, .closers = &.{"</function>"}, .reads_as_call = functionReadsAsCall, .cut_reads = functionCutReads, .values = .function_tag },
+    .{ .openers = &.{"<function="}, .closers = &.{"</function>"}, .reads_as_call = functionReadsAsCall, .values = .function_tag },
     // Hy4-Flash: GLM's calls in a `<tool_calls:opensource>` wrapper, a tag spelled `<tool_call:opensource>` where its pack
     // decodes no plain one. Hermes' `<tool_call` opener gives these up (`not_openers`).
     .{ .openers = &.{ "<tool_calls:opensource>", "<tool_call:opensource>" }, .closers = &.{ "</tool_call:opensource>", "</tool_call>" }, .body_reads = wrapperReadsAsCall, .values = .wrapper, .token_opener = true },
@@ -67,25 +66,22 @@ fn leadBefore(reading: reply_tags.Reading, f: *const Family, text: []const u8, a
     return if (lead > 0) lead else null;
 }
 
-/// `<|tool_call>call:name{…`: the body starts with `call:`, or has not got that far.
-fn gemmaReadsAsCall(text: []const u8, at: usize, _: *Scan) bool {
-    const rest = text[at + "<|tool_call".len ..];
-    if (rest.len == 0) return true;
-    if (rest[0] != '>') return false;
-    const body = std.mem.trimStart(u8, rest[1..], " \t\r\n");
-    return std.mem.startsWith(u8, body, "call:") or std.mem.startsWith(u8, "call:", body);
-}
-
 /// A bare `<tool_call>` opens a call when a JSON object, a tag or a tool name followed by its first argument tag
 /// leads its body, or the text stops there: `I could emit <tool_call> here` is prose, and so is a mention followed
 /// by another opener. Another spelling (`<tool_call name=`, `<tool_calls>`) is a call.
 fn wrapperReadsAsCall(text: []const u8, at: usize, _: *Scan) bool {
     const tail = text[at..];
     const open = "<tool_call";
-    if (tail.len <= open.len or tail[open.len] != '>') return true;
+    if (tail.len <= open.len) return true;
+    if (tail[open.len] != '>') {
+        return switch (tail[open.len]) {
+            ' ', '\t', '\n', '\r', 's', ':' => true,
+            else => false,
+        };
+    }
     const body = std.mem.trimStart(u8, tail[open.len + 1 ..], " \t\r\n");
     if (body.len == 0 or body[0] == '{') return true;
-    if (body[0] == '<') return !(std.mem.startsWith(u8, body, "<|tool_call") or std.mem.startsWith(u8, body, "<tool_call") or std.mem.startsWith(u8, body, "<\u{ff5c}DSML"));
+    if (body[0] == '<') return !(std.mem.startsWith(u8, body, "<tool_call") or std.mem.startsWith(u8, body, "<\u{ff5c}DSML"));
     var name: usize = 0;
     while (name < body.len and (std.ascii.isAlphanumeric(body[name]) or body[name] == '_' or body[name] == '-' or body[name] == '.')) name += 1;
     const after = std.mem.trimStart(u8, body[name..], " \t\r\n");
@@ -128,28 +124,10 @@ fn invokeReadsAsCall(text: []const u8, at: usize, _: *Scan) bool {
     return std.mem.indexOf(u8, own, BARE_INVOKE.param ++ " ") != null or std.mem.indexOf(u8, own, BARE_INVOKE.invoke_close) != null;
 }
 
-/// MiniCPM5's `<function name="x">` with a `<param` after its tag, and Hermes' bare `<function=x>` with a
-/// `<parameter=`: either opener alone is prose.
+/// Hermes' bare `<function=x>` with a `<parameter=`: the opener alone is prose.
 fn functionReadsAsCall(text: []const u8, at: usize, scan: *Scan) bool {
-    const after = at + "<function".len;
-    if (after >= text.len) return false;
-    if (text[after] == '=') return scan.parameter_eq.find(text, after) != null;
-    if (!std.ascii.isWhitespace(text[after])) return false;
-    const gt = scan.gt.find(text, after) orelse return false;
-    const name = tool_syntax.miniCpm5AttrValue(text[after..gt], "name") orelse return false;
-    return name.len > 0 and (scan.param.find(text, gt + 1) != null or scan.function_close.find(text, gt + 1) != null);
-}
-
-/// A `<function` that leaks markup: the bare `<function=` read as a call, or a MiniCPM5 `<function name=…` (a dropped
-/// quote included) with a `<param` element or a `</function>` after it; text that stops inside the opener counts.
-fn functionCutReads(text: []const u8, at: usize, scan: *Scan) bool {
-    const after = at + "<function".len;
-    if (after >= text.len) return scan.complete;
-    if (text[after] == '=') return functionReadsAsCall(text, at, scan);
-    if (!std.ascii.isWhitespace(text[after])) return false;
-    const gt = scan.gt.find(text, after);
-    if (std.mem.indexOf(u8, text[after .. gt orelse text.len], "name=") == null) return false;
-    return scan.param.find(text, after) != null or scan.function_close.find(text, after) != null;
+    const after = at + "<function=".len;
+    return after < text.len and scan.parameter_eq.find(text, after) != null;
 }
 
 /// Whether the text at `at`, which starts with an opener of `f`, opens a call there: no other dialect's closer, and the
@@ -210,9 +188,6 @@ pub const Scan = struct {
     lt: Next = .{ .needle = "<" },
     closers: [closer_spellings.len]Next,
     parameter_eq: Next = .{ .needle = "<parameter=" },
-    param: Next = .{ .needle = "<param" },
-    function_close: Next = .{ .needle = "</function>" },
-    gt: Next = .{ .needle = ">" },
     call_tag: Next = .{ .needle = "<tool_call" },
     dsml_invoke: Next = .{ .needle = "<｜DSML｜invoke" },
     dsml_invoke_spaced: Next = .{ .needle = "<｜DSML｜ invoke" },
@@ -284,7 +259,7 @@ fn nextArgCallOpener(text: []const u8, at: usize, limit: usize, scan: *Scan) ?us
     var p = at + 1;
     while (scan.call_tag.findBefore(text, p, limit)) |q| : (p = q + 1) {
         if (q >= limit) return null;
-        const start = q - (leadBefore(scan.reading, &families[1], text, q) orelse continue);
+        const start = q - (leadBefore(scan.reading, &families[0], text, q) orelse continue);
         if (start != body and opensArgKeyCall(text, q)) return start;
     }
     return null;
@@ -346,11 +321,10 @@ fn firstEnd(f: *const Family, text: []const u8, at: usize, closer: []const u8, b
     return null;
 }
 
-/// Whether a value of the call at `at` ends where its quotes say (a JSON string, Gemma's `<|"|>`): such a value
+/// Whether a value of the call at `at` ends where its quotes say (a JSON string): such a value
 /// is never judged by the call that follows it.
 fn valueQuotesAreExact(f: *const Family, text: []const u8, at: usize) bool {
     return switch (f.values) {
-        .gemma => true,
         .wrapper => blk: {
             const gt = std.mem.indexOfScalarPos(u8, text, at, '>') orelse break :blk false;
             charge(gt - at);
@@ -660,7 +634,7 @@ pub fn isDsmlCall(_: []const u8, call: Call) bool {
 /// A call of GLM's `<tool_call>NAME<arg_key>…` dialect: a bare `<tool_call>` whose body is neither JSON nor a
 /// `<function=` tag.
 pub fn isArgKeyCall(text: []const u8, call: Call) bool {
-    if (call.family != &families[1] and call.family != &families[families.len - 1]) return false;
+    if (call.family != &families[0] and call.family != &families[families.len - 1]) return false;
     const gt = std.mem.indexOfScalarPos(u8, text, call.start, '>') orelse return true;
     const body = std.mem.trimStart(u8, text[gt + 1 ..], " \t\r\n");
     return !(std.mem.startsWith(u8, body, "{") or std.mem.startsWith(u8, body, "<function="));
@@ -825,7 +799,7 @@ pub fn attributeName(text: []const u8, start: usize) ?[]const u8 {
     const tail = text[start..];
     const gt = std.mem.indexOfScalar(u8, tail[0..@min(tail.len, 512)], '>') orelse return null;
     const attrs_at = std.mem.indexOfAny(u8, tail[0..gt], " \t\n") orelse return null;
-    const name = tool_syntax.miniCpm5AttrValue(tail[attrs_at..gt], "name") orelse return null;
+    const name = tool_syntax.quotedAttrValue(tail[attrs_at..gt], "name") orelse return null;
     if (name.len == 0 or std.mem.indexOfAny(u8, name, "<>\r\n") != null) return null;
     return name;
 }

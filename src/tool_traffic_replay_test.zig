@@ -34,15 +34,15 @@ const tool_schema = @import("tool_schema.zig");
 const fixture = @embedFile("fixtures/tool_traffic.jsonl");
 
 /// Control tags that must never reach visible content, any family. This is the
-/// SAME canonical list as `format_corpus_test.zig` — think/channel markers, the
-/// tool-call WRAPPER tags, and Gemma's string delimiter. Bare `<function=` /
+/// SAME canonical list as `format_corpus_test.zig` — think/channel markers and
+/// the tool-call WRAPPER tag. Bare `<function=` /
 /// `<parameter=` are deliberately NOT here: a tiny model hallucinating orphaned
 /// parameter tags (no `<function=` opener, no name) is unparseable garbage the
 /// no-tag-leak invariant was never scoped to strip, and a WELL-FORMED
 /// `<function=…>` is recovered as a call by parseToolCalls so it never leaks.
 const leak_tags = [_][]const u8{
-    "<think>",     "</think>",   "<|channel>", "<channel|>",
-    "<|tool_call", "<tool_call", "<|\"|>",
+    "<think>", "</think>", "<|channel>", "<channel|>",
+    "<tool_call",
 };
 
 /// Tags the server ALWAYS strips via dedicated think-block logic
@@ -51,13 +51,12 @@ const leak_tags = [_][]const u8{
 const hard_leak_tags = [_][]const u8{
     "<think>", "</think>", "<|channel>", "<channel|>",
 };
-/// Markup removed ONLY by a SUCCESSFUL tool-call parse: the wrapper tags and
-/// Gemma's `<|"|>` string delimiter. When a malformed call fails to parse (a 4B
-/// model dropping the tool NAME — `call{command:…}` instead of `call:shell{…}`,
-/// or invalid JSON in a `<tool_call>` body), these leak into visible text. That
-/// is genuinely-broken model output the layer correctly declines to fabricate a
-/// call from — counted as a soft signal, not a hard failure.
-const soft_leak_tags = [_][]const u8{ "<|tool_call", "<tool_call", "<|\"|>" };
+/// Markup removed ONLY by a SUCCESSFUL tool-call parse: the wrapper tag.
+/// When a malformed call fails to parse (e.g. invalid JSON in a `<tool_call>`
+/// body), these leak into visible text. That is genuinely-broken model output
+/// the layer correctly declines to fabricate a call from — counted as a soft
+/// signal, not a hard failure.
+const soft_leak_tags = [_][]const u8{"<tool_call"};
 
 var g_fail_count: usize = 0;
 /// Set REPLAY_DUMP_SOFT=1 to print the record ids of soft signals (for auditing

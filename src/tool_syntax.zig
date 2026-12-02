@@ -325,36 +325,13 @@ pub fn hermesParamSpanEnclosing(body: []const u8, at: usize) ?usize {
     return end + "</parameter>".len;
 }
 
-// ── MiniCPM5 <function name=...> / <param name=...> boundaries ──
-
-/// Locate `close_tag` starting at `from`, skipping over any `<![CDATA[...]]>`
-/// sections so a close tag embedded inside CDATA doesn't terminate the element
-/// early. If a CDATA section is opened without a matching `]]>`, give
-/// up (null) rather than guess — the caller's existing truncation path
-/// already treats "no close found" as EOS/max_tokens truncation.
-pub fn miniCpm5FindCloseTag(haystack: []const u8, from: usize, close_tag: []const u8) ?usize {
-    var i = from;
-    while (true) {
-        const cdata_at = std.mem.indexOfPos(u8, haystack, i, "<![CDATA[");
-        const close_at = std.mem.indexOfPos(u8, haystack, i, close_tag);
-        if (cdata_at) |cd| {
-            if (close_at == null or cd < close_at.?) {
-                const payload_start = cd + "<![CDATA[".len;
-                const end_pos = std.mem.indexOfPos(u8, haystack, payload_start, "]]>") orelse return null;
-                i = end_pos + "]]>".len;
-                continue;
-            }
-        }
-        return close_at;
-    }
-}
+// ── Quoted XML-style tag attributes ──
 
 /// Extract `key="value"` or `key='value'` from an opening tag's attribute
 /// span (the text strictly between the tag name and its closing `>`).
 /// Requires a word boundary before `key` so `data-name=` can't match `name=`.
-/// An unquoted `key=value` is malformed (MiniCPM5 always quotes) and yields
-/// null, same as a missing key.
-pub fn miniCpm5AttrValue(tag_attrs: []const u8, key: []const u8) ?[]const u8 {
+/// An unquoted `key=value` yields null, same as a missing key.
+pub fn quotedAttrValue(tag_attrs: []const u8, key: []const u8) ?[]const u8 {
     var buf: [40]u8 = undefined;
     if (key.len + 1 > buf.len) return null;
     const needle = std.fmt.bufPrint(&buf, "{s}=", .{key}) catch return null;
@@ -382,49 +359,15 @@ pub fn miniCpm5AttrValue(tag_attrs: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Where the MiniCPM5 call whose body starts at `from` ends: its first `</function>` outside every `<param>` value
-/// (a value runs to its `</param>`, CDATA skipped), the one rule `closerValueEnd` reads. Null when the text stops
-/// before it, inside a value included.
-pub fn miniCpm5CallClose(text: []const u8, from: usize) ?usize {
-    var i = from;
-    while (true) {
-        const close = miniCpm5FindCloseTag(text, i, "</function>");
-        const open = miniCpm5NextParamValue(text, i) orelse return close;
-        if (close) |c| if (c < open.tag) return c;
-        const end = miniCpm5FindCloseTag(text, open.vstart, "</param>") orelse return null;
-        i = end + "</param>".len;
-    }
-}
-
-/// The next `<param name=…>` of `text` from `from`: where its tag opens and where its value starts.
-pub fn miniCpm5NextParamValue(text: []const u8, from: usize) ?struct { tag: usize, vstart: usize } {
-    var pscan = from;
-    while (std.mem.indexOfPos(u8, text, pscan, "<param")) |pp| {
-        const p_after = pp + "<param".len;
-        if (p_after >= text.len or !std.ascii.isWhitespace(text[p_after])) {
-            pscan = p_after;
-            continue;
-        }
-        const gt = std.mem.indexOfScalarPos(u8, text, p_after, '>') orelse return null;
-        if (miniCpm5AttrValue(text[p_after..gt], "name") == null) {
-            pscan = gt + 1;
-            continue;
-        }
-        return .{ .tag = pp, .vstart = gt + 1 };
-    }
-    return null;
-}
-
 // ── Unified closer-in-value predicates ──
 
 /// How a dialect writes a parameter value, so a closer spelled inside one is told from the call's own.
 pub const ValueSpans = enum {
     /// `<tool_call>`, `<tool …>`, `<tool_request>`: the body is JSON, Hermes' function tags, or GLM's `<arg_value>`.
     wrapper,
-    gemma,
     dsml,
     invoke,
-    /// `<function=…>` (Hermes) or `<function name=…>` (MiniCPM5).
+    /// Bare `<function=…>` (Hermes).
     function_tag,
 };
 
@@ -443,31 +386,10 @@ pub fn closerValueEnd(reading: reply_tags.Reading, spans: ValueSpans, text: []co
             if (std.mem.startsWith(u8, body, "<function=")) break :blk hermesValueEndAt(reading, text, from, at);
             break :blk argValueEndAt(reading, text, from, at);
         },
-        .gemma => gemmaStringEnd(text, from, at),
         .dsml => dsmlValueEndAt(text, from, at),
         .invoke => invokeValueEndAt(text, from, at),
-        .function_tag => if (std.mem.startsWith(u8, text[from..], "<function=")) hermesValueEndAt(reading, text, from, at) else miniCpm5ValueEndAt(text, from, at),
+        .function_tag => hermesValueEndAt(reading, text, from, at),
     };
-}
-
-/// Where the `<|"|>` string the closer at `at` of the Gemma call that starts at `from` stands in ends (`never` when the text
-/// stops inside it), or null when it stands in none. Judged from the bytes before `at` only. A model that drops one
-/// delimiter flips every string after it, so arguments whose braces close before the closer are a finished call.
-fn gemmaStringEnd(text: []const u8, from: usize, at: usize) ?usize {
-    const before = text[from..at];
-    if (std.mem.count(u8, before, "<|\"|>") % 2 == 0) return null;
-    if (bracesCloseObject(std.mem.trim(u8, before, " \t\r\n"))) return null;
-    return std.mem.indexOfPos(u8, text, at, "<|\"|>") orelse never;
-}
-
-/// Where the Gemma call whose body starts at `from` ends, relative to `from`: its first `<tool_call|>` outside every
-/// `<|"|>` string, the one rule `closerValueEnd` reads. Null when the text stops before it.
-pub fn gemmaCloserOutsideValue(text: []const u8, from: usize) ?usize {
-    var p = from;
-    while (std.mem.indexOfPos(u8, text, p, "<tool_call|>")) |at| {
-        p = @min(closerValueEnd(.text, .gemma, text, from, at) orelse return at - from, text.len);
-    }
-    return null;
 }
 
 /// Where the string of the JSON object `body` opens with that `at` falls in ends (just past its closing quote; `never` for
@@ -551,13 +473,6 @@ fn dsmlValueEndAt(text: []const u8, from: usize, at: usize) ?usize {
     return if (end >= at) end else null;
 }
 
-fn miniCpm5ValueEndAt(text: []const u8, from: usize, at: usize) ?usize {
-    const gt = std.mem.indexOfScalarPos(u8, text, from, '>') orelse return null;
-    if (gt >= at) return null;
-    const close = miniCpm5CallClose(text, gt + 1) orelse return never;
-    return if (at < close) close else null;
-}
-
 test "r174-f-closer-monotone: a closer judged outside every value stays outside as the text grows, in every dialect's value reader" {
     // A thought a stream latched at one length must be the one the whole reply reads: a verdict that later bytes flip is not a verdict.
     const dsml = "\u{ff5c}DSML\u{ff5c}";
@@ -569,9 +484,6 @@ test "r174-f-closer-monotone: a closer judged outside every value stays outside 
         .{ .name = "json whole", .spans = .wrapper, .text = "<tool_call>{\"name\":\"f\",\"arguments\":{\"k\":\"v\"}}</tool_call> after \"x\"" },
         .{ .name = "json value spells }", .spans = .wrapper, .text = "<tool_call>{\"name\":\"w\",\"arguments\":{\"c\":\"x = {}</tool_call> y\"}}</tool_call> z \"q" },
         .{ .name = "json value spells its closer", .spans = .wrapper, .text = "<tool_call>{\"name\":\"w\",\"arguments\":{\"c\":\"a </tool_call> b\"}}</tool_call> z \"q" },
-        .{ .name = "gemma whole", .spans = .gemma, .from = 12, .text = "<|tool_call>call:w{c:<|\"|>a<|\"|>}<tool_call|> t <|\"|>" },
-        .{ .name = "gemma mangled delimiter", .spans = .gemma, .from = 12, .text = "<|tool_call>call:w{c:a<|\"|>}<tool_call|> x<|\"|>" },
-        .{ .name = "gemma value spells }", .spans = .gemma, .from = 12, .text = "<|tool_call>call:w{c:<|\"|>f() {}<tool_call|> tail<|\"|>}<tool_call|> u<|\"|>" },
         .{ .name = "hermes whole", .spans = .wrapper, .text = "<tool_call>\n<function=f>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call>\nthen </parameter>" },
         .{ .name = "hermes value spells its closer", .spans = .wrapper, .text = "<tool_call>\n<function=f>\n<parameter=k>\na </tool_call> b\n</parameter>\n</function>\n</tool_call> then </parameter>" },
         .{ .name = "arg_value whole", .spans = .wrapper, .text = "<tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call> x </arg_value>" },
@@ -581,17 +493,14 @@ test "r174-f-closer-monotone: a closer judged outside every value stays outside 
         .{ .name = "invoke whole", .spans = .invoke, .text = "<function_calls>\n<invoke name=\"f\">\n<parameter name=\"k\">v</parameter>\n</invoke>\n</function_calls> t </parameter>" },
         .{ .name = "invoke value spells its closer", .spans = .invoke, .text = "<invoke name=\"f\"><parameter name=\"k\">a </invoke> b</parameter></invoke> t </parameter>" },
         .{ .name = "function_tag hermes", .spans = .function_tag, .text = "<function=f>\n<parameter=k>\nv\n</parameter>\n</function> t </parameter>" },
-        .{ .name = "function_tag minicpm5", .spans = .function_tag, .text = "<function name=\"f\"><param name=\"k\">v</param></function> t </param>" },
         // A parameter close right after the call's own closers.
         .{ .name = "hermes close follows the closers", .spans = .wrapper, .text = "<tool_call>\n<function=f>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call></parameter>", .grammar = true },
         .{ .name = "arg_value close follows the closers", .spans = .wrapper, .text = "<tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call></arg_value>", .grammar = true },
         .{ .name = "dsml close follows the closers", .spans = .dsml, .text = "<" ++ dsml ++ "invoke name=\"f\"><" ++ dsml ++ "parameter name=\"k\" string=\"true\">v</" ++ dsml ++ "parameter></" ++ dsml ++ "invoke></" ++ dsml ++ "parameter>", .grammar = true },
         .{ .name = "invoke close follows the closers", .spans = .invoke, .text = "<invoke name=\"f\"><parameter name=\"k\">v</parameter></invoke></parameter>" },
         .{ .name = "function_tag hermes close follows the closers", .spans = .function_tag, .text = "<function=f>\n<parameter=k>\nv\n</parameter>\n</function></parameter>", .grammar = true },
-        .{ .name = "function_tag minicpm5 close follows the closer", .spans = .function_tag, .text = "<function name=\"f\"><param name=\"k\">v</param></function></param>" },
-        .{ .name = "function_tag minicpm5 value spells its closer", .spans = .function_tag, .text = "<function name=\"f\"><param name=\"k\">a </function> b</param></function> t </param>" },
     };
-    const closers = [_][]const u8{ "</tool_call>", "</tool>", "</function>", "<tool_call|>", "</invoke>", "</" ++ dsml ++ "invoke>", "</" ++ dsml ++ "tool_calls>" };
+    const closers = [_][]const u8{ "</tool_call>", "</tool>", "</function>", "</invoke>", "</" ++ dsml ++ "invoke>", "</" ++ dsml ++ "tool_calls>" };
     var bad: usize = 0;
     for (probes) |p| for (closers) |c| {
         var from: usize = 0;

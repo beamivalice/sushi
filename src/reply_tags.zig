@@ -448,8 +448,6 @@ pub fn tokenOpenersAsText(allocator: std.mem.Allocator, text: []const u8) !?[]u8
     var copied: usize = 0;
     var from: usize = 0;
     while (std.mem.indexOfPos(u8, text, from, spelling)) |at| : (from = at + 1) {
-        // Gemma's `<tool_call|>` is a closer, never a `<tool_call` opener: mangling it breaks `Reader` on Gemma examples.
-        if (std.mem.startsWith(u8, text[at..], "<tool_call|>")) continue;
         const lead = leadLenBefore(text, at);
         if (lead > 0) {
             try out.appendSlice(allocator, text[copied .. at - lead]);
@@ -612,18 +610,6 @@ test "decodeReply: a call opener token carries the lead where the tokenizer has 
     const sent = (try withoutLead(a, bare)).?;
     defer a.free(sent);
     try testing.expectEqualStrings("<tool_call> <tool_call>x</tool_call>", sent);
-
-    // Gemma's `<tool_call|>` closer is never an opener and stays untouched so `Reader` closes Gemma examples cleanly.
-    if (try tokenOpenersAsText(a, "<|tool_call>call:x{}<tool_call|>")) |rewritten| {
-        defer a.free(rewritten);
-        return error.UnexpectedRewrite;
-    }
-    const with_gemma_close = (try tokenOpenersAsText(a, "<|tool_call>call:x{}<tool_call|> " ++ tag_lead ++ "<tool_call>read_file</tool_call>")).?;
-    defer a.free(with_gemma_close);
-    try testing.expectEqualStrings("<|tool_call>call:x{}<tool_call|> <tool_call>read_file</tool_call>", with_gemma_close);
-    const with_os_close = (try tokenOpenersAsText(a, "<|tool_call>call:x{}<tool_call|> " ++ tag_lead ++ "<tool_call:opensource>read_file</tool_call:opensource>")).?;
-    defer a.free(with_os_close);
-    try testing.expectEqualStrings("<|tool_call>call:x{}<tool_call|> <tool_call:opensource>read_file</tool_call:opensource>", with_os_close);
 
     var hy4 = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think:opensource>", "</think:opensource>", "<tool_calls:opensource>", "<tool_call:opensource>" });
     defer tokenizer_mod.deinitTestTokenizer(&hy4);

@@ -22,7 +22,6 @@ const readingOf = reply_tags.readingOf;
 const ReplyDecoder = reply_tags.ReplyDecoder;
 const BARE_INVOKE = tool_syntax.BARE_INVOKE;
 const FUNCTION_CALLS_TAG = tool_syntax.FUNCTION_CALLS_TAG;
-const miniCpm5AttrValue = tool_syntax.miniCpm5AttrValue;
 
 /// The FIRST unclosed think/thought opener: the earliest `<|channel>thought`
 /// or `<think>` in `text` with no matching close tag anywhere after it.
@@ -567,15 +566,11 @@ pub fn visibleToolPreamble(content: []const u8) []const u8 {
 // thinking-off is enforced on the PROMPT side (`noThinkTailSuffix`), so every
 // delivery site takes `splitThinkBlock(text, true, …)` and ships both halves.
 
-/// Trim trailing think/channel/tool CLOSE markers (and surrounding whitespace)
+/// Trim trailing think/channel CLOSE markers (and surrounding whitespace)
 /// from visible content. A close marker is never valid at the tail of content —
-/// but a degenerate model can spam them (live: a Gemma variant emitted 16 bare
+/// but a degenerate model can spam them (live: a model emitted 16 bare
 /// `<channel|>` after its answer; the leading strip cuts the FIRST close, the
-/// trailing-OPEN strip ignores closes, so they leaked). The Gemma tool CLOSE
-/// `<tool_call|>` is here too: a degenerate 1-token bare close with no
-/// `<|tool_call>` opener leaked as the entire content (live 2026-07-16 soak,
-/// gemma-4-26B). parseToolCalls runs BEFORE this strip and extracts any real
-/// call, so any residual `<tool_call|>` reaching here is orphan by construction.
+/// trailing-OPEN strip ignores closes, so they leaked).
 /// Loops so a run of closers is fully removed: a closer at the tail has no closing backtick after it, so it is never
 /// inside a code span. Returns a prefix slice (no alloc).
 pub fn trimTrailingThinkClosers(reading: Reading, content: []const u8) []const u8 {
@@ -584,8 +579,6 @@ pub fn trimTrailingThinkClosers(reading: Reading, content: []const u8) []const u
         const t = std.mem.trimEnd(u8, s, "\n \t\r");
         if (reading.readsChannel() and std.mem.endsWith(u8, t, "<channel|>")) {
             s = t[0 .. t.len - "<channel|>".len];
-        } else if (reading.readsChannel() and std.mem.endsWith(u8, t, "<tool_call|>")) {
-            s = t[0 .. t.len - "<tool_call|>".len];
         } else if (endsWithThinkCloseTag(reading, t)) |l| {
             s = t[0 .. t.len - l];
         } else {
@@ -1420,22 +1413,17 @@ pub fn endsWithPartialThinkOpen(reading: Reading, buf: []const u8) bool {
 ///
 /// True when:
 ///   * `buf` contains `<tool` followed by a valid tag terminator
-///     (`>`, ` `, `\t`, `\n`, `_`, `|`) somewhere — that's any of the
+///     (`>`, ` `, `\t`, `\n`, `_`) somewhere — that's any of the
 ///     accepted families: `<tool>`, `<tool …>`, `<tool_call…>`, `<tool_calls…>`,
 ///     `<tool_request…>`, `<tool_requests…>` (mirrors `parseToolCalls`).
-///   * `buf` contains the Gemma 4 `<|tool_call` substring.
-///   * `functionOpenerHoldsForTools(buf)` — a MiniCPM5 `<function name="…">`
-///     opener still unresolved, or resolved into a real call. `<functional`,
-///     `<function>` and `<function foo>` are not this dialect and keep flowing.
-///     NOTE the bare equals-sign Hermes `<function=NAME>` form is deliberately
-///     NOT held here: `parseToolCalls` accepts it wrapper-less, so the gate is
-///     narrower than the parser for THAT dialect. Pre-existing on main, tracked
-///     separately — two attempts at closing it inside this change were both
-///     wrong, and real captures show non-adjacent `<parameter=` openers.
+///   * `functionOpenerHoldsForTools(buf)` — a bare Hermes `<function=` opener
+///     (or truncated `<function` that may still grow into `<function=` or
+///     `<function_calls>`). `<functional`, `<function>` and `<function foo>`
+///     keep flowing.
 ///   * `buf[0] == '{'` and `buf` contains `"name"` (raw JSON tool-call shape).
 ///   * `buf` ends with a partial prefix that could grow into one of the above
-///     in the next token (`<`, `<t`, `<to`, `<too`, `<tool`, or any prefix
-///     of `<|tool_call`).
+///     in the next token (`<`, `<t`, `<to`, `<too`, `<tool`, `<f`…`<function`,
+///     DSML prefixes, or `<invoke`).
 ///
 /// Conservatively false on `<toolkit>`, `<toolbar>`, etc. — anything where
 /// the char after `<tool` isn't a valid tag terminator. That keeps prose
@@ -1470,13 +1458,7 @@ fn bareJsonHold(buf: []const u8, brace: ?usize) BareJsonHold {
 fn toolTailHolds(buf: []const u8) bool {
     const tail_prefixes = [_][]const u8{
         "<",     "<t",     "<to",     "<too",     "<tool",
-        "<|",    "<|t",    "<|to",    "<|too",    "<|tool",
-        "<|tool_", "<|tool_c", "<|tool_ca", "<|tool_cal",
-        // MiniCPM5 V3 `<function name="…">` — COMPLETE ladder. `<funct` is a
-        // real decomposition in this vocabulary (`<f` id 54303 + `unct` id
-        // 14185 decode to exactly `<funct`); omitting that one rung flushed the
-        // fragment and leaked the rest of the tag. The rungs are DERIVED in the
-        // test, so a future gap fails there instead of shipping.
+        // Bare Hermes `<function=` and `<function_calls>` prefix ladder.
         "<f", "<fu", "<fun", "<func", "<funct", "<functi", "<functio", "<function",
         // DSML fullwidth-bar prefixes (`｜` = 3 bytes; cover mid-codepoint
         // splits too in case the tokenizer spells the marker in pieces)
@@ -1491,46 +1473,15 @@ fn toolTailHolds(buf: []const u8) bool {
     return false;
 }
 
-/// Streaming-only: does a `<function …` opener anywhere in `buf` still hold?
-/// Three arrival states:
-///
-///   unresolved (no `>` yet)        → HOLD; the next token may complete a call
-///   resolved WITH a quoted name=   → HOLD; it is a MiniCPM5 V3 call
-///   resolved WITHOUT one          → RELEASE and keep scanning; the parser
-///                                    (parseMiniCpm5ToolCalls) will decline it
-///
-/// The `name=` test delegates to `miniCpm5AttrValue`, so the gate's acceptance
-/// is DERIVED from the parser's instead of hand-mirrored. That direction
-/// matters: the gate must stay a strict SUPERSET of the parser. A stricter gate
-/// (e.g. one demanding `name=` immediately after the whitespace) would flush a
-/// real call's opener as content — `<function foo name="x">` does parse — and
-/// the end-of-stream parse would then emit the call anyway: leak AND duplicate.
-///
-/// Releasing the resolved-non-call case is what keeps prose usable. The hold is
-/// monotonic over a buffer that never shrinks, so treating any `<function foo>`
-/// as a call silences every remaining token of a tool-enabled turn.
+/// Streaming-only: does a bare `<function=` opener (or unresolved `<function` at
+/// buffer end) anywhere in `buf` still hold?
 fn functionOpenerHoldsForTools(buf: []const u8) bool {
     var scan: usize = 0;
     while (std.mem.indexOf(u8, buf[scan..], "<function")) |rel| {
         const after = scan + rel + "<function".len;
-        // Truncated mid-marker — the next token decides what this is.
         if (after >= buf.len) return true;
-        // `<functional`, `<function=NAME>` (the equals-sign Hermes form) and
-        // `<function>` are not this dialect; skip and keep scanning so ordinary
-        // prose keeps flowing. Gating the bare `<function=` dialect is a
-        // SEPARATE problem with its own evidence — see the follow-up issue.
         if (buf[after] == '=') return true;
-        if (!std.ascii.isWhitespace(buf[after])) {
-            scan = after;
-            continue;
-        }
-        const tag_rel = std.mem.indexOfScalar(u8, buf[after..], '>') orelse return true;
-        const tag_end = after + tag_rel;
-        // Empty `name=""` is rejected by the parser too, so it releases here.
-        if (miniCpm5AttrValue(buf[after..tag_end], "name")) |v| {
-            if (v.len > 0) return true;
-        }
-        scan = tag_end + 1;
+        scan = after;
     }
     return false;
 }
@@ -1546,9 +1497,6 @@ pub const ToolHoldScan = struct {
     pending: bool = false,
     tool_from: usize = 0,
     func_from: usize = 0,
-    /// Bytes before this hold no `>` for the `<function` opener at `func_from`, once `func_open`.
-    func_gt: usize = 0,
-    func_open: bool = false,
     invoke_from: usize = 0,
     /// The first `{` of the text, where a bare JSON call starts, and how far it was looked for.
     brace: ?usize = null,
@@ -1556,7 +1504,7 @@ pub const ToolHoldScan = struct {
     /// Bytes the last call searched; test-visible.
     last_scan_span: usize = 0,
 
-    const needles = [_][]const u8{ "<|tool_call", "<｜DSML｜", "</｜DSML｜", FUNCTION_CALLS_TAG };
+    const needles = [_][]const u8{ "<｜DSML｜", "</｜DSML｜", FUNCTION_CALLS_TAG };
     const overlap = blk: {
         var longest: usize = "\"name\"".len;
         for (needles ++ [_][]const u8{ "<tool", "<function", BARE_INVOKE.invoke }) |n| longest = @max(longest, n.len);
@@ -1601,15 +1549,14 @@ pub const ToolHoldScan = struct {
                 break;
             }
             if (!spelledTokenOpener(self.reading, buf, p)) switch (buf[after]) {
-                '>', ' ', '\t', '\n', '_', '|' => return self.latch(),
+                '>', ' ', '\t', '\n', '_' => return self.latch(),
                 else => {},
             };
             scan = after;
             self.tool_from = after;
         }
 
-        scan = if (self.func_open) self.func_from else @max(self.func_from, from);
-        self.func_open = false;
+        scan = @max(self.func_from, from);
         while (std.mem.indexOfPos(u8, buf, scan, "<function")) |p| {
             const after = p + "<function".len;
             if (after >= buf.len) {
@@ -1617,21 +1564,8 @@ pub const ToolHoldScan = struct {
                 break;
             }
             if (buf[after] == '=') return self.latch();
-            if (!std.ascii.isWhitespace(buf[after])) {
-                scan = after;
-                self.func_from = after;
-                continue;
-            }
-            const gt = std.mem.indexOfScalarPos(u8, buf, @max(after, self.func_gt), '>') orelse {
-                self.func_from = p;
-                self.func_gt = buf.len;
-                self.func_open = true;
-                self.pending = true;
-                break;
-            };
-            if (miniCpm5AttrValue(buf[after..gt], "name")) |v| if (v.len > 0) return self.latch();
-            scan = gt + 1;
-            self.func_from = scan;
+            scan = after;
+            self.func_from = after;
         }
 
         scan = @max(self.invoke_from, from);
@@ -2410,12 +2344,12 @@ test "normalizeEmbeddedThinkBlocks: a thought re-opened and cut by the end of th
 test "normalizeEmbeddedThinkBlocks: prompt-opened thought quoting an unclosed opener still merges a later think block" {
     const a = testing.allocator;
     for ([_]Reading{ .token, .call_token, .dsml }) |reading| {
-        const raw = try std.mem.concat(a, u8, &.{ "quote <|tool_call> here", reading.close(), "A", reading.open(), "second", reading.close(), "B" });
+        const raw = try std.mem.concat(a, u8, &.{ "quote <tool_call>{ here", reading.close(), "A", reading.open(), "second", reading.close(), "B" });
         defer a.free(raw);
         const merged = (try normalizeEmbeddedThinkBlocks(reading, a, raw, true)) orelse return error.ExpectedNormalization;
         defer a.free(merged);
         const split = splitThinkBlock(reading, merged, true, true);
-        try testing.expectEqualStrings("quote <|tool_call> here\n\nsecond", split.reasoning_content.?);
+        try testing.expectEqualStrings("quote <tool_call>{ here\n\nsecond", split.reasoning_content.?);
         try testing.expectEqualStrings("A\nB", split.content);
     }
 }
@@ -2692,7 +2626,6 @@ test "trimLeakedToolMarkup cuts at the first unparsed tool-call opener" {
     // Every wrapper family cuts, and the trailing whitespace before the
     // marker goes with it.
     try testing.expectEqualStrings("Done.", trimLeakedToolMarkup(.text, "Done.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"x\">"));
-    try testing.expectEqualStrings("Done.", trimLeakedToolMarkup(.text, "Done.\n<|tool_call>{}"));
     try testing.expectEqualStrings("Done.", trimLeakedToolMarkup(.text, "Done.\n<tool_call>{}"));
     try testing.expectEqualStrings("Done.", trimLeakedToolMarkup(.text, "Done.\n<tool_calls>"));
 
@@ -2794,16 +2727,6 @@ test "streamShouldBufferForTools: trailing partial prefixes of <tool" {
     try testing.expect(streamShouldBufferForTools(.text, "Let me look at the CLI help:\n<tool"));
 }
 
-test "streamShouldBufferForTools: trailing partial prefixes of <|tool_call" {
-    try testing.expect(streamShouldBufferForTools(.text, "<|"));
-    try testing.expect(streamShouldBufferForTools(.text, "<|t"));
-    try testing.expect(streamShouldBufferForTools(.text, "<|too"));
-    try testing.expect(streamShouldBufferForTools(.text, "<|tool"));
-    try testing.expect(streamShouldBufferForTools(.text, "<|tool_"));
-    try testing.expect(streamShouldBufferForTools(.text, "<|tool_c"));
-    try testing.expect(streamShouldBufferForTools(.text, "<|tool_cal"));
-}
-
 test "streamShouldBufferForTools: bare <tool> open (DSV4)" {
     try testing.expect(streamShouldBufferForTools(.text, "<tool>"));
     try testing.expect(streamShouldBufferForTools(.text, "<tool>{\"name\":\"shell\""));
@@ -2817,11 +2740,6 @@ test "streamShouldBufferForTools: canonical <tool_call*> opens" {
     try testing.expect(streamShouldBufferForTools(.text, "<tool_calls>"));
     try testing.expect(streamShouldBufferForTools(.text, "<tool_request>"));
     try testing.expect(streamShouldBufferForTools(.text, "prose first then <tool_call>"));
-}
-
-test "streamShouldBufferForTools: Gemma 4 <|tool_call" {
-    try testing.expect(streamShouldBufferForTools(.text, "<|tool_call>"));
-    try testing.expect(streamShouldBufferForTools(.text, "hello <|tool_call name=\"x\">"));
 }
 
 test "streamShouldBufferForTools: false positives — <toolkit> etc." {
@@ -2995,21 +2913,6 @@ test "split content: trailing </think> close spam never leaks" {
     const content = splitThinkBlock(.text, text, true, false).content;
     try testing.expect(std.mem.indexOf(u8, content, "</think>") == null);
     try testing.expect(std.mem.indexOf(u8, content, "The answer.") != null);
-}
-
-test "split content: orphan Gemma <tool_call|> close never leaks (no-tag-leak)" {
-    // Live 2026-07-16 soak (gemma-4-26B-A4B-it-qat-4bit, tools present, a "no
-    // tools needed" probe at temp 0.7): the model degenerated into a bare
-    // 1-token <tool_call|> CLOSE with NO <|tool_call> opener, so parseToolCalls
-    // found no call and the orphan control token leaked as the ENTIRE visible
-    // content (server response content == "<tool_call|>"). A tool CLOSE marker is
-    // never valid at the tail of content — same class as the <channel|> spam.
-    // parseToolCalls already extracted any real call before this split runs, so
-    // any residual <tool_call|> here is orphan by construction.
-    try testing.expectEqualStrings("", splitThinkBlock(.text, "<tool_call|>", true, false).content);
-    try testing.expectEqualStrings("Sure.", splitThinkBlock(.text, "Sure.<tool_call|>", true, false).content);
-    // Legit prose (no control token) is untouched.
-    try testing.expectEqualStrings("2 + 2 = 4", splitThinkBlock(.text, "2 + 2 = 4", true, false).content);
 }
 
 test "splitThinkBlock content never keeps trailing channel close spam" {
@@ -3236,7 +3139,7 @@ test "ToolHoldScan and ThoughtScan: incremental verdicts match the full rescan a
         "{\"name\":\"shell\",\"arguments\":{}}",
         "{\"a\":1} and later \"name\" appears",
         "<think>dsml <\xef\xbd\x9cDSML\xef\xbd\x9ctool_calls> and </\xef\xbd\x9cDSML\xef\xbd\x9c end",
-        "<|channel>thought plan<channel|>visible <|tool_call>call:x{}<tool_call|>",
+        "<|channel>thought plan<channel|>visible <tool_call>{\"name\":\"x\"}</tool_call>",
         "<think>  \n  spaced   </think>  after",
         "<think>a</think>b<think>c <function name=\"q\"> <param>",
         "<think>\n\n  <think>nested",
@@ -3301,70 +3204,25 @@ test "streamContentLead never touches whitespace inside the answer" {
     try testing.expectEqualStrings("\nHello", streamContentLead("\nHello", true));
 }
 
-test "streamShouldBufferForTools: MiniCPM5 <function name=...> open" {
-    try testing.expect(streamShouldBufferForTools(.text, "<function name=\"shell\">"));
-    try testing.expect(streamShouldBufferForTools(.text, "<function name=\"shell\">\n  <param name=\"command\">pwd"));
-    try testing.expect(streamShouldBufferForTools(.text, "<function name=\"shell\">\n  <param name=\"command\">pwd</param></functio"));
-    try testing.expect(streamShouldBufferForTools(.text, "Sure, running that:\n<function name=\"shell\">"));
-}
-
 test "streamShouldBufferForTools: EVERY growing prefix of <function holds" {
-    // DERIVED, not enumerated. The previous version of this test was a second
-    // hand-written copy of `tail_prefixes` and inherited its hole: `<funct` was
-    // missing from BOTH, so a token boundary landing exactly there flushed the
-    // fragment and leaked the rest of the tag (`<f` id 54303 + `unct` id 14185
-    // decode to exactly `<funct` in this vocabulary — a real decomposition, not
-    // a hypothetical). Generating the assertions from the marker string means a
-    // rung missing from the array fails here even if nobody remembers to add an
-    // assertion for it.
     const marker = "<function";
     var i: usize = 2;
     while (i <= marker.len) : (i += 1) {
         try testing.expect(streamShouldBufferForTools(.text, marker[0..i]));
     }
+    try testing.expect(streamShouldBufferForTools(.text, "<function=shell>"));
 }
 
-test "streamShouldBufferForTools: MiniCPM5 opener holds while unresolved, releases when resolved-and-not-a-call" {
-    // HOLD — the opener is either unresolved (no `>` yet, so the next token
-    // could still complete a real call) or resolved WITH a quoted name.
-    const hold = [_][]const u8{
-        "<f",                        "<fu",
-        "<fun",                      "<func",
-        "<funct",                    "<functi",
-        "<functio",                  "<function",
-        "<function ",                "<function n",
-        "<function na",              "<function name",
-        "<function name=",           "<function name=\"",
-        "<function name=\"shell",    "<function name=\"shell\">",
-        // Parser-ACCEPTED oddity: miniCpm5AttrValue finds `name=` anywhere in
-        // the opener, so this IS a real call. The gate must therefore hold it —
-        // a gate stricter than its parser flushes a genuine call's opener as
-        // content and then the end-of-stream parse emits the call anyway: leak
-        // AND duplicate, the exact class this work exists to fix.
-        "<function foo name=\"x\">",
-    };
-    for (hold) |buf| {
-        testing.expect(streamShouldBufferForTools(.text, buf)) catch |e| {
-            std.debug.print("expected HOLD, got flush: '{s}'\n", .{buf});
-            return e;
-        };
-    }
-
-    // RELEASE — resolved (`>` seen) and demonstrably not a MiniCPM5 call, or
-    // never this dialect at all. Holding these buys nothing and costs the whole
-    // remainder of the response: the hold is monotonic, so one `<function foo>`
-    // in prose silences every later token of a tool-enabled turn.
+test "streamShouldBufferForTools: false positive — bare <function> or attribute <function name=...> releases" {
     const release = [_][]const u8{
         "<functional",
         "<function-like>",
         "<function>",
         "<function foo>",
         "<function >",
-        "<function name=unquoted>",
-        // Empty name: the parser rejects it (`fn_name.len == 0` → skip), so the
-        // gate releases too. The strictly-earlier prefix `<function name="` is
-        // pinned in the hold set above, so the unresolved form still holds.
-        "<function name=\"\">",
+        "<function name=\"shell\">",
+        "here is <function>",
+        "Wrap it in a <functional> block",
         "Use a <function foo> block to wrap it, then carry on writing prose.",
     };
     for (release) |buf| {
@@ -3373,11 +3231,6 @@ test "streamShouldBufferForTools: MiniCPM5 opener holds while unresolved, releas
             return e;
         };
     }
-}
-
-test "streamShouldBufferForTools: false positive — bare <function> with no attribute" {
-    try testing.expect(!streamShouldBufferForTools(.text, "here is <function>"));
-    try testing.expect(!streamShouldBufferForTools(.text, "Wrap it in a <functional> block"));
 }
 
 test "a model-opened think block latches from its own opener token" {
@@ -3409,7 +3262,7 @@ test "normalizeEmbeddedThinkBlocks: a closer cut from a part splits it, and the 
 
 test "thoughtClose: token readings close live after a quoted opener instead of deferring to end of reply" {
     const quoted_cases = [_][]const u8{
-        "quote <|tool_call> here",
+        "quote <tool_call> here now",
         "quote <｜DSML｜ here",
     };
     for ([_]Reading{ .token, .call_token, .dsml }) |reading| {
@@ -3423,8 +3276,8 @@ test "thoughtClose: token readings close live after a quoted opener instead of d
         }
     }
     // Text reading keeps deferring after a call opener until the reply ends.
-    try testing.expect(thoughtClose(.text, "quote <|tool_call> here</think>answer", false) == null);
-    try testing.expect(thoughtClose(.text, "quote <|tool_call> here</think>answer", true) != null);
+    try testing.expect(thoughtClose(.text, "quote <tool_call> here now</think>answer", false) == null);
+    try testing.expect(thoughtClose(.text, "quote <tool_call> here now</think>answer", true) != null);
 }
 
 test "openThoughtFlush and settledReasoning hold back trailing tabs and carriage returns" {

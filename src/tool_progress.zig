@@ -423,7 +423,7 @@ test "thoughtBefore: channel close inside an unclosed token-reading thought stay
         try testing.expectEqual(Thought.open, thoughtBefore(reading, "mention <channel|> still thinking ", true));
 
         // Prompt-opened thought quoting an unclosed opener and then closing is recognized as closed.
-        const closed = try std.mem.concat(a, u8, &.{ "mention <|tool_call> done", reading.close(), "\n" });
+        const closed = try std.mem.concat(a, u8, &.{ "mention <tool_call>{ done", reading.close(), "\n" });
         defer a.free(closed);
         try testing.expectEqual(Thought.closed, thoughtBefore(reading, closed, true));
     }

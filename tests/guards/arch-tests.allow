@@ -221,7 +221,6 @@ parseToolCalls Qwen3.6 MoE nested-name garbage (real capture)
 parseToolCalls flat Qwen MoE shape (no arguments wrapper)
 parseToolCalls qwen: a parameter value carrying </parameter> is not emptied
 parseToolCalls qwen: a parameter value carrying </tool_call> is not dropped
-parseToolCallsForRequest: coercion fires across think on/off × qwen/gemma
 parseVisionProcessorDefaultsFromJson supports current and legacy Qwen layouts
 prefillChunkCap: the chunk sizer's two long-context changes are qwen4_exp-only
 prefillRequestTerms: a loaded DFlash2 assistant bills its window and chunk rows on qwen4 only
