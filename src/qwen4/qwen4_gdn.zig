@@ -1127,6 +1127,7 @@ pub fn gdnNormGatePreQuant(
 /// or `.none` when any projection requires a BF16 input.
 pub fn gdnInputPreQuantPlan(self: *const Trunk, la: *const LinearAttnWeights, batch: c_int, seq_len: c_int, dt: mlx.mlx_dtype) PreQuantPlan {
     if (trunk_mod.linear_tap != null or batch <= 0 or seq_len <= 0) return .none;
+    if (self.arch_state.qwen4.active_lora) |l| if (l.hasGdnIn()) return .none;
     const rows: usize = @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len));
     const hidden: c_int = @intCast(self.config.hidden_size);
     const lctx = self.linearCtx();
@@ -3508,7 +3509,40 @@ fn projectGdnInputs(
             out.b = try self.qmatmul(x, &la.b);
         }
     }
+    // Apply stacked GDN input LoRAs (`qkv + z + a + b` via ONE `loraDown` on `x`) when unprojected.
+    if (projected == null) if (self.arch_state.qwen4.active_lora) |lora| if (lora.hasGdnIn()) {
+        if (out.ab_packed and (lora.gdn_a.present() or lora.gdn_b.present())) {
+            const sh = mlx.getShape(out.a);
+            const hv: c_int = dims.num_v_heads;
+            var a_only = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(a_only);
+            try mlx.check(mlx.mlx_slice(&a_only, out.a, &.{ 0, 0, 0 }, 3, &.{ sh[0], sh[1], hv }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            var b_only = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(b_only);
+            try mlx.check(mlx.mlx_slice(&b_only, out.a, &.{ 0, 0, hv }, 3, &.{ sh[0], sh[1], 2 * hv }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            _ = mlx.mlx_array_free(out.a);
+            _ = mlx.mlx_array_free(out.b);
+            out.a = a_only;
+            out.b = b_only;
+            out.ab_packed = false;
+        }
+        const mid = try qwen4_common.computeStackedMid(self.s, x, lora.gdn_in_a_t);
+        defer _ = mlx.mlx_array_free(mid);
+        try qwen4_common.applyStackedMidUpInto(self.s, &out.qkv, mid, lora.gdn_qkv);
+        try qwen4_common.applyStackedMidUpInto(self.s, &out.z, mid, lora.gdn_z);
+        try qwen4_common.applyStackedMidUpInto(self.s, &out.a, mid, lora.gdn_a);
+        try qwen4_common.applyStackedMidUpInto(self.s, &out.b, mid, lora.gdn_b);
+    };
     return out;
+}
+
+fn applyGdnOutProj(self: *Trunk, flat: mlx.mlx_array, la: *const LinearAttnWeights) !mlx.mlx_array {
+    var y = try self.qmatmul(flat, &la.out);
+    errdefer _ = mlx.mlx_array_free(y);
+    if (self.arch_state.qwen4.active_lora) |lora| if (lora.gdn_out.present()) {
+        try qwen4_common.applyStandaloneLoraInto(self.s, &y, flat, lora.gdn_out);
+    };
+    return y;
 }
 
 /// Stage 2: Fused decode/verify recurrence fast path (mlx-serve #517 port). Returns `null` when
@@ -3560,7 +3594,7 @@ fn tryGdnDecodeRecur(
                 gdn_verify_fold_engaged = true;
                 log.info("[gdn] verify fold engaged: S={d} Hk={d} Hv={d}\n", .{ dims.seq_len, dims.num_k_heads, dims.num_v_heads });
             }
-            return if (dims.skip_output) try standinRef(f.gated) else try self.qmatmul(f.gated, &la.out);
+            return if (dims.skip_output) try standinRef(f.gated) else try applyGdnOutProj(self, f.gated, la);
         }
     }
     if (dims.seq_len == 1 and !self.spec_capture_ssm and gdnDecodeFusedEnabled()) {
@@ -3573,7 +3607,7 @@ fn tryGdnDecodeRecur(
                 gdn_decode_recur_engaged = true;
                 log.info("[gdn] decode fold engaged: Hk={d} Hv={d}\n", .{ dims.num_k_heads, dims.num_v_heads });
             }
-            return if (dims.skip_output) try standinRef(f.gated) else try self.qmatmul(f.gated, &la.out);
+            return if (dims.skip_output) try standinRef(f.gated) else try applyGdnOutProj(self, f.gated, la);
         }
     }
     if (self.spec_capture_ssm and dims.seq_len >= 2 and gdnDecodeFusedEnabled()) {
@@ -3589,7 +3623,7 @@ fn tryGdnDecodeRecur(
                 gdn_verify_nocap_fold_engaged = true;
                 log.info("[gdn] verify nocap fold engaged: S={d} Hk={d} Hv={d}\n", .{ dims.seq_len, dims.num_k_heads, dims.num_v_heads });
             }
-            return if (dims.skip_output) try standinRef(f.gated) else try self.qmatmul(f.gated, &la.out);
+            return if (dims.skip_output) try standinRef(f.gated) else try applyGdnOutProj(self, f.gated, la);
         }
     }
     var r = (try gdn_decode.step(geo, dims.seq_len, inputs, false, self.s)) orelse return null;
@@ -3620,7 +3654,7 @@ fn tryGdnDecodeRecur(
         once.* = true;
         log.info("[gdn] {s} recur engaged: S={d} Hk={d} Hv={d}\n", .{ if (dims.seq_len == 1) "decode" else "verify", dims.seq_len, dims.num_k_heads, dims.num_v_heads });
     }
-    return if (dims.skip_output) try standinRef(flat) else try self.qmatmul(flat, &la.out);
+    return if (dims.skip_output) try standinRef(flat) else try applyGdnOutProj(self, flat, la);
 }
 
 /// Stage 3: Conv1d + Q/K RMS norm + gate/beta prework (fused kernel or composed chain).
@@ -3987,9 +4021,10 @@ fn finishGdnOutput(
     fused_prework: bool,
 ) !mlx.mlx_array {
     const cfg = &self.config;
+    const has_out_lora = if (self.arch_state.qwen4.active_lora) |l| l.gdn_out.present() else false;
     // Fused epilogue -> int8: rms_norm(y) * gate(z) -> (xq, xs) straight into `la.out`,
     // eliminating the `[B, S, Hv*128]` BF16 buffer and freeing `y_bthd`/`z_proj` before `la.out`.
-    if (!dims.skip_output and trunk_mod.linear_tap == null and dims.dv == 128 and dims.batch > 0 and dims.seq_len > 0 and
+    if (!has_out_lora and !dims.skip_output and trunk_mod.linear_tap == null and dims.dv == 128 and dims.batch > 0 and dims.seq_len > 0 and
         mlx.mlx_array_dtype(y_bthd.*) == .bfloat16 and mlx.mlx_array_dtype(z_proj.*) == .bfloat16 and
         mlx.mlx_array_dtype(la.norm_w) == .bfloat16)
     {
@@ -4014,7 +4049,7 @@ fn finishGdnOutput(
         if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
         if (try gdnNormGateFused(self.s, y_bthd.*, z_proj.*, 0, dims.value_dim, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, dims.num_v_heads, dims.dv, dims.batch, dims.seq_len)) |flat| {
             defer _ = mlx.mlx_array_free(flat);
-            return if (dims.skip_output) standinRef(flat) else self.qmatmul(flat, &la.out);
+            return if (dims.skip_output) standinRef(flat) else applyGdnOutProj(self, flat, la);
         }
     }
 
@@ -4041,7 +4076,7 @@ fn finishGdnOutput(
     defer _ = mlx.mlx_array_free(out_flat);
     try mlx.check(mlx.mlx_reshape(&out_flat, out_gated, &out_flat_shape, 3, self.s));
 
-    return if (dims.skip_output) standinRef(out_flat) else self.qmatmul(out_flat, &la.out);
+    return if (dims.skip_output) standinRef(out_flat) else applyGdnOutProj(self, out_flat, la);
 }
 
 /// Takes ownership of supplied projection slices; recurrent state remains per request.

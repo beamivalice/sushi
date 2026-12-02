@@ -6,6 +6,7 @@ const dflash_mod = @import("../dflash.zig");
 const model_load_streaming = @import("../model_load/streaming.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const qwen4_config = @import("qwen4_config.zig");
+const qwen4_loop = @import("qwen4_loop.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const mlx = @import("../mlx.zig");
@@ -22,6 +23,25 @@ const SpecWarmSlot = Trunk.SpecWarmSlot;
 const specWarmIds = Trunk.specWarmIds;
 const specWarmEvalFree = Trunk.specWarmEvalFree;
 const verifyQmmNaxAvailable = trunk.verifyQmmNaxAvailable;
+
+/// Adds the loop adapter's resident weight bytes to the cold-load resident estimate when `--loop` is requested.
+/// Returns null when loop is off so the stock path stays 100% byte-identical.
+pub fn residentLoadBytes(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    config: *const model_mod.ModelConfig,
+    load_vision: bool,
+    mtp_on: bool,
+) !?u64 {
+    if (!config.loop.spec.isRequested()) return null;
+    const base = try model_load_streaming.sushiResidentLoadBytes(io, allocator, model_dir, config, load_vision, mtp_on);
+    const dir_opt = qwen4_loop.resolveDirForSpec(allocator, io, model_dir, config.loop.spec) catch return base;
+    const dir = dir_opt orelse return base;
+    defer allocator.free(dir);
+    const extra = qwen4_loop.estimateResidentBytesFromDir(allocator, io, dir) catch 0;
+    return base +| extra;
+}
 
 /// The resident key of a streamed tensor of the native fused BF16 checkpoint; null drops it.
 pub fn fusedStreamKey(buf: []u8, key: []const u8) ?[]const u8 {

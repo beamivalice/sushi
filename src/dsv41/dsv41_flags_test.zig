@@ -39,7 +39,7 @@ test "the Sushi Cooler choice reaches the DeepSeek config: the flag, else the se
 }
 
 test "dsv41 flags: a Cooler load refuses DFlash2 by the rule every Cooler load takes, naming its own opt-out; its own reasons come first" {
-    var c: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true }};
+    var c: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
     try std.testing.expectEqualStrings("--drafter is not served on Sushi Cooler: DFlash2 runs on MLX only; drop the flag, or pass --ds41-mlx-engine", flags.archFlagRefusal(&c, .{ .drafter = true }).?);
     try std.testing.expect(std.mem.startsWith(u8, flags.archFlagRefusal(&c, .{ .kv_quant = true, .drafter = true }).?, "--kv-quant has no effect on deepseek_v41"));
 }
@@ -89,12 +89,13 @@ test "dsv41 flags: loop flags are accepted on deepseek_v41, invalid combinations
     const active_line = dsv41_flags.loopBootLine(&ds, .{ .loop = .{ .enabled = true, .depth = 2 } }, mt, &line_buf).?;
     try std.testing.expectEqualStrings("[dsv41] loop: layers 24..35 run 2 pass(es) (3 trained, LoRA rounding trainer)", active_line);
 
-    // Non-DeepSeek models refuse every --loop* flag by name and emit zero `[dsv41] loop:` lines.
+    // Non-DeepSeek models emit zero `[dsv41] loop:` lines; non-loop arches also refuse every --loop* flag by name.
     for ([_][]const u8{ "qwen4_exp", "hy_v4_flash", "step5_vl", "glm5_next", "mimo_v2" }) |other| {
         if (registry.ofModelType(other) == null) continue;
         const cfg = model.ModelConfig{ .model_type = other };
-        try std.testing.expect(!flags.supportsLoop(&cfg));
         try std.testing.expect(dsv41_flags.loopBootLine(&cfg, .{ .loop = .{ .enabled = true } }, mt, &line_buf) == null);
+        if (std.mem.eql(u8, other, "qwen4_exp")) continue;
+        try std.testing.expect(!flags.supportsLoop(&cfg));
         const why = flags.archFlagRefusal(&cfg, .{ .loop = .{ .enabled = true, .depth = 2 } }) orelse return error.TestExpectedRefusal;
         try std.testing.expect(std.mem.startsWith(u8, why, "--loop"));
         try std.testing.expect(std.mem.indexOf(u8, why, other) != null);

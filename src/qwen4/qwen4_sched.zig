@@ -23,7 +23,8 @@ pub fn flushResident(entry: *@import("../model_registry.zig").LoadedModel, why: 
 }
 
 /// A finished request may leave restore points held in RAM: the idle flush is armed.
-pub fn publishLive(sch: *Scheduler, _: *Slot, hc: *@import("../prefix_cache.zig").HotPrefixCache, _: []const u32) void {
+pub fn publishLive(sch: *Scheduler, slot: *Slot, hc: *@import("../prefix_cache.zig").HotPrefixCache, _: []const u32) void {
+    if (loopCdSkipsPrefixCache(slot)) return;
     if (hc.disk) |*d| if (d.hold_stride != 0) sch.live_unflushed.store(true, .release);
 }
 
@@ -107,6 +108,7 @@ pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?sched.BatchArm {
     if (!(qwen4_forward.supportsBatchedGdnDecode(xfm) and qwen4_forward.batchedGdnReady(xfm, ctxs))) return null;
     // A per-row tick moves each slot's `moe_seq_offset` itself; the padded batch leaves it to the scheduler.
     const rows = qwen4_forward.supportsBatchedQwen4Rows(xfm);
+    if (!rows) if (xfm.arch_state.qwen4.loop) |lp| if (lp.isActive()) return null;
     return .{ .arm = if (rows) arm_rows else arm_padded, .moe_positions = true, .advances_offset = !rows };
 }
 
@@ -121,7 +123,8 @@ pub fn batchedForward(
     arm: sched.BatchArm,
     hidden_rows: ?*?[]mlx.mlx_array,
 ) ![]mlx.mlx_array {
-    _ = .{ sch, batch };
+    _ = sch;
+    for (batch.*, ctxs) |sl, ctx| ctx.enable_thinking = sl.enable_thinking;
     var local_hidden: ?[]mlx.mlx_array = null;
     const hr_ptr: ?*?[]mlx.mlx_array = if (hidden_rows != null) &local_hidden else null;
     const raw_logits = try rowsForward(xfm, next_tokens, ctxs, rope_offsets, arm, hr_ptr);
@@ -199,6 +202,65 @@ pub fn resetForRetry(slot: *const Slot, xfm: *Trunk) void {
     qwen4_mtp.qwen4MtpResetOwned(xfm, slot.enable_mtp);
 }
 
+/// True when LoopCD-Hidden is armed (`cd_omega > 0`) and this request disables thinking, so its
+/// post-core coda states differ from thinking turns and must neither restore from nor poison the
+/// `cd_omega` prefix cache.
+fn loopCdSkipsPrefixCache(slot: *const Slot) bool {
+    const cfg: *const ModelConfig = if (slot.model.config) |c|
+        c
+    else if (slot.model.handle) |h|
+        &arch_handle.trunk(h).config
+    else
+        return false;
+    const lc = cfg.loop;
+    return lc.active and lc.cd_omega > 0.0 and !slot.enable_thinking;
+}
+
+/// Stamps per-request `enable_thinking` onto `slot.ctx` before prefill/serial decode so LoopCD-Hidden
+/// honors `loop_spec.cdApplies`, skips prefix-cache lookup when a non-thinking request runs under
+/// `cd_omega > 0`, and otherwise takes the standard hybrid prefix restore path.
+pub fn restoreTarget(slot: *Slot, _: *Trunk) ?sched.RestoreTarget {
+    slot.ctx.enable_thinking = slot.enable_thinking;
+    if (slot.legacy_gen) |*g| g.ctx.enable_thinking = slot.enable_thinking;
+    if (loopCdSkipsPrefixCache(slot) and slot.exec_phase == .prefilling) {
+        slot.exec_phase.prefilling.skip_prefix_cache = true;
+    }
+    return null;
+}
+
+/// Prevents non-thinking requests under `cd_omega > 0` from writing non-CD checkpoints to SSD.
+pub fn writeThrough(
+    _: *@import("../prefix_cache.zig").HotPrefixCache,
+    slot: *Slot,
+    _: *?u64,
+    _: []const u32,
+    _: @import("../prefix_cache.zig").MediaStamp,
+    _: []trunk_mod.SSMCheckpoint,
+    _: bool,
+    _: mlx.mlx_stream,
+) bool {
+    return loopCdSkipsPrefixCache(slot);
+}
+
+/// Prevents non-thinking requests under `cd_omega > 0` from committing non-CD states into RAM/SSD.
+pub fn commitOwn(
+    hc: *@import("../prefix_cache.zig").HotPrefixCache,
+    slot: *Slot,
+    gen: ?*@import("../generate.zig").Generator,
+    _: []const u32,
+    cps: ?[]trunk_mod.SSMCheckpoint,
+    _: usize,
+) bool {
+    if (!loopCdSkipsPrefixCache(slot)) return false;
+    _ = hc.takeCommitMeta();
+    if (cps) |list| {
+        const alloc = if (gen) |g| (g.ssm_checkpoint_alloc orelse hc.allocator) else hc.allocator;
+        for (list) |*cp| cp.deinit(alloc);
+        alloc.free(list);
+    }
+    return true;
+}
+
 test "qwen4_sched: Cooler joins up to 32 rows on NAX (8 on SIMD) while legacy MLX stays capped at 16" {
     const exl3 = @import("sushi_exl3");
     const cooler_side = @import("../cooler_side.zig");
@@ -232,4 +294,37 @@ test "qwen4_sched: Cooler joins up to 32 rows on NAX (8 on SIMD) while legacy ML
         try std.testing.expectEqual(@as(usize, 8), coolerRows(&cooler_cfg).rows);
         try std.testing.expectEqual(@as(?usize, 8), rowCap(&mlx_cfg));
     }
+}
+
+test "qwen4_sched: non-thinking requests under LoopCD (cd_omega > 0) skip prefix cache lookup, writeThrough, and commitOwn" {
+    const test_support = @import("../test_support.zig");
+    var xfm = test_support.testTrunk("qwen4_exp");
+    var cfg = ModelConfig{ .model_type = "qwen4_exp" };
+    cfg.loop.active = true;
+    cfg.loop.depth = 2;
+    cfg.loop.cd_omega = 0.25;
+
+    var lm: @import("../model_registry.zig").LoadedModel = undefined;
+    var slot = sched.testSlot(&xfm, &lm, cfg);
+    slot.enable_thinking = false;
+    try std.testing.expect(loopCdSkipsPrefixCache(&slot));
+
+    var hc = @import("../prefix_cache.zig").HotPrefixCache.initWithMem(std.testing.allocator, 0, 0);
+    defer hc.deinit();
+    var eid: ?u64 = null;
+    try std.testing.expect(writeThrough(&hc, &slot, &eid, &.{}, .{}, &.{}, true, .{ .ctx = null }));
+    hc.commit_restored = .{ .id = 1, .rows = 4 };
+    const empty_cps = try std.testing.allocator.alloc(trunk_mod.SSMCheckpoint, 0);
+    try std.testing.expect(commitOwn(&hc, &slot, null, &.{}, empty_cps, 0));
+    try std.testing.expect(hc.commit_restored == null);
+
+    // Thinking requests and cd_omega == 0 requests continue to use the prefix cache normally.
+    slot.enable_thinking = true;
+    try std.testing.expect(!loopCdSkipsPrefixCache(&slot));
+    try std.testing.expect(!writeThrough(&hc, &slot, &eid, &.{}, .{}, &.{}, true, .{ .ctx = null }));
+    try std.testing.expect(!commitOwn(&hc, &slot, null, &.{}, null, 0));
+
+    slot.enable_thinking = false;
+    xfm.config.loop.cd_omega = 0.0;
+    try std.testing.expect(!loopCdSkipsPrefixCache(&slot));
 }

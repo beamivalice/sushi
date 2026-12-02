@@ -20,6 +20,7 @@ const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_qsa = @import("qwen4_qsa.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
 const qwen4_plan = @import("qwen4_plan_exec.zig");
+const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
 const model = @import("../model.zig");
 const Trunk = trunk.Trunk;
 
@@ -67,6 +68,10 @@ pub const State = struct {
     /// D97 static-bill arena plans (`qwen4_plan`): `recorded` between `planRecord` and `planBuild`; `plans` once live.
     recorded: ?*qwen4_plan.Plans = null,
     plans: ?*qwen4_plan.Plans = null,
+    /// Cooler-native looped reasoning runtime (`qwen4_loop_rt`); null when loop is off (`T = 1` stock bypass).
+    loop: ?*qwen4_loop_rt.LoopRuntime = null,
+    /// Active layer's GPU LoRA bundle during a core pass >= 1 or coda visit (scoped per visit; null when off).
+    active_lora: ?*const qwen4_common.LayerLoraGpu = null,
     ones_hidden: ?mlx.mlx_array = null,
     /// Test seam only (no env): `false` runs the old per-tick merge/split path so the
     /// transition tests can compare bytes. The persistent group is an exact change.
@@ -152,6 +157,11 @@ pub const State = struct {
             p.deinit();
             allocator.destroy(p);
             self.recorded = null;
+        }
+        if (self.loop) |lp| {
+            lp.deinit();
+            allocator.destroy(lp);
+            self.loop = null;
         }
         self.qsa_consts.deinit();
         self.qsa_pooled_rope.deinit();

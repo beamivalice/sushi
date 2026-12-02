@@ -3202,3 +3202,36 @@ test "a streamed Qwen load bills zero fill peak and zero load staging" {
     try std.testing.expectEqual(@as(u64, 0), bills_policy.billedFillPeakBytes(&qwen, fill));
     try std.testing.expectEqual(@as(u64, 0), bills_policy.loadStagingBytes(&qwen, bills_policy.billedFillPeakBytes(&qwen, fill), workspace));
 }
+
+test "qwen4_bill: loop off/T=1 is byte-exact unchanged; T=2 and T=3 monotonically bill extra GDN fixed + QSA KV/history + checkpoints" {
+    const t = std.testing;
+    const qb = @import("qwen4_bill.zig");
+    var base_cfg = fixtures.qwen4DeployedTestConfig();
+    base_cfg.loop = .{};
+    const off = qb.ledgerTerms(&base_cfg, 8, 4096).?;
+
+    var t1_cfg = base_cfg;
+    t1_cfg.loop = .{ .active = true, .depth = 1, .trained_passes = 3 };
+    const at_t1 = qb.ledgerTerms(&t1_cfg, 8, 4096).?;
+    try t.expectEqual(off, at_t1);
+
+    var t2_cfg = base_cfg;
+    t2_cfg.loop = .{ .active = true, .depth = 2, .trained_passes = 3 };
+    const at_t2 = qb.ledgerTerms(&t2_cfg, 8, 4096).?;
+    try t.expect(at_t2.per_token > off.per_token);
+    try t.expect(at_t2.fixed > off.fixed);
+    try t.expect(at_t2.points >= off.points);
+
+    var t3_cfg = base_cfg;
+    t3_cfg.loop = .{ .active = true, .depth = 3, .trained_passes = 3 };
+    const at_t3 = qb.ledgerTerms(&t3_cfg, 8, 4096).?;
+    try t.expect(at_t3.per_token > at_t2.per_token);
+    try t.expect(at_t3.fixed > at_t2.fixed);
+    // Default Flash-Next 48L core [16..32): 4 QSA + 12 GDN per extra pass.
+    const counts2 = qb.loopExtraLayerCounts(&t2_cfg, null, null);
+    try t.expectEqual(@as(u64, 4), counts2.attn);
+    try t.expectEqual(@as(u64, 12), counts2.linear);
+    const counts3 = qb.loopExtraLayerCounts(&t3_cfg, 16, 32);
+    try t.expectEqual(@as(u64, 8), counts3.attn);
+    try t.expectEqual(@as(u64, 24), counts3.linear);
+}

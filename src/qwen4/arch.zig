@@ -80,6 +80,12 @@ pub const parseConfig = config_file.parseFamily;
 pub const parseDir = config_file.parseDir;
 pub const samplingDefaults = config_file.samplingDefaults;
 
+/// Propagates load-stamped loop state (`active`, `depth`, `trained_passes`, `cd_omega`, `cd_ref`)
+/// from the loaded trunk's config back to the caller's `ModelConfig` for `/props`, `/v1/models`, and billing.
+pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
+    config.loop = loaded.loop;
+}
+
 pub const media = @import("qwen4_media.zig"); // slot:media (S2f)
 
 pub const chat = @import("qwen4_chat.zig"); // slot:chat (S2g)
@@ -119,6 +125,32 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         xfm.deinitTrunk();
     }
     if (held) try qwen4_cooler.ownBuiltWeights(&xfm);
+    if (xfm.config.loop.spec.isRequested()) {
+        const qwen4_loop = @import("qwen4_loop.zig");
+        const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
+        const model_dir = if (xfm.config.expert_source_dir) |d|
+            d
+        else if (xfm.config.ngram_table_path) |p|
+            std.fs.path.dirname(p) orelse ""
+        else
+            "";
+        if (try qwen4_loop_rt.loadForConfig(io, allocator, &xfm.config, model_dir, s)) |rt| {
+            xfm.arch_state.qwen4.loop = rt;
+            var loop_line_buf: [256]u8 = undefined;
+            if (flags.loopBootLine(&xfm.config, .{ .loop = xfm.config.loop.spec }, rt.meta, &loop_line_buf)) |ll| {
+                @import("../log.zig").info("{s}\n", .{ll});
+            }
+            if (rt.isActive()) if (xfm.expert_stream) |eng| {
+                const n_visits = qwen4_loop.visits(rt.meta, xfm.config.num_hidden_layers, rt.depth);
+                const sched_layers = try allocator.alloc(u16, n_visits);
+                defer allocator.free(sched_layers);
+                for (0..n_visits) |v| {
+                    sched_layers[v] = @intCast(qwen4_loop.visitLayer(rt.meta, rt.depth, v));
+                }
+                try eng.setVisitSchedule(sched_layers);
+            };
+        }
+    }
     if (xfm.expert_stream) |eng| {
         try eng.awaitAsyncResidentLoad();
         try eng.awaitAsyncWarmCache();
@@ -169,13 +201,18 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "table", config.expert_quant_table orelse 0xff },                                  .{ "rate", config.expert_quant_rate.n },
         .{ "rates", @truncate(config.expert_quant_rates orelse 0) },                          .{ "tile order", @backingInt(config.expert_tile_order) },
         .{ "quant bits", config.quant_bits },                                                 .{ "quant group", config.quant_group_size },
-        .{ "trunk codebook", if (config.trunk_quant) |t| @backingInt(t.codebook) else 0xff },
-        .{ "mtp codebook", if (config.mtp_expert_quant) |m| @backingInt(m.codebook) else 0xff },
-        .{ "mtp window", if (config.mtp_expert_quant) |m| @backingInt(m.window) else 0xff },
-        .{ "mtp table", if (config.mtp_expert_quant) |m| m.table orelse 0xff else 0xff },
-        .{ "mtp rate", if (config.mtp_expert_quant) |m| m.rate.n else 0 },
-        .{ "mtp tile order", if (config.mtp_expert_quant) |m| @backingInt(m.tile_order) else 0xff },
+        .{ "trunk codebook", if (config.trunk_quant) |t| @backingInt(t.codebook) else 0xff }, .{ "mtp codebook", if (config.mtp_expert_quant) |m| @backingInt(m.codebook) else 0xff },
+        .{ "mtp window", if (config.mtp_expert_quant) |m| @backingInt(m.window) else 0xff },  .{ "mtp table", if (config.mtp_expert_quant) |m| m.table orelse 0xff else 0xff },
+        .{ "mtp rate", if (config.mtp_expert_quant) |m| m.rate.n else 0 },                    .{ "mtp tile order", if (config.mtp_expert_quant) |m| @backingInt(m.tile_order) else 0xff },
     }) |f| d.addInt(f[0], f[1]);
+    if (config.loop.active) {
+        d.addInt("loop active", 1);
+        d.addInt("loop depth", config.loop.depth);
+        d.addInt("loop trained", config.loop.trained_passes);
+        d.addInt("loop cd omega", @as(u32, @bitCast(config.loop.cd_omega)));
+        d.addInt("loop cd ref", @backingInt(config.loop.cd_ref));
+        if (config.loop.spec.dir) |ldir| d.add("loop dir", ldir);
+    }
     @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
     return d.hex();
 }

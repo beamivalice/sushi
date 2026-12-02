@@ -193,6 +193,45 @@ const DrySlot = struct {
                 },
             }
         }
+        // Seed extra-pass GDN & QSA slots when loop is active so dry probes measure the exact looped arena peak.
+        if (xfm.arch_state.qwen4.loop) |lp| if (lp.isActive()) {
+            const qsa_st = @import("qwen4_qsa_state.zig");
+            const cs: usize = @min(@as(usize, lp.meta.core_start), n_layers);
+            const ce: usize = @min(@as(usize, lp.meta.core_end), n_layers);
+            for (cs..ce) |li| {
+                const le = qsa_st.loopExtraOf(&sl.entries[li]) orelse continue;
+                switch (ml[li].attn) {
+                    .full => |*fa| {
+                        if (le.extra_kv) |*ekv| {
+                            ekv.step = n;
+                            for (ekv.entries) |*ke| ke.offset = n;
+                        }
+                        if (fa.idx_qk_w.ctx != null and idx_hd > 0) {
+                            for (le.extra_ssm) |*xe| {
+                                const qa = qsa_st.qsaAccel(xe);
+                                xe.qsa_ratio = qsa_ratio;
+                                xe.qsa_hist_rows = @intCast(n);
+                                if (qsa_keep > 0) try reslice3(qa.key_buf.array, &xe.aux_state, qsa_keep, 1, s);
+                                qa.key_rows = qsa_keep;
+                                if (nb > 0) try reslice3(qa.pooled_buf.array, &xe.qsa_pooled, nb, 1, s);
+                                qa.pooled_blocks = nb;
+                                if (qa.score_buf.array.ctx != null and nb > 0) {
+                                    try reslice4(qa.score_buf.array, &qa.score_bank, nb, 3, s);
+                                    qa.score_blocks = nb;
+                                }
+                            }
+                        }
+                    },
+                    .linear => if (n > 0) {
+                        for (le.extra_ssm) |*xe| {
+                            xe.initialized = true;
+                            xe.conv_state = try sliceAs(xe.conv_fixed[0].?, &.{ 1, km1, conv_dim }, s);
+                            xe.ssm_state = try sliceAs(xe.ssm_fixed[0].?, &.{ 1, hv, dv, dk }, s);
+                        }
+                    },
+                }
+            }
+        };
         if (sl.head) |h| {
             if (n > 0) {
                 const hl = @max(n, 1);
@@ -699,6 +738,10 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
         const kb: c_int = @intCast(cfg.indexer_budget / cfg.indexer_compress_ratio);
         try @import("qwen4_qsa_select.zig").makeSelectAhead(s, kb);
     }
+    // Warm every Cooler-native loop PSO before `core.seal()` so looped forwards compile `0` late pipelines.
+    if (xfm.arch_state.qwen4.loop) |lp| if (lp.isActive()) {
+        try lp.warmPipelines(s, if (xfm.arch_state.qwen4.stream_f32) .float32 else .bfloat16);
+    };
     try @import("../moe_router.zig").prepareSharedCache(s, cfg.router_scaling_factor);
     if (xfm.arch_state.qwen4.mtp != null) {
         const seen_penalty = @import("../seen_penalty.zig");
@@ -1408,6 +1451,9 @@ pub const EnvelopeKeyInput = struct {
     num_experts_per_tok: u32 = 0,
     partial_rotary_bits: u32 = 0,
     layer_types_hash: [16]u8 = @splat('0'),
+    loop_active: bool = false,
+    loop_depth: u32 = 1,
+    loop_digest: u64 = 0,
 };
 
 fn layerTypesHash(xfm: *const Trunk) [16]u8 {
@@ -1487,6 +1533,10 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("top k", in.num_experts_per_tok);
     d.addInt("partial rotary", in.partial_rotary_bits);
     d.add("layer types", &in.layer_types_hash);
+    if (in.loop_active) {
+        d.addInt("loop depth", in.loop_depth);
+        d.addInt("loop digest", in.loop_digest);
+    }
     return d.final();
 }
 
@@ -1541,8 +1591,8 @@ pub fn envelopeKeyFor(
         .has_suppress = has_suppress,
         .ids_cap = @intCast(@max(prefill_plan.widestPrefillWidth(cfg), 8192)),
         .logits_rows = @intCast(@max(if (has_mtp) mtp_mod.MAX_DEPTH + 1 else 1, @max(joined, final_span))),
-        .gdn_state_dtype = @bitCast(@intFromEnum(cfg.gdnStateDtype())),
-        .gdn_gate_dtype = @bitCast(@intFromEnum(cfg.gdnGateDtype())),
+        .gdn_state_dtype = @bitCast(@backingInt(cfg.gdnStateDtype())),
+        .gdn_gate_dtype = @bitCast(@backingInt(cfg.gdnGateDtype())),
         .yarn_active = xfm.yarnActive(),
         .indexer_compress_ratio = cfg.indexer_compress_ratio,
         .indexer_n_heads = cfg.indexer_n_heads,
@@ -1578,6 +1628,9 @@ pub fn envelopeKeyFor(
         .num_experts_per_tok = cfg.num_experts_per_tok,
         .partial_rotary_bits = @bitCast(cfg.partial_rotary_factor),
         .layer_types_hash = layerTypesHash(xfm),
+        .loop_active = if (xfm.arch_state.qwen4.loop) |lp| lp.isActive() else false,
+        .loop_depth = if (xfm.arch_state.qwen4.loop) |lp| lp.depth else 1,
+        .loop_digest = if (xfm.arch_state.qwen4.loop) |lp| lp.digest else 0,
     });
 }
 

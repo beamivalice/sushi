@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const loop_ops = @import("../tensor/loop_ops.zig");
 const trunk_mod = @import("../trunk.zig");
 const kv_quant = @import("../kv_quant.zig");
 const moe_gqmv = @import("../moe_gqmv.zig");
@@ -442,3 +443,146 @@ pub const Qwen4AttnProf = struct {
         layers = 0;
     }
 };
+
+// ── Cooler-native looped reasoning GPU LoRA views (Tier-0 leaf, zero sibling imports) ──
+
+/// One pre-folded BF16/F16 LoRA pair (`scale = 1.0`, `.sushi` rounding) on GPU.
+/// For shared-input stacked targets, `a_t` is null and `r_off` indexes into the group's stacked `mid`.
+pub const LoraGpuPair = struct {
+    a_t: mlx.mlx_array = .{ .ctx = null },
+    b: mlx.mlx_array = .{ .ctx = null },
+    rank: c_int = 0,
+    r_off: c_int = 0,
+
+    pub fn present(self: LoraGpuPair) bool {
+        return self.b.ctx != null and self.rank > 0;
+    }
+
+    pub fn deinit(self: *LoraGpuPair) void {
+        if (self.a_t.ctx != null) _ = mlx.mlx_array_free(self.a_t);
+        if (self.b.ctx != null) _ = mlx.mlx_array_free(self.b);
+        self.* = .{};
+    }
+};
+
+/// All 13 pre-folded LoRA targets for one physical layer at one core pass or coda position,
+/// with shared-input down-projections pre-stacked into ONE `a_t` per input (`attn_in` / `ffn_in`).
+pub const LayerLoraGpu = struct {
+    gdn_in_a_t: mlx.mlx_array = .{ .ctx = null },
+    gdn_qkv: LoraGpuPair = .{},
+    gdn_z: LoraGpuPair = .{},
+    gdn_a: LoraGpuPair = .{},
+    gdn_b: LoraGpuPair = .{},
+    gdn_out: LoraGpuPair = .{},
+
+    attn_in_a_t: mlx.mlx_array = .{ .ctx = null },
+    attn_q: LoraGpuPair = .{},
+    attn_k: LoraGpuPair = .{},
+    attn_v: LoraGpuPair = .{},
+    attn_o: LoraGpuPair = .{},
+
+    moe_in_a_t: mlx.mlx_array = .{ .ctx = null },
+    moe_gate: LoraGpuPair = .{},
+    shared_gate: LoraGpuPair = .{},
+    shared_up: LoraGpuPair = .{},
+    shared_down: LoraGpuPair = .{},
+
+    pub fn hasGdnIn(self: *const LayerLoraGpu) bool {
+        return self.gdn_in_a_t.ctx != null;
+    }
+
+    pub fn hasAttnIn(self: *const LayerLoraGpu) bool {
+        return self.attn_in_a_t.ctx != null;
+    }
+
+    pub fn hasMoeIn(self: *const LayerLoraGpu) bool {
+        return self.moe_in_a_t.ctx != null;
+    }
+
+    pub fn hasSharedMoe(self: *const LayerLoraGpu) bool {
+        return self.shared_gate.present() or self.shared_up.present() or self.shared_down.present();
+    }
+
+    pub fn hasAnyMoe(self: *const LayerLoraGpu) bool {
+        return self.moe_gate.present() or self.hasSharedMoe();
+    }
+
+    pub fn deinit(self: *LayerLoraGpu) void {
+        inline for (.{ &self.gdn_in_a_t, &self.attn_in_a_t, &self.moe_in_a_t }) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
+            a.* = .{ .ctx = null };
+        }
+        inline for (.{
+            &self.gdn_qkv,     &self.gdn_z,     &self.gdn_a,       &self.gdn_b,  &self.gdn_out,
+            &self.attn_q,      &self.attn_k,    &self.attn_v,      &self.attn_o, &self.moe_gate,
+            &self.shared_gate, &self.shared_up, &self.shared_down,
+        }) |p| p.deinit();
+    }
+};
+
+/// Runs ONE stacked `loraDown` on 2D `[M, D]` or 3D `[B, L, D]` input `x` -> `[M, r_sum]` F32.
+pub fn computeStackedMid(s: mlx.mlx_stream, x: mlx.mlx_array, stacked_a_t: mlx.mlx_array) !mlx.mlx_array {
+    const xsh = mlx.getShape(x);
+    if (xsh.len == 2) return loop_ops.loraDown(s, x, stacked_a_t);
+    if (xsh.len != 3) return error.TensorShape;
+    var x2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x2);
+    try mlx.check(mlx.mlx_reshape(&x2, x, &[_]c_int{ xsh[0] * xsh[1], xsh[2] }, 2, s));
+    return loop_ops.loraDown(s, x2, stacked_a_t);
+}
+
+/// Applies one member target from a stacked `mid_full: [M, r_sum]` in place onto `base.*` (`[B, L, out]` or `[M, out]`).
+pub fn applyStackedMidUpInto(s: mlx.mlx_stream, base: *mlx.mlx_array, mid_full: mlx.mlx_array, pair: LoraGpuPair) !void {
+    if (!pair.present()) return;
+    const bsh = mlx.getShape(base.*);
+    const orig_ndim = bsh.len;
+    if (orig_ndim < 2 or orig_ndim > 3) return error.TensorShape;
+    var orig_shape: [3]c_int = @splat(0);
+    for (bsh, 0..) |d, i| orig_shape[i] = d;
+    const rows: c_int = if (orig_ndim == 3) orig_shape[0] * orig_shape[1] else orig_shape[0];
+    const out_dim: c_int = orig_shape[orig_ndim - 1];
+
+    const msh = mlx.getShape(mid_full);
+    var mid_slice = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mid_slice);
+    if (pair.r_off == 0 and pair.rank == msh[1]) {
+        try mlx.check(mlx.mlx_array_set(&mid_slice, mid_full));
+    } else {
+        try mlx.check(mlx.mlx_slice(&mid_slice, mid_full, &[_]c_int{ 0, pair.r_off }, 2, &[_]c_int{ rows, pair.r_off + pair.rank }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    }
+
+    var b2 = base.*;
+    base.* = .{ .ctx = null };
+    var b2_live = true;
+    errdefer if (b2_live and b2.ctx != null) {
+        _ = mlx.mlx_array_free(b2);
+    };
+    if (orig_ndim == 3) {
+        var reshaped = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&reshaped, b2, &[_]c_int{ rows, out_dim }, 2, s));
+        _ = mlx.mlx_array_free(b2);
+        b2 = reshaped;
+    }
+    const updated_2d = try loop_ops.loraUpAddInto(s, b2, mid_slice, pair.b, 1.0, .sushi, null);
+    _ = mlx.mlx_array_free(b2);
+    b2_live = false;
+    errdefer _ = mlx.mlx_array_free(updated_2d);
+    if (orig_ndim == 3) {
+        var out3 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&out3, updated_2d, &orig_shape, 3, s));
+        _ = mlx.mlx_array_free(updated_2d);
+        base.* = out3;
+    } else {
+        base.* = updated_2d;
+    }
+}
+
+/// Applies one standalone LoRA pair (`gdn_out`, `attn_o`, `shared_down`) in place onto `base.*` (`[B, L, out]` or `[M, out]`).
+pub fn applyStandaloneLoraInto(s: mlx.mlx_stream, base: *mlx.mlx_array, x: mlx.mlx_array, pair: LoraGpuPair) !void {
+    if (!pair.present()) return;
+    const mid = try computeStackedMid(s, x, pair.a_t);
+    defer _ = mlx.mlx_array_free(mid);
+    var p = pair;
+    p.r_off = 0;
+    try applyStackedMidUpInto(s, base, mid, p);
+}

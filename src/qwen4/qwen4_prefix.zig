@@ -101,21 +101,52 @@ pub fn bindRows(xfm: *trunk_mod.Trunk, ctx: *const trunk_mod.ForwardCtx, end: us
     try @import("qwen4_store.zig").reserveFor(xfm, ctx.cache, ctx.ssm_entries, end, null);
 }
 
-/// The SSD namespace of a streamed load whose picks depend on what the cache held (`--expert-pick-tolerance`,
-/// `--expert-cache-bias`): the config's tag and each non-zero setting, so no exact boot reads its states. Null keeps
-/// the config's tag.
-pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, model_dir: []const u8, xfm: *trunk_mod.Trunk) !?[]u8 {
-    _ = model_dir;
-    const engine = xfm.expert_stream orelse return null;
-    return layoutKey(allocator, config.cacheLayoutNamespace() orelse "", @import("../expert_plan.zig").pick_tolerance, engine.cache_bias);
+/// Captures a checkpoint including extra-pass GDN + QSA KV/history states when loop is active (`T >= 2`);
+/// returns null when loop is off (`T = 1`) so the stock capture path stays 100% untouched.
+pub fn captureCheckpoint(
+    allocator: std.mem.Allocator,
+    xfm: *trunk_mod.Trunk,
+    ctx: *const trunk_mod.ForwardCtx,
+    pos: usize,
+    _: bool,
+) !?trunk_mod.SSMCheckpoint {
+    const lp = xfm.arch_state.qwen4.loop orelse return null;
+    if (!lp.isActive()) return null;
+    const entries = ctx.ssm_entries orelse return null;
+    var cp = try trunk_mod.captureSsmCheckpoint(allocator, entries, pos, xfm.s);
+    errdefer cp.deinit(allocator);
+    try qsa_state.attachLoopExtraToCheckpoint(&cp, entries, xfm.s);
+    return cp;
 }
 
-fn layoutKey(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: f32, cache_bias: f32) !?[]u8 {
-    if (!(pick_tolerance > 0) and !(cache_bias > 0)) return null;
+/// Identifies an active loop configuration for SSD prefix-cache namespace isolation so `T = 1`,
+/// `T = 2`, `T = 3`, and distinct adapters never collide on disk.
+pub const LoopKey = struct {
+    depth: u32,
+    digest: u64,
+};
+
+/// The SSD namespace of a load whose state depends on expert-cache picks (`--expert-pick-tolerance`,
+/// `--expert-cache-bias`) or an active loop adapter (`LoopKey{ depth, digest }`): returns null when
+/// none of those are active so stock `T = 1` keeps its exact namespace tag.
+pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, model_dir: []const u8, xfm: *trunk_mod.Trunk) !?[]u8 {
+    _ = model_dir;
+    const loop_key: ?LoopKey = if (xfm.arch_state.qwen4.loop) |lp|
+        (if (lp.isActive()) LoopKey{ .depth = lp.depth, .digest = lp.digest } else null)
+    else
+        null;
+    const pick_tolerance: f32 = if (xfm.expert_stream != null) @import("../expert_plan.zig").pick_tolerance else 0;
+    const cache_bias: f32 = if (xfm.expert_stream) |e| e.cache_bias else 0;
+    return layoutKey(allocator, config.cacheLayoutNamespace() orelse "", pick_tolerance, cache_bias, loop_key);
+}
+
+pub fn layoutKey(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: f32, cache_bias: f32, loop_key: ?LoopKey) !?[]u8 {
+    if (!(pick_tolerance > 0) and !(cache_bias > 0) and loop_key == null) return null;
     var key = std.ArrayList(u8).empty;
     errdefer key.deinit(allocator);
     try key.appendSlice(allocator, tag);
     if (pick_tolerance > 0) try key.print(allocator, "-pick{x:0>8}", .{@as(u32, @bitCast(pick_tolerance))});
     if (cache_bias > 0) try key.print(allocator, "-cbias{x:0>8}", .{@as(u32, @bitCast(cache_bias))});
+    if (loop_key) |lk| try key.print(allocator, "-loop-t{d}-{x:0>16}", .{ lk.depth, lk.digest });
     return try key.toOwnedSlice(allocator);
 }

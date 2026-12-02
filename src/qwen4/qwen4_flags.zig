@@ -1,10 +1,16 @@
 //! Flash-Next's launch face (the `flags` slot of `arch.zig`): the flags only it takes, with their help and boot lines.
+const std = @import("std");
 const model = @import("../model.zig");
 const arch_config = @import("../arch/config.zig");
 const flags = @import("../arch/flags.zig");
+const cooler_side = @import("../cooler_side.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const trunk = @import("../trunk.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
+const qwen4_loop = @import("qwen4_loop.zig");
+
+/// Flash-Next (`qwen4_exp`) accepts `--loop*` launch flags via the arch-flags capability seam.
+pub const supports_loop = true;
 
 pub const options = [_]flags.Option{
     .{ .name = "--mtp-head-kv-quant", .takes_value = false, .apply = setMtpHeadKvQuant, .boot_line = mtpHeadKvLine },
@@ -85,11 +91,73 @@ fn qwenGdnLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]co
     return "GDN state: bf16 between tokens (--qwen-gdn 16; f32 is the default; the decay gate is f32 either way)";
 }
 
+/// Formats the `[qwen4] loop:` boot log line for a Flash-Next load; returns null for any non-Qwen4 config
+/// or whenever looping is off.
+pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, meta_opt: ?qwen4_loop.Meta, buf: []u8) ?[]const u8 {
+    if (!arch_config.isOf(config, "qwen4") or !use.loop.isRequested()) return null;
+    const mt = meta_opt orelse return null;
+    const eff_depth = use.loop.effectiveDepth(mt.num_passes, false);
+    const eff_omega = mt.effectiveCdOmega(use.loop, eff_depth);
+    const eff_ref = mt.effectiveCdRef(use.loop);
+    return std.fmt.bufPrint(
+        buf,
+        "[qwen4] loop: layers {d}..{d} run {d} pass(es) ({d} trained, mixers={d} {s}, s_hat={s}, cd={d:.3}/{s}/{s})",
+        .{
+            mt.core_start,
+            mt.core_end - 1,
+            eff_depth,
+            mt.num_passes,
+            mt.mixer_layers_len,
+            @tagName(mt.mixer_source),
+            @tagName(mt.s_hat_mode),
+            eff_omega,
+            @tagName(eff_ref),
+            @tagName(mt.loop_cd_rms_mode),
+        },
+    ) catch null;
+}
+
+/// Launch-flag refusals specific to Flash-Next (invalid `--loop*` combos, `--loop` off Sushi Cooler or with DFlash2).
+pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
+    if (qwen4_loop.refusal(use.loop, null, config.num_hidden_layers)) |why| return why;
+    if (use.loop.isRequested()) {
+        if (use.drafter) return "--loop cannot be combined with --drafter on qwen4_exp (DFlash2 runs on MLX only)";
+        if ((config.tp.size orelse 1) > 1) return "--loop is not supported with tensor parallelism (--tp) on qwen4_exp yet; drop --loop or --tp";
+        switch (cooler_side.sideOf(config)) {
+            .mlx_by_flag => return "--loop requires Sushi Cooler on qwen4_exp: drop --qwen-mlx-engine or drop --loop",
+            .mlx_by_setting => return "--loop requires Sushi Cooler on qwen4_exp: enable qwen_cooler in model-settings.json or drop --loop",
+            .mlx_gap => return "--loop requires Sushi Cooler on qwen4_exp (STQ packs and the BF16 checkpoint only); drop --loop",
+            .engine, .mlx_in_test, .mlx_no_engine => {},
+        }
+    }
+    return null;
+}
+
 test "qwen4 flags: a Cooler load refuses DFlash2 by name; a load on MLX takes it" {
-    const std = @import("std");
-    var c: model.ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true }};
+    var c: model.ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true } };
     try std.testing.expect(flags.archFlagRefusal(&c, .{}) == null);
     try std.testing.expectEqualStrings("--drafter is not served on Sushi Cooler: DFlash2 runs on MLX only; drop the flag, or pass --qwen-mlx-engine", flags.archFlagRefusal(&c, .{ .drafter = true }).?);
     c.cooler.ask = .flag;
     try std.testing.expect(flags.archFlagRefusal(&c, .{ .drafter = true }) == null);
+}
+
+test "qwen4 flags: loop flags accepted on Cooler, refused on MLX engine/gap and on invalid combinations" {
+    var c: model.ModelConfig = .{ .model_type = "qwen4_exp", .num_hidden_layers = 48, .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true } };
+    try std.testing.expect(flags.supportsLoop(&c));
+    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{} }) == null);
+    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }) == null);
+    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true, .dir = "/tmp/loop", .depth = 3, .cd_omega = 0.25, .cd_ref = .first, .cd_ref_given = true } }) == null);
+    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .no_loop = true } }) == null);
+    // Invalid combos refused by name.
+    try std.testing.expectEqualStrings("--loopcd-omega and --loopcd-ref need --loop", flags.archFlagRefusal(&c, .{ .loop = .{ .cd_omega = 0.25 } }).?);
+    try std.testing.expectEqualStrings("--loop-depth >= 2 cannot be combined with --no-loop or --loop off", flags.archFlagRefusal(&c, .{ .loop = .{ .no_loop = true, .depth = 3 } }).?);
+    try std.testing.expectEqualStrings("--loopcd-omega acts between passes: it needs --loop-depth 2 or more", flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true, .depth = 1, .cd_omega = 0.25 } }).?);
+    // MLX opt-out and non-Cooler gap refuse --loop.
+    c.cooler.ask = .flag;
+    try std.testing.expect(std.mem.indexOf(u8, flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }).?, "--qwen-mlx-engine") != null);
+    c.cooler.ask = .setting;
+    try std.testing.expect(std.mem.indexOf(u8, flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }).?, "qwen_cooler") != null);
+    c.cooler.ask = .none;
+    c.expert_layout = .mxfp4_split;
+    try std.testing.expect(std.mem.indexOf(u8, flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }).?, "Sushi Cooler") != null);
 }
