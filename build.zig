@@ -706,7 +706,7 @@ const test_domains = [_]TestDomain{
             .{ .name = "test-kernels-route", .files = &.{"tensor/route_test"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 4, .weight = 38 },
         },
     },
-    .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 8, .run_gib = 2, .weight = 10, .folders = &.{"scheduler"}, .files = &.{
+    .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 10, .run_gib = 2, .weight = 10, .folders = &.{"scheduler"}, .files = &.{
         "arm_trial",     "degenerate",   "dflash",             "dflash_round",   "drafter_round", "forward_diag", "generate",       "group_sched", "hc_prefill",   "kv_cache",
         "kv_quant",      "mtp",                "mtp_plan",     "mtp_policy",     "mtp_round",    "mtp_tick",
         "prefill_job",   "prefill_plan", "restore_dump",       "row_store",    "sampler",        "scheduler",      "slot_admission", "slot_outcome",

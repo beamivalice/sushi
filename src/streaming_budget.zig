@@ -1923,6 +1923,10 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
 }
 
 test "solveMemoryBudgetForPack: streamed Hy4 fills slabs in place with zero fill peak, matching resident warm floor, and billing capture workspace" {
+    if (comptime !@hasField(@import("arch/registry.zig").Tag, "hy4flash")) {
+        test_note.notePartSkipped("hy4flash: not in this build (-Darchs)");
+        return error.SkipZigTest;
+    }
     try test_note.needArchs(&.{"hy4flash"});
     const own = try arch_config.releaseOwn("hy4flash") orelse return error.SkipZigTest;
     const GiB: u64 = 1 << 30;

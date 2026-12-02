@@ -2401,6 +2401,7 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
     defer t.allocator.free(qwen4_path);
 
     var step5_entry: LoadedModel = .{
+        .allocator = t.allocator,
         .id = "step5-bf16",
         .path = step5_path,
         .bytes_on_disk = 1 << 30,

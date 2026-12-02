@@ -1569,7 +1569,8 @@ test "live entry protection and retained token accounting handle more than 64 di
     defer model.prefix_cache.?.deinit();
 
     var live_tokens: [N_LIVE][20]u32 = undefined;
-    var live_slots: [N_LIVE]Slot = undefined;
+    const live_slots = try a.alloc(Slot, N_LIVE);
+    defer a.free(live_slots);
     var sch = submitTestScheduler(a, 8);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
