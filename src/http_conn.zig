@@ -864,6 +864,38 @@ pub const RawRequest = struct {
     end: usize,
 };
 
+/// One validated request head stored in a caller-owned `MAX_HEAD_BYTES` buffer:
+/// `head()` is `buf[0..header_end]`, and `leftover()` is any body or pipelined
+/// bytes already pulled into `buf[header_end..total_read]`.
+pub const RequestHead = struct {
+    buf: *[MAX_HEAD_BYTES]u8,
+    header_end: usize,
+    total_read: usize,
+
+    pub fn head(self: RequestHead) []const u8 {
+        return self.buf[0..self.header_end];
+    }
+
+    pub fn leftover(self: RequestHead) []const u8 {
+        return self.buf[self.header_end..self.total_read];
+    }
+};
+
+/// What reading a request head came to; only `.head` proceeds to auth and body reading.
+pub const ReadHeadOutcome = union(enum) {
+    head: RequestHead,
+    /// Nothing came within the read limit: the connection closes bare.
+    stalled,
+    /// The client closed before its head ended.
+    closed,
+    /// The head ran past `MAX_HEAD_BYTES`: answered 431.
+    head_too_large,
+    /// The head failed RFC 9112 grammar validation: answered 400 and closed.
+    bad_framing,
+    /// A shutdown ended the read: a request whose line arrived got the shutdown error.
+    shutdown,
+};
+
 /// What reading one request came to; only `.request` is routed.
 pub const ReadOutcome = union(enum) {
     request: RawRequest,
@@ -980,11 +1012,10 @@ fn answerExpect(allocator: std.mem.Allocator, stream: *Conn, head: []const u8) !
 
 /// A shutdown ended a request's read: one whose request line arrived gets the shutdown error, an idle connection
 /// nothing.
-fn refuseAtShutdown(allocator: std.mem.Allocator, stream: *Conn, head: []const u8) !ReadOutcome {
-    if (std.mem.indexOf(u8, head, "\r\n") == null) return .shutdown;
+fn refuseAtShutdown(allocator: std.mem.Allocator, stream: *Conn, head: []const u8) !void {
+    if (std.mem.indexOf(u8, head, "\r\n") == null) return;
     noteRequestLine(stream, head);
     try sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503);
-    return .shutdown;
 }
 
 /// Reads a chunked body after `head` (the request line and headers through the blank line); `leftover` is what
@@ -1044,7 +1075,10 @@ fn readChunkedRequest(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64
         const n = stream.read(&buf, left) catch |err| {
             out.deinit(allocator);
             return switch (err) {
-                error.Shutdown => refuseAtShutdown(allocator, stream, head),
+                error.Shutdown => {
+                    try refuseAtShutdown(allocator, stream, head);
+                    return .shutdown;
+                },
                 error.ReadStalled => .stalled,
                 else => err,
             };
@@ -1057,11 +1091,12 @@ fn readChunkedRequest(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64
     }
 }
 
-/// Reads one request: the head (up to `MAX_HEAD_BYTES`), then its `Content-Length` or chunked body, whole. Sets
-/// `Conn.api` from the head before it can send anything, so every error of the request takes its API's envelope.
-pub fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64) !ReadOutcome {
+/// Phase 1 of request reading: reads and validates only the HTTP request line + headers into `hdr_buf`
+/// (up to `MAX_HEAD_BYTES`, zero heap allocation for the request itself). Sets `Conn.api`, `Conn.head_only`,
+/// and `Conn.cors_restricted` from the request line before any error can be sent, so callers can enforce
+/// CORS preflight and API-key authentication before allocating or reading any request body.
+pub fn readHeadWithin(allocator: std.mem.Allocator, stream: *Conn, hdr_buf: *[MAX_HEAD_BYTES]u8, limit_ms: i64) !ReadHeadOutcome {
     const head_deadline = nowMsMonotonic(stream.io) +| limit_ms;
-    var hdr_buf: [MAX_HEAD_BYTES]u8 = undefined;
     var total_read: usize = 0;
     const header_end_pos = while (total_read < hdr_buf.len) {
         const left = head_deadline -| nowMsMonotonic(stream.io);
@@ -1069,7 +1104,8 @@ pub fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: 
         const n = stream.read(hdr_buf[total_read..], left) catch |err| switch (err) {
             error.Shutdown => {
                 total_read += stream.readArrived(hdr_buf[total_read..]);
-                return refuseAtShutdown(allocator, stream, hdr_buf[0..total_read]);
+                try refuseAtShutdown(allocator, stream, hdr_buf[0..total_read]);
+                return .shutdown;
             },
             error.ReadStalled => return .stalled,
             else => return err,
@@ -1089,6 +1125,16 @@ pub fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: 
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "The request head is malformed: a request line, a field line or a line end the HTTP/1.1 grammar does not allow", 400);
         return .bad_framing;
     };
+    return .{ .head = .{ .buf = hdr_buf, .header_end = header_end_pos, .total_read = total_read } };
+}
+
+/// Phase 2 of request reading: parses body framing (`Content-Length` or `Transfer-Encoding: chunked`)
+/// from a validated `req_head`, enforces `max_request_bytes`, answers `Expect: 100-continue`, and
+/// reads the complete request body within `limit_ms`.
+pub fn readBodyWithin(allocator: std.mem.Allocator, stream: *Conn, req_head: RequestHead, limit_ms: i64) !ReadOutcome {
+    const head = req_head.head();
+    const header_end_pos = req_head.header_end;
+    const total_read = req_head.total_read;
     const max_request_bytes = server_state.max_request_bytes.load(.monotonic);
 
     const length = switch (http_head.framing(head) catch |err| switch (err) {
@@ -1109,7 +1155,7 @@ pub fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: 
                 try sendErrorResponse(allocator, stream, "413 Payload Too Large", "invalid_request_error", msg, 413);
                 return .refused;
             }
-            return readChunkedRequest(allocator, stream, limit_ms, head, hdr_buf[header_end_pos..total_read], max_request_bytes);
+            return readChunkedRequest(allocator, stream, limit_ms, head, req_head.leftover(), max_request_bytes);
         },
         .length => |n| n,
     };
@@ -1125,14 +1171,17 @@ pub fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: 
     const buf = try allocator.alloc(u8, @max(total_size, total_read));
     var whole = false;
     defer if (!whole) allocator.free(buf);
-    var got = seedRequestBuf(buf, hdr_buf[0..total_read]);
+    var got = seedRequestBuf(buf, req_head.buf[0..total_read]);
     if (got < total_size and !try answerExpect(allocator, stream, head)) return .refused;
     const body_deadline = nowMsMonotonic(stream.io) +| limit_ms;
     while (got < total_size) {
         const left = body_deadline -| nowMsMonotonic(stream.io);
         if (left <= 0) return .stalled;
         const n = stream.read(buf[got..total_size], left) catch |err| switch (err) {
-            error.Shutdown => return refuseAtShutdown(allocator, stream, head),
+            error.Shutdown => {
+                try refuseAtShutdown(allocator, stream, head);
+                return .shutdown;
+            },
             error.ReadStalled => return .stalled,
             else => return err,
         };
@@ -1141,6 +1190,21 @@ pub fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: 
     }
     whole = true;
     return .{ .request = .{ .buf = buf, .header_end = header_end_pos, .end = total_size } };
+}
+
+/// Reads one request: the head (up to `MAX_HEAD_BYTES`), then its `Content-Length` or chunked body, whole. Sets
+/// `Conn.api` from the head before it can send anything, so every error of the request takes its API's envelope.
+pub fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64) !ReadOutcome {
+    var hdr_buf: [MAX_HEAD_BYTES]u8 = undefined;
+    const req_head = switch (try readHeadWithin(allocator, stream, &hdr_buf, limit_ms)) {
+        .head => |h| h,
+        .stalled => return .stalled,
+        .closed => return .closed,
+        .head_too_large => return .head_too_large,
+        .bad_framing => return .bad_framing,
+        .shutdown => return .shutdown,
+    };
+    return readBodyWithin(allocator, stream, req_head, limit_ms);
 }
 
 pub const isStatusRoute = http_routes.isStatusRoute;
@@ -2664,5 +2728,52 @@ test "L-25: CORS headers allow Anthropic and OpenAI SDK headers and DELETE on op
         const raw = readAllFromPair(sv[1], &buf);
         try t.expect(std.mem.indexOf(u8, raw, "Access-Control-Allow-Origin:") == null);
         try t.expect(std.mem.indexOf(u8, raw, "Access-Control-Allow-Headers:") == null);
+    }
+}
+
+test "M-48: readHeadWithin parses headers with zero heap allocation and defers body read to readBodyWithin" {
+    const t = std.testing;
+    // 1. Valid head with a multi-MB Content-Length and no body bytes sent: readHeadWithin
+    //    succeeds immediately under failing_allocator (zero heap allocations) without waiting for body bytes.
+    {
+        const sv = try widePair();
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+
+        const head_wire = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 33554432\r\n\r\n";
+        _ = std.c.send(sv[1], head_wire.ptr, head_wire.len, 0);
+
+        var hdr_buf: [MAX_HEAD_BYTES]u8 = undefined;
+        const out = try readHeadWithin(t.failing_allocator, &conn, &hdr_buf, 1000);
+        try t.expect(out == .head);
+        try t.expectEqualStrings(head_wire, out.head.head());
+        try t.expectEqual(@as(usize, 0), out.head.leftover().len);
+        try t.expectEqual(http.Api.anthropic, conn.api);
+    }
+
+    // 2. Head + partial/full body arriving in one write: readHeadWithin preserves leftover bytes
+    //    and readBodyWithin assembles the complete body (both Content-Length and chunked).
+    for ([_]struct { wire: []const u8, body: []const u8 }{
+        .{ .wire = "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 13\r\n\r\n{\"ok\":true,1}", .body = "{\"ok\":true,1}" },
+        .{ .wire = chunked_head ++ "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", .body = "hello world" },
+    }) |case| {
+        const sv = try widePair();
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+
+        _ = std.c.send(sv[1], case.wire.ptr, case.wire.len, 0);
+        var hdr_buf: [MAX_HEAD_BYTES]u8 = undefined;
+        const head_out = try readHeadWithin(t.failing_allocator, &conn, &hdr_buf, 1000);
+        try t.expect(head_out == .head);
+        try t.expect(head_out.head.leftover().len > 0);
+
+        const body_out = try readBodyWithin(t.allocator, &conn, head_out.head, 1000);
+        try t.expect(body_out == .request);
+        defer t.allocator.free(body_out.request.buf);
+        try t.expectEqualStrings(case.body, body_out.request.buf[body_out.request.header_end..body_out.request.end]);
     }
 }

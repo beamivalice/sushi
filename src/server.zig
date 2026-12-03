@@ -743,28 +743,18 @@ pub fn handleConnection(
     allocator: std.mem.Allocator,
     stream: *http_conn.Conn,
 ) !void {
-    // Plan 05: resolve which model this request targets. The registry was
-    // set up in `serve()`; per-POST routing happens after we read the body
-    // and parse out the optional `"model"` field. For Phase C we use the
-    // default model for everything (only one is loaded), but the plumbing
-    // is in place for Phase D's hot-load path.
-    const raw = switch (try http_conn.readRequestWithin(allocator, stream, http_conn.REQUEST_READ_LIMIT_MS)) {
-        .request => |r| r,
+    // Phase 1: read and validate the request line + headers into a bounded stack buffer
+    // BEFORE allocating or reading any request body, so CORS preflight and API-key
+    // authentication reject unauthorized requests immediately without buffering a body.
+    var hdr_buf: [http_conn.MAX_HEAD_BYTES]u8 = undefined;
+    const req_head = switch (try http_conn.readHeadWithin(allocator, stream, &hdr_buf, http_conn.REQUEST_READ_LIMIT_MS)) {
+        .head => |h| h,
         // Answered already, or dropped: nothing to route.
         else => return,
     };
-    defer allocator.free(raw.buf);
-    // A WebSocket frame sent with the upgrade is read before the socket.
-    stream.early = raw.buf[raw.end..];
-    const registry = server_state.global_registry orelse {
-        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
-        return;
-    };
-    const total_read = raw.end;
-    const header_end_pos = raw.header_end;
-    const request = raw.buf[0..total_read];
+    const head = req_head.head();
     // The reader checked the request line (`http_head.check`): it has a method and a target.
-    const line = http_head.requestLine(request[0..header_end_pos]);
+    const line = http_head.requestLine(head);
     const wire_method = line.method;
     // HEAD is the GET without its body.
     const is_head = std.mem.eql(u8, wire_method, "HEAD");
@@ -773,10 +763,7 @@ pub fn handleConnection(
     const raw_path = line.target;
     // Strip query string for route matching (e.g. /v1/messages?beta=true -> /v1/messages)
     const path = if (std.mem.indexOf(u8, raw_path, "?")) |qpos| raw_path[0..qpos] else raw_path;
-    const request_body = if (total_read > header_end_pos) request[header_end_pos..total_read] else "";
-    http.logHttpRequest(method, raw_path, request_body);
 
-    const headers = request[0..header_end_pos];
     const route = http_routes.find(path);
     stream.cors_restricted = if (route) |r| r.restrictsCors() else false;
     const is_options = std.mem.eql(u8, method, "OPTIONS");
@@ -784,30 +771,52 @@ pub fn handleConnection(
     const is_post = std.mem.eql(u8, method, "POST");
 
     // Handle CORS preflight cleanly ahead of auth/body/route dispatch: returns an empty 204
-    // (omitting wildcard CORS headers on restricted routes) and NEVER executes any handler.
+    // (omitting wildcard CORS headers on restricted routes) and NEVER executes any handler
+    // or buffers a request body.
     if (is_options) {
         log.debug("OPTIONS {s} -> 204\n", .{path});
         try http_conn.sendResponse(stream, "204 No Content", "text/plain", "");
         return;
     }
 
-    // ── API-key auth gate. When --api-key is set, every NON-LOOPBACK request
-    //    requires the key (the OpenAI/Anthropic APIs AND the metrics feed) —
-    //    EXCEPT `/health`, CORS preflight and the chat page (it holds no data and asks for the key itself),
+    // ── API-key auth gate (runs BEFORE allocating or reading the request body).
+    //    When --api-key is set, every NON-LOOPBACK request requires the key (the
+    //    OpenAI/Anthropic/Gemini APIs AND the metrics feed) — EXCEPT `/health`, CORS
+    //    preflight and the chat page (it holds no data and asks for the key itself),
     //    which load balancers and browsers must reach unauthenticated. Loopback is
-    //    trusted (the local app connects via 127.0.0.1), so it's exempt: the app
-    //    + a local browser never need credentials, and the key protects network
-    //    exposure. Browser-facing pages get a `WWW-Authenticate: Basic`
-    //    challenge so a browser prompts for the key; API clients
-    //    pass Bearer / x-api-key. null key ⇒ fully open. See `apiKeyAuthorized`.
+    //    trusted (the local app connects via 127.0.0.1), so it's exempt unless
+    //    `--api-key-strict` is set. On failure, return 401 and let the connection
+    //    close immediately without allocating or draining any declared body.
     if (http_conn.apiKeyGateApplies(server_state.g_api_key != null, server_state.g_api_key_strict, http_conn.peerIsLoopback(stream)) and
         !(is_get and route != null and route.?.auth_exempt_get) and
-        !http_conn.apiKeyAuthorized(headers, raw_path))
+        !http_conn.apiKeyAuthorized(head, raw_path))
     {
         log.debug("{s} {s} -> 401 (missing/invalid API key)\n", .{ method, path });
         try http_conn.sendUnauthorized(allocator, stream);
         return;
     }
+
+    const registry = server_state.global_registry orelse {
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        return;
+    };
+
+    // Phase 2: caller is authorized (or peer/route is exempt) — read the full request body.
+    const raw = switch (try http_conn.readBodyWithin(allocator, stream, req_head, http_conn.REQUEST_READ_LIMIT_MS)) {
+        .request => |r| r,
+        // Answered already, or dropped: nothing to route.
+        else => return,
+    };
+    defer allocator.free(raw.buf);
+    // A WebSocket frame sent with the upgrade is read before the socket.
+    stream.early = raw.buf[raw.end..];
+
+    const total_read = raw.end;
+    const header_end_pos = raw.header_end;
+    const request = raw.buf[0..total_read];
+    const headers = request[0..header_end_pos];
+    const request_body = if (total_read > header_end_pos) request[header_end_pos..total_read] else "";
+    http.logHttpRequest(method, raw_path, request_body);
 
     if (route) |r| {
         if (!http_routes.methodAllowed(r.allow, wire_method)) {
