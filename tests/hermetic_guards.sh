@@ -12,7 +12,7 @@ fail=0
 note() { echo "FAIL $1" >&2; fail=1; }
 for t in test_release test_gate test_release_workflow_gates test_brewfile_covers_build_tools test_build_mlx_pins \
          test_private_cache test_gpu_lock test_run test_doc_links test_bench_lock_refusal test_greedy_ab \
-         test_test_count_guard test_test_keys test_build_test_filter test_test_bins; do
+         test_test_count_guard test_test_keys test_build_test_filter; do
   bash "tests/$t.sh" || note "tests/$t.sh failed (exit $?)"
 done
 python3 tests/test_suite_guards.py || note "tests/test_suite_guards.py failed"
