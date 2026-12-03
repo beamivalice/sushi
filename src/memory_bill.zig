@@ -968,6 +968,10 @@ fn planWeightsAndExperts(
         else
             null;
         defer if (drop_set) |*d| d.deinit();
+        if (opts.drop_expert != 0 and drop_set == null) {
+            if (!report.mtp_on) arch_memory_bill.disableDrafter(config);
+            return false;
+        }
         if (drop_set) |*d| geometry.drop = d;
 
         const raw_split = try catalogResidentSplit(allocator, catalog, config, lay, true, mtp_on);

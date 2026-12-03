@@ -1034,3 +1034,25 @@ test "memory-bill: ambient serverDiskCacheGb and serverRamCacheTenths do not lea
     try testing.expectEqual(@as(?u32, null), server_state.serverDiskCacheGb());
     try testing.expectEqual(@as(?u32, 40), server_state.serverRamCacheTenths());
 }
+
+test "L-78: memory-bill --drop-expert returns built refusal in Report instead of error.ExpertDropListMissing" {
+    if (comptime !@hasField(arch_registry.Tag, "qwen4")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    const m_ultra = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try createStaticLedgerFixture(a, io, tmp.dir);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var report = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .vision_flag = false,
+        .drop_expert = 1,
+    }, m_ultra);
+    defer report.deinit(a);
+    try testing.expect(!report.fits);
+    const reason = report.refusal_reason orelse return error.TestExpectedRefusal;
+    try testing.expect(reason.len > 0);
+}

@@ -50,6 +50,55 @@ fn callPlace(msg: anytype, calls: anytype) usize {
     return place;
 }
 
+/// Linearizes tool-result ordering in O(C + |turn|) via a call-id hash index and stable counting sort,
+/// keeping every user message in place and preserving relative order for equal places.
+fn orderTurnLinear(alloc: std.mem.Allocator, turn: anytype, calls: anytype) !void {
+    const Msg = std.meta.Elem(@TypeOf(turn));
+    var map: std.StringHashMapUnmanaged(usize) = .empty;
+    defer map.deinit(alloc);
+    try map.ensureTotalCapacity(alloc, @intCast(calls.len));
+    for (calls, 0..) |call, idx| {
+        if (call.id.len > 0) map.putAssumeCapacity(call.id, idx);
+    }
+    if (map.count() == 0) return;
+
+    const counts = try alloc.alloc(usize, calls.len);
+    defer alloc.free(counts);
+    @memset(counts, 0);
+
+    var tool_count: usize = 0;
+    for (turn) |msg| {
+        if (!std.mem.eql(u8, msg.role, "tool")) continue;
+        const place = if (msg.tool_call_id) |id| (map.get(id) orelse 0) else 0;
+        counts[place] += 1;
+        tool_count += 1;
+    }
+    if (tool_count <= 1) return;
+
+    var sum: usize = 0;
+    for (counts) |*c| {
+        const n = c.*;
+        c.* = sum;
+        sum += n;
+    }
+
+    const sorted = try alloc.alloc(Msg, tool_count);
+    defer alloc.free(sorted);
+    for (turn) |msg| {
+        if (!std.mem.eql(u8, msg.role, "tool")) continue;
+        const place = if (msg.tool_call_id) |id| (map.get(id) orelse 0) else 0;
+        sorted[counts[place]] = msg;
+        counts[place] += 1;
+    }
+
+    var k: usize = 0;
+    for (turn) |*slot| {
+        if (!std.mem.eql(u8, slot.role, "tool")) continue;
+        slot.* = sorted[k];
+        k += 1;
+    }
+}
+
 /// Puts each user turn's tool results in the order of the calls they answer, in place, as the release's encoder does
 /// before it renders a prompt or collects an image (`sort_tool_results_by_call_order`). The prompt carries no call
 /// id, so the model reads a result as the answer of the call at its place. A turn is the user and tool messages in a
@@ -69,26 +118,32 @@ pub fn orderMessages(messages: anytype) void {
         }
         var end = i;
         while (end < messages.len and userSide(messages[end].role)) end += 1;
-        const known = if (calls) |made| for (made) |call| {
-            if (call.id.len > 0) break true;
-        } else false else false;
-        if (known) {
-            // An insertion sort over the places the tool messages hold: a turn has a handful.
+        if (calls) |made| {
             const turn = messages[i..end];
-            for (turn, 0..) |msg, at| {
-                if (!std.mem.eql(u8, msg.role, "tool")) continue;
-                const place = callPlace(msg, calls.?);
-                var hole = at;
-                var back = at;
-                while (back > 0) {
-                    back -= 1;
-                    if (!std.mem.eql(u8, turn[back].role, "tool")) continue;
-                    if (callPlace(turn[back], calls.?) <= place) break;
-                    turn[hole] = turn[back];
-                    hole = back;
+            var stack_buf: [4096]u8 = undefined;
+            var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+            orderTurnLinear(fba.allocator(), turn, made) catch orderTurnLinear(std.heap.page_allocator, turn, made) catch {
+                // OOM fallback: preserve exact ordering semantics in place without allocation.
+                const known = for (made) |call| {
+                    if (call.id.len > 0) break true;
+                } else false;
+                if (known) {
+                    for (turn, 0..) |msg, at| {
+                        if (!std.mem.eql(u8, msg.role, "tool")) continue;
+                        const place = callPlace(msg, made);
+                        var hole = at;
+                        var back = at;
+                        while (back > 0) {
+                            back -= 1;
+                            if (!std.mem.eql(u8, turn[back].role, "tool")) continue;
+                            if (callPlace(turn[back], made) <= place) break;
+                            turn[hole] = turn[back];
+                            hole = back;
+                        }
+                        turn[hole] = msg;
+                    }
                 }
-                turn[hole] = msg;
-            }
+            };
         }
         i = end;
     }
@@ -187,6 +242,48 @@ test "orderMessages: a user message keeps its place, a result of no known call s
     };
     orderMessages(@as([]OrderMsg, &msgs));
     try expectOrder(&.{ "calls", "stale", "also", "none", "A", "B" }, &msgs);
+}
+
+test "M-86: orderMessages linearizes large turns while keeping user positions, last duplicate call id, and stability" {
+    const a = std.testing.allocator;
+    const n: usize = 512;
+    const ids = try a.alloc([]u8, n);
+    defer {
+        for (ids) |id| a.free(id);
+        a.free(ids);
+    }
+    const calls = try a.alloc(OrderCall, n);
+    defer a.free(calls);
+    for (0..n) |idx| {
+        ids[idx] = try std.fmt.allocPrint(a, "call_{d}", .{idx});
+        calls[idx] = .{ .id = ids[idx] };
+    }
+    // Duplicate id "call_0" at the end must map "call_0" to the LAST place (n - 1).
+    calls[n - 1] = .{ .id = ids[0] };
+
+    var msgs = std.ArrayList(OrderMsg).empty;
+    defer msgs.deinit(a);
+    try msgs.append(a, .{ .role = "assistant", .content = "calls", .tool_calls = calls });
+    // Reverse order with user messages anchored in the middle.
+    var k: usize = n - 1;
+    while (k > 0) {
+        k -= 1;
+        if (k == 256) try msgs.append(a, .{ .role = "user", .content = "anchor" });
+        try msgs.append(a, .{ .role = "tool", .content = ids[k], .tool_call_id = ids[k] });
+    }
+    // Two unknown results must sort to place 0 in original relative order.
+    try msgs.append(a, .{ .role = "tool", .content = "unknown_1", .tool_call_id = "nope" });
+    try msgs.append(a, .{ .role = "tool", .content = "unknown_2", .tool_call_id = null });
+
+    orderMessages(msgs.items);
+    // User anchor stays at its exact original slot (1 + (510 - 256) = 255).
+    try std.testing.expectEqualStrings("user", msgs.items[255].role);
+    try std.testing.expectEqualStrings("anchor", msgs.items[255].content);
+    // First two tool slots are unknown_1, unknown_2 (place 0), followed by call_1..call_510, then call_0 (last place 511).
+    try std.testing.expectEqualStrings("unknown_1", msgs.items[1].content);
+    try std.testing.expectEqualStrings("unknown_2", msgs.items[2].content);
+    try std.testing.expectEqualStrings("call_1", msgs.items[3].content);
+    try std.testing.expectEqualStrings("call_0", msgs.items[msgs.items.len - 1].content);
 }
 
 test "orderMessages: the last calls order a later turn past an assistant turn without calls, and a system turn ends a turn" {

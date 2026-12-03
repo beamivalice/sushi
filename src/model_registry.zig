@@ -1499,15 +1499,15 @@ pub const ModelRegistry = struct {
 
     /// `stored` (null: unread) receives the name of the stored failure a request is refused with, in the same hold.
     pub fn ensureLoadedNaming(self: *ModelRegistry, id_or_empty: []const u8, retry_failed: bool, stored: ?*FailureName) !*LoadedModel {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
         const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "sushi"))
             self.default_id
         else
             id_or_empty;
 
         if (id.len == 0) return error.NoDefaultModel;
-
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
 
         const entry = self.entries.get(id) orelse return error.UnknownModelId;
 
@@ -5199,4 +5199,53 @@ test "ModelRegistry: rescan replaces superseded unheld HF cache stubs when shado
     const beta1 = reg.peek("org/Beta") orelse return error.TestExpectedResult;
     try testing.expect(beta1.from_hf_cache);
     try testing.expectEqual(beta1, reg.peekByPath(beta_rev2_path));
+}
+
+test "M-57: ensureLoadedNaming and resolveEntry read default_id under mutex without racing default flips" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "alpha");
+    try tmp.dir.createDirPath(io, "beta");
+    try tmp.dir.writeFile(io, .{ .sub_path = "alpha/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "alpha/model.safetensors", .data = "0123" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "beta/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "beta/model.safetensors", .data = "4567" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+
+    var reg = try ModelRegistry.initFromDir(testing.allocator, io, root, "alpha");
+    defer reg.deinit();
+
+    const alpha = reg.peek("alpha").?;
+    const beta = reg.peek("beta").?;
+    alpha.state = .ready;
+    beta.state = .ready;
+
+    const Worker = struct {
+        reg: *ModelRegistry,
+        stop: *std.atomic.Value(bool),
+        fn flip(self: @This()) void {
+            var toggle = false;
+            while (!self.stop.load(.acquire)) {
+                self.reg.mutex.lockUncancelable(self.reg.io);
+                self.reg.default_id = if (toggle) "alpha" else "beta";
+                self.reg.mutex.unlock(self.reg.io);
+                toggle = !toggle;
+            }
+        }
+    };
+    var stop = std.atomic.Value(bool).init(false);
+    const th = try std.Thread.spawn(.{}, Worker.flip, .{Worker{ .reg = &reg, .stop = &stop }});
+    defer {
+        stop.store(true, .release);
+        th.join();
+    }
+    for (0..500) |_| {
+        const lm = try reg.ensureLoadedNaming("", false, null);
+        try testing.expect(lm == alpha or lm == beta);
+        reg.release(lm);
+        const resolved = try reg.resolveEntry("sushi");
+        try testing.expect(resolved == alpha or resolved == beta);
+    }
 }

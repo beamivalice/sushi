@@ -649,7 +649,7 @@ pub fn encodeCompactionBlob(allocator: std.mem.Allocator, messages: []const chat
     var emitted: usize = 0;
     for (messages) |m| {
         // Skip empty turns and tool-role messages (no faithful round-trip path).
-        if (m.content.len == 0) continue;
+        if (m.content.len == 0 or std.mem.eql(u8, m.role, "tool")) continue;
         if (emitted > 0) try json_buf.append(allocator, ',');
         emitted += 1;
         const esc_role = try json_text.jsonEscape(allocator, m.role);
@@ -1241,6 +1241,34 @@ test "compaction blob round-trips through encode + parseInput" {
     try testing.expectEqualStrings("hello there", pi.messages.items[0].content);
     try testing.expectEqualStrings("assistant", pi.messages.items[1].role);
     try testing.expectEqualStrings("hi back", pi.messages.items[1].content);
+}
+
+test "L-56: encodeCompactionBlob skips tool-role turns and empty turns" {
+    const msgs = [_]chat_mod.Message{
+        .{ .role = "user", .content = "run lookup" },
+        .{ .role = "assistant", .content = "" },
+        .{ .role = "tool", .content = "{\"result\":42}", .tool_call_id = "call_1" },
+        .{ .role = "assistant", .content = "The result is 42." },
+    };
+    const blob = try encodeCompactionBlob(testing.allocator, &msgs);
+    defer testing.allocator.free(blob);
+
+    const input_json = try std.fmt.allocPrint(testing.allocator,
+        \\[{{"type":"compaction","id":"cmp_2","encrypted_content":"{s}"}}]
+    , .{blob});
+    defer testing.allocator.free(input_json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, input_json, .{});
+    defer parsed.deinit();
+
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, .{});
+    defer pi.deinit();
+
+    try testing.expectEqual(@as(usize, 2), pi.messages.items.len);
+    try testing.expectEqualStrings("user", pi.messages.items[0].role);
+    try testing.expectEqualStrings("run lookup", pi.messages.items[0].content);
+    try testing.expectEqualStrings("assistant", pi.messages.items[1].role);
+    try testing.expectEqualStrings("The result is 42.", pi.messages.items[1].content);
 }
 
 test "compaction with malformed envelope is silently skipped" {

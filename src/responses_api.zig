@@ -457,10 +457,18 @@ fn resolveResponsesTools(
             if (reshaped.len <= 2) out.has_tools = false; // "[]" — no function tools
         };
     }
-    if (out.has_tools and tool_calls_mod.toolChoiceNamesUndeclared(allocator, out.tool_choice, out.tools_json)) {
-        log.warn("POST /v1/responses -> 400 (tool_choice names an undeclared function)\n", .{});
-        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_arm.TOOL_CHOICE_UNDECLARED, 400);
-        return false;
+    switch (tool_calls_mod.validateToolChoice(allocator, out.tool_choice, out.has_tools, out.tools_json)) {
+        .none => {},
+        .no_tools_declared => {
+            log.warn("POST /v1/responses -> 400 (tool_choice forces a tool with no tools declared)\n", .{});
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_arm.TOOL_CHOICE_REQUIRES_TOOLS, 400);
+            return false;
+        },
+        .undeclared_name => {
+            log.warn("POST /v1/responses -> 400 (tool_choice names an undeclared function)\n", .{});
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_arm.TOOL_CHOICE_UNDECLARED, 400);
+            return false;
+        },
     }
 
     // Once tool outputs are supplied for a structured-output request, this turn
@@ -4864,10 +4872,16 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
         };
 
         if (prev_in_local) {
-            const turn_failed = bridge.captured_status != null and !std.mem.eql(u8, bridge.captured_status.?, "completed");
-            if (turn_failed) local_cache.evict(prev_id_owned.?);
+            if (wsTurnShouldEvictPrev(bridge.captured_status)) local_cache.evict(prev_id_owned.?);
         }
     }
+}
+
+/// Whether a WS turn's final response status should evict `previous_response_id` from the local cache.
+/// Both `"completed"` and `"incomplete"` (e.g. `max_output_tokens`) are valid multi-turn continuations.
+fn wsTurnShouldEvictPrev(captured_status: ?[]const u8) bool {
+    const status = captured_status orelse return false;
+    return !std.mem.eql(u8, status, "completed") and !std.mem.eql(u8, status, "incomplete");
 }
 
 fn renderQwenForResponsesTest(a: std.mem.Allocator, messages: []const chat_mod.Message) ![]const u8 {
@@ -5208,4 +5222,59 @@ test "L-24: WebSocket /v1/responses preserves exact number spelling (1.0, 1e22) 
     const lossy_tools = try responses_mod.buildToolsJson(a, lossy.value.object.get("tools").?.array);
     defer a.free(lossy_tools);
     try testing.expect(!std.mem.eql(u8, ws_tools, lossy_tools));
+}
+
+test "L-110: WS turn ending response.incomplete preserves previous_response_id in local cache" {
+    try testing.expect(!wsTurnShouldEvictPrev("completed"));
+    try testing.expect(!wsTurnShouldEvictPrev("incomplete"));
+    try testing.expect(!wsTurnShouldEvictPrev(null));
+    try testing.expect(wsTurnShouldEvictPrev("failed"));
+    try testing.expect(wsTurnShouldEvictPrev("cancelled"));
+}
+
+test "M-56: handleResponses returns 400 when tool_choice forces a tool with no tools declared" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    var lm: LoadedModel = undefined;
+    lm.id = "m";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+    lm.tokenize_cache = null;
+
+    const cases = [_][]const u8{
+        "{\"input\":\"hi\",\"tool_choice\":\"required\"}",
+        "{\"input\":\"hi\",\"tools\":[],\"tool_choice\":\"required\"}",
+        "{\"input\":\"hi\",\"tool_choice\":{\"type\":\"function\",\"name\":\"get_time\"}}",
+    };
+    for (cases) |body| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        try handleResponses(a, &conn, body, &lm, .{});
+        _ = std.c.close(sv[0]);
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(a);
+        var buf: [2048]u8 = undefined;
+        while (true) {
+            const n = std.c.read(sv[1], &buf, buf.len);
+            if (n <= 0) break;
+            try out.appendSlice(a, buf[0..@intCast(n)]);
+        }
+        try testing.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 400 Bad Request\r\n"));
+    }
 }

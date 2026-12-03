@@ -447,7 +447,7 @@ pub fn defaultPort(alloc: std.mem.Allocator, io: std.Io) u16 {
 }
 
 pub fn defaultPath(buf: []u8) []const u8 {
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = io_util.homeDir() orelse return "";
     return std.fmt.bufPrint(buf, "{s}/.sushi/model-settings.json", .{home}) catch "";
 }
 

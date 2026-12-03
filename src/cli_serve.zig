@@ -4,6 +4,7 @@
 //! Rank 1 leaf in the CLI DAG (imports `cli_flags.zig` only among CLI modules; never imports
 //! `main.zig`, `cli_dispatch.zig`, or `cli_offline.zig`).
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const http = @import("http.zig");
 const http_conn = @import("http_conn.zig");
 const request_policy = @import("request_policy.zig");
@@ -111,17 +112,21 @@ fn resolveDefaultModelsRoot(
         .serve_mode = launch.serve_mode,
         .has_explicit_model = launch.model_dir.len > 0,
     })) {
-        const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
-        env.default_models_root_storage = try cli_mod.modelsRootPath(allocator, home);
+        if (io_util.homeDir()) |home| {
+            env.default_models_root_storage = try cli_mod.modelsRootPath(allocator, home);
+        }
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         var file = model_settings_mod.load(allocator, io, model_settings_mod.defaultPath(&path_buf));
         defer file.deinit();
         if (model_settings_mod.server(&file).models_dir) |dir| {
             if (std.Io.Dir.openDirAbsolute(io, dir, .{})) |d| {
                 d.close(io);
-                allocator.free(env.default_models_root_storage.?);
+                if (env.default_models_root_storage) |old_root| allocator.free(old_root);
                 env.default_models_root_storage = try allocator.dupe(u8, dir);
             } else |err| log.warn("[model-settings] server.models_dir {s} cannot be opened ({s}), using the default models directory\n", .{ dir, @import("repl_tools.zig").folderOpenRefusal(err) catch |e| @errorName(e) });
+        }
+        if (env.default_models_root_storage == null) {
+            log.warn("HOME is not set and server.models_dir is unset; pass --model-dir to discover models\n", .{});
         }
         launch.models_root = env.default_models_root_storage;
     }

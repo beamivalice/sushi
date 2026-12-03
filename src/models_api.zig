@@ -384,6 +384,7 @@ const ModelRowSnapshot = union(enum) {
         path: []const u8,
         model_id: []const u8,
         model_type: []const u8,
+        engine: []const u8,
         quantization: []const u8,
         ctx_str: []const u8,
         caps: []const u8,
@@ -492,6 +493,7 @@ const ModelRowSnapshot = union(enum) {
                 .path = try arena.dupe(u8, entry.path),
                 .model_id = model_id,
                 .model_type = try arena.dupe(u8, config.model_type),
+                .engine = if (@import("arch/handle.zig").onEngine(entry.handle, config)) "cooler" else "mlx",
                 .quantization = quantization,
                 .ctx_str = ctx_str,
                 .caps = try caps.toOwnedSlice(arena),
@@ -567,7 +569,7 @@ fn renderModelSnapshot(
                 s.efforts_part,
                 s.mods,
                 json_text.Str{ .s = s.model_type },
-                "mlx",
+                s.engine,
                 s.vocab_size,
                 s.hidden_size,
                 s.num_hidden_layers,
@@ -1028,7 +1030,15 @@ pub fn handleModelsLoadPreview(allocator: std.mem.Allocator, stream: *Conn, raw_
     };
 
     var qbuf: [512]u8 = undefined;
-    const single_query = request_parse.queryModel(&qbuf, raw_path);
+    const single_query: ?[]const u8 = switch (request_parse.queryModel(&qbuf, raw_path)) {
+        .absent => null,
+        .ok => |m| m,
+        .too_long => {
+            log.warn("GET /v1/models/load-preview -> 400 (query model parameter too long)\n", .{});
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_parse.QUERY_MODEL_TOO_LONG, 400);
+            return;
+        },
+    };
 
     var targets: std.ArrayList(TargetSnap) = .empty;
     defer {
@@ -1734,11 +1744,15 @@ test "renderPropsBody omits chat_template" {
     parsed.deinit();
 }
 
-test "queryModel: GET /props?model=<id> routes to that model, percent-decoded" {
+test "queryModel: GET /props?model=<id> routes to that model, percent-decoded, and flags oversized" {
     var buf: [512]u8 = undefined;
-    try testing.expectEqualStrings("mlx-community/Qwen3.5-0.8B", request_parse.queryModel(&buf, "/props?x=1&model=mlx-community%2FQwen3.5-0.8B").?);
-    try testing.expect(request_parse.queryModel(&buf, "/props") == null);
-    try testing.expect(request_parse.queryModel(&buf, "/props?models=a") == null);
+    try testing.expectEqualStrings("mlx-community/Qwen3.5-0.8B", request_parse.queryModel(&buf, "/props?x=1&model=mlx-community%2FQwen3.5-0.8B").ok);
+    try testing.expect(request_parse.queryModel(&buf, "/props") == .absent);
+    try testing.expect(request_parse.queryModel(&buf, "/props?models=a") == .absent);
+    var long_path: [13 + 513]u8 = undefined;
+    @memcpy(long_path[0..13], "/props?model=");
+    @memset(long_path[13..], 'x');
+    try testing.expect(request_parse.queryModel(&buf, &long_path) == .too_long);
 }
 
 test "settingsPropsJson: /props names the vision choice and a streamed tower's bill" {
@@ -2804,4 +2818,52 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
     // 3. Non-loop arch never claims `baked_available` even when a `loop/loop.json` folder sits in its dir.
     const unsup = stubLoopProps(io, "glm5_next", path);
     try testing.expect(!unsup.supported and !unsup.baked_available and !unsup.active);
+}
+
+test "L-51: /v1/models meta.engine reports cooler for Cooler-served models and mlx otherwise" {
+    const a = testing.allocator;
+    const io = testing.io;
+    if (@import("arch/registry.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var entry = model_registry_mod.LoadedModel{
+        .allocator = a,
+        .id = "ds-engine",
+        .path = path,
+        .bytes_on_disk = 0,
+        .arch_hint = .static("deepseek_v41"),
+        .config = &cfg,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = &chat_cfg,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+
+    cooler_side.forTest(&cfg, true);
+    const cooler_row = try renderModelEntry(a, io, &entry);
+    defer a.free(cooler_row);
+    var p_cooler = try std.json.parseFromSlice(std.json.Value, a, cooler_row, .{});
+    defer p_cooler.deinit();
+    try testing.expectEqualStrings("cooler", p_cooler.value.object.get("meta").?.object.get("engine").?.string);
+
+    cooler_side.forTest(&cfg, false);
+    const mlx_row = try renderModelEntry(a, io, &entry);
+    defer a.free(mlx_row);
+    var p_mlx = try std.json.parseFromSlice(std.json.Value, a, mlx_row, .{});
+    defer p_mlx.deinit();
+    try testing.expectEqualStrings("mlx", p_mlx.value.object.get("meta").?.object.get("engine").?.string);
 }

@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const io_util = @import("io_util.zig");
 const json_text = @import("text/json_text.zig");
 const effort_mod = @import("effort.zig");
 const model_discovery = @import("model_discovery.zig");
@@ -287,8 +288,8 @@ pub fn shouldDefaultModelsRoot(in: RootDefaulting) bool {
     return !in.has_explicit_model;
 }
 
-fn homeDir() []const u8 {
-    return std.mem.span(std.c.getenv("HOME") orelse return "/tmp");
+fn homeDirOptional() []const u8 {
+    return io_util.homeDir() orelse "";
 }
 
 // ── HF tree listing ─────────────────────────────────────────────────────
@@ -527,6 +528,93 @@ fn curlGet(allocator: std.mem.Allocator, io: std.Io, url: []const u8, quick: boo
     return .{ .status = code, .body = try allocator.dupe(u8, stdout[0..cut]) };
 }
 
+const FetchedPage = struct { status: u16, body: []u8, next_link: ?[]u8 };
+
+/// GET an HTTPS document via curl, also capturing response headers to extract `Link: rel="next"` pagination.
+fn curlGetPage(allocator: std.mem.Allocator, io: std.Io, url: []const u8, reporter: Reporter) !FetchedPage {
+    const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
+    const hdr_path = try std.fmt.allocPrint(allocator, "{s}/sushi-curl-hdr-{d}-{d}", .{ tmp_dir, std.c.getpid(), curl_out_seq.fetchAdd(1, .monotonic) });
+    defer allocator.free(hdr_path);
+    var hdr_file = try std.Io.Dir.cwd().createFile(io, hdr_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    hdr_file.close(io);
+    defer std.Io.Dir.cwd().deleteFile(io, hdr_path) catch {};
+
+    var argv = std.ArrayList([]const u8).empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{ "curl", "-sL", "-D", hdr_path });
+    try argv.appendSlice(allocator, &curl_doc_bounds);
+    try argv.appendSlice(allocator, &.{ "--retry", "3", "--retry-delay", "2" });
+    var auth = HfAuth.initProcess(allocator, io) catch return error.FetchFailed;
+    defer auth.deinit(allocator, io);
+    try auth.appendArgs(&argv, allocator);
+    try argv.appendSlice(allocator, &.{ "-w", "\n%{http_code}", url });
+    const stdout = try curlCapture(allocator, io, argv.items, reporter);
+    defer allocator.free(stdout);
+    const cut = std.mem.lastIndexOfScalar(u8, stdout, '\n') orelse return error.FetchFailed;
+    const code = std.fmt.parseInt(u16, std.mem.trim(u8, stdout[cut + 1 ..], " \r\n"), 10) catch return error.FetchFailed;
+    const hdr_bytes = std.Io.Dir.cwd().readFileAlloc(io, hdr_path, allocator, .limited(1024 * 1024)) catch return error.FetchFailed;
+    defer allocator.free(hdr_bytes);
+    const body = try allocator.dupe(u8, stdout[0..cut]);
+    errdefer allocator.free(body);
+    const next_link: ?[]u8 = if (hf_pull.parseNextLink(hdr_bytes)) |raw| try allocator.dupe(u8, raw) else null;
+    return .{ .status = code, .body = body, .next_link = next_link };
+}
+
+const max_tree_pages: usize = 1000;
+
+/// Fetches every page of `/api/models/<repo>/tree/main?recursive=true`, following `Link: rel="next"`
+/// until exhausted before returning the combined file list.
+fn fetchTreeFiles(allocator: std.mem.Allocator, io: std.Io, base: []const u8, repo: []const u8, reporter: Reporter) ![]hf_pull.RepoFile {
+    var all_files = std.ArrayList(hf_pull.RepoFile).empty;
+    errdefer {
+        for (all_files.items) |f| {
+            allocator.free(f.path);
+            allocator.free(f.oid);
+        }
+        all_files.deinit(allocator);
+    }
+    var seen_urls: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = seen_urls.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        seen_urls.deinit(allocator);
+    }
+
+    var current_url: ?[]u8 = try hf_pull.hfUrl(allocator, base, "/api/models/{s}/tree/main?recursive=true", .{repo});
+    defer if (current_url) |u| allocator.free(u);
+    var pages: usize = 0;
+    while (current_url) |url| {
+        if (pages >= max_tree_pages) return error.FetchFailed;
+        const gop = try seen_urls.getOrPut(allocator, url);
+        if (gop.found_existing) return error.FetchFailed;
+        current_url = null;
+        pages += 1;
+
+        const page = try curlGetPage(allocator, io, url, reporter);
+        defer allocator.free(page.body);
+        defer if (page.next_link) |nl| allocator.free(nl);
+        switch (statusKind(page.status)) {
+            .ok => {},
+            .not_found => return error.NotFound,
+            .failed => return error.FetchFailed,
+        }
+        const page_files = try parseTreeJson(allocator, page.body);
+        defer allocator.free(page_files);
+        all_files.ensureUnusedCapacity(allocator, page_files.len) catch |err| {
+            for (page_files) |f| {
+                allocator.free(f.path);
+                allocator.free(f.oid);
+            }
+            return err;
+        };
+        all_files.appendSliceAssumeCapacity(page_files);
+
+        const raw_next = page.next_link orelse break;
+        current_url = hf_pull.resolveNextLink(allocator, base, raw_next) catch return error.FetchFailed;
+    }
+    return all_files.toOwnedSlice(allocator);
+}
+
 /// GET a small HTTPS document (the tree listing) via curl; returns its body.
 /// Quiet on failure: callers report (the REPL health poll EXPECTS failures while the server boots).
 fn curlFetch(allocator: std.mem.Allocator, io: std.Io, url: []const u8, reporter: Reporter) ![]u8 {
@@ -615,20 +703,15 @@ fn setPullMarker(io: std.Io, dest_dir: []const u8, repo: ?[]const u8) !void {
 pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, dest_dir: []const u8, reporter: Reporter, show_progress: bool) !void {
     reporter.say("pulling manifest for {s}", .{resolved.repo});
     const base = hf_pull.endpoint();
-    const tree_url = try hf_pull.hfUrl(allocator, base, "/api/models/{s}/tree/main?recursive=true", .{resolved.repo});
-    defer allocator.free(tree_url);
-    const tree_json = curlFetch(allocator, io, tree_url, reporter) catch |err| {
+    const files = fetchTreeFiles(allocator, io, base, resolved.repo, reporter) catch |err| {
         if (err == error.PullCancelled) return error.PullCancelled;
-        if (err == error.NotFound) {
+        if (err == error.InvalidTree) {
+            reporter.say("error: unexpected listing for {s}", .{resolved.repo});
+        } else if (err == error.NotFound) {
             reporter.say("error: {s} was not found on Hugging Face: it may not be published yet (or it is private or gated: set HF_TOKEN or run `hf auth login`)", .{resolved.repo});
         } else {
             reporter.say("error: could not list {s} (it timed out or the connection failed; check the name, your network, or HF_TOKEN / `hf auth login` for gated repos)", .{resolved.repo});
         }
-        return error.PullFailed;
-    };
-    defer allocator.free(tree_json);
-    const files = parseTreeJson(allocator, tree_json) catch {
-        reporter.say("error: unexpected listing for {s}", .{resolved.repo});
         return error.PullFailed;
     };
     defer freeRepoFiles(allocator, files);
@@ -815,7 +898,7 @@ pub fn ensureModelAvailableWithOptions(allocator: std.mem.Allocator, io: std.Io,
         printKnownAliases(io);
         std.process.exit(1);
     };
-    const root = try modelsRootPath(allocator, homeDir());
+    const root = try modelsRootPath(allocator, try io_util.requireHomeDir());
     defer allocator.free(root);
     if (catalogPackPath(io, allocator, root, resolved.repo)) |found| return found;
     const use_hf = opts.use_hf_cache orelse hfCacheEnabled(allocator, io, false);
@@ -860,7 +943,7 @@ pub fn cmdPull(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void
         },
         error.NotBeamster => refuseOrg(io, name),
     };
-    const root = try modelsRootPath(allocator, homeDir());
+    const root = try modelsRootPath(allocator, try io_util.requireHomeDir());
     defer allocator.free(root);
     const dir = try pullFolder(io, allocator, root, resolved.repo);
     defer allocator.free(dir);
@@ -1123,7 +1206,7 @@ fn markSeen(sa: std.mem.Allocator, seen: *std.StringHashMapUnmanaged(void), name
 /// (and, when `--hf-cache` or `server.hf_cache` opts in, the Hugging Face Hub cache). With Hugging Face unreachable it
 /// lists only the local models.
 pub fn cmdList(allocator: std.mem.Allocator, io: std.Io, opts: ListOptions) !void {
-    const root = try modelsRootPath(allocator, homeDir());
+    const root = try modelsRootPath(allocator, try io_util.requireHomeDir());
     defer allocator.free(root);
     const use_hf = hfCacheEnabled(allocator, io, opts.hf_cache);
     const hf_root = if (use_hf) model_discovery.hfHubCacheRoot(allocator) catch null else null;
@@ -1999,7 +2082,7 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
     };
     defer allocator.free(driver.tools.root);
     var state_buf: [512]u8 = undefined;
-    try writeReadyBanner(w, vision, port, formatPromptStatus(&state_buf, driver.tools.root, homeDir(), opts.tools));
+    try writeReadyBanner(w, vision, port, formatPromptStatus(&state_buf, driver.tools.root, homeDirOptional(), opts.tools));
     var version_buf: [64]u8 = undefined;
     try writeUpdateNotice(w, update.availableVersion(&version_buf), update.homebrewInstall());
     try w.flush();
@@ -2016,7 +2099,7 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
     }
 
     while (true) {
-        try writePrompt(w, formatPromptStatus(&state_buf, driver.tools.root, homeDir(), opts.tools));
+        try writePrompt(w, formatPromptStatus(&state_buf, driver.tools.root, homeDirOptional(), opts.tools));
         try w.flush();
         const line = input.readLine(allocator, w) catch break orelse break;
         const trimmed = std.mem.trim(u8, line, " \t\r");
@@ -2164,7 +2247,7 @@ fn changeToolFolder(allocator: std.mem.Allocator, io: std.Io, w: *std.Io.Writer,
     if (arg.len > 0) {
         const path = try unquotePath(allocator, arg);
         defer allocator.free(path);
-        switch (try repl_tools.changeRoot(allocator, io, tools.root, homeDir(), path)) {
+        switch (try repl_tools.changeRoot(allocator, io, tools.root, homeDirOptional(), path)) {
             .missing, .refused => |msg| return w.print("cannot /cd to {s}: {s}\n", .{ path, msg }),
             .ok => |root| {
                 allocator.free(tools.root);
@@ -2181,7 +2264,7 @@ fn attachImage(allocator: std.mem.Allocator, w: *std.Io.Writer, tools: repl_tool
     if (!tools.vision) return w.writeAll("this model cannot see images\n");
     const path = try unquotePath(allocator, arg);
     defer allocator.free(path);
-    const url = switch (try repl_tools.loadUserImage(allocator, tools.io, tools.root, homeDir(), path)) {
+    const url = switch (try repl_tools.loadUserImage(allocator, tools.io, tools.root, homeDirOptional(), path)) {
         .ok => |u| u,
         .refused => |msg| return w.print("cannot attach {s}: {s}\n", .{ path, msg }),
     };

@@ -633,6 +633,7 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
         return false;
     }
 
+    p.tool_choice = tool_calls_mod.parseToolChoice(root.get("tool_choice"));
     if (spelled.get("tools")) |tools_val| {
         if (tools_val == .array and tools_val.array.items.len > 0) {
             p.has_tools = true;
@@ -641,15 +642,22 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
 
             // Anthropic spelling of the parallel clamp.
             if (request_parse.disableParallelToolUse(root)) p.allow_parallel_tools = false;
-            p.tool_choice = tool_calls_mod.parseToolChoice(root.get("tool_choice"));
             if (p.tool_choice == .none) p.has_tools = false;
             p.tool_choice_instruction = try p.tool_choice.instruction(allocator);
-            if (tool_calls_mod.toolChoiceNamesUndeclared(allocator, p.tool_choice, p.tools_json)) {
-                log.warn("POST {s} -> 400 (tool_choice names an undeclared tool)\n", .{route.path()});
-                try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", request_arm.TOOL_CHOICE_UNDECLARED, 400);
-                return false;
-            }
         }
+    }
+    switch (tool_calls_mod.validateToolChoice(allocator, p.tool_choice, p.has_tools, p.tools_json)) {
+        .none => {},
+        .no_tools_declared => {
+            log.warn("POST {s} -> 400 (tool_choice forces a tool with no tools declared)\n", .{route.path()});
+            try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", request_arm.TOOL_CHOICE_REQUIRES_TOOLS, 400);
+            return false;
+        },
+        .undeclared_name => {
+            log.warn("POST {s} -> 400 (tool_choice names an undeclared tool)\n", .{route.path()});
+            try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", request_arm.TOOL_CHOICE_UNDECLARED, 400);
+            return false;
+        },
     }
 
     // `output_config` (Claude Code's spelling; see parseAnthropicOutputConfig).
@@ -3229,5 +3237,52 @@ test "L-89: readAnthropicMessages refuses missing or empty tool_use_id, id, or n
         defer wire.deinit();
         const msgs = parsed.value.object.get("messages").?.array.items;
         try t.expectError(c.want, readAnthropicMessages(&wire, msgs, .{}));
+    }
+}
+
+test "M-56: handleAnthropicMessages returns 400 when tool_choice forces a tool with no tools declared" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    var lm: LoadedModel = undefined;
+    lm.id = "m";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+    lm.tokenize_cache = null;
+
+    const cases = [_][]const u8{
+        "{\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"any\"}}",
+        "{\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[],\"tool_choice\":{\"type\":\"any\"}}",
+        "{\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"tool\",\"name\":\"get_time\"}}",
+    };
+    for (cases) |body| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        try handleAnthropicMessages(a, &conn, body, &lm);
+        _ = std.c.close(sv[0]);
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(a);
+        var buf: [2048]u8 = undefined;
+        while (true) {
+            const n = std.c.read(sv[1], &buf, buf.len);
+            if (n <= 0) break;
+            try out.appendSlice(a, buf[0..@intCast(n)]);
+        }
+        try std.testing.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 400 Bad Request\r\n"));
     }
 }

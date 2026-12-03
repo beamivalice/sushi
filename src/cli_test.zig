@@ -1902,3 +1902,126 @@ test "cli: REPL preserves >128 KiB SSE tool-call lines instead of silently dropp
     defer over_out.deinit();
     try testing.expectError(error.SseLineTooLong, readReplStreamWithLimit(a, &over_reader, &over_out.writer, 16));
 }
+
+test "M-62: pullRepo follows Link: rel=\"next\" tree pagination until exhausted and keeps page-2 files across updates" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const srv = try bindLoopbackForReplTest();
+    defer _ = std.c.close(srv.fd);
+
+    const endpoint = try std.fmt.allocPrintSentinel(a, "http://127.0.0.1:{d}", .{srv.port}, 0);
+    defer a.free(endpoint);
+    const prev_ep_z: ?[:0]u8 = if (std.c.getenv("SUSHI_HF_ENDPOINT")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    defer {
+        if (prev_ep_z) |z| {
+            _ = setenv("SUSHI_HF_ENDPOINT", z.ptr, 1);
+            a.free(z);
+        } else _ = unsetenv("SUSHI_HF_ENDPOINT");
+    }
+    _ = setenv("SUSHI_HF_ENDPOINT", endpoint.ptr, 1);
+
+    const PagedStub = struct {
+        fd: c_int,
+        port: u16,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        page2_hits: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+        fn run(self: *@This()) void {
+            var p1_buf: [512]u8 = undefined;
+            const p1_body = "[{\"type\":\"file\",\"path\":\"config.json\",\"size\":2}]";
+            const p1_resp = std.fmt.bufPrint(
+                &p1_buf,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nLink: <http://127.0.0.1:{d}/api/models/beamster/Paged/tree/main?recursive=true&cursor=p2>; rel=\"next\"\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ self.port, p1_body.len, p1_body },
+            ) catch return;
+            const p2_body = "[{\"type\":\"file\",\"path\":\"model.safetensors\",\"size\":5}]";
+            var p2_buf: [512]u8 = undefined;
+            const p2_resp = std.fmt.bufPrint(
+                &p2_buf,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ p2_body.len, p2_body },
+            ) catch return;
+            const cfg_resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            const w_resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n12345";
+            const meta_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"sha\":\"commit0001\"}";
+            const not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+            while (!self.stop.load(.acquire)) {
+                const c = std.c.accept(self.fd, null, null);
+                if (c < 0) break;
+                defer _ = std.c.close(c);
+                var req_buf: [2048]u8 = undefined;
+                const n = std.c.read(c, &req_buf, req_buf.len);
+                if (n <= 0) continue;
+                const req = req_buf[0..@intCast(n)];
+                const resp: []const u8 = if (std.mem.indexOf(u8, req, "cursor=p2") != null) blk: {
+                    _ = self.page2_hits.fetchAdd(1, .monotonic);
+                    break :blk p2_resp;
+                } else if (std.mem.indexOf(u8, req, "/tree/main") != null)
+                    p1_resp
+                else if (std.mem.indexOf(u8, req, "/resolve/main/config.json") != null)
+                    cfg_resp
+                else if (std.mem.indexOf(u8, req, "/resolve/main/model.safetensors") != null)
+                    w_resp
+                else if (std.mem.indexOf(u8, req, "/api/models/beamster/Paged ") != null)
+                    meta_resp
+                else
+                    not_found;
+                var off: usize = 0;
+                while (off < resp.len) {
+                    const w = std.c.write(c, resp[off..].ptr, resp.len - off);
+                    if (w <= 0) break;
+                    off += @intCast(w);
+                }
+            }
+        }
+    };
+
+    var stub: PagedStub = .{ .fd = srv.fd, .port = srv.port };
+    const th = try std.Thread.spawn(.{}, PagedStub.run, .{&stub});
+    defer {
+        stub.stop.store(true, .release);
+        // Connect once to unblock accept() cleanly.
+        var addr: std.posix.sockaddr.in = .{
+            .family = std.posix.AF.INET,
+            .port = std.mem.nativeToBig(u16, srv.port),
+            .addr = std.mem.nativeToBig(u32, 0x7f000001),
+            .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+        };
+        const wake = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+        if (wake >= 0) {
+            _ = std.c.connect(wake, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in));
+            _ = std.c.close(wake);
+        }
+        th.join();
+    }
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dest = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dest);
+
+    const Noop = struct {
+        fn report(_: *anyopaque, _: []const u8) void {}
+        fn event(_: *anyopaque, _: cli.PullEvent) bool {
+            return true;
+        }
+    };
+    var dummy: u8 = 0;
+    const reporter: Reporter = .{ .impl = &dummy, .reportFn = &Noop.report, .eventFn = &Noop.event };
+
+    // First pull downloads files from BOTH page 1 and page 2.
+    try pullRepo(a, io, .{ .repo = "beamster/Paged" }, dest, reporter, false);
+    try testing.expect(stub.page2_hits.load(.monotonic) >= 1);
+    const cfg_got = try tmp.dir.readFileAlloc(io, "config.json", a, .limited(64));
+    defer a.free(cfg_got);
+    const w_got = try tmp.dir.readFileAlloc(io, "model.safetensors", a, .limited(64));
+    defer a.free(w_got);
+    try testing.expectEqualStrings("{}", cfg_got);
+    try testing.expectEqualStrings("12345", w_got);
+
+    // Second pull against existing manifest MUST still keep page-2's model.safetensors (not prune it).
+    try pullRepo(a, io, .{ .repo = "beamster/Paged" }, dest, reporter, false);
+    try testing.expect(stub.page2_hits.load(.monotonic) >= 2);
+    _ = try tmp.dir.statFile(io, "model.safetensors", .{});
+}

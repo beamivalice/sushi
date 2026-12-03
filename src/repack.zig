@@ -3,6 +3,7 @@
 //! A shard is replaced only after its rewrite was re-read and compared with the original; the index and `config.json`
 //! change last, so a run cut short leaves a pack the loader refuses and a rerun finishes.
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const exl3 = @import("sushi_exl3");
 const gl = exl3.group_layout;
 const expert_io = @import("expert_io.zig");
@@ -742,11 +743,12 @@ fn validateRepacked(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, marker:
 }
 
 /// A pack by path, relative directory or alias, as `sushi run` names one, but never downloaded.
-pub fn resolvePack(a: std.mem.Allocator, io: std.Io, name: []const u8, home: []const u8) ![]u8 {
+pub fn resolvePack(a: std.mem.Allocator, io: std.Io, name: []const u8, home: ?[]const u8) ![]u8 {
     if (std.fs.path.isAbsolute(name)) return a.dupe(u8, name);
     if (cli.resolveRelativeDir(a, io, name)) |abs| return abs;
     const resolved = cli.resolveShortName(name) orelse return error.UnknownModel;
-    const dest = try cli.modelDestPath(a, home, resolved.repo);
+    const home_dir = home orelse return error.HomeNotSet;
+    const dest = try cli.modelDestPath(a, home_dir, resolved.repo);
     if (!pack_state.of(io, dest).loadable()) {
         a.free(dest);
         return error.RepackNotDownloaded;
@@ -756,6 +758,7 @@ pub fn resolvePack(a: std.mem.Allocator, io: std.Io, name: []const u8, home: []c
 
 fn explain(err: anyerror) []const u8 {
     return switch (err) {
+        error.HomeNotSet => "HOME is not set (pass a path to the pack folder or set HOME)",
         error.RepackNotDownloaded => "the pack is not on this machine (repack never downloads: `sushi pull` it first)",
         error.UnknownModel => "unknown pack name",
         error.RepackNotAPack => "no config.json or model.safetensors.index.json there",
@@ -800,8 +803,7 @@ pub fn cmdRepack(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         }
         std.process.exit(1);
     };
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
-    const dir = resolvePack(allocator, io, cli_args.pack, home) catch |err| {
+    const dir = resolvePack(allocator, io, cli_args.pack, io_util.homeDir()) catch |err| {
         log.err("sushi repack: {s}: {s}\n", .{ @errorName(err), explain(err) });
         std.process.exit(1);
     };

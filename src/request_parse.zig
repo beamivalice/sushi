@@ -13,18 +13,26 @@ pub const MAX_INPUT_ITEMS: usize = 8192;
 /// Hard cap on the number of declared function tools in a single request (including namespace members).
 pub const MAX_TOOLS: usize = 512;
 
-/// `?model=<id>` for bodiless GETs (`/props`), percent-decoded into `buf`.
-pub fn queryModel(buf: []u8, raw_path: []const u8) ?[]const u8 {
-    const q = raw_path[(std.mem.indexOfScalar(u8, raw_path, '?') orelse return null) + 1 ..];
+pub const QueryModel = union(enum) {
+    absent,
+    ok: []const u8,
+    too_long,
+};
+
+pub const QUERY_MODEL_TOO_LONG = "Query parameter 'model' is too long (maximum 512 bytes)";
+
+/// `?model=<id>` for bodiless GETs (`/props`, `/v1/models/load-preview`), percent-decoded into `buf`.
+pub fn queryModel(buf: []u8, raw_path: []const u8) QueryModel {
+    const q = raw_path[(std.mem.indexOfScalar(u8, raw_path, '?') orelse return .absent) + 1 ..];
     var it = std.mem.splitScalar(u8, q, '&');
     while (it.next()) |kv| {
         if (!std.mem.startsWith(u8, kv, "model=") or kv.len == "model=".len) continue;
         const v = kv["model=".len..];
-        if (v.len > buf.len) return null;
+        if (v.len > buf.len) return .too_long;
         @memcpy(buf[0..v.len], v);
-        return std.Uri.percentDecodeInPlace(buf[0..v.len]);
+        return .{ .ok = std.Uri.percentDecodeInPlace(buf[0..v.len]) };
     }
-    return null;
+    return .absent;
 }
 
 /// Assistant-history reasoning field on an incoming chat message:
@@ -772,11 +780,15 @@ test "messageReasoningFromObj: reasoning_content round-trip, reasoning fallback,
     }
 }
 
-test "?model= is percent-decoded out of a bodiless GET and a missing or empty one is null" {
+test "?model= is percent-decoded out of a bodiless GET, distinguishes absent vs oversized" {
     var buf: [64]u8 = undefined;
-    try testing.expectEqualStrings("org/name x", queryModel(&buf, "/props?x=1&model=org%2Fname%20x").?);
-    try testing.expect(queryModel(&buf, "/props") == null);
-    try testing.expect(queryModel(&buf, "/props?model=") == null);
+    try testing.expectEqualStrings("org/name x", queryModel(&buf, "/props?x=1&model=org%2Fname%20x").ok);
+    try testing.expect(queryModel(&buf, "/props") == .absent);
+    try testing.expect(queryModel(&buf, "/props?model=") == .absent);
+    var long_path: [13 + 65]u8 = undefined;
+    @memcpy(long_path[0..13], "/props?model=");
+    @memset(long_path[13..], 'a');
+    try testing.expect(queryModel(&buf, &long_path) == .too_long);
 }
 
 test "a cancel id is a number or a numeric string" {

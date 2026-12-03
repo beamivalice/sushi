@@ -28,10 +28,21 @@ const std = @import("std");
 const chat_mod = @import("../chat.zig");
 
 pub const TokenizeCache = struct {
+    /// Default cap on a single cached entry (key bytes + token IDs). Oversized prompts skip caching.
+    pub const DEFAULT_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+    /// Default cap on total bytes retained across all resident entries.
+    pub const DEFAULT_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
     allocator: std.mem.Allocator,
     /// Maximum entries kept resident. Past this, the least-recently-used
     /// entry is evicted on the next insert. 0 disables the cache entirely.
     capacity: u32,
+    /// Maximum bytes for any single entry (key_bytes.len + tokens.len * @sizeOf(u32)).
+    max_entry_bytes: usize = DEFAULT_MAX_ENTRY_BYTES,
+    /// Maximum aggregate bytes across all resident entries.
+    max_total_bytes: usize = DEFAULT_MAX_TOTAL_BYTES,
+    /// Current aggregate bytes of all resident entries.
+    total_bytes: usize = 0,
     /// `std.Io.Mutex` — the codebase uses this everywhere for cross-thread
     /// locking (HTTP request threads consult the cache while the inference
     /// thread services them). `.init` is the default unlocked state.
@@ -62,12 +73,26 @@ pub const TokenizeCache = struct {
         return .{ .allocator = allocator, .capacity = capacity };
     }
 
+    pub fn initWithBudget(allocator: std.mem.Allocator, capacity: u32, max_entry_bytes: usize, max_total_bytes: usize) TokenizeCache {
+        return .{
+            .allocator = allocator,
+            .capacity = capacity,
+            .max_entry_bytes = max_entry_bytes,
+            .max_total_bytes = max_total_bytes,
+        };
+    }
+
+    pub fn entryBytes(key_len: usize, token_count: usize) usize {
+        return key_len +| (token_count *| @sizeOf(u32));
+    }
+
     pub fn deinit(self: *TokenizeCache) void {
         for (self.entries.items) |*e| {
             self.allocator.free(e.tokens);
             self.allocator.free(e.key_bytes);
         }
         self.entries.deinit(self.allocator);
+        self.total_bytes = 0;
     }
 
     /// Compute the cache key for a chat-template render. Media pixels never
@@ -83,56 +108,114 @@ pub const TokenizeCache = struct {
         continue_final: bool,
         preserve_thinking: ?bool,
     ) error{OutOfMemory}!Key {
+        return (try keyForCapped(allocator, messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final, preserve_thinking, std.math.maxInt(usize))).?;
+    }
+
+    /// Like `keyFor`, but aborts and returns `null` if the serialized key would exceed `max_bytes`.
+    pub fn keyForCapped(
+        allocator: std.mem.Allocator,
+        messages: []const chat_mod.Message,
+        tools_json: ?[]const u8,
+        tool_choice_instruction: ?[]const u8,
+        enable_thinking: bool,
+        reasoning_effort: ?[]const u8,
+        continue_final: bool,
+        preserve_thinking: ?bool,
+        max_bytes: usize,
+    ) error{OutOfMemory}!?Key {
         var list = std.ArrayList(u8).empty;
         errdefer list.deinit(allocator);
-        const h: Writer = .{ .list = &list, .allocator = allocator };
+        const h: Writer = .{ .list = &list, .allocator = allocator, .max_bytes = max_bytes };
         for (messages) |m| {
-            try h.field(m.role);
-            try h.update("\x1f"); // unit separator — keeps role/content boundary unambiguous
-            try h.field(m.content);
-            try h.update("\x1e"); // record separator
-            if (m.tool_call_id) |id| try h.field(id);
-            try h.update("\x1e");
-            if (m.reasoning_content) |rc| try h.field(rc);
-            try h.update("\x1e");
+            h.field(m.role) catch |err| return if (err == error.KeyTooLarge) blk: {
+                list.deinit(allocator);
+                break :blk null;
+            } else error.OutOfMemory;
+            h.update("\x1f") catch |err| return if (err == error.KeyTooLarge) blk: {
+                list.deinit(allocator);
+                break :blk null;
+            } else error.OutOfMemory;
+            h.field(m.content) catch |err| return if (err == error.KeyTooLarge) blk: {
+                list.deinit(allocator);
+                break :blk null;
+            } else error.OutOfMemory;
+            h.update("\x1e") catch |err| return if (err == error.KeyTooLarge) blk: {
+                list.deinit(allocator);
+                break :blk null;
+            } else error.OutOfMemory;
+            if (m.tool_call_id) |id| h.field(id) catch |err| return if (err == error.KeyTooLarge) blk: {
+                list.deinit(allocator);
+                break :blk null;
+            } else error.OutOfMemory;
+            h.update("\x1e") catch |err| return if (err == error.KeyTooLarge) blk: {
+                list.deinit(allocator);
+                break :blk null;
+            } else error.OutOfMemory;
+            if (m.reasoning_content) |rc| h.field(rc) catch |err| return if (err == error.KeyTooLarge) blk: {
+                list.deinit(allocator);
+                break :blk null;
+            } else error.OutOfMemory;
+            h.update("\x1e") catch |err| return if (err == error.KeyTooLarge) blk: {
+                list.deinit(allocator);
+                break :blk null;
+            } else error.OutOfMemory;
             // A task is a header token in some templates (V4.1): absent and
             // present must key apart, and so must two different tasks.
-            if (m.task) |task| try h.field(task);
-            try h.update("\x1e");
+            if (m.task) |task| h.field(task) catch |err| return if (err == error.KeyTooLarge) blk: {
+                list.deinit(allocator);
+                break :blk null;
+            } else error.OutOfMemory;
+            h.update("\x1e") catch |err| return if (err == error.KeyTooLarge) blk: {
+                list.deinit(allocator);
+                break :blk null;
+            } else error.OutOfMemory;
             if (m.media_parts) |parts| for (parts) |part| {
-                try h.update(std.mem.asBytes(&part.at));
-                try h.field(@tagName(part.kind));
+                h.update(std.mem.asBytes(&part.at)) catch |err| return if (err == error.KeyTooLarge) blk: {
+                    list.deinit(allocator);
+                    break :blk null;
+                } else error.OutOfMemory;
+                h.field(@tagName(part.kind)) catch |err| return if (err == error.KeyTooLarge) blk: {
+                    list.deinit(allocator);
+                    break :blk null;
+                } else error.OutOfMemory;
             };
-            try h.update("\x1e");
+            h.update("\x1e") catch |err| return if (err == error.KeyTooLarge) blk: {
+                list.deinit(allocator);
+                break :blk null;
+            } else error.OutOfMemory;
             if (m.tool_calls) |tcs| {
                 for (tcs) |tc| {
-                    try h.field(tc.id);
-                    try h.field(tc.name);
-                    try h.update("\x1f");
-                    try h.field(tc.arguments);
-                    try h.update("\x1f");
+                    h.field(tc.id) catch |err| return if (err == error.KeyTooLarge) blk: {
+                        list.deinit(allocator);
+                        break :blk null;
+                    } else error.OutOfMemory;
+                    h.field(tc.name) catch |err| return if (err == error.KeyTooLarge) blk: {
+                        list.deinit(allocator);
+                        break :blk null;
+                    } else error.OutOfMemory;
+                    h.update("\x1f") catch |err| return if (err == error.KeyTooLarge) blk: {
+                        list.deinit(allocator);
+                        break :blk null;
+                    } else error.OutOfMemory;
+                    h.field(tc.arguments) catch |err| return if (err == error.KeyTooLarge) blk: {
+                        list.deinit(allocator);
+                        break :blk null;
+                    } else error.OutOfMemory;
+                    h.update("\x1f") catch |err| return if (err == error.KeyTooLarge) blk: {
+                        list.deinit(allocator);
+                        break :blk null;
+                    } else error.OutOfMemory;
                 }
             }
-            try h.update("\x1d"); // group separator between messages
+            h.update("\x1d") catch |err| return if (err == error.KeyTooLarge) blk: {
+                list.deinit(allocator);
+                break :blk null;
+            } else error.OutOfMemory;
         }
-        if (tools_json) |t| try h.field(t) else try h.update("(no-tools)");
-        try h.update("\x1e");
-        if (tool_choice_instruction) |t| try h.field(t) else try h.update("(no-tc)");
-        try h.update("\x1e");
-        try h.update(if (enable_thinking) "thinking=on" else "thinking=off");
-        try h.update("\x1e");
-        // The effort string changes the rendered prompt for templates that
-        // map it (dsv4's high/max preamble) — two requests differing only in
-        // effort must not share a cached tokenization.
-        if (reasoning_effort) |e| try h.field(e) else try h.update("(no-effort)");
-        try h.update("\x1e");
-        // A continuation renders the SAME messages into a different prompt —
-        // the trailing assistant becomes a prefill instead of history. Without
-        // this the two collide in the cache and one of them is served the
-        // other's tokens.
-        try h.update(if (continue_final) "continue=on" else "continue=off");
-        try h.update("\x1e");
-        try h.update(if (preserve_thinking) |p| (if (p) "preserve=on" else "preserve=off") else "(no-preserve)");
+        h.appendTail(tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final, preserve_thinking) catch |err| return if (err == error.KeyTooLarge) blk: {
+            list.deinit(allocator);
+            break :blk null;
+        } else error.OutOfMemory;
         const bytes = try list.toOwnedSlice(allocator);
         return .{ .hash = std.hash.Wyhash.hash(0xC0DEC0DE, bytes), .bytes = bytes };
     }
@@ -140,15 +223,41 @@ pub const TokenizeCache = struct {
     const Writer = struct {
         list: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
+        max_bytes: usize,
 
-        fn update(w: Writer, bytes: []const u8) error{OutOfMemory}!void {
+        const WriteError = error{ OutOfMemory, KeyTooLarge };
+
+        fn update(w: Writer, bytes: []const u8) WriteError!void {
+            if (bytes.len > w.max_bytes or w.list.items.len > w.max_bytes - bytes.len) return error.KeyTooLarge;
             try w.list.appendSlice(w.allocator, bytes);
         }
 
-        fn field(w: Writer, value: []const u8) error{OutOfMemory}!void {
+        fn field(w: Writer, value: []const u8) WriteError!void {
             const len: u64 = value.len;
             try w.update(std.mem.asBytes(&len));
             try w.update(value);
+        }
+
+        fn appendTail(
+            h: Writer,
+            tools_json: ?[]const u8,
+            tool_choice_instruction: ?[]const u8,
+            enable_thinking: bool,
+            reasoning_effort: ?[]const u8,
+            continue_final: bool,
+            preserve_thinking: ?bool,
+        ) WriteError!void {
+            if (tools_json) |t| try h.field(t) else try h.update("(no-tools)");
+            try h.update("\x1e");
+            if (tool_choice_instruction) |t| try h.field(t) else try h.update("(no-tc)");
+            try h.update("\x1e");
+            try h.update(if (enable_thinking) "thinking=on" else "thinking=off");
+            try h.update("\x1e");
+            if (reasoning_effort) |e| try h.field(e) else try h.update("(no-effort)");
+            try h.update("\x1e");
+            try h.update(if (continue_final) "continue=on" else "continue=off");
+            try h.update("\x1e");
+            try h.update(if (preserve_thinking) |p| (if (p) "preserve=on" else "preserve=off") else "(no-preserve)");
         }
     };
 
@@ -168,11 +277,13 @@ pub const TokenizeCache = struct {
         return null;
     }
 
-    /// Insert `tokens` under `key`, evicting the LRU entry if at capacity.
-    /// The cache makes its own copy of `tokens` — caller retains ownership
-    /// of the input slice.
+    /// Insert `tokens` under `key`, evicting LRU entries if at entry capacity or byte budget.
+    /// Entries exceeding `max_entry_bytes` or `max_total_bytes` are skipped without evicting existing entries.
+    /// The cache makes its own copy of `tokens` — caller retains ownership of the input slice.
     pub fn put(self: *TokenizeCache, io: std.Io, key: Key, tokens: []const u32) !void {
         if (self.capacity == 0) return;
+        const size = entryBytes(key.bytes.len, tokens.len);
+        if (size > self.max_entry_bytes or size > self.max_total_bytes) return;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         // Skip if already present (rare race: two requests with same key
@@ -188,8 +299,9 @@ pub const TokenizeCache = struct {
         errdefer self.allocator.free(owned);
         const key_bytes = try self.allocator.dupe(u8, key.bytes);
         errdefer self.allocator.free(key_bytes);
-        if (self.entries.items.len >= self.capacity) {
-            // Evict LRU. We always have ≥ 1 entry here because capacity ≥ 1.
+        while (self.entries.items.len > 0 and
+            (self.entries.items.len >= self.capacity or self.total_bytes +| size > self.max_total_bytes))
+        {
             var lru_idx: usize = 0;
             var lru_used: u64 = self.entries.items[0].last_used;
             for (self.entries.items, 0..) |*e, i| {
@@ -198,16 +310,15 @@ pub const TokenizeCache = struct {
                     lru_idx = i;
                 }
             }
-            self.allocator.free(self.entries.items[lru_idx].tokens);
-            self.allocator.free(self.entries.items[lru_idx].key_bytes);
-            self.entries.items[lru_idx] = .{ .key = key.hash, .key_bytes = key_bytes, .tokens = owned, .last_used = blk: {
-                self.counter += 1;
-                break :blk self.counter;
-            } };
-        } else {
-            self.counter += 1;
-            try self.entries.append(self.allocator, .{ .key = key.hash, .key_bytes = key_bytes, .tokens = owned, .last_used = self.counter });
+            const victim = self.entries.swapRemove(lru_idx);
+            self.total_bytes -|= entryBytes(victim.key_bytes.len, victim.tokens.len);
+            self.allocator.free(victim.tokens);
+            self.allocator.free(victim.key_bytes);
         }
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        self.counter += 1;
+        self.entries.appendAssumeCapacity(.{ .key = key.hash, .key_bytes = key_bytes, .tokens = owned, .last_used = self.counter });
+        self.total_bytes += size;
     }
 };
 
@@ -359,6 +470,45 @@ test "TokenizeCache: a hit is the same key bytes, never only the same hash" {
     const hit = (try cache.get(io, .{ .hash = 7, .bytes = &put_bytes }, a)).?;
     defer a.free(hit);
     try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, hit);
+}
+
+test "M-47: TokenizeCache bounds per-entry and total byte usage and keyForCapped aborts oversized keys" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    // Budget: max 32 bytes per entry, max 48 bytes total across up to 4 entries.
+    var cache = TokenizeCache.initWithBudget(a, 4, 32, 48);
+    defer cache.deinit();
+
+    const k1 = keyOf("12345678"); // 8 key bytes + 4*4 = 24 bytes
+    const k2 = keyOf("abcdefgh"); // 8 key bytes + 4*4 = 24 bytes -> total 48 bytes
+    const k3 = keyOf("ijklmnop"); // 8 key bytes + 4*4 = 24 bytes -> must evict k1
+    const big_tokens = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }; // 36 token bytes > 32 max_entry_bytes
+
+    try cache.put(io, k1, &.{ 1, 2, 3, 4 });
+    try cache.put(io, k2, &.{ 5, 6, 7, 8 });
+    try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 48), cache.total_bytes);
+
+    // Oversized entry is skipped without evicting k1 or k2.
+    try cache.put(io, keyOf("big"), &big_tokens);
+    try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 48), cache.total_bytes);
+
+    // Touch k1 so k2 becomes LRU; inserting k3 must evict k2 to stay within max_total_bytes.
+    const hit1 = (try cache.get(io, k1, a)).?;
+    defer a.free(hit1);
+    try cache.put(io, k3, &.{ 9, 10, 11, 12 });
+    try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
+    try std.testing.expect(cache.total_bytes <= 48);
+    try std.testing.expectEqual(@as(?[]u32, null), try cache.get(io, k2, a));
+    const hit3 = (try cache.get(io, k3, a)).?;
+    defer a.free(hit3);
+    try std.testing.expectEqualSlices(u32, &.{ 9, 10, 11, 12 }, hit3);
+
+    // keyForCapped returns null without allocating an unbounded key buffer.
+    const long_msg = [_]chat_mod.Message{.{ .role = "user", .content = "this message easily exceeds a tiny cap" }};
+    const capped = try TokenizeCache.keyForCapped(a, &long_msg, null, null, false, null, false, null, 16);
+    try std.testing.expectEqual(@as(?TokenizeCache.Key, null), capped);
 }
 
 pub fn testKey(messages: []const chat_mod.Message, tools_json: ?[]const u8, tool_choice_instruction: ?[]const u8, enable_thinking: bool, reasoning_effort: ?[]const u8, continue_final: bool, preserve_thinking: ?bool) !u64 {
