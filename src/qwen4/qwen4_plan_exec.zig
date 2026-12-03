@@ -428,7 +428,7 @@ pub const Plans = struct {
             4;
         try fixed_ring.ensureSlice(p.hidden_all_fixed[0..ha_slots], verify_max * hc_hidden, .bfloat16, s);
         const cap_rows: c_int = if (cfg.dflash.loaded) wide_cap else verify_max;
-        try fixed_ring.ensureSlice(&p.capture_layers_fixed, cap_rows * @as(c_int, @intCast(cfg.hidden_size)), .bfloat16, s);
+        try fixed_ring.ensureSlice(&p.capture_layers_fixed, cap_rows * hc_hidden, .bfloat16, s);
         try fixed_ring.ensureSlice(&p.stream_fixed, stream_rows * hc_hidden, .bfloat16, s);
         if (p.has_mtp) {
             try fixed_ring.ensureCap(&p.wide_hidden_all_fixed, wide_cap * hc_hidden, .bfloat16, s);
@@ -584,17 +584,36 @@ pub fn keepInFixedOne(slot: *?Arr, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream)
     return fixed_ring.keepOne(slot, arr, min_cap, s);
 }
 
-/// Retains a `ctx.capture_layers` slice (DFlash / tap) into `p.capture_layers_fixed` before `endExec`
-/// so arena-backed layer captures never escape with `error.PlanEscape`.
+/// Retains a `ctx.capture_layers` slice (DFlash / tap / `cl.input`) into `p.capture_layers_fixed`
+/// before `endExec` so arena-backed layer captures never escape with `error.PlanEscape` and an
+/// oversized capture never reallocates a ring slot inside the active scratch arena.
 pub fn keepCaptureLayer(xfm: *Trunk, p: *Plans, arr: *Arr) !void {
     if (arr.ctx == null) return;
     const s = xfm.s;
     if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
-    if (mlx.mlx_array_dtype(arr.*) != .bfloat16) {
+    const dt = mlx.mlx_array_dtype(arr.*);
+    if (dt != .bfloat16) {
         try keepGlue(xfm, arr);
         return;
     }
-    try keepInFixedSlice(&p.capture_layers_fixed, &p.capture_layers_turn, arr, 1, s);
+    const n_usize = mlx.mlx_array_size(arr.*);
+    if (n_usize > std.math.maxInt(c_int)) return error.TensorShape;
+    const n: c_int = @intCast(n_usize);
+    const idx = try pickSoleSlice(&p.capture_layers_fixed, &p.capture_layers_turn, s);
+    const slot = &p.capture_layers_fixed[idx];
+    const fits = if (slot.*) |b| blk: {
+        const bsh = mlx.getShape(b);
+        break :blk mlx.mlx_array_dtype(b) == dt and bsh.len == 2 and bsh[1] == 1 and bsh[0] >= n;
+    } else false;
+    if (!fits) {
+        if (core.poolGate() != .open) return error.Qwen4FixedBlocksHeld;
+        const wide = core.widePhase();
+        defer wide.end();
+        try fixed_ring.ensureCap(slot, n, dt, s);
+    }
+    const kept = try fixed_ring.storeFixed(slot, arr.*, 1, s);
+    _ = mlx.mlx_array_free(arr.*);
+    arr.* = kept;
 }
 
 /// Keeps a generic glue result from `mtp_round.zig` / `qwen4_mtp_batch.zig` inside `Plans` fixed ring banks.

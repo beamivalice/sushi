@@ -2180,24 +2180,95 @@ test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without Pla
     try qwen4_store.reserveFor(xfm, &sl.cache, sl.entries, reach, null);
 
     const cap_ids = [_]u32{0};
-    var cap_out = [_]Arr{mlx.mlx_array_new()};
-    defer _ = mlx.mlx_array_free(cap_out[0]);
-    var cl: trunk_mod.CaptureLayers = .{ .ids = &cap_ids, .out = &cap_out, .hc_mean = xfm.config.hc_count };
-    sl.ctx.capture_layers = &cl;
-    defer sl.ctx.capture_layers = null;
-
-    const tok = (try idsInput(xfm, &.{7})) orelse return error.ExpectedIdsInput;
-    defer _ = mlx.mlx_array_free(tok);
+    const hidden: c_int = @intCast(xfm.config.hidden_size);
+    const hc_hidden: c_int = @intCast(xfm.config.hc_count * xfm.config.hidden_size);
 
     const pool_was = core.poolGate();
     try core.closePool(.refuse);
     defer core.closePool(pool_was) catch {};
     const ref0 = core.pool_refusals;
 
-    const out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok);
-    defer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_array_eval(out));
-    try t.expect(cap_out[0].ctx != null);
-    try mlx.check(mlx.mlx_array_eval(cap_out[0]));
-    try t.expectEqual(ref0, core.pool_refusals);
+    // 1. Narrow 1-row capture with both `cl.input` (full HC stream) and `cl.hc_mean > 0` layer tap.
+    {
+        var cap_in = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cap_in);
+        var cap_out = [_]Arr{mlx.mlx_array_new()};
+        defer _ = mlx.mlx_array_free(cap_out[0]);
+        var cl: trunk_mod.CaptureLayers = .{
+            .ids = &cap_ids,
+            .out = &cap_out,
+            .input = &cap_in,
+            .hc_mean = xfm.config.hc_count,
+        };
+        sl.ctx.capture_layers = &cl;
+        defer sl.ctx.capture_layers = null;
+
+        const tok = (try idsInput(xfm, &.{7})) orelse return error.ExpectedIdsInput;
+        defer _ = mlx.mlx_array_free(tok);
+        const out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok);
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        try t.expect(cap_in.ctx != null);
+        try t.expect(cap_out[0].ctx != null);
+        try mlx.check(mlx.mlx_array_eval(cap_in));
+        try mlx.check(mlx.mlx_array_eval(cap_out[0]));
+        try t.expectEqualSlices(c_int, &.{ 1, 1, hc_hidden }, mlx.getShape(cap_in));
+        try t.expectEqualSlices(c_int, &.{ 1, 1, hidden }, mlx.getShape(cap_out[0]));
+        try t.expectEqual(ref0, core.pool_refusals);
+    }
+
+    // 2. Multi-row (seq_len = 5) full-stream capture (`cl.hc_mean = 0`) with `cl.input != null`
+    //    (exceeds `verify_max * hidden` when `hc_count == 4`, proving `hc_hidden` ring sizing).
+    {
+        var cap_in = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cap_in);
+        var cap_out = [_]Arr{mlx.mlx_array_new()};
+        defer _ = mlx.mlx_array_free(cap_out[0]);
+        var cl: trunk_mod.CaptureLayers = .{
+            .ids = &cap_ids,
+            .out = &cap_out,
+            .input = &cap_in,
+            .hc_mean = 0,
+        };
+        sl.ctx.capture_layers = &cl;
+        defer sl.ctx.capture_layers = null;
+
+        const tok5 = (try idsInput(xfm, &.{ 1, 2, 3, 4, 5 })) orelse return error.ExpectedIdsInput;
+        defer _ = mlx.mlx_array_free(tok5);
+        const out5 = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok5);
+        defer _ = mlx.mlx_array_free(out5);
+        try mlx.check(mlx.mlx_array_eval(out5));
+        try t.expect(cap_in.ctx != null);
+        try t.expect(cap_out[0].ctx != null);
+        try mlx.check(mlx.mlx_array_eval(cap_in));
+        try mlx.check(mlx.mlx_array_eval(cap_out[0]));
+        try t.expectEqualSlices(c_int, &.{ 1, 5, hc_hidden }, mlx.getShape(cap_in));
+        try t.expectEqualSlices(c_int, &.{ 1, 5, hc_hidden }, mlx.getShape(cap_out[0]));
+        try t.expectEqual(ref0, core.pool_refusals);
+    }
+
+    // 3. Oversized capture past `verify_max` under sealed pool refuses cleanly with
+    //    `error.Qwen4FixedBlocksHeld` (never reallocates inside the scratch arena or corrupts slots).
+    {
+        var over_ids: [20]i32 = undefined;
+        for (&over_ids, 0..) |*v, i| v.* = @intCast(i + 1);
+        var cap_in = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cap_in);
+        var cap_out = [_]Arr{mlx.mlx_array_new()};
+        defer _ = mlx.mlx_array_free(cap_out[0]);
+        var cl: trunk_mod.CaptureLayers = .{
+            .ids = &cap_ids,
+            .out = &cap_out,
+            .input = &cap_in,
+            .hc_mean = 0,
+        };
+        sl.ctx.capture_layers = &cl;
+        defer sl.ctx.capture_layers = null;
+
+        const tok20 = (try idsInput(xfm, &over_ids)) orelse return error.ExpectedIdsInput;
+        defer _ = mlx.mlx_array_free(tok20);
+        try t.expectError(error.Qwen4FixedBlocksHeld, qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok20));
+        try t.expect(cap_in.ctx == null);
+        try t.expectEqual(ref0, core.pool_refusals);
+    }
 }

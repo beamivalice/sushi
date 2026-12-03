@@ -1099,6 +1099,13 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         // Boundary zero includes all HC streams, matching the layer outputs.
         if (ctx.capture_layers) |cl| if (cl.input) |slot| {
             _ = mlx.mlx_array_set(slot, h);
+            if (ex.plans) |p| {
+                qwen4_plan.keepCaptureLayer(self, p, slot) catch |e| {
+                    _ = mlx.mlx_array_free(slot.*);
+                    slot.* = .{ .ctx = null };
+                    return e;
+                };
+            }
         };
         // M-RoPE chunk tables: read by every full-attn layer AND the QSA
         // indexer's queries (its pooled block keys take a strided build).
@@ -1344,7 +1351,11 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                             slot.* = tap;
                         }
                         if (ex.plans) |p| {
-                            try qwen4_plan.keepCaptureLayer(self, p, slot);
+                            qwen4_plan.keepCaptureLayer(self, p, slot) catch |e| {
+                                _ = mlx.mlx_array_free(slot.*);
+                                slot.* = .{ .ctx = null };
+                                return e;
+                            };
                         }
                     }
                 }
