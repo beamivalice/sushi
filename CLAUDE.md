@@ -2,7 +2,7 @@ The engine is your own code base and you will keep working on this, any defect y
 
 # Sushi — project context for AI
 
-A native Zig engine (`1.9.0-dev3` in `build.zig.zon`) for Apple Silicon serving Qwen3.8-Flash-Next (`qwen4_exp`), GLM-5.3-Flash (`glm5_next`),
+A native Zig engine (`1.9.0` in `build.zig.zon`) for Apple Silicon serving Qwen3.8-Flash-Next (`qwen4_exp`), GLM-5.3-Flash (`glm5_next`),
 DeepSeek-V4.1-Flash (`deepseek_v41`), Hy4-Flash (`hy_v4_flash`, from 1.8.0), and experimental Step-5 (`step5_vl`, unshipped — no published STQ pack yet); MiMo-V2.6-Flash (`mimo_v2`) is unsupported from 1.5.1 (never
 release-gated). **Sushi Cooler** is the primary Metal engine: Hy4-Flash (`DFly2`, `kv8`, `16`/`8` NAX/SIMD rows or `streamedRowsCap`) and Step-5 (`MTP-3`, `kv8`/`kv6`/`kv4`, `16`/`8` NAX/SIMD rows or `streamedRowsCap`) are
 Cooler-only; Qwen (`rowCap 8`, MTP, `kv8`) and DeepSeek (`DSpark`, `16`/`8` resident or `streamedRowsCap` when `slots >= 2 * top_k`)
