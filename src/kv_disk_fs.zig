@@ -15,6 +15,27 @@ const write_stats = @import("disk_write_stats.zig");
 const Allocator = std.mem.Allocator;
 const Vfs = prefix_vfs.Vfs;
 
+var delete_failures: std.atomic.Value(u64) = .init(0);
+
+/// Number of VFS `unlink` / `deleteTree` failures (excluding `FileNotFound`).
+pub fn deleteFailures() u64 {
+    return delete_failures.load(.monotonic);
+}
+
+/// Rate-limit failure warnings: log on the first failure, powers of two up to 1024, then every 1024th.
+fn shouldWarnFailure(count: u64) bool {
+    if (count == 0) return false;
+    if (count <= 1024) return (count & (count - 1)) == 0;
+    return count % 1024 == 0;
+}
+
+fn recordDeleteFailure(op: []const u8, path: []const u8, err: anyerror) void {
+    const n = delete_failures.fetchAdd(1, .monotonic) + 1;
+    if (shouldWarnFailure(n)) {
+        log.warn("  [disk-cache] {s} {s} failed ({s}, failures={d})\n", .{ op, path, @errorName(err), n });
+    }
+}
+
 /// What the tier reads of a file.
 pub const Stat = struct { size: u64, nlink: u64, inode: u64, mtime_ns: i128 };
 pub const DirEntry = prefix_vfs.DirEntry;
@@ -135,11 +156,30 @@ pub const Fs = struct {
         if (self.stats) |st| st.recordStored(kind, n);
     }
 
-    pub fn deleteFile(self: *const Fs, path: []const u8) void {
-        const r = self.rel(path) orelse return;
+    /// Unlinks `path` from the VFS, treating `error.FileNotFound` as already removed.
+    /// Surfaces real failures (`AccessDenied`, `VfsBroken`, `IsDir`, `BadPathName`, I/O, etc.).
+    pub fn tryDeleteFile(self: *const Fs, path: []const u8) !void {
+        const r = self.rel(path) orelse return error.BadPathName;
         const before = self.begin();
         defer self.counted(before, .meta);
-        self.vfs.unlink(r) catch {};
+        self.vfs.unlink(r) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
+
+    /// Unlinks `path` from the VFS. Returns `true` when the file was removed or was already absent
+    /// (`error.FileNotFound`), and `false` on real failures (`AccessDenied`, `VfsBroken`, `IsDir`, I/O, etc.).
+    pub fn deleteFileChecked(self: *const Fs, path: []const u8) bool {
+        self.tryDeleteFile(path) catch |err| {
+            recordDeleteFailure("unlink", path, err);
+            return false;
+        };
+        return true;
+    }
+
+    pub fn deleteFile(self: *const Fs, path: []const u8) void {
+        _ = self.deleteFileChecked(path);
     }
 
     /// Updates `path`'s mtime in the VFS via a tiny `.touch` journal record (no payload rewrite).
@@ -163,11 +203,30 @@ pub const Fs = struct {
         return self.vfs.link(old_sub, new_sub);
     }
 
-    pub fn deleteTree(self: *const Fs, dir: []const u8) void {
-        const sub = self.rel(dir) orelse return;
+    /// Removes `dir` and everything below it from the VFS, treating a missing path as already removed.
+    /// Surfaces real failures (`AccessDenied`, `VfsBroken`, `InvalidPath`, `BadPathName`, I/O, etc.).
+    pub fn tryDeleteTree(self: *const Fs, dir: []const u8) !void {
+        const sub = self.rel(dir) orelse return error.BadPathName;
         const before = self.begin();
         defer self.counted(before, .meta);
-        self.vfs.deleteTree(sub) catch {};
+        self.vfs.deleteTree(sub) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
+
+    /// Removes `dir` and everything below it from the VFS. Returns `true` when removed or already absent
+    /// (`error.FileNotFound`), and `false` on real failures (`AccessDenied`, `VfsBroken`, `InvalidPath`, I/O, etc.).
+    pub fn deleteTreeChecked(self: *const Fs, dir: []const u8) bool {
+        self.tryDeleteTree(dir) catch |err| {
+            recordDeleteFailure("deleteTree", dir, err);
+            return false;
+        };
+        return true;
+    }
+
+    pub fn deleteTree(self: *const Fs, dir: []const u8) void {
+        _ = self.deleteTreeChecked(dir);
     }
 
     pub fn mkdirp(self: *const Fs, dir: []const u8) !void {
@@ -773,4 +832,105 @@ test "kv_disk_fs: multi-part stageSafetensorsBytes fails with WriteTicketAborted
     w.drain();
     try testing.expect(fs.stat(probe) == null);
     try testing.expect(!w.isPending(probe));
+}
+
+test "kv_disk_fs: tryDeleteFile/tryDeleteTree and checked helpers surface real failures while treating FileNotFound as removed" {
+    const io = testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    const e1_dir = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{root});
+    defer testing.allocator.free(e1_dir);
+    const f1 = try std.fmt.allocPrint(testing.allocator, "{s}/e1/a.bin", .{root});
+    defer testing.allocator.free(f1);
+    const f2 = try std.fmt.allocPrint(testing.allocator, "{s}/e1/b.bin", .{root});
+    defer testing.allocator.free(f2);
+    const missing = try std.fmt.allocPrint(testing.allocator, "{s}/e1/missing.bin", .{root});
+    defer testing.allocator.free(missing);
+    const missing_dir = try std.fmt.allocPrint(testing.allocator, "{s}/e999", .{root});
+    defer testing.allocator.free(missing_dir);
+    const outside = "/tmp/outside-kv-disk-fs-root/file.bin";
+
+    {
+        var fs = try Fs.open(testing.allocator, io, root);
+        defer fs.close();
+        try fs.mkdirp(e1_dir);
+        try fs.writeInPlace(f1, "hello", .meta);
+        try fs.writeInPlace(f2, "world", .meta);
+
+        // Missing file / dir -> FileNotFound treated as already removed, zero failure increments.
+        const fails0 = deleteFailures();
+        try fs.tryDeleteFile(missing);
+        try testing.expect(fs.deleteFileChecked(missing));
+        try fs.tryDeleteTree(missing_dir);
+        try testing.expect(fs.deleteTreeChecked(missing_dir));
+        try testing.expectEqual(fails0, deleteFailures());
+
+        // Real errors: IsDir on tryDeleteFile, BadPathName outside root, OutOfMemory via fail_apply_once.
+        try testing.expectError(error.IsDir, fs.tryDeleteFile(e1_dir));
+        try testing.expect(!fs.deleteFileChecked(e1_dir));
+        try testing.expectError(error.BadPathName, fs.tryDeleteFile(outside));
+        try testing.expect(!fs.deleteFileChecked(outside));
+        try testing.expectError(error.BadPathName, fs.tryDeleteTree(outside));
+        try testing.expect(!fs.deleteTreeChecked(outside));
+        try testing.expectEqual(fails0 + 3, deleteFailures());
+
+        fs.vfs.fail_apply_once = true;
+        try testing.expectError(error.OutOfMemory, fs.tryDeleteFile(f1));
+        try testing.expect(fs.stat(f1) != null);
+        fs.vfs.fail_apply_once = true;
+        try testing.expect(!fs.deleteFileChecked(f1));
+        try testing.expect(fs.stat(f1) != null);
+        fs.vfs.fail_apply_once = true;
+        try testing.expect(!fs.deleteTreeChecked(e1_dir));
+        try testing.expect(fs.stat(f1) != null);
+
+        // Normal file unlink succeeds.
+        try fs.tryDeleteFile(f1);
+        try testing.expect(fs.stat(f1) == null);
+    }
+
+    // Unwritable VFS directory (chmod 0o500) opened read-only -> AccessDenied on existing file/tree,
+    // while already-missing paths still report removed.
+    const v_dir = try std.fmt.allocPrint(testing.allocator, "{s}/v", .{root});
+    defer testing.allocator.free(v_dir);
+    var v_z_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    @memcpy(v_z_buf[0..v_dir.len], v_dir);
+    v_z_buf[v_dir.len] = 0;
+    const v_z: [*:0]const u8 = @ptrCast(&v_z_buf);
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(v_z, 0o500));
+    defer _ = std.c.chmod(v_z, 0o700);
+
+    {
+        const ro_vfs = try Vfs.open(testing.allocator, io, root, .{ .read_only = true });
+        var ro_fs: Fs = .{ .allocator = testing.allocator, .io = io, .root = root, .vfs = ro_vfs };
+        defer ro_fs.close();
+
+        const fails_ro = deleteFailures();
+        try testing.expectError(error.AccessDenied, ro_fs.tryDeleteFile(f2));
+        try testing.expect(!ro_fs.deleteFileChecked(f2));
+        try testing.expectError(error.AccessDenied, ro_fs.tryDeleteTree(e1_dir));
+        try testing.expect(!ro_fs.deleteTreeChecked(e1_dir));
+        try testing.expectEqual(fails_ro + 2, deleteFailures());
+        try testing.expect(ro_fs.stat(f2) != null);
+
+        // Already-missing paths still return success/true on read-only VFS.
+        try ro_fs.tryDeleteFile(missing);
+        try testing.expect(ro_fs.deleteFileChecked(missing));
+        try ro_fs.tryDeleteTree(missing_dir);
+        try testing.expect(ro_fs.deleteTreeChecked(missing_dir));
+        try testing.expectEqual(fails_ro + 2, deleteFailures());
+    }
+
+    // Restore permissions and confirm normal deleteTree succeeds.
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(v_z, 0o700));
+    {
+        var fs2 = try Fs.open(testing.allocator, io, root);
+        defer fs2.close();
+        try testing.expect(fs2.stat(f2) != null);
+        try testing.expect(fs2.deleteTreeChecked(e1_dir));
+        try testing.expect(fs2.stat(f2) == null);
+    }
 }
