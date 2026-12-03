@@ -1,8 +1,9 @@
 //! SSD prefix cache persistence: commit pieces, chunk/point/ring/spec serialization, held points, donor linking.
 //!
-//! Strictly acyclic leaf (Rank 5): depends only on `kv_disk_types.zig` and `kv_disk_index.zig`,
-//! taking `prefix_arch` hooks explicitly from `kv_disk_cache.zig`. Never imports `kv_disk_cache.zig`,
-//! `kv_disk_restore.zig`, `arch/prefix.zig`, or `model.zig`.
+//! Strictly acyclic leaf (Rank 4): depends only on lower `kv_disk_*` leaves (`kv_disk_writer.zig`,
+//! `kv_disk_fs.zig`, `kv_disk_types.zig`, `kv_disk_index.zig`), taking `prefix_arch` hooks explicitly
+//! from `kv_disk_cache.zig`. Never imports `kv_disk_cache.zig`, `kv_disk_restore.zig`,
+//! `arch/prefix.zig`, or `model.zig`.
 
 const std = @import("std");
 const mlx = @import("mlx.zig");
@@ -14,13 +15,19 @@ const write_stats = @import("disk_write_stats.zig");
 const log = @import("log.zig");
 const disk_placement = @import("disk_placement.zig");
 const disk_format = @import("disk_format.zig");
+const disk_writer = @import("kv_disk_writer.zig");
+const kv_disk_fs = @import("kv_disk_fs.zig");
 const vt = @import("prefix_vfs_tensors.zig");
 const safetensors = @import("safetensors.zig");
 const types = @import("kv_disk_types.zig");
 const kv_disk_index = @import("kv_disk_index.zig");
 
+const mod = @This();
+
 const IndexEntry = types.IndexEntry;
 const HeldPoint = types.HeldPoint;
+const GrownSpec = types.GrownSpec;
+const PointKey = types.PointKey;
 const RingFile = types.RingFile;
 const SpecMeta = types.SpecMeta;
 const SpecHeadMeta = types.SpecHeadMeta;
@@ -65,6 +72,109 @@ pub const SpecCommit = struct {
     head_aux: ?*const trunk.SSMCacheEntrySnapshot = null,
     head_pos_base: c_int = 0,
     head_marks: []const trunk.QsaHeadMark = &.{},
+};
+
+/// Everything one commit persists. A struct, not twelve positional parameters: the v10 media
+/// identity would otherwise grow five signatures and every call site of each.
+pub const CommitParams = struct {
+    kv_entries: []const trunk.KVCacheEntry,
+    step: usize,
+    config: kv_quant.KVQuantConfig,
+    tokens: []const u32,
+    has_tools: bool,
+    ssm_checkpoints: ?[]const trunk.SSMCheckpoint = null,
+    dflash_snap: ?SpecCommit = null,
+    mtp_snap: ?SpecCommit = null,
+    ring: ?RingCommit = null,
+    /// The media chain the rows were computed under: its last block's key and the first
+    /// placeholder position. A record may claim only the blocks it covers
+    /// (`prefix_cache.truncatedMediaKey`); 0 / null is a record with no media row.
+    vision_key: u64 = 0,
+    media_start: ?u32 = null,
+    /// The request's media blocks (`prefix_policy.MediaSpan`): lets chunk and row-segment
+    /// donors share every block this commit extends past, and narrows the stamp on a budget cut.
+    media_chain: []const prefix_policy.MediaSpan = &.{},
+    /// The SSD entry and rows the request's prefix was restored from: those rows are that entry's chunk bytes.
+    restored: ?RestoredRows = null,
+};
+
+/// How much of the entry one call writes: by default a piece per call with the writer
+/// finishing it, `whole` every piece now, `flush_bound` the write-through's one-chunk bound.
+pub const CommitOpts = struct { whole: bool = false, flush_bound: ?u64 = null };
+
+/// Where a restore point at `pos` is stored: held in RAM when the tier is unsplit and holds that stride, else on the volume.
+pub const PointStorage = enum { ram_held, volume };
+
+pub const SpecSidecarResult = struct {
+    bytes: u64 = 0,
+    dflash: ?SpecMeta = null,
+    mtp: ?SpecMeta = null,
+    /// The MTP history's whole segments (owned) and how many lead as links; `written` is what this call wrote.
+    segs: []SideSeg = &.{},
+    segs_inherited: u32 = 0,
+    written: u64 = 0,
+};
+
+/// The segments a commit may keep or link instead of writing: the entry's own and a donor's.
+pub const SegPrev = struct {
+    id: u64 = 0,
+    own: []const SideSeg = &.{},
+    own_inherited: u32 = 0,
+    donor_id: ?u64 = null,
+    donor: []const SideSeg = &.{},
+};
+
+pub const SegResult = struct { segs: []SideSeg = &.{}, inherited: u32 = 0, written: u64 = 0 };
+
+/// One staged tensor on the way to a safetensors file. `rows` names its token rows, which the content-addressed
+/// layer stores by absolute position, so a rewrite shares the row groups it keeps; plain files ignore it.
+pub const NamedTensor = struct { key: []u8, arr: mlx.mlx_array, rows: ?vt.RowMap = null };
+
+pub const TensorViews = struct {
+    tensors: []vt.Tensor,
+    /// Empty when no tensor has rows, else parallel to `tensors`.
+    maps: []?vt.RowMap,
+
+    pub fn deinit(self: TensorViews, allocator: std.mem.Allocator) void {
+        allocator.free(self.tensors);
+        allocator.free(self.maps);
+    }
+};
+
+pub const MetaPair = disk_format.MetaPair;
+pub const no_meta: []const MetaPair = &[_]MetaPair{};
+
+pub const SsmPersistResult = struct {
+    /// Persisted checkpoint positions, sorted ascending. Owned.
+    positions: []u32,
+    /// Per-file byte sizes, parallel to `positions`. Owned.
+    bytes: []u64,
+    /// The entry's row segments after this flush (`IndexEntry.grown`) and their span. Owned.
+    grown: []u64,
+    grown_span: u32,
+    /// All target checkpoints made it to disk this flush (false → the
+    /// per-flush byte cap deferred some; the caller keeps the entry dirty).
+    complete: bool,
+
+    pub fn deinit(self: *SsmPersistResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.positions);
+        allocator.free(self.bytes);
+        allocator.free(self.grown);
+    }
+};
+
+/// Where a commit can write a ring file: `rows` below `pos` of `entries`' ringed layers.
+pub const RingSource = struct { pos: u32, rows: u32, entries: []const trunk.KVCacheEntry };
+
+const SsmPair = struct { pos: u32, bytes: u64 };
+
+const FilteredCps = struct {
+    slice: ?[]const trunk.SSMCheckpoint,
+    owned: ?[]trunk.SSMCheckpoint = null,
+
+    fn deinit(self: FilteredCps, allocator: std.mem.Allocator) void {
+        if (self.owned) |o| allocator.free(o);
+    }
 };
 
 /// The KV extent one commit would persist, in tokens: clamped to the token record (the cache
@@ -142,18 +252,1291 @@ pub fn sliceAxis(out: *mlx.mlx_array, src: mlx.mlx_array, axis: usize, r0: c_int
     try mlx.check(mlx.mlx_slice(out, src, &st, shape.len, &sp, shape.len, &sd, shape.len, s));
 }
 
+// ── Top-level T-independent budget & byte-accounting helpers ──
+
+/// What an entry holds on disk so far: its flushed rows and its checkpoint and ring files.
+pub fn storeProgressIn(entries: []const IndexEntry, id: u64) ?[3]usize {
+    for (entries) |*e| {
+        if (e.id == id) return .{ e.kv_len, e.ssm_positions.len, e.rings.len };
+    }
+    return null;
+}
+
+pub fn pointStorageFor(has_grown: bool, hold_stride: u32, held_cap: u64, pos: u32) PointStorage {
+    return if (!has_grown and hold_stride != 0 and pos % hold_stride != 0 and held_cap > 0) .ram_held else .volume;
+}
+
+/// What `cp`'s file occupies: whole, or with a split tier its fixed arrays and the rows past its last whole span.
+pub fn pointFileBytesFor(grown: ?GrownSpec, cp: *const trunk.SSMCheckpoint) u64 {
+    const whole = checkpointFileBytes(cp);
+    const g = grown orelse return whole;
+    return whole -| g.row_bytes *| cp.pos +| g.row_bytes *| (cp.pos % g.span);
+}
+
+/// Volume bytes a restore point checkpoint will occupy on disk (0 when released or held in RAM).
+pub fn pointVolumeBytesFor(grown: ?GrownSpec, hold_stride: u32, held_cap: u64, cp: *const trunk.SSMCheckpoint) u64 {
+    if (cp.pos == 0 or cp.isReleased()) return 0;
+    const p: u32 = @intCast(@min(cp.pos, std.math.maxInt(u32)));
+    const sz = pointFileBytesFor(grown, cp);
+    if (pointStorageFor(grown != null, hold_stride, held_cap, p) == .ram_held and sz <= held_cap) return 0;
+    return sz;
+}
+
+/// What a record of rows [0, p) of `kv_entries` occupies with no chunk shared: its chunks, the
+/// checkpoints and ring files the entry keeps at or below `p`, the token record, the manifest
+/// and `extra` (its spec sidecar). Headers are an allowance, not an exact count.
+pub fn entryBytesAtFor(
+    chunk_tokens: u32,
+    ssm_max_per_entry: usize,
+    grown: ?GrownSpec,
+    hold_stride: u32,
+    held_cap: u64,
+    kv_entries: []const trunk.KVCacheEntry,
+    p: u32,
+    cps: ?[]const trunk.SSMCheckpoint,
+    ring_srcs: []const RingSource,
+    extra: u64,
+) u64 {
+    var row: u64 = 0;
+    var tensors: u64 = 0;
+    for (kv_entries) |*e| {
+        if (!e.initialized or e.ringed) continue;
+        for (layerArrays(e)) |a| {
+            const rb = rowBytes(a);
+            if (rb == 0) continue;
+            row += rb;
+            tensors += 1;
+        }
+    }
+    const chunks: u64 = if (chunk_tokens > 0) (@as(u64, p) + chunk_tokens - 1) / chunk_tokens else 0;
+    var total: u64 = @as(u64, p) * (row + 4) + chunks * (FILE_OVERHEAD_BYTES + tensors * TENSOR_OVERHEAD_BYTES) + FILE_OVERHEAD_BYTES + extra;
+    var cp_bytes: u64 = 0;
+    var cp_count: u64 = 0;
+    var top: u64 = 0;
+    if (cps) |list| for (list) |*cp| {
+        if (cp.pos == 0 or cp.pos > p) continue;
+        const vb = pointVolumeBytesFor(grown, hold_stride, held_cap, cp);
+        if (vb > 0) {
+            cp_bytes += vb;
+            cp_count += 1;
+        }
+        if (!cp.isReleased()) top = @max(top, cp.pos);
+    };
+    // Retention keeps at most `ssm_max_per_entry` of them.
+    if (cp_count > ssm_max_per_entry) cp_bytes = cp_bytes * ssm_max_per_entry / cp_count;
+    total += cp_bytes;
+    if (grown) |g| {
+        var arrays: u64 = 0;
+        for (g.divs) |d| arrays += @intFromBool(d != 0);
+        const segs = top / g.span;
+        total += segs * (g.span * g.row_bytes + FILE_OVERHEAD_BYTES + 2 * arrays * TENSOR_OVERHEAD_BYTES);
+    }
+    for (ring_srcs) |src| {
+        if (src.pos <= p) total += ringFileBytes(src);
+    }
+    return total;
+}
+
+/// What the checkpoint files of a record over the tier's budget may take once only its oldest points
+/// go: the budget less everything but the points, when the newest point and the newest grid point
+/// alone fit. Zero when the record fits whole, has no checkpoints, or its rows alone overflow.
+pub fn pointBudgetFor(
+    max_bytes: u64,
+    chunk_tokens: u32,
+    ssm_max_per_entry: usize,
+    grown: ?GrownSpec,
+    hold_stride: u32,
+    held_cap: u64,
+    kv_entries: []const trunk.KVCacheEntry,
+    kv_target: u32,
+    cps_opt: ?[]const trunk.SSMCheckpoint,
+    ring_srcs: []const RingSource,
+    spec_bytes: u64,
+) u64 {
+    const cps = cps_opt orelse return 0;
+    if (max_bytes == 0 or cps.len == 0 or ring_srcs.len > 0) return 0;
+    if (entryBytesAtFor(chunk_tokens, ssm_max_per_entry, grown, hold_stride, held_cap, kv_entries, kv_target, cps, ring_srcs, spec_bytes) <= max_bytes) return 0;
+    var newest: ?*const trunk.SSMCheckpoint = null;
+    var grid: ?*const trunk.SSMCheckpoint = null;
+    for (cps) |*cp| {
+        if (cp.pos == 0 or cp.pos > kv_target or cp.isReleased()) continue;
+        if (newest == null or cp.pos > newest.?.pos) newest = cp;
+        if (cp.pos % POINT_GRID == 0 and (grid == null or cp.pos > grid.?.pos)) grid = cp;
+    }
+    const top = newest orelse return 0;
+    var kept: [2]trunk.SSMCheckpoint = undefined;
+    var n: usize = 0;
+    var vol_n: usize = 0;
+    var pts: u64 = 0;
+    for ([_]?*const trunk.SSMCheckpoint{ grid, top }) |opt| {
+        const cp = opt orelse continue;
+        if (n == 1 and kept[0].pos == cp.pos) continue;
+        kept[n] = cp.*;
+        n += 1;
+        const vb = pointVolumeBytesFor(grown, hold_stride, held_cap, cp);
+        if (vb > 0) {
+            pts += vb;
+            vol_n += 1;
+        }
+    }
+    const with = entryBytesAtFor(chunk_tokens, ssm_max_per_entry, grown, hold_stride, held_cap, kv_entries, kv_target, kept[0..n], ring_srcs, spec_bytes);
+    if (with > max_bytes) return 0;
+    const billed_pts = if (vol_n > ssm_max_per_entry) pts * ssm_max_per_entry / vol_n else pts;
+    return max_bytes -| (with -| billed_pts);
+}
+
+/// The longest restorable record of `kv_entries` that fits the tier's byte budget on its own:
+/// `kv_target` when it fits, else the highest checkpoint or ring restore point that does (any
+/// length when the cache has neither). Null when nothing of `MIN_PERSIST_TOKENS` or more fits.
+pub fn budgetTargetFor(
+    max_bytes: u64,
+    ssm_budget: u64,
+    chunk_tokens: u32,
+    ssm_max_per_entry: usize,
+    grown: ?GrownSpec,
+    hold_stride: u32,
+    held_cap: u64,
+    kv_entries: []const trunk.KVCacheEntry,
+    kv_target: u32,
+    cps: ?[]const trunk.SSMCheckpoint,
+    ring_srcs: []const RingSource,
+    spec_bytes: u64,
+) ?u32 {
+    if (max_bytes == 0 or ssm_budget != 0) return kv_target;
+    if (entryBytesAtFor(chunk_tokens, ssm_max_per_entry, grown, hold_stride, held_cap, kv_entries, kv_target, cps, ring_srcs, spec_bytes) <= max_bytes) return kv_target;
+    var best: u32 = 0;
+    if (ring_srcs.len > 0) {
+        for (ring_srcs) |src| {
+            if (src.pos < kv_target and src.pos > best and entryBytesAtFor(chunk_tokens, ssm_max_per_entry, grown, hold_stride, held_cap, kv_entries, src.pos, cps, ring_srcs, 0) <= max_bytes) best = src.pos;
+        }
+    } else if (cps != null and cps.?.len > 0) {
+        for (cps.?) |*cp| {
+            if (cp.isReleased()) continue;
+            const p: u32 = @intCast(cp.pos);
+            if (p > best and p < kv_target and entryBytesAtFor(chunk_tokens, ssm_max_per_entry, grown, hold_stride, held_cap, kv_entries, p, cps, ring_srcs, 0) <= max_bytes) best = p;
+        }
+    } else {
+        var hi: u32 = kv_target;
+        while (hi - best > 1) {
+            const mid = best + (hi - best) / 2;
+            if (entryBytesAtFor(chunk_tokens, ssm_max_per_entry, grown, hold_stride, held_cap, kv_entries, mid, cps, ring_srcs, 0) <= max_bytes) best = mid else hi = mid;
+        }
+    }
+    return if (best >= MIN_PERSIST_TOKENS) best else null;
+}
+
+/// Entry id holding a complete, restorable copy of `tokens` across `entries`, or null.
+pub fn fullPrefixEntryIdIn(
+    entries: []const IndexEntry,
+    chunk_tokens: u32,
+    kv_entries: []const trunk.KVCacheEntry,
+    step: usize,
+    tokens: []const u32,
+    has_tools: bool,
+    config: kv_quant.KVQuantConfig,
+) ?u64 {
+    const target = persistTargetLen(kv_entries, step, tokens.len);
+    if (target == 0) return null;
+    for (entries) |*e| {
+        if (e.poisoned) continue;
+        if (e.has_tools != has_tools) continue;
+        if (!std.meta.eql(e.quant, config)) continue;
+        if (e.tokens.len < tokens.len) continue;
+        if (!std.mem.eql(u32, e.tokens[0..tokens.len], tokens)) continue;
+        if (e.kv_len < target) continue;
+        if (chunk_tokens == 0) continue;
+        const want: usize = (@as(usize, e.kv_len) + chunk_tokens - 1) / chunk_tokens;
+        if (e.chunk_bytes.len < want) continue;
+        var whole = true;
+        for (e.chunk_bytes[0..want]) |b| {
+            if (b == 0) whole = false;
+        }
+        if (whole) return e.id;
+    }
+    return null;
+}
+
+// ── Top-level T-independent tensor, safetensors, chunk, spec & segment I/O helpers ──
+
+/// Does this commit carry a spec payload the entry lacks? Mirrors
+/// `ssmWorkPending`'s role for the superseded no-op decision. A present
+/// spec is never "updated" at the same tokens — same tokens, same
+/// committed state.
+pub fn specWorkPending(e: *const IndexEntry, dflash: ?SpecCommit, mtp: ?SpecCommit) bool {
+    return (dflash != null and e.spec_dflash == null) or
+        (mtp != null and e.spec_mtp == null) or
+        // v5 upgrade: an entry persisted with a KV-only MTP snap gains the head's QSA half.
+        (mtp != null and mtp.?.head_aux != null and
+            (e.spec_mtp == null or e.spec_mtp.?.head == null)) or
+        // A sidecar written under another KV scheme is declined at restore, so it
+        // must be rewritten or the entry would draft blind forever.
+        (mtp != null and e.spec_mtp != null and !std.meta.eql(e.spec_mtp.?.quant, mtp.?.config));
+}
+
+/// `rows` of a tensor for its slice from row `from` on.
+pub fn rowsFrom(rows: ?vt.RowMap, from: usize) ?vt.RowMap {
+    var m = rows orelse return null;
+    m.pos0 += @as(u64, from) * m.per_row;
+    return m;
+}
+
+pub fn dataLen(tensors: []const NamedTensor) usize {
+    var n: u64 = 0;
+    for (tensors) |*t| n += nbytesOf(t.arr);
+    return @intCast(n);
+}
+
+pub fn freeNamedAlloc(allocator: std.mem.Allocator, list: *std.ArrayList(NamedTensor)) void {
+    for (list.items) |*t| {
+        allocator.free(t.key);
+        _ = mlx.mlx_array_free(t.arr);
+    }
+    list.deinit(allocator);
+}
+
+pub fn tensorViewsAlloc(allocator: std.mem.Allocator, list: []const NamedTensor) !TensorViews {
+    const views = try allocator.alloc(vt.Tensor, list.len);
+    errdefer allocator.free(views);
+    for (list, views) |t, *v| v.* = .{ .key = t.key, .arr = t.arr };
+    const mapped = for (list) |t| {
+        if (t.rows != null) break true;
+    } else false;
+    const maps = try allocator.alloc(?vt.RowMap, if (mapped) list.len else 0);
+    if (mapped) for (list, maps) |t, *m| {
+        m.* = t.rows;
+    };
+    return .{ .tensors = views, .maps = maps };
+}
+
+pub fn serializeNamedAlloc(allocator: std.mem.Allocator, tensors: []const NamedTensor, meta: []const MetaPair, s: mlx.mlx_stream) ![]u8 {
+    const views = try tensorViewsAlloc(allocator, tensors);
+    defer views.deinit(allocator);
+    return safetensors.serialize(allocator, views.tensors, meta, s);
+}
+
+pub fn encodeNamedAlloc(allocator: std.mem.Allocator, tensors: []const NamedTensor, meta: []const MetaPair) ![]u8 {
+    const views = try tensorViewsAlloc(allocator, tensors);
+    defer views.deinit(allocator);
+    return safetensors.encodeMaterialized(allocator, views.tensors, meta);
+}
+
+/// Wyhash of the file image `tensors` would be saved as (no metadata).
+pub fn imageHashAlloc(allocator: std.mem.Allocator, tensors: []const NamedTensor, s: mlx.mlx_stream) !u64 {
+    const views = try tensorViewsAlloc(allocator, tensors);
+    defer views.deinit(allocator);
+    const conts = try safetensors.materialize(allocator, views.tensors, s);
+    defer safetensors.freeArrays(allocator, conts);
+    for (views.tensors, conts) |*v, c| v.arr = c;
+    const head = try safetensors.encodeHeader(allocator, views.tensors, &.{});
+    defer allocator.free(head);
+    var h = std.hash.Wyhash.init(0);
+    h.update(head);
+    for (conts) |c| {
+        const bytes = safetensors.bytesOf(c) orelse return error.DiskCacheUnreadable;
+        if (bytes.len != 0) h.update(bytes);
+    }
+    return h.final();
+}
+
+/// The synchronous arm of `saveNamed`: writes directly into the VFS. Takes `path`.
+pub fn saveSyncAt(
+    allocator: std.mem.Allocator,
+    fs: *const kv_disk_fs.Fs,
+    path: []u8,
+    list: []NamedTensor,
+    meta: []const MetaPair,
+    kind: write_stats.Kind,
+    s: mlx.mlx_stream,
+) !u64 {
+    defer allocator.free(path);
+    const views = try tensorViewsAlloc(allocator, list);
+    defer views.deinit(allocator);
+    return fs.saveTensorsNow(path, views.tensors, meta, views.maps, kind, s);
+}
+
+/// Write (or, with the writer, stage) one safetensors file at `path`, which it takes.
+/// Returns the file's byte size.
+pub fn saveNamedAt(
+    allocator: std.mem.Allocator,
+    fs: *const kv_disk_fs.Fs,
+    stats: *write_stats.Stats,
+    writer: ?*disk_writer.Writer,
+    path: []u8,
+    list: []NamedTensor,
+    meta: []const MetaPair,
+    kind: write_stats.Kind,
+    s: mlx.mlx_stream,
+) !u64 {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
+    if (writer) |w| {
+        const views = tensorViewsAlloc(allocator, list) catch |err| {
+            allocator.free(path);
+            return err;
+        };
+        defer views.deinit(allocator);
+        return fs.stageTensors(w, path, views.tensors, meta, views.maps, kind, s);
+    }
+    const size = saveSyncAt(allocator, fs, path, list, meta, kind, s) catch |err| {
+        stats.recordFailed(dataLen(list));
+        return err;
+    };
+    stats.recordWritten(kind, size);
+    return size;
+}
+
+pub fn appendSliceAlloc(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList(NamedTensor),
+    layer: usize,
+    kind: []const u8,
+    buf: mlx.mlx_array,
+    c0: u32,
+    c1: u32,
+    s: mlx.mlx_stream,
+) !void {
+    const shape = mlx.getShape(buf);
+    if (shape.len != 4) return error.DiskCacheBadShape;
+    var sliced = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(sliced);
+    const st = [_]c_int{ 0, 0, @intCast(c0), 0 };
+    const sp = [_]c_int{ shape[0], shape[1], @intCast(c1), shape[3] };
+    const sd = [_]c_int{ 1, 1, 1, 1 };
+    try mlx.check(mlx.mlx_slice(&sliced, buf, &st, 4, &sp, 4, &sd, 4, s));
+    const key = try std.fmt.allocPrint(allocator, "l{d}.{s}", .{ layer, kind });
+    errdefer allocator.free(key);
+    try list.append(allocator, .{ .key = key, .arr = sliced });
+}
+
+/// One layer's K/V rows `[r0, r1)` of its own buffers, every stored kind.
+pub fn appendLayerSlicesAlloc(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList(NamedTensor),
+    li: usize,
+    entry: *const trunk.KVCacheEntry,
+    config: kv_quant.KVQuantConfig,
+    r0: u32,
+    r1: u32,
+    s: mlx.mlx_stream,
+) !void {
+    try appendSliceAlloc(allocator, list, li, "k", entry.keys.array, r0, r1, s);
+    try appendSliceAlloc(allocator, list, li, "v", entry.values.array, r0, r1, s);
+    if (config.scheme != .off) {
+        try appendSliceAlloc(allocator, list, li, "ks", entry.keys_scales.array, r0, r1, s);
+        try appendSliceAlloc(allocator, list, li, "kb", entry.keys_biases.array, r0, r1, s);
+        try appendSliceAlloc(allocator, list, li, "vs", entry.values_scales.array, r0, r1, s);
+        try appendSliceAlloc(allocator, list, li, "vb", entry.values_biases.array, r0, r1, s);
+    }
+}
+
+/// Write (or, under SSD-first, stage) one KV chunk. Returns the file's byte size.
+pub fn writeChunkFileAt(
+    allocator: std.mem.Allocator,
+    fs: *const kv_disk_fs.Fs,
+    stats: *write_stats.Stats,
+    writer: ?*disk_writer.Writer,
+    kv_entries: []const trunk.KVCacheEntry,
+    config: kv_quant.KVQuantConfig,
+    dir_abs: []const u8,
+    chunk_idx: u32,
+    c0: u32,
+    c1: u32,
+    s: mlx.mlx_stream,
+) !u64 {
+    var list = std.ArrayList(NamedTensor).empty;
+    defer freeNamedAlloc(allocator, &list);
+
+    for (kv_entries, 0..) |*entry, li| {
+        // A ringed layer holds a window, never these rows: its restore points are ring files.
+        if (!entry.initialized or entry.ringed) continue;
+        try appendLayerSlicesAlloc(allocator, &list, li, entry, config, c0, c1, s);
+    }
+    for (list.items) |*t| t.rows = .{ .axis = 2, .pos0 = c0 };
+    const path = try std.fmt.allocPrint(allocator, "{s}/c{d:0>6}.safetensors", .{ dir_abs, chunk_idx });
+    return saveNamedAt(allocator, fs, stats, writer, path, list.items, no_meta, .kv, s);
+}
+
+/// A second handle on `arr`, keyed `{prefix}{kind}`; the list owns it.
+pub fn appendSpecArrayAlloc(allocator: std.mem.Allocator, list: *std.ArrayList(NamedTensor), prefix: []const u8, kind: []const u8, arr: mlx.mlx_array) !void {
+    const key = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, kind });
+    errdefer allocator.free(key);
+    var owned = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(owned);
+    try mlx.check(mlx.mlx_array_set(&owned, arr));
+    try list.append(allocator, .{ .key = key, .arr = owned });
+}
+
+pub fn appendSpecSliceAlloc(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList(NamedTensor),
+    prefix: []const u8,
+    layer: usize,
+    kind: []const u8,
+    buf: mlx.mlx_array,
+    limit: u32,
+    s: mlx.mlx_stream,
+) !void {
+    const shape = mlx.getShape(buf);
+    if (shape.len != 4) return error.DiskCacheBadShape;
+    if (shape[2] < limit) return error.DiskCacheBadShape;
+    var sliced = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(sliced);
+    const st = [_]c_int{ 0, 0, 0, 0 };
+    const sp = [_]c_int{ shape[0], shape[1], @intCast(limit), shape[3] };
+    const sd = [_]c_int{ 1, 1, 1, 1 };
+    try mlx.check(mlx.mlx_slice(&sliced, buf, &st, 4, &sp, 4, &sd, 4, s));
+    const key = try std.fmt.allocPrint(allocator, "{s}{d}.{s}", .{ prefix, layer, kind });
+    errdefer allocator.free(key);
+    try list.append(allocator, .{ .key = key, .arr = sliced });
+}
+
+pub fn appendSpecTensorsAlloc(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList(NamedTensor),
+    prefix: []const u8,
+    sc: SpecCommit,
+    s: mlx.mlx_stream,
+) !SpecMeta {
+    if (sc.step == 0) return error.DiskCacheEmptyEntry;
+    const limit: u32 = @intCast(sc.step);
+    const affine = sc.config.scheme != .off;
+    const first = list.items.len;
+    for (sc.entries, 0..) |*entry, li| {
+        if (!entry.initialized) continue;
+        try appendSpecSliceAlloc(allocator, list, prefix, li, "k", entry.keys.array, limit, s);
+        try appendSpecSliceAlloc(allocator, list, prefix, li, "v", entry.values.array, limit, s);
+        if (affine) {
+            try appendSpecSliceAlloc(allocator, list, prefix, li, "ks", entry.keys_scales.array, limit, s);
+            try appendSpecSliceAlloc(allocator, list, prefix, li, "kb", entry.keys_biases.array, limit, s);
+            try appendSpecSliceAlloc(allocator, list, prefix, li, "vs", entry.values_scales.array, limit, s);
+            try appendSpecSliceAlloc(allocator, list, prefix, li, "vb", entry.values_biases.array, limit, s);
+        }
+    }
+    for (list.items[first..]) |*t| t.rows = .{ .axis = 2, .pos0 = sc.base_pos };
+    // v5 head half: the QSA raw-key history and pooled bank go in whole.
+    var head: ?SpecHeadMeta = null;
+    if (sc.head_aux) |a| {
+        // A history that is not exactly `limit` rows is not persistable: drop the head half, keep the KV.
+        const hist: c_int = if (a.qsa_rows > 0) a.qsa_rows else blk: {
+            if (a.aux_state.ctx == null) break :blk 0;
+            const sh = mlx.getShape(a.aux_state);
+            break :blk if (sh.len >= 2) sh[1] else 0;
+        };
+        // `qsa_rows` reports the checkpoint position even when the raw ring is
+        // gone, so a pooled-only head has no `h.aux` to write: the loader refuses
+        // a head half without it, and an empty array raises inside mlx.
+        const rows_ok = hist == @as(c_int, @intCast(limit)) and a.aux_state.ctx != null;
+        if (rows_ok) {
+            try appendSpecArrayAlloc(allocator, list, prefix, "h.aux", a.aux_state);
+            if (a.qsa_pooled.ctx != null) {
+                try appendSpecArrayAlloc(allocator, list, prefix, "h.pooled", a.qsa_pooled);
+                list.items[list.items.len - 1].rows = .{ .axis = 1, .pos0 = @intCast(@max(sc.head_pos_base, 0)), .per_row = @intCast(@max(a.qsa_ratio, 1)) };
+            }
+            var hm: SpecHeadMeta = .{
+                .pos_base = sc.head_pos_base,
+                .ratio = a.qsa_ratio,
+                .pooled = a.qsa_pooled.ctx != null,
+                .rows = hist,
+            };
+            // v8: the leftovers a warm clamp reads, one tensor each (at most ratio-1 rows).
+            for (sc.head_marks) |mk| {
+                if (mk.rows.ctx == null or mk.pos > hist) continue;
+                if (hm.mark_count == disk_format.HEAD_MARKS_MAX) break;
+                var kind_buf: [16]u8 = undefined;
+                const kind = try std.fmt.bufPrint(&kind_buf, "h.lv{d}", .{hm.mark_count});
+                try appendSpecArrayAlloc(allocator, list, prefix, kind, mk.rows);
+                hm.marks[hm.mark_count] = mk.pos;
+                hm.mark_count += 1;
+            }
+            head = hm;
+        }
+    }
+    return .{
+        .base = sc.base_pos,
+        .step = limit,
+        .layers = @intCast(sc.entries.len),
+        .quant = sc.config,
+        .head = head,
+    };
+}
+
+/// Hard-link segment `j` of entry `from` into entry `to`; false leaves `to` to write it.
+pub fn linkSegAt(fs: *const kv_disk_fs.Fs, writer: ?*disk_writer.Writer, root: []const u8, from: u64, to: u64, letter: u8, j: u32) bool {
+    var ab: [std.fs.max_path_bytes]u8 = undefined;
+    var nb: [std.fs.max_path_bytes]u8 = undefined;
+    const old_abs = std.fmt.bufPrint(&ab, "{s}/e{d}/{c}{d:0>5}.safetensors", .{ root, from, letter, j }) catch return false;
+    const new_abs = std.fmt.bufPrint(&nb, "{s}/e{d}/{c}{d:0>5}.safetensors", .{ root, to, letter, j }) catch return false;
+    if (writer) |w| {
+        if (w.isPending(old_abs)) return false;
+        // Fence any queued write to `new_abs` before unlinking and hard-linking over it.
+        w.fence(new_abs);
+    }
+    fs.deleteFile(new_abs);
+    fs.hardLink(old_abs, new_abs) catch return false;
+    return true;
+}
+
+pub fn deleteSegFilesAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, writer: ?*disk_writer.Writer, dir_abs: []const u8, letter: u8, from: usize, to: usize) void {
+    for (from..to) |j| {
+        const path = std.fmt.allocPrint(allocator, "{s}/{c}{d:0>5}.safetensors", .{ dir_abs, letter, j }) catch continue;
+        defer allocator.free(path);
+        if (writer) |w| w.fence(path);
+        fs.deleteFile(path);
+    }
+}
+
+/// Move the whole `seg_span`-row segments of `list`'s growing tensors into `{letter}{j}.safetensors`, leaving the
+/// rows past them (at least one) in `list`. A segment whose file image the entry (`prev.own`) or, in a leading run,
+/// the donor already holds is kept or hard-linked, so an extension writes only its new segments.
+pub fn writeSegmentsAt(
+    allocator: std.mem.Allocator,
+    fs: *const kv_disk_fs.Fs,
+    stats: *write_stats.Stats,
+    writer: ?*disk_writer.Writer,
+    root: []const u8,
+    seg_span: u32,
+    dir_abs: []const u8,
+    letter: u8,
+    list: *std.ArrayList(NamedTensor),
+    rows: u32,
+    growthOf: *const fn ([]const u8, u32) ?Growth,
+    ratio: u32,
+    prev: SegPrev,
+    kind: write_stats.Kind,
+    s: mlx.mlx_stream,
+) !SegResult {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
+    const span = seg_span;
+    var n: u32 = if (span > 0 and rows > 0) (rows - 1) / span else 0;
+    for (list.items) |*t| {
+        const g = growthOf(t.key, ratio) orelse continue;
+        const sh = mlx.getShape(t.arr);
+        if (g.div == 0 or g.axis >= sh.len or span % g.div != 0) {
+            n = 0;
+            continue;
+        }
+        const need = std.math.cast(c_int, @as(u64, n) * span / g.div) orelse {
+            n = 0;
+            continue;
+        };
+        if (sh[g.axis] < need) n = 0;
+    }
+    var segs = std.ArrayList(SideSeg).empty;
+    errdefer segs.deinit(allocator);
+    var res: SegResult = .{};
+    var leading = true;
+    var j: u32 = 0;
+    while (j < n) : (j += 1) {
+        var part = std.ArrayList(NamedTensor).empty;
+        defer freeNamedAlloc(allocator, &part);
+        for (list.items) |*t| {
+            const g = growthOf(t.key, ratio) orelse continue;
+            const r0: c_int = @intCast(@as(u64, j) * span / g.div);
+            const r1: c_int = @intCast(@as(u64, j + 1) * span / g.div);
+            const key = try allocator.dupe(u8, t.key);
+            errdefer allocator.free(key);
+            var arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(arr);
+            try sliceAxis(&arr, t.arr, g.axis, r0, r1, s);
+            try part.append(allocator, .{ .key = key, .arr = arr, .rows = rowsFrom(t.rows, @intCast(r0)) });
+        }
+        const hash = try imageHashAlloc(allocator, part.items, s);
+        const path = try std.fmt.allocPrint(allocator, "{s}/{c}{d:0>5}.safetensors", .{ dir_abs, letter, j });
+        var path_owned: ?[]u8 = path;
+        defer if (path_owned) |pp| allocator.free(pp);
+        if (j < prev.own.len and prev.own[j].hash == hash and fs.size(path) == prev.own[j].bytes) {
+            try segs.append(allocator, prev.own[j]);
+            if (leading and j < prev.own_inherited) res.inherited += 1 else leading = false;
+            continue;
+        }
+        if (leading and prev.donor_id != null and j < prev.donor.len and prev.donor[j].hash == hash and linkSegAt(fs, writer, root, prev.donor_id.?, prev.id, letter, j)) {
+            try segs.append(allocator, prev.donor[j]);
+            res.inherited += 1;
+            continue;
+        }
+        leading = false;
+        // The synchronous arm writes in place: a link must go first, or the donor's file changes.
+        if (writer == null) fs.deleteFile(path);
+        path_owned = null;
+        const sz = try saveNamedAt(allocator, fs, stats, writer, path, part.items, &.{}, kind, s);
+        res.written += sz;
+        try segs.append(allocator, .{ .bytes = sz, .hash = hash });
+    }
+    if (prev.own.len > n) deleteSegFilesAt(allocator, fs, writer, dir_abs, letter, n, prev.own.len);
+    if (n > 0) {
+        for (list.items) |*t| {
+            const g = growthOf(t.key, ratio) orelse continue;
+            const from: usize = @intCast(@as(u64, n) * span / g.div);
+            var tail = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(tail);
+            try sliceAxis(&tail, t.arr, g.axis, @intCast(from), mlx.getShape(t.arr)[g.axis], s);
+            _ = mlx.mlx_array_free(t.arr);
+            t.arr = tail;
+            t.rows = rowsFrom(t.rows, from);
+        }
+    }
+    res.segs = try segs.toOwnedSlice(allocator);
+    return res;
+}
+
+/// Write (or delete) the entry's ONE spec sidecar from this commit's snapshots.
+pub fn writeSpecSidecarAt(
+    allocator: std.mem.Allocator,
+    fs: *const kv_disk_fs.Fs,
+    stats: *write_stats.Stats,
+    writer: ?*disk_writer.Writer,
+    root: []const u8,
+    seg_span: u32,
+    dir_abs: []const u8,
+    dflash: ?SpecCommit,
+    mtp: ?SpecCommit,
+    s: mlx.mlx_stream,
+    prev: SegPrev,
+) !SpecSidecarResult {
+    // Best-effort by contract: the callers log the failure and keep going. The
+    // latch a raise plants is process-wide, so a write we already reported must
+    // drop what it set — or the next decode tick fails an unrelated request.
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    if (dflash == null and mtp == null) {
+        const path = try std.fmt.allocPrint(allocator, "{s}/spec.safetensors", .{dir_abs});
+        defer allocator.free(path);
+        // A staged copy of the old sidecar must not land after the delete.
+        if (writer) |w| w.fence(path);
+        fs.deleteFile(path);
+        // The entry is spec-less, as before; its segments stay spare for the next commit's to keep.
+        return .{ .segs = try allocator.dupe(SideSeg, prev.own), .segs_inherited = prev.own_inherited };
+    }
+    var list = std.ArrayList(NamedTensor).empty;
+    defer freeNamedAlloc(allocator, &list);
+    var res: SpecSidecarResult = .{};
+    errdefer allocator.free(res.segs);
+    if (dflash) |dc| res.dflash = try appendSpecTensorsAlloc(allocator, &list, "d", dc, s);
+    if (mtp) |mc| res.mtp = try appendSpecTensorsAlloc(allocator, &list, "m", mc, s);
+    const ratio: u32 = if (res.mtp) |m| if (m.head) |h| @intCast(@max(h.ratio, 1)) else 1 else 1;
+    const seg = try writeSegmentsAt(allocator, fs, stats, writer, root, seg_span, dir_abs, 'p', &list, if (res.mtp) |m| m.step else 0, specGrowth, ratio, prev, .spec, s);
+    res.segs = seg.segs;
+    res.segs_inherited = seg.inherited;
+    res.written = seg.written;
+    // The file is replaced before the manifest commits; equal-shaped windows share a byte
+    // size, so the load re-checks base/step from here.
+    var stamp_buf: [2][48]u8 = undefined;
+    var meta: [2]MetaPair = undefined;
+    var n_meta: usize = 0;
+    for ([_]?SpecMeta{ res.dflash, res.mtp }, [_][]const u8{ "d.pos", "m.pos" }) |sm_opt, key| {
+        const sm = sm_opt orelse continue;
+        meta[n_meta] = .{ .key = key, .value = try std.fmt.bufPrint(&stamp_buf[n_meta], "{d}:{d}", .{ sm.base, sm.step }) };
+        n_meta += 1;
+    }
+    const path = try std.fmt.allocPrint(allocator, "{s}/spec.safetensors", .{dir_abs});
+    res.bytes = try saveNamedAt(allocator, fs, stats, writer, path, list.items, meta[0..n_meta], .spec, s);
+    res.written += res.bytes;
+    return res;
+}
+
+// ── Top-level T-independent SSM, grown-segment & ring persistence helpers ──
+
+/// Whether `arr` of snapshot layer `li` holds rows that grow with the prompt, `span` tokens to `divs[li]` apiece.
+pub fn growable(divs: []const u32, span: u32, li: usize, arr: mlx.mlx_array) bool {
+    if (arr.ctx == null or li >= divs.len or divs[li] == 0 or span % divs[li] != 0) return false;
+    const sh = mlx.getShape(arr);
+    return sh.len == 2 and sh[0] > 0;
+}
+
+/// Row segments a point of `cp` leans on: its whole spans, none when none of its arrays grow.
+pub fn pointSegments(divs: []const u32, span: u32, cp: *const trunk.SSMCheckpoint) u32 {
+    if (span == 0) return 0;
+    for (cp.layers, 0..) |*l, li| {
+        if (growable(divs, span, li, l.conv_state) or growable(divs, span, li, l.ssm_state)) return @intCast(cp.pos / span);
+    }
+    return 0;
+}
+
+/// A growing array's rows: row `i` holds tokens from `i * divs[li]`.
+pub fn grownRows(divs: []const u32, li: usize) vt.RowMap {
+    return .{ .axis = 0, .per_row = divs[li] };
+}
+
+pub fn sliceRows(out: *mlx.mlx_array, arr: mlx.mlx_array, from: usize, to: usize, s: mlx.mlx_stream) !void {
+    const sh = mlx.getShape(arr);
+    try mlx.check(mlx.mlx_slice(out, arr, &[_]c_int{ @intCast(from), 0 }, 2, &[_]c_int{ @intCast(to), sh[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
+}
+
+/// Segment `j` (1-based) of an entry: the rows of tokens ((j-1)*span, j*span] of every growing array of `cp`.
+pub fn writeGrownSegmentAt(
+    allocator: std.mem.Allocator,
+    fs: *const kv_disk_fs.Fs,
+    stats: *write_stats.Stats,
+    writer: ?*disk_writer.Writer,
+    dir_rel: []const u8,
+    cp: *const trunk.SSMCheckpoint,
+    divs: []const u32,
+    span: u32,
+    j: u32,
+    s: mlx.mlx_stream,
+) !u64 {
+    var list = std.ArrayList(NamedTensor).empty;
+    defer freeNamedAlloc(allocator, &list);
+    for (cp.layers, 0..) |l, li| {
+        inline for (.{ "conv", "ssm" }, .{ l.conv_state, l.ssm_state }) |name, arr| {
+            if (growable(divs, span, li, arr)) {
+                if (@as(usize, @intCast(mlx.getShape(arr)[0])) < @as(usize, j) * span / divs[li]) return error.DiskCacheCorruptSsm;
+                const from = (@as(usize, j) - 1) * span / divs[li];
+                var piece = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(piece);
+                try sliceRows(&piece, arr, from, @as(usize, j) * span / divs[li], s);
+                const key = try std.fmt.allocPrint(allocator, "l{d}." ++ name, .{li});
+                errdefer allocator.free(key);
+                try list.append(allocator, .{ .key = key, .arr = piece, .rows = rowsFrom(grownRows(divs, li), from) });
+            }
+        }
+    }
+    const path = try std.fmt.allocPrint(allocator, "{s}/g{d:0>5}.safetensors", .{ dir_rel, j });
+    return saveNamedAt(allocator, fs, stats, writer, path, list.items, no_meta, .ssm, s);
+}
+
+pub fn findCp(cps: []const trunk.SSMCheckpoint, pos: u32) ?*const trunk.SSMCheckpoint {
+    for (cps) |*cp| if (cp.pos == pos) return cp;
+    return null;
+}
+
+fn u32Pos(p: *const u32) usize {
+    return p.*;
+}
+
+/// Drop candidate for `ssmTargetPositions`: never drops `keep_pos` (the point a live `PointJob` is reading) and
+/// never drops the newest point when another unprotected candidate exists. Returns null when nothing can be dropped.
+fn ssmDropIndex(positions: []const u32, policy: trunk.ThinPolicy, keep_pos: ?u32) ?usize {
+    if (positions.len == 0) return null;
+    const kp = keep_pos orelse return trunk.positionDropIndex(positions, policy);
+    const pi = std.mem.indexOfScalar(u32, positions, kp) orelse return trunk.positionDropIndex(positions, policy);
+    if (positions.len <= 1) return null;
+    if (policy == .oldest) {
+        for (0..positions.len - 1) |i| if (i != pi) return i;
+        return null;
+    }
+    const drop = prefix_policy.spanPreservingDropIndex(u32, positions, u32Pos, policy, pi);
+    return if (drop == pi) null else drop;
+}
+
+fn filterCpsUpTo(allocator: std.mem.Allocator, cps_opt: ?[]const trunk.SSMCheckpoint, limit: u32) !FilteredCps {
+    const cps = cps_opt orelse return .{ .slice = null };
+    var first_over: ?usize = null;
+    var has_after = false;
+    for (cps, 0..) |cp, i| {
+        if (cp.pos > limit) {
+            if (first_over == null) first_over = i;
+        } else if (first_over != null) {
+            has_after = true;
+        }
+    }
+    const cut = first_over orelse return .{ .slice = cps };
+    if (!has_after) return .{ .slice = cps[0..cut] };
+    var out = std.ArrayList(trunk.SSMCheckpoint).empty;
+    errdefer out.deinit(allocator);
+    for (cps) |cp| if (cp.pos <= limit) try out.append(allocator, cp);
+    const owned = try out.toOwnedSlice(allocator);
+    return .{ .slice = owned, .owned = owned };
+}
+
+pub fn ringFileBytes(src: RingSource) u64 {
+    var n: u64 = FILE_OVERHEAD_BYTES;
+    for (src.entries) |*e| {
+        if (!e.initialized or !e.ringed) continue;
+        for (layerArrays(e)) |a| {
+            const rb = rowBytes(a);
+            if (rb > 0) n += rb * src.rows + TENSOR_OVERHEAD_BYTES;
+        }
+    }
+    return n;
+}
+
+/// Rows every ringed layer of `entries` can give a restore point at `pos`: window + backoff at
+/// most, at least the window (or every row from 0). Null when one cannot, or none rings.
+pub fn ringRowsAt(entries: []const trunk.KVCacheEntry, pos: usize, window: u32) ?u32 {
+    const want: usize = @as(usize, window) + prefix_policy.SWA_RING_CHECKPOINT_BACKOFF;
+    var rows: ?usize = null;
+    for (entries) |*e| {
+        if (!e.initialized or !e.ringed) continue;
+        if (pos < e.base or pos > e.base + e.offset) return null;
+        const n = @min(pos - e.base, want);
+        if (n < @min(pos, @as(usize, window))) return null;
+        rows = @min(rows orelse n, n);
+    }
+    return if (rows) |r| @intCast(r) else null;
+}
+
+pub fn ringSourceAt(srcs: []const RingSource, pos: u32) ?RingSource {
+    for (srcs) |src| if (src.pos == pos) return src;
+    return null;
+}
+
+/// The cache's own ring at the persisted length, then each checkpoint at its `step`; a
+/// restore below `MIN_DISK_ADVANTAGE_TOKENS` never beats the RAM tier. Caller frees.
+pub fn ringSourcesAlloc(allocator: std.mem.Allocator, kv_entries: []const trunk.KVCacheEntry, kv_target: u32, ring: RingCommit) ![]RingSource {
+    var out = std.ArrayList(RingSource).empty;
+    errdefer out.deinit(allocator);
+    if (kv_target >= MIN_DISK_ADVANTAGE_TOKENS) {
+        if (ringRowsAt(kv_entries, kv_target, ring.window)) |rows|
+            try out.append(allocator, .{ .pos = kv_target, .rows = rows, .entries = kv_entries });
+    }
+    for (ring.cps) |*cp| {
+        if (cp.step < MIN_DISK_ADVANTAGE_TOKENS or cp.step > kv_target) continue;
+        const pos: u32 = @intCast(cp.step);
+        if (ringSourceAt(out.items, pos) != null) continue;
+        const rows = ringRowsAt(cp.entries, pos, ring.window) orelse continue;
+        try out.append(allocator, .{ .pos = pos, .rows = rows, .entries = cp.entries });
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Thin ascending `positions` in place to `RING_DISK_MAX_PER_ENTRY` the way the RAM entry
+/// thins its ring checkpoints: the lowest (a shared preamble) and the newest stay.
+pub fn thinRingPositions(positions: []u32) []u32 {
+    var n = positions.len;
+    while (n > RING_DISK_MAX_PER_ENTRY) : (n -= 1) {
+        const k = trunk.positionDropIndex(positions[0..n], .min_span_recency);
+        for (k..n - 1) |i| positions[i] = positions[i + 1];
+    }
+    return positions[0..n];
+}
+
+/// The positions an entry holding `old` keeps after a commit offering `srcs`, ascending (`thinRingPositions`). Caller frees.
+pub fn ringTargetPositionsAlloc(allocator: std.mem.Allocator, old: []const RingFile, srcs: []const RingSource) ![]u32 {
+    var set = std.ArrayList(u32).empty;
+    defer set.deinit(allocator);
+    for (old) |r| try set.append(allocator, r.pos);
+    for (srcs) |src| {
+        if (std.mem.indexOfScalar(u32, set.items, src.pos) == null) try set.append(allocator, src.pos);
+    }
+    std.mem.sort(u32, set.items, {}, std.sort.asc(u32));
+    return allocator.dupe(u32, thinRingPositions(set.items));
+}
+
+/// Would `srcs` add or drop a ring file of `e`? False on alloc failure (a harmless no-op).
+pub fn ringWorkPendingAlloc(allocator: std.mem.Allocator, e: *const IndexEntry, srcs: []const RingSource) bool {
+    if (srcs.len == 0) return false;
+    const target = ringTargetPositionsAlloc(allocator, e.rings, srcs) catch return false;
+    defer allocator.free(target);
+    if (target.len != e.rings.len) return true;
+    for (target, e.rings) |pos, r| {
+        if (pos != r.pos) return true;
+    }
+    return false;
+}
+
+pub fn ringsEqual(a: []const RingFile, b: []const RingFile) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (x.pos != y.pos) return false;
+    }
+    return true;
+}
+
+/// Write (or, under SSD-first, stage) the ringed layers' rows `[pos - rows, pos)` of `src`
+/// as `r{pos:0>7}.safetensors`; every other layer is in the chunks.
+pub fn writeRingFileAt(
+    allocator: std.mem.Allocator,
+    fs: *const kv_disk_fs.Fs,
+    stats: *write_stats.Stats,
+    writer: ?*disk_writer.Writer,
+    dir_rel: []const u8,
+    src: RingSource,
+    config: kv_quant.KVQuantConfig,
+    s: mlx.mlx_stream,
+) !u64 {
+    var list = std.ArrayList(NamedTensor).empty;
+    defer freeNamedAlloc(allocator, &list);
+    for (src.entries, 0..) |*entry, li| {
+        if (!entry.initialized or !entry.ringed) continue;
+        const hi: u32 = @intCast(src.pos - entry.base);
+        try appendLayerSlicesAlloc(allocator, &list, li, entry, config, hi - src.rows, hi, s);
+    }
+    for (list.items) |*t| t.rows = .{ .axis = 2, .pos0 = src.pos - src.rows };
+    var lc_buf: [24]u8 = undefined;
+    const lc = try std.fmt.bufPrint(&lc_buf, "{d}", .{src.entries.len});
+    const path = try std.fmt.allocPrint(allocator, "{s}/r{d:0>7}.safetensors", .{ dir_rel, src.pos });
+    return saveNamedAt(allocator, fs, stats, writer, path, list.items, &.{.{ .key = "layers", .value = lc }}, .ring, s);
+}
+
+pub fn deleteRingFileAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, writer: ?*disk_writer.Writer, root: []const u8, id: u64, pos: u32) void {
+    const path = std.fmt.allocPrint(allocator, "{s}/e{d}/r{d:0>7}.safetensors", .{ root, id, pos }) catch return;
+    defer allocator.free(path);
+    if (writer) |w| w.fence(path);
+    fs.deleteFile(path);
+}
+
+/// Write the ring files `srcs` adds and return the entry's resulting set (owned).
+pub fn persistRingsAt(
+    allocator: std.mem.Allocator,
+    fs: *const kv_disk_fs.Fs,
+    stats: *write_stats.Stats,
+    writer: ?*disk_writer.Writer,
+    dir_rel: []const u8,
+    config: kv_quant.KVQuantConfig,
+    old: []const RingFile,
+    srcs: []const RingSource,
+    written_bytes: *u64,
+    s: mlx.mlx_stream,
+) ![]RingFile {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
+    const target = try ringTargetPositionsAlloc(allocator, old, srcs);
+    defer allocator.free(target);
+    const out = try allocator.alloc(RingFile, target.len);
+    errdefer allocator.free(out);
+    for (target, out) |pos, *o| {
+        o.* = for (old) |r| {
+            if (r.pos == pos) break r;
+        } else blk: {
+            const src = ringSourceAt(srcs, pos).?;
+            const bytes = try writeRingFileAt(allocator, fs, stats, writer, dir_rel, src, config, s);
+            written_bytes.* += bytes;
+            break :blk .{ .pos = pos, .rows = src.rows, .bytes = bytes };
+        };
+    }
+    return out;
+}
+
+// ── Top-level T-independent held-point classification & donor-sharing helpers ──
+
+fn hasEntryIn(entries: []const IndexEntry, id: u64) bool {
+    for (entries) |*e| if (e.id == id) return true;
+    return false;
+}
+
+/// Classifies a held point `h` against a commit for `(id, tokens, has_tools, config, media)`.
+pub fn heldMatchForEntries(
+    entries: []const IndexEntry,
+    h: HeldPoint,
+    id: u64,
+    tokens: []const u32,
+    has_tools: bool,
+    config: kv_quant.KVQuantConfig,
+    media: CommitMedia,
+) HeldMatch {
+    if (h.id == id) return .extended;
+    const e = for (entries) |*e| {
+        if (e.id == h.id) break e;
+    } else return .orphan;
+    if (e.has_tools != has_tools or !std.meta.eql(e.quant, config)) return .none;
+    const share = commitShares(e, media);
+    if (h.pos <= share and h.pos <= e.tokens.len and h.pos <= tokens.len and std.mem.eql(u32, e.tokens[0..h.pos], tokens[0..h.pos])) {
+        return .extended;
+    }
+    return .none;
+}
+
+/// Entry `id`'s tokens extend held point `h`'s entry through `h.pos` (or `h` is `id`'s own).
+pub fn heldExtendedByEntries(entries: []const IndexEntry, h: HeldPoint, id: u64, tokens: []const u32) bool {
+    if (h.id == id) return true;
+    const e = for (entries) |*e| {
+        if (e.id == h.id) break e;
+    } else return true; // its entry is gone: nothing restores it
+    return h.pos <= e.tokens.len and h.pos <= tokens.len and std.mem.eql(u32, e.tokens[0..h.pos], tokens[0..h.pos]);
+}
+
+/// Picks the oldest spare, then the oldest non-spare, held point belonging to an already-installed entry
+/// other than `exclude_id` (skipping any point protected by `restoring`).
+fn pickHeldFlushVictimIn(entries: []const IndexEntry, held: []const HeldPoint, restoring: ?PointKey, exclude_id: u64) ?usize {
+    for (held, 0..) |h, i| {
+        if (restoring) |r| if (r.id == h.id and r.pos == h.pos) continue;
+        if (h.id != exclude_id and h.spare and hasEntryIn(entries, h.id)) return i;
+    }
+    for (held, 0..) |h, i| {
+        if (restoring) |r| if (r.id == h.id and r.pos == h.pos) continue;
+        if (h.id != exclude_id and hasEntryIn(entries, h.id)) return i;
+    }
+    return null;
+}
+
+/// The resident entry whose leading chunk files a new entry for `tokens` may hard-link.
+pub fn chunkShareDonorIn(
+    entries: []const IndexEntry,
+    chunk_tokens: u32,
+    tokens: []const u32,
+    kv_target: u32,
+    has_tools: bool,
+    config: kv_quant.KVQuantConfig,
+    media: CommitMedia,
+    chain: []const prefix_policy.MediaSpan,
+    skip: ?usize,
+) ?ChunkDonor {
+    var best: ?ChunkDonor = null;
+    for (entries, 0..) |*e, i| {
+        if (e.poisoned or i == skip) continue; // never inherit from a dead entry
+        if (e.has_tools != has_tools) continue;
+        if (!std.meta.eql(e.quant, config)) continue;
+        const common: u32 = @min(@as(u32, @intCast(commonPrefixLen(e.tokens, tokens))), commitSharesWithChain(e, media, chain));
+        const shared = @min(common, kv_target, e.kv_len);
+        const whole: u32 = shared / chunk_tokens;
+        const usable: u32 = @min(whole, @as(u32, @intCast(e.chunk_bytes.len)));
+        if (usable == 0) continue;
+        if (best == null or usable > best.?.chunks) best = .{ .idx = i, .id = e.id, .chunks = usable, .shared = common };
+    }
+    return best;
+}
+
+/// The resident entry holding the most row segments a new entry for `tokens` may link.
+pub fn segmentDonorIn(
+    entries: []const IndexEntry,
+    g: GrownSpec,
+    rows_base: u32,
+    tokens: []const u32,
+    kv_target: u32,
+    has_tools: bool,
+    config: kv_quant.KVQuantConfig,
+    media: CommitMedia,
+    chain: []const prefix_policy.MediaSpan,
+) ?ChunkDonor {
+    var best: ?ChunkDonor = null;
+    for (entries, 0..) |*e, i| {
+        if (e.poisoned or e.has_tools != has_tools or !std.meta.eql(e.quant, config) or e.grown_span != g.span) continue;
+        const common: u32 = @min(@min(@as(u32, @intCast(commonPrefixLen(e.tokens, tokens))), commitSharesWithChain(e, media, chain)), rows_base);
+        const usable: u32 = @min(@as(u32, @intCast(e.grown.len)), @min(common, kv_target) / g.span);
+        if (usable == 0) continue;
+        if (best == null or usable > best.?.chunks) best = .{ .idx = i, .id = e.id, .chunks = usable, .shared = common };
+    }
+    return best;
+}
+
+/// The entry a commit's rows were restored from, as a donor of the whole row segments below those rows.
+pub fn restoredSegmentSourceIn(
+    entries: []const IndexEntry,
+    g: GrownSpec,
+    rows_base: u32,
+    r: RestoredRows,
+    tokens: []const u32,
+    kv_target: u32,
+    config: kv_quant.KVQuantConfig,
+) ?ChunkDonor {
+    for (entries, 0..) |*e, i| {
+        if (e.id != r.id) continue;
+        if (e.poisoned or !std.meta.eql(e.quant, config) or e.grown_span != g.span) return null;
+        const rows: u32 = @intCast(@min(@min(@min(r.rows, rows_base), kv_target), @min(e.kv_len, commonPrefixLen(e.tokens, tokens))));
+        const usable: u32 = @min(rows / g.span, @as(u32, @intCast(e.grown.len)));
+        if (usable == 0) return null;
+        return .{ .idx = i, .id = e.id, .chunks = usable, .shared = rows };
+    }
+    return null;
+}
+
+/// The entry a commit's rows were restored from, as a donor of the whole chunks below those rows.
+pub fn restoredSourceIn(
+    entries: []const IndexEntry,
+    chunk_tokens: u32,
+    r: RestoredRows,
+    tokens: []const u32,
+    kv_target: u32,
+    config: kv_quant.KVQuantConfig,
+) ?ChunkDonor {
+    for (entries, 0..) |*e, i| {
+        if (e.id != r.id) continue;
+        if (e.poisoned or !std.meta.eql(e.quant, config)) return null;
+        const rows: u32 = @intCast(@min(@min(r.rows, kv_target), @min(e.kv_len, commonPrefixLen(e.tokens, tokens))));
+        const whole: u32 = @min(rows / chunk_tokens, @as(u32, @intCast(e.chunk_bytes.len)));
+        return .{ .idx = i, .id = e.id, .chunks = whole, .shared = rows };
+    }
+    return null;
+}
+
+/// Has a chunk file landed: final name, recorded size, and no write to it queued or in flight?
+pub fn chunkLandedAt(fs: *const kv_disk_fs.Fs, writer: ?*disk_writer.Writer, abs_path: []const u8, want_size: u64) bool {
+    const st = fs.stat(abs_path) orelse return false;
+    if (st.size != want_size) return false;
+    if (writer) |w| {
+        if (w.isPending(abs_path)) return false;
+    }
+    return true;
+}
+
+pub fn unlinkChunkRangeAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root: []const u8, id: u64, from: u32, to: u32) void {
+    var i: u32 = from;
+    while (i < to) : (i += 1) {
+        const path = std.fmt.allocPrint(allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ root, id, i }) catch continue;
+        defer allocator.free(path);
+        fs.deleteFile(path);
+    }
+}
+
+pub fn unlinkSegmentAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root: []const u8, id: u64, j: u32) void {
+    const path = std.fmt.allocPrint(allocator, "{s}/e{d}/g{d:0>5}.safetensors", .{ root, id, j }) catch return;
+    defer allocator.free(path);
+    fs.deleteFile(path);
+}
+
+/// Hard-link the donor's landed chunk files `[from, d.chunks)` into `e<id>/`; returns how many.
+pub fn linkInheritedChunksAt(
+    allocator: std.mem.Allocator,
+    fs: *const kv_disk_fs.Fs,
+    writer: ?*disk_writer.Writer,
+    root: []const u8,
+    entries: []const IndexEntry,
+    d: ChunkDonor,
+    id: u64,
+    from: u32,
+    chunk_sizes: *std.ArrayList(u64),
+) !u32 {
+    const donor_cb = entries[d.idx].chunk_bytes;
+    var linked: u32 = 0;
+    errdefer {
+        unlinkChunkRangeAt(allocator, fs, root, id, from, from + linked);
+        chunk_sizes.shrinkRetainingCapacity(from);
+    }
+    var i: u32 = from;
+    while (i < d.chunks) : (i += 1) {
+        const old_abs = try std.fmt.allocPrint(allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ root, d.id, i });
+        defer allocator.free(old_abs);
+        if (!chunkLandedAt(fs, writer, old_abs, donor_cb[i])) break;
+        const new_abs = try std.fmt.allocPrint(allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ root, id, i });
+        defer allocator.free(new_abs);
+        fs.hardLink(old_abs, new_abs) catch |err| {
+            log.warn("  [disk-cache] chunk share: link e{d}/c{d} -> e{d} failed: {s} — writing the chunks instead\n", .{ d.id, i, id, @errorName(err) });
+            return error.ChunkShareLinkFailed;
+        };
+        linked += 1;
+        try chunk_sizes.append(allocator, donor_cb[i]);
+    }
+    if (linked == 0) return 0;
+    var mb: f64 = 0;
+    for (donor_cb[from..][0..linked]) |b| mb += @as(f64, @floatFromInt(b));
+    mb /= 1024.0 * 1024.0;
+    log.info("  [disk-cache] chunk share: e{d} inherits {d} chunks ({d:.1} MB) from e{d} by hard link\n", .{ id, linked, mb, d.id });
+    return linked;
+}
+
+/// Hard-link the donor's landed row segments `(from, limit]` into `e<id>/`.
+pub fn linkInheritedSegmentsAt(
+    allocator: std.mem.Allocator,
+    fs: *const kv_disk_fs.Fs,
+    writer: ?*disk_writer.Writer,
+    root: []const u8,
+    entries: []const IndexEntry,
+    g: GrownSpec,
+    d: ChunkDonor,
+    id: u64,
+    cps: ?[]const trunk.SSMCheckpoint,
+    kv_target: u32,
+    from: u32,
+    out: *std.ArrayList(u64),
+) !void {
+    const donor = &entries[d.idx];
+    if (donor.grown_span != g.span) return;
+    var lean: u32 = 0;
+    for (cps orelse return) |*cp| {
+        if (cp.isReleased() or cp.pos > kv_target) continue;
+        lean = @max(lean, pointSegments(g.divs, g.span, cp));
+    }
+    const limit = @min(@min(lean, @as(u32, @intCast(donor.grown.len))), @min(d.shared, kv_target) / g.span);
+    if (limit <= from) return;
+    var linked: u32 = 0;
+    errdefer {
+        var j: u32 = from + 1;
+        while (j <= from + linked) : (j += 1) unlinkSegmentAt(allocator, fs, root, id, j);
+        out.shrinkRetainingCapacity(from);
+    }
+    var j: u32 = from + 1;
+    while (j <= limit) : (j += 1) {
+        const old_abs = try std.fmt.allocPrint(allocator, "{s}/e{d}/g{d:0>5}.safetensors", .{ root, d.id, j });
+        defer allocator.free(old_abs);
+        if (!chunkLandedAt(fs, writer, old_abs, donor.grown[j - 1])) break;
+        const new_abs = try std.fmt.allocPrint(allocator, "{s}/e{d}/g{d:0>5}.safetensors", .{ root, id, j });
+        defer allocator.free(new_abs);
+        try fs.hardLink(old_abs, new_abs);
+        linked += 1;
+        try out.append(allocator, donor.grown[j - 1]);
+    }
+    if (out.items.len > from) log.info("  [disk-cache] segment share: e{d} inherits {d} row segments from e{d} by hard link\n", .{ id, out.items.len - from, d.id });
+}
+
+fn validateHooks(comptime DiskTier: type, comptime prefix_arch: type) void {
+    const required_fields = .{
+        "allocator",
+        "io",
+        "root",
+        "max_bytes",
+        "chunk_tokens",
+        "max_flush_bytes",
+        "ssd_first",
+        "cp_thin",
+        "ssm_max_per_entry",
+        "grown",
+        "points_hold_state",
+        "ssm_budget",
+        "ssm_budget_drops",
+        "point_bytes_written",
+        "hold_stride",
+        "restoring",
+        "held",
+        "held_bytes",
+        "held_cap",
+        "held_slack",
+        "seg_span",
+        "last_persist_bytes",
+        "rows_base",
+        "landed",
+        "stats",
+        "writer",
+        "store_declined",
+        "entries",
+        "total_bytes",
+        "last_store_id",
+        "fs",
+    };
+    inline for (required_fields) |field| {
+        if (!@hasField(DiskTier, field)) {
+            @compileError("kv_disk_persist.Ops: DiskTier missing required field '" ++ field ++ "'");
+        }
+    }
+    if (!@hasDecl(prefix_arch, "aux")) @compileError("kv_disk_persist.Ops: prefix_arch missing required decl 'aux'");
+    if (!@hasDecl(prefix_arch, "disk")) @compileError("kv_disk_persist.Ops: prefix_arch missing required decl 'disk'");
+    if (!@hasDecl(prefix_arch.aux, "snapshotHasQsaHistory")) {
+        @compileError("kv_disk_persist.Ops: prefix_arch.aux missing required decl 'snapshotHasQsaHistory'");
+    }
+    inline for (.{ "linkInheritedQsa", "persistQsaHistory" }) |hook| {
+        if (!@hasDecl(prefix_arch.disk, hook)) {
+            @compileError("kv_disk_persist.Ops: prefix_arch.disk missing required decl '" ++ hook ++ "'");
+        }
+    }
+}
+
 pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkShareEnabled: fn () bool) type {
     const index = kv_disk_index.Ops(DiskTier);
     return struct {
+        comptime {
+            validateHooks(DiskTier, prefix_arch);
+        }
+
+        // ── Re-exported top-level T-independent types, constants & pure helpers ──
+        pub const CommitParams = mod.CommitParams;
+        pub const CommitOpts = mod.CommitOpts;
+        pub const PointStorage = mod.PointStorage;
+        pub const SpecSidecarResult = mod.SpecSidecarResult;
+        pub const specWorkPending = mod.specWorkPending;
+        pub const SegPrev = mod.SegPrev;
+        pub const SegResult = mod.SegResult;
+        pub const rowsFrom = mod.rowsFrom;
+        pub const NamedTensor = mod.NamedTensor;
+        pub const TensorViews = mod.TensorViews;
+        pub const MetaPair = mod.MetaPair;
+        pub const no_meta = mod.no_meta;
+        pub const dataLen = mod.dataLen;
+        pub const SsmPersistResult = mod.SsmPersistResult;
+        pub const growable = mod.growable;
+        pub const pointSegments = mod.pointSegments;
+        pub const grownRows = mod.grownRows;
+        pub const sliceRows = mod.sliceRows;
+        pub const findCp = mod.findCp;
+        pub const RingSource = mod.RingSource;
+        pub const ringFileBytes = mod.ringFileBytes;
+        pub const ringRowsAt = mod.ringRowsAt;
+        pub const ringSourceAt = mod.ringSourceAt;
+        pub const thinRingPositions = mod.thinRingPositions;
+        pub const ringsEqual = mod.ringsEqual;
+
         // ── Commit ──
 
-        /// Persist a cache state under `tokens`. Called on the inference thread
-        /// AFTER the response is finished (the write is bounded but synchronous).
-        /// Takes snapshot-shaped parts (entries + step + config) so callers can
-        /// flush either a live `KVCache` or a committed `KVCacheSnapshot` — the
-        /// hot cache flushes the RAM entry it just committed, post-markFinished,
-        /// so the client never waits on the SSD write. Skips ineligible states
-        /// silently; never fails the request.
         pub fn appendCommit(
             self: *DiskTier,
             kv_entries: []const trunk.KVCacheEntry,
@@ -174,36 +1557,8 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             }, s, .{});
         }
 
-        /// Everything one commit persists. A struct, not twelve positional parameters: the v10 media
-        /// identity would otherwise grow five signatures and every call site of each.
-        pub const CommitParams = struct {
-            kv_entries: []const trunk.KVCacheEntry,
-            step: usize,
-            config: kv_quant.KVQuantConfig,
-            tokens: []const u32,
-            has_tools: bool,
-            ssm_checkpoints: ?[]const trunk.SSMCheckpoint = null,
-            dflash_snap: ?SpecCommit = null,
-            mtp_snap: ?SpecCommit = null,
-            ring: ?RingCommit = null,
-            /// The media chain the rows were computed under: its last block's key and the first
-            /// placeholder position. A record may claim only the blocks it covers
-            /// (`prefix_cache.truncatedMediaKey`); 0 / null is a record with no media row.
-            vision_key: u64 = 0,
-            media_start: ?u32 = null,
-            /// The request's media blocks (`prefix_policy.MediaSpan`): lets chunk and row-segment
-            /// donors share every block this commit extends past, and narrows the stamp on a budget cut.
-            media_chain: []const prefix_policy.MediaSpan = &.{},
-            /// The SSD entry and rows the request's prefix was restored from: those rows are that entry's chunk bytes.
-            restored: ?RestoredRows = null,
-        };
-
-        /// How much of the entry one call writes: by default a piece per call with the writer
-        /// finishing it, `whole` every piece now, `flush_bound` the write-through's one-chunk bound.
-        pub const CommitOpts = struct { whole: bool = false, flush_bound: ?u64 = null };
-
         /// The one commit entry point; the positional wrappers above and below forward to it.
-        pub fn appendCommitWith(self: *DiskTier, p: CommitParams, s: mlx.mlx_stream, opts: CommitOpts) !PersistOutcome {
+        pub fn appendCommitWith(self: *DiskTier, p: mod.CommitParams, s: mlx.mlx_stream, opts: mod.CommitOpts) !PersistOutcome {
             // The rows the request took as they stood: a stored entry's (`restored`), or a live state's rolled back
             // (`rows_base`, which a live record's write names). Take the deeper of the two so a seat that restored from SSD
             // on an earlier turn and then rolled back further in place still prunes superseded off-grid points up to `rows_base`.
@@ -211,14 +1566,9 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             self.landed = @max(if (p.restored) |r| r.rows else 0, base);
             defer self.landed = 0;
             if (opts.flush_bound) |bound| return appendCommitWithSpecBounded(self, p, s, bound);
-            // With the writer armed the commit lands whole, piece by piece: each piece stages at most
-            // `max_flush_bytes`, and the writer's permit bounds the host bytes in flight. Without it a
-            // piece is a synchronous write, so one per commit bounds the stall.
             return appendCommitPieces(self, p, s, opts.whole or self.writer != null);
         }
 
-        /// `appendCommit` with an explicit per-call flush bound (bytes): the loop stops after the
-        /// first chunk that crosses it. The write-through hook passes one byte (one chunk per boundary).
         pub fn appendCommitBounded(
             self: *DiskTier,
             kv_entries: []const trunk.KVCacheEntry,
@@ -240,9 +1590,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             }, s, .{ .flush_bound = flush_bound });
         }
 
-        /// `appendCommit` plus the v4 spec snapshots (dflash assistant context /
-        /// MTP committed history). Eligibility is enforced UPSTREAM, same as the
-        /// RAM tier: the caller passes only what `commitWithState` was handed.
         pub fn appendCommitWithSpec(
             self: *DiskTier,
             kv_entries: []const trunk.KVCacheEntry,
@@ -267,8 +1614,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             }, s, .{});
         }
 
-        /// `appendCommitWithSpec` for a cache whose sliding layers ring: without `ring` such a
-        /// cache is skipped, since its chunks alone restore nothing.
         pub fn appendCommitWithRing(
             self: *DiskTier,
             kv_entries: []const trunk.KVCacheEntry,
@@ -295,8 +1640,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             }, s, .{});
         }
 
-        /// `appendCommitWithRing` that writes pieces until the entry is whole, writer or not: its
-        /// caller's source is gone when it returns, so nothing could resume a partial entry.
         pub fn appendCommitWhole(
             self: *DiskTier,
             kv_entries: []const trunk.KVCacheEntry,
@@ -323,7 +1666,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             }, s, .{ .whole = true });
         }
 
-        pub fn appendCommitPieces(self: *DiskTier, p: CommitParams, s: mlx.mlx_stream, whole: bool) !PersistOutcome {
+        pub fn appendCommitPieces(self: *DiskTier, p: mod.CommitParams, s: mlx.mlx_stream, whole: bool) !PersistOutcome {
             var out = try appendCommitWithSpecBounded(self, p, s, self.max_flush_bytes);
             if (!whole) return out;
             const first = self.last_store_id orelse return out;
@@ -339,168 +1682,35 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return out;
         }
 
-        /// What an entry holds on disk so far: its flushed rows and its checkpoint and ring files.
         pub fn storeProgress(self: *const DiskTier, id: u64) ?[3]usize {
-            for (self.entries.items) |*e| {
-                if (e.id == id) return .{ e.kv_len, e.ssm_positions.len, e.rings.len };
-            }
-            return null;
+            return storeProgressIn(self.entries.items, id);
         }
 
-        /// The longest restorable record of `kv_entries` that fits the tier's byte budget on its own:
-        /// `kv_target` when it fits, else the highest checkpoint or ring restore point that does (any
-        /// length when the cache has neither). Null when nothing of `MIN_PERSIST_TOKENS` or more fits.
-        pub fn budgetTarget(
-            self: *const DiskTier,
-            kv_entries: []const trunk.KVCacheEntry,
-            kv_target: u32,
-            cps: ?[]const trunk.SSMCheckpoint,
-            ring_srcs: []const RingSource,
-            spec_bytes: u64,
-        ) ?u32 {
-            if (self.max_bytes == 0 or self.ssm_budget != 0) return kv_target;
-            if (entryBytesAt(self, kv_entries, kv_target, cps, ring_srcs, spec_bytes) <= self.max_bytes) return kv_target;
-            var best: u32 = 0;
-            if (ring_srcs.len > 0) {
-                for (ring_srcs) |src| {
-                    if (src.pos < kv_target and src.pos > best and entryBytesAt(self, kv_entries, src.pos, cps, ring_srcs, 0) <= self.max_bytes) best = src.pos;
-                }
-            } else if (cps != null and cps.?.len > 0) {
-                for (cps.?) |*cp| {
-                    if (cp.isReleased()) continue;
-                    const p: u32 = @intCast(cp.pos);
-                    if (p > best and p < kv_target and entryBytesAt(self, kv_entries, p, cps, ring_srcs, 0) <= self.max_bytes) best = p;
-                }
-            } else {
-                var hi: u32 = kv_target;
-                while (hi - best > 1) {
-                    const mid = best + (hi - best) / 2;
-                    if (entryBytesAt(self, kv_entries, mid, cps, ring_srcs, 0) <= self.max_bytes) best = mid else hi = mid;
-                }
-            }
-            return if (best >= MIN_PERSIST_TOKENS) best else null;
+        pub fn budgetTarget(self: *const DiskTier, kv_entries: []const trunk.KVCacheEntry, kv_target: u32, cps: ?[]const trunk.SSMCheckpoint, ring_srcs: []const mod.RingSource, spec_bytes: u64) ?u32 {
+            return budgetTargetFor(self.max_bytes, self.ssm_budget, self.chunk_tokens, self.ssm_max_per_entry, self.grown, self.hold_stride, heldCap(self), kv_entries, kv_target, cps, ring_srcs, spec_bytes);
         }
 
-        /// What the checkpoint files of a record over the tier's budget may take once only its oldest points
-        /// go: the budget less everything but the points, when the newest point and the newest grid point
-        /// alone fit. Zero when the record fits whole, has no checkpoints, or its rows alone overflow
-        /// (`budgetTarget` then cuts its tail).
-        pub fn pointBudget(
-            self: *const DiskTier,
-            kv_entries: []const trunk.KVCacheEntry,
-            kv_target: u32,
-            cps_opt: ?[]const trunk.SSMCheckpoint,
-            ring_srcs: []const RingSource,
-            spec_bytes: u64,
-        ) u64 {
-            const cps = cps_opt orelse return 0;
-            if (self.max_bytes == 0 or cps.len == 0 or ring_srcs.len > 0) return 0;
-            if (entryBytesAt(self, kv_entries, kv_target, cps, ring_srcs, spec_bytes) <= self.max_bytes) return 0;
-            var newest: ?*const trunk.SSMCheckpoint = null;
-            var grid: ?*const trunk.SSMCheckpoint = null;
-            for (cps) |*cp| {
-                if (cp.pos == 0 or cp.pos > kv_target or cp.isReleased()) continue;
-                if (newest == null or cp.pos > newest.?.pos) newest = cp;
-                if (cp.pos % POINT_GRID == 0 and (grid == null or cp.pos > grid.?.pos)) grid = cp;
-            }
-            const top = newest orelse return 0;
-            var kept: [2]trunk.SSMCheckpoint = undefined;
-            var n: usize = 0;
-            var vol_n: usize = 0;
-            var pts: u64 = 0;
-            for ([_]?*const trunk.SSMCheckpoint{ grid, top }) |opt| {
-                const cp = opt orelse continue;
-                if (n == 1 and kept[0].pos == cp.pos) continue;
-                kept[n] = cp.*;
-                n += 1;
-                const vb = pointVolumeBytes(self, cp);
-                if (vb > 0) {
-                    pts += vb;
-                    vol_n += 1;
-                }
-            }
-            const with = entryBytesAt(self, kv_entries, kv_target, kept[0..n], ring_srcs, spec_bytes);
-            if (with > self.max_bytes) return 0;
-            const billed_pts = if (vol_n > self.ssm_max_per_entry) pts * self.ssm_max_per_entry / vol_n else pts;
-            return self.max_bytes -| (with -| billed_pts);
+        pub fn pointBudget(self: *const DiskTier, kv_entries: []const trunk.KVCacheEntry, kv_target: u32, cps_opt: ?[]const trunk.SSMCheckpoint, ring_srcs: []const mod.RingSource, spec_bytes: u64) u64 {
+            return pointBudgetFor(self.max_bytes, self.chunk_tokens, self.ssm_max_per_entry, self.grown, self.hold_stride, heldCap(self), kv_entries, kv_target, cps_opt, ring_srcs, spec_bytes);
         }
 
-        /// Where a restore point at `pos` is stored: held in RAM when the tier is unsplit and holds that stride, else on the volume.
-        pub const PointStorage = enum { ram_held, volume };
-
-        /// Storage class of a restore point at `pos`.
-        pub fn pointStorage(self: *const DiskTier, pos: u32) PointStorage {
-            return if (self.grown == null and holdsPosition(self, pos)) .ram_held else .volume;
+        pub fn pointStorage(self: *const DiskTier, pos: u32) mod.PointStorage {
+            return pointStorageFor(self.grown != null, self.hold_stride, heldCap(self), pos);
         }
 
-        /// Volume bytes a restore point checkpoint will occupy on disk (0 when released or held in RAM).
         pub fn pointVolumeBytes(self: *const DiskTier, cp: *const trunk.SSMCheckpoint) u64 {
-            if (cp.pos == 0 or cp.isReleased()) return 0;
-            const p: u32 = @intCast(@min(cp.pos, std.math.maxInt(u32)));
-            const sz = pointFileBytes(self, cp);
-            if (pointStorage(self, p) == .ram_held and sz <= heldCap(self)) return 0;
-            return sz;
+            return pointVolumeBytesFor(self.grown, self.hold_stride, heldCap(self), cp);
         }
 
-        /// What `cp`'s file occupies: whole, or with a split tier its fixed arrays and the rows past its last whole span.
         pub fn pointFileBytes(self: *const DiskTier, cp: *const trunk.SSMCheckpoint) u64 {
-            const whole = checkpointFileBytes(cp);
-            const g = self.grown orelse return whole;
-            return whole -| g.row_bytes *| cp.pos +| g.row_bytes *| (cp.pos % g.span);
+            return pointFileBytesFor(self.grown, cp);
         }
 
-        /// What a record of rows [0, p) of `kv_entries` occupies with no chunk shared: its chunks, the
-        /// checkpoints and ring files the entry keeps at or below `p`, the token record, the manifest
-        /// and `extra` (its spec sidecar). Headers are an allowance, not an exact count.
-        pub fn entryBytesAt(
-            self: *const DiskTier,
-            kv_entries: []const trunk.KVCacheEntry,
-            p: u32,
-            cps: ?[]const trunk.SSMCheckpoint,
-            ring_srcs: []const RingSource,
-            extra: u64,
-        ) u64 {
-            var row: u64 = 0;
-            var tensors: u64 = 0;
-            for (kv_entries) |*e| {
-                if (!e.initialized or e.ringed) continue;
-                for (layerArrays(e)) |a| {
-                    const rb = rowBytes(a);
-                    if (rb == 0) continue;
-                    row += rb;
-                    tensors += 1;
-                }
-            }
-            const chunks: u64 = if (self.chunk_tokens > 0) (@as(u64, p) + self.chunk_tokens - 1) / self.chunk_tokens else 0;
-            var total: u64 = @as(u64, p) * (row + 4) + chunks * (FILE_OVERHEAD_BYTES + tensors * TENSOR_OVERHEAD_BYTES) + FILE_OVERHEAD_BYTES + extra;
-            var cp_bytes: u64 = 0;
-            var cp_count: u64 = 0;
-            var top: u64 = 0;
-            if (cps) |list| for (list) |*cp| {
-                if (cp.pos == 0 or cp.pos > p) continue;
-                const vb = pointVolumeBytes(self, cp);
-                if (vb > 0) {
-                    cp_bytes += vb;
-                    cp_count += 1;
-                }
-                if (!cp.isReleased()) top = @max(top, cp.pos);
-            };
-            // Retention keeps at most `ssm_max_per_entry` of them.
-            if (cp_count > self.ssm_max_per_entry) cp_bytes = cp_bytes * self.ssm_max_per_entry / cp_count;
-            total += cp_bytes;
-            if (self.grown) |g| {
-                var arrays: u64 = 0;
-                for (g.divs) |d| arrays += @intFromBool(d != 0);
-                const segs = top / g.span;
-                total += segs * (g.span * g.row_bytes + FILE_OVERHEAD_BYTES + 2 * arrays * TENSOR_OVERHEAD_BYTES);
-            }
-            for (ring_srcs) |src| {
-                if (src.pos <= p) total += ringFileBytes(src);
-            }
-            return total;
+        pub fn entryBytesAt(self: *const DiskTier, kv_entries: []const trunk.KVCacheEntry, p: u32, cps: ?[]const trunk.SSMCheckpoint, ring_srcs: []const mod.RingSource, extra: u64) u64 {
+            return entryBytesAtFor(self.chunk_tokens, self.ssm_max_per_entry, self.grown, self.hold_stride, heldCap(self), kv_entries, p, cps, ring_srcs, extra);
         }
 
-        pub fn appendCommitWithSpecBounded(self: *DiskTier, p: CommitParams, s: mlx.mlx_stream, flush_bound: u64) !PersistOutcome {
+        pub fn appendCommitWithSpecBounded(self: *DiskTier, p: mod.CommitParams, s: mlx.mlx_stream, flush_bound: u64) !PersistOutcome {
             const kv_entries = p.kv_entries;
             const step = p.step;
             const config = p.config;
@@ -512,25 +1722,10 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             var tokens = all_tokens;
             var dflash_snap = p.dflash_snap;
             var mtp_snap = p.mtp_snap;
-            // Every production caller swallows our error (the disk tier is best-effort end to
-            // end), and three writers inside can raise: persistSsmCheckpoints, writeChunkFile,
-            // appendSsmOnly. Drop the latch THIS call raised at the one funnel they all pass
-            // through — otherwise the next decode tick's checkErrorDecode charges it to an
-            // unrelated request. `writeSpecSidecar` swallows internally, so it keeps its own pair.
             const had_error = mlx.errorPending();
             errdefer mlx.dropLatchedErrorUnless(had_error);
             self.last_store_id = null;
             const waited_before: u64 = if (self.writer) |w| w.waitedNs() else 0;
-            // On EOS-terminated turns the cache runs 1-2 positions AHEAD of the
-            // committed token record (forwarded terminator tokens that never
-            // land in `tokens`). Persist the prefix covered by the record —
-            // positions beyond it are unusable for matching anyway.
-            // The KV extent is the initialized layers' offset, NOT `step`: on
-            // hybrid archs (GDN) `cache.step` only bumps on layer 0,
-            // which is a GatedDeltaNet layer that never writes KV, so it stays 0
-            // while the full-attention layers carry offset == prompt position.
-            // `max(step, max initialized offset)` is correct for both — equal on
-            // pure attention, and the layer offset on hybrid.
             // Anything the writer lost since the last commit is attributed before the index is read.
             _ = index.harvestWriteFailures(self);
             index.dropPoisonedEntries(self);
@@ -540,9 +1735,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const kv_target_u: usize = if (state_only) @min(step, tokens.len) else persistTargetLen(kv_entries, step, tokens.len);
             if (kv_target_u < MIN_PERSIST_TOKENS) return .skipped;
             var kv_target: u32 = @intCast(kv_target_u);
-            // Every initialized layer must cover the persisted range with B == 1
-            // — anything else (mid-spec-decode state, batched cache) is not a
-            // persistable snapshot. A ringed layer covers it through ring files instead.
             var ringed = false;
             for (kv_entries) |*entry| {
                 if (!entry.initialized) continue;
@@ -561,7 +1753,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 }
             }
 
-            var ring_srcs: []const RingSource = if (ringed) blk: {
+            var ring_srcs: []const mod.RingSource = if (ringed) blk: {
                 const rc = ring orelse return .skipped;
                 break :blk try ringSources(self, kv_entries, kv_target, rc);
             } else &.{};
@@ -574,25 +1766,13 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const spec_bytes = specFileBytes(dflash_snap) + specFileBytes(mtp_snap);
             self.ssm_budget = pointBudget(self, kv_entries, kv_target, ssm_checkpoints, ring_srcs, spec_bytes);
 
-            // Superseded check: an existing entry that already covers `tokens`
-            // (same key, tokens is a prefix of its tokens, kv already >= ours)
-            // makes this commit a no-op — UNLESS the entry is hybrid and still has
-            // pending SSM checkpoints (byte-capped across turns), which take a
-            // dedicated SSM-only append path (the KV chunks are all present, so
-            // the extend machinery would pointlessly rewrite the tail chunk).
             var target = selectStoreTarget(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, dflash_snap, mtp_snap, ring_srcs);
             if (target.superseded) return .persisted;
-            // Re-derive the budget only before an actual store, using the TTL cache so hot stores avoid both
-            // redundant APFS probes and redundant post-refresh `selectStoreTarget` scans. When a fresh probe runs,
-            // its eviction may swap-remove entries, so re-select the target once to keep indices valid.
             if (self.ssd_first and index.refreshDiskBudgetIfDue(self)) {
                 self.ssm_budget = pointBudget(self, kv_entries, kv_target, ssm_checkpoints, ring_srcs, spec_bytes);
                 target = selectStoreTarget(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, dflash_snap, mtp_snap, ring_srcs);
                 if (target.superseded) return .persisted;
             }
-            // A sole entry never outgrows the tier: its oldest points go first (`ssm_budget`); a record whose rows
-            // alone overflow is cut to the highest restore point that fits, without its spec state (that
-            // describes the whole record).
             const fit = budgetTarget(self, kv_entries, kv_target, ssm_checkpoints, ring_srcs, spec_bytes) orelse {
                 log.info("  [disk-cache] skip: no restore point of {d} tokens fits the {d:.1} MB budget\n", .{ kv_target, mib(self.max_bytes) });
                 return .skipped;
@@ -634,15 +1814,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             defer self.allocator.free(dir_rel);
             try self.fs.mkdirp(dir_rel);
 
-            // Chunks [0, keep) are full chunks already on disk from the entry we
-            // extend; everything from `keep` on (the old partial tail + the new
-            // positions) is (re)written — up to the per-flush byte cap. Stopping
-            // early lands on a full-chunk boundary; the entry then records the
-            // shorter kv_len and the NEXT flush resumes from there.
-            //
-            // A fresh entry may inherit its leading whole chunks from a resident entry that shares a
-            // prefix, by hard link: a persisted entry's tokens are `prompt ++ generated`, so the next
-            // turn diverges inside the generated span and used to rewrite every chunk. SSD-first only.
             const old_kv: u32 = if (extend_idx) |i| self.entries.items[i].kv_len else 0;
             const donor = if (extend_idx == null) chunkShareDonor(self, tokens, kv_target, has_tools, config, media, p.media_chain, null) else null;
             var inherited: u32 = if (extend_idx) |i| self.entries.items[i].inherited_chunks else if (donor) |d| d.chunks else 0;
@@ -655,15 +1826,12 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 const old_cb = self.entries.items[i].chunk_bytes;
                 try chunk_sizes.appendSlice(self.allocator, old_cb[0..@min(keep, old_cb.len)]);
             } else if (donor) |d| {
-                // Only the donor's landed chunks are linked (a contiguous prefix); may be zero.
                 const linked = linkInheritedChunks(self, d, id, 0, &chunk_sizes) catch 0;
                 if (linked == 0) chunk_sizes.clearRetainingCapacity();
                 inherited = linked;
                 keep = linked;
             }
             const donor_linked = inherited;
-            // Past the donor's share, a whole chunk below the restored rows holds the bytes this commit would write:
-            // the slot read them from that file. An image turn's donor lends only the text before the first image.
             if (extend_idx == null) if (restoredSource(self, p.restored, tokens, kv_target, config)) |src| {
                 if (src.chunks > inherited) {
                     inherited += linkInheritedChunks(self, src, id, inherited, &chunk_sizes) catch 0;
@@ -692,17 +1860,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 }
             }
 
-            // Phase 3 FIRST: checkpoints come off the TOP of the flush budget —
-            // chunk-first budgeting starved them to ZERO on turns appending ≥
-            // the cap in chunks (live 2026-09-07: cancel-salvage retries at
-            // +16 chunks ≈ 544 MB vs a 512 MB cap left no checkpoint budget,
-            // ever; every entry of the Sep-4 disk wave landed KV-only and
-            // unrestorable). Their share is capped at half the budget so chunk
-            // progress never stalls entirely. The eligibility bound is the
-            // TARGET length, not the chunk progress: a checkpoint beyond the
-            // chunks this flush reaches is still written (position-keyed,
-            // immutable) and becomes restorable when a later flush extends
-            // kv_len past it.
             // Own copies of `old_ssm_pos`/`old_ssm_bytes`: the commit prunes held points (`unlistPoint`), which reallocates
             // an entry's `ssm_positions`/`ssm_bytes` out from under a view.
             const old_ssm_pos = if (extend_idx) |i| try self.allocator.dupe(u32, self.entries.items[i].ssm_positions) else &[_]u32{};
@@ -716,7 +1873,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             if (seg_donor) |d| linkInheritedSegments(self, d, id, ssm_checkpoints, kv_target, 0, &linked_grown) catch |err| {
                 log.warn("  [disk-cache] segment share: e{d} writes its own row segments: {s}\n", .{ id, @errorName(err) });
             };
-            // Past the donor's share, whole row segments below the restored rows came straight from that entry.
             if (extend_idx == null) if (restoredSegmentSource(self, p.restored, tokens, kv_target, config)) |src| {
                 const have: u32 = @intCast(linked_grown.items.len);
                 if (src.chunks > have) linkInheritedSegments(self, src, id, ssm_checkpoints, kv_target, have, &linked_grown) catch |err| {
@@ -727,19 +1883,13 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const old_grown: []const u64 = if (extend_idx) |i| self.entries.items[i].grown else linked_grown.items;
             const old_span: u32 = if (extend_idx) |i| self.entries.items[i].grown_span else if (linked_grown.items.len > 0) self.grown.?.span else 0;
             var ssm_res = persistSsmCheckpoints(self, id, dir_rel, kv_target, old_ssm_pos, old_ssm_bytes, old_grown, old_span, ssm_checkpoints, &written_bytes, s, self.max_flush_bytes / 2, tokens, has_tools, config, media) catch |err| {
-                // errdefer already owns chunk_sizes + ssm_res; a manual deinit here
-                // would double-free (the fault-injection test segfaulted on exactly this).
                 return err;
             };
             errdefer ssm_res.deinit(self.allocator);
-            // Ring files are a few MB each and the only way the entry restores: outside the bound.
             const old_rings: []const RingFile = if (extend_idx) |i| self.entries.items[i].rings else &.{};
             const rings = try persistRings(self, id, dir_rel, config, old_rings, ring_srcs, &written_bytes, s);
             errdefer self.allocator.free(rings);
 
-            // Chunks [0, keep) are full chunks already on disk (see above); the
-            // rewrite runs from `keep` up to the REMAINDER of the flush bound —
-            // the checkpoints above already came off the top of it.
             var chunk_i: u32 = keep;
             while (chunk_i < n_chunks) : (chunk_i += 1) {
                 if (written_bytes >= flush_bound and chunk_i > keep) break;
@@ -752,9 +1902,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const chunks_done: u32 = chunk_i;
             const chunk_complete = chunks_done == n_chunks;
             const kv_len: u32 = if (chunk_complete) kv_target else chunks_done * self.chunk_tokens;
-            if (kv_len <= old_kv and std.mem.eql(u32, ssm_res.positions, old_ssm_pos) and ringsEqual(rings, old_rings)) {
-                // Cap so tight nothing new landed — nothing to commit (a
-                // checkpoint-only write still counts as progress).
+            if (kv_len <= old_kv and std.mem.eql(u32, ssm_res.positions, old_ssm_pos) and mod.ringsEqual(rings, old_rings)) {
                 chunk_sizes.deinit(self.allocator);
                 ssm_res.deinit(self.allocator);
                 self.allocator.free(rings);
@@ -768,10 +1916,8 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             else
                 kv_len;
             inherited_qsa_rows = @min(inherited_qsa_rows, prefix_rows);
-            // An extended entry may hold fewer sidecar segments than the record it grew from: a prefill write-through
-            // stores none. A segment links only on an equal hash, so any entry sharing the prefix may lend.
             const side_donor = donor orelse if (extend_idx) |x| chunkShareDonor(self, tokens, kv_target, has_tools, config, media, p.media_chain, x) else null;
-            const qsa_prev: SegPrev = .{
+            const qsa_prev: mod.SegPrev = .{
                 .id = id,
                 .own = qsa_own,
                 .own_inherited = qsa_own_inherited,
@@ -783,19 +1929,14 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             written_bytes += qsa_res.written;
             const complete = chunk_complete and ssm_res.complete;
 
-            // v4 spec snapshots — one sidecar file, REPLACED wholesale by every
-            // commit (a commit with no payload deletes a stale one, the RAM
-            // tier's supersede rule), by the piece that completes its rows; an
-            // earlier piece keeps what the entry had. Best-effort DRAFT-side
-            // state: a failed write costs the entry its spec, never the entry.
-            const spec_prev: SegPrev = .{
+            const spec_prev: mod.SegPrev = .{
                 .id = id,
                 .own = if (extend_idx) |i| self.entries.items[i].spec_segs else &.{},
                 .own_inherited = if (extend_idx) |i| self.entries.items[i].spec_segs_inherited else 0,
                 .donor_id = if (side_donor) |d| d.id else null,
                 .donor = if (side_donor) |d| self.entries.items[d.idx].spec_segs else &.{},
             };
-            const spec_res: SpecSidecarResult = if (!chunk_complete) (if (extend_idx) |i| .{
+            const spec_res: mod.SpecSidecarResult = if (!chunk_complete) (if (extend_idx) |i| .{
                 .bytes = self.entries.items[i].spec_bytes,
                 .dflash = self.entries.items[i].spec_dflash,
                 .mtp = self.entries.items[i].spec_mtp,
@@ -808,10 +1949,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             errdefer self.allocator.free(spec_res.segs);
             written_bytes += spec_res.written;
 
-            // Token record — the LONGER of the existing record and this commit's
-            // tokens (a resumed incremental flush must not shrink the record its
-            // earlier chunks were committed against). An extension appends only its new tail: the
-            // manifest still on disk names the old count, and the scan reads a longer record at it.
             const record: []const u32 = if (extend_idx) |i| blk: {
                 const et = self.entries.items[i].tokens;
                 break :blk if (et.len >= tokens.len) et else tokens;
@@ -822,7 +1959,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 const have: usize = if (extend_idx) |i| self.entries.items[i].tokens.len else 0;
                 const from: usize = if (have * 4 <= (self.fs.size(tpath) orelse 0)) have else 0;
                 errdefer self.stats.recordFailed((record.len - from) * 4);
-                // Bytes past the record (a torn or stale tail) would never be billed or swept.
                 try self.fs.writeAt(tpath, from == 0, from * 4, std.mem.sliceAsBytes(record[from..]), record.len * 4);
                 self.stats.recordWritten(.meta, (record.len - from) * 4);
             }
@@ -876,8 +2012,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
 
             if (extend_idx) |i| {
                 const e = &self.entries.items[i];
-                // An extension's delta is file-based; `e.bytes` after a `scan` may include chunks
-                // the manifest lists as inherited (their donor died first), so it is carried forward.
                 var delta: i64 = @as(i64, @intCast(non_chunk)) - @as(i64, @intCast(nonChunkBytes(e)));
                 for (new_entry.chunk_bytes[@min(keep, new_entry.chunk_bytes.len)..]) |b| delta += @as(i64, @intCast(b));
                 if (e.chunk_bytes.len > keep and keep >= e.inherited_chunks) delta -= @as(i64, @intCast(e.chunk_bytes[keep]));
@@ -916,9 +2050,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 kv_len,                                                        kv_target,              chunks_done - keep, listed, wrote_mb, ms, waited_ms,
                 @as(f64, @floatFromInt(self.total_bytes)) / (1024.0 * 1024.0), self.entries.items.len,
             });
-            // The one completion marker: every chunk and every wanted checkpoint is staged. A
-            // bounded flush leaves it out and `disk_dirty` set. A write that already failed for this
-            // entry makes `.persisted` a promise nothing can keep.
             var whole = complete;
             if (whole) {
                 _ = index.harvestWriteFailures(self);
@@ -930,63 +2061,24 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return if (whole) .persisted else .partial;
         }
 
-        /// Does the index agree that this tier holds a complete, restorable copy of `tokens`? Two
-        /// bars before a RAM entry may be discarded: the token record covers `tokens` at the same
-        /// key with `kv_len` reaching the persist target, and `chunk_bytes` has one non-zero entry
-        /// per implied chunk.
-        pub fn holdsFullPrefix(
-            self: *const DiskTier,
-            kv_entries: []const trunk.KVCacheEntry,
-            step: usize,
-            tokens: []const u32,
-            has_tools: bool,
-            config: kv_quant.KVQuantConfig,
-        ) bool {
+        pub fn holdsFullPrefix(self: *const DiskTier, kv_entries: []const trunk.KVCacheEntry, step: usize, tokens: []const u32, has_tools: bool, config: kv_quant.KVQuantConfig) bool {
             return fullPrefixEntryId(self, kv_entries, step, tokens, has_tools, config) != null;
         }
 
-        /// `holdsFullPrefix`, returning the entry's id so the caller can ask `entryWritesPending`.
-        pub fn fullPrefixEntryId(
-            self: *const DiskTier,
-            kv_entries: []const trunk.KVCacheEntry,
-            step: usize,
-            tokens: []const u32,
-            has_tools: bool,
-            config: kv_quant.KVQuantConfig,
-        ) ?u64 {
-            const target = persistTargetLen(kv_entries, step, tokens.len);
-            if (target == 0) return null;
-            for (self.entries.items) |*e| {
-                if (e.poisoned) continue;
-                if (e.has_tools != has_tools) continue;
-                if (!std.meta.eql(e.quant, config)) continue;
-                if (e.tokens.len < tokens.len) continue;
-                if (!std.mem.eql(u32, e.tokens[0..tokens.len], tokens)) continue;
-                if (e.kv_len < target) continue;
-                if (self.chunk_tokens == 0) continue;
-                const want: usize = (@as(usize, e.kv_len) + self.chunk_tokens - 1) / self.chunk_tokens;
-                if (e.chunk_bytes.len < want) continue;
-                var whole = true;
-                for (e.chunk_bytes[0..want]) |b| {
-                    if (b == 0) whole = false;
-                }
-                if (whole) return e.id;
-            }
-            return null;
+        pub fn fullPrefixEntryId(self: *const DiskTier, kv_entries: []const trunk.KVCacheEntry, step: usize, tokens: []const u32, has_tools: bool, config: kv_quant.KVQuantConfig) ?u64 {
+            return fullPrefixEntryIdIn(self.entries.items, self.chunk_tokens, kv_entries, step, tokens, has_tools, config);
         }
 
         /// Sidecar-only append: KV chunks are already fully on disk (superseded
         /// on KV) but the entry has pending SSM checkpoints (byte-capped across
-        /// turns) and/or a missing spec snapshot this commit carries. Writes the
-        /// missing pieces into the existing dir + rewrites meta. Never touches
-        /// the KV chunks or the token record.
+        /// turns) and/or a missing spec snapshot this commit carries.
         pub fn appendSsmOnly(
             self: *DiskTier,
             idx: usize,
             ssm_checkpoints: ?[]const trunk.SSMCheckpoint,
             dflash_snap: ?SpecCommit,
             mtp_snap: ?SpecCommit,
-            ring_srcs: []const RingSource,
+            ring_srcs: []const mod.RingSource,
             s: mlx.mlx_stream,
         ) !PersistOutcome {
             const dir_rel = try std.fmt.allocPrint(self.allocator, "{s}/e{d}", .{ self.root, self.entries.items[idx].id });
@@ -994,8 +2086,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const live = &self.entries.items[idx];
             var updated = live.*;
             const e = &updated;
-            // Own copies of `old_ssm_pos`/`old_ssm_bytes`: the commit prunes held points (`unlistPoint`), and a view into
-            // `self.entries.items[idx]` passed to `persistSsmCheckpoints` would dangle.
             const old_ssm_pos = try self.allocator.dupe(u32, live.ssm_positions);
             defer self.allocator.free(old_ssm_pos);
             const old_ssm_bytes = try self.allocator.dupe(u64, live.ssm_bytes);
@@ -1016,8 +2106,8 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
 
             var spec_rewritten = false;
             errdefer if (spec_rewritten) self.allocator.free(e.spec_segs);
-            if (specWorkPending(e, dflash_snap, mtp_snap)) {
-                const prev: SegPrev = .{ .id = e.id, .own = e.spec_segs, .own_inherited = e.spec_segs_inherited };
+            if (mod.specWorkPending(e, dflash_snap, mtp_snap)) {
+                const prev: mod.SegPrev = .{ .id = e.id, .own = e.spec_segs, .own_inherited = e.spec_segs_inherited };
                 if (writeSpecSidecar(self, dir_rel, dflash_snap, mtp_snap, s, prev)) |spec_res| {
                     e.spec_bytes = spec_res.bytes;
                     e.spec_dflash = spec_res.dflash;
@@ -1047,8 +2137,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 e.qsa_history_rows = qsa_res.rows;
                 e.inherited_qsa = false;
             }
-            // Re-read the live entry before computing `delta`: pruning held points (`unlistPoint`) may have updated
-            // `live.bytes` and `self.total_bytes` above.
             const live_now = &self.entries.items[idx];
             const delta: i64 = @as(i64, @intCast(nonChunkBytes(e))) - @as(i64, @intCast(nonChunkBytes(live_now)));
             e.bytes = clampAdd(live_now.bytes, delta);
@@ -1076,554 +2164,89 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return if (whole) .persisted else .partial;
         }
 
-        // ── Spec-snapshot persistence (v4: dflash context / MTP history) ──
+        // ── Spec, segment, chunk & tensor I/O forwarding wrappers ──
 
-        pub const SpecSidecarResult = struct {
-            bytes: u64 = 0,
-            dflash: ?SpecMeta = null,
-            mtp: ?SpecMeta = null,
-            /// The MTP history's whole segments (owned) and how many lead as links; `written` is what this call wrote.
-            segs: []SideSeg = &.{},
-            segs_inherited: u32 = 0,
-            written: u64 = 0,
-        };
-
-        /// Does this commit carry a spec payload the entry lacks? Mirrors
-        /// `ssmWorkPending`'s role for the superseded no-op decision. A present
-        /// spec is never "updated" at the same tokens — same tokens, same
-        /// committed state.
-        pub fn specWorkPending(e: *const IndexEntry, dflash: ?SpecCommit, mtp: ?SpecCommit) bool {
-            return (dflash != null and e.spec_dflash == null) or
-                (mtp != null and e.spec_mtp == null) or
-                // v5 upgrade: an entry persisted with a KV-only MTP snap gains the head's QSA half.
-                (mtp != null and mtp.?.head_aux != null and
-                    (e.spec_mtp == null or e.spec_mtp.?.head == null)) or
-                // A sidecar written under another KV scheme is declined at restore, so it
-                // must be rewritten or the entry would draft blind forever.
-                (mtp != null and e.spec_mtp != null and !std.meta.eql(e.spec_mtp.?.quant, mtp.?.config));
+        pub fn writeSpecSidecar(self: *DiskTier, dir_abs: []const u8, dflash: ?SpecCommit, mtp: ?SpecCommit, s: mlx.mlx_stream, prev: mod.SegPrev) !mod.SpecSidecarResult {
+            return writeSpecSidecarAt(self.allocator, &self.fs, self.stats, self.writer, self.root, self.seg_span, dir_abs, dflash, mtp, s, prev);
         }
 
-        /// Write (or delete) the entry's ONE spec sidecar from this commit's
-        /// snapshots. Tensors are sliced to `step` positions (the snapshot buffer
-        /// can hold a stale draft tail past it) and keyed `d{layer}.*` /
-        /// `m{layer}.*` with the trunk chunks' kind suffixes.
-        pub fn writeSpecSidecar(self: *DiskTier, dir_abs: []const u8, dflash: ?SpecCommit, mtp: ?SpecCommit, s: mlx.mlx_stream, prev: SegPrev) !SpecSidecarResult {
-            // Best-effort by contract: the callers log the failure and keep going. The
-            // latch a raise plants is process-wide, so a write we already reported must
-            // drop what it set — or the next decode tick fails an unrelated request.
-            const had_error = mlx.errorPending();
-            errdefer mlx.dropLatchedErrorUnless(had_error);
-            if (dflash == null and mtp == null) {
-                const path = try std.fmt.allocPrint(self.allocator, "{s}/spec.safetensors", .{dir_abs});
-                defer self.allocator.free(path);
-                // A staged copy of the old sidecar must not land after the delete.
-                if (self.writer) |w| w.fence(path);
-                self.fs.deleteFile(path);
-                // The entry is spec-less, as before; its segments stay spare for the next commit's to keep.
-                return .{ .segs = try self.allocator.dupe(SideSeg, prev.own), .segs_inherited = prev.own_inherited };
-            }
-            var list = std.ArrayList(NamedTensor).empty;
-            defer freeNamed(self, &list);
-            var res: SpecSidecarResult = .{};
-            errdefer self.allocator.free(res.segs);
-            if (dflash) |dc| res.dflash = try appendSpecTensors(self, &list, "d", dc, s);
-            if (mtp) |mc| res.mtp = try appendSpecTensors(self, &list, "m", mc, s);
-            const ratio: u32 = if (res.mtp) |m| if (m.head) |h| @intCast(@max(h.ratio, 1)) else 1 else 1;
-            const seg = try writeSegments(self, dir_abs, 'p', &list, if (res.mtp) |m| m.step else 0, specGrowth, ratio, prev, .spec, s);
-            res.segs = seg.segs;
-            res.segs_inherited = seg.inherited;
-            res.written = seg.written;
-            // The file is replaced before the manifest commits; equal-shaped windows share a byte
-            // size, so the load re-checks base/step from here.
-            var stamp_buf: [2][48]u8 = undefined;
-            var meta: [2]MetaPair = undefined;
-            var n_meta: usize = 0;
-            for ([_]?SpecMeta{ res.dflash, res.mtp }, [_][]const u8{ "d.pos", "m.pos" }) |sm_opt, key| {
-                const sm = sm_opt orelse continue;
-                meta[n_meta] = .{ .key = key, .value = try std.fmt.bufPrint(&stamp_buf[n_meta], "{d}:{d}", .{ sm.base, sm.step }) };
-                n_meta += 1;
-            }
-            const path = try std.fmt.allocPrint(self.allocator, "{s}/spec.safetensors", .{dir_abs});
-            res.bytes = try saveNamed(self, path, list.items, meta[0..n_meta], .spec, s);
-            res.written += res.bytes;
-            return res;
+        pub fn writeSegments(self: *DiskTier, dir_abs: []const u8, letter: u8, list: *std.ArrayList(mod.NamedTensor), rows: u32, growthOf: *const fn ([]const u8, u32) ?Growth, ratio: u32, prev: mod.SegPrev, kind: write_stats.Kind, s: mlx.mlx_stream) !mod.SegResult {
+            return writeSegmentsAt(self.allocator, &self.fs, self.stats, self.writer, self.root, self.seg_span, dir_abs, letter, list, rows, growthOf, ratio, prev, kind, s);
         }
 
-        /// The segments a commit may keep or link instead of writing: the entry's own and a donor's.
-        pub const SegPrev = struct {
-            id: u64 = 0,
-            own: []const SideSeg = &.{},
-            own_inherited: u32 = 0,
-            donor_id: ?u64 = null,
-            donor: []const SideSeg = &.{},
-        };
-
-        pub const SegResult = struct { segs: []SideSeg = &.{}, inherited: u32 = 0, written: u64 = 0 };
-
-        /// How a growing sidecar tensor grows: along `axis`, one row per `div` history rows.
-        /// Move the whole `seg_span`-row segments of `list`'s growing tensors into `{letter}{j}.safetensors`, leaving the
-        /// rows past them (at least one) in `list`. A segment whose file image the entry (`prev.own`) or, in a leading run,
-        /// the donor already holds is kept or hard-linked, so an extension writes only its new segments.
-        pub fn writeSegments(
-            self: *DiskTier,
-            dir_abs: []const u8,
-            letter: u8,
-            list: *std.ArrayList(NamedTensor),
-            rows: u32,
-            growthOf: *const fn ([]const u8, u32) ?Growth,
-            ratio: u32,
-            prev: SegPrev,
-            kind: write_stats.Kind,
-            s: mlx.mlx_stream,
-        ) !SegResult {
-            const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-            defer if (owned_wide) |w| w.end();
-            const span = self.seg_span;
-            var n: u32 = if (span > 0 and rows > 0) (rows - 1) / span else 0;
-            for (list.items) |*t| {
-                const g = growthOf(t.key, ratio) orelse continue;
-                const sh = mlx.getShape(t.arr);
-                if (g.div == 0 or g.axis >= sh.len or span % g.div != 0) {
-                    n = 0;
-                    continue;
-                }
-                const need = std.math.cast(c_int, @as(u64, n) * span / g.div) orelse {
-                    n = 0;
-                    continue;
-                };
-                if (sh[g.axis] < need) n = 0;
-            }
-            var segs = std.ArrayList(SideSeg).empty;
-            errdefer segs.deinit(self.allocator);
-            var res: SegResult = .{};
-            var leading = true;
-            var j: u32 = 0;
-            while (j < n) : (j += 1) {
-                var part = std.ArrayList(NamedTensor).empty;
-                defer freeNamed(self, &part);
-                for (list.items) |*t| {
-                    const g = growthOf(t.key, ratio) orelse continue;
-                    const r0: c_int = @intCast(@as(u64, j) * span / g.div);
-                    const r1: c_int = @intCast(@as(u64, j + 1) * span / g.div);
-                    const key = try self.allocator.dupe(u8, t.key);
-                    errdefer self.allocator.free(key);
-                    var arr = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(arr);
-                    try sliceAxis(&arr, t.arr, g.axis, r0, r1, s);
-                    try part.append(self.allocator, .{ .key = key, .arr = arr, .rows = rowsFrom(t.rows, @intCast(r0)) });
-                }
-                const hash = try imageHash(self, part.items, s);
-                const path = try std.fmt.allocPrint(self.allocator, "{s}/{c}{d:0>5}.safetensors", .{ dir_abs, letter, j });
-                var path_owned: ?[]u8 = path;
-                defer if (path_owned) |pp| self.allocator.free(pp);
-                if (j < prev.own.len and prev.own[j].hash == hash and self.fs.size(path) == prev.own[j].bytes) {
-                    try segs.append(self.allocator, prev.own[j]);
-                    if (leading and j < prev.own_inherited) res.inherited += 1 else leading = false;
-                    continue;
-                }
-                if (leading and prev.donor_id != null and j < prev.donor.len and prev.donor[j].hash == hash and linkSeg(self, prev.donor_id.?, prev.id, letter, j)) {
-                    try segs.append(self.allocator, prev.donor[j]);
-                    res.inherited += 1;
-                    continue;
-                }
-                leading = false;
-                // The synchronous arm writes in place: a link must go first, or the donor's file changes.
-                if (self.writer == null) self.fs.deleteFile(path);
-                path_owned = null;
-                const sz = try saveNamed(self, path, part.items, &.{}, kind, s);
-                res.written += sz;
-                try segs.append(self.allocator, .{ .bytes = sz, .hash = hash });
-            }
-            if (prev.own.len > n) deleteSegFiles(self, dir_abs, letter, n, prev.own.len);
-            if (n > 0) {
-                for (list.items) |*t| {
-                    const g = growthOf(t.key, ratio) orelse continue;
-                    const from: usize = @intCast(@as(u64, n) * span / g.div);
-                    var tail = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(tail);
-                    try sliceAxis(&tail, t.arr, g.axis, @intCast(from), mlx.getShape(t.arr)[g.axis], s);
-                    _ = mlx.mlx_array_free(t.arr);
-                    t.arr = tail;
-                    t.rows = rowsFrom(t.rows, from);
-                }
-            }
-            res.segs = try segs.toOwnedSlice(self.allocator);
-            return res;
+        pub fn imageHash(self: *DiskTier, tensors: []const mod.NamedTensor, s: mlx.mlx_stream) !u64 {
+            return imageHashAlloc(self.allocator, tensors, s);
         }
 
-        /// `rows` of a tensor for its slice from row `from` on.
-        pub fn rowsFrom(rows: ?vt.RowMap, from: usize) ?vt.RowMap {
-            var m = rows orelse return null;
-            m.pos0 += @as(u64, from) * m.per_row;
-            return m;
-        }
-
-        /// Wyhash of the file image `tensors` would be saved as (no metadata).
-        pub fn imageHash(self: *DiskTier, tensors: []const NamedTensor, s: mlx.mlx_stream) !u64 {
-            const views = try tensorViews(self, tensors);
-            defer views.deinit(self.allocator);
-            const conts = try safetensors.materialize(self.allocator, views.tensors, s);
-            defer safetensors.freeArrays(self.allocator, conts);
-            for (views.tensors, conts) |*v, c| v.arr = c;
-            const head = try safetensors.encodeHeader(self.allocator, views.tensors, &.{});
-            defer self.allocator.free(head);
-            var h = std.hash.Wyhash.init(0);
-            h.update(head);
-            for (conts) |c| {
-                const bytes = safetensors.bytesOf(c) orelse return error.DiskCacheUnreadable;
-                if (bytes.len != 0) h.update(bytes);
-            }
-            return h.final();
-        }
-
-        /// Hard-link segment `j` of entry `from` into entry `to`; false leaves `to` to write it.
         pub fn linkSeg(self: *DiskTier, from: u64, to: u64, letter: u8, j: u32) bool {
-            var ab: [std.fs.max_path_bytes]u8 = undefined;
-            var nb: [std.fs.max_path_bytes]u8 = undefined;
-            const old_abs = std.fmt.bufPrint(&ab, "{s}/e{d}/{c}{d:0>5}.safetensors", .{ self.root, from, letter, j }) catch return false;
-            const new_abs = std.fmt.bufPrint(&nb, "{s}/e{d}/{c}{d:0>5}.safetensors", .{ self.root, to, letter, j }) catch return false;
-            if (self.writer) |w| {
-                if (w.isPending(old_abs)) return false;
-                // Fence any queued write to `new_abs` before unlinking and hard-linking over it.
-                w.fence(new_abs);
-            }
-            self.fs.deleteFile(new_abs);
-            self.fs.hardLink(old_abs, new_abs) catch return false;
-            return true;
+            return linkSegAt(&self.fs, self.writer, self.root, from, to, letter, j);
         }
-
 
         pub fn linkSegFile(self: *DiskTier, from: u64, to: u64, letter: u8, j: u32) bool {
             return linkSeg(self, from, to, letter, j);
         }
 
         pub fn deleteSegFiles(self: *DiskTier, dir_abs: []const u8, letter: u8, from: usize, to: usize) void {
-            for (from..to) |j| {
-                const path = std.fmt.allocPrint(self.allocator, "{s}/{c}{d:0>5}.safetensors", .{ dir_abs, letter, j }) catch continue;
-                defer self.allocator.free(path);
-                if (self.writer) |w| w.fence(path);
-                self.fs.deleteFile(path);
-            }
+            deleteSegFilesAt(self.allocator, &self.fs, self.writer, dir_abs, letter, from, to);
         }
 
-
-        pub fn appendSpecTensors(self: *DiskTier, list: *std.ArrayList(NamedTensor), prefix: []const u8, sc: SpecCommit, s: mlx.mlx_stream) !SpecMeta {
-            if (sc.step == 0) return error.DiskCacheEmptyEntry;
-            const limit: u32 = @intCast(sc.step);
-            const affine = sc.config.scheme != .off;
-            const first = list.items.len;
-            for (sc.entries, 0..) |*entry, li| {
-                if (!entry.initialized) continue;
-                try appendSpecSlice(self, list, prefix, li, "k", entry.keys.array, limit, s);
-                try appendSpecSlice(self, list, prefix, li, "v", entry.values.array, limit, s);
-                if (affine) {
-                    try appendSpecSlice(self, list, prefix, li, "ks", entry.keys_scales.array, limit, s);
-                    try appendSpecSlice(self, list, prefix, li, "kb", entry.keys_biases.array, limit, s);
-                    try appendSpecSlice(self, list, prefix, li, "vs", entry.values_scales.array, limit, s);
-                    try appendSpecSlice(self, list, prefix, li, "vb", entry.values_biases.array, limit, s);
-                }
-            }
-            for (list.items[first..]) |*t| t.rows = .{ .axis = 2, .pos0 = sc.base_pos };
-            // v5 head half: the QSA raw-key history and pooled bank go in whole.
-            var head: ?SpecHeadMeta = null;
-            if (sc.head_aux) |a| {
-                // A history that is not exactly `limit` rows is not persistable: drop the head half, keep the KV.
-                const hist: c_int = if (a.qsa_rows > 0) a.qsa_rows else blk: {
-                    if (a.aux_state.ctx == null) break :blk 0;
-                    const sh = mlx.getShape(a.aux_state);
-                    break :blk if (sh.len >= 2) sh[1] else 0;
-                };
-                // `qsa_rows` reports the checkpoint position even when the raw ring is
-                // gone, so a pooled-only head has no `h.aux` to write: the loader refuses
-                // a head half without it, and an empty array raises inside mlx.
-                const rows_ok = hist == @as(c_int, @intCast(limit)) and a.aux_state.ctx != null;
-                if (rows_ok) {
-                    try appendSpecArray(self, list, prefix, "h.aux", a.aux_state);
-                    if (a.qsa_pooled.ctx != null) {
-                        try appendSpecArray(self, list, prefix, "h.pooled", a.qsa_pooled);
-                        list.items[list.items.len - 1].rows = .{ .axis = 1, .pos0 = @intCast(@max(sc.head_pos_base, 0)), .per_row = @intCast(@max(a.qsa_ratio, 1)) };
-                    }
-                    var hm: SpecHeadMeta = .{
-                        .pos_base = sc.head_pos_base,
-                        .ratio = a.qsa_ratio,
-                        .pooled = a.qsa_pooled.ctx != null,
-                        .rows = hist,
-                    };
-                    // v8: the leftovers a warm clamp reads, one tensor each (at most ratio-1 rows).
-                    for (sc.head_marks) |mk| {
-                        if (mk.rows.ctx == null or mk.pos > hist) continue;
-                        if (hm.mark_count == disk_format.HEAD_MARKS_MAX) break;
-                        var kind_buf: [16]u8 = undefined;
-                        const kind = try std.fmt.bufPrint(&kind_buf, "h.lv{d}", .{hm.mark_count});
-                        try appendSpecArray(self, list, prefix, kind, mk.rows);
-                        hm.marks[hm.mark_count] = mk.pos;
-                        hm.mark_count += 1;
-                    }
-                    head = hm;
-                }
-            }
-            return .{
-                .base = sc.base_pos,
-                .step = limit,
-                .layers = @intCast(sc.entries.len),
-                .quant = sc.config,
-                .head = head,
-            };
+        pub fn appendSpecTensors(self: *DiskTier, list: *std.ArrayList(mod.NamedTensor), prefix: []const u8, sc: SpecCommit, s: mlx.mlx_stream) !SpecMeta {
+            return appendSpecTensorsAlloc(self.allocator, list, prefix, sc, s);
         }
 
-        /// A second handle on `arr`, keyed `{prefix}{kind}`; the list owns it.
-        pub fn appendSpecArray(self: *DiskTier, list: *std.ArrayList(NamedTensor), prefix: []const u8, kind: []const u8, arr: mlx.mlx_array) !void {
-            const key = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ prefix, kind });
-            errdefer self.allocator.free(key);
-            var owned = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(owned);
-            try mlx.check(mlx.mlx_array_set(&owned, arr));
-            try list.append(self.allocator, .{ .key = key, .arr = owned });
+        pub fn appendSpecArray(self: *DiskTier, list: *std.ArrayList(mod.NamedTensor), prefix: []const u8, kind: []const u8, arr: mlx.mlx_array) !void {
+            return appendSpecArrayAlloc(self.allocator, list, prefix, kind, arr);
         }
 
-        pub fn appendSpecSlice(self: *DiskTier, list: *std.ArrayList(NamedTensor), prefix: []const u8, layer: usize, kind: []const u8, buf: mlx.mlx_array, limit: u32, s: mlx.mlx_stream) !void {
-            const shape = mlx.getShape(buf);
-            if (shape.len != 4) return error.DiskCacheBadShape;
-            if (shape[2] < limit) return error.DiskCacheBadShape;
-            var sliced = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(sliced);
-            const st = [_]c_int{ 0, 0, 0, 0 };
-            const sp = [_]c_int{ shape[0], shape[1], @intCast(limit), shape[3] };
-            const sd = [_]c_int{ 1, 1, 1, 1 };
-            try mlx.check(mlx.mlx_slice(&sliced, buf, &st, 4, &sp, 4, &sd, 4, s));
-            const key = try std.fmt.allocPrint(self.allocator, "{s}{d}.{s}", .{ prefix, layer, kind });
-            errdefer self.allocator.free(key);
-            try list.append(self.allocator, .{ .key = key, .arr = sliced });
+        pub fn appendSpecSlice(self: *DiskTier, list: *std.ArrayList(mod.NamedTensor), prefix: []const u8, layer: usize, kind: []const u8, buf: mlx.mlx_array, limit: u32, s: mlx.mlx_stream) !void {
+            return appendSpecSliceAlloc(self.allocator, list, prefix, layer, kind, buf, limit, s);
         }
 
-
-        /// One staged tensor on the way to a safetensors file. `rows` names its token rows, which the content-addressed
-        /// layer stores by absolute position, so a rewrite shares the row groups it keeps; plain files ignore it.
-        pub const NamedTensor = struct { key: []u8, arr: mlx.mlx_array, rows: ?vt.RowMap = null };
-
-        pub fn freeNamed(self: *DiskTier, list: *std.ArrayList(NamedTensor)) void {
-            for (list.items) |*t| {
-                self.allocator.free(t.key);
-                _ = mlx.mlx_array_free(t.arr);
-            }
-            list.deinit(self.allocator);
+        pub fn freeNamed(self: *DiskTier, list: *std.ArrayList(mod.NamedTensor)) void {
+            freeNamedAlloc(self.allocator, list);
         }
 
-        /// Write (or, under SSD-first, stage) one KV chunk. Returns the file's byte size.
-        pub fn writeChunkFile(
-            self: *DiskTier,
-            kv_entries: []const trunk.KVCacheEntry,
-            config: kv_quant.KVQuantConfig,
-            dir_abs: []const u8,
-            chunk_idx: u32,
-            c0: u32,
-            c1: u32,
-            s: mlx.mlx_stream,
-        ) !u64 {
-            var list = std.ArrayList(NamedTensor).empty;
-            defer freeNamed(self, &list);
-
-            for (kv_entries, 0..) |*entry, li| {
-                // A ringed layer holds a window, never these rows: its restore points are ring files.
-                if (!entry.initialized or entry.ringed) continue;
-                try appendLayerSlices(self, &list, li, entry, config, c0, c1, s);
-            }
-            for (list.items) |*t| t.rows = .{ .axis = 2, .pos0 = c0 };
-            const path = try std.fmt.allocPrint(self.allocator, "{s}/c{d:0>6}.safetensors", .{ dir_abs, chunk_idx });
-            return saveNamed(self, path, list.items, no_meta, .kv, s);
+        pub fn writeChunkFile(self: *DiskTier, kv_entries: []const trunk.KVCacheEntry, config: kv_quant.KVQuantConfig, dir_abs: []const u8, chunk_idx: u32, c0: u32, c1: u32, s: mlx.mlx_stream) !u64 {
+            return writeChunkFileAt(self.allocator, &self.fs, self.stats, self.writer, kv_entries, config, dir_abs, chunk_idx, c0, c1, s);
         }
 
-        /// One layer's K/V rows `[r0, r1)` of its own buffers, every stored kind.
-        pub fn appendLayerSlices(
-            self: *DiskTier,
-            list: *std.ArrayList(NamedTensor),
-            li: usize,
-            entry: *const trunk.KVCacheEntry,
-            config: kv_quant.KVQuantConfig,
-            r0: u32,
-            r1: u32,
-            s: mlx.mlx_stream,
-        ) !void {
-            try appendSlice(self, list, li, "k", entry.keys.array, r0, r1, s);
-            try appendSlice(self, list, li, "v", entry.values.array, r0, r1, s);
-            if (config.scheme != .off) {
-                try appendSlice(self, list, li, "ks", entry.keys_scales.array, r0, r1, s);
-                try appendSlice(self, list, li, "kb", entry.keys_biases.array, r0, r1, s);
-                try appendSlice(self, list, li, "vs", entry.values_scales.array, r0, r1, s);
-                try appendSlice(self, list, li, "vb", entry.values_biases.array, r0, r1, s);
-            }
+        pub fn appendLayerSlices(self: *DiskTier, list: *std.ArrayList(mod.NamedTensor), li: usize, entry: *const trunk.KVCacheEntry, config: kv_quant.KVQuantConfig, r0: u32, r1: u32, s: mlx.mlx_stream) !void {
+            return appendLayerSlicesAlloc(self.allocator, list, li, entry, config, r0, r1, s);
         }
 
-        /// Write (or, with the writer, stage) one safetensors file at `path`, which it takes.
-        /// Returns the file's byte size.
-        pub fn saveNamed(self: *DiskTier, path: []u8, list: []NamedTensor, meta: []const MetaPair, kind: write_stats.Kind, s: mlx.mlx_stream) !u64 {
-            const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-            defer if (owned_wide) |w| w.end();
-            if (self.writer) |w| {
-                const views = tensorViews(self, list) catch |err| {
-                    self.allocator.free(path);
-                    return err;
-                };
-                defer views.deinit(self.allocator);
-                return self.fs.stageTensors(w, path, views.tensors, meta, views.maps, kind, s);
-            }
-            const size = saveSync(self, path, list, meta, kind, s) catch |err| {
-                self.stats.recordFailed(dataLen(list));
-                return err;
-            };
-            self.stats.recordWritten(kind, size);
-            return size;
+        pub fn saveNamed(self: *DiskTier, path: []u8, list: []mod.NamedTensor, meta: []const mod.MetaPair, kind: write_stats.Kind, s: mlx.mlx_stream) !u64 {
+            return saveNamedAt(self.allocator, &self.fs, self.stats, self.writer, path, list, meta, kind, s);
         }
 
-        pub const TensorViews = struct {
-            tensors: []vt.Tensor,
-            /// Empty when no tensor has rows, else parallel to `tensors`.
-            maps: []?vt.RowMap,
-
-            fn deinit(self: TensorViews, allocator: std.mem.Allocator) void {
-                allocator.free(self.tensors);
-                allocator.free(self.maps);
-            }
-        };
-
-        pub fn tensorViews(self: *DiskTier, list: []const NamedTensor) !TensorViews {
-            const views = try self.allocator.alloc(vt.Tensor, list.len);
-            errdefer self.allocator.free(views);
-            for (list, views) |t, *v| v.* = .{ .key = t.key, .arr = t.arr };
-            const mapped = for (list) |t| {
-                if (t.rows != null) break true;
-            } else false;
-            const maps = try self.allocator.alloc(?vt.RowMap, if (mapped) list.len else 0);
-            if (mapped) for (list, maps) |t, *m| {
-                m.* = t.rows;
-            };
-            return .{ .tensors = views, .maps = maps };
+        pub fn tensorViews(self: *DiskTier, list: []const mod.NamedTensor) !mod.TensorViews {
+            return tensorViewsAlloc(self.allocator, list);
         }
 
-        /// The synchronous arm of `saveNamed`: writes directly into the VFS. Takes `path`.
-        pub fn saveSync(self: *DiskTier, path: []u8, list: []NamedTensor, meta: []const MetaPair, kind: write_stats.Kind, s: mlx.mlx_stream) !u64 {
-            defer self.allocator.free(path);
-            const views = try tensorViews(self, list);
-            defer views.deinit(self.allocator);
-            return self.fs.saveTensorsNow(path, views.tensors, meta, views.maps, kind, s);
+        pub fn saveSync(self: *DiskTier, path: []u8, list: []mod.NamedTensor, meta: []const mod.MetaPair, kind: write_stats.Kind, s: mlx.mlx_stream) !u64 {
+            return saveSyncAt(self.allocator, &self.fs, path, list, meta, kind, s);
         }
 
-        pub fn appendSlice(
-            self: *DiskTier,
-            list: *std.ArrayList(NamedTensor),
-            layer: usize,
-            kind: []const u8,
-            buf: mlx.mlx_array,
-            c0: u32,
-            c1: u32,
-            s: mlx.mlx_stream,
-        ) !void {
-            const shape = mlx.getShape(buf);
-            if (shape.len != 4) return error.DiskCacheBadShape;
-            var sliced = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(sliced);
-            const st = [_]c_int{ 0, 0, @intCast(c0), 0 };
-            const sp = [_]c_int{ shape[0], shape[1], @intCast(c1), shape[3] };
-            const sd = [_]c_int{ 1, 1, 1, 1 };
-            try mlx.check(mlx.mlx_slice(&sliced, buf, &st, 4, &sp, 4, &sd, 4, s));
-            const key = try std.fmt.allocPrint(self.allocator, "l{d}.{s}", .{ layer, kind });
-            errdefer self.allocator.free(key);
-            try list.append(self.allocator, .{ .key = key, .arr = sliced });
+        pub fn appendSlice(self: *DiskTier, list: *std.ArrayList(mod.NamedTensor), layer: usize, kind: []const u8, buf: mlx.mlx_array, c0: u32, c1: u32, s: mlx.mlx_stream) !void {
+            return appendSliceAlloc(self.allocator, list, layer, kind, buf, c0, c1, s);
         }
 
-        pub const MetaPair = disk_format.MetaPair;
-        pub const no_meta: []const MetaPair = &[_]MetaPair{};
-
-        pub fn serializeNamed(self: *DiskTier, tensors: []const NamedTensor, meta: []const MetaPair, s: mlx.mlx_stream) ![]u8 {
-            const views = try tensorViews(self, tensors);
-            defer views.deinit(self.allocator);
-            return safetensors.serialize(self.allocator, views.tensors, meta, s);
+        pub fn serializeNamed(self: *DiskTier, tensors: []const mod.NamedTensor, meta: []const mod.MetaPair, s: mlx.mlx_stream) ![]u8 {
+            return serializeNamedAlloc(self.allocator, tensors, meta, s);
         }
 
-        pub fn encodeNamed(self: *DiskTier, tensors: []const NamedTensor, meta: []const MetaPair) ![]u8 {
-            const views = try tensorViews(self, tensors);
-            defer views.deinit(self.allocator);
-            return safetensors.encodeMaterialized(self.allocator, views.tensors, meta);
-        }
-
-        pub fn dataLen(tensors: []const NamedTensor) usize {
-            var n: u64 = 0;
-            for (tensors) |*t| n += nbytesOf(t.arr);
-            return @intCast(n);
+        pub fn encodeNamed(self: *DiskTier, tensors: []const mod.NamedTensor, meta: []const mod.MetaPair) ![]u8 {
+            return encodeNamedAlloc(self.allocator, tensors, meta);
         }
 
         // ── SSM checkpoint persistence (Phase 3, hybrid archs) ──
 
-        pub const SsmPersistResult = struct {
-            /// Persisted checkpoint positions, sorted ascending. Owned.
-            positions: []u32,
-            /// Per-file byte sizes, parallel to `positions`. Owned.
-            bytes: []u64,
-            /// The entry's row segments after this flush (`IndexEntry.grown`) and their span. Owned.
-            grown: []u64,
-            grown_span: u32,
-            /// All target checkpoints made it to disk this flush (false → the
-            /// per-flush byte cap deferred some; the caller keeps the entry dirty).
-            complete: bool,
-
-            fn deinit(self: *SsmPersistResult, allocator: std.mem.Allocator) void {
-                allocator.free(self.positions);
-                allocator.free(self.bytes);
-                allocator.free(self.grown);
-            }
-        };
-
-        /// Whether `arr` of snapshot layer `li` holds rows that grow with the prompt, `span` tokens to `divs[li]` apiece.
-        pub fn growable(divs: []const u32, span: u32, li: usize, arr: mlx.mlx_array) bool {
-            if (arr.ctx == null or li >= divs.len or divs[li] == 0 or span % divs[li] != 0) return false;
-            const sh = mlx.getShape(arr);
-            return sh.len == 2 and sh[0] > 0;
-        }
-
-        /// Row segments a point of `cp` leans on: its whole spans, none when none of its arrays grow.
-        pub fn pointSegments(divs: []const u32, span: u32, cp: *const trunk.SSMCheckpoint) u32 {
-            if (span == 0) return 0;
-            for (cp.layers, 0..) |*l, li| {
-                if (growable(divs, span, li, l.conv_state) or growable(divs, span, li, l.ssm_state)) return @intCast(cp.pos / span);
-            }
-            return 0;
-        }
-
-        /// A growing array's rows: row `i` holds tokens from `i * divs[li]`.
-        pub fn grownRows(divs: []const u32, li: usize) vt.RowMap {
-            return .{ .axis = 0, .per_row = divs[li] };
-        }
-
-        pub fn sliceRows(out: *mlx.mlx_array, arr: mlx.mlx_array, from: usize, to: usize, s: mlx.mlx_stream) !void {
-            const sh = mlx.getShape(arr);
-            try mlx.check(mlx.mlx_slice(out, arr, &[_]c_int{ @intCast(from), 0 }, 2, &[_]c_int{ @intCast(to), sh[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        }
-
-        /// Segment `j` (1-based) of an entry: the rows of tokens ((j-1)*span, j*span] of every growing array of `cp`.
         pub fn writeGrownSegment(self: *DiskTier, dir_rel: []const u8, cp: *const trunk.SSMCheckpoint, divs: []const u32, span: u32, j: u32, s: mlx.mlx_stream) !u64 {
-            var list = std.ArrayList(NamedTensor).empty;
-            defer freeNamed(self, &list);
-            for (cp.layers, 0..) |l, li| {
-                inline for (.{ "conv", "ssm" }, .{ l.conv_state, l.ssm_state }) |name, arr| {
-                    if (growable(divs, span, li, arr)) {
-                        if (@as(usize, @intCast(mlx.getShape(arr)[0])) < @as(usize, j) * span / divs[li]) return error.DiskCacheCorruptSsm;
-                        const from = (@as(usize, j) - 1) * span / divs[li];
-                        var piece = mlx.mlx_array_new();
-                        errdefer _ = mlx.mlx_array_free(piece);
-                        try sliceRows(&piece, arr, from, @as(usize, j) * span / divs[li], s);
-                        const key = try std.fmt.allocPrint(self.allocator, "l{d}." ++ name, .{li});
-                        errdefer self.allocator.free(key);
-                        try list.append(self.allocator, .{ .key = key, .arr = piece, .rows = rowsFrom(grownRows(divs, li), from) });
-                    }
-                }
-            }
-            const path = try std.fmt.allocPrint(self.allocator, "{s}/g{d:0>5}.safetensors", .{ dir_rel, j });
-            return saveNamed(self, path, list.items, no_meta, .ssm, s);
+            return writeGrownSegmentAt(self.allocator, &self.fs, self.stats, self.writer, dir_rel, cp, divs, span, j, s);
         }
 
         /// Writes the row segments `cp`'s point leans on that the entry lacks, from `cp`'s own rows; returns how many it leans on.
         pub fn growSegments(self: *DiskTier, dir_rel: []const u8, cp: *const trunk.SSMCheckpoint, divs: []const u32, span: u32, grown: *std.ArrayList(u64), s: mlx.mlx_stream) !u32 {
-            const k = pointSegments(divs, span, cp);
+            const k = mod.pointSegments(divs, span, cp);
             while (grown.items.len < k) {
                 const sz = try writeGrownSegment(self, dir_rel, cp, divs, span, @intCast(grown.items.len + 1), s);
                 try grown.append(self.allocator, sz);
@@ -1632,50 +2255,18 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return k;
         }
 
-        pub fn findCp(cps: []const trunk.SSMCheckpoint, pos: u32) ?*const trunk.SSMCheckpoint {
-            for (cps) |*cp| if (cp.pos == pos) return cp;
-            return null;
-        }
-
-        fn u32Pos(p: *const u32) usize {
-            return p.*;
-        }
-
-        /// Drop candidate for `ssmTargetPositions`: never drops `keep_pos` (the point a live `PointJob` is reading) and
-        /// never drops the newest point when another unprotected candidate exists. Returns null when nothing can be dropped.
-        fn ssmDropIndex(positions: []const u32, policy: trunk.ThinPolicy, keep_pos: ?u32) ?usize {
-            if (positions.len == 0) return null;
-            const kp = keep_pos orelse return trunk.positionDropIndex(positions, policy);
-            const pi = std.mem.indexOfScalar(u32, positions, kp) orelse return trunk.positionDropIndex(positions, policy);
-            if (positions.len <= 1) return null;
-            if (policy == .oldest) {
-                for (0..positions.len - 1) |i| if (i != pi) return i;
-                return null;
-            }
-            const drop = prefix_policy.spanPreservingDropIndex(u32, positions, u32Pos, policy, pi);
-            return if (drop == pi) null else drop;
-        }
-
-        /// Whether `p` in `ssmTargetPositions` stays RAM-held rather than occupying volume bytes:
-        /// off-grid with unsplit tier, and either currently held for `entry_id` or brand-new within `heldCap()`.
         fn isRamHeldTarget(self: *const DiskTier, entry_id: ?u64, old_positions: []const u32, unit: u64, p: u32) bool {
             if (pointStorage(self, p) != .ram_held) return false;
             if (entry_id) |id| if (index.heldIndex(self, id, p) != null) return true;
             return std.mem.indexOfScalar(u32, old_positions, p) == null and unit <= heldCap(self);
         }
 
-        /// The set of checkpoint positions that SHOULD be on disk after this
-        /// flush: `SSM_DISK_MAX_PER_ENTRY` of (already-persisted ∪ newly-eligible), thinned
-        /// span-preservingly. Eligible = a RAM checkpoint at a position within the
-        /// KV now on disk (a hybrid restore needs KV covering [0, cp_pos)).
-        /// `keep_pos`, when set (the point a live `PointJob` is reading), is never dropped.
-        /// Sorted ascending; caller frees.
+        /// The set of checkpoint positions that SHOULD be on disk after this flush.
         pub fn ssmTargetPositions(self: *DiskTier, entry_id: ?u64, old_positions: []const u32, cps: []const trunk.SSMCheckpoint, kv_len: u32, keep_pos: ?u32) ![]u32 {
             var set = std.ArrayList(u32).empty;
             errdefer set.deinit(self.allocator);
             try set.appendSlice(self.allocator, old_positions);
             for (cps) |*cp| {
-                // A released state has no bytes to write: it is a restore point only where its file already is.
                 if (cp.pos == 0 or cp.pos > kv_len or cp.isReleased()) continue;
                 const p: u32 = @intCast(cp.pos);
                 if (std.mem.indexOfScalar(u32, set.items, p) == null) try set.append(self.allocator, p);
@@ -1689,8 +2280,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             self.ssm_budget_drops = 0;
             var unit: u64 = 0;
             for (cps) |*cp| unit = @max(unit, pointFileBytes(self, cp));
-            // The newest point and the newest grid point stay; the oldest of the rest go first.
-            // Only volume-stored points are billed against `ssm_budget` or dropped to satisfy it.
             while (self.ssm_budget != 0) {
                 var vol_count: u64 = 0;
                 var grid_top: u32 = 0;
@@ -1710,8 +2299,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return set.toOwnedSlice(self.allocator);
         }
 
-        /// Which resident entry a commit of `tokens` supersedes, extends or tops up: only one whose
-        /// rows are the commit's wherever both records reach. Indices are valid only until the next eviction.
+        /// Which resident entry a commit of `tokens` supersedes, extends or tops up.
         pub fn selectStoreTarget(
             self: *DiskTier,
             tokens: []const u32,
@@ -1722,24 +2310,22 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             ssm_checkpoints: ?[]const trunk.SSMCheckpoint,
             dflash_snap: ?SpecCommit,
             mtp_snap: ?SpecCommit,
-            ring_srcs: []const RingSource,
+            ring_srcs: []const mod.RingSource,
         ) StoreTarget {
             var t: StoreTarget = .{};
             for (self.entries.items, 0..) |*e, i| {
-                if (e.poisoned) continue; // dead: never superseded, never extended
+                if (e.poisoned) continue;
                 if (e.has_tools != has_tools) continue;
                 if (!std.meta.eql(e.quant, config)) continue;
-                // Covering the commit needs its rows through `tokens`; resuming the entry keeps all of its own.
                 const shares = commitShares(e, media);
                 if (e.tokens.len >= tokens.len) {
                     if (std.mem.eql(u32, e.tokens[0..tokens.len], tokens)) {
                         if (e.kv_len >= kv_target) {
                             if (shares < tokens.len) continue;
                             if (!ssmWorkPending(self, e, ssm_checkpoints, kv_target) and
-                                !specWorkPending(e, dflash_snap, mtp_snap) and
+                                !mod.specWorkPending(e, dflash_snap, mtp_snap) and
                                 !ringWorkPending(self, e, ring_srcs))
                             {
-                                // Superseded: the tier already holds this prefix in full.
                                 e.last_used = index.bump(self);
                                 e.meta_dirty = true;
                                 return .{ .superseded = true };
@@ -1747,29 +2333,20 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                             t.ssm_only_idx = i;
                             break;
                         }
-                        // Same token record, SHORTER persisted KV — a byte-capped
-                        // incremental flush in progress. Resume into its dir.
                         if (shares >= e.tokens.len) t.extend_idx = i;
                     }
                 } else if (kv_target >= e.kv_len and shares >= e.tokens.len and std.mem.eql(u32, e.tokens, tokens[0..e.tokens.len])) {
-                    // This commit extends `e` — reuse its directory and chunks.
                     t.extend_idx = i;
                 }
             }
             return t;
         }
 
-        /// Would persisting `cps` add or drop any file for entry `e`? Drives the
-        /// superseded no-op vs SSM-only-append decision. Conservative on alloc
-        /// failure (returns false → the commit is a harmless no-op; the RAM tier
-        /// still holds the checkpoints).
         pub fn ssmWorkPending(self: *DiskTier, e: *const IndexEntry, cps_opt: ?[]const trunk.SSMCheckpoint, kv_limit: u32) bool {
             const cps = cps_opt orelse return false;
             if (cps.len == 0) return false;
             const target = ssmTargetPositions(self, e.id, e.ssm_positions, cps, kv_limit, index.restoringPos(self, e.id)) catch return false;
             defer self.allocator.free(target);
-            // A target position missing from disk, OR an on-disk position no
-            // longer in target (retention would drop it), is pending work.
             if (target.len != e.ssm_positions.len) return true;
             for (target) |p| {
                 if (std.mem.indexOfScalar(u32, e.ssm_positions, p) == null) return true;
@@ -1777,18 +2354,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return false;
         }
 
-        /// Persist the eligible SSM checkpoints for one entry: write target
-        /// positions not yet on disk (highest-first — the end-of-prompt
-        /// checkpoint is the most valuable), delete retention-dropped
-        /// positions, and return the resulting on-disk set. `written_bytes`
-        /// accumulates the bytes this call wrote; `max_spend` is this call's
-        /// own byte share of the flush budget (the caller decides how much of
-        /// `max_flush_bytes` the checkpoints get — chunk-first budgeting
-        /// starved them to zero on chunk-heavy turns, live 2026-09-07).
-        /// `kv_limit` is the WRITE-AHEAD bound, not the flushed kv_len: a
-        /// checkpoint beyond the chunks this flush reaches is still written
-        /// (position-keyed, immutable) and becomes restorable when a later
-        /// flush extends the entry's kv_len past it.
         pub fn persistSsmCheckpoints(
             self: *DiskTier,
             id: u64,
@@ -1806,14 +2371,13 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             has_tools: bool,
             config: kv_quant.KVQuantConfig,
             media: CommitMedia,
-        ) !SsmPersistResult {
+        ) !mod.SsmPersistResult {
             const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
             defer if (owned_wide) |w| w.end();
             const cps: []const trunk.SSMCheckpoint = cps_opt orelse &[_]trunk.SSMCheckpoint{};
             var grown = std.ArrayList(u64).empty;
             errdefer grown.deinit(self.allocator);
             try grown.appendSlice(self.allocator, old_grown);
-            // An entry keeps the span its segments were cut at.
             const span: u32 = if (old_grown.len > 0) old_span else if (self.grown) |g| g.span else 0;
             const divs: []const u32 = if (self.grown) |g| g.divs else &.{};
             if (cps.len == 0 and old_positions.len == 0) {
@@ -1830,37 +2394,27 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 log.info("  [disk-cache] one conversation outgrows the {d:.1} MB budget: dropped its {d} oldest restore points (raise --prefix-cache-disk to keep them)\n", .{ mib(self.max_bytes), self.ssm_budget_drops });
             }
 
-            // Superseded SSM restore-point files are unlinked ONLY AFTER `index.writeMeta` commits,
-            // never before: a failed commit must leave prior restore points intact on disk.
-
             var pairs = std.ArrayList(SsmPair).empty;
             defer pairs.deinit(self.allocator);
             var complete = true;
 
-            // Carry over old positions kept by retention (already on disk).
             for (target) |p| {
                 if (std.mem.indexOfScalar(u32, old_positions, p)) |oi| {
                     try pairs.append(self.allocator, .{ .pos = p, .bytes = old_bytes[oi] });
                 }
             }
             const pre_top: u32 = if (target.len > 0) target[target.len - 1] else 0;
-            // Prune orphan and superseded extended held points before holding new ones so multi-point commits do
-            // not trip `HeldPointOverCap` on points this commit is about to drop.
             if (self.held.items.len > 0 and (self.ssd_first or self.writer != null)) {
                 pruneExtendedHeld(self, id, pre_top, &pairs, tokens, has_tools, config, media);
             }
-            // Write new target positions, highest-first.
             var ti = target.len;
             while (ti > 0) : (ti -= 1) {
                 const p = target[ti - 1];
-                if (std.mem.indexOfScalar(u32, old_positions, p) != null) continue; // already on disk
-                const cp = findCp(cps, p) orelse continue;
-                // Under SSD-first or the writer a checkpoint is written beside its chunk, outside the
-                // byte budget; a synchronous flush bounds its share by `max_spend` (half the cap —
-                // chunk-first budgeting starved them to zero, live 2026-09-07).
+                if (std.mem.indexOfScalar(u32, old_positions, p) != null) continue;
+                const cp = mod.findCp(cps, p) orelse continue;
                 if (!self.ssd_first and self.writer == null and written_bytes.* >= max_spend) {
                     complete = false;
-                    continue; // share exhausted — persist on a later flush
+                    continue;
                 }
                 if (pointStorage(self, p) == .ram_held) {
                     if (p < pre_top and hasExtendedHeldBetween(self, id, p, pre_top, tokens, has_tools, config, media)) continue;
@@ -1874,11 +2428,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 written_bytes.* += sz;
                 try pairs.append(self.allocator, .{ .pos = p, .bytes = sz });
             }
-            // Bytes the segments took count against the flush like the points'.
             for (grown.items[old_grown.len..]) |b| written_bytes.* += b;
-            // A held point this commit's points extend is restored again only by a regenerate of its turn: the newest such
-            // point stays as a spare, and every older one goes unwritten. Orphan held points (whose entry died) are never
-            // chosen as a spare and are dropped unconditionally.
             if (self.held.items.len > 0) {
                 var top: u32 = 0;
                 for (pairs.items) |pr| top = @max(top, pr.pos);
@@ -1902,48 +2452,22 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return .{ .positions = positions, .bytes = bytes, .grown = grown_out, .grown_span = if (grown_out.len > 0) span else 0, .complete = complete };
         }
 
-        /// Write (or, under SSD-first, stage) one SSM checkpoint as `s{pos:0>7}.safetensors`.
-        /// Per-layer tensors keyed "l{i}.conv"/"l{i}.ssm"; the `initialized` bitmap rides the
-        /// metadata map. Staged because this runs inside the prefill chunk loop, where a
-        /// synchronous ~56 MB write was the largest term of the mid-prefill write-through.
-        pub fn writeSsmFile(
-            self: *DiskTier,
-            dir_rel: []const u8,
-            cp: *const trunk.SSMCheckpoint,
-            s: mlx.mlx_stream,
-        ) !u64 {
+        pub fn writeSsmFile(self: *DiskTier, dir_rel: []const u8, cp: *const trunk.SSMCheckpoint, s: mlx.mlx_stream) !u64 {
             return writePoint(self, dir_rel, cp, s, 0, 0);
         }
 
-        /// `writeSsmFile` for a point that leans on the entry's first `grown_k` row segments (`span` tokens each):
-        /// its growing arrays keep only the rows past them, and `grown` in the metadata names the count.
-        pub fn writePoint(
-            self: *DiskTier,
-            dir_rel: []const u8,
-            cp: *const trunk.SSMCheckpoint,
-            s: mlx.mlx_stream,
-            grown_k: u32,
-            span: u32,
-        ) !u64 {
+        pub fn writePoint(self: *DiskTier, dir_rel: []const u8, cp: *const trunk.SSMCheckpoint, s: mlx.mlx_stream, grown_k: u32, span: u32) !u64 {
             return encodePoint(self, dir_rel, cp, s, grown_k, span, null);
         }
 
         /// `writePoint`, or with `held` its file's bytes into `held.*` instead of a write; returns the file's size.
-        pub fn encodePoint(
-            self: *DiskTier,
-            dir_rel: []const u8,
-            cp: *const trunk.SSMCheckpoint,
-            s: mlx.mlx_stream,
-            grown_k: u32,
-            span: u32,
-            held: ?*[]u8,
-        ) !u64 {
+        pub fn encodePoint(self: *DiskTier, dir_rel: []const u8, cp: *const trunk.SSMCheckpoint, s: mlx.mlx_stream, grown_k: u32, span: u32, held: ?*[]u8) !u64 {
             const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
             defer if (owned_wide) |w| w.end();
             const divs: []const u32 = if (self.grown) |g| g.divs else &.{};
-            var list = std.ArrayList(NamedTensor).empty;
+            var list = std.ArrayList(mod.NamedTensor).empty;
             defer freeNamed(self, &list);
-            var meta = std.ArrayList(MetaPair).empty;
+            var meta = std.ArrayList(mod.MetaPair).empty;
             defer meta.deinit(self.allocator);
 
             var lc_buf: [24]u8 = undefined;
@@ -1961,12 +2485,8 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             }
             const init_len = init_buf.items.len;
             try init_buf.append(self.allocator, 0); // NUL-terminate for the C API
-            // Taken after the last append: an earlier slice would dangle across list growth.
             try meta.append(self.allocator, .{ .key = "init", .value = init_buf.items[0..init_len] });
 
-            // Aux state rides the same file: `l{d}.aux` / `l{d}.pooled`
-            // tensors and `l{d}.ple` = uint32 [9] (valid flag, then the 8 token
-            // history slots); the compress ratio is one `qsa_ratio` metadata key.
             var ratio_buf: [16]u8 = undefined;
             var rows_buf: [16]u8 = undefined;
             var grown_buf: [16]u8 = undefined;
@@ -1982,8 +2502,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 const arrs = .{ l.conv_state, l.ssm_state, l.aux_state, l.qsa_pooled };
                 inline for (names, arrs) |name, arr| {
                     const skip_qsa = qsa_hist and !disk_placement.test_ssm_write_qsa_aux and (comptime std.mem.eql(u8, name, "pooled"));
-                    // A growing array keeps the rows its segments do not hold; nothing is written when none remain.
-                    const grows = growable(divs, span, li, arr);
+                    const grows = mod.growable(divs, span, li, arr);
                     const cut = grown_k > 0 and grows;
                     const from: usize = if (cut) @as(usize, grown_k) * span / divs[li] else 0;
                     const total_rows: usize = if (cut) @intCast(mlx.getShape(arr)[0]) else 0;
@@ -1991,22 +2510,20 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                     if (arr.ctx != null and !skip_qsa and !(cut and from == total_rows)) {
                         const key = try std.fmt.allocPrint(self.allocator, "l{d}." ++ name, .{li});
                         errdefer self.allocator.free(key);
-                        // The list owns every handle it holds, so a borrowed checkpoint handle is retained first.
                         var owned = mlx.mlx_array_new();
                         errdefer _ = mlx.mlx_array_free(owned);
                         if (cut) {
-                            try sliceRows(&owned, arr, from, @intCast(mlx.getShape(arr)[0]), s);
+                            try mod.sliceRows(&owned, arr, from, @intCast(mlx.getShape(arr)[0]), s);
                         } else {
                             try mlx.check(mlx.mlx_array_set(&owned, arr));
                         }
-                        try list.append(self.allocator, .{ .key = key, .arr = owned, .rows = if (grows) rowsFrom(grownRows(divs, li), from) else null });
+                        try list.append(self.allocator, .{ .key = key, .arr = owned, .rows = if (grows) mod.rowsFrom(mod.grownRows(divs, li), from) else null });
                     }
                 }
                 if (l.ple_prev_valid) {
                     var ple: [9]u32 = undefined;
                     ple[0] = 1;
                     for (l.ple_prev, 0..) |t, i| ple[1 + i] = t;
-                    // `mlx_array_new_data` copies, so `ple` may die at the end of this block.
                     const ple_arr = try mlx.newData(&ple, &[_]c_int{9}, .uint32);
                     errdefer _ = mlx.mlx_array_free(ple_arr);
                     const key = try std.fmt.allocPrint(self.allocator, "l{d}.ple", .{li});
@@ -2033,138 +2550,22 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return saveNamed(self, path, list.items, meta.items, .ssm, s);
         }
 
-        /// `written`: the bytes this call put on disk (0 when the file was kept or linked).
-        // ── Ring restore points (ringed sliding layers) ──
+        // ── Ring restore points forwarding wrappers ──
 
-        /// Where a commit can write a ring file: `rows` below `pos` of `entries`' ringed layers.
-        pub const RingSource = struct { pos: u32, rows: u32, entries: []const trunk.KVCacheEntry };
-
-        pub fn ringFileBytes(src: RingSource) u64 {
-            var n: u64 = FILE_OVERHEAD_BYTES;
-            for (src.entries) |*e| {
-                if (!e.initialized or !e.ringed) continue;
-                for (layerArrays(e)) |a| {
-                    const rb = rowBytes(a);
-                    if (rb > 0) n += rb * src.rows + TENSOR_OVERHEAD_BYTES;
-                }
-            }
-            return n;
+        pub fn ringSources(self: *DiskTier, kv_entries: []const trunk.KVCacheEntry, kv_target: u32, ring: RingCommit) ![]mod.RingSource {
+            return ringSourcesAlloc(self.allocator, kv_entries, kv_target, ring);
         }
 
-        /// Rows every ringed layer of `entries` can give a restore point at `pos`: window + backoff at
-        /// most, at least the window (or every row from 0). Null when one cannot, or none rings.
-        pub fn ringRowsAt(entries: []const trunk.KVCacheEntry, pos: usize, window: u32) ?u32 {
-            const want: usize = @as(usize, window) + prefix_policy.SWA_RING_CHECKPOINT_BACKOFF;
-            var rows: ?usize = null;
-            for (entries) |*e| {
-                if (!e.initialized or !e.ringed) continue;
-                if (pos < e.base or pos > e.base + e.offset) return null;
-                const n = @min(pos - e.base, want);
-                if (n < @min(pos, @as(usize, window))) return null;
-                rows = @min(rows orelse n, n);
-            }
-            return if (rows) |r| @intCast(r) else null;
+        pub fn ringTargetPositions(self: *DiskTier, old: []const RingFile, srcs: []const mod.RingSource) ![]u32 {
+            return ringTargetPositionsAlloc(self.allocator, old, srcs);
         }
 
-        /// The cache's own ring at the persisted length, then each checkpoint at its `step`; a
-        /// restore below `MIN_DISK_ADVANTAGE_TOKENS` never beats the RAM tier. Caller frees.
-        pub fn ringSources(self: *DiskTier, kv_entries: []const trunk.KVCacheEntry, kv_target: u32, ring: RingCommit) ![]RingSource {
-            var out = std.ArrayList(RingSource).empty;
-            errdefer out.deinit(self.allocator);
-            if (kv_target >= MIN_DISK_ADVANTAGE_TOKENS) {
-                if (ringRowsAt(kv_entries, kv_target, ring.window)) |rows|
-                    try out.append(self.allocator, .{ .pos = kv_target, .rows = rows, .entries = kv_entries });
-            }
-            for (ring.cps) |*cp| {
-                if (cp.step < MIN_DISK_ADVANTAGE_TOKENS or cp.step > kv_target) continue;
-                const pos: u32 = @intCast(cp.step);
-                if (ringSourceAt(out.items, pos) != null) continue;
-                const rows = ringRowsAt(cp.entries, pos, ring.window) orelse continue;
-                try out.append(self.allocator, .{ .pos = pos, .rows = rows, .entries = cp.entries });
-            }
-            return out.toOwnedSlice(self.allocator);
+        pub fn ringWorkPending(self: *DiskTier, e: *const IndexEntry, srcs: []const mod.RingSource) bool {
+            return ringWorkPendingAlloc(self.allocator, e, srcs);
         }
 
-        pub fn ringSourceAt(srcs: []const RingSource, pos: u32) ?RingSource {
-            for (srcs) |src| if (src.pos == pos) return src;
-            return null;
-        }
-
-        /// The positions an entry holding `old` keeps after a commit offering `srcs`, ascending
-        /// (`thinRingPositions`). Caller frees.
-        pub fn ringTargetPositions(self: *DiskTier, old: []const RingFile, srcs: []const RingSource) ![]u32 {
-            var set = std.ArrayList(u32).empty;
-            defer set.deinit(self.allocator);
-            for (old) |r| try set.append(self.allocator, r.pos);
-            for (srcs) |src| {
-                if (std.mem.indexOfScalar(u32, set.items, src.pos) == null) try set.append(self.allocator, src.pos);
-            }
-            std.mem.sort(u32, set.items, {}, std.sort.asc(u32));
-            return self.allocator.dupe(u32, thinRingPositions(set.items));
-        }
-
-        /// Thin ascending `positions` in place to `RING_DISK_MAX_PER_ENTRY` the way the RAM entry
-        /// thins its ring checkpoints: the lowest (a shared preamble) and the newest stay.
-        pub fn thinRingPositions(positions: []u32) []u32 {
-            var n = positions.len;
-            while (n > RING_DISK_MAX_PER_ENTRY) : (n -= 1) {
-                const k = trunk.positionDropIndex(positions[0..n], .min_span_recency);
-                for (k..n - 1) |i| positions[i] = positions[i + 1];
-            }
-            return positions[0..n];
-        }
-
-        /// Would `srcs` add or drop a ring file of `e`? False on alloc failure (a harmless no-op).
-        pub fn ringWorkPending(self: *DiskTier, e: *const IndexEntry, srcs: []const RingSource) bool {
-            if (srcs.len == 0) return false;
-            const target = ringTargetPositions(self, e.rings, srcs) catch return false;
-            defer self.allocator.free(target);
-            if (target.len != e.rings.len) return true;
-            for (target, e.rings) |pos, r| {
-                if (pos != r.pos) return true;
-            }
-            return false;
-        }
-
-        pub fn ringsEqual(a: []const RingFile, b: []const RingFile) bool {
-            if (a.len != b.len) return false;
-            for (a, b) |x, y| {
-                if (x.pos != y.pos) return false;
-            }
-            return true;
-        }
-
-        /// Write the ring files `srcs` adds and return the entry's resulting set (owned).
-        /// A file is immutable once written, keyed by its position. Superseded ring files
-        /// are unlinked by the caller ONLY AFTER `index.writeMeta` commits (`deleteSupersededRingFiles`).
-        pub fn persistRings(
-            self: *DiskTier,
-            id: u64,
-            dir_rel: []const u8,
-            config: kv_quant.KVQuantConfig,
-            old: []const RingFile,
-            srcs: []const RingSource,
-            written_bytes: *u64,
-            s: mlx.mlx_stream,
-        ) ![]RingFile {
-            _ = id;
-            const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-            defer if (owned_wide) |w| w.end();
-            const target = try ringTargetPositions(self, old, srcs);
-            defer self.allocator.free(target);
-            const out = try self.allocator.alloc(RingFile, target.len);
-            errdefer self.allocator.free(out);
-            for (target, out) |pos, *o| {
-                o.* = for (old) |r| {
-                    if (r.pos == pos) break r;
-                } else blk: {
-                    const src = ringSourceAt(srcs, pos).?;
-                    const bytes = try writeRingFile(self, dir_rel, src, config, s);
-                    written_bytes.* += bytes;
-                    break :blk .{ .pos = pos, .rows = src.rows, .bytes = bytes };
-                };
-            }
-            return out;
+        pub fn persistRings(self: *DiskTier, _: u64, dir_rel: []const u8, config: kv_quant.KVQuantConfig, old: []const RingFile, srcs: []const mod.RingSource, written_bytes: *u64, s: mlx.mlx_stream) ![]RingFile {
+            return persistRingsAt(self.allocator, &self.fs, self.stats, self.writer, dir_rel, config, old, srcs, written_bytes, s);
         }
 
         fn deleteSupersededSsmFiles(self: *DiskTier, id: u64, old_positions: []const u32, kept_positions: []const u32) void {
@@ -2182,34 +2583,16 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             }
         }
 
-        /// Write (or, under SSD-first, stage) the ringed layers' rows `[pos - rows, pos)` of `src`
-        /// as `r{pos:0>7}.safetensors`; every other layer is in the chunks.
-        pub fn writeRingFile(self: *DiskTier, dir_rel: []const u8, src: RingSource, config: kv_quant.KVQuantConfig, s: mlx.mlx_stream) !u64 {
-            var list = std.ArrayList(NamedTensor).empty;
-            defer freeNamed(self, &list);
-            for (src.entries, 0..) |*entry, li| {
-                if (!entry.initialized or !entry.ringed) continue;
-                const hi: u32 = @intCast(src.pos - entry.base);
-                try appendLayerSlices(self, &list, li, entry, config, hi - src.rows, hi, s);
-            }
-            for (list.items) |*t| t.rows = .{ .axis = 2, .pos0 = src.pos - src.rows };
-            var lc_buf: [24]u8 = undefined;
-            const lc = try std.fmt.bufPrint(&lc_buf, "{d}", .{src.entries.len});
-            const path = try std.fmt.allocPrint(self.allocator, "{s}/r{d:0>7}.safetensors", .{ dir_rel, src.pos });
-            return saveNamed(self, path, list.items, &.{.{ .key = "layers", .value = lc }}, .ring, s);
+        pub fn writeRingFile(self: *DiskTier, dir_rel: []const u8, src: mod.RingSource, config: kv_quant.KVQuantConfig, s: mlx.mlx_stream) !u64 {
+            return writeRingFileAt(self.allocator, &self.fs, self.stats, self.writer, dir_rel, src, config, s);
         }
 
         pub fn deleteRingFile(self: *DiskTier, id: u64, pos: u32) void {
-            const path = std.fmt.allocPrint(self.allocator, "{s}/e{d}/r{d:0>7}.safetensors", .{ self.root, id, pos }) catch return;
-            defer self.allocator.free(path);
-            if (self.writer) |w| w.fence(path);
-            self.fs.deleteFile(path);
+            deleteRingFileAt(self.allocator, &self.fs, self.writer, self.root, id, pos);
         }
-
 
         // ── Held restore points (docs/engine-prefix-cache.md#held-points) ──
 
-        /// What the held points may take: the load's fixed budget (`held_cap`); 0 without a writer.
         pub fn heldCap(self: *const DiskTier) u64 {
             if (self.writer == null) return 0;
             if (@import("builtin").is_test) if (self.held_cap_for_test) |c| return c;
@@ -2220,16 +2603,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return self.hold_stride != 0 and pos % self.hold_stride != 0 and heldCap(self) > 0;
         }
 
-        const SsmPair = struct { pos: u32, bytes: u64 };
-
-        fn hasEntry(self: *const DiskTier, id: u64) bool {
-            for (self.entries.items) |*e| if (e.id == id) return true;
-            return false;
-        }
-
-        /// Drops orphan held points and superseded extended held points strictly below `top`, keeping at most the
-        /// single newest extended held point below `top` marked as `spare`. Points currently read by a live restore
-        /// (`restoringPos(h.id) == h.pos`) are neither chosen as `spare` nor dropped.
         fn pruneExtendedHeld(
             self: *DiskTier,
             id: u64,
@@ -2281,18 +2654,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             }
         }
 
-        /// Whether a non-restoring extended held point already sits strictly between `lo` and `hi`: any new off-grid
-        /// point at `lo` would immediately be dropped unwritten as a non-spare by `pruneExtendedHeld`.
-        fn hasExtendedHeldBetween(
-            self: *const DiskTier,
-            id: u64,
-            lo: u32,
-            hi: u32,
-            tokens: []const u32,
-            has_tools: bool,
-            config: kv_quant.KVQuantConfig,
-            media: CommitMedia,
-        ) bool {
+        fn hasExtendedHeldBetween(self: *const DiskTier, id: u64, lo: u32, hi: u32, tokens: []const u32, has_tools: bool, config: kv_quant.KVQuantConfig, media: CommitMedia) bool {
             for (self.held.items) |h| {
                 if (index.restoringPos(self, h.id) == h.pos) continue;
                 if (h.pos > lo and h.pos < hi and heldMatchFor(self, h, id, tokens, has_tools, config, media) == .extended) return true;
@@ -2300,25 +2662,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return false;
         }
 
-        /// Picks the oldest spare, then the oldest non-spare, held point belonging to an already-installed entry
-        /// other than `exclude_id` (skipping any point protected by `restoringPos`) so `flushHeldAt` can safely
-        /// write or unlist it on write failure.
-        fn pickHeldFlushVictim(self: *const DiskTier, exclude_id: u64) ?usize {
-            for (self.held.items, 0..) |h, i| {
-                if (index.restoringPos(self, h.id) == h.pos) continue;
-                if (h.id != exclude_id and h.spare and hasEntry(self, h.id)) return i;
-            }
-            for (self.held.items, 0..) |h, i| {
-                if (index.restoringPos(self, h.id) == h.pos) continue;
-                if (h.id != exclude_id and hasEntry(self, h.id)) return i;
-            }
-            return null;
-        }
-
-        /// Holds `cp`'s file bytes in RAM during a commit without exceeding `heldCap() + held_slack`: drops any
-        /// non-restoring extended held points strictly below `cp.pos < top` that `cp` supersedes, then flushes
-        /// already-installed entries' non-restoring held points (oldest spare first, then oldest non-spare) via
-        /// `flushHeldAt` if room is still needed.
         fn holdPointForCommit(
             self: *DiskTier,
             id: u64,
@@ -2344,7 +2687,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             for (self.held.items) |h| {
                 if ((h.id == id and h.pos == pos) or index.restoringPos(self, h.id) == h.pos) continue;
                 const superseded = pos < top and h.pos < pos and heldMatchFor(self, h, id, tokens, has_tools, config, media) == .extended;
-                const flushable = h.id != id and hasEntry(self, h.id);
+                const flushable = h.id != id and hasEntryIn(self.entries.items, h.id);
                 if (superseded or flushable) reclaimable += h.bytes.len;
             }
             if ((self.held_bytes -| replaced -| reclaimable) +| sz > limit) return error.HeldPointOverCap;
@@ -2373,7 +2716,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 }
             }
             while ((self.held_bytes -| replaced) +| sz > limit) {
-                const victim = pickHeldFlushVictim(self, id) orelse return error.HeldPointOverCap;
+                const victim = pickHeldFlushVictimIn(self.entries.items, self.held.items, self.restoring, id) orelse return error.HeldPointOverCap;
                 flushHeldAt(self, victim, s) catch |err| {
                     log.warn("  [disk-cache] a held restore point could not be written: {s}; dropped\n", .{@errorName(err)});
                 };
@@ -2385,9 +2728,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return sz;
         }
 
-        /// Keeps `cp`'s file bytes in RAM as entry `id`'s point; returns the file's size. A point past the cap is refused,
-        /// as is one that would take the held bytes past the cap and the one point a commit may hold beside it
-        /// (`held_slack`): the bytes never pass what the load billed, and the caller writes the point as a file.
         pub fn holdPoint(self: *DiskTier, id: u64, dir_rel: []const u8, cp: *const trunk.SSMCheckpoint, s: mlx.mlx_stream) !u64 {
             var bytes: []u8 = &.{};
             const sz = try encodePoint(self, dir_rel, cp, s, 0, 0, &bytes);
@@ -2402,75 +2742,25 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return sz;
         }
 
-        const FilteredCps = struct {
-            slice: ?[]const trunk.SSMCheckpoint,
-            owned: ?[]trunk.SSMCheckpoint = null,
-
-            fn deinit(self: FilteredCps, allocator: std.mem.Allocator) void {
-                if (self.owned) |o| allocator.free(o);
-            }
-        };
-
-        fn filterCpsUpTo(allocator: std.mem.Allocator, cps_opt: ?[]const trunk.SSMCheckpoint, limit: u32) !FilteredCps {
-            const cps = cps_opt orelse return .{ .slice = null };
-            var first_over: ?usize = null;
-            var has_after = false;
-            for (cps, 0..) |cp, i| {
-                if (cp.pos > limit) {
-                    if (first_over == null) first_over = i;
-                } else if (first_over != null) {
-                    has_after = true;
-                }
-            }
-            const cut = first_over orelse return .{ .slice = cps };
-            if (!has_after) return .{ .slice = cps[0..cut] };
-            var out = std.ArrayList(trunk.SSMCheckpoint).empty;
-            errdefer out.deinit(allocator);
-            for (cps) |cp| if (cp.pos <= limit) try out.append(allocator, cp);
-            const owned = try out.toOwnedSlice(allocator);
-            return .{ .slice = owned, .owned = owned };
-        }
-
-        /// Classifies a held point `h` against a commit for `(id, tokens, has_tools, config, media)`.
         pub fn heldMatchFor(self: *const DiskTier, h: HeldPoint, id: u64, tokens: []const u32, has_tools: bool, config: kv_quant.KVQuantConfig, media: CommitMedia) HeldMatch {
-            if (h.id == id) return .extended;
-            const e = for (self.entries.items) |*e| {
-                if (e.id == h.id) break e;
-            } else return .orphan;
-            if (e.has_tools != has_tools or !std.meta.eql(e.quant, config)) return .none;
-            const share = commitShares(e, media);
-            if (h.pos <= share and h.pos <= e.tokens.len and h.pos <= tokens.len and std.mem.eql(u32, e.tokens[0..h.pos], tokens[0..h.pos])) {
-                return .extended;
-            }
-            return .none;
+            return heldMatchForEntries(self.entries.items, h, id, tokens, has_tools, config, media);
         }
 
-        /// Entry `id`'s tokens extend held point `h`'s entry through `h.pos` (or `h` is `id`'s own).
         pub fn heldExtendedBy(self: *const DiskTier, h: HeldPoint, id: u64, tokens: []const u32) bool {
-            if (h.id == id) return true;
-            const e = for (self.entries.items) |*e| {
-                if (e.id == h.id) break e;
-            } else return true; // its entry is gone: nothing restores it
-            return h.pos <= e.tokens.len and h.pos <= tokens.len and std.mem.eql(u32, e.tokens[0..h.pos], tokens[0..h.pos]);
+            return heldExtendedByEntries(self.entries.items, h, id, tokens);
         }
 
-        /// Writes held point `i` as it leaves RAM, and says so: every byte the tier writes is in one log line.
         pub fn flushHeldAt(self: *DiskTier, i: usize, s: mlx.mlx_stream) anyerror!void {
             const h = self.held.items[i];
             const sz = try writeHeldAt(self, i, s);
             log.info("  [disk-cache] wrote held restore point e{d}@{d} ({d:.1} MB) as it left RAM\n", .{ h.id, h.pos, mib(sz) });
         }
 
-        /// Writes held point `i` directly from its serialized safetensors bytes into tagged VFS blocks; it leaves RAM.
-        /// Avoids round-tripping through MLX/Metal arrays (`loadBytes` -> `materialize` -> `encodeHeader`). Returns the
-        /// bytes written, which the caller logs.
         fn writeHeldAt(self: *DiskTier, i: usize, s: mlx.mlx_stream) anyerror!u64 {
             _ = s;
             const h = self.held.orderedRemove(i);
             self.held_bytes -|= h.bytes.len;
             defer self.allocator.free(h.bytes);
-            // A point that is neither held nor written is not listed. Every caller runs with the index holding the record
-            // that names it (`settleHeld`, a flush), never inside a commit.
             errdefer index.unlistPoint(self, h.id, h.pos);
             if (@import("builtin").is_test and self.fail_held_flush_for_test) return error.InjectedHeldFlushFailure;
             const path = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/s{d:0>7}.safetensors", .{ self.root, h.id, h.pos });
@@ -2490,14 +2780,10 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return sz;
         }
 
-        /// Runs once the index holds a commit: the held points are fitted under the cap, a point that cannot be written
-        /// taken out of the record that names it, not the one it replaced.
         pub fn settleHeld(self: *DiskTier, s: mlx.mlx_stream) void {
             fitHeld(self, s);
         }
 
-        /// Fits the held points under the cap by writing them: a spare first (the commit that made it holds the newer point
-        /// after it), then the oldest. Never flushes a point protected by `restoringPos`.
         pub fn fitHeld(self: *DiskTier, s: mlx.mlx_stream) void {
             while (self.held_bytes > heldCap(self)) {
                 const j = for (self.held.items, 0..) |h, j| {
@@ -2517,7 +2803,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             }
         }
 
-        /// Writes every held point: run where the process's RAM copy is about to go (handover, unload, idle, shutdown).
         pub fn flushHeld(self: *DiskTier, why: []const u8, s: mlx.mlx_stream) void {
             if (self.held.items.len == 0) return;
             var n: usize = 0;
@@ -2532,164 +2817,51 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             log.info("  [disk-cache] wrote {d} held restore points ({d:.1} MB) on {s}\n", .{ n, mib(bytes), why });
         }
 
+        // ── Donor sharing & hard-link forwarding wrappers ──
 
-        /// The resident entry whose leading chunk files a new entry for `tokens` may hard-link:
-        /// same tool flag and kv-quant config, most whole chunks below the prefix whose rows are the
-        /// commit's (`commitSharesWithChain`). Null on the synchronous legacy arm.
         pub fn chunkShareDonor(self: *DiskTier, tokens: []const u32, kv_target: u32, has_tools: bool, config: kv_quant.KVQuantConfig, media: CommitMedia, chain: []const prefix_policy.MediaSpan, skip: ?usize) ?ChunkDonor {
             if (!(self.ssd_first or self.writer != null) or !chunkShareEnabled()) return null;
-            var best: ?ChunkDonor = null;
-            for (self.entries.items, 0..) |*e, i| {
-                if (e.poisoned or i == skip) continue; // never inherit from a dead entry
-                if (e.has_tools != has_tools) continue;
-                if (!std.meta.eql(e.quant, config)) continue;
-                const common: u32 = @min(@as(u32, @intCast(commonPrefixLen(e.tokens, tokens))), commitSharesWithChain(e, media, chain));
-                const shared = @min(common, kv_target, e.kv_len);
-                const whole: u32 = shared / self.chunk_tokens;
-                const usable: u32 = @min(whole, @as(u32, @intCast(e.chunk_bytes.len)));
-                if (usable == 0) continue;
-                if (best == null or usable > best.?.chunks) best = .{ .idx = i, .id = e.id, .chunks = usable, .shared = common };
-            }
-            return best;
+            return chunkShareDonorIn(self.entries.items, self.chunk_tokens, tokens, kv_target, has_tools, config, media, chain, skip);
         }
 
-        /// The resident entry holding the most row segments a new entry for `tokens` may link: whole spans inside the prefix
-        /// they share (`commitSharesWithChain`). Not the chunk donor: a turn that crossed no grid point holds chunks and no segments.
         pub fn segmentDonor(self: *DiskTier, tokens: []const u32, kv_target: u32, has_tools: bool, config: kv_quant.KVQuantConfig, media: CommitMedia, chain: []const prefix_policy.MediaSpan) ?ChunkDonor {
             const g = self.grown orelse return null;
             if (!(self.ssd_first or self.writer != null) or !chunkShareEnabled()) return null;
-            var best: ?ChunkDonor = null;
-            for (self.entries.items, 0..) |*e, i| {
-                if (e.poisoned or e.has_tools != has_tools or !std.meta.eql(e.quant, config) or e.grown_span != g.span) continue;
-                const common: u32 = @min(@min(@as(u32, @intCast(commonPrefixLen(e.tokens, tokens))), commitSharesWithChain(e, media, chain)), self.rows_base);
-                const usable: u32 = @min(@as(u32, @intCast(e.grown.len)), @min(common, kv_target) / g.span);
-                if (usable == 0) continue;
-                if (best == null or usable > best.?.chunks) best = .{ .idx = i, .id = e.id, .chunks = usable, .shared = common };
-            }
-            return best;
+            return segmentDonorIn(self.entries.items, g, self.rows_base, tokens, kv_target, has_tools, config, media, chain);
         }
 
-        /// The entry a commit's rows were restored from, as a donor of the whole row segments below those rows.
         pub fn restoredSegmentSource(self: *const DiskTier, restored: ?RestoredRows, tokens: []const u32, kv_target: u32, config: kv_quant.KVQuantConfig) ?ChunkDonor {
             const g = self.grown orelse return null;
             const r = restored orelse return null;
             if (!(self.ssd_first or self.writer != null) or !chunkShareEnabled()) return null;
-            for (self.entries.items, 0..) |*e, i| {
-                if (e.id != r.id) continue;
-                if (e.poisoned or !std.meta.eql(e.quant, config) or e.grown_span != g.span) return null;
-                const rows: u32 = @intCast(@min(@min(@min(r.rows, self.rows_base), kv_target), @min(e.kv_len, commonPrefixLen(e.tokens, tokens))));
-                const usable: u32 = @min(rows / g.span, @as(u32, @intCast(e.grown.len)));
-                if (usable == 0) return null;
-                return .{ .idx = i, .id = e.id, .chunks = usable, .shared = rows };
-            }
-            return null;
+            return restoredSegmentSourceIn(self.entries.items, g, self.rows_base, r, tokens, kv_target, config);
         }
 
-        /// The entry a commit's rows were restored from, as a donor of the whole chunks below those rows.
         pub fn restoredSource(self: *const DiskTier, restored: ?RestoredRows, tokens: []const u32, kv_target: u32, config: kv_quant.KVQuantConfig) ?ChunkDonor {
             const r = restored orelse return null;
             if (!(self.ssd_first or self.writer != null) or !chunkShareEnabled()) return null;
-            for (self.entries.items, 0..) |*e, i| {
-                if (e.id != r.id) continue;
-                if (e.poisoned or !std.meta.eql(e.quant, config)) return null;
-                const rows: u32 = @intCast(@min(@min(r.rows, kv_target), @min(e.kv_len, commonPrefixLen(e.tokens, tokens))));
-                const whole: u32 = @min(rows / self.chunk_tokens, @as(u32, @intCast(e.chunk_bytes.len)));
-                return .{ .idx = i, .id = e.id, .chunks = whole, .shared = rows };
-            }
-            return null;
+            return restoredSourceIn(self.entries.items, self.chunk_tokens, r, tokens, kv_target, config);
         }
 
-        /// Hard-link the donor's landed chunk files `[from, d.chunks)` into `e<id>/`; returns how many. Stops
-        /// at the first chunk not landed and never touches the donor's queue (`Writer.fence` would
-        /// discard it). A link failure unwinds this call's links and the caller writes those chunks itself.
         pub fn linkInheritedChunks(self: *DiskTier, d: ChunkDonor, id: u64, from: u32, chunk_sizes: *std.ArrayList(u64)) !u32 {
-            const donor_cb = self.entries.items[d.idx].chunk_bytes;
-            var linked: u32 = 0;
-            errdefer {
-                unlinkChunkRange(self, id, from, from + linked);
-                chunk_sizes.shrinkRetainingCapacity(from);
-            }
-            var i: u32 = from;
-            while (i < d.chunks) : (i += 1) {
-                const old_abs = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ self.root, d.id, i });
-                defer self.allocator.free(old_abs);
-                if (!chunkLanded(self, old_abs, donor_cb[i])) break;
-                const new_abs = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ self.root, id, i });
-                defer self.allocator.free(new_abs);
-                self.fs.hardLink(old_abs, new_abs) catch |err| {
-                    log.warn("  [disk-cache] chunk share: link e{d}/c{d} -> e{d} failed: {s} — writing the chunks instead\n", .{ d.id, i, id, @errorName(err) });
-                    return error.ChunkShareLinkFailed;
-                };
-                linked += 1;
-                try chunk_sizes.append(self.allocator, donor_cb[i]);
-            }
-            if (linked == 0) return 0;
-            var mb: f64 = 0;
-            for (donor_cb[from..][0..linked]) |b| mb += @as(f64, @floatFromInt(b));
-            mb /= 1024.0 * 1024.0;
-            log.info("  [disk-cache] chunk share: e{d} inherits {d} chunks ({d:.1} MB) from e{d} by hard link\n", .{ id, linked, mb, d.id });
-            return linked;
+            return linkInheritedChunksAt(self.allocator, &self.fs, self.writer, self.root, self.entries.items, d, id, from, chunk_sizes);
         }
 
-        /// Hard-link the donor's landed row segments `(from, limit]` that a point of this commit leans on and whose whole span lies inside
-        /// the prefix donor and heir share: rows are append-only, so those bytes are the heir's own. Appends their sizes
-        /// to `out`; a failure unwinds this call's links, leaving `out[0..from]` intact.
         pub fn linkInheritedSegments(self: *DiskTier, d: ChunkDonor, id: u64, cps: ?[]const trunk.SSMCheckpoint, kv_target: u32, from: u32, out: *std.ArrayList(u64)) !void {
             const g = self.grown orelse return;
-            const donor = &self.entries.items[d.idx];
-            if (donor.grown_span != g.span) return;
-            var lean: u32 = 0;
-            for (cps orelse return) |*cp| {
-                if (cp.isReleased() or cp.pos > kv_target) continue;
-                lean = @max(lean, pointSegments(g.divs, g.span, cp));
-            }
-            const limit = @min(@min(lean, @as(u32, @intCast(donor.grown.len))), @min(d.shared, kv_target) / g.span);
-            if (limit <= from) return;
-            var linked: u32 = 0;
-            errdefer {
-                var j: u32 = from + 1;
-                while (j <= from + linked) : (j += 1) unlinkSegment(self, id, j);
-                out.shrinkRetainingCapacity(from);
-            }
-            var j: u32 = from + 1;
-            while (j <= limit) : (j += 1) {
-                const old_abs = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/g{d:0>5}.safetensors", .{ self.root, d.id, j });
-                defer self.allocator.free(old_abs);
-                if (!chunkLanded(self, old_abs, donor.grown[j - 1])) break;
-                const new_abs = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/g{d:0>5}.safetensors", .{ self.root, id, j });
-                defer self.allocator.free(new_abs);
-                try self.fs.hardLink(old_abs, new_abs);
-                linked += 1;
-                try out.append(self.allocator, donor.grown[j - 1]);
-            }
-            if (out.items.len > from) log.info("  [disk-cache] segment share: e{d} inherits {d} row segments from e{d} by hard link\n", .{ id, out.items.len - from, d.id });
+            return linkInheritedSegmentsAt(self.allocator, &self.fs, self.writer, self.root, self.entries.items, g, d, id, cps, kv_target, from, out);
         }
 
         pub fn unlinkSegment(self: *DiskTier, id: u64, j: u32) void {
-            const path = std.fmt.allocPrint(self.allocator, "{s}/e{d}/g{d:0>5}.safetensors", .{ self.root, id, j }) catch return;
-            defer self.allocator.free(path);
-            self.fs.deleteFile(path);
+            unlinkSegmentAt(self.allocator, &self.fs, self.root, id, j);
         }
 
-        /// Has a chunk file landed: final name, recorded size, and no write to it queued or in flight?
         pub fn chunkLanded(self: *DiskTier, abs_path: []const u8, want_size: u64) bool {
-            const st = self.fs.stat(abs_path) orelse return false;
-            if (st.size != want_size) return false;
-            if (self.writer) |w| {
-                if (w.isPending(abs_path)) return false;
-            }
-            return true;
+            return chunkLandedAt(&self.fs, self.writer, abs_path, want_size);
         }
 
         pub fn unlinkChunkRange(self: *DiskTier, id: u64, from: u32, to: u32) void {
-            var i: u32 = from;
-            while (i < to) : (i += 1) {
-                const path = std.fmt.allocPrint(self.allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ self.root, id, i }) catch continue;
-                defer self.allocator.free(path);
-                self.fs.deleteFile(path);
-            }
+            unlinkChunkRangeAt(self.allocator, &self.fs, self.root, id, from, to);
         }
-
-
     };
 }
