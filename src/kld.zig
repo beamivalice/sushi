@@ -118,28 +118,28 @@ const ValueFlag = enum {
 };
 
 const value_flags = [_]struct { []const u8, ValueFlag }{
-        .{ "--model", .model },
-        .{ "--prompts", .prompts },
-        .{ "--out", .out },
-        .{ "--fixture", .fixture },
-        .{ "--json", .json },
-        .{ "--label", .label },
-        .{ "--tokens", .tokens },
-        .{ "--top-k", .top_k },
-        .{ "--limit", .limit },
-        .{ "--ctx-size", .ctx_size },
-        .{ "--kv-quant", .kv_quant },
-        .{ "--qwen-gdn", .qwen_gdn },
-        .{ "--drop-expert", .drop_expert },
-        .{ "--memory-budget-gb", .memory_budget_gb },
-        .{ "--ssd-budget-gb", .ssd_budget_gb },
-        .{ "--ssd-prefetch", .ssd_prefetch },
-        .{ "--expert-pick-tolerance", .expert_pick_tolerance },
-        .{ "--expert-cache-bias", .expert_cache_bias },
-        .{ "--wired-margin-gib", .wired_margin_gib },
-        .{ "--batch-windows", .batch_windows },
-        .{ "--imatrix-windows", .imatrix_windows },
-        .{ "--pause-file", .pause_file },
+    .{ "--model", .model },
+    .{ "--prompts", .prompts },
+    .{ "--out", .out },
+    .{ "--fixture", .fixture },
+    .{ "--json", .json },
+    .{ "--label", .label },
+    .{ "--tokens", .tokens },
+    .{ "--top-k", .top_k },
+    .{ "--limit", .limit },
+    .{ "--ctx-size", .ctx_size },
+    .{ "--kv-quant", .kv_quant },
+    .{ "--qwen-gdn", .qwen_gdn },
+    .{ "--drop-expert", .drop_expert },
+    .{ "--memory-budget-gb", .memory_budget_gb },
+    .{ "--ssd-budget-gb", .ssd_budget_gb },
+    .{ "--ssd-prefetch", .ssd_prefetch },
+    .{ "--expert-pick-tolerance", .expert_pick_tolerance },
+    .{ "--expert-cache-bias", .expert_cache_bias },
+    .{ "--wired-margin-gib", .wired_margin_gib },
+    .{ "--batch-windows", .batch_windows },
+    .{ "--imatrix-windows", .imatrix_windows },
+    .{ "--pause-file", .pause_file },
 };
 
 fn valueFlag(name: []const u8) ?ValueFlag {
@@ -278,7 +278,7 @@ pub const USAGE =
     \\  --expert-cache-bias <n>  compare only, LOSSY, DeepSeek-V4.1, Qwen3.8 and Hy4-Flash: score an uncached expert n lower at decode widths (0..2)
     \\  --wired-margin-gib <n>  extra headroom under iogpu.wired_limit_mb (default: 0 = auto,
     \\                          integers
-    ++ std.fmt.comptimePrint(" {d}..{d})\n", .{ model_settings_mod.wired_margin_gib_min, model_settings_mod.wired_margin_gib_max }) ++
+++ std.fmt.comptimePrint(" {d}..{d})\n", .{ model_settings_mod.wired_margin_gib_min, model_settings_mod.wired_margin_gib_max }) ++
     \\  --layer-major         native GLM BF16 teacher or a streamed checkpoint's calibration capture, --tokens 1:
     \\                        batches of windows run layer by layer, each layer's experts read once per batch;
     \\                        resumable by rerunning
@@ -1067,11 +1067,11 @@ test "kld: a capture ignores the lossy pick a model's settings carry and says so
     const saved = model_settings_mod.expert_cache_bias_flag;
     defer model_settings_mod.expert_cache_bias_flag = saved;
     model_settings_mod.expert_cache_bias_flag = null;
-    var config = model_mod.ModelConfig{ .overrides = .{ .expert_cache_bias = 0.5 }};
+    var config = model_mod.ModelConfig{ .overrides = .{ .expert_cache_bias = 0.5 } };
     try testing.expectEqualStrings("[kld] capture routes exactly: model-settings expert_cache_bias is ignored", exactTeacherLine(.capture, &config).?);
     try testing.expectEqual(@as(f32, 0), config.expertCacheBias());
     try testing.expect(exactTeacherLine(.capture, &config) == null);
-    var student = model_mod.ModelConfig{ .overrides = .{ .expert_cache_bias = 0.5 }};
+    var student = model_mod.ModelConfig{ .overrides = .{ .expert_cache_bias = 0.5 } };
     try testing.expect(exactTeacherLine(.compare, &student) == null);
     try testing.expectEqual(@as(f32, 0.5), student.expertCacheBias());
 }
@@ -1085,7 +1085,7 @@ test "kld: --help lists every flag the parser accepts" {
 test "kld: --help states the wired margin range its parser takes" {
     const lo = model_settings_mod.wired_margin_gib_min;
     const hi = model_settings_mod.wired_margin_gib_max;
-    try testing.expect(std.mem.indexOf(u8, USAGE, std.fmt.comptimePrint("(integers {d}..{d})", .{ lo, hi })) != null);
+    try testing.expect(std.mem.indexOf(u8, USAGE, std.fmt.comptimePrint("integers {d}..{d})", .{ lo, hi })) != null);
     _ = try bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{lo}));
     _ = try bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{hi}));
     try testing.expectError(error.InvalidWiredMargin, bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{hi + 1})));
@@ -1285,7 +1285,7 @@ test "kld: a missing fixture or prompt source is found before any model loads" {
 
 test "kld: ropeOf names the RoPE a model runs under and what overrode it" {
     defer model_parse.setConfigOverrides(null);
-    var yarn = model_mod.ModelConfig{ .max_position_embeddings = 524_288, .rope_yarn = true, .yarn_factor = 2, .yarn_orig_max_pos = 262_144, .overrides = .{ .yarn_factor = 2 }};
+    var yarn = model_mod.ModelConfig{ .max_position_embeddings = 524_288, .rope_yarn = true, .yarn_factor = 2, .yarn_orig_max_pos = 262_144, .overrides = .{ .yarn_factor = 2 } };
     const native = model_mod.ModelConfig{ .max_position_embeddings = 262_144 };
 
     const stamped = ropeOf(&yarn);
@@ -1350,7 +1350,6 @@ test "kld: a capture and a compare run on the cut Qwen pack, each pass bound at 
         try runCompare(t.io, t.allocator, l, opts, &out);
     }
 }
-
 
 test "kld load: an --ctx-size above the model's window is refused by name before anything loads" {
     const t = std.testing;

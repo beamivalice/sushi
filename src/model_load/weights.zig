@@ -367,7 +367,7 @@ test "an MLX error latched during a load is named in the log and does not reach 
 test "L-86: loadAndBindDflash resets stale drafter_block_size to zero when no drafter is bound" {
     var cfg = ModelConfig{};
     var stale: u32 = 8;
-    const d = try loadAndBindDflash(testing.io, testing.allocator, &cfg, undefined, "", .{}, undefined, &stale);
+    const d = try loadAndBindDflash(testing.io, testing.allocator, &cfg, undefined, "", .dense, undefined, &stale);
     try testing.expect(d == null);
     try testing.expectEqual(@as(u32, 0), stale);
 }

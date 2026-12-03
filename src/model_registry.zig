@@ -764,7 +764,7 @@ fn rootsWithFileDir(buf: *[9][]const u8, boot_roots: []const []const u8, pinned:
 /// What holds the "sushi" alias. `explicit` (`--model`, `setDefault`) pins it while its model is loaded; `explicit_unloaded`
 /// is that default while its model is gone, which the next chat-capable load takes and a reload makes `explicit` again;
 /// `promoted` follows the latest chat-capable load.
-const DefaultSource = enum { explicit, explicit_unloaded, promoted };
+const DefaultSource = enum { none, explicit, explicit_unloaded, promoted };
 
 /// Registry of all discovered + loaded models. One instance per server.
 ///
@@ -813,7 +813,7 @@ pub const ModelRegistry = struct {
     /// entry's `id`; valid for the registry's lifetime.
     default_id: []const u8,
     /// Who holds `default_id`; the registry alone moves it.
-    default_source: DefaultSource = .promoted,
+    default_source: DefaultSource = .none,
 
     /// Cap on `.ready` entries. ensureLoaded evicts before exceeding.
     max_resident_models: u32,
@@ -1047,7 +1047,9 @@ pub const ModelRegistry = struct {
         defer self.mutex.unlock(io);
         // Re-check under the lock — another conn thread may have raced us.
         if (self.peekByPathLocked(&folder)) |existing| return existing.id;
-        const stub = try self.registerStubAt(try self.newFolderIdLocked(trimmed), trimmed, folder, probe.bytes_on_disk, probe.model_type, streaming_index_complete);
+        const id = try self.newFolderIdLocked(trimmed);
+        defer self.allocator.free(id);
+        const stub = try self.registerStubAt(id, trimmed, folder, probe.bytes_on_disk, probe.model_type, streaming_index_complete);
         stub.bytes_linked = probe.bytes_linked;
         stub.bytes_total = probe.bytes_total;
         stub.facts_read = read;
@@ -1060,21 +1062,25 @@ pub const ModelRegistry = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.peekByPathLocked(&folder)) |existing| return existing;
-        return self.registerStubAt(try self.newFolderIdLocked(model_dir), model_dir, folder, null, "", false);
+        const id = try self.newFolderIdLocked(model_dir);
+        defer self.allocator.free(id);
+        return self.registerStubAt(id, model_dir, folder, null, "", false);
     }
 
     /// The id for a folder no entry has: its name, else `<parent>/<name>` as discovery spells an org folder, else
-    /// `error.IdTaken`: an id never names another folder's model. Caller holds `mutex`; the result borrows `path`.
-    fn newFolderIdLocked(self: *ModelRegistry, path: []const u8) ![]const u8 {
+    /// `error.IdTaken`: an id never names another folder's model. Caller holds `mutex` and frees the returned slice.
+    fn newFolderIdLocked(self: *ModelRegistry, path: []const u8) ![]u8 {
         const trimmed = std.mem.trimEnd(u8, path, "/");
         const base = std.fs.path.basename(trimmed);
         if (base.len == 0) return error.InvalidModelPath;
-        if (self.entries.get(base) == null) return base;
+        if (self.entries.get(base) == null) return self.allocator.dupe(u8, base);
         const parent = std.fs.path.dirname(trimmed) orelse return error.IdTaken;
         const org = std.fs.path.basename(parent);
         if (org.len == 0) return error.IdTaken;
-        const two = trimmed[trimmed.len - base.len - 1 - org.len ..];
-        return if (self.entries.get(two) == null) two else error.IdTaken;
+        const two = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ org, base });
+        errdefer self.allocator.free(two);
+        if (self.entries.get(two) != null) return error.IdTaken;
+        return two;
     }
 
     /// Set the default model id used for requests that omit `model` or
@@ -1412,11 +1418,35 @@ pub const ModelRegistry = struct {
         return @intCast(gone.items.len);
     }
 
-    /// Takes `e` out of `entries`; its memory is kept until the registry goes, since `peek` pointers and `default_id`
+    /// Takes `e` out of `entries`; its memory is kept until the registry goes, since `peek` pointers
     /// borrow its id and path, but its CPU state of past loads is not. Caller holds `mutex`; `e` is unheld.
     fn retireLocked(self: *ModelRegistry, e: *LoadedModel) !void {
         try self.retired.append(self.allocator, e);
         _ = self.entries.remove(e.id);
+        if (std.mem.eql(u8, self.default_id, e.id)) {
+            self.default_id = "";
+            self.default_source = .none;
+            var best: ?*LoadedModel = null;
+            var it = self.entries.valueIterator();
+            while (it.next()) |entry_ptr| {
+                const cand = entry_ptr.*;
+                if (cand.state != .ready or cand.config == null) continue;
+                if (best) |cur| {
+                    if (cand.last_used_ns > cur.last_used_ns or
+                        (cand.last_used_ns == cur.last_used_ns and std.mem.lessThan(u8, cand.id, cur.id)))
+                    {
+                        best = cand;
+                    }
+                } else {
+                    best = cand;
+                }
+            }
+            if (best) |b| {
+                self.default_id = b.id;
+                self.default_source = .promoted;
+                log.info("[registry] default model -> {s} (promoted after retiring {s})\n", .{ b.id, e.id });
+            }
+        }
         e.releaseRetiredCpuState();
         log.info("[registry] {s}: its folder is gone, is no model discovery lists, or another entry holds it; dropped from the model list\n", .{e.id});
     }
@@ -3941,7 +3971,6 @@ test "ModelRegistry: a rescan drops a model whose folder is gone, keeps one a lo
 }
 
 test "ModelRegistry: rescan absorbs newly downloaded dirs as stubs (add-only, idempotent)" {
-
     try test_note.needArchs(&.{ "mimo2", "glm5" });
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -3975,7 +4004,6 @@ test "ModelRegistry: rescan absorbs newly downloaded dirs as stubs (add-only, id
 }
 
 test "ModelRegistry: a --model-only server lists the pack it downloaded outside every root it walks, and nothing beside it" {
-
     try test_note.needArchs(&.{"qwen4"});
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -4000,7 +4028,6 @@ test "ModelRegistry: a --model-only server lists the pack it downloaded outside 
 }
 
 test "ModelRegistry: rescan reads the settings file the registry names instead of the home one" {
-
     try test_note.needArchs(&.{"glm5"});
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -4082,7 +4109,6 @@ test "ModelRegistry: a finished download that refreshes a failed entry ends its 
 }
 
 test "upstream bugfix: ModelRegistry: rescan clears a failed load so the completed dir can load again" {
-
     try test_note.needArchs(&.{"qwen4"});
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -4135,7 +4161,6 @@ test "upstream bugfix: ModelRegistry: rescan clears a failed load so the complet
 }
 
 test "discovered bytes_linked reaches the registry entry and its snapshot" {
-
     try test_note.needArchs(&.{"qwen4"});
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -4159,7 +4184,6 @@ test "discovered bytes_linked reaches the registry entry and its snapshot" {
     defer testing.allocator.free(snap);
     try testing.expectEqual(@as(u64, 8), snap[0].bytes_linked);
 }
-
 
 test "Sushi quant memory load diagnostics survive refusal and clear on retry and success" {
     var reg = try ModelRegistry.init(testing.allocator, std.testing.io, null, 3, 0, null);
@@ -4506,7 +4530,6 @@ test "ModelRegistry: after a case-only rename the entry is still the one its own
     try testing.expect(reg.peekByPath(e.path) == e);
 }
 
-
 test "ModelRegistry: a link moved onto another entry's folder leaves one entry for it, the held one" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -4548,7 +4571,6 @@ test "ModelRegistry: a pack registered by path outside every root is dropped onc
     try testing.expectEqual(@as(usize, 0), reg.entries.count());
 }
 
-
 test "ModelRegistry: a listed pack whose config.json is gone is no longer listed after a rescan" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -4563,7 +4585,6 @@ test "ModelRegistry: a listed pack whose config.json is gone is no longer listed
     _ = try reg.rescanWithSettings(no_settings);
     try testing.expect(reg.peek("beamster/P") == null);
 }
-
 
 test "ModelRegistry: two roots hold one id; the first copy deleted, the second is the one listed" {
     const io = testing.io;
@@ -4587,7 +4608,6 @@ test "ModelRegistry: two roots hold one id; the first copy deleted, the second i
     var want: [std.fs.max_path_bytes]u8 = undefined;
     try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s}/beamster/P", .{r2}), e.path);
 }
-
 
 test "ModelRegistry: a rescan refreshes the facts of the entry at a walked folder, whatever id registered it" {
     const io = testing.io;
@@ -4641,7 +4661,6 @@ test "ModelRegistry: a folder replaced by a pack of another arch lists the new a
     try testing.expectEqual(@as(?u64, 8), e.bytes_on_disk);
     try testing.expectEqualStrings(other, e.archHint());
 }
-
 
 test "ModelRegistry: an arch string the registry holds is its own copy: a caller's buffer, and a hint read before a refresh, stay whole" {
     const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
@@ -5214,8 +5233,10 @@ test "M-57: ensureLoadedNaming and resolveEntry read default_id under mutex with
     const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
 
-    var reg = try ModelRegistry.initFromDir(testing.allocator, io, root, "alpha");
+    const discovery = try model_discovery.discoverModels(io, testing.allocator, root);
+    var reg = try ModelRegistry.init(testing.allocator, io, discovery, 3, 0, null);
     defer reg.deinit();
+    try reg.setDefault("alpha");
 
     const alpha = reg.peek("alpha").?;
     const beta = reg.peek("beta").?;
@@ -5236,7 +5257,7 @@ test "M-57: ensureLoadedNaming and resolveEntry read default_id under mutex with
         }
     };
     var stop = std.atomic.Value(bool).init(false);
-    const th = try std.Thread.spawn(.{}, Worker.flip, .{Worker{ .reg = &reg, .stop = &stop }});
+    const th = try std.Thread.spawn(.{}, Worker.flip, .{Worker{ .reg = reg, .stop = &stop }});
     defer {
         stop.store(true, .release);
         th.join();
@@ -5248,4 +5269,107 @@ test "M-57: ensureLoadedNaming and resolveEntry read default_id under mutex with
         const resolved = try reg.resolveEntry("sushi");
         try testing.expect(resolved == alpha or resolved == beta);
     }
+}
+
+test "R4M-04: retireLocked clears retired explicit default and promotes live chat-capable model" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "alpha");
+    try tmp.dir.createDirPath(io, "beta");
+    try tmp.dir.writeFile(io, .{ .sub_path = "alpha/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "alpha/model.safetensors", .data = "0123" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "beta/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "beta/model.safetensors", .data = "4567" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    // Case 1: explicit default retired while remaining model is still unloaded -> clears default and allows later promotion.
+    {
+        const discovery = try model_discovery.discoverModels(io, testing.allocator, root);
+        var reg = try ModelRegistry.init(testing.allocator, io, discovery, 3, 0, null);
+        defer reg.deinit();
+        reg.settings_path = no_settings;
+        try reg.setDefault("alpha");
+
+        try tmp.dir.deleteTree(io, "alpha");
+        const stats = try reg.rescan();
+        try testing.expectEqual(@as(u32, 1), stats.removed);
+        try testing.expectEqualStrings("", reg.default_id);
+        try testing.expectEqual(DefaultSource.none, reg.default_source);
+        try testing.expectError(error.NoDefaultModel, reg.resolveEntry("sushi"));
+
+        const beta = reg.peek("beta") orelse return error.TestUnexpectedResult;
+        const cfg = try testing.allocator.create(model_mod.ModelConfig);
+        cfg.* = .{};
+        beta.config = cfg;
+        {
+            reg.mutex.lockUncancelable(io);
+            defer reg.mutex.unlock(io);
+            reg.markReadyLocked(beta, 1024);
+        }
+        const resolved = try reg.resolveEntry("sushi");
+        try testing.expectEqualStrings("beta", resolved.id);
+    }
+
+    // Case 2: explicit default retired while another chat-capable model is already ready -> immediate promotion.
+    {
+        try tmp.dir.createDirPath(io, "alpha");
+        try tmp.dir.writeFile(io, .{ .sub_path = "alpha/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "alpha/model.safetensors", .data = "0123" });
+
+        const discovery = try model_discovery.discoverModels(io, testing.allocator, root);
+        var reg = try ModelRegistry.init(testing.allocator, io, discovery, 3, 0, null);
+        defer reg.deinit();
+        reg.settings_path = no_settings;
+        try reg.setDefault("alpha");
+
+        const beta = reg.peek("beta") orelse return error.TestUnexpectedResult;
+        const cfg = try testing.allocator.create(model_mod.ModelConfig);
+        cfg.* = .{};
+        beta.config = cfg;
+        {
+            reg.mutex.lockUncancelable(io);
+            defer reg.mutex.unlock(io);
+            reg.markReadyLocked(beta, 1024);
+        }
+        try testing.expectEqualStrings("alpha", reg.default_id);
+
+        try tmp.dir.deleteTree(io, "alpha");
+        const stats = try reg.rescan();
+        try testing.expectEqual(@as(u32, 1), stats.removed);
+        try testing.expectEqualStrings("beta", reg.default_id);
+        try testing.expectEqual(DefaultSource.promoted, reg.default_source);
+        try testing.expectEqualStrings("beta", (try reg.resolveEntry("sushi")).id);
+    }
+}
+
+test "R4M-10: newFolderIdLocked normalizes repeated slashes cleanly when basename collides" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "org1/model");
+    try tmp.dir.createDirPath(io, "org2/model");
+    try tmp.dir.writeFile(io, .{ .sub_path = "org1/model/config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "org2/model/config.json", .data = "{}" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const p1 = try std.fmt.allocPrint(testing.allocator, "{s}/org1/model", .{root});
+    defer testing.allocator.free(p1);
+    const p2_dup_slash = try std.fmt.allocPrint(testing.allocator, "{s}/org2//model", .{root});
+    defer testing.allocator.free(p2_dup_slash);
+
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 3, 0, null);
+    defer reg.deinit();
+
+    const e1 = try reg.registerLaunchFolder(p1);
+    try testing.expectEqualStrings("model", e1.id);
+
+    const e2 = try reg.registerLaunchFolder(p2_dup_slash);
+    try testing.expectEqualStrings("org2/model", e2.id);
 }

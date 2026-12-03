@@ -694,20 +694,49 @@ pub const MOE_PREFILL_COEXIST: u64 = trunk.Trunk.PREFILL_EVAL_CADENCE_DEFAULT;
 /// PURE: the most KV-caching layers that fall inside one window of `window` consecutive layers,
 /// i.e. how many old buffers can be alive at once at that eval cadence.
 pub fn attnLayersPerEvalWindow(config: *const model_mod.ModelConfig, window: u32) u32 {
-    const n = config.num_hidden_layers;
-    if (window == 0 or n == 0) return 0;
-    if (window >= n) return config.attnCacheLayerCount();
-    var best: u32 = 0;
-    var start: u32 = 0;
-    while (start + window <= n) : (start += 1) {
-        var count: u32 = 0;
-        var i: u32 = start;
-        while (i < start + window) : (i += 1) {
-            if (config.isKvPerTokenLayer(i)) count += 1;
-        }
-        if (count > best) best = count;
+    const n: u64 = config.num_hidden_layers;
+    const w: u64 = window;
+    if (w == 0 or n == 0) return 0;
+    if (w >= n) return config.attnCacheLayerCount();
+    const total = config.kvPerTokenLayerCount();
+    if (total == 0) return 0;
+    if (config.swaRingTokens() == 0) {
+        const p: u64 = config.full_attention_interval;
+        if (p == 0) return @intCast(@min(w, total));
+        const max_in_window: u64 = (w - 1) / p + 1;
+        return @intCast(@min(max_in_window, total));
     }
-    return @min(best, config.kvPerTokenLayerCount());
+    if (!config.has_sliding_window or config.sliding_window_pattern == 0) {
+        return @intCast(@min(w, total));
+    }
+    const pat: u64 = config.sliding_window_pattern;
+    if (!config.has_explicit_layer_types) {
+        const max_in_window: u64 = (w - 1) / pat + 1;
+        return @intCast(@min(max_in_window, total));
+    }
+    var best: u32 = 0;
+    const scan_limit: u64 = @min(n - w + 1, 128);
+    var start: u64 = 0;
+    while (start < scan_limit) : (start += 1) {
+        const end: u64 = start + w;
+        const explicit_end: u64 = @min(end, 128);
+        var count: u64 = 0;
+        var i: u64 = start;
+        while (i < explicit_end) : (i += 1) {
+            if (config.layer_is_global[@intCast(i)]) count += 1;
+        }
+        if (end > 128) {
+            count += end / pat - 128 / pat;
+        }
+        const capped: u32 = @intCast(@min(count, total));
+        if (capped > best) best = capped;
+    }
+    if (n > 128 and n - 128 >= w) {
+        const tail_hits = n / pat - 128 / pat;
+        const tail_best: u32 = @intCast(@min((w - 1) / pat + 1, tail_hits));
+        if (tail_best > best) best = tail_best;
+    }
+    return @min(best, total);
 }
 
 /// PURE: bytes of OLD KV buffer alive beside the new ones while a warm append grows the cache.
@@ -1912,4 +1941,29 @@ test "prefillTransientReserveAtKv uses billUplift16ths (16/16 on Cooler, no phan
         }
     }
     if (!checked_cooler) return error.SkipZigTest;
+}
+
+test "R4M-11c: attnLayersPerEvalWindow and isLinearLayer handle maxInt(u32) without u32 overflow" {
+    var cfg = model_mod.ModelConfig{
+        .num_hidden_layers = std.math.maxInt(u32),
+        .full_attention_interval = 4,
+    };
+    try testing.expectEqual(@as(u32, 1), attnLayersPerEvalWindow(&cfg, 4));
+    try testing.expectEqual(@as(u32, 2), attnLayersPerEvalWindow(&cfg, 5));
+    try testing.expect(!cfg.isLinearLayer(std.math.maxInt(u32)));
+
+    // Also verify explicit layer_types ringed config with large num_hidden_layers does not overflow.
+    var sw_cfg = model_mod.ModelConfig{
+        .model_type = "mimo_v2",
+        .num_hidden_layers = std.math.maxInt(u32),
+        .has_sliding_window = true,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .has_explicit_layer_types = true,
+    };
+    sw_cfg.layer_is_global[0] = true;
+    sw_cfg.layer_is_global[1] = true;
+    if (sw_cfg.swaRingTokens() > 0) {
+        try testing.expectEqual(@as(u32, 2), attnLayersPerEvalWindow(&sw_cfg, 4));
+    }
 }

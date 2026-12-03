@@ -111,15 +111,20 @@ pub const FileCache = struct {
         const zpath = buf[0..path.len :0];
         const fresh = try identityOf(zpath);
         self.tick += 1;
-        for (self.entries.items) |*e| {
+        for (self.entries.items, 0..) |*e, idx| {
             if (!std.mem.eql(u8, e.path, path)) continue;
             if (sameIdentity(e.*, fresh)) {
                 e.clock = self.tick;
                 self.hits += 1;
                 return e.fd;
             }
+            const fd = openHinted(zpath, self.hints) catch |err| {
+                _ = std.c.close(e.fd);
+                self.allocator.free(e.path);
+                _ = self.entries.swapRemove(idx);
+                return err;
+            };
             _ = std.c.close(e.fd);
-            const fd = try openHinted(zpath, self.hints);
             e.fd = fd;
             e.dev = fresh.dev;
             e.ino = fresh.ino;
@@ -2394,4 +2399,44 @@ test "expert io preadInto, FillPool, and IoPool reject off_t overflows" {
         };
         try t.expectError(error.InvalidFillSpan, coalesceSpans(t.allocator, &overflow_len, 4096));
     }
+}
+
+test "R4M-01: FileCache.get does not leave closed fd in cache after revalidation open failure" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard.bin", .data = "aaaa" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "innocent.bin", .data = "bbbb" });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    const shard_path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/shard.bin", .{root}, 0);
+    defer t.allocator.free(shard_path);
+    const innocent_path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/innocent.bin", .{root}, 0);
+    defer t.allocator.free(innocent_path);
+
+    var cache = FileCache.init(t.allocator, .{ .nocache = false, .readahead_off = false });
+    const fd1 = try cache.get(shard_path);
+    try t.expect(fd1 >= 0);
+
+    // Mutate file size so sameIdentity() returns false on revalidation, then strip read permission
+    // so stat() succeeds while open(O_RDONLY) fails with EACCES.
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard.bin", .data = "aaaaaaaa" });
+    try t.expectEqual(@as(c_int, 0), std.c.chmod(shard_path.ptr, 0));
+    defer _ = std.c.chmod(shard_path.ptr, 0o644);
+
+    try t.expectError(error.FillOpenFailed, cache.get(shard_path));
+
+    // Reopen an unrelated file: POSIX assigns the lowest available fd (reusing fd1 that FileCache evicted).
+    const unrelated_fd = std.c.open(innocent_path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try t.expect(unrelated_fd >= 0);
+    defer _ = std.c.close(unrelated_fd);
+
+    // Destroying FileCache must NOT close unrelated_fd.
+    cache.deinit();
+
+    var st: std.c.Stat = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.fstat(unrelated_fd, &st));
 }

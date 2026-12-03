@@ -64,7 +64,6 @@ test "streaming config owns and releases its expert source path" {
     try std.testing.expect(config.expert_source_dir == null);
 }
 
-
 test "ModelConfig defaults" {
     const config = ModelConfig{};
     try testing.expectEqual(@as(u32, 0), config.num_eos_tokens);
@@ -402,7 +401,6 @@ test "defaultEnableThinking: opt-in per arch, and every existing arch stays off"
 }
 
 test "effortArms: every engine word on each served arch" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2" });
     const Budget = struct { on: bool, cap: ?i32 };
     const Want = struct { word: []const u8, qwen: ?Budget, mimo: ?Budget };
@@ -897,7 +895,6 @@ test "a streamed load that fails mid-transform frees the tensor it was holding" 
 }
 
 test "the streamed load drops the MTP head the ledger bills at zero" {
-
     try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     const io = t.io;
@@ -927,7 +924,6 @@ test "the streamed load drops the MTP head the ledger bills at zero" {
 }
 
 test "a resident load with MTP off never reads the head's bytes; with MTP on it keeps them" {
-
     try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     const io = t.io;
@@ -949,7 +945,7 @@ test "a resident load with MTP off never reads the head's bytes; with MTP on it 
         @memcpy(file_bytes[8 + padded_header_len ..], std.mem.sliceAsBytes(&tensor_data)[0..c.payload]);
         try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file_bytes });
 
-        var config = ModelConfig{ .model_type = "qwen4_exp", .overrides = .{ .mtp = c.mtp }};
+        var config = ModelConfig{ .model_type = "qwen4_exp", .overrides = .{ .mtp = c.mtp } };
         var weights = try loadWeightsForConfig(io, allocator, path_buf[0..path_len], &config, false);
         defer weights.deinit();
         try t.expect(weights.get("language_model.model.layers.0.mlp.gate.weight") != null);
@@ -958,7 +954,6 @@ test "a resident load with MTP off never reads the head's bytes; with MTP on it 
 }
 
 test "qwen resident bill: the tower bills as affine 8-bit codes, and as stored under --vision-bf16" {
-
     try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     const io = t.io;
@@ -1097,7 +1092,6 @@ test "parseConfigFromJson: --config-overrides replaces scalars and arrays, creat
 }
 
 test "ModelConfig.longCtxGated: the long-context blast radius is ONE predicate, qwen4_exp only" {
-
     try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     var qwen4 = ModelConfig{ .model_type = "qwen4_exp" };
@@ -1117,7 +1111,6 @@ test "ModelConfig.longCtxGated: the long-context blast radius is ONE predicate, 
 }
 
 test "isExpertStreamingArch admits only implemented streaming families" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2" });
     const t = std.testing;
     try t.expect(expert_quant.isExpertStreamingArch("qwen4_exp"));
@@ -1214,7 +1207,6 @@ test "the loader refuses a mixed-revision pack by name before reading any weight
 }
 
 test "the loader refuses a model_type this build does not serve, by name, before reading the checkpoint" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2" });
     const missing = "/nonexistent/sushi-arch-gate";
     const unserved = ModelConfig{ .model_type = "not_a_served_arch" };
@@ -1260,7 +1252,6 @@ test "parseConfig releases owned paths when an EXL3 pack is refused" {
 }
 
 test "MiMo EXL3 streaming CPU accepts budgets and preserves the resident default" {
-
     try test_note.needArchs(&.{"mimo2"});
     const plan = @import("expert_plan.zig");
     const c = ModelConfig{ .model_type = "mimo_v2", .num_hidden_layers = 48, .first_k_dense_replace = 1, .num_experts = 256, .num_experts_per_tok = 8, .hidden_size = 4096, .moe_intermediate_size = 2048, .expert_layout = .exl3_k4 };
@@ -1484,7 +1475,6 @@ test "--qwen-gdn is what parseConfig reads, on a loaded config; the f32 state is
 }
 
 test "the GDN state checkpoint bills four bytes per element at f32 and two at bf16; GLM's KDA state is f32 always" {
-
     try test_note.needArchs(&.{"glm5"});
     const t = std.testing;
     var c = ModelConfig{ .num_hidden_layers = 48, .full_attention_interval = 4, .linear_num_key_heads = 16, .linear_num_value_heads = 48 };
@@ -1497,7 +1487,6 @@ test "the GDN state checkpoint bills four bytes per element at f32 and two at bf
 }
 
 test "GLM serving accepts native effort levels and thinks by default" {
-
     try test_note.needArchs(&.{"glm5"});
     const cfg = ModelConfig{ .model_type = "glm5_next" };
     try testing.expect(isServedArch(cfg.model_type));
@@ -1513,7 +1502,6 @@ test "GLM serving accepts native effort levels and thinks by default" {
 }
 
 test "thinking policy launch defaults are model-specific and preserve GLM high" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
     const saved = effort_mod.think_effort_flag;
     defer effort_mod.think_effort_flag = saved;
@@ -1533,7 +1521,6 @@ test "thinking policy launch defaults are model-specific and preserve GLM high" 
 }
 
 test "thinking policy: --think binds the models that take it, the rest keep their own default" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
     const saved = effort_mod.think_effort_flag;
     defer effort_mod.think_effort_flag = saved;
@@ -1570,7 +1557,6 @@ test "thinking policy: --think binds the models that take it, the rest keep thei
 }
 
 test "thinking policy: default_reasoning_effort is the word a request naming none runs at" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
     const saved = effort_mod.think_effort_flag;
     defer effort_mod.think_effort_flag = saved;
@@ -1597,7 +1583,6 @@ test "thinking policy: default_reasoning_effort is the word a request naming non
 }
 
 test "Qwen3.8-Flash-Next thinks at medium effort by default, under the launch flag and the checkpoint's own word" {
-
     try test_note.needArchs(&.{ "qwen4", "glm5" });
     const saved = effort_mod.think_effort_flag;
     defer effort_mod.think_effort_flag = saved;
@@ -1762,7 +1747,6 @@ test "readTensorArray returns the file's tensor, imported without a copy when la
 }
 
 test "deepseek_v41 thinks by default, at its native high effort" {
-
     try test_note.needArchs(&.{"dsv41"});
     const dsv41 = ModelConfig{ .model_type = "deepseek_v41" };
     try testing.expect(dsv41.defaultEnableThinking());
@@ -2186,7 +2170,6 @@ test "a text prompt's BOS comes from the release config, whose bos_token_id sits
 }
 
 test "a pair-major pack is refused by name by an architecture that reads only the pack order" {
-
     try test_note.needArchs(&.{"mimo2"});
     const fx = arch_chat.Fixtures("qwen4");
     if (!@hasDecl(fx, "goodJson")) return error.SkipZigTest;
@@ -2278,7 +2261,6 @@ test "step5 parseConfig refuses pack-order and mismatched tile orders and accept
 }
 
 test "effort table: the file's default word outranks the built-in one, --think outranks both" {
-
     try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const saved = effort_mod.think_effort_flag;
     defer effort_mod.think_effort_flag = saved;
@@ -2853,4 +2835,81 @@ test "loadWeights keeps the later shard copy of a tensor two shards carry when u
 
     const split = try @import("model_weights.zig").indexedResidentSplitFromCatalog(&cat, null, true, false);
     try std.testing.expectEqual(@as(u64, 16), split.trunk);
+}
+
+test "R4M-06: parseVisionProcessorDefaultsFromJson and parseGenerationDefaultsFromJson handle >16 KiB JSON and invalid EOS" {
+    const a = testing.allocator;
+
+    var pbuf: std.ArrayList(u8) = .empty;
+    defer pbuf.deinit(a);
+    try pbuf.appendSlice(a, "{\"chat_template\":\"");
+    try pbuf.appendNTimes(a, 'x', 18 * 1024);
+    try pbuf.appendSlice(a, "\",\"image_processor\":{\"min_pixels\":4096,\"max_pixels\":1048576,\"size\":{\"shortest_edge\":3136,\"longest_edge\":2097152}}}");
+    const v = parseVisionProcessorDefaultsFromJson(pbuf.items);
+    try testing.expectEqual(@as(?u32, 4096), v.min_pixels);
+    try testing.expectEqual(@as(?u32, 1048576), v.max_pixels);
+
+    var gbuf: std.ArrayList(u8) = .empty;
+    defer gbuf.deinit(a);
+    try gbuf.appendSlice(a, "{\"pad\":\"");
+    try gbuf.appendNTimes(a, 'y', 18 * 1024);
+    try gbuf.appendSlice(a, "\",\"eos_token_id\":151645,\"temperature\":0.7,\"top_p\":0.8,\"top_k\":20}");
+    const g = try parseGenerationDefaultsFromJson(gbuf.items);
+    try testing.expectEqual(@as(?f32, 0.7), g.temperature);
+    try testing.expectEqual(@as(?f32, 0.8), g.top_p);
+    try testing.expectEqual(@as(?u32, 20), g.top_k);
+    try testing.expectEqual(@as(usize, 1), g.num_eos);
+    try testing.expectEqual(@as(u32, 151645), g.eos_token_ids[0]);
+
+    // A >16 KiB generation_config.json with a negative eos_token_id must still fail with InvalidGenerationConfig.
+    var bad_gbuf: std.ArrayList(u8) = .empty;
+    defer bad_gbuf.deinit(a);
+    try bad_gbuf.appendSlice(a, "{\"pad\":\"");
+    try bad_gbuf.appendNTimes(a, 'z', 18 * 1024);
+    try bad_gbuf.appendSlice(a, "\",\"eos_token_id\":-1}");
+    try testing.expectError(error.InvalidGenerationConfig, parseGenerationDefaultsFromJson(bad_gbuf.items));
+
+    // Negative eos_token_id past the 8-element cap in an array must also fail.
+    try testing.expectError(
+        error.InvalidGenerationConfig,
+        parseGenerationDefaultsFromJson("{\"eos_token_id\":[1,2,3,4,5,6,7,8,-1]}"),
+    );
+}
+
+test "R4M-07: model_parse rejects invalid sliding_window_pattern / partial_rotary_factor / yarn_factor and ModelConfig guards defensively" {
+    const a = testing.allocator;
+
+    // 1. Parse-time rejections.
+    try testing.expectError(error.InvalidConfigField, parseConfigFromJson(a,
+        \\{"model_type":"gemma3","sliding_window":1024,"sliding_window_pattern":0,"num_hidden_layers":4,"hidden_size":256,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64}
+    ));
+    try testing.expectError(error.InvalidConfigField, parseConfigFromJson(a,
+        \\{"model_type":"qwen3_5","head_dim":256,"rope_parameters":{"partial_rotary_factor":-0.25}}
+    ));
+    try testing.expectError(error.InvalidConfigField, parseConfigFromJson(a,
+        \\{"model_type":"qwen3_5","head_dim":256,"rope_parameters":{"partial_rotary_factor":0.0}}
+    ));
+    try testing.expectError(error.InvalidConfigField, parseConfigFromJson(a,
+        \\{"model_type":"qwen3_5","head_dim":256,"rope_parameters":{"partial_rotary_factor":1e39}}
+    ));
+
+    // 2. Defensive guards on directly constructed ModelConfig values.
+    var sw_cfg = ModelConfig{ .has_sliding_window = true, .sliding_window_pattern = 0 };
+    try testing.expect(sw_cfg.isGlobalLayer(0));
+
+    var prf_neg = ModelConfig{ .head_dim = 256, .partial_rotary_factor = -0.25 };
+    try testing.expectEqual(@as(u32, 0), prf_neg.yarnRotaryDim());
+    var prf_nan = ModelConfig{ .head_dim = 256, .partial_rotary_factor = std.math.nan(f32) };
+    try testing.expectEqual(@as(u32, 0), prf_nan.yarnRotaryDim());
+    var prf_inf = ModelConfig{ .head_dim = 256, .partial_rotary_factor = std.math.inf(f32) };
+    try testing.expectEqual(@as(u32, 0), prf_inf.yarnRotaryDim());
+
+    for ([_]f32{ -2.0, 0.0, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad_factor| {
+        const ycfg = ModelConfig{
+            .rope_yarn = true,
+            .yarn_orig_max_pos = 32768,
+            .yarn_factor = bad_factor,
+        };
+        try testing.expectEqual(@as(u32, 0), ycfg.contextWindow());
+    }
 }
