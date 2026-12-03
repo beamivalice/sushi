@@ -842,10 +842,10 @@ const test_domains = [_]TestDomain{
         "owned_weights",  "pack_index",      "tests",       "tp",            "transient_peak", "vision_common",         "repack_stamp_test",
     } },
     .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 3, .weight = 32, .needs_version = true, .needs_encoder = true, .files = &.{
-        "anthropic",   "bench",             "byte_budget",     "chat_completions", "cli_test",       "cli_flags", "completions",   "downloads",
-        "gemini_api",  "generation_stream", "http_conn",       "http_head",        "launch",         "main",      "metrics",       "model_settings",
-        "models_api",  "request_admission", "request_ingress", "request_media",    "request_policy", "responses", "responses_api", "server",
-        "server_test", "settings_api",      "sleep_inhibit",   "status",           "stream_pump",    "version",   "vision_queue",
+        "anthropic",         "bench",             "byte_budget",   "chat_completions", "cli_test",     "cli_flags",     "cli_serve", "completions",    "downloads",
+        "gemini_api",        "generation_stream", "http_conn",     "http_head",        "launch",       "main",          "metrics",   "model_settings", "models_api",
+        "request_admission", "request_ingress",   "request_media", "request_policy",   "responses",    "responses_api", "server",    "server_test",    "settings_api",
+        "sleep_inhibit",     "status",            "stream_pump",   "version",          "vision_queue",
     } },
     .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .run_gib = 2, .weight = 24, .files = &.{
         "disk_placement",                "disk_placement_test",     "dsv41/dsv41_prefix_cache_test", "glm5/glm5_prefix_cache_test",

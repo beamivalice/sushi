@@ -213,7 +213,7 @@ pub fn parseLaunchArgs(
         } else if (std.mem.eql(u8, args[i], "--temp") and flag_value.follows(args, i)) {
             i += 1;
             out.temp_flag = flag_value.parseTemperature(args[i]) orelse {
-                log.err("--temp: expected a number of at least 0; got '{s}'\n", .{args[i]});
+                log.err("--temp: expected a number from 0 to 2; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
         } else if (std.mem.eql(u8, args[i], "--top-p") and flag_value.follows(args, i)) {
@@ -224,7 +224,10 @@ pub fn parseLaunchArgs(
             };
         } else if (std.mem.eql(u8, args[i], "--top-k") and flag_value.follows(args, i)) {
             i += 1;
-            out.top_k_flag = flagInt(u32, "--top-k", args[i], 0);
+            out.top_k_flag = flag_value.parseTopK(args[i]) orelse {
+                log.err("--top-k: expected a whole number from 0 to 1000; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
         } else if (std.mem.eql(u8, args[i], "--ctx-size") and flag_value.follows(args, i)) {
             i += 1;
             out.ctx_size = flagInt(u32, "--ctx-size", args[i], 0);
@@ -1017,4 +1020,38 @@ test "L-47: parseMaxConcurrent enforces 1..MAX_CONCURRENT_CAP so cap + 32 cannot
     try std.testing.expectError(error.AboveMax, parseMaxConcurrent("4294967295"));
     try std.testing.expectError(error.Invalid, parseMaxConcurrent("-1"));
     try std.testing.expectError(error.Invalid, parseMaxConcurrent("abc"));
+}
+
+test "R3A-10: CLI --temp and --top-k bounds match request_fields" {
+    const a = std.testing.allocator;
+    const request_fields = @import("request_fields.zig");
+
+    // Out-of-range values rejected by /v1/chat/completions are rejected by flag_value before launch.
+    try std.testing.expectEqual(@as(?f32, null), flag_value.parseTemperature("3.0"));
+    try std.testing.expectEqual(@as(?u32, null), flag_value.parseTopK("2000"));
+
+    // Maximum accepted CLI values pass request_fields.check(.chat, ...).
+    const args = [_][]const u8{ "sushi", "--model", "/tmp/m", "--prompt", "hi", "--temp", "2.0", "--top-k", "1000" };
+    var parsed = switch (parseLaunchArgs(a, std.testing.io, &args, 1)) {
+        .ok => |p| p,
+        else => return error.UnexpectedNonOk,
+    };
+    try validateAndFinalize(a, std.testing.io, &parsed, .{
+        .has_bench_run = false,
+        .has_run_model_dir = false,
+        .use_default_models_root = false,
+    });
+
+    const body = try cli_mod.buildPromptBody(a, parsed.prompt.?, parsed.run_opts.think, .{
+        .max_tokens = parsed.max_tokens,
+        .temperature = parsed.temperature(),
+        .top_p = parsed.top_p_flag orelse 1.0,
+        .top_k = parsed.top_k_flag orelse 0,
+    });
+    defer a.free(body);
+
+    var doc = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer doc.deinit();
+    var fault_buf: [256]u8 = undefined;
+    try std.testing.expect(request_fields.check(.chat, &fault_buf, doc.value.object) == .ok);
 }

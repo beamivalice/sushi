@@ -490,7 +490,9 @@ fn appendOpencodeInvocation(out: *std.ArrayList(u8), allocator: std.mem.Allocato
 /// window used before it compacts, which leaves `compactionReserve` free.
 pub fn grokCompactPercent(ctx: u64) u64 {
     if (ctx == 0) return 90;
-    return @max(50, (ctx - compactionReserve(ctx)) * 100 / ctx);
+    const reserve = compactionReserve(ctx);
+    if (ctx <= reserve) return 50;
+    return @max(50, @as(u64, @intCast(@as(u128, ctx - reserve) * 100 / ctx)));
 }
 
 fn appendTomlString(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
@@ -2079,4 +2081,23 @@ test "agy --think validates requested effort against model advertised efforts" {
     };
     try validateRequestedEffort(without_efforts, null);
     try t.expectError(error.UnsupportedReasoningEffort, validateRequestedEffort(without_efforts, "low"));
+}
+
+test "R3A-03: grokCompactPercent clamps small ctx below compactionReserve and avoids u64 overflow" {
+    try t.expectEqual(@as(u64, 50), grokCompactPercent(512));
+    try t.expectEqual(@as(u64, 50), grokCompactPercent(1024));
+    try t.expectEqual(@as(u64, 90), grokCompactPercent(0));
+    try t.expect(grokCompactPercent(std.math.maxInt(u64)) <= 100);
+
+    const a = t.allocator;
+    const entries = [_]Entry{.{
+        .id = "tiny-ctx",
+        .budget = budgetForContext(512),
+        .vision = false,
+        .loaded = true,
+    }};
+    const toml = try grokConfigToml(a, "http://127.0.0.1:8080/v1", "tiny-ctx", budgetForContext(512), &entries);
+    defer a.free(toml);
+    try t.expect(std.mem.indexOf(u8, toml, "auto_compact_threshold_percent = 50") != null);
+    try t.expect(std.mem.indexOf(u8, toml, "tiny-ctx") != null);
 }

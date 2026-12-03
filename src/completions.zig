@@ -55,8 +55,26 @@ const CompletionPrompt = union(enum) {
     missing,
 };
 
+fn parseCompletionTokenIds(allocator: std.mem.Allocator, items: []const std.json.Value, vocab_size: u32) !CompletionPrompt {
+    if (items.len == 0) return .{ .invalid = "'prompt' is empty" };
+    const ids = try allocator.alloc(u32, items.len);
+    for (items, ids) |item, *id| {
+        const tok_id = request_parse.exactInt(item) orelse {
+            allocator.free(ids);
+            return .{ .invalid = "'prompt' token ids must be integers inside the model's vocabulary" };
+        };
+        if (tok_id < 0 or tok_id >= vocab_size) {
+            allocator.free(ids);
+            return .{ .invalid = "'prompt' token ids must be integers inside the model's vocabulary" };
+        }
+        id.* = @intCast(tok_id);
+    }
+    return .{ .ids = ids };
+}
+
 /// `/v1/completions` `prompt`: a string or token ids (OpenAI's `int[]`, what lm-eval sends),
-/// either also as a one-item list. A real batch is a named 400, like `n`.
+/// either also as a one-item list (`string | string[] | int[] | int[][]`). Deeper nesting is
+/// rejected with `.invalid`; a real batch is a named 400, like `n`.
 fn parseCompletionPrompt(allocator: std.mem.Allocator, v: ?std.json.Value, vocab_size: u32) !CompletionPrompt {
     const val = v orelse return .missing;
     switch (val) {
@@ -64,23 +82,15 @@ fn parseCompletionPrompt(allocator: std.mem.Allocator, v: ?std.json.Value, vocab
         .string => |s| return .{ .text = s },
         .array => |arr| {
             if (arr.items.len == 0) return .{ .invalid = "'prompt' is empty" };
-            if (arr.items[0] == .string or arr.items[0] == .array) {
+            if (arr.items[0] == .string) {
                 if (arr.items.len > 1) return .{ .invalid = "batched prompts are not supported: send one prompt per request" };
-                return parseCompletionPrompt(allocator, arr.items[0], vocab_size);
+                return .{ .text = arr.items[0].string };
             }
-            const ids = try allocator.alloc(u32, arr.items.len);
-            for (arr.items, ids) |item, *id| {
-                const tok_id = request_parse.exactInt(item) orelse {
-                    allocator.free(ids);
-                    return .{ .invalid = "'prompt' token ids must be integers inside the model's vocabulary" };
-                };
-                if (tok_id < 0 or tok_id >= vocab_size) {
-                    allocator.free(ids);
-                    return .{ .invalid = "'prompt' token ids must be integers inside the model's vocabulary" };
-                }
-                id.* = @intCast(tok_id);
+            if (arr.items[0] == .array) {
+                if (arr.items.len > 1) return .{ .invalid = "batched prompts are not supported: send one prompt per request" };
+                return parseCompletionTokenIds(allocator, arr.items[0].array.items, vocab_size);
             }
-            return .{ .ids = ids };
+            return parseCompletionTokenIds(allocator, arr.items, vocab_size);
         },
         else => return .{ .invalid = "'prompt' must be a string or a list of token ids" },
     }
@@ -150,7 +160,7 @@ pub fn handleCompletions(
 
     // Spec-decode flags (mirror chat-completions). Logprobs requires full exact per-token logits, so disable spec decode.
     const top_logprobs: ?u32 = if (req.whole("logprobs")) |n| @intCast(n) else null;
-    if (!try request_ingress.checkMtpAllowed(allocator, stream, config, lm, req.flag("enable_mtp"))) return;
+    if (!try request_ingress.checkMtpAllowed(allocator, stream, config, lm, req.flag("enable_mtp"), false)) return;
     const spec_request = requestSpec(config, req, lm.dflash != null, lm.mtp != null, request_admission.nativeMeasuredMoeHead(lm));
     const enable_drafter = spec_request.drafter and top_logprobs == null;
     const allow_batch_mtp = spec_request.allow_batch_mtp;
@@ -1293,4 +1303,24 @@ test "POST /v1/completions with a prompt that tokenizes to nothing answers 400 b
     try t.expect(std.mem.startsWith(u8, buf[0..got], "HTTP/1.1 400 Bad Request\r\n"));
     try t.expect(std.mem.indexOf(u8, buf[0..got], "\"invalid_request_error\"") != null);
     try t.expect(std.mem.indexOf(u8, buf[0..got], generation_stream.EMPTY_PROMPT_MSG) != null);
+}
+
+test "R3A-09: parseCompletionPrompt rejects nested prompt arrays beyond one outer wrapper" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "[[\"hello\"]]",
+        "[[[[[\"hello\"]]]]]",
+        "[[[1,2,3]]]",
+        "[[[[[1,2,3]]]]]",
+        "[[]]",
+    }) |raw| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        const got = try parseCompletionPrompt(a, parsed.value, 100);
+        defer switch (got) {
+            .ids => |s| a.free(s),
+            else => {},
+        };
+        try std.testing.expect(got == .invalid);
+    }
 }

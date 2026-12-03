@@ -1585,6 +1585,10 @@ fn parseImageUrlContentResult(allocator: std.mem.Allocator, url: []const u8, vp:
             allocator.free(raw_buf);
             return .unreadable;
         }
+        if (raw_buf.len % 4 != 0) {
+            allocator.free(raw_buf);
+            return .unreadable;
+        }
         const n_pixels = raw_buf.len / 4;
         const per_channel = n_pixels / 3;
         const side = std.math.sqrt(per_channel);
@@ -2098,9 +2102,11 @@ fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp: ch
         const source_len: usize = @as(usize, src_h) * src_w * C;
         arch_media.normalizeChw(allocator, vp, chw, px[0..source_len], src_h, src_w, rh, rw, vp.tps) catch return null;
 
-        const pv_bytes = allocator.alloc(u8, n * feat * 4) catch return null;
-        const pv_f32 = @as([*]f32, @ptrCast(@alignCast(pv_bytes.ptr)))[0 .. n * feat];
+        const pv_f32 = allocator.alloc(f32, n * feat) catch return null;
+        defer allocator.free(pv_f32);
         vision_common.buildPixelValues(pv_f32, chw, C, rh, rw, vp.patch, vp.tps, vp.merge);
+        const pv_bytes = allocator.alloc(u8, n * feat * 4) catch return null;
+        @memcpy(pv_bytes, std.mem.sliceAsBytes(pv_f32));
         log.info("  Decoded {d}x{d} image → {s} grid {d}x{d} ({d} tokens, resized {d}x{d})\n", .{ src_w, src_h, @tagName(vp.mode), gh, gw, n / (@as(usize, vp.merge) * vp.merge), rw, rh });
         return .{ .pixels = pv_bytes, .width = rw, .height = rh, .grid_h = gh, .grid_w = gw };
     }
@@ -2108,7 +2114,6 @@ fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp: ch
     // Allocate float32 CHW output: [3, target, target]
     const out_size = 3 * target * target;
     const out_buf = allocator.alloc(u8, out_size * 4) catch return null;
-    const float_buf: [*]f32 = @ptrCast(@alignCast(out_buf.ptr));
 
     // Bilinear resize + HWC→CHW + rescale to [0,1]
     for (0..target) |ty| {
@@ -2125,9 +2130,12 @@ fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp: ch
             const dst_idx = ty * target + tx;
 
             // CHW: channel 0 (R), channel 1 (G), channel 2 (B)
-            float_buf[0 * target * target + dst_idx] = @as(f32, @floatFromInt(px[src_idx + 0])) / 255.0;
-            float_buf[1 * target * target + dst_idx] = @as(f32, @floatFromInt(px[src_idx + 1])) / 255.0;
-            float_buf[2 * target * target + dst_idx] = @as(f32, @floatFromInt(px[src_idx + 2])) / 255.0;
+            const r: f32 = @as(f32, @floatFromInt(px[src_idx + 0])) / 255.0;
+            const g: f32 = @as(f32, @floatFromInt(px[src_idx + 1])) / 255.0;
+            const b: f32 = @as(f32, @floatFromInt(px[src_idx + 2])) / 255.0;
+            @memcpy(out_buf[(0 * target * target + dst_idx) * 4 ..][0..4], std.mem.asBytes(&r));
+            @memcpy(out_buf[(1 * target * target + dst_idx) * 4 ..][0..4], std.mem.asBytes(&g));
+            @memcpy(out_buf[(2 * target * target + dst_idx) * 4 ..][0..4], std.mem.asBytes(&b));
         }
     }
 
@@ -2231,13 +2239,15 @@ fn normalizeRgbFramesToVideo(
     const pv_bytes = allocator.alloc(u8, total_bytes) catch return .unreadable;
     var ok = false;
     defer if (!ok) allocator.free(pv_bytes);
-    const pv_f32 = @as([*]f32, @ptrCast(@alignCast(pv_bytes.ptr)))[0..total_floats];
 
     if (direct_chw) {
+        const frame_f32 = allocator.alloc(f32, chw_len) catch return .unreadable;
+        defer allocator.free(frame_f32);
+        const frame_bytes = chw_len * 4;
         for (0..grid_t) |g| {
             const src = rgb_all[g * frame_rgb_len ..][0..frame_rgb_len];
-            const dst = pv_f32[g * chw_len ..][0..chw_len];
-            arch_media.normalizeChw(allocator, vp, dst, src, h, w, rh, rw, @intCast(n_frames)) catch return .unreadable;
+            arch_media.normalizeChw(allocator, vp, frame_f32, src, h, w, rh, rw, @intCast(n_frames)) catch return .unreadable;
+            @memcpy(pv_bytes[g * frame_bytes ..][0..frame_bytes], std.mem.sliceAsBytes(frame_f32));
         }
     } else {
         var group_bufs: [8]?[]f32 = @splat(null);
@@ -2245,6 +2255,10 @@ fn normalizeRgbFramesToVideo(
         for (0..vp.tps) |k| {
             group_bufs[k] = allocator.alloc(f32, chw_len) catch return .unreadable;
         }
+        const group_floats = n_per_group * feat;
+        const group_out = allocator.alloc(f32, group_floats) catch return .unreadable;
+        defer allocator.free(group_out);
+        const group_bytes = group_floats * 4;
         var group_frames: [8][]const f32 = undefined;
         for (0..grid_t) |g| {
             for (0..vp.tps) |k| {
@@ -2258,8 +2272,8 @@ fn normalizeRgbFramesToVideo(
                     group_frames[k] = group_frames[k - 1];
                 }
             }
-            const out_slice = pv_f32[g * n_per_group * feat ..][0 .. n_per_group * feat];
-            vision_common.buildPixelValuesVideo(out_slice, group_frames[0..vp.tps], C, rh, rw, vp.patch, vp.merge);
+            vision_common.buildPixelValuesVideo(group_out, group_frames[0..vp.tps], C, rh, rw, vp.patch, vp.merge);
+            @memcpy(pv_bytes[g * group_bytes ..][0..group_bytes], std.mem.sliceAsBytes(group_out));
         }
     }
 
@@ -2423,17 +2437,19 @@ fn decodeVideoUrlContentChecked(
     const pv_bytes = allocator.alloc(u8, total_bytes) catch return .unreadable;
     var ok = false;
     defer if (!ok) allocator.free(pv_bytes);
-    const pv_f32 = @as([*]f32, @ptrCast(@alignCast(pv_bytes.ptr)))[0..total_floats];
 
     if (direct_chw) {
+        const frame_f32 = allocator.alloc(f32, chw_len) catch return .unreadable;
+        defer allocator.free(frame_f32);
+        const frame_bytes = chw_len * 4;
         for (0..grid_t) |g| {
             const raw = decodeVideoFrameBase64(allocator, frame_urls[g]) orelse return .unreadable;
             defer allocator.free(raw);
             const rgb = decodeRgbOwned(allocator, raw) orelse return .unreadable;
             defer rgb.deinit(allocator);
             const source_len: usize = @as(usize, rgb.h) * rgb.w * C;
-            const dst = pv_f32[g * chw_len ..][0..chw_len];
-            arch_media.normalizeChw(allocator, vp, dst, rgb.rgb[0..source_len], rgb.h, rgb.w, rh, rw, @intCast(frame_urls.len)) catch return .unreadable;
+            arch_media.normalizeChw(allocator, vp, frame_f32, rgb.rgb[0..source_len], rgb.h, rgb.w, rh, rw, @intCast(frame_urls.len)) catch return .unreadable;
+            @memcpy(pv_bytes[g * frame_bytes ..][0..frame_bytes], std.mem.sliceAsBytes(frame_f32));
         }
     } else {
         var group_bufs: [8]?[]f32 = @splat(null);
@@ -2441,6 +2457,10 @@ fn decodeVideoUrlContentChecked(
         for (0..vp.tps) |k| {
             group_bufs[k] = allocator.alloc(f32, chw_len) catch return .unreadable;
         }
+        const group_floats = n_per_group * feat;
+        const group_out = allocator.alloc(f32, group_floats) catch return .unreadable;
+        defer allocator.free(group_out);
+        const group_bytes = group_floats * 4;
 
         var group_frames: [8][]const f32 = undefined;
         var g: usize = 0;
@@ -2462,8 +2482,8 @@ fn decodeVideoUrlContentChecked(
                     group_frames[k] = group_frames[k - 1];
                 }
             }
-            const out_slice = pv_f32[g * n_per_group * feat ..][0 .. n_per_group * feat];
-            vision_common.buildPixelValuesVideo(out_slice, group_frames[0..vp.tps], C, rh, rw, vp.patch, vp.merge);
+            vision_common.buildPixelValuesVideo(group_out, group_frames[0..vp.tps], C, rh, rw, vp.patch, vp.merge);
+            @memcpy(pv_bytes[g * group_bytes ..][0..group_bytes], std.mem.sliceAsBytes(group_out));
         }
     }
 
@@ -3858,6 +3878,126 @@ test "H3-01/H3-03/H3-06: video container working-set bound, extraction deadline 
         try std.testing.expect(wire.media.refusal() == null);
         try std.testing.expectEqual(@as(usize, 1), wire.messages.items[0].videos.?.len);
         try std.testing.expectEqual(@as(u32, 1), wire.messages.items[0].videos.?[0].grid_t);
+    }
+}
+
+test "R3A-02: image and video pixel decoders do not alignCast 1-byte-aligned buffers" {
+    const test_png_1x1 =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+    const OddU8Allocator = struct {
+        backing: std.mem.Allocator,
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (alignment == .@"1") {
+                const raw = self.backing.rawAlloc(len + 1, .@"1", ret_addr) orelse return null;
+                return raw + 1;
+            }
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+            return false;
+        }
+        fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+            return null;
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (alignment == .@"1") {
+                const base: [*]u8 = memory.ptr - 1;
+                self.backing.rawFree(base[0 .. memory.len + 1], .@"1", ret_addr);
+                return;
+            }
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    // Gemma image decode with shifted FixedBufferAllocator.
+    {
+        const backing = try std.testing.allocator.alloc(u8, 16 * 1024 * 1024);
+        defer std.testing.allocator.free(backing);
+        var fba = std.heap.FixedBufferAllocator.init(backing);
+        const a = fba.allocator();
+        _ = try a.alloc(u8, 1);
+        const vp: chat_mod.VisionPreproc = .{ .mode = .gemma };
+        const img = parseImageUrlContent(a, test_png_1x1, vp) orelse return error.DecodeFailed;
+        try std.testing.expect(img.width > 0 and img.height > 0);
+    }
+
+    // Qwen image decode with odd-address 1-byte-aligned allocator.
+    {
+        var odd = OddU8Allocator{ .backing = std.testing.allocator };
+        const a = odd.allocator();
+        const vp: chat_mod.VisionPreproc = .{ .mode = .qwen, .patch = 16, .merge = 2, .tps = 2 };
+        const img = parseImageUrlContent(a, test_png_1x1, vp) orelse return error.DecodeFailed;
+        defer a.free(img.pixels);
+        try std.testing.expect(img.width > 0 and img.height > 0);
+    }
+
+    // Video frame URL decode (`decodeVideoUrlContentChecked`) with shifted FixedBufferAllocator.
+    {
+        const backing = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
+        defer std.testing.allocator.free(backing);
+        var fba = std.heap.FixedBufferAllocator.init(backing);
+        const a = fba.allocator();
+        _ = try a.alloc(u8, 1);
+        var list = std.ArrayList(chat_mod.VideoData).empty;
+        const frames = [_][]const u8{ test_png_1x1, test_png_1x1 };
+        const vp: chat_mod.VisionPreproc = .{ .mode = .qwen, .patch = 16, .merge = 2, .tps = 2 };
+        try std.testing.expect(appendVideoUrlContent(a, &list, &frames, vp));
+        try std.testing.expectEqual(@as(usize, 1), list.items.len);
+    }
+
+    // Raw RGB frame normalization (`normalizeRgbFramesToVideo`) with odd-address 1-byte-aligned allocator.
+    {
+        var odd = OddU8Allocator{ .backing = std.testing.allocator };
+        const a = odd.allocator();
+        const rgb: [2 * 2 * 2 * 3]u8 = @splat(128);
+        const vp: chat_mod.VisionPreproc = .{ .mode = .qwen, .patch = 16, .merge = 2, .tps = 2 };
+        const out = normalizeRgbFramesToVideo(a, &rgb, 2, 2, 2, vp, MAX_VIDEO_OUTPUT_PIXELS);
+        switch (out) {
+            .ok => |res| {
+                defer a.free(res.video.pixels);
+                try std.testing.expect(res.video.pixels.len > 0);
+            },
+            else => return error.DecodeFailed,
+        }
+    }
+}
+
+test "R3A-07: x-mlx-pixels rejects non-multiple-of-4 trailing bytes" {
+    const a = std.testing.allocator;
+    const vp: chat_mod.VisionPreproc = .{ .mode = .gemma };
+
+    // 13 bytes = 3 f32 values (1x1x3 CHW) + 1 trailing corrupt byte -> must be rejected.
+    {
+        const raw: [13]u8 = @splat(0);
+        const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
+        defer a.free(b64);
+        _ = std.base64.standard.Encoder.encode(b64, &raw);
+        const url = try std.fmt.allocPrint(a, "data:image/x-mlx-pixels;base64,{s}", .{b64});
+        defer a.free(url);
+        const got = parseImageUrlContent(a, url, vp);
+        defer if (got) |img| a.free(img.pixels);
+        try std.testing.expect(got == null);
+    }
+
+    // Exact 12 bytes (1x1x3 f32 CHW) -> accepted.
+    {
+        const raw: [12]u8 = @splat(0);
+        const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
+        defer a.free(b64);
+        _ = std.base64.standard.Encoder.encode(b64, &raw);
+        const url = try std.fmt.allocPrint(a, "data:image/x-mlx-pixels;base64,{s}", .{b64});
+        defer a.free(url);
+        const got = parseImageUrlContent(a, url, vp) orelse return error.ExpectedValidPixels;
+        defer a.free(got.pixels);
+        try std.testing.expectEqual(@as(u32, 1), got.width);
+        try std.testing.expectEqual(@as(u32, 1), got.height);
+        try std.testing.expectEqual(@as(usize, 12), got.pixels.len);
     }
 }
 

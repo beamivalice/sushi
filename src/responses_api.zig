@@ -1119,7 +1119,7 @@ fn handleResponsesInner(
         req_id,
     });
 
-    if (!try request_ingress.checkMtpAllowed(allocator, stream, config, lm, req.flag("enable_mtp"))) return;
+    if (!try request_ingress.checkMtpAllowed(allocator, stream, config, lm, req.flag("enable_mtp"), false)) return;
     var armed: request_ingress.ArmedRequest = .{};
     defer armed.deinit(allocator);
     if (!try request_ingress.admitAndArm(allocator, stream, .{
@@ -1363,10 +1363,12 @@ fn renderResponsesReasoningEcho(allocator: std.mem.Allocator, root: std.json.Obj
     if (root.get("reasoning")) |rv| if (rv == .object) {
         if (rv.object.get("effort")) |ev| if (ev == .string) {
             const s = ev.string;
-            const valid = std.mem.eql(u8, s, "minimal") or
+            const valid = std.mem.eql(u8, s, "none") or
+                std.mem.eql(u8, s, "minimal") or
                 std.mem.eql(u8, s, "low") or
                 std.mem.eql(u8, s, "medium") or
-                std.mem.eql(u8, s, "high");
+                std.mem.eql(u8, s, "high") or
+                std.mem.eql(u8, s, "xhigh");
             if (valid) {
                 effort_str = std.fmt.bufPrint(&effort_buf, "\"{s}\"", .{s}) catch "null";
             }
@@ -1535,16 +1537,12 @@ fn buildResponsesEnvelope(
     try buf.appendSlice(allocator, ",\"text\":");
     try buf.appendSlice(allocator, echo.text_json);
 
-    try buf.appendSlice(allocator, ",\"top_p\":");
-    try buf.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, "{d}", .{echo.top_p}));
-    try buf.appendSlice(allocator, ",\"presence_penalty\":");
-    try buf.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, "{d}", .{echo.presence_penalty}));
-    try buf.appendSlice(allocator, ",\"frequency_penalty\":");
-    try buf.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, "{d}", .{echo.frequency_penalty}));
+    try buf.print(allocator, ",\"top_p\":{d}", .{echo.top_p});
+    try buf.print(allocator, ",\"presence_penalty\":{d}", .{echo.presence_penalty});
+    try buf.print(allocator, ",\"frequency_penalty\":{d}", .{echo.frequency_penalty});
     try buf.appendSlice(allocator, ",\"top_logprobs\":");
     try buf.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, "{d}", .{echo.top_logprobs}));
-    try buf.appendSlice(allocator, ",\"temperature\":");
-    try buf.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, "{d}", .{echo.temperature}));
+    try buf.print(allocator, ",\"temperature\":{d}", .{echo.temperature});
 
     try buf.appendSlice(allocator, ",\"reasoning\":");
     try buf.appendSlice(allocator, echo.reasoning_json);
@@ -5275,5 +5273,49 @@ test "M-56: handleResponses returns 400 when tool_choice forces a tool with no t
             try out.appendSlice(a, buf[0..@intCast(n)]);
         }
         try testing.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 400 Bad Request\r\n"));
+    }
+}
+
+test "R3A-01: buildResponsesEnvelope formats valid tiny and subnormal floats without NoSpaceLeft" {
+    const a = testing.allocator;
+    for ([_][]const u8{
+        "{\"model\":\"m\",\"input\":\"hi\",\"temperature\":1e-35,\"top_p\":1e-35,\"presence_penalty\":-1e-35,\"frequency_penalty\":1e-35}",
+        "{\"model\":\"m\",\"input\":\"hi\",\"temperature\":1.4e-45,\"top_p\":1.4e-45,\"presence_penalty\":-1.4e-45,\"frequency_penalty\":1.4e-45}",
+    }) |req_body| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, req_body, .{});
+        defer parsed.deinit();
+        var fault_buf: [256]u8 = undefined;
+        const checked = switch (request_fields.check(.responses, &fault_buf, parsed.value.object)) {
+            .ok => |c| c,
+            .fault => return error.UnexpectedFault,
+        };
+        const echo: ResponseEcho = .{
+            .temperature = checked.number("temperature").?,
+            .top_p = checked.number("top_p").?,
+            .presence_penalty = checked.additivePenalty("presence_penalty"),
+            .frequency_penalty = checked.additivePenalty("frequency_penalty"),
+        };
+        const envelope = try buildResponsesEnvelope(testing.io, a, "\"resp_1\"", "\"m\"", "in_progress", "[]", null, false, null, false, false, null, null, echo, 0, 0, 0, 0);
+        defer a.free(envelope);
+        var out = try std.json.parseFromSlice(std.json.Value, a, envelope, .{});
+        defer out.deinit();
+        try testing.expect(out.value == .object);
+    }
+}
+
+test "R3A-08: renderResponsesReasoningEcho preserves none and xhigh effort words" {
+    const a = testing.allocator;
+    for ([_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh" }) |word| {
+        const body = try std.fmt.allocPrint(a, "{{\"reasoning\":{{\"effort\":\"{s}\"}}}}", .{word});
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const echoed = try renderResponsesReasoningEcho(a, parsed.value.object);
+        defer a.free(echoed);
+        var out = try std.json.parseFromSlice(std.json.Value, a, echoed, .{});
+        defer out.deinit();
+        const eff = out.value.object.get("effort") orelse return error.MissingEffort;
+        try testing.expect(eff == .string);
+        try testing.expectEqualStrings(word, eff.string);
     }
 }

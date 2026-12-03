@@ -294,7 +294,7 @@ pub fn handleChatCompletions(
 
     const kv_quant_override = request_parse.parseKvQuantOverride(root);
 
-    if (!try request_ingress.checkMtpAllowed(allocator, stream, config, lm, req.flag("enable_mtp"))) return;
+    if (!try request_ingress.checkMtpAllowed(allocator, stream, config, lm, req.flag("enable_mtp"), false)) return;
     const spec_flags = request_ingress.resolveSpecFlags(config, lm, req.flag("enable_drafter"), req.flag("enable_mtp"), req.flag("enable_batch_mtp"));
 
     // Log the request

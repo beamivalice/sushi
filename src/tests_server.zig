@@ -37,6 +37,7 @@ test {
     _ = @import("chat_completions.zig");
     _ = @import("cli_test.zig");
     _ = @import("cli_flags.zig");
+    _ = @import("cli_serve.zig");
     _ = @import("completions.zig");
     _ = @import("downloads.zig");
     _ = @import("gemini_api.zig");

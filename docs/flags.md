@@ -93,9 +93,9 @@ The map is the code's: every argument the parsers accept, at `main` 488b7573 les
 | flag | default → effect | who | documented | recommendation |
 |---|---|---|---|---|
 | `--max-tokens` | at least 1; `100` offline; serve: default for requests that omit it, else the model's `max_tokens` setting, else the architecture's (DeepSeek-V4.1: 256,000), else 32768 (main.zig:442) | operator | help, usage; 9 tests | keep |
-| `--temp` | at least 0; `0` offline; serve: default temperature before `generation_config.json` (main.zig:446) | operator | help, usage; 2 tests | keep |
+| `--temp` | 0 to 2; `0` offline; serve: default temperature before `generation_config.json` (main.zig:446) | operator | help, usage; 2 tests | keep |
 | `--top-p` | above 0, at most 1; model config → serve default for requests that omit it (main.zig:452) | operator | help; 1 test | keep |
-| `--top-k` | model config → serve default for requests that omit it (main.zig:458) | operator | help; 1 test | keep |
+| `--top-k` | 0 to 1000; model config → serve default for requests that omit it (main.zig:458) | operator | help; 1 test | keep |
 | `--preserve-thinking` | template default → keep every turn's thinking, `on` or `off`; also in settings (main.zig:599) | user | help, usage; 0 tests (settings test) | keep |
 
 ## Looped reasoning
