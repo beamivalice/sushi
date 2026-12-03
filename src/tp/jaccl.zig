@@ -72,6 +72,7 @@ pub fn reduceCopySlice(comptime dt: DType, src_bytes: []const u8, dst_bytes: []u
 
 pub fn reduceAddSlice(comptime dt: DType, src_bytes: []const u8, dst_bytes: []u8) void {
     if (src_bytes.len < dt.elemBytes()) return;
+    std.debug.assert(dst_bytes.len >= src_bytes.len);
     switch (dt) {
         .f32 => {
             const s: [*]const f32 = @ptrCast(@alignCast(src_bytes.ptr));
@@ -97,13 +98,14 @@ pub fn reduceAddSlice(comptime dt: DType, src_bytes: []const u8, dst_bytes: []u8
             for (0..n) |i| d[i] = @floatCast(@as(f32, d[i]) + @as(f32, s[i]));
         },
         .u8 => {
-            for (src_bytes, dst_bytes) |s, *d| d.* +%= s;
+            for (src_bytes, dst_bytes[0..src_bytes.len]) |s, *d| d.* +%= s;
         },
     }
 }
 
 pub fn reduceAddTwoSlice(comptime dt: DType, a_bytes: []const u8, b_bytes: []const u8, dst_bytes: []u8) void {
     if (a_bytes.len < dt.elemBytes()) return;
+    std.debug.assert(b_bytes.len >= a_bytes.len and dst_bytes.len >= a_bytes.len);
     switch (dt) {
         .f32 => {
             const a: [*]const f32 = @ptrCast(@alignCast(a_bytes.ptr));
@@ -140,7 +142,7 @@ pub fn reduceAddTwoSlice(comptime dt: DType, a_bytes: []const u8, b_bytes: []con
             for (0..n) |i| d[i] = @floatCast(@as(f32, a[i]) + @as(f32, b[i]));
         },
         .u8 => {
-            for (a_bytes, b_bytes, dst_bytes) |a, b, *d| d.* = a +% b;
+            for (a_bytes, b_bytes[0..a_bytes.len], dst_bytes[0..a_bytes.len]) |a, b, *d| d.* = a +% b;
         },
     }
 }
@@ -515,6 +517,7 @@ pub const TcpSideChannel = struct {
         timeout_ms: i64,
         opts: ConnectOptions,
     ) !TcpSideChannel {
+        if (size < 2 or size > MAX_PEERS or rank >= size) return error.JacclInvalidRank;
         const hp = try parseHostPort(allocator, coord_addr);
         defer allocator.free(hp.ip_z);
 
@@ -3883,4 +3886,23 @@ test "jaccl: M-30 loopback TcpSideChannel startup Handshake passes on match and 
     try t.expectError(error.SushiTpConfigMismatch, rpc.exchangeHandshake(rpc.Channel.from(TcpSideChannel, &sc0_bad), rpc.Handshake.init(0, 2, cfg_a)));
     th2.join();
     try t.expectEqual(@as(?anyerror, error.SushiTpConfigMismatch), p2.err);
+}
+
+test "jaccl: R3W-12 TcpSideChannel validates rank/size and u8 reduce slices accept larger dst" {
+    const t = std.testing;
+    try t.expectError(error.JacclInvalidRank, TcpSideChannel.initWithOptions(t.allocator, 0, 0, "127.0.0.1:0", 100, .{}));
+    try t.expectError(error.JacclInvalidRank, TcpSideChannel.initWithOptions(t.allocator, 0, 1, "127.0.0.1:0", 100, .{}));
+    try t.expectError(error.JacclInvalidRank, TcpSideChannel.initWithOptions(t.allocator, 0, MAX_PEERS + 1, "127.0.0.1:0", 100, .{}));
+    try t.expectError(error.JacclInvalidRank, TcpSideChannel.initWithOptions(t.allocator, 2, 2, "127.0.0.1:0", 100, .{}));
+
+    const src = [_]u8{ 1, 2, 3, 4 };
+    var dst = [_]u8{ 10, 20, 30, 40, 50, 60, 70, 80 };
+    reduceAddSlice(.u8, &src, &dst);
+    try t.expectEqualSlices(u8, &.{ 11, 22, 33, 44, 50, 60, 70, 80 }, &dst);
+
+    const a = [_]u8{ 1, 2, 3, 4 };
+    const b = [_]u8{ 5, 6, 7, 8 };
+    var dst2 = [_]u8{ 0, 0, 0, 0, 99, 99, 99, 99 };
+    reduceAddTwoSlice(.u8, &a, &b, &dst2);
+    try t.expectEqualSlices(u8, &.{ 6, 8, 10, 12, 99, 99, 99, 99 }, &dst2);
 }

@@ -121,15 +121,44 @@ const checks = async function () {
     assert(quoteHost.querySelectorAll('blockquote').length >= 1 && quoteHost.querySelectorAll('blockquote').length <= 32, 'deep blockquote is depth-capped');
     assert(quoteHost.textContent.includes('deep'), 'deep blockquote text survived');
   });
+  await test('R3W-01: renderMarkdown stays linear on unclosed TeX, brackets, and trailing URL parens', () => {
+    for (const [label, input] of [
+      ['40k unclosed \\[', '\\['.repeat(40000)],
+      ['40k unclosed [', '['.repeat(40000)],
+      ['10k trailing URL )', 'https://example.com/' + ')'.repeat(10000)],
+    ]) {
+      const t0 = performance.now();
+      renderMarkdown(input);
+      const ms = performance.now() - t0;
+      assert(ms <= 100, `${label} took ${ms.toFixed(1)}ms (> 100ms)`);
+    }
+    const valid = el('div');
+    valid.appendChild(renderMarkdown('$$a * b$$ and \\(c * d\\) and \\[e * f\\] and (https://en.wikipedia.org/wiki/Foo_(bar))'));
+    assert(!valid.querySelector('em'), 'TeX stars stayed literal');
+    assert(valid.querySelector('a')?.href === 'https://en.wikipedia.org/wiki/Foo_(bar)', 'balanced paren URL preserved');
+  });
+  await test('R3W-06: escaped chars in link and image URLs unmask cleanly while blocking XSS schemes', async () => {
+    const host = el('div');
+    host.appendChild(renderMarkdown('[C#](https://en.wikipedia.org/wiki/C\\_sharp\\-v1\\.0) ![pic](https://example.com/my\\_pic.png)'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const link = host.querySelector('a:not(.image-source)');
+    assert(link?.href === 'https://en.wikipedia.org/wiki/C_sharp-v1.0', `unexpected href: ${link?.href}`);
+    assert(lastImageUrl === 'https://example.com/my_pic.png', `unexpected view_image url: ${lastImageUrl}`);
+    const xss = el('div');
+    xss.appendChild(renderMarkdown('[a](javascript:alert(1)) [b](java\\-script:alert(1)) [c](data:text/html,hi) [d](vbscript:msgbox(1)) ![e](javascript:alert(1))'));
+    assert(!xss.querySelector('a') && !xss.querySelector('img'), 'unsafe URL schemes blocked');
+  });
   document.title = failures ? `${failures} FAILED` : 'All renderer checks passed';
   results.prepend(el('h2', null, document.title));
 };
 const stubs = `let imageRequests = 0;
 let flakyFailed = false;
+let lastImageUrl = '';
 function copyText() {}
 async function callResearchTools(body) {
   const url = body.name === 'view_image' ? JSON.parse(body.arguments).path_or_url : '';
-  if (body.name !== 'view_image' || !/^https:\\/\\/example\\.com\\/(photo|flaky|bulk-\\d+)\\.png$/.test(url)) throw new Error('Unexpected image request');
+  lastImageUrl = url;
+  if (body.name !== 'view_image' || !/^https:\\/\\/example\\.com\\/(photo|flaky|my_pic|bulk-\\d+)\\.png$/.test(url)) throw new Error('Unexpected image request');
   imageRequests++;
   if (url === 'https://example.com/flaky.png' && !flakyFailed) { flakyFailed = true; throw new Error('Transient failure'); }
   return { image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=' };

@@ -169,16 +169,26 @@
   function push(k, v) { series[k].push(v); }
   // Appends the server samples newer than the last one seen; returns the latest decode and prefill rates (tok/s).
   function ingestHistory(samples, fields) {
-    if (fields) for (const k in HIST) { const i = fields.indexOf(HIST_FIELD[k]); if (i >= 0) HIST[k] = i; }
+    if (fields) {
+      let changed = false;
+      for (const k in HIST) {
+        const i = fields.indexOf(HIST_FIELD[k]);
+        if (HIST[k] !== i) { HIST[k] = i; changed = true; }
+      }
+      if (changed) histPrev = null;
+    }
+    const at = (r, k) => (HIST[k] >= 0 ? r[HIST[k]] : 0) || 0;
     let rates = lastRates;
     for (const r of samples) {
-      if (r[HIST.t] <= lastHistT) continue;
-      const { gen: g, pre: p } = historyRates(histPrev, r, GAP_MS);
-      push('t', r[HIST.t]); push('gen', g); push('pre', p);
-      push('run', r[HIST.run]); push('rep', Math.max(0, r[HIST.run] - r[HIST.pref])); push('wait', r[HIST.wait]); push('pref', r[HIST.pref]); push('batch', r[HIST.batch]);
-      push('gpu', r[HIST.gpu]); push('mem', r[HIST.mem] / 1024); push('act', gib(r[HIST.act])); push('cache', gib(r[HIST.cache])); push('other', Math.max(0, r[HIST.mem] / 1024 - gib(r[HIST.act]) - gib(r[HIST.cache]))); push('mhz', r[HIST.mhz] || 0);
-      if (r[HIST.run] + r[HIST.wait] > 0) lively = true;
-      lastHistT = r[HIST.t]; histPrev = r; rates = { gen: g, pre: p };
+      const t = at(r, 't');
+      if (!(t > lastHistT)) continue;
+      const { gen: g, pre: p } = historyRates(histPrev, r, GAP_MS, HIST);
+      const run = at(r, 'run'), pref = at(r, 'pref'), wait = at(r, 'wait'), mem = at(r, 'mem') / 1024, act = gib(at(r, 'act')), cache = gib(at(r, 'cache'));
+      push('t', t); push('gen', g); push('pre', p);
+      push('run', run); push('rep', Math.max(0, run - pref)); push('wait', wait); push('pref', pref); push('batch', at(r, 'batch'));
+      push('gpu', at(r, 'gpu')); push('mem', mem); push('act', act); push('cache', cache); push('other', Math.max(0, mem - act - cache)); push('mhz', at(r, 'mhz'));
+      if (run + wait > 0) lively = true;
+      lastHistT = t; histPrev = r; rates = { gen: g, pre: p };
     }
     return rates;
   }
@@ -589,7 +599,8 @@
       readAnchors.set(id, anchor);
       const c = carriedRead(anchor, now), cache = c.cache, read = c.processed;
       const work = total - cache;
-      return ` <span class="pbar" data-phase="progress" data-done="${read}" data-exp="${total}"><span class="pbar-track"><span class="pbar-fill" style="width:${(work > 0 ? 100 * (read - cache) / work : 100).toFixed(1)}%"></span></span><span class="pbar-left">${readMeterText(reported, c)}</span></span>`;
+      const pct = work > 0 ? Math.max(0, Math.min(100, 100 * (read - cache) / work)) : 100;
+      return ` <span class="pbar" data-phase="progress" data-done="${read}" data-exp="${total}"><span class="pbar-track"><span class="pbar-fill" style="width:${pct.toFixed(1)}%"></span></span><span class="pbar-left">${readMeterText(reported, c)}</span></span>`;
     };
     const tb = $('sessions');
     if (!rows.length) { setHtml(tb, '<tr><td colspan="11" class="empty">No requests running and no saved conversations.</td></tr>'); lastGen.clear(); refreshPhaseTip(); return; }
@@ -656,9 +667,11 @@
   const setWidth = (el, pct) => { const w = pct + '%'; if (el.style.width !== w) el.style.width = w; };
   // The memory the Memory chart and tile measure against: the machine's, or what sushi can reach on a server that does not say.
   function memCeiling() {
-    if (serverInfo.total) return { gib: gib(serverInfo.total), machine: true };
+    if (serverInfo.total > 0) return { gib: gib(serverInfo.total), machine: true };
+    if (serverInfo.free == null) return null;
     const used = (lastData?.d.gauges?.memory_mb || 0) / 1024;
-    return serverInfo.free != null ? { gib: used + gib(serverInfo.free), machine: false } : null;
+    const totalGib = used + gib(serverInfo.free);
+    return Number.isFinite(totalGib) && totalGib > 0 ? { gib: totalGib, machine: false } : null;
   }
   const UNREACHABLE = 'server unreachable';
   function offlineTile(id) { setValue($(id), '-', ''); put($(id + '-s'), UNREACHABLE); putClass($(id + '-s'), 's'); }
@@ -724,7 +737,7 @@
 
     const used = (g.memory_mb || 0) / 1024, ceil = memCeiling();
     setValue($('cm-mem'), fmt(used, 1) + (ceil ? ' / ' + fmt(ceil.gib, 0) : ''), 'GiB');
-    setWidth($('cm-mem-bar'), ceil ? Math.min(100, 100 * used / ceil.gib) : 0);
+    setWidth($('cm-mem-bar'), ceil && ceil.gib > 0 ? Math.min(100, Math.max(0, 100 * used / ceil.gib)) : 0);
     put($('cm-mem-s'), serverInfo.free != null ? bytes(serverInfo.free) + ' available' : 'in use by sushi');
 
     const { ssd, cap, entries, known, volume } = cacheTiers();
@@ -781,15 +794,16 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, hgt);
     const padL = 40, padR = 8, padT = 8, padB = 18;
     const win = windowMs();
-    const name = `${CHART_NAME[id]}, last ${span(win / 1000)}: scale up to ${axis(max, opts.dec, opts.plain)}${opts.unit || ''}`;
+    const safeMax = Number.isFinite(max) && max > 0 ? max : 1;
+    const name = `${CHART_NAME[id]}, last ${span(win / 1000)}: scale up to ${axis(safeMax, opts.dec, opts.plain)}${opts.unit || ''}`;
     if (cv.getAttribute('aria-label') !== name) cv.setAttribute('aria-label', name);
     // The scale eases to a new top: the gridlines keep their round values and move with it.
-    const top = eased(id, max), tEnd = opts.tEnd, tStart = tEnd - win;
+    const rawTop = eased(id, safeMax), top = Number.isFinite(rawTop) && rawTop > 0 ? rawTop : safeMax, tEnd = opts.tEnd, tStart = tEnd - win;
     const X = tm => padL + (w - padL - padR) * (tm - tStart) / win, Y = v => padT + (hgt - padT - padB) * (1 - v / top);
     ctx.font = '11px ui-sans-serif, system-ui, sans-serif'; ctx.fillStyle = css('--chart-axis'); ctx.strokeStyle = css('--chart-grid'); ctx.lineWidth = 1;
-    const lines = opts.step ? Math.round(max / opts.step) : 4;
+    const lines = opts.step > 0 ? Math.max(1, Math.round(safeMax / opts.step)) : 4;
     for (let i = 0; i <= lines; i++) {
-      const v = max * i / lines, y = Math.round(Y(v)) + .5;
+      const v = safeMax * i / lines, y = Math.round(Y(v)) + .5;
       if (y < padT - 1) continue;
       ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
       ctx.textAlign = 'right'; ctx.textBaseline = 'middle'; ctx.fillText(axis(v, opts.dec, opts.plain) + (opts.unit || ''), padL - 6, y);
@@ -843,7 +857,7 @@
     if (opts.stack) { let below = null; for (const [k] of lines) if (!opts.over?.includes(k)) { under[k] = below; plot[k] = below ? data[k].map((v, i) => v + below[i]) : data[k]; below = plot[k]; } }
     let max = opts.exact ? opts.max : opts.max || 0;
     if (!opts.max || opts.exact) for (const [k] of lines) for (const v of plot[k]) if (v > max) max = v;
-    if (opts.count) { const step = countStep(max); max = step * Math.max(1, Math.ceil(max / step)); opts = { ...opts, step }; } else if (!opts.exact) max = niceMax(max || (opts.empty ? 100 : 1));
+    if (opts.count) { const step = countStep(max); max = step * Math.max(1, Math.ceil((max > 0 ? max : 0) / step)); opts = { ...opts, step }; } else if (!opts.exact || !(max > 0)) max = niceMax(max || (opts.empty ? 100 : 1));
     const f = frame(id, max, opts), { cv, ctx, w, hgt, padL, padR, padT, padB, X, Y } = f;
     charts[id] = { xs: t.filter((_, i) => !opts.gapZero || lines.some(([k]) => series[k][i] > 0)).map(X), y: (padT + hgt - padB) / 2 };
     if (opts.ceiling) {
@@ -1014,8 +1028,19 @@
     if ($('c-gpuc-k').hidden !== !clockMax) $('c-gpuc-k').hidden = !clockMax;
   }
   // Whole-number gridlines for a count: a step of 1, 2, 5, 10, 20, 50 ... with at most four of them.
-  function countStep(max) { for (let i = 0; ; i++) { const step = [1, 2, 5][i % 3] * 10 ** Math.floor(i / 3); if (Math.ceil(max / step) <= 4) return step; } }
-  function niceMax(v) { const p = Math.pow(10, Math.floor(Math.log10(v))), m = v / p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p; }
+  function countStep(max) {
+    if (!Number.isFinite(max) || max <= 0) return 1;
+    for (let i = 0; ; i++) {
+      const step = [1, 2, 5][i % 3] * 10 ** Math.floor(i / 3);
+      if (!Number.isFinite(step)) return max;
+      if (Math.ceil(max / step) <= 4) return step;
+    }
+  }
+  function niceMax(v) {
+    if (!Number.isFinite(v) || v <= 0) return 1;
+    const p = Math.pow(10, Math.floor(Math.log10(v))), m = v / p;
+    return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p;
+  }
   // The fewest decimals, up to three, that print a gridline's value exactly: 1.875k, not 1.9k.
   const places = x => [0, 1, 2].find(d => Math.abs(x * 10 ** d - Math.round(x * 10 ** d)) < 1e-6) ?? 3;
   function axis(v, dec, plain) { return v >= 1000 && !plain ? fmt(v / 1000, places(v / 1000)) + 'k' : fmt(v, dec ?? places(v)); }
@@ -1161,13 +1186,14 @@
   const SERVER_EVERY = 15000;
   const MIN_GAP = 2000; // ms: sushi's gauge sampler period
   var serverInfo = {};
-  let propsAt = 0, polling = false;
+  let propsAt = 0, polling = false, propsGen = 0;
   const modelProps = new Map(); // model id -> props JSON, 'pending' or 'error'
   let modelList = [];
 
   async function pollServer() {
     if (paused || polling || !dashActive || document.hidden || Date.now() - propsAt < SERVER_EVERY || Date.now() - lastServerAt < MIN_GAP) return;
     propsAt = lastServerAt = Date.now(); polling = true;
+    const gen = propsGen;
     try {
       const ready = modelList.filter(m => m.state === 'ready');
       for (const id of modelProps.keys()) if (!ready.some(m => m.id === id)) modelProps.delete(id);
@@ -1177,23 +1203,37 @@
       await Promise.all([
         ...ready.map(m => api('/props?model=' + encodeURIComponent(m.id))
           .then(x => x.ok ? x.json() : 'error').catch(() => 'error')
-          .then(p => { modelProps.set(m.id, p); })),
-        serverProps && serverProps.then(p => p && renderServer(p)),
+          .then(p => {
+            if (gen !== propsGen || !modelList.some(x => x.state === 'ready' && x.id === m.id)) return;
+            modelProps.set(m.id, p);
+          })),
+        serverProps && serverProps.then(p => { if (p && gen === propsGen) renderServer(p); }),
       ]);
+      if (gen !== propsGen) return;
       renderCompact();
       if (lastData && !feedOffline) renderCards(lastData.d, lastData.writes, lastData.experts);
-      const first = ready.map(m => modelProps.get(m.id)).find(p => p && typeof p === 'object');
+      const first = ready.filter(m => modelList.some(x => x.state === 'ready' && x.id === m.id)).map(m => modelProps.get(m.id)).find(p => p && typeof p === 'object');
       if (first) renderServer(first);
     } catch { /* the metrics poll already reports connection problems */ }
-    finally { polling = false; }
+    finally {
+      polling = false;
+      if (gen !== propsGen) pollServer();
+    }
   }
   // The strip reads the shared model list; a change in what is loaded refreshes the per-model figures at once, past the
   // minimum gap (the poll that ran before the list arrived must not hold back the first read of a loaded model).
   let readySig = '';
   function syncModels() {
     modelList = modelStore.list; modelsKnown = modelStore.online === true;
-    const sig = modelList.filter(m => m.state === 'ready').map(m => m.id).join();
-    if (sig !== readySig) { readySig = sig; propsAt = lastServerAt = 0; }
+    const readyIds = modelList.filter(m => m.state === 'ready').map(m => m.id);
+    const sig = readyIds.join('\0');
+    if (sig !== readySig) {
+      readySig = sig;
+      propsGen += 1;
+      propsAt = lastServerAt = 0;
+      const readySet = new Set(readyIds);
+      for (const id of modelProps.keys()) if (!readySet.has(id)) modelProps.delete(id);
+    }
     if (dashActive) { renderCompact(); pollServer(); }
   }
   modelStore.subscribe(syncModels);

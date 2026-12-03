@@ -242,7 +242,7 @@ pub const StreamState = struct {
     pub fn queue(self: *StreamState, kind: Book, args: [4]u32) !void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        try self.book.append(std.heap.c_allocator, @intFromEnum(kind));
+        try self.book.append(std.heap.c_allocator, @backingInt(kind));
         try self.book.appendSlice(std.heap.c_allocator, &args);
     }
 
@@ -255,18 +255,20 @@ pub const StreamState = struct {
     pub fn leadWith(self: *StreamState, h: Header, payload: []const u32, send_fn: WordsFn) !void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const total_body = std.math.add(usize, self.book.items.len, payload.len) catch return error.SushiTpPayloadTooLarge;
+        if (total_body > max_body_words) return error.SushiTpPayloadTooLarge;
         var head = h;
-        self.seq +%= 1;
-        head.seq = self.seq;
-        head.book_words = @intCast(self.book.items.len);
-        head.payload_words = @intCast(payload.len);
-        const total_body = self.book.items.len + payload.len;
+        const next_seq = self.seq +% 1;
+        head.seq = next_seq;
+        head.book_words = std.math.cast(u32, self.book.items.len) orelse return error.SushiTpPayloadTooLarge;
+        head.payload_words = std.math.cast(u32, payload.len) orelse return error.SushiTpPayloadTooLarge;
         var pkt: [packet_words]u32 = undefined;
         const overflow = if (total_body > inline_words) try std.heap.c_allocator.alloc(u32, total_body - inline_words) else null;
         defer if (overflow) |ov| std.heap.c_allocator.free(ov);
         packPacket(head, self.book.items, payload, &pkt, overflow);
         try send_fn(&pkt);
         if (overflow) |ov| try send_fn(ov);
+        self.seq = next_seq;
         self.book.clearRetainingCapacity();
     }
 
@@ -411,7 +413,7 @@ test "rpc: packed bcast sends Header+body in 1 round-trip up to inline_words and
         for (payload_buf[0..tc.payload_n], 0..) |*p, i| p.* = @intCast(1000 + i);
         const h_in: Header = .{
             .pos = 42,
-            .op = @intFromEnum(Op.verify),
+            .op = @backingInt(Op.verify),
             .rows = @intCast(tc.payload_n),
             .flags = Header.flag_prev_finish | Header.flag_prev_record | Header.flag_want_all,
             .prev_accepted = 5,
@@ -432,13 +434,13 @@ test "rpc: packed bcast sends Header+body in 1 round-trip up to inline_words and
         try t.expectEqual(tc.payload_n, call.h.payload_words);
         for (0..tc.book_n) |bi| {
             const rec = call.body[bi * record_words ..][0..record_words];
-            try t.expectEqualSlices(u32, &.{ @intFromEnum(Book.arm), @intCast(bi + 1), 2, 3, 4 }, rec);
+            try t.expectEqualSlices(u32, &.{ @backingInt(Book.arm), @intCast(bi + 1), 2, 3, 4 }, rec);
         }
         try t.expectEqualSlices(u32, payload_buf[0..tc.payload_n], call.body[call.h.book_words..]);
     }
     Wire.resetWire();
     st.seq = 0;
-    try st.leadWith(.{ .op = @intFromEnum(Op.end) }, &.{}, Wire.send);
+    try st.leadWith(.{ .op = @backingInt(Op.end) }, &.{}, Wire.send);
     st.seq = 9;
     try t.expectError(error.SushiTpSequence, st.followWith(Wire.recv));
 }
@@ -483,7 +485,7 @@ test "rpc: beginGroupVerify suppresses follower broadcast on local error and rol
         }
         pub fn leadBeginGroup(self: *@This(), rows: usize) !void {
             try self.leader_rpc.leadWith(.{
-                .op = @intFromEnum(Op.begin_group),
+                .op = @backingInt(Op.begin_group),
                 .pos = @truncate(self.rid),
                 .arg = @truncate(self.rid >> 32),
                 .rows = @intCast(rows),
@@ -526,7 +528,7 @@ test "rpc: beginGroupVerify suppresses follower broadcast on local error and rol
     try t.expectEqual(@as(usize, 1), Wire.send_n);
     const call = try follower_rpc.followWith(Wire.recv);
     defer std.heap.c_allocator.free(call.body);
-    try t.expectEqual(@intFromEnum(Op.begin_group), call.h.op);
+    try t.expectEqual(@backingInt(Op.begin_group), call.h.op);
     try t.expectEqual(@as(u32, 4), call.h.rows);
     const got_rid: u64 = @as(u64, call.h.pos) | (@as(u64, call.h.arg) << 32);
     try t.expectEqual(h.rid, got_rid);
@@ -568,18 +570,18 @@ test "rpc: followWith rejects invalid op, invalid book tags, misaligned book_wor
 
     // Misaligned book_words (not multiple of record_words=5) must fail cleanly.
     st.seq = 0;
-    packPacket(.{ .seq = 1, .op = @intFromEnum(Op.end), .book_words = 3 }, &.{}, &.{}, &BadWire.pkt, null);
+    packPacket(.{ .seq = 1, .op = @backingInt(Op.end), .book_words = 3 }, &.{}, &.{}, &BadWire.pkt, null);
     try t.expectError(error.SushiTpInvalidBook, st.followWith(BadWire.recv));
 
     // Unknown Book tag inside inline bookkeeping record must fail cleanly without leaking body.
     st.seq = 0;
     const bad_book = [_]u32{ 99, 1, 2, 3, 4 };
-    packPacket(.{ .seq = 1, .op = @intFromEnum(Op.end), .book_words = record_words }, &bad_book, &.{}, &BadWire.pkt, null);
+    packPacket(.{ .seq = 1, .op = @backingInt(Op.end), .book_words = record_words }, &bad_book, &.{}, &BadWire.pkt, null);
     try t.expectError(error.SushiTpInvalidBook, st.followWith(BadWire.recv));
 
     // Oversized body claim must fail before allocating multi-GiB buffers.
     st.seq = 0;
-    packPacket(.{ .seq = 1, .op = @intFromEnum(Op.end), .payload_words = @intCast(max_body_words + 1) }, &.{}, &.{}, &BadWire.pkt, null);
+    packPacket(.{ .seq = 1, .op = @backingInt(Op.end), .payload_words = @intCast(max_body_words + 1) }, &.{}, &.{}, &BadWire.pkt, null);
     try t.expectError(error.SushiTpPayloadTooLarge, st.followWith(BadWire.recv));
 }
 
@@ -635,4 +637,40 @@ test "rpc: startup Handshake rejects mismatched version, wire ABI, config digest
     bad_magic[0] = 'X';
     var ch_magic = MockChannel{ .peer_bytes = bad_magic };
     try t.expectError(error.SushiTpHandshakeBadMagic, exchangeHandshake(Channel.from(MockChannel, &ch_magic), h0));
+}
+
+test "rpc: R3W-14 StreamState.leadWith keeps self.seq intact when send_fn fails and rejects oversized body" {
+    const t = std.testing;
+    const Wire = struct {
+        var fail: bool = true;
+        var last_pkt: [packet_words]u32 = @splat(0);
+        fn send(words: []u32) !void {
+            if (fail) return error.TpLost;
+            @memcpy(last_pkt[0..words.len], words);
+        }
+        fn recv(words: []u32) !void {
+            @memcpy(words, last_pkt[0..words.len]);
+        }
+    };
+    var leader: StreamState = .{};
+    var follower: StreamState = .{};
+    defer {
+        leader.book.deinit(std.heap.c_allocator);
+        follower.book.deinit(std.heap.c_allocator);
+    }
+    Wire.fail = true;
+    try t.expectError(error.TpLost, leader.leadWith(.{ .op = @backingInt(Op.end) }, &.{}, Wire.send));
+    try t.expectEqual(@as(u32, 0), leader.seq);
+
+    Wire.fail = false;
+    try leader.leadWith(.{ .op = @backingInt(Op.end) }, &.{}, Wire.send);
+    const call = try follower.followWith(Wire.recv);
+    defer std.heap.c_allocator.free(call.body);
+    try t.expectEqual(@as(u32, 1), call.h.seq);
+    try t.expectEqual(@as(u32, 1), leader.seq);
+
+    // Oversized payload is rejected before mutating seq or sending.
+    const huge_slice: []const u32 = @as([*]const u32, @ptrFromInt(4))[0 .. max_body_words + 1];
+    try t.expectError(error.SushiTpPayloadTooLarge, leader.leadWith(.{ .op = @backingInt(Op.end) }, huge_slice, Wire.send));
+    try t.expectEqual(@as(u32, 1), leader.seq);
 }

@@ -131,13 +131,41 @@ assert.equal(page.adminErrorText(new Error('502 <html><body>Bad gateway</body></
 assert.equal(page.adminErrorText(new TypeError('Failed to fetch')), 'Cannot reach the server. Check that sushi is running.');
 assert.equal(page.adminErrorText(new Error('500 ')), 'The server answered with error 500. Try again; if it repeats, check the server log.');
 // The dashboard's rates come from the server's samples: exact between neighbours, zero across a gap or on the first.
-const rates = (a, b) => JSON.parse(JSON.stringify(page.historyRates(a, b, 7000)));
+const rates = (a, b, idx) => JSON.parse(JSON.stringify(page.historyRates(a, b, 7000, idx)));
 assert.deepEqual(rates(null, [1000, 10, 5]), { gen: 0, pre: 0 });
 assert.deepEqual(rates([1000, 10, 100], [3000, 50, 300]), { gen: 20, pre: 100 });
 assert.deepEqual(rates([1000, 50, 300], [3000, 50, 300]), { gen: 0, pre: 0 });
 assert.deepEqual(rates([1000, 10, 900], [3000, 10, 40]), { gen: 0, pre: 20 }, 'a prefill counter that fell is a new prefill');
 assert.deepEqual(rates([1000, 10, 100], [9000, 500, 900]), { gen: 0, pre: 0 }, 'a gap is not averaged into a rate');
 assert.deepEqual(rates([3000, 10, 100], [3000, 20, 200]), { gen: 0, pre: 0 });
+// R3W-08b: reordered and missing history.fields indices.
+assert.deepEqual(
+  rates([1, 0, 0, 1, 1000, 100, 500], [1, 0, 0, 1, 3000, 300, 700], { t: 4, gen: 5, pre: 6 }),
+  { gen: 100, pre: 100 },
+  'historyRates respects reordered HIST column indices',
+);
+assert.deepEqual(
+  rates([1000, 100], [3000, 300], { t: 0, gen: -1, pre: -1 }),
+  { gen: 0, pre: 0 },
+  'historyRates handles omitted gen/pre indices cleanly',
+);
+
+// R3W-02 & R3W-08a: SSE EOF flush and empty folderSentence guard.
+vm.runInContext(main.slice(main.indexOf('function readSsePayloads('), main.indexOf('function prefixCacheMeter(')), page);
+vm.runInContext(main.slice(main.indexOf('const folderSentence ='), main.indexOf('function folderError(')) + '\nthis.folderSentence = folderSentence;', page);
+{
+  const got = [];
+  let buf = page.readSsePayloads('data: {"a":1}\n\ndata: {"b":2}\n', (p) => got.push(p), false);
+  assert.deepEqual(got, ['{"a":1}'], 'incomplete trailing event stays buffered before EOF');
+  buf = page.readSsePayloads(buf, (p) => got.push(p), true);
+  assert.deepEqual(got, ['{"a":1}', '{"b":2}'], 'flush=true dispatches final SSE event lacking trailing blank line');
+  assert.equal(buf, '');
+  assert.equal(page.folderSentence(''), '');
+  assert.equal(page.folderSentence(null), '');
+  assert.equal(page.folderSentence('   '), '');
+  assert.equal(page.folderSentence('permission denied'), 'Permission denied.');
+  assert.equal(page.folderSentence('Already ended!'), 'Already ended!');
+}
 
 // A failure shown for an action goes when that action is tried again: one key of a Map or an object, or all of them.
 const failedMap = new Map([['a', 'x'], ['b', 'y']]);

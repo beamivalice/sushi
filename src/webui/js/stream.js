@@ -156,7 +156,11 @@ async function browseFolder(directory, opening = false) {
     typedChoice(error.status === 403);
   }
 }
-const folderSentence = (why) => /[.!?]$/.test(why) ? why : `${why[0].toUpperCase()}${why.slice(1)}.`;
+const folderSentence = (why) => {
+  const text = String(why ?? "").trim();
+  if (!text) return "";
+  return /[.!?]$/.test(text) ? text : `${text[0].toUpperCase()}${text.slice(1)}.`;
+};
 function folderError(message) {
   $("folderError").textContent = message;
   $("folderError").hidden = !message;
@@ -406,7 +410,8 @@ function createStreamingView() {
     }
     const p = carriedRead(state.anchor, performance.now());
     const work = p.total - p.cache;
-    state.barFill.style.width = (work > 0 ? 100 * (p.processed - p.cache) / work : 100).toFixed(1) + "%";
+    const pct = work > 0 ? Math.max(0, Math.min(100, 100 * (p.processed - p.cache) / work)) : 100;
+    state.barFill.style.width = pct.toFixed(1) + "%";
     state.barMeter.setAttribute("aria-valuenow", String(readPercent(state.progress.total, state.progress.cache, state.progress.processed)));
     state.barEta.textContent = readMeterText(state.progress, p);
   };
@@ -524,7 +529,7 @@ async function streamReply(model, history, signal, tools = null) {
           view.schedule();
           perfMon.delta();
         }
-      });
+      }, done);
     }
   } catch (error) {
     if (!(signal.aborted && error.name === "AbortError")) {
@@ -709,12 +714,19 @@ async function runTurn(chat) {
       $("toolsButton").title = `Web search, page fetching and files under ${pack.root}`;
     }
     await runResearchTurn(model, chat.messages, chatAbort.signal, pack?.tools, vision, pack?.root, !!chat.edit);
-    if (chatAbort.signal.aborted) toast("Stopped", "ok");
+    if (chatAbort.signal.aborted && chat.id === currentChat?.id && !deletedChatIds.has(chat.id)) toast("Stopped", "ok");
   } catch (error) {
-    if (chatAbort.signal.aborted) toast("Stopped", "ok");
-    else lastTurnError = String(error.message ?? error).slice(0, 2400);
+    const active = chat.id === currentChat?.id && !deletedChatIds.has(chat.id);
+    if (chatAbort.signal.aborted) {
+      if (active) toast("Stopped", "ok");
+    } else if (active) {
+      lastTurnError = String(error.message ?? error).slice(0, 2400);
+    }
   } finally {
-    if (chatAbort.signal.aborted && chat.messages.at(-1)?.role === "user") lastTurnError = "Stopped before the reply started.";
+    const active = chat.id === currentChat?.id && !deletedChatIds.has(chat.id);
+    if (active && chatAbort.signal.aborted && chat.messages.at(-1)?.role === "user") {
+      lastTurnError = "Stopped before the reply started.";
+    }
     chatAbort = null;
     setChatBusy(false);
     if (!deletedChatIds.has(chat.id)) touchChat(chat);
@@ -742,7 +754,13 @@ async function sendChat(text) {
 async function regenerateLast() {
   if (chatAbort || !currentChat || !chatSettingsOk()) return;
   const messages = currentChat.messages;
-  const lastUser = messages.map((message) => message.role).lastIndexOf("user");
+  let lastUser = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i].role === "user" && !messages[i].toolImages) {
+      lastUser = i;
+      break;
+    }
+  }
   if (lastUser === -1) return;
   if (messages[lastUser].droppedImages && !messages[lastUser].toolImages && !messages[lastUser].images?.length) {
     toast("The image of that message was not kept after a reload. Attach it and send it again.", "err");

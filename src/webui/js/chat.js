@@ -1,7 +1,7 @@
 /* ------------------------------------------------------------
    SSE helper
    ------------------------------------------------------------ */
-function readSsePayloads(buffer, onPayload) {
+function readSsePayloads(buffer, onPayload, flush = false) {
   buffer = buffer.replace(/\r\n/g, "\n");
   let cursor = 0;
   while (true) {
@@ -16,7 +16,17 @@ function readSsePayloads(buffer, onPayload) {
       .join("\n");
     if (data) onPayload(data);
   }
-  return buffer.slice(cursor);
+  const rest = buffer.slice(cursor);
+  if (flush && rest) {
+    const data = rest
+      .split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart())
+      .join("\n");
+    if (data) onPayload(data);
+    return "";
+  }
+  return rest;
 }
 
 /* ------------------------------------------------------------
