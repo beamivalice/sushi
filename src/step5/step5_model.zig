@@ -33,7 +33,7 @@ pub const rows_grow_div: usize = step5_store.rows_grow_div;
 pub const point_arrays: usize = 9;
 pub const point_fields = .{ "k", "v", "k_scales", "k_biases", "v_scales", "v_biases", "summary", "pending_k", "pending_z" };
 pub const point_slots: usize = step5_bill.point_slots;
-pub const live_point_cap: usize = 4;
+pub const live_point_cap: usize = step5_bill.live_point_cap;
 
 fn ci(v: usize) c_int {
     return @intCast(v);

@@ -761,11 +761,11 @@ test "step5 prefix: release pointsBytes fits ram_tier_max_bytes tightly across k
     const kv6_pts = step5_bill.pointsBytes(&c, 6);
     const kv4_pts = step5_bill.pointsBytes(&c, 4);
 
-    // Exact release 12-slot point footprints (69 SWA-512 rings + 23 sparse pending buffers).
-    try testing.expectEqual(@as(u64, 1_311_375_360), bf16_pts);
-    try testing.expectEqual(@as(u64, 714_473_472), kv8_pts);
-    try testing.expectEqual(@as(u64, 551_682_048), kv6_pts);
-    try testing.expectEqual(@as(u64, 388_890_624), kv4_pts);
+    // Exact release 7-slot point footprints (69 SWA-512 rings + 23 sparse pending buffers).
+    try testing.expectEqual(@as(u64, 764_968_960), bf16_pts);
+    try testing.expectEqual(@as(u64, 416_776_192), kv8_pts);
+    try testing.expectEqual(@as(u64, 321_814_528), kv6_pts);
+    try testing.expectEqual(@as(u64, 226_852_864), kv4_pts);
 
     for ([_]u64{ bf16_pts, kv8_pts, kv6_pts, kv4_pts }) |pts| {
         try testing.expect(pts <= step5_prefix.ram_tier_max_bytes);

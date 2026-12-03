@@ -111,7 +111,7 @@ pub const Live = struct {
 
     /// Whether a point of the record is only here, not on `disk`.
     pub fn unflushed(self: *const Live, disk: ?*const kv_disk_cache.DiskTier) bool {
-        return live_points.anyUnflushed(self.points.items, disk);
+        return live_points.anyUnflushedFrom(self.points.items, self.base, disk);
     }
 
     fn releasePoint(m: State, p: *hy4_kv.Point) void {

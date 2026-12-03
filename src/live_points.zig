@@ -8,6 +8,7 @@ const trunk = @import("trunk.zig");
 const kv_quant = @import("kv_quant.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
 const pc = @import("prefix_cache.zig");
+const prefix_controller = @import("arch/prefix_controller.zig");
 
 const DiskTier = kv_disk_cache.DiskTier;
 
@@ -25,10 +26,21 @@ pub fn markOnDisk(points: anytype, disk: *const DiskTier, id: u64) void {
     }
 }
 
-/// Whether a point of `points` is only in RAM, not on `disk`.
-pub fn anyUnflushed(points: anytype, disk: ?*const DiskTier) bool {
-    for (points) |*p| if (!onDisk(p.disk_id, p.pos, disk)) return true;
+/// Whether any flush-eligible point of `points` is only in RAM, not on `disk`, given the record's rollback `base`.
+/// Uses the same grown-grid selection as `flush` so points skipped as superseded/below-grid never leave a record dirty.
+pub fn anyUnflushedFrom(points: anytype, base: usize, disk: ?*const DiskTier) bool {
+    const grid: usize = if (disk) |d| gridSpan(d) else 0;
+    for (0..points.len) |i| {
+        if (prefix_controller.shouldFlushPoint(points, i, base, 0, std.math.maxInt(usize), grid, prefix_controller.flush_off_grid_cap, disk, onDisk)) {
+            return true;
+        }
+    }
     return false;
+}
+
+/// Whether a point of `points` is only in RAM, not on `disk` (with `base = 0`).
+pub fn anyUnflushed(points: anytype, disk: ?*const DiskTier) bool {
+    return anyUnflushedFrom(points, 0, disk);
 }
 
 /// Where in its request a write-through stands: after a prefill chunk, at the prompt's end, or inside the reply (a
@@ -104,11 +116,12 @@ pub const Record = struct {
 /// What a flush took to the tier.
 pub const Flushed = struct { points: usize = 0, top: usize = 0, bytes: u64 = 0, id: ?u64 = null };
 
-/// Writes the points of `points` that are not on the tier yet, at or past the tier's floor and at most `covered` (the
-/// tokens the record and the state both hold), each captured as a stored point by `ctx.capture(allocator, point)`;
-/// `ctx.prepare(cache)` readies the KV cache of `layers` layers at `quant` the record is written over (its rows to
-/// the top point). The points of `points` the tier then holds are marked. A point that will not capture is skipped
-/// with a line.
+/// Writes the flush-eligible points of `points` (`prefix_controller.shouldFlushPoint`: all unflushed on-grid
+/// points plus up to `flush_off_grid_cap` newest off-grid points above the highest grid point and `base_tip`)
+/// that are at or past the tier's floor and at most `covered` (the tokens the record and the state both hold),
+/// each captured as a stored point by `ctx.capture(allocator, point)`; `ctx.prepare(cache)` readies the KV cache
+/// of `layers` layers at `quant` the record is written over (its rows to the top point). The points of `points`
+/// the tier then holds are marked. A point that will not capture is skipped with a line.
 pub fn flush(ctx: anytype, hc: *pc.HotPrefixCache, points: anytype, rec: Record, covered: usize, layers: u32, quant: kv_quant.KVQuantConfig, s: mlx.mlx_stream, comptime tag: []const u8) Flushed {
     const log = @import("log.zig");
     const d = if (hc.disk) |*dd| dd else return .{};
@@ -119,8 +132,9 @@ pub fn flush(ctx: anytype, hc: *pc.HotPrefixCache, points: anytype, rec: Record,
         for (cps.items) |*cp| cp.deinit(allocator);
         cps.deinit(allocator);
     }
-    for (points) |*p| {
-        if (onDisk(p.disk_id, p.pos, d) or p.pos < kv_disk_cache.MIN_PERSIST_TOKENS or p.pos > cap) continue;
+    const grid = gridSpan(d);
+    for (points, 0..) |*p, idx| {
+        if (!prefix_controller.shouldFlushPoint(points, idx, rec.base, kv_disk_cache.MIN_PERSIST_TOKENS, cap, grid, prefix_controller.flush_off_grid_cap, @as(?*const DiskTier, d), onDisk)) continue;
         var cp = ctx.capture(allocator, p) catch |err| {
             log.warn("  " ++ tag ++ " live point at {d} not flushed: {s}\n", .{ p.pos, @errorName(err) });
             continue;

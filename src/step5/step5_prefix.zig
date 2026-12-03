@@ -56,13 +56,13 @@ pub fn liveRecord(cs: *const CacheState, i: usize) ?prefix_arch.LiveRecord {
     return Ctrl.liveRecord(prefix_arch.LiveRecord, cs, i);
 }
 
-pub const record_point_cap = prefix_controller.default_live_point_cap;
+pub const record_point_cap: u32 = step5_bill.record_point_cap;
 
 /// The most the points a model holds in RAM take, whatever the context (`step5_bill.pointsBytes`): the record's
-/// (`record_point_cap = 8`) and the running request's (`live_point_cap = 4`), `12` fixed slots total.
-/// Release geometry (69 SWA-512 layers + 23 sparse pending buffers): `1,311,375,360` B (BF16), `714,473,472` B (kv8),
-/// `551,682,048` B (kv6), `388,890,624` B (kv4).
-pub const ram_tier_max_bytes: u64 = 1_350_000_000;
+/// (`record_point_cap = 4`) and the running request's (`live_point_cap = 3`), `7` fixed slots total.
+/// Release geometry (69 SWA-512 layers + 23 sparse pending buffers): `764,968,960` B (BF16), `416,776,192` B (kv8),
+/// `321,814,528` B (kv6), `226,852,864` B (kv4).
+pub const ram_tier_max_bytes: u64 = 800_000_000;
 
 pub const Live = struct {
     points: std.ArrayList(step5_model.Model.Point) = .empty,
@@ -101,7 +101,7 @@ pub const Live = struct {
     }
 
     pub fn unflushed(self: *const Live, disk: ?*const kv_disk_cache.DiskTier) bool {
-        return live_points.anyUnflushed(self.points.items, disk);
+        return live_points.anyUnflushedFrom(self.points.items, self.base, disk);
     }
 
     fn releasePoint(m: State, p: *step5_model.Model.Point) void {

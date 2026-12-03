@@ -18,11 +18,18 @@ pub const Terms = ledger.RequestTerms;
 /// Row-store growth divisor (`row_store.capBound(rows, rows_grow_div)`): a 1/16th slack on each in-place grow.
 /// Comptime-verified against `step5_store.rows_grow_div` in `step5_plan.zig` so `step5_bill.zig` stays strictly MLX-free.
 pub const rows_grow_div: usize = 16;
-/// Live restore points held by a running request (`step5_model.live_point_cap`).
-pub const live_point_cap: usize = 4;
-/// Fixed point slots kept beside a request's state: running request's live points (`live_point_cap = 4`) plus the
-/// live record's (`prefix_controller.default_live_point_cap = 8`), matching the controller contract (`4 + 8 = 12`).
-pub const point_slots: usize = live_point_cap + prefix_controller.default_live_point_cap;
+/// Live restore points held by a running request (`step5_model.live_point_cap`): covers
+/// `[last_grid, prompt_end, reply_end]` without evicting mid-turn.
+pub const live_point_cap: usize = 3;
+/// Live restore points retained in RAM by a parked conversation (`step5_prefix.record_point_cap`):
+/// 2 full turns (`prompt_end` + `reply_end`) for instant zero-copy edit/regenerate/rewind while
+/// older grid points already live on SSD. Sized below `prefix_controller.default_live_point_cap`
+/// (`8`, suited to 5–10 MiB points) because each Step-5 point holds 69 SWA-512 rings (`56.8 MiB` at
+/// `kv8`, `104.2 MiB` at BF16).
+pub const record_point_cap: usize = 4;
+/// Fixed point slots kept beside a request's state (`live_point_cap + record_point_cap = 7`, down
+/// from `12` — saving `284 MiB` at `kv8` / `521 MiB` at BF16 per seat).
+pub const point_slots: usize = live_point_cap + record_point_cap;
 /// Affine KV group size: `head_dim = 192` is an exact multiple (`3` groups/head); comptime-verified against `step5_kv.group_size`.
 pub const kv_group_size: u64 = 64;
 
@@ -299,6 +306,21 @@ pub fn ledgerTermsForWithMtp(c: *const step5_config.Config, kv_bits: u64, joined
     };
 }
 
+/// SSD bytes one cached token adds to an entry at `kv_bits`: growing full-layer K+V + E4M3fn summary rows once
+/// (`stateBytesPerToken`), plus its amortized share of the fixed sliding rings and DSA pending buffers written
+/// on each `row_span = 8192` restore-point grid (`ceil(stateFixedBytes / row_span)`).
+/// Release geometry: `84,663` BF16 / `45,333` kv8 / `34,845` kv6 / `24,357` kv4 B/tok.
+pub fn diskBytesPerToken(c: *const step5_config.Config, kv_bits: u64) u64 {
+    const span: u64 = prefix_controller.default_row_span;
+    return stateBytesPerToken(c, kv_bits) +| (stateFixedBytes(c, kv_bits) +| span - 1) / span;
+}
+
+/// `arch.bill` hook called by `bills_policy.diskBytesPerToken`.
+pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
+    const c = config.step5 orelse return null;
+    return diskBytesPerToken(&c, kv_bits);
+}
+
 /// `arch.bill` hook called by `bills.ledgerTermsAt`: closed-form static-ledger terms for Step-5.
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
     const c = config.step5 orelse return null;
@@ -451,6 +473,27 @@ test "step5 bill: release per-token rates, D97 figures, SWA rings, and pending b
     const dense = kvBytesPerToken(&c);
     for ([_]u64{ 8, 6, 4 }) |bits| {
         try testing.expectEqual(dense * (2 * bits + 1) / 32, @as(u64, c.fullLayerCount()) * kvRowBytes(&c, bits));
+    }
+
+    // Tightened 7-slot per-seat point cap (`3` live + `4` record) and exact release `diskBytesPerToken` hook.
+    try testing.expectEqual(@as(usize, 3), live_point_cap);
+    try testing.expectEqual(@as(usize, 4), record_point_cap);
+    try testing.expectEqual(@as(usize, 7), point_slots);
+    try testing.expectEqual(@as(u64, 764_968_960), pointsBytes(&c, 16));
+    try testing.expectEqual(@as(u64, 416_776_192), pointsBytes(&c, 8));
+    try testing.expectEqual(@as(u64, 321_814_528), pointsBytes(&c, 6));
+    try testing.expectEqual(@as(u64, 226_852_864), pointsBytes(&c, 4));
+
+    const mc = model_mod.ModelConfig{ .model_type = "step5_vl", .step5 = c };
+    for ([_]struct { bits: u64, want: u64 }{
+        .{ .bits = 16, .want = 84_663 },
+        .{ .bits = 8, .want = 45_333 },
+        .{ .bits = 6, .want = 34_845 },
+        .{ .bits = 4, .want = 24_357 },
+    }) |tc| {
+        try testing.expectEqual(tc.want, diskBytesPerToken(&c, tc.bits));
+        try testing.expectEqual(@as(?u64, tc.want), diskTokenBytes(&mc, tc.bits));
+        try testing.expectEqual(tc.want, bills_policy.diskBytesPerToken(&mc, tc.bits));
     }
 }
 

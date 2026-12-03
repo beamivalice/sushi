@@ -631,7 +631,7 @@ pub const Live = struct {
 
     /// Whether a point of the record is still only here, not on `disk`.
     pub fn unflushed(self: *const Live, disk: ?*const kv_disk_cache.DiskTier) bool {
-        return self.ready and live_points.anyUnflushed(self.points.items, disk);
+        return self.ready and live_points.anyUnflushedFrom(self.points.items, self.base, disk);
     }
 
     /// The request over the state finished with `tokens` as its history: its points become what the next one may roll back to.
@@ -1175,8 +1175,9 @@ pub fn seatsBytes(self: *pc.HotPrefixCache, m: *const dsv41_model.Model) u64 {
     return Ctrl.seatsBytes(self, m);
 }
 
-/// Writes the live record's points that are not on SSD yet, while the rows they lean on are still the state's own: all
-/// of them (up to `live_point_cap`), so what a rewind of the last turns would restore from RAM restores from SSD too. Run
+/// Writes the live record's flush-eligible points that are not on SSD yet while the rows they lean on are still the
+/// state's own (all unflushed on-grid points plus up to `prefix_controller.flush_off_grid_cap` newest off-grid tips
+/// above the highest grid point and `base_tip`). Run
 /// where the state is about to be lost (another conversation takes the slot, unload, shutdown, idle) and before anything
 /// appends to it; a point a later prefill overwrote is no longer in the record. A record with images is written under
 /// its vision key, which hashes the pixels, so only a prompt with the same images restores past the first image row.

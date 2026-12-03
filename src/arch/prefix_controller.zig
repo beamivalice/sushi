@@ -31,6 +31,10 @@ pub const default_disk_checkpoint_cap: u32 = 160;
 /// Default stored checkpoints kept per prefill or RAM entry.
 pub const default_checkpoint_cap: u32 = 4;
 
+/// Max off-grid live restore points flushed to SSD on a grown-segment tier (`HELD_POINTS_PER_REQUEST = 2`:
+/// the newest tip plus at most one spare below it for regenerate / thinking-strip fallback).
+pub const flush_off_grid_cap: usize = 2;
+
 /// Clamps the launch-configured checkpoint cap to `default_checkpoint_cap` (0 means default).
 pub fn checkpointMax(global: u32) u32 {
     return checkpointMaxCap(default_checkpoint_cap, global);
@@ -219,6 +223,69 @@ pub fn hasUnflushedAbove(
         }
     }
     return false;
+}
+
+/// Whether `points[idx]` should be captured and flushed to SSD (or counted as unflushed by `live_points`).
+///
+/// On a grown-segment tier (`grid > 0`), full rows live once in `g<n>` segments while each off-grid point
+/// writes a full copy of the arch's fixed rings plus unsegmented tail rows:
+/// - Every unflushed on-grid point (`pos % grid == 0`) within `[min_persist, cap]` is always kept.
+/// - Off-grid points strictly below the highest on-grid point in `points` (within `[min_persist, cap]`)
+///   are skipped because that grid point already covers the prefix at or past them.
+/// - Off-grid points strictly below the highest off-grid point at or below `base` (`dropSuperseded` rule)
+///   are skipped before capture.
+/// - At most `max_off_grid` newest distinct off-grid positions (`0` = unlimited) are kept.
+/// - Duplicate positions resolve last-wins, and any position already on disk is skipped.
+pub fn shouldFlushPoint(
+    points: anytype,
+    idx: usize,
+    base: usize,
+    min_persist: usize,
+    cap: usize,
+    grid: usize,
+    max_off_grid: usize,
+    disk: anytype,
+    comptime onDiskFn: fn (?u64, usize, @TypeOf(disk)) bool,
+) bool {
+    const pos = points[idx].pos;
+    if (pos < min_persist or pos > cap) return false;
+    if (onDiskFn(points[idx].disk_id, pos, disk)) return false;
+    for (points, 0..) |*q, j| {
+        if (q.pos != pos) continue;
+        if (onDiskFn(q.disk_id, pos, disk)) return false;
+        if (j > idx) return false;
+    }
+    if (grid == 0 or pos % grid == 0) return true;
+
+    var max_grid: usize = 0;
+    var base_tip: usize = 0;
+    for (points) |*q| {
+        if (q.pos < min_persist or q.pos > cap) continue;
+        if (q.pos % grid == 0) {
+            max_grid = @max(max_grid, q.pos);
+        } else if (q.pos <= base) {
+            base_tip = @max(base_tip, q.pos);
+        }
+    }
+    if (pos < max_grid or pos < base_tip) return false;
+
+    if (max_off_grid == 0) return true;
+    var higher_distinct: usize = 0;
+    for (points, 0..) |*q, j| {
+        if (q.pos <= pos or q.pos > cap or q.pos % grid == 0) continue;
+        var seen_earlier = false;
+        for (points[0..j]) |*prev| {
+            if (prev.pos == q.pos) {
+                seen_earlier = true;
+                break;
+            }
+        }
+        if (!seen_earlier) {
+            higher_distinct += 1;
+            if (higher_distinct >= max_off_grid) return false;
+        }
+    }
+    return true;
 }
 
 /// Records `pending_turn` onto `seat_turn` when a seated request finishes publishing a non-empty record.
@@ -2303,4 +2370,92 @@ test "prefix controller: liveRecord projection, in-place continuation, flushAll 
         try testing.expectEqual(@as(usize, 0), disk.flushes);
         try testing.expect(!live.ready);
     }
+}
+
+test "prefix controller shouldFlushPoint: grown-grid filtering drops stale off-grid points below grid or cap while preserving newest pair and idempotency" {
+    const P = struct { pos: usize, disk_id: ?u64 = null };
+    const FakeDisk = struct {
+        cleared: bool = false,
+        fn onDisk(id: ?u64, _: usize, d: ?*const @This()) bool {
+            const self = d orelse return false;
+            return !self.cleared and id != null;
+        }
+    };
+    const pick = struct {
+        fn run(pts: []const P, base: usize, min_persist: usize, cap: usize, grid: usize, max_off: usize, d: ?*const FakeDisk, buf: []usize) []usize {
+            var n: usize = 0;
+            for (0..pts.len) |i| {
+                if (shouldFlushPoint(pts, i, base, min_persist, cap, grid, max_off, d, FakeDisk.onDisk)) {
+                    buf[n] = pts[i].pos;
+                    n += 1;
+                }
+            }
+            return buf[0..n];
+        }
+    }.run;
+
+    var disk: FakeDisk = .{};
+    var out: [16]usize = undefined;
+
+    // 1. Multi-turn crossing grid 16384: off-grid 14500 below on-disk 16384 is skipped; newest pair [20970, 21500] stays.
+    const cross = [_]P{
+        .{ .pos = 14500 },
+        .{ .pos = 16384, .disk_id = 1 },
+        .{ .pos = 20970 },
+        .{ .pos = 21500 },
+    };
+    try testing.expectEqualSlices(usize, &.{ 20970, 21500 }, pick(&cross, 14500, 512, 22000, 8192, flush_off_grid_cap, &disk, &out));
+
+    // 2. Multi-turn within one grid span: 3 off-grid points above 8192 keep only the newest 2 (prompt_end + reply_end).
+    var same_span = [_]P{
+        .{ .pos = 8192, .disk_id = 1 },
+        .{ .pos = 10000 },
+        .{ .pos = 13470 },
+        .{ .pos = 14000 },
+    };
+    try testing.expectEqualSlices(usize, &.{ 13470, 14000 }, pick(&same_span, 10000, 512, 15000, 8192, flush_off_grid_cap, &disk, &out));
+
+    // 3. Idempotency after flush marks [13470, 14000] on disk: skipped 10000 must NOT stay "unflushed".
+    same_span[2].disk_id = 2;
+    same_span[3].disk_id = 2;
+    try testing.expectEqualSlices(usize, &.{}, pick(&same_span, 10000, 0, std.math.maxInt(usize), 8192, flush_off_grid_cap, &disk, &out));
+
+    // 4. After cache clear, the newest 2 off-grid points + grid point become eligible again.
+    disk.cleared = true;
+    try testing.expectEqualSlices(usize, &.{ 8192, 13470, 14000 }, pick(&same_span, 10000, 512, 15000, 8192, flush_off_grid_cap, &disk, &out));
+    disk.cleared = false;
+
+    // 5. Cancelled follow-up rolled back to `base = 624` (below no newer point): 570 < base_tip is skipped before capture, 624 stays.
+    var cancel = [_]P{
+        .{ .pos = 512, .disk_id = 1 },
+        .{ .pos = 570 },
+        .{ .pos = 624 },
+    };
+    try testing.expectEqualSlices(usize, &.{624}, pick(&cancel, 624, 512, 640, 128, flush_off_grid_cap, &disk, &out));
+    cancel[2].disk_id = 2;
+    try testing.expectEqualSlices(usize, &.{}, pick(&cancel, 624, 0, std.math.maxInt(usize), 128, flush_off_grid_cap, &disk, &out));
+
+    // 6. Unflushed on-grid points always flush alongside newest off-grid tips; older off-grid below unflushed grid drops.
+    const unflushed_grid = [_]P{
+        .{ .pos = 6000 },
+        .{ .pos = 8192 },
+        .{ .pos = 16384 },
+        .{ .pos = 19000 },
+    };
+    try testing.expectEqualSlices(usize, &.{ 8192, 16384, 19000 }, pick(&unflushed_grid, 0, 512, 20000, 8192, flush_off_grid_cap, &disk, &out));
+
+    // 7. Duplicate positions resolve last-wins and do not inflate `higher_distinct`; non-grown (`grid = 0`) keeps all.
+    const dup = [_]P{
+        .{ .pos = 1000 },
+        .{ .pos = 1200 },
+        .{ .pos = 1200 },
+        .{ .pos = 1400 },
+        .{ .pos = 1400 },
+    };
+    try testing.expectEqualSlices(usize, &.{ 1200, 1400 }, pick(&dup, 0, 512, 2000, 8192, flush_off_grid_cap, &disk, &out));
+    try testing.expectEqualSlices(usize, &.{ 1000, 1200, 1400 }, pick(&dup, 0, 512, 2000, 0, flush_off_grid_cap, &disk, &out));
+
+    // 8. Disk == null with `grid = 0` keeps points (matches `unflushed(null)` contract).
+    const short = [_]P{.{ .pos = 40 }};
+    try testing.expectEqualSlices(usize, &.{40}, pick(&short, 0, 0, std.math.maxInt(usize), 0, flush_off_grid_cap, null, &out));
 }

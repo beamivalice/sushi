@@ -132,12 +132,12 @@ Step-5 is **Static-Bill-only** (`src/static_bill.zig`, `src/ledger.zig`). Note `
 #### Per-Token State Rates (`23` Full/DSA Layers + `736 B/tok` E4M3fn Block-8 Summary)
 `stateBytesPerToken` is the raw byte rate; `d97BytesPerToken` adds one engine-pool size-class slack (`+ceil(raw / 16)`); and **`ledgerTerms` (`heldRate`)** counts **both** growable row-store slack (`rows_grow_div = 16`) and pool-class slack (`pool_class.steps = 16`) so `per_token * reach + fixed >= stateBytes(reach) + logitsBytes(joined)` holds at every reach:
 
-| KV Mode | Raw (`stateBytesPerToken`) | Single-Slack (`d97BytesPerToken`) | Ledger `per_token` (`heldRate`) | Ledger MiB / 1k tok |
-|---|---:|---:|---:|---:|
-| **BF16 (`off`/`16`)** | `71,392 B/tok` | `75,854 B/tok` | **`80,595 B/tok`** | `78.71 MiB` |
-| **`kv8` (default)** | `38,272 B/tok` | `40,664 B/tok` | **`43,206 B/tok`** | `42.19 MiB` |
-| **`kv6`** | `29,440 B/tok` | `31,280 B/tok` | **`33,235 B/tok`** | `32.46 MiB` |
-| **`kv4`** | `20,608 B/tok` | `21,896 B/tok` | **`23,265 B/tok`** | `22.72 MiB` |
+| KV Mode | Raw (`stateBytesPerToken`) | Single-Slack (`d97BytesPerToken`) | Ledger `per_token` (`heldRate`) | Ledger MiB / 1k tok | SSD (`diskBytesPerToken`) |
+|---|---:|---:|---:|---:|---:|
+| **BF16 (`off`/`16`)** | `71,392 B/tok` | `75,854 B/tok` | **`80,595 B/tok`** | `78.71 MiB` | `84,663 B/tok` (`82.7 KiB`) |
+| **`kv8` (default)** | `38,272 B/tok` | `40,664 B/tok` | **`43,206 B/tok`** | `42.19 MiB` | `45,333 B/tok` (`44.3 KiB`) |
+| **`kv6`** | `29,440 B/tok` | `31,280 B/tok` | **`33,235 B/tok`** | `32.46 MiB` | `34,845 B/tok` (`34.0 KiB`) |
+| **`kv4`** | `20,608 B/tok` | `21,896 B/tok` | **`23,265 B/tok`** | `22.72 MiB` | `24,357 B/tok` (`23.8 KiB`) |
 
 #### Fixed Per-Request Terms (Pool-Classed)
 | Term | BF16 | `kv8` | `kv6` | `kv4` | Notes |
@@ -145,7 +145,7 @@ Step-5 is **Static-Bill-only** (`src/static_bill.zig`, `src/ledger.zig`). Note `
 | `swaRingBytes` (`69` SWA-512 rings) | `103.50 MiB` | `56.06 MiB` | `43.12 MiB` | `30.19 MiB` | Fixed per-slot sliding history |
 | `pendingBytes` (`23` `[8, 1, 256]` BF16 pairs) | `736 KiB` | `736 KiB` | `736 KiB` | `736 KiB` | Uncompressed DSA tail (`pending_key` + `pending_z`) |
 | `pointBytes` (`1` fixed restore-point snapshot) | `104.22 MiB` | `56.78 MiB` | `43.84 MiB` | `30.91 MiB` | `swaRingBytes + pendingBytes` |
-| `pointsBytes` (`point_slots = 12` slots/request) | `1,250.62 MiB` | `681.38 MiB` | `526.12 MiB` | `370.88 MiB` | `4` live + `8` record slots (`RequestTerms.points`) |
+| `pointsBytes` (`point_slots = 7` slots/request) | `729.53 MiB` | `397.47 MiB` | `306.91 MiB` | `216.34 MiB` | `3` live + `4` record slots (`RequestTerms.points`) |
 
 - **Additional `RequestTerms` components:**
   - `fixed` adds growable-store 64-row minimum floors, double-buffered FP32 logits (`logitsBytes` at `@max(joined, max_verify_rows)` when MTP is active), and—when MTP-3 is enabled—`drafterStateBytes` (active + mark SWA-512 rings and tail hidden slots for 3 MTP layers), `drafterHandoverBytes` (`hidden_fixed [1, H]`, `verify_hiddens_fixed [4, H]`, and backbone pre-verify mark snapshot), and `4 * per_token` verify-width slack.
@@ -168,7 +168,8 @@ Step-5 uses the shared `prefix_controller.Controller` (`src/arch/prefix_controll
   - `4: (pending_k, pending_z)` — fixed `[8, 1, 256]` BF16 tail buffer holding the `pos % 8` uncompressed rows on sparse layers.
   - **Not stored:** MTP-3 state (`mtp_state`) and backbone hidden state (`hidden_fixed`); `restorePoint` and `rollbackPoint` clear them (draft warm-up cost only; text is verified against the trunk). Vision rides `vision_key`, `media_chain`, and `media_cap`.
 - **Segment grid, slots & seat lifecycle:**
-  - `row_span = 8192` tokens per append-only SSD segment (`g<n>`), `disk_checkpoint_cap = 160` restore points per SSD entry, `record_point_cap = 8` live points in RAM, and `live_point_cap = 4` running request points (`point_slots = 12` pre-allocated slots in `Model.point_fixed`).
+  - `row_span = 8192` tokens per append-only SSD segment (`g<n>`), `disk_checkpoint_cap = 160` restore points per SSD entry, `record_point_cap = 4` live points in RAM, and `live_point_cap = 3` running request points (`point_slots = 7` pre-allocated slots in `Model.point_fixed`, `ram_tier_max_bytes = 800_000_000`).
+  - On handover / eviction / idle / shutdown flush (`live_points.flush` via `prefix_controller.shouldFlushPoint`), all unflushed on-grid points always flush while off-grid points strictly below the highest grid point or strictly below `base_tip` (the highest off-grid point `<= live.base`) are skipped and remaining off-grid points are capped to the newest `2` (`flush_off_grid_cap = 2`, preserving prompt-end + reply-end fallback without multi-turn SWA write amplification).
   - `parkState` refuses reuse and clears the live record + resets the model whenever a seat has `error_code != null`, an open `verify != null`, or `marked`; static-ledger loads commit checkpoints on client disconnect (`cancelledNeedsCheckpoints = true`); `diskRestoreFailed` poisons corrupted SSD entries and falls back to cold prefill with a warning log.
 
 ---
@@ -194,6 +195,5 @@ Step-5 follows the architecture seam ([engine-arch-seam](engine-arch-seam.md)): 
 
 - **No published STQ pack yet:** `packs.aliases` is empty and no full-scale STQ pack is hosted on Hugging Face. Once quantized and KLD-verified, pack aliases, tier table rows (`README.md`, `docs/usage.md`), and measured tok/s + KLD figures will be added.
 - **No full-checkpoint tok/s or KLD numbers yet:** all current tests run against tiny BF16 (`STEP5_BF16_TINY*`) and tiny STQ (`STEP5_STQ_TINY`) fixtures.
-- **Restore-point memory footprint on high-concurrency loads:** every seat eagerly reserves `point_slots = 12` fixed restore-point slots (`681 MiB` at `kv8`, `1,251 MiB` at BF16). The ledger bills this honestly in `RequestTerms.points`; lazy per-slot allocation is a future capacity optimization.
-- **SSD-tier disk byte-rate estimate:** `bills_policy.diskBytesPerToken` counts the `70,656 B/tok` KV component and omits the `736 B/tok` E4M3fn summary (~1.9% at `kv8`, ~3.6% at `kv4`). RAM admission and the static memory bill are exact through `step5_bill.ledgerTerms`.
+- **Restore-point memory footprint on high-concurrency loads:** every seat eagerly reserves `point_slots = 7` fixed restore-point slots (`397 MiB` at `kv8`, `730 MiB` at BF16; tightened from `12` slots). The ledger bills this honestly in `RequestTerms.points`; lazy per-slot allocation is a future capacity optimization.
 - **Shared Cooler contract sweeps:** Step-5 has its own prefix, MTP-3, grouped, and late-kernel tests; full Cooler contract fault/load sweep parity across all `cooler_*_test.zig` cells and live HTTP matrix runs against a real pack remain next steps.
