@@ -965,18 +965,22 @@ pub const Model = struct {
         const n_img: usize = if (vision) |vr| mlx.mlx_array_size(vr.rows) / c.dim else 0;
         const spliced = if (self.splicesImage(ids, vision)) blk: {
             const vr = vision.?;
+            const total_elems = mlx.mlx_array_size(vr.rows);
+            if (total_elems % c.dim != 0) return error.Hy4ImageRowsShort;
             const pick = try self.gpa.alloc(u32, ids.len);
             defer self.gpa.free(pick);
-            var k: usize = vr.offset;
+            var chunk_img_count: usize = 0;
             for (ids, pick, 0..) |id, *d, i| {
                 if (id == c.image_id) {
-                    d.* = @intCast(ids.len + k);
-                    k += 1;
+                    d.* = @intCast(ids.len + chunk_img_count);
+                    chunk_img_count += 1;
                 } else d.* = @intCast(i);
             }
-            if (k > n_img) return error.Hy4ImageRowsShort;
+            const end = std.math.add(usize, vr.offset, chunk_img_count) catch return error.Hy4ImageRowsShort;
+            if (end > n_img) return error.Hy4ImageRowsShort;
             const sel = try o.own(try mlx.newData(pick.ptr, &[_]c_int{t}, .uint32));
-            const img = try o.reshape(vr.rows, &.{ @intCast(n_img), @intCast(c.dim) });
+            const img_all = try o.reshape(vr.rows, &.{ @intCast(n_img), @intCast(c.dim) });
+            const img = try o.slice(img_all, 0, @intCast(vr.offset), @intCast(end));
             const out = try o.take(try o.concat(&.{ e, try o.cast(img, .float32) }, 0), sel, 0);
             // Evaluated before `pick` is freed: an array made from host data may read it when it is evaluated.
             try mlx.check(mlx.mlx_array_eval(out));
@@ -1088,7 +1092,7 @@ pub const Model = struct {
                 const cut = thr - at;
                 const sel = try fwd.recalledAt(o, try o.slice(x, 0, r0 + cut, r1), try o.slice(p.q_resid, 0, r0 + cut, r1), all, iw, ig, thr, n);
                 if (self.keep_hidden and last == n) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, cut, env.journals(n - p0));
-                const flat = try o.reshape(sel.rows, &.{ (rows - cut) * fwd.selectedWidth(sel.rows) });
+                const flat = try o.reshape(sel.rows, &.{(rows - cut) * fwd.selectedWidth(sel.rows)});
                 return fwd.attendStraddleGated(o, sin, qs, cut, try hy4_kv.latentRange(kv, o, &keys, 0, thr), try o.slice(keys.k_pe.?, 0, 0, thr), at, try hy4_kv.latentAt(kv, o, &keys, flat), try o.take(keys.k_pe.?, flat, 0), sel.keep, L.attn, L.geometry, tap);
             }
             const sel = if (sin.index != null and r0 >= sin.index.?.r0)

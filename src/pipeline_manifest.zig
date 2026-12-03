@@ -82,7 +82,7 @@ pub fn encode(a: std.mem.Allocator, key: []const u8, recipes: []const Recipe) ![
     try putBytes(&out, a, key);
     try putU32(&out, a, @intCast(recipes.len));
     for (recipes) |r| {
-        try out.append(a, @intFromEnum(r.kind));
+        try out.append(a, @backingInt(r.kind));
         try putBytes(&out, a, r.function);
         try putBytes(&out, a, r.key);
         try putBytes(&out, a, r.text);
@@ -642,7 +642,7 @@ fn pruneAt(
 // ── Cached Static-Bill Plan Envelopes ──
 
 pub const envelope_magic = "SUSHIPLN";
-pub const envelope_version: u32 = 1;
+pub const envelope_version: u32 = 2;
 pub const envelope_suffix = ".plan.bin";
 pub const envelope_file_name_len = 32 + envelope_suffix.len;
 pub const max_envelope_arch_bytes: usize = 256;
@@ -1033,7 +1033,6 @@ test "pipeline manifest: a damaged file is reported with its reason and its dire
     try testing.expectEqualStrings(dir, &got.unreadable.dir);
     try testing.expectEqualStrings("ManifestChecksum", got.unreadable.reason);
 }
-
 
 test "pipeline manifest: a write leaves no temp file, and a prune removes the other builds of the scope but the newest" {
     const io = testing.io;

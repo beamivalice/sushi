@@ -186,20 +186,22 @@ pub fn resetCache(xfm: Model) !void {
 pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
     const c = config.hy4flash orelse return @splat('0');
+    const exp_rates = config.expert_quant_rates orelse 0;
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
     for ([_]struct { []const u8, u64 }{
-        .{ "layers", c.layers },                                 .{ "dim", c.dim },
-        .{ "vocab", config.vocab_size },                         .{ "hc mult", c.hc_mult },
-        .{ "sparse heads", c.sparse_heads },                     .{ "sliding heads", c.sliding_heads },
-        .{ "kv lora", c.kv_lora },                               .{ "q lora", c.q_lora },
-        .{ "rope", c.rope_dim },                                 .{ "window", c.window },
-        .{ "index group", c.indexer.group },                     .{ "index topk", c.indexer.group_topk },
-        .{ "index heads", c.indexer.heads },                     .{ "experts", c.experts },
-        .{ "top k", c.top_k },                                   .{ "expert width", c.moe_inter },
-        .{ "expert layout", @backingInt(config.expert_layout) }, .{ "tile order", @intFromEnum(config.expert_tile_order) },
-        .{ "streamed", @intFromBool(config.expert_streaming) },  .{ "dfly2", @intFromBool(drafterOn(config)) },
-        .{ "start width", config.prefillStartWidth() },
+        .{ "layers", c.layers },                                  .{ "dim", c.dim },
+        .{ "vocab", config.vocab_size },                          .{ "hc mult", c.hc_mult },
+        .{ "sparse heads", c.sparse_heads },                      .{ "sliding heads", c.sliding_heads },
+        .{ "kv lora", c.kv_lora },                                .{ "q lora", c.q_lora },
+        .{ "rope", c.rope_dim },                                  .{ "window", c.window },
+        .{ "index group", c.indexer.group },                      .{ "index topk", c.indexer.group_topk },
+        .{ "index heads", c.indexer.heads },                      .{ "experts", c.experts },
+        .{ "top k", c.top_k },                                    .{ "expert width", c.moe_inter },
+        .{ "expert layout", @backingInt(config.expert_layout) },  .{ "tile order", @backingInt(config.expert_tile_order) },
+        .{ "expert quant rate", config.expert_quant_rate.n },     .{ "expert quant rates lo", @truncate(exp_rates) },
+        .{ "expert quant rates hi", @truncate(exp_rates >> 64) }, .{ "streamed", @intFromBool(config.expert_streaming) },
+        .{ "dfly2", @intFromBool(drafterOn(config)) },            .{ "start width", config.prefillStartWidth() },
     }) |f| d.addInt(f[0], f[1]);
     @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
     return d.hex();
@@ -212,7 +214,7 @@ fn archWarmMarker(scope: [16]u8, config: *const Config, joined: usize, kv: @impo
     var d: manifest.Digest = .{};
     d.add("scope", &scope);
     d.addInt("joined", joined);
-    d.addInt("kv scheme", @intFromEnum(kv.scheme));
+    d.addInt("kv scheme", @backingInt(kv.scheme));
     d.addInt("kv bits", kv.bits);
     d.addInt("kv group", kv.group_size);
     d.addInt("dfly2", @intFromBool(drafterOn(config)));

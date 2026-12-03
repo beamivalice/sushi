@@ -1442,6 +1442,8 @@ pub const EnvelopeKeyInput = struct {
     resident: bool = true,
     slots_per_layer: u16 = 0,
     drop_n: u16 = 0,
+    cache_bias_on: bool = false,
+    pick_tolerance_on: bool = false,
     stream_f32: bool = false,
     decode_async_ladder: u32 = 0,
     qsa_gather_flags: u8 = 0,
@@ -1524,6 +1526,8 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("resident", @intFromBool(in.resident));
     d.addInt("slots per layer", in.slots_per_layer);
     d.addInt("drop n", in.drop_n);
+    d.addInt("cache bias on", @intFromBool(in.cache_bias_on));
+    d.addInt("pick tolerance on", @intFromBool(in.pick_tolerance_on));
     d.addInt("stream f32", @intFromBool(in.stream_f32));
     d.addInt("decode ladder", in.decode_async_ladder);
     d.addInt("qsa gather flags", in.qsa_gather_flags);
@@ -1618,6 +1622,8 @@ pub fn envelopeKeyFor(
         .resident = if (xfm.expert_stream) |e| e.plan.resident else true,
         .slots_per_layer = if (xfm.expert_stream) |e| e.plan.slots_per_layer else 0,
         .drop_n = if (xfm.expert_stream) |e| e.geometry.drop_n else 0,
+        .cache_bias_on = if (xfm.expert_stream) |e| e.cache_bias > 0 else false,
+        .pick_tolerance_on = @import("../expert_plan.zig").pick_tolerance > 0,
         .stream_f32 = xfm.arch_state.qwen4.stream_f32 or trunk_mod.diagEnvOn("QWEN4_STREAM_F32"),
         .decode_async_ladder = xfm.arch_state.qwen4.decode_async_ladder,
         .qsa_gather_flags = @as(u8, @intFromBool(@import("qwen4_qsa_attn.zig").qsaBatchedGatherOn(1))) |
@@ -1793,6 +1799,47 @@ test "qwen4 plan: envelopeKey invalidates on every key input mutation" {
     var m_topk = base;
     m_topk.num_experts_per_tok = 8;
     try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_topk)));
+
+    var m_bias = base;
+    m_bias.cache_bias_on = true;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_bias)));
+
+    var m_tol = base;
+    m_tol.pick_tolerance_on = true;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_tol)));
+}
+
+test "qwen4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {
+    const t = std.testing;
+    const expert_plan = @import("../expert_plan.zig");
+    const saved_tol = expert_plan.pick_tolerance;
+    defer expert_plan.pick_tolerance = saved_tol;
+    expert_plan.pick_tolerance = 0;
+
+    var xfm: Trunk = undefined;
+    xfm.config = .{ .expert_streaming = true };
+    xfm.arch_state = .{ .qwen4 = .{} };
+    xfm.moe_layers = null;
+    var eng: expert_stream.Engine = undefined;
+    eng.plan = .{ .slots_per_layer = 32, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
+    eng.geometry = .{ .layers = 2, .experts = 64, .hidden = 64, .intermediate = 64 };
+    eng.cache_bias = 0;
+    xfm.expert_stream = &eng;
+    const mk: manifest.Key = .{ .scope = @splat('q'), .build = @splat('3') };
+    const kv = KVQuantConfig.engine_default;
+
+    const k_base = envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false);
+    try t.expectEqualSlices(u8, &k_base, &envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false));
+
+    eng.cache_bias = 0.5;
+    const k_bias = envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_base, &k_bias));
+
+    eng.cache_bias = 0;
+    expert_plan.pick_tolerance = 0.1;
+    const k_tol = envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_base, &k_tol));
+    try t.expect(!std.mem.eql(u8, &k_bias, &k_tol));
 }
 
 test "qwen4 plan: wideProbeWidths covers pre-threshold INT8 NAX cliffs and int8NaxFlags tracks reference_route" {

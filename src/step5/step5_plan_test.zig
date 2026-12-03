@@ -199,6 +199,36 @@ test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distingui
         e7.mtp_layers = 3;
         e7.keep_hidden = true;
         try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e7)));
+
+        var e8 = env_base;
+        e8.cache_bias_on = true;
+        try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e8)));
+    }
+
+    // N392-03: envelopeKeyFor invalidates when engine.cache_bias toggles from 0 to > 0.
+    {
+        const expert_stream = @import("../expert_stream.zig");
+        var m: step5_model.Model = undefined;
+        m.config = .{};
+        m.keep_hidden = false;
+        m.serves_requests = false;
+        m.streamed = true;
+        m.embed_gpu = null;
+        m.embed_gather = null;
+        m.lm_head = .{};
+        m.quant = .{};
+        m.prefetch_lead_rows = 0;
+        m.stq_experts = @splat(null);
+        var eng: expert_stream.Engine = undefined;
+        eng.layers = &.{};
+        eng.geometry = .{ .layers = 2, .experts = 64, .hidden = 64, .intermediate = 64, .exl3_n = 40 };
+        eng.plan = .{ .slots_per_layer = 16, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
+        eng.cache_bias = 0;
+        m.experts = &eng;
+        const ek0 = step5_plan.envelopeKeyFor(mk, &m, 2048, null, kv, false, 0, 4, false);
+        eng.cache_bias = 0.5;
+        const ek1 = step5_plan.envelopeKeyFor(mk, &m, 2048, null, kv, false, 0, 4, false);
+        try testing.expect(!std.mem.eql(u8, &ek0, &ek1));
     }
 }
 
@@ -635,4 +665,68 @@ test "step5 bill: visionEncodeArenaFloor and warmFloorChunkBytes bound the live 
     var no_vis = s.ld.config;
     no_vis.keeps_tower = false;
     try testing.expectEqual(@as(u64, 0), step5_bill.visionEncodeArenaFloor(&no_vis));
+}
+
+test "step5 streamed prefill split: keep_acc_live mirrors live prefillSplitAsync in dry and live (N392-04)" {
+    for ([_]bool{ false, true }) |use_split| {
+        for ([_]c_int{ 511, 512, 4096 }) |rows| {
+            for ([_]bool{ false, true }) |on_engine| {
+                for ([_]bool{ false, true }) |has_drop| {
+                    for ([_]bool{ false, true }) |warm_cache_only| {
+                        const keep = step5_model.Model.prefillSplitKeepAccLive(use_split, rows, on_engine, has_drop, warm_cache_only);
+                        try testing.expectEqual(keep, step5_model.Model.prefillSplitAsync(use_split, rows, on_engine, false, has_drop, warm_cache_only));
+                        try testing.expect(!step5_model.Model.prefillSplitAsync(use_split, rows, on_engine, true, has_drop, warm_cache_only));
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "step5 plan: joined decode, draftBatch, and joined-groups verify cover 9..16 BF16 NAX and <=8 SIMD arms (N392-06)" {
+    const group_policy = @import("../group_spec_policy.zig");
+    const exl3 = @import("sushi_exl3");
+    const bf16_cap: usize = @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX);
+    const simd_cap: usize = @intCast(exl3.project_rows.PROJECT_ROWS_MAX);
+    try testing.expectEqual(bf16_cap, step5_plan.group_probe_bf16_cap);
+
+    // 1. Joined-groups verify (mtp_layers=3 -> cap_w=4, joined=32, slots=8): must pick both INT8 NAX (sum=32)
+    //    and a <=16-row BF16 NAX template (sum<=16), matching Hy4-Flash.
+    var templates: [step5_plan.max_group_templates][group_policy.max_rows]u16 = undefined;
+    const n_tpl = step5_plan.groupWidthTemplates(3, 32, 8, &templates);
+    try testing.expect(n_tpl > 0);
+    const picks = group_policy.selectGroupProbeTemplates(templates[0..n_tpl], 8, step5_plan.group_probe_bf16_cap);
+    var has_int8 = false;
+    var has_bf16 = false;
+    for (picks.sums[0..picks.len]) |s| {
+        if (s > bf16_cap) has_int8 = true;
+        if (s <= bf16_cap) has_bf16 = true;
+    }
+    try testing.expect(has_int8);
+    try testing.expect(has_bf16);
+
+    // 2. Plain joined decode: joined=32 covers INT8 NAX (32), BF16 NAX (16), and SIMD (8) without duplicates;
+    //    joined=16 covers BF16 NAX (16) and SIMD (8); joined=8 covers SIMD (8) only.
+    var plain_buf: [4]usize = undefined;
+    const w32 = step5_plan.plainJoinedProbeWidths(32, fwd.max_joined_slots, &plain_buf);
+    try testing.expectEqualSlices(usize, &.{ 16, 32, 8 }, w32);
+    const w32_wide = step5_plan.plainJoinedProbeWidths(32, 32, &plain_buf);
+    try testing.expectEqualSlices(usize, &.{ 32, 16, 8 }, w32_wide);
+    const w16 = step5_plan.plainJoinedProbeWidths(16, fwd.max_joined_slots, &plain_buf);
+    try testing.expectEqualSlices(usize, &.{ 16, 8 }, w16);
+    const w8 = step5_plan.plainJoinedProbeWidths(8, fwd.max_joined_slots, &plain_buf);
+    try testing.expectEqualSlices(usize, &.{8}, w8);
+
+    // 3. draftBatch clamped widths: when slots*(n_use+1) crosses BF16 (16) and SIMD (8) cliffs,
+    //    both clamped arms are probed without duplicates.
+    var clamp_buf: [2]usize = undefined;
+    // 4 slots x (3+1)=16 -> crosses SIMD (8) only -> simd_w = 8/4 - 1 = 1.
+    try testing.expectEqualSlices(usize, &.{1}, step5_plan.draftBatchClampedWidths(4, 3, &clamp_buf));
+    // 6 slots x (3+1)=24 -> crosses BF16 (16) -> bf16_w = 16/6 - 1 = 1; SIMD 8/6 - 1 = 0 (skipped).
+    try testing.expectEqualSlices(usize, &.{1}, step5_plan.draftBatchClampedWidths(6, 3, &clamp_buf));
+    // 3 slots x (5+1)=18 -> bf16_w = 16/3 - 1 = 4, simd_w = 8/3 - 1 = 1 (both emitted!).
+    try testing.expectEqualSlices(usize, &.{ 4, 1 }, step5_plan.draftBatchClampedWidths(3, 5, &clamp_buf));
+    // 2 slots x (3+1)=8 <= simd_cap -> no extra clamped probes needed.
+    try testing.expect(2 * (3 + 1) <= simd_cap);
+    try testing.expectEqualSlices(usize, &.{}, step5_plan.draftBatchClampedWidths(2, 3, &clamp_buf));
 }
