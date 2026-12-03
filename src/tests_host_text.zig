@@ -13,8 +13,8 @@ test {
     _ = @import("reply_tags.zig");
     _ = @import("tool_syntax.zig");
     _ = @import("tool_schema.zig");
-    _ = @import("tool_calls.zig");
-    _ = @import("think_tags.zig");
+    _ = @import("tool_calls_test.zig");
+    _ = @import("think_tags_test.zig");
     _ = @import("tool_reading.zig");
     _ = @import("reply.zig");
     _ = @import("reply_stream.zig");

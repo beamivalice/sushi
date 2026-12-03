@@ -52,6 +52,46 @@ pub fn parseArgs(allocator: std.mem.Allocator, text: []const u8) !std.json.Parse
     return std.json.parseFromSlice(std.json.Value, allocator, text, .{ .parse_numbers = false });
 }
 
+/// Return the substring of `content` covering the first brace-balanced JSON
+/// object, or null if no balanced object is present. Handles quoted strings
+/// (so `}` inside a string doesn't close the object) and escape sequences.
+/// Used to tolerate the DSV4 `{"…"}}` extra-trailing-`}` artifact.
+pub fn balancedJsonObject(content: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, content, " \t\n\r");
+    const start = std.mem.indexOfScalar(u8, trimmed, '{') orelse return null;
+    var depth: i32 = 0;
+    var in_string: bool = false;
+    var escape: bool = false;
+    var i: usize = start;
+    while (i < trimmed.len) : (i += 1) {
+        const c = trimmed[i];
+        if (escape) {
+            escape = false;
+            continue;
+        }
+        if (in_string) {
+            if (c == '\\') {
+                escape = true;
+                continue;
+            }
+            if (c == '"') in_string = false;
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            continue;
+        }
+        if (c == '{') {
+            depth += 1;
+        } else if (c == '}') {
+            depth -= 1;
+            if (depth == 0) return trimmed[start .. i + 1];
+            if (depth < 0) return null; // mismatched — give up
+        }
+    }
+    return null;
+}
+
 /// Does the OpenAI-shaped tools array declare a function with this name?
 /// Accepts both the wrapped ({"type":"function","function":{…}}) and flat
 /// forms, mirroring `toolPropertiesFor`. An unparseable/odd `tools_json`

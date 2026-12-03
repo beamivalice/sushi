@@ -46,6 +46,7 @@ const shared_subdirs = [_][]const u8{
     "kernels",
     "template",
     "text",
+    "tool_calls",
     "tp",
     "sushibar",
     "assets",

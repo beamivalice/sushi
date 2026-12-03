@@ -48,6 +48,7 @@ const shared_subdirs = [_][]const u8{
     "template",
     "tensor",
     "text",
+    "tool_calls",
     "tp",
     "webui",
 };
@@ -171,7 +172,7 @@ fn evalStaticString(arena: std.mem.Allocator, tree: *const Ast, start: Node.Inde
 
 fn markStringSubtree(tree: *const Ast, node: Node.Index, skip: []bool, depth: u8) void {
     if (depth >= 32) return;
-    const idx: usize = @intFromEnum(node);
+    const idx: usize = @backingInt(node);
     if (idx >= skip.len) return;
     skip[idx] = true;
     switch (tree.nodeTag(node)) {

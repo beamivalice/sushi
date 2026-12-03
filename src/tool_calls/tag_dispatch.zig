@@ -1,0 +1,563 @@
+//! Top-level multi-dialect tool-call scan loop and dialect dispatch.
+//! Rank 5 in the `chat-parse-layer` DAG (may import L0..L2, `json_repair` Rank 3, and `xml_hermes` Rank 4).
+const std = @import("std");
+const reply_tags = @import("../reply_tags.zig");
+const tool_syntax = @import("../tool_syntax.zig");
+const tool_reading = @import("../tool_reading.zig");
+const json_repair = @import("json_repair.zig");
+const xml_hermes = @import("xml_hermes.zig");
+const Dialect = tool_syntax.Dialect;
+const ParsedToolCall = tool_syntax.ParsedToolCall;
+const jsonIsValidObject = tool_syntax.jsonIsValidObject;
+const balancedJsonObject = tool_syntax.balancedJsonObject;
+const BARE_INVOKE = tool_syntax.BARE_INVOKE;
+const hermesParamSpanEnclosing = tool_syntax.hermesParamSpanEnclosing;
+const jsonBodyStringEnd = tool_syntax.jsonBodyStringEnd;
+const NoteSink = json_repair.NoteSink;
+const truncatedJsonCallName = json_repair.truncatedJsonCallName;
+const unwrapDoubleBraces = json_repair.unwrapDoubleBraces;
+const tryParseJsonToolCall = json_repair.tryParseJsonToolCall;
+const appendBareJsonCalls = json_repair.appendBareJsonCalls;
+const looseRepairToolCallJson = json_repair.looseRepairToolCallJson;
+const opensourceTagRepair = xml_hermes.opensourceTagRepair;
+const hermesSpecialOpenerRepair = xml_hermes.hermesSpecialOpenerRepair;
+const stripParametersWrapper = xml_hermes.stripParametersWrapper;
+const parseSelfClosingToolTag = xml_hermes.parseSelfClosingToolTag;
+const parseXmlElementTagToolCall = xml_hermes.parseXmlElementTagToolCall;
+const parseDsmlToolCalls = xml_hermes.parseDsmlToolCalls;
+const parseInvokeToolCalls = xml_hermes.parseInvokeToolCalls;
+const parseArgKeyToolCalls = xml_hermes.parseArgKeyToolCalls;
+const parseXmlElementToolCall = xml_hermes.parseXmlElementToolCall;
+const parseHermesToolCall = xml_hermes.parseHermesToolCall;
+
+/// `parseToolCallsAs`, and `open_bare`: the tool a bare unmarked JSON call names when the generation left it open (the
+/// name is whole, the object or its array element never closed), owned by the caller. Bare JSON is read only when no
+/// marked call is, so a marked call's text never sets it.
+pub fn parseToolCallsOpen(reading: reply_tags.Reading, allocator: std.mem.Allocator, text: []const u8, dialect: ?Dialect, open_bare: *?[]u8, sink: NoteSink) !?[]ParsedToolCall {
+    const calls = try parseToolCallsLead(reading, allocator, text, dialect, open_bare, sink);
+    errdefer {
+        if (calls) |cs| {
+            for (cs) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(cs);
+        }
+        if (open_bare.*) |name| {
+            allocator.free(name);
+            open_bare.* = null;
+        }
+    }
+    if (open_bare.*) |name| if (try reply_tags.withoutLead(allocator, name)) |bare| {
+        allocator.free(name);
+        open_bare.* = bare;
+    };
+    const cs = calls orelse return null;
+    try dropLeads(allocator, cs);
+    return cs;
+}
+
+/// A think tag token a call's value holds is the tag the model wrote: no call carries a tag's lead (`reply_tags.withoutLead`).
+pub fn dropLeads(allocator: std.mem.Allocator, calls: []ParsedToolCall) !void {
+    for (calls) |*tc| {
+        if (try reply_tags.withoutLead(allocator, tc.name)) |bare| {
+            allocator.free(tc.name);
+            tc.name = bare;
+        }
+        if (try reply_tags.withoutLead(allocator, tc.arguments)) |bare| {
+            allocator.free(tc.arguments);
+            tc.arguments = bare;
+        }
+    }
+}
+
+fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allocator, reply_text: []const u8, dialect: ?Dialect, open_bare: *?[]u8, sink: NoteSink) !?[]ParsedToolCall {
+    // The parsers know no lead: a token opener is read bare, and one plain pieces spell is hidden from them.
+    const bare = if (reply_reading == .call_token) try reply_tags.tokenOpenersAsText(allocator, reply_text) else null;
+    defer if (bare) |b| allocator.free(b);
+    const text = bare orelse reply_text;
+    const reading: reply_tags.Reading = if (reply_reading == .call_token) .token else reply_reading;
+    // Strip thinking blocks if present
+    var effective_text = text;
+    var tags: reply_tags.Tags = .{ .reading = reading };
+    if (tool_reading.firstOutsideCalls(text, 0, true, &tags, .channel_close)) |end| {
+        effective_text = std.mem.trimStart(u8, text[end.pos + end.len ..], "\n ");
+    } else if (tool_reading.firstOutsideCalls(text, 0, true, &tags, .think_close)) |close| {
+        effective_text = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
+    }
+
+    const opensource_fixed = try opensourceTagRepair(reading, allocator, effective_text);
+    defer if (opensource_fixed) |r| allocator.free(r);
+    if (opensource_fixed) |r| effective_text = r;
+
+    const special_fixed = try hermesSpecialOpenerRepair(reading, allocator, effective_text);
+    defer if (special_fixed) |r| allocator.free(r);
+    if (special_fixed) |r| effective_text = r;
+
+    var calls = std.ArrayList(ParsedToolCall).empty;
+    errdefer {
+        for (calls.items) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        calls.deinit(allocator);
+    }
+
+    // Look for `<tool…>…</tool…>` patterns. DSV4-Flash hallucinates the
+    // spec aggressively; we accept the entire training-bias family:
+    //   • `<tool_call>JSON</tool_call>`                      (canonical Hermes)
+    //   • `<tool_call name="X">JSON</tool_call>`             (attribute style)
+    //   • `<tool_call …>JSON</tool_request>`                 (mismatched close)
+    //   • `<tool_calls>JSON</tool_calls>`                    (plural form)
+    //   • `<tool_calls name="X">{args}</tool_calls>`         (plural + attr)
+    //   • `<tool name="X">{args}</tool_calls>`               (bare-tool open, plural close — nested wrappers)
+    //   • `<tool>{json}</tool>`                              (bare tag, body has name+args)
+    //   • `<tool name="X" arguments="{...}"/>`               (SELF-CLOSING — DSV4 emits this routinely;
+    //                                                          parseSelfClosingToolTag handles broken-quote
+    //                                                          variants like `…"}'/>` too)
+    // Approach: search for the prefix `<tool` (5 chars). Skip the Gemma 4
+    // close marker `<tool_call|>`. Try the self-closing form first (cheap
+    // attribute scan + balanced-JSON extraction; tolerates the model's
+    // mismatched quotes). If that doesn't match, fall through to the
+    // open/close-marker path: scan to the next `>`, optionally capturing
+    // `name="X"` / `name='X'`, then locate the earliest of `</tool>`,
+    // `</tool_call>`, `</tool_calls>`, `</tool_request>`, `</tool_requests>`.
+    // When the body fails to parse, advance only past the OPENING `>` so any
+    // inner `<tool…>` blocks get a chance — this is what makes the outer
+    // `<tool_calls>` wrapper case work.
+    //
+    // DeepSeek-V4 native DSML (`<｜DSML｜invoke …>`): distinctive fullwidth-bar
+    // marker no other family emits, and the generic `<tool` scan never sees
+    // it (the byte before "tool_calls" is `｜`, not `<`).
+    // GLM's bare `<tool_call>NAME<arg_key>…` format is tried before the generic `<tool` scan, which would misread
+    // its non-JSON arg_key/arg_value body; when a family above it matched, the generic scan is skipped but the
+    // shared safety net at the bottom still runs. The function-tag dialect reads the generic scan first.
+    if (dialect != .function_tag) try parseTaggedFamilies(reading, allocator, effective_text, &calls, dialect);
+    const generic_start = calls.items.len;
+    var search_pos: usize = if (calls.items.len > 0) effective_text.len else 0;
+    while (search_pos < effective_text.len) {
+        const rel = std.mem.indexOf(u8, effective_text[search_pos..], "<tool") orelse break;
+        const after_tool = search_pos + rel + "<tool".len;
+        if (after_tool >= effective_text.len) break;
+
+        // Reject anything that isn't actually a tool open tag — the char
+        // right after `<tool` must be `>`, whitespace, or `_` (suffix coming).
+        // Anything else is text like `<toolkit>` or `<toolbar>`; advance past
+        // `<tool` and keep scanning.
+        const next = effective_text[after_tool];
+        if (next != '>' and next != ' ' and next != '\t' and next != '\n' and next != '_') {
+            search_pos = after_tool;
+            continue;
+        }
+        // If suffix is `_`, the only accepted continuations are
+        // `_call`, `_calls`, `_request`, `_requests`. Any OTHER suffix gets
+        // one more chance as the XML-element-TAG form before being rejected:
+        // DSV4 embeds the tool name in the tag itself —
+        //   `<tool_read>\n<path>mlx.html</path>\n</tool_read>`
+        // (2026-06-10 pi html-ds4 capture; both calls leaked as text and pi
+        // scored 0/4). Conditions kept tight: tag must close with `>` right
+        // after the name (no attributes), an EXACT `</tool_NAME>` close must
+        // exist, the name must not be a result-ish marker (`<tool_output>`
+        // is DSV4 hallucinating a result, not calling a tool named
+        // "output"), and the body must be entirely `<key>value</key>` args.
+        if (next == '_') {
+            const accepted = [_][]const u8{ "_call", "_calls", "_request", "_requests" };
+            var matched = false;
+            for (accepted) |suf| {
+                if (after_tool + suf.len > effective_text.len) continue;
+                if (!std.mem.eql(u8, effective_text[after_tool .. after_tool + suf.len], suf)) continue;
+                // Char right after the suffix must be tag-terminating; otherwise
+                // `_call` could swallow `<tool_called_X>`.
+                const post = after_tool + suf.len;
+                if (post >= effective_text.len) break;
+                const c = effective_text[post];
+                if (c == '>' or c == ' ' or c == '\t' or c == '\n' or c == '/' or c == '|') {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                const origin = after_tool - "<tool".len;
+                if (try parseXmlElementTagToolCall(allocator, effective_text[origin..])) |etc| {
+                    try calls.append(allocator, .{ .name = etc.call.name, .arguments = etc.call.arguments });
+                    search_pos = origin + etc.consumed;
+                    continue;
+                }
+                search_pos = after_tool;
+                continue;
+            }
+        }
+
+        // Self-closing `<tool …/>` form first — DSV4 emits this routinely
+        // and the open/close scan below won't find a `</tool*>` close, so
+        // without this branch the call gets dropped silently.
+        const tag_origin = after_tool - "<tool".len;
+        if (parseSelfClosingToolTag(effective_text[tag_origin..])) |sc| {
+            const name_owned = try allocator.dupe(u8, sc.name);
+            errdefer allocator.free(name_owned);
+            const args_owned = try allocator.dupe(u8, sc.arguments);
+            try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned });
+            search_pos = tag_origin + sc.consumed;
+            continue;
+        }
+
+        // Scan the opening tag to its `>`, capturing optional name attr.
+        var attr_name: ?[]const u8 = null;
+        var content_start: usize = 0;
+        {
+            var i: usize = after_tool;
+            // Bound the scan so a malformed input can't run wild.
+            const limit = @min(effective_text.len, after_tool + 256);
+            while (i < limit and effective_text[i] != '>') : (i += 1) {
+                if (effective_text[i] != 'n') continue;
+                if (i + 5 > effective_text.len) continue;
+                if (!std.mem.eql(u8, effective_text[i .. i + 5], "name=")) continue;
+                const q_pos = i + 5;
+                if (q_pos >= effective_text.len) break;
+                const quote = effective_text[q_pos];
+                if (quote != '"' and quote != '\'') continue;
+                const val_start = q_pos + 1;
+                const val_end_rel = std.mem.indexOfScalar(u8, effective_text[val_start..], quote) orelse break;
+                attr_name = effective_text[val_start .. val_start + val_end_rel];
+                i = val_start + val_end_rel;
+            }
+            if (i >= limit or effective_text[i] != '>') {
+                // Unclosed opening tag — skip past `<tool` and keep going.
+                search_pos = after_tool;
+                continue;
+            }
+            content_start = i + 1;
+        }
+        // Find the close marker. Prefer the close matching the OPENING tag's
+        // name (`<tool_calls>` closes at `</tool_calls>`, never at a
+        // `</tool_name>` child element inside the body — the XML-element
+        // form puts `</tool…>`-shaped children first). When no exact match
+        // exists, fall back to the earliest `</tool…>` with ANY suffix of
+        // word characters: DSV4 hallucinates closes freely (`</tool_action>`
+        // was captured live closing a `<tool_call>` open), and pinning an
+        // exact-name list drops the whole call and leaks it as visible text.
+        var close_rel: ?usize = null;
+        var close_len: usize = 0;
+        {
+            const hay = effective_text[content_start..];
+            // Opening tag name: "tool" + suffix up to the attr/`>` delimiter.
+            var name_end = after_tool;
+            while (name_end < effective_text.len and
+                (std.ascii.isAlphanumeric(effective_text[name_end]) or effective_text[name_end] == '_')) : (name_end += 1)
+            {}
+            const open_name = effective_text[tag_origin + 1 .. name_end];
+            var exact_buf: [40]u8 = undefined;
+            if (open_name.len + 3 <= exact_buf.len) {
+                const exact = std.fmt.bufPrint(&exact_buf, "</{s}>", .{open_name}) catch unreachable;
+                var from: usize = 0;
+                while (std.mem.indexOfPos(u8, hay, from, exact)) |found| {
+                    // A `<parameter=…>` value or a JSON string may spell the wrapper's own close.
+                    if (hermesParamSpanEnclosing(hay, found)) |past| {
+                        from = past;
+                        continue;
+                    }
+                    if (jsonBodyStringEnd(hay, found)) |past| {
+                        from = @min(past, hay.len);
+                        continue;
+                    }
+                    close_rel = found;
+                    close_len = exact.len;
+                    break;
+                }
+            }
+            if (close_rel == null) {
+                var cpos: usize = 0;
+                while (std.mem.indexOf(u8, hay[cpos..], "</tool")) |found| {
+                    const open_at = cpos + found;
+                    var j = open_at + "</tool".len;
+                    const jlimit = @min(hay.len, j + 24);
+                    var word_only = true;
+                    while (j < jlimit and hay[j] != '>') : (j += 1) {
+                        const c = hay[j];
+                        if (!std.ascii.isAlphanumeric(c) and c != '_') {
+                            word_only = false;
+                            break;
+                        }
+                    }
+                    if (word_only and j < jlimit and hay[j] == '>') {
+                        if (hermesParamSpanEnclosing(hay, open_at)) |past| {
+                            cpos = past;
+                            continue;
+                        }
+                        if (jsonBodyStringEnd(hay, open_at)) |past| {
+                            cpos = @min(past, hay.len);
+                            continue;
+                        }
+                        close_rel = open_at;
+                        close_len = j + 1 - open_at;
+                        break;
+                    }
+                    cpos = open_at + "</tool".len;
+                }
+            }
+        }
+        if (close_rel == null) {
+            // No `</tool…>` close in sight. Two ways this happens in the
+            // wild: (1) the model emitted EOS mid-tool-call (`<tool_call>\n{
+            // …well-formed args…}` then nothing); (2) max_tokens truncated.
+            // The args object itself is usually intact — snap a balanced
+            // JSON object from right after the open tag and try to parse it.
+            // Function-tag form first: a parameter VALUE is arbitrary bytes and never names the tool.
+            const truncated_fn_tag = std.mem.indexOf(u8, effective_text[content_start..], "<function=") != null;
+            const truncated_json: ?[]const u8 = if (truncated_fn_tag) null else balancedJsonObject(effective_text[content_start..]);
+            if (truncated_json) |json_body| {
+                const json_off = @intFromPtr(json_body.ptr) - @intFromPtr(effective_text[content_start..].ptr);
+                const advance_to = content_start + json_off + json_body.len;
+                // Hermes shape (top-level "name" + "arguments"): use as-is.
+                if (tryParseJsonToolCall(allocator, json_body, sink)) |tc| {
+                    try calls.append(allocator, tc);
+                    search_pos = advance_to;
+                    continue;
+                }
+                // Attribute shape — body is JUST the args, take name from attr.
+                if (attr_name) |an| {
+                    const name_owned = try allocator.dupe(u8, an);
+                    errdefer allocator.free(name_owned);
+                    const args_owned = try allocator.dupe(u8, json_body);
+                    try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned });
+                    search_pos = advance_to;
+                    continue;
+                }
+            }
+            // Truncated Hermes/XML tool call: the model emitted
+            // `<tool_call><function=NAME><parameter=KEY>…` (Hermes function-tag)
+            // or the XML-element `<tool_name>NAME</tool_name>…` shape and ran
+            // out of tokens before ANY closing tag — so there's no balanced
+            // JSON to snap. The OPENING tags still carry the tool NAME; recover
+            // that (parseHermesToolCall breaks out of its parameter loop on a
+            // missing `</parameter>`, yielding name + `{}` args) so the call is
+            // recognized as a truncated writeFile instead of being DROPPED and
+            // leaked into visible content (live JFK-novel capture, 2026-06-20:
+            // a 19k-char writeFile cut off mid-content was silently lost and
+            // the app fired the wrong "malformed tag" ghost nudge). Recovering
+            // the name is enough for the client to fire the right chunk/append
+            // nudge; we do NOT salvage the partial content (a half-written file
+            // is worse than a re-issued chunked write). The text is truncated
+            // to its end here, so advance past it to terminate the scan.
+            if (parseHermesToolCall(allocator, effective_text[content_start..])) |tc| {
+                try calls.append(allocator, tc);
+                search_pos = effective_text.len;
+                continue;
+            }
+            if (parseXmlElementToolCall(allocator, effective_text[content_start..])) |tc| {
+                try calls.append(allocator, tc);
+                search_pos = effective_text.len;
+                continue;
+            }
+            // JSON dialect cut off INSIDE the object (EOS mid-string on a
+            // large edit): nothing balances, but a top-level `"name"` key is
+            // still the tool. NAME + `{}`, never a fragment.
+            if (truncatedJsonCallName(effective_text[content_start..])) |name| {
+                const name_owned = try allocator.dupe(u8, name);
+                errdefer allocator.free(name_owned);
+                const args_owned = try allocator.dupe(u8, "{}");
+                try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned });
+                search_pos = effective_text.len;
+                continue;
+            }
+            break;
+        }
+        const content = std.mem.trim(u8, effective_text[content_start .. content_start + close_rel.?], " \t\n\r");
+
+        // Pre-clean the body before the parse attempts. Two DSV4 quirks:
+        //   • The args object may be wrapped in `<parameters>…</parameters>`.
+        //   • The model sometimes emits an extra trailing `}` after the
+        //     proper JSON close. Find the first balanced JSON object via
+        //     depth tracking and use just that.
+        const unwrapped = stripParametersWrapper(content);
+        // Some models (often when echoing a Jinja `{{ }}` example) wrap the args
+        // object in an extra brace layer: `<tool_call>{{"name":…}}</tool_call>`.
+        // Strip one layer so the body parses as JSON. Only fires on the `{{…}}`
+        // shape (which otherwise fails to parse), so valid single-brace bodies are
+        // untouched. Mirrors the unwrap in `parseGemma4ToolCall`.
+        const balanced: []const u8 = unwrapDoubleBraces(balancedJsonObject(unwrapped) orelse unwrapped);
+
+        // Try to extract a tool call from the body. Three shapes, tried in
+        // priority order:
+        //   1. Attribute form (`name="X"` captured, body is JUST args).
+        //   2. Canonical Hermes JSON ({"name":"X","arguments":{...}}).
+        //   3. Hermes function-tag format (parseHermesToolCall).
+        var parsed_ok = false;
+        // 0. Function-tag form FIRST when the body actually carries a
+        // `<function=` opener. The dialect qwen 3.5/3.6's own template
+        // mandates rides inside the SAME `<tool_call>` wrapper the JSON form
+        // uses, and a `<parameter=…>` VALUE is arbitrary bytes — a written
+        // package.json made `balancedJsonObject` snap the FILE CONTENT, whose
+        // "name" key then became the tool name (live 2026-08-12: pi answered
+        // "Tool voxel-pagoda-garden not found" and the model looped on it).
+        // The JSON shapes below can never contain that opener, so this only
+        // reorders the case that was being read wrong.
+        if (std.mem.indexOf(u8, content, "<function=") != null) {
+            if (parseHermesToolCall(allocator, content)) |tc| {
+                try calls.append(allocator, tc);
+                parsed_ok = true;
+            }
+        }
+        if (!parsed_ok) {
+            if (attr_name) |an| {
+                if (std.json.parseFromSlice(std.json.Value, allocator, balanced, .{})) |parsed| {
+                    defer parsed.deinit();
+                    if (parsed.value == .object) {
+                        const name_owned = try allocator.dupe(u8, an);
+                        errdefer allocator.free(name_owned);
+                        const args_owned = try allocator.dupe(u8, balanced);
+                        try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned });
+                        parsed_ok = true;
+                    }
+                } else |_| {}
+            }
+        }
+        if (!parsed_ok) {
+            if (tryParseJsonToolCall(allocator, balanced, sink)) |tc| {
+                try calls.append(allocator, tc);
+                parsed_ok = true;
+            }
+        }
+        if (!parsed_ok) {
+            if (parseHermesToolCall(allocator, content)) |tc| {
+                try calls.append(allocator, tc);
+                parsed_ok = true;
+            }
+        }
+        if (!parsed_ok) {
+            if (parseXmlElementToolCall(allocator, content)) |tc| {
+                try calls.append(allocator, tc);
+                parsed_ok = true;
+            }
+        }
+
+        if (parsed_ok) {
+            // Body consumed cleanly — advance past the close marker.
+            search_pos = content_start + close_rel.? + close_len;
+        } else {
+            // Body wasn't a tool call. Advance only past the opening `>`
+            // so inner `<tool…>` blocks (if any) still get parsed. This is
+            // what makes the outer-wrapper case work: the outer
+            // `<tool_calls>` has no JSON body, but its content contains
+            // real `<tool name="X">` inner calls.
+            search_pos = content_start;
+        }
+    }
+    if (dialect != null and dialect != .function_tag) {
+        for (calls.items[generic_start..]) |*tc| tc.inferred = true;
+    }
+
+    if (dialect == .function_tag and calls.items.len == 0) try parseTaggedFamilies(reading, allocator, effective_text, &calls, dialect);
+
+    // Bare Hermes function tag with NO <tool_call> wrapper. The outer scan
+    // triggers on the substring `<tool`, which a lone `<function=…></function>`
+    // (even with a trailing `</tool_call>`, since that is `</too…`, not `<tool`)
+    // never provides — so a model that drops the OPENING <tool_call> would leak
+    // the whole call as visible text. Only fire when a `<function=` opener AND a
+    // `<parameter=` are both present, so prose that merely mentions the tag can't
+    // false-fire (parseHermesToolCall needs a real parameter to recover args).
+    if (calls.items.len == 0) {
+        if (std.mem.indexOf(u8, effective_text, "<function=") != null and
+            std.mem.indexOf(u8, effective_text, "<parameter=") != null)
+        {
+            if (parseHermesToolCall(allocator, effective_text)) |tc| {
+                var call = tc;
+                if (dialect != null and dialect != .function_tag) call.inferred = true;
+                try calls.append(allocator, call);
+            }
+        }
+    }
+
+    // Inferred `<invoke>` runs last among the tag families: a native call can carry
+    // invoke-shaped text inside a value.
+    if (calls.items.len == 0) try parseInvokeToolCalls(allocator, effective_text, &calls, BARE_INVOKE);
+
+    // If no <tool_call> tags, try to find raw JSON tool call(s).
+    if (calls.items.len == 0) {
+        const open = try appendBareJsonCalls(allocator, effective_text, &calls, sink);
+        if (open) |tail| open_bare.* = if (truncatedJsonCallName(tail)) |name| try allocator.dupe(u8, name) else null;
+        // Everything appended in this block was inferred from BARE JSON — no
+        // tag syntax anywhere. Mark provenance so the request chokepoint
+        // (server.parseToolCallsForRequest → filterInferredBySchema) can
+        // validate the name against the declared tools: the first balanced
+        // {"name": …} object in truncated prose/code is routinely a DATA
+        // record, not a call (the George Washington class).
+        for (calls.items) |*tc| tc.inferred = true;
+    }
+
+    dropUnnamedCalls(allocator, &calls);
+    if (calls.items.len == 0) {
+        calls.deinit(allocator);
+        return null;
+    }
+
+    // Final safety net: EVERY emitted call carries valid-JSON arguments, whatever
+    // converter built them. The direct-construction converters (Gemma custom
+    // format, Hermes) can still emit invalid JSON on a pathological value — e.g. a
+    // JSON-style string with a bad escape (`\q`) copied verbatim. std.json is the
+    // arbiter: if the args don't parse, try the tolerant re-serialize (which
+    // re-escapes lone backslashes / control bytes / inner quotes), and if THAT
+    // still fails, fall back to `{}` — a client can retry a named call with empty
+    // args, but invalid JSON it cannot parse at all. This makes the "args are
+    // always valid JSON" invariant structural, not per-converter.
+    for (calls.items) |*tc| {
+        if (jsonIsValidObject(allocator, tc.arguments)) continue;
+        if (looseRepairToolCallJson(allocator, tc.arguments)) |repaired| {
+            if (jsonIsValidObject(allocator, repaired)) {
+                allocator.free(tc.arguments);
+                tc.arguments = repaired;
+                continue;
+            }
+            allocator.free(repaired);
+        }
+        sink.on_unrepairable_args(tc.name);
+        const empty = try allocator.dupe(u8, "{}");
+        allocator.free(tc.arguments);
+        tc.arguments = empty;
+    }
+
+    return try calls.toOwnedSlice(allocator);
+}
+
+/// A tool name is one identifier: a client cannot execute or repair a nameless placeholder, and a name that spans a
+/// line or holds a tag is another family's markup read as a name.
+fn isToolName(name: []const u8) bool {
+    return std.mem.trim(u8, name, " \t\r\n").len > 0 and std.mem.indexOfAny(u8, name, "\r\n<>") == null;
+}
+
+/// Drops the calls whose name is not `isToolName`, in place.
+fn dropUnnamedCalls(allocator: std.mem.Allocator, calls: *std.ArrayList(ParsedToolCall)) void {
+    var named: usize = 0;
+    for (calls.items) |tc| {
+        if (!isToolName(tc.name)) {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+            continue;
+        }
+        calls.items[named] = tc;
+        named += 1;
+    }
+    calls.items.len = named;
+}
+
+/// DeepSeek's DSML and GLM's arg_key calls, each family's calls kept only under a valid name. A served dialect's family
+/// is read first and the other only when it found no call (marked `inferred` so schema name filtering protects prose);
+/// with no dialect both are read, DSML first.
+fn parseTaggedFamilies(reading: reply_tags.Reading, allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), dialect: ?Dialect) !void {
+    const dsml_first = dialect != .arg_key;
+    for ([_]bool{ dsml_first, !dsml_first }) |dsml| {
+        if (dialect != null and calls.items.len > 0) return;
+        const start = calls.items.len;
+        // A family reads only its own calls: another family's markup in a value is payload.
+        const own = try tool_reading.maskedExcept(reading, allocator, text, if (dsml) tool_reading.isDsmlCall else tool_reading.isArgKeyCall);
+        defer if (own) |o| allocator.free(o);
+        if (dsml) try parseDsmlToolCalls(allocator, own orelse text, calls) else try parseArgKeyToolCalls(allocator, own orelse text, calls);
+        if (dialect) |d| {
+            const is_served = if (dsml) d == .dsml else d == .arg_key;
+            if (!is_served) for (calls.items[start..]) |*tc| {
+                tc.inferred = true;
+            };
+        }
+        dropUnnamedCalls(allocator, calls);
+    }
+}

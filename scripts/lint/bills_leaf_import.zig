@@ -94,6 +94,7 @@ const shared_subdirs = [_][]const u8{
     "template",
     "tensor",
     "text",
+    "tool_calls",
     "tp",
     "webui",
     "assets",
