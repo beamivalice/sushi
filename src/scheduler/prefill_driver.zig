@@ -22,6 +22,7 @@ const model_registry_mod = @import("../model_registry.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const prefix_ops = @import("prefix_ops.zig");
+const slot_exit = @import("slot_exit.zig");
 const prefix_policy = @import("../prefix_policy.zig");
 const prefill_job = @import("../prefill_job.zig");
 const prefill_plan = @import("../prefill_plan.zig");
@@ -428,7 +429,7 @@ pub fn failPrefill(slot: *const PrefillSlot, err: anyerror, hooks: *const prefix
     log.err("[scheduler] prefill failed for slot: {s} req={d}\n", .{ name, slot.request_id });
     slot.markError(name);
     const pv = slot.prefixSlot();
-    prefix_ops.finalizeSlotWithoutCommitOnce(&pv, "slot release", hooks);
+    slot_exit.finalizeSlotWithoutCommitOnce(&pv, "slot release", hooks);
 }
 
 /// Chunk width cap while another stream is decoding (0 = keep prefill's own width).

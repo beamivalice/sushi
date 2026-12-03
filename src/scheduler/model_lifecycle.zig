@@ -5,19 +5,24 @@
 //! `../server.zig`, `../model_load.zig`, `../model_load/*`, `../static_bill.zig`, or
 //! architecture modules. Concrete `Scheduler`, `LoadRequest`, and model-load/arch hooks
 //! are supplied by `src/scheduler.zig` via `Deps`.
+const std = @import("std");
 const builtin = @import("builtin");
 const bills_policy = @import("../bills_policy.zig");
 const bills_refusal = @import("../bills_refusal.zig");
 const control_plane = @import("control_plane.zig");
 const cooler_side = @import("../cooler_side.zig");
+const dflash_mod = @import("../dflash.zig");
 const expert_plan = @import("../expert_plan.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
+const model_mod = @import("../model.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const model_settings = @import("../model_settings.zig");
 const model_weights = @import("../model_weights.zig");
 const prefix_cache_admin = @import("../prefix_cache_admin.zig");
+const prefix_cache_mod = @import("../prefix_cache.zig");
 const streaming_budget = @import("../streaming_budget.zig");
+const tokenizer_mod = @import("../text/tokenizer.zig");
 const trunk = @import("../trunk.zig");
 
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -31,6 +36,92 @@ const coldLoadDisk = control_plane.coldLoadDisk;
 pub const UNLOAD_DRAIN_MS: i64 = 30_000;
 
 pub const UnloadedIdle = struct { id: []const u8, bytes: u64 };
+
+/// Per-loaded-model runtime mount owned by `Scheduler`.
+///
+/// Groups the active resident model pointer and per-load runtime fields that exist
+/// strictly while a model is mounted so startup load, reload, unload/eviction, and
+/// scheduler teardown reset every per-model field atomically in one `reset()` / `deinit()`
+/// path with zero stale fields bleeding across loads.
+pub const ModelRuntime = struct {
+    /// Active (most recently loaded) resident model, null when headless or unloaded.
+    entry: ?*LoadedModel = null,
+    /// Active model's DFlash drafter block size (0 when no drafter is bound).
+    drafter_block_size: u32 = 0,
+    /// Borrowed drafter path from the active `LoadedModel` (empty when unbound).
+    drafter_path: []const u8 = "",
+    /// Monotonic counter incremented on every mount or reset transition.
+    load_generation: u64 = 0,
+    /// Set on unload: the OS hands freed pages back lazily, so the budget revise repeats
+    /// before each prefill batch while this is armed and settles as the ceiling recovers.
+    budget_revise_sw: ?io_util.Stopwatch = null,
+
+    pub fn isLoaded(self: *const ModelRuntime) bool {
+        return self.entry != null;
+    }
+
+    pub fn config(self: *const ModelRuntime) ?*const model_mod.ModelConfig {
+        const m = self.entry orelse return null;
+        return m.config;
+    }
+
+    pub fn tokenizer(self: *const ModelRuntime) ?*const tokenizer_mod.Tokenizer {
+        const m = self.entry orelse return null;
+        return m.tokenizer;
+    }
+
+    pub fn hotPrefixCache(self: *const ModelRuntime) ?*prefix_cache_mod.HotPrefixCache {
+        const m = self.entry orelse return null;
+        return if (m.prefix_cache) |*hc| hc else null;
+    }
+
+    pub fn currentDflash(self: *const ModelRuntime) ?*dflash_mod.DflashModel {
+        const m = self.entry orelse return null;
+        return m.dflash;
+    }
+
+    /// Atomically binds `entry` as the active loaded model and refreshes all per-load
+    /// fields from `entry` so no stale state carries over from an earlier load.
+    pub fn mount(self: *ModelRuntime, entry: *LoadedModel) void {
+        self.entry = entry;
+        self.drafter_block_size = entry.drafter_block_size;
+        self.drafter_path = entry.drafter_path;
+        self.load_generation +%= 1;
+    }
+
+    pub fn armBudgetRevise(self: *ModelRuntime, io: std.Io) void {
+        self.budget_revise_sw = io_util.Stopwatch.init(io);
+    }
+
+    pub fn clearBudgetRevise(self: *ModelRuntime) void {
+        self.budget_revise_sw = null;
+    }
+
+    /// Atomically clears every per-loaded-model field back to its unloaded baseline.
+    /// Does not free the registry-owned `LoadedModel` itself (the registry owns it).
+    pub fn reset(self: *ModelRuntime) void {
+        self.entry = null;
+        self.drafter_block_size = 0;
+        self.drafter_path = "";
+        self.budget_revise_sw = null;
+        self.load_generation +%= 1;
+    }
+
+    /// Unloads every `.ready`/`.evicting` entry in `registry` and resets this runtime.
+    pub fn deinit(self: *ModelRuntime, registry: *ModelRegistry, io: std.Io) void {
+        registry.mutex.lockUncancelable(io);
+        defer registry.mutex.unlock(io);
+        var it = registry.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            const e = entry_ptr.*;
+            if (e.state == .ready or e.state == .evicting) {
+                e.unloadResident();
+                registry.finalizeEvictionLocked(e);
+            }
+        }
+        self.reset();
+    }
+};
 
 pub fn ModelLifecycleFor(comptime Deps: type) type {
     const Scheduler = Deps.Scheduler;

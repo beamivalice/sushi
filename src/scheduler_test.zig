@@ -42,7 +42,9 @@ const LoadedModel = model_registry_mod.LoadedModel;
 
 const prefill_driver = scheduler.prefill_driver;
 const prefix_ops = scheduler.prefix_ops;
+const slot_exit = scheduler.slot_exit;
 const slot_mod = scheduler.slot_mod;
+const test_harness_mod = scheduler.test_harness_mod;
 
 const CancelReason = scheduler.CancelReason;
 const CheckpointPlan = scheduler.CheckpointPlan;
@@ -2204,8 +2206,6 @@ test "ensureLoaded: a streamed pack with no ssd budget is gated at its RAM-tier 
     try testing.expectEqual(model_registry_mod.LoadState.unloaded, target.state);
     resident.refcount.store(0, .release);
 }
-
-const queue_test_prompt = &scheduler.queue_test_prompt;
 
 test "a prefill's time is its compute: its units less the restore lookups in them" {
     const ms = std.time.ns_per_ms;
@@ -4421,7 +4421,7 @@ test "cullDecodingWith holds Slot.in_pass across finalization so complete() wait
     hooks.finish_slot = Harness.finishSlot;
     var target = sched_hooks.cullTarget(&sch);
     target.host.hooks = &hooks;
-    prefix_ops.cullDecodingWith(target, .{ .call = Harness.noopCommit });
+    slot_exit.cullDecodingWith(target, .{ .call = Harness.noopCommit });
     th.join();
     joined = true;
 
@@ -4639,4 +4639,625 @@ test "M-21: evictFailedSsmGroupSlots holds Slot.in_pass across finalization so c
     try testing.expect(slot.isDetached());
     try testing.expectEqualStrings("OutOfMemory", slot.error_code.?);
     try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
+}
+
+// ============================================================================
+// ModelRuntime lifecycle owner (#1), 3-stage slot_exit pipeline (#2),
+// and extracted test_harness scaffolding (#6) unit tests
+// ============================================================================
+
+test "ModelRuntime: mount, reset, and deinit clear all per-model fields atomically" {
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
+    defer reg.deinit();
+
+    const model_a = try reg.registerStub("model-a", "/tmp/model-a", 1);
+    var cfg_a: ModelConfig = .{};
+    model_a.config = &cfg_a;
+    model_a.drafter_block_size = 16;
+    model_a.drafter_path = try testing.allocator.dupe(u8, "/tmp/drafter-a");
+    model_a.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 2, 0);
+    {
+        reg.mutex.lockUncancelable(testing.io);
+        reg.markReadyLocked(model_a, 1024);
+        reg.mutex.unlock(testing.io);
+    }
+
+    const model_b = try reg.registerStub("model-b", "/tmp/model-b", 1);
+    model_b.drafter_block_size = 0;
+    model_b.drafter_path = "";
+
+    var sch = Scheduler.initForTest(testing.io, testing.allocator);
+    sch.registry = reg;
+
+    // Initial mount of model_a (with drafter).
+    sch.beginModelLoad();
+    sch.current_model = model_a;
+    sch.drafter_block_size = model_a.drafter_block_size;
+    sch.syncModelRuntime();
+    try testing.expect(sch.model_runtime.isLoaded());
+    try testing.expectEqual(model_a, sch.model_runtime.entry.?);
+    try testing.expectEqual(@as(u32, 16), sch.model_runtime.drafter_block_size);
+    try testing.expectEqual(@as(u32, 16), sch.drafter_block_size);
+    try testing.expectEqualStrings("/tmp/drafter-a", sch.model_runtime.drafter_path);
+    try testing.expect(sch.model_runtime.hotPrefixCache() != null);
+    try testing.expectEqual(@as(u64, 1), sch.model_runtime.load_generation);
+
+    // Failed load of model_b without evicting model_a must restore model_a's drafter_block_size.
+    sch.beginModelLoad();
+    try testing.expectEqual(@as(u32, 0), sch.drafter_block_size);
+    sch.syncModelRuntime();
+    try testing.expectEqual(@as(u32, 16), sch.drafter_block_size);
+    try testing.expectEqual(@as(u32, 16), sch.model_runtime.drafter_block_size);
+
+    // Reload to model_b (no drafter): beginModelLoad prevents stale drafter_block_size bleed.
+    sch.beginModelLoad();
+    try testing.expectEqual(@as(u32, 0), sch.drafter_block_size);
+    sch.current_model = model_b;
+    sch.syncModelRuntime();
+    try testing.expectEqual(model_b, sch.model_runtime.entry.?);
+    try testing.expectEqual(@as(u32, 0), sch.drafter_block_size);
+    try testing.expectEqual(@as(u32, 0), sch.model_runtime.drafter_block_size);
+    try testing.expectEqualStrings("", sch.model_runtime.drafter_path);
+    try testing.expect(sch.model_runtime.hotPrefixCache() == null);
+
+    // Unload clears active mount and arms post-unload budget-revise window.
+    sch.live_unflushed.store(true, .release);
+    sch.resident_live_kv_bytes.store(8192, .monotonic);
+    sch.onModelUnloaded(model_b);
+    try testing.expect(!sch.model_runtime.isLoaded());
+    try testing.expect(sch.current_model == null);
+    try testing.expectEqual(@as(u32, 0), sch.drafter_block_size);
+    try testing.expect(sch.model_runtime.budget_revise_sw != null);
+    // model_a is still .ready in registry, so global counters stay until last model leaves.
+    try testing.expect(sch.live_unflushed.load(.acquire));
+
+    // Detach stack config before deinitLoadedModels unloads model_a.
+    model_a.config = null;
+    sch.deinitLoadedModels();
+    try testing.expect(!sch.model_runtime.isLoaded());
+    try testing.expect(sch.current_model == null);
+    try testing.expectEqual(@as(u32, 0), sch.drafter_block_size);
+    try testing.expect(sch.model_runtime.budget_revise_sw == null);
+    try testing.expect(!sch.live_unflushed.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), sch.resident_live_kv_bytes.load(.monotonic));
+    try testing.expectEqual(model_registry_mod.LoadState.unloaded, model_a.state);
+}
+
+const SlotExitStubSlot = struct {
+    allocator: std.mem.Allocator = testing.allocator,
+    model: *LoadedModel,
+    cache: KVCache,
+    legacy_gen: ?Generator = null,
+    request_bytes: u64 = 0,
+    ledger: ?*anyopaque = null,
+    ssm_entries: ?[]SSMCacheEntry = null,
+    cancelled_prefill: Generator.CancelledCheckpointSink = .{},
+    full_prompt: []const u32 = &.{},
+    eos_token_ids: []const u32 = &.{},
+    media_chain: []const @import("prefix_policy.zig").MediaSpan = &.{},
+    ring_cps: prefix_cache_mod.SlotRingCps = .{},
+    prefill_progress: slot_mod.PrefillProgress = .{},
+    vision_key: u64 = 0,
+    cache_key: u64 = 0,
+    media_start: ?usize = null,
+    has_tools: bool = false,
+    restored_disk: ?@import("kv_disk_cache.zig").RestoredRows = null,
+    restored_entry: u64 = 0,
+    restored_whole: bool = false,
+    was_pad_only: bool = true,
+    finished: bool = false,
+    error_code: ?[]const u8 = null,
+    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    detached: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    in_pass: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    state: sched_policy.SlotState = .decoding,
+    prefix_committed: bool = false,
+    state_released: bool = false,
+    terminated: bool = false,
+    deferred_finish_reason: ?[]const u8 = null,
+    deferred_finish_error: ?[]const u8 = null,
+    facts: slot_mod.Facts = .{},
+    restore_tier: ?@import("cache_stats.zig").Source = null,
+    cached_tokens: u32 = 0,
+
+    fn joinsTick(self: *const @This()) bool {
+        return self.deferred_finish_reason == null and
+            sched_policy.joinsTick(self.cancelled.load(.acquire) or self.detached.load(.acquire), self.finished, self.error_code != null);
+    }
+
+    fn markError(self: *@This(), name: []const u8) void {
+        if (self.error_code != null or self.finished) return;
+        self.error_code = name;
+        self.state = .errored;
+    }
+
+    fn markErrorCb(raw: *anyopaque, name: []const u8) void {
+        const s: *@This() = @ptrCast(@alignCast(raw));
+        s.markError(name);
+    }
+    fn takeDeferredFinishCb(raw: *anyopaque) ?slot_mod.DeferredFinish {
+        const s: *@This() = @ptrCast(@alignCast(raw));
+        const reason = s.deferred_finish_reason orelse {
+            if (s.deferred_finish_error) |err_name| {
+                s.deferred_finish_error = null;
+                return .{ .reason = "", .error_name = err_name };
+            }
+            return null;
+        };
+        const err_name = s.deferred_finish_error;
+        s.deferred_finish_reason = null;
+        s.deferred_finish_error = null;
+        return .{ .reason = reason, .error_name = err_name };
+    }
+    fn enterTerminatedCb(raw: *anyopaque) void {
+        const s: *@This() = @ptrCast(@alignCast(raw));
+        s.terminated = true;
+        SlotExitOpsState.pushEvent('Z');
+    }
+    fn clearCancelledPrefillCb(raw: *anyopaque) void {
+        const s: *@This() = @ptrCast(@alignCast(raw));
+        s.cancelled_prefill = .{};
+    }
+    fn requestResidentBytesCb(raw: *anyopaque) u64 {
+        const s: *@This() = @ptrCast(@alignCast(raw));
+        return s.request_bytes;
+    }
+    fn hasLedgerCb(raw: *anyopaque) bool {
+        const s: *@This() = @ptrCast(@alignCast(raw));
+        return s.ledger != null;
+    }
+
+    fn view(self: *@This()) prefix_ops.PrefixSlot {
+        return .{
+            .raw = self,
+            .allocator = self.allocator,
+            .model = self.model,
+            .cache = &self.cache,
+            .legacy_gen = &self.legacy_gen,
+            .ssm_entries = self.ssm_entries,
+            .full_prompt = self.full_prompt,
+            .eos_token_ids = self.eos_token_ids,
+            .media_chain = self.media_chain,
+            .ring_cps = &self.ring_cps,
+            .prefill_progress = &self.prefill_progress,
+            .facts = self.facts,
+            .vision_key = self.vision_key,
+            .cache_key = self.cache_key,
+            .media_start = self.media_start,
+            .has_tools = self.has_tools,
+            .restored_disk = &self.restored_disk,
+            .restored_entry = &self.restored_entry,
+            .restored_whole = &self.restored_whole,
+            .cached_tokens = &self.cached_tokens,
+            .finished = &self.finished,
+            .error_code = &self.error_code,
+            .cancelled = &self.cancelled,
+            .detached = &self.detached,
+            .state = &self.state,
+            .prefix_committed = &self.prefix_committed,
+            .state_released = &self.state_released,
+            .was_pad_only = self.was_pad_only,
+            .cancelled_salvage = &self.cancelled_prefill,
+            .mark_error = markErrorCb,
+            .take_deferred_finish = takeDeferredFinishCb,
+            .enter_terminated = enterTerminatedCb,
+            .clear_cancelled_prefill = clearCancelledPrefillCb,
+            .request_resident_bytes = requestResidentBytesCb,
+            .has_ledger = hasLedgerCb,
+        };
+    }
+
+    fn viewOpaque(raw: *anyopaque) prefix_ops.PrefixSlot {
+        const s: *@This() = @ptrCast(@alignCast(raw));
+        return s.view();
+    }
+};
+
+const SlotExitOpsState = struct {
+    var commits: usize = 0;
+    var release_state_calls: usize = 0;
+    var request_ended_calls: usize = 0;
+    var sync_parked_calls: usize = 0;
+    var commits_at_cull_val: bool = false;
+    var finish_slot_calls: usize = 0;
+    var finish_spec_calls: usize = 0;
+    var reset_tables_calls: usize = 0;
+    var close_request_calls: usize = 0;
+    var publish_reserved_calls: usize = 0;
+    var events: [32]u8 = undefined;
+    var events_len: usize = 0;
+
+    fn reset() void {
+        commits = 0;
+        release_state_calls = 0;
+        request_ended_calls = 0;
+        sync_parked_calls = 0;
+        commits_at_cull_val = false;
+        finish_slot_calls = 0;
+        finish_spec_calls = 0;
+        reset_tables_calls = 0;
+        close_request_calls = 0;
+        publish_reserved_calls = 0;
+        events_len = 0;
+    }
+
+    fn pushEvent(ch: u8) void {
+        if (events_len < events.len) {
+            events[events_len] = ch;
+            events_len += 1;
+        }
+    }
+};
+
+const SlotExitStubOps = struct {
+    fn commitsAtCull(_: *anyopaque) bool {
+        return SlotExitOpsState.commits_at_cull_val;
+    }
+    fn releaseState(raw: *anyopaque) void {
+        const slot: *SlotExitStubSlot = @ptrCast(@alignCast(raw));
+        SlotExitOpsState.release_state_calls += 1;
+        SlotExitOpsState.pushEvent('R');
+        slot.request_bytes = 0;
+    }
+    fn requestEnded(raw: *anyopaque) void {
+        const slot: *SlotExitStubSlot = @ptrCast(@alignCast(raw));
+        SlotExitOpsState.request_ended_calls += 1;
+        SlotExitOpsState.pushEvent('E');
+        slot.ledger = null;
+    }
+    fn syncParked(_: *LoadedModel) void {
+        SlotExitOpsState.sync_parked_calls += 1;
+        SlotExitOpsState.pushEvent('S');
+    }
+    fn finishSlot(_: *anyopaque, raw: *anyopaque, _: []const u8) void {
+        const slot: *SlotExitStubSlot = @ptrCast(@alignCast(raw));
+        SlotExitOpsState.finish_slot_calls += 1;
+        slot.finished = true;
+    }
+    fn finishSpecAtCleanup(_: *anyopaque) void {
+        SlotExitOpsState.finish_spec_calls += 1;
+        SlotExitOpsState.pushEvent('O');
+    }
+    fn resetTables(_: *trunk.Trunk) void {
+        SlotExitOpsState.reset_tables_calls += 1;
+        SlotExitOpsState.pushEvent('T');
+    }
+    fn closeRequest(_: *const ModelConfig) void {
+        SlotExitOpsState.close_request_calls += 1;
+        SlotExitOpsState.pushEvent('K');
+    }
+    fn publishModelReserved(_: *anyopaque, _: *LoadedModel) void {
+        SlotExitOpsState.publish_reserved_calls += 1;
+        SlotExitOpsState.pushEvent('P');
+    }
+};
+
+const slot_exit_stub_hooks: prefix_ops.PrefixHooks = .{
+    .commits_at_cull = SlotExitStubOps.commitsAtCull,
+    .release_state = SlotExitStubOps.releaseState,
+    .request_ended = SlotExitStubOps.requestEnded,
+    .sync_parked = SlotExitStubOps.syncParked,
+    .finish_slot = SlotExitStubOps.finishSlot,
+    .finish_spec_at_cleanup = SlotExitStubOps.finishSpecAtCleanup,
+    .reset_tables = SlotExitStubOps.resetTables,
+    .close_request = SlotExitStubOps.closeRequest,
+    .publish_model_reserved = SlotExitStubOps.publishModelReserved,
+};
+
+fn slotExitStubCommit(_: ?*const anyopaque, _: *anyopaque, _: *anyopaque) void {
+    SlotExitOpsState.commits += 1;
+    SlotExitOpsState.pushEvent('C');
+}
+
+const slot_exit_custom_commit: prefix_ops.CommitHook = .{ .call = slotExitStubCommit };
+
+const SlotExitStubSch = struct {
+    allocator: std.mem.Allocator = testing.allocator,
+    io: std.Io = testing.io,
+    queue_mu: std.Io.Mutex = .init,
+    decoding: std.ArrayList(*SlotExitStubSlot) = .empty,
+    joined_resets: usize = 0,
+    leave_pass_calls: usize = 0,
+
+    fn host(self: *@This()) prefix_ops.PrefixHost {
+        return .{
+            .raw = self,
+            .allocator = self.allocator,
+            .io = self.io,
+            .queue_mu = &self.queue_mu,
+            .hooks = &slot_exit_stub_hooks,
+        };
+    }
+
+    fn cullTarget(self: *@This()) prefix_ops.CullTarget {
+        return .{
+            .host = self.host(),
+            .collect_droppable = collectDroppable,
+            .leave_pass_batch = leavePassBatch,
+            .view_slot = SlotExitStubSlot.viewOpaque,
+        };
+    }
+
+    fn collectDroppable(raw: *anyopaque, out: *std.ArrayList(*anyopaque), allocator: std.mem.Allocator) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.queue_mu.lockUncancelable(self.io);
+        defer self.queue_mu.unlock(self.io);
+        var i: usize = 0;
+        while (i < self.decoding.items.len) {
+            const s = self.decoding.items[i];
+            const drop = !s.joinsTick();
+            if (drop and if (out.append(allocator, s)) true else |_| false) {
+                _ = self.decoding.orderedRemove(i);
+                _ = s.in_pass.fetchAdd(1, .seq_cst);
+            } else i += 1;
+        }
+        if (self.decoding.items.len == 0) self.joined_resets += 1;
+    }
+
+    fn leavePassBatch(raw: *anyopaque, slots: []const *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        for (slots) |rs| {
+            const s: *SlotExitStubSlot = @ptrCast(@alignCast(rs));
+            _ = s.in_pass.fetchSub(1, .seq_cst);
+            self.leave_pass_calls += 1;
+        }
+    }
+};
+
+test "slot_exit: 3-stage finalizeSlotOnce enforces commitOrSpill -> recordOutcome -> recycleSlot and idempotency" {
+    SlotExitOpsState.reset();
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    var sch = SlotExitStubSch{};
+    var cfg: ModelConfig = .{};
+    const model = try reg.registerStub("fin", "fin", 1);
+    model.config = &cfg;
+    defer model.config = null;
+    var slot = SlotExitStubSlot{
+        .model = model,
+        .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+        .request_bytes = 4096,
+    };
+    var gen: Generator = undefined;
+    gen.pending = .{ .logits = mlx.mlx_array_new() };
+    slot.legacy_gen = gen;
+
+    const sv = slot.view();
+    slot_exit.finalizeSlotOnce(sch.host(), &sv, .{
+        .commit = true,
+        .record_cleanup_spec = true,
+        .release = true,
+        .release_reason = "finish",
+        .cleanup_model_state = true,
+    }, slot_exit_custom_commit);
+    try testing.expect(slot.prefix_committed);
+    try testing.expect(slot.state_released);
+    try testing.expect(slot.terminated);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.commits);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.finish_spec_calls);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.release_state_calls);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.request_ended_calls);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.sync_parked_calls);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.close_request_calls);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.publish_reserved_calls);
+    try testing.expect(slot.legacy_gen.?.pending == null);
+    // Strict stage ordering: Commit (C) -> Outcome (O) -> Release/Ended/Sync/Close/Publish/Terminate (RESKPZ).
+    try testing.expectEqualStrings("CORESKPZ", SlotExitOpsState.events[0..SlotExitOpsState.events_len]);
+
+    // Second call must skip both commit and release (idempotent latches).
+    slot_exit.finalizeSlotOnce(sch.host(), &sv, .{ .commit = true, .release = true, .release_reason = "slot cleanup" }, slot_exit_custom_commit);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.commits);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.release_state_calls);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.request_ended_calls);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.sync_parked_calls);
+}
+
+test "slot_exit: standalone commitOrSpill, recordOutcome, and recycleSlot stages execute independently" {
+    SlotExitOpsState.reset();
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    var sch = SlotExitStubSch{};
+    var cfg: ModelConfig = .{};
+    const model = try reg.registerStub("stages", "stages", 1);
+    model.config = &cfg;
+    defer model.config = null;
+    var slot = SlotExitStubSlot{
+        .model = model,
+        .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+        .request_bytes = 2048,
+    };
+    const sv = slot.view();
+    const mode: slot_mod.FinalizeMode = .{
+        .commit = true,
+        .record_cleanup_spec = true,
+        .release = true,
+        .cleanup_model_state = true,
+    };
+
+    slot_exit.commitOrSpill(sch.host(), &sv, mode, &slot_exit_stub_hooks, slot_exit_custom_commit);
+    try testing.expect(slot.prefix_committed);
+    try testing.expect(!slot.state_released);
+    try testing.expectEqualStrings("C", SlotExitOpsState.events[0..SlotExitOpsState.events_len]);
+
+    slot_exit.recordOutcome(&sv, mode, &slot_exit_stub_hooks);
+    try testing.expect(!slot.state_released);
+    try testing.expectEqualStrings("CO", SlotExitOpsState.events[0..SlotExitOpsState.events_len]);
+
+    slot_exit.recycleSlot(sch.host(), &sv, mode, &slot_exit_stub_hooks);
+    try testing.expect(slot.state_released);
+    try testing.expect(slot.terminated);
+    try testing.expectEqualStrings("CORESKPZ", SlotExitOpsState.events[0..SlotExitOpsState.events_len]);
+}
+
+test "slot_exit: release at cull leaves deferred cleanup commit able to run once" {
+    SlotExitOpsState.reset();
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    var sch = SlotExitStubSch{};
+    var cfg: ModelConfig = .{};
+    const model = try reg.registerStub("cull", "cull", 1);
+    model.config = &cfg;
+    defer model.config = null;
+    var slot = SlotExitStubSlot{
+        .model = model,
+        .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+        .request_bytes = 2048,
+        .cancelled = .init(true),
+    };
+    defer sch.decoding.deinit(testing.allocator);
+    try sch.decoding.append(testing.allocator, &slot);
+
+    // `commitsAtCull == false`: cull drops & releases state (`state_released = true`), leaving `prefix_committed = false`.
+    slot_exit.cullDecodingWith(sch.cullTarget(), slot_exit_custom_commit);
+    try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
+    try testing.expectEqual(@as(usize, 1), sch.leave_pass_calls);
+    try testing.expectEqual(@as(u32, 0), slot.in_pass.load(.acquire));
+    try testing.expect(!slot.prefix_committed);
+    try testing.expect(slot.state_released);
+    try testing.expectEqual(@as(usize, 0), SlotExitOpsState.commits);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.release_state_calls);
+
+    // Deferred cleanup commit runs once via commitCancelledAtCleanup and skips redundant release.
+    const sv = slot.view();
+    slot_exit.commitCancelledAtCleanup(sch.host(), &sv, slot_exit_custom_commit);
+    slot_exit.commitCancelledAtCleanup(sch.host(), &sv, slot_exit_custom_commit);
+    slot_exit.finalizeSlotOnce(sch.host(), &sv, .{ .commit = false, .release = true, .release_reason = "slot cleanup" }, null);
+    try testing.expect(slot.prefix_committed);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.commits);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.release_state_calls);
+}
+
+test "slot_exit: releaseRequestState keeps parked ledger accurate and clears restored state" {
+    const ledger_mod = @import("ledger.zig");
+    SlotExitOpsState.reset();
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    var led = ledger_mod.Ledger{};
+    led.setBudget(1 << 30);
+    _ = led.setLine(.parked, 128 * 1024);
+
+    var cfg: ModelConfig = .{};
+    cfg.static_ledger = &led;
+    const model = try reg.registerStub("rel", "rel", 1);
+    model.config = &cfg;
+    defer model.config = null;
+    model.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer {
+        model.prefix_cache.?.deinit();
+        model.prefix_cache = null;
+    }
+
+    var slot = SlotExitStubSlot{
+        .model = model,
+        .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+        .restored_entry = 7,
+        .restored_whole = true,
+        .ledger = null,
+        .request_bytes = 0,
+    };
+    const sv = slot.view();
+
+    // No checkout and no state delta -> `requestEnded` runs, `syncParked` does not.
+    slot_exit.releaseRequestState(&sv, "slot cleanup", &slot_exit_stub_hooks);
+    try testing.expectEqual(@as(u64, 0), slot.restored_entry);
+    try testing.expect(!slot.restored_whole);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.request_ended_calls);
+    try testing.expectEqual(@as(usize, 0), SlotExitOpsState.sync_parked_calls);
+
+    // Adding an active checkout causes `releaseRequestState` to release it and sync `.parked`.
+    const hc = &model.prefix_cache.?;
+    try hc.entries.append(testing.allocator, .{
+        .tokens = try testing.allocator.dupe(u32, &.{ 1, 2, 3 }),
+        .has_tools = false,
+        .snapshot = .{ .entries = try testing.allocator.alloc(trunk.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = .dense },
+        .last_used = 1,
+        .quant_config = .dense,
+        .kv_bytes = 64 * 1024,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+    prefix_cache_mod.HotPrefixCache.beginCheckout(&hc.entries.items[0], @intFromPtr(&slot), .whole);
+    slot_exit.releaseRequestState(&sv, "slot cleanup", &slot_exit_stub_hooks);
+    try testing.expect(hc.entries.items[0].checkout == null);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.sync_parked_calls);
+}
+
+test "slot_exit: postPrefillTerminalWith, deferred_finish_error cleanup, and cancelled prefill commit" {
+    SlotExitOpsState.reset();
+    SlotExitOpsState.commits_at_cull_val = true;
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
+    defer reg.deinit();
+    var sch = SlotExitStubSch{};
+    const model = try reg.registerStub("post", "post", 1);
+
+    var cancelled_pre = SlotExitStubSlot{
+        .model = model,
+        .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+        .cancelled = .init(true),
+    };
+    const cpv = cancelled_pre.view();
+    try testing.expect(slot_exit.postPrefillTerminalWith(sch.host(), &cpv, slot_exit_custom_commit));
+    try testing.expect(cancelled_pre.prefix_committed);
+    try testing.expect(cancelled_pre.state_released);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.commits);
+
+    // Cleanup with a deferred finish error must apply error before commit check and leave `prefix_committed` false.
+    var err_race = SlotExitStubSlot{
+        .model = model,
+        .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+        .cancelled = .init(true),
+        .deferred_finish_reason = "stop",
+        .deferred_finish_error = "MlxError",
+    };
+    const erv = err_race.view();
+    slot_exit.cleanupSlot(sch.host(), &erv);
+    try testing.expectEqualStrings("MlxError", err_race.error_code.?);
+    try testing.expect(!err_race.prefix_committed);
+    try testing.expect(err_race.state_released);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.commits);
+
+    // Cancelled prefill without Generator commits forwarded chunks when MLX GPU is available.
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const m_gpu = try reg.registerStub("gpu", "gpu", 1);
+    m_gpu.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer {
+        m_gpu.prefix_cache.?.deinit();
+        m_gpu.prefix_cache = null;
+    }
+    var tokens: [512]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 11);
+    var pslot = SlotExitStubSlot{
+        .model = m_gpu,
+        .cache = try KVCache.init(testing.allocator, 2),
+        .cancelled_prefill = .{ .forwarded = 320 },
+        .full_prompt = &tokens,
+        .was_pad_only = true,
+    };
+    defer pslot.cache.deinit();
+    try prefix_cache_mod.testFillCache(&pslot.cache, s, 2, 512);
+    const pv = pslot.view();
+    slot_exit.finalizeSlotOnce(sch.host(), &pv, .{ .commit = true, .release = true, .release_reason = "cancelled" }, null);
+    try testing.expect(pslot.prefix_committed);
+    try testing.expect(pslot.state_released);
+    try testing.expectEqual(@as(usize, 1), m_gpu.prefix_cache.?.entries.items.len);
+    try testing.expectEqual(@as(usize, 320), m_gpu.prefix_cache.?.entries.items[0].tokens.len);
+}
+
+test "test_harness: initForTest, submitTestScheduler, and slot fixture defaults stay clean" {
+    const sch = Scheduler.initForTest(testing.io, testing.allocator);
+    try testing.expect(sch.current_model == null);
+    try testing.expect(!sch.model_runtime.isLoaded());
+    try testing.expectEqual(@as(u32, 0), sch.drafter_block_size);
+    try testing.expectEqual(@as(u32, 1), sch.queue_cap);
+
+    const sub = submitTestScheduler(testing.allocator, 6);
+    try testing.expectEqual(@as(u32, 6), sub.queue_cap);
+    try testing.expect(sub.kv_quant != null);
+
+    const empty_cache = test_harness_mod.testEmptyCache(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), empty_cache.entries.len);
+    const ctx = test_harness_mod.testDefaultForwardCtx();
+    try testing.expect(ctx.ssm_entries == null);
+    try testing.expectEqualStrings("", testSlotModel().id);
 }
