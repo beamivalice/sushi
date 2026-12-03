@@ -2019,9 +2019,9 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 // meta.json is the commit point: written last, atomically. Superseded restore-point
                 // and ring files are unlinked ONLY AFTER the index commit succeeds.
                 try index.writeMeta(self, new_entry);
-                deleteSupersededSsmFiles(self, id, old_ssm_pos, new_entry.ssm_positions);
-                deleteSupersededRingFiles(self, id, old_rings, new_entry.rings);
-                self.total_bytes = clampAdd(self.total_bytes, delta);
+                const ssm_unfreed = deleteSupersededSsmFiles(self, id, old_ssm_pos, old_ssm_bytes, new_entry.ssm_positions);
+                const ring_unfreed = deleteSupersededRingFiles(self, id, old_rings, new_entry.rings);
+                self.total_bytes = clampAdd(self.total_bytes, delta + @as(i64, @intCast(ssm_unfreed + ring_unfreed)));
                 index.freeIndexEntryOwned(self, e);
                 e.* = new_entry;
                 entry_installed = true;
@@ -2143,8 +2143,8 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             e.last_used = index.bump(self);
             e.meta_dirty = false;
             try index.writeMeta(self, e.*);
-            deleteSupersededSsmFiles(self, e.id, old_ssm_pos, e.ssm_positions);
-            deleteSupersededRingFiles(self, e.id, live_now.rings, e.rings);
+            const ssm_unfreed = deleteSupersededSsmFiles(self, e.id, old_ssm_pos, old_ssm_bytes, e.ssm_positions);
+            const ring_unfreed = deleteSupersededRingFiles(self, e.id, live_now.rings, e.rings);
             disk_format.freeOwned(u32, self.allocator, &live_now.ssm_positions, &live_now.ssm_positions_cap);
             disk_format.freeOwned(u64, self.allocator, &live_now.ssm_bytes, &live_now.ssm_bytes_cap);
             disk_format.freeOwned(u64, self.allocator, &live_now.grown, &live_now.grown_cap);
@@ -2152,7 +2152,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             if (spec_rewritten) self.allocator.free(live_now.spec_segs);
             self.allocator.free(live_now.qsa_segs);
             live_now.* = updated;
-            self.total_bytes = clampAdd(self.total_bytes, delta);
+            self.total_bytes = clampAdd(self.total_bytes, delta + @as(i64, @intCast(ssm_unfreed + ring_unfreed)));
             self.last_store_id = updated.id;
             settleHeld(self, s);
             index.enforceBudget(self);
@@ -2568,19 +2568,42 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             return persistRingsAt(self.allocator, &self.fs, self.stats, self.writer, dir_rel, config, old, srcs, written_bytes, s);
         }
 
-        fn deleteSupersededSsmFiles(self: *DiskTier, id: u64, old_positions: []const u32, kept_positions: []const u32) void {
-            for (old_positions) |pos| {
-                if (std.mem.indexOfScalar(u32, kept_positions, pos) == null) index.deleteSsmFile(self, id, pos);
+        fn deleteSupersededSsmFiles(self: *DiskTier, id: u64, old_positions: []const u32, old_bytes: []const u64, kept_positions: []const u32) u64 {
+            var unfreed: u64 = 0;
+            for (old_positions, old_bytes) |pos, b| {
+                if (std.mem.indexOfScalar(u32, kept_positions, pos) == null) {
+                    const out = index.deleteSsmFileOutcome(self, id, pos);
+                    if (!out.deleted or out.shared_kept) unfreed +|= b;
+                }
             }
+            return unfreed;
         }
 
-        fn deleteSupersededRingFiles(self: *DiskTier, id: u64, old_rings: []const RingFile, kept_rings: []const RingFile) void {
+        fn deleteRingFileOutcome(self: *DiskTier, id: u64, pos: u32) index.DeleteFileOutcome {
+            var ep = kv_disk_index.EntryPath.init(self.root, id) catch return .{ .deleted = false, .freed = 0, .shared_kept = false };
+            const path = ep.ring(pos) catch return .{ .deleted = false, .freed = 0, .shared_kept = false };
+            if (self.writer) |w| w.fence(path);
+            const st = self.fs.stat(path);
+            if (!self.fs.deleteFileChecked(path)) return .{ .deleted = false, .freed = 0, .shared_kept = false };
+            if (st) |s| {
+                if (s.nlink > 1) return .{ .deleted = true, .freed = 0, .shared_kept = true };
+                return .{ .deleted = true, .freed = s.size, .shared_kept = false };
+            }
+            return .{ .deleted = true, .freed = 0, .shared_kept = false };
+        }
+
+        fn deleteSupersededRingFiles(self: *DiskTier, id: u64, old_rings: []const RingFile, kept_rings: []const RingFile) u64 {
+            var unfreed: u64 = 0;
             for (old_rings) |r| {
                 const kept = for (kept_rings) |k| {
                     if (k.pos == r.pos) break true;
                 } else false;
-                if (!kept) deleteRingFile(self, id, r.pos);
+                if (!kept) {
+                    const out = deleteRingFileOutcome(self, id, r.pos);
+                    if (!out.deleted or out.shared_kept) unfreed +|= r.bytes;
+                }
             }
+            return unfreed;
         }
 
         pub fn writeRingFile(self: *DiskTier, dir_rel: []const u8, src: mod.RingSource, config: kv_quant.KVQuantConfig, s: mlx.mlx_stream) !u64 {

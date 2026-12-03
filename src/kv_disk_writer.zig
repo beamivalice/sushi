@@ -90,6 +90,10 @@ pub const Writer = struct {
     /// Ticket currently running in `landOp`, and a ticket whose queued tail was fenced while its head ran.
     inflight_ticket: ?u64 = null,
     abort_inflight_ticket: ?u64 = null,
+    /// Ticket whose in-flight abort lost the race to `.whole`/`.last` `publish` (consumed by `fenceTicket`
+    /// so it returns `false` instead of reporting a published op as aborted). Only written when
+    /// `inflight_aborted and published`, so subsequent unrelated publishes cannot clobber it. Protected by `mutex`.
+    abort_published_ticket: ?u64 = null,
     permit_bytes: u64 = DEFAULT_PERMIT_BYTES,
     epoch: u64 = 1,
     running: bool = false,
@@ -192,6 +196,7 @@ pub const Writer = struct {
         self.broken_aborted = @splat(false);
         self.inflight_ticket = null;
         self.abort_inflight_ticket = null;
+        self.abort_published_ticket = null;
         self.mutex.unlock(self.io);
     }
 
@@ -542,10 +547,16 @@ pub const Writer = struct {
         const inflight = self.inflight_ticket != null and self.inflight_ticket.? == ticket;
         if (inflight) {
             self.abort_inflight_ticket = ticket;
+            if (self.abort_published_ticket == ticket) self.abort_published_ticket = null;
             while (self.inflight_ticket != null and self.inflight_ticket.? == ticket) {
                 self.done.waitUncancelable(self.io, &self.mutex);
             }
-            aborted = true;
+            if (self.abort_published_ticket == ticket) {
+                self.abort_published_ticket = null;
+                aborted = false;
+            } else {
+                aborted = true;
+            }
         } else if (!aborted) {
             if (abort_sink) |s| {
                 s.abort(s.ctx, ticket);
@@ -782,10 +793,17 @@ pub const Writer = struct {
             }
 
             self.mutex.lockUncancelable(self.io);
+            const published = finish and !dropped and blob.op == null;
             const inflight_aborted = self.inflight_ticket != null and self.abort_inflight_ticket == self.inflight_ticket;
             if (inflight_aborted) {
                 self.abort_inflight_ticket = null;
-                dropped = true;
+                // Once `.whole`/`.last` has published, `OpSink`'s publish-xor-abort contract forbids
+                // calling `sink.abort` or counting the published op as dropped.
+                if (published) {
+                    self.abort_published_ticket = op.ticket;
+                } else {
+                    dropped = true;
+                }
             }
             if ((blob.part == .first or blob.part == .middle) and dropped and !inflight_aborted) {
                 self.markBrokenTicketLocked(op.ticket);
@@ -1765,4 +1783,85 @@ test "kv_disk_writer: recordLandingLocked allocation failure increments landing_
     try testing.expectEqual(@as(u64, 1100), n2);
     try testing.expectEqual(@as(u64, 2200), stats.snapshot().totalStored());
     try testing.expectEqual(@as(u64, 2), w.landingRecordFailures());
+}
+
+test "kv_disk_writer: fenceTicket racing in-flight .last part preserves publish-xor-abort contract" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    const SinkState = struct {
+        writer: *Writer,
+        io: std.Io,
+        in_fill: std.atomic.Value(bool) = .init(false),
+        publish_count: std.atomic.Value(u32) = .init(0),
+        abort_count: std.atomic.Value(u32) = .init(0),
+        part_calls: std.atomic.Value(u32) = .init(0),
+
+        fn hashBlocks(_: *anyopaque, _: u64) anyerror!void {}
+        fn appendBlocks(_: *anyopaque, _: u64) anyerror!u64 {
+            return 64;
+        }
+        fn fillBlocks(raw: *anyopaque, ticket: u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const call_n = self.part_calls.fetchAdd(1, .acq_rel);
+            if (call_n == 1) {
+                self.in_fill.store(true, .release);
+                var wait: @import("test_wait.zig").Bounded = .{ .what = "fenceTicket to arm abort_inflight_ticket" };
+                while (true) {
+                    self.writer.mutex.lockUncancelable(self.io);
+                    const armed = self.writer.abort_inflight_ticket == ticket;
+                    self.writer.mutex.unlock(self.io);
+                    if (armed) break;
+                    try wait.tick();
+                }
+            }
+        }
+        fn journalRecord(_: *anyopaque, _: u64) anyerror!u64 {
+            return 32;
+        }
+        fn publish(raw: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.publish_count.fetchAdd(1, .acq_rel);
+        }
+        fn abort(raw: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.abort_count.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    var stats: write_stats.Stats = .{};
+    var writer = Writer.init(a, io);
+    writer.stats = &stats;
+    writer.record_landings = true;
+    defer writer.deinit();
+    try writer.start();
+
+    var state: SinkState = .{ .writer = &writer, .io = io };
+    const sink: OpSink = .{
+        .ctx = &state,
+        .hashBlocks = SinkState.hashBlocks,
+        .appendBlocks = SinkState.appendBlocks,
+        .fillBlocks = SinkState.fillBlocks,
+        .journalRecord = SinkState.journalRecord,
+        .publish = SinkState.publish,
+        .abort = SinkState.abort,
+    };
+
+    const ticket: u64 = 77;
+    writer.submitOpPart(try a.dupe(u8, "/cache/e1/c000000.safetensors"), sink, .{ .ticket = ticket, .host_bytes = 128, .logical_bytes = 128 }, .first, .kv);
+    writer.submitOpPart(try a.dupe(u8, "/cache/e1/c000000.safetensors"), sink, .{ .ticket = ticket, .host_bytes = 128, .logical_bytes = 128 }, .last, .kv);
+
+    var wait: @import("test_wait.zig").Bounded = .{ .what = ".last part to enter fillBlocks" };
+    while (!state.in_fill.load(.acquire)) try wait.tick();
+
+    const fenced_aborted = writer.fenceTicket(ticket);
+    writer.drain();
+
+    const pub_n = state.publish_count.load(.acquire);
+    const ab_n = state.abort_count.load(.acquire);
+    try testing.expectEqual(@as(u32, 1), pub_n);
+    try testing.expectEqual(@as(u32, 0), ab_n);
+    try testing.expect(!fenced_aborted);
+    try testing.expectEqual(@as(u64, 1), writer.filesWritten());
+    try testing.expectEqual(@as(u64, 0), writer.files_dropped);
 }

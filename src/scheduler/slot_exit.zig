@@ -264,8 +264,8 @@ pub fn commitsAtCull(slot: *const PrefixSlot, hooks: *const PrefixHooks) bool {
 }
 
 /// A slot cancelled as its prefill ends joins neither `decoding` nor the cleanup queue until its connection completes
-/// it, so the next exclusive request may take the state first: it commits here (when `commitsAtCull`), before the
-/// release, as a cull does.
+/// it: commit any open cancellation strictly before Stage 3 (`releaseRequestState`, which drops shared KV views and
+/// checkouts) so a deferred `cleanupSlot` can never commit a post-release cache.
 pub fn postPrefillTerminalWith(
     host: PrefixHost,
     slot: *const PrefixSlot,
@@ -277,7 +277,7 @@ pub fn postPrefillTerminalWith(
         host,
         slot,
         .{
-            .commit = commitsAtCull(slot, host.hooks),
+            .commit = sched_policy.cancelOpen(slot.isCancelled(), slot.finished.*, slot.error_code.* != null),
             .release = true,
             .release_reason = "slot release",
         },
@@ -304,7 +304,16 @@ fn exitDroppedSlot(host: PrefixHost, s: *const PrefixSlot, commit: CommitHook) v
             return;
         }
     }
-    finalizeSlotOnce(host, s, .{ .commit = commitsAtCull(s, host.hooks), .release = true, .release_reason = "slot release" }, commit);
+    finalizeSlotOnce(
+        host,
+        s,
+        .{
+            .commit = sched_policy.cancelOpen(s.isCancelled(), s.finished.*, s.error_code.* != null),
+            .release = true,
+            .release_reason = "slot release",
+        },
+        commit,
+    );
 }
 
 /// Drops finished/errored/detached/cancelled slots from `decoding`, settling any deferred finish and committing

@@ -5089,7 +5089,7 @@ test "slot_exit: standalone commitOrSpill, recordOutcome, and recycleSlot stages
     try testing.expectEqualStrings("CORESKPZ", SlotExitOpsState.events[0..SlotExitOpsState.events_len]);
 }
 
-test "slot_exit: release at cull leaves deferred cleanup commit able to run once" {
+test "slot_exit: cull commits open cancellations before release even when commitsAtCull is false" {
     SlotExitOpsState.reset();
     var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
     defer reg.deinit();
@@ -5107,24 +5107,36 @@ test "slot_exit: release at cull leaves deferred cleanup commit able to run once
     defer sch.decoding.deinit(testing.allocator);
     try sch.decoding.append(testing.allocator, &slot);
 
-    // `commitsAtCull == false`: cull drops & releases state (`state_released = true`), leaving `prefix_committed = false`.
+    // Even when `commitsAtCull == false`, Stage 1 (`commit`) must strictly precede Stage 3 (`release`)
+    // so `releaseRequestState` (`releaseSharedViews` / `releaseCheckoutMoved`) cannot run before commit.
     slot_exit.cullDecodingWith(sch.cullTarget(), slot_exit_custom_commit);
     try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
     try testing.expectEqual(@as(usize, 1), sch.leave_pass_calls);
     try testing.expectEqual(@as(u32, 0), slot.in_pass.load(.acquire));
-    try testing.expect(!slot.prefix_committed);
-    try testing.expect(slot.state_released);
-    try testing.expectEqual(@as(usize, 0), SlotExitOpsState.commits);
-    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.release_state_calls);
-
-    // Deferred cleanup commit runs once via commitCancelledAtCleanup and skips redundant release.
-    const sv = slot.view();
-    slot_exit.commitCancelledAtCleanup(sch.host(), &sv, slot_exit_custom_commit);
-    slot_exit.commitCancelledAtCleanup(sch.host(), &sv, slot_exit_custom_commit);
-    slot_exit.finalizeSlotOnce(sch.host(), &sv, .{ .commit = false, .release = true, .release_reason = "slot cleanup" }, null);
     try testing.expect(slot.prefix_committed);
+    try testing.expect(slot.state_released);
     try testing.expectEqual(@as(usize, 1), SlotExitOpsState.commits);
     try testing.expectEqual(@as(usize, 1), SlotExitOpsState.release_state_calls);
+    try testing.expectEqualStrings("CR", SlotExitOpsState.events[0..2]);
+
+    // Subsequent cleanup commit/release calls on the culled slot are strictly idempotent.
+    const sv = slot.view();
+    slot_exit.commitCancelledAtCleanup(sch.host(), &sv, slot_exit_custom_commit);
+    slot_exit.finalizeSlotOnce(sch.host(), &sv, .{ .commit = true, .release = true, .release_reason = "slot cleanup" }, null);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.commits);
+    try testing.expectEqual(@as(usize, 1), SlotExitOpsState.release_state_calls);
+
+    // A cancelled slot that never passed cull still commits once via `commitCancelledAtCleanup`.
+    var unculled = SlotExitStubSlot{
+        .model = model,
+        .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+        .cancelled = .init(true),
+    };
+    const uv = unculled.view();
+    slot_exit.commitCancelledAtCleanup(sch.host(), &uv, slot_exit_custom_commit);
+    slot_exit.commitCancelledAtCleanup(sch.host(), &uv, slot_exit_custom_commit);
+    try testing.expect(unculled.prefix_committed);
+    try testing.expectEqual(@as(usize, 2), SlotExitOpsState.commits);
 }
 
 test "slot_exit: releaseRequestState keeps parked ledger accurate and clears restored state" {
@@ -5260,4 +5272,150 @@ test "test_harness: initForTest, submitTestScheduler, and slot fixture defaults 
     const ctx = test_harness_mod.testDefaultForwardCtx();
     try testing.expect(ctx.ssm_entries == null);
     try testing.expectEqualStrings("", testSlotModel().id);
+}
+
+test "slot_exit: postPrefillTerminalWith commits cancelled slot before releaseSharedViews without poisoning HotPrefixCache" {
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    const a = testing.allocator;
+    const io = testing.io;
+
+    var reg = try ModelRegistry.init(a, io, null, 2, 0, null);
+    defer reg.deinit();
+    var cfg: ModelConfig = .{};
+    const model = try reg.registerStub("poison-model", "poison-model", 1);
+    model.config = &cfg;
+    defer model.config = null;
+
+    var hc = prefix_cache_mod.HotPrefixCache.initWithMem(a, 4, 0);
+    hc.arrays_on = cpu;
+    model.prefix_cache = hc;
+    defer {
+        model.prefix_cache.?.deinit();
+        model.prefix_cache = null;
+    }
+
+    const N: usize = prefix_cache_mod.MIN_CANCELLED_COMMIT_TOKENS;
+    var prompt: [N]u32 = undefined;
+    for (&prompt, 0..) |*tk, i| tk.* = @intCast(1000 + i);
+    {
+        var kv1 = try KVCache.init(a, 2);
+        defer kv1.deinit();
+        kv1.bound(N);
+        var raw_vals: [N * 4]f32 = undefined;
+        for (&raw_vals, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+        for (0..2) |li| {
+            const k = try mlx.newData(&raw_vals, &.{ 1, 1, @intCast(N), 4 }, .float32);
+            defer _ = mlx.mlx_array_free(k);
+            const v = try mlx.newData(&raw_vals, &.{ 1, 1, @intCast(N), 4 }, .float32);
+            defer _ = mlx.mlx_array_free(v);
+            var view = try kv1.update(@intCast(li), k, v, cpu, 0);
+            view.deinit();
+        }
+        try testing.expectEqual(N, kv1.step);
+        const st = try model.prefix_cache.?.commit(&kv1, &prompt, false);
+        try testing.expectEqual(prefix_cache_mod.CommitStatus{ .ok = N }, st);
+    }
+    try testing.expectEqual(@as(usize, 1), model.prefix_cache.?.entries.items.len);
+    const valid_kv_bytes = model.prefix_cache.?.entries.items[0].kv_bytes;
+    try testing.expect(valid_kv_bytes > 0);
+
+    var prompt2: [N + 1]u32 = undefined;
+    @memcpy(prompt2[0..N], &prompt);
+    prompt2[N] = 9999;
+    var kv2 = try KVCache.init(a, 2);
+    defer kv2.deinit();
+    kv2.bound(N + 1);
+    var moe_off: usize = 0;
+    const lr = try model.prefix_cache.?.lookupAndRestore(&kv2, &moe_off, null, cpu, &prompt2, false, 0, null, null);
+    try testing.expectEqual(N, lr.matched);
+    try testing.expectEqual(N, kv2.step);
+    for (kv2.entries) |le| {
+        try testing.expect(le.initialized);
+        try testing.expect(le.shared_view);
+    }
+
+    var legacy_gen: ?Generator = null;
+    var salvage: Generator.CancelledCheckpointSink = .{ .forwarded = N };
+    var ring_cps: prefix_cache_mod.SlotRingCps = .{};
+    defer ring_cps.deinit();
+    var prefill_progress: slot_mod.PrefillProgress = .{};
+    var restored_disk: ?kv_disk_cache.RestoredRows = null;
+    var restored_entry: u64 = lr.entry_id;
+    var restored_whole: bool = lr.whole_entry;
+    var cached_tokens: u32 = @intCast(lr.matched);
+    const finished: bool = false;
+    var error_code: ?[]const u8 = null;
+    var cancelled = std.atomic.Value(bool).init(true);
+    var detached = std.atomic.Value(bool).init(false);
+    var state: sched_policy.SlotState = .decoding;
+    var prefix_committed: bool = false;
+    var state_released: bool = false;
+
+    var dummy_sch: u8 = 0;
+    var queue_mu: std.Io.Mutex = .init;
+    const hooks: prefix_ops.PrefixHooks = .{}; // commits_at_cull returns false
+    const host: prefix_ops.PrefixHost = .{
+        .raw = &dummy_sch,
+        .allocator = a,
+        .io = io,
+        .queue_mu = &queue_mu,
+        .hooks = &hooks,
+    };
+    const sv: prefix_ops.PrefixSlot = .{
+        .raw = &kv2,
+        .allocator = a,
+        .model = model,
+        .cache = &kv2,
+        .legacy_gen = &legacy_gen,
+        .cancelled_salvage = &salvage,
+        .full_prompt = &prompt2,
+        .ring_cps = &ring_cps,
+        .prefill_progress = &prefill_progress,
+        .restored_disk = &restored_disk,
+        .restored_entry = &restored_entry,
+        .restored_whole = &restored_whole,
+        .cached_tokens = &cached_tokens,
+        .finished = &finished,
+        .error_code = &error_code,
+        .cancelled = &cancelled,
+        .detached = &detached,
+        .state = &state,
+        .prefix_committed = &prefix_committed,
+        .state_released = &state_released,
+        .was_pad_only = true,
+    };
+
+    const CommitBridge = struct {
+        host: prefix_ops.PrefixHost,
+        slot: *const prefix_ops.PrefixSlot,
+        fn cb(ctx: ?*const anyopaque, _: *anyopaque, _: *anyopaque) void {
+            const b: *const @This() = @ptrCast(@alignCast(ctx.?));
+            prefix_ops.commitSlotIfApplicable(b.host, b.slot);
+        }
+    };
+    var cb_ctx: CommitBridge = .{ .host = host, .slot = &sv };
+    const commit_hook: prefix_ops.CommitHook = .{ .ctx = &cb_ctx, .call = CommitBridge.cb };
+
+    // Stage A: postPrefillTerminalWith commits BEFORE releaseSharedViews() even when commitsAtCull == false.
+    try testing.expect(slot_exit.postPrefillTerminalWith(host, &sv, commit_hook));
+    try testing.expect(prefix_committed);
+    try testing.expect(state_released);
+
+    // Stage B: cleanupSlot skips redundant commit and preserves the intact HotPrefixCache entry.
+    slot_exit.cleanupSlot(host, &sv);
+    try testing.expectEqual(@as(usize, 1), model.prefix_cache.?.entries.items.len);
+    const after_entry = &model.prefix_cache.?.entries.items[0];
+    try testing.expectEqual(valid_kv_bytes, after_entry.kv_bytes);
+
+    var kv3 = try KVCache.init(a, 2);
+    defer kv3.deinit();
+    kv3.bound(N + 1);
+    var moe_off3: usize = 0;
+    const lr3 = try model.prefix_cache.?.lookupAndRestore(&kv3, &moe_off3, null, cpu, &prompt2, false, 0, null, null);
+    try testing.expectEqual(N, lr3.matched);
+    for (kv3.entries) |le| {
+        try testing.expect(le.initialized);
+    }
 }

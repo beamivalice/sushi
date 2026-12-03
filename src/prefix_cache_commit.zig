@@ -1105,6 +1105,22 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const quant_config = source_cache.config;
             var ssm_cps = all_cps;
 
+            // Never commit a cache whose shared KV views were already released (step > 0 with zero
+            // initialized layers and no split tier_rows): doing so would overwrite a valid prefix entry
+            // with an uninitialized 0-byte snapshot.
+            if (source_cache.step > 0 and source_cache.entries.len > 0 and new_rows == null and disk_rows == null) {
+                const any_init = for (source_cache.entries) |e| {
+                    if (e.initialized) break true;
+                } else false;
+                if (!any_init) {
+                    if (ssm_cps) |cps| {
+                        for (cps) |*cp| cp.deinit(self.allocator);
+                        self.allocator.free(cps);
+                    }
+                    return .declined;
+                }
+            }
+
             var eff_media_start = media_start;
             var eff_vision_key = vision_key;
             if (media_start) |ms| {

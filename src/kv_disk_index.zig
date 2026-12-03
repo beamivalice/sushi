@@ -280,7 +280,14 @@ pub fn bytesFreedByRemovingAt(fs: *const kv_disk_fs.Fs, root: []const u8, e: *co
             }
         }
     }
-    for (e.ssm_bytes) |b| freed += b;
+    for (e.ssm_positions, e.ssm_bytes) |pos, b| {
+        const st = if (ep_opt) |*ep| statIfPath(fs, ep.ssm(pos)) else null;
+        if (st) |s| {
+            if (s.nlink <= 1) freed += s.size;
+        } else {
+            freed += b;
+        }
+    }
     for (e.grown, 0..) |gb, i| {
         const st = if (ep_opt) |*ep| statIfPath(fs, ep.grown(i + 1)) else null;
         if (st) |s| {
@@ -872,7 +879,9 @@ pub fn billChunksOnceAt(fs: *const kv_disk_fs.Fs, root: []const u8, e: *IndexEnt
             billed += if (ep_opt) |*ep| billSharedPath(fs, ep.seg(letter, j), sg.bytes, seen) else sg.bytes;
         }
     }
-    for (e.ssm_bytes) |b| billed += b;
+    for (e.ssm_positions, e.ssm_bytes) |pos, b| {
+        billed += if (ep_opt) |*ep| billSharedPath(fs, ep.ssm(pos), b, seen) else b;
+    }
     for (e.grown, 0..) |gb, i| {
         billed += if (ep_opt) |*ep| billSharedPath(fs, ep.grown(i + 1), gb, seen) else gb;
     }
@@ -1534,7 +1543,7 @@ pub fn Ops(comptime DiskTier: type) type {
             for (self.entries.items) |*e| {
                 const held_freed = heldListedBytesOf(&.{e.*}, self.held.items);
                 dropHeldOf(self, e.id);
-                const freed = bytesFreedByRemoving(self, e);
+                const freed = bytesFreedByRemovingWithOrphans(self, e);
                 if (deleteEntryDirChecked(self, e.id)) {
                     self.total_bytes -|= freed;
                 } else {
@@ -1579,7 +1588,7 @@ pub fn Ops(comptime DiskTier: type) type {
             if (EntryPath.init(self.root, e.id)) |ep| {
                 if (self.writer) |w| w.fence(ep.dirSlash());
             } else |_| {}
-            const freed = bytesFreedByRemoving(self, &e);
+            const freed = bytesFreedByRemovingWithOrphans(self, &e);
             if (deleteEntryDirChecked(self, e.id)) {
                 self.total_bytes -|= freed;
             } else {
@@ -1590,6 +1599,51 @@ pub fn Ops(comptime DiskTier: type) type {
 
         pub fn bytesFreedByRemoving(self: *const DiskTier, e: *const IndexEntry) u64 {
             return bytesFreedByRemovingAt(&self.fs, self.root, e);
+        }
+
+        /// Bytes deleting `e`'s directory actually returns to the volume, including any orphaned
+        /// data files left behind inside `e<id>/` by an earlier transient unlink failure (e.g. during
+        /// `cutEntryTo` or superseded file cleanup) plus any listed non-shared files absent on disk
+        /// (RAM-held points or fenced staged writes). Falls back to zero-alloc `bytesFreedByRemoving`
+        /// if listing the directory fails.
+        fn bytesFreedByRemovingWithOrphans(self: *const DiskTier, e: *const IndexEntry) u64 {
+            const ep_dir = EntryPath.init(self.root, e.id) catch return bytesFreedByRemoving(self, e);
+            const files = self.fs.list(self.allocator, ep_dir.dir()) catch return bytesFreedByRemoving(self, e);
+            defer kv_disk_fs.Fs.freeEntries(self.allocator, files);
+            var freed: u64 = 0;
+            for (files) |f| {
+                if (f.is_dir) continue;
+                if (std.mem.eql(u8, f.name, "meta.json") or std.mem.endsWith(u8, f.name, ".tmp")) continue;
+                var ep = ep_dir;
+                const st = statIfPath(&self.fs, ep.file(f.name)) orelse continue;
+                if (st.nlink <= 1) freed += st.size;
+            }
+            // Missing-file fallback: credit listed files that are not on disk (e.g. dropped RAM-held
+            // points or fenced staged writes) and were therefore not visited by the directory walk.
+            var ep = ep_dir;
+            if (statIfPath(&self.fs, ep.file("tokens.bin")) == null) freed += @as(u64, e.tokens.len) * 4;
+            if (e.spec_bytes > 0 and statIfPath(&self.fs, ep.file("spec.safetensors")) == null) freed += e.spec_bytes;
+            for ([_][]const SideSeg{ e.spec_segs, e.qsa_segs }, [_]u32{ e.spec_segs_inherited, e.qsa_segs_inherited }, "pq") |segs, inh, letter| {
+                for (segs, 0..) |sg, j| {
+                    if (j >= inh and statIfPath(&self.fs, ep.seg(letter, j)) == null) freed += sg.bytes;
+                }
+            }
+            for (e.ssm_positions, e.ssm_bytes) |pos, b| {
+                if (statIfPath(&self.fs, ep.ssm(pos)) == null) freed += b;
+            }
+            for (e.grown, 0..) |gb, i| {
+                if (i >= e.inherited_grown and statIfPath(&self.fs, ep.grown(i + 1)) == null) freed += gb;
+            }
+            for (e.rings) |r| {
+                if (statIfPath(&self.fs, ep.ring(r.pos)) == null) freed += r.bytes;
+            }
+            if (e.qsa_history_bytes > 0 and !e.inherited_qsa and statIfPath(&self.fs, ep.file("qsa.safetensors")) == null) {
+                freed += e.qsa_history_bytes;
+            }
+            for (e.chunk_bytes, 0..) |cb, i| {
+                if (i >= e.inherited_chunks and statIfPath(&self.fs, ep.chunk(i)) == null) freed += cb;
+            }
+            return freed;
         }
 
         pub fn deleteEntryDirChecked(self: *DiskTier, id: u64) bool {
@@ -1795,7 +1849,7 @@ pub fn Ops(comptime DiskTier: type) type {
             self.allocator.free(e.tokens);
             e.tokens = tokens;
             e.bytes -|= tail;
-            e.kv_len = p;
+            e.kv_len = @min(e.kv_len, p);
             // Cutting below the first media row leaves a pure-text prefix; keeping the pixel key would bar text prompts.
             if (e.media_start) |ms| if (ms >= p) {
                 e.vision_key = 0;
@@ -1885,14 +1939,15 @@ pub fn Ops(comptime DiskTier: type) type {
                         at += 1;
                         continue;
                     }
-                    if (!deleteSsmFileChecked(self, id, p)) {
+                    const del = deleteSsmFileOutcome(self, id, p);
+                    if (!del.deleted) {
                         at += 1;
                         continue;
                     }
-                    freed += self.entries.items[idx].ssm_bytes[at];
+                    freed += del.freed;
                     points += 1;
                     dropped = true;
-                    unlistPoint(self, id, p);
+                    unlistPointWithFreed(self, id, p, del.freed);
                 }
                 if (dropped) {
                     self.fs.reclaim();
@@ -2035,7 +2090,46 @@ pub fn Ops(comptime DiskTier: type) type {
         }
 
         pub fn billChunksOnce(self: *DiskTier, e: *IndexEntry, seen: *std.AutoHashMap(u64, void)) void {
-            billChunksOnceAt(&self.fs, self.root, e, seen);
+            const ep_dir = EntryPath.init(self.root, e.id) catch {
+                billChunksOnceAt(&self.fs, self.root, e, seen);
+                return;
+            };
+            const files = self.fs.list(self.allocator, ep_dir.dir()) catch {
+                billChunksOnceAt(&self.fs, self.root, e, seen);
+                return;
+            };
+            defer kv_disk_fs.Fs.freeEntries(self.allocator, files);
+            var billed: u64 = 0;
+            for (files) |f| {
+                if (f.is_dir) continue;
+                if (std.mem.eql(u8, f.name, "meta.json") or std.mem.endsWith(u8, f.name, ".tmp")) continue;
+                var ep = ep_dir;
+                billed += billSharedPath(&self.fs, ep.file(f.name), 0, seen);
+            }
+            var ep = ep_dir;
+            if (statIfPath(&self.fs, ep.file("tokens.bin")) == null) billed += @as(u64, e.tokens.len) * 4;
+            if (e.spec_bytes > 0 and statIfPath(&self.fs, ep.file("spec.safetensors")) == null) billed += e.spec_bytes;
+            for ([_][]const SideSeg{ e.spec_segs, e.qsa_segs }, "pq") |segs, letter| {
+                for (segs, 0..) |sg, j| {
+                    if (statIfPath(&self.fs, ep.seg(letter, j)) == null) billed += sg.bytes;
+                }
+            }
+            for (e.ssm_positions, e.ssm_bytes) |pos, b| {
+                if (statIfPath(&self.fs, ep.ssm(pos)) == null) billed += b;
+            }
+            for (e.grown, 0..) |gb, i| {
+                if (statIfPath(&self.fs, ep.grown(i + 1)) == null) billed += gb;
+            }
+            for (e.rings) |r| {
+                if (statIfPath(&self.fs, ep.ring(r.pos)) == null) billed += r.bytes;
+            }
+            if (e.qsa_history_bytes > 0 and !e.inherited_qsa and statIfPath(&self.fs, ep.file("qsa.safetensors")) == null) {
+                billed += e.qsa_history_bytes;
+            }
+            for (e.chunk_bytes, 0..) |cb, i| {
+                if (statIfPath(&self.fs, ep.chunk(i)) == null) billed += cb;
+            }
+            e.bytes = billed;
         }
 
         pub fn loadEntry(self: *DiskTier, id: u64) ?LoadedEntry {
@@ -2083,17 +2177,34 @@ pub fn Ops(comptime DiskTier: type) type {
             return highestSsmPosInSlice(self.entries.items[idx].ssm_positions, limit);
         }
 
-        pub fn deleteSsmFileChecked(self: *DiskTier, id: u64, pos: u32) bool {
+        pub const DeleteFileOutcome = struct {
+            deleted: bool,
+            freed: u64,
+            shared_kept: bool,
+        };
+
+        pub fn deleteSsmFileOutcome(self: *DiskTier, id: u64, pos: u32) DeleteFileOutcome {
             if (heldIndex(self, id, pos)) |i| {
+                const sz: u64 = self.held.items[i].bytes.len;
                 dropHeldAt(self, i);
-                return true;
+                return .{ .deleted = true, .freed = sz, .shared_kept = false };
             }
-            var ep = EntryPath.init(self.root, id) catch return false;
-            const path = ep.ssm(pos) catch return false;
+            var ep = EntryPath.init(self.root, id) catch return .{ .deleted = false, .freed = 0, .shared_kept = false };
+            const path = ep.ssm(pos) catch return .{ .deleted = false, .freed = 0, .shared_kept = false };
             // A staged checkpoint may still be in the writer's queue; fence it before deleting, or
             // the write lands a file no index names.
             if (self.writer) |w| w.fence(path);
-            return self.fs.deleteFileChecked(path);
+            const st = self.fs.stat(path);
+            if (!self.fs.deleteFileChecked(path)) return .{ .deleted = false, .freed = 0, .shared_kept = false };
+            if (st) |s| {
+                if (s.nlink > 1) return .{ .deleted = true, .freed = 0, .shared_kept = true };
+                return .{ .deleted = true, .freed = s.size, .shared_kept = false };
+            }
+            return .{ .deleted = true, .freed = 0, .shared_kept = false };
+        }
+
+        pub fn deleteSsmFileChecked(self: *DiskTier, id: u64, pos: u32) bool {
+            return deleteSsmFileOutcome(self, id, pos).deleted;
         }
 
         pub fn deleteSsmFile(self: *DiskTier, id: u64, pos: u32) void {
@@ -2120,17 +2231,22 @@ pub fn Ops(comptime DiskTier: type) type {
         /// Takes `pos` out of entry `id`'s listed points (a held point that goes unwritten); its manifest on disk still
         /// names it, and the next scan drops it there, as it drops any point whose file is missing.
         pub fn unlistPoint(self: *DiskTier, id: u64, pos: u32) void {
+            unlistPointWithFreed(self, id, pos, null);
+        }
+
+        fn unlistPointWithFreed(self: *DiskTier, id: u64, pos: u32, freed_opt: ?u64) void {
             const e = for (self.entries.items) |*e| {
                 if (e.id == id) break e;
             } else return;
             const at = std.mem.indexOfScalar(u32, e.ssm_positions, pos) orelse return;
             const sz = e.ssm_bytes[at];
+            const delta = freed_opt orelse sz;
             std.mem.copyForwards(u32, e.ssm_positions[at..], e.ssm_positions[at + 1 ..]);
             std.mem.copyForwards(u64, e.ssm_bytes[at..], e.ssm_bytes[at + 1 ..]);
             disk_format.shrinkOwned(u32, self.allocator, &e.ssm_positions, &e.ssm_positions_cap, e.ssm_positions.len - 1);
             disk_format.shrinkOwned(u64, self.allocator, &e.ssm_bytes, &e.ssm_bytes_cap, e.ssm_bytes.len - 1);
-            e.bytes -|= sz;
-            self.total_bytes -|= sz;
+            e.bytes -|= delta;
+            self.total_bytes -|= delta;
         }
 
         /// Before `idx` is evicted: hard-link its highest point inside the prefix a resident entry provably holds
@@ -2210,7 +2326,8 @@ pub fn Ops(comptime DiskTier: type) type {
             disk_format.freeOwned(u32, self.allocator, &heir.ssm_positions, &heir.ssm_positions_cap);
             disk_format.freeOwned(u64, self.allocator, &heir.ssm_bytes, &heir.ssm_bytes_cap);
             heir.* = next;
-            self.total_bytes += bytes;
+            // Hard-linking an existing inode allocates 0 new disk bytes; `bytesFreedByRemovingAt` and
+            // `thinOffGridPointsMode` credit the inode's size only when its last link (`nlink <= 1`) goes.
         }
     };
 }
