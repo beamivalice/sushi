@@ -207,21 +207,29 @@ pub fn ledgerContext(config: *const model_mod.ModelConfig, fits: u32) LedgerCont
 }
 
 /// The chunk a load on the ledger fixes (D4, docs/bill_redesign.md part 9): the context first, at the narrowest
-/// candidate's terms (`ledgerContext` over the room its arena leaves), then the widest candidate whose arena and request
-/// at that context fit `room`, the load's budget less what it holds now and its margin. An auto context of no token
+/// candidate's terms (`ledgerContext` over the room its arena leaves), then the widest candidate whose arena and
+/// `max(1, max_concurrent)` requests at that context fit `room`, the load's budget less what it holds now and its
+/// margin. Staying at `b.min` when `room` holds a single full-context request but fewer than `max_concurrent` keeps
+/// the choice monotonic in `room` and avoids widening the arena out of concurrent KV room. An auto context of no token
 /// refuses as a min that does not fit.
 pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBounds, choice: anytype) anyerror!StaticChunkChoice {
     const kv = bills_policy.defaultKvBits(config);
     const room = choice.room;
+    const conc: u64 = @max(1, config.max_concurrent);
     const narrow = ledgerTermsAt(config, kv, b.min).?;
     const narrow_arena = try choice.arena.of(b.min);
     const ctx = ledgerContext(config, ledger_mod.contextFor(room -| narrow_arena, narrow, ledgerWindow(config)));
     const tokens: u64 = @max(ctx.tokens, 1);
     var buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
-    if (ctx.tokens > 0) for (staticChunkCandidates(b, &buf)) |c| {
-        const t = ledgerTermsAt(config, kv, c).?;
-        if ((try choice.arena.of(c)) +| t.at(tokens) <= room) return .{ .chunk = c };
-    };
+    if (ctx.tokens > 0) {
+        const cands = staticChunkCandidates(b, &buf);
+        for (cands) |c| {
+            const a = if (c == b.min) narrow_arena else try choice.arena.of(c);
+            const t = if (c == b.min) narrow else ledgerTermsAt(config, kv, c).?;
+            if (a +| conc *| t.at(tokens) <= room) return .{ .chunk = c };
+        }
+        if (conc > 1 and cands.len > 0 and narrow_arena +| narrow.at(tokens) <= room) return .{ .chunk = b.min };
+    }
     return .{ .refused = .{ .min = b.min, .needed = narrow_arena +| narrow.at(tokens), .free = room, .context = ctx.source } };
 }
 

@@ -79,8 +79,10 @@ it from the SSD. The answers are byte-for-byte the same as with the whole pack i
 
 - **A bigger budget is faster**: more experts stay cached, so fewer SSD reads.
 - **Total RAM budget**: if you have 46 GiB free RAM, `--memory-budget-gb 46` (or `45.5`) works directly — sushi deducts
-  the planned serving/KV/vision overhead automatically and sizes the expert cache from what remains. (The older
-  weights-only `--ssd-budget-gb` flag is deprecated and will be removed in Sushi 2.0.)
+  the planned serving/KV/vision overhead for all `--max-concurrent` request slots automatically and sizes the expert
+  cache from what remains. By default it maximizes cached experts above the minimum 512-row prefill arena; pass
+  `--prefill-chunk-min 2048` to trade a few cached expert slots for wider prefill chunks. (The older weights-only
+  `--ssd-budget-gb` flag is deprecated and will be removed in Sushi 2.0.)
 - **A fast internal SSD matters.** Every cache miss is an SSD read; an external drive is slower.
 - **On Qwen and GLM, image input is off while streaming** (it would take room from the expert cache). Add `--vision` to
   keep it: on Qwen Sushi-4bpw it costs 0.6 GB of the budget. DeepSeek and Hy4-Flash keep it on.
