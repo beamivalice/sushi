@@ -1501,10 +1501,15 @@ pub fn loadEmbed(lc: *LoadCtx, w: *model_weights.Weights) !Embed {
     const wt = try getW(w, "embed.weight");
     const biases = try getW(w, "embed.biases");
     const d: usize = lc.cfg.dim;
+    if (mlx.mlx_array_ndim(scales) != 2 or mlx.mlx_array_ndim(wt) != 2 or mlx.mlx_array_ndim(biases) != 2) {
+        log.err("deepseek_v41: embed.weight/scales/biases must be rank-2 tensors\n", .{});
+        return error.Dsv41WeightLayout;
+    }
     const groups = dim(scales, 1);
     const words = dim(wt, 1);
-    const ok = mlx.mlx_array_dtype(wt) == .uint32 and groups > 0 and d % groups == 0 and (words * 32) % d == 0 and
-        dim(wt, 0) == dim(scales, 0) and mlx.mlx_array_size(biases) == mlx.mlx_array_size(scales);
+    const word_bits = std.math.mul(usize, words, 32) catch 0;
+    const ok = mlx.mlx_array_dtype(wt) == .uint32 and groups > 0 and d > 0 and d % groups == 0 and word_bits > 0 and word_bits % d == 0 and
+        dim(wt, 0) == dim(scales, 0) and dim(biases, 0) == dim(scales, 0) and dim(biases, 1) == groups;
     if (!ok) {
         log.err("deepseek_v41: embed.weight/scales/biases are not an affine triple over dim {d}\n", .{d});
         return error.Dsv41WeightLayout;
@@ -1513,7 +1518,7 @@ pub fn loadEmbed(lc: *LoadCtx, w: *model_weights.Weights) !Embed {
         .w = try lc.ownCast(wt, .uint32),
         .scales = try lc.ownCast(scales, lc.act),
         .biases = try lc.ownCast(biases, lc.act),
-        .bits = @intCast(words * 32 / d),
+        .bits = @intCast(word_bits / d),
         .group = @intCast(d / groups),
     };
 }
@@ -1535,14 +1540,25 @@ pub fn loadStq(lc: *LoadCtx, w: *model_weights.Weights, base: []const u8) !?Stq 
     };
     const su = try getW(w, uname);
     const sv = try getW(w, vname);
-    const one = mlx.mlx_array_ndim(tr) == 3;
+    const ndim = mlx.mlx_array_ndim(tr);
+    if (ndim != 3 and ndim != 4) {
+        log.err("deepseek_v41: {s} is not a trellis bank with f16 scales\n", .{base});
+        return error.Dsv41WeightLayout;
+    }
+    const one = ndim == 3;
     const tsh = mlx.getShape(tr);
     const g: c_int = if (one) 1 else tsh[0];
     const t4 = if (one) [4]c_int{ 1, tsh[0], tsh[1], tsh[2] } else [4]c_int{ tsh[0], tsh[1], tsh[2], tsh[3] };
-    const in = t4[1] * 16;
-    const out = t4[2] * 16;
-    if (mlx.mlx_array_dtype(tr) != .uint16 or (!one and mlx.mlx_array_ndim(tr) != 4) or mlx.mlx_array_dtype(su) != .float16 or
-        mlx.mlx_array_dtype(sv) != .float16 or mlx.mlx_array_size(su) != @as(usize, @intCast(g * in)) or mlx.mlx_array_size(sv) != @as(usize, @intCast(g * out)) or
+    if (g <= 0 or t4[1] <= 0 or t4[2] <= 0 or t4[3] <= 0) {
+        log.err("deepseek_v41: {s} is not a trellis bank with f16 scales\n", .{base});
+        return error.Dsv41WeightLayout;
+    }
+    const in = std.math.mul(c_int, t4[1], 16) catch return error.Dsv41WeightLayout;
+    const out = std.math.mul(c_int, t4[2], 16) catch return error.Dsv41WeightLayout;
+    const su_want = std.math.mul(usize, @intCast(g), @intCast(in)) catch return error.Dsv41WeightLayout;
+    const sv_want = std.math.mul(usize, @intCast(g), @intCast(out)) catch return error.Dsv41WeightLayout;
+    if (mlx.mlx_array_dtype(tr) != .uint16 or mlx.mlx_array_dtype(su) != .float16 or
+        mlx.mlx_array_dtype(sv) != .float16 or mlx.mlx_array_size(su) != su_want or mlx.mlx_array_size(sv) != sv_want or
         exl3.format.kFromPackedDim(@intCast(t4[3])) == null)
     {
         log.err("deepseek_v41: {s} is not a trellis bank with f16 scales\n", .{base});

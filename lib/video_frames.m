@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 enum {
@@ -44,7 +45,20 @@ static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
     return 0;
 }
 
-static CGImageRef copy_frame_sync(AVAssetImageGenerator *gen, CMTime t, int64_t timeout_sec) {
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+int64_t sushi_video_clamp_timeout_ms(int64_t deadline_ms, int64_t now_ms, int64_t cap_ms) {
+    if (cap_ms <= 0 || now_ms >= deadline_ms) return 0;
+    int64_t rem = deadline_ms - now_ms;
+    return rem < cap_ms ? rem : cap_ms;
+}
+
+static CGImageRef copy_frame_sync(AVAssetImageGenerator *gen, CMTime t, int64_t timeout_ms) {
+    if (timeout_ms <= 0) return NULL;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block atomic_bool claimed = false;
     __block CGImageRef result = NULL;
@@ -57,7 +71,7 @@ static CGImageRef copy_frame_sync(AVAssetImageGenerator *gen, CMTime t, int64_t 
                                     dispatch_semaphore_signal(sem);
                                 }
                             }];
-    long timed_out = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, timeout_sec * NSEC_PER_SEC));
+    long timed_out = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, timeout_ms * NSEC_PER_MSEC));
     if (timed_out != 0) {
         [gen cancelAllCGImageGeneration];
         if (!atomic_exchange(&claimed, true)) {
@@ -86,11 +100,15 @@ int32_t sushi_extract_video_frames(
     uint32_t max_edge,
     uint64_t max_frame_pixels,
     uint64_t max_total_pixels,
+    uint64_t max_working_set_bytes,
+    uint64_t max_extract_ms,
     SushiVideoFrames *out
 ) {
     if (!out) return SUSHI_VIDEO_ERR_INVALID;
     memset(out, 0, sizeof(*out));
-    if (!data || data_len == 0 || !ext || max_frames == 0 || max_edge == 0 || max_frame_pixels == 0 || max_total_pixels == 0) {
+    if (!data || data_len == 0 || !ext || max_frames == 0 || max_edge == 0 ||
+        max_frame_pixels == 0 || max_total_pixels == 0 ||
+        max_working_set_bytes == 0 || max_extract_ms == 0) {
         out->status = SUSHI_VIDEO_ERR_INVALID;
         return SUSHI_VIDEO_ERR_INVALID;
     }
@@ -151,7 +169,17 @@ int32_t sushi_extract_video_frames(
                 return rc;
             }
 
+            // Overall monotonic deadline across track loading and all frame extraction retries (H3-03).
+            int64_t start_ms = monotonic_ms();
+            int64_t capped_extract_ms = max_extract_ms > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)max_extract_ms;
+            int64_t deadline_ms = (capped_extract_ms > INT64_MAX - start_ms) ? INT64_MAX : (start_ms + capped_extract_ms);
+
             // Load video tracks with a bounded timeout and atomic handoff so corrupt containers never hang or race.
+            int64_t track_timeout_ms = sushi_video_clamp_timeout_ms(deadline_ms, monotonic_ms(), 15000LL);
+            if (track_timeout_ms <= 0) {
+                rc = SUSHI_VIDEO_ERR_DECODE;
+                return rc;
+            }
             dispatch_semaphore_t track_sem = dispatch_semaphore_create(0);
             __block atomic_bool track_claimed = false;
             __block NSArray<AVAssetTrack *> *video_tracks = nil;
@@ -163,7 +191,7 @@ int32_t sushi_extract_video_frames(
                                  dispatch_semaphore_signal(track_sem);
                              }
                          }];
-            if (dispatch_semaphore_wait(track_sem, dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_SEC)) != 0) {
+            if (dispatch_semaphore_wait(track_sem, dispatch_time(DISPATCH_TIME_NOW, track_timeout_ms * NSEC_PER_MSEC)) != 0) {
                 [asset cancelLoading];
                 if (!atomic_exchange(&track_claimed, true)) {
                     rc = SUSHI_VIDEO_ERR_DECODE;
@@ -225,12 +253,30 @@ int32_t sushi_extract_video_frames(
                 }
             }
 
-            uint64_t frame_px = (uint64_t)track_w * (uint64_t)track_h;
-            if (frame_px > max_total_pixels) {
+            bool will_downscale = false;
+            uint64_t est_frame_px = (uint64_t)track_w * (uint64_t)track_h;
+            if (max_target_side > 0) {
+                uint32_t min_s = track_w < track_h ? track_w : track_h;
+                uint32_t max_s = track_w > track_h ? track_w : track_h;
+                bool extreme_aspect = (min_s < 32 && (uint64_t)max_s > 4ULL * (uint64_t)min_s);
+                if (!extreme_aspect && max_s > max_target_side) {
+                    will_downscale = true;
+                    double scale = (double)max_target_side / (double)max_s;
+                    uint64_t sw = (uint64_t)llround((double)track_w * scale);
+                    uint64_t sh = (uint64_t)llround((double)track_h * scale);
+                    if (sw == 0) sw = 1;
+                    if (sh == 0) sh = 1;
+                    est_frame_px = sw * sh;
+                }
+            }
+
+            if (est_frame_px > max_total_pixels || est_frame_px > max_working_set_bytes / 7ULL) {
                 rc = SUSHI_VIDEO_ERR_PIXEL_BUDGET;
                 return rc;
             }
-            uint64_t max_by_budget = max_total_pixels / frame_px;
+            uint64_t max_by_pixels = max_total_pixels / est_frame_px;
+            uint64_t max_by_ws = (max_working_set_bytes - est_frame_px * 4ULL) / (est_frame_px * 3ULL);
+            uint64_t max_by_budget = max_by_pixels < max_by_ws ? max_by_pixels : max_by_ws;
             if ((uint64_t)target > max_by_budget) target = (uint32_t)max_by_budget;
             if (target == 0) {
                 rc = SUSHI_VIDEO_ERR_PIXEL_BUDGET;
@@ -241,13 +287,8 @@ int32_t sushi_extract_video_frames(
             gen.appliesPreferredTrackTransform = YES;
             gen.requestedTimeToleranceBefore = kCMTimeZero;
             gen.requestedTimeToleranceAfter = kCMTimeZero;
-            if (max_target_side > 0) {
-                uint32_t min_s = track_w < track_h ? track_w : track_h;
-                uint32_t max_s = track_w > track_h ? track_w : track_h;
-                bool extreme_aspect = (min_s < 32 && (uint64_t)max_s > 4ULL * (uint64_t)min_s);
-                if (!extreme_aspect && max_s > max_target_side) {
-                    gen.maximumSize = CGSizeMake((CGFloat)max_target_side, (CGFloat)max_target_side);
-                }
+            if (will_downscale) {
+                gen.maximumSize = CGSizeMake((CGFloat)max_target_side, (CGFloat)max_target_side);
             }
 
             CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -263,18 +304,33 @@ int32_t sushi_extract_video_frames(
             uint32_t out_h = 0;
             uint32_t extracted = 0;
             size_t frame_rgb_bytes = 0;
+            bool deadline_exceeded = false;
 
             for (uint32_t i = 0; i < target; i++) {
+                int64_t per_frame_ms = sushi_video_clamp_timeout_ms(deadline_ms, monotonic_ms(), 10000LL);
+                if (per_frame_ms <= 0) {
+                    deadline_exceeded = true;
+                    break;
+                }
                 double t_sec = (duration_sec > 0.0) ? (duration_sec * ((double)i + 0.5) / (double)target) : 0.0;
                 CMTime req_time = CMTimeMakeWithSeconds(t_sec, 600);
-                CGImageRef cg = copy_frame_sync(gen, req_time, 10);
+                CGImageRef cg = copy_frame_sync(gen, req_time, per_frame_ms);
                 if (!cg) {
+                    int64_t retry_ms = sushi_video_clamp_timeout_ms(deadline_ms, monotonic_ms(), 10000LL);
+                    if (retry_ms <= 0) {
+                        deadline_exceeded = true;
+                        break;
+                    }
                     // Sparse keyframes or edge timestamp: retry once with relaxed tolerance.
                     gen.requestedTimeToleranceBefore = kCMTimePositiveInfinity;
                     gen.requestedTimeToleranceAfter = kCMTimePositiveInfinity;
-                    cg = copy_frame_sync(gen, req_time, 10);
+                    cg = copy_frame_sync(gen, req_time, retry_ms);
                     gen.requestedTimeToleranceBefore = kCMTimeZero;
                     gen.requestedTimeToleranceAfter = kCMTimeZero;
+                    if (!cg && sushi_video_clamp_timeout_ms(deadline_ms, monotonic_ms(), 10000LL) <= 0) {
+                        deadline_exceeded = true;
+                        break;
+                    }
                 }
                 if (!cg) continue;
 
@@ -293,26 +349,33 @@ int32_t sushi_extract_video_frames(
                     continue;
                 }
 
-                if (extracted == 0) {
+                if (rgb_all == NULL) {
                     out_w = (uint32_t)cw;
                     out_h = (uint32_t)ch;
                     uint64_t actual_px = (uint64_t)out_w * (uint64_t)out_h;
-                    if (actual_px * (uint64_t)target > max_total_pixels) {
-                        uint64_t cap_n = max_total_pixels / actual_px;
-                        if (cap_n == 0) {
-                            CGImageRelease(cg);
-                            CGColorSpaceRelease(cs);
-                            rc = SUSHI_VIDEO_ERR_PIXEL_BUDGET;
-                            return rc;
-                        }
-                        target = (uint32_t)cap_n;
-                    }
-                    uint64_t total_rgb = actual_px * 3ULL * (uint64_t)target;
-                    uint64_t scratch_rgba = actual_px * 4ULL;
-                    if (total_rgb > SIZE_MAX || scratch_rgba > SIZE_MAX) {
+                    if (actual_px > max_total_pixels || actual_px > max_working_set_bytes / 7ULL) {
                         CGImageRelease(cg);
                         CGColorSpaceRelease(cs);
-                        rc = SUSHI_VIDEO_ERR_OOM;
+                        rc = SUSHI_VIDEO_ERR_PIXEL_BUDGET;
+                        return rc;
+                    }
+                    uint64_t cap_by_pixels = max_total_pixels / actual_px;
+                    uint64_t cap_by_ws = (max_working_set_bytes - actual_px * 4ULL) / (actual_px * 3ULL);
+                    uint64_t cap_n = cap_by_pixels < cap_by_ws ? cap_by_pixels : cap_by_ws;
+                    if (cap_n == 0) {
+                        CGImageRelease(cg);
+                        CGColorSpaceRelease(cs);
+                        rc = SUSHI_VIDEO_ERR_PIXEL_BUDGET;
+                        return rc;
+                    }
+                    if ((uint64_t)target > cap_n) target = (uint32_t)cap_n;
+                    uint64_t total_rgb = actual_px * 3ULL * (uint64_t)target;
+                    uint64_t scratch_rgba = actual_px * 4ULL;
+                    if (total_rgb > max_working_set_bytes || scratch_rgba > max_working_set_bytes - total_rgb ||
+                        total_rgb > SIZE_MAX || scratch_rgba > SIZE_MAX) {
+                        CGImageRelease(cg);
+                        CGColorSpaceRelease(cs);
+                        rc = SUSHI_VIDEO_ERR_PIXEL_BUDGET;
                         return rc;
                     }
                     frame_rgb_bytes = (size_t)(actual_px * 3ULL);
@@ -341,6 +404,15 @@ int32_t sushi_extract_video_frames(
                 );
                 if (!ctx) {
                     CGImageRelease(cg);
+                    if (extracted == 0) {
+                        free(rgb_all);
+                        free(rgba_scratch);
+                        rgb_all = NULL;
+                        rgba_scratch = NULL;
+                        out_w = 0;
+                        out_h = 0;
+                        frame_rgb_bytes = 0;
+                    }
                     continue;
                 }
                 CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
@@ -361,7 +433,7 @@ int32_t sushi_extract_video_frames(
             CGColorSpaceRelease(cs);
             free(rgba_scratch);
 
-            if (extracted == 0) {
+            if (deadline_exceeded || extracted == 0) {
                 free(rgb_all);
                 rc = SUSHI_VIDEO_ERR_DECODE;
                 return rc;
