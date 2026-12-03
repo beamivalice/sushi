@@ -239,12 +239,17 @@ pub fn swapByRenames(io: std.Io, a: []const u8, b: []const u8) !void {
     const tmp = try std.fmt.bufPrint(&tbuf, "{s}.swap", .{a});
     try std.Io.Dir.renameAbsolute(a, tmp, io);
     std.Io.Dir.renameAbsolute(b, a, io) catch |err| {
-        std.Io.Dir.renameAbsolute(tmp, a, io) catch {};
+        std.Io.Dir.renameAbsolute(tmp, a, io) catch |undo_err|
+            log.warn("update: swap undo failed ({s} -> {s}: {t}); previous install remains at {s}\n", .{ tmp, a, undo_err, tmp });
         return err;
     };
     std.Io.Dir.renameAbsolute(tmp, b, io) catch |err| {
-        std.Io.Dir.renameAbsolute(a, b, io) catch {};
-        std.Io.Dir.renameAbsolute(tmp, a, io) catch {};
+        if (std.Io.Dir.renameAbsolute(a, b, io)) |_| {
+            std.Io.Dir.renameAbsolute(tmp, a, io) catch |undo_err|
+                log.warn("update: swap undo failed ({s} -> {s}: {t}); previous install remains at {s}\n", .{ tmp, a, undo_err, tmp });
+        } else |undo_err| {
+            log.warn("update: swap undo failed ({s} -> {s}: {t}); previous install remains at {s}\n", .{ a, b, undo_err, tmp });
+        }
         return err;
     };
 }
@@ -253,12 +258,20 @@ fn previousPath(buf: []u8, dir: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}.previous", .{dir});
 }
 
+fn removeFileIfExists(io: std.Io, path: []const u8) !void {
+    std.Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+}
+
 /// After `swapPaths(dir, incoming)` succeeded and the new build runs: the old install, now at `incoming`, becomes
 /// the one `<dir>.previous`.
 pub fn keepPrevious(io: std.Io, dir: []const u8, incoming: []const u8) !void {
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const prev = try previousPath(&pbuf, dir);
-    std.Io.Dir.cwd().deleteTree(io, prev) catch {};
+    // `deleteTree` already treats a missing `prev` as a no-op; propagate real removal errors.
+    try std.Io.Dir.cwd().deleteTree(io, prev);
     try std.Io.Dir.renameAbsolute(incoming, prev, io);
 }
 
@@ -497,7 +510,7 @@ pub fn checkNow(arena: Allocator, io: std.Io, pre: bool) !?Release {
     if (cachePath(&pbuf)) |path| {
         var c = readCache(arena, io, path);
         _ = try applyFetch(&c, arena, f.status, f.body, f.etag, std.Io.Timestamp.now(io, .real).toSeconds());
-        writeCache(arena, io, path, c) catch {};
+        writeCache(arena, io, path, c) catch |err| log.warn("[update] could not write cache {s}: {t}\n", .{ path, err });
         publish(c);
     }
     return r;
@@ -681,7 +694,8 @@ fn runTool(arena: Allocator, argv: []const []const u8, capture: ?Capture) !u8 {
 
 /// Replaces this process; returns only when the exec could not happen, after logging why.
 fn execInPlace(arena: Allocator, argv: []const []const u8) void {
-    _ = spawn(arena, argv, true, null) catch {};
+    _ = spawn(arena, argv, true, null) catch |err|
+        log.err("[update] cannot exec {s}: {t}\n", .{ if (argv.len > 0) argv[0] else "", err });
 }
 
 /// Whether a process running `exe` stops the swap of `dir`: anything from the install but `sushibar`, which
@@ -864,7 +878,9 @@ fn update(arena: Allocator, io: std.Io, opts: Options) !void {
     const tarball = try std.fmt.allocPrint(arena, "{s}/sushi-{s}.tar.gz", .{ inst.work, r.version });
     const sha_file = try std.fmt.allocPrint(arena, "{s}/{s}", .{ inst.work, asset_sha });
     // The digest is always fetched whole: a leftover would resume into a wrong one.
-    for ([_][]const u8{ sha_file, try std.fmt.allocPrint(arena, "{s}.partial", .{sha_file}) }) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
+    for ([_][]const u8{ sha_file, try std.fmt.allocPrint(arena, "{s}.partial", .{sha_file}) }) |p| {
+        removeFileIfExists(io, p) catch |err| return fail("cannot remove stale {s}: {t}", .{ p, err });
+    }
     try download(arena, io, r.sha256, sha_file);
     std.Io.Dir.cwd().access(io, tarball, .{}) catch try download(arena, io, r.tarball, tarball);
 
@@ -872,7 +888,8 @@ fn update(arena: Allocator, io: std.Io, opts: Options) !void {
     const want = parseShaLine(sha_text) orelse return fail("{s} holds no SHA-256", .{asset_sha});
     const got = fileSha256Hex(io, tarball) catch return fail("cannot read {s}", .{tarball});
     if (!eql(u8, &want, &got)) {
-        std.Io.Dir.cwd().deleteFile(io, tarball) catch {};
+        removeFileIfExists(io, tarball) catch |err|
+            log.warn("update: could not delete corrupt download {s}: {t}\n", .{ tarball, err });
         return fail("SHA-256 mismatch: the download is corrupt (deleted; run again)", .{});
     }
     log.info("sha256 ok\n", .{});
@@ -880,7 +897,7 @@ fn update(arena: Allocator, io: std.Io, opts: Options) !void {
     errdefer std.Io.Dir.cwd().deleteFile(io, tarball) catch {};
 
     const unpacked = try std.fmt.allocPrint(arena, "{s}/unpacked", .{inst.work});
-    std.Io.Dir.cwd().deleteTree(io, unpacked) catch {};
+    std.Io.Dir.cwd().deleteTree(io, unpacked) catch |err| return fail("cannot clear {s}: {t}", .{ unpacked, err });
     io_util.makeDirPath(io, unpacked) catch return fail("cannot create {s}", .{unpacked});
     if (try runTool(arena, &.{ "/usr/bin/tar", "-xzf", tarball, "-C", unpacked }, null) != 0) return fail("cannot unpack {s}", .{tarball});
     const incoming = try std.fmt.allocPrint(arena, "{s}/{s}", .{ unpacked, staged_dir });
@@ -897,9 +914,13 @@ fn update(arena: Allocator, io: std.Io, opts: Options) !void {
         swapPaths(io, inst.dir, incoming) catch |err| return fail("the new build {s}, and restoring the old install failed ({t}): it is at {s}", .{ why, err, incoming });
         return fail("the new build {s}; the old install is back", .{why});
     }
-    keepPrevious(io, inst.dir, incoming) catch |err| log.warn("update: could not keep the old install as .previous: {t}\n", .{err});
-    std.Io.Dir.cwd().deleteTree(io, inst.work) catch {};
-    log.info("installed; the previous install is at {s}.previous\n", .{inst.dir});
+    if (keepPrevious(io, inst.dir, incoming)) |_| {
+        std.Io.Dir.cwd().deleteTree(io, inst.work) catch |err|
+            log.warn("update: could not remove staging dir {s}: {t}\n", .{ inst.work, err });
+        log.info("installed; the previous install is at {s}.previous\n", .{inst.dir});
+    } else |err| {
+        log.warn("update: could not keep the old install as .previous ({t}); old install remains at {s}\n", .{ err, incoming });
+    }
     log.info("updated {s} -> {s}\n", .{ version, r.version });
 }
 
@@ -960,10 +981,11 @@ fn rollback(arena: Allocator, io: std.Io, opts: Options) !void {
     const bin = try std.fmt.allocPrint(arena, "{s}/sushi", .{inst.dir});
     const code = try runTool(arena, &.{ bin, "--version" }, .{ .path = out });
     const text = std.Io.Dir.cwd().readFileAlloc(io, out, arena, .limited(64 * 1024)) catch "";
-    std.Io.Dir.cwd().deleteTree(io, inst.work) catch {};
+    std.Io.Dir.cwd().deleteTree(io, inst.work) catch |err|
+        log.warn("update: could not remove staging dir {s}: {t}\n", .{ inst.work, err });
     const first = std.mem.sliceTo(text, '\n');
     if (code != 0 or !std.mem.startsWith(u8, first, "sushi ")) {
-        swapPaths(io, inst.dir, prev) catch {};
+        swapPaths(io, inst.dir, prev) catch |err| return fail("the previous install does not run, and restoring this install failed ({t}): it is at {s}", .{ err, prev });
         return fail("the previous install does not run; kept this one", .{});
     }
     log.info("rolled back {s} -> {s}\n", .{ version, first["sushi ".len..] });
@@ -995,7 +1017,7 @@ fn relaunch(arena: Allocator, io: std.Io, argv: []const []const u8, result: anye
     if (cachePath(&pbuf)) |path| {
         var c = readCache(arena, io, path);
         c.@"error" = if (result) |_| "" else |err| if (fail_msg.len > 0) fail_msg else @errorName(err);
-        writeCache(arena, io, path, c) catch {};
+        writeCache(arena, io, path, c) catch |err| log.warn("update: could not write cache {s}: {t}\n", .{ path, err });
     }
     var ebuf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = selfDir(io, &ebuf) orelse {
@@ -1485,4 +1507,55 @@ test "update: nextCheckSleepSecs parks when off, caps at 1 h when waiting, and w
     try testing.expectEqual(@as(?i64, 0), nextCheckSleepSecs(true, 1000, 1000 + day_s + 1));
     try testing.expectEqual(@as(?i64, 120), nextCheckSleepSecs(true, 1000, 1120));
     try testing.expectEqual(@as(?i64, max_sleep_s), nextCheckSleepSecs(true, 1000, 1000 + day_s));
+}
+
+test "update: keepPrevious propagates deleteTree errors instead of swallowing them" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "inst");
+    try tmp.dir.createDirPath(io, "inst.previous/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "inst.previous/sub/locked", .data = "old" });
+    try tmp.dir.createDirPath(io, "incoming");
+    try tmp.dir.writeFile(io, .{ .sub_path = "incoming/sushi", .data = "prev" });
+
+    const inst = try tmpPath(&tmp, "inst");
+    defer testing.allocator.free(inst);
+    const sub = try tmpPath(&tmp, "inst.previous/sub");
+    defer testing.allocator.free(sub);
+    const incoming = try tmpPath(&tmp, "incoming");
+    defer testing.allocator.free(incoming);
+
+    // Make `inst.previous/sub` non-writable while `inst.previous` itself stays writable:
+    // `deleteTree` fails with AccessDenied; swallowing it would fall through to `renameAbsolute` -> DirNotEmpty.
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(sub.ptr, 0o555));
+    defer _ = std.c.chmod(sub.ptr, 0o755);
+
+    try testing.expectError(error.AccessDenied, keepPrevious(io, inst, incoming));
+    // `incoming` must remain intact when `keepPrevious` fails.
+    try expectMarker(tmp.dir, "incoming/sushi", "prev");
+}
+
+test "update: removeFileIfExists ignores FileNotFound but propagates real deletion errors" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpPath(&tmp, ".");
+    defer testing.allocator.free(root);
+
+    const missing = try std.fmt.allocPrint(testing.allocator, "{s}/does-not-exist", .{root});
+    defer testing.allocator.free(missing);
+    try removeFileIfExists(io, missing);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "stale.sha256", .data = "abc" });
+    const file = try tmpPath(&tmp, "stale.sha256");
+    defer testing.allocator.free(file);
+    try removeFileIfExists(io, file);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "stale.sha256", .{}));
+
+    // A directory at the target path is a real failure, not FileNotFound.
+    try tmp.dir.createDirPath(io, "dir-blocker");
+    const blocker = try tmpPath(&tmp, "dir-blocker");
+    defer testing.allocator.free(blocker);
+    try testing.expectError(error.IsDir, removeFileIfExists(io, blocker));
 }
