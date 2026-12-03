@@ -80,10 +80,10 @@ pub fn allowsHostedNarrow(slot: *const Slot) bool {
     const xfm = arch_handle.trunk(h);
     const p = xfm.arch_state.qwen4.plans orelse return false;
     if (p.host.narrow_arena == null) return false;
-    const verify_max: usize = @min(@import("../mtp.zig").MAX_DEPTH + 1, 17);
+    const narrow_max: usize = @intCast(@import("qwen4_plan_exec.zig").narrowMaxRows(xfm));
     if (slot.legacy_gen) |*g| {
-        if (g.mtp_hist_stash) |stash| if (1 + stash.n > verify_max) return false;
-        if (g.dflash != null and slot.enable_drafter and g.dflash_block_size > verify_max) return false;
+        if (g.mtp_hist_stash) |stash| if (1 + stash.n > narrow_max) return false;
+        if (g.dflash != null and slot.enable_drafter and g.dflash_block_size > narrow_max) return false;
     }
     return true;
 }

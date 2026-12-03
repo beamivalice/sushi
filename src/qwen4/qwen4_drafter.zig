@@ -207,8 +207,8 @@ pub fn appendHistory(t: Head, _: *Trunk, cache: *Cache, token_ids: []const u32, 
             try store_mod.reserveMtpLive(t, &live, @max(live.cache.end_tokens, live.seq_offset.* + token_ids.len));
         }
     }
-    const verify_max: usize = @min(mtp_mod.MAX_DEPTH + 1, 17);
-    var ex = try plan_mod.beginExec(t, token_ids.len > verify_max);
+    const narrow_max: usize = @intCast(plan_mod.narrowMaxRows(t));
+    var ex = try plan_mod.beginExec(t, token_ids.len > narrow_max);
     errdefer plan_mod.abortExec(&ex);
     {
         var ids_buf: [mtp_mod.MAX_DEPTH + 1]i32 = undefined;

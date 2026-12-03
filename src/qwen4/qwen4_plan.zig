@@ -65,6 +65,7 @@ pub const Encode = struct {
 pub const SampleState = qwen4_plan_exec.SampleState;
 pub const Plans = qwen4_plan_exec.Plans;
 pub const Exec = qwen4_plan_exec.Exec;
+pub const narrowMaxRows = qwen4_plan_exec.narrowMaxRows;
 pub const beginExec = qwen4_plan_exec.beginExec;
 pub const endExec = qwen4_plan_exec.endExec;
 pub const abortExec = qwen4_plan_exec.abortExec;
@@ -1012,7 +1013,8 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         const deep = reach -| 1;
         const v_max: usize = @min(mtp_mod.MAX_DEPTH + 1, reach);
         if (v_max >= 2) {
-            for ([_]usize{ 2, v_max }) |vr| {
+            var vr_buf: [4]usize = undefined;
+            for (verifyProbeWidths(v_max, &vr_buf)) |vr| {
                 try measureProbe(xfm, p, &p.narrow, .{
                     .kind = .verify,
                     .rows = vr,
@@ -1175,9 +1177,35 @@ fn preThresholdWidths(
     return buf[0..len];
 }
 
+/// Deduplicated serial verify probe widths covering `2`, both sides of the non-NAX EXL3
+/// `projectRows` (`<= PROJECT_ROWS_MAX = 8`) -> `gemm_simdmat` (`>= 9`) cliff, and `v_max`.
+pub fn verifyProbeWidths(v_max: usize, buf: *[4]usize) []const usize {
+    if (v_max < 2) return buf[0..0];
+    const simd_max: usize = @intCast(@import("sushi_exl3").project_rows.PROJECT_ROWS_MAX);
+    const cands = [_]usize{
+        2,
+        @min(simd_max, v_max),
+        @min(simd_max + 1, v_max),
+        v_max,
+    };
+    var len: usize = 0;
+    for (cands) |vr| {
+        if (vr < 2) continue;
+        var dup = false;
+        for (buf[0..len]) |prev| if (prev == vr) {
+            dup = true;
+            break;
+        };
+        if (dup) continue;
+        buf[len] = vr;
+        len += 1;
+    }
+    return buf[0..len];
+}
+
 /// Deduplicated wide prefill probe widths covering `r_use`, `span_lm`, odd tail `r_use - 1`,
-/// `no_cadence`, plus pre-threshold widths (`MIN_M - 1` / `fp8_min_m - 1`) where NAX INT8
-/// producer fusion or FP8 weight-dequant avoidance drops out and scratch can be non-monotonic.
+/// `no_cadence`, pre-threshold NAX INT8 widths (`MIN_M - 1` / `fp8_min_m - 1`), and on non-NAX
+/// GPUs both sides of the EXL3 `projectRows` (`<= PROJECT_ROWS_MAX = 8`) -> `gemm_simdmat` (`>= 9`) cliff.
 pub fn wideProbeWidths(
     r_use: usize,
     span_lm: usize,
@@ -1190,6 +1218,11 @@ pub fn wideProbeWidths(
 ) []const usize {
     var pre_buf: [3]usize = undefined;
     const pre = preThresholdWidths(r_use, nax_avail, affine_on, fp8_block_on, mxfp8_on, &pre_buf);
+    const simd_max: usize = @intCast(@import("sushi_exl3").project_rows.PROJECT_ROWS_MAX);
+    const non_nax_cliff = [_]usize{
+        if (!nax_avail and r_use > 0) @min(simd_max, r_use) else 0,
+        if (!nax_avail and r_use > simd_max) @min(simd_max + 1, r_use) else 0,
+    };
     const base = [_]usize{ r_use, span_lm, r_use -| 1, no_cadence };
     var len: usize = 0;
     for (base) |r| {
@@ -1211,6 +1244,49 @@ pub fn wideProbeWidths(
         };
         if (dup) continue;
         buf[len] = r;
+        len += 1;
+    }
+    for (non_nax_cliff) |r| {
+        if (r == 0) continue;
+        var dup = false;
+        for (buf[0..len]) |prev| if (prev == r) {
+            dup = true;
+            break;
+        };
+        if (dup) continue;
+        buf[len] = r;
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+/// Deduplicated wide probe widths run with `skip_lm_head = false` (final prompt spans, `cooler_warm`
+/// narrow prompts, and non-MTP/DFlash wide forwards). On non-NAX GPUs, also covers both sides of the
+/// EXL3 `projectRows` (`<= PROJECT_ROWS_MAX = 8`) -> `gemm_simdmat` (`>= 9`) cliff.
+pub fn lmSpanProbeWidths(
+    r_use: usize,
+    span_lm: usize,
+    no_cadence: usize,
+    nax_avail: bool,
+    buf: *[4]usize,
+) []const usize {
+    const simd_max: usize = @intCast(@import("sushi_exl3").project_rows.PROJECT_ROWS_MAX);
+    const cands = [_]usize{
+        span_lm,
+        no_cadence,
+        if (!nax_avail and r_use > 0) @min(simd_max, r_use) else 0,
+        if (!nax_avail and r_use > simd_max) @min(simd_max + 1, r_use) else 0,
+    };
+    var len: usize = 0;
+    for (cands) |sr| {
+        if (sr == 0) continue;
+        var dup = false;
+        for (buf[0..len]) |prev| if (prev == sr) {
+            dup = true;
+            break;
+        };
+        if (dup) continue;
+        buf[len] = sr;
         len += 1;
     }
     return buf[0..len];
@@ -1301,7 +1377,6 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
     const ctx = wideProbeContext(xfm, rows, p.reach);
     const r_use = ctx.r_use;
     const span_lm = ctx.span_lm;
-    const no_cadence = ctx.no_cadence;
     var widths_buf: [7]usize = undefined;
     const widths = wideProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, &widths_buf);
     try warmWideMlpRows(xfm, rows, p.reach);
@@ -1311,10 +1386,8 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
         try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r, .n = 0, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
     }
     // Final prompt span (`SSM_SNAPSHOT_BACKOFF + 1` or `cooler_warm.narrow_max`) runs with lm_head enabled.
-    const lm_spans = [_]usize{ span_lm, no_cadence };
-    for (lm_spans, 0..) |sr, idx| {
-        if (sr == 0) continue;
-        if (idx > 0 and sr == lm_spans[0]) continue;
+    var lm_spans_buf: [4]usize = undefined;
+    for (lmSpanProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, &lm_spans_buf)) |sr| {
         try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = sr, .n = p.reach -| sr, .skip_lm_head = false, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
         try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = sr, .n = 0, .skip_lm_head = false, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
     }
@@ -1384,7 +1457,7 @@ pub fn makeArenaWithBorrowBudget(xfm: *Trunk, p: *Plans, engine: ?*expert_stream
     try p.host.mount(p.narrow, p.region.max(p.encode), p.alignment, p.guard, engine, mode);
 }
 
-pub const envelope_arch = "qwen4";
+pub const envelope_arch = "qwen4-v2";
 
 /// Exact inputs steering Qwen4's static-bill plan envelopes.
 pub const EnvelopeKeyInput = struct {
@@ -1870,9 +1943,10 @@ test "qwen4 plan: wideProbeWidths covers pre-threshold INT8 NAX cliffs and int8N
     try t.expect(std.mem.indexOfScalar(usize, w_fp8, fp8_int8.block_min_m - 1) != null);
     try t.expect(std.mem.indexOfScalar(usize, w_fp8, fp8_int8.mxfp8_min_m - 1) != null);
 
-    // Non-NAX or r_use below threshold must not emit extra pre-threshold probes.
+    // Non-NAX emits the EXL3 projectRows (8) -> gemm_simdmat (9) cliff instead of INT8 NAX thresholds;
+    // NAX below all INT8 thresholds emits no extra probes.
     const w_nonax = wideProbeWidths(512, 17, 31, false, true, true, true, &buf);
-    try t.expectEqualSlices(usize, &.{ 512, 17, 511, 31 }, w_nonax);
+    try t.expectEqualSlices(usize, &.{ 512, 17, 511, 31, 8, 9 }, w_nonax);
     const w_small = wideProbeWidths(60, 17, 31, true, true, true, true, &buf);
     try t.expectEqualSlices(usize, &.{ 60, 17, 59, 31 }, w_small);
 
@@ -1954,4 +2028,39 @@ test "qwen4 plan: decodeProbeWidths covers BF16 NAX ceiling, joined-MoE solo-fal
     try t.expectEqualSlices(usize, &.{ 2, 16, 32 }, dense.vals[0..dense.len]);
     const tiny_cliff = decodeProbeWidths(32, 2, 8);
     try t.expectEqualSlices(usize, &.{ 2, 16, 32 }, tiny_cliff.vals[0..tiny_cliff.len]);
+}
+
+test "qwen4 plan: narrowMaxRows gates multi-row narrow execution on loaded MTP head" {
+    const t = std.testing;
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{ .qwen4 = .{} };
+    try t.expectEqual(@as(c_int, 1), narrowMaxRows(&xfm));
+
+    const dummy_mtp: qwen4_mtp.Qwen4Mtp = undefined;
+    xfm.arch_state.qwen4.mtp = dummy_mtp;
+    try t.expectEqual(@as(c_int, @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17))), narrowMaxRows(&xfm));
+}
+
+test "qwen4 plan: verifyProbeWidths and lmSpanProbeWidths cover the non-NAX PROJECT_ROWS_MAX (8 -> 9) cliff" {
+    const t = std.testing;
+    var vr_buf: [4]usize = undefined;
+    try t.expectEqualSlices(usize, &.{}, verifyProbeWidths(0, &vr_buf));
+    try t.expectEqualSlices(usize, &.{}, verifyProbeWidths(1, &vr_buf));
+    try t.expectEqualSlices(usize, &.{2}, verifyProbeWidths(2, &vr_buf));
+    try t.expectEqualSlices(usize, &.{ 2, 8 }, verifyProbeWidths(8, &vr_buf));
+    try t.expectEqualSlices(usize, &.{ 2, 8, 9 }, verifyProbeWidths(9, &vr_buf));
+    try t.expectEqualSlices(usize, &.{ 2, 8, 9, 12 }, verifyProbeWidths(12, &vr_buf));
+
+    var lm_buf: [4]usize = undefined;
+    try t.expectEqualSlices(usize, &.{ 17, 31 }, lmSpanProbeWidths(512, 17, 31, true, &lm_buf));
+    try t.expectEqualSlices(usize, &.{ 17, 31, 8, 9 }, lmSpanProbeWidths(512, 17, 31, false, &lm_buf));
+    try t.expectEqualSlices(usize, &.{ 12, 8, 9 }, lmSpanProbeWidths(12, 12, 12, false, &lm_buf));
+    try t.expectEqualSlices(usize, &.{ 9, 8 }, lmSpanProbeWidths(9, 9, 9, false, &lm_buf));
+    try t.expectEqualSlices(usize, &.{8}, lmSpanProbeWidths(8, 8, 8, false, &lm_buf));
+    try t.expectEqualSlices(usize, &.{5}, lmSpanProbeWidths(5, 5, 5, false, &lm_buf));
+
+    var w_buf: [7]usize = undefined;
+    try t.expectEqualSlices(usize, &.{ 12, 11, 8, 9 }, wideProbeWidths(12, 12, 12, false, false, false, false, &w_buf));
+    try t.expectEqualSlices(usize, &.{ 9, 8 }, wideProbeWidths(9, 9, 9, false, false, false, false, &w_buf));
+    try t.expectEqualSlices(usize, &.{ 8, 7 }, wideProbeWidths(8, 8, 8, false, false, false, false, &w_buf));
 }

@@ -37,7 +37,7 @@ comptime {
 
 pub const ExecutionKind = enum { narrow, wide };
 
-pub const WideRefusal = struct { asked: u64, room: u64, host: bool };
+pub const WideRefusal = struct { asked: u64, room: u64, host: bool, narrow: bool = false };
 
 /// The engine's arena, `[host ring x replicas | scratch]`, shared by planned models (wide) or dedicated per model
 /// (`NarrowArena`): executions never overlap on the same arena.
@@ -661,7 +661,7 @@ pub const Manager = struct {
         var gap_mark: u64 = 0;
         if (for_host) {
             if (self.region.host_asked + place_len > ar.layout.h) {
-                if (refused_wide.* == null) refused_wide.* = .{ .asked = self.region.host_asked + place_len, .room = ar.layout.h, .host = true };
+                if (refused_wide.* == null) refused_wide.* = .{ .asked = self.region.host_asked + place_len, .room = ar.layout.h, .host = true, .narrow = narrow_mode };
                 return refusal.refusing("an execution's host asks past the region the load holds", error.WideFull);
             }
             if (ar.host_top + place_len > ar.layout.h) {
@@ -680,7 +680,7 @@ pub const Manager = struct {
                     else => {},
                 };
                 if (next_top + place_len > ar.layout.h) {
-                    if (refused_wide.* == null) refused_wide.* = .{ .asked = next_top + place_len, .room = ar.layout.h, .host = true };
+                    if (refused_wide.* == null) refused_wide.* = .{ .asked = next_top + place_len, .room = ar.layout.h, .host = true, .narrow = narrow_mode };
                     return refusal.refusing("an execution's host asks past the region the load holds", error.WideFull);
                 }
                 const seq = ar.ring_seq[next_rep];
@@ -712,7 +712,7 @@ pub const Manager = struct {
                 fit.untake(gpa, got.at, place_len, got.mark, prev);
                 if (!ar.tail_leased and ar.layout.keep != null and reach <= std.mem.alignBackward(u64, ar.layout.g, ar.layout.alignment))
                     return refusal.refusing("an execution's scratch past Layout.keep without the tail lease", error.PlanNeedsLease);
-                if (refused_wide.* == null) refused_wide.* = .{ .asked = reach, .room = cap, .host = false };
+                if (refused_wide.* == null) refused_wide.* = .{ .asked = reach, .room = cap, .host = false, .narrow = narrow_mode };
                 return refusal.refusing("an execution's scratch past the region the load holds", error.WideFull);
             }
             at = ar.layout.h * ar.layout.replicas + (if (in_band) bandMirror(ar, got.at, place_len) else got.at);
@@ -933,7 +933,33 @@ test "arena: wide band refuses reach past aligned scratchCap without overlap or 
             error.WideFull,
             mgr.arenaStore(257, false, false, &sched, env, &guards, null, &guard_hits, &guard_skipped, &refused_wide, ref),
         );
-        try t.expectEqual(WideRefusal{ .asked = 576, .room = 512, .host = false }, refused_wide.?);
+        try t.expectEqual(WideRefusal{ .asked = 576, .room = 512, .host = false, .narrow = false }, refused_wide.?);
+    }
+
+    // Case 4: narrow-mode scratch & host-ring refusals latch `narrow = true`.
+    {
+        var mgr: Manager = .{};
+        defer cleanupArena(&mgr);
+        mgr.arena = .{
+            .buffer = undefined,
+            .base = &backing,
+            .layout = .{ .g = 512, .h = 256, .replicas = ring_replicas, .alignment = 256, .guard = 64 },
+            .holders = 1,
+        };
+        var refused_wide: ?WideRefusal = null;
+        try mgr.beginRegion(.narrow, null, 0, false, false, &sched, null, &stats, &refused_wide, ref);
+        try t.expectError(
+            error.WideFull,
+            mgr.arenaStore(512, false, true, &sched, env, &guards, null, &guard_hits, &guard_skipped, &refused_wide, ref),
+        );
+        try t.expectEqual(WideRefusal{ .asked = 576, .room = 512, .host = false, .narrow = true }, refused_wide.?);
+
+        refused_wide = null;
+        try t.expectError(
+            error.WideFull,
+            mgr.arenaStore(512, true, true, &sched, env, &guards, null, &guard_hits, &guard_skipped, &refused_wide, ref),
+        );
+        try t.expectEqual(WideRefusal{ .asked = 512, .room = 256, .host = true, .narrow = true }, refused_wide.?);
     }
 }
 

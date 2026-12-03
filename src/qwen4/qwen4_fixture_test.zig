@@ -3616,3 +3616,93 @@ test "qwen4 cooler: planned 32-row joined decode and 24-row joined verify run on
 test "qwen4 cooler: planned 32-row joined decode and 32-row joined verify run on affine trunk with zero PlanEscape and zero late pipelines (QWEN4_TEST_MODEL)" {
     try checkCoolerRow32OnFixture("QWEN4_TEST_MODEL", 8, 4, false);
 }
+
+test "qwen4 plan: non-NAX without MTP routes multi-row forwards (2..9) to wide arena without WideFull (QWEN4_STQ_TINY)" {
+    const contract = @import("../cooler_contract_test.zig");
+    const core = @import("../tensor/core.zig");
+    const qwen4_arch = @import("arch.zig");
+    const qwen4_plan = @import("qwen4_plan.zig");
+    const sushi_exl3 = @import("sushi_exl3");
+    try contract.servedOn("qwen4", &.{"QWEN4_STQ_TINY"}, struct {
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const no_nax = sushi_exl3.device.forceMatrix(false);
+            defer no_nax.end();
+
+            var ld: contract.Load = undefined;
+            try ld.openLight(C, dir, true);
+            defer _ = ld.close();
+
+            // Simulate a non-NAX pack with no MTP head (`has_mtp = false`) and rebuild plans via `planBuild`.
+            if (ld.xfm.arch_state.qwen4.mtp) |*m| {
+                m.deinit(ld.xfm.allocator);
+                ld.xfm.arch_state.qwen4.mtp = null;
+            }
+            if (ld.xfm.arch_state.qwen4.plans) |old| {
+                old.deinit();
+                ld.xfm.allocator.destroy(old);
+                ld.xfm.arch_state.qwen4.plans = null;
+            }
+            if (ld.xfm.arch_state.qwen4.recorded) |old| {
+                old.deinit();
+                ld.xfm.allocator.destroy(old);
+                ld.xfm.arch_state.qwen4.recorded = null;
+            }
+            try testing.expectEqual(@as(c_int, 1), qwen4_plan.narrowMaxRows(ld.xfm));
+
+            try qwen4_arch.planBuild(ld.xfm);
+            const plans = ld.xfm.arch_state.qwen4.plans orelse return error.TestUnexpectedResult;
+            try testing.expect(!plans.has_mtp);
+
+            // Every width across the non-NAX PROJECT_ROWS_MAX (8 -> 9) cliff and cooler_warm narrow_max (17)
+            // must succeed with zero WideFull when `has_mtp == false`.
+            var tok_buf: [17]i32 = undefined;
+            for (&tok_buf, 0..) |*dst, i| dst.* = @intCast(ids[i % ids.len]);
+            for ([_]usize{ 1, 2, 8, 9, 10, 17 }) |w| {
+                const slot = try Qwen4TestSlot.initWith(testing.allocator, ld.xfm.config.num_hidden_layers, plans.kv);
+                defer slot.deinit(testing.allocator);
+                const in_ids = (try qwen4_plan.idsInput(ld.xfm, tok_buf[0..w])) orelse try mlx.newData(tok_buf[0..w].ptr, &[_]c_int{ 1, @intCast(w) }, .int32);
+                defer _ = mlx.mlx_array_free(in_ids);
+                const logits = try qwen4_forward.forwardQwen4With(ld.xfm, &slot.ctx, in_ids);
+                defer _ = mlx.mlx_array_free(logits);
+                try mlx.check(mlx.mlx_array_eval(logits));
+                try testing.expectEqual(@as(c_int, @intCast(w)), mlx.getShape(logits)[1]);
+            }
+
+            // Non-vacuity check: routing `tok_seq = 9` (past PROJECT_ROWS_MAX=8, engaging gemm_simdmat)
+            // into a solo (`joined = 1`, `has_mtp = false`) narrow arena must fail with `error.WideFull`
+            // and latch `refused_wide.narrow = true` ("WideFull: a narrow execution's").
+            const solo_plans = try qwen4_plan.record(ld.xfm, ld.xfm.allocator, plans.reach, plans.kv, 1);
+            defer {
+                solo_plans.deinit();
+                ld.xfm.allocator.destroy(solo_plans);
+            }
+            _ = try qwen4_plan.regionAt(ld.xfm, solo_plans, @min(@as(usize, 64), solo_plans.reach));
+            plans.host.deinit();
+            try qwen4_plan.makeArenaWithBorrowBudget(ld.xfm, solo_plans, null, .within_wide);
+            ld.xfm.arch_state.qwen4.plans = solo_plans;
+            defer {
+                solo_plans.host.deinit();
+                ld.xfm.arch_state.qwen4.plans = plans;
+            }
+            const fail_slot = try Qwen4TestSlot.initWith(testing.allocator, ld.xfm.config.num_hidden_layers, solo_plans.kv);
+            defer fail_slot.deinit(testing.allocator);
+            try @import("qwen4_store.zig").reserveFor(ld.xfm, &fail_slot.cache, fail_slot.entries, 16, null);
+            const in9 = (try qwen4_plan.idsInput(ld.xfm, tok_buf[0..9])) orelse try mlx.newData(tok_buf[0..9].ptr, &[_]c_int{ 1, 9 }, .int32);
+            defer _ = mlx.mlx_array_free(in9);
+            var ex = try qwen4_plan.beginExec(ld.xfm, false);
+            defer qwen4_plan.abortExec(&ex);
+            const res = qwen4_forward.forwardQwen4With(ld.xfm, &fail_slot.ctx, in9);
+            if (res) |lg| {
+                _ = mlx.mlx_array_free(lg);
+                return error.TestExpectedError;
+            } else |err| {
+                try testing.expect(err == error.WideFull or err == error.MlxError);
+                try testing.expect(core.refused_wide != null and core.refused_wide.?.narrow);
+                try testing.expect(core.refused_wide.?.asked > core.refused_wide.?.room);
+                var said: [512]u8 = undefined;
+                const msg = mlx.takeError(&said) orelse "";
+                try testing.expect(std.mem.indexOf(u8, msg, "WideFull: a narrow execution's") != null);
+            }
+        }
+    }.run);
+}

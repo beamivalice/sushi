@@ -704,13 +704,13 @@ pub fn qwen4MtpForwardBatched(
     if (rows.len > MAX_BATCH_ROWS) return error.MtpBatchTooWide;
     var any_mrope = false;
     var widths: [MAX_BATCH_ROWS]c_int = undefined;
-    const verify_max: c_int = @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17));
+    const narrow_max: c_int = qwen4_plan.narrowMaxRows(self);
     var any_wide = false;
     for (rows, 0..) |r, i| {
         const shape = mlx.getShape(r.stream);
         if (shape.len != 3) return error.MtpHeadStreamShape;
         widths[i] = shape[1];
-        if (widths[i] > verify_max) any_wide = true;
+        if (widths[i] > narrow_max) any_wide = true;
         if (r.mrope_ctx != null) any_mrope = true;
     }
     const fits = mtpHeadRowsFit(widths[0..rows.len], self.config.hc_count);
@@ -980,8 +980,8 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
     if (self.arch_state.qwen4.plans != null and plan_api.session.mode == .off) {
         try qwen4_store.reserveMtpLive(self, live, @max(live.cache.end_tokens, live.seq_offset.* + @as(usize, @intCast(in_seq))));
     }
-    const verify_max: c_int = @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17));
-    var ex = try qwen4_plan.beginExec(self, in_seq > verify_max);
+    const narrow_max: c_int = qwen4_plan.narrowMaxRows(self);
+    var ex = try qwen4_plan.beginExec(self, in_seq > narrow_max);
     errdefer qwen4_plan.abortExec(&ex);
     const out: Qwen4MtpOut = blk: {
         qwen4_common.qwen4_mtp_head_graphs += 1;
@@ -1110,7 +1110,7 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
         // History append wants the KV/QSA update and nothing else: at wide widths (`appendHistory`)
         // the caller immediately discards `stream`, so drop `h` inside the wide scope without a fixed copy.
         if (project == .none) {
-            if (ex.plans != null and seq_len > verify_max) {
+            if (ex.plans != null and seq_len > narrow_max) {
                 _ = mlx.mlx_array_free(h);
                 h = .{ .ctx = null };
             } else {
