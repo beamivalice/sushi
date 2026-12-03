@@ -137,11 +137,14 @@ pub fn resolveRankSize(rank_ov: ?u32, size_ov: ?u32, ibv_ov: ?[]const u8) !RankS
             if (s != ibv_sz) return error.SushiTpGeometry;
         }
         const final_sz = explicit_sz orelse ibv_sz;
-        if (final_sz > 1 and rk >= final_sz) return error.SushiTpGeometry;
+        if (final_sz == 0 or rk >= final_sz) return error.SushiTpGeometry;
         return .{ .rank = rk, .size = final_sz };
     }
     if (explicit_sz) |s| {
-        if (s == 1) return .{ .rank = rk, .size = 1 };
+        if (s == 1) {
+            if (rk >= s) return error.SushiTpGeometry;
+            return .{ .rank = rk, .size = 1 };
+        }
     }
     const env_ibv = envStr("MLX_IBV_DEVICES") orelse envStr("JACCL_IBV_DEVICES");
     if (env_ibv) |src| {
@@ -150,13 +153,14 @@ pub fn resolveRankSize(rank_ov: ?u32, size_ov: ?u32, ibv_ov: ?[]const u8) !RankS
             if (s != ibv_sz) return error.SushiTpGeometry;
         }
         const final_sz = explicit_sz orelse ibv_sz;
-        if (final_sz > 1 and rk >= final_sz) return error.SushiTpGeometry;
+        if (final_sz == 0 or rk >= final_sz) return error.SushiTpGeometry;
         return .{ .rank = rk, .size = final_sz };
     }
     if (explicit_sz) |s| {
-        if (s > 1 and rk >= s) return error.SushiTpGeometry;
+        if (rk >= s) return error.SushiTpGeometry;
         return .{ .rank = rk, .size = s };
     }
+    if (rk >= 1) return error.SushiTpGeometry;
     return .{ .rank = rk, .size = 1 };
 }
 
@@ -320,14 +324,14 @@ pub fn ruleFor(name: []const u8) !?Rule {
 pub fn validateGrain(name: []const u8, shape: []const u64, ax: u8, grains: u32) !void {
     if (ax >= shape.len or grains == 0) return error.SushiTpGeometry;
     const n = shape[ax];
-    if (n % grains != 0) return error.SushiTpGeometry;
+    if (n == 0 or n % grains != 0) return error.SushiTpGeometry;
     const leaf = if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| name[dot + 1 ..] else name;
     if (std.mem.eql(u8, leaf, "attn_sink") or std.mem.indexOf(u8, name, ".wo_a.") != null) return;
     const grain = n / grains;
     const width: u64 = if (std.mem.eql(u8, leaf, "trellis_pm") and ax == 1)
-        grain * 2 * 16
+        std.math.mul(u64, grain, 32) catch return error.SushiTpGeometry
     else if (std.mem.eql(u8, leaf, "trellis") or std.mem.eql(u8, leaf, "trellis_pm"))
-        grain * 16
+        std.math.mul(u64, grain, 16) catch return error.SushiTpGeometry
     else
         grain;
     if (width % 128 != 0) return error.SushiTpOffHadamardGrid;
@@ -429,4 +433,14 @@ test "slice_plan: countDevicesJson and resolveRankSize fail loudly on malformed 
     try t.expectEqual(RankSize{ .rank = 1, .size = 2 }, try resolveRankSize(1, null, good_path));
     try t.expectEqual(RankSize{ .rank = 1, .size = 2 }, try resolveRankSize(1, 2, good_path));
     try t.expectEqual(RankSize{ .rank = 0, .size = 1 }, try resolveRankSize(0, 1, null));
+}
+
+test "slice_plan: R3W-13 validateGrain rejects zero/overflow and resolveRankSize enforces rank < size for size==1" {
+    const t = std.testing;
+    try t.expectError(error.SushiTpGeometry, validateGrain("head.svh", &.{0}, 0, 2));
+    const huge: u64 = @as(u64, 1) << 60;
+    try t.expectError(error.SushiTpGeometry, validateGrain("model.layers.0.mlp.switch_mlp.gate_proj.g0.trellis_pm", &.{ 1, huge, 8, 2, 32 }, 1, 1));
+    try t.expectError(error.SushiTpGeometry, validateGrain("head.trellis", &.{ 1, huge, 32 }, 1, 1));
+    try t.expectError(error.SushiTpGeometry, resolveRankSize(1, 1, null));
+    try t.expectError(error.SushiTpGeometry, resolveRankSize(2, null, null));
 }

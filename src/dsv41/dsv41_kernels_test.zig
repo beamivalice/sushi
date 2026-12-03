@@ -3382,3 +3382,32 @@ test "dsv41 markovStepBatch: matches markovStepWith bit-for-bit on Cooler and ML
         try runOnStream(s, .{ .v = 1000, .r = 65, .d = 64, .dt = .bfloat16, .hdt = .bfloat16, .ms = &.{ 2, 4 } });
     }
 }
+
+test "dsv41_kernels: R3W-11 reduceGatheredMax all-NaN fallback, attnEpilogueFits og==0, moeDecodeFits zero guards" {
+    const nan_bits: u32 = @bitCast(std.math.nan(f32));
+    const gathered = [_]u32{
+        nan_bits, 10,
+        nan_bits, 20,
+    };
+    var out_tokens = [_]u32{999};
+    kernels.reduceGatheredMax(&gathered, 2, 1, &out_tokens);
+    try testing.expectEqual(@as(u32, 0), out_tokens[0]);
+
+    // Non-NaN logits still pick the true max and lowest index on tie.
+    const valid = [_]u32{
+        @bitCast(@as(f32, 1.5)), 20,
+        @bitCast(@as(f32, 1.5)), 10,
+    };
+    kernels.reduceGatheredMax(&valid, 2, 1, &out_tokens);
+    try testing.expectEqual(@as(u32, 10), out_tokens[0]);
+
+    // Parity check: MARKOV_GLOBAL_PICK_SOURCE maps sentinel 0xffffffffu to 0.
+    try testing.expect(std.mem.indexOf(u8, kernels.MARKOV_GLOBAL_PICK_SOURCE, "(fi == 0xffffffffu) ? 0 : int(fi)") != null);
+
+    // Zero-dimension guards return false without dividing by zero.
+    try testing.expect(!kernels.attnEpilogueFits(16, 256, 0));
+    try testing.expect(kernels.attnEpilogueFits(16, 256, 8));
+    try testing.expect(!kernels.moeDecodeFits(0, 256));
+    try testing.expect(!kernels.moeDecodeFits(256, 0));
+    try testing.expect(kernels.moeDecodeFits(256, 256));
+}

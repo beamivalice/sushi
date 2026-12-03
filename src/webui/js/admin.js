@@ -222,11 +222,15 @@ function adminSaveRefused(P, key, text) { if (key) P.refused[key] = text; else P
 function adminEdited(P, key) { adminAttempt(P.refused, key); P.saveError = ""; }
 // Decode and prefill tok/s between two server samples ([t_ms, gen_tokens, prefill_tokens, ...]); 0 across a gap or on
 // the first sample. A prefill counter that fell started a new prefill, so its value is the tokens added.
-function historyRates(prev, row, gapMs) {
-  if (!prev) return { gen: 0, pre: 0 };
-  const ms = row[0] - prev[0];
+function historyRates(prev, row, gapMs, idx = { t: 0, gen: 1, pre: 2 }) {
+  if (!prev || idx.t < 0) return { gen: 0, pre: 0 };
+  const ms = row[idx.t] - prev[idx.t];
   if (!(ms > 0) || ms > gapMs) return { gen: 0, pre: 0 };
-  return { gen: Math.max(0, row[1] - prev[1]) / (ms / 1000), pre: (row[2] < prev[2] ? row[2] : row[2] - prev[2]) / (ms / 1000) };
+  const gen = idx.gen >= 0 ? Math.max(0, (row[idx.gen] ?? 0) - (prev[idx.gen] ?? 0)) / (ms / 1000) : 0;
+  const curPre = idx.pre >= 0 ? (row[idx.pre] ?? 0) : 0;
+  const prevPre = idx.pre >= 0 ? (prev[idx.pre] ?? 0) : 0;
+  const pre = idx.pre >= 0 ? Math.max(0, curPre < prevPre ? curPre : curPre - prevPre) / (ms / 1000) : 0;
+  return { gen: Number.isFinite(gen) ? gen : 0, pre: Number.isFinite(pre) ? pre : 0 };
 }
 // Compact (the default) shows the essentials; Advanced adds detail. The choice is remembered.
 function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact"; }

@@ -175,7 +175,7 @@ pub const SharedLins = struct { gate: Quant, up: Quant, down: Quant };
 
 /// Whether the decode MoE kernels serve this geometry.
 pub fn moeDecodeFits(k_in: usize, inter: usize) bool {
-    return k_in % 32 == 0 and inter % 32 == 0 and inter % moe_rps == 0 and k_in % moe_rps == 0;
+    return k_in > 0 and inter > 0 and k_in % 32 == 0 and inter % 32 == 0 and inter % moe_rps == 0 and k_in % moe_rps == 0;
 }
 
 /// The routed and shared SwiGLU activations of one token `x` `[1, K]`: `[topk + 1, inter]`, the last row the
@@ -2635,7 +2635,9 @@ pub const Epilogue = struct {
 
 /// Whether the store can hold an `Epilogue` for `h` heads of `d` channels: fp8 groups of 32 lie inside a simdgroup's slice.
 pub fn attnEpilogueFits(h: usize, d: usize, og: usize) bool {
-    return attnFusedFits(h, d) and d % (fused_nsg * 32) == 0 and (h * d) % og == 0 and (h * d / og) % 32 == 0;
+    if (og == 0 or !attnFusedFits(h, d) or d % (fused_nsg * 32) != 0) return false;
+    const hd = std.math.mul(usize, h, d) catch return false;
+    return hd % og == 0 and (hd / og) % 32 == 0;
 }
 
 /// `attnWide` without the intermediates or the f16: `attnCore`'s heads `[L, H, D]` for `q` `[L, H, D]` (bf16)
@@ -3706,7 +3708,7 @@ pub const MARKOV_GLOBAL_PICK_SOURCE =
     \\  const uint idx = gathered[r * 2 + 1];
     \\  if (v > fv || (v == fv && idx < fi)) { fv = v; fi = idx; }
     \\}
-    \\pick[0] = int(fi);
+    \\pick[0] = (fi == 0xffffffffu) ? 0 : int(fi);
 ;
 
 pub const GLOBAL_PICK_U32_SOURCE =
@@ -3821,6 +3823,7 @@ pub fn reduceGatheredMax(gathered: []const u32, size: usize, rows: usize, out_to
                 best_i = idx;
             }
         }
+        if (best_i == std.math.maxInt(u32)) best_i = 0;
         out_tokens[r] = best_i;
     }
 }

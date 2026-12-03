@@ -47,7 +47,11 @@ pub const TileDims = struct { it: u64, ot: u64, n: u64 };
 pub fn tileDims(order: format.TileOrder, shape: []const u64) ?TileDims {
     return switch (order) {
         .pack => if (shape.len == 4) .{ .it = shape[1], .ot = shape[2], .n = shape[3] } else null,
-        .pair_major => if (shape.len == 5 and shape[3] == 2) .{ .it = shape[2], .ot = shape[1] * 2, .n = shape[4] } else null,
+        .pair_major => if (shape.len == 5 and shape[3] == 2) .{
+            .it = shape[2],
+            .ot = std.math.mul(u64, shape[1], 2) catch return null,
+            .n = shape[4],
+        } else null,
     };
 }
 
@@ -231,4 +235,11 @@ test "exl3 layout: tile-major inverse returns the pack order for odd and even gr
         tileMajorInverse(u16, back, major, it, ot, n);
         try std.testing.expectEqualSlices(u16, src, back);
     }
+}
+
+test "exl3 layout: R3W-09 pair-major shape[1]*2 overflow returns null and Exl3GroupGeometry" {
+    const bad_shape = [_]u64{ 1, (@as(u64, 1) << 63) + 4, 16, 2, 32 };
+    try std.testing.expectEqual(@as(?TileDims, null), tileDims(.pair_major, &bad_shape));
+    var layout = Layout.init(256, 128, .{ .n = 64 });
+    try std.testing.expectError(error.Exl3GroupGeometry, layout.add("gate_proj.g0.trellis_pm", &bad_shape, .u16));
 }

@@ -1423,6 +1423,138 @@ test('saveChats and rename preserve active currentChat in localStorage under the
   await context.close(); await stub.close();
 });
 
+test('R3W-01 & R3W-06: markdown stays linear on adversarial input and unmasks escaped URLs safely', async ({ browser }) => {
+  const toolUrls = [];
+  const stub = await startStub({
+    tools: (req) => {
+      if (req.name === 'view_image') {
+        toolUrls.push(JSON.parse(req.arguments).path_or_url);
+        return { image: `data:image/png;base64,${PNG.toString('base64')}` };
+      }
+      return { edit_default: false };
+    },
+  });
+  const { page, context, errors } = await open(browser, stub);
+  const res = await page.evaluate(() => {
+    const timings = {};
+    for (const [label, input] of [
+      ['tex', '\\['.repeat(40000)],
+      ['bracket', '['.repeat(40000)],
+      ['parens', 'https://example.com/' + ')'.repeat(10000)],
+    ]) {
+      const t0 = performance.now();
+      renderMarkdown(input);
+      timings[label] = performance.now() - t0;
+    }
+    const valid = document.createElement('div');
+    valid.appendChild(renderMarkdown('$$x * y$$ \\(a * b\\) \\[c * d\\] [C#](https://en.wikipedia.org/wiki/C\\_sharp\\-v1\\.0) ![pic](https://example.com/my\\_pic.png) (https://en.wikipedia.org/wiki/Foo_(bar))'));
+    const links = [...valid.querySelectorAll('a')].map((a) => a.href);
+    const xss = document.createElement('div');
+    xss.appendChild(renderMarkdown('[a](javascript:alert(1)) [b](data:text/html,x) [c](vbscript:msgbox(1)) [d](java\\-script:alert(1)) ![e](javascript:alert(1))'));
+    return {
+      timings,
+      hasEm: !!valid.querySelector('em'),
+      links,
+      xssLinks: xss.querySelectorAll('a, img').length,
+    };
+  });
+  await page.waitForTimeout(50);
+  for (const [label, ms] of Object.entries(res.timings)) {
+    assert.ok(ms <= 100, `R3W-01 ${label} exceeded 100ms: ${ms.toFixed(1)}ms`);
+  }
+  assert.equal(res.hasEm, false, 'valid TeX expressions kept literal');
+  assert.ok(res.links.includes('https://en.wikipedia.org/wiki/C_sharp-v1.0'), `unmasked link href missing: ${JSON.stringify(res.links)}`);
+  assert.ok(res.links.includes('https://en.wikipedia.org/wiki/Foo_(bar)'), `balanced paren URL missing: ${JSON.stringify(res.links)}`);
+  assert.equal(res.xssLinks, 0, 'XSS schemes blocked after unmasking');
+  assert.ok(toolUrls.includes('https://example.com/my_pic.png'), `expected unmasked view_image URL, got ${JSON.stringify(toolUrls)}`);
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
+test('R3W-02: final SSE event lacking trailing blank line at EOF is flushed instead of dropped', async ({ browser }) => {
+  const stub = await startStub({
+    chat: (req, res) => {
+      head(res);
+      res.write('data: {"choices":[{"delta":{"content":"Hello "}}]}\n\n');
+      res.end('data: {"choices":[{"delta":{"content":"world"},"finish_reason":"stop"}]}\n');
+    },
+  });
+  const { page, context, errors } = await open(browser, stub);
+  await send(page, 'hi');
+  await idle(page);
+  const text = await page.textContent('.msg.assistant .content');
+  assert.equal(text.trim(), 'Hello world');
+  assert.equal(await page.locator('.chat-error').count(), 0);
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
+test('R3W-03: newChat() during an in-flight turn does not leak lastTurnError onto the new empty chat', async ({ browser }) => {
+  const stub = await startStub({
+    chat: (req, res) => {
+      // Hold connection open without sending headers/tokens until aborted.
+      req.on('close', () => { if (!res.writableEnded) res.end(); });
+    },
+  });
+  const { page, context, errors } = await open(browser, stub);
+  await send(page, 'Hello from chat A');
+  await page.waitForSelector('#stopButton:not([hidden])');
+  await page.click('#newChatButton');
+  await idle(page);
+  const leaked = await page.evaluate(() => {
+    renderTranscript();
+    return {
+      lastTurnError,
+      errorBannerText: document.querySelector('#chatMessages .chat-error')?.textContent || '',
+      emptyHidden: document.getElementById('chatEmpty').hidden,
+    };
+  });
+  assert.equal(leaked.lastTurnError, null, `stale lastTurnError leaked: ${JSON.stringify(leaked)}`);
+  assert.equal(leaked.errorBannerText, '', 'no error banner on brand-new chat');
+  assert.equal(leaked.emptyHidden, false, '#chatEmpty remains visible on new chat');
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
+test('R3W-07: regenerateLast() targets the real user prompt instead of hidden toolImages message', async ({ browser }) => {
+  const stub = await startStub({ chat: replying('Fresh answer') });
+  const seed = chatOf('c-img', 'Photo chat', [
+    { role: 'user', content: 'Describe photo.png' },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'view_image', arguments: '{"path_or_url":"photo.png"}' } }] },
+    { role: 'tool', tool_call_id: 'tc1', name: 'view_image', content: 'loaded', images: [`data:image/png;base64,${PNG.toString('base64')}`] },
+    { role: 'user', content: 'Images returned by the tools:', images: [`data:image/png;base64,${PNG.toString('base64')}`], toolImages: true },
+    { role: 'assistant', content: 'Old wrong answer' },
+  ]);
+  const { page, context, errors } = await open(browser, stub, { storage: seedChats(seed) });
+  await page.click('.conv-item[data-chat="c-img"] .c-open');
+  await page.waitForSelector('.msg.assistant');
+  await page.evaluate(() => regenerateLast());
+  await idle(page);
+  const posts = stub.posts();
+  assert.equal(posts.length, 1);
+  const sent = JSON.parse(posts[0].body).messages;
+  assert.deepEqual(sent, [{ role: 'user', content: 'Describe photo.png' }]);
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
+test('R3W-08a/c: folderSentence("") does not throw and drawRead clamps barFill width to [0, 100]%', async ({ browser }) => {
+  const stub = await startStub();
+  const { page, context, errors } = await open(browser, stub);
+  const res = await page.evaluate(() => {
+    const empty = folderSentence('');
+    const view = createStreamingView();
+    view.promptProgress({ total: 1000, cache: 800, processed: 0, time_ms: 100 });
+    const widthLow = view.barFill.style.width;
+    view.finalize();
+    return { empty, widthLow };
+  });
+  assert.equal(res.empty, '');
+  assert.equal(res.widthLow, '0%');
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
 async function main() {
   const playwright = loadPlaywright();
   if (!playwright) { console.log('Web UI chat: skipped (Playwright is not installed)'); return; }

@@ -1773,6 +1773,150 @@ async function main() {
       assert.deepEqual(seen, { bg, chart, meta: bg }, `${theme} theme under a ${scheme} system`);
       await context.close();
     }
+
+    {
+      // R3W-04: absent total_bytes with available_bytes=0, memory_mb=0 must not produce NaN canvas coords or NaN% width.
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      await page.route(`${ORIGIN}/**`, (route) => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }));
+      await page.addInitScript(() => {
+        window.__nanCanvasCalls = [];
+        const origMoveTo = CanvasRenderingContext2D.prototype.moveTo;
+        CanvasRenderingContext2D.prototype.moveTo = function (x, y) {
+          if (this.canvas.id === 'dashCMem' && (Number.isNaN(x) || Number.isNaN(y))) window.__nanCanvasCalls.push({ x, y });
+          return origMoveTo.call(this, x, y);
+        };
+        const now = Date.now();
+        window.fetch = (input) => {
+          const url = typeof input === 'string' ? input : input.url;
+          if (url.startsWith('/v1/models')) return Promise.resolve(new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          if (url.startsWith('/props')) return Promise.resolve(new Response(JSON.stringify({ memory: { available_bytes: 0, peak_bytes: 0 }, settings: { version: '1.9.0' } }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          if (url.startsWith('/metrics.json')) return Promise.resolve(new Response(JSON.stringify({
+            history: { started_ms: now - 5000, samples: [[now, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]] },
+            gauges: { memory_mb: 0, mlx_active_bytes: 0, mlx_cache_bytes: 0, requests_running: 0, requests_waiting: 0 },
+            counters: {}, histograms: {}, requests: [], sessions: [],
+          }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          return Promise.resolve(new Response('{}', { status: 200 }));
+        };
+      });
+      await page.goto(`${ORIGIN}/dashboard`, { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(250);
+      const state = await page.evaluate(() => ({
+        memBarWidth: document.getElementById('dashCmMemBar').style.width,
+        nanCalls: window.__nanCanvasCalls.length,
+      }));
+      assert.equal(state.nanCalls, 0, `R3W-04: dashCMem received NaN moveTo calls (${state.nanCalls})`);
+      assert.equal(state.memBarWidth, '0%', `R3W-04: expected 0% bar width, got ${JSON.stringify(state.memBarWidth)}`);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    {
+      // R3W-05: stale in-flight /props?model=model-A response dropped after model-A is unloaded.
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      await page.route(`${ORIGIN}/**`, (route) => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }));
+      await page.addInitScript(() => {
+        window.__models = [{ id: 'model-A', state: 'ready', context_length: 8192 }];
+        window.__resolvers = [];
+        const now = Date.now();
+        window.fetch = (input) => {
+          const url = typeof input === 'string' ? input : input.url;
+          if (url.startsWith('/v1/models')) return Promise.resolve(new Response(JSON.stringify({ data: window.__models }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          if (url.startsWith('/props?model=model-A')) {
+            return new Promise((resolve) => {
+              window.__resolvers.push(() => resolve(new Response(JSON.stringify({
+                memory: { available_bytes: 10 * 1024 ** 3, total_bytes: 64 * 1024 ** 3 },
+                settings: { prefix_cache: { disk_bytes: 20 * 1024 ** 3, disk_used_bytes: 4 * 1024 ** 3, disk_entries: 9 } },
+              }), { status: 200, headers: { 'content-type': 'application/json' } })));
+            });
+          }
+          if (url === '/props') {
+            return Promise.resolve(new Response(JSON.stringify({
+              memory: { available_bytes: 50 * 1024 ** 3, total_bytes: 64 * 1024 ** 3 },
+              settings: { version: '1.9.0' },
+            }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          }
+          if (url.startsWith('/metrics.json')) {
+            return Promise.resolve(new Response(JSON.stringify({
+              history: { started_ms: now - 5000, samples: [[now, 0, 0, 0, 0, 0, 0, 0, 1024, 0, 0, 0]] },
+              gauges: { memory_mb: 1024, requests_running: 0, requests_waiting: 0 },
+              counters: {}, histograms: {}, requests: [], sessions: [],
+              prefix_cache_writes: { written_bytes: { kv: 8 * 1024 ** 3 }, failed_bytes: 0 },
+            }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          }
+          return Promise.resolve(new Response('{}', { status: 200 }));
+        };
+      });
+      await page.goto(`${ORIGIN}/dashboard`, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => window.__resolvers.length >= 2);
+      await page.click('#dashPause');
+      await page.evaluate(async () => {
+        window.__models = [{ id: 'model-A', state: 'unloaded', context_length: 8192 }];
+        await modelStore.refresh();
+        for (const r of window.__resolvers) r();
+      });
+      await page.waitForTimeout(80);
+      const stale = await page.evaluate(() => ({
+        memSub: document.getElementById('dashCmMemS').textContent,
+        ssdText: document.getElementById('dashCmSsd').textContent,
+      }));
+      assert.notEqual(stale.memSub, '10.00 GiB available', `R3W-05: stale /props?model=model-A overwrote serverInfo: ${JSON.stringify(stale)}`);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    {
+      // R3W-08b & R3W-08c: reordered history.fields computes decode rate accurately, and prefill pbar-fill clamps >= 0%.
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      await page.route(`${ORIGIN}/**`, (route) => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }));
+      await page.addInitScript(() => {
+        localStorage.setItem('sushi-ui-mode', 'advanced');
+        const now = Date.now();
+        window.fetch = (input) => {
+          const url = typeof input === 'string' ? input : input.url;
+          if (url.startsWith('/v1/models')) return Promise.resolve(new Response(JSON.stringify({ data: [{ id: 'm', state: 'ready' }] }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          if (url.startsWith('/props')) return Promise.resolve(new Response(JSON.stringify({ settings: { version: '1.9.0' } }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          if (url.startsWith('/metrics.json')) {
+            return Promise.resolve(new Response(JSON.stringify({
+              history: {
+                started_ms: now - 10000,
+                fields: ['running', 'waiting', 'prefilling', 'batched', 't_ms', 'gen_tokens', 'prefill_tokens', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache'],
+                samples: [
+                  [1, 0, 0, 1, now - 2000, 100, 500, 50, 1024, 0, 0],
+                  [1, 0, 0, 1, now, 300, 500, 50, 1024, 0, 0],
+                ],
+              },
+              gauges: { requests_running: 1, requests_waiting: 0, memory_mb: 1024 },
+              counters: {}, histograms: {}, requests: [],
+              sessions: [{
+                request_id: 'r1', model: 'm', phase: 'prefill', context_length: 8192, context_tokens: 1000,
+                cached_tokens: 800, generated_tokens: 0, elapsed_seconds: 1, state_bytes: 0,
+                prefill: { total: 1000, cache: 800, processed: 0, time_ms: 100 },
+              }],
+            }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          }
+          return Promise.resolve(new Response('{}', { status: 200 }));
+        };
+      });
+      await page.goto(`${ORIGIN}/dashboard`, { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(250);
+      const out = await page.evaluate(() => ({
+        decText: document.getElementById('dashCmDec').textContent,
+        pbarWidth: document.querySelector('#dashSessions .pbar-fill')?.style.width || '',
+      }));
+      assert.match(out.decText, /^100\.0\s*tok\/s$/, `R3W-08b: expected 100.0 tok/s, got ${JSON.stringify(out.decText)}`);
+      assert.equal(out.pbarWidth, '0%', `R3W-08c: expected clamped 0% pbar-fill, got ${JSON.stringify(out.pbarWidth)}`);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
     console.log('Web UI dashboard: passed');
   } finally {
     await browser.close();

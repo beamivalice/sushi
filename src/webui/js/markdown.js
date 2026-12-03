@@ -6,21 +6,85 @@ function inlineNodes(text) {
   // Strip private-use sentinel codepoints before code-span masking so literal U+E000/U+E001 in transcripts
   // can never collide with placeholders or index past `codes`.
   const codes = [];
-  const masked = String(text ?? "")
+  const codeMasked = String(text ?? "")
     .replace(/[\uE000\uE001]/g, "")
-    .replace(/`([^`\n]+)`/g, (_, code) => `\uE000${codes.push(code) - 1}\uE001`)
-    // TeX is shown as written: its backslashes and stars are not markdown.
-    .replace(/\$\$[\s\S]+?\$\$|\\\([\s\S]+?\\\)|\\\[[\s\S]+?\\\]/g, (tex) => `\uE000${codes.push({ literal: tex }) - 1}\uE001`)
+    .replace(/`([^`\n]+)`/g, (_, code) => `\uE000${codes.push(code) - 1}\uE001`);
+  // TeX is shown as written: its backslashes and stars are not markdown.
+  const masked = maskTex(codeMasked, codes)
     .replace(/\\([\\*_#+\-.!|>~])/g, (_, mark) => `\uE000${codes.push({ literal: mark }) - 1}\uE001`);
   inlineStyled(masked, fragment, codes);
   return fragment;
+}
+function maskTex(text, codes) {
+  const len = text.length;
+  let out = "";
+  let cursor = 0;
+  let posDollar = text.indexOf("$$");
+  let posParen = text.indexOf("\\(");
+  let posBracket = text.indexOf("\\[");
+  while (cursor < len) {
+    if (posDollar !== -1 && posDollar < cursor) posDollar = text.indexOf("$$", cursor);
+    if (posParen !== -1 && posParen < cursor) posParen = text.indexOf("\\(", cursor);
+    if (posBracket !== -1 && posBracket < cursor) posBracket = text.indexOf("\\[", cursor);
+    let next = -1;
+    let kind = 0;
+    if (posDollar !== -1 && (next === -1 || posDollar < next)) { next = posDollar; kind = 1; }
+    if (posParen !== -1 && (next === -1 || posParen < next)) { next = posParen; kind = 2; }
+    if (posBracket !== -1 && (next === -1 || posBracket < next)) { next = posBracket; kind = 3; }
+    if (next === -1) {
+      out += text.slice(cursor);
+      break;
+    }
+    const closer = kind === 1 ? "$$" : kind === 2 ? "\\)" : "\\]";
+    const closeAt = text.indexOf(closer, next + 3);
+    if (closeAt === -1) {
+      if (kind === 1) posDollar = -1;
+      else if (kind === 2) posParen = -1;
+      else posBracket = -1;
+      continue;
+    }
+    out += text.slice(cursor, next);
+    const end = closeAt + 2;
+    out += `\uE000${codes.push({ literal: text.slice(next, end) }) - 1}\uE001`;
+    cursor = end;
+  }
+  return out;
+}
+function unmaskLiteral(text, codes) {
+  return text.replace(/\uE000(\d+)\uE001/g, (_, idx) => {
+    const entry = codes[Number(idx)];
+    if (typeof entry === "string") return "`" + entry + "`";
+    if (entry && typeof entry.literal === "string") return entry.literal;
+    return "";
+  });
+}
+function isSafeHttpUrl(url) {
+  return /^https?:\/\/[^\s\x00-\x1f\x7f]+$/i.test(url);
 }
 // A bare address becomes a link; sentence punctuation and an unmatched closing parenthesis stay outside it.
 function linkedText(text, host) {
   let cursor = 0;
   for (const match of text.matchAll(/https?:\/\/[^\s<>*]+/g)) {
-    let url = match[0];
-    while (/[.,;:!?'"_~]$/.test(url) || (url.endsWith(")") && url.split(")").length > url.split("(").length)) url = url.slice(0, -1);
+    const raw = match[0];
+    let end = raw.length;
+    let excessClose = 0;
+    for (let i = 0; i < end; i += 1) {
+      const ch = raw[i];
+      if (ch === "(") excessClose -= 1;
+      else if (ch === ")") excessClose += 1;
+    }
+    while (end > 0) {
+      const last = raw[end - 1];
+      if (/[.,;:!?'"_~]/.test(last)) {
+        end -= 1;
+      } else if (last === ")" && excessClose > 0) {
+        end -= 1;
+        excessClose -= 1;
+      } else {
+        break;
+      }
+    }
+    const url = raw.slice(0, end);
     if (url.length <= 8) continue;
     if (match.index > cursor) host.appendChild(document.createTextNode(text.slice(cursor, match.index)));
     const anchor = el("a", null, url);
@@ -43,23 +107,67 @@ function inlineText(text, host, codes, linkify = true) {
   });
 }
 function inlineStyled(text, host, codes) {
-  const linkRe = /(!?)\[([^\]]*)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/g;
+  const len = text.length;
   let cursor = 0;
-  let match;
-  while ((match = linkRe.exec(text)) !== null) {
-    if (match.index > cursor) inlineStrike(text.slice(cursor, match.index), host, codes);
-    if (match[1]) host.appendChild(remoteImageNode(match[3], match[2]));
+  let scan = 0;
+  while (scan < len) {
+    const open = text.indexOf("[", scan);
+    if (open === -1) break;
+    const close = text.indexOf("]", open + 1);
+    if (close === -1) break;
+    if (text[close + 1] !== "(") {
+      scan = close + 1;
+      continue;
+    }
+    const urlStart = close + 2;
+    const isHttp = text.startsWith("https://", urlStart) || text.startsWith("http://", urlStart);
+    if (!isHttp) {
+      scan = close + 2;
+      continue;
+    }
+    let i = urlStart;
+    let inParen = false;
+    let urlEnd = -1;
+    while (i < len) {
+      const ch = text[i];
+      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v") break;
+      if (ch === "(") {
+        if (inParen) break;
+        inParen = true;
+      } else if (ch === ")") {
+        if (inParen) inParen = false;
+        else { urlEnd = i; break; }
+      }
+      i += 1;
+    }
+    if (urlEnd === -1) {
+      if (i === len) break;
+      scan = close + 2;
+      continue;
+    }
+    const rawUrl = text.slice(urlStart, urlEnd);
+    const url = unmaskLiteral(rawUrl, codes);
+    if (!isSafeHttpUrl(url)) {
+      scan = close + 2;
+      continue;
+    }
+    const isImage = open > cursor && text[open - 1] === "!";
+    const matchStart = isImage ? open - 1 : open;
+    const label = text.slice(open + 1, close);
+    if (matchStart > cursor) inlineStrike(text.slice(cursor, matchStart), host, codes);
+    if (isImage) host.appendChild(remoteImageNode(url, unmaskLiteral(label, codes)));
     else {
       const anchor = el("a");
-      inlineText(match[2], anchor, codes, false);
-      anchor.href = match[3];
+      inlineText(label, anchor, codes, false);
+      anchor.href = url;
       anchor.target = "_blank";
       anchor.rel = "noopener noreferrer";
       host.appendChild(anchor);
     }
-    cursor = match.index + match[0].length;
+    cursor = urlEnd + 1;
+    scan = cursor;
   }
-  if (cursor < text.length) inlineStrike(text.slice(cursor), host, codes);
+  if (cursor < len) inlineStrike(text.slice(cursor), host, codes);
 }
 function inlineStrike(text, host, codes) {
   const strikeRe = /~~(?=\S)([^~]*[^~\s])~~/g;
