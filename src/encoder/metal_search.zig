@@ -55,9 +55,8 @@ const Plan = struct {
 const pair_window = 15;
 const pair_row = 1 << (pair_window - 2);
 
-/// Apple GPUs give a threadgroup 32 KB; a row that fills it keeps the pin word inside the row, which is dead by then.
+/// Apple GPUs give a threadgroup 32 KB; scratch (pin, argmin reduction, pass-1 states) aliases the dead cost row.
 const single_cost_bytes = 32 * 1024;
-const pin_apart_bytes = 16 * 1024;
 const single_prev_regs = 32;
 // The most a threadgroup can hold on any Apple GPU; a pipeline may allow fewer.
 const device_threads = 1024;
@@ -493,8 +492,23 @@ fn buildKernelSource(allocator: std.mem.Allocator, plan: Plan, code: encode.Code
     const pass_last = lastStep(&last_buf, pin_pass, "");
     var steps_buf: [48]u8 = undefined;
     const pass_steps = if (pin_pass == encode.full_pin_pass) "256u" else std.fmt.bufPrint(&steps_buf, "(pass == 0u ? {d}u : 256u)", .{2 * pin_pass}) catch unreachable;
-    const cost_store = if (plan.single_costs) "costs[e]" else if (plan.global_costs) "costs[ulong(curr) * EDGES + e]" else "costs[curr][e]";
-    const prev_cost_load = if (plan.single_costs) "costs[pred]" else if (plan.global_costs) "costs[ulong(prev_buf) * EDGES + pred]" else "costs[prev_buf][pred]";
+    const alias_costs = plan.pairs or plan.single_costs or (!plan.global_costs and plan.edges_max >= 128);
+    const cost_store = if (plan.single_costs)
+        "costs[e]"
+    else if (plan.global_costs)
+        "costs[ulong(curr) * EDGES + e]"
+    else if (alias_costs)
+        "costs[curr * EDGES + e]"
+    else
+        "costs[curr][e]";
+    const prev_cost_load = if (plan.single_costs)
+        "costs[pred]"
+    else if (plan.global_costs)
+        "costs[ulong(prev_buf) * EDGES + pred]"
+    else if (alias_costs)
+        "costs[prev_buf * EDGES + pred]"
+    else
+        "costs[prev_buf][pred]";
     const barrier = if (plan.global_costs)
         "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"
     else
@@ -524,17 +538,30 @@ fn buildKernelSource(allocator: std.mem.Allocator, plan: Plan, code: encode.Code
         \\    device uchar* edge_ptr = (device uchar*)temp_edges + ulong(tile) * 256u * ROW_BYTES;
         \\
     );
-    const pin_in_costs = plan.pairs or (plan.single_costs and plan.edges_max * 2 > pin_apart_bytes);
-    if (pin_in_costs) {
-        try out.print(allocator, "    threadgroup uint cost_words[{d}u];\n    threadgroup half* costs = (threadgroup half*)cost_words;\n    threadgroup uint& sh_pin = cost_words[0];\n", .{(if (plan.pairs) pair_row else plan.edges_max) / 2});
-    } else if (plan.single_costs) {
-        try out.appendSlice(allocator, "    threadgroup half costs[EDGES];\n");
-    } else if (plan.global_costs) {
-        try out.appendSlice(allocator, "    device half* costs = temp_costs + ulong(tile) * 2u * EDGES;\n");
+    if (alias_costs) {
+        const cost_words_len: u32 = if (plan.pairs) pair_row / 2 else if (plan.single_costs) plan.edges_max / 2 else plan.edges_max;
+        try out.print(allocator,
+            \\    threadgroup uint cost_words[{d}u];
+            \\    threadgroup half* costs = (threadgroup half*)cost_words;
+            \\    threadgroup uint* sh_red = cost_words;
+            \\    threadgroup ushort* sh_encoded = (threadgroup ushort*)cost_words;
+            \\    threadgroup uint& sh_pin = cost_words[0];
+            \\
+        , .{cost_words_len});
     } else {
-        try out.appendSlice(allocator, "    threadgroup half costs[2][EDGES];\n");
+        if (plan.global_costs) {
+            try out.appendSlice(allocator, "    device half* costs = temp_costs + ulong(tile) * 2u * EDGES;\n");
+        } else {
+            try out.appendSlice(allocator, "    threadgroup half costs[2][EDGES];\n");
+        }
+        try out.appendSlice(allocator,
+            \\    threadgroup uint sh_scratch[128u];
+            \\    threadgroup uint* sh_red = sh_scratch;
+            \\    threadgroup ushort* sh_encoded = (threadgroup ushort*)sh_scratch;
+            \\    threadgroup uint& sh_pin = sh_scratch[0];
+            \\
+        );
     }
-    if (!pin_in_costs) try out.appendSlice(allocator, "    threadgroup uint sh_pin;\n");
     try out.appendSlice(allocator,
         \\    uint pin = 0u;
         \\    bool pinned = false;
@@ -575,53 +602,75 @@ fn buildKernelSource(allocator: std.mem.Allocator, plan: Plan, code: encode.Code
             }
             try out.appendSlice(allocator, "\n");
         }
-    }
-    if (plan.pairs) {
-        try out.appendSlice(allocator,
-            \\        if (tid == 0u) {
-            \\            uint edge = pin;
-            \\            if (pass == 0u) {
-            \\                float best = H_INF_F;
-            \\                uint best_e = 0xFFFFFFFFu;
-            \\                for (uint g = 0u; g < 32u; g++) {
-            \\                    float v = as_type<float>(cost_words[2u * g]);
-            \\                    uint e = cost_words[2u * g + 1u];
-            \\                    if (v < best || (v == best && e < best_e)) {
-            \\                        best = v;
-            \\                        best_e = e;
-            \\                    }
-            \\                }
-            \\                edge = best_e == 0xFFFFFFFFu ? 0u : best_e;
-            \\            }
-            \\
-        );
-        try out.print(allocator,
-            \\            for (int step_i = {s}; step_i >= 0; step_i--) {{
-            \\                uint ri = (uint(step_i) + roll) & 255u;
-            \\
-        , .{pass_last});
-    } else {
         try out.print(allocator,
             \\            {s}
             \\        }}
-            \\        if (tid == 0u) {{
-            \\            uint edge = pin;
-            \\            if (pass == 0u) {{
+            \\
+        , .{barrier});
+    }
+    const n_sg = plan.threads / 32;
+    const simd_start = @min(@as(u32, 16), plan.threads / 2);
+    if (!plan.pairs) {
+        const final_edges = plan.phases[plan.period - 1].edges;
+        try out.print(allocator,
+            \\        float argmin_best = H_INF_F;
+            \\        uint argmin_e = 0xFFFFFFFFu;
+            \\        if (pass == 0u) {{
+            \\            for (uint e = tid; e < {d}u; e += THREADS) {{
+            \\                float v = float({s});
+            \\                if (v < argmin_best) {{ argmin_best = v; argmin_e = e; }}
+            \\            }}
+            \\            for (ushort off = {d}; off > 0; off >>= 1) {{
+            \\                float v = simd_shuffle_down(argmin_best, off);
+            \\                uint e = simd_shuffle_down(argmin_e, off);
+            \\                if (v < argmin_best || (v == argmin_best && e < argmin_e)) {{ argmin_best = v; argmin_e = e; }}
+            \\            }}
+            \\
+        , .{ final_edges, cost_store, simd_start });
+        if (n_sg > 1) {
+            if (alias_costs) try out.appendSlice(allocator, "            threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            try out.appendSlice(allocator,
+                \\            if (thread_index_in_simdgroup == 0u) {
+                \\                sh_red[2u * simdgroup_index_in_threadgroup] = as_type<uint>(argmin_best);
+                \\                sh_red[2u * simdgroup_index_in_threadgroup + 1u] = argmin_e;
+                \\            }
+                \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+                \\
+            );
+        }
+        try out.appendSlice(allocator, "        }\n");
+    }
+    try out.appendSlice(allocator,
+        \\        if (tid == 0u) {
+        \\            uint edge = pin;
+        \\            if (pass == 0u) {
+        \\
+    );
+    if (plan.pairs or n_sg > 1) {
+        const groups: u32 = if (plan.pairs) 32 else n_sg;
+        try out.print(allocator,
             \\                float best = H_INF_F;
-            \\                edge = 0u;
-            \\                for (uint e = 0u; e < {d}u; e++) {{
-            \\                    float v = float({s});
-            \\                    if (v < best) {{
+            \\                uint best_e = 0xFFFFFFFFu;
+            \\                for (uint g = 0u; g < {d}u; g++) {{
+            \\                    float v = as_type<float>(sh_red[2u * g]);
+            \\                    uint e = sh_red[2u * g + 1u];
+            \\                    if (v < best || (v == best && e < best_e)) {{
             \\                        best = v;
-            \\                        edge = e;
+            \\                        best_e = e;
             \\                    }}
             \\                }}
-            \\            }}
-            \\            for (int step_i = {s}; step_i >= 0; step_i--) {{
-            \\                uint ri = (uint(step_i) + roll) & 255u;
+            \\                edge = best_e == 0xFFFFFFFFu ? 0u : best_e;
             \\
-        , .{ barrier, plan.phases[plan.period - 1].edges, cost_store, pass_last });
+        , .{groups});
+    } else {
+        try out.appendSlice(allocator, "                edge = argmin_e == 0xFFFFFFFFu ? 0u : argmin_e;\n");
     }
+    try out.print(allocator,
+        \\            }}
+        \\            for (int step_i = {s}; step_i >= 0; step_i--) {{
+        \\                uint ri = (uint(step_i) + roll) & 255u;
+        \\
+    , .{pass_last});
     if (plan.period == 1) {
         try out.appendSlice(allocator, "                uint state = (");
         try appendPtrRead(&out, allocator, plan.phases[0], "ri", "edge");
@@ -644,25 +693,36 @@ fn buildKernelSource(allocator: std.mem.Allocator, plan: Plan, code: encode.Code
     }
     try out.appendSlice(allocator,
         \\                if (pass == 1u) {
-        \\                    out_idx[ri] = ushort(state);
+        \\                    sh_encoded[ri] = ushort(state);
+        \\                } else if (ri == 0u) {
+        \\                    break;
+        \\                }
+        \\            }
+        \\            if (pass == 0u) sh_pin = edge;
+        \\        }
+        \\        if (pass == 0u) {
         \\
     );
-    try appendDecodeExpr(&out, allocator, code, "state", "dq_out");
     try out.print(allocator,
-        \\                    out_tile[ri] = dq_out;
-        \\                }} else if (ri == 0u) {{
-        \\                    break;
-        \\                }}
-        \\            }}
-        \\            sh_pin = edge;
-        \\        }}
-        \\        {s}
-        \\        pin = sh_pin;
-        \\        pinned = true;
-        \\        {s}
-        \\    }}
+        \\            {s}
+        \\            pin = sh_pin;
+        \\            pinned = true;
+        \\            {s}
+        \\        }} else {{
+        \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\            for (uint ti = tid; ti < 256u; ti += THREADS) {{
+        \\                uint state = uint(sh_encoded[ti]);
+        \\                out_idx[ti] = ushort(state);
         \\
-    , .{ barrier, if (pin_in_costs) "threadgroup_barrier(mem_flags::mem_threadgroup);" else "" });
+    , .{ barrier, if (alias_costs) "threadgroup_barrier(mem_flags::mem_threadgroup);" else "" });
+    try appendDecodeExpr(&out, allocator, code, "state", "dq_out");
+    try out.appendSlice(allocator,
+        \\                out_tile[ti] = dq_out;
+        \\            }
+        \\        }
+        \\    }
+        \\
+    );
     return out.toOwnedSliceSentinel(allocator, 0);
 }
 
@@ -2810,4 +2870,44 @@ test "metal_search: the blocked feedback update equals the row-at-a-time loop bi
     };
     feedbackUpdate(prod, cols, err, lt, chunk);
     for (want, prod) |a, b| try t.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+}
+
+test "metal_search: parallel argmin and backward decode match CPU oracle on tied and overflow tiles across all plan shapes" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    const n_tiles = 4;
+    var tiles: [n_tiles * tile_len]f32 = undefined;
+    // Tile 0: all zeros (dense ties); Tile 1: constant; Tile 2: extreme +/-1000 (every edge clamps to H_INF_F); Tile 3: alternating +/-500.
+    @memset(tiles[0..tile_len], 0);
+    @memset(tiles[tile_len .. tile_len * 2], 0.75);
+    @memset(tiles[tile_len * 2 .. tile_len * 3], 1000.0);
+    for (tile_len * 3..tile_len * 4) |i| tiles[i] = if (i % 2 == 0) 500.0 else -500.0;
+
+    const Case = struct { dec: format.Decode, n: u32 };
+    const cases = [_]Case{
+        // single_costs 1024t (alias_costs), pairs 1024t, plain 256t (alias_costs), plain 16t (<1 simdgroup, sh_scratch), global_costs 256t (sh_scratch).
+        .{ .dec = .{ .codebook = .mcg, .window = .w15 }, .n = 40 },
+        .{ .dec = .{ .codebook = .mcg, .window = .w15 }, .n = 24 },
+        .{ .dec = .{ .codebook = .mcg, .window = .w15 }, .n = 48 },
+        .{ .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 128 },
+        .{ .dec = .{ .codebook = .mcg, .window = .w16 }, .n = 24 },
+    };
+    for (cases) |c| {
+        const rate = format.Rate{ .n = c.n };
+        var enc = try encode.Encoder.init(t.allocator, rate, c.dec);
+        defer enc.deinit();
+        const gp = try t.allocator.alloc(u16, n_tiles * c.n);
+        defer t.allocator.free(gp);
+        const gr = try t.allocator.alloc(f32, n_tiles * tile_len);
+        defer t.allocator.free(gr);
+        try encodeTiles(t.allocator, s, rate, c.dec, &tiles, gp, gr, encode.full_pin_pass);
+        var wp: [128]u16 = undefined;
+        var wr: [tile_len]f32 = undefined;
+        for (0..n_tiles) |ti| {
+            _ = try enc.encodeTile(tiles[ti * tile_len ..][0..tile_len], wp[0..c.n], &wr);
+            try t.expectEqualSlices(u16, wp[0..c.n], gp[ti * c.n ..][0..c.n]);
+            try t.expectEqualSlices(f32, &wr, gr[ti * tile_len ..][0..tile_len]);
+        }
+    }
 }
