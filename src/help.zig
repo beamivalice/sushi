@@ -204,7 +204,7 @@ const shared =
     \\                      token's pick moves to its next-best expert; the
     \\                      memory bill shrinks by the dropped bytes. Answers
     \\                      change, so score it with `sushi kld compare`.
-    \\  --loop [<dir|off>]  Looped-decoder models only: enable recurrent core passes
+    \\  --loop [<dir|off>]  Looped-decoder models only (experimental): enable recurrent core passes
     \\                      using the pack's baked <model-dir>/loop/ adapter or an
     \\                      explicit export directory (default: off; 'off' disables
     \\                      looping).

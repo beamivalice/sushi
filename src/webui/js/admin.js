@@ -742,7 +742,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   // The page that takes a report of a breaking bug.
   const ISSUES_URL = "https://github.com/beamivalice/sushi/issues/new";
   // A key's settings group: its rows sit under this heading, outside the "More settings" fold.
-  const GROUP_OF = { prefix_cache_disk_gb: "Prompt cache", prefix_cache_mem_gb: "Prompt cache", ds41_cooler: "DeepSeek 4.1 Inference", qwen_cooler: "Qwen3.8 Inference", loop: "Looped reasoning", loop_depth: "Looped reasoning", loop_cd_omega: "Looped reasoning", loop_cd_ref: "Looped reasoning" };
+  const GROUP_OF = { prefix_cache_disk_gb: "Prompt cache", prefix_cache_mem_gb: "Prompt cache", ds41_cooler: "DeepSeek 4.1 Inference", qwen_cooler: "Qwen3.8 Inference", loop: "Looped reasoning (experimental)", loop_depth: "Looped reasoning (experimental)", loop_cd_omega: "Looped reasoning (experimental)", loop_cd_ref: "Looped reasoning (experimental)" };
   // Number keys rendered as `<input type="number">` with an explicit step attribute.
   const STEP_KEYS = { loop_cd_omega: "0.05" };
   // A control for one key: a segmented Default/On/Off, a select, or a text box. `lock` disables it (showing the launch flag's
@@ -881,7 +881,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     F.more = F.moreList.length ? h("details", { class: "more-set" }, F.moreSum = h("summary"), ...F.moreList.map((s) => F.sets.get(s.name).row)) : null;
     F.more?.addEventListener("toggle", () => { if (!F.moreProg) P.moreOpen = F.more.open; });
     const groups = [...new Set(specs.filter((s) => GROUP_OF[s.name]).map((s) => GROUP_OF[s.name]))].map((name) =>
-      h("div", { class: "grp", "data-group": name === "Looped reasoning" ? "loop" : null }, h("h4", { text: name }), ...specs.filter((s) => GROUP_OF[s.name] === name).map((s) => F.sets.get(s.name).row)));
+      h("div", { class: "grp", "data-group": name === "Looped reasoning (experimental)" ? "loop" : null }, h("h4", { text: name }), ...specs.filter((s) => GROUP_OF[s.name] === name).map((s) => F.sets.get(s.name).row)));
     F.rows.replaceChildren(...contextGroup, ...specs.filter((s) => COMMON.includes(s.name)).map((s) => F.sets.get(s.name).row), ...(F.more ? [F.more] : []), ...groups);
     for (const S of F.sets.values()) if (S.spec.name in P.texts) S.control.set(P.texts[S.spec.name]);
   }

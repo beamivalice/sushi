@@ -192,7 +192,7 @@ and the page tooltip share them.
   toast, never refuses (`adminContextWithinBudget`); the API refuses the same save by name. A `ctx_size` a launch flag
   locks is never written: a budget below `--ctx-size` is refused on the `max_kv_tokens` row before the POST, in the
   server's words.
-- **Looped reasoning** (Models tab, per-model settings): rendered as its own **Looped reasoning** group ONLY when
+- **Looped reasoning (experimental)** (Models tab, per-model settings): rendered as its own **Looped reasoning (experimental)** group ONLY when
   `props.settings.loop.supported && (props.settings.loop.baked_available || props.settings.loop.active)` (falling back to
   `/v1/settings` `models[].loop` and `/v1/models` `meta.loop` for unloaded models), and hidden completely in both Compact
   and Advanced views for unsupported architectures or models without a baked `<model-dir>/loop/` adapter. Controls:

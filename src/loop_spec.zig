@@ -11,6 +11,8 @@ pub const max_cd_omega: f32 = 4.0;
 pub const baked_subdir = "loop";
 /// Recognized manifest filenames inside a loop adapter directory (checked in order).
 pub const baked_manifests = [_][]const u8{ "loop.json", "loop_adapter_mlx.json" };
+/// Startup warning printed in yellow whenever looped reasoning is requested via CLI or settings.
+pub const experimental_warning = "warning: looped reasoning is an experimental feature";
 
 /// LoopCD-Hidden reference pass (`--loopcd-ref first|prev`).
 pub const CdRef = enum { first, prev };

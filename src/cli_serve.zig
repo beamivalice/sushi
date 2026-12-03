@@ -23,6 +23,7 @@ const chat_mod = @import("chat.zig");
 const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
 const streaming_budget = @import("streaming_budget.zig");
+const loop_spec = @import("loop_spec.zig");
 const scheduler_mod = @import("scheduler.zig");
 const model_load = @import("model_load.zig");
 const load_settings = @import("model_load/settings.zig");
@@ -323,6 +324,7 @@ pub fn prepareServeEnv(
 
     try openServeLogFile(launch, bench_run, repl_after_serve.*);
     if (launch.ssd_budget_bytes > 0) log.warnYellow(streaming_budget.ssd_budget_flag_deprecated_msg);
+    if (launch.loop.isRequested()) log.warnYellow(loop_spec.experimental_warning);
     const hf_cache_on = applyServerSettings(allocator, io, launch, bench_run);
 
     if (launch.parent_pid) |pid| {
@@ -478,6 +480,7 @@ pub fn loadPrimaryCpuState(
     server_state.loop_flag = launch.loop;
     load_settings.applyModelSettings(config, model_settings_mod.overrideFor(allocator, io, model_dir));
     load_settings.stampLoopAvailability(io, config, model_dir);
+    if (!launch.loop.isRequested() and config.loop.spec.isRequested()) log.warnYellow(loop_spec.experimental_warning);
     if (effort_mod.think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
         var choices: [std.enums.values(effort_mod.Effort).len]effort_mod.Effort = undefined;
         if (effort_mod.resolve(served.slice(), e)) |pick| {

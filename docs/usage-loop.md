@@ -31,7 +31,7 @@ sushi pull qwen3.8-flash-next:stq-4bpw
 
 ## Enabling Looped Reasoning in the Web UI
 
-Open the Sushi Web UI (`http://127.0.0.1:12345`), go to **Models** (`⌘3`), and select any DeepSeek-V4.1-Flash or Qwen3.8-Flash-Next pack that has a baked `<model-dir>/loop/` folder. A dedicated **Looped reasoning** section appears automatically in the model's settings (and stays hidden for architectures without loop support or packs without `loop/`):
+Open the Sushi Web UI (`http://127.0.0.1:12345`), go to **Models** (`⌘3`), and select any DeepSeek-V4.1-Flash or Qwen3.8-Flash-Next pack that has a baked `<model-dir>/loop/` folder. A dedicated **Looped reasoning (experimental)** section appears automatically in the model's settings (and stays hidden for architectures without loop support or packs without `loop/`):
 
 <p align="center"><img src="assets/webui-loop-settings.png" alt="Sushi Web UI — Looped reasoning settings on DeepSeek-V4.1-Flash" width="717"></p>
 

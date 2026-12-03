@@ -2335,7 +2335,7 @@ async function main() {
         const d = document.querySelector('.grp[data-group="loop"]');
         return { heading: d?.querySelector('h4')?.textContent ?? null, inDetails: !!d?.closest('details'), keys: [...(d?.querySelectorAll('.set') ?? [])].map((r) => r.dataset.key) };
       });
-      assert.equal(grp.heading, 'Looped reasoning');
+      assert.equal(grp.heading, 'Looped reasoning (experimental)');
       assert.equal(grp.inDetails, false);
       assert.deepEqual(grp.keys, ['loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref']);
       assert.equal(await page.getAttribute(`${row('loop_depth')} input`, 'placeholder'), 'Default (4 trained)');
