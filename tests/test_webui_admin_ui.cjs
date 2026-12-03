@@ -2408,6 +2408,73 @@ async function main() {
       await page.waitForFunction(() => document.querySelector('.set[data-key="loop_depth"] .hint')?.textContent.includes('Trained for 6 passes'));
       assert.equal(await page.getAttribute(`${row('loop_depth')} input`, 'placeholder'), 'Default (6 trained)');
     });
+    await scenario('dynamic limit update refreshes reused row spec.max, DOM bounds, and re-validates edited values', { path: '/models#Qwen-A', serverOpts: { limits: true }, open: { clock: false }, setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
+      s.state.models[0].propsLoop = { supported: true, baked_available: true, active: false, trained_passes: 4 };
+      s.state.models[0].settings = allKeys();
+      s.state.models[0].limits = { ctx_size: { max: 131072, why: 'Max context is 131072.' }, loop_cd_omega: { max: 4 } };
+    } }, async ({ page, server }) => {
+      await page.waitForSelector(`${row('ctx_size')} input`);
+      await page.waitForSelector(`${row('loop_cd_omega')} input`);
+
+      // Tighten ctx_size.max (131072 -> 32768) and loop_cd_omega.max (4 -> 2) dynamically via /v1/settings refresh.
+      server.state.models[0].limits.ctx_size = { max: 32768, why: 'Tightened to 32768.' };
+      server.state.models[0].limits.loop_cd_omega = { max: 2, why: 'Tightened omega to 2.' };
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => document.querySelector('.set[data-key="loop_cd_omega"] input')?.getAttribute('max') === '2');
+
+      // Typing 65536 (valid under old 131072, invalid under new 32768) must show the new error and keep Save bar visible.
+      await page.fill(`${row('ctx_size')} input`, '65536');
+      await page.click(`${row('mtp')} button:text-is("Off")`);
+      assert.match(await page.textContent(`${row('ctx_size')} .bad`), /32768/, 'onChange must read updated S.spec.max');
+      assert.equal(await page.$eval('.savebar', (n) => n.hidden), false, 'Save bar must remain visible with invalid change');
+      assert.equal(await page.isDisabled('.savebar button:text-is("Save")'), true, 'Save stays disabled while invalid');
+
+      // Loosening ctx_size.max back to 131072 while 65536 is already in P.texts must re-validate and clear the error.
+      server.state.models[0].limits.ctx_size = { max: 131072, why: 'Max context is 131072.' };
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => document.querySelector('.set[data-key="ctx_size"] .bad')?.textContent === '');
+      assert.equal(await page.isDisabled('.savebar button:text-is("Save")'), false, 'Save re-enables once re-validation passes');
+    });
+    await scenario('Discard on model switch (leaveOk) clears refused/saveError state and Discard clears number badInput', { path: '/models#Qwen-A', open: { clock: false }, setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
+      s.state.models[0].propsLoop = { supported: true, baked_available: true, active: false, trained_passes: 4 };
+      s.state.models[0].settings = allKeys();
+      s.state.hooks['/v1/settings'] = (body, method) => {
+        if (method === 'POST' && body?.set && 'ctx_size' in body.set) {
+          return { status: 400, contentType: 'application/json', body: JSON.stringify({ error: { message: 'ctx_size exceeds server ceiling' } }) };
+        }
+        return null;
+      };
+    } }, async ({ page }) => {
+      await page.waitForSelector(`${row('ctx_size')} input`);
+      await page.waitForSelector(`${row('loop_cd_omega')} input`);
+
+      // Part A: trigger server refusal on ctx_size, switch to GLM-B confirming Discard, switch back to Qwen-A.
+      await page.fill(`${row('ctx_size')} input`, '16384');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="ctx_size"] .bad')?.textContent.includes('exceeds server ceiling'));
+
+      await page.click('#modelsList .row[data-id="GLM-B"] .main');
+      await page.waitForSelector('#confirmDialog[open]');
+      await page.click('#cdOk');
+      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'GLM-B');
+
+      await page.click('#modelsList .row[data-id="Qwen-A"] .main');
+      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'Qwen-A');
+      assert.equal(await page.textContent(`${row('ctx_size')} .bad`), '', 'leaveOk must clear P.refused');
+      assert.equal(await page.$eval(row('ctx_size'), (n) => n.classList.contains('dirty')), false, 'row .dirty must be cleared');
+
+      // Part B: invalid <input type="number"> text ("1e") enters validity.badInput; Discard must reset it.
+      const omega = page.locator(`${row('loop_cd_omega')} input`);
+      await omega.click();
+      await page.keyboard.type('1e');
+      assert.equal(await omega.evaluate((el) => el.validity.badInput), true, 'precondition: browser marks "1e" as badInput');
+      await page.click('.savebar button:text-is("Discard")');
+      const after = await omega.evaluate((el) => ({ value: el.value, badInput: el.validity.badInput }));
+      assert.equal(after.badInput, false, 'Discard must clear badInput on <input type="number">');
+      assert.equal(after.value, '', 'Discard restores default empty value');
+    });
     if (failures.length) throw new Error(`${failures.length} admin scenario(s) failed:\n  ${failures.join('\n  ')}`);
     console.log('Web UI admin views (browser): passed');
   } finally {

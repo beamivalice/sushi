@@ -1364,6 +1364,65 @@ test('M-64: pruning past the 50-chat history cap shows a subtle non-blocking toa
   await context.close(); await stub.close();
 });
 
+test('saveChats and rename preserve active currentChat in localStorage under the 50-chat cap', async ({ browser }) => {
+  const stub = await startStub();
+  const base = 1_000_000;
+  const fifty = Array.from({ length: 50 }, (_, i) => ({
+    id: `c${i + 1}`,
+    title: `Chat ${i + 1}`,
+    updated: base + (i + 1) * 1000,
+    messages: [{ role: 'user', content: `hello ${i + 1}` }],
+  }));
+  const { page, context, errors } = await open(browser, stub, { storage: seedChats(...fifty) });
+  await page.waitForSelector('.conv-item[data-chat="c1"]');
+
+  // Open oldest chat c1 as currentChat.
+  await page.click('.conv-item[data-chat="c1"] .c-open');
+  await page.waitForSelector('.conv-item[data-chat="c1"].selected');
+
+  // Another tab writes a brand-new 51st chat c51 into localStorage.
+  await page.evaluate(() => {
+    const existing = JSON.parse(localStorage.getItem('sushi-chats'));
+    existing.unshift({ id: 'c51', title: 'Other tab chat', updated: Date.now() + 60_000, messages: [{ role: 'user', content: 'tab2' }] });
+    localStorage.setItem('sushi-chats', JSON.stringify(existing));
+  });
+
+  // Rename active c1: must bump updated and keep c1 in localStorage (evicting oldest non-current c2).
+  await page.hover('.conv-item[data-chat="c1"]');
+  await page.click('.conv-item[data-chat="c1"] button[aria-label="Rename conversation"]');
+  await page.fill('.conv-item[data-chat="c1"] input', 'Important Renamed');
+  await page.keyboard.press('Enter');
+
+  const afterRename = await stored(page);
+  assert.equal(afterRename.length, 50, 'localStorage remains capped at 50 chats');
+  const savedC1 = afterRename.find((c) => c.id === 'c1');
+  assert.ok(savedC1, 'renamed active currentChat c1 is preserved in localStorage');
+  assert.equal(savedC1.title, 'Important Renamed');
+  assert.equal(afterRename.some((c) => c.id === 'c2'), false, 'oldest non-current chat c2 was evicted instead');
+
+  // Even when saveChats() runs with currentChat older than 50 other chats (e.g. deleting a non-current chat while
+  // another tab added future-dated chats), saveChats() must keep currentChat in localStorage.
+  await page.evaluate(() => {
+    const existing = JSON.parse(localStorage.getItem('sushi-chats'));
+    const futureBase = Date.now() + 120_000;
+    existing.unshift(
+      { id: 'c52', title: 'Future 1', updated: futureBase + 1000, messages: [{ role: 'user', content: 'f1' }] },
+      { id: 'c53', title: 'Future 2', updated: futureBase + 2000, messages: [{ role: 'user', content: 'f2' }] },
+    );
+    for (const c of existing) if (c.id !== 'c1') c.updated = Math.max(c.updated, futureBase);
+    localStorage.setItem('sushi-chats', JSON.stringify(existing));
+  });
+  await page.hover('.conv-item[data-chat="c3"]');
+  await page.click('.conv-item[data-chat="c3"] button[aria-label="Delete conversation"]');
+  await page.click('.conv-item[data-chat="c3"] .btn.danger');
+
+  const afterDelete = await stored(page);
+  assert.equal(afterDelete.length, 50, 'localStorage stays at 50 chats after merge');
+  assert.ok(afterDelete.some((c) => c.id === 'c1'), 'active currentChat c1 survives saveChats() even when oldest');
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
 async function main() {
   const playwright = loadPlaywright();
   if (!playwright) { console.log('Web UI chat: skipped (Playwright is not installed)'); return; }

@@ -531,6 +531,10 @@ function saveChats() {
   const theirs = loadChats().filter((chat) => !mine.has(chat.id) && !deletedChatIds.has(chat.id));
   const all = [...chats, ...theirs].sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
   const merged = all.slice(0, MAX_SAVED_CHATS);
+  if (currentChat && merged.length > 0 && !merged.some((chat) => chat.id === currentChat.id)) {
+    const cur = all.find((chat) => chat.id === currentChat.id);
+    if (cur) merged[merged.length - 1] = cur;
+  }
   const pruned = all.length - merged.length;
   if (pruned > 0) {
     const keptIds = new Set(merged.map((chat) => chat.id));
@@ -627,7 +631,10 @@ function renderConversationList() {
       const settle = (save) => {
         if (settled) return;
         settled = true;
-        if (save) chat.title = input.value.trim();
+        if (save) {
+          chat.title = input.value.trim();
+          chat.updated = Date.now();
+        }
         renamingChatId = null;
         if (save) saveChats();
         renderConversationList();
