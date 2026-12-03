@@ -828,6 +828,10 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
 
     // The band's own first fit still moves its peak with the start, so the region holds every aligned start.
     most = most.max(try sweepRegion(m, p, rows, most));
+    // A live wide chunk keeps one Split.low.high and one Split.band.high across all layers, while each dry
+    // probe pins every layer to one `plan.choose` branch (e.g. all `.cache` vs all `.split`). Mixing branches
+    // across layers inside one chunk reaches `max(low) + max(band)`.
+    most = most.withBranchHalves();
 
     try p.wide_cache.put(gpa, rows, most);
     p.envelope_dirty = true;
@@ -1281,6 +1285,8 @@ fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *Sw
     try foldWide(p, &twin_need, &twin_passes);
     var periodic_ok = try sameScratchAskSizes(gpa, &ref_passes, &twin_passes) and
         ref_need.scratch == twin_need.scratch and
+        ref_need.low == twin_need.low and
+        ref_need.band == twin_need.band and
         ref_need.host >= twin_need.host;
 
     var prev_passes = try recordSweepAt(m, p, rows, (k_max - 1) * rows, ced_skip, stats);
@@ -1294,6 +1300,8 @@ fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *Sw
         try foldWide(p, &twin_prev_need, &twin_prev);
         periodic_ok = try sameScratchAskSizes(gpa, &prev_passes, &twin_prev) and
             prev_need.scratch == twin_prev_need.scratch and
+            prev_need.low == twin_prev_need.low and
+            prev_need.band == twin_prev_need.band and
             prev_need.host >= twin_prev_need.host;
     }
 
@@ -1848,7 +1856,7 @@ pub fn runJoined(m: *Model, segs: []const dsv41_forward.Seg, lazy_head: bool, ou
     try narrow.finish();
 }
 
-pub const envelope_arch = "dsv41";
+pub const envelope_arch = "dsv41-halves";
 
 /// Exact inputs steering DeepSeek-V4.1's static-bill plan envelopes.
 pub const EnvelopeKeyInput = struct {

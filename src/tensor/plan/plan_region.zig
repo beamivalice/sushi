@@ -31,12 +31,34 @@ pub const Layout = struct {
 };
 
 /// Peak scratch and host-ring bytes an execution trace requires.
+/// For split-band wide traces (`needSplit` with `band_limit > 0`), `low` and `band` record each half's
+/// peak separately so folding across `plan.choose` branches can cover a live chunk that mixes branches
+/// across layers (`withBranchHalves`).
 pub const Need = struct {
     scratch: u64 = 0,
     host: u64 = 0,
+    low: u64 = 0,
+    band: u64 = 0,
 
     pub fn max(a: Need, b: Need) Need {
-        return .{ .scratch = @max(a.scratch, b.scratch), .host = @max(a.host, b.host) };
+        return .{
+            .scratch = @max(a.scratch, b.scratch),
+            .host = @max(a.host, b.host),
+            .low = @max(a.low, b.low),
+            .band = @max(a.band, b.band),
+        };
+    }
+
+    /// Raises `scratch` to cover `low + band` across merged split-band branches and clears `low`/`band`: a live
+    /// wide execution keeps one `Split.low.high` and one `Split.band.high` for the whole chunk, so mixing two
+    /// branches across layers reaches `max(low) + max(band)` even when no single uniform branch hits both peaks.
+    /// Call once after folding branches of a split-band wide sweep — never inside `max`, because `max` also
+    /// combines unrelated executions (e.g. wide + media encode) that never run inside the same `Split`.
+    pub fn withBranchHalves(n: Need) Need {
+        return .{
+            .scratch = @max(n.scratch, n.low +| n.band),
+            .host = n.host,
+        };
     }
 };
 
@@ -360,7 +382,12 @@ pub fn needSplit(gpa: std.mem.Allocator, t: *const Trace, alignment: u64, guard:
     var w: Walk = .{ .gpa = gpa, .t = t, .alignment = alignment, .guard = guard, .split = .{ .limit = band_limit } };
     defer w.deinit();
     try w.run();
-    return .{ .scratch = w.split.high(), .host = w.host_high };
+    return .{
+        .scratch = w.split.high(),
+        .host = w.host_high,
+        .low = if (band_limit > 0) w.split.low.high else 0,
+        .band = if (band_limit > 0) w.split.band.high else 0,
+    };
 }
 
 const HostEntry = struct { end: u64, death: u32 };
@@ -1098,4 +1125,106 @@ fn runRandomizedColdStress(
             try assertFitInvariants(&f, live.items);
         }
     }
+}
+
+test "region: withBranchHalves covers mixed-branch Split peaks while leaving narrow walks and unrelated Need.max unchanged" {
+    const a = testing.allocator;
+    const mib: u64 = 1 << 20;
+
+    // Branch A (cache-like): high `low` (2 x 100 MiB = 200 MiB), modest `band` (2 x 40 MiB = 80 MiB) -> total 280 MiB.
+    var rec_a = trace_mod.Recorder.begin(a);
+    defer rec_a.deinit();
+    {
+        const l0 = try rec_a.ask(100 * mib, false, false);
+        const l1 = try rec_a.ask(100 * mib, false, false);
+        const b0 = try rec_a.ask(40 * mib, false, false);
+        const b1 = try rec_a.ask(40 * mib, false, false);
+        rec_a.free(b1);
+        rec_a.free(b0);
+        rec_a.free(l1);
+        rec_a.free(l0);
+    }
+    var tr_a = try rec_a.end();
+    defer tr_a.deinit();
+
+    // Branch B (split-like): lower `low` (120 MiB), high `band` (5 x 40 MiB = 200 MiB) -> total 320 MiB.
+    var rec_b = trace_mod.Recorder.begin(a);
+    defer rec_b.deinit();
+    {
+        const l0 = try rec_b.ask(120 * mib, false, false);
+        var bs: [5]trace_mod.Ref = undefined;
+        for (&bs) |*ref| ref.* = try rec_b.ask(40 * mib, false, false);
+        for (bs) |ref| rec_b.free(ref);
+        rec_b.free(l0);
+    }
+    var tr_b = try rec_b.end();
+    defer tr_b.deinit();
+
+    // Live mixed chunk: layer 0 takes Branch B (raising `band.high` to 200 MiB), frees all, then layer 1 takes
+    // Branch A (raising `low.high` to 200 MiB) inside the same `Split` -> `low.high + band.high = 400 MiB`.
+    var rec_mix = trace_mod.Recorder.begin(a);
+    defer rec_mix.deinit();
+    {
+        const bl0 = try rec_mix.ask(120 * mib, false, false);
+        var bs: [5]trace_mod.Ref = undefined;
+        for (&bs) |*ref| ref.* = try rec_mix.ask(40 * mib, false, false);
+        for (bs) |ref| rec_mix.free(ref);
+        rec_mix.free(bl0);
+
+        const al0 = try rec_mix.ask(100 * mib, false, false);
+        const al1 = try rec_mix.ask(100 * mib, false, false);
+        const ab0 = try rec_mix.ask(40 * mib, false, false);
+        const ab1 = try rec_mix.ask(40 * mib, false, false);
+        rec_mix.free(ab1);
+        rec_mix.free(ab0);
+        rec_mix.free(al1);
+        rec_mix.free(al0);
+    }
+    var tr_mix = try rec_mix.end();
+    defer tr_mix.deinit();
+
+    const na = try needSplit(a, &tr_a, default_alignment, 0, wide_band_limit);
+    const nb = try needSplit(a, &tr_b, default_alignment, 0, wide_band_limit);
+    const nmix = try needSplit(a, &tr_mix, default_alignment, 0, wide_band_limit);
+
+    try testing.expectEqual(@as(u64, 200 * mib), na.low);
+    try testing.expectEqual(@as(u64, 80 * mib), na.band);
+    try testing.expectEqual(@as(u64, 280 * mib), na.scratch);
+
+    try testing.expectEqual(@as(u64, 120 * mib), nb.low);
+    try testing.expectEqual(@as(u64, 200 * mib), nb.band);
+    try testing.expectEqual(@as(u64, 320 * mib), nb.scratch);
+
+    // Plain `Need.max` preserves per-trace scratch max (320 MiB) while tracking cross-arm `low` and `band` peaks.
+    const folded = na.max(nb);
+    try testing.expectEqual(@as(u64, 320 * mib), folded.scratch);
+    try testing.expectEqual(@as(u64, 200 * mib), folded.low);
+    try testing.expectEqual(@as(u64, 200 * mib), folded.band);
+
+    // `withBranchHalves` covers the mixed-branch chunk exactly (400 MiB == nmix.scratch) and clears `low`/`band`
+    // so cached `.plan.bin` envelopes match cold-recorded `Need` bit-for-bit.
+    const covered = folded.withBranchHalves();
+    try testing.expectEqual(nmix.scratch, covered.scratch);
+    try testing.expectEqual(@as(u64, 400 * mib), covered.scratch);
+    try testing.expectEqual(@as(u64, 0), covered.low);
+    try testing.expectEqual(@as(u64, 0), covered.band);
+    try testing.expectEqual(covered, covered.withBranchHalves());
+
+    // Narrow / non-split walks (`band_limit == 0`) leave `low` and `band` zero, so `withBranchHalves` is a no-op
+    // and folding a large non-split trace (e.g. media encode) with a wide `Need` never adds encode's scratch to `band`.
+    const narrow_a = try need(a, &tr_a, default_alignment);
+    try testing.expectEqual(@as(u64, 0), narrow_a.low);
+    try testing.expectEqual(@as(u64, 0), narrow_a.band);
+    try testing.expectEqual(narrow_a.scratch, narrow_a.withBranchHalves().scratch);
+
+    const media_encode: Need = .{ .scratch = 500 * mib, .host = 4 * mib };
+    const wide_plus_encode = covered.max(media_encode);
+    try testing.expectEqual(@as(u64, 500 * mib), wide_plus_encode.scratch);
+    try testing.expectEqual(@as(u64, 0), wide_plus_encode.low);
+    try testing.expectEqual(@as(u64, 0), wide_plus_encode.band);
+    try testing.expectEqual(wide_plus_encode, wide_plus_encode.withBranchHalves());
+
+    // Saturating addition guards against u64 overflow.
+    const sat = (Need{ .scratch = 10, .low = std.math.maxInt(u64), .band = 64 }).withBranchHalves();
+    try testing.expectEqual(std.math.maxInt(u64), sat.scratch);
 }

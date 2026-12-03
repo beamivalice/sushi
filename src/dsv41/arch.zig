@@ -490,7 +490,7 @@ pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
 }
 
 pub const memory_bill = struct {
-    pub const envelope_arch: []const u8 = "dsv41";
+    pub const envelope_arch: []const u8 = "dsv41-halves";
 
     pub fn hasMtpTensors(catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) bool {
         return catalog.hasPrefix("mtp.");

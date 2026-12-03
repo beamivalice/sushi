@@ -167,6 +167,47 @@ fn scratch(comptime T: type, list: *std.ArrayList(T), gpa: std.mem.Allocator, n:
     return list.items;
 }
 
+/// Per-group overflow counts for a dry ranged split bank (`Ragged.initSplit`): gives every spillable rate group
+/// (`kept[g] > slots[g]`) its exact upper-bound spill `kept[g] -| slots[g]` so `sum(slots[g] + overflow[g]) ==
+/// sum(max(slots[g], kept[g])) <= PREFILL_MAX_EXPERTS` for models up to `PREFILL_MAX_EXPERTS` experts (e.g. 384-expert
+/// DeepSeek-V4.1), matching live `Engine.prepareSplit` pool-for-pool without starving trailing rate groups.
+/// If a model ever exceeds `max_experts`, reserves 1 spill slot per spillable group first before distributing the rest.
+pub fn drySplitOverflow(
+    kept: []const u32,
+    slots: []const u32,
+    max_experts: u32,
+    out: *[stream.quant.rate_group_limit]u32,
+) []const u32 {
+    const count = kept.len;
+    std.debug.assert(count == slots.len and count <= stream.quant.rate_group_limit);
+    out.* = @splat(0);
+    var cache_total: u32 = 0;
+    var want: [stream.quant.rate_group_limit]u32 = @splat(0);
+    var want_total: u64 = 0;
+    for (0..count) |g| {
+        cache_total +|= slots[g];
+        want[g] = kept[g] -| slots[g];
+        want_total += want[g];
+    }
+    var room: u32 = max_experts -| cache_total;
+    if (want_total <= room) {
+        @memcpy(out[0..count], want[0..count]);
+        return out[0..count];
+    }
+    for (0..count) |g| {
+        if (want[g] > 0 and room > 0) {
+            out[g] = 1;
+            room -= 1;
+        }
+    }
+    for (0..count) |g| {
+        const extra = @min(want[g] -| out[g], room);
+        out[g] += extra;
+        room -= extra;
+    }
+    return out[0..count];
+}
+
 /// The routed experts of an STQ pack (`expert_quant`) over the shared expert cache, built with `layout = .exl3_k4`:
 /// each layer's rate groups are slot pools, and the picks run on the grouped trellis chain with the clamped SwiGLU.
 pub const StqStream = struct {
@@ -571,33 +612,45 @@ pub const StqStream = struct {
             }
             break :blk .cache;
         } else .cache;
-        var dry_split: ?exl3.Ragged = if (dry_bank_kind == .split) blk: {
-            var overflow: [stream.quant.rate_group_limit]u32 = @splat(0);
-            var room: u32 = exl3.rate_groups.PREFILL_MAX_EXPERTS -| dry_gl.?.cache_ragged.experts;
-            for (0..dry_gl.?.cache_ragged.count) |g| {
-                const take = @min(dry_gl.?.union_ragged.experts_of[g], room);
-                overflow[g] = take;
-                room -= take;
-            }
-            break :blk try exl3.Ragged.initSplit(self.engine.s, &dry_gl.?.cache_ragged, &dry_gl.?.union_ragged, overflow[0..dry_gl.?.cache_ragged.count]);
-        } else null;
-        defer if (dry_split) |*sb| sb.deinit();
-        const dry_rb: ?*const exl3.Ragged = if (dry and ranged) switch (dry_bank_kind) {
-            .cache => &dry_gl.?.cache_ragged,
-            .@"union" => &dry_gl.?.union_ragged,
-            .split => &dry_split.?,
-        } else null;
         // The caller evaluates the sum before a later layer can refill the union: the next layer's picks read it.
         const Reads = struct {
             engine: *stream.Engine,
             prepared: *stream.Prepared,
             stall_ns: u64,
             held: *u64,
-            dry_rb: ?*const exl3.Ragged,
+            s: mlx.mlx_stream,
+            dry_cache: ?*const exl3.Ragged,
+            dry_union: ?*const exl3.Ragged,
+            dry_kind: DryBankKind,
+            dry_split: ?exl3.Ragged = null,
+            fn deinit(r: *@This()) void {
+                if (r.dry_split) |*sb| sb.deinit();
+            }
             fn scales(ctx_: *anyopaque) anyerror!*const exl3.Ragged {
                 const r: *@This() = @ptrCast(@alignCast(ctx_));
                 try mlx.engine.submit();
-                if (r.dry_rb) |drb| return drb;
+                if (r.dry_cache) |cache_rb| {
+                    return switch (r.dry_kind) {
+                        .cache => cache_rb,
+                        .@"union" => r.dry_union.?,
+                        .split => blk: {
+                            if (r.dry_split == null) {
+                                const union_rb = r.dry_union.?;
+                                var overflow_buf: [stream.quant.rate_group_limit]u32 = @splat(0);
+                                const count = cache_rb.count;
+                                const overflow = drySplitOverflow(
+                                    union_rb.experts_of[0..count],
+                                    cache_rb.experts_of[0..count],
+                                    exl3.rate_groups.PREFILL_MAX_EXPERTS,
+                                    &overflow_buf,
+                                );
+                                // Build lazily on `sc.s` after `submit()` to match live `Engine.stageBank` order and stream.
+                                r.dry_split = try exl3.Ragged.initSplit(r.s, cache_rb, union_rb, overflow);
+                            }
+                            break :blk &r.dry_split.?;
+                        },
+                    };
+                }
                 r.held.* += mlx.engine.openDispatches();
                 try r.engine.stageScales(r.prepared);
                 return r.engine.stageBank(r.prepared);
@@ -606,12 +659,22 @@ pub const StqStream = struct {
                 const r: *@This() = @ptrCast(@alignCast(ctx_));
                 if (g > 0 and r.stall_ns != 0) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = @intCast(r.stall_ns) }, null);
                 try mlx.engine.submit();
-                if (r.dry_rb != null) return;
+                if (r.dry_cache != null) return;
                 r.held.* += mlx.engine.openDispatches();
                 try r.engine.stageGroup(r.prepared, g);
             }
         };
-        var reads = Reads{ .engine = self.engine, .prepared = &prepared, .stall_ns = self.stall_ns, .held = &self.held_at_read, .dry_rb = dry_rb };
+        var reads = Reads{
+            .engine = self.engine,
+            .prepared = &prepared,
+            .stall_ns = self.stall_ns,
+            .held = &self.held_at_read,
+            .s = sc.s,
+            .dry_cache = if (dry and ranged) &dry_gl.?.cache_ragged else null,
+            .dry_union = if (dry and ranged) &dry_gl.?.union_ragged else null,
+            .dry_kind = dry_bank_kind,
+        };
+        defer reads.deinit();
         const out = if (ranged)
             try moe_mod.stqRoutedStaged(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), x, local, wts, shared, .{ .ctx = &reads, .scales = Reads.scales, .group = Reads.group })
         else
@@ -3719,5 +3782,93 @@ test "dsv41 stream: the ssd budget a refused streamed load names is priced by th
             try testing.expect(planner.needAt(fits << 30).? <= avail);
             if (fits + 1 < budget >> 30) try testing.expect(planner.needAt((fits + 1) << 30).? > avail);
         }
+    }
+}
+
+fn splitPoolCount(slots: []const u32, overflow: []const u32) usize {
+    var pools: usize = 0;
+    for (slots, overflow) |s, ov| {
+        if (s > 0) pools += 1;
+        if (ov > 0) pools += 1;
+    }
+    return pools;
+}
+
+fn liveSplitPoolCount(kept: []const u32, slots: []const u32) usize {
+    // Matches `Engine.prepareSplit`: whenever any group spills (`kept > slots`), every spillable group gets >= 1
+    // overflow slot so `Ragged.initSplit` emits a spill pool for each spillable group.
+    var any_spills = false;
+    for (kept, slots) |k, s| any_spills = any_spills or (k > s);
+    var pools: usize = 0;
+    for (kept, slots) |k, s| {
+        if (s > 0) pools += 1;
+        if (any_spills and k > s) pools += 1;
+    }
+    return pools;
+}
+
+test "dsv41 stream: drySplitOverflow matches live prepareSplit pool-for-pool on 384-expert geometries with cache > 128 without starving trailing rate groups" {
+    const max_e = exl3.rate_groups.PREFILL_MAX_EXPERTS;
+    const Case = struct {
+        kept: []const u32,
+        slots: []const u32,
+        want_overflow: []const u32,
+        want_pools: usize,
+    };
+    const cases = [_]Case{
+        // 384 experts across 3 rate groups, 192 cached (> 128):
+        // old `room = 512 - 192 = 320` drained on groups 0+1 (200+120) and starved group 2 to 0 (5 pools vs live 6).
+        .{
+            .kept = &.{ 200, 140, 44 },
+            .slots = &.{ 100, 70, 22 },
+            .want_overflow = &.{ 100, 70, 22 },
+            .want_pools = 6,
+        },
+        // 384 experts across 2 rate groups, 260 cached: old `room = 252` starved group 1 to 0 (3 pools vs live 4).
+        .{
+            .kept = &.{ 256, 128 },
+            .slots = &.{ 174, 86 },
+            .want_overflow = &.{ 82, 42 },
+            .want_pools = 4,
+        },
+        // 384 experts across 4 rate groups, 216 cached: old `room = 296` starved groups 2+3 -> 6 pools (<= DIRECT_PLANES)
+        // while live produces 8 pools (> DIRECT_PLANES, switching to combined fallback).
+        .{
+            .kept = &.{ 180, 120, 56, 28 },
+            .slots = &.{ 100, 68, 32, 16 },
+            .want_overflow = &.{ 80, 52, 24, 12 },
+            .want_pools = 8,
+        },
+        // Partially resident group 0 (`slots[0] == kept[0]`): only spillable groups 1+2 get overflow pools.
+        .{
+            .kept = &.{ 200, 140, 44 },
+            .slots = &.{ 200, 70, 22 },
+            .want_overflow = &.{ 0, 70, 22 },
+            .want_pools = 5,
+        },
+        // Fully resident layer (`slots == kept`): zero overflow pools.
+        .{
+            .kept = &.{ 200, 140, 44 },
+            .slots = &.{ 200, 140, 44 },
+            .want_overflow = &.{ 0, 0, 0 },
+            .want_pools = 3,
+        },
+        // Defensive >512-expert model: caps total at `PREFILL_MAX_EXPERTS` while still giving every spillable group >= 1 slot.
+        .{
+            .kept = &.{ 300, 200, 100 },
+            .slots = &.{ 150, 100, 50 },
+            .want_overflow = &.{ 150, 61, 1 },
+            .want_pools = 6,
+        },
+    };
+    for (cases) |c| {
+        var buf: [stream.quant.rate_group_limit]u32 = undefined;
+        const got = drySplitOverflow(c.kept, c.slots, max_e, &buf);
+        try testing.expectEqualSlices(u32, c.want_overflow, got);
+        try testing.expectEqual(c.want_pools, splitPoolCount(c.slots, got));
+        try testing.expectEqual(liveSplitPoolCount(c.kept, c.slots), splitPoolCount(c.slots, got));
+        var total: u32 = 0;
+        for (c.slots, got) |s, ov| total += s + ov;
+        try testing.expect(total <= max_e);
     }
 }
