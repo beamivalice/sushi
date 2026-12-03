@@ -866,6 +866,11 @@ fn handleAnthropicNonStreaming(
     const result = try generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, request_admission.getTimeoutNs(), slot_ve, media_chain, cache_key, mrope, kv_quant_override, stream, .{ .stops = stop_sequences }, thought, req_id);
     defer result.deinit(allocator);
 
+    if (std.mem.eql(u8, result.finish_reason, "client_disconnect")) {
+        log.info("  <- {d}+{d} tokens [client_disconnect] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, req_id });
+        return;
+    }
+
     // The stop that ended the generation (Anthropic reports it as stop_reason "stop_sequence" + the echoed
     // `stop_sequence` field), the text it leaves and the calls in it (`reply.settle`).
     const opens_think = request_arm.promptOpensThink(allocator, tok, prompt_ids);

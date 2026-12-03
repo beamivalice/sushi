@@ -6002,3 +6002,149 @@ test "L-101: oversized ?model= (>512 bytes) returns HTTP 400 on /props and /v1/m
         try testing.expect(std.mem.indexOf(u8, responseBody(resp), "too long") != null);
     }
 }
+
+/// Connect over a real `AF_INET` loopback TCP socket pair, handing the accepted server fd to `spawnConnection`.
+fn connectTcp() !std.posix.fd_t {
+    var listener = try http_conn.startListener("127.0.0.1", 0);
+    defer listener.deinit(io);
+    const client_stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    const client_fd = client_stream.socket.handle;
+    errdefer _ = std.c.close(client_fd);
+    const server_fd = std.c.accept(listener.socket.handle, null, null);
+    if (server_fd < 0) return error.AcceptFailed;
+    try track(client_fd, scenario_limit_ms);
+    server.spawnConnection(server_gpa, io, .{ .socket = .{ .handle = server_fd, .address = .{ .ip4 = .loopback(0) } } });
+    return client_fd;
+}
+
+test "M-34: AF_INET TCP half-close (shutdown SHUT_WR) completes SSE & JSON across all 5 APIs, while close/RST cancels and suppresses 200 OK" {
+    try eachArch(4, .{ .shared = true, .one_arch = true }, struct {
+        fn idleScheduler() bool {
+            const sch = server_state.global_scheduler.?;
+            sch.queue_mu.lockUncancelable(sch.io);
+            defer sch.queue_mu.unlock(sch.io);
+            return sch.in_flight == 0;
+        }
+
+        fn sendHalfCloseTcp(path: []const u8, body: []const u8) ![]u8 {
+            const fd = try connectTcp();
+            defer _ = std.c.close(fd);
+            try send(fd, "POST", path, body);
+            _ = std.posix.system.shutdown(fd, std.posix.SHUT.WR);
+            return readUntil(fd, null);
+        }
+
+        fn run() !void {
+            // 1. AF_INET TCP shutdown(SHUT_WR) on Streaming SSE across all 5 APIs.
+            {
+                const chat = try sendHalfCloseTcp("/v1/chat/completions", "{\"model\":\"tiny\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4,\"temperature\":0,\"stream\":true}");
+                defer gpa.free(chat);
+                try testing.expect(std.mem.startsWith(u8, chat, "HTTP/1.1 200 OK\r\n"));
+                try testing.expect(std.mem.indexOf(u8, chat, "data: [DONE]") != null);
+
+                const anth = try sendHalfCloseTcp("/v1/messages", "{\"model\":\"tiny\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4,\"temperature\":0,\"stream\":true}");
+                defer gpa.free(anth);
+                try testing.expect(std.mem.startsWith(u8, anth, "HTTP/1.1 200 OK\r\n"));
+                try testing.expect(std.mem.indexOf(u8, anth, "event: message_stop") != null);
+
+                const resp = try sendHalfCloseTcp("/v1/responses", "{\"model\":\"tiny\",\"input\":\"hi\",\"max_output_tokens\":4,\"temperature\":0,\"stream\":true,\"store\":false}");
+                defer gpa.free(resp);
+                try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
+                try testing.expect(hasResponsesTerminal(resp));
+
+                const cmpl = try sendHalfCloseTcp("/v1/completions", "{\"model\":\"tiny\",\"prompt\":\"hi\",\"max_tokens\":4,\"temperature\":0,\"stream\":true}");
+                defer gpa.free(cmpl);
+                try testing.expect(std.mem.startsWith(u8, cmpl, "HTTP/1.1 200 OK\r\n"));
+                try testing.expect(std.mem.indexOf(u8, cmpl, "data: [DONE]") != null);
+
+                const gem = try sendHalfCloseTcp("/v1beta/models/tiny:streamGenerateContent?alt=sse", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":4,\"temperature\":0}}");
+                defer gpa.free(gem);
+                try testing.expect(std.mem.startsWith(u8, gem, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"));
+                const gem_body = responseBody(gem);
+                try testing.expect(std.mem.indexOf(u8, gem_body, "\"finishReason\":") != null);
+                var lines = std.mem.splitScalar(u8, gem_body, '\n');
+                while (lines.next()) |line| {
+                    const trimmed = std.mem.trimEnd(u8, line, "\r");
+                    if (trimmed.len == 0) continue;
+                    // Gemini ?alt=sse must never emit SSE `:` comment lines even on FIN.
+                    try testing.expect(!std.mem.startsWith(u8, trimmed, ":"));
+                }
+            }
+
+            // 2. AF_INET TCP shutdown(SHUT_WR) on Non-Streaming JSON across all 5 APIs.
+            {
+                const cases = [_]struct { path: []const u8, body: []const u8, needle: []const u8 }{
+                    .{ .path = "/v1/chat/completions", .body = "{\"model\":\"tiny\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4,\"temperature\":0,\"stream\":false}", .needle = "\"choices\"" },
+                    .{ .path = "/v1/messages", .body = "{\"model\":\"tiny\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4,\"temperature\":0,\"stream\":false}", .needle = "\"content\"" },
+                    .{ .path = "/v1/responses", .body = "{\"model\":\"tiny\",\"input\":\"hi\",\"max_output_tokens\":4,\"temperature\":0,\"stream\":false,\"store\":false}", .needle = "\"output\"" },
+                    .{ .path = "/v1/completions", .body = "{\"model\":\"tiny\",\"prompt\":\"hi\",\"max_tokens\":4,\"temperature\":0,\"stream\":false}", .needle = "\"choices\"" },
+                    .{ .path = "/v1beta/models/tiny:generateContent", .body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":4,\"temperature\":0}}", .needle = "\"candidates\"" },
+                };
+                for (cases) |c| {
+                    const raw = try sendHalfCloseTcp(c.path, c.body);
+                    defer gpa.free(raw);
+                    try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+                    const body = responseBody(raw);
+                    try testing.expect(std.mem.indexOf(u8, body, c.needle) != null);
+                    var doc = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
+                    doc.deinit();
+                }
+            }
+
+            // 3. AF_INET TCP full close(fd) mid-SSE cancels the slot promptly.
+            {
+                const fd = try connectTcp();
+                var req_buf: [512]u8 = undefined;
+                try send(fd, "POST", "/v1/completions", try completionBody(&req_buf, "hi", 64, true));
+                const head = try readUntil(fd, "\r\n\r\n");
+                gpa.free(head);
+                _ = std.c.close(fd);
+                try testing.expect(within(5000, idleScheduler));
+            }
+
+            // 4. AF_INET TCP RST (SO_LINGER={1,0}) mid non-streaming cancels cleanly.
+            {
+                const fd = try connectTcp();
+                var req_buf: [512]u8 = undefined;
+                try send(fd, "POST", "/v1/completions", try completionBody(&req_buf, "hi", 64, false));
+                const Linger = extern struct { l_onoff: c_int, l_linger: c_int };
+                const linger: Linger = .{ .l_onoff = 1, .l_linger = 0 };
+                _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.LINGER, @ptrCast(&linger), @sizeOf(Linger));
+                _ = std.c.close(fd);
+                try testing.expect(within(5000, idleScheduler));
+            }
+
+            // 5. Cross-API non-streaming client_disconnect suppresses 200 OK across all 5 APIs (pre-settle guard).
+            {
+                const cases = [_]struct { path: []const u8, body: []const u8 }{
+                    .{ .path = "/v1/chat/completions", .body = "{\"model\":\"tiny\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"temperature\":0,\"stream\":false}" },
+                    .{ .path = "/v1/messages", .body = "{\"model\":\"tiny\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"temperature\":0,\"stream\":false}" },
+                    .{ .path = "/v1/responses", .body = "{\"model\":\"tiny\",\"input\":\"hi\",\"max_output_tokens\":8,\"temperature\":0,\"stream\":false,\"store\":true}" },
+                    .{ .path = "/v1/completions", .body = "{\"model\":\"tiny\",\"prompt\":\"hi\",\"max_tokens\":8,\"temperature\":0,\"stream\":false}" },
+                    .{ .path = "/v1beta/models/tiny:generateContent", .body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":8,\"temperature\":0}}" },
+                };
+                for (cases) |c| {
+                    var sv: [2]std.posix.fd_t = undefined;
+                    try testing.expect(std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv) == 0);
+                    defer _ = std.c.close(sv[1]);
+
+                    var req_hdr: [256]u8 = undefined;
+                    const hdr = try std.fmt.bufPrint(&req_hdr, "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{ c.path, c.body.len });
+                    try testing.expectEqual(@as(isize, @intCast(hdr.len)), std.c.write(sv[1], hdr.ptr, hdr.len));
+                    try testing.expectEqual(@as(isize, @intCast(c.body.len)), std.c.write(sv[1], c.body.ptr, c.body.len));
+
+                    var conn: http_conn.Conn = undefined;
+                    http_conn.Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = .loopback(0) } } }, io);
+                    // Simulate latched RST/disconnect observed on first peerClosed() while sv[1] stays open so we can verify 0 bytes written.
+                    conn.peer_gone = true;
+                    try server.handleConnection(server_gpa, &conn);
+                    _ = std.c.close(sv[0]);
+
+                    var out_buf: [256]u8 = undefined;
+                    try testing.expectEqual(@as(usize, 0), http_conn.readAllFromPair(sv[1], &out_buf).len);
+                }
+                try testing.expect(within(5000, idleScheduler));
+            }
+        }
+    }.run);
+}

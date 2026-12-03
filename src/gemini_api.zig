@@ -533,6 +533,11 @@ fn handleGeminiNonStreaming(
     );
     defer result.deinit(allocator);
 
+    if (std.mem.eql(u8, result.finish_reason, "client_disconnect")) {
+        log.info("  <- {d}+{d} tokens [client_disconnect] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, req_id });
+        return;
+    }
+
     const opens_think = request_arm.promptOpensThink(allocator, tok, prompt_ids);
     const reading = generation_stream.replyReading(tok, sampling);
     const settled = try reply_mod.settle(allocator, generation_stream.generatedOf(&result), .{
@@ -701,6 +706,9 @@ fn handleGeminiStreaming(
     defer submitted.deinit(allocator, sch);
 
     if (alt_mode == .sse) {
+        // Google's `google.golang.org/genai` SDK (`iterateResponseStream`) does not
+        // ignore SSE `:` comment lines and aborts with `invalid stream chunk`.
+        stream.sse_comments_ok = false;
         try http_conn.sendSseHeaders(stream, "gemini.streamGenerateContent", http.CORS_ALLOW_HEADERS);
     }
 
@@ -737,7 +745,7 @@ fn handleGeminiStreaming(
         .request_id = req_id,
         .tok = tok,
         .sch = sch,
-        .keepalive_style = if (alt_mode == .sse) .sse_comment else .none,
+        .keepalive_style = .none,
         .capture_token_ids = true,
     }, &sink);
     defer pr.deinit(allocator);
@@ -830,13 +838,9 @@ const GeminiSink = struct {
                 defer self.allocator.free(chunk);
                 try self.emitRawChunk(chunk);
             },
-            .tool_beat => {
-                // Gemini emits complete functionCall parts at settlement; keep SSE alive during long args.
-                if (self.alt_mode == .sse) {
-                    try generation_stream.beatStreamKeepalive(self.stream, .sse_comment);
-                }
-            },
-            .reasoning_close, .budget_exhausted => {},
+            // Gemini emits complete functionCall parts at settlement; never emit SSE `:`
+            // comment lines because Google's `genai` SDK rejects them as invalid chunks.
+            .tool_beat, .reasoning_close, .budget_exhausted => {},
         };
     }
 
@@ -1273,4 +1277,210 @@ test "gemini_api: thinkingBudget 0 suppresses X-Sushi-Effort-Notice and THINKING
         try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
         try testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Effort-Notice") == null);
     }
+}
+
+test "gemini_api: ?alt=sse never emits SSE comment lines on tool_beat, idle, or TCP FIN half-close" {
+    const a = testing.allocator;
+
+    // 1. GeminiSink.emitEvents(.tool_beat) writes zero bytes even when heartbeat is overdue.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        conn.sse_headers_sent = true;
+        conn.sse_comments_ok = false;
+        conn.heartbeat = .{ .last_write_ms = io_util.nowMsMonotonic(testing.io) - Conn.STREAM_KEEPALIVE_MS - 1000 };
+        try testing.expect(conn.keepaliveDue());
+
+        var sink: GeminiSink = .{
+            .allocator = a,
+            .stream = &conn,
+            .include_thoughts = true,
+            .alt_mode = .sse,
+            .model_version = "org/local-model",
+        };
+        defer sink.deinit();
+
+        var beat_id = "call_1".*;
+        var beat_name = "read_file".*;
+        try sink.emitEvents(&.{.{ .tool_beat = .{
+            .beat = .open,
+            .opened = .{ .id = &beat_id, .name = &beat_name },
+        } }});
+        try generation_stream.sendStreamIdleFor(&conn, .{ .ahead = 2, .running_prompt = 10, .running_generated = 5, .running_max = 64, .tps = 10 }, .none);
+        try generation_stream.sendStreamIdleFor(&conn, null, .none);
+        _ = std.c.close(sv[0]);
+
+        var buf: [256]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), http_conn.readAllFromPair(sv[1], &buf).len);
+    }
+
+    // 2. Full ?alt=sse stream over AF_INET TCP with client shutdown(SHUT_WR) + tool call emits zero `:` comment lines.
+    {
+        var f: GeminiFixture = undefined;
+        try f.init();
+        defer f.deinit();
+
+        var listener = try http_conn.startListener("127.0.0.1", 0);
+        defer listener.deinit(testing.io);
+        const client_stream = try listener.socket.address.connect(testing.io, .{ .mode = .stream });
+        const client_fd = client_stream.socket.handle;
+        defer _ = std.c.close(client_fd);
+        const server_fd = std.c.accept(listener.socket.handle, null, null);
+        try testing.expect(server_fd >= 0);
+
+        // Client half-closes its write side before server streams tokens (triggers FIN on every peerClosed check).
+        _ = std.posix.system.shutdown(client_fd, std.posix.SHUT.WR);
+        var pfd = [_]std.posix.pollfd{.{ .fd = server_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        try testing.expect((std.posix.poll(&pfd, 1000) catch 0) > 0);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        conn.api = .gemini;
+
+        const call_open = f.tok.specialTokenId("<tool_call>").?;
+        const call_close = f.tok.specialTokenId("</tool_call>").?;
+        const call_payload = "{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.zig\"}}";
+        var seq: std.ArrayList(u32) = .empty;
+        defer seq.deinit(a);
+        try seq.append(a, call_open);
+        for (call_payload) |b| try seq.append(a, b);
+        try seq.append(a, call_close);
+
+        const Driver = struct {
+            sch: *scheduler_mod.Scheduler,
+            toks: []const u32,
+            abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+            fn run(self: *@This()) void {
+                self.sch.queue_mu.lockUncancelable(self.sch.io);
+                while (self.sch.pending.items.len == 0) {
+                    if (self.abort.load(.acquire)) {
+                        self.sch.queue_mu.unlock(self.sch.io);
+                        return;
+                    }
+                    self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+                }
+                const slot = self.sch.pending.orderedRemove(0);
+                self.sch.queue_mu.unlock(self.sch.io);
+                slot.prompt_tokens = 12;
+                slot.completion_tokens = @intCast(self.toks.len);
+                for (self.toks) |t| slot.pushToken(t);
+                slot.markFinished("stop");
+            }
+            fn shutdown(self: *@This()) void {
+                self.abort.store(true, .release);
+                self.sch.queue_mu.lockUncancelable(self.sch.io);
+                self.sch.queue_cond.broadcast(self.sch.io);
+                self.sch.queue_mu.unlock(self.sch.io);
+            }
+        };
+
+        const body =
+            \\{"contents":[{"role":"user","parts":[{"text":"read a.zig"}]}],
+            \\ "tools":[{"functionDeclarations":[{"name":"read_file","parametersJsonSchema":{"type":"object","properties":{"path":{"type":"string"}}}}]}]}
+        ;
+        var driver = Driver{ .sch = &f.sch, .toks = seq.items };
+        const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+        handleGemini(a, &conn, "/v1beta/models/org/local-model:streamGenerateContent?alt=sse", body, &f.lm, .stream) catch |err| {
+            driver.shutdown();
+            _ = std.c.close(server_fd);
+            th.join();
+            return err;
+        };
+        driver.shutdown();
+        _ = std.c.close(server_fd);
+        th.join();
+
+        try testing.expect(!conn.sse_comments_ok);
+        try testing.expect(!conn.fin_probed);
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = std.c.read(client_fd, &buf, buf.len);
+            if (n <= 0) break;
+            try out.appendSlice(a, buf[0..@intCast(n)]);
+        }
+        try testing.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"));
+        const sse_body = http.responseBody(out.items);
+        var saw_call = false;
+        var saw_stop = false;
+        var lines = std.mem.splitScalar(u8, sse_body, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trimEnd(u8, line, "\r");
+            if (trimmed.len == 0) continue;
+            // Google's genai SDK rejects any SSE comment line (": keepalive", ": queued", ":").
+            try testing.expect(!std.mem.startsWith(u8, trimmed, ":"));
+            try testing.expect(std.mem.startsWith(u8, trimmed, "data: {"));
+            if (std.mem.indexOf(u8, trimmed, "\"functionCall\"") != null) saw_call = true;
+            if (std.mem.indexOf(u8, trimmed, "\"finishReason\":\"STOP\"") != null) saw_stop = true;
+        }
+        try testing.expect(saw_call);
+        try testing.expect(saw_stop);
+    }
+}
+
+test "gemini_api: non-streaming generateContent suppresses 200 OK on client_disconnect even with stop sequence" {
+    const a = testing.allocator;
+    var f: GeminiFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+    conn.api = .gemini;
+    // Simulate latched RST / disconnect so drainSlotTokens returns client_disconnect while sv[1] stays readable.
+    conn.peer_gone = true;
+
+    const seq = [_]u32{ 'o', 'k', 'E', 'N', 'D' };
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        toks: []const u32,
+        abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                if (self.abort.load(.acquire)) {
+                    self.sch.queue_mu.unlock(self.sch.io);
+                    return;
+                }
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.orderedRemove(0);
+            self.sch.queue_mu.unlock(self.sch.io);
+            slot.prompt_tokens = 8;
+            slot.completion_tokens = @intCast(self.toks.len);
+            for (self.toks) |t| slot.pushToken(t);
+            slot.markFinished("stop");
+        }
+        fn shutdown(self: *@This()) void {
+            self.abort.store(true, .release);
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            self.sch.queue_cond.broadcast(self.sch.io);
+            self.sch.queue_mu.unlock(self.sch.io);
+        }
+    };
+    const body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"stopSequences\":[\"END\"]}}";
+    var driver = Driver{ .sch = &f.sch, .toks = &seq };
+    const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+    handleGemini(a, &conn, "/v1beta/models/org/local-model:generateContent", body, &f.lm, .generate) catch |err| {
+        driver.shutdown();
+        _ = std.c.close(sv[0]);
+        th.join();
+        return err;
+    };
+    driver.shutdown();
+    _ = std.c.close(sv[0]);
+    th.join();
+
+    var buf: [256]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), http_conn.readAllFromPair(sv[1], &buf).len);
 }
