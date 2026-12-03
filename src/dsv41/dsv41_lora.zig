@@ -411,6 +411,8 @@ pub fn parse(gpa: std.mem.Allocator, config_json: []const u8, payload: []const u
     const rank: usize = @intCast(rank64);
     const alpha = number(field(c, "alpha") orelse return error.LoraAlpha) orelse return error.LoraAlpha;
     if (!std.math.isFinite(alpha) or alpha <= 0) return error.LoraAlpha;
+    const scale_f32: f32 = @floatCast(alpha / @as(f64, @floatFromInt(rank)));
+    if (!std.math.isFinite(scale_f32) or scale_f32 <= 0) return error.LoraAlpha;
     const targets = try parseTargets(c, wide);
     const routed = targets.contains(.rexp_w1) or targets.contains(.rexp_w2) or targets.contains(.rexp_w3);
     const lv = field(c, "adapter_layers") orelse return error.LoraLayers;
@@ -513,7 +515,7 @@ pub fn parse(gpa: std.mem.Allocator, config_json: []const u8, payload: []const u
         .gpa = gpa,
         .rank = @intCast(rank),
         .alpha = alpha,
-        .scale = @floatCast(alpha / @as(f64, @floatFromInt(rank))),
+        .scale = scale_f32,
         .layers = layers,
         .sha256 = file_sha,
         .targets = targets,
@@ -927,4 +929,20 @@ test "dsv41 lora wide: config and payload mismatches are refused by name" {
     const r = try std.mem.replaceOwned(u8, a, s.config, "\"expert_adapter_layers\":[]", "\"expert_adapter_layers\":[1]");
     defer a.free(r);
     try testing.expectError(error.LoraRoutedConfig, parse(a, r, s.payload, null, toy_wide));
+}
+
+test "R2L-08: dsv41_lora parse rejects alpha overflowing f32 scale to +inf or underflowing to 0" {
+    const a = testing.allocator;
+    const f = try fakeAdapter(2, &.{1}, false, "");
+    defer f.deinit();
+
+    const cfg_inf = try std.mem.replaceOwned(u8, a, f.config, "\"alpha\":32.0", "\"alpha\":1e300");
+    defer a.free(cfg_inf);
+    try testing.expect(!std.mem.eql(u8, cfg_inf, f.config));
+    try testing.expectError(error.LoraAlpha, parse(a, cfg_inf, f.payload, null, toy));
+
+    const cfg_zero = try std.mem.replaceOwned(u8, a, f.config, "\"alpha\":32.0", "\"alpha\":1e-100");
+    defer a.free(cfg_zero);
+    try testing.expect(!std.mem.eql(u8, cfg_zero, f.config));
+    try testing.expectError(error.LoraAlpha, parse(a, cfg_zero, f.payload, null, toy));
 }

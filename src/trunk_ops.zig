@@ -1060,13 +1060,23 @@ pub const VerifyRollback = struct {
         for (ctx.cache.entries, marks) |entry, *mark| mark.* = .{ .offset = entry.offset, .initialized = entry.initialized };
         const entries = ctx.ssm_entries orelse &.{};
         const states = try xfm.allocator.alloc(SavedSsm, entries.len);
+        var captured: usize = 0;
+        errdefer {
+            for (states[0..captured]) |*saved| {
+                ssmSnapshotDeinit(&saved.snap);
+                prefix_arch.aux.verifyQsaDeinit(&saved.qsa);
+            }
+            xfm.allocator.free(states);
+        }
         for (entries, states) |*entry, *saved| {
             var snap = ssm_cache.ssmSnapshotWith(entry, xfm.s, prefix_arch.aux.ssm_hooks);
-            const qsa = prefix_arch.aux.verifyQsaCapture(entry, &snap);
+            errdefer ssmSnapshotDeinit(&snap);
+            const qsa = try prefix_arch.aux.verifyQsaCapture(xfm.allocator, entry, &snap, xfm.s);
             saved.* = .{
                 .snap = snap,
                 .qsa = qsa,
             };
+            captured += 1;
         }
         return .{ .allocator = xfm.allocator, .xfm = xfm, .ctx = ctx, .kv_marks = marks, .cache_step = ctx.cache.step, .ssm = states, .offset = ctx.moe_seq_offset.* };
     }
@@ -1383,7 +1393,6 @@ pub fn verifyFeatureEnabled(self: *const Trunk, comptime feature: trunk_kernels.
     // same shape but must keep the ordinary forward path and shared expert.
     return self.spec_capture_ssm and batch == 1 and width >= 2 and width <= trunk_kernels.SINGLE_VERIFY_ROWS_MAX;
 }
-
 
 /// The `[half]` f32 inverse-frequency spectrum this trunk ropes with. Caller owns the result.
 pub fn ropeInvFreq(self: *Trunk, rope_dims: c_int, theta: f32) !mlx.mlx_array {

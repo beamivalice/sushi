@@ -1401,3 +1401,108 @@ test "VerifyRollback: restoring after a verify ring swap preserves qsa_key_buf c
     try testing.expect(qsaAccelConst(&entries[0]).pooled_buf.array.ctx == null);
     try testing.expect(qsaAccelConst(&entries[0]).pooled_alt.array.ctx == null);
 }
+
+test "R2L-02: VerifyRollback.capture and restore preserve QsaEntryAccel.loop_extra extra_kv and extra_ssm" {
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = a;
+    xfm.s = s;
+    xfm.config.num_hidden_layers = 2;
+    xfm.config.indexer_compress_ratio = 4;
+    xfm.config.indexer_head_dim = 8;
+    xfm.config.indexer_n_heads = 2;
+
+    var cache = try KVCache.init(a, 2);
+    defer cache.deinit();
+    cache.entries[0].initialized = true;
+    cache.entries[0].offset = 16;
+    cache.step = 16;
+
+    var entries = [_]SSMCacheEntry{
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4, .qsa_hist_rows = 16 },
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true },
+    };
+    defer for (&entries) |*e| {
+        if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+        if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+        qwen4_qsa_state.ssmFreeQsaState(e);
+    };
+
+    // Layer 0 (QSA): attach loop_extra (T=2 -> 1 extra pass) with extra_kv at offset=16 and extra_ssm at qsa_hist_rows=16.
+    const le_qsa = try qwen4_qsa_state.ensureLoopLayerExtra(&entries[0], a, 1, .dense);
+    le_qsa.extra_kv.?.entries[0].initialized = true;
+    le_qsa.extra_kv.?.entries[0].offset = 16;
+    le_qsa.extra_kv.?.step = 16;
+    le_qsa.extra_ssm[0].qsa_ratio = 4;
+    le_qsa.extra_ssm[0].qsa_hist_rows = 16;
+    le_qsa.extra_ssm[0].qsa_pooled = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&le_qsa.extra_ssm[0].qsa_pooled, &[_]c_int{ 1, 4, 8 }, 3, .bfloat16, s));
+
+    // Layer 1 (GDN): attach loop_extra (T=2 -> 1 extra pass) with initialized GDN extra_ssm.
+    const le_gdn = try qwen4_qsa_state.ensureLoopLayerExtra(&entries[1], a, 1, null);
+    le_gdn.extra_ssm[0].initialized = true;
+    le_gdn.extra_ssm[0].conv_state = mlx.mlx_array_new();
+    le_gdn.extra_ssm[0].ssm_state = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&le_gdn.extra_ssm[0].conv_state, &[_]c_int{ 1, 2, 4 }, 3, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&le_gdn.extra_ssm[0].ssm_state, &[_]c_int{ 1, 2, 4, 4 }, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(le_gdn.extra_ssm[0].conv_state));
+    try mlx.check(mlx.mlx_array_eval(le_gdn.extra_ssm[0].ssm_state));
+
+    var off: usize = 16;
+    var ctx: ForwardCtx = .{
+        .cache = &cache,
+        .moe_seq_offset = &off,
+        .ssm_entries = &entries,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+
+    // 1. Capture + deinit without restore (commit path) must not leak.
+    {
+        var rb_commit = try Trunk.VerifyRollback.capture(&xfm, &ctx);
+        rb_commit.deinit();
+    }
+
+    // 2. Capture, advance both pass-0 and loop_extra, then restore.
+    var rb = try Trunk.VerifyRollback.capture(&xfm, &ctx);
+    defer rb.deinit();
+
+    cache.entries[0].offset = 20;
+    cache.step = 20;
+    entries[0].qsa_hist_rows = 20;
+    off = 20;
+    le_qsa.extra_kv.?.entries[0].offset = 20;
+    le_qsa.extra_kv.?.step = 20;
+    le_qsa.extra_ssm[0].qsa_hist_rows = 20;
+    _ = mlx.mlx_array_free(le_qsa.extra_ssm[0].qsa_pooled);
+    le_qsa.extra_ssm[0].qsa_pooled = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&le_qsa.extra_ssm[0].qsa_pooled, &[_]c_int{ 1, 5, 8 }, 3, .bfloat16, s));
+
+    _ = mlx.mlx_array_free(le_gdn.extra_ssm[0].conv_state);
+    le_gdn.extra_ssm[0].conv_state = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&le_gdn.extra_ssm[0].conv_state, &[_]c_int{ 1, 2, 4 }, 3, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(le_gdn.extra_ssm[0].conv_state));
+
+    rb.restore();
+    try testing.expectEqual(@as(usize, 16), cache.entries[0].offset);
+    try testing.expectEqual(@as(c_int, 16), entries[0].qsa_hist_rows);
+    try testing.expectEqual(@as(usize, 16), le_qsa.extra_kv.?.entries[0].offset);
+    try testing.expectEqual(@as(usize, 16), le_qsa.extra_kv.?.step);
+    try testing.expectEqual(@as(c_int, 16), le_qsa.extra_ssm[0].qsa_hist_rows);
+    try testing.expectEqual(@as(c_int, 4), mlx.getShape(le_qsa.extra_ssm[0].qsa_pooled)[1]);
+    try testing.expect(le_gdn.extra_ssm[0].conv_state.ctx != null);
+    try testing.expect(le_gdn.extra_ssm[0].ssm_state.ctx != null);
+    var sum = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum);
+    try mlx.check(mlx.mlx_sum(&sum, le_gdn.extra_ssm[0].conv_state, false, s));
+    try mlx.check(mlx.mlx_array_eval(sum));
+    var sum_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum_f32);
+    try mlx.check(mlx.mlx_astype(&sum_f32, sum, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(sum_f32));
+    var val: f32 = 0;
+    try mlx.check(mlx.mlx_array_item_float32(&val, sum_f32));
+    try testing.expectApproxEqAbs(@as(f32, 8.0), val, 1e-3);
+}

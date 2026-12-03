@@ -595,14 +595,13 @@ pub fn initFromLoaded(
         },
         .w_dtype = w_dt,
         .digest = blk_dig: {
+            const canon_omega: f32 = if (eff_omega == 0.0) 0.0 else eff_omega;
             var h = std.hash.Wyhash.init(loaded.digestAt(eff_depth));
-            if (eff_omega != mt.loop_cd_omega or eff_ref != mt.loop_cd_ref) {
-                h.update(std.mem.asBytes(&@as(u32, @bitCast(eff_omega))));
-                const rb: u8 = @backingInt(eff_ref);
-                h.update(&.{rb});
-                break :blk_dig h.final();
-            }
-            break :blk_dig loaded.digestAt(eff_depth);
+            h.update(std.mem.asBytes(&@as(u32, @bitCast(canon_omega))));
+            const rb: u8 = @backingInt(eff_ref);
+            const rms_b: u8 = @backingInt(mt.loop_cd_rms_mode);
+            h.update(&.{ rb, rms_b });
+            break :blk_dig h.final() | 1;
         },
         .resident_bytes = loaded.residentBytes(),
     };
