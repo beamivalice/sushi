@@ -2710,6 +2710,21 @@ test "batched rows refuse a trunk that holds no Flash-Next state" {
     try testing.expectError(error.BatchedRowsNeedQwen4State, forwardMoeBatchedRows(&xfm, .{ .ctx = null }, &ctxs, &.{0}, false, null, null));
 }
 
+test "batched GDN decode and rows refuse an active loop" {
+    var q4_state: qwen4_mod.Qwen4State = undefined;
+    var lp: @import("qwen4_loop_rt.zig").LoopRuntime = undefined;
+    lp.depth = 2;
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.arch_state.qwen4.model = &q4_state;
+    xfm.arch_state.qwen4.loop = &lp;
+    xfm.moe_layers = &.{};
+    var ctx: ForwardCtx = undefined;
+    const ctxs = [_]*ForwardCtx{&ctx};
+    try testing.expectError(error.BatchedGdnUnsupportedWithLoop, qwen4_forward.forwardMoeBatchedDecode(&xfm, &.{1}, &ctxs, &.{0}, null));
+    try testing.expectError(error.BatchedGdnUnsupportedWithLoop, forwardMoeBatchedRows(&xfm, .{ .ctx = null }, &ctxs, &.{0}, false, null, null));
+}
+
 test "qwen4AttnProjected: shares INT8 activation across Q/K/V/idx_qk and gates on batch * seq_len >= MIN_M" {
     try mlx.requireGpu();
     const affine_int8 = @import("../affine_int8_nax.zig");

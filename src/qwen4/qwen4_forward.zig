@@ -1516,6 +1516,7 @@ pub fn forwardMoeBatchedDecode(
     std.debug.assert(N >= 1);
     const ml = self.moe_layers orelse return error.BatchedGdnRequiresMoeLayers;
     if (self.arch_state.qwen4.model == null) return error.BatchedRowsNeedQwen4State;
+    if (activeLoopOf(self) != null) return error.BatchedGdnUnsupportedWithLoop;
 
     if (self.arch_state.qwen4.plans != null) {
         for (ctxs, rope_offsets) |ctx, off| {
@@ -1619,6 +1620,7 @@ pub fn forwardMoeBatchedRows(
     std.debug.assert(N >= 1);
     const ml = self.moe_layers orelse return error.BatchedGdnRequiresMoeLayers;
     if (self.arch_state.qwen4.model == null) return error.BatchedRowsNeedQwen4State;
+    if (activeLoopOf(self) != null) return error.BatchedGdnUnsupportedWithLoop;
 
     const persist = self.arch_state.qwen4.persistent_group_state_override orelse true;
     self.arch_state.qwen4.ssm_group.allocator = self.allocator;
