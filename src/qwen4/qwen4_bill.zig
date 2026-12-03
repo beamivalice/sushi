@@ -20,7 +20,6 @@ const ledger = @import("../ledger.zig");
 const kv_cache = @import("../kv_cache.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
-const mtp_mod = @import("../mtp.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 
 // Hooks: bills.zig reaches these through the arch's `bill` declaration; a hook returns null where it has no say.
@@ -172,11 +171,12 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
     const ple_width: u64 = @as(u64, config.hc_count) *| config.hidden_size;
     const ple_bytes: u64 = if (config.ple_layer_idx >= 0) ple_state_len *| ple_width *| 2 else 0;
     const ple_pairs: u64 = 2 *| ple_bytes;
-    const max_verify: u64 = @intCast(mtp_mod.MAX_DEPTH + 1);
-    const spec_state_slots: u64 = if (has_mtp) qwen4_gdn.specStateSlotsFor(config) else 0;
+    const has_spec = has_mtp or config.dflash.loaded;
+    const max_verify: u64 = @intCast(qwen4_gdn.maxSpecVerifyRowsFor(config));
+    const spec_state_slots: u64 = if (has_spec) qwen4_gdn.specStateSlotsFor(config) else 0;
     // `qwen4_store` allocates `spec_ab_fixed` (2*max_verify*hv) + `spec_b_fixed` (max_verify*hv) when `ab` is stacked
     // (or `spec_a_fixed` + `spec_b_fixed` = 2*max_verify*hv otherwise); bill the 3*max_verify*hv upper bound.
-    const spec_bytes: u64 = if (!has_mtp) 0 else linear_layers *| (spec_state_slots *| state_bytes +| (kernel - 1 + max_verify) *| conv_dim *| 2 +| 3 *| max_verify *| hv *| 2) +|
+    const spec_bytes: u64 = if (!has_spec) 0 else linear_layers *| (spec_state_slots *| state_bytes +| (kernel - 1 + max_verify) *| conv_dim *| 2 +| 3 *| max_verify *| hv *| 2) +|
         (if (config.ple_layer_idx >= 0) (ple_state_len + max_verify) *| ple_width *| 2 else 0);
 
     const kv_bufs: u64 = @as(u64, if (kv_bits >= 16) 2 else 6) *| attn_layers +|
@@ -185,8 +185,8 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
         qsa_layers *| (3 + @as(u64, if (has_score) 1 else 0))
     else
         0;
-    const ssm_bufs: u64 = linear_layers *| (4 + (if (has_mtp) @as(u64, 3) + @intFromBool(spec_state_slots > 0) else @as(u64, 0))) +|
-        (if (config.ple_layer_idx >= 0) @as(u64, if (has_mtp) 3 else 2) else 0);
+    const ssm_bufs: u64 = linear_layers *| (4 + (if (has_spec) @as(u64, 3) + @intFromBool(spec_state_slots > 0) else @as(u64, 0))) +|
+        (if (config.ple_layer_idx >= 0) @as(u64, if (has_spec) 3 else 2) else 0);
 
     const fixed_raw = kv_floor +| qsa_floor +| qsa_rings +| ssm_pairs +| ple_pairs +| spec_bytes +| max_verify *| (trunk_kv +| trunk_qsa +| head_kv +| head_qsa);
     const fixed = fixed_raw +| (std.math.divCeil(u64, fixed_raw, pool_class.steps) catch unreachable) +|

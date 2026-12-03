@@ -926,6 +926,24 @@ pub fn runDraftLimit(m: *Model, d: *const Drafter, t1: u32, max_drafts: ?usize) 
     return drafted;
 }
 
+fn runDraftBatchSerial(
+    m: *Model,
+    d: *const Drafter,
+    reqs: []const *hy4_model.Request,
+    t1s: []const u32,
+    n_use: usize,
+    out_drafts: []Drafter.Draft,
+) !void {
+    var made: usize = 0;
+    errdefer for (out_drafts[0..made]) |*b| b.deinit();
+    for (reqs, t1s, out_drafts) |r, t1, *dst| {
+        const lent = m.lend(r);
+        defer lent.end();
+        dst.* = try runDraftLimit(m, d, t1, n_use);
+        made += 1;
+    }
+}
+
 pub fn runDraftBatch(
     m: *Model,
     d: *const Drafter,
@@ -939,41 +957,38 @@ pub fn runDraftBatch(
     const n_use = @min(max_drafts, @as(usize, m.config.dfly.draft));
     if (n_use == 0) return error.Hy4RowsWidth;
     if (n == 1 or n * (n_use + 1) > 64) {
-        var made: usize = 0;
-        errdefer for (out_drafts[0..made]) |*b| b.deinit();
-        for (reqs, t1s, out_drafts) |r, t1, *dst| {
-            const lent = m.lend(r);
-            defer lent.end();
-            dst.* = try runDraftLimit(m, d, t1, n_use);
-            made += 1;
-        }
-        return;
+        return runDraftBatchSerial(m, d, reqs, t1s, n_use, out_drafts);
     }
     const p = m.plans orelse {
         const scope = try GemmScope.begin();
         defer scope.end();
         return d.draftBatch(m, reqs, t1s, n_use, out_drafts);
     };
-    for (reqs) |r| if (!std.meta.eql(r.kv, p.kv)) {
-        var made: usize = 0;
-        errdefer for (out_drafts[0..made]) |*b| b.deinit();
-        for (reqs, t1s, out_drafts) |rq, t1, *dst| {
-            const lent = m.lend(rq);
-            defer lent.end();
-            dst.* = try runDraftLimit(m, d, t1, n_use);
-            made += 1;
-        }
-        return;
+    const kv_ok = blk: {
+        for (reqs) |r| if (!std.meta.eql(r.kv, p.kv)) break :blk false;
+        break :blk true;
     };
+    const max_planned_draft = groupDraftWidth(@as(usize, m.config.dfly.draft), p.joined, n);
+    if (!kv_ok or p.joined <= 2 or n > Drafter.max_batch_slots or n * (n_use + 1) > p.joined or n_use > max_planned_draft) {
+        return runDraftBatchSerial(m, d, reqs, t1s, n_use, out_drafts);
+    }
+    const batch_rows = n * (n_use + 1);
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
     {
         const scope = try GemmScope.begin();
         defer scope.end();
-        try d.draftBatch(m, reqs, t1s, n_use, out_drafts);
+        d.draftBatch(m, reqs, t1s, n_use, out_drafts) catch |e| {
+            narrow.deinit();
+            if (plan.dispatch.logArenaRefusal("[plan]", batch_rows, reqs[0].pos, p.region_rows)) return error.WideFull;
+            return e;
+        };
     }
     errdefer for (out_drafts) |*b| b.deinit();
-    try narrow.finish();
+    narrow.finish() catch |e| {
+        if (plan.dispatch.logArenaRefusal("[plan]", batch_rows, reqs[0].pos, p.region_rows)) return error.WideFull;
+        return e;
+    };
 }
 
 pub fn beginJoined(m: *Model, segs: []const hy4_joined.Seg) !ArenaHost.NarrowGuard {

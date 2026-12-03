@@ -560,12 +560,23 @@ pub fn gdnVerifyFoldFor(seq_len: c_int) bool {
     return seq_len >= 2 and seq_len <= gdn_decode.MAX_SEQ and (gdn_verify_fold_override orelse false);
 }
 
+/// Maximum speculative verify width for a Qwen4 config (`mtp.MAX_DEPTH + 1`, or `sampler_draw.max_rows`
+/// when DFlash2 is loaded, which verifies up to 16 tokens per round).
+pub fn maxSpecVerifyRowsFor(cfg: *const @import("../model.zig").ModelConfig) usize {
+    const mtp_rows: usize = @intCast(@import("../mtp.zig").MAX_DEPTH + 1);
+    const dflash_rows: usize = if (cfg.dflash.loaded) @import("../sampler_draw.zig").max_rows else 0;
+    return @max(mtp_rows, dflash_rows);
+}
+
 /// Exact number of recurrent states `spec_state_fixed` must hold per linear layer for speculative verify.
 /// On standard Qwen4 geometry (kernel=4, dk=dv=128, hv%hk==0, !kda_vector_gate), solo and joined
 /// verify run `gdn_decode.stepFoldNocap` + `Replay` (0 extra state slots) across `2..mtp.MAX_DEPTH + 1`,
 /// or `gdn_decode.stepFold` (emitting `seq - 1` states) when `gdn_verify_fold_override` forces capture.
+/// When DFlash2 is loaded (`maxSpecVerifyRowsFor > gdn_decode.MAX_SEQ`), wide verify runs
+/// `gated_delta_step_seq` and needs `maxSpecVerifyRowsFor` pre-allocated state slots so `spec_state_seq`
+/// stores into `spec_state_fixed` with zero pool asks and zero `PlanEscape`.
 pub fn specStateSlotsFor(cfg: *const @import("../model.zig").ModelConfig) u64 {
-    const verify_max: c_int = @intCast(@import("../mtp.zig").MAX_DEPTH + 1);
+    const verify_max: c_int = @intCast(maxSpecVerifyRowsFor(cfg));
     const fused_ok = cfg.linear_conv_kernel_dim == 4 and !cfg.kda_vector_gate and
         cfg.linear_key_head_dim == 128 and cfg.linear_value_head_dim == 128 and
         cfg.linear_num_key_heads >= 1 and cfg.linear_num_value_heads % cfg.linear_num_key_heads == 0 and

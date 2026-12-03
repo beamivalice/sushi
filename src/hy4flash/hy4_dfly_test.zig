@@ -595,3 +595,65 @@ test "R4P-08 hy4 plan: envelopeKeyFor invalidates on expert_plan.pick_tolerance 
     const k_tol1 = hy4_plan.envelopeKeyFor(mk, m, 256, d, KVQuantConfig.engine_default, false, 0, 0, 8, false);
     try testing.expect(!std.mem.eql(u8, &k_tol0, &k_tol1));
 }
+
+test "R5A-02b hy4 plan: runDraftBatch falls back to serial when p.joined <= 2 instead of narrow scratch WideFull (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const contract = @import("../cooler_contract_test.zig");
+    const hy4_contract = @import("hy4_contract.zig");
+    const hy4_plan = @import("hy4_plan.zig");
+    const KVQuantConfig = @import("../kv_quant.zig").KVQuantConfig;
+
+    hy4_held.releaseHeld();
+    const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
+    var ld: contract.Load = undefined;
+    try ld.prepare(hy4_contract, dir, true);
+    ld.config.test_skip_warm = true;
+    try ld.load(dir);
+    defer ld.discard();
+
+    const m = ld.xfm.arch_state.hy4flash.model orelse return error.SkipZigTest;
+    const d = if (ld.xfm.arch_state.hy4flash.drafter) |*dr| dr else return error.SkipZigTest;
+    const plan_kv = KVQuantConfig.engine_default;
+
+    const p = try hy4_plan.record(m, testing.allocator, 64, d, plan_kv, null, 2);
+    defer {
+        m.plans = null;
+        p.deinit(testing.allocator);
+    }
+    m.plans = p;
+    try hy4_plan.makeArena(m, p, 32);
+
+    const prev_keep = m.keep_hidden;
+    m.keep_hidden = true;
+    defer m.keep_hidden = prev_keep;
+
+    var reqs: [12]hy4_model.Request = undefined;
+    var made: usize = 0;
+    defer for (reqs[0..made]) |*r| r.deinit();
+    var ptrs: [12]*hy4_model.Request = undefined;
+    for (0..12) |i| {
+        reqs[i] = try hy4_model.Request.init(testing.allocator, 0);
+        made = i + 1;
+        reqs[i].kv = plan_kv;
+        ptrs[i] = &reqs[i];
+        const lent = m.lend(&reqs[i]);
+        defer lent.end();
+        try m.reserveFor(64);
+        try m.makeRequestLogits(&reqs[i]);
+        const pre_lg = try hy4_plan.run(m, &.{ 1, 2, 3, 4 }, null, .last);
+        try mlx.check(mlx.mlx_array_eval(pre_lg));
+        _ = mlx.mlx_array_free(pre_lg);
+    }
+
+    const prev_gate = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(prev_gate) catch {};
+    const ref0 = core.pool_refusals;
+
+    var batch_out: [12]hy4_dfly.Drafter.Draft = undefined;
+    const t1s = [_]u32{ 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    try hy4_plan.runDraftBatch(m, d, &ptrs, &t1s, 4, &batch_out);
+    defer for (&batch_out) |*b| b.deinit();
+    try testing.expectEqual(ref0, core.pool_refusals);
+}

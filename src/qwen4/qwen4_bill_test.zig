@@ -3020,7 +3020,6 @@ test "Flash-Next static ledgerTerms: tight spec capture, capped checkpoints, and
 fn qwen4ReservePoolBytes(cfg: *const model_mod.ModelConfig, kv_bits: u64, reach: u64, has_mtp: bool, has_score: bool) u64 {
     const pool_class = @import("../tensor/pool_class.zig");
     const kv_quant = @import("../kv_quant.zig");
-    const mtp_mod = @import("../mtp.zig");
     const qwen4_gdn = @import("qwen4_gdn.zig");
     const attn_layers: u64 = cfg.attnCacheLayerCount();
     const linear_layers: u64 = @as(u64, cfg.num_hidden_layers) -| attn_layers;
@@ -3064,10 +3063,11 @@ fn qwen4ReservePoolBytes(cfg: *const model_mod.ModelConfig, kv_bits: u64, reach:
     const conv_dim: u64 = dk * hk * 2 + dv * hv;
     const conv_bytes = (kernel - 1) * conv_dim * 2;
     const state_bytes = hv * dv * dk * (if (cfg.gdn_state_f32) @as(u64, 4) else 2);
-    const max_verify: u64 = @intCast(mtp_mod.MAX_DEPTH + 1);
-    const spec_state_slots: u64 = if (has_mtp) qwen4_gdn.specStateSlotsFor(cfg) else 0;
+    const has_spec = has_mtp or cfg.dflash.loaded;
+    const max_verify: u64 = @intCast(qwen4_gdn.maxSpecVerifyRowsFor(cfg));
+    const spec_state_slots: u64 = if (has_spec) qwen4_gdn.specStateSlotsFor(cfg) else 0;
     total += linear_layers * (2 * pool_class.poolBytes(conv_bytes) + 2 * pool_class.poolBytes(state_bytes));
-    if (has_mtp) {
+    if (has_spec) {
         total += linear_layers * ((if (spec_state_slots > 0) pool_class.poolBytes(spec_state_slots * state_bytes) else 0) +
             pool_class.poolBytes((kernel - 1 + max_verify) * conv_dim * 2) +
             pool_class.poolBytes(2 * max_verify * hv * 2) +
@@ -3077,7 +3077,7 @@ fn qwen4ReservePoolBytes(cfg: *const model_mod.ModelConfig, kv_bits: u64, reach:
         const ple_state_len: u64 = (cfg.ple_conv_kernel -| 1) *| cfg.ngram_size;
         const ple_width: u64 = @as(u64, cfg.hc_count) *| cfg.hidden_size;
         total += 2 * pool_class.poolBytes(ple_state_len * ple_width * 2);
-        if (has_mtp) total += pool_class.poolBytes((ple_state_len + max_verify) * ple_width * 2);
+        if (has_spec) total += pool_class.poolBytes((ple_state_len + max_verify) * ple_width * 2);
     }
     return total;
 }
@@ -3086,31 +3086,38 @@ test "on Sushi Cooler qwen4 ledgerTerms covers every Metal pool buffer reserveFo
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     const qb = @import("qwen4_bill.zig");
+    const qwen4_gdn = @import("qwen4_gdn.zig");
     const no_tier = TierGuard.pin(false, 0);
     defer no_tier.restore();
     const saved_cp = launch_state.ssm_checkpoint_max;
     launch_state.ssm_checkpoint_max = 0;
     defer launch_state.ssm_checkpoint_max = saved_cp;
 
-    var cfg = coolerFlashNext();
-    cfg.expert_layout = .exl3_k4;
-    cfg.expert_quant_codebook = .spec1;
-    const has_mtp = bills_policy.mtpHeadDefaultOn(&cfg);
+    for ([_]bool{ false, true }) |dflash_on| {
+        var cfg = coolerFlashNext();
+        cfg.expert_layout = .exl3_k4;
+        cfg.expert_quant_codebook = .spec1;
+        cfg.dflash.loaded = dflash_on;
+        const has_mtp = bills_policy.mtpHeadDefaultOn(&cfg);
+        if (dflash_on) {
+            try t.expectEqual(@as(u64, @import("../sampler_draw.zig").max_rows), qwen4_gdn.specStateSlotsFor(&cfg));
+        }
 
-    for ([_]bool{ true, false }) |score_fused| {
-        qwen4_qsa_select.qsa_score_fused_override = score_fused;
-        defer qwen4_qsa_select.qsa_score_fused_override = null;
-        for ([_]u64{ 4, 6, 8, 16 }) |kv_bits| {
-            const terms = qb.ledgerTerms(&cfg, kv_bits, 4096) orelse return error.TestUnexpectedResult;
-            try t.expectEqual(@as(u64, 0), terms.points);
-            try t.expectEqual(@as(u64, 0), terms.copy_cap);
-            for ([_]u64{ 1, 256, 4096, 32_768, 65_536, 131_072, 131_328, 262_144, 262_400, 524_544, 1_048_576 }) |reach| {
-                const actual = qwen4ReservePoolBytes(&cfg, kv_bits, reach, has_mtp, !score_fused);
-                const state_billed = terms.per_token *| reach +| terms.fixed;
-                const billed = terms.at(reach);
-                errdefer std.debug.print("UNDER-BILL: score_fused={} kv_bits={d} reach={d} has_mtp={}: actual={d} B > state_billed={d} B (at={d} B, short by {d} B, per_tok={d})\n", .{ score_fused, kv_bits, reach, has_mtp, actual, state_billed, billed, actual -| state_billed, terms.per_token });
-                try t.expect(state_billed >= actual);
-                try t.expect(billed >= actual);
+        for ([_]bool{ true, false }) |score_fused| {
+            qwen4_qsa_select.qsa_score_fused_override = score_fused;
+            defer qwen4_qsa_select.qsa_score_fused_override = null;
+            for ([_]u64{ 4, 6, 8, 16 }) |kv_bits| {
+                const terms = qb.ledgerTerms(&cfg, kv_bits, 4096) orelse return error.TestUnexpectedResult;
+                try t.expectEqual(@as(u64, 0), terms.points);
+                try t.expectEqual(@as(u64, 0), terms.copy_cap);
+                for ([_]u64{ 1, 256, 4096, 32_768, 65_536, 131_072, 131_328, 262_144, 262_400, 524_544, 1_048_576 }) |reach| {
+                    const actual = qwen4ReservePoolBytes(&cfg, kv_bits, reach, has_mtp, !score_fused);
+                    const state_billed = terms.per_token *| reach +| terms.fixed;
+                    const billed = terms.at(reach);
+                    errdefer std.debug.print("UNDER-BILL: dflash={} score_fused={} kv_bits={d} reach={d} has_mtp={}: actual={d} B > state_billed={d} B (at={d} B, short by {d} B, per_tok={d})\n", .{ dflash_on, score_fused, kv_bits, reach, has_mtp, actual, state_billed, billed, actual -| state_billed, terms.per_token });
+                    try t.expect(state_billed >= actual);
+                    try t.expect(billed >= actual);
+                }
             }
         }
     }

@@ -1311,6 +1311,24 @@ pub fn runDraftLimit(m: *Model, d: *const Drafter, t1: u32, max_drafts: ?usize) 
     return drafted;
 }
 
+fn runDraftBatchSerial(
+    m: *Model,
+    d: *const Drafter,
+    reqs: []const *step5_model.Request,
+    t1s: []const u32,
+    n_use: usize,
+    out_drafts: []step5_mtp.Draft,
+) !void {
+    var made: usize = 0;
+    errdefer for (out_drafts[0..made]) |*b| b.deinit();
+    for (reqs, t1s, out_drafts) |r, t1, *dst| {
+        const lent = m.lend(r);
+        defer lent.end();
+        dst.* = try runDraftLimit(m, d, t1, n_use);
+        made += 1;
+    }
+}
+
 pub fn runDraftBatch(
     m: *Model,
     d: *const Drafter,
@@ -1324,15 +1342,17 @@ pub fn runDraftBatch(
     const n_use = @min(max_drafts, d.num_layers);
     if (n_use == 0) return error.Step5MtpNoLayers;
     if (n == 1 or n * (n_use + 1) > 64) {
-        var made: usize = 0;
-        errdefer for (out_drafts[0..made]) |*b| b.deinit();
-        for (reqs, t1s, out_drafts) |r, t1, *dst| {
-            const lent = m.lend(r);
-            defer lent.end();
-            dst.* = try runDraftLimit(m, d, t1, n_use);
-            made += 1;
+        return runDraftBatchSerial(m, d, reqs, t1s, n_use, out_drafts);
+    }
+    if (m.plans) |p| {
+        const kv_ok = blk: {
+            for (reqs) |r| if (!std.meta.eql(r.kv, p.kv)) break :blk false;
+            break :blk true;
+        };
+        const max_planned_draft = groupDraftWidth(d.num_layers, p.joined, n);
+        if (!kv_ok or p.joined < 4 or n * (n_use + 1) > p.joined or n_use > max_planned_draft) {
+            return runDraftBatchSerial(m, d, reqs, t1s, n_use, out_drafts);
         }
-        return;
     }
     var mtp_states: [step5_mtp.max_batch_slots]*step5_mtp.MtpRequestState = undefined;
     var h_targets: [step5_mtp.max_batch_slots]mlx.mlx_array = undefined;
@@ -1345,26 +1365,23 @@ pub fn runDraftBatch(
         defer scope.end();
         return d.draftBatch(m, mtp_states[0..n], t1s, h_targets[0..n], n_use, out_drafts);
     };
-    for (reqs) |r| if (!std.meta.eql(r.kv, p.kv)) {
-        var made: usize = 0;
-        errdefer for (out_drafts[0..made]) |*b| b.deinit();
-        for (reqs, t1s, out_drafts) |rq, t1, *dst| {
-            const lent = m.lend(rq);
-            defer lent.end();
-            dst.* = try runDraftLimit(m, d, t1, n_use);
-            made += 1;
-        }
-        return;
-    };
+    const batch_rows = n * (n_use + 1);
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
     {
         const scope = try GemmScope.begin();
         defer scope.end();
-        try d.draftBatch(m, mtp_states[0..n], t1s, h_targets[0..n], n_use, out_drafts);
+        d.draftBatch(m, mtp_states[0..n], t1s, h_targets[0..n], n_use, out_drafts) catch |e| {
+            narrow.deinit();
+            if (plan.dispatch.logArenaRefusal("[step5-plan]", batch_rows, reqs[0].pos, p.region_rows)) return error.WideFull;
+            return e;
+        };
     }
     errdefer for (out_drafts) |*b| b.deinit();
-    try narrow.finish();
+    narrow.finish() catch |e| {
+        if (plan.dispatch.logArenaRefusal("[step5-plan]", batch_rows, reqs[0].pos, p.region_rows)) return error.WideFull;
+        return e;
+    };
 }
 
 pub fn runSyncCommitted(

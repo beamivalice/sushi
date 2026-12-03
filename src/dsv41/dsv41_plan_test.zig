@@ -1380,3 +1380,51 @@ test "R4P-01 dsv41 plan: non-STQ extendRows and record succeed for joined >= 3 u
     }
     try testing.expectEqual(ref0, core.pool_refusals);
 }
+
+test "R5A-02a dsv41 plan: runJoined refuses or handles unprobed p.joined==0 cleanly instead of narrow host WideFull (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    var pack = try Packed.open("DSV41_STQ_TINY", true);
+    defer pack.deinit();
+    const m = pack.mdl;
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 96);
+    const chunk_max: usize = @min(32, reach);
+    const prev_serves = m.serves_rows;
+    m.serves_rows = true;
+    defer m.serves_rows = prev_serves;
+
+    const plans = try dsv41_plan.record(m, testing.allocator, reach, chunk_max, 0);
+    m.plans = plans;
+    try dsv41_plan.makeArena(m, plans);
+
+    var reqs: [4]dsv41_model.Request = undefined;
+    var made: usize = 0;
+    defer for (reqs[0..made]) |*r| r.deinit();
+    for (0..4) |i| {
+        reqs[i] = try dsv41_model.Request.init(testing.allocator, 0);
+        made = i + 1;
+        const gl = dsv41_model.lend(m, &reqs[i]);
+        defer gl.end();
+        try dsv41_model.reserveNew(m, reach);
+        try m.makeRequestLogits(&reqs[i]);
+        const pre = try dsv41_plan.run(m, &.{@intCast(i + 1)}, .last, null);
+        try mlx.check(mlx.mlx_array_eval(pre));
+        _ = mlx.mlx_array_free(pre);
+    }
+
+    const pool_was = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(pool_was) catch {};
+
+    const segs = [_]dsv41_forward.Seg{
+        .{ .request = &reqs[0], .ids = &.{ 4, 5, 6 } },
+        .{ .request = &reqs[1], .ids = &.{ 7, 8, 9 } },
+        .{ .request = &reqs[2], .ids = &.{ 10, 11, 12 } },
+        .{ .request = &reqs[3], .ids = &.{ 13, 14, 15 } },
+    };
+    var out_views: [4]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (out_views) |v| if (v.ctx != null) {
+        _ = mlx.mlx_array_free(v);
+    };
+    // Expected: clean Dsv41RowsWidth guard (matching hy4_plan/step5_plan.beginJoined), NOT narrow WideFull.
+    try testing.expectError(error.Dsv41RowsWidth, dsv41_plan.runJoined(m, &segs, false, &out_views));
+}

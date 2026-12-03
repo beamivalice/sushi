@@ -8,7 +8,6 @@ const kv_cache = @import("../kv_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const trunk_mod = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
-const mtp_mod = @import("../mtp.zig");
 const qwen4_common = @import("qwen4_common.zig");
 const qwen4_gdn = @import("qwen4_gdn.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
@@ -237,9 +236,10 @@ pub fn reserveFor(
     const conv_elems: c_int = ci((kernel - 1) * conv_dim);
     const ssm_elems: c_int = ci(hv * dv * dk);
     const state_dtype = cfg.gdnStateDtype();
-    const max_verify: usize = @intCast(mtp_mod.MAX_DEPTH + 1);
+    const max_verify: usize = qwen4_gdn.maxSpecVerifyRowsFor(cfg);
     const spec_state_slots: usize = @intCast(qwen4_gdn.specStateSlotsFor(cfg));
     const has_mtp = xfm.arch_state.qwen4.mtp != null;
+    const has_spec = has_mtp or cfg.dflash.loaded;
 
     const idx_hd: c_int = @intCast(cfg.indexer_head_dim);
     const idx_nh: c_int = @intCast(cfg.indexer_n_heads);
@@ -279,7 +279,7 @@ pub fn reserveFor(
                                 .end = cache.end_tokens,
                             });
                             for (le.extra_ssm) |*xe| {
-                                try ensureQsaLayerFixed(xe, 1, idx_hd, idx_nh, qsa_ratio, cache.end_tokens, cfg, has_mtp, s);
+                                try ensureQsaLayerFixed(xe, 1, idx_hd, idx_nh, qsa_ratio, cache.end_tokens, cfg, has_spec, s);
                             }
                         }
                     },
@@ -297,7 +297,7 @@ pub fn reserveFor(
                             }
                             try fixed_ring.ensureSlice(&xe.conv_fixed, conv_elems, .bfloat16, s);
                             try fixed_ring.ensureSlice(&xe.ssm_fixed, ssm_elems, state_dtype, s);
-                            if (has_mtp) {
+                            if (has_spec) {
                                 if (spec_state_slots > 0) {
                                     try fixed_ring.ensureCap(&xe.spec_state_fixed, ci(spec_state_slots) * ssm_elems, state_dtype, s);
                                 } else {
@@ -329,7 +329,7 @@ pub fn reserveFor(
             .full => |*fa| {
                 try cache.preallocateGlobalLayer(@intCast(li), 1, kv_heads, hd, hd, .bfloat16, s);
                 if (entries) |es| if (fa.idx_qk_w.ctx != null and idx_hd > 0) {
-                    try ensureQsaLayerFixed(&es[li], 1, idx_hd, idx_nh, qsa_ratio, cache.end_tokens, cfg, has_mtp, s);
+                    try ensureQsaLayerFixed(&es[li], 1, idx_hd, idx_nh, qsa_ratio, cache.end_tokens, cfg, has_spec, s);
                 };
             },
             .linear => {
@@ -345,7 +345,7 @@ pub fn reserveFor(
                     }
                     try fixed_ring.ensureSlice(&e.conv_fixed, conv_elems, .bfloat16, s);
                     try fixed_ring.ensureSlice(&e.ssm_fixed, ssm_elems, state_dtype, s);
-                    if (has_mtp) {
+                    if (has_spec) {
                         if (spec_state_slots > 0) {
                             try fixed_ring.ensureCap(&e.spec_state_fixed, ci(spec_state_slots) * ssm_elems, state_dtype, s);
                         } else {
@@ -367,7 +367,7 @@ pub fn reserveFor(
                         const ple_width = cfg.hc_count * cfg.hidden_size;
                         const ple_elems: c_int = ci(ple_state_len * ple_width);
                         try fixed_ring.ensureSlice(&e.ple_fixed, ple_elems, .bfloat16, s);
-                        if (has_mtp) {
+                        if (has_spec) {
                             try fixed_ring.ensureCap(&e.spec_ple_fixed, ci((ple_state_len + max_verify) * ple_width), .bfloat16, s);
                         }
                     }
