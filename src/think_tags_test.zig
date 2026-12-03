@@ -1609,3 +1609,103 @@ test "Rule 3 (M-54): ToolHoldScan handles 10 KiB reversed-key args, immediate pr
         try testing.expect(!streamShouldBufferForToolsScan(flat, &scan));
     }
 }
+
+test "Issue #391: strict <tool_call opener syntax rejects <tool_call|> and <tool_callfoo" {
+    for ([_]Reading{ .text, .token, .call_token, .dsml }) |r| {
+        try testing.expectEqualStrings("A <tool_call|> B 끝.", trimLeakedToolMarkup(r, "A <tool_call|> B 끝."));
+        try testing.expectEqualStrings("A `<tool_call|>` B 끝.", trimLeakedToolMarkup(r, "A `<tool_call|>` B 끝."));
+        try testing.expectEqualStrings("A <tool_callfoo> B", trimLeakedToolMarkup(r, "A <tool_callfoo> B"));
+        try testing.expectEqualStrings("A <tool_calls|> B", trimLeakedToolMarkup(r, "A <tool_calls|> B"));
+    }
+    for ([_]Reading{ .text, .token, .dsml }) |r| {
+        try testing.expectEqualStrings("A", trimLeakedToolMarkup(r, "A <tool_call> B"));
+        try testing.expectEqualStrings("A", trimLeakedToolMarkup(r, "A <tool_calls> B"));
+        try testing.expectEqualStrings("A", trimLeakedToolMarkup(r, "A <tool_call name=\"x\"> B"));
+        try testing.expectEqualStrings("A", trimLeakedToolMarkup(r, "A <tool_call"));
+        try testing.expectEqualStrings("A", trimLeakedToolMarkup(r, "A <tool_call:opensource> B"));
+    }
+}
+
+test "Issue #391: backtick-quoted unfinished mentions survive trimLeakedToolMarkup while unpaired backticks and complete calls cut" {
+    const keep_cases = [_][]const u8{
+        "A `<tool_call>` B 끝.",
+        "A `<tool_call|>` B 끝.",
+        "A `<｜DSML｜` B 끝.",
+        "A `</｜DSML｜` B 끝.",
+        "A `<｜DSML｜tool_calls>` B 끝.",
+        "A `<｜DSML｜invoke name=\"x\">` B 끝.",
+        "A `<function_calls>` B 끝.",
+        "A ``<tool_call>`` B 끝.",
+        "A `<tool_call>` and `</tool_call>` B 끝.",
+        "A `<｜DSML｜tool_calls>` and `</｜DSML｜tool_calls>` B 끝.",
+        "A `<tool_call>{\"name\":\"x\"` B",
+        "A `<tool_call>`",
+    };
+    for ([_]Reading{ .text, .token, .call_token, .dsml }) |r| {
+        for (keep_cases) |raw| {
+            try testing.expectEqualStrings(raw, trimLeakedToolMarkup(r, raw));
+        }
+    }
+
+    // Negative cases: unpaired backticks, 3+ backtick fences, complete closed calls, and unquoted follow-ups STILL cut.
+    for ([_]Reading{ .text, .token, .dsml }) |r| {
+        try testing.expectEqualStrings("A `", trimLeakedToolMarkup(r, "A `<tool_call>{\"name\":\"foo\",\"arguments\":{}}"));
+        try testing.expectEqualStrings("A `", trimLeakedToolMarkup(r, "A `<tool_call>\nB"));
+        try testing.expectEqualStrings("A ```", trimLeakedToolMarkup(r, "A ```\n<tool_call>\n```"));
+        try testing.expectEqualStrings("A `", trimLeakedToolMarkup(r, "A `<tool_call>{\"name\":\"foo\",\"arguments\":{}}</tool_call>` B"));
+        try testing.expectEqualStrings("A `<tool_call>` B", trimLeakedToolMarkup(r, "A `<tool_call>` B\n<tool_call>{\"name\":\"x\"}"));
+    }
+    for ([_]Reading{ .text, .token, .call_token, .dsml }) |r| {
+        try testing.expectEqualStrings("A `", trimLeakedToolMarkup(r, "A `<｜DSML｜\nB"));
+        try testing.expectEqualStrings(
+            "A `",
+            trimLeakedToolMarkup(r, "A `<｜DSML｜tool_calls><｜DSML｜invoke name=\"x\"><｜DSML｜parameter name=\"k\" string=\"true\">v</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>` B"),
+        );
+    }
+}
+
+test "Issue #391: ContentStream with MarkupCut preserves split backtick-quoted mentions and cuts unpaired/complete calls" {
+    const a = testing.allocator;
+    const Case = struct {
+        reading: Reading,
+        tokens: []const []const u8,
+        want: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .reading = .dsml, .tokens = &.{ "A ", "`", "<tool_call>", "`", " B 끝." }, .want = "A `<tool_call>` B 끝." },
+        .{ .reading = .dsml, .tokens = &.{ "A `", "<tool_call", ">` B 끝." }, .want = "A `<tool_call>` B 끝." },
+        .{ .reading = .dsml, .tokens = &.{ "A `", "<tool_call|>", "` B 끝." }, .want = "A `<tool_call|>` B 끝." },
+        .{ .reading = .dsml, .tokens = &.{ "A `", "<", "｜DSML｜", "` B 끝." }, .want = "A `<｜DSML｜` B 끝." },
+        .{ .reading = .dsml, .tokens = &.{ "A ", "`", "</", "｜DSML｜", "`", " B 끝." }, .want = "A `</｜DSML｜` B 끝." },
+        .{ .reading = .dsml, .tokens = &.{ "A ", "`", "<tool_call>", "`" }, .want = "A `<tool_call>`" },
+        .{ .reading = .text, .tokens = &.{ "A ", "`", "<tool_call>", "`", " B 끝." }, .want = "A `<tool_call>` B 끝." },
+        .{ .reading = .dsml, .tokens = &.{ "A ", "`", "<tool_call>", "\nB" }, .want = "A `" },
+        .{ .reading = .dsml, .tokens = &.{ "A ", "`", "<tool_call>" }, .want = "A `" },
+        .{ .reading = .dsml, .tokens = &.{ "A ", "`", "<tool_call>{\"name\":\"x\",\"arguments\":{}}</tool_call>", "`", " B" }, .want = "A `" },
+    };
+    for (cases) |c| {
+        var cs = ContentStream{ .reading = c.reading, .mark = .{ .on = true } };
+        defer cs.deinit(a);
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(a);
+        for (c.tokens) |tok| {
+            try cs.arrive(a, tok);
+            while (try cs.ready(a, false, false)) |r| switch (r) {
+                .opens => return error.UnexpectedThoughtOpen,
+                .step => |st| switch (st.step) {
+                    .send => |bytes| try out.appendSlice(a, bytes),
+                    else => {},
+                },
+            };
+        }
+        while (try cs.ready(a, false, true)) |r| switch (r) {
+            .opens => return error.UnexpectedThoughtOpen,
+            .step => |st| switch (st.step) {
+                .send => |bytes| try out.appendSlice(a, bytes),
+                else => {},
+            },
+        };
+        try out.appendSlice(a, try cs.finish(a, false));
+        try testing.expectEqualStrings(c.want, out.items);
+    }
+}

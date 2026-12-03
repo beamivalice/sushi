@@ -393,8 +393,8 @@ pub const ReplyStream = struct {
 
         if (think_split.closed) {
             const prefix_len = think_tags.firstThoughtPrefixLen(self.cfg.reading, flush_src, opened);
-            const pre_raw = if (prefix_len > ctx.pad_len) flush_src[ctx.pad_len..prefix_len] else "";
-            const pre_body = think_tags.trimLeakedToolMarkup(self.cfg.reading, std.mem.trimEnd(u8, pre_raw, "\n "));
+            const pre_trimmed = think_tags.trimLeakedToolMarkup(self.cfg.reading, std.mem.trimEnd(u8, flush_src[0..prefix_len], "\n "));
+            const pre_body = if (pre_trimmed.len > ctx.pad_len) pre_trimmed[ctx.pad_len..] else "";
             try self.emitContentDeliver(allocator, pre_body);
             try self.emitContentRaw(allocator, try self.content.finish(allocator, true));
 
@@ -423,10 +423,10 @@ pub const ReplyStream = struct {
             if (flush_r.len > 0) try self.closeReasoning(allocator);
             self.content.endPart();
         } else {
-            const raw_tail = flush_src[ctx.pad_len..];
-            const leaked_cut = think_tags.leakedToolMarkupStart(self.cfg.reading, raw_tail) != null;
+            const trimmed_src = think_tags.trimLeakedToolMarkup(self.cfg.reading, flush_src);
+            const leaked_cut = think_tags.leakedToolMarkupStart(self.cfg.reading, flush_src) != null;
             const tail_content = if (!self.content.lead)
-                think_tags.trimLeakedToolMarkup(self.cfg.reading, raw_tail)
+                (if (trimmed_src.len > ctx.pad_len) trimmed_src[ctx.pad_len..] else "")
             else if (think_split.content.len > ctx.pad_len)
                 think_split.content[ctx.pad_len..]
             else
@@ -523,8 +523,8 @@ pub const ReplyStream = struct {
                 const tail = split_src[cut_at..];
 
                 const prefix_len = think_tags.firstThoughtPrefixLen(self.cfg.reading, head, opened);
-                const pre_raw = if (prefix_len > ctx.pad_len) head[ctx.pad_len..prefix_len] else "";
-                const pre_body = think_tags.trimLeakedToolMarkup(self.cfg.reading, std.mem.trimEnd(u8, pre_raw, "\n "));
+                const pre_trimmed = think_tags.trimLeakedToolMarkup(self.cfg.reading, std.mem.trimEnd(u8, head[0..prefix_len], "\n "));
+                const pre_body = if (pre_trimmed.len > ctx.pad_len) pre_trimmed[ctx.pad_len..] else "";
                 try self.emitContentDeliver(allocator, pre_body);
                 try self.emitContentRaw(allocator, try self.content.finish(allocator, true));
 
@@ -2144,5 +2144,135 @@ test "reply_stream Rule 3 (M-54): reversed-key 10 KiB bare JSON buffers cleanly 
         try testing.expect(gs.settled.?.reply == null);
         try testing.expectEqualStrings("stop", gs.finish_reason);
         try testing.expectEqualStrings("{\"command\":\"ls\"}", streamed_content.items);
+    }
+}
+
+test "reply_stream Issue #391: backticked unfinished tool/DSML mentions stream live without dropping content or reasoning" {
+    const a = testing.allocator;
+    const tk_close = reply_tags.Reading.dsml.close();
+
+    const SplitCase = struct {
+        chunks: []const []const u8,
+        want: []const u8,
+    };
+    const cases = [_]SplitCase{
+        .{ .chunks = &.{ "A ", "`", "<tool_call>", "`", " B 끝." }, .want = "A `<tool_call>` B 끝." },
+        .{ .chunks = &.{ "A `", "<tool_call", ">` B 끝." }, .want = "A `<tool_call>` B 끝." },
+        .{ .chunks = &.{ "A ", "`", "<tool_call|>", "`", " B 끝." }, .want = "A `<tool_call|>` B 끝." },
+        .{ .chunks = &.{ "A `", "<", "｜DSML｜", "` B 끝." }, .want = "A `<｜DSML｜` B 끝." },
+        .{ .chunks = &.{ "A ", "`", "</", "｜DSML｜", "`", " B 끝." }, .want = "A `</｜DSML｜` B 끝." },
+    };
+
+    for (cases) |c| {
+        // 1. reasoning_effort = "off" (ungated content stream, DeepSeek-V4.1 Reading.dsml).
+        {
+            var rs = ReplyStream.init(.{
+                .reading = .dsml,
+                .prompt_opened_think = false,
+                .enable_thinking = false,
+                .has_tools = false,
+            });
+            defer rs.deinit(a);
+            const out = try collectStream(&rs, a, null, c.chunks);
+            defer a.free(out.reasoning);
+            defer a.free(out.content);
+            try testing.expectEqualStrings("", out.reasoning);
+            try testing.expectEqualStrings(c.want, out.content);
+        }
+
+        // 2. reasoning_effort = "low" with open thought hitting max_tokens (no </think>):
+        //    must stream reasoning LIVE after the closing backtick (not stall until drainTail).
+        {
+            var rs = ReplyStream.init(.{
+                .reading = .dsml,
+                .prompt_opened_think = true,
+                .enable_thinking = true,
+                .has_tools = false,
+            });
+            defer rs.deinit(a);
+            var live_reasoning = std.ArrayList(u8).empty;
+            defer live_reasoning.deinit(a);
+            for (c.chunks) |ch| {
+                for (try rs.pushChunk(a, null, ch, false)) |ev| switch (ev) {
+                    .reasoning_delta => |d| try live_reasoning.appendSlice(a, d),
+                    else => {},
+                };
+            }
+            // The closing backtick + " B 끝." already settled live before drainTail.
+            try testing.expectEqualStrings(c.want, live_reasoning.items);
+            for (try rs.drainTail(a, null)) |ev| switch (ev) {
+                .reasoning_delta => |d| try live_reasoning.appendSlice(a, d),
+                else => {},
+            };
+            try testing.expectEqualStrings(c.want, live_reasoning.items);
+        }
+
+        // 3. reasoning_effort = "low" with closed thought followed by the same mention in content.
+        {
+            var rs = ReplyStream.init(.{
+                .reading = .dsml,
+                .prompt_opened_think = true,
+                .enable_thinking = true,
+                .has_tools = false,
+            });
+            defer rs.deinit(a);
+            var all_chunks = std.ArrayList([]const u8).empty;
+            defer all_chunks.deinit(a);
+            try all_chunks.appendSlice(a, c.chunks);
+            try all_chunks.append(a, tk_close);
+            try all_chunks.appendSlice(a, c.chunks);
+            const out = try collectStream(&rs, a, null, all_chunks.items);
+            defer a.free(out.reasoning);
+            defer a.free(out.content);
+            try testing.expectEqualStrings(c.want, out.reasoning);
+            try testing.expectEqualStrings(c.want, out.content);
+            try testing.expectEqual(@as(usize, 1), out.closes);
+        }
+
+        // 4. Gated stream (has_tools = true, tools declared, no call parses): opening backtick flushed
+        //    before `<tool_call>` / `<｜DSML｜` triggers ToolHoldScan; settleGated must preserve full line.
+        {
+            const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"noop\",\"parameters\":{\"type\":\"object\"}}}]";
+            var rs = ReplyStream.init(.{
+                .reading = .dsml,
+                .prompt_opened_think = false,
+                .enable_thinking = false,
+                .has_tools = true,
+                .tools_json = tools,
+            });
+            defer rs.deinit(a);
+            const out = try collectStream(&rs, a, null, c.chunks);
+            defer a.free(out.reasoning);
+            defer a.free(out.content);
+            try testing.expectEqualStrings("", out.reasoning);
+            try testing.expectEqualStrings(c.want, out.content);
+        }
+    }
+
+    // 5. Unpaired backtick in ungated content and open thought still cuts at `<tool_call>` identically to non-stream.
+    {
+        var rs_content = ReplyStream.init(.{
+            .reading = .dsml,
+            .prompt_opened_think = false,
+            .enable_thinking = false,
+            .has_tools = false,
+        });
+        defer rs_content.deinit(a);
+        const out_c = try collectStream(&rs_content, a, null, &.{ "A ", "`", "<tool_call>", "{\"name\":\"foo\",\"arguments\":{}}" });
+        defer a.free(out_c.reasoning);
+        defer a.free(out_c.content);
+        try testing.expectEqualStrings("A `", out_c.content);
+
+        var rs_thought = ReplyStream.init(.{
+            .reading = .dsml,
+            .prompt_opened_think = true,
+            .enable_thinking = true,
+            .has_tools = false,
+        });
+        defer rs_thought.deinit(a);
+        const out_t = try collectStream(&rs_thought, a, null, &.{ "A ", "`", "<tool_call>", "{\"name\":\"foo\",\"arguments\":{}}" });
+        defer a.free(out_t.reasoning);
+        defer a.free(out_t.content);
+        try testing.expectEqualStrings("A `", out_t.reasoning);
     }
 }
