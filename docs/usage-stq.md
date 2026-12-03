@@ -168,7 +168,7 @@ Every quantized tensor `<name>` is stored as three tensors:
 - `<name>.suh` (`F16`, `[..., padded_in]`)
 - `<name>.svh` (`F16`, `[..., padded_out]`)
 
-The file's `__metadata__` carries top-level provenance (`format`, `stq_version`, `codebook`, `codebook_table`, `codebook_digest`, `window`, `k`, `tile_order`, `encoder`) plus `stq_tensors` — a JSON object mapping each original tensor name to its exact decode specification (`orig_shape`, `padded_in`, `padded_out`, `n`, `codebook`, `table`, `window`, `tile_order`, `transposed`).
+The file's `__metadata__` carries top-level provenance (`format`, `stq_version`, `codebook`, `codebook_table`, `codebook_digest`, `window`, `k`, `tile_order`, `encoder`) plus `stq_tensors` — a JSON object mapping each original tensor name to its exact decode specification (`orig_shape`, `padded_in`, `padded_out`, `n`, `codebook`, `table`, `window`, `tile_order`, `transposed`). Mixed-codec shards emit `"codebook": "mixed"` (omitting top-level `codebook_table`, `codebook_digest`, and `window`) and widest `"k"`, with exact per-tensor specs in `stq_tensors`.
 
 ## Flag Reference
 

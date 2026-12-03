@@ -172,6 +172,7 @@ pub fn resolveDecodeSpec(rate: format.Rate, cb: format.Codebook, table_name: []c
     } else {
         if (window_opt == null) win = .w15;
     }
+    if (win.bits() < 12 or win.bits() > 16) return error.WindowUnsupported;
     if (table) |tb| {
         if (tb.codebook != cb) return error.CodebookTableMismatch;
         if (!tb.admits(win)) return error.WindowUnsupported;
@@ -851,16 +852,16 @@ fn floatDtypeElemSize(dtype: []const u8) !usize {
 }
 
 fn findHessianEntry(hf: *const OpenedFile, tensor_name: []const u8) !?TensorEntry {
-    if (hf.root.get(tensor_name)) |v| return try TensorEntry.parse(tensor_name, v);
+    if (hf.root.getEntry(tensor_name)) |e| return try TensorEntry.parse(e.key_ptr.*, e.value_ptr.*);
     var buf: [512]u8 = undefined;
     if (std.fmt.bufPrint(&buf, "{s}.H", .{tensor_name})) |k| {
-        if (hf.root.get(k)) |v| return try TensorEntry.parse(k, v);
+        if (hf.root.getEntry(k)) |e| return try TensorEntry.parse(e.key_ptr.*, e.value_ptr.*);
     } else |_| {}
     if (std.mem.endsWith(u8, tensor_name, ".weight")) {
         const base = tensor_name[0 .. tensor_name.len - ".weight".len];
-        if (hf.root.get(base)) |v| return try TensorEntry.parse(base, v);
+        if (hf.root.getEntry(base)) |e| return try TensorEntry.parse(e.key_ptr.*, e.value_ptr.*);
         if (std.fmt.bufPrint(&buf, "{s}.H", .{base})) |k| {
-            if (hf.root.get(k)) |v| return try TensorEntry.parse(k, v);
+            if (hf.root.getEntry(k)) |e| return try TensorEntry.parse(e.key_ptr.*, e.value_ptr.*);
         } else |_| {}
     }
     return null;
@@ -873,14 +874,14 @@ fn findSliceHessianEntry(hf: *const OpenedFile, tensor_name: []const u8, sl: usi
     const fmts = [_][]const u8{ "{s}.{d}", "{s}.{d}.H", "{s}[{d}]", "{s}[{d}].H" };
     inline for (fmts) |fmt_str| {
         if (std.fmt.bufPrint(&buf, fmt_str, .{ tensor_name, sl })) |k| {
-            if (hf.root.get(k)) |v| return try TensorEntry.parse(k, v);
+            if (hf.root.getEntry(k)) |e| return try TensorEntry.parse(e.key_ptr.*, e.value_ptr.*);
         } else |_| {}
     }
     if (std.mem.endsWith(u8, tensor_name, ".weight")) {
         const base = tensor_name[0 .. tensor_name.len - ".weight".len];
         inline for (fmts) |fmt_str| {
             if (std.fmt.bufPrint(&buf, fmt_str, .{ base, sl })) |k| {
-                if (hf.root.get(k)) |v| return try TensorEntry.parse(k, v);
+                if (hf.root.getEntry(k)) |e| return try TensorEntry.parse(e.key_ptr.*, e.value_ptr.*);
             } else |_| {}
         }
     }
@@ -1987,6 +1988,86 @@ test "stq_tensor: parseRuleSpec, parseRecipeJson, and resolveTensorSpec handle m
     const ok_override = try resolveRuleSpec(try parseRuleSpec("*=6:spec1"), .{ .n = 48 }, pair1_base);
     try t.expectEqual(format.Codebook.spec1, ok_override.dec.codebook);
     try t.expectEqual(@as(u32, 96), ok_override.rate.n);
+
+    // Direct resolveDecodeSpec callers cannot bypass the 12..16 window floor.
+    try t.expectError(error.WindowUnsupported, resolveDecodeSpec(.{ .n = 64 }, .mcg, "", .w8));
+    try t.expectError(error.WindowUnsupported, resolveDecodeSpec(.{ .n = 64 }, .mul1, "", .w11));
+    try t.expectError(error.WindowUnsupported, resolveDecodeSpec(.{ .n = 64 }, .spec1, "", .w11));
+    try t.expectError(error.WindowUnsupported, resolveDecodeSpec(.{ .n = 64 }, .std1, "", .w10));
+}
+
+test "stq_tensor: findHessianEntry and findSliceHessianEntry return arena-backed TensorEntry.name" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_abs = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const h_file = try std.fmt.allocPrint(t.allocator, "{s}/hessians.safetensors", .{tmp_abs});
+    defer t.allocator.free(h_file);
+
+    const payload: [16]u8 = @splat(0);
+    const keys = [_][]const u8{
+        "exact_h",
+        "stacked_h.H",
+        "stripped_plain",
+        "stripped_dot.H",
+        "sl_dot.0",
+        "sl_dot_h.1.H",
+        "sl_brk[2]",
+        "sl_brk_h[3].H",
+        "w_dot.0",
+        "w_dot_h.1.H",
+        "w_brk[2]",
+        "w_brk_h[3].H",
+    };
+    {
+        var hw = StqShardWriter.init(t.allocator, "hessians.safetensors", false);
+        defer hw.deinit();
+        for (keys) |k| try hw.add(k, "F32", &.{ 2, 2 }, &payload, false);
+        try hw.flush(io, tmp.dir, "hessians.safetensors", &.{});
+    }
+
+    var hf = try OpenedFile.open(t.allocator, h_file);
+    defer hf.close();
+
+    const clobberStack = struct {
+        fn call() void {
+            var junk: [1024]u8 = @splat(0xAA);
+            std.mem.doNotOptimizeAway(&junk);
+        }
+    }.call;
+
+    const whole_cases = [_][2][]const u8{
+        .{ "exact_h", "exact_h" },
+        .{ "stacked_h", "stacked_h.H" },
+        .{ "stripped_plain.weight", "stripped_plain" },
+        .{ "stripped_dot.weight", "stripped_dot.H" },
+    };
+    for (whole_cases) |c| {
+        const en = (try findHessianEntry(&hf, c[0])).?;
+        @call(.never_inline, clobberStack, .{});
+        try t.expectEqualStrings(c[1], en.name);
+        try t.expectEqual(hf.root.getEntry(c[1]).?.key_ptr.*.ptr, en.name.ptr);
+    }
+
+    const slice_cases = [_]struct { tensor: []const u8, sl: usize, expected: []const u8 }{
+        .{ .tensor = "sl_dot", .sl = 0, .expected = "sl_dot.0" },
+        .{ .tensor = "sl_dot_h", .sl = 1, .expected = "sl_dot_h.1.H" },
+        .{ .tensor = "sl_brk", .sl = 2, .expected = "sl_brk[2]" },
+        .{ .tensor = "sl_brk_h", .sl = 3, .expected = "sl_brk_h[3].H" },
+        .{ .tensor = "w_dot.weight", .sl = 0, .expected = "w_dot.0" },
+        .{ .tensor = "w_dot_h.weight", .sl = 1, .expected = "w_dot_h.1.H" },
+        .{ .tensor = "w_brk.weight", .sl = 2, .expected = "w_brk[2]" },
+        .{ .tensor = "w_brk_h.weight", .sl = 3, .expected = "w_brk_h[3].H" },
+    };
+    for (slice_cases) |c| {
+        const en = (try findSliceHessianEntry(&hf, c.tensor, c.sl)).?;
+        @call(.never_inline, clobberStack, .{});
+        try t.expectEqualStrings(c.expected, en.name);
+        try t.expectEqual(hf.root.getEntry(c.expected).?.key_ptr.*.ptr, en.name.ptr);
+    }
 }
 
 test "stq_tensor: isStqCompanionTensor protects 3D STQ scale arrays from double-quantization" {
