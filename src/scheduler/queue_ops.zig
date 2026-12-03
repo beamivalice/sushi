@@ -1,0 +1,797 @@
+//! Acyclic leaf owning request submission/continuation/completion queues, cleanup &
+//! pass-synchronization primitives, shutdown & gauge snapshots, prompt respelling &
+//! pending admission, slot drain & SSM group teardown eviction, and live KV/token metrics.
+//!
+//! Kept strictly acyclic under `src/scheduler/`: never imports `../scheduler.zig`,
+//! `../server.zig`, `../slot_admission.zig`, `../slot_outcome.zig`, `../vision_queue.zig`,
+//! or architecture modules. Concrete `Scheduler`, `Slot`, and hooks are supplied by
+//! `src/scheduler.zig` via `Deps`.
+const std = @import("std");
+const builtin = @import("builtin");
+const arch_handle = @import("../arch/handle.zig");
+const bills_mlx = @import("../bills_mlx.zig");
+const cooler_side = @import("../cooler_side.zig");
+const log = @import("../log.zig");
+const metrics_mod = @import("../metrics.zig");
+const mlx = @import("../mlx.zig");
+const model_mod = @import("../model.zig");
+const model_registry_mod = @import("../model_registry.zig");
+const prefix_cache_mod = @import("../prefix_cache.zig");
+const trunk = @import("../trunk.zig");
+
+const ModelConfig = model_mod.ModelConfig;
+const LoadedModel = model_registry_mod.LoadedModel;
+
+pub const TO_PREFILL_MAX = 16;
+
+pub const GaugeState = struct {
+    phases: metrics_mod.Phases,
+    busy: bool,
+};
+
+pub fn QueueOpsFor(comptime Deps: type) type {
+    const Scheduler = Deps.Scheduler;
+    const Slot = Deps.Slot;
+    const SubmitParams = Deps.SubmitParams;
+    const AdminCmd = Deps.AdminCmd;
+
+    return struct {
+        /// What one inference pass takes under `queue_mu` for teardown and admin commands.
+        pub const TeardownTake = struct {
+            cleanup_n: usize,
+            abandoned: ?*Slot,
+            admin: ?AdminCmd,
+        };
+
+        /// Submit a new request. Builds a Slot, queues it, returns the handle.
+        /// Blocks if the queue is full (i.e. `in_flight >= queue_cap`). When
+        /// the scheduler is shutting down this returns `error.Shutdown`.
+        pub fn submit(self: *Scheduler, params: SubmitParams) !*Slot {
+            const slot = initSlot(self, params) catch |err| {
+                if (params.vision_embeddings) |ve| orphanVision(self, ve);
+                if (params.deferred_media) |d| d.deinit();
+                return err;
+            };
+            // The slot may own GPU arrays that only the inference thread frees.
+            errdefer abandon(self, slot);
+
+            self.queue_mu.lockUncancelable(self.io);
+            defer self.queue_mu.unlock(self.io);
+
+            while (self.in_flight >= self.queue_cap and !Deps.refusingLocked(self)) {
+                self.submit_cond.waitUncancelable(self.io, &self.queue_mu);
+            }
+            if (Deps.refusingLocked(self)) return error.Shutdown;
+
+            try self.prefilling.ensureUnusedCapacity(self.allocator, self.in_flight + 1);
+            // The stable id the log lines and the `/metrics.json` session rows carry, stamped before the slot becomes
+            // visible to the inference thread; immutable from here.
+            slot.request_id = params.request_id orelse self.takeRequestId();
+            if (comptime builtin.is_test) self.submitted_for_test += 1;
+
+            try self.pending.append(self.allocator, slot);
+            if (comptime builtin.is_test) if (self.end_turn_for_test) |e| if (e.cache_key == params.cache_key) {
+                self.end_turn_for_test = null;
+                slot.max_tokens = @min(slot.max_tokens, e.after);
+                slot.end_turn_at_cap_for_test = true;
+            };
+            self.in_flight += 1;
+            self.queue_cond.broadcast(self.io);
+            return slot;
+        }
+
+        /// Atomically hands `old_slot` (a completed thought-head slot) off to the cleanup queue and
+        /// enqueues its once-only continuation `params` without waiting on `in_flight >= queue_cap`.
+        /// Net change to `in_flight` is zero, preventing queue deadlocks when `queue_cap` requests are
+        /// all in flight while immediately releasing `old_slot`'s GPU state and `live_hold` reservation.
+        pub fn replaceForContinuation(self: *Scheduler, old_slot: *Slot, params: SubmitParams) !*Slot {
+            const cont = initSlot(self, params) catch |err| {
+                if (params.vision_embeddings) |ve| orphanVision(self, ve);
+                if (params.deferred_media) |d| d.deinit();
+                return err;
+            };
+            // The slot may own GPU arrays that only the inference thread frees.
+            errdefer abandon(self, cont);
+
+            self.queue_mu.lockUncancelable(self.io);
+            defer self.queue_mu.unlock(self.io);
+
+            if (Deps.refusingLocked(self)) return error.Shutdown;
+            waitPassesOut(self, &old_slot.in_pass);
+            if (Deps.refusingLocked(self)) return error.Shutdown;
+
+            try self.prefilling.ensureUnusedCapacity(self.allocator, self.in_flight + 1);
+            cont.request_id = params.request_id orelse self.takeRequestId();
+            try self.pending.append(self.allocator, cont);
+            if (comptime builtin.is_test) {
+                self.submitted_for_test += 1;
+                if (self.end_turn_for_test) |e| if (e.cache_key == params.cache_key) {
+                    self.end_turn_for_test = null;
+                    cont.max_tokens = @min(cont.max_tokens, e.after);
+                    cont.end_turn_at_cap_for_test = true;
+                };
+            }
+
+            // Infallible handoff: detach `old_slot`, remove it from active lists, hand over metrics,
+            // and queue it for cleanup on the inference thread while keeping `in_flight` unchanged.
+            old_slot.detached.store(true, .release);
+            var i: usize = 0;
+            while (i < self.pending.items.len) : (i += 1) {
+                if (self.pending.items[i] == old_slot) {
+                    _ = self.pending.orderedRemove(i);
+                    break;
+                }
+            }
+            i = 0;
+            while (i < self.decoding.items.len) : (i += 1) {
+                if (self.decoding.items[i] == old_slot) {
+                    _ = self.decoding.orderedRemove(i);
+                    break;
+                }
+            }
+            Deps.handOver(old_slot);
+            pushCleanupLocked(self, old_slot);
+            self.queue_cond.broadcast(self.io);
+            return cont;
+        }
+
+        pub fn abandon(self: *Scheduler, slot: *Slot) void {
+            self.queue_mu.lockUncancelable(self.io);
+            defer self.queue_mu.unlock(self.io);
+            slot.abandoned_next = self.abandoned;
+            self.abandoned = slot;
+            self.queue_cond.broadcast(self.io);
+        }
+
+        pub fn initSlot(self: *Scheduler, params: SubmitParams) !*Slot {
+            // The table became the slot's with the call (`SubmitParams.mrope_pos`): with no slot made, it is freed here.
+            errdefer if (params.mrope_pos) |table| self.allocator.free(table);
+            if ((params.full_prompt orelse params.prompt_ids).len == 0) return error.EmptyPrompt;
+            const slot_config: *const ModelConfig = params.model.config orelse return error.ModelNotReady;
+            const eff_kv_quant = params.kv_quant_config orelse
+                trunk.KvCacheChoice.resolve(self.kv_quant, slot_config.overrides.kv_quant).config;
+            try Deps.checkKvQuant(slot_config, eff_kv_quant);
+            return Slot.init(self.allocator, self.io, slot_config, params, eff_kv_quant);
+        }
+
+        /// `submit` failed before any slot owned `ve`; only the inference thread may free it. Waits
+        /// for room rather than allocating; a shutting-down scheduler drops it with the process.
+        pub fn orphanVision(self: *Scheduler, ve: mlx.mlx_array) void {
+            self.queue_mu.lockUncancelable(self.io);
+            defer self.queue_mu.unlock(self.io);
+            while (self.orphan_vision_n == Deps.orphan_vision_cap and !Deps.refusingLocked(self)) {
+                self.submit_cond.waitUncancelable(self.io, &self.queue_mu);
+            }
+            if (self.orphan_vision_n == Deps.orphan_vision_cap) return;
+            self.orphan_vision[self.orphan_vision_n] = ve;
+            self.orphan_vision_n += 1;
+            self.queue_cond.broadcast(self.io);
+        }
+
+        /// Hand the slot off to the inference thread for cleanup, and notify any
+        /// submitter waiting for queue space. Must be called once per slot
+        /// returned by `submit`. Safe whether or not the slot finished normally.
+        pub fn complete(self: *Scheduler, slot: *Slot) void {
+            // Distinguish a normal or errored client detach from cancellation: finished or
+            // errored slots set `detached` without touching `cancelled` or `cancelReason()`,
+            // whereas unfinished detaches assign a cancel reason and mark `cancelled` so any
+            // in-flight prefill or decode pass aborts before `waitPassesOut`. Idempotent.
+            slot.out_mu.lockUncancelable(self.io);
+            const ended_cleanly = slot.finished or slot.error_code != null;
+            slot.out_mu.unlock(self.io);
+            slot.detached.store(true, .release);
+            if (!ended_cleanly) {
+                slot.recordCancelReason(if (slot.stop_hit.load(.acquire)) .stop_sequence else .client_cancel);
+                slot.cancelled.store(true, .release);
+            }
+
+            self.queue_mu.lockUncancelable(self.io);
+
+            // Remove from pending (rare — only if conn thread cancels before
+            // prefill) and from decoding (the common case). After this, only the
+            // cleanup queue references the slot, so the next inference-thread
+            // cleanup drain can safely deinit it.
+            var i: usize = 0;
+            while (i < self.pending.items.len) : (i += 1) {
+                if (self.pending.items[i] == slot) {
+                    _ = self.pending.orderedRemove(i);
+                    break;
+                }
+            }
+            // No new pass can take it (cancelled, detached, finished, or errored); wait out
+            // the one that has it. It stays in `decoding` meanwhile, so exclusive admission sees
+            // it until it reaches the cleanup queue, unless a cull already dropped it (`commitsAtCull`).
+            waitPassesOut(self, &slot.in_pass);
+            i = 0;
+            while (i < self.decoding.items.len) : (i += 1) {
+                if (self.decoding.items[i] == slot) {
+                    _ = self.decoding.orderedRemove(i);
+                    break;
+                }
+            }
+
+            pushCleanupLocked(self, slot);
+            if (self.in_flight > 0) self.in_flight -= 1;
+            self.queue_cond.broadcast(self.io); // wake inference thread to drain
+            self.submit_cond.broadcast(self.io); // wake any blocked submitter
+            self.queue_mu.unlock(self.io);
+        }
+
+        /// Appends `slot` to the FIFO cleanup list (queue_mu held).
+        pub fn pushCleanupLocked(self: *Scheduler, slot: *Slot) void {
+            std.debug.assert(slot.cleanup_next == null and self.cleanup_tail != slot);
+            slot.cleanup_next = null;
+            if (self.cleanup_tail) |tail| {
+                tail.cleanup_next = slot;
+            } else {
+                self.cleanup_head = slot;
+            }
+            self.cleanup_tail = slot;
+        }
+
+        /// Pops the oldest slot from the FIFO cleanup list (queue_mu held, or single-threaded teardown).
+        pub fn popCleanupLocked(self: *Scheduler) ?*Slot {
+            const head = self.cleanup_head orelse return null;
+            self.cleanup_head = head.cleanup_next;
+            if (self.cleanup_head == null) self.cleanup_tail = null;
+            head.cleanup_next = null;
+            return head;
+        }
+
+        /// True once both the cleanup list and the abandoned list are empty (queue_mu held).
+        pub fn cleanupSettledLocked(self: *const Scheduler) bool {
+            return self.cleanup_head == null and self.abandoned == null;
+        }
+
+        /// Drains all queued cleanup slots through `drainSlots` in batches of 16 (inference thread / tests).
+        pub fn drainCleanupQueue(self: *Scheduler) void {
+            while (true) {
+                var batch: [16]*Slot = undefined;
+                var n: usize = 0;
+                {
+                    self.queue_mu.lockUncancelable(self.io);
+                    defer self.queue_mu.unlock(self.io);
+                    while (n < batch.len) {
+                        batch[n] = popCleanupLocked(self) orelse break;
+                        n += 1;
+                    }
+                }
+                if (n == 0) return;
+                drainSlots(self, batch[0..n]);
+            }
+        }
+
+        /// Frees every queued cleanup slot directly without running `drainSlots` (test cleanup helper).
+        pub fn deinitCleanupQueueForTest(self: *Scheduler) void {
+            while (popCleanupLocked(self)) |slot| slot.deinit();
+        }
+
+        /// Releases one pass reference on `slot` and wakes any waiter when `in_pass` hits 0.
+        /// Caller must NOT hold `self.queue_mu`.
+        pub fn leavePass(self: *Scheduler, slot: *Slot) void {
+            leavePassBatch(self, &.{slot});
+        }
+
+        /// Releases one pass reference on each slot in `slots` and wakes any waiter when an `in_pass` hits 0.
+        /// Caller must NOT hold `self.queue_mu`.
+        pub fn leavePassBatch(self: *Scheduler, slots: []const *Slot) void {
+            var wake = false;
+            for (slots) |s| {
+                if (s.in_pass.fetchSub(1, .seq_cst) == 1 and self.pass_waiters.load(.seq_cst) > 0) {
+                    wake = true;
+                }
+            }
+            if (wake) {
+                self.queue_mu.lockUncancelable(self.io);
+                self.pass_cond.broadcast(self.io);
+                self.queue_mu.unlock(self.io);
+            }
+        }
+
+        /// Wait out the inference pass that holds a cancelled slot, so its statistics stop changing.
+        /// The tick filters cancelled slots under `queue_mu`, so no new pass can take it afterwards.
+        pub fn quiesce(self: *Scheduler, slot: *Slot) void {
+            std.debug.assert(slot.cancelled.load(.acquire));
+            self.queue_mu.lockUncancelable(self.io);
+            waitPassesOut(self, &slot.in_pass);
+            self.queue_mu.unlock(self.io);
+        }
+
+        /// Called with `sch.queue_mu` held; returns with it held. Registers in `pass_waiters`
+        /// before checking `in_pass` with `.seq_cst` so a concurrent `leavePass` cannot miss waking us.
+        pub fn waitPassesOut(sch: *Scheduler, in_pass: *std.atomic.Value(u32)) void {
+            if (in_pass.load(.acquire) == 0) return;
+            _ = sch.pass_waiters.fetchAdd(1, .seq_cst);
+            defer _ = sch.pass_waiters.fetchSub(1, .seq_cst);
+            while (in_pass.load(.seq_cst) != 0) {
+                sch.pass_cond.waitUncancelable(sch.io, &sch.queue_mu);
+            }
+        }
+
+        /// The first step of a shutdown, one sweep under one lock: from here every new request, load, image encode, unload
+        /// and cache job is refused with `error.Shutdown` (a submitter waiting for room included), every in-flight slot is
+        /// cancelled so its connection thread unblocks and runs its `complete`, and every queued load and encode fails.
+        /// `server.serve` then waits for the connection threads before `deinit`. Frees nothing: the threads own their slots.
+        pub fn beginShutdown(self: *Scheduler) void {
+            self.queue_mu.lockUncancelable(self.io);
+            defer self.queue_mu.unlock(self.io);
+            self.draining = true;
+            for (self.pending.items) |slot| slot.cancelForShutdown();
+            for (self.prefilling.items) |slot| slot.cancelForShutdown();
+            for (self.decoding.items) |slot| slot.cancelForShutdown();
+            Deps.failQueuedWaiters(self);
+            self.submit_cond.broadcast(self.io);
+            self.queue_cond.broadcast(self.io);
+        }
+
+        /// What a shutdown still waits on, for its log line: the requests not yet completed, by id, and the models still
+        /// held, with their holds.
+        pub fn stillHeld(self: *Scheduler, buf: []u8) []const u8 {
+            var w: std.Io.Writer = .fixed(buf);
+            w.writeAll("requests") catch {};
+            {
+                self.queue_mu.lockUncancelable(self.io);
+                defer self.queue_mu.unlock(self.io);
+                for ([_][]const *Slot{ self.pending.items, self.prefilling.items, self.decoding.items }) |list| for (list) |slot| {
+                    w.print(" {d}", .{slot.request_id}) catch {};
+                };
+            }
+            w.writeAll(", models") catch {};
+            self.registry.mutex.lockUncancelable(self.io);
+            defer self.registry.mutex.unlock(self.io);
+            var it = self.registry.entries.valueIterator();
+            while (it.next()) |e| {
+                const n = e.*.refcount.load(.acquire);
+                if (n > 0) w.print(" {s} ({d} holds)", .{ e.*.id, n }) catch {};
+            }
+            return w.buffered();
+        }
+
+        /// Queue counts plus whether the inference loop is actively servicing work (requests, loads, unloads, media),
+        /// read in one hold of `queue_mu` for the adaptive gauge sampler.
+        pub fn gaugeState(self: *Scheduler) GaugeState {
+            self.queue_mu.lockUncancelable(self.io);
+            defer self.queue_mu.unlock(self.io);
+            var prefilling: u64 = 0;
+            // A slot is appended to `decoding` before its prefill pass lets go of it.
+            for (self.prefilling.items) |slot| {
+                if (std.mem.indexOfScalar(*Slot, self.decoding.items, slot) == null) prefilling += 1;
+            }
+            return .{
+                .phases = .{ .pending = self.pending.items.len, .prefilling = prefilling, .decoding = self.decoding.items.len },
+                .busy = !self.parked or self.in_flight > 0 or hasWorkPendingLocked(self),
+            };
+        }
+
+        /// The requests it holds, by where each one is: what the queue gauges publish (`Metrics.setPhases`).
+        pub fn phaseCounts(self: *Scheduler) metrics_mod.Phases {
+            return gaugeState(self).phases;
+        }
+
+        /// Cancel a single in-flight slot by its request_id (user/dashboard cancellation).
+        /// Returns true if a matching slot was found and cancelled, false otherwise.
+        pub fn cancelSlotById(self: *Scheduler, request_id: u64) bool {
+            self.queue_mu.lockUncancelable(self.io);
+            defer self.queue_mu.unlock(self.io);
+            for (self.pending.items) |slot| {
+                if (slot.request_id == request_id) {
+                    slot.cancel();
+                    return true;
+                }
+            }
+            for (self.prefilling.items) |slot| {
+                if (slot.request_id == request_id) {
+                    slot.cancel();
+                    return true;
+                }
+            }
+            for (self.decoding.items) |slot| {
+                if (slot.request_id == request_id) {
+                    slot.cancel();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        pub fn hasActiveDecoders(sch: *Scheduler) bool {
+            sch.queue_mu.lockUncancelable(sch.io);
+            defer sch.queue_mu.unlock(sch.io);
+            for (sch.decoding.items) |s| if (s.joinsTick()) return true;
+            return false;
+        }
+
+        /// Caller holds `queue_mu`.
+        pub fn takeTeardownLocked(sch: *Scheduler, batch: []*Slot) TeardownTake {
+            var n: usize = 0;
+            while (n < batch.len) {
+                batch[n] = popCleanupLocked(sch) orelse break;
+                n += 1;
+            }
+            const abandoned = sch.abandoned;
+            sch.abandoned = null;
+            // A queued slot's generator points into its model's transformer, and its connection released
+            // the model before the job was queued: the job waits until the whole queue is destroyed.
+            const settled = cleanupSettledLocked(sch);
+            return .{
+                .cleanup_n = n,
+                .abandoned = abandoned,
+                .admin = sch.admin.popSettledLocked(settled),
+            };
+        }
+
+        pub fn destroyAbandoned(head: ?*Slot) void {
+            var next = head;
+            while (next) |slot| {
+                next = slot.abandoned_next;
+                const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
+                defer turn.end();
+                slot.deinit();
+            }
+        }
+
+        /// Caller holds `queue_mu`; wakes a submit waiting for room in `orphan_vision`.
+        pub fn takeOrphanedVisionLocked(sch: *Scheduler, out: *[Deps.orphan_vision_cap]mlx.mlx_array) usize {
+            const n = sch.orphan_vision_n;
+            if (n == 0) return 0;
+            @memcpy(out[0..n], sch.orphan_vision[0..n]);
+            sch.orphan_vision_n = 0;
+            sch.submit_cond.broadcast(sch.io);
+            return n;
+        }
+
+        /// Caller holds `queue_mu`. Shared with the wait condition in `inferenceLoop`.
+        pub fn hasWorkPendingLocked(sch: *const Scheduler) bool {
+            // A refused pending slot waits for its connection to complete it, which wakes the loop.
+            return (sch.pending.items.len > 0 and !Deps.refusingLocked(sch)) or
+                sch.decoding.items.len > 0 or
+                sch.prefilling.items.len > 0 or
+                sch.cleanup_head != null or
+                sch.abandoned != null or
+                sch.orphan_vision_n > 0 or
+                sch.admin.len() > 0 or
+                sch.rearm.forced.load(.acquire);
+        }
+
+        /// A waiting request's prompt as the conversation it continues spelled it (`HotPrefixCache.respelledPrompt`).
+        pub fn respellPrompt(slot: *Slot) void {
+            const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
+            respellAgainst(slot, hc, hc.recordsStamp());
+        }
+
+        fn respellAgainst(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, stamp: u64) void {
+            if (slot.respellStamp() == stamp | 1) return;
+            slot.setRespellStamp(stamp | 1);
+            if (slot.keepIds() or slot.skipPrefixCache()) return;
+            if (slot.media_start != null or slot.vision_key != 0 or slot.media_chain.len > 0 or slot.vision_embeddings != null or slot.deferred_media != null or slot.mrope.pos != null) return;
+            const tok = slot.model.tokenizer orelse return;
+            const next = (hc.respelledPrompt(slot.allocator, slot.full_prompt, slot.has_tools, slot.cache.config, tok.speller()) catch return) orelse return;
+            // A longer spelling takes its tokens from `max_tokens` where the request already filled the context, so the
+            // request never asks for more than it was admitted with.
+            if (next.len > slot.full_prompt.len) {
+                const cfg = slot.model.config;
+                var limit: u64 = if (cfg) |c| bills_mlx.getEffectiveContextLength(c) else std.math.maxInt(u64);
+                if (cfg) |c| if (c.max_kv_tokens > 0) {
+                    limit = @min(limit, c.max_kv_tokens);
+                };
+                const over = (@as(u64, next.len) +| slot.max_tokens) -| @max(limit, @as(u64, slot.full_prompt.len) +| slot.max_tokens);
+                if (over >= slot.max_tokens) {
+                    slot.allocator.free(next);
+                    return;
+                }
+                slot.max_tokens -= @intCast(over);
+            }
+            log.debug("[prefix] prompt respelled as its conversation's record: {d} -> {d} tokens req={d}\n", .{ slot.full_prompt.len, next.len, slot.request_id });
+            slot.allocator.free(slot.full_prompt);
+            slot.full_prompt = next;
+            slot.prefill_progress.total.store(next.len, .release);
+        }
+
+        /// `respellPrompt` for the requests admission reads this pass, the records' stamp read once a cache.
+        fn respellPending(sch: *Scheduler) void {
+            var cache: ?*prefix_cache_mod.HotPrefixCache = null;
+            var stamp: u64 = 0;
+            for (sch.pending.items[0..@min(sch.pending.items.len, Deps.cand_max)]) |slot| {
+                const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else continue;
+                if (cache != hc) {
+                    cache = hc;
+                    stamp = hc.recordsStamp();
+                }
+                respellAgainst(slot, hc, stamp);
+            }
+        }
+
+        /// Takes this pass's admits out of `pending` into `prefilling` and returns how many (queue_mu held).
+        pub fn admitPendingLocked(sch: *Scheduler) usize {
+            // Nothing waits: no candidate list to build and no decoding slot to scan.
+            if (sch.pending.items.len == 0 or Deps.refusingLocked(sch)) return 0;
+            // An admitted request takes its ledger lines and reserves its rows in its first unit, which the loop runs next:
+            // until then the caps and the memory below would not see it.
+            for (sch.prefilling.items) |s| if (s.prefillDriver() == null) return 0;
+            respellPending(sch);
+            var planned: [TO_PREFILL_MAX]*Slot = undefined;
+            var refused: [64]*Slot = undefined;
+            const tick = Deps.admitWithinCaps(sch, &planned, &refused);
+            var n_prefill: usize = 0;
+            for (refused[0..tick.refused]) |s| removePendingLocked(sch, s);
+            for (planned[0..tick.admits]) |slot| {
+                removePendingLocked(sch, slot);
+                _ = admitForPrefillLocked(sch, slot);
+                n_prefill += 1;
+            }
+            var queue_line: [192]u8 = undefined;
+            for (sch.pending.items) |held| {
+                if (Deps.queueLogLine(sch, &queue_line, held)) |line| log.info("{s} req={d}\n", .{ line, held.request_id });
+            }
+            return n_prefill;
+        }
+
+        /// The loop's admission step: how many requests left `pending` for `prefilling`.
+        pub fn admitPending(sch: *Scheduler) usize {
+            sch.queue_mu.lockUncancelable(sch.io);
+            defer sch.queue_mu.unlock(sch.io);
+            return admitPendingLocked(sch);
+        }
+
+        /// Removes `slot` from `pending` if it is there (queue_mu held).
+        fn removePendingLocked(sch: *Scheduler, slot: *Slot) void {
+            for (sch.pending.items, 0..) |p, i| if (p == slot) {
+                _ = sch.pending.orderedRemove(i);
+                return;
+            };
+        }
+
+        /// Take `pending[idx]` into this tick's prefill pass (queue_mu held; the caller removes it
+        /// from `pending`).
+        pub fn admitForPrefillLocked(sch: *Scheduler, slot: *Slot) *Slot {
+            var start_line: [64]u8 = undefined;
+            const waited_ns: u64 = @intCast(slot.request_start_ts.untilNow(sch.io, .boot).nanoseconds);
+            if (Deps.queueStartLine(&start_line, slot, waited_ns)) |line| log.info("{s} req={d}\n", .{ line, slot.request_id });
+            _ = slot.beginPrefill();
+            _ = slot.in_pass.fetchAdd(1, .acq_rel);
+            Deps.countHoldLocked(sch, slot);
+            // `submit` reserved room for every in-flight slot.
+            sch.prefilling.appendAssumeCapacity(slot);
+            return slot;
+        }
+
+        /// The prefill pass over `slot` is over, however it ended.
+        pub fn endPrefillPass(sch: *Scheduler, slot: *Slot) void {
+            Deps.closePrefill(slot);
+            sch.queue_mu.lockUncancelable(sch.io);
+            for (sch.prefilling.items, 0..) |s, i| {
+                if (s != slot) continue;
+                _ = sch.prefilling.swapRemove(i);
+                break;
+            }
+            if (slot.in_pass.fetchSub(1, .seq_cst) == 1 and sch.pass_waiters.load(.seq_cst) > 0) {
+                sch.pass_cond.broadcast(sch.io);
+            }
+            sch.queue_mu.unlock(sch.io);
+        }
+
+        /// The cleanup drain's step for one slot the connection thread completed, before its deinit (inference thread).
+        /// Ends drained slots, the inference loop's and every harness's one path: each request's end, its metrics, the slots
+        /// freed, each model's pool brought to rest only then (a slot's deinit returns buffers to it), and the hold released.
+        pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
+            if (slots.len == 0) return;
+            for (slots) |s| Deps.cleanupSlot(sch, s);
+            recordDrained(sch.metrics, slots);
+            const freed = Deps.heldBy(slots);
+            // A slot's config outlives the slot; the drain's models, each once.
+            var models: [16]*const ModelConfig = undefined;
+            var n: usize = 0;
+            var extra: std.ArrayList(*const ModelConfig) = .empty;
+            defer extra.deinit(sch.allocator);
+            var overflow_rest_cfg: ?*const ModelConfig = null;
+            for (slots) |s| if (s.model.config) |c| {
+                const seen = std.mem.indexOfScalar(*const ModelConfig, models[0..n], c) != null or
+                    std.mem.indexOfScalar(*const ModelConfig, extra.items, c) != null;
+                if (!seen) {
+                    if (n < models.len) {
+                        models[n] = c;
+                        n += 1;
+                    } else {
+                        extra.append(sch.allocator, c) catch {
+                            if (overflow_rest_cfg == null and cooler_side.onEngine(c)) {
+                                overflow_rest_cfg = c;
+                            }
+                        };
+                    }
+                }
+            };
+            dropSsmGroupsBeforeDeinit(sch, slots);
+            deinitSlotsReturningPool(slots);
+            for (models[0..n]) |c| Deps.coolerRest(c);
+            for (extra.items) |c| Deps.coolerRest(c);
+            if (overflow_rest_cfg) |c| Deps.coolerRest(c);
+            sch.queue_mu.lockUncancelable(sch.io);
+            defer sch.queue_mu.unlock(sch.io);
+            Deps.releaseHoldLocked(sch, freed);
+        }
+
+        /// Fails and evicts any live decoding slots on `model` whose SSM state was part of a batched
+        /// group whose teardown drop/repack failed, so no request can continue with desynchronized state.
+        pub fn evictFailedSsmGroupSlots(sch: *Scheduler, model: *LoadedModel, err: anyerror) void {
+            evictFailedSsmGroupSlotsWith(sch, model, err, Deps.releaseNativeStateWith);
+        }
+
+        pub fn evictFailedSsmGroupSlotsWith(
+            sch: *Scheduler,
+            model: *LoadedModel,
+            err: anyerror,
+            comptime release_fn: fn (*Slot, []const u8) void,
+        ) void {
+            const err_name = mlx.settledErrorName(err);
+            var evicted: [32]*Slot = undefined;
+            while (true) {
+                var n_evicted: usize = 0;
+                {
+                    sch.queue_mu.lockUncancelable(sch.io);
+                    defer sch.queue_mu.unlock(sch.io);
+                    var i: usize = 0;
+                    while (i < sch.decoding.items.len and n_evicted < evicted.len) {
+                        const live = sch.decoding.items[i];
+                        if (live.model == model and live.ssm_entries != null) {
+                            _ = sch.decoding.orderedRemove(i);
+                            // Hold a pass reference across post-unlock finalization so concurrent
+                            // `Scheduler.complete`/`quiesce` waits in `waitPassesOut` until `markError` lands.
+                            _ = live.in_pass.fetchAdd(1, .seq_cst);
+                            evicted[n_evicted] = live;
+                            n_evicted += 1;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if (n_evicted > 0) {
+                        if (sch.decoding.items.len == 0) sch.resetJoinedGauge();
+                        publishLiveKvResidency(sch);
+                    }
+                }
+                if (n_evicted == 0) break;
+                {
+                    defer leavePassBatch(sch, evicted[0..n_evicted]);
+                    for (evicted[0..n_evicted]) |live| {
+                        log.err("[scheduler] evicting decoding slot after ssm group drop failure ({s}) model={s} req={d}\n", .{ err_name, model.id, live.request_id });
+                        release_fn(live, "ssm group drop failed");
+                        live.markError(err_name);
+                    }
+                    sch.queue_mu.lockUncancelable(sch.io);
+                    publishLiveKvResidency(sch);
+                    sch.queue_mu.unlock(sch.io);
+                }
+            }
+        }
+
+        fn dropSsmGroupsBeforeDeinit(sch: *Scheduler, slots: []const *Slot) void {
+            for (slots) |s| {
+                const entries = s.ssm_entries orelse continue;
+                const h = s.model.handle orelse continue;
+                const turn = arch_handle.turnFor(s.model.handle, s.model.config);
+                defer turn.end();
+                Deps.dropGroup(arch_handle.trunk(h), entries) catch |err| {
+                    log.err("[scheduler] ssm group drop failed on slot teardown ({s}) model={s} req={d}\n", .{ mlx.settledErrorName(err), s.model.id, s.request_id });
+                    evictFailedSsmGroupSlots(sch, s.model, err);
+                };
+            }
+        }
+
+        /// Free finished slots on the inference thread. The request-end clear ran before this, so a
+        /// slot that reserved its whole KV up front parked it in MLX's pool, sized to its own prompt
+        /// (reused by no later request, and the admission bill never counts it back): return it.
+        pub fn deinitSlotsReturningPool(slots: []const *Slot) void {
+            var returns_pool = false;
+            for (slots) |s| {
+                const turn = arch_handle.turnFor(s.model.handle, s.model.config);
+                defer turn.end();
+                // A model on the engine's stream returns nothing to MLX's pool.
+                if (s.model.config) |c| returns_pool = returns_pool or (c.reservesKvCapacity() and !mlx.engine.active);
+                s.deinit();
+            }
+            if (!returns_pool) return;
+            const turn = mlx.engine.turnTo(false);
+            defer turn.end();
+            _ = mlx.mlx_clear_cache();
+        }
+
+        /// Caller holds `queue_mu`; inference thread only (it owns the slots' arrays).
+        /// `prefilling` is the slot mid-prefill, which is not in `decoding` yet.
+        /// The byte total feeds `/props` and is always published; the rows only with a `--metrics` sink.
+        pub fn publishLiveKvResidency(sch: *Scheduler) void {
+            const observe = sch.metrics != null;
+            sch.live_session_count = 0;
+            var bytes: u64 = 0;
+            var current_billed = false;
+            for (sch.prefilling.items) |p| {
+                const b = slotStateBytes(p);
+                bytes += b -| slotDonatedBytes(p);
+                current_billed = current_billed or p.model == sch.current_model;
+                if (observe) recordLiveSession(sch, p, .prefill, b);
+            }
+            for (sch.decoding.items) |s| {
+                const b = slotStateBytes(s);
+                bytes += b -| slotDonatedBytes(s);
+                current_billed = current_billed or s.model == sch.current_model;
+                if (observe) recordLiveSession(sch, s, .decode, b);
+            }
+            // What the current model keeps between requests: a live slot of it bills that (`modelStateBytes`), else it is
+            // here; the conversations it parks beside its running requests are here either way.
+            // Models whose parked seats are accounted in the RAM prefix cache (`seats_ram_enabled`) publish them through
+            // `hot_bytes` instead so `/props` `processKvCacheBytes` (`hot_bytes + resident_live_kv_bytes`) never double-counts.
+            if (sch.current_model) |m| {
+                const seats_in_hot = if (m.prefix_cache) |*hc| hc.seats_ram_enabled else false;
+                if (!seats_in_hot) bytes += if (current_billed) Deps.parkedBesideLive(m) else Deps.parkedStateBytes(m);
+            }
+            sch.resident_live_kv_bytes.store(bytes, .monotonic);
+        }
+
+        fn recordLiveSession(sch: *Scheduler, s: *const Slot, phase: metrics_mod.Session.Phase, state_bytes: u64) void {
+            if (sch.live_session_count == sch.live_sessions.len) return;
+            const prompt: u32 = if (phase == .prefill) @intCast(s.full_prompt.len) else s.prompt_tokens;
+            // A continuation shows as the reply it carries on: its id, tokens, cap and age.
+            const head = s.continuation_of;
+            const generated = s.completion_tokens + if (head) |h| h.completion_tokens else 0;
+            var session = metrics_mod.Session.init(s.model.id, phase, prompt + s.completion_tokens, s.cached_tokens, generated, state_bytes);
+            // sushi extensions over the upstream row: the stable submit sequence, the
+            // request's own output cap, and its age — measured from the immutable
+            // arrival anchor `Slot.init` stamped, re-derived at every publish so a
+            // long tick never leaves a stale age behind.
+            session.request_id = if (head) |h| h.request_id else s.request_id;
+            session.max_tokens = s.max_tokens + if (head) |h| h.completion_tokens else 0;
+            const own_ns: u64 = @intCast(s.request_start_ts.untilNow(sch.io, .boot).nanoseconds);
+            const age_ns = own_ns + if (head) |h| h.age_ns else 0;
+            session.elapsed_seconds = @as(f64, @floatFromInt(age_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s));
+            session.entry_id = s.restored_entry;
+            if (phase == .prefill) session.prefill = .{
+                .total = @intCast(@min(s.full_prompt.len, std.math.maxInt(u32))),
+                .cache = s.prefill_progress.cache.load(.monotonic),
+                .processed = s.prefill_progress.processed.load(.monotonic),
+                .time_ms = s.prefill_progress.elapsed_ms.load(.monotonic),
+            };
+            sch.live_sessions[sch.live_session_count] = session;
+            sch.live_session_count += 1;
+        }
+
+        /// GPU bytes the slot's own state holds: its KV layers, the hybrid's recurrent entries and the
+        /// ring restore points it holds. A restored share whose buffer the hot cache still owns is billed
+        /// to that entry (`shared_view`), not here.
+        pub fn slotStateBytes(s: *const Slot) u64 {
+            var bytes = s.cache.residentBytes();
+            bytes += Deps.requestBytes(s);
+            if (s.legacy_gen) |*gen| {
+                if (gen.dflash_ctx) |*ctx| bytes += ctx.cache.residentBytes();
+            }
+            if (s.ssm_entries) |ents| for (ents) |*e| {
+                bytes += trunk.ssmEntryBytes(e);
+            };
+            return bytes + s.ring_cps.bytes() + Deps.modelStateBytes(s);
+        }
+
+        /// The part of `slotStateBytes` that the hot-cache bytes already bill: a donated checkout's buffers, which its
+        /// model's cache counts.
+        fn slotDonatedBytes(s: *const Slot) u64 {
+            const hc = if (s.model.prefix_cache) |*h| h else return 0;
+            return hc.donatedBytes(@intFromPtr(s));
+        }
+
+        /// Advances the live-token gauge by what each slot generated since it was last published. The gauge is the sum of
+        /// those steps, so a request's end (counted into the totals on another thread, at another time) never moves it.
+        /// Called on the inference thread only, over every slot that may have generated since the last call.
+        pub fn publishLiveTokens(metrics: ?*metrics_mod.Metrics, slots: anytype) void {
+            const m = metrics orelse return;
+            var step: u64 = 0;
+            for (slots) |s| {
+                step += s.completion_tokens -| s.live_published;
+                s.live_published = @max(s.live_published, s.completion_tokens);
+            }
+            if (step > 0) m.generation_tokens_live.set(m.generation_tokens_live.load() + step);
+        }
+
+        /// The cleanup drain's request counts and the last of the drained slots' tokens: a reply cut by a stop sequence
+        /// enters the totals here, and the loop may park next, so the gauge follows now.
+        pub fn recordDrained(metrics: ?*metrics_mod.Metrics, drained: anytype) void {
+            for (drained) |s| Deps.recordSlotCleanup(metrics, s);
+            publishLiveTokens(metrics, drained);
+        }
+    };
+}
