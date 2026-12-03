@@ -519,15 +519,38 @@ fn readInputParts(allocator: std.mem.Allocator, pi: *ParsedInput, parts: []const
             pi.n_images += 1;
             const dec = sink.decoder orelse continue;
             if (pi.n_images > chat_mod.MAX_REQUEST_IMAGES or pi.media_fault != null) continue;
+            const detail_val: ?std.json.Value = part.object.get("detail") orelse blk: {
+                const url_val = part.object.get("image_url") orelse break :blk null;
+                break :blk if (url_val == .object) url_val.object.get("detail") else null;
+            };
+            const detail: chat_mod.ImageDetail = if (detail_val) |dv| switch (dv) {
+                .null => .auto,
+                .string => |s| if (std.mem.eql(u8, s, "auto"))
+                    .auto
+                else if (std.mem.eql(u8, s, "low"))
+                    .low
+                else if (std.mem.eql(u8, s, "high"))
+                    .high
+                else {
+                    pi.media_fault = .{ .item = sink.item, .reason = "detail must be \"low\", \"high\", or \"auto\"" };
+                    continue;
+                },
+                else => {
+                    pi.media_fault = .{ .item = sink.item, .reason = "detail must be \"low\", \"high\", or \"auto\"" };
+                    continue;
+                },
+            } else .auto;
             const url: ?[]const u8 = if (part.object.get("image_url")) |url_val| switch (url_val) {
                 .string => |u| u,
                 .object => |io| if (io.get("url")) |u| (if (u == .string) u.string else null) else null,
                 else => null,
             } else null;
+            const before_len = image_list.items.len;
             const reason = if (url) |u| dec(allocator, &image_list, u, sink.vp) else "the part carries no image_url";
             if (reason) |r| {
                 pi.media_fault = .{ .item = sink.item, .reason = r };
             } else {
+                for (image_list.items[before_len..]) |*img| img.detail = detail;
                 try placed.append(allocator, .{ .at = text_parts.len(), .kind = .image });
             }
         } else if (std.mem.eql(u8, pt, "input_audio")) {
@@ -1103,6 +1126,40 @@ test "parseInput places input_image parts wherever they appear, tool outputs inc
     try std.testing.expectEqualStrings("shot:", msgs[2].content);
     try std.testing.expectEqual(@as(usize, 1), msgs[2].images.?.len);
     try std.testing.expectEqualSlices(chat_mod.MediaPart, &.{.{ .at = 5, .kind = .image }}, msgs[2].media_parts.?);
+}
+
+test "parseInput parses input_image detail (low/high/auto) and rejects invalid values" {
+    const allocator = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\[{"role":"user","content":[
+        \\  {"type":"input_image","image_url":"data:image/png;base64,AAAA","detail":"low"},
+        \\  {"type":"input_image","image_url":{"url":"data:image/png;base64,AAAA","detail":"high"}},
+        \\  {"type":"input_image","image_url":"data:image/png;base64,AAAA"}
+        \\]}]
+    , .{});
+    defer parsed.deinit();
+    var pi = try parseInput(allocator, parsed.value, null, null, testAcceptingDecoder, .{});
+    defer pi.deinit();
+    try std.testing.expect(pi.media_fault == null);
+    const imgs = pi.messages.items[0].images.?;
+    try std.testing.expectEqual(@as(usize, 3), imgs.len);
+    try std.testing.expectEqual(chat_mod.ImageDetail.low, imgs[0].detail);
+    try std.testing.expectEqual(chat_mod.ImageDetail.high, imgs[1].detail);
+    try std.testing.expectEqual(chat_mod.ImageDetail.auto, imgs[2].detail);
+
+    for ([_][]const u8{
+        \\[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA","detail":"ultra"}]}]
+        ,
+        \\[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA","detail":42}]}]
+        ,
+    }) |bad_body| {
+        var bad = try std.json.parseFromSlice(std.json.Value, allocator, bad_body, .{});
+        defer bad.deinit();
+        var bad_pi = try parseInput(allocator, bad.value, null, null, testAcceptingDecoder, .{});
+        defer bad_pi.deinit();
+        const fault = bad_pi.media_fault orelse return error.ExpectedDetailFault;
+        try std.testing.expect(std.mem.indexOf(u8, fault.reason, "detail") != null);
+    }
 }
 
 test "parseInput names the input item of an image it could not decode" {

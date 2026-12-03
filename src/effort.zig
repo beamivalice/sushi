@@ -871,7 +871,7 @@ test "every served model type offers the effort arms it always did" {
         .{ .model_type = "glm5_next", .arms = "low:=low medium:->high high:=high xhigh:->max max:=max ", .section = "glm5_next" },
         .{ .model_type = "mimo_v2", .arms = "off on ", .section = null },
         .{ .model_type = "hy_v4_flash", .arms = "off low:cap2048:=high medium:cap16384:=high high:=high xhigh:=max max:=max minimal:cap2048:=high on:=high ", .section = "hy_v4_flash" },
-        .{ .model_type = "step5_vl", .arms = "low:=low medium:=medium high:=high xhigh:->high max:->high ", .section = "step5_vl" },
+        .{ .model_type = "step5_vl", .arms = "low:=low medium:=medium high:=high xhigh:=xhigh max:=max ", .section = "step5_vl" },
     }) |c| {
         const arms = effortArms(c.model_type) orelse continue;
         const text = try armsText(testing.allocator, arms);

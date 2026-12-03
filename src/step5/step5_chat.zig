@@ -12,21 +12,89 @@ pub const fixtures = @import("step5_fixtures.zig");
 pub const pretokenizer = @import("../text/tokenizer_deepseek.zig").face;
 
 /// The 400 body of a request that thinks off, which Step-5's original template cannot do (it always opens `<think>`).
-pub const think_off_refusal = "Step-5 supports thinking low, medium, high; thinking off is not supported by its original template.";
+pub const think_off_refusal = "Step-5 supports thinking low, medium, high, xhigh, max; thinking off is not supported by its original template.";
 
-/// Step-5's template has no thinking-off switch (`Reasoning: low|medium|high`, default `high`).
-/// `xhigh` and `max` fold to `high`, with a notice.
-pub const effort: eff.Offer = .{ .table = eff.makeSpec("step5_vl", "Step-5", &.{ .low, .medium, .high }, &.{}, false, .{ .default = .high, .rows = .{
+/// Step-5's template has no thinking-off switch (`Reasoning: low|medium|high|xhigh|max`, default `high`).
+pub const effort: eff.Offer = .{ .table = eff.makeSpec("step5_vl", "Step-5", &.{ .low, .medium, .high, .xhigh, .max }, &.{}, false, .{ .default = .high, .rows = .{
     .{ .offered = false },
     .{ .offered = true, .sends = .{ .word = .low } },
     .{ .offered = true, .sends = .{ .word = .medium } },
     .{ .offered = true, .sends = .{ .word = .high } },
-    .{ .offered = false, .sends = .{ .word = .high }, .fold_to = .high },
-    .{ .offered = false, .sends = .{ .word = .high }, .fold_to = .high },
+    .{ .offered = true, .sends = .{ .word = .xhigh } },
+    .{ .offered = true, .sends = .{ .word = .max } },
 } }) };
 
 /// The release's `chat_template.jinja`, unmodified.
 pub const release_template = fixtures.chat_template;
+
+/// Rewrites Step-5's `item.type == 'image'` branch in the parsed template AST so `item.type == 'video'`
+/// emits `<im_patch>` identically, supporting unmodified upstream checkpoints on disk at any spacing.
+/// Returns null when the template already compares `'video'` or has no single `<im_patch>` image branch.
+pub fn videoTemplate(allocator: std.mem.Allocator, tpl: []const u8) !?[]u8 {
+    const engine = @import("../template/template.zig");
+    const ast = engine.ast;
+    var diag: engine.Diagnostic = .{};
+    var t = engine.Template.compile(allocator, tpl, &diag) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer t.deinit();
+    if (t.facts.compares("video")) return null;
+    var found: ?ast.Branch = null;
+    var count: usize = 0;
+    findImageBranch(t.body, &found, &count);
+    if (count != 1) return null;
+    const src = t.src;
+    const b = found.?;
+    return try std.mem.concat(allocator, u8, &.{
+        src[0..b.open_end],
+        " or item.type == 'video' ",
+        src[b.open_end..],
+    });
+}
+
+fn findImageBranch(nodes: []const @import("../template/template.zig").ast.Node, found: *?@import("../template/template.zig").ast.Branch, count: *usize) void {
+    for (nodes) |n| switch (n.kind) {
+        .if_ => |f| {
+            for (f.branches) |br| {
+                if (isItemTypeImage(br.test_) and bodyEmitsImPatch(br.body)) {
+                    found.* = br;
+                    count.* += 1;
+                }
+                findImageBranch(br.body, found, count);
+            }
+            findImageBranch(f.else_, found, count);
+        },
+        .for_ => |f| {
+            findImageBranch(f.body, found, count);
+            findImageBranch(f.else_, found, count);
+        },
+        .set_block => |sb| findImageBranch(sb.body, found, count),
+        .macro => |m| findImageBranch(m.body, found, count),
+        .call_block => |cb| findImageBranch(cb.caller.body, found, count),
+        .filter_block => |fb| findImageBranch(fb.body, found, count),
+        .generation => |g| findImageBranch(g, found, count),
+        else => {},
+    };
+}
+
+fn isItemTypeImage(e: *const @import("../template/template.zig").ast.Expr) bool {
+    if (e.kind != .compare) return false;
+    const c = e.kind.compare;
+    if (c.ops.len != 1 or c.ops[0].op != .eq) return false;
+    if (c.first.kind != .getattr) return false;
+    const ga = c.first.kind.getattr;
+    if (ga.obj.kind != .name or !std.mem.eql(u8, ga.obj.kind.name, "item") or !std.mem.eql(u8, ga.name, "type")) return false;
+    const rhs = c.ops[0].expr;
+    return rhs.kind == .string and std.mem.eql(u8, rhs.kind.string, "image");
+}
+
+fn bodyEmitsImPatch(nodes: []const @import("../template/template.zig").ast.Node) bool {
+    for (nodes) |n| {
+        if (n.kind == .data and std.mem.eql(u8, n.kind.data, "<im_patch>")) return true;
+    }
+    return false;
+}
 
 const release_bos = "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>";
 const release_eos = "<|im_end|>";
@@ -45,7 +113,7 @@ fn releaseConfig(a: std.mem.Allocator, preserve_thinking: ?bool) !@import("../ch
     return config;
 }
 
-test "Step-5's built-in effort table: no off, low/medium/high offered, xhigh and max fold to high" {
+test "Step-5's built-in effort table: no off, low/medium/high/xhigh/max offered natively" {
     const testing = std.testing;
     const spec = effort.table;
     const t = spec.table;
@@ -57,23 +125,18 @@ test "Step-5's built-in effort table: no off, low/medium/high offered, xhigh and
     try testing.expectEqualDeep(eff.Row{ .offered = true, .sends = .{ .word = .low } }, t.row(.low));
     try testing.expectEqualDeep(eff.Row{ .offered = true, .sends = .{ .word = .medium } }, t.row(.medium));
     try testing.expectEqualDeep(eff.Row{ .offered = true, .sends = .{ .word = .high } }, t.row(.high));
-    try testing.expectEqualDeep(eff.Row{ .offered = false, .sends = .{ .word = .high }, .fold_to = .high }, t.row(.xhigh));
-    try testing.expectEqualDeep(eff.Row{ .offered = false, .sends = .{ .word = .high }, .fold_to = .high }, t.row(.max));
+    try testing.expectEqualDeep(eff.Row{ .offered = true, .sends = .{ .word = .xhigh } }, t.row(.xhigh));
+    try testing.expectEqualDeep(eff.Row{ .offered = true, .sends = .{ .word = .max } }, t.row(.max));
+    try testing.expect(std.mem.indexOf(u8, think_off_refusal, "low, medium, high, xhigh, max") != null);
 
     const arms = t.offeredArms();
     try testing.expectEqual(@as(usize, 5), arms.len);
     try testing.expect(eff.resolve(arms.slice(), .off) == null);
-    for ([_]eff.Effort{ .low, .medium, .high }) |w| {
+    for ([_]eff.Effort{ .low, .medium, .high, .xhigh, .max }) |w| {
         const picked = eff.resolve(arms.slice(), w).?;
         try testing.expectEqual(w, picked.arm.effort);
         try testing.expectEqualDeep(eff.Sends{ .word = w }, picked.arm.sends);
         try testing.expect(picked.rerouted_from == null);
-    }
-    for ([_]eff.Effort{ .xhigh, .max }) |w| {
-        const picked = eff.resolve(arms.slice(), w).?;
-        try testing.expectEqual(eff.Effort.high, picked.arm.effort);
-        try testing.expectEqualDeep(eff.Sends{ .word = .high }, picked.arm.sends);
-        try testing.expectEqual(@as(?eff.Effort, w), picked.rerouted_from);
     }
 }
 
@@ -118,13 +181,15 @@ test "Step-5's template renders reasoning_effort headers, preserve_thinking, too
     var config = try releaseConfig(a, null);
     defer config.dropCompiled();
 
-    // 1. reasoning_effort: omitted -> high, explicit low/medium/high.
+    // 1. reasoning_effort: omitted -> high, explicit low/medium/high/xhigh/max.
     const hi_msgs = [_]chat.Message{.{ .role = "user", .content = "hi" }};
     for ([_]struct { sends: ?[]const u8, word: []const u8 }{
         .{ .sends = null, .word = "high" },
         .{ .sends = "low", .word = "low" },
         .{ .sends = "medium", .word = "medium" },
         .{ .sends = "high", .word = "high" },
+        .{ .sends = "xhigh", .word = "xhigh" },
+        .{ .sends = "max", .word = "max" },
     }) |c| {
         const got = try chat.renderChatTemplate(a, &hi_msgs, &config, null, null, true, c.sends, false);
         defer a.free(got);
@@ -200,12 +265,19 @@ test "Step-5's template renders reasoning_effort headers, preserve_thinking, too
     defer a.free(active_out);
     try std.testing.expect(std.mem.indexOf(u8, active_out, "<|im_start|>assistant\n<think>need tool</think><tool_call>") != null);
 
-    // 3. Multimodal user message: `<im_patch>` rendered at exact `media_parts` offsets.
+    // 3. Multimodal user message: `<im_patch>` rendered at exact `media_parts` offsets (images and videos).
     const parts = [_]chat.MediaPart{ .{ .at = 0, .kind = .image }, .{ .at = 8, .kind = .image } };
     const mm_msgs = [_]chat.Message{.{ .role = "user", .content = "Compare these", .media_parts = &parts }};
     const mm_out = try chat.renderChatTemplate(a, &mm_msgs, &config, null, null, true, "high", false);
     defer a.free(mm_out);
     try std.testing.expect(std.mem.indexOf(u8, mm_out, "<|im_start|>user\n<im_patch>Compare <im_patch>these<|im_end|>\n") != null);
+
+    const vid_parts = [_]chat.MediaPart{ .{ .at = 0, .kind = .image }, .{ .at = 4, .kind = .video } };
+    const vid_msgs = [_]chat.Message{.{ .role = "user", .content = "See clip", .media_parts = &vid_parts }};
+    const vid_out = try chat.renderChatTemplate(a, &vid_msgs, &config, null, null, true, "max", false);
+    defer a.free(vid_out);
+    try std.testing.expect(std.mem.indexOf(u8, vid_out, "Reasoning: max\n\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, vid_out, "<|im_start|>user\n<im_patch>See <im_patch>clip<|im_end|>\n") != null);
 }
 
 test "Step-5's template renders all 10 HF transformers reference cases byte-identically" {

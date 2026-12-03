@@ -8,7 +8,7 @@ Commands:
                       (a local model name or a HuggingFace "org/repo")
                       --think <value>: GLM low|high|max (default high);
                       Hy4 off|high|max;
-                      Step-5 low|medium|high;
+                      Step-5 low|medium|high|xhigh|max;
                       Qwen off|low|medium|xhigh; MiMo off, or any
                       other level as on.
                       /think <effort> changes it in the chat;

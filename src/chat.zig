@@ -20,6 +20,9 @@ pub const ToolCall = struct {
     arguments: []const u8, // JSON string
 };
 
+/// Client-requested image detail level (`image_url.detail` / `input_image.detail`).
+pub const ImageDetail = enum { auto, low, high };
+
 /// Raw image pixel data for vision encoder (float32, CHW format).
 pub const ImageData = struct {
     pixels: []const u8, // Gemma: CHW float32 [3*H*W*4]. Qwen: merge-order patches [N*1536*4].
@@ -33,6 +36,8 @@ pub const ImageData = struct {
     /// `pixels` is still the encoded file (JPEG/PNG/WebP) and `width`/`height`/`grid_*` are the plan the
     /// processor will reach; the tower's turn decodes it, so a request holds the compressed bytes only.
     undecoded: bool = false,
+    /// Client-requested detail level (`"low"` skips Step-5 local sub-crops; `"high"` / `"auto"` use full tiling).
+    detail: ImageDetail = .auto,
 };
 
 /// Per-request image preprocessing selector, derived from the loaded model's
@@ -442,6 +447,8 @@ const ProbeMemo = struct {
 /// A chat template compiled, with the late-system form its arch edits in (`arch_chat.lateSystemTemplate`).
 pub const Compiled = struct {
     main: Tpl,
+    source: []const u8,
+    main_text: ?[]const u8,
     late_system: ?Tpl,
     late_text: ?[]const u8,
     /// `assistantTurnRenders` of a load's compile, in `turns_arena`; empty for a compile no config keeps.
@@ -456,9 +463,13 @@ pub const Compiled = struct {
         c.turns = .{ .turns = &.{}, .outside = &.{} };
         c.turns_arena = null;
         c.dialect = null;
-        c.main = try Tpl.init(allocator, text, at_load);
+        c.source = text;
+        c.main_text = if (model_type) |m| try arch_chat.videoTemplate(m, allocator, text) else null;
+        errdefer if (c.main_text) |t| allocator.free(t);
+        const effective_text = c.main_text orelse text;
+        c.main = try Tpl.init(allocator, effective_text, at_load);
         errdefer c.main.deinit();
-        c.late_text = if (model_type) |m| try arch_chat.lateSystemTemplate(m, allocator, text) else null;
+        c.late_text = if (model_type) |m| try arch_chat.lateSystemTemplate(m, allocator, effective_text) else null;
         errdefer if (c.late_text) |t| allocator.free(t);
         c.late_system = if (c.late_text) |t| try Tpl.init(allocator, t, at_load) else null;
         return c;
@@ -466,12 +477,13 @@ pub const Compiled = struct {
 
     /// Whether this is `text`'s compile: the same bytes, not a copy, so a template swapped in later is not.
     fn compiledFrom(self: *const Compiled, text: []const u8) bool {
-        return self.main.text.ptr == text.ptr and self.main.text.len == text.len;
+        return self.source.ptr == text.ptr and self.source.len == text.len;
     }
 
     fn deinit(self: *Compiled, allocator: std.mem.Allocator) void {
         if (self.turns_arena) |*a| a.deinit();
         self.main.deinit();
+        if (self.main_text) |t| allocator.free(t);
         if (self.late_system) |*l| l.deinit();
         if (self.late_text) |t| allocator.free(t);
         allocator.destroy(self);

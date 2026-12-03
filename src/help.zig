@@ -548,6 +548,6 @@ test "the arch gate order and the packs' product names make the refusal lists" {
         packs.served_list,
     );
     try std.testing.expectEqualStrings("qwen4_exp, mimo_v2, glm5_next, deepseek_v41, hy_v4_flash or step5_vl", packs.served_types_or);
-    try std.testing.expectEqualStrings("GLM low|high|max, Hy4 off|high|max, Step-5 low|medium|high, Qwen off|low|medium|xhigh, MiMo off or any level (on)", think_values);
+    try std.testing.expectEqualStrings("GLM low|high|max, Hy4 off|high|max, Step-5 low|medium|high|xhigh|max, Qwen off|low|medium|xhigh, MiMo off or any level (on)", think_values);
     try std.testing.expectEqualStrings("run, pull, list, launch, kld, bench, convert, repack, memory-bill, update, or serve", known_commands);
 }

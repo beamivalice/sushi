@@ -1,0 +1,358 @@
+#import <AVFoundation/AVFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
+#import <Foundation/Foundation.h>
+#include <errno.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+enum {
+    SUSHI_VIDEO_OK = 0,
+    SUSHI_VIDEO_ERR_INVALID = -1,
+    SUSHI_VIDEO_ERR_TOO_MANY_FRAMES = -2,
+    SUSHI_VIDEO_ERR_FRAME_TOO_LARGE = -3,
+    SUSHI_VIDEO_ERR_PIXEL_BUDGET = -4,
+    SUSHI_VIDEO_ERR_DECODE = -5,
+    SUSHI_VIDEO_ERR_OOM = -6,
+};
+
+typedef struct {
+    uint8_t *rgb;
+    uint32_t width;
+    uint32_t height;
+    uint32_t count;
+    double duration_sec;
+    int32_t status;
+} SushiVideoFrames;
+
+static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static CGImageRef copy_frame_sync(AVAssetImageGenerator *gen, CMTime t, int64_t timeout_sec) {
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block CGImageRef result = NULL;
+    [gen generateCGImageAsynchronouslyForTime:t
+                            completionHandler:^(CGImageRef _Nullable image, CMTime actualTime, NSError *_Nullable error) {
+                                (void)actualTime;
+                                (void)error;
+                                if (image) result = CGImageRetain(image);
+                                dispatch_semaphore_signal(sem);
+                            }];
+    long timed_out = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, timeout_sec * NSEC_PER_SEC));
+    if (timed_out != 0) {
+        [gen cancelAllCGImageGeneration];
+        // Wait briefly for the cancelled handler to finish before returning.
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC));
+        if (result) {
+            CGImageRelease(result);
+            result = NULL;
+        }
+    }
+    return result;
+}
+
+int32_t sushi_extract_video_frames(
+    const uint8_t *data,
+    size_t data_len,
+    const char *ext,
+    double requested_fps,
+    uint32_t max_frames,
+    uint32_t default_max_frames,
+    uint32_t max_edge,
+    uint64_t max_frame_pixels,
+    uint64_t max_total_pixels,
+    SushiVideoFrames *out
+) {
+    if (!out) return SUSHI_VIDEO_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    if (!data || data_len == 0 || !ext || max_frames == 0 || max_edge == 0 || max_frame_pixels == 0 || max_total_pixels == 0) {
+        out->status = SUSHI_VIDEO_ERR_INVALID;
+        return SUSHI_VIDEO_ERR_INVALID;
+    }
+
+    // Strict extension allowlist (matches accepted data:video/* MIME types).
+    if (strcmp(ext, ".mp4") != 0 && strcmp(ext, ".mov") != 0 && strcmp(ext, ".mkv") != 0) {
+        out->status = SUSHI_VIDEO_ERR_INVALID;
+        return SUSHI_VIDEO_ERR_INVALID;
+    }
+
+    @autoreleasepool {
+        NSString *tmpDir = NSTemporaryDirectory();
+        if (!tmpDir || tmpDir.length == 0) tmpDir = @"/tmp";
+        NSString *tmpl = [tmpDir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"sushi-vid-XXXXXX%s", ext]];
+        const char *tmpl_c = [tmpl fileSystemRepresentation];
+        if (!tmpl_c) {
+            out->status = SUSHI_VIDEO_ERR_DECODE;
+            return SUSHI_VIDEO_ERR_DECODE;
+        }
+
+        size_t tmpl_len = strlen(tmpl_c);
+        char *tmp_path = (char *)malloc(tmpl_len + 1);
+        if (!tmp_path) {
+            out->status = SUSHI_VIDEO_ERR_OOM;
+            return SUSHI_VIDEO_ERR_OOM;
+        }
+        memcpy(tmp_path, tmpl_c, tmpl_len + 1);
+
+        int fd = mkstemps(tmp_path, (int)strlen(ext));
+        if (fd < 0) {
+            free(tmp_path);
+            out->status = SUSHI_VIDEO_ERR_DECODE;
+            return SUSHI_VIDEO_ERR_DECODE;
+        }
+
+        int write_ok = write_all_fd(fd, data, data_len);
+        close(fd);
+        if (write_ok != 0) {
+            unlink(tmp_path);
+            free(tmp_path);
+            out->status = SUSHI_VIDEO_ERR_DECODE;
+            return SUSHI_VIDEO_ERR_DECODE;
+        }
+
+        int32_t rc = SUSHI_VIDEO_ERR_DECODE;
+        @try {
+            NSURL *fileURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path]];
+            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL
+                                                    options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @YES}];
+            if (!asset) {
+                rc = SUSHI_VIDEO_ERR_DECODE;
+                return rc;
+            }
+
+            // Load video tracks with a bounded timeout so corrupt containers never hang.
+            dispatch_semaphore_t track_sem = dispatch_semaphore_create(0);
+            __block NSArray<AVAssetTrack *> *video_tracks = nil;
+            [asset loadTracksWithMediaType:AVMediaTypeVideo
+                         completionHandler:^(NSArray<AVAssetTrack *> *_Nullable tracks, NSError *_Nullable error) {
+                             (void)error;
+                             video_tracks = tracks;
+                             dispatch_semaphore_signal(track_sem);
+                         }];
+            if (dispatch_semaphore_wait(track_sem, dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_SEC)) != 0 ||
+                !video_tracks || video_tracks.count == 0) {
+                rc = SUSHI_VIDEO_ERR_DECODE;
+                return rc;
+            }
+
+            AVAssetTrack *track = video_tracks[0];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            CMTime dur = asset.duration;
+            CGSize nat = track.naturalSize;
+            CGAffineTransform xform = track.preferredTransform;
+#pragma clang diagnostic pop
+
+            CGRect oriented = CGRectApplyAffineTransform(CGRectMake(0.0, 0.0, nat.width, nat.height), xform);
+            double rw = fabs(oriented.size.width);
+            double rh = fabs(oriented.size.height);
+            if (!isfinite(rw) || !isfinite(rh) || rw < 1.0 || rh < 1.0) {
+                rc = SUSHI_VIDEO_ERR_DECODE;
+                return rc;
+            }
+            if (rw > (double)max_edge || rh > (double)max_edge) {
+                rc = SUSHI_VIDEO_ERR_FRAME_TOO_LARGE;
+                return rc;
+            }
+            uint32_t track_w = (uint32_t)llround(rw);
+            uint32_t track_h = (uint32_t)llround(rh);
+            if (track_w == 0 || track_h == 0 || track_w > max_edge || track_h > max_edge ||
+                (uint64_t)track_w * (uint64_t)track_h > max_frame_pixels) {
+                rc = SUSHI_VIDEO_ERR_FRAME_TOO_LARGE;
+                return rc;
+            }
+
+            double duration_sec = (CMTIME_IS_NUMERIC(dur) && dur.timescale > 0) ? CMTimeGetSeconds(dur) : 0.0;
+            if (!isfinite(duration_sec) || duration_sec < 0.0) duration_sec = 0.0;
+
+            uint32_t target = 1;
+            if (requested_fps > 0.0 && isfinite(requested_fps)) {
+                if (duration_sec > 0.0) {
+                    double desired = ceil(duration_sec * requested_fps);
+                    if (desired < 1.0) desired = 1.0;
+                    target = (desired >= (double)max_frames) ? max_frames : (uint32_t)desired;
+                }
+            } else {
+                uint32_t def_cap = (default_max_frames > 0 && default_max_frames < max_frames) ? default_max_frames : max_frames;
+                if (duration_sec > 0.0) {
+                    double desired = ceil(duration_sec * 1.0);
+                    if (desired < 1.0) desired = 1.0;
+                    target = (desired >= (double)def_cap) ? def_cap : (uint32_t)desired;
+                }
+            }
+
+            uint64_t frame_px = (uint64_t)track_w * (uint64_t)track_h;
+            if (frame_px > max_total_pixels) {
+                rc = SUSHI_VIDEO_ERR_PIXEL_BUDGET;
+                return rc;
+            }
+            uint64_t max_by_budget = max_total_pixels / frame_px;
+            if ((uint64_t)target > max_by_budget) target = (uint32_t)max_by_budget;
+            if (target == 0) {
+                rc = SUSHI_VIDEO_ERR_PIXEL_BUDGET;
+                return rc;
+            }
+
+            AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+            gen.appliesPreferredTrackTransform = YES;
+            gen.requestedTimeToleranceBefore = kCMTimeZero;
+            gen.requestedTimeToleranceAfter = kCMTimeZero;
+
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+            if (!cs) {
+                rc = SUSHI_VIDEO_ERR_OOM;
+                return rc;
+            }
+
+            uint8_t *rgb_all = NULL;
+            uint8_t *rgba_scratch = NULL;
+            uint32_t out_w = 0;
+            uint32_t out_h = 0;
+            uint32_t extracted = 0;
+            size_t frame_rgb_bytes = 0;
+
+            for (uint32_t i = 0; i < target; i++) {
+                double t_sec = (duration_sec > 0.0) ? (duration_sec * ((double)i + 0.5) / (double)target) : 0.0;
+                CMTime req_time = CMTimeMakeWithSeconds(t_sec, 600);
+                CGImageRef cg = copy_frame_sync(gen, req_time, 10);
+                if (!cg) {
+                    // Sparse keyframes or edge timestamp: retry once with relaxed tolerance.
+                    gen.requestedTimeToleranceBefore = kCMTimePositiveInfinity;
+                    gen.requestedTimeToleranceAfter = kCMTimePositiveInfinity;
+                    cg = copy_frame_sync(gen, req_time, 10);
+                    gen.requestedTimeToleranceBefore = kCMTimeZero;
+                    gen.requestedTimeToleranceAfter = kCMTimeZero;
+                }
+                if (!cg) continue;
+
+                size_t cw = CGImageGetWidth(cg);
+                size_t ch = CGImageGetHeight(cg);
+                if (cw == 0 || ch == 0 || cw > max_edge || ch > max_edge ||
+                    (uint64_t)cw * (uint64_t)ch > max_frame_pixels) {
+                    CGImageRelease(cg);
+                    if (extracted == 0) {
+                        CGColorSpaceRelease(cs);
+                        free(rgb_all);
+                        free(rgba_scratch);
+                        rc = SUSHI_VIDEO_ERR_FRAME_TOO_LARGE;
+                        return rc;
+                    }
+                    continue;
+                }
+
+                if (extracted == 0) {
+                    out_w = (uint32_t)cw;
+                    out_h = (uint32_t)ch;
+                    uint64_t actual_px = (uint64_t)out_w * (uint64_t)out_h;
+                    if (actual_px * (uint64_t)target > max_total_pixels) {
+                        uint64_t cap_n = max_total_pixels / actual_px;
+                        if (cap_n == 0) {
+                            CGImageRelease(cg);
+                            CGColorSpaceRelease(cs);
+                            rc = SUSHI_VIDEO_ERR_PIXEL_BUDGET;
+                            return rc;
+                        }
+                        target = (uint32_t)cap_n;
+                    }
+                    uint64_t total_rgb = actual_px * 3ULL * (uint64_t)target;
+                    uint64_t scratch_rgba = actual_px * 4ULL;
+                    if (total_rgb > SIZE_MAX || scratch_rgba > SIZE_MAX) {
+                        CGImageRelease(cg);
+                        CGColorSpaceRelease(cs);
+                        rc = SUSHI_VIDEO_ERR_OOM;
+                        return rc;
+                    }
+                    frame_rgb_bytes = (size_t)(actual_px * 3ULL);
+                    rgb_all = (uint8_t *)malloc((size_t)total_rgb);
+                    rgba_scratch = (uint8_t *)malloc((size_t)scratch_rgba);
+                    if (!rgb_all || !rgba_scratch) {
+                        CGImageRelease(cg);
+                        CGColorSpaceRelease(cs);
+                        free(rgb_all);
+                        free(rgba_scratch);
+                        rc = SUSHI_VIDEO_ERR_OOM;
+                        return rc;
+                    }
+                }
+
+                // Clear scratch to opaque white (matches stb alpha compositing onto white).
+                memset(rgba_scratch, 255, (size_t)out_w * (size_t)out_h * 4U);
+                CGContextRef ctx = CGBitmapContextCreate(
+                    rgba_scratch,
+                    out_w,
+                    out_h,
+                    8,
+                    (size_t)out_w * 4U,
+                    cs,
+                    kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+                );
+                if (!ctx) {
+                    CGImageRelease(cg);
+                    continue;
+                }
+                CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+                CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)out_w, (CGFloat)out_h), cg);
+                CGContextRelease(ctx);
+                CGImageRelease(cg);
+
+                uint8_t *dst = rgb_all + (size_t)extracted * frame_rgb_bytes;
+                size_t n_px = (size_t)out_w * (size_t)out_h;
+                for (size_t p = 0; p < n_px; p++) {
+                    dst[p * 3 + 0] = rgba_scratch[p * 4 + 0];
+                    dst[p * 3 + 1] = rgba_scratch[p * 4 + 1];
+                    dst[p * 3 + 2] = rgba_scratch[p * 4 + 2];
+                }
+                extracted += 1;
+            }
+
+            CGColorSpaceRelease(cs);
+            free(rgba_scratch);
+
+            if (extracted == 0) {
+                free(rgb_all);
+                rc = SUSHI_VIDEO_ERR_DECODE;
+                return rc;
+            }
+
+            out->rgb = rgb_all;
+            out->width = out_w;
+            out->height = out_h;
+            out->count = extracted;
+            out->duration_sec = duration_sec;
+            out->status = SUSHI_VIDEO_OK;
+            rc = SUSHI_VIDEO_OK;
+            return rc;
+        } @finally {
+            unlink(tmp_path);
+            free(tmp_path);
+            if (rc != SUSHI_VIDEO_OK) {
+                out->status = rc;
+            }
+        }
+    }
+}
+
+void sushi_free_video_frames(SushiVideoFrames *frames) {
+    if (!frames) return;
+    free(frames->rgb);
+    frames->rgb = NULL;
+    frames->width = 0;
+    frames->height = 0;
+    frames->count = 0;
+}

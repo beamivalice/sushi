@@ -113,6 +113,7 @@ pub fn build(b: *std.Build) void {
     mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
     mod.addCSourceFile(.{ .file = b.path("lib/dflash_cache_space.c"), .flags = &.{"-O2"} });
     mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
+    addVideoFrames(b, mod);
     mod.addIncludePath(b.path("lib"));
 
     // The staged MLX library path must precede Homebrew's.
@@ -231,6 +232,7 @@ pub fn build(b: *std.Build) void {
             host_mod.addImport("stb", stb_mod);
             host_mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
             host_mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
+            addVideoFrames(b, host_mod);
             host_mod.addIncludePath(b.path("lib"));
             host_mod.addImport("webp", webp_mod);
             addTpShim(b, host_mod, target, optimize, strip, macos_sdk);
@@ -658,6 +660,13 @@ fn linkApple(module: *std.Build.Module, macos_sdk_frameworks: ?[]const u8) void 
     module.linkFramework("IOSurface", .{});
 }
 
+fn addVideoFrames(b: *std.Build, module: *std.Build.Module) void {
+    module.addCSourceFile(.{ .file = b.path("lib/video_frames.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
+    module.linkFramework("AVFoundation", .{});
+    module.linkFramework("CoreMedia", .{});
+    module.linkFramework("CoreGraphics", .{});
+}
+
 /// Tests split out of `cooler_load_fault_test.zig` into `cooler-load-fault-mlx` (sibling step `cooler-load-fault-pool`
 /// excludes this exact slice so every test runs once and new tests land automatically in the pool sibling).
 const cooler_load_fault_mlx_tests = [_]TestRef{
@@ -822,8 +831,8 @@ const test_domains = [_]TestDomain{
         },
     },
     .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 10, .run_gib = 2, .weight = 14, .folders = &.{"scheduler"}, .files = &.{
-        "arm_trial", "degenerate", "dflash",         "dflash_round", "drafter_round", "forward_diag", "generate",    "group_sched",        "hc_prefill",   "kv_cache",
-        "kv_quant",  "mtp",        "mtp_plan",       "mtp_policy",   "mtp_round",     "mtp_tick",     "prefill_job", "prefill_plan",       "restore_dump", "row_store",
+        "arm_trial", "degenerate",     "dflash",         "dflash_round", "drafter_round", "forward_diag", "generate",    "group_sched",        "hc_prefill",   "kv_cache",
+        "kv_quant",  "mtp",            "mtp_plan",       "mtp_policy",   "mtp_round",     "mtp_tick",     "prefill_job", "prefill_plan",       "restore_dump", "row_store",
         "sampler",   "scheduler_test", "slot_admission", "slot_outcome", "spec_commit",   "spec_types",   "ssm_cache",   "trunk_helpers_test", "trunk_stq",    "trunk_test",
     } },
     // `tests` is the `load` domain's root: its own test only names the files `test-load` reaches.
@@ -1308,6 +1317,7 @@ fn makeMlxTestModule(
     m.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
     m.addCSourceFile(.{ .file = b.path("lib/dflash_cache_space.c"), .flags = &.{"-O2"} });
     m.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
+    addVideoFrames(b, m);
     m.addIncludePath(b.path("lib"));
     m.linkSystemLibrary("c++", .{});
     addMlxLib(b, m);
