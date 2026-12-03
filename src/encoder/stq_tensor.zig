@@ -267,11 +267,26 @@ const StqTensorMeta = struct {
     transposed: bool = true,
 
     fn decodeSpec(self: *const StqTensorMeta) !format.Decode {
+        const rate: format.Rate = .{ .n = self.n };
         const tid: ?u8 = if (self.table_name.len > 0) blk: {
             const tb = codebook_tables.lookup(self.table_name) orelse return error.Exl3CodebookTableUnknown;
+            if (tb.codebook != self.codebook) return error.Exl3CodebookTableCodebookMismatch;
+            if (!tb.admits(self.window)) return error.Exl3CodebookTableWindowMismatch;
+            if (tb.row(rate) == null) return error.Exl3CodebookTableRateMissing;
             break :blk codebook_tables.index(tb);
         } else null;
-        return .{ .codebook = self.codebook, .window = self.window, .table = tid };
+        const dec: format.Decode = .{ .codebook = self.codebook, .window = self.window, .table = tid };
+        switch (self.codebook) {
+            .spec1, .std1 => {
+                if (tid == null) return error.Exl3CodebookTableUnknown;
+                if (dec.hashMask(rate) == null) return error.Exl3CodebookTableRateMissing;
+            },
+            .pair1 => {
+                if (self.codebook.pair(rate) == null) return error.Exl3CodebookTableRateMissing;
+            },
+            .mcg, .mul1, .alpha => {},
+        }
+        return dec;
     }
 
     fn parse(v: std.json.Value) !StqTensorMeta {
@@ -288,7 +303,11 @@ const StqTensorMeta = struct {
         if (sh != .array or (sh.array.items.len != 2 and sh.array.items.len != 3)) return error.BadStqMetadata;
         if (pin != .integer or pout != .integer or nv != .integer or wv != .integer) return error.BadStqMetadata;
         if (cbv != .string or tov != .string or trv != .bool) return error.BadStqMetadata;
-        if (pin.integer <= 0 or pout.integer <= 0 or nv.integer <= 0) return error.BadStqMetadata;
+        const padded_in = std.math.cast(usize, pin.integer) orelse return error.BadStqMetadata;
+        const padded_out = std.math.cast(usize, pout.integer) orelse return error.BadStqMetadata;
+        const n = std.math.cast(u32, nv.integer) orelse return error.BadStqMetadata;
+        if (padded_in == 0 or padded_out == 0) return error.BadStqMetadata;
+        if (n % 2 != 0 or n < format.Rate.min_n or n > format.Rate.max_n) return error.BadStqMetadata;
         const cb = format.Codebook.fromName(cbv.string) orelse return error.BadStqMetadata;
         const win = format.Window.fromBits(wv.integer) orelse return error.BadStqMetadata;
         const to: format.TileOrder = if (std.mem.eql(u8, tov.string, "pair_major"))
@@ -304,9 +323,9 @@ const StqTensorMeta = struct {
         }
         var m = StqTensorMeta{
             .orig_rank = sh.array.items.len,
-            .padded_in = @intCast(pin.integer),
-            .padded_out = @intCast(pout.integer),
-            .n = @intCast(nv.integer),
+            .padded_in = padded_in,
+            .padded_out = padded_out,
+            .n = n,
             .codebook = cb,
             .table_name = table_name,
             .window = win,
@@ -315,7 +334,7 @@ const StqTensorMeta = struct {
         };
         for (sh.array.items, 0..) |d, i| {
             if (d != .integer or d.integer <= 0) return error.BadStqMetadata;
-            m.orig_shape[i] = @intCast(d.integer);
+            m.orig_shape[i] = std.math.cast(usize, d.integer) orelse return error.BadStqMetadata;
         }
         const is3d = m.orig_rank == 3;
         const d0 = if (is3d) m.orig_shape[1] else m.orig_shape[0];
@@ -324,7 +343,6 @@ const StqTensorMeta = struct {
         const orig_in = if (m.transposed) d1 else d0;
         if (m.padded_in % format.HAD_DIM != 0 or m.padded_out % format.HAD_DIM != 0) return error.BadStqMetadata;
         if (orig_in > m.padded_in or orig_out > m.padded_out) return error.BadStqMetadata;
-        if (m.n % 2 != 0 or m.n < format.Rate.min_n or m.n > format.Rate.max_n) return error.BadStqMetadata;
         return m;
     }
 };
@@ -406,18 +424,22 @@ const StqShardWriter = struct {
 
 fn decodeFloatToF32(dtype: []const u8, raw: []align(8) const u8, dst: []f32) !void {
     if (std.mem.eql(u8, dtype, "F32")) {
+        if (raw.len % @sizeOf(f32) != 0) return error.ShapeMismatch;
         const src: []const f32 = std.mem.bytesAsSlice(f32, raw);
         if (src.len != dst.len) return error.ShapeMismatch;
         @memcpy(dst, src);
     } else if (std.mem.eql(u8, dtype, "BF16")) {
+        if (raw.len % @sizeOf(u16) != 0) return error.ShapeMismatch;
         const src: []const u16 = std.mem.bytesAsSlice(u16, raw);
         if (src.len != dst.len) return error.ShapeMismatch;
         try source.decodeBf16ToF32(src, dst);
     } else if (std.mem.eql(u8, dtype, "F16")) {
+        if (raw.len % @sizeOf(u16) != 0) return error.ShapeMismatch;
         const src: []const u16 = std.mem.bytesAsSlice(u16, raw);
         if (src.len != dst.len) return error.ShapeMismatch;
         for (dst, src) |*o, bits| o.* = format.f16BitsToF32(bits);
     } else if (std.mem.eql(u8, dtype, "F64")) {
+        if (raw.len % @sizeOf(f64) != 0) return error.ShapeMismatch;
         const src: []const f64 = std.mem.bytesAsSlice(f64, raw);
         if (src.len != dst.len) return error.ShapeMismatch;
         for (dst, src) |*o, v| o.* = @floatCast(v);
@@ -926,6 +948,9 @@ fn dequantizeOneFile(
         defer allocator.free(svh_bytes);
         summary.bytes_before += t_bytes.len + suh_bytes.len + svh_bytes.len;
 
+        if (t_bytes.len % @sizeOf(u16) != 0 or suh_bytes.len % @sizeOf(u16) != 0 or svh_bytes.len % @sizeOf(u16) != 0) {
+            return error.ShapeMismatch;
+        }
         const t_u16: []const u16 = std.mem.bytesAsSlice(u16, t_bytes);
         const suh_u16: []const u16 = std.mem.bytesAsSlice(u16, suh_bytes);
         const svh_u16: []const u16 = std.mem.bytesAsSlice(u16, svh_bytes);
@@ -936,14 +961,21 @@ fn dequantizeOneFile(
         const d1: usize = if (is3d) meta.orig_shape[2] else meta.orig_shape[1];
         const orig_out: usize = if (meta.transposed) d0 else d1;
         const orig_in: usize = if (meta.transposed) d1 else d0;
-        const per_t = (meta.padded_in / 16) * (meta.padded_out / 16) * meta.n;
-        if (t_u16.len != slices * per_t or suh_u16.len != slices * meta.padded_in or svh_u16.len != slices * meta.padded_out) {
+        const tiles_grid = std.math.mul(usize, meta.padded_in / 16, meta.padded_out / 16) catch return error.ShapeMismatch;
+        const per_t = std.math.mul(usize, tiles_grid, meta.n) catch return error.ShapeMismatch;
+        const total_t = std.math.mul(usize, slices, per_t) catch return error.ShapeMismatch;
+        const total_suh = std.math.mul(usize, slices, meta.padded_in) catch return error.ShapeMismatch;
+        const total_svh = std.math.mul(usize, slices, meta.padded_out) catch return error.ShapeMismatch;
+        if (t_u16.len != total_t or suh_u16.len != total_suh or svh_u16.len != total_svh) {
             return error.ShapeMismatch;
         }
 
-        const recon_pad = try allocator.alloc(f32, meta.padded_in * meta.padded_out);
+        const pad_elems = std.math.mul(usize, meta.padded_in, meta.padded_out) catch return error.ShapeMismatch;
+        const orig_slice_elems = std.math.mul(usize, orig_in, orig_out) catch return error.ShapeMismatch;
+        const full_elems = std.math.mul(usize, slices, orig_slice_elems) catch return error.ShapeMismatch;
+        const recon_pad = try allocator.alloc(f32, pad_elems);
         defer allocator.free(recon_pad);
-        const full_f32 = try allocator.alloc(f32, slices * orig_in * orig_out);
+        const full_f32 = try allocator.alloc(f32, full_elems);
         defer allocator.free(full_f32);
 
         for (0..slices) |sl| {
@@ -1036,29 +1068,40 @@ fn verifyOneFile(
         const svh_bytes = try stq.readBytes(allocator, svh_en);
         defer allocator.free(svh_bytes);
 
+        if (t_bytes.len % @sizeOf(u16) != 0 or suh_bytes.len % @sizeOf(u16) != 0 or svh_bytes.len % @sizeOf(u16) != 0) {
+            return error.ShapeMismatch;
+        }
+        const t_u16: []const u16 = std.mem.bytesAsSlice(u16, t_bytes);
+        const suh_u16: []const u16 = std.mem.bytesAsSlice(u16, suh_bytes);
+        const svh_u16: []const u16 = std.mem.bytesAsSlice(u16, svh_bytes);
+
         const is3d = meta.orig_rank == 3;
         const slices: usize = if (is3d) meta.orig_shape[0] else 1;
         const d0: usize = if (is3d) meta.orig_shape[1] else meta.orig_shape[0];
         const d1: usize = if (is3d) meta.orig_shape[2] else meta.orig_shape[1];
         const orig_out: usize = if (meta.transposed) d0 else d1;
         const orig_in: usize = if (meta.transposed) d1 else d0;
-        const per_t = (meta.padded_in / 16) * (meta.padded_out / 16) * meta.n;
+        const tiles_grid = std.math.mul(usize, meta.padded_in / 16, meta.padded_out / 16) catch return error.ShapeMismatch;
+        const per_t = std.math.mul(usize, tiles_grid, meta.n) catch return error.ShapeMismatch;
+        const total_t = std.math.mul(usize, slices, per_t) catch return error.ShapeMismatch;
+        const total_suh = std.math.mul(usize, slices, meta.padded_in) catch return error.ShapeMismatch;
+        const total_svh = std.math.mul(usize, slices, meta.padded_out) catch return error.ShapeMismatch;
+        if (t_u16.len != total_t or suh_u16.len != total_suh or svh_u16.len != total_svh) {
+            return error.ShapeMismatch;
+        }
 
-        const src_f32 = try allocator.alloc(f32, slices * orig_in * orig_out);
+        const pad_elems = std.math.mul(usize, meta.padded_in, meta.padded_out) catch return error.ShapeMismatch;
+        const orig_slice_elems = std.math.mul(usize, orig_in, orig_out) catch return error.ShapeMismatch;
+        const full_elems = std.math.mul(usize, slices, orig_slice_elems) catch return error.ShapeMismatch;
+
+        const src_f32 = try allocator.alloc(f32, full_elems);
         defer allocator.free(src_f32);
         try decodeFloatToF32(src_en.dtype, src_bytes, src_f32);
 
-        const recon_pad = try allocator.alloc(f32, meta.padded_in * meta.padded_out);
+        const recon_pad = try allocator.alloc(f32, pad_elems);
         defer allocator.free(recon_pad);
-        const recon_f32 = try allocator.alloc(f32, slices * orig_in * orig_out);
+        const recon_f32 = try allocator.alloc(f32, full_elems);
         defer allocator.free(recon_f32);
-
-        const t_u16: []const u16 = std.mem.bytesAsSlice(u16, t_bytes);
-        const suh_u16: []const u16 = std.mem.bytesAsSlice(u16, suh_bytes);
-        const svh_u16: []const u16 = std.mem.bytesAsSlice(u16, svh_bytes);
-        if (t_u16.len != slices * per_t or suh_u16.len != slices * meta.padded_in or svh_u16.len != slices * meta.padded_out) {
-            return error.ShapeMismatch;
-        }
 
         for (0..slices) |sl| {
             try decodeMatrix(
@@ -1386,4 +1429,48 @@ test "stq_tensor: quantize (pair_major + pack), verify, and dequantize round-tri
         .stq_path = stq_h_path,
     }, null, null);
     try t.expect(std.math.isFinite(hvsum.weighted_nmse) and hvsum.weighted_nmse < 0.012);
+}
+
+test "R2L-07: StqTensorMeta.parse and decodeSpec reject invalid codebook, table, rate, and overflowing n" {
+    const t = std.testing;
+    const decode_bad = [_][]const u8{
+        // 1. spec1 without table
+        \\{"orig_shape":[128,128],"padded_in":128,"padded_out":128,"n":64,"codebook":"spec1","window":16,"tile_order":"pack","transposed":true}
+        ,
+        // 2. std1 with n=96 (table only covers n=24..64)
+        \\{"orig_shape":[128,128],"padded_in":128,"padded_out":128,"n":96,"codebook":"std1","table":"std1","window":15,"tile_order":"pack","transposed":true}
+        ,
+        // 3. pair1 with n=96 (PAIR1 only covers n=24..64)
+        \\{"orig_shape":[128,128],"padded_in":128,"padded_out":128,"n":96,"codebook":"pair1","table":"pair1-w16-v1","window":16,"tile_order":"pack","transposed":true}
+        ,
+        // 4. spec1 paired with std1 table (codebook mismatch)
+        \\{"orig_shape":[128,128],"padded_in":128,"padded_out":128,"n":64,"codebook":"spec1","table":"std1","window":16,"tile_order":"pack","transposed":true}
+        ,
+        // 5. pair1 with n=16 and no table
+        \\{"orig_shape":[128,128],"padded_in":128,"padded_out":128,"n":16,"codebook":"pair1","window":16,"tile_order":"pack","transposed":true}
+        ,
+        // 6. pair1 table with wrong window (w15 instead of w16)
+        \\{"orig_shape":[128,128],"padded_in":128,"padded_out":128,"n":64,"codebook":"pair1","table":"pair1-w16-v1","window":15,"tile_order":"pack","transposed":true}
+        ,
+    };
+    for (decode_bad) |json| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
+        defer parsed.deinit();
+        const meta = try StqTensorMeta.parse(parsed.value);
+        try t.expect(if (meta.decodeSpec()) |_| false else |_| true);
+    }
+
+    // Overflowing `n` (> maxInt(u32)) must return error.BadStqMetadata instead of @intCast panic.
+    const overflow_n =
+        \\{"orig_shape":[128,128],"padded_in":128,"padded_out":128,"n":1099511627776,"codebook":"spec1","table":"spec1-w16","window":16,"tile_order":"pack","transposed":true}
+    ;
+    const parsed_ovf = try std.json.parseFromSlice(std.json.Value, t.allocator, overflow_n, .{});
+    defer parsed_ovf.deinit();
+    try t.expectError(error.BadStqMetadata, StqTensorMeta.parse(parsed_ovf.value));
+
+    // Odd byte length in decodeFloatToF32 must return ShapeMismatch instead of bytesAsSlice panic.
+    var odd_buf align(8) = [_]u8{ 0, 1, 2 };
+    var dst_f32: [1]f32 = undefined;
+    try t.expectError(error.ShapeMismatch, decodeFloatToF32("BF16", &odd_buf, &dst_f32));
+    try t.expectError(error.ShapeMismatch, decodeFloatToF32("F32", &odd_buf, &dst_f32));
 }

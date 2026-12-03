@@ -163,8 +163,19 @@ pub fn mediaBill(config: *const model.ModelConfig, worst: u64, input_bytes: u64,
 /// its pixel bound at an extreme aspect, where a side's floor of one cell outweighs it.
 pub fn imagePastPlan(config: *const model.ModelConfig, images: []const chat.ImageData) ?usize {
     if (mediaBill(config, 0, 0, 0) == null) return null;
-    const most = maxImagePatches(preproc(config));
-    for (images, 0..) |img, i| if (@as(u64, img.grid_h) * img.grid_w > most) return i;
+    const vp = preproc(config);
+    const most = maxImagePatches(vp);
+    const most_rows = maxImageRows(vp);
+    const tag = ofConfig(config);
+    for (images, 0..) |img, i| {
+        if (@as(u64, img.grid_h) * img.grid_w > most) return i;
+        if (most_rows > 0) {
+            const rows: usize = if (tag) |t_val| switch (t_val) {
+                inline else => |t| if (comptime @hasDecl(M(t), "plannedImageRows")) M(t).plannedImageRows(vp, img) else imageRows(config, vp.merge, img.grid_h, img.grid_w),
+            } else imageRows(config, vp.merge, img.grid_h, img.grid_w);
+            if (rows > most_rows) return i;
+        }
+    }
     return null;
 }
 

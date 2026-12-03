@@ -209,6 +209,23 @@ pub fn maxImageRows(vp: chat.VisionPreproc) usize {
     return @as(usize, plan.numPatches()) * step5_vision.Tower.rowsOf(crop_g, crop_g) + step5_vision.Tower.rowsOf(base_g, base_g);
 }
 
+pub fn plannedImageRows(vp: chat.VisionPreproc, im: chat.ImageData) usize {
+    const side = squareSide(vp);
+    const cs = cropSide(vp);
+    if (side == 0 or cs == 0 or vp.patch == 0) return 0;
+    const base_g: u32 = side / vp.patch;
+    const crop_g: u32 = cs / vp.patch;
+    const plan = planPatchesWithDetail(im.width, im.height, side, cs, im.detail);
+    return @as(usize, plan.numPatches()) * step5_vision.Tower.rowsOf(crop_g, crop_g) + step5_vision.Tower.rowsOf(base_g, base_g);
+}
+
+fn maxPatchesFor(image_size: u32, crop_side: u32) u64 {
+    if (image_size == 0 or crop_side == 0 or max_image_size <= image_size) return 0;
+    const cs: u64 = crop_side;
+    const axis = @as(u64, max_image_size) / cs + @intFromBool(5 * (@as(u64, max_image_size) % cs) > cs);
+    return axis * axis;
+}
+
 pub fn imageRows(_: u32, grid_h: u32, grid_w: u32) usize {
     return step5_vision.Tower.rowsOf(grid_h, grid_w);
 }
@@ -248,13 +265,15 @@ pub fn normalizeChw(
     const plan = planPatchesWithDetail(src_w, src_h, dst_w, if (cs > 0) cs else dst_w, .low);
     var padded_owned: ?[]u8 = null;
     defer if (padded_owned) |buf| allocator.free(buf);
+    var cur_w: u32 = src_w;
+    var cur_h: u32 = src_h;
     const padded: []const u8 = if (plan.needs_square_pad) blk: {
         const p = try squarePadRgb(allocator, rgb, src_h, src_w);
-        padded_owned = p;
-        break :blk p;
+        padded_owned = p.pixels;
+        cur_w = p.side;
+        cur_h = p.side;
+        break :blk p.pixels;
     } else rgb;
-    const cur_w: u32 = if (plan.needs_square_pad) @max(src_w, src_h) else src_w;
-    const cur_h: u32 = if (plan.needs_square_pad) @max(src_w, src_h) else src_h;
 
     const ov_rgb = try buildOverviewRgb(allocator, padded, cur_h, cur_w, plan, dst_w);
     defer allocator.free(ov_rgb);
@@ -326,14 +345,15 @@ pub fn planPatchesWithDetail(src_w: u32, src_h: u32, image_size: u32, crop_side:
 
     const short_s = @min(w, h);
     const long_s = @max(w, h);
-    const window_u64: u64 = if (long_s <= image_size)
+    var window_u64: u64 = if (long_s <= image_size)
         (if (2 * long_s > 3 * short_s) short_s else 0)
     else if (long_s > 4 * short_s)
         @min(short_s, crop_side)
     else
         crop_side;
 
-    if (window_u64 == 0) {
+    const max_patches = maxPatchesFor(image_size, crop_side);
+    if (window_u64 == 0 or max_patches == 0) {
         return .{
             .needs_square_pad = needs_square_pad,
             .global_w = @intCast(w),
@@ -346,6 +366,11 @@ pub fn planPatchesWithDetail(src_w: u32, src_h: u32, image_size: u32, crop_side:
         };
     }
 
+    if (window_u64 < crop_side) {
+        const min_win = std.math.divCeil(u64, 5 * long_s, 5 * max_patches + 1) catch crop_side;
+        if (min_win > window_u64) window_u64 = @min(@as(u64, crop_side), min_win);
+    }
+
     const cw: u64 = if (w >= window_u64)
         window_u64 * (w / window_u64 + @intFromBool(5 * (w % window_u64) > window_u64))
     else
@@ -356,6 +381,7 @@ pub fn planPatchesWithDetail(src_w: u32, src_h: u32, image_size: u32, crop_side:
         h;
     const nx: u32 = @intCast(@max(@as(u64, 1), cw / window_u64));
     const ny: u32 = @intCast(@max(@as(u64, 1), ch / window_u64));
+    std.debug.assert(@as(u64, nx) * ny <= max_patches);
 
     return .{
         .needs_square_pad = needs_square_pad,
@@ -462,17 +488,37 @@ pub fn normalizeClipChw(dst: []f32, rgb: []const u8, h: u32, w: u32) void {
     }
 }
 
-fn squarePadRgb(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, src_w: u32) ![]u8 {
-    const side: usize = @max(src_h, src_w);
+const PaddedRgb = struct {
+    pixels: []u8,
+    side: u32,
+};
+
+fn squarePadRgb(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, src_w: u32) !PaddedRgb {
+    const max_s: u32 = @max(src_h, src_w);
+    var work_owned: ?[]u8 = null;
+    defer if (work_owned) |buf| allocator.free(buf);
+    var work_rgb: []const u8 = rgb;
+    var work_h: u32 = src_h;
+    var work_w: u32 = src_w;
+    if (max_s > max_image_size) {
+        const scale = @as(f64, @floatFromInt(max_image_size)) / @as(f64, @floatFromInt(max_s));
+        work_w = if (src_w == max_s) max_image_size else @max(@as(u32, 1), @as(u32, @intFromFloat(@as(f64, @floatFromInt(src_w)) * scale)));
+        work_h = if (src_h == max_s) max_image_size else @max(@as(u32, 1), @as(u32, @intFromFloat(@as(f64, @floatFromInt(src_h)) * scale)));
+        const resized = try vision_common.resizeRgbU8(allocator, rgb, src_h, src_w, work_h, work_w, .bilinear);
+        work_owned = resized;
+        work_rgb = resized;
+    }
+    const side_u32: u32 = @max(work_h, work_w);
+    const side: usize = side_u32;
     const total = try std.math.mul(usize, try std.math.mul(usize, side, side), 3);
     const out = try allocator.alloc(u8, total);
     @memset(out, 0);
-    const row_bytes = @as(usize, src_w) * 3;
+    const row_bytes = @as(usize, work_w) * 3;
     const dst_stride = side * 3;
-    for (0..src_h) |y| {
-        @memcpy(out[y * dst_stride ..][0..row_bytes], rgb[y * row_bytes ..][0..row_bytes]);
+    for (0..work_h) |y| {
+        @memcpy(out[y * dst_stride ..][0..row_bytes], work_rgb[y * row_bytes ..][0..row_bytes]);
     }
-    return out;
+    return .{ .pixels = out, .side = side_u32 };
 }
 
 fn cropRectRgb(allocator: std.mem.Allocator, rgb: []const u8, img_w: u32, y0: u32, x0: u32, th: u32, tw: u32) ![]u8 {
@@ -550,13 +596,15 @@ pub fn buildTilesRgbWithDetail(
 
     var padded_owned: ?[]u8 = null;
     defer if (padded_owned) |buf| allocator.free(buf);
+    var cur_w: u32 = src_w;
+    var cur_h: u32 = src_h;
     const padded: []const u8 = if (plan.needs_square_pad) blk: {
         const p = try squarePadRgb(allocator, rgb, src_h, src_w);
-        padded_owned = p;
-        break :blk p;
+        padded_owned = p.pixels;
+        cur_w = p.side;
+        cur_h = p.side;
+        break :blk p.pixels;
     } else rgb;
-    const cur_w: u32 = if (plan.needs_square_pad) @max(src_w, src_h) else src_w;
-    const cur_h: u32 = if (plan.needs_square_pad) @max(src_w, src_h) else src_h;
 
     const tiles = try allocator.alloc(TileRgb, n_crops + 1);
     var filled: usize = 0;
@@ -706,13 +754,15 @@ pub fn decodeImageChecked(
     const plan = planPatches(src_w, src_h, side, cs);
     var padded_owned: ?[]u8 = null;
     defer if (padded_owned) |buf| allocator.free(buf);
+    var cur_w: u32 = src_w;
+    var cur_h: u32 = src_h;
     const padded: []const u8 = if (plan.needs_square_pad) blk: {
         const p = try squarePadRgb(allocator, rgb, src_h, src_w);
-        padded_owned = p;
-        break :blk p;
+        padded_owned = p.pixels;
+        cur_w = p.side;
+        cur_h = p.side;
+        break :blk p.pixels;
     } else rgb;
-    const cur_w: u32 = if (plan.needs_square_pad) @max(src_w, src_h) else src_w;
-    const cur_h: u32 = if (plan.needs_square_pad) @max(src_w, src_h) else src_h;
 
     const ov_rgb = try buildOverviewRgb(allocator, padded, cur_h, cur_w, plan, side);
     defer allocator.free(ov_rgb);
@@ -1274,4 +1324,91 @@ test "step5 media: Tower.forwardVideo and frame-by-frame step5_encode_plan.run p
     for (b_slice, m_slice) |bv, mv| {
         try testing.expectApproxEqAbs(bv, mv, 1e-3);
     }
+}
+
+test "R2L-05: step5 planPatchesWithDetail bounds local crops within maxImageRows across adversarial and random aspects" {
+    const testing = std.testing;
+    const cfg = testConfig();
+    const vp = preproc(&cfg);
+    const max_rows = maxImageRows(vp);
+    const base_g = squareSide(vp) / vp.patch;
+    const crop_g = step5_vision.cropGrid(base_g);
+    const ov_rows = step5_vision.Tower.rowsOf(base_g, base_g);
+    const crop_rows = step5_vision.Tower.rowsOf(crop_g, crop_g);
+
+    const cases = [_][2]u32{ .{ 16384, 32 }, .{ 32, 16384 }, .{ 3024, 32 }, .{ 8192, 32 }, .{ 3024, 83 }, .{ 1280, 32 } };
+    var prng = std.Random.DefaultPrng.init(0x57E5_0005);
+    const rnd = prng.random();
+    for (cases) |c| {
+        const plan = planPatchesWithDetail(c[0], c[1], squareSide(vp), cropSide(vp), .auto);
+        const rows = @as(usize, plan.numPatches()) * crop_rows + ov_rows;
+        try testing.expect(rows <= max_rows);
+        const img = chat.ImageData{ .pixels = &.{}, .width = c[0], .height = c[1], .grid_h = base_g, .grid_w = base_g };
+        try testing.expectEqual(@as(?usize, null), arch_media.imagePastPlan(&cfg, &.{img}));
+    }
+    for (0..256) |_| {
+        const w = rnd.intRangeAtMost(u32, 32, 16384);
+        const max_h = @min(@as(u32, 16384), @as(u32, @intCast((@as(u64, 64) * 1024 * 1024) / w)));
+        const h = rnd.intRangeAtMost(u32, 1, max_h);
+        const plan = planPatchesWithDetail(w, h, squareSide(vp), cropSide(vp), .auto);
+        const rows = @as(usize, plan.numPatches()) * crop_rows + ov_rows;
+        try testing.expect(rows <= max_rows);
+    }
+}
+
+test "R2L-06: step5 squarePadRgb downscales oversized skinny images before padding to stay under 32 MiB" {
+    const testing = std.testing;
+    const cfg = testConfig();
+    const vp = preproc(&cfg);
+
+    const w: u32 = 16384;
+    const h: u32 = 1;
+    const rgb = try testing.allocator.alloc(u8, @as(usize, w) * h * 3);
+    defer testing.allocator.free(rgb);
+    @memset(rgb, 0x80);
+
+    var cap_state = struct {
+        backing: std.mem.Allocator,
+        max_single: usize,
+        largest_requested: usize = 0,
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (len > self.largest_requested) self.largest_requested = len;
+            if (len > self.max_single) return null;
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (new_len > self.max_single) return false;
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (new_len > self.max_single) return null;
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    }{ .backing = testing.allocator, .max_single = 64 * 1024 * 1024 };
+
+    const capped = std.mem.Allocator{
+        .ptr = &cap_state,
+        .vtable = &.{
+            .alloc = @TypeOf(cap_state).alloc,
+            .resize = @TypeOf(cap_state).resize,
+            .remap = @TypeOf(cap_state).remap,
+            .free = @TypeOf(cap_state).free,
+        },
+    };
+    const img = try decodeImageChecked(capped, rgb, h, w, vp);
+    defer capped.free(img.pixels);
+    try testing.expect(cap_state.largest_requested <= @as(usize, max_image_size) * max_image_size * 3);
+
+    const tiles = try buildTilesRgbWithDetail(capped, rgb, h, w, vp, .low);
+    defer freeTilesRgb(capped, tiles);
+    try testing.expectEqual(@as(usize, 1), tiles.len);
+    try testing.expect(cap_state.largest_requested <= @as(usize, max_image_size) * max_image_size * 3);
 }

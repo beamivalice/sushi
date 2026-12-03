@@ -201,7 +201,8 @@ pub fn trimmedCheckpointBytes(list: []const SSMCheckpoint, index: usize) u64 {
     if (index == list.len - 1 or !checkpointHasQsaPooled(src)) return bytes;
     if (dst.layers.len != src.layers.len) return bytes;
     for (dst.layers, src.layers) |d, from| {
-        if (d.conv_state.ctx != null and mlx.mlx_array_size(d.conv_state) > 0) continue;
+        if (!prefix_arch.aux.snapshotHasQsaHistory(&from)) continue;
+        if (d.initialized and d.conv_state.ctx != null and mlx.mlx_array_size(d.conv_state) > 0) continue;
         if (from.qsa_pooled.ctx == null) continue;
         if (d.qsa_pooled.ctx != null)
             bytes -|= @as(u64, mlx.mlx_array_size(d.qsa_pooled)) * @as(u64, mlx.mlx_array_itemsize(d.qsa_pooled));
@@ -355,7 +356,6 @@ pub fn victimTrimLen(allow: u64, limit: usize, row_bytes: u64, list: []const SSM
     return null;
 }
 
-
 /// Evict least-recently-used entries until `fits()` says the request fits (#353): a cached
 /// prefix is an optimization, the request is the work. Never evicts the entry this request
 /// restored from; `fits` is re-asked after every eviction.
@@ -367,7 +367,6 @@ pub const restoreWouldPinEntry = prefix_policy.restoreWouldPinEntry;
 
 pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () bool) type {
     return struct {
-
         /// Issue #330: the longest retainable prefix length under `budget`, or
         /// null when nothing at or above the commit floor fits. With checkpoints
         /// (hybrid entry) the trim point must be a RESTORABLE position — a
@@ -906,7 +905,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             }
         }
 
-
         /// Evicts whole retained entries oldest-first until `tokens` are freed. `protect` names the entries a live slot
         /// uses and the candidate's own restore match; nothing else is protected (a previous request's restore is not).
         /// Returns the tokens freed.
@@ -995,6 +993,5 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         pub fn lruIndexExcludingIds(self: *const HotPrefixCache, protect_ids: []const u64, incoming_key: ?u64) ?usize {
             return prefix_policy.lruIndexExcludingIds(Entry, self.entries.items, protect_ids, incoming_key);
         }
-
     };
 }

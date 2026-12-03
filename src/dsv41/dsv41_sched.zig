@@ -734,6 +734,7 @@ pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     const dsv = xfm.arch_state.dsv41.model orelse return null;
     if (slotRequest(slot)) |r| r.thinking = slot.enable_thinking;
     if (skipLoopCdPrefix(dsv, slot)) {
+        if (!dsv.serves_rows) if (slot.model.prefix_cache) |*hc| dsv41_prefix.handover(hc, dsv, xfm.s);
         if (slot.exec_phase == .prefilling) slot.exec_phase.prefilling.skip_prefix_cache = true;
         return null;
     }
@@ -1015,6 +1016,56 @@ test "a non-thinking DeepSeek slot under armed LoopCD-Hidden bypasses prefix res
     // 5. Contrast: a thinking slot under armed LoopCD-Hidden does NOT skip commitOwn (returns false).
     slot.enable_thinking = true;
     try std.testing.expect(!commitOwn(&hc, &slot, null, &prompt, null, prompt.len));
+}
+
+test "R2L-04: single-row DeepSeek restoreTarget under skipLoopCdPrefix hands over live record before state reset" {
+    const gpa = std.testing.allocator;
+    var xfm = testTrunk("deepseek_v41");
+    var lm: model_registry.LoadedModel = undefined;
+    var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" });
+    lm.prefix_cache = prefix_cache.HotPrefixCache.init(gpa, 1 << 20);
+    defer lm.prefix_cache.?.deinit();
+    slot.enable_thinking = false;
+    slot.exec_phase = .{ .prefilling = .{} };
+
+    const m = try gpa.create(dsv41_model.Model);
+    defer gpa.destroy(m);
+    m.gpa = gpa;
+    m.serves_rows = false;
+    m.bound = null;
+    m.dec_state = null;
+    var lp: dsv41_model.Loop = .{
+        .meta = .{
+            .core_start = 1,
+            .core_end = 2,
+            .passes = 2,
+            .entry_rank = 4,
+            .dim = 64,
+            .hc = 4,
+            .lora_scale = 1.0,
+            .round = .trainer,
+            .control = false,
+            .entry_sha256 = @splat(0),
+            .has_core = false,
+            .has_coda = false,
+        },
+        .depth = 2,
+        .entries = &.{},
+        .core = &.{},
+        .coda = &.{},
+        .digest = 0xaaaa_aaaa_aaaa_aaaa,
+        .cd_omega = 0.5,
+    };
+    m.loop = &lp;
+    xfm.arch_state.dsv41.model = m;
+
+    const live = dsv41_prefix.liveOf(&lm.prefix_cache.?);
+    live.tokens = try gpa.dupe(u32, &.{ 10, 20, 30, 40 });
+    live.ready = true;
+    defer live.clear(gpa);
+
+    try std.testing.expect(sched.restoreTarget(&slot, &xfm) == null);
+    try std.testing.expect(!dsv41_prefix.liveOf(&lm.prefix_cache.?).ready);
 }
 
 test "a DeepSeek slot with no DSpark round ticks alone or joins as plain, and two drafting slots of the same model join for grouped DSpark" {

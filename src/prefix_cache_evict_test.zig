@@ -2820,3 +2820,44 @@ test "interleaved prefills: replacing or trimming an entry invalidates stale Res
     hc.setLastRestored(saved_c);
     try testing.expect(!hc.checkoutRestored(0xC11C, true, &.{}));
 }
+
+test "R2L-01: trimmedCheckpointBytes bills looped core QSA pooled transfer and skips initialized GDN 4D qsa_pooled" {
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+    const evict = @import("prefix_cache_evict.zig");
+
+    var l0 = try a.alloc(trunk_mod.SSMCacheEntrySnapshot, 2);
+    l0[0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+    l0[1] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    var l1 = try a.alloc(trunk_mod.SSMCacheEntrySnapshot, 2);
+    l1[0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+    l1[1] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    var cps = [_]SSMCheckpoint{
+        .{ .pos = 16, .layers = l0 },
+        .{ .pos = 32, .layers = l1 },
+    };
+    defer for (&cps) |*cp| cp.deinit(a);
+
+    // Layer 0: looped core QSA layer (`initialized == false`) with packed extra K/V in conv_state/ssm_state.
+    try mlx.check(mlx.mlx_ones(&cps[0].layers[0].conv_state, &[_]c_int{ 1, 2, 16, 8 }, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&cps[0].layers[0].ssm_state, &[_]c_int{ 1, 2, 16, 8 }, 4, .bfloat16, s));
+    cps[0].layers[0].qsa_ratio = 4;
+    cps[0].layers[0].qsa_rows = 16;
+
+    try mlx.check(mlx.mlx_ones(&cps[1].layers[0].conv_state, &[_]c_int{ 1, 2, 32, 8 }, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&cps[1].layers[0].ssm_state, &[_]c_int{ 1, 2, 32, 8 }, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&cps[1].layers[0].qsa_pooled, &[_]c_int{ 2, 8, 8 }, 3, .bfloat16, s));
+    cps[1].layers[0].qsa_ratio = 4;
+    cps[1].layers[0].qsa_rows = 32;
+
+    // Layer 1: looped core GDN layer (`initialized == true`) with 4D extra ssm_state packed in qsa_pooled.
+    try mlx.check(mlx.mlx_ones(&cps[0].layers[1].conv_state, &[_]c_int{ 1, 4, 8 }, 3, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&cps[1].layers[1].conv_state, &[_]c_int{ 1, 4, 8 }, 3, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&cps[1].layers[1].aux_state, &[_]c_int{ 1, 4, 8 }, 3, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&cps[1].layers[1].qsa_pooled, &[_]c_int{ 1, 4, 8, 8 }, 4, .bfloat16, s));
+
+    const base_bytes = ssmCheckpointBytes(&cps[0]);
+    const trimmed_bytes = evict.trimmedCheckpointBytes(&cps, 0);
+    // Layer 0 transfers [2, 4, 8] bf16 = 128 B; layer 1 (initialized GDN) adds 0 B.
+    try testing.expectEqual(base_bytes + 2 * 4 * 8 * 2, trimmed_bytes);
+}

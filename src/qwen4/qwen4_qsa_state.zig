@@ -1057,11 +1057,35 @@ pub const VerifyQsaSaved = struct {
         /// `restore` re-slices `pooled_buf` (swapping back from `pooled_alt` if verify swapped them).
         reslice_buf: struct { buf_ctx: ?*anyopaque, blocks: c_int },
     };
+    pub const LoopKvMark = struct { offset: usize, initialized: bool };
+    pub const LoopExtraSsm = struct {
+        snap: SSMCacheEntrySnapshot,
+        qsa: VerifyQsaSaved,
+    };
+    pub const LoopExtraSaved = struct {
+        allocator: std.mem.Allocator,
+        kv_marks: []LoopKvMark = &.{},
+        kv_step: usize = 0,
+        has_kv: bool = false,
+        ssm: []LoopExtraSsm = &.{},
+
+        pub fn deinit(self: *LoopExtraSaved) void {
+            if (self.kv_marks.len > 0) self.allocator.free(self.kv_marks);
+            for (self.ssm) |*saved| {
+                ssm_cache.ssmSnapshotDeinit(&saved.snap);
+                verifyQsaDeinitBase(&saved.qsa);
+            }
+            if (self.ssm.len > 0) self.allocator.free(self.ssm);
+            self.allocator.destroy(self);
+        }
+    };
+
     key_buf_ctx: ?*anyopaque = null,
     pooled: SavedPooled = .{ .owned = .{ .ctx = null } },
+    loop_extra: ?*LoopExtraSaved = null,
 };
 
-pub fn verifyQsaCapture(entry: *const SSMCacheEntry, snap: *SSMCacheEntrySnapshot) VerifyQsaSaved {
+fn verifyQsaCaptureBase(entry: *const SSMCacheEntry, snap: *SSMCacheEntrySnapshot) VerifyQsaSaved {
     const acc = qsaAccelConst(entry);
     const keep_blocks: c_int = if (snap.qsa_ratio > 0) @divTrunc(snap.qsa_rows, snap.qsa_ratio) else 0;
     // Pre-allocated `pooled_buf` is append-only across a verify forward (like KV):
@@ -1089,7 +1113,51 @@ pub fn verifyQsaCapture(entry: *const SSMCacheEntry, snap: *SSMCacheEntrySnapsho
     };
 }
 
-pub fn verifyQsaRestore(entry: *SSMCacheEntry, saved: *VerifyQsaSaved, s: mlx.mlx_stream) void {
+pub fn verifyQsaCapture(allocator: std.mem.Allocator, entry: *const SSMCacheEntry, snap: *SSMCacheEntrySnapshot, s: mlx.mlx_stream) !VerifyQsaSaved {
+    var out = verifyQsaCaptureBase(entry, snap);
+    errdefer verifyQsaDeinitBase(&out);
+    const le = loopExtraOfConst(entry) orelse return out;
+    const has_kv = le.extra_kv != null;
+    if (!has_kv and le.extra_ssm.len == 0) return out;
+
+    const saved_le = try allocator.create(VerifyQsaSaved.LoopExtraSaved);
+    errdefer allocator.destroy(saved_le);
+    saved_le.* = .{ .allocator = allocator, .has_kv = has_kv };
+
+    if (le.extra_kv) |kv| {
+        saved_le.kv_step = kv.step;
+        if (kv.entries.len > 0) {
+            saved_le.kv_marks = try allocator.alloc(VerifyQsaSaved.LoopKvMark, kv.entries.len);
+            for (kv.entries, saved_le.kv_marks) |ke, *mark| {
+                mark.* = .{ .offset = ke.offset, .initialized = ke.initialized };
+            }
+        }
+    }
+    errdefer if (saved_le.kv_marks.len > 0) allocator.free(saved_le.kv_marks);
+
+    if (le.extra_ssm.len > 0) {
+        const extra_states = try allocator.alloc(VerifyQsaSaved.LoopExtraSsm, le.extra_ssm.len);
+        var captured: usize = 0;
+        errdefer {
+            for (extra_states[0..captured]) |*es| {
+                ssm_cache.ssmSnapshotDeinit(&es.snap);
+                verifyQsaDeinitBase(&es.qsa);
+            }
+            allocator.free(extra_states);
+        }
+        for (le.extra_ssm, extra_states) |*xe, *es| {
+            var xsnap = ssm_cache.ssmSnapshotWith(xe, s, &ssm_hooks);
+            const xqsa = verifyQsaCaptureBase(xe, &xsnap);
+            es.* = .{ .snap = xsnap, .qsa = xqsa };
+            captured += 1;
+        }
+        saved_le.ssm = extra_states;
+    }
+    out.loop_extra = saved_le;
+    return out;
+}
+
+fn verifyQsaRestoreBase(entry: *SSMCacheEntry, saved: *VerifyQsaSaved, s: mlx.mlx_stream) void {
     const has_aux = entry.aux_state.ctx != null or entry.qsa_pooled.ctx != null or
         saved.key_buf_ctx != null or
         (switch (saved.pooled) {
@@ -1149,13 +1217,66 @@ pub fn verifyQsaRestore(entry: *SSMCacheEntry, saved: *VerifyQsaSaved, s: mlx.ml
     acc.score_blocks = 0;
 }
 
-pub fn verifyQsaDeinit(saved: *VerifyQsaSaved) void {
+pub fn verifyQsaRestore(entry: *SSMCacheEntry, saved: *VerifyQsaSaved, s: mlx.mlx_stream) void {
+    verifyQsaRestoreBase(entry, saved, s);
+    const saved_le = saved.loop_extra orelse return;
+    const le = loopExtraOf(entry) orelse return;
+    if (saved_le.has_kv) {
+        if (le.extra_kv) |*kv| {
+            if (kv.entries.len == saved_le.kv_marks.len) {
+                for (kv.entries, saved_le.kv_marks) |*current, mark| {
+                    if (!mark.initialized) {
+                        kv_cache.freeKVEntry(current);
+                        current.* = kv_cache.newEmptyKVEntry();
+                    } else {
+                        inline for (.{ "key_view", "value_view", "key_scales_view", "key_biases_view", "value_scales_view", "value_biases_view" }) |field| {
+                            _ = mlx.mlx_array_free(@field(current, field));
+                            @field(current, field) = mlx.mlx_array_new();
+                        }
+                    }
+                    current.offset = mark.offset;
+                }
+            }
+            kv.step = saved_le.kv_step;
+        }
+    }
+    if (le.extra_ssm.len == saved_le.ssm.len) {
+        for (le.extra_ssm, saved_le.ssm) |*xe, *xsaved| {
+            if (xe.conv_state.ctx != null) _ = mlx.mlx_array_free(xe.conv_state);
+            if (xe.ssm_state.ctx != null) _ = mlx.mlx_array_free(xe.ssm_state);
+            ssmFreeSpecCapture(xe);
+            xe.conv_state = xsaved.snap.conv_state;
+            xe.ssm_state = xsaved.snap.ssm_state;
+            xsaved.snap.conv_state = .{ .ctx = null };
+            xsaved.snap.ssm_state = .{ .ctx = null };
+            xe.initialized = xsaved.snap.initialized;
+            xe.ple_prev = xsaved.snap.ple_prev;
+            xe.ple_prev_valid = xsaved.snap.ple_prev_valid;
+            if (xe.aux_state.ctx != null) _ = mlx.mlx_array_free(xe.aux_state);
+            xe.aux_state = xsaved.snap.aux_state;
+            xsaved.snap.aux_state = .{ .ctx = null };
+            xe.qsa_ratio = xsaved.snap.qsa_ratio;
+            xe.qsa_hist_rows = xsaved.snap.qsa_rows;
+            verifyQsaRestoreBase(xe, &xsaved.qsa, s);
+        }
+    }
+}
+
+fn verifyQsaDeinitBase(saved: *VerifyQsaSaved) void {
     switch (saved.pooled) {
         .owned => |*arr| {
             if (arr.ctx != null) _ = mlx.mlx_array_free(arr.*);
             arr.* = .{ .ctx = null };
         },
         .reslice_buf => {},
+    }
+}
+
+pub fn verifyQsaDeinit(saved: *VerifyQsaSaved) void {
+    verifyQsaDeinitBase(saved);
+    if (saved.loop_extra) |saved_le| {
+        saved_le.deinit();
+        saved.loop_extra = null;
     }
 }
 
@@ -2736,7 +2857,7 @@ pub fn sliceQsaHistoryOntoCheckpoint(dst: *SSMCheckpoint, src: *const SSMCheckpo
     var populated: usize = 0;
     errdefer for (dst.layers[0..populated], src.layers[0..populated]) |*d, s_l| {
         if (!snapshotHasQsaHistory(&s_l)) continue;
-        if (d.conv_state.ctx != null and mlx.mlx_array_size(d.conv_state) > 0) continue;
+        if (d.initialized and d.conv_state.ctx != null and mlx.mlx_array_size(d.conv_state) > 0) continue;
         if (d.aux_state.ctx != null) _ = mlx.mlx_array_free(d.aux_state);
         d.aux_state = .{ .ctx = null };
         if (d.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(d.qsa_pooled);
@@ -2747,7 +2868,7 @@ pub fn sliceQsaHistoryOntoCheckpoint(dst: *SSMCheckpoint, src: *const SSMCheckpo
     const keep: c_int = @intCast(pos);
     for (dst.layers, src.layers, 0..) |*d, s_l, i| {
         if (!snapshotHasQsaHistory(&s_l)) continue;
-        if (d.conv_state.ctx != null and mlx.mlx_array_size(d.conv_state) > 0) continue;
+        if (d.initialized and d.conv_state.ctx != null and mlx.mlx_array_size(d.conv_state) > 0) continue;
         const ratio = @max(s_l.qsa_ratio, 1);
         var new_pooled: mlx.mlx_array = .{ .ctx = null };
         var has_new_pooled = false;
@@ -4820,4 +4941,36 @@ test "a capacity buffer an append finds off MLX's page grid is refused, never wr
     defer _ = mlx.mlx_array_free(view);
     var count: c_int = 1000;
     try testing.expectError(error.InPlaceBufferOffPageGrid, capBufAppend(s, &buf, &view, &count, row, 1, .{ .end = 1100 }, 1));
+}
+
+test "R2L-01: sliceQsaHistoryOntoCheckpoint preserves core QSA qsa_pooled when loop extra K/V sits in conv_state" {
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+
+    var l0 = try a.alloc(SSMCacheEntrySnapshot, 1);
+    l0[0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+    var l1 = try a.alloc(SSMCacheEntrySnapshot, 1);
+    l1[0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+    var cp0: SSMCheckpoint = .{ .pos = 16, .layers = l0 };
+    defer cp0.deinit(a);
+    var cp1: SSMCheckpoint = .{ .pos = 32, .layers = l1 };
+    defer cp1.deinit(a);
+
+    try mlx.check(mlx.mlx_ones(&cp0.layers[0].conv_state, &[_]c_int{ 1, 2, 16, 8 }, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&cp0.layers[0].ssm_state, &[_]c_int{ 1, 2, 16, 8 }, 4, .bfloat16, s));
+    cp0.layers[0].initialized = false;
+    cp0.layers[0].qsa_ratio = 4;
+    cp0.layers[0].qsa_rows = 16;
+
+    try mlx.check(mlx.mlx_ones(&cp1.layers[0].conv_state, &[_]c_int{ 1, 2, 32, 8 }, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&cp1.layers[0].ssm_state, &[_]c_int{ 1, 2, 32, 8 }, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&cp1.layers[0].qsa_pooled, &[_]c_int{ 2, 8, 8 }, 3, .bfloat16, s));
+    cp1.layers[0].initialized = false;
+    cp1.layers[0].qsa_ratio = 4;
+    cp1.layers[0].qsa_rows = 32;
+
+    try sliceQsaHistoryOntoCheckpoint(&cp0, &cp1, cp0.pos, s);
+    try testing.expect(cp0.layers[0].qsa_pooled.ctx != null);
+    try testing.expectEqual(@as(c_int, 4), mlx.getShape(cp0.layers[0].qsa_pooled)[1]);
+    try testing.expectEqual(@as(c_int, 16), cp0.layers[0].qsa_rows);
 }

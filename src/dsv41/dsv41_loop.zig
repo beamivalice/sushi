@@ -257,6 +257,8 @@ pub fn parseMeta(gpa: std.mem.Allocator, raw: []const u8) Error!Meta {
         else => return error.LoopScale,
     };
     if (!std.math.isFinite(scale) or scale <= 0) return error.LoopScale;
+    const scale_f32: f32 = @floatCast(scale);
+    if (!std.math.isFinite(scale_f32) or scale_f32 <= 0) return error.LoopScale;
     const control = if (o.get("control")) |v| (if (v == .bool) v.bool else return error.LoopMalformed) else false;
     const sha_v = o.get("entry_sha256") orelse return error.LoopMalformed;
     if (sha_v != .string or sha_v.string.len != 64) return error.LoopMalformed;
@@ -275,7 +277,7 @@ pub fn parseMeta(gpa: std.mem.Allocator, raw: []const u8) Error!Meta {
         .entry_rank = entry_rank,
         .dim = dim,
         .hc = hc,
-        .lora_scale = @floatCast(scale),
+        .lora_scale = scale_f32,
         .round = round,
         .control = control,
         .entry_sha256 = sha,
@@ -876,4 +878,21 @@ test "dsv41 loop: a forward visits the prelude, the core once a pass and the cod
     try testing.expectEqual(@as(usize, 12), visits(short, 8, 3));
     const want = [12]?usize{ 3, 4, 5, 6, 7, null, null, null, null, null, null, null };
     for (want, 0..) |j, w| try testing.expectEqual(j, prefetchLayer(short, 8, 3, w, 3));
+}
+
+test "R2L-08: dsv41_loop parseMeta rejects lora_scale overflowing f32 to +inf or underflowing to 0" {
+    const a = testing.allocator;
+    const json_inf =
+        \\{"format":"sushi-dsv41-loop-v1","core":[0,2],"passes":2,"lora_round":"trainer","lora_scale":1e300,
+        \\"entry_sha256":"0000000000000000000000000000000000000000000000000000000000000000",
+        \\"adapters":{},"entry_rank":4,"hidden":8,"hc_mult":4}
+    ;
+    try testing.expectError(error.LoopScale, parseMeta(a, json_inf));
+
+    const json_zero =
+        \\{"format":"sushi-dsv41-loop-v1","core":[0,2],"passes":2,"lora_round":"trainer","lora_scale":1e-100,
+        \\"entry_sha256":"0000000000000000000000000000000000000000000000000000000000000000",
+        \\"adapters":{},"entry_rank":4,"hidden":8,"hc_mult":4}
+    ;
+    try testing.expectError(error.LoopScale, parseMeta(a, json_zero));
 }

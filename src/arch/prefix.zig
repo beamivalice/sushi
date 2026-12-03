@@ -564,7 +564,7 @@ pub const aux = firstWith("aux") orelse struct {
     };
     pub const ssm_hooks: ?*const ssm_cache.AuxHooks = null;
     pub const VerifyQsaSaved = struct {};
-    pub fn verifyQsaCapture(_: *const ssm_cache.SSMCacheEntry, _: *ssm_cache.SSMCacheEntrySnapshot) VerifyQsaSaved {
+    pub fn verifyQsaCapture(_: std.mem.Allocator, _: *const ssm_cache.SSMCacheEntry, _: *ssm_cache.SSMCacheEntrySnapshot, _: mlx.mlx_stream) !VerifyQsaSaved {
         return .{};
     }
     pub fn verifyQsaRestore(_: *ssm_cache.SSMCacheEntry, _: *VerifyQsaSaved, _: mlx.mlx_stream) void {}

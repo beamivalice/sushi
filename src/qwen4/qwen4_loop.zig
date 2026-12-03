@@ -682,6 +682,10 @@ pub const Loaded = struct {
         h.update(@tagName(self.meta.mixer_source));
         h.update(@tagName(self.meta.s_hat_mode));
         h.update(@tagName(self.meta.dtype));
+        const omega: f32 = if (self.meta.loop_cd_omega == 0.0) 0.0 else self.meta.loop_cd_omega;
+        h.update(std.mem.asBytes(&@as(u32, @bitCast(omega))));
+        h.update(@tagName(self.meta.loop_cd_ref));
+        h.update(@tagName(self.meta.loop_cd_rms_mode));
         for (self.meta.mixerLayers()) |lid| h.update(std.mem.asBytes(&lid));
         var out: [32]u8 = undefined;
         h.final(&out);
@@ -1518,4 +1522,41 @@ test "qwen4_loop: visit mapping, directory discovery, default-off invariant, and
     defer loaded.deinit();
     const est = try estimateResidentBytesFromDir(testing.allocator, io, resolved);
     try testing.expectEqual(loaded.residentBytes(), est);
+}
+
+test "R2L-03: qwen4_loop Loaded.digest distinguishes loop_cd_omega, loop_cd_ref, and loop_cd_rms_mode and canonicalizes -0.0" {
+    const g = testGeom();
+    const b_base = try makeSyntheticBundle(testing.allocator, g, 2, 2, 6, &.{3}, .core_exit, .mul_ref_rms, 2, true, 0.0, .prev, .global, true, .bfloat16);
+    defer testing.allocator.free(b_base.json);
+    defer testing.allocator.free(b_base.st);
+    const b_omega = try makeSyntheticBundle(testing.allocator, g, 2, 2, 6, &.{3}, .core_exit, .mul_ref_rms, 2, true, 0.5, .prev, .global, true, .bfloat16);
+    defer testing.allocator.free(b_omega.json);
+    defer testing.allocator.free(b_omega.st);
+    const b_ref = try makeSyntheticBundle(testing.allocator, g, 2, 2, 6, &.{3}, .core_exit, .mul_ref_rms, 2, true, 0.5, .first, .global, true, .bfloat16);
+    defer testing.allocator.free(b_ref.json);
+    defer testing.allocator.free(b_ref.st);
+    const b_rms = try makeSyntheticBundle(testing.allocator, g, 2, 2, 6, &.{3}, .core_exit, .mul_ref_rms, 2, true, 0.5, .prev, .per_stream, true, .bfloat16);
+    defer testing.allocator.free(b_rms.json);
+    defer testing.allocator.free(b_rms.st);
+
+    try testing.expectEqualSlices(u8, b_base.st, b_omega.st);
+    try testing.expectEqualSlices(u8, b_base.st, b_ref.st);
+    try testing.expectEqualSlices(u8, b_base.st, b_rms.st);
+
+    var l_base = try parseLoaded(testing.allocator, try parseMeta(testing.allocator, b_base.json), b_base.st, g);
+    defer l_base.deinit();
+    var l_omega = try parseLoaded(testing.allocator, try parseMeta(testing.allocator, b_omega.json), b_omega.st, g);
+    defer l_omega.deinit();
+    var l_ref = try parseLoaded(testing.allocator, try parseMeta(testing.allocator, b_ref.json), b_ref.st, g);
+    defer l_ref.deinit();
+    var l_rms = try parseLoaded(testing.allocator, try parseMeta(testing.allocator, b_rms.json), b_rms.st, g);
+    defer l_rms.deinit();
+
+    try testing.expect(l_base.digest() != l_omega.digest());
+    try testing.expect(l_omega.digest() != l_ref.digest());
+    try testing.expect(l_omega.digest() != l_rms.digest());
+
+    var l_neg_zero = l_base;
+    l_neg_zero.meta.loop_cd_omega = -0.0;
+    try testing.expectEqual(l_base.digest(), l_neg_zero.digest());
 }
