@@ -1115,3 +1115,145 @@ test "R5B-02: resident memory-bill with MTP head bills drafter per-request state
     try testing.expectEqual(@as(u32, 4), r_on.max_concurrent);
     try testing.expectEqual(@as(u32, 4), r_off.max_concurrent);
 }
+
+test "memory-bill: --memory-budget-gb with --max-concurrent > 1 trims expert cache slots so concurrent slots fit at explicit and auto context and under --prefill-chunk-min" {
+    if (comptime !@hasField(arch_registry.Tag, "hy4flash")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_json = @import("hy4flash/hy4_config.zig").release_config;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+
+    const trunk_bytes: u64 = 64 * MiB;
+    const vision_bytes: u64 = 16 * MiB;
+    const dfly_bytes: u64 = 8 * MiB;
+    // 41 MoE layers x 512 experts, 14.16 MiB/expert (~580 MiB/slot/layer across 41 layers).
+    const gu_bytes: u64 = 512 * 3072 * 1536 * 2;
+    const dn_bytes: u64 = 512 * 1536 * 1536 * 2;
+
+    var hdr: std.Io.Writer.Allocating = .init(a);
+    defer hdr.deinit();
+    var idx: std.Io.Writer.Allocating = .init(a);
+    defer idx.deinit();
+
+    var off: u64 = 0;
+    try hdr.writer.writeAll("{");
+    try idx.writer.writeAll("{\"weight_map\":{");
+    try hdr.writer.print("\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2, off, off + trunk_bytes });
+    try idx.writer.writeAll("\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
+    off += trunk_bytes;
+    try hdr.writer.print(",\"vit.embeddings.patch_embedding.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ vision_bytes / 2, off, off + vision_bytes });
+    try idx.writer.writeAll(",\"vit.embeddings.patch_embedding.weight\":\"model-00001-of-00001.safetensors\"");
+    off += vision_bytes;
+    try hdr.writer.print(",\"model.dfly_layers.0.input_layernorm.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ dfly_bytes / 2, off, off + dfly_bytes });
+    try idx.writer.writeAll(",\"model.dfly_layers.0.input_layernorm.weight\":\"model-00001-of-00001.safetensors\"");
+    off += dfly_bytes;
+    for (1..42) |layer| {
+        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,3072,1536],\"data_offsets\":[{d},{d}]}}", .{ layer, off, off + gu_bytes });
+        try idx.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":\"model-00001-of-00001.safetensors\"", .{layer});
+        off += gu_bytes;
+        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,1536,1536],\"data_offsets\":[{d},{d}]}}", .{ layer, off, off + dn_bytes });
+        try idx.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":\"model-00001-of-00001.safetensors\"", .{layer});
+        off += dn_bytes;
+    }
+    try hdr.writer.writeAll("}");
+    try idx.writer.writeAll("}}");
+
+    try writeSparseSafetensors(io, tmp.dir, "model-00001-of-00001.safetensors", hdr.written(), off);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const m_128 = MachineProfile.fromSynthetic("applegpu_g17s", 128 * GiB, 121 * GiB, 121 * GiB);
+
+    // 1. Explicit --ctx-size 262144 with --memory-budget-gb 60: both 1 slot and 3 slots must FIT, with 3 slots
+    //    trimming routed expert cache slots so total <= 60 GiB.
+    var r1 = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .memory_budget_tenths = 600,
+        .ctx_size = 262_144,
+        .max_concurrent = 1,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_128);
+    defer r1.deinit(a);
+    try testing.expect(r1.fits);
+    try testing.expectEqual(@as(u32, 1), r1.max_concurrent);
+    try testing.expect(!r1.resident_experts);
+
+    var r3 = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .memory_budget_tenths = 600,
+        .ctx_size = 262_144,
+        .max_concurrent = 3,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_128);
+    defer r3.deinit(a);
+    try testing.expect(r3.fits);
+    try testing.expectEqual(@as(u32, 3), r3.max_concurrent);
+    try testing.expect(r3.expert_slots_per_layer < r1.expert_slots_per_layer);
+    try testing.expect(r3.total_need_bytes <= 60 * GiB);
+    try testing.expect(r3.admitted_chunk_rows >= 512);
+    try testing.expectEqual(@as(u32, 262_144), r3.effective_context_tokens);
+
+    // 2. Auto context (--ctx-size omitted) with --memory-budget-gb 60 --max-concurrent 3: also FITS with >= 65536 ctx.
+    var r3_auto = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .memory_budget_tenths = 600,
+        .ctx_size = 0,
+        .max_concurrent = 3,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_128);
+    defer r3_auto.deinit(a);
+    try testing.expect(r3_auto.fits);
+    try testing.expectEqual(@as(u32, 3), r3_auto.max_concurrent);
+    try testing.expect(r3_auto.effective_context_tokens >= 65_536);
+    try testing.expect(r3_auto.total_need_bytes <= 60 * GiB);
+
+    // 3. Explicit --prefill-chunk-min 2048 with --memory-budget-gb 60 --max-concurrent 3 admits 2048-row chunks.
+    var r3_2048 = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .memory_budget_tenths = 600,
+        .ctx_size = 262_144,
+        .max_concurrent = 3,
+        .prefill_chunk_min = 2048,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_128);
+    defer r3_2048.deinit(a);
+    try testing.expect(r3_2048.fits);
+    try testing.expectEqual(@as(u32, 3), r3_2048.max_concurrent);
+    try testing.expectEqual(@as(u32, 2048), r3_2048.admitted_chunk_rows);
+    try testing.expect(r3_2048.expert_slots_per_layer < r3.expert_slots_per_layer);
+    try testing.expect(r3_2048.total_need_bytes <= 60 * GiB);
+
+    // 4. Legacy --ssd-budget-gb compatibility: weights stay fixed while 3 concurrent slots fit under machine ceiling.
+    var r3_ssd = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .ssd_budget_bytes = 50 * GiB,
+        .ctx_size = 262_144,
+        .max_concurrent = 3,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_128);
+    defer r3_ssd.deinit(a);
+    try testing.expect(r3_ssd.fits);
+    try testing.expectEqual(@as(u32, 3), r3_ssd.max_concurrent);
+
+    // 5. Budget below minimum refuses cleanly and names min_budget_tenths.
+    var r_tiny = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .memory_budget_tenths = 20, // 2.0 GiB
+        .ctx_size = 262_144,
+        .max_concurrent = 3,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_128);
+    defer r_tiny.deinit(a);
+    try testing.expect(!r_tiny.fits);
+    try testing.expect(r_tiny.min_budget_tenths != null);
+}
