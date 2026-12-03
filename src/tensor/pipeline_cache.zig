@@ -44,6 +44,18 @@ pub fn lastMetalError() []const u8 {
     return metal.lastError();
 }
 
+fn writeArchiveAtomic(io: std.Io, path: [:0]const u8, ctx: anytype, comptime serialize_fn: fn (@TypeOf(ctx), [:0]const u8) anyerror!void) !void {
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = try std.fmt.bufPrintSentinel(&tmp_buf, "{s}.{d}-{d}.tmp", .{ path, std.c.getpid(), archive_temp_seq.fetchAdd(1, .monotonic) }, 0);
+    errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+    try serialize_fn(ctx, tmp_path);
+    try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, io);
+}
+
+fn serializeMetalArchive(archive: Archive, tmp_path: [:0]const u8) !void {
+    try archive.serialize(tmp_path);
+}
+
 /// Builds and atomically writes an `MTLBinaryArchive` at `path` for every stock/specialized recipe in `recipes`.
 pub fn writeArchive(io: std.Io, recipes: []const Recipe, path: [:0]const u8) !usize {
     const dev = try metal.device();
@@ -59,11 +71,7 @@ pub fn writeArchive(io: std.Io, recipes: []const Recipe, path: [:0]const u8) !us
         added += 1;
     }
     if (added == 0) return 0;
-    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try std.fmt.bufPrintSentinel(&tmp_buf, "{s}.{d}-{d}.tmp", .{ path, std.c.getpid(), archive_temp_seq.fetchAdd(1, .monotonic) }, 0);
-    try archive.serialize(tmp_path);
-    errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-    try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, io);
+    try writeArchiveAtomic(io, path, archive, serializeMetalArchive);
     return added;
 }
 
@@ -343,4 +351,28 @@ test "pipeline cache: writeArchive persists stock and specialized pipelines and 
     try testing.expectEqual(@as(usize, 2), partial.made);
     try testing.expectEqual(@as(usize, 0), partial.failed);
     try testing.expectEqual(@as(usize, 1), partial.archive_missed);
+}
+
+test "pipeline cache: writeArchiveAtomic cleans up partial temp file when serialize fails" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(testing.io, &dir_buf);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const archive_path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/archive.bin", .{dir_buf[0..dir_len]}, 0);
+
+    const FailingSerializer = struct {
+        io: std.Io,
+        fn run(self: @This(), tmp_path: [:0]const u8) !void {
+            // Simulate Metal creating a partial file before failing serialize.
+            try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = tmp_path, .data = "partial" });
+            return error.ArchiveSerializeFailed;
+        }
+    };
+    try testing.expectError(
+        error.ArchiveSerializeFailed,
+        writeArchiveAtomic(testing.io, archive_path, FailingSerializer{ .io = testing.io }, FailingSerializer.run),
+    );
+    var it = tmp.dir.iterate();
+    try testing.expectEqual(@as(?std.Io.Dir.Entry, null), try it.next(testing.io));
 }

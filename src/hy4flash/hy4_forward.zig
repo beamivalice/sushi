@@ -892,7 +892,9 @@ pub fn routedBatched(gpa: std.mem.Allocator, s: mlx.mlx_stream, lat: []const Arr
     for (iota, 0..) |*d, i| d.* = @intCast(i);
     const tapped = try gpa.alloc(u32, if (at != null) picks else 0);
     defer gpa.free(tapped);
-    for (tapped, order) |*d, q| d.* = experts[q];
+    if (at != null) {
+        for (tapped, order) |*d, q| d.* = experts[q];
+    }
 
     var acts: std.ArrayList(Arr) = .empty;
     defer {
@@ -3723,4 +3725,41 @@ test "hy4 forward: stackRows handles 2D slices without OOB, recalledRows rejects
     var sums: [0]Arr = .{};
     const g: MoeGeometry = .{ .top_k = 1, .inter = 2, .scale = 1.0, .swiglu_limit = 7.0, .eps = 1e-6 };
     try testing.expectError(error.Hy4PicksNotRows, routedBatched(testing.allocator, s, &.{}, &.{}, &.{}, &.{}, g, empty_bank, empty_bank, null, &sums));
+}
+
+test "hy4 forward: routedBatched with at == null and non-empty picks succeeds without safety trap and matches routedExperts" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    const l: c_int = 32;
+    const g: MoeGeometry = .{ .top_k = 2, .inter = 32, .scale = 1.0, .swiglu_limit = 7.0, .eps = 1e-6 };
+    const lat0 = try ihcValues(&o, &.{ 2, l }, 41, 0.5);
+    const lat1 = try ihcValues(&o, &.{ 1, l }, 42, 0.5);
+    const w0 = try ihcValues(&o, &.{ 2, 2 }, 43, 0.5);
+    const w1 = try ihcValues(&o, &.{ 1, 2 }, 44, 0.5);
+    const gu_bank = try o.cast(try ihcValues(&o, &.{ 3, 2 * g.inter, l }, 45, 0.3), .bfloat16);
+    const down_bank = try o.cast(try ihcValues(&o, &.{ 3, l, g.inter }, 46, 0.3), .bfloat16);
+    const bank_rows = [_]u32{ 0, 2, 1, 0, 2, 1 };
+    const experts = [_]u32{ 10, 12, 11, 10, 12, 11 };
+
+    var sums: [2]Arr = undefined;
+    try routedBatched(testing.allocator, s, &.{ lat0, lat1 }, &.{ w0, w1 }, &bank_rows, &experts, g, gu_bank, down_bank, null, &sums);
+    defer {
+        for (sums) |a| _ = mlx.mlx_array_free(a);
+    }
+    for (sums) |a| try mlx.check(mlx.mlx_array_eval(a));
+    try testing.expectEqualSlices(c_int, &.{ 2, l }, mlx.getShape(sums[0]));
+    try testing.expectEqualSlices(c_int, &.{ 1, l }, mlx.getShape(sums[1]));
+
+    const ref0 = try o.own(try routedExperts(testing.allocator, s, lat0, w0, null, bank_rows[0..4], g, gu_bank, down_bank, null));
+    const ref1 = try o.own(try routedExperts(testing.allocator, s, lat1, w1, null, bank_rows[4..6], g, gu_bank, down_bank, null));
+    try mlx.check(mlx.mlx_array_eval(ref0));
+    try mlx.check(mlx.mlx_array_eval(ref1));
+    const got0 = mlx.mlx_array_data_float32(sums[0]).?[0..@intCast(2 * l)];
+    const want0 = mlx.mlx_array_data_float32(ref0).?[0..@intCast(2 * l)];
+    for (got0, want0) |a, b| try testing.expectApproxEqAbs(b, a, 1e-4);
+    const got1 = mlx.mlx_array_data_float32(sums[1]).?[0..@intCast(l)];
+    const want1 = mlx.mlx_array_data_float32(ref1).?[0..@intCast(l)];
+    for (got1, want1) |a, b| try testing.expectApproxEqAbs(b, a, 1e-4);
 }

@@ -428,6 +428,17 @@ pub fn streamedAssistantBytes(io: std.Io, allocator: std.mem.Allocator, config: 
     return sushiAssistantLoadBytes(io, allocator, found.dir);
 }
 
+/// Computes per-request DFlash2 window and capture byte bills using saturating arithmetic.
+fn dflashRequestTerms(cfg: *const dflash_mod.DflashConfig) struct { window_bytes: u64, capture_bytes_per_token: u64 } {
+    const per_token = @as(u64, cfg.num_hidden_layers) *| cfg.num_key_value_heads *| cfg.head_dim *| 4;
+    // A draft block grows a 2047-row window to the next 256-row allocation, where its cache is bound (`DflashCtx.init`).
+    const window_rows = ((@as(u64, dflash_mod.contextRows(cfg)) +| 255) / 256) *| 256;
+    return .{
+        .window_bytes = per_token *| window_rows,
+        .capture_bytes_per_token = (@as(u64, cfg.target_layer_ids.len) *| cfg.hidden_size +| @as(u64, cfg.hidden_size) *| 2) *| 2 +| per_token,
+    };
+}
+
 /// Stamp the per-request terms of a sliding DFlash2 assistant on the target's config.
 pub fn stampDflashRequestTerms(io: std.Io, allocator: std.mem.Allocator, config: *ModelConfig, directory: []const u8) !void {
     if (!dflash_mod.probeIsDflash(io, allocator, directory)) return error.DflashAssistantRequired;
@@ -437,10 +448,9 @@ pub fn stampDflashRequestTerms(io: std.Io, allocator: std.mem.Allocator, config:
     for (cfg.layer_types) |kind| if (kind != .sliding_attention) return error.DflashWindowUnsupported;
     config.dflash.loaded = true;
     if (arch_config.fact(config, "dflash_by_flag")) config.dflash.load_transient_bytes = (try dflash_mod.assistantLoadBytes(io, allocator, directory, dflash_mod.quantBitsFromEnv())).transient;
-    const per_token = @as(u64, cfg.num_hidden_layers) * cfg.num_key_value_heads * cfg.head_dim * 4;
-    // A draft block grows a 2047-row window to the next 256-row allocation, where its cache is bound (`DflashCtx.init`).
-    config.dflash.window_bytes = per_token * ((dflash_mod.contextRows(&cfg) + 255) / 256 * 256);
-    config.dflash.capture_bytes_per_token = (@as(u64, cfg.target_layer_ids.len) * cfg.hidden_size + @as(u64, cfg.hidden_size) * 2) * 2 + per_token;
+    const terms = dflashRequestTerms(&cfg);
+    config.dflash.window_bytes = terms.window_bytes;
+    config.dflash.capture_bytes_per_token = terms.capture_bytes_per_token;
 }
 
 /// The serving bill a cold load reserves, read on the config the load will stamp with the drafter's request terms.
@@ -1346,4 +1356,19 @@ test "LoadDrafterDir: Flash-Next loads a drafter only when --drafter names it, e
     try testing.expectEqualStrings("/elsewhere/drafter", named.dir);
     const refused = LoadDrafterDir.resolve(io, a, &qwen, true, "/elsewhere/drafter", model_dir);
     try testing.expectEqualStrings("", refused.dir);
+}
+
+test "dflashRequestTerms saturates extreme geometry without integer overflow" {
+    const layers = [_]u32{ 1, 3 };
+    var cfg = dflash_mod.DflashConfig{
+        .num_hidden_layers = std.math.maxInt(u32),
+        .num_key_value_heads = std.math.maxInt(u32),
+        .head_dim = std.math.maxInt(u32),
+        .hidden_size = std.math.maxInt(u32),
+        .sliding_window = std.math.maxInt(u32),
+        .target_layer_ids = &layers,
+    };
+    const terms = dflashRequestTerms(&cfg);
+    try testing.expectEqual(std.math.maxInt(u64), terms.window_bytes);
+    try testing.expectEqual(std.math.maxInt(u64), terms.capture_bytes_per_token);
 }

@@ -68,7 +68,7 @@ pub fn encodeHeldBytes(v: hy4_config.Vision, attn_rows: u64, grid_h: u64, grid_w
     // The merger, in the forward's scope beside x.
     r.make(4 * d, 1);
     r.make(4 * n * d, 2); // the norm, the cells' gather
-    try r.linear(cells, 4 * d, dm);
+    try r.linear(cells, dm, dm);
     r.gelu(cells * dm);
     try r.linear(cells, dm, out);
     r.make(4 * out, 1);
@@ -730,7 +730,7 @@ fn naiveEncodeHeldBytesForTest(v: hy4_config.Vision, attn_rows: u64, grid_h: u64
     r.drop(4 * n * d);
     r.make(4 * d, 1);
     r.make(4 * n * d, 2);
-    r.linear(cells, 4 * d, dm);
+    r.linear(cells, dm, dm);
     r.gelu(cells * dm);
     r.linear(cells, dm, out);
     r.make(4 * out, 1);
@@ -806,4 +806,41 @@ test "hy4 vision: encodeHeldBytes matches per-chunk replay and handles 32+ atten
             try t.expectEqual(want, got);
         }
     }
+}
+
+test "hy4 vision: encodeHeldBytes uses dm (not hardcoded 4*d) for merge=4" {
+    const t = std.testing;
+    const v_bf16: hy4_config.Vision = .{
+        .layers = 2,
+        .hidden = 64,
+        .heads = 4,
+        .inter = 128,
+        .patch = 16,
+        .merge = 4,
+        .out_hidden = 128,
+    };
+    var v_affine = v_bf16;
+    v_affine.quant = .{ .bits = 8, .group = 64 };
+    const cases = [_]struct { rows: u64, gh: u64, gw: u64 }{
+        .{ .rows = 16, .gh = 16, .gw = 16 },
+        .{ .rows = 32, .gh = 32, .gw = 32 },
+        .{ .rows = attn_query_rows, .gh = 64, .gw = 64 },
+    };
+    for ([_]hy4_config.Vision{ v_bf16, v_affine }) |v| {
+        for (cases) |c| {
+            const got = try encodeHeldBytes(v, c.rows, c.gh, c.gw);
+            const want = try naiveEncodeHeldBytesForTest(v, c.rows, c.gh, c.gw);
+            try t.expectEqual(want, got);
+            try t.expect(got > 0);
+        }
+    }
+    // Verify the merger input buffer (`2 * cells * dm` = `2 * n * d`) differs from the stale `2 * cells * 4 * d`:
+    // with `hidden = 64, merge = 4` (`dm = 1024`), a 64x64 grid (`cells = 256`) allocates a 512 KiB input buffer
+    // (pool class 512 KiB) vs 128 KiB under the old hardcoded `4 * d = 256` — causing affine split-K partials and
+    // input classes to grow past what `4 * d` would bill.
+    var r_dm: Replay = .{ .quant = v_affine.quant };
+    try r_dm.linear(256, 64 * 4 * 4, 64 * 4 * 4);
+    var r_stale: Replay = .{ .quant = v_affine.quant };
+    try r_stale.linear(256, 4 * 64, 64 * 4 * 4);
+    try t.expect(r_dm.held() > r_stale.held());
 }
