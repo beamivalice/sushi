@@ -472,7 +472,10 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
         // validate the name against the declared tools: the first balanced
         // {"name": …} object in truncated prose/code is routinely a DATA
         // record, not a call (the George Washington class).
-        for (calls.items) |*tc| tc.inferred = true;
+        for (calls.items) |*tc| {
+            tc.inferred = true;
+            tc.bare_json = true;
+        }
     }
 
     dropUnnamedCalls(allocator, &calls);

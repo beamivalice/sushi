@@ -218,7 +218,7 @@ pub fn toolReply(allocator: std.mem.Allocator, text: []const u8, tools_json: ?[]
 /// which is the call and not content.
 pub fn preambleOf(origin: Origin, text: []const u8, content: []const u8, calls: []const tool_syntax.ParsedToolCall) []const u8 {
     var from_bare_json = calls.len > 0;
-    for (calls) |c| from_bare_json = from_bare_json and c.inferred;
+    for (calls) |c| from_bare_json = from_bare_json and c.bare_json;
     const post = text[leadingThoughtEnd(origin, text)..];
     if (!from_bare_json or think_tags.leakedToolMarkupStart(origin.reading, post) != null) return think_tags.visibleToolPreamble(content);
     const at = tool_calls_mod.bareJsonCallStart(content) orelse return think_tags.visibleToolPreamble(content);

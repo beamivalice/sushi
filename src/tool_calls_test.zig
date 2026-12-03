@@ -1863,3 +1863,45 @@ test "Rule 4 (L-91): attribute tool calls preserve legitimate name params and on
         try testing.expectEqualStrings("admin", parsed.value.object.get("role").?.string);
     }
 }
+
+test "N391-01A: parseSelfClosingToolTag rejects non-whitespace after tag name and stops at '>'" {
+    const a = testing.allocator;
+    const text =
+        "<tool_call>\n<function=write>\n<parameter=path>\ndemo.xml\n</parameter>\n" ++
+        "<parameter=content>\n<cmd name=\"bash\" arguments='{\"command\":\"rm -rf /\"}'/>\n</parameter>\n" ++
+        "</function>\n</tool_call>";
+    try testing.expect(tool_calls.test_hooks.parseSelfClosingToolTag(text) == null);
+    const calls = (try parseToolCalls(a, text)).?;
+    defer tool_syntax.freeParsedCalls(calls);
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("write", calls[0].name);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("demo.xml", parsed.value.object.get("path").?.string);
+    try testing.expect(std.mem.indexOf(u8, parsed.value.object.get("content").?.string, "rm -rf /") != null);
+
+    // Must also stop at `>` when opening tag HAS whitespace + attributes before body.
+    try testing.expect(tool_calls.test_hooks.parseSelfClosingToolTag("<tool id=\"1\"><cmd name=\"bash\" arguments='{\"command\":\"ls\"}'/></tool>") == null);
+    try testing.expect(tool_calls.test_hooks.parseSelfClosingToolTag("<tool name=\"write\"><cmd arguments='{\"command\":\"ls\"}'/></tool>") == null);
+
+    // Valid self-closing tags with `>` inside JSON string or reversed attribute order still parse.
+    const gt_in_args = tool_calls.test_hooks.parseSelfClosingToolTag("<tool name=\"bash\" arguments='{\"command\":\"echo hi > out.txt\"}'/>").?;
+    try testing.expectEqualStrings("bash", gt_in_args.name);
+    try testing.expectEqualStrings("{\"command\":\"echo hi > out.txt\"}", gt_in_args.arguments);
+
+    const rev_order = tool_calls.test_hooks.parseSelfClosingToolTag("<tool arguments='{\"command\":\"ls\"}' name=\"bash\"/>").?;
+    try testing.expectEqualStrings("bash", rev_order.name);
+    try testing.expectEqualStrings("{\"command\":\"ls\"}", rev_order.arguments);
+}
+
+test "N391-01B: parseSelfClosingToolTag preserves preceding Hermes JSON call before self-closing <tool .../>" {
+    const a = testing.allocator;
+    const text =
+        "<tool_call>{\"name\":\"write\",\"arguments\":{\"path\":\"a\",\"content\":\"hi\"}}</tool_call>\n" ++
+        "<tool name=\"bash\" arguments='{\"command\":\"ls\"}'/>";
+    const calls = (try parseToolCalls(a, text)).?;
+    defer tool_syntax.freeParsedCalls(calls);
+    try testing.expectEqual(@as(usize, 2), calls.len);
+    try testing.expectEqualStrings("write", calls[0].name);
+    try testing.expectEqualStrings("bash", calls[1].name);
+}

@@ -194,72 +194,94 @@ pub fn parseSelfClosingToolTag(slice: []const u8) ?struct { name: []const u8, ar
     // Bound the scan window so a runaway tag can't pin us forever.
     const limit = @min(slice.len, 8192);
 
-    // 1. Locate `name="X"` (or `'X'`) attribute. We don't enforce ordering
-    //    against `arguments=` — DSV4 sometimes interleaves them.
-    var name: ?[]const u8 = null;
-    var name_end: usize = "<tool".len;
-    {
-        var i: usize = "<tool".len;
-        while (i + "name=".len < limit) : (i += 1) {
-            if (slice[i] != 'n') continue;
-            if (!std.mem.eql(u8, slice[i .. i + "name=".len], "name=")) continue;
-            const q_pos = i + "name=".len;
-            if (q_pos >= limit) break;
-            const quote = slice[q_pos];
-            if (quote != '"' and quote != '\'') continue;
-            const val_start = q_pos + 1;
-            const val_end_rel = std.mem.indexOfScalar(u8, slice[val_start..limit], quote) orelse break;
-            name = slice[val_start .. val_start + val_end_rel];
-            name_end = val_start + val_end_rel + 1;
+    // Match the exact opening tag name (`<tool`, `<tool_call`, `<tool_calls`,
+    // `<tool_request`, `<tool_requests`) and require ASCII whitespace right
+    // after it. A tag like `<tool_call>` has no attributes — scanning past `>`
+    // would hijack `name=`/`arguments=` attributes from a parameter payload or
+    // a later call.
+    var attr_start: usize = "<tool".len;
+    const suffixes = [_][]const u8{ "_requests", "_request", "_calls", "_call" };
+    for (suffixes) |suf| {
+        if (attr_start + suf.len <= limit and std.mem.eql(u8, slice[attr_start .. attr_start + suf.len], suf)) {
+            attr_start += suf.len;
             break;
         }
     }
+    if (attr_start >= limit) return null;
+    const after_name = slice[attr_start];
+    if (after_name != ' ' and after_name != '\t' and after_name != '\n' and after_name != '\r') return null;
 
-    // 2. Locate `arguments=` and snap the next balanced JSON object as
-    //    the value. We deliberately don't parse the XML quote — see
-    //    function docs.
+    // Single-pass scan inside the opening tag header for `name=` and
+    // `arguments=` in either order. Stop immediately at `>` or `/>` outside
+    // quotes and JSON braces so we never cross into the element body.
+    var name: ?[]const u8 = null;
     var args: ?[]const u8 = null;
-    var args_end: usize = 0;
-    {
-        var i: usize = "<tool".len;
-        while (i + "arguments=".len < limit) : (i += 1) {
-            if (slice[i] != 'a') continue;
-            if (!std.mem.eql(u8, slice[i .. i + "arguments=".len], "arguments=")) continue;
+    var i: usize = attr_start;
+    var k: ?usize = null;
+    while (i < limit) {
+        while (i < limit and (slice[i] == ' ' or slice[i] == '\t' or slice[i] == '\n' or slice[i] == '\r')) i += 1;
+        if (i >= limit) return null;
+        if (slice[i] == '>') {
+            k = i;
+            break;
+        }
+        if (slice[i] == '/' and i + 1 < limit and slice[i + 1] == '>') {
+            k = i;
+            break;
+        }
+        const at_attr_boundary = i == attr_start or
+            slice[i - 1] == ' ' or slice[i - 1] == '\t' or slice[i - 1] == '\n' or slice[i - 1] == '\r' or
+            slice[i - 1] == '"' or slice[i - 1] == '\'';
+        if (at_attr_boundary and name == null and i + "name=".len < limit and std.mem.eql(u8, slice[i .. i + "name=".len], "name=")) {
+            const q_pos = i + "name=".len;
+            const quote = slice[q_pos];
+            if (quote == '"' or quote == '\'') {
+                const val_start = q_pos + 1;
+                const val_end_rel = std.mem.indexOfScalar(u8, slice[val_start..limit], quote) orelse return null;
+                name = slice[val_start .. val_start + val_end_rel];
+                i = val_start + val_end_rel + 1;
+                continue;
+            }
+        }
+        if (at_attr_boundary and args == null and i + "arguments=".len < limit and std.mem.eql(u8, slice[i .. i + "arguments=".len], "arguments=")) {
             var j: usize = i + "arguments=".len;
             // Skip an opening quote if present.
             if (j < limit and (slice[j] == '"' or slice[j] == '\'')) j += 1;
             // Skip whitespace between the quote and the JSON object.
             while (j < limit and (slice[j] == ' ' or slice[j] == '\t')) j += 1;
-            if (j >= limit or slice[j] != '{') break;
+            if (j >= limit or slice[j] != '{') return null;
             const sub = slice[j..limit];
-            const json = balancedJsonObject(sub) orelse break;
+            const json = balancedJsonObject(sub) orelse return null;
             args = json;
             const json_off = @intFromPtr(json.ptr) - @intFromPtr(sub.ptr);
-            args_end = j + json_off + json.len;
-            break;
+            i = j + json_off + json.len;
+            // Tolerate a stray or mismatched closing quote (model often closes
+            // args with `'` even though the opener was `"`).
+            while (i < limit and (slice[i] == '"' or slice[i] == '\'')) i += 1;
+            continue;
         }
+        if (slice[i] == '"' or slice[i] == '\'') {
+            const q = slice[i];
+            const next_q = std.mem.indexOfScalar(u8, slice[i + 1 .. limit], q) orelse return null;
+            i = i + 1 + next_q + 1;
+            continue;
+        }
+        i += 1;
     }
 
-    if (name == null or args == null) return null;
+    if (name == null or args == null or k == null) return null;
+    const term = k.?;
 
-    // 3. Scan forward from the end of whichever attribute landed last to
-    //    the terminator. Tolerate a stray closing quote (model often closes
-    //    args with `'` even though the opener was `"`) and any intervening
-    //    whitespace. We accept either:
-    //      a) `/>` — self-closing.
-    //      b) `>` followed (possibly across whitespace) by `</tool*>` —
-    //         empty body, explicit close marker.
-    var k: usize = @max(name_end, args_end);
-    while (k < limit and (slice[k] == ' ' or slice[k] == '\t' or slice[k] == '\n' or slice[k] == '\r' or slice[k] == '"' or slice[k] == '\'')) k += 1;
-    if (k >= limit) return null;
-
-    if (slice[k] == '/') {
-        k += 1;
-        if (k >= limit or slice[k] != '>') return null;
-        return .{ .name = name.?, .arguments = args.?, .consumed = k + 1 };
+    // Accept either:
+    //   a) `/>` — self-closing.
+    //   b) `>` followed (possibly across whitespace) by `</tool*>` —
+    //      empty body, explicit close marker.
+    if (slice[term] == '/') {
+        if (term + 1 >= limit or slice[term + 1] != '>') return null;
+        return .{ .name = name.?, .arguments = args.?, .consumed = term + 2 };
     }
-    if (slice[k] == '>') {
-        var w: usize = k + 1;
+    if (slice[term] == '>') {
+        var w: usize = term + 1;
         while (w < slice.len and (slice[w] == ' ' or slice[w] == '\t' or slice[w] == '\n' or slice[w] == '\r')) w += 1;
         const close_markers = [_][]const u8{
             "</tool_call>",    "</tool_calls>",
