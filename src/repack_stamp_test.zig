@@ -374,3 +374,11 @@ test "repack stamp: the command line takes the documented options and refuses th
         &.{ "pack", "--pack-revision", "bad id" },
     }) |args| try testing.expectError(error.RepackBadArgs, stamp.parseArgs(a, args));
 }
+
+test "M-09: repack resolvePack refuses short name when HOME is unset instead of /tmp, while accepting absolute paths" {
+    const a = testing.allocator;
+    const abs = try repack.resolvePack(a, io(), "/nonexistent/pack", null);
+    defer a.free(abs);
+    try testing.expectEqualStrings("/nonexistent/pack", abs);
+    try testing.expectError(error.HomeNotSet, repack.resolvePack(a, io(), @import("cli.zig").aliases[0].name, null));
+}

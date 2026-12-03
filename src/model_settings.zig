@@ -427,6 +427,7 @@ pub fn parse(alloc: std.mem.Allocator, body: []const u8) !Settings {
 
 /// Missing file = empty. Unreadable or malformed = empty, logged.
 pub fn load(alloc: std.mem.Allocator, io: std.Io, path: []const u8) Settings {
+    if (path.len == 0) return .{};
     const body = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch |err| {
         if (err != error.FileNotFound) log.warn("[model-settings] {s}: unreadable ({s}), ignored\n", .{ path, @errorName(err) });
         return .{};
@@ -447,7 +448,7 @@ pub fn defaultPort(alloc: std.mem.Allocator, io: std.Io) u16 {
 }
 
 pub fn defaultPath(buf: []u8) []const u8 {
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = io_util.homeDir() orelse return "";
     return std.fmt.bufPrint(buf, "{s}/.sushi/model-settings.json", .{home}) catch "";
 }
 
@@ -1052,11 +1053,14 @@ pub fn writeEdits(alloc: std.mem.Allocator, io: std.Io, link_path: []const u8, s
 
 /// `writeEdits` over several sections in one rewrite; the caller holds `lockWrites`.
 pub fn writeSectionsLocked(alloc: std.mem.Allocator, io: std.Io, link_path: []const u8, sections: []const SectionEdits) !void {
+    if (link_path.len == 0) return error.HomeNotSet;
+    if (!std.fs.path.isAbsolute(link_path)) return error.InvalidSettingsPath;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // A rename onto a symlink replaces the link, so the write goes to the file it points at.
     const path: []const u8 = std.Io.Dir.cwd().realPathFileAlloc(io, link_path, arena) catch link_path;
+    if (!std.fs.path.isAbsolute(path)) return error.InvalidSettingsPath;
 
     const existing = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => null,
@@ -2287,4 +2291,20 @@ test "model_settings: loop keys round-trip, validate bounds, reject invalid valu
         try t.expect(!applies(k, no_baked));
         try t.expect(applies(k, ready));
     }
+}
+
+test "M-09: model_settings load and writeSectionsLocked handle empty or relative paths safely without writing .tmp to CWD" {
+    const t = std.testing;
+    var empty = load(t.allocator, t.io, "");
+    defer empty.deinit();
+    try t.expect(empty.parsed == null);
+
+    const edits = [_]Edit{.{ .key = "max_concurrent", .value = .{ .integer = 2 } }};
+    const sections = [_]SectionEdits{.{ .section = "server", .edits = &edits }};
+    try t.expectError(error.HomeNotSet, writeSectionsLocked(t.allocator, t.io, "", &sections));
+    try t.expectError(error.InvalidSettingsPath, writeSectionsLocked(t.allocator, t.io, "relative-settings.json", &sections));
+
+    var tmp_name_buf: [64]u8 = undefined;
+    const cwd_tmp = try std.fmt.bufPrint(&tmp_name_buf, ".tmp{d}", .{std.c.getpid()});
+    try t.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(t.io, cwd_tmp, .{}));
 }

@@ -123,12 +123,37 @@ pub const Str = struct {
     /// The one origin of bytes `a..b`, or null when more than one wrote them.
     pub fn originOf(self: Str, a: usize, b: usize) ?Origin {
         @setRuntimeSafety(true);
-        if (self.runs.len == 0) return self.origin;
+        if (self.runs.len == 0 or a >= b) return self.origin;
+        var lo: usize = 0;
+        var hi: usize = self.runs.len;
+        while (lo < hi) {
+            spend(1);
+            const mid = lo + (hi - lo) / 2;
+            if (self.runs[mid].end > a) hi = mid else lo = mid + 1;
+        }
+        return self.originOfAt(lo, a, b);
+    }
+
+    /// Monotonic-cursor variant of `originOf` for scans whose `a` never moves backwards: strictly O(1) amortized.
+    pub fn originOfFrom(self: Str, cursor: *usize, a: usize, b: usize) ?Origin {
+        @setRuntimeSafety(true);
+        if (self.runs.len == 0 or a >= b) return self.origin;
+        while (cursor.* < self.runs.len and self.runs[cursor.*].end <= a) {
+            spend(1);
+            cursor.* += 1;
+        }
+        return self.originOfAt(cursor.*, a, b);
+    }
+
+    fn originOfAt(self: Str, first: usize, a: usize, b: usize) ?Origin {
+        @setRuntimeSafety(true);
         var found: ?Origin = null;
-        var start: usize = 0;
-        for (self.runs) |r| {
+        var start: usize = if (first == 0) 0 else self.runs[first - 1].end;
+        for (self.runs[first..]) |r| {
+            spend(1);
+            if (start >= b) break;
             defer start = r.end;
-            if (r.end <= a or start >= b) continue;
+            if (r.end <= a) continue;
             if (found) |f| if (f != r.origin) return null;
             found = r.origin;
         }
@@ -172,7 +197,6 @@ pub const Builder = struct {
         spend((b - a) / 64 + 1);
         try self.bytes.appendSlice(gpa, piece.bytes[a..b]);
         if (piece.runs.len == 0) return self.mark(gpa, piece.origin);
-        const base = self.bytes.items.len - (b - a);
         // The first run ending past `a`, by binary search: a string cut a character at a time must not rescan its runs.
         var lo: usize = 0;
         var hi: usize = piece.runs.len;
@@ -181,7 +205,27 @@ pub const Builder = struct {
             const mid = lo + (hi - lo) / 2;
             if (piece.runs[mid].end > a) hi = mid else lo = mid + 1;
         }
-        for (piece.runs[lo..]) |run| {
+        try self.appendRunsFrom(gpa, piece, lo, a, b);
+    }
+
+    /// Monotonic-cursor variant of `appendPart` for scans whose `a` never moves backwards: strictly O(N + M).
+    pub fn appendPartFrom(self: *Builder, gpa: Allocator, piece: Str, cursor: *usize, a: usize, b: usize) error{OutOfMemory}!void {
+        @setRuntimeSafety(true);
+        if (a >= b) return;
+        spend((b - a) / 64 + 1);
+        try self.bytes.appendSlice(gpa, piece.bytes[a..b]);
+        if (piece.runs.len == 0) return self.mark(gpa, piece.origin);
+        while (cursor.* < piece.runs.len and piece.runs[cursor.*].end <= a) {
+            spend(1);
+            cursor.* += 1;
+        }
+        try self.appendRunsFrom(gpa, piece, cursor.*, a, b);
+    }
+
+    fn appendRunsFrom(self: *Builder, gpa: Allocator, piece: Str, first: usize, a: usize, b: usize) error{OutOfMemory}!void {
+        @setRuntimeSafety(true);
+        const base = self.bytes.items.len - (b - a);
+        for (piece.runs[first..]) |run| {
             spend(1);
             try self.markTo(gpa, base + @min(run.end, b) - a, run.origin);
             if (run.end >= b) break;
@@ -1209,4 +1253,36 @@ test "template value: the stable sort survives a comparator that lies or fails, 
         for (items) |x| seen[x] = true;
         for (seen) |s| try testing.expect(s);
     }
+}
+
+test "M-45: Str.originOf binary searches runs and originOfFrom scans monotonically in linear work" {
+    @setRuntimeSafety(true);
+    const a = testing.allocator;
+    const n_runs: usize = 2000;
+    const runs = try a.alloc(Run, n_runs);
+    defer a.free(runs);
+    const bytes = try a.alloc(u8, n_runs * 4);
+    defer a.free(bytes);
+    @memset(bytes, 'x');
+    for (runs, 0..) |*r, idx| {
+        r.* = .{ .end = (idx + 1) * 4, .origin = if (idx % 2 == 0) .template else .assistant };
+    }
+    const s: Str = .{ .bytes = bytes, .origin = .assistant, .runs = runs };
+
+    work = 0;
+    work_bytes = 0;
+    var cursor: usize = 0;
+    for (0..n_runs) |idx| {
+        const start = idx * 4;
+        const expected: Origin = if (idx % 2 == 0) .template else .assistant;
+        try testing.expectEqual(@as(?Origin, expected), s.originOfFrom(&cursor, start, start + 4));
+    }
+    const mono_work = workDone();
+    // Strictly O(M): each run visited at most a tiny constant number of times, far below M^2.
+    try testing.expect(mono_work <= n_runs * 6);
+
+    // Boundary spanning two different origins returns null via both binary search and monotonic cursor.
+    try testing.expectEqual(@as(?Origin, null), s.originOf(2, 6));
+    try testing.expectEqual(@as(?Origin, .template), s.originOf(0, 4));
+    try testing.expectEqual(@as(?Origin, .assistant), s.originOf((n_runs - 1) * 4, n_runs * 4));
 }

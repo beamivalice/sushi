@@ -255,6 +255,7 @@ pub fn loadAndBindDflash(
     tok: *Tokenizer,
     drafter_block_size: *u32,
 ) !?*DflashModel {
+    drafter_block_size.* = 0;
     if (drafter_dir.len == 0) return null;
     if (!dflash_mod.probeIsDflash(io, allocator, drafter_dir)) {
         log.err("Drafter at {s} is not a DFlash assistant (its config lacks block_size, mask_token_id and target_layer_ids)\n", .{drafter_dir});
@@ -361,4 +362,12 @@ test "an MLX error latched during a load is named in the log and does not reach 
     var buf: [2048]u8 = undefined;
     const text = readLoadLogForTest(path, &buf);
     try testing.expect(std.mem.indexOf(u8, text, "expected a non-empty mlx_array") != null);
+}
+
+test "L-86: loadAndBindDflash resets stale drafter_block_size to zero when no drafter is bound" {
+    var cfg = ModelConfig{};
+    var stale: u32 = 8;
+    const d = try loadAndBindDflash(testing.io, testing.allocator, &cfg, undefined, "", .{}, undefined, &stale);
+    try testing.expect(d == null);
+    try testing.expectEqual(@as(u32, 0), stale);
 }

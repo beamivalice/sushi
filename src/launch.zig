@@ -446,8 +446,8 @@ fn writeOpencodeReasoning(allocator: std.mem.Allocator, out: *std.ArrayList(u8),
     try out.appendSlice(allocator, ", \"reasoning\": true, \"interleaved\": {\"field\": \"reasoning_content\"}");
     var n: usize = 0;
     for (words) |w| {
-        if (std.mem.eql(u8, w, "on") or std.mem.eql(u8, w, "off")) continue;
-        try out.print(allocator, "{s}\"{s}\": {{\"reasoningEffort\": \"{s}\"}}", .{ if (n == 0) ", \"variants\": {" else ", ", w, w });
+        if (w.len == 0 or std.mem.eql(u8, w, "on") or std.mem.eql(u8, w, "off")) continue;
+        try out.print(allocator, "{s}\"{f}\": {{\"reasoningEffort\": \"{f}\"}}", .{ if (n == 0) ", \"variants\": {" else ", ", esc(w), esc(w) });
         n += 1;
     }
     if (n > 0) try out.append(allocator, '}');
@@ -560,13 +560,9 @@ pub fn grokConfigToml(allocator: std.mem.Allocator, base_url: []const u8, model:
 pub fn mergePiSettingsJson(allocator: std.mem.Allocator, existing: []const u8, ctx: u64) ![]u8 {
     const trimmed = std.mem.trim(u8, existing, " \t\r\n");
     const body = if (trimmed.len == 0) "{}" else existing;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch
-        try std.json.parseFromSlice(std.json.Value, allocator, "{}", .{});
-    if (parsed.value != .object) {
-        parsed.deinit();
-        parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{}", .{});
-    }
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidPiSettings;
     const a = parsed.arena.allocator();
 
     var compaction: std.json.ObjectMap = .empty;
@@ -830,10 +826,6 @@ pub fn scriptForWithThink(allocator: std.mem.Allocator, kind: AgentKind, base_ur
 
 // ── Server discovery / model pick ───────────────────────────────────────
 
-fn homeDir() []const u8 {
-    return std.mem.span(std.c.getenv("HOME") orelse return "/tmp");
-}
-
 fn curlGet(allocator: std.mem.Allocator, io: std.Io, url: []const u8) ![]u8 {
     // Plain fetch, no HF token header — this talks to OUR server, never HF.
     const result = std.process.run(allocator, io, .{
@@ -950,7 +942,8 @@ fn parseChatEntries(allocator: std.mem.Allocator, body: []const u8) !Models {
 // ── Config writes ───────────────────────────────────────────────────────
 
 fn writeAgentFile(allocator: std.mem.Allocator, io: std.Io, subdir: []const u8, name: []const u8, content: []const u8) !void {
-    const dir_path = try std.fmt.allocPrint(allocator, "{s}/.sushi/{s}", .{ homeDir(), subdir });
+    const home = try io_util.requireHomeDir();
+    const dir_path = try std.fmt.allocPrint(allocator, "{s}/.sushi/{s}", .{ home, subdir });
     defer allocator.free(dir_path);
     try io_util.makeDirPath(io, dir_path);
     var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
@@ -977,10 +970,13 @@ fn writeConfigs(allocator: std.mem.Allocator, io: std.Io, kind: AgentKind, base_
             const json = try piModelsJson(allocator, base_url, entries);
             defer allocator.free(json);
             try writeAgentFile(allocator, io, "pi", "models.json", json);
-            const settings_path = try std.fmt.allocPrint(allocator, "{s}/.sushi/pi/settings.json", .{homeDir()});
+            const home = try io_util.requireHomeDir();
+            const settings_path = try std.fmt.allocPrint(allocator, "{s}/.sushi/pi/settings.json", .{home});
             defer allocator.free(settings_path);
-            const existing = std.Io.Dir.cwd().readFileAlloc(io, settings_path, allocator, .limited(1 << 20)) catch
-                try allocator.dupe(u8, "{}");
+            const existing = std.Io.Dir.cwd().readFileAlloc(io, settings_path, allocator, .limited(1 << 20)) catch |err| switch (err) {
+                error.FileNotFound => try allocator.dupe(u8, "{}"),
+                else => return err,
+            };
             defer allocator.free(existing);
             const settings = try mergePiSettingsJson(allocator, existing, budget.context);
             defer allocator.free(settings);
@@ -992,7 +988,8 @@ fn writeConfigs(allocator: std.mem.Allocator, io: std.Io, kind: AgentKind, base_
             try writeAgentFile(allocator, io, "omp", "models.yml", yml);
         },
         .codex => {
-            const instr_path = try std.fmt.allocPrint(allocator, "{s}/.sushi/codex/model-instructions.md", .{homeDir()});
+            const home = try io_util.requireHomeDir();
+            const instr_path = try std.fmt.allocPrint(allocator, "{s}/.sushi/codex/model-instructions.md", .{home});
             defer allocator.free(instr_path);
             const toml = try codexConfigToml(allocator, base_url, model, budget, instr_path);
             defer allocator.free(toml);
@@ -1206,7 +1203,7 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         const dir_path = if (config_root) |root|
             try std.fmt.allocPrint(allocator, "{s}/opencode", .{root})
         else
-            try std.fmt.allocPrint(allocator, "{s}/.config/opencode", .{homeDir()});
+            try std.fmt.allocPrint(allocator, "{s}/.config/opencode", .{try io_util.requireHomeDir()});
         defer allocator.free(dir_path);
         const backup_path = @import("opencode_persist.zig").save(allocator, io, dir_path, oc_config.?, models.entries) catch |err| {
             log.err("could not persist OpenCode config: {s}\n", .{@errorName(err)});
@@ -1443,6 +1440,29 @@ test "pi settings.json merge scales compaction to the window and keeps the rest"
     const bc = bp.value.object.get("compaction").?.object;
     try t.expectEqual(@as(i64, 16384), bc.get("reserveTokens").?.integer);
     try t.expectEqual(@as(i64, 20000), bc.get("keepRecentTokens").?.integer);
+
+    // L-31: malformed or non-object settings.json must propagate an error instead of wiping user settings.
+    try t.expectError(error.SyntaxError, mergePiSettingsJson(t.allocator, "{bad json", 24576));
+    try t.expectError(error.InvalidPiSettings, mergePiSettingsJson(t.allocator, "[1, 2, 3]", 24576));
+    try t.expectError(error.InvalidPiSettings, mergePiSettingsJson(t.allocator, "42", 24576));
+}
+
+test "H-04: opencode config escapes special characters in reasoning_efforts" {
+    const efforts = [_][]const u8{ "low", "high\",\"injected\":true,\"x\":\"y", "med\\slash\nline", "" };
+    const entries = [_]Entry{
+        .{ .id = "m1", .budget = budgetForContext(24576), .vision = false, .loaded = true, .efforts = &efforts },
+    };
+    const json = try opencodeJson(t.allocator, "http://127.0.0.1:12345", "m1", &entries);
+    defer t.allocator.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
+    defer parsed.deinit();
+    const m1 = parsed.value.object.get("provider").?.object.get("sushi").?.object.get("models").?.object.get("m1").?.object;
+    const variants = m1.get("variants").?.object;
+    try t.expect(variants.get("injected") == null);
+    try t.expectEqualStrings("low", variants.get("low").?.object.get("reasoningEffort").?.string);
+    try t.expectEqualStrings("high\",\"injected\":true,\"x\":\"y", variants.get("high\",\"injected\":true,\"x\":\"y").?.object.get("reasoningEffort").?.string);
+    try t.expectEqualStrings("med\\slash\nline", variants.get("med\\slash\nline").?.object.get("reasoningEffort").?.string);
+    try t.expect(variants.get("") == null);
 }
 
 test "opencode config: limit.output is the compaction reserve" {

@@ -107,7 +107,7 @@ var g_default_port: u16 = logic.default_port;
 var g_saved: logic.SavedPorts = .{};
 /// The "Listen on LAN" switch: Start binds `lan_host` while it is on. The main thread's.
 var g_lan: bool = false;
-var g_home: []const u8 = "/tmp";
+var g_home: []const u8 = "";
 var g_sushi_found = false;
 var g_sibling_brew = false;
 /// The path sushibar was started by, unresolved: a Homebrew link follows the keg of the day.
@@ -1489,7 +1489,7 @@ pub fn main(init: std.process.Init) !void {
     if (!logic.guiSession(env("SSH_CONNECTION"), env("SSH_TTY")))
         fail("no GUI session (this is an ssh login): run sushibar from the Mac's desktop session", .{});
 
-    g_home = env("HOME") orelse "/tmp";
+    g_home = io_util.homeDir() orelse fail("HOME is not set", .{});
     var p1: [std.fs.max_path_bytes]u8 = undefined;
     var p3: [std.fs.max_path_bytes]u8 = undefined;
     g_bar_pid_path = try gpa.dupe(u8, proc.pidFilePath(&p1, g_home, bar_pid_name) orelse fail("HOME is too long", .{}));

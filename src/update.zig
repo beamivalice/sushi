@@ -727,9 +727,21 @@ fn selfDir(io: std.Io, buf: []u8) ?[]const u8 {
     return std.fs.path.dirname(buf[0..n]);
 }
 
+/// Refusal message when another process is running a binary from `dir`.
+pub fn busyInstallRefusal(dir: []const u8, buf: []u8, other_pid: ?c_int) ?[]const u8 {
+    const pid = other_pid orelse return null;
+    return std.fmt.bufPrint(buf, "sushi (pid {d}) is running from {s}: stop it first, or pass --force", .{ pid, dir }) catch "another sushi process is running from this install";
+}
+
+/// Combined install + busy-process check for a directory, testable without probing the live process table.
+pub fn installOrBusyRefusal(io: std.Io, dir: []const u8, buf: []u8, other_pid: ?c_int) ?[]const u8 {
+    if (installRefusal(io, dir, buf)) |why| return why;
+    return busyInstallRefusal(dir, buf, other_pid);
+}
+
 pub fn selfInstallRefusal(io: std.Io, path_buf: []u8, buf: []u8) ?[]const u8 {
     const dir = selfDir(io, path_buf) orelse return "cannot find the running binary";
-    return installRefusal(io, dir, buf);
+    return installOrBusyRefusal(io, dir, buf, otherProcessIn(dir));
 }
 
 /// When `/v1/update` or `/update` asked for it, replaces this (already shut down) server with
@@ -858,7 +870,7 @@ fn locate(arena: Allocator, io: std.Io, opts: Options) !Install {
     var rbuf: [512]u8 = undefined;
     if (installRefusal(io, dir, &rbuf)) |why| return fail("{s}", .{why});
     if (opts.relaunch == null and !opts.force) {
-        if (otherProcessIn(dir)) |pid| return fail("sushi (pid {d}) is running from {s}: stop it first, or pass --force", .{ pid, dir });
+        if (busyInstallRefusal(dir, &rbuf, otherProcessIn(dir))) |why| return fail("{s}", .{why});
     }
     const parent = std.fs.path.dirname(dir).?;
     const work = try std.fmt.allocPrint(arena, "{s}/.{s}.update", .{ parent, std.fs.path.basename(dir) });
@@ -1184,6 +1196,25 @@ test "update: a source build refuses by name; a release install passes" {
     const release = try std.fmt.bufPrint(&pbuf, "{s}/dotfiles/sushi-macos-arm64", .{root});
     try testing.expect(!isSourceBuild(io, release));
     try testing.expect(installRefusal(io, release, &buf) == null);
+    try testing.expect(installOrBusyRefusal(io, release, &buf, null) == null);
+    const busy_why = installOrBusyRefusal(io, release, &buf, 4242).?;
+    try testing.expect(std.mem.indexOf(u8, busy_why, "pid 4242") != null);
+    try testing.expect(std.mem.indexOf(u8, busy_why, "is running from") != null);
+    // Guard turns busy-install refusal into 409 Conflict before shutting down the server.
+    const g = guard(.{
+        .bind_host = "127.0.0.1",
+        .port = 12345,
+        .peer_loopback = true,
+        .origin = "http://127.0.0.1:12345",
+        .key_set = false,
+        .key_ok = true,
+        .host_managed = false,
+        .busy = false,
+        .install = busy_why,
+        .available = true,
+    }).?;
+    try testing.expectEqual(@as(u16, 409), g.code);
+    try testing.expect(std.mem.indexOf(u8, g.message, "pid 4242") != null);
     try testing.expect(std.mem.endsWith(u8, installRefusal(io, try std.fmt.bufPrint(&pbuf, "{s}/bare", .{root}), &buf).?, "is not a release install (no lib/ beside sushi)"));
     try testing.expectEqualStrings("part of an app bundle: update the app", installRefusal(io, "/Applications/Sushi.app/Contents/MacOS", &buf).?);
 }

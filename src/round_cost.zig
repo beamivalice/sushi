@@ -989,12 +989,9 @@ pub fn parse(text: []const u8, layout: Layout) ?Table {
     return t;
 }
 
-fn homeDir() []const u8 {
-    return std.mem.span(std.c.getenv("HOME") orelse return "/tmp");
-}
-
 fn cachePath(buf: []u8, key: []const u8) ?[]const u8 {
-    return std.fmt.bufPrint(buf, "{s}/.sushi/round-cost/{s}.txt", .{ homeDir(), key }) catch null;
+    const home = io_util.homeDir() orelse return null;
+    return std.fmt.bufPrint(buf, "{s}/.sushi/round-cost/{s}.txt", .{ home, key }) catch null;
 }
 
 /// Read one table file at `key`, parsed under `layout`. Null on anything at all.
@@ -1043,7 +1040,8 @@ pub fn loadCached(allocator: std.mem.Allocator, io: std.Io, key: []const u8, lay
 pub fn storeCached(io: std.Io, key: []const u8, t: *const Table, arch_diag_armed: bool) void {
     if (!storeShouldWrite(persistEnabled(), persistDiagArmed(arch_diag_armed), key.len)) return;
     var dir_buf: [512]u8 = undefined;
-    const dir = std.fmt.bufPrint(&dir_buf, "{s}/.sushi/round-cost", .{homeDir()}) catch return;
+    const home = io_util.homeDir() orelse return;
+    const dir = std.fmt.bufPrint(&dir_buf, "{s}/.sushi/round-cost", .{home}) catch return;
     io_util.makeDirPath(io, dir) catch return;
     var path_buf: [512]u8 = undefined;
     const path = cachePath(&path_buf, key) orelse return;

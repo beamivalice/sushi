@@ -2,6 +2,7 @@
 //! live under its `"server"` object, a model's under its absolute path. A launch flag outranks the file, so a key
 //! a flag pins is reported locked; the file still takes the write, for the next start without that flag.
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const http = @import("http.zig");
 const log = @import("log.zig");
 const model_settings = @import("model_settings.zig");
@@ -797,8 +798,10 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
     defer file.deinit();
     const rows = try collectRows(allocator, registry);
     defer allocator.free(rows);
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
-    const default_dir = try std.fmt.allocPrint(allocator, "{s}/.sushi/models", .{home});
+    const default_dir = if (io_util.homeDir()) |home|
+        try std.fmt.allocPrint(allocator, "{s}/.sushi/models", .{home})
+    else
+        try allocator.dupe(u8, "");
     defer allocator.free(default_dir);
     const hf_dir = model_discovery.hfHubCacheRoot(allocator) catch null;
     defer if (hf_dir) |p| allocator.free(p);
@@ -858,6 +861,10 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
     };
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = model_settings.defaultPath(&path_buf);
+    if (path.len == 0) {
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "HOME is not set; cannot persist settings", 400);
+        return;
+    }
     var model_path: []const u8 = "";
     var model_entry: ?*model_registry_mod.LoadedModel = null;
     var model_loaded = false;

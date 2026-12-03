@@ -658,6 +658,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     txn.vision_ptr = try weights_mod.loadVisionEncoder(sch.allocator, params.config, xfm_ptr, weights_ptr, load_vision);
     weights_mod.restoreRoundCostTable(sch.allocator, sch.io, params.config, params.model_dir, xfm_ptr);
+    sch.drafter_block_size = 0;
     txn.dflash_ptr = try weights_mod.loadAndBindDflash(sch.io, sch.allocator, params.config, xfm_ptr, drafter_dir, kv_quant_config, params.tok, &sch.drafter_block_size);
 
     const mtp_cost_surface: spec_kind.MtpCostSurface = .generic;

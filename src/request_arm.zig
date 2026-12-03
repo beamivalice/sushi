@@ -157,6 +157,7 @@ fn thinkBoundWithBudget(
 }
 
 pub const TOOL_CHOICE_UNDECLARED = "tool_choice names a function that is not in tools";
+pub const TOOL_CHOICE_REQUIRES_TOOLS = "tool_choice requires at least one tool in tools";
 
 /// The decode-time half of tool_choice "none": the template's call opener, appended to `eos_ids`
 /// when it is one token so a model that sees earlier calls in the history stops instead of writing one as plain text.

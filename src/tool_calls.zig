@@ -2331,6 +2331,27 @@ pub fn toolChoiceNamesUndeclared(allocator: std.mem.Allocator, choice: ToolChoic
     return !toolNameIsDeclared(allocator, tools_json orelse "[]", name);
 }
 
+pub const ToolChoiceFault = enum {
+    none,
+    no_tools_declared,
+    undeclared_name,
+};
+
+/// Validates `choice` against whether the request declared any tools (`has_tools`) and their JSON (`tools_json`).
+/// Allows `auto`/`none` even when `tools` is absent/empty; rejects `required` or `named` without tools, and
+/// rejects a `named` tool missing from `tools_json`.
+pub fn validateToolChoice(allocator: std.mem.Allocator, choice: ToolChoice, has_tools: bool, tools_json: ?[]const u8) ToolChoiceFault {
+    if (!has_tools) {
+        return switch (choice) {
+            .auto, .none => .none,
+            .required => .no_tools_declared,
+            .named => .undeclared_name,
+        };
+    }
+    if (toolChoiceNamesUndeclared(allocator, choice, tools_json)) return .undeclared_name;
+    return .none;
+}
+
 test "parseToolChoice reads every surface's wire shape" {
     const Case = struct { json: []const u8, want: ToolChoice };
     const cases = [_]Case{
@@ -2370,6 +2391,21 @@ test "a named tool_choice must name a declared tool" {
     try testing.expect(toolChoiceNamesUndeclared(allocator, .{ .named = "get_time" }, null));
     try testing.expect(!toolChoiceNamesUndeclared(allocator, .required, tools));
     try testing.expect(!toolChoiceNamesUndeclared(allocator, .auto, null));
+}
+
+test "M-56: validateToolChoice rejects required or named when no tools are declared, allows auto and none" {
+    const allocator = testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"get_time","parameters":{}}}]
+    ;
+    try testing.expectEqual(ToolChoiceFault.none, validateToolChoice(allocator, .auto, false, null));
+    try testing.expectEqual(ToolChoiceFault.none, validateToolChoice(allocator, .none, false, null));
+    try testing.expectEqual(ToolChoiceFault.no_tools_declared, validateToolChoice(allocator, .required, false, null));
+    try testing.expectEqual(ToolChoiceFault.no_tools_declared, validateToolChoice(allocator, .required, false, "[]"));
+    try testing.expectEqual(ToolChoiceFault.undeclared_name, validateToolChoice(allocator, .{ .named = "get_time" }, false, null));
+    try testing.expectEqual(ToolChoiceFault.none, validateToolChoice(allocator, .required, true, tools));
+    try testing.expectEqual(ToolChoiceFault.none, validateToolChoice(allocator, .{ .named = "get_time" }, true, tools));
+    try testing.expectEqual(ToolChoiceFault.undeclared_name, validateToolChoice(allocator, .{ .named = "other" }, true, tools));
 }
 
 test "declaredToolNames lists every function a tools array declares, in order" {

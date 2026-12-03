@@ -184,7 +184,9 @@ pub fn folderOpenRefusal(err: FolderError) error{Canceled}![]const u8 {
 /// relative to `root`. A folder whose path names a secret store is refused.
 pub fn changeRoot(allocator: std.mem.Allocator, io: std.Io, root: []const u8, home: []const u8, arg: []const u8) !RootChange {
     const target = std.mem.trim(u8, arg, " \t\r\n");
-    const joined = if (std.mem.eql(u8, target, "~") or std.mem.startsWith(u8, target, "~/"))
+    const is_home_rel = std.mem.eql(u8, target, "~") or std.mem.startsWith(u8, target, "~/");
+    if (is_home_rel and home.len == 0) return .{ .refused = "HOME is not set" };
+    const joined = if (is_home_rel)
         try std.fs.path.join(allocator, &.{ home, target[1..] })
     else if (std.fs.path.isAbsolute(target))
         try allocator.dupe(u8, target)
@@ -1616,7 +1618,9 @@ fn userRealPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Con
 /// `view_image`; an absolute or `~` path may leave the folder. `refused` is worded for the user.
 pub fn loadUserImage(allocator: std.mem.Allocator, io: std.Io, root: []const u8, home: []const u8, path: []const u8) !ImageLoad {
     const target = std.mem.trim(u8, path, " \t\r\n");
-    const expanded = if (std.mem.eql(u8, target, "~") or std.mem.startsWith(u8, target, "~/"))
+    const is_home_rel = std.mem.eql(u8, target, "~") or std.mem.startsWith(u8, target, "~/");
+    if (is_home_rel and home.len == 0) return .{ .refused = "HOME is not set" };
+    const expanded = if (is_home_rel)
         try std.fs.path.join(allocator, &.{ home, target[1..] })
     else
         try allocator.dupe(u8, target);
@@ -2801,5 +2805,27 @@ test "M-03/L-27: search_files enforces anchors/word boundaries and notes literal
         defer allocator.free(text);
         try expectStartsWith("no matches for \"^nomatch$\" in .", text);
         try expectContains("regex failed to compile", text, false);
+    }
+}
+
+test "M-09: changeRoot and loadUserImage refuse tilde paths when HOME is unset instead of resolving to root" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    for ([_][]const u8{ "~", "~/tmp", "  ~/tmp  " }) |arg| {
+        const cd = try changeRoot(a, io, root, "", arg);
+        switch (cd) {
+            .refused => |msg| try std.testing.expectEqualStrings("HOME is not set", msg),
+            else => return error.TestExpectedRefusal,
+        }
+        const img = try loadUserImage(a, io, root, "", arg);
+        switch (img) {
+            .refused => |msg| try std.testing.expectEqualStrings("HOME is not set", msg),
+            else => return error.TestExpectedRefusal,
+        }
     }
 }

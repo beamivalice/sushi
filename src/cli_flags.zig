@@ -414,8 +414,18 @@ pub fn parseLaunchArgs(
             out.decode_share_flag = args[i];
         } else if (std.mem.eql(u8, args[i], "--max-concurrent") and flag_value.follows(args, i)) {
             i += 1;
-            server_state.max_concurrent = flagInt(u32, "--max-concurrent", args[i], 1);
-            server_state.max_concurrent_flag = server_state.max_concurrent;
+            const n = parseMaxConcurrent(args[i]) catch |err| switch (err) {
+                error.BelowMin, error.Invalid => {
+                    log.err("--max-concurrent: expected a whole number of at least 1; got '{s}'\n", .{args[i]});
+                    std.process.exit(1);
+                },
+                error.AboveMax => {
+                    log.err("--max-concurrent: expected a whole number of at most {d}; got '{s}'\n", .{ MAX_CONCURRENT_CAP, args[i] });
+                    std.process.exit(1);
+                },
+            };
+            server_state.max_concurrent = n;
+            server_state.max_concurrent_flag = n;
         } else if (std.mem.eql(u8, args[i], "--model-dir") and flag_value.follows(args, i)) {
             // REPEATABLE. A user's library can live in more than one place (the
             // app's download folder, an external drive, an LM Studio tree), and
@@ -712,6 +722,16 @@ pub fn pinLaunchFlags(given: struct {
     if (given.loop.cd_ref_given) locks.modelMut("loop_cd_ref").pin("{s}", .{@tagName(given.loop.cd_ref)});
 }
 
+/// Upper bound on `--max-concurrent` so scheduler slot-cap arithmetic (`cap + 32`) never wraps `u32`.
+pub const MAX_CONCURRENT_CAP: u32 = 4096;
+
+pub fn parseMaxConcurrent(text: []const u8) error{ Invalid, BelowMin, AboveMax }!u32 {
+    const n = std.fmt.parseInt(u32, text, 10) catch return error.Invalid;
+    if (n < 1) return error.BelowMin;
+    if (n > MAX_CONCURRENT_CAP) return error.AboveMax;
+    return n;
+}
+
 /// A flag's whole-number value, or a named error and exit: a bad value never falls back to a default.
 fn flagInt(comptime T: type, flag: []const u8, text: []const u8, min: T) T {
     return cli_mod.parseFlagInt(T, text, min) orelse {
@@ -986,4 +1006,15 @@ test "launch flags: --loop, --no-loop, --loop-depth, --loopcd-omega, and --loopc
         .loop = .{ .no_loop = true, .loop_flag_given = true },
     });
     try std.testing.expectEqualStrings("--loop off", model_settings_mod.launch_locks.model("loop").?.text());
+}
+
+test "L-47: parseMaxConcurrent enforces 1..MAX_CONCURRENT_CAP so cap + 32 cannot wrap u32" {
+    try std.testing.expectEqual(@as(u32, 1), try parseMaxConcurrent("1"));
+    try std.testing.expectEqual(@as(u32, 16), try parseMaxConcurrent("16"));
+    try std.testing.expectEqual(MAX_CONCURRENT_CAP, try parseMaxConcurrent("4096"));
+    try std.testing.expectError(error.BelowMin, parseMaxConcurrent("0"));
+    try std.testing.expectError(error.AboveMax, parseMaxConcurrent("4097"));
+    try std.testing.expectError(error.AboveMax, parseMaxConcurrent("4294967295"));
+    try std.testing.expectError(error.Invalid, parseMaxConcurrent("-1"));
+    try std.testing.expectError(error.Invalid, parseMaxConcurrent("abc"));
 }

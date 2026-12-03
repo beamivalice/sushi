@@ -145,11 +145,19 @@ pub fn handleChatCompletions(
     defer if (tools_json) |t| allocator.free(t);
     if (has_tools) {
         tools_json = try request_parse.chatToolsJson(allocator, root);
-        if (tool_calls_mod.toolChoiceNamesUndeclared(allocator, tool_choice, tools_json)) {
+    }
+    switch (tool_calls_mod.validateToolChoice(allocator, tool_choice, has_tools, tools_json)) {
+        .none => {},
+        .no_tools_declared => {
+            log.warn("POST /v1/chat/completions -> 400 (tool_choice forces a tool with no tools declared)\n", .{});
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_arm.TOOL_CHOICE_REQUIRES_TOOLS, 400);
+            return;
+        },
+        .undeclared_name => {
             log.warn("POST /v1/chat/completions -> 400 (tool_choice names an undeclared function)\n", .{});
             try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_arm.TOOL_CHOICE_UNDECLARED, 400);
             return;
-        }
+        },
     }
 
     var stop_sequences = std.ArrayList([]const u8).empty;
@@ -1862,5 +1870,46 @@ test "chat non-stream omits reasoning_content on budget=0" {
         const msg = parsed.value.object.get("choices").?.array.items[0].object.get("message").?.object;
         try std.testing.expect(msg.get("reasoning_content") == null);
         try std.testing.expectEqualStrings("ok", msg.get("content").?.string);
+    }
+}
+
+test "M-56: handleChatCompletions returns 400 when tool_choice forces a tool with no tools declared" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    var lm: LoadedModel = undefined;
+    lm.id = "m";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+    lm.tokenize_cache = null;
+
+    const cases = [_][]const u8{
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"required\"}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[],\"tool_choice\":\"required\"}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_time\"}}}",
+    };
+    for (cases) |body| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        try handleChatCompletions(a, &conn, body, &lm);
+        _ = std.c.close(sv[0]);
+        const raw = try readPairToEnd(a, sv[1]);
+        defer a.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 Bad Request\r\n"));
     }
 }

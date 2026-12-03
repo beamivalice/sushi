@@ -1455,12 +1455,15 @@ pub fn argsServe(args: []const u8, port: u16) bool {
     return serving and port_ok;
 }
 
-/// The value of `--log-file` in a process's arguments.
+/// The value of `--log-file` in a process's arguments; the last one wins, as the server reads them.
 pub fn argsLogFile(args: []const u8) ?[]const u8 {
     var it = ProcArgs.init(args) orelse return null;
     var prev: []const u8 = "";
-    while (it.next()) |a| : (prev = a) if (std.mem.eql(u8, prev, "--log-file")) return a;
-    return null;
+    var out: ?[]const u8 = null;
+    while (it.next()) |a| : (prev = a) if (std.mem.eql(u8, prev, "--log-file")) {
+        out = a;
+    };
+    return out;
 }
 
 /// `name` in the directory of the running executable.
@@ -3412,6 +3415,14 @@ test "api key: the server's own --api-key, or the variable --api-key-env names i
     try std.testing.expect(argsApiKey(procargsEnv(&.{ "sushi", "--api-key-env", "MISSING" }, &.{"MISSING_NOT=x"})) == null);
     try std.testing.expect(argsApiKey(procargsEnv(&.{ "sushi", "--api-key-env", "K" }, &.{"K="})) == null);
     try std.testing.expect(argsApiKey(procargs(&.{ "sushi", "--model", "--api-key-env" })) == null);
+}
+
+test "L-114: argsLogFile takes the last --log-file occurrence, matching server CLI parsing" {
+    try std.testing.expectEqualStrings("/var/log/a.log", argsLogFile(procargs(&.{ "sushi", "--serve", "--log-file", "/var/log/a.log" })).?);
+    try std.testing.expectEqualStrings("/var/log/last.log", argsLogFile(procargs(&.{ "sushi", "--log-file", "/var/log/first.log", "--port", "12345", "--log-file", "/var/log/last.log" })).?);
+    try std.testing.expectEqualStrings("off", argsLogFile(procargs(&.{ "sushi", "--log-file", "/var/log/first.log", "--log-file", "off" })).?);
+    try std.testing.expect(argsLogFile(procargs(&.{ "sushi", "--serve" })) == null);
+    try std.testing.expect(argsLogFile(procargs(&.{ "sushi", "--log-file" })) == null);
 }
 
 test "force stop: a Stop that has not taken after its wait offers Force Stop on the pid it signalled" {

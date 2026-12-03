@@ -1117,22 +1117,26 @@ fn collapseDoubledThinkTags(allocator: std.mem.Allocator, rendered: Spans) !Span
     const tag = "</think>";
     const needle = "</think></think>";
     const text = rendered.bytes;
-    if (std.mem.indexOf(u8, text, needle) == null) return dupeSpans(allocator, rendered);
+    var i = std.mem.indexOf(u8, text, needle) orelse return dupeSpans(allocator, rendered);
     var out: template_engine.Builder = .{};
     errdefer out.deinit(allocator);
     try out.bytes.ensureTotalCapacity(allocator, text.len);
     // At each `</think></think>` drop the FIRST tag and look again from the survivor, so 3x, 4x, … also collapse
-    // to one; every kept byte keeps its origin.
+    // to one; every kept byte keeps its origin. Monotonic cursors keep collapse strictly O(N + M).
     var keep_from: usize = 0;
-    var i: usize = 0;
-    while (i < text.len) {
-        if (std.mem.startsWith(u8, text[i..], needle) and rendered.originOf(i, i + needle.len) == .template) {
-            try out.appendPart(allocator, rendered, keep_from, i);
+    var origin_cursor: usize = 0;
+    var append_cursor: usize = 0;
+    while (true) {
+        if (rendered.originOfFrom(&origin_cursor, i, i + needle.len) == .template) {
+            try out.appendPartFrom(allocator, rendered, &append_cursor, keep_from, i);
             i += tag.len;
             keep_from = i;
-        } else i += 1;
+        } else {
+            i += 1;
+        }
+        i = std.mem.indexOfPos(u8, text, i, needle) orelse break;
     }
-    try out.appendPart(allocator, rendered, keep_from, text.len);
+    try out.appendPartFrom(allocator, rendered, &append_cursor, keep_from, text.len);
     return ownBuilt(allocator, &out);
 }
 

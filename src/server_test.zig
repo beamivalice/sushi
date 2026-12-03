@@ -4985,7 +4985,9 @@ test "the metrics feed's refusal carries the error envelope the page reads error
     const E = struct { @"error": struct { message: []const u8 } };
     const parsed = try std.json.parseFromSlice(E, t.allocator, responseBody(response), .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    try t.expect(std.mem.indexOf(u8, parsed.value.@"error".message, "--metrics") != null);
+    try t.expect(std.mem.indexOf(u8, parsed.value.@"error".message, "--no-metrics") != null);
+    try t.expect(std.mem.indexOf(u8, parsed.value.@"error".message, "POST /metrics/enable") != null);
+    try t.expect(std.mem.indexOf(u8, parsed.value.@"error".message, "with --metrics") == null);
 }
 
 test "serve: a request line the router cannot split, or one after a leading CRLF, is answered, never closed bare" {
@@ -5017,6 +5019,8 @@ test "metrics off: /metrics answers its 503 in plain text for a scraper, /metric
     const head = text[0 .. std.mem.indexOf(u8, text, "\r\n\r\n") orelse return error.NoHead];
     try t.expectEqualStrings("text/plain", http_head.value(head, "content-type") orelse "");
     try t.expect(std.mem.startsWith(u8, responseBody(text), "metrics not enabled"));
+    try t.expect(std.mem.indexOf(u8, responseBody(text), "--no-metrics") != null);
+    try t.expect(std.mem.indexOf(u8, responseBody(text), "with --metrics") == null);
     const json = try serveOneForTest("GET /metrics.json HTTP/1.1\r\n\r\n");
     defer t.allocator.free(json);
     try t.expect(std.mem.startsWith(u8, json, "HTTP/1.1 503 Service Unavailable\r\n"));
@@ -5972,4 +5976,29 @@ test "server: /props, /v1/models, and /v1/settings expose loop status and valida
     Scenario.checked = 0;
     try eachArch(4, .{ .shared = true }, Scenario.run);
     try testing.expect(Scenario.checked > 0);
+}
+
+test "L-101: oversized ?model= (>512 bytes) returns HTTP 400 on /props and /v1/models/load-preview instead of falling back" {
+    const a = testing.allocator;
+    var sch = scheduler_mod.submitTestScheduler(a, 1);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+    const prev_sch = server_state.global_scheduler;
+    server_state.global_scheduler = &sch;
+    defer server_state.global_scheduler = prev_sch;
+
+    var long_id: [513]u8 = undefined;
+    @memset(&long_id, 'm');
+    for ([_][]const u8{ "/props", "/v1/models/load-preview" }) |route| {
+        const req = try std.fmt.allocPrint(a, "GET {s}?model={s} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{ route, &long_id });
+        defer a.free(req);
+        const resp = try serveOneForTest(req);
+        defer a.free(resp);
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 Bad Request\r\n"));
+        try testing.expect(std.mem.indexOf(u8, responseBody(resp), "too long") != null);
+    }
 }

@@ -75,6 +75,24 @@ pub fn diagEnvValueOn(raw: ?[*:0]const u8) bool {
     return v[0] != 0 and v[0] != '0';
 }
 
+/// Pure core of `homeDir`: returns the non-empty slice from `raw`, or null when unset/empty.
+/// Never falls back to a shared world-writable directory such as `/tmp`.
+pub fn homeDirFrom(raw: ?[*:0]const u8) ?[]const u8 {
+    const ptr = raw orelse return null;
+    const s = std.mem.span(ptr);
+    return if (s.len > 0) s else null;
+}
+
+/// Returns `$HOME` when set and non-empty, or null when unset/empty.
+pub fn homeDir() ?[]const u8 {
+    return homeDirFrom(std.c.getenv("HOME"));
+}
+
+/// Returns `$HOME` or `error.HomeNotSet`.
+pub fn requireHomeDir() error{HomeNotSet}![]const u8 {
+    return homeDir() orelse error.HomeNotSet;
+}
+
 pub fn diagEnvOn(name: [*:0]const u8) bool {
     return diagEnvValueOn(std.c.getenv(name));
 }
@@ -203,4 +221,10 @@ test "checkedOffT and readExact reject u64 and off_t overflows without panicking
     try t.expectError(error.FillReadFailed, readExact(fd, &dst, max_off));
     try t.expectError(error.FillReadFailed, readExact(fd, &dst, max_off - 4));
     try t.expectError(error.FillShortRead, readExact(fd, &dst, 0));
+}
+
+test "M-09: homeDirFrom returns null on unset or empty HOME instead of /tmp" {
+    try std.testing.expectEqual(@as(?[]const u8, null), homeDirFrom(null));
+    try std.testing.expectEqual(@as(?[]const u8, null), homeDirFrom(""));
+    try std.testing.expectEqualStrings("/var/empty", homeDirFrom("/var/empty").?);
 }

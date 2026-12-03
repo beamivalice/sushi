@@ -871,7 +871,7 @@ pub fn handleConnection(
                 // Quiet: don't dump the ~3 KB scrape body every 2 s at debug level.
                 try http_conn.sendResponseQuiet(stream, "200 OK", "text/plain; version=0.0.4; charset=utf-8", out.written());
             } else {
-                try http_conn.sendResponse(stream, "503 Service Unavailable", "text/plain", "metrics not enabled (start with --metrics, or POST /metrics/enable)");
+                try http_conn.sendResponse(stream, "503 Service Unavailable", "text/plain", "metrics not enabled (remove --no-metrics, or POST /metrics/enable)");
             }
             return;
         },
@@ -892,7 +892,7 @@ pub fn handleConnection(
                 // Quiet: dashboards poll this ~1 Hz — don't log the body.
                 try http_conn.sendResponseQuiet(stream, "200 OK", "application/json", out.written());
             } else {
-                try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "metrics_disabled", "Metrics are off: start sushi with --metrics, or POST /metrics/enable", 503);
+                try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "metrics_disabled", "Metrics are off: remove --no-metrics, or POST /metrics/enable", 503);
             }
             return;
         },
@@ -1062,7 +1062,16 @@ pub fn handleConnection(
         } else null,
     };
     var query_model_buf: [512]u8 = undefined;
-    const target_model_id = if (gemini_route) |gr| gr.model else (body_model_id orelse request_parse.queryModel(&query_model_buf, raw_path) orelse "");
+    const query_model_id: ?[]const u8 = if (gemini_route == null) switch (request_parse.queryModel(&query_model_buf, raw_path)) {
+        .absent => null,
+        .ok => |m| m,
+        .too_long => {
+            log.warn("{s} {s} -> 400 (query model parameter too long)\n", .{ method, path });
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_parse.QUERY_MODEL_TOO_LONG, 400);
+            return;
+        },
+    } else null;
+    const target_model_id = if (gemini_route) |gr| gr.model else (body_model_id orelse query_model_id orelse "");
     const requested_model_id = (try routeModel(allocator, stream, registry, target_model_id)) orelse return;
     // A text-gen route aimed at a KNOWN non-text model is refused before the load it would cost; the post-load
     // `text_gen_reject` below stays the authoritative crash barrier.

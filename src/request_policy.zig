@@ -81,6 +81,13 @@ pub fn renderConfigFor(chat_config: *const chat_mod.ChatConfig, request_preserve
     return cfg;
 }
 
+fn cacheContextLimit(cfg: *const model_mod.ModelConfig) u32 {
+    if (server_state.server_config.max_context_size > 0) return server_state.server_config.max_context_size;
+    if (cfg.overrides.ctx > 0) return cfg.overrides.ctx;
+    if (cfg.pinned_context > 0) return cfg.pinned_context;
+    return cfg.contextCap();
+}
+
 pub fn cachedFormatChat(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -96,8 +103,8 @@ pub fn cachedFormatChat(
     continue_final: bool,
 ) ![]u32 {
     const cache_ptr: ?*tokenize_cache_mod.TokenizeCache = if (lm.tokenize_cache) |*tc| tc else null;
-    const key_opt: ?tokenize_cache_mod.TokenizeCache.Key = if (cache_ptr != null)
-        try tokenize_cache_mod.TokenizeCache.keyFor(allocator, messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final, chat_config.preserve_thinking)
+    const key_opt: ?tokenize_cache_mod.TokenizeCache.Key = if (cache_ptr) |cache|
+        try tokenize_cache_mod.TokenizeCache.keyForCapped(allocator, messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final, chat_config.preserve_thinking, cache.max_entry_bytes)
     else
         null;
     defer if (key_opt) |key| allocator.free(key.bytes);
@@ -105,7 +112,9 @@ pub fn cachedFormatChat(
         if (try cache.get(io, key, allocator)) |cached| return cached;
     };
     const ids = try chat_mod.formatChat(allocator, tok, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final);
-    if (cache_ptr) |cache| if (key_opt) |key| {
+    const ctx_limit: u32 = if (lm.config) |cfg| cacheContextLimit(cfg) else 0;
+    const within_context = ctx_limit == 0 or ids.len <= ctx_limit;
+    if (within_context) if (cache_ptr) |cache| if (key_opt) |key| {
         // Insert is best-effort; an OOM in the cache shouldn't fail the
         // request — the user already has their tokenized prompt.
         cache.put(io, key, ids) catch |err| {
@@ -1862,4 +1871,40 @@ test "a client max_tokens the window cuts rides the response head of a JSON and 
         const raw = try http_conn.rawResponseFor(&plain, sv3[1], &buf);
         try std.testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Max-Tokens-Cut") == null);
     }
+}
+
+test "M-47: cachedFormatChat does not insert over-context prompts into TokenizeCache" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    var chat_cfg = chat_mod.ChatConfig{
+        .chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}",
+        .bos_token = null,
+        .eos_token = "<|im_end|>",
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+
+    var cfg = model_mod.ModelConfig{ .pinned_context = 8 };
+    var lm: LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.tokenize_cache = tokenize_cache_mod.TokenizeCache.init(a, 4);
+    defer lm.tokenize_cache.?.deinit();
+
+    const ok_msgs = [_]chat_mod.Message{.{ .role = "user", .content = "hi" }};
+    const ok_ids = try cachedFormatChat(a, io, &lm, &tok, &chat_cfg, &ok_msgs, null, null, false, null, false);
+    defer a.free(ok_ids);
+    try std.testing.expectEqual(@as(usize, 1), lm.tokenize_cache.?.entries.items.len);
+
+    const over_msgs = [_]chat_mod.Message{.{ .role = "user", .content = "this prompt is way longer than 8 tokens" }};
+    const over_ids = try cachedFormatChat(a, io, &lm, &tok, &chat_cfg, &over_msgs, null, null, false, null, false);
+    defer a.free(over_ids);
+    try std.testing.expect(over_ids.len > 8);
+    // Over-context prompt must NOT be cached.
+    try std.testing.expectEqual(@as(usize, 1), lm.tokenize_cache.?.entries.items.len);
 }

@@ -3,6 +3,7 @@
 //! the remote revision is higher; an answer that never arrived claims nothing either way.
 
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const hf_pull = @import("hf_pull.zig");
 const update = @import("update.zig");
@@ -167,7 +168,7 @@ pub const HfEnv = struct {
     token: ?[]const u8 = null,
     token_path: ?[]const u8 = null,
     hf_home: ?[]const u8 = null,
-    home: []const u8,
+    home: ?[]const u8 = null,
 
     pub fn fromProcess() HfEnv {
         const get = struct {
@@ -175,7 +176,7 @@ pub const HfEnv = struct {
                 return if (std.c.getenv(name.ptr)) |v| std.mem.span(v) else null;
             }
         }.f;
-        return .{ .token = get("HF_TOKEN"), .token_path = get("HF_TOKEN_PATH"), .hf_home = get("HF_HOME"), .home = get("HOME") orelse "/tmp" };
+        return .{ .token = get("HF_TOKEN"), .token_path = get("HF_TOKEN_PATH"), .hf_home = get("HF_HOME"), .home = io_util.homeDir() };
     }
 };
 
@@ -186,7 +187,7 @@ pub fn resolveHfToken(allocator: Allocator, io: std.Io, env: HfEnv) !?[]u8 {
         const v = std.mem.trim(u8, t, " \t\r\n");
         if (v.len > 0) return try allocator.dupe(u8, v);
     }
-    const path = try hfTokenPath(allocator, env);
+    const path = (try hfTokenPath(allocator, env)) orelse return null;
     defer allocator.free(path);
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4096)) catch return null;
     defer allocator.free(raw);
@@ -194,10 +195,12 @@ pub fn resolveHfToken(allocator: Allocator, io: std.Io, env: HfEnv) !?[]u8 {
     return if (v.len == 0) null else try allocator.dupe(u8, v);
 }
 
-fn hfTokenPath(allocator: Allocator, env: HfEnv) ![]u8 {
-    if (env.token_path) |p| if (p.len > 0) return allocator.dupe(u8, p);
-    if (env.hf_home) |h| if (h.len > 0) return std.fmt.allocPrint(allocator, "{s}/token", .{h});
-    return std.fmt.allocPrint(allocator, "{s}/.cache/huggingface/token", .{env.home});
+fn hfTokenPath(allocator: Allocator, env: HfEnv) !?[]u8 {
+    if (env.token_path) |p| if (p.len > 0) return try allocator.dupe(u8, p);
+    if (env.hf_home) |h| if (h.len > 0) return try std.fmt.allocPrint(allocator, "{s}/token", .{h});
+    const home = env.home orelse return null;
+    if (home.len == 0) return null;
+    return try std.fmt.allocPrint(allocator, "{s}/.cache/huggingface/token", .{home});
 }
 
 // ── The check ───────────────────────────────────────────────────────────
@@ -1014,4 +1017,9 @@ test "pack update: cross-origin redirect strips Authorization while same-origin 
     t3.join();
     try testing.expectEqualStrings("{\"pack_revision\":{\"id\":\"2.0\"}}", same_body);
     try testing.expect(std.mem.indexOf(u8, cap_hop2.headers(), "Bearer hf_secret_test_token") != null);
+}
+
+test "M-09: resolveHfToken returns null when HOME and HF_* are all unset instead of reading /tmp" {
+    const got = try resolveHfToken(testing.allocator, testing.io, .{});
+    try testing.expectEqual(@as(?[]u8, null), got);
 }

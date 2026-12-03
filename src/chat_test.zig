@@ -175,6 +175,34 @@ test "collapseDoubledThinkTags: the template's own doubled tags collapse, every 
     try testing.expectEqualStrings("a</think></think>b", mixed.bytes);
 }
 
+test "M-45: collapseDoubledThinkTags runs in O(N + M) work across many alternating runs" {
+    const a = testing.allocator;
+    const pairs: usize = 600;
+    const chunk_tpl = "</think></think>";
+    const chunk_usr = "u";
+    var bytes = std.ArrayList(u8).empty;
+    defer bytes.deinit(a);
+    var runs = std.ArrayList(template_engine.Run).empty;
+    defer runs.deinit(a);
+    for (0..pairs) |_| {
+        try bytes.appendSlice(a, chunk_tpl);
+        try runs.append(a, .{ .end = bytes.items.len, .origin = .template });
+        try bytes.appendSlice(a, chunk_usr);
+        try runs.append(a, .{ .end = bytes.items.len, .origin = .assistant });
+    }
+    const value_mod = @import("template/value.zig");
+    value_mod.work = 0;
+    value_mod.work_bytes = 0;
+    const out = try collapseDoubledThinkTags(a, .{ .bytes = bytes.items, .origin = .assistant, .runs = runs.items });
+    defer freeSpans(a, out);
+    const total_work = value_mod.workDone();
+    try testing.expectEqual(pairs * ("</think>".len + chunk_usr.len), out.bytes.len);
+    try testing.expect(std.mem.indexOf(u8, out.bytes, "</think></think>") == null);
+    try testing.expectEqual(pairs * 2, out.runs.len);
+    // O(N + M) stays tiny compared to O(M^2) = 1.44M ops for 1200 runs.
+    try testing.expect(total_work < pairs * 20);
+}
+
 test "renderChatTemplate: tool result with raw ANSI escapes still renders via Jinja" {
     // Regression for the 2026-06-11 pi/gemma-4-31b session: the third request
     // was the first whose history held a tool result with a raw ESC byte (the

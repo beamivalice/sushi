@@ -247,18 +247,21 @@ fn destRoot(buf: []u8, io: std.Io, registry: ?*ModelRegistry) Dest {
         @memcpy(buf[0..d.len], d);
         return .{ .path = buf[0..d.len], .source = "file", .locked = false };
     };
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
-    return .{ .path = std.fmt.bufPrint(buf, "{s}/.sushi/models", .{home}) catch "/tmp", .source = "default", .locked = false };
+    const home = io_util.homeDir() orelse return .{ .path = "", .source = "default", .locked = false };
+    return .{ .path = std.fmt.bufPrint(buf, "{s}/.sushi/models", .{home}) catch "", .source = "default", .locked = false };
 }
 
 /// The destination first, then the folders the server discovered from.
 fn roots(buf: *[9][]const u8, dest: []const u8, registry: ?*ModelRegistry) []const []const u8 {
-    buf[0] = dest;
-    var n: usize = 1;
+    var n: usize = 0;
+    if (dest.len > 0) {
+        buf[0] = dest;
+        n = 1;
+    }
     const boot = if (registry) |r| if (r.discovery) |d| d.roots else &.{} else &.{};
     for (boot) |r| {
         if (n == buf.len) break;
-        if (std.mem.eql(u8, r, buf[0])) continue;
+        if (dest.len > 0 and std.mem.eql(u8, r, buf[0])) continue;
         buf[n] = r;
         n += 1;
     }
@@ -758,6 +761,9 @@ pub fn handleStart(allocator: Allocator, stream: *http_conn.Conn, body: []const 
     const root = destRoot(&dest_buf, stream.io, server_state.global_registry).path;
     var roots_buf: [9][]const u8 = undefined;
     const installed = installedPath(arena, stream.io, roots(&roots_buf, root, server_state.global_registry), repo);
+    if (installed == null and root.len == 0) {
+        return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "HOME is not set; pass --model-dir or set server.models_dir", 400);
+    }
     const dest = installed orelse try downloadFolder(arena, stream.io, roots(&roots_buf, root, server_state.global_registry), root, repo);
     var warning: ?[]const u8 = null;
     if (installed == null) if (size) |s| if (disk_placement.volumeSpaceNear(dest)) |v| {

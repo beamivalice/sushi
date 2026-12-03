@@ -24,6 +24,75 @@ pub fn hfUrl(allocator: std.mem.Allocator, base: []const u8, comptime tail_fmt: 
     return std.fmt.allocPrint(allocator, "{s}" ++ tail_fmt, .{base} ++ args);
 }
 
+/// Parses an HTTP response header dump (which may include redirect blocks separated by HTTP/ status lines)
+/// and returns the `rel="next"` URL from the final response block's `Link` header(s), or null.
+pub fn parseNextLink(headers: []const u8) ?[]const u8 {
+    var block_start: usize = 0;
+    var pos: usize = 0;
+    while (pos < headers.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, headers, pos, '\n') orelse headers.len;
+        const line = std.mem.trimEnd(u8, headers[pos..line_end], "\r");
+        if (std.ascii.startsWithIgnoreCase(line, "HTTP/")) block_start = pos;
+        pos = if (line_end < headers.len) line_end + 1 else headers.len;
+    }
+
+    var lines = std.mem.splitScalar(u8, headers[block_start..], '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (!std.ascii.startsWithIgnoreCase(line, "link:")) continue;
+        var rest = line["link:".len..];
+        while (std.mem.indexOfScalar(u8, rest, '<')) |lt| {
+            const after_lt = rest[lt + 1 ..];
+            const gt = std.mem.indexOfScalar(u8, after_lt, '>') orelse break;
+            const url = std.mem.trim(u8, after_lt[0..gt], " \t");
+            rest = after_lt[gt + 1 ..];
+
+            var in_quotes = false;
+            var entry_end: usize = rest.len;
+            for (rest, 0..) |ch, idx| {
+                if (ch == '"') in_quotes = !in_quotes else if (ch == ',' and !in_quotes) {
+                    entry_end = idx;
+                    break;
+                }
+            }
+            const params = rest[0..entry_end];
+            rest = if (entry_end < rest.len) rest[entry_end + 1 ..] else "";
+
+            var p_it = std.mem.splitScalar(u8, params, ';');
+            while (p_it.next()) |raw_param| {
+                const param = std.mem.trim(u8, raw_param, " \t");
+                const eq = std.mem.indexOfScalar(u8, param, '=') orelse continue;
+                const key = std.mem.trim(u8, param[0..eq], " \t");
+                if (!std.ascii.eqlIgnoreCase(key, "rel")) continue;
+                var val = std.mem.trim(u8, param[eq + 1 ..], " \t");
+                if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
+                    val = val[1 .. val.len - 1];
+                }
+                var tok_it = std.mem.tokenizeAny(u8, val, " \t");
+                while (tok_it.next()) |tok| {
+                    if (std.ascii.eqlIgnoreCase(tok, "next") and url.len > 0) return url;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// Resolves a `Link: rel="next"` URL against `base`, refusing cross-origin links so auth headers never leak.
+pub fn resolveNextLink(allocator: std.mem.Allocator, base: []const u8, next_raw: []const u8) error{ UnsafeNextLink, OutOfMemory }![]u8 {
+    const trimmed_base = std.mem.trimEnd(u8, base, "/");
+    if (next_raw.len == 0) return error.UnsafeNextLink;
+    if (next_raw[0] == '/' and (next_raw.len == 1 or next_raw[1] != '/')) {
+        return std.fmt.allocPrint(allocator, "{s}{s}", .{ trimmed_base, next_raw });
+    }
+    if (std.mem.startsWith(u8, next_raw, trimmed_base) and
+        (next_raw.len == trimmed_base.len or next_raw[trimmed_base.len] == '/' or next_raw[trimmed_base.len] == '?'))
+    {
+        return allocator.dupe(u8, next_raw);
+    }
+    return error.UnsafeNextLink;
+}
+
 /// A weights file's identity to `stat`, taken right after its content check passed. A later stat that differs says
 /// the file was replaced or edited since, and the folder is no longer the one the pull verified.
 pub const Seal = struct {
@@ -727,4 +796,32 @@ test "hf pull: on a volume that tells two spellings apart only the dropped one i
     try testing.expectEqual(@as(usize, 1), removeDropped(io, dir, old, &listing));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "shard.safetensors", .{}));
     _ = tmp.dir.statFile(io, "Shard.safetensors", .{}) catch return error.ListedFileDeleted;
+}
+
+test "M-62: parseNextLink extracts rel=next from the final HTTP response block and resolveNextLink guards origin" {
+    const a = testing.allocator;
+    try testing.expectEqualStrings(
+        "https://huggingface.co/api/models/o/r/tree/main?recursive=true&cursor=abc",
+        parseNextLink("HTTP/1.1 200 OK\r\nLink: <https://huggingface.co/api/models/o/r/tree/main?recursive=true&cursor=abc>; rel=\"next\"\r\n\r\n").?,
+    );
+    // Multiple comma-separated links (prev before next) and unquoted rel=next.
+    try testing.expectEqualStrings(
+        "https://huggingface.co/api/models/o/r/tree/main?cursor=p3",
+        parseNextLink("HTTP/2 200\r\nlink: <https://huggingface.co/p1>; rel=\"prev\", <https://huggingface.co/api/models/o/r/tree/main?cursor=p3>; rel=next\r\n\r\n").?,
+    );
+    // Redirect chain: ignore Link from an earlier redirect response if the final block has none.
+    try testing.expect(parseNextLink("HTTP/1.1 302 Found\r\nLink: <https://huggingface.co/stale>; rel=\"next\"\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n") == null);
+    try testing.expect(parseNextLink("HTTP/1.1 200 OK\r\nLink: <https://huggingface.co/p1>; rel=\"prev\"\r\n\r\n") == null);
+
+    const same = try resolveNextLink(a, "https://huggingface.co", "https://huggingface.co/api/models/o/r/tree/main?cursor=2");
+    defer a.free(same);
+    try testing.expectEqualStrings("https://huggingface.co/api/models/o/r/tree/main?cursor=2", same);
+
+    const rel = try resolveNextLink(a, "http://127.0.0.1:9999/", "/api/models/o/r/tree/main?cursor=2");
+    defer a.free(rel);
+    try testing.expectEqualStrings("http://127.0.0.1:9999/api/models/o/r/tree/main?cursor=2", rel);
+
+    try testing.expectError(error.UnsafeNextLink, resolveNextLink(a, "https://huggingface.co", "https://evil.example/api/models/o/r/tree/main"));
+    try testing.expectError(error.UnsafeNextLink, resolveNextLink(a, "https://huggingface.co", "//evil.example/steal"));
+    try testing.expectError(error.UnsafeNextLink, resolveNextLink(a, "https://huggingface.co", "https://huggingface.co.evil.example/x"));
 }
