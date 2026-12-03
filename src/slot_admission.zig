@@ -489,11 +489,12 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
         admitted_idx[n_admits] = i;
         n_admits += 1;
     }
-    const n_memory = memoryAdmitCount(sch, admitted_idx[0..n_admits]);
+    var memory_admitted_idx: [64]usize = undefined;
+    const n_memory = memoryAdmitFilter(sch, admitted_idx[0..n_admits], memory_admitted_idx[0..n_admits]);
     for (sch.pending.items[0..n_cands], 0..) |s, i| {
         switch (verdicts[i]) {
             .admit => {
-                if (std.mem.indexOfScalar(usize, admitted_idx[0..n_memory], i) == null) continue;
+                if (std.mem.indexOfScalar(usize, memory_admitted_idx[0..n_memory], i) == null) continue;
                 if (tick.admits < to_prefill.len) {
                     to_prefill[tick.admits] = s;
                     tick.admits += 1;
@@ -657,32 +658,66 @@ pub fn admitsWithinMemory(bills: []const ?MemoryBill, live_company: bool, outsta
 }
 
 /// Like `admitsWithinMemory`, partitioned by budget domain (`?*const Ledger`): each static-ledger domain (`&l`)
-/// tracks its own `live_company`, `outstanding`, and same-tick `promised` bytes independently of other ledgers and
-/// off-ledger models, while off-ledger candidates (`null`) share the off-ledger pool (static ledgers are already
-/// carved out globally via `ledger.unseenBeside`).
+/// tracks its own `live_company`, `outstanding`, same-tick `promised` bytes, and FIFO blocking independently of
+/// other ledgers and off-ledger models, while off-ledger candidates (`null`) share the off-ledger pool (static
+/// ledgers are already carved out globally via `ledger.unseenBeside`). Sets `admitted_out[i]` per candidate and
+/// returns the total admitted count.
+pub fn admitsWithinMemoryPerBillMask(
+    bills: []const ?MemoryBill,
+    domains: []const ?*const @import("ledger.zig").Ledger,
+    live_company: []const bool,
+    outstanding: []const u64,
+    admitted_out: []bool,
+) usize {
+    std.debug.assert(bills.len == domains.len);
+    std.debug.assert(bills.len == live_company.len);
+    std.debug.assert(bills.len == outstanding.len);
+    std.debug.assert(bills.len == admitted_out.len);
+    var admitted_count: usize = 0;
+    for (bills, domains, live_company, outstanding, 0..) |bill, domain, live, out, i| {
+        var promised: u64 = 0;
+        var prior_in_domain = false;
+        var domain_blocked = false;
+        for (bills[0..i], domains[0..i], admitted_out[0..i]) |prev_bill, prev_domain, prev_ok| {
+            if (prev_domain != domain) continue;
+            if (!prev_ok) {
+                domain_blocked = true;
+                break;
+            }
+            if (prev_bill) |pb| {
+                promised +|= pb.needed;
+                prior_in_domain = true;
+            }
+        }
+        if (domain_blocked) {
+            admitted_out[i] = false;
+            continue;
+        }
+        const b = bill orelse {
+            admitted_out[i] = true;
+            admitted_count += 1;
+            continue;
+        };
+        if ((live or prior_in_domain) and b.needed +| (out +| promised) > b.available) {
+            admitted_out[i] = false;
+            continue;
+        }
+        admitted_out[i] = true;
+        admitted_count += 1;
+    }
+    return admitted_count;
+}
+
+/// Count-only wrapper around `admitsWithinMemoryPerBillMask` (returns how many candidates fit across all domains).
 pub fn admitsWithinMemoryPerBill(
     bills: []const ?MemoryBill,
     domains: []const ?*const @import("ledger.zig").Ledger,
     live_company: []const bool,
     outstanding: []const u64,
 ) usize {
-    std.debug.assert(bills.len == domains.len);
-    std.debug.assert(bills.len == live_company.len);
-    std.debug.assert(bills.len == outstanding.len);
-    for (bills, domains, live_company, outstanding, 0..) |bill, domain, live, out, i| {
-        const b = bill orelse continue;
-        var promised: u64 = 0;
-        var prior_in_domain = false;
-        for (bills[0..i], domains[0..i]) |prev_bill, prev_domain| {
-            if (prev_domain != domain) continue;
-            if (prev_bill) |pb| {
-                promised +|= pb.needed;
-                prior_in_domain = true;
-            }
-        }
-        if ((live or prior_in_domain) and b.needed +| (out +| promised) > b.available) return i;
-    }
-    return bills.len;
+    var mask: [64]bool = undefined;
+    std.debug.assert(bills.len <= mask.len);
+    return admitsWithinMemoryPerBillMask(bills, domains, live_company, outstanding, mask[0..bills.len]);
 }
 
 fn slotLedger(s: *const Slot) ?*const @import("ledger.zig").Ledger {
@@ -784,19 +819,22 @@ pub fn releaseHoldLocked(sch: *Scheduler, freed: LiveHold) void {
     sch.live_hold.bytes -|= freed.bytes;
 }
 
-/// `admitsWithinMemoryPerBill` over this tick's admits; called under `queue_mu`.
-pub fn memoryAdmitCount(sch: *Scheduler, admit_idx: []const usize) usize {
+/// `admitsWithinMemoryPerBillMask` over this tick's admits; writes admitted pending indices (in queue order) into
+/// `admitted_out` when provided and returns the admitted count. Called under `queue_mu`.
+pub fn memoryAdmitFilter(sch: *Scheduler, admit_idx: []const usize, admitted_out: ?[]usize) usize {
     const numbers_fn = sch.services.admission.numbers;
-    var bills: [16]?MemoryBill = undefined;
-    var domains: [16]?*const @import("ledger.zig").Ledger = undefined;
-    var live: [16]bool = undefined;
-    var outstanding: [16]u64 = undefined;
+    var bills: [64]?MemoryBill = undefined;
+    var domains: [64]?*const @import("ledger.zig").Ledger = undefined;
+    var live: [64]bool = undefined;
+    var outstanding: [64]u64 = undefined;
+    var admitted_mask: [64]bool = undefined;
     const n = @min(admit_idx.len, bills.len);
     for (admit_idx[0..n], 0..) |idx, i| {
         bills[i] = null;
         domains[i] = null;
         live[i] = false;
         outstanding[i] = 0;
+        admitted_mask[i] = false;
         const s = sch.pending.items[idx];
         const cfg = s.model.config orelse continue;
         // A model with no handle is not loaded, except where a test's own bill hook stands in for the load.
@@ -815,31 +853,52 @@ pub fn memoryAdmitCount(sch: *Scheduler, admit_idx: []const usize) usize {
             outstanding[i] = outstandingForLedger(sch, cfg.static_ledger);
         }
     }
-    const admitted = admitsWithinMemoryPerBill(bills[0..n], domains[0..n], live[0..n], outstanding[0..n]);
-    for (admit_idx[0..admitted], bills[0..admitted]) |idx, bill| {
+    const admitted = admitsWithinMemoryPerBillMask(bills[0..n], domains[0..n], live[0..n], outstanding[0..n], admitted_mask[0..n]);
+    var out_n: usize = 0;
+    for (admit_idx[0..n], bills[0..n], admitted_mask[0..n]) |idx, bill, ok| {
+        if (!ok) continue;
         const s = sch.pending.items[idx];
         s.admission.growth_commit = if (bill) |b| b.commit else 0;
         s.admission.admitted_held = if (bill) |b| b.held else 0;
+        if (admitted_out) |dst| {
+            if (out_n < dst.len) dst[out_n] = idx;
+        }
+        out_n += 1;
     }
-    if (admitted < n) {
-        const held = sch.pending.items[admit_idx[admitted]];
+    for (0..n) |i| {
+        if (admitted_mask[i]) continue;
+        const held_bill = bills[i] orelse continue;
+        var prior_blocked_in_domain = false;
+        for (0..i) |j| {
+            if (domains[j] == domains[i] and !admitted_mask[j]) {
+                prior_blocked_in_domain = true;
+                break;
+            }
+        }
+        if (prior_blocked_in_domain) continue;
+        const held = sch.pending.items[admit_idx[i]];
         if (!held.isMemoryHoldLogged()) {
             held.setMemoryHoldLogged(true);
             var siblings: u64 = 0;
             var promised: u64 = 0;
-            for (bills[0..admitted], domains[0..admitted]) |bill, domain| {
-                if (domain != domains[admitted]) continue;
+            for (bills[0..i], domains[0..i], admitted_mask[0..i]) |bill, domain, ok| {
+                if (!ok or domain != domains[i]) continue;
                 if (bill) |b| {
                     siblings += 1;
                     promised +|= b.needed;
                 }
             }
             log.info("[admission] held: {d} tokens need ~{d}MB, ~{d}MB available beside live requests (~{d}MB of their growth outstanding, ~{d}MB to the {d} admitted with it); waiting for one to finish req={d}\n", .{
-                held.full_prompt.len, bills[admitted].?.needed >> 20, bills[admitted].?.available >> 20, outstanding[admitted] >> 20, promised >> 20, siblings, held.request_id,
+                held.full_prompt.len, held_bill.needed >> 20, held_bill.available >> 20, outstanding[i] >> 20, promised >> 20, siblings, held.request_id,
             });
         }
     }
     return admitted;
+}
+
+/// `admitsWithinMemoryPerBill` over this tick's admits; called under `queue_mu`.
+pub fn memoryAdmitCount(sch: *Scheduler, admit_idx: []const usize) usize {
+    return memoryAdmitFilter(sch, admit_idx, null);
 }
 
 test "admitsWithinMemory: siblings are billed together, a lone request always proceeds" {
@@ -2107,4 +2166,97 @@ test "publishLiveKvResidency updates static-ledger live_seen from live slots so 
     try testing.expectEqual(@as(u64, 40 * gb), l.unseenNow());
     l.letGo();
     try testing.expectEqual(base_unseen, ledger_mod.unseenBeside(null));
+}
+
+test "R5B-01: memoryAdmitCount and admitWithinCaps do not let a blocked model starve another model on an independent ledger" {
+    const a = testing.allocator;
+    const gb: u64 = 1 << 30;
+    const ledger_mod = @import("ledger.zig");
+
+    // Model A's ledger has 0 free room (budget 10 GiB, weights 6 GiB + active state 4 GiB).
+    var ledger_a: ledger_mod.Ledger = .{};
+    defer ledger_a.letGo();
+    ledger_a.setBudget(10 * gb);
+    try ledger_a.reserve(.weights, 6 * gb, null);
+    ledger_a.terms = .{ .per_token = 1 << 20, .fixed = 2 * gb };
+    ledger_a.sealFloor(6 * gb, 4096, 65536, 8 * gb);
+    ledger_a.holdWhole(6 * gb);
+    try ledger_a.reserve(.state, 4 * gb, null);
+
+    // Model B's independent ledger has 20 GiB free room (budget 30 GiB, weights 10 GiB).
+    var ledger_b: ledger_mod.Ledger = .{};
+    defer ledger_b.letGo();
+    ledger_b.setBudget(30 * gb);
+    try ledger_b.reserve(.weights, 10 * gb, null);
+    ledger_b.terms = .{ .per_token = 1 << 20, .fixed = 2 * gb };
+    ledger_b.sealFloor(10 * gb, 4096, 65536, 12 * gb);
+    ledger_b.holdWhole(10 * gb);
+
+    var cfg_a = ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 0, .max_position_embeddings = 65536, .max_concurrent = 4 };
+    cfg_a.static_ledger = &ledger_a;
+    var lm_a: model_registry_mod.LoadedModel = undefined;
+    admissionTestModel(&cfg_a, false, &lm_a);
+    lm_a.id = "model-a";
+    lm_a.hot_gauge = .{};
+
+    var cfg_b = ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 0, .max_position_embeddings = 65536, .max_concurrent = 4 };
+    cfg_b.static_ledger = &ledger_b;
+    var lm_b: model_registry_mod.LoadedModel = undefined;
+    admissionTestModel(&cfg_b, false, &lm_b);
+    lm_b.id = "model-b";
+    lm_b.hot_gauge = .{};
+
+    const StubBill = struct {
+        fn numbers(_: *const ModelConfig, _: usize, _: u32, _: trunk.KVQuantConfig, _: bool, _: bool) MemoryBill {
+            return .{ .needed = 0, .available = 0 };
+        }
+    };
+    var sch = submitTestScheduler(a, 8);
+    sch.services.admission.numbers = StubBill.numbers;
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.prefilling.deinit(a);
+    defer sch.deinitCleanupQueueForTest();
+
+    var prompt = [_]u32{1};
+    // Model A already has a live decoding request consuming all of ledger_a's free room.
+    var live_a = kvCapSlot(&lm_a, &prompt, 1, 1);
+    live_a.ledger = .{ .reach = 4 * gb };
+    try sch.decoding.append(a, &live_a);
+
+    // Pending queue has [req_a (blocked on ledger_a), req_b (fits easily on independent ledger_b)].
+    var req_a = kvCapSlot(&lm_a, &prompt, 1024, 0);
+    var req_b = kvCapSlot(&lm_b, &prompt, 1024, 0);
+    try sch.pending.append(a, &req_a);
+    try sch.pending.append(a, &req_b);
+
+    // Sanity: req_b alone admits on ledger_b.
+    try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{1}));
+    // When req_a precedes req_b, Model B on its independent ledger still admits without starvation.
+    try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{ 0, 1 }));
+    var selected: [4]usize = undefined;
+    try testing.expectEqual(@as(usize, 1), memoryAdmitFilter(&sch, &.{ 0, 1 }, &selected));
+    try testing.expectEqual(@as(usize, 1), selected[0]);
+
+    // End-to-end `admitWithinCaps` selects `req_b` (not `req_a`) into `to_prefill`.
+    var planned: [4]*Slot = undefined;
+    var refused: [4]*Slot = undefined;
+    const tick = admitWithinCaps(&sch, &planned, &refused);
+    try testing.expectEqual(@as(usize, 1), tick.admits);
+    try testing.expectEqual(@as(usize, 0), tick.refused);
+    try testing.expect(planned[0] == &req_b);
+
+    // Same-domain FIFO is preserved: a smaller candidate on ledger_a after a blocked candidate on ledger_a
+    // stays blocked while ledger_b still admits.
+    const bills = [_]?MemoryBill{
+        .{ .needed = 10 * gb, .available = 4 * gb },
+        .{ .needed = 2 * gb, .available = 20 * gb },
+        .{ .needed = 1 * gb, .available = 4 * gb },
+    };
+    const domains = [_]?*const ledger_mod.Ledger{ &ledger_a, &ledger_b, &ledger_a };
+    const live_flags = [_]bool{ true, false, true };
+    const outs = [_]u64{ 0, 0, 0 };
+    var mask: [3]bool = undefined;
+    try testing.expectEqual(@as(usize, 1), admitsWithinMemoryPerBillMask(&bills, &domains, &live_flags, &outs, &mask));
+    try testing.expectEqualSlices(bool, &.{ false, true, false }, &mask);
 }

@@ -327,7 +327,8 @@ pub const HOT_CACHE_FLOOR_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The smallest memory context whose margined value (`safeAutoContext`) reaches `target`.
 pub fn memoryContextForMargined(target: u32) u32 {
-    const wide: u64 = @as(u64, target) / auto_ctx_safety_pct * 100 + 1024;
+    const want: u64 = if (target >= 1024) std.mem.alignForward(u64, target, 1024) else target;
+    const wide: u64 = std.math.divCeil(u64, want * 100, auto_ctx_safety_pct) catch unreachable;
     return @intCast(@min(wide, std.math.maxInt(u32)));
 }
 
@@ -1952,4 +1953,16 @@ test "R4M-11a/b: memoryContextForMargined clamps to maxInt(u32) and contextForBu
     const expected: u64 = @intCast(((@as(u128, std.math.maxInt(u64) - 1024) * 4 / 5) * 4 / 5) / 16);
     try testing.expectEqual(expected, ctx);
     try testing.expect(ctx > 0);
+}
+
+test "R5B-06: memoryContextForMargined satisfies safeAutoContext(memoryContextForMargined(target)) >= target" {
+    const targets = [_]u32{ 0, 1, 512, 1023, 1024, 1025, 2049, 4097, 65_537, 131_073, 262_145, 1_000_000 };
+    for (targets) |target| {
+        const raw = memoryContextForMargined(target);
+        const margined = safeAutoContext(raw);
+        try testing.expect(margined >= target);
+        if (target > 1 and raw > 0) {
+            try testing.expect(safeAutoContext(raw - 1) < target);
+        }
+    }
 }

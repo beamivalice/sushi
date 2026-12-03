@@ -26,7 +26,11 @@ pub const PrefetchCredit = struct {
 
     /// Closes a forward of `round_ns` that read `demand_bytes` for its routes.
     pub fn refill(self: *PrefetchCredit, round_ns: u64, demand_bytes: u64) void {
-        const allowed = self.pct / 100 * self.max_bps * @as(f64, @floatFromInt(round_ns)) / 1e9;
+        if (std.math.isInf(self.max_bps)) {
+            self.slice = 0;
+            return;
+        }
+        const allowed: f64 = if (round_ns == 0) 0 else self.pct / 100 * self.max_bps * @as(f64, @floatFromInt(round_ns)) / 1e9;
         const grant = @max(0, allowed - @as(f64, @floatFromInt(demand_bytes)));
         self.credit = @min(self.credit, grant) + grant;
         self.share = grant / self.target_layers;
@@ -76,7 +80,8 @@ pub const PrefetchCredit = struct {
 /// rows offer it, then by the highest predicted pick score any gave it, then by the earliest row and rank.
 pub fn rankWanted(cand: []const u16, score: []const f32, held: []const bool, rows: usize, n: usize, m: usize, out: []u16) usize {
     const Entry = struct { expert: u16, rows: u16, score: f32, first: u16 };
-    if (rows * n > candidates_max or cand.len != rows * n or score.len != cand.len or held.len != cand.len) return 0;
+    const total = std.math.mul(usize, rows, n) catch return 0;
+    if (total == 0 or total > candidates_max or cand.len != total or score.len != cand.len or held.len != cand.len) return 0;
     var entries: [candidates_max]Entry = undefined;
     var len: usize = 0;
     for (0..rows) |r| {
@@ -274,4 +279,17 @@ test "prefetch credit: nextAffords carries fractional shares and reserve prevent
     var starved = creditOf(0.99, 4);
     for (0..4) |_| try testing.expect(!starved.nextAffords(expert));
     try testing.expectEqual(@as(f64, 0), starved.slice);
+}
+
+test "R5B-07a: unmetered PrefetchCredit.refill(0, ...) does not NaN-poison credit" {
+    var c = PrefetchCredit.unmetered;
+    c.refill(0, 0);
+    c.beginJob();
+    try testing.expect(c.take(1 << 20));
+}
+
+test "R5B-07b: rankWanted guards rows*n multiplication overflow in ReleaseSafe" {
+    var out: [8]u16 = undefined;
+    const huge_rows: usize = (std.math.maxInt(usize) / 2) + 1;
+    try testing.expectEqual(@as(usize, 0), rankWanted(&.{}, &.{}, &.{}, huge_rows, 2, 1, &out));
 }

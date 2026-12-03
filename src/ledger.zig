@@ -302,28 +302,43 @@ pub const Ledger = struct {
     }
 
     /// Single atomic seqlock view of all donor-cede and residency-pricing quantities on this ledger.
-    /// Ensures `budget`, `floor`, `cedable_now`, `cedable_after_parked`, and `post_cede_unseen` are
+    /// Ensures `budget`, `floor`, `post_cede_limit`, `cedable_now`, `cedable_after_parked`, and `post_cede_unseen` are
     /// mutually consistent even under concurrent `reserveMany` / `replaceLine` / `cede`.
     pub const CedeSnapshot = struct {
         budget: u64,
         /// Non-cedable seal floor, clamped to `budget` (equals `budget` before `sealFloor`).
         floor: u64,
+        /// Remaining ledger limit after ceding excess above `@max(floor, committed -| parked)` when `held_whole`, else 0.
+        post_cede_limit: u64,
         cedable_now: u64,
         cedable_after_parked: u64,
         post_cede_unseen: u64,
+
+        /// Post-cede unseen bytes above `base` (e.g. `LoadedModel.bytes_resident`), guaranteeing
+        /// `base + postCedeUnseenFor(base) >= post_cede_limit >= floor` even when `l.seen > base`.
+        pub fn postCedeUnseenFor(self: CedeSnapshot, base: u64) u64 {
+            return self.post_cede_limit -| base;
+        }
     };
 
     pub fn cedeSnapshot(l: *const Ledger) CedeSnapshot {
         const st = l.readCedeState();
         const eff_floor = @min(st.limit, st.floor);
-        const post_cede_limit = @min(st.limit, @max(st.floor, st.total -| st.parked));
+        const post_cede_limit = if (st.held_whole) @min(st.limit, @max(st.floor, st.total -| st.parked)) else 0;
         return .{
             .budget = st.limit,
             .floor = eff_floor,
+            .post_cede_limit = post_cede_limit,
             .cedable_now = st.limit -| @max(st.floor, st.total),
             .cedable_after_parked = st.limit -| @max(st.floor, st.total -| st.parked),
             .post_cede_unseen = if (st.held_whole) post_cede_limit -| st.seen else 0,
         };
+    }
+
+    /// The engine-seen active GPU bytes captured at `holdWhole`, or `0` before `holdWhole` / after `letGo`.
+    pub fn seenBytes(l: *const Ledger) u64 {
+        const st = l.readCedeState();
+        return if (st.held_whole) st.seen else 0;
     }
 
     /// The sealed non-cedable floor (`maxInt(u64)` before `sealFloor`).

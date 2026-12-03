@@ -32,7 +32,7 @@ pub const Entry = struct {
     bytes_resident: u64 = 0,
     /// Reserved estimate bytes while `.loading`.
     load_estimate: u64 = 0,
-    /// Seqlock-atomic post-cede unseen budget bytes above `seen` (`Ledger.postCedeUnseen()`), 0 for off-ledger entries.
+    /// Seqlock-atomic post-cede unseen budget bytes above `bytes_resident` (`CedeSnapshot.postCedeUnseenFor(bytes_resident)`), 0 for off-ledger entries.
     post_cede_unseen: u64 = 0,
     /// Idle budget room above `@max(floor, committed)` cedable without flushing parked state (`Ledger.cedableNow()`).
     cedable_now: u64 = 0,

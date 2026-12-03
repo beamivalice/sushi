@@ -1056,3 +1056,62 @@ test "L-78: memory-bill --drop-expert returns built refusal in Report instead of
     const reason = report.refusal_reason orelse return error.TestExpectedRefusal;
     try testing.expect(reason.len > 0);
 }
+
+test "R5B-02: resident memory-bill with MTP head bills drafter per-request state and resident concurrency" {
+    if (comptime !@hasField(arch_registry.Tag, "step5")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    const m_ultra = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Minimal 8-layer + 3-MTP-layer resident static-bill fixture (no streaming expert banks -> streaming_layout == null).
+    const cfg =
+        \\{"model_type":"step5_vl","image_token_id":250,"image_token_len":4,"patch_token_len":1,"projector_bias":false,"vision_select_layer":-1,
+        \\ "text_config":{"model_type":"step5","vocab_size":256,"hidden_size":128,"intermediate_size":256,"num_hidden_layers":8,"num_nextn_predict_layers":3,
+        \\  "rms_norm_eps":1e-5,"fp32_residual_connection":true,"max_position_embeddings":4096,"bos_token_id":0,"eos_token_id":2,
+        \\  "num_attention_heads":16,"num_attention_groups":4,"head_dim":192,"sliding_window":512,"use_head_wise_attn_gate":true,
+        \\  "layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention"],
+        \\  "rope_theta":[10000.0,10000.0,10000.0,10000000.0,10000.0,10000.0,10000.0,10000000.0,10000.0,10000.0,10000.0],
+        \\  "partial_rotary_factors":[1.0,1.0,1.0,0.3333333333333333,1.0,1.0,1.0,0.3333333333333333,1.0,1.0,1.0],
+        \\  "swiglu_limits":[7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0],"swiglu_limits_shared":[7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0],
+        \\  "rope_scaling":{"rope_type":"llama3","factor":1.0,"original_max_position_embeddings":4096,"low_freq_factor":1.0,"high_freq_factor":32.0},
+        \\  "yarn_only_types":["full_attention"],
+        \\  "use_moe":true,"moe_layer_list":[3,4,5,6],"moe_num_experts":8,"moe_top_k":2,"moe_intermediate_size":64,"share_expert_dim":64,
+        \\  "moe_router_scaling_factor":3.0,"norm_expert_weight":true,"use_moe_router_bias":true,"need_fp32_gate":true,
+        \\  "sparse_config":{"enabled":true,"proxy_dim":64,"sparse_indexer_rope_dim":32,"sparse_indexer_use_rope":true,"sparse_indexer_num_heads":16,
+        \\   "sparse_indexer_num_k_heads":1,"num_provider_groups":4,"topk":4,"region_block_size":8,"apply_to_layer_types":["full_attention"]}}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
+
+    const trunk_bytes: usize = 8 * MiB;
+    const mtp_bytes: usize = 4 * MiB;
+    const hdr = try std.fmt.allocPrint(
+        a,
+        "{{\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}," ++
+            "\"model.layers.8.input_layernorm.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}}}",
+        .{ trunk_bytes / 2, trunk_bytes, mtp_bytes / 2, trunk_bytes, trunk_bytes + mtp_bytes },
+    );
+    defer a.free(hdr);
+    try writeSyntheticSafetensors(a, io, tmp.dir, "model-00001-of-00001.safetensors", hdr, trunk_bytes + mtp_bytes);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\",\"model.layers.8.input_layernorm.weight\":\"model-00001-of-00001.safetensors\"}}",
+    });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var r_on = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .mtp_flag = true, .max_concurrent = 4 }, m_ultra);
+    defer r_on.deinit(a);
+    var r_off = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .mtp_flag = false, .max_concurrent = 4 }, m_ultra);
+    defer r_off.deinit(a);
+
+    try testing.expect(r_on.resident_experts);
+    try testing.expect(r_on.mtp_on and r_on.weights_mtp_bytes == mtp_bytes);
+    try testing.expect(!r_off.mtp_on and r_off.weights_mtp_bytes == 0);
+    try testing.expect(r_on.request_fixed_bytes > r_off.request_fixed_bytes);
+    try testing.expectEqual(@as(u32, 4), r_on.max_concurrent);
+    try testing.expectEqual(@as(u32, 4), r_off.max_concurrent);
+}

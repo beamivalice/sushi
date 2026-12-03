@@ -11,6 +11,7 @@ const pool_class = @import("../tensor/pool_class.zig");
 const plan_region = @import("../tensor/plan/plan_region.zig");
 const row_store = @import("../row_store.zig");
 const step5_config = @import("step5_config.zig");
+const prefix_cache_mod = @import("../prefix_cache.zig");
 const prefix_controller = @import("../arch/prefix_controller.zig");
 
 pub const Terms = ledger.RequestTerms;
@@ -226,11 +227,11 @@ pub fn requestLogitsRows(mtp_active: bool) u64 {
     return if (mtp_active) max_verify_rows else 1;
 }
 
-/// SSD write-through copy permit for restore points (0 when off or RAM prefix cache is active).
+/// SSD write-through copy permit for restore points (0 when SSD-first write-through is inactive).
 pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
-    if (stride == 0 or bills_policy.ramTierOn(config) or bills_policy.diskBytesFor(config) == 0) return 0;
+    if (stride == 0 or !prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config))) return 0;
     return server_state.disk_writer_permit_bytes;
 }
 
@@ -637,4 +638,22 @@ test "step5 bill: sparse-layer applicability matches Request.initStates and host
     _ = drafterStateBytes(&huge, 8);
     _ = drafterHandoverBytes(&huge, 8);
     _ = ledgerTermsForWithMtp(&huge, 8, 16, 0, true);
+}
+
+test "R5B-04b: step5 checkpointCap keeps copy_cap when RAM and SSD prefix tiers are both active" {
+    const a = testing.allocator;
+    const json = try step5_config.allocReleaseConfigJson(a);
+    defer a.free(json);
+    var cfg = model_mod.ModelConfig{ .model_type = "step5_vl", .step5 = try step5_config.parseSlice(a, json) };
+    cfg.prefix_cache.stamped = true;
+    cfg.prefix_cache.plan = .{
+        .disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .default },
+        .ram = .{ .enabled = true, .bytes = 4 << 30, .source = .model_key },
+    };
+    try testing.expect(bills_policy.diskTierOn(&cfg));
+    try testing.expect(bills_policy.ramTierOn(&cfg));
+    try testing.expect(prefix_cache_mod.ssdFirstActive(&cfg, true, true));
+
+    const terms = ledgerTerms(&cfg, 8, 4096).?;
+    try testing.expectEqual(server_state.disk_writer_permit_bytes, terms.copy_cap);
 }

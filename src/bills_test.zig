@@ -1925,7 +1925,7 @@ test "bill pin: loadServingBill" {
 test "bill pin: memoryContextAt and memoryContextAtChunk" {
     try fixtures.pinConfigs("memoryContextAt", &.{
         1048576, 1048576, 439808, 439808,  2051901, 2159911, 479887,  587897,
-        3799051, 3953345, 922039, 1076334, 1076224, 1076224, 1076224, 1076224,
+        3799051, 3953345, 922039, 1076334, 1075751, 1075751, 1075751, 1075751,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_][2]u64{ .{ 100 * fixtures.pin_gib, 60 * fixtures.pin_gib }, .{ 32 * fixtures.pin_gib, 20 * fixtures.pin_gib } }) |m| {
@@ -1939,12 +1939,12 @@ test "bill pin: memoryContextAt and memoryContextAtChunk" {
 test "bill pin: the cache reserve and the context margins" {
     try fixtures.pinConfigs("ctxReserve", &.{
         0,         2147483648, 536870912, 0,          930,       930,        930,       185344,
-        185344,    185344,     1048576,   2789376,    1048576,   1024,       0,         2147483648,
+        185344,    185344,     1048576,   2789376,    1048576,   0,          0,         2147483648,
         536870912, 0,          930,       930,        930,       185344,     185344,    185344,
-        1048576,   2789376,    1048576,   1024,       0,         2147483648, 536870912, 0,
+        1048576,   2789376,    1048576,   0,          0,         2147483648, 536870912, 0,
         930,       930,        930,       185344,     185344,    185344,     1048576,   2789376,
-        1048576,   1024,       0,         2147483648, 536870912, 0,          930,       930,
-        930,       185344,     185344,    185344,     1048576,   2789376,    1000000,   1076224,
+        1048576,   0,          0,         2147483648, 536870912, 0,          930,       930,
+        930,       185344,     185344,    185344,     1048576,   2789376,    1000000,   1075751,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(bills_policy.ctxSizingCacheReserve(c));
@@ -3254,4 +3254,26 @@ test "R4M-05: fittingMaxTokensBy handles maxInt(u32) without u32 midpoint overfl
     try testing.expectEqual(@as(u32, 1 << 20), res);
     // Also verify exact upper-bound convergence when every token count fits.
     try testing.expectEqual(std.math.maxInt(u32), bills.fittingMaxTokensBy(std.math.maxInt(u32), std.math.maxInt(u64), Need{}));
+}
+
+test "R5B-04c: hy4flash ledgerTerms keeps copy_cap when RAM and SSD prefix tiers are both active" {
+    try test_note.needArchs(&.{"hy4flash"});
+    const a = testing.allocator;
+    const io = testing.io;
+    const hy4_config = @import("hy4flash/hy4_config.zig");
+
+    var cfg = try model_parse.parseConfigText(io, a, "", hy4_config.release_config);
+    defer cfg.deinit(a);
+    cfg.prefix_cache.stamped = true;
+    cfg.prefix_cache.plan = .{
+        .disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .default },
+        .ram = .{ .enabled = true, .bytes = 4 << 30, .source = .model_key },
+    };
+    try testing.expect(bills_policy.diskTierOn(&cfg));
+    try testing.expect(bills_policy.ramTierOn(&cfg));
+    try testing.expect(prefix_cache_mod.ssdFirstActive(&cfg, true, true));
+
+    const kv = bills_policy.defaultKvBits(&cfg);
+    const terms = bills_ledger.ledgerTermsAt(&cfg, kv, 8192).?;
+    try testing.expectEqual(launch_state.disk_writer_permit_bytes, terms.copy_cap);
 }
