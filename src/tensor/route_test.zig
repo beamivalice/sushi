@@ -8612,3 +8612,52 @@ test "algebraic oracle: half-way .5 ties distinguish affine quantize ties-away f
         }
     }
 }
+
+test "arena: WideFull diagnostic distinguishes narrow vs wide executions" {
+    var buf: [512]u8 = undefined;
+    const narrow_scratch = try route.formatWideFull(&buf, "test_op", .{
+        .asked = 30755 << 10,
+        .room = 13095 << 10,
+        .host = false,
+        .narrow = true,
+    });
+    try t_std.expectEqualStrings(
+        "[engine] test_op: WideFull: a narrow execution's scratch reached 30755 KB past the 13095 KB the load's region holds",
+        narrow_scratch,
+    );
+
+    const narrow_host = try route.formatWideFull(&buf, "test_op", .{
+        .asked = 2048 << 10,
+        .room = 1024 << 10,
+        .host = true,
+        .narrow = true,
+    });
+    try t_std.expectEqualStrings(
+        "[engine] test_op: WideFull: a narrow execution's host ring reached 2048 KB past the 1024 KB the load's region holds",
+        narrow_host,
+    );
+
+    const wide_scratch = try route.formatWideFull(&buf, "test_op", .{
+        .asked = 4096 << 10,
+        .room = 2048 << 10,
+        .host = false,
+        .narrow = false,
+    });
+    try t_std.expectEqualStrings(
+        "[engine] test_op: WideFull: a wide execution's scratch reached 4096 KB past the 2048 KB the load's region holds",
+        wide_scratch,
+    );
+
+    const wide_host = try route.formatWideFull(&buf, "test_op", .{
+        .asked = 256 << 10,
+        .room = 128 << 10,
+        .host = true,
+    });
+    try t_std.expectEqualStrings(
+        "[engine] test_op: WideFull: a wide execution's host ring reached 256 KB past the 128 KB the load's region holds",
+        wide_host,
+    );
+
+    const bare = try route.formatWideFull(&buf, "test_op", null);
+    try t_std.expectEqualStrings("[engine] test_op: WideFull", bare);
+}

@@ -1049,7 +1049,8 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         qwen4_qsa_state.freeLoopExtraSpecCaptures(entries);
     }
     const verify_max: c_int = @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17));
-    var ex = try qwen4_plan.beginExec(self, tok_seq > verify_max or ctx.vision_embeddings != null);
+    const narrow_max: c_int = qwen4_plan.narrowMaxRows(self);
+    var ex = try qwen4_plan.beginExec(self, tok_seq > narrow_max or ctx.vision_embeddings != null);
     errdefer qwen4_plan.abortExec(&ex);
     const out = blk: {
         if (self.expert_stream) |engine| engine.beginForward();

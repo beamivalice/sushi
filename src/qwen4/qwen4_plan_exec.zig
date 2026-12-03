@@ -452,6 +452,17 @@ pub const Plans = struct {
     }
 };
 
+/// Maximum sequence length routed to the narrow arena for a serial Qwen4 forward or MTP history step.
+/// Mirrors `qwen4_plan.record()`, which probes verify rows `2..MAX_DEPTH+1` into `p.narrow` only when
+/// `p.has_mtp` (`xfm.arch_state.qwen4.mtp != null`); without MTP, `p.narrow` is sized for 1-row decode
+/// (plus joined rows when active), so multi-row forwards (`tok_seq > 1`) must run on the wide arena.
+pub fn narrowMaxRows(xfm: *const Trunk) c_int {
+    return if (xfm.arch_state.qwen4.mtp != null)
+        @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17))
+    else
+        1;
+}
+
 /// Active Cooler execution guard on `qwen4`: opens `ArenaHost.beginWide`/`beginNarrow` when not already
 /// inside a plan/recording session, automatically unwinding the tail alias lease on abort or `endWide` error.
 pub const Exec = struct {

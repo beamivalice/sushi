@@ -448,6 +448,19 @@ pub fn traceRefusal() void {
     if (@import("../io_util.zig").diagEnvOnCached(&refusal_trace_env, "SUSHI_ENGINE_REFUSAL_TRACE")) std.debug.dumpCurrentStackTrace(.{});
 }
 
+pub fn formatWideFull(buf: []u8, what: []const u8, refused: ?core.WideRefusal) std.fmt.BufPrintError![:0]const u8 {
+    return if (refused) |r|
+        std.fmt.bufPrintSentinel(buf, "[engine] {s}: WideFull: a {s} execution's {s} reached {d} KB past the {d} KB the load's region holds", .{
+            what,
+            if (r.narrow) "narrow" else "wide",
+            if (r.host) "host ring" else "scratch",
+            r.asked >> 10,
+            r.room >> 10,
+        }, 0)
+    else
+        std.fmt.bufPrintSentinel(buf, "[engine] {s}: WideFull", .{what}, 0);
+}
+
 fn fail(what: []const u8, e: anyerror) c_int {
     traceRefusal();
     var buf: [512]u8 = undefined;
@@ -456,7 +469,7 @@ fn fail(what: []const u8, e: anyerror) c_int {
         error.ThreadGroupTooLarge => std.fmt.bufPrintSentinel(&buf, "[engine] Thread group size ({d}) is greater than the maximum allowed threads per threadgroup ({d}).", .{ kernel.refused_threads, kernel.refused_limit }, 0),
         error.MetalCompile, error.MetalCommand, error.MetalBuffer => std.fmt.bufPrintSentinel(&buf, "[engine] {s}: {s}: {s}", .{ what, @errorName(e), said[0..@min(said.len, 400)] }, 0),
         error.PoolOverBudget => std.fmt.bufPrintSentinel(&buf, "[engine] {s}: PoolOverBudget: a buffer of {d} KB with {d} MB held for the pool, {d} MB of it asked by tensors in use, under a limit of {d} MB", .{ what, core.refused_budget.wanted >> 10, core.refused_budget.held >> 20, core.refused_budget.asked >> 20, core.refused_budget.limit >> 20 }, 0),
-        error.WideFull => if (core.refused_wide) |r| std.fmt.bufPrintSentinel(&buf, "[engine] {s}: WideFull: a wide execution's {s} reached {d} KB past the {d} KB the load's region holds", .{ what, if (r.host) "host ring" else "scratch", r.asked >> 10, r.room >> 10 }, 0) else std.fmt.bufPrintSentinel(&buf, "[engine] {s}: WideFull", .{what}, 0),
+        error.WideFull => formatWideFull(&buf, what, core.refused_wide),
         error.ReadsFillingSlab => std.fmt.bufPrintSentinel(&buf, "[engine] {s}: ReadsFillingSlab: a pass of {d} dispatches binds {d} bytes at 0x{x} while a fill writes {d} bytes at 0x{x}", .{ what, core.refused_fill.dispatches, core.refused_fill.read_len, core.refused_fill.read, core.refused_fill.fill_len, core.refused_fill.fill }, 0),
         error.TensorUnsupported, error.TensorDtype => blk: {
             const why = core.refused_why orelse break :blk std.fmt.bufPrintSentinel(&buf, "[engine] {s}: {s}", .{ what, @errorName(e) }, 0);

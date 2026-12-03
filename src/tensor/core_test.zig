@@ -689,6 +689,7 @@ test "arena: an ask past the narrow region is refused with WideFull, and nothing
     try t.expectError(error.WideFull, core.fresh(.uint8, &.{4 << 10}));
     try t.expectEqual(@as(u64, 8 << 10), core.refused_wide.?.room);
     try t.expect(!core.refused_wide.?.host);
+    try t.expect(core.refused_wide.?.narrow);
     core.release(a);
     try core.endNarrow();
     try t.expectEqual(before.asks, core.stats().asks);
@@ -959,6 +960,7 @@ test "wide: an ask past the region is refused by name and takes nothing; a store
     try t.expectError(error.WideFull, core.fresh(.uint8, &.{4 << 10}));
     try t.expectEqual(@as(u64, 8 << 10), core.refused_wide.?.room);
     try t.expect(!core.refused_wide.?.host);
+    try t.expect(!core.refused_wide.?.narrow);
     try t.expectError(error.WideFull, core.freshHost(.uint8, &.{8 << 10}));
     // The first refusal is the one kept.
     try t.expect(!core.refused_wide.?.host);
@@ -2450,7 +2452,7 @@ test "arena host ring: narrow bump cursor avoids waits across consecutive execut
             const b = try core.fromHost(std.mem.sliceAsBytes(&v), .float32, &.{4});
             defer core.release(b);
             try t.expectError(error.WideFull, core.fromHost(std.mem.sliceAsBytes(&v), .float32, &.{4}));
-            try t.expect(core.refused_wide != null and core.refused_wide.?.host);
+            try t.expect(core.refused_wide != null and core.refused_wide.?.host and core.refused_wide.?.narrow);
             try t.expectEqual(@as(u64, 512), core.refused_wide.?.room);
             const sum = try ops.binary(.add, a, b);
             defer core.release(sum);

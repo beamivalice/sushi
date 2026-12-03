@@ -383,7 +383,7 @@ pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
 }
 
 pub const memory_bill = struct {
-    pub const envelope_arch: []const u8 = "qwen4";
+    pub const envelope_arch: []const u8 = qwen4_plan.envelope_arch;
 
     pub const OptionState = struct {
         gdn_f32: ?bool = null,
