@@ -670,6 +670,36 @@ fn leadingThoughtEnd(text: []const u8, model_ended: bool, tags: *reply_tags.Tags
     return c.pos + c.len;
 }
 
+/// Strip a leading closed thought block from `text`, matching the closer to the opener family
+/// (mirroring `think_tags.splitThinkBlockKeepingMarkup`): `<think>` strips only to `.think_close`;
+/// `<|channel>thought` strips only to `.channel_close`; template-opened text (no explicit leading
+/// opener) strips to whichever closer appears earliest outside calls.
+pub fn stripLeadingThought(reading: reply_tags.Reading, text: []const u8) []const u8 {
+    var tags: reply_tags.Tags = .{ .reading = reading };
+    const trimmed = std.mem.trimStart(u8, text, " \t\r\n");
+    const pad = text.len - trimmed.len;
+    if (reply_tags.thinkOpenLenAt(reading, trimmed)) |open_len| {
+        if (firstOutsideCalls(text, pad + open_len, true, &tags, .think_close)) |close| {
+            return std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
+        }
+        return text;
+    }
+    if (reading.readsChannel() and std.mem.startsWith(u8, trimmed, "<|channel>thought")) {
+        if (firstOutsideCalls(text, pad + "<|channel>thought".len, true, &tags, .channel_close)) |end| {
+            return std.mem.trimStart(u8, text[end.pos + end.len ..], "\n ");
+        }
+        return text;
+    }
+    const chan_close = firstOutsideCalls(text, 0, true, &tags, .channel_close);
+    const think_close = firstOutsideCalls(text, 0, true, &tags, .think_close);
+    const close = if (chan_close) |cc|
+        (if (think_close) |tc| (if (tc.pos < cc.pos) tc else cc) else cc)
+    else
+        think_close;
+    if (close) |c| return std.mem.trimStart(u8, text[c.pos + c.len ..], "\n ");
+    return text;
+}
+
 /// `text` with every call the reading finds that `keep` does not accept blanked to spaces (the bytes keep their
 /// places), or null when nothing is blanked: a family's parser then reads only its own calls, and a value that spells
 /// another family's markup never decides the call. The caller frees the copy.

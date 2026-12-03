@@ -611,6 +611,12 @@ fn stepStr(lex: *StrLex, byte: u8, sink: anytype) StrStep {
     }
 }
 
+/// Whether a UTF-16 code unit matching `(known, prefix)` is valid given whether a high surrogate is pending.
+fn admitsSurrogateUnit(pending_high: bool, known: u3, prefix: u16) bool {
+    if (pending_high) return unitPrefixMeets(known, prefix, 0xDC00, 0xDFFF);
+    return unitPrefixMeets(known, prefix, 0x0000, 0xDBFF) or unitPrefixMeets(known, prefix, 0xE000, 0xFFFF);
+}
+
 /// A string value's characters against its `minLength` / `maxLength`.
 const LengthSink = struct {
     s: *StringState,
@@ -622,10 +628,12 @@ const LengthSink = struct {
     }
 
     fn admitsClose(self: *const LengthSink) bool {
+        if (self.s.high) return false;
         return self.s.chars >= (self.node.str_min_len orelse 0);
     }
 
     fn admitsByte(self: *const LengthSink, b: u8) bool {
+        if (self.s.high) return false;
         return isContinuation(b) or !self.full();
     }
 
@@ -635,8 +643,9 @@ const LengthSink = struct {
     }
 
     fn admitsUnit(self: *const LengthSink, known: u3, prefix: u16) bool {
-        if (!self.full()) return true;
-        return self.s.high and unitPrefixMeets(known, prefix, 0xDC00, 0xDFFF);
+        if (self.s.high) return admitsSurrogateUnit(true, known, prefix);
+        if (self.full()) return false;
+        return admitsSurrogateUnit(false, known, prefix);
     }
 
     fn takeUnit(self: *LengthSink, unit: u16) void {
@@ -743,6 +752,7 @@ fn MatchSink(comptime Names: type) type {
         }
 
         fn admitsClose(self: *const Self) bool {
+            if (self.m.high != 0) return false;
             // A string that spells an ineligible name exactly is refused even when free: a key named twice, or
             // named although its schema is `false`.
             if (self.exact()) |i| return self.names.eligible(i);
@@ -750,8 +760,8 @@ fn MatchSink(comptime Names: type) type {
         }
 
         fn admitsByte(self: *const Self, b: u8) bool {
-            if (self.free) return true;
             if (self.m.high != 0) return false;
+            if (self.free) return true;
             const r = narrow(self.names, self.m.lo, self.m.hi, self.m.pos, b);
             return self.anyEligible(r.lo, r.hi);
         }
@@ -765,7 +775,7 @@ fn MatchSink(comptime Names: type) type {
         }
 
         fn admitsUnit(self: *const Self, known: u3, prefix: u16) bool {
-            if (self.free) return true;
+            if (self.free) return admitsSurrogateUnit(self.m.high != 0, known, prefix);
             var i = self.m.lo;
             while (i < self.m.hi) : (i += 1) {
                 if (!self.names.eligible(i)) continue;
@@ -1995,4 +2005,36 @@ test "maxLength: 1 rejects stray continuation bytes, truncated leads, and invali
     try testing.expect(!try conforms(testing.allocator, schema, "\"\xF4\x90\x80\x80\""));
     try testing.expect(!try conforms(testing.allocator, schema, "\"\xF5\x80\x80\x80\""));
     try testing.expect(try conforms(testing.allocator, schema, "\"😀\""));
+}
+
+test "R5C-10: JSON grammar must reject invalid lone UTF-16 surrogate escapes that fail strict std.json parsing" {
+    const a = testing.allocator;
+    const schema = "{\"type\":\"object\",\"properties\":{\"s\":{\"type\":\"string\"}},\"required\":[\"s\"],\"additionalProperties\":false}";
+    // Valid surrogate pair (U+1F600) must still be accepted.
+    try testing.expect(try conforms(a, schema, "{\"s\":\"\\uD83D\\uDE00\"}"));
+    // Invalid lone high surrogate, lone low surrogate, and high surrogate followed by non-low surrogate
+    // are all rejected by std.json.parseFromSlice and must NOT be admitted by the constrained grammar.
+    for ([_][]const u8{
+        "{\"s\":\"\\uD83D\"}",
+        "{\"s\":\"\\uDC00\"}",
+        "{\"s\":\"\\uD83Da\"}",
+        "{\"s\":\"\\uD83D\\u0041\"}",
+        "{\"s\":\"\\uD83D\\n\"}",
+    }) |bad_json| {
+        try testing.expectError(error.SyntaxError, std.json.parseFromSlice(std.json.Value, a, bad_json, .{}));
+        try testing.expect(!try conforms(a, schema, bad_json));
+    }
+
+    // Free-mode object keys (`additionalProperties: true`) must enforce the same UTF-16 surrogate pairing.
+    const free_obj = "{\"type\":\"object\",\"additionalProperties\":true}";
+    try testing.expect(try conforms(a, free_obj, "{\"\\uD83D\\uDE00\":1}"));
+    for ([_][]const u8{
+        "{\"\\uD83D\":1}",
+        "{\"\\uDC00\":1}",
+        "{\"\\uD83Da\":1}",
+        "{\"\\uD83D\\u0041\":1}",
+    }) |bad_key_json| {
+        try testing.expectError(error.SyntaxError, std.json.parseFromSlice(std.json.Value, a, bad_key_json, .{}));
+        try testing.expect(!try conforms(a, free_obj, bad_key_json));
+    }
 }

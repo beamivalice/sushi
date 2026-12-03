@@ -3669,3 +3669,45 @@ test "chat: an added token's text in a user, system or tool message is text on t
         try testing.expectEqual(@as(usize, 0), countId(ids, id));
     }
 }
+
+test "R5C-11: fallback tool-call history re-templating must JSON-escape tc.name and normalize empty/invalid tc.arguments" {
+    const a = testing.allocator;
+    const calls = [_]ToolCall{
+        .{ .id = "c1", .name = "bad\"name", .arguments = "" },
+    };
+    const msgs = [_]Message{
+        .{ .role = "user", .content = "hi" },
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+        .{ .role = "tool", .content = "ok", .tool_call_id = "c1" },
+    };
+
+    // 1. synthesizeToolFallbackMessages (used when a template lacks native tool_calls support).
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const rewritten = try chat.synthesizeToolFallbackMessages(arena.allocator(), &msgs, null, null, false, true, true);
+        const asst = rewritten[1].content;
+        const start = std.mem.indexOf(u8, asst, "<tool_call>\n") orelse return error.MissingToolCall;
+        const end = std.mem.indexOfPos(u8, asst, start, "\n</tool_call>") orelse return error.MissingToolCallEnd;
+        const json_body = asst[start + "<tool_call>\n".len .. end];
+        // The rendered <tool_call> body must be valid JSON that preserves tc.name and normalizes empty arguments to `{}`.
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, json_body, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("bad\"name", parsed.value.object.get("name").?.string);
+        try testing.expect(parsed.value.object.get("arguments").? == .object);
+    }
+
+    // 2. fallbackFormatChat (ChatML fallback when chat_template is empty or fails).
+    {
+        var cc = ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+        const rendered = try renderChatTemplate(a, &msgs, &cc, null, null, false, null, false);
+        defer a.free(rendered);
+        const start = std.mem.indexOf(u8, rendered, "<tool_call>\n") orelse return error.MissingToolCall;
+        const end = std.mem.indexOfPos(u8, rendered, start, "\n</tool_call>") orelse return error.MissingToolCallEnd;
+        const json_body = rendered[start + "<tool_call>\n".len .. end];
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, json_body, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("bad\"name", parsed.value.object.get("name").?.string);
+        try testing.expect(parsed.value.object.get("arguments").? == .object);
+    }
+}
