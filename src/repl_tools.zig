@@ -1362,9 +1362,12 @@ fn searchFiles(ctx: Context, pattern: []const u8, path: []const u8) !Output {
     // A line matches on the literal text, or on the pattern as a regex.
     var regex_arena = std.heap.ArenaAllocator.init(a);
     defer regex_arena.deinit();
-    const wrapped = try std.mem.concat(a, u8, &.{ ".*(", pattern, ").*" });
-    defer a.free(wrapped);
-    const nfa = regex.compile(regex_arena.allocator(), wrapped) catch null;
+    var regex_err: ?regex.Error = null;
+    const nfa: ?*const regex.Nfa = regex.compile(regex_arena.allocator(), pattern) catch |err| blk: {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        regex_err = err;
+        break :blk null;
+    };
     var line_arena = std.heap.ArenaAllocator.init(a);
     defer line_arena.deinit();
 
@@ -1398,7 +1401,7 @@ fn searchFiles(ctx: Context, pattern: []const u8, path: []const u8) !Output {
             var hit = std.mem.indexOf(u8, line, pattern) != null;
             if (!hit and nfa != null) {
                 _ = line_arena.reset(.retain_capacity);
-                hit = regex.match(line_arena.allocator(), nfa.?, line) catch false;
+                hit = regex.search(line_arena.allocator(), nfa.?, line) catch false;
             }
             if (!hit) continue;
             const shown = line[0..@min(line.len, 200)];
@@ -1413,6 +1416,9 @@ fn searchFiles(ctx: Context, pattern: []const u8, path: []const u8) !Output {
     }
     if (hits == 0) {
         out.deinit(a);
+        if (regex_err) |err| {
+            return textOut(a, "no matches for \"{s}\" in {s} (note: regex failed to compile ({t}); used literal search)", .{ pattern, path, err });
+        }
         return textOut(a, "no matches for \"{s}\" in {s}", .{ pattern, path });
     }
     return .{ .text = try out.toOwnedSlice(a) };
@@ -2717,5 +2723,80 @@ test "L-28/M-12: once local files are read, ANY non-allowlisted outbound host re
         const fetch_args = try std.fmt.allocPrint(allocator, "{{\"url\":\"{s}\"}}", .{u});
         defer allocator.free(fetch_args);
         try testing.expect(try fetchNeedingApproval(allocator, "fetch_url", fetch_args, true) == null);
+    }
+}
+
+test "M-03/L-27: search_files enforces anchors/word boundaries and notes literal fallback on invalid regex" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "sample.txt", .data =
+        \\hello world
+        \\say hello there
+        \\world cup
+        \\helloworld
+        \\literal foo(bar here
+        \\
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const ctx: Context = .{ .allocator = allocator, .io = io, .root = root, .vision = false };
+
+    // ^ and $ enforce line boundaries.
+    {
+        const text = try runForTest(ctx, "search_files", "{\"pattern\":\"^hello\"}");
+        defer allocator.free(text);
+        try expectContains("sample.txt:1: hello world", text, true);
+        try expectContains("sample.txt:4: helloworld", text, true);
+        try expectContains("say hello there", text, false);
+    }
+    {
+        const text = try runForTest(ctx, "search_files", "{\"pattern\":\"world$\"}");
+        defer allocator.free(text);
+        try expectContains("sample.txt:1: hello world", text, true);
+        try expectContains("sample.txt:4: helloworld", text, true);
+        try expectContains("world cup", text, false);
+    }
+    // \b enforces real word boundaries instead of matching literal 'b'.
+    {
+        const text = try runForTest(ctx, "search_files", "{\"pattern\":\"\\\\bhello\\\\b\"}");
+        defer allocator.free(text);
+        try expectContains("sample.txt:1: hello world", text, true);
+        try expectContains("sample.txt:2: say hello there", text, true);
+        try expectContains("helloworld", text, false);
+    }
+    // \xHH and \uXXXX escapes match properly.
+    {
+        const text = try runForTest(ctx, "search_files", "{\"pattern\":\"\\\\x68\\\\u0065llo world\"}");
+        defer allocator.free(text);
+        try expectContains("sample.txt:1: hello world", text, true);
+    }
+    // Invalid/unsupported regex with no literal match includes a concise fallback note.
+    for ([_][2][]const u8{
+        .{ "{\"pattern\":\"(unclosed\"}", "InvalidPattern" },
+        .{ "{\"pattern\":\"foo)bar(\"}", "InvalidPattern" },
+        .{ "{\"pattern\":\"(a)\\\\1\"}", "UnsupportedConstruct" },
+        .{ "{\"pattern\":\"(?=hello)\"}", "UnsupportedConstruct" },
+    }) |c| {
+        const text = try runForTest(ctx, "search_files", c[0]);
+        defer allocator.free(text);
+        try expectStartsWith("no matches for ", text);
+        try expectContains("regex failed to compile", text, true);
+        try expectContains(c[1], text, true);
+        try expectContains("literal search", text, true);
+    }
+    // Invalid regex that DOES match literally still returns the literal hit.
+    {
+        const text = try runForTest(ctx, "search_files", "{\"pattern\":\"foo(bar\"}");
+        defer allocator.free(text);
+        try expectContains("sample.txt:5: literal foo(bar here", text, true);
+    }
+    // Valid regex with no matches stays concise (no regex-compile-failure note).
+    {
+        const text = try runForTest(ctx, "search_files", "{\"pattern\":\"^nomatch$\"}");
+        defer allocator.free(text);
+        try expectStartsWith("no matches for \"^nomatch$\" in .", text);
+        try expectContains("regex failed to compile", text, false);
     }
 }

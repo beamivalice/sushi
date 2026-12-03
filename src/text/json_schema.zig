@@ -1071,6 +1071,21 @@ test "schema pattern count, cumulative regex state budget, and deep regex nestin
         try testing.expectError(error.InvalidPattern, parseExplained(a, v.value, &detail));
         try testing.expect(std.mem.indexOf(u8, detail.text(), "pattern") != null);
     }
+
+    // 4. Anchored/hex/unicode patterns compile cleanly; unsupported backreferences are refused (M-03).
+    {
+        var ok_schema = try parseStr(a, "{\"type\":\"string\",\"pattern\":\"^[\\\\x41-\\\\x5a]\\\\u00e9+$\"}");
+        defer ok_schema.deinit();
+        try testing.expect(ok_schema.root.str_pattern != null);
+        try testing.expect(try regex.match(a, ok_schema.root.str_pattern.?, "A\xc3\xa9\xc3\xa9"));
+        try testing.expect(!try regex.match(a, ok_schema.root.str_pattern.?, "a\xc3\xa9"));
+
+        const bad_v = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"string\",\"pattern\":\"(a)\\\\1\"}", .{});
+        defer bad_v.deinit();
+        var detail: Detail = .{};
+        try testing.expectError(error.InvalidPattern, parseExplained(a, bad_v.value, &detail));
+        try testing.expect(std.mem.indexOf(u8, detail.text(), "pattern") != null);
+    }
 }
 
 test "type list length cap and global SchemaVisitBudget refuse adversarial branching schemas (M-43)" {
