@@ -22,6 +22,7 @@ const roots = [_][]const u8{
     "tests_mimo.zig",
     "tests_hy4.zig",
     "tests_step5.zig",
+    "tests_inkling2.zig",
     "tests_kernels.zig",
     "tests_generate.zig",
     "tests_server.zig",
