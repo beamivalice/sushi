@@ -1400,6 +1400,128 @@ test "static bill: admitProtecting spares live-protected HotPrefixCache entry an
     try testing.expectEqual(@as(u64, 25 << 20), l.of(.parked));
 }
 
+test "static bill: #109 admits in-budget requests when free RAM is below the reservation (including 0) and still refuses over-budget requests" {
+    const a = testing.allocator;
+    const ledger = @import("ledger.zig");
+    const static_bill = @import("static_bill.zig");
+    const model_registry = @import("model_registry.zig");
+    const scheduler_mod = @import("scheduler.zig");
+    const forward_refusal = @import("forward_refusal.zig");
+    const pc = @import("prefix_cache.zig");
+    const status = @import("status.zig");
+    const ModelConfig = @import("model.zig").ModelConfig;
+
+    const MiB: u64 = 1 << 20;
+    const avail_was = status.available_mem_override;
+    defer status.available_mem_override = avail_was;
+    _ = forward_refusal.take();
+    defer _ = forward_refusal.take();
+
+    var cfg: ModelConfig = .{};
+    var l: ledger.Ledger = .{};
+    defer l.letGo();
+    // Mirror #109 on a 64 GB Mac: budget 60,000 MiB, model weights 45,000 MiB (15,000 MiB room),
+    // request needing 9,846 MiB while instantaneous free RAM reads 8,379 MiB or 0.
+    l.setBudget(60_000 * MiB);
+    l.terms = .{ .per_token = 1 * MiB, .fixed = 0 };
+    try l.reserve(.weights, 45_000 * MiB, null);
+    cfg.static_ledger = &l;
+
+    const hc = pc.HotPrefixCache.initWithMem(a, 4, 0);
+    var lm: model_registry.LoadedModel = .{
+        .allocator = a,
+        .id = "qwen4-test",
+        .path = "/tmp/qwen4-test",
+        .bytes_on_disk = null,
+        .arch_hint = .{},
+        .config = &cfg,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = hc,
+        .refcount = .init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+    defer {
+        lm.prefix_cache.?.deinit();
+        lm.prefix_cache = null;
+    }
+
+    var prompt64: [64]u32 = @splat(1);
+
+    // 1. In-budget direct admit with free RAM below reservation (8,379 MiB < 9,846 MiB) and at 0 MiB.
+    for ([_]u64{ 8_379 * MiB, 0 }) |free_ram| {
+        status.available_mem_override = free_ram;
+        var slot = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
+        slot.full_prompt = &prompt64;
+        slot.max_tokens = 9_782; // reach = 64 + 9_782 = 9_846 -> 9_846 MiB
+        try static_bill.admit(&slot);
+        try testing.expect(slot.ledger != null);
+        try testing.expectEqual(@as(u64, 9_846 * MiB), slot.ledger.?.total());
+        try testing.expectEqual(@as(u64, 9_846 * MiB), l.of(.state));
+        try testing.expect(forward_refusal.take() == null);
+        static_bill.requestEnded(&slot);
+        try testing.expect(slot.ledger == null);
+        try testing.expectEqual(@as(u64, 0), l.of(.state));
+    }
+
+    // 2. In-budget admitProtecting after releasing parked state, with free RAM = 0.
+    try lm.prefix_cache.?.entries.append(a, .{
+        .id = 10,
+        .tokens = try a.dupe(u32, &.{ 1, 2, 3 }),
+        .has_tools = false,
+        .snapshot = .{ .entries = &.{}, .step = 3, .allocator = a, .config = .dense },
+        .last_used = 1,
+        .quant_config = .dense,
+        .kv_bytes = 8_000 * MiB,
+    });
+    lm.prefix_cache.?.current_kv_bytes = 8_000 * MiB;
+    status.available_mem_override = 0;
+    {
+        var slot = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
+        slot.full_prompt = &prompt64;
+        slot.max_tokens = 9_782;
+        try static_bill.admitProtecting(&slot, &.{});
+        defer static_bill.requestEnded(&slot);
+        try testing.expect(slot.ledger != null);
+        try testing.expectEqual(@as(u64, 9_846 * MiB), slot.ledger.?.total());
+        try testing.expectEqual(@as(u64, 0), l.of(.parked));
+        try testing.expectEqual(@as(u64, 9_846 * MiB), l.of(.state));
+        try testing.expect(forward_refusal.take() == null);
+    }
+
+    // 3. Over-budget request (45,000 + 15,001 > 60,000) is STILL refused even with ample free RAM
+    //    and even with parked state that cannot cover the shortfall.
+    try lm.prefix_cache.?.entries.append(a, .{
+        .id = 11,
+        .tokens = try a.dupe(u32, &.{ 4, 5, 6 }),
+        .has_tools = false,
+        .snapshot = .{ .entries = &.{}, .step = 3, .allocator = a, .config = .dense },
+        .last_used = 2,
+        .quant_config = .dense,
+        .kv_bytes = 5_000 * MiB,
+    });
+    lm.prefix_cache.?.current_kv_bytes = 5_000 * MiB;
+    status.available_mem_override = 1 << 40;
+    {
+        var slot = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
+        slot.full_prompt = &prompt64;
+        slot.max_tokens = 14_937; // reach = 64 + 14_937 = 15_001 -> 15_001 MiB > 15_000 MiB room
+        try testing.expectError(error.PrefillDoesNotFit, static_bill.admitProtecting(&slot, &.{}));
+        try testing.expect(slot.ledger == null);
+        try testing.expectEqual(@as(u64, 0), l.of(.state));
+        const why = forward_refusal.take() orelse return error.ExpectedRefusalText;
+        try testing.expect(std.mem.indexOf(u8, why.text(), "does not fit in this model's memory budget") != null);
+    }
+}
+
 test "static bill: aliased PageSlabs over a static arena tail are excluded from pipelinesSince and activeBytes, and roll back cleanly on teardown" {
     const core = @import("tensor/core.zig");
     const expert_io = @import("expert_io.zig");

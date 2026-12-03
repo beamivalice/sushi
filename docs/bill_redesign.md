@@ -152,7 +152,8 @@ admission    = model bill + sum(admitted and parked request bills) <= budget    
   (`sushi kld`, `sushi convert`, `sushi-ubench`) run [record-then-run](#tools) and never open the pool either.
 - **The ledger replaces the readings.** `bills_machine.currentGpuMemoryCeiling`, `admissionAvailableNow`,
   `prefillHeadroomNow`, the lent and parked readings and the pool's atomics are no input of a Cooler bill. Free RAM
-  is read as one extra gate that can refuse and never admit ([part 9](#admission)). An owner reserves on the ledger
+  is checked only to log an advisory warning when below the reservation and never refuses an in-budget request
+  ([part 9](#admission), #109). An owner reserves on the ledger
   before it allocates and allocates exactly what it reserved (`ledger.reserve`), so the two cannot differ.
 <a id="caches"></a>
 - **A cache of engine arrays is filled at load or has fixed slots.** About ten sites keep arrays in a cache that
@@ -517,10 +518,10 @@ Shared owners live in `src/tensor/state/`; an arch's state module composes them.
     means `--prefill-chunk-max N` (a ceiling is what it is today), and says so once at launch; given beside
     `--prefill-chunk-max` it is an error. Its removal is a later release's call.
   - Superseded (owner, 2026-11-26): both flags and keys apply to every model, and `--prefill-chunk` is removed.
-- **Admission**: `ledger.committed + request bill <= B`, then the allocation itself. Free RAM is read as a second
-  gate that can only refuse (another program took the memory): the engine states it in the refusal and never names
-  the program. A request that does not fit gets today's outcomes (wait behind running requests, release parked state,
-  refuse 400), decided on ledger lines.
+- **Admission**: `ledger.committed + request bill <= B`, then the allocation itself. Free RAM is checked after taking
+  the reservation to log an advisory warning when instantaneous free RAM is below the reservation (macOS may compress
+  or swap other apps' memory); it never refuses an in-budget request (#109). A request that does not fit gets today's
+  outcomes (wait behind running requests, release parked state, refuse 400), decided on ledger lines.
 - **Per-forward caps go.** `core.budget`, `room`, `uncapped`/`capped`, `trimTo`, `pass_freed_cap`, the engine's
   share of `free_cap`, `arch/cooler.zig`'s `enterWide`/`liftWide`/`restCap`, DeepSeek's `cooler_own_caps`: none has
   a job when nothing grows.

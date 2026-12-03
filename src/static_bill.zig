@@ -226,9 +226,9 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
     }
     const margin_info = bills_machine.billMarginNow();
     log.info("[ledger] model bill {d} MB: weights {d} MB, slots {d} MB, static {d} MB, pipelines {d} MB, arena {d} MB, host {d} MB, margin {d} MB ({s}); budget {d} MB (floor {d} MB, cedable {d} MB); context {d} tokens ({t}) at {d} B a token beside {d} MB fixed and {d} MB of restore points a request, chunk {d}; Metal holds {d} MB for the process, its footprint is {d} MB\n", .{
-        bill.sum() / mb,  bill.weights / mb, bill.slots / mb, bill.static / mb, bill.pipelines / mb,         bill.arena / mb,                     bill.host / mb,
-        bill.margin / mb, margin_info.source.label(), l.budget() / mb, floor / mb, l.cedableNow() / mb, ctx.tokens, ctx.source, terms.per_token,
-        terms.fixed / mb, terms.points / mb, config.static_prefill_chunk, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb(),
+        bill.sum() / mb,  bill.weights / mb,          bill.slots / mb,   bill.static / mb,            bill.pipelines / mb,                 bill.arena / mb,                bill.host / mb,
+        bill.margin / mb, margin_info.source.label(), l.budget() / mb,   floor / mb,                  l.cedableNow() / mb,                 ctx.tokens,                     ctx.source,
+        terms.per_token,  terms.fixed / mb,           terms.points / mb, config.static_prefill_chunk, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb(),
     });
 }
 
@@ -480,8 +480,9 @@ pub fn syncParked(entry: *model_registry.LoadedModel) void {
 
 /// The request in `slot` begins its prefill on a load on the ledger: its reservation is admitted on the ledger's lines
 /// (`ledger.decide`), the parked state released when it must be (protecting `protect_ids` held live by sibling slots),
-/// the reservation taken, and free RAM read as a gate that can only refuse. Inference thread, before the request
-/// allocates anything, its encode included.
+/// the reservation taken, and free RAM checked as an advisory warning only (never refuses a request within budget;
+/// macOS may compress or swap other apps' memory, #109). Inference thread, before the request allocates anything, its
+/// encode included.
 pub fn admit(slot: *scheduler_mod.Slot) error{PrefillDoesNotFit}!void {
     return admitProtecting(slot, &.{});
 }
@@ -525,10 +526,8 @@ pub fn admitProtecting(slot: *scheduler_mod.Slot, protect_ids: []const u64) erro
     var why: ledger.Refusal = undefined;
     r.take(l, &why) catch return refuse(postReleaseRefusal(l.snapshot(), r.total()) orelse too_big);
     const free_ram = metrics.getAvailableMemBytes();
-    if (ledger.freeRamRefuses(free_ram, r.total())) {
-        r.give(l);
-        log.warn("[admission] free RAM {d} MB is below the {d} MB this request allocates: memory the budget counted is held outside this server; refused req={d}\n", .{ free_ram / mb, r.total() / mb, slot.request_id });
-        return refuse("This request fits this model's memory budget, but free RAM is below what it allocates: memory is held outside this server. Nothing ran.\nTo serve it:\n- Quit other apps, then retry.");
+    if (ledger.freeRamBelowNeed(free_ram, r.total())) {
+        log.warn("[admission] free RAM {d} MB is below the {d} MB reservation; admitting within budget (macOS may compress/swap other apps) req={d}\n", .{ free_ram / mb, r.total() / mb, slot.request_id });
     }
     slot.ledger = r;
 }
@@ -623,17 +622,17 @@ test "static bill: a context one byte short of the room names a need above the r
 test "static bill: postReleaseRefusal yields wait when unreleasable .parked short falls while another request runs" {
     const num_lines = std.enums.values(ledger.Line).len;
     var by_line: [num_lines]u64 = @splat(0);
-    by_line[@intFromEnum(ledger.Line.weights)] = 40 * mb;
-    by_line[@intFromEnum(ledger.Line.state)] = 10 * mb;
-    by_line[@intFromEnum(ledger.Line.parked)] = 25 * mb;
+    by_line[@backingInt(ledger.Line.weights)] = 40 * mb;
+    by_line[@backingInt(ledger.Line.state)] = 10 * mb;
+    by_line[@backingInt(ledger.Line.parked)] = 25 * mb;
     const pinned_running: ledger.Snapshot = .{ .budget = 100 * mb, .committed = 75 * mb, .by_line = by_line };
     try testing.expect(postReleaseRefusal(pinned_running, 25 * mb) == null);
     try testing.expectEqualStrings(must_wait, postReleaseRefusal(pinned_running, 40 * mb).?);
     try testing.expectEqualStrings(too_big, postReleaseRefusal(pinned_running, 61 * mb).?);
 
     var idle_by_line: [num_lines]u64 = @splat(0);
-    idle_by_line[@intFromEnum(ledger.Line.weights)] = 40 * mb;
-    idle_by_line[@intFromEnum(ledger.Line.parked)] = 25 * mb;
+    idle_by_line[@backingInt(ledger.Line.weights)] = 40 * mb;
+    idle_by_line[@backingInt(ledger.Line.parked)] = 25 * mb;
     const pinned_idle: ledger.Snapshot = .{ .budget = 100 * mb, .committed = 65 * mb, .by_line = idle_by_line };
     try testing.expectEqualStrings(too_big, postReleaseRefusal(pinned_idle, 40 * mb).?);
 }
