@@ -3161,3 +3161,314 @@ test "DiskTier: failed unlink or deleteTree does not subtract bytes as freed, wh
     try testing.expectEqual(expected_on_disk, tier.total_bytes);
     tier.fs.vfs.opts.read_only = false;
 }
+
+fn addPlainAccountingEntry(
+    t: *DiskTier,
+    id: u64,
+    tokens: []const u32,
+    chunk_data: []const u8,
+    n_chunks: usize,
+    ssm_positions: []const u32,
+    ssm_data: []const u8,
+) !u64 {
+    const a = t.allocator;
+    const dir = try std.fmt.allocPrint(a, "{s}/e{d}", .{ t.root, id });
+    defer a.free(dir);
+    try t.fs.mkdirExclusive(dir);
+
+    const tp = try std.fmt.allocPrint(a, "{s}/tokens.bin", .{dir});
+    defer a.free(tp);
+    const tok_bytes = std.mem.sliceAsBytes(tokens);
+    try t.fs.writeAt(tp, true, 0, tok_bytes, tok_bytes.len);
+
+    const cbytes = try a.alloc(u64, n_chunks);
+    for (0..n_chunks) |ci| {
+        const cp = try std.fmt.allocPrint(a, "{s}/c{d:0>6}.safetensors", .{ dir, ci });
+        defer a.free(cp);
+        try t.fs.writeInPlace(cp, chunk_data, .kv);
+        cbytes[ci] = chunk_data.len;
+    }
+
+    const spos = try a.dupe(u32, ssm_positions);
+    const sbytes = try a.alloc(u64, ssm_positions.len);
+    for (ssm_positions, sbytes) |pos, *sb| {
+        const sp = try std.fmt.allocPrint(a, "{s}/s{d:0>7}.safetensors", .{ dir, pos });
+        defer a.free(sp);
+        try t.fs.writeInPlace(sp, ssm_data, .ssm);
+        sb.* = ssm_data.len;
+    }
+
+    const entry_bytes: u64 = tok_bytes.len + n_chunks * chunk_data.len + ssm_positions.len * ssm_data.len;
+    const e: IndexEntry = .{
+        .id = id,
+        .tokens = try a.dupe(u32, tokens),
+        .kv_len = @intCast(tokens.len),
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = entry_bytes,
+        .chunk_bytes = cbytes,
+        .ssm_positions = spos,
+        .ssm_bytes = sbytes,
+        .last_used = t.bump(),
+    };
+    try t.writeMeta(e);
+    try t.entries.append(a, e);
+    t.total_bytes += entry_bytes;
+    return entry_bytes;
+}
+
+fn exactDiskBilledBytes(t: *DiskTier) !u64 {
+    const a = t.allocator;
+    var seen = std.AutoHashMap(u64, void).init(a);
+    defer seen.deinit();
+    var sum: u64 = 0;
+    const dents = try t.fs.list(a, t.root);
+    defer kv_disk_fs.Fs.freeEntries(a, dents);
+    for (dents) |d| {
+        if (!d.is_dir) continue;
+        const sub_abs = try std.fmt.allocPrint(a, "{s}/{s}", .{ t.root, d.name });
+        defer a.free(sub_abs);
+        const files = try t.fs.list(a, sub_abs);
+        defer kv_disk_fs.Fs.freeEntries(a, files);
+        for (files) |f| {
+            if (f.is_dir) continue;
+            if (std.mem.eql(u8, f.name, "meta.json") or std.mem.endsWith(u8, f.name, ".tmp")) continue;
+            const fp = try std.fmt.allocPrint(a, "{s}/{s}", .{ sub_abs, f.name });
+            defer a.free(fp);
+            const st = t.fs.stat(fp) orelse continue;
+            const gop = try seen.getOrPut(st.inode);
+            if (!gop.found_existing) sum += st.size;
+        }
+    }
+    return sum;
+}
+
+test "DiskTier: cutEntryTo transient chunk unlink failure reconciles total_bytes to zero after removeAt" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-cut-unlink-fail", 0, 128);
+    defer tier.deinit();
+
+    var toks: [256]u32 = undefined;
+    for (&toks, 0..) |*tk, i| tk.* = @intCast(100 + i);
+    const chunk_data: [4096]u8 = @splat(0x41);
+    _ = try addPlainAccountingEntry(&tier, 1, &toks, &chunk_data, 2, &.{}, &.{});
+
+    const c1_path = try std.fmt.allocPrint(testing.allocator, "{s}/e1/c000001.safetensors", .{tier.root});
+    defer testing.allocator.free(c1_path);
+
+    // Single transient VFS apply failure on unlinking c000001.safetensors during cutEntryTo.
+    tier.fs.vfs.fail_apply_once = true;
+    tier.cutEntryTo(0, 128);
+
+    try testing.expectEqual(@as(usize, 1), tier.entries.items.len);
+    try testing.expectEqual(try exactDiskBilledBytes(&tier), tier.total_bytes);
+
+    // Reopen before removing to verify scan() also bills the orphaned file consistently.
+    tier.deinit();
+    tier = try DiskTier.init(testing.allocator, io, base, "fp-cut-unlink-fail", 0, 128);
+    try testing.expectEqual(@as(usize, 1), tier.entries.items.len);
+    try testing.expectEqual(try exactDiskBilledBytes(&tier), tier.total_bytes);
+
+    tier.removeAt(0);
+    try testing.expectEqual(@as(usize, 0), tier.entries.items.len);
+    try testing.expect(tier.fs.stat(c1_path) == null);
+    try testing.expectEqual(@as(u64, 0), try exactDiskBilledBytes(&tier));
+    try testing.expectEqual(@as(u64, 0), tier.total_bytes);
+}
+
+test "DiskTier: cutEntryTo QSA unlink failure reconciles total_bytes to zero after removeAt" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(a, io, base, "fp-cut-qsa-unlink-fail", 0, 256);
+    defer tier.deinit();
+
+    var toks: [256]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    const chunk_data: [4096]u8 = @splat(0x33);
+    _ = try addPlainAccountingEntry(&tier, 1, &toks, &chunk_data, 1, &.{}, &.{});
+
+    const qsa_data: [2048]u8 = @splat(0x44);
+    const seg_data: [1024]u8 = @splat(0x55);
+    const qpath = try std.fmt.allocPrint(a, "{s}/e1/qsa.safetensors", .{tier.root});
+    defer a.free(qpath);
+    try tier.fs.writeInPlace(qpath, &qsa_data, .kv);
+    const spath = try std.fmt.allocPrint(a, "{s}/e1/q00000.safetensors", .{tier.root});
+    defer a.free(spath);
+    try tier.fs.writeInPlace(spath, &seg_data, .kv);
+    const segs = try a.alloc(disk.SideSeg, 1);
+    segs[0] = .{ .bytes = seg_data.len, .hash = 0x1234 };
+    tier.entries.items[0].qsa_history_bytes = qsa_data.len;
+    tier.entries.items[0].qsa_history_rows = 256;
+    tier.entries.items[0].qsa_segs = segs;
+    tier.entries.items[0].bytes += qsa_data.len + seg_data.len;
+    tier.total_bytes += qsa_data.len + seg_data.len;
+    try tier.writeMeta(tier.entries.items[0]);
+
+    tier.fs.vfs.fail_apply_once = true;
+    tier.cutEntryTo(0, 128);
+    try testing.expectEqual(try exactDiskBilledBytes(&tier), tier.total_bytes);
+
+    tier.removeAt(0);
+    try testing.expectEqual(@as(usize, 0), tier.entries.items.len);
+    try testing.expectEqual(@as(u64, 0), try exactDiskBilledBytes(&tier));
+    try testing.expectEqual(@as(u64, 0), tier.total_bytes);
+}
+
+test "DiskTier: hard-linked SSM checkpoint byte accounting across scan, thinOffGridPoints, bequeathPoint, and removeAt" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var toks1: [256]u32 = undefined;
+    var toks2: [256]u32 = undefined;
+    for (0..256) |i| {
+        toks1[i] = @intCast(10 + i);
+        toks2[i] = if (i < 128) @intCast(10 + i) else @intCast(5000 + i);
+    }
+    const chunk_data: [2048]u8 = @splat(0x22);
+    const ssm_data: [1024]u8 = @splat(0x55);
+
+    const addSharedHeir = struct {
+        fn run(t: *DiskTier, t2: []const u32, cd: []const u8, sd: []const u8) !void {
+            const alloc = t.allocator;
+            const dir2 = try std.fmt.allocPrint(alloc, "{s}/e2", .{t.root});
+            defer alloc.free(dir2);
+            try t.fs.mkdirExclusive(dir2);
+            const tp2 = try std.fmt.allocPrint(alloc, "{s}/tokens.bin", .{dir2});
+            defer alloc.free(tp2);
+            try t.fs.writeAt(tp2, true, 0, std.mem.sliceAsBytes(t2), t2.len * 4);
+            const c0_1 = try std.fmt.allocPrint(alloc, "{s}/e1/c000000.safetensors", .{t.root});
+            defer alloc.free(c0_1);
+            const c0_2 = try std.fmt.allocPrint(alloc, "{s}/c000000.safetensors", .{dir2});
+            defer alloc.free(c0_2);
+            try t.fs.hardLink(c0_1, c0_2);
+            const c1_2 = try std.fmt.allocPrint(alloc, "{s}/c000001.safetensors", .{dir2});
+            defer alloc.free(c1_2);
+            try t.fs.writeInPlace(c1_2, cd, .kv);
+            const s256 = try std.fmt.allocPrint(alloc, "{s}/s0000256.safetensors", .{dir2});
+            defer alloc.free(s256);
+            try t.fs.writeInPlace(s256, sd, .ssm);
+            const e2: IndexEntry = .{
+                .id = 2,
+                .tokens = try alloc.dupe(u32, t2),
+                .kv_len = 256,
+                .has_tools = false,
+                .quant = .dense,
+                .bytes = t2.len * 4 + cd.len + sd.len,
+                .inherited_chunks = 1,
+                .chunk_bytes = try alloc.dupe(u64, &.{ cd.len, cd.len }),
+                .ssm_positions = try alloc.dupe(u32, &.{256}),
+                .ssm_bytes = try alloc.dupe(u64, &.{sd.len}),
+                .last_used = t.bump(),
+            };
+            try t.writeMeta(e2);
+            try t.entries.append(alloc, e2);
+            t.total_bytes += e2.bytes;
+        }
+    }.run;
+
+    // 1) Reopen scan (billChunksOnceAt) must count hard-linked SSM checkpoints once.
+    {
+        var tier = try DiskTier.init(a, io, base, "fp-ssm-reopen", 0, 128);
+        defer tier.deinit();
+        _ = try addPlainAccountingEntry(&tier, 1, &toks1, &chunk_data, 2, &.{128}, &ssm_data);
+        try addSharedHeir(&tier, &toks2, &chunk_data, &ssm_data);
+        tier.bequeathPoint(0);
+        try testing.expectEqual(try exactDiskBilledBytes(&tier), tier.total_bytes);
+
+        var reopened = try DiskTier.init(a, io, base, "fp-ssm-reopen", 0, 128);
+        defer reopened.deinit();
+        try testing.expectEqual(try exactDiskBilledBytes(&reopened), reopened.total_bytes);
+    }
+
+    // 2) thinOffGridPoints unlinking a shared hard-linked SSM point (nlink=2) frees 0 disk bytes.
+    {
+        var tier = try DiskTier.init(a, io, base, "fp-ssm-thin", 0, 128);
+        defer tier.deinit();
+        tier.hold_stride = 256;
+        _ = try addPlainAccountingEntry(&tier, 1, &toks1, &chunk_data, 2, &.{ 128, 256 }, &ssm_data);
+        _ = try addPlainAccountingEntry(&tier, 2, &toks2, &chunk_data, 2, &.{256}, &ssm_data);
+        try tier.linkPointInto(1, 1, 128, ssm_data.len);
+        const before_exact = try exactDiskBilledBytes(&tier);
+        try testing.expectEqual(before_exact, tier.total_bytes);
+
+        tier.entries.items[1].last_used = tier.bump();
+        tier.max_bytes = 1;
+        tier.thinOffGridPoints();
+        const after_exact = try exactDiskBilledBytes(&tier);
+        try testing.expectEqual(before_exact, after_exact);
+        try testing.expectEqual(after_exact, tier.total_bytes);
+    }
+
+    // 3) bequeathPoint followed by failed removeAt must not double-bill the shared SSM inode.
+    {
+        var tier = try DiskTier.init(a, io, base, "fp-ssm-bequeath-fail", 0, 128);
+        defer tier.deinit();
+        _ = try addPlainAccountingEntry(&tier, 1, &toks1, &chunk_data, 2, &.{128}, &ssm_data);
+        try addSharedHeir(&tier, &toks2, &chunk_data, &ssm_data);
+        const before_exact = try exactDiskBilledBytes(&tier);
+        try testing.expectEqual(before_exact, tier.total_bytes);
+
+        tier.bequeathPoint(0);
+        tier.fs.vfs.fail_apply_once = true;
+        tier.removeAt(0);
+        const after_exact = try exactDiskBilledBytes(&tier);
+        try testing.expectEqual(before_exact, after_exact);
+        try testing.expectEqual(after_exact, tier.total_bytes);
+    }
+
+    // 4) removeAt / bytesFreedByRemovingAt must not subtract hard-linked SSM bytes when nlink == 2.
+    {
+        var tier = try DiskTier.init(a, io, base, "fp-ssm-remove-shared", 0, 128);
+        defer tier.deinit();
+        _ = try addPlainAccountingEntry(&tier, 1, &toks1, &chunk_data, 2, &.{128}, &ssm_data);
+        _ = try addPlainAccountingEntry(&tier, 2, &toks2, &chunk_data, 2, &.{256}, &ssm_data);
+        try tier.linkPointInto(1, 1, 128, ssm_data.len);
+        try testing.expectEqual(try exactDiskBilledBytes(&tier), tier.total_bytes);
+
+        const expected_e1_freed: u64 = toks1.len * 4 + 2 * chunk_data.len;
+        try testing.expectEqual(expected_e1_freed, tier.bytesFreedByRemoving(&tier.entries.items[0]));
+        tier.removeAt(0);
+        try testing.expectEqual(try exactDiskBilledBytes(&tier), tier.total_bytes);
+        tier.removeAt(0);
+        try testing.expectEqual(@as(u64, 0), try exactDiskBilledBytes(&tier));
+        try testing.expectEqual(@as(u64, 0), tier.total_bytes);
+    }
+}
+
+test "DiskTier: cutEntryTo clamps kv_len to persisted chunks on partial entry" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(a, io, base, "fp-cut-past-kvlen", 0, 128);
+    defer tier.deinit();
+
+    var toks: [256]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    const chunk_data: [4096]u8 = @splat(0x77);
+    _ = try addPlainAccountingEntry(&tier, 1, &toks, &chunk_data, 1, &.{}, &.{});
+    tier.entries.items[0].kv_len = 128;
+    try tier.writeMeta(tier.entries.items[0]);
+
+    tier.cutEntryTo(0, 200);
+    const max_persisted_kv: u32 = @intCast(tier.entries.items[0].chunk_bytes.len * tier.chunk_tokens);
+    try testing.expectEqual(max_persisted_kv, tier.entries.items[0].kv_len);
+    try testing.expectEqual(@as(usize, 200), tier.entries.items[0].tokens.len);
+}

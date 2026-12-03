@@ -3097,3 +3097,50 @@ test "prefix_cache_commit: spillIdleEntries excludes vision entries from idle bu
     hc.spillIdleEntries(s);
     try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
 }
+
+test "prefix_cache_commit: commit declines step > 0 cache whose shared views were released" {
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    hc.arrays_on = cpu;
+    defer hc.deinit();
+
+    var prompt: [32]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(500 + i);
+    var kv1 = try KVCache.init(testing.allocator, 2);
+    defer kv1.deinit();
+    kv1.bound(32);
+    var vals: [32 * 4]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+    for (0..2) |li| {
+        const k = try mlx.newData(&vals, &.{ 1, 1, 32, 4 }, .float32);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try mlx.newData(&vals, &.{ 1, 1, 32, 4 }, .float32);
+        defer _ = mlx.mlx_array_free(v);
+        var view = try kv1.update(@intCast(li), k, v, cpu, 0);
+        view.deinit();
+    }
+    try testing.expectEqual(CommitStatus{ .ok = 32 }, try hc.commit(&kv1, &prompt, false));
+    const orig_kv_bytes = hc.entries.items[0].kv_bytes;
+    try testing.expect(orig_kv_bytes > 0);
+
+    var prompt2: [33]u32 = undefined;
+    @memcpy(prompt2[0..32], &prompt);
+    prompt2[32] = 9999;
+    var kv2 = try KVCache.init(testing.allocator, 2);
+    defer kv2.deinit();
+    kv2.bound(33);
+    var moe_off: usize = 0;
+    const lr = try hc.lookupAndRestore(&kv2, &moe_off, null, cpu, &prompt2, false, 0, null, null);
+    try testing.expectEqual(@as(usize, 32), lr.matched);
+    kv2.releaseSharedViews();
+    try testing.expectEqual(@as(usize, 32), kv2.step);
+    for (kv2.entries) |le| try testing.expect(!le.initialized);
+
+    // Committing the wiped shared-view cache must be declined without clobbering the valid entry.
+    try testing.expectEqual(CommitStatus.declined, try hc.commit(&kv2, &prompt, false));
+    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+    try testing.expectEqual(orig_kv_bytes, hc.entries.items[0].kv_bytes);
+    for (hc.entries.items[0].snapshot.entries) |le| try testing.expect(le.initialized);
+}

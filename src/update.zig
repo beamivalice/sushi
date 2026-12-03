@@ -551,7 +551,7 @@ fn fetchNow(arena: Allocator, io: std.Io, url: []const u8, etag: []const u8) any
             .user_agent = .{ .override = "sushi/" ++ version },
             .accept_encoding = .{ .override = "identity" },
         },
-        .extra_headers = headers[0 .. if (etag.len > 0) 2 else 1],
+        .extra_headers = headers[0..if (etag.len > 0) 2 else 1],
     });
     defer req.deinit();
     try req.sendBodiless();
@@ -673,7 +673,7 @@ fn spawn(arena: Allocator, argv: []const []const u8, replace: bool, capture: ?Ca
     var pid: std.c.pid_t = undefined;
     const rc = std.c.posix_spawn(&pid, argv_z[0].?, &actions, &attr, argv_z.ptr, std.c.environ);
     if (rc != 0) {
-        log.err("[update] cannot run {s}: {t}\n", .{ argv[0], @as(std.c.E, @enumFromInt(rc)) });
+        log.err("[update] cannot run {s}: {t}\n", .{ argv[0], @as(std.c.E, @fromBackingInt(@intCast(rc))) });
         return error.SpawnFailed;
     }
     return pid;
@@ -969,12 +969,14 @@ fn verifySignature(arena: Allocator, io: std.Io, inst: Install, new_bin: []const
 fn runsAs(arena: Allocator, io: std.Io, inst: Install, want: []const u8) !?[]const u8 {
     const bin = try std.fmt.allocPrint(arena, "{s}/sushi", .{inst.dir});
     const out = try std.fmt.allocPrint(arena, "{s}/run.txt", .{inst.work});
-    if (try runTool(arena, &.{ bin, "--version" }, .{ .path = out }) != 0) return "does not run";
+    const ver_code = runTool(arena, &.{ bin, "--version" }, .{ .path = out }) catch return "does not run";
+    if (ver_code != 0) return "does not run";
     const text = std.Io.Dir.cwd().readFileAlloc(io, out, arena, .limited(64 * 1024)) catch "";
     const first = std.mem.sliceTo(text, '\n');
     const expect = try std.fmt.allocPrint(arena, "sushi {s}", .{want});
     if (!eql(u8, first, expect)) return try std.fmt.allocPrint(arena, "reports '{s}', not '{s}'", .{ first, expect });
-    if (try runTool(arena, &.{ bin, "--guest-manifest" }, .{ .path = out }) != 0) return "fails --guest-manifest";
+    const manifest_code = runTool(arena, &.{ bin, "--guest-manifest" }, .{ .path = out }) catch return "fails --guest-manifest";
+    if (manifest_code != 0) return "fails --guest-manifest";
     const manifest = std.Io.Dir.cwd().readFileAlloc(io, out, arena, .limited(64 * 1024)) catch "";
     const M = struct { version: []const u8 = "" };
     const m = std.json.parseFromSliceLeaky(M, arena, manifest, .{ .ignore_unknown_fields = true }) catch return "prints no guest manifest";
@@ -985,13 +987,17 @@ fn runsAs(arena: Allocator, io: std.Io, inst: Install, want: []const u8) !?[]con
 
 fn rollback(arena: Allocator, io: std.Io, opts: Options) !void {
     const inst = try locate(arena, io, opts);
+    try rollbackInstall(arena, io, inst);
+}
+
+fn rollbackInstall(arena: Allocator, io: std.Io, inst: Install) !void {
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const prev = try previousPath(&pbuf, inst.dir);
     std.Io.Dir.cwd().access(io, prev, .{}) catch return fail("no previous install at {s}", .{prev});
-    swapPaths(io, inst.dir, prev) catch |err| return fail("cannot swap {s} back: {t}", .{ prev, err });
     const out = try std.fmt.allocPrint(arena, "{s}/run.txt", .{inst.work});
     const bin = try std.fmt.allocPrint(arena, "{s}/sushi", .{inst.dir});
-    const code = try runTool(arena, &.{ bin, "--version" }, .{ .path = out });
+    swapPaths(io, inst.dir, prev) catch |err| return fail("cannot swap {s} back: {t}", .{ prev, err });
+    const code: u8 = runTool(arena, &.{ bin, "--version" }, .{ .path = out }) catch 255;
     const text = std.Io.Dir.cwd().readFileAlloc(io, out, arena, .limited(64 * 1024)) catch "";
     std.Io.Dir.cwd().deleteTree(io, inst.work) catch |err|
         log.warn("update: could not remove staging dir {s}: {t}\n", .{ inst.work, err });
@@ -1589,4 +1595,45 @@ test "update: removeFileIfExists ignores FileNotFound but propagates real deleti
     const blocker = try tmpPath(&tmp, "dir-blocker");
     defer testing.allocator.free(blocker);
     try testing.expectError(error.IsDir, removeFileIfExists(io, blocker));
+}
+
+test "update: runsAs and rollbackInstall map spawn failure so swapPaths restores prior install" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "inst");
+    try tmp.dir.createDirPath(io, "inst.previous");
+    try tmp.dir.createDirPath(io, "work");
+
+    // 1) runsAs: a corrupt / wrong-arch executable that passes execute-bit access but fails posix_spawn
+    // must return "does not run" (not error.SpawnFailed) so update() runs swapPaths undo.
+    try tmp.dir.writeFile(io, .{ .sub_path = "inst/sushi", .data = "not-a-mach-o-binary" });
+    const dir = try tmpPath(&tmp, "inst");
+    defer testing.allocator.free(dir);
+    const work = try tmpPath(&tmp, "work");
+    defer testing.allocator.free(work);
+    const bin = try tmpPath(&tmp, "inst/sushi");
+    defer testing.allocator.free(bin);
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(bin.ptr, 0o755));
+
+    const inst: Install = .{ .exe = bin, .dir = dir, .work = work };
+    const why = try runsAs(arena, io, inst, "9.9.9");
+    try testing.expect(why != null);
+    try testing.expectEqualStrings("does not run", why.?);
+
+    // 2) rollbackInstall: if inst.previous/sushi fails posix_spawn, rollbackInstall must catch the spawn
+    // failure and swap the original install back to inst.dir.
+    try tmp.dir.writeFile(io, .{ .sub_path = "inst/sushi", .data = "current-good-marker" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "inst.previous/sushi", .data = "corrupt-previous-binary" });
+    const prev_bin = try tmpPath(&tmp, "inst.previous/sushi");
+    defer testing.allocator.free(prev_bin);
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(prev_bin.ptr, 0o755));
+
+    try testing.expectError(error.UpdateFailed, rollbackInstall(arena, io, inst));
+    try expectMarker(tmp.dir, "inst/sushi", "current-good-marker");
+    try expectMarker(tmp.dir, "inst.previous/sushi", "corrupt-previous-binary");
 }
