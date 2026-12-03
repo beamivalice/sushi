@@ -224,6 +224,7 @@ test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distingui
         eng.geometry = .{ .layers = 2, .experts = 64, .hidden = 64, .intermediate = 64, .exl3_n = 40 };
         eng.plan = .{ .slots_per_layer = 16, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
         eng.cache_bias = 0;
+        eng.borrow_from = std.math.maxInt(u16);
         m.experts = &eng;
         const ek0 = step5_plan.envelopeKeyFor(mk, &m, 2048, null, kv, false, 0, 4, false);
         eng.cache_bias = 0.5;
@@ -729,4 +730,281 @@ test "step5 plan: joined decode, draftBatch, and joined-groups verify cover 9..1
     // 2 slots x (3+1)=8 <= simd_cap -> no extra clamped probes needed.
     try testing.expect(2 * (3 + 1) <= simd_cap);
     try testing.expectEqualSlices(usize, &.{}, step5_plan.draftBatchClampedWidths(2, 3, &clamp_buf));
+}
+
+fn putZeroOwned(w: *model_weights.Weights, a: std.mem.Allocator, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype) !void {
+    var elems: usize = 1;
+    for (shape) |d| elems *= @intCast(d);
+    const elem_bytes: usize = if (dt == .float32) 4 else 2;
+    const n_bytes = elems * elem_bytes;
+    var region: ?*model_weights.MappedRegion = try model_weights.ownedRegion(n_bytes);
+    errdefer if (region) |r| model_weights.destroyRegion(r);
+    @memset(region.?.ptr[0..n_bytes], 0);
+    const arr = try model_weights.wrapOwned(&region, shape, dt);
+    errdefer _ = mlx.mlx_array_free(arr);
+    try w.map.put(try a.dupe(u8, name), arr);
+}
+
+fn makeSyntheticStep5Weights(a: std.mem.Allocator, cfg: step5_config.Config) !model_weights.Weights {
+    var w = model_weights.Weights.init(a);
+    errdefer w.deinit();
+    const V: c_int = @intCast(cfg.vocab_size);
+    const H: c_int = @intCast(cfg.hidden_size);
+    const I: c_int = @intCast(cfg.intermediate_size);
+    const Q: c_int = @intCast(cfg.num_attention_heads * cfg.head_dim);
+    const KV: c_int = @intCast(cfg.num_attention_groups * cfg.head_dim);
+    const HD: c_int = @intCast(cfg.head_dim);
+
+    try putZeroOwned(&w, a, "model.embed_tokens.weight", &.{ V, H }, .bfloat16);
+    try putZeroOwned(&w, a, "model.norm.weight", &.{H}, .float32);
+    try putZeroOwned(&w, a, "lm_head.weight", &.{ V, H }, .bfloat16);
+
+    for ([_]usize{ 0, 1 }) |l| {
+        var buf: [96]u8 = undefined;
+        try putZeroOwned(&w, a, try std.fmt.bufPrint(&buf, "model.layers.{d}.input_layernorm.weight", .{l}), &.{H}, .float32);
+        try putZeroOwned(&w, a, try std.fmt.bufPrint(&buf, "model.layers.{d}.post_attention_layernorm.weight", .{l}), &.{H}, .float32);
+        try putZeroOwned(&w, a, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.q_proj.weight", .{l}), &.{ Q, H }, .bfloat16);
+        try putZeroOwned(&w, a, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.k_proj.weight", .{l}), &.{ KV, H }, .bfloat16);
+        try putZeroOwned(&w, a, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.v_proj.weight", .{l}), &.{ KV, H }, .bfloat16);
+        try putZeroOwned(&w, a, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.o_proj.weight", .{l}), &.{ H, Q }, .bfloat16);
+        try putZeroOwned(&w, a, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.q_norm.weight", .{l}), &.{HD}, .float32);
+        try putZeroOwned(&w, a, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.k_norm.weight", .{l}), &.{HD}, .float32);
+        try putZeroOwned(&w, a, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.gate_proj.weight", .{l}), &.{ I, H }, .bfloat16);
+        try putZeroOwned(&w, a, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.up_proj.weight", .{l}), &.{ I, H }, .bfloat16);
+        try putZeroOwned(&w, a, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.down_proj.weight", .{l}), &.{ H, I }, .bfloat16);
+    }
+    try putZeroOwned(&w, a, "model.layers.1.enorm.weight", &.{H}, .float32);
+    try putZeroOwned(&w, a, "model.layers.1.hnorm.weight", &.{H}, .float32);
+    try putZeroOwned(&w, a, "model.layers.1.eh_proj.weight", &.{ H, 2 * H }, .bfloat16);
+    try putZeroOwned(&w, a, "model.layers.1.transformer.shared_head.norm.weight", &.{H}, .float32);
+    try putZeroOwned(&w, a, "model.layers.1.transformer.shared_head.output.weight", &.{ V, H }, .bfloat16);
+    return w;
+}
+
+fn syntheticStep5Config() step5_config.Config {
+    return .{
+        .vocab_size = 64,
+        .hidden_size = 192,
+        .intermediate_size = 256,
+        .num_hidden_layers = 1,
+        .num_nextn_predict_layers = 1,
+        .max_position_embeddings = 128,
+        .num_attention_heads = 2,
+        .num_attention_groups = 1,
+        .head_dim = 192,
+        .sliding_window = 32,
+        .use_head_wise_attn_gate = false,
+        .use_moe = false,
+        .sparse_config = .{ .enabled = false },
+    };
+}
+
+test "R4P-05 step5_plan: runDraftLimit and runDraftBatch on KV mismatch run inside wide arena under sealed pool" {
+    try mlx.requireGpu();
+    const step5_mtp = @import("step5_mtp.zig");
+    step5_held.releaseHeld();
+    const was = mlx.engine.enabled;
+    const was_own = mlx.engine.own_weights;
+    defer {
+        mlx.engine.own_weights = was_own;
+        test_support.restoreEngine(was);
+    }
+    mlx.engine.enabled = true;
+    mlx.engine.own_weights = true;
+    defer {
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+
+    const es = mlx.engine.stream();
+    const cfg = syntheticStep5Config();
+    var w = try makeSyntheticStep5Weights(testing.allocator, cfg);
+    defer w.deinit();
+
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const m = try step5_model.Model.init(testing.allocator, cfg, &w, es);
+    defer m.deinit();
+    var drafter = (try step5_mtp.Drafter.init(testing.allocator, &cfg, &w, .{}, es)).?;
+    defer drafter.deinit();
+    m.keep_hidden = true;
+
+    const plan_kv = kv_quant.KVQuantConfig.affine(8);
+    const alt_kv = kv_quant.KVQuantConfig.dense;
+    const p = try step5_plan.record(m, testing.allocator, 64, &drafter, plan_kv, null, 0);
+    defer {
+        m.plans = null;
+        p.destroy(testing.allocator);
+    }
+    m.plans = p;
+    try step5_plan.makeArena(m, p, 32);
+
+    var req0 = try step5_model.Request.init(testing.allocator, 0);
+    defer req0.deinit();
+    var req1 = try step5_model.Request.init(testing.allocator, 0);
+    defer req1.deinit();
+    req0.kv = alt_kv;
+    req1.kv = alt_kv;
+
+    var h0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h0);
+    try mlx.check(mlx.mlx_zeros(&h0, &[_]c_int{ 1, @intCast(cfg.hidden_size) }, 2, .float32, es));
+    try mlx.check(mlx.mlx_array_eval(h0));
+    var h1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h1);
+    try mlx.check(mlx.mlx_zeros(&h1, &[_]c_int{ 1, @intCast(cfg.hidden_size) }, 2, .float32, es));
+    try mlx.check(mlx.mlx_array_eval(h1));
+
+    for ([_]*step5_model.Request{ &req0, &req1 }, [_]mlx.mlx_array{ h0, h1 }) |rq, hl| {
+        const lent = m.lend(rq);
+        defer lent.end();
+        try m.reserveFor(32);
+        try m.makeRequestLogits(rq);
+        _ = try m.ensureMtpState(rq, drafter.num_layers);
+        rq.last_hidden = hl;
+    }
+    defer {
+        req0.last_hidden = null;
+        req1.last_hidden = null;
+    }
+
+    const prev_gate = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(prev_gate) catch {};
+    const ref0 = core.pool_refusals;
+
+    {
+        const lent = m.lend(&req0);
+        defer lent.end();
+        var drafted = try step5_plan.runDraftLimit(m, &drafter, 5, 1);
+        defer drafted.deinit();
+    }
+
+    var batch_out: [2]step5_mtp.Draft = undefined;
+    try step5_plan.runDraftBatch(m, &drafter, &.{ &req0, &req1 }, &.{ 5, 6 }, 1, &batch_out);
+    defer for (&batch_out) |*b| b.deinit();
+    try testing.expectEqual(ref0, core.pool_refusals);
+}
+
+test "R4P-06 step5_plan: runSyncCommitted on KV mismatch and ids.len > verify_rows_max runs inside wide arena under sealed pool" {
+    try mlx.requireGpu();
+    const step5_mtp = @import("step5_mtp.zig");
+    step5_held.releaseHeld();
+    const was = mlx.engine.enabled;
+    const was_own = mlx.engine.own_weights;
+    defer {
+        mlx.engine.own_weights = was_own;
+        test_support.restoreEngine(was);
+    }
+    mlx.engine.enabled = true;
+    mlx.engine.own_weights = true;
+    defer {
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+
+    const es = mlx.engine.stream();
+    const cfg = syntheticStep5Config();
+    var w = try makeSyntheticStep5Weights(testing.allocator, cfg);
+    defer w.deinit();
+
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const m = try step5_model.Model.init(testing.allocator, cfg, &w, es);
+    defer m.deinit();
+    var drafter = (try step5_mtp.Drafter.init(testing.allocator, &cfg, &w, .{}, es)).?;
+    defer drafter.deinit();
+    m.keep_hidden = true;
+
+    const plan_kv = kv_quant.KVQuantConfig.affine(8);
+    const alt_kv = kv_quant.KVQuantConfig.dense;
+    const p = try step5_plan.record(m, testing.allocator, 64, &drafter, plan_kv, null, 0);
+    defer {
+        m.plans = null;
+        p.destroy(testing.allocator);
+    }
+    m.plans = p;
+    try step5_plan.makeArena(m, p, 32);
+
+    // Case 1: KV mismatch (alt_kv != plan_kv)
+    var req_kv = try step5_model.Request.init(testing.allocator, 0);
+    defer req_kv.deinit();
+    req_kv.kv = alt_kv;
+    const mtp_kv = blk: {
+        const lent = m.lend(&req_kv);
+        defer lent.end();
+        try m.reserveFor(32);
+        break :blk try m.ensureMtpState(&req_kv, drafter.num_layers);
+    };
+
+    // Case 2: matching KV but ids.len > verify_rows_max
+    var req_wide = try step5_model.Request.init(testing.allocator, 0);
+    defer req_wide.deinit();
+    req_wide.kv = plan_kv;
+    const mtp_wide = blk: {
+        const lent = m.lend(&req_wide);
+        defer lent.end();
+        try m.reserveFor(32);
+        break :blk try m.ensureMtpState(&req_wide, drafter.num_layers);
+    };
+
+    var h2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h2);
+    try mlx.check(mlx.mlx_zeros(&h2, &[_]c_int{ 2, @intCast(cfg.hidden_size) }, 2, .float32, es));
+    try mlx.check(mlx.mlx_array_eval(h2));
+
+    const wide_n: usize = @as(usize, @intCast(fwd.verify_rows_max)) + 2;
+    const wide_ids = try testing.allocator.alloc(u32, wide_n);
+    defer testing.allocator.free(wide_ids);
+    for (wide_ids, 0..) |*id, i| id.* = @intCast((i + 1) % cfg.vocab_size);
+    var h_wide = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h_wide);
+    try mlx.check(mlx.mlx_zeros(&h_wide, &[_]c_int{ @intCast(wide_n), @intCast(cfg.hidden_size) }, 2, .float32, es));
+    try mlx.check(mlx.mlx_array_eval(h_wide));
+
+    const prev_gate = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(prev_gate) catch {};
+    const ref0 = core.pool_refusals;
+
+    try step5_plan.runSyncCommitted(m, &drafter, mtp_kv, &.{ 1, 2 }, h2);
+    try step5_plan.runSyncCommitted(m, &drafter, mtp_wide, wide_ids, h_wide);
+    try testing.expectEqual(ref0, core.pool_refusals);
+}
+
+test "R4P-09 step5_plan: envelopeKeyFor invalidates on expert_plan.pick_tolerance toggle" {
+    const expert_stream = @import("../expert_stream.zig");
+    const expert_plan = @import("../expert_plan.zig");
+    const saved_tol = expert_plan.pick_tolerance;
+    defer expert_plan.pick_tolerance = saved_tol;
+
+    var m: step5_model.Model = undefined;
+    m.config = .{};
+    m.keep_hidden = false;
+    m.serves_requests = false;
+    m.streamed = true;
+    m.embed_gpu = null;
+    m.embed_gather = null;
+    m.lm_head = .{};
+    m.quant = .{};
+    m.prefetch_lead_rows = 0;
+    m.stq_experts = @splat(null);
+    var eng: expert_stream.Engine = undefined;
+    eng.layers = &.{};
+    eng.geometry = .{ .layers = 2, .experts = 64, .hidden = 64, .intermediate = 64, .exl3_n = 40 };
+    eng.plan = .{ .slots_per_layer = 16, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
+    eng.cache_bias = 0.5;
+    eng.borrow_from = std.math.maxInt(u16);
+    m.experts = &eng;
+
+    const mk: manifest.Key = .{ .scope = @splat('s'), .build = @splat('5') };
+    const kv = kv_quant.KVQuantConfig.engine_default;
+
+    expert_plan.pick_tolerance = 0;
+    const k0 = step5_plan.envelopeKeyFor(mk, &m, 2048, null, kv, false, 0, 4, false);
+    expert_plan.pick_tolerance = 0.1;
+    const k1 = step5_plan.envelopeKeyFor(mk, &m, 2048, null, kv, false, 0, 4, false);
+    try testing.expect(!std.mem.eql(u8, &k0, &k1));
 }

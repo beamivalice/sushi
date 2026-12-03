@@ -1050,8 +1050,18 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     }
     const verify_max: c_int = @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17));
     const narrow_max: c_int = qwen4_plan.narrowMaxRows(self);
-    var ex = try qwen4_plan.beginExec(self, tok_seq > narrow_max or ctx.vision_embeddings != null);
-    errdefer qwen4_plan.abortExec(&ex);
+    const kv_matches = if (self.arch_state.qwen4.plans) |p| std.meta.eql(ctx.cache.config, p.kv) else true;
+    const is_wide = !plan_api.dispatch.narrowForwardFits(.{
+        .rows = @intCast(@max(tok_seq, 0)),
+        .max_narrow = @intCast(narrow_max),
+        .kv_matches = kv_matches,
+        .has_vision = ctx.vision_embeddings != null,
+    });
+    var ex = try qwen4_plan.beginExec(self, is_wide);
+    errdefer {
+        _ = qwen4_plan.logExecRefusal(&ex, @intCast(@max(tok_seq, 0)), offset);
+        qwen4_plan.abortExec(&ex);
+    }
     const out = blk: {
         if (self.expert_stream) |engine| engine.beginForward();
 
@@ -1333,6 +1343,9 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                             _ = mlx.mlx_array_free(slot.*);
                             slot.* = tap;
                         }
+                        if (ex.plans) |p| {
+                            try qwen4_plan.keepCaptureLayer(self, p, slot);
+                        }
                     }
                 }
             };
@@ -1365,27 +1378,44 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         }
         if (ctx.capture_hidden_all) |target_all| try capturePrefillHidden(self.s, target_all, h, settle);
 
+        const lm_logits_cap: ?c_int = if (ex.plans) |p| p.logits_rows else qwen4_plan.dry_logits_cap;
+        const lm_last_only = !ctx.skip_lm_head and seq_len > 1 and (if (lm_logits_cap) |cap| seq_len > cap else false);
+        var head_seq_len = seq_len;
+        if (lm_last_only) {
+            try qwen4_hc.hcFlush(self, &h, batch, seq_len, &pending);
+            var h_last = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(h_last);
+            const h_shape = mlx.getShape(h);
+            const start = [_]c_int{ 0, seq_len - 1, 0 };
+            const stop = [_]c_int{ h_shape[0], seq_len, h_shape[2] };
+            const strides = [_]c_int{ 1, 1, 1 };
+            try mlx.check(mlx.mlx_slice(&h_last, h, &start, 3, &stop, 3, &strides, 3, self.s));
+            _ = mlx.mlx_array_free(h);
+            h = h_last;
+            head_seq_len = 1;
+        }
+
         var logits: mlx.mlx_array = blk_head: {
             if (!ctx.skip_lm_head and self.head.s.ctx != null and !ctx.argmax_only and
-                trunk_mod.linear_tap == null and qwen4_common.qwen4_trace == null and batch > 0 and seq_len > 0)
+                trunk_mod.linear_tap == null and qwen4_common.qwen4_trace == null and batch > 0 and head_seq_len > 0)
             {
-                const rows: usize = @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len));
+                const rows: usize = @as(usize, @intCast(batch)) * @as(usize, @intCast(head_seq_len));
                 const hidden: c_int = @intCast(cfg.hidden_size);
                 const lctx = self.linearCtx();
                 const head_plan = self.head.linear.preQuantPlan(lctx, rows, hidden, mlx.mlx_array_dtype(h), false);
                 if (head_plan != .none) {
-                    if (try qwen4_hc.hcReadPendingPreQuant(self, &h, &self.arch_state.qwen4.mixer.?, batch, seq_len, &pending, head_plan)) |mix_pq_val| {
+                    if (try qwen4_hc.hcReadPendingPreQuant(self, &h, &self.arch_state.qwen4.mixer.?, batch, head_seq_len, &pending, head_plan)) |mix_pq_val| {
                         var mix_pq = mix_pq_val;
                         defer mix_pq.deinit();
                         _ = mlx.mlx_array_free(h);
                         h = .{ .ctx = null };
                         if (comptime builtin.is_test) trunk_mod.head_rows_for_test +%= rows;
-                        const mixed_shape = [_]c_int{ batch, seq_len, hidden };
+                        const mixed_shape = [_]c_int{ batch, head_seq_len, hidden };
                         break :blk_head (try self.head.linear.applyPreQuant(lctx, mix_pq.qa.?, &mixed_shape)) orelse return error.PreQuantApplyFailed;
                     }
                 }
             }
-            const mix = try qwen4_hc.hcReadPending(self, &h, &self.arch_state.qwen4.mixer.?, batch, seq_len, &pending);
+            const mix = try qwen4_hc.hcReadPending(self, &h, &self.arch_state.qwen4.mixer.?, batch, head_seq_len, &pending);
             // The function-scope errdefer reads `h` at unwind time, so surrender the handle where it is released.
             _ = mlx.mlx_array_free(h);
             h = .{ .ctx = null };

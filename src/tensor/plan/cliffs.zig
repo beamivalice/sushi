@@ -1,0 +1,195 @@
+//! Canonical hardware & regime probe widths shared across all 4 Cooler architectures.
+//!
+//! Single source of truth for EXL3 / NAX / non-NAX row cliffs so cliff fixes land once across all arches:
+//! - `PROJECT_ROWS_MAX` (8) -> `gemm_simdmat` / NAX (`>= 9`) cliff;
+//! - `ROWS_NAX_BF16_MAX` / `DECODE_ROWS_MAX` (16) -> INT8 NAX (`>= 17`) cliff;
+//! - INT8 NAX pre-threshold cliffs (`MIN_M - 1` / `block_min_m - 1` / `mxfp8_min_m - 1`).
+//!
+//! Pure host tier: zero MLX imports.
+const std = @import("std");
+const exl3_policy = @import("sushi_exl3").policy;
+
+pub const project_rows_max: usize = @intCast(exl3_policy.PROJECT_ROWS_MAX);
+pub const bf16_nax_max: usize = @intCast(exl3_policy.ROWS_NAX_BF16_MAX);
+pub const decode_rows_max: usize = exl3_policy.DECODE_ROWS_MAX;
+
+fn appendUnique(out: []usize, len: *usize, value: usize, min_val: usize) void {
+    if (value < min_val) return;
+    for (out[0..len.*]) |prev| if (prev == value) return;
+    if (len.* < out.len) {
+        out[len.*] = value;
+        len.* += 1;
+    }
+}
+
+/// Deduplicated plain joined decode widths bounded by `min(joined, max_slots)`, covering:
+/// `cap = min(joined, max_slots)`, the BF16 NAX ceiling (`16`), the SIMD ceiling (`8`), and `2`.
+pub fn plainJoinedWidths(joined: usize, max_slots: usize, out: *[4]usize) []usize {
+    const cap = @min(joined, max_slots);
+    if (cap <= 1) return out[0..0];
+    var len: usize = 0;
+    appendUnique(out, &len, cap, 2);
+    if (cap > bf16_nax_max) appendUnique(out, &len, bf16_nax_max, 2);
+    if (cap > project_rows_max) appendUnique(out, &len, project_rows_max, 2);
+    appendUnique(out, &len, 2, 2);
+    return out[0..len];
+}
+
+/// Deduplicated plain joined decode arm widths when dry joined probes also measure full `joined > max_slots`:
+/// `{ min(joined, max_slots), joined, 16 (when joined > 16), 8 (when joined > 8) }`.
+pub fn plainJoinedArmWidths(joined: usize, max_slots: usize, out: *[4]usize) []usize {
+    if (joined <= 1) return out[0..0];
+    var len: usize = 0;
+    appendUnique(out, &len, @min(joined, max_slots), 2);
+    appendUnique(out, &len, joined, 2);
+    if (joined > bf16_nax_max) appendUnique(out, &len, @min(joined, bf16_nax_max), 2);
+    if (joined > project_rows_max) appendUnique(out, &len, @min(joined, project_rows_max), 2);
+    return out[0..len];
+}
+
+/// Extra `draftBatch` step widths below `n_use` covering the `9..16`-row BF16 NAX arm (`bf16_nax_max`)
+/// and `<= 8`-row SIMD arm (`project_rows_max`) whenever `slots * (n_use + 1)` crosses either cliff.
+pub fn draftBatchClampedWidths(slots: usize, n_use: usize, out: *[2]usize) []usize {
+    if (slots == 0 or n_use <= 1) return out[0..0];
+    const total = slots * (n_use + 1);
+    var len: usize = 0;
+    for ([_]usize{ bf16_nax_max, project_rows_max }) |cap| {
+        if (total <= cap) continue;
+        const w = @min(n_use, cap / slots -| 1);
+        if (w < 1 or w >= n_use) continue;
+        appendUnique(out, &len, w, 1);
+    }
+    return out[0..len];
+}
+
+/// Bounded narrow forward cliff widths covering `{1, 2, 8, 9, max_narrow}` (`PROJECT_ROWS_MAX` 8->9
+/// non-NAX cliff and `DECODE_ROWS_MAX` ceiling).
+pub fn narrowCliffWidths(max_narrow: usize, out: *[5]usize) []usize {
+    if (max_narrow == 0) return out[0..0];
+    var len: usize = 0;
+    appendUnique(out, &len, 1, 1);
+    appendUnique(out, &len, @min(2, max_narrow), 1);
+    appendUnique(out, &len, @min(project_rows_max, max_narrow), 1);
+    appendUnique(out, &len, @min(project_rows_max + 1, max_narrow), 1);
+    appendUnique(out, &len, max_narrow, 1);
+    return out[0..len];
+}
+
+/// Deduplicated serial verify probe widths covering `{2, 8, 9, v_max}` (both sides of the non-NAX
+/// `PROJECT_ROWS_MAX` 8->9 EXL3 cliff).
+pub fn verifyCliffWidths(v_max: usize, out: *[4]usize) []usize {
+    if (v_max < 2) return out[0..0];
+    var len: usize = 0;
+    appendUnique(out, &len, 2, 2);
+    appendUnique(out, &len, @min(project_rows_max, v_max), 2);
+    appendUnique(out, &len, @min(project_rows_max + 1, v_max), 2);
+    appendUnique(out, &len, v_max, 2);
+    return out[0..len];
+}
+
+pub const WideCliffOpts = struct {
+    rows: usize,
+    span_lm: usize = 0,
+    extra: usize = 0,
+    nax_avail: bool = true,
+    /// Optional pre-threshold widths (e.g. INT8 NAX `MIN_M - 1`); ignored when `!nax_avail` or `0`.
+    pre_thresholds: [3]usize = .{ 0, 0, 0 },
+};
+
+/// Deduplicated wide prefill probe widths covering `{rows, span_lm, rows-1, extra}`, active INT8 NAX
+/// pre-thresholds (when `nax_avail`), and on non-NAX GPUs both sides of the `8 -> 9` EXL3 cliff.
+pub fn wideCliffWidths(opts: WideCliffOpts, out: *[7]usize) []usize {
+    if (opts.rows == 0) return out[0..0];
+    var len: usize = 0;
+    appendUnique(out, &len, opts.rows, 1);
+    appendUnique(out, &len, @min(opts.span_lm, opts.rows), 1);
+    appendUnique(out, &len, opts.rows -| 1, 1);
+    appendUnique(out, &len, @min(opts.extra, opts.rows), 1);
+    if (opts.nax_avail) {
+        for (opts.pre_thresholds) |t| {
+            if (t > 0 and t < opts.rows) appendUnique(out, &len, t, 1);
+        }
+    } else {
+        appendUnique(out, &len, @min(project_rows_max, opts.rows), 1);
+        if (opts.rows > project_rows_max) appendUnique(out, &len, @min(project_rows_max + 1, opts.rows), 1);
+    }
+    return out[0..len];
+}
+
+/// Deduplicated wide `skip_lm_head = false` span probe widths covering `{span_lm, extra}` and,
+/// on non-NAX GPUs, both sides of the `8 -> 9` EXL3 cliff.
+pub fn lmSpanCliffWidths(rows: usize, span_lm: usize, extra: usize, nax_avail: bool, out: *[4]usize) []usize {
+    if (rows == 0) return out[0..0];
+    var len: usize = 0;
+    appendUnique(out, &len, @min(span_lm, rows), 1);
+    appendUnique(out, &len, @min(extra, rows), 1);
+    if (!nax_avail) {
+        appendUnique(out, &len, @min(project_rows_max, rows), 1);
+        if (rows > project_rows_max) appendUnique(out, &len, @min(project_rows_max + 1, rows), 1);
+    }
+    return out[0..len];
+}
+
+test "plan cliffs: plainJoinedWidths covers joined, BF16 NAX (16), SIMD (8), and 2 bounded by max_slots" {
+    const t = std.testing;
+    var buf: [4]usize = undefined;
+    try t.expectEqualSlices(usize, &.{}, plainJoinedWidths(1, 32, &buf));
+    try t.expectEqualSlices(usize, &.{2}, plainJoinedWidths(2, 32, &buf));
+    try t.expectEqualSlices(usize, &.{ 3, 2 }, plainJoinedWidths(3, 16, &buf));
+    try t.expectEqualSlices(usize, &.{ 8, 2 }, plainJoinedWidths(8, 16, &buf));
+    try t.expectEqualSlices(usize, &.{ 16, 8, 2 }, plainJoinedWidths(16, 16, &buf));
+    try t.expectEqualSlices(usize, &.{ 16, 8, 2 }, plainJoinedWidths(32, 16, &buf));
+    try t.expectEqualSlices(usize, &.{ 32, 16, 8, 2 }, plainJoinedWidths(32, 32, &buf));
+
+    try t.expectEqualSlices(usize, &.{ 16, 32, 8 }, plainJoinedArmWidths(32, 16, &buf));
+    try t.expectEqualSlices(usize, &.{ 32, 16, 8 }, plainJoinedArmWidths(32, 32, &buf));
+    try t.expectEqualSlices(usize, &.{ 16, 8 }, plainJoinedArmWidths(16, 16, &buf));
+    try t.expectEqualSlices(usize, &.{8}, plainJoinedArmWidths(8, 16, &buf));
+}
+
+test "plan cliffs: narrowCliffWidths and verifyCliffWidths cover non-NAX 8->9 and decode ceilings" {
+    const t = std.testing;
+    var nbuf: [5]usize = undefined;
+    try t.expectEqualSlices(usize, &.{}, narrowCliffWidths(0, &nbuf));
+    try t.expectEqualSlices(usize, &.{1}, narrowCliffWidths(1, &nbuf));
+    try t.expectEqualSlices(usize, &.{ 1, 2 }, narrowCliffWidths(2, &nbuf));
+    try t.expectEqualSlices(usize, &.{ 1, 2, 8 }, narrowCliffWidths(8, &nbuf));
+    try t.expectEqualSlices(usize, &.{ 1, 2, 8, 9 }, narrowCliffWidths(9, &nbuf));
+    try t.expectEqualSlices(usize, &.{ 1, 2, 8, 9, 16 }, narrowCliffWidths(16, &nbuf));
+
+    var vbuf: [4]usize = undefined;
+    try t.expectEqualSlices(usize, &.{}, verifyCliffWidths(1, &vbuf));
+    try t.expectEqualSlices(usize, &.{2}, verifyCliffWidths(2, &vbuf));
+    try t.expectEqualSlices(usize, &.{ 2, 8 }, verifyCliffWidths(8, &vbuf));
+    try t.expectEqualSlices(usize, &.{ 2, 8, 9 }, verifyCliffWidths(9, &vbuf));
+    try t.expectEqualSlices(usize, &.{ 2, 8, 9, 12 }, verifyCliffWidths(12, &vbuf));
+}
+
+test "plan cliffs: wideCliffWidths, lmSpanCliffWidths, and draftBatchClampedWidths cover NAX INT8 and non-NAX cliffs" {
+    const t = std.testing;
+    var wbuf: [7]usize = undefined;
+    try t.expectEqualSlices(
+        usize,
+        &.{ 512, 17, 511, 31, 255, 128, 63 },
+        wideCliffWidths(.{ .rows = 512, .span_lm = 17, .extra = 31, .nax_avail = true, .pre_thresholds = .{ 255, 128, 63 } }, &wbuf),
+    );
+    try t.expectEqualSlices(
+        usize,
+        &.{ 512, 17, 511, 31, 8, 9 },
+        wideCliffWidths(.{ .rows = 512, .span_lm = 17, .extra = 31, .nax_avail = false, .pre_thresholds = .{ 255, 128, 63 } }, &wbuf),
+    );
+    try t.expectEqualSlices(usize, &.{ 12, 11, 8, 9 }, wideCliffWidths(.{ .rows = 12, .span_lm = 12, .extra = 12, .nax_avail = false }, &wbuf));
+    try t.expectEqualSlices(usize, &.{ 9, 8 }, wideCliffWidths(.{ .rows = 9, .span_lm = 9, .extra = 9, .nax_avail = false }, &wbuf));
+    try t.expectEqualSlices(usize, &.{ 8, 7 }, wideCliffWidths(.{ .rows = 8, .span_lm = 8, .extra = 8, .nax_avail = false }, &wbuf));
+
+    var lbuf: [4]usize = undefined;
+    try t.expectEqualSlices(usize, &.{ 17, 31 }, lmSpanCliffWidths(512, 17, 31, true, &lbuf));
+    try t.expectEqualSlices(usize, &.{ 17, 31, 8, 9 }, lmSpanCliffWidths(512, 17, 31, false, &lbuf));
+    try t.expectEqualSlices(usize, &.{ 12, 8, 9 }, lmSpanCliffWidths(12, 12, 12, false, &lbuf));
+    try t.expectEqualSlices(usize, &.{8}, lmSpanCliffWidths(8, 8, 8, false, &lbuf));
+
+    var cbuf: [2]usize = undefined;
+    try t.expectEqualSlices(usize, &.{1}, draftBatchClampedWidths(4, 3, &cbuf));
+    try t.expectEqualSlices(usize, &.{ 4, 1 }, draftBatchClampedWidths(3, 5, &cbuf));
+    try t.expectEqualSlices(usize, &.{}, draftBatchClampedWidths(2, 3, &cbuf));
+}

@@ -8,7 +8,6 @@ const dsv41_prefix = @import("dsv41_prefix.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
 const dsv41_sample_plan = @import("dsv41_sample_plan.zig");
 const dsv41_vision = @import("dsv41_vision.zig");
-const bills_policy = @import("../bills_policy.zig");
 const bills_ledger = @import("../bills_ledger.zig");
 const cooler_side = @import("../cooler_side.zig");
 const serving = @import("dsv41_serving.zig");
@@ -352,9 +351,7 @@ pub fn warmup(xfm: Model) !void {
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
     const m = xfm.arch_state.dsv41.model orelse return error.Dsv41NoModel;
     if (!m.onEngine() or m.plans != null or m.recorded != null) return;
-    const chunk_cap: usize = @intCast(bills_ledger.chunkBoundsOf(&xfm.config).max);
-    const warm_reach: usize = @intCast(bills_policy.warmLongestPrompt(&xfm.config, chunk_cap) +| bills_policy.WARM_REPLY_TOKENS);
-    const reach: usize = @max(@as(usize, bills_ledger.planReach(&xfm.config)), @max(warm_reach, 2 * chunk_cap + 128));
+    const reach: usize = bills_ledger.planReach(&xfm.config);
     const joined: usize = if (m.serves_rows) m.servedJoinedRows() else 0;
     const masks: dsv41_sample_plan.Masks = .{ .suppress = xfm.suppress_mask };
     const loaded_dsv41_tower: ?*const dsv41_vision.Dsv41Vision = if (loaded_tower) |t|
@@ -490,7 +487,7 @@ pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
 }
 
 pub const memory_bill = struct {
-    pub const envelope_arch: []const u8 = "dsv41-halves";
+    pub const envelope_arch: []const u8 = dsv41_plan.envelope_arch;
 
     pub fn hasMtpTensors(catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) bool {
         return catalog.hasPrefix("mtp.");

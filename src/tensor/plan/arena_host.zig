@@ -42,19 +42,9 @@ pub fn aliasEngineForServingWith(comptime AliasEngine: type, engine: ?*AliasEngi
     return null;
 }
 
-/// Logs a wide-region overflow refusal when `core.refused_wide` is latched and returns `true`.
+/// Logs a narrow or wide arena overflow refusal when `core.refused_wide` is latched and returns `true`.
 pub fn logWideRefusal(log_tag: []const u8, rows: usize, at: usize, region_rows: usize) bool {
-    const r = core.refused_wide orelse return false;
-    log.err("{s} a forward of {d} rows at {d} asked {d} KB of the region's {s}, past the {d} KB the load holds (measured at {d}-row chunks)\n", .{
-        log_tag,
-        rows,
-        at,
-        r.asked >> 10,
-        if (r.host) "host ring" else "scratch",
-        r.room >> 10,
-        region_rows,
-    });
-    return true;
+    return @import("dispatch.zig").logArenaRefusal(log_tag, rows, at, region_rows);
 }
 
 /// Logs the standard static-arena ready summary after `ArenaHost.mount`.

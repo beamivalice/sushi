@@ -26,6 +26,7 @@ pub const ids_slots = 16;
 pub const verify_logits_slots = MAX_BATCH_ROWS + 2;
 pub const hidden_slots = 2 * MAX_BATCH_ROWS + 4;
 pub const hidden_all_slots = MAX_BATCH_ROWS + max_mtp_joined_slots + 4;
+pub const capture_layers_slots = 8;
 pub const mtp_stream_slots = 4;
 pub const draft_tok_slots = 128;
 pub const shortlist_slots = 128;
@@ -77,6 +78,8 @@ pub const Plans = struct {
     hidden_all_fixed: [hidden_all_slots]?Arr = @splat(null),
     hidden_all_turn: usize = 0,
     wide_hidden_all_fixed: ?Arr = null,
+    capture_layers_fixed: [capture_layers_slots]?Arr = @splat(null),
+    capture_layers_turn: usize = 0,
     stream_fixed: [4]?Arr = @splat(null),
     stream_turn: usize = 0,
     verify_joined_fixed: [2]?Arr = @splat(null),
@@ -129,6 +132,7 @@ pub const Plans = struct {
         fixed_ring.freeSlice(&p.hidden_fixed);
         fixed_ring.freeSlice(&p.hidden_all_fixed);
         fixed_ring.freeOne(&p.wide_hidden_all_fixed);
+        fixed_ring.freeSlice(&p.capture_layers_fixed);
         fixed_ring.freeSlice(&p.stream_fixed);
         fixed_ring.freeSlice(&p.verify_joined_fixed);
         fixed_ring.freeSlice(&p.ids_fixed);
@@ -162,6 +166,8 @@ pub const Plans = struct {
         hidden_all_fixed: [hidden_all_slots]?Arr,
         hidden_all_turn: usize,
         wide_hidden_all_fixed: ?Arr,
+        capture_layers_fixed: [capture_layers_slots]?Arr,
+        capture_layers_turn: usize,
         stream_fixed: [4]?Arr,
         stream_turn: usize,
         verify_joined_fixed: [2]?Arr,
@@ -212,6 +218,8 @@ pub const Plans = struct {
             .hidden_all_fixed = p.hidden_all_fixed,
             .hidden_all_turn = p.hidden_all_turn,
             .wide_hidden_all_fixed = p.wide_hidden_all_fixed,
+            .capture_layers_fixed = p.capture_layers_fixed,
+            .capture_layers_turn = p.capture_layers_turn,
             .stream_fixed = p.stream_fixed,
             .stream_turn = p.stream_turn,
             .verify_joined_fixed = p.verify_joined_fixed,
@@ -257,6 +265,8 @@ pub const Plans = struct {
         p.hidden_all_fixed = @splat(null);
         p.hidden_all_turn = 0;
         p.wide_hidden_all_fixed = null;
+        p.capture_layers_fixed = @splat(null);
+        p.capture_layers_turn = 0;
         p.stream_fixed = @splat(null);
         p.stream_turn = 0;
         p.verify_joined_fixed = @splat(null);
@@ -307,6 +317,8 @@ pub const Plans = struct {
         p.hidden_all_fixed = snap.hidden_all_fixed;
         p.hidden_all_turn = snap.hidden_all_turn;
         p.wide_hidden_all_fixed = snap.wide_hidden_all_fixed;
+        p.capture_layers_fixed = snap.capture_layers_fixed;
+        p.capture_layers_turn = snap.capture_layers_turn;
         p.stream_fixed = snap.stream_fixed;
         p.stream_turn = snap.stream_turn;
         p.verify_joined_fixed = snap.verify_joined_fixed;
@@ -415,6 +427,8 @@ pub const Plans = struct {
         else
             4;
         try fixed_ring.ensureSlice(p.hidden_all_fixed[0..ha_slots], verify_max * hc_hidden, .bfloat16, s);
+        const cap_rows: c_int = if (cfg.dflash.loaded) wide_cap else verify_max;
+        try fixed_ring.ensureSlice(&p.capture_layers_fixed, cap_rows * @as(c_int, @intCast(cfg.hidden_size)), .bfloat16, s);
         try fixed_ring.ensureSlice(&p.stream_fixed, stream_rows * hc_hidden, .bfloat16, s);
         if (p.has_mtp) {
             try fixed_ring.ensureCap(&p.wide_hidden_all_fixed, wide_cap * hc_hidden, .bfloat16, s);
@@ -463,10 +477,15 @@ pub fn narrowMaxRows(xfm: *const Trunk) c_int {
         1;
 }
 
-/// Active Cooler execution guard on `qwen4`: opens `ArenaHost.beginWide`/`beginNarrow` when not already
+/// Active planned `logits_rows` cap during dry recording (`qwen4_plan.recordPass`), mirroring
+/// `ex.plans.logits_rows` during live execution so wide `skip_lm_head = false` probes past
+/// `logits_rows` slice to last-row logits identically in both dry and live paths.
+pub var dry_logits_cap: ?c_int = null;
+
+/// Active Cooler execution guard on `qwen4`: opens `plan.dispatch.enterArena` when not already
 /// inside a plan/recording session, automatically unwinding the tail alias lease on abort or `endWide` error.
 pub const Exec = struct {
-    guard: union(enum) { none, wide: ArenaHost.WideGuard, narrow: ArenaHost.NarrowGuard } = .none,
+    guard: plan.dispatch.Guard = .{},
     plans: ?*Plans = null,
     xfm: ?*Trunk = null,
     gemm_scope: ?@import("sushi_exl3").linear.GemmScope = null,
@@ -477,7 +496,8 @@ pub fn beginExec(xfm: *Trunk, wide: bool) !Exec {
     if (plan.session.mode != .off) return .{};
     const gs = try @import("sushi_exl3").linear.GemmScope.begin();
     errdefer gs.end();
-    const guard: @FieldType(Exec, "guard") = if (wide) .{ .wide = try p.host.beginWide() } else .{ .narrow = try p.host.beginNarrow() };
+    const kind: plan.dispatch.ExecKind = if (wide) .wide else .narrow;
+    const guard = try plan.dispatch.enterArena(&p.host, kind, 0);
     xfm.arch_state.qwen4.exec_caches_owned = true;
     return .{
         .guard = guard,
@@ -487,6 +507,12 @@ pub fn beginExec(xfm: *Trunk, wide: bool) !Exec {
     };
 }
 
+/// Logs a narrow or wide arena refusal on `ex` when `core.refused_wide` latched.
+pub fn logExecRefusal(ex: *const Exec, rows: usize, at: usize) bool {
+    const p = ex.plans orelse return false;
+    return plan.dispatch.logArenaRefusal("[qwen4-plan]", rows, at, p.region_rows);
+}
+
 pub fn clearExecCaches(xfm: *Trunk) void {
     xfm.clearQkAngleCache();
     xfm.arch_state.qwen4.qsa_pooled_rope.deinit();
@@ -494,38 +520,23 @@ pub fn clearExecCaches(xfm: *Trunk) void {
 }
 
 pub fn endExec(ex: *Exec) !void {
-    if (ex.guard == .none) return;
+    if (!ex.guard.isActive()) return;
     if (ex.xfm) |xfm| clearExecCaches(xfm);
     if (ex.gemm_scope) |gs| {
         gs.end();
         ex.gemm_scope = null;
     }
-    switch (ex.guard) {
-        .none => {},
-        .wide => |*g| {
-            defer ex.guard = .none;
-            try g.finish();
-        },
-        .narrow => |*g| {
-            defer ex.guard = .none;
-            try g.finish();
-        },
-    }
+    try ex.guard.finish();
 }
 
 pub fn abortExec(ex: *Exec) void {
-    if (ex.guard == .none) return;
+    if (!ex.guard.isActive()) return;
     if (ex.xfm) |xfm| clearExecCaches(xfm);
     if (ex.gemm_scope) |gs| {
         gs.end();
         ex.gemm_scope = null;
     }
-    switch (ex.guard) {
-        .none => {},
-        .wide => |*g| g.deinit(),
-        .narrow => |*g| g.deinit(),
-    }
-    ex.guard = .none;
+    ex.guard.deinit();
 }
 
 pub fn idsInput(xfm: *Trunk, ids: []const i32) !?Arr {
@@ -571,6 +582,19 @@ pub fn keepInFixed(blocks: *[2]?Arr, turn_ptr: *u1, arr: *Arr, min_cap: c_int, s
 /// Copies a live transient tensor into a single pre-allocated fixed ring slot so it outlives `endWide`.
 pub fn keepInFixedOne(slot: *?Arr, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) !void {
     return fixed_ring.keepOne(slot, arr, min_cap, s);
+}
+
+/// Retains a `ctx.capture_layers` slice (DFlash / tap) into `p.capture_layers_fixed` before `endExec`
+/// so arena-backed layer captures never escape with `error.PlanEscape`.
+pub fn keepCaptureLayer(xfm: *Trunk, p: *Plans, arr: *Arr) !void {
+    if (arr.ctx == null) return;
+    const s = xfm.s;
+    if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
+    if (mlx.mlx_array_dtype(arr.*) != .bfloat16) {
+        try keepGlue(xfm, arr);
+        return;
+    }
+    try keepInFixedSlice(&p.capture_layers_fixed, &p.capture_layers_turn, arr, 1, s);
 }
 
 /// Keeps a generic glue result from `mtp_round.zig` / `qwen4_mtp_batch.zig` inside `Plans` fixed ring banks.

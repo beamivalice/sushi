@@ -747,6 +747,65 @@ pub fn addEnvelopeKv(d: *manifest.Digest, comptime prefix: []const u8, kv: @impo
     d.addInt(prefix ++ "group", kv.group_size);
 }
 
+/// Shared expert-streaming fields hashed into every Cooler architecture's plan-envelope key.
+/// Populated via `EnvelopeStreaming.fromEngine(streamed, engine)` so no arch can omit
+/// `pick_tolerance_on`, `cache_bias_on`, `borrow_from`, or slot geometry.
+pub const EnvelopeStreaming = struct {
+    streamed: bool = false,
+    resident: bool = true,
+    slots_per_layer: u16 = 0,
+    drop_n: u16 = 0,
+    cache_bias_on: bool = false,
+    pick_tolerance_on: bool = false,
+    borrow_from: usize = std.math.maxInt(usize),
+
+    pub fn fromEngine(streamed: bool, engine: ?*const @import("../expert_stream.zig").Engine) EnvelopeStreaming {
+        return .{
+            .streamed = streamed,
+            .resident = if (engine) |e| e.plan.resident else true,
+            .slots_per_layer = if (engine) |e| e.plan.slots_per_layer else 0,
+            .drop_n = if (engine) |e| e.geometry.drop_n else 0,
+            .cache_bias_on = if (engine) |e| e.cache_bias > 0 else false,
+            .pick_tolerance_on = @import("../expert_plan.zig").pick_tolerance > 0,
+            .borrow_from = if (engine) |e| e.borrow_from else std.math.maxInt(usize),
+        };
+    }
+};
+
+/// Hashes all shared expert-streaming and cache-bias / pick-tolerance fields into a plan-envelope digest.
+pub fn addEnvelopeStreaming(d: *manifest.Digest, s: EnvelopeStreaming) void {
+    d.addInt("streamed", @intFromBool(s.streamed));
+    d.addInt("resident", @intFromBool(s.resident));
+    d.addInt("slots per layer", s.slots_per_layer);
+    d.addInt("drop n", s.drop_n);
+    d.addInt("cache bias on", @intFromBool(s.cache_bias_on));
+    d.addInt("pick tolerance on", @intFromBool(s.pick_tolerance_on));
+    d.addInt("borrow from", s.borrow_from);
+}
+
+/// Shared Loop-runtime fields hashed into Cooler plan-envelope keys (`dsv41`, `qwen4`, and any future Loop arch).
+pub const EnvelopeLoop = struct {
+    active: bool = false,
+    depth: u32 = 1,
+    cd_armed: bool = false,
+    cd_ref: u8 = 0,
+    cd_rms_mode: u8 = 0,
+    s_hat_mode: u8 = 0,
+    digest: u64 = 0,
+};
+
+/// Hashes Loop-runtime depth, CD armed/reference/RMS/s_hat modes, and adapter digest into a plan-envelope digest.
+pub fn addEnvelopeLoop(d: *manifest.Digest, lp: EnvelopeLoop) void {
+    if (!lp.active) return;
+    d.addInt("loop active", 1);
+    d.addInt("loop depth", lp.depth);
+    d.addInt("loop cd armed", @intFromBool(lp.cd_armed));
+    d.addInt("loop cd ref", lp.cd_ref);
+    d.addInt("loop cd rms mode", lp.cd_rms_mode);
+    d.addInt("loop s hat mode", lp.s_hat_mode);
+    d.addInt("loop digest", lp.digest);
+}
+
 /// Logs the standard cached plan-envelope restoration summary.
 pub fn logEnvelopeRestored(
     log_tag: []const u8,
@@ -1491,4 +1550,66 @@ test "pipelines: stqDecodeCode, beginEnvelopeDigest, and addEnvelopeKv distingui
     addEnvelopeKv(&dk_dense, "kv ", kv_cfg.dense);
     addEnvelopeKv(&dk_q8, "kv ", kv_cfg.affine(8));
     try t.expect(!std.mem.eql(u8, &dk_dense.final(), &dk_q8.final()));
+
+    // Shared streaming envelope core invalidates on every field (including pick_tolerance_on and borrow_from).
+    const s_base: EnvelopeStreaming = .{
+        .streamed = true,
+        .resident = false,
+        .slots_per_layer = 16,
+        .drop_n = 2,
+        .cache_bias_on = true,
+        .pick_tolerance_on = false,
+        .borrow_from = 4,
+    };
+    const hashStream = struct {
+        fn f(k: manifest.Key, s: EnvelopeStreaming) [32]u8 {
+            var d = beginEnvelopeDigest("arch_s", k, 4096, 8, 16);
+            addEnvelopeStreaming(&d, s);
+            return d.final();
+        }
+    }.f;
+    const hs0 = hashStream(key, s_base);
+    var s_tol = s_base;
+    s_tol.pick_tolerance_on = true;
+    try t.expect(!std.mem.eql(u8, &hs0, &hashStream(key, s_tol)));
+    var s_bor = s_base;
+    s_bor.borrow_from = 8;
+    try t.expect(!std.mem.eql(u8, &hs0, &hashStream(key, s_bor)));
+    var s_bias = s_base;
+    s_bias.cache_bias_on = false;
+    try t.expect(!std.mem.eql(u8, &hs0, &hashStream(key, s_bias)));
+
+    // Shared loop envelope core invalidates on active, depth, cd_armed, cd_ref, cd_rms_mode, s_hat_mode, and digest.
+    const l_base: EnvelopeLoop = .{
+        .active = true,
+        .depth = 2,
+        .cd_armed = false,
+        .cd_ref = 0,
+        .cd_rms_mode = 0,
+        .s_hat_mode = 0,
+        .digest = 0x1234,
+    };
+    const hashLoop = struct {
+        fn f(k: manifest.Key, lp: EnvelopeLoop) [32]u8 {
+            var d = beginEnvelopeDigest("arch_l", k, 4096, 8, 16);
+            addEnvelopeLoop(&d, lp);
+            return d.final();
+        }
+    }.f;
+    const hl0 = hashLoop(key, l_base);
+    var l_cd = l_base;
+    l_cd.cd_armed = true;
+    try t.expect(!std.mem.eql(u8, &hl0, &hashLoop(key, l_cd)));
+    var l_ref = l_base;
+    l_ref.cd_ref = 1;
+    try t.expect(!std.mem.eql(u8, &hl0, &hashLoop(key, l_ref)));
+    var l_rms = l_base;
+    l_rms.cd_rms_mode = 1;
+    try t.expect(!std.mem.eql(u8, &hl0, &hashLoop(key, l_rms)));
+    var l_shat = l_base;
+    l_shat.s_hat_mode = 1;
+    try t.expect(!std.mem.eql(u8, &hl0, &hashLoop(key, l_shat)));
+    var l_off = l_base;
+    l_off.active = false;
+    try t.expect(!std.mem.eql(u8, &hl0, &hashLoop(key, l_off)));
 }

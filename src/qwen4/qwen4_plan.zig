@@ -42,6 +42,7 @@ pub const ids_slots = qwen4_plan_exec.ids_slots;
 pub const verify_logits_slots = qwen4_plan_exec.verify_logits_slots;
 pub const hidden_slots = qwen4_plan_exec.hidden_slots;
 pub const hidden_all_slots = qwen4_plan_exec.hidden_all_slots;
+pub const capture_layers_slots = qwen4_plan_exec.capture_layers_slots;
 pub const mtp_stream_slots = qwen4_plan_exec.mtp_stream_slots;
 pub const draft_tok_slots = qwen4_plan_exec.draft_tok_slots;
 pub const shortlist_slots = qwen4_plan_exec.shortlist_slots;
@@ -69,10 +70,12 @@ pub const narrowMaxRows = qwen4_plan_exec.narrowMaxRows;
 pub const beginExec = qwen4_plan_exec.beginExec;
 pub const endExec = qwen4_plan_exec.endExec;
 pub const abortExec = qwen4_plan_exec.abortExec;
+pub const logExecRefusal = qwen4_plan_exec.logExecRefusal;
 pub const idsInput = qwen4_plan_exec.idsInput;
 pub const keepInFixedSlice = qwen4_plan_exec.keepInFixedSlice;
 pub const keepInFixed = qwen4_plan_exec.keepInFixed;
 pub const keepInFixedOne = qwen4_plan_exec.keepInFixedOne;
+pub const keepCaptureLayer = qwen4_plan_exec.keepCaptureLayer;
 pub const keepGlue = qwen4_plan_exec.keepGlue;
 pub const keepShortlist = qwen4_plan_exec.keepShortlist;
 const clearExecCaches = qwen4_plan_exec.clearExecCaches;
@@ -319,6 +322,7 @@ const Probe = struct {
     capture_hidden: bool = false,
     capture_hidden_all: bool = false,
     capture_stream: bool = false,
+    capture_layers: bool = false,
     accepted: u32 = 0,
     has_img: bool = false,
     mtp_project: qwen4_mtp.Qwen4MtpProject = .last_row,
@@ -347,6 +351,9 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
         p.freeFixedBlocks();
         p.restoreFixedSnapshot(saved_fixed);
     }
+    const prev_dry_logits_cap = qwen4_plan_exec.dry_logits_cap;
+    qwen4_plan_exec.dry_logits_cap = saved_fixed.logits_rows;
+    defer qwen4_plan_exec.dry_logits_cap = prev_dry_logits_cap;
 
     var hidden_cap = mlx.mlx_array{ .ctx = null };
     defer if (hidden_cap.ctx != null) {
@@ -400,7 +407,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
             try qwen4_store.reserveGroupFor(xfm, xfm.arch_state.qwen4.ssm_group.layers, n_slots);
         }
         p.wide_rows_cap = @max(p.wide_rows_cap, @as(c_int, @intCast(probe.rows)));
-        if (!probe.skip_lm_head and probe.kind == .wide) {
+        if (!probe.skip_lm_head and probe.kind == .wide and probe.rows <= @as(usize, @intCast(@max(saved_fixed.logits_rows, 1)))) {
             p.logits_rows = @max(p.logits_rows, @as(c_int, @intCast(probe.rows)));
         }
         try p.makeLogitsBlocks(xfm);
@@ -471,11 +478,17 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
                 if (probe.capture_hidden) ctx.capture_hidden = &hidden_cap;
                 if (probe.capture_hidden_all) ctx.capture_hidden_all = &hidden_all_cap;
                 if (probe.capture_stream) ctx.arch_ctx.qwen4.capture_stream_all = &stream_cap;
+                const cap_ids = [_]u32{0};
+                var cap_out = [_]Arr{mlx.mlx_array_new()};
+                defer _ = mlx.mlx_array_free(cap_out[0]);
+                var cl: trunk_mod.CaptureLayers = .{ .ids = &cap_ids, .out = &cap_out, .hc_mean = cfg.hc_count };
+                if (probe.capture_layers) ctx.capture_layers = &cl;
                 if (probe.has_img and vision_emb.ctx != null) ctx.vision_embeddings = vision_emb;
                 defer {
                     ctx.capture_hidden = null;
                     ctx.capture_hidden_all = null;
                     ctx.arch_ctx.qwen4.capture_stream_all = null;
+                    ctx.capture_layers = null;
                     ctx.vision_embeddings = null;
                 }
                 const lg = try qwen4_forward.forwardQwen4With(xfm, ctx, tok_ids_arr);
@@ -1007,6 +1020,9 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
             probes += 2;
         }
     }
+    // Cover DFlash / tap `capture_layers` (`hcStreamMean` + fixed retention) on narrow decode.
+    try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode, .rows = 1, .n = reach -| 1, .capture_layers = true });
+    probes += 1;
 
     // 2. Spec verify blocks, rollback replay, MTP head, draft select, and glue ops.
     if (p.has_mtp) {
@@ -1180,27 +1196,7 @@ fn preThresholdWidths(
 /// Deduplicated serial verify probe widths covering `2`, both sides of the non-NAX EXL3
 /// `projectRows` (`<= PROJECT_ROWS_MAX = 8`) -> `gemm_simdmat` (`>= 9`) cliff, and `v_max`.
 pub fn verifyProbeWidths(v_max: usize, buf: *[4]usize) []const usize {
-    if (v_max < 2) return buf[0..0];
-    const simd_max: usize = @intCast(@import("sushi_exl3").project_rows.PROJECT_ROWS_MAX);
-    const cands = [_]usize{
-        2,
-        @min(simd_max, v_max),
-        @min(simd_max + 1, v_max),
-        v_max,
-    };
-    var len: usize = 0;
-    for (cands) |vr| {
-        if (vr < 2) continue;
-        var dup = false;
-        for (buf[0..len]) |prev| if (prev == vr) {
-            dup = true;
-            break;
-        };
-        if (dup) continue;
-        buf[len] = vr;
-        len += 1;
-    }
-    return buf[0..len];
+    return plan.cliffs.verifyCliffWidths(v_max, buf);
 }
 
 /// Deduplicated wide prefill probe widths covering `r_use`, `span_lm`, odd tail `r_use - 1`,
@@ -1216,48 +1212,17 @@ pub fn wideProbeWidths(
     mxfp8_on: bool,
     buf: *[7]usize,
 ) []const usize {
-    var pre_buf: [3]usize = undefined;
+    var pre_buf: [3]usize = .{ 0, 0, 0 };
     const pre = preThresholdWidths(r_use, nax_avail, affine_on, fp8_block_on, mxfp8_on, &pre_buf);
-    const simd_max: usize = @intCast(@import("sushi_exl3").project_rows.PROJECT_ROWS_MAX);
-    const non_nax_cliff = [_]usize{
-        if (!nax_avail and r_use > 0) @min(simd_max, r_use) else 0,
-        if (!nax_avail and r_use > simd_max) @min(simd_max + 1, r_use) else 0,
-    };
-    const base = [_]usize{ r_use, span_lm, r_use -| 1, no_cadence };
-    var len: usize = 0;
-    for (base) |r| {
-        if (r == 0) continue;
-        var dup = false;
-        for (buf[0..len]) |prev| if (prev == r) {
-            dup = true;
-            break;
-        };
-        if (dup) continue;
-        buf[len] = r;
-        len += 1;
-    }
-    for (pre) |r| {
-        var dup = false;
-        for (buf[0..len]) |prev| if (prev == r) {
-            dup = true;
-            break;
-        };
-        if (dup) continue;
-        buf[len] = r;
-        len += 1;
-    }
-    for (non_nax_cliff) |r| {
-        if (r == 0) continue;
-        var dup = false;
-        for (buf[0..len]) |prev| if (prev == r) {
-            dup = true;
-            break;
-        };
-        if (dup) continue;
-        buf[len] = r;
-        len += 1;
-    }
-    return buf[0..len];
+    var pre_fixed: [3]usize = .{ 0, 0, 0 };
+    for (pre, 0..) |v, i| pre_fixed[i] = v;
+    return plan.cliffs.wideCliffWidths(.{
+        .rows = r_use,
+        .span_lm = span_lm,
+        .extra = no_cadence,
+        .nax_avail = nax_avail,
+        .pre_thresholds = pre_fixed,
+    }, buf);
 }
 
 /// Deduplicated wide probe widths run with `skip_lm_head = false` (final prompt spans, `cooler_warm`
@@ -1270,26 +1235,7 @@ pub fn lmSpanProbeWidths(
     nax_avail: bool,
     buf: *[4]usize,
 ) []const usize {
-    const simd_max: usize = @intCast(@import("sushi_exl3").project_rows.PROJECT_ROWS_MAX);
-    const cands = [_]usize{
-        span_lm,
-        no_cadence,
-        if (!nax_avail and r_use > 0) @min(simd_max, r_use) else 0,
-        if (!nax_avail and r_use > simd_max) @min(simd_max + 1, r_use) else 0,
-    };
-    var len: usize = 0;
-    for (cands) |sr| {
-        if (sr == 0) continue;
-        var dup = false;
-        for (buf[0..len]) |prev| if (prev == sr) {
-            dup = true;
-            break;
-        };
-        if (dup) continue;
-        buf[len] = sr;
-        len += 1;
-    }
-    return buf[0..len];
+    return plan.cliffs.lmSpanCliffWidths(r_use, span_lm, no_cadence, nax_avail, buf);
 }
 
 /// Deduplicated pre-threshold INT8 NAX probe widths for `.mtp_history` that are not already
@@ -1390,6 +1336,14 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
     for (lmSpanProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, &lm_spans_buf)) |sr| {
         try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = sr, .n = p.reach -| sr, .skip_lm_head = false, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
         try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = sr, .n = 0, .skip_lm_head = false, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
+    }
+    // Wide forwards with `skip_lm_head = false` past `p.logits_rows` materialize last-row logits only:
+    // measure `r_use` with `skip_lm_head = false` so host ring & scratch cover the 1-row tail projection.
+    if (r_use > @as(usize, @intCast(@max(p.logits_rows, 1)))) {
+        try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r_use, .n = p.reach -| r_use, .skip_lm_head = false, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
+    }
+    if (cfg.dflash.loaded) {
+        try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r_use, .n = p.reach -| r_use, .skip_lm_head = true, .capture_layers = true });
     }
     if (p.has_mtp) {
         try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = r_use, .n = p.reach -| r_use });
@@ -1517,6 +1471,8 @@ pub const EnvelopeKeyInput = struct {
     drop_n: u16 = 0,
     cache_bias_on: bool = false,
     pick_tolerance_on: bool = false,
+    borrow_from: usize = std.math.maxInt(usize),
+    dflash_loaded: bool = false,
     stream_f32: bool = false,
     decode_async_ladder: u32 = 0,
     qsa_gather_flags: u8 = 0,
@@ -1528,6 +1484,10 @@ pub const EnvelopeKeyInput = struct {
     layer_types_hash: [16]u8 = @splat('0'),
     loop_active: bool = false,
     loop_depth: u32 = 1,
+    loop_cd_armed: bool = false,
+    loop_cd_ref: u8 = 0,
+    loop_cd_rms_mode: u8 = 0,
+    loop_s_hat_mode: u8 = 0,
     loop_digest: u64 = 0,
 };
 
@@ -1595,12 +1555,16 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("ngram size", in.ngram_size);
     d.addInt("ple conv", in.ple_conv_kernel);
     d.addInt("image id", in.image_token_id);
-    d.addInt("streamed", @intFromBool(in.streamed));
-    d.addInt("resident", @intFromBool(in.resident));
-    d.addInt("slots per layer", in.slots_per_layer);
-    d.addInt("drop n", in.drop_n);
-    d.addInt("cache bias on", @intFromBool(in.cache_bias_on));
-    d.addInt("pick tolerance on", @intFromBool(in.pick_tolerance_on));
+    cooler_pipelines.addEnvelopeStreaming(&d, .{
+        .streamed = in.streamed,
+        .resident = in.resident,
+        .slots_per_layer = in.slots_per_layer,
+        .drop_n = in.drop_n,
+        .cache_bias_on = in.cache_bias_on,
+        .pick_tolerance_on = in.pick_tolerance_on,
+        .borrow_from = in.borrow_from,
+    });
+    d.addInt("dflash loaded", @intFromBool(in.dflash_loaded));
     d.addInt("stream f32", @intFromBool(in.stream_f32));
     d.addInt("decode ladder", in.decode_async_ladder);
     d.addInt("qsa gather flags", in.qsa_gather_flags);
@@ -1610,10 +1574,15 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("top k", in.num_experts_per_tok);
     d.addInt("partial rotary", in.partial_rotary_bits);
     d.add("layer types", &in.layer_types_hash);
-    if (in.loop_active) {
-        d.addInt("loop depth", in.loop_depth);
-        d.addInt("loop digest", in.loop_digest);
-    }
+    cooler_pipelines.addEnvelopeLoop(&d, .{
+        .active = in.loop_active,
+        .depth = in.loop_depth,
+        .cd_armed = in.loop_cd_armed,
+        .cd_ref = in.loop_cd_ref,
+        .cd_rms_mode = in.loop_cd_rms_mode,
+        .s_hat_mode = in.loop_s_hat_mode,
+        .digest = in.loop_digest,
+    });
     return d.final();
 }
 
@@ -1642,6 +1611,7 @@ pub fn envelopeKeyFor(
         @as(usize, prefill_plan.final_span_rows),
         @as(usize, @import("../sampler_draw.zig").max_rows) * 2 + 1,
     );
+    const es = cooler_pipelines.EnvelopeStreaming.fromEngine(cfg.expert_streaming, xfm.expert_stream);
     return envelopeKey(.{
         .manifest_key = manifest_key,
         .reach = reach,
@@ -1691,12 +1661,14 @@ pub fn envelopeKeyFor(
         .ngram_size = cfg.ngram_size,
         .ple_conv_kernel = cfg.ple_conv_kernel,
         .image_token_id = cfg.image_token_id,
-        .streamed = cfg.expert_streaming,
-        .resident = if (xfm.expert_stream) |e| e.plan.resident else true,
-        .slots_per_layer = if (xfm.expert_stream) |e| e.plan.slots_per_layer else 0,
-        .drop_n = if (xfm.expert_stream) |e| e.geometry.drop_n else 0,
-        .cache_bias_on = if (xfm.expert_stream) |e| e.cache_bias > 0 else false,
-        .pick_tolerance_on = @import("../expert_plan.zig").pick_tolerance > 0,
+        .streamed = es.streamed,
+        .resident = es.resident,
+        .slots_per_layer = es.slots_per_layer,
+        .drop_n = es.drop_n,
+        .cache_bias_on = es.cache_bias_on,
+        .pick_tolerance_on = es.pick_tolerance_on,
+        .borrow_from = es.borrow_from,
+        .dflash_loaded = cfg.dflash.loaded,
         .stream_f32 = xfm.arch_state.qwen4.stream_f32 or trunk_mod.diagEnvOn("QWEN4_STREAM_F32"),
         .decode_async_ladder = xfm.arch_state.qwen4.decode_async_ladder,
         .qsa_gather_flags = @as(u8, @intFromBool(@import("qwen4_qsa_attn.zig").qsaBatchedGatherOn(1))) |
@@ -1709,6 +1681,10 @@ pub fn envelopeKeyFor(
         .layer_types_hash = layerTypesHash(xfm),
         .loop_active = if (xfm.arch_state.qwen4.loop) |lp| lp.isActive() else false,
         .loop_depth = if (xfm.arch_state.qwen4.loop) |lp| lp.depth else 1,
+        .loop_cd_armed = if (xfm.arch_state.qwen4.loop) |lp| (lp.cd_omega != 0.0 and lp.depth >= 2) else false,
+        .loop_cd_ref = if (xfm.arch_state.qwen4.loop) |lp| @backingInt(lp.cd_ref) else 0,
+        .loop_cd_rms_mode = if (xfm.arch_state.qwen4.loop) |lp| @backingInt(lp.cd_rms_mode) else 0,
+        .loop_s_hat_mode = if (xfm.arch_state.qwen4.loop) |lp| @backingInt(lp.s_hat_mode) else 0,
         .loop_digest = if (xfm.arch_state.qwen4.loop) |lp| lp.digest else 0,
     });
 }
@@ -1897,6 +1873,7 @@ test "qwen4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     eng.plan = .{ .slots_per_layer = 32, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
     eng.geometry = .{ .layers = 2, .experts = 64, .hidden = 64, .intermediate = 64 };
     eng.cache_bias = 0;
+    eng.borrow_from = std.math.maxInt(u16);
     xfm.expert_stream = &eng;
     const mk: manifest.Key = .{ .scope = @splat('q'), .build = @splat('3') };
     const kv = KVQuantConfig.engine_default;
@@ -2063,4 +2040,164 @@ test "qwen4 plan: verifyProbeWidths and lmSpanProbeWidths cover the non-NAX PROJ
     try t.expectEqualSlices(usize, &.{ 12, 11, 8, 9 }, wideProbeWidths(12, 12, 12, false, false, false, false, &w_buf));
     try t.expectEqualSlices(usize, &.{ 9, 8 }, wideProbeWidths(9, 9, 9, false, false, false, false, &w_buf));
     try t.expectEqualSlices(usize, &.{ 8, 7 }, wideProbeWidths(8, 8, 8, false, false, false, false, &w_buf));
+}
+
+test "R4P-07 qwen4 plan: envelopeKeyFor invalidates on loop cd_omega, cd_ref, cd_rms_mode, and s_hat_mode" {
+    const t = std.testing;
+    const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
+    var lp: qwen4_loop_rt.LoopRuntime = .{
+        .gpa = t.allocator,
+        .meta = .{
+            .sha256 = @splat(0),
+            .num_passes = 2,
+            .core_start = 2,
+            .core_end = 6,
+            .hc_count = 4,
+            .hidden_size = 256,
+            .mixer_source = .core_exit,
+            .s_hat_mode = .mul_ref_rms,
+            .coda_lora_layers = 0,
+            .dtype = .bfloat16,
+            .tensor_count = 0,
+        },
+        .depth = 2,
+        .cd_omega = 0.0,
+        .cd_ref = .prev,
+        .cd_rms_mode = .global,
+        .s_hat_mode = .mul_ref_rms,
+        .w_dtype = .bfloat16,
+        .digest = 0x1234_5678_9abc_def0,
+        .resident_bytes = 0,
+    };
+    var xfm: Trunk = undefined;
+    xfm.config = .{};
+    xfm.arch_state = .{ .qwen4 = .{ .loop = &lp } };
+    xfm.moe_layers = null;
+    xfm.expert_stream = null;
+    const mk: manifest.Key = .{ .scope = @splat('q'), .build = @splat('9') };
+    const kv = KVQuantConfig.engine_default;
+
+    const k_off = envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false);
+    lp.cd_omega = 0.5;
+    const k_on = envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_off, &k_on));
+
+    lp.cd_ref = .first;
+    const k_ref = envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_on, &k_ref));
+
+    lp.cd_rms_mode = .per_stream;
+    const k_rms = envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_ref, &k_rms));
+
+    lp.s_hat_mode = .rms_match;
+    const k_shat = envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_rms, &k_shat));
+}
+
+test "R4P-03 qwen4 plan: wide forward with skip_lm_head=false past logits_rows runs without WideFull (QWEN4_STQ_TINY)" {
+    const t = std.testing;
+    const contract = @import("../cooler_contract_test.zig");
+    const qwen4_contract = @import("qwen4_contract.zig");
+    try mlx.requireGpu();
+    const raw = std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest;
+    const dir = std.mem.span(raw);
+
+    var ld: contract.Load = undefined;
+    try ld.prepare(qwen4_contract, dir, true);
+    ld.config.test_skip_warm = true;
+    try ld.load(dir);
+    defer _ = ld.close();
+
+    const xfm = ld.xfm;
+    const reach: usize = 256;
+    const kv = KVQuantConfig.engine_default;
+    const p = try record(xfm, t.allocator, reach, kv, 0);
+    defer {
+        xfm.arch_state.qwen4.plans = null;
+        p.deinit();
+        t.allocator.destroy(p);
+    }
+    _ = try regionAt(xfm, p, 128);
+    try makeArenaWithBorrowBudget(xfm, p, null, .within_wide);
+    xfm.arch_state.qwen4.plans = p;
+
+    const sl = try DrySlot.init(xfm, t.allocator, kv, false);
+    defer sl.deinit();
+    sl.ctx.skip_lm_head = false;
+    try qwen4_store.reserveFor(xfm, &sl.cache, sl.entries, reach, null);
+
+    var ids_buf: [64]i32 = undefined;
+    for (&ids_buf, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % 128);
+    const tok_arr = (try idsInput(xfm, &ids_buf)) orelse return error.ExpectedIdsInput;
+    defer _ = mlx.mlx_array_free(tok_arr);
+
+    const pool_was = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(pool_was) catch {};
+    const ref0 = core.pool_refusals;
+
+    const out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok_arr);
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    const sh = mlx.getShape(out);
+    try t.expectEqual(@as(usize, 3), sh.len);
+    try t.expectEqual(@as(c_int, 1), sh[0]);
+    try t.expectEqual(@as(c_int, 1), sh[1]);
+    try t.expectEqual(@as(c_int, @intCast(xfm.config.vocab_size)), sh[2]);
+    try t.expectEqual(ref0, core.pool_refusals);
+}
+
+test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without PlanEscape (QWEN4_STQ_TINY)" {
+    const t = std.testing;
+    const contract = @import("../cooler_contract_test.zig");
+    const qwen4_contract = @import("qwen4_contract.zig");
+    try mlx.requireGpu();
+    const raw = std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest;
+    const dir = std.mem.span(raw);
+
+    var ld: contract.Load = undefined;
+    try ld.prepare(qwen4_contract, dir, true);
+    ld.config.test_skip_warm = true;
+    try ld.load(dir);
+    defer _ = ld.close();
+
+    const xfm = ld.xfm;
+    const reach: usize = 128;
+    const kv = KVQuantConfig.engine_default;
+    const p = try record(xfm, t.allocator, reach, kv, 0);
+    defer {
+        xfm.arch_state.qwen4.plans = null;
+        p.deinit();
+        t.allocator.destroy(p);
+    }
+    _ = try regionAt(xfm, p, 64);
+    try makeArenaWithBorrowBudget(xfm, p, null, .within_wide);
+    xfm.arch_state.qwen4.plans = p;
+
+    const sl = try DrySlot.init(xfm, t.allocator, kv, false);
+    defer sl.deinit();
+    try qwen4_store.reserveFor(xfm, &sl.cache, sl.entries, reach, null);
+
+    const cap_ids = [_]u32{0};
+    var cap_out = [_]Arr{mlx.mlx_array_new()};
+    defer _ = mlx.mlx_array_free(cap_out[0]);
+    var cl: trunk_mod.CaptureLayers = .{ .ids = &cap_ids, .out = &cap_out, .hc_mean = xfm.config.hc_count };
+    sl.ctx.capture_layers = &cl;
+    defer sl.ctx.capture_layers = null;
+
+    const tok = (try idsInput(xfm, &.{7})) orelse return error.ExpectedIdsInput;
+    defer _ = mlx.mlx_array_free(tok);
+
+    const pool_was = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(pool_was) catch {};
+    const ref0 = core.pool_refusals;
+
+    const out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok);
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    try t.expect(cap_out[0].ctx != null);
+    try mlx.check(mlx.mlx_array_eval(cap_out[0]));
+    try t.expectEqual(ref0, core.pool_refusals);
 }

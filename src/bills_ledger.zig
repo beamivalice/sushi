@@ -17,13 +17,19 @@ const testing = std.testing;
 
 /// The context a load plans its forwards to: a manual context, which caps every request, else the model's cap (auto
 /// context is solved on the ledger after the plans, so it cannot bound them). A manual context narrower than the load's
-/// own served warm is planned to the warm's reach at the widest chunk the ledger may fix, a verify block past it.
+/// own served warm or a two-chunk prefill probe (`2 * chunk_cap + 128`) is planned to that floor, always capped at
+/// `config.contextCap()` so small-context fixtures never overshoot `max_pos`.
 pub fn planReach(config: *const model_mod.ModelConfig) u32 {
     const cap = config.contextCap();
     const manual = bills_policy.manualContext(config);
     if (manual == 0 or manual >= cap) return cap;
-    const warm = bills_policy.warmReach(config, if (ledgerArch(config)) arch_config.staticChunkMax(config) else 0) + @import("mtp_policy.zig").mtpVerifyDraftsMax(config) + 1;
-    return @intCast(@min(cap, @max(manual, warm)));
+    const chunk_cap: u64 = if (ledgerArch(config)) switch (settings_resolve.chunkBounds(config)) {
+        .bounds => |b| b.max,
+        .refused => arch_config.staticChunkMax(config),
+    } else 0;
+    const warm: u64 = bills_policy.warmReach(config, chunk_cap) +| @import("mtp_policy.zig").mtpVerifyDraftsMax(config) +| 1;
+    const two_chunks: u64 = if (chunk_cap > 0) 2 *| chunk_cap +| 128 else 0;
+    return @intCast(@min(@as(u64, cap), @max(@as(u64, manual), @max(warm, two_chunks))));
 }
 
 /// Explicit or session-pinned context for a resident-budgeted load:
@@ -472,4 +478,29 @@ test "bills_ledger: ledgerBesideLoadBytesFor and ledgerDesiredBudgetFor are zero
     try testing.expect(!ledgerArch(&cfg));
     try testing.expectEqual(@as(u64, 0), ledgerBesideLoadBytesFor(&cfg, 128 << 20));
     try testing.expectEqual(@as(u64, 10 << 30), ledgerDesiredBudgetFor(&cfg, 10 << 30, 128 << 20));
+}
+
+test "bills_ledger: planReach caps at contextCap on small fixtures and floors at two chunks on long contexts" {
+    const saved_ctx = launch_state.server_config.max_context_size;
+    defer launch_state.server_config.max_context_size = saved_ctx;
+    launch_state.server_config.max_context_size = 0;
+
+    // Small-context fixture (max_pos = 128): must never overshoot contextCap even when chunk_cap is larger.
+    var small = model_mod.ModelConfig{ .model_type = "step5_vl", .max_position_embeddings = 128 };
+    try testing.expectEqual(@as(u32, 128), planReach(&small));
+    small.overrides.ctx = 64;
+    try testing.expectEqual(@as(u32, 128), planReach(&small));
+
+    // Long-context model with narrow manual ctx and bounded chunk_max=1024: must floor at 2*1024 + 128 = 2176
+    // (or warmReach if larger) while remaining <= contextCap.
+    var long = model_mod.ModelConfig{ .model_type = "step5_vl", .max_position_embeddings = 65_536 };
+    long.overrides.ctx = 512;
+    long.overrides.prefill_chunk_max = 1024;
+    const reach_long = planReach(&long);
+    try testing.expect(reach_long >= 2 * 1024 + 128);
+    try testing.expect(reach_long <= 65_536);
+
+    // Manual ctx larger than floor is preserved up to contextCap.
+    long.overrides.ctx = 16_384;
+    try testing.expectEqual(@as(u32, 16_384), planReach(&long));
 }

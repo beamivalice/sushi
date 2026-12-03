@@ -388,9 +388,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const has_tower_weight = tower_ptr != null or (v != null and if (xfm.arch_state.step5.loader_weights) |w| w.get("vision_model.conv1.weight") != null else false);
     if (has_tower_weight != xfm.config.keeps_tower) return error.Step5TowerUnbilled;
     const max_patches: u64 = if (has_tower_weight) media.maxImagePatches(media.preproc(&xfm.config)) else 0;
-    const chunk_cap: usize = @intCast(bills_ledger.chunkBoundsOf(&xfm.config).max);
-    const warm_reach: usize = @intCast(bills_policy.warmLongestPrompt(&xfm.config, chunk_cap) +| bills_policy.WARM_REPLY_TOKENS);
-    const reach: usize = @max(@as(usize, bills_ledger.planReach(&xfm.config)), @max(warm_reach, 2 * chunk_cap + 128));
+    const reach: usize = bills_ledger.planReach(&xfm.config);
     const kv = bills_policy.configuredKvQuantFor(&xfm.config);
     const joined = step5_plan.joinedRows(&xfm.config);
     const masks: @import("step5_sample_plan.zig").Masks = .{ .suppress = xfm.suppress_mask };
@@ -568,7 +566,7 @@ test "a model stamped as step5 is dispatched to step5" {
 }
 
 pub const memory_bill = struct {
-    pub const envelope_arch: []const u8 = "step5";
+    pub const envelope_arch: []const u8 = step5_plan.envelope_arch;
 
     pub fn hasMtpTensorsForConfig(config: *const Config, catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) bool {
         const c = config.step5 orelse return false;

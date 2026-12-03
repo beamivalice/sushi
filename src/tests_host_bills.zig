@@ -71,5 +71,7 @@ test {
     _ = @import("tensor/plan/plan_trace.zig");
     _ = @import("tensor/plan/plan_region.zig");
     _ = @import("tensor/plan/plan_api.zig");
+    _ = @import("tensor/plan/dispatch.zig");
+    _ = @import("tensor/plan/cliffs.zig");
     _ = @import("tensor/plan/probe_driver.zig");
 }
