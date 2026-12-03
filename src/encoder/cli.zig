@@ -97,12 +97,14 @@ pub const Options = struct {
     pin_pass: u32 = encode.default_pin_pass,
     layer_cooldown: u32 = 0,
     cpu_threads: ?u32 = null,
-    /// `sushi convert stq` options; include/exclude globs live in the fixed buffers below.
+    /// `sushi convert stq` options; include/exclude globs and CLI rules live in the fixed buffers below.
     stq: stq_tensor.Options = .{},
     stq_include_buf: [16][]const u8 = undefined,
     stq_include_len: usize = 0,
     stq_exclude_buf: [16][]const u8 = undefined,
     stq_exclude_len: usize = 0,
+    stq_rules_buf: [32]stq_tensor.Rule = undefined,
+    stq_rules_len: usize = 0,
 };
 
 pub const Target = enum { none, compensated };
@@ -285,7 +287,9 @@ pub const USAGE =
     \\  --window <12..16>       trellis window (default 16 for spec1/pair1; 15 for std1/mcg/mul1)
     \\  --tile-order <order>    pair-major (default, 16 KiB aligned .trellis_pm) or pack (.trellis)
     \\  --pin-pass <16..128>    search pin-pass width (default 64)
-    \\  --hessians <file>       optional .safetensors of [in,in] Grams for LDLQ (default: fast H=I)
+    \\  --hessians <file|dir>   optional .safetensors (or dir of per-shard files) of [in,in] / [E,in,in] Grams (default: fast H=I)
+    \\  --k-rule <glob>=<spec>  per-tensor override: <K>[:<codebook>[:<table>]] or skip (repeatable, up to 32; last match wins)
+    \\  --recipe <file>         JSON mixed-precision rules file (applied before --k-rule overrides)
     \\  --include <glob>        only quantize matching tensor names (repeatable, up to 16)
     \\  --exclude <glob>        skip matching tensor names (repeatable, up to 16)
     \\  --min-numel <n>         minimum tensor elements to quantize (default 16384)
@@ -435,6 +439,18 @@ fn parseStqArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             o.stq.stq_path = v;
         } else if (std.mem.eql(u8, a, "--hessians")) {
             o.stq.hessians_path = v;
+        } else if (std.mem.eql(u8, a, "--recipe")) {
+            o.stq.recipe_path = v;
+        } else if (std.mem.eql(u8, a, "--k-rule")) {
+            if (o.stq_rules_len >= o.stq_rules_buf.len) {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            }
+            o.stq_rules_buf[o.stq_rules_len] = stq_tensor.parseRuleSpec(v) catch {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+            o.stq_rules_len += 1;
         } else if (std.mem.eql(u8, a, "--k")) {
             n = parseExpertsN(v) orelse {
                 if (diag) |d| d.flag = a;
@@ -549,6 +565,18 @@ fn parseStqArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
         o.stq.rate = .{ .n = n };
         o.stq.dec = .{ .codebook = cb, .window = win, .table = if (table) |tb| codebook_tables.index(tb) else null };
         if (!encode.searchable(o.stq.dec, o.stq.rate)) return error.BadFlagValue;
+        for (o.stq_rules_buf[0..o.stq_rules_len]) |r| {
+            if (r.skip) continue;
+            _ = stq_tensor.resolveRuleSpec(r, o.stq.rate, o.stq.dec) catch |err| {
+                if (diag) |d| d.flag = "--k-rule";
+                return switch (err) {
+                    error.Pair1WindowNot16 => error.Pair1WindowNot16,
+                    error.Pair1RateUnsupported => error.Pair1RateUnsupported,
+                    error.CodebookTableMismatch => error.CodebookTableMismatch,
+                    else => error.BadFlagValue,
+                };
+            };
+        }
     }
     return o;
 }
@@ -751,7 +779,8 @@ fn writeStdout(bytes: []const u8) void {
 }
 
 fn printOut(comptime fmt: []const u8, args: anytype) void {
-    var buf: [8192]u8 = undefined;
+    var buf: [16384]u8 = undefined;
+    comptime std.debug.assert(USAGE.len + 512 <= buf.len);
     const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
     writeStdout(text);
 }
@@ -1041,6 +1070,7 @@ fn convertStq(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     var stq_opts = opts.stq;
     stq_opts.include = opts.stq_include_buf[0..opts.stq_include_len];
     stq_opts.exclude = opts.stq_exclude_buf[0..opts.stq_exclude_len];
+    stq_opts.rules = opts.stq_rules_buf[0..opts.stq_rules_len];
     stq_opts.version = version;
     const rep = struct {
         fn print(_: ?*anyopaque, line: []const u8) void {
@@ -1583,6 +1613,23 @@ test "convert cli: stq parses quantize, dequantize, verify, tile-order, and defa
     try t.expectError(error.StqModeConflict, parseArgs(&.{ "stq", "--dequantize", "--verify", "--in", "a", "--out", "b", "--stq", "c" }, null));
     try t.expectError(error.Pair1WindowNot16, parseArgs(&.{ "stq", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "2", "--window", "15" }, null));
     try t.expectError(error.Pair1RateUnsupported, parseArgs(&.{ "stq", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "5" }, null));
+
+    // Mixed-precision --k-rule and --recipe flags.
+    const mix = try expectParse(&.{
+        "stq", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "3",
+        "--recipe", "r.json",
+        "--k-rule", "*lm_head*=6:spec1",
+        "--k-rule", "*self_attn*=5:spec1:spec1-w15",
+        "--k-rule", "*router*=skip",
+    });
+    try t.expectEqualStrings("r.json", mix.stq.recipe_path);
+    try t.expectEqual(@as(usize, 3), mix.stq_rules_len);
+    try t.expectEqual(@as(u32, 96), mix.stq_rules_buf[0].rate.?.n);
+    try t.expectEqual(format.Codebook.spec1, mix.stq_rules_buf[0].codebook.?);
+    try t.expect(mix.stq_rules_buf[2].skip);
+
+    try t.expectError(error.Pair1RateUnsupported, parseArgs(&.{ "stq", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "3", "--k-rule", "*lm_head*=6" }, null));
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "stq", "--in", "a", "--out", "b", "--k-rule", "badspec" }, null));
 }
 
 test "convert cli: --drafter-experts-k outside PAIR1's grid is refused even when --expert-codebook is omitted" {
