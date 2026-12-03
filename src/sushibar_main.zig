@@ -1189,17 +1189,23 @@ fn popupMenuAction(_: objc.id, _: objc.SEL, _: objc.id) callconv(.c) void {
     main_bar.popupMenu();
 }
 
-fn screensChanged(_: objc.id, _: objc.SEL, _: objc.id) callconv(.c) void {
-    if (main_bar.syncScreens()) {
-        bar_button.attach(main_bar.button());
-        refresh();
-    } else if (main_bar.mode() == .main_window) {
-        bar_button.realign(main_bar.button());
+fn applyBarSync(res: main_bar.SyncResult) void {
+    switch (res) {
+        .unchanged => {},
+        .realigned => bar_button.realign(main_bar.button()),
+        .switched => {
+            bar_button.attach(main_bar.button());
+            refresh();
+        },
     }
 }
 
+fn screensChanged(_: objc.id, _: objc.SEL, _: objc.id) callconv(.c) void {
+    applyBarSync(main_bar.syncScreens());
+}
+
 fn spaceChanged(_: objc.id, _: objc.SEL, _: objc.id) callconv(.c) void {
-    if (main_bar.reposition()) bar_button.realign(main_bar.button());
+    applyBarSync(main_bar.reposition());
 }
 
 fn accessibilityChanged(_: objc.id, _: objc.SEL, _: objc.id) callconv(.c) void {
@@ -1659,4 +1665,67 @@ test "a server's error body gives its error.message, and anything else gives not
     try std.testing.expectEqualStrings("", poller.errorMessage(a, "{\"error\":\"no room\"}"));
     try std.testing.expectEqualStrings("", poller.errorMessage(a, "{}"));
     try std.testing.expectEqualStrings("", poller.errorMessage(a, "not json"));
+}
+
+test "main_bar: desiredMode agrees with live menu-bar scan and falls back to status_item when scan is unplaceable" {
+    main_bar.setForceMainWindow(true);
+    defer main_bar.setForceMainWindow(false);
+    const placement = main_bar.probeMainBarPlacement();
+    const expected = logic.resolveBarMode(main_bar.mode(), true, placement).mode;
+    try std.testing.expectEqual(expected, main_bar.desiredMode());
+    if (placement != .placed) {
+        try std.testing.expectEqual(logic.BarMode.status_item, main_bar.desiredMode());
+    }
+}
+
+extern fn objc_autoreleasePoolPush() ?*anyopaque;
+extern fn objc_autoreleasePoolPop(?*anyopaque) void;
+extern fn objc_initWeak(location: *objc.id, val: objc.id) objc.id;
+extern fn objc_loadWeakRetained(location: *objc.id) objc.id;
+extern fn objc_destroyWeak(location: *objc.id) void;
+
+test "main_bar: status_item survives autorelease pool drain and runloop turn, and releases cleanly on teardown" {
+    const app = objc.msg(objc.id, objc.class("NSApplication"), "sharedApplication", .{});
+    objc.msg(void, app, "setActivationPolicy:", .{@as(isize, 1)});
+    const menu = objc.new(objc.class("NSMenu"));
+    defer objc.release(menu);
+
+    var weak_item: objc.id = null;
+    defer objc_destroyWeak(&weak_item);
+
+    const pool1 = objc_autoreleasePoolPush();
+    const btn = main_bar.initStatusItemForTest(menu);
+    try std.testing.expect(btn != null);
+    const raw_item = main_bar.statusItemForTest();
+    try std.testing.expect(raw_item != null);
+    _ = objc_initWeak(&weak_item, raw_item);
+    objc_autoreleasePoolPop(pool1);
+    defer if (main_bar.statusItemForTest() != null) {
+        if (objc_loadWeakRetained(&weak_item)) |held| {
+            defer objc.release(held);
+            main_bar.teardown();
+        }
+    };
+
+    const rl = objc.msg(objc.id, objc.class("NSRunLoop"), "mainRunLoop", .{});
+    const until1 = objc.msg(objc.id, objc.class("NSDate"), "dateWithTimeIntervalSinceNow:", .{@as(f64, 0.25)});
+    objc.msg(void, rl, "runUntilDate:", .{until1});
+
+    // Status item must still be alive after the inner autorelease pool drained and the runloop turned.
+    const alive = objc_loadWeakRetained(&weak_item);
+    try std.testing.expect(alive != null);
+    objc.release(alive);
+    try std.testing.expect(main_bar.button() != null);
+    try std.testing.expectEqual(@as(isize, 2), objc.msg(isize, main_bar.button(), "imagePosition", .{}));
+
+    // Teardown must cancel tracking, detach menu, remove, and release the status item with no leak.
+    const pool2 = objc_autoreleasePoolPush();
+    main_bar.teardown();
+    objc_autoreleasePoolPop(pool2);
+    try std.testing.expect(main_bar.button() == null);
+    const until2 = objc.msg(objc.id, objc.class("NSDate"), "dateWithTimeIntervalSinceNow:", .{@as(f64, 0.1)});
+    objc.msg(void, rl, "runUntilDate:", .{until2});
+    const after = objc_loadWeakRetained(&weak_item);
+    if (after != null) objc.release(after);
+    try std.testing.expect(after == null);
 }

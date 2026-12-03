@@ -1913,26 +1913,41 @@ pub fn barMode(screen_count: usize, separate_spaces: bool) BarMode {
 
 pub const Rect = struct { x: f64, y: f64, w: f64, h: f64 };
 
+pub const MainBarPlacement = union(enum) {
+    /// Placed cleanly left of the leftmost visible right-side menu bar status item.
+    placed: Rect,
+    /// Menu bar is hidden (auto-hide retracted or full-screen Space) or geometry is empty.
+    hidden,
+    /// Menu bar is visible, yet the window scan saw no right-side status items (e.g., macOS 27 where
+    /// MenuBarAgent composites status items inside the layer-24 strip instead of separate layer-25 windows).
+    unplaceable,
+};
+
 /// Computes the Cocoa screen frame of the main-monitor-only panel on `main` (`NSScreen.screens[0]`), placed just
 /// left of the leftmost existing right-side menu bar status item (`occupied_x` in CG screen coordinates relative to
-/// `main.x == 0`) while keeping clear of `aux_right` (MacBook Pro notch area) when present. Returns null when the
-/// menu bar is hidden (e.g., auto-hide retracted or full-screen Space).
-pub fn mainBarFrame(
+/// `main.x == 0`) while keeping clear of `aux_right` (MacBook Pro notch area) when present. Returns `.hidden` when
+/// the menu bar is hidden, and `.unplaceable` when the menu bar is visible yet exposes no right-side status items
+/// (placing blindly at the right edge would cover the clock / Control Center).
+pub fn mainBarPlacement(
     main: Rect,
     aux_right: Rect,
     bar_h: f64,
     occupied_x: []const f64,
     item_w: f64,
     bar_visible: bool,
-) ?Rect {
-    if (!bar_visible or main.w <= 0 or bar_h <= 0 or item_w <= 0) return null;
+) MainBarPlacement {
+    if (!bar_visible or main.w <= 0 or bar_h <= 0 or item_w <= 0) return .hidden;
     const has_notch = aux_right.w > 0;
     const min_zone = if (has_notch) aux_right.x - 1.0 else main.w * 0.25;
-    var left_edge = main.w - 8.0;
+    const max_edge = main.w - 8.0;
+    var left_edge: ?f64 = null;
     for (occupied_x) |ox| {
-        if (ox >= min_zone and ox < left_edge) left_edge = ox;
+        if (ox >= min_zone and ox < max_edge) {
+            left_edge = if (left_edge) |cur| @min(cur, ox) else ox;
+        }
     }
-    var x = left_edge - item_w - 4.0;
+    const edge = left_edge orelse return .unplaceable;
+    var x = edge - item_w - 4.0;
     if (has_notch) {
         const safe_left = aux_right.x + 2.0;
         if (x < safe_left) x = safe_left;
@@ -1940,11 +1955,34 @@ pub fn mainBarFrame(
         if (x < 0) x = 0;
     }
     if (x + item_w > main.w) x = @max(0.0, main.w - item_w);
-    return .{
+    return .{ .placed = .{
         .x = main.x + x,
         .y = main.y + main.h - bar_h,
         .w = item_w,
         .h = bar_h,
+    } };
+}
+
+pub const BarModeDecision = struct {
+    mode: BarMode,
+    /// True only when topology wants `.main_window` while currently in `.status_item` and the menu bar is
+    /// hidden (so we have not yet seen whether the OS exposes layer-25 status items).
+    probe_pending: bool,
+};
+
+/// Resolves the active bar mode from display topology (`wants_main_window`) and the latest menu-bar scan.
+/// Falls back to `.status_item` whenever a visible bar is `.unplaceable`, stays safely in `.status_item`
+/// with `probe_pending = true` if launched/hotplugged while the bar is hidden, and keeps an already-proven
+/// `.main_window` hidden across full-screen Spaces.
+pub fn resolveBarMode(current: BarMode, wants_main_window: bool, placement: MainBarPlacement) BarModeDecision {
+    if (!wants_main_window) return .{ .mode = .status_item, .probe_pending = false };
+    return switch (placement) {
+        .placed => .{ .mode = .main_window, .probe_pending = false },
+        .unplaceable => .{ .mode = .status_item, .probe_pending = false },
+        .hidden => switch (current) {
+            .main_window => .{ .mode = .main_window, .probe_pending = false },
+            .status_item => .{ .mode = .status_item, .probe_pending = true },
+        },
     };
 }
 
@@ -1970,24 +2008,86 @@ test "multimonitor: status_item on one screen or unified Spaces, main_window whe
     try std.testing.expectEqual(BarMode.main_window, barMode(3, true));
 }
 
-test "multimonitor: mainBarFrame places left of existing status items, respects notch, and hides when bar is hidden" {
+test "multimonitor: mainBarPlacement places left of status items, respects notch, hides when bar hidden, and rejects empty scan" {
     const ext = Rect{ .x = 0, .y = 0, .w = 2560, .h = 1440 };
     const no_notch = Rect{ .x = 0, .y = 0, .w = 0, .h = 0 };
-    const placed = mainBarFrame(ext, no_notch, 24, &.{ 2400, 2150, 2280 }, 80, true).?;
+    const placed = mainBarPlacement(ext, no_notch, 24, &.{ 2400, 2150, 2280 }, 80, true).placed;
     try std.testing.expectEqual(@as(f64, 2150 - 80 - 4), placed.x);
     try std.testing.expectEqual(@as(f64, 1440 - 24), placed.y);
     try std.testing.expectEqual(@as(f64, 80), placed.w);
     try std.testing.expectEqual(@as(f64, 24), placed.h);
 
+    // Mixed left-side and right-side windows ignore left-side windows and place left of the leftmost right-side item.
+    const mixed = mainBarPlacement(ext, no_notch, 24, &.{ 120, 2300, 2450 }, 80, true).placed;
+    try std.testing.expectEqual(@as(f64, 2300 - 80 - 4), mixed.x);
+
     // Notched built-in display: clamps right of the notch if status items crowd close to it.
     const mbp = Rect{ .x = 0, .y = 0, .w = 1728, .h = 1117 };
     const aux = Rect{ .x = 956, .y = 1085, .w = 772, .h = 32 };
-    const notched = mainBarFrame(mbp, aux, 33, &.{ 1007, 1593 }, 80, true).?;
+    const notched = mainBarPlacement(mbp, aux, 33, &.{ 1007, 1593 }, 80, true).placed;
     try std.testing.expectEqual(@as(f64, 958), notched.x);
     try std.testing.expectEqual(@as(f64, 1117 - 33), notched.y);
 
-    // Hidden menu bar (auto-hide / full-screen) returns null so the panel orders out.
-    try std.testing.expect(mainBarFrame(ext, no_notch, 24, &.{2400}, 80, false) == null);
+    // Hidden menu bar (auto-hide / full-screen) or empty geometry returns `.hidden` (not `.unplaceable`).
+    try std.testing.expectEqual(MainBarPlacement.hidden, mainBarPlacement(ext, no_notch, 24, &.{2400}, 80, false));
+    try std.testing.expectEqual(MainBarPlacement.hidden, mainBarPlacement(ext, no_notch, 24, &.{}, 80, false));
+    try std.testing.expectEqual(MainBarPlacement.hidden, mainBarPlacement(.{ .x = 0, .y = 0, .w = 0, .h = 1080 }, no_notch, 24, &.{2400}, 80, true));
+    try std.testing.expectEqual(MainBarPlacement.hidden, mainBarPlacement(ext, no_notch, 0, &.{2400}, 80, true));
+
+    // Visible menu bar with zero right-side status items (macOS 27 window scan) returns `.unplaceable`
+    // rather than placing over the clock/Control Center.
+    const ext1080 = Rect{ .x = 0, .y = 0, .w = 1920, .h = 1080 };
+    try std.testing.expectEqual(MainBarPlacement.unplaceable, mainBarPlacement(ext1080, no_notch, 30, &.{}, 80, true));
+    // Stray left-side windows (< min_zone) or far-right slivers (>= main.w - 8) also cannot anchor placement.
+    try std.testing.expectEqual(MainBarPlacement.unplaceable, mainBarPlacement(ext1080, no_notch, 30, &.{ 16, 400, 1915 }, 80, true));
+    try std.testing.expectEqual(MainBarPlacement.unplaceable, mainBarPlacement(mbp, aux, 33, &.{ 200, 900 }, 80, true));
+}
+
+test "multimonitor: resolveBarMode falls back to status_item when unplaceable and preserves panel across full-screen" {
+    const placed: MainBarPlacement = .{ .placed = .{ .x = 1600, .y = 1050, .w = 80, .h = 30 } };
+
+    // Single display or unified Spaces always uses NSStatusItem with no pending probe.
+    for ([_]BarMode{ .status_item, .main_window }) |cur| {
+        for ([_]MainBarPlacement{ placed, .hidden, .unplaceable }) |p| {
+            const d = resolveBarMode(cur, false, p);
+            try std.testing.expectEqual(BarMode.status_item, d.mode);
+            try std.testing.expect(!d.probe_pending);
+        }
+    }
+
+    // macOS 27 desktop launch (multi-display, visible bar, 0 detected status items): stay on NSStatusItem, stop probing.
+    const m27 = resolveBarMode(.status_item, true, .unplaceable);
+    try std.testing.expectEqual(BarMode.status_item, m27.mode);
+    try std.testing.expect(!m27.probe_pending);
+
+    // Launch while main menu bar is hidden (auto-hide / full-screen): stay safely on NSStatusItem and probe once visible.
+    const hidden_launch = resolveBarMode(.status_item, true, .hidden);
+    try std.testing.expectEqual(BarMode.status_item, hidden_launch.mode);
+    try std.testing.expect(hidden_launch.probe_pending);
+
+    // When the menu bar reappears: macOS 26 promotes to `.main_window`; macOS 27 clears `probe_pending` on `.status_item`.
+    const m26_promote = resolveBarMode(hidden_launch.mode, true, placed);
+    try std.testing.expectEqual(BarMode.main_window, m26_promote.mode);
+    try std.testing.expect(!m26_promote.probe_pending);
+
+    const m27_settle = resolveBarMode(hidden_launch.mode, true, .unplaceable);
+    try std.testing.expectEqual(BarMode.status_item, m27_settle.mode);
+    try std.testing.expect(!m27_settle.probe_pending);
+
+    // Already in `.main_window`: entering full-screen keeps `.main_window` (panel hides); visible `.unplaceable` falls back.
+    const fs_hide = resolveBarMode(.main_window, true, .hidden);
+    try std.testing.expectEqual(BarMode.main_window, fs_hide.mode);
+    try std.testing.expect(!fs_hide.probe_pending);
+
+    const runtime_fallback = resolveBarMode(.main_window, true, .unplaceable);
+    try std.testing.expectEqual(BarMode.status_item, runtime_fallback.mode);
+    try std.testing.expect(!runtime_fallback.probe_pending);
+
+    // Display detach from `.main_window` -> `.status_item`; re-attach on macOS 26 -> `.main_window`.
+    const detach = resolveBarMode(.main_window, false, .hidden);
+    try std.testing.expectEqual(BarMode.status_item, detach.mode);
+    const reattach = resolveBarMode(detach.mode, true, placed);
+    try std.testing.expectEqual(BarMode.main_window, reattach.mode);
 }
 
 test "ports: an explicit --port beats the saved one, which beats the default" {
