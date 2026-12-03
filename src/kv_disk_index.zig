@@ -742,7 +742,7 @@ fn parseQsaMetaFromSafetensors(allocator: std.mem.Allocator, raw: []const u8) Qs
 
 fn deletePathCountFreedFs(fs: *const kv_disk_fs.Fs, path: []const u8) u64 {
     const st = fs.stat(path) orelse return 0;
-    fs.deleteFile(path);
+    if (!fs.deleteFileChecked(path)) return 0;
     return if (st.nlink <= 1) st.size else 0;
 }
 
@@ -801,7 +801,13 @@ fn trimOrInvalidateQsaOnCutAt(
             &.{};
 
         // Unlink old qsa.safetensors first so a hard-linked sibling's inode is never mutated.
-        freed.* += deletePathCountFreedFs(fs, qpath.?);
+        if (fs.stat(qpath.?)) |qst| {
+            if (!fs.deleteFileChecked(qpath.?)) {
+                if (keep_segs > 0) allocator.free(kept_segs);
+                break :trim_blk;
+            }
+            if (qst.nlink <= 1) freed.* += qst.size;
+        }
         const new_bytes = fs.saveSafetensorsBytesNow(qpath.?, trimmed, .qsa) catch {
             if (keep_segs > 0) allocator.free(kept_segs);
             // Old qsa.safetensors was already unlinked; fall through to full invalidation.
@@ -1524,13 +1530,22 @@ pub fn Ops(comptime DiskTier: type) type {
         // ── Invalidation (mirrors the RAM cache API) ──
 
         pub fn invalidateAll(self: *DiskTier) void {
-            while (self.held.items.len > 0) dropHeldAt(self, 0);
+            var all_deleted = true;
             for (self.entries.items) |*e| {
-                deleteEntryDir(self, e.id);
+                const held_freed = heldListedBytesOf(&.{e.*}, self.held.items);
+                dropHeldOf(self, e.id);
+                const freed = bytesFreedByRemoving(self, e);
+                if (deleteEntryDirChecked(self, e.id)) {
+                    self.total_bytes -|= freed;
+                } else {
+                    self.total_bytes -|= held_freed;
+                    all_deleted = false;
+                }
                 freeIndexEntryOwned(self, e);
             }
+            while (self.held.items.len > 0) dropHeldAt(self, 0);
             self.entries.clearRetainingCapacity();
-            self.total_bytes = 0;
+            if (all_deleted) self.total_bytes = 0;
             self.budget_deferred = false;
             // An empty layer keeps only its snapshot's state record, not the journal of every delete.
             self.fs.compact();
@@ -1558,13 +1573,18 @@ pub fn Ops(comptime DiskTier: type) type {
 
         pub fn removeAt(self: *DiskTier, idx: usize) void {
             var e = self.entries.swapRemove(idx);
+            const held_freed = heldListedBytesOf(&.{e}, self.held.items);
             dropHeldOf(self, e.id);
             // Fenced first: what its writer had staged for the directory is discarded, not counted.
             if (EntryPath.init(self.root, e.id)) |ep| {
                 if (self.writer) |w| w.fence(ep.dirSlash());
             } else |_| {}
-            self.total_bytes -|= bytesFreedByRemoving(self, &e);
-            deleteEntryDir(self, e.id);
+            const freed = bytesFreedByRemoving(self, &e);
+            if (deleteEntryDirChecked(self, e.id)) {
+                self.total_bytes -|= freed;
+            } else {
+                self.total_bytes -|= held_freed;
+            }
             freeIndexEntryOwned(self, &e);
         }
 
@@ -1572,13 +1592,18 @@ pub fn Ops(comptime DiskTier: type) type {
             return bytesFreedByRemovingAt(&self.fs, self.root, e);
         }
 
-        pub fn deleteEntryDir(self: *DiskTier, id: u64) void {
+        pub fn deleteEntryDirChecked(self: *DiskTier, id: u64) bool {
             // Epoch fence, the one removal site: staged bytes for this directory are discarded.
             // Format into a stack buffer so OOM can never degrade `w.fence(dir_abs)` into a global `w.fence(null)`.
-            const ep = EntryPath.init(self.root, id) catch return;
+            const ep = EntryPath.init(self.root, id) catch return false;
             if (self.writer) |w| w.fence(ep.dirSlash());
-            self.fs.deleteTree(ep.dir());
+            if (!self.fs.deleteTreeChecked(ep.dir())) return false;
             self.fs.reclaim();
+            return true;
+        }
+
+        pub fn deleteEntryDir(self: *DiskTier, id: u64) void {
+            _ = deleteEntryDirChecked(self, id);
         }
 
         /// What the tier holds on the volume: its files' bytes, which on the content-addressed layer are the packs,
@@ -1750,6 +1775,22 @@ pub fn Ops(comptime DiskTier: type) type {
             // can never survive on disk and corrupt a subsequent diverged continuation.
             var qsa_added: u64 = 0;
             trimOrInvalidateQsaOnCutAt(self.allocator, &self.fs, self.seg_span, e, &ep_dir, p, &freed, &qsa_added);
+            self.total_bytes = (self.total_bytes -| freed) +| qsa_added;
+            if (self.entries.items.len == 1) e.bytes = self.total_bytes;
+
+            const tpath = ep.file("tokens.bin") catch |err| {
+                self.allocator.free(tokens);
+                handleCutWriteFailure(self, idx, e.id, "tokens.bin", err);
+                return;
+            };
+            const tok_bytes = std.mem.sliceAsBytes(tokens);
+            self.fs.writeAt(tpath, true, 0, tok_bytes, tok_bytes.len) catch |err| {
+                self.allocator.free(tokens);
+                self.stats.recordFailed(tok_bytes.len);
+                handleCutWriteFailure(self, idx, e.id, "tokens.bin", err);
+                return;
+            };
+            self.stats.recordWritten(.meta, tok_bytes.len);
             const tail: u64 = @as(u64, e.tokens.len - p) * 4;
             self.allocator.free(e.tokens);
             e.tokens = tokens;
@@ -1761,20 +1802,8 @@ pub fn Ops(comptime DiskTier: type) type {
                 e.media_start = null;
             };
             e.last_used = bump(self);
-            self.total_bytes = (self.total_bytes -| (freed +| tail)) +| qsa_added;
+            self.total_bytes -|= tail;
             if (self.entries.items.len == 1) e.bytes = self.total_bytes;
-
-            const tpath = ep.file("tokens.bin") catch |err| {
-                handleCutWriteFailure(self, idx, e.id, "tokens.bin", err);
-                return;
-            };
-            const tok_bytes = std.mem.sliceAsBytes(e.tokens);
-            self.fs.writeAt(tpath, true, 0, tok_bytes, tok_bytes.len) catch |err| {
-                self.stats.recordFailed(tok_bytes.len);
-                handleCutWriteFailure(self, idx, e.id, "tokens.bin", err);
-                return;
-            };
-            self.stats.recordWritten(.meta, tok_bytes.len);
             // Write meta.json synchronously (writer was already fenced above) so disk-full/IO errors
             // cannot silently leave stale pre-cut metadata pointing at deleted chunks.
             writeMetaSync(self, e.*) catch |err| {
@@ -1856,10 +1885,13 @@ pub fn Ops(comptime DiskTier: type) type {
                         at += 1;
                         continue;
                     }
+                    if (!deleteSsmFileChecked(self, id, p)) {
+                        at += 1;
+                        continue;
+                    }
                     freed += self.entries.items[idx].ssm_bytes[at];
                     points += 1;
                     dropped = true;
-                    deleteSsmFile(self, id, p);
                     unlistPoint(self, id, p);
                 }
                 if (dropped) {
@@ -2051,14 +2083,21 @@ pub fn Ops(comptime DiskTier: type) type {
             return highestSsmPosInSlice(self.entries.items[idx].ssm_positions, limit);
         }
 
-        pub fn deleteSsmFile(self: *DiskTier, id: u64, pos: u32) void {
-            if (heldIndex(self, id, pos)) |i| return dropHeldAt(self, i);
-            var ep = EntryPath.init(self.root, id) catch return;
-            const path = ep.ssm(pos) catch return;
+        pub fn deleteSsmFileChecked(self: *DiskTier, id: u64, pos: u32) bool {
+            if (heldIndex(self, id, pos)) |i| {
+                dropHeldAt(self, i);
+                return true;
+            }
+            var ep = EntryPath.init(self.root, id) catch return false;
+            const path = ep.ssm(pos) catch return false;
             // A staged checkpoint may still be in the writer's queue; fence it before deleting, or
             // the write lands a file no index names.
             if (self.writer) |w| w.fence(path);
-            self.fs.deleteFile(path);
+            return self.fs.deleteFileChecked(path);
+        }
+
+        pub fn deleteSsmFile(self: *DiskTier, id: u64, pos: u32) void {
+            _ = deleteSsmFileChecked(self, id, pos);
         }
 
         pub fn heldIndex(self: *const DiskTier, id: u64, pos: u32) ?usize {

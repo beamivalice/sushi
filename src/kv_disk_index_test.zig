@@ -467,7 +467,6 @@ test "DiskTier: entryWholeOnDisk stats what the index NAMES (a truncated chunk f
     try testing.expect(!tier.entryWholeOnDisk(id + 999));
 }
 
-
 test "DiskTier write counters: a cold persist counts its kinds, an exact reuse adds nothing, an extension counts the tail and the new chunks" {
     const io = std.testing.io;
     const s = mlx.gpuStream();
@@ -2995,4 +2994,170 @@ test "DiskTier: cutEntryTo write failure on tokens.bin or meta.json never leaves
         try testing.expectEqual(@as(u64, 0), tier.budgetBytes());
         try testing.expect(!tier.budget_deferred);
     }
+}
+
+test "DiskTier: failed unlink or deleteTree does not subtract bytes as freed, whereas normal and already-missing FileNotFound deletes do" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-unlink-accounting", 0, 128);
+    defer tier.deinit();
+    tier.hold_stride = 256;
+
+    const chunk_sz: usize = 4096;
+    const ssm_sz: usize = 512;
+    const chunk_data = try testing.allocator.alloc(u8, chunk_sz);
+    defer testing.allocator.free(chunk_data);
+    @memset(chunk_data, 0x3C);
+    const ssm_data = try testing.allocator.alloc(u8, ssm_sz);
+    defer testing.allocator.free(ssm_data);
+    @memset(ssm_data, 0x7E);
+
+    const makeEntry = struct {
+        fn add(t: *DiskTier, id: u64, create_files: bool, with_offgrid_ssm: bool, cdata: []const u8, sdata: []const u8) !u64 {
+            var toks: [256]u32 = undefined;
+            for (&toks, 0..) |*tok, i| tok.* = @intCast(id * 1000 + i);
+            if (create_files) {
+                const dir = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}", .{ t.root, id });
+                defer testing.allocator.free(dir);
+                try t.fs.mkdirExclusive(dir);
+                const tp = try std.fmt.allocPrint(testing.allocator, "{s}/tokens.bin", .{dir});
+                defer testing.allocator.free(tp);
+                try t.fs.writeAt(tp, true, 0, std.mem.sliceAsBytes(&toks), toks.len * 4);
+                const c0 = try std.fmt.allocPrint(testing.allocator, "{s}/c000000.safetensors", .{dir});
+                defer testing.allocator.free(c0);
+                try t.fs.writeInPlace(c0, cdata, .kv);
+                const c1 = try std.fmt.allocPrint(testing.allocator, "{s}/c000001.safetensors", .{dir});
+                defer testing.allocator.free(c1);
+                try t.fs.writeInPlace(c1, cdata, .kv);
+                if (with_offgrid_ssm) {
+                    const s100 = try std.fmt.allocPrint(testing.allocator, "{s}/s0000100.safetensors", .{dir});
+                    defer testing.allocator.free(s100);
+                    try t.fs.writeInPlace(s100, sdata, .ssm);
+                    const s256 = try std.fmt.allocPrint(testing.allocator, "{s}/s0000256.safetensors", .{dir});
+                    defer testing.allocator.free(s256);
+                    try t.fs.writeInPlace(s256, sdata, .ssm);
+                }
+            }
+            const spos = if (with_offgrid_ssm) try testing.allocator.dupe(u32, &.{ 100, 256 }) else try testing.allocator.alloc(u32, 0);
+            const sbytes = if (with_offgrid_ssm) try testing.allocator.dupe(u64, &.{ sdata.len, sdata.len }) else try testing.allocator.alloc(u64, 0);
+            const entry_bytes: u64 = toks.len * 4 + 2 * cdata.len + (if (with_offgrid_ssm) 2 * sdata.len else 0);
+            try t.entries.append(testing.allocator, .{
+                .id = id,
+                .tokens = try testing.allocator.dupe(u32, &toks),
+                .kv_len = 256,
+                .has_tools = false,
+                .quant = .dense,
+                .bytes = entry_bytes,
+                .chunk_bytes = try testing.allocator.dupe(u64, &.{ cdata.len, cdata.len }),
+                .ssm_positions = spos,
+                .ssm_bytes = sbytes,
+                .last_used = id,
+            });
+            t.total_bytes += entry_bytes;
+            return entry_bytes;
+        }
+    }.add;
+
+    const e1_bytes = try makeEntry(&tier, 1, true, true, chunk_data, ssm_data);
+    const e2_bytes = try makeEntry(&tier, 2, false, false, chunk_data, ssm_data); // already missing on disk (FileNotFound)
+    const e3_bytes = try makeEntry(&tier, 3, true, false, chunk_data, ssm_data);
+    try testing.expectEqual(e1_bytes + e2_bytes + e3_bytes, tier.total_bytes);
+
+    const e1_dir_slash = try std.fmt.allocPrint(testing.allocator, "{s}/e1/", .{tier.root});
+    defer testing.allocator.free(e1_dir_slash);
+    const e1_c0 = try std.fmt.allocPrint(testing.allocator, "{s}/e1/c000000.safetensors", .{tier.root});
+    defer testing.allocator.free(e1_c0);
+    const e1_s100 = try std.fmt.allocPrint(testing.allocator, "{s}/e1/s0000100.safetensors", .{tier.root});
+    defer testing.allocator.free(e1_s100);
+    const e3_dir_slash = try std.fmt.allocPrint(testing.allocator, "{s}/e3/", .{tier.root});
+    defer testing.allocator.free(e3_dir_slash);
+    const e3_c1 = try std.fmt.allocPrint(testing.allocator, "{s}/e3/c000001.safetensors", .{tier.root});
+    defer testing.allocator.free(e3_c1);
+
+    // 1) Read-only VFS (AccessDenied): deleteCountFreed, thinOffGridPoints, and removeAt must NOT subtract bytes.
+    tier.fs.vfs.opts.read_only = true;
+    defer tier.fs.vfs.opts.read_only = false;
+
+    try testing.expectEqual(@as(u64, 0), tier.deleteCountFreed(e1_dir_slash, "c000000.safetensors"));
+    try testing.expect(tier.fs.stat(e1_c0) != null);
+
+    // thinOffGridPoints fails to unlink e1/s0000100.safetensors: point stays listed and total_bytes stays intact.
+    const total_before_thin = tier.total_bytes;
+    tier.max_bytes = 1;
+    tier.thinOffGridPoints();
+    try testing.expectEqual(total_before_thin, tier.total_bytes);
+    try testing.expectEqualSlices(u32, &.{ 100, 256 }, tier.entries.items[0].ssm_positions);
+    try testing.expect(tier.fs.stat(e1_s100) != null);
+    tier.max_bytes = 0;
+
+    // removeAt on e1 fails deleteTree with AccessDenied: total_bytes MUST NOT subtract e1's on-disk bytes!
+    tier.removeAt(0);
+    try testing.expectEqual(e1_bytes + e2_bytes + e3_bytes, tier.total_bytes);
+    try testing.expect(tier.fs.stat(e1_c0) != null);
+
+    // Already-missing entry e2 (FileNotFound) IS treated as removed even under read_only: its bytes ARE subtracted.
+    // After swapRemove(0), entries are [e3, e2] -> e2 is at index 1.
+    try testing.expectEqual(@as(u64, 2), tier.entries.items[1].id);
+    tier.removeAt(1);
+    try testing.expectEqual(e1_bytes + e3_bytes, tier.total_bytes);
+
+    // 2) Writable VFS again: normal unlink and normal removeAt DO subtract freed bytes.
+    tier.fs.vfs.opts.read_only = false;
+
+    // Normal deleteCountFreed on e3/c000001.safetensors succeeds and returns its size.
+    try testing.expectEqual(@as(u64, chunk_sz), tier.deleteCountFreed(e3_dir_slash, "c000001.safetensors"));
+    try testing.expect(tier.fs.stat(e3_c1) == null);
+    // Repeat deleteCountFreed on already-deleted file returns 0.
+    try testing.expectEqual(@as(u64, 0), tier.deleteCountFreed(e3_dir_slash, "c000001.safetensors"));
+    // Account for the manual deleteCountFreed of e3/c000001 before removing e3.
+    tier.total_bytes -|= chunk_sz;
+    tier.entries.items[0].chunk_bytes[1] = 0;
+    tier.entries.items[0].bytes -|= chunk_sz;
+
+    // Normal removeAt on e3 subtracts e3's remaining bytes and removes its directory.
+    try testing.expectEqual(@as(u64, 3), tier.entries.items[0].id);
+    tier.removeAt(0);
+    try testing.expectEqual(e1_bytes, tier.total_bytes);
+
+    // 3) cutEntryTo and invalidateAll under read_only must NOT drift total_bytes down for un-deleted files.
+    const e4_bytes = try makeEntry(&tier, 4, true, false, chunk_data, ssm_data);
+    try testing.expectEqual(e1_bytes + e4_bytes, tier.total_bytes);
+    const e4_c0 = try std.fmt.allocPrint(testing.allocator, "{s}/e4/c000000.safetensors", .{tier.root});
+    defer testing.allocator.free(e4_c0);
+    tier.fs.vfs.opts.read_only = true;
+    tier.cutEntryTo(0, 128);
+    // cutEntryTo fails unlinking c1, fails writing tokens.bin, and fails deleteEntryDir in removeAt:
+    // total_bytes must stay untouched (zero silent byte-accounting drift).
+    try testing.expectEqual(@as(usize, 0), tier.entries.items.len);
+    try testing.expectEqual(e1_bytes + e4_bytes, tier.total_bytes);
+    try testing.expect(tier.fs.stat(e4_c0) != null);
+
+    // 4) invalidateAll with read_only = true preserves un-deleted on-disk bytes while crediting dropped RAM-held bytes.
+    tier.fs.vfs.opts.read_only = false;
+    const e5_bytes = try makeEntry(&tier, 5, true, false, chunk_data, ssm_data);
+    const held_sz: u64 = 1024;
+    const held_buf = try testing.allocator.alloc(u8, held_sz);
+    @memset(held_buf, 0x99);
+    try tier.held.append(testing.allocator, .{ .id = 5, .pos = 128, .bytes = held_buf });
+    tier.held_bytes += held_sz;
+    testing.allocator.free(tier.entries.items[0].ssm_positions);
+    testing.allocator.free(tier.entries.items[0].ssm_bytes);
+    tier.entries.items[0].ssm_positions = try testing.allocator.dupe(u32, &.{128});
+    tier.entries.items[0].ssm_bytes = try testing.allocator.dupe(u64, &.{held_sz});
+    tier.entries.items[0].bytes += held_sz;
+    tier.total_bytes += held_sz;
+    const expected_on_disk = e1_bytes + e4_bytes + e5_bytes;
+    try testing.expectEqual(expected_on_disk + held_sz, tier.total_bytes);
+
+    tier.fs.vfs.opts.read_only = true;
+    tier.invalidateAll();
+    // RAM-held point (held_sz) was freed in memory, while e5's on-disk files failed to delete -> stays billed!
+    try testing.expectEqual(@as(usize, 0), tier.held.items.len);
+    try testing.expectEqual(@as(u64, 0), tier.held_bytes);
+    try testing.expectEqual(expected_on_disk, tier.total_bytes);
+    tier.fs.vfs.opts.read_only = false;
 }
