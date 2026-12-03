@@ -92,6 +92,15 @@ pub fn lateSystemTemplate(model_type: []const u8, allocator: std.mem.Allocator, 
     }
 }
 
+/// The template with video content parts emitting the arch's visual placeholder, when `model_type`'s chat face
+/// declares `videoTemplate`; null leaves the template unmodified. Caller frees.
+pub fn videoTemplate(model_type: []const u8, allocator: std.mem.Allocator, tpl: []const u8) !?[]const u8 {
+    const tag = registry.ofModelType(model_type) orelse return null;
+    switch (tag) {
+        inline else => |t| return if (@hasDecl(faceOf(t), "videoTemplate")) faceOf(t).videoTemplate(allocator, tpl) else null,
+    }
+}
+
 /// Whether `model_type`'s chat face edits its template so a late system turn renders in place.
 pub fn editsLateSystem(model_type: []const u8) bool {
     const tag = registry.ofModelType(model_type) orelse return false;

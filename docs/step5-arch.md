@@ -88,11 +88,17 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [pack-format](pack-format.
     - Global scale cap: if `max(w, h) > 3024`, uniformly downscale longest side to `3024`.
     - Window size (`image_size = 728`, `patch_side = 504`): if `long <= 728`, `window = short` when `long/short > 1.5` else `0` (overview-only); else if `long/short > 4`, `window = min(short, 504)`; else `window = 504`.
     - Crop snap (`window > 0`): dimensions `>= window` snap to `window * (dim/window + (dim%window > 0.2*window))`; extract `nx × ny` tiles, **bilinear**-resize each crop to `504×504` (`36×36` grid -> `81` tokens) and overview to `728×728` (`52×52` grid -> `169` tokens), and normalize with **OpenAI CLIP** (`mean = [0.48145466, 0.4578275, 0.40821073]`, `std = [0.26862954, 0.26130258, 0.27577711]`).
-  - **Video:** images-only; `video_url` is refused by name (`video_url is not supported by this model`).
+  - **Image `detail` (`"low"` / `"high"` / `"auto"`):**
+    - `image_url.detail` (Chat Completions) and `input_image.detail` (Responses API) accept `"low"`, `"high"`, or `"auto"` (omitted / `null` defaults to `"auto"`; invalid non-string or unknown values are refused with HTTP 400).
+    - On Step-5, `detail: "low"` skips sliding-window local crops (`num_patches_x = 0, num_patches_y = 0`) and emits only the global overview tile (`728×728` -> `169` tokens wrapped in `<im_start><im_patch>×169<im_end>`). `detail: "high"` and `"auto"` preserve the full local-crops + global-overview pipeline.
+  - **Video (`video_url`):**
+    - Supports both Sushi's pre-sampled frame-array wire format (`video_url: { frames: [...], fps: ... }`) and inline base64 container data URLs (`video_url: { url: "data:video/<mp4|quicktime|x-matroska>;base64,...", fps?: ... }`).
+    - Remote `http://` / `https://` video URLs are strictly refused with HTTP 400 (no server-side remote fetch), container payloads are capped at `128 MiB`, and frames are capped by `MAX_VIDEO_FRAMES` / `MAX_REQUEST_VIDEO_FRAMES` and the request decoded pixel budget. Inline containers extract evenly-spaced RGB frames via a native macOS **AVFoundation** (`AVAssetImageGenerator`) helper (`lib/video_frames.m`, linked only against Apple system frameworks `AVFoundation`, `CoreMedia`, and `CoreGraphics` with zero external `ffmpeg` or Homebrew dylib dependencies).
+    - Each sampled frame is encoded as a global overview tile (`728×728` -> `169` tokens, no sub-crops) in prompt order (`<im_start><im_patch>×169<im_end>` per frame), billed accurately in `visionEncodeBill` / `towerFitFault` before GPU encode, and spliced cleanly into `<im_patch>` rows on the D97 static-bill `Media` buffer (`step5_encode_plan` / `step5_model`). Step-5's chat face rewrites `render_message_content` at template compile time so `video` parts emit `<im_patch>` even against unmodified upstream `chat_template.jinja` files on disk.
 - **Chat Template & Tokenizer**:
   - EOS: `[1, 2]` + tokenizer EOS `<|im_end|>` (`128007`); `bos_token_id = 0` (`bos_id = null` for this vocab, no double BOS).
   - Tool calling uses `Dialect.function_tag` (`src/tool_syntax.zig`); thinking uses `<think>` (`src/think_tags.zig`).
-  - `| fromjson` Jinja filter in `src/template/builtins.zig`, `step5_vl` `reasoning_effort` routing (`low`/`medium`/`high`, default `high`; thinking-off is refused with HTTP 400 because Step-5 has no no-think mode) in `src/effort.zig` & `src/chat.zig`, and `tokenizer_deepseek.zig` pre-tokenizer.
+  - `| fromjson` Jinja filter in `src/template/builtins.zig`, native `step5_vl` `reasoning_effort` routing (`low`/`medium`/`high`/`xhigh`/`max`, default `high`; thinking-off is refused with HTTP 400 because Step-5's template always opens `<think>`) in `src/effort.zig`, `src/step5/step5_chat.zig`, & `src/chat.zig`, and `tokenizer_deepseek.zig` pre-tokenizer.
 
 ---
 

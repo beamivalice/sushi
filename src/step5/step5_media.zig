@@ -88,6 +88,8 @@ pub const Tower = struct {
 
     /// Direct forward of `[1, 3, H, W]` or flat `[N, 3 * P * P]` float32 pixels -> `[1, rows, out_hidden]` BF16.
     pub fn forward(self: *Tower, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) !mlx.mlx_array {
+        const scope = mlx.engine.enter(mlx.engine.stream());
+        defer scope.end();
         var o: Ops = .{ .s = mlx.engine.stream() };
         defer o.deinit();
         const sh = mlx.getShape(patches);
@@ -97,6 +99,29 @@ pub const Tower = struct {
         const pv = if (sh.len == 4) patches else try o.reshape(patches, &.{ 1, c_in, h, w });
         const rows = try self.tower.encodeImages(&o, pv, null);
         const out = try o.result(rows);
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        return out;
+    }
+
+    /// Direct forward of `grid_t` overview video frames `[grid_t, 3, H, W]` or flat `[grid_t * grid_h * grid_w, 3 * P * P]`
+    /// float32 pixels -> `[1, grid_t * rows, out_hidden]` BF16.
+    pub fn forwardVideo(self: *Tower, patches: mlx.mlx_array, grid_t: u32, grid_h: u32, grid_w: u32) !mlx.mlx_array {
+        if (grid_t == 0) return error.Step5VisionShape;
+        const scope = mlx.engine.enter(mlx.engine.stream());
+        defer scope.end();
+        var o: Ops = .{ .s = mlx.engine.stream() };
+        defer o.deinit();
+        const sh = mlx.getShape(patches);
+        const t_in: c_int = @intCast(grid_t);
+        const h: c_int = @intCast(grid_h * self.tower.v.patch_size);
+        const w: c_int = @intCast(grid_w * self.tower.v.patch_size);
+        const c_in: c_int = @intCast(self.tower.v.num_channels);
+        const pv = if (sh.len == 4) patches else try o.reshape(patches, &.{ t_in, c_in, h, w });
+        const rows = try self.tower.encodeImages(&o, pv, null);
+        const rsh = mlx.getShape(rows);
+        const flat = try o.reshape(rows, &.{ 1, rsh[0] * rsh[1], rsh[2] });
+        const out = try o.result(flat);
         errdefer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_array_eval(out));
         return out;
@@ -188,8 +213,86 @@ pub fn imageRows(_: u32, grid_h: u32, grid_w: u32) usize {
     return step5_vision.Tower.rowsOf(grid_h, grid_w);
 }
 
+/// Every sampled video frame on Step-5 resizes to the fixed global overview square (`728x728`, no sub-crops).
+pub fn videoResize(vp: chat.VisionPreproc, frames: u32, first_h: u32, first_w: u32, factor: u32) ?vision_common.Resized {
+    _ = .{ first_h, first_w, factor };
+    if (frames == 0) return null;
+    const side = squareSide(vp);
+    if (side == 0) return null;
+    return .{ .h = side, .w = side };
+}
+
+/// Resizes one video frame (`rgb`, `[src_h, src_w, 3]`) into Step-5's global overview square (`dst_h x dst_w`,
+/// bilinear, OpenAI CLIP mean/std) in contiguous CHW float32 layout (`[3, dst_h, dst_w]`).
+pub fn normalizeChw(
+    allocator: std.mem.Allocator,
+    vp: chat.VisionPreproc,
+    dst: []f32,
+    rgb: []const u8,
+    src_h: u32,
+    src_w: u32,
+    dst_h: u32,
+    dst_w: u32,
+    frames: u32,
+) !void {
+    _ = frames;
+    if (src_h == 0 or src_w == 0 or dst_h == 0 or dst_w == 0 or dst_h != dst_w) return error.InvalidImageDimensions;
+    const src_plane = std.math.mul(usize, src_h, src_w) catch return error.InvalidImageDimensions;
+    const need_rgb = std.math.mul(usize, src_plane, 3) catch return error.InvalidImageDimensions;
+    if (rgb.len != need_rgb) return error.InvalidImageBuffer;
+    const dst_plane = std.math.mul(usize, dst_h, dst_w) catch return error.InvalidImageDimensions;
+    const need_dst = std.math.mul(usize, dst_plane, 3) catch return error.InvalidImageDimensions;
+    if (dst.len != need_dst) return error.InvalidImageBuffer;
+
+    const cs = cropSide(vp);
+    const plan = planPatchesWithDetail(src_w, src_h, dst_w, if (cs > 0) cs else dst_w, .low);
+    var padded_owned: ?[]u8 = null;
+    defer if (padded_owned) |buf| allocator.free(buf);
+    const padded: []const u8 = if (plan.needs_square_pad) blk: {
+        const p = try squarePadRgb(allocator, rgb, src_h, src_w);
+        padded_owned = p;
+        break :blk p;
+    } else rgb;
+    const cur_w: u32 = if (plan.needs_square_pad) @max(src_w, src_h) else src_w;
+    const cur_h: u32 = if (plan.needs_square_pad) @max(src_w, src_h) else src_h;
+
+    const ov_rgb = try buildOverviewRgb(allocator, padded, cur_h, cur_w, plan, dst_w);
+    defer allocator.free(ov_rgb);
+    normalizeClipChw(dst, ov_rgb, dst_h, dst_w);
+}
+
+/// Expands one video placeholder into `video.grid_t` global overview frames in prompt order:
+/// `<im_start> + ov_rows * <im_patch> + <im_end>` per frame (no sub-crops).
+pub fn expandVideo(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u32),
+    config: *const model.ModelConfig,
+    tokenizer: ?*const tokenizer_mod.Tokenizer,
+    video: chat.VideoData,
+    rows: usize,
+) !void {
+    const c = config.step5 orelse return error.MediaLayoutUnsupported;
+    const tok = tokenizer orelse return error.MediaLayoutUnsupported;
+    if (video.grid_t == 0) return error.MediaLayoutUnsupported;
+    const ov_rows = step5_vision.Tower.rowsOf(video.grid_h, video.grid_w);
+    if (ov_rows != c.image_token_len or rows != @as(usize, video.grid_t) * ov_rows) return error.MediaLayoutUnsupported;
+    const im_start = validSpecial(tok, "<im_start>", c.vocab_size) orelse return error.MediaLayoutUnsupported;
+    const im_end = validSpecial(tok, "<im_end>", c.vocab_size) orelse return error.MediaLayoutUnsupported;
+    for (0..video.grid_t) |_| {
+        try out.append(allocator, im_start);
+        try out.appendNTimes(allocator, c.image_token_id, ov_rows);
+        try out.append(allocator, im_end);
+    }
+}
+
 /// Plans Step-5's sliding-window local crop layout for an image of `(src_w, src_h)` pixels.
 pub fn planPatches(src_w: u32, src_h: u32, image_size: u32, crop_side: u32) PatchPlan {
+    return planPatchesWithDetail(src_w, src_h, image_size, crop_side, .auto);
+}
+
+/// Plans Step-5's sliding-window local crop layout honoring `detail`: `.low` emits only the global overview
+/// (`num_patches_x = 0, num_patches_y = 0`), while `.high` and `.auto` use full sliding-window local crops.
+pub fn planPatchesWithDetail(src_w: u32, src_h: u32, image_size: u32, crop_side: u32, detail: chat.ImageDetail) PatchPlan {
     if (src_w == 0 or src_h == 0 or image_size == 0 or crop_side == 0) return .{};
 
     var w: u64 = src_w;
@@ -206,6 +309,19 @@ pub fn planPatches(src_w: u32, src_h: u32, image_size: u32, crop_side: u32) Patc
         const scale = @as(f64, @floatFromInt(max_image_size)) / @as(f64, @floatFromInt(after_pad_max));
         w = @max(@as(u64, 1), @as(u64, @intFromFloat(@as(f64, @floatFromInt(w)) * scale)));
         h = @max(@as(u64, 1), @as(u64, @intFromFloat(@as(f64, @floatFromInt(h)) * scale)));
+    }
+
+    if (detail == .low) {
+        return .{
+            .needs_square_pad = needs_square_pad,
+            .global_w = @intCast(w),
+            .global_h = @intCast(h),
+            .crop_w = @intCast(w),
+            .crop_h = @intCast(h),
+            .window_size = 0,
+            .num_patches_x = 0,
+            .num_patches_y = 0,
+        };
     }
 
     const short_s = @min(w, h);
@@ -290,7 +406,7 @@ pub fn expandImage(
     const crop_rows = step5_vision.Tower.rowsOf(crop_g, crop_g);
     if (ov_rows != c.image_token_len) return error.MediaLayoutUnsupported;
 
-    const plan = planPatches(im.width, im.height, v.image_size, crop_g * v.patch_size);
+    const plan = planPatchesWithDetail(im.width, im.height, v.image_size, crop_g * v.patch_size, im.detail);
     const n_crops = plan.numPatches();
     if (n_crops > 0 and crop_rows != c.patch_token_len) return error.MediaLayoutUnsupported;
 
@@ -327,10 +443,11 @@ pub fn expandImage(
 
 /// Whether `im` produces local crop tiles in addition to its overview.
 pub fn needsTileExpansion(vp: chat.VisionPreproc, im: chat.ImageData) bool {
+    if (im.detail == .low) return false;
     const side = squareSide(vp);
     const cs = cropSide(vp);
     if (side == 0 or cs == 0) return false;
-    return planPatches(im.width, im.height, side, cs).numPatches() > 0;
+    return planPatchesWithDetail(im.width, im.height, side, cs, im.detail).numPatches() > 0;
 }
 
 /// Converts packed RGB8 `[H, W, 3]` into float32 CHW `[3, H, W]` with OpenAI CLIP normalization.
@@ -366,7 +483,7 @@ fn cropRectRgb(allocator: std.mem.Allocator, rgb: []const u8, img_w: u32, y0: u3
     const x_off = @as(usize, x0) * 3;
     for (0..th) |dy| {
         const src_row = (@as(usize, y0) + dy) * src_stride + x_off;
-        @memcpy(out[dy * dst_stride ..][0..dst_stride], rgb[src_row ..][0..dst_stride]);
+        @memcpy(out[dy * dst_stride ..][0..dst_stride], rgb[src_row..][0..dst_stride]);
     }
     return out;
 }
@@ -406,6 +523,18 @@ pub fn buildTilesRgb(
     src_w: u32,
     vp: chat.VisionPreproc,
 ) ![]TileRgb {
+    return buildTilesRgbWithDetail(allocator, rgb, src_h, src_w, vp, .auto);
+}
+
+/// Builds every RGB8 tile for one image honoring `detail`: `.low` emits only the overview tile.
+pub fn buildTilesRgbWithDetail(
+    allocator: std.mem.Allocator,
+    rgb: []const u8,
+    src_h: u32,
+    src_w: u32,
+    vp: chat.VisionPreproc,
+    detail: chat.ImageDetail,
+) ![]TileRgb {
     if (src_h == 0 or src_w == 0 or vp.patch == 0) return error.InvalidImageDimensions;
     const src_plane = std.math.mul(usize, src_h, src_w) catch return error.InvalidImageDimensions;
     const need_rgb = std.math.mul(usize, src_plane, 3) catch return error.InvalidImageDimensions;
@@ -416,7 +545,7 @@ pub fn buildTilesRgb(
     if (side == 0 or cs == 0) return error.InvalidImageDimensions;
     const base_grid = side / vp.patch;
     const crop_grid = cs / vp.patch;
-    const plan = planPatches(src_w, src_h, side, cs);
+    const plan = planPatchesWithDetail(src_w, src_h, side, cs, detail);
     const n_crops: usize = plan.numPatches();
 
     var padded_owned: ?[]u8 = null;
@@ -877,5 +1006,272 @@ test "step5 media: expandImage wraps overview with <im_start>/<im_end> and place
         var items: std.ArrayList(Span) = .empty;
         defer items.deinit(a);
         try testing.expectError(error.MediaLayoutUnsupported, expandImage(a, &out, &items, &cfg, null, .{ .pixels = &.{}, .width = 512, .height = 512, .grid_h = 52, .grid_w = 52 }, img_tok));
+    }
+}
+
+test "step5 media: detail low emits overview-only (169 rows) vs high/auto local crops + overview on 2048x1024" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const cfg = testConfig();
+    const vp = preproc(&cfg);
+    const img_tok = cfg.image_token_id;
+
+    // 2048x1024 -> high/auto produces 4x2 = 8 crops (8*81=648) + overview (169) = 817 rows; low skips crops (169 rows).
+    const p_low = planPatchesWithDetail(2048, 1024, 728, 504, .low);
+    const p_high = planPatchesWithDetail(2048, 1024, 728, 504, .high);
+    const p_auto = planPatchesWithDetail(2048, 1024, 728, 504, .auto);
+    try testing.expectEqual(@as(u32, 0), p_low.num_patches_x);
+    try testing.expectEqual(@as(u32, 0), p_low.num_patches_y);
+    try testing.expectEqual(@as(u32, 0), p_low.numPatches());
+    try testing.expectEqual(@as(u32, 4), p_high.num_patches_x);
+    try testing.expectEqual(@as(u32, 2), p_high.num_patches_y);
+    try testing.expectEqual(@as(u32, 8), p_high.numPatches());
+    try testing.expectEqualDeep(p_high, p_auto);
+
+    const low_img: chat.ImageData = .{ .pixels = &.{}, .width = 2048, .height = 1024, .grid_h = 52, .grid_w = 52, .detail = .low };
+    const high_img: chat.ImageData = .{ .pixels = &.{}, .width = 2048, .height = 1024, .grid_h = 52, .grid_w = 52, .detail = .high };
+    const auto_img: chat.ImageData = .{ .pixels = &.{}, .width = 2048, .height = 1024, .grid_h = 52, .grid_w = 52, .detail = .auto };
+    try testing.expect(!needsTileExpansion(vp, low_img));
+    try testing.expect(needsTileExpansion(vp, high_img));
+    try testing.expect(needsTileExpansion(vp, auto_img));
+
+    var tok = tokenizer_mod.Tokenizer.initEmpty(a);
+    defer tok.deinit();
+    for ([_]struct { []const u8, u32 }{
+        .{ "<im_start>", 128000 },
+        .{ "<im_patch>", 128001 },
+        .{ "<im_end>", 128002 },
+        .{ "<patch_start>", 128003 },
+        .{ "<patch_newline>", 128004 },
+        .{ "<patch_end>", 128005 },
+    }) |sp| {
+        const key = try a.dupe(u8, sp[0]);
+        errdefer a.free(key);
+        try tok.special_tokens.ensureUnusedCapacity(1);
+        tok.special_tokens.putAssumeCapacity(key, sp[1]);
+    }
+
+    const Span = struct { kind: chat.MediaPart.Kind, start: usize, rows: usize };
+    // detail: "low" -> 1 span (169 rows), zero <patch_start>/<patch_end>/<patch_newline>.
+    {
+        var out: std.ArrayList(u32) = .empty;
+        defer out.deinit(a);
+        var items: std.ArrayList(Span) = .empty;
+        defer items.deinit(a);
+        const rows = try expandImage(a, &out, &items, &cfg, &tok, low_img, img_tok);
+        try testing.expectEqual(@as(usize, 169), rows);
+        try testing.expectEqual(@as(usize, 171), out.items.len);
+        try testing.expectEqual(@as(usize, 1), items.items.len);
+        try testing.expectEqual(@as(usize, 169), items.items[0].rows);
+        try testing.expectEqual(@as(usize, 0), std.mem.count(u32, out.items, &.{128003}));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u32, out.items, &.{128000}));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u32, out.items, &.{128002}));
+    }
+    // detail: "high" and "auto" -> 8 crops + 1 overview = 9 spans (817 rows).
+    for ([_]chat.ImageData{ high_img, auto_img }) |im| {
+        var out: std.ArrayList(u32) = .empty;
+        defer out.deinit(a);
+        var items: std.ArrayList(Span) = .empty;
+        defer items.deinit(a);
+        const rows = try expandImage(a, &out, &items, &cfg, &tok, im, img_tok);
+        try testing.expectEqual(@as(usize, 8 * 81 + 169), rows);
+        try testing.expectEqual(@as(usize, 9), items.items.len);
+        try testing.expectEqual(@as(usize, 8), std.mem.count(u32, out.items, &.{128003}));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u32, out.items, &.{128004}));
+    }
+
+    // buildTilesRgbWithDetail: tiny 56x28 -> low emits 1 overview tile, high emits 2 crops + 1 overview = 3 tiles.
+    var tiny_cfg = testConfig();
+    tiny_cfg.step5.?.vision_config.?.image_size = 56;
+    const tiny_vp = preproc(&tiny_cfg);
+    const rgb = try a.alloc(u8, 56 * 28 * 3);
+    defer a.free(rgb);
+    @memset(rgb, 128);
+    const low_tiles = try buildTilesRgbWithDetail(a, rgb, 28, 56, tiny_vp, .low);
+    defer freeTilesRgb(a, low_tiles);
+    try testing.expectEqual(@as(usize, 1), low_tiles.len);
+    try testing.expectEqual(@as(u32, 56), low_tiles[0].width);
+    const high_tiles = try buildTilesRgbWithDetail(a, rgb, 28, 56, tiny_vp, .high);
+    defer freeTilesRgb(a, high_tiles);
+    try testing.expectEqual(@as(usize, 3), high_tiles.len);
+}
+
+test "step5 media: videoResize, normalizeChw, and expandVideo emit overview-only 169-token frames" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const cfg = testConfig();
+    const vp = preproc(&cfg);
+
+    const rs = videoResize(vp, 3, 1080, 1920, vp.patch * vp.merge) orelse return error.MissingVideoResize;
+    try testing.expectEqual(@as(u32, 728), rs.w);
+    try testing.expectEqual(@as(u32, 728), rs.h);
+    try testing.expect(videoResize(vp, 0, 1080, 1920, vp.patch * vp.merge) == null);
+
+    // normalizeChw matches decodeImageChecked byte-for-byte on a tiny 28x28 overview geometry.
+    var tiny_cfg = testConfig();
+    tiny_cfg.step5.?.vision_config.?.image_size = 28;
+    const tiny_vp = preproc(&tiny_cfg);
+    var rgb: [16 * 12 * 3]u8 = undefined;
+    for (&rgb, 0..) |*b, i| b.* = @truncate(i *% 37 +% 11);
+    const decoded = try decodeImageChecked(a, &rgb, 12, 16, tiny_vp);
+    defer a.free(decoded.pixels);
+    const chw = try a.alloc(f32, 3 * 28 * 28);
+    defer a.free(chw);
+    try normalizeChw(a, tiny_vp, chw, &rgb, 12, 16, 28, 28, 3);
+    try testing.expectEqualSlices(u8, decoded.pixels, std.mem.sliceAsBytes(chw));
+
+    // expandVideo wraps each of 3 frames in <im_start> + 169*<im_patch> + <im_end> (no <patch_start>).
+    var tok = tokenizer_mod.Tokenizer.initEmpty(a);
+    defer tok.deinit();
+    for ([_]struct { []const u8, u32 }{
+        .{ "<im_start>", 128000 },
+        .{ "<im_patch>", 128001 },
+        .{ "<im_end>", 128002 },
+    }) |sp| {
+        const key = try a.dupe(u8, sp[0]);
+        errdefer a.free(key);
+        try tok.special_tokens.ensureUnusedCapacity(1);
+        tok.special_tokens.putAssumeCapacity(key, sp[1]);
+    }
+    var out: std.ArrayList(u32) = .empty;
+    defer out.deinit(a);
+    const vid: chat.VideoData = .{ .pixels = &.{}, .grid_t = 3, .grid_h = 52, .grid_w = 52 };
+    try expandVideo(a, &out, &cfg, &tok, vid, 3 * 169);
+    try testing.expectEqual(@as(usize, 3 * (1 + 169 + 1)), out.items.len);
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u32, out.items, &.{128000}));
+    try testing.expectEqual(@as(usize, 3 * 169), std.mem.count(u32, out.items, &.{128001}));
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u32, out.items, &.{128002}));
+    try testing.expectEqual(@as(u32, 128000), out.items[0]);
+    try testing.expectEqual(@as(u32, 128002), out.items[170]);
+    try testing.expectEqual(@as(u32, 128000), out.items[171]);
+    try testing.expectEqual(@as(u32, 128002), out.items[341]);
+}
+
+test "step5 media: Tower.forwardVideo and frame-by-frame step5_encode_plan.run produce matching video embeddings" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const v: @import("step5_config.zig").VisionConfig = .{
+        .image_size = 16,
+        .patch_size = 4,
+        .width = 32,
+        .layers = 1,
+        .heads = 2,
+        .mlp_inter = 64,
+        .ls_init_value = 0.1,
+        .out_hidden = 32,
+    };
+
+    const was = mlx.engine.enabled;
+    const was_own = mlx.engine.own_weights;
+    defer {
+        mlx.engine.enabled = was;
+        mlx.engine.own_weights = was_own;
+    }
+    mlx.engine.enabled = true;
+    mlx.engine.own_weights = true;
+    defer {
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+    const scope = mlx.engine.enter(mlx.engine.stream());
+    defer scope.end();
+
+    const putBf16 = struct {
+        fn put(w: *model_weights.Weights, name: []const u8, shape: []const c_int, seed: u32) !void {
+            var total: usize = 1;
+            for (shape) |d| total *= @intCast(d);
+            const buf = try w.allocator.alloc(f32, total);
+            defer w.allocator.free(buf);
+            for (buf, 0..) |*x, i| x.* = @as(f32, @floatFromInt((i *% 17 +% seed) % 31)) * 0.02 - 0.3;
+            const f32_arr = try mlx.newData(buf.ptr, shape, .float32);
+            defer _ = mlx.mlx_array_free(f32_arr);
+            var o: Ops = .{ .s = mlx.engine.stream() };
+            defer o.deinit();
+            const bf = try o.result(try o.cast(f32_arr, .bfloat16));
+            errdefer _ = mlx.mlx_array_free(bf);
+            try mlx.check(mlx.mlx_array_eval(bf));
+            try w.map.ensureUnusedCapacity(1);
+            const key = try w.allocator.dupe(u8, name);
+            w.map.putAssumeCapacity(key, bf);
+        }
+    }.put;
+
+    var w = model_weights.Weights.init(a);
+    defer w.deinit();
+    const d: c_int = @intCast(v.width);
+    const mlp: c_int = @intCast(v.mlp_inter);
+    const base_n: c_int = @intCast(v.baseGrid() * v.baseGrid());
+    try putBf16(&w, "vision_model.conv1.weight", &.{ d, 3 * 4 * 4 }, 1);
+    try putBf16(&w, "vision_model.positional_embedding", &.{ base_n, d }, 2);
+    try putBf16(&w, "vision_model.ln_pre.weight", &.{d}, 3);
+    try putBf16(&w, "vision_model.ln_pre.bias", &.{d}, 4);
+    try putBf16(&w, "vision_model.transformer.resblocks.0.ln_1.weight", &.{d}, 5);
+    try putBf16(&w, "vision_model.transformer.resblocks.0.ln_1.bias", &.{d}, 6);
+    try putBf16(&w, "vision_model.transformer.resblocks.0.attn.in_proj_weight", &.{ 3 * d, d }, 7);
+    try putBf16(&w, "vision_model.transformer.resblocks.0.attn.in_proj_bias", &.{3 * d}, 8);
+    try putBf16(&w, "vision_model.transformer.resblocks.0.attn.out_proj.weight", &.{ d, d }, 9);
+    try putBf16(&w, "vision_model.transformer.resblocks.0.attn.out_proj.bias", &.{d}, 10);
+    try putBf16(&w, "vision_model.transformer.resblocks.0.ls_1.gamma", &.{d}, 11);
+    try putBf16(&w, "vision_model.transformer.resblocks.0.ln_2.weight", &.{d}, 12);
+    try putBf16(&w, "vision_model.transformer.resblocks.0.ln_2.bias", &.{d}, 13);
+    try putBf16(&w, "vision_model.transformer.resblocks.0.mlp.c_fc.weight", &.{ mlp, d }, 14);
+    try putBf16(&w, "vision_model.transformer.resblocks.0.mlp.c_fc.bias", &.{mlp}, 15);
+    try putBf16(&w, "vision_model.transformer.resblocks.0.mlp.c_proj.weight", &.{ d, mlp }, 16);
+    try putBf16(&w, "vision_model.transformer.resblocks.0.mlp.c_proj.bias", &.{d}, 17);
+    try putBf16(&w, "vision_model.transformer.resblocks.0.ls_2.gamma", &.{d}, 18);
+    try putBf16(&w, "vision_model.vit_downsampler1.weight", &.{ 2 * d, d * 9 }, 19);
+    try putBf16(&w, "vision_model.vit_downsampler1.bias", &.{2 * d}, 20);
+    try putBf16(&w, "vision_model.vit_downsampler2.weight", &.{ 4 * d, 2 * d * 9 }, 21);
+    try putBf16(&w, "vision_model.vit_downsampler2.bias", &.{4 * d}, 22);
+    try putBf16(&w, "vit_large_projector.weight", &.{ @intCast(v.out_hidden), 4 * d }, 23);
+
+    var tower = Tower{
+        .tower = try step5_vision.Tower.init(a, v, &w),
+        .out_hidden = v.out_hidden,
+    };
+    defer tower.deinit();
+
+    const grid_t: u32 = 3;
+    const g: u32 = v.baseGrid(); // 4
+    const rows_per_frame = step5_vision.Tower.rowsOf(g, g); // 1
+    const frame_floats: usize = 3 * 16 * 16;
+    const host = try a.alloc(f32, grid_t * frame_floats);
+    defer a.free(host);
+    for (host, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 29)) * 0.05 - 0.7;
+
+    // 1. Direct Tower.forwardVideo on [grid_t, 3, 16, 16] -> [1, grid_t * rows_per_frame, out_hidden].
+    const pv = try mlx.newData(host.ptr, &[_]c_int{ @intCast(grid_t), 3, 16, 16 }, .float32);
+    defer _ = mlx.mlx_array_free(pv);
+    const batched = try tower.forwardVideo(pv, grid_t, g, g);
+    defer _ = mlx.mlx_array_free(batched);
+    const bsh = mlx.getShape(batched);
+    try testing.expectEqual(@as(usize, 3), bsh.len);
+    try testing.expectEqual(@as(c_int, 1), bsh[0]);
+    try testing.expectEqual(@as(c_int, @intCast(grid_t * rows_per_frame)), bsh[1]);
+    try testing.expectEqual(@as(c_int, @intCast(v.out_hidden)), bsh[2]);
+
+    // 2. Frame-by-frame step5_encode_plan.run into makeMedia(grid_t * rows_per_frame) (serving EncodeRun path).
+    var media = try tower.makeMedia(grid_t * rows_per_frame);
+    defer _ = mlx.mlx_array_free(media);
+    const bytes = std.mem.sliceAsBytes(host);
+    const frame_bytes = frame_floats * @sizeOf(f32);
+    for (0..grid_t) |fi| {
+        try step5_encode_plan.run(null, &tower.tower, &media, fi * rows_per_frame, bytes[fi * frame_bytes ..][0..frame_bytes], g, g);
+    }
+
+    // Compare batched forwardVideo vs frame-by-frame Media buffer in FP32.
+    var o: Ops = .{ .s = mlx.engine.stream() };
+    defer o.deinit();
+    const b_f32 = try o.result(try o.cast(batched, .float32));
+    defer _ = mlx.mlx_array_free(b_f32);
+    const m_f32 = try o.result(try o.cast(media, .float32));
+    defer _ = mlx.mlx_array_free(m_f32);
+    try mlx.check(mlx.mlx_array_eval(b_f32));
+    try mlx.check(mlx.mlx_array_eval(m_f32));
+    const n_elems: usize = grid_t * rows_per_frame * v.out_hidden;
+    const b_slice = (mlx.mlx_array_data_float32(b_f32) orelse return error.MissingData)[0..n_elems];
+    const m_slice = (mlx.mlx_array_data_float32(m_f32) orelse return error.MissingData)[0..n_elems];
+    for (b_slice, m_slice) |bv, mv| {
+        try testing.expectApproxEqAbs(bv, mv, 1e-3);
     }
 }
