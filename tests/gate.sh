@@ -28,8 +28,11 @@
 # this gate; one a stopped gate left is removed, and the gate says so.
 # Every zig build keeps its local cache in <gate dir>/zig-cache, so a fresh worktree is not a cold build; after a
 # toolchain or SDK change remove it (configure-time output is cached).
-# The worktree borrows this checkout's .zig-toolchain, lib/mlx, and lib/mlx-src/mlx (symlinks). SUSHI_GATE_PYTHON names
-# the python3 the hermetic guards run with (default: python3 on PATH); it must have PyYAML, since the guards fail on its skip.
+# The worktree borrows this checkout's .zig-toolchain, lib/mlx (after verifying lib/mlx/.version matches the gated
+# commit's submodule pins), and lib/mlx-src/mlx (symlinks). Inherited SUSHI_TEST_* env vars are scrubbed before running
+# the suite (SUSHI_GATE_* vars are preserved); SUSHI_GATE_MIN_TESTS (default 1000) sets the minimum passed-test floor.
+# SUSHI_GATE_PYTHON names the python3 the hermetic guards run with (default: python3 on PATH); it must have PyYAML,
+# since the guards fail on its skip.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -82,6 +85,51 @@ fi
 for d in .zig-toolchain lib/mlx; do
   [ -e "$ROOT/$d" ] || die "refused: $ROOT/$d is missing; the gate's worktree borrows it"
 done
+MIN_TESTS="${SUSHI_GATE_MIN_TESTS:-1000}"
+[[ "$MIN_TESTS" =~ ^[1-9][0-9]*$ ]] || die "refused: SUSHI_GATE_MIN_TESTS=$MIN_TESTS is not a positive integer"
+
+# Verify the borrowed $ROOT/lib/mlx/.version matches the gated commit's submodule SHAs (git ls-tree)
+# so a gate never runs against a stale lib/mlx stage.
+verify_mlx_version() {
+  local version_file="$ROOT/lib/mlx/.version"
+  local stamp="" pair sub key pin have tok
+  for pair in "lib/mlx-src:mlx" "lib/mlxc-src:mlxc"; do
+    sub="${pair%%:*}"
+    key="${pair#*:}"
+    pin="$(git -C "$ROOT" ls-tree "$SHA" -- "$sub" | awk '$1 == "160000" {print $3}')"
+    [ -n "$pin" ] || continue
+    if [ -z "$stamp" ]; then
+      [ -f "$version_file" ] \
+        || die "refused: $version_file is missing (commit $SHA pins $sub at ${pin:0:12}); rebuild with scripts/build-mlx.sh"
+      stamp="$(cat "$version_file")"
+    fi
+    have=""
+    for tok in $stamp; do
+      case "$tok" in
+        "${key}="*) have="${tok#*=}" ;;
+      esac
+    done
+    [ -n "$have" ] \
+      || die "refused: $version_file has no ${key}= entry (commit $SHA pins $sub at ${pin:0:12}); rebuild with scripts/build-mlx.sh"
+    if ! [[ "$have" =~ ^[0-9a-fA-F]{12,40}$ ]] || [[ "$pin" != "$have"* ]]; then
+      die "refused: $version_file has ${key}=$have, but commit $SHA pins $sub at ${pin:0:12}; rebuild with scripts/build-mlx.sh"
+    fi
+  done
+}
+verify_mlx_version
+
+# Scrub inherited SUSHI_TEST_* env vars (e.g. SUSHI_TEST_SHARD, SUSHI_TEST_FILTER, SUSHI_TEST_SELECT,
+# SUSHI_TEST_NO_GPU) so a caller's test subsetting never turns the gate into a partial run.
+# Intentional SUSHI_GATE_* vars are preserved.
+SCRUBBED_TEST_ENVS=()
+for _v in $(compgen -e SUSHI_TEST_ || true); do
+  SCRUBBED_TEST_ENVS+=("$_v")
+  unset "$_v"
+done
+unset _v
+if [ "${#SCRUBBED_TEST_ENVS[@]}" -gt 0 ]; then
+  echo "gate: scrubbed inherited test env: ${SCRUBBED_TEST_ENVS[*]}"
+fi
 PY="$(command -v "${SUSHI_GATE_PYTHON:-python3}" || true)"
 [ -n "$PY" ] || die "refused: no python3 '${SUSHI_GATE_PYTHON:-python3}' to run the hermetic guards with"
 "$PY" -c 'import yaml' 2> /dev/null \
@@ -274,8 +322,8 @@ join_guards
 SUMMARY_LINE="$(grep '^Build Summary:' "$LOGS/test.log" | tail -n 1)" || die "the test step printed no Build Summary: $LOGS/test.log"
 mkdir -p "$GATE_DIR"
 GATE_REUSED_FROM="${PRIOR_LOGS:+$PRIOR}" GATE_REUSED="${REUSED[*]:-}" GATE_SHA="$SHA" GATE_REF="$REF" GATE_ZIG="$(zig version)" GATE_SUMMARY="$SUMMARY_LINE" GATE_STEPS="$STEP_SECONDS" \
-  GATE_TIMES="$TEST_LOG" GATE_FIXTURES="$SUSHI_FIXTURE_ENVS" GATE_OUT="$GATE_DIR/$SHA.json" "$PY" -I - << 'EOF'
-import datetime, json, os, re
+  GATE_TIMES="$TEST_LOG" GATE_FIXTURES="$SUSHI_FIXTURE_ENVS" GATE_MIN_TESTS="$MIN_TESTS" GATE_OUT="$GATE_DIR/$SHA.json" "$PY" -I - << 'EOF'
+import datetime, json, os, re, sys
 
 env = os.environ
 line = env["GATE_SUMMARY"]
@@ -304,6 +352,17 @@ build["tests_passed"], build["tests_total"] = tally["PASS"], len(times)
 for kind, key in (("skipped", "SKIP"), ("failed", "FAIL")):
     if tally[key]:
         build[kind] = tally[key]
+
+if tally["FAIL"] > 0:
+    sys.exit(
+        f"gate.sh: refused: {tally['FAIL']} failed test(s) in {env['GATE_TIMES']}; no record written"
+    )
+min_tests = int(env["GATE_MIN_TESTS"])
+if build["tests_passed"] < min_tests:
+    sys.exit(
+        f"gate.sh: refused: only {build['tests_passed']} tests passed ({build['tests_total']} total), "
+        f"below minimum floor {min_tests} (SUSHI_GATE_MIN_TESTS); no record written"
+    )
 
 finished = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 counts = f"{build['tests_passed']}/{build['tests_total']} tests passed"

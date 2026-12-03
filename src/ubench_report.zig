@@ -315,12 +315,14 @@ pub fn stats(vals: []const f64) Stats {
     return .{ .median = med, .min = sorted[0], .max = sorted[n - 1] };
 }
 
-/// The arm order of one round: a rotation by the round number, reversed on odd rounds, so no arm
-/// always runs first, last or straight after the same neighbour.
+/// The arm order of one round: a rotation by the round number, reversed on odd rounds for 3+ arms
+/// (for 2 arms, rotation alone alternates `[0, 1]` and `[1, 0]`; reversing would cancel it), so no
+/// arm always runs first, last or straight after the same neighbour.
 pub fn armOrder(round: usize, out: []usize) void {
     const n = out.len;
+    if (n == 0) return;
     for (out, 0..) |*o, i| o.* = (i + round) % n;
-    if (round % 2 == 1) std.mem.reverse(usize, out);
+    if (n > 2 and round % 2 == 1) std.mem.reverse(usize, out);
 }
 
 // ── The result ──────────────────────────────────────────────────────────
@@ -759,6 +761,22 @@ test "ubench stats: median, min and max, and the arm order of each round" {
     }
 }
 
+test "ubench armOrder: 2-arm microbenches alternate across rounds" {
+    const want2 = [_][2]usize{ .{ 0, 1 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 0 } };
+    for (want2, 0..) |w, round| {
+        var got: [2]usize = undefined;
+        armOrder(round, &got);
+        try testing.expectEqualSlices(usize, &w, &got);
+    }
+    var one: [1]usize = undefined;
+    for (0..4) |round| {
+        armOrder(round, &one);
+        try testing.expectEqualSlices(usize, &.{0}, &one);
+    }
+    var empty: [0]usize = .{};
+    armOrder(0, &empty);
+}
+
 const SampleCtx = struct {
     seen: *std.ArrayList(usize),
     a: std.mem.Allocator,
@@ -788,7 +806,7 @@ test "ubench run: every arm is warmed once, then sampled in the rotated order ea
     var seen: std.ArrayList(usize) = .empty;
     var run: Run = .{ .a = a, .plan = .{ .bench = &fake_registry[0], .arms = &.{ 0, 1 }, .ref = 0, .rungs = &.{}, .opts = &.{} }, .rounds = 3, .steps_override = null, .pack = null, .cancel = &cancel };
     try run.interleave("rows 1", SampleCtx{ .seen = &seen, .a = a }, sampleArm);
-    try testing.expectEqualSlices(usize, &.{ 0, 1, 0, 1, 0, 1, 0, 1 }, seen.items);
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 0, 1, 1, 0, 0, 1 }, seen.items);
     try testing.expectEqual(@as(f64, 2000), run.lastMedianNs("b"));
     cancel.store(true, .release);
     try testing.expectError(error.Interrupted, run.interleave("rows 4", SampleCtx{ .seen = &seen, .a = a }, sampleArm));
