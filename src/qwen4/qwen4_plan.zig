@@ -1127,7 +1127,8 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         }
     } else {
         const deep = reach -| 1;
-        if (@import("qwen4_sched.zig").batches(cfg)) {
+        const loop_active = if (xfm.arch_state.qwen4.loop) |lp| lp.isActive() else false;
+        if (@import("qwen4_sched.zig").batches(cfg) and !loop_active) {
             const batch_n: usize = @min(@max(@as(usize, cfg.max_concurrent), 2), MAX_BATCH_ROWS);
             try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode_padded, .rows = 1, .batch_n = batch_n, .n = deep });
             probes += 1;
@@ -1651,6 +1652,7 @@ pub fn envelopeKeyFor(
 ) [32]u8 {
     const cfg = &xfm.config;
     const has_mtp = xfm.arch_state.qwen4.mtp != null;
+    const loop_active = if (xfm.arch_state.qwen4.loop) |lp| lp.isActive() else false;
     const final_span: usize = @max(
         @as(usize, prefill_plan.final_span_rows),
         @as(usize, @import("../sampler_draw.zig").max_rows) * 2 + 1,
@@ -1664,7 +1666,7 @@ pub fn envelopeKeyFor(
         .mtp_head_kv = if (has_mtp) qwen4_common.qwen4MtpHeadKvConfig(kv) else KVQuantConfig.dense,
         .has_mtp = has_mtp,
         .max_concurrent = cfg.max_concurrent,
-        .sched_batches = @import("qwen4_sched.zig").batches(cfg),
+        .sched_batches = @import("qwen4_sched.zig").batches(cfg) and !loop_active,
         .has_vision = cfg.qwen_vision,
         .has_encode = tower != null,
         .vision_quantized = if (tower) |t| (t.merger_fc1_q != null) else false,
@@ -1723,7 +1725,7 @@ pub fn envelopeKeyFor(
         .num_experts_per_tok = cfg.num_experts_per_tok,
         .partial_rotary_bits = @bitCast(cfg.partial_rotary_factor),
         .layer_types_hash = layerTypesHash(xfm),
-        .loop_active = if (xfm.arch_state.qwen4.loop) |lp| lp.isActive() else false,
+        .loop_active = loop_active,
         .loop_depth = if (xfm.arch_state.qwen4.loop) |lp| lp.depth else 1,
         .loop_cd_armed = if (xfm.arch_state.qwen4.loop) |lp| (lp.cd_omega != 0.0 and lp.depth >= 2) else false,
         .loop_cd_ref = if (xfm.arch_state.qwen4.loop) |lp| @backingInt(lp.cd_ref) else 0,
