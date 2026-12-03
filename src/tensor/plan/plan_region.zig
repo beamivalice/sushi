@@ -150,9 +150,24 @@ pub const Fit = struct {
     }
 
     /// Undoes a `take` or `takePreferColdBand` of `[at, at + len)` made from state `prev`: gives the bytes back
-    /// and restores scalar state while keeping any grown list capacities intact.
+    /// to the exact region (`cold` + primary shadow if diverted, or primary-only otherwise — never matching an
+    /// unrelated live cold-band shadow at the same offset) and restores scalar state keeping list capacities intact.
     pub fn untake(f: *Fit, gpa: std.mem.Allocator, at: u64, len: u64, mark: u64, prev: Fit) void {
-        f.give(gpa, at, at + len, mark) catch {};
+        if (f.cold.shadows.items.len > prev.cold.shadows.items.len) {
+            const sh = f.cold.shadows.pop().?;
+            const d_lo = f.cold.cap - (sh.band_at + sh.len);
+            const d_hi = f.cold.cap - sh.band_at;
+            if (f.cold.gaps.ensureUnusedCapacity(gpa, 1)) |_| {
+                giveCore(&f.cold.gaps, &f.cold.top, &f.cold.top_mark, &f.cold.top_mark_lo, &f.cold.top_mark_hi, d_lo, d_hi, mark);
+            } else |_| {}
+            if (f.gaps.ensureUnusedCapacity(gpa, 1)) |_| {
+                giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, sh.pri_at, sh.pri_at + sh.len, sh.pri_mark);
+            } else |_| {}
+        } else {
+            if (f.gaps.ensureUnusedCapacity(gpa, 1)) |_| {
+                giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, at, at + len, mark);
+            } else |_| {}
+        }
         const gaps = f.gaps;
         const cold_gaps = f.cold.gaps;
         const shadows = f.cold.shadows;
@@ -195,7 +210,7 @@ pub const Fit = struct {
         // 1. Lowest cold gap (`mark < hot_mark`) inside the cold band: zero intra-pass barrier.
         var best_hot_i: ?usize = null;
         for (c.gaps.items, 0..) |*g, i| {
-            if (g.hi - g.lo < len) continue;
+            if (g.hi - g.lo < len or g.lo + len > max_band) continue;
             if (g.mark < hot_mark) {
                 const at = g.lo;
                 const mark = g.mark;
@@ -1582,4 +1597,65 @@ test "region: N392-01 randomized narrow placement parity across adversarial size
             try testing.expectEqual(@as(u64, 0), f.cold.top);
         }
     }
+}
+
+test "region: Fit.untake on overflowing primary never destroys a live cold-band shadow at the same offset" {
+    const gpa = testing.allocator;
+    const cap: u64 = 4096;
+    const band_limit: u64 = 512;
+    const small_limit: u64 = 512;
+    const hot: u64 = 10;
+
+    var f: Fit = .{};
+    defer f.deinit(gpa);
+
+    // 1. Live primary A = [0, 3072), then B = [3072, 3584) freed hot.
+    const a_blk = try f.takePreferColdBand(gpa, 3072, hot, cap, small_limit, band_limit);
+    const b_blk = try f.takePreferColdBand(gpa, 512, hot, cap, small_limit, band_limit);
+    try testing.expectEqual(@as(u64, 0), a_blk.at);
+    try testing.expectEqual(@as(u64, 3072), b_blk.at);
+    try f.give(gpa, b_blk.at, b_blk.at + 512, hot + 5);
+
+    // 2. Small hot ask S reserves primary shadow [3072, 3584) and diverts to cold band [3584, 4096).
+    const s_blk = try f.takePreferColdBand(gpa, 512, hot, cap, small_limit, band_limit);
+    try testing.expectEqual(@as(u64, 3584), s_blk.at);
+    try testing.expectEqual(@as(u64, 0), s_blk.mark);
+    try testing.expectEqual(@as(usize, 1), f.cold.shadows.items.len);
+    try testing.expectEqual(@as(u64, 4096), f.narrowHigh());
+
+    // 3. Unplanned overflowing primary ask X lands at [3584, 4096) (same offset as live S!) with narrowHigh() = 4608 > cap.
+    const prev = f;
+    const x_blk = try f.takePreferColdBand(gpa, 512, hot, cap, small_limit, band_limit);
+    try testing.expectEqual(@as(u64, 3584), x_blk.at);
+    try testing.expect(f.narrowHigh() > cap);
+
+    // 4. untake(X) must undo ONLY primary X without touching live S's shadow or inserting a bogus primary gap.
+    f.untake(gpa, x_blk.at, 512, x_blk.mark, prev);
+    try testing.expectEqual(@as(usize, 1), f.cold.shadows.items.len);
+    try testing.expectEqual(@as(usize, 0), f.gaps.items.len);
+    try testing.expectEqual(@as(u64, 3584), f.top);
+    try testing.expectEqual(@as(u64, 512), f.cold.top);
+    try testing.expectEqual(@as(u64, 4096), f.narrowHigh());
+
+    // 5. Freeing live S afterwards cleanly releases both cold band and primary shadow.
+    try f.give(gpa, s_blk.at, s_blk.at + 512, hot + 1);
+    try testing.expectEqual(@as(usize, 0), f.cold.shadows.items.len);
+    try testing.expectEqual(@as(usize, 0), f.gaps.items.len);
+    try testing.expectEqual(@as(u64, 3072), f.top);
+    try testing.expectEqual(@as(u64, 0), f.cold.top);
+
+    // 6. untake on a diverted cold-band allocation also rolls back both cold and primary cleanly.
+    const prev2 = f;
+    const s2 = try f.takePreferColdBand(gpa, 512, hot, cap, small_limit, band_limit);
+    try testing.expectEqual(@as(u64, 3584), s2.at);
+    try testing.expectEqual(@as(usize, 1), f.cold.shadows.items.len);
+    f.untake(gpa, s2.at, 512, s2.mark, prev2);
+    try testing.expectEqual(@as(usize, 0), f.cold.shadows.items.len);
+    try testing.expectEqual(@as(usize, 0), f.gaps.items.len);
+    try testing.expectEqual(@as(u64, 3072), f.top);
+    try testing.expectEqual(@as(u64, 0), f.cold.top);
+
+    try f.give(gpa, a_blk.at, a_blk.at + 3072, hot + 2);
+    try testing.expectEqual(@as(u64, 0), f.top);
+    try testing.expectEqual(@as(usize, 0), f.gaps.items.len);
 }

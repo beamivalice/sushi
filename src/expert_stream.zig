@@ -2728,6 +2728,10 @@ pub const Engine = struct {
             layer.aliased = false;
             layer.borrowed = false;
             layer.spec_dirty = true;
+            if (entry.was_borrowed and layer.resident_map.ctx != null) {
+                _ = mlx.mlx_array_free(layer.resident_map);
+                layer.resident_map = .{ .ctx = null };
+            }
             if (!entry.was_borrowed and layer.saved.len != 0) {
                 self.allocator.free(layer.saved);
                 layer.saved = &.{};
@@ -2741,6 +2745,10 @@ pub const Engine = struct {
                 self.allocator.free(layer.saved);
                 layer.saved = &.{};
             }
+            if (layer.borrowed and layer.resident_map.ctx != null) {
+                _ = mlx.mlx_array_free(layer.resident_map);
+                layer.resident_map = .{ .ctx = null };
+            }
             layer.aliased = false;
             layer.borrowed = false;
         }
@@ -2750,6 +2758,7 @@ pub const Engine = struct {
         for (entries.items) |entry| {
             if (!entry.was_borrowed) continue;
             const layer = &self.layers[entry.layer_index];
+            var refilled = true;
             if (layer.saved.len != 0) {
                 const stats = layer.stats;
                 defer layer.stats = stats;
@@ -2757,12 +2766,13 @@ pub const Engine = struct {
                     var prepared = prepared_val;
                     prepared.deinit();
                 } else |e| {
+                    refilled = false;
                     log.warn("[expert-stream] layer {d} warm refill after unaliasToOwnedPools failed ({s}); experts will load on demand\n", .{ entry.layer_index, @errorName(e) });
                 }
                 self.allocator.free(layer.saved);
                 layer.saved = &.{};
             }
-            if (self.plan.resident) {
+            if (self.plan.resident and refilled) {
                 self.buildResidentMap(entry.layer_index) catch |e| {
                     log.warn("[expert-stream] layer {d} resident map rebuild after unaliasToOwnedPools failed ({s})\n", .{ entry.layer_index, @errorName(e) });
                 };
@@ -5306,6 +5316,42 @@ test "expert stream unaliasToOwnedPools migrates warm and borrowed aliased layer
             if (!failing.has_induced_failure) break;
         }
         try t.expect(k > 0);
+    }
+
+    // 4. Borrowed layer with a pre-lease resident_map whose warm refill fails MUST clear resident_map so
+    //    residentRoute(li) returns null (loads on demand) instead of serving unpopulated owned slabs.
+    {
+        const tail_raw = try std.posix.mmap(
+            null,
+            @intCast(tail_bytes),
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+        defer std.posix.munmap(tail_raw);
+        const tail: []align(io_mod.align_bytes) u8 = @alignCast(tail_raw);
+
+        var fx: OneSlotPools = undefined;
+        try fx.open(t.allocator);
+        defer fx.close();
+        const eng = &fx.eng;
+        try t.expectEqual(@as(usize, 2), try eng.installAliasedLayers(1, tail));
+
+        // Simulate a resident layer that held a pre-lease resident_map, got borrowed, and whose refill fails.
+        var dummy: [1]i32 = .{0};
+        eng.plan.resident = true;
+        eng.layers[1].resident_map = try mlx.newData(&dummy, &.{1}, .int32);
+        eng.layers[1].grouped.?.resetCaches();
+        eng.layers[1].saved = try t.allocator.dupe(u16, &.{std.math.maxInt(u16)});
+        eng.layers[1].borrowed = true;
+
+        try eng.unaliasToOwnedPools();
+        try t.expect(!eng.layers[1].aliased);
+        try t.expect(!eng.layers[1].borrowed);
+        try t.expectEqual(@as(usize, 0), eng.layers[1].saved.len);
+        try t.expect(eng.layers[1].resident_map.ctx == null);
+        try t.expect(eng.residentRoute(1) == null);
     }
 }
 
