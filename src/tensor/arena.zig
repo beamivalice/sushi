@@ -707,7 +707,7 @@ pub const Manager = struct {
                 const small_limit = @min(@as(u64, 4 << 20), band_limit);
                 break :blk fit.takePreferColdBand(gpa, place_len, (sched.seq << 32) | 1, cap, small_limit, band_limit) catch return error.OutOfMemory;
             } else split.take(place_len);
-            const reach = if (narrow_mode) got.at + place_len else split.high();
+            const reach = if (narrow_mode) fit.narrowHigh() else split.high();
             if (reach > cap) {
                 fit.untake(gpa, got.at, place_len, got.mark, prev);
                 if (!ar.tail_leased and ar.layout.keep != null and reach <= std.mem.alignBackward(u64, ar.layout.g, ar.layout.alignment))
@@ -719,11 +719,21 @@ pub const Manager = struct {
             gap_mark = got.mark;
             after = @max(after, got.mark);
         }
-        errdefer if (!for_host) self.giveScratch(ar, at, place_len, after);
+        errdefer if (!for_host) self.giveScratch(ar, at, place_len, gap_mark);
         try ar.live.ensureUnusedCapacity(gpa, 1);
         const store = ar.spare.pop() orelse (gpa.create(Store) catch return error.OutOfMemory);
         errdefer ar.spare.append(gpa, store) catch gpa.destroy(store);
-        store.* = .{ .buffer = ar.buffer, .at = at, .ptr = ar.base + at, .len = len, .origin = .{ .arena = .{ .owner = ar.asHandle(), .at = at, .len = place_len, .host = for_host } } };
+        store.* = .{
+            .buffer = ar.buffer,
+            .at = at,
+            .ptr = ar.base + at,
+            .len = len,
+            .origin = .{ .arena = .{ .owner = ar.asHandle(), .at = at, .len = place_len, .host = for_host } },
+            // Seed with the prior tenant's gap mark so dropping an undispatched store never regresses the gap's
+            // ordering edge (or RDMA mark) back to 0.
+            .level_seq = gap_mark >> 32,
+            .level_hi = @truncate(gap_mark),
+        };
         const floor: u32 = @truncate(after);
         if (after >> 32 == sched.seq and floor > 0) {
             store.lev_seq = sched.seq;
@@ -925,4 +935,104 @@ test "arena: wide band refuses reach past aligned scratchCap without overlap or 
         );
         try t.expectEqual(WideRefusal{ .asked = 576, .room = 512, .host = false }, refused_wide.?);
     }
+}
+
+test "arena: dropping an undispatched scratch store preserves the prior tenant's gap mark (D5-02)" {
+    const t = std.testing;
+    const noopTakeBack = struct {
+        fn f() void {}
+    }.f;
+
+    var backing: [2048]u8 align(256) = @splat(0);
+    var stats: Stats = .{};
+    var refused_fill: pass_mod.RefusedFill = .{};
+    var profiler: pass_mod.KernelProfiler = .{};
+    var retired: std.ArrayList(*Store) = .empty;
+    defer retired.deinit(gpa);
+    var mapped_counters: storage.MappedCounters = .{};
+    var dev: metal.Device = undefined;
+    const env: ExecEnv = .{
+        .dev = &dev,
+        .stats = &stats,
+        .narrow_mode = false,
+        .pass_bounds = .{},
+        .phase = 0,
+        .rdma_cfg = null,
+        .use_input_coherent = false,
+        .rdma_cb_stride = 0,
+        .refused_fill = &refused_fill,
+        .counters = null,
+        .profiler = &profiler,
+        .retired = &retired,
+        .mapped_counters = &mapped_counters,
+        .take_back_fn = noopTakeBack,
+    };
+    var sched: Scheduler = .{};
+    sched.seq = 5;
+    var guards: GuardCheck = .{};
+    var guard_hits: u64 = 0;
+    var guard_skipped: u64 = 0;
+    var why: ?[]const u8 = null;
+    const ref: Refusal = .{ .why = &why };
+
+    var mgr: Manager = .{};
+    defer {
+        if (mgr.arena) |*ar| {
+            for (ar.live.items) |st| gpa.destroy(st);
+            ar.live.deinit(gpa);
+            for (ar.spare.items) |st| gpa.destroy(st);
+            ar.spare.deinit(gpa);
+            mgr.arena = null;
+        }
+        mgr.active_arena = null;
+        mgr.region.split.deinit(gpa);
+        mgr.region.split = .{};
+    }
+    mgr.arena = .{
+        .buffer = undefined,
+        .base = &backing,
+        .layout = .{ .g = 2048, .h = 0, .replicas = ring_replicas, .alignment = 256, .guard = 0 },
+        .holders = 1,
+    };
+
+    var refused_wide: ?WideRefusal = null;
+    try mgr.beginRegion(.wide, null, 0, false, false, &sched, null, &stats, &refused_wide, ref);
+
+    // 1. Store A occupies [0, 256), gets dispatched at (seq=5, lev=7), then frees.
+    const a = try mgr.arenaStore(256, false, false, &sched, env, &guards, null, &guard_hits, &guard_skipped, &refused_wide, ref);
+    try t.expectEqual(@as(usize, 0), a.at);
+    pass_mod.noteArenaLevel(a, 5, 7);
+    const a_orig = a.origin.arena;
+    mgr.dropArenaStore(a, a_orig.owner, a_orig.at, a_orig.len, a_orig.host, &sched, env, &guards);
+
+    // 2. Store B reuses [0, 256), inherits floor lev=7, and is dropped WITHOUT ever being dispatched.
+    const b = try mgr.arenaStore(256, false, false, &sched, env, &guards, null, &guard_hits, &guard_skipped, &refused_wide, ref);
+    try t.expectEqual(@as(usize, 0), b.at);
+    try t.expectEqual(@as(u64, 5), b.lev_seq);
+    try t.expectEqual(@as(u32, 7), b.lev_read);
+    try t.expectEqual(@as(u32, 7), b.lev_write);
+    try t.expectEqual(@as(u32, 7), b.lev_whole);
+    const b_orig = b.origin.arena;
+    mgr.dropArenaStore(b, b_orig.owner, b_orig.at, b_orig.len, b_orig.host, &sched, env, &guards);
+
+    // 3. Store C reuses [0, 256) and MUST still inherit A's floor (seq=5, lev=7), never regressed to 0.
+    const c = try mgr.arenaStore(256, false, false, &sched, env, &guards, null, &guard_hits, &guard_skipped, &refused_wide, ref);
+    try t.expectEqual(@as(usize, 0), c.at);
+    try t.expectEqual(@as(u64, 5), c.lev_seq);
+    try t.expectEqual(@as(u32, 7), c.lev_read);
+    try t.expectEqual(@as(u32, 7), c.lev_write);
+    try t.expectEqual(@as(u32, 7), c.lev_whole);
+    const c_orig = c.origin.arena;
+    mgr.dropArenaStore(c, c_orig.owner, c_orig.at, c_orig.len, c_orig.host, &sched, env, &guards);
+
+    // 4. Cold bytes dropped undispatched keep mark == 0 even when region.begin carries a non-zero level.
+    mgr.region.begin = (5 << 32) | 2;
+    const pin = try mgr.arenaStore(256, false, false, &sched, env, &guards, null, &guard_hits, &guard_skipped, &refused_wide, ref);
+    const cold = try mgr.arenaStore(256, false, false, &sched, env, &guards, null, &guard_hits, &guard_skipped, &refused_wide, ref);
+    try t.expectEqual(@as(usize, 256), cold.at);
+    try t.expectEqual(@as(u64, 0), pass_mod.markOf(cold));
+    const cold_orig = cold.origin.arena;
+    mgr.dropArenaStore(cold, cold_orig.owner, cold_orig.at, cold_orig.len, cold_orig.host, &sched, env, &guards);
+    const pin_orig = pin.origin.arena;
+    mgr.dropArenaStore(pin, pin_orig.owner, pin_orig.at, pin_orig.len, pin_orig.host, &sched, env, &guards);
 }

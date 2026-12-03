@@ -85,8 +85,11 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
         /// shared wide arena to grow it.
         var shared_tail_host: ?*Self = null;
 
-        fn unaliasSharedTail() void {
+        fn unaliasSharedTail() !void {
             const owner_eng = shared_tail_owner orelse return;
+            // Migrate the live owner back onto owned pool slabs BEFORE clearing shared-tail bookkeeping or unbinding
+            // the tail, so an OOM during owned-slab allocation leaves the owner cleanly aliased and untouched.
+            try owner_eng.unaliasToOwnedPools();
             shared_tail_owner = null;
             if (shared_tail_host) |owner_host| {
                 owner_host.alias_engine = null;
@@ -94,7 +97,6 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
                 owner_host.alias_bytes = 0;
                 shared_tail_host = null;
             }
-            owner_eng.releaseAliasedLayers();
             Core.arenaUnbindTail();
         }
 
@@ -270,7 +272,7 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
             };
             if (self.wide_baseline) |bw| {
                 if (bw.keep != null and (base_l.g > bw.g or base_l.h > bw.h)) {
-                    unaliasSharedTail();
+                    try unaliasSharedTail();
                 }
             }
             try Core.arenaFor(base_l);

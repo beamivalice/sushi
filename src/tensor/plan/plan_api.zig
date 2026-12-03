@@ -175,10 +175,10 @@ test "the driver explores every reachable arm across nested choices" {
         var c: u8 = 9;
         if (a == .routed) for (0..2) |_| {
             const route = choose(@src(), B, .cache);
-            b = @intFromEnum(route);
+            b = @backingInt(route);
             if (route == .spill) c = @intFromBool(choose(@src(), bool, false));
         };
-        try seen.put(t.allocator, .{ @intFromEnum(a), b, c }, {});
+        try seen.put(t.allocator, .{ @backingInt(a), b, c }, {});
         if (!try driver.next()) break;
     }
     for ([_][3]u8{ .{ 0, 9, 9 }, .{ 1, 0, 9 }, .{ 1, 1, 9 }, .{ 1, 2, 0 }, .{ 1, 2, 1 } }) |want| try t.expect(seen.contains(want));
@@ -388,9 +388,12 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
         layer_bytes: u64 = 0,
         aliased_count: usize = 0,
         borrowed: bool = false,
+        slabs_alive: bool = true,
         fail_install: bool = false,
+        fail_unalias: bool = false,
         install_zero: bool = false,
         release_layers_calls: u32 = 0,
+        unalias_to_owned_calls: u32 = 0,
 
         pub fn aliasPlan(self: *const @This(), borrow_from: u16, budget: ?u64) struct { total_bytes: u64 } {
             if (borrow_from >= self.layers.len) return .{ .total_bytes = 0 };
@@ -404,6 +407,8 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
             }
             if (self.install_zero) return 0;
             self.aliased_count = 1;
+            self.borrowed = false;
+            self.slabs_alive = true;
             return 1;
         }
         pub fn acquireAliasLease(self: *@This()) !void {
@@ -418,11 +423,27 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
             MockCore.tail_leased = false;
             self.borrowed = false;
         }
-        pub fn releaseAliasedLayers(self: *@This()) void {
-            self.release_layers_calls += 1;
+        /// Live co-resident unaliasing: returns lease, allocates owned pool slabs, restores warm layers (`borrowed = false`).
+        pub fn unaliasToOwnedPools(self: *@This()) !void {
+            if (self.fail_unalias) return error.OutOfMemory;
+            self.unalias_to_owned_calls += 1;
             MockCore.tail_leased = false;
             self.aliased_count = 0;
             self.borrowed = false;
+            self.slabs_alive = true;
+        }
+        /// Unload teardown only — matches real `expert_stream.zig:releaseAliasedLayers`: drops slabs and marks `borrowed = true`!
+        pub fn releaseAliasedLayers(self: *@This()) void {
+            self.release_layers_calls += 1;
+            MockCore.tail_leased = false;
+            if (self.aliased_count > 0) {
+                self.slabs_alive = false;
+                self.aliased_count = 0;
+                self.borrowed = true;
+            }
+        }
+        pub fn prepareDry(self: *const @This()) !void {
+            if (self.borrowed or !self.slabs_alive) return error.ExpertDryBorrowed;
         }
     };
 
@@ -766,6 +787,8 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
         }
         try t.expect(MockCore.tail_leased);
 
+        const rel_before = eng.release_layers_calls;
+        const unalias_before = eng.unalias_to_owned_calls;
         var grower: TestHost = .{};
         const g_n: region.Need = .{ .scratch = page, .host = page };
         const g_billed_before = grower.billedArenaBytes(g_n, bigger_wide, 256, 0);
@@ -781,6 +804,13 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
         try t.expect(!MockCore.tail_leased);
         try t.expect(MockCore.last_layout.?.keep == null);
         try t.expectEqual(@as(u32, 2), MockCore.holders);
+        // Live co-resident grow MUST migrate via unaliasToOwnedPools (NOT teardown releaseAliasedLayers),
+        // keeping Model 1's slabs alive and unborrowed so dry probes and serving continue cleanly.
+        try t.expectEqual(unalias_before + 1, eng.unalias_to_owned_calls);
+        try t.expectEqual(rel_before, eng.release_layers_calls);
+        try t.expect(!eng.borrowed);
+        try t.expect(eng.slabs_alive);
+        try eng.prepareDry();
 
         // Both models can now run wide and narrow executions cleanly without touching any tail lease.
         {
@@ -802,4 +832,63 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
         try t.expectEqual(@as(u64, 0), MockCore.wide_total_bytes);
         try t.expectEqual(@as(u64, 0), MockCore.narrow_total_bytes);
     }
+
+    // 15. N392-02 fault injection on co-resident wide grow:
+    //     (a) `unaliasToOwnedPools` OOM leaves Model 1 cleanly aliased with `tail_bound = true` and rolls back Model 2.
+    //     (b) `Core.arenaFor` OOM after `unaliasToOwnedPools` leaves Model 1 with healthy owned slabs (`borrowed = false`,
+    //         `slabs_alive = true`, `prepareDry()` ok) and its intact unaliased wide arena (`keep == null`).
+    {
+        var eng1: MockEngine = .{ .layer_bytes = page };
+        var model1: TestHost = .{};
+        defer model1.deinit();
+        try model1.mount(.{ .scratch = page, .host = page }, .{ .scratch = 8 * page, .host = 2 * page }, 256, 0, &eng1, .within_wide);
+        try t.expect(model1.aliased());
+        try t.expect(MockCore.tail_bound);
+        try eng1.prepareDry();
+
+        // (a) OOM in unaliasToOwnedPools: Model 1 stays aliased and bound; Model 2 rolls back narrow arena cleanly.
+        eng1.fail_unalias = true;
+        var model2: TestHost = .{};
+        try t.expectError(error.OutOfMemory, model2.mount(.{ .scratch = page, .host = page }, .{ .scratch = 16 * page, .host = 2 * page }, 256, 0, null, .within_wide));
+        eng1.fail_unalias = false;
+        try t.expect(!model2.has_arena);
+        try t.expect(model2.narrow_arena == null);
+        try t.expectEqual(@as(u32, 1), MockCore.narrow_live);
+        try t.expectEqual(@as(u32, 1), MockCore.holders);
+        try t.expect(model1.aliased());
+        try t.expect(MockCore.tail_bound);
+        try t.expect(!eng1.borrowed);
+        try t.expect(eng1.slabs_alive);
+        try eng1.prepareDry();
+
+        // (b) OOM in Core.arenaFor after unaliasToOwnedPools: Model 1 has migrated to live owned pools (never destroyed!).
+        MockCore.fail_arena_for = true;
+        try t.expectError(error.OutOfMemory, model2.mount(.{ .scratch = page, .host = page }, .{ .scratch = 16 * page, .host = 2 * page }, 256, 0, null, .within_wide));
+        MockCore.fail_arena_for = false;
+        try t.expect(!model2.has_arena);
+        try t.expect(model2.narrow_arena == null);
+        try t.expectEqual(@as(u32, 1), MockCore.narrow_live);
+        try t.expectEqual(@as(u32, 1), MockCore.holders);
+        try t.expect(!model1.aliased());
+        try t.expect(!MockCore.tail_bound);
+        try t.expect(MockCore.last_layout.?.keep == null);
+        try t.expect(!eng1.borrowed);
+        try t.expect(eng1.slabs_alive);
+        try eng1.prepareDry();
+        {
+            var n = try model1.beginNarrow();
+            defer n.deinit();
+            try n.finish();
+        }
+        {
+            var w = try model1.beginWide();
+            defer w.deinit();
+            try MockCore.wideAllocCheck(MockCore.last_layout.?.g);
+            try w.finish();
+        }
+    }
+    try t.expectEqual(@as(u32, 0), MockCore.holders);
+    try t.expectEqual(@as(u32, 0), MockCore.narrow_live);
+    try t.expectEqual(@as(u64, 0), MockCore.wide_total_bytes);
+    try t.expectEqual(@as(u64, 0), MockCore.narrow_total_bytes);
 }

@@ -89,38 +89,92 @@ pub fn withWideHeadroom(n: Need, alignment: u64) Need {
 pub const Gap = struct { lo: u64, hi: u64, mark: u64 = 0 };
 
 /// Scratch placement: gaps sorted by offset, none touching another or the top.
+/// In narrow mode (`takePreferColdBand`), small hot asks may divert into a mirrored top cold band
+/// `[cap - cold.high, cap)` while holding their exact first-fit shadow slot in `[0, high)`:
+/// primary placement stays bit-for-bit identical to dry `need()`, while `cold.high <= band_limit <= cap / 8`,
+/// guaranteeing `high + cold.high <= raw + cap / 8 <= (183 / 184) * cap < cap` on every trace sized by
+/// `need()` + `withNarrowHeadroom()`.
 pub const Fit = struct {
+    /// Live small allocation diverted from primary `[pri_at, pri_at + len)` to cold band `[band_at, band_at + len)`.
+    pub const Shadow = struct {
+        band_at: u64,
+        len: u64,
+        pri_at: u64,
+        pri_mark: u64,
+    };
+
+    /// Mirrored top cold band `[cap - high, cap)` indexed downward from `cap` (`d = cap - hi`).
+    pub const ColdBand = struct {
+        gaps: std.ArrayList(Gap) = .empty,
+        shadows: std.ArrayList(Shadow) = .empty,
+        cap: u64 = 0,
+        top: u64 = 0,
+        top_mark: u64 = 0,
+        top_mark_lo: u64 = 0,
+        top_mark_hi: u64 = 0,
+        high: u64 = 0,
+    };
+
     gaps: std.ArrayList(Gap) = .empty,
     top: u64 = 0,
     /// Highest mark of bytes the top came down over: any allocation overlapping `[top_mark_lo, top_mark_hi)`
-    /// carries `top_mark`, while untouched cold tail headroom in `[top, top_mark_lo)` remains cold (`0`).
+    /// carries `top_mark`, while untouched headroom in `[top, top_mark_lo)` remains cold (`0`).
     top_mark: u64 = 0,
     top_mark_lo: u64 = 0,
     top_mark_hi: u64 = 0,
-    cold_lo: u64 = std.math.maxInt(u64),
-    recycle_lo: u64 = 0,
-    untouch_lo: u64 = std.math.maxInt(u64),
     high: u64 = 0,
+    cold: ColdBand = .{},
 
     pub const Taken = struct { at: u64, mark: u64 };
 
     pub fn deinit(f: *Fit, gpa: std.mem.Allocator) void {
         f.gaps.deinit(gpa);
+        f.cold.gaps.deinit(gpa);
+        f.cold.shadows.deinit(gpa);
     }
 
-    /// Empties the placement, keeping the gap list's capacity.
+    /// Empties the placement, keeping the gap and shadow lists' capacities.
     pub fn reset(f: *Fit) void {
         var gaps = f.gaps;
+        var cold_gaps = f.cold.gaps;
+        var shadows = f.cold.shadows;
         gaps.clearRetainingCapacity();
-        f.* = .{ .gaps = gaps };
+        cold_gaps.clearRetainingCapacity();
+        shadows.clearRetainingCapacity();
+        f.* = .{ .gaps = gaps, .cold = .{ .gaps = cold_gaps, .shadows = shadows } };
     }
 
-    /// Undoes a `take` of `[at, at + len)` made from state `prev`: gives the bytes back and restores the rest.
+    /// Combined peak reach of primary `[0, high)` and mirrored cold band `[cap - cold.high, cap)`.
+    pub fn narrowHigh(f: *const Fit) u64 {
+        return f.high +| f.cold.high;
+    }
+
+    /// Undoes a `take` or `takePreferColdBand` of `[at, at + len)` made from state `prev`: gives the bytes back
+    /// to the exact region (`cold` + primary shadow if diverted, or primary-only otherwise — never matching an
+    /// unrelated live cold-band shadow at the same offset) and restores scalar state keeping list capacities intact.
     pub fn untake(f: *Fit, gpa: std.mem.Allocator, at: u64, len: u64, mark: u64, prev: Fit) void {
-        f.give(gpa, at, at + len, mark) catch {};
+        if (f.cold.shadows.items.len > prev.cold.shadows.items.len) {
+            const sh = f.cold.shadows.pop().?;
+            const d_lo = f.cold.cap - (sh.band_at + sh.len);
+            const d_hi = f.cold.cap - sh.band_at;
+            if (f.cold.gaps.ensureUnusedCapacity(gpa, 1)) |_| {
+                giveCore(&f.cold.gaps, &f.cold.top, &f.cold.top_mark, &f.cold.top_mark_lo, &f.cold.top_mark_hi, d_lo, d_hi, mark);
+            } else |_| {}
+            if (f.gaps.ensureUnusedCapacity(gpa, 1)) |_| {
+                giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, sh.pri_at, sh.pri_at + sh.len, sh.pri_mark);
+            } else |_| {}
+        } else {
+            if (f.gaps.ensureUnusedCapacity(gpa, 1)) |_| {
+                giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, at, at + len, mark);
+            } else |_| {}
+        }
         const gaps = f.gaps;
+        const cold_gaps = f.cold.gaps;
+        const shadows = f.cold.shadows;
         f.* = prev;
         f.gaps = gaps;
+        f.cold.gaps = cold_gaps;
+        f.cold.shadows = shadows;
     }
 
     /// Lowest gap that holds `len` (already aligned), or the top; returns placement offset and carried mark.
@@ -144,12 +198,108 @@ pub const Fit = struct {
         return .{ .at = at, .mark = mark };
     }
 
+    fn takeFromCold(
+        c: *ColdBand,
+        len: u64,
+        hot_mark: u64,
+        pri_mark: u64,
+        max_band: u64,
+    ) ?Taken {
+        if (len > max_band) return null;
+
+        // 1. Lowest cold gap (`mark < hot_mark`) inside the cold band: zero intra-pass barrier.
+        var best_hot_i: ?usize = null;
+        for (c.gaps.items, 0..) |*g, i| {
+            if (g.hi - g.lo < len or g.lo + len > max_band) continue;
+            if (g.mark < hot_mark) {
+                const at = g.lo;
+                const mark = g.mark;
+                if (g.hi - g.lo == len) _ = c.gaps.orderedRemove(i) else g.lo += len;
+                return .{ .at = at, .mark = mark };
+            }
+            if (g.mark < pri_mark and (best_hot_i == null or g.mark < c.gaps.items[best_hot_i.?].mark)) {
+                best_hot_i = i;
+            }
+        }
+
+        // 2. Untouched or cold bytes at the band's top (skipping past any hot `top_mark_hi` if room allows).
+        const top_hot = c.top < c.top_mark_hi and c.top_mark >= hot_mark;
+        if (!top_hot) {
+            if (c.top + len <= max_band) {
+                const at = c.top;
+                const hi = at + len;
+                const mark = if (c.top_mark > 0 and hi > c.top_mark_lo and at < c.top_mark_hi) c.top_mark else 0;
+                if (mark < pri_mark) {
+                    c.top = hi;
+                    if (c.top >= c.top_mark_hi) {
+                        c.top_mark = 0;
+                        c.top_mark_lo = 0;
+                        c.top_mark_hi = 0;
+                    }
+                    c.high = @max(c.high, c.top);
+                    return .{ .at = at, .mark = mark };
+                }
+            }
+        } else {
+            // 2a. Untouched cold pocket strictly below `top_mark_lo`.
+            if (c.top < c.top_mark_lo and c.top_mark_lo - c.top >= len and c.top + len <= max_band) {
+                const at = c.top;
+                c.top = at + len;
+                c.high = @max(c.high, c.top);
+                return .{ .at = at, .mark = 0 };
+            }
+            // 2b. Untouched cold tail strictly above `top_mark_hi`.
+            if (c.top_mark_hi + len <= max_band) {
+                if (c.top_mark_hi > c.top) {
+                    c.gaps.appendAssumeCapacity(.{ .lo = c.top, .hi = c.top_mark_hi, .mark = c.top_mark });
+                    c.top = c.top_mark_hi;
+                }
+                c.top_mark = 0;
+                c.top_mark_lo = 0;
+                c.top_mark_hi = 0;
+                const at = c.top;
+                c.top = at + len;
+                c.high = @max(c.high, c.top);
+                return .{ .at = at, .mark = 0 };
+            }
+        }
+
+        // 3. Oldest-mark recycling inside the cold band, strictly better than primary's `pri_mark`.
+        const top_fits = c.top + len <= max_band;
+        const top_mark_val: u64 = if (top_fits)
+            (if (c.top_mark > 0 and c.top + len > c.top_mark_lo and c.top < c.top_mark_hi) c.top_mark else 0)
+        else
+            std.math.maxInt(u64);
+        const gap_mark_val: u64 = if (best_hot_i) |bi| c.gaps.items[bi].mark else std.math.maxInt(u64);
+        if (gap_mark_val < pri_mark and gap_mark_val <= top_mark_val) {
+            const bi = best_hot_i.?;
+            const g = &c.gaps.items[bi];
+            const at = g.lo;
+            const mark = g.mark;
+            if (g.hi - g.lo == len) _ = c.gaps.orderedRemove(bi) else g.lo += len;
+            return .{ .at = at, .mark = mark };
+        }
+        if (top_fits and top_mark_val < pri_mark) {
+            const at = c.top;
+            const hi = at + len;
+            c.top = hi;
+            if (c.top >= c.top_mark_hi) {
+                c.top_mark = 0;
+                c.top_mark_lo = 0;
+                c.top_mark_hi = 0;
+            }
+            c.high = @max(c.high, c.top);
+            return .{ .at = at, .mark = top_mark_val };
+        }
+        return null;
+    }
+
     /// Narrow placement preferring cold bytes (`mark < hot_mark`) for small tensors (`len <= small_limit`) inside
-    /// a dedicated top cold band `[cap - band_limit, cap)` to avoid spurious intra-pass GPU barriers when headroom
-    /// allows. Large tensors (`len > small_limit`) and tight fallbacks when cold headroom is exhausted use pure
-    /// address-ordered first-fit (`take`), while small tensors that skip hot gaps park in the cold band above
-    /// `f.top` (preserving untouched `[f.top, f.top_mark_lo)` when frees at `f.top` only touched the top band)
-    /// so they never split `[0, raw)` gaps needed by later large allocations.
+    /// a dedicated mirrored top cold band `[cap - band_limit, cap)` to avoid spurious intra-pass GPU barriers when
+    /// headroom allows. Every allocation reserves its exact dry first-fit slot in primary `[0, high)`, so live
+    /// placement never diverges from dry `need()` coalescing and never creates ceiling barricades; diverted small
+    /// asks release both their cold-band bytes (with the real GPU mark) and their primary shadow slot (with its
+    /// pre-diversion mark) on `give`.
     pub fn takePreferColdBand(
         f: *Fit,
         gpa: std.mem.Allocator,
@@ -159,114 +309,26 @@ pub const Fit = struct {
         small_limit: u64,
         band_limit: u64,
     ) Error!Taken {
-        if (len > small_limit) {
-            const got = f.take(len);
-            if (f.cold_lo != std.math.maxInt(u64) and got.at + len > f.cold_lo) {
-                f.recycle_lo = @max(f.recycle_lo, got.at + len);
-            }
-            if (f.untouch_lo != std.math.maxInt(u64) and got.at + len > f.untouch_lo) {
-                f.untouch_lo = std.math.maxInt(u64);
-            }
-            return got;
+        if (len > 0 and len <= small_limit and band_limit > 0 and band_limit <= cap) {
+            try f.cold.shadows.ensureUnusedCapacity(gpa, 1);
+            try f.cold.gaps.ensureUnusedCapacity(gpa, 1);
         }
-        const cold_base = cap -| band_limit;
-        const recycle_base = @max(cold_base, @max(f.cold_lo, f.recycle_lo));
-        var seen_hot_gap = false;
-        var best_band_i: ?usize = null;
-        var untouch_tail_i: ?usize = null;
-        for (f.gaps.items, 0..) |*g, i| {
-            if (g.hi - g.lo < len) continue;
-            if (g.mark < hot_mark and (!seen_hot_gap or g.lo >= cold_base)) {
-                const at = g.lo;
-                const mark = g.mark;
-                if (g.hi - g.lo == len) _ = f.gaps.orderedRemove(i) else g.lo += len;
-                return .{ .at = at, .mark = mark };
-            }
-            if (g.mark == 0 and g.hi == f.untouch_lo) {
-                untouch_tail_i = i;
-            }
-            if (g.hi > recycle_base and g.hi - @max(g.lo, recycle_base) >= len and
-                (best_band_i == null or g.mark < f.gaps.items[best_band_i.?].mark))
-            {
-                best_band_i = i;
-            }
-            if (g.mark >= hot_mark) seen_hot_gap = true;
+        const pri = f.take(len);
+        if (len == 0 or len > small_limit or pri.mark < hot_mark or band_limit == 0 or band_limit > cap) {
+            return pri;
         }
-        if (band_limit > 0 and band_limit <= cap) {
-            const top_hot = f.top < f.top_mark_hi and f.top_mark >= hot_mark;
-            if (!top_hot and !seen_hot_gap and best_band_i == null and untouch_tail_i == null) return f.take(len);
-            const min_cold = if (top_hot) f.top_mark_hi else f.top;
-            const cold_at = @max(min_cold, cold_base);
-            if (cold_at + len <= cap) {
-                if (cold_at > f.top) {
-                    const hi_gap = cold_at;
-                    const gap_mark = if (f.top_mark > 0 and hi_gap > f.top_mark_lo and f.top < f.top_mark_hi) f.top_mark else 0;
-                    try f.gaps.append(gpa, .{ .lo = f.top, .hi = hi_gap, .mark = gap_mark });
-                    f.top = cold_at;
-                    if (cold_at >= f.top_mark_hi) {
-                        f.top_mark = 0;
-                        f.top_mark_lo = 0;
-                        f.top_mark_hi = 0;
-                    }
-                }
-                const at = f.top;
-                const hi = at + len;
-                const mark = if (f.top_mark > 0 and hi > f.top_mark_lo and at < f.top_mark_hi) f.top_mark else 0;
-                f.top = hi;
-                if (f.top >= f.top_mark_hi) {
-                    f.top_mark = 0;
-                    f.top_mark_lo = 0;
-                    f.top_mark_hi = 0;
-                }
-                if (at >= cold_base) f.cold_lo = @min(f.cold_lo, at);
-                f.high = @max(f.high, f.top);
-                return .{ .at = at, .mark = mark };
-            }
-            // If `top_mark_hi` reached `cap` only because a small tensor in `cold_band` freed hot, the untouched
-            // band `[max(f.top, safe_floor), f.top_mark_lo)` right below it is still cold (`mark == 0`): pack down
-            // from `f.top_mark_lo` (or `untouch_lo`) without encroaching below `safe_floor` (`[0, raw)`).
-            const min_narrow_headroom = @max((cap * 14) / 115, @min(cap / 3, @as(u64, 32 << 20)));
-            const safe_floor = cap -| @max(band_limit, min_narrow_headroom);
-            const untouch_base = @max(f.top, safe_floor);
-            if (top_hot and untouch_base < f.top_mark_lo and f.top_mark_lo - untouch_base >= len) {
-                const untouch_at = f.top_mark_lo - len;
-                if (untouch_at > f.top) {
-                    try f.gaps.append(gpa, .{ .lo = f.top, .hi = untouch_at, .mark = 0 });
-                }
-                f.top = f.top_mark_lo;
-                f.untouch_lo = untouch_at;
-                f.high = @max(f.high, f.top);
-                return .{ .at = untouch_at, .mark = 0 };
-            }
-            if (top_hot) {
-                if (untouch_tail_i) |ui| {
-                    const g = &f.gaps.items[ui];
-                    if (g.hi - len >= safe_floor) {
-                        const at = g.hi - len;
-                        if (at == g.lo) _ = f.gaps.orderedRemove(ui) else g.hi = at;
-                        f.untouch_lo = at;
-                        return .{ .at = at, .mark = 0 };
-                    }
-                }
-            }
-        }
-        // Once `[cold_base, cap)` has hosted cold-band allocations, recycle the oldest-mark gap inside that
-        // dedicated tail band (taking the tail if `g.lo` coalesced below `recycle_base`) before touching `[0, raw)`.
-        if (best_band_i) |bi| {
-            const g = &f.gaps.items[bi];
-            const mark = g.mark;
-            if (g.lo < recycle_base) {
-                const at = g.hi - len;
-                if (at == g.lo) _ = f.gaps.orderedRemove(bi) else g.hi = at;
-                return .{ .at = at, .mark = mark };
-            }
-            const at = g.lo;
-            if (g.hi - g.lo == len) _ = f.gaps.orderedRemove(bi) else g.lo += len;
-            return .{ .at = at, .mark = mark };
-        }
-        // When cold headroom is full, fall back to address-ordered first-fit rather than picking arbitrary
-        // gaps below `cold_base`, which could split a large gap needed by subsequent allocations (`WideFull`).
-        return f.take(len);
+        if (f.cold.cap != 0 and f.cold.cap != cap) return pri;
+        const max_band = @min(band_limit, cap -| f.high);
+        const cold_got = takeFromCold(&f.cold, len, hot_mark, pri.mark, max_band) orelse return pri;
+        f.cold.cap = cap;
+        const band_at = cap - cold_got.at - len;
+        f.cold.shadows.appendAssumeCapacity(.{
+            .band_at = band_at,
+            .len = len,
+            .pri_at = pri.at,
+            .pri_mark = pri.mark,
+        });
+        return .{ .at = band_at, .mark = cold_got.mark };
     }
 
     /// Convenience wrapper using a unified `cold_limit` for both eligibility (`len <= cold_limit`) and band width.
@@ -274,18 +336,26 @@ pub const Fit = struct {
         return f.takePreferColdBand(gpa, len, hot_mark, cap, cold_limit, cold_limit);
     }
 
-    /// Releases `[lo, hi)` back to `Fit`, recording `mark` as the highest dispatch mark over these bytes.
-    pub fn give(f: *Fit, gpa: std.mem.Allocator, lo_in: u64, hi_in: u64, mark_in: u64) Error!void {
+    fn giveCore(
+        gaps: *std.ArrayList(Gap),
+        top: *u64,
+        top_mark: *u64,
+        top_mark_lo: *u64,
+        top_mark_hi: *u64,
+        lo_in: u64,
+        hi_in: u64,
+        mark_in: u64,
+    ) void {
         var lo = lo_in;
         var hi = hi_in;
         var mark = mark_in;
         var hot_start = lo_in;
         var left_pure_cold = false;
         var i: usize = 0;
-        while (i < f.gaps.items.len and f.gaps.items[i].hi <= lo) i += 1;
-        if (i > 0 and f.gaps.items[i - 1].hi == lo) {
+        while (i < gaps.items.len and gaps.items[i].hi <= lo) i += 1;
+        if (i > 0 and gaps.items[i - 1].hi == lo) {
             i -= 1;
-            const left = f.gaps.items[i];
+            const left = gaps.items[i];
             lo = left.lo;
             if (left.mark == 0 and mark > 0) {
                 left_pure_cold = true;
@@ -293,34 +363,49 @@ pub const Fit = struct {
                 mark = @max(mark, left.mark);
                 hot_start = lo;
             }
-            _ = f.gaps.orderedRemove(i);
+            _ = gaps.orderedRemove(i);
         }
-        if (i < f.gaps.items.len and f.gaps.items[i].lo == hi) {
-            const right = f.gaps.items[i];
+        if (i < gaps.items.len and gaps.items[i].lo == hi) {
+            const right = gaps.items[i];
             hi = right.hi;
             if (left_pure_cold and right.mark == 0) {
                 // Keep mark > 0 on [hot_start, right.lo) only; conservatively include right if it carried a mark.
             } else if (right.mark > 0) {
                 mark = @max(mark, right.mark);
             }
-            _ = f.gaps.orderedRemove(i);
+            _ = gaps.orderedRemove(i);
         }
-        if (hi == f.top) {
-            f.top = lo;
+        if (hi == top.*) {
+            top.* = lo;
             if (mark > 0) {
                 const hot_lo = if (left_pure_cold) hot_start else lo;
-                f.top_mark_lo = if (f.top_mark > 0) @min(f.top_mark_lo, hot_lo) else hot_lo;
-                f.top_mark = @max(f.top_mark, mark);
-                f.top_mark_hi = @max(f.top_mark_hi, hi);
-            }
-            if (f.top <= f.untouch_lo) f.untouch_lo = std.math.maxInt(u64);
-            if (f.top <= f.cold_lo and f.top_mark_hi <= f.cold_lo) {
-                f.cold_lo = std.math.maxInt(u64);
-                f.recycle_lo = 0;
+                top_mark_lo.* = if (top_mark.* > 0) @min(top_mark_lo.*, hot_lo) else hot_lo;
+                top_mark.* = @max(top_mark.*, mark);
+                top_mark_hi.* = @max(top_mark_hi.*, hi);
             }
             return;
         }
-        try f.gaps.insert(gpa, i, .{ .lo = lo, .hi = hi, .mark = mark });
+        gaps.insertAssumeCapacity(i, .{ .lo = lo, .hi = hi, .mark = mark });
+    }
+
+    /// Releases `[lo, hi)` back to `Fit`, recording `mark` as the highest dispatch mark over these bytes.
+    pub fn give(f: *Fit, gpa: std.mem.Allocator, lo_in: u64, hi_in: u64, mark_in: u64) Error!void {
+        if (f.cold.shadows.items.len > 0) {
+            for (f.cold.shadows.items, 0..) |sh, idx| {
+                if (sh.band_at == lo_in and sh.band_at + sh.len == hi_in) {
+                    try f.cold.gaps.ensureUnusedCapacity(gpa, 1);
+                    try f.gaps.ensureUnusedCapacity(gpa, 1);
+                    _ = f.cold.shadows.swapRemove(idx);
+                    const d_lo = f.cold.cap - hi_in;
+                    const d_hi = f.cold.cap - lo_in;
+                    giveCore(&f.cold.gaps, &f.cold.top, &f.cold.top_mark, &f.cold.top_mark_lo, &f.cold.top_mark_hi, d_lo, d_hi, mark_in);
+                    giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, sh.pri_at, sh.pri_at + sh.len, sh.pri_mark);
+                    return;
+                }
+            }
+        }
+        try f.gaps.ensureUnusedCapacity(gpa, 1);
+        giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, lo_in, hi_in, mark_in);
     }
 };
 
@@ -612,26 +697,26 @@ test "region: takePreferCold avoids hot gap when headroom allows, falls back on 
     const p0 = try f.takePreferCold(testing.allocator, page, hot, 4 * page, 2 * page);
     const p1 = try f.takePreferCold(testing.allocator, page, hot, 4 * page, 2 * page);
     try f.give(testing.allocator, p0.at, p0.at + page, hot);
-    // Avoids hot gap [0, 4096) at offset 2*page with mark 0.
+    // Avoids hot gap [0, 4096) in the mirrored top cold band [2*page, 4*page) with mark 0.
     const cold = try f.takePreferCold(testing.allocator, page, hot, 4 * page, 2 * page);
-    try testing.expectEqual(2 * page, cold.at);
+    try testing.expectEqual(3 * page, cold.at);
     try testing.expectEqual(@as(u64, 0), cold.mark);
 
-    // Free cold and p1 so top drops down over hot bytes; bumping top past top_mark_hi still picks cold when cap allows.
+    // Free cold and p1 so primary top drops down over hot bytes; bumping past primary still picks cold when cap allows.
     try f.give(testing.allocator, cold.at, cold.at + page, 0);
     try f.give(testing.allocator, p1.at, p1.at + page, hot);
     try testing.expectEqual(@as(u64, 0), f.top);
     try testing.expectEqual(@as(u64, 0), f.gaps.items.len);
     const cold_bump = try f.takePreferCold(testing.allocator, page, hot, 4 * page, 2 * page);
-    try testing.expectEqual(2 * page, cold_bump.at);
+    try testing.expectEqual(3 * page, cold_bump.at);
     try testing.expectEqual(@as(u64, 0), cold_bump.mark);
 
-    // When cap leaves no room to bump past top_mark_hi, fall back to lowest-address first-fit.
+    // When cap shrinks (no room / mismatched band cap), fall back to lowest-address primary first-fit.
     try f.give(testing.allocator, cold_bump.at, cold_bump.at + page, hot + 1);
     try testing.expectEqual(@as(u64, 0), f.top);
     const tight = try f.takePreferCold(testing.allocator, page, hot, 3 * page, 2 * page);
     try testing.expectEqual(@as(u64, 0), tight.at);
-    try testing.expectEqual(hot + 1, tight.mark);
+    try testing.expectEqual(hot, tight.mark);
 
     // Distinct hot gaps behind live allocations: tight fallback uses lowest-address first-fit instead of
     // scattering small tensors into higher-address gaps by dispatch mark.
@@ -794,17 +879,17 @@ test "region: takePreferCold never fragments a narrow-headroom arena into WideFu
     }
 }
 
-test "region: Fit.takePreferCold preserves top_mark when cold_at stops below top_mark_hi" {
+test "region: Fit.takePreferCold preserves primary top_mark while diverting into untouched mirrored cold band" {
     const a = testing.allocator;
     var f: Fit = .{};
     defer f.deinit(a);
     const blk: u64 = 32 * 1024;
     const cap: u64 = 256 * 1024;
-    const cold_limit: u64 = 128 * 1024; // cold_base = 128K
+    const cold_limit: u64 = 128 * 1024;
     const warm: u64 = 50;
     const hot: u64 = 100;
 
-    // b0=[0,32K) freed hot (creates seen_hot_gap), b1=[32K,64K) stays live, [64K,192K) freed warm (< hot).
+    // b0=[0,32K) freed hot, b1=[32K,64K) stays live, [64K,192K) freed warm (< hot).
     const b0 = f.take(blk);
     _ = f.take(blk); // b1 live at [32K, 64K)
     const b2 = f.take(4 * blk); // [64K, 192K)
@@ -814,22 +899,26 @@ test "region: Fit.takePreferCold preserves top_mark when cold_at stops below top
     try testing.expectEqual(warm, f.top_mark);
     try testing.expectEqual(6 * blk, f.top_mark_hi);
 
-    // takePreferCold skips hot b0 and jumps to cold_base = 128K (< top_mark_hi = 192K).
-    // top_mark (warm=50) must be preserved so [128K, 160K) reports mark=50 instead of 0.
+    // takePreferCold diverts hot b0 into untouched [224K, 256K) (above f.high = 192K) with mark=0,
+    // leaving primary's top_mark (warm=50) and top_mark_hi (192K) completely intact.
     const got = try f.takePreferCold(a, blk, hot, cap, cold_limit);
-    try testing.expectEqual(@as(u64, 128 * 1024), got.at);
-    try testing.expectEqual(warm, got.mark);
+    try testing.expectEqual(@as(u64, 224 * 1024), got.at);
+    try testing.expectEqual(@as(u64, 0), got.mark);
     try testing.expectEqual(warm, f.top_mark);
     try testing.expectEqual(6 * blk, f.top_mark_hi);
+    // Next primary ask at [64K, 96K) still sees warm=50 from preserved top_mark.
+    const next_pri = f.take(blk);
+    try testing.expectEqual(2 * blk, next_pri.at);
+    try testing.expectEqual(warm, next_pri.mark);
 }
 
-test "region: Fit.give preserves cold headroom below freed cold_band (Trigger A) and saturates safely (Trigger B)" {
+test "region: Fit.give preserves cold headroom in mirrored cold_band (Trigger A) and saturates safely (Trigger B)" {
     const a = testing.allocator;
     const mib: u64 = 1024 * 1024;
     const kib: u64 = 1024;
     const hot: u64 = 10;
 
-    // Trace with raw = 100 MiB, cap = 132 MiB, cold_limit = 4 MiB, cold_base = 128 MiB and gap mark inversion.
+    // Trace with raw = 100 MiB, cap = 132 MiB, band_limit = cap / 8 = 16.5 MiB, small_limit = 4 MiB.
     var r = trace_mod.Recorder.begin(a);
     defer r.deinit();
     const ta = try r.ask(33 * mib, false, false);
@@ -851,50 +940,53 @@ test "region: Fit.give preserves cold headroom below freed cold_band (Trigger A)
 
     const raw = try need(a, &tr, default_alignment);
     const cap = withNarrowHeadroom(raw, default_alignment).scratch;
-    const cold_limit = std.mem.alignBackward(u64, @min(@as(u64, 4 * mib), cap / 8), default_alignment);
+    const band_limit = std.mem.alignBackward(u64, cap / 8, default_alignment);
+    const small_limit = @min(@as(u64, 4 * mib), band_limit);
 
-    // Trigger A: freeing s0 at [128 MiB, 131 MiB) must not taint untouched [100 MiB, 128 MiB); s1 gets mark == 0
-    // below top_mark_lo and leaves the 34 MiB gap intact for m_final.
+    // Trigger A: freeing s0 in cold band must not taint untouched cold-band headroom; s1 gets mark == 0
+    // and leaves the 34 MiB gap intact for m_final.
     {
         var f: Fit = .{};
         defer f.deinit(a);
-        const pa = try f.takePreferCold(a, 33 * mib, hot, cap, cold_limit);
-        _ = try f.takePreferCold(a, 4 * kib, hot, cap, cold_limit);
-        const pb = try f.takePreferCold(a, 34 * mib, hot, cap, cold_limit);
-        _ = try f.takePreferCold(a, 33 * mib - 4 * kib, hot, cap, cold_limit);
+        const pa = try f.takePreferColdBand(a, 33 * mib, hot, cap, small_limit, band_limit);
+        _ = try f.takePreferColdBand(a, 4 * kib, hot, cap, small_limit, band_limit);
+        const pb = try f.takePreferColdBand(a, 34 * mib, hot, cap, small_limit, band_limit);
+        _ = try f.takePreferColdBand(a, 33 * mib - 4 * kib, hot, cap, small_limit, band_limit);
         try f.give(a, pb.at, pb.at + 34 * mib, hot);
         try f.give(a, pa.at, pa.at + 33 * mib, hot + 10);
 
-        const s0 = try f.takePreferCold(a, 3 * mib, hot, cap, cold_limit);
-        try testing.expect(s0.at >= cap - cold_limit);
+        const s0 = try f.takePreferColdBand(a, 3 * mib, hot, cap, small_limit, band_limit);
+        try testing.expect(s0.at >= cap - band_limit);
         try f.give(a, s0.at, s0.at + 3 * mib, hot + 11);
 
-        const s1 = try f.takePreferCold(a, 2 * mib, hot, cap, cold_limit);
+        const s1 = try f.takePreferColdBand(a, 2 * mib, hot, cap, small_limit, band_limit);
         try testing.expectEqual(@as(u64, 0), s1.mark);
-        try testing.expect(s1.at + 2 * mib <= cap);
+        try testing.expect(f.narrowHigh() <= cap);
 
-        const m_fin = try f.takePreferCold(a, 34 * mib, hot, cap, cold_limit);
+        const m_fin = try f.takePreferColdBand(a, 34 * mib, hot, cap, small_limit, band_limit);
         try testing.expectEqual(pb.at, m_fin.at);
-        try testing.expect(m_fin.at + 34 * mib <= cap);
+        try testing.expect(f.narrowHigh() <= cap);
     }
 
-    // Trigger B: exhausting all >cold_limit + headroom small tensors with gap-mark inversion still keeps m_final <= cap.
+    // Trigger B: exhausting all >band_limit small tensors with gap-mark inversion still keeps m_final <= cap.
     {
         var f: Fit = .{};
         defer f.deinit(a);
-        const pa = try f.takePreferCold(a, 33 * mib, hot, cap, cold_limit);
-        _ = try f.takePreferCold(a, 4 * kib, hot, cap, cold_limit);
-        const pb = try f.takePreferCold(a, 34 * mib, hot, cap, cold_limit);
-        _ = try f.takePreferCold(a, 33 * mib - 4 * kib, hot, cap, cold_limit);
+        const pa = try f.takePreferColdBand(a, 33 * mib, hot, cap, small_limit, band_limit);
+        _ = try f.takePreferColdBand(a, 4 * kib, hot, cap, small_limit, band_limit);
+        const pb = try f.takePreferColdBand(a, 34 * mib, hot, cap, small_limit, band_limit);
+        _ = try f.takePreferColdBand(a, 33 * mib - 4 * kib, hot, cap, small_limit, band_limit);
         try f.give(a, pb.at, pb.at + 34 * mib, hot);
         try f.give(a, pa.at, pa.at + 33 * mib, hot + 10);
 
         for (0..32) |_| {
-            const sm = try f.takePreferCold(a, 1 * mib, hot, cap, cold_limit);
+            const sm = try f.takePreferColdBand(a, 1 * mib, hot, cap, small_limit, band_limit);
             try testing.expect(sm.at + 1 * mib <= cap);
+            try testing.expect(f.narrowHigh() <= cap);
         }
-        const m_fin = try f.takePreferCold(a, 34 * mib, hot, cap, cold_limit);
+        const m_fin = try f.takePreferColdBand(a, 34 * mib, hot, cap, small_limit, band_limit);
         try testing.expect(m_fin.at + 34 * mib <= cap);
+        try testing.expect(f.narrowHigh() <= cap);
     }
 }
 
@@ -903,8 +995,8 @@ test "region: takePreferColdBand expands cold band to cap/8 and recycles oldest 
     const mib: u64 = 1024 * 1024;
     const hot: u64 = 100;
 
-    // 1. Inside an active cold band [cap - band_limit, cap), recycling prefers the oldest mark strictly within
-    //    [recycle_base, cap) rather than hitting the most recently freed gap, without disturbing [0, cold_base).
+    // 1. Inside an active cold band [cap - band_limit, cap), recycling prefers the oldest mark strictly better
+    //    than primary's mark without disturbing primary first-fit layout.
     {
         var f: Fit = .{};
         defer f.deinit(a);
@@ -913,15 +1005,16 @@ test "region: takePreferColdBand expands cold band to cap/8 and recycles oldest 
         const small_limit: u64 = 4 * mib;
 
         const base_live = try f.takePreferColdBand(a, 64 * mib, hot, cap, small_limit, band_limit);
-        const low_hot = try f.takePreferColdBand(a, 8 * mib, hot, cap, small_limit, band_limit);
+        const low_hot = try f.takePreferColdBand(a, 20 * mib, hot, cap, small_limit, band_limit);
         _ = base_live;
-        try f.give(a, low_hot.at, low_hot.at + 8 * mib, hot + 1); // creates seen_hot_gap below cold_base
+        try f.give(a, low_hot.at, low_hot.at + 20 * mib, hot + 60);
 
-        // Fill the 16 MiB cold band with four 4 MiB blocks, then free [3] newer and [0] older inside the band.
+        // Fill the 16 MiB cold band with four 4 MiB blocks, then free [2] newer and [0] older inside the band.
         var band_blocks: [4]Fit.Taken = undefined;
         for (0..4) |i| {
             band_blocks[i] = try f.takePreferColdBand(a, 4 * mib, hot, cap, small_limit, band_limit);
             try testing.expect(band_blocks[i].at >= cap - band_limit);
+            try testing.expectEqual(@as(u64, 0), band_blocks[i].mark);
         }
         try f.give(a, band_blocks[2].at, band_blocks[2].at + 4 * mib, hot + 50);
         try f.give(a, band_blocks[0].at, band_blocks[0].at + 4 * mib, hot + 10);
@@ -930,82 +1023,73 @@ test "region: takePreferColdBand expands cold band to cap/8 and recycles oldest 
         try testing.expect(recycled.at >= band_blocks[0].at);
         try testing.expect(recycled.at + 2 * mib <= band_blocks[0].at + 4 * mib);
         try testing.expectEqual(hot + 10, recycled.mark);
+        try testing.expect(f.narrowHigh() <= cap);
     }
 
-    // 2. Large (> small_limit) allocation bumping & freeing while cold-band allocs/gaps stay live must not reset `cold_lo`,
-    //    allowing subsequent recycling above `recycle_lo` instead of falling back to low hot `[0, cold_base)` gaps.
+    // 2. Large (> small_limit) allocation bumping & freeing while cold-band allocs/gaps stay live never collides
+    //    with the mirrored cold band and preserves cold-band recycling.
     {
         var f: Fit = .{};
         defer f.deinit(a);
         const cap: u64 = 128 * mib;
-        const band_limit = cap / 8; // [112 MiB, 128 MiB)
+        const band_limit = cap / 8; // 16 MiB at [112 MiB, 128 MiB)
         const small_limit: u64 = 4 * mib;
 
-        _ = try f.takePreferColdBand(a, 108 * mib, hot, cap, small_limit, band_limit);
-        const low_hot = try f.takePreferColdBand(a, 4 * mib, hot, cap, small_limit, band_limit);
-        try f.give(a, low_hot.at, low_hot.at + 4 * mib, hot + 1); // 4 MiB hot gap below cold_base (< big)
+        _ = try f.takePreferColdBand(a, 96 * mib, hot, cap, small_limit, band_limit);
+        const low_hot = try f.takePreferColdBand(a, 8 * mib, hot, cap, small_limit, band_limit);
+        try f.give(a, low_hot.at, low_hot.at + 8 * mib, hot + 20);
 
-        const s0 = try f.takePreferColdBand(a, 2 * mib, hot, cap, small_limit, band_limit); // [112M, 114M)
-        const s1 = try f.takePreferColdBand(a, 2 * mib, hot, cap, small_limit, band_limit); // [114M, 116M)
-        const s2 = try f.takePreferColdBand(a, 2 * mib, hot, cap, small_limit, band_limit); // [116M, 118M)
-        try f.give(a, s1.at, s1.at + 2 * mib, hot + 5); // hot gap [114M, 116M) inside cold_band
+        const s0 = try f.takePreferColdBand(a, 2 * mib, hot, cap, small_limit, band_limit);
+        const s1 = try f.takePreferColdBand(a, 2 * mib, hot, cap, small_limit, band_limit);
+        const s2 = try f.takePreferColdBand(a, 2 * mib, hot, cap, small_limit, band_limit);
+        try testing.expect(s0.at >= cap - band_limit and s1.at >= cap - band_limit and s2.at >= cap - band_limit);
+        try f.give(a, s1.at, s1.at + 2 * mib, hot + 5);
 
-        // Large alloc (> 4 MiB) doesn't fit in 4 MiB `low_hot`, bumps f.top in cold_band [118M, 122M+256), then frees.
+        // Large alloc (> 4 MiB) stays in primary without touching the mirrored cold band.
         const big = try f.takePreferColdBand(a, 4 * mib + 256, hot, cap, small_limit, band_limit);
-        try testing.expectEqual(118 * mib, big.at);
-        try f.give(a, big.at, big.at + 4 * mib + 256, hot + 6);
-        try testing.expectEqual(s0.at, f.cold_lo);
+        try testing.expect(big.at + 4 * mib + 256 <= cap - f.cold.high);
+        try f.give(a, big.at, big.at + 4 * mib + 256, hot + 25);
 
-        // Fill remaining [122M+256, 128M) cleanly to cap, free `s3` (older) and `s4` (newer), and verify the next
-        // ask recycles `s3` inside [recycle_lo, cap) instead of falling back to `low_hot`.
-        const s3 = try f.takePreferColdBand(a, 2 * mib, hot, cap, small_limit, band_limit); // [122M+256, 124M+256)
-        const s4 = try f.takePreferColdBand(a, 2 * mib, hot, cap, small_limit, band_limit); // [124M+256, 126M+256)
-        const s5 = try f.takePreferColdBand(a, 1792 * 1024 - 256, hot, cap, small_limit, band_limit); // [126M+256, 128M)
-        try f.give(a, s4.at, s4.at + 2 * mib, hot + 9);
-        try f.give(a, s3.at, s3.at + 2 * mib, hot + 7);
+        // Fill remaining cold band cleanly to band_limit, free s3 (older) and s4 (newer), and recycle s1 (hot+5).
+        const s3 = try f.takePreferColdBand(a, 4 * mib, hot, cap, small_limit, band_limit);
+        const s4 = try f.takePreferColdBand(a, 4 * mib, hot, cap, small_limit, band_limit);
+        const s5 = try f.takePreferColdBand(a, 2 * mib, hot, cap, small_limit, band_limit);
+        try f.give(a, s4.at, s4.at + 4 * mib, hot + 15);
+        try f.give(a, s3.at, s3.at + 4 * mib, hot + 10);
         const s6 = try f.takePreferColdBand(a, 2 * mib, hot, cap, small_limit, band_limit);
-        try testing.expect(s6.at >= 122 * mib + 256 and s6.at + 2 * mib <= cap);
-        _ = .{ s2, s5 };
+        try testing.expectEqual(hot + 5, s6.mark);
+        try testing.expect(s6.at >= cap - band_limit and s6.at + 2 * mib <= cap);
+        try testing.expect(f.narrowHigh() <= cap);
+        _ = .{ s0, s2, s5 };
     }
 
-    // 3. Consecutive small allocations via `untouch_at` pack downward cleanly inside safe headroom with `mark == 0`,
-    //    and freeing with `mark == 0` preserves `f.top_mark_lo` without tainting `[old_top, untouch_at)`.
+    // 3. Freeing cold-band allocations with mark == 0 preserves untouched cold bytes (mark == 0) in the band.
     {
         var f: Fit = .{};
         defer f.deinit(a);
         const cap: u64 = 128 * mib;
-        const band_limit: u64 = 8 * mib; // cold_base = 120 MiB, safe_floor = cap - cap/8 = 112 MiB
+        const band_limit: u64 = 8 * mib;
         const small_limit: u64 = 4 * mib;
 
         _ = try f.takePreferColdBand(a, 80 * mib, hot, cap, small_limit, band_limit);
-        const low_hot = try f.takePreferColdBand(a, 4 * mib, hot, cap, small_limit, band_limit);
-        const low_pin = try f.takePreferColdBand(a, 4096, hot, cap, small_limit, band_limit);
-        _ = low_pin;
-        try f.give(a, low_hot.at, low_hot.at + 4 * mib, hot + 1); // seen_hot_gap below live pin -> top_mark == 0
+        const low_hot = try f.takePreferColdBand(a, 8 * mib, hot, cap, small_limit, band_limit);
+        try f.give(a, low_hot.at, low_hot.at + 8 * mib, hot + 5);
 
-        // Fill top_mark_hi to `cap` via 2 x 4M in [120M, 128M), then free both hot -> top=80M, top_mark_lo=120M, top_mark_hi=128M.
         const b0 = try f.takePreferColdBand(a, 4 * mib, hot, cap, small_limit, band_limit);
-        const b1 = try f.takePreferColdBand(a, 4 * mib, hot, cap, small_limit, band_limit);
-        try f.give(a, b1.at, b1.at + 4 * mib, hot + 2);
-        try f.give(a, b0.at, b0.at + 4 * mib, hot + 2);
-        try testing.expectEqual(@as(u64, 120 * mib), f.top_mark_lo);
+        const b1 = try f.takePreferColdBand(a, 2 * mib, hot, cap, small_limit, band_limit);
+        try testing.expectEqual(@as(u64, 0), b0.mark);
+        try testing.expectEqual(@as(u64, 0), b1.mark);
+        try f.give(a, b1.at, b1.at + 2 * mib, 0);
+        try f.give(a, b0.at, b0.at + 4 * mib, 0);
+        try testing.expectEqual(@as(u64, 0), f.cold.top);
+        try testing.expectEqual(@as(u64, 0), f.cold.top_mark);
 
-        const ua = try f.takePreferColdBand(a, 2 * mib, hot, cap, small_limit, band_limit);
-        const ub = try f.takePreferColdBand(a, 2 * mib, hot, cap, small_limit, band_limit);
-        try testing.expectEqual(@as(u64, 0), ua.mark);
-        try testing.expectEqual(@as(u64, 0), ub.mark);
-        try testing.expectEqual(118 * mib, ua.at);
-        try testing.expectEqual(116 * mib, ub.at);
-
-        // Freeing ub then ua with `mark == 0` must keep `f.top_mark_lo == 120 MiB` untouched.
-        try f.give(a, ub.at, ub.at + 2 * mib, 0);
-        try f.give(a, ua.at, ua.at + 2 * mib, 0);
-        try testing.expectEqual(@as(u64, 120 * mib), f.top_mark_lo);
-        const uc = try f.takePreferColdBand(a, 1 * mib, hot, cap, small_limit, band_limit);
+        const uc = try f.takePreferColdBand(a, 2 * mib, hot, cap, small_limit, band_limit);
         try testing.expectEqual(@as(u64, 0), uc.mark);
+        try testing.expect(f.narrowHigh() <= cap);
     }
 
-    // 4. Randomized stress test (2,000 traces) matching `core.zig` narrow headroom sizing (`band_limit = cap / 8`).
+    // 4. Randomized stress test (2,000 traces) matching `arena.zig` narrow headroom sizing (`band_limit = cap / 8`).
     try runRandomizedColdStress(a, 0xbaad_f00d_2026, &.{ 4096, 256 << 10, 1 << 20, 4 << 20, 8 << 20, 16 << 20 }, hot, 16, true);
 }
 
@@ -1039,7 +1123,7 @@ fn oracleMaxAndConsume(spans: *std.ArrayList(OracleSpan), gpa: std.mem.Allocator
     return max_mark;
 }
 
-fn assertFitInvariants(f: *const Fit, live: []const StressLiveAlloc) !void {
+fn assertFitInvariants(f: *const Fit, live: []const StressLiveAlloc, cap: u64) !void {
     if (f.top_mark > 0) {
         try testing.expect(f.top_mark_lo < f.top_mark_hi);
         try testing.expect(f.top <= f.top_mark_hi);
@@ -1049,10 +1133,29 @@ fn assertFitInvariants(f: *const Fit, live: []const StressLiveAlloc) !void {
         try testing.expect(g.hi < f.top);
         if (i + 1 < f.gaps.items.len) try testing.expect(g.hi < f.gaps.items[i + 1].lo);
     }
+    if (f.cold.top_mark > 0) {
+        try testing.expect(f.cold.top_mark_lo < f.cold.top_mark_hi);
+        try testing.expect(f.cold.top <= f.cold.top_mark_hi);
+    }
+    for (f.cold.gaps.items, 0..) |g, i| {
+        try testing.expect(g.lo < g.hi);
+        try testing.expect(g.hi < f.cold.top);
+        if (i + 1 < f.cold.gaps.items.len) try testing.expect(g.hi < f.cold.gaps.items[i + 1].lo);
+    }
+    try testing.expect(f.narrowHigh() <= cap);
     for (live, 0..) |lv, i| {
         try testing.expect(lv.lo < lv.hi);
-        try testing.expect(lv.hi <= f.top);
-        for (f.gaps.items) |g| try testing.expect(lv.hi <= g.lo or lv.lo >= g.hi);
+        try testing.expect(lv.hi <= cap);
+        const in_cold = f.cold.cap > 0 and lv.lo >= f.cold.cap - f.cold.high;
+        if (in_cold) {
+            const d_lo = f.cold.cap - lv.hi;
+            const d_hi = f.cold.cap - lv.lo;
+            try testing.expect(d_hi <= f.cold.top);
+            for (f.cold.gaps.items) |g| try testing.expect(d_hi <= g.lo or d_lo >= g.hi);
+        } else {
+            try testing.expect(lv.hi <= f.top);
+            for (f.gaps.items) |g| try testing.expect(lv.hi <= g.lo or lv.lo >= g.hi);
+        }
         for (live[i + 1 ..]) |other| try testing.expect(lv.hi <= other.lo or lv.lo >= other.hi);
     }
 }
@@ -1118,11 +1221,12 @@ fn runRandomizedColdStress(
             } else {
                 const got = try f.takePreferColdBand(a, op.bytes, hot, cap, small_limit, band_limit);
                 try testing.expect(got.at + op.bytes <= cap);
+                try testing.expect(f.narrowHigh() <= cap);
                 const min_expected_mark = try oracleMaxAndConsume(&oracle, a, got.at, got.at + op.bytes);
                 try testing.expect(got.mark >= min_expected_mark);
                 try live.append(a, .{ .lo = got.at, .hi = got.at + op.bytes, .mark = op.mark, .ref = 0 });
             }
-            try assertFitInvariants(&f, live.items);
+            try assertFitInvariants(&f, live.items, cap);
         }
     }
 }
@@ -1227,4 +1331,331 @@ test "region: withBranchHalves covers mixed-branch Split peaks while leaving nar
     // Saturating addition guards against u64 overflow.
     const sat = (Need{ .scratch = 10, .low = std.math.maxInt(u64), .band = 64 }).withBranchHalves();
     try testing.expectEqual(std.math.maxInt(u64), sat.scratch);
+}
+
+test "region: N392-01 repro A (multi-pass coalescing) and repro B (single-pass ceiling barricade) stay within withNarrowHeadroom" {
+    const gpa = testing.allocator;
+    const mib: u64 = 1 << 20;
+    const kib: u64 = 1 << 10;
+
+    // Repro A: 14-step multi-pass trace where diverting small asks to the cold band without reserving their
+    // primary first-fit slots shifted large allocations down, broke coalescing, and overflowed cap by +8 MiB.
+    {
+        const Step = union(enum) {
+            ask: struct { id: usize, len: u64, pass: u64 },
+            free: struct { id: usize, pass: u64, hot: bool },
+        };
+        const steps = [_]Step{
+            .{ .ask = .{ .id = 0, .len = 2 * mib, .pass = 1 } },
+            .{ .ask = .{ .id = 1, .len = 512 * kib, .pass = 1 } },
+            .{ .free = .{ .id = 1, .pass = 1, .hot = true } },
+            .{ .ask = .{ .id = 2, .len = 2 * mib, .pass = 1 } },
+            .{ .ask = .{ .id = 3, .len = 4 * mib, .pass = 1 } },
+            .{ .free = .{ .id = 0, .pass = 1, .hot = true } },
+            .{ .ask = .{ .id = 4, .len = 64 * kib, .pass = 2 } },
+            .{ .free = .{ .id = 4, .pass = 2, .hot = true } },
+            .{ .ask = .{ .id = 5, .len = 48 * mib, .pass = 2 } },
+            .{ .ask = .{ .id = 6, .len = 48 * mib, .pass = 3 } },
+            .{ .free = .{ .id = 2, .pass = 3, .hot = true } },
+            .{ .free = .{ .id = 3, .pass = 3, .hot = false } },
+            .{ .free = .{ .id = 5, .pass = 3, .hot = false } },
+            .{ .ask = .{ .id = 7, .len = 4 * mib, .pass = 3 } },
+            .{ .ask = .{ .id = 8, .len = 48 * mib, .pass = 3 } },
+            .{ .free = .{ .id = 6, .pass = 3, .hot = true } },
+            .{ .free = .{ .id = 7, .pass = 3, .hot = true } },
+            .{ .free = .{ .id = 8, .pass = 3, .hot = true } },
+        };
+
+        var r = trace_mod.Recorder.begin(gpa);
+        defer r.deinit();
+        var refs: [9]trace_mod.Ref = undefined;
+        for (steps) |st| switch (st) {
+            .ask => |a| refs[a.id] = try r.ask(a.len, false, false),
+            .free => |fr| r.free(refs[fr.id]),
+        };
+        var tr = try r.end();
+        defer tr.deinit();
+
+        const raw = try need(gpa, &tr, default_alignment);
+        const cap = withNarrowHeadroom(raw, default_alignment).scratch;
+        const band_limit = std.mem.alignBackward(u64, cap / 8, default_alignment);
+        const small_limit = @min(@as(u64, 4 << 20), band_limit);
+        try testing.expectEqual(@as(u64, 104 * mib), raw.scratch);
+        try testing.expectEqual(@as(u64, 136 * mib), cap);
+
+        var f: Fit = .{};
+        defer f.deinit(gpa);
+        var placed: [9][2]u64 = undefined;
+        var level: u32 = 1;
+        for (steps) |st| switch (st) {
+            .ask => |a| {
+                const hot_mark = (a.pass << 32) | 1;
+                const got = try f.takePreferColdBand(gpa, a.len, hot_mark, cap, small_limit, band_limit);
+                placed[a.id] = .{ got.at, got.at + a.len };
+                try testing.expect(got.at + a.len <= cap);
+                try testing.expect(f.narrowHigh() <= cap);
+            },
+            .free => |fr| {
+                level += 1;
+                const mark: u64 = if (fr.hot) ((fr.pass << 32) | level) else (((fr.pass -| 1) << 32) | 1);
+                try f.give(gpa, placed[fr.id][0], placed[fr.id][1], mark);
+            },
+        };
+        try testing.expectEqual(raw.scratch, f.high);
+        try testing.expectEqual(@as(u64, 0), f.top);
+        try testing.expectEqual(@as(u64, 0), f.cold.top);
+    }
+
+    // Repro B: single-pass ceiling-barricade trace where a small pinned tensor parked at `cold_base` previously
+    // barricaded a later 48 MiB ask and forced it past `cap`.
+    {
+        const Step = union(enum) {
+            ask: struct { id: usize, len: u64 },
+            free: usize,
+        };
+        const steps = [_]Step{
+            .{ .ask = .{ .id = 0, .len = 4 * kib } },
+            .{ .ask = .{ .id = 1, .len = 4 * kib } },
+            .{ .free = 1 },
+            .{ .ask = .{ .id = 2, .len = 4 * mib } },
+            .{ .ask = .{ .id = 3, .len = 16 * mib } },
+            .{ .ask = .{ .id = 4, .len = 4 * kib } },
+            .{ .free = 2 },
+            .{ .free = 3 },
+            .{ .ask = .{ .id = 5, .len = 48 * mib } },
+            .{ .ask = .{ .id = 6, .len = 48 * mib } },
+            .{ .ask = .{ .id = 7, .len = 48 * mib } },
+            .{ .free = 5 },
+            .{ .ask = .{ .id = 8, .len = 16 * mib } },
+            .{ .ask = .{ .id = 9, .len = 48 * mib } },
+            .{ .free = 0 },
+            .{ .free = 4 },
+            .{ .free = 6 },
+            .{ .free = 7 },
+            .{ .free = 8 },
+            .{ .free = 9 },
+        };
+
+        var r = trace_mod.Recorder.begin(gpa);
+        defer r.deinit();
+        var refs: [10]trace_mod.Ref = undefined;
+        for (steps) |st| switch (st) {
+            .ask => |a| refs[a.id] = try r.ask(a.len, false, false),
+            .free => |id| r.free(refs[id]),
+        };
+        var tr = try r.end();
+        defer tr.deinit();
+
+        const raw = try need(gpa, &tr, default_alignment);
+        const cap = withNarrowHeadroom(raw, default_alignment).scratch;
+        const band_limit = std.mem.alignBackward(u64, cap / 8, default_alignment);
+        const small_limit = @min(@as(u64, 4 << 20), band_limit);
+
+        var f: Fit = .{};
+        defer f.deinit(gpa);
+        var placed: [10][2]u64 = undefined;
+        const hot_mark: u64 = (1 << 32) | 1;
+        var level: u32 = 1;
+        for (steps) |st| switch (st) {
+            .ask => |a| {
+                const got = try f.takePreferColdBand(gpa, a.len, hot_mark, cap, small_limit, band_limit);
+                placed[a.id] = .{ got.at, got.at + a.len };
+                try testing.expect(got.at + a.len <= cap);
+                try testing.expect(f.narrowHigh() <= cap);
+            },
+            .free => |id| {
+                level += 1;
+                try f.give(gpa, placed[id][0], placed[id][1], (@as(u64, 1) << 32) | level);
+            },
+        };
+        try testing.expectEqual(raw.scratch, f.high);
+        try testing.expectEqual(@as(u64, 0), f.top);
+        try testing.expectEqual(@as(u64, 0), f.cold.top);
+    }
+}
+
+test "region: N392-01 randomized narrow placement parity across adversarial size profiles" {
+    const gpa = testing.allocator;
+    const mib: u64 = 1 << 20;
+    const kib: u64 = 1 << 10;
+
+    const SizeProfile = struct {
+        sizes: []const u64,
+        steps: usize,
+        trials: usize,
+    };
+    const profiles = [_]SizeProfile{
+        .{ .sizes = &.{ 4 * kib, 64 * kib, 512 * kib, 2 * mib, 4 * mib, 6 * mib, 16 * mib, 48 * mib }, .steps = 120, .trials = 500 },
+        .{ .sizes = &.{ 4 * kib, 1 * mib, 3 * mib, 4 * mib, 4 * mib + 256, 5 * mib, 8 * mib, 20 * mib }, .steps = 100, .trials = 500 },
+        .{ .sizes = &.{ 256, 4 * kib, 64 * kib, 256 * kib, 1 * mib, 2 * mib, 4 * mib, 8 * mib }, .steps = 80, .trials = 500 },
+        .{ .sizes = &.{ 4 * kib, 256 * kib, 2 * mib, 4 * mib, 16 * mib, 64 * mib, 128 * mib, 256 * mib }, .steps = 100, .trials = 500 },
+        .{ .sizes = &.{ 4 * kib, 512 * kib, 4 * mib, 32 * mib, 128 * mib, 384 * mib, 512 * mib }, .steps = 80, .trials = 400 },
+    };
+
+    var prng = std.Random.DefaultPrng.init(0xdead_beef_3920_0001);
+    const rng = prng.random();
+
+    const Ev = union(enum) { ask: struct { idx: usize, len: u64, pass_advance: bool }, free: struct { idx: usize, hot: bool } };
+    var script: std.ArrayList(Ev) = .empty;
+    defer script.deinit(gpa);
+    var live_idx: std.ArrayList(usize) = .empty;
+    defer live_idx.deinit(gpa);
+    var live_allocs: std.ArrayList(StressLiveAlloc) = .empty;
+    defer live_allocs.deinit(gpa);
+    var ref_by_idx: std.ArrayList(trace_mod.Ref) = .empty;
+    defer ref_by_idx.deinit(gpa);
+    var placed_by_idx: std.ArrayList([2]u64) = .empty;
+    defer placed_by_idx.deinit(gpa);
+    var oracle: std.ArrayList(OracleSpan) = .empty;
+    defer oracle.deinit(gpa);
+
+    for (profiles) |prof| {
+        for (0..prof.trials) |_| {
+            script.clearRetainingCapacity();
+            live_idx.clearRetainingCapacity();
+            ref_by_idx.clearRetainingCapacity();
+
+            var r = trace_mod.Recorder.begin(gpa);
+            defer r.deinit();
+
+            var next_idx: usize = 0;
+            for (0..prof.steps) |_| {
+                const do_free = live_idx.items.len > 0 and (live_idx.items.len >= 28 or rng.intRangeAtMost(u8, 0, 99) < 48);
+                if (do_free) {
+                    const pick = rng.uintLessThan(usize, live_idx.items.len);
+                    const id = live_idx.swapRemove(pick);
+                    r.free(ref_by_idx.items[id]);
+                    try script.append(gpa, .{ .free = .{ .idx = id, .hot = rng.intRangeAtMost(u8, 0, 99) < 75 } });
+                } else {
+                    const len = prof.sizes[rng.uintLessThan(usize, prof.sizes.len)];
+                    const ref = try r.ask(len, false, false);
+                    try ref_by_idx.append(gpa, ref);
+                    try live_idx.append(gpa, next_idx);
+                    try script.append(gpa, .{ .ask = .{ .idx = next_idx, .len = len, .pass_advance = rng.intRangeAtMost(u8, 0, 99) < 8 } });
+                    next_idx += 1;
+                }
+            }
+            while (live_idx.items.len > 0) {
+                const id = live_idx.pop().?;
+                r.free(ref_by_idx.items[id]);
+                try script.append(gpa, .{ .free = .{ .idx = id, .hot = true } });
+            }
+
+            var tr = try r.end();
+            defer tr.deinit();
+
+            const raw = try need(gpa, &tr, default_alignment);
+            const cap = withNarrowHeadroom(raw, default_alignment).scratch;
+            if (cap == 0) continue;
+            const band_limit = std.mem.alignBackward(u64, cap / 8, default_alignment);
+            const small_limit = @min(@as(u64, 4 << 20), band_limit);
+
+            var f: Fit = .{};
+            defer f.deinit(gpa);
+            placed_by_idx.clearRetainingCapacity();
+            try placed_by_idx.resize(gpa, next_idx);
+            live_allocs.clearRetainingCapacity();
+            oracle.clearRetainingCapacity();
+
+            var pass_seq: u64 = 1;
+            var level: u32 = 1;
+            for (script.items, 0..) |ev, step_i| switch (ev) {
+                .ask => |a| {
+                    if (a.pass_advance) {
+                        pass_seq += 1;
+                        level = 1;
+                    }
+                    const hot_mark = (pass_seq << 32) | 1;
+                    const aligned = std.mem.alignForward(u64, @max(a.len, 1), default_alignment);
+                    const got = try f.takePreferColdBand(gpa, aligned, hot_mark, cap, small_limit, band_limit);
+                    const reach = got.at + aligned;
+                    try testing.expect(reach <= cap);
+                    try testing.expect(f.narrowHigh() <= cap);
+                    const min_expected_mark = try oracleMaxAndConsume(&oracle, gpa, got.at, reach);
+                    try testing.expect(got.mark >= min_expected_mark);
+                    placed_by_idx.items[a.idx] = .{ got.at, reach };
+                    try live_allocs.append(gpa, .{ .lo = got.at, .hi = reach, .mark = 0, .ref = 0 });
+                    if (step_i % 32 == 0) try assertFitInvariants(&f, live_allocs.items, cap);
+                },
+                .free => |fr| {
+                    const rng_pair = placed_by_idx.items[fr.idx];
+                    for (live_allocs.items, 0..) |lr, li| {
+                        if (lr.lo == rng_pair[0] and lr.hi == rng_pair[1]) {
+                            _ = live_allocs.swapRemove(li);
+                            break;
+                        }
+                    }
+                    level += 1;
+                    const mark: u64 = if (fr.hot) ((pass_seq << 32) | level) else (((pass_seq -| 1) << 32) | 1);
+                    try f.give(gpa, rng_pair[0], rng_pair[1], mark);
+                    try oracle.append(gpa, .{ .lo = rng_pair[0], .hi = rng_pair[1], .mark = mark });
+                },
+            };
+            try testing.expectEqual(raw.scratch, f.high);
+            try assertFitInvariants(&f, live_allocs.items, cap);
+            try testing.expectEqual(@as(u64, 0), f.top);
+            try testing.expectEqual(@as(u64, 0), f.cold.top);
+        }
+    }
+}
+
+test "region: Fit.untake on overflowing primary never destroys a live cold-band shadow at the same offset" {
+    const gpa = testing.allocator;
+    const cap: u64 = 4096;
+    const band_limit: u64 = 512;
+    const small_limit: u64 = 512;
+    const hot: u64 = 10;
+
+    var f: Fit = .{};
+    defer f.deinit(gpa);
+
+    // 1. Live primary A = [0, 3072), then B = [3072, 3584) freed hot.
+    const a_blk = try f.takePreferColdBand(gpa, 3072, hot, cap, small_limit, band_limit);
+    const b_blk = try f.takePreferColdBand(gpa, 512, hot, cap, small_limit, band_limit);
+    try testing.expectEqual(@as(u64, 0), a_blk.at);
+    try testing.expectEqual(@as(u64, 3072), b_blk.at);
+    try f.give(gpa, b_blk.at, b_blk.at + 512, hot + 5);
+
+    // 2. Small hot ask S reserves primary shadow [3072, 3584) and diverts to cold band [3584, 4096).
+    const s_blk = try f.takePreferColdBand(gpa, 512, hot, cap, small_limit, band_limit);
+    try testing.expectEqual(@as(u64, 3584), s_blk.at);
+    try testing.expectEqual(@as(u64, 0), s_blk.mark);
+    try testing.expectEqual(@as(usize, 1), f.cold.shadows.items.len);
+    try testing.expectEqual(@as(u64, 4096), f.narrowHigh());
+
+    // 3. Unplanned overflowing primary ask X lands at [3584, 4096) (same offset as live S!) with narrowHigh() = 4608 > cap.
+    const prev = f;
+    const x_blk = try f.takePreferColdBand(gpa, 512, hot, cap, small_limit, band_limit);
+    try testing.expectEqual(@as(u64, 3584), x_blk.at);
+    try testing.expect(f.narrowHigh() > cap);
+
+    // 4. untake(X) must undo ONLY primary X without touching live S's shadow or inserting a bogus primary gap.
+    f.untake(gpa, x_blk.at, 512, x_blk.mark, prev);
+    try testing.expectEqual(@as(usize, 1), f.cold.shadows.items.len);
+    try testing.expectEqual(@as(usize, 0), f.gaps.items.len);
+    try testing.expectEqual(@as(u64, 3584), f.top);
+    try testing.expectEqual(@as(u64, 512), f.cold.top);
+    try testing.expectEqual(@as(u64, 4096), f.narrowHigh());
+
+    // 5. Freeing live S afterwards cleanly releases both cold band and primary shadow.
+    try f.give(gpa, s_blk.at, s_blk.at + 512, hot + 1);
+    try testing.expectEqual(@as(usize, 0), f.cold.shadows.items.len);
+    try testing.expectEqual(@as(usize, 0), f.gaps.items.len);
+    try testing.expectEqual(@as(u64, 3072), f.top);
+    try testing.expectEqual(@as(u64, 0), f.cold.top);
+
+    // 6. untake on a diverted cold-band allocation also rolls back both cold and primary cleanly.
+    const prev2 = f;
+    const s2 = try f.takePreferColdBand(gpa, 512, hot, cap, small_limit, band_limit);
+    try testing.expectEqual(@as(u64, 3584), s2.at);
+    try testing.expectEqual(@as(usize, 1), f.cold.shadows.items.len);
+    f.untake(gpa, s2.at, 512, s2.mark, prev2);
+    try testing.expectEqual(@as(usize, 0), f.cold.shadows.items.len);
+    try testing.expectEqual(@as(usize, 0), f.gaps.items.len);
+    try testing.expectEqual(@as(u64, 3072), f.top);
+    try testing.expectEqual(@as(u64, 0), f.cold.top);
+
+    try f.give(gpa, a_blk.at, a_blk.at + 3072, hot + 2);
+    try testing.expectEqual(@as(u64, 0), f.top);
+    try testing.expectEqual(@as(usize, 0), f.gaps.items.len);
 }
