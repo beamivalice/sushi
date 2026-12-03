@@ -217,49 +217,44 @@ fn appendDecode(out: *std.ArrayList(u8), allocator: std.mem.Allocator, code: enc
     try appendDecodeExpr(out, allocator, code, cw_in, dst);
 }
 
-/// A single-buffer step whose edges are scored a packed word at a time: every fresh value reads the
-/// word's codewords as half4 loads from the decode table, and each edge still compares its candidates
-/// in ascending fresh order, so the choices are the scalar loop's.
-fn appendVecStep(out: *std.ArrayList(u8), allocator: std.mem.Allocator, ph: Phase, cost_store: []const u8, pos: []const u8) !void {
+/// A single-buffer step whose edges are scored a packed word at a time: each 4-edge vector loads
+/// `half4` codewords from the decode table, scores in `float4` with branchless `select`, stores
+/// `half4` costs to threadgroup memory, and compares candidates in ascending fresh order so the
+/// choices match the scalar loop bit for bit.
+fn appendVecStep(out: *std.ArrayList(u8), allocator: std.mem.Allocator, ph: Phase, pos: []const u8) !void {
     const cast = if (ph.elem_bits == 8) "uchar" else if (ph.elem_bits == 16) "ushort" else "uint";
     try out.print(allocator,
         \\            for (uint bi = 0u; bi < {d}u; bi++) {{
         \\                uint e0 = (bi * THREADS + tid) * {d}u;
         \\                for (uint dw = 0u; dw < {d}u; dw++) {{
         \\                    uint ew = e0 + dw * {d}u;
-        \\                    float best[{d}];
-        \\                    uint best_fresh[{d}];
-        \\                    #pragma clang loop unroll(full)
-        \\                    for (uint dd = 0u; dd < {d}u; dd++) {{ best[dd] = H_INF_F; best_fresh[dd] = 0u; }}
-        \\                    #pragma clang loop unroll(full)
-        \\                    for (uint fresh = 0u; fresh < {d}u; fresh++) {{
-        \\                        float pv = prevs[bi][fresh];
-        \\                        const device half4* row = (const device half4*)(dq_tab + (fresh << {d}u) + ew);
-        \\                        #pragma clang loop unroll(full)
-        \\                        for (uint v = 0u; v < {d}u; v++) {{
-        \\                            half4 q = row[v];
-        \\                            #pragma clang loop unroll(full)
-        \\                            for (uint j = 0u; j < 4u; j++) {{
-        \\                                float dh = float(q[j]) - target;
-        \\                                float err = fma(dh, dh, pv);
-        \\                                uint dd = v * 4u + j;
-        \\                                if (err < best[dd]) {{
-        \\                                    best[dd] = err;
-        \\                                    best_fresh[dd] = fresh;
-        \\                                }}
-        \\                            }}
-        \\                        }}
-        \\                    }}
         \\                    uint pk = 0u;
         \\                    #pragma clang loop unroll(full)
-        \\                    for (uint dd = 0u; dd < {d}u; dd++) {{
-        \\                        uint e = ew + dd;
-        \\                        {s} = half(best[dd]);
-        \\                        pk |= best_fresh[dd] << (dd * {d}u);
+        \\                    for (uint v = 0u; v < {d}u; v++) {{
+        \\                        float4 best_v;
+        \\                        ushort4 best_f = ushort4(0u);
+        \\                        {{
+        \\                            float pv = float(prevs[bi][0]);
+        \\                            half4 q = *((const device half4*)(dq_tab + ew + v * 4u));
+        \\                            float4 dh = float4(q) - target;
+        \\                            best_v = fmin(float4(H_INF_F), fma(dh, dh, float4(pv)));
+        \\                        }}
+        \\                        #pragma clang loop unroll(full)
+        \\                        for (uint fresh = 1u; fresh < {d}u; fresh++) {{
+        \\                            float pv = float(prevs[bi][fresh]);
+        \\                            half4 q = *((const device half4*)(dq_tab + (fresh << {d}u) + ew + v * 4u));
+        \\                            float4 dh = float4(q) - target;
+        \\                            float4 err = fma(dh, dh, float4(pv));
+        \\                            bool4 lt = err < best_v;
+        \\                            best_v = select(best_v, err, lt);
+        \\                            best_f = select(best_f, ushort4(fresh), lt);
+        \\                        }}
+        \\                        ((threadgroup half4*)costs)[(ew >> 2) + v] = half4(best_v);
+        \\                        pk |= (uint(best_f.x) | (uint(best_f.y) << {d}u) | (uint(best_f.z) << {d}u) | (uint(best_f.w) << {d}u)) << (v * {d}u);
         \\                    }}
         \\                    uint widx = (bi * THREADS + tid) * {d}u + dw;
         \\                    
-    , .{ ph.blocks, ph.gsz, ph.gsz / ph.pack, ph.pack, ph.pack, ph.pack, ph.pack, ph.kk, ph.kr, ph.pack / 4, ph.pack, cost_store, ph.bits, ph.gsz / ph.pack });
+    , .{ ph.blocks, ph.gsz, ph.gsz / ph.pack, ph.pack, ph.pack / 4, ph.kk, ph.kr, ph.bits, 2 * ph.bits, 3 * ph.bits, 4 * ph.bits, ph.gsz / ph.pack });
     try appendPtrElem(out, allocator, ph, pos);
     try out.print(allocator, "[widx] = {s}(pk);\n                }}\n            }}\n", .{cast});
 }
@@ -279,21 +274,21 @@ fn appendEdgeLoop(
     const single = plan.single_costs and !first;
     if (single) {
         try out.print(allocator,
-            \\            float prevs[{d}][{d}];
+            \\            half prevs[{d}][{d}];
             \\            #pragma clang loop unroll(full)
             \\            for (uint bi = 0u; bi < {d}u; bi++) {{
             \\                uint e0 = (bi * THREADS + tid) * {d}u;
             \\                #pragma clang loop unroll(full)
             \\                for (uint pf = 0u; pf < {d}u; pf++) {{
             \\                    uint pred = ((pf << {d}u) | e0) >> {d}u;
-            \\                    prevs[bi][pf] = float({s});
+            \\                    prevs[bi][pf] = {s};
             \\                }}
             \\            }}
             \\            threadgroup_barrier(mem_flags::mem_threadgroup);
             \\            #pragma clang loop unroll(full)
             \\
         , .{ ph.blocks, ph.kk, ph.blocks, ph.gsz, ph.kk, ph.kr, ph.k, prev_cost_load });
-        if (plan.table and ph.pack % 4 == 0) return appendVecStep(out, allocator, ph, cost_store, pos);
+        if (plan.table and ph.pack % 4 == 0) return appendVecStep(out, allocator, ph, pos);
     }
     try out.print(allocator, "            for (uint bi = 0u; bi < {d}u; bi++) {{\n                uint e0 = (bi * THREADS + tid) * {d}u;\n", .{ ph.blocks, ph.gsz });
     if (!first and ph.cache_prev and !single) {
@@ -341,7 +336,7 @@ fn appendEdgeLoop(
     } else {
         try appendDecode(out, allocator, code, plan.table, "cw", "dq_val");
         const prev_val = if (single) "prevs[bi][fresh]" else if (ph.cache_prev) "prevs[fresh]" else prev_cost_load;
-        if (ph.cache_prev) {
+        if (ph.cache_prev and !single) {
             try out.print(allocator,
                 \\                        float dh = dq_val - target;
                 \\                        float err = fma(dh, dh, {s});
@@ -541,13 +536,14 @@ fn buildKernelSource(allocator: std.mem.Allocator, plan: Plan, code: encode.Code
     if (alias_costs) {
         const cost_words_len: u32 = if (plan.pairs) pair_row / 2 else if (plan.single_costs) plan.edges_max / 2 else plan.edges_max;
         try out.print(allocator,
-            \\    threadgroup uint cost_words[{d}u];
-            \\    threadgroup half* costs = (threadgroup half*)cost_words;
+            \\    threadgroup ulong cost_qwords[{d}u];
+            \\    threadgroup uint* cost_words = (threadgroup uint*)cost_qwords;
+            \\    threadgroup half* costs = (threadgroup half*)cost_qwords;
             \\    threadgroup uint* sh_red = cost_words;
-            \\    threadgroup ushort* sh_encoded = (threadgroup ushort*)cost_words;
+            \\    threadgroup ushort* sh_encoded = (threadgroup ushort*)cost_qwords;
             \\    threadgroup uint& sh_pin = cost_words[0];
             \\
-        , .{cost_words_len});
+        , .{cost_words_len / 2});
     } else {
         if (plan.global_costs) {
             try out.appendSlice(allocator, "    device half* costs = temp_costs + ulong(tile) * 2u * EDGES;\n");
