@@ -1010,6 +1010,10 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
 - The **Edit chip** after Tools shows only while Tools is on and turns `write_file` and `edit_file` on for that
   chat only. A new chat starts from the server's `--edit` (off unless launched with `--edit on`); the state
   travels with the saved chat and returns to that default when the chat's folder changes.
+- The **Always allow** chip (`#alwaysAllowButton`) beside Edit also shows only while Tools is on and toggles in-memory
+  session auto-approval for the current `(folder, edit)` scope, staying synced with the approval dialog's **Allow always
+  (session)** button and resetting when Tools turns off, the folder changes, or Edit toggles. Outbound requests to
+  non-allowlisted external hosts after reading local files still prompt per call even while **Always allow** is on.
 - The browser sends definitions, assembles streamed tool calls, gates each model-requested call behind an explicit
   approval dialog (**Allow**, **Allow always (session)**, or **Deny**, with **Deny** focused by default; session
   approval is in-memory only and resets when Tools turns off, the folder changes, or Edit toggles), executes approved
