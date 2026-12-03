@@ -426,10 +426,17 @@ fn toolType(tool: std.json.ObjectMap) ?[]const u8 {
     return if (t == .string) t.string else null;
 }
 
+/// Unwrap a nested `{"type":"function","function":{...}}` tool object to its inner `"function"` map,
+/// or return `tool` directly when fields live flat on the top-level object.
+pub fn functionHolder(tool: std.json.ObjectMap) std.json.ObjectMap {
+    if (tool.get("function")) |f| if (f == .object) return f.object;
+    return tool;
+}
+
 /// A function tool's own faults: a name the model can call, once, and a schema that is an object. `path` names the
 /// entry (`tools[2]` or `tools[2].tools[0]`); a member holds its name flat, a top-level tool may nest it in `function`.
 fn functionFault(buf: []u8, path: []const u8, tool: std.json.ObjectMap, nested_ok: bool, seen: *std.StringHashMap(void)) ?[]const u8 {
-    const holder = if (nested_ok) (if (tool.get("function")) |f| (if (f == .object) f.object else tool) else tool) else tool;
+    const holder = if (nested_ok) functionHolder(tool) else tool;
     const name = holder.get("name") orelse return fieldFault(buf, "'{s}' has no function name", .{path});
     if (name != .string or name.string.len == 0) return fieldFault(buf, "'{s}' needs a function name that is a non-empty string", .{path});
     if (!toolNameCarriable(name.string)) return fieldFault(buf, "'{s}' names the function \"{s}\", which the model cannot call: a name holds no whitespace, quote or angle bracket and is at most 128 bytes", .{ path, name.string[0..@min(name.string.len, 64)] });
@@ -571,7 +578,8 @@ pub fn responsesFunctions(tools: std.json.Value) ResponsesFunctions {
 pub fn findResponsesFunction(tools: ?std.json.Value, name: []const u8) ?ResponsesFunction {
     var it = responsesFunctions(tools orelse return null);
     while (it.next()) |f| {
-        const n = f.tool.get("name") orelse continue;
+        const holder = if (f.namespace == null) functionHolder(f.tool) else f.tool;
+        const n = holder.get("name") orelse continue;
         if (n == .string and std.mem.eql(u8, n.string, name)) return f;
     }
     return null;

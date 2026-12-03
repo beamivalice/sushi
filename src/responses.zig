@@ -143,7 +143,7 @@ pub fn buildToolsJson(allocator: std.mem.Allocator, tools_array: std.json.Array)
     var emitted: usize = 0;
     var it = request_parse.responsesFunctions(.{ .array = tools_array });
     while (it.next()) |f| {
-        const tool = f.tool;
+        const tool = if (f.namespace == null) request_parse.functionHolder(f.tool) else f.tool;
         if (emitted > 0) try buf.append(allocator, ',');
         emitted += 1;
         const name = if (tool.get("name")) |v| (if (v == .string) v.string else "") else "";

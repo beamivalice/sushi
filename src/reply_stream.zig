@@ -294,7 +294,7 @@ pub const ReplyStream = struct {
         if (!self.gated_stream or self.delivery != null) {
             return .{
                 .settled = null,
-                .finish_reason = finish_reason,
+                .finish_reason = if (stop_matched != null) "stop" else finish_reason,
                 .events = try self.finishEvents(allocator),
             };
         }
@@ -376,7 +376,7 @@ pub const ReplyStream = struct {
             self.tool_stream.settle(if (tool_reply.calls.len > 0) tool_reply.calls[0] else null);
             return .{
                 .settled = settled,
-                .finish_reason = reply_mod.toolCallFinishReason(finish_reason),
+                .finish_reason = reply_mod.toolCallFinishReason(settled.finish_reason),
                 .events = try self.finishEvents(allocator),
             };
         }
@@ -439,7 +439,7 @@ pub const ReplyStream = struct {
 
         return .{
             .settled = settled,
-            .finish_reason = finish_reason,
+            .finish_reason = settled.finish_reason,
             .events = try self.finishEvents(allocator),
         };
     }
@@ -2329,5 +2329,68 @@ test "reply_stream Issue #391: backticked unfinished tool/DSML mentions stream l
         defer a.free(out_t.reasoning);
         defer a.free(out_t.content);
         try testing.expectEqualStrings("A `", out_t.reasoning);
+    }
+}
+
+test "R5C-08: settleGated must return settled.finish_reason (stop/tool_calls) when stop_matched coincides with length limit" {
+    const a = testing.allocator;
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]";
+
+    // Case 1: Stop sequence matched on the exact last token (`finish_reason = "length"`, `stop_matched != null`) with a tool call.
+    // Non-streaming `reply.settle` returns `finish_reason = "stop"` -> `toolCallFinishReason("stop") = "tool_calls"`.
+    // Streaming `settleGated` must agree and report `"tool_calls"`, not `"length"`.
+    {
+        const raw = "<tool_call>{\"name\":\"get_time\",\"arguments\":{}}</tool_call>STOP";
+        const non_stream = try reply_mod.settle(a, .{
+            .text = raw,
+            .source = .whole,
+            .finish_reason = "length",
+            .finish_details = null,
+        }, .{
+            .reading = .text,
+            .stops = &.{"STOP"},
+            .normalize = true,
+            .has_tools = true,
+            .tools_json = tools,
+            .allow_parallel = true,
+            .dialect = null,
+            .opens_think = false,
+        });
+        defer non_stream.deinit(a);
+        try testing.expectEqualStrings("stop", non_stream.finish_reason);
+        try testing.expectEqualStrings("tool_calls", reply_mod.toolCallFinishReason(non_stream.finish_reason));
+
+        var rs = ReplyStream.init(.{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .enable_thinking = false,
+            .has_tools = true,
+            .tools_json = tools,
+            .stop_sequences = &.{"STOP"},
+        });
+        defer rs.deinit(a);
+        _ = try rs.pushChunk(a, null, "<tool_call>{\"name\":\"get_time\",\"arguments\":{}}</tool_call>", false);
+        _ = try rs.drainTail(a, null);
+        var settled = try rs.settleGated(a, null, "STOP", "length", null);
+        defer settled.deinit(a);
+        try testing.expectEqualStrings("tool_calls", settled.finish_reason);
+    }
+
+    // Case 2: Plain text (no tool calls) where stop sequence matched on the exact last token (`finish_reason = "length"`).
+    {
+        var rs = ReplyStream.init(.{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .enable_thinking = false,
+            .has_tools = true,
+            .tools_json = tools,
+            .stop_sequences = &.{"STOP"},
+        });
+        defer rs.deinit(a);
+        _ = try rs.pushChunk(a, null, "Done.", false);
+        _ = try rs.drainTail(a, null);
+        var settled = try rs.settleGated(a, null, "STOP", "length", null);
+        defer settled.deinit(a);
+        try testing.expectEqualStrings("stop", settled.finish_reason);
     }
 }

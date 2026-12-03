@@ -30,6 +30,7 @@ const parseInvokeToolCalls = xml_hermes.parseInvokeToolCalls;
 const parseArgKeyToolCalls = xml_hermes.parseArgKeyToolCalls;
 const parseXmlElementToolCall = xml_hermes.parseXmlElementToolCall;
 const parseHermesToolCall = xml_hermes.parseHermesToolCall;
+const parseHermesToolCallSpan = xml_hermes.parseHermesToolCallSpan;
 
 /// `parseToolCallsAs`, and `open_bare`: the tool a bare unmarked JSON call names when the generation left it open (the
 /// name is whole, the object or its array element never closed), owned by the caller. Bare JSON is read only when no
@@ -78,14 +79,8 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
     defer if (bare) |b| allocator.free(b);
     const text = bare orelse reply_text;
     const reading: reply_tags.Reading = if (reply_reading == .call_token) .token else reply_reading;
-    // Strip thinking blocks if present
-    var effective_text = text;
-    var tags: reply_tags.Tags = .{ .reading = reading };
-    if (tool_reading.firstOutsideCalls(text, 0, true, &tags, .channel_close)) |end| {
-        effective_text = std.mem.trimStart(u8, text[end.pos + end.len ..], "\n ");
-    } else if (tool_reading.firstOutsideCalls(text, 0, true, &tags, .think_close)) |close| {
-        effective_text = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
-    }
+    // Strip leading thinking block, matching the closer to the opener family.
+    var effective_text = tool_reading.stripLeadingThought(reading, text);
 
     const opensource_fixed = try opensourceTagRepair(reading, allocator, effective_text);
     defer if (opensource_fixed) |r| allocator.free(r);
@@ -135,6 +130,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
     // shared safety net at the bottom still runs. The function-tag dialect reads the generic scan first.
     if (dialect != .function_tag) try parseTaggedFamilies(reading, allocator, effective_text, &calls, dialect);
     const generic_start = calls.items.len;
+    var saw_non_hermes_tool_body = false;
     var search_pos: usize = if (calls.items.len > 0) effective_text.len else 0;
     while (search_pos < effective_text.len) {
         const rel = std.mem.indexOf(u8, effective_text[search_pos..], "<tool") orelse break;
@@ -210,15 +206,32 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
             // Bound the scan so a malformed input can't run wild.
             const limit = @min(effective_text.len, after_tool + 256);
             while (i < limit and effective_text[i] != '>') : (i += 1) {
-                if (effective_text[i] != 'n') continue;
-                if (i + 5 > effective_text.len) continue;
+                const ch = effective_text[i];
+                if (ch == '"' or ch == '\'') {
+                    const val_start = i + 1;
+                    const val_end_rel = std.mem.indexOfScalar(u8, effective_text[val_start..limit], ch) orelse {
+                        i = limit;
+                        break;
+                    };
+                    i = val_start + val_end_rel;
+                    continue;
+                }
+                if (ch != 'n' or attr_name != null) continue;
+                const at_attr_boundary = i > after_tool and switch (effective_text[i - 1]) {
+                    ' ', '\t', '\n', '\r', '"', '\'' => true,
+                    else => false,
+                };
+                if (!at_attr_boundary) continue;
+                if (i + 5 >= limit) continue;
                 if (!std.mem.eql(u8, effective_text[i .. i + 5], "name=")) continue;
                 const q_pos = i + 5;
-                if (q_pos >= effective_text.len) break;
                 const quote = effective_text[q_pos];
                 if (quote != '"' and quote != '\'') continue;
                 const val_start = q_pos + 1;
-                const val_end_rel = std.mem.indexOfScalar(u8, effective_text[val_start..], quote) orelse break;
+                const val_end_rel = std.mem.indexOfScalar(u8, effective_text[val_start..limit], quote) orelse {
+                    i = limit;
+                    break;
+                };
                 attr_name = effective_text[val_start .. val_start + val_end_rel];
                 i = val_start + val_end_rel;
             }
@@ -303,9 +316,22 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
             // …well-formed args…}` then nothing); (2) max_tokens truncated.
             // The args object itself is usually intact — snap a balanced
             // JSON object from right after the open tag and try to parse it.
-            // Function-tag form first: a parameter VALUE is arbitrary bytes and never names the tool.
-            const truncated_fn_tag = std.mem.indexOf(u8, effective_text[content_start..], "<function=") != null;
-            const truncated_json: ?[]const u8 = if (truncated_fn_tag) null else balancedJsonObject(effective_text[content_start..]);
+            // Function-tag form first only when the trimmed body actually opens with `<function=` (never on a substring
+            // inside a JSON string argument or an attribute-named `<tool_call name=...>` body).
+            const trimmed_tail = std.mem.trimStart(u8, effective_text[content_start..], " \t\r\n");
+            var truncated_json_tail = trimmed_tail;
+            if (std.mem.startsWith(u8, truncated_json_tail, "<parameters>")) {
+                truncated_json_tail = std.mem.trimStart(u8, truncated_json_tail["<parameters>".len..], " \t\r\n");
+            } else if (std.mem.startsWith(u8, truncated_json_tail, "```")) {
+                if (std.mem.indexOfScalar(u8, truncated_json_tail, '\n')) |nl| {
+                    truncated_json_tail = std.mem.trimStart(u8, truncated_json_tail[nl + 1 ..], " \t\r\n");
+                }
+            }
+            const truncated_fn_tag = attr_name == null and std.mem.startsWith(u8, trimmed_tail, "<function=");
+            if (attr_name != null or std.mem.startsWith(u8, truncated_json_tail, "{") or std.mem.startsWith(u8, trimmed_tail, "<tool_name>")) {
+                saw_non_hermes_tool_body = true;
+            }
+            const truncated_json: ?[]const u8 = if (truncated_fn_tag) null else balancedJsonObject(truncated_json_tail);
             if (truncated_json) |json_body| {
                 const json_off = @intFromPtr(json_body.ptr) - @intFromPtr(effective_text[content_start..].ptr);
                 const advance_to = content_start + json_off + json_body.len;
@@ -338,10 +364,12 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
             // nudge; we do NOT salvage the partial content (a half-written file
             // is worse than a re-issued chunked write). The text is truncated
             // to its end here, so advance past it to terminate the scan.
-            if (parseHermesToolCall(allocator, effective_text[content_start..])) |tc| {
-                try calls.append(allocator, tc);
-                search_pos = effective_text.len;
-                continue;
+            if (truncated_fn_tag) {
+                if (parseHermesToolCall(allocator, effective_text[content_start..])) |tc| {
+                    try calls.append(allocator, tc);
+                    search_pos = effective_text.len;
+                    continue;
+                }
             }
             if (parseXmlElementToolCall(allocator, effective_text[content_start..])) |tc| {
                 try calls.append(allocator, tc);
@@ -351,7 +379,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
             // JSON dialect cut off INSIDE the object (EOS mid-string on a
             // large edit): nothing balances, but a top-level `"name"` key is
             // still the tool. NAME + `{}`, never a fragment.
-            if (truncatedJsonCallName(effective_text[content_start..])) |name| {
+            if (truncatedJsonCallName(truncated_json_tail)) |name| {
                 const name_owned = try allocator.dupe(u8, name);
                 errdefer allocator.free(name_owned);
                 const args_owned = try allocator.dupe(u8, "{}");
@@ -369,6 +397,9 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
         //     proper JSON close. Find the first balanced JSON object via
         //     depth tracking and use just that.
         const unwrapped = stripParametersWrapper(content);
+        if (attr_name != null or std.mem.startsWith(u8, unwrapped, "{") or std.mem.startsWith(u8, content, "<tool_name>")) {
+            saw_non_hermes_tool_body = true;
+        }
         // Some models (often when echoing a Jinja `{{ }}` example) wrap the args
         // object in an extra brace layer: `<tool_call>{{"name":…}}</tool_call>`.
         // Strip one layer so the body parses as JSON. Only fires on the `{{…}}`
@@ -382,16 +413,16 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
         //   2. Canonical Hermes JSON ({"name":"X","arguments":{...}}).
         //   3. Hermes function-tag format (parseHermesToolCall).
         var parsed_ok = false;
-        // 0. Function-tag form FIRST when the body actually carries a
-        // `<function=` opener. The dialect qwen 3.5/3.6's own template
-        // mandates rides inside the SAME `<tool_call>` wrapper the JSON form
-        // uses, and a `<parameter=…>` VALUE is arbitrary bytes — a written
-        // package.json made `balancedJsonObject` snap the FILE CONTENT, whose
-        // "name" key then became the tool name (live 2026-08-12: pi answered
-        // "Tool voxel-pagoda-garden not found" and the model looped on it).
-        // The JSON shapes below can never contain that opener, so this only
-        // reorders the case that was being read wrong.
-        if (std.mem.indexOf(u8, content, "<function=") != null) {
+        // 0. Function-tag form FIRST only when the body actually starts with
+        // `<function=` and has no `name=` attribute. The dialect qwen 3.5/3.6's
+        // own template mandates rides inside the SAME `<tool_call>` wrapper the
+        // JSON form uses, and a `<parameter=…>` VALUE is arbitrary bytes — a
+        // written package.json made `balancedJsonObject` snap the FILE CONTENT,
+        // whose "name" key then became the tool name (live 2026-08-12: pi
+        // answered "Tool voxel-pagoda-garden not found" and the model looped on
+        // it). Checking `startsWith` (never `indexOf`) prevents a JSON string
+        // argument containing `<function=…>` from hijacking the call.
+        if (attr_name == null and std.mem.startsWith(u8, content, "<function=")) {
             if (parseHermesToolCall(allocator, content)) |tc| {
                 try calls.append(allocator, tc);
                 parsed_ok = true;
@@ -404,12 +435,6 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
                     parsed_ok = true;
                 }
             } else if (tryParseJsonToolCall(allocator, balanced, sink)) |tc| {
-                try calls.append(allocator, tc);
-                parsed_ok = true;
-            }
-        }
-        if (!parsed_ok) {
-            if (parseHermesToolCall(allocator, content)) |tc| {
                 try calls.append(allocator, tc);
                 parsed_ok = true;
             }
@@ -446,14 +471,27 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
     // the whole call as visible text. Only fire when a `<function=` opener AND a
     // `<parameter=` are both present, so prose that merely mentions the tag can't
     // false-fire (parseHermesToolCall needs a real parameter to recover args).
-    if (calls.items.len == 0) {
+    if (calls.items.len == 0 and !saw_non_hermes_tool_body) {
         if (std.mem.indexOf(u8, effective_text, "<function=") != null and
             std.mem.indexOf(u8, effective_text, "<parameter=") != null)
         {
-            if (parseHermesToolCall(allocator, effective_text)) |tc| {
-                var call = tc;
-                if (dialect != null and dialect != .function_tag) call.inferred = true;
-                try calls.append(allocator, call);
+            var bare_pos: usize = 0;
+            while (std.mem.indexOfPos(u8, effective_text, bare_pos, "<function=")) |fn_at| {
+                const tail = effective_text[fn_at..];
+                if (calls.items.len > 0 and
+                    std.mem.indexOf(u8, tail, "<parameter=") == null and
+                    std.mem.indexOf(u8, tail, "</function>") == null)
+                {
+                    break;
+                }
+                if (parseHermesToolCallSpan(allocator, tail)) |res| {
+                    var call = res.call;
+                    if (dialect != null and dialect != .function_tag) call.inferred = true;
+                    try calls.append(allocator, call);
+                    bare_pos = fn_at + res.consumed;
+                } else {
+                    bare_pos = fn_at + "<function=".len;
+                }
             }
         }
     }

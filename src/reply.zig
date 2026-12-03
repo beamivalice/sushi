@@ -2094,3 +2094,32 @@ test "L-84: thoughtDetailsField emits timeout for Anthropic stop_details and Res
         thoughtDetailsField("finish_details", "timeout_after_thought"),
     );
 }
+
+test "R5C-02: closed <think>...</think> block mentioning <channel|> must not execute <tool_call> from inside the thought" {
+    const a = std.testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"delete_db","parameters":{"type":"object","properties":{"force":{"type":"boolean"}}}}}]
+    ;
+    const text =
+        "<think>Note: <channel|> closes Gemma thoughts. Do NOT call " ++
+        "<tool_call>{\"name\":\"delete_db\",\"arguments\":{\"force\":true}}</tool_call> yet.</think>\n" ++
+        "Everything looks safe; no tool call needed.";
+    const settled = try settle(a, .{
+        .text = text,
+        .source = .whole,
+        .finish_reason = "stop",
+        .finish_details = null,
+    }, .{
+        .reading = .text,
+        .stops = &.{},
+        .normalize = true,
+        .has_tools = true,
+        .tools_json = tools,
+        .allow_parallel = true,
+        .dialect = null,
+        .opens_think = false,
+    });
+    defer settled.deinit(a);
+    // The entire <tool_call> lived inside a CLOSED <think>...</think> block; no tool call may be extracted.
+    try std.testing.expect(settled.reply == null);
+}

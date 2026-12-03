@@ -441,7 +441,7 @@ pub fn requiredParamIsBuried(
         var it = parsed.value.object.iterator();
         while (it.next()) |e| {
             const prop = props.get(e.key_ptr.*) orelse continue;
-            if (containerItemDeclares(prop, name)) continue;
+            if (containerItemDeclares(prop, params, name, &budget)) continue;
             if (buriedParamIn(e.value_ptr, name, want, false) != null) return true;
         }
     }
@@ -527,19 +527,120 @@ pub fn coerceToolArgsToSchema(
     }
 }
 
+/// Resolve a local JSON Pointer `$ref` (`#/...`) inside `root` (RFC 6901 `~1`/`~0` decoding).
+fn resolveLocalRef(root: std.json.ObjectMap, ref: []const u8) ?std.json.Value {
+    if (ref.len == 0 or ref[0] != '#') return null;
+    if (ref.len == 1) return .{ .object = root };
+    if (ref[1] != '/') return null;
+    var cur: std.json.Value = .{ .object = root };
+    var it = std.mem.splitScalar(u8, ref[2..], '/');
+    while (it.next()) |seg| {
+        if (cur != .object) return null;
+        if (std.mem.indexOfScalar(u8, seg, '~') == null) {
+            cur = cur.object.get(seg) orelse return null;
+            continue;
+        }
+        var buf: [256]u8 = undefined;
+        var len: usize = 0;
+        var i: usize = 0;
+        while (i < seg.len) : (i += 1) {
+            if (len >= buf.len) return null;
+            if (seg[i] == '~' and i + 1 < seg.len) {
+                if (seg[i + 1] == '1') {
+                    buf[len] = '/';
+                    len += 1;
+                    i += 1;
+                    continue;
+                } else if (seg[i + 1] == '0') {
+                    buf[len] = '~';
+                    len += 1;
+                    i += 1;
+                    continue;
+                }
+            }
+            buf[len] = seg[i];
+            len += 1;
+        }
+        cur = cur.object.get(buf[0..len]) orelse return null;
+    }
+    return cur;
+}
+
+/// Does `schema` (following `$ref` / `anyOf` / `oneOf` / `allOf`, bounded by `budget` and
+/// `schema_ref_depth`) declare `name` in its `properties` map? Fails closed to `true` when
+/// `budget` is exhausted so valid per-item fields are never destructively stripped.
+fn schemaDeclaresProperty(
+    schema: std.json.Value,
+    root: std.json.ObjectMap,
+    name: []const u8,
+    budget: *json_schema.SchemaVisitBudget,
+    depth: u8,
+) bool {
+    if (!budget.consume()) return true;
+    if (schema != .object or depth > schema_ref_depth) return false;
+    if (schema.object.get("properties")) |props| {
+        if (props == .object and props.object.get(name) != null) return true;
+    }
+    if (schema.object.get("$ref")) |r| {
+        if (r == .string) {
+            if (resolveLocalRef(root, r.string)) |target| {
+                if (schemaDeclaresProperty(target, root, name, budget, depth + 1)) return true;
+            }
+        }
+    }
+    inline for (.{ "anyOf", "oneOf", "allOf" }) |key| {
+        if (schema.object.get(key)) |branches| {
+            if (branches == .array) for (branches.array.items) |b| {
+                if (schemaDeclaresProperty(b, root, name, budget, depth + 1)) return true;
+            };
+        }
+    }
+    return false;
+}
+
 /// Does this container's ITEM schema declare `name` as one of its own
 /// properties? If it does, a `name` sitting inside it BELONGS there and must
 /// never be lifted out — a multi-file edit tool would lose its per-item paths.
-/// This is the whole safety argument for the hoist below, so it is deliberately
-/// conservative: no declared item `properties` map ⇒ nothing is proven ⇒ false.
-fn containerItemDeclares(prop: std.json.Value, name: []const u8) bool {
-    if (prop != .object) return false;
-    // Array property → the item schema. Object property → the schema itself.
-    const inner = if (prop.object.get("items")) |items| items else prop;
-    if (inner != .object) return false;
-    const props = inner.object.get("properties") orelse return false;
-    if (props != .object) return false;
-    return props.object.get(name) != null;
+/// Resolves `$ref` and union/composition wrappers (bounded by `budget`), failing
+/// closed to `true` on budget exhaustion so valid item fields are never stripped.
+fn containerItemDeclares(
+    prop: std.json.Value,
+    root: std.json.ObjectMap,
+    name: []const u8,
+    budget: *json_schema.SchemaVisitBudget,
+) bool {
+    return containerItemDeclaresDepth(prop, root, name, budget, 0);
+}
+
+fn containerItemDeclaresDepth(
+    prop: std.json.Value,
+    root: std.json.ObjectMap,
+    name: []const u8,
+    budget: *json_schema.SchemaVisitBudget,
+    depth: u8,
+) bool {
+    if (!budget.consume()) return true;
+    if (prop != .object or depth > schema_ref_depth) return false;
+    if (prop.object.get("$ref")) |r| {
+        if (r == .string) {
+            if (resolveLocalRef(root, r.string)) |target| {
+                if (containerItemDeclaresDepth(target, root, name, budget, depth + 1)) return true;
+            }
+        }
+    }
+    if (prop.object.get("items")) |items| {
+        if (schemaDeclaresProperty(items, root, name, budget, depth + 1)) return true;
+    } else {
+        if (schemaDeclaresProperty(prop, root, name, budget, depth + 1)) return true;
+    }
+    inline for (.{ "anyOf", "oneOf", "allOf" }) |key| {
+        if (prop.object.get(key)) |branches| {
+            if (branches == .array) for (branches.array.items) |b| {
+                if (containerItemDeclaresDepth(b, root, name, budget, depth + 1)) return true;
+            };
+        }
+    }
+    return false;
 }
 
 /// Scalar equality — the only shapes we ever hoist on. A container value is
@@ -656,7 +757,7 @@ pub fn hoistMisplacedRequiredParams(
             var it = parsed.value.object.iterator();
             while (it.next()) |e| {
                 const prop = props.get(e.key_ptr.*) orelse continue;
-                if (containerItemDeclares(prop, name)) continue;
+                if (containerItemDeclares(prop, params, name, &budget)) continue;
                 const v = buriedParamIn(e.value_ptr, name, want, false) orelse continue;
                 if (found) |f| {
                     if (!jsonScalarEql(f, v)) {
@@ -671,7 +772,7 @@ pub fn hoistMisplacedRequiredParams(
             it = parsed.value.object.iterator();
             while (it.next()) |e| {
                 const prop = props.get(e.key_ptr.*) orelse continue;
-                if (containerItemDeclares(prop, name)) continue;
+                if (containerItemDeclares(prop, params, name, &budget)) continue;
                 _ = buriedParamIn(e.value_ptr, name, want, true);
             }
             try parsed.value.object.put(parsed.arena.allocator(), name, found.?);
@@ -735,13 +836,7 @@ pub fn filterInferredBySchema(
 ///   • zero or multiple matching tools → null (ambiguity never guesses).
 pub fn inferBareJsonToolCalls(reading: reply_tags.Reading, allocator: std.mem.Allocator, text: []const u8, tools_json: []const u8) !?[]ParsedToolCall {
     // Strip a leading think block, mirroring parseToolCalls.
-    var effective_text = text;
-    var tags: reply_tags.Tags = .{ .reading = reading };
-    if (tool_reading.firstOutsideCalls(text, 0, true, &tags, .channel_close)) |end| {
-        effective_text = std.mem.trimStart(u8, text[end.pos + end.len ..], "\n ");
-    } else if (tool_reading.firstOutsideCalls(text, 0, true, &tags, .think_close)) |close| {
-        effective_text = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
-    }
+    const effective_text = tool_reading.stripLeadingThought(reading, text);
     var trimmed = std.mem.trimStart(u8, effective_text, "\n \t");
     // Skip one opening markdown fence line (``` or ```json etc.).
     if (std.mem.startsWith(u8, trimmed, "```")) {
@@ -859,9 +954,9 @@ pub fn parseForRequest(allocator: std.mem.Allocator, text: []const u8, tools_jso
     }
     if (opts.autocorrect) {
         if (tools_json) |tj| {
-            // A buried required param goes back where the schema says it lives BEFORE the types are coerced.
-            try hoistMisplacedRequiredParams(allocator, calls, tj);
+            // Coerce first so tag-dialect stringified containers become arrays/objects before hoisting.
             try coerceToolArgsToSchema(allocator, calls, tj);
+            try hoistMisplacedRequiredParams(allocator, calls, tj);
         }
     }
     return calls;
@@ -2199,4 +2294,54 @@ test "wide anyOf + $ref DAG completes in bounded time via shared visit budget an
         try testing.expectEqual(json_schema.max_schema_visits, budget_y.visited);
         try testing.expect(ns_y < 5 * std.time.ns_per_ms);
     }
+}
+
+test "R5C-04A: parseForRequest hoists buried required param in tag-dialect stringified arrays" {
+    const a = testing.allocator;
+    const tools_json =
+        \\[{"type":"function","function":{"name":"edit","parameters":{"type":"object",
+        \\"properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}}}}},
+        \\"required":["path","edits"]}}}]
+    ;
+    const text =
+        "<tool_call>\n<function=edit>\n<parameter=edits>\n" ++
+        "[{\"oldText\":\"a\",\"newText\":\"b\",\"path\":\"run.sh\"}]\n" ++
+        "</parameter>\n</function>\n</tool_call>";
+    const calls = (try parseForRequest(a, text, tools_json, .{ .reading = .text, .dialect = .function_tag, .allow_parallel = true, .autocorrect = true })) orelse return error.MissingCall;
+    defer {
+        for (calls) |tc| {
+            a.free(tc.name);
+            a.free(tc.arguments);
+        }
+        a.free(calls);
+    }
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+    defer parsed.deinit();
+    const top_path = parsed.value.object.get("path") orelse return error.MissingHoistedPath;
+    try testing.expectEqualStrings("run.sh", top_path.string);
+}
+
+test "R5C-04B: hoistMisplacedRequiredParams must resolve $ref in items before stripping per-item fields" {
+    const a = testing.allocator;
+    const tools_json =
+        \\[{"type":"function","function":{"name":"batch_edit","parameters":{"type":"object",
+        \\"$defs":{"EditItem":{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"]}},
+        \\"properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"$ref":"#/$defs/EditItem"}}},
+        \\"required":["path","edits"]}}}]
+    ;
+    var calls = [_]ParsedToolCall{.{
+        .name = try a.dupe(u8, "batch_edit"),
+        .arguments = try a.dupe(u8, "{\"edits\":[{\"path\":\"a.txt\",\"text\":\"hi\"}]}"),
+    }};
+    defer {
+        a.free(calls[0].name);
+        a.free(calls[0].arguments);
+    }
+    try hoistMisplacedRequiredParams(a, &calls, tools_json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+    defer parsed.deinit();
+    const item0 = parsed.value.object.get("edits").?.array.items[0].object;
+    // Because EditItem declares `path`, item0 must retain its `path` field!
+    try testing.expect(item0.get("path") != null);
+    try testing.expectEqualStrings("a.txt", item0.get("path").?.string);
 }

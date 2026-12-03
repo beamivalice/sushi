@@ -711,6 +711,7 @@ pub fn parseArgKeyToolCalls(allocator: std.mem.Allocator, text: []const u8, call
         // a weak model closes it with </arg_value>. The well-formed path is
         // unchanged: </arg_key> is the earliest close.
         var i: usize = name_end;
+        var truncated_value = false;
         while (true) {
             // Past the previous value, so a close a value spelled is not this call's.
             const call_end = std.mem.indexOfPos(u8, text, i, "</tool_call") orelse text.len;
@@ -721,9 +722,15 @@ pub fn parseArgKeyToolCalls(allocator: std.mem.Allocator, text: []const u8, call
                 continue;
             };
             const key_start = ak_at + ak_len;
-            const ak_close = earliestIndexOfAny(text, key_start, &.{ "</arg_key", "</arg_value" }) orelse break;
+            const ak_close = earliestIndexOfAny(text, key_start, &.{ "</arg_key", "</arg_value" }) orelse {
+                truncated_value = true;
+                break;
+            };
             const ak_close_len = tagLenAt(text[ak_close..], "</arg_key") orelse
-                tagLenAt(text[ak_close..], "</arg_value") orelse break;
+                tagLenAt(text[ak_close..], "</arg_value") orelse {
+                truncated_value = true;
+                break;
+            };
             // A doubled opener (`<arg_key><arg_key>K`) keys on the last one.
             var real_start = key_start;
             while (std.mem.indexOfPos(u8, text, real_start, "<arg_key")) |n| {
@@ -733,10 +740,19 @@ pub fn parseArgKeyToolCalls(allocator: std.mem.Allocator, text: []const u8, call
             const key = std.mem.trim(u8, text[real_start..ak_close], " \t\n\r");
             i = ak_close + ak_close_len;
             while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
-            const av_len = tagLenAt(text[i..], "<arg_value") orelse break;
+            const av_len = tagLenAt(text[i..], "<arg_value") orelse {
+                if (tagLenAt(text[i..], "</tool_call") == null) truncated_value = true;
+                break;
+            };
             const val_start = i + av_len;
-            const av_close = argValueClose(.text, text, val_start) orelse break;
-            const av_close_len = tagLenAt(text[av_close..], "</arg_value") orelse break;
+            const av_close = argValueClose(.text, text, val_start) orelse {
+                truncated_value = true;
+                break;
+            };
+            const av_close_len = tagLenAt(text[av_close..], "</arg_value") orelse {
+                truncated_value = true;
+                break;
+            };
             const value = text[val_start..av_close];
             i = av_close + av_close_len;
             if (key.len > 0 and args_map.getEntry(key) == null) {
@@ -750,7 +766,9 @@ pub fn parseArgKeyToolCalls(allocator: std.mem.Allocator, text: []const u8, call
         errdefer allocator.free(name_owned);
         try calls.append(allocator, .{ .name = name_owned, .arguments = args_str });
 
-        if (std.mem.indexOfPos(u8, text, i, "</tool_call")) |cl| {
+        if (truncated_value) {
+            pos = text.len;
+        } else if (std.mem.indexOfPos(u8, text, i, "</tool_call")) |cl| {
             const cl_len = tagLenAt(text[cl..], "</tool_call") orelse 0;
             pos = if (cl_len > 0) cl + cl_len else cl + "</tool_call".len;
         } else {
@@ -801,7 +819,16 @@ pub fn parseXmlElementToolCall(allocator: std.mem.Allocator, body: []const u8) ?
     return .{ .name = name_owned, .arguments = args_str };
 }
 
+pub const HermesCallSpan = struct {
+    call: ParsedToolCall,
+    consumed: usize,
+};
+
 pub fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8) ?ParsedToolCall {
+    return (parseHermesToolCallSpan(allocator, block) orelse return null).call;
+}
+
+pub fn parseHermesToolCallSpan(allocator: std.mem.Allocator, block: []const u8) ?HermesCallSpan {
     const fn_start_tag = "<function=";
     const fn_start = std.mem.indexOf(u8, block, fn_start_tag) orelse return null;
     var name_start = fn_start + fn_start_tag.len;
@@ -817,17 +844,20 @@ pub fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8) ?Par
     args_map.append(allocator, '{') catch return null;
 
     const fn_body_start = if (block[name_end] == '>') name_end + 1 else name_end;
-    const fn_end = blk: {
+    var fn_end: usize = block.len - fn_body_start;
+    var consumed: usize = block.len;
+    {
         var from = fn_body_start;
         while (std.mem.indexOfPos(u8, block, from, "</function>")) |found| {
             if (hermesParamSpanEnclosing(block, found)) |past| {
                 from = past;
                 continue;
             }
-            break :blk found - fn_body_start;
+            fn_end = found - fn_body_start;
+            consumed = found + "</function>".len;
+            break;
         }
-        break :blk block.len - fn_body_start;
-    };
+    }
     const fn_body = block[fn_body_start .. fn_body_start + fn_end];
     // Qwen3.8 frames the body and every value with newlines; MiMo writes both bare,
     // so there a value's edge newlines are its own bytes.
@@ -894,9 +924,14 @@ pub fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8) ?Par
 
     args_map.append(allocator, '}') catch return null;
 
+    const name_owned = allocator.dupe(u8, fn_name) catch return null;
+    const args_owned = allocator.dupe(u8, args_map.items) catch {
+        allocator.free(name_owned);
+        return null;
+    };
     return .{
-        .name = allocator.dupe(u8, fn_name) catch return null,
-        .arguments = allocator.dupe(u8, args_map.items) catch return null,
+        .call = .{ .name = name_owned, .arguments = args_owned },
+        .consumed = consumed,
     };
 }
 

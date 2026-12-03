@@ -83,7 +83,7 @@ pub const Node = struct {
     any_of_options: []const *const Node = &.{},
 
     /// Minimum additional stack frames below this node's own frame needed to emit a conforming value
-    /// (0 for scalars/`any`/`any_of`/`enum_`, >= 1 for containers, capped at `max_schema_depth + 1`).
+    /// (0 for scalars/`any`/`enum_`, >= 1 for containers, min-branch for `any_of`, capped at `max_schema_depth + 1`).
     min_depth: u8 = 0,
     /// Maximum `min_depth` among an object's non-`never` properties and `additionalProperties` schema.
     obj_max_prop_min_depth: u8 = 0,
@@ -220,41 +220,51 @@ const Ctx = struct {
     }
 };
 
-/// Compute exact minimum required container depth on every node via monotonic fixed-point
-/// relaxation (terminates in `<= cap + 1` passes over the `<= max_schema_visits` node graph).
+/// Compute exact minimum required container depth on every node via monotone decreasing fixed-point
+/// relaxation from `cap` (handles `.any_of`, constrained `.array`, constrained `.object`, and `.never`).
 fn computeMinDepths(nodes: []*Node) void {
     const cap: u8 = @intCast(max_schema_depth + 1);
     for (nodes) |n| {
         n.min_depth = switch (n.kind) {
-            .never => cap,
-            .array, .object => 1,
-            .any, .any_of, .null_, .boolean, .integer, .number, .string, .enum_ => 0,
+            .never, .any_of => cap,
+            .array => if ((n.arr_min_items orelse 0) == 0) 1 else cap,
+            .object => if (n.obj_required == 0) 1 else cap,
+            .any, .null_, .boolean, .integer, .number, .string, .enum_ => 0,
         };
         n.obj_max_prop_min_depth = 0;
     }
     var iter: usize = 0;
-    while (iter <= cap) : (iter += 1) {
+    while (iter <= nodes.len) : (iter += 1) {
         var changed = false;
         for (nodes) |n| {
             var want: u8 = n.min_depth;
             switch (n.kind) {
+                .any_of => {
+                    var best: u8 = cap;
+                    for (n.any_of_options) |opt| {
+                        if (opt.min_depth < best) best = opt.min_depth;
+                    }
+                    want = best;
+                },
                 .array => {
                     if ((n.arr_min_items orelse 0) > 0) {
                         const child_d: u8 = if (n.arr_items) |it| it.min_depth else 0;
-                        const req: u8 = @min(cap, child_d +| 1);
-                        if (req > want) want = req;
+                        want = @min(cap, child_d +| 1);
                     }
                 },
                 .object => {
-                    for (n.obj_properties) |p| {
-                        if (!p.required) continue;
-                        const req: u8 = @min(cap, p.schema.min_depth +| 1);
-                        if (req > want) want = req;
+                    if (n.obj_required > 0) {
+                        var max_req: u8 = 0;
+                        for (n.obj_properties) |p| {
+                            if (!p.required) continue;
+                            if (p.schema.min_depth > max_req) max_req = p.schema.min_depth;
+                        }
+                        want = @min(cap, max_req +| 1);
                     }
                 },
                 else => {},
             }
-            if (want != n.min_depth) {
+            if (want < n.min_depth) {
                 n.min_depth = want;
                 changed = true;
             }
@@ -1166,5 +1176,33 @@ test "type list length cap and global SchemaVisitBudget refuse adversarial branc
             try testing.expectError(error.InvalidSchema, got);
             try testing.expect(std.mem.indexOf(u8, detail.text(), "nesting") != null);
         }
+    }
+}
+
+test "R5C-05: computeMinDepths tracks container depth through anyOf/oneOf and rejects unsatisfiable recursive unions" {
+    const a = testing.allocator;
+    // 1. Unsatisfiable recursive anyOf cycle must be rejected at parse time just like direct object/array cycles.
+    {
+        const bad = "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"c\":{\"$ref\":\"#\"}},\"required\":[\"c\"]}]}";
+        const v = try std.json.parseFromSlice(std.json.Value, a, bad, .{});
+        defer v.deinit();
+        var detail: Detail = .{};
+        const got = parseExplained(a, v.value, &detail);
+        if (got) |s| {
+            var owned = s;
+            owned.deinit();
+            return error.UnsatisfiableAnyOfAccepted;
+        } else |err| {
+            try testing.expectEqual(error.InvalidSchema, err);
+        }
+    }
+    // 2. Container-only anyOf (`object` | `array`) must report min_depth >= 1 (so a parent requiring it has min_depth >= 2).
+    {
+        const s_str =
+            \\{"type":"object","properties":{"c":{"$ref":"#"},"meta":{"anyOf":[{"type":"object","additionalProperties":false},{"type":"array"}]}},"required":["meta"],"additionalProperties":false}
+        ;
+        var s = try parseStr(a, s_str);
+        defer s.deinit();
+        try testing.expect(s.root.min_depth >= 2);
     }
 }

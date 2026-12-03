@@ -5319,3 +5319,32 @@ test "R3A-08: renderResponsesReasoningEcho preserves none and xhigh effort words
         try testing.expectEqualStrings(word, eff.string);
     }
 }
+
+test "R5C-03: Responses nested function tool accepted by toolsFault must preserve name/schema in buildToolsJson and match responsesToolExists/validateToolChoice" {
+    const a = testing.allocator;
+    const nested_tools_json =
+        \\[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]
+    ;
+    var parsed_tools = try std.json.parseFromSlice(std.json.Value, a, nested_tools_json, .{});
+    defer parsed_tools.deinit();
+
+    // 1. Ingress accepts the nested shape (consistent with appendFunctionToolEcho).
+    var fault_buf: [256]u8 = undefined;
+    try testing.expectEqual(@as(?[]const u8, null), request_parse.toolsFault(&fault_buf, parsed_tools.value, .responses));
+
+    // 2. buildToolsJson must preserve the function name and parameters (not emit name:"" / parameters:{}).
+    const built = try responses_mod.buildToolsJson(a, parsed_tools.value.array);
+    defer a.free(built);
+    var built_parsed = try std.json.parseFromSlice(std.json.Value, a, built, .{});
+    defer built_parsed.deinit();
+    const fn_obj = built_parsed.value.array.items[0].object.get("function").?.object;
+    try testing.expectEqualStrings("get_weather", fn_obj.get("name").?.string);
+    try testing.expect(fn_obj.get("parameters").?.object.get("properties") != null);
+
+    // 3. responsesToolExists (findResponsesFunction) and validateToolChoice must recognize the nested tool.
+    try testing.expect(responsesToolExists(parsed_tools.value, "get_weather"));
+    try testing.expectEqual(
+        tool_calls_mod.ToolChoiceFault.none,
+        tool_calls_mod.validateToolChoice(a, .{ .named = "get_weather" }, true, built),
+    );
+}

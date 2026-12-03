@@ -6,6 +6,7 @@ const arch_chat = @import("arch/chat.zig");
 const template_engine = @import("template/template.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const log = @import("log.zig");
+const json_text = @import("text/json_text.zig");
 const utf8_seq = @import("text/utf8_seq.zig");
 const reply_tags = @import("reply_tags.zig");
 const tool_syntax = @import("tool_syntax.zig");
@@ -1580,13 +1581,17 @@ pub fn synthesizeToolFallbackMessages(
 
         if (rewrite_tool_calls and std.mem.eql(u8, msg.role, "assistant") and msg.tool_calls != null) {
             var b: template_engine.Builder = .{};
-            for (msg.tool_calls.?, 0..) |tc, n| for ([_]template_engine.Str{
-                server(if (n > 0 or msg.content.len > 0) "\n<tool_call>\n{\"name\": \"" else "<tool_call>\n{\"name\": \""),
-                .{ .bytes = tc.name, .origin = .assistant },
-                server("\", \"arguments\": "),
-                .{ .bytes = tc.arguments, .origin = .assistant },
-                server("}\n</tool_call>"),
-            }) |p| try b.append(arena, p);
+            for (msg.tool_calls.?, 0..) |tc, n| {
+                const esc_name = try json_text.innerAlloc(arena, tc.name);
+                const args_text = (try Arguments.of(arena, try utf8Text(arena, tc.arguments), .assistant)).text;
+                for ([_]template_engine.Str{
+                    server(if (n > 0 or msg.content.len > 0) "\n<tool_call>\n{\"name\": \"" else "<tool_call>\n{\"name\": \""),
+                    .{ .bytes = esc_name, .origin = .assistant },
+                    server("\", \"arguments\": "),
+                    .{ .bytes = args_text, .origin = .assistant },
+                    server("}\n</tool_call>"),
+                }) |p| try b.append(arena, p);
+            }
             // The calls are inlined as text, so the turn carries them no more.
             var rewritten = try msg.derive(arena, "assistant", &.{}, &.{b.str()});
             rewritten.tool_calls = null;
@@ -2197,11 +2202,13 @@ fn fallbackFormatChat(
                 try t(allocator, &result, "\n");
             }
             for (msg.tool_calls.?) |tc| {
+                const esc_name = try json_text.innerAlloc(ma, tc.name);
+                const args_text = (try Arguments.of(ma, try utf8Text(ma, tc.arguments), .assistant)).text;
                 try t(allocator, &result, "<tool_call>\n");
                 try t(allocator, &result, "{\"name\": \"");
-                try result.appendBytes(allocator, try utf8Text(ma, tc.name), .assistant);
+                try result.appendBytes(allocator, esc_name, .assistant);
                 try t(allocator, &result, "\", \"arguments\": ");
-                try result.appendBytes(allocator, try utf8Text(ma, tc.arguments), .assistant);
+                try result.appendBytes(allocator, args_text, .assistant);
                 try t(allocator, &result, "}\n</tool_call>");
             }
             try t(allocator, &result, "<|im_end|>\n");
