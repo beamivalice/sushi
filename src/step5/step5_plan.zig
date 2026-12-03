@@ -696,6 +696,14 @@ pub fn record(
                     try measureProbe(m, p, .{ .rows = n_use, .readout = .all, .keep_hidden = true, .kv = kv, .n = @min(1, deep), .phase = .draft, .drafter = d, .groups = widths[0..slots], .mtp_pos = 0 });
                     probes += 1;
                 }
+                // Also measure the 9..16-row BF16 NAX arm when `n_use` runs 17..32-row INT8, and the SIMD arm
+                // (`total <= PROJECT_ROWS_MAX`) when `n_use` runs NAX, so pre-draft clamping stays within `p.narrow`.
+                var clamped_buf: [2]usize = undefined;
+                for (draftBatchClampedWidths(slots, n_use, &clamped_buf)) |cw| {
+                    var cw_widths: [step5_mtp.max_batch_slots]u16 = @splat(@intCast(cw));
+                    try measureProbe(m, p, .{ .rows = cw, .readout = .all, .keep_hidden = true, .kv = kv, .n = @min(1, deep), .phase = .draft, .drafter = d, .groups = cw_widths[0..slots], .mtp_pos = mtp_wrap_pos });
+                    probes += 1;
+                }
             }
         }
     }
@@ -703,10 +711,8 @@ pub fn record(
     // 3. Joined decode and joined-groups verify envelopes.
     if (p.joined > 1) {
         const j_depths = [_]usize{ deep_close_clamped, deep };
-        const max_plain: usize = @min(p.joined, fwd.max_joined_slots);
-        const plain_widths = [_]usize{ max_plain, p.joined };
-        const n_plain: usize = if (p.joined > max_plain) 2 else 1;
-        for (plain_widths[0..n_plain]) |jw| {
+        var plain_buf: [4]usize = undefined;
+        for (plainJoinedProbeWidths(p.joined, fwd.max_joined_slots, &plain_buf)) |jw| {
             for (j_depths, 0..) |jd, ji| {
                 if (ji > 0 and jd == j_depths[0]) continue;
                 try measureProbe(m, p, .{ .rows = jw, .readout = .all, .keep_hidden = drafts or m.keep_hidden, .kv = kv, .n = jd, .phase = .joined, .joined = @intCast(jw) });
@@ -724,7 +730,7 @@ pub fn record(
                 var templates: [max_group_templates][joined_rows_max]u16 = undefined;
                 const n_tpl = groupWidthTemplates(d.num_layers, p.joined, slots, &templates);
                 if (n_tpl > 0) {
-                    const picks = group_policy.selectGroupProbeTemplates(templates[0..n_tpl], slots, null);
+                    const picks = group_policy.selectGroupProbeTemplates(templates[0..n_tpl], slots, group_probe_bf16_cap);
                     for (picks.tis[0..picks.len], picks.sums[0..picks.len]) |ti, sum_ti| {
                         const max_w = templates[ti][0];
                         const n_deep = reach -| max_w;
@@ -756,6 +762,62 @@ pub fn record(
         probes, reach, p.narrow.scratch >> 10, narrow_layout.scratch >> 10, narrow_layout.host >> 10, ms,
     });
     return p;
+}
+
+pub const group_probe_bf16_cap: usize = @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX);
+
+/// Plain joined decode probe widths covering `max_joined_slots`, full `joined`,
+/// the `9..16`-row BF16 NAX arm (`ROWS_NAX_BF16_MAX`), and the `<= 8`-row SIMD arm (`PROJECT_ROWS_MAX`).
+pub fn plainJoinedProbeWidths(joined: usize, max_joined_slots: usize, out: *[4]usize) []usize {
+    if (joined <= 1) return out[0..0];
+    const bf16_cap: usize = @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX);
+    const simd_cap: usize = @intCast(exl3.project_rows.PROJECT_ROWS_MAX);
+    const max_plain: usize = @min(joined, max_joined_slots);
+    const cands = [_]usize{
+        max_plain,
+        joined,
+        if (joined > bf16_cap) @min(joined, bf16_cap) else 0,
+        if (joined > simd_cap) @min(joined, simd_cap) else 0,
+    };
+    var n: usize = 0;
+    for (cands) |w| {
+        if (w <= 1) continue;
+        var dup = false;
+        for (out[0..n]) |prev| if (prev == w) {
+            dup = true;
+            break;
+        };
+        if (dup) continue;
+        out[n] = w;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// Extra `draftBatch` step widths below `n_use` covering the `9..16`-row BF16 NAX arm (`ROWS_NAX_BF16_MAX`)
+/// and `<= 8`-row SIMD arm (`PROJECT_ROWS_MAX`) when `slots * (n_use + 1)` crosses either cliff.
+pub fn draftBatchClampedWidths(slots: usize, n_use: usize, out: *[2]usize) []usize {
+    if (slots == 0 or n_use <= 1) return out[0..0];
+    const total = slots * (n_use + 1);
+    const caps = [_]usize{
+        @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX),
+        @intCast(exl3.project_rows.PROJECT_ROWS_MAX),
+    };
+    var n: usize = 0;
+    for (caps) |cap| {
+        if (total <= cap) continue;
+        const w = @min(n_use, cap / slots -| 1);
+        if (w < 1 or w >= n_use) continue;
+        var dup = false;
+        for (out[0..n]) |prev| if (prev == w) {
+            dup = true;
+            break;
+        };
+        if (dup) continue;
+        out[n] = w;
+        n += 1;
+    }
+    return out[0..n];
 }
 
 pub fn build(m: *Model, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConfig, wide_rows: usize) !*Plans {
@@ -1487,6 +1549,7 @@ pub const EnvelopeKeyInput = struct {
     resident: bool = true,
     slots_per_layer: u16 = 0,
     drop_n: u16 = 0,
+    cache_bias_on: bool = false,
     embed_gpu: bool = false,
     lm_head_stq: bool = false,
     trunk_stq: bool = false,
@@ -1589,6 +1652,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("resident", @intFromBool(in.resident));
     d.addInt("slots per layer", in.slots_per_layer);
     d.addInt("drop n", in.drop_n);
+    d.addInt("cache bias on", @intFromBool(in.cache_bias_on));
     d.addInt("embed gpu", @intFromBool(in.embed_gpu));
     d.addInt("lm head stq", @intFromBool(in.lm_head_stq));
     d.addInt("trunk stq", @intFromBool(in.trunk_stq));
@@ -1633,6 +1697,7 @@ pub fn envelopeKeyFor(
         .resident = if (m.experts) |e| e.plan.resident else true,
         .slots_per_layer = if (m.experts) |e| e.plan.slots_per_layer else 0,
         .drop_n = if (m.experts) |e| e.geometry.drop_n else 0,
+        .cache_bias_on = if (m.experts) |e| e.cache_bias > 0 else false,
         .embed_gpu = m.embed_gpu != null,
         .lm_head_stq = m.lm_head.stq != null,
         .trunk_stq = m.quant.trunk != null,

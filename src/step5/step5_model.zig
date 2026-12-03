@@ -1376,6 +1376,16 @@ pub const Model = struct {
         return try o.own(try mlx.newData(host.ptr, &[_]c_int{ci(experts)}, .float32));
     }
 
+    /// Whether streamed STQ wide prefill retains `last_moe_acc` across the layer boundary (`l -> l+1`).
+    /// Active in BOTH dry planning and live execution so `step5_plan.regionAt` measures the exact live cross-layer overlap.
+    pub fn prefillSplitKeepAccLive(use_split: bool, rows: c_int, on_engine: bool, has_drop: bool, warm_cache_only: bool) bool {
+        return use_split and rows >= 512 and on_engine and !has_drop and !warm_cache_only;
+    }
+
+    pub fn prefillSplitAsync(use_split: bool, rows: c_int, on_engine: bool, dry: bool, has_drop: bool, warm_cache_only: bool) bool {
+        return !dry and prefillSplitKeepAccLive(use_split, rows, on_engine, has_drop, warm_cache_only);
+    }
+
     fn moeStqStreamed(self: *Model, o: *Ops, l: usize, moe: fwd.Moe, ffn_in: Arr, engine: *expert_stream.Engine, at: ?fwd.At) !Arr {
         std.debug.assert(!self.stream_scratch.in_use);
         self.stream_scratch.in_use = true;
@@ -1410,17 +1420,20 @@ pub const Model = struct {
         const shared_opt: ?Arr = if (at == null) try fwd.forwardShared(o, &self.config, l, moe, ffn_in, null) else null;
         if (mlx.engine.isStream(o.s) and !dry) try mlx.engine.submit();
 
-        const pre_async = use_split and shape[0] >= 512 and mlx.engine.isStream(o.s) and !dry and engine.geometry.drop == null and !engine.warm_cache_only;
-        if (pre_async) {
+        const keep_acc_live = prefillSplitKeepAccLive(use_split, shape[0], mlx.engine.isStream(o.s), engine.geometry.drop != null, engine.warm_cache_only);
+        const pre_async = prefillSplitAsync(use_split, shape[0], mlx.engine.isStream(o.s), dry, engine.geometry.drop != null, engine.warm_cache_only);
+        if (keep_acc_live) {
             if (self.last_moe_acc) |prev| {
                 self.last_moe_acc = null;
                 defer _ = mlx.mlx_array_free(prev);
-                try mlx.engine.waitWritten(prev);
-            } else if (engine.pendingReaders() > 0) {
+                if (pre_async) try mlx.engine.waitWritten(prev);
+            } else if (pre_async and engine.pendingReaders() > 0) {
                 try mlx.check(mlx.mlx_synchronize(o.s));
             }
-            engine.drainPendingReaders();
-            try engine.startPrefillSplit(@intCast(l));
+            if (pre_async) {
+                engine.drainPendingReaders();
+                try engine.startPrefillSplit(@intCast(l));
+            }
         }
         errdefer if (pre_async) engine.cancelPrefillSplit();
 
@@ -1449,11 +1462,11 @@ pub const Model = struct {
             defer ko.deinit();
             const pk = try ko.own(mlx.mlx_array_new_data(slots.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .uint32));
             const acc = try o.own(try step5_stq.routedAs(ko.s, dec, limit, rb, ffn_in, pk, routed.weights, .bfloat16));
-            if (pre_async and l + 1 < self.config.num_hidden_layers) {
+            if (keep_acc_live and l + 1 < self.config.num_hidden_layers) {
                 var keep_acc = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(keep_acc);
                 try mlx.check(mlx.mlx_array_set(&keep_acc, acc));
-                try mlx.engine.submit();
+                if (pre_async) try mlx.engine.submit();
                 self.dropLastMoeAcc();
                 self.last_moe_acc = keep_acc;
             }

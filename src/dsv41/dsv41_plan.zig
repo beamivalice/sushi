@@ -1903,6 +1903,8 @@ pub const EnvelopeKeyInput = struct {
     drop_n: u16 = 0,
     keeps_scales: bool = false,
     borrow_from: usize = std.math.maxInt(usize),
+    cache_bias_on: bool = false,
+    pick_tolerance_on: bool = false,
     has_engram: bool = false,
     stq_experts: bool = false,
     tp_rank: u32 = 0,
@@ -1988,6 +1990,8 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("drop n", in.drop_n);
     d.addInt("keeps scales", @intFromBool(in.keeps_scales));
     d.addInt("borrow from", in.borrow_from);
+    d.addInt("cache bias on", @intFromBool(in.cache_bias_on));
+    d.addInt("pick tolerance on", @intFromBool(in.pick_tolerance_on));
     d.addInt("has engram", @intFromBool(in.has_engram));
     d.addInt("stq experts", @intFromBool(in.stq_experts));
     if (in.tp_size > 1) {
@@ -2072,6 +2076,8 @@ pub fn envelopeKeyFor(
         .drop_n = if (engine) |e| e.geometry.drop_n else 0,
         .keeps_scales = if (engine) |e| e.kept != null else false,
         .borrow_from = if (engine) |e| e.borrow_from else std.math.maxInt(usize),
+        .cache_bias_on = if (engine) |e| e.cache_bias > 0 else false,
+        .pick_tolerance_on = @import("../expert_plan.zig").pick_tolerance > 0,
         .has_engram = m.hash != null,
         .stq_experts = m.cfg.expert_dec != null,
         .tp_rank = if (tp.on()) tp.rank else 0,
@@ -2213,6 +2219,80 @@ test "dsv41 plan: envelopeKey invalidates on every key input mutation" {
     var m_band = base;
     m_band.wide_band_limit = 0;
     try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_band)));
+
+    var m_bias = base;
+    m_bias.cache_bias_on = true;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_bias)));
+
+    var m_tol = base;
+    m_tol.pick_tolerance_on = true;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_tol)));
+}
+
+test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {
+    const t = std.testing;
+    const expert_plan = @import("../expert_plan.zig");
+    const saved_tol = expert_plan.pick_tolerance;
+    defer expert_plan.pick_tolerance = saved_tol;
+    expert_plan.pick_tolerance = 0;
+
+    var m: Model = undefined;
+    m.cfg = .{};
+    m.layers = &.{};
+    m.lazy_head = true;
+    m.route_spec = true;
+    m.dspark = null;
+    m.act = .bfloat16;
+    m.qat_on = false;
+    m.ced_split = null;
+    m.pipe_depth = 0;
+    m.serves_rows = false;
+    m.joined_rows_cap = 0;
+    m.logits_rows = cfg_mod.ring_slack;
+    m.fused = false;
+    m.attn_f16 = false;
+    m.attn_nax = false;
+    m.index_nax = false;
+    m.hc_mix_nax = false;
+    m.attn_epilogue = false;
+    m.shared_fold = false;
+    m.decode_engram_ahead = false;
+    m.dspark_exact = false;
+    m.lazy_start = false;
+    m.pack_kv = false;
+    m.sync_layers = false;
+    m.attn_apart = false;
+    m.index_nax_keys = 0;
+    m.index_stream_tile = 0;
+    m.prefetch_lead_rows = 0;
+    m.hash = null;
+    m.vocab_lo = 0;
+    m.vocab_hi = 0;
+    m.loop = null;
+
+    var eng: expert_stream.Engine = undefined;
+    eng.plan = .{ .slots_per_layer = 32, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
+    eng.geometry = .{ .layers = 2, .experts = 64, .hidden = 64, .intermediate = 64 };
+    eng.kept = null;
+    eng.borrow_from = std.math.maxInt(u16);
+    eng.cache_bias = 0;
+    const mk: manifest.Key = .{ .scope = @splat('d'), .build = @splat('3') };
+
+    const k_base = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+    try t.expectEqualSlices(u8, &k_base, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false));
+
+    eng.cache_bias = 0.5;
+    const k_bias = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_base, &k_bias));
+    // Any positive cache_bias maps to cache_bias_on=true (same key).
+    eng.cache_bias = 1.25;
+    try t.expectEqualSlices(u8, &k_bias, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false));
+
+    eng.cache_bias = 0;
+    expert_plan.pick_tolerance = 0.1;
+    const k_tol = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_base, &k_tol));
+    try t.expect(!std.mem.eql(u8, &k_bias, &k_tol));
 }
 
 test "dsv41 plan: per-mode fixed_sizes keeps CED-only large fixed asks from triggering moving_ask warnings" {

@@ -43,6 +43,7 @@ pub const Probe = struct {
     groups: []const u16 = &.{},
     ns: []const usize = &.{},
     lm_head_nax: bool = false,
+    image_rows: u32 = 0,
 };
 
 pub const Phase = enum {
@@ -130,6 +131,11 @@ fn recordPass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fil
     }
     m.reset();
     defer m.reset();
+    var img_rows_arr: ?mlx.mlx_array = null;
+    defer if (img_rows_arr) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const splice_count: usize = if (m.config.vision != null and m.config.image_id < m.config.vocab and probe.image_rows > 0) @min(@as(usize, probe.image_rows), probe.rows) else 0;
     {
         var rec = plan.Recorder.begin(gpa);
         defer rec.deinit();
@@ -139,11 +145,22 @@ fn recordPass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fil
         defer core.endRecording() catch {};
         try m.dryState(probe.n, reach);
         if (held[0] != null) try m.makeLogitsBlocks();
+        if (splice_count > 0) {
+            var z = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(z);
+            const sh = [_]c_int{ 1, @intCast(splice_count + 1), @intCast(m.config.dim) };
+            try mlx.check(mlx.mlx_zeros(&z, &sh, 3, .float32, m.s));
+            img_rows_arr = z;
+        }
     }
     const ids = try gpa.alloc(u32, probe.rows);
     defer gpa.free(ids);
     spreadIds(&m.config, ids, ids_kind);
-    const wide_ok = probe.phase == .wide or probe.rows > @as(usize, @intCast(fwd.verify_rows_max));
+    if (splice_count > 0) {
+        @memset(ids[0..splice_count], m.config.image_id);
+    }
+    const vision: ?Model.VisionRows = if (img_rows_arr) |a| .{ .rows = a, .offset = 1 } else null;
+    const wide_ok = probe.phase == .wide or probe.rows > @as(usize, @intCast(fwd.verify_rows_max)) or splice_count > 0;
     var rec = plan.Recorder.begin(gpa);
     defer rec.deinit();
     {
@@ -151,7 +168,7 @@ fn recordPass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fil
         defer core.endRecording() catch {};
         const scope = if (wide_ok) try GemmScope.begin() else null;
         defer if (scope) |sc| sc.end();
-        const lg = try m.forwardServed(ids, null, probe.readout);
+        const lg = try m.forwardServed(ids, vision, probe.readout);
         if (probe.readout != .none) _ = mlx.mlx_array_free(lg);
     }
     return rec.end() catch |e| {
@@ -582,9 +599,9 @@ pub fn build(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const D
     return p;
 }
 
-fn measureWide(m: *Model, p: *const Plans, most: *plan.region.Need, rows: usize, n: usize, readout: Readout) !void {
+fn measureWide(m: *Model, p: *const Plans, most: *plan.region.Need, rows: usize, n: usize, readout: Readout, image_rows: u32) !void {
     if (rows == 0) return;
-    var passes = try recordChecked(m, p.gpa, .{ .rows = rows, .readout = readout, .keep_hidden = m.keep_hidden, .kv = p.kv, .n = n, .phase = .wide }, p.reach);
+    var passes = try recordChecked(m, p.gpa, .{ .rows = rows, .readout = readout, .keep_hidden = m.keep_hidden, .kv = p.kv, .n = n, .phase = .wide, .image_rows = image_rows }, p.reach);
     defer passes.deinit();
     try plan.probe.foldNeed(p.gpa, most, &passes, p.alignment, p.guard);
 }
@@ -604,10 +621,13 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     const n_widths: usize = if (rows > 1 and rows - 1 > span) 3 else if (span != rows and span > 0) 2 else 1;
     var most: plan.region.Need = .{};
     for (widths[0..n_widths]) |r| {
-        try measureWide(m, p, &most, r, p.reach -| r, .last);
-        try measureWide(m, p, &most, r, 0, .none);
+        try measureWide(m, p, &most, r, p.reach -| r, .last, 0);
+        try measureWide(m, p, &most, r, 0, .none, 0);
         if (straddleDepth(&m.config, p.reach, r)) |n| {
-            try measureWide(m, p, &most, r, n, .last);
+            try measureWide(m, p, &most, r, n, .last, 0);
+        }
+        if (m.config.vision != null and r > 0) {
+            try measureWide(m, p, &most, r, p.reach -| r, .last, @intCast(r));
         }
     }
     try p.wide_cache.put(p.gpa, rows, most);
@@ -633,6 +653,7 @@ pub const WarmSpec = struct {
     readout: Readout,
     phase: Phase = .forward,
     keep_hidden: bool = false,
+    image_rows: u32 = 0,
 };
 
 fn appendUniqueWarmSpec(list: *std.ArrayList(WarmSpec), gpa: std.mem.Allocator, reach: usize, spec: WarmSpec) !void {
@@ -800,6 +821,11 @@ pub fn coveringProbes(
         }
         try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = reach - rw, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
     }
+    // 5. Image splice gather pipelines (non-zero offset slice + concat + take).
+    if (c.vision != null) {
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = @min(@as(usize, 2), reach), .n = 0, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden, .image_rows = 1 });
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = wide_chunk, .n = 0, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden, .image_rows = @intCast(@min(wide_chunk, 4)) });
+    }
 
     return list.toOwnedSlice(gpa);
 }
@@ -829,6 +855,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
             .kv = p.kv,
             .n = sp.n,
             .phase = sp.phase,
+            .image_rows = sp.image_rows,
         }, p.reach, .zeros, .spread);
         passes_ran += passes.traces.len;
         passes.deinit();
@@ -1084,6 +1111,7 @@ pub const EnvelopeKeyInput = struct {
     resident: bool = true,
     slots_per_layer: u16 = 0,
     drop_n: u16 = 0,
+    cache_bias_on: bool = false,
     has_engram: bool = false,
     engram_hash: [16]u8 = @splat('0'),
     embed_gpu: bool = false,
@@ -1108,6 +1136,7 @@ pub const EnvelopeKeyInput = struct {
     products: u8 = 0,
     prefetch_lead_rows: u8 = 0,
     trunk_rates_hash: [16]u8 = @splat('0'),
+    expert_rates_hash: [16]u8 = @splat('0'),
 };
 
 fn fwdFlagsMask() u32 {
@@ -1144,10 +1173,41 @@ fn trunkRatesHash(m: *const Model) [16]u8 {
     return d.hex();
 }
 
+pub fn expertRatesHash(m: *const Model) [16]u8 {
+    var d: manifest.Digest = .{};
+    if (m.experts) |eng| {
+        d.addInt("exl3 n", eng.geometry.exl3_n);
+        const mask = eng.geometry.exl3_rates orelse 0;
+        d.addInt("exl3 rates lo", @truncate(mask));
+        d.addInt("exl3 rates hi", @truncate(mask >> 64));
+        for (0..m.config.layers) |l| {
+            if (l < m.config.dense_layers) continue;
+            const pools = eng.layerPools(@intCast(l));
+            d.addInt("groups", pools.groupCount());
+            for (0..pools.groupCount()) |g| {
+                d.addInt("slots", pools.slotsOf(g));
+                d.addInt("kept", pools.keptOf(g));
+            }
+        }
+    } else {
+        for (0..m.config.layers) |l| {
+            if (m.stq_experts[l]) |rb| {
+                d.addInt("rb groups", rb.count);
+                for (0..rb.count) |g| {
+                    d.addInt("rg0", rb.rates[g][0]);
+                    d.addInt("rg1", rb.rates[g][1]);
+                    d.addInt("rg2", rb.rates[g][2]);
+                }
+            }
+        }
+    }
+    return d.hex();
+}
+
 fn kindsHash(c: *const hy4_config.Config) [16]u8 {
     var d: manifest.Digest = .{};
     const n = @min(c.layers, c.kinds.len);
-    for (c.kinds[0..n]) |k| d.addInt("kind", @intFromEnum(k));
+    for (c.kinds[0..n]) |k| d.addInt("kind", @backingInt(k));
     return d.hex();
 }
 
@@ -1201,6 +1261,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("resident", @intFromBool(in.resident));
     d.addInt("slots per layer", in.slots_per_layer);
     d.addInt("drop n", in.drop_n);
+    d.addInt("cache bias on", @intFromBool(in.cache_bias_on));
     d.addInt("has engram", @intFromBool(in.has_engram));
     d.add("engram geom", &in.engram_hash);
     d.addInt("embed gpu", @intFromBool(in.embed_gpu));
@@ -1225,6 +1286,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("products", in.products);
     d.addInt("prefetch lead", in.prefetch_lead_rows);
     d.add("trunk rates", &in.trunk_rates_hash);
+    d.add("expert rates", &in.expert_rates_hash);
     return d.final();
 }
 
@@ -1260,6 +1322,7 @@ pub fn envelopeKeyFor(
         .resident = if (m.experts) |e| e.plan.resident else true,
         .slots_per_layer = if (m.experts) |e| e.plan.slots_per_layer else 0,
         .drop_n = if (m.experts) |e| e.geometry.drop_n else 0,
+        .cache_bias_on = if (m.experts) |e| e.cache_bias > 0 else false,
         .has_engram = m.hash != null,
         .engram_hash = engramHash(&m.config.engram),
         .embed_gpu = m.embed_gpu != null,
@@ -1281,9 +1344,10 @@ pub fn envelopeKeyFor(
         .pick_tg = @import("hy4_index.zig").pick_tg orelse 0,
         .fwd_flags = fwdFlagsMask(),
         .widen_block_bytes = fwd.widen_block_bytes,
-        .products = @intFromEnum(fwd.products),
+        .products = @backingInt(fwd.products),
         .prefetch_lead_rows = m.prefetch_lead_rows,
         .trunk_rates_hash = trunkRatesHash(m),
+        .expert_rates_hash = expertRatesHash(m),
     });
 }
 
@@ -1414,6 +1478,89 @@ test "hy4 plan: envelopeKey invalidates on every key input mutation" {
     var m_dec = base;
     m_dec.trunk_dec_code = 7;
     try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_dec)));
+
+    var m_bias = base;
+    m_bias.cache_bias_on = true;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_bias)));
+
+    var m_erates = base;
+    m_erates.expert_rates_hash = @splat('9');
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_erates)));
+}
+
+test "hy4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert rates change (N392-03)" {
+    const t = std.testing;
+    const expert_stream = @import("../expert_stream.zig");
+    const mk: manifest.Key = .{ .scope = @splat('h'), .build = @splat('3') };
+    const kv = KVQuantConfig.engine_default;
+
+    // 1. Streamed model: toggling cache_bias, exl3_rates, or per-group slots invalidates envelopeKeyFor.
+    var m: Model = undefined;
+    m.config = .{ .layers = 2, .dense_layers = 1 };
+    for (0..2) |l| {
+        m.layers[l].attn.gate.stq = null;
+        m.layers[l].attn.o.stq = null;
+    }
+    m.keep_hidden = false;
+    m.serves_requests = false;
+    m.streamed = true;
+    m.hash = null;
+    m.embed_gpu = null;
+    m.embed_gather = null;
+    m.lm_head_stq = null;
+    m.quant = .{};
+    m.prefetch_lead_rows = 0;
+    m.stq_experts = @splat(null);
+
+    var eng: expert_stream.Engine = undefined;
+    eng.layers = &.{};
+    eng.geometry = .{
+        .layers = 2,
+        .experts = 64,
+        .hidden = 64,
+        .intermediate = 64,
+        .exl3_n = 40,
+        .exl3_rates = (@as(u128, 1) << 32) | (@as(u128, 1) << 40),
+    };
+    eng.plan = .{ .slots_per_layer = 16, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
+    eng.cache_bias = 0;
+    m.experts = &eng;
+
+    const k0 = envelopeKeyFor(mk, &m, 4096, null, kv, false, 0, 0, 4, false);
+    try t.expectEqualSlices(u8, &k0, &envelopeKeyFor(mk, &m, 4096, null, kv, false, 0, 0, 4, false));
+
+    eng.cache_bias = 0.5;
+    const k_bias = envelopeKeyFor(mk, &m, 4096, null, kv, false, 0, 0, 4, false);
+    try t.expect(!std.mem.eql(u8, &k0, &k_bias));
+
+    eng.cache_bias = 0;
+    eng.geometry.exl3_rates = (@as(u128, 1) << 32);
+    const k_rates = envelopeKeyFor(mk, &m, 4096, null, kv, false, 0, 0, 4, false);
+    try t.expect(!std.mem.eql(u8, &k0, &k_rates));
+
+    // 2. Resident STQ model: changing stq_experts rate-group rates invalidates expertRatesHash and envelopeKeyFor.
+    m.experts = null;
+    m.streamed = false;
+    var rb: exl3.Ragged = undefined;
+    rb.count = 1;
+    rb.rates[0] = .{ 40, 40, 40 };
+    m.stq_experts[1] = rb;
+    const k_res0 = envelopeKeyFor(mk, &m, 4096, null, kv, false, 0, 0, 4, false);
+    m.stq_experts[1].?.rates[0] = .{ 48, 40, 40 };
+    const k_res1 = envelopeKeyFor(mk, &m, 4096, null, kv, false, 0, 0, 4, false);
+    try t.expect(!std.mem.eql(u8, &k_res0, &k_res1));
+
+    // 3. coolerPipelineScope also separates expert_quant_rates.
+    const model_mod = @import("../model.zig");
+    var cfg = model_mod.ModelConfig{
+        .model_type = "hy_v4_flash",
+        .hy4flash = .{ .layers = 2, .dim = 64, .dense_layers = 1, .experts = 8, .top_k = 2 },
+        .expert_quant_rate = .{ .n = 40 },
+        .expert_quant_rates = (@as(u128, 1) << 32) | (@as(u128, 1) << 40),
+    };
+    const s0 = @import("arch.zig").coolerPipelineScope(&cfg);
+    cfg.expert_quant_rates = (@as(u128, 1) << 32);
+    try t.expect(!std.mem.eql(u8, &s0, &@import("arch.zig").coolerPipelineScope(&cfg)));
 }
 
 test "hy4 plan: joined-groups verify and batched draft probe slots are non-empty for every joined >= 4" {
@@ -1601,6 +1748,18 @@ test "hy4 plan: coveringProbes covers shallow boundaries, narrow 1..narrow_cap d
     const empty = try coveringProbes(a, &rel_cfg, 0, 4096, 2048, false, false);
     defer a.free(empty);
     try t.expectEqual(@as(usize, 0), empty.len);
+
+    // 4. N392-05: vision-spliced WarmSpecs emitted iff config.vision != null.
+    var rel_img_probes: usize = 0;
+    for (rel) |sp| if (sp.image_rows > 0) {
+        rel_img_probes += 1;
+    };
+    try t.expect(rel_img_probes >= 2);
+    var text_only = rel_cfg;
+    text_only.vision = null;
+    const tx = try coveringProbes(a, &text_only, 256, 64, 32, false, false);
+    defer a.free(tx);
+    for (tx) |sp| try t.expectEqual(@as(u32, 0), sp.image_rows);
 }
 
 test "hy4 plan: makeWarmPipelines declines sealed engine and model without plans cleanly" {

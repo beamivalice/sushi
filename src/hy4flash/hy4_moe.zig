@@ -361,10 +361,16 @@ pub fn cachePenalty(gpa: std.mem.Allocator, scratch: *StreamScratch, o: *Ops, en
     return try o.own(try mlx.newData(host.ptr, &[_]c_int{@intCast(experts)}, .float32));
 }
 
+/// Whether streamed STQ wide prefill retains `last_moe_acc` across the layer boundary (`l -> l+1`).
+/// Active in BOTH dry planning and live execution so `hy4_plan.regionAt` measures the exact live cross-layer overlap.
+pub fn prefillSplitKeepAccLive(use_split: bool, rows: c_int, on_engine: bool, has_drop: bool, warm_cache_only: bool) bool {
+    return use_split and rows >= 512 and on_engine and !has_drop and !warm_cache_only;
+}
+
 pub fn prefillSplitAsync(use_split: bool, rows: c_int, on_engine: bool, dry: bool, has_drop: bool, warm_cache_only: bool) bool {
     // `Engine.startPrefillSplit` declines dropped-expert geometries (`error.ExpertDropped`) and speculatively reads
     // every expert from SSD; fall back to `prepareHostWide` when dropped or under cached-only warm clamping.
-    return use_split and rows >= 512 and on_engine and !dry and !has_drop and !warm_cache_only;
+    return !dry and prefillSplitKeepAccLive(use_split, rows, on_engine, has_drop, warm_cache_only);
 }
 
 pub fn rankHy4Picks(logits: []const f32, bias: []const f32, penalty: ?[]const f32, out: []u16, best: []f32) void {
@@ -421,17 +427,20 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
     // Start the independent shared expert before blocking on `hostPicksAsyncInto` so GPU runs it alongside router/SSD wait.
     const shared_opt: ?Arr = if (at == null) try fwd.moeShared(o, x, m, null) else null;
     if (mlx.engine.isStream(o.s) and !mlx.engine.dryOn()) try mlx.engine.submit();
+    const keep_acc_live = prefillSplitKeepAccLive(use_split, shape[0], mlx.engine.isStream(o.s), engine.geometry.drop != null, engine.warm_cache_only);
     const pre_async = prefillSplitAsync(use_split, shape[0], mlx.engine.isStream(o.s), dry, engine.geometry.drop != null, engine.warm_cache_only);
-    if (pre_async) {
+    if (keep_acc_live) {
         if (ctx.last_moe_acc.*) |prev| {
             ctx.last_moe_acc.* = null;
             defer _ = mlx.mlx_array_free(prev);
-            try mlx.engine.waitWritten(prev);
-        } else if (engine.pendingReaders() > 0) {
+            if (pre_async) try mlx.engine.waitWritten(prev);
+        } else if (pre_async and engine.pendingReaders() > 0) {
             try mlx.check(mlx.mlx_synchronize(o.s));
         }
-        engine.drainPendingReaders();
-        try engine.startPrefillSplit(@intCast(l));
+        if (pre_async) {
+            engine.drainPendingReaders();
+            try engine.startPrefillSplit(@intCast(l));
+        }
     }
     errdefer if (pre_async) engine.cancelPrefillSplit();
     // The picks steer the groups: a dry recording makes them up and plans the most groups there can be (D20).
@@ -462,11 +471,11 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
         defer ko.deinit();
         const pk = try ko.own(try mlx.newData(slots.ptr, &[_]c_int{ shape[0], shape[1] }, .uint32));
         const acc = try o.own(try hy4_stq.routed(ko.s, dec, g.swiglu_limit, rb, lat, pk, r.weights));
-        if (pre_async and l + 1 < ctx.config.layers) {
+        if (keep_acc_live and l + 1 < ctx.config.layers) {
             var keep_acc = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(keep_acc);
             try mlx.check(mlx.mlx_array_set(&keep_acc, acc));
-            try mlx.engine.submit();
+            if (pre_async) try mlx.engine.submit();
             dropLastMoeAcc(ctx.last_moe_acc);
             ctx.last_moe_acc.* = keep_acc;
         }

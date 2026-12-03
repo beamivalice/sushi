@@ -298,13 +298,30 @@ test "hy4 prefetch ranking: NaN logits leave no uninitialized candidate or score
     try std.testing.expectEqual(-std.math.inf(f32), best[2]);
 }
 
-test "hy4 streamed prefill split: async overlap declines when an expert is dropped" {
+test "hy4 streamed prefill split: async overlap declines when dropped while keep_acc_live stays active in dry and live (N392-04)" {
     try std.testing.expect(hy4_moe.prefillSplitAsync(true, 512, true, false, false, false));
     try std.testing.expect(!hy4_moe.prefillSplitAsync(true, 512, true, false, true, false));
     try std.testing.expect(!hy4_moe.prefillSplitAsync(true, 512, true, false, false, true));
     try std.testing.expect(!hy4_moe.prefillSplitAsync(true, 511, true, false, false, false));
     try std.testing.expect(!hy4_moe.prefillSplitAsync(true, 512, true, true, false, false));
     try std.testing.expect(!hy4_moe.prefillSplitAsync(false, 512, true, false, false, false));
+    try std.testing.expect(!hy4_moe.prefillSplitAsync(true, 512, false, false, false, false));
+
+    // N392-04: cross-layer `last_moe_acc` retention mirrors live `prefillSplitAsync(..., dry=false, ...)`
+    // so dry planning measures the exact live cross-layer overlap.
+    for ([_]bool{ false, true }) |use_split| {
+        for ([_]c_int{ 511, 512, 4096 }) |rows| {
+            for ([_]bool{ false, true }) |on_engine| {
+                for ([_]bool{ false, true }) |has_drop| {
+                    for ([_]bool{ false, true }) |warm_cache_only| {
+                        const keep = hy4_moe.prefillSplitKeepAccLive(use_split, rows, on_engine, has_drop, warm_cache_only);
+                        try std.testing.expectEqual(keep, hy4_moe.prefillSplitAsync(use_split, rows, on_engine, false, has_drop, warm_cache_only));
+                        try std.testing.expect(!hy4_moe.prefillSplitAsync(use_split, rows, on_engine, true, has_drop, warm_cache_only));
+                    }
+                }
+            }
+        }
+    }
 }
 
 test "hy4 model: wideClass ignores inactive layers beyond config.layers and rollbackFrom drops stale last_picks" {
