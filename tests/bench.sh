@@ -55,23 +55,23 @@ done
 NAME="$(basename "$PACK")"
 
 OUT="$HOME/.sushi/runs/bench-$TAG"
-mkdir -p "$OUT"
 QUIET="$HOME/.sushi/runs/QUIET"
 pid=""
 fans=""
 have_lock=0
+have_quiet=0
+fans_raised=0
 owner="bench-$TAG"
 
 cleanup() {
     local rc=$?
     [[ -n "$pid" ]] && kill "$pid" 2>/dev/null && wait "$pid" 2>/dev/null
     [[ -n "$fans" ]] && kill "$fans" 2>/dev/null
-    fanctl auto >/dev/null 2>&1
+    [[ "$fans_raised" -eq 1 ]] && fanctl auto >/dev/null 2>&1
+    [[ "$have_quiet" -eq 1 ]] && rm -f "$QUIET"
     [[ "$have_lock" -eq 1 ]] && "$LOCK" release "$owner" >/dev/null 2>&1
-    rm -f "$QUIET"
     echo "END bench $NAME rc=$rc" >> "$OUT/END"
 }
-trap cleanup EXIT
 
 # ── Refusals ──
 for p in sushi sushi-repack sushi-grid; do
@@ -81,12 +81,9 @@ pmset -g batt | grep -q "AC Power" || die "not on AC power: the release bench ti
 # The MLX submodules carry build-mlx.sh's patches in their working trees: their pins count, their edits do not.
 git -C "$ROOT" diff --quiet --ignore-submodules=dirty HEAD || die "the tree is dirty: commit first, the stamp names the commit"
 
-# ── Build, then the quiet window ──
+# ── Build ──
 until [ ! -e "$QUIET" ]; do sleep 10; done
 (cd "$ROOT" && taskpolicy -a "$ZIG" build -Doptimize=ReleaseFast) || die "build failed"
-touch "$QUIET"
-# A test binary already running when QUIET went up finishes before the boot (process-measurement 4d).
-while pgrep -x zig >/dev/null || pgrep -x clang >/dev/null || ps -axo comm= | grep -qE '/\.zig-cache/o/[^/]+/test[^/]*$'; do sleep 5; done
 
 COMMIT="$(git -C "$ROOT" rev-parse --short=8 HEAD)"
 SHA="$(shasum -a 256 "$BINARY" | cut -c1-16)"
@@ -99,26 +96,39 @@ cooling="fans at max with an idle under 50 C before the boot"
 [[ $studio -eq 1 ]] && cooling="no cooldown (a Mac Studio does not throttle)"
 STAMP="$STAMP\\nServer flags: ${SERVER_FLAGS[*]:-defaults}. Private SSD prefix cache, one model per server, $cooling."
 
-# ── Lock, then cool ──
+# ── Lock, quiet window, then cool ──
+# Arm the cleanup trap strictly after acquiring the GPU lock so a refused second bench.sh
+# never clears QUIET mode or resets fans under a live benchmark.
 "$LOCK" acquire "$owner" || die "could not take the GPU lock"
 have_lock=1
+mkdir -p "$OUT"
+trap cleanup EXIT
+touch "$QUIET"
+have_quiet=1
+# A test binary already running when QUIET went up finishes before the boot (process-measurement 4d).
+while pgrep -x zig >/dev/null || pgrep -x clang >/dev/null || ps -axo comm= | grep -qE '/\.zig-cache/o/[^/]+/test[^/]*$'; do sleep 5; done
+
 # A Mac Studio does not throttle: no fans to raise and no idle before the boot.
 if [[ $studio -eq 1 ]]; then
     echo "bench.sh: Mac Studio, no cooldown" | tee -a "$OUT/bench.log"
 else
-fanctl max --ttl 900 >/dev/null 2>&1 || echo "bench.sh: fanctl max failed; the run is not thermally controlled" >&2
-# The fan daemon grants at most 15 min of max whatever the ttl asked, then goes back to auto: renew it for the whole run.
-( while sleep 300; do fanctl max --ttl 900 >/dev/null 2>&1; done ) &
-fans=$!
-hottest() {
-    fanctl status 2>/dev/null | python3 -c 'import json,sys; print(max(t["celsius"] for t in json.load(sys.stdin)["topTemps"]))' 2>/dev/null || echo 99
-}
-for _ in $(seq 1 36); do
-    t="$(hottest)"
-    [[ "${t%.*}" -lt 50 ]] && break
-    sleep 5
-done
-echo "bench.sh: die at ${t%.*} C at the boot" | tee -a "$OUT/bench.log"
+    if fanctl max --ttl 900 >/dev/null 2>&1; then
+        fans_raised=1
+        # The fan daemon grants at most 15 min of max whatever the ttl asked, then goes back to auto: renew it for the whole run.
+        ( while sleep 300; do fanctl max --ttl 900 >/dev/null 2>&1; done ) </dev/null >/dev/null 2>&1 &
+        fans=$!
+    else
+        echo "bench.sh: fanctl max failed; the run is not thermally controlled" >&2
+    fi
+    hottest() {
+        fanctl status 2>/dev/null | python3 -c 'import json,sys; print(max(t["celsius"] for t in json.load(sys.stdin)["topTemps"]))' 2>/dev/null || echo 99
+    }
+    for _ in $(seq 1 36); do
+        t="$(hottest)"
+        [[ "${t%.*}" -lt 50 ]] && break
+        sleep 5
+    done
+    echo "bench.sh: die at ${t%.*} C at the boot" | tee -a "$OUT/bench.log"
 fi
 # The GPU clock is read by `sushi bench` itself, which aborts a throttled request; the pressure level is only logged.
 pressure="$(notifyutil -g com.apple.system.thermalpressurelevel 2>/dev/null | sed -n 's/.* //p')"
