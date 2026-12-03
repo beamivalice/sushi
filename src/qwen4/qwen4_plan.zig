@@ -2143,6 +2143,17 @@ test "R4P-07 qwen4 plan: envelopeKeyFor invalidates on loop cd_omega, cd_ref, cd
     lp.s_hat_mode = .rms_match;
     const k_shat = envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false);
     try t.expect(!std.mem.eql(u8, &k_rms, &k_shat));
+
+    // With a Qwen4 config where `qwen4_sched.batches(cfg)` is true, toggling `lp.depth`
+    // between 1 (loop inactive) and 2 (loop active) must invalidate the envelope key.
+    xfm.config.model_type = "qwen4_exp";
+    xfm.config.full_attention_interval = 4;
+    try t.expect(@import("qwen4_sched.zig").batches(&xfm.config));
+    lp.depth = 1;
+    const k_d1 = envelopeKeyFor(mk, &xfm, 4096, kv, 1, null, 0, false);
+    lp.depth = 2;
+    const k_d2 = envelopeKeyFor(mk, &xfm, 4096, kv, 1, null, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_d1, &k_d2));
 }
 
 test "R4P-03 qwen4 plan: wide forward with skip_lm_head=false past logits_rows runs without WideFull (QWEN4_STQ_TINY)" {
