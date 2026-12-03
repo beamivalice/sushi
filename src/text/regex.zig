@@ -94,15 +94,29 @@ const State = struct {
     out: []Edge,
     /// True if this state is an accepting state.
     accept: bool,
-    /// True if this state can reach an accepting state at end-of-input via epsilon
-    /// and end-of-line/end-of-text assertions (for streaming `isAccepting`).
-    accept_at_end: bool = false,
 };
 
 const Edge = struct {
     transition: Transition,
     /// Target state index.
     target: StateIndex,
+};
+
+comptime {
+    std.debug.assert(max_states <= std.math.maxInt(u16));
+    std.debug.assert(max_states % 8 == 0);
+}
+
+const StackBitSet = struct {
+    bits: [max_states / 8]u8 = @splat(0),
+
+    inline fn isSet(self: *const StackBitSet, idx: usize) bool {
+        return (self.bits[idx >> 3] >> @intCast(idx & 7)) & 1 == 1;
+    }
+
+    inline fn set(self: *StackBitSet, idx: usize) void {
+        self.bits[idx >> 3] |= @as(u8, 1) << @intCast(idx & 7);
+    }
 };
 
 fn isWordByte(mb: ?u8) bool {
@@ -126,14 +140,17 @@ pub const Nfa = struct {
     classes: []ByteClass,
     start: StateIndex,
 
-    /// Populate `out` with the initial epsilon-closed state set using caller-provided `worklist`
-    /// (`worklist.len >= self.states.len`). Zero allocations.
+    /// Populate `out` with the initial state set using caller-provided `worklist`
+    /// (`worklist.len >= self.states.len`). Boundary assertions are deferred until
+    /// `stepInto` (when the next byte is known) or `isAccepting` (at end-of-input).
+    /// Zero allocations.
     pub fn startStatesInto(self: *const Nfa, out: *StateSet, worklist: []StateIndex) void {
+        _ = worklist;
         out.clear();
-        addClosureStreaming(self, out, worklist, self.start, null);
+        out.bits.set(self.start);
     }
 
-    /// Initial state set (after applying epsilon-closure).
+    /// Initial state set.
     pub fn startStates(self: *const Nfa, arena: std.mem.Allocator) Error!StateSet {
         var ss: StateSet = try .initEmpty(arena, self.states.len);
         errdefer ss.deinit(arena);
@@ -156,16 +173,47 @@ pub const Nfa = struct {
         return false;
     }
 
+    /// Returns true if any state in `states` can reach an accepting state at end-of-input
+    /// (`(states.prev_byte, null)`) via epsilon and satisfied zero-width assertions.
+    /// Zero heap allocations.
     pub fn isAccepting(self: *const Nfa, states: *const StateSet) bool {
+        std.debug.assert(self.states.len <= max_states);
+        var visited: StackBitSet = .{};
+        var worklist: [max_states]u16 = undefined;
+        var sp: usize = 0;
         var it = states.iterator();
-        while (it.next()) |s| {
-            if (self.states[s].accept_at_end) return true;
+        while (it.next()) |s_idx| {
+            if (self.states[s_idx].accept) return true;
+            if (!visited.isSet(s_idx)) {
+                visited.set(s_idx);
+                worklist[sp] = @intCast(s_idx);
+                sp += 1;
+            }
+        }
+        while (sp > 0) {
+            sp -= 1;
+            const state = worklist[sp];
+            for (self.states[state].out) |edge| {
+                const follow = switch (edge.transition) {
+                    .epsilon => true,
+                    .assert => |kind| evalAssert(kind, states.prev_byte, null),
+                    .byte, .class => false,
+                };
+                if (follow and !visited.isSet(edge.target)) {
+                    if (self.states[edge.target].accept) return true;
+                    visited.set(edge.target);
+                    worklist[sp] = @intCast(edge.target);
+                    sp += 1;
+                }
+            }
         }
         return false;
     }
 
     /// Step `current` by one input byte into pre-allocated `next` using caller-provided
-    /// `worklist` (`worklist.len >= self.states.len`). Zero allocations.
+    /// `worklist` (`worklist.len >= self.states.len`). Evaluates all zero-width assertions
+    /// at the exact `(current.prev_byte, byte)` boundary before consuming `byte`.
+    /// Zero heap allocations.
     pub fn stepInto(
         self: *const Nfa,
         current: *const StateSet,
@@ -173,16 +221,37 @@ pub const Nfa = struct {
         next: *StateSet,
         worklist: []StateIndex,
     ) void {
+        std.debug.assert(self.states.len <= max_states);
         next.clear();
+        next.prev_byte = byte;
+        var visited: StackBitSet = .{};
+        var sp: usize = 0;
         var it = current.iterator();
         while (it.next()) |s_idx| {
-            for (self.states[s_idx].out) |edge| {
-                const matched = switch (edge.transition) {
-                    .byte => |b| b == byte,
-                    .class => |cls_idx| self.classes[cls_idx].contains(byte),
-                    .epsilon, .assert => false,
-                };
-                if (matched) addClosureStreaming(self, next, worklist, edge.target, byte);
+            if (!visited.isSet(s_idx)) {
+                visited.set(s_idx);
+                worklist[sp] = @intCast(s_idx);
+                sp += 1;
+            }
+        }
+        while (sp > 0) {
+            sp -= 1;
+            const state = worklist[sp];
+            for (self.states[state].out) |edge| {
+                switch (edge.transition) {
+                    .epsilon => if (!visited.isSet(edge.target)) {
+                        visited.set(edge.target);
+                        worklist[sp] = edge.target;
+                        sp += 1;
+                    },
+                    .assert => |kind| if (evalAssert(kind, current.prev_byte, byte) and !visited.isSet(edge.target)) {
+                        visited.set(edge.target);
+                        worklist[sp] = edge.target;
+                        sp += 1;
+                    },
+                    .byte => |b| if (b == byte) next.bits.set(edge.target),
+                    .class => |cls_idx| if (self.classes[cls_idx].contains(byte)) next.bits.set(edge.target),
+                }
             }
         }
     }
@@ -261,48 +330,13 @@ fn addClosureAt(
     }
 }
 
-/// Iterative epsilon + start-anchor closure for incremental streaming steps where
-/// the upcoming byte is not yet known.
-fn addClosureStreaming(
-    nfa: *const Nfa,
-    set: *StateSet,
-    worklist: []StateIndex,
-    start: StateIndex,
-    prev: ?u8,
-) void {
-    if (set.contains(start)) return;
-    set.bits.set(start);
-    var sp: usize = 0;
-    worklist[sp] = start;
-    sp += 1;
-    while (sp > 0) {
-        sp -= 1;
-        const state = worklist[sp];
-        for (nfa.states[state].out) |edge| {
-            const follow = switch (edge.transition) {
-                .epsilon => true,
-                .assert => |kind| switch (kind) {
-                    .text_start => prev == null,
-                    .line_start => prev == null or prev.? == '\n',
-                    .text_end, .line_end, .word_boundary, .non_word_boundary => false,
-                },
-                .byte, .class => false,
-            };
-            if (follow and !set.contains(edge.target)) {
-                set.bits.set(edge.target);
-                worklist[sp] = edge.target;
-                sp += 1;
-            }
-        }
-    }
-}
-
 /// A set of NFA states. Backed by a dynamic bit set.
 pub const StateSet = struct {
     bits: std.DynamicBitSetUnmanaged,
+    prev_byte: ?u8 = null,
 
     pub fn initEmpty(arena: std.mem.Allocator, capacity: usize) Error!StateSet {
-        return .{ .bits = try .initEmpty(arena, capacity) };
+        return .{ .bits = try .initEmpty(arena, capacity), .prev_byte = null };
     }
 
     pub fn deinit(self: *StateSet, arena: std.mem.Allocator) void {
@@ -311,6 +345,7 @@ pub const StateSet = struct {
 
     pub fn clear(self: *StateSet) void {
         self.bits.unsetAll();
+        self.prev_byte = null;
     }
 
     pub fn contains(self: *const StateSet, idx: StateIndex) bool {
@@ -850,31 +885,6 @@ pub fn compileWithStateLimit(arena: std.mem.Allocator, pattern: []const u8, stat
     const frag = try p.parseExpr(0);
     if (p.peek() != null) return error.InvalidPattern;
     b.states.items[frag.accept].accept = true;
-    b.states.items[frag.accept].accept_at_end = true;
-
-    // Mark states that can reach an accepting state at end-of-input via epsilon
-    // and end-of-line/end-of-text assertions so streaming `isAccepting` works with `$`/`\z`.
-    var changed = true;
-    while (changed) {
-        changed = false;
-        var idx: usize = b.states.items.len;
-        while (idx > 0) {
-            idx -= 1;
-            if (b.states.items[idx].accept_at_end) continue;
-            for (b.states.items[idx].out) |edge| {
-                const is_end_step = switch (edge.transition) {
-                    .epsilon => true,
-                    .assert => |kind| kind == .line_end or kind == .text_end,
-                    .byte, .class => false,
-                };
-                if (is_end_step and b.states.items[edge.target].accept_at_end) {
-                    b.states.items[idx].accept_at_end = true;
-                    changed = true;
-                    break;
-                }
-            }
-        }
-    }
 
     const nfa = try arena.create(Nfa);
     nfa.* = .{
@@ -906,16 +916,14 @@ pub fn match(arena: std.mem.Allocator, nfa: *const Nfa, input: []const u8) Error
     defer if (heap_wl) |wl| arena.free(wl);
     const wl: []StateIndex = heap_wl orelse stack_wl[0..nfa.states.len];
 
-    const first_next: ?u8 = if (input.len > 0) input[0] else null;
-    addClosureAt(nfa, &cur, wl, nfa.start, null, first_next);
+    nfa.startStatesInto(&cur, wl);
     if (cur.isEmpty()) return false;
-    for (input, 0..) |c, i| {
-        const next_byte: ?u8 = if (i + 1 < input.len) input[i + 1] else null;
-        nfa.stepAtInto(&cur, c, next_byte, &next, wl);
+    for (input) |c| {
+        nfa.stepInto(&cur, c, &next, wl);
         std.mem.swap(StateSet, &cur, &next);
         if (cur.isEmpty()) return false;
     }
-    return nfa.hasAccept(&cur);
+    return nfa.isAccepting(&cur);
 }
 
 /// Substring search: returns true if `nfa` matches any slice of `input`,
@@ -1079,6 +1087,63 @@ test "anchors enforce start and end positions (M-03)" {
     defer s4.deinit(a);
     try testing.expect(s4.isEmpty());
     try testing.expect(!nfa.isAccepting(&s4));
+}
+
+fn streamMatchTest(pattern: []const u8, input: []const u8) !bool {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const nfa = try compile(a, pattern);
+    var cur = try nfa.startStates(a);
+    defer cur.deinit(a);
+    for (input) |c| {
+        const next = try nfa.step(&cur, c, a);
+        cur.deinit(a);
+        cur = next;
+        if (cur.isEmpty()) return false;
+    }
+    return nfa.isAccepting(&cur);
+}
+
+test "streaming startStates/step/isAccepting matches match() across all assertions (M-03)" {
+    const Case = struct { pat: []const u8, inp: []const u8, want: bool };
+    const cases = [_]Case{
+        .{ .pat = "\\bfoo\\b", .inp = "foo", .want = true },
+        .{ .pat = "\\bfoo\\b", .inp = "bfoob", .want = false },
+        .{ .pat = "foo\\b", .inp = "foo", .want = true },
+        .{ .pat = "foo\\b", .inp = "foob", .want = false },
+        .{ .pat = "\\bfoo", .inp = "foo", .want = true },
+        .{ .pat = "\\bfoo", .inp = "afoo", .want = false },
+        .{ .pat = "\\B", .inp = "", .want = true },
+        .{ .pat = "\\b", .inp = "", .want = false },
+        .{ .pat = "a\\Bb", .inp = "ab", .want = true },
+        .{ .pat = "a\\Bb", .inp = "a b", .want = false },
+        .{ .pat = "a\\b!", .inp = "a!", .want = true },
+        .{ .pat = "a\\B!", .inp = "a!", .want = false },
+        .{ .pat = "a$\\nb", .inp = "a\nb", .want = true },
+        .{ .pat = "a$\\nb", .inp = "ab", .want = false },
+        .{ .pat = "a\\n^b", .inp = "a\nb", .want = true },
+        .{ .pat = "a\\z\\nb", .inp = "a\nb", .want = false },
+        .{ .pat = "a\\n\\Ab", .inp = "a\nb", .want = false },
+        .{ .pat = "[\\s\\S]*(^abc$)[\\s\\S]*", .inp = "x\nabc\ny", .want = true },
+        .{ .pat = "[\\s\\S]*(^abc$)[\\s\\S]*", .inp = "xabc", .want = false },
+        .{ .pat = "$^", .inp = "", .want = true },
+        .{ .pat = "$^", .inp = "a", .want = false },
+        .{ .pat = "^abc$", .inp = "abc", .want = true },
+        .{ .pat = "^abc$", .inp = "abcd", .want = false },
+        .{ .pat = "^$", .inp = "", .want = true },
+        .{ .pat = "^$", .inp = "a", .want = false },
+        .{ .pat = "a^b", .inp = "ab", .want = false },
+        .{ .pat = "a$b", .inp = "ab", .want = false },
+        .{ .pat = "\\Aabc\\z", .inp = "abc", .want = true },
+        .{ .pat = "\\Aabc\\z", .inp = "abc\n", .want = false },
+    };
+    for (cases) |c| {
+        const m = try matchTest(c.pat, c.inp);
+        const s = try streamMatchTest(c.pat, c.inp);
+        try testing.expectEqual(c.want, m);
+        try testing.expectEqual(m, s);
+    }
 }
 
 test "word boundary assertions \\b and \\B (M-03)" {

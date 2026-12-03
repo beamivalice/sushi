@@ -1401,7 +1401,10 @@ fn searchFiles(ctx: Context, pattern: []const u8, path: []const u8) !Output {
             var hit = std.mem.indexOf(u8, line, pattern) != null;
             if (!hit and nfa != null) {
                 _ = line_arena.reset(.retain_capacity);
-                hit = regex.search(line_arena.allocator(), nfa.?, line) catch false;
+                hit = regex.search(line_arena.allocator(), nfa.?, line) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => false,
+                };
             }
             if (!hit) continue;
             const shown = line[0..@min(line.len, 200)];
