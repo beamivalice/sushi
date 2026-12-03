@@ -65,7 +65,7 @@ function makeServer(opts = {}) {
       continue_after_thought: { file: null, flag: null, default: true, source: 'default', locked: false, applies: 'applies at once' },
       hf_cache: { file: null, flag: null, path: '/h/.cache/huggingface/hub', default: false, source: 'default', locked: false, applies: 'models are rescanned at once' },
       port: { file: null, flag: null, default: 12345, source: 'default', locked: false, applies: 'the next start; a running server keeps its port' },
-      wired_margin_gib: { file: null, flag: null, default: 1, min: 0, max: 32, source: 'default', locked: false, applies: 'applies at once: the next request and the next load use it' },
+      wired_margin_gib: { file: null, flag: null, default: 0, min: 0, max: 32, source: 'default', locked: false, applies: 'applies at once: the next request and the next load use it' },
       max_concurrent: { file: null, flag: null, default: 1, min: 1, max: 32, source: 'default', locked: false, applies: "applies to each model's next load; a model's own value outranks it" },
       max_request_mb: { file: null, default: 128, min: 1, max: 1024, source: 'default', locked: false, applies: 'applies at once to new requests; uploads already in progress keep their limit' },
     },
@@ -1240,7 +1240,7 @@ async function main() {
       const order = await page.evaluate(() => { const cmd = document.querySelector('#wiredCard .cmd'), row = document.querySelector('#wiredCard .set[data-key="wired_margin_gib"]'); return !!(cmd.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING); });
       assert.equal(order, true, 'the safety margin row follows the command row in the GPU memory card');
       assert.equal(await page.textContent('.set[data-key="wired_margin_gib"] label'), 'Safety margin (GB)');
-      assert.equal(await page.getAttribute('#marginGib', 'placeholder'), 'Default (1)');
+      assert.equal(await page.getAttribute('#marginGib', 'placeholder'), 'Default (0)');
       assert.match(await page.textContent('.set[data-key="wired_margin_gib"] .help'), /macOS, the window server and your other apps/, 'the row says who the margin protects');
       assert.match(await page.textContent('.set[data-key="wired_margin_gib"] .help'), /Raise it if your Mac stutters or apps misbehave while sushi works\. It applies once a GPU limit is set with the command above\.$/, 'the row says the margin binds only under a declared GPU limit');
       for (const value of ['33', '1.5', 'abc']) {

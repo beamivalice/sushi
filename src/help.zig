@@ -281,9 +281,9 @@ const shared =
     \\                        every 8192 tokens and each prompt's end
     \\                        (--prefix-cache-disk sizes them).
     \\  --wired-margin-gib <n>
-    \\                      How far under iogpu.wired_limit_mb a plan may
-    \\                        reach (default:
-    ++ std.fmt.comptimePrint(" {d}, integers {d}..{d}).\n", .{ model_settings.default_wired_margin_gib, model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max }) ++
+    \\                      Extra headroom kept unplanned under iogpu.wired_limit_mb
+    \\                        (default:
+    ++ std.fmt.comptimePrint(" {d} = auto, GPU floor + 512 MiB slack; integers {d}..{d}).\n", .{ model_settings.default_wired_margin_gib, model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max }) ++
     \\  --expert-pick-tolerance <n>
     \\                      LOSSY, streamed packs only (default: 0 = off,
     \\                        exact routing). A routed expert missing from the
@@ -463,7 +463,7 @@ pub const memory_bill_usage =
     \\  --max-concurrent <n>      Concurrent request slots to budget (1..64, default 1)
     \\  --prefix-cache-disk <sz>  SSD prefix cache cap (<n>{KB,MB,GB} or 0/off)
     \\  --prefix-cache-mem <sz>   RAM prefix cache budget (<n>{KB,MB,GB} or 0/off)
-    \\  --wired-margin-gib <n>    Safety margin under iogpu.wired_limit_mb (0..32 GiB)
+    \\  --wired-margin-gib <n>    Safety margin under iogpu.wired_limit_mb (default: 0 = auto, 0..32 GiB)
     \\  --qwen-gdn <16|32>        GDN recurrent state width
     \\  --drop-expert <n>         Drop n lowest-usage routed experts per layer (mult of 8)
     \\  --ds41-mlx-engine         Price DeepSeek-V4.1 on MLX instead of Sushi Cooler

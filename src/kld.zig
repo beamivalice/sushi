@@ -276,7 +276,8 @@ pub const USAGE =
     \\  --no-mtp              do not keep it (the default; the teacher runs without a head)
     \\  --expert-pick-tolerance <n>  compare only, LOSSY: swap a missed streamed expert for a cached one within n (0..0.6)
     \\  --expert-cache-bias <n>  compare only, LOSSY, DeepSeek-V4.1, Qwen3.8 and Hy4-Flash: score an uncached expert n lower at decode widths (0..2)
-    \\  --wired-margin-gib <n>  headroom under iogpu.wired_limit_mb (integers
+    \\  --wired-margin-gib <n>  extra headroom under iogpu.wired_limit_mb (default: 0 = auto,
+    \\                          integers
     ++ std.fmt.comptimePrint(" {d}..{d})\n", .{ model_settings_mod.wired_margin_gib_min, model_settings_mod.wired_margin_gib_max }) ++
     \\  --layer-major         native GLM BF16 teacher or a streamed checkpoint's calibration capture, --tokens 1:
     \\                        batches of windows run layer by layer, each layer's experts read once per batch;

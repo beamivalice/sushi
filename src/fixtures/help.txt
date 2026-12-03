@@ -293,8 +293,8 @@ Options:
                         every 8192 tokens and each prompt's end
                         (--prefix-cache-disk sizes them).
   --wired-margin-gib <n>
-                      How far under iogpu.wired_limit_mb a plan may
-                        reach (default: 1, integers 0..32).
+                      Extra headroom kept unplanned under iogpu.wired_limit_mb
+                        (default: 0 = auto, GPU floor + 512 MiB slack; integers 0..32).
   --expert-pick-tolerance <n>
                       LOSSY, streamed packs only (default: 0 = off,
                         exact routing). A routed expert missing from the

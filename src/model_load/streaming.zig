@@ -58,7 +58,7 @@ pub fn streamedHeadSupportedAt(io: std.Io, allocator: std.mem.Allocator, config:
 }
 
 /// The load preflight's readings, polled by `bills_machine.settleAvailableBytes` while memory still being released comes back:
-/// each read takes `bills_machine.FitReadings.nowFor` (using 0 GiB default wired margin for static-bill loads) and the bound the
+/// each read takes `bills_machine.FitReadings.nowFor` (using the resolved wired margin, default 0 GiB auto) and the bound the
 /// preflight compares its need with.
 pub const PreflightReader = struct {
     io: std.Io,

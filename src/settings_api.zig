@@ -1633,11 +1633,11 @@ test "settings api: a saved safety margin reaches the margin the ceiling reads a
     defer server_state.setWiredMarginFile(null);
     server_state.wired_margin_flag_bytes = null;
     var locks: model_settings.LaunchLocks = .{};
-    try testing.expectEqual(@as(u64, 1) << 30, server_state.wiredMarginBytes());
+    try testing.expectEqual(@as(u64, 0), server_state.wiredMarginBytes());
     try testing.expectEqualStrings("applies at once: the next request and the next load use it", applyWiredMargin(&locks, .{ .integer = 6 }, false));
     try testing.expectEqual(@as(u64, 6) << 30, server_state.wiredMarginBytes());
     _ = applyWiredMargin(&locks, null, false);
-    try testing.expectEqual(@as(u64, 1) << 30, server_state.wiredMarginBytes());
+    try testing.expectEqual(@as(u64, 0), server_state.wiredMarginBytes());
 
     server_state.wired_margin_flag_bytes = 3 << 30;
     locks.wired_margin_gib.pin("3", .{});
@@ -1669,7 +1669,7 @@ test "a saved margin of 0 is 0 in the file, the readback and a fresh process" {
     defer reloaded.deinit();
     try testing.expectEqual(@as(?u32, 0), model_settings.server(&reloaded).wired_margin_gib);
     server_state.setWiredMarginFile(null);
-    try testing.expectEqual(@as(u64, 1) << 30, server_state.wiredMarginBytes());
+    try testing.expectEqual(@as(u64, 0), server_state.wiredMarginBytes());
     server_state.setWiredMarginFile(model_settings.server(&reloaded).wired_margin_gib);
     try testing.expectEqual(@as(u64, 0), server_state.wiredMarginBytes());
     const body = try render(a, path, &reloaded, &.{}, &model_settings.launch_locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
@@ -2681,7 +2681,8 @@ test "settings api: a save forgets the stored load failures only for a key whose
         .{ .file = "{\"server\":{\"wired_margin_gib\":8}}", .body = "{\"server\":{\"wired_margin_gib\":8}}", .forgets = .none },
         .{ .file = "{\"server\":{\"wired_margin_gib\":2}}", .body = "{\"server\":{\"wired_margin_gib\":8}}", .forgets = .all },
         .{ .file = "{\"server\":{\"wired_margin_gib\":2}}", .body = "{\"server\":{\"wired_margin_gib\":8}}", .flag = true, .forgets = .none },
-        .{ .file = "{}", .body = "{\"server\":{\"wired_margin_gib\":1}}", .forgets = .none },
+        .{ .file = "{}", .body = "{\"server\":{\"wired_margin_gib\":0}}", .forgets = .none },
+        .{ .file = "{}", .body = "{\"server\":{\"wired_margin_gib\":1}}", .forgets = .all },
         .{ .file = "{\"server\":{\"wired_margin_gib\":4}}", .body = "{\"server\":{\"wired_margin_gib\":null}}", .forgets = .all },
         .{ .file = "{\"server\":{\"max_request_mb\":64}}", .body = "{\"server\":{\"port\":9000}}", .forgets = .none },
         .{ .file = "{\"/m/a\":{\"ctx_size\":4096}}", .body = "{\"model\":\"m\",\"set\":{\"ctx_size\":4096}}", .forgets = .none },

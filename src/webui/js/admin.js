@@ -1091,7 +1091,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   // The range is the server's, as for the request limit. The launch flag shows read-only in the box.
   const marginSpec = (p) => ({ type: "int", min: p.min, max: p.max });
   const marginRow = setRow("wired_margin_gib", "Safety margin (GB)", "marginGib", "Memory under the GPU limit that sushi never plans to use, kept for macOS and your other apps.", keyTerm("wired_margin_gib", "GPU safety margin"));
-  const marginIn = h("input", { id: "marginGib", type: "text", inputmode: "numeric", autocomplete: "off", placeholder: "Default (1)", "aria-label": "Safety margin under the GPU memory limit in GB", oninput: () => { A.marginText = marginIn.value; typed("wired_margin_gib"); renderMargin(A.settings.server.wired_margin_gib); }, onkeydown: (e) => enterTo(marginSave)(e) });
+  const marginIn = h("input", { id: "marginGib", type: "text", inputmode: "numeric", autocomplete: "off", placeholder: "Default (0)", "aria-label": "Safety margin under the GPU memory limit in GB", oninput: () => { A.marginText = marginIn.value; typed("wired_margin_gib"); renderMargin(A.settings.server.wired_margin_gib); }, onkeydown: (e) => enterTo(marginSave)(e) });
   const marginSave = h("button", { class: "btn sm primary", id: "marginSave", type: "button", text: "Save", onclick: () => {
     const v = adminControlValue(marginSpec(A.settings.server.wired_margin_gib), marginIn.value);
     if (v.ok) saveServer("wired_margin_gib", v.value, "Saved.", marginSave, "Saving…");
@@ -1479,7 +1479,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (A.marginText === shown) A.marginText = null;
     if ((locked || A.marginText === null) && marginIn.value !== shown) marginIn.value = shown;
     marginIn.placeholder = `Default (${p.default})`;
-    setText(marginRow.help, "Memory under the GPU limit that sushi never plans to use. macOS, the window server and your other apps use GPU memory too; this keeps room for them so a long prompt cannot push the Mac into a freeze or make other apps fail when the limit is reached. Default 1 GB; sushi keeps more on its own when it measures that other apps already use more. Raise it if your Mac stutters or apps misbehave while sushi works. It applies once a GPU limit is set with the command above.");
+    setText(marginRow.help, "Memory under the GPU limit that sushi never plans to use. macOS, the window server and your other apps use GPU memory too; this keeps room for them so a long prompt cannot push the Mac into a freeze or make other apps fail when the limit is reached. Default 0 GB (auto): sushi automatically leaves other apps' measured GPU floor plus 512 MB slack unplanned under the limit. Raise it if your Mac stutters or apps misbehave while sushi works. It applies once a GPU limit is set with the command above.");
     setText(marginRow.hint, locked ? flagHelp("wired_margin_gib", p.flag) : "");
     const text = marginIn.value.trim(), parsed = adminControlValue(marginSpec(p), text), dirty = !locked && text !== file, busy = marginSave.getAttribute("aria-busy") === "true";
     marginIn.disabled = locked;

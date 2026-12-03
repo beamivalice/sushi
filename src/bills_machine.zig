@@ -264,7 +264,7 @@ pub fn ceilingNow() Ceiling {
     return c;
 }
 
-/// The ceiling for a static-bill load (defaults wired margin to 0 GiB when no launch flag or saved setting overrides).
+/// The ceiling for a static-bill load (resolves via `staticWiredMarginBytes`, matching `ceilingNow()`'s 0 GiB auto default).
 pub fn ceilingNowStatic() Ceiling {
     var c = ceilingNow();
     c.margin = launch_state.staticWiredMarginBytes();
@@ -885,19 +885,19 @@ test "the declared ceiling reads the safety margin at call time: the saved value
     status.total_mem_override = 128 * gib;
     static_ceiling_override = 100 * gib;
     const limit = wiredLimitBytes();
-    try t.expectEqual(limit - 1 * gib, ceilingNow().floor().?);
+    try t.expectEqual(limit - GPU_FLOOR_SLACK_BYTES, ceilingNow().floor().?);
     launch_state.setWiredMarginFile(8);
     try t.expectEqual(limit - 8 * gib, ceilingNow().floor().?);
     launch_state.setWiredMarginFile(2);
     try t.expectEqual(limit - 2 * gib, ceilingNow().floor().?);
-    // A saved margin of 0 is a margin of 0, not the default.
+    // An explicit saved margin of 0 resolves to 0 (auto: GPU floor + 512 MiB slack).
     launch_state.setWiredMarginFile(0);
     try t.expectEqual(@as(u64, 0), launch_state.wiredMarginBytes());
     launch_state.wired_margin_flag_bytes = 4 * gib;
     try t.expectEqual(limit - 4 * gib, ceilingNow().floor().?);
 }
 
-test "static bill defaults wired margin to 0 GiB while dynamic bill defaults to 1 GiB, unless overridden" {
+test "static and default ceilings both default wired margin to 0 GiB (auto: floor + 512 MB slack), unless overridden" {
     const t = std.testing;
     const gib: u64 = 1 << 30;
     const limit_was = wired_limit_mb_override;
@@ -929,9 +929,9 @@ test "static bill defaults wired margin to 0 GiB while dynamic bill defaults to 
 
     const dyn = ceilingNow();
     const st = ceilingNowStatic();
-    try t.expectEqual(gib, dyn.margin);
+    try t.expectEqual(@as(u64, 0), dyn.margin);
     try t.expectEqual(@as(u64, 0), st.margin);
-    try t.expectEqual(limit - gib, dyn.planning());
+    try t.expectEqual(limit - GPU_FLOOR_SLACK_BYTES, dyn.planning());
     try t.expectEqual(limit - GPU_FLOOR_SLACK_BYTES, st.planning());
 
     // Explicit flag overrides both.
@@ -1051,10 +1051,13 @@ test "the bill plans the non-MLX GPU floor and the command-buffer size" {
     try t.expectEqual(@as(u64, 620 * mb), gpuFloorFrom(28_960 * mb, 28_280 * mb, 60 * mb));
     try t.expectEqual(@as(u64, 0), gpuFloorFrom(0, 28_280 * mb, 0));
     try t.expectEqual(@as(u64, 0), gpuFloorFrom(100 * mb, 200 * mb, 0));
-    // No reading keeps the operator's margin; a floor above margin - slack widens it.
-    try t.expectEqual(launch_state.WIRED_LIMIT_MARGIN_BYTES, wiredUnplannedBytes(launch_state.WIRED_LIMIT_MARGIN_BYTES, 0));
-    try t.expectEqual(launch_state.WIRED_LIMIT_MARGIN_BYTES, wiredUnplannedBytes(launch_state.WIRED_LIMIT_MARGIN_BYTES, 256 * mb));
-    try t.expectEqual(620 * mb + GPU_FLOOR_SLACK_BYTES, wiredUnplannedBytes(launch_state.WIRED_LIMIT_MARGIN_BYTES, 620 * mb));
+    // Default margin (0 = auto) leaves floor + 512 MiB slack; an explicit margin keeps at least that margin.
+    const gib: u64 = 1 << 30;
+    try t.expectEqual(GPU_FLOOR_SLACK_BYTES, wiredUnplannedBytes(launch_state.WIRED_LIMIT_MARGIN_BYTES, 0));
+    try t.expectEqual(256 * mb + GPU_FLOOR_SLACK_BYTES, wiredUnplannedBytes(launch_state.WIRED_LIMIT_MARGIN_BYTES, 256 * mb));
+    try t.expectEqual(gib, wiredUnplannedBytes(gib, 0));
+    try t.expectEqual(gib, wiredUnplannedBytes(gib, 256 * mb));
+    try t.expectEqual(620 * mb + GPU_FLOOR_SLACK_BYTES, wiredUnplannedBytes(gib, 620 * mb));
     // The default cadence bills nothing extra; 1000 MB bills about 1.07 GB.
     try t.expectEqual(@as(u64, 0), cadenceInflightBytes(BILL_FIT_MB_PER_BUFFER));
     try t.expectEqual(@as(u64, 0), cadenceInflightBytes(40));

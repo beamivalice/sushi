@@ -340,24 +340,26 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     defer bills_machine.wired_limit_mb_override = saved;
     bills_machine.wired_limit_mb_override = 120_000;
 
-    try t.expectEqual(@as(u64, 1 << 30), launch_state.WIRED_LIMIT_MARGIN_BYTES);
-    try t.expectEqual(@as(?u64, 118_976 * mb), bills_machine.wiredLimitFloor(120_000 * mb, total_ram, launch_state.WIRED_LIMIT_MARGIN_BYTES));
+    const one_gib: u64 = 1 << 30;
+    try t.expectEqual(@as(u64, 0), launch_state.WIRED_LIMIT_MARGIN_BYTES);
+    try t.expectEqual(@as(?u64, 119_488 * mb), bills_machine.wiredLimitFloor(120_000 * mb, total_ram, bills_machine.GPU_FLOOR_SLACK_BYTES));
+    try t.expectEqual(@as(?u64, 118_976 * mb), bills_machine.wiredLimitFloor(120_000 * mb, total_ram, one_gib));
     // Owner ruling: any declared value is a declaration, the macOS default's 75% of RAM and under included; none
     // declared is no floor; and however absurd the sysctl, never plan within the margin of physical RAM.
-    try t.expectEqual(@as(?u64, 97_280 * mb), bills_machine.wiredLimitFloor(98_304 * mb, total_ram, launch_state.WIRED_LIMIT_MARGIN_BYTES));
-    try t.expectEqual(@as(?u64, null), bills_machine.wiredLimitFloor(null, total_ram, launch_state.WIRED_LIMIT_MARGIN_BYTES));
-    try t.expectEqual(@as(?u64, 118_976 * mb), bills_machine.wiredLimitFloor(120_000 * mb, 0, launch_state.WIRED_LIMIT_MARGIN_BYTES));
-    try t.expectEqual(@as(?u64, total_ram - launch_state.WIRED_LIMIT_MARGIN_BYTES), bills_machine.wiredLimitFloor(400 * (1 << 30), total_ram, launch_state.WIRED_LIMIT_MARGIN_BYTES));
+    try t.expectEqual(@as(?u64, 97_280 * mb), bills_machine.wiredLimitFloor(98_304 * mb, total_ram, one_gib));
+    try t.expectEqual(@as(?u64, null), bills_machine.wiredLimitFloor(null, total_ram, one_gib));
+    try t.expectEqual(@as(?u64, 118_976 * mb), bills_machine.wiredLimitFloor(120_000 * mb, 0, one_gib));
+    try t.expectEqual(@as(?u64, total_ram - one_gib), bills_machine.wiredLimitFloor(400 * (1 << 30), total_ram, one_gib));
 
     const box96: u64 = 96_000 * mb;
     const six: u64 = 6 << 30;
     try t.expectEqual(@as(?u64, 90_000 * mb - six), bills_machine.wiredLimitFloor(90_000 * mb, box96, six));
     try t.expectEqual(@as(?u64, box96 - six), bills_machine.wiredLimitFloor(96_000 * mb, box96, six));
-    try t.expectEqual(@as(?u64, 90_000 * mb - launch_state.WIRED_LIMIT_MARGIN_BYTES), bills_machine.wiredLimitFloor(90_000 * mb, box96, launch_state.WIRED_LIMIT_MARGIN_BYTES));
+    try t.expectEqual(@as(?u64, 90_000 * mb - one_gib), bills_machine.wiredLimitFloor(90_000 * mb, box96, one_gib));
 
     // No floor is `physicalMemoryCeiling` exactly.
     const cfg = fixtures.qwen4ExpLive364kConfig();
-    const declared_floor = bills_machine.wiredLimitFloor(120_000 * mb, total_ram, launch_state.WIRED_LIMIT_MARGIN_BYTES).?;
+    const declared_floor = bills_machine.wiredLimitFloor(120_000 * mb, total_ram, one_gib).?;
     const footprint: u64 = 87_722 * mb;
     for ([_]u64{ 0, 12_934 * mb, 400 * (1 << 30) }) |free| {
         try t.expectEqual(

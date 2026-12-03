@@ -1027,7 +1027,7 @@ test "a Qwen request's growth commit covers the cache it reserves at the width t
     try testing.expectEqual(@as(usize, 0), bad);
 }
 
-test "static bill defaults wired margin to 0 GiB unless overridden across budgetFor, FitReadings, and defaultBudgetLimits" {
+test "static and default ceilings both default wired margin to 0 GiB (auto: 512 MiB slack) unless overridden across budgetFor, FitReadings, and defaultBudgetLimits" {
     const MiB: u64 = 1 << 20;
     const GiB: u64 = 1 << 30;
     const static_bill = @import("static_bill.zig");
@@ -1039,13 +1039,13 @@ test "static bill defaults wired margin to 0 GiB unless overridden across budget
     const st_default = bills_machine.FitReadings.nowFor(true);
     const dyn_default = bills_machine.FitReadings.nowFor(false);
     try testing.expectEqual(@as(u64, 0), st_default.ceiling.margin);
-    try testing.expectEqual(GiB, dyn_default.ceiling.margin);
-    try testing.expectEqual(@as(u64, 512 * MiB), st_default.ceiling.planning() - dyn_default.ceiling.planning());
+    try testing.expectEqual(@as(u64, 0), dyn_default.ceiling.margin);
+    try testing.expectEqual(st_default.ceiling.planning(), dyn_default.ceiling.planning());
 
     const st_limits = bills_machine.defaultBudgetLimitsFor(true);
     const dyn_limits = bills_machine.defaultBudgetLimitsFor(false);
     try testing.expectEqual(@as(u64, 512 * MiB), st_limits.margin);
-    try testing.expectEqual(GiB, dyn_limits.margin);
+    try testing.expectEqual(@as(u64, 512 * MiB), dyn_limits.margin);
 
     const budget_default = static_bill.budgetFor(before);
     const was_one = (Machine{ .total = 128 * GiB, .wired_mb = 123_000, .margin = GiB, .avail = 100 * GiB, .gpu_floor = 0 }).pin();

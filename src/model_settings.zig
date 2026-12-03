@@ -25,9 +25,9 @@ pub const default_preserve_thinking = true;
 pub const default_max_request_mb: u32 = 128;
 pub const max_request_mb_limit: u32 = 1024;
 /// The safety margin under the GPU memory limit, in GiB: `--wired-margin-gib` and `server.wired_margin_gib` share it.
-/// Static-bill loads default to `0` (`BILL_MARGIN_BYTES` and measured ledger terms cover their headroom).
-pub const default_wired_margin_gib: u32 = 1;
-pub const default_static_wired_margin_gib: u32 = 0;
+/// Defaults to `0` (auto: leave other apps' measured GPU floor + 512 MiB slack unplanned under a declared wired limit).
+pub const default_wired_margin_gib: u32 = 0;
+pub const default_static_wired_margin_gib: u32 = default_wired_margin_gib;
 pub const wired_margin_gib_min: u32 = 0;
 pub const wired_margin_gib_max: u32 = 32;
 
@@ -1607,7 +1607,7 @@ test "model_settings: server request limit reads a bounded MiB value" {
 
 test "model_settings: server.wired_margin_gib reads an integer from the lowest to the highest margin the launch flag takes" {
     const t = std.testing;
-    try t.expectEqual(@as(u32, 1), default_wired_margin_gib);
+    try t.expectEqual(@as(u32, 0), default_wired_margin_gib);
     const spec = findKey(&server_keys, "wired_margin_gib").?;
     try t.expectEqual(@as(f64, wired_margin_gib_min), spec.min);
     try t.expectEqual(@as(f64, wired_margin_gib_max), spec.max);
