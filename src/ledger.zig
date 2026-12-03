@@ -36,7 +36,7 @@ pub const Snapshot = struct {
     by_line: [lines]u64,
 
     pub fn of(s: Snapshot, line: Line) u64 {
-        return s.by_line[@intFromEnum(line)];
+        return s.by_line[@backingInt(line)];
     }
 
     /// What the load holds whatever its requests: every line but `state`, `media` and `parked`.
@@ -140,7 +140,7 @@ pub const Ledger = struct {
     }
 
     pub fn of(l: *const Ledger, line: Line) u64 {
-        return l.by_line[@intFromEnum(line)].load(.acquire);
+        return l.by_line[@backingInt(line)].load(.acquire);
     }
 
     /// Commits `bytes` to `line`, or refuses with nothing changed when the bill would pass the budget. An owner
@@ -163,7 +163,7 @@ pub const Ledger = struct {
                 return error.OverBudget;
             }
             have += it[1];
-            vals[@intFromEnum(it[0])] += it[1];
+            vals[@backingInt(it[0])] += it[1];
         }
         for (vals, &l.by_line) |v, *line| {
             if (line.load(.monotonic) != v) line.store(v, .seq_cst);
@@ -175,7 +175,7 @@ pub const Ledger = struct {
     pub fn release(l: *Ledger, line: Line, bytes: u64) void {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
-        const idx = @intFromEnum(line);
+        const idx = @backingInt(line);
         const prev_line = l.by_line[idx].load(.monotonic);
         std.debug.assert(prev_line >= bytes);
         const prev_total = l.total.load(.monotonic);
@@ -193,13 +193,13 @@ pub const Ledger = struct {
         for (&vals, &l.by_line) |*v, *line| v.* = line.load(.monotonic);
         var tot = l.total.load(.monotonic);
         for (from) |f| {
-            const idx = @intFromEnum(f[0]);
+            const idx = @backingInt(f[0]);
             std.debug.assert(vals[idx] >= f[1]);
             vals[idx] -= f[1];
             std.debug.assert(tot >= f[1]);
             tot -= f[1];
         }
-        vals[@intFromEnum(to)] += bytes;
+        vals[@backingInt(to)] += bytes;
         tot += bytes;
         for (vals, &l.by_line) |v, *line| {
             if (line.load(.monotonic) != v) line.store(v, .seq_cst);
@@ -212,7 +212,7 @@ pub const Ledger = struct {
     pub fn setLine(l: *Ledger, line: Line, bytes: u64) bool {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
-        const idx = @intFromEnum(line);
+        const idx = @backingInt(line);
         const prev = l.by_line[idx].load(.monotonic);
         if (prev == bytes) return false;
         const prev_total = l.total.load(.monotonic);
@@ -231,13 +231,13 @@ pub const Ledger = struct {
         for (&vals, &l.by_line) |*v, *line| v.* = line.load(.monotonic);
         var tot = l.total.load(.monotonic);
         for (from) |f| {
-            const idx = @intFromEnum(f[0]);
+            const idx = @backingInt(f[0]);
             std.debug.assert(vals[idx] >= f[1]);
             vals[idx] -= f[1];
             std.debug.assert(tot >= f[1]);
             tot -= f[1];
         }
-        const to_idx = @intFromEnum(to);
+        const to_idx = @backingInt(to);
         std.debug.assert(tot >= vals[to_idx]);
         tot = tot - vals[to_idx] + bytes;
         vals[to_idx] = bytes;
@@ -277,7 +277,7 @@ pub const Ledger = struct {
             const st: CedeState = .{
                 .limit = l.limit.load(.seq_cst),
                 .total = l.total.load(.seq_cst),
-                .parked = l.by_line[@intFromEnum(Line.parked)].load(.seq_cst),
+                .parked = l.by_line[@backingInt(Line.parked)].load(.seq_cst),
                 .floor = l.floor.load(.seq_cst),
                 .seen = l.seen.load(.seq_cst),
                 .held_whole = l.held_whole.load(.seq_cst),
@@ -362,7 +362,7 @@ pub const Ledger = struct {
         l.limit.store(next_limit, .seq_cst);
         l.updateContextLocked(next_limit);
         if (l.held_whole.load(.monotonic)) {
-            l.setUnseenLocked(next_limit -| l.seen.load(.monotonic) -| l.by_line[@intFromEnum(Line.parked)].load(.monotonic));
+            l.setUnseenLocked(next_limit -| l.seen.load(.monotonic) -| l.by_line[@backingInt(Line.parked)].load(.monotonic));
         }
         return given;
     }
@@ -377,7 +377,7 @@ pub const Ledger = struct {
         l.limit.store(next_limit, .seq_cst);
         l.updateContextLocked(next_limit);
         if (l.held_whole.load(.monotonic)) {
-            l.setUnseenLocked(next_limit -| l.seen.load(.monotonic) -| l.by_line[@intFromEnum(Line.parked)].load(.monotonic));
+            l.setUnseenLocked(next_limit -| l.seen.load(.monotonic) -| l.by_line[@backingInt(Line.parked)].load(.monotonic));
         }
     }
 
@@ -388,7 +388,7 @@ pub const Ledger = struct {
         defer l.writeUnlock(odd);
         l.held_whole.store(true, .seq_cst);
         l.seen.store(seen, .seq_cst);
-        l.setUnseenLocked(l.limit.load(.monotonic) -| seen -| l.by_line[@intFromEnum(Line.parked)].load(.monotonic));
+        l.setUnseenLocked(l.limit.load(.monotonic) -| seen -| l.by_line[@backingInt(Line.parked)].load(.monotonic));
     }
 
     /// What of the budget the engine's active count does not show now: the budget less the model bill it counts and
@@ -398,7 +398,7 @@ pub const Ledger = struct {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
         if (!l.held_whole.load(.monotonic)) return;
-        l.setUnseenLocked(l.limit.load(.monotonic) -| l.seen.load(.monotonic) -| l.by_line[@intFromEnum(Line.parked)].load(.monotonic));
+        l.setUnseenLocked(l.limit.load(.monotonic) -| l.seen.load(.monotonic) -| l.by_line[@backingInt(Line.parked)].load(.monotonic));
     }
 
     /// What this load adds to a reading outside it (`unseenBeside`).
@@ -546,9 +546,10 @@ pub fn decide(s: Snapshot, need: u64) Verdict {
     return .refuse;
 }
 
-/// The second gate, read after the ledger admits: free RAM below what the request will allocate means another program
-/// holds memory the budget counted. It can only refuse.
-pub fn freeRamRefuses(free_ram: u64, need: u64) bool {
+/// Advisory check read after the ledger admits: true when instantaneous free RAM is below what the request reserves
+/// (memory outside this server may need to be compressed or swapped by macOS). Logs a warning only; never refuses a
+/// request that fits the ledger's budget (#109).
+pub fn freeRamBelowNeed(free_ram: u64, need: u64) bool {
     return need > free_ram;
 }
 
@@ -666,7 +667,7 @@ test "the context is the room less the request's fixed terms over its rate a tok
 fn lineSnapshot(budget: u64, held: []const struct { Line, u64 }) Snapshot {
     var s: Snapshot = .{ .budget = budget, .committed = 0, .by_line = @splat(0) };
     for (held) |h| {
-        s.by_line[@intFromEnum(h[0])] += h[1];
+        s.by_line[@backingInt(h[0])] += h[1];
         s.committed += h[1];
     }
     return s;
@@ -727,11 +728,13 @@ test "a load on the ledger holds its budget whole: a reading outside it counts w
     try t.expectEqual(base + 200, unseenBeside(null));
 }
 
-test "free RAM is a gate that only refuses" {
+test "free RAM check flags when instantaneous free RAM is below a request's reservation" {
     const t = std.testing;
-    try t.expect(!freeRamRefuses(1000, 1000));
-    try t.expect(freeRamRefuses(999, 1000));
-    try t.expect(!freeRamRefuses(std.math.maxInt(u64), 0));
+    try t.expect(!freeRamBelowNeed(1000, 1000));
+    try t.expect(freeRamBelowNeed(999, 1000));
+    try t.expect(freeRamBelowNeed(0, 1));
+    try t.expect(!freeRamBelowNeed(0, 0));
+    try t.expect(!freeRamBelowNeed(std.math.maxInt(u64), 0));
 }
 
 test "a request's end puts what its state holds under another line in one step, past the budget only by bytes already held" {
