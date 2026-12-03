@@ -257,7 +257,7 @@ pub fn completeIds(allocator: std.mem.Allocator, lm: *LoadedModel, ids: []const 
     };
 
     const effective_ctx = bills_mlx.getEffectiveContextLength(config);
-    if (ids.len > effective_ctx) return error.PromptExceedsContext;
+    if (ids.len >= effective_ctx) return error.PromptExceedsContext;
     const sampling = requestSampling(config, req);
     const spec_request = requestSpec(config, req, lm.dflash != null, lm.mtp != null, request_admission.nativeMeasuredMoeHead(lm));
     const enable_mtp = request_admission.admitMtpForCtx(spec_request.mtp, ids.len);

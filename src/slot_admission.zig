@@ -656,36 +656,82 @@ pub fn admitsWithinMemory(bills: []const ?MemoryBill, live_company: bool, outsta
     return bills.len;
 }
 
-/// Like `admitsWithinMemory`, with per-candidate `outstanding` bytes: a candidate billed on a static ledger
-/// omits live slots whose reservation is already subtracted from that same ledger's `roomAfter(.parked)`.
-pub fn admitsWithinMemoryPerBill(bills: []const ?MemoryBill, live_company: bool, outstanding: []const u64) usize {
+/// Like `admitsWithinMemory`, partitioned by budget domain (`?*const Ledger`): each static-ledger domain (`&l`)
+/// tracks its own `live_company`, `outstanding`, and same-tick `promised` bytes independently of other ledgers and
+/// off-ledger models, while off-ledger candidates (`null`) share the off-ledger pool (static ledgers are already
+/// carved out globally via `ledger.unseenBeside`).
+pub fn admitsWithinMemoryPerBill(
+    bills: []const ?MemoryBill,
+    domains: []const ?*const @import("ledger.zig").Ledger,
+    live_company: []const bool,
+    outstanding: []const u64,
+) usize {
+    std.debug.assert(bills.len == domains.len);
+    std.debug.assert(bills.len == live_company.len);
     std.debug.assert(bills.len == outstanding.len);
-    var promised: u64 = 0;
-    for (bills, outstanding, 0..) |bill, out, i| {
+    for (bills, domains, live_company, outstanding, 0..) |bill, domain, live, out, i| {
         const b = bill orelse continue;
-        if ((live_company or i > 0) and b.needed +| (out +| promised) > b.available) return i;
-        promised +|= b.needed;
+        var promised: u64 = 0;
+        var prior_in_domain = false;
+        for (bills[0..i], domains[0..i]) |prev_bill, prev_domain| {
+            if (prev_domain != domain) continue;
+            if (prev_bill) |pb| {
+                promised +|= pb.needed;
+                prior_in_domain = true;
+            }
+        }
+        if ((live or prior_in_domain) and b.needed +| (out +| promised) > b.available) return i;
     }
     return bills.len;
 }
 
-fn slotReservedOnLedger(s: *const Slot, cand_ledger: ?*const @import("ledger.zig").Ledger) bool {
-    const cl = cand_ledger orelse return false;
-    if (s.ledger == null) return false;
-    const cfg = s.model.config orelse return false;
-    return cfg.static_ledger == cl;
+fn slotLedger(s: *const Slot) ?*const @import("ledger.zig").Ledger {
+    const cfg = s.model.config orelse return null;
+    return cfg.static_ledger;
+}
+
+fn slotCountsForDomain(s: *const Slot, cand_ledger: ?*const @import("ledger.zig").Ledger) bool {
+    const s_ledger = slotLedger(s);
+    if (s_ledger != cand_ledger) return false;
+    // On the same static ledger, once `s.ledger != null` its reservation is already subtracted from `roomAfter(.parked)`.
+    if (cand_ledger != null and s.ledger != null) return false;
+    return true;
+}
+
+fn liveCompanyForDomain(sch: *const Scheduler, cand_ledger: ?*const @import("ledger.zig").Ledger) bool {
+    if (cand_ledger) |l| {
+        if (l.of(.state) > 0 or l.of(.media) > 0) return true;
+        for (sch.prefilling.items) |s| if (slotLedger(s) == l) return true;
+        for (sch.decoding.items) |s| if (s.joinsTick() and slotLedger(s) == l) return true;
+        var cur = sch.cleanup_head;
+        while (cur) |s| : (cur = s.cleanup_next) {
+            if (s.admission.hold_counted and slotLedger(s) == l) return true;
+        }
+        return false;
+    }
+    for (sch.prefilling.items) |s| if (slotLedger(s) == null) return true;
+    for (sch.decoding.items) |s| if (s.joinsTick() and slotLedger(s) == null) return true;
+    var static_held: u32 = 0;
+    var it = ActiveSlotIter.init(sch);
+    while (it.next()) |s| {
+        if (s.admission.hold_counted) {
+            if (slotLedger(s) == null) return true;
+            static_held +|= 1;
+        }
+    }
+    return sch.live_hold.requests > static_held;
 }
 
 fn outstandingForLedger(sch: *const Scheduler, cand_ledger: ?*const @import("ledger.zig").Ledger) u64 {
     var outstanding: u64 = 0;
     for (sch.decoding.items) |s| {
-        if (!s.joinsTick() or slotReservedOnLedger(s, cand_ledger)) continue;
+        if (!s.joinsTick() or !slotCountsForDomain(s, cand_ledger)) continue;
         outstanding +|= slotOutstandingGrowth(s);
     }
     // A request still prefilling has its prefill's peak to come as well as its growth: what its bill priced it to
     // hold, less what it holds now (already subtracted from `cand_ledger` when `s.ledger != null` on the same ledger).
     for (sch.prefilling.items) |s| {
-        if (slotReservedOnLedger(s, cand_ledger)) continue;
+        if (!slotCountsForDomain(s, cand_ledger)) continue;
         outstanding +|= outstandingGrowth(@max(s.admission.admitted_held, s.admission.growth_commit), s.cache.residentBytes() +| sched.requestBytes(s));
     }
     return outstanding;
@@ -741,31 +787,35 @@ pub fn releaseHoldLocked(sch: *Scheduler, freed: LiveHold) void {
 /// `admitsWithinMemoryPerBill` over this tick's admits; called under `queue_mu`.
 pub fn memoryAdmitCount(sch: *Scheduler, admit_idx: []const usize) usize {
     const numbers_fn = sch.services.admission.numbers;
-    // A finished request whose slot is not freed yet still holds its memory: it is company too.
-    var live = sch.live_hold.requests > 0 or sch.prefilling.items.len > 0;
-    if (!live) for (sch.decoding.items) |s| {
-        if (s.joinsTick()) {
-            live = true;
-            break;
-        }
-    };
     var bills: [16]?MemoryBill = undefined;
+    var domains: [16]?*const @import("ledger.zig").Ledger = undefined;
+    var live: [16]bool = undefined;
     var outstanding: [16]u64 = undefined;
     const n = @min(admit_idx.len, bills.len);
     for (admit_idx[0..n], 0..) |idx, i| {
         bills[i] = null;
+        domains[i] = null;
+        live[i] = false;
         outstanding[i] = 0;
         const s = sch.pending.items[idx];
         const cfg = s.model.config orelse continue;
         // A model with no handle is not loaded, except where a test's own bill hook stands in for the load.
         if (s.model.handle == null and numbers_fn == null) continue;
-        bills[i] = static_bill.holdBill(cfg, s.full_prompt.len, s.max_tokens, s.deferred_media) orelse if (numbers_fn) |f|
-            f(cfg, s.full_prompt.len, s.max_tokens, s.cache.config, prefill_plan.visionPrefillUnchunked(s.vision_embeddings != null or s.deferred_media != null), s.enable_mtp)
-        else
-            null;
-        if (bills[i] != null) outstanding[i] = outstandingForLedger(sch, cfg.static_ledger);
+        domains[i] = cfg.static_ledger;
+        if (cfg.static_ledger != null) {
+            var protect: EntryIdSet = .{};
+            defer protect.deinit(sch.allocator);
+            protect.addLive(sch.allocator, sch, @intFromPtr(s.model)) catch {};
+            bills[i] = static_bill.holdBillProtecting(cfg, s.model, s.full_prompt.len, s.max_tokens, s.deferred_media, protect.items());
+        } else if (numbers_fn) |f| {
+            bills[i] = f(cfg, s.full_prompt.len, s.max_tokens, s.cache.config, prefill_plan.visionPrefillUnchunked(s.vision_embeddings != null or s.deferred_media != null), s.enable_mtp);
+        }
+        if (bills[i] != null) {
+            live[i] = liveCompanyForDomain(sch, cfg.static_ledger);
+            outstanding[i] = outstandingForLedger(sch, cfg.static_ledger);
+        }
     }
-    const admitted = admitsWithinMemoryPerBill(bills[0..n], live, outstanding[0..n]);
+    const admitted = admitsWithinMemoryPerBill(bills[0..n], domains[0..n], live[0..n], outstanding[0..n]);
     for (admit_idx[0..admitted], bills[0..admitted]) |idx, bill| {
         const s = sch.pending.items[idx];
         s.admission.growth_commit = if (bill) |b| b.commit else 0;
@@ -777,10 +827,13 @@ pub fn memoryAdmitCount(sch: *Scheduler, admit_idx: []const usize) usize {
             held.setMemoryHoldLogged(true);
             var siblings: u64 = 0;
             var promised: u64 = 0;
-            for (bills[0..admitted]) |bill| if (bill) |b| {
-                siblings += 1;
-                promised +|= b.needed;
-            };
+            for (bills[0..admitted], domains[0..admitted]) |bill, domain| {
+                if (domain != domains[admitted]) continue;
+                if (bill) |b| {
+                    siblings += 1;
+                    promised +|= b.needed;
+                }
+            }
             log.info("[admission] held: {d} tokens need ~{d}MB, ~{d}MB available beside live requests (~{d}MB of their growth outstanding, ~{d}MB to the {d} admitted with it); waiting for one to finish req={d}\n", .{
                 held.full_prompt.len, bills[admitted].?.needed >> 20, bills[admitted].?.available >> 20, outstanding[admitted] >> 20, promised >> 20, siblings, held.request_id,
             });
@@ -804,7 +857,6 @@ test "admitsWithinMemory: siblings are billed together, a lone request always pr
 }
 
 test "admissionPassArmed: the evict-to-admit pass runs for every served arch, never an unserved one" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
     const mimo = ModelConfig{ .model_type = "mimo_v2", .num_hidden_layers = 1, .has_sliding_window = true, .sliding_window = 128, .head_dim = 192 };
     const qwen4 = ModelConfig{ .model_type = "qwen4_exp" };
@@ -818,7 +870,6 @@ test "admissionPassArmed: the evict-to-admit pass runs for every served arch, ne
 }
 
 test "a resident MiMo batches decode in groups of the FP8 GEMV's row-identical width; a streamed one stays serial" {
-
     try test_note.needArchs(&.{"mimo2"});
     var cfg = std.mem.zeroes(model_mod.ModelConfig);
     cfg.model_type = "mimo_v2";
@@ -845,7 +896,6 @@ test "the batched group is capped by padding waste: the longest slot sorts last 
 }
 
 test "the pad-waste cap reads the arch's TRUE attention KV length, not cache.step" {
-
     try test_note.needArchs(&.{"qwen4"});
     // `cache.step` is 0 forever on a linear-layer-0 trunk, so the cap never fired there.
     const lens = [_]usize{ 1_000, 1_000, 60_000 };
@@ -1668,9 +1718,15 @@ test "memoryAdmitCount omits ledger-reserved prefilling slots for same-ledger ca
     try testing.expectEqual(@as(usize, 0), memoryAdmitCount(&sch, &.{0}));
     slot_a.ledger = .{ .reach = 4 * gb };
 
-    // Candidate on a different non-ledger model reads live GPU RAM (6 GB), so slot A's unallocated 4 GB still counts against it.
+    // Candidate on an off-ledger model already has `l`'s budget carved out via `ledger.unseenBeside(null)`,
+    // so static-ledger `slot_a` must not be double-counted against it; another off-ledger prefilling slot still counts.
     sch.pending.clearRetainingCapacity();
     try sch.pending.append(a, &cand_other);
+    try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{0}));
+
+    var slot_other = kvCapSlot(&model_other, &prompt, 0, 0);
+    slot_other.admission.admitted_held = 4 * gb;
+    try sch.prefilling.append(a, &slot_other);
     try testing.expectEqual(@as(usize, 0), memoryAdmitCount(&sch, &.{0}));
 }
 
@@ -1865,4 +1921,190 @@ test "releaseRequestState clears restored_entry and restored_whole so culled slo
     defer protect.deinit(a);
     try protect.addLive(a, &sch, model_id);
     try testing.expect(!protect.contains(42));
+}
+
+test "admitsWithinMemoryPerBill and memoryAdmitCount partition live_company, outstanding, and promised by budget domain" {
+    const a = testing.allocator;
+    const gb: u64 = 1 << 30;
+    const mb: u64 = 1 << 20;
+    const ledger_mod = @import("ledger.zig");
+
+    var l_a: ledger_mod.Ledger = .{};
+    defer l_a.letGo();
+    l_a.setBudget(20 * gb);
+    try l_a.reserve(.weights, 12 * gb, null);
+    l_a.terms = .{ .per_token = 1 * mb };
+    l_a.sealFloor(12 * gb, 4096, 65536, 16 * gb);
+    l_a.holdWhole(12 * gb);
+
+    // Pure per-domain promised check: Model B (off-ledger, 10G/20G) and Model A (static ledger, 4G/8G) both admit in one tick.
+    const bills = [_]?MemoryBill{
+        .{ .needed = 10 * gb, .available = 20 * gb },
+        .{ .needed = 4 * gb, .available = 8 * gb },
+    };
+    const domains = [_]?*const ledger_mod.Ledger{ null, &l_a };
+    const live_flags = [_]bool{ false, false };
+    const outs = [_]u64{ 0, 0 };
+    try testing.expectEqual(@as(usize, 2), admitsWithinMemoryPerBill(&bills, &domains, &live_flags, &outs));
+
+    // Live scheduler check: idle static-ledger Model A is not starved by off-ledger Model B's live slot,
+    // and off-ledger Model B does not double-count static-ledger Model A's prefilling slot.
+    var cfg_a = ModelConfig{ .model_type = "deepseek_v41", .max_position_embeddings = 65536 };
+    cfg_a.static_ledger = &l_a;
+    var lm_a: model_registry_mod.LoadedModel = undefined;
+    lm_a.id = "model-a";
+    lm_a.config = &cfg_a;
+    lm_a.handle = null;
+    lm_a.prefix_cache = null;
+
+    var cfg_b = ModelConfig{ .model_type = "mimo_v2", .max_position_embeddings = 65536 };
+    var lm_b: model_registry_mod.LoadedModel = undefined;
+    lm_b.id = "model-b";
+    lm_b.config = &cfg_b;
+    lm_b.handle = null;
+    lm_b.prefix_cache = null;
+
+    const StubBill = struct {
+        fn numbers(_: *const ModelConfig, _: usize, _: u32, _: trunk.KVQuantConfig, _: bool, _: bool) MemoryBill {
+            return .{ .needed = 4 * gb, .available = 12 * gb, .commit = 4 * gb, .held = 4 * gb };
+        }
+    };
+
+    var sch = submitTestScheduler(a, 8);
+    sch.services.admission.numbers = StubBill.numbers;
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.prefilling.deinit(a);
+    defer sch.deinitCleanupQueueForTest();
+
+    var prompt = [_]u32{1};
+    var live_b = kvCapSlot(&lm_b, &prompt, 1, 0);
+    live_b.admission.growth_commit = 10 * gb;
+    live_b.admission.admitted_held = 10 * gb;
+    try sch.decoding.append(a, &live_b);
+
+    var cand_a = kvCapSlot(&lm_a, &prompt, 4095, 0);
+    try sch.pending.append(a, &cand_a);
+    // Idle static-ledger Model A (4G need <= 8G room) admits despite unrelated Model B's 10G live slot.
+    try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{0}));
+
+    // Reverse: static-ledger Model A prefilling (10G on l_a) does not double-count against off-ledger Model B (4G/12G).
+    sch.decoding.clearRetainingCapacity();
+    sch.pending.clearRetainingCapacity();
+    cand_a.ledger = .{ .reach = 10 * gb };
+    cand_a.admission.admitted_held = 10 * gb;
+    try sch.prefilling.append(a, &cand_a);
+
+    var cand_b = kvCapSlot(&lm_b, &prompt, 1, 0);
+    try sch.pending.append(a, &cand_b);
+    try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{0}));
+}
+
+test "memoryAdmitCount holds static-ledger pending slot while a live sibling protects parked hot-cache bytes" {
+    const a = testing.allocator;
+    const gb: u64 = 1 << 30;
+    const mb: u64 = 1 << 20;
+    const ledger_mod = @import("ledger.zig");
+
+    var l: ledger_mod.Ledger = .{};
+    defer l.letGo();
+    l.setBudget(20 * gb);
+    try l.reserve(.weights, 8 * gb, null);
+    l.terms = .{ .per_token = 1 * mb };
+    l.sealFloor(8 * gb, 4096, 65536, 12 * gb);
+    l.holdWhole(8 * gb);
+
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 65536 };
+    cfg.static_ledger = &l;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    const hc = kvCapModel(&cfg, &lm);
+    defer lm.prefix_cache.?.deinit();
+
+    try hc.entries.append(a, .{
+        .id = 1,
+        .tokens = try a.dupe(u32, &.{ 1, 2, 3, 4 }),
+        .has_tools = false,
+        .snapshot = .{ .entries = &.{}, .step = 4, .allocator = a, .config = .dense },
+        .last_used = 1,
+        .quant_config = .dense,
+        .kv_bytes = 6 * gb,
+        .checkout = null,
+    });
+    try l.reserve(.state, 4 * gb, null);
+    static_bill.syncParked(&lm);
+
+    const StubBill = struct {
+        fn numbers(_: *const ModelConfig, _: usize, _: u32, _: trunk.KVQuantConfig, _: bool, _: bool) MemoryBill {
+            return .{ .needed = 0, .available = 0 };
+        }
+    };
+    var sch = submitTestScheduler(a, 8);
+    sch.services.admission.numbers = StubBill.numbers;
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.prefilling.deinit(a);
+    defer sch.deinitCleanupQueueForTest();
+
+    var prompt = [_]u32{1};
+    // Live Slot 1 holds Entry 1 (restored_whole=true) and 4 GiB .state.
+    var slot1 = kvCapSlot(&lm, &prompt, 1, 1);
+    slot1.ledger = .{ .reach = 4 * gb };
+    try sch.decoding.append(a, &slot1);
+
+    // Pending Slot 2 needs 6 GiB; roomAfter(.parked)=8 GiB, minus 6 GiB protected = 2 GiB -> must wait!
+    var slot2 = kvCapSlot(&lm, &prompt, 6143, 0);
+    try sch.pending.append(a, &slot2);
+    try testing.expectEqual(@as(usize, 0), memoryAdmitCount(&sch, &.{0}));
+
+    // Once Slot 1 finishes and drops protection, Entry 1 becomes evictable (room = 12 GiB) -> Slot 2 admits!
+    sch.decoding.clearRetainingCapacity();
+    l.release(.state, 4 * gb);
+    try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{0}));
+}
+
+test "publishLiveKvResidency updates static-ledger live_seen from live slots so unseen does not double-count allocated state" {
+    const a = testing.allocator;
+    const gb: u64 = 1 << 30;
+    const ledger_mod = @import("ledger.zig");
+    const base_unseen = ledger_mod.unseenBeside(null);
+
+    var l: ledger_mod.Ledger = .{};
+    defer l.letGo();
+    l.setBudget(80 * gb);
+    try l.reserve(.weights, 40 * gb, null);
+    l.holdWhole(40 * gb);
+    try l.reserve(.state, 20 * gb, null);
+    try testing.expectEqual(@as(u64, 40 * gb), l.unseenNow());
+
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 0 };
+    cfg.static_ledger = &l;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.id = "live-seen-model";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.prefix_cache = null;
+
+    var sch = submitTestScheduler(a, 8);
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.prefilling.deinit(a);
+    defer sch.deinitCleanupQueueForTest();
+
+    var prompt = [_]u32{1};
+    var slot = kvCapSlot(&lm, &prompt, 16, 0);
+    slot.ledger = .{ .reach = 20 * gb };
+    // Simulate a live slot with 0 resident bytes initially -> live_seen stays 0, unseen stays 40 GiB.
+    try sch.decoding.append(a, &slot);
+    scheduler_mod.test_hooks.publishLiveKvResidency(&sch);
+    try testing.expectEqual(@as(u64, 0), l.liveSeen());
+    try testing.expectEqual(@as(u64, 40 * gb), l.unseenNow());
+
+    // Simulate physically-allocated live KV/state (12 GiB in live_seen) -> unseen drops to 28 GiB, and release restores it.
+    l.setLiveSeen(12 * gb);
+    try testing.expectEqual(@as(u64, 28 * gb), l.unseenNow());
+    l.release(.state, 20 * gb);
+    try testing.expectEqual(@as(u64, 0), l.liveSeen());
+    try testing.expectEqual(@as(u64, 40 * gb), l.unseenNow());
+    l.letGo();
+    try testing.expectEqual(base_unseen, ledger_mod.unseenBeside(null));
 }

@@ -29,7 +29,9 @@ const launch_state = @import("server_state.zig");
 /// Capping by real free RAM makes the two prefill guards
 /// reject/clamp before that allocation is ever submitted.
 /// With no wired limit declared there is no user contract to respect, so free RAM bounds the ceiling (the #64 guard).
+/// When `free_system == 0` (OS query failed / unread), falls back to `working_set_limit` (matching `sushiAvailable`).
 pub fn physicalMemoryCeiling(working_set_limit: u64, mlx_footprint: u64, free_system: u64) u64 {
+    if (free_system == 0) return working_set_limit;
     return @min(working_set_limit, mlx_footprint +| free_system);
 }
 
@@ -219,6 +221,15 @@ pub const Ceiling = struct {
     /// `free` RAM (`physicalMemoryCeiling`).
     pub fn runtime(c: Ceiling, footprint: u64, free: u64) u64 {
         return gpuCeilingWithWiredFloor(c.working_set, footprint, free, c.floor());
+    }
+
+    /// Like `runtime`, taking an optional free-RAM reading so a known exhausted `0` (e.g. `os_free` saturated to 0
+    /// after subtracting unseen ledger reservations) still caps the ceiling at `footprint`, while an unread `null`
+    /// falls back to `working_set` (matching `sushiAvailableWithFree`).
+    pub fn runtimeWithFree(c: Ceiling, footprint: u64, free: ?u64) u64 {
+        if (c.floor()) |f| return f;
+        const f = free orelse return c.working_set;
+        return @min(c.working_set, footprint +| f);
     }
 
     /// What a load-time budget plans against (the hot cache, the SSD-first allowance): a declared limit's floor, else
@@ -486,7 +497,10 @@ fn staticGpuMemoryCeiling() u64 {
 /// `available`, `/props`, the hot-cache clamp, the auto-context pin and the
 /// admission bill all read it, so the wired-limit floor cannot reach some of them and not others.
 pub fn currentGpuMemoryCeiling(active_mem: u64) u64 {
-    return ceilingNow().runtime(active_mem +| @as(u64, gpu_mem.cacheBytes()), metrics.getAvailableMemBytes());
+    const proc = metrics.getProcAvailableMemBytes();
+    const os = metrics.getAvailableMemBytes();
+    const free: ?u64 = if (proc > 0) proc else if (os > 0) os else null;
+    return ceilingNow().runtimeWithFree(active_mem +| @as(u64, gpu_mem.cacheBytes()), free);
 }
 
 /// Raw pre-cede memory readings shared by `FitReadings.nowForWithCedable` and donor-cede shortfall math.
@@ -562,7 +576,7 @@ pub const RawMemoryReadings = struct {
             if (av < min_want) return false;
         }
         if (check_fit_ceiling) {
-            const ceil_proj = proj.ceiling.runtime(proj.active +| proj.cache, proj.free);
+            const ceil_proj = proj.ceiling.runtimeWithFree(proj.active +| proj.cache, proj.effectiveFree());
             if (ceil_proj -| proj.active < min_want) return false;
         }
         return true;
@@ -597,16 +611,18 @@ pub const FitReadings = struct {
         return RawMemoryReadings.nowFor(static_bill).project(cedable);
     }
 
+    /// Effective free RAM reading shared by `preflightAvailable`, `feasibleWithCedable`, and `expertCacheRefusal`:
+    /// prefers per-process jetsam headroom (`proc_free`, iOS) over host `free`, returning `null` when unread.
+    pub fn effectiveFree(r: FitReadings) ?u64 {
+        if (r.proc_free_known or r.proc_free > 0) return r.proc_free;
+        if (r.free_known or r.free > 0) return r.free;
+        return null;
+    }
+
     /// What every load's preflight compares its need with, whichever engine loads it: the least of the free RAM, the
     /// working set and the declared floor, each GPU bound less the active buffers.
     pub fn preflightAvailable(r: FitReadings) SushiAvailable {
-        const free: ?u64 = if (r.proc_free_known or r.proc_free > 0)
-            r.proc_free
-        else if (r.free_known or r.free > 0)
-            r.free
-        else
-            null;
-        return sushiAvailableWithFree(free, r.ceiling.working_set, r.active, r.ceiling.floor());
+        return sushiAvailableWithFree(r.effectiveFree(), r.ceiling.working_set, r.active, r.ceiling.floor());
     }
 };
 
@@ -1649,4 +1665,94 @@ test "RawMemoryReadings.project preserves exhausted-to-0 OS/process free RAM wit
     const literal: FitReadings = .{ .ceiling = .{ .working_set = 40 * GiB }, .active = 12 * GiB };
     try t.expectEqual(@as(?u64, null), literal.preflightAvailable().free);
     try t.expectEqual(@as(?u64, 28 * GiB), literal.preflightAvailable().bytes);
+}
+
+test "physicalMemoryCeiling and feasibleWithCedable treat unread free_system == 0 as unknown working_set" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+    // Unread OS query (free_system == 0) falls back to working_set_limit instead of collapsing to mlx_footprint.
+    try t.expectEqual(@as(u64, 96 * GiB), physicalMemoryCeiling(96 * GiB, 16 * GiB, 0));
+    try t.expectEqual(@as(u64, 96 * GiB), (Ceiling{ .working_set = 96 * GiB }).runtimeWithFree(16 * GiB, null));
+    // Known exhausted 0 (free_known == true after subtracting unseen) still caps at footprint.
+    try t.expectEqual(@as(u64, 16 * GiB), (Ceiling{ .working_set = 96 * GiB }).runtimeWithFree(16 * GiB, 0));
+
+    const unread: RawMemoryReadings = .{
+        .ceiling = .{ .working_set = 96 * GiB, .total_ram = 128 * GiB },
+        .promised_active = 0,
+        .cache = 0,
+        .unseen = 0,
+        .os_free = 0,
+    };
+    try t.expect(unread.feasibleWithCedable(30 * GiB, 0, true));
+}
+
+test "RawMemoryReadings: iOS proc_free > os_free stays consistent across cedeShortfall, feasibleWithCedable, and runtimeWithFree" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+    const raw: RawMemoryReadings = .{
+        .ceiling = .{ .declared = null, .total_ram = 512 * GiB, .unplanned = 16 * GiB, .working_set = 154 * GiB },
+        .promised_active = 99 * GiB,
+        .cache = 9 * GiB,
+        .unseen = 11 * GiB,
+        .lent = 3 * GiB,
+        .os_free = 5 * GiB,
+        .proc_free = 56 * GiB,
+    };
+    const target = 75 * GiB;
+    const cedable = 83 * GiB;
+    try t.expect(raw.feasibleWithCedable(target, cedable, true));
+    const ask = raw.cedeShortfall(target, 0);
+    const after = raw.project(@min(ask, cedable));
+    const fit_room = after.ceiling.runtimeWithFree(after.active +| after.cache, after.effectiveFree()) -| after.active;
+    try t.expect(fit_room >= target);
+    try t.expect(after.preflightAvailable().bytes.? >= target);
+}
+
+test "promisedActive avoids double-counting physically-allocated static-ledger .state once live_seen is published" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+    const base_unseen = ledger_mod.unseenBeside(null);
+    var l_a: ledger_mod.Ledger = .{};
+    defer l_a.letGo();
+
+    l_a.setBudget(80 * GiB);
+    try l_a.reserve(.weights, 40 * GiB, null);
+    l_a.terms = .{ .per_token = 1024 };
+    l_a.sealFloor(40 * GiB, 1024, 65536, 60 * GiB);
+    l_a.holdWhole(40 * GiB);
+    try l_a.reserve(.state, 20 * GiB, null);
+    // Before physical allocation, unallocated .state stays protected in unseen.
+    try t.expectEqual(@as(u64, 40 * GiB), l_a.unseenNow());
+
+    const saved_active = gpu_mem.active_bytes_override;
+    const saved_cache = gpu_mem.cache_bytes_override;
+    const saved_ceil = static_ceiling_override;
+    const saved_wired = wired_limit_mb_override;
+    const saved_avail = metrics.available_mem_override;
+    defer {
+        gpu_mem.active_bytes_override = saved_active;
+        gpu_mem.cache_bytes_override = saved_cache;
+        static_ceiling_override = saved_ceil;
+        wired_limit_mb_override = saved_wired;
+        metrics.available_mem_override = saved_avail;
+    }
+
+    // Once Model A allocates 20 GiB of live KV/state (already in gpu_mem.activeBytes()), live_seen deducts it from unseen.
+    l_a.setLiveSeen(20 * GiB);
+    try t.expectEqual(@as(u64, 20 * GiB), l_a.unseenNow());
+
+    gpu_mem.active_bytes_override = 80 * GiB; // Model A weights (40) + Model A live KV (20) + Model B weights (20)
+    gpu_mem.cache_bytes_override = 0;
+    static_ceiling_override = 115 * GiB;
+    wired_limit_mb_override = 0;
+    metrics.available_mem_override = 35 * GiB;
+
+    var cfg_b = model_mod.ModelConfig{ .model_type = "mimo_v2" };
+    const promised = promisedActive(gpu_mem.activeBytes(), &cfg_b);
+    const ceil = currentGpuMemoryCeiling(gpu_mem.activeBytes());
+    const avail_b = ceil -| promised;
+    try t.expectEqual(@as(u64, 100 * GiB), promised);
+    try t.expectEqual(@as(u64, 15 * GiB), avail_b);
+    l_a.letGo();
+    try t.expectEqual(base_unseen, ledger_mod.unseenBeside(null));
 }

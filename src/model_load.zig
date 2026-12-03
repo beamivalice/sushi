@@ -315,6 +315,36 @@ const SchedulerDonorProtect = struct {
     }
 };
 
+fn failExpertCacheRefusal(
+    sch: *Scheduler,
+    params: anytype,
+    refused: streaming_budget_mod.ExpertCacheRefusal,
+    active_budget: anytype,
+    planned_pack: ?streaming_budget_mod.StreamingPack,
+    load_vision: bool,
+    planned_assistant: u64,
+    streaming_geom: ?*const streaming_budget_mod.StreamingGeometry,
+) @TypeOf(refused.err) {
+    var refusal = refused.refusal;
+    refusal.smaller_pack = settings.smallerPackOf(params.model_dir);
+    const ref_readings = bills_machine.FitReadings.nowForWithCedable(bills_ledger.ledgerArch(params.config), sch.registry.cedableLedgerBytes(params.entry.id));
+    if (active_budget.mode == .total_memory) {
+        const fits_t = if (planned_pack) |*pk| streaming_budget_mod.memoryBudgetThatFits(active_budget.tenths, pk, load_vision, 0, settings.mtpChoiceFor(params.mtp, params.config).on, ref_readings) else 0;
+        refusal.knob = .{ .memory_budget = .{ .tenths = active_budget.tenths, .fits_tenths = fits_t, .from_flag = active_budget.origin == .flag } };
+    } else {
+        const asked = params.config.expert_ssd_budget_bytes;
+        if (asked > 0) {
+            const plan_at = streaming.BudgetPlanner{ .io = sch.io, .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = planned_assistant, .beside = 0, .mtp_on = settings.mtpChoiceFor(params.mtp, params.config).on, .geom = streaming_geom };
+            refusal.knob = .{ .ssd_budget = .{ .gb = asked >> 30, .fits_gb = streaming_budget_mod.streamedBudgetThatFits(asked, 0, streaming.LoadPlanner{ .plan = plan_at, .readings = ref_readings }), .from_flag = active_budget.origin == .flag } };
+        }
+    }
+    var text_buf: [2048]u8 = undefined;
+    const text = bills_refusal.loadMemoryRefusalText(&text_buf, refusal);
+    log.err("{s}\n", .{text});
+    if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
+    return refused.err;
+}
+
 pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     load_clock.begin();
     defer load_clock.end();
@@ -378,6 +408,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     var planned_assistant: u64 = 0;
     var planned_pack: ?streaming_budget_mod.StreamingPack = null;
     var active_budget = streaming_budget;
+    var deferred_expert_fit_need: u64 = 0;
     var head_missing = false;
     if (!streamed) {
         const ships_opt = blk: {
@@ -438,24 +469,13 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             _ = cooler_lifecycle.cedeDonorsToFit(sch.allocator, sch.registry, params.entry.id, &txn, params.config, params.warmup_eager, target_want, min_want, true, donor_protect.hook());
         }
         if (params.expert_cache_fit_resolver) |fit| if (fit(params.config, streaming_resident_bytes.?)) |refused| {
-            var refusal = refused.refusal;
-            refusal.smaller_pack = settings.smallerPackOf(params.model_dir);
-            const ref_readings = bills_machine.FitReadings.nowForWithCedable(bills_ledger.ledgerArch(params.config), sch.registry.cedableLedgerBytes(params.entry.id));
-            if (active_budget.mode == .total_memory) {
-                const fits_t = if (planned_pack) |*pk| streaming_budget_mod.memoryBudgetThatFits(active_budget.tenths, pk, load_vision, 0, settings.mtpChoiceFor(params.mtp, params.config).on, ref_readings) else 0;
-                refusal.knob = .{ .memory_budget = .{ .tenths = active_budget.tenths, .fits_tenths = fits_t, .from_flag = active_budget.origin == .flag } };
+            // Static GPU working-set / declared wired-limit / SSD-budget refusals are unconditional.
+            // Pure free-RAM refusals (`.check == .preflight`) wait for `settleAvailableBytes` and honor `--skip-mem-preflight`.
+            if (refused.refusal.check == .preflight) {
+                deferred_expert_fit_need = refused.refusal.needed;
             } else {
-                const asked = params.config.expert_ssd_budget_bytes;
-                if (asked > 0) {
-                    const plan_at = streaming.BudgetPlanner{ .io = sch.io, .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = planned_assistant, .beside = 0, .mtp_on = settings.mtpChoiceFor(params.mtp, params.config).on, .geom = if (streaming_geom) |*g| g else null };
-                    refusal.knob = .{ .ssd_budget = .{ .gb = asked >> 30, .fits_gb = streaming_budget_mod.streamedBudgetThatFits(asked, 0, streaming.LoadPlanner{ .plan = plan_at, .readings = ref_readings }), .from_flag = active_budget.origin == .flag } };
-                }
+                return failExpertCacheRefusal(sch, params, refused, active_budget, planned_pack, load_vision, planned_assistant, if (streaming_geom) |*g| g else null);
             }
-            var text_buf: [2048]u8 = undefined;
-            const text = bills_refusal.loadMemoryRefusalText(&text_buf, refusal);
-            log.err("{s}\n", .{text});
-            if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
-            return refused.err;
         };
     } else if (blk: {
         const catalog = load_clock.beginCatalog();
@@ -517,12 +537,13 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 needed = priced.needed;
             }
         }
-        if (bills_machine.memInsufficientForLoad(weights_bytes, avail_bytes, needed) and reader.freeRamBinds()) {
+        const settle_need = @max(needed, deferred_expert_fit_need);
+        if (bills_machine.memInsufficientForLoad(weights_bytes, avail_bytes, settle_need) and reader.freeRamBinds()) {
             log.info("[preflight] {d:.2} GB available of {d:.2} GB needed; waiting while memory is still being released\n", .{
                 @as(f64, @floatFromInt(avail_bytes.?)) / (1024.0 * 1024.0 * 1024.0),
-                @as(f64, @floatFromInt(needed)) / (1024.0 * 1024.0 * 1024.0),
+                @as(f64, @floatFromInt(settle_need)) / (1024.0 * 1024.0 * 1024.0),
             });
-            const settled = bills_machine.settleAvailableBytes(avail_bytes, needed, &settle_budget, &reader);
+            const settled = bills_machine.settleAvailableBytes(avail_bytes, settle_need, &settle_budget, &reader);
             if (settled.end == .shutdown) {
                 log.info("[preflight] a shutdown was asked while waiting for memory; the load is refused\n", .{});
                 return error.Shutdown;
@@ -583,6 +604,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
             return error.InsufficientMemory;
         }
+        if (deferred_expert_fit_need > 0) if (params.expert_cache_fit_resolver) |fit| if (fit(params.config, streaming_resident_bytes.?)) |refused| {
+            return failExpertCacheRefusal(sch, params, refused, active_budget, planned_pack, load_vision, planned_assistant, if (streaming_geom) |*g| g else null);
+        };
     }
 
     if (try arch_load.prepareDrafter(sch.io, sch.allocator, params.config, params.model_dir, drafter_dir, streaming_resident_bytes)) |prepared| {

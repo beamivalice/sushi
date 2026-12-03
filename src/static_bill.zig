@@ -213,7 +213,7 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
     l.context.store(fits, .release);
     const window = bills_ledger.ledgerWindow(config);
     // `bill.sum()` already includes `bill.host = bills.heldPointsBill(config)`.
-    const floor = @min(l.budget(), bill.sum() +| @as(u64, @max(1, config.max_concurrent)) *| terms.at(ctx.tokens));
+    const floor = sealFloorBytes(config, l.budget(), bill.sum(), terms, ctx.tokens);
     l.sealFloor(bill.sum(), ctx.tokens, window, floor);
     l.holdWhole(gpu_mem.activeBytes() -| b.active);
     if (ctx.source == .auto and config.expert_memory_budget_tenths > 0 and config.expert_resident and ctx.tokens < window) {
@@ -230,6 +230,20 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
         bill.margin / mb, margin_info.source.label(), l.budget() / mb,   floor / mb,                  l.cedableNow() / mb,                 ctx.tokens,                     ctx.source,
         terms.per_token,  terms.fixed / mb,           terms.points / mb, config.static_prefill_chunk, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb(),
     });
+}
+
+/// Non-cedable seal floor for a static-ledger load: `model_bill` plus `max(1, max_concurrent)` full-context
+/// requests and, when a vision tower is kept resident (`config.keeps_tower`), the largest single-image encode/media
+/// headroom so donor ceding cannot invalidate an already-admitted media request.
+pub fn sealFloorBytes(
+    config: *const ModelConfig,
+    budget: u64,
+    model_bill_bytes: u64,
+    terms: ledger.RequestTerms,
+    served_ctx: u32,
+) u64 {
+    const vision_headroom: u64 = if (config.keeps_tower) arch_media.largestImageEncodeBytes(config) else 0;
+    return @min(budget, model_bill_bytes +| @as(u64, @max(1, config.max_concurrent)) *| terms.at(served_ctx) +| vision_headroom);
 }
 
 /// What a seal's refusal of a context says: the context and where it came from, what it needs beside the model bill at
@@ -312,6 +326,14 @@ pub const Check = union(enum) {
     refused: model_registry.MemoryContextRefusal,
 };
 
+/// Off-ledger media encode fit check (`request_media.towerFitFault` against `visionEncodeAvailable`),
+/// returning the refusal when an oversized image/video would fail mid-stream in `vision_queue`.
+pub fn offLedgerMediaFault(config: *const ModelConfig, media: *const vision_queue.DeferredMedia) ?request_media.MediaFault {
+    var rows: usize = 0;
+    for (media.blocks) |b| rows += b.rows;
+    return request_media.towerFitFault(config, media.images, media.videos, rows, request_media.visionEncodeAvailable(config));
+}
+
 pub fn check(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) Check {
     const l = config.static_ledger.?;
     const r = reservation(config, prompt_len, max_tokens, media);
@@ -335,12 +357,40 @@ pub fn check(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, med
     } };
 }
 
+/// Bytes held in `entry.prefix_cache` by non-checked-out RAM entries whose immutable `id` appears in `protect_ids`
+/// (shared/restored by live slots and therefore un-evictable until those slots finish or COW).
+pub fn protectedParkedBytes(entry: *const model_registry.LoadedModel, protect_ids: []const u64) u64 {
+    if (protect_ids.len == 0) return 0;
+    const hc = if (entry.prefix_cache) |*p| p else return 0;
+    var total: u64 = 0;
+    for (hc.entries.items) |e| {
+        if (e.checkout == null and e.id != 0 and std.mem.indexOfScalar(u64, protect_ids, e.id) != null) {
+            total +|= e.kv_bytes;
+        }
+    }
+    return total;
+}
+
 /// The scheduler's hold of a pending request on a load on the ledger: its reservation against the room `ledger.decide`
-/// admits it in, the parked state released. Null for a load off the ledger.
-pub fn holdBill(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) ?slot_admission.MemoryBill {
+/// admits it in once evictable parked state is released, excluding parked hot-cache entries currently protected by live
+/// slots (`protect_ids`). Null for a load off the ledger.
+pub fn holdBillProtecting(
+    config: *const ModelConfig,
+    model: ?*const model_registry.LoadedModel,
+    prompt_len: usize,
+    max_tokens: u32,
+    media: ?*const vision_queue.DeferredMedia,
+    protect_ids: []const u64,
+) ?slot_admission.MemoryBill {
     const l = config.static_ledger orelse return null;
     const r = reservation(config, prompt_len, max_tokens, media);
-    return .{ .needed = r.total(), .available = l.snapshot().roomAfter(.parked), .held = r.total() };
+    const protected = if (model) |m| protectedParkedBytes(m, protect_ids) else 0;
+    return .{ .needed = r.total(), .available = l.snapshot().roomAfter(.parked) -| protected, .held = r.total() };
+}
+
+/// Convenience wrapper over `holdBillProtecting` with no live-protected parked entries.
+pub fn holdBill(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) ?slot_admission.MemoryBill {
+    return holdBillProtecting(config, null, prompt_len, max_tokens, media, &.{});
 }
 
 const too_big = "This request does not fit in this model's memory budget; nothing ran.\nTo serve it:\n- Lower max_tokens, shorten the prompt or send fewer or smaller images.";
@@ -804,4 +854,93 @@ test "cedeFromDonorWith: flushes parked state above seal floor before atomic ced
     try testing.expectEqual(@as(u64, 120_000), l.budget());
     l.letGo();
     try testing.expectEqual(base_unseen, ledger.unseenBeside(null));
+}
+
+test "static bill: sealFloorBytes preserves vision headroom when keeps_tower is true so donor cede cannot break admitted media requests" {
+    const gib: u64 = 1 << 30;
+    const mib: u64 = 1 << 20;
+    var cfg = ModelConfig{
+        .model_type = "qwen4_exp",
+        .has_vision = true,
+        .qwen_vision = true,
+        .qv_heads = 16,
+        .qv_head_dim = 72,
+        .qv_hidden = 1152,
+        .qv_intermediate = 4304,
+        .qv_out_hidden = 2048,
+        .qv_patch = 16,
+        .qv_temporal_patch = 2,
+        .qv_merge = 2,
+    };
+    const terms: ledger.RequestTerms = .{ .per_token = 1 * mib, .fixed = 0 };
+    const ctx: u32 = 10240; // 10 GiB
+    const model_bill: u64 = 10 * gib;
+    const budget: u64 = 30 * gib;
+
+    // Text-only (keeps_tower == false): floor is model_bill + terms.at(ctx).
+    cfg.keeps_tower = false;
+    const text_floor = sealFloorBytes(&cfg, budget, model_bill, terms, ctx);
+    try testing.expectEqual(model_bill + terms.at(ctx), text_floor);
+
+    // Vision resident (keeps_tower == true): floor includes largestImageEncodeBytes.
+    cfg.keeps_tower = true;
+    const media_headroom = arch_media.largestImageEncodeBytes(&cfg);
+    try testing.expect(media_headroom > 0);
+    const vlm_floor = sealFloorBytes(&cfg, budget, model_bill, terms, ctx);
+    try testing.expectEqual(@min(budget, text_floor +| media_headroom), vlm_floor);
+
+    // After donor cede down to vlm_floor, an already-HTTP-admitted full-context + single-image request still admits.
+    var l: ledger.Ledger = .{};
+    defer l.letGo();
+    l.terms = terms;
+    l.setBudget(budget);
+    try l.reserve(.weights, model_bill, null);
+    l.sealFloor(model_bill, ctx, ctx, vlm_floor);
+    l.holdWhole(model_bill);
+    _ = l.cede(budget);
+    try testing.expectEqual(ledger.Verdict.admit, ledger.decide(l.snapshot(), terms.at(ctx) +| media_headroom));
+}
+
+test "static bill: holdBillProtecting subtracts live-protected parked entries from available headroom" {
+    const a = testing.allocator;
+    const gib: u64 = 1 << 30;
+    const mib: u64 = 1 << 20;
+    var l: ledger.Ledger = .{};
+    defer l.letGo();
+    l.setBudget(20 * gib);
+    try l.reserve(.weights, 8 * gib, null);
+    try l.reserve(.state, 4 * gib, null);
+    try l.reserve(.parked, 6 * gib, null);
+    l.terms = .{ .per_token = 1 * mib };
+
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 65536 };
+    cfg.static_ledger = &l;
+
+    var hc = pc.HotPrefixCache.initWithMem(a, 4, 8 * gib);
+    const toks = try a.dupe(u32, &.{ 1, 2, 3, 4 });
+    defer a.free(toks);
+    try hc.entries.append(a, .{
+        .id = 7,
+        .tokens = toks,
+        .has_tools = false,
+        .snapshot = .{ .entries = &.{}, .step = 4, .allocator = a, .config = .dense },
+        .last_used = 1,
+        .quant_config = .dense,
+        .kv_bytes = 6 * gib,
+        .checkout = null,
+    });
+    var lm: model_registry.LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.prefix_cache = hc;
+    defer lm.prefix_cache.?.entries.deinit(a);
+
+    // Without protect_ids, full roomAfter(.parked) = 8 GiB is available.
+    const unprotected = holdBillProtecting(&cfg, &lm, 1, 6143, null, &.{}).?;
+    try testing.expectEqual(@as(u64, 6 * gib), unprotected.needed);
+    try testing.expectEqual(@as(u64, 8 * gib), unprotected.available);
+
+    // With entry 7 protected by a live slot, available drops to 8 - 6 = 2 GiB so scheduler holds the candidate.
+    const protected = holdBillProtecting(&cfg, &lm, 1, 6143, null, &.{7}).?;
+    try testing.expectEqual(@as(u64, 6 * gib), protected.needed);
+    try testing.expectEqual(@as(u64, 2 * gib), protected.available);
 }

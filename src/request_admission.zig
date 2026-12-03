@@ -236,6 +236,28 @@ pub fn checkAttentionMemory(
             return false;
         },
     };
+    // Off-ledger multimodal requests must prove their vision encode fits before HTTP 200 OK streaming begins,
+    // matching `vision_queue.EncodeRun.step` so oversized images/videos return HTTP 400 rather than failing mid-stream.
+    if (media) |d| {
+        var media_fault = static_bill.offLedgerMediaFault(config, d);
+        if (media_fault != null) if (server_state.global_scheduler) |sch| {
+            while (media_fault != null) {
+                const gone = sch.unloadLruIdleModel(if (model) |m| m.id else "") orelse break;
+                log.info("  media encode does not fit: unloaded idle model {s} ({d} MB)\n", .{ gone.id, gone.bytes / (1024 * 1024) });
+                media_fault = static_bill.offLedgerMediaFault(config, d);
+            }
+        };
+        if (media_fault) |fault| {
+            log.warn("  media encode refused at ingress ({s})\n", .{fault.text()});
+            http.countRejected();
+            if (is_anthropic) {
+                try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", fault.text(), 400);
+            } else {
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", fault.text(), 400);
+            }
+            return false;
+        }
+    }
     if (config.num_attention_heads == 0) return true; // unknown architecture, skip check
     // The connection thread has no slot and no cache: it bills cold and defers a warm prompt.
     var bill = bills.prefillAdmissionBill(config, model, prompt_len, max_tokens, kv_override, unchunked_prefill, prompt_ids, .{ .mtp_on = enable_mtp });
@@ -614,4 +636,218 @@ test "a kv_quant the arch refuses ends a Responses WebSocket turn in its error f
     const cfg = try fixtures.glmAssistantFixture();
     try std.testing.expect(!try checkAttentionMemory(a, &conn, &.{ 1, 2, 3 }, 8, &cfg, null, false, trunk.KVQuantConfig.affine(4), false, false, null));
     try std.testing.expect(std.mem.startsWith(u8, frames.out.items, "{\"type\":\"error\",\"status\":400,"));
+}
+
+test "off-ledger checkAttentionMemory refuses oversized deferred_media with HTTP 400 before streaming begins" {
+    const t = std.testing;
+    const a = t.allocator;
+    const GiB: u64 = 1 << 30;
+    const gpu_mem = @import("gpu_mem.zig");
+    const bills_machine = @import("bills_machine.zig");
+    const status = @import("status.zig");
+    const chat_mod = @import("chat.zig");
+
+    const saved_active = gpu_mem.active_bytes_override;
+    const saved_cache = gpu_mem.cache_bytes_override;
+    const saved_ceil = bills_machine.static_ceiling_override;
+    const saved_wired = bills_machine.wired_limit_mb_override;
+    const saved_avail = status.available_mem_override;
+    defer {
+        gpu_mem.active_bytes_override = saved_active;
+        gpu_mem.cache_bytes_override = saved_cache;
+        bills_machine.static_ceiling_override = saved_ceil;
+        bills_machine.wired_limit_mb_override = saved_wired;
+        status.available_mem_override = saved_avail;
+    }
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 4,
+        .hidden_size = 2048,
+        .intermediate_size = 4096,
+        .intermediate_size_declared = true,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 4,
+        .head_dim = 128,
+        .max_position_embeddings = 32768,
+        .has_vision = true,
+        .qwen_vision = true,
+        .qv_heads = 16,
+        .qv_head_dim = 72,
+        .qv_hidden = 1152,
+        .qv_intermediate = 4304,
+        .qv_out_hidden = 2048,
+        .qv_patch = 16,
+        .qv_temporal_patch = 2,
+        .qv_merge = 2,
+    };
+    try t.expect(cfg.static_ledger == null);
+
+    gpu_mem.active_bytes_override = 10 * GiB;
+    gpu_mem.cache_bytes_override = 0;
+    bills_machine.static_ceiling_override = 12 * GiB;
+    bills_machine.wired_limit_mb_override = 0;
+    status.available_mem_override = 2 * GiB;
+
+    const img = [_]chat_mod.ImageData{.{ .pixels = &.{}, .width = 1536, .height = 1536, .grid_h = 96, .grid_w = 96, .undecoded = true }};
+    const blocks = [_]vision_queue.MediaBlock{.{ .kind = .image, .rows = 2304 }};
+    const deferred = vision_queue.DeferredMedia{
+        .allocator = a,
+        .images = &img,
+        .videos = &.{},
+        .blocks = &blocks,
+    };
+
+    var prompt: [256]u32 = @splat(1);
+    for ([_]bool{ false, true }) |is_anthropic| {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        const admitted = try checkAttentionMemory(a, &wire.conn, &prompt, 64, &cfg, null, is_anthropic, null, false, false, &deferred);
+        try t.expect(!admitted);
+        var buf: [4096]u8 = undefined;
+        const raw = wire.read(&buf);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 "));
+        try t.expect(std.mem.indexOf(u8, raw, "GPU memory to encode") != null);
+    }
+
+    // Raising headroom past visionEncodeBill lets the request admit cleanly.
+    bills_machine.static_ceiling_override = 32 * GiB;
+    status.available_mem_override = 22 * GiB;
+    var wire_ok: http_conn.TestWire = undefined;
+    try wire_ok.init();
+    defer wire_ok.deinit();
+    try t.expect(try checkAttentionMemory(a, &wire_ok.conn, &prompt, 64, &cfg, null, false, null, false, false, &deferred));
+}
+
+test "currentGpuMemoryCeiling and off-ledger checkAttentionMemory treat unread available_mem == 0 as unknown working_set" {
+    const t = std.testing;
+    const a = t.allocator;
+    const GiB: u64 = 1 << 30;
+    const gpu_mem = @import("gpu_mem.zig");
+    const bills_machine = @import("bills_machine.zig");
+    const status = @import("status.zig");
+
+    const saved_active = gpu_mem.active_bytes_override;
+    const saved_cache = gpu_mem.cache_bytes_override;
+    const saved_ceil = bills_machine.static_ceiling_override;
+    const saved_wired = bills_machine.wired_limit_mb_override;
+    const saved_avail = status.available_mem_override;
+    defer {
+        gpu_mem.active_bytes_override = saved_active;
+        gpu_mem.cache_bytes_override = saved_cache;
+        bills_machine.static_ceiling_override = saved_ceil;
+        bills_machine.wired_limit_mb_override = saved_wired;
+        status.available_mem_override = saved_avail;
+    }
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "not_a_served_arch",
+        .num_hidden_layers = 4,
+        .hidden_size = 2048,
+        .intermediate_size = 4096,
+        .intermediate_size_declared = true,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 4,
+        .head_dim = 128,
+        .max_position_embeddings = 32768,
+    };
+
+    gpu_mem.active_bytes_override = 16 * GiB;
+    gpu_mem.cache_bytes_override = 0;
+    bills_machine.static_ceiling_override = 96 * GiB;
+    bills_machine.wired_limit_mb_override = 0;
+    status.available_mem_override = 0;
+
+    try t.expectEqual(@as(u64, 96 * GiB), bills_machine.currentGpuMemoryCeiling(16 * GiB));
+    var wire: http_conn.TestWire = undefined;
+    try wire.init();
+    defer wire.deinit();
+    const prompt = [_]u32{ 1, 2, 3, 4 };
+    try t.expect(try checkAttentionMemory(a, &wire.conn, &prompt, 16, &cfg, null, false, null, false, false, null));
+}
+
+test "respellPrompt trims max_tokens to preserve HTTP-admitted reach below effective_ctx" {
+    const t = std.testing;
+    const a = t.allocator;
+    const GiB: u64 = 1 << 30;
+    const tokenizer_mod = @import("text/tokenizer.zig");
+    const prefix_cache = @import("prefix_cache.zig");
+
+    var byte_map: [256]u21 = undefined;
+    for (0..256) |b| byte_map[b] = @intCast(b);
+    var tok: tokenizer_mod.Tokenizer = undefined;
+    tok = .{
+        .vocab = std.StringHashMap(u32).init(a),
+        .id_to_token = std.AutoHashMap(u32, []const u8).init(a),
+        .merge_ranks = @TypeOf(tok.merge_ranks).init(a),
+        .allocator = a,
+        .special_tokens = std.StringHashMap(u32).init(a),
+        .byte_to_unicode = byte_map,
+        .unicode_to_byte = std.AutoHashMap(u21, u8).init(a),
+        .bos_id = null,
+        .eos_id = null,
+        .parsed_json = null,
+        .borrowed_strings = true,
+    };
+    defer tok.deinit();
+    for (0..256) |b| try tok.unicode_to_byte.put(@intCast(b), @intCast(b));
+
+    try tok.id_to_token.put(1, "a");
+    try tok.id_to_token.put(2, "b");
+    try tok.id_to_token.put(3, "ab");
+    try tok.id_to_token.put(4, "c");
+    try tok.id_to_token.put(99, "<|im_end|>");
+    try tok.special_tokens.put("<|im_end|>", 99);
+
+    var cfg = model_mod.ModelConfig{ .model_type = "mimo_v2", .max_position_embeddings = 4096, .pinned_context = 4096 };
+    var hc = prefix_cache.HotPrefixCache.initWithMem(a, 4, 1 * GiB);
+    try hc.entries.append(a, .{
+        .id = 1,
+        .tokens = try a.dupe(u32, &.{ 1, 2, 1, 2, 1, 2, 99 }),
+        .has_tools = false,
+        .snapshot = .{ .entries = &.{}, .step = 7, .allocator = a, .config = .dense },
+        .last_used = 1,
+        .quant_config = .dense,
+        .kv_bytes = 1024,
+        .checkout = null,
+    });
+    var lm: LoadedModel = undefined;
+    lm.id = "mimo-respell";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.tokenizer = &tok;
+    lm.prefix_cache = hc;
+    defer {
+        if (lm.prefix_cache) |*p| p.deinit();
+        lm.prefix_cache = null;
+    }
+
+    // 1. Prompt grows 5 -> 8 tokens with max_tokens=10 (admitted reach 15): max_tokens trims 10 -> 7 so reach stays 15.
+    const slot = try scheduler_mod.Slot.init(a, t.io, &cfg, .{
+        .prompt_ids = &.{ 3, 3, 3, 99, 4 },
+        .sampling = .{},
+        .eos_token_ids = &.{},
+        .max_tokens = 10,
+        .model = &lm,
+    }, .dense);
+    defer slot.deinit();
+    const admitted_reach = slot.full_prompt.len + slot.max_tokens;
+    scheduler_mod.respellPrompt(slot);
+    try t.expectEqual(@as(usize, 8), slot.full_prompt.len);
+    try t.expectEqual(@as(u32, 7), slot.max_tokens);
+    try t.expectEqual(admitted_reach, slot.full_prompt.len + slot.max_tokens);
+
+    // 2. When prompt growth (+3) would consume all of max_tokens (3), respell is abandoned so at least 1 token remains.
+    const tight = try scheduler_mod.Slot.init(a, t.io, &cfg, .{
+        .prompt_ids = &.{ 3, 3, 3, 99, 4 },
+        .sampling = .{},
+        .eos_token_ids = &.{},
+        .max_tokens = 3,
+        .model = &lm,
+    }, .dense);
+    defer tight.deinit();
+    scheduler_mod.respellPrompt(tight);
+    try t.expectEqual(@as(usize, 5), tight.full_prompt.len);
+    try t.expectEqual(@as(u32, 3), tight.max_tokens);
 }

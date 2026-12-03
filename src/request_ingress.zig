@@ -429,8 +429,8 @@ pub fn admitAndArm(
         return false;
     }
 
-    if (prompt_ids.len > effective_ctx) {
-        log.warn("POST {s} -> 400 (prompt {d} tokens exceeds ctx_size {d})\n", .{ params.route, prompt_ids.len, effective_ctx });
+    if (prompt_ids.len >= effective_ctx) {
+        log.warn("POST {s} -> 400 (prompt {d} tokens leaves no generation room in ctx_size {d})\n", .{ params.route, prompt_ids.len, effective_ctx });
         http.countRejected();
         var ovf_buf: [224]u8 = undefined;
         const msg = generation_stream.contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx, bills_policy.contextKvHold(params.config));
@@ -667,7 +667,7 @@ test "request_ingress.admitAndArm enforces empty-prompt, context overflow, max_t
         var ids = try a.alloc(u32, 10);
         defer a.free(ids);
         @memset(ids, 1);
-        const eos = [_]u32{ 151645 };
+        const eos = [_]u32{151645};
         var armed: ArmedRequest = .{};
         defer armed.deinit(a);
         const ok = try admitAndArm(a, &wire.conn, .{
@@ -692,5 +692,64 @@ test "request_ingress.admitAndArm enforces empty-prompt, context overflow, max_t
         try testing.expectEqual(@as(f32, 0.5), armed.sampling.temperature);
         try testing.expectEqualStrings("100 -> 6", wire.conn.max_tokens_cut[0..wire.conn.max_tokens_cut_len]);
         try testing.expect(armed.thoughtPtr() == null);
+    }
+
+    // 4. Exact-boundary prompt (prompt_ids.len == effective_ctx) is rejected with HTTP 400 so
+    //    prompt + max_tokens never overflows effective_ctx, while effective_ctx - 1 admits with max_tokens == 1.
+    {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        var ids = try a.alloc(u32, 16);
+        defer a.free(ids);
+        @memset(ids, 1);
+        var armed: ArmedRequest = .{};
+        defer armed.deinit(a);
+        const ok = try admitAndArm(a, &wire.conn, .{
+            .route = "/v1/chat/completions",
+            .lm = lm,
+            .tok = &tok,
+            .config = &cfg,
+            .prompt_ids = &ids,
+            .max_tokens = 8,
+            .client_max_tokens = true,
+            .sampling = .{},
+            .eos_slice = &.{},
+            .enable_drafter = false,
+            .enable_mtp = false,
+            .req_id = 4,
+            .log_admitted = false,
+        }, &armed);
+        try testing.expect(!ok);
+        var buf: [2048]u8 = undefined;
+        const raw = wire.read(&buf);
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 "));
+    }
+    {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        var ids = try a.alloc(u32, 15);
+        defer a.free(ids);
+        @memset(ids, 1);
+        var armed: ArmedRequest = .{};
+        defer armed.deinit(a);
+        const ok = try admitAndArm(a, &wire.conn, .{
+            .route = "/v1/chat/completions",
+            .lm = lm,
+            .tok = &tok,
+            .config = &cfg,
+            .prompt_ids = &ids,
+            .max_tokens = 8,
+            .client_max_tokens = true,
+            .sampling = .{},
+            .eos_slice = &.{},
+            .enable_drafter = false,
+            .enable_mtp = false,
+            .req_id = 5,
+            .log_admitted = false,
+        }, &armed);
+        try testing.expect(ok);
+        try testing.expectEqual(@as(u32, 1), armed.effective_max_tokens);
     }
 }

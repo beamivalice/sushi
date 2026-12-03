@@ -146,20 +146,25 @@ pub fn expertCacheRefusal(config: *const model_mod.ModelConfig, resident_bytes: 
             .readings = r,
         };
     }
-    const ceiling = c.runtime(r.active +| r.cache, r.free);
+    const eff_free = r.effectiveFree();
+    const ceiling = c.runtimeWithFree(r.active +| r.cache, eff_free);
     if (expertStreamingConfigFits(config, ceiling, r.active, resident_bytes)) return null;
     const room = ceiling -| r.active;
     const avail: bills_machine.SushiAvailable = if (declared)
         .{ .bytes = room, .free = null, .declared = room }
     else
-        .{ .bytes = room, .free = r.cache +| r.free, .gpu = c.working_set -| r.active };
+        .{ .bytes = room, .free = if (eff_free) |f| r.cache +| f else null, .gpu = c.working_set -| r.active };
+    // When the static GPU ceiling (`c.planning()`) holds the load and only transient free RAM binds,
+    // classify as `.preflight` so `model_load` runs `settleAvailableBytes` first and honors `--skip-mem-preflight`.
+    const static_fits = !declared and expertStreamingConfigFits(config, c.planning(), r.active, resident_bytes);
+    const check: bills_refusal.LoadMemoryRefusal.Check = if (static_fits and avail.bound() == .free_ram) .preflight else .fit;
     return .{ .err = error.ExpertCacheDoesNotFit, .refusal = .{
         .needed = expertStreamingFitNeed(config, 0, resident_bytes),
         .avail = avail,
         .wired_limit_mb = (c.declared orelse 0) >> 20,
         .wired_beside = r.active +| c.unplanned,
         .total_ram = c.total_ram,
-        .check = .fit,
+        .check = check,
     }, .readings = r };
 }
 
@@ -1284,6 +1289,55 @@ test "the ssd budget is admitted against the ceiling the preflight and admission
     try testing.expect(std.mem.indexOf(u8, text, "This Mac cannot give the GPU enough memory for it") != null);
 }
 
+test "expertCacheRefusal treats unread os_free == 0 as unknown, honors iOS proc_free, and marks pure free_ram refusal as preflight" {
+    const gib: u64 = 1 << 30;
+    const mib: u64 = 1 << 20;
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true };
+    cfg.expert_cache_bytes = 20 * gib;
+    cfg.expert_workspace_bytes = 2 * gib;
+    cfg.expert_bounce_bytes = 512 * mib;
+
+    // 1. Unread os_free == 0 (free_known == false): falls back to working_set (96 GiB) and admits 30 GiB.
+    const raw_unread: bills_machine.RawMemoryReadings = .{
+        .ceiling = .{ .working_set = 96 * gib, .total_ram = 128 * gib },
+        .os_free = 0,
+    };
+    try testing.expectEqual(@as(?ExpertCacheRefusal, null), expertCacheRefusal(&cfg, 10 * gib, raw_unread.project(0)));
+
+    // 2. Pure transient free_ram refusal (working_set 96 GiB holds it, free RAM 15 GiB does not):
+    //    classified as `.check = .preflight` so `model_load` settles first, honors `--skip-mem-preflight`, and names the flag.
+    const low_free: bills_machine.FitReadings = .{
+        .ceiling = .{ .working_set = 96 * gib, .total_ram = 128 * gib },
+        .free = 15 * gib,
+        .free_known = true,
+    };
+    const refused = expertCacheRefusal(&cfg, 10 * gib, low_free) orelse return error.TestExpectedRefusal;
+    try testing.expectEqual(error.ExpertCacheDoesNotFit, refused.err);
+    try testing.expectEqual(bills_machine.SushiAvailable.Bound.free_ram, refused.refusal.avail.bound());
+    try testing.expectEqual(bills_refusal.LoadMemoryRefusal.Check.preflight, refused.refusal.check);
+    var buf: [2048]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, bills_refusal.loadMemoryRefusalText(&buf, refused.refusal), "--skip-mem-preflight") != null);
+
+    // 3. Static GPU working-set refusal (working_set 20 GiB < need) stays `.check = .fit` even when free RAM is also low.
+    const too_small_gpu: bills_machine.FitReadings = .{
+        .ceiling = .{ .working_set = 20 * gib, .total_ram = 128 * gib },
+        .free = 10 * gib,
+        .free_known = true,
+    };
+    const gpu_refused = expertCacheRefusal(&cfg, 10 * gib, too_small_gpu) orelse return error.TestExpectedRefusal;
+    try testing.expectEqual(bills_refusal.LoadMemoryRefusal.Check.fit, gpu_refused.refusal.check);
+
+    // 4. iOS proc_free > os_free: trusts proc_free (60 GiB) over host os_free (5 GiB) and admits.
+    const ios_ok: bills_machine.FitReadings = .{
+        .ceiling = .{ .working_set = 96 * gib, .total_ram = 128 * gib },
+        .free = 5 * gib,
+        .free_known = true,
+        .proc_free = 60 * gib,
+        .proc_free_known = true,
+    };
+    try testing.expectEqual(@as(?ExpertCacheRefusal, null), expertCacheRefusal(&cfg, 10 * gib, ios_ok));
+}
+
 test "parseMemoryBudgetGbTenths: strict 1-decimal-digit parser and exact GiB bytes" {
     const t = std.testing;
     const GiB: u64 = 1 << 30;
@@ -1301,9 +1355,9 @@ test "parseMemoryBudgetGbTenths: strict 1-decimal-digit parser and exact GiB byt
     try t.expectEqual(@as(u64, 512) * GiB, try parseMemoryBudgetGb("512.0"));
 
     for ([_][]const u8{
-        "",      "0",     "0.0",   "45.25", "45.00", "45.",  ".5",
-        "-1",    "-0.5",  "+46",   "45_0",  "512.1", "513",  "abc",
-        " 46",   "46 ",   "45.5.0", "1e2",
+        "",    "0",    "0.0",    "45.25", "45.00", "45.", ".5",
+        "-1",  "-0.5", "+46",    "45_0",  "512.1", "513", "abc",
+        " 46", "46 ",  "45.5.0", "1e2",
     }) |bad| {
         try t.expectError(error.InvalidMemoryBudgetGb, parseMemoryBudgetGbTenths(bad));
         try t.expectError(error.InvalidMemoryBudgetGb, parseMemoryBudgetGb(bad));
@@ -2172,7 +2226,6 @@ test "bill pin: the machine-limit arithmetic" {
         80,          256,          0,
     }, got.slice());
 }
-
 
 test "bill pin: the streamed-load fit" {
     try fixtures.pinConfigs("expertStreaming", &.{
