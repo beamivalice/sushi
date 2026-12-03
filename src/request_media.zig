@@ -1334,6 +1334,14 @@ pub const MAX_VIDEO_CONTAINER_BYTES: usize = 128 * 1024 * 1024;
 /// Default maximum frames sampled from an inline container video when `fps` is omitted.
 pub const DEFAULT_VIDEO_CONTAINER_MAX_FRAMES: u32 = 32;
 
+/// Minimum transient decode gate charge per inline video container (`H-01`: bounds concurrent
+/// compressed-video decodes at <= 2 under `MAX_CONCURRENT_DECODE_BYTES` even for tiny high-res H.264/HEVC streams).
+pub const MIN_VIDEO_CONTAINER_GATE_BYTES: u64 = 256 * 1024 * 1024;
+
+fn videoContainerGateBytes(container_len: usize) u64 {
+    return @min(MAX_CONCURRENT_DECODE_BYTES, @max(@as(u64, container_len) *| 4, MIN_VIDEO_CONTAINER_GATE_BYTES));
+}
+
 const SushiVideoFrames = extern struct {
     rgb: ?[*]u8 = null,
     width: u32 = 0,
@@ -1350,6 +1358,7 @@ extern "c" fn sushi_extract_video_frames(
     requested_fps: f64,
     max_frames: u32,
     default_max_frames: u32,
+    max_target_side: u32,
     max_edge: u32,
     max_frame_pixels: u64,
     max_total_pixels: u64,
@@ -2266,8 +2275,9 @@ fn decodeVideoContainerChecked(
     const factor = std.math.mul(u32, vp.patch, vp.merge) catch return .unreadable;
     if (factor == 0 or vp.tps == 0 or vp.tps > 8) return .unreadable;
 
-    // Bound extraction frame count up front by the remaining output pixel budget for fixed-size towers (Step-5).
+    // Bound extraction frame count and AVFoundation decode size up front for fixed-size towers (Step-5).
     var effective_max_frames: u32 = max_frames;
+    var max_target_side: u32 = 0;
     if (arch_media.decodesItself(vp)) {
         const probe = arch_media.videoResize(vp, 1, 1, 1, factor) orelse return .unreadable;
         const per_frame_px = @as(u64, probe.h) * @as(u64, probe.w);
@@ -2275,13 +2285,15 @@ fn decodeVideoContainerChecked(
         const budget_frames = remaining_output_pixels / per_frame_px;
         if (budget_frames == 0) return .pixel_budget_exceeded;
         effective_max_frames = @intCast(@min(@as(u64, effective_max_frames), budget_frames));
+        max_target_side = @max(probe.h, probe.w);
     }
 
     const started = monotonicNs();
     defer media_decode_ns += monotonicNs() - started;
 
-    // Gate concurrent transient video decode working sets alongside image decodes.
-    const gate_bytes: u64 = @min(@as(u64, container_bytes.len) * 4, MAX_CONCURRENT_DECODE_BYTES);
+    // Gate concurrent transient video decode working sets against `H-01` using a decoded working-set floor
+    // so small highly-compressed H.264/HEVC streams cannot bypass `MAX_CONCURRENT_DECODE_BYTES`.
+    const gate_bytes = videoContainerGateBytes(container_bytes.len);
     media_decode_gate.acquire(gate_bytes);
     defer media_decode_gate.release(gate_bytes);
 
@@ -2293,6 +2305,7 @@ fn decodeVideoContainerChecked(
         explicit_fps orelse 0.0,
         effective_max_frames,
         DEFAULT_VIDEO_CONTAINER_MAX_FRAMES,
+        max_target_side,
         MAX_IMAGE_EDGE,
         MAX_IMAGE_PIXELS,
         MAX_VIDEO_SOURCE_PIXELS,
@@ -3665,7 +3678,12 @@ test "Step-5 video_url: frames array and inline AVFoundation MP4 expand, bill, a
         try std.testing.expect(std.mem.indexOf(u8, fault.text(), c.needle) != null);
     }
 
-    // 4. Models without video (e.g. DeepSeek-V4.1) still refuse video_url.url by name.
+    // 4. H-01 video container gate floor: even tiny compressed containers charge >= 256 MiB (<= 2 concurrent under 512 MiB).
+    try std.testing.expectEqual(MIN_VIDEO_CONTAINER_GATE_BYTES, videoContainerGateBytes(1024));
+    try std.testing.expectEqual(MIN_VIDEO_CONTAINER_GATE_BYTES, videoContainerGateBytes(50 * 1024));
+    try std.testing.expectEqual(MAX_CONCURRENT_DECODE_BYTES, videoContainerGateBytes(MAX_VIDEO_CONTAINER_BYTES));
+
+    // 5. Models without video (e.g. DeepSeek-V4.1) still refuse video_url.url by name.
     if (testVp("deepseek_v41")) |dsv_vp| {
         const body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"url\":\"" ++ test_mp4_rgb_3f ++ "\"}}]}]}";
         const parsed = try request_parse.parseSpelled(a, body);

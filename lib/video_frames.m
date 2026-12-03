@@ -4,6 +4,8 @@
 #import <Foundation/Foundation.h>
 #include <errno.h>
 #include <math.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,23 +46,31 @@ static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
 
 static CGImageRef copy_frame_sync(AVAssetImageGenerator *gen, CMTime t, int64_t timeout_sec) {
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block atomic_bool claimed = false;
     __block CGImageRef result = NULL;
     [gen generateCGImageAsynchronouslyForTime:t
                             completionHandler:^(CGImageRef _Nullable image, CMTime actualTime, NSError *_Nullable error) {
                                 (void)actualTime;
                                 (void)error;
-                                if (image) result = CGImageRetain(image);
-                                dispatch_semaphore_signal(sem);
+                                if (!atomic_exchange(&claimed, true)) {
+                                    if (image) result = CGImageRetain(image);
+                                    dispatch_semaphore_signal(sem);
+                                }
                             }];
     long timed_out = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, timeout_sec * NSEC_PER_SEC));
     if (timed_out != 0) {
         [gen cancelAllCGImageGeneration];
-        // Wait briefly for the cancelled handler to finish before returning.
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC));
+        if (!atomic_exchange(&claimed, true)) {
+            // Caller won cancellation; any late completion handler will see claimed == true and skip retaining.
+            return NULL;
+        }
+        // Handler won the claim and is about to signal `sem`; wait for handoff and release cleanly.
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
         if (result) {
             CGImageRelease(result);
             result = NULL;
         }
+        return NULL;
     }
     return result;
 }
@@ -72,6 +82,7 @@ int32_t sushi_extract_video_frames(
     double requested_fps,
     uint32_t max_frames,
     uint32_t default_max_frames,
+    uint32_t max_target_side,
     uint32_t max_edge,
     uint64_t max_frame_pixels,
     uint64_t max_total_pixels,
@@ -127,7 +138,12 @@ int32_t sushi_extract_video_frames(
 
         int32_t rc = SUSHI_VIDEO_ERR_DECODE;
         @try {
-            NSURL *fileURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path]];
+            NSString *pathStr = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:tmp_path length:strlen(tmp_path)];
+            if (!pathStr) {
+                rc = SUSHI_VIDEO_ERR_DECODE;
+                return rc;
+            }
+            NSURL *fileURL = [NSURL fileURLWithPath:pathStr];
             AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL
                                                     options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @YES}];
             if (!asset) {
@@ -135,17 +151,30 @@ int32_t sushi_extract_video_frames(
                 return rc;
             }
 
-            // Load video tracks with a bounded timeout so corrupt containers never hang.
+            // Load video tracks with a bounded timeout and atomic handoff so corrupt containers never hang or race.
             dispatch_semaphore_t track_sem = dispatch_semaphore_create(0);
+            __block atomic_bool track_claimed = false;
             __block NSArray<AVAssetTrack *> *video_tracks = nil;
             [asset loadTracksWithMediaType:AVMediaTypeVideo
                          completionHandler:^(NSArray<AVAssetTrack *> *_Nullable tracks, NSError *_Nullable error) {
                              (void)error;
-                             video_tracks = tracks;
-                             dispatch_semaphore_signal(track_sem);
+                             if (!atomic_exchange(&track_claimed, true)) {
+                                 video_tracks = tracks;
+                                 dispatch_semaphore_signal(track_sem);
+                             }
                          }];
-            if (dispatch_semaphore_wait(track_sem, dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_SEC)) != 0 ||
-                !video_tracks || video_tracks.count == 0) {
+            if (dispatch_semaphore_wait(track_sem, dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_SEC)) != 0) {
+                [asset cancelLoading];
+                if (!atomic_exchange(&track_claimed, true)) {
+                    rc = SUSHI_VIDEO_ERR_DECODE;
+                    return rc;
+                }
+                dispatch_semaphore_wait(track_sem, DISPATCH_TIME_FOREVER);
+                video_tracks = nil;
+                rc = SUSHI_VIDEO_ERR_DECODE;
+                return rc;
+            }
+            if (!video_tracks || video_tracks.count == 0) {
                 rc = SUSHI_VIDEO_ERR_DECODE;
                 return rc;
             }
@@ -212,6 +241,14 @@ int32_t sushi_extract_video_frames(
             gen.appliesPreferredTrackTransform = YES;
             gen.requestedTimeToleranceBefore = kCMTimeZero;
             gen.requestedTimeToleranceAfter = kCMTimeZero;
+            if (max_target_side > 0) {
+                uint32_t min_s = track_w < track_h ? track_w : track_h;
+                uint32_t max_s = track_w > track_h ? track_w : track_h;
+                bool extreme_aspect = (min_s < 32 && (uint64_t)max_s > 4ULL * (uint64_t)min_s);
+                if (!extreme_aspect && max_s > max_target_side) {
+                    gen.maximumSize = CGSizeMake((CGFloat)max_target_side, (CGFloat)max_target_side);
+                }
+            }
 
             CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
             if (!cs) cs = CGColorSpaceCreateDeviceRGB();
