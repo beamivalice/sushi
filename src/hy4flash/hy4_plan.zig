@@ -485,7 +485,8 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
     const verify_max: usize = @min(@as(usize, @intCast(fwd.verify_rows_max)), reach);
     if (drafts) {
         if (verify_max >= 2) {
-            for ([_]usize{ 2, verify_max }) |vr| {
+            var vrows_buf: [4]usize = undefined;
+            for (plan.cliffs.verifyCliffWidths(verify_max, &vrows_buf)) |vr| {
                 const n_deep = reach -| vr;
                 try measureProbe(m, p, .{ .rows = vr, .readout = .all, .keep_hidden = true, .kv = kv, .n = n_deep });
                 probes += 1;
@@ -493,7 +494,6 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
                     try measureProbe(m, p, .{ .rows = vr, .readout = .all, .keep_hidden = true, .kv = kv, .n = n_straddle });
                     probes += 1;
                 };
-                if (vr == verify_max) break;
             }
         }
         const replay_max = @min(verify_max -| 1, reach -| 1);
@@ -524,22 +524,11 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
                     }
                     // Also measure the 9..16-row BF16 NAX arm when `n_use` runs 17..32-row INT8, and the SIMD arm
                     // (`total <= PROJECT_ROWS_MAX`) when `n_use` runs NAX, so pre-draft clamping stays within `p.narrow`.
-                    const bf16_cap: usize = @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX);
-                    if (slots * (n_use + 1) > bf16_cap) {
-                        const bf16_w = @min(n_use, bf16_cap / slots -| 1);
-                        if (bf16_w >= 1 and bf16_w < n_use) {
-                            var bf16_widths: [Drafter.max_batch_slots]u16 = @splat(@intCast(bf16_w));
-                            try measureProbe(m, p, .{ .rows = bf16_w, .readout = .all, .keep_hidden = true, .kv = kv, .n = draft_deep, .phase = .draft, .drafter = d, .groups = bf16_widths[0..slots] });
-                            probes += 1;
-                        }
-                    }
-                    if (slots * (n_use + 1) > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX))) {
-                        const simd_w = @min(n_use, @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) / slots -| 1);
-                        if (simd_w >= 1 and simd_w < n_use) {
-                            var simd_widths: [Drafter.max_batch_slots]u16 = @splat(@intCast(simd_w));
-                            try measureProbe(m, p, .{ .rows = simd_w, .readout = .all, .keep_hidden = true, .kv = kv, .n = draft_deep, .phase = .draft, .drafter = d, .groups = simd_widths[0..slots] });
-                            probes += 1;
-                        }
+                    var clamped_buf: [2]usize = undefined;
+                    for (plan.cliffs.draftBatchClampedWidths(slots, n_use, &clamped_buf)) |cw| {
+                        var cw_widths: [Drafter.max_batch_slots]u16 = @splat(@intCast(cw));
+                        try measureProbe(m, p, .{ .rows = cw, .readout = .all, .keep_hidden = true, .kv = kv, .n = draft_deep, .phase = .draft, .drafter = d, .groups = cw_widths[0..slots] });
+                        probes += 1;
                     }
                 }
             }
@@ -549,12 +538,14 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
     // 3. Joined decode and joined-groups verify envelopes.
     if (p.joined > 1) {
         const deep = reach -| 1;
-        const max_plain = @min(p.joined, hy4_config.max_concurrent_slots);
-        try measureProbe(m, p, .{ .rows = max_plain, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined });
-        probes += 1;
-        if (max_plain > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and exl3.kernels.gemmNaxOn()) {
-            try measureProbe(m, p, .{ .rows = max_plain, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined, .lm_head_nax = true });
+        var plain_buf: [4]usize = undefined;
+        for (plan.cliffs.plainJoinedWidths(p.joined, hy4_config.max_concurrent_slots, &plain_buf)) |jw| {
+            try measureProbe(m, p, .{ .rows = jw, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined });
             probes += 1;
+            if (jw > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and exl3.kernels.gemmNaxOn()) {
+                try measureProbe(m, p, .{ .rows = jw, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined, .lm_head_nax = true });
+                probes += 1;
+            }
         }
         if (drafter != null and p.joined > 2) {
             const bf16_cap: usize = @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX);
@@ -617,10 +608,14 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     if (p.wide_cache.get(rows)) |cached| return cached;
     const t0 = @import("../load_clock.zig").now();
     const span = @min(@as(usize, @import("../prefill_plan.zig").final_span_rows), rows);
-    const widths = [_]usize{ rows, span, rows -| 1 };
-    const n_widths: usize = if (rows > 1 and rows - 1 > span) 3 else if (span != rows and span > 0) 2 else 1;
+    var widths_buf: [7]usize = undefined;
+    const widths = plan.cliffs.wideCliffWidths(.{
+        .rows = rows,
+        .span_lm = span,
+        .nax_avail = exl3.kernels.gemmNaxOn(),
+    }, &widths_buf);
     var most: plan.region.Need = .{};
-    for (widths[0..n_widths]) |r| {
+    for (widths) |r| {
         try measureWide(m, p, &most, r, p.reach -| r, .last, 0);
         try measureWide(m, p, &most, r, 0, .none, 0);
         if (straddleDepth(&m.config, p.reach, r)) |n| {
@@ -866,9 +861,13 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
 }
 
 fn isNarrowForward(m: *const Model, p: *const Plans, ids: []const u32, vision: ?Model.VisionRows, req_: *const hy4_model.Request) bool {
-    if (m.splicesImage(ids, vision) or !std.meta.eql(req_.kv, p.kv)) return false;
     const verify_max: usize = if (p.drafter != null) @intCast(fwd.verify_rows_max) else 1;
-    return ids.len >= 1 and ids.len <= verify_max;
+    return plan.dispatch.narrowForwardFits(.{
+        .rows = ids.len,
+        .max_narrow = verify_max,
+        .kv_matches = std.meta.eql(req_.kv, p.kv),
+        .has_vision = m.splicesImage(ids, vision),
+    });
 }
 
 /// Runs a forward on the shared arena: narrow decode/verify/replay uses `.narrow`; wider prefill chunks, image
@@ -877,30 +876,21 @@ pub fn run(m: *Model, ids: []const u32, vision: ?Model.VisionRows, readout: Read
     const p = m.plans orelse return m.forwardServed(ids, vision, readout);
     const req_ = m.reqConst();
     if (m.bound) |r| if (!m.isParkedSeat(r) and m.logits_fixed[0] != null) try m.makeRequestLogits(r);
-    if (!isNarrowForward(m, p, ids, vision, req_)) return wide(m, p, ids, vision, readout);
-    var narrow = try p.host.beginNarrow();
-    defer narrow.deinit();
-    const logits = try m.forwardServed(ids, vision, readout);
-    errdefer _ = mlx.mlx_array_free(logits);
-    try narrow.finish();
-    return logits;
-}
-
-fn wide(m: *Model, p: *const Plans, ids: []const u32, vision: ?Model.VisionRows, readout: Readout) !mlx.mlx_array {
-    const at = m.reqConst().pos;
-    var wide_guard = try p.host.beginWide();
-    defer wide_guard.deinit();
+    const kind: plan.dispatch.ExecKind = if (isNarrowForward(m, p, ids, vision, req_)) .narrow else .wide;
+    const at = req_.pos;
+    var guard = try plan.dispatch.enterArena(&p.host, kind, 0);
+    defer guard.deinit();
     const logits = blk: {
-        const scope = try GemmScope.begin();
-        defer scope.end();
+        const scope: ?GemmScope = if (kind == .wide) try GemmScope.begin() else null;
+        defer if (scope) |sc| sc.end();
         break :blk m.forwardServed(ids, vision, readout);
     } catch |e| {
-        wide_guard.deinit();
-        if (plan.arena_host.logWideRefusal("[plan]", ids.len, at, p.region_rows)) return error.WideFull;
+        guard.deinit();
+        if (plan.dispatch.logArenaRefusal("[plan]", ids.len, at, p.region_rows)) return error.WideFull;
         return e;
     };
     errdefer _ = mlx.mlx_array_free(logits);
-    try wide_guard.finish();
+    try guard.finish();
     return logits;
 }
 
@@ -913,12 +903,26 @@ pub fn runDraftLimit(m: *Model, d: *const Drafter, t1: u32, max_drafts: ?usize) 
     const cap: usize = m.config.dfly.draft;
     const n_draft: usize = @min(max_drafts orelse cap, cap);
     const p = m.plans orelse return d.draftLimit(m, t1, n_draft);
-    if (!std.meta.eql(m.reqConst().kv, p.kv)) return d.draftLimit(m, t1, n_draft);
-    var narrow = try p.host.beginNarrow();
-    defer narrow.deinit();
-    var drafted = try d.draftLimit(m, t1, n_draft);
+    const req_ = m.reqConst();
+    const kind = plan.dispatch.execKindFor(.{
+        .rows = 1,
+        .max_narrow = 1,
+        .kv_matches = std.meta.eql(req_.kv, p.kv),
+    });
+    const at = req_.pos;
+    var guard = try plan.dispatch.enterArena(&p.host, kind, 0);
+    defer guard.deinit();
+    var drafted = blk: {
+        const scope: ?GemmScope = if (kind == .wide) try GemmScope.begin() else null;
+        defer if (scope) |sc| sc.end();
+        break :blk d.draftLimit(m, t1, n_draft);
+    } catch |e| {
+        guard.deinit();
+        if (plan.dispatch.logArenaRefusal("[plan]", n_draft, at, p.region_rows)) return error.WideFull;
+        return e;
+    };
     errdefer drafted.deinit();
-    try narrow.finish();
+    try guard.finish();
     return drafted;
 }
 
@@ -1112,6 +1116,8 @@ pub const EnvelopeKeyInput = struct {
     slots_per_layer: u16 = 0,
     drop_n: u16 = 0,
     cache_bias_on: bool = false,
+    pick_tolerance_on: bool = false,
+    borrow_from: usize = std.math.maxInt(usize),
     has_engram: bool = false,
     engram_hash: [16]u8 = @splat('0'),
     embed_gpu: bool = false,
@@ -1257,11 +1263,15 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("has suppress", @intFromBool(in.has_suppress));
     d.addInt("alignment", in.alignment);
     d.addInt("guard", in.guard);
-    d.addInt("streamed", @intFromBool(in.streamed));
-    d.addInt("resident", @intFromBool(in.resident));
-    d.addInt("slots per layer", in.slots_per_layer);
-    d.addInt("drop n", in.drop_n);
-    d.addInt("cache bias on", @intFromBool(in.cache_bias_on));
+    cooler_pipelines.addEnvelopeStreaming(&d, .{
+        .streamed = in.streamed,
+        .resident = in.resident,
+        .slots_per_layer = in.slots_per_layer,
+        .drop_n = in.drop_n,
+        .cache_bias_on = in.cache_bias_on,
+        .pick_tolerance_on = in.pick_tolerance_on,
+        .borrow_from = in.borrow_from,
+    });
     d.addInt("has engram", @intFromBool(in.has_engram));
     d.add("engram geom", &in.engram_hash);
     d.addInt("embed gpu", @intFromBool(in.embed_gpu));
@@ -1302,6 +1312,7 @@ pub fn envelopeKeyFor(
     joined: usize,
     has_suppress: bool,
 ) [32]u8 {
+    const es = cooler_pipelines.EnvelopeStreaming.fromEngine(m.streamed, m.experts);
     return envelopeKey(.{
         .manifest_key = manifest_key,
         .reach = reach,
@@ -1318,11 +1329,13 @@ pub fn envelopeKeyFor(
         .vision_attn_rows = vision_attn_rows,
         .vision = if (has_encode) (m.config.vision orelse .{}) else .{},
         .has_suppress = has_suppress,
-        .streamed = m.streamed,
-        .resident = if (m.experts) |e| e.plan.resident else true,
-        .slots_per_layer = if (m.experts) |e| e.plan.slots_per_layer else 0,
-        .drop_n = if (m.experts) |e| e.geometry.drop_n else 0,
-        .cache_bias_on = if (m.experts) |e| e.cache_bias > 0 else false,
+        .streamed = es.streamed,
+        .resident = es.resident,
+        .slots_per_layer = es.slots_per_layer,
+        .drop_n = es.drop_n,
+        .cache_bias_on = es.cache_bias_on,
+        .pick_tolerance_on = es.pick_tolerance_on,
+        .borrow_from = es.borrow_from,
         .has_engram = m.hash != null,
         .engram_hash = engramHash(&m.config.engram),
         .embed_gpu = m.embed_gpu != null,
@@ -1524,6 +1537,7 @@ test "hy4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert rate
     };
     eng.plan = .{ .slots_per_layer = 16, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
     eng.cache_bias = 0;
+    eng.borrow_from = std.math.maxInt(u16);
     m.experts = &eng;
 
     const k0 = envelopeKeyFor(mk, &m, 4096, null, kv, false, 0, 0, 4, false);

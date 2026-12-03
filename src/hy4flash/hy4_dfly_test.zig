@@ -496,3 +496,102 @@ test "hy4 bill: a 3-slot streamed load's ledger lines hold what it holds after e
         try testing.expectEqual(lines, ld.before.heldSince());
     }
 }
+
+test "R4P-04 hy4 plan: runDraftLimit and runDraftBatch on KV mismatch run inside wide arena under sealed pool (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const contract = @import("../cooler_contract_test.zig");
+    const hy4_contract = @import("hy4_contract.zig");
+    const hy4_plan = @import("hy4_plan.zig");
+    const KVQuantConfig = @import("../kv_quant.zig").KVQuantConfig;
+
+    hy4_held.releaseHeld();
+    const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
+    var ld: contract.Load = undefined;
+    try ld.prepare(hy4_contract, dir, true);
+    try ld.load(dir);
+    defer ld.discard();
+
+    const m = ld.xfm.arch_state.hy4flash.model orelse return error.SkipZigTest;
+    const d = if (ld.xfm.arch_state.hy4flash.drafter) |*dr| dr else return error.SkipZigTest;
+    const plan_kv = KVQuantConfig.engine_default;
+    const p = try hy4_plan.record(m, testing.allocator, 64, d, plan_kv, null, 0);
+    defer {
+        m.plans = null;
+        p.deinit(testing.allocator);
+    }
+    m.plans = p;
+    try hy4_plan.makeArena(m, p, 32);
+
+    const alt_kv: KVQuantConfig = if (!p.kv.isQuant()) KVQuantConfig.affine(8) else KVQuantConfig.dense;
+    const prev_keep = m.keep_hidden;
+    m.keep_hidden = true;
+    defer m.keep_hidden = prev_keep;
+
+    var req0 = try hy4_model.Request.init(testing.allocator, 0);
+    defer req0.deinit();
+    var req1 = try hy4_model.Request.init(testing.allocator, 0);
+    defer req1.deinit();
+    req0.kv = alt_kv;
+    req1.kv = alt_kv;
+    for ([_]*hy4_model.Request{ &req0, &req1 }) |rq| {
+        const lent = m.lend(rq);
+        defer lent.end();
+        try m.reserveFor(32);
+        try m.makeRequestLogits(rq);
+    }
+
+    const prev_gate = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(prev_gate) catch {};
+    const ref0 = core.pool_refusals;
+
+    for ([_]*hy4_model.Request{ &req0, &req1 }) |rq| {
+        const lent = m.lend(rq);
+        defer lent.end();
+        const pre_lg = try hy4_plan.run(m, &.{ 1, 2, 3, 4 }, null, .last);
+        try mlx.check(mlx.mlx_array_eval(pre_lg));
+        _ = mlx.mlx_array_free(pre_lg);
+    }
+
+    {
+        const lent = m.lend(&req0);
+        defer lent.end();
+        var drafted = try hy4_plan.runDraftLimit(m, d, 5, 2);
+        defer drafted.deinit();
+    }
+
+    var batch_out: [2]@import("hy4_dfly.zig").Drafter.Draft = undefined;
+    try hy4_plan.runDraftBatch(m, d, &.{ &req0, &req1 }, &.{ 5, 6 }, 2, &batch_out);
+    defer for (&batch_out) |*b| b.deinit();
+    try testing.expectEqual(ref0, core.pool_refusals);
+}
+
+test "R4P-08 hy4 plan: envelopeKeyFor invalidates on expert_plan.pick_tolerance toggle (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const contract = @import("../cooler_contract_test.zig");
+    const hy4_contract = @import("hy4_contract.zig");
+    const hy4_plan = @import("hy4_plan.zig");
+    const manifest = @import("../pipeline_manifest.zig");
+    const KVQuantConfig = @import("../kv_quant.zig").KVQuantConfig;
+    const expert_plan = @import("../expert_plan.zig");
+
+    hy4_held.releaseHeld();
+    const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
+    var ld: contract.Load = undefined;
+    try ld.prepare(hy4_contract, dir, true);
+    try ld.load(dir);
+    defer ld.discard();
+
+    const m = ld.xfm.arch_state.hy4flash.model orelse return error.SkipZigTest;
+    const d = if (ld.xfm.arch_state.hy4flash.drafter) |*dr| dr else null;
+    const mk: manifest.Key = .{ .scope = @splat('a'), .build = @splat('b') };
+
+    const saved_tol = expert_plan.pick_tolerance;
+    defer expert_plan.pick_tolerance = saved_tol;
+    expert_plan.pick_tolerance = 0;
+    const k_tol0 = hy4_plan.envelopeKeyFor(mk, m, 256, d, KVQuantConfig.engine_default, false, 0, 0, 8, false);
+    expert_plan.pick_tolerance = 0.1;
+    const k_tol1 = hy4_plan.envelopeKeyFor(mk, m, 256, d, KVQuantConfig.engine_default, false, 0, 0, 8, false);
+    try testing.expect(!std.mem.eql(u8, &k_tol0, &k_tol1));
+}

@@ -256,9 +256,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     if (qs.model == null) return;
     const bills_policy = @import("../bills_policy.zig");
     const bills_ledger = @import("../bills_ledger.zig");
-    const chunk_cap: usize = @intCast(bills_ledger.chunkBoundsOf(&xfm.config).max);
-    const warm_reach: usize = @intCast(bills_policy.warmLongestPrompt(&xfm.config, chunk_cap) +| bills_policy.WARM_REPLY_TOKENS);
-    const reach: usize = @max(@as(usize, bills_ledger.planReach(&xfm.config)), @max(warm_reach, 2 * chunk_cap + 128));
+    const reach: usize = bills_ledger.planReach(&xfm.config);
     const kv = bills_policy.configuredKvQuantFor(&xfm.config);
     const joined: usize = qwen4_sched.rowCap(&xfm.config) orelse 1;
     const masks: qwen4_sample_plan.Masks = .{ .suppress = xfm.suppress_mask };

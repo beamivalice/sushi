@@ -110,7 +110,10 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     defer for (heads[0..made]) |h| {
         _ = mlx.mlx_array_free(h);
     };
-    for (passes, heads) |*p, *h| {
+    for (passes, segs, heads) |*p, sg, *h| {
+        const gl = dsv41_model.lend(m, sg.request);
+        defer gl.end();
+        if (m.logits_fixed[0] != null and sg.request.logits_fixed[0] == null) try m.makeRequestLogits(sg.request);
         h.* = try dsv41_model.finishPass(m, p, if (p.ids.len > 1) .all else .last);
         made += 1;
     }

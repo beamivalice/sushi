@@ -1325,3 +1325,58 @@ test "dsv41 plan: streamed STQ wide split-bank dry recording covers two-chunk wi
     try testing.expectEqualSlices(f32, ref_logits, try evalSlice(got_lg));
     try testing.expectEqual(hits0, core.arena_check.hits);
 }
+
+test "R4P-01 dsv41 plan: non-STQ extendRows and record succeed for joined >= 3 under sealed pool (DSV41_TINY)" {
+    try mlx.requireGpu();
+    if (std.c.getenv("DSV41_TINY") == null) return error.SkipZigTest;
+    var pack = try Packed.open("DSV41_TINY", true);
+    defer pack.deinit();
+    const m = pack.mdl;
+    try testing.expect(m.head.stq == null);
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 96);
+    const chunk_max: usize = @min(32, reach);
+    const prev_serves = m.serves_rows;
+    m.serves_rows = true;
+    defer m.serves_rows = prev_serves;
+
+    const plans = try dsv41_plan.record(m, testing.allocator, reach, chunk_max, 3);
+    m.plans = plans;
+    try dsv41_plan.makeArena(m, plans);
+
+    var reqs: [3]dsv41_model.Request = undefined;
+    var made: usize = 0;
+    defer for (reqs[0..made]) |*r| r.deinit();
+    const ids_seed = [_]u32{ 1, 2, 3 };
+    for (0..3) |i| {
+        reqs[i] = try dsv41_model.Request.init(testing.allocator, 0);
+        made = i + 1;
+        const gl = dsv41_model.lend(m, &reqs[i]);
+        defer gl.end();
+        try dsv41_model.reserveNew(m, reach);
+        try m.makeRequestLogits(&reqs[i]);
+        const pre = try dsv41_plan.run(m, ids_seed[i .. i + 1], .last, null);
+        try mlx.check(mlx.mlx_array_eval(pre));
+        _ = mlx.mlx_array_free(pre);
+    }
+
+    const pool_was = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(pool_was) catch {};
+    const ref0 = core.pool_refusals;
+
+    const segs = [_]dsv41_forward.Seg{
+        .{ .request = &reqs[0], .ids = &.{4} },
+        .{ .request = &reqs[1], .ids = &.{5} },
+        .{ .request = &reqs[2], .ids = &.{6} },
+    };
+    var out_views: [3]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (out_views) |v| if (v.ctx != null) {
+        _ = mlx.mlx_array_free(v);
+    };
+    try dsv41_plan.runJoined(m, &segs, false, &out_views);
+    for (out_views) |v| {
+        try testing.expect(v.ctx != null);
+        try mlx.check(mlx.mlx_array_eval(v));
+    }
+    try testing.expectEqual(ref0, core.pool_refusals);
+}

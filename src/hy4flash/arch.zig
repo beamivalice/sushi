@@ -442,7 +442,7 @@ pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
 }
 
 pub const memory_bill = struct {
-    pub const envelope_arch: []const u8 = "hy4";
+    pub const envelope_arch: []const u8 = @import("hy4_plan.zig").envelope_arch;
 
     pub fn hasMtpTensors(catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) bool {
         return catalog.hasPrefix("model.dfly_layers.0.");

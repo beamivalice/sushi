@@ -502,19 +502,8 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
     // 1. Decode step (L = 1) and narrow forwards (2, route_spec_rows, DECODE_ROWS_MAX).
     const max_narrow = @min(@as(usize, exl3.kernels.DECODE_ROWS_MAX), reach);
     if (max_narrow > 0) {
-        const row_candidates = [_]usize{
-            1,
-            @min(2, max_narrow),
-            @min(@as(usize, cfg_mod.route_spec_rows), max_narrow),
-            max_narrow,
-        };
-        for (row_candidates, 0..) |rows, ri| {
-            var seen_row = false;
-            for (row_candidates[0..ri]) |prev| if (prev == rows) {
-                seen_row = true;
-                break;
-            };
-            if (seen_row) continue;
+        var narrow_buf: [5]usize = undefined;
+        for (plan.cliffs.narrowCliffWidths(max_narrow, &narrow_buf)) |rows| {
             const max_p0 = reach -| rows;
             const pend_p0 = pendPos(max_p0, max_r);
             if (rows == 1) {
@@ -570,9 +559,8 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
         const block_max: usize = @min(@as(usize, m.cfg.dspark.block), cfg_mod.ring_slack);
         const v_max = @min(block_max + 1, @min(@as(usize, cfg_mod.ring_slack), reach));
         if (v_max >= 2) {
-            const vrows_list = [_]usize{ 2, v_max };
-            for (vrows_list, 0..) |vrows, vi| {
-                if (vi > 0 and vrows == vrows_list[0]) continue;
+            var vrows_buf: [4]usize = undefined;
+            for (plan.cliffs.verifyCliffWidths(v_max, &vrows_buf)) |vrows| {
                 const max_v = reach -| vrows;
                 const pend_v = pendPos(max_v, max_r);
                 try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = pend_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec });
@@ -626,9 +614,8 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
         const max_p0 = reach -| 1;
         const pend_p0 = pendPos(max_p0, max_r);
         const max_plain = @min(p.joined, store_mod.max_joined_slots);
-        const nrows_list = [_]usize{ 2, max_plain };
-        for (nrows_list, 0..) |nrows, ni| {
-            if (ni > 0 and nrows == nrows_list[0]) continue;
+        var joined_buf: [4]usize = undefined;
+        for (plan.cliffs.plainJoinedWidths(p.joined, store_mod.max_joined_slots, &joined_buf)) |nrows| {
             var groups: [store_mod.max_joined_slots]u32 = @splat(1);
             var ns: [store_mod.max_joined_slots]usize = @splat(max_p0);
             try measureProbe(m, p, .{
@@ -1399,7 +1386,7 @@ pub fn run(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.VisionR
     const p = m.plans orelse {
         return dsv41_model.extendVision(m, ids, eff_want, dsv41_weights.SPAN, vision);
     };
-    if (ids.len > exl3.kernels.DECODE_ROWS_MAX) return wide(m, ids, eff_want, vision);
+    if (!plan.dispatch.narrowForwardFits(.{ .rows = ids.len, .max_narrow = exl3.kernels.DECODE_ROWS_MAX })) return wide(m, ids, eff_want, vision);
     const dh = m.defer_head;
     const armed = m.arm(.step);
     defer armed.end();
@@ -1409,7 +1396,10 @@ pub fn run(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.VisionR
     const logits = blk: {
         const scope: ?GemmScope = if (ids.len > 1) try GemmScope.begin() else null;
         defer if (scope) |sc| sc.end();
-        break :blk try dsv41_model.extendVision(m, ids, eff_want, dsv41_weights.SPAN, vision);
+        break :blk dsv41_model.extendVision(m, ids, eff_want, dsv41_weights.SPAN, vision) catch |e| {
+            noteWideRefusal(m, p, ids.len);
+            return e;
+        };
     };
     errdefer _ = mlx.mlx_array_free(logits);
     try narrow.finish();
@@ -1458,13 +1448,11 @@ pub fn wideRefusalInfo(m: *const Model, p: *const Plans, refused: core.WideRefus
     };
 }
 
-/// Names a refused wide chunk's start, so a chunk past the recorded region reads as this case and not as a new bug.
+/// Names a refused narrow or wide execution's start so overflow diagnostics stay uniform across arches.
 fn noteWideRefusal(m: *const Model, p: *const Plans, rows: usize) void {
     const refused = core.refused_wide orelse return;
     const info = wideRefusalInfo(m, p, refused);
-    log.warn("[dsv41-plan] wide chunk of {d} rows at start {d} refused: asked {d} B of {d} ({s}); the region was recorded for {d}-row chunks at {d} B\n", .{
-        rows, info.start, refused.asked, refused.room, if (refused.host) "host ring" else "scratch", p.region_rows, info.recorded,
-    });
+    _ = plan.dispatch.logArenaRefusal("[dsv41-plan]", rows, info.start, p.region_rows);
 }
 
 pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, ahead: []const u32) !void {
@@ -1493,21 +1481,19 @@ pub fn runVerify(m: *Model, ids: []const u32) !mlx.mlx_array {
     if (ids.len == 1) return run(m, ids, .last, null);
     const p = m.plans orelse return dsv41_forward.verify(m, ids);
     const v_max = @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack);
-    if (ids.len > v_max) {
-        try p.releaseAliasLease();
-        const w = core.widePhase();
-        defer w.end();
-        return dsv41_forward.verify(m, ids);
-    }
-    var narrow = try p.host.beginNarrow();
-    defer narrow.deinit();
+    const kind = plan.dispatch.execKindFor(.{ .rows = ids.len, .max_narrow = v_max });
+    var guard = try plan.dispatch.enterArena(&p.host, kind, plan.region.wide_band_limit);
+    defer guard.deinit();
     const logits = blk: {
         const scope = try GemmScope.begin();
         defer scope.end();
-        break :blk try dsv41_forward.verify(m, ids);
+        break :blk dsv41_forward.verify(m, ids) catch |e| {
+            noteWideRefusal(m, p, ids.len);
+            return e;
+        };
     };
     errdefer _ = mlx.mlx_array_free(logits);
-    try narrow.finish();
+    try guard.finish();
     return logits;
 }
 
@@ -1516,16 +1502,14 @@ pub fn runFinishVerify(m: *Model, accepted: usize) !void {
     const st = (try dsv41_model.currentState(m)) orelse return dsv41_forward.finishVerify(m, accepted);
     const v = st.verify orelse return dsv41_forward.finishVerify(m, accepted);
     const v_max = @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack);
-    if (v.rows > v_max) {
-        try p.releaseAliasLease();
-        const w = core.widePhase();
-        defer w.end();
-        return dsv41_forward.finishVerify(m, accepted);
-    }
-    var narrow = try p.host.beginNarrow();
-    defer narrow.deinit();
-    try dsv41_forward.finishVerify(m, accepted);
-    try narrow.finish();
+    const kind = plan.dispatch.execKindFor(.{ .rows = v.rows, .max_narrow = v_max });
+    var guard = try plan.dispatch.enterArena(&p.host, kind, plan.region.wide_band_limit);
+    defer guard.deinit();
+    dsv41_forward.finishVerify(m, accepted) catch |e| {
+        noteWideRefusal(m, p, v.rows);
+        return e;
+    };
+    try guard.finish();
 }
 
 pub fn runDraft(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !dsv41_forward.Draft {
@@ -1830,6 +1814,7 @@ pub fn runJoined(m: *Model, segs: []const dsv41_forward.Seg, lazy_head: bool, ou
     const p = m.plans orelse return error.Dsv41NoModel;
     if (segs.len > 16 or out_views.len < segs.len) return error.Dsv41RowsWidth;
     for (0..segs.len) |i| out_views[i] = .{ .ctx = null };
+    if (m.logits_fixed[0] != null) for (segs) |sg| if (sg.request.logits_fixed[0] == null) try m.makeRequestLogits(sg.request);
     const armed = m.arm(.rows);
     defer armed.end();
     armed.lazyHead(lazy_head);
@@ -1898,6 +1883,7 @@ pub const EnvelopeKeyInput = struct {
     index_nax_keys: usize = 0,
     index_stream_tile: usize = 0,
     prefetch_lead_rows: u8 = 0,
+    streamed: bool = false,
     resident: bool = true,
     slots_per_layer: u16 = 0,
     drop_n: u16 = 0,
@@ -1922,6 +1908,7 @@ pub const EnvelopeKeyInput = struct {
     loop_round: u8 = 0,
     loop_control: bool = false,
     loop_cd_armed: bool = false,
+    loop_cd_ref: u8 = 0,
     loop_digest: u64 = 0,
 };
 
@@ -1985,13 +1972,16 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("index nax keys", in.index_nax_keys);
     d.addInt("index stream tile", in.index_stream_tile);
     d.addInt("prefetch lead", in.prefetch_lead_rows);
-    d.addInt("resident", @intFromBool(in.resident));
-    d.addInt("slots per layer", in.slots_per_layer);
-    d.addInt("drop n", in.drop_n);
+    cooler_pipelines.addEnvelopeStreaming(&d, .{
+        .streamed = in.streamed,
+        .resident = in.resident,
+        .slots_per_layer = in.slots_per_layer,
+        .drop_n = in.drop_n,
+        .cache_bias_on = in.cache_bias_on,
+        .pick_tolerance_on = in.pick_tolerance_on,
+        .borrow_from = in.borrow_from,
+    });
     d.addInt("keeps scales", @intFromBool(in.keeps_scales));
-    d.addInt("borrow from", in.borrow_from);
-    d.addInt("cache bias on", @intFromBool(in.cache_bias_on));
-    d.addInt("pick tolerance on", @intFromBool(in.pick_tolerance_on));
     d.addInt("has engram", @intFromBool(in.has_engram));
     d.addInt("stq experts", @intFromBool(in.stq_experts));
     if (in.tp_size > 1) {
@@ -2003,16 +1993,19 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
         d.addInt("tp vocab_lo", in.tp_vocab_lo);
         d.addInt("tp vocab_hi", in.tp_vocab_hi);
     }
+    cooler_pipelines.addEnvelopeLoop(&d, .{
+        .active = in.loop_active,
+        .depth = in.loop_depth,
+        .cd_armed = in.loop_cd_armed,
+        .cd_ref = in.loop_cd_ref,
+        .digest = in.loop_digest,
+    });
     if (in.loop_active) {
-        d.addInt("loop active", 1);
-        d.addInt("loop depth", in.loop_depth);
         d.addInt("loop core start", in.loop_core_start);
         d.addInt("loop core end", in.loop_core_end);
         d.addInt("loop entry rank", in.loop_entry_rank);
         d.addInt("loop round", in.loop_round);
         d.addInt("loop control", @intFromBool(in.loop_control));
-        d.addInt("loop cd armed", @intFromBool(in.loop_cd_armed));
-        d.addInt("loop digest", in.loop_digest);
     }
     return d.final();
 }
@@ -2031,6 +2024,7 @@ pub fn envelopeKeyFor(
 ) [32]u8 {
     const v = if (has_encode) m.cfg.vision else null;
     const has_vision = m.cfg.image_token_id != 0 and m.layers.len > 0 and m.layers[0].gate_bias_vl.ctx != null;
+    const es = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine);
     return envelopeKey(.{
         .manifest_key = manifest_key,
         .reach = reach,
@@ -2071,13 +2065,14 @@ pub fn envelopeKeyFor(
         .index_nax_keys = m.index_nax_keys,
         .index_stream_tile = m.index_stream_tile,
         .prefetch_lead_rows = m.prefetch_lead_rows,
-        .resident = if (engine) |e| e.plan.resident else true,
-        .slots_per_layer = if (engine) |e| e.plan.slots_per_layer else 0,
-        .drop_n = if (engine) |e| e.geometry.drop_n else 0,
+        .streamed = es.streamed,
+        .resident = es.resident,
+        .slots_per_layer = es.slots_per_layer,
+        .drop_n = es.drop_n,
         .keeps_scales = if (engine) |e| e.kept != null else false,
-        .borrow_from = if (engine) |e| e.borrow_from else std.math.maxInt(usize),
-        .cache_bias_on = if (engine) |e| e.cache_bias > 0 else false,
-        .pick_tolerance_on = @import("../expert_plan.zig").pick_tolerance > 0,
+        .borrow_from = es.borrow_from,
+        .cache_bias_on = es.cache_bias_on,
+        .pick_tolerance_on = es.pick_tolerance_on,
         .has_engram = m.hash != null,
         .stq_experts = m.cfg.expert_dec != null,
         .tp_rank = if (tp.on()) tp.rank else 0,
@@ -2095,6 +2090,7 @@ pub fn envelopeKeyFor(
         .loop_round = if (m.loop) |lp| @backingInt(lp.meta.round) else 0,
         .loop_control = if (m.loop) |lp| lp.meta.control else false,
         .loop_cd_armed = if (m.loop) |lp| lp.cdArmed() else false,
+        .loop_cd_ref = if (m.loop) |lp| @backingInt(lp.cd_ref) else 0,
         .loop_digest = if (m.loop) |lp| lp.digest else 0,
     });
 }
