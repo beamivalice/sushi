@@ -40,7 +40,7 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     try arch_config.parseDir(&config, allocator, model_dir);
     if (config.supportsExpertStreaming()) {
         const layers: u16 = std.math.cast(u16, config.num_hidden_layers) orelse return error.InvalidQwen4ConfigField;
-        const geo = config.expertGeometry();
+        const geo = try config.checkedExpertGeometry();
         if (expert_quant.layoutOfDirRange(allocator, io, config.model_type, model_dir, layers, geo.first_moe_layer, geo.last_moe_layer_excl)) |layout| {
             config.expert_layout = layout;
             if (layout == .mxfp4_individual) {
@@ -188,13 +188,12 @@ fn positiveJsonU32(value: ?std.json.Value) ?u32 {
 /// `image_processor.{min_pixels,max_pixels}` and
 /// `size.{shortest_edge,longest_edge}`.
 pub fn parseVisionProcessorDefaultsFromJson(content: []const u8) VisionProcessorDefaults {
-    var buf: [16 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), content, .{}) catch return .{};
-    defer parsed.deinit();
-    if (parsed.value != .object) return .{};
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const parsed_value = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), content, .{}) catch return .{};
+    if (parsed_value != .object) return .{};
 
-    const root = parsed.value.object;
+    const root = parsed_value.object;
     const processor = if (root.get("image_processor")) |value|
         if (value == .object) value.object else root
     else
@@ -238,12 +237,11 @@ fn eosTokenId(i: i64) error{InvalidGenerationConfig}!u32 {
 }
 
 pub fn parseGenerationDefaultsFromJson(content: []const u8) error{InvalidGenerationConfig}!GenerationDefaults {
-    var buf: [16 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), content, .{}) catch return .{};
-    defer parsed.deinit();
-    if (parsed.value != .object) return .{};
-    const root = parsed.value.object;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const parsed_value = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), content, .{}) catch return .{};
+    if (parsed_value != .object) return .{};
+    const root = parsed_value.object;
 
     var gd = GenerationDefaults{};
     if (root.get("temperature")) |v| {
@@ -281,9 +279,12 @@ pub fn parseGenerationDefaultsFromJson(content: []const u8) error{InvalidGenerat
                 gd.num_eos = 1;
             },
             .array => |arr| for (arr.items) |item| {
-                if (item == .integer and gd.num_eos < gd.eos_token_ids.len) {
-                    gd.eos_token_ids[gd.num_eos] = try eosTokenId(item.integer);
-                    gd.num_eos += 1;
+                if (item == .integer) {
+                    const tid = try eosTokenId(item.integer);
+                    if (gd.num_eos < gd.eos_token_ids.len) {
+                        gd.eos_token_ids[gd.num_eos] = tid;
+                        gd.num_eos += 1;
+                    }
                 }
             },
             else => {},
@@ -485,7 +486,11 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
     if (cfg_obj.get("rope_parameters")) |rp_val| {
         if (rp_val == .object) {
             if (cfgField(rp_val.object, "rope_theta")) |v| config.rope_theta = try cfgF32(v);
-            if (cfgField(rp_val.object, "partial_rotary_factor")) |v| config.partial_rotary_factor = try cfgF32(v);
+            if (cfgField(rp_val.object, "partial_rotary_factor")) |v| {
+                const prf = try cfgF32(v);
+                if (!std.math.isFinite(prf) or prf <= 0.0) return error.InvalidConfigField;
+                config.partial_rotary_factor = prf;
+            }
         }
     }
 
@@ -498,7 +503,11 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
             config.has_sliding_window = true;
         }
     }
-    if (cfgField(cfg_obj, "sliding_window_pattern")) |v| config.sliding_window_pattern = try cfgInt(u32, v);
+    if (cfgField(cfg_obj, "sliding_window_pattern")) |v| {
+        const pat = try cfgInt(u32, v);
+        if (pat == 0) return error.InvalidConfigField;
+        config.sliding_window_pattern = pat;
+    }
 
     // Dual RoPE bases (sliding layers)
     if (cfg_obj.get("rope_local_base_freq")) |v| config.rope_local_base_freq = jsonFloat(v);
@@ -625,6 +634,9 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
             if (std.mem.eql(u8, t, model_type)) break t;
         } else "unsupported";
     }
+    if (config.rope_yarn and (!std.math.isFinite(config.yarn_factor) or config.yarn_factor <= 0.0)) {
+        return error.InvalidConfigField;
+    }
     if (config.affine_prefill.has_int8_dense and config.isMoe()) {
         config.affine_prefill.has_int8_moe = true;
     }
@@ -663,11 +675,13 @@ fn admitsArrayRopeTheta(model_type: []const u8) bool {
 }
 
 pub fn cfgF32(v: std.json.Value) !f32 {
-    return switch (v) {
+    const out: f32 = switch (v) {
         .integer => |i| @floatFromInt(i),
         .float => |f| @floatCast(f),
-        else => error.InvalidConfigField,
+        else => return error.InvalidConfigField,
     };
+    if (!std.math.isFinite(out)) return error.InvalidConfigField;
+    return out;
 }
 
 pub fn cfgObject(v: std.json.Value) !std.json.ObjectMap {
@@ -677,4 +691,3 @@ pub fn cfgObject(v: std.json.Value) !std.json.ObjectMap {
 fn cfgString(v: std.json.Value) ![]const u8 {
     return if (v == .string) v.string else error.InvalidConfigField;
 }
-

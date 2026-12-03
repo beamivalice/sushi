@@ -685,6 +685,7 @@ pub const ModelConfig = struct {
         if (self.has_explicit_layer_types and layer_idx < 128) {
             return self.layer_is_global[layer_idx];
         }
+        if (self.sliding_window_pattern == 0) return true;
         // HF/mlx-lm convention: the GLOBAL layer closes each group —
         // global when `(idx + 1) % pattern == 0` (layers 5, 11, … for pattern 6).
         return (layer_idx % self.sliding_window_pattern) == self.sliding_window_pattern - 1;
@@ -728,7 +729,7 @@ pub const ModelConfig = struct {
 
     pub fn isLinearLayer(self: ModelConfig, layer_idx: u32) bool {
         if (self.full_attention_interval == 0) return false;
-        return ((layer_idx + 1) % self.full_attention_interval) != 0;
+        return ((@as(u64, layer_idx) + 1) % @as(u64, self.full_attention_interval)) != 0;
     }
 
     /// The `partial_rotary_factor` the YaRN table covers (qwen4_exp has a single
@@ -741,7 +742,13 @@ pub const ModelConfig = struct {
     /// dims the YaRN frequency table covers (qwen4_exp: 256 × 0.25 = 64, whose
     /// 32 frequencies are what `mrope_section` [11,11,10] sums to).
     pub fn yarnRotaryDim(self: *const ModelConfig) u32 {
-        return @intFromFloat(@as(f32, @floatFromInt(self.head_dim)) * self.yarnPartial());
+        const p = self.yarnPartial();
+        if (!std.math.isFinite(p) or p <= 0.0) return 0;
+        const scaled: f64 = @as(f64, @floatFromInt(self.head_dim)) * @as(f64, @floatCast(p));
+        const max_u32: f64 = @floatFromInt(std.math.maxInt(u32));
+        if (!std.math.isFinite(scaled) or scaled <= 0.0) return 0;
+        if (scaled >= max_u32) return std.math.maxInt(u32);
+        return @intFromFloat(scaled);
     }
 
     /// The longest sequence the rope can actually resolve. Plain:
@@ -754,9 +761,15 @@ pub const ModelConfig = struct {
         if (!self.rope_yarn) return declared;
         const orig: f64 = @floatFromInt(self.yarn_orig_max_pos);
         const factor: f64 = @floatCast(self.yarn_factor);
+        if (!std.math.isFinite(factor) or factor <= 0.0) return 0;
         const scaled: f64 = @floor(orig * factor);
         const max_u32: f64 = @floatFromInt(std.math.maxInt(u32));
-        const window: u32 = if (scaled >= max_u32) std.math.maxInt(u32) else @intFromFloat(scaled);
+        const window: u32 = if (!std.math.isFinite(scaled) or scaled <= 0.0)
+            0
+        else if (scaled >= max_u32)
+            std.math.maxInt(u32)
+        else
+            @intFromFloat(scaled);
         return if (declared == 0) window else @min(window, declared);
     }
 
@@ -778,12 +791,7 @@ pub const ModelConfig = struct {
     /// carrying a fraction of it.
     pub fn attnCacheLayerCount(self: *const ModelConfig) u32 {
         if (self.full_attention_interval == 0) return self.num_hidden_layers;
-        var n: u32 = 0;
-        var i: u32 = 0;
-        while (i < self.num_hidden_layers) : (i += 1) {
-            if (!self.isLinearLayer(i)) n += 1;
-        }
-        return n;
+        return self.num_hidden_layers / self.full_attention_interval;
     }
 
     /// Dense (bf16) KV-cache bytes ONE token occupies across the whole model.
@@ -1162,8 +1170,12 @@ pub const ModelConfig = struct {
         return full[0..16].*;
     }
 
-    /// The routed-expert geometry every streamed store, cache and bill reads.
-    pub fn expertGeometry(self: *const ModelConfig) expert_quant.Geometry {
+    /// The routed-expert geometry every streamed store, cache and bill reads, returning
+    /// `error.InvalidExpertGeometry` if any geometry count exceeds `u16`.
+    pub fn checkedExpertGeometry(self: *const ModelConfig) error{InvalidExpertGeometry}!expert_quant.Geometry {
+        const layers = std.math.cast(u16, self.num_hidden_layers) orelse return error.InvalidExpertGeometry;
+        const experts = std.math.cast(u16, self.num_experts) orelse return error.InvalidExpertGeometry;
+        const first_moe = std.math.cast(u16, self.first_k_dense_replace) orelse return error.InvalidExpertGeometry;
         var inter = self.moe_intermediate_size;
         var tp_moe: ?expert_quant.TpMoeSlice = null;
         if (self.tpSlicePlan() catch null) |pl| {
@@ -1173,13 +1185,42 @@ pub const ModelConfig = struct {
             } else |_| {}
         }
         return .{
-            .layers = @intCast(self.num_hidden_layers),
-            .experts = @intCast(self.num_experts),
+            .layers = layers,
+            .experts = experts,
             .hidden = if (self.expert_hidden != 0) self.expert_hidden else self.hidden_size,
             .fused_prefix = self.expert_key_prefix orelse "model.language_model.layers.",
             .union_within_cache = self.expert_union_within_cache,
             .intermediate = inter,
-            .first_moe_layer = @intCast(self.first_k_dense_replace),
+            .first_moe_layer = first_moe,
+            .last_moe_layer_excl = self.last_moe_layer_excl,
+            .exl3_n = self.expert_quant_rate.n,
+            .exl3_rates = self.expert_quant_rates,
+            .tile_order = self.expert_tile_order,
+            .shape = self.expert_shape,
+            .drop_n = self.drop_expert,
+            .tp_moe_slice = tp_moe,
+        };
+    }
+
+    /// The routed-expert geometry every streamed store, cache and bill reads.
+    pub fn expertGeometry(self: *const ModelConfig) expert_quant.Geometry {
+        if (self.checkedExpertGeometry()) |g| return g else |_| {}
+        var inter = self.moe_intermediate_size;
+        var tp_moe: ?expert_quant.TpMoeSlice = null;
+        if (self.tpSlicePlan() catch null) |pl| {
+            if (pl.moeRange()) |mr| {
+                inter = (mr.hi - mr.lo) * 128;
+                tp_moe = .{ .lo = mr.lo, .hi = mr.hi, .grains = pl.moe_grains };
+            } else |_| {}
+        }
+        return .{
+            .layers = std.math.cast(u16, self.num_hidden_layers) orelse std.math.maxInt(u16),
+            .experts = std.math.cast(u16, self.num_experts) orelse std.math.maxInt(u16),
+            .hidden = if (self.expert_hidden != 0) self.expert_hidden else self.hidden_size,
+            .fused_prefix = self.expert_key_prefix orelse "model.language_model.layers.",
+            .union_within_cache = self.expert_union_within_cache,
+            .intermediate = inter,
+            .first_moe_layer = std.math.cast(u16, self.first_k_dense_replace) orelse std.math.maxInt(u16),
             .last_moe_layer_excl = self.last_moe_layer_excl,
             .exl3_n = self.expert_quant_rate.n,
             .exl3_rates = self.expert_quant_rates,
@@ -1192,7 +1233,7 @@ pub const ModelConfig = struct {
 
     /// Routed experts a layer that can still be picked.
     pub fn keptExperts(self: *const ModelConfig) u32 {
-        return self.num_experts - self.drop_expert;
+        return self.num_experts -| self.drop_expert;
     }
 
     /// What `--drop-expert` asks of this model's pack.
@@ -1200,7 +1241,7 @@ pub const ModelConfig = struct {
         return .{
             .n = self.drop_expert,
             .layers = self.expertLayerCount(),
-            .first_layer = @intCast(self.first_k_dense_replace),
+            .first_layer = std.math.cast(u16, self.first_k_dense_replace) orelse std.math.maxInt(u16),
             .experts = self.num_experts,
             .top_k = self.num_experts_per_tok,
         };
@@ -1275,10 +1316,16 @@ pub const ModelConfig = struct {
     /// caching layer under-bills a ringed arch by 48/9.
     pub fn kvPerTokenLayerCount(self: *const ModelConfig) u32 {
         if (self.swaRingTokens() == 0) return self.attnCacheLayerCount();
+        if (!self.has_sliding_window or self.sliding_window_pattern == 0) return self.num_hidden_layers;
+        if (!self.has_explicit_layer_types) return self.num_hidden_layers / self.sliding_window_pattern;
+        const explicit_end: u32 = @min(self.num_hidden_layers, 128);
         var n: u32 = 0;
         var li: u32 = 0;
-        while (li < self.num_hidden_layers) : (li += 1) {
-            if (self.isGlobalLayer(li)) n += 1;
+        while (li < explicit_end) : (li += 1) {
+            if (self.layer_is_global[li]) n += 1;
+        }
+        if (self.num_hidden_layers > 128) {
+            n += self.num_hidden_layers / self.sliding_window_pattern - 128 / self.sliding_window_pattern;
         }
         return n;
     }

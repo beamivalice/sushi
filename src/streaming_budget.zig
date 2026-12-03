@@ -612,7 +612,7 @@ pub fn planFromPack(pack: *const StreamingPack, budget_bytes: u64, vision: bool)
     if (!picked.cost.on) split.vision = 0;
     // A budget of 0 (a RAM default the GPU memory limit left no room for) holds no expert cache.
     if (budget_bytes == 0) return error.SsdBudgetBelowResident;
-    const cache = try expert_plan.cachePlanBytesForGeometry(picked.resolved.cache_bytes, pack.streamed.expertGeometry(), pack.per_expert);
+    const cache = try expert_plan.cachePlanBytesForGeometry(picked.resolved.cache_bytes, try pack.streamed.checkedExpertGeometry(), pack.per_expert);
     return .{ .layout = pack.streamed.expert_layout, .split = split, .resolved = picked.resolved, .cache = cache, .vision = picked.cost };
 }
 
@@ -728,12 +728,12 @@ pub fn solveMemoryBudgetForPack(
     beside_drafter: u64,
     mtp_on: bool,
 ) !TotalMemorySolve {
-    const layers: u16 = @intCast(pack.streamed.expertLayerCount());
-    const experts: u16 = @intCast(pack.streamed.keptExperts());
-    const top_k: u16 = @intCast(pack.streamed.num_experts_per_tok);
+    const layers = std.math.cast(u16, pack.streamed.expertLayerCount()) orelse return error.InvalidExpertGeometry;
+    const experts = std.math.cast(u16, pack.streamed.keptExperts()) orelse return error.InvalidExpertGeometry;
+    const top_k = std.math.cast(u16, pack.streamed.num_experts_per_tok) orelse return error.InvalidExpertGeometry;
     const per_expert: u64 = pack.per_expert;
     if (layers == 0 or experts == 0 or top_k == 0 or per_expert == 0) return error.InvalidExpertGeometry;
-    const shape = expert_plan.servedShape(pack.streamed.expertGeometry(), pack.streamed.expert_shape);
+    const shape = expert_plan.servedShape(try pack.streamed.checkedExpertGeometry(), pack.streamed.expert_shape);
     const vision_bytes: u64 = if (vision) pack.split.vision else 0;
     const mtp_bytes: u64 = if (pack.streamed.stream_mtp_head) pack.split.mtp else 0;
     const trunk_bytes: u64 = pack.split.trunk;
@@ -1125,17 +1125,21 @@ pub fn resolveExpertCache(
     per_expert: u64,
 ) !ExpertCacheResolution {
     if (budget_bytes == 0) return .{ .cache_bytes = 0, .ledger = null };
+    const layers = std.math.cast(u16, config.expertLayerCount()) orelse return error.InvalidExpertGeometry;
+    const experts = std.math.cast(u16, config.keptExperts()) orelse return error.InvalidExpertGeometry;
+    const top_k = std.math.cast(u16, config.num_experts_per_tok) orelse return error.InvalidExpertGeometry;
+    const geom = try config.checkedExpertGeometry();
     const ledger = try expert_plan.budgetLedger(
         budget_bytes,
         split.trunk,
         if (mtp_resident) split.mtp else 0,
         split.vision,
-        @intCast(config.expertLayerCount()),
-        @intCast(config.keptExperts()),
-        @intCast(config.num_experts_per_tok),
+        layers,
+        experts,
+        top_k,
         per_expert,
         expert_plan.BOUNCE_BYTES,
-        expert_plan.servedShape(config.expertGeometry(), config.expert_shape),
+        expert_plan.servedShape(geom, config.expert_shape),
     );
     return .{ .cache_bytes = ledger.cache_bytes, .ledger = ledger };
 }
@@ -2248,4 +2252,29 @@ test "bill pin: the streamed-load fit" {
             g.add(expertStreamingConfigFits(&s, 20 * fixtures.pin_gib, 5 * fixtures.pin_gib, 20 * fixtures.pin_gib));
         }
     }.run);
+}
+
+test "R4M-08: resolveExpertCache, solveMemoryBudgetForPack, and checkedExpertGeometry reject counts exceeding u16 max" {
+    const t = std.testing;
+    const raw =
+        \\{"model_type":"qwen3_5_moe","num_hidden_layers":4,"num_experts":70000,"num_experts_per_tok":2,"hidden_size":128,"moe_intermediate_size":128}
+    ;
+    var cfg = try @import("model_parse.zig").parseConfigFromJson(t.allocator, raw);
+    defer cfg.deinit(t.allocator);
+
+    try t.expectError(error.InvalidExpertGeometry, cfg.checkedExpertGeometry());
+    try t.expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &cfg, .{ .trunk = 0, .mtp = 0 }, false, 1024));
+    const pack = StreamingPack{ .streamed = cfg, .split = .{ .trunk = 0, .mtp = 0 }, .per_expert = 1024 };
+    try t.expectError(error.InvalidExpertGeometry, solveMemoryBudgetForPack(&pack, 1 << 30, false, 0, false));
+
+    // Also verify layers and top_k exceeding maxInt(u16) return InvalidExpertGeometry cleanly, and expertGeometry clamps without panic.
+    var hi_layers = model_mod.ModelConfig{ .num_hidden_layers = 70_000, .num_experts = 8, .num_experts_per_tok = 2 };
+    try t.expectError(error.InvalidExpertGeometry, hi_layers.checkedExpertGeometry());
+    try t.expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &hi_layers, .{ .trunk = 0, .mtp = 0 }, false, 1024));
+    try t.expectEqual(std.math.maxInt(u16), hi_layers.expertGeometry().layers);
+
+    var hi_topk = model_mod.ModelConfig{ .num_hidden_layers = 4, .num_experts = 8, .num_experts_per_tok = 70_000 };
+    try t.expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &hi_topk, .{ .trunk = 0, .mtp = 0 }, false, 1024));
+    const pack_topk = StreamingPack{ .streamed = hi_topk, .split = .{ .trunk = 0, .mtp = 0 }, .per_expert = 1024 };
+    try t.expectError(error.InvalidExpertGeometry, solveMemoryBudgetForPack(&pack_topk, 1 << 30, false, 0, false));
 }

@@ -285,7 +285,8 @@ pub fn contextForBudget(working_set_limit: u64, active_mem: u64, hot_cache_reser
     if (per_tok == 0) return 0;
     const spoken_for: u64 = active_mem +| hot_cache_reserve;
     const usable: u64 = if (working_set_limit > spoken_for) working_set_limit - spoken_for else 0;
-    return ((usable * 4 / 5) * 4 / 5) / per_tok;
+    const margined: u128 = ((@as(u128, usable) * 4 / 5) * 4 / 5) / @as(u128, per_tok);
+    return @intCast(margined);
 }
 
 pub fn safeContextForBudget(
@@ -326,7 +327,8 @@ pub const HOT_CACHE_FLOOR_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The smallest memory context whose margined value (`safeAutoContext`) reaches `target`.
 pub fn memoryContextForMargined(target: u32) u32 {
-    return target / auto_ctx_safety_pct * 100 + 1024;
+    const wide: u64 = @as(u64, target) / auto_ctx_safety_pct * 100 + 1024;
+    return @intCast(@min(wide, std.math.maxInt(u32)));
 }
 
 /// `bytes` in MB rounded up: a refusal names a need in it, so a need over what is free never reads as the same MB.
@@ -1940,4 +1942,14 @@ test "BILL_MARGIN_BYTES stays unified with bills_machine.DEFAULT_BILL_MARGIN_BYT
     try testing.expectEqual(@as(u64, 81_920), pooledCacheBytes(&cooler_cfg, 66_560));
     try testing.expectEqual(@as(u64, (32 << 20) + ((32 << 20) / 16)), pooledCacheBytes(&cooler_cfg, 32 << 20));
     try testing.expectEqual(std.math.maxInt(u64), pooledCacheBytes(&cooler_cfg, std.math.maxInt(u64)));
+}
+
+test "R4M-11a/b: memoryContextForMargined clamps to maxInt(u32) and contextForBudget avoids u64 overflow" {
+    try testing.expectEqual(std.math.maxInt(u32), memoryContextForMargined(4_000_000_000));
+    try testing.expectEqual(std.math.maxInt(u32), memoryContextForMargined(std.math.maxInt(u32)));
+
+    const ctx = contextForBudget(std.math.maxInt(u64), 1024, 0, 16);
+    const expected: u64 = @intCast(((@as(u128, std.math.maxInt(u64) - 1024) * 4 / 5) * 4 / 5) / 16);
+    try testing.expectEqual(expected, ctx);
+    try testing.expect(ctx > 0);
 }

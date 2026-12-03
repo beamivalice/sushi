@@ -324,7 +324,21 @@ fn trimTrailingSlashes(path: []const u8) []const u8 {
 }
 
 fn isValidFlatShardName(name: []const u8) bool {
-    return name.len > 0 and std.mem.indexOfAny(u8, name, "/\\") == null and !std.mem.eql(u8, name, "..");
+    return name.len > 0 and
+        std.mem.indexOfAny(u8, name, "/\\\x00") == null and
+        !std.mem.eql(u8, name, ".") and
+        !std.mem.eql(u8, name, "..");
+}
+
+fn isValidRelativeShardPath(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (std.fs.path.isAbsolute(name) or name[0] == '/' or name[0] == '\\') return false;
+    if (std.mem.indexOfAny(u8, name, "\\\x00") != null) return false;
+    var segs = std.mem.splitScalar(u8, name, '/');
+    while (segs.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
 }
 
 fn openFilteredDirImpl(
@@ -410,8 +424,10 @@ fn openFilteredDirImpl(
                     }
                     return error.InvalidSafetensorsIndex;
                 }
-                if (opts.flat_shard_names and !isValidFlatShardName(entry.value_ptr.string)) {
-                    return error.InvalidShardName;
+                if (opts.flat_shard_names) {
+                    if (!isValidFlatShardName(entry.value_ptr.string)) return error.InvalidShardName;
+                } else {
+                    if (!isValidRelativeShardPath(entry.value_ptr.string)) return error.InvalidShardName;
                 }
                 const k = try aa.dupe(u8, entry.key_ptr.*);
                 const v = try aa.dupe(u8, entry.value_ptr.string);
@@ -1041,6 +1057,10 @@ test "checkpoint catalog: safetensors parser boundary matrix, 0D/0-len tensors, 
             keepFn,
         ));
 
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "model.safetensors.index.json",
+            .data = "{\"weight_map\":{\"keep\":\"model.safetensors\",\"skip\":123}}",
+        });
         var tolerated = try CheckpointCatalog.openWithOptions(a, io, root, .{ .tolerate_bad_index = true });
         defer tolerated.deinit();
         try testing.expect(!tolerated.has_index);
@@ -1089,4 +1109,47 @@ test "checkpoint catalog: unowned duplicate tensor resolves to the later shard w
         const e = cat.get("w") orelse return error.TestUnexpectedResult;
         try testing.expectEqualStrings("model-a.safetensors", cat.shardOf(e).name);
     }
+}
+
+test "R4M-03: CheckpointCatalog.open rejects traversal, absolute, backslash, and NUL shard paths while allowing clean subdirs" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "model_sub/mtp");
+    const hdr = "{\"secret\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+    const z4: [4]u8 = @splat(0);
+    // Write a shard outside model_sub and a clean subdir shard inside model_sub/mtp.
+    try writeRawShard(tmp.dir, "outside.safetensors", hdr, &z4);
+    try writeRawShard(tmp.dir, "model_sub/mtp/weights.safetensors", hdr, &z4);
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpDirPath(&tmp, &pbuf);
+    const model_dir = try std.fmt.allocPrint(a, "{s}/model_sub", .{root});
+    defer a.free(model_dir);
+
+    for ([_][]const u8{
+        "{\"weight_map\":{\"secret\":\"../outside.safetensors\"}}",
+        "{\"weight_map\":{\"secret\":\"mtp/../../outside.safetensors\"}}",
+        "{\"weight_map\":{\"secret\":\"/etc/passwd\"}}",
+        "{\"weight_map\":{\"secret\":\"mtp\\\\weights.safetensors\"}}",
+        "{\"weight_map\":{\"secret\":\"mtp/weights\\u0000.safetensors\"}}",
+        "{\"weight_map\":{\"secret\":\"mtp//weights.safetensors\"}}",
+    }) |bad_index| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "model_sub/model.safetensors.index.json", .data = bad_index });
+        try testing.expectError(error.InvalidShardName, CheckpointCatalog.open(a, io, model_dir));
+        try testing.expectError(error.InvalidShardName, CheckpointCatalog.openWithOptions(a, io, model_dir, .{ .tolerate_bad_index = true }));
+    }
+
+    // Clean relative subdir paths remain allowed when !opts.flat_shard_names.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model_sub/model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"secret\":\"mtp/weights.safetensors\"}}",
+    });
+    var ok_cat = try CheckpointCatalog.open(a, io, model_dir);
+    defer ok_cat.deinit();
+    try testing.expectEqual(@as(usize, 1), ok_cat.shards.len);
+    try testing.expectEqualStrings("mtp/weights.safetensors", ok_cat.shards[0].name);
+    try testing.expect(ok_cat.get("secret") != null);
 }

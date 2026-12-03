@@ -1359,13 +1359,20 @@ test "LoadDrafterDir: Flash-Next loads a drafter only when --drafter names it, e
 }
 
 test "dflashRequestTerms saturates extreme geometry without integer overflow" {
-    const layers = [_]u32{ 1, 3 };
+    var layers = [_]u32{ 1, 3 };
     var cfg = dflash_mod.DflashConfig{
         .num_hidden_layers = std.math.maxInt(u32),
+        .num_attention_heads = 1,
         .num_key_value_heads = std.math.maxInt(u32),
         .head_dim = std.math.maxInt(u32),
         .hidden_size = std.math.maxInt(u32),
+        .intermediate_size = 1,
+        .rms_norm_eps = 1e-6,
+        .rope_theta = 10_000.0,
         .sliding_window = std.math.maxInt(u32),
+        .layer_types = &.{},
+        .block_size = 8,
+        .mask_token_id = 0,
         .target_layer_ids = &layers,
     };
     const terms = dflashRequestTerms(&cfg);

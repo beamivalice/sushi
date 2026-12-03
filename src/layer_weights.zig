@@ -117,7 +117,6 @@ pub const PleWeights = struct {
     value: Linear = .absent,
 };
 
-
 pub const LinearAttnWeights = struct {
     // Separate projections: qkv=QKV, z=Z, a=A, b=B
     qkv_w: mlx.mlx_array,
@@ -160,7 +159,6 @@ pub const DenseMlpWeights = struct {
     up: Linear = .absent,
     down: Linear = .absent,
 };
-
 
 pub const MoeMlpWeights = struct {
     /// A rate-grouped EXL3 layer's banks; its handles are the transformer's to free.
@@ -347,7 +345,6 @@ pub fn routedShapeOf(mw: *const MoeMlpWeights, config: *const ModelConfig) ?sush
     if (mw.exl3_ragged != null or mw.switch_gate_w.ctx == null) return null;
     return sushi_exl3.fold_gated.bankShape(mw.routedBank(), @intCast(config.hidden_size));
 }
-
 
 // ── Quantization params cache ──
 // A tiny lock-free pointer → (bits, group_size) cache. Quantized weights are loaded
@@ -673,7 +670,6 @@ pub fn appendHybridMlpWeights(vec: mlx.mlx_vector_array, hw: *const HybridMlpWei
     }
 }
 
-
 fn isValidAffineBits(bits: u64) bool {
     return switch (bits) {
         2, 3, 4, 5, 6, 8 => true,
@@ -836,19 +832,13 @@ pub fn computeQuantParams(config: *const ModelConfig, w: mlx.mlx_array, sc: mlx.
             return invalidQuantParams("fp w_cols*32 ({d}) not divisible by s_cols ({d})", .{ packed_bits, s_cols });
         }
         const ratio = packed_bits / s_cols;
-        if (config.quant_mode != .affine) {
-            if (fpQuantModeFor(config.quant_bits, config.quant_group_size) != config.quant_mode) {
-                return invalidQuantParams("invalid config fp quant (mode={s}, bits={d}, gs={d})", .{ @tagName(config.quant_mode), config.quant_bits, config.quant_group_size });
-            }
-            if (ratio != 4 * 32 and ratio != 8 * 32) {
-                return invalidQuantParams("invalid fp ratio={d} (w_cols={d}, s_cols={d})", .{ ratio, w_cols, s_cols });
-            }
-            return .{ .bits = config.quant_bits, .group_size = config.quant_group_size, .mode = config.quant_mode };
+        if (config.quant_mode != .affine and fpQuantModeFor(config.quant_bits, config.quant_group_size) != config.quant_mode) {
+            return invalidQuantParams("invalid config fp quant (mode={s}, bits={d}, gs={d})", .{ @tagName(config.quant_mode), config.quant_bits, config.quant_group_size });
         }
-        // Unhinted fp tensor inside an affine checkpoint: ratio uniquely identifies mxfp4 (4*32) or mxfp8 (8*32).
+        // Unhinted fp tensor: ratio uniquely identifies mxfp4 (4*32) or mxfp8 (8*32) regardless of config default.
         if (ratio == 4 * 32) return .{ .bits = 4, .group_size = 32, .mode = .mxfp4 };
         if (ratio == 8 * 32) return .{ .bits = 8, .group_size = 32, .mode = .mxfp8 };
-        return invalidQuantParams("unsupported fp ratio={d} under affine config (w_cols={d}, s_cols={d})", .{ ratio, w_cols, s_cols });
+        return invalidQuantParams("invalid fp ratio={d} (w_cols={d}, s_cols={d})", .{ ratio, w_cols, s_cols });
     }
 
     if (!floatDtypeTable(sc_dtype)) {
@@ -1166,7 +1156,6 @@ pub fn loadSwitchMlpBank(weights: *const Weights, buf: *[256]u8, prefix: []const
         .down_b = getLayerWeightOpt(weights, buf, prefix, layer, "mlp.switch_mlp.down_proj.biases") orelse mlx.mlx_array_new(),
     };
 }
-
 
 /// Fetch a quantization scale/bias tensor, tolerant of dense bf16 models.
 /// quant_bits == 0 ⇒ dense bf16 (no .scales/.biases exist anywhere) ⇒ return a
@@ -1510,10 +1499,22 @@ test "computeQuantParams resolves an fp override INSIDE the fp family (mxfp8 emb
     defer _ = mlx.mlx_array_free(s_odd);
     try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg, wl, s_odd, H));
 
-    // No inner-dim hint ⇒ valid fp ratio (w_cols*32/s_cols = 256) keeps config behavior.
-    const qp_nohint = try computeQuantParams(&cfg, we, se, null);
-    try testing.expectEqual(QuantMode.mxfp4, qp_nohint.mode);
-    try testing.expectEqual(@as(u32, 4), qp_nohint.bits);
+    // No inner-dim hint ⇒ ratio uniquely identifies mxfp8 (256) vs mxfp4 (128) even under an mxfp4/mxfp8 config.
+    const qp_nohint_e = try computeQuantParams(&cfg, we, se, null);
+    try testing.expectEqual(QuantMode.mxfp8, qp_nohint_e.mode);
+    try testing.expectEqual(@as(u32, 8), qp_nohint_e.bits);
+    try testing.expectEqual(@as(u32, 32), qp_nohint_e.group_size);
+
+    const qp_nohint_l = try computeQuantParams(&cfg, wl, sl, null);
+    try testing.expectEqual(QuantMode.mxfp4, qp_nohint_l.mode);
+    try testing.expectEqual(@as(u32, 4), qp_nohint_l.bits);
+    try testing.expectEqual(@as(u32, 32), qp_nohint_l.group_size);
+
+    const cfg_mxfp8 = ModelConfig{ .quant_bits = 8, .quant_group_size = 32, .quant_mode = .mxfp8 };
+    const qp_nohint_rev = try computeQuantParams(&cfg_mxfp8, wl, sl, null);
+    try testing.expectEqual(QuantMode.mxfp4, qp_nohint_rev.mode);
+    try testing.expectEqual(@as(u32, 4), qp_nohint_rev.bits);
+    try testing.expectEqual(@as(u32, 32), qp_nohint_rev.group_size);
 }
 
 test "computeQuantParams resolves mixed mxfp4 + affine-override weights" {
@@ -1635,7 +1636,6 @@ test "QuantParamsCache put/lookup round-trip" {
 }
 
 test "qwen4 expert streaming targets only the trunk bank" {
-
     try test_note.needArchs(&.{"qwen4"});
     var config = ModelConfig{ .model_type = "qwen4_exp", .weight_prefix = "language_model.model", .expert_streaming = true };
     try std.testing.expect(shouldStreamExpertBank(&config, "language_model.model"));
@@ -2148,11 +2148,20 @@ test "the eval batch of a full-attention layer holds each live array of it once 
     defer _ = mlx.mlx_vector_array_free(vec);
     const none = mlx.mlx_array{ .ctx = null };
     var fa: FullAttnWeights = .{
-        .q_w = a[0], .q_s = a[1], .q_b = a[2],
-        .k_w = a[3], .k_s = a[4], .k_b = a[5],
-        .v_w = a[6], .v_s = a[7], .v_b = a[8],
-        .o_w = a[9], .o_s = none, .o_b = none,
-        .q_norm = a[10], .k_norm = a[11],
+        .q_w = a[0],
+        .q_s = a[1],
+        .q_b = a[2],
+        .k_w = a[3],
+        .k_s = a[4],
+        .k_b = a[5],
+        .v_w = a[6],
+        .v_s = a[7],
+        .v_b = a[8],
+        .o_w = a[9],
+        .o_s = none,
+        .o_b = none,
+        .q_norm = a[10],
+        .k_norm = a[11],
     };
     appendFullAttnWeights(vec, &fa);
     // Twelve live handles; the dense `o` carries no scales or biases and the optional ones are unset.
@@ -2175,8 +2184,12 @@ test "the eval batch of a hyper-connection and a PLE holds each live array of th
     const none = mlx.mlx_array{ .ctx = null };
     const hc: HcWeights = .{
         .norm_w = a[0],
-        .down_w = a[1], .down_s = a[2], .down_b = a[3],
-        .up_w = a[4], .up_s = none, .up_b = none,
+        .down_w = a[1],
+        .down_s = a[2],
+        .down_b = a[3],
+        .up_w = a[4],
+        .up_s = none,
+        .up_b = none,
         .inject = .{ .affine = .{ .w = a[5], .s = a[6], .b = a[7], .solved = undefined } },
         .inject_flat = a[8],
     };
@@ -2185,9 +2198,15 @@ test "the eval batch of a hyper-connection and a PLE holds each live array of th
     appendStructArrays(vec, &hc);
     try testing.expectEqual(@as(usize, 9), mlx.mlx_vector_array_size(vec));
     const ple: PleWeights = .{
-        .key_w = a[0], .key_s = a[1], .key_b = a[2],
-        .value_w = a[3], .value_s = none, .value_b = none,
-        .norm_key = a[4], .norm_query = a[5], .norm_conv = a[6],
+        .key_w = a[0],
+        .key_s = a[1],
+        .key_b = a[2],
+        .value_w = a[3],
+        .value_s = none,
+        .value_b = none,
+        .norm_key = a[4],
+        .norm_query = a[5],
+        .norm_conv = a[6],
         .conv_w = a[7],
     };
     const vec2 = mlx.mlx_vector_array_new();
@@ -2211,13 +2230,24 @@ test "the trellis count of a layer set is its banks outside the routed experts a
     const stack: trunk_stq.Shared = .{ .p = .{ .trellis = stq.w, .suh = stq.s, .svh = stq.b }, .cols = @splat(0), .count = 2 };
     var layers: [2]MoeLayerWeights = undefined;
     layers[0] = .{
-        .input_norm = none, .post_attn_norm = none, .is_linear = false,
+        .input_norm = none,
+        .post_attn_norm = none,
+        .is_linear = false,
         .attn = .{ .full = .{
-            .q_w = stq.w, .q_s = stq.s, .q_b = stq.b,
-            .k_w = stq.w, .k_s = stq.s, .k_b = stq.b,
-            .v_w = dense_triple[0], .v_s = none, .v_b = none,
-            .o_w = dense_triple[0], .o_s = none, .o_b = none,
-            .q_norm = none, .k_norm = none,
+            .q_w = stq.w,
+            .q_s = stq.s,
+            .q_b = stq.b,
+            .k_w = stq.w,
+            .k_s = stq.s,
+            .k_b = stq.b,
+            .v_w = dense_triple[0],
+            .v_s = none,
+            .v_b = none,
+            .o_w = dense_triple[0],
+            .o_s = none,
+            .o_b = none,
+            .q_norm = none,
+            .k_norm = none,
             .qkv_stack = stack,
         } },
         .mlp = .{ .dense = .{

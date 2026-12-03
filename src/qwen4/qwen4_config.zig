@@ -280,7 +280,7 @@ pub fn parseYarnRopeParameters(config: *ModelConfig, cfg_obj: std.json.ObjectMap
     if (rp.get("truncate")) |v| {
         if (v == .bool) config.yarn_truncate = v.bool;
     }
-    if (config.yarn_factor <= 0.0) return error.InvalidRopeScalingFactor;
+    if (!std.math.isFinite(config.yarn_factor) or config.yarn_factor <= 0.0) return error.InvalidRopeScalingFactor;
     // HF: `factor = max_position_embeddings / original_max_position_embeddings`
     // when the block leaves it out (the config then only states the window).
     if (cfgField(rp, "factor") == null and config.max_position_embeddings > config.yarn_orig_max_pos) {

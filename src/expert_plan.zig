@@ -305,6 +305,7 @@ pub const CacheProfile = struct {
 
 /// Null unless `raw` is a version-1 profile with one row of `experts + 1` counts for each of `layers` routed layers.
 pub fn parseCacheProfile(allocator: std.mem.Allocator, raw: []const u8, layers: usize, experts: usize) ?CacheProfile {
+    if (layers == 0 or experts == 0) return null;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
@@ -395,16 +396,16 @@ pub fn profileAllot(out: []u64, counts: []const []const u64, mean: []const u64, 
     var spent: u64 = 0;
     for (out, floor, full) |*o, f, cap| {
         o.* = @min(f, cap);
-        spent += o.*;
+        spent = std.math.add(u64, spent, o.*) catch return false;
     }
     if (spent > total) return false;
     while (true) {
         var best: ?usize = null;
         var best_gain: f64 = -1;
         for (out, counts, mean, full, 0..) |o, row, m, cap, i| {
-            if (o >= cap or m == 0) continue;
+            if (o >= cap or m == 0 or row.len < 2) continue;
             const step = @min(m, cap - o);
-            if (spent + step > total) continue;
+            if (spent +| step > total or step > total - spent) continue;
             const slot: usize = @intCast(o / m);
             const hits = row[@min(slot, row.len - 2)];
             const gain = @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(step));
@@ -416,7 +417,7 @@ pub fn profileAllot(out: []u64, counts: []const []const u64, mean: []const u64, 
         const i = best orelse return true;
         const step = @min(mean[i], full[i] - out[i]);
         out[i] += step;
-        spent += step;
+        spent +|= step;
     }
 }
 
@@ -1095,4 +1096,31 @@ test "bf16_split byte billing and trailing dense layer planning" {
     try t.expectEqual(expected_bytes, bill_dir.expert_bytes);
     try t.expectEqual(@as(u8, 1), bill_cat.shape.union_sets);
     try t.expectEqual(@as(u16, 3), moeLayerCount(tiny_geo));
+}
+
+test "R4M-09: parseCacheProfile rejects zero experts and profileAllot skips short rows without underflow or overflow" {
+    const t = std.testing;
+    try t.expect(parseCacheProfile(t.allocator, "{\"version\":1,\"layers\":[[100]]}", 1, 0) == null);
+    try t.expect(parseCacheProfile(t.allocator, "{\"version\":1,\"layers\":[]}", 0, 2) == null);
+
+    // Direct call to profileAllot with 0- and 1-element rows must skip them cleanly instead of underflowing row.len - 2.
+    const empty_row = [_]u64{};
+    const one_row = [_]u64{100};
+    const good_row = [_]u64{ 50, 10, 1 };
+    const counts = [_][]const u64{ &empty_row, &one_row, &good_row };
+    var out = [_]u64{ 0, 0, 0 };
+    const mean = [_]u64{ 1024, 1024, 1024 };
+    const full = [_]u64{ 4096, 4096, 4096 };
+    const floor = [_]u64{ 0, 0, 0 };
+    try t.expect(profileAllot(&out, &counts, &mean, &full, &floor, 4096));
+    try t.expectEqualSlices(u64, &.{ 0, 0, 4096 }, &out);
+
+    // Near-maxInt(u64) budget must not overflow spent + step.
+    var out_hi = [_]u64{0};
+    const counts_hi = [_][]const u64{&good_row};
+    const mean_hi = [_]u64{100};
+    const full_hi = [_]u64{std.math.maxInt(u64)};
+    const floor_hi = [_]u64{std.math.maxInt(u64) - 50};
+    try t.expect(profileAllot(&out_hi, &counts_hi, &mean_hi, &full_hi, &floor_hi, std.math.maxInt(u64)));
+    try t.expectEqual(std.math.maxInt(u64), out_hi[0]);
 }
