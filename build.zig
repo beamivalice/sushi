@@ -746,7 +746,7 @@ const test_domains = [_]TestDomain{
         .steps = &.{
             .{ .name = "test-deepseek-generate", .group = "test-deepseek-generate", .files = &.{"dsv41/dsv41_generate_test"}, .run_gib = 3, .weight = 62 },
             .{ .name = "test-deepseek-generate-kld", .group = "test-deepseek-generate", .files = &.{"dsv41/kld_capture"}, .run_gib = 3, .weight = 33 },
-            .{ .name = "test-deepseek-core-model", .group = "test-deepseek-core", .files = &.{ "dsv41/dsv41_model_test", "dsv41/dsv41_kernels", "dsv41/dsv41_vision" }, .run_gib = 9, .weight = 34 },
+            .{ .name = "test-deepseek-core-model", .group = "test-deepseek-core", .files = &.{ "dsv41/dsv41_model_test", "dsv41/dsv41_kernels_test", "dsv41/dsv41_vision" }, .run_gib = 9, .weight = 34 },
             .{ .name = "test-deepseek-core", .group = "test-deepseek-core", .rest = true, .run_gib = 3, .weight = 36 },
             .{ .name = "test-deepseek-stream", .files = &.{"dsv41/dsv41_stream"}, .run_gib = 3, .weight = 25 },
         },
@@ -833,7 +833,7 @@ const test_domains = [_]TestDomain{
         "owned_weights",  "pack_index",      "tests",       "tp",            "transient_peak", "vision_common",         "repack_stamp_test",
     } },
     .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 3, .weight = 32, .needs_version = true, .needs_encoder = true, .files = &.{
-        "anthropic",   "bench",             "byte_budget",     "chat_completions", "cli",            "cli_flags", "completions",   "downloads",
+        "anthropic",   "bench",             "byte_budget",     "chat_completions", "cli_test",       "cli_flags", "completions",   "downloads",
         "gemini_api",  "generation_stream", "http_conn",       "http_head",        "launch",         "main",      "metrics",       "model_settings",
         "models_api",  "request_admission", "request_ingress", "request_media",    "request_policy", "responses", "responses_api", "server",
         "server_test", "settings_api",      "sleep_inhibit",   "status",           "stream_pump",    "version",   "vision_queue",
@@ -857,7 +857,7 @@ const alone_tests = [_]AloneTest{
     .{ .step = "cooler-late-hy4", .holds_cut = false, .weight = 14, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Hy4" },
     .{ .step = "cooler-late-step5", .holds_cut = false, .env = step5_tf32_off, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Step5" },
     .{ .step = "cooler-late-lend", .holds_cut = false, .weight = 14, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's warm, and after one whose served warm its manifest skipped, a prefill that lends decoder pools compiles no kernel" },
-    .{ .step = "deepseek-late-new-row-count", .file = "dsv41/dsv41_kernels", .name = "dsv41 kernels: a new row count, pick count, split count or context width compiles no new Metal library" },
+    .{ .step = "deepseek-late-new-row-count", .file = "dsv41/dsv41_kernels_test", .name = "dsv41 kernels: a new row count, pick count, split count or context width compiles no new Metal library" },
     .{ .step = "deepseek-late-group-dspark-plans", .weight = 8, .file = "dsv41/dsv41_close_test", .name = "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans cover every way a tick splits the joined rows, keeps its blocks' rows and drafts, at each depth and at a load of few joined rows (DSV41_STQ_TINY)" },
     .{ .step = "deepseek-late-stq", .weight = 12, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSpark, image splice, and streamed wide chunks compile nothing after warm (DSV41_STQ_TINY)" },
     .{ .step = "deepseek-late-release-layout", .weight = 12, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Cooler with no drafter and with DSpark on a streamed cache asks MLX nothing and compiles nothing after warm (DSV41_TINY)" },

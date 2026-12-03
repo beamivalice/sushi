@@ -29,7 +29,7 @@ pub const tests = .{
     @import("dsv41_pipelines.zig"),
     @import("dsv41_query_count_test.zig"),
     @import("dsv41_exl3_real_test.zig"),
-    @import("dsv41_kernels.zig"),
+    @import("dsv41_kernels_test.zig"),
     @import("kld_capture.zig"),
     @import("dsv41_thought_point.zig"),
     @import("repack_test.zig"),
