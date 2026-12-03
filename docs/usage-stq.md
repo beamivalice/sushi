@@ -120,15 +120,36 @@ Pass `--tile-order pack` to emit legacy pack-order `.trellis` tensors (`[IT, OT,
 ## Fast Data-Free (`H = I`) vs Calibrated LDLQ (`--hessians`)
 
 - **Default (fast data-free `H = I`):** Runs `H128` Hadamard rotation, channel scaling, global scale search, and parallel Metal Viterbi search without allocating an `in × in` Hessian or running Cholesky.
-- **Calibrated LDLQ (`--hessians grams.safetensors`):** Supply a `.safetensors` file holding `[orig_in, orig_in]` (`F32` or `F64`) input Gram matrices $H = X^\top X$ keyed by `<tensor_name>`, `<tensor_name>.H`, `<base>`, or `<base>.H` (where `<base>` strips `.weight`). Any matching 2D tensor automatically uses full Cholesky/LDLQ error feedback; unmatched tensors fall back to fast `H = I`.
+- **Calibrated LDLQ (`--hessians <file|dir>`):** Supply a `.safetensors` file (or a directory holding one `<shard>.safetensors` Hessian file per input shard, with optional `hessians.safetensors` fallback) containing `F32`/`F64`/`F16`/`BF16` input Gram matrices $H = X^\top X$:
+  - **2D tensors:** `[orig_in, orig_in]` keyed by `<name>`, `<name>.H`, `<base>`, or `<base>.H` (where `<base>` strips `.weight`).
+  - **3D tensors (`[E, out, in]` MoE expert stacks):** matches stacked 3D `[E, orig_in, orig_in]` Grams (streamed slice-by-slice via positional `pread`), per-slice 2D Grams (`<name>.<e>{,.H}`, `<base>.<e>{,.H}`, `<name>[<e>]{,.H}`), or a shared 2D `[orig_in, orig_in]` Gram.
+  - Any matching tensor/slice runs full Cholesky/LDLQ error feedback; unmatched tensors fall back to fast `H = I`.
 
 ```bash
-sushi convert stq --in model-bf16/ --hessians grams.safetensors --out model-stq/ --codebook spec1 --k 4
+sushi convert stq --in model-bf16/ --hessians grams/ --out model-stq/ --codebook spec1 --k 4
+```
+
+## Mixed-Precision Recipes (`--k-rule`, `--recipe`)
+
+Each tensor's exact rate, codebook, table, and window are stored independently in `__metadata__.stq_tensors`, so a single run can mix fast low-bit `pair1` routed experts with higher-bit `spec1` dense/head matrices:
+
+- **`--k-rule <glob>=<spec>`** (repeatable, up to 32): `<spec>` is `<K>[:<codebook>[:<table>]]` or `skip`. Last matching rule wins.
+- **`--recipe <file.json>`**: JSON object with a `"rules"` array of `{"match": "<glob>", "k": <K>, "codebook": "...", "codebook_table": "...", "window": 12..16}` or `{"match": "<glob>", "skip": true}` entries. Applied before `--k-rule`, so CLI flags override a recipe file.
+
+```bash
+# Mix K2/K3 PAIR1 routed experts with K5 SPEC1 attention/shared and K6 SPEC1 lm_head
+sushi convert stq --in model-bf16/ --out model-stq/ --hessians grams/ \
+  --codebook pair1 --k 3 \
+  --k-rule '*lm_head*=6:spec1' \
+  --k-rule '*self_attn*=5:spec1' \
+  --k-rule '*shared_*=5:spec1' \
+  --k-rule 'layers.?.experts.up_proj*=2:pair1' \
+  --k-rule '*router*=skip'
 ```
 
 ## Shapes, Orientation, and Filtering
 
-- **Dtypes:** Quantizes `F32`, `F16`, and `BF16` 2D (`[out, in]`) and 3D (`[E, out, in]`) tensors. All other tensors (1D norms/biases, integer tensors, tensors below `--min-numel`, or excluded names) pass through verbatim.
+- **Dtypes:** Quantizes `F32`, `F16`, and `BF16` 2D (`[out, in]`) and 3D (`[E, out, in]`) tensors. All other tensors (1D norms/biases, integer tensors, existing STQ `.trellis`/`.trellis_pm`/`.suh`/`.svh` tensors, tensors below `--min-numel`, or excluded/skipped names) pass through verbatim.
 - **Arbitrary dimensions:** Non-multiples of 128 are zero-padded up to `alignUp(dim, 128)` for `H128` rotation and tiled encoding, then sliced back to exact `orig_shape` on `--dequantize` / `--verify`.
 - **Orientation:** Defaults to PyTorch/Hugging Face `[out, in]` layout (transposes to `[in, out]` on quantize and restores on dequantize). Pass `--no-transpose` if your input matrices are already `[in, out]`.
 - **Filters:** Use repeatable `--include <glob>` and `--exclude <glob>` (supports `*` and `?`) plus `--min-numel <n>` (default `16384`).
@@ -147,7 +168,7 @@ Every quantized tensor `<name>` is stored as three tensors:
 - `<name>.suh` (`F16`, `[..., padded_in]`)
 - `<name>.svh` (`F16`, `[..., padded_out]`)
 
-The file's `__metadata__` carries top-level provenance (`format`, `stq_version`, `codebook`, `codebook_table`, `codebook_digest`, `window`, `k`, `tile_order`, `encoder`) plus `stq_tensors` — a JSON object mapping each original tensor name to its exact decode specification (`orig_shape`, `padded_in`, `padded_out`, `n`, `codebook`, `table`, `window`, `tile_order`, `transposed`).
+The file's `__metadata__` carries top-level provenance (`format`, `stq_version`, `codebook`, `codebook_table`, `codebook_digest`, `window`, `k`, `tile_order`, `encoder`) plus `stq_tensors` — a JSON object mapping each original tensor name to its exact decode specification (`orig_shape`, `padded_in`, `padded_out`, `n`, `codebook`, `table`, `window`, `tile_order`, `transposed`). Mixed-codec shards emit `"codebook": "mixed"` (omitting top-level `codebook_table`, `codebook_digest`, and `window`) and widest `"k"`, with exact per-tensor specs in `stq_tensors`.
 
 ## Flag Reference
 
@@ -162,7 +183,9 @@ The file's `__metadata__` carries top-level provenance (`format`, `stq_version`,
 | `--window <12..16>` | `16` (`spec1`/`pair1`), `15` (others) | Trellis search window |
 | `--tile-order <order>` | `pair-major` | `pair-major` (16 KiB aligned `.trellis_pm`) or `pack` (`.trellis`) |
 | `--pin-pass <16..128>` | `64` | Tail-biting search pin pass width (multiple of 16; `128` = full) |
-| `--hessians <file>` | none | Optional `.safetensors` of `[in, in]` Grams for LDLQ |
+| `--hessians <file\|dir>` | none | Optional `.safetensors` file or per-shard directory of `[in, in]` / `[E, in, in]` Grams for LDLQ |
+| `--k-rule <glob>=<spec>` | none | Per-tensor override `<K>[:<codebook>[:<table>]]` or `skip` (repeatable, up to 32; last match wins) |
+| `--recipe <file>` | none | JSON mixed-precision rules file (applied before `--k-rule`) |
 | `--include <glob>` | all 2D/3D floats | Only quantize matching tensor names (repeatable, up to 16) |
 | `--exclude <glob>` | none | Skip matching tensor names (repeatable, up to 16) |
 | `--min-numel <n>` | `16384` | Minimum element count to quantize |
