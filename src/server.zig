@@ -785,10 +785,17 @@ pub fn handleConnection(
     //    preflight and the chat page (it holds no data and asks for the key itself),
     //    which load balancers and browsers must reach unauthenticated. Loopback is
     //    trusted (the local app connects via 127.0.0.1), so it's exempt unless
-    //    `--api-key-strict` is set. On failure, return 401 and let the connection
-    //    close immediately without allocating or draining any declared body.
+    //    `--api-key-strict` is set. Exempt GET/HEAD routes are only exempt when they
+    //    declare no body (absent Content-Length or Content-Length: 0) so an
+    //    unauthenticated caller cannot smuggle a multi-MB/chunked body past the gate.
+    //    On failure, return 401 and let the connection close immediately without
+    //    allocating or draining any declared body.
+    const exempt_get_no_body = is_get and route != null and route.?.auth_exempt_get and switch (http_head.framing(head) catch .chunked) {
+        .length => |n| n == 0,
+        .chunked => false,
+    };
     if (http_conn.apiKeyGateApplies(server_state.g_api_key != null, server_state.g_api_key_strict, http_conn.peerIsLoopback(stream)) and
-        !(is_get and route != null and route.?.auth_exempt_get) and
+        !exempt_get_no_body and
         !http_conn.apiKeyAuthorized(head, raw_path))
     {
         log.debug("{s} {s} -> 401 (missing/invalid API key)\n", .{ method, path });

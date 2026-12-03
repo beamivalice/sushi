@@ -5445,16 +5445,48 @@ test "M-48: unauthenticated requests with large Content-Length or chunked bodies
         try t.expect(std.mem.indexOf(u8, responseBody(ch), "org beamster only") != null);
     }
 
-    // 8. Strict mode: public/exempt routes and OPTIONS preflight (even with large undeclared body) still succeed.
+    // 8. Strict mode: public/exempt routes (with no body or Content-Length: 0) and OPTIONS preflight still succeed,
+    //    while body-bearing unauthenticated GET/HEAD on exempt routes are rejected 401 before body allocation/read.
     {
         const health = try serveOneForTest("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
         defer t.allocator.free(health);
         try t.expect(std.mem.startsWith(u8, health, "HTTP/1.1 200 OK\r\n"));
         try t.expectEqualStrings("{\"status\":\"ok\"}", responseBody(health));
 
+        const health_cl0 = try serveOneForTest("GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+        defer t.allocator.free(health_cl0);
+        try t.expect(std.mem.startsWith(u8, health_cl0, "HTTP/1.1 200 OK\r\n"));
+        try t.expectEqualStrings("{\"status\":\"ok\"}", responseBody(health_cl0));
+
         const ui = try serveOneForTest("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
         defer t.allocator.free(ui);
         try t.expect(std.mem.startsWith(u8, ui, "HTTP/1.1 200 OK\r\n"));
+
+        const health_big = try Helper.runCapped(
+            loopback,
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 33554432\r\n\r\n",
+        );
+        defer t.allocator.free(health_big.resp);
+        try t.expectEqual(@as(?anyerror, null), health_big.err);
+        try t.expect(std.mem.startsWith(u8, health_big.resp, "HTTP/1.1 401 Unauthorized\r\n"));
+
+        const ui_chunked = try Helper.runCapped(
+            loopback,
+            "GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        defer t.allocator.free(ui_chunked.resp);
+        try t.expectEqual(@as(?anyerror, null), ui_chunked.err);
+        try t.expect(std.mem.startsWith(u8, ui_chunked.resp, "HTTP/1.1 401 Unauthorized\r\n"));
+
+        const head_expect = try Helper.runCapped(
+            loopback,
+            "HEAD /health HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 33554432\r\n\r\n",
+        );
+        defer t.allocator.free(head_expect.resp);
+        try t.expectEqual(@as(?anyerror, null), head_expect.err);
+        try t.expect(std.mem.startsWith(u8, head_expect.resp, "HTTP/1.1 401 Unauthorized\r\n"));
+        try t.expect(std.mem.indexOf(u8, head_expect.resp, "100 Continue") == null);
+        try t.expectEqual(@as(usize, 0), responseBody(head_expect.resp).len);
 
         const opt = try Helper.runCapped(
             loopback,
