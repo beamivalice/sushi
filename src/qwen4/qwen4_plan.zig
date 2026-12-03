@@ -323,6 +323,7 @@ const Probe = struct {
     capture_hidden_all: bool = false,
     capture_stream: bool = false,
     capture_layers: bool = false,
+    capture_ssm_seq: bool = false,
     accepted: u32 = 0,
     has_img: bool = false,
     mtp_project: qwen4_mtp.Qwen4MtpProject = .last_row,
@@ -469,7 +470,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
                     }
                 }
                 const ctx = &slots[0].ctx;
-                ctx.capture_ssm_seq = (probe.kind == .verify);
+                ctx.capture_ssm_seq = (probe.kind == .verify) or probe.capture_ssm_seq;
                 ctx.skip_lm_head = probe.skip_lm_head;
                 defer {
                     ctx.capture_ssm_seq = false;
@@ -1053,6 +1054,27 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         try measureProbe(xfm, p, &p.narrow, .{ .kind = .glue_ops, .rows = mtp_mod.MAX_DEPTH, .n = deep });
         probes += 8;
     }
+    if (cfg.dflash.loaded) {
+        const deep = reach -| 1;
+        const replay_v_max: usize = @min(mtp_mod.MAX_DEPTH + 1, reach);
+        if (!p.has_mtp and replay_v_max >= 2) {
+            try measureProbe(xfm, p, &p.narrow, .{ .kind = .rollback, .rows = replay_v_max, .n = deep -| replay_v_max, .accepted = 0 });
+            probes += 1;
+            if (replay_v_max > 2) {
+                try measureProbe(xfm, p, &p.narrow, .{ .kind = .rollback, .rows = replay_v_max, .n = deep -| replay_v_max, .accepted = @intCast(replay_v_max - 2) });
+                probes += 1;
+            }
+        }
+        const dflash_v_max: usize = @min(@import("qwen4_gdn.zig").maxSpecVerifyRowsFor(cfg), reach);
+        if (dflash_v_max >= 2 and dflash_v_max != replay_v_max) {
+            try measureProbe(xfm, p, &p.narrow, .{ .kind = .rollback, .rows = dflash_v_max, .n = deep -| dflash_v_max, .accepted = 0 });
+            probes += 1;
+            if (dflash_v_max > 2) {
+                try measureProbe(xfm, p, &p.narrow, .{ .kind = .rollback, .rows = dflash_v_max, .n = deep -| dflash_v_max, .accepted = @intCast(dflash_v_max - 2) });
+                probes += 1;
+            }
+        }
+    }
 
     // 3. Grouped decode and grouped verify rows.
     if (p.joined > 1) {
@@ -1344,6 +1366,27 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
     }
     if (cfg.dflash.loaded) {
         try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r_use, .n = p.reach -| r_use, .skip_lm_head = true, .capture_layers = true });
+        const dflash_rows: usize = @min(@import("qwen4_gdn.zig").maxSpecVerifyRowsFor(cfg), p.reach);
+        if (dflash_rows >= 2) {
+            try measureProbe(xfm, p, &most, .{
+                .kind = .wide,
+                .rows = dflash_rows,
+                .n = p.reach -| dflash_rows,
+                .skip_lm_head = false,
+                .capture_layers = true,
+                .capture_ssm_seq = true,
+            });
+            if (p.reach > dflash_rows) {
+                try measureProbe(xfm, p, &most, .{
+                    .kind = .wide,
+                    .rows = dflash_rows,
+                    .n = 0,
+                    .skip_lm_head = false,
+                    .capture_layers = true,
+                    .capture_ssm_seq = true,
+                });
+            }
+        }
     }
     if (p.has_mtp) {
         try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = r_use, .n = p.reach -| r_use });
@@ -1565,6 +1608,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
         .borrow_from = in.borrow_from,
     });
     d.addInt("dflash loaded", @intFromBool(in.dflash_loaded));
+    if (in.dflash_loaded) d.addInt("dflash verify max", @import("../sampler_draw.zig").max_rows);
     d.addInt("stream f32", @intFromBool(in.stream_f32));
     d.addInt("decode ladder", in.decode_async_ladder);
     d.addInt("qsa gather flags", in.qsa_gather_flags);
@@ -1856,6 +1900,10 @@ test "qwen4 plan: envelopeKey invalidates on every key input mutation" {
     var m_tol = base;
     m_tol.pick_tolerance_on = true;
     try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_tol)));
+
+    var m_dflash = base;
+    m_dflash.dflash_loaded = true;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_dflash)));
 }
 
 test "qwen4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {
@@ -2271,4 +2319,183 @@ test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without Pla
         try t.expect(cap_in.ctx == null);
         try t.expectEqual(ref0, core.pool_refusals);
     }
+}
+
+test "R5A-01a qwen4 plan: DFlash verify (dflash.loaded=true, no MTP, rows=16, capture_ssm_seq + capture_layers) under sealed pool (QWEN4_STQ_TINY)" {
+    const t = std.testing;
+    const contract = @import("../cooler_contract_test.zig");
+    const qwen4_contract = @import("qwen4_contract.zig");
+    try mlx.requireGpu();
+    const raw = std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest;
+    const dir = std.mem.span(raw);
+
+    var ld: contract.Load = undefined;
+    try ld.prepare(qwen4_contract, dir, true);
+    ld.config.test_skip_warm = true;
+    try ld.load(dir);
+    defer _ = ld.close();
+
+    const xfm = ld.xfm;
+    const saved_mtp = xfm.arch_state.qwen4.mtp;
+    xfm.arch_state.qwen4.mtp = null;
+    defer xfm.arch_state.qwen4.mtp = saved_mtp;
+    const saved_dfl = xfm.config.dflash.loaded;
+    xfm.config.dflash.loaded = true;
+    defer xfm.config.dflash.loaded = saved_dfl;
+
+    const reach: usize = 128;
+    const kv = KVQuantConfig.engine_default;
+    const p = try record(xfm, t.allocator, reach, kv, 0);
+    defer {
+        xfm.arch_state.qwen4.plans = null;
+        p.deinit();
+        t.allocator.destroy(p);
+    }
+    _ = try regionAt(xfm, p, 32);
+    try makeArenaWithBorrowBudget(xfm, p, null, .within_wide);
+    xfm.arch_state.qwen4.plans = p;
+
+    const sl = try DrySlot.init(xfm, t.allocator, kv, false);
+    defer sl.deinit();
+    try qwen4_store.reserveFor(xfm, &sl.cache, sl.entries, reach, null);
+
+    const pool_was = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(pool_was) catch {};
+    const ref0 = core.pool_refusals;
+
+    var seed_ids: [16]i32 = undefined;
+    for (&seed_ids, 0..) |*v, i| v.* = @intCast(i + 1);
+    const tok_seed = (try idsInput(xfm, &seed_ids)) orelse return error.ExpectedIdsInput;
+    defer _ = mlx.mlx_array_free(tok_seed);
+    sl.ctx.skip_lm_head = true;
+    const pre = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok_seed);
+    try mlx.check(mlx.mlx_array_eval(pre));
+    _ = mlx.mlx_array_free(pre);
+    sl.ctx.skip_lm_head = false;
+
+    const n_layers = xfm.config.num_hidden_layers;
+    const cap_ids = [_]u32{ 0, @min(1, n_layers - 1), @min(2, n_layers - 1), @min(3, n_layers - 1) };
+    var cap_out: [4]Arr = @splat(mlx.mlx_array_new());
+    defer for (cap_out) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var cl: trunk_mod.CaptureLayers = .{
+        .ids = &cap_ids,
+        .out = &cap_out,
+        .hc_mean = xfm.config.hc_count,
+    };
+    sl.ctx.capture_layers = &cl;
+    defer sl.ctx.capture_layers = null;
+    sl.ctx.capture_ssm_seq = true;
+    defer sl.ctx.capture_ssm_seq = false;
+
+    var v_ids: [16]i32 = undefined;
+    for (&v_ids, 0..) |*v, i| v.* = @intCast(i + 20);
+    const tok_v = (try idsInput(xfm, &v_ids)) orelse return error.ExpectedIdsInput;
+    defer _ = mlx.mlx_array_free(tok_v);
+    const out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok_v);
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    for (cap_out) |a| try mlx.check(mlx.mlx_array_eval(a));
+    try t.expectEqual(ref0, core.pool_refusals);
+
+    // Narrow rollback from the 16-row DFlash capture must also succeed under the sealed pool.
+    var rolled: usize = 0;
+    {
+        var narrow = try p.host.beginNarrow();
+        defer narrow.deinit();
+        for (sl.entries) |*e| {
+            if (ssm_cache.ssmHasSpecCapture(e)) {
+                try trunk_mod.ssmRollbackFromCapture(e, 3, 16, xfm.s);
+                rolled += 1;
+            }
+        }
+        try narrow.finish();
+    }
+    try t.expect(rolled > 0);
+    try t.expectEqual(ref0, core.pool_refusals);
+}
+
+test "R5A-01b qwen4 plan: DFlash verify (dflash.loaded=true, MTP on, rows=16, capture_ssm_seq + capture_layers) under sealed pool (QWEN4_STQ_TINY)" {
+    const t = std.testing;
+    const contract = @import("../cooler_contract_test.zig");
+    const qwen4_contract = @import("qwen4_contract.zig");
+    try mlx.requireGpu();
+    const raw = std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest;
+    const dir = std.mem.span(raw);
+
+    var ld: contract.Load = undefined;
+    try ld.prepare(qwen4_contract, dir, true);
+    ld.config.test_skip_warm = true;
+    try ld.load(dir);
+    defer _ = ld.close();
+
+    const xfm = ld.xfm;
+    const saved_dfl = xfm.config.dflash.loaded;
+    xfm.config.dflash.loaded = true;
+    defer xfm.config.dflash.loaded = saved_dfl;
+
+    const reach: usize = 128;
+    const kv = KVQuantConfig.engine_default;
+    const p = try record(xfm, t.allocator, reach, kv, 0);
+    defer {
+        xfm.arch_state.qwen4.plans = null;
+        p.deinit();
+        t.allocator.destroy(p);
+    }
+    _ = try regionAt(xfm, p, 32);
+    try makeArenaWithBorrowBudget(xfm, p, null, .within_wide);
+    xfm.arch_state.qwen4.plans = p;
+
+    const sl = try DrySlot.init(xfm, t.allocator, kv, p.has_mtp);
+    defer sl.deinit();
+    try qwen4_store.reserveFor(xfm, &sl.cache, sl.entries, reach, if (sl.head != null) &sl.head_live else null);
+
+    const pool_was = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(pool_was) catch {};
+    const ref0 = core.pool_refusals;
+
+    const n_layers = xfm.config.num_hidden_layers;
+    const cap_ids = [_]u32{ 0, @min(1, n_layers - 1), @min(2, n_layers - 1), @min(3, n_layers - 1) };
+    var cap_out: [4]Arr = @splat(mlx.mlx_array_new());
+    defer for (cap_out) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var cl: trunk_mod.CaptureLayers = .{
+        .ids = &cap_ids,
+        .out = &cap_out,
+        .hc_mean = xfm.config.hc_count,
+    };
+    sl.ctx.capture_layers = &cl;
+    defer sl.ctx.capture_layers = null;
+    sl.ctx.capture_ssm_seq = true;
+    defer sl.ctx.capture_ssm_seq = false;
+
+    var v_ids: [16]i32 = undefined;
+    for (&v_ids, 0..) |*v, i| v.* = @intCast(i + 20);
+    const tok_v = (try idsInput(xfm, &v_ids)) orelse return error.ExpectedIdsInput;
+    defer _ = mlx.mlx_array_free(tok_v);
+    const out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok_v);
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    for (cap_out) |a| try mlx.check(mlx.mlx_array_eval(a));
+    try t.expectEqual(ref0, core.pool_refusals);
+
+    // Narrow rollback from the 16-row DFlash capture must also succeed under the sealed pool.
+    var rolled: usize = 0;
+    {
+        var narrow = try p.host.beginNarrow();
+        defer narrow.deinit();
+        for (sl.entries) |*e| {
+            if (ssm_cache.ssmHasSpecCapture(e)) {
+                try trunk_mod.ssmRollbackFromCapture(e, 3, 16, xfm.s);
+                rolled += 1;
+            }
+        }
+        try narrow.finish();
+    }
+    try t.expect(rolled > 0);
+    try t.expectEqual(ref0, core.pool_refusals);
 }

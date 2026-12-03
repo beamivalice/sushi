@@ -1547,6 +1547,9 @@ fn groupHeld(m: *const Model, p: *const Plans) bool {
 /// A grouped tick's batch draft (`dsv41_forward.draftBatch`) as one narrow execution.
 pub fn runDraftBatch(m: *Model, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, out: []dsv41_forward.Draft) !void {
     const p = m.plans orelse return dsv41_forward.draftBatch(m, reqs, t1s, widths, .conf, out);
+    var total_b: usize = 0;
+    for (widths) |w| total_b += w;
+    if (p.joined <= 1 or widths.len == 0 or widths.len > 16 or total_b == 0 or total_b > p.joined) return error.Dsv41RowsWidth;
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
     {
@@ -1561,6 +1564,7 @@ pub fn runDraftBatch(m: *Model, reqs: []const *dsv41_model.Request, t1s: []const
 /// A grouped tick's joined finish (`dsv41_forward.finishVerifyJoined`) as one narrow execution.
 pub fn runFinishVerifyJoined(m: *Model, reqs: []const *dsv41_model.Request, accepteds: []const usize) !void {
     const p = m.plans orelse return dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
+    if (p.joined <= 1 or reqs.len == 0 or reqs.len > 16 or reqs.len > p.joined) return error.Dsv41RowsWidth;
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
     {
@@ -1812,7 +1816,10 @@ pub fn makeGroupPipelines(m: *Model, gpa: std.mem.Allocator) !bool {
 
 pub fn runJoined(m: *Model, segs: []const dsv41_forward.Seg, lazy_head: bool, out_views: []mlx.mlx_array) !void {
     const p = m.plans orelse return error.Dsv41NoModel;
-    if (segs.len > 16 or out_views.len < segs.len) return error.Dsv41RowsWidth;
+    if (segs.len == 0 or segs.len > 16 or out_views.len < segs.len) return error.Dsv41RowsWidth;
+    var total_rows: usize = 0;
+    for (segs) |sg| total_rows += sg.ids.len;
+    if (p.joined <= 1 or total_rows == 0 or total_rows > p.joined) return error.Dsv41RowsWidth;
     for (0..segs.len) |i| out_views[i] = .{ .ctx = null };
     if (m.logits_fixed[0] != null) for (segs) |sg| if (sg.request.logits_fixed[0] == null) try m.makeRequestLogits(sg.request);
     const armed = m.arm(.rows);

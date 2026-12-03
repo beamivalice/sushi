@@ -1008,3 +1008,82 @@ test "R4P-09 step5_plan: envelopeKeyFor invalidates on expert_plan.pick_toleranc
     const k1 = step5_plan.envelopeKeyFor(mk, &m, 2048, null, kv, false, 0, 4, false);
     try testing.expect(!std.mem.eql(u8, &k0, &k1));
 }
+
+test "R5A-02c step5_plan: runDraftBatch falls back to serial when p.joined < 4 instead of narrow host WideFull" {
+    try mlx.requireGpu();
+    const step5_mtp = @import("step5_mtp.zig");
+    step5_held.releaseHeld();
+    const was = mlx.engine.enabled;
+    const was_own = mlx.engine.own_weights;
+    defer {
+        mlx.engine.own_weights = was_own;
+        test_support.restoreEngine(was);
+    }
+    mlx.engine.enabled = true;
+    mlx.engine.own_weights = true;
+    defer {
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+
+    const es = mlx.engine.stream();
+    const cfg = syntheticStep5Config();
+    var w = try makeSyntheticStep5Weights(testing.allocator, cfg);
+    defer w.deinit();
+
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const m = try step5_model.Model.init(testing.allocator, cfg, &w, es);
+    defer m.deinit();
+    var drafter = (try step5_mtp.Drafter.init(testing.allocator, &cfg, &w, .{}, es)).?;
+    defer drafter.deinit();
+    m.keep_hidden = true;
+
+    const plan_kv = kv_quant.KVQuantConfig.affine(8);
+    const p = try step5_plan.record(m, testing.allocator, 64, &drafter, plan_kv, null, 2);
+    defer {
+        m.plans = null;
+        p.destroy(testing.allocator);
+    }
+    m.plans = p;
+    try step5_plan.makeArena(m, p, 32);
+
+    var reqs: [6]step5_model.Request = undefined;
+    var made: usize = 0;
+    defer for (reqs[0..made]) |*r| r.deinit();
+    var ptrs: [6]*step5_model.Request = undefined;
+    var hs: [6]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (hs) |h| if (h.ctx != null) {
+        _ = mlx.mlx_array_free(h);
+    };
+    for (0..6) |i| {
+        reqs[i] = try step5_model.Request.init(testing.allocator, 0);
+        made = i + 1;
+        reqs[i].kv = plan_kv;
+        ptrs[i] = &reqs[i];
+        hs[i] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&hs[i], &[_]c_int{ 1, @intCast(cfg.hidden_size) }, 2, .float32, es));
+        try mlx.check(mlx.mlx_array_eval(hs[i]));
+        const lent = m.lend(&reqs[i]);
+        defer lent.end();
+        try m.reserveFor(64);
+        try m.makeRequestLogits(&reqs[i]);
+        _ = try m.ensureMtpState(&reqs[i], drafter.num_layers);
+        reqs[i].last_hidden = hs[i];
+    }
+    defer for (&reqs) |*r| {
+        r.last_hidden = null;
+    };
+
+    const prev_gate = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(prev_gate) catch {};
+    const ref0 = core.pool_refusals;
+
+    var batch_out: [6]step5_mtp.Draft = undefined;
+    const t1s = [_]u32{ 5, 6, 7, 8, 9, 10 };
+    try step5_plan.runDraftBatch(m, &drafter, &ptrs, &t1s, drafter.num_layers, &batch_out);
+    defer for (&batch_out) |*b| b.deinit();
+    try testing.expectEqual(ref0, core.pool_refusals);
+}
