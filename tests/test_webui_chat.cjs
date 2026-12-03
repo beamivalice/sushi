@@ -1117,6 +1117,236 @@ test('Always allow chip syncs with approval modal, resets on Edit toggle, and ke
   await context.close(); await stub.close();
 });
 
+test('L-99: cross-tab storage sync preserves active edit state and in-memory images while merging external updates', async ({ browser }) => {
+  const stub = await startStub({ models: [model({ input_modalities: ['text', 'image'], capabilities: ['chat', 'vision'] })] });
+  const context = await browser.newContext();
+  const a = (await open(browser, stub, { context })).page;
+  const b = (await open(browser, stub, { context })).page;
+
+  // Tab A sends an image message so currentChat holds an in-memory data URL.
+  await a.setInputFiles('#attachInput', { name: 'a.png', mimeType: 'image/png', buffer: PNG });
+  await a.waitForSelector('.attach-chip');
+  await send(a, 'describe this image');
+  await a.waitForSelector('.msg.assistant .content');
+  await idle(a);
+  assert.equal(await a.locator('.msg.user img.msg-thumb').count(), 1, 'in-memory image renders in Tab A');
+
+  // Tab A starts editing that message and types a revised prompt.
+  await a.click('.msg.user button[aria-label="Edit message"]');
+  await a.waitForSelector('#editBanner:not([hidden])');
+  await a.fill('#promptInput', 'revised image question');
+  assert.equal(await a.locator('.msg.user.editing').count(), 1, 'edited message is highlighted');
+
+  // Tab B creates and sends a separate conversation, firing a cross-tab storage event in Tab A.
+  await b.click('#newChatButton');
+  await send(b, 'conversation from tab B');
+  await b.waitForSelector('.msg.assistant .content');
+  await idle(b);
+  await a.waitForFunction(() => document.querySelectorAll('.conv-item').length === 2);
+
+  // Tab A's active edit state, composer text, highlight and in-memory image MUST all survive untouched.
+  assert.equal(await a.isHidden('#editBanner'), false, 'edit banner stays open after cross-tab storage sync');
+  assert.equal(await a.inputValue('#promptInput'), 'revised image question', 'in-progress edit text survives cross-tab sync');
+  assert.equal(await a.locator('.msg.user.editing').count(), 1, 'editing highlight survives cross-tab sync');
+  assert.equal(await a.locator('.msg.user img.msg-thumb').count(), 1, 'in-memory image is not wiped to droppedImages by cross-tab sync');
+  assert.equal(await a.locator('.attach-chip').count(), 1, 'pending edited image attachment survives');
+
+  // Tab B renames Tab A's active chat (same chat id updated externally): Tab A merges title in-place, keeps images & edit state.
+  await b.hover('.conv-item:has-text("describe this image")');
+  await b.click('.conv-item:has-text("describe this image") [aria-label="Rename conversation"]');
+  await b.fill('.conv-item input', 'Renamed From Tab B');
+  await b.keyboard.press('Enter');
+  await a.waitForFunction(() => [...document.querySelectorAll('.conv-item .c-title')].some((n) => n.textContent === 'Renamed From Tab B'));
+  assert.equal(await a.isHidden('#editBanner'), false, 'edit banner survives external rename of the active chat');
+  assert.equal(await a.locator('.msg.user.editing').count(), 1, 'editing highlight survives external update to active chat');
+  assert.equal(await a.locator('.msg.user img.msg-thumb').count(), 1, 'in-memory image survives external update to active chat');
+
+  // Submitting the edit in Tab A still splices and replaces the edited message cleanly.
+  await a.keyboard.press('Enter');
+  await a.waitForFunction(() => document.getElementById('chatMessages').textContent.includes('revised image question'));
+  await idle(a);
+  assert.equal(await a.isHidden('#editBanner'), true);
+  const sent = JSON.parse(stub.posts().at(-1).body).messages;
+  assert.equal(sent.length, 1, 'edited message replaced the original turn cleanly');
+  await context.close(); await stub.close();
+});
+
+test('L-100: half-typed badInput ("-" or "1e") flags the field, holds Send, and clears on reset or clear', async ({ browser }) => {
+  const stub = await startStub();
+  const { page, context, errors } = await open(browser, stub);
+  for (const [id, keys, pattern] of [['optTemperature', '1e', /0 to 2/], ['optMaxTokens', '-', /1 or more/]]) {
+    await page.click(`#${id}`);
+    await page.keyboard.type(keys);
+    const bad = await page.evaluate((fieldId) => {
+      const f = document.getElementById(fieldId);
+      return { badInput: f.validity.badInput, value: f.value, invalid: f.getAttribute('aria-invalid'), message: f.closest('label').querySelector('[role=alert]')?.textContent ?? '' };
+    }, id);
+    assert.equal(bad.badInput, true, `${id} with "${keys}" produces validity.badInput`);
+    assert.equal(bad.value, '', `${id} with "${keys}" reports empty value in DOM`);
+    assert.equal(bad.invalid, 'true', `${id} with "${keys}" is flagged aria-invalid`);
+    assert.match(bad.message, pattern, `${id} with "${keys}" shows range/number error`);
+
+    const before = stub.posts().length;
+    await page.fill('#promptInput', 'do not send default');
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(150);
+    assert.equal(stub.posts().length, before, `${id}="${keys}" holds Send instead of silently sending default`);
+    assert.equal(await page.inputValue('#promptInput'), 'do not send default', 'typed prompt stays intact');
+
+    await page.click('#chatOptionsReset');
+    assert.equal(await page.getAttribute(`#${id}`, 'aria-invalid'), 'false', `${id}: Reset clears aria-invalid`);
+    assert.equal(await page.evaluate((fieldId) => document.getElementById(fieldId).closest('label').querySelector('[role=alert]').textContent, id), '', `${id}: Reset clears error message`);
+  }
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
+test('L-107: Safari CJK/IME commit-Enter (keyCode 229 and post-compositionend Enter) does not submit prematurely', async ({ browser }) => {
+  const stub = await startStub();
+  const { page, context, errors } = await open(browser, stub);
+  await page.fill('#promptInput', '日本語');
+
+  // 1) Standard isComposing Enter does not submit.
+  await page.evaluate(() => {
+    const input = document.getElementById('promptInput');
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }));
+  });
+  await page.waitForTimeout(100);
+  assert.equal(stub.posts().length, 0, 'isComposing Enter does not submit');
+
+  // 2) Safari variant A: isComposing is false, but keyCode === 229 (IME Process key).
+  await page.evaluate(() => {
+    const input = document.getElementById('promptInput');
+    const ev = new KeyboardEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 229, which: 229, bubbles: true, cancelable: true });
+    input.dispatchEvent(ev);
+  });
+  await page.waitForTimeout(100);
+  assert.equal(stub.posts().length, 0, 'keyCode 229 Enter does not submit');
+
+  // 3) Safari variant B: compositionend fires immediately before Enter (isComposing=false, keyCode=13).
+  await page.evaluate(() => {
+    const input = document.getElementById('promptInput');
+    input.dispatchEvent(new CompositionEvent('compositionstart', { data: 'に', bubbles: true }));
+    input.dispatchEvent(new CompositionEvent('compositionend', { data: '日本語', bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+  });
+  await page.waitForTimeout(100);
+  assert.equal(stub.posts().length, 0, 'Enter right after compositionend does not submit');
+  assert.equal(await page.inputValue('#promptInput'), '日本語', 'prompt text stays intact');
+
+  // 4) Subsequent real Enter submits cleanly.
+  await page.focus('#promptInput');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('.msg.assistant .content');
+  await idle(page);
+  assert.equal(stub.posts().length, 1, 'real Enter after IME commit submits');
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
+test('L-108: pasting clipboard with both image and text/plain on a vision model preserves both', async ({ browser }) => {
+  const stub = await startStub({ models: [model({ input_modalities: ['text', 'image'], capabilities: ['chat', 'vision'] })] });
+  const { page, context, errors } = await open(browser, stub);
+  await page.fill('#promptInput', 'Prefix  suffix');
+  await page.evaluate((pngBytes) => {
+    const input = document.getElementById('promptInput');
+    input.focus();
+    input.setSelectionRange(7, 7);
+    const dt = new DataTransfer();
+    dt.setData('text/plain', 'caption from clipboard');
+    dt.items.add(new File([new Uint8Array(pngBytes)], 'clip.png', { type: 'image/png' }));
+    const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+    input.dispatchEvent(ev);
+  }, [...PNG]);
+  await page.waitForSelector('.attach-chip');
+  assert.equal(await page.locator('.attach-chip').count(), 1, 'pasted image is attached');
+  assert.equal(await page.inputValue('#promptInput'), 'Prefix caption from clipboard suffix', 'pasted text/plain is preserved at caret');
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
+test('L-109: remote markdown image preview cache handles > 32 URLs and retries after transient failure', async ({ browser }) => {
+  const PNG_DATA = `data:image/png;base64,${PNG.toString('base64')}`;
+  const seen = [];
+  let failOnce = true;
+  const stub = await startStub({
+    tools: (body) => {
+      if (body.name === 'view_image') {
+        const url = JSON.parse(body.arguments).path_or_url;
+        seen.push(url);
+        if (url === 'https://img.example/flaky.png' && failOnce) {
+          failOnce = false;
+          return { text: 'temporary upstream error' };
+        }
+        return { image: PNG_DATA };
+      }
+      return { edit_default: false };
+    },
+  });
+  const { page, context, errors } = await open(browser, stub);
+  const res = await page.evaluate(async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    host.appendChild(renderMarkdown('![Flaky](https://img.example/flaky.png)'));
+    await new Promise((r) => setTimeout(r, 80));
+    const afterFailText = host.querySelector('.image-source').textContent;
+    const cachedAfterFail = imagePreviewCache.has('https://img.example/flaky.png');
+
+    host.textContent = '';
+    host.appendChild(renderMarkdown('![Flaky](https://img.example/flaky.png)'));
+    await new Promise((r) => setTimeout(r, 80));
+    const retrySrc = host.querySelector('img.chat-image').src;
+    const retryHidden = host.querySelector('img.chat-image').hidden;
+
+    for (let i = 0; i < 40; i++) host.appendChild(renderMarkdown(`![N${i}](https://img.example/p-${i}.png)`));
+    await new Promise((r) => setTimeout(r, 120));
+    const afterFirst40 = imagePreviewCache.size;
+    for (let i = 0; i < 40; i++) host.appendChild(renderMarkdown(`![N${i}](https://img.example/p-${i}.png)`));
+    await new Promise((r) => setTimeout(r, 80));
+    host.remove();
+    return { afterFailText, cachedAfterFail, retrySrc, retryHidden, afterFirst40 };
+  });
+  assert.match(res.afterFailText, /preview unavailable/);
+  assert.equal(res.cachedAfterFail, false, 'failed preview is evicted from cache');
+  assert.equal(res.retrySrc, PNG_DATA, 'retry loads the image cleanly');
+  assert.equal(res.retryHidden, false, 'retried image is visible');
+  assert.ok(res.afterFirst40 >= 41, `cache holds > 32 URLs without thrashing (size=${res.afterFirst40})`);
+  assert.equal(seen.filter((u) => u.startsWith('https://img.example/p-')).length, 40, '40 distinct URLs fetched once each without cache thrash');
+  assert.equal(seen.filter((u) => u === 'https://img.example/flaky.png').length, 2, 'flaky URL retried once and succeeded');
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
+test('M-64: pruning past the 50-chat history cap shows a subtle non-blocking toast naming removed count once', async ({ browser }) => {
+  const stub = await startStub();
+  const base = Date.now() - 100_000;
+  const fifty = Array.from({ length: 50 }, (_, i) => ({
+    id: `c${i}`,
+    title: `Chat ${i}`,
+    updated: base + i * 1000,
+    messages: [{ role: 'user', content: `msg ${i}` }],
+  }));
+  const { page, context, errors } = await open(browser, stub, { storage: seedChats(...fifty) });
+  assert.equal(await page.locator('.conv-item').count(), 50);
+
+  await send(page, 'fifty-first conversation');
+  await page.waitForSelector('.msg.assistant .content');
+  await idle(page);
+
+  assert.equal(await page.locator('.conv-item').count(), 50, 'sidebar stays bounded at 50 chats');
+  assert.equal((await stored(page)).length, 50, 'localStorage stays bounded at 50 chats');
+  assert.equal((await stored(page)).some((c) => c.id === 'c0'), false, 'oldest chat c0 was pruned');
+  assert.equal((await stored(page))[0].messages[0].content, 'fifty-first conversation', 'newest chat kept');
+
+  const toasts = await page.$$eval('#toastHost .toast', (ns) => ns.map((n) => ({ cls: n.className, text: n.textContent })));
+  const pruneToasts = toasts.filter((t) => /history limit.*50/i.test(t.text));
+  assert.equal(pruneToasts.length, 1, `prune toast shown once (got ${JSON.stringify(toasts)})`);
+  assert.match(pruneToasts[0].text, /1 oldest conversation\b/i, 'toast names how many oldest chats were removed');
+  assert.ok(!pruneToasts[0].cls.includes('err'), 'prune notice is non-blocking/subtle, not an error alert');
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
 async function main() {
   const playwright = loadPlaywright();
   if (!playwright) { console.log('Web UI chat: skipped (Playwright is not installed)'); return; }

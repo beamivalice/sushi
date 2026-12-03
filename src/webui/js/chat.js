@@ -182,12 +182,14 @@ for (const id of chatNumberFields) {
   note.setAttribute("role", "alert");
   $(id).after(note);
   $(id).addEventListener("input", checkChatNumbers);
+  $(id).addEventListener("change", checkChatNumbers);
 }
 $("chatOptionsReset").onclick = () => {
   for (const id of optionFields) $(id).value = "";
   persistChatOptions();
   $("optThinkBudget").dataset.budgetFor = "";
   applyEffortBudget();
+  checkChatNumbers();
   toast("Chat settings reset", "ok");
 };
 
@@ -332,6 +334,7 @@ function applyEffortBudget() {
   box.dataset.budgetFor = key;
   box.dataset.auto = filled;
   box.value = filled;
+  if (typeof checkChatNumbers === "function") checkChatNumbers();
 }
 // "Default (value)" when the server reports what the model uses unset, else a bare "Default".
 function defaultWith(value) { return value == null ? "Default" : `Default (${value})`; }
@@ -450,6 +453,76 @@ function loadChats() {
     return [];
   }
 }
+// Guards IME composition commit keys (including Safari firing compositionend right before Enter or keyCode 229).
+function createImeGuard(input) {
+  let composing = false;
+  let sawComposingEnter = false;
+  let compositionEndAt = 0;
+  input.addEventListener("compositionstart", () => {
+    composing = true;
+    sawComposingEnter = false;
+    compositionEndAt = 0;
+  });
+  input.addEventListener("compositionend", () => {
+    composing = false;
+    compositionEndAt = sawComposingEnter ? 0 : performance.now();
+    sawComposingEnter = false;
+  });
+  return (event) => {
+    if (event.isComposing || composing || event.keyCode === 229 || event.which === 229) {
+      if (event.key === "Enter" || event.keyCode === 229 || event.which === 229) {
+        if (composing || event.isComposing) sawComposingEnter = true;
+        compositionEndAt = 0;
+      }
+      return true;
+    }
+    if (event.key === "Enter" && compositionEndAt && performance.now() - compositionEndAt < 100) {
+      compositionEndAt = 0;
+      return true;
+    }
+    if (event.key !== "Enter") compositionEndAt = 0;
+    return false;
+  };
+}
+function mergeChatFromStorage(existing, incoming) {
+  let changed =
+    existing.title !== incoming.title ||
+    existing.updated !== incoming.updated ||
+    (existing.directory || "") !== (incoming.directory || "") ||
+    Boolean(existing.edit) !== Boolean(incoming.edit) ||
+    existing.messages.length !== incoming.messages.length;
+  const mergedMessages = incoming.messages.map((msg, i) => {
+    const prev = existing.messages[i];
+    const sameBase =
+      prev &&
+      prev.role === msg.role &&
+      (prev.content ?? "") === (msg.content ?? "") &&
+      (prev.reasoning || "") === (msg.reasoning || "") &&
+      (prev.meta || "") === (msg.meta || "") &&
+      Boolean(prev.toolImages) === Boolean(msg.toolImages) &&
+      (prev.tool_call_id || "") === (msg.tool_call_id || "") &&
+      (prev.name || "") === (msg.name || "") &&
+      JSON.stringify(prev.tool_calls ?? null) === JSON.stringify(msg.tool_calls ?? null);
+    if (sameBase && prev.images?.length && msg.droppedImages === prev.images.length) {
+      const kept = { ...msg, images: prev.images };
+      delete kept.droppedImages;
+      return kept;
+    }
+    if (!sameBase || (prev.droppedImages || 0) !== (msg.droppedImages || 0) || Boolean(prev.images?.length)) {
+      changed = true;
+    }
+    return msg;
+  });
+  if (!changed) return false;
+  existing.title = incoming.title;
+  existing.updated = incoming.updated;
+  if (incoming.directory !== undefined) existing.directory = incoming.directory;
+  else delete existing.directory;
+  if (incoming.edit !== undefined) existing.edit = incoming.edit;
+  else delete existing.edit;
+  existing.messages = mergedMessages;
+  return true;
+}
 // This tab's own deletions: another tab's older copy must not bring them back when the lists are merged.
 const deletedChatIds = new Set();
 let storageFullShown = false;
@@ -457,7 +530,13 @@ function saveChats() {
   // Another tab may have saved since this one loaded: its conversations stay, this tab's win on a shared id.
   const mine = new Set(chats.map((chat) => chat.id));
   const theirs = loadChats().filter((chat) => !mine.has(chat.id) && !deletedChatIds.has(chat.id));
-  const merged = [...chats, ...theirs].sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0)).slice(0, MAX_SAVED_CHATS);
+  const all = [...chats, ...theirs].sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
+  const merged = all.slice(0, MAX_SAVED_CHATS);
+  const pruned = all.length - merged.length;
+  if (pruned > 0) {
+    const keptIds = new Set(merged.map((chat) => chat.id));
+    chats = chats.filter((chat) => keptIds.has(chat.id) || chat.id === currentChat?.id);
+  }
   // Images stay in memory only: a few photos would fill the browser's small storage quota.
   const slim = merged.map((chat) => ({
     ...chat,
@@ -466,26 +545,50 @@ function saveChats() {
   // A full store drops the oldest conversations from what is kept, never the newest.
   let kept = slim;
   while (kept && !writeStore(CHATS_KEY, JSON.stringify(kept))) kept = kept.length > 1 ? kept.slice(0, -1) : null;
-  if (kept === slim) storageFullShown = false;
-  else if (!storageFullShown) {
+  if (kept === slim) {
+    storageFullShown = false;
+    if (pruned > 0) {
+      toast(`History limit (${MAX_SAVED_CHATS}) reached: removed ${pruned} oldest conversation${pruned === 1 ? "" : "s"}.`, "ok");
+    }
+  } else if (!storageFullShown) {
     storageFullShown = true;
     toast(kept ? "Browser storage is full: the oldest conversations will not be kept after a reload." : "Browser storage is full: this conversation will not be kept after a reload.", "err");
   }
 }
-// Another tab saved: take its list, keeping this tab's own conversation while its reply is streaming.
+// Another tab saved: merge by id so in-memory images, object identity and active edits survive untouched.
 window.addEventListener("storage", (event) => {
   if (event.key !== CHATS_KEY || event.storageArea !== localStorage) return;
   const loaded = loadChats().filter((chat) => !deletedChatIds.has(chat.id));
   const live = chatAbort ? currentChat : null;
   const viewed = currentChat;
-  chats = live ? [live, ...loaded.filter((chat) => chat.id !== live.id)] : loaded;
-  if (!live && viewed) currentChat = chats.find((chat) => chat.id === viewed.id) ?? null;
+  const existingById = new Map(chats.map((chat) => [chat.id, chat]));
+  if (viewed && !existingById.has(viewed.id)) existingById.set(viewed.id, viewed);
+  let viewedChanged = false;
+  const next = [];
+  if (live) next.push(live);
+  for (const incoming of loaded) {
+    if (live && incoming.id === live.id) continue;
+    const existing = existingById.get(incoming.id);
+    if (existing) {
+      const changed = mergeChatFromStorage(existing, incoming);
+      if (viewed && existing.id === viewed.id && changed) viewedChanged = true;
+      next.push(existing);
+    } else {
+      next.push(incoming);
+    }
+  }
+  chats = next;
+  if (!live && viewed) {
+    const matched = chats.find((chat) => chat.id === viewed.id) ?? null;
+    if (matched !== viewed) viewedChanged = true;
+    currentChat = matched;
+  }
   if (renamingChatId === null) renderConversationList();
-  if (!live && viewed) renderTranscript();
+  if (!live && viewed && viewedChanged) renderTranscript();
 });
 function touchChat(chat) {
   chat.updated = Date.now();
-  chats = [chat, ...chats.filter((entry) => entry !== chat)];
+  chats = [chat, ...chats.filter((entry) => entry.id !== chat.id)];
   saveChats();
   renderConversationList();
 }
@@ -508,7 +611,8 @@ function renderConversationList() {
     return;
   }
   for (const chat of chats) {
-    const item = el("div", `conv-item${chat === currentChat ? " selected" : ""}`);
+    const selected = chat.id === currentChat?.id;
+    const item = el("div", `conv-item${selected ? " selected" : ""}`);
     item.dataset.chat = chat.id;
     item.setAttribute("role", "listitem");
     const renaming = renamingChatId === chat.id;
@@ -519,6 +623,7 @@ function renderConversationList() {
       input.setAttribute("aria-label", "Conversation title");
       input.value = chatTitle(chat);
       input.onclick = (event) => event.stopPropagation();
+      const isIme = createImeGuard(input);
       let settled = false;
       const settle = (save) => {
         if (settled) return;
@@ -529,6 +634,7 @@ function renderConversationList() {
         renderConversationList();
       };
       input.onkeydown = (event) => {
+        if (isIme(event)) return;
         if (event.key === "Enter") {
           // The rebuilt row takes the focus before the key's default action; Enter must not also press its button.
           event.preventDefault();
@@ -549,7 +655,7 @@ function renderConversationList() {
       continue;
     }
     body.type = "button";
-    if (chat === currentChat) body.setAttribute("aria-current", "true");
+    if (selected) body.setAttribute("aria-current", "true");
     body.onclick = () => openChat(chat.id);
     body.appendChild(el("span", "c-title", chatTitle(chat)));
     body.appendChild(el("span", "c-sub", relativeTime(chat.updated)));
@@ -658,12 +764,12 @@ function editButton() {
 }
 function markEditing() {
   for (const node of $("chatMessages").querySelectorAll(".msg.editing")) node.classList.remove("editing");
-  if (editing && editing.chat === currentChat) $("chatMessages").querySelector(`.msg[data-mi="${editing.index}"]`)?.classList.add("editing");
+  if (editing && editing.chatId === currentChat?.id) $("chatMessages").querySelector(`.msg[data-mi="${editing.index}"]`)?.classList.add("editing");
 }
 function beginEdit(index, button) {
   const message = currentChat?.messages[index];
   if (chatAbort || !message) return;
-  editing = { draft: editing?.draft ?? $("promptInput").value, images: editing?.images ?? pendingImages.slice(), chat: currentChat, index, button };
+  editing = { draft: editing?.draft ?? $("promptInput").value, images: editing?.images ?? pendingImages.slice(), chat: currentChat, chatId: currentChat.id, index, button };
   $("promptInput").value = message.content ?? "";
   pendingImages = (message.images ?? []).slice();
   renderComposerAttachments();
@@ -676,7 +782,7 @@ function beginEdit(index, button) {
 // `restore` puts the composer back as it was before Edit; a Send has already emptied it.
 function endEdit(restore) {
   if (!editing) return;
-  const { draft, images, button } = editing;
+  const { draft, images, button, chatId, index } = editing;
   editing = null;
   $("editBanner").hidden = true;
   $("editText").textContent = "";
@@ -686,7 +792,10 @@ function endEdit(restore) {
   pendingImages = images;
   renderComposerAttachments();
   autosizePrompt();
-  (button.isConnected ? button : $("promptInput")).focus();
+  const target = button?.isConnected
+    ? button
+    : (chatId === currentChat?.id ? $("chatMessages").querySelector(`.msg[data-mi="${index}"] button[aria-label="Edit message"]`) : null);
+  (target ?? $("promptInput")).focus();
 }
 $("editCancel").onclick = () => endEdit(true);
 function regenerateButton() {
@@ -804,7 +913,7 @@ function renderTranscript(toBottom = false) {
       $("chatMessages").appendChild(fallback);
     }
   });
-  if (editing && editing.chat !== currentChat) endEdit(true);
+  if (editing && (editing.chatId !== currentChat?.id || currentChat?.messages[editing.index]?.role !== "user")) endEdit(true);
   markEditing();
   if (lastTurnError) {
     const notice = el("div", "chat-error");

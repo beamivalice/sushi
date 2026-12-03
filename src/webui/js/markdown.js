@@ -117,6 +117,7 @@ function webOutboundNeedsApproval(url, allowlist = OUTBOUND_HOST_ALLOWLIST) {
   return !outboundHostAllowlisted(host, allowlist);
 }
 const imagePreviewCache = new Map();
+const IMAGE_PREVIEW_CACHE_MAX = 256;
 function remoteImageNode(url, alt) {
   const host = el("span", "markdown-image");
   const anchor = el("a", "image-source", alt || "Image source");
@@ -129,16 +130,27 @@ function remoteImageNode(url, alt) {
   host.append(image, anchor);
   // Fetch through the public-address-checked tool bridge, never a model-selected browser src.
   const loadPreview = () => {
-    if (!imagePreviewCache.has(url)) {
-      if (imagePreviewCache.size >= 32) imagePreviewCache.delete(imagePreviewCache.keys().next().value);
-      const loading = callResearchTools({ name: "view_image", arguments: JSON.stringify({ path_or_url: url }), vision: true })
+    let loading = imagePreviewCache.get(url);
+    if (loading) {
+      // Refresh LRU order on cache hit.
+      imagePreviewCache.delete(url);
+      imagePreviewCache.set(url, loading);
+    } else {
+      while (imagePreviewCache.size >= IMAGE_PREVIEW_CACHE_MAX) {
+        imagePreviewCache.delete(imagePreviewCache.keys().next().value);
+      }
+      loading = callResearchTools({ name: "view_image", arguments: JSON.stringify({ path_or_url: url }), vision: true })
         .then((result) => {
           if (!/^data:image\/(png|jpeg|webp|gif|bmp);base64,/.test(result.image || "")) throw new Error(result.text || "Image unavailable");
           return result.image;
+        })
+        .catch((error) => {
+          if (imagePreviewCache.get(url) === loading) imagePreviewCache.delete(url);
+          throw error;
         });
       imagePreviewCache.set(url, loading);
     }
-    imagePreviewCache.get(url).then((data) => {
+    loading.then((data) => {
       image.src = data;
       image.hidden = false;
     }).catch(() => { anchor.textContent = `${alt || "Image"} — preview unavailable (open source)`; });

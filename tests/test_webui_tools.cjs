@@ -515,3 +515,90 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
   assert.match(onWire[1].content, /what is it\?\n\[2 attached images are no longer available\]/);
   console.log('Web UI interrupted replies, CRLF events and dropped images: passed');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
+
+/* L-100: chatNumber rejects validity.badInput (e.g. half-typed "-" or "1e") instead of treating empty value as default. */
+{
+  const inputs = {
+    optMaxTokens: { value: '', min: '1', max: '', step: '1', validity: { badInput: true } },
+    optTemperature: { value: '', min: '0', max: '2', step: '0.05', validity: { badInput: true } },
+    optTopP: { value: '', min: '0', max: '1', step: '0.01', validity: { badInput: false } },
+    optTopK: { value: '20', min: '0', max: '', step: '1', validity: { badInput: false } },
+    optThinkBudget: { value: '', min: '1', max: '', step: '1', validity: { badInput: true } },
+  };
+  const numCtx = vm.createContext({ $: (id) => inputs[id] });
+  vm.runInContext(script.slice(start, end), numCtx);
+  assert.match(numCtx.chatNumber('optMaxTokens').problem ?? '', /whole number of 1 or more/, 'badInput on whole-number field returns problem');
+  assert.match(numCtx.chatNumber('optTemperature').problem ?? '', /number from 0 to 2/, 'badInput on ranged decimal field returns problem');
+  assert.match(numCtx.chatNumber('optThinkBudget').problem ?? '', /whole number of 1 or more/, 'badInput on thinking budget returns problem');
+  assert.deepEqual({ ...numCtx.chatNumber('optTopP') }, { value: null }, 'genuinely empty input still returns null');
+  assert.deepEqual({ ...numCtx.chatNumber('optTopK') }, { value: 20 }, 'valid number still parses');
+  console.log('Web UI L-100 chatNumber badInput validation: passed');
+}
+
+/* L-109: imagePreviewCache holds > 32 URLs with LRU eviction and evicts rejected promises so retries succeed. */
+(async () => {
+  const mkNode = (tag, className, text) => ({
+    tag, className, textContent: text ?? '', hidden: false, src: '', alt: '', href: '', target: '', rel: '', children: [],
+    append(...kids) { this.children.push(...kids); },
+  });
+  const PNG_DATA = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+  let calls = [];
+  let failOnce = true;
+  const imgCtx = vm.createContext({
+    el: mkNode,
+    callResearchTools: async (body) => {
+      const url = JSON.parse(body.arguments).path_or_url;
+      calls.push(url);
+      if (url === 'https://example.test/flaky.png' && failOnce) {
+        failOnce = false;
+        throw new Error('transient network error');
+      }
+      if (url === 'https://example.test/invalid-data.png') {
+        return { image: 'not-a-data-url', text: 'bad image' };
+      }
+      return { image: PNG_DATA };
+    },
+  });
+  const imgStart = script.indexOf('const imagePreviewCache =');
+  const imgEnd = script.indexOf('function sanitizedSvgSource(', imgStart);
+  vm.runInContext(script.slice(imgStart, imgEnd) + '\nthis.imagePreviewCache = imagePreviewCache; this.IMAGE_PREVIEW_CACHE_MAX = IMAGE_PREVIEW_CACHE_MAX;', imgCtx);
+  assert.ok(imgCtx.IMAGE_PREVIEW_CACHE_MAX >= 128, `cache cap raised cleanly (got ${imgCtx.IMAGE_PREVIEW_CACHE_MAX})`);
+
+  // 1) Transient failure evicts rejected promise so a subsequent render retries and succeeds.
+  const firstFail = imgCtx.remoteImageNode('https://example.test/flaky.png', 'Flaky');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(imgCtx.imagePreviewCache.has('https://example.test/flaky.png'), false, 'rejected promise evicted from cache');
+  assert.match(firstFail.children[1].textContent, /preview unavailable/);
+  const retryOk = imgCtx.remoteImageNode('https://example.test/flaky.png', 'Flaky');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(retryOk.children[0].src, PNG_DATA, 'retry after transient error succeeds');
+  assert.equal(retryOk.children[0].hidden, false, 'retried image becomes visible');
+  assert.equal(imgCtx.imagePreviewCache.has('https://example.test/flaky.png'), true, 'successful retry is cached');
+  assert.equal(calls.filter((u) => u === 'https://example.test/flaky.png').length, 2, 'fetched twice: failed attempt + successful retry');
+
+  // Invalid data URI response also evicts itself rather than poisoning the cache.
+  imgCtx.remoteImageNode('https://example.test/invalid-data.png', 'Bad');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(imgCtx.imagePreviewCache.has('https://example.test/invalid-data.png'), false, 'invalid data URI rejection evicted');
+
+  // 2) > 32 distinct URLs stay cached without thrashing, and LRU keeps recently hit entries over stale ones.
+  imgCtx.imagePreviewCache.clear();
+  calls = [];
+  const cap = imgCtx.IMAGE_PREVIEW_CACHE_MAX;
+  for (let i = 0; i < 64; i++) imgCtx.remoteImageNode(`https://example.test/img-${i}.png`, `img ${i}`);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.length, 64);
+  for (let i = 0; i < 64; i++) imgCtx.remoteImageNode(`https://example.test/img-${i}.png`, `img ${i}`);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.length, 64, '64 distinct URLs stay cached with zero thrashing');
+
+  // Fill to cap, touch img-0 so img-1 becomes LRU, then insert one more: img-1 is evicted, img-0 stays.
+  for (let i = 64; i < cap; i++) imgCtx.remoteImageNode(`https://example.test/img-${i}.png`, `img ${i}`);
+  imgCtx.remoteImageNode('https://example.test/img-0.png', 'touch 0');
+  imgCtx.remoteImageNode(`https://example.test/img-${cap}.png`, 'overflow');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(imgCtx.imagePreviewCache.size, cap, 'cache stays bounded at IMAGE_PREVIEW_CACHE_MAX');
+  assert.equal(imgCtx.imagePreviewCache.has('https://example.test/img-0.png'), true, 'recently touched entry kept by LRU');
+  assert.equal(imgCtx.imagePreviewCache.has('https://example.test/img-1.png'), false, 'least recently used entry evicted');
+  console.log('Web UI L-109 imagePreviewCache LRU and rejection eviction: passed');
+})().catch((error) => { console.error(error); process.exitCode = 1; });

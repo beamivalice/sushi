@@ -64,6 +64,25 @@ const checks = async function () {
     const bad = inlineNodes('![Bad](javascript:alert%281%29)');
     assert(!bad.querySelector('img'), 'unsafe image URL accepted');
   });
+  await test('L-109: imagePreviewCache holds > 32 URLs with LRU and evicts rejected promises on failure', async () => {
+    assert(IMAGE_PREVIEW_CACHE_MAX >= 128, `expected cap >= 128, got ${IMAGE_PREVIEW_CACHE_MAX}`);
+    const failRow = el('div');
+    failRow.appendChild(inlineNodes('![Flaky](https://example.com/flaky.png)'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert(failRow.querySelector('a').textContent.includes('preview unavailable'), 'first attempt shows fallback');
+    assert(!imagePreviewCache.has('https://example.com/flaky.png'), 'rejected promise evicted');
+    const retryRow = el('div');
+    retryRow.appendChild(inlineNodes('![Flaky](https://example.com/flaky.png)'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert(retryRow.querySelector('img').src.startsWith('data:image/png;base64,'), 'retry succeeds after eviction');
+    const before = imageRequests;
+    for (let i = 0; i < 40; i++) inlineNodes(`![U${i}](https://example.com/bulk-${i}.png)`);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert(imageRequests - before === 40, '40 distinct URLs fetched once');
+    for (let i = 0; i < 40; i++) inlineNodes(`![U${i}](https://example.com/bulk-${i}.png)`);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert(imageRequests - before === 40, '40 distinct URLs stay cached without thrashing');
+  });
   await test('Markdown fences: info strings, longer and tilde marks, fences in list items', () => {
     const host = el('div');
     host.appendChild(renderMarkdown('``` python\nprint(1)\n```\n\n```js title="a.js"\nx\n```\n\n````md\n```js\ny\n```\n````\n\n~~~\nt\n~~~\n\n1. step\n   ```sh\n   ls\n   ```\n2. next\n\nAfter'));
@@ -106,10 +125,13 @@ const checks = async function () {
   results.prepend(el('h2', null, document.title));
 };
 const stubs = `let imageRequests = 0;
+let flakyFailed = false;
 function copyText() {}
 async function callResearchTools(body) {
-  if (body.name !== 'view_image' || body.arguments !== JSON.stringify({path_or_url:'https://example.com/photo.png'})) throw new Error('Unexpected image request');
+  const url = body.name === 'view_image' ? JSON.parse(body.arguments).path_or_url : '';
+  if (body.name !== 'view_image' || !/^https:\\/\\/example\\.com\\/(photo|flaky|bulk-\\d+)\\.png$/.test(url)) throw new Error('Unexpected image request');
   imageRequests++;
+  if (url === 'https://example.com/flaky.png' && !flakyFailed) { flakyFailed = true; throw new Error('Transient failure'); }
   return { image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=' };
 }`;
 const escapeScript = (s) => s.replace(/<\/script/gi, '<\\/script');
