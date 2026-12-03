@@ -1,17 +1,19 @@
-//! Minimal regex engine for JSON Schema `pattern` constraints.
+//! Minimal regex engine for JSON Schema `pattern` constraints and file search.
 //!
-//! Supports the subset most commonly seen in JSON Schemas:
-//!   * literal characters (escaped with `\` for metachars)
+//! Supports:
+//!   * literal characters (escaped with `\` for metachars / ASCII punctuation)
 //!   * `.` — any byte except newline
 //!   * `[abc]` `[^abc]` `[a-z]` — character classes (with negation, ranges, escapes)
 //!   * `\d` `\D` `\w` `\W` `\s` `\S` — built-in classes
-//!   * `\n` `\t` `\r` `\\` `\/` `\"` — escape sequences
+//!   * `\n` `\t` `\r` `\f` `\v` `\0` `\xHH` `\uXXXX` `\u{...}` `\\` `\/` `\"` — escape sequences
 //!   * `*` `+` `?` `{n}` `{n,m}` — quantifiers (greedy; greedy/lazy doesn't matter for matching membership)
 //!   * `|` — alternation
-//!   * `(...)` — non-capturing groups (we never capture)
-//!   * `^` `$` — anchors (we always full-match the whole string, so these are no-ops)
+//!   * `(...)` `(?:...)` — non-capturing groups (we never capture)
+//!   * `^` `$` `\A` `\z` `\b` `\B` — line/text anchors and word-boundary assertions
 //!
-//! NOT supported (errors out): backreferences, lookaround, named groups, Unicode property classes.
+//! NOT supported (returns `error.UnsupportedConstruct`): backreferences (`\1`–`\9`),
+//! lookaround, named groups, Unicode property classes (`\p{...}`), octal escapes,
+//! and multi-byte `\u` escapes inside `[...]`.
 //!
 //! The compiled form is a Thompson NFA. Matching is performed via simultaneous-states
 //! simulation (no backtracking) so `step()` is O(states × bytes) per byte.
@@ -35,6 +37,21 @@ pub const max_repeat: u32 = 1000;
 pub const max_states: usize = 4096;
 pub const max_parse_depth: u16 = 64;
 
+const AssertKind = enum {
+    /// `^` — start of input or immediately after `\n`.
+    line_start,
+    /// `$` — end of input or immediately before `\n`.
+    line_end,
+    /// `\A` — start of input only.
+    text_start,
+    /// `\z` — end of input only.
+    text_end,
+    /// `\b` — word boundary (`\w` on one side, non-`\w` or input boundary on the other).
+    word_boundary,
+    /// `\B` — non-word boundary (both sides `\w` or both sides non-`\w`/boundary).
+    non_word_boundary,
+};
+
 const Transition = union(enum) {
     /// Matches a specific byte.
     byte: u8,
@@ -42,6 +59,8 @@ const Transition = union(enum) {
     class: u32,
     /// Matches without consuming input (epsilon).
     epsilon,
+    /// Zero-width position assertion evaluated between `prev_byte` and `next_byte`.
+    assert: AssertKind,
 };
 
 const ByteClass = struct {
@@ -83,19 +102,55 @@ const Edge = struct {
     target: StateIndex,
 };
 
+comptime {
+    std.debug.assert(max_states <= std.math.maxInt(u16));
+    std.debug.assert(max_states % 8 == 0);
+}
+
+const StackBitSet = struct {
+    bits: [max_states / 8]u8 = @splat(0),
+
+    inline fn isSet(self: *const StackBitSet, idx: usize) bool {
+        return (self.bits[idx >> 3] >> @intCast(idx & 7)) & 1 == 1;
+    }
+
+    inline fn set(self: *StackBitSet, idx: usize) void {
+        self.bits[idx >> 3] |= @as(u8, 1) << @intCast(idx & 7);
+    }
+};
+
+fn isWordByte(mb: ?u8) bool {
+    const b = mb orelse return false;
+    return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_';
+}
+
+fn evalAssert(kind: AssertKind, prev: ?u8, next: ?u8) bool {
+    return switch (kind) {
+        .line_start => prev == null or prev.? == '\n',
+        .line_end => next == null or next.? == '\n',
+        .text_start => prev == null,
+        .text_end => next == null,
+        .word_boundary => isWordByte(prev) != isWordByte(next),
+        .non_word_boundary => isWordByte(prev) == isWordByte(next),
+    };
+}
+
 pub const Nfa = struct {
     states: []State,
     classes: []ByteClass,
     start: StateIndex,
 
-    /// Populate `out` with the initial epsilon-closed state set using caller-provided `worklist`
-    /// (`worklist.len >= self.states.len`). Zero allocations.
+    /// Populate `out` with the initial state set using caller-provided `worklist`
+    /// (`worklist.len >= self.states.len`). Boundary assertions are deferred until
+    /// `stepInto` (when the next byte is known) or `isAccepting` (at end-of-input).
+    /// Zero allocations.
     pub fn startStatesInto(self: *const Nfa, out: *StateSet, worklist: []StateIndex) void {
+        _ = worklist;
         out.clear();
-        addClosureWorklist(self, out, worklist, self.start);
+        out.bits.set(self.start);
     }
 
-    /// Initial state set (after applying epsilon-closure).
+    /// Initial state set.
     pub fn startStates(self: *const Nfa, arena: std.mem.Allocator) Error!StateSet {
         var ss: StateSet = try .initEmpty(arena, self.states.len);
         errdefer ss.deinit(arena);
@@ -110,7 +165,7 @@ pub const Nfa = struct {
         return ss;
     }
 
-    pub fn isAccepting(self: *const Nfa, states: *const StateSet) bool {
+    fn hasAccept(self: *const Nfa, states: *const StateSet) bool {
         var it = states.iterator();
         while (it.next()) |s| {
             if (self.states[s].accept) return true;
@@ -118,12 +173,94 @@ pub const Nfa = struct {
         return false;
     }
 
+    /// Returns true if any state in `states` can reach an accepting state at end-of-input
+    /// (`(states.prev_byte, null)`) via epsilon and satisfied zero-width assertions.
+    /// Zero heap allocations.
+    pub fn isAccepting(self: *const Nfa, states: *const StateSet) bool {
+        std.debug.assert(self.states.len <= max_states);
+        var visited: StackBitSet = .{};
+        var worklist: [max_states]u16 = undefined;
+        var sp: usize = 0;
+        var it = states.iterator();
+        while (it.next()) |s_idx| {
+            if (self.states[s_idx].accept) return true;
+            if (!visited.isSet(s_idx)) {
+                visited.set(s_idx);
+                worklist[sp] = @intCast(s_idx);
+                sp += 1;
+            }
+        }
+        while (sp > 0) {
+            sp -= 1;
+            const state = worklist[sp];
+            for (self.states[state].out) |edge| {
+                const follow = switch (edge.transition) {
+                    .epsilon => true,
+                    .assert => |kind| evalAssert(kind, states.prev_byte, null),
+                    .byte, .class => false,
+                };
+                if (follow and !visited.isSet(edge.target)) {
+                    if (self.states[edge.target].accept) return true;
+                    visited.set(edge.target);
+                    worklist[sp] = @intCast(edge.target);
+                    sp += 1;
+                }
+            }
+        }
+        return false;
+    }
+
     /// Step `current` by one input byte into pre-allocated `next` using caller-provided
-    /// `worklist` (`worklist.len >= self.states.len`). Zero allocations.
+    /// `worklist` (`worklist.len >= self.states.len`). Evaluates all zero-width assertions
+    /// at the exact `(current.prev_byte, byte)` boundary before consuming `byte`.
+    /// Zero heap allocations.
     pub fn stepInto(
         self: *const Nfa,
         current: *const StateSet,
         byte: u8,
+        next: *StateSet,
+        worklist: []StateIndex,
+    ) void {
+        std.debug.assert(self.states.len <= max_states);
+        next.clear();
+        next.prev_byte = byte;
+        var visited: StackBitSet = .{};
+        var sp: usize = 0;
+        var it = current.iterator();
+        while (it.next()) |s_idx| {
+            if (!visited.isSet(s_idx)) {
+                visited.set(s_idx);
+                worklist[sp] = @intCast(s_idx);
+                sp += 1;
+            }
+        }
+        while (sp > 0) {
+            sp -= 1;
+            const state = worklist[sp];
+            for (self.states[state].out) |edge| {
+                switch (edge.transition) {
+                    .epsilon => if (!visited.isSet(edge.target)) {
+                        visited.set(edge.target);
+                        worklist[sp] = edge.target;
+                        sp += 1;
+                    },
+                    .assert => |kind| if (evalAssert(kind, current.prev_byte, byte) and !visited.isSet(edge.target)) {
+                        visited.set(edge.target);
+                        worklist[sp] = edge.target;
+                        sp += 1;
+                    },
+                    .byte => |b| if (b == byte) next.bits.set(edge.target),
+                    .class => |cls_idx| if (self.classes[cls_idx].contains(byte)) next.bits.set(edge.target),
+                }
+            }
+        }
+    }
+
+    fn stepAtInto(
+        self: *const Nfa,
+        current: *const StateSet,
+        byte: u8,
+        next_byte: ?u8,
         next: *StateSet,
         worklist: []StateIndex,
     ) void {
@@ -134,9 +271,9 @@ pub const Nfa = struct {
                 const matched = switch (edge.transition) {
                     .byte => |b| b == byte,
                     .class => |cls_idx| self.classes[cls_idx].contains(byte),
-                    .epsilon => false,
+                    .epsilon, .assert => false,
                 };
-                if (matched) addClosureWorklist(self, next, worklist, edge.target);
+                if (matched) addClosureAt(self, next, worklist, edge.target, byte, next_byte);
             }
         }
     }
@@ -158,10 +295,18 @@ pub const Nfa = struct {
     }
 };
 
-/// Iterative epsilon-closure using a bounded caller-supplied worklist (no recursion, no allocation).
-/// Every state index transitions from unset to set at most once, so `worklist.len >= nfa.states.len`
+/// Iterative epsilon + assertion closure at a known `(prev, next)` byte boundary using
+/// a bounded caller-supplied worklist (no recursion, no allocation). Every state index
+/// transitions from unset to set at most once, so `worklist.len >= nfa.states.len`
 /// can never overflow.
-fn addClosureWorklist(nfa: *const Nfa, set: *StateSet, worklist: []StateIndex, start: StateIndex) void {
+fn addClosureAt(
+    nfa: *const Nfa,
+    set: *StateSet,
+    worklist: []StateIndex,
+    start: StateIndex,
+    prev: ?u8,
+    next: ?u8,
+) void {
     if (set.contains(start)) return;
     set.bits.set(start);
     var sp: usize = 0;
@@ -171,7 +316,12 @@ fn addClosureWorklist(nfa: *const Nfa, set: *StateSet, worklist: []StateIndex, s
         sp -= 1;
         const state = worklist[sp];
         for (nfa.states[state].out) |edge| {
-            if (edge.transition == .epsilon and !set.contains(edge.target)) {
+            const follow = switch (edge.transition) {
+                .epsilon => true,
+                .assert => |kind| evalAssert(kind, prev, next),
+                .byte, .class => false,
+            };
+            if (follow and !set.contains(edge.target)) {
                 set.bits.set(edge.target);
                 worklist[sp] = edge.target;
                 sp += 1;
@@ -183,9 +333,10 @@ fn addClosureWorklist(nfa: *const Nfa, set: *StateSet, worklist: []StateIndex, s
 /// A set of NFA states. Backed by a dynamic bit set.
 pub const StateSet = struct {
     bits: std.DynamicBitSetUnmanaged,
+    prev_byte: ?u8 = null,
 
     pub fn initEmpty(arena: std.mem.Allocator, capacity: usize) Error!StateSet {
-        return .{ .bits = try .initEmpty(arena, capacity) };
+        return .{ .bits = try .initEmpty(arena, capacity), .prev_byte = null };
     }
 
     pub fn deinit(self: *StateSet, arena: std.mem.Allocator) void {
@@ -194,6 +345,7 @@ pub const StateSet = struct {
 
     pub fn clear(self: *StateSet) void {
         self.bits.unsetAll();
+        self.prev_byte = null;
     }
 
     pub fn contains(self: *const StateSet, idx: StateIndex) bool {
@@ -307,6 +459,13 @@ const Builder = struct {
     fn empty(self: *Builder) Error!Frag {
         const s = try self.newState();
         return .{ .start = s, .accept = s };
+    }
+
+    fn assert(self: *Builder, kind: AssertKind) Error!Frag {
+        const s0 = try self.newState();
+        const s1 = try self.newState();
+        try self.addEdge(s0, .{ .assert = kind }, s1);
+        return .{ .start = s0, .accept = s1 };
     }
 };
 
@@ -462,13 +621,9 @@ const Parser = struct {
                 cls.bits['\n' >> 3] &= ~(@as(u8, 1) << @intCast('\n' & 7));
                 return try self.b.class(cls);
             },
-            '^', '$' => {
-                // Anchors — treat as no-op since we always full-match.
-                return try self.b.empty();
-            },
-            '\\' => {
-                return try self.b.class(try parseEscape(self));
-            },
+            '^' => return try self.b.assert(.line_start),
+            '$' => return try self.b.assert(.line_end),
+            '\\' => return try self.parseEscapeFrag(),
             ')', '|', '*', '+', '?', '{', '}' => return error.InvalidPattern,
             else => {
                 return try self.b.lit(c);
@@ -524,10 +679,74 @@ const Parser = struct {
         class: ByteClass = ByteClass.empty(),
     };
 
+    fn parseHexDigit(self: *Parser) Error!u4 {
+        const c = self.next() orelse return error.InvalidPattern;
+        return switch (c) {
+            '0'...'9' => @intCast(c - '0'),
+            'a'...'f' => @intCast(c - 'a' + 10),
+            'A'...'F' => @intCast(c - 'A' + 10),
+            else => error.InvalidPattern,
+        };
+    }
+
+    fn parseHexByte(self: *Parser) Error!u8 {
+        const hi: u8 = try self.parseHexDigit();
+        const lo: u8 = try self.parseHexDigit();
+        return (hi << 4) | lo;
+    }
+
+    fn parseHex4(self: *Parser) Error!u16 {
+        var val: u16 = 0;
+        for (0..4) |_| {
+            val = (val << 4) | @as(u16, try self.parseHexDigit());
+        }
+        return val;
+    }
+
+    fn parseUnicodeEscape(self: *Parser) Error!u21 {
+        if (self.peek() == @as(?u8, '{')) {
+            _ = self.next(); // consume '{'
+            var val: u32 = 0;
+            var digits: usize = 0;
+            while (self.peek()) |c| {
+                if (c == '}') {
+                    _ = self.next();
+                    if (digits == 0 or (val >= 0xD800 and val <= 0xDFFF)) return error.InvalidPattern;
+                    return @intCast(val);
+                }
+                const d = try self.parseHexDigit();
+                digits += 1;
+                val = (val << 4) | @as(u32, d);
+                if (val > 0x10FFFF) return error.InvalidPattern;
+            }
+            return error.InvalidPattern;
+        }
+        const unit = try self.parseHex4();
+        if (unit >= 0xD800 and unit <= 0xDBFF) {
+            // High surrogate: must be immediately followed by a \uXXXX low surrogate.
+            if (self.pos + 6 <= self.src.len and self.src[self.pos] == '\\' and self.src[self.pos + 1] == 'u') {
+                const saved = self.pos;
+                self.pos += 2;
+                const low = self.parseHex4() catch {
+                    self.pos = saved;
+                    return error.InvalidPattern;
+                };
+                if (low >= 0xDC00 and low <= 0xDFFF) {
+                    const hi_off: u21 = @intCast(unit - 0xD800);
+                    const lo_off: u21 = @intCast(low - 0xDC00);
+                    return 0x10000 + (hi_off << 10) + lo_off;
+                }
+                self.pos = saved;
+            }
+            return error.InvalidPattern;
+        }
+        if (unit >= 0xDC00 and unit <= 0xDFFF) return error.InvalidPattern;
+        return @intCast(unit);
+    }
+
     fn parseClassChar(self: *Parser) Error!ClassChar {
         const c = self.next() orelse return error.InvalidPattern;
         if (c == '\\') {
-            // Escape inside class
             const esc = self.next() orelse return error.InvalidPattern;
             return switch (esc) {
                 'd', 'D', 'w', 'W', 's', 'S' => blk: {
@@ -538,24 +757,81 @@ const Parser = struct {
                 'n' => .{ .kind = .single, .byte = '\n' },
                 't' => .{ .kind = .single, .byte = '\t' },
                 'r' => .{ .kind = .single, .byte = '\r' },
-                else => .{ .kind = .single, .byte = esc },
+                'f' => .{ .kind = .single, .byte = 0x0C },
+                'v' => .{ .kind = .single, .byte = 0x0B },
+                '0' => blk: {
+                    if (self.peek()) |next_c| {
+                        if (next_c >= '0' and next_c <= '9') return error.UnsupportedConstruct;
+                    }
+                    break :blk .{ .kind = .single, .byte = 0 };
+                },
+                '1'...'9' => error.UnsupportedConstruct,
+                'x' => .{ .kind = .single, .byte = try self.parseHexByte() },
+                'u' => blk: {
+                    const cp = try self.parseUnicodeEscape();
+                    if (cp > 0x7F) return error.UnsupportedConstruct;
+                    break :blk .{ .kind = .single, .byte = @intCast(cp) };
+                },
+                else => {
+                    if (isAsciiAlpha(esc)) return error.UnsupportedConstruct;
+                    if (isEscapablePunct(esc)) return .{ .kind = .single, .byte = esc };
+                    return error.InvalidPattern;
+                },
             };
         }
         return .{ .kind = .single, .byte = c };
     }
+
+    fn parseEscapeFrag(self: *Parser) Error!Frag {
+        const c = self.next() orelse return error.InvalidPattern;
+        switch (c) {
+            'd', 'D', 'w', 'W', 's', 'S' => {
+                var cls = ByteClass.empty();
+                fillBuiltinClass(c, &cls);
+                return try self.b.class(cls);
+            },
+            'n' => return try self.b.lit('\n'),
+            't' => return try self.b.lit('\t'),
+            'r' => return try self.b.lit('\r'),
+            'f' => return try self.b.lit(0x0C),
+            'v' => return try self.b.lit(0x0B),
+            '0' => {
+                if (self.peek()) |next_c| {
+                    if (next_c >= '0' and next_c <= '9') return error.UnsupportedConstruct;
+                }
+                return try self.b.lit(0);
+            },
+            '1'...'9' => return error.UnsupportedConstruct,
+            'A' => return try self.b.assert(.text_start),
+            'z' => return try self.b.assert(.text_end),
+            'b' => return try self.b.assert(.word_boundary),
+            'B' => return try self.b.assert(.non_word_boundary),
+            'x' => return try self.b.lit(try self.parseHexByte()),
+            'u' => {
+                const cp = try self.parseUnicodeEscape();
+                var utf8: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(cp, &utf8) catch return error.InvalidPattern;
+                var frag = try self.b.lit(utf8[0]);
+                for (utf8[1..n]) |byte| {
+                    frag = try self.b.concat(frag, try self.b.lit(byte));
+                }
+                return frag;
+            },
+            else => {
+                if (isAsciiAlpha(c)) return error.UnsupportedConstruct;
+                if (isEscapablePunct(c)) return try self.b.lit(c);
+                return error.InvalidPattern;
+            },
+        }
+    }
 };
 
-fn parseEscape(p: *Parser) Error!ByteClass {
-    const c = p.next() orelse return error.InvalidPattern;
-    var cls = ByteClass.empty();
-    switch (c) {
-        'd', 'D', 'w', 'W', 's', 'S' => fillBuiltinClass(c, &cls),
-        'n' => cls.add('\n'),
-        't' => cls.add('\t'),
-        'r' => cls.add('\r'),
-        else => cls.add(c),
-    }
-    return cls;
+fn isAsciiAlpha(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z');
+}
+
+fn isEscapablePunct(c: u8) bool {
+    return c >= 0x20 and c <= 0x7E and !isAsciiAlpha(c) and !(c >= '0' and c <= '9');
 }
 
 fn fillBuiltinClass(c: u8, cls: *ByteClass) void {
@@ -650,6 +926,37 @@ pub fn match(arena: std.mem.Allocator, nfa: *const Nfa, input: []const u8) Error
     return nfa.isAccepting(&cur);
 }
 
+/// Substring search: returns true if `nfa` matches any slice of `input`,
+/// evaluating anchors (`^`, `$`, `\A`, `\z`) and word boundaries (`\b`, `\B`).
+/// Uses O(states) memory and O(states * input.len) time.
+pub fn search(arena: std.mem.Allocator, nfa: *const Nfa, input: []const u8) Error!bool {
+    var cur: StateSet = try .initEmpty(arena, nfa.states.len);
+    defer cur.deinit(arena);
+    var next: StateSet = try .initEmpty(arena, nfa.states.len);
+    defer next.deinit(arena);
+
+    var stack_wl: [512]StateIndex = undefined;
+    const heap_wl: ?[]StateIndex = if (nfa.states.len > stack_wl.len)
+        try arena.alloc(StateIndex, nfa.states.len)
+    else
+        null;
+    defer if (heap_wl) |wl| arena.free(wl);
+    const wl: []StateIndex = heap_wl orelse stack_wl[0..nfa.states.len];
+
+    var i: usize = 0;
+    while (true) {
+        const prev_byte: ?u8 = if (i > 0) input[i - 1] else null;
+        const next_byte: ?u8 = if (i < input.len) input[i] else null;
+        addClosureAt(nfa, &cur, wl, nfa.start, prev_byte, next_byte);
+        if (nfa.hasAccept(&cur)) return true;
+        if (i == input.len) return false;
+        const after_byte: ?u8 = if (i + 1 < input.len) input[i + 1] else null;
+        nfa.stepAtInto(&cur, input[i], after_byte, &next, wl);
+        std.mem.swap(StateSet, &cur, &next);
+        i += 1;
+    }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -660,6 +967,14 @@ fn matchTest(pattern: []const u8, input: []const u8) !bool {
     const a = arena.allocator();
     const nfa = try compile(a, pattern);
     return try match(a, nfa, input);
+}
+
+fn searchTest(pattern: []const u8, input: []const u8) !bool {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const nfa = try compile(a, pattern);
+    return try search(a, nfa, input);
 }
 
 test "literal match" {
@@ -713,8 +1028,238 @@ test "builtin classes" {
     try testing.expect(try matchTest("\\s+", "  \t"));
 }
 
-test "anchors are no-ops" {
+test "anchors enforce start and end positions (M-03)" {
+    // Full-match with ^ and $
     try testing.expect(try matchTest("^abc$", "abc"));
+    try testing.expect(!try matchTest("^abc$", "xabc"));
+    try testing.expect(!try matchTest("^abc$", "abcx"));
+    try testing.expect(try matchTest("^$", ""));
+    try testing.expect(!try matchTest("^$", "a"));
+
+    // Mid-pattern anchors must fail instead of acting as no-ops.
+    try testing.expect(!try matchTest("a^b", "ab"));
+    try testing.expect(!try matchTest("a$b", "ab"));
+    try testing.expect(!try matchTest(".*(^abc$).*", "xabc"));
+    try testing.expect(!try matchTest(".*(^abc$).*", "abcx"));
+    try testing.expect(try matchTest(".*(^abc$).*", "abc"));
+
+    // Line anchors (^, $) vs whole-text anchors (\A, \z)
+    try testing.expect(try matchTest("a$\\nb", "a\nb"));
+    try testing.expect(try matchTest("a\\n^b", "a\nb"));
+    try testing.expect(!try matchTest("a\\z\\nb", "a\nb"));
+    try testing.expect(!try matchTest("a\\n\\Ab", "a\nb"));
+    try testing.expect(try matchTest("\\Aabc\\z", "abc"));
+    try testing.expect(!try matchTest("\\Aabc\\z", "abc\n"));
+
+    // Substring search with ^, $, \A, \z
+    try testing.expect(try searchTest("^hello", "hello world"));
+    try testing.expect(!try searchTest("^hello", "say hello"));
+    try testing.expect(try searchTest("world$", "hello world"));
+    try testing.expect(!try searchTest("world$", "world cup"));
+    try testing.expect(try searchTest("^foo$", "bar\nfoo\nbaz"));
+    try testing.expect(!try searchTest("\\Afoo\\z", "bar\nfoo\nbaz"));
+    try testing.expect(try searchTest("\\Abar", "bar\nfoo"));
+    try testing.expect(!try searchTest("\\Afoo", "bar\nfoo"));
+    try testing.expect(try searchTest("baz\\z", "foo\nbaz"));
+    try testing.expect(!try searchTest("foo\\z", "foo\nbaz"));
+    try testing.expect(try searchTest("^$", ""));
+    try testing.expect(!try searchTest("^$", "a"));
+    try testing.expect(try searchTest("^$", "a\n\nb"));
+    try testing.expect(try searchTest("\\A\\z", ""));
+    try testing.expect(!try searchTest("\\A\\z", "a\n\nb"));
+
+    // Streaming step API respects ^ and $ anchors too.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const nfa = try compile(a, "^abc$");
+    var s0 = try nfa.startStates(a);
+    defer s0.deinit(a);
+    try testing.expect(!nfa.isAccepting(&s0));
+    var s1 = try nfa.step(&s0, 'a', a);
+    defer s1.deinit(a);
+    var s2 = try nfa.step(&s1, 'b', a);
+    defer s2.deinit(a);
+    var s3 = try nfa.step(&s2, 'c', a);
+    defer s3.deinit(a);
+    try testing.expect(nfa.isAccepting(&s3));
+    var s4 = try nfa.step(&s3, 'd', a);
+    defer s4.deinit(a);
+    try testing.expect(s4.isEmpty());
+    try testing.expect(!nfa.isAccepting(&s4));
+}
+
+fn streamMatchTest(pattern: []const u8, input: []const u8) !bool {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const nfa = try compile(a, pattern);
+    var cur = try nfa.startStates(a);
+    defer cur.deinit(a);
+    for (input) |c| {
+        const next = try nfa.step(&cur, c, a);
+        cur.deinit(a);
+        cur = next;
+        if (cur.isEmpty()) return false;
+    }
+    return nfa.isAccepting(&cur);
+}
+
+test "streaming startStates/step/isAccepting matches match() across all assertions (M-03)" {
+    const Case = struct { pat: []const u8, inp: []const u8, want: bool };
+    const cases = [_]Case{
+        .{ .pat = "\\bfoo\\b", .inp = "foo", .want = true },
+        .{ .pat = "\\bfoo\\b", .inp = "bfoob", .want = false },
+        .{ .pat = "foo\\b", .inp = "foo", .want = true },
+        .{ .pat = "foo\\b", .inp = "foob", .want = false },
+        .{ .pat = "\\bfoo", .inp = "foo", .want = true },
+        .{ .pat = "\\bfoo", .inp = "afoo", .want = false },
+        .{ .pat = "\\B", .inp = "", .want = true },
+        .{ .pat = "\\b", .inp = "", .want = false },
+        .{ .pat = "a\\Bb", .inp = "ab", .want = true },
+        .{ .pat = "a\\Bb", .inp = "a b", .want = false },
+        .{ .pat = "a\\b!", .inp = "a!", .want = true },
+        .{ .pat = "a\\B!", .inp = "a!", .want = false },
+        .{ .pat = "a$\\nb", .inp = "a\nb", .want = true },
+        .{ .pat = "a$\\nb", .inp = "ab", .want = false },
+        .{ .pat = "a\\n^b", .inp = "a\nb", .want = true },
+        .{ .pat = "a\\z\\nb", .inp = "a\nb", .want = false },
+        .{ .pat = "a\\n\\Ab", .inp = "a\nb", .want = false },
+        .{ .pat = "[\\s\\S]*(^abc$)[\\s\\S]*", .inp = "x\nabc\ny", .want = true },
+        .{ .pat = "[\\s\\S]*(^abc$)[\\s\\S]*", .inp = "xabc", .want = false },
+        .{ .pat = "$^", .inp = "", .want = true },
+        .{ .pat = "$^", .inp = "a", .want = false },
+        .{ .pat = "^abc$", .inp = "abc", .want = true },
+        .{ .pat = "^abc$", .inp = "abcd", .want = false },
+        .{ .pat = "^$", .inp = "", .want = true },
+        .{ .pat = "^$", .inp = "a", .want = false },
+        .{ .pat = "a^b", .inp = "ab", .want = false },
+        .{ .pat = "a$b", .inp = "ab", .want = false },
+        .{ .pat = "\\Aabc\\z", .inp = "abc", .want = true },
+        .{ .pat = "\\Aabc\\z", .inp = "abc\n", .want = false },
+    };
+    for (cases) |c| {
+        const m = try matchTest(c.pat, c.inp);
+        const s = try streamMatchTest(c.pat, c.inp);
+        try testing.expectEqual(c.want, m);
+        try testing.expectEqual(m, s);
+    }
+}
+
+test "word boundary assertions \\b and \\B (M-03)" {
+    try testing.expect(try searchTest("\\bfoo\\b", "bar foo baz"));
+    try testing.expect(try searchTest("\\bfoo\\b", "foo"));
+    try testing.expect(try searchTest("\\bfoo\\b", "(foo)"));
+    try testing.expect(!try searchTest("\\bfoo\\b", "foobar"));
+    try testing.expect(!try searchTest("\\bfoo\\b", "barfoo"));
+    try testing.expect(!try searchTest("\\bfoo\\b", "foo_bar"));
+    // Regression: \b must never silently match literal 'b'.
+    try testing.expect(!try matchTest("\\bfoo\\b", "bfoob"));
+    try testing.expect(!try searchTest("\\bfoo\\b", "bfoob"));
+
+    try testing.expect(try searchTest("\\Bfoo\\B", "xfooy"));
+    try testing.expect(!try searchTest("\\Bfoo\\B", "foo"));
+    try testing.expect(!try searchTest("\\Bfoo\\B", " foo "));
+    // Regression: \B must never silently match literal 'B' (full-match on "BfooB" must be false).
+    try testing.expect(!try matchTest("\\Bfoo\\B", "BfooB"));
+    try testing.expect(!try searchTest("\\Bfoo\\B", "B foo B"));
+
+    try testing.expect(!try matchTest("\\b", ""));
+    try testing.expect(try matchTest("\\B", ""));
+    try testing.expect(try matchTest("\\babc\\b", "abc"));
+    try testing.expect(!try matchTest("\\babc\\B", "abc"));
+}
+
+test "hex \\xHH and unicode \\uXXXX escapes work outside and inside char classes (M-03)" {
+    try testing.expect(try matchTest("\\x41\\x42", "AB"));
+    try testing.expect(!try matchTest("\\x41", "x41"));
+    try testing.expect(try matchTest("\\x0a", "\n"));
+    try testing.expect(try matchTest("\\xff", "\xff"));
+    try testing.expect(try matchTest("[\\x41-\\x5a]+", "HELLO"));
+    try testing.expect(!try matchTest("[\\x41-\\x5a]+", "hello"));
+    try testing.expect(try matchTest("\\0", "\x00"));
+    try testing.expect(try matchTest("\\f\\v", "\x0c\x0b"));
+
+    // \uXXXX ASCII and multi-byte UTF-8
+    try testing.expect(try matchTest("\\u0041", "A"));
+    try testing.expect(!try matchTest("\\u0041", "u0041"));
+    try testing.expect(try matchTest("\\u00e9", "\xc3\xa9"));
+    try testing.expect(try matchTest("\\u00e9+", "\xc3\xa9\xc3\xa9"));
+    try testing.expect(!try matchTest("\\u00e9+", "\xc3\xa9\xa9"));
+    try testing.expect(try matchTest("\\u00e9{2}", "\xc3\xa9\xc3\xa9"));
+    try testing.expect(try matchTest("\\u4e2d", "\xe4\xb8\xad"));
+    // UTF-16 surrogate pair and ES6 braced code point escape
+    try testing.expect(try matchTest("\\uD83D\\uDE00", "\xf0\x9f\x98\x80"));
+    try testing.expect(try matchTest("\\u{1F600}", "\xf0\x9f\x98\x80"));
+    try testing.expect(try matchTest("[\\u0041-\\u005a]+", "XYZ"));
+
+    // Malformed \x and \u escapes fail explicitly.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "\\x",
+        "\\x4",
+        "\\xGG",
+        "[\\x4]",
+        "\\u",
+        "\\u004",
+        "\\uZZZZ",
+        "[\\u004]",
+        "\\uD800",
+        "\\uDC00",
+        "\\uD800\\u0041",
+        "\\u{}",
+        "\\u{110000}",
+        "\\u{D800}",
+        "\\u{123",
+    }) |bad| {
+        try testing.expectError(error.InvalidPattern, compile(a, bad));
+    }
+    // Multi-byte \u inside single-byte character class is explicitly unsupported.
+    try testing.expectError(error.UnsupportedConstruct, compile(a, "[\\u00e9]"));
+}
+
+test "backreferences and unsupported escapes return explicit compile errors instead of matching literals (M-03)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Numeric backreferences \1..\9 outside and inside character classes
+    for ([_][]const u8{
+        "(a)\\1",
+        "\\1",
+        "\\2",
+        "\\9",
+        "[\\1]",
+        "[\\9]",
+        "\\01",
+        "[\\07]",
+    }) |pat| {
+        try testing.expectError(error.UnsupportedConstruct, compile(a, pat));
+    }
+
+    // Assertions inside character classes and other unsupported letter escapes
+    for ([_][]const u8{
+        "[\\b]",
+        "[\\B]",
+        "[\\A]",
+        "[\\z]",
+        "\\Z",
+        "\\G",
+        "\\p{L}",
+        "\\P{N}",
+        "\\k<name>",
+        "\\cA",
+        "(?=foo)",
+        "(?!foo)",
+    }) |pat| {
+        try testing.expectError(error.UnsupportedConstruct, compile(a, pat));
+    }
+
+    // Standard escaped punctuation still matches literally.
+    try testing.expect(try matchTest("\\/\\\"\\-\\[\\]\\^\\$", "/\"-[]^$"));
+    try testing.expect(try matchTest("[\\-\\]\\/]+", "-]/"));
 }
 
 test "groups" {
