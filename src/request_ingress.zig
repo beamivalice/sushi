@@ -141,9 +141,10 @@ pub fn checkMtpAllowed(
     config: *const model_mod.ModelConfig,
     lm: *const LoadedModel,
     req_mtp: ?bool,
+    is_anthropic: bool,
 ) !bool {
     if (expert_plan.mtpRefusal(config.expert_streaming, req_mtp orelse false, lm.mtp != null)) |why| {
-        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", why, 400);
+        try sendInvalidRequest(allocator, stream, is_anthropic, why);
         return false;
     }
     return true;

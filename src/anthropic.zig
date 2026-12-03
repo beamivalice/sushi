@@ -457,7 +457,7 @@ pub fn handleAnthropicMessages(
     defer prompt.deinit();
     defer request_policy.clearEffortNotice(stream);
     if (!try renderAnthropicPrompt(allocator, stream, lm, req, root, .messages, &prompt)) return;
-    if (!try request_ingress.checkMtpAllowed(allocator, stream, config, lm, req.flag("enable_mtp"))) return;
+    if (!try request_ingress.checkMtpAllowed(allocator, stream, config, lm, req.flag("enable_mtp"), true)) return;
 
     const messages = &prompt.wire.messages;
     const tools_json = prompt.tools_json;
@@ -3290,4 +3290,61 @@ test "M-56: handleAnthropicMessages returns 400 when tool_choice forces a tool w
         }
         try std.testing.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 400 Bad Request\r\n"));
     }
+}
+
+test "R3A-06: handleAnthropicMessages checkMtpAllowed returns Anthropic error envelope" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0, .expert_streaming = true };
+    var chat_cfg = chat_mod.ChatConfig{
+        .chat_template = "",
+        .bos_token = null,
+        .eos_token = "<|im_end|>",
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    var lm: LoadedModel = undefined;
+    lm.id = "m";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+    lm.tokenize_cache = null;
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+    conn.api = .anthropic;
+
+    const body = "{\"model\":\"m\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_mtp\":true}";
+    try handleAnthropicMessages(a, &conn, body, &lm);
+    _ = std.c.close(sv[0]);
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.read(sv[1], &buf, buf.len);
+        if (n <= 0) break;
+        try out.appendSlice(a, buf[0..@intCast(n)]);
+    }
+    try std.testing.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 400 Bad Request\r\n"));
+    const body_sep = std.mem.indexOf(u8, out.items, "\r\n\r\n") orelse return error.MissingBody;
+    const json_body = out.items[body_sep + 4 ..];
+    var resp = try std.json.parseFromSlice(std.json.Value, a, json_body, .{});
+    defer resp.deinit();
+    const top_type = resp.value.object.get("type") orelse return error.MissingAnthropicTypeField;
+    try std.testing.expectEqualStrings("error", top_type.string);
 }

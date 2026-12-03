@@ -103,12 +103,12 @@ Options:
   --stream            Stream tokens as they are generated (with --prompt)
   --max-tokens <n>    Max tokens to generate, at least 1 (default: 100); in --serve
                       mode, the default for requests that omit the field
-  --temp <f>          Temperature, at least 0. Offline: sampling temp (default 0.0).
+  --temp <f>          Temperature, from 0 to 2. Offline: sampling temp (default 0.0).
                       Serve: default for requests that omit `temperature`
                       (otherwise the model's generation_config.json, then 1.0)
   --top-p <f>         Serve-mode default top_p (above 0, at most 1) for requests that omit it
                       (otherwise generation_config.json, then 1.0 = off)
-  --top-k <n>         Serve-mode default top_k for requests that omit it
+  --top-k <n>         Serve-mode default top_k (0 to 1000) for requests that omit it
                       (otherwise generation_config.json, then 0 = off)
   --timeout <n>       Stall timeout in seconds: abort a request after n seconds
                       WITHOUT producing a token (default: 300, 0=none). A request

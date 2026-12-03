@@ -1880,7 +1880,10 @@ pub fn parseReplLine(allocator: std.mem.Allocator, line: []const u8) ?ReplDelta 
         stats.prompt_per_second = jsonNumber(t.object.get("prompt_per_second"));
         stats.eval_count = jsonCount(t.object.get("predicted_n"));
         const ms = jsonNumber(t.object.get("predicted_ms"));
-        if (ms > 0) stats.eval_duration_ns = @intFromFloat(ms * 1e6);
+        const ns = ms * 1e6;
+        if (std.math.isFinite(ns) and ns > 0 and ns < @as(f64, @floatFromInt(std.math.maxInt(u64)))) {
+            stats.eval_duration_ns = @intFromFloat(ns);
+        }
     };
     const reasoning_owned = if (reasoning) |r| allocator.dupe(u8, r) catch {
         freeToolCalls(allocator, tool_calls);

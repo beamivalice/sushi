@@ -16,16 +16,22 @@ pub fn parsePort(text: []const u8) ?u16 {
     return if (n == 0) null else n;
 }
 
-/// A sampling temperature: finite and not negative.
+/// A sampling temperature: finite, from 0 to 2 (matching request_fields).
 pub fn parseTemperature(text: []const u8) ?f32 {
     const v = std.fmt.parseFloat(f32, text) catch return null;
-    return if (std.math.isFinite(v) and v >= 0) v else null;
+    return if (std.math.isFinite(v) and v >= 0 and v <= 2) v else null;
 }
 
 /// A top-p mass: above 0, at most 1.
 pub fn parseTopP(text: []const u8) ?f32 {
     const v = std.fmt.parseFloat(f32, text) catch return null;
     return if (std.math.isFinite(v) and v > 0 and v <= 1) v else null;
+}
+
+/// A top-k cap: whole number from 0 to 1000 (0 = off, matching request_fields).
+pub fn parseTopK(text: []const u8) ?u32 {
+    const n = std.fmt.parseInt(u32, text, 10) catch return null;
+    return if (n <= 1000) n else null;
 }
 
 test "flag value: a flag does not take the next flag as its value" {
@@ -46,14 +52,23 @@ test "flag value: ports are 1..65535" {
     try t.expectEqual(@as(?u16, null), parsePort("http"));
 }
 
-test "flag value: temperature is not negative and top-p is in (0, 1]" {
+test "flag value: temperature is in [0, 2], top-p is in (0, 1], and top-k is in [0, 1000]" {
     const t = std.testing;
     try t.expectEqual(@as(?f32, 0), parseTemperature("0"));
     try t.expectEqual(@as(?f32, 1.5), parseTemperature("1.5"));
+    try t.expectEqual(@as(?f32, 2.0), parseTemperature("2.0"));
+    try t.expectEqual(@as(?f32, null), parseTemperature("2.01"));
+    try t.expectEqual(@as(?f32, null), parseTemperature("3.0"));
     try t.expectEqual(@as(?f32, null), parseTemperature("-1"));
     try t.expectEqual(@as(?f32, null), parseTemperature("nan"));
     try t.expectEqual(@as(?f32, 1), parseTopP("1"));
     try t.expectEqual(@as(?f32, 0.9), parseTopP("0.9"));
     try t.expectEqual(@as(?f32, null), parseTopP("0"));
     try t.expectEqual(@as(?f32, null), parseTopP("2"));
+    try t.expectEqual(@as(?u32, 0), parseTopK("0"));
+    try t.expectEqual(@as(?u32, 40), parseTopK("40"));
+    try t.expectEqual(@as(?u32, 1000), parseTopK("1000"));
+    try t.expectEqual(@as(?u32, null), parseTopK("1001"));
+    try t.expectEqual(@as(?u32, null), parseTopK("2000"));
+    try t.expectEqual(@as(?u32, null), parseTopK("-1"));
 }

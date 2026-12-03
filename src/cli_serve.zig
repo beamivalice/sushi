@@ -212,7 +212,7 @@ fn discoverServeModels(
     // Plan 05 Phase 1: model discovery. When --model-dir is passed, scan
     // the directory for subdirectories containing config.json. The
     // discovered list is published via /v1/models.
-    if (launch.models_root == null and !(launch.hf_cache and launch.serve_mode)) return;
+    if (launch.models_root == null and !(hf_cache_on and launch.serve_mode)) return;
 
     // Every `--model-dir`, first-wins on a repeated id (see
     // `discoverModelsWithHf` for why de-dup is not optional here).
@@ -773,4 +773,94 @@ pub fn runHeadlessServe(
         if (err == error.ConnectionsOutliveShutdown) std.process.exit(1);
         return err;
     };
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "R3A-05: discoverServeModels honors saved server.hf_cache when models_root is null" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    const root_path = path_buf[0..root_len];
+
+    try tmp.dir.createDirPath(io, "home/.sushi");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.sushi/model-settings.json",
+        .data = "{\"server\":{\"hf_cache\":true}}",
+    });
+    try tmp.dir.createDirPath(io, "primary");
+    try tmp.dir.writeFile(io, .{ .sub_path = "primary/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.createDirPath(io, "hf_hub/models--mlx-community--CachedTiny/snapshots/abc123");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "hf_hub/models--mlx-community--CachedTiny/snapshots/abc123/config.json",
+        .data = "{\"model_type\":\"qwen4_exp\"}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "hf_hub/models--mlx-community--CachedTiny/snapshots/abc123/model.safetensors",
+        .data = "0123",
+    });
+
+    const new_home = try std.fmt.allocPrintSentinel(a, "{s}/home", .{root_path}, 0);
+    defer a.free(new_home);
+    const new_hf = try std.fmt.allocPrintSentinel(a, "{s}/hf_hub", .{root_path}, 0);
+    defer a.free(new_hf);
+    const primary_dir = try std.fmt.allocPrint(a, "{s}/primary", .{root_path});
+    defer a.free(primary_dir);
+
+    const old_home = if (std.c.getenv("HOME")) |p| try std.fmt.allocPrintSentinel(a, "{s}", .{std.mem.span(p)}, 0) else null;
+    defer {
+        if (old_home) |oh| {
+            _ = setenv("HOME", oh.ptr, 1);
+            a.free(oh);
+        } else _ = unsetenv("HOME");
+    }
+    const old_hf = if (std.c.getenv("HF_HUB_CACHE")) |p| try std.fmt.allocPrintSentinel(a, "{s}", .{std.mem.span(p)}, 0) else null;
+    defer {
+        if (old_hf) |oh| {
+            _ = setenv("HF_HUB_CACHE", oh.ptr, 1);
+            a.free(oh);
+        } else _ = unsetenv("HF_HUB_CACHE");
+    }
+
+    _ = setenv("HOME", new_home.ptr, 1);
+    _ = setenv("HF_HUB_CACHE", new_hf.ptr, 1);
+
+    const prev_skip_preflight = scheduler_mod.skipMemPreflight();
+    const prev_continue_thought = server_state.continueAfterThought();
+    const prev_max_concurrent = server_state.maxConcurrentFile();
+    const prev_update_auto = update_mod.autoCheckOn();
+    const pack_update = @import("pack_update.zig");
+    const prev_pack_auto = pack_update.autoOn();
+    defer {
+        scheduler_mod.setSkipMemPreflight(prev_skip_preflight);
+        server_state.setMaxRequestMb(null);
+        server_state.setWiredMarginFile(null);
+        server_state.setMaxConcurrentFile(prev_max_concurrent);
+        server_state.setContinueAfterThought(prev_continue_thought);
+        update_mod.setAutoCheck(prev_update_auto);
+        pack_update.setAuto(prev_pack_auto);
+    }
+
+    var launch_args: cli_flags.LaunchArgs = .{};
+    launch_args.serve_mode = true;
+    launch_args.model_dir = primary_dir;
+    launch_args.models_root = null;
+    launch_args.hf_cache = false;
+    launch_args.no_update_check = true;
+
+    const hf_cache_on = applyServerSettings(a, io, &launch_args, null);
+    try std.testing.expect(hf_cache_on);
+
+    var env: ServeEnv = .{};
+    defer env.deinit(a);
+    discoverServeModels(a, io, &env, &launch_args, hf_cache_on);
+
+    try std.testing.expect(env.discovery_storage != null);
+    try std.testing.expectEqual(@as(usize, 1), env.discovery_storage.?.models.len);
+    try std.testing.expectEqualStrings("mlx-community/CachedTiny", env.discovery_storage.?.models[0].id);
 }

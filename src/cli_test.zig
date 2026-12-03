@@ -2025,3 +2025,24 @@ test "M-62: pullRepo follows Link: rel=\"next\" tree pagination until exhausted 
     try testing.expect(stub.page2_hits.load(.monotonic) >= 2);
     _ = try tmp.dir.statFile(io, "model.safetensors", .{});
 }
+
+test "R3A-04: parseReplLine guards out-of-range predicted_ms before u64 cast" {
+    const a = testing.allocator;
+    // Large finite predicted_ms whose ns conversion exceeds maxInt(u64) or overflows to +inf must not panic.
+    for ([_][]const u8{
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"timings\":{\"predicted_ms\":1e20}}",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"timings\":{\"predicted_ms\":1e308}}",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"timings\":{\"predicted_ms\":-5}}",
+    }) |line| {
+        var delta = cli.parseReplLine(a, line) orelse return error.ExpectedDelta;
+        defer delta.deinit(a);
+        try testing.expectEqualStrings("hi", delta.content);
+        try testing.expectEqual(@as(u64, 0), delta.stats.eval_duration_ns);
+    }
+
+    const ok_line = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}],\"timings\":{\"predicted_ms\":12.5}}";
+    var ok_delta = cli.parseReplLine(a, ok_line) orelse return error.ExpectedDelta;
+    defer ok_delta.deinit(a);
+    try testing.expectEqualStrings("ok", ok_delta.content);
+    try testing.expectEqual(@as(u64, 12_500_000), ok_delta.stats.eval_duration_ns);
+}
