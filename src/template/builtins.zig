@@ -66,7 +66,7 @@ pub const Test = enum {
     equalto,
     escaped,
     even,
-    @"false",
+    false,
     filter,
     float,
     ge,
@@ -87,7 +87,7 @@ pub const Test = enum {
     sequence,
     string,
     @"test",
-    @"true",
+    true,
     undefined,
     upper,
 };
@@ -95,20 +95,19 @@ pub const Test = enum {
 /// The names Jinja2's environment holds, for the `filter` and `test` tests: what Python answers, whether or not
 /// this engine implements the name.
 const jinja2_filters = [_][]const u8{
-    "abs",     "attr",      "batch",   "capitalize", "center",     "count",   "d",       "default",  "dictsort",
-    "e",       "escape",    "filesizeformat",        "first",      "float",   "forceescape", "format", "groupby",
-    "indent",  "int",       "join",    "last",       "length",     "list",    "lower",   "items",    "map",
-    "min",     "max",       "pprint",  "random",     "reject",     "rejectattr", "replace", "reverse", "round",
-    "safe",    "select",    "selectattr", "slice",   "sort",       "string",  "striptags", "sum",    "title",
-    "trim",    "truncate",  "unique",  "upper",      "urlencode",  "urlize",  "wordcount", "wordwrap", "xmlattr",
-    "tojson",
+    "abs",      "attr",       "batch",          "capitalize", "center",     "count",       "d",        "default", "dictsort",
+    "e",        "escape",     "filesizeformat", "first",      "float",      "forceescape", "format",   "groupby", "indent",
+    "int",      "join",       "last",           "length",     "list",       "lower",       "items",    "map",     "min",
+    "max",      "pprint",     "random",         "reject",     "rejectattr", "replace",     "reverse",  "round",   "safe",
+    "select",   "selectattr", "slice",          "sort",       "string",     "striptags",   "sum",      "title",   "trim",
+    "truncate", "unique",     "upper",          "urlencode",  "urlize",     "wordcount",   "wordwrap", "xmlattr", "tojson",
 };
 const jinja2_tests = [_][]const u8{
-    "odd",     "even",    "divisibleby", "defined", "undefined", "filter",  "test",     "none",    "boolean",
-    "false",   "true",    "integer",     "float",   "lower",     "upper",   "string",   "mapping", "number",
-    "sequence", "iterable", "callable",  "sameas",  "escaped",   "in",      "==",       "eq",      "equalto",
-    "!=",      "ne",      ">",           "gt",      "greaterthan", "ge",    ">=",       "<",       "lt",
-    "lessthan", "<=",     "le",
+    "odd",      "even",     "divisibleby", "defined", "undefined",   "filter", "test",   "none",    "boolean",
+    "false",    "true",     "integer",     "float",   "lower",       "upper",  "string", "mapping", "number",
+    "sequence", "iterable", "callable",    "sameas",  "escaped",     "in",     "==",     "eq",      "equalto",
+    "!=",       "ne",       ">",           "gt",      "greaterthan", "ge",     ">=",     "<",       "lt",
+    "lessthan", "<=",       "le",
 };
 
 /// A test as `select` and friends name it, operator spellings included.
@@ -630,7 +629,7 @@ fn percentFormat(r: *Renderer, fmt_s: Str, args: Value, escape: bool) Failure!St
                 .int, .boolean => try buf.print(r.arena, "{d}", .{try intArg(r, v, "format")}),
                 .bigint => |t| try buf.appendSlice(r.arena, t),
                 .float => |f| {
-                    if (!std.math.isFinite(f) or @abs(f) >= 9.2e18) return r.fail("cannot convert float to integer", .{});
+                    if (!std.math.isFinite(f) or f < -9223372036854775808.0 or f >= 9223372036854775808.0) return r.fail("cannot convert float to integer", .{});
                     try buf.print(r.arena, "{d}", .{@as(i64, @intFromFloat(f))});
                 },
                 else => return r.fail("%d format: a real number is required, not {s}", .{value.typeName(v)}),
@@ -944,11 +943,11 @@ pub fn contains(r: *Renderer, container: Value, item: Value) Failure!bool {
 // ── Attribute lookup ──
 
 const str_methods_unsupported = [_][]const u8{
-    "casefold",   "center",    "count",       "encode",     "expandtabs", "find",     "format_map",
-    "index",      "isalnum",   "isalpha",     "isascii",    "isdecimal",  "isdigit",  "isidentifier", "islower",
-    "isnumeric",  "isprintable", "isspace",   "istitle",    "isupper",    "join",     "ljust",        "maketrans",
-    "partition",  "removeprefix", "removesuffix", "rfind",  "rindex",     "rjust",    "rpartition",   "splitlines",
-    "swapcase",   "translate", "zfill",
+    "casefold", "center",     "count",       "encode",       "expandtabs",   "find",    "format_map",
+    "index",    "isalnum",    "isalpha",     "isascii",      "isdecimal",    "isdigit", "isidentifier",
+    "islower",  "isnumeric",  "isprintable", "isspace",      "istitle",      "isupper", "join",
+    "ljust",    "maketrans",  "partition",   "removeprefix", "removesuffix", "rfind",   "rindex",
+    "rjust",    "rpartition", "splitlines",  "swapcase",     "translate",    "zfill",
 };
 const dict_mutators = [_][]const u8{ "clear", "pop", "popitem", "setdefault", "update" };
 /// The methods of Python's int, bool and float, which the engine does not call.
@@ -1049,11 +1048,13 @@ fn attrPathOr(r: *Renderer, item: Value, path: Value, default: ?Value) Failure!V
     var v = item;
     var it = std.mem.splitScalar(u8, text, '.');
     while (it.next()) |part| {
+        try r.tick(1);
         const all_digits = part.len > 0 and for (part) |c| {
             if (!std.ascii.isDigit(c)) break false;
         } else true;
         const key: Value = if (all_digits) .{ .int = std.fmt.parseInt(i64, part, 10) catch return r.fail("index '{s}' is too large", .{part}) } else .plain(part);
         v = orDefault(try r.getItem(v, key), default);
+        if (v == .undefined) break;
     }
     return v;
 }
@@ -1506,7 +1507,10 @@ fn sortKey(r: *Renderer, item: Value, attr: ?Value, cs: bool) Failure!Value {
     const text = a.str() orelse return r.newList(&.{try keyOf(r, item, a, cs)}, .list);
     var parts = std.ArrayList(Value).empty;
     var it = std.mem.splitScalar(u8, text, ',');
-    while (it.next()) |part| try parts.append(r.arena, try keyOf(r, item, .plain(part), cs));
+    while (it.next()) |part| {
+        try r.tick(1);
+        try parts.append(r.arena, try keyOf(r, item, .plain(part), cs));
+    }
     return r.newList(parts.items, .list);
 }
 
@@ -1514,16 +1518,16 @@ fn floatToInt(r: *Renderer, x: f64) Failure!Value {
     @setRuntimeSafety(true);
     if (!std.math.isFinite(x)) return r.fail("cannot convert float {d} to integer", .{x});
     const t = @trunc(x);
-    if (@abs(t) >= 9.2e18) return r.fail("an integer past 64 bits is not supported", .{});
+    if (t < -9223372036854775808.0 or t >= 9223372036854775808.0) return r.fail("an integer past 64 bits is not supported", .{});
     return .{ .int = @intFromFloat(t) };
 }
 
 /// The zero of each run of ten Unicode decimal digits (category Nd), as Python 3.14's Unicode 16.0 has them.
 const decimal_zeros = [_]u21{
-    0x30, 0x660, 0x6F0, 0x7C0, 0x966, 0x9E6, 0xA66, 0xAE6, 0xB66, 0xBE6, 0xC66, 0xCE6,
-    0xD66, 0xDE6, 0xE50, 0xED0, 0xF20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80,
-    0x1A90, 0x1B50, 0x1BB0, 0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0, 0xAA50, 0xABF0,
-    0xFF10, 0x104A0, 0x10D30, 0x10D40, 0x11066, 0x110F0, 0x11136, 0x111D0, 0x112F0, 0x11450, 0x114D0, 0x11650,
+    0x30,    0x660,   0x6F0,   0x7C0,   0x966,   0x9E6,   0xA66,   0xAE6,   0xB66,   0xBE6,   0xC66,   0xCE6,
+    0xD66,   0xDE6,   0xE50,   0xED0,   0xF20,   0x1040,  0x1090,  0x17E0,  0x1810,  0x1946,  0x19D0,  0x1A80,
+    0x1A90,  0x1B50,  0x1BB0,  0x1C40,  0x1C50,  0xA620,  0xA8D0,  0xA900,  0xA9D0,  0xA9F0,  0xAA50,  0xABF0,
+    0xFF10,  0x104A0, 0x10D30, 0x10D40, 0x11066, 0x110F0, 0x11136, 0x111D0, 0x112F0, 0x11450, 0x114D0, 0x11650,
     0x116C0, 0x116D0, 0x116DA, 0x11730, 0x118E0, 0x11950, 0x11BF0, 0x11C50, 0x11D50, 0x11DA0, 0x11F50, 0x16130,
     0x16A60, 0x16AC0, 0x16B50, 0x16D70, 0x1CCF0, 0x1D7CE, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6, 0x1E140, 0x1E2F0,
     0x1E4F0, 0x1E5F1, 0x1E950, 0x1FBF0,
@@ -1728,8 +1732,8 @@ pub fn applyTest(r: *Renderer, t: Test, v: Value, args: []const Value, kws: []co
             const m = try pyMod(r, v, .{ .int = 2 });
             break :blk value.eql(&r.meter, m, .{ .int = @intFromBool(t == .odd) }, 0) catch |e| return r.named(e);
         },
-        .@"false" => v == .boolean and !v.boolean,
-        .@"true" => v == .boolean and v.boolean,
+        .false => v == .boolean and !v.boolean,
+        .true => v == .boolean and v.boolean,
         .filter, .@"test" => blk: {
             const name = switch (v) {
                 .string, .markup => |s| s.bytes,
@@ -1767,7 +1771,7 @@ fn sameAs(a: Value, b: Value) bool {
         .none => b == .none,
         .boolean => |x| b == .boolean and b.boolean == x,
         .int => |x| b == .int and b.int == x and x >= -5 and x <= 256,
-        .string, .markup => |s| if (b.str()) |t| s.bytes.ptr == t.ptr and s.bytes.len == t.len and @intFromEnum(a) == @intFromEnum(b) else false,
+        .string, .markup => |s| if (b.str()) |t| s.bytes.ptr == t.ptr and s.bytes.len == t.len and @backingInt(a) == @backingInt(b) else false,
         .list => |l| b == .list and b.list == l,
         .dict => |d| b == .dict and b.dict == d,
         .namespace => |d| b == .namespace and b.namespace == d,
@@ -2005,14 +2009,17 @@ fn strftimeNow(r: *Renderer, fmt: []const u8) Failure![]const u8 {
     var tm: Tm = undefined;
     if (localtime_r(&now, &tm) == null) return r.fail("strftime_now: the local time is unknown", .{});
     const fmt_z = try r.arena.dupeSentinel(u8, fmt, 0);
-    var size: usize = 256 + fmt.len * 8;
-    while (size <= r.limits.max_string) : (size *= 4) {
+    const max_buf: usize = r.limits.max_string +| 1;
+    var size: usize = @min(256 +| fmt.len *| 8, max_buf);
+    while (true) {
         const buf = try r.arena.alloc(u8, size);
         const n = strftime(buf.ptr, buf.len, fmt_z.ptr, &tm);
         if (n > 0) {
             try r.charge(n);
             return buf[0..n];
         }
+        if (size >= max_buf) break;
+        size = @min(size *| 4, max_buf);
     }
     return r.fail("strftime_now: the formatted time exceeds the render's limit", .{});
 }
@@ -2137,4 +2144,59 @@ test "fromjson: works inside generation blocks with tojson|safe, default preserv
         "[U]<IMG>check[A]ok<C:lookup>city=Tokyo;opts={\"unit\": \"c\"};days=[1, 2];</C>",
         dropped,
     );
+}
+
+fn renderWithLimits(gpa: std.mem.Allocator, src: []const u8, limits: template.Limits, usage: ?*template.Usage) ![]u8 {
+    @setRuntimeSafety(true);
+    var diag: template.Diagnostic = .{};
+    var tpl = try template.Template.compile(gpa, src, &diag);
+    defer tpl.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+
+    const jc: template.JsonContext = .{
+        .messages = "[]",
+        .extra = "{}",
+    };
+    const out = try tpl.render(arena.allocator(), .{
+        .context = jc.context(),
+        .add_generation_prompt = false,
+        .limits = limits,
+        .usage = usage,
+    }, &diag);
+    return try gpa.dupe(u8, out);
+}
+
+test "map(attribute=...) meters dotted path traversal against Limits.max_steps" {
+    const src = "{% set p = 'a.' * 50000 %}{{ ([{}] * 200) | map(attribute=p, default={}) | list | length }}";
+    var usage: template.Usage = .{};
+    try testing.expectError(error.TemplateRuntime, renderWithLimits(testing.allocator, src, .{ .max_steps = 50_000 }, &usage));
+}
+
+test "int/float equality, ordering, and dict key lookup agree near maxInt(i64)" {
+    const src =
+        "{{ 9205357638345293824 == 9205357638345293824.0 }}|" ++
+        "{{ 9205357638345293824 <= 9205357638345293824.0 }}|" ++
+        "{{ 9205357638345293824 >= 9205357638345293824.0 }}|" ++
+        "{{ {9205357638345293824: 'ok'}[9205357638345293824.0] | default('MISS') }}";
+    const out = try renderWithLimits(testing.allocator, src, .{}, null);
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("True|True|True|ok", out);
+}
+
+test "float | int and %d accept exact i64-range floats near maxInt(i64)" {
+    const out1 = try renderWithLimits(testing.allocator, "{{ 9205357638345293824.0 | int }}", .{}, null);
+    defer testing.allocator.free(out1);
+    try testing.expectEqualStrings("9205357638345293824", out1);
+
+    const out2 = try renderWithLimits(testing.allocator, "{{ '%d' % 9205357638345293824.0 }}", .{}, null);
+    defer testing.allocator.free(out2);
+    try testing.expectEqualStrings("9205357638345293824", out2);
+}
+
+test "strftime_now succeeds for short formats when 256 + fmt.len * 8 exceeds max_string" {
+    const out = try renderWithLimits(testing.allocator, "{{ strftime_now('aaaaaaaaaaaaaaaaaaaa') }}", .{ .max_string = 100 }, null);
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("aaaaaaaaaaaaaaaaaaaa", out);
 }

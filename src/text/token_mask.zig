@@ -35,8 +35,8 @@ pub const TokenBytes = struct {
     /// `by_first[b][second_off[b][k]..second_off[b][k+1]]` is the run of
     /// second-byte class `k` inside bucket `b`.
     second_off: [256][SECOND_CLASSES + 1]u32,
-    /// Probe-able tokens legal anywhere in a JSON string body: no quote,
-    /// backslash or control byte.
+    /// Probe-able tokens legal anywhere in a JSON string body: valid complete
+    /// UTF-8 with no quote, backslash, or control byte.
     string_plain: []const u32,
     /// The remaining probe-able tokens, walked individually inside a string.
     string_other: []const u32,
@@ -114,7 +114,7 @@ fn secondClass(b: []const u8) usize {
 
 fn isStringPlain(b: []const u8) bool {
     for (b) |c| if (c == '"' or c == '\\' or c < 0x20) return false;
-    return true;
+    return std.unicode.utf8ValidateSlice(b);
 }
 
 pub const BuildError = error{OutOfMemory};
@@ -554,4 +554,34 @@ test "buildMask: a multi-byte token fits a string's room by characters, and agre
         try testing.expect(try g.acceptByte(byte));
     }
     try testing.expect(g.isComplete());
+}
+
+test "buildMask: maxLength: 0 rejects continuation-byte tokens and agrees with bruteMask" {
+    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":0}");
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    var tb_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    const a = tb_arena.allocator();
+    const pieces = try a.alloc(?[]const u8, 5);
+    pieces[0] = try a.dupe(u8, "\"");
+    pieces[1] = try a.dupe(u8, "a");
+    pieces[2] = try a.dupe(u8, "\x80");
+    pieces[3] = try a.dupe(u8, "\x80\xBF");
+    pieces[4] = null; // EOS
+    var tb = try TokenBytes.init(tb_arena, pieces, 4);
+    defer tb.deinit();
+
+    try testing.expect(try g.acceptByte('"'));
+    var mask: [5]bool = undefined;
+    var brute: [5]bool = undefined;
+    _ = try buildMask(&g, &tb, &mask);
+    try bruteMask(&g, &tb, &brute);
+
+    try testing.expectEqualSlices(bool, &brute, &mask);
+    try testing.expect(mask[0]);
+    try testing.expect(!mask[1]);
+    try testing.expect(!mask[2]);
+    try testing.expect(!mask[3]);
 }

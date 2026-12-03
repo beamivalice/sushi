@@ -122,10 +122,12 @@ pub const EpisodeGate = struct {
     edge: f32 = 10.0,
 
     pub fn init(cfg: EpisodeConfig) EpisodeGate {
+        var c = cfg;
+        c.probe_ticks = @max(c.probe_ticks, 2);
         return .{
-            .cfg = cfg,
-            .retrial = cfg.retrial_tokens,
-            .edge = if (cfg.fast_backoff) |fb| fb.edge_start else 10.0,
+            .cfg = c,
+            .retrial = c.retrial_tokens,
+            .edge = if (c.fast_backoff) |fb| fb.edge_start else 10.0,
         };
     }
 
@@ -168,11 +170,11 @@ pub const EpisodeGate = struct {
     pub fn nextIsPlainAfter(self: *const EpisodeGate, steps: u32) bool {
         if (self.cfg.fast_backoff != null and self.owed >= steps) return true;
         return switch (self.mode) {
-            .probe => self.probe_seen + steps < self.cfg.probe_ticks,
+            .probe => self.probe_seen +| steps < @max(self.cfg.probe_ticks, 2),
             .plain => blk: {
                 // With episode reprice armed, tick 3 can end `.plain` early, so never pipeline across it.
-                if (self.cfg.episode_reprice and self.plain_tokens < 3 and self.plain_tokens + steps >= 3) break :blk false;
-                break :blk self.plain_tokens + steps < self.retrial;
+                if (self.cfg.episode_reprice and self.plain_tokens < 3 and self.plain_tokens +| steps >= 3) break :blk false;
+                break :blk self.plain_tokens +| steps < self.retrial;
             },
             .rounds => false,
         };
@@ -223,10 +225,11 @@ pub const EpisodeGate = struct {
         if (!was_plain) self.reprice_first = 0;
         self.plain_tokens +|= batch_tokens;
         if (self.mode == .probe) {
-            self.probe_seen += 1;
+            const ticks = @max(self.cfg.probe_ticks, 2);
+            self.probe_seen +|= 1;
             if (self.probe_seen > 1) self.probe_sum += ms;
-            if (self.probe_seen < self.cfg.probe_ticks) return;
-            self.serial_ms = self.probe_sum / @as(f64, @floatFromInt(self.cfg.probe_ticks - 1));
+            if (self.probe_seen < ticks) return;
+            self.serial_ms = self.probe_sum / @as(f64, @floatFromInt(ticks - 1));
             self.since_probe = 0;
             self.mode = .rounds;
             self.verdict();
@@ -250,8 +253,8 @@ pub const EpisodeGate = struct {
 
     /// A verbatim-lookup round: priced by neither side, but it moves the clocks.
     pub fn observeLookup(self: *EpisodeGate, tokens: u32) void {
-        self.plain_tokens += tokens;
-        self.since_probe += tokens;
+        self.plain_tokens +|= tokens;
+        self.since_probe +|= tokens;
     }
 
     /// Replaces stale `serial_ms` with a fresh measurement and ends `.plain` early if rounds no longer lose.
@@ -971,7 +974,7 @@ test "EpisodeGate: golden trace equivalence for solo block-drafter mode (episode
             ref.observeRound(round_ms, toks, plain_ms);
             got.observeRoundWithRef(round_ms, toks, plain_ms);
         }
-        try std.testing.expectEqual(@intFromEnum(ref.mode), @intFromEnum(got.mode));
+        try std.testing.expectEqual(@backingInt(ref.mode), @backingInt(got.mode));
         try std.testing.expectEqual(ref.owed, got.owed);
         try std.testing.expectEqual(ref.period, got.period);
         try std.testing.expectEqual(ref.plain_tokens, got.plain_tokens);
@@ -1234,4 +1237,34 @@ test "BucketConfirmGate: confirmation streak, round idempotency, bucket crossing
     try std.testing.expectEqual(BucketAction.none, sticky.serialTickAt(9, 10));
     try std.testing.expectEqual(BucketAction.none, sticky.round(0, 9, .mtp, need));
     try std.testing.expectEqual(BucketArm.serial, sticky.arm);
+}
+
+test "EpisodeGate: probe_ticks == 0 clamps safely without underflow" {
+    var g = EpisodeGate.init(.{ .probe_ticks = 0 });
+    g.mode = .probe;
+    g.observePlainBatch(10.0, 1);
+    try std.testing.expect(g.serial_ms == null or std.math.isFinite(g.serial_ms.?));
+}
+
+test "EpisodeGate: probe_ticks == 1 clamps safely without NaN poisoning serial_ms" {
+    var g = EpisodeGate.init(.{ .probe_ticks = 1 });
+    g.mode = .probe;
+    g.observePlainBatch(10.0, 1);
+    if (g.serial_ms) |ms| try std.testing.expect(std.math.isFinite(ms));
+    g.observePlainBatch(10.0, 1);
+    try std.testing.expect(g.serial_ms != null and std.math.isFinite(g.serial_ms.?));
+}
+
+test "EpisodeGate: nextIsPlainAfter saturates plain_tokens + steps without u32 overflow" {
+    var g = EpisodeGate.init(.{ .probe_ticks = 2 });
+    g.mode = .plain;
+    g.observePlainBatch(10.0, std.math.maxInt(u32));
+    try std.testing.expect(!g.nextIsPlainAfter(1));
+}
+
+test "EpisodeGate: observeLookup saturates plain_tokens and since_probe without u32 overflow" {
+    var g = EpisodeGate.init(.{});
+    g.observePlainBatch(10.0, std.math.maxInt(u32));
+    g.observeLookup(1);
+    try std.testing.expectEqual(std.math.maxInt(u32), g.plain_tokens);
 }

@@ -347,9 +347,12 @@ pub const Tracker = struct {
                 var added: u64 = 0;
                 var matched = false;
                 for (sample.decoding) |row| for (self.prev[0..self.prev_n]) |p| {
-                    if (p.request_id != row.request_id or row.generated < p.generated) continue;
-                    added += row.generated - p.generated;
-                    matched = true;
+                    if (p.request_id != row.request_id) continue;
+                    if (row.generated >= p.generated) {
+                        added +|= row.generated - p.generated;
+                        matched = true;
+                    }
+                    break;
                 };
                 if (matched) self.live = @as(f64, @floatFromInt(added)) * 1000.0 / @as(f64, @floatFromInt(dt_ms));
             }
@@ -1472,7 +1475,6 @@ pub fn siblingPath(buf: []u8, exe_path: []const u8, name: []const u8) ?[]const u
     return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name }) catch null;
 }
 
-
 // ── Ports ────────────────────────────────────────────────────────────────
 
 /// The local address of a listening socket.
@@ -2515,9 +2517,17 @@ test "header: a running model with throughput" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const h = try buildHeader(arena.allocator(), .{
-        .link = .up, .port = 12345, .model = "DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", .mem_mb = 49971,
+        .link = .up,
+        .port = 12345,
+        .model = "DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw",
+        .mem_mb = 49971,
         .bar_version = "1.5.0-dev1",
-        .decoding = true, .live = 105.27, .last = 90, .last_prefill = 5843.6, .gpu_mhz = 1195, .gpu_pct = 62,
+        .decoding = true,
+        .live = 105.27,
+        .last = 90,
+        .last_prefill = 5843.6,
+        .gpu_mhz = 1195,
+        .gpu_pct = 62,
     });
     try std.testing.expect(h.color_icon);
     try std.testing.expectEqualStrings("1.5.0-dev1", h.version);
@@ -2533,7 +2543,12 @@ test "header: a running model with throughput" {
     try std.testing.expectEqualStrings("GPU · 1,195 MHZ", h.stats[2].label);
     try std.testing.expectEqualStrings("sushi running on port 12345, DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw, generation speed 105 tokens per second", h.a11y);
     const lan = try buildHeader(arena.allocator(), .{
-        .link = .up, .port = 12345, .model = "m", .mem_mb = 49971, .bar_version = "1.5.0", .lan = true,
+        .link = .up,
+        .port = 12345,
+        .model = "m",
+        .mem_mb = 49971,
+        .bar_version = "1.5.0",
+        .lan = true,
     });
     try std.testing.expectEqualStrings("Port 12345 · LAN · 48.8 GB in use", lan.line2);
     const lan_no_mem = try buildHeader(arena.allocator(), .{ .link = .up, .port = 12345, .model = "m", .bar_version = "1.5.0", .lan = true });
@@ -2544,7 +2559,12 @@ test "header: idle shows the last request, gaps show a dash, an update is named"
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const h = try buildHeader(arena.allocator(), .{
-        .link = .up, .port = 12345, .model = "m", .bar_version = "1.5.0", .update_available = true, .latest = "1.5.1",
+        .link = .up,
+        .port = 12345,
+        .model = "m",
+        .bar_version = "1.5.0",
+        .update_available = true,
+        .latest = "1.5.1",
         .last = 88.04,
     });
     try std.testing.expectEqualStrings("1.5.0 · 1.5.1 available", h.version);
@@ -2623,7 +2643,7 @@ test "sparkline plot: the window maps onto the inner width, nothing leaves it, a
     const win: i64 = 300_000;
     const now: i64 = 1_000_000;
     const h = [_]Hist{
-        .{ .t_ms = now - win - 2_000, .gen = 0 }, .{ .t_ms = now - win, .gen = 200 }, .{ .t_ms = now - 150_000, .gen = 20_000 },
+        .{ .t_ms = now - win - 2_000, .gen = 0 },  .{ .t_ms = now - win, .gen = 200 },        .{ .t_ms = now - 150_000, .gen = 20_000 },
         .{ .t_ms = now - 149_000, .gen = 20_100 }, .{ .t_ms = now - 100_000, .gen = 30_000 }, .{ .t_ms = now, .gen = 30_200 },
     };
     var sp: [8]SparkPoint = undefined;
@@ -3878,4 +3898,24 @@ test "model load/unload error notes clear once a new op starts or the port's mod
     try std.testing.expect(!modelOpClearsNote(.server, 12345, 12345));
     try std.testing.expect(!checkReplacesNote(.model_load));
     try std.testing.expect(!recoveryClearsNote(.model_load, 12345, 12345));
+}
+
+test "tracker: saturates u64 token deltas across decode sessions without overflow" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const body1 =
+        \\{"sessions":[{"request_id":1,"phase":"decode","generated_tokens":0},{"request_id":2,"phase":"decode","generated_tokens":0}]}
+    ;
+    const body2 =
+        \\{"sessions":[{"request_id":1,"phase":"decode","generated_tokens":10000000000000000000},{"request_id":2,"phase":"decode","generated_tokens":10000000000000000000}]}
+    ;
+    const s1 = try parseMetrics(a, body1);
+    const s2 = try parseMetrics(a, body2);
+
+    var tr: Tracker = .{};
+    tr.observe(1000, s1);
+    tr.observe(2000, s2);
+    try std.testing.expect(tr.live != null and std.math.isFinite(tr.live.?));
 }
