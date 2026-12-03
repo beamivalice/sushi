@@ -90,6 +90,12 @@ const StrPhase = enum(u2) { content, after_backslash, unicode_hex };
 const StrLex = struct {
     phase: StrPhase = .content,
     hex_left: u3 = 0,
+    /// Remaining continuation bytes required to finish the current raw UTF-8 sequence.
+    utf8_cont: u2 = 0,
+    /// Legal inclusive range for the next UTF-8 continuation byte (tightened for `0xE0`, `0xED`, `0xF0`, `0xF4`
+    /// to reject overlong encodings, UTF-16 surrogates, and code points past U+10FFFF).
+    utf8_lo: u8 = 0x80,
+    utf8_hi: u8 = 0xBF,
     /// The hex digits of the `\u` escape read so far.
     unit: u16 = 0,
 };
@@ -262,7 +268,7 @@ pub const Grammar = struct {
             .in_string => |st| st,
             else => return null,
         };
-        if (s.lex.phase != .content) return null;
+        if (s.lex.phase != .content or s.lex.utf8_cont != 0) return null;
         const max = frame.schema.str_max_len orelse return std.math.maxInt(u32);
         return max -| s.chars;
     }
@@ -526,20 +532,50 @@ fn unitPrefixMeets(known: u3, prefix: u16, lo: u32, hi: u32) bool {
     return first <= hi and last >= lo;
 }
 
+const Utf8Lead = struct { cont: u2, lo: u8 = 0x80, hi: u8 = 0xBF };
+
+/// Classifies a non-escape raw byte starting a UTF-8 sequence inside a JSON string (RFC 3629 + RFC 8259).
+fn utf8Lead(byte: u8) ?Utf8Lead {
+    return switch (byte) {
+        0x20...0x7F => .{ .cont = 0 },
+        0xC2...0xDF => .{ .cont = 1 },
+        0xE0 => .{ .cont = 2, .lo = 0xA0, .hi = 0xBF },
+        0xE1...0xEC, 0xEE...0xEF => .{ .cont = 2 },
+        0xED => .{ .cont = 2, .lo = 0x80, .hi = 0x9F },
+        0xF0 => .{ .cont = 3, .lo = 0x90, .hi = 0xBF },
+        0xF1...0xF3 => .{ .cont = 3 },
+        0xF4 => .{ .cont = 3, .lo = 0x80, .hi = 0x8F },
+        else => null,
+    };
+}
+
 /// One byte of a string body. The sink answers exactly (some continuation exists), so the grammar never enters a
 /// state with no legal byte: `admitsUnit(k, p)` is whether some code unit whose first `k` hex digits are `p` may
 /// come next (`k` 0: any unit at all).
 fn stepStr(lex: *StrLex, byte: u8, sink: anytype) StrStep {
     switch (lex.phase) {
         .content => {
+            if (lex.utf8_cont > 0) {
+                if (byte < lex.utf8_lo or byte > lex.utf8_hi) return .reject;
+                if (!sink.admitsByte(byte)) return .reject;
+                sink.takeByte(byte);
+                lex.utf8_cont -= 1;
+                lex.utf8_lo = 0x80;
+                lex.utf8_hi = 0xBF;
+                return .consumed;
+            }
             if (byte == '"') return if (sink.admitsClose()) .close else .reject;
             if (byte == '\\') {
                 if (!sink.admitsUnit(0, 0)) return .reject;
                 lex.phase = .after_backslash;
                 return .consumed;
             }
-            if (byte < 0x20 or !sink.admitsByte(byte)) return .reject;
+            const lead = utf8Lead(byte) orelse return .reject;
+            if (!sink.admitsByte(byte)) return .reject;
             sink.takeByte(byte);
+            lex.utf8_cont = lead.cont;
+            lex.utf8_lo = lead.lo;
+            lex.utf8_hi = lead.hi;
             return .consumed;
         },
         .after_backslash => {
@@ -1942,4 +1978,21 @@ test "required nested container and minItems>=1 container array stay dead-end-fr
         try testing.expect(!g.isDead());
         try testing.expect(g.isComplete());
     }
+}
+
+test "maxLength: 0 rejects raw UTF-8 continuation bytes" {
+    try testing.expect(!try conforms(testing.allocator, "{\"type\":\"string\",\"maxLength\":0}", "\"\x80\x80\x80\x80\x80\x80\x80\x80\""));
+    try testing.expect(try conforms(testing.allocator, "{\"type\":\"string\",\"maxLength\":0}", "\"\""));
+}
+
+test "maxLength: 1 rejects stray continuation bytes, truncated leads, and invalid UTF-8 sequences" {
+    const schema = "{\"type\":\"string\",\"maxLength\":1}";
+    try testing.expect(!try conforms(testing.allocator, schema, "\"a\x80\x80\x80\""));
+    try testing.expect(!try conforms(testing.allocator, schema, "\"\xF0\""));
+    try testing.expect(!try conforms(testing.allocator, schema, "\"\xC0\xAF\""));
+    try testing.expect(!try conforms(testing.allocator, schema, "\"\xE0\x80\xAF\""));
+    try testing.expect(!try conforms(testing.allocator, schema, "\"\xED\xA0\x80\""));
+    try testing.expect(!try conforms(testing.allocator, schema, "\"\xF4\x90\x80\x80\""));
+    try testing.expect(!try conforms(testing.allocator, schema, "\"\xF5\x80\x80\x80\""));
+    try testing.expect(try conforms(testing.allocator, schema, "\"😀\""));
 }

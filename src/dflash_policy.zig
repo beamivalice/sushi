@@ -30,9 +30,15 @@ pub const CostLadder = struct {
     pub const neutral: CostLadder = .{ .verify_ms = &neutral_verify_ms, .fixed_ms = 0.2 };
 
     pub fn verifyMs(self: CostLadder, rows: usize) f32 {
+        if (self.verify_ms.len == 0) return 0;
         if (rows < self.verify_ms.len) return self.verify_ms[rows];
         const last = self.verify_ms.len - 1;
-        return self.verify_ms[last] + (self.verify_ms[last] - self.verify_ms[2]) / @as(f32, @floatFromInt(last - 2)) * @as(f32, @floatFromInt(rows - last));
+        if (last < 2) return self.verify_ms[last];
+        const slope = if (last == 2)
+            self.verify_ms[last] - self.verify_ms[last - 1]
+        else
+            (self.verify_ms[last] - self.verify_ms[2]) / @as(f32, @floatFromInt(last - 2));
+        return self.verify_ms[last] + slope * @as(f32, @floatFromInt(rows - last));
     }
 
     pub fn costs(self: CostLadder) Costs {
@@ -414,4 +420,20 @@ test "Calibration.observeTree: only drafts whose parent was accepted are reached
     try testing.expect(c.probability(0.5) < prior_miss);
     try testing.expectEqual(@as(f32, 0), c.seen[Calibration.bin(0.2)]);
     try testing.expect(c.probability(0.99) < Calibration.prior(0.99));
+}
+
+test "CostLadder.verifyMs: short ladders with len <= 2 do not index out of bounds" {
+    const empty: CostLadder = .{ .verify_ms = &.{}, .fixed_ms = 0.2 };
+    try testing.expectEqual(@as(f32, 0.0), empty.verifyMs(2));
+
+    const short2: CostLadder = .{ .verify_ms = &.{ 0.0, 1.0 }, .fixed_ms = 0.2 };
+    const ms2 = short2.verifyMs(2);
+    try testing.expect(std.math.isFinite(ms2) and ms2 > 0);
+}
+
+test "CostLadder.verifyMs: len == 3 extrapolates cleanly without 0/0 NaN" {
+    const short3: CostLadder = .{ .verify_ms = &.{ 0.0, 1.0, 1.2 }, .fixed_ms = 0.2 };
+    const ms3 = short3.verifyMs(3);
+    try testing.expect(std.math.isFinite(ms3) and ms3 > 0);
+    try testing.expectApproxEqAbs(@as(f32, 1.4), ms3, 1e-5);
 }

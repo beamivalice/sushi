@@ -31,7 +31,7 @@ pub const MAX_WIDTH: u32 = 16;
 pub const N_BUCKETS: usize = 11;
 const BUCKET_EDGES = [_]u32{ 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 786432 };
 pub const BUCKET_NAMES = [N_BUCKETS][]const u8{
-    "<2k",     "2-4k",     "4-8k",     "8-16k", "16-32k", "32-64k",
+    "<2k",     "2-4k",     "4-8k",     "8-16k",    "16-32k", "32-64k",
     "64-128k", "128-256k", "256-512k", "512-768k", "768k+",
 };
 
@@ -666,11 +666,15 @@ pub fn schedulePeriodReread(layout: Layout) bool {
 pub fn trialPeriod(a: ?f32, b: ?f32) u32 {
     const x = a orelse return EXPLORE_PERIOD_COLD;
     const y = b orelse return EXPLORE_PERIOD_COLD;
-    if (!(x > 0) or !(y > 0)) return EXPLORE_PERIOD;
+    if (!(x > 0) or !(y > 0) or !std.math.isFinite(x) or !std.math.isFinite(y)) return EXPLORE_PERIOD;
     const gap = @abs(x - y) / @min(x, y);
     const block: f32 = @floatFromInt(EXPLORE_BLOCK);
-    const p: u32 = @intFromFloat(@ceil(block * gap / EXPLORE_DRAG - 1e-3));
-    return @min(EXPLORE_PERIOD_MAX, @max(EXPLORE_PERIOD, p));
+    const raw = @ceil(block * gap / EXPLORE_DRAG - 1e-3);
+    if (std.math.isNan(raw)) return EXPLORE_PERIOD;
+    if (!std.math.isFinite(raw)) return EXPLORE_PERIOD_MAX;
+    const min_f: f32 = @floatFromInt(EXPLORE_PERIOD);
+    const max_f: f32 = @floatFromInt(EXPLORE_PERIOD_MAX);
+    return @intFromFloat(std.math.clamp(raw, min_f, max_f));
 }
 
 /// A standing choice only moves when the challenger beats it by this
@@ -847,7 +851,6 @@ fn mixMlxArtifacts(h: *std.hash.Fnv1a_64) void {
     const metal = std.fmt.bufPrint(&metal_buf, "{s}/mlx.metallib", .{dir}) catch return;
     mixFileStamp(h, metal);
 }
-
 
 fn mlxDylibPath(buf: []u8) ?[]const u8 {
     if (builtin.os.tag.isDarwin()) {
@@ -1636,16 +1639,16 @@ test "round_cost: RoundLog names the rounds that stalled, against the median of 
     // One MiMo 32k request on a binary whose verify pipelines had never compiled: the first
     // round at each width paid its JIT, and two later rounds stalled for ~100 ms.
     const rounds = [_][2]u16{
-        .{ 1, 521 }, .{ 1, 35 }, .{ 1, 35 }, .{ 1, 35 }, .{ 1, 36 }, .{ 1, 35 }, .{ 1, 35 }, .{ 1, 55 }, .{ 2, 450 },
-        .{ 2, 47 }, .{ 3, 461 }, .{ 3, 52 }, .{ 3, 94 }, .{ 3, 81 }, .{ 3, 50 }, .{ 3, 57 }, .{ 2, 48 }, .{ 2, 47 },
-        .{ 2, 88 }, .{ 2, 47 }, .{ 3, 159 }, .{ 2, 44 }, .{ 2, 44 }, .{ 2, 44 }, .{ 2, 43 }, .{ 1, 36 }, .{ 1, 35 },
-        .{ 1, 35 }, .{ 1, 35 }, .{ 1, 35 }, .{ 1, 147 }, .{ 2, 43 }, .{ 2, 44 }, .{ 2, 43 }, .{ 2, 46 }, .{ 3, 56 },
-        .{ 3, 55 }, .{ 3, 55 }, .{ 3, 55 }, .{ 3, 58 }, .{ 3, 58 }, .{ 3, 57 }, .{ 3, 58 }, .{ 3, 60 }, .{ 3, 60 },
-        .{ 3, 58 }, .{ 3, 59 }, .{ 3, 58 }, .{ 3, 57 }, .{ 3, 57 }, .{ 3, 57 }, .{ 3, 58 }, .{ 3, 59 }, .{ 3, 58 },
-        .{ 3, 58 }, .{ 3, 59 }, .{ 3, 58 }, .{ 3, 58 }, .{ 3, 58 }, .{ 3, 59 }, .{ 3, 59 }, .{ 3, 58 }, .{ 3, 58 },
-        .{ 3, 57 }, .{ 3, 58 }, .{ 3, 59 }, .{ 3, 58 }, .{ 3, 57 }, .{ 3, 57 }, .{ 3, 57 }, .{ 3, 57 }, .{ 3, 57 },
-        .{ 3, 58 }, .{ 3, 59 }, .{ 3, 58 }, .{ 3, 59 }, .{ 3, 59 }, .{ 3, 60 }, .{ 3, 60 }, .{ 3, 58 }, .{ 3, 59 },
-        .{ 3, 59 }, .{ 3, 58 }, .{ 3, 59 }, .{ 3, 59 }, .{ 3, 60 }, .{ 3, 66 },
+        .{ 1, 521 }, .{ 1, 35 },  .{ 1, 35 },  .{ 1, 35 },  .{ 1, 36 }, .{ 1, 35 }, .{ 1, 35 }, .{ 1, 55 }, .{ 2, 450 },
+        .{ 2, 47 },  .{ 3, 461 }, .{ 3, 52 },  .{ 3, 94 },  .{ 3, 81 }, .{ 3, 50 }, .{ 3, 57 }, .{ 2, 48 }, .{ 2, 47 },
+        .{ 2, 88 },  .{ 2, 47 },  .{ 3, 159 }, .{ 2, 44 },  .{ 2, 44 }, .{ 2, 44 }, .{ 2, 43 }, .{ 1, 36 }, .{ 1, 35 },
+        .{ 1, 35 },  .{ 1, 35 },  .{ 1, 35 },  .{ 1, 147 }, .{ 2, 43 }, .{ 2, 44 }, .{ 2, 43 }, .{ 2, 46 }, .{ 3, 56 },
+        .{ 3, 55 },  .{ 3, 55 },  .{ 3, 55 },  .{ 3, 58 },  .{ 3, 58 }, .{ 3, 57 }, .{ 3, 58 }, .{ 3, 60 }, .{ 3, 60 },
+        .{ 3, 58 },  .{ 3, 59 },  .{ 3, 58 },  .{ 3, 57 },  .{ 3, 57 }, .{ 3, 57 }, .{ 3, 58 }, .{ 3, 59 }, .{ 3, 58 },
+        .{ 3, 58 },  .{ 3, 59 },  .{ 3, 58 },  .{ 3, 58 },  .{ 3, 58 }, .{ 3, 59 }, .{ 3, 59 }, .{ 3, 58 }, .{ 3, 58 },
+        .{ 3, 57 },  .{ 3, 58 },  .{ 3, 59 },  .{ 3, 58 },  .{ 3, 57 }, .{ 3, 57 }, .{ 3, 57 }, .{ 3, 57 }, .{ 3, 57 },
+        .{ 3, 58 },  .{ 3, 59 },  .{ 3, 58 },  .{ 3, 59 },  .{ 3, 59 }, .{ 3, 60 }, .{ 3, 60 }, .{ 3, 58 }, .{ 3, 59 },
+        .{ 3, 59 },  .{ 3, 58 },  .{ 3, 59 },  .{ 3, 59 },  .{ 3, 60 }, .{ 3, 66 },
     };
     var log = RoundLog{};
     for (rounds) |r| log.add(r[0], @floatFromInt(r[1]));
@@ -1751,4 +1754,14 @@ test "round_cost: formatLookupBucket lists folded draft counts as ms with sample
     feedLookup(&t, 5, 1000, 30.0, 6.0);
     var buf: [256]u8 = undefined;
     try testing.expectEqualStrings("k5:30.0/3", t.formatLookupBucket(0, &buf));
+}
+
+test "round_cost: trialPeriod clamps huge timing ratios before integer conversion" {
+    const p = trialPeriod(1e6, 1e-4);
+    try testing.expect(p >= EXPLORE_PERIOD and p <= EXPLORE_PERIOD_MAX);
+}
+
+test "round_cost: trialPeriod guards non-finite inputs without panicking" {
+    const p = trialPeriod(std.math.inf(f32), 1.0);
+    try testing.expect(p >= EXPLORE_PERIOD and p <= EXPLORE_PERIOD_MAX);
 }

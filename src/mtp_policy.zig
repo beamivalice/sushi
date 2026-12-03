@@ -591,13 +591,25 @@ pub fn mtpRegimeVerdict(r: MtpRegime, prev: ?bool) ?bool {
 
 /// Rounds between trials of the worse shape, from the measured gap.
 pub fn mtpRegimeExplorePeriod(r: MtpRegime) u32 {
-    if (r.two_tok <= 0.0 or r.one_tok <= 0.0) return MTP_REGIME_EXPLORE_PERIOD;
+    if (!(r.two_tok > 0.0) or !(r.one_tok > 0.0) or !std.math.isFinite(r.two_tok) or !std.math.isFinite(r.one_tok)) {
+        return MTP_REGIME_EXPLORE_PERIOD;
+    }
+    if (!(r.two_ms > 0.0) or !(r.one_ms > 0.0) or !std.math.isFinite(r.two_ms) or !std.math.isFinite(r.one_ms)) {
+        return MTP_REGIME_EXPLORE_PERIOD;
+    }
     const two = r.two_ms / r.two_tok;
     const one = r.one_ms / r.one_tok;
+    if (!(two > 0.0) or !(one > 0.0) or !std.math.isFinite(two) or !std.math.isFinite(one)) {
+        return MTP_REGIME_EXPLORE_PERIOD;
+    }
     const gap = @abs(two - one) / @min(two, one);
     const block: f32 = @floatFromInt(MTP_REGIME_EXPLORE_BLOCK);
-    const p: u32 = @intFromFloat(@ceil(block * gap / MTP_REGIME_EXPLORE_DRAG));
-    return @min(MTP_REGIME_EXPLORE_PERIOD_MAX, @max(MTP_REGIME_EXPLORE_PERIOD, p));
+    const raw = @ceil(block * gap / MTP_REGIME_EXPLORE_DRAG);
+    if (std.math.isNan(raw)) return MTP_REGIME_EXPLORE_PERIOD;
+    if (!std.math.isFinite(raw)) return MTP_REGIME_EXPLORE_PERIOD_MAX;
+    const min_f: f32 = @floatFromInt(MTP_REGIME_EXPLORE_PERIOD);
+    const max_f: f32 = @floatFromInt(MTP_REGIME_EXPLORE_PERIOD_MAX);
+    return @intFromFloat(std.math.clamp(raw, min_f, max_f));
 }
 
 /// Which shape this round runs: null = as the plan wrote it (two-chunk),
@@ -2988,4 +3000,34 @@ test "MTP depth bounds: the windowed controller never leaves min..max and never 
     }
     try testing.expectEqual(@as(u32, 3), cold.mtp_depth_current);
     try testing.expect(!cold.spec_disabled_runtime);
+}
+
+test "mtpRegimeExplorePeriod: zero ms and non-finite inputs return bounded period without panicking" {
+    const r: MtpRegime = .{
+        .two_ms = 10.0,
+        .two_tok = 4.0,
+        .two_n = 4,
+        .two_m = 2,
+        .one_ms = 0.0,
+        .one_tok = 4.0,
+        .one_n = 4,
+        .one_m = 2,
+    };
+    const period = mtpRegimeExplorePeriod(r);
+    try testing.expect(period >= MTP_REGIME_EXPLORE_PERIOD and period <= MTP_REGIME_EXPLORE_PERIOD_MAX);
+}
+
+test "mtpRegimeExplorePeriod: huge timing ratios clamp before integer conversion" {
+    const r: MtpRegime = .{
+        .two_ms = 1e6,
+        .two_tok = 1.0,
+        .two_n = 4,
+        .two_m = 2,
+        .one_ms = 1e-4,
+        .one_tok = 1.0,
+        .one_n = 4,
+        .one_m = 2,
+    };
+    const period = mtpRegimeExplorePeriod(r);
+    try testing.expect(period >= MTP_REGIME_EXPLORE_PERIOD and period <= MTP_REGIME_EXPLORE_PERIOD_MAX);
 }

@@ -90,7 +90,7 @@ pub const Origin = enum(u8) {
 
     pub fn strictest(a: Origin, b: Origin) Origin {
         @setRuntimeSafety(true);
-        return @enumFromInt(@max(@intFromEnum(a), @intFromEnum(b)));
+        return @fromBackingInt(@intCast(@max(@backingInt(a), @backingInt(b))));
     }
 };
 
@@ -589,8 +589,8 @@ pub fn eql(m: *Meter, a: Value, b: Value, depth: usize) Failure!bool {
 fn floatIsInt(f: f64, i: i64) bool {
     @setRuntimeSafety(true);
     if (f != f or f == std.math.inf(f64) or f == -std.math.inf(f64)) return false;
-    if (@abs(f) >= 9.2e18) return false;
-    return @as(i64, @intFromFloat(f)) == i;
+    if (f < -9223372036854775808.0 or f >= 9223372036854775808.0) return false;
+    return @trunc(f) == f and @as(i64, @intFromFloat(f)) == i;
 }
 
 pub fn bigToFloat(text: []const u8) f64 {

@@ -48,7 +48,7 @@ pub fn payloadRouted(constraint: ?*const Constraint) bool {
 /// at least one constrained answer token. At the ordinary completion cap the
 /// caller keeps the existing length-stop behavior — no reserve is created.
 pub fn forcedBoundaryCanContinue(completion_tokens: u32, max_tokens: u32, transition_tokens: usize) bool {
-    return completion_tokens +| @as(u32, @intCast(transition_tokens)) + 1 <= max_tokens;
+    return @as(u64, completion_tokens) +| @as(u64, transition_tokens) +| 1 <= max_tokens;
 }
 
 /// RAII bundle for grammar-constrained sampling. Owns the parsed schema,
@@ -260,6 +260,18 @@ test "forced recovery leaves room for the whole transition and one answer token"
     try testing.expect(!forcedBoundaryCanContinue(0, 3, 3));
     // An in-place activation needs no transition token.
     try testing.expect(forcedBoundaryCanContinue(0, 1, 0));
+}
+
+test "forcedBoundaryCanContinue: u32 max tokens saturates without overflowing + 1" {
+    const ok = forcedBoundaryCanContinue(std.math.maxInt(u32), std.math.maxInt(u32), 0);
+    try testing.expect(!ok);
+}
+
+test "forcedBoundaryCanContinue: transition_tokens above maxInt(u32) returns false without cast panic" {
+    var huge: usize = @as(usize, std.math.maxInt(u32)) + 1;
+    std.mem.doNotOptimizeAway(&huge);
+    const ok = forcedBoundaryCanContinue(0, 100, huge);
+    try testing.expect(!ok);
 }
 
 test "CallForce: a required call names one of the declared functions, the model picking among them" {

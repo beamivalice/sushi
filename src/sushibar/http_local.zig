@@ -64,6 +64,12 @@ fn parseDecStrict(s: []const u8) ?usize {
     return val;
 }
 
+fn parsePortStrict(s: []const u8) ?u16 {
+    const parsed = parseDecStrict(s) orelse return null;
+    if (parsed == 0 or parsed > std.math.maxInt(u16)) return null;
+    return @intCast(parsed);
+}
+
 pub fn parseUrl(url: []const u8) ?ParsedUrl {
     const prefix = "http://";
     if (!std.mem.startsWith(u8, url, prefix)) return null;
@@ -81,9 +87,7 @@ pub fn parseUrl(url: []const u8) ?ParsedUrl {
         const after = authority[close + 1 ..];
         const port: u16 = if (after.len == 0) 80 else blk: {
             if (after[0] != ':') return null;
-            const parsed = std.fmt.parseInt(u16, after[1..], 10) catch return null;
-            if (parsed == 0) return null;
-            break :blk parsed;
+            break :blk parsePortStrict(after[1..]) orelse return null;
         };
         return .{ .host = host, .port = port, .target = target, .ipv6 = true };
     }
@@ -91,11 +95,7 @@ pub fn parseUrl(url: []const u8) ?ParsedUrl {
     const colon = std.mem.lastIndexOfScalar(u8, authority, ':');
     const host = if (colon) |c| authority[0..c] else authority;
     if (host.len == 0) return null;
-    const port: u16 = if (colon) |c| blk: {
-        const parsed = std.fmt.parseInt(u16, authority[c + 1 ..], 10) catch return null;
-        if (parsed == 0) return null;
-        break :blk parsed;
-    } else 80;
+    const port: u16 = if (colon) |c| (parsePortStrict(authority[c + 1 ..]) orelse return null) else 80;
     return .{ .host = host, .port = port, .target = target, .ipv6 = false };
 }
 
@@ -187,7 +187,7 @@ fn connectAddr(u: ParsedUrl, deadline_ms: i64) union(enum) { fd: c_int, conn_ref
     }
     if (so_err != 0) {
         _ = std.c.close(fd);
-        const e: std.c.E = @enumFromInt(so_err);
+        const e: std.c.E = @fromBackingInt(@intCast(so_err));
         return if (e == .CONNREFUSED) .conn_refused else .failed;
     }
     return .{ .fd = fd };
@@ -619,4 +619,11 @@ test "http_local: rejects malformed status lines, header injection, conflicting 
     const url = try std.fmt.bufPrint(&ub, "http://127.0.0.1:{d}/test", .{port});
     try std.testing.expectEqual(Outcome.failed, fetch(arena.allocator(), .GET, url, null, "", "", 2000));
     try std.testing.expectEqual(Outcome.failed, fetch(arena.allocator(), .GET, url, null, "", "", 2000));
+}
+
+test "parseUrl rejects non-RFC-3986 port digits with sign or underscore" {
+    try std.testing.expect(parseUrl("http://127.0.0.1:+8080/metrics") == null);
+    try std.testing.expect(parseUrl("http://127.0.0.1:8_080/metrics") == null);
+    try std.testing.expect(parseUrl("http://[::1]:+8080/metrics") == null);
+    try std.testing.expect(parseUrl("http://[::1]:8_080/metrics") == null);
 }
