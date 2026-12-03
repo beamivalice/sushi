@@ -812,7 +812,7 @@ pub fn inferBareJsonToolCalls(reading: reply_tags.Reading, allocator: std.mem.Al
     errdefer allocator.free(calls);
     const name_owned = try allocator.dupe(u8, name);
     errdefer allocator.free(name_owned);
-    calls[0] = .{ .name = name_owned, .arguments = try allocator.dupe(u8, obj_slice) };
+    calls[0] = .{ .name = name_owned, .arguments = try allocator.dupe(u8, obj_slice), .inferred = true };
     tool_calls_mod.note(.info, "  [tool-parse] inferred bare-args call to '{s}' via unique schema match\n", .{name});
     return calls;
 }

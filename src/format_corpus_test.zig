@@ -1868,25 +1868,25 @@ test "format corpus: streaming think-gate never leaks thinking mid-stream" {
     for (corpus) |entry| {
         if (!entry.thinking) continue;
 
-        // Earliest end position of a think close tag, any family (the chat
-        // helper covers `</think>`).
-        const close_end: ?usize = blk: {
+        const thought_start = think_tags.firstThoughtPrefixLen(.text, entry.raw, entry.opened_by_template);
+        // Earliest end position of a think close tag at or after `thought_start`.
+        const close_end: ?usize = if (thought_start < entry.raw.len) blk: {
             var best: ?usize = null;
-            if (think_tags.indexOfThinkCloseTag(.text, entry.raw, 0)) |c| best = c.pos + c.len;
-            if (std.mem.indexOf(u8, entry.raw, "<channel|>")) |p| {
+            if (think_tags.indexOfThinkCloseTag(.text, entry.raw, thought_start)) |c| best = c.pos + c.len;
+            if (std.mem.indexOfPos(u8, entry.raw, thought_start, "<channel|>")) |p| {
                 const e = p + "<channel|>".len;
                 if (best == null or e < best.?) best = e;
             }
             break :blk best;
-        };
+        } else null;
 
         var think_closed = false;
         var i: usize = 1;
         while (i <= entry.raw.len) : (i += 1) {
             const buf = entry.raw[0..i];
-            const gate = think_tags.streamThinkGate(.text, buf, true, think_closed);
+            const gate = think_tags.streamThinkGate2(.text, buf, true, think_closed, entry.opened_by_template);
             if (think_closed) break; // post-split buffers start fresh in the real path
-            if (close_end == null or i < close_end.?) {
+            if (i > thought_start and (close_end == null or i < close_end.?)) {
                 if (gate == .flush_text) {
                     try fail(entry, "gate flushed visible text before think close", buf);
                 }
@@ -1899,10 +1899,10 @@ test "format corpus: streaming think-gate never leaks thinking mid-stream" {
             }
         }
 
-        // Truncated thinking (no close tag at all) must hold to the very end —
-        // end-of-stream handling owns it from there.
-        if (close_end == null) {
-            const gate = think_tags.streamThinkGate(.text, entry.raw, true, false);
+        // Truncated thinking (thought opened, no close tag at all) must hold to
+        // the very end — end-of-stream handling owns it from there.
+        if (thought_start < entry.raw.len and close_end == null) {
+            const gate = think_tags.streamThinkGate2(.text, entry.raw, true, false, entry.opened_by_template);
             if (gate == .flush_text) {
                 try fail(entry, "gate flushed truncated thinking as text", entry.raw);
             }
@@ -4986,6 +4986,7 @@ test "format corpus: a tools stream split at a thought's close delivers the whol
         var raw = std.ArrayList(u8).empty;
         defer raw.deinit(allocator);
         for (c.tokens) |t| try raw.appendSlice(allocator, t);
+        try expectStreamMatchesReply(.token, allocator, raw.items, c.tokens, c.opened);
         try expectToolsStreamMatchesReply(.token, allocator, raw.items, c.tokens, c.opened);
     }
 }
@@ -5025,14 +5026,6 @@ fn fuzzStreamParity(reading: reply_tags.Reading, comptime tools: bool, seed: u64
         const n = 1 + rnd.uintLessThan(usize, 8);
         for (0..n) |_| try raw.appendSlice(allocator, frags[rnd.uintLessThan(usize, frags.len)]);
         const opened = force_opened orelse rnd.boolean();
-        if (!tools and !opened) {
-            // Non-stream/buffered paths treat a leading orphan closer as closing an implicit
-            // thought, whereas unbuffered plain streaming starts in content mode.
-            if (think_tags.indexOfThinkCloseTag(reading, raw.items, 0)) |lc| {
-                const open_pos = if (tool_reading.nextThinkOpen(reading, raw.items, 0)) |o| o.pos else raw.items.len;
-                if (lc.pos < open_pos) continue;
-            }
-        }
         const steps = [_]usize{ 1, 2, 3, 1000 };
         const step = steps[rnd.uintLessThan(usize, steps.len)];
         const tokens = try tokensOf(allocator, raw.items, &whole_toks, step);
@@ -5164,14 +5157,40 @@ test "format corpus fuzz: .text reading plain and tools streams match whole repl
         const tokens = try tokensOf(allocator, raw.items, &whole_toks, steps[rnd.uintLessThan(usize, steps.len)]);
         defer allocator.free(tokens);
         try expectToolsStreamMatchesReply(.text, allocator, raw.items, tokens, opened);
-        if (opened) {
-            try expectStreamMatchesReply(.text, allocator, raw.items, tokens, true);
-        } else {
-            const lc = think_tags.indexOfThinkCloseTag(.text, raw.items, 0);
-            const open_pos = if (tool_reading.nextThinkOpen(.text, raw.items, 0)) |o| o.pos else raw.items.len;
-            if (lc == null or lc.?.pos >= open_pos) {
-                try expectStreamMatchesReply(.text, allocator, raw.items, tokens, false);
-            }
-        }
+        try expectStreamMatchesReply(.text, allocator, raw.items, tokens, opened);
+    }
+}
+
+test "format corpus Rule 1 (M-55): stream, gated tools stream, and non-stream agree on orphan closers and quoted closers" {
+    const allocator = testing.allocator;
+    const Case = struct {
+        tokens: []const []const u8,
+        opened: bool,
+        want_reasoning: []const u8,
+        want_content: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .tokens = &.{ "Hello", "</think>", " world" }, .opened = false, .want_reasoning = "", .want_content = "Hello world" },
+        .{ .tokens = &.{ "Hello", "<channel|>", " world" }, .opened = false, .want_reasoning = "", .want_content = "Hello world" },
+        .{ .tokens = &.{ "Use `", "</think>", "` here" }, .opened = false, .want_reasoning = "", .want_content = "Use `</think>` here" },
+        .{ .tokens = &.{ "pre", "</think>", " ", "<think>", "plan", "</think>", "post" }, .opened = false, .want_reasoning = "plan", .want_content = "pre\npost" },
+        .{ .tokens = &.{ "pre", "<channel|>", "<|channel>", "thought", "\nplan", "<channel|>", "post" }, .opened = false, .want_reasoning = "plan", .want_content = "pre\npost" },
+        .{ .tokens = &.{ "plan", "</think>", "answer" }, .opened = true, .want_reasoning = "plan", .want_content = "answer" },
+    };
+    for (cases) |c| {
+        var raw = std.ArrayList(u8).empty;
+        defer raw.deinit(allocator);
+        for (c.tokens) |t| try raw.appendSlice(allocator, t);
+
+        // Verify non-stream baseline explicitly.
+        const norm = try think_tags.normalizeEmbeddedThinkBlocks(.text, allocator, raw.items, c.opened);
+        defer if (norm) |n| allocator.free(n);
+        const split = think_tags.splitThinkBlock(.text, norm orelse raw.items, true, c.opened);
+        try testing.expectEqualStrings(c.want_reasoning, split.reasoning_content orelse "");
+        try testing.expectEqualStrings(c.want_content, split.content);
+
+        // Verify both plain stream and gated tools stream match non-stream byte-for-byte.
+        try expectStreamMatchesReply(.text, allocator, raw.items, c.tokens, c.opened);
+        try expectToolsStreamMatchesReply(.text, allocator, raw.items, c.tokens, c.opened);
     }
 }

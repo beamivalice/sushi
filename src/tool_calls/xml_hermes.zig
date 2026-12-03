@@ -331,10 +331,10 @@ pub fn parseXmlElementTagToolCall(
         const trimmed = std.mem.trim(u8, body, " \t\n\r");
         if (trimmed.len == 0 or trimmed[0] != '{') return null;
         const json_body = balancedJsonObject(trimmed) orelse return null;
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_body, .{}) catch return null;
+        const parsed = tool_syntax.parseArgs(allocator, json_body) catch return null;
         defer parsed.deinit();
         if (parsed.value != .object) return null;
-        break :blk allocator.dupe(u8, json_body) catch return null;
+        break :blk std.json.Stringify.valueAlloc(allocator, parsed.value, .{}) catch return null;
     };
     const name_owned = allocator.dupe(u8, tool_name) catch {
         allocator.free(args);
@@ -505,8 +505,13 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
             if (i > 0) try out.append(allocator, ',');
             try appendJsonString(allocator, &out, prm.key);
             try out.append(allocator, ':');
-            if (!prm.is_string and dsmlValueIsJson(allocator, prm.value)) {
-                try out.appendSlice(allocator, std.mem.trim(u8, prm.value, " \t\n\r"));
+            if (!prm.is_string) {
+                if (try dsmlJsonValue(allocator, prm.value)) |json_val| {
+                    defer allocator.free(json_val);
+                    try out.appendSlice(allocator, json_val);
+                } else {
+                    try appendJsonString(allocator, &out, prm.value);
+                }
             } else {
                 try appendJsonString(allocator, &out, prm.value);
             }
@@ -519,12 +524,19 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
     }
 }
 
-fn dsmlValueIsJson(allocator: std.mem.Allocator, value: []const u8) bool {
+/// Validates a DSML `string="false"` parameter value as JSON, preserving exact trimmed
+/// spelling when already duplicate-free and re-emitting deduplicated JSON via `parseArgs`
+/// when duplicate keys are present.
+fn dsmlJsonValue(allocator: std.mem.Allocator, value: []const u8) !?[]u8 {
     const trimmed = std.mem.trim(u8, value, " \t\n\r");
-    if (trimmed.len == 0) return false;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return false;
-    parsed.deinit();
-    return true;
+    if (trimmed.len == 0) return null;
+    if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{ .parse_numbers = false })) |strict| {
+        strict.deinit();
+        return try allocator.dupe(u8, trimmed);
+    } else |_| {}
+    const parsed = tool_syntax.parseArgs(allocator, trimmed) catch return null;
+    defer parsed.deinit();
+    return try std.json.Stringify.valueAlloc(allocator, parsed.value, .{});
 }
 
 // ── Claude-style `<invoke>` tool calls ──

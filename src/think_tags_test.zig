@@ -705,12 +705,14 @@ test "streamShouldBufferForTools: raw JSON shape" {
 }
 
 test "streamThinkGate: template-opened thinking holds tag-free prose" {
-    // The Claude Code leak class: with thinking on and the opener injected by
-    // the template, the model's prose has NO tags — it must still be held,
-    // never flushed as visible text.
-    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate(.text, "The user is asking about their system specs.", true, false));
+    // The Claude Code leak class: with the opener injected by the template,
+    // the model's prose has NO tags — it must still be held, never flushed as
+    // visible text.
+    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate2(.text, "The user is asking about their system specs.", true, false, true));
     // …and split exactly when the close tag arrives.
-    try testing.expectEqual(StreamThinkGate.split_think, streamThinkGate(.text, "The user is asking.\n</think>\n\nI don't have direct access.", true, false));
+    try testing.expectEqual(StreamThinkGate.split_think, streamThinkGate2(.text, "The user is asking.\n</think>\n\nI don't have direct access.", true, false, true));
+    // Without a template opener or literal opener, tag-free prose flushes immediately.
+    try testing.expectEqual(StreamThinkGate.flush_text, streamThinkGate2(.text, "The user is asking about their system specs.", true, false, false));
 }
 
 test "streamThinkGate: after the split, prose flushes (hidden-answer guard)" {
@@ -844,10 +846,17 @@ test "split content: trailing <channel|> close-marker spam never leaks (degenera
     // content; trailing closers (and openers) are trimmed so <channel|> can't leak.
     const text = "Reasoning here about the file.\n<channel|>`glob` `./game.js`\n\n" ++
         "<channel|><channel|><channel|><channel|><channel|>";
-    const content = splitThinkBlock(.text, text, true, false).content;
-    try testing.expect(std.mem.indexOf(u8, content, "<channel|>") == null);
-    // The scrap of real content before the spam survives.
-    try testing.expect(std.mem.indexOf(u8, content, "glob") != null);
+    // Template-opened: leading close splits reasoning from content and trailing spam is trimmed.
+    const opened_content = splitThinkBlock(.text, text, true, true).content;
+    try testing.expect(std.mem.indexOf(u8, opened_content, "<channel|>") == null);
+    try testing.expect(std.mem.indexOf(u8, opened_content, "glob") != null);
+    // Unopened (Rule 1): normalize + split strips all orphan <channel|> closers while keeping content visible.
+    const norm = (try normalizeEmbeddedThinkBlocks(.text, testing.allocator, text, false)).?;
+    defer testing.allocator.free(norm);
+    const unopened = splitThinkBlock(.text, norm, true, false);
+    try testing.expect(unopened.reasoning_content == null);
+    try testing.expect(std.mem.indexOf(u8, unopened.content, "<channel|>") == null);
+    try testing.expect(std.mem.indexOf(u8, unopened.content, "glob") != null);
 }
 
 test "split content: trailing </think> close spam never leaks" {
@@ -866,8 +875,8 @@ test "splitThinkBlock content never keeps trailing channel close spam" {
 
 test "streamThinkGate holds a partial re-opened <think at the tail" {
     // Template-opened thinking: reasoning streams in with no literal opener.
-    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate(.text, "partial reasoning", true, false));
-    try testing.expectEqual(StreamThinkGate.split_think, streamThinkGate(.text, "reasoning</think>ans", true, false));
+    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate2(.text, "partial reasoning", true, false, true));
+    try testing.expectEqual(StreamThinkGate.split_think, streamThinkGate2(.text, "reasoning</think>ans", true, false, true));
     // Mid-text re-open arriving token by token: the partial tail must hold the
     // flush (leaking "<thin" into visible text is the tag-leak class).
     try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate(.text, "visible<thin", false, true));
@@ -1356,7 +1365,8 @@ test "lastClosedThoughtEnd: finds end past last closed thought and ignores trail
 test "firstThoughtPrefixLen: separates pre-first-thought prose from leading thought blocks" {
     try testing.expectEqual(@as(usize, 0), firstThoughtPrefixLen(.text, "pre<think>u</think>", true));
     try testing.expectEqual(@as(usize, 0), firstThoughtPrefixLen(.text, "<think>u</think>", false));
-    try testing.expectEqual(@as(usize, 0), firstThoughtPrefixLen(.text, "plan</think>mid", false));
+    try testing.expectEqual(@as(usize, 0), firstThoughtPrefixLen(.text, "plan</think>mid", true));
+    try testing.expectEqual(@as(usize, "plan</think>mid".len), firstThoughtPrefixLen(.text, "plan</think>mid", false));
     try testing.expectEqual(@as(usize, 1), firstThoughtPrefixLen(.text, " <think>u</think>mid", false));
     try testing.expectEqual(@as(usize, "pre<function foo>".len), firstThoughtPrefixLen(.text, "pre<function foo><think>u</think>B", false));
     try testing.expectEqual(@as(usize, "plain".len), firstThoughtPrefixLen(.text, "plain", false));
@@ -1470,4 +1480,132 @@ test "unstreamedBudgetedReasoning aligns already-streamed offset across structur
     const cut = try unstreamedBudgetedReasoning(a, &tok, full, streamed_prefix.len, 9);
     defer if (cut.capped.owned) a.free(cut.capped.text);
     try std.testing.expectEqualStrings("mo", cut.rest.?);
+}
+
+test "Rule 1 (M-55): orphan closers never split thoughts or bill reasoning tokens; backtick-quoted closers stay literal" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const open_id = tok.special_tokens.get("<think>").?;
+    const close_id = tok.special_tokens.get("</think>").?;
+
+    // Unquoted orphan `</think>` with opened=false: zero thought spans, zero reasoning tokens, closer stripped from content.
+    {
+        const raw = "Hello</think> world";
+        const norm = (try normalizeEmbeddedThinkBlocks(.text, a, raw, false)).?;
+        defer a.free(norm);
+        const split = splitThinkBlock(.text, norm, true, false);
+        try testing.expect(split.reasoning_content == null);
+        try testing.expect(!split.closed);
+        try testing.expectEqualStrings("Hello world", split.content);
+
+        const spans = try thoughtBodySpans(.text, a, raw, false);
+        defer a.free(spans);
+        try testing.expectEqual(@as(usize, 0), spans.len);
+
+        const gen = [_]u32{ 'H', 'e', 'l', 'l', 'o', close_id, ' ', 'w' };
+        try testing.expectEqual(@as(usize, 0), try reasoningTokenCount(a, &tok, .text, false, &gen, ""));
+        // Even if someone asked to match prose text, unopened orphan closer yields 0 spans.
+        try testing.expectEqual(@as(?usize, null), lastClosedThoughtEnd(.text, raw, false));
+        try testing.expectEqual(raw.len, firstThoughtPrefixLen(.text, raw, false));
+    }
+
+    // Unquoted orphan `<channel|>` with opened=false: zero thought spans, closer stripped from content.
+    {
+        const raw = "Hello<channel|> world";
+        const norm = (try normalizeEmbeddedThinkBlocks(.text, a, raw, false)).?;
+        defer a.free(norm);
+        const split = splitThinkBlock(.text, norm, true, false);
+        try testing.expect(split.reasoning_content == null);
+        try testing.expect(!split.closed);
+        try testing.expectEqualStrings("Hello world", split.content);
+
+        const spans = try thoughtBodySpans(.text, a, raw, false);
+        defer a.free(spans);
+        try testing.expectEqual(@as(usize, 0), spans.len);
+        try testing.expectEqual(@as(?usize, null), lastClosedThoughtEnd(.text, raw, false));
+    }
+
+    // Orphan closer before an explicit `<think>`: only the explicit thought body is billed.
+    {
+        const raw = "pre</think> <think>xy</think>post";
+        const spans = try thoughtBodySpans(.text, a, raw, false);
+        defer a.free(spans);
+        try testing.expectEqual(@as(usize, 1), spans.len);
+        try testing.expectEqualStrings("xy", raw[spans[0].from..spans[0].to]);
+
+        const gen = [_]u32{ 'p', 'r', 'e', close_id, ' ', open_id, 'x', 'y', close_id, 'p' };
+        try testing.expectEqual(@as(usize, 2), try reasoningTokenCount(a, &tok, .text, false, &gen, "xy"));
+    }
+
+    // Backtick-quoted `</think>` with opened=false: preserved literally, zero reasoning tokens.
+    {
+        const raw = "Use `</think>` literally.";
+        try testing.expectEqual(@as(?[]u8, null), try normalizeEmbeddedThinkBlocks(.text, a, raw, false));
+        const split = splitThinkBlock(.text, raw, true, false);
+        try testing.expect(split.reasoning_content == null);
+        try testing.expect(!split.closed);
+        try testing.expectEqualStrings(raw, split.content);
+
+        const spans = try thoughtBodySpans(.text, a, raw, false);
+        defer a.free(spans);
+        try testing.expectEqual(@as(usize, 0), spans.len);
+    }
+}
+
+test "Rule 3 (M-54): ToolHoldScan handles 10 KiB reversed-key args, immediate prose rejection, and 256B metadata cap" {
+    const a = testing.allocator;
+
+    // Reversed-key 10 KiB payload: `{"arguments":{"content":"<10KiB>"},"name":"write_file"}`
+    // stays buffered cleanly past 4 KiB until `"name":` latches `.call`.
+    {
+        const payload = try a.alloc(u8, 10 * 1024);
+        defer a.free(payload);
+        @memset(payload, 'x');
+        const full = try std.fmt.allocPrint(a, "{{\"arguments\":{{\"content\":\"{s}\"}},\"name\":\"write_file\"}}", .{payload});
+        defer a.free(full);
+
+        var scan: ToolHoldScan = .{ .reading = .text };
+        var pos: usize = 1;
+        while (true) {
+            const end = @min(pos, full.len);
+            try testing.expect(streamShouldBufferForToolsScan(full[0..end], &scan));
+            if (end == full.len) break;
+            pos += 512;
+        }
+        try testing.expect(scan.held);
+    }
+
+    // Prose JSON `{"id":1,"status":"ok"}`: holds during `"id"`, rejects immediately on `"status"`.
+    {
+        const prose = "{\"id\":1,\"status\":\"ok\"}";
+        var scan: ToolHoldScan = .{ .reading = .text };
+        try testing.expect(streamShouldBufferForToolsScan(prose[0..8], &scan)); // `{"id":1,`
+        try testing.expect(!streamShouldBufferForToolsScan(prose[0..10], &scan)); // `{"id":1,"s` rejects immediately
+        try testing.expect(!streamShouldBufferForToolsScan(prose, &scan));
+    }
+
+    // Non-payload metadata (`"id"`) > 256 bytes before `"name"`/`"arguments"`/`"parameters"` releases cleanly.
+    {
+        const long_id = try a.alloc(u8, 300);
+        defer a.free(long_id);
+        @memset(long_id, 'a');
+        const full = try std.fmt.allocPrint(a, "{{\"id\":\"{s}\",\"name\":\"shell\",\"arguments\":{{}}}}", .{long_id});
+        defer a.free(full);
+
+        var scan: ToolHoldScan = .{ .reading = .text };
+        try testing.expect(streamShouldBufferForToolsScan(full[0..128], &scan));
+        try testing.expect(!streamShouldBufferForToolsScan(full[0..260], &scan));
+        try testing.expect(!streamShouldBufferForToolsScan(full, &scan));
+    }
+
+    // Flat key before `"name"` (`{"command":"ls","name":"shell"}`) rejects immediately in stream.
+    {
+        const flat = "{\"command\":\"ls\",\"name\":\"shell\"}";
+        var scan: ToolHoldScan = .{ .reading = .text };
+        try testing.expect(!streamShouldBufferForToolsScan(flat[0..3], &scan)); // `{"c`
+        try testing.expect(!streamShouldBufferForToolsScan(flat, &scan));
+    }
 }

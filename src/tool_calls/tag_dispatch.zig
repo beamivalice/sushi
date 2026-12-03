@@ -17,6 +17,7 @@ const NoteSink = json_repair.NoteSink;
 const truncatedJsonCallName = json_repair.truncatedJsonCallName;
 const unwrapDoubleBraces = json_repair.unwrapDoubleBraces;
 const tryParseJsonToolCall = json_repair.tryParseJsonToolCall;
+const parseAttributeToolCall = json_repair.parseAttributeToolCall;
 const appendBareJsonCalls = json_repair.appendBareJsonCalls;
 const looseRepairToolCallJson = json_repair.looseRepairToolCallJson;
 const opensourceTagRepair = xml_hermes.opensourceTagRepair;
@@ -308,18 +309,16 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
             if (truncated_json) |json_body| {
                 const json_off = @intFromPtr(json_body.ptr) - @intFromPtr(effective_text[content_start..].ptr);
                 const advance_to = content_start + json_off + json_body.len;
-                // Hermes shape (top-level "name" + "arguments"): use as-is.
-                if (tryParseJsonToolCall(allocator, json_body, sink)) |tc| {
-                    try calls.append(allocator, tc);
-                    search_pos = advance_to;
-                    continue;
-                }
-                // Attribute shape — body is JUST the args, take name from attr.
+                // Attribute shape takes precedence so legitimate `"name"` parameters are not stolen by flat-shape recovery.
                 if (attr_name) |an| {
-                    const name_owned = try allocator.dupe(u8, an);
-                    errdefer allocator.free(name_owned);
-                    const args_owned = try allocator.dupe(u8, json_body);
-                    try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned });
+                    if (parseAttributeToolCall(allocator, an, json_body, sink)) |tc| {
+                        try calls.append(allocator, tc);
+                        search_pos = advance_to;
+                        continue;
+                    }
+                } else if (tryParseJsonToolCall(allocator, json_body, sink)) |tc| {
+                    // Hermes shape (top-level "name" + "arguments"): use as-is.
+                    try calls.append(allocator, tc);
                     search_pos = advance_to;
                     continue;
                 }
@@ -400,20 +399,11 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
         }
         if (!parsed_ok) {
             if (attr_name) |an| {
-                if (std.json.parseFromSlice(std.json.Value, allocator, balanced, .{})) |parsed| {
-                    defer parsed.deinit();
-                    if (parsed.value == .object) {
-                        const name_owned = try allocator.dupe(u8, an);
-                        errdefer allocator.free(name_owned);
-                        const args_owned = try allocator.dupe(u8, balanced);
-                        try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned });
-                        parsed_ok = true;
-                    }
-                } else |_| {}
-            }
-        }
-        if (!parsed_ok) {
-            if (tryParseJsonToolCall(allocator, balanced, sink)) |tc| {
+                if (parseAttributeToolCall(allocator, an, balanced, sink)) |tc| {
+                    try calls.append(allocator, tc);
+                    parsed_ok = true;
+                }
+            } else if (tryParseJsonToolCall(allocator, balanced, sink)) |tc| {
                 try calls.append(allocator, tc);
                 parsed_ok = true;
             }
@@ -502,12 +492,42 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
     // always valid JSON" invariant structural, not per-converter.
     for (calls.items) |*tc| {
         if (jsonIsValidObject(allocator, tc.arguments)) continue;
+        // Deduplicate duplicate keys (RFC 8259 last-wins) via `parseArgs` before attempting
+        // loose repair or `{}` fallback so stringified `arguments`, self-closing tags, and
+        // `<tool_write>` never lose arguments on duplicate fields.
+        if (tool_syntax.parseArgs(allocator, tc.arguments)) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                if (std.json.Stringify.valueAlloc(allocator, parsed.value, .{})) |deduped| {
+                    if (jsonIsValidObject(allocator, deduped)) {
+                        allocator.free(tc.arguments);
+                        tc.arguments = deduped;
+                        continue;
+                    }
+                    allocator.free(deduped);
+                } else |_| {}
+            }
+        } else |_| {}
         if (looseRepairToolCallJson(allocator, tc.arguments)) |repaired| {
             if (jsonIsValidObject(allocator, repaired)) {
                 allocator.free(tc.arguments);
                 tc.arguments = repaired;
                 continue;
             }
+            if (tool_syntax.parseArgs(allocator, repaired)) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    if (std.json.Stringify.valueAlloc(allocator, parsed.value, .{})) |deduped| {
+                        if (jsonIsValidObject(allocator, deduped)) {
+                            allocator.free(repaired);
+                            allocator.free(tc.arguments);
+                            tc.arguments = deduped;
+                            continue;
+                        }
+                        allocator.free(deduped);
+                    } else |_| {}
+                }
+            } else |_| {}
             allocator.free(repaired);
         }
         sink.on_unrepairable_args(tc.name);

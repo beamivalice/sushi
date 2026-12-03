@@ -1904,14 +1904,15 @@ test "r173-f-bare-json-hold: an ordinary reply with tools declared streams: each
     const list = "Pick from [\n1, 2] and go.";
     const cases = [_]Case{
         .{ .text = py, .rule_out = std.mem.indexOf(u8, py, "def").? },
-        .{ .text = data, .rule_out = std.mem.indexOf(u8, data, "id").? },
+        // `"id"` is an allowlisted metadata key and `"t"` may still grow into `"type"`; `"ta"` rules out a call.
+        .{ .text = data, .rule_out = std.mem.indexOf(u8, data, "ags").? },
         .{ .text = brace, .rule_out = std.mem.indexOf(u8, brace, "y()").? },
         .{ .text = inline_, .rule_out = 1 },
         .{ .text = fence_inline, .rule_out = 4 },
         .{ .text = list, .rule_out = std.mem.indexOf(u8, list, "1,").? },
     };
-    // A wait never lasts longer than the line that took it.
-    const longest_wait = 16;
+    // A wait over non-payload metadata never lasts longer than a short metadata line.
+    const longest_wait = 24;
     var bad: usize = 0;
     for (cases) |c| {
         const ask: Ask = .{ .reading = .text, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = test_tools, .allow_parallel = true, .dialect = null, .opens_think = false };

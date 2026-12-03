@@ -2,8 +2,10 @@
 //! Rank 3 in the `chat-parse-layer` DAG (imports only L0..L2).
 const std = @import("std");
 const tool_syntax = @import("../tool_syntax.zig");
+const tool_reading = @import("../tool_reading.zig");
 const ParsedToolCall = tool_syntax.ParsedToolCall;
 pub const balancedJsonObject = tool_syntax.balancedJsonObject;
+pub const bareJsonCallStart = tool_reading.bareJsonCallStart;
 
 /// Narrow diagnostic sink so `json_repair` (Rank 3) and `tag_dispatch` (Rank 5)
 /// record `[tool-parse]` notes through `tool_calls.note` (Rank 6) without any upward import.
@@ -144,28 +146,16 @@ pub fn appendBareJsonCalls(allocator: std.mem.Allocator, effective_text: []const
     // the parse — models without a trained tool format (Gemma 3) emit
     // the call inside a ```json fence, leaving "\n```" after the `}`.
     if (balancedJsonObject(json_start)) |json_body| {
-        if (tryParseJsonToolCall(allocator, json_body, sink)) |tc| try calls.append(allocator, tc);
+        if (tool_reading.isBareJsonCandidate(json_body)) {
+            if (tryParseJsonToolCall(allocator, json_body, sink)) |tc| try calls.append(allocator, tc);
+        }
         return null;
     }
     if (jsonValueOpenAtEnd(json_start)) return json_start;
-    if (tryParseJsonToolCall(allocator, json_start, sink)) |tc| try calls.append(allocator, tc);
+    if (tool_reading.isBareJsonCandidate(json_start)) {
+        if (tryParseJsonToolCall(allocator, json_start, sink)) |tc| try calls.append(allocator, tc);
+    }
     return null;
-}
-
-/// Where the bare JSON the text holds as a call starts (a fence line opening it included), read as `appendBareJsonCalls`
-/// reads it: the `[` that leads the first `{`, else that `{`. The text before it is what the model said; the JSON is
-/// the call, not content. Null when the text holds no `{`.
-pub fn bareJsonCallStart(text: []const u8) ?usize {
-    const brace = std.mem.indexOfScalar(u8, text, '{') orelse return null;
-    var start = brace;
-    var lead = brace;
-    while (lead > 0 and std.ascii.isWhitespace(text[lead - 1])) lead -= 1;
-    if (lead > 0 and text[lead - 1] == '[') start = lead - 1;
-    const before = std.mem.trimEnd(u8, text[0..start], " \t\r\n");
-    const line_at = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |nl| nl + 1 else 0;
-    const line = std.mem.trimStart(u8, before[line_at..], " \t");
-    if (std.mem.startsWith(u8, line, "```") and std.mem.indexOfAny(u8, line[3..], " \t`{[") == null) return line_at;
-    return start;
 }
 
 /// The elements of an array that never closed, up to the one the text cut: the complete ones are appended (as
@@ -329,6 +319,10 @@ fn appendJsonToolCallArray(
             break;
         };
         defer allocator.free(item_text);
+        if (!tool_reading.isBareJsonCandidate(item_text)) {
+            ok = false;
+            break;
+        }
         const tc = tryParseJsonToolCall(allocator, item_text, sink) orelse {
             ok = false;
             break;
@@ -600,8 +594,8 @@ fn looseEmitString(
     return i;
 }
 
-pub fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8, sink: NoteSink) ?ParsedToolCall {
-    var parsed = tool_syntax.parseArgs(allocator, text) catch blk: {
+fn parseJsonObjectWithRepair(allocator: std.mem.Allocator, text: []const u8, sink: NoteSink) ?std.json.Parsed(std.json.Value) {
+    return tool_syntax.parseArgs(allocator, text) catch blk: {
         // Strict parse failed. Try a chain of repairs for known shapes:
         //   1. {"name":"shell", {"command":"ls"}}           — missing `"arguments":` key entirely (Qwen MoE)
         //   2. {"name":"shell", arguments":{"command":..}}   — missing OPENING quote on `arguments` (Qwen MoE)
@@ -631,6 +625,62 @@ pub fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8, sink
         const reparsed = tool_syntax.parseArgs(allocator, completed) catch return null;
         break :blk reparsed;
     };
+}
+
+/// Parse an attribute-named tool call (`<tool_call name="X">{...}</tool_call>` or truncated
+/// `<tool_call name="X">{...}`). Preserves legitimate `"name"` parameters (e.g.
+/// `<tool_call name="create_user">{"name":"Alice","role":"admin"}</tool_call>`) and only
+/// unwraps as a redundant outer Hermes envelope when `obj["name"] == attr_name` AND every
+/// other top-level key is in `{"arguments", "parameters", "id", "type"}`.
+pub fn parseAttributeToolCall(allocator: std.mem.Allocator, attr_name: []const u8, json_body: []const u8, sink: NoteSink) ?ParsedToolCall {
+    var parsed = parseJsonObjectWithRepair(allocator, json_body, sink) orelse return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
+
+    const is_redundant_envelope = blk: {
+        const nv = obj.get("name") orelse break :blk false;
+        if (nv != .string or !std.mem.eql(u8, nv.string, attr_name)) break :blk false;
+        var it = obj.iterator();
+        while (it.next()) |entry| {
+            const k = entry.key_ptr.*;
+            if (!std.mem.eql(u8, k, "name") and
+                !std.mem.eql(u8, k, "arguments") and
+                !std.mem.eql(u8, k, "parameters") and
+                !std.mem.eql(u8, k, "id") and
+                !std.mem.eql(u8, k, "type"))
+            {
+                break :blk false;
+            }
+        }
+        break :blk true;
+    };
+
+    const args_str: []const u8 = blk: {
+        if (is_redundant_envelope) {
+            if (obj.get("arguments") orelse obj.get("parameters")) |args_val| {
+                break :blk switch (args_val) {
+                    .object => std.json.Stringify.valueAlloc(allocator, args_val, .{}) catch return null,
+                    .string => |s| allocator.dupe(u8, s) catch return null,
+                    else => return null,
+                };
+            }
+            break :blk allocator.dupe(u8, "{}") catch return null;
+        }
+        break :blk std.json.Stringify.valueAlloc(allocator, parsed.value, .{}) catch return null;
+    };
+
+    return .{
+        .name = allocator.dupe(u8, attr_name) catch {
+            allocator.free(args_str);
+            return null;
+        },
+        .arguments = args_str,
+    };
+}
+
+pub fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8, sink: NoteSink) ?ParsedToolCall {
+    var parsed = parseJsonObjectWithRepair(allocator, text, sink) orelse return null;
     defer parsed.deinit();
 
     if (parsed.value != .object) return null;
