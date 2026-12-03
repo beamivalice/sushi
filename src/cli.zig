@@ -110,7 +110,7 @@ test "--log-level: only the four levels parse" {
 pub const Alias = packs.Alias;
 
 /// The Hugging Face org every `pull` and `run` download comes from.
-pub const HF_ORG = "beamster";
+pub const HF_ORG = download_progress.default_org;
 
 /// The published Sushi packs, each declared in its arch's `packs` slot (`src/<arch>/arch.zig`) with the memory tiers
 /// the README and docs/usage.md state; `sushi list` shows them in the arch gate's order.
@@ -132,11 +132,9 @@ pub const Resolved = struct {
     repo: []const u8,
 };
 
-/// Whether `repo` is `beamster/<repo>`.
+/// Whether `repo` is a valid `beamster/<repo>` (shared strict validator with downloads/server).
 pub fn isBeamsterRepo(repo: []const u8) bool {
-    const prefix = HF_ORG ++ "/";
-    return repo.len > prefix.len and std.ascii.startsWithIgnoreCase(repo, prefix) and
-        std.mem.indexOfScalarPos(u8, repo, prefix.len, '/') == null;
+    return download_progress.validRepo(HF_ORG, repo);
 }
 
 /// The GB of installed RAM a tier is stated in: whole GiB, rounded down (a 64 GB Mac reports ~68.7e9 bytes).
@@ -2483,8 +2481,27 @@ test "pull: only the beamster org, an alias or beamster/<repo>, before anything 
     try testing.expectError(error.NotBeamster, checkPullable("beamster-fake/pack"));
     try testing.expectError(error.NotBeamster, checkPullable("beamster/a/b"));
     try testing.expectError(error.UnknownModel, checkPullable("unlisted-pack"));
-    try testing.expect(!isBeamsterRepo("beamster/"));
-    try testing.expect(!isBeamsterRepo("beamster"));
+    for ([_][]const u8{
+        "beamster/",
+        "beamster",
+        "beamster/..",
+        "beamster/.",
+        "beamster/a..b",
+        "beamster/foo; rm -rf /",
+        "beamster/foo\nbar",
+        "beamster/foo\rbar",
+        "beamster/foo\"bar",
+        "beamster/foo'bar",
+        "beamster/foo$(id)",
+        "beamster/foo`id`",
+        "beamster/a b",
+        "beamster/a\x00",
+    }) |bad| {
+        try testing.expect(!isBeamsterRepo(bad));
+        if (std.mem.indexOfScalar(u8, bad, '/') != null) {
+            try testing.expectError(error.NotBeamster, checkPullable(bad));
+        }
+    }
 }
 
 test "pull and list reject stray arguments" {

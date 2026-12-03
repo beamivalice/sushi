@@ -160,8 +160,11 @@ fn setPort(p: u16) void {
     poller.shared.server_version.set("");
     poller.shared.props_latest.set("");
     poller.shared.props_available = false;
-    poller.shared.props_command.set("");
+    poller.shared.props_command = .none;
     poller.shared.props_url.set("");
+    poller.shared.pack_current.set("");
+    poller.shared.pack_latest.set("");
+    poller.shared.pack_repo.set("");
     poller.unlock();
     poller.storePort(p);
     invalidateOwnCache();
@@ -477,8 +480,8 @@ var g_watch: logic.Watch = .{};
 /// What was copied to the clipboard last, and when: the button and the pack item say Copied for a few seconds.
 var copied_what: enum { none, upgrade, pack } = .none;
 var copied_at_ms: i64 = 0;
-/// Set by `refresh` for the Update button's click: the brew command it copies, and whether an alert comes first.
-var button_command: Str(80) = .{};
+/// Set by `refresh` for the Update button's click: the hardcoded command it copies, and whether an alert comes first.
+var button_command: logic.UpgradeCommand = .none;
 var confirm_needed = false;
 var confirm_model: Str(96) = .{};
 var confirm_latest: Str(32) = .{};
@@ -702,7 +705,6 @@ fn refresh() void {
     var bar_b: [32]u8 = undefined;
     var srv_b: [32]u8 = undefined;
     var latest_b: [32]u8 = undefined;
-    var cmd_b: [80]u8 = undefined;
     var note_b: [poller.note_cap]u8 = undefined;
     var listings: [poller.max_listings]logic.Listing = undefined;
     var list_models: [poller.max_listings][96]u8 = undefined;
@@ -716,11 +718,14 @@ fn refresh() void {
     const loading_id = if (fresh) take(&loading_b, &sh.model_loading) else "";
     var pack_cur_b: [32]u8 = undefined;
     var pack_new_b: [32]u8 = undefined;
-    var pack_cmd_b: [96]u8 = undefined;
-    const pack_update: ?logic.PackUpdate = if (fresh and sh.pack_latest.len > 0) .{
+    var pack_repo_b: [logic.max_pack_repo]u8 = undefined;
+    const pack_repo = if (fresh) take(&pack_repo_b, &sh.pack_repo) else "";
+    var pack_cmd_b: [logic.max_pack_command]u8 = undefined;
+    const pack_cmd = logic.formatPackPullCommand(&pack_cmd_b, pack_repo);
+    const pack_update: ?logic.PackUpdate = if (fresh and sh.pack_latest.len > 0 and pack_cmd != null) .{
         .current = take(&pack_cur_b, &sh.pack_current),
         .latest = take(&pack_new_b, &sh.pack_latest),
-        .command = take(&pack_cmd_b, &sh.pack_command),
+        .repo = pack_repo,
     } else null;
     var ln: usize = 0;
     for (sh.listings[0..sh.listing_n]) |l| {
@@ -750,15 +755,15 @@ fn refresh() void {
     @memcpy(hist[0..hist_n], sh.hist[0..hist_n]);
     const bar_version = take(&bar_b, &sh.bar_version);
     const server_version = if (fresh) take(&srv_b, &sh.server_version) else "";
-    const server_command = sh.props_command.len > 0;
-    const cmd_len = sh.props_command.len;
-    @memcpy(cmd_b[0..cmd_len], sh.props_command.get());
+    const props_cmd = sh.props_command;
+    const server_command = props_cmd != .none;
+    const resolved_cmd: logic.UpgradeCommand = if (props_cmd != .none) props_cmd else if (g_sibling_brew) .brew else .none;
     var uv_base: logic.UpdateView = .{
         .bar_version = bar_version,
         .server_version = server_version,
         .latest = take(&latest_b, &sh.latest),
         .available = sh.available,
-        .command = if (g_sibling_brew and cmd_len == 0) "brew upgrade sushi" else cmd_b[0..cmd_len],
+        .command = resolved_cmd.text() orelse "",
         .note = take(&note_b, &sh.note),
         .busy = sh.busy,
         .checked = sh.manual_result,
@@ -868,7 +873,7 @@ fn refresh() void {
     uv.path = logic.updatePath(.{ .available = uv.available, .link = view.link, .server_command = server_command, .sibling_brew = g_sibling_brew });
     uv.model = model;
     uv.copied = copied_what == .upgrade and logic.copiedNow(copied_at_ms, now);
-    button_command.set(uv.command);
+    button_command = if (uv.path == .brew) resolved_cmd else .none;
     confirm_needed = logic.updateNeedsConfirm(uv);
     confirm_model.set(model);
     confirm_latest.set(uv.latest);
@@ -944,10 +949,10 @@ fn refresh() void {
     button_action = update_button.action;
     button_row.setUpdate(buttonLook(update_button));
     button_row.dropStaleHover();
-    var pcb: [128]u8 = undefined;
-    const pack_tip = if (pack_update) |u| logic.copyLabel(&pcb, u.command) else "";
+    var pcb: [logic.max_pack_command + 32]u8 = undefined;
+    const pack_tip = if (pack_update != null) if (pack_cmd) |cmd| logic.copyLabel(&pcb, cmd) else "" else "";
     const pack_copied = copied_what == .pack and logic.copiedNow(copied_at_ms, now);
-    objc.msg(void, pack_mi, "setHidden:", .{pack_update == null});
+    objc.msg(void, pack_mi, "setHidden:", .{pack_update == null or pack_cmd == null});
     setText(pack_mi, "setTitle:", if (pack_copied) "Copied Pull Command" else "Copy Pull Command");
     setText(pack_mi, "setToolTip:", pack_tip);
 
@@ -1120,8 +1125,9 @@ fn updateButtonAction(_: objc.id, _: objc.SEL, _: objc.id) callconv(.c) void {
 }
 
 fn copyUpgrade() void {
+    const c = button_command.text() orelse return;
     var z: [81]u8 = undefined;
-    const c = button_command.get();
+    if (c.len >= z.len) return;
     @memcpy(z[0..c.len], c);
     z[c.len] = 0;
     objc.copyText(@ptrCast(&z));
@@ -1130,14 +1136,17 @@ fn copyUpgrade() void {
 }
 
 fn copyPackAction(_: objc.id, _: objc.SEL, _: objc.id) callconv(.c) void {
-    var cmd: [97]u8 = undefined;
+    var repo_b: [logic.max_pack_repo]u8 = undefined;
     poller.lock();
-    const n = poller.shared.pack_command.len;
-    @memcpy(cmd[0..n], poller.shared.pack_command.get());
+    const repo = take(&repo_b, &poller.shared.pack_repo);
     poller.unlock();
-    cmd[n] = 0;
-    if (n == 0) return;
-    objc.copyText(@ptrCast(&cmd));
+    var cmd_b: [logic.max_pack_command]u8 = undefined;
+    const cmd = logic.formatPackPullCommand(&cmd_b, repo) orelse return;
+    var z: [logic.max_pack_command + 1]u8 = undefined;
+    if (cmd.len >= z.len) return;
+    @memcpy(z[0..cmd.len], cmd);
+    z[cmd.len] = 0;
+    objc.copyText(@ptrCast(&z));
     copied_what = .pack;
     copied_at_ms = io_util.nowMs(g_io);
 }

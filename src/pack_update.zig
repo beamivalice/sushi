@@ -6,6 +6,7 @@ const std = @import("std");
 const log = @import("log.zig");
 const hf_pull = @import("hf_pull.zig");
 const update = @import("update.zig");
+const download_progress = @import("download_progress.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
 
 const Allocator = std.mem.Allocator;
@@ -71,18 +72,48 @@ fn pullSpec(arena: Allocator, k: Known) ?[]const u8 {
     return std.fmt.allocPrint(arena, "{s}:{s}", .{ k.name, k.tag }) catch null;
 }
 
-fn manifestRepo(arena: Allocator, manifest_json: []const u8) ?[]const u8 {
+const ManifestRepo = union(enum) {
+    absent,
+    invalid,
+    valid: []const u8,
+};
+
+fn manifestRepo(arena: Allocator, manifest_json: []const u8) ManifestRepo {
     const Doc = struct { repo: []const u8 = "" };
-    const doc = std.json.parseFromSliceLeaky(Doc, arena, manifest_json, .{ .ignore_unknown_fields = true }) catch return null;
-    return if (doc.repo.len == 0) null else doc.repo;
+    const doc = std.json.parseFromSliceLeaky(Doc, arena, manifest_json, .{ .ignore_unknown_fields = true }) catch return .absent;
+    if (doc.repo.len == 0) return .absent;
+    if (!download_progress.validRepo(download_progress.default_org, doc.repo)) return .invalid;
+    return .{ .valid = doc.repo };
 }
 
-/// The repo a local pack folder came from: the pull manifest's `repo` when it names one, else the published pack
-/// whose repo basename the folder carries. A folder that is neither has no update check.
+fn validPullTarget(pull: []const u8) bool {
+    if (download_progress.validRepo(download_progress.default_org, pull)) return true;
+    // Otherwise an alias or alias:tag from `known` (e.g. `deepseek-v4.1-flash`, `qwen3.8-flash-next:2.75bpw`).
+    if (pull.len == 0 or pull[0] == '-' or pull[0] == '.' or pull[0] == ':' or pull[pull.len - 1] == ':') return false;
+    if (std.mem.indexOf(u8, pull, "..") != null) return false;
+    var colons: usize = 0;
+    for (pull) |c| {
+        if (c == ':') {
+            colons += 1;
+            if (colons > 1) return false;
+            continue;
+        }
+        if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') return false;
+    }
+    return true;
+}
+
+/// The repo a local pack folder came from: the pull manifest's `repo` when it names a valid `beamster/<repo>`,
+/// else (when absent) the published pack whose repo basename the folder carries. A manifest with an invalid `repo`
+/// is rejected without fallback.
 pub fn resolveTarget(arena: Allocator, known: []const Known, folder: []const u8, manifest_json: ?[]const u8) ?Target {
-    if (manifest_json) |m| if (manifestRepo(arena, m)) |repo| {
-        for (known) |k| if (std.ascii.eqlIgnoreCase(k.repo, repo)) return .{ .repo = k.repo, .pull = pullSpec(arena, k) orelse return null };
-        return .{ .repo = repo, .pull = repo };
+    if (manifest_json) |m| switch (manifestRepo(arena, m)) {
+        .valid => |repo| {
+            for (known) |k| if (std.ascii.eqlIgnoreCase(k.repo, repo)) return .{ .repo = k.repo, .pull = pullSpec(arena, k) orelse return null };
+            return .{ .repo = repo, .pull = repo };
+        },
+        .invalid => return null,
+        .absent => {},
     };
     for (known) |k| {
         if (std.ascii.eqlIgnoreCase(repoBasename(k.repo), folder)) return .{ .repo = k.repo, .pull = pullSpec(arena, k) orelse return null };
@@ -100,6 +131,8 @@ pub const Status = union(enum) {
 };
 
 pub fn decide(arena: Allocator, local: ?[]const u8, remote: ?[]const u8, target: Target) Allocator.Error!Status {
+    if (!download_progress.validRepo(download_progress.default_org, target.repo)) return .unknown;
+    if (!validPullTarget(target.pull)) return .unknown;
     const l = local orelse return .unknown;
     const r = remote orelse return .unknown;
     const order = compareRevisions(r, l) orelse return .unknown;
@@ -174,6 +207,7 @@ const fetch_timeout_s = 5;
 /// The remote `config.json` of `repo`, or null for anything but a 200 inside a few seconds: offline, a 404 and a
 /// private repo without a token all read as "no answer".
 pub fn fetchRemoteConfig(arena: Allocator, io: std.Io, repo: []const u8) ?[]const u8 {
+    if (!download_progress.validRepo(download_progress.default_org, repo)) return null;
     const url = hf_pull.hfUrl(arena, hf_pull.endpoint(), "/{s}/resolve/main/config.json", .{repo}) catch return null;
     const U = union(enum) { got: ?[]const u8, timer: std.Io.Cancelable!void };
     var buf: [2]U = undefined;
@@ -599,6 +633,70 @@ test "target: the manifest's repo wins, else the folder's name picks the publish
     try testing.expect(resolveTarget(a, &test_known, "my-copy", "{\"other\":1}") == null);
     const fallthrough = resolveTarget(a, &test_known, "Alpha-Sushi-4bpw", "not json").?;
     try testing.expectEqualStrings("alpha:4bpw", fallthrough.pull);
+}
+
+test "target and decide: malicious or non-beamster repo strings in manifest or target are rejected" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const bad_repos = [_][]const u8{
+        "beamster/foo; rm -rf /",
+        "beamster/..",
+        "beamster/.",
+        "beamster/a..b",
+        "beamster/foo\nrm -rf /",
+        "beamster/foo\rbar",
+        "beamster/foo\"bar",
+        "beamster/foo'bar",
+        "beamster/$(id)",
+        "beamster/`id`",
+        "beamster/a b",
+        "beamster/a/b",
+        "other/Pack",
+        "beamster/",
+        "plain-name",
+    };
+
+    for (bad_repos) |bad| {
+        const manifest = try std.json.Stringify.valueAlloc(a, .{ .repo = bad }, .{});
+        // Rejected both for unknown folders and even when folder basename matches a known pack.
+        try testing.expect(resolveTarget(a, &test_known, "my-copy", manifest) == null);
+        try testing.expect(resolveTarget(a, &test_known, "Alpha-Sushi-4bpw", manifest) == null);
+        // `decide` refuses to format a pull command for an invalid repo.
+        try testing.expect((try decide(a, "1.0", "2.0", .{ .repo = bad, .pull = bad })) == .unknown);
+        try testing.expect((try decide(a, "1.0", "2.0", .{ .repo = bad, .pull = "beta" })) == .unknown);
+    }
+
+    for ([_][]const u8{
+        "beamster/foo; rm -rf /",
+        "beamster/..",
+        "beamster/.",
+        "beamster/a..b",
+        "beamster/foo\nrm -rf /",
+        "beamster/foo\rbar",
+        "beamster/foo\"bar",
+        "beamster/foo'bar",
+        "beamster/$(id)",
+        "beamster/`id`",
+        "beamster/a b",
+        "beamster/a/b",
+        "other/Pack",
+        "beamster/",
+        "-flag",
+        "alpha:4bpw;id",
+        "alpha::4bpw",
+        "",
+    }) |bad_pull| {
+        try testing.expect((try decide(a, "1.0", "2.0", .{ .repo = "beamster/Valid-Pack", .pull = bad_pull })) == .unknown);
+    }
+
+    // Valid beamster/<repo> packs and aliases continue to work.
+    const valid = resolveTarget(a, &test_known, "my-copy", "{\"repo\":\"beamster/Valid-Pack_1.0\"}").?;
+    try testing.expectEqualStrings("beamster/Valid-Pack_1.0", valid.repo);
+    try testing.expectEqualStrings("beamster/Valid-Pack_1.0", valid.pull);
+    const up = try decide(a, "1.0", "2.0", valid);
+    try testing.expectEqualStrings("sushi pull beamster/Valid-Pack_1.0", up.available.command);
 }
 
 test "decide: only a higher remote claims an update; a missing side claims nothing" {

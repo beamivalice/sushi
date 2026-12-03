@@ -67,7 +67,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) noreturn {
         } },
         .{ .name = "pack-update", .sparkline = true, .in = .{
             .link = .up, .port = 12345, .model = deep, .mem_mb = 49971, .bar_version = "1.5.0",
-            .pack_update = .{ .current = "1.0", .latest = "2.0", .command = "sushi pull example-pack" },
+            .pack_update = .{ .current = "1.0", .latest = "2.0", .repo = "beamster/Example-Pack-Sushi-2bpw" },
             .last = 90, .last_prefill = 5843.6, .gpu_mhz = 1195, .gpu_pct = 62,
         } },
     };

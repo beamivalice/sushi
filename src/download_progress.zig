@@ -18,11 +18,16 @@ pub const Phase = enum {
     }
 };
 
-/// `<org>/<name>` with a name of `[A-Za-z0-9._-]` that is not `.` or `..`: it becomes a folder under the models root.
+pub const default_org = "beamster";
+
+/// `<org>/<name>` with a name of `[A-Za-z0-9._-]` that is not `.` or `..` (and contains no `..`): it becomes a
+/// folder under the models root and a `sushi pull` target.
 pub fn validRepo(org: []const u8, repo: []const u8) bool {
+    if (org.len == 0) return false;
     if (repo.len <= org.len + 1 or !std.ascii.startsWithIgnoreCase(repo, org) or repo[org.len] != '/') return false;
     const name = repo[org.len + 1 ..];
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    if (std.mem.indexOf(u8, name, "..") != null) return false;
     for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') return false;
     return true;
 }
@@ -159,8 +164,28 @@ const testing = std.testing;
 
 test "downloads: a repo name is one plain folder under the org" {
     for ([_][]const u8{ "beamster/Qwen3.8-Flash-Next-Sushi-2bpw", "Beamster/a_b.c-d" }) |r| try testing.expect(validRepo("beamster", r));
-    for ([_][]const u8{ "beamster/..", "beamster/.", "beamster/", "beamster/a/b", "beamster/a b", "other/x", "beamsterx/y", "beamster/a\x00" }) |r|
+    for ([_][]const u8{
+        "beamster/..",
+        "beamster/.",
+        "beamster/a..b",
+        "beamster/",
+        "beamster",
+        "beamster/a/b",
+        "beamster/a b",
+        "other/x",
+        "beamsterx/y",
+        "beamster/a\x00",
+        "beamster/foo; rm -rf /",
+        "beamster/foo\nbar",
+        "beamster/foo\rbar",
+        "beamster/foo\"bar",
+        "beamster/foo'bar",
+        "beamster/$(id)",
+        "beamster/`id`",
+        "beamster/foo|cat",
+    }) |r|
         try testing.expect(!validRepo("beamster", r));
+    try testing.expect(!validRepo("", "/anything"));
 }
 
 test "org listing: only the org's public Sushi repos, in the API's order" {
