@@ -268,7 +268,7 @@ pub const Grammar = struct {
             .in_string => |st| st,
             else => return null,
         };
-        if (s.lex.phase != .content or s.lex.utf8_cont != 0) return null;
+        if (s.lex.phase != .content or s.lex.utf8_cont != 0 or s.high) return null;
         const max = frame.schema.str_max_len orelse return std.math.maxInt(u32);
         return max -| s.chars;
     }

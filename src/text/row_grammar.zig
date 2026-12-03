@@ -552,3 +552,48 @@ test "R5C-05: row_grammar must not dead-end (grammar.dead) at MAX_STACK on requi
     try testing.expect(!mask[key_c]);
     try testing.expect(mask[key_meta]);
 }
+
+test "R5C-10: stringBodyRoom returns null after high surrogate so token_mask forbids plain bytes and closing quote" {
+    const a = testing.allocator;
+    const eos: u32 = 1;
+    const tok_prefix: u32 = 2; // {"s":"\uD83D
+    const tok_plain: u32 = 3; // a
+    const tok_quote: u32 = 4; // "
+    const tok_bs: u32 = 5; // \
+    const tok_low: u32 = 6; // \uDE00
+    const tok_close: u32 = 7; // "}
+    const words = [_]?[]const u8{ null, null, "{\"s\":\"\\uD83D", "a", "\"", "\\", "\\uDE00", "\"}" };
+
+    var tb = try token_mask.TokenBytes.init(std.heap.ArenaAllocator.init(a), &words, eos);
+    defer tb.deinit();
+
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        a,
+        "{\"type\":\"object\",\"properties\":{\"s\":{\"type\":\"string\"}},\"required\":[\"s\"],\"additionalProperties\":false}",
+        .{},
+    );
+    defer parsed.deinit();
+    var schema = try json_schema.parse(a, parsed.value);
+    defer schema.deinit();
+    var grammar = try json_grammar.Grammar.init(a, &schema);
+    defer grammar.deinit();
+    var pstate: rp.State = .{ .phase = .json_body };
+    const v: View = .{ .grammar = &grammar, .token_bytes = &tb, .proto = null, .pstate = &pstate, .eos_ids = &.{eos} };
+
+    _ = try advance(v, tok_prefix);
+    try testing.expect(!grammar.dead);
+    try testing.expectEqual(@as(?u32, null), grammar.stringBodyRoom());
+
+    var mask: [words.len]bool = undefined;
+    try testing.expectEqual(Mask.masked, try maskFor(v, &mask));
+    try testing.expect(!mask[tok_plain]);
+    try testing.expect(!mask[tok_quote]);
+    try testing.expect(mask[tok_bs]);
+    try testing.expect(mask[tok_low]);
+
+    _ = try advance(v, tok_low);
+    _ = try advance(v, tok_close);
+    try testing.expect(!grammar.dead);
+    try testing.expect(grammar.isComplete());
+}
