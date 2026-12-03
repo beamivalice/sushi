@@ -2649,7 +2649,137 @@ pub const Engine = struct {
         }
     }
 
-    /// Tears down all aliased slabs and tail lease references before `core.arenaRelease()` unmaps the arena.
+    /// Migrates all aliased layers back onto owned pool slabs before a co-resident load grows the shared wide arena,
+    /// preserving warm slab contents (when not borrowed) or refilling saved experts (when the tail lease was held)
+    /// and leaving every migrated layer live (`aliased = false`, `borrowed = false`).
+    /// Atomic against staging/allocation failures: if allocating owned slabs or cache banks fails, zero layers are mutated.
+    pub fn unaliasToOwnedPools(self: *Engine) !void {
+        var any_aliased = false;
+        for (self.layers) |*layer| if (layer.aliased) {
+            any_aliased = true;
+            break;
+        };
+        if (!any_aliased) {
+            if (core.arenaLeaseHeld()) try core.arenaReturnLease();
+            return;
+        }
+        try core.arenaReturnLease();
+        self.drainPendingReaders();
+        _ = mlx.mlx_synchronize(self.s);
+
+        const Entry = struct {
+            layer_index: u16,
+            slabs: []SlabOperand,
+            bank: Ragged,
+            was_borrowed: bool,
+        };
+        var entries: std.ArrayList(Entry) = .empty;
+        var committed = false;
+        defer {
+            if (!committed) {
+                for (entries.items) |*entry| {
+                    entry.bank.deinit();
+                    for (entry.slabs) |*operand| operand.destroy(self.allocator, self.s);
+                    self.allocator.free(entry.slabs);
+                }
+            }
+            entries.deinit(self.allocator);
+        }
+
+        for (self.layers, 0..) |*layer, li| {
+            if (!layer.aliased) continue;
+            self.prefetchWait(@intCast(li));
+            const gl = layer.grouped orelse continue;
+            try entries.ensureUnusedCapacity(self.allocator, 1);
+            const new_slabs = try slabs_mod.createGroupedSlabs(self.allocator, gl, gl.slots[0..gl.groups.count], gl.cache_slots, self.s, null);
+            errdefer {
+                for (new_slabs) |*operand| operand.destroy(self.allocator, self.s);
+                self.allocator.free(new_slabs);
+            }
+            const new_bank = try gl.makeCacheBank(self.s, new_slabs);
+            entries.appendAssumeCapacity(.{
+                .layer_index = @intCast(li),
+                .slabs = new_slabs,
+                .bank = new_bank,
+                .was_borrowed = layer.borrowed,
+            });
+        }
+
+        // Infallibly swap all aliased layers to their newly allocated owned pools so no reference to the arena tail remains.
+        for (entries.items) |entry| {
+            const layer = &self.layers[entry.layer_index];
+            const gl = layer.grouped.?;
+            if (!entry.was_borrowed and layer.slabs.len == quant.component_count) {
+                for (layer.slabs, entry.slabs) |old, new| {
+                    if (!old.present or !new.present) continue;
+                    const ob = (old.slab orelse continue).bytes;
+                    const nb = (new.slab orelse continue).bytes;
+                    const copy_len = @min(ob.len, nb.len);
+                    @memcpy(nb[0..copy_len], ob[0..copy_len]);
+                }
+            }
+            gl.cache_ragged.deinit();
+            for (layer.slabs) |*operand| operand.destroy(self.allocator, self.s);
+            if (layer.slabs.len != 0) self.allocator.free(layer.slabs);
+            if (layer.alias_slices.len != 0) self.allocator.free(layer.alias_slices);
+            layer.alias_slices = &.{};
+            layer.slabs = entry.slabs;
+            gl.cache_ragged = entry.bank;
+            layer.aliased = false;
+            layer.borrowed = false;
+            layer.spec_dirty = true;
+            if (!entry.was_borrowed and layer.saved.len != 0) {
+                self.allocator.free(layer.saved);
+                layer.saved = &.{};
+            }
+        }
+        for (self.layers) |*layer| {
+            if (!layer.aliased) continue;
+            if (layer.alias_slices.len != 0) self.allocator.free(layer.alias_slices);
+            layer.alias_slices = &.{};
+            if (layer.saved.len != 0) {
+                self.allocator.free(layer.saved);
+                layer.saved = &.{};
+            }
+            layer.aliased = false;
+            layer.borrowed = false;
+        }
+        committed = true;
+
+        // Refill layers whose tail lease was held when unaliasing began (best-effort warm restore onto live owned pools).
+        for (entries.items) |entry| {
+            if (!entry.was_borrowed) continue;
+            const layer = &self.layers[entry.layer_index];
+            if (layer.saved.len != 0) {
+                const stats = layer.stats;
+                defer layer.stats = stats;
+                if (self.prepareHost(entry.layer_index, layer.saved)) |prepared_val| {
+                    var prepared = prepared_val;
+                    prepared.deinit();
+                } else |e| {
+                    log.warn("[expert-stream] layer {d} warm refill after unaliasToOwnedPools failed ({s}); experts will load on demand\n", .{ entry.layer_index, @errorName(e) });
+                }
+                self.allocator.free(layer.saved);
+                layer.saved = &.{};
+            }
+            if (self.plan.resident) {
+                self.buildResidentMap(entry.layer_index) catch |e| {
+                    log.warn("[expert-stream] layer {d} resident map rebuild after unaliasToOwnedPools failed ({s})\n", .{ entry.layer_index, @errorName(e) });
+                };
+            }
+        }
+        self.publishBorrowable();
+        if (self.plan.resident) blk: {
+            for (self.layers) |*other| if (other.borrowed) break :blk;
+            self.drainPendingReaders();
+            _ = mlx.mlx_synchronize(self.s);
+            self.dropUnion();
+            self.publishBorrowable();
+        }
+    }
+
+    /// Tears down all aliased slabs and tail lease references before `core.arenaRelease()` unmaps the arena on unload.
+    /// Leaves torn-down layers with dropped slabs and `borrowed = true`; use `unaliasToOwnedPools()` for live unaliasing.
     pub fn releaseAliasedLayers(self: *Engine) void {
         core.arenaReturnLease() catch {};
         self.drainPendingReaders();
@@ -5025,6 +5155,158 @@ test "expert stream acquireAliasLease leaves zero layers borrowed or wiped on ar
         if (!failing.has_induced_failure) break;
     }
     try t.expect(k > 0);
+}
+
+test "expert stream unaliasToOwnedPools migrates warm and borrowed aliased layers back to live owned pools with atomic rollback" {
+    const t = std.testing;
+    const plan_bytes = blk: {
+        var probe: OneSlotPools = undefined;
+        try probe.open(t.allocator);
+        defer probe.close();
+        break :blk probe.eng.aliasPlan(1, null).total_bytes;
+    };
+    const tail_bytes: u64 = io_mod.pageRoundUp(plan_bytes);
+
+    // 1. Warm unleased migration + makeCacheBank failure rollback: warm slab contents stay intact, aliased=false, borrowed=false.
+    {
+        const tail_raw = try std.posix.mmap(
+            null,
+            @intCast(tail_bytes),
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+        defer std.posix.munmap(tail_raw);
+        const tail: []align(io_mod.align_bytes) u8 = @alignCast(tail_raw);
+
+        var fx: OneSlotPools = undefined;
+        try fx.open(t.allocator);
+        defer fx.close();
+        const eng = &fx.eng;
+        try t.expectEqual(@as(usize, 2), try eng.installAliasedLayers(1, tail));
+
+        // Failure in makeCacheBank mid-way leaves BOTH layers aliased and warm.
+        for ([_]usize{ 0, 1 }) |fail_after| {
+            slabs_mod.alias_bank_fail_after_for_test = fail_after;
+            defer slabs_mod.alias_bank_fail_after_for_test = null;
+            try t.expectError(error.AliasCacheBankFailed, eng.unaliasToOwnedPools());
+            for ([_]u16{ 1, 2 }) |li| {
+                try t.expect(eng.layers[li].aliased);
+                try t.expect(!eng.layers[li].borrowed);
+            }
+            try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+        }
+
+        // Successful warm migration moves slabs off `tail` onto owned pools with zero SSD loss.
+        try eng.unaliasToOwnedPools();
+        for ([_]u16{ 1, 2 }) |li| {
+            try t.expect(!eng.layers[li].aliased);
+            try t.expect(!eng.layers[li].borrowed);
+            try t.expectEqual(@as(usize, 0), eng.layers[li].alias_slices.len);
+            try t.expectEqual(@as(usize, quant.component_count), eng.layers[li].slabs.len);
+            var dry = try eng.prepareDry(li, &.{0}, false);
+            dry.deinit();
+        }
+        // Overwriting the old `tail` must not affect the migrated owned slabs.
+        @memset(tail, 0xCC);
+        try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+    }
+
+    // 2. Borrowed (tail-leased) migration over a real static arena tail: returns lease, rebuilds owned slabs,
+    //    refills saved experts, clears borrowed=false so prepareDry() and serving continue cleanly.
+    {
+        try mlx.requireGpu();
+        try core.sync();
+        if (core.arenaLayout() == null) {
+            const page: u64 = @max(std.heap.pageSize(), std.heap.page_size_max);
+            try core.arenaFor(.{ .g = page + tail_bytes, .h = page, .replicas = 2, .alignment = 256, .keep = page });
+            defer core.arenaRelease() catch {};
+            const tail = try core.arenaBindTail();
+            var tail_bound = true;
+            defer if (tail_bound) core.arenaUnbindTail();
+
+            var fx: OneSlotPools = undefined;
+            try fx.open(t.allocator);
+            defer {
+                fx.eng.releaseAliasedLayers();
+                fx.close();
+            }
+            const eng = &fx.eng;
+            try t.expectEqual(@as(usize, 2), try eng.installAliasedLayers(1, tail));
+            try eng.acquireAliasLease();
+            try t.expect(core.arenaLeaseHeld());
+            for ([_]u16{ 1, 2 }) |li| {
+                try t.expect(eng.layers[li].borrowed);
+                try t.expectError(error.ExpertDryBorrowed, eng.prepareDry(li, &.{0}, false));
+            }
+            // Simulate wide forward overwriting the leased tail.
+            @memset(tail, 0xEE);
+
+            try eng.unaliasToOwnedPools();
+            core.arenaUnbindTail();
+            tail_bound = false;
+            try t.expect(!core.arenaLeaseHeld());
+            for ([_]u16{ 1, 2 }) |li| {
+                try t.expect(!eng.layers[li].aliased);
+                try t.expect(!eng.layers[li].borrowed);
+                try t.expectEqual(@as(usize, 0), eng.layers[li].saved.len);
+                var dry = try eng.prepareDry(li, &.{0}, false);
+                dry.deinit();
+            }
+            try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+        }
+    }
+
+    // 3. OOM sweep across every allocation in unaliasToOwnedPools: zero layers mutated on failure, zero leaks.
+    {
+        const tail_raw = try std.posix.mmap(
+            null,
+            @intCast(tail_bytes),
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+        defer std.posix.munmap(tail_raw);
+        const tail: []align(io_mod.align_bytes) u8 = @alignCast(tail_raw);
+
+        var failing = std.testing.FailingAllocator.init(t.allocator, .{});
+        var fx: OneSlotPools = undefined;
+        try fx.open(failing.allocator());
+        defer {
+            fx.eng.releaseAliasedLayers();
+            fx.close();
+        }
+        const eng = &fx.eng;
+        try t.expectEqual(@as(usize, 2), try eng.installAliasedLayers(1, tail));
+
+        var k: usize = 0;
+        while (true) : (k += 1) {
+            failing.has_induced_failure = false;
+            failing.resize_fail_index = failing.resize_index;
+            failing.fail_index = failing.alloc_index + k;
+            const res = eng.unaliasToOwnedPools();
+            failing.fail_index = std.math.maxInt(usize);
+            failing.resize_fail_index = std.math.maxInt(usize);
+            if (res) |_| {
+                for ([_]u16{ 1, 2 }) |li| {
+                    try t.expect(!eng.layers[li].aliased);
+                    try t.expect(!eng.layers[li].borrowed);
+                }
+                try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+                break;
+            } else |_| {
+                for ([_]u16{ 1, 2 }) |li| {
+                    try t.expect(eng.layers[li].aliased);
+                    try t.expect(!eng.layers[li].borrowed);
+                }
+                try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+            }
+            if (!failing.has_induced_failure) break;
+        }
+        try t.expect(k > 0);
+    }
 }
 
 test "expert stream probeReadRate on a warmed cache never restores stale metadata over overwritten slabs" {
