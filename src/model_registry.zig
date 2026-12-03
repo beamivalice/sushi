@@ -599,7 +599,7 @@ fn isLedgerEntry(entry: *const LoadedModel) bool {
 fn ledgerUnseenOf(entry: *const LoadedModel) u64 {
     const config = entry.config orelse return 0;
     const l = config.static_ledger orelse return 0;
-    return l.postCedeUnseen();
+    return l.cedeSnapshot().postCedeUnseenFor(entry.bytes_resident);
 }
 
 /// Snapshot of a single entry, returned by `ModelRegistry.snapshot` for
@@ -1833,7 +1833,7 @@ pub const ModelRegistry = struct {
                 if (entry.state == .ready) {
                     if (entry.config) |cfg| if (cfg.static_ledger) |l| {
                         const cs = l.cedeSnapshot();
-                        post_cede_unseen = cs.post_cede_unseen;
+                        post_cede_unseen = cs.postCedeUnseenFor(entry.bytes_resident);
                         cedable_now = cs.cedable_now;
                         cedable_after_parked = cs.cedable_after_parked;
                         ledger_budget = cs.budget;
@@ -5372,4 +5372,38 @@ test "R4M-10: newFolderIdLocked normalizes repeated slashes cleanly when basenam
 
     const e2 = try reg.registerLaunchFolder(p2_dup_slash);
     try testing.expectEqualStrings("org2/model", e2.id);
+}
+
+test "R5B-03: planEvictionsLocked counts full static-ledger floor when l.seen exceeds bytes_resident" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // Explicit 100-unit cap (`--max-resident-mem`).
+    // Donor A has resident weight bytes = 50, l.seen = 60 (+10 D97 arena + static pool from holdWhole),
+    // and sealed non-cedable floor = 65 (post_cede_limit = 65).
+    // Incoming Model B needs 40. True post-cede need is 65 + 40 = 105 > 100, so Donor A must be evicted.
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 10, 100, null);
+    defer reg.deinit();
+    reg.mem_cap_binds_alone = true;
+
+    const donor_a = try LedgerStub.make(reg, "donor_a", 50, 95);
+    defer donor_a.release();
+    try donor_a.ledger.reserve(.weights, 10, null);
+    donor_a.ledger.holdWhole(60);
+    donor_a.ledger.sealFloor(60, 131_072, 131_072, 65);
+    donor_a.ledger.publish();
+
+    try testing.expectEqual(@as(u64, 65), donor_a.ledger.cedeSnapshot().post_cede_limit);
+    try testing.expectEqual(@as(u64, 15), ledgerUnseenOf(donor_a.entry));
+
+    const incoming_b = try reg.registerStub("incoming_b", "/tmp/incoming_b", 40);
+    reg.mutex.lockUncancelable(io);
+    defer reg.mutex.unlock(io);
+    try testing.expect(reg.tryBeginLoadLocked(incoming_b));
+    reg.reserveLoadWithLedgerLocked(incoming_b, 40, true);
+    defer reg.markUnloadedLocked(incoming_b);
+
+    var buf: [8]*LoadedModel = undefined;
+    const evict_n = reg.planEvictionsLocked(incoming_b.id, &buf);
+    try testing.expectEqual(@as(?usize, 1), evict_n);
+    try testing.expectEqualStrings("donor_a", buf[0].id);
+    reg.unmarkEvictingLocked(buf[0]);
 }

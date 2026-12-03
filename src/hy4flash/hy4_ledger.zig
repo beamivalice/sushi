@@ -9,6 +9,7 @@ const bills = @import("../bills.zig");
 const bills_policy = @import("../bills_policy.zig");
 const bills_ledger = @import("../bills_ledger.zig");
 const bills_server_state = @import("../server_state.zig");
+const prefix_cache_mod = @import("../prefix_cache.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_kv = @import("hy4_kv.zig");
 const pool_class = @import("../tensor/pool_class.zig");
@@ -146,7 +147,7 @@ pub fn logitsBytes(c: *const hy4_config.Config, joined: u64) u64 {
 pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
-    if (stride == 0 or bills_policy.ramTierOn(config) or bills_policy.diskBytesFor(config) == 0) return 0;
+    if (stride == 0 or !prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config))) return 0;
     return bills_server_state.disk_writer_permit_bytes;
 }
 

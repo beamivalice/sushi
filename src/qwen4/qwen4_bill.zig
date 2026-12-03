@@ -19,6 +19,7 @@ const qwen4_gdn = @import("qwen4_gdn.zig");
 const ledger = @import("../ledger.zig");
 const kv_cache = @import("../kv_cache.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
+const prefix_cache_mod = @import("../prefix_cache.zig");
 const mtp_mod = @import("../mtp.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 
@@ -124,7 +125,7 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
     const per_cp = config.ssmCheckpointBytes() +| loop_extra.linear *| (conv_bytes +| state_bytes);
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
-    const disk_on = stride > 0 and bills_policy.diskTierOn(config) and !bills_policy.ramTierOn(config);
+    const disk_on = stride > 0 and prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
     const copy_cap: u64 = if (disk_on) bills_server_state.disk_writer_permit_bytes else 0;
     // With a disk tier, `ssmCheckpointCap` caps prefill retention to `SSM_RESIDENT_MAX - 1`, so peak simultaneous
     // checkpoints (pre-thin or with 1 thought point during decode) is `SSM_RESIDENT_MAX`, never `SSM_RESIDENT_MAX + 1`.

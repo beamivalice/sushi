@@ -3319,3 +3319,24 @@ test "qwen4_bill: ssm_checkpoint_max=0 (unlimited) bills stride-scaled checkpoin
     try t.expect(sat.fixed > 0);
     try t.expect(sat.per_token > 0);
 }
+
+test "R5B-04a: qwen4 ledgerTerms keeps copy_cap and persist_from when RAM and SSD prefix tiers are both active" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const t = std.testing;
+    const qb = @import("qwen4_bill.zig");
+    const prefix_cache_mod = @import("../prefix_cache.zig");
+
+    var cfg = coolerFlashNext();
+    cfg.prefix_cache.stamped = true;
+    cfg.prefix_cache.plan = .{
+        .disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .default },
+        .ram = .{ .enabled = true, .bytes = 4 << 30, .source = .model_key },
+    };
+    try t.expect(bills_policy.diskTierOn(&cfg));
+    try t.expect(bills_policy.ramTierOn(&cfg));
+    try t.expect(prefix_cache_mod.ssdFirstActive(&cfg, true, true));
+
+    const terms = qb.ledgerTerms(&cfg, 8, 4096).?;
+    try t.expectEqual(launch_state.disk_writer_permit_bytes, terms.copy_cap);
+    try t.expectEqual(@as(u64, kv_disk_cache.MIN_PERSIST_TOKENS), terms.persist_from);
+}

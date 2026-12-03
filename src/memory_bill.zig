@@ -1039,6 +1039,9 @@ fn planWeightsAndExperts(
     } else {
         // Non-streaming (resident dense or resident MoE when no budget flag forces streaming).
         const split = try catalogResidentSplit(allocator, catalog, config, null, vision_on, mtp_on);
+        config.expert_resident = true;
+        config.stream_mtp_head = mtp_on;
+        arch_config.adoptPlan(config);
         report.resident_experts = true;
         report.weights_mtp_bytes = split.mtp;
         report.weights_vision_bytes = split.vision;

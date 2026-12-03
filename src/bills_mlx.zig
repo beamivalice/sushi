@@ -697,9 +697,9 @@ pub fn attnLayersPerEvalWindow(config: *const model_mod.ModelConfig, window: u32
     const n: u64 = config.num_hidden_layers;
     const w: u64 = window;
     if (w == 0 or n == 0) return 0;
-    if (w >= n) return config.attnCacheLayerCount();
     const total = config.kvPerTokenLayerCount();
     if (total == 0) return 0;
+    if (w >= n) return total;
     if (config.swaRingTokens() == 0) {
         const p: u64 = config.full_attention_interval;
         if (p == 0) return @intCast(@min(w, total));
@@ -1966,4 +1966,30 @@ test "R4M-11c: attnLayersPerEvalWindow and isLinearLayer handle maxInt(u32) with
     if (sw_cfg.swaRingTokens() > 0) {
         try testing.expectEqual(@as(u32, 2), attnLayersPerEvalWindow(&sw_cfg, 4));
     }
+}
+
+test "R5B-05: attnLayersPerEvalWindow returns kvPerTokenLayerCount when window >= num_hidden_layers" {
+    if (comptime !@hasField(@import("arch/registry.zig").Tag, "mimo2")) return error.SkipZigTest;
+    // Ringed SWA model with 4 layers (1 global + 3 sliding) and window = 4 (MOE_EVAL_EVERY_N_LAYERS).
+    var cfg = model_mod.ModelConfig{
+        .model_type = "mimo_v2",
+        .num_hidden_layers = 4,
+        .num_key_value_heads = 4,
+        .head_dim = 128,
+        .has_sliding_window = true,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 4,
+        .has_explicit_layer_types = true,
+    };
+    cfg.layer_is_global[3] = true;
+    try testing.expect(cfg.swaRingTokens() > 0);
+    try testing.expectEqual(@as(u32, 1), cfg.kvPerTokenLayerCount());
+    try testing.expectEqual(@as(u32, 4), cfg.attnCacheLayerCount());
+
+    const got_win = attnLayersPerEvalWindow(&cfg, 4);
+    const kv_per_tok = cfg.kvBytesPerToken();
+    const kv_total = @as(u64, 4096) * kv_per_tok;
+    const got_old = oldBuffersInEvalWindow(&cfg, 4096, 4096, kv_per_tok);
+    try testing.expectEqual(@as(u32, 1), got_win);
+    try testing.expect(got_old <= kv_total);
 }

@@ -760,7 +760,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         );
     }
 
-    const bytes_resident: u64 = if (params.config.expert_streaming)
+    var bytes_resident: u64 = if (params.config.expert_streaming)
         bills_policy.expertStreamingGateBytes(
             streaming_resident_bytes.?,
             params.config.expert_cache_bytes,
@@ -775,6 +775,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             params.config.num_hidden_layers,
             params.config.hidden_size,
         );
+    if (params.config.static_ledger) |l| {
+        bytes_resident = @max(bytes_resident, l.seenBytes());
+    }
 
     sch.registry.mutex.lockUncancelable(sch.io);
     sch.registry.markReadyLocked(entry, bytes_resident);
