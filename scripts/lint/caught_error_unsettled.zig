@@ -37,6 +37,7 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
 }
 
 fn onFile(file: []const u8) bool {
+    if (std.mem.startsWith(u8, file, "src/scheduler/")) return true;
     for (files) |f| if (std.mem.eql(u8, file, f)) return true;
     return false;
 }
