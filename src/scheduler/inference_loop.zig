@@ -119,11 +119,14 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
             } else {
                 // Startup load runs before the wait loop can acquire.
                 sleep_inhibit.setActive(true);
+                sch.beginModelLoad();
                 if (Deps.doLoadOnInferenceThread(sch, params)) |_| {
+                    sch.syncModelRuntime();
                     log.info("Model ready (loaded on inference thread).\n", .{});
                     Deps.signalStarted(sch);
                     if (Deps.runTpFollowerIfNeeded(params.entry.handle)) return;
                 } else |err| {
+                    sch.syncModelRuntime();
                     Deps.recordLoadError(sch, @errorName(err));
                     sch.registry.mutex.lockUncancelable(sch.io);
                     sch.registry.markErrorLocked(params.entry, @errorName(err));
@@ -175,10 +178,16 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 }
                 const AdminHandlers = struct {
                     fn runLoad(raw: *anyopaque, req: *LoadRequest) bool {
-                        return Deps.runLoadRequest(@ptrCast(@alignCast(raw)), req);
+                        const s: *Scheduler = @ptrCast(@alignCast(raw));
+                        s.beginModelLoad();
+                        const ok = Deps.runLoadRequest(s, req);
+                        s.syncModelRuntime();
+                        return ok;
                     }
                     fn runUnload(raw: *anyopaque, req: *UnloadRequest) void {
-                        Deps.runUnloadRequest(@ptrCast(@alignCast(raw)), req);
+                        const s: *Scheduler = @ptrCast(@alignCast(raw));
+                        Deps.runUnloadRequest(s, req);
+                        s.onModelUnloaded(req.entry);
                     }
                     fn runClear(raw: *anyopaque, req: *prefix_cache_admin.ClearRequest) void {
                         Deps.runPrefixClear(@ptrCast(@alignCast(raw)), req);
@@ -201,7 +210,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 }
                 if (worked or admin_res.unloaded) warm_ticks = 0;
                 worked = false;
-                if (admin_res.unloaded) sch.budget_revise_sw = io_util.Stopwatch.init(sch.io);
+                if (admin_res.unloaded) sch.model_runtime.armBudgetRevise(sch.io);
 
                 // 1. Wait for work, then admit: the admitted slots join `prefilling`.
                 var n_prefill: usize = 0;
@@ -266,8 +275,8 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 }
                 n_prefill = Deps.admitPending(sch);
 
-                if (sch.budget_revise_sw) |sw| {
-                    if (sw.read() > BUDGET_REVISE_WINDOW_NS) sch.budget_revise_sw = null;
+                if (sch.model_runtime.budget_revise_sw) |sw| {
+                    if (sw.read() > BUDGET_REVISE_WINDOW_NS) sch.model_runtime.clearBudgetRevise();
                     if (n_prefill > 0) Deps.reviseHotCacheBudgets(sch);
                 }
 

@@ -70,7 +70,9 @@ pub const prefill_driver = @import("scheduler/prefill_driver.zig");
 pub const prefix_ops = @import("scheduler/prefix_ops.zig");
 pub const queue_ops_mod = @import("scheduler/queue_ops.zig");
 const services_mod = @import("scheduler/services.zig");
+pub const slot_exit = @import("scheduler/slot_exit.zig");
 pub const slot_mod = @import("scheduler/slot.zig");
+pub const test_harness_mod = @import("scheduler/test_harness.zig");
 pub const token_sink = @import("scheduler/token_sink.zig");
 const vision_queue = @import("vision_queue.zig");
 const model_load = @import("model_load.zig");
@@ -93,15 +95,11 @@ pub const PrefillProgress = slot_mod.PrefillProgress;
 pub const CancelReason = slot_mod.CancelReason;
 pub const CheckpointPlan = services_mod.CheckpointPlan;
 pub const Services = services_mod.Services;
+pub const ModelRuntime = model_lifecycle_mod.ModelRuntime;
 
 const default_spec_hooks: services_mod.SpecHooks = .{
     .resume_after_forced = spec_dispatch.resumeAfterForced,
     .observe_plain_tick = spec_dispatch.observePlainTick,
-};
-
-const SlotTestCtx = struct {
-    var cache: KVCache = .{ .entries = &.{}, .step = 0, .allocator = std.heap.page_allocator, .config = .dense };
-    var offset: usize = 0;
 };
 
 const SlotDeps = struct {
@@ -222,19 +220,8 @@ const SlotDeps = struct {
         vision_queue.freeVisionArray(ve);
     }
 
-    pub fn testEmptyCache(allocator: std.mem.Allocator) trunk.KVCache {
-        return .{ .entries = &.{}, .step = 0, .allocator = allocator, .config = .dense };
-    }
-
-    pub fn testDefaultForwardCtx() model_handle.ForwardCtx {
-        return .{
-            .cache = &SlotTestCtx.cache,
-            .moe_seq_offset = &SlotTestCtx.offset,
-            .ssm_entries = null,
-            .vision_embeddings = null,
-            .capture_hidden = null,
-        };
-    }
+    pub const testEmptyCache = test_harness_mod.testEmptyCache;
+    pub const testDefaultForwardCtx = test_harness_mod.testDefaultForwardCtx;
 };
 
 pub const SubmitParams = slot_mod.SubmitParamsFor(SlotDeps);
@@ -722,7 +709,7 @@ fn Scheduler_hasActiveDecoders(sch: *Scheduler) bool {
 
 pub fn finalizeSlotOnce(sch: *Scheduler, slot: *Slot, mode: FinalizeMode) void {
     const sv = slotPrefixView(slot);
-    prefix_ops.finalizeSlotOnce(sch.prefixHost(), &sv, mode, null);
+    slot_exit.finalizeSlotOnce(sch.prefixHost(), &sv, mode, null);
 }
 
 /// A session row with `request_id` 0 is a cached entry, not a request, so live ids start at 1.
@@ -910,6 +897,13 @@ const DecodeTickDeps = struct {
 };
 const decode_tick_ops = decode_tick_mod.DecodeTickFor(DecodeTickDeps);
 
+const TestHarnessDeps = struct {
+    pub const Scheduler = self_mod.Scheduler;
+    pub const first_request_id = self_mod.first_request_id;
+    pub const default_spec_hooks = self_mod.default_spec_hooks;
+};
+const test_harness_ops = test_harness_mod.TestHarnessFor(TestHarnessDeps);
+
 /// Cohesive startup-load synchronization and error-reporting state embedded on `Scheduler`.
 pub const StartupState = struct {
     started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -935,11 +929,14 @@ pub const Scheduler = struct {
     io: std.Io,
 
     // ── Plan 05 — multi-model state. Source of truth for model fields is
-    //    `current_model` (a borrowed *LoadedModel owned by the registry).
+    //    `current_model` (a borrowed *LoadedModel owned by the registry), with
+    //    `model_runtime` owning the atomic load/unload/reload lifecycle reset.
     registry: *ModelRegistry,
     /// The model loaded last, the only per-model state the scheduler keeps: every view of a model derives from it
     /// (`hotPrefixCache`, `currentDflash`), so none outlives the model.
     current_model: ?*LoadedModel,
+    /// Active loaded-model runtime mount (drafter state, load generation, post-unload budget-revise window).
+    model_runtime: model_lifecycle_mod.ModelRuntime = .{},
 
     drafter_block_size: u32,
     kv_quant: ?trunk.KVQuantConfig,
@@ -963,9 +960,6 @@ pub const Scheduler = struct {
     no_drafter: bool,
     drafter_dir: []const u8,
     primary_model_dir: []const u8,
-
-    // ── Borrowed refs (CPU-only state owned by the LoadedModel). ──
-    drafter_path: []const u8,
 
     /// KV + recurrent state the live slots own beyond what the hot caches bill, and the state the current model keeps
     /// between requests, once per tick (`/props`).
@@ -994,9 +988,6 @@ pub const Scheduler = struct {
     cached_sessions: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined,
     cached_session_count: usize = 0,
 
-    /// Set on unload: the OS hands freed pages back lazily, so the budget revise repeats
-    /// before each prefill batch while this is armed and settles as the ceiling recovers.
-    budget_revise_sw: ?io_util.Stopwatch = null,
     /// Moves whenever the loop ran something that is no request's own decode (`ranOther`): a decode clock that spans
     /// a move has no sample (`sched_policy.EpochClock`). Inference thread only.
     work_epoch: u64 = 0,
@@ -1078,6 +1069,7 @@ pub const Scheduler = struct {
     startup: StartupState,
 
     pub const GaugeState = queue_ops_mod.GaugeState;
+    pub const ModelRuntime = model_lifecycle_mod.ModelRuntime;
     pub const UnloadedIdle = model_lifecycle_mod.UnloadedIdle;
 
     /// `UNLOAD_DRAIN_MS`, which a test shortens.
@@ -1112,6 +1104,7 @@ pub const Scheduler = struct {
             .io = io,
             .registry = params.registry,
             .current_model = null,
+            .model_runtime = .{},
             .drafter_block_size = 0,
             .kv_quant = params.kv_quant,
             .ctx_size_flag = params.ctx_size,
@@ -1128,7 +1121,6 @@ pub const Scheduler = struct {
             .no_drafter = params.no_drafter,
             .drafter_dir = params.drafter_dir,
             .primary_model_dir = params.model_dir,
-            .drafter_path = params.drafter_dir,
             .max_concurrent = cap,
             .force_batched = force_batched,
             .queue_mu = .init,
@@ -1216,6 +1208,71 @@ pub const Scheduler = struct {
         return model.dflash;
     }
 
+    /// Clears transient per-load staging fields before a startup or cold load so a model
+    /// without a drafter never inherits a prior load's stale `drafter_block_size`.
+    pub fn beginModelLoad(self: *Scheduler) void {
+        self.drafter_block_size = 0;
+    }
+
+    /// Synchronizes `model_runtime` and top-level mirrors (`current_model`, `drafter_block_size`)
+    /// after a startup or cold load finishes (whether it succeeded or rolled back).
+    pub fn syncModelRuntime(self: *Scheduler) void {
+        if (self.current_model) |entry| {
+            self.model_runtime.mount(entry);
+            self.drafter_block_size = entry.drafter_block_size;
+            return;
+        }
+        self.resetActiveModelFields();
+    }
+
+    /// Reconciles per-model runtime state after `entry` has been unloaded on the inference thread.
+    pub fn onModelUnloaded(self: *Scheduler, entry: *LoadedModel) void {
+        if (self.current_model == null or self.current_model == entry or self.model_runtime.entry == entry) {
+            self.model_runtime.reset();
+            self.current_model = null;
+            self.drafter_block_size = 0;
+        }
+        self.model_runtime.armBudgetRevise(self.io);
+        self.clearResidentCountersIfEmpty();
+    }
+
+    /// Atomically resets every per-loaded-model field on `Scheduler` back to its unloaded baseline.
+    pub fn resetModelRuntime(self: *Scheduler) void {
+        self.model_runtime.reset();
+        self.current_model = null;
+        self.drafter_block_size = 0;
+        self.live_unflushed.store(false, .release);
+        self.resident_live_kv_bytes.store(0, .monotonic);
+    }
+
+    /// Unloads every `.ready`/`.evicting` entry in the registry and resets all per-model runtime state.
+    pub fn deinitLoadedModels(self: *Scheduler) void {
+        self.model_runtime.deinit(self.registry, self.io);
+        self.current_model = null;
+        self.drafter_block_size = 0;
+        self.live_unflushed.store(false, .release);
+        self.resident_live_kv_bytes.store(0, .monotonic);
+    }
+
+    fn resetActiveModelFields(self: *Scheduler) void {
+        const sw = self.model_runtime.budget_revise_sw;
+        self.model_runtime.reset();
+        self.model_runtime.budget_revise_sw = sw;
+        self.current_model = null;
+        self.drafter_block_size = 0;
+        self.clearResidentCountersIfEmpty();
+    }
+
+    fn clearResidentCountersIfEmpty(self: *Scheduler) void {
+        self.registry.mutex.lockUncancelable(self.io);
+        const remaining = self.registry.countLoadedLocked();
+        self.registry.mutex.unlock(self.io);
+        if (remaining == 0) {
+            self.live_unflushed.store(false, .release);
+            self.resident_live_kv_bytes.store(0, .monotonic);
+        }
+    }
+
     pub fn releaseStartupPin(self: *Scheduler) void {
         const entry = self.startup.pin orelse return;
         self.startup.pin = null;
@@ -1247,20 +1304,8 @@ pub const Scheduler = struct {
         self.failQueuedWaiters();
         self.admin.deinit(self.allocator);
 
-        // Plan 05: release mlx pieces for every .ready/.evicting entry in the registry.
-        {
-            self.registry.mutex.lockUncancelable(self.io);
-            defer self.registry.mutex.unlock(self.io);
-            var it = self.registry.entries.valueIterator();
-            while (it.next()) |entry_ptr| {
-                const entry = entry_ptr.*;
-                if (entry.state == .ready or entry.state == .evicting) {
-                    entry.unloadResident();
-                    self.registry.finalizeEvictionLocked(entry);
-                }
-            }
-        }
-        self.current_model = null;
+        // Plan 05: release mlx pieces for every .ready/.evicting entry in the registry and reset runtime state.
+        self.deinitLoadedModels();
         if (self.startup.load_error_name) |n| self.allocator.free(n);
 
         self.allocator.destroy(self);
@@ -1540,103 +1585,10 @@ pub const Scheduler = struct {
         return decode_tick_ops.batchVerdict(slot);
     }
 
-    pub fn initForTest(io: std.Io, allocator: std.mem.Allocator) Scheduler {
-        return .{
-            .allocator = allocator,
-            .io = io,
-            .registry = testSchedulerRegistry(io),
-            .current_model = null,
-            .drafter_block_size = 0,
-            .kv_quant = null,
-            .ctx_size_flag = 0,
-            .prefix_cache_mem_resolver = null,
-            .prefix_cache_disk_resolver = null,
-            .memory_budget_tenths = 0,
-            .ssd_budget_bytes = 0,
-            .expert_cache_fit_resolver = null,
-            .ssm_checkpoint_stride = 0,
-            .ssm_checkpoint_max = 0,
-            .mtp = null,
-            .mtp_head_kv_quant = false,
-            .mtp_depth = 0,
-            .no_drafter = false,
-            .drafter_dir = "",
-            .primary_model_dir = "",
-            .drafter_path = "",
-            .resident_live_kv_bytes = std.atomic.Value(u64).init(0),
-            .live_sessions = @splat(metrics_mod.Session.init("", .prefill, 0, 0, 0, 0)),
-            .live_session_count = 0,
-            .live_unflushed = std.atomic.Value(bool).init(false),
-            .req_seq = .init(first_request_id),
-            .cached_sessions = @splat(metrics_mod.Session.init("", .prefill, 0, 0, 0, 0)),
-            .cached_session_count = 0,
-            .budget_revise_sw = null,
-            .digest_mu = .init,
-            .max_concurrent = 1,
-            .force_batched = false,
-            .queue_mu = .init,
-            .queue_cond = .init,
-            .pending = .empty,
-            .decoding = .empty,
-            .admin = .{},
-            .tiers_declined = std.atomic.Value(u32).init(0),
-            .rearm = .{
-                .forced = std.atomic.Value(bool).init(false),
-                .sw = io_util.Stopwatch.init(io),
-                .wait_ns = 0,
-            },
-            .cleanup_head = null,
-            .cleanup_tail = null,
-            .pass_cond = .init,
-            .pass_waiters = std.atomic.Value(u32).init(0),
-            .abandoned = null,
-            .orphan_vision = @splat(.{}),
-            .orphan_vision_n = 0,
-            .prefilling = .empty,
-            .live_hold = .{},
-            .metrics = null,
-            .inflight_prefill_tokens = std.atomic.Value(u64).init(0),
-            .inflight_prefill_expected = std.atomic.Value(u64).init(0),
-            .in_flight = 0,
-            .queue_cap = 1,
-            .submit_cond = .init,
-            .inference_thread = null,
-            .test_on_cooler = null,
-            .test_skip_warm = false,
-            .budget_revise_gen = std.atomic.Value(u64).init(0),
-            .shutdown = std.atomic.Value(bool).init(false),
-            .draining = false,
-            .startup = .{},
-            .services = .{ .spec = default_spec_hooks },
-            .end_turn_for_test = null,
-            .cancel_after_chunks_for_test = null,
-        };
-    }
+    pub const initForTest = if (builtin.is_test) test_harness_ops.initForTest else @compileError("Scheduler.initForTest is test-only");
 };
 
-fn testSchedulerRegistry(io: std.Io) *ModelRegistry {
-    const One = struct {
-        var registry: ?*ModelRegistry = null;
-    };
-    if (One.registry == null) One.registry = ModelRegistry.init(std.heap.page_allocator, io, null, 1, 0, null) catch unreachable;
-    return One.registry.?;
-}
-
-pub fn testSlotModel() *LoadedModel {
-    const One = struct {
-        var model: LoadedModel = undefined;
-        var ready: bool = false;
-    };
-    if (!One.ready) {
-        One.model.id = "";
-        One.model.path = "";
-        One.model.config = null;
-        One.model.handle = null;
-        One.model.prefix_cache = null;
-        One.ready = true;
-    }
-    return &One.model;
-}
+pub const testSlotModel = test_harness_mod.testSlotModel;
 
 const ThreadCtx = inference_loop_ops.ThreadCtx;
 
@@ -1727,7 +1679,7 @@ pub fn postPrefillTerminal(sch: *Scheduler, slot: *Slot) bool {
 
 pub fn postPrefillTerminalWith(sch: *Scheduler, slot: *Slot, commit: *const fn (*Scheduler, *Slot) void) bool {
     const sv = slotPrefixView(slot);
-    return prefix_ops.postPrefillTerminalWith(sch.prefixHost(), &sv, wrapCommitHook(commit));
+    return slot_exit.postPrefillTerminalWith(sch.prefixHost(), &sv, wrapCommitHook(commit));
 }
 
 pub fn cullDecoding(sch: *Scheduler) void {
@@ -1735,7 +1687,7 @@ pub fn cullDecoding(sch: *Scheduler) void {
 }
 
 pub fn cullDecodingWith(sch: *Scheduler, commit: *const fn (*Scheduler, *Slot) void) void {
-    prefix_ops.cullDecodingWith(sch.cullTarget(), wrapCommitHook(commit));
+    slot_exit.cullDecodingWith(sch.cullTarget(), wrapCommitHook(commit));
 }
 
 pub const drainSlots = queue_ops.drainSlots;
@@ -1744,22 +1696,22 @@ const evictFailedSsmGroupSlotsWith = queue_ops.evictFailedSsmGroupSlotsWith;
 
 pub fn cleanupSlot(sch: *Scheduler, s: *Slot) void {
     const sv = slotPrefixView(s);
-    prefix_ops.cleanupSlot(sch.prefixHost(), &sv);
+    slot_exit.cleanupSlot(sch.prefixHost(), &sv);
 }
 
 pub fn commitCancelledAtCleanup(sch: *Scheduler, s: *Slot, commit: *const fn (*Scheduler, *Slot) void) void {
     const sv = slotPrefixView(s);
-    prefix_ops.commitCancelledAtCleanup(sch.prefixHost(), &sv, wrapCommitHook(commit));
+    slot_exit.commitCancelledAtCleanup(sch.prefixHost(), &sv, wrapCommitHook(commit));
 }
 
 pub fn releaseRequestState(slot: *Slot, why: []const u8) void {
     const sv = slotPrefixView(slot);
-    prefix_ops.releaseRequestState(&sv, why, &prefix_hooks);
+    slot_exit.releaseRequestState(&sv, why, &prefix_hooks);
 }
 
 pub fn releaseNativeStateWith(slot: *Slot, reason: []const u8) void {
     const sv = slotPrefixView(slot);
-    prefix_ops.finalizeSlotWithoutCommitOnce(&sv, reason, &prefix_hooks);
+    slot_exit.finalizeSlotWithoutCommitOnce(&sv, reason, &prefix_hooks);
 }
 
 pub fn releaseNativeState(slot: *Slot) void {
@@ -1873,23 +1825,10 @@ const batchEntryStops = decode_tick_mod.batchEntryStops;
 const serialFallback = decode_tick_ops.serialFallback;
 const runBatchedDecodeTickInner = decode_tick_ops.runBatchedDecodeTickInner;
 
-pub var queue_test_prompt: [4096]u32 = undefined;
-
-pub const expectError = @import("test_expect.zig").expectError;
-
-pub fn expectOutcomes(m: *const metrics_mod.Metrics, success: u64, cancelled: u64, failed: u64, rejected: u64) !void {
-    try std.testing.expectEqual(success, m.requests_success_total.load());
-    try std.testing.expectEqual(cancelled, m.requests_cancelled_total.load());
-    try std.testing.expectEqual(failed, m.requests_failed_total.load());
-    try std.testing.expectEqual(rejected, m.requests_rejected_total.load());
-}
-
-pub fn submitTestScheduler(allocator: std.mem.Allocator, queue_cap: u32) Scheduler {
-    var sch = Scheduler.initForTest(std.testing.io, allocator);
-    sch.kv_quant = .dense;
-    sch.queue_cap = queue_cap;
-    return sch;
-}
+pub const queue_test_prompt: *[4096]u32 = &test_harness_mod.queue_test_prompt;
+pub const expectError = test_harness_mod.expectError;
+pub const expectOutcomes = test_harness_mod.expectOutcomes;
+pub const submitTestScheduler = test_harness_ops.submitTestScheduler;
 
 const self_mod = @This();
 

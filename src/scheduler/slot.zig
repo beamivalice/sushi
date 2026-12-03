@@ -298,14 +298,22 @@ pub const Facts = struct {
 
 /// Options governing one `finalizeSlotOnce` / `runFinalizeOnce` invocation.
 pub const FinalizeMode = struct {
-    /// Close any active `SlotPrefill` driver before commit/release/phase transition.
+    /// Stage 1 (`commitOrSpill`): close any active `SlotPrefill` driver before commit/release/phase transition.
     close_prefill: bool = true,
-    /// Commit prefix state at most once (`slot.prefix_committed`), strictly before release.
+    /// Stage 1 (`commitOrSpill`): commit prefix state at most once (`slot.prefix_committed`), strictly before release.
     commit: bool = false,
-    /// Release native request state, prefix-cache checkout, and ledger reservation at most once.
+    /// Stage 1 (`commitOrSpill`): flush pending SSD prefix writes and sync parked ledger after commit.
+    flush_disk_on_commit: bool = false,
+    /// Stage 2 (`recordOutcome`): emit cancelled-slot spec stats and arch meters before release.
+    record_cancelled_spec: bool = false,
+    /// Stage 2 (`recordOutcome`): emit cleanup-path spec stats on errored slots before release.
+    record_cleanup_spec: bool = false,
+    /// Stage 3 (`recycleSlot`): release native request state, prefix-cache checkout, and ledger reservation at most once.
     release: bool = true,
     release_reason: []const u8 = "slot release",
-    /// Transition `slot.exec_phase` to `.terminated` once teardown steps complete.
+    /// Stage 3 (`recycleSlot`): reset arch tables before release, then close request config state and publish reserved bytes.
+    cleanup_model_state: bool = false,
+    /// Stage 3 (`recycleSlot`): transition `slot.exec_phase` to `.terminated` once teardown steps complete.
     terminate_phase: bool = true,
 };
 
@@ -319,33 +327,41 @@ pub const FinalizeOps = struct {
     end_turn: ?*const fn (slot: *anyopaque) void = null,
     close_prefill: ?*const fn (slot: *anyopaque) void = null,
     commit: ?*const fn (sch: ?*anyopaque, slot: *anyopaque) void = null,
+    flush_disk: ?*const fn (sch: ?*anyopaque, slot: *anyopaque) void = null,
+    record_outcome: ?*const fn (sch: ?*anyopaque, slot: *anyopaque) void = null,
+    before_release: ?*const fn (sch: ?*anyopaque, slot: *anyopaque) void = null,
     release: *const fn (slot: *anyopaque, reason: []const u8) void,
+    after_release: ?*const fn (sch: ?*anyopaque, slot: *anyopaque) void = null,
     enter_terminated: ?*const fn (slot: *anyopaque) void = null,
 };
 
-/// Unified idempotent slot finalization core shared by production `prefix_ops.finalizeSlotOnce`
-/// and host-tier unit tests. Enforces strict ordering:
-///   1. Acquire engine turn (`ops.begin_turn`, if provided)
-///   2. Close active `SlotPrefill` driver (`ops.close_prefill`) if requested
-///   3. Prefix commit at most once (`ops.prefix_committed`), strictly BEFORE release
-///   4. Request/checkout/ledger state release at most once (`ops.state_released`)
-///   5. Phase transition to `.terminated` (preserving deferred-commit state)
+/// Unified idempotent 3-stage slot exit core shared by production `slot_exit.finalizeSlotOnce`
+/// and host-tier unit tests. Enforces strict stage ordering under the model's engine turn:
+///   1. `commitOrSpill`: close active `SlotPrefill` -> prefix commit at most once (`prefix_committed`) -> optional disk flush
+///   2. `recordOutcome`: record spec/finish/error outcome accounting while slot state is still intact
+///   3. `recycleSlot`: pre-release table reset -> request/checkout/ledger release at most once (`state_released`) -> post-release model close/publish -> `.terminated` phase transition
 pub fn runFinalizeOnce(ops: FinalizeOps, mode: FinalizeMode) void {
     if (ops.begin_turn) |begin| begin(ops.slot);
     defer if (ops.end_turn) |end| end(ops.slot);
 
+    // Stage 1: commitOrSpill
     if (mode.close_prefill) if (ops.close_prefill) |close| close(ops.slot);
-
     if (mode.commit and !ops.prefix_committed.*) {
         ops.prefix_committed.* = true;
         if (ops.commit) |commit| commit(ops.sch, ops.slot);
     }
+    if (mode.flush_disk_on_commit) if (ops.flush_disk) |flush| flush(ops.sch, ops.slot);
 
+    // Stage 2: recordOutcome
+    if (ops.record_outcome) |record| record(ops.sch, ops.slot);
+
+    // Stage 3: recycleSlot
+    if (mode.cleanup_model_state) if (ops.before_release) |before| before(ops.sch, ops.slot);
     if (mode.release and !ops.state_released.*) {
         ops.state_released.* = true;
         ops.release(ops.slot, mode.release_reason);
     }
-
+    if (mode.cleanup_model_state) if (ops.after_release) |after| after(ops.sch, ops.slot);
     if (mode.terminate_phase) if (ops.enter_terminated) |term| term(ops.slot);
 }
 
@@ -527,7 +543,7 @@ pub fn SlotFor(comptime Deps: type) type {
         cancelled: std.atomic.Value(bool),
         /// Server shutdown ended this slot: readers observe `.err`, never `.done`.
         shutdown_cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        cancel_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(CancelReason.none)),
+        cancel_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(CancelReason.none)),
         /// Set once the connection thread detaches via `Scheduler.complete`.
         detached: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         /// Set by conn thread when a request stop sequence matched before calling cancel.
@@ -668,7 +684,7 @@ pub fn SlotFor(comptime Deps: type) type {
                 .loop_trim_start = null,
                 .cancelled = std.atomic.Value(bool).init(false),
                 .shutdown_cancelled = std.atomic.Value(bool).init(false),
-                .cancel_reason = std.atomic.Value(u8).init(@intFromEnum(CancelReason.none)),
+                .cancel_reason = std.atomic.Value(u8).init(@backingInt(CancelReason.none)),
                 .detached = std.atomic.Value(bool).init(false),
                 .prompt_tokens = 0,
                 .completion_tokens = 0,
@@ -1268,13 +1284,13 @@ pub fn SlotFor(comptime Deps: type) type {
         /// later `.client_cancel` while allowing escalation `.client_cancel -> .stop_sequence` or `.shutdown`.
         pub fn recordCancelReason(self: *Self, reason: CancelReason) void {
             if (reason == .none) return;
-            const target = @intFromEnum(reason);
+            const target = @backingInt(reason);
             while (true) {
                 const cur = self.cancel_reason.load(.acquire);
                 if (cur == target) return;
-                if (cur != @intFromEnum(CancelReason.none) and
+                if (cur != @backingInt(CancelReason.none) and
                     reason != .shutdown and
-                    !(cur == @intFromEnum(CancelReason.client_cancel) and reason == .stop_sequence))
+                    !(cur == @backingInt(CancelReason.client_cancel) and reason == .stop_sequence))
                 {
                     return;
                 }
@@ -1285,9 +1301,9 @@ pub fn SlotFor(comptime Deps: type) type {
         pub fn cancelReason(self: *const Self) CancelReason {
             if (self.shutdown_cancelled.load(.acquire)) return .shutdown;
             const recorded: CancelReason = switch (self.cancel_reason.load(.acquire)) {
-                @intFromEnum(CancelReason.client_cancel) => .client_cancel,
-                @intFromEnum(CancelReason.stop_sequence) => .stop_sequence,
-                @intFromEnum(CancelReason.shutdown) => .shutdown,
+                @backingInt(CancelReason.client_cancel) => .client_cancel,
+                @backingInt(CancelReason.stop_sequence) => .stop_sequence,
+                @backingInt(CancelReason.shutdown) => .shutdown,
                 else => .none,
             };
             if (recorded != .none) return recorded;
@@ -1387,7 +1403,7 @@ pub fn SlotFor(comptime Deps: type) type {
                 .constraint_payload = .{},
                 .cancelled = std.atomic.Value(bool).init(false),
                 .shutdown_cancelled = std.atomic.Value(bool).init(false),
-                .cancel_reason = std.atomic.Value(u8).init(@intFromEnum(CancelReason.none)),
+                .cancel_reason = std.atomic.Value(u8).init(@backingInt(CancelReason.none)),
                 .detached = std.atomic.Value(bool).init(false),
                 .prefix_committed = false,
                 .state_released = false,

@@ -1,5 +1,6 @@
-//! Scheduler prefix-cache commit, write-through, restore bookkeeping, cull/cleanup
-//! orchestration, and unified idempotent slot finalization (`finalizeSlotOnce`).
+//! Scheduler prefix-cache commit, write-through, and restore bookkeeping.
+//! Slot exit orchestration (`commitOrSpill -> recordOutcome -> recycleSlot`,
+//! `finalizeSlotOnce`, `cullDecodingWith`, `cleanupSlot`) lives in `slot_exit.zig`.
 //!
 //! Kept strictly acyclic under `src/scheduler/`: never imports `../scheduler.zig`,
 //! `../server.zig`, or architecture modules. Consumes concrete slot/host view structs
@@ -569,235 +570,6 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
     _ = finish_st;
 }
 
-/// The end of a request's native state, the one sequence of every path that ends one: its prefix-cache checkout is
-/// released (so an entry it held counts as parked and evictable), its state is freed or parked on the model, and its
-/// reservation gives way to what the model now parks (`requestEnded`, or `syncParked` if a checkout/state moved without
-/// a live ledger reservation). The bill reads the parked bytes after the state moved, never before. A no-op second call
-/// on an already-ended slot changes no ledger line.
-pub fn releaseRequestState(slot: *const PrefixSlot, why: []const u8, hooks: *const PrefixHooks) void {
-    const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
-    defer turn.end();
-    if (slot.legacy_gen.*) |*g| g.dropPending();
-    slot.cache.releaseSharedViews();
-    const released_checkout = if (slot.model.prefix_cache) |*hc| hc.releaseCheckoutMoved(@intFromPtr(slot.raw), why) else false;
-    slot.restored_entry.* = 0;
-    slot.restored_whole.* = false;
-    const state_before = slot.requestResidentBytes();
-    hooks.release_state(slot.raw);
-    const state_after = slot.requestResidentBytes();
-    const had_ledger = slot.hasLedger();
-    hooks.request_ended(slot.raw);
-    if (!had_ledger and (released_checkout or state_before != state_after)) hooks.sync_parked(slot.model);
-}
-
-/// Idempotently releases request/checkout/ledger state at most once per slot (`slot.state_released`), inside
-/// the model's engine turn. Used directly by error/retry paths that do not hold a `Scheduler`.
-pub fn releaseStateOnce(slot: *const PrefixSlot, reason: []const u8, hooks: *const PrefixHooks) void {
-    const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
-    defer turn.end();
-    if (slot.state_released.*) return;
-    slot.state_released.* = true;
-    releaseRequestState(slot, reason, hooks);
-}
-
-const FinalizeBridge = struct {
-    host: ?PrefixHost,
-    hooks: *const PrefixHooks,
-    slot: *const PrefixSlot,
-    custom_commit: ?CommitHook,
-
-    fn closePrefill(raw: *anyopaque) void {
-        const b: *const @This() = @ptrCast(@alignCast(raw));
-        if (b.hooks.close_prefill) |f| f(b.slot.raw);
-    }
-    fn commit(_: ?*anyopaque, raw: *anyopaque) void {
-        const b: *const @This() = @ptrCast(@alignCast(raw));
-        const host = b.host orelse return;
-        if (b.custom_commit) |cb| {
-            cb.invoke(host.raw, b.slot.raw);
-        } else {
-            commitSlotIfApplicable(host, b.slot);
-        }
-    }
-    fn release(raw: *anyopaque, why: []const u8) void {
-        const b: *const @This() = @ptrCast(@alignCast(raw));
-        releaseRequestState(b.slot, why, b.hooks);
-    }
-    fn enterTerminated(raw: *anyopaque) void {
-        const b: *const @This() = @ptrCast(@alignCast(raw));
-        b.slot.enterTerminated();
-    }
-};
-
-/// Unified idempotent slot finalizer for paths without a `Scheduler` handle (e.g. `failPrefill`,
-/// `releaseNativeState`): closes any active `SlotPrefill`, releases request/checkout/ledger state
-/// once, and transitions `exec_phase` to `.terminated`. Never commits prefix state.
-pub fn finalizeSlotWithoutCommitOnce(slot: *const PrefixSlot, reason: []const u8, hooks: *const PrefixHooks) void {
-    const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
-    defer turn.end();
-    var bridge: FinalizeBridge = .{
-        .host = null,
-        .hooks = hooks,
-        .slot = slot,
-        .custom_commit = null,
-    };
-    slot_mod.runFinalizeOnce(.{
-        .slot = &bridge,
-        .prefix_committed = slot.prefix_committed,
-        .state_released = slot.state_released,
-        .close_prefill = FinalizeBridge.closePrefill,
-        .commit = null,
-        .release = FinalizeBridge.release,
-        .enter_terminated = FinalizeBridge.enterTerminated,
-    }, .{
-        .close_prefill = true,
-        .commit = false,
-        .release = true,
-        .release_reason = reason,
-        .terminate_phase = true,
-    });
-}
-
-/// Unified idempotent finalizer for every slot termination path (`finishSlot`, `postPrefillTerminalWith`,
-/// `cullDecodingWith`, `commitCancelledAtCleanup`, `cleanupSlot`). Delegates to `slot.runFinalizeOnce`,
-/// enforcing `closePrefill -> commit -> release -> enterTerminated` ordering under the model's engine
-/// turn and latching `prefix_committed` and `state_released` independently so each runs at most once.
-pub fn finalizeSlotOnce(
-    host: PrefixHost,
-    slot: *const PrefixSlot,
-    mode: FinalizeMode,
-    custom_commit: ?CommitHook,
-) void {
-    const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
-    defer turn.end();
-    var bridge: FinalizeBridge = .{
-        .host = host,
-        .hooks = host.hooks,
-        .slot = slot,
-        .custom_commit = custom_commit,
-    };
-    slot_mod.runFinalizeOnce(.{
-        .slot = &bridge,
-        .prefix_committed = slot.prefix_committed,
-        .state_released = slot.state_released,
-        .close_prefill = FinalizeBridge.closePrefill,
-        .commit = FinalizeBridge.commit,
-        .release = FinalizeBridge.release,
-        .enter_terminated = FinalizeBridge.enterTerminated,
-    }, mode);
-}
-
-/// A cancelled decode-phase slot commits at the cull when its state is not the slot's own, or is reset right after
-/// (`sched.commitsAtCull`), or its model runs on the static ledger (so `static_bill.requestEnded` observes the
-/// committed prefix-cache entry before releasing the slot's reservation).
-pub fn commitsAtCull(slot: *const PrefixSlot, hooks: *const PrefixHooks) bool {
-    if (!sched_policy.cancelOpen(slot.isCancelled(), slot.finished.*, slot.error_code.* != null)) return false;
-    if (slot.model.config) |c| if (c.static_ledger != null) return true;
-    return hooks.commits_at_cull(slot.raw);
-}
-
-/// A slot cancelled as its prefill ends joins neither `decoding` nor the cleanup queue until its connection completes
-/// it, so the next exclusive request may take the state first: it commits here (when `commitsAtCull`), before the
-/// release, as a cull does.
-pub fn postPrefillTerminalWith(
-    host: PrefixHost,
-    slot: *const PrefixSlot,
-    commit: CommitHook,
-) bool {
-    if (slot.state.* == .errored) return true;
-    if (!slot.isCancelled()) return false;
-    finalizeSlotOnce(
-        host,
-        slot,
-        .{
-            .commit = commitsAtCull(slot, host.hooks),
-            .release = true,
-            .release_reason = "slot release",
-        },
-        commit,
-    );
-    return true;
-}
-
-/// Drops finished/errored/detached/cancelled slots from `decoding`, settling any deferred finish and committing
-/// cancelled slots whose native state is shared or ledger-billed before releasing their request state.
-pub fn cullDecodingWith(
-    target: CullTarget,
-    commit: CommitHook,
-) void {
-    const host = target.host;
-    var dropped: std.ArrayList(*anyopaque) = .empty;
-    defer dropped.deinit(host.allocator);
-    target.collect_droppable(host.raw, &dropped, host.allocator);
-    defer target.leave_pass_batch(host.raw, dropped.items);
-
-    for (dropped.items) |raw_s| {
-        const s = target.view_slot(raw_s);
-        const turn = arch_handle.turnFor(s.model.handle, s.model.config);
-        defer turn.end();
-        if (s.takeDeferredFinish()) |df| {
-            if (df.error_name) |name| {
-                s.markError(name);
-                finalizeSlotOnce(host, &s, .{ .commit = false, .release = true, .release_reason = "slot release" }, null);
-            } else if (s.error_code.* != null) {
-                finalizeSlotOnce(host, &s, .{ .commit = false, .release = true, .release_reason = "slot release" }, null);
-            } else if (s.isCancelled()) {
-                finalizeSlotOnce(host, &s, .{ .commit = commitsAtCull(&s, host.hooks), .release = true, .release_reason = "slot release" }, commit);
-            } else {
-                host.hooks.finish_slot(host.raw, s.raw, df.reason);
-            }
-            continue;
-        }
-        finalizeSlotOnce(host, &s, .{ .commit = commitsAtCull(&s, host.hooks), .release = true, .release_reason = "slot release" }, commit);
-    }
-    if (dropped.items.len > 0) {
-        host.queue_mu.lockUncancelable(host.io);
-        host.hooks.publish_live_kv_residency(host.raw);
-        host.queue_mu.unlock(host.io);
-        host.hooks.ran_other(host.raw);
-    }
-}
-
-pub fn commitCancelledAtCleanup(
-    host: PrefixHost,
-    slot: *const PrefixSlot,
-    commit: CommitHook,
-) void {
-    finalizeSlotOnce(host, slot, .{ .commit = true, .release = false }, commit);
-}
-
-/// Inference-thread cleanup step for one completed slot before `deinit`.
-/// Applies any deferred hosted error before checking commit eligibility, commits a genuine
-/// unfinished cancellation if not already committed at cull, flushes pending disk writes, and
-/// idempotently releases request/ledger state.
-pub fn cleanupSlot(host: PrefixHost, s: *const PrefixSlot) void {
-    const turn = arch_handle.turnFor(s.model.handle, s.model.config);
-    defer turn.end();
-    if (s.takeDeferredFinish()) |df| {
-        if (df.error_name) |name| s.markError(name);
-    }
-    if (s.isCancelled() and !s.finished.* and s.error_code.* == null) {
-        if (s.legacy_gen.*) |*g| {
-            host.hooks.finish_spec(s.raw, g);
-            g.logArchMeters();
-        }
-        finalizeSlotOnce(host, s, .{ .commit = true, .release = false }, null);
-        if (s.model.prefix_cache) |*hc| {
-            if (s.model.handle) |h| {
-                const flushed = hc.disk_dirty;
-                hc.flushPendingDisk(arch_handle.stream(h));
-                if (flushed) host.hooks.sync_parked(s.model);
-            }
-        }
-        mlx.settleHandled("[disk-cache] a cancelled request's flush");
-    }
-    host.hooks.finish_spec_at_cleanup(s.raw);
-    if (s.model.handle) |h| host.hooks.reset_tables(arch_handle.trunk(h));
-    finalizeSlotOnce(host, s, .{ .commit = false, .release = true, .release_reason = "slot cleanup" }, null);
-    if (s.model.config) |c| host.hooks.close_request(c);
-    host.hooks.publish_model_reserved(host.raw, s.model);
-}
-
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -937,100 +709,15 @@ const StubSlot = struct {
     }
 };
 
-const StubSch = struct {
-    allocator: std.mem.Allocator = testing.allocator,
-    io: std.Io = testing.io,
-    queue_mu: std.Io.Mutex = .init,
-    decoding: std.ArrayList(*StubSlot) = .empty,
-    joined_resets: usize = 0,
-    leave_pass_calls: usize = 0,
-
-    fn host(self: *@This()) PrefixHost {
-        return .{
-            .raw = self,
-            .allocator = self.allocator,
-            .io = self.io,
-            .queue_mu = &self.queue_mu,
-            .hooks = &stub_hooks,
-        };
-    }
-
-    fn cullTarget(self: *@This()) CullTarget {
-        return .{
-            .host = self.host(),
-            .collect_droppable = collectDroppable,
-            .leave_pass_batch = leavePassBatch,
-            .view_slot = StubSlot.viewOpaque,
-        };
-    }
-
-    fn collectDroppable(raw: *anyopaque, out: *std.ArrayList(*anyopaque), allocator: std.mem.Allocator) void {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        self.queue_mu.lockUncancelable(self.io);
-        defer self.queue_mu.unlock(self.io);
-        var i: usize = 0;
-        while (i < self.decoding.items.len) {
-            const s = self.decoding.items[i];
-            const drop = !s.joinsTick();
-            if (drop and if (out.append(allocator, s)) true else |_| false) {
-                _ = self.decoding.orderedRemove(i);
-                _ = s.in_pass.fetchAdd(1, .seq_cst);
-            } else i += 1;
-        }
-        if (self.decoding.items.len == 0) self.joined_resets += 1;
-    }
-
-    fn leavePassBatch(raw: *anyopaque, slots: []const *anyopaque) void {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        for (slots) |rs| {
-            const s: *StubSlot = @ptrCast(@alignCast(rs));
-            _ = s.in_pass.fetchSub(1, .seq_cst);
-            self.leave_pass_calls += 1;
-        }
-    }
-};
-
 const StubOpsState = struct {
-    var commits: usize = 0;
-    var release_state_calls: usize = 0;
-    var request_ended_calls: usize = 0;
-    var sync_parked_calls: usize = 0;
     var write_through_calls: usize = 0;
     var write_through_handled: bool = false;
     var write_through_last_len: usize = 0;
-    var commits_at_cull_val: bool = false;
-    var publish_hot_calls: usize = 0;
-    var finish_slot_calls: usize = 0;
-    var finish_spec_calls: usize = 0;
-    var reset_tables_calls: usize = 0;
-    var close_request_calls: usize = 0;
-    var publish_reserved_calls: usize = 0;
-    var events: [16]u8 = undefined;
-    var events_len: usize = 0;
 
     fn reset() void {
-        commits = 0;
-        release_state_calls = 0;
-        request_ended_calls = 0;
-        sync_parked_calls = 0;
         write_through_calls = 0;
         write_through_handled = false;
         write_through_last_len = 0;
-        commits_at_cull_val = false;
-        publish_hot_calls = 0;
-        finish_slot_calls = 0;
-        finish_spec_calls = 0;
-        reset_tables_calls = 0;
-        close_request_calls = 0;
-        publish_reserved_calls = 0;
-        events_len = 0;
-    }
-
-    fn pushEvent(ch: u8) void {
-        if (events_len < events.len) {
-            events[events_len] = ch;
-            events_len += 1;
-        }
     }
 };
 
@@ -1050,67 +737,11 @@ const StubOps = struct {
         entry_id.* = 42;
         return StubOpsState.write_through_handled;
     }
-    fn commitsAtCull(_: *anyopaque) bool {
-        return StubOpsState.commits_at_cull_val;
-    }
-    fn releaseState(raw: *anyopaque) void {
-        const slot: *StubSlot = @ptrCast(@alignCast(raw));
-        StubOpsState.release_state_calls += 1;
-        StubOpsState.pushEvent('R');
-        slot.request_bytes = 0;
-    }
-    fn requestEnded(raw: *anyopaque) void {
-        const slot: *StubSlot = @ptrCast(@alignCast(raw));
-        StubOpsState.request_ended_calls += 1;
-        StubOpsState.pushEvent('E');
-        slot.ledger = null;
-    }
-    fn syncParked(_: *LoadedModel) void {
-        StubOpsState.sync_parked_calls += 1;
-        StubOpsState.pushEvent('S');
-    }
-    fn publishHotCacheResidency(_: *anyopaque) void {
-        StubOpsState.publish_hot_calls += 1;
-    }
-    fn finishSlot(_: *anyopaque, raw: *anyopaque, _: []const u8) void {
-        const slot: *StubSlot = @ptrCast(@alignCast(raw));
-        StubOpsState.finish_slot_calls += 1;
-        slot.finished = true;
-    }
-    fn finishSpecAtCleanup(_: *anyopaque) void {
-        StubOpsState.finish_spec_calls += 1;
-    }
-    fn resetTables(_: *trunk.Trunk) void {
-        StubOpsState.reset_tables_calls += 1;
-    }
-    fn closeRequest(_: *const model_mod.ModelConfig) void {
-        StubOpsState.close_request_calls += 1;
-    }
-    fn publishModelReserved(_: *anyopaque, _: *LoadedModel) void {
-        StubOpsState.publish_reserved_calls += 1;
-    }
 };
 
 const stub_hooks: PrefixHooks = .{
     .write_through = StubOps.writeThrough,
-    .commits_at_cull = StubOps.commitsAtCull,
-    .release_state = StubOps.releaseState,
-    .request_ended = StubOps.requestEnded,
-    .sync_parked = StubOps.syncParked,
-    .publish_hot_cache_residency = StubOps.publishHotCacheResidency,
-    .finish_slot = StubOps.finishSlot,
-    .finish_spec_at_cleanup = StubOps.finishSpecAtCleanup,
-    .reset_tables = StubOps.resetTables,
-    .close_request = StubOps.closeRequest,
-    .publish_model_reserved = StubOps.publishModelReserved,
 };
-
-fn stubCustomCommitCall(_: ?*const anyopaque, _: *anyopaque, _: *anyopaque) void {
-    StubOpsState.commits += 1;
-    StubOpsState.pushEvent('C');
-}
-
-const stubCustomCommit: CommitHook = .{ .call = stubCustomCommitCall };
 
 fn stubLoadedModel(reg: *model_registry_mod.ModelRegistry, id: []const u8, cfg: ?*model_mod.ModelConfig) !*LoadedModel {
     const m = try reg.registerStub(id, id, 1);
@@ -1194,168 +825,11 @@ test "prefix_ops: noteRestore, discardRestore, and recordKeptRestore track kept 
     try testing.expectEqual(before.hits[1] + 1, after.hits[1]);
 }
 
-test "prefix_ops: finalizeSlotOnce commits before releasing and is strictly idempotent" {
-    StubOpsState.reset();
-    var reg = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
-    defer reg.deinit();
-    var sch = StubSch{};
-    const model = try stubLoadedModel(reg, "fin", null);
-    var slot = StubSlot{
-        .model = model,
-        .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
-        .request_bytes = 4096,
-    };
-    var gen: Generator = undefined;
-    gen.pending = .{ .logits = mlx.mlx_array_new() };
-    slot.legacy_gen = gen;
-
-    const sv = slot.view();
-    finalizeSlotOnce(sch.host(), &sv, .{ .commit = true, .release = true, .release_reason = "finish" }, stubCustomCommit);
-    try testing.expect(slot.prefix_committed);
-    try testing.expect(slot.state_released);
-    try testing.expectEqual(@as(usize, 1), StubOpsState.commits);
-    try testing.expectEqual(@as(usize, 1), StubOpsState.release_state_calls);
-    try testing.expectEqual(@as(usize, 1), StubOpsState.request_ended_calls);
-    try testing.expectEqual(@as(usize, 1), StubOpsState.sync_parked_calls);
-    try testing.expect(slot.legacy_gen.?.pending == null);
-    try testing.expectEqualStrings("CRES", StubOpsState.events[0..StubOpsState.events_len]);
-
-    // Second call (e.g. cleanup after finish/cull) must skip both commit and release.
-    finalizeSlotOnce(sch.host(), &sv, .{ .commit = true, .release = true, .release_reason = "slot cleanup" }, stubCustomCommit);
-    try testing.expectEqual(@as(usize, 1), StubOpsState.commits);
-    try testing.expectEqual(@as(usize, 1), StubOpsState.release_state_calls);
-    try testing.expectEqual(@as(usize, 1), StubOpsState.request_ended_calls);
-    try testing.expectEqual(@as(usize, 1), StubOpsState.sync_parked_calls);
-}
-
-test "prefix_ops: release at cull leaves deferred cleanup commit able to run once" {
-    StubOpsState.reset();
-    var reg = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
-    defer reg.deinit();
-    var sch = StubSch{};
-    var cfg = model_mod.ModelConfig{};
-    const model = try stubLoadedModel(reg, "cull", &cfg);
-    defer model.config = null;
-    var slot = StubSlot{
-        .model = model,
-        .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
-        .request_bytes = 2048,
-        .cancelled = .init(true),
-    };
-    defer sch.decoding.deinit(testing.allocator);
-    try sch.decoding.append(testing.allocator, &slot);
-
-    // `commitsAtCull == false`: cull drops & releases state (`state_released = true`), leaving `prefix_committed = false`.
-    cullDecodingWith(sch.cullTarget(), stubCustomCommit);
-    try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
-    try testing.expectEqual(@as(usize, 1), sch.leave_pass_calls);
-    try testing.expectEqual(@as(u32, 0), slot.in_pass.load(.acquire));
-    try testing.expect(!slot.prefix_committed);
-    try testing.expect(slot.state_released);
-    try testing.expectEqual(@as(usize, 0), StubOpsState.commits);
-    try testing.expectEqual(@as(usize, 1), StubOpsState.release_state_calls);
-
-    // Deferred cleanup commit runs once via commitCancelledAtCleanup and skips redundant release.
-    const sv = slot.view();
-    commitCancelledAtCleanup(sch.host(), &sv, stubCustomCommit);
-    commitCancelledAtCleanup(sch.host(), &sv, stubCustomCommit);
-    finalizeSlotOnce(sch.host(), &sv, .{ .commit = false, .release = true, .release_reason = "slot cleanup" }, null);
-    try testing.expect(slot.prefix_committed);
-    try testing.expectEqual(@as(usize, 1), StubOpsState.commits);
-    try testing.expectEqual(@as(usize, 1), StubOpsState.release_state_calls);
-}
-
-test "prefix_ops: releaseRequestState keeps parked ledger accurate and clears restored state" {
-    const ledger_mod = @import("../ledger.zig");
-    StubOpsState.reset();
-    var reg = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
-    defer reg.deinit();
-    var led = ledger_mod.Ledger{};
-    led.setBudget(1 << 30);
-    _ = led.setLine(.parked, 128 * 1024);
-
-    var cfg = model_mod.ModelConfig{};
-    cfg.static_ledger = &led;
-    const model = try stubLoadedModel(reg, "rel", &cfg);
-    defer model.config = null;
-    model.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
-    defer {
-        model.prefix_cache.?.deinit();
-        model.prefix_cache = null;
-    }
-
-    var slot = StubSlot{
-        .model = model,
-        .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
-        .restored_entry = 7,
-        .restored_whole = true,
-        .ledger = null,
-        .request_bytes = 0,
-    };
-    const sv = slot.view();
-
-    // No checkout and no state delta -> `requestEnded` runs, `syncParked` does not.
-    releaseRequestState(&sv, "slot cleanup", &stub_hooks);
-    try testing.expectEqual(@as(u64, 0), slot.restored_entry);
-    try testing.expect(!slot.restored_whole);
-    try testing.expectEqual(@as(usize, 1), StubOpsState.request_ended_calls);
-    try testing.expectEqual(@as(usize, 0), StubOpsState.sync_parked_calls);
-
-    // Adding an active checkout causes `releaseRequestState` to release it and sync `.parked`.
-    const hc = &model.prefix_cache.?;
-    try hc.entries.append(testing.allocator, .{
-        .tokens = try testing.allocator.dupe(u32, &.{ 1, 2, 3 }),
-        .has_tools = false,
-        .snapshot = .{ .entries = try testing.allocator.alloc(trunk.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = .dense },
-        .last_used = 1,
-        .quant_config = .dense,
-        .kv_bytes = 64 * 1024,
-        .ssm_checkpoints = null,
-        .ssm_bytes = 0,
-    });
-    prefix_cache_mod.HotPrefixCache.beginCheckout(&hc.entries.items[0], @intFromPtr(&slot), .whole);
-    releaseRequestState(&sv, "slot cleanup", &stub_hooks);
-    try testing.expect(hc.entries.items[0].checkout == null);
-    try testing.expectEqual(@as(usize, 1), StubOpsState.sync_parked_calls);
-}
-
-test "prefix_ops: postPrefillTerminalWith, deferred_finish_error cleanup, and cancelled prefill commit" {
-    StubOpsState.reset();
-    StubOpsState.commits_at_cull_val = true;
-    var reg = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
-    defer reg.deinit();
-    var sch = StubSch{};
-    const model = try stubLoadedModel(reg, "post", null);
-
-    var cancelled_pre = StubSlot{
-        .model = model,
-        .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
-        .cancelled = .init(true),
-    };
-    const cpv = cancelled_pre.view();
-    try testing.expect(postPrefillTerminalWith(sch.host(), &cpv, stubCustomCommit));
-    try testing.expect(cancelled_pre.prefix_committed);
-    try testing.expect(cancelled_pre.state_released);
-    try testing.expectEqual(@as(usize, 1), StubOpsState.commits);
-
-    // Cleanup with a deferred finish error must apply error before commit check and leave `prefix_committed` false.
-    var err_race = StubSlot{
-        .model = model,
-        .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
-        .cancelled = .init(true),
-        .deferred_finish_reason = "stop",
-        .deferred_finish_error = "MlxError",
-    };
-    const erv = err_race.view();
-    cleanupSlot(sch.host(), &erv);
-    try testing.expectEqualStrings("MlxError", err_race.error_code.?);
-    try testing.expect(!err_race.prefix_committed);
-    try testing.expect(err_race.state_released);
-    try testing.expectEqual(@as(usize, 1), StubOpsState.commits);
-
-    // Cancelled prefill without Generator commits forwarded chunks when MLX GPU is available.
+test "prefix_ops: writeThroughArmed and prefillWriteThroughCb gate and dispatch" {
     try mlx.requireGpu();
-    const s = mlx.gpuStream();
+    StubOpsState.reset();
+    var reg = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
     const m_gpu = try stubLoadedModel(reg, "gpu", null);
     m_gpu.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer {
@@ -1372,45 +846,36 @@ test "prefix_ops: postPrefillTerminalWith, deferred_finish_error cleanup, and ca
         .was_pad_only = true,
     };
     defer pslot.cache.deinit();
-    try prefix_cache_mod.testFillCache(&pslot.cache, s, 2, 512);
     const pv = pslot.view();
-    finalizeSlotOnce(sch.host(), &pv, .{ .commit = true, .release = true, .release_reason = "cancelled" }, null);
-    try testing.expect(pslot.prefix_committed);
-    try testing.expect(pslot.state_released);
-    try testing.expectEqual(@as(usize, 1), m_gpu.prefix_cache.?.entries.items.len);
-    try testing.expectEqual(@as(usize, 320), m_gpu.prefix_cache.?.entries.items[0].tokens.len);
 
-    // Write-through callback checks writer/stream/span gates and hands chunk prefix to `hooks.write_through`.
-    {
-        const test_support = @import("../test_support.zig");
-        var tmp = testing.tmpDir(.{ .iterate = true });
-        defer tmp.cleanup();
-        var path_buf: [512]u8 = undefined;
-        const base = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+    const test_support = @import("../test_support.zig");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
 
-        var xfm = test_support.testTrunk("qwen3");
-        m_gpu.handle = arch_handle.fixtureHandle(&xfm);
-        defer m_gpu.handle = null;
-        m_gpu.prefix_cache.?.ssd_first = true;
-        m_gpu.prefix_cache.?.disk = try kv_disk_cache.DiskTier.init(testing.allocator, testing.io, base, "fp-wt", 0, 256);
-        m_gpu.prefix_cache.?.disk.?.writer = @ptrFromInt(8);
-        defer {
-            m_gpu.prefix_cache.?.disk.?.writer = null;
-            m_gpu.prefix_cache.?.disk.?.deinit();
-            m_gpu.prefix_cache.?.disk = null;
-        }
-        try testing.expect(!writeThroughArmed(&pv, 200));
-        try testing.expect(writeThroughArmed(&pv, 256));
-        var wt_ctx = WriteThroughCtx{
-            .slot = &pslot,
-            .view_slot = StubSlot.viewOpaque,
-            .hooks = &stub_hooks,
-        };
-        StubOpsState.write_through_handled = true;
-        prefillWriteThroughCb(&wt_ctx, 256, &.{}, false);
-        try testing.expectEqual(@as(u32, 1), wt_ctx.chunks);
-        try testing.expectEqual(@as(usize, 1), StubOpsState.write_through_calls);
-        try testing.expectEqual(@as(usize, 256), StubOpsState.write_through_last_len);
-        try testing.expectEqual(@as(?u64, 42), wt_ctx.entry_id);
+    var xfm = test_support.testTrunk("qwen3");
+    m_gpu.handle = arch_handle.fixtureHandle(&xfm);
+    defer m_gpu.handle = null;
+    m_gpu.prefix_cache.?.ssd_first = true;
+    m_gpu.prefix_cache.?.disk = try kv_disk_cache.DiskTier.init(testing.allocator, testing.io, base, "fp-wt", 0, 256);
+    m_gpu.prefix_cache.?.disk.?.writer = @ptrFromInt(8);
+    defer {
+        m_gpu.prefix_cache.?.disk.?.writer = null;
+        m_gpu.prefix_cache.?.disk.?.deinit();
+        m_gpu.prefix_cache.?.disk = null;
     }
+    try testing.expect(!writeThroughArmed(&pv, 200));
+    try testing.expect(writeThroughArmed(&pv, 256));
+    var wt_ctx = WriteThroughCtx{
+        .slot = &pslot,
+        .view_slot = StubSlot.viewOpaque,
+        .hooks = &stub_hooks,
+    };
+    StubOpsState.write_through_handled = true;
+    prefillWriteThroughCb(&wt_ctx, 256, &.{}, false);
+    try testing.expectEqual(@as(u32, 1), wt_ctx.chunks);
+    try testing.expectEqual(@as(usize, 1), StubOpsState.write_through_calls);
+    try testing.expectEqual(@as(usize, 256), StubOpsState.write_through_last_len);
+    try testing.expectEqual(@as(?u64, 42), wt_ctx.entry_id);
 }
