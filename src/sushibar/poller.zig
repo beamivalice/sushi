@@ -57,10 +57,10 @@ pub const Shared = struct {
     answered_ports: [8]u16 = undefined,
     answered_n: usize = 0,
     model_loading: Str(96) = .{},
-    /// The ready model's `meta.pack_update`; empty `pack_latest` means none.
+    /// The ready model's `meta.pack_update`; empty `pack_latest` or `pack_repo` means none.
     pack_current: Str(32) = .{},
     pack_latest: Str(32) = .{},
-    pack_command: Str(96) = .{},
+    pack_repo: Str(logic.max_pack_repo) = .{},
     mem_mb: ?u64 = null,
     gpu_mhz: ?u64 = null,
     gpu_pct: ?u64 = null,
@@ -73,7 +73,7 @@ pub const Shared = struct {
     /// What the running server's `/props.update` says.
     props_latest: Str(32) = .{},
     props_available: bool = false,
-    props_command: Str(80) = .{},
+    props_command: logic.UpgradeCommand = .none,
     latest: Str(32) = .{},
     available: bool = false,
     note: Str(note_cap) = .{},
@@ -464,7 +464,7 @@ fn refreshProps(a: std.mem.Allocator, p: u16) void {
     shared.server_version.set(u.current);
     shared.props_latest.set(u.latest orelse "");
     shared.props_available = u.available;
-    shared.props_command.set(u.command orelse "");
+    shared.props_command = logic.safeUpgradeCommand(u.command);
     shared.props_url.set(u.url orelse "");
     unlock();
     if (changed) refreshBarVersion(a);
@@ -583,7 +583,7 @@ fn worker(kind: WorkerKind) void {
                 const ask: logic.UpdateAsk = .{
                     .available = shared.available,
                     .link = shared.view.link,
-                    .server_command = shared.props_command.len > 0,
+                    .server_command = shared.props_command != .none,
                     .sibling_brew = g_sibling_brew,
                 };
                 unlock();
@@ -906,10 +906,10 @@ fn pollLoop() void {
                 shared.model.set(models.ready orelse "");
                 shared.model_full_len = if (models.ready) |m| m.len else 0;
                 shared.model_loading.set(models.loading orelse "");
-                const pu = models.pack_update orelse logic.PackUpdate{};
+                const pu = if (models.pack_update) |u| if (logic.validPackRepo(u.repo)) u else logic.PackUpdate{} else logic.PackUpdate{};
                 shared.pack_current.set(pu.current);
                 shared.pack_latest.set(pu.latest);
-                shared.pack_command.set(pu.command);
+                shared.pack_repo.set(pu.repo);
             }
             if (shared.note_seq == note_seq_before and (!answers or models_fetched or !fetch_models)) {
                 if (logic.modelStateClearsNote(shared.note_kind, shared.note_port, p, shared.view.link, shared.model_loading.len > 0, shared.model.len > 0)) {
