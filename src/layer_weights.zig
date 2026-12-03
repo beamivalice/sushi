@@ -414,15 +414,19 @@ pub fn maybeTransposeForBf16(
     w.* = transposed;
 }
 
+fn fmtName(buf: []u8, comptime fmt: []const u8, args: anytype) error{NameTooLong}![]const u8 {
+    return std.fmt.bufPrint(buf, fmt, args) catch error.NameTooLong;
+}
+
 /// One quantized-or-dense projection triple by full tensor base name.
 pub fn weightTriple(weights: *const Weights, base: []const u8, owned_bf16: *std.ArrayList(mlx.mlx_array), allocator: std.mem.Allocator, s: mlx.mlx_stream) !struct { w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array } {
-    var nb: [160]u8 = undefined;
-    const w = weights.get(std.fmt.bufPrint(&nb, "{s}.weight", .{base}) catch unreachable) orelse {
+    var nb: [256]u8 = undefined;
+    const w = weights.get(try fmtName(&nb, "{s}.weight", .{base})) orelse {
         log.err("MISSING WEIGHT: {s}.weight\n", .{base});
         return error.MissingWeight;
     };
-    const sc = weights.get(std.fmt.bufPrint(&nb, "{s}.scales", .{base}) catch unreachable) orelse mlx.mlx_array_new();
-    const bi = weights.get(std.fmt.bufPrint(&nb, "{s}.biases", .{base}) catch unreachable) orelse mlx.mlx_array_new();
+    const sc = weights.get(try fmtName(&nb, "{s}.scales", .{base})) orelse mlx.mlx_array_new();
+    const bi = weights.get(try fmtName(&nb, "{s}.biases", .{base})) orelse mlx.mlx_array_new();
     var wm = w;
     try maybeTransposeForBf16(&wm, sc, owned_bf16, allocator, s);
     return .{ .w = wm, .sc = sc, .bi = bi };
@@ -454,42 +458,42 @@ fn loadScaledTriple(
     allocator: std.mem.Allocator,
     s: mlx.mlx_stream,
 ) !struct { w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array } {
-    var nb: [160]u8 = undefined;
-    const w_raw = weights.get(std.fmt.bufPrint(&nb, "{s}.weight", .{base}) catch unreachable) orelse {
+    var nb: [256]u8 = undefined;
+    const w_raw = weights.get(try fmtName(&nb, "{s}.weight", .{base})) orelse {
         log.err("MISSING WEIGHT: {s}.weight\n", .{base});
         return error.MissingWeight;
     };
-    const sc_raw = weights.get(std.fmt.bufPrint(&nb, "{s}.scales", .{base}) catch unreachable) orelse mlx.mlx_array_new();
-    const bi_raw = weights.get(std.fmt.bufPrint(&nb, "{s}.biases", .{base}) catch unreachable) orelse mlx.mlx_array_new();
+    const sc_raw = weights.get(try fmtName(&nb, "{s}.scales", .{base})) orelse mlx.mlx_array_new();
+    const bi_raw = weights.get(try fmtName(&nb, "{s}.biases", .{base})) orelse mlx.mlx_array_new();
     var w = w_raw;
     var sc = sc_raw;
     var bi = bi_raw;
     if (sc.ctx != null) {
         const had_bi = bi.ctx != null;
         try scaleTriple(&w, &sc, &bi, k, owned_bf16, allocator, s);
-        weights.drop(std.fmt.bufPrint(&nb, "{s}.scales", .{base}) catch unreachable);
-        if (had_bi) weights.drop(std.fmt.bufPrint(&nb, "{s}.biases", .{base}) catch unreachable);
+        weights.drop(try fmtName(&nb, "{s}.scales", .{base}));
+        if (had_bi) weights.drop(try fmtName(&nb, "{s}.biases", .{base}));
     } else {
         // Transpose locally instead of pinning the dead pre-scale transpose view in `owned_bf16`.
         const transposed = try transposeBf16Weight(w_raw, s);
         defer _ = mlx.mlx_array_free(transposed);
         w = transposed;
         try scaleTriple(&w, &sc, &bi, k, owned_bf16, allocator, s);
-        weights.drop(std.fmt.bufPrint(&nb, "{s}.weight", .{base}) catch unreachable);
+        weights.drop(try fmtName(&nb, "{s}.weight", .{base}));
     }
     return .{ .w = w, .sc = sc, .bi = bi };
 }
 
 pub fn loadHcWeights(weights: *Weights, config: *const ModelConfig, base: []const u8, with_inject: bool, hc: u32, hidden: u32, owned_bf16: *std.ArrayList(mlx.mlx_array), allocator: std.mem.Allocator, s: mlx.mlx_stream) !HcWeights {
-    var nb: [160]u8 = undefined;
+    var nb: [256]u8 = undefined;
     // The reference divides the down and inject projections by hc_count;
     // fold that into the (de)quantization affine or the dense weight.
     const inv_hc = try mlx.newFloat(1.0 / @as(f32, @floatFromInt(hc)));
     defer _ = mlx.mlx_array_free(inv_hc);
-    const down = try loadScaledTriple(weights, std.fmt.bufPrint(&nb, "{s}.input_mix_weight_down", .{base}) catch unreachable, inv_hc, owned_bf16, allocator, s);
-    const up = try weightTriple(weights, std.fmt.bufPrint(&nb, "{s}.input_mix_weight_up", .{base}) catch unreachable, owned_bf16, allocator, s);
+    const down = try loadScaledTriple(weights, try fmtName(&nb, "{s}.input_mix_weight_down", .{base}), inv_hc, owned_bf16, allocator, s);
+    const up = try weightTriple(weights, try fmtName(&nb, "{s}.input_mix_weight_up", .{base}), owned_bf16, allocator, s);
     var out: HcWeights = .{
-        .norm_w = try groupedNormView(weights, std.fmt.bufPrint(&nb, "{s}.hc_norm.weight", .{base}) catch unreachable, hc, hidden, owned_bf16, allocator, s),
+        .norm_w = try groupedNormView(weights, try fmtName(&nb, "{s}.hc_norm.weight", .{base}), hc, hidden, owned_bf16, allocator, s),
         .down_w = down.w,
         .down_s = down.sc,
         .down_b = down.bi,
@@ -498,7 +502,7 @@ pub fn loadHcWeights(weights: *Weights, config: *const ModelConfig, base: []cons
         .up_b = up.bi,
     };
     if (with_inject) {
-        const inj = try loadScaledTriple(weights, std.fmt.bufPrint(&nb, "{s}.block_inject_weight", .{base}) catch unreachable, inv_hc, owned_bf16, allocator, s);
+        const inj = try loadScaledTriple(weights, try fmtName(&nb, "{s}.block_inject_weight", .{base}), inv_hc, owned_bf16, allocator, s);
         out.inject = try Linear.bind(config, inj.w, inj.sc, inj.bi);
         if (inj.sc.ctx == null) {
             var flat = mlx.mlx_array_new();
@@ -549,9 +553,9 @@ fn scaleTriple(w: *mlx.mlx_array, sc: *mlx.mlx_array, bi: *mlx.mlx_array, k: mlx
 }
 
 pub fn loadPleWeights(weights: *const Weights, name_buf: *[256]u8, prefix: []const u8, li: u32, hc: u32, hidden: u32, owned_bf16: *std.ArrayList(mlx.mlx_array), allocator: std.mem.Allocator, s: mlx.mlx_stream) !PleWeights {
-    var nb: [160]u8 = undefined;
-    const key = try weightTriple(weights, std.fmt.bufPrint(&nb, "{s}.layers.{d}.ple.key_proj", .{ prefix, li }) catch unreachable, owned_bf16, allocator, s);
-    const value = try weightTriple(weights, std.fmt.bufPrint(&nb, "{s}.layers.{d}.ple.value_proj", .{ prefix, li }) catch unreachable, owned_bf16, allocator, s);
+    var nb: [256]u8 = undefined;
+    const key = try weightTriple(weights, try fmtName(&nb, "{s}.layers.{d}.ple.key_proj", .{ prefix, li }), owned_bf16, allocator, s);
+    const value = try weightTriple(weights, try fmtName(&nb, "{s}.layers.{d}.ple.value_proj", .{ prefix, li }), owned_bf16, allocator, s);
     return .{
         .key_w = key.w,
         .key_s = key.sc,
@@ -559,9 +563,9 @@ pub fn loadPleWeights(weights: *const Weights, name_buf: *[256]u8, prefix: []con
         .value_w = value.w,
         .value_s = value.sc,
         .value_b = value.bi,
-        .norm_key = try groupedNormView(weights, std.fmt.bufPrint(&nb, "{s}.layers.{d}.ple.norm_key.weight", .{ prefix, li }) catch unreachable, hc, hidden, owned_bf16, allocator, s),
-        .norm_query = try groupedNormView(weights, std.fmt.bufPrint(&nb, "{s}.layers.{d}.ple.norm_query.weight", .{ prefix, li }) catch unreachable, hc, hidden, owned_bf16, allocator, s),
-        .norm_conv = try groupedNormView(weights, std.fmt.bufPrint(&nb, "{s}.layers.{d}.ple.norm_conv.weight", .{ prefix, li }) catch unreachable, hc, hidden, owned_bf16, allocator, s),
+        .norm_key = try groupedNormView(weights, try fmtName(&nb, "{s}.layers.{d}.ple.norm_key.weight", .{ prefix, li }), hc, hidden, owned_bf16, allocator, s),
+        .norm_query = try groupedNormView(weights, try fmtName(&nb, "{s}.layers.{d}.ple.norm_query.weight", .{ prefix, li }), hc, hidden, owned_bf16, allocator, s),
+        .norm_conv = try groupedNormView(weights, try fmtName(&nb, "{s}.layers.{d}.ple.norm_conv.weight", .{ prefix, li }), hc, hidden, owned_bf16, allocator, s),
         .conv_w = try getLayerWeight(weights, name_buf, prefix, li, "ple.conv1d.weight"),
     };
 }
@@ -868,8 +872,8 @@ pub fn computeQuantParams(config: *const ModelConfig, w: mlx.mlx_array, sc: mlx.
     return solveAffineUnhinted(w_cols, s_cols, 64);
 }
 
-pub fn getWeightFmt(weights: *const Weights, buf: *[256]u8, comptime fmt: []const u8, prefix: []const u8) error{MissingWeight}!mlx.mlx_array {
-    const name = std.fmt.bufPrint(buf, fmt, .{prefix}) catch unreachable;
+pub fn getWeightFmt(weights: *const Weights, buf: *[256]u8, comptime fmt: []const u8, prefix: []const u8) error{ MissingWeight, NameTooLong }!mlx.mlx_array {
+    const name = try fmtName(buf, fmt, .{prefix});
     return weights.get(name) orelse {
         log.err("MISSING WEIGHT: {s}\n", .{name});
         return error.MissingWeight;
@@ -916,22 +920,22 @@ fn bindExl3SwitchBank(st: mlx.mlx_stream, trellis: []const c_int, rate: expert_e
 /// and its three lookups must agree, which a comptime format can't express
 /// without repeating the arch chain per suffix.
 pub fn getNamedWeight(weights: *const Weights, buf: *[256]u8, prefix: []const u8, base: []const u8, suffix: []const u8) ?mlx.mlx_array {
-    const name = std.fmt.bufPrint(buf, "{s}.{s}.{s}", .{ prefix, base, suffix }) catch unreachable;
+    const name = std.fmt.bufPrint(buf, "{s}.{s}.{s}", .{ prefix, base, suffix }) catch return null;
     return weights.get(name);
 }
 
 pub fn getWeightFmtOpt(weights: *const Weights, buf: *[256]u8, comptime fmt: []const u8, prefix: []const u8) ?mlx.mlx_array {
-    const name = std.fmt.bufPrint(buf, fmt, .{prefix}) catch unreachable;
+    const name = std.fmt.bufPrint(buf, fmt, .{prefix}) catch return null;
     return weights.get(name);
 }
 
 pub fn getLayerWeightOpt(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, suffix: []const u8) ?mlx.mlx_array {
-    const name = std.fmt.bufPrint(buf, "{s}.layers.{d}.{s}", .{ prefix, layer, suffix }) catch unreachable;
+    const name = std.fmt.bufPrint(buf, "{s}.layers.{d}.{s}", .{ prefix, layer, suffix }) catch return null;
     return weights.get(name);
 }
 
-pub fn getLayerWeight(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, suffix: []const u8) error{MissingWeight}!mlx.mlx_array {
-    const name = std.fmt.bufPrint(buf, "{s}.layers.{d}.{s}", .{ prefix, layer, suffix }) catch unreachable;
+pub fn getLayerWeight(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, suffix: []const u8) error{ MissingWeight, NameTooLong }!mlx.mlx_array {
+    const name = try fmtName(buf, "{s}.layers.{d}.{s}", .{ prefix, layer, suffix });
     return weights.get(name) orelse {
         log.err("MISSING WEIGHT: {s}\n", .{name});
         return error.MissingWeight;
@@ -993,10 +997,13 @@ pub fn stackProjs(
     allocator: std.mem.Allocator,
     s: mlx.mlx_stream,
 ) !?trunk_stq.Shared {
+    var name: [256]u8 = undefined;
+    inline for (bases) |base| {
+        _ = try fmtName(&name, "{s}.layers.{d}." ++ base, .{ config.weight_prefix, layer });
+    }
     const stack = (try trunk_stq.fuse(parts, owned_bf16, allocator, s)) orelse return null;
     inline for (bases) |base| {
-        var name: [160]u8 = undefined;
-        trunk_stq.drop(weights, std.fmt.bufPrint(&name, "{s}.layers.{d}." ++ base, .{ config.weight_prefix, layer }) catch unreachable);
+        trunk_stq.drop(weights, try fmtName(&name, "{s}.layers.{d}." ++ base, .{ config.weight_prefix, layer }));
     }
     return stack;
 }
@@ -1015,8 +1022,8 @@ pub fn layerProj(
     s: mlx.mlx_stream,
 ) !trunk_stq.Triple {
     const prefix = config.weight_prefix;
-    var name: [160]u8 = undefined;
-    const full = std.fmt.bufPrint(&name, "{s}.layers.{d}." ++ base, .{ prefix, layer }) catch unreachable;
+    var name: [256]u8 = undefined;
+    const full = try fmtName(&name, "{s}.layers.{d}." ++ base, .{ prefix, layer });
     if (try trunk_stq.load(weights, full, config.trunk_quant, owned_bf16, allocator, s)) |bank| return bank;
     return switch (policy) {
         .optional => .{
@@ -1167,7 +1174,7 @@ pub fn loadSwitchMlpBank(weights: *const Weights, buf: *[256]u8, prefix: []const
 /// guards) reads as "this weight is plain bf16". quant_bits > 0 ⇒ a genuinely
 /// quantized model, so fetch mandatorily — a missing scale stays a clear
 /// MISSING WEIGHT error rather than silently degrading to a dense path.
-pub fn getLayerScaleOrEmpty(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, suffix: []const u8, quant_bits: u32) error{MissingWeight}!mlx.mlx_array {
+pub fn getLayerScaleOrEmpty(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, suffix: []const u8, quant_bits: u32) error{ MissingWeight, NameTooLong }!mlx.mlx_array {
     if (quant_bits == 0) return mlx.mlx_array_new();
     return try getLayerWeight(weights, buf, prefix, layer, suffix);
 }
@@ -1211,7 +1218,7 @@ pub fn splitFusedQkvAsymRows(
     return out;
 }
 
-pub fn getLayerBias(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, suffix: []const u8, config: *const ModelConfig) error{MissingWeight}!mlx.mlx_array {
+pub fn getLayerBias(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, suffix: []const u8, config: *const ModelConfig) error{ MissingWeight, NameTooLong }!mlx.mlx_array {
     if (config.quant_bits == 0) return mlx.mlx_array_new();
     if (config.quant_mode.hasBiases()) return try getLayerWeight(weights, buf, prefix, layer, suffix);
     return getLayerWeightOpt(weights, buf, prefix, layer, suffix) orelse mlx.mlx_array_new();
@@ -1268,6 +1275,36 @@ test "a missing weight is a load ERROR, not a process exit (issue #217)" {
     var buf: [256]u8 = undefined;
     try std.testing.expectError(error.MissingWeight, getLayerWeight(&w, &buf, "model", 0, "mlp.w1.weight"));
     try std.testing.expectError(error.MissingWeight, getWeightFmt(&w, &buf, "{s}.norm.weight", "model"));
+}
+
+test "layer_weights: oversized weight names return NameTooLong or null instead of panicking" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const alloc = testing.allocator;
+    var w = model_weights.Weights.init(alloc);
+    defer w.deinit();
+    var owned: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (owned.items) |a| _ = mlx.mlx_array_free(a);
+        owned.deinit(alloc);
+    }
+
+    const long_prefix_arr: [300]u8 = @splat('a');
+    const long_prefix: []const u8 = &long_prefix_arr;
+    var buf: [256]u8 = undefined;
+
+    try testing.expectError(error.NameTooLong, getLayerWeight(&w, &buf, long_prefix, 0, "mlp.w1.weight"));
+    try testing.expectError(error.NameTooLong, getWeightFmt(&w, &buf, "{s}.norm.weight", long_prefix));
+    try testing.expect(getLayerWeightOpt(&w, &buf, long_prefix, 0, "mlp.w1.weight") == null);
+    try testing.expect(getWeightFmtOpt(&w, &buf, "{s}.norm.weight", long_prefix) == null);
+    try testing.expect(getNamedWeight(&w, &buf, long_prefix, "embed_tokens", "weight") == null);
+    try testing.expectError(error.NameTooLong, weightTriple(&w, long_prefix, &owned, alloc, s));
+
+    const cfg: ModelConfig = .{ .weight_prefix = long_prefix };
+    try testing.expectError(error.NameTooLong, loadHcWeights(&w, &cfg, long_prefix, true, 4, 16, &owned, alloc, s));
+    try testing.expectError(error.NameTooLong, loadPleWeights(&w, &buf, long_prefix, 0, 4, 16, &owned, alloc, s));
+    try testing.expectError(error.NameTooLong, layerProj(&w, &buf, &cfg, 0, "self_attn.q_proj", .optional, &owned, alloc, s));
+    try testing.expectError(error.NameTooLong, stackProjs(&w, &cfg, 0, &.{"self_attn.q_proj"}, &.{}, &owned, alloc, s));
 }
 
 test "exl3 MTP switch_mlp binds restacked trellis/suh/svh under the head prefix" {

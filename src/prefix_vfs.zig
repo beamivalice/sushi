@@ -790,7 +790,7 @@ pub const Vfs = struct {
                 if (sg.bytes.len > std.math.maxInt(u32)) return error.BlockTooLarge;
                 const e: Ext = .{ .addr = ad, .len = @intCast(sg.bytes.len), .tensor = sg.tensor, .group = sg.group };
                 if (self.blocks.contains(e.key())) {
-                    self.acquire(e) catch unreachable;
+                    self.acquireKnown(e);
                     ks.dedup_blocks += 1;
                     ks.dedup_bytes += e.len;
                     slot.* = .{ .shared = e };
@@ -898,13 +898,13 @@ pub const Vfs = struct {
                         ks.blocks += 1;
                         ks.data_bytes += at.ext.len;
                     }
-                    self.acquire(at.ext) catch unreachable;
+                    self.acquireKnown(at.ext);
                     break :blk at.ext;
                 },
                 .repeat => |j| blk: {
                     const src = fill.slots[j].at.ext;
                     const e: Ext = .{ .addr = src.addr, .len = src.len, .tensor = sg.tensor, .group = sg.group };
-                    self.acquire(e) catch unreachable;
+                    self.acquireKnown(e);
                     ks.dedup_blocks += 1;
                     ks.dedup_bytes += e.len;
                     break :blk e;
@@ -1021,7 +1021,7 @@ pub const Vfs = struct {
                 if (old) |f| vn.exts.appendSliceAssumeCapacity(f.exts.items[0..p.keep]);
                 for (p.refs) |r| vn.exts.appendAssumeCapacity(r.ext);
                 for (vn.exts.items) |e| {
-                    self.acquire(e) catch unreachable;
+                    self.acquireKnown(e);
                     vn.size += e.len;
                 }
                 if (old) |f| {
@@ -1041,7 +1041,7 @@ pub const Vfs = struct {
                 for (p.refs) |r| exts.appendAssumeCapacity(r.ext);
                 var size: u64 = 0;
                 for (exts.items) |e| {
-                    self.acquire(e) catch unreachable;
+                    self.acquireKnown(e);
                     size += e.len;
                 }
                 self.releaseAll(ed.vn.exts.items);
@@ -1806,7 +1806,7 @@ pub const Vfs = struct {
                 ks.data_bytes += e.len;
                 data_bytes += e.len;
             }
-            self.acquire(e) catch unreachable;
+            self.acquireKnown(e);
             exts.appendAssumeCapacity(e);
         }
         return .{ .exts = try exts.toOwnedSlice(a), .data_bytes = data_bytes };
@@ -1960,22 +1960,32 @@ pub const Vfs = struct {
         }
     }
 
-    fn packName(buf: []u8, id: u32) []const u8 {
+    /// `"packs/<u32>.pack"` is at most 21 bytes (6 + 10 + 5), so a 32-byte buffer cannot overflow.
+    fn packName(buf: *[32]u8, id: u32) []const u8 {
         return std.fmt.bufPrint(buf, "packs/{d}.pack", .{id}) catch unreachable;
     }
 
-    fn acquire(self: *Vfs, e: Ext) !void {
-        const b = self.blocks.getPtr(e.key()) orelse return error.VfsCorrupt;
+    fn acquireBlock(self: *Vfs, b: *Block, len: u32) void {
         b.refs += 1;
         if (b.refs == 1) {
             const p = self.packs.getPtr(b.pack).?;
             p.live_blocks += 1;
-            p.live_bytes += e.len;
+            p.live_bytes += len;
         }
     }
 
+    fn acquire(self: *Vfs, e: Ext) !void {
+        const b = self.blocks.getPtr(e.key()) orelse return error.VfsCorrupt;
+        self.acquireBlock(b, e.len);
+    }
+
+    /// Caller holds `self.lock()` and has already proven `e.key()` is present in `self.blocks`.
+    fn acquireKnown(self: *Vfs, e: Ext) void {
+        self.acquireBlock(self.blocks.getPtr(e.key()).?, e.len);
+    }
+
     fn acquireAll(self: *Vfs, exts: []const Ext) void {
-        for (exts) |e| self.acquire(e) catch unreachable;
+        for (exts) |e| self.acquireKnown(e);
     }
 
     fn release(self: *Vfs, e: Ext) void {
@@ -2589,7 +2599,10 @@ pub const Vfs = struct {
             } else |err| {
                 if (err == error.OutOfMemory) return err;
                 self.recovered.snapshot_dropped = true;
-                if (!ro) self.vdir.deleteFile(self.io, "snapshot") catch {};
+                if (!ro) self.vdir.deleteFile(self.io, "snapshot") catch |del_err| switch (del_err) {
+                    error.FileNotFound => {},
+                    else => log.warn("  [disk-cache] deleting corrupt snapshot failed ({s})\n", .{@errorName(del_err)}),
+                };
                 try self.resetNamespace();
             }
         } else |err| switch (err) {
