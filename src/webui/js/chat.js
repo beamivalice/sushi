@@ -469,11 +469,10 @@ function createImeGuard(input) {
     sawComposingEnter = false;
   });
   return (event) => {
+    const isEnter = event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter";
     if (event.isComposing || composing || event.keyCode === 229 || event.which === 229) {
-      if (event.key === "Enter" || event.keyCode === 229 || event.which === 229) {
-        if (composing || event.isComposing) sawComposingEnter = true;
-        compositionEndAt = 0;
-      }
+      if (isEnter && (composing || event.isComposing)) sawComposingEnter = true;
+      compositionEndAt = 0;
       return true;
     }
     if (event.key === "Enter" && compositionEndAt && performance.now() - compositionEndAt < 100) {

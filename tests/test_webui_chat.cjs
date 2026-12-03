@@ -1223,15 +1223,18 @@ test('L-107: Safari CJK/IME commit-Enter (keyCode 229 and post-compositionend En
   await page.waitForTimeout(100);
   assert.equal(stub.posts().length, 0, 'keyCode 229 Enter does not submit');
 
-  // 3) Safari variant B: compositionend fires immediately before Enter (isComposing=false, keyCode=13).
+  // 3) Safari variant B: real CJK typing dispatches keyCode 229 Process keydowns during composition,
+  //    then compositionend fires immediately before Enter (isComposing=false, keyCode=13).
   await page.evaluate(() => {
     const input = document.getElementById('promptInput');
     input.dispatchEvent(new CompositionEvent('compositionstart', { data: 'に', bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Process', code: 'KeyN', isComposing: true, keyCode: 229, which: 229, bubbles: true, cancelable: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Process', code: 'Space', isComposing: true, keyCode: 229, which: 229, bubbles: true, cancelable: true }));
     input.dispatchEvent(new CompositionEvent('compositionend', { data: '日本語', bubbles: true }));
-    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', isComposing: false, keyCode: 13, which: 13, bubbles: true, cancelable: true }));
   });
   await page.waitForTimeout(100);
-  assert.equal(stub.posts().length, 0, 'Enter right after compositionend does not submit');
+  assert.equal(stub.posts().length, 0, 'Enter right after compositionend with intermediate Process keystrokes does not submit');
   assert.equal(await page.inputValue('#promptInput'), '日本語', 'prompt text stays intact');
 
   // 4) Subsequent real Enter submits cleanly.
@@ -1240,6 +1243,20 @@ test('L-107: Safari CJK/IME commit-Enter (keyCode 229 and post-compositionend En
   await page.waitForSelector('.msg.assistant .content');
   await idle(page);
   assert.equal(stub.posts().length, 1, 'real Enter after IME commit submits');
+
+  // 5) Chrome/Firefox order: composing Enter -> compositionend -> immediate real Enter submits without being swallowed.
+  await page.fill('#promptInput', '漢字');
+  await page.evaluate(() => {
+    const input = document.getElementById('promptInput');
+    input.dispatchEvent(new CompositionEvent('compositionstart', { data: 'か', bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Process', code: 'KeyK', isComposing: true, keyCode: 229, which: 229, bubbles: true, cancelable: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Process', code: 'Enter', isComposing: true, keyCode: 229, which: 229, bubbles: true, cancelable: true }));
+    input.dispatchEvent(new CompositionEvent('compositionend', { data: '漢字', bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', isComposing: false, keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+  });
+  await page.waitForFunction(() => document.querySelectorAll('.msg.assistant .content').length === 2);
+  await idle(page);
+  assert.equal(stub.posts().length, 2, 'real Enter immediately after Chrome/Firefox composing Enter submits cleanly');
   assert.deepEqual(errors, []);
   await context.close(); await stub.close();
 });
