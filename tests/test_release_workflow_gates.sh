@@ -12,9 +12,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # Exit 3 is run.sh's SKIP: the parse needs PyYAML, which a stock python3 lacks.
-python3 -c 'import yaml' 2> /dev/null || { echo "SKIP: needs PyYAML (python3 -m pip install pyyaml)"; exit 3; }
+PYTHON="${SUSHI_GATE_PYTHON:-python3}"
+"$PYTHON" -c 'import yaml' 2> /dev/null || { echo "SKIP: needs PyYAML (python3 -m pip install pyyaml)"; exit 3; }
 
-python3 - <<'EOF'
+"$PYTHON" - <<'EOF'
 import os, re, shlex, subprocess, sys, yaml
 
 FAIL = 0
@@ -345,6 +346,198 @@ check("'patches/*.patch'" in mlx_key
       "the mlx-stage cache key includes mlx, mlxc, patches/*.patch, scripts/build-mlx.sh, and xcode")
 check(setup_names.index(mlx_cache[0].get("name")) < setup_names.index("Build mlx + mlx-c (NAX-enabled)") if mlx_cache and "Build mlx + mlx-c (NAX-enabled)" in setup_names else False,
       "the mlx-stage cache is restored before building mlx")
+
+# ── Release tag ordering, notarization verification, and staged dylib hygiene (M-81, M-82).
+# 1. The git tag must be created and pushed only AFTER packaging, dylib hygiene checks,
+#    notarization, and tarball creation succeed — and before Create Release — so a failed
+#    package/hygiene/notarization run never leaves an orphan tag behind.
+hygiene_step = steps.get("Verify staged dylib hygiene", {})
+notary_step = steps.get("Notarize CLI", {})
+tag_step = steps.get("Create tag", {})
+check(bool(hygiene_step), "step exists: Verify staged dylib hygiene")
+check(bool(hygiene_step) and "if" not in hygiene_step,
+      "Verify staged dylib hygiene is unconditional (runs on dry runs too)")
+
+required_order = [
+    "Package CLI binary",
+    "Verify staged dylib hygiene",
+    "Notarize CLI",
+    "Package CLI tarball",
+    "Create tag",
+    "Create Release",
+]
+check(all(n in names for n in required_order),
+      "all release ordering steps exist")
+if all(n in names for n in required_order):
+    idxs = [names.index(n) for n in required_order]
+    check(idxs == sorted(idxs),
+          f"tag push strictly follows packaging, dylib hygiene, notarization, and tarball creation (before Create Release): {required_order}")
+
+tag_run = str(tag_step.get("run", ""))
+check("git tag" in tag_run and "git push origin" in tag_run,
+      "Create tag creates and pushes the release tag")
+
+# 2. Notarization must explicitly capture JSON output, require status == Accepted, dump
+#    notarytool log diagnostics on failure, and verify signed binaries with codesign --verify --deep --strict.
+notary_run = str(notary_step.get("run", ""))
+check("--output-format json" in notary_run, "Notarize CLI requests JSON output from notarytool")
+check("Accepted" in notary_run, "Notarize CLI explicitly asserts Accepted status")
+check("notarytool log" in notary_run, "Notarize CLI fetches notarytool log diagnostics on rejection")
+check("codesign --verify --deep --strict" in notary_run,
+      "Notarize CLI verifies signed staged binaries with codesign --verify --deep --strict")
+
+# Self-test: execute the actual Notarize CLI run script against stub xcrun + codesign binaries.
+with tempfile.TemporaryDirectory() as d:
+    bin_dir = os.path.join(d, "bin")
+    staging = os.path.join(d, "sushi-macos-arm64")
+    os.makedirs(os.path.join(staging, "lib"))
+    os.makedirs(bin_dir)
+    for rel in ("sushi", "sushibar", "lib/libmlx.dylib", "lib/libwebp.dylib"):
+        open(os.path.join(staging, rel), "w").write("stub")
+    open(os.path.join(d, "sushi-cli.zip"), "w").write("zip")
+
+    xcrun_stub = os.path.join(bin_dir, "xcrun")
+    open(xcrun_stub, "w").write(
+        "#!/bin/bash\n"
+        "echo \"$*\" >> \"$STUB_LOG\"\n"
+        "if [ \"$1\" = notarytool ] && [ \"$2\" = submit ]; then\n"
+        "  printf '%s\\n' \"$STUB_NOTARY_JSON\"\n"
+        "  exit \"${STUB_NOTARY_RC:-0}\"\n"
+        "fi\n"
+        "if [ \"$1\" = notarytool ] && [ \"$2\" = log ]; then\n"
+        "  echo '{\"issues\":[{\"message\":\"stub notarization issue\"}]}'\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 2\n"
+    )
+    os.chmod(xcrun_stub, 0o755)
+
+    codesign_stub = os.path.join(bin_dir, "codesign")
+    open(codesign_stub, "w").write(
+        "#!/bin/bash\n"
+        "echo \"codesign $*\" >> \"$STUB_LOG\"\n"
+        "exit \"${STUB_CODESIGN_RC:-0}\"\n"
+    )
+    os.chmod(codesign_stub, 0o755)
+
+    def run_notary(json_body, notary_rc=0, codesign_rc=0):
+        log_path = os.path.join(d, "calls.log")
+        open(log_path, "w").close()
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "APPLE_ID": "test@example.com",
+            "APPLE_ID_PASSWORD": "app-password",
+            "APPLE_TEAM_ID": "TEAM123456",
+            "STUB_LOG": log_path,
+            "STUB_NOTARY_JSON": json_body,
+            "STUB_NOTARY_RC": str(notary_rc),
+            "STUB_CODESIGN_RC": str(codesign_rc),
+        }
+        r = subprocess.run(["bash", "-c", notary_run], cwd=d, env=env, capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr, open(log_path).read()
+
+    rc, out, log = run_notary('{"id":"sub-ok","status":"Accepted"}')
+    check(rc == 0 and "notarytool log" not in log
+          and "codesign --verify --deep --strict --verbose=2 sushi-macos-arm64/sushi" in log
+          and "codesign --verify --deep --strict --verbose=2 sushi-macos-arm64/sushibar" in log
+          and "codesign --verify --deep --strict --verbose=2 sushi-macos-arm64/lib/libmlx.dylib" in log,
+          "notarization self-test: Accepted status + valid codesign passes and verifies binaries & dylibs")
+
+    rc, out, log = run_notary('{"id":"sub-bad","status":"Invalid"}')
+    check(rc != 0 and "notarytool log sub-bad" in log and "stub notarization issue" in out,
+          "notarization self-test: Invalid status fails and dumps notarytool log diagnostics")
+
+    rc, out, log = run_notary('{"id":"sub-rej","status":"Rejected"}')
+    check(rc != 0 and "notarytool log sub-rej" in log,
+          "notarization self-test: Rejected status fails and dumps notarytool log diagnostics")
+
+    rc, out, log = run_notary('{"id":"sub-ok","status":"Accepted"}', codesign_rc=1)
+    check(rc != 0,
+          "notarization self-test: Accepted status still fails if codesign --verify fails")
+
+    rc, out, log = run_notary('{"id":"sub-err","status":"Accepted"}', notary_rc=1)
+    check(rc != 0,
+          "notarization self-test: non-zero notarytool submit exit fails")
+
+# 3. Staged dylib hygiene check (otool -L) across sushi, sushibar, and lib/*.dylib (M-82).
+hygiene_run = str(hygiene_step.get("run", ""))
+check("otool -L" in hygiene_run, "Verify staged dylib hygiene runs otool -L")
+check("chmod u+w" in _pkg and "install_name_tool -id @loader_path/libwebp.dylib" in _pkg
+      and "install_name_tool -id @loader_path/libsharpyuv.dylib" in _pkg,
+      "Package CLI binary makes staged dylibs writable and rewrites webp/sharpyuv install_names")
+
+# Self-test: execute the actual Verify staged dylib hygiene script against stub otool output.
+with tempfile.TemporaryDirectory() as d:
+    bin_dir = os.path.join(d, "bin")
+    staging = os.path.join(d, "sushi-macos-arm64")
+    os.makedirs(os.path.join(staging, "lib"))
+    os.makedirs(bin_dir)
+    for rel in ("sushi", "sushibar", "lib/libmlx.dylib", "lib/libwebp.dylib"):
+        open(os.path.join(staging, rel), "w").write("stub")
+
+    otool_stub = os.path.join(bin_dir, "otool")
+    open(otool_stub, "w").write(
+        "#!/bin/bash\n"
+        "[ \"$1\" = -L ] || exit 2\n"
+        "target=\"$2\"\n"
+        "echo \"${target}:\"\n"
+        "if [ \"$target\" = \"${STUB_BAD_TARGET:-}\" ]; then\n"
+        "  printf '\\t%s (compatibility version 1.0.0, current version 1.0.0)\\n' \"$STUB_BAD_DEP\"\n"
+        "fi\n"
+        "case \"$target\" in\n"
+        "  */sushi)\n"
+        "    printf '\\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
+        "    printf '\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
+        "    printf '\\t@executable_path/lib/libmlxc.dylib (compatibility version 0.0.0, current version 0.0.0)\\n'\n"
+        "    printf '\\t@executable_path/lib/libwebp.dylib (compatibility version 10.0.0, current version 10.0.0)\\n'\n"
+        "    ;;\n"
+        "  */sushibar)\n"
+        "    printf '\\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 45.0.0)\\n'\n"
+        "    printf '\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
+        "    ;;\n"
+        "  */lib/libmlx.dylib)\n"
+        "    printf '\\t@rpath/libmlx.dylib (compatibility version 0.0.0, current version 0.0.0)\\n'\n"
+        "    printf '\\t@rpath/libjaccl.dylib (compatibility version 0.0.0, current version 0.0.0)\\n'\n"
+        "    printf '\\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
+        "    ;;\n"
+        "  */lib/libwebp.dylib)\n"
+        "    printf '\\t@loader_path/libwebp.dylib (compatibility version 10.0.0, current version 10.0.0)\\n'\n"
+        "    printf '\\t@loader_path/libsharpyuv.dylib (compatibility version 2.0.0, current version 2.2.0)\\n'\n"
+        "    printf '\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\\n'\n"
+        "    ;;\n"
+        "esac\n"
+    )
+    os.chmod(otool_stub, 0o755)
+
+    def run_hygiene(bad_target="", bad_dep=""):
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "STUB_BAD_TARGET": bad_target,
+            "STUB_BAD_DEP": bad_dep,
+        }
+        r = subprocess.run(["bash", "-c", hygiene_run], cwd=d, env=env, capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    rc, out = run_hygiene()
+    check(rc == 0, "dylib hygiene self-test: clean system/@executable_path/@loader_path/@rpath references pass")
+
+    for target, dep, label in (
+        ("sushi-macos-arm64/sushi", "/opt/homebrew/opt/webp/lib/libwebp.7.dylib", "/opt/homebrew in sushi"),
+        ("sushi-macos-arm64/lib/libwebp.dylib", "/opt/homebrew/opt/webp/lib/libwebp.7.dylib", "/opt/homebrew in libwebp.dylib"),
+        ("sushi-macos-arm64/sushibar", "/usr/local/lib/libfoo.dylib", "/usr/local in sushibar"),
+        ("sushi-macos-arm64/lib/libmlx.dylib", "/usr/local/opt/mlx/lib/libmlx.dylib", "/usr/local in libmlx.dylib"),
+        ("sushi-macos-arm64/sushi", "/Users/runner/work/sushi/lib/libbad.dylib", "/Users/ path in sushi"),
+        ("sushi-macos-arm64/lib/libmlx.dylib", "/Library/Frameworks/Custom.framework/Custom", "non-system /Library path in dylib"),
+    ):
+        rc, out = run_hygiene(target, dep)
+        check(rc != 0 and dep in out and target in out,
+              f"dylib hygiene self-test: rejects {label}")
+
+    os.remove(os.path.join(staging, "sushibar"))
+    rc, out = run_hygiene()
+    check(rc != 0, "dylib hygiene self-test: fails if an expected staged binary is missing")
 
 sys.exit(FAIL)
 EOF
