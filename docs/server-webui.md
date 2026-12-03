@@ -1,12 +1,12 @@
 # Web UI design (theme 2.0)
 
-The rules the page `src/webui/index.html` follows to look like itself. What it does and which API it calls lives in
+The rules the Web UI (`src/webui/`, assembled at Zig comptime by `src/webui.zig`) follows to look like itself. What it does and which API it calls lives in
 [server-http-apis](server-http-apis.md#chat-page-get--get-chat-get-dashboard-get-models-get-settings-get-downloads).
-Guard: `tests/test_webui_theme.cjs` (run by `tests/test_webui.sh`).
+Guard: `tests/test_webui_theme.cjs` and `tests/test_webui_parity.cjs` (run by `tests/test_webui.sh`).
 
 ## Rules
 
-- One file, no framework, bundle, web font or CDN; a design change keeps the file growth small.
+- Served as one self-contained HTML response assembled at Zig comptime (`src/webui.zig` + `src/webui/manifest.json`), with no framework, external bundler, web font or CDN; a design change keeps the assembled page growth small.
 - Every colour, duration and easing is a custom property in the `:root` block. Light and dark come from the same token
   through `light-dark()`; `data-theme` (`system`, `day`, `night`, stored as `sushi-theme`) only sets `color-scheme`.
 - Token names are a contract with the dashboard's charts and any branch that draws in the page: rename none; add new ones.

@@ -15,7 +15,8 @@ function loadPlaywright() {
   return null;
 }
 
-const html = fs.readFileSync('src/webui/index.html', 'utf8');
+const { assembleWebuiHtml } = require('./lib/webui_html.cjs');
+const html = assembleWebuiHtml();
 const ORIGIN = 'http://sushi.test';
 
 // Runs in the page before its own scripts: every endpoint the page calls is answered here, and the chat

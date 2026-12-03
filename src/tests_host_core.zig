@@ -29,6 +29,7 @@ test {
     _ = @import("request_parse.zig");
     _ = @import("request_fields.zig");
     _ = @import("web_tools.zig");
+    _ = @import("webui.zig");
     _ = @import("server_state.zig");
     _ = @import("settings_resolve.zig");
     _ = @import("log.zig");

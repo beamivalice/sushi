@@ -17,7 +17,8 @@ function loadPlaywright() {
   return null;
 }
 
-const html = fs.readFileSync('src/webui/index.html', 'utf8');
+const { assembleWebuiHtml } = require('./lib/webui_html.cjs');
+const html = assembleWebuiHtml();
 const ORIGIN = 'http://sushi.test';
 
 function handler({ down = false } = {}) {

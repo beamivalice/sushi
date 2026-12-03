@@ -1,0 +1,461 @@
+/* ------------------------------------------------------------
+   Markdown rendering (safe: built from DOM nodes, no innerHTML)
+   ------------------------------------------------------------ */
+function inlineNodes(text) {
+  const fragment = document.createDocumentFragment();
+  // Strip private-use sentinel codepoints before code-span masking so literal U+E000/U+E001 in transcripts
+  // can never collide with placeholders or index past `codes`.
+  const codes = [];
+  const masked = String(text ?? "")
+    .replace(/[\uE000\uE001]/g, "")
+    .replace(/`([^`\n]+)`/g, (_, code) => `\uE000${codes.push(code) - 1}\uE001`)
+    // TeX is shown as written: its backslashes and stars are not markdown.
+    .replace(/\$\$[\s\S]+?\$\$|\\\([\s\S]+?\\\)|\\\[[\s\S]+?\\\]/g, (tex) => `\uE000${codes.push({ literal: tex }) - 1}\uE001`)
+    .replace(/\\([\\*_#+\-.!|>~])/g, (_, mark) => `\uE000${codes.push({ literal: mark }) - 1}\uE001`);
+  inlineStyled(masked, fragment, codes);
+  return fragment;
+}
+// A bare address becomes a link; sentence punctuation and an unmatched closing parenthesis stay outside it.
+function linkedText(text, host) {
+  let cursor = 0;
+  for (const match of text.matchAll(/https?:\/\/[^\s<>*]+/g)) {
+    let url = match[0];
+    while (/[.,;:!?'"_~]$/.test(url) || (url.endsWith(")") && url.split(")").length > url.split("(").length)) url = url.slice(0, -1);
+    if (url.length <= 8) continue;
+    if (match.index > cursor) host.appendChild(document.createTextNode(text.slice(cursor, match.index)));
+    const anchor = el("a", null, url);
+    anchor.href = url;
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+    host.appendChild(anchor);
+    cursor = match.index + url.length;
+  }
+  if (cursor < text.length) host.appendChild(document.createTextNode(text.slice(cursor)));
+}
+function inlineText(text, host, codes, linkify = true) {
+  text.split(/\uE000(\d+)\uE001/).forEach((part, index) => {
+    if (index % 2 === 1) {
+      const code = codes[Number(part)];
+      if (typeof code === "string") host.appendChild(el("code", null, code));
+      else if (code && typeof code.literal === "string") host.appendChild(document.createTextNode(code.literal));
+    }
+    else if (part) linkify ? linkedText(part, host) : host.appendChild(document.createTextNode(part));
+  });
+}
+function inlineStyled(text, host, codes) {
+  const linkRe = /(!?)\[([^\]]*)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/g;
+  let cursor = 0;
+  let match;
+  while ((match = linkRe.exec(text)) !== null) {
+    if (match.index > cursor) inlineStrike(text.slice(cursor, match.index), host, codes);
+    if (match[1]) host.appendChild(remoteImageNode(match[3], match[2]));
+    else {
+      const anchor = el("a");
+      inlineText(match[2], anchor, codes, false);
+      anchor.href = match[3];
+      anchor.target = "_blank";
+      anchor.rel = "noopener noreferrer";
+      host.appendChild(anchor);
+    }
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < text.length) inlineStrike(text.slice(cursor), host, codes);
+}
+function inlineStrike(text, host, codes) {
+  const strikeRe = /~~(?=\S)([^~]*[^~\s])~~/g;
+  let cursor = 0;
+  let match;
+  while ((match = strikeRe.exec(text)) !== null) {
+    if (match.index > cursor) inlineEmphasis(text.slice(cursor, match.index), host, codes);
+    const del = el("del");
+    inlineEmphasis(match[1], del, codes);
+    host.appendChild(del);
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < text.length) inlineEmphasis(text.slice(cursor), host, codes);
+}
+const OUTBOUND_HOST_ALLOWLIST = [];
+function isOutboundUrl(src) {
+  return typeof src === "string" && (/^https?:\/\//i.test(src) || src.includes("://"));
+}
+/* Outbound-URL exfiltration gate (mirrors repl_tools.outboundUrlNeedsApproval): once local files have been
+   read in the session, ANY non-allowlisted outbound host requires explicit per-call confirmation (loopback
+   stays clean of the external-exfiltration prompt and is refused by the SSRF check before connecting). */
+function outboundUrlHost(url) {
+  if (typeof url !== "string" || !url) return "";
+  const sent = url.split(/[?#]/, 1)[0];
+  const schemeAt = sent.indexOf("://");
+  const rest = schemeAt >= 0 ? sent.slice(schemeAt + 3) : sent;
+  const slashAt = rest.indexOf("/");
+  const authority = slashAt >= 0 ? rest.slice(0, slashAt) : rest;
+  if (!authority || /[@\\\x00-\x20\x7f]/.test(authority)) return "";
+  let hostRaw;
+  if (authority.startsWith("[")) {
+    const closeAt = authority.indexOf("]");
+    if (closeAt < 0 || (closeAt + 1 < authority.length && authority[closeAt + 1] !== ":")) return "";
+    hostRaw = authority.slice(1, closeAt);
+  } else {
+    if (/[\[\]]/.test(authority)) return "";
+    const colonAt = authority.indexOf(":");
+    if (colonAt >= 0 && authority.indexOf(":", colonAt + 1) >= 0) return "";
+    hostRaw = colonAt >= 0 ? authority.slice(0, colonAt) : authority;
+  }
+  return hostRaw.replace(/\.+$/, "");
+}
+function outboundHostAllowlisted(host, allowlist = OUTBOUND_HOST_ALLOWLIST) {
+  const h = String(host || "").replace(/\.+$/, "").toLowerCase();
+  if (!h) return false;
+  if (h === "localhost" || h.endsWith(".localhost")) return true;
+  if (/^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(h)) return true;
+  if (h === "::1" || h === "0:0:0:0:0:0:0:1" || /^::ffff:127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(h)) return true;
+  return Array.isArray(allowlist) && allowlist.some((e) => String(e || "").replace(/\.+$/, "").toLowerCase() === h);
+}
+function webOutboundNeedsApproval(url, allowlist = OUTBOUND_HOST_ALLOWLIST) {
+  if (typeof url !== "string" || !url) return false;
+  const host = outboundUrlHost(url);
+  if (!host) return true;
+  return !outboundHostAllowlisted(host, allowlist);
+}
+const imagePreviewCache = new Map();
+function remoteImageNode(url, alt) {
+  const host = el("span", "markdown-image");
+  const anchor = el("a", "image-source", alt || "Image source");
+  anchor.href = url;
+  anchor.target = "_blank";
+  anchor.rel = "noopener noreferrer";
+  const image = el("img", "chat-image");
+  image.alt = alt || "Online image";
+  image.hidden = true;
+  host.append(image, anchor);
+  // Fetch through the public-address-checked tool bridge, never a model-selected browser src.
+  const loadPreview = () => {
+    if (!imagePreviewCache.has(url)) {
+      if (imagePreviewCache.size >= 32) imagePreviewCache.delete(imagePreviewCache.keys().next().value);
+      const loading = callResearchTools({ name: "view_image", arguments: JSON.stringify({ path_or_url: url }), vision: true })
+        .then((result) => {
+          if (!/^data:image\/(png|jpeg|webp|gif|bmp);base64,/.test(result.image || "")) throw new Error(result.text || "Image unavailable");
+          return result.image;
+        });
+      imagePreviewCache.set(url, loading);
+    }
+    imagePreviewCache.get(url).then((data) => {
+      image.src = data;
+      image.hidden = false;
+    }).catch(() => { anchor.textContent = `${alt || "Image"} — preview unavailable (open source)`; });
+  };
+  if (typeof chatHasFileContent === "function" && chatHasFileContent() && webOutboundNeedsApproval(url)) {
+    const btn = el("button", "btn sm", "Load preview");
+    btn.type = "button";
+    btn.onclick = () => { btn.remove(); loadPreview(); };
+    host.append(btn);
+    return host;
+  }
+  loadPreview();
+  return host;
+}
+function sanitizedSvgSource(code) {
+  if (code.length > 256 * 1024) throw new Error("SVG is too large to preview");
+  if (!window.DOMPurify?.isSupported) throw new Error("SVG sanitizer is unavailable");
+  const fragment = DOMPurify.sanitize(code, {
+    USE_PROFILES: { svg: true, svgFilters: true },
+    FORBID_TAGS: ["style", "foreignObject", "image", "feImage", "a", "animate", "animateMotion", "animateTransform", "set"],
+    FORBID_ATTR: ["style"], ALLOW_DATA_ATTR: false, RETURN_DOM_FRAGMENT: true,
+  });
+  const svg = fragment.firstElementChild;
+  if (fragment.children.length !== 1 || svg?.localName !== "svg") throw new Error("No SVG to render");
+  // DOMPurify removes active content; also forbid external SVG resource references.
+  for (const node of [svg, ...svg.querySelectorAll("*")]) {
+    for (const attr of [...node.attributes]) {
+      if ((/^(href|xlink:href)$/i.test(attr.name) && !/^#[\w:.-]+$/.test(attr.value)) ||
+          (/url\s*\(/i.test(attr.value) && !/^url\(\s*["']?#[\w:.-]+["']?\s*\)$/i.test(attr.value))) node.removeAttribute(attr.name);
+    }
+  }
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(svg))}`;
+}
+function inlineEmphasis(text, host, codes) {
+  // A delimiter opens before a non-space and closes after one, so the stars of `2 * 3 * 4` stay text.
+  const boldRe = /\*\*\*(?=\S)([^*]*[^*\s])\*\*\*|\*\*(?=\S)([^*]*[^*\s])\*\*/g;
+  let cursor = 0;
+  let match;
+  while ((match = boldRe.exec(text)) !== null) {
+    if (match.index > cursor) inlineItalic(text.slice(cursor, match.index), host, codes);
+    const bold = el("strong");
+    inlineItalic(match[1] ?? match[2], bold, codes);
+    if (match[1] === undefined) host.appendChild(bold);
+    else host.appendChild(el("em")).appendChild(bold);
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < text.length) inlineItalic(text.slice(cursor), host, codes);
+}
+function inlineItalic(text, host, codes) {
+  const italicRe = /(^|[^*])\*(?=[^\s*])([^*\n]*[^*\s])\*/g;
+  let cursor = 0;
+  let match;
+  while ((match = italicRe.exec(text)) !== null) {
+    const start = match.index + match[1].length;
+    if (start > cursor) inlineText(text.slice(cursor, start), host, codes);
+    const em = el("em");
+    inlineText(match[2], em, codes);
+    host.appendChild(em);
+    cursor = start + match[0].length - match[1].length;
+  }
+  if (cursor < text.length) inlineText(text.slice(cursor), host, codes);
+}
+function tableCells(line) {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return null;
+  const bounded = trimmed.startsWith("|") && trimmed.endsWith("|");
+  const source = bounded ? trimmed.slice(1, -1) : trimmed;
+  // A pipe splits a cell unless it sits in a code span or is written \|.
+  const cells = [];
+  let cell = "";
+  let inCode = false;
+  for (let i = 0; i < source.length; i += 1) {
+    const char = source[i];
+    if (char === "\\" && source[i + 1] === "|") {
+      cell += "|";
+      i += 1;
+    } else if (char === "|" && !inCode) {
+      cells.push(cell.trim());
+      cell = "";
+    } else {
+      if (char === "`") inCode = !inCode;
+      cell += char;
+    }
+  }
+  cells.push(cell.trim());
+  return cells.length >= 2 ? cells : null;
+}
+const tableAlign = (cell) => (cell.startsWith(":") ? (cell.endsWith(":") ? "center" : "left") : cell.endsWith(":") ? "right" : "");
+function isTableSeparator(line) {
+  const cells = tableCells(line);
+  return Boolean(cells && cells.every((cell) => /^:?-{3,}:?$/.test(cell)));
+}
+function codeBlockNode(lang, code) {
+  const block = el("div", "code-block");
+  const head = el("div", "cb-head");
+  head.appendChild(el("span", null, lang || "code"));
+  const actions = el("span", "cb-actions");
+  const pre = el("pre");
+  pre.appendChild(el("code", null, code));
+  const copy = el("button", "icon-btn");
+  copy.setAttribute("aria-label", "Copy code");
+  copy.title = "Copy";
+  copy.appendChild(icon("copy", 13));
+  copy.onclick = () => copyText(code);
+  actions.appendChild(copy);
+  let preview = null;
+  if (/^(svg|xml)$/i.test(lang || "") || /^\s*<svg[\s>]/i.test(code)) {
+    preview = el("div", "svg-preview");
+    const display = el("button", "btn sm", "Render SVG");
+    display.setAttribute("aria-expanded", "false");
+    display.onclick = () => {
+      if (!preview.firstChild) {
+        try {
+          const img = el("img");
+          img.alt = "Sanitized SVG preview";
+          img.src = sanitizedSvgSource(code);
+          preview.appendChild(img);
+        } catch (error) {
+          preview.appendChild(el("p", "msg-note", error.message));
+        }
+      }
+      const open = preview.classList.toggle("open");
+      display.textContent = open ? "Hide SVG" : "Render SVG";
+      display.setAttribute("aria-expanded", String(open));
+    };
+    actions.appendChild(display);
+  }
+  head.appendChild(actions);
+  block.append(head, pre);
+  if (preview) block.appendChild(preview);
+  return block;
+}
+// A fence opens with three or more backticks or tildes and an optional info string; it closes on the same mark, at least as long.
+const FENCE_OPEN = /^(\s*)(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/;
+function readFence(lines, start, open) {
+  const [, indent, marks, lang] = open;
+  const closer = new RegExp(`^\\s*\\${marks[0]}{${marks.length},}\\s*$`);
+  const strip = new RegExp(`^\\s{0,${indent.length}}`);
+  const code = [];
+  let index = start + 1;
+  while (index < lines.length && !closer.test(lines[index])) {
+    code.push(lines[index].replace(strip, ""));
+    index += 1;
+  }
+  return { node: codeBlockNode(lang, code.join("\n")), next: index + 1 };
+}
+const LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+const indentOf = (line) => line.match(/^[ \t]*/)[0].replace(/\t/g, "    ").length;
+const MAX_LIST_DEPTH = 32;
+// A list's items sit at the indent of its first; a deeper item opens a list inside the item above it, up to MAX_LIST_DEPTH.
+function readList(lines, start, parentIndent, depth = 0) {
+  const first = lines[start].match(LIST_ITEM);
+  const base = indentOf(lines[start]);
+  const ordered = /\d/.test(first[2]);
+  const list = el(ordered ? "ol" : "ul");
+  if (ordered && parseInt(first[2], 10) > 1) list.start = parseInt(first[2], 10);
+  let index = start;
+  while (index < lines.length) {
+    const itemMatch = lines[index].match(LIST_ITEM);
+    const indent = indentOf(lines[index]);
+    if (!itemMatch || indent <= parentIndent || indent >= base + 2 || /\d/.test(itemMatch[2]) !== ordered) break;
+    const item = el("li");
+    const task = itemMatch[3].match(/^\[([ xX])\]\s+(.*)$/);
+    if (task) {
+      const box = el("input");
+      box.type = "checkbox";
+      box.disabled = true;
+      box.checked = task[1] !== " ";
+      box.setAttribute("aria-label", box.checked ? "done" : "not done");
+      item.className = "task";
+      item.appendChild(box);
+    }
+    item.appendChild(inlineNodes(task ? task[2] : itemMatch[3]));
+    index += 1;
+    while (index < lines.length && indentOf(lines[index]) >= base + 2) {
+      const next = lines[index];
+      const fence = next.match(FENCE_OPEN);
+      if (fence) {
+        const block = readFence(lines, index, fence);
+        item.appendChild(block.node);
+        index = block.next;
+      } else if (LIST_ITEM.test(next) && depth < MAX_LIST_DEPTH) {
+        const block = readList(lines, index, base, depth + 1);
+        item.appendChild(block.node);
+        index = block.next;
+      } else {
+        item.appendChild(document.createTextNode(" "));
+        item.appendChild(inlineNodes(next.trim()));
+        index += 1;
+      }
+    }
+    list.appendChild(item);
+  }
+  return { node: list, next: index };
+}
+const MAX_QUOTE_DEPTH = 16;
+function renderMarkdown(text) {
+  const root = document.createDocumentFragment();
+  const stack = [{ host: root, lines: String(text ?? "").split("\n"), index: 0, quoteDepth: 0 }];
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    const { host, lines, quoteDepth } = frame;
+    if (frame.index >= lines.length) { stack.pop(); continue; }
+    let index = frame.index;
+    const line = lines[index];
+    const fence = line.match(FENCE_OPEN);
+    if (fence) {
+      const block = readFence(lines, index, fence);
+      host.appendChild(block.node);
+      frame.index = block.next;
+      continue;
+    }
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
+      const node = el(`h${Math.min(4, heading[1].length)}`);
+      node.appendChild(inlineNodes(heading[2]));
+      host.appendChild(node);
+      frame.index = index + 1;
+      continue;
+    }
+    const underline = lines[index + 1]?.match(/^ {0,3}(=+|-+)\s*$/);
+    if (underline && line.trim() && !LIST_ITEM.test(line) && !/^>/.test(line) && !tableCells(line)) {
+      const node = el(underline[1][0] === "=" ? "h1" : "h2");
+      node.appendChild(inlineNodes(line.trim()));
+      host.appendChild(node);
+      frame.index = index + 2;
+      continue;
+    }
+    if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(line) && line.trim().length >= 3) {
+      host.appendChild(el("hr"));
+      frame.index = index + 1;
+      continue;
+    }
+    if (/^>\s?/.test(line)) {
+      const quoted = [];
+      while (index < lines.length && /^>\s?/.test(lines[index])) {
+        quoted.push(lines[index].replace(/^>\s?/, ""));
+        index += 1;
+      }
+      frame.index = index;
+      if (quoteDepth < MAX_QUOTE_DEPTH) {
+        const quote = el("blockquote");
+        host.appendChild(quote);
+        stack.push({ host: quote, lines: quoted, index: 0, quoteDepth: quoteDepth + 1 });
+      } else {
+        stack.push({ host, lines: quoted.map((q) => q.replace(/^(?:>\s?)+/, "")), index: 0, quoteDepth });
+      }
+      continue;
+    }
+    if (tableCells(line) && index + 1 < lines.length && isTableSeparator(lines[index + 1])) {
+      const headerCells = tableCells(line);
+      const aligns = tableCells(lines[index + 1]).map(tableAlign);
+      index += 2;
+      const rows = [];
+      while (index < lines.length && tableCells(lines[index])) {
+        rows.push(tableCells(lines[index]));
+        index += 1;
+      }
+      const wrap = el("div", "table-wrap");
+      const table = el("table");
+      const thead = el("thead");
+      const headRow = el("tr");
+      for (const cell of headerCells) {
+        const th = el("th");
+        th.style.textAlign = aligns[headRow.children.length];
+        th.appendChild(inlineNodes(cell));
+        headRow.appendChild(th);
+      }
+      thead.appendChild(headRow);
+      const tbody = el("tbody");
+      for (const cells of rows) {
+        const tr = el("tr");
+        for (let cellIndex = 0; cellIndex < headerCells.length; cellIndex += 1) {
+          const td = el("td");
+          td.style.textAlign = aligns[cellIndex];
+          td.appendChild(inlineNodes(cells[cellIndex] ?? ""));
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+      table.append(thead, tbody);
+      wrap.appendChild(table);
+      host.appendChild(wrap);
+      frame.index = index;
+      continue;
+    }
+    if (LIST_ITEM.test(line)) {
+      const block = readList(lines, index, -1);
+      host.appendChild(block.node);
+      frame.index = block.next;
+      continue;
+    }
+    if (!line.trim()) {
+      frame.index = index + 1;
+      continue;
+    }
+    const paragraph = [];
+    while (
+      index < lines.length &&
+      lines[index].trim() &&
+      !FENCE_OPEN.test(lines[index]) &&
+      !/^#{1,6}\s/.test(lines[index]) &&
+      !/^>\s?/.test(lines[index]) &&
+      !lines[index].match(/^(\s*)([-*+]|\d+[.)])\s+/) &&
+      !(tableCells(lines[index]) && index + 1 < lines.length && isTableSeparator(lines[index + 1]))
+    ) {
+      paragraph.push(lines[index]);
+      index += 1;
+    }
+    if (paragraph.length > 0) {
+      const node = el("p");
+      node.appendChild(inlineNodes(paragraph.join("\n")));
+      host.appendChild(node);
+    } else {
+      index += 1;
+    }
+    frame.index = index;
+  }
+  return root;
+}

@@ -838,8 +838,8 @@ DOMPurify 3.4.16
 https://github.com/cure53/DOMPurify/tree/3.4.16
 Copyright Cure53 and other contributors.
 Dual-licensed under Apache-2.0 OR MPL-2.0; used here under Apache-2.0.
-The minified production bundle is vendored inline in src/webui/index.html
-(with only the source-map comment removed). Full upstream license text:
+The minified production bundle is vendored in src/webui/vendor/dompurify.min.js
+(assembled into the Web UI by src/webui.zig; only the source-map comment removed). Full upstream license text:
 src/webui/DOMPurify.LICENSE.
 
 ================================================================================

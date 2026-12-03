@@ -1,0 +1,62 @@
+[
+  {
+    "file": "head.html"
+  },
+  {
+    "text": "<style>\n"
+  },
+  {
+    "file": "styles.css"
+  },
+  {
+    "text": "</style>\n</head>\n"
+  },
+  {
+    "file": "body.html"
+  },
+  {
+    "text": "<script id=\"dompurify\">\n"
+  },
+  {
+    "file": "vendor/dompurify.min.js"
+  },
+  {
+    "text": "</script>\n<script>\n"
+  },
+  {
+    "file": "js/core.js"
+  },
+  {
+    "text": "\n"
+  },
+  {
+    "file": "js/markdown.js"
+  },
+  {
+    "text": "\n"
+  },
+  {
+    "file": "js/chat.js"
+  },
+  {
+    "text": "\n"
+  },
+  {
+    "file": "js/stream.js"
+  },
+  {
+    "text": "</script>\n<script id=\"adminScript\">\n"
+  },
+  {
+    "file": "js/admin.js"
+  },
+  {
+    "text": "</script>\n<script id=\"dashboardScript\">\n\n"
+  },
+  {
+    "file": "js/dashboard.js"
+  },
+  {
+    "text": "</script>\n</body>\n</html>\n"
+  }
+]

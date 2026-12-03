@@ -4,7 +4,8 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('src/webui/index.html', 'utf8');
+const { assembleWebuiHtml } = require('./lib/webui_html.cjs');
+const source = assembleWebuiHtml();
 const main = source.match(/<script>([\s\S]*?)<\/script>/)[1];
 const page = vm.createContext({});
 vm.runInContext(main.slice(main.indexOf('function readEta('), main.indexOf('function createStreamingView(')), page);

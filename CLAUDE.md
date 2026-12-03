@@ -99,7 +99,7 @@ that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`, 
 | `docs/private/quality-kld-research.md` | KLD of every intermediate and experimental pack, sweeps, how packs were made |
 | `docs/private/measurement-raw.md` | raw-file paths behind committed measurements, keyed by doc and section |
 | `docs/private/future.md` | future repo work; read at each release; entries leave when started or landed |
-| `docs/private/webui-audit.md` | web UI (`src/webui/index.html`) audit and optimization report |
+| `docs/private/webui-audit.md` | web UI (`src/webui/`) audit and optimization report |
 | `docs/private/fail/` | one file per failed experiment: the numbers that killed it, where its code lives |
 
 Skills: `/release` (release order, gates, CHANGELOG, contributor credit), `/bench` (methodology, claim etiquette),

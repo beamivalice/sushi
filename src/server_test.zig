@@ -23,6 +23,7 @@ const http = @import("http.zig");
 const http_head = @import("http_head.zig");
 const instr = @import("metrics.zig");
 const update_mod = @import("update.zig");
+const webui = @import("webui.zig");
 const request_model = @import("request_model.zig");
 const anthropic_mod = @import("anthropic.zig");
 const chat_completions = @import("chat_completions.zig");
@@ -4513,7 +4514,7 @@ test "chat page: GET / and GET /chat serve the embedded page as HTML" {
         defer t.allocator.free(response);
         try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
         try t.expect(std.mem.indexOf(u8, response, "\r\nContent-Type: text/html; charset=utf-8\r\n") != null);
-        try t.expectEqualStrings(@embedFile("webui/index.html"), responseBody(response));
+        try t.expectEqualStrings(webui.index_html, responseBody(response));
     }
 }
 
@@ -4526,7 +4527,7 @@ test "dashboard page: GET /dashboard and GET /downloads serve the same embedded 
         defer t.allocator.free(response);
         try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
         try t.expect(std.mem.indexOf(u8, response, "\r\nContent-Type: text/html; charset=utf-8\r\n") != null);
-        try t.expectEqualStrings(@embedFile("webui/index.html"), responseBody(response));
+        try t.expectEqualStrings(webui.index_html, responseBody(response));
     }
 }
 

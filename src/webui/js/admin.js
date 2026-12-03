@@ -1,0 +1,1759 @@
+/* Thinking effort tables (GET/POST /v1/settings `effort`): one per family, edited on the Settings page. */
+const EFFORT_WORDS = ["off", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen", deepseek_v41: "DeepSeek", glm5_next: "GLM", hy_v4_flash: "Hy4 Flash", step5_vl: "Step-5" };
+// A word the family has no level for (Qwen high/max, GLM medium/xhigh) that still uses a near one: accepted, served
+// as that word with a notice. Picking a value or a cap serves the word as itself; unticking refuses it.
+function effortIsFold(row, d) {
+  return !!row.builtin.fold_to && d.offered && !d.own && d.sends === "" && d.cap === "";
+}
+// The text the family's chat template renders for a value it receives.
+function effortTemplateText(family, sends) {
+  if (family === "deepseek_v41") return `Reasoning Effort: ${sends} (range 1-100, the higher the value, the more thorough the reasoning)`;
+  if (family === "glm5_next") return `Reasoning Effort: ${String(sends).charAt(0).toUpperCase()}${String(sends).slice(1)}`;
+  if (sends === "low") return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
+  if (sends === "xhigh") return "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+  return `reasoning_effort = ${sends} (the template adds no instruction line)`;
+}
+const effortUses = (family, word, target) => `${EFFORT_FAMILY_LABEL[family]} has no ${word} level, so ${word} uses ${target}`;
+// Whether a row's draft differs from the family's defaults.
+function effortRowChanged(row, d) {
+  const out = effortPostBody({ family: "", default: { builtin: "" }, rows: [row], sends: { kind: "word" } }, { [row.word]: d }, "").effort[""][row.word];
+  return out !== null;
+}
+// A row's draft: { offered: bool, own: bool, sends: text ("" = default), cap: text ("" = default, "none" = no cap) }.
+function effortDraftOf(row) {
+  const f = row.file || {};
+  return { offered: row.value.offered || !!row.value.fold_to, own: f.offered === true, sends: "sends" in f && f.sends != null ? String(f.sends) : "", cap: "cap" in f ? (f.cap == null ? "none" : String(f.cap)) : "" };
+}
+function effortRowValue(row, d) {
+  const sends = d.sends === "" ? row.builtin.sends : row.value.sends_kind === "scale" || /^\d+$/.test(d.sends) ? Number(d.sends) : d.sends;
+  const cap = d.cap === "" ? row.builtin.cap : d.cap === "none" ? null : Number(d.cap);
+  return { offered: d.offered, sends, cap };
+}
+// What is wrong with a row's draft, or null. `fam` is the family's GET entry.
+function effortRowProblem(fam, word, d, defaultWord) {
+  if (word !== "off" && d.sends !== "") {
+    if (fam.sends.kind === "scale") {
+      const n = Number(d.sends);
+      if (!/^\d+$/.test(d.sends.trim()) || n < fam.sends.min || n > fam.sends.max) return `Sends: enter a whole number from ${fam.sends.min} to ${fam.sends.max}.`;
+    } else if (!fam.sends.choices.includes(d.sends)) return `Sends: ${EFFORT_FAMILY_LABEL[fam.family]} takes ${fam.sends.choices.join(", ")}.`;
+  }
+  if (word !== "off" && d.cap !== "" && d.cap !== "none") {
+    const t = d.cap.trim(), n = Number(t);
+    if (!/^\d+$/.test(t) || n < 1 || n > 2147483647) return "Cap: enter a whole number of tokens, 1 or more, or none.";
+  }
+  if (word === "off" && d.offered && !fam.off_offerable) return "Offered: this template has no thinking-off switch.";
+  // Under --think the word it serves must stay offered too, or the flag would stop binding.
+  if ((word === defaultWord || (fam.default.locked && word === fam.default.value)) && (!d.offered || effortIsFold(fam.rows.find((r) => r.word === word), d))) return "The default word must be offered as itself.";
+  return null;
+}
+// The preview of one row: what a request naming `word` gets. `drafts` maps every word to its draft.
+function effortPreview(fam, word, drafts) {
+  const rows = Object.fromEntries(fam.rows.map((r) => [r.word, r]));
+  const own = new Set(EFFORT_WORDS.filter((w) => drafts[w].offered && !effortIsFold(rows[w], drafts[w])));
+  let served = word, lead = "";
+  if (!drafts[word].offered) return { head: `${word} is not offered: a request for it is refused.`, text: "" };
+  if (!own.has(word)) {
+    served = rows[word].builtin.fold_to;
+    if (!own.has(served)) return { head: `${effortUses(fam.family, word, served)}, which is not offered: a request for ${word} is refused.`, text: "" };
+    lead = `${effortUses(fam.family, word, served)}; the reply carries an effort_notice. `;
+  }
+  if (served === "off") return { head: "off: thinking is off; the template closes the thought before the reply.", text: "" };
+  const v = effortRowValue(rows[served], drafts[served]);
+  const capText = v.cap != null ? `cap ${v.cap}, then the thought is closed` : "no cap";
+  return { head: `${lead}${served} sends ${fam.sends.kind === "scale" ? v.sends : `"${v.sends}"`}; ${capText}.`, text: effortTemplateText(fam.family, v.sends) };
+}
+// A model's one-line thinking summary from its /v1/models row; null when the server lists no efforts for it.
+function effortSummary(m) {
+  const words = m?.reasoning_efforts;
+  if (!Array.isArray(words) || !words.length) return null;
+  const family = m.meta?.architecture;
+  if (!(family in EFFORT_FAMILY_LABEL)) return null;
+  const caps = Object.entries(m.reasoning_effort_budgets ?? {}).map(([w, n]) => `${w} ${n}`);
+  const parts = [`Thinking: ${m.default_reasoning_effort ?? words[0]} by default`, caps.length ? `${caps.join(" / ")} tokens` : "no token caps"];
+  return { text: parts.join(" · "), family };
+}
+// The POST body that makes the file hold `drafts`: every row and the default word, null where it is the default.
+function effortPostBody(fam, drafts, defaultWord) {
+  const body = { default: defaultWord === fam.default.builtin ? null : defaultWord };
+  for (const row of fam.rows) {
+    const d = drafts[row.word], out = {};
+    if (row.builtin.fold_to) { if (!d.offered) out.offered = false; else if (!effortIsFold(row, d)) out.offered = true; }
+    else if (d.offered !== row.builtin.offered) out.offered = d.offered;
+    if (row.word !== "off" && d.sends !== "") out.sends = fam.sends.kind === "scale" ? Number(d.sends) : d.sends;
+    if (row.word !== "off" && d.cap !== "") out.cap = d.cap === "none" ? null : Number(d.cap);
+    body[row.word] = Object.keys(out).length ? out : null;
+  }
+  return { effort: { [fam.family]: body } };
+}
+
+/* Models and Settings views: model-settings.json and the SSD prefix cache, through /v1/settings and /v1/prefix-cache. */
+function adminBytes(n) {
+  n = Number(n) || 0;
+  const g = n / 1024 ** 3;
+  if (g >= 0.9995) return `${g.toFixed(g >= 99.95 ? 0 : g >= 9.995 ? 1 : 2)} GiB`;
+  const m = n / 1024 ** 2;
+  if (m >= 1) return `${m.toFixed(m >= 99.95 ? 0 : m >= 9.995 ? 1 : 2)} MiB`;
+  return `${Math.round(n / 1024)} KiB`;
+}
+
+// A pack's size line: what memory takes, then the whole pack when it is over 5% more (tables read from the SSD); a pack
+// that streams from the SSD makes no memory claim, only its total.
+function adminSizeLine(memory, total, streams) {
+  if (streams) return total ? `${adminBytes(total)} total` : "";
+  if (!memory) return total ? `${adminBytes(total)} total` : "";
+  return total > memory * 1.05 ? `${adminBytes(memory)} in memory · ${adminBytes(total)} total` : `${adminBytes(memory)} in memory`;
+}
+
+// Pre-load residency summary from `/v1/models/load-preview` (unloads, donor cedes, co-residence, or pinned blockers).
+// Falls back to the coarse ready-list hint when the server has not returned a preview row.
+function adminLoadPreviewNote(preview, otherReadyIds) {
+  const others = otherReadyIds ?? [];
+  if (!preview || typeof preview !== "object") {
+    return others.length ? `May unload ${others.join(", ")} to make room` : "";
+  }
+  if (preview.already_loaded) return "";
+  if (preview.in_transition) return preview.state === "loading" ? "Already loading" : "Unloading in progress";
+  if (!preview.fits) {
+    const pinned = (preview.pinned ?? []).filter(Boolean);
+    const why = preview.reason === "count_cap" ? "active model limit reached" : "not enough resident memory";
+    return pinned.length ? `Cannot load now: ${why} (in use: ${pinned.join(", ")})` : `Cannot load now: ${why}`;
+  }
+  const unloads = (preview.unload ?? []).map((x) => x && x.id).filter(Boolean);
+  const cedes = (preview.cede ?? []).filter((x) => x && x.id && Number(x.bytes) > 0);
+  const parts = [];
+  if (unloads.length) parts.push(`Will unload ${unloads.join(", ")}`);
+  if (cedes.length) {
+    const totalCede = cedes.reduce((s, x) => s + (Number(x.bytes) || 0), 0);
+    const parked = cedes.some((x) => x.flushes_parked || Number(x.parked_bytes) > 0);
+    const names = cedes.map((x) => x.id).join(", ");
+    parts.push(`${names} will cede ${adminBytes(totalCede)}${parked ? " (flushing cached prompts)" : ""}`);
+  }
+  if (parts.length) return parts.join(" · ");
+  return others.length ? `Co-resides alongside ${others.join(", ")} (no unload needed)` : "";
+}
+
+function adminTokens(n) {
+  return Number(n) > 0 ? fmtTokens(n) : "";
+}
+function adminAgo(unixSec, nowMs) {
+  if (!unixSec) return "-";
+  const s = Math.max(0, Math.round(nowMs / 1000 - unixSec));
+  if (s < 90) return "just now";
+  if (s < 5400) return `${Math.round(s / 60)} min ago`;
+  if (s < 129600) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+// A control's text as the JSON value the API takes. Empty means "use the default" (null removes the key).
+function adminControlValue(spec, text, badInput) {
+  if (badInput) return { ok: false };
+  text = String(text).trim();
+  if (text === "") return { ok: true, value: null };
+  if (spec.type === "bool") return text === "true" || text === "false" ? { ok: true, value: text === "true" } : { ok: false };
+  if (spec.type === "choice") return !spec.choices || spec.choices.includes(text) ? { ok: true, value: text } : { ok: false };
+  // Plain digits only: Number() also takes 1e3, 0x10 and Infinity.
+  if (spec.max_decimals === 1) {
+    if (!/^\d+(\.\d)?$/.test(text)) return { ok: false };
+  } else if (!(spec.type === "int" ? /^[+-]?\d+$/ : /^[+-]?(\d+\.?\d*|\.\d+)$/).test(text)) return { ok: false };
+  const x = Number(text);
+  if (!Number.isFinite(x) || x < spec.min || x > spec.max) return { ok: false };
+  return { ok: true, value: x };
+}
+// What is wrong with a typed value, or null.
+function adminProblem(spec, text) {
+  if (adminControlValue(spec, text).ok) return null;
+  if (spec.max_decimals === 1) return `Enter a number from ${spec.min} to ${spec.max} (at most 1 decimal digit)`;
+  const noun = spec.type === "int" ? "a whole number" : "a number";
+  return spec.max >= 4294967295 ? `Enter ${noun} of ${spec.min} or more` : `Enter ${noun} from ${spec.min} to ${spec.max}`;
+}
+// A file value as its control shows it.
+function adminFileText(value) { return value == null ? "" : String(value); }
+// The keys whose control differs from the file: { set: {key: value|null}, bad: key|null }. `badInput` names the number
+// boxes holding half a number, which read as empty but are not "remove the key".
+function adminChanges(specs, settings, texts, badInput = {}) {
+  const set = {};
+  for (const spec of specs) {
+    if (settings[spec.name]?.locked || !(spec.name in texts)) continue;
+    const parsed = adminControlValue(spec, texts[spec.name], badInput[spec.name]);
+    if (!parsed.ok) return { set: {}, bad: spec.name };
+    if (!adminSameAsFile(parsed, settings[spec.name]?.file)) set[spec.name] = parsed.value;
+  }
+  return { set, bad: null };
+}
+// A context above the token budget can never be held. A file context is lowered to the budget and the note says why; a
+// context a launch flag holds is never written: the note is the server's refusal, which the save shows instead of posting.
+function adminContextWithinBudget(set, settings) {
+  const after = (k) => Number((k in set ? set[k] : settings[k]?.file) ?? 0) || 0;
+  const budget = after("max_kv_tokens");
+  if (settings.ctx_size?.locked) {
+    const flag = Number(settings.ctx_size.flag) || 0;
+    if (!(flag > 0 && budget > 0 && flag > budget)) return null;
+    return `--ctx-size ${flag} is above this model's max_kv_tokens ${budget}, the tokens its requests may hold together; lower --ctx-size or raise max_kv_tokens`;
+  }
+  const ctx = after("ctx_size");
+  if (!(ctx > 0 && budget > 0 && ctx > budget)) return null;
+  set.ctx_size = budget;
+  return `Context length lowered to ${budget.toLocaleString()} tokens: one conversation cannot exceed this model's Total KV cache (tokens).`;
+}
+// A parsed control against the file's value: "065536" is the saved 65536.
+function adminSameAsFile(parsed, file) {
+  const saved = adminFileText(file);
+  return parsed.value === null ? saved === "" : String(parsed.value) === saved;
+}
+// The server's message, or one short line; never a page of HTML.
+function adminErrorText(e) {
+  const m = String(e?.message || e);
+  try { return JSON.parse(m.slice(m.indexOf("{"))).error.message; } catch {}
+  if (/failed to fetch|networkerror|load failed/i.test(m)) return "Cannot reach the server. Check that sushi is running.";
+  const status = m.match(/^(\d{3})\b/);
+  return status ? `The server answered with error ${status[1]}. Try again; if it repeats, check the server log.` : m.slice(0, 120);
+}
+// The failures an action left, a message per key (a Map or an object): they go the moment that action is tried again,
+// so what shows afterwards belongs to the new attempt. No key clears every one.
+function adminAttempt(failed, key) {
+  if (key === undefined) { if (typeof failed.clear === "function") failed.clear(); else for (const k of Object.keys(failed)) delete failed[k]; }
+  else if (typeof failed.clear === "function") failed.delete(key);
+  else delete failed[key];
+}
+// A model form's Save: a refusal sits on the setting it names, else on the form, and blocks nothing; the next Save or
+// an edit of that value answers it.
+function adminSaveStarted(P) { adminAttempt(P.refused); P.saveError = ""; }
+function adminSaveRefused(P, key, text) { if (key) P.refused[key] = text; else P.saveError = text; }
+function adminEdited(P, key) { adminAttempt(P.refused, key); P.saveError = ""; }
+// Decode and prefill tok/s between two server samples ([t_ms, gen_tokens, prefill_tokens, ...]); 0 across a gap or on
+// the first sample. A prefill counter that fell started a new prefill, so its value is the tokens added.
+function historyRates(prev, row, gapMs) {
+  if (!prev) return { gen: 0, pre: 0 };
+  const ms = row[0] - prev[0];
+  if (!(ms > 0) || ms > gapMs) return { gen: 0, pre: 0 };
+  return { gen: Math.max(0, row[1] - prev[1]) / (ms / 1000), pre: (row[2] < prev[2] ? row[2] : row[2] - prev[2]) / (ms / 1000) };
+}
+// Compact (the default) shows the essentials; Advanced adds detail. The choice is remembered.
+function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact"; }
+(() => {
+  const q = (id) => document.getElementById(id);
+  const h = (tag, attrs, ...kids) => {
+    const n = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (k === "class") n.className = v; else if (k === "text") n.textContent = v; else if (k.startsWith("on")) n.addEventListener(k.slice(2), v); else if (v !== false && v != null) n.setAttribute(k, v === true ? "" : v);
+    }
+    n.append(...kids.filter((kid) => kid != null));
+    return n;
+  };
+  // Writes that skip an unchanged value, so a poll that finds nothing new touches no node.
+  const setText = (n, t) => { if (n.textContent !== t) n.textContent = t; };
+  const setHidden = (n, hide) => { if (n.hidden !== hide) n.hidden = hide; };
+  const fill = (n, sig, build) => { if (n.dataset.sig !== sig) { n.dataset.sig = sig; n.replaceChildren(...build()); } };
+  const modeNow = () => document.body.dataset.mode;
+  const GiB = 1024 ** 3;
+  const kvRows = (rows, mono) => rows.flatMap(([k, v]) => [h("span", { text: k }), h("span", { class: mono?.includes(k) ? "mono" : "", text: v })]);
+  async function withBusy(btn, label, fn) {
+    if (btn.disabled) return;
+    const was = btn.textContent;
+    btn.disabled = true; btn.setAttribute("aria-busy", "true"); btn.textContent = label;
+    try { return await fn(); } finally { btn.disabled = false; btn.removeAttribute("aria-busy"); btn.textContent = was; }
+  }
+  const failToast = (what, e) => toast(`${what} failed: ${adminErrorText(e)}`, "err", { stay: true });
+  // A server message names settings by their key; the page names them by their label.
+  const labelled = (text) => text.replace(/\b[a-z]+(?:_[a-z]+)+\b/g, (key) => KEY[key]?.[0] ?? key);
+
+  const applyMode = (mode) => {
+    document.body.dataset.mode = mode;
+    for (const b of document.querySelectorAll(".seg [data-mode]")) b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
+  };
+  applyMode(uiModeOf((() => { try { return localStorage.getItem("sushi-ui-mode"); } catch { return null; } })()));
+  for (const b of document.querySelectorAll(".seg [data-mode]")) b.addEventListener("click", () => {
+    if (modeNow() === b.dataset.mode) return;
+    try { localStorage.setItem("sushi-ui-mode", b.dataset.mode); } catch {}
+    applyMode(b.dataset.mode);
+    window.dispatchEvent(new Event("sushi-mode"));
+  });
+
+  // key: [label, help, launch flag, tooltip: why it matters and a sensible value, engineering name or ""]
+  const KEY = {
+    ctx_size: ["Context length", "Maximum tokens one conversation can hold (prompt + reply). Empty lets sushi pick the most that fits in memory.", "--ctx-size",
+      "A longer context fits bigger chats and files but takes more memory. Leave it empty unless a long request is refused.", "context window"],
+    kv_quant: ["KV cache precision", "How precisely the model stores its working memory of the conversation (the KV cache). 8-bit is the default; 16-bit is exact and twice the size.", "--kv-quant",
+      "Fewer bits fit a longer conversation in the same memory, at a small quality cost. 8-bit suits almost everyone.", ""],
+    mtp: ["Speculative decoding", "The model drafts a few tokens ahead and verifies them in one step, for faster generation. Default: on where the model can.", "--mtp",
+      "Usually makes generation faster at no cost to quality. Turn it off only to save a little memory or to compare speeds. It uses the model's own draft head (MTP).", ""],
+    memory_budget_gb: ["Memory budget (GiB)", "Total RAM budget for this model when streaming from SSD: resident weights, expert cache, and serving all fit inside it. Supports 1 decimal place (e.g. 45.5).", "--memory-budget-gb",
+      "Setting it makes the model run partly from the SSD within this total RAM cap, so it fits in less memory at some cost in speed. Leave it empty if the model fits in memory.", "total memory budget"],
+    ssd_budget_gb: ["Memory for SSD streaming (GiB, deprecated)", "Deprecated (removed in Sushi 2.0): weights-only SSD streaming budget. Clear this and use Memory budget (GiB) instead.", "--ssd-budget-gb",
+      "Deprecated: budgets weights only (KV and serving sit beside it). Clear this and use Memory budget (GiB) (--memory-budget-gb) instead.", "expert streaming budget (deprecated)"],
+    ssd_prefetch: ["SSD read-ahead (%)", "Share of the SSD's speed sushi may use to read model parts before they are needed. 0 turns it off.", "--ssd-prefetch",
+      "Reading ahead can speed up a model that runs partly from the SSD. 0 (off) is the default.", "expert prefetch"],
+    preserve_thinking: ["Keep earlier thinking", "Keeps the model's earlier thinking in the conversation it rereads each turn.", "--preserve-thinking",
+      "Can help long, multi-step tasks, but fills the context faster. The default follows the model's own chat format.", ""],
+    vision: ["Vision (image input)", "Loads the part of the model that reads images. Off saves its memory.", "--vision",
+      "Turn it off if you only chat in text and want the memory back.", ""],
+    ds41_cooler: ["Use Sushi's Cooler Engine instead of MLX", "Generates DeepSeek 4.1 text on Sushi Cooler, the engine built for this Mac, which uses less processor power than MLX. Untick it to go back to MLX if something breaks, and please report the problem.", "--ds41-mlx-engine",
+      "Ticked is the default and the better choice. Untick it only if DeepSeek 4.1 answers wrongly or crashes, then report the issue so it can be fixed. It takes effect the next time the model loads.", "Sushi Cooler engine"],
+    qwen_cooler: ["Use Sushi's Cooler Engine instead of MLX", "Generates Qwen3.8 text on Sushi Cooler, the engine built for this Mac, which uses less processor power than MLX. Untick it to go back to MLX if something breaks, and please report the problem.", "--qwen-mlx-engine",
+      "Ticked is the default and the better choice. Untick it only if Qwen3.8 answers wrongly or crashes, then report the issue so it can be fixed. It takes effect the next time the model loads.", "Sushi Cooler engine"],
+    max_tokens: ["Max generated tokens", "The most tokens a request may generate, thinking included, when an app sets no limit of its own. An app's own limit wins.", "--max-tokens",
+      "A token is about three quarters of a word. Empty uses the model's default.", ""],
+    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Hy4-Flash). Faster, but routing is not exact and quality may drop. 0 is off (exact, default); max is 2.", "--expert-cache-bias",
+      "Only useful when generation is slow because routed experts stream from SSD. Higher values bias harder toward cached experts (faster, less exact); enabling starts at 0.2. Leave off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
+    yarn_factor: ["Context extension", "Stretches the model's context window with YaRN. It can lower quality on short prompts, and a longer context needs more memory.", "",
+      "Use it only when you need a conversation longer than the model's own window. Leave it on Model default otherwise.", "YaRN rope scaling"],
+    prefill_chunk_max: ["Widest prompt step (rows)", "The most tokens the model reads at once while it reads a prompt. A wider step reads a long prompt faster and takes more memory.", "--prefill-chunk-max",
+      "Lower it if a long prompt runs out of memory. It takes effect the next time the model loads.", "prefill chunk max (prefill_chunk_max)"],
+    prefill_chunk_min: ["Narrowest prompt step (rows)", "The fewest tokens the model reads at once while it reads a prompt, for a step that does not fit wider. Equal to the widest, it pins every step.", "--prefill-chunk-min",
+      "Raise it only when a prompt that fails to fit should be refused instead of read in smaller steps. It takes effect the next time the model loads.", "prefill chunk min (prefill_chunk_min)"],
+    max_concurrent: ["Max concurrent requests", "Maximum requests this model runs in parallel; additional requests wait in the queue. Empty uses the server default.", "--max-concurrent",
+      "1 suits most setups (subsequent requests wait their turn). Raise it to serve multiple chats in parallel when you have enough KV cache memory. Takes effect the next time the model loads.", ""],
+    max_kv_tokens: ["Total KV cache (tokens)", "Maximum KV cache tokens this model may hold across all running requests and cached conversations combined. Empty means no cap.", "",
+      "Caps total KV cache tokens shared by active requests and cached prompts. A request that would pass the cap waits; a single request larger than the cap is refused. Takes effect the next time the model loads.", "max KV tokens"],
+    prefix_cache_disk_gb: ["SSD prompt cache (GiB)", "Disk space for saved prompts for this model, in GiB. 0 turns the SSD tier off; empty uses the server default. Resizes a loaded model's SSD tier at once.", "--prefix-cache-disk",
+      "How much SSD space this model's saved prompts may use, in GiB. 0 turns off SSD persistence for this model; empty inherits the server default.", "SSD prefix cache size"],
+    prefix_cache_mem_gb: ["RAM prompt cache (GiB)", "RAM budget for hot in-memory prompt reuse for this model, in GiB (up to 1 decimal place). 0 turns RAM caching off; empty uses the server default.", "--prefix-cache-mem",
+      "How much RAM this model may keep for instant prompt reuse without SSD reads. 0 turns off the RAM tier for this model; empty inherits the server default. Takes effect the next time the model loads.", "RAM prefix cache size"],
+    loop: ["Enable looped reasoning", "Runs the model's recurrent core for multiple passes using its baked <model-dir>/loop/ adapter. Off by default; takes effect the next time the model loads.", "--loop",
+      "Enables multi-pass looped decoding on models that ship a baked loop adapter. Leave off for standard single-pass decoding.", "looped decoder"],
+    loop_depth: ["Pass depth", "Number of recurrent passes through the looped core (1–8). Empty uses the loop export's trained pass count.", "--loop-depth",
+      "More passes spend extra compute per token on the looped core. Leave empty to use the export's trained pass count. Takes effect the next time the model loads.", "loop pass depth"],
+    loop_cd_omega: ["LoopCD ω", "Contrastive decoding weight (0–4, step 0.05) extrapolating the final pass past an earlier reference pass during thinking. 0 turns LoopCD off.", "--loopcd-omega",
+      "Amplifies the residual delta between the final pass and the reference pass at the final pass's RMS. 0 is off (default). Takes effect the next time the model loads.", "LoopCD-Hidden omega"],
+    loop_cd_ref: ["Reference pass", "Earlier pass that LoopCD compares the final pass against: Previous pass (prev, default) or First pass (first).", "--loopcd-ref",
+      "Only applies when LoopCD ω > 0 and pass depth is at least 2. Takes effect the next time the model loads.", "LoopCD-Hidden reference pass"],
+  };
+  const CONTEXT_KEYS = ["ctx_size", "kv_quant", "max_kv_tokens", "max_concurrent"];
+  const COMMON = ["mtp", "vision", "memory_budget_gb", "max_tokens", "yarn_factor"];
+  const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref"];
+  const CHOICE_LABEL = { yarn_factor: { 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
+  const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
+  // What the server would use with the key unset, as the label of the Default choice; a bare "Default" when it cannot say.
+  const defaultLabel = (m, spec) => {
+    if (spec.name === "yarn_factor") return "Model default";
+    if (spec.name === "loop") return "Default (Off)";
+    if (spec.name === "loop_depth") {
+      const tp = loopMeta(m)?.trained_passes;
+      return tp && tp > 1 ? `Default (${tp} trained)` : "Default";
+    }
+    if (spec.name === "loop_cd_omega") return "Default (0)";
+    if (spec.name === "loop_cd_ref") return "Default (Previous pass)";
+    if (spec.name === "max_kv_tokens" && !Number(m.defaults?.[spec.name] ?? 0)) return "No cap";
+    if (spec.name === "prefix_cache_disk_gb") {
+      const v = m.defaults?.prefix_cache_disk_gb;
+      if (v != null) return Number(v) === 0 ? "Default (Off)" : `Default (${Number(v).toLocaleString("en-US")})`;
+      const srv = A.settings?.server?.prefix_cache_disk_gb;
+      if (srv) return !srv.ask_bytes ? "Default (Off)" : `Default (${+(srv.ask_bytes / GiB).toFixed(2)})`;
+      return "Default";
+    }
+    if (spec.name === "prefix_cache_mem_gb") {
+      const v = m.defaults?.prefix_cache_mem_gb;
+      if (v != null) return Number(v) === 0 ? "Default (Off)" : `Default (${Number(v).toLocaleString("en-US")})`;
+      const srv = A.settings?.server?.prefix_cache_mem_gb;
+      if (srv) return !srv.ask_bytes ? "Default (Off)" : `Default (${+(srv.ask_bytes / GiB).toFixed(1)})`;
+      return "Default (Off)";
+    }
+    if (spec.name === "max_concurrent") {
+      const v = m.defaults?.max_concurrent;
+      if (v != null) return `Default (${Number(v).toLocaleString("en-US")})`;
+      const srv = A.settings?.server?.max_concurrent;
+      if (srv) {
+        const base = Number(srv.file ?? srv.default);
+        if (Number.isFinite(base) && base > 0) {
+          const cap = Number(m.limits?.max_concurrent?.max);
+          const shown = Number.isFinite(cap) && cap > 0 ? Math.min(base, cap) : base;
+          return `Default (${shown.toLocaleString("en-US")})`;
+        }
+      }
+      return "Default";
+    }
+    const v = m.defaults?.[spec.name];
+    if (v == null) return "Default";
+    if (spec.type === "bool") return `Default (${v ? "On" : "Off"})`;
+    if (spec.type === "choice") return `Default (${choiceLabel(spec.name, String(v)).replace(/ \(.*\)$/, "")})`;
+    return `Default (${Number(v).toLocaleString("en-US")})`;
+  };
+  // The RoPE and window a Context extension choice leaves the model with, from the config.json's own `rope` (native window first).
+  const ropeHint = (r, factor) => {
+    const n = (x) => Number(x).toLocaleString("en-US");
+    if (!r) return "";
+    if (factor) return `RoPE: yarn, factor ${factor}, original ${n(r.native)} · up to ${n(r.native * factor)} tokens`;
+    return r.method === "yarn" ? `Model default: yarn, factor ${r.factor}, original ${n(r.native)} · up to ${n(r.window)} tokens` : `Model default: no extension · up to ${n(r.window)} tokens`;
+  };
+  const isOff = (flag) => flag === "off" || flag === "false" || flag === "--loop off" || flag === "--loop-depth 1" || flag === "--ds41-mlx-engine" || flag === "--qwen-mlx-engine" || /^--no-/.test(flag);
+  // The server may send a flag's whole spelling ("--qwen-mlx-engine") or just its value ("8").
+  const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache" }[key] ?? "";
+  // The model-settings.json key beside its launch flag, after any engineering name the plain label replaced.
+  const keyTerm = (key, eng = KEY[key]?.[4]) => `${[eng, key].filter(Boolean).join(", ")}${flagName(key) ? ` (${flagName(key)})` : ""}`;
+  const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" || key === "loop" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
+  const flagHelp = (key, flag) => { const text = flagText(key, flag); return `Set by ${text ? `${text} at launch` : "a launch flag"}. Start sushi without the flag to change it here.`; };
+  const flagShown = (spec, flag) => {
+    if (spec.type !== "choice") return String(flag);
+    const text = adminFileText(flag), hit = spec.choices.includes(text) ? text : spec.choices.find((c) => text.split(/[\s=-]+/).includes(c));
+    return hit ? choiceLabel(spec.name, hit) : "Set at launch";
+  };
+
+  const A = { view: "chat", stores: { settings: new Store(), cache: new Store() },
+    get settings() { return this.stores.settings.value; },
+    get cache() { return this.stores.cache.value; },
+    // The cache's failure counts only while the page wants the cache.
+    get error() { const e = this.stores.settings.error ?? (needCache() ? this.stores.cache.error : null); return e && adminErrorText(e); },
+    sel: null, auto: null, leaving: false, passNav: false, form: null, per: new Map(), props: new Map(), propsSig: new Map(), propsBusy: new Set(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, cacheMemText: null, dirText: null, portText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, tbody: "",
+    busy: new Set(), wsample: null, rates: new Map() };
+  const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, badInput: {}, moreOpen: null, saveError: "" }); return A.per.get(id); };
+  const loopMeta = (m) => (m ? (m.state === "ready" ? A.props.get(m.id)?.settings?.loop : null) ?? m.loop ?? m.meta?.loop ?? null : null);
+  const loopVisible = (m) => { const l = loopMeta(m); return !!(l && l.supported && (l.baked_available || l.active)); };
+  function pruneModelProps(rows) {
+    const readyIds = new Set(rows.filter((x) => x.state === "ready").map((x) => x.id));
+    for (const id of [...A.props.keys()]) if (!readyIds.has(id)) { A.props.delete(id); A.propsSig.delete(id); }
+  }
+
+  // /v1/models says which models exist and /v1/settings adds each one's saved settings: a model the settings still list
+  // after the server dropped it is gone. Until /v1/models has answered, the settings stand in.
+  const rowsOf = () => {
+    const saved = new Map((A.settings?.models ?? []).map((m) => [m.id, m]));
+    const byId = modelStore.answered ? new Map() : saved;
+    for (const m of modelStore.list) byId.set(m.id, { ...saved.get(m.id), ...m });
+    return [...byId.values()].map((m) => ({ ...m, settings: m.settings ?? {}, state: m.state === "error_state" ? "error" : m.state === "evicting" ? "unloaded" : m.state }));
+  };
+  const info = (id) => rowsOf().find((m) => m.id === id);
+  // A pack's two sizes: what loads into memory (the model row) and what the pack holds in full (the catalog row).
+  const samePath = (a, b) => !!a && !!b && a.replace(/\/+$/, "") === b.replace(/\/+$/, "");
+  const fullSizeOf = (m) => m.bytes_total ?? D.data?.packs.find((p) => p.installed && samePath(p.path, m.path))?.size_bytes ?? null;
+  const inMemorySizeOf = (p) => (p.installed ? rowsOf().find((m) => samePath(m.path, p.path))?.bytes_on_disk ?? null : null);
+  const isLoaded = (m) => m.state === "ready" || m.state === "loading" || modelStore.pending.has(m.id);
+  const selLoaded = () => info(A.sel)?.state === "ready";
+  const needCache = () => A.view === "settings" || selLoaded();
+  const wide = () => window.matchMedia("(min-width: 1024px)").matches;
+  const hashId = () => { try { return decodeURIComponent(location.hash.slice(1)); } catch { return ""; } };
+
+  // The write rate of each namespace's tier, from the cumulative `written_bytes` of two polls. A gap, a restarted tier or a
+  // reset view shows no rate rather than one built across it.
+  function sampleWrites(c, now) {
+    const prev = A.wsample;
+    if (prev && now - prev.t < 2000) return;
+    const cur = new Map(c.namespaces.filter((n) => n.tier).map((n) => [n.id, n.tier.written_bytes]));
+    A.rates = new Map();
+    if (prev && now - prev.t < 60_000) for (const [id, bytes] of cur) if (prev.cur.has(id) && bytes >= prev.cur.get(id)) A.rates.set(id, (bytes - prev.cur.get(id)) / ((now - prev.t) / 1000));
+    A.wsample = { t: now, cur };
+  }
+  async function refreshPreviews() {
+    if (A.view !== "models" || A.previewBusy) return;
+    A.previewBusy = true;
+    try {
+      const r = await api("/v1/models/load-preview");
+      if (!r.ok) return;
+      const body = await r.json();
+      if (!Array.isArray(body?.data)) return;
+      const next = new Map(body.data.map((row) => [row.model, row]));
+      const sig = JSON.stringify(body.data);
+      A.previews = next;
+      if (sig !== A.previewSig) {
+        A.previewSig = sig;
+        renderAll();
+      }
+    } catch { /* non-fatal: falls back to coarse ready-list hint */ } finally {
+      A.previewBusy = false;
+    }
+  }
+  async function refreshModelProps(id) {
+    if (A.view !== "models" || !id || A.propsBusy.has(id)) return;
+    const m = info(id);
+    if (!m || m.state !== "ready") {
+      if (A.props.delete(id) || A.propsSig.delete(id)) renderAll();
+      return;
+    }
+    A.propsBusy.add(id);
+    try {
+      const r = await api(`/props?model=${encodeURIComponent(id)}`);
+      if (!r.ok) return;
+      const body = await r.json();
+      if (!body || typeof body !== "object" || info(id)?.state !== "ready") return;
+      const sig = JSON.stringify(body.settings?.loop ?? null);
+      A.props.set(id, body);
+      if (sig !== A.propsSig.get(id)) {
+        A.propsSig.set(id, sig);
+        renderAll();
+      }
+    } catch { /* non-fatal: falls back to /v1/settings and /v1/models loop metadata */ } finally {
+      A.propsBusy.delete(id);
+    }
+  }
+  async function refresh() {
+    if (A.view !== "models" && A.view !== "settings" && A.view !== "downloads") return;
+    const wantCache = needCache();
+    clearTimeout(A.retry);
+    // Each store applies its own answer: one failing read never costs the other its good one.
+    const [, cache] = await Promise.all([A.stores.settings.read(() => apiText("/v1/settings")), wantCache ? A.stores.cache.read(() => apiText("/v1/prefix-cache")) : null, A.view === "models" ? refreshPreviews() : null, A.view === "models" && A.sel ? refreshModelProps(A.sel) : null]);
+    if (wantCache && cache && !cache.stale && !cache.error && A.cache) sampleWrites(A.cache, Date.now());
+    if (A.error) { clearTimeout(A.retry); A.retry = setTimeout(refresh, 4000); }
+    renderAll();
+    // The selected model turned out loaded only now (the page opened on its link): its cache or props has not been asked for.
+    if (!wantCache && needCache() && !A.cache && !A.error) refresh();
+    else if (A.view === "models" && selLoaded() && A.sel && !A.props.has(A.sel)) refreshModelProps(A.sel);
+  }
+  function alertIn(node, message, retry) {
+    if ((node.dataset.msg ?? "") === (message ?? "")) return;
+    node.dataset.msg = message ?? "";
+    node.hidden = !message;
+    node.replaceChildren(...(message ? [h("span", { text: message }), ...(retry ? [h("button", { class: "btn sm", type: "button", text: "Retry", onclick: refresh })] : [])] : []));
+  }
+
+  // limits[key]: { choices, max, unset: [keys], disabled, why }, present only for a constrained key.
+  const specsOf = (m) => (A.settings?.model_keys ?? []).filter((spec) => {
+    if (LOOP_KEYS.includes(spec.name)) return loopVisible(m);
+    const s = m.settings[spec.name];
+    return s?.file != null || s?.flag != null || (m.keys ?? []).includes(spec.name) || (modeNow() === "advanced" && !!m.limits?.[spec.name]?.disabled);
+  }).map((spec) => { const max = m.limits?.[spec.name]?.max, min = Math.max(spec.min, CONTEXT_FLOOR[spec.name] ?? 0); return max < spec.max || min > spec.min ? { ...spec, min, max: Math.min(max ?? Infinity, spec.max) } : spec; });
+  // A window smaller than this cannot hold a chat template and a question.
+  const CONTEXT_FLOOR = { ctx_size: 256 };
+  const isSet = (m, k) => { const s = m.settings[k], t = per(m.id).texts; return s?.locked ? s.flag != null : k in t ? t[k] !== "" : s?.file != null; };
+  const whyDisabled = (m, key) => {
+    const lim = m.limits?.[key];
+    if (lim?.disabled) return lim.why || "Not available for this model.";
+    if (lim?.unset?.some((k) => isSet(m, k))) return lim.why || "Not used with the settings above.";
+    return "";
+  };
+  // The unsaved values worth sending: valid, for a key that is not locked or switched off.
+  const sendable = (m) => Object.fromEntries(Object.entries(per(m.id).texts).filter(([k]) => !per(m.id).errors[k] && !whyDisabled(m, k)));
+  function dirtyKeys(id) {
+    const m = info(id);
+    if (!m) return [];
+    const P = per(id);
+    return [...new Set([...Object.keys(adminChanges(specsOf(m), m.settings, sendable(m), P.badInput).set), ...invalidKeys(m)])];
+  }
+  const invalidKeys = (m) => Object.keys(per(m.id).errors).filter((k) => per(m.id).errors[k] && !whyDisabled(m, k));
+  const isDirty = (id) => !!id && dirtyKeys(id).length > 0;
+  // True when the saved file differs from what the loaded model started with.
+  // A file value the loader drops (a key the model lacks, a choice it cannot store) is never stamped on a load.
+  const dropped = (m, key) => { const lim = m.limits?.[key], file = adminFileText(m.settings[key]?.file); return !!lim?.disabled || (!!lim?.choices && file !== "" && !lim.choices.includes(file)); };
+  const needsReload = (m) => m.state === "ready" && !!m.loaded_with && specsOf(m).some((spec) => !m.settings[spec.name]?.locked && !dropped(m, spec.name) && adminFileText(m.loaded_with[spec.name]) !== adminFileText(m.settings[spec.name]?.file));
+  const rootsInUse = (d) => [...new Set([...d.boot_roots, ...(!d.locked && d.file ? [d.file] : [])])];
+  const savedCount = (m) => specsOf(m).filter((spec) => m.settings[spec.name]?.file != null).length;
+
+  const dotOf = (m) => modelStore.pending.has(m.id) || m.state === "loading" ? "busy" : { ready: "ok", error: "err" }[m.state] ?? "off";
+  // `streaming` in /v1/models means the pack can stream; it does only when it must or an SSD budget is set.
+  const streamsExperts = (m) => !!(m.streaming_required || m.memory_budget_gb || m.ssd_budget_gb);
+
+  // Why the last load failed: the server's own answer for a failed model, else this session's note of a refusal.
+  const loadError = (m) => m.state === "error" ? loadFailureText(m.error ?? "") : modelStore.failed.get(m.id)?.message ?? "";
+  const evictNote = (m) => adminLoadPreviewNote(A.previews.get(m.id), modelStore.list.filter((x) => x.state === "ready" && x.id !== m.id).map((x) => x.id));
+  function metaOf(m) {
+    const failed = loadError(m), n = savedCount(m), ready = m.state === "ready" && !!m.bytes_resident, streams = streamsExperts(m);
+    const phrase = modelStore.pending.has(m.id) || m.state === "loading" ? "Loading…" : m.state === "error" || (failed && m.state === "unloaded") ? `Load failed${failed && m.id !== A.sel ? ` · ${failed.split("\n")[0].slice(0, 60)}` : ""}` : !ready && streams ? "runs partly from SSD" : n ? `${n} saved` : "";
+    return [adminSizeLine(ready ? m.bytes_resident : m.bytes_on_disk, fullSizeOf(m), !ready && streams), phrase].filter(Boolean).join(" · ");
+  }
+  function renderList(rows) {
+    const list = q("modelsList");
+    setHidden(q("modelsFilterBox"), rows.length <= 6);
+    if (rows.length <= 6 && q("modelsFilter").value) q("modelsFilter").value = "";
+    const filter = q("modelsFilter").value.trim().toLowerCase();
+    q("modelsFilter").placeholder = `Filter ${rows.length} models`;
+    const shown = rows.filter((m) => !filter || m.id.toLowerCase().includes(filter)).sort((a, b) => a.id.localeCompare(b.id));
+    const live = shown.filter(isLoaded), both = live.length && live.length < shown.length;
+    const state = (m) => [m.id, dotOf(m), metaOf(m), m.id === A.sel, isDirty(m.id), m.state, modelStore.pending.has(m.id), evictNote(m)];
+    const roots = rootsInUse(A.settings?.server.models_dir ?? { boot_roots: [] }).join(", ") || "the models folder";
+    const item = (m) => {
+      const canLoad = (m.state === "unloaded" || m.state === "error") && !modelStore.pending.has(m.id);
+      const open = (e) => { if (e.metaKey || e.ctrlKey || e.shiftKey) return; e.preventDefault(); trySelect(m.id); };
+      return h("div", { class: `row${m.id === A.sel ? " selected" : ""}`, role: "listitem", "data-id": m.id, onclick: (e) => { if (e.target === e.currentTarget) trySelect(m.id); } },
+        h("span", { class: `dot ${dotOf(m)}` }), h("a", { class: "main", href: `/models#${encodeURIComponent(m.id)}`, "aria-current": m.id === A.sel ? "true" : null, onclick: open, onkeydown: (e) => { if (e.key === " ") open(e); } }, h("div", { class: "name", text: m.id }), h("div", { class: `meta${m.state === "error" && !modelStore.pending.has(m.id) ? " err" : ""}`, text: metaOf(m) })),
+        isDirty(m.id) ? h("span", { class: "edit-dot", title: "Unsaved changes" }) : null,
+        canLoad ? h("button", { class: "btn sm", type: "button", text: "Load", title: evictNote(m) || null, onclick: (e) => { e.stopPropagation(); modelStore.act(m.id, "load"); } }) : null);
+    };
+    const group = (t) => h("div", { class: "group-l", text: t });
+    const at = document.activeElement, held = list.contains(at) ? { id: at.closest(".row")?.dataset.id, button: at.tagName === "BUTTON" } : null;
+    fill(list, JSON.stringify([shown.map(state), both, rows.length, roots]), () => shown.length
+      ? [...(both ? [group("Loaded")] : []), ...live.map(item), ...(both ? [group("On disk")] : []), ...shown.filter((m) => !live.includes(m)).map(item)]
+      : [h("div", { class: "empty" }, h("span", { text: rows.length ? "No model matches the filter." : `No models in ${roots}. Download a pack, or put a pack folder there.` }),
+        ...(rows.length ? [] : [" ", h("button", { class: "btn sm primary", type: "button", text: "See available packs", onclick: () => q("modelsTabAvailable").click() }), " ", ...(A.settings?.server.models_dir.locked ? [] : [h("button", { class: "btn sm", type: "button", text: "Choose folder…", onclick: pickModelsDir })])]))]);
+    if (held?.id && !list.contains(document.activeElement)) {
+      const r = list.querySelector(`[data-id="${CSS.escape(held.id)}"]`);
+      ((held.button ? r?.querySelector("button") : null) ?? r?.querySelector(".main"))?.focus();
+    }
+  }
+  q("modelsList").addEventListener("keydown", (e) => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+    const rows = [...q("modelsList").querySelectorAll(".row .main")], at = rows.indexOf(e.target.closest(".main"));
+    if (at < 0) return;
+    e.preventDefault();
+    rows[e.key === "Home" ? 0 : e.key === "End" ? rows.length - 1 : Math.max(0, Math.min(rows.length - 1, at + (e.key === "ArrowDown" ? 1 : -1)))].focus();
+  });
+
+  async function leaveOk() {
+    const cur = A.sel;
+    if (!cur || !isDirty(cur)) return true;
+    const n = dirtyKeys(cur).length;
+    const ok = await confirmAction({ title: `Discard unsaved changes to ${cur}?`, body: `${n} unsaved change${n === 1 ? "" : "s"} will be lost.`, confirm: "Discard", cancel: "Keep editing" });
+    if (ok) Object.assign(per(cur), { texts: {}, errors: {} });
+    return ok;
+  }
+  async function trySelect(id) {
+    if (id !== A.sel && !(await leaveOk())) return;
+    history.pushState(null, "", `/models#${encodeURIComponent(id)}`);
+    renderAll();
+    if (selLoaded() && !A.cache) refresh();
+    else if (selLoaded()) refreshModelProps(id);
+  }
+  // With no model in the URL a wide screen opens one, and keeps it: a load elsewhere never moves it under an edit.
+  function selectionNow(rows) {
+    const want = hashId();
+    if (want) return rows.some((m) => m.id === want) ? want : null;
+    if (!wide() || !rows.length) return null;
+    if (!rows.some((m) => m.id === A.auto)) A.auto = (rows.find((m) => m.state === "ready") ?? rows.slice().sort((a, b) => a.id.localeCompare(b.id))[0]).id;
+    return A.auto;
+  }
+  // Back, Forward and a typed hash. Until the leave prompt is answered the old model stays on screen.
+  async function onNav() {
+    if (A.view !== "models" || A.leaving || !location.pathname.startsWith("/models")) return;
+    A.auto = null;
+    if (A.sel && selectionNow(rowsOf()) !== A.sel && isDirty(A.sel)) {
+      A.leaving = true;
+      const ok = await leaveOk();
+      A.leaving = false;
+      if (!ok) history.replaceState(null, "", `/models#${encodeURIComponent(A.sel)}`);
+    }
+    renderAll();
+    if (selLoaded() && !A.cache) refresh();
+    else if (selLoaded() && A.sel) refreshModelProps(A.sel);
+  }
+  window.addEventListener("popstate", onNav);
+  window.addEventListener("hashchange", onNav);
+  window.addEventListener("beforeunload", (e) => { if ([...A.per.keys()].some(isDirty)) e.preventDefault(); });
+  // Leaving the Models tab by the top bar, or for its Available list, asks first when the open model has unsaved edits.
+  document.addEventListener("click", async (e) => {
+    const link = e.target.closest?.("#navChat, #navDashboard, #navSettings, #modelsTabAvailable, #serverDot");
+    if (!link || A.passNav || A.view !== "models" || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !isDirty(A.sel)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (!(await leaveOk())) return;
+    A.passNav = true;
+    link.click();
+    A.passNav = false;
+  }, true);
+  q("modelsFilter").addEventListener("input", () => renderModels());
+  async function backToList() {
+    if (!(await leaveOk())) return;
+    history.pushState(null, "", "/models");
+    renderAll();
+  }
+  q("modelsBack").addEventListener("click", backToList);
+  q("modelsRescan").addEventListener("click", rescan);
+  async function rescan(event) {
+    const btn = event?.currentTarget?.tagName === "BUTTON" ? event.currentTarget : q("modelsRescan");
+    await withBusy(btn, "Rescanning…", async () => {
+      try {
+        const r = await postJson("/v1/models/rescan", {});
+        const n = (k, word) => `${k} ${word} model${k === 1 ? "" : "s"}`;
+        const parts = [r.added ? n(r.added, "new") : "", r.removed ? `${r.removed} removed (folder gone)` : ""].filter(Boolean);
+        toast(parts.length ? parts.join(", ") : "No changes");
+        await invalidate({ models: true, settings: true, failures: true });
+      } catch (e) { failToast("Rescan", e); }
+    });
+  }
+
+  // The models folder: picked from the server's folders, saved at once, then rescanned. "Use the default" clears it.
+  function pickModelsDir() {
+    const d = A.settings?.server.models_dir;
+    if (!d || d.locked) return;
+    openFolderPicker({
+      title: "Models folder",
+      text: "sushi reads models from this folder and saves new downloads into it. Choosing one rescans at once.",
+      start: d.file || d.default, typed: true,
+      alt: d.file ? { label: "Use the default folder" } : null,
+      choose: async (path) => {
+        let r;
+        try { r = await postJson("/v1/settings", { server: { models_dir: path } }); } catch (e) { throw new Error(folderSentence(adminErrorText(e).replace(/^models_dir: /, ""))); }
+        toast(typeof r.applied?.models_dir === "string" && r.applied.models_dir ? sentence(r.applied.models_dir) : path ? "Saved. Rescanning the folder." : "Back to the default folder.");
+        await invalidate({ models: true, settings: true, failures: true });
+      },
+    });
+  }
+  q("modelsDirChange").addEventListener("click", pickModelsDir);
+  q("modelsHfCache").addEventListener("click", () => {
+    const hf = A.settings?.server.hf_cache, btn = q("modelsHfCache");
+    if (!hf || hf.locked || btn.getAttribute("aria-busy") === "true") return;
+    const on = !!(hf.file ?? hf.default);
+    saveServer("hf_cache", !on, on ? "Hugging Face cache turned off." : "Hugging Face cache turned on.", btn, on ? "Turning off…" : "Scanning…");
+  });
+
+  function renderModels() {
+    if (!A.settings && !modelStore.list.length) return;
+    const rows = rowsOf(), sel = A.leaving ? A.sel : selectionNow(rows);
+    pruneModelProps(rows);
+    if (sel !== A.sel) { A.sel = sel; A.form = null; }
+    const dir = A.settings?.server.models_dir, hf = A.settings?.server.hf_cache;
+    setText(q("modelsDir"), dir ? rootsInUse(dir).join(", ") : "");
+    q("modelsDir").dataset.tip = !dir ? "" : dir.locked ? "Set by --model-dir at launch. Start sushi without it to change it here." : dir.file ? `Chosen here; the default is ${dir.default}.` : "The default models folder.";
+    setHidden(q("modelsDirChange"), !dir || dir.locked);
+    const hfBtn = q("modelsHfCache");
+    setHidden(hfBtn, !hf);
+    if (hf) {
+      const hfOn = hf.locked ? !isOff(hf.flag ?? "") : !!(hf.file ?? hf.default);
+      const busy = hfBtn.getAttribute("aria-busy") === "true";
+      if (!busy) setText(hfBtn, hfOn ? "HF cache: On" : "+ HF cache");
+      hfBtn.setAttribute("aria-pressed", String(hfOn));
+      // Use aria-disabled when locked by --hf-cache so hover and keyboard focus still open the lock tooltip.
+      hfBtn.disabled = busy;
+      if (hf.locked) hfBtn.setAttribute("aria-disabled", "true"); else hfBtn.removeAttribute("aria-disabled");
+      hfBtn.dataset.tip = hf.locked ? flagHelp("hf_cache", hf.flag)
+        : hfOn ? `Discovering models from ${hf.path || "the Hugging Face Hub cache"} (read-only). Click to turn off.`
+        : `Also discover models already downloaded into ${hf.path || "the Hugging Face Hub cache"} (read-only). Rescans at once.`;
+    }
+    const hasHash = A.leaving ? !!A.sel : !!hashId(), phoneDetail = hasHash && !wide();
+    q("modelsMd").classList.toggle("detail-open", hasHash);
+    q("modelsMd").classList.toggle("none", !rows.length);
+    setHidden(q("modelsBack"), !phoneDetail);
+    setHidden(q("modelsRescan"), phoneDetail);
+    setHidden(q("modelsDirLine"), phoneDetail);
+    setHidden(q("modelsTabs"), phoneDetail);
+    setText(q("modelsTitle"), "Models");
+    renderList(rows);
+    // A model the filter hides has no detail, unless it holds unsaved edits.
+    const filter = q("modelsFilter").value.trim().toLowerCase();
+    const m = rows.find((x) => x.id === A.sel && (!filter || x.id.toLowerCase().includes(filter) || isDirty(x.id)));
+    if (!m) {
+      A.form = null;
+      const gone = A.leaving || rows.some((x) => x.id === hashId()) ? "" : hashId();
+      fill(q("modelsDetail"), `gone:${gone}`, () => gone ? [h("div", { class: "empty" }, h("span", { text: `Model ${gone} was not found.` }), " ", h("button", { class: "btn sm", type: "button", text: "Back to Models", onclick: backToList }))] : []);
+      return;
+    }
+    if (!A.form || A.form.id !== m.id) buildDetail(m);
+    patchDetail(m);
+  }
+
+  // The server's sentence for when a setting takes effect, as one word.
+  const whenOf = (applies) => /at once/.test(applies) ? "Now" : /next start/.test(applies) ? "Next start" : "Next load";
+  const BADGE_TIP = { "Set at launch": "Fixed by an option sushi was started with. Start sushi without that option to change it here.",
+    Saved: "A value of your own is saved here; without it the default applies.", Now: "Takes effect as soon as you save.",
+    "Next load": "Takes effect the next time the model loads. If it is loaded now, Reload it.", "Next start": "Takes effect the next time sushi starts." };
+  const BADGE_TERM = { "Set at launch": "launch flag", Saved: "value saved in model-settings.json", Now: "applied live", "Next load": "applied at model load", "Next start": "applied at server start" };
+  const badge = (cls, text, ...kids) => h("span", { class: `badge ${cls}`, tabindex: "0", "data-tip": BADGE_TIP[text], "data-term": BADGE_TERM[text] }, ...kids, text);
+  function badges(node, st, applies) {
+    const sig = `${st.locked}|${st.file != null}|${applies}`;
+    fill(node, sig, () => [...(st.locked ? [badge("flag", "Set at launch", icon("lock", 11))] : st.file != null ? [badge("saved", "Saved")] : []),
+      ...(applies && !st.locked ? [badge(/at once/.test(applies) ? "live" : "", whenOf(applies))] : [])]);
+  }
+  function setRow(key, label, forId, tip, term) {
+    const badge = h("span", { class: "badges" }), help = h("div", { class: "help" }), ctl = h("div", { class: "ctl" }), hint = h("div", { class: "hint" }), bad = h("div", { class: "bad", role: "alert" });
+    const name = { class: "tip-u", tabindex: "0", "data-tip": tip, "data-term": term, text: label };
+    const row = h("div", { class: "set", "data-key": key }, h("div", { class: "lab" }, forId ? h("label", { for: forId, ...name }) : h("span", name), badge), help, ctl);
+    return { row, badge, help, ctl, hint, bad };
+  }
+  // Keys whose bool control is a checkbox, ticked by default, rather than the Default/On/Off segments.
+  const CHECKBOX_KEYS = ["ds41_cooler", "qwen_cooler"];
+  // Keys whose number control is an enable toggle over a slider, with the value enabling starts at (the engine default stays off).
+  const SLIDER_KEYS = { expert_cache_bias: { start: 0.2 } };
+  // The page that takes a report of a breaking bug.
+  const ISSUES_URL = "https://github.com/beamivalice/sushi/issues/new";
+  // A key's settings group: its rows sit under this heading, outside the "More settings" fold.
+  const GROUP_OF = { prefix_cache_disk_gb: "Prompt cache", prefix_cache_mem_gb: "Prompt cache", ds41_cooler: "DeepSeek 4.1 Inference", qwen_cooler: "Qwen3.8 Inference", loop: "Looped reasoning", loop_depth: "Looped reasoning", loop_cd_omega: "Looped reasoning", loop_cd_ref: "Looped reasoning" };
+  // Number keys rendered as `<input type="number">` with an explicit step attribute.
+  const STEP_KEYS = { loop_cd_omega: "0.05" };
+  // A control for one key: a segmented Default/On/Off, a select, or a text box. `lock` disables it (showing the launch flag's
+  // value when it has one); `allow` limits a select to the choices this model supports.
+  function control(spec, onChange) {
+    const key = spec.name, label = KEY[key][0];
+    if (spec.type === "bool" && CHECKBOX_KEYS.includes(key)) {
+      // Ticked is the default: a tick saves nothing, or keeps an explicit true; unticked saves false.
+      let cur = "", base = "";
+      const box = h("input", { type: "checkbox", id: `set-${key}`, "aria-label": label, onchange: () => { cur = box.checked ? (base === "true" ? "true" : "") : "false"; onChange(); } });
+      return { node: h("div", { class: "chk" }, box), get: () => cur, set: (v) => { cur = v; base = v; box.checked = v !== "false"; }, focused: () => document.activeElement === box,
+        def: () => {},
+        lock: (on, flag) => { box.disabled = on; box.checked = on ? flag !== undefined && !isOff(flag) : cur !== "false"; } };
+    }
+    if (spec.type === "bool") {
+      const names = [["", "Default"], ["true", "On"], ["false", "Off"]];
+      let cur = "";
+      const paint = (v = cur) => btns.forEach((b, i) => b.setAttribute("aria-pressed", String(names[i][0] === v)));
+      const btns = names.map(([v, t]) => h("button", { type: "button", text: t, onclick: () => { cur = v; paint(); onChange(); } }));
+      paint();
+      return { node: h("div", { class: "tri", role: "group", "aria-label": label }, ...btns), get: () => cur, set: (v) => { cur = v; paint(); }, focused: () => false,
+        def: (t) => setText(btns[0], t),
+        lock: (on, flag) => { btns.forEach((b) => { b.disabled = on; }); paint(on && flag !== undefined ? (isOff(flag) ? "false" : "true") : cur); } };
+    }
+    if (SLIDER_KEYS[key]) {
+      // An enable toggle over a slider. Off is exact and the default; enabling starts the slider at `start`, and turning it off saves 0.
+      const { start } = SLIDER_KEYS[key];
+      let cur = "";
+      const enabled = () => cur !== "" && Number(cur) > 0;
+      const toggle = h("input", { type: "checkbox", id: `set-${key}`, "aria-label": label, onchange: () => { cur = toggle.checked ? String(start) : "0"; paint(); onChange(); } });
+      const range = h("input", { type: "range", min: "0.05", max: String(spec.max), step: "0.05", "aria-label": `${label}: how far`, oninput: () => { cur = range.value; paint(); onChange(); } });
+      const read = h("span", { class: "slide-read" });
+      const paint = () => { toggle.checked = enabled(); range.value = enabled() ? cur : String(start); range.hidden = !enabled(); setText(read, enabled() ? cur : "Off"); };
+      paint();
+      return { node: h("div", { class: "slide" }, toggle, range, read), get: () => cur, set: (v) => { cur = v; paint(); }, focused: () => document.activeElement === toggle || document.activeElement === range,
+        def: () => {},
+        lock: (on, flag) => { toggle.disabled = on; range.disabled = on; if (on && flag !== undefined) { toggle.checked = Number(flag) > 0; range.hidden = !(Number(flag) > 0); range.value = flag; setText(read, Number(flag) > 0 ? flagShown(spec, flag) : "Off"); } else paint(); } };
+    }
+    const choice = spec.type === "choice", step = STEP_KEYS[key];
+    const node = choice ? h("select", { "aria-label": label, onchange: () => onChange() }, h("option", { value: "", text: "Default" }), ...spec.choices.map((c) => h("option", { value: c, text: choiceLabel(key, c) })))
+      : step ? h("input", { type: "number", min: String(spec.min), max: String(spec.max), step, inputmode: "decimal", autocomplete: "off", placeholder: "Default", "aria-label": label, oninput: () => onChange() })
+      : h("input", { type: "text", inputmode: spec.type === "int" ? "numeric" : "decimal", autocomplete: "off", placeholder: "Default", "aria-label": label, oninput: () => onChange() });
+    const extra = h("option", { value: "\0" });
+    return { node, get: () => node.value, badInput: () => !!node.validity?.badInput, focused: () => document.activeElement === node,
+      def: (t) => { if (choice) setText(node.options[0], t); else if (node.placeholder !== t) node.placeholder = t; },
+      set: (v) => { if (choice && v && ![...node.options].some((o) => o.value === v)) node.append(h("option", { value: v, text: `${v} (not valid)`, disabled: true })); node.value = v; },
+      lock: (on, flag) => {
+        node.disabled = on;
+        if (!on) { extra.remove(); return; }
+        if (flag === undefined) return;
+        if (!choice) { node.value = flagShown(spec, flag); return; }
+        setText(extra, flagShown(spec, flag));
+        if (extra.parentNode !== node) node.append(extra);
+        node.value = "\0";
+      },
+      allow: (list) => { if (choice) for (const o of node.options) if (o.value && o.value !== "\0") { const ok = !list || list.includes(o.value), t = choiceLabel(key, o.value) + (ok ? "" : " (not for this model)"); o.disabled = !ok; if (o.textContent !== t) o.textContent = t; } } };
+  }
+  function makeSet(F, spec) {
+    const key = spec.name, S = { spec, ...setRow(key, KEY[key][0], null, KEY[key][3], keyTerm(key)) };
+    const onChange = () => {
+      const P = per(F.id), m = info(F.id), text = S.control.get(), badIn = !!S.control.badInput?.();
+      P.texts[key] = text;
+      P.badInput[key] = badIn;
+      adminEdited(P, key);
+      const problem = spec.type === "choice" || spec.type === "bool" ? null : (badIn ? adminProblem(spec, "x") : adminProblem(spec, text));
+      P.errors[key] = problem ? (Number(text) > m.limits?.[key]?.max ? m.limits[key].why || `This model's maximum is ${spec.max}.` : problem) : "";
+      if (S.control.node.tagName === "INPUT") S.control.node.setAttribute("aria-invalid", String(!!P.errors[key]));
+      patchDetail(m);
+    };
+    S.control = control(spec, onChange);
+    S.remove = h("button", { class: "btn sm", type: "button", text: "Remove saved value", hidden: true, onclick: () => removeSaved(F, key) });
+    S.ctl.append(S.control.node, S.hint, S.bad, S.remove);
+    if (CHECKBOX_KEYS.includes(key)) S.ctl.append(h("a", { class: "report", href: ISSUES_URL, target: "_blank", rel: "noopener noreferrer", text: "Report an issue on GitHub" }));
+    return S;
+  }
+  function patchSet(F, S, m) {
+    const key = S.spec.name, s = m.settings[key] ?? { file: null, flag: null, locked: false }, P = per(F.id), lim = m.limits?.[key];
+    const locked = !!s.locked, why = locked ? "" : whyDisabled(m, key);
+    // A key the model takes at one value only (an exclusive model's max_concurrent) shows that value, disabled —
+    // unless a saved override exists, in which case keep the saved value and Remove button visible so it can be cleared.
+    const fixed = !!lim && lim.max != null && lim.max > 0 && lim.max <= Math.max(1, S.spec.min);
+    const fixedSaved = fixed && !locked && s.file != null;
+    if (fixed && !fixedSaved) S.control.set(String(lim.max));
+    S.row.classList.toggle("locked", locked || !!why || fixed);
+    badges(S.badge, s, LOOP_KEYS.includes(key) ? (A.settings?.applies || "next load of the model") : undefined);
+    S.control.lock(locked || !!why || fixed, locked ? s.flag ?? "" : fixed && !fixedSaved ? String(lim.max) : undefined);
+    S.control.allow?.(lim?.choices);
+    S.control.def(defaultLabel(m, S.spec));
+    if (!locked && (!fixed || fixedSaved) && !(key in P.texts) && !S.control.focused()) { const want = adminFileText(s.file); if (S.control.get() !== want) S.control.set(want); }
+    setText(S.help, locked ? (key === "yarn_factor" ? "The --config-overrides launch flag sets the RoPE or the window, and outranks this setting. Start sushi without it to change it here." : flagHelp(key, s.flag)) : why || (fixed && lim ? lim.why ?? "" : "") || KEY[key][1]);
+    setHidden(S.remove, locked || (!why && !fixed) || s.file == null);
+    const text = S.control.get(), saved = adminFileText(s.file), parsed = adminControlValue(S.spec, text, P.badInput[key]);
+    const changed = !locked && !why && !fixed && key in P.texts && !(parsed.ok && adminSameAsFile(parsed, s.file));
+    S.row.classList.toggle("dirty", changed || !!((P.errors[key] || P.refused[key]) && !why));
+    const cut = lim?.choices && S.spec.choices?.filter((c) => !lim.choices.includes(c)).map((c) => choiceLabel(key, c));
+    let hint = fixedSaved ? (saved !== String(lim.max) ? `Saved value (${saved}) is capped at ${lim.max} while this model is fixed at ${lim.max}.` : `Saved value (${saved}) matches this model's fixed limit (${lim.max}).`)
+      : (key === "ctx_size" || (key === "max_kv_tokens" && Number(text) > 0)) && text && !P.errors[key] ? `${adminTokens(Number(text))} tokens` : cut?.length && !locked && !why ? lim.why || `${cut.join(", ")} not available for this model.` : "";
+    if (key === "yarn_factor" && !locked && !why) hint = ropeHint(m.rope, Number(text));
+    if (key === "loop_depth" && !locked && !why) { const tp = loopMeta(m)?.trained_passes; if (tp && tp > 1) hint = `Trained for ${tp} passes`; }
+    if (changed) hint = [hint, `was ${saved || "Default"}`].filter(Boolean).join(" · ");
+    setText(S.hint, hint);
+    const ignored = s.invalid ? `The saved value ${JSON.stringify(s.invalid.value)} is not valid (expected ${s.invalid.expected}), so it is ignored until you change it.` : "";
+    setText(S.bad, why ? "" : P.errors[key] || P.refused[key] || ignored);
+  }
+
+  function buildDetail(m) {
+    const F = A.form = { id: m.id, sig: "", sets: new Map() };
+    F.name = h("h2"); F.facts = h("div", { class: "facts" }); F.actions = h("div", { class: "d-actions" });
+    F.preview = h("div", { class: "think-line", hidden: true });
+    F.alert = h("div", { class: "alert err", role: "alert", hidden: true });
+    F.callout = h("div", { class: "callout", hidden: true }, h("span", { text: "Your saved settings are not in use yet. Reload the model to apply them." }),
+      h("button", { class: "btn sm primary", type: "button", text: "Reload now", onclick: () => actOn(F.id, "reload") }));
+    F.update = h("div", { class: "callout", hidden: true }, F.updateText = h("span"),
+      h("button", { class: "btn sm primary", type: "button", text: "View update", onclick: () => { D.pick = F.pick; q("modelsTabAvailable").click(); } }));
+    F.saveErr = h("div", { class: "alert err", role: "alert", hidden: true });
+    F.rows = h("div", { class: "rows" });
+    F.think = h("div", { class: "think-line", hidden: true });
+    F.cacheKv = h("div", { class: "kv" });
+    F.cacheBtn = h("button", { class: "btn sm danger", type: "button", onclick: () => clearModel(F.id) });
+    F.cacheSect = h("div", { class: "sect", hidden: true }, h("h3", { text: "Prompt cache" }), h("div", { class: "lead", text: "Saved conversations, so a follow-up skips re-reading its prompt." }), F.cacheKv, h("div", {}, F.cacheBtn));
+    F.saveMsg = h("span", { class: "msg" });
+    F.discard = h("button", { class: "btn sm ghost", type: "button", text: "Discard", onclick: () => { Object.assign(per(F.id), { texts: {}, errors: {}, refused: {}, badInput: {}, saveError: "" }); for (const S of F.sets.values()) S.control.node.removeAttribute?.("aria-invalid"); patchDetail(info(F.id)); } });
+    F.save = h("button", { class: "btn sm primary", type: "button", text: "Save", onclick: () => saveModel(F) });
+    F.savebar = h("div", { class: "savebar", hidden: true }, F.saveMsg, F.discard, F.save);
+    const lead = h("div", { class: "lead", text: "Saved for this model. They apply the next time it loads. A value set when sushi was started wins over these." });
+    delete q("modelsDetail").dataset.sig;
+    q("modelsDetail").replaceChildren(h("div", { class: "d-head" }, h("div", { class: "grow" }, F.name, F.facts), F.actions), F.preview, F.alert,
+      h("div", { class: "sect" }, h("h3", { text: "Settings" }), lead, F.think, F.callout, F.update, F.saveErr, F.rows), F.cacheSect, F.savebar);
+  }
+  function buildRows(F, m) {
+    const specs = F.specs = specsOf(m), P = per(F.id);
+    F.sets = new Map(specs.map((spec) => [spec.name, F.sets.get(spec.name) ?? makeSet(F, spec)]));
+    const contextRows = CONTEXT_KEYS.filter((k) => F.sets.has(k)).map((k) => F.sets.get(k).row);
+    const contextGroup = contextRows.length ? [h("div", { class: "grp", "data-group": "context" }, h("h4", { text: "Context & KV cache" }), ...contextRows)] : [];
+    F.moreList = specs.filter((s) => !CONTEXT_KEYS.includes(s.name) && !COMMON.includes(s.name) && !GROUP_OF[s.name]);
+    F.more = F.moreList.length ? h("details", { class: "more-set" }, F.moreSum = h("summary"), ...F.moreList.map((s) => F.sets.get(s.name).row)) : null;
+    F.more?.addEventListener("toggle", () => { if (!F.moreProg) P.moreOpen = F.more.open; });
+    const groups = [...new Set(specs.filter((s) => GROUP_OF[s.name]).map((s) => GROUP_OF[s.name]))].map((name) =>
+      h("div", { class: "grp", "data-group": name === "Looped reasoning" ? "loop" : null }, h("h4", { text: name }), ...specs.filter((s) => GROUP_OF[s.name] === name).map((s) => F.sets.get(s.name).row)));
+    F.rows.replaceChildren(...contextGroup, ...specs.filter((s) => COMMON.includes(s.name)).map((s) => F.sets.get(s.name).row), ...(F.more ? [F.more] : []), ...groups);
+    for (const S of F.sets.values()) if (S.spec.name in P.texts) S.control.set(P.texts[S.spec.name]);
+  }
+  function patchDetail(m) {
+    const F = A.form;
+    if (!m || !F || F.id !== m.id) return;
+    const P = per(F.id), pend = modelStore.pending.get(m.id), why = loadError(m);
+    setText(F.name, m.id);
+    const words = pend ? (pend === "unload" ? "Unloading…" : "Loading…") : { ready: "Loaded", loading: "Loading…", error: "Load failed" }[m.state] ?? "Not loaded";
+    const facts = [m.bytes_on_disk && [`${adminBytes(m.bytes_on_disk)} in-memory size`, "The weight files (*.safetensors) the engine loads and bills against memory; tables it reads from the SSD (Engram) are left out.", "bytes_on_disk"], fullSizeOf(m) && [`${adminBytes(fullSizeOf(m))} full weight size`, "Everything the pack holds, a lookup table such as ngram_table.bin included: what Hugging Face downloads.", "size_bytes (Hugging Face repo)"], m.bytes_linked > 0 && [`${adminBytes(m.bytes_linked)} linked from elsewhere`, "Bytes the pack folder reaches through links to files kept elsewhere.", "bytes_linked"], m.state === "ready" && m.bytes_resident && [`${adminBytes(m.bytes_resident)} in memory`, "Memory the loaded model holds now: its weights and caches.", "bytes_resident (MLX weights + caches)"], m.context_length && [`${adminTokens(m.context_length)} max context`, "The most text one conversation can hold, prompt and generated tokens together.", "context_length (ctx_size)"], (m.input_modalities ?? []).includes("image") && ["sees images", "Takes images as input: the chat shows an attach button.", "vision (input_modalities: image)"], streamsExperts(m) ? ["runs partly from SSD", "Part of this model stays on the SSD and is read as it runs, so it needs less memory than its size, at some cost in speed.", "expert streaming (streams_experts, memory_budget_gb, ssd_budget_gb)"] : m.streaming && ["can run partly from SSD", "When memory is short, part of this model can stay on the SSD. Set Memory budget (GiB) below.", "expert streaming (streams_experts, memory_budget_gb, ssd_budget_gb)"]].filter(Boolean);
+    fill(F.facts, [dotOf(m), words, ...facts.map(([t]) => t), m.path].join("|"), () => [h("span", {}, h("span", { class: `dot ${dotOf(m)}` }), words), ...facts.map(([t, tip, term]) => h("span", { class: "tip-u", tabindex: "0", "data-tip": tip, "data-term": term, text: t })), ...(m.path ? [h("span", { class: "adv mono", text: m.path })] : [])]);
+    const think = effortSummary(modelStore.list.find((x) => x.id === m.id));
+    setHidden(F.think, !think);
+    if (think) fill(F.think, JSON.stringify(think), () => [h("span", { class: "tip-u", tabindex: "0", text: think.text, "data-tip": "The effort a request gets when it names none, and the most thinking tokens each effort level allows. Change them on Settings.", "data-term": "default_reasoning_effort, reasoning_effort_budgets" }), " · ", h("a", { href: "/settings", "data-fam": think.family, text: "Edit",
+      "data-tip": `Edit the ${EFFORT_FAMILY_LABEL[think.family]} thinking-effort table on Settings.`, onclick: (e) => { e.preventDefault(); openEffort(think.family); } })]);
+    const stale = needsReload(m);
+    fill(F.actions, `${m.state}|${pend ?? ""}|${stale}|${evictNote(m)}`, () => {
+      const btn = (text, kind, cls = "", busy = false, title = "") => h("button", { class: `btn sm ${cls}`, type: "button", text, title: title || null, disabled: busy, "aria-busy": busy ? "true" : null, onclick: () => actOn(F.id, kind) });
+      return pend ? [btn(pend === "unload" ? "Unloading…" : pend === "reload" ? "Reloading…" : "Loading…", "", "primary", true)]
+        : m.state === "ready" ? [...(stale ? [] : [btn("Reload", "reload")]), btn("Unload", "unload")] : m.state === "loading" ? [btn("Loading…", "", "primary", true)] : [btn("Load", "load", "primary", false, evictNote(m))];
+    });
+    const note = evictNote(m);
+    const showPreview = !pend && m.state !== "ready" && A.previews.has(m.id) && !!note;
+    setHidden(F.preview, !showPreview);
+    if (showPreview) setText(F.preview, note);
+    alertIn(F.alert, !pend && m.state !== "ready" && (why || m.state === "error") ? (why ? `Load failed: ${why}` : "The last load failed.") : "");
+    alertIn(F.saveErr, P.saveError ? `Couldn't save: ${P.saveError}` : "");
+    setHidden(F.callout, !stale);
+    const up = m.meta?.pack_update;
+    F.pick = up?.repo;
+    setHidden(F.update, !up);
+    if (up) setText(F.updateText, `A newer version of this model (${up.latest}) is available; you have ${up.current}.`);
+    const sig = specsOf(m).map((s) => `${s.name}${s.max}`).join();
+    if (F.sig !== sig) { F.sig = sig; buildRows(F, m); }
+    for (const k of Object.keys(P.texts)) { const S = F.sets.get(k); if (S && !P.errors[k] && P.texts[k] === adminFileText(m.settings[k]?.file)) delete P.texts[k]; }
+    for (const S of F.sets.values()) patchSet(F, S, m);
+    const keys = dirtyKeys(F.id), n = keys.length;
+    setHidden(F.savebar, n === 0);
+    const bad = invalidKeys(m);
+    setText(F.saveMsg, `${n} change${n === 1 ? "" : "s"}${bad.length ? ` · ${bad.length} invalid` : ""}`);
+    F.save.disabled = bad.length > 0 || F.save.getAttribute("aria-busy") === "true";
+    if (F.more) {
+      const changed = F.moreList.filter((s) => keys.includes(s.name)).length, saved = F.moreList.filter((s) => m.settings[s.name]?.file != null).length;
+      const invalid = F.moreList.filter((s) => bad.includes(s.name)).length;
+      setText(F.moreSum, `More settings (${F.moreList.length})${invalid ? ` · ${invalid} invalid` : changed ? ` · ${changed} changed` : saved ? ` · ${saved} saved` : ""}`);
+      const open = invalid > 0 || (P.moreOpen ?? modeNow() === "advanced");
+      if (F.more.open !== open) { F.moreProg = true; F.more.open = open; setTimeout(() => { F.moreProg = false; }); }
+    }
+    renderList(rowsOf());
+    setHidden(F.cacheSect, m.state !== "ready");
+    if (m.state === "ready") {
+      const ns = (A.cache?.namespaces ?? []).find((x) => x.model === m.id);
+      const line = ns ? `${adminBytes(ns.bytes)} · ${ns.entries} ${ns.entries === 1 ? "entry" : "entries"} · last used ${adminAgo(ns.newest_mtime, Date.now())}` : A.cache ? "Nothing cached yet." : "…";
+      fill(F.cacheKv, line, () => kvRows([["Size", line]]));
+      setHidden(F.cacheBtn, !ns);
+      if (ns) {
+        const mine = A.busy.has(JSON.stringify(reqModel(m.id)));
+        setText(F.cacheBtn, mine ? "Clearing…" : `Clear this model's cache (${adminBytes(ns.bytes)})…`);
+        F.cacheBtn.disabled = A.busy.size > 0;
+        if (mine) F.cacheBtn.setAttribute("aria-busy", "true"); else F.cacheBtn.removeAttribute("aria-busy");
+      }
+    }
+  }
+  async function actOn(id, kind) {
+    if ((kind === "unload" || kind === "reload") && chatAbort && $("modelSelect").value === id) {
+      const verb = kind === "unload" ? "Unload" : "Reload";
+      if (!(await confirmAction({ title: `${verb} ${id}?`, body: "The reply being written will stop.", confirm: verb }))) return;
+      chatAbort?.abort();
+    }
+    A.props.delete(id);
+    A.propsSig.delete(id);
+    await modelStore.act(id, kind);
+    if (info(id)?.state === "ready") refreshModelProps(id);
+  }
+  // The page's copy of the file follows a save at once, so the form is clean before the next poll.
+  function noteSaved(F, set) {
+    const row = A.settings.models.find((x) => x.id === F.id);
+    for (const [k, v] of Object.entries(set)) {
+      delete per(F.id).texts[k];
+      if (row) row.settings[k] = { ...row.settings[k], file: v, source: v === null ? "default" : "file" };
+    }
+  }
+  async function removeSaved(F, key) {
+    let removed = false;
+    await withBusy(F.sets.get(key).remove, "Removing…", async () => {
+      try {
+        await postJson("/v1/settings", { model: F.id, set: { [key]: null } });
+        removed = true;
+        noteSaved(F, { [key]: null });
+        delete per(F.id).errors[key];
+        toast(`Removed the saved ${KEY[key][0].toLowerCase()}.`);
+      } catch (e) { failToast("Remove", e); }
+    });
+    await invalidate({ models: true, settings: true, failures: removed && F.id });
+  }
+  async function saveModel(F) {
+    const m = info(F.id), P = per(F.id), { set } = adminChanges(F.specs, m.settings, sendable(m), P.badInput);
+    if (!Object.keys(set).length) return;
+    const lowered = adminContextWithinBudget(set, m.settings);
+    let shown = null;
+    adminSaveStarted(P);
+    if (lowered && m.settings.ctx_size?.locked) {
+      adminSaveRefused(P, "max_kv_tokens", labelled(lowered));
+      shown = F.sets.get("max_kv_tokens").row;
+      await invalidate({ models: true, settings: true });
+      shown.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    await withBusy(F.save, "Saving…", async () => {
+      try {
+        const r = await postJson("/v1/settings", { model: F.id, set });
+        noteSaved(F, set);
+        const done = r.applied?.model === "applied to the running tier" ? "Saved. Applied to the running tier." : r.model_loaded ? `Saved. Reload ${F.id} to use them.` : `Saved. Applies the next time ${F.id} loads.`;
+        toast(lowered ? `${done} ${lowered}` : done);
+      } catch (e) {
+        // A refusal that names a setting belongs on that setting's row; either way it is shown there, not as a toast.
+        const raw = adminErrorText(e), key = F.specs.find((sp) => new RegExp(`\\b${sp.name}\\b`).test(raw))?.name, text = labelled(raw);
+        adminSaveRefused(P, key, text);
+        shown = key ? F.sets.get(key).row : F.saveErr;
+      }
+    });
+    await invalidate({ models: true, settings: true, cache: !shown && "prefix_cache_disk_gb" in set, failures: !shown && F.id });
+    shown?.scrollIntoView({ block: "nearest" });
+  }
+
+  // One clear at a time: every clear control stays off from the confirmation until the refreshed bytes are on screen.
+  async function clearCache({ title, body, bytes, kept, req }) {
+    if (A.busy.size) return;
+    const rows = [["Frees", adminBytes(bytes)], ...(kept ? [["Kept", kept]] : [])];
+    if (!(await confirmAction({ title, body, rows, confirm: `Clear ${adminBytes(bytes)}` })) || A.busy.size) return;
+    A.busy.add(JSON.stringify(req));
+    renderAll();
+    try {
+      const r = await postJson("/v1/prefix-cache/clear", req);
+      const parts = [`Freed ${adminBytes(r.freed_bytes ?? r.stale_freed_bytes)}.`];
+      if (r.busy_models?.length) parts.push(`Busy, not cleared: ${r.busy_models.join(", ")}.`);
+      if (r.skipped_live_namespaces) parts.push(`${r.skipped_live_namespaces} in use by another server, kept.`);
+      toast(parts.join(" "));
+    } catch (e) { failToast("Clear", e); }
+    try { await invalidate({ settings: true, cache: true }); } finally { A.busy.clear(); renderAll(); }
+  }
+  const reqModel = (id) => ({ scope: "model", model: id });
+  const clearModel = (id) => clearCache({ title: `Clear ${id}'s cache?`, body: "Deletes this model's saved conversations. Follow-up requests re-read their prompts in full until it rebuilds.",
+    bytes: (A.cache?.namespaces ?? []).find((n) => n.model === id)?.bytes ?? 0, req: reqModel(id) });
+  const clearNamespace = (n) => clearCache({ title: "Clear this cache?", body: "Deletes a cache no loaded model uses. It cannot be restored.", bytes: n.bytes, req: { scope: "namespace", id: n.id } });
+  const staleBytes = (c) => c.namespaces.filter((n) => !n.model && !n.held_by_other_process).reduce((a, n) => a + n.bytes, 0);
+  const allBytes = (c) => c.namespaces.filter((n) => !n.held_by_other_process).reduce((a, n) => a + n.bytes, 0);
+  function clearScope(scope) {
+    const c = A.cache, all = scope === "all";
+    if (!c) return;
+    const loaded = c.namespaces.filter((n) => n.model).map((n) => n.model), other = c.namespaces.filter((n) => n.held_by_other_process).length;
+    return clearCache({
+      title: all ? "Clear all caches?" : "Clear unused caches?",
+      body: all ? `Deletes every cache${loaded.length ? `, including ${loaded.join(", ")}'s` : ""}. Requests re-read their prompts in full until they rebuild.` : "Deletes the caches no loaded model uses. A model rebuilds its cache as you chat; these cannot be restored.",
+      bytes: all ? allBytes(c) : staleBytes(c),
+      kept: [...(all ? [] : loaded.map((id) => `${id} (loaded)`)), ...(other ? [`${other} in use by another server`] : [])].join(", "),
+      req: { scope },
+    });
+  }
+  q("clearStale").addEventListener("click", () => clearScope("stale"));
+  q("clearAll").addEventListener("click", () => clearScope("all"));
+
+  // The wired-limit command: the limit in MB is the box (default: RAM in GB less 4), kept in this browser.
+  const WIRED_KEY = "sushi-wired-limit-mb", WIRED_SPEC = { type: "int", min: 1, max: 4294967 };
+  const wiredDefault = () => { const g = A.settings?.gpu_limit; return g ? Math.max(1, Math.round(g.total_ram_bytes / 2 ** 30) * 1000 - 4000) : 0; };
+  const wiredSaved = () => { const v = readStore(WIRED_KEY); return v !== null && /^\d+$/.test(v) ? v : ""; };
+  const wiredRow = setRow("wired_limit_mb", "Limit (MB)", "wiredMb", "iogpu.wired_limit_mb: how much memory the GPU may wire. The two user-wire limits get the same amount in bytes. Empty uses the default: the Mac's memory in GB less 4.", "iogpu.wired_limit_mb");
+  const wiredIn = h("input", { id: "wiredMb", type: "text", inputmode: "numeric", autocomplete: "off", "aria-label": "GPU memory limit in MB", oninput: () => { A.wiredText = wiredIn.value; renderWired(); }, onkeydown: (e) => enterTo(wiredSave)(e) });
+  const wiredSave = h("button", { class: "btn sm primary", id: "wiredSave", type: "button", onclick: () => {
+    const text = wiredIn.value.trim();
+    if (text === "") dropStore(WIRED_KEY); else if (adminControlValue(WIRED_SPEC, text).ok) writeStore(WIRED_KEY, String(adminControlValue(WIRED_SPEC, text).value));
+    A.wiredText = null;
+    toast("Saved in this browser.", "ok");
+    renderWired();
+  } });
+  const wiredDefaultNote = h("span", { class: "muted" });
+  wiredRow.ctl.append(h("div", { class: "row-in" }, wiredIn, wiredSave, wiredDefaultNote), wiredRow.bad);
+  q("wiredSet").replaceWith(wiredRow.row);
+  q("wiredCopy").append(icon("copy", 14));
+  q("wiredCopy").addEventListener("click", () => copyText(q("wiredCmd").textContent));
+  function renderWired() {
+    const def = wiredDefault();
+    setHidden(q("secWired"), !def);
+    setHidden(q("wiredCard"), !def);
+    if (!def) return;
+    const saved = wiredSaved();
+    if (A.wiredText === saved) A.wiredText = null;
+    if (A.wiredText == null) wiredIn.value = saved || String(def);
+    const text = wiredIn.value.trim(), parsed = adminControlValue(WIRED_SPEC, text);
+    const shown = saved || String(def), dirty = text !== shown;
+    const mb = text === "" ? def : parsed.ok ? parsed.value : null;
+    setText(q("wiredCmd"), mb ? `sudo sysctl iogpu.wired_limit_mb=${mb} vm.global_user_wire_limit=${mb * 2 ** 20} vm.user_wire_limit=${mb * 2 ** 20}` : "");
+    q("wiredCopy").disabled = !mb;
+    setHidden(wiredSave, !dirty);
+    wiredSave.disabled = !dirty || (text !== "" && !parsed.ok);
+    setText(wiredSave, text === "" ? "Use default" : "Save");
+    setText(wiredRow.bad, text !== "" && !parsed.ok ? "Enter a whole number of MB." : "");
+    wiredIn.setAttribute("aria-invalid", String(!!wiredRow.bad.textContent));
+    setText(wiredDefaultNote, `Default ${def} (Mac memory ${Math.round(A.settings.gpu_limit.total_ram_bytes / 2 ** 30)} GB less 4)`);
+    // The three wire limits as they read now, and whether sushi started under another one.
+    const g = A.settings.gpu_limit, mbText = (n) => n ? adminBytes(n * 2 ** 20) : "macOS default";
+    const kv = [["iogpu.wired_limit_mb", mbText(g.iogpu_mb)], ["vm.global_user_wire_limit", adminBytes(g.global_user_wire_bytes)], ["vm.user_wire_limit", adminBytes(g.user_wire_bytes)]];
+    fill(q("wiredNow"), JSON.stringify(kv), () => kvRows(kv, kv.map(([k]) => k)));
+    setHidden(q("wiredWarn"), g.iogpu_mb === g.in_use_mb);
+    setText(q("wiredWarn"), `sushi started with ${mbText(g.in_use_mb)}. Restart sushi to use the new GPU limit.`);
+  }
+  // The range is the server's, as for the request limit. The launch flag shows read-only in the box.
+  const marginSpec = (p) => ({ type: "int", min: p.min, max: p.max });
+  const marginRow = setRow("wired_margin_gib", "Safety margin (GB)", "marginGib", "Memory under the GPU limit that sushi never plans to use, kept for macOS and your other apps.", keyTerm("wired_margin_gib", "GPU safety margin"));
+  const marginIn = h("input", { id: "marginGib", type: "text", inputmode: "numeric", autocomplete: "off", placeholder: "Default (1)", "aria-label": "Safety margin under the GPU memory limit in GB", oninput: () => { A.marginText = marginIn.value; typed("wired_margin_gib"); renderMargin(A.settings.server.wired_margin_gib); }, onkeydown: (e) => enterTo(marginSave)(e) });
+  const marginSave = h("button", { class: "btn sm primary", id: "marginSave", type: "button", text: "Save", onclick: () => {
+    const v = adminControlValue(marginSpec(A.settings.server.wired_margin_gib), marginIn.value);
+    if (v.ok) saveServer("wired_margin_gib", v.value, "Saved.", marginSave, "Saving…");
+  } });
+  marginRow.ctl.append(h("div", { class: "row-in" }, marginIn, marginSave), marginRow.hint, marginRow.bad);
+  q("marginSet").replaceWith(marginRow.row);
+  const GB_SPEC = { type: "int", min: 0, max: 1048576 };
+  // Assigned space reuses the setting row; the models folder is chosen on the Models page.
+  const cacheRow = setRow("prefix_cache_disk_gb", "Assigned space", "cacheGb", "How much disk space saved conversations may take, in GiB. More space keeps more conversations ready to continue fast; 0 turns the cache off.", keyTerm("prefix_cache_disk_gb", "SSD prefix cache size"));
+  const enterTo = (button) => (e) => { if (e.key === "Enter") { e.preventDefault(); if (!button.disabled && !button.hidden) button.click(); } };
+  // Typing starts a new attempt: the last refusal of this setting goes.
+  const typed = (key) => { delete A.serr[key]; };
+  const cacheIn = h("input", { id: "cacheGb", type: "text", inputmode: "numeric", autocomplete: "off", placeholder: "Default", "aria-label": "Assigned prompt cache space in GiB", oninput: () => { A.cacheText = cacheIn.value; typed("prefix_cache_disk_gb"); renderSettings(); }, onkeydown: (e) => enterTo(cacheSave)(e) });
+  const cacheUnit = h("span", { class: "muted", text: "GiB" }), cacheWarn = h("div", { class: "warn", role: "status", hidden: true });
+  const cacheSave = h("button", { class: "btn sm primary", id: "cacheSave", type: "button", text: "Save", onclick: saveCache });
+  cacheRow.ctl.append(h("div", { class: "row-in" }, cacheIn, cacheUnit, cacheSave), cacheRow.bad, cacheWarn);
+  q("cacheSet").replaceWith(cacheRow.row);
+
+  const MEM_GB_SPEC = { type: "number", min: 0, max: 512, max_decimals: 1 };
+  const cacheMemRow = setRow("prefix_cache_mem_gb", "RAM cache size", "cacheMemGb", "How much RAM saved prompts may keep in memory for instant reuse without SSD reads, in GiB. Empty or 0 turns the RAM cache off by default; a model's own setting outranks it.", keyTerm("prefix_cache_mem_gb", "RAM prefix cache size"));
+  const cacheMemIn = h("input", { id: "cacheMemGb", type: "text", inputmode: "decimal", autocomplete: "off", placeholder: "Default (Off)", "aria-label": "RAM prompt cache size in GiB", oninput: () => { A.cacheMemText = cacheMemIn.value; typed("prefix_cache_mem_gb"); renderCacheMem(A.settings.server.prefix_cache_mem_gb); }, onkeydown: (e) => enterTo(cacheMemSave)(e) });
+  const cacheMemUnit = h("span", { class: "muted", text: "GiB" });
+  const cacheMemSave = h("button", { class: "btn sm primary", id: "cacheMemSave", type: "button", text: "Save", onclick: saveCacheMem });
+  cacheMemRow.ctl.append(h("div", { class: "row-in" }, cacheMemIn, cacheMemUnit, cacheMemSave), cacheMemRow.bad);
+  q("cacheMemSet").replaceWith(cacheMemRow.row);
+
+  // The default port: where `sushi --serve` binds without --port, and what sushibar and `sushi launch` target.
+  const PORT_SPEC = { type: "int", min: 1, max: 65535 };
+  const portRow = setRow("port", "Default port", "portNum", "The number after the colon in this page's address. Change it only if another app already uses this port.", keyTerm("port"));
+  const portIn = h("input", { id: "portNum", type: "text", inputmode: "numeric", autocomplete: "off", placeholder: "Default (12345)", "aria-label": "Default port", oninput: () => { A.portText = portIn.value; typed("port"); renderPort(A.settings.server.port); }, onkeydown: (e) => enterTo(portSave)(e) });
+  const portSave = h("button", { class: "btn sm primary", id: "portSave", type: "button", text: "Save", onclick: () => {
+    const v = adminControlValue(PORT_SPEC, portIn.value);
+    if (v.ok) saveServer("port", v.value, v.value === null ? "Back to the default port." : "Saved.", portSave, "Saving…");
+  } });
+  const portWarn = h("div", { class: "warn", role: "status", hidden: true });
+  portRow.ctl.append(h("div", { class: "row-in" }, portIn, portSave), portRow.bad, portWarn);
+  q("portSet").replaceWith(portRow.row);
+
+  // The range is the server's, so the page never refuses a value the server takes or the reverse.
+  const requestSpec = (p) => ({ type: "int", min: p.min, max: p.max });
+  const requestRow = setRow("max_request_mb", "Request size limit", "requestMb", "The largest request sushi accepts, in MiB. Every message resends the whole conversation, images included, so a long chat with many images can be refused as too large. 128 fits most; raise it only after such a refusal.", keyTerm("max_request_mb", "HTTP request size limit"));
+  const requestIn = h("input", { id: "requestMb", type: "text", inputmode: "numeric", autocomplete: "off", placeholder: "Default (128)", "aria-label": "HTTP request size limit in MiB", oninput: () => { A.requestText = requestIn.value; typed("max_request_mb"); renderRequestLimit(A.settings.server.max_request_mb); }, onkeydown: (e) => enterTo(requestSave)(e) });
+  const requestSave = h("button", { class: "btn sm primary", id: "requestSave", type: "button", text: "Save", onclick: () => {
+    const v = adminControlValue(requestSpec(A.settings.server.max_request_mb), requestIn.value);
+    if (v.ok) saveServer("max_request_mb", v.value, "Saved.", requestSave, "Saving…");
+  } });
+  requestRow.ctl.append(h("div", { class: "row-in" }, requestIn, h("span", { class: "muted", text: "MiB" }), requestSave), requestRow.bad);
+  q("requestSet").replaceWith(requestRow.row);
+
+  // Every model's default for Max concurrent requests; a model's own value outranks it, and --max-concurrent outranks both.
+  const concurrentSpec = (p) => ({ type: "int", min: p.min, max: p.max });
+  const concurrentRow = setRow("max_concurrent", "Max concurrent requests", "concurrentN", "Maximum requests of one model that run in parallel, for every model that has no value of its own.", keyTerm("max_concurrent", ""));
+  const concurrentIn = h("input", { id: "concurrentN", type: "text", inputmode: "numeric", autocomplete: "off", placeholder: "Default (1)", "aria-label": "Max concurrent requests per model", oninput: () => { A.concurrentText = concurrentIn.value; typed("max_concurrent"); renderConcurrent(A.settings.server.max_concurrent); }, onkeydown: (e) => enterTo(concurrentSave)(e) });
+  const concurrentSave = h("button", { class: "btn sm primary", id: "concurrentSave", type: "button", text: "Save", onclick: () => {
+    const v = adminControlValue(concurrentSpec(A.settings.server.max_concurrent), concurrentIn.value);
+    if (v.ok) saveServer("max_concurrent", v.value, "Saved.", concurrentSave, "Saving…");
+  } });
+  concurrentRow.ctl.append(h("div", { class: "row-in" }, concurrentIn, concurrentSave), concurrentRow.hint, concurrentRow.bad);
+  q("concurrentSet").replaceWith(concurrentRow.row);
+
+  // The on/off server keys: Default, On or Off. A file value of null is the default, shown as "Default (On)".
+  const TOGGLE_KEYS = [
+    ["update_check", "updateSet", "sushi releases", "Look for a newer sushi release on GitHub once a day. Off stops automatic checks; a check you start yourself still runs.", "When a newer sushi is out, a banner offers it. Nothing installs without you."],
+    ["pack_update_check", "packUpdateSet", "Model packs", "Look for a newer revision of each model pack on Hugging Face once a day. Off stops automatic checks, the Available list's included; Check again on Available still looks.", "A model with a newer version gets a note on Models. Nothing downloads without you."],
+    ["skip_mem_preflight", "memorySet", "Skip the memory check before loading", "Load a model even when sushi thinks there is not enough free memory. The check is cautious and can refuse a model that would fit. If the model really does not fit, the Mac can run out of memory: sushi may crash or the system may stall.", "Turn this on only if a model you know fits is refused with \"Not enough free memory\". If it does not fit, the Mac can run out of memory: sushi may crash or the whole system may stall. Applies to the next load."],
+    ["continue_after_thought", "thoughtSet", "Continue a reply that ends its turn with only its thinking", "When a model ends its turn with its thinking and no answer or tool call, sushi closes the thought and lets it continue once, so agents do not receive an empty turn. On by default.", "The reply says so beside its finish (finish_details, or stop_details on /v1/messages). Off returns the thought alone, as the model left it."],
+    ["hf_cache", "hfCacheSet", "Hugging Face Hub cache", "Also discover models already downloaded into your Hugging Face Hub cache. Read-only: sushi never downloads into or modifies this cache. Off by default.", "Discover models already downloaded with huggingface-cli or hf in your Hugging Face Hub cache (read-only). Rescans at once without restarting."],
+  ].map(([key, slot, label, help, tip]) => {
+    const row = setRow(key, label, null, tip, keyTerm(key));
+    const btns = [[null, "Default"], [true, "On"], [false, "Off"]].map(([value, text]) => h("button", { type: "button", "data-value": String(value), text, onclick: async (e) => {
+      const button = e.currentTarget;
+      if (key === "skip_mem_preflight" && value === true && !(await confirmAction({ title: "Skip the memory check?", body: "A model that does not fit can make the Mac run out of memory: sushi may crash or the whole system may stall.", confirm: "Skip the check", cancel: "Cancel" }))) return;
+      saveServer(key, value, "Saved.", button, "Saving…");
+    } }));
+    row.ctl.append(h("div", { class: "tri", role: "group", "aria-label": label }, ...btns), row.bad);
+    q(slot).replaceWith(row.row);
+    return { key, row, btns, help };
+  });
+
+  // The thinking-effort card: one tab per family, a row per effort word.
+  const E = { fam: null, drafts: {}, defaults: {}, sel: {}, errs: {}, serr: "", sig: {} };
+  const effFam = () => A.settings?.effort?.families?.find((f) => f.family === E.fam);
+  // The default a request gets now: the --think word while the flag locks it, else the draft (which is what a save writes).
+  const effShownDefault = (fam) => fam.default.locked ? fam.default.value : E.defaults[fam.family];
+  function effortBase(fam) { return { rows: Object.fromEntries(fam.rows.map((r) => [r.word, effortDraftOf(r)])), def: fam.default.file ?? fam.default.builtin }; }
+  // The drafts follow the server until the user edits; a save or a reset drops them.
+  function effortSync(fam) {
+    const sig = JSON.stringify(fam);
+    if (E.sig[fam.family] === sig && E.drafts[fam.family]) return;
+    E.sig[fam.family] = sig;
+    if (!E.drafts[fam.family] || !effortDirty(fam)) { const b = effortBase(fam); E.drafts[fam.family] = b.rows; E.defaults[fam.family] = b.def; }
+  }
+  function effortDirty(fam) {
+    const b = effortBase(fam), d = E.drafts[fam.family];
+    return !!d && (JSON.stringify(b.rows) !== JSON.stringify(d) || b.def !== E.defaults[fam.family]);
+  }
+  const effortTabs = q("effortTabs");
+  function effortTab(next, focus) {
+    if (!next || next === E.fam) return;
+    E.fam = next; E.serr = "";
+    renderEffort(A.settings.effort);
+    if (focus) effortTabs.querySelector(`[data-fam="${next}"]`)?.focus();
+  }
+  effortTabs.addEventListener("keydown", (e) => {
+    const fams = [...effortTabs.querySelectorAll("button")].map((b) => b.dataset.fam), i = fams.indexOf(E.fam);
+    const step = { ArrowRight: 1, ArrowLeft: -1, Home: -i, End: fams.length - 1 - i }[e.key];
+    if (step === undefined) return;
+    e.preventDefault();
+    effortTab(fams[(i + step + fams.length) % fams.length], true);
+  });
+  function effortEdit(word, change) {
+    const fam = effFam();
+    Object.assign(E.drafts[fam.family][word], change);
+    E.sel[fam.family] = word; E.serr = "";
+    renderEffort(A.settings.effort);
+  }
+  function effortRowNode(fam, row, locked) {
+    const word = row.word, d = E.drafts[fam.family][word], off = word === "off", id = `eff-${word}`;
+    const fold = row.builtin.fold_to;
+    const offeredBox = h("input", { type: "checkbox", role: "switch", id: `${id}-on`, "aria-label": `Accept ${word}`, checked: d.offered, disabled: off && !fam.off_offerable,
+      "data-tip": off && !fam.off_offerable ? "This template has no thinking-off switch." : fold ? `${effortUses(fam.family, word, fold)}. Untick to refuse ${word}.` : `Default: ${row.builtin.offered ? "offered" : "not offered"}.`,
+      onchange: (e) => effortEdit(word, { offered: e.currentTarget.checked, own: e.currentTarget.checked && d.own }) });
+    let sendsCell;
+    if (off) sendsCell = h("span", { class: "muted", text: "thinking off" });
+    else if (fam.sends.kind === "scale") {
+      const box = h("input", { type: "text", inputmode: "numeric", autocomplete: "off", id: `${id}-sends`, "aria-label": `${word} sends`, placeholder: String(row.builtin.sends), value: d.sends,
+        oninput: (e) => { E.drafts[fam.family][word].sends = e.currentTarget.value.trim(); E.sel[fam.family] = word; E.serr = ""; effortPatch(); } });
+      const chips = h("span", { class: "presets", role: "group", "aria-label": `${word} presets` }, ...Object.entries(fam.sends.presets).map(([name, n]) =>
+        h("button", { type: "button", text: String(n), "data-tip": `${name}: the encoder's own ${name} is ${n}.`, "aria-pressed": String(d.sends === String(n) || (d.sends === "" && row.builtin.sends === n)),
+          onclick: () => effortEdit(word, { sends: n === row.builtin.sends ? "" : String(n) }) })));
+      sendsCell = h("span", { style: "display:inline-flex;align-items:center" }, box, chips);
+    } else {
+      const foldNow = effortIsFold(row, d) || (!!fold && !d.offered);
+      sendsCell = h("select", { id: `${id}-sends`, "aria-label": `${word} sends`, class: d.sends === "" ? "builtin" : "",
+        "data-tip": fold ? `${effortUses(fam.family, word, fold)}. Pick a value to give ${word} its own.` : null,
+        onchange: (e) => effortEdit(word, { sends: e.currentTarget.value, offered: e.currentTarget.value !== "" || d.offered }) },
+        h("option", { value: "", text: foldNow ? `same as ${fold}` : String(row.builtin.sends) }), ...fam.sends.choices.map((c) => h("option", { value: c, text: c })));
+      sendsCell.value = d.sends;
+    }
+    const capCell = off ? h("span", { class: "muted", text: "-" }) : h("input", { type: "text", inputmode: "numeric", autocomplete: "off", id: `${id}-cap`, "aria-label": `${word} cap in tokens`,
+      placeholder: effortIsFold(row, d) ? `same as ${fold}` : row.builtin.cap != null ? String(row.builtin.cap) : "none", value: d.cap,
+      oninput: (e) => { E.drafts[fam.family][word].cap = e.currentTarget.value.trim(); E.sel[fam.family] = word; E.serr = ""; effortPatch(); } });
+    const radio = h("input", { type: "radio", name: "effortDefault", id: `${id}-def`, "aria-label": `${word} is the default`, checked: effShownDefault(fam) === word, disabled: locked,
+      onchange: () => { E.defaults[fam.family] = word; E.sel[fam.family] = word; E.serr = ""; renderEffort(A.settings.effort); } });
+    const bad = h("span", { class: "bad", role: "alert", "data-bad": word });
+    const tr = h("tr", { "data-word": word, class: off ? "off-row" : "" },
+      h("th", { scope: "row", class: "word" }, h("span", { text: word }), h("span", { class: "tag", "data-changed": "", hidden: true, text: "changed" }), bad), h("td", {}, offeredBox), h("td", {}, sendsCell), h("td", {}, capCell), h("td", {}, radio));
+    tr.addEventListener("focusin", () => { if (E.sel[fam.family] !== word) { E.sel[fam.family] = word; effortPatch(); } });
+    tr.addEventListener("click", () => { if (E.sel[fam.family] !== word) { E.sel[fam.family] = word; effortPatch(); } });
+    return tr;
+  }
+  // The parts that change as the user types: errors, the selection, the preview and the buttons.
+  function effortPatch() {
+    const ef = A.settings?.effort, fam = effFam();
+    if (!fam) return;
+    const drafts = E.drafts[fam.family], def = E.defaults[fam.family], sel = E.sel[fam.family] ?? effShownDefault(fam);
+    let invalid = false;
+    for (const tr of q("effortRows").querySelectorAll("tr")) {
+      const word = tr.dataset.word, msg = effortRowProblem(fam, word, drafts[word], def) || (E.serr && new RegExp(`\\b${word}\\b`).test(E.serr.split(":")[0]) ? E.serr : "");
+      invalid ||= !!effortRowProblem(fam, word, drafts[word], def);
+      setText(tr.querySelector("[data-bad]"), msg);
+      for (const n of tr.querySelectorAll("input[type=text], select")) n.setAttribute("aria-invalid", String(!!msg && ((/^Sends/.test(msg) && /sends$/.test(n.id)) || (/^Cap/.test(msg) && /cap$/.test(n.id)))));
+      tr.classList.toggle("sel", word === sel);
+      const box = tr.querySelector(`#eff-${word}-sends`), row = fam.rows.find((r) => r.word === word), fold = row.builtin.fold_to;
+      if (box && box.tagName === "SELECT") {
+        box.classList.toggle("builtin", box.value === "");
+        setText(box.options[0], fold && (effortIsFold(row, drafts[word]) || !drafts[word].offered) ? `same as ${fold}` : String(row.builtin.sends));
+      }
+      const capBox = tr.querySelector(`#eff-${word}-cap`), capHint = effortIsFold(row, drafts[word]) ? `same as ${fold}` : row.builtin.cap != null ? String(row.builtin.cap) : "none";
+      const changed = effortRowChanged(row, drafts[word]);
+      tr.classList.toggle("changed", changed);
+      setHidden(tr.querySelector("[data-changed]"), !changed);
+      if (capBox && capBox.placeholder !== capHint) capBox.placeholder = capHint;
+      for (const b of tr.querySelectorAll(".presets button")) b.setAttribute("aria-pressed", String(drafts[word].sends === b.textContent || (drafts[word].sends === "" && String(fam.rows.find((r) => r.word === word).builtin.sends) === b.textContent)));
+    }
+    const p = effortPreview(fam, sel, drafts);
+    fill(q("effortPreview"), JSON.stringify(p), () => [h("span", { text: p.head }), ...(p.text ? [h("span", { class: "mono", text: p.text })] : [])]);
+    const dirty = effortDirty(fam), hasFile = fam.rows.some((r) => r.file) || fam.default.file != null;
+    setHidden(q("effortSave"), !dirty);
+    setHidden(q("effortUndo"), !dirty);
+    q("effortSave").disabled = invalid || q("effortSave").getAttribute("aria-busy") === "true";
+    setHidden(q("effortReset"), !hasFile);
+    if (q("effortReset").getAttribute("aria-busy") !== "true") setText(q("effortReset"), `Reset ${EFFORT_FAMILY_LABEL[fam.family]} to defaults`);
+    setText(q("effortErr"), E.serr && !/^(off|low|medium|high|xhigh|max|default)\b/.test(E.serr) ? E.serr : "");
+    setHidden(q("effortErr"), !q("effortErr").textContent);
+    badges(q("effortBadges"), { locked: false, file: hasFile ? true : null }, ef.applies);
+  }
+  function renderEffort(ef) {
+    if (!ef) return;
+    const fams = ef.families ?? [];
+    if (!E.fam || !fams.some((f) => f.family === E.fam)) E.fam = fams[0]?.family ?? null;
+    fill(effortTabs, fams.map((f) => f.family).join() + E.fam, () => fams.map((f) => h("button", { type: "button", role: "tab", "data-fam": f.family, text: EFFORT_FAMILY_LABEL[f.family] ?? f.family,
+      "aria-selected": String(f.family === E.fam), "aria-pressed": String(f.family === E.fam), tabindex: f.family === E.fam ? "0" : "-1", onclick: () => effortTab(f.family) })));
+    const fam = effFam();
+    if (!fam) return;
+    effortSync(fam);
+    const locked = !!fam.default.locked;
+    setText(q("effortFlag"), locked ? `Default set by ${fam.default.flag} at launch` : "");
+    const sig = JSON.stringify([fam, E.drafts[fam.family], E.defaults[fam.family]]);
+    const focusId = document.activeElement?.id;
+    fill(q("effortRows"), sig, () => fam.rows.map((r) => effortRowNode(fam, r, locked)));
+    if (focusId && document.activeElement?.id !== focusId) document.getElementById(focusId)?.focus();
+    effortPatch();
+  }
+  async function effortSave(body, btn, label, done) {
+    E.serr = "";
+    const fam = E.fam;
+    let saved = false;
+    await withBusy(btn, label, async () => {
+      try {
+        const r = await postJson("/v1/settings", body);
+        E.serr = "";
+        saved = true;
+        toast(typeof r.applied?.effort === "string" ? sentence(r.applied.effort) : done);
+      } catch (e) { E.serr = adminErrorText(e).replace(/^effort [a-z0-9_]+\./, ""); }
+    });
+    await invalidate({ models: true, settings: true });
+    // Drafts go only once the saved settings are in: a render before then would rebuild them from the old ones.
+    if (saved && !A.error) { delete E.drafts[fam]; renderEffort(A.settings.effort); }
+    effortPatch();
+  }
+  q("effortSave").addEventListener("click", () => { const fam = effFam(); effortSave(effortPostBody(fam, E.drafts[fam.family], E.defaults[fam.family]), q("effortSave"), "Saving…", "Saved."); });
+  q("effortUndo").addEventListener("click", () => { const fam = effFam(); delete E.drafts[fam.family]; E.sig[fam.family] = ""; E.serr = ""; renderEffort(A.settings.effort); });
+  q("effortReset").addEventListener("click", async () => {
+    const fam = effFam(), name = EFFORT_FAMILY_LABEL[fam.family];
+    if (!(await confirmAction({ title: `Reset ${name} to defaults?`, body: `Every ${name} effort word goes back to its default from the next request.`, confirm: "Reset" }))) return;
+    effortSave({ effort: { [fam.family]: null } }, q("effortReset"), "Resetting…", `${name} is back to its defaults.`);
+  });
+  // The Models page's Edit link: Settings, on that family's tab.
+  function openEffort(family) {
+    E.fam = family;
+    q("navSettings").click();
+    requestAnimationFrame(() => { q("effortCard").scrollIntoView({ block: "start" }); effortTabs.querySelector(`[data-fam="${family}"]`)?.focus(); });
+  }
+
+  // The server's own words for when a server setting takes effect ("saved; applies at the next model load").
+  const sentence = (note) => `${note[0].toUpperCase()}${note.slice(1)}.`;
+  async function saveServer(key, value, text, btn, label) {
+    adminAttempt(A.serr, key);
+    let saved = false;
+    await withBusy(btn, label, async () => {
+      try {
+        const r = await postJson("/v1/settings", { server: { [key]: value } });
+        typed(key);
+        toast(typeof r.applied?.[key] === "string" && r.applied[key] ? sentence(r.applied[key]) : text);
+        if (key === "port") A.portText = null; else if (key === "prefix_cache_disk_gb") A.cacheText = null; else if (key === "prefix_cache_mem_gb") A.cacheMemText = null; else if (key === "max_request_mb") A.requestText = null; else if (key === "max_concurrent") A.concurrentText = null; else if (key === "wired_margin_gib") A.marginText = null;
+        saved = true;
+      } catch (e) {
+        A.serr[key] = adminErrorText(e);
+        if (A.view !== "settings") failToast(key === "hf_cache" ? "Hugging Face cache" : key, e);
+      }
+    });
+    await invalidate({ models: true, settings: true, cache: saved && key === "prefix_cache_disk_gb", failures: saved });
+  }
+  async function saveCache() {
+    const v = adminControlValue(GB_SPEC, cacheIn.value);
+    if (!v.ok) return;
+    if (v.value === 0 && !(await confirmAction({ title: "Turn the prompt cache off?", body: "Takes effect at the next model load; existing caches stay on disk until cleared.", confirm: "Turn off" }))) return;
+    saveServer("prefix_cache_disk_gb", v.value, v.value === null ? "Back to the default size." : "Saved.", cacheSave, "Saving…");
+  }
+  async function saveCacheMem() {
+    const v = adminControlValue(MEM_GB_SPEC, cacheMemIn.value);
+    if (!v.ok) return;
+    saveServer("prefix_cache_mem_gb", v.value, v.value === null ? "Back to the default (off)." : "Saved.", cacheMemSave, "Saving…");
+  }
+  function renderSettings() {
+    const s = A.settings, c = A.cache;
+    if (!s) return;
+    setHidden(q("settingsSkel"), true);
+    for (const id of ["hfCacheCard", "cacheCard", "portCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard"]) setHidden(q(id), false);
+    for (const id of ["secStorage", "secServer"]) setHidden(q(id), false);
+    renderWired();
+    if (s.server.wired_margin_gib) renderMargin(s.server.wired_margin_gib);
+    const hasConcurrent = !!s.server.max_concurrent;
+    setHidden(q("secInference"), !s.effort && !hasConcurrent);
+    setHidden(q("effortCard"), !s.effort);
+    setHidden(q("concurrencyCard"), !hasConcurrent);
+    renderEffort(s.effort);
+    setText(q("settingsFile"), `Saved in ${s.file}`);
+    if (c) renderCache(c, s.server.prefix_cache_disk_gb);
+    if (s.server.prefix_cache_mem_gb) renderCacheMem(s.server.prefix_cache_mem_gb);
+    if (s.server.port) renderPort(s.server.port);
+    if (s.server.max_request_mb) renderRequestLimit(s.server.max_request_mb);
+    if (s.server.max_concurrent) renderConcurrent(s.server.max_concurrent);
+    renderToggles(s.server);
+  }
+  function renderCacheMem(mem) {
+    const busy = (b) => b.getAttribute("aria-busy") === "true";
+    const locked = !!mem.locked, file = adminFileText(mem.file);
+    badges(cacheMemRow.badge, mem, mem.applies);
+    const shown = locked ? adminFileText(mem.flag) || (mem.ask_bytes ? adminBytes(mem.ask_bytes) : "off") : file;
+    if (A.cacheMemText === shown) A.cacheMemText = null;
+    if ((locked || A.cacheMemText === null) && cacheMemIn.value !== shown) cacheMemIn.value = shown;
+    if (cacheMemIn.placeholder !== "Default (Off)") cacheMemIn.placeholder = "Default (Off)";
+    setHidden(cacheMemUnit, locked);
+    setText(cacheMemRow.help, locked ? flagHelp("prefix_cache_mem_gb", mem.flag) : "RAM budget for hot in-memory prompt reuse across models without their own value. Empty or 0 turns RAM caching off at each model's next load.");
+    const text = cacheMemIn.value.trim(), parsed = adminControlValue(MEM_GB_SPEC, text), dirty = !locked && text !== file;
+    cacheMemIn.disabled = locked;
+    setHidden(cacheMemSave, !dirty);
+    cacheMemSave.disabled = !dirty || !parsed.ok || busy(cacheMemSave);
+    if (!busy(cacheMemSave)) setText(cacheMemSave, text === "" ? "Use default" : "Save");
+    setText(cacheMemRow.bad, (dirty && text && !parsed.ok ? "Enter a number from 0 to 512 with at most 1 decimal digit (0 turns RAM caching off)." : "") || A.serr.prefix_cache_mem_gb || "");
+    cacheMemIn.setAttribute("aria-invalid", String(!!cacheMemRow.bad.textContent));
+  }
+  function renderCache(c, gb) {
+    const cap = gb.effective_bytes, used = c.total_bytes, busy = (b) => b.getAttribute("aria-busy") === "true", clearing = A.busy.size > 0;
+    setText(q("cacheUsage"), `${used > 0 ? `${adminBytes(used)} of` : "Empty ·"} ${adminBytes(cap)} assigned`);
+    setText(q("cacheFree"), c.volume ? `${adminBytes(c.volume.free_bytes)} free on disk` : "");
+    const pct = cap > 0 ? Math.min(100, (100 * used) / cap) : 0;
+    q("cacheBar").style.width = `${pct}%`;
+    q("cacheMeter").setAttribute("aria-valuenow", String(Math.round(pct)));
+    const rate = A.rates.size ? [...A.rates.values()].reduce((a, b) => a + b, 0) : null;
+    const volume = c.volume;
+    const volumeLabel = volume?.name || "Cache disk not found";
+    const cachePath = volume?.path || c.root || "-";
+    const kv = [["Stored on", `${volumeLabel} · ${cachePath}`], ["Write rate", rate === null ? "-" : rate ? `${adminBytes(rate)}/s` : "idle"]];
+    fill(q("cacheKv"), JSON.stringify(kv), () => kvRows(kv, ["Stored on"]));
+    const folderRow = q("cacheKv").querySelectorAll("span");
+    if (folderRow.length > 1 && folderRow[1].title !== cachePath) folderRow[1].title = cachePath;
+    const locked = !!gb.locked, file = adminFileText(gb.file);
+    badges(cacheRow.badge, gb, gb.file === 0 && !locked ? "at the next load" : gb.applies);
+    // A pinned size shows the flag as typed; the box is a draft only while it differs from what the page would show.
+    const shown = locked ? adminFileText(gb.flag) || adminBytes(cap) : file;
+    if (A.cacheText === shown) A.cacheText = null;
+    if ((locked || A.cacheText === null) && cacheIn.value !== shown) cacheIn.value = shown;
+    const askText = `Default (${+(gb.ask_bytes / GiB).toFixed(2)})`;
+    if (cacheIn.placeholder !== askText) cacheIn.placeholder = askText;
+    setHidden(cacheUnit, locked);
+    setText(cacheRow.help, locked ? flagHelp("prefix_cache_disk_gb", gb.flag) : "Disk space for saved conversations, so a follow-up starts fast. A smaller size deletes the oldest at once; 0 turns the cache off at the next model load.");
+    const text = cacheIn.value.trim(), parsed = adminControlValue(GB_SPEC, text), dirty = !locked && text !== file;
+    cacheIn.disabled = locked;
+    setHidden(cacheSave, !dirty);
+    cacheSave.disabled = !dirty || !parsed.ok || busy(cacheSave);
+    if (!busy(cacheSave)) setText(cacheSave, text === "" ? "Use default" : "Save");
+    setText(cacheRow.bad, (dirty && text && !parsed.ok ? "Enter a whole number of GiB (0 turns the cache off)." : "") || A.serr.prefix_cache_disk_gb || "");
+    cacheIn.setAttribute("aria-invalid", String(!!cacheRow.bad.textContent));
+    const want = dirty && parsed.ok && parsed.value !== null ? parsed.value * GiB : cap, room = c.volume ? c.volume.free_bytes + used : Infinity;
+    setText(cacheWarn, want > room ? `More than this disk has free (${adminBytes(room)}, counting this cache's own use).` : "");
+    setHidden(cacheWarn, want <= room);
+    // The table is rebuilt only when the answer or the loaded set changed.
+    const sig = A.stores.cache.text + rowsOf().filter((m) => m.state === "ready").map((m) => m.id) + [...A.busy] + JSON.stringify([...A.rates]);
+    if (A.tbody !== sig) {
+      A.tbody = sig;
+      const now = Date.now(), td = (text, cls, extra) => h("td", { class: cls, text, ...extra });
+      const clear = (fn, req) => { const mine = A.busy.has(JSON.stringify(req)); return h("button", { class: "btn sm danger", type: "button", text: mine ? "Clearing…" : "Clear…", disabled: clearing, "aria-busy": mine ? "true" : null, onclick: fn }); };
+      const act = (n) => n.model ? clear(() => clearModel(n.model), reqModel(n.model)) : n.held_by_other_process ? h("span", { class: "muted", text: "kept: in use" })
+        : clear(() => clearNamespace(n), { scope: "namespace", id: n.id });
+      const perSec = (n) => { const r = A.rates.get(n.id); return r === undefined ? "-" : r ? `${adminBytes(r)}/s` : "idle"; };
+      q("cacheRows").replaceChildren(...(c.namespaces.length ? c.namespaces.map((n) => h("tr", {},
+        h("td", { class: "wrap" }, h("span", { class: `dot ${n.model ? "ok" : "off"}`, style: "display:inline-block;margin-right:6px" }), n.model || (n.held_by_other_process ? "Other sushi server" : h("span", { class: "tip-u", tabindex: "0", text: "Unused", "data-tip": "No loaded model uses this cache: an older sushi version, a changed model, or a model that is not loaded.", "data-term": "stale prefix cache namespace" }))),
+        td(adminBytes(n.bytes), "n"), td(adminAgo(n.newest_mtime, now)), td(String(n.entries), "n adv"), td(n.id.slice(0, 8), "adv mono", { title: n.id }),
+        td(n.tier ? `${adminBytes(n.tier.used_bytes)} / ${adminBytes(n.tier.cap_bytes)}` : "-", "n adv"), td(n.tier ? adminBytes(n.tier.written_bytes) : "-", "n adv"), td(perSec(n), "n adv"),
+        h("td", { class: "n" }, act(n))))
+        : [h("tr", {}, h("td", { colspan: 9, class: "muted", text: "Nothing cached yet. Caches appear after a loaded model answers." }))]));
+    }
+    setHidden(q("clearBox"), allBytes(c) === 0);
+    setHidden(q("clearNote"), staleBytes(c) === 0);
+    for (const [id, bytes, label, scope] of [["clearStale", staleBytes(c), "Clear unused caches", "stale"], ["clearAll", allBytes(c), "Clear all caches", "all"]]) {
+      const mine = A.busy.has(JSON.stringify({ scope }));
+      setText(q(id), mine ? "Clearing…" : `${label} (${adminBytes(bytes)})…`);
+      setHidden(q(id), bytes === 0);
+      q(id).disabled = bytes === 0 || clearing;
+      if (mine) q(id).setAttribute("aria-busy", "true"); else q(id).removeAttribute("aria-busy");
+    }
+  }
+  function renderToggles(srv) {
+    for (const { key, row, btns, help } of TOGGLE_KEYS) {
+      const st = srv[key];
+      if (!st) continue;
+      const locked = !!st.locked, shown = locked ? String(!isOff(st.flag ?? "")) : String(st.file);
+      badges(row.badge, st, st.applies);
+      for (const b of btns) {
+        b.disabled = locked;
+        b.setAttribute("aria-pressed", String(b.dataset.value === shown));
+        if (b.dataset.value === "null" && b.getAttribute("aria-busy") !== "true") setText(b, `Default (${st.default ? "On" : "Off"})`);
+      }
+      const baseHelp = key === "hf_cache" && st.path ? `${help} Folder: ${st.path}.` : help;
+      setText(row.help, locked ? flagHelp(key, st.flag) : baseHelp);
+      setText(row.bad, A.serr[key] || "");
+    }
+  }
+  function renderMargin(p) {
+    const locked = !!p.locked, file = adminFileText(p.file), shown = locked ? adminFileText(p.flag) : file;
+    badges(marginRow.badge, p, p.applies);
+    if (A.marginText === shown) A.marginText = null;
+    if ((locked || A.marginText === null) && marginIn.value !== shown) marginIn.value = shown;
+    marginIn.placeholder = `Default (${p.default})`;
+    setText(marginRow.help, "Memory under the GPU limit that sushi never plans to use. macOS, the window server and your other apps use GPU memory too; this keeps room for them so a long prompt cannot push the Mac into a freeze or make other apps fail when the limit is reached. Default 1 GB; sushi keeps more on its own when it measures that other apps already use more. Raise it if your Mac stutters or apps misbehave while sushi works. It applies once a GPU limit is set with the command above.");
+    setText(marginRow.hint, locked ? flagHelp("wired_margin_gib", p.flag) : "");
+    const text = marginIn.value.trim(), parsed = adminControlValue(marginSpec(p), text), dirty = !locked && text !== file, busy = marginSave.getAttribute("aria-busy") === "true";
+    marginIn.disabled = locked;
+    setHidden(marginSave, !dirty);
+    marginSave.disabled = !dirty || !parsed.ok || busy;
+    if (!busy) setText(marginSave, text === "" ? "Use default" : "Save");
+    setText(marginRow.bad, (dirty && text && !parsed.ok ? `Enter a whole number from ${p.min} to ${p.max} GB.` : "") || A.serr.wired_margin_gib || "");
+    marginIn.setAttribute("aria-invalid", String(!!marginRow.bad.textContent));
+  }
+  function renderRequestLimit(p) {
+    const file = adminFileText(p.file);
+    badges(requestRow.badge, p, p.applies);
+    if (A.requestText === file) A.requestText = null;
+    if (A.requestText === null && requestIn.value !== file) requestIn.value = file;
+    requestIn.placeholder = `Default (${p.default})`;
+    setText(requestRow.help, "How large one request may be, its conversation and images included. A larger limit lets one request use more memory.");
+    const text = requestIn.value.trim(), parsed = adminControlValue(requestSpec(p), text), dirty = text !== file, busy = requestSave.getAttribute("aria-busy") === "true";
+    setHidden(requestSave, !dirty);
+    requestSave.disabled = !dirty || !parsed.ok || busy;
+    if (!busy) setText(requestSave, text === "" ? "Use default" : "Save");
+    setText(requestRow.bad, (dirty && text && !parsed.ok ? `Enter a whole number from ${p.min} to ${p.max} MiB.` : "") || A.serr.max_request_mb || "");
+    requestIn.setAttribute("aria-invalid", String(!!requestRow.bad.textContent));
+  }
+  function renderConcurrent(p) {
+    const locked = !!p.locked, file = adminFileText(p.file), shown = locked ? adminFileText(p.flag) : file;
+    badges(concurrentRow.badge, p, p.applies);
+    if (A.concurrentText === shown) A.concurrentText = null;
+    if ((locked || A.concurrentText === null) && concurrentIn.value !== shown) concurrentIn.value = shown;
+    concurrentIn.placeholder = `Default (${p.default})`;
+    setText(concurrentRow.help, "How many requests of one model run at the same time; the next waits in the queue. A model's own value outranks it. One suits almost every model: raise it only when the model can answer several chats at once without slowing down. A model never runs more than its own batch width, and some run one at a time. It takes effect the next time each model loads.");
+    setText(concurrentRow.hint, locked ? flagHelp("max_concurrent", p.flag) : "");
+    const text = concurrentIn.value.trim(), parsed = adminControlValue(concurrentSpec(p), text), dirty = !locked && text !== file, busy = concurrentSave.getAttribute("aria-busy") === "true";
+    concurrentIn.disabled = locked;
+    setHidden(concurrentSave, !dirty);
+    concurrentSave.disabled = !dirty || !parsed.ok || busy;
+    if (!busy) setText(concurrentSave, text === "" ? "Use default" : "Save");
+    setText(concurrentRow.bad, (dirty && text && !parsed.ok ? `Enter a whole number from ${p.min} to ${p.max}.` : "") || A.serr.max_concurrent || "");
+    concurrentIn.setAttribute("aria-invalid", String(!!concurrentRow.bad.textContent));
+  }
+  function renderPort(p) {
+    const locked = !!p.locked, file = adminFileText(p.file), shown = locked ? adminFileText(p.flag) : file;
+    badges(portRow.badge, p, p.applies);
+    if (A.portText === shown) A.portText = null;
+    if ((locked || A.portText === null) && portIn.value !== shown) portIn.value = shown;
+    const hint = `Default (${p.default})`;
+    if (portIn.placeholder !== hint) portIn.placeholder = hint;
+    setText(portRow.help, locked ? flagHelp("port", p.flag) : "The port sushi listens on when started without --port; the menu-bar app and sushi launch use it too. It applies at the next start.");
+    const text = portIn.value.trim(), parsed = adminControlValue(PORT_SPEC, text), dirty = !locked && text !== file, busy = (b) => b.getAttribute("aria-busy") === "true";
+    portIn.disabled = locked;
+    setHidden(portSave, !dirty);
+    portSave.disabled = !dirty || !parsed.ok || busy(portSave);
+    if (!busy(portSave)) setText(portSave, text === "" ? "Use default" : "Save");
+    setText(portRow.bad, (dirty && text && !parsed.ok ? "Enter a whole number from 1 to 65535." : "") || A.serr.port || "");
+    portIn.setAttribute("aria-invalid", String(!!portRow.bad.textContent));
+    const low = dirty && parsed.ok && parsed.value !== null && parsed.value < 1024;
+    setText(portWarn, low ? "Ports below 1024 need administrator rights; sushi cannot listen there when started normally." : "");
+    setHidden(portWarn, !low);
+  }
+
+  function renderAll() {
+    const msg = modelStore.online === false ? "Can't reach the sushi server. Retrying…" : modelStore.error ? `Couldn't load models: ${modelStore.error}` : A.error ? `Couldn't load: ${A.error}` : "";
+    alertIn(q("modelsAlert"), msg, true);
+    alertIn(q("settingsAlert"), msg, true);
+    const off = !!msg && !!A.settings;
+    for (const id of ["modelsMd", "wiredCard", "hfCacheCard", "cacheCard", "effortCard", "concurrencyCard", "portCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard"]) {
+      q(id).classList.toggle("stale-view", off);
+      if (q(id).inert !== off) q(id).inert = off;
+    }
+    if (A.view === "models") renderModels(); else if (A.view === "settings") renderSettings(); else if (A.view === "downloads") renderDownloads();
+  }
+  let lastReadySig = "";
+  modelStore.subscribe(() => {
+    if (modelStore.online && A.error) refresh();
+    const readySig = modelStore.list.map((m) => `${m.id}:${m.state}:${m.bytes_resident}`).join("|");
+    if (A.view === "models" && modelStore.online && readySig !== lastReadySig) {
+      lastReadySig = readySig;
+      refreshPreviews();
+    }
+    renderAll();
+  });
+  window.addEventListener("sushi-mode", () => { if (A.view === "models" || A.view === "settings") renderAll(); });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+  // Back from Terminal after raising a limit: Settings reads the sysctls again.
+  window.addEventListener("focus", () => refresh());
+
+  // Downloads: the packs on Hugging Face, this Mac's fit and the server's download queue (/v1/downloads).
+  const D = { store: new Store(), get data() { return this.store.value; }, get error() { return this.store.error && adminErrorText(this.store.error); }, timer: null, rows: new Map(), order: "", seen: null, pick: null, scrolled: false };
+  const SEEN_KEY = "sushi-seen-packs";
+  const packKeys = (d) => d.packs.flatMap((p) => [p.repo, ...(p.update ? [`${p.repo}@${p.update.latest}`] : [])]);
+  // The dot names a pack (or an update) this browser has not listed before; the first full catalog seeds the list
+  // silently. A catalog still loading is only the packs this build knows, so it neither seeds nor marks.
+  function markNew(d, viewing) {
+    if (d.catalog !== "ready" || d.refreshing || !d.update_check) return;
+    let seen = null;
+    try { seen = JSON.parse(localStorage.getItem(SEEN_KEY)); } catch {}
+    const keys = packKeys(d);
+    if (!Array.isArray(seen) || viewing) {
+      seen = [...new Set([...(Array.isArray(seen) ? seen : []), ...keys])];
+      try { localStorage.setItem(SEEN_KEY, JSON.stringify(seen)); } catch {}
+    }
+    const fresh = !viewing && !keys.every((k) => seen.includes(k));
+    setHidden(q("navModelsDot"), !fresh);
+    setHidden(q("modelsTabDot"), !fresh);
+    const name = fresh ? "Models, new packs" : "Models";
+    if (q("navModels").getAttribute("aria-label") !== name) q("navModels").setAttribute("aria-label", name);
+  }
+  // The installed list shows a running download's percent on the Available switch.
+  function tabProgress() {
+    const j = D.data?.jobs.find(isActive);
+    setText(q("modelsTabPct"), j?.total_bytes ? `${Math.floor((100 * j.done_bytes) / j.total_bytes)}%` : "");
+  }
+  // A downloaded pack opens in the installed list (its id is its folder's name), where it loads.
+  function openInstalled(p) {
+    landed([{ dest: p.path }]);
+    history.pushState(null, "", `/models#${encodeURIComponent(modelAt(p.path)?.id ?? p.path.split("/").pop())}`);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  }
+  const eta = (s) => s < 90 ? `${Math.max(1, Math.round(s))} s left` : s < 5400 ? `${Math.round(s / 60)} min left` : `${Math.floor(Math.round(s / 60) / 60)} h ${Math.round(s / 60) % 60} min left`;
+  const jobOf = (repo) => D.data?.jobs.filter((j) => j.repo === repo).pop();
+  const PHASE = { queued: "Queued", listing: "Listing files…", checking: "Checking the files already on disk…", downloading: "Downloading", verifying: "Verifying", done: "Downloaded", failed: "Failed", cancelled: "Stopped" };
+  const isActive = (j) => !!j && !["done", "failed", "cancelled"].includes(j.phase);
+  const label = (p) => p.tag ? `${p.name}:${p.tag}` : p.name;
+  // `sushi list`'s tier words: a pack below this Mac's tier "may stream (--ssd-budget-gb)"; DeepSeek always streams.
+  const tierText = (p) => p.streams_experts ? `Needs ${p.tier_gb} GB of memory, reading part of the model from the SSD as it runs; this Mac has ${D.data.ram_gb} GB.`
+    : `Made for Macs with ${p.tier_gb} GB of memory or more; this Mac has ${D.data.ram_gb} GB. It may still run, more slowly, with part of it read from the SSD.`;
+  const tierTerm = (p) => p.streams_experts ? "tier_gb (expert streaming, memory_budget_gb)" : "tier_gb";
+  const BPW_TIP = "bpw is bits per weight: how tightly the model is compressed. Fewer bits download smaller and need less memory, at some quality cost. STQ is sushi's own compression.";
+  async function startDownload(p, btn) {
+    if (p.fits === false && !(await confirmAction({ title: `Download ${label(p)}?`, body: `${tierText(p)} Nothing promises it runs here.`, confirm: "Download anyway" }))) return;
+    await withBusy(btn, "Starting…", async () => {
+      try {
+        const r = await postJson("/v1/downloads", { repo: p.repo });
+        toast(r.warning ? `Downloading ${label(p)}; it ${r.warning}.` : `Downloading ${label(p)}.`);
+      } catch (e) { failToast("Download", e); }
+    });
+    refreshDownloads();
+  }
+  async function stopDownload(p, btn) {
+    await withBusy(btn, "Stopping…", async () => {
+      try { await postJson("/v1/downloads/cancel", { repo: p.repo }); } catch (e) { failToast("Stop", e); }
+    });
+    refreshDownloads();
+  }
+  // A row is rebuilt only when what it shows changes; the live numbers of a running download are text writes.
+  function packRow(p) {
+    const j = jobOf(p.repo), live = isActive(j);
+    // A running download's folder grows: its size on disk is no part of the row while it runs.
+    const sig = JSON.stringify([{ ...p, partial_bytes: live ? null : p.partial_bytes }, j && [j.phase, j.message, j.stopping], inMemorySizeOf(p)]);
+    const old = D.rows.get(p.repo);
+    if (old?.sig === sig) return old;
+    const badges = [
+      p.recommended ? h("span", { class: "badge ok", tabindex: "0", "data-tip": tierText(p) + (p.size_bytes != null ? ` ${adminBytes(p.size_bytes)} to download.` : ""), "data-term": tierTerm(p), text: "Recommended for this Mac" }) : null,
+      p.installed ? h("span", { class: "badge saved", text: "Downloaded" }) : null,
+      p.update ? h("span", { class: "badge flag", text: `Update ${p.update.latest}` }) : null,
+      p.fits === false ? h("span", { class: "badge", tabindex: "0", "data-tip": tierText(p), "data-term": tierTerm(p), text: `Needs ${p.tier_gb} GB` }) : null,
+    ];
+    const memory = inMemorySizeOf(p);
+    const meta = [p.size_bytes != null ? `${adminBytes(p.size_bytes)} full weight size` : "size unknown", memory ? `${adminBytes(memory)} in-memory size` : "", p.partial_bytes ? `${adminBytes(p.partial_bytes)} on disk, not complete` : "", p.repo].filter(Boolean).join(" · ");
+    const why = j?.phase === "failed" ? `Failed: ${j.message || "the download stopped"}. The downloaded part is kept; Resume tries again.` : j?.phase === "cancelled" ? "Stopped. The downloaded part is kept; Resume continues from it."
+      : p.fits === false ? tierText(p) : "";
+    const btn = (text, cls, fn, off) => { const b = h("button", { class: `btn sm ${cls}`, type: "button", text, "aria-label": `${text} ${label(p)}${fn === openInstalled ? " in Installed" : ""}`, disabled: !!off }); b.addEventListener("click", () => fn(p, b)); return b; };
+    const action = live ? (j.stopping ? btn("Stopping…", "", stopDownload, true) : btn(j.phase === "queued" ? "Remove" : "Stop", "", stopDownload))
+      : p.update ? btn("Update", "primary", startDownload)
+      : p.installed ? (p.path ? btn("Open", "", openInstalled) : null)
+      : btn(p.partial_bytes || j?.phase === "cancelled" || j?.phase === "failed" ? "Resume" : "Download", p.recommended ? "primary" : "", startDownload);
+    const prog = h("div", { class: "prog", hidden: !live }, h("div", { class: "meter", role: "progressbar", "aria-label": `${label(p)} download`, "aria-valuemin": "0", "aria-valuemax": "100" }, h("span")), h("div", { class: "meter-text" }, h("span", { class: "a" }), h("span", { class: "b" })));
+    const el = h("div", { class: "dl-row", "data-repo": p.repo },
+      h("div", { class: "main" }, h("div", { class: "name" }, h("span", /bpw/i.test(p.repo) ? { class: "tip-u", tabindex: "0", "data-tip": BPW_TIP, text: label(p) } : { text: label(p) }), ...badges), h("div", { class: "meta", text: meta }),
+        why ? h("div", { class: `why${j?.phase === "failed" ? " err" : ""}`, text: why }) : null),
+      h("div", { class: "act" }, action), prog);
+    const row = { sig, el, prog };
+    D.rows.set(p.repo, row);
+    return row;
+  }
+  function progress(row, j) {
+    if (!isActive(j)) return;
+    const pct = j.total_bytes ? Math.min(100, (100 * j.done_bytes) / j.total_bytes) : 0;
+    const bar = row.prog.querySelector(".meter"), fillEl = bar.firstChild, w = `${+pct.toFixed(1)}%`;
+    if (fillEl.style.width !== w) fillEl.style.width = w;
+    if (bar.getAttribute("aria-valuenow") !== String(Math.round(pct))) bar.setAttribute("aria-valuenow", String(Math.round(pct)));
+    const step = j.phase === "downloading" || j.phase === "verifying" ? `${PHASE[j.phase]} ${j.file ? `${j.file.path} (${j.file_index} of ${j.files})` : ""}` : PHASE[j.phase];
+    const nums = j.total_bytes ? [`${adminBytes(j.done_bytes)} of ${adminBytes(j.total_bytes)}`, j.speed_bps != null ? `${adminBytes(j.speed_bps)}/s` : "", j.eta_s != null ? eta(j.eta_s) : ""].filter(Boolean).join(" · ") : "";
+    setText(row.prog.querySelector(".a"), step.trim());
+    setText(row.prog.querySelector(".b"), nums);
+  }
+  function renderDownloads() {
+    const d = D.data;
+    const failed = D.error || A.error;
+    alertIn(q("dlAlert"), failed ? `Couldn't load: ${failed}` : "", false);
+    if (!d) return;
+    const where = d.dest.locked ? "set by --model-dir" : d.dest.source === "file" ? "the models folder chosen on Models" : "the default models folder";
+    const space = d.dest.free_bytes != null ? `${adminBytes(d.dest.free_bytes)} free${d.dest.volume ? ` on ${d.dest.volume}` : ""}` : "unknown";
+    const kv = [["This Mac", `${d.ram_gb} GB of memory`], ["Saves to", `${d.dest.path} (${where})`], ["Free space", space]];
+    fill(q("dlMac"), JSON.stringify(kv), () => kvRows(kv, ["Saves to"]));
+    const note = d.catalog === "offline" ? "Hugging Face can't be reached, so this list shows only the packs this sushi version knows, without sizes. Check the internet connection, then Check again." : d.catalog === "loading" ? "Checking Hugging Face…" : "";
+    setText(q("dlNote"), note);
+    setHidden(q("dlNote"), !note);
+    const rows = d.packs.map(packRow);
+    for (const repo of [...D.rows.keys()]) if (!d.packs.some((p) => p.repo === repo)) D.rows.delete(repo);
+    const order = d.packs.map((p) => D.rows.get(p.repo).sig).join("\n");
+    if (D.order !== order) {
+      D.order = order;
+      q("dlList").replaceChildren(...(rows.length ? rows.map((r) => r.el) : [h("div", { class: "card-b muted", text: "No packs are published yet." })]));
+    }
+    for (const p of d.packs) progress(D.rows.get(p.repo), jobOf(p.repo));
+    // A pack the Models tab sent us here for is marked, and scrolled to once.
+    for (const [repo, r] of D.rows) r.el.classList.toggle("pick", repo === D.pick);
+    if (D.pick && !D.scrolled && D.rows.has(D.pick)) { D.scrolled = true; D.rows.get(D.pick).el.scrollIntoView({ block: "center" }); }
+  }
+  // The server marks a download done a moment before it lists the pack: ask again, for a bounded few answers, until
+  // each finished pack's model is listed (an Update's, until its row stops offering the update). A pack is found by its
+  // folder, which settings list as `path`: a model's id may be `org/name`.
+  const landing = new Set();
+  const modelAt = (dest) => rowsOf().find((m) => samePath(m.path, dest));
+  async function landed(jobs) {
+    const dests = jobs.map((j) => j.dest).filter((dest) => dest && ![...landing].some((l) => samePath(l, dest)));
+    dests.forEach((dest) => landing.add(dest));
+    for (let tries = 0; dests.length && tries < 6; tries++) {
+      if (tries) await new Promise((resolve) => setTimeout(resolve, 1000));
+      await invalidate({ models: true, settings: true });
+      if (dests.every((dest) => modelAt(dest) && !modelAt(dest).meta?.pack_update)) break;
+    }
+    dests.forEach((dest) => landing.delete(dest));
+  }
+  async function refreshDownloads(force) {
+    clearTimeout(D.timer);
+    const viewing = A.view === "downloads", near = () => viewing || (A.view === "models" && !!D.data?.jobs.some(isActive));
+    if (document.hidden && near()) { D.timer = setTimeout(refreshDownloads, 5000); return; }
+    const read = await D.store.read(() => apiText(force ? "/v1/downloads?refresh=1" : viewing ? "/v1/downloads" : "/v1/downloads?background=1"));
+    if (!read.stale && !read.error) {
+      // A finished download is a new model: the Models tab and the chat's list hear of it now.
+      if (read.changed) landed(read.value.jobs.filter((j) => j.phase === "done" && !read.previous?.jobs.some((o) => o.repo === j.repo && o.phase === "done")));
+      if (D.data && (read.changed || viewing)) markNew(D.data, viewing);
+    }
+    if (viewing) renderDownloads();
+    else if (A.view === "models" && A.sel) patchDetail(info(A.sel));
+    tabProgress();
+    const loading = D.data?.refreshing || D.data?.catalog === "loading";
+    // Under --no-update-check another tab asks nothing: Hugging Face is read only while this list is open.
+    if (!near() && D.data && !D.data.update_check) return;
+    D.timer = setTimeout(refreshDownloads, viewing ? (loading || D.data?.jobs.some(isActive) ? 1000 : 5000) : near() ? 2000 : loading ? 5000 : 30 * 60 * 1000);
+  }
+  q("dlRefresh").addEventListener("click", () => withBusy(q("dlRefresh"), "Checking…", () => refreshDownloads(true)));
+  setTimeout(() => { if (A.view !== "downloads") refreshDownloads(); }, 3000);
+
+  window.sushiAdmin = {
+    refresh,
+    shows: (id) => A.view === "models" && A.sel === id,
+    show(view) {
+      const sub = view === "downloads" ? "available" : "installed", panel = q("modelsPanel");
+      // Switching between Installed and Available fades the new list in; the switch's thumb slides in CSS.
+      if (!panel.hidden && (view === "models" || view === "downloads") && panel.dataset.sub !== sub && !matchMedia("(prefers-reduced-motion: reduce)").matches)
+        q(sub === "available" ? "downloadsPanel" : "modelsBody").animate([{ opacity: 0, transform: "translateY(4px)" }, { opacity: 1, transform: "none" }], { duration: 180, easing: "ease-out" });
+      A.view = view;
+      panel.dataset.sub = sub;
+      for (const [id, on] of [["modelsTabInstalled", sub === "installed"], ["modelsTabAvailable", sub === "available"]]) {
+        if (on) q(id).setAttribute("aria-current", "page"); else q(id).removeAttribute("aria-current");
+      }
+      if (view !== "downloads") Object.assign(D, { pick: null, scrolled: false });
+      panel.hidden = view !== "models" && view !== "downloads";
+      q("settingsPanel").hidden = view !== "settings";
+      if (view === "downloads") { setText(q("modelsTitle"), "Models"); setHidden(q("modelsTabs"), false); renderDownloads(); refreshDownloads(); }
+      else if (view === "models" && D.data?.jobs.some(isActive)) refreshDownloads();
+      clearInterval(A.timer);
+      clearTimeout(A.retry);
+      A.timer = null;
+      A.wsample = null;
+      A.rates = new Map();
+      if (view === "downloads") { refresh(); return; }
+      if (view !== "models" && view !== "settings") return;
+      if (view === "models" && !hashId() && A.sel && wide()) history.replaceState(null, "", `/models#${encodeURIComponent(A.sel)}`);
+      renderAll();
+      refresh();
+      A.timer = setInterval(() => { if (!document.hidden) refresh(); }, view === "settings" ? 10000 : 15000);
+    },
+  };
+})();
