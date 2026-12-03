@@ -140,13 +140,6 @@ jobs:
       - name: Verify staged mlx (NAX kernels + minos)
         run: bash tests/test_mlx_staged_nax.sh
 
-      # Tagged only once the build and its checks are green, so a failed one leaves no tag behind.
-      - name: Create tag
-        if: ${{ !inputs.dry_run }}
-        run: |
-          git tag v${{ steps.version.outputs.version }}
-          git push origin v${{ steps.version.outputs.version }}
-
       # ── CLI tarball (standalone binary + libs) ──
       - name: Package CLI binary
         env:
@@ -176,6 +169,8 @@ jobs:
           WEBP_LIB="$(brew --prefix webp)/lib"
           [ -f "$WEBP_LIB/libwebp.dylib" ] && cp "$WEBP_LIB/libwebp.dylib" "$STAGING/lib/"
           [ -f "$WEBP_LIB/libsharpyuv.dylib" ] && cp "$WEBP_LIB/libsharpyuv.dylib" "$STAGING/lib/"
+          # Homebrew Cellar dylibs are often 0444; ensure write permission before install_name_tool/codesign.
+          chmod u+w "$STAGING/lib/"*.dylib
 
           install_name_tool -change \
             @rpath/libmlxc.dylib \
@@ -191,16 +186,26 @@ jobs:
           # future @rpath sibling deps) resolves to the same lib/ dir we just populated.
           install_name_tool -add_rpath @loader_path "$STAGING/lib/libmlx.dylib" 2>/dev/null || true
 
-          # Fix webp rpaths
+          # Fix webp install names and rpaths
           if [ -f "$STAGING/lib/libwebp.dylib" ]; then
-            install_name_tool -change \
-              "$(otool -L "$STAGING/sushi" | grep libwebp | awk '{print $1}')" \
-              @executable_path/lib/libwebp.dylib \
-              "$STAGING/sushi" 2>/dev/null || true
-            install_name_tool -change \
-              "$(otool -L "$STAGING/lib/libwebp.dylib" | grep libsharpyuv | awk '{print $1}')" \
-              @loader_path/libsharpyuv.dylib \
-              "$STAGING/lib/libwebp.dylib" 2>/dev/null || true
+            WEBP_DEP="$(otool -L "$STAGING/sushi" | awk '/libwebp/ && !seen {print $1; seen=1}')"
+            if [ -n "$WEBP_DEP" ]; then
+              install_name_tool -change \
+                "$WEBP_DEP" \
+                @executable_path/lib/libwebp.dylib \
+                "$STAGING/sushi"
+            fi
+            install_name_tool -id @loader_path/libwebp.dylib "$STAGING/lib/libwebp.dylib"
+            SHARPYUV_DEP="$(otool -L "$STAGING/lib/libwebp.dylib" | awk '/libsharpyuv/ && !seen {print $1; seen=1}')"
+            if [ -n "$SHARPYUV_DEP" ]; then
+              install_name_tool -change \
+                "$SHARPYUV_DEP" \
+                @loader_path/libsharpyuv.dylib \
+                "$STAGING/lib/libwebp.dylib"
+            fi
+          fi
+          if [ -f "$STAGING/lib/libsharpyuv.dylib" ]; then
+            install_name_tool -id @loader_path/libsharpyuv.dylib "$STAGING/lib/libsharpyuv.dylib"
           fi
 
           # The hardened runtime rejects libraries without a Team ID, so an ad-hoc build must go without it.
@@ -212,6 +217,9 @@ jobs:
           codesign --force "${RUNTIME_FLAG[@]}" --sign "$SIGNING_IDENTITY" "$STAGING/sushi"
           codesign --force "${RUNTIME_FLAG[@]}" --sign "$SIGNING_IDENTITY" "$STAGING/sushibar"
 
+          for lib in "$STAGING/lib/"*.dylib; do
+            [ -f "$lib" ] && codesign --verify --deep --strict --verbose=2 "$lib"
+          done
           codesign --verify --deep --strict --verbose=2 "$STAGING/sushi"
           codesign --verify --deep --strict --verbose=2 "$STAGING/sushibar"
 
@@ -227,6 +235,47 @@ jobs:
 
           ditto -c -k --keepParent "$STAGING" "sushi-cli.zip"
 
+      # Every staged Mach-O binary and .dylib must reference only macOS system
+      # libraries or relocatable @executable_path/@loader_path/@rpath paths —
+      # never /opt/homebrew/, /usr/local/, /Users/, or other host-local paths.
+      - name: Verify staged dylib hygiene
+        run: |
+          set -euo pipefail
+          STAGING="sushi-macos-arm64"
+          TARGETS=("$STAGING/sushi" "$STAGING/sushibar")
+          shopt -s nullglob
+          DYLIBS=("$STAGING/lib/"*.dylib)
+          if [ "${#DYLIBS[@]}" -eq 0 ]; then
+            echo "::error::no staged .dylib files found in $STAGING/lib/" >&2
+            exit 1
+          fi
+          TARGETS+=("${DYLIBS[@]}")
+
+          FAIL=0
+          for bin in "${TARGETS[@]}"; do
+            if [ ! -f "$bin" ]; then
+              echo "::error::expected staged Mach-O binary missing: $bin" >&2
+              FAIL=1
+              continue
+            fi
+            DEPS="$(otool -L "$bin" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/ \(compatibility version.*$//')"
+            while IFS= read -r dep; do
+              [ -n "$dep" ] || continue
+              case "$dep" in
+                /System/Library/*|/usr/lib/*|@executable_path/*|@loader_path/*|@rpath/*)
+                  ;;
+                /opt/homebrew/*|/usr/local/*|/Users/*|*)
+                  echo "::error::disallowed dylib reference in $bin: $dep" >&2
+                  FAIL=1
+                  ;;
+              esac
+            done <<< "$DEPS"
+          done
+          if [ "$FAIL" -ne 0 ]; then
+            echo "::error::staged dylib hygiene check failed — only /System/Library/*, /usr/lib/*, @executable_path/*, @loader_path/*, and @rpath/* are allowed" >&2
+            exit 1
+          fi
+
       - name: Notarize CLI
         if: ${{ !inputs.dry_run && steps.signing.outputs.enabled == 'true' }}
         env:
@@ -234,11 +283,53 @@ jobs:
           APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          set -euo pipefail
+          NOTARY_OUT="$(mktemp)"
+          trap 'rm -f "$NOTARY_OUT"' EXIT
+
+          SUBMIT_RC=0
           xcrun notarytool submit "sushi-cli.zip" \
             --apple-id "$APPLE_ID" \
             --password "$APPLE_ID_PASSWORD" \
             --team-id "$APPLE_TEAM_ID" \
-            --wait
+            --wait \
+            --output-format json > "$NOTARY_OUT" || SUBMIT_RC=$?
+
+          cat "$NOTARY_OUT"
+          if [ "$SUBMIT_RC" -ne 0 ]; then
+            echo "::error::xcrun notarytool submit exited with status $SUBMIT_RC" >&2
+            exit "$SUBMIT_RC"
+          fi
+
+          STATUS="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("status", ""))' "$NOTARY_OUT")"
+          SUBMISSION_ID="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("id", ""))' "$NOTARY_OUT")"
+
+          if [ "$STATUS" != "Accepted" ]; then
+            echo "::error::Apple notarization failed for submission ${SUBMISSION_ID:-unknown} (status='${STATUS:-empty}')" >&2
+            if [ -n "$SUBMISSION_ID" ]; then
+              xcrun notarytool log "$SUBMISSION_ID" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_ID_PASSWORD" \
+                --team-id "$APPLE_TEAM_ID" >&2 || true
+            fi
+            exit 1
+          fi
+
+          # CLI Mach-O binaries shipped inside a tarball cannot be stapled via
+          # stapler; verify all staged code signatures strictly alongside the
+          # Accepted notarization status.
+          STAGING="sushi-macos-arm64"
+          shopt -s nullglob
+          DYLIBS=("$STAGING/lib/"*.dylib)
+          if [ "${#DYLIBS[@]}" -eq 0 ]; then
+            echo "::error::no staged .dylib files found in $STAGING/lib/ to verify" >&2
+            exit 1
+          fi
+          for lib in "${DYLIBS[@]}"; do
+            codesign --verify --deep --strict --verbose=2 "$lib"
+          done
+          codesign --verify --deep --strict --verbose=2 "$STAGING/sushi"
+          codesign --verify --deep --strict --verbose=2 "$STAGING/sushibar"
 
       # ── Package final artifacts ──
       - name: Package CLI tarball
@@ -249,6 +340,14 @@ jobs:
       - name: Cleanup keychain
         if: always()
         run: security delete-keychain $RUNNER_TEMP/signing.keychain-db || true
+
+      # Tagged only after packaging, dylib hygiene checks, notarization, and
+      # tarball creation succeed, so a failed release never leaves an orphan tag behind.
+      - name: Create tag
+        if: ${{ !inputs.dry_run }}
+        run: |
+          git tag v${{ steps.version.outputs.version }}
+          git push origin v${{ steps.version.outputs.version }}
 
       # Pulls the top entry out of CHANGELOG.md (from its "## v..." heading
       # down to, but not including, the "---" separator) so the release body
