@@ -861,6 +861,10 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
     };
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = model_settings.defaultPath(&path_buf);
+    if (path.len == 0) {
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "HOME is not set; cannot persist settings", 400);
+        return;
+    }
     var model_path: []const u8 = "";
     var model_entry: ?*model_registry_mod.LoadedModel = null;
     var model_loaded = false;
