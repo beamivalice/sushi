@@ -5220,6 +5220,8 @@ test "format corpus Issue #391: unfinished backticked tool/DSML mentions and <to
         "A ``<tool_call>`` B 끝.",
         "A `<tool_call>` and `</tool_call>` B 끝.",
         "A `<｜DSML｜tool_calls>` and `</｜DSML｜tool_calls>` B 끝.",
+        "Example: `<tool_call>{\"name\":\"foo\"}` and `</tool_call>` B",
+        "Example: `<｜DSML｜invoke name=\"x\">body` then `</｜DSML｜invoke>` B",
     };
     for (all_readings) |reading| {
         const close_tok = reading.close();
@@ -5296,6 +5298,7 @@ test "format corpus Issue #391: unfinished backticked tool/DSML mentions and <to
             .{ .raw = "A `<tool_call>{\"name\":\"foo\",\"arguments\":{}}", .want = "A `" },
             .{ .raw = "A `<tool_call>\nB", .want = "A `" },
             .{ .raw = "A ```\n<tool_call>\n```", .want = "A ```" },
+            .{ .raw = "A ````<tool_call>` B", .want = "A ````" },
             .{ .raw = "A `<tool_call>{\"name\":\"foo\",\"arguments\":{}}</tool_call>` B", .want = "A `" },
             .{ .raw = "A `<tool_call>` B\n<tool_call>{\"name\":\"x\"}", .want = "A `<tool_call>` B" },
         };
@@ -5309,6 +5312,85 @@ test "format corpus Issue #391: unfinished backticked tool/DSML mentions and <to
                 try expectStreamMatchesReply(reading, allocator, nc.raw, toks, false);
                 try expectToolsStreamMatchesReply(reading, allocator, nc.raw, toks, false);
             }
+        }
+    }
+}
+
+test "format corpus Issue #391: markupStart stays linear on long inline code spans with thousands of repeated openers" {
+    const allocator = testing.allocator;
+    const units = [_][]const u8{
+        "<tool_call> ",
+        "<tool_call>x ",
+        "<tool_call ",
+    };
+    for (units) |unit| {
+        var work: [2]usize = undefined;
+        for ([_]usize{ 1000, 2000 }, 0..) |count, i| {
+            var text = std.ArrayList(u8).empty;
+            defer text.deinit(allocator);
+            try text.append(allocator, '`');
+            for (0..count) |_| try text.appendSlice(allocator, unit);
+            try text.appendSlice(allocator, "` </tool_call>");
+
+            reply_tags.work = 0;
+            const cut = tool_reading.markupStart(.dsml, text.items);
+            work[i] = reply_tags.work;
+            try testing.expectEqual(@as(?usize, null), cut);
+            try testing.expect(work[i] <= 24 * text.items.len);
+        }
+        try testing.expect(work[1] <= 5 * work[0] / 2);
+    }
+}
+
+test "format corpus fuzz Issue #391: backticked tool/DSML mentions match across stream, tools stream, and whole reply" {
+    const allocator = testing.allocator;
+    const readings = [_]reply_tags.Reading{ .text, .token, .dsml, .call_token };
+    const frags = [_][]const u8{
+        "`",
+        "``",
+        "```",
+        "<tool_call>",
+        "<tool_call|>",
+        "</tool_call>",
+        "<｜DSML｜",
+        "</｜DSML｜",
+        "<｜DSML｜tool_calls>",
+        "</｜DSML｜tool_calls>",
+        "{\"name\":\"x\"}",
+        "\n",
+        " ",
+        "a",
+        "b c",
+    };
+    var prng = std.Random.DefaultPrng.init(0x5eed391);
+    const rnd = prng.random();
+    var raw = std.ArrayList(u8).empty;
+    defer raw.deinit(allocator);
+    for (readings) |reading| {
+        const open_tok = reading.open();
+        const close_tok = reading.close();
+        const whole_toks = [_][]const u8{ open_tok, close_tok };
+        for (0..500) |_| {
+            raw.clearRetainingCapacity();
+            // In `.text`, an unclosed call inside a literal `<think>...</think>` hits a pre-existing
+            // `thoughtOpenAt` difference after `<think>` is stripped from `think_buf`, so fuzz closed thoughts
+            // with `opened = true` in `.text` (matching `think_buf`) and both `opened` flags in token readings.
+            const shape = rnd.uintLessThan(usize, 3);
+            const opened = if (shape == 0) false else if (reading == .text) true else rnd.boolean();
+            if (shape == 2) {
+                // Closed thought (with random mentions/markup) followed by content (with random mentions/markup).
+                if (!opened) try raw.appendSlice(allocator, open_tok);
+                const nt = 1 + rnd.uintLessThan(usize, 5);
+                for (0..nt) |_| try raw.appendSlice(allocator, frags[rnd.uintLessThan(usize, frags.len)]);
+                try raw.appendSlice(allocator, close_tok);
+            }
+            const nc = 1 + rnd.uintLessThan(usize, 7);
+            for (0..nc) |_| try raw.appendSlice(allocator, frags[rnd.uintLessThan(usize, frags.len)]);
+            const steps = [_]usize{ 1, 2, 3, 7, 1000 };
+            const tokens = try tokensOf(allocator, raw.items, &whole_toks, steps[rnd.uintLessThan(usize, steps.len)]);
+            defer allocator.free(tokens);
+            try expectStreamMatchesReply(reading, allocator, raw.items, tokens, opened);
+            try expectToolsStreamMatchesReply(reading, allocator, raw.items, tokens, opened);
         }
     }
 }

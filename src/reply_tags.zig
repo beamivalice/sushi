@@ -122,6 +122,14 @@ pub const Spans = struct {
         }
     }
 
+    /// Closing backtick offset of the inline code span that a preceding `.inside` verdict from `read` placed `at` in.
+    pub fn currentClose(self: *const Spans) ?usize {
+        return switch (self.found) {
+            .pair => |p| p.close,
+            else => null,
+        };
+    }
+
     fn findPair(self: *Spans, text: []const u8, eol: usize) Found {
         const open = self.tickRun(text, self.cursor, eol) orelse return .none;
         const close = self.tickRun(text, open.at + open.len, eol) orelse return .{ .stray = open.at };

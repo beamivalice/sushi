@@ -207,6 +207,7 @@ const opener_table = blk: {
 /// an opener's reading looks for next stands, and which inline code span a byte falls in.
 pub const Scan = struct {
     lt: Next = .{ .needle = "<" },
+    gt: Next = .{ .needle = ">" },
     closers: [closer_spellings.len]Next,
     parameter_eq: Next = .{ .needle = "<parameter=" },
     call_tag: Next = .{ .needle = "<tool_call" },
@@ -260,13 +261,20 @@ const End = struct { at: usize, lost: bool = false };
 /// its value's close: the value never runs across a call. Null when the text stops before an end. `model_ended`
 /// is the model's own end of the generation: a wrapper whose function closed is whole then.
 fn callEnd(f: *const Family, text: []const u8, at: usize, model_ended: bool, scan: *Scan) ?End {
-    var best: ?End = null;
-    for (f.closers) |c| best = earlierEnd(best, firstEnd(f, text, at, c, best, scan));
-    if (model_ended and f.body_closers.len > 0 and bodyIsFunction(text, at)) {
-        for (f.body_closers) |c| best = earlierEnd(best, firstEnd(f, text, at, c, best, scan));
-    }
+    const best = callClosedBefore(f, text, at, text.len, model_ended, scan);
     if (f.values == .wrapper) {
         if (nextArgCallOpener(text, at, if (best) |b| b.at else text.len, scan)) |next| return .{ .at = next, .lost = true };
+    }
+    return best;
+}
+
+/// First real closer of `f` (`f.closers` or `f.body_closers`) that ends at or before `max_end`.
+/// Uses `scan`'s forward-cached `Next` cursors bounded to `max_end` so scanning many quoted openers in one long span stays linear.
+fn callClosedBefore(f: *const Family, text: []const u8, at: usize, max_end: usize, model_ended: bool, scan: *Scan) ?End {
+    var best: ?End = null;
+    for (f.closers) |c| best = earlierEnd(best, firstEndBefore(f, text, at, c, max_end, best, scan));
+    if (model_ended and f.body_closers.len > 0 and bodyIsFunction(text, at)) {
+        for (f.body_closers) |c| best = earlierEnd(best, firstEndBefore(f, text, at, c, max_end, best, scan));
     }
     return best;
 }
@@ -317,16 +325,17 @@ fn earlierEnd(a: ?End, b: ?End) ?End {
     return if (y.at < x.at) y else x;
 }
 
-/// The first end of the call at `at` that `closer` makes, unless `best` ends it sooner. A closer a value spells is
-/// skipped with the rest of that value (`closerValueEnd`): the value is judged once, however many closers it spells.
-fn firstEnd(f: *const Family, text: []const u8, at: usize, closer: []const u8, best: ?End, scan: *Scan) ?End {
-    const limit = if (best) |b| b.at else text.len;
+/// The first end of the call at `at` that `closer` makes at or before `max_end`, unless `best` ends it sooner. A closer
+/// a value spells is skipped with the rest of that value (`closerValueEnd`): the value is judged once, however many
+/// closers it spells.
+fn firstEndBefore(f: *const Family, text: []const u8, at: usize, closer: []const u8, max_end: usize, best: ?End, scan: *Scan) ?End {
+    const limit = if (best) |b| @min(b.at, max_end) else max_end;
     const next = scan.closer(closer);
     const exact = valueQuotesAreExact(f, text, at);
     var p = at;
     var inside_until: usize = 0;
     while (next.findBefore(text, p, limit)) |c| {
-        if (c >= limit) return null;
+        if (c + closer.len > limit) return null;
         p = c + 1;
         if (c >= inside_until) {
             charge(c - at);
@@ -336,7 +345,7 @@ fn firstEnd(f: *const Family, text: []const u8, at: usize, closer: []const u8, b
         if (exact) {
             p = @max(p, inside_until);
         } else if (nextCallAfterClosers(f, text, c + closer.len, scan)) |after| {
-            return .{ .at = after, .lost = true };
+            return if (after <= limit) .{ .at = after, .lost = true } else null;
         }
     }
     return null;
@@ -675,26 +684,13 @@ pub const MarkupScan = union(enum) {
     wait: usize,
 };
 
-/// Start of the closing 1- or 2-backtick run for an inline code span known to contain `at`.
-fn spanCloseAfter(text: []const u8, at: usize) usize {
-    const eol = std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len;
-    var p = at;
-    while (std.mem.indexOfScalarPos(u8, text[0..eol], p, '`')) |t| {
-        var len: usize = 1;
-        while (t + len < text.len and text[t + len] == '`') len += 1;
-        if (len < 3) return t;
-        p = t + len;
-    }
-    return eol;
-}
-
 /// Whether `[at, span_close)` holds only the opener tag itself (or an unclosed prefix with no `>`), so a closer
 /// appearing after `span_close` (e.g. ``The opener is `<tool_call>` and closer is `</tool_call>`.``) never turns
-/// the quoted opener into a call.
-fn spanHoldsOnlyOpener(text: []const u8, at: usize, span_close: usize) bool {
-    const inside = text[at..span_close];
-    const gt = std.mem.indexOfScalar(u8, inside, '>') orelse return true;
-    return std.mem.trim(u8, inside[gt + 1 ..], " \t\r").len == 0;
+/// the quoted opener into a call. Uses `scan.gt` so repeated `>`-less openers inside one long span stay O(1).
+fn spanHoldsOnlyOpener(text: []const u8, at: usize, span_close: usize, scan: *Scan) bool {
+    const gt = scan.gt.findBefore(text, at, span_close) orelse return true;
+    if (gt >= span_close) return true;
+    return std.mem.indexOfNone(u8, text[gt + 1 .. span_close], " \t\r") == null;
 }
 
 /// Where unparsed call markup starts in `text`: the first call opener of any family the reading takes (one whose opener
@@ -740,8 +736,8 @@ fn markupScanIn(reading: reply_tags.Reading, text: []const u8, complete: bool) M
                 break;
             },
             .inside => {
-                const span_close = spanCloseAfter(text, o.at);
-                if (!spanHoldsOnlyOpener(text, o.at, span_close) and callEnd(o.family, text, o.at, true, &scan) != null) {
+                const span_close = scan.spans.currentClose() orelse text.len;
+                if (!spanHoldsOnlyOpener(text, o.at, span_close, &scan) and callClosedBefore(o.family, text, o.at, span_close, true, &scan) != null) {
                     best_cut = start;
                     break;
                 }
@@ -839,7 +835,9 @@ fn scanContainerForOwnCall(reading: reply_tags.Reading, container: *const Family
         switch (readAt(slice, o, false, &scan)) {
             .call => |c| {
                 const own = isOwnOpener(reading, o);
-                if (own and c.end != null and !c.lost) return .found;
+                const closed_in_span = scan.spans.read(slice, o.at, true) != .inside or
+                    (c.end != null and c.end.? <= (scan.spans.currentClose() orelse slice.len));
+                if (own and c.end != null and !c.lost and closed_in_span) return .found;
                 pos = if (own) o.at + o.len else c.end orelse o.at + o.len;
             },
             .enter, .mention => pos = o.at + o.len,
@@ -890,7 +888,9 @@ pub fn closedThoughtMarkupStart(reading: reply_tags.Reading, thought: []const u8
         switch (readAt(thought, o, false, &scan)) {
             .call => |c| {
                 const own = isOwnOpener(reading, o);
-                if (own and c.end != null and !c.lost) return c.start;
+                const closed_in_span = scan.spans.read(thought, o.at, true) != .inside or
+                    (c.end != null and c.end.? <= (scan.spans.currentClose() orelse thought.len));
+                if (own and c.end != null and !c.lost and closed_in_span) return c.start;
                 pos = if (own) o.at + o.len else c.end orelse o.at + o.len;
             },
             .enter, .mention => pos = o.at + o.len,

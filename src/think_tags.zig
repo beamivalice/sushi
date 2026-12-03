@@ -976,7 +976,8 @@ fn openCodeSpanPad(reading: Reading, full_buf: []const u8, delivered: usize, out
     if (prefix.len == 0) return "";
     var span = CodeSpan{};
     span.feed(prefix);
-    if (span.open == null and (span.run == 0 or span.run >= 3)) return "";
+    const fence_cont = span.run >= 3 and delivered < full_buf.len and full_buf[delivered] == '`';
+    if (span.open == null and !fence_cont and (span.run == 0 or span.run >= 3)) return "";
     var n: usize = 0;
     if (span.open != null) {
         out_pad[n] = '`';
@@ -986,6 +987,11 @@ fn openCodeSpanPad(reading: Reading, full_buf: []const u8, delivered: usize, out
     }
     if (span.run > 0 and span.run < 3) {
         for (0..span.run) |_| {
+            out_pad[n] = '`';
+            n += 1;
+        }
+    } else if (fence_cont) {
+        for (0..3) |_| {
             out_pad[n] = '`';
             n += 1;
         }
