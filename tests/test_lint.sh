@@ -1212,28 +1212,55 @@ expect_green "scheduler leaf sibling/handle import and non-leaf scheduler import
 # rule chat-parse-layer
 tree
 printf '%s\n' 'const chat = @import("chat.zig");' 'pub fn f() void { _ = chat; }' > "$TMP/t/src/think_tags.zig"
-expect_red "think_tags cannot import chat (upward rank 3 -> 5)" 'src/think_tags.zig:1:14 \[chat-parse-layer\] -: layer violation @import("chat.zig")'
+expect_red "think_tags cannot import chat (upward rank 6 -> 8)" 'src/think_tags.zig:1:14 \[chat-parse-layer\] -: layer violation @import("chat.zig")'
 
 tree
 printf '%s\n' 'const tc = @import("tool_calls.zig");' 'pub fn f() void { _ = tc; }' > "$TMP/t/src/think_tags.zig"
-expect_red "think_tags cannot import peer tool_calls (rank 3 -> 3)" 'src/think_tags.zig:1:12 \[chat-parse-layer\] -: layer violation @import("tool_calls.zig")'
+expect_red "think_tags cannot import peer tool_calls (rank 6 -> 6)" 'src/think_tags.zig:1:12 \[chat-parse-layer\] -: layer violation @import("tool_calls.zig")'
+
+tree
+printf '%s\n' 'const jr = @import("tool_calls/json_repair.zig");' 'pub fn f() void { _ = jr; }' > "$TMP/t/src/think_tags.zig"
+expect_red "think_tags cannot import peer subtree tool_calls/json_repair" 'src/think_tags.zig:1:12 \[chat-parse-layer\] -: peer-subtree violation @import("tool_calls/json_repair.zig")'
+
+tree
+printf '%s\n' 'const xh = @import("tool_calls/xml_hermes.zig");' 'pub fn f() void { _ = xh; }' > "$TMP/t/src/think_tags.zig"
+expect_red "think_tags cannot import peer subtree tool_calls/xml_hermes" 'src/think_tags.zig:1:12 \[chat-parse-layer\] -: peer-subtree violation @import("tool_calls/xml_hermes.zig")'
+
+tree
+printf '%s\n' 'const td = @import("tool_calls/tag_dispatch.zig");' 'pub fn f() void { _ = td; }' > "$TMP/t/src/think_tags.zig"
+expect_red "think_tags cannot import peer subtree tool_calls/tag_dispatch" 'src/think_tags.zig:1:12 \[chat-parse-layer\] -: peer-subtree violation @import("tool_calls/tag_dispatch.zig")'
 
 tree
 printf '%s\n' 'const tt = @import("./think_tags.zig");' 'pub fn f() void { _ = tt; }' > "$TMP/t/src/tool_calls.zig"
-expect_red "tool_calls cannot import peer think_tags (rank 3 -> 3)" 'src/tool_calls.zig:1:12 \[chat-parse-layer\] -: layer violation @import("./think_tags.zig")'
+expect_red "tool_calls cannot import peer think_tags (rank 6 -> 6)" 'src/tool_calls.zig:1:12 \[chat-parse-layer\] -: layer violation @import("./think_tags.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tool_calls"
+printf '%s\n' 'const xh = @import("xml_hermes.zig");' 'pub fn f() void { _ = xh; }' > "$TMP/t/src/tool_calls/json_repair.zig"
+expect_red "json_repair cannot import xml_hermes (upward rank 3 -> 4)" 'src/tool_calls/json_repair.zig:1:12 \[chat-parse-layer\] -: layer violation @import("xml_hermes.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tool_calls"
+printf '%s\n' 'const td = @import("tag_dispatch.zig");' 'pub fn f() void { _ = td; }' > "$TMP/t/src/tool_calls/xml_hermes.zig"
+expect_red "xml_hermes cannot import tag_dispatch (upward rank 4 -> 5)" 'src/tool_calls/xml_hermes.zig:1:12 \[chat-parse-layer\] -: layer violation @import("tag_dispatch.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tool_calls"
+printf '%s\n' 'const tc = @import("../tool_calls.zig");' 'pub fn f() void { _ = tc; }' > "$TMP/t/src/tool_calls/tag_dispatch.zig"
+expect_red "tag_dispatch cannot import tool_calls facade (upward rank 5 -> 6)" 'src/tool_calls/tag_dispatch.zig:1:12 \[chat-parse-layer\] -: layer violation @import("../tool_calls.zig")'
 
 tree
 printf '%s\n' 'const ts = @import("tool_schema.zig");' 'pub fn f() void { _ = ts; }' > "$TMP/t/src/tool_calls.zig"
-expect_red "tool_calls cannot import tool_schema (upward rank 3 -> 4)" 'src/tool_calls.zig:1:12 \[chat-parse-layer\] -: layer violation @import("tool_schema.zig")'
+expect_red "tool_calls cannot import tool_schema (upward rank 6 -> 7)" 'src/tool_calls.zig:1:12 \[chat-parse-layer\] -: layer violation @import("tool_schema.zig")'
 
 tree
 printf '%s\n' 'test "root" { _ = @import("tool_reading.zig"); }' > "$TMP/t/src/tests.zig"
 printf '%s\n' 'test "bad" { _ = @import("think_tags.zig"); }' > "$TMP/t/src/tool_reading.zig"
-expect_red "tool_reading test cannot import think_tags (rank 2 -> 3)" 'src/tool_reading.zig:1:18 \[chat-parse-layer\] bad: layer violation @import("think_tags.zig")'
+expect_red "tool_reading test cannot import think_tags (rank 2 -> 6)" 'src/tool_reading.zig:1:18 \[chat-parse-layer\] bad: layer violation @import("think_tags.zig")'
 
 tree
 printf '%s\n' 'const chat = @import("chat.zig");' 'pub fn f() void { _ = chat; }' > "$TMP/t/src/chat_json_test.zig"
-expect_red "chat_json_test cannot import chat (rank 2 -> 5)" 'src/chat_json_test.zig:1:14 \[chat-parse-layer\] -: layer violation @import("chat.zig")'
+expect_red "chat_json_test cannot import chat (rank 2 -> 8)" 'src/chat_json_test.zig:1:14 \[chat-parse-layer\] -: layer violation @import("chat.zig")'
 
 tree
 printf '%s\n' 'const tr = @import("tool_reading.zig");' 'pub fn f() void { _ = tr; }' > "$TMP/t/src/reply_tags.zig"
@@ -1249,21 +1276,29 @@ expect_red "chat cannot import server surface" 'src/chat.zig:1:13 \[chat-parse-l
 
 tree
 printf '%s\n' 'const ac = @import("arch/chat.zig");' 'pub fn f() void { _ = ac; }' > "$TMP/t/src/think_tags.zig"
-expect_red "think_tags (rank < 5) cannot import arch/" 'src/think_tags.zig:1:12 \[chat-parse-layer\] -: forbidden arch @import("arch/chat.zig")'
+expect_red "think_tags (rank < 8) cannot import arch/" 'src/think_tags.zig:1:12 \[chat-parse-layer\] -: forbidden arch @import("arch/chat.zig")'
+
+tree
+printf '%s\n' 'const ac = @import("arch/chat.zig");' 'pub fn f() void { _ = ac; }' > "$TMP/t/src/tool_schema.zig"
+expect_red "tool_schema (rank 7 < 8) cannot import arch/" 'src/tool_schema.zig:1:12 \[chat-parse-layer\] -: forbidden arch @import("arch/chat.zig")'
 
 tree
 printf '%s\n' 'const a = @import("myarch/myarch_chat.zig");' 'pub fn f() void { _ = a; }' > "$TMP/t/src/chat.zig"
 expect_red "chat cannot import concrete arch folder" 'src/chat.zig:1:11 \[chat-parse-layer\] -: forbidden arch @import("myarch/myarch_chat.zig")'
 
 tree
+mkdir -p "$TMP/t/src/tool_calls"
 printf '%s\n' 'const std = @import("std");' 'pub fn ok() void { _ = std; }' > "$TMP/t/src/request_model.zig"
 printf '%s\n' 'const rt = @import("reply_tags.zig");' 'pub fn ok() void { _ = rt; }' > "$TMP/t/src/tool_syntax.zig"
 printf '%s\n' 'const rt = @import("reply_tags.zig");' 'const ts = @import("tool_syntax.zig");' 'pub fn ok() void { _ = rt; _ = ts; }' > "$TMP/t/src/tool_reading.zig"
+printf '%s\n' 'const ts = @import("../tool_syntax.zig");' 'pub fn ok() void { _ = ts; }' > "$TMP/t/src/tool_calls/json_repair.zig"
+printf '%s\n' 'const tr = @import("../tool_reading.zig");' 'const jt = @import("../text/json_text.zig");' 'pub fn ok() void { _ = tr; _ = jt; }' > "$TMP/t/src/tool_calls/xml_hermes.zig"
+printf '%s\n' 'const jr = @import("json_repair.zig");' 'const xh = @import("xml_hermes.zig");' 'pub fn ok() void { _ = jr; _ = xh; }' > "$TMP/t/src/tool_calls/tag_dispatch.zig"
 printf '%s\n' 'const tr = @import("tool_reading.zig");' 'pub fn ok() void { _ = tr; }' > "$TMP/t/src/think_tags.zig"
-printf '%s\n' 'const tr = @import("tool_reading.zig");' 'const jt = @import("text/json_text.zig");' 'pub fn ok() void { _ = tr; _ = jt; }' > "$TMP/t/src/tool_calls.zig"
+printf '%s\n' 'const jr = @import("tool_calls/json_repair.zig");' 'const td = @import("tool_calls/tag_dispatch.zig");' 'pub fn ok() void { _ = jr; _ = td; }' > "$TMP/t/src/tool_calls.zig"
 printf '%s\n' 'const tc = @import("tool_calls.zig");' 'const tt = @import("think_tags.zig");' 'pub fn ok() void { _ = tc; _ = tt; }' > "$TMP/t/src/tool_schema.zig"
 printf '%s\n' 'const ts = @import("tool_schema.zig");' 'const ac = @import("arch/chat.zig");' 'pub fn ok() void { _ = ts; _ = ac; }' > "$TMP/t/src/chat.zig"
-expect_green "strictly downward chat-parse-layer DAG imports and rank-5 arch/chat.zig"
+expect_green "strictly downward chat-parse-layer DAG imports (L0..L8) and rank-8 arch/chat.zig"
 
 # rule generate-layer-import
 tree

@@ -6,9 +6,12 @@
 //!   L0: `text/utf8_seq.zig`, `reply_tags.zig`, `request_model.zig`
 //!   L1: `text/json_text.zig`, `tool_syntax.zig`, `stop_sequences.zig`
 //!   L2: `tool_reading.zig`, `chat_json_test.zig`
-//!   L3: `think_tags.zig`, `tool_calls.zig` (mutually independent)
-//!   L4: `tool_schema.zig`
-//!   L5: `chat.zig`
+//!   L3: `tool_calls/json_repair.zig`
+//!   L4: `tool_calls/xml_hermes.zig`
+//!   L5: `tool_calls/tag_dispatch.zig`
+//!   L6: `think_tags.zig`, `tool_calls.zig` (mutually independent; `think_tags.zig` also forbidden from `src/tool_calls/*`)
+//!   L7: `tool_schema.zig`
+//!   L8: `chat.zig`
 const std = @import("std");
 const Ast = std.zig.Ast;
 const rule = @import("rule.zig");
@@ -30,10 +33,13 @@ const layers = [_]Layer{
     .{ .path = "src/stop_sequences.zig", .rank = 1 },
     .{ .path = "src/tool_reading.zig", .rank = 2 },
     .{ .path = "src/chat_json_test.zig", .rank = 2 },
-    .{ .path = "src/think_tags.zig", .rank = 3 },
-    .{ .path = "src/tool_calls.zig", .rank = 3 },
-    .{ .path = "src/tool_schema.zig", .rank = 4 },
-    .{ .path = "src/chat.zig", .rank = 5 },
+    .{ .path = "src/tool_calls/json_repair.zig", .rank = 3 },
+    .{ .path = "src/tool_calls/xml_hermes.zig", .rank = 4 },
+    .{ .path = "src/tool_calls/tag_dispatch.zig", .rank = 5 },
+    .{ .path = "src/think_tags.zig", .rank = 6 },
+    .{ .path = "src/tool_calls.zig", .rank = 6 },
+    .{ .path = "src/tool_schema.zig", .rank = 7 },
+    .{ .path = "src/chat.zig", .rank = 8 },
 };
 
 const pure_leaves = [_][]const u8{
@@ -79,6 +85,7 @@ const shared_subdirs = [_][]const u8{
     "kernels",
     "template",
     "text",
+    "tool_calls",
     "tp",
     "sushibar",
     "assets",
@@ -134,6 +141,10 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
             try report.add(tree, imp.token, key, "forbidden leaf @import(\"{s}\"): {s} must remain a zero-dependency leaf", .{ target, report.file });
             continue;
         }
+        if (std.mem.eql(u8, report.file, "src/think_tags.zig") and std.mem.startsWith(u8, resolved, "src/tool_calls/")) {
+            try report.add(tree, imp.token, key, "peer-subtree violation @import(\"{s}\"): src/think_tags.zig cannot import peer subtree {s}", .{ target, resolved });
+            continue;
+        }
         if (rankOf(resolved)) |dst_rank| {
             if (dst_rank >= src_rank) {
                 try report.add(tree, imp.token, key, "layer violation @import(\"{s}\"): rank {d} cannot import rank {d} ({s})", .{ target, src_rank, dst_rank, resolved });
@@ -144,7 +155,7 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
             try report.add(tree, imp.token, key, "forbidden surface @import(\"{s}\"): chat/parse layer cannot import {s}", .{ target, resolved });
             continue;
         }
-        if (isConcreteArchPath(resolved) or (src_rank < 5 and std.mem.startsWith(u8, resolved, "src/arch/"))) {
+        if (isConcreteArchPath(resolved) or (src_rank < 8 and std.mem.startsWith(u8, resolved, "src/arch/"))) {
             try report.add(tree, imp.token, key, "forbidden arch @import(\"{s}\"): chat/parse rank {d} cannot import {s}", .{ target, src_rank, resolved });
             continue;
         }

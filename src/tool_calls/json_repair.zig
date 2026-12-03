@@ -1,0 +1,768 @@
+//! Strict + loose JSON repair, `tryParseJsonToolCall`, and JSON completion/recovery helpers.
+//! Rank 3 in the `chat-parse-layer` DAG (imports only L0..L2).
+const std = @import("std");
+const tool_syntax = @import("../tool_syntax.zig");
+const ParsedToolCall = tool_syntax.ParsedToolCall;
+pub const balancedJsonObject = tool_syntax.balancedJsonObject;
+
+/// Narrow diagnostic sink so `json_repair` (Rank 3) and `tag_dispatch` (Rank 5)
+/// record `[tool-parse]` notes through `tool_calls.note` (Rank 6) without any upward import.
+pub const NoteSink = struct {
+    on_loose_repair: *const fn () void = noop,
+    on_unrepairable_args: *const fn (tool_name: []const u8) void = noopNamed,
+
+    fn noop() void {}
+    fn noopNamed(_: []const u8) void {}
+};
+
+/// The value of a depth-1 `"name"` key in an UNBALANCED JSON object (a tool
+/// call truncated mid-body). String-aware, so a `"name"` inside a nested
+/// value or a string never counts. Null when the text is not an object or
+/// carries no complete top-level name.
+pub fn truncatedJsonCallName(content: []const u8) ?[]const u8 {
+    const t = std.mem.trimStart(u8, content, " \t\n\r");
+    if (!std.mem.startsWith(u8, t, "{")) return null;
+    var depth: usize = 0;
+    var i: usize = 0;
+    var last_str: ?[]const u8 = null; // most recent complete string at depth 1
+    var after_name_colon = false;
+    while (i < t.len) : (i += 1) {
+        const c = t[i];
+        if (c == '"') {
+            const start = i + 1;
+            var j = start;
+            while (j < t.len and t[j] != '"') : (j += 1) {
+                if (t[j] == '\\') j += 1;
+            }
+            if (j >= t.len) return null; // unterminated string = the cut
+            const str = t[start..j];
+            if (depth == 1) {
+                if (after_name_colon) return if (str.len > 0) str else null;
+                last_str = str;
+            }
+            i = j;
+            continue;
+        }
+        switch (c) {
+            '{', '[' => {
+                depth += 1;
+                after_name_colon = false;
+            },
+            '}', ']' => {
+                if (depth == 0) return null;
+                depth -= 1;
+            },
+            ':' => if (depth == 1) {
+                if (last_str) |k| after_name_colon = std.mem.eql(u8, k, "name");
+            },
+            ',' => {
+                after_name_colon = false;
+                if (depth == 1) last_str = null;
+            },
+            ' ', '\t', '\n', '\r' => {},
+            else => after_name_colon = false,
+        }
+    }
+    return null;
+}
+
+/// Whether the JSON value `text` starts (`{` or `[`) is still open where the text ends: no bracket of it is left
+/// unclosed by a mismatch, and no closer of a call's own markup stands outside a string. A value the model ended with
+/// a closer after it is finished, however malformed; only one that runs to the end of the generation is cut.
+fn jsonValueOpenAtEnd(text: []const u8) bool {
+    var stack: [64]u8 = undefined;
+    var depth: usize = 0;
+    var in_string = false;
+    var escape = false;
+    for (text, 0..) |c, i| {
+        if (escape) {
+            escape = false;
+            continue;
+        }
+        if (in_string) {
+            if (c == '\\') escape = true else if (c == '"') in_string = false;
+            continue;
+        }
+        switch (c) {
+            '"' => in_string = true,
+            '{', '[' => {
+                if (depth == stack.len) return false;
+                stack[depth] = if (c == '{') '}' else ']';
+                depth += 1;
+            },
+            '}', ']' => {
+                if (depth == 0 or stack[depth - 1] != c) return false;
+                depth -= 1;
+                if (depth == 0) return false;
+            },
+            '<' => if (std.mem.startsWith(u8, text[i..], "</tool")) return false,
+            else => {},
+        }
+    }
+    return depth > 0;
+}
+
+/// The calls bare JSON holds: an array of `{name, arguments}` objects, or the first object. A value the model
+/// finished ships (or not) as it reads; one cut at the end of the text never does, its complete array elements aside,
+/// and its text from its first byte on is returned.
+pub fn appendBareJsonCalls(allocator: std.mem.Allocator, effective_text: []const u8, calls: *std.ArrayList(ParsedToolCall), sink: NoteSink) !?[]const u8 {
+    var trimmed = std.mem.trim(u8, effective_text, " \t\n\r");
+    if (std.mem.startsWith(u8, trimmed, "</tool_call>")) {
+        trimmed = std.mem.trim(u8, trimmed["</tool_call>".len..], " \t\n\r");
+    }
+    // JSON ARRAY of {name, arguments} objects — parallel tool calls from
+    // models without a trained tool format. Gemma 3 emits a ```json fence
+    // around the array; skip one leading fence line before the check so
+    // the array (not the first object inside it) is what we parse —
+    // otherwise only the first call survives and the rest silently drop.
+    var array_probe = trimmed;
+    if (std.mem.startsWith(u8, array_probe, "```")) {
+        if (std.mem.indexOfScalar(u8, array_probe, '\n')) |nl| {
+            array_probe = std.mem.trim(u8, array_probe[nl + 1 ..], " \t\n\r");
+        }
+    }
+    // Prose before the array: an array of objects starts at the `[` that leads the first `{`.
+    if (array_probe.len == 0 or array_probe[0] != '[') {
+        if (std.mem.indexOfScalar(u8, trimmed, '{')) |brace| {
+            var lead = brace;
+            while (lead > 0 and std.ascii.isWhitespace(trimmed[lead - 1])) lead -= 1;
+            if (lead > 0 and trimmed[lead - 1] == '[') array_probe = trimmed[lead - 1 ..];
+        }
+    }
+    var array_cut: ?[]const u8 = null;
+    if (array_probe.len > 0 and array_probe[0] == '[') {
+        if (balancedJsonArray(array_probe)) |arr_body| {
+            try appendJsonToolCallArray(allocator, arr_body, calls, sink);
+        } else if (jsonValueOpenAtEnd(array_probe)) {
+            array_cut = try appendCompleteArrayElements(allocator, array_probe, calls, sink);
+        }
+    }
+    if (calls.items.len > 0) return array_cut;
+    const brace_pos = std.mem.indexOf(u8, trimmed, "{") orelse return null;
+    const json_start = trimmed[brace_pos..];
+    // Snap the first balanced object so trailing garbage can't poison
+    // the parse — models without a trained tool format (Gemma 3) emit
+    // the call inside a ```json fence, leaving "\n```" after the `}`.
+    if (balancedJsonObject(json_start)) |json_body| {
+        if (tryParseJsonToolCall(allocator, json_body, sink)) |tc| try calls.append(allocator, tc);
+        return null;
+    }
+    if (jsonValueOpenAtEnd(json_start)) return json_start;
+    if (tryParseJsonToolCall(allocator, json_start, sink)) |tc| try calls.append(allocator, tc);
+    return null;
+}
+
+/// Where the bare JSON the text holds as a call starts (a fence line opening it included), read as `appendBareJsonCalls`
+/// reads it: the `[` that leads the first `{`, else that `{`. The text before it is what the model said; the JSON is
+/// the call, not content. Null when the text holds no `{`.
+pub fn bareJsonCallStart(text: []const u8) ?usize {
+    const brace = std.mem.indexOfScalar(u8, text, '{') orelse return null;
+    var start = brace;
+    var lead = brace;
+    while (lead > 0 and std.ascii.isWhitespace(text[lead - 1])) lead -= 1;
+    if (lead > 0 and text[lead - 1] == '[') start = lead - 1;
+    const before = std.mem.trimEnd(u8, text[0..start], " \t\r\n");
+    const line_at = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |nl| nl + 1 else 0;
+    const line = std.mem.trimStart(u8, before[line_at..], " \t");
+    if (std.mem.startsWith(u8, line, "```") and std.mem.indexOfAny(u8, line[3..], " \t`{[") == null) return line_at;
+    return start;
+}
+
+/// The elements of an array that never closed, up to the one the text cut: the complete ones are appended (as
+/// `appendJsonToolCallArray` does, all or none), and the cut one's text from its `{` on is returned.
+fn appendCompleteArrayElements(allocator: std.mem.Allocator, array: []const u8, calls: *std.ArrayList(ParsedToolCall), sink: NoteSink) !?[]const u8 {
+    var i: usize = 1;
+    var complete_end: usize = 1;
+    var cut: ?[]const u8 = null;
+    while (true) {
+        while (i < array.len and (std.ascii.isWhitespace(array[i]) or array[i] == ',')) i += 1;
+        if (i == array.len) break;
+        if (array[i] != '{') return null;
+        const element = balancedJsonObject(array[i..]) orelse {
+            cut = array[i..];
+            break;
+        };
+        i += element.len;
+        complete_end = i;
+    }
+    if (complete_end > 1) {
+        const closed = try std.mem.concat(allocator, u8, &.{ array[0..complete_end], "]" });
+        defer allocator.free(closed);
+        const before = calls.items.len;
+        try appendJsonToolCallArray(allocator, closed, calls, sink);
+        if (calls.items.len == before) return null;
+    }
+    return cut;
+}
+
+/// Repair a JSON object whose trailing closer(s) were dropped — e.g. the
+/// model wrote `{"name":"edit","arguments":{…,"edits":[{…}]}` and went
+/// straight to its close tag, one `}` short. String/escape-aware bracket
+/// stack; appends exactly the missing closers in nesting order. Returns null
+/// when the text doesn't start with `{`, is already balanced (trailing
+/// garbage is someone else's problem), ends mid-string, or nests deeper
+/// than the stack (not worth guessing).
+fn completeUnbalancedJsonObject(allocator: std.mem.Allocator, content: []const u8) ?[]u8 {
+    const trimmed = std.mem.trim(u8, content, " \t\n\r");
+    if (trimmed.len == 0 or trimmed[0] != '{') return null;
+    var stack: [16]u8 = undefined;
+    var depth: usize = 0;
+    var in_string = false;
+    var escape = false;
+    for (trimmed) |c| {
+        if (escape) {
+            escape = false;
+            continue;
+        }
+        if (in_string) {
+            if (c == '\\') {
+                escape = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        switch (c) {
+            '"' => in_string = true,
+            '{' => {
+                if (depth == stack.len) return null;
+                stack[depth] = '}';
+                depth += 1;
+            },
+            '[' => {
+                if (depth == stack.len) return null;
+                stack[depth] = ']';
+                depth += 1;
+            },
+            '}', ']' => {
+                if (depth == 0 or stack[depth - 1] != c) return null;
+                depth -= 1;
+                // Balanced before the end → trailing garbage, not a
+                // truncated tail. balancedJsonObject owns that case.
+                if (depth == 0) return null;
+            },
+            else => {},
+        }
+    }
+    if (in_string or depth == 0) return null;
+    var out = allocator.alloc(u8, trimmed.len + depth) catch return null;
+    @memcpy(out[0..trimmed.len], trimmed);
+    var i: usize = 0;
+    while (i < depth) : (i += 1) {
+        out[trimmed.len + i] = stack[depth - 1 - i];
+    }
+    return out;
+}
+
+/// Snap a balanced JSON array starting at the first `[`. Mirrors
+/// balancedJsonObject: string/escape aware, tracks BOTH bracket kinds so
+/// objects nested in the array can't fool the depth count.
+fn balancedJsonArray(content: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, content, " \t\n\r");
+    const start = std.mem.indexOfScalar(u8, trimmed, '[') orelse return null;
+    var depth: i32 = 0;
+    var in_string: bool = false;
+    var escape: bool = false;
+    var i: usize = start;
+    while (i < trimmed.len) : (i += 1) {
+        const c = trimmed[i];
+        if (escape) {
+            escape = false;
+            continue;
+        }
+        if (in_string) {
+            if (c == '\\') {
+                escape = true;
+                continue;
+            }
+            if (c == '"') in_string = false;
+            continue;
+        }
+        switch (c) {
+            '"' => in_string = true,
+            '[', '{' => depth += 1,
+            ']', '}' => {
+                depth -= 1;
+                if (depth == 0) return trimmed[start .. i + 1];
+                if (depth < 0) return null; // mismatched — give up
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// Parse a JSON array of tool-call objects (`[{"name":…,"arguments":…}, …]`)
+/// and append EVERY call. All-or-nothing: if any element fails to parse as a
+/// tool call, nothing is appended — a prose-ish array must pass through as
+/// text rather than half-execute.
+fn appendJsonToolCallArray(
+    allocator: std.mem.Allocator,
+    arr_text: []const u8,
+    calls: *std.ArrayList(ParsedToolCall),
+    sink: NoteSink,
+) !void {
+    const parsed = tool_syntax.parseArgs(allocator, arr_text) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .array) return;
+    const items = parsed.value.array.items;
+    if (items.len == 0) return;
+
+    var pending = std.ArrayList(ParsedToolCall).empty;
+    var ok = true;
+    defer {
+        for (pending.items) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        pending.deinit(allocator);
+    }
+    for (items) |item| {
+        if (item != .object) {
+            ok = false;
+            break;
+        }
+        // Reuse tryParseJsonToolCall (leaf-name walk, flat-shape synthesis)
+        // by round-tripping the element through its text form.
+        const item_text = std.json.Stringify.valueAlloc(allocator, item, .{}) catch {
+            ok = false;
+            break;
+        };
+        defer allocator.free(item_text);
+        const tc = tryParseJsonToolCall(allocator, item_text, sink) orelse {
+            ok = false;
+            break;
+        };
+        try pending.append(allocator, tc);
+    }
+    if (!ok) return;
+    try calls.appendSlice(allocator, pending.items);
+    pending.clearRetainingCapacity();
+}
+
+/// Lenient recovery for tool-call argument JSON that small models mangle when
+/// emitting large string values (file contents). Two failure modes, both of
+/// which make strict std.json reject the WHOLE blob so the call would be dropped
+/// and leak as visible text:
+///   • raw control bytes (literal newlines/tabs) inside a string instead of
+///     `\n`/`\t` — the dominant big-file failure;
+///   • unescaped inner double-quotes (`<meta charset="UTF-8">`) and invalid
+///     backslash escapes (Windows paths, regex) inside a string.
+/// Re-serializes a CLEAN object by walking the input with a position-aware
+/// tolerant parser (key vs value context): control bytes are re-escaped, lone/
+/// invalid backslashes are escaped, and a `"` closes a string only at a
+/// structural delimiter (`:` after a key; `,`/`}`/`]`/end after a value) — any
+/// other `"` is an inner content quote and gets escaped. The CALLER strict-parses
+/// the result, so a mis-recovery that yields invalid JSON is discarded; the only
+/// residual risk is a value string closed early on pathological content (a
+/// literal `"}` / `",` byte-sequence inside the file), which still beats dropping
+/// the call. Does NOT tolerate truncation (no auto-close of open containers) —
+/// that stays with completeUnbalancedJsonObject. Returns an allocator-owned
+/// normalized JSON string, or null when no well-formed leading object recovers.
+pub fn looseRepairToolCallJson(allocator: std.mem.Allocator, text: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const obj_start = std.mem.indexOfScalar(u8, trimmed, '{') orelse return null;
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    _ = looseEmitObject(allocator, &out, trimmed, obj_start, 0) catch {
+        out.deinit(allocator);
+        return null;
+    };
+    return out.toOwnedSlice(allocator) catch null;
+}
+
+/// Tolerant re-serialize of a top-level JSON CONTAINER (`[…]` or `{…}`) — the
+/// array-aware sibling of looseRepairToolCallJson. Used by the schema coercion to
+/// salvage a container-typed argument the model mangled (e.g. a missing comma
+/// inside an `edits` array). Same discipline: the caller strict-parses the
+/// result, so a mis-repair yielding invalid JSON is discarded. Returns null when
+/// the text doesn't start with `[`/`{` or can't be re-serialized.
+pub fn looseRepairContainer(allocator: std.mem.Allocator, text: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0 or (trimmed[0] != '[' and trimmed[0] != '{')) return null;
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    _ = looseEmitValue(allocator, &out, trimmed, 0, 0, .object_value) catch {
+        out.deinit(allocator);
+        return null;
+    };
+    return out.toOwnedSlice(allocator) catch null;
+}
+
+const LooseStringCtx = enum { key, object_value, array_value };
+const LooseError = error{ Malformed, OutOfMemory };
+const loose_max_depth = 32;
+
+fn looseSkipWs(body: []const u8, start: usize) usize {
+    var i = start;
+    while (i < body.len) : (i += 1) {
+        switch (body[i]) {
+            ' ', '\t', '\n', '\r' => {},
+            else => break,
+        }
+    }
+    return i;
+}
+
+fn looseSkipWsCommas(body: []const u8, start: usize) usize {
+    var i = start;
+    while (i < body.len) : (i += 1) {
+        switch (body[i]) {
+            ' ', '\t', '\n', '\r', ',' => {},
+            else => break,
+        }
+    }
+    return i;
+}
+
+fn looseIsHex4(s: []const u8) bool {
+    if (s.len != 4) return false;
+    for (s) |c| {
+        const ok = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn looseEmitObject(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    body: []const u8,
+    start: usize,
+    depth: usize,
+) LooseError!usize {
+    if (depth > loose_max_depth) return error.Malformed;
+    var i = looseSkipWs(body, start);
+    if (i >= body.len or body[i] != '{') return error.Malformed;
+    i += 1;
+    try out.append(allocator, '{');
+    var first = true;
+    while (true) {
+        i = looseSkipWsCommas(body, i);
+        if (i >= body.len) return error.Malformed; // unterminated (not truncation-tolerant)
+        if (body[i] == '}') {
+            try out.append(allocator, '}');
+            return i + 1;
+        }
+        if (body[i] != '"') return error.Malformed; // key must be a string
+        if (!first) try out.append(allocator, ',');
+        first = false;
+        i = try looseEmitString(allocator, out, body, i, .key);
+        i = looseSkipWs(body, i);
+        if (i >= body.len or body[i] != ':') return error.Malformed;
+        i += 1;
+        try out.append(allocator, ':');
+        i = try looseEmitValue(allocator, out, body, i, depth, .object_value);
+    }
+}
+
+fn looseEmitArray(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    body: []const u8,
+    start: usize,
+    depth: usize,
+) LooseError!usize {
+    if (depth > loose_max_depth) return error.Malformed;
+    var i = looseSkipWs(body, start);
+    if (i >= body.len or body[i] != '[') return error.Malformed;
+    i += 1;
+    try out.append(allocator, '[');
+    var first = true;
+    while (true) {
+        i = looseSkipWsCommas(body, i);
+        if (i >= body.len) return error.Malformed;
+        if (body[i] == ']') {
+            try out.append(allocator, ']');
+            return i + 1;
+        }
+        if (!first) try out.append(allocator, ',');
+        first = false;
+        i = try looseEmitValue(allocator, out, body, i, depth, .array_value);
+    }
+}
+
+fn looseEmitValue(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    body: []const u8,
+    start: usize,
+    depth: usize,
+    str_ctx: LooseStringCtx,
+) LooseError!usize {
+    const i = looseSkipWs(body, start);
+    if (i >= body.len) return error.Malformed;
+    return switch (body[i]) {
+        '"' => try looseEmitString(allocator, out, body, i, str_ctx),
+        '{' => try looseEmitObject(allocator, out, body, i, depth + 1),
+        '[' => try looseEmitArray(allocator, out, body, i, depth + 1),
+        else => try looseEmitScalar(allocator, out, body, i),
+    };
+}
+
+fn looseEmitScalar(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    body: []const u8,
+    start: usize,
+) LooseError!usize {
+    var i = start;
+    while (i < body.len) : (i += 1) {
+        switch (body[i]) {
+            ',', '}', ']', ' ', '\t', '\n', '\r' => break,
+            else => try out.append(allocator, body[i]),
+        }
+    }
+    if (i == start) return error.Malformed;
+    return i; // strict re-parse validates the token was a real number/bool/null
+}
+
+fn looseEmitString(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    body: []const u8,
+    start: usize,
+    ctx: LooseStringCtx,
+) LooseError!usize {
+    // body[start] == '"'
+    try out.append(allocator, '"');
+    var i = start + 1;
+    while (i < body.len) {
+        const c = body[i];
+        if (c == '\\') {
+            if (i + 1 >= body.len) {
+                try out.appendSlice(allocator, "\\\\"); // trailing backslash → literal
+                i += 1;
+                continue;
+            }
+            const n = body[i + 1];
+            switch (n) {
+                '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {
+                    try out.append(allocator, '\\');
+                    try out.append(allocator, n);
+                    i += 2;
+                },
+                'u' => {
+                    if (i + 6 <= body.len and looseIsHex4(body[i + 2 .. i + 6])) {
+                        try out.appendSlice(allocator, body[i .. i + 6]);
+                        i += 6;
+                    } else {
+                        try out.appendSlice(allocator, "\\\\"); // invalid \u → literal backslash
+                        i += 1;
+                    }
+                },
+                else => {
+                    try out.appendSlice(allocator, "\\\\"); // invalid escape → literal backslash
+                    i += 1;
+                },
+            }
+            continue;
+        }
+        if (c == '"') {
+            const j = looseSkipWs(body, i + 1);
+            const is_close = switch (ctx) {
+                .key => j < body.len and body[j] == ':',
+                .object_value => j >= body.len or body[j] == ',' or body[j] == '}',
+                .array_value => j >= body.len or body[j] == ',' or body[j] == ']',
+            };
+            if (is_close) {
+                try out.append(allocator, '"');
+                return i + 1;
+            }
+            try out.appendSlice(allocator, "\\\""); // inner content quote → escape
+            i += 1;
+            continue;
+        }
+        if (c < 0x20) {
+            switch (c) {
+                '\n' => try out.appendSlice(allocator, "\\n"),
+                '\t' => try out.appendSlice(allocator, "\\t"),
+                '\r' => try out.appendSlice(allocator, "\\r"),
+                0x08 => try out.appendSlice(allocator, "\\b"),
+                0x0c => try out.appendSlice(allocator, "\\f"),
+                else => {
+                    var buf: [6]u8 = undefined;
+                    const esc = std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c}) catch unreachable;
+                    try out.appendSlice(allocator, esc);
+                },
+            }
+            i += 1;
+            continue;
+        }
+        try out.append(allocator, c);
+        i += 1;
+    }
+    // Ran off the end with no structural close — unterminated. The enclosing
+    // container won't find its close either → looseEmitObject returns Malformed
+    // and the whole recovery is discarded (truncation handled elsewhere). Emit
+    // a closing quote so the discarded buffer stays well-formed.
+    try out.append(allocator, '"');
+    return i;
+}
+
+pub fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8, sink: NoteSink) ?ParsedToolCall {
+    var parsed = tool_syntax.parseArgs(allocator, text) catch blk: {
+        // Strict parse failed. Try a chain of repairs for known shapes:
+        //   1. {"name":"shell", {"command":"ls"}}           — missing `"arguments":` key entirely (Qwen MoE)
+        //   2. {"name":"shell", arguments":{"command":..}}   — missing OPENING quote on `arguments` (Qwen MoE)
+        //   3. {"name":"edit", "arguments": {…}]}            — truncated tail, final closer(s) dropped
+        //      before the close tag (DSV4-Flash, captured live)
+        // Repairs are cheap and run only on the parse-failure path.
+        if (repairBrokenToolCallJson(allocator, text)) |repaired| {
+            defer allocator.free(repaired);
+            if (tool_syntax.parseArgs(allocator, repaired)) |reparsed| {
+                break :blk reparsed;
+            } else |_| {}
+        }
+        //   4. Mangled big-file content: raw control bytes (literal newlines/
+        //      tabs) and unescaped inner quotes inside a string value — what
+        //      small models emit when writing a large file in one shot. The
+        //      re-escaped copy is re-validated by the strict parse below, so a
+        //      mis-recovery that yields invalid JSON is silently discarded.
+        if (looseRepairToolCallJson(allocator, text)) |repaired| {
+            defer allocator.free(repaired);
+            if (tool_syntax.parseArgs(allocator, repaired)) |reparsed| {
+                sink.on_loose_repair();
+                break :blk reparsed;
+            } else |_| {}
+        }
+        const completed = completeUnbalancedJsonObject(allocator, text) orelse return null;
+        defer allocator.free(completed);
+        const reparsed = tool_syntax.parseArgs(allocator, completed) catch return null;
+        break :blk reparsed;
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return null;
+    var obj = parsed.value.object;
+
+    // Qwen 3.5/3.6 MoE sometimes emits nested-name garbage like
+    //   {"name":{"name":{"name":"write","arguments":{...}}}}
+    // Walk down through up to a few levels of nested "name" objects to find the
+    // leaf object that has a string name + arguments/parameters. Observed in the
+    // wild with pi + Qwen3.6-35B in non-thinking mode.
+    {
+        var depth: u8 = 0;
+        while (depth < 4) : (depth += 1) {
+            const nv = obj.get("name") orelse return null;
+            switch (nv) {
+                .string => break,
+                .object => |inner| obj = inner,
+                else => return null,
+            }
+        }
+    }
+
+    const name_val = obj.get("name") orelse return null;
+    if (name_val != .string) return null;
+
+    const args_str: []const u8 = blk: {
+        if (obj.get("arguments") orelse obj.get("parameters")) |args_val| {
+            break :blk switch (args_val) {
+                .object => std.json.Stringify.valueAlloc(allocator, args_val, .{}) catch return null,
+                .string => |s| allocator.dupe(u8, s) catch return null,
+                else => return null,
+            };
+        }
+        // Flat shape (e.g. Qwen MoE): {"name":"shell","command":"ls"} —
+        // parameters live at top level. Synthesize an arguments object from
+        // every non-metadata key.
+        var flat_map: std.json.ObjectMap = .empty;
+        defer flat_map.deinit(allocator);
+        var it = obj.iterator();
+        while (it.next()) |entry| {
+            const k = entry.key_ptr.*;
+            if (std.mem.eql(u8, k, "name") or
+                std.mem.eql(u8, k, "id") or
+                std.mem.eql(u8, k, "type"))
+            {
+                continue;
+            }
+            flat_map.put(allocator, k, entry.value_ptr.*) catch return null;
+        }
+        if (flat_map.count() == 0) return null;
+        const flat_value = std.json.Value{ .object = flat_map };
+        break :blk std.json.Stringify.valueAlloc(allocator, flat_value, .{}) catch return null;
+    };
+
+    return .{
+        .name = allocator.dupe(u8, name_val.string) catch {
+            allocator.free(args_str);
+            return null;
+        },
+        .arguments = args_str,
+    };
+}
+
+/// Run known Qwen-MoE-broken-JSON repairs in sequence; return the first
+/// successfully-repaired string (allocator-owned), or null if none match.
+fn repairBrokenToolCallJson(allocator: std.mem.Allocator, text: []const u8) ?[]const u8 {
+    if (repairFlatBraceToolCallJson(allocator, text)) |s| return s;
+    if (repairUnquotedArgsKey(allocator, text)) |s| return s;
+    return null;
+}
+
+/// Repair `{"name":"x", arguments":{...}}` (missing OPENING quote on
+/// `arguments`/`parameters`) by injecting the quote.
+fn repairUnquotedArgsKey(allocator: std.mem.Allocator, text: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\n\r");
+    // Look for the unquoted-key pattern. Both `arguments` and `parameters`
+    // have been observed; both are short fixed strings, so direct search is fine.
+    const candidates = [_][]const u8{ ", arguments\":", ",arguments\":", ", parameters\":", ",parameters\":" };
+    for (candidates) |needle| {
+        if (std.mem.indexOf(u8, trimmed, needle)) |at| {
+            const insert_at = at + 1; // right after the comma
+            // Skip leading whitespace after the comma so the injected `"` lands on the identifier.
+            var p = insert_at;
+            while (p < trimmed.len and (trimmed[p] == ' ' or trimmed[p] == '\t')) p += 1;
+            return std.fmt.allocPrint(allocator, "{s}\"{s}", .{ trimmed[0..p], trimmed[p..] }) catch null;
+        }
+    }
+    return null;
+}
+
+/// Repair the Qwen-MoE-broken shape `{"name":"x", {"k":"v"}}` by injecting
+/// the missing `"arguments":` key between the comma and the inner object.
+/// Returns an allocator-owned repaired JSON string, or null if the pattern
+/// doesn't match.
+fn repairFlatBraceToolCallJson(allocator: std.mem.Allocator, text: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\n\r");
+    if (trimmed.len < 4 or trimmed[0] != '{') return null;
+
+    // Locate `"name"` key.
+    const name_at = std.mem.indexOf(u8, trimmed, "\"name\"") orelse return null;
+    var p = name_at + 6;
+    while (p < trimmed.len and (trimmed[p] == ' ' or trimmed[p] == '\t')) p += 1;
+    if (p >= trimmed.len or trimmed[p] != ':') return null;
+    p += 1;
+    while (p < trimmed.len and (trimmed[p] == ' ' or trimmed[p] == '\t')) p += 1;
+    if (p >= trimmed.len or trimmed[p] != '"') return null;
+
+    // Skip the string value.
+    p += 1;
+    while (p < trimmed.len and trimmed[p] != '"') {
+        if (trimmed[p] == '\\' and p + 1 < trimmed.len) p += 2 else p += 1;
+    }
+    if (p >= trimmed.len) return null;
+    p += 1;
+
+    // Expect `, {` (any whitespace).
+    while (p < trimmed.len and (trimmed[p] == ' ' or trimmed[p] == '\t' or trimmed[p] == '\n')) p += 1;
+    if (p >= trimmed.len or trimmed[p] != ',') return null;
+    p += 1;
+    while (p < trimmed.len and (trimmed[p] == ' ' or trimmed[p] == '\t' or trimmed[p] == '\n')) p += 1;
+    if (p >= trimmed.len or trimmed[p] != '{') return null;
+
+    return std.fmt.allocPrint(allocator, "{s}\"arguments\":{s}", .{ trimmed[0..p], trimmed[p..] }) catch null;
+}
+
+/// Strip one layer of outer braces from a `{{…}}`-wrapped JSON object. Models
+/// sometimes emit args with a doubled brace layer (a literal-brace artifact from
+/// Jinja `{{ }}` templates). Only touches strings that start with `{{` and end
+/// with `}}`, so well-formed single-brace JSON passes through unchanged.
+pub fn unwrapDoubleBraces(s: []const u8) []const u8 {
+    if (s.len >= 4 and std.mem.startsWith(u8, s, "{{") and std.mem.endsWith(u8, s, "}}")) {
+        return s[1 .. s.len - 1];
+    }
+    return s;
+}
