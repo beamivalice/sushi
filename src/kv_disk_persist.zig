@@ -919,6 +919,12 @@ pub fn writeSpecSidecarAt(
     res.segs = seg.segs;
     res.segs_inherited = seg.inherited;
     res.written = seg.written;
+    errdefer for (prev.own.len..res.segs.len) |j| {
+        const sp = std.fmt.allocPrint(allocator, "{s}/p{d:0>5}.safetensors", .{ dir_abs, j }) catch continue;
+        defer allocator.free(sp);
+        if (writer) |w| w.fence(sp);
+        fs.deleteFile(sp);
+    };
     // The file is replaced before the manifest commits; equal-shaped windows share a byte
     // size, so the load re-checks base/step from here.
     var stamp_buf: [2][48]u8 = undefined;
@@ -1494,7 +1500,7 @@ fn validateHooks(comptime DiskTier: type, comptime prefix_arch: type) void {
     if (!@hasDecl(prefix_arch.aux, "snapshotHasQsaHistory")) {
         @compileError("kv_disk_persist.Ops: prefix_arch.aux missing required decl 'snapshotHasQsaHistory'");
     }
-    inline for (.{ "linkInheritedQsa", "persistQsaHistory" }) |hook| {
+    inline for (.{ "linkInheritedQsa", "persistQsaHistory", "newestQsaCheckpoint", "qsaHistoryRowsOf" }) |hook| {
         if (!@hasDecl(prefix_arch.disk, hook)) {
             @compileError("kv_disk_persist.Ops: prefix_arch.disk missing required decl '" ++ hook ++ "'");
         }
@@ -1882,6 +1888,13 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const inherited_grown: u32 = if (extend_idx) |i| self.entries.items[i].inherited_grown else @intCast(linked_grown.items.len);
             const old_grown: []const u64 = if (extend_idx) |i| self.entries.items[i].grown else linked_grown.items;
             const old_span: u32 = if (extend_idx) |i| self.entries.items[i].grown_span else if (linked_grown.items.len > 0) self.grown.?.span else 0;
+            var pre_held = std.ArrayList(u32).empty;
+            defer pre_held.deinit(self.allocator);
+            for (self.held.items) |h| {
+                if (h.id == id) try pre_held.append(self.allocator, h.pos);
+            }
+            var held_committed = false;
+            errdefer if (!held_committed) dropNewlyHeld(self, id, pre_held.items);
             var ssm_res = persistSsmCheckpoints(self, id, dir_rel, kv_target, old_ssm_pos, old_ssm_bytes, old_grown, old_span, ssm_checkpoints, &written_bytes, s, self.max_flush_bytes / 2, tokens, has_tools, config, media) catch |err| {
                 return err;
             };
@@ -1902,19 +1915,35 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const chunks_done: u32 = chunk_i;
             const chunk_complete = chunks_done == n_chunks;
             const kv_len: u32 = if (chunk_complete) kv_target else chunks_done * self.chunk_tokens;
-            if (kv_len <= old_kv and std.mem.eql(u32, ssm_res.positions, old_ssm_pos) and mod.ringsEqual(rings, old_rings)) {
-                chunk_sizes.deinit(self.allocator);
-                ssm_res.deinit(self.allocator);
-                self.allocator.free(rings);
-                return if (chunk_complete) .persisted else .partial;
-            }
-
             const prefix_rows: u32 = if (donor) |d|
                 @min(d.shared, kv_len)
             else if (extend_idx) |i|
                 @min(@as(u32, @intCast(self.entries.items[i].tokens.len)), kv_len)
             else
                 kv_len;
+            const old_tokens_len: usize = if (extend_idx) |i| self.entries.items[i].tokens.len else 0;
+            const spec_work_pending: bool = if (extend_idx) |i|
+                chunk_complete and mod.specWorkPending(&self.entries.items[i], dflash_snap, mtp_snap)
+            else
+                false;
+            const qsa_work_pending: bool = blk: {
+                const cps = ssm_checkpoints orelse break :blk false;
+                const src = prefix_arch.disk.newestQsaCheckpoint(cps) orelse break :blk false;
+                const rows: u32 = @intCast(prefix_arch.disk.qsaHistoryRowsOf(src));
+                if (rows == 0) break :blk false;
+                const clamped = @min(inherited_qsa_rows, prefix_rows);
+                if (!inherited_qsa and inherited_qsa_bytes > 0 and rows <= clamped) break :blk false;
+                if (inherited_qsa and rows <= clamped) break :blk false;
+                break :blk true;
+            };
+            if (kv_len <= old_kv and tokens.len <= old_tokens_len and !spec_work_pending and !qsa_work_pending and std.mem.eql(u32, ssm_res.positions, old_ssm_pos) and mod.ringsEqual(rings, old_rings)) {
+                dropNewlyHeld(self, id, pre_held.items);
+                chunk_sizes.deinit(self.allocator);
+                ssm_res.deinit(self.allocator);
+                self.allocator.free(rings);
+                return if (chunk_complete) .persisted else .partial;
+            }
+
             inherited_qsa_rows = @min(inherited_qsa_rows, prefix_rows);
             const side_donor = donor orelse if (extend_idx) |x| chunkShareDonor(self, tokens, kv_target, has_tools, config, media, p.media_chain, x) else null;
             const qsa_prev: mod.SegPrev = .{
@@ -1936,16 +1965,17 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 .donor_id = if (side_donor) |d| d.id else null,
                 .donor = if (side_donor) |d| self.entries.items[d.idx].spec_segs else &.{},
             };
-            const spec_res: mod.SpecSidecarResult = if (!chunk_complete) (if (extend_idx) |i| .{
-                .bytes = self.entries.items[i].spec_bytes,
-                .dflash = self.entries.items[i].spec_dflash,
-                .mtp = self.entries.items[i].spec_mtp,
-                .segs = try self.allocator.dupe(SideSeg, self.entries.items[i].spec_segs),
-                .segs_inherited = self.entries.items[i].spec_segs_inherited,
-            } else .{}) else writeSpecSidecar(self, dir_rel, dflash_snap, mtp_snap, s, spec_prev) catch |err| blk: {
-                log.warn("  [disk-cache] spec persist failed: {s} — entry keeps no spec\n", .{@errorName(err)});
-                break :blk .{};
-            };
+            const spec_res: mod.SpecSidecarResult = if (!chunk_complete)
+                try keepOldSpec(self.allocator, self.entries.items, extend_idx)
+            else
+                writeSpecSidecar(self, dir_rel, dflash_snap, mtp_snap, s, spec_prev) catch |err| blk: {
+                    if (extend_idx != null) {
+                        log.warn("  [disk-cache] spec persist failed: {s} — entry keeps its old spec\n", .{@errorName(err)});
+                    } else {
+                        log.warn("  [disk-cache] spec persist failed: {s} — entry keeps no spec\n", .{@errorName(err)});
+                    }
+                    break :blk try keepOldSpec(self.allocator, self.entries.items, extend_idx);
+                };
             errdefer self.allocator.free(spec_res.segs);
             written_bytes += spec_res.written;
 
@@ -2025,6 +2055,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 index.freeIndexEntryOwned(self, e);
                 e.* = new_entry;
                 entry_installed = true;
+                held_committed = true;
             } else {
                 // Reserve capacity BEFORE staging `meta.json` so `appendAssumeCapacity` cannot OOM after commit.
                 try self.entries.ensureUnusedCapacity(self.allocator, 1);
@@ -2032,6 +2063,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 try index.writeMeta(self, new_entry);
                 self.entries.appendAssumeCapacity(new_entry);
                 entry_installed = true;
+                held_committed = true;
                 committed_new = true;
                 self.total_bytes += new_entry.bytes;
             }
@@ -2095,6 +2127,13 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const cps_clamped = filtered_cps.slice;
             var written_bytes: u64 = 0;
             const media: CommitMedia = .{ .key = e.vision_key, .start = e.media_start };
+            var pre_held = std.ArrayList(u32).empty;
+            defer pre_held.deinit(self.allocator);
+            for (self.held.items) |h| {
+                if (h.id == e.id) try pre_held.append(self.allocator, h.pos);
+            }
+            var held_committed = false;
+            errdefer if (!held_committed) dropNewlyHeld(self, e.id, pre_held.items);
             var ssm_res = try persistSsmCheckpoints(self, e.id, dir_rel, e.kv_len, old_ssm_pos, old_ssm_bytes, e.grown, e.grown_span, cps_clamped, &written_bytes, s, self.max_flush_bytes, e.tokens, e.has_tools, e.quant, media);
             errdefer ssm_res.deinit(self.allocator);
             const rings = try persistRings(self, e.id, dir_rel, e.quant, e.rings, ring_srcs, &written_bytes, s);
@@ -2152,6 +2191,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             if (spec_rewritten) self.allocator.free(live_now.spec_segs);
             self.allocator.free(live_now.qsa_segs);
             live_now.* = updated;
+            held_committed = true;
             self.total_bytes = clampAdd(self.total_bytes, delta + @as(i64, @intCast(ssm_unfreed + ring_unfreed)));
             self.last_store_id = updated.id;
             settleHeld(self, s);
@@ -2675,6 +2715,29 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 }
                 i += 1;
             }
+        }
+
+        fn dropNewlyHeld(self: *DiskTier, id: u64, pre_held: []const u32) void {
+            var i: usize = 0;
+            while (i < self.held.items.len) {
+                const h = self.held.items[i];
+                if (h.id == id and std.mem.indexOfScalar(u32, pre_held, h.pos) == null) {
+                    index.dropHeldAt(self, i);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        fn keepOldSpec(alloc: std.mem.Allocator, entries: []const IndexEntry, extend: ?usize) !mod.SpecSidecarResult {
+            const i = extend orelse return .{};
+            return .{
+                .bytes = entries[i].spec_bytes,
+                .dflash = entries[i].spec_dflash,
+                .mtp = entries[i].spec_mtp,
+                .segs = try alloc.dupe(SideSeg, entries[i].spec_segs),
+                .segs_inherited = entries[i].spec_segs_inherited,
+            };
         }
 
         fn hasExtendedHeldBetween(self: *const DiskTier, id: u64, lo: u32, hi: u32, tokens: []const u32, has_tools: bool, config: kv_quant.KVQuantConfig, media: CommitMedia) bool {

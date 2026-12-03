@@ -1804,7 +1804,6 @@ test "DiskTier: SSD-first declines to store when the VOLUME is short, and says s
     try testing.expectEqual(@as(u32, 640), tier.entries.items[0].kv_len);
 }
 
-
 test "DiskTier: entries cross the SSD-first boundary in BOTH directions (SSD-first itself bumps no manifest)" {
     // SSD-first changes when chunks are written and which checkpoints are present, never the
     // on-disk format: entries restore across both arms.
@@ -2010,7 +2009,6 @@ test "DiskTier: a failing synchronous writeMeta frees the final path exactly onc
 // ── SSD-first chunk sharing ──
 
 /// Two 600-token sequences that agree for the first `shared` tokens and diverge after.
-
 fn chunkStat(io: std.Io, base: []const u8, fp: []const u8, id: u64, chunk: u32) ?kv_disk_fs.Stat {
     var buf: [1024]u8 = undefined;
     const p = std.fmt.bufPrint(&buf, "{s}/{s}/e{d}/c{d:0>6}.safetensors", .{ base, fp, id, chunk }) catch return null;
@@ -3321,3 +3319,175 @@ test "L-82: failed index commit keeps prior SSM restore-point files intact on di
     try testing.expectEqualSlices(u32, &.{ 128, 256 }, reloaded.entries.items[0].ssm_positions);
 }
 
+test "R3S-05: same-kv_len token extension commit persists spec sidecar and extended tokens" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-r3s-same-kvlen", 0, 128);
+    defer tier.deinit();
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try fillCache(&cache, s, 1, 512, 8, 0.0, .float32);
+
+    var tokens: [520]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 21);
+
+    // Initial commit: 512 tokens, kv_len=512, no spec sidecar.
+    try testing.expectEqual(PersistOutcome.persisted, try tier.appendCommit(cache.entries, 512, cache.config, tokens[0..512], false, null, s));
+    try testing.expectEqual(@as(usize, 1), tier.entryCount());
+    try testing.expect(tier.entries.items[0].spec_dflash == null);
+
+    // Follow-up commit: extended token record (520 tokens) at the same kv_len=512, carrying a dflash spec snapshot.
+    var dcache = try KVCache.init(testing.allocator, 1);
+    defer dcache.deinit();
+    try fillCache(&dcache, s, 1, 16, 8, 1.0, .float32);
+    const dspec: SpecCommit = .{ .entries = dcache.entries, .step = 16, .config = dcache.config, .base_pos = 496 };
+
+    const out = try tier.appendCommitWithSpec(cache.entries, 512, cache.config, tokens[0..520], false, null, dspec, null, s);
+    try testing.expectEqual(PersistOutcome.persisted, out);
+    try testing.expect(tier.entries.items[0].spec_dflash != null);
+    try testing.expectEqual(@as(usize, 520), tier.entries.items[0].tokens.len);
+}
+
+test "R3S-06: failed appendSsmOnly does not leak unlisted ghost held points in DiskTier.held" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-r3s-ghost-held", 0, 128);
+    defer tier.deinit();
+    tier.enableBackgroundWriter();
+    tier.hold_stride = 4096;
+    tier.held_cap_for_test = 16 << 20;
+
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    try fillCache(&cache, s, 3, 600, 8, 0.0, .float32);
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 31);
+
+    var ssm1 = buildHybridEntries(s, 1.0, 2.0);
+    defer freeHybridEntries(&ssm1);
+    var cp1 = try trunk.captureSsmCheckpoint(testing.allocator, &ssm1, 512, s);
+    defer cp1.deinit(testing.allocator);
+    _ = try tier.appendCommit(cache.entries, 600, cache.config, &tokens, false, &.{cp1}, s);
+    tier.drainWriter();
+    const id = tier.entries.items[0].id;
+    const held_before = tier.held.items.len;
+    const held_bytes_before = tier.held_bytes;
+
+    // Pass a bad RingSource so persistRings fails right after persistSsmCheckpoints holds (id, 560).
+    var bad_entry = trunk.newEmptyKVEntry();
+    defer trunk.resetKVEntry(&bad_entry);
+    bad_entry.initialized = true;
+    bad_entry.ringed = true;
+    const bad_ring: DiskTier.RingSource = .{
+        .pos = 560,
+        .rows = 16,
+        .entries = (&bad_entry)[0..1],
+    };
+
+    var ssm2 = buildHybridEntries(s, 3.0, 4.0);
+    defer freeHybridEntries(&ssm2);
+    var cp2 = try trunk.captureSsmCheckpoint(testing.allocator, &ssm2, 560, s);
+    defer cp2.deinit(testing.allocator);
+
+    try testing.expectError(error.DiskCacheBadShape, tier.appendSsmOnly(0, &.{cp2}, null, null, &.{bad_ring}, s));
+    try testing.expect(tier.heldIndex(id, 560) == null);
+    try testing.expectEqual(held_before, tier.held.items.len);
+    try testing.expectEqual(held_bytes_before, tier.held_bytes);
+}
+
+test "R3S-06: failed extend commit rolls back newly held points in DiskTier.held" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-r3s-extend-held", 0, 128);
+    defer tier.deinit();
+    tier.hold_stride = 4096;
+    tier.held_cap_for_test = 16 << 20;
+
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    try fillCache(&cache, s, 3, 640, 8, 0.0, .float32);
+    var tokens: [640]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 51);
+
+    var ssm1 = buildHybridEntries(s, 1.0, 2.0);
+    defer freeHybridEntries(&ssm1);
+    var cp1 = try trunk.captureSsmCheckpoint(testing.allocator, &ssm1, 512, s);
+    defer cp1.deinit(testing.allocator);
+    _ = try tier.appendCommit(cache.entries, 512, cache.config, tokens[0..512], false, &.{cp1}, s);
+    const id = tier.entries.items[0].id;
+    const held_before = tier.held.items.len;
+    const held_bytes_before = tier.held_bytes;
+
+    // Block meta.json.<pid>.tmp so extending to 640 with a new held point at 600 fails at writeMeta.
+    var staging: [96]u8 = undefined;
+    const block_rel = try std.fmt.bufPrint(&staging, "fp-r3s-extend-held/e{d}/meta.json.{d}.tmp", .{ id, std.c.getpid() });
+    try kv_disk_fs.testMkdirAt(io, base, block_rel);
+
+    var ssm2 = buildHybridEntries(s, 3.0, 4.0);
+    defer freeHybridEntries(&ssm2);
+    var cp2 = try trunk.captureSsmCheckpoint(testing.allocator, &ssm2, 600, s);
+    defer cp2.deinit(testing.allocator);
+
+    try testing.expectError(error.IsDir, tier.appendCommit(cache.entries, 640, cache.config, tokens[0..640], false, &.{ cp1, cp2 }, s));
+    try testing.expect(tier.heldIndex(id, 600) == null);
+    try testing.expectEqual(held_before, tier.held.items.len);
+    try testing.expectEqual(held_bytes_before, tier.held_bytes);
+}
+
+test "R3S-10: failed writeSpecSidecar on extend preserves prior spec and total_bytes accounting" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-r3s-spec-drift", 0, 128);
+    defer tier.deinit();
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try fillCache(&cache, s, 1, 640, 8, 0.0, .float32);
+    var tokens: [640]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 41);
+
+    // Commit 512 tokens with a valid dflash spec sidecar on disk.
+    var dcache = try KVCache.init(testing.allocator, 1);
+    defer dcache.deinit();
+    try fillCache(&dcache, s, 1, 16, 8, 1.0, .float32);
+    const good_spec: SpecCommit = .{ .entries = dcache.entries, .step = 16, .config = dcache.config, .base_pos = 496 };
+    _ = try tier.appendCommitWithSpec(cache.entries, 512, cache.config, tokens[0..512], false, null, good_spec, null, s);
+    const id = tier.entries.items[0].id;
+    const spec_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/spec.safetensors", .{ tier.root, id });
+    defer testing.allocator.free(spec_path);
+    const spec_on_disk = tier.fs.size(spec_path) orelse return error.TestUnexpectedResult;
+    try testing.expect(spec_on_disk > 0);
+
+    // Extend to 640 tokens with a SpecCommit that fails inside writeSpecSidecar (step = 0 -> DiskCacheEmptyEntry).
+    const bad_spec: SpecCommit = .{ .entries = dcache.entries, .step = 0, .config = dcache.config, .base_pos = 624 };
+    _ = try tier.appendCommitWithSpec(cache.entries, 640, cache.config, tokens[0..640], false, null, bad_spec, null, s);
+
+    // Prior spec metadata, spec_bytes, and total_bytes accounting must stay aligned with spec.safetensors on disk.
+    try testing.expectEqual(spec_on_disk, tier.entries.items[0].spec_bytes);
+    try testing.expect(tier.entries.items[0].spec_dflash != null);
+    try testing.expect(tier.fs.stat(spec_path) != null);
+    var loaded = tier.loadSpecSnap(0, .dflash, 1, dcache.config) orelse return error.TestUnexpectedResult;
+    defer loaded.snap.deinit();
+    try testing.expectEqual(@as(usize, 496), loaded.base);
+}

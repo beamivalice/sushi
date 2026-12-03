@@ -673,7 +673,6 @@ test "DiskTier: cache ahead of the token record persists the clamped prefix (EOS
 
 // ── Phase 3: hybrid SSM checkpoint persistence ──
 
-
 test "DiskTier: SSM retention thins the interior, keeping both ends" {
     // Every turn adds an end-of-prompt checkpoint; unbounded, one entry grows
     // without limit. Retention keeps at most SSM_DISK_MAX_PER_ENTRY, thinning
@@ -1158,7 +1157,6 @@ test "DiskTier: a thought point past the prompt end is the newest point and surv
         try testing.expectEqualSlices(u32, c.want, tier.entries.items[0].ssm_positions);
     }
 }
-
 
 fn restorePeak(seed: bool) !u64 {
     const io = std.testing.io;
@@ -1850,4 +1848,202 @@ test "DiskTier: beginPoint returns error.RestoreBusy while active and endPoint r
     try tier.endPoint(job2, &out_cache, s);
 }
 
+test "R3S-01: loadSpecSnap declines spec_mtp with step > maxInt(c_int) instead of panicking" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
 
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-r3s-spec-step", 0, 128);
+    defer tier.deinit();
+
+    const dir_abs = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+    defer testing.allocator.free(dir_abs);
+    try tier.fs.mkdirp(dir_abs);
+
+    const huge_step: u32 = @as(u32, std.math.maxInt(c_int)) + 1;
+    var vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const arr = try mlx.newData(&vals, &[_]c_int{ 1, 1, 1, 4 }, .float32);
+    defer _ = mlx.mlx_array_free(arr);
+    const safetensors = @import("safetensors.zig");
+    var stamp_buf: [48]u8 = undefined;
+    const stamp = try std.fmt.bufPrint(&stamp_buf, "0:{d}", .{huge_step});
+    const spec_bytes = try safetensors.serialize(
+        testing.allocator,
+        &.{.{ .key = "m0.k", .arr = arr }},
+        &.{.{ .key = "m.pos", .value = stamp }},
+        s,
+    );
+    defer testing.allocator.free(spec_bytes);
+    const spec_path = try std.fmt.allocPrint(testing.allocator, "{s}/spec.safetensors", .{dir_abs});
+    defer testing.allocator.free(spec_path);
+    _ = try tier.fs.saveSafetensorsBytesNow(spec_path, spec_bytes, .spec);
+
+    const tokens = try testing.allocator.alloc(u32, 300);
+    @memset(tokens, 5);
+    try tier.entries.append(testing.allocator, .{
+        .id = 1,
+        .tokens = tokens,
+        .kv_len = 300,
+        .has_tools = false,
+        .quant = kv_quant.KVQuantConfig.dense,
+        .bytes = spec_bytes.len,
+        .chunk_bytes = try testing.allocator.alloc(u64, 0),
+        .ssm_positions = try testing.allocator.alloc(u32, 0),
+        .ssm_bytes = try testing.allocator.alloc(u64, 0),
+        .spec_bytes = spec_bytes.len,
+        .spec_mtp = .{
+            .base = 0,
+            .step = huge_step,
+            .layers = 1,
+            .quant = kv_quant.KVQuantConfig.dense,
+        },
+        .last_used = 1,
+    });
+
+    try testing.expect(tier.loadSpecSnap(0, .mtp, 1, kv_quant.KVQuantConfig.dense) == null);
+}
+
+test "R3S-02: joinGrownSegments rejects g00002 missing a growing tensor" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tokens: [640]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
+    var cache = try KVCache.init(testing.allocator, 4);
+    defer cache.deinit();
+    try fillCache(&cache, s, 4, 640, 8, 0.0, .float32);
+
+    var tier = try util.growTier(io, base, "fp-r3s-g2-missing", true, false);
+    defer tier.deinit();
+    try util.commitGrowPoints(&tier, &cache, &tokens, &.{ 256, 300 }, s);
+    const id = tier.entries.items[0].id;
+
+    // Replace g00002.safetensors with a valid safetensors file that omits l1.conv (keeping only l2.conv).
+    const safetensors = @import("safetensors.zig");
+    var dummy = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const darr = try mlx.newData(&dummy, &[_]c_int{ 1, 4 }, .float32);
+    defer _ = mlx.mlx_array_free(darr);
+    const bad_seg = try safetensors.serialize(testing.allocator, &.{.{ .key = "l2.conv", .arr = darr }}, &.{}, s);
+    defer testing.allocator.free(bad_seg);
+    const g2_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/g00002.safetensors", .{ tier.root, id });
+    defer testing.allocator.free(g2_path);
+    tier.fs.deleteFile(g2_path);
+    _ = try tier.fs.saveSafetensorsBytesNow(g2_path, bad_seg, .ssm);
+
+    try testing.expectError(error.DiskCacheCorruptSsm, tier.loadSsmFile(id, 300, 4));
+}
+
+test "R3S-02: joinGrownSegments rejects empty g00001 instead of returning only tail rows" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tokens: [640]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
+    var cache = try KVCache.init(testing.allocator, 4);
+    defer cache.deinit();
+    try fillCache(&cache, s, 4, 640, 8, 0.0, .float32);
+
+    var tier = try util.growTier(io, base, "fp-r3s-g1-empty", true, false);
+    defer tier.deinit();
+    try util.commitGrowPoints(&tier, &cache, &tokens, &.{ 128, 200 }, s);
+    const id = tier.entries.items[0].id;
+
+    // Replace g00001.safetensors with an empty valid safetensors file (0 tensors).
+    const safetensors = @import("safetensors.zig");
+    const empty_st = try safetensors.serialize(testing.allocator, &.{}, &.{}, s);
+    defer testing.allocator.free(empty_st);
+    const g1_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/g00001.safetensors", .{ tier.root, id });
+    defer testing.allocator.free(g1_path);
+    tier.fs.deleteFile(g1_path);
+    _ = try tier.fs.saveSafetensorsBytesNow(g1_path, empty_st, .ssm);
+
+    try testing.expectError(error.DiskCacheCorruptSsm, tier.loadSsmFile(id, 200, 4));
+}
+
+test "R3S-03: restoreKvInto rejects cross-chunk dtype mismatch between c000000 and c000001" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-r3s-dtype-chunk", 0, 128);
+    defer tier.deinit();
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try fillCache(&cache, s, 1, 512, 8, 1.0, .float32);
+    var tokens: [512]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 13);
+    _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s);
+
+    // Replace c000001.safetensors with matching shape [1, 1, 128, 8] but wrong dtype (.uint8 vs .float32).
+    const safetensors = @import("safetensors.zig");
+    var bad_bytes: [128 * 8]u8 = @splat(0x7f);
+    const bad_k = try mlx.newData(&bad_bytes, &[_]c_int{ 1, 1, 128, 8 }, .uint8);
+    defer _ = mlx.mlx_array_free(bad_k);
+    const bad_v = try mlx.newData(&bad_bytes, &[_]c_int{ 1, 1, 128, 8 }, .uint8);
+    defer _ = mlx.mlx_array_free(bad_v);
+    const bad_st = try safetensors.serialize(
+        testing.allocator,
+        &.{ .{ .key = "l0.k", .arr = bad_k }, .{ .key = "l0.v", .arr = bad_v } },
+        &.{},
+        s,
+    );
+    defer testing.allocator.free(bad_st);
+    const c1_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/c000001.safetensors", .{ tier.root, tier.entries.items[0].id });
+    defer testing.allocator.free(c1_path);
+    tier.fs.deleteFile(c1_path);
+    _ = try tier.fs.saveSafetensorsBytesNow(c1_path, bad_st, .kv);
+
+    var cache2 = try KVCache.init(testing.allocator, 1);
+    defer cache2.deinit();
+    try testing.expectError(error.DiskCacheCorruptChunk, tier.restorePrefixInto(&cache2, 0, 512, s));
+}
+
+test "R3S-04: restoreKvInto rejects all-empty chunk files instead of installing uninitialized cache" {
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-r3s-empty-chunk", 0, 128);
+    defer tier.deinit();
+
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try fillCache(&cache, s, 2, 512, 8, 1.0, .float32);
+    var tokens: [512]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 11);
+    _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s);
+
+    // Replace all 4 chunk files with valid empty safetensors files ({}, 0 tensors).
+    const safetensors = @import("safetensors.zig");
+    const empty_st = try safetensors.serialize(testing.allocator, &.{}, &.{}, s);
+    defer testing.allocator.free(empty_st);
+    const id = tier.entries.items[0].id;
+    for (0..4) |ci| {
+        const c_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ tier.root, id, ci });
+        defer testing.allocator.free(c_path);
+        tier.fs.deleteFile(c_path);
+        _ = try tier.fs.saveSafetensorsBytesNow(c_path, empty_st, .kv);
+    }
+
+    var cache2 = try KVCache.init(testing.allocator, 2);
+    defer cache2.deinit();
+    try testing.expectError(error.DiskCacheCorruptChunk, tier.restorePrefixInto(&cache2, 0, 512, s));
+}

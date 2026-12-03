@@ -855,7 +855,6 @@ pub fn nonStreamingViaScheduler(
     };
 }
 
-
 /// Token-stream adapter that drives the streaming SSE state machine the same
 /// way regardless of whether speculative decoding (drafter / MTP) is on. Each
 /// `next()` call yields exactly one token (or null on EOS / max_tokens), so
@@ -906,6 +905,8 @@ pub const StreamingTokenStream = struct {
     decode_ns: u64 = 0,
     /// Tokens `nextOrIdle` has handed out: what a client stop sequence or a cancel leaves as the completion count.
     delivered: u32 = 0,
+    /// Tokens `nextOrIdle` has handed out from the current `slot`; indexes `slot.takeLogprob` and resets across `resumeThought`.
+    slot_delivered: usize = 0,
     /// The slot was cancelled under the reader before it finished (`NextResult.cancelled`).
     cancelled: bool = false,
     /// Continues a turn that ends inside its thought (`armThought`); `slot` is then the part generating now.
@@ -989,6 +990,7 @@ pub const StreamingTokenStream = struct {
                 t.head = c.head;
                 t.bridge = c.bridge;
                 self.slot = c.slot;
+                self.slot_delivered = 0;
                 return true;
             },
         }
@@ -1065,6 +1067,10 @@ pub const StreamingTokenStream = struct {
     pub fn nextOrIdle(self: *StreamingTokenStream, allocator: std.mem.Allocator, timeout_ms: i64) !NextOrIdle {
         while (self.slot) |s| {
             if (self.thought) |*t| if (t.bridge_at < t.bridge.len) {
+                if (self.last_logprob) |old| {
+                    old.deinit(allocator);
+                    self.last_logprob = null;
+                }
                 t.bridge_at += 1;
                 return .{ .token = t.bridge[t.bridge_at - 1] };
             };
@@ -1077,8 +1083,9 @@ pub const StreamingTokenStream = struct {
                             old.deinit(allocator);
                             self.last_logprob = null;
                         }
-                        self.last_logprob = try s.takeLogprob(self.delivered, allocator);
+                        self.last_logprob = try s.takeLogprob(self.slot_delivered, allocator);
                     }
+                    self.slot_delivered += 1;
                     self.delivered += 1;
                     if (self.thought) |*th| if (th.head == null) try th.ids.append(allocator, t);
                     return .{ .token = t };
@@ -1218,7 +1225,6 @@ pub const StreamingTokenStream = struct {
     }
 };
 
-
 /// One `prompt_progress` chunk: llama.cpp's shape on sushi's chat chunk —
 /// an assistant delta with no content yet plus the top-level `prompt_progress`
 /// object. Shipped while the prefill runs, when the request set
@@ -1267,7 +1273,6 @@ pub const PrefillNumbers = struct {
     }
 };
 
-
 /// The same progress report on a `/v1/completions` stream: llama.cpp's shape
 /// on sushi's text-completion chunk, an empty `text` where the chat chunk
 /// carries the empty assistant delta.
@@ -1292,7 +1297,6 @@ pub fn sendCompletionProgressChunk(
     try stream.writeAllNoFlush("\n\n");
     try stream.flush();
 }
-
 
 test "every load refusal the registry preserves answers under its own name" {
     const t = std.testing;
@@ -1371,7 +1375,6 @@ test "every load refusal the registry preserves answers under its own name" {
 pub const LoadRefusal = struct { type: []const u8, message: []const u8, retry_after: ?u32 = null };
 
 test "streaming layout refusal explains MiMo repacking without assuming Qwen" {
-
     try test_note.needArchs(&.{"mimo2"});
     const layout = loadRefusalFor(error.ExpertStreamingUnsupportedLayout).?;
     try std.testing.expect(std.mem.indexOf(u8, layout.message, "For MiMo, repack") != null);
@@ -1739,7 +1742,6 @@ pub fn beatStreamKeepalive(stream: *Conn, style: KeepaliveStyle) !void {
     // permanently true on every subsequent token.
     stream.heartbeat.noteWrite(nowMsMonotonic(stream.io));
 }
-
 
 test "beatStreamKeepalive with .none clears keepaliveDue without writing bytes" {
     const t = std.testing;
@@ -2474,7 +2476,6 @@ test "reasoningTokens avoids think tag and visible content collisions and multi-
     try std.testing.expectEqual(@as(usize, 4), try reasoningTokens(a, &tok, reading, false, &.{ open_id, 'a', 'b', close_id, 'm', 'i', 'd', open_id, 'c', 'd', close_id }, "ab\n\ncd"));
 }
 
-
 test "reasoning usage tokenization ignores SSE boundaries" {
     const a = std.testing.allocator;
     var tok = Tokenizer.initEmpty(a);
@@ -2575,7 +2576,6 @@ fn answerOf(id: []const u8, err: anyerror, report: *const scheduler_mod.LoadRepo
     return out[0..got];
 }
 
-
 test "a files read that ran out of memory is answered with its own refusal, not an earlier load's context figures" {
     var reg = try model_registry_mod.ModelRegistry.init(std.testing.allocator, std.testing.io, null, 2, 0, null);
     defer reg.deinit();
@@ -2630,7 +2630,6 @@ test "a continued thought keeps the request's forced tool_choice: the call is co
         }
     }
 }
-
 
 test "a max_kv_tokens refusal answers 400 with the cap and the request's reservation, not a 500" {
     var text = forward_refusal_mod.Text{};
@@ -2804,7 +2803,6 @@ test "continueAfterThought inherits the head request_id and logs [thought] lines
     try std.testing.expect(std.mem.indexOf(u8, text, "  [thought] 0 of 0 prompt tokens restored, prefill 0 us") != null);
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, text, want_req));
 }
-
 
 /// What an SSE parser keeps: the events, with every comment block dropped.
 fn sseEventsOnly(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
@@ -3149,4 +3147,152 @@ test "M-17: 33 simultaneous thought-ending requests at max_concurrent=1 never de
         try std.testing.expect(shared.continued_ok[i]);
     }
     try std.testing.expectEqual(@as(u32, 0), sch.in_flight);
+}
+
+test "R3S-07: StreamingTokenStream.nextOrIdle preserves per-slot logprob alignment across resumeThought" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<|im_end|>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+
+    const tpl = "{% for m in messages %}{{ m.role }}:{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endfor %}";
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+
+    var cfg = @import("model.zig").ModelConfig{ .num_hidden_layers = 0 };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 4);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const user: chat_mod.Message = .{ .role = "user", .content = "hi" };
+    const head_prompt = try tok.encode(a, "user:hi");
+    defer a.free(head_prompt);
+    const eos = [_]u32{eos_id};
+    const params: scheduler_mod.SubmitParams = .{
+        .request_id = null,
+        .model = &lm,
+        .prompt_ids = head_prompt,
+        .full_prompt = head_prompt,
+        .sampling = .{},
+        .eos_token_ids = &eos,
+        .max_tokens = 64,
+        .top_logprobs = 2,
+    };
+    const head_slot = try sch.submit(params);
+    var gen: generate_mod.Generator = undefined;
+    gen.stop_token = eos_id;
+    head_slot.legacy_gen = gen;
+    defer {
+        head_slot.legacy_gen = null;
+        if (!head_slot.detached.load(.acquire)) sch.complete(head_slot);
+    }
+
+    const head_toks = try tok.encode(a, "<think>hmm</think>");
+    defer a.free(head_toks);
+    for (head_toks, 0..) |t, i| {
+        const top = try a.dupe(generate_mod.LogprobEntry, &.{.{ .token_id = t, .logprob = -0.1 * @as(f32, @floatFromInt(i + 1)) }});
+        head_slot.pushTokenWithLogprob(t, .{ .token_id = t, .logprob = -0.1 * @as(f32, @floatFromInt(i + 1)), .top = top });
+    }
+    head_slot.prompt_tokens = @intCast(head_prompt.len);
+    head_slot.completion_tokens = @intCast(head_toks.len);
+    head_slot.markFinished("stop");
+
+    const r: ThoughtResume = .{
+        .chat_config = &chat_cfg,
+        .messages = &.{user},
+        .tools_json = null,
+        .tool_choice_instruction = null,
+        .enable_thinking = true,
+        .effort = null,
+        .stops = &.{},
+        .has_tools = false,
+        .allow_parallel = false,
+        .tool_choice = .auto,
+    };
+
+    var stream = StreamingTokenStream.initFromSlot(head_slot, .regular, &eos);
+    defer stream.deinit(a);
+    stream.armThought(&sch, &tok, &r, params);
+
+    // Drain all head tokens and verify each carries its own logprob.
+    for (head_toks) |want_t| {
+        const ev = try stream.nextOrIdle(a, 100);
+        try std.testing.expectEqual(@as(u32, want_t), ev.token);
+        const lp = stream.takeLastLogprob() orelse return error.TestUnexpectedResult;
+        defer lp.deinit(a);
+        try std.testing.expectEqual(want_t, lp.token_id);
+    }
+
+    const ContFeeder = struct {
+        sch: *scheduler_mod.Scheduler,
+        head: *scheduler_mod.Slot,
+        tok0: u32,
+        tok1: u32,
+        fn run(self: @This()) void {
+            var waited: usize = 0;
+            while (waited < 500) : (waited += 1) {
+                self.sch.queue_mu.lockUncancelable(std.testing.io);
+                var found: ?*scheduler_mod.Slot = null;
+                for (self.sch.pending.items) |s| {
+                    if (s != self.head) {
+                        found = s;
+                        break;
+                    }
+                }
+                self.sch.queue_mu.unlock(std.testing.io);
+                if (found) |cont| {
+                    const t0 = std.testing.allocator.dupe(generate_mod.LogprobEntry, &.{.{ .token_id = self.tok0, .logprob = -0.25 }}) catch return;
+                    cont.pushTokenWithLogprob(self.tok0, .{ .token_id = self.tok0, .logprob = -0.25, .top = t0 });
+                    const t1 = std.testing.allocator.dupe(generate_mod.LogprobEntry, &.{.{ .token_id = self.tok1, .logprob = -0.75 }}) catch return;
+                    cont.pushTokenWithLogprob(self.tok1, .{ .token_id = self.tok1, .logprob = -0.75, .top = t1 });
+                    cont.completion_tokens = 2;
+                    cont.markFinished("stop");
+                    return;
+                }
+                std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+        }
+    };
+    const cont_toks = try tok.encode(a, "ok");
+    defer a.free(cont_toks);
+    const feeder = try std.Thread.spawn(.{}, ContFeeder.run, .{ContFeeder{
+        .sch = &sch,
+        .head = head_slot,
+        .tok0 = cont_toks[0],
+        .tok1 = cont_toks[1],
+    }});
+    defer feeder.join();
+
+    // Continuation tokens must carry continuation slot's logprobs[0] and logprobs[1].
+    const ev0 = try stream.nextOrIdle(a, 500);
+    try std.testing.expectEqual(cont_toks[0], ev0.token);
+    const lp0 = stream.takeLastLogprob() orelse return error.TestUnexpectedResult;
+    defer lp0.deinit(a);
+    try std.testing.expectEqual(cont_toks[0], lp0.token_id);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.25), lp0.logprob, 1e-6);
+
+    const ev1 = try stream.nextOrIdle(a, 500);
+    try std.testing.expectEqual(cont_toks[1], ev1.token);
+    const lp1 = stream.takeLastLogprob() orelse return error.TestUnexpectedResult;
+    defer lp1.deinit(a);
+    try std.testing.expectEqual(cont_toks[1], lp1.token_id);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.75), lp1.logprob, 1e-6);
 }
