@@ -212,7 +212,7 @@ label.field { display: flex; flex-direction: column; gap: 6px; font-size: var(--
 
 .composer-wrap { flex: none; padding: 8px 20px calc(14px + env(safe-area-inset-bottom)); }
 .composer-column { max-width: 780px; margin: 0 auto; position: relative; }
-#composer { background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--r-xl); box-shadow: var(--shadow); padding: 10px 12px 8px; transition: border-color var(--dur-2) var(--ease-out), box-shadow var(--dur-2) var(--ease-out); }
+#composer { background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--r-xl); box-shadow: var(--shadow); padding: 10px 12px 8px; transition: border-color var(--dur-2) var(--ease-out), box-shadow var(--dur-2) var(--ease-out); container: composer / inline-size; }
 #composer:focus-within { border-color: var(--accent-fill); box-shadow: var(--shadow), 0 0 0 3px var(--accent-soft); }
 #promptInput { width: 100%; border: 0; background: transparent; resize: none; padding: 4px 6px 6px; font-size: var(--fs-base); line-height: 1.5; max-height: 200px; outline: none; }
 .composer-attach { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 6px 8px; }
@@ -221,7 +221,7 @@ label.field { display: flex; flex-direction: column; gap: 6px; font-size: var(--
 .attach-chip .attach-remove { position: absolute; top: 2px; right: 2px; width: 20px; height: 20px; border: 0; border-radius: var(--r-pill); background: color-mix(in srgb, var(--surface) 80%, black); color: var(--text); cursor: pointer; display: grid; place-items: center; }
 .msg-media { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; justify-content: flex-end; }
 .msg-thumb { max-width: 220px; max-height: 160px; border-radius: var(--r-md); border: 1px solid var(--border); object-fit: cover; }
-.composer-row { display: flex; align-items: center; gap: 6px; container: composer / inline-size; }
+.composer-row { display: flex; align-items: center; gap: 6px; }
 .chip-toggle { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text-3); border-radius: var(--r-pill); padding: 4px 12px; font-size: var(--fs-sm); font-weight: 550; cursor: pointer; max-width: 320px; min-width: 0; }
 #directoryButton { max-width: 150px; }
 #folderPicker { width: min(560px, calc(100vw - 32px)); max-height: 80vh; padding: 24px; border: 1px solid var(--border); border-radius: var(--r-xl); background: var(--surface); color: var(--text); box-shadow: var(--shadow-pop); }
@@ -240,6 +240,9 @@ label.field { display: flex; flex-direction: column; gap: 6px; font-size: var(--
 #editButton { flex: none; white-space: nowrap; }
 #editButton[aria-pressed="true"] { color: var(--accent); border-color: currentColor; }
 #editButton[hidden] { display: none; }
+#alwaysAllowButton { flex: none; white-space: nowrap; }
+#alwaysAllowButton[aria-pressed="true"] { color: var(--accent); border-color: currentColor; }
+#alwaysAllowButton[hidden] { display: none; }
 .tool-write > summary { color: var(--accent); }
 .chip-toggle svg { width: 13px; height: 13px; flex: none; }
 .chip-toggle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -326,10 +329,10 @@ dialog[open]::backdrop { animation: fade-in var(--dur-2) var(--ease-out); }
   #chatPanel.right-open #chatRightbar { transform: translateX(0); visibility: visible; transition-delay: 0s; }
   #toastHost { bottom: auto; top: calc(var(--topbar-h) + 8px); }
   .chip-toggle { max-width: 180px; }
-  #editButton { padding: 4px 9px; }
+  #editButton, #alwaysAllowButton { padding: 4px 9px; }
   .drawer-head { display: flex; align-items: center; justify-content: space-between; height: 44px; padding: 0 var(--s2) 0 var(--s4); border-bottom: 1px solid var(--border); font-weight: 650; flex: none; }
   #chatPanel.left-open #chatScrim, #chatPanel.right-open #chatScrim { display: block; position: absolute; inset: 0; z-index: 35; background: rgb(0 0 0 / 40%); }
-  #editName { display: none; }
+  #editName, #alwaysAllowName { display: none; }
 }
 
 /* Shell: view nav, mode switch, panels and the page frame (Dashboard, Models, Settings) */
@@ -698,10 +701,13 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
   #appTopbar { gap: var(--s1); }
 }
 /* Keyed to the composer's own width: beside the side panels a wide window still leaves a narrow row. */
-@container composer (max-width: 560px) {
-  #directoryName, #toolsName, #editName { display: none; }
-  #directoryButton, #toolsButton, #editButton { padding: 4px 9px; }
-  #composerModelLabel { flex: 1 1 auto; min-width: 0; max-width: none; }
+@container composer (max-width: 660px) {
+  .composer-row { gap: 4px; }
+  .composer-row > .spacer { display: none; }
+  #sendButton, #stopButton { margin-left: auto; }
+  #directoryName, #toolsName, #editName, #alwaysAllowName { display: none; }
+  #directoryButton, #toolsButton, #editButton, #alwaysAllowButton { flex: none; padding: 4px 7px; }
+  #composerModelLabel { flex: 1 1 auto; min-width: 0; max-width: none; padding: 4px 8px; gap: 4px; }
   #composerEffortName { flex: none; }
 }
 </style>
@@ -823,6 +829,7 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
             <button class="chip-toggle" id="directoryButton" title="Choose the folder for this chat's file tools" aria-label="Choose the folder for this chat's file tools" aria-haspopup="dialog"><svg><use href="#i-folder"/></svg><span id="directoryName">Folder</span></button>
             <button class="chip-toggle" id="toolsButton" aria-pressed="false" aria-label="Tools" title="Enable web search, page fetching and file tools in the server folder"><svg><use href="#i-tools"/></svg><span id="toolsName">Tools off</span></button>
             <button class="chip-toggle" id="editButton" aria-pressed="false" hidden title="Let the model write and edit files in this chat's folder"><svg><use href="#i-pencil"/></svg><span id="editName">Edit off</span></button>
+            <button class="chip-toggle" id="alwaysAllowButton" type="button" aria-pressed="false" aria-label="Always allow" hidden title="Auto-approve tool calls for this folder and edit mode during this session. Outbound requests to non-allowlisted external hosts after reading local files still require explicit approval."><svg><use href="#i-shield"/></svg><span id="alwaysAllowName">Always allow</span></button>
             <span class="spacer"></span>
             <button id="stopButton" aria-label="Stop generating" title="Stop" hidden><svg><use href="#i-stop"/></svg></button>
             <button id="sendButton" aria-label="Send message" title="Send"><svg><use href="#i-send"/></svg></button>
@@ -1053,6 +1060,10 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
         <div class="bad" id="effortErr" role="alert" style="color:var(--err);font-size:var(--fs-sm);margin-top:var(--s2)" hidden></div>
       </div>
     </section>
+    <section class="card" id="concurrencyCard" hidden>
+      <div class="card-h">Concurrency</div>
+      <div class="card-b"><div id="concurrentSet"></div></div>
+    </section>
     <h2 class="sec-h" id="secServer" hidden>Server</h2>
     <section class="card" id="portCard" hidden>
       <div class="card-h">Server port</div>
@@ -1060,7 +1071,7 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
     </section>
     <section class="card" id="requestCard" hidden>
       <div class="card-h">HTTP requests</div>
-      <div class="card-b"><div id="requestSet"></div><div id="concurrentSet"></div></div>
+      <div class="card-b"><div id="requestSet"></div></div>
     </section>
     <section class="card" id="repliesCard" hidden>
       <div class="card-h">Replies</div>
@@ -3037,6 +3048,17 @@ function chatDirectory() {
 function chatEdit() {
   return currentChat ? !!currentChat.edit : draftEdit;
 }
+function toolApprovalScope(directory = chatDirectory(), edit = chatEdit()) {
+  return `${directory || ""}|${edit ? "w" : "r"}`;
+}
+function isAlwaysAllowed(directory = chatDirectory(), edit = chatEdit()) {
+  return typeof toolSession !== "undefined" && !!toolSession && toolSession.alwaysScope === toolApprovalScope(directory, edit);
+}
+function setAlwaysAllow(on) {
+  if (typeof toolSession === "undefined" || !toolSession) return;
+  toolSession.alwaysScope = on ? toolApprovalScope() : "";
+  renderAlwaysAllowButton();
+}
 // Write access is granted to one folder: choosing another one starts editing over from the default.
 function setChatDirectory(root) {
   if (typeof resetToolSessionApproval === "function") resetToolSessionApproval();
@@ -3074,6 +3096,20 @@ function renderEditButton() {
   $("editButton").setAttribute("aria-pressed", String(on));
   $("editButton").title = on ? `The model can write and edit files under ${chatDirectory() || "this chat's folder"}`
     : "Let the model write and edit files in this chat's folder";
+  renderAlwaysAllowButton();
+}
+// Session-scoped auto-approval mirrors the approval modal's "Allow always (session)" choice and stays synced with (folder, edit).
+function renderAlwaysAllowButton() {
+  const button = $("alwaysAllowButton");
+  if (!button) return;
+  const on = isAlwaysAllowed();
+  const scopeDesc = `${chatDirectory() || "this chat's folder"} (${chatEdit() ? "read/write" : "read-only"})`;
+  button.hidden = !toolsEnabled;
+  button.disabled = !!chatAbort;
+  button.setAttribute("aria-pressed", String(on));
+  button.title = on
+    ? `Auto-approving tool calls for ${scopeDesc} this session. Outbound requests to non-allowlisted external hosts after reading local files still require explicit approval.`
+    : `Auto-approve tool calls for ${scopeDesc} this session. Outbound requests to non-allowlisted external hosts after reading local files still require explicit approval.`;
 }
 async function loadEditDefault() {
   try {
@@ -3085,6 +3121,7 @@ async function loadEditDefault() {
   renderEditButton();
 }
 $("editButton").onclick = () => setChatEdit(!chatEdit());
+$("alwaysAllowButton").onclick = () => setAlwaysAllow(!isAlwaysAllowed());
 // One folder picker for the chat's file tools and the models folder: the server lists subfolders (`/v1/tools` browse,
 // this Mac's page only), and `choose` saves the pick; a throw keeps the dialog open with its message.
 let folderSelection = null;
@@ -3533,9 +3570,10 @@ function setChatBusy(busy) {
 }
 const WEB_FILE_TOOLS = new Set(["read_file", "list_dir", "search_files", "view_image", "write_file", "edit_file"]);
 const WEB_WRITE_TOOLS = new Set(["write_file", "edit_file"]);
-const toolSession = { alwaysScope: "", fileContentSeen: false };
+var toolSession = { alwaysScope: "", fileContentSeen: false };
 function resetToolSessionApproval() {
   toolSession.alwaysScope = "";
+  if (typeof renderAlwaysAllowButton === "function") renderAlwaysAllowButton();
 }
 function chatHasFileContent(messages = typeof currentChat !== "undefined" ? currentChat?.messages : null) {
   if (toolSession.fileContentSeen) return true;
@@ -3614,7 +3652,7 @@ async function runResearchTurn(model, messages, signal, tools, vision, directory
     if (!calls.length || result.aborted) return;
     renderTranscript();
     const images = [];
-    const approvalScope = `${directory || ""}|${edit ? "w" : "r"}`;
+    const approvalScope = typeof toolApprovalScope === "function" ? toolApprovalScope(directory, edit) : `${directory || ""}|${edit ? "w" : "r"}`;
     for (const call of calls) {
       let output = { text: "Tool call cancelled" };
       if (!signal.aborted) {
@@ -3626,7 +3664,10 @@ async function runResearchTurn(model, messages, signal, tools, vision, directory
           let decision = sessionOk ? "allow" : "deny";
           if (!sessionOk) {
             decision = await approveToolCall(call, { directory, write: !!edit, exfilUrl, signal });
-            if (decision === "always" && !exfilUrl) toolSession.alwaysScope = approvalScope;
+            if (decision === "always" && !exfilUrl) {
+              toolSession.alwaysScope = approvalScope;
+              if (typeof renderAlwaysAllowButton === "function") renderAlwaysAllowButton();
+            }
           }
           if (signal.aborted) {
             output = { text: "Tool call cancelled" };
@@ -3659,9 +3700,13 @@ async function runTurn(chat) {
   renderTranscript(true);
   try {
     const vision = modelSeesImages(selectedModel());
+    const prevDir = chat.directory || "";
     const pack = toolsEnabled ? await callResearchTools({ vision, write: !!chat.edit, ...(chat.directory ? { directory: chat.directory } : {}) }, chatAbort.signal) : null;
     if (pack) {
       chat.directory = pack.root;
+      if (!prevDir && toolSession.alwaysScope === toolApprovalScope("", !!chat.edit)) {
+        toolSession.alwaysScope = toolApprovalScope(pack.root, !!chat.edit);
+      }
       renderDirectoryButton();
       $("toolsButton").title = `Web search, page fetching and files under ${pack.root}`;
     }
@@ -4153,6 +4198,20 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       const srv = A.settings?.server?.prefix_cache_mem_gb;
       if (srv) return !srv.ask_bytes ? "Default (Off)" : `Default (${+(srv.ask_bytes / GiB).toFixed(1)})`;
       return "Default (Off)";
+    }
+    if (spec.name === "max_concurrent") {
+      const v = m.defaults?.max_concurrent;
+      if (v != null) return `Default (${Number(v).toLocaleString("en-US")})`;
+      const srv = A.settings?.server?.max_concurrent;
+      if (srv) {
+        const base = Number(srv.file ?? srv.default);
+        if (Number.isFinite(base) && base > 0) {
+          const cap = Number(m.limits?.max_concurrent?.max);
+          const shown = Number.isFinite(cap) && cap > 0 ? Math.min(base, cap) : base;
+          return `Default (${shown.toLocaleString("en-US")})`;
+        }
+      }
+      return "Default";
     }
     const v = m.defaults?.[spec.name];
     if (v == null) return "Default";
@@ -5157,8 +5216,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     for (const id of ["secStorage", "secServer"]) setHidden(q(id), false);
     renderWired();
     if (s.server.wired_margin_gib) renderMargin(s.server.wired_margin_gib);
-    setHidden(q("secInference"), !s.effort);
+    const hasConcurrent = !!s.server.max_concurrent;
+    setHidden(q("secInference"), !s.effort && !hasConcurrent);
     setHidden(q("effortCard"), !s.effort);
+    setHidden(q("concurrencyCard"), !hasConcurrent);
     renderEffort(s.effort);
     setText(q("settingsFile"), `Saved in ${s.file}`);
     if (c) renderCache(c, s.server.prefix_cache_disk_gb);
@@ -5334,7 +5395,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     alertIn(q("modelsAlert"), msg, true);
     alertIn(q("settingsAlert"), msg, true);
     const off = !!msg && !!A.settings;
-    for (const id of ["modelsMd", "wiredCard", "hfCacheCard", "cacheCard", "effortCard", "portCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard"]) {
+    for (const id of ["modelsMd", "wiredCard", "hfCacheCard", "cacheCard", "effortCard", "concurrencyCard", "portCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard"]) {
       q(id).classList.toggle("stale-view", off);
       if (q(id).inert !== off) q(id).inert = off;
     }

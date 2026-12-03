@@ -1869,9 +1869,19 @@ async function main() {
       await page.waitForSelector(`${row('max_concurrent')} input`);
       assert.equal(await page.getAttribute(`${row('max_concurrent')} input`, 'placeholder'), 'Default (3)');
     });
-    await scenario('the server Settings page sets every model\'s max_concurrent, saves it, and shows a launch flag read-only', { path: '/settings' }, async ({ page, server }) => {
-      const set = '.set[data-key="max_concurrent"]';
+    await scenario('the server Settings page sets every model\'s max_concurrent in Inference → Concurrency, saves it, and shows a launch flag read-only', { path: '/settings' }, async ({ page, server }) => {
+      const set = '#concurrencyCard .set[data-key="max_concurrent"]';
       await page.waitForSelector(`${set} input`);
+      assert.equal(await page.isVisible('#secInference'), true, 'Inference section stays visible when Concurrency card is shown');
+      assert.equal(await page.isVisible('#concurrencyCard'), true, 'Concurrency card is visible under Inference');
+      assert.equal(await page.textContent('#concurrencyCard .card-h'), 'Concurrency');
+      assert.equal(await page.evaluate(() => {
+        const sec = document.getElementById('secInference');
+        const card = document.getElementById('concurrencyCard');
+        const srv = document.getElementById('secServer');
+        return Boolean(sec && card && srv && (sec.compareDocumentPosition(card) & 4) && (card.compareDocumentPosition(srv) & 4));
+      }), true, 'Concurrency card sits under Inference before Server');
+      assert.equal(await page.locator('#requestCard .set[data-key="max_concurrent"]').count(), 0, 'max_concurrent is no longer buried in HTTP requests');
       assert.equal(await page.getAttribute(`${set} input`, 'placeholder'), 'Default (1)');
       assert.match(await page.textContent(`${set} .help`), /model's own value/);
       await page.fill(`${set} input`, '0');
@@ -1881,8 +1891,30 @@ async function main() {
       await page.waitForFunction((sel) => document.querySelector(`${sel} .badges`).textContent.includes('Saved'), set);
       assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { server: { max_concurrent: 3 } });
     });
+    await scenario('unloaded models inherit global server.max_concurrent as Default (N), clamped to each model limit', { path: '/settings', serverOpts: { limits: true }, setup: (s) => {
+      s.state.models[1].limits = { max_concurrent: { max: 8, why: 'This model serves up to 8 requests at a time.' } };
+      s.state.models[2].keys = [...BASE_KEYS];
+      s.state.models[2].limits = { max_concurrent: { max: 1, why: 'This model serves one request at a time.' } };
+    } }, async ({ page }) => {
+      const set = '#concurrencyCard .set[data-key="max_concurrent"]';
+      await page.waitForSelector(`${set} input`);
+      await page.fill(`${set} input`, '4');
+      await page.click(`${set} button:text-is("Save")`);
+      await page.waitForFunction((sel) => document.querySelector(`${sel} .badges`).textContent.includes('Saved'), set);
+
+      await page.click('#navModels');
+      await page.waitForSelector('.list [data-id="GLM-B"]');
+      await page.click('.list [data-id="GLM-B"]');
+      await page.waitForSelector(`${row('max_concurrent')} input`);
+      assert.equal(await page.getAttribute(`${row('max_concurrent')} input`, 'placeholder'), 'Default (4)', 'unloaded eligible model inherits global default 4');
+
+      await page.click('.list [data-id="Deep-C"]');
+      await page.waitForSelector(`${row('max_concurrent')} input`);
+      assert.equal(await page.getAttribute(`${row('max_concurrent')} input`, 'placeholder'), 'Default (1)', 'unloaded exclusive-decode model clamps inherited default to 1');
+      assert.equal(await page.isDisabled(`${row('max_concurrent')} input`), true);
+    });
     await scenario('a launch flag --max-concurrent locks the server field and shows its value', { path: '/settings', setup: (s) => { Object.assign(s.state.server.max_concurrent, { file: 2, flag: '4', source: 'flag', locked: true, applies: 'set by --max-concurrent until a start without it' }); } }, async ({ page }) => {
-      const set = '.set[data-key="max_concurrent"]';
+      const set = '#concurrencyCard .set[data-key="max_concurrent"]';
       await page.waitForSelector(`${set} input`);
       assert.equal(await page.inputValue(`${set} input`), '4');
       assert.equal(await page.isDisabled(`${set} input`), true);
