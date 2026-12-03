@@ -5286,6 +5286,218 @@ test "M-16: plain GET /v1/responses without Upgrade websocket is rejected before
     try t.expect(std.mem.startsWith(u8, head_resp, "HTTP/1.1 405 "));
 }
 
+test "M-48: unauthenticated requests with large Content-Length or chunked bodies get 401 before body allocation or read" {
+    const t = std.testing;
+    const prev_key = server_state.g_api_key;
+    const prev_strict = server_state.g_api_key_strict;
+    const prev_registry = server_state.global_registry;
+    defer {
+        server_state.g_api_key = prev_key;
+        server_state.g_api_key_strict = prev_strict;
+        server_state.global_registry = prev_registry;
+    }
+
+    const reg = try ModelRegistry.init(t.allocator, t.io, null, 1, 0, null);
+    defer reg.deinit();
+    reg.settings_path = "/nonexistent/sushi-test/model-settings.json";
+    server_state.global_registry = reg;
+    server_state.g_api_key = "s3cret";
+
+    const Helper = struct {
+        /// Sends `raw_head` without closing the client write end and runs `handleConnection`
+        /// under a tiny 16 KiB allocator so any multi-MB body allocation fails immediately.
+        fn runCapped(
+            peer_addr: std.Io.net.IpAddress,
+            raw_head: []const u8,
+        ) !struct { resp: []u8, err: ?anyerror } {
+            var sv: [2]std.posix.fd_t = undefined;
+            if (std.c.socketpair(1, 1, 0, &sv) != 0) return error.SocketPairFailed;
+            const rcv_tv: std.posix.timeval = .{ .sec = 2, .usec = 0 };
+            _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv), @sizeOf(std.posix.timeval));
+
+            var conn: Conn = undefined;
+            Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = peer_addr } }, t.io);
+            if (std.c.write(sv[1], raw_head.ptr, raw_head.len) != @as(isize, @intCast(raw_head.len))) {
+                _ = std.c.close(sv[1]);
+                conn.close();
+                return error.WriteFailed;
+            }
+
+            const State = struct {
+                conn: *Conn,
+                err: ?anyerror = null,
+                fn run(s: *@This()) void {
+                    var small_buf: [16 * 1024]u8 = undefined;
+                    var fba = std.heap.FixedBufferAllocator.init(&small_buf);
+                    server.handleConnection(fba.allocator(), s.conn) catch |e| {
+                        s.err = e;
+                    };
+                    s.conn.close();
+                }
+            };
+            var st: State = .{ .conn = &conn };
+            const th = try std.Thread.spawn(.{}, State.run, .{&st});
+
+            var out = std.ArrayList(u8).empty;
+            errdefer out.deinit(t.allocator);
+            var rbuf: [4096]u8 = undefined;
+            while (true) {
+                const n = std.c.recv(sv[1], &rbuf, rbuf.len, 0);
+                if (n <= 0) break;
+                try out.appendSlice(t.allocator, rbuf[0..@intCast(n)]);
+            }
+            _ = std.c.close(sv[1]);
+            th.join();
+            return .{ .resp = try out.toOwnedSlice(t.allocator), .err = st.err };
+        }
+    };
+
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    const remote: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 10 }, .port = 12345 } };
+
+    // 1. Strict mode: unauthenticated 32 MiB Content-Length (under default 64 MiB cap) with zero body bytes sent.
+    server_state.g_api_key_strict = true;
+    {
+        const res = try Helper.runCapped(
+            loopback,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 33554432\r\n\r\n",
+        );
+        defer t.allocator.free(res.resp);
+        try t.expectEqual(@as(?anyerror, null), res.err);
+        try t.expect(std.mem.startsWith(u8, res.resp, "HTTP/1.1 401 Unauthorized\r\n"));
+        try t.expect(std.mem.indexOf(u8, res.resp, "WWW-Authenticate: Basic realm=\"sushi\"\r\n") != null);
+        try t.expect(std.mem.indexOf(u8, responseBody(res.resp), "authentication_error") != null);
+    }
+
+    // 2. Strict mode: unauthenticated Content-Length exceeding max_request_bytes still returns 401 (not 413).
+    {
+        const res = try Helper.runCapped(
+            loopback,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000000\r\n\r\n",
+        );
+        defer t.allocator.free(res.resp);
+        try t.expectEqual(@as(?anyerror, null), res.err);
+        try t.expect(std.mem.startsWith(u8, res.resp, "HTTP/1.1 401 Unauthorized\r\n"));
+    }
+
+    // 3. Strict mode: unauthenticated Expect: 100-continue + 32 MiB Content-Length on Anthropic route
+    //    returns 401 immediately without sending 100 Continue.
+    {
+        const res = try Helper.runCapped(
+            loopback,
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 33554432\r\n\r\n",
+        );
+        defer t.allocator.free(res.resp);
+        try t.expectEqual(@as(?anyerror, null), res.err);
+        try t.expect(std.mem.startsWith(u8, res.resp, "HTTP/1.1 401 Unauthorized\r\n"));
+        try t.expect(std.mem.indexOf(u8, res.resp, "100 Continue") == null);
+        try t.expect(anthropicEnvelope(res.resp));
+    }
+
+    // 4. Strict mode: unauthenticated Transfer-Encoding: chunked with zero chunk bytes sent returns 401 immediately.
+    {
+        const res = try Helper.runCapped(
+            loopback,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        defer t.allocator.free(res.resp);
+        try t.expectEqual(@as(?anyerror, null), res.err);
+        try t.expect(std.mem.startsWith(u8, res.resp, "HTTP/1.1 401 Unauthorized\r\n"));
+    }
+
+    // 5. Non-strict mode: non-loopback peer declaring 32 MiB Content-Length without body bytes gets 401 immediately.
+    server_state.g_api_key_strict = false;
+    {
+        const res = try Helper.runCapped(
+            remote,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 192.0.2.1\r\nContent-Length: 33554432\r\n\r\n",
+        );
+        defer t.allocator.free(res.resp);
+        try t.expectEqual(@as(?anyerror, null), res.err);
+        try t.expect(std.mem.startsWith(u8, res.resp, "HTTP/1.1 401 Unauthorized\r\n"));
+    }
+
+    // 6. Non-strict mode: loopback exemption preserved (reads body and reaches route handler without API key).
+    {
+        const resp = try serveOneForTest(
+            "POST /v1/downloads HTTP/1.1\r\nHost: localhost\r\nContent-Length: 21\r\n\r\n{\"repo\":\"other/Pack\"}",
+        );
+        defer t.allocator.free(resp);
+        try t.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 "));
+        try t.expect(std.mem.indexOf(u8, responseBody(resp), "org beamster only") != null);
+    }
+
+    // 7. Strict mode: authenticated Content-Length and chunked requests still read the full body identically.
+    server_state.g_api_key_strict = true;
+    {
+        const cl = try serveOneForTest(
+            "POST /v1/downloads HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer s3cret\r\nContent-Length: 21\r\n\r\n{\"repo\":\"other/Pack\"}",
+        );
+        defer t.allocator.free(cl);
+        try t.expect(std.mem.startsWith(u8, cl, "HTTP/1.1 400 "));
+        try t.expect(std.mem.indexOf(u8, responseBody(cl), "org beamster only") != null);
+
+        const ch = try serveOneForTest(
+            "POST /v1/downloads HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer s3cret\r\nTransfer-Encoding: chunked\r\n\r\n15\r\n{\"repo\":\"other/Pack\"}\r\n0\r\n\r\n",
+        );
+        defer t.allocator.free(ch);
+        try t.expect(std.mem.startsWith(u8, ch, "HTTP/1.1 400 "));
+        try t.expect(std.mem.indexOf(u8, responseBody(ch), "org beamster only") != null);
+    }
+
+    // 8. Strict mode: public/exempt routes (with no body or Content-Length: 0) and OPTIONS preflight still succeed,
+    //    while body-bearing unauthenticated GET/HEAD on exempt routes are rejected 401 before body allocation/read.
+    {
+        const health = try serveOneForTest("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        defer t.allocator.free(health);
+        try t.expect(std.mem.startsWith(u8, health, "HTTP/1.1 200 OK\r\n"));
+        try t.expectEqualStrings("{\"status\":\"ok\"}", responseBody(health));
+
+        const health_cl0 = try serveOneForTest("GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+        defer t.allocator.free(health_cl0);
+        try t.expect(std.mem.startsWith(u8, health_cl0, "HTTP/1.1 200 OK\r\n"));
+        try t.expectEqualStrings("{\"status\":\"ok\"}", responseBody(health_cl0));
+
+        const ui = try serveOneForTest("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        defer t.allocator.free(ui);
+        try t.expect(std.mem.startsWith(u8, ui, "HTTP/1.1 200 OK\r\n"));
+
+        const health_big = try Helper.runCapped(
+            loopback,
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 33554432\r\n\r\n",
+        );
+        defer t.allocator.free(health_big.resp);
+        try t.expectEqual(@as(?anyerror, null), health_big.err);
+        try t.expect(std.mem.startsWith(u8, health_big.resp, "HTTP/1.1 401 Unauthorized\r\n"));
+
+        const ui_chunked = try Helper.runCapped(
+            loopback,
+            "GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        defer t.allocator.free(ui_chunked.resp);
+        try t.expectEqual(@as(?anyerror, null), ui_chunked.err);
+        try t.expect(std.mem.startsWith(u8, ui_chunked.resp, "HTTP/1.1 401 Unauthorized\r\n"));
+
+        const head_expect = try Helper.runCapped(
+            loopback,
+            "HEAD /health HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 33554432\r\n\r\n",
+        );
+        defer t.allocator.free(head_expect.resp);
+        try t.expectEqual(@as(?anyerror, null), head_expect.err);
+        try t.expect(std.mem.startsWith(u8, head_expect.resp, "HTTP/1.1 401 Unauthorized\r\n"));
+        try t.expect(std.mem.indexOf(u8, head_expect.resp, "100 Continue") == null);
+        try t.expectEqual(@as(usize, 0), responseBody(head_expect.resp).len);
+
+        const opt = try Helper.runCapped(
+            loopback,
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 33554432\r\n\r\n",
+        );
+        defer t.allocator.free(opt.resp);
+        try t.expectEqual(@as(?anyerror, null), opt.err);
+        try t.expect(std.mem.startsWith(u8, opt.resp, "HTTP/1.1 204 No Content\r\n"));
+    }
+}
+
 test "server: per-model prefix_cache_disk_gb and prefix_cache_mem_gb isolate co-loaded models and scope live SSD resizes" {
     const disk_flag_was = server_state.prefix_cache_disk_flag;
     const mem_flag_was = server_state.prefix_cache_mem_flag;
