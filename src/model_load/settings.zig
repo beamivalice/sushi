@@ -140,6 +140,7 @@ pub fn launchRefusal(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuantCo
 
 /// `launchRefusal` of a load for `use`.
 pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuantConfig, ctx_flag: u32, mtp_head_kv_quant: bool, use: LoadUse) ?LaunchRefusal {
+    _ = use;
     if (model_mod.archGateLine(buf, config)) |line| return .{ .err = error.ArchitectureUnsupported, .line = line };
     const launch_kv = KvCacheChoice.resolve(kv_quant, config.overrides.kv_quant);
     if (arch_flags.kvQuantRequestRefusal(config, launch_kv.config)) |why| {
@@ -163,7 +164,6 @@ pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuan
     }
     if (contextWindowRefusal(buf, config, ctx_flag)) |line| return .{ .err = error.ContextSizeAboveWindow, .line = line };
     if (contextKvTokensRefusal(buf, config, ctx_flag)) |line| return .{ .err = error.ContextSizeAboveKvTokens, .line = line };
-    if (use == .serves) if (bills_ledger.ledgerWindowRefusal(buf, config, ctx_flag)) |line| return .{ .err = error.ContextSizeAboveWindow, .line = line };
     return null;
 }
 
@@ -805,47 +805,51 @@ test "a context above an applied max_kv_tokens is refused as the cap, one above 
         const kv = launchRefusal(&buf, &hy, null, 16384, false) orelse return error.TestExpectedRefusal;
         try testing.expectEqual(error.ContextSizeAboveKvTokens, kv.err);
     }
-    // With serve_defaults.context < ctx <= max_kv_tokens < contextWindow, ledgerWindowRefusal reports contextWindow
-    // (not contextCap clamped to max_kv_tokens), and a direct max_kv_tokens without serve_defaults.context does not
-    // falsely fire ledgerWindowRefusal.
+    // With serve_defaults.context < ctx <= max_kv_tokens < contextWindow, explicit --ctx-size / ctx_size
+    // within max_kv_tokens and contextWindow is admitted on Sushi Cooler; values above max_kv_tokens still
+    // refuse with ContextSizeAboveKvTokens, and values above contextWindow refuse with ContextSizeAboveWindow.
     if (@import("../arch/registry.zig").ofModelType("qwen4_exp") != null) {
         var cl = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
         cl.cooler.for_test = true;
-        cl.max_kv_tokens = 4096;
-        try testing.expect(bills_ledger.ledgerWindowRefusal(&buf, &cl, 16384) == null);
-
         cl.serve_defaults.context = 200_000;
         applyModelSettings(&cl, .{ .max_kv_tokens = 220_000 });
         const above_kv = launchRefusal(&buf, &cl, null, 250_000, false) orelse return error.TestExpectedRefusal;
         try testing.expectEqual(error.ContextSizeAboveKvTokens, above_kv.err);
-        const between = launchRefusal(&buf, &cl, null, 210_000, false) orelse return error.TestExpectedRefusal;
-        try testing.expectEqual(error.ContextSizeAboveWindow, between.err);
-        try testing.expectEqualStrings("--ctx-size 210000 is above the 200000 tokens this model serves on Sushi Cooler (its default context, inside its 262144-token window); lower --ctx-size to 200000 or less", between.line);
+        try testing.expect(launchRefusal(&buf, &cl, null, 210_000, false) == null);
     }
 }
 
-test "a fixed context past what the ledger serves is refused before the load reads a weight, naming that context, and a load off the ledger takes it" {
-    if (@import("../arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
+test "a fixed context between serve_defaults.context and the model window is admitted on Sushi Cooler, while contexts past the window are refused" {
+    if (@import("../arch/registry.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
     var buf: [384]u8 = undefined;
-    var c = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
-    c.serve_defaults.context = 200_000;
+    var c = ModelConfig{
+        .model_type = "deepseek_v41",
+        .max_position_embeddings = 1_048_576,
+        .serve_defaults = arch_config.releaseServeDefaults("dsv41"),
+    };
     c.cooler.for_test = true;
     try testing.expect(bills_ledger.ledgerArch(&c));
-    // Inside the model's window, past its default context: after a whole load the ledger's seal blamed memory for it.
-    const r = launchRefusal(&buf, &c, null, 262_144, false) orelse return error.TestExpectedRefusal;
-    try testing.expectEqual(error.ContextSizeAboveWindow, r.err);
-    try testing.expectEqualStrings("--ctx-size 262144 is above the 200000 tokens this model serves on Sushi Cooler (its default context, inside its 262144-token window); lower --ctx-size to 200000 or less", r.line);
-    c.overrides.ctx = 250_000;
-    try testing.expectEqualStrings("[model-settings] ctx_size 250000 is above the 200000 tokens this model serves on Sushi Cooler (its default context, inside its 262144-token window); lower ctx_size to 200000 or less", (launchRefusal(&buf, &c, null, 0, false) orelse return error.TestExpectedRefusal).line);
-    c.overrides.ctx = 0;
-    try testing.expect(launchRefusal(&buf, &c, null, 200_000, false) == null);
+    try testing.expectEqual(@as(u32, 1_000_000), c.defaultContext());
+    try testing.expectEqual(@as(u32, 1_048_576), c.contextWindow());
+
+    // Explicit --ctx-size or model-settings ctx_size between serve_defaults.context (1M) and window (1,048,576) is admitted.
+    try testing.expect(launchRefusal(&buf, &c, null, 1_048_576, false) == null);
+    try testing.expect(launchRefusal(&buf, &c, null, 1_024_000, false) == null);
+    c.overrides.ctx = 1_048_576;
     try testing.expect(launchRefusal(&buf, &c, null, 0, false) == null);
-    // A load that serves no request (`sushi kld`) is on no ledger: its context is held to the window alone.
-    try testing.expect(launchRefusalFor(&buf, &c, null, 262_144, false, .offline) == null);
-    try testing.expectEqual(error.ContextSizeAboveWindow, (launchRefusalFor(&buf, &c, null, 2_000_000, false, .offline) orelse return error.TestExpectedRefusal).err);
-    // The same model kept on MLX has no ledger: the window alone bounds its context.
-    c.cooler.for_test = false;
-    try testing.expect(launchRefusal(&buf, &c, null, 262_144, false) == null);
+    c.overrides.ctx = 0;
+    try testing.expect(launchRefusal(&buf, &c, null, 1_000_000, false) == null);
+    try testing.expect(launchRefusal(&buf, &c, null, 0, false) == null);
+
+    // Above max_position_embeddings is still refused cleanly (both serving and offline).
+    const over = launchRefusal(&buf, &c, null, 1_048_577, false) orelse return error.TestExpectedRefusal;
+    try testing.expectEqual(error.ContextSizeAboveWindow, over.err);
+    c.overrides.ctx = 1_048_577;
+    const over_setting = launchRefusal(&buf, &c, null, 0, false) orelse return error.TestExpectedRefusal;
+    try testing.expectEqual(error.ContextSizeAboveWindow, over_setting.err);
+    c.overrides.ctx = 0;
+    try testing.expect(launchRefusalFor(&buf, &c, null, 1_048_576, false, .offline) == null);
+    try testing.expectEqual(error.ContextSizeAboveWindow, (launchRefusalFor(&buf, &c, null, 1_048_577, false, .offline) orelse return error.TestExpectedRefusal).err);
 }
 
 test "load_clock accounts plan_ns and catalog_ns, avoids nested catalog double-counting, and formats them" {

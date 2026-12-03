@@ -15,14 +15,15 @@ const bills_machine = @import("bills_machine.zig");
 const bills_policy = @import("bills_policy.zig");
 const testing = std.testing;
 
-/// The context a load plans its forwards to: a manual context, which caps every request, else the model's cap (auto
-/// context is solved on the ledger after the plans, so it cannot bound them). A manual context narrower than the load's
-/// own served warm or a two-chunk prefill probe (`2 * chunk_cap + 128`) is planned to that floor, always capped at
-/// `config.contextCap()` so small-context fixtures never overshoot `max_pos`.
+/// The context a load plans its forwards to: a manual context, which caps every request, else the load's ledger
+/// window (`ledgerWindow`: the serve default when unpinned, else the model's cap). A manual context narrower than
+/// the load's own served warm or a two-chunk prefill probe (`2 * chunk_cap + 128`) is planned to that floor, always
+/// capped at `config.contextCap()` so small-context fixtures never overshoot `max_pos`.
 pub fn planReach(config: *const model_mod.ModelConfig) u32 {
     const cap = config.contextCap();
     const manual = bills_policy.manualContext(config);
-    if (manual == 0 or manual >= cap) return cap;
+    if (manual == 0) return ledgerWindow(config);
+    if (manual >= cap) return cap;
     const chunk_cap: u64 = if (ledgerArch(config)) switch (settings_resolve.chunkBounds(config)) {
         .bounds => |b| b.max,
         .refused => arch_config.staticChunkMax(config),
@@ -174,24 +175,21 @@ pub fn chunkBeforeLoad(config: *const model_mod.ModelConfig) u64 {
     return arch_config.staticChunkMax(config);
 }
 
-/// The longest context a load on the ledger serves: the model's default where it has one, else its window.
-pub fn ledgerWindow(config: *const model_mod.ModelConfig) u32 {
+/// The default context ceiling for an auto-sized load on the ledger: the model's serve default where it has one
+/// (`serve_defaults.context`, clamped to `contextCap`), else its window (`contextCap`).
+pub fn ledgerAutoWindow(config: *const model_mod.ModelConfig) u32 {
     return if (config.defaultContext() > 0) config.defaultContext() else config.contextCap();
 }
 
-/// Why a fixed context (`--ctx-size`, the model's `ctx_size`) is refused before a load on the ledger reads a weight: the
-/// ledger serves no context past `serve_defaults.context`, whatever memory is free, so the seal after the load could
-/// only refuse it, and by a line about memory. Null for no fixed context, no model default below its window, one within
-/// it, or an arch off the ledger.
-pub fn ledgerWindowRefusal(buf: []u8, config: *const model_mod.ModelConfig, ctx_flag: u32) ?[]const u8 {
-    if (!ledgerArch(config)) return null;
-    const pick = model_settings.contextPick(ctx_flag, config.overrides.ctx);
-    const window = config.contextWindow();
-    const serves = config.serve_defaults.context;
-    if (pick.value == 0 or serves == 0 or (window > 0 and serves >= window) or pick.value <= serves) return null;
-    const key = if (pick.source == .flag) "--ctx-size" else "ctx_size";
-    const prefix = if (pick.source == .flag) "" else "[model-settings] ";
-    return std.fmt.bufPrint(buf, "{s}{s} {d} is above the {d} tokens this model serves on Sushi Cooler (its default context, inside its {d}-token window); lower {s} to {d} or less", .{ prefix, key, pick.value, serves, window, key, serves }) catch null;
+/// The context ceiling a load on the ledger serves up to: when an explicit `--ctx-size`, `model-settings.json`
+/// `ctx_size`, or session-pinned context asks above the serve default, honors it up to the model's window
+/// (`contextCap`); otherwise keeps `ledgerAutoWindow(config)`.
+pub fn ledgerWindow(config: *const model_mod.ModelConfig) u32 {
+    const cap = config.contextCap();
+    const auto = ledgerAutoWindow(config);
+    const fixed = expertStreamingPinnedContext(config);
+    if (fixed > auto) return if (cap > 0) @min(cap, fixed) else fixed;
+    return auto;
 }
 
 pub const LedgerContext = struct { tokens: u32, source: ContextSource };
@@ -218,7 +216,7 @@ pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBo
     const conc: u64 = @max(1, config.max_concurrent);
     const narrow = ledgerTermsAt(config, kv, b.min).?;
     const narrow_arena = try choice.arena.of(b.min);
-    const ctx = ledgerContext(config, ledger_mod.contextFor(room -| narrow_arena, narrow, ledgerWindow(config)));
+    const ctx = ledgerContext(config, ledger_mod.contextFor(room -| narrow_arena, narrow, ledgerAutoWindow(config)));
     const tokens: u64 = @max(ctx.tokens, 1);
     var buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
     if (ctx.tokens > 0) {
@@ -239,7 +237,7 @@ pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBo
 pub fn refusedBeforePlans(config: *const model_mod.ModelConfig, b: ChunkBounds, room: u64) anyerror!?StaticChunkChoice.Refusal {
     const kv = bills_policy.defaultKvBits(config);
     const narrow = ledgerTermsAt(config, kv, b.min).?;
-    const ctx = ledgerContext(config, ledger_mod.contextFor(room, narrow, ledgerWindow(config)));
+    const ctx = ledgerContext(config, ledger_mod.contextFor(room, narrow, ledgerAutoWindow(config)));
     const tokens: u64 = @max(ctx.tokens, 1);
     const refused: StaticChunkChoice.Refusal = .{ .min = b.min, .needed = narrow.at(tokens), .free = room, .context = ctx.source };
     if (ctx.tokens == 0) return refused;
@@ -314,7 +312,7 @@ pub fn ledgerBesideLoadBytesFor(config: *const model_mod.ModelConfig, arena_floo
 /// given a pre-computed `arena_floor_bytes` lower bound.
 pub fn ledgerDesiredBudgetFor(config: *const model_mod.ModelConfig, held_bytes: u64, arena_floor_bytes: u64) u64 {
     const fixed = expertStreamingPinnedContext(config);
-    const ctx_tokens: u64 = if (fixed > 0) fixed else ledgerWindow(config);
+    const ctx_tokens: u64 = if (fixed > 0) fixed else ledgerAutoWindow(config);
     const per_req = ledgerRequestBeforeLoad(config, ctx_tokens) orelse 0;
     return held_bytes +| ledgerBesideLoadBytesFor(config, arena_floor_bytes) +|
         @as(u64, @max(1, config.max_concurrent)) *| per_req;
@@ -483,11 +481,42 @@ test "bills_ledger: staticChunkCandidates filters rungs descending within bounds
     try testing.expectEqualSlices(u32, &.{ 8192, 4096, 2048, 1024, 512 }, staticChunkCandidates(.{ .min = 512, .max = 8192 }, &buf));
 }
 
-test "bills_ledger: ledgerWindow prefers serve default context over contextCap" {
+test "bills_ledger: ledgerWindow keeps serve default for auto context and honors explicit ctx_size up to contextCap" {
+    const saved_ctx = launch_state.server_config.max_context_size;
+    defer launch_state.server_config.max_context_size = saved_ctx;
+    launch_state.server_config.max_context_size = 0;
+
     var cfg = model_mod.ModelConfig{ .max_position_embeddings = 1_048_576 };
     try testing.expectEqual(@as(u32, 1_048_576), ledgerWindow(&cfg));
-    cfg.serve_defaults.context = 262_144;
-    try testing.expectEqual(@as(u32, 262_144), ledgerWindow(&cfg));
+    cfg.serve_defaults.context = 1_000_000;
+    // Omitted --ctx-size / ctx_size stays at serve_defaults.context (1,000,000).
+    try testing.expectEqual(@as(u32, 1_000_000), ledgerWindow(&cfg));
+    try testing.expectEqual(@as(u32, 1_000_000), planReach(&cfg));
+
+    // Explicit --ctx-size between serve_defaults.context and contextCap is honored and planned to that reach.
+    launch_state.server_config.max_context_size = 1_048_576;
+    try testing.expectEqual(@as(u32, 1_048_576), ledgerWindow(&cfg));
+    try testing.expectEqual(@as(u32, 1_048_576), planReach(&cfg));
+
+    launch_state.server_config.max_context_size = 1_024_000;
+    try testing.expectEqual(@as(u32, 1_024_000), ledgerWindow(&cfg));
+    try testing.expectEqual(@as(u32, 1_024_000), planReach(&cfg));
+
+    // Explicit --ctx-size above contextCap still clamps to contextCap (never exceeds model window).
+    launch_state.server_config.max_context_size = 2_000_000;
+    try testing.expectEqual(@as(u32, 1_048_576), ledgerWindow(&cfg));
+    try testing.expectEqual(@as(u32, 1_048_576), planReach(&cfg));
+
+    // model-settings.json ctx_size above serve_defaults.context is likewise honored up to contextCap.
+    launch_state.server_config.max_context_size = 0;
+    cfg.overrides.ctx = 1_048_576;
+    try testing.expectEqual(@as(u32, 1_048_576), ledgerWindow(&cfg));
+    try testing.expectEqual(@as(u32, 1_048_576), planReach(&cfg));
+
+    // max_kv_tokens still bounds contextCap and ledgerWindow.
+    cfg.max_kv_tokens = 1_020_000;
+    try testing.expectEqual(@as(u32, 1_020_000), ledgerWindow(&cfg));
+    try testing.expectEqual(@as(u32, 1_020_000), planReach(&cfg));
 }
 
 test "bills_ledger: ledgerBesideLoadBytesFor and ledgerDesiredBudgetFor are zero/held-only off the ledger" {

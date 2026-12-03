@@ -741,12 +741,8 @@ fn resolveEarlyRefusal(
         }
     }
 
-    // 3) Requested `--ctx-size` above model window / served Cooler window.
+    // 3) Requested `--ctx-size` above model window.
     if (opts.ctx_size > 0) {
-        var win_buf: [384]u8 = undefined;
-        if (bills_ledger.ledgerWindowRefusal(&win_buf, config, opts.ctx_size)) |why| {
-            return try allocator.dupe(u8, why);
-        }
         if (window_tokens > 0 and opts.ctx_size > window_tokens) {
             return try std.fmt.allocPrint(
                 allocator,
@@ -1106,7 +1102,8 @@ fn sizeLedgerAdmission(
     const max_fits_conc = ledger.contextFor(room_at_min / conc, narrow_terms, report.window_tokens);
     report.max_fitting_context_tokens = max_fits_conc;
 
-    const target_ctx: u32 = if (opts.ctx_size > 0) opts.ctx_size else max_fits_conc;
+    const auto_window = bills_ledger.ledgerAutoWindow(config);
+    const target_ctx: u32 = if (opts.ctx_size > 0) opts.ctx_size else @min(max_fits_conc, auto_window);
 
     var cands_buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
     const cands = bills_ledger.staticChunkCandidates(chunk_bounds, &cands_buf);
@@ -1420,7 +1417,7 @@ pub fn compute(
         .streaming_layout = streaming_layout,
         .margin_bytes = if (is_ledger) machine.margin.bytes else 0,
         .margin_source = machine.margin.source,
-        .window_tokens = if (is_ledger) bills_ledger.ledgerWindow(&config) else config.contextCap(),
+        .window_tokens = config.contextCap(),
         .requested_context_tokens = opts.ctx_size,
     };
     abs_dir_owned = null;

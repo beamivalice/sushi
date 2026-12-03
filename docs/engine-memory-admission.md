@@ -17,7 +17,7 @@ The billing subsystem forms a strict acyclic DAG locked by `scripts/lint/bills_l
 - Rank 0 — `src/bills_machine.zig`: machine limits, wired ceiling, GPU floor, `Ceiling`, `FitReadings`, cadence, per-GPU `billMarginBytes()`, available bytes, and settle waits.
 - Rank 1 — `src/bills_refusal.zig`: `Mem`, user-wire warning, load refusal and budget-below formatters.
 - Rank 2 — `src/bills_policy.zig`: hot-cache, SSD-first, auto-context pure math, launch settings (`defaultKvBits`, `diskAsk`, `heldPoints*`), per-token geometry (`sessionBytesPerToken`, `slotRingBytes`), shared Cooler/cache/regrow/headroom helpers (`BILL_MARGIN_BYTES`, `WarmPrefix`, `CacheStorage`, `Headroom`, `pooledCacheBytes`, `lastRegrowBytes`, `speculativeRowsPastEnd`), and load-sizing helpers (`billedFillPeakBytes`, `loadStagingBytes`, `gateEstimateBytes`, `residentWeightBytes`, `rerankCoarseBill`).
-- Rank 3 — `src/bills_ledger.zig`: static-bill ledger sizing, chunk/stride/rung planner, and checkpoint billing (`ledgerArch`, `ledgerTermsAt`, `ledgerRequestBeforeLoad`, `ledgerWarmRequestBill`, `ledgerWindow`, `ledgerContext`, `prefillChunkBounds`, `chunkBoundsOf`, `chooseLedgerPrefillChunk`, `chunkHoldingContext`, `planReach`, `walkStride`, `requestForwardRows`, `widestServedRung`, `retainedSsmCheckpointBytes`, `ledgerBesideLoadBytesFor`, `ledgerDesiredBudgetFor`) with zero `bills_mlx.zig` dependency.
+- Rank 3 — `src/bills_ledger.zig`: static-bill ledger sizing, chunk/stride/rung planner, and checkpoint billing (`ledgerArch`, `ledgerTermsAt`, `ledgerRequestBeforeLoad`, `ledgerWarmRequestBill`, `ledgerAutoWindow`, `ledgerWindow`, `ledgerContext`, `prefillChunkBounds`, `chunkBoundsOf`, `chooseLedgerPrefillChunk`, `chunkHoldingContext`, `planReach`, `recordReach`, `walkStride`, `requestForwardRows`, `widestServedRung`, `retainedSsmCheckpointBytes`, `ledgerBesideLoadBytesFor`, `ledgerDesiredBudgetFor`) with zero `bills_mlx.zig` dependency.
 - Rank 4 — `src/bills_mlx.zig`: isolated legacy dynamic / off-ledger MLX bill estimator (`prefillMemoryNeeded`, `requestPhases`, `prefillTransientReserve*`, `prefillNeededAtChunk`, `contextNeed`/`maxSushiContext*`, `warmChunkPeakBytes`/`loadRequirementBytes`).
 - Rank 5 — `src/bills_fixtures_test.zig`: served shape configs and shared bill pin test helpers.
 - Rank 6 — `src/streaming_budget.zig`: streaming budget parsers, conflict/deprecation rules, fit checks, RAM-tier defaults, and pure total-memory budget solver (zero `bills.zig` import).
@@ -575,20 +575,23 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
   count, after the warm compiled them), `host` (`bills.heldPointsBill(config)`: non-zero for Qwen4 SSD-first `held` points, `0` for Hy4-Flash and DeepSeek-V4.1), and
   `margin` (`bills_machine.billMarginBytes()`, S6/D7: 128 MiB on measured `applegpu_g17d`/`applegpu_g17s` Macs with > 32 GiB RAM, 256 MiB conservative default on `<= 32 GiB` Macs and unmeasured GPUs). Committed whole or the load refuses
   (`ModelBillPastBudget`).
-- **Context, closed form**: `ctx = (B - model bill - fixed - points - forward) / per_token`, capped by the model's
-  default context, else its window (`ledger.contextFor`, `bills.ledgerContext`). The arch states the terms as upper
-  bounds of its request bill at every reach (`hy4_ledger.ledgerTerms`, `dsv41_bill.ledgerTerms`, `qwen4_bill.ledgerTerms`:
+- **Context, closed form**: `ctx = (B - model bill - fixed - points - forward) / per_token`, capped for auto-context by
+  `bills_ledger.ledgerAutoWindow` (the model's `serve_defaults.context` where set, else its `contextCap`), and up to
+  `bills_ledger.ledgerWindow` (honoring an explicit `--ctx-size`, `model-settings.json` `ctx_size`, or session-pinned
+  context above `serve_defaults.context` up to the model's `contextCap` window, e.g. `--ctx-size 1048576` on
+  DeepSeek-V4.1 whose default is `1,000,000` inside its `1,048,576`-token window, with `planReach` / `recordReach`
+  probing and keying cached `.plan.bin` envelopes at that exact reach; `ledger.contextFor`, `bills_ledger.ledgerContext`).
+  The arch states the terms as upper bounds of its request bill at every reach (`hy4_ledger.ledgerTerms`, `dsv41_bill.ledgerTerms`, `qwen4_bill.ledgerTerms`:
   every persistent and rotating/alt pool buffer `reserveFor` allocates — including Qwen4's `qsa_key_alt` and
   `qsa_pooled_alt` — priced at the passed `kv_bits`, with grow slack and pool size-class rounding). The seal computes the
-  context once and keeps it on the ledger (`Ledger.context`, which `memoryContextAtChunk` returns). An explicit `--ctx-size`,
+  context once and keeps it on the ledger (`Ledger.context`, which `memoryContextAtChunk` returns, with `Ledger.window`
+  set to `ledgerWindow` so donor `cede` preserves `next_ctx >= served_context`). An explicit `--ctx-size`,
   the model's `ctx_size` or a context a session pinned that the seal's lines no longer hold (the warm's static and pipelines
   were unknown to the chunk's choice) refuses the load there (`ContextDoesNotFit`), naming its source, the numbers, the
   context that fits and the widest narrower chunk that holds it (measured dry from the plans). The auto context is pinned
-  at the seal. A fixed context past the model's `serve_defaults.context` (when below its window) is refused before
-  the load reads a weight (`bills.ledgerWindowRefusal` in `model_load/settings.launchRefusal`, `ContextSizeAboveWindow`, checked
-  after `contextWindowRefusal` and `contextKvTokensRefusal` so `max_kv_tokens` keeps `ContextSizeAboveKvTokens`): no
-  memory makes it fit, and the seal could only blame memory for it after the whole load. Offline loads (`sushi kld` and
-  single-prompt mode, `launchRefusalFor(.offline)`) are on no ledger.
+  at the seal. Contexts above the model's `contextWindow()` or `max_kv_tokens` are refused before the load reads a weight
+  (`contextWindowRefusal` -> `ContextSizeAboveWindow`, `contextKvTokensRefusal` -> `ContextSizeAboveKvTokens` in
+  `model_load/settings.launchRefusal`). Offline loads (`sushi kld` and single-prompt mode, `launchRefusalFor(.offline)`) are on no ledger.
 - **Chunk** (D4): the context first at the narrowest candidate's terms, then the widest candidate up to `settings_resolve.defaultChunkMax` (for static-bill Cooler loads, `staticChunkDefault` on `< 384 GiB` hosts — `2048` on DeepSeek-V4.1, `4096` on Hy4-Flash and Qwen3.8 — widened to `min(staticChunkMax, prefillStartWidth)` snapped to `static_chunk_rungs` on `>= 384 GiB` hosts, raising DeepSeek-V4.1 from `2048` to `8192` while Hy4-Flash and Qwen3.8 stay `4096`) whose arena bound
   and `max(1, max_concurrent)` requests at that context fit the room (staying at `min` when `room` fits one full-context request but fewer than `max_concurrent`, keeping the choice monotonic in `room`; `bills.chooseLedgerPrefillChunk`, the arena priced in whole pages, as
   Metal allocates it); none refuses the load with the numbers.

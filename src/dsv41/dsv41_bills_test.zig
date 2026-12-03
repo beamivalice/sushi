@@ -1566,3 +1566,106 @@ test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and
     try t.expectEqual(expected128.bytes, d128_wire.bytes);
     try t.expectEqual(expected128.wired_limit_mb, d128_wire.wired_limit_mb);
 }
+
+test "DeepSeek static bill: explicit --ctx-size 1048576 harmonizes with --memory-budget-gb, --max-concurrent 3, planReach, and envelope keys" {
+    const t = std.testing;
+    const settings_resolve = @import("../settings_resolve.zig");
+    const static_bill = @import("../static_bill.zig");
+    const GiB: u64 = 1 << 30;
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .expert_layout = .exl3_k4,
+        .stream_mtp_head = false,
+        .has_vision = true,
+        .keeps_tower = true,
+    };
+    cfg.dsv41 = try dsv41_config.releaseStqForTest();
+    cfg.dsv41.?.dspark = .{};
+    const own = &cfg.dsv41.?;
+    cfg.num_hidden_layers = own.layers;
+    cfg.first_k_dense_replace = 0;
+    cfg.num_experts = own.experts;
+    cfg.num_experts_per_tok = own.top_k;
+    cfg.hidden_size = own.dim;
+    cfg.moe_intermediate_size = own.moe_inter;
+    cfg.expert_hidden = own.moe_inter;
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+    @import("../cooler_side.zig").forTest(&cfg, true);
+    defer @import("../cooler_side.zig").forTest(&cfg, false);
+
+    const layers: u64 = cfg.expertLayerCount();
+    const experts: u64 = cfg.keptExperts();
+    const per_expert: u64 = 6_635_000;
+    cfg.expert_shape = .{
+        .union_sets = 2,
+        .all_bytes = layers * experts * per_expert,
+        .pool_bytes = cfg.expertPoolBytes(),
+    };
+    const pack: streaming_budget.StreamingPack = .{
+        .streamed = cfg,
+        .split = .{ .trunk = 5_460_000_000, .mtp = 0, .vision = 973_000_000 },
+        .per_expert = per_expert,
+    };
+
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    const saved_conc = bills_server_state.max_concurrent_flag;
+    const saved_min_chunk = settings_resolve.launch.prefill_chunk_min;
+    const saved_max_chunk = settings_resolve.launch.prefill_chunk_max;
+    const saved_margin = bills_machine.bill_margin_override;
+    defer {
+        bills_server_state.server_config.max_context_size = saved_ctx;
+        bills_server_state.max_concurrent_flag = saved_conc;
+        settings_resolve.launch.prefill_chunk_min = saved_min_chunk;
+        settings_resolve.launch.prefill_chunk_max = saved_max_chunk;
+        bills_machine.bill_margin_override = saved_margin;
+    }
+    settings_resolve.launch.prefill_chunk_min = null;
+    settings_resolve.launch.prefill_chunk_max = null;
+    bills_machine.bill_margin_override = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
+
+    // 1. Omitted --ctx-size plans to serve_defaults.context (1,000,000); explicit --ctx-size 1,048,576 plans to 1,048,576.
+    bills_server_state.server_config.max_context_size = 0;
+    try t.expectEqual(@as(u32, 1_000_000), bills_ledger.planReach(&cfg));
+    try t.expectEqual(@as(u32, 1_000_000), bills_ledger.ledgerWindow(&cfg));
+
+    bills_server_state.server_config.max_context_size = 1_048_576;
+    try t.expectEqual(@as(u32, 1_048_576), bills_ledger.planReach(&cfg));
+    try t.expectEqual(@as(u32, 1_048_576), bills_ledger.ledgerWindow(&cfg));
+
+    // 2. Under --memory-budget-gb 99 --max-concurrent 3 --ctx-size 1048576, solver reserves all 3 full-window slots
+    //    and chooseLedgerPrefillChunk admits cleanly with sealFloorBytes matching total_need_bytes.
+    bills_server_state.max_concurrent_flag = 3;
+    const budget: u64 = 99 * GiB;
+    const ev = (try streaming_budget.solveMemoryBudgetForPack(&pack, budget, true, 0, false)).fits;
+    try t.expectEqual(@as(u32, 3), ev.config.max_concurrent);
+    try t.expect(ev.breakdown.total_need_bytes <= budget);
+
+    const kv = bills_policy.defaultKvBits(&ev.config);
+    const terms = dsv41_bill.ledgerTerms(&ev.config, kv, 512).?;
+    const arena_512 = bills_mlx.warmFloorChunkBytes(&ev.config);
+    const model_bill_512 = ev.breakdown.weights_budget_bytes +| bills_machine.billMarginBytes() +| arena_512;
+    try t.expect(model_bill_512 +| 3 *| terms.at(1_048_576) <= budget);
+    try t.expectEqual(
+        static_bill.sealFloorBytes(&ev.config, budget, model_bill_512, terms, 1_048_576),
+        @min(budget, ev.breakdown.total_need_bytes),
+    );
+
+    const AnalyticalArena = struct {
+        cfg_ptr: *const model_mod.ModelConfig,
+        kv_bits: u64,
+        fn at(ctx_ptr: *anyopaque, chunk: u32) anyerror!u64 {
+            const self: *const @This() = @ptrCast(@alignCast(ctx_ptr));
+            return bills_mlx.warmChunkPeakBytes(self.cfg_ptr, self.kv_bits, chunk);
+        }
+    };
+    var aa = AnalyticalArena{ .cfg_ptr = &ev.config, .kv_bits = kv };
+    const arena_iface: bills.ArenaAt = .{ .ctx = &aa, .at = AnalyticalArena.at };
+    const open_room = budget -| ev.breakdown.weights_budget_bytes -| bills_machine.billMarginBytes();
+    const bounds: bills_ledger.ChunkBounds = .{ .min = 512, .max = 2048 };
+    const chosen = (try bills_ledger.chooseLedgerPrefillChunk(&ev.config, bounds, .{ .room = open_room, .arena = arena_iface })).chunk;
+    try t.expectEqual(@as(u32, 512), chosen);
+    try t.expect((try arena_iface.of(chosen)) +| 3 *| terms.at(1_048_576) <= open_room);
+}

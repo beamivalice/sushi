@@ -226,6 +226,47 @@ with open(os.path.join(s5, "model.safetensors.index.json"), "w") as f:
         "vision_model.conv1.weight": s5_shard,
         "model.layers.3.eh_proj.weight": s5_shard,
     }}, f)
+
+# 4. DeepSeek-V4.1 synthetic static-bill fixture (serve_defaults.context=1,000,000 inside 1,048,576 window)
+dsv = os.path.join(work, "dsv41-tiny")
+os.makedirs(dsv)
+with open(os.path.join(dsv, "config.json"), "w") as f:
+    json.dump({
+        "architectures": ["DeepseekV41ForCausalLM"],
+        "model_type": "deepseek_v41",
+        "dtype": "bfloat16",
+        "bos_token_id": 0, "eos_token_id": 1, "pad_token_id": 2, "image_token_id": 129264,
+        "quantization_config": {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [32, 32], "scale_fmt": "ue8m0", "expert_dtype": "fp4"},
+        "text_config": {
+            "model_type": "deepseek_v41_text", "vocab_size": 129280, "hidden_size": 5120,
+            "moe_intermediate_size": 2304, "num_hidden_layers": 40, "num_attention_heads": 64,
+            "num_key_value_heads": 1, "head_dim": 512, "qk_rope_head_dim": 64, "q_lora_rank": 1280,
+            "o_lora_rank": 1024, "o_groups": 8, "hidden_act": "silu", "swiglu_limit": 10.0,
+            "rms_norm_eps": 1e-20, "attention_bias": False, "tie_word_embeddings": False,
+            "max_position_embeddings": 1048576, "rope_theta": 10000,
+            "rope_scaling": {"rope_type": "yarn", "factor": 16, "beta_fast": 32, "beta_slow": 1, "original_max_position_embeddings": 65536},
+            "n_routed_experts": 384, "n_shared_experts": 1, "num_experts_per_tok": 6,
+            "scoring_func": "sqrtsoftplus", "topk_method": "noaux_tc", "norm_topk_prob": True,
+            "routed_scaling_factor": 1.5, "sliding_window": 128,
+            "compress_ratios": [0, 0] + [2]*18 + [1]*20 + [0, 0, 0],
+            "compress_rope_theta": 160000, "kv_source_layer_ids": [2, 8, 14, 20],
+            "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36], "index_n_heads": 32, "index_head_dim": 128,
+            "index_topk": 512, "candidate_source_layer_id": 20, "candidate_topk_blocks": 2048, "candidate_block_size": 8,
+            "hc_mult": 4, "hc_sinkhorn_iters": 20, "hc_eps": 1e-6, "engram_layer_ids": [1, 14],
+            "engram_num_embeddings": [384006168, 384016682], "engram_max_ngram_size": 4, "engram_vocab_size": 16000000,
+            "engram_n_heads": 8, "engram_head_dim": 256, "engram_pad_token_id": 2, "engram_compressed_vocab_size": 99092,
+            "num_nextn_predict_layers": 3, "dspark_block_size": 5, "dspark_noise_token_id": 128799,
+            "dspark_target_layer_ids": [37, 38, 39], "dspark_markov_rank": 256, "dspark_n_routed_experts": 128,
+            "dspark_num_experts_per_tok": 3,
+        },
+    }, f)
+dsv_trunk_b = 16 * 1024 * 1024
+dsv_shard = "model-00001-of-00001.safetensors"
+write_st(os.path.join(dsv, dsv_shard), [
+    ("model.embed_tokens.weight", "BF16", [dsv_trunk_b // 2], dsv_trunk_b),
+])
+with open(os.path.join(dsv, "model.safetensors.index.json"), "w") as f:
+    json.dump({"weight_map": {"model.embed_tokens.weight": dsv_shard}}, f)
 PY
 
 echo "=== test_memory_bill.sh ==="
@@ -366,6 +407,42 @@ assert d["admission"]["fits"] is False
 assert d["admission"]["refusal_reason"]
 assert d["admission"]["min_budget_gb"] is not None
 ' "$S5_TIGHT" && echo 1 || echo 0)"
+
+# 7. DeepSeek-V4.1 Cooler static-bill: omitted --ctx-size defaults to 1,000,000, explicit --ctx-size 1048576
+#    within max_position_embeddings is admitted, and 1048577 past the window is refused cleanly.
+DSV_DEF="$("$BIN" memory-bill "$WORK/dsv41-tiny" --no-vision --json 2>/dev/null)"
+RC=$?
+check "dsv41 omitted --ctx-size exits 0" "$([ "$RC" -eq 0 ] && echo 1 || echo 0)"
+check "dsv41 omitted --ctx-size defaults to 1000000 inside 1048576 window" "$(python3 -I -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["engine"] == "cooler_static_bill", d["engine"]
+assert d["admission"]["fits"] is True, d["admission"]
+assert d["admission"]["effective_context_tokens"] == 1000000, d["admission"]
+assert d["admission"]["window_tokens"] == 1048576, d["admission"]
+' "$DSV_DEF" && echo 1 || echo 0)"
+
+DSV_FULL="$("$BIN" memory-bill "$WORK/dsv41-tiny" --no-vision --ctx-size 1048576 --json 2>/dev/null)"
+RC=$?
+check "dsv41 --ctx-size 1048576 exits 0" "$([ "$RC" -eq 0 ] && echo 1 || echo 0)"
+check "dsv41 --ctx-size 1048576 fits and bills full window" "$(python3 -I -c '
+import json, sys
+d_def = json.loads(sys.argv[1])
+d_full = json.loads(sys.argv[2])
+assert d_full["admission"]["fits"] is True, d_full["admission"]
+assert d_full["admission"]["effective_context_tokens"] == 1048576, d_full["admission"]
+assert d_full["breakdown"]["kv_per_request_bytes"] > d_def["breakdown"]["kv_per_request_bytes"]
+' "$DSV_DEF" "$DSV_FULL" && echo 1 || echo 0)"
+
+DSV_OVER="$("$BIN" memory-bill "$WORK/dsv41-tiny" --no-vision --ctx-size 1048577 --json 2>/dev/null)"
+RC=$?
+check "dsv41 --ctx-size 1048577 past window exits 1" "$([ "$RC" -eq 1 ] && echo 1 || echo 0)"
+check "dsv41 --ctx-size 1048577 refusal names 1048576 window" "$(python3 -I -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["admission"]["fits"] is False
+assert "1048576" in (d["admission"]["refusal_reason"] or ""), d["admission"]
+' "$DSV_OVER" && echo 1 || echo 0)"
 
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
