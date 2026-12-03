@@ -1,11 +1,10 @@
 //! Hosts `sushibar`'s menu-bar item: a standard `NSStatusItem` when a single monitor (or unified Spaces) has the
 //! menu bar, and a borderless `NSPanel` at `NSStatusWindowLevel` pinned strictly to `NSScreen.screens[0]` (the
-//! primary/main monitor) when multiple monitors have separate menu bars.
-//!
-//! macOS has no public `NSStatusItem` API to hide an item from secondary monitors when "Displays have separate
-//! Spaces" is enabled (`NSSceneStatusItem` on macOS 26 lets ControlCenter replicate every status item to every
-//! monitor). Removing the `NSStatusItem` and placing a status-level panel on `NSScreen.screens[0]` keeps
-//! `sushibar` exclusively on the main monitor using 100% public AppKit and CoreGraphics APIs.
+//! primary/main monitor) when multiple monitors have separate menu bars and `CGWindowListCopyWindowInfo` exposes
+//! existing right-side status items so the panel can be placed left of them without covering the clock. When the
+//! window scan sees a visible menu bar with no right-side status items (e.g., macOS 27 `MenuBarAgent` compositing),
+//! it falls back to `NSStatusItem`.
+const std = @import("std");
 const objc = @import("objc.zig");
 const logic = @import("sushibar_logic.zig");
 
@@ -34,6 +33,7 @@ extern "CoreFoundation" fn CFRelease(cf: CFTypeRef) void;
 extern "CoreGraphics" var kCGWindowLayer: CFStringRef;
 extern "CoreGraphics" var kCGWindowBounds: CFStringRef;
 extern "CoreGraphics" var kCGWindowNumber: CFStringRef;
+extern "CoreGraphics" var kCGWindowOwnerPID: CFStringRef;
 
 const style_borderless: usize = 0;
 const style_nonactivating_panel: usize = 1 << 7;
@@ -45,6 +45,8 @@ const status_layer: i32 = 25;
 // panel hides automatically in full-screen spaces when the menu bar hides.
 const panel_collection_behavior: usize = (1 << 0) | (1 << 4) | (1 << 6);
 
+pub const SyncResult = enum { unchanged, realigned, switched };
+
 var g_mode: logic.BarMode = .status_item;
 var g_status_item: id = null;
 var g_panel: id = null;
@@ -53,6 +55,7 @@ var g_highlight: id = null;
 var g_target: id = null;
 var g_menu: id = null;
 var g_force_main_window = false;
+var g_probe_pending = false;
 var g_item_w: f64 = 30;
 var g_panel_hidden = false;
 
@@ -64,6 +67,27 @@ pub fn mode() logic.BarMode {
     return g_mode;
 }
 
+pub fn statusItemForTest() id {
+    return g_status_item;
+}
+
+pub fn initStatusItemForTest(menu: id) id {
+    g_target = null;
+    g_menu = menu;
+    g_mode = .status_item;
+    g_probe_pending = false;
+    buildActive(.hidden);
+    return button();
+}
+
+pub fn teardown() void {
+    teardownActive();
+    g_mode = .status_item;
+    g_probe_pending = false;
+    g_target = null;
+    g_menu = null;
+}
+
 /// The active NSButton (`statusItem.button` in `.status_item` mode, or the panel's button in `.main_window` mode).
 pub fn button() id {
     return switch (g_mode) {
@@ -72,42 +96,107 @@ pub fn button() id {
     };
 }
 
-/// Evaluates connected displays and decides whether to use `NSStatusItem` or the main-monitor-only panel.
-pub fn desiredMode() logic.BarMode {
-    if (g_force_main_window) return .main_window;
+fn wantsMainWindow() bool {
+    if (g_force_main_window) return true;
     const screens = msg(id, objc.class("NSScreen"), "screens", .{});
     const count: usize = if (screens != null) msg(usize, screens, "count", .{}) else 1;
     const sep = msg(bool, objc.class("NSScreen"), "screensHaveSeparateSpaces", .{});
-    return logic.barMode(count, sep);
+    return logic.barMode(count, sep) == .main_window;
+}
+
+/// Scans `NSScreen.screens[0]`'s menu bar and returns the resulting panel placement verdict.
+pub fn probeMainBarPlacement() logic.MainBarPlacement {
+    const screens = msg(id, objc.class("NSScreen"), "screens", .{});
+    if (screens == null or msg(usize, screens, "count", .{}) == 0) return .hidden;
+    const main = msg(id, screens, "objectAtIndex:", .{@as(usize, 0)});
+    const frame = msg(NSRect, main, "frame", .{});
+    const vis = msg(NSRect, main, "visibleFrame", .{});
+    var aux_right: NSRect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+    if (msg(bool, main, "respondsToSelector:", .{objc.sel("auxiliaryTopRightArea")})) {
+        aux_right = msg(NSRect, main, "auxiliaryTopRightArea", .{});
+    }
+    const self_win: i32 = if (g_panel != null)
+        std.math.cast(i32, msg(isize, g_panel, "windowNumber", .{})) orelse 0
+    else
+        0;
+    const scan = scanMainMenuBar(frame.w, self_win, std.c.getpid());
+    const fallback_h = frame.h - (vis.y - frame.y) - vis.h;
+    const bar_h = if (scan.bar_h >= 20) scan.bar_h else if (fallback_h >= 20 and fallback_h <= 48) fallback_h else 24;
+    return logic.mainBarPlacement(
+        .{ .x = frame.x, .y = frame.y, .w = frame.w, .h = frame.h },
+        .{ .x = aux_right.x, .y = aux_right.y, .w = aux_right.w, .h = aux_right.h },
+        bar_h,
+        scan.occupied_x[0..scan.occupied_n],
+        g_item_w,
+        scan.bar_visible,
+    );
+}
+
+/// Evaluates connected displays and menu-bar window scan visibility to decide whether to use `NSStatusItem` or
+/// the main-monitor-only panel.
+pub fn desiredMode() logic.BarMode {
+    if (!wantsMainWindow()) return .status_item;
+    return logic.resolveBarMode(g_mode, true, probeMainBarPlacement()).mode;
 }
 
 /// Initializes the bar surface. Returns the active button and attaches `menu` (and `target` for panel clicks).
 pub fn init(target: id, menu: id) id {
     g_target = target;
     g_menu = menu;
-    g_mode = desiredMode();
-    buildActive();
+    const wants = wantsMainWindow();
+    const placement: logic.MainBarPlacement = if (wants) probeMainBarPlacement() else .hidden;
+    const next = logic.resolveBarMode(.status_item, wants, placement);
+    g_mode = next.mode;
+    g_probe_pending = next.probe_pending;
+    buildActive(placement);
     return button();
 }
 
 /// Re-evaluates display configuration (e.g., on `NSApplicationDidChangeScreenParametersNotification`).
-/// Returns true if the active button instance changed and needs its subviews/state re-attached.
-pub fn syncScreens() bool {
-    const want = desiredMode();
-    if (want == g_mode) {
-        if (g_mode == .main_window) _ = reposition();
-        return false;
+/// Returns `.switched` when the active button instance changed and needs its subviews/state re-attached,
+/// `.realigned` when the panel remains active, or `.unchanged`.
+pub fn syncScreens() SyncResult {
+    const wants = wantsMainWindow();
+    const placement: logic.MainBarPlacement = if (wants) probeMainBarPlacement() else .hidden;
+    const next = logic.resolveBarMode(g_mode, wants, placement);
+    g_probe_pending = next.probe_pending;
+    if (next.mode != g_mode) {
+        teardownActive();
+        g_mode = next.mode;
+        buildActive(placement);
+        return .switched;
     }
-    teardownActive();
-    g_mode = want;
-    buildActive();
-    return true;
+    if (g_mode == .main_window) {
+        switch (placement) {
+            .placed => |r| _ = applyPanelFrame(r),
+            .hidden => hidePanel(),
+            .unplaceable => unreachable,
+        }
+        return .realigned;
+    }
+    return .unchanged;
 }
 
 /// Updates panel width when the readout shows or hides (no-op for `NSStatusItem`, which auto-sizes).
+/// Never tears down the panel synchronously while callers still hold the button; if a visible bar becomes
+/// unplaceable, hides the panel and schedules `screensChanged:` on the next runloop pass.
 pub fn setContentWidth(w: f64) void {
     g_item_w = @max(w, 28);
-    if (g_mode == .main_window) _ = reposition();
+    if (g_mode != .main_window or g_panel == null) return;
+    switch (probeMainBarPlacement()) {
+        .placed => |r| _ = applyPanelFrame(r),
+        .hidden => hidePanel(),
+        .unplaceable => {
+            hidePanel();
+            if (g_target != null) {
+                msg(void, g_target, "performSelectorOnMainThread:withObject:waitUntilDone:", .{
+                    objc.sel("screensChanged:"),
+                    @as(id, null),
+                    false,
+                });
+            }
+        },
+    }
 }
 
 /// Shows or clears the subtle rounded menu-bar selection pill on the main-window panel while the menu is open.
@@ -138,14 +227,19 @@ pub fn popupMenu() void {
     setHighlight(false);
 }
 
-fn buildActive() void {
+fn buildActive(initial_placement: logic.MainBarPlacement) void {
     switch (g_mode) {
         .status_item => {
             const bar = msg(id, objc.class("NSStatusBar"), "systemStatusBar", .{});
             g_status_item = msg(id, bar, "statusItemWithLength:", .{@as(f64, -1)});
-            const btn = msg(id, g_status_item, "button", .{});
-            msg(void, btn, "setImagePosition:", .{@as(isize, 2)});
-            if (g_menu != null) msg(void, g_status_item, "setMenu:", .{g_menu});
+            if (g_status_item != null) {
+                // `statusItemWithLength:` returns an autoreleased NSStatusItem; retain across runloop turns
+                // so runtime switches to `.status_item` survive draining the event autorelease pool.
+                _ = msg(id, g_status_item, "retain", .{});
+                const btn = msg(id, g_status_item, "button", .{});
+                msg(void, btn, "setImagePosition:", .{@as(isize, 2)});
+                if (g_menu != null) msg(void, g_status_item, "setMenu:", .{g_menu});
+            }
         },
         .main_window => {
             const panel_rect = NSRect{ .x = 0, .y = 0, .w = g_item_w, .h = 24 };
@@ -190,17 +284,24 @@ fn buildActive() void {
             }
             msg(void, content, "addSubview:", .{g_panel_button});
             g_panel_hidden = true;
-            _ = reposition();
+            switch (initial_placement) {
+                .placed => |r| _ = applyPanelFrame(r),
+                .hidden, .unplaceable => {},
+            }
         },
     }
 }
 
 fn teardownActive() void {
+    // Dismiss any open menu tracking before tearing down the anchor panel/status item or rebinding `g_menu`.
+    if (g_menu != null) msg(void, g_menu, "cancelTracking", .{});
     switch (g_mode) {
         .status_item => {
             if (g_status_item != null) {
+                msg(void, g_status_item, "setMenu:", .{@as(id, null)});
                 const bar = msg(id, objc.class("NSStatusBar"), "systemStatusBar", .{});
                 msg(void, bar, "removeStatusItem:", .{g_status_item});
+                objc.release(g_status_item);
                 g_status_item = null;
             }
         },
@@ -242,7 +343,7 @@ const MenuBarScan = struct {
     bar_visible: bool = false,
 };
 
-fn scanMainMenuBar(main_w: f64, self_win_num: i32) MenuBarScan {
+fn scanMainMenuBar(main_w: f64, self_win_num: i32, self_pid: i32) MenuBarScan {
     var out: MenuBarScan = .{};
     const arr = CGWindowListCopyWindowInfo(cg_window_list_on_screen_only, cg_null_window_id) orelse return out;
     defer CFRelease(arr);
@@ -257,8 +358,13 @@ fn scanMainMenuBar(main_w: f64, self_win_num: i32) MenuBarScan {
         const dict = CFArrayGetValueAtIndex(arr, i) orelse continue;
         const layer = cfNumberI32(dict, kCGWindowLayer) orelse continue;
         if (layer != status_layer and layer != menu_bar_layer) continue;
-        const win_num = cfNumberI32(dict, kCGWindowNumber) orelse 0;
-        if (self_win_num != 0 and win_num == self_win_num) continue;
+        if (layer == status_layer) {
+            const win_num = cfNumberI32(dict, kCGWindowNumber) orelse 0;
+            if (self_win_num != 0 and win_num == self_win_num) continue;
+            // Exclude our own NSStatusItem / NSPanel so display hotplug never measures our own item.
+            const owner_pid = cfNumberI32(dict, kCGWindowOwnerPID) orelse 0;
+            if (self_pid != 0 and owner_pid == self_pid) continue;
+        }
         const bounds = CFDictionaryGetValue(dict, kCGWindowBounds) orelse continue;
         const x = cfNumberF64(bounds, k_x) orelse continue;
         const y = cfNumberF64(bounds, k_y) orelse continue;
@@ -280,51 +386,57 @@ fn scanMainMenuBar(main_w: f64, self_win_num: i32) MenuBarScan {
     return out;
 }
 
-/// Repositions the main-monitor panel onto `NSScreen.screens[0]`'s menu bar, hiding it if the bar is hidden.
-/// Returns true when the panel's frame changed or it became visible, so callers only realign subviews when needed.
-pub fn reposition() bool {
-    if (g_mode != .main_window or g_panel == null) return false;
-    const screens = msg(id, objc.class("NSScreen"), "screens", .{});
-    if (screens == null or msg(usize, screens, "count", .{}) == 0) return false;
-    const main = msg(id, screens, "objectAtIndex:", .{@as(usize, 0)});
-    const frame = msg(NSRect, main, "frame", .{});
-    const vis = msg(NSRect, main, "visibleFrame", .{});
-    var aux_right: NSRect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
-    if (msg(bool, main, "respondsToSelector:", .{objc.sel("auxiliaryTopRightArea")})) {
-        aux_right = msg(NSRect, main, "auxiliaryTopRightArea", .{});
+fn applyPanelFrame(r: logic.Rect) bool {
+    if (g_panel == null) return false;
+    const cur = msg(NSRect, g_panel, "frame", .{});
+    const same = !g_panel_hidden and cur.x == r.x and cur.y == r.y and cur.w == r.w and cur.h == r.h;
+    if (same) return false;
+    msg(void, g_panel, "setFrame:display:", .{ NSRect{ .x = r.x, .y = r.y, .w = r.w, .h = r.h }, true });
+    if (g_panel_button != null) {
+        msg(void, g_panel_button, "setFrame:", .{NSRect{ .x = 0, .y = 0, .w = r.w, .h = r.h }});
     }
-    const self_win: i32 = @intCast(msg(isize, g_panel, "windowNumber", .{}));
-    const scan = scanMainMenuBar(frame.w, self_win);
-    const fallback_h = frame.h - (vis.y - frame.y) - vis.h;
-    const bar_h = if (scan.bar_h >= 20) scan.bar_h else if (fallback_h >= 20 and fallback_h <= 48) fallback_h else 24;
-    const placed = logic.mainBarFrame(
-        .{ .x = frame.x, .y = frame.y, .w = frame.w, .h = frame.h },
-        .{ .x = aux_right.x, .y = aux_right.y, .w = aux_right.w, .h = aux_right.h },
-        bar_h,
-        scan.occupied_x[0..scan.occupied_n],
-        g_item_w,
-        scan.bar_visible,
-    );
-    if (placed) |r| {
-        const cur = msg(NSRect, g_panel, "frame", .{});
-        const same = !g_panel_hidden and cur.x == r.x and cur.y == r.y and cur.w == r.w and cur.h == r.h;
-        if (same) return false;
-        msg(void, g_panel, "setFrame:display:", .{ NSRect{ .x = r.x, .y = r.y, .w = r.w, .h = r.h }, true });
-        if (g_panel_button != null) {
-            msg(void, g_panel_button, "setFrame:", .{NSRect{ .x = 0, .y = 0, .w = r.w, .h = r.h }});
-        }
-        if (g_highlight != null) {
-            const hh = @min(22.0, @max(18.0, r.h - 6.0));
-            msg(void, g_highlight, "setFrame:", .{NSRect{ .x = 1, .y = (r.h - hh) / 2.0, .w = @max(1.0, r.w - 2.0), .h = hh }});
-        }
-        if (g_panel_hidden) {
-            msg(void, g_panel, "orderFrontRegardless", .{});
-            g_panel_hidden = false;
-        }
-        return true;
-    } else if (!g_panel_hidden) {
+    if (g_highlight != null) {
+        const hh = @min(22.0, @max(18.0, r.h - 6.0));
+        msg(void, g_highlight, "setFrame:", .{NSRect{ .x = 1, .y = (r.h - hh) / 2.0, .w = @max(1.0, r.w - 2.0), .h = hh }});
+    }
+    if (g_panel_hidden) {
+        msg(void, g_panel, "orderFrontRegardless", .{});
+        g_panel_hidden = false;
+    }
+    return true;
+}
+
+fn hidePanel() void {
+    if (g_panel != null and !g_panel_hidden) {
         msg(void, g_panel, "orderOut:", .{@as(id, null)});
         g_panel_hidden = true;
     }
-    return false;
+}
+
+/// Repositions the main-monitor panel onto `NSScreen.screens[0]`'s menu bar, hiding it if the bar is hidden,
+/// falling back to `.status_item` if a visible bar exposes no right-side status items, or resolving a deferred
+/// startup probe once the menu bar becomes visible.
+pub fn reposition() SyncResult {
+    if (g_mode == .status_item) {
+        if (!g_probe_pending) return .unchanged;
+        return syncScreens();
+    }
+    if (g_panel == null) return .unchanged;
+    const placement = probeMainBarPlacement();
+    const next = logic.resolveBarMode(.main_window, true, placement);
+    g_probe_pending = next.probe_pending;
+    if (next.mode != .main_window) {
+        teardownActive();
+        g_mode = next.mode;
+        buildActive(placement);
+        return .switched;
+    }
+    return switch (placement) {
+        .placed => |r| if (applyPanelFrame(r)) .realigned else .unchanged,
+        .hidden => blk: {
+            hidePanel();
+            break :blk .unchanged;
+        },
+        .unplaceable => unreachable,
+    };
 }
