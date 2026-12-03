@@ -41,7 +41,7 @@ const hermes_closers = [_][]const u8{ "</tool_call>", "</tool_calls>", "</tool>"
 
 /// Every dialect `parseToolCallsAs` reads.
 pub const families = [_]Family{
-    .{ .openers = &.{"<tool_call"}, .closers = &hermes_closers, .not_openers = &.{ "<tool_calls:opensource>", "<tool_call:opensource>" }, .body_reads = wrapperReadsAsCall, .values = .wrapper, .body_closers = &.{"</function>"}, .token_opener = true },
+    .{ .openers = &.{"<tool_call"}, .closers = &hermes_closers, .not_openers = &.{ "<tool_calls:opensource>", "<tool_call:opensource>" }, .body_reads = wrapperReadsAsCall, .cut_reads = wrapperOpenerShape, .values = .wrapper, .body_closers = &.{"</function>"}, .token_opener = true },
     .{ .openers = &.{ "<tool>", "<tool ", "<tool\t", "<tool\n", "<tool_request" }, .closers = &hermes_closers, .reads_as_call = genericToolTagReadsAsCall, .values = .wrapper, .body_closers = &.{"</function>"} },
     .{
         .openers = &.{ "<｜DSML｜tool_calls", "<｜DSML｜ tool_calls", "<｜DSML｜calls", "<｜DSML｜ calls", "<｜DSML｜function_calls", "<｜DSML｜ function_calls" },
@@ -66,6 +66,23 @@ fn leadBefore(reading: reply_tags.Reading, f: *const Family, text: []const u8, a
     return if (lead > 0) lead else null;
 }
 
+/// Whether `<tool_call` at `at` has a valid wrapper-tag continuation (`>`, whitespace, `s` + `>`/ws/`:`, or `:`),
+/// rejecting non-opener spellings such as Gemma's `<tool_call|>` or prose `<tool_callfoo>`.
+/// While streaming (`!scan.complete`), a bare `<tool_call` or `<tool_calls` at the buffer end waits for its next byte.
+fn wrapperOpenerShape(text: []const u8, at: usize, scan: *Scan) bool {
+    const tail = text[at..];
+    const open = "<tool_call";
+    if (tail.len <= open.len) return scan.complete;
+    return switch (tail[open.len]) {
+        '>', ' ', '\t', '\n', '\r', ':' => true,
+        's' => if (tail.len <= open.len + 1) scan.complete else switch (tail[open.len + 1]) {
+            '>', ' ', '\t', '\n', '\r', ':' => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
 /// A bare `<tool_call>` opens a call when a JSON object, a tag or a tool name followed by its first argument tag
 /// leads its body, or the text stops there: `I could emit <tool_call> here` is prose, and so is a mention followed
 /// by another opener. Another spelling (`<tool_call name=`, `<tool_calls>`) is a call.
@@ -75,7 +92,11 @@ fn wrapperReadsAsCall(text: []const u8, at: usize, _: *Scan) bool {
     if (tail.len <= open.len) return true;
     if (tail[open.len] != '>') {
         return switch (tail[open.len]) {
-            ' ', '\t', '\n', '\r', 's', ':' => true,
+            ' ', '\t', '\n', '\r', ':' => true,
+            's' => if (tail.len <= open.len + 1) true else switch (tail[open.len + 1]) {
+                '>', ' ', '\t', '\n', '\r', ':' => true,
+                else => false,
+            },
             else => false,
         };
     }
@@ -643,26 +664,118 @@ pub fn isArgKeyCall(text: []const u8, call: Call) bool {
 /// Markup no call dialect owns that is never prose: DeepSeek's DSML tags and a closer of theirs with no opener.
 pub const lone_markup = [_][]const u8{ "<｜DSML｜", "</｜DSML｜" };
 
+/// Outcome of scanning `text` for leaked call markup.
+pub const MarkupScan = union(enum) {
+    /// No leaked markup (and no unresolved inline code span hiding an unfinished candidate).
+    none,
+    /// Definite leaked call markup begins at this byte offset (including any `tag_lead`).
+    cut: usize,
+    /// Streaming only (`complete == false`): an unfinished candidate at this byte offset stands inside an inline
+    /// code span whose closing backtick, newline, or reply end has not arrived yet.
+    wait: usize,
+};
+
+/// Start of the closing 1- or 2-backtick run for an inline code span known to contain `at`.
+fn spanCloseAfter(text: []const u8, at: usize) usize {
+    const eol = std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len;
+    var p = at;
+    while (std.mem.indexOfScalarPos(u8, text[0..eol], p, '`')) |t| {
+        var len: usize = 1;
+        while (t + len < text.len and text[t + len] == '`') len += 1;
+        if (len < 3) return t;
+        p = t + len;
+    }
+    return eol;
+}
+
+/// Whether `[at, span_close)` holds only the opener tag itself (or an unclosed prefix with no `>`), so a closer
+/// appearing after `span_close` (e.g. ``The opener is `<tool_call>` and closer is `</tool_call>`.``) never turns
+/// the quoted opener into a call.
+fn spanHoldsOnlyOpener(text: []const u8, at: usize, span_close: usize) bool {
+    const inside = text[at..span_close];
+    const gt = std.mem.indexOfScalar(u8, inside, '>') orelse return true;
+    return std.mem.trim(u8, inside[gt + 1 ..], " \t\r").len == 0;
+}
+
 /// Where unparsed call markup starts in `text`: the first call opener of any family the reading takes (one whose opener
 /// alone is prose counts where its own reading holds, a wrapper's opener always) or DSML markup; null with none.
+/// An unfinished opener (or lone DSML marker) quoted inside a paired inline code span on the same line is a mention
+/// and is skipped; a complete closed call inside backticks or markup after an unpaired backtick still cuts.
 pub fn markupStart(reading: reply_tags.Reading, text: []const u8) ?usize {
-    return markupStartIn(reading, text, true);
+    return switch (markupScanIn(reading, text, true)) {
+        .cut => |at| at,
+        .none, .wait => null,
+    };
 }
 
-/// Like `markupStart` for an in-flight stream buffer where more bytes may still decide a trailing opener.
+/// Like `markupStart` for an in-flight stream buffer where more bytes may still decide a trailing opener or an
+/// unclosed inline code span.
 pub fn markupStartStreaming(reading: reply_tags.Reading, text: []const u8) ?usize {
-    return markupStartIn(reading, text, false);
+    return switch (markupScanIn(reading, text, false)) {
+        .cut => |at| at,
+        .none, .wait => null,
+    };
 }
 
-fn markupStartIn(reading: reply_tags.Reading, text: []const u8, complete: bool) ?usize {
+/// Full streaming verdict for `MarkupCut`: distinguishes a definite `.cut` from a `.wait` inside an unclosed inline
+/// code span so the stream holds from the opening backtick instead of latching an irreversible cut early.
+pub fn markupScanStreaming(reading: reply_tags.Reading, text: []const u8) MarkupScan {
+    return markupScanIn(reading, text, false);
+}
+
+fn markupScanIn(reading: reply_tags.Reading, text: []const u8, complete: bool) MarkupScan {
     var scan = Scan.init(reading);
     scan.strict = false;
     scan.complete = complete;
-    var cut: ?usize = if (nextOpener(text, 0, &scan)) |o| o.at - o.lead else null;
-    for (lone_markup) |m| if (std.mem.indexOf(u8, text, m)) |p| {
-        if (cut == null or p < cut.?) cut = p;
-    };
-    return cut;
+    var best_cut: ?usize = null;
+    var best_wait: ?usize = null;
+
+    var pos: usize = 0;
+    while (nextOpener(text, pos, &scan)) |o| {
+        const start = o.at - o.lead;
+        if (best_cut) |c| if (start >= c) break;
+        switch (scan.spans.read(text, o.at, complete)) {
+            .outside => {
+                best_cut = start;
+                break;
+            },
+            .inside => {
+                const span_close = spanCloseAfter(text, o.at);
+                if (!spanHoldsOnlyOpener(text, o.at, span_close) and callEnd(o.family, text, o.at, true, &scan) != null) {
+                    best_cut = start;
+                    break;
+                }
+                pos = o.at + o.len;
+            },
+            .unresolved => {
+                if (best_wait == null or start < best_wait.?) best_wait = start;
+                break;
+            },
+        }
+    }
+
+    for (lone_markup) |m| {
+        var spans: Spans = .{};
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, text, from, m)) |p| : (from = p + m.len) {
+            if (best_cut) |c| if (p >= c) break;
+            switch (spans.read(text, p, complete)) {
+                .outside => {
+                    best_cut = p;
+                    break;
+                },
+                .inside => {},
+                .unresolved => {
+                    if (best_wait == null or p < best_wait.?) best_wait = p;
+                    break;
+                },
+            }
+        }
+    }
+
+    if (best_wait) |w| if (best_cut == null or w < best_cut.?) return .{ .wait = w };
+    if (best_cut) |c| return .{ .cut = c };
+    return .none;
 }
 
 fn isOwnOpener(reading: reply_tags.Reading, o: Opener) bool {

@@ -1620,8 +1620,8 @@ pub const corpus = [_]Expect{
 /// Control tags that must never appear in visible content, regardless of
 /// family — think/tool markers from every supported template family.
 const leak_tags = [_][]const u8{
-    "<think>",     "</think>", "<|channel>", "<channel|>",
-    "<tool_call",  "</function>",
+    "<think>",    "</think>",    "<|channel>", "<channel|>",
+    "<tool_call", "</function>",
     // DeepSeek-V4 DSML marker (covers invoke/parameter/tool_calls forms).
     "<｜DSML｜",
     "</｜DSML｜",
@@ -1634,6 +1634,15 @@ const reasoning_leak_tags = [_][]const u8{
     "<｜DSML｜",
     "<tool_call",
 };
+
+fn hasUnquotedTag(text: []const u8, tag: []const u8) bool {
+    var spans: reply_tags.Spans = .{};
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, tag)) |p| : (from = p + tag.len) {
+        if (spans.read(text, p, true) == .outside) return true;
+    }
+    return false;
+}
 
 fn fail(entry: Expect, comptime what: []const u8, got: []const u8) !void {
     std.debug.print("\n[{s}] {s}: " ++ what ++ "\n  got: {s}\n", .{ entry.family, entry.name, got });
@@ -1803,14 +1812,15 @@ test "format corpus: recorded model outputs across families" {
         // When tool calls parsed, the server emits NO content from this text.
         const content: []const u8 = if (calls != null) "" else split.content;
 
-        // Universal leak invariant: visible content never carries control tags.
+        // Universal leak invariant: visible content never carries unquoted control tags
+        // (an unfinished opener quoted in an inline backtick code span is a mention, not leaked markup).
         for (leak_tags) |tag| {
-            if (std.mem.indexOf(u8, content, tag) != null) {
+            if (hasUnquotedTag(content, tag)) {
                 try fail(entry, "control tag leaked into visible content", content);
             }
         }
 
-        // …and reasoning_content never carries TOOL-CALL markup. Reasoning is
+        // …and reasoning_content never carries unquoted TOOL-CALL markup. Reasoning is
         // not an internal scratch field: clients render it AND round-trip it
         // into the next request's history (assistant-history reasoning rule),
         // so a call block the parser skipped — one the model emitted inside
@@ -1826,7 +1836,7 @@ test "format corpus: recorded model outputs across families" {
         // prompt contaminant.
         for (reasoning_leak_tags) |tag| {
             if (split.reasoning_content) |r| {
-                if (std.mem.indexOf(u8, r, tag) != null) {
+                if (hasUnquotedTag(r, tag)) {
                     try fail(entry, "tool markup leaked into reasoning_content", r);
                 }
             }
@@ -1952,7 +1962,8 @@ test "format corpus: no flush boundary lands inside a tool-call opener, any fami
     const gate_split_markers = [_][]const u8{
         "<tool_call",
         "<｜DSML｜",
-        "<function=", "<invoke",
+        "<function=",
+        "<invoke",
     };
     var checked: usize = 0;
     for (corpus) |entry| {
@@ -4124,7 +4135,6 @@ test "format corpus: no call markup reaches content, finished, declined or read 
     };
 }
 
-
 test "r173-f-span-cut-call: a call cut after a stray backtick is declined and named exactly as without the backtick, every dialect, at stop, length and cancel, stream and non-stream alike" {
     const allocator = testing.allocator;
     const dsml = "\u{ff5c}DSML\u{ff5c}";
@@ -4258,7 +4268,7 @@ test "format corpus: a call named while it is written keeps that name to its end
 /// naming it. A tool that is neither is dropped without a word, and a client that needs it fails later, unexplained.
 const client_tool_arrays = [_]struct { client: []const u8, tools: []const u8, refused: ?[]const u8 }{
     // codex-cli 0.154 with its default web search: refused at the web_search entry.
-    .{ .client = "codex 0.154", .refused = "tools[3]", .tools = 
+    .{ .client = "codex 0.154", .refused = "tools[3]", .tools =
     \\[{"type":"function","name":"exec_command","description":"Runs a command in a PTY.","strict":false,"parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"],"additionalProperties":false}},
     \\ {"type":"namespace","name":"multi_agent_v1","description":"Tools for spawning and managing sub-agents.","tools":[
     \\   {"type":"function","name":"close_agent","description":"Close an agent.","strict":false,"parameters":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"],"additionalProperties":false}},
@@ -4267,18 +4277,18 @@ const client_tool_arrays = [_]struct { client: []const u8, tools: []const u8, re
     \\ {"type":"web_search","external_web_access":false}]
     },
     // The same request under the config `sushi launch codex` writes (web_search = "disabled").
-    .{ .client = "codex 0.154, web_search disabled", .refused = null, .tools = 
+    .{ .client = "codex 0.154, web_search disabled", .refused = null, .tools =
     \\[{"type":"function","name":"exec_command","description":"Runs a command in a PTY.","strict":false,"parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"],"additionalProperties":false}},
     \\ {"type":"namespace","name":"multi_agent_v1","description":"Tools for spawning and managing sub-agents.","tools":[
     \\   {"type":"function","name":"close_agent","description":"Close an agent.","strict":false,"parameters":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"],"additionalProperties":false}},
     \\   {"type":"function","name":"spawn_agent","description":"Spawn an agent.","strict":false,"parameters":{"type":"object","properties":{"message":{"type":"string"}},"additionalProperties":false}}]},
     \\ {"type":"function","name":"get_goal","description":"Get the goal.","strict":false,"parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}]
     },
-    .{ .client = "flat function tools", .refused = null, .tools = 
+    .{ .client = "flat function tools", .refused = null, .tools =
     \\[{"type":"function","name":"get_weather","description":"Weather.","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]
     },
     // A freeform tool is not a function: refused at its entry.
-    .{ .client = "codex freeform apply_patch", .refused = "tools[1]", .tools = 
+    .{ .client = "codex freeform apply_patch", .refused = "tools[1]", .tools =
     \\[{"type":"function","name":"exec_command","parameters":{"type":"object"}},
     \\ {"type":"custom","name":"apply_patch","description":"Patch.","format":{"type":"grammar","syntax":"lark","definition":"start: x"}}]
     },
@@ -4510,7 +4520,6 @@ test "format corpus: a stream and the whole reply agree at every cut of two arg_
         }
     }
 }
-
 
 /// The (reasoning, content) a chat stream WITH tools delivers: the tools arm (`generation_stream`'s gated path) keeps the
 /// text whole, streams an open thought through `heldThoughtSoFarScan`, splits at a close the gate sees, flushes prose
@@ -5192,5 +5201,114 @@ test "format corpus Rule 1 (M-55): stream, gated tools stream, and non-stream ag
         // Verify both plain stream and gated tools stream match non-stream byte-for-byte.
         try expectStreamMatchesReply(.text, allocator, raw.items, c.tokens, c.opened);
         try expectToolsStreamMatchesReply(.text, allocator, raw.items, c.tokens, c.opened);
+    }
+}
+
+test "format corpus Issue #391: unfinished backticked tool/DSML mentions and <tool_call|> match across stream, tools stream, and whole reply" {
+    const allocator = testing.allocator;
+    const all_readings = [_]reply_tags.Reading{ .dsml, .text, .token, .call_token };
+    const repro_lines = [_][]const u8{
+        "A `<tool_call>` B 끝.",
+        "A `<tool_call|>` B 끝.",
+        "A <tool_call|> B 끝.",
+        "A `<｜DSML｜` B 끝.",
+        "A `</｜DSML｜` B 끝.",
+        "A `<｜DSML｜tool_calls>` B 끝.",
+        "A `<|tool_call>` B 끝.",
+        "A `<|channel>` B 끝.",
+        "A `<function=x>` B 끝.",
+        "A ``<tool_call>`` B 끝.",
+        "A `<tool_call>` and `</tool_call>` B 끝.",
+        "A `<｜DSML｜tool_calls>` and `</｜DSML｜tool_calls>` B 끝.",
+    };
+    for (all_readings) |reading| {
+        const close_tok = reading.close();
+        for (repro_lines) |line| {
+            // 1. reasoning_effort = "off" (content only): whole reply, plain stream, and gated tools stream agree
+            //    at single-chunk, 1-byte, and multi-token splits.
+            const whole = try wholeReply(reading, allocator, line, false);
+            defer for (whole) |g| allocator.free(g);
+            try testing.expectEqualStrings("", whole[0]);
+            try testing.expectEqualStrings(line, whole[1]);
+
+            for ([_]usize{ 1, 2, 3, 7, 1000 }) |step| {
+                const toks = try tokensOf(allocator, line, &.{}, step);
+                defer allocator.free(toks);
+                try expectStreamMatchesReply(reading, allocator, line, toks, false);
+                try expectToolsStreamMatchesReply(reading, allocator, line, toks, false);
+            }
+
+            // 2. reasoning_effort = "low" (open thought hitting max_tokens — never closes).
+            const open_whole = try wholeReply(reading, allocator, line, true);
+            defer for (open_whole) |g| allocator.free(g);
+            try testing.expectEqualStrings(line, open_whole[0]);
+            try testing.expectEqualStrings("", open_whole[1]);
+
+            for ([_]usize{ 1, 3, 1000 }) |step| {
+                const toks = try tokensOf(allocator, line, &.{}, step);
+                defer allocator.free(toks);
+                try expectStreamMatchesReply(reading, allocator, line, toks, true);
+                try expectToolsStreamMatchesReply(reading, allocator, line, toks, true);
+            }
+
+            // 3. reasoning_effort = "low" (closed thought + content echoing the same mention).
+            const closed_raw = try std.mem.concat(allocator, u8, &.{ line, close_tok, line });
+            defer allocator.free(closed_raw);
+            const closed_whole = try wholeReply(reading, allocator, closed_raw, true);
+            defer for (closed_whole) |g| allocator.free(g);
+            try testing.expectEqualStrings(line, closed_whole[0]);
+            try testing.expectEqualStrings(line, closed_whole[1]);
+
+            const specials = [_][]const u8{close_tok};
+            for ([_]usize{ 1, 3, 1000 }) |step| {
+                const toks = try tokensOf(allocator, closed_raw, &specials, step);
+                defer allocator.free(toks);
+                try expectStreamMatchesReply(reading, allocator, closed_raw, toks, true);
+                try expectToolsStreamMatchesReply(reading, allocator, closed_raw, toks, true);
+            }
+        }
+
+        // 4. Negative cases: unpaired backticks and complete closed calls inside backticks still cut identically
+        //    on whole, plain stream, and gated tools stream.
+        const neg_cases = [_]struct { raw: []const u8, want: []const u8 }{
+            .{ .raw = "A `<｜DSML｜\nB", .want = "A `" },
+            .{ .raw = "A `<｜DSML｜", .want = "A `" },
+            .{
+                .raw = "A `<｜DSML｜tool_calls><｜DSML｜invoke name=\"x\"><｜DSML｜parameter name=\"k\" string=\"true\">v</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>` B",
+                .want = "A `",
+            },
+        };
+        for (neg_cases) |nc| {
+            const whole = try wholeReply(reading, allocator, nc.raw, false);
+            defer for (whole) |g| allocator.free(g);
+            try testing.expectEqualStrings(nc.want, whole[1]);
+            for ([_]usize{ 1, 3, 1000 }) |step| {
+                const toks = try tokensOf(allocator, nc.raw, &.{}, step);
+                defer allocator.free(toks);
+                try expectStreamMatchesReply(reading, allocator, nc.raw, toks, false);
+                try expectToolsStreamMatchesReply(reading, allocator, nc.raw, toks, false);
+            }
+        }
+    }
+    // Hermes `<tool_call>` unpaired / complete-call negative cases for non-call_token readings.
+    for ([_]reply_tags.Reading{ .dsml, .text, .token }) |reading| {
+        const hermes_neg = [_]struct { raw: []const u8, want: []const u8 }{
+            .{ .raw = "A `<tool_call>{\"name\":\"foo\",\"arguments\":{}}", .want = "A `" },
+            .{ .raw = "A `<tool_call>\nB", .want = "A `" },
+            .{ .raw = "A ```\n<tool_call>\n```", .want = "A ```" },
+            .{ .raw = "A `<tool_call>{\"name\":\"foo\",\"arguments\":{}}</tool_call>` B", .want = "A `" },
+            .{ .raw = "A `<tool_call>` B\n<tool_call>{\"name\":\"x\"}", .want = "A `<tool_call>` B" },
+        };
+        for (hermes_neg) |nc| {
+            const whole = try wholeReply(reading, allocator, nc.raw, false);
+            defer for (whole) |g| allocator.free(g);
+            try testing.expectEqualStrings(nc.want, whole[1]);
+            for ([_]usize{ 1, 3, 1000 }) |step| {
+                const toks = try tokensOf(allocator, nc.raw, &.{}, step);
+                defer allocator.free(toks);
+                try expectStreamMatchesReply(reading, allocator, nc.raw, toks, false);
+                try expectToolsStreamMatchesReply(reading, allocator, nc.raw, toks, false);
+            }
+        }
     }
 }

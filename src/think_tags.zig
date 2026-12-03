@@ -478,11 +478,19 @@ pub const MarkupCut = struct {
     pub fn sendable(self: *MarkupCut, reading: Reading, unsent: []const u8) usize {
         if (!self.on) return unsent.len;
         if (self.cut) return 0;
-        if (tool_reading.markupStartStreaming(reading, unsent)) |at| {
-            self.cut = true;
-            return std.mem.trimEnd(u8, unsent[0..at], "\n\r\t ").len;
+        switch (tool_reading.markupScanStreaming(reading, unsent)) {
+            .cut => |at| {
+                self.cut = true;
+                return std.mem.trimEnd(u8, unsent[0..at], "\n\r\t ").len;
+            },
+            .wait => |at| return openCodeSpanStart(unsent[0..at]) orelse 0,
+            .none => {
+                if (markupPending(unsent)) return 0;
+                // Keep any open inline code span's opening backtick (or growing backtick run) in `unsent` so a
+                // subsequent opener token still sees its opening backtick.
+                return spanSettledLen(unsent);
+            },
         }
-        return if (markupPending(unsent)) 0 else unsent.len;
     }
 
     /// `sendable` for the text of a thought still open: the text before an opener goes and the rest waits for the
@@ -490,8 +498,11 @@ pub const MarkupCut = struct {
     pub fn thoughtSendable(self: *const MarkupCut, reading: Reading, unsent: []const u8) usize {
         if (!self.on) return unsent.len;
         // A code span the opener stands in waits with it: its backtick says the opener is quoted.
-        if (tool_reading.markupStartStreaming(reading, unsent)) |at| return std.mem.trimEnd(u8, unsent[0 .. openCodeSpanStart(unsent[0..at]) orelse at], "\n\r\t ").len;
-        return if (markupPending(unsent)) 0 else unsent.len;
+        switch (tool_reading.markupScanStreaming(reading, unsent)) {
+            .cut => |at| return std.mem.trimEnd(u8, unsent[0 .. openCodeSpanStart(unsent[0..at]) orelse at], "\n\r\t ").len,
+            .wait => |at| return openCodeSpanStart(unsent[0..at]) orelse 0,
+            .none => return if (markupPending(unsent)) 0 else spanSettledLen(unsent),
+        }
     }
 
     /// The close of the thought `buf` holds, not before the reply's end once a call opener cut it.
@@ -958,7 +969,8 @@ pub const SpanContext = struct {
 };
 
 fn openCodeSpanPad(reading: Reading, full_buf: []const u8, delivered: usize, out_pad: *[6]u8) []const u8 {
-    if (reading != .text or delivered == 0) return "";
+    _ = reading;
+    if (delivered == 0) return "";
     const line_start = if (std.mem.lastIndexOfScalar(u8, full_buf[0..delivered], '\n')) |nl| nl + 1 else 0;
     const prefix = full_buf[line_start..delivered];
     if (prefix.len == 0) return "";
