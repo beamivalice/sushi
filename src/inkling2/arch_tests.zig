@@ -7,4 +7,5 @@ pub const tests = .{};
 /// The MLX-free test files the host tier runs for this arch.
 pub const host_tests = .{
     @import("inkling2_config.zig"),
+    @import("inkling2_census.zig"),
 };

@@ -36,6 +36,9 @@ pub const Config = struct {
     eos_token_id: u32 = 0,
     has_vision: bool = false,
     has_mtp: bool = false,
+    /// ViT blocks of the vision tower, and layers of the MTP head; zero without one.
+    vision_layers: u32 = 0,
+    mtp_layers: u32 = 0,
     layer_kinds: [max_layers]LayerKind = @splat(.global),
 
     pub fn kind(c: *const Config, layer: u32) LayerKind {
@@ -131,8 +134,16 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
 
     c.eos_token_id = try uint(u32, root, "eos_token_id");
     if (c.eos_token_id >= c.vocab_size) return refuse("eos_token_id {d} of vocab_size {d}", .{ c.eos_token_id, c.vocab_size });
-    c.has_vision = field(root, "vision_config") != null;
-    c.has_mtp = field(root, "mtp_config") != null;
+    if (field(root, "vision_config")) |v| {
+        if (v != .object) return refuse("vision_config is not an object", .{});
+        c.has_vision = true;
+        c.vision_layers = try uint(u32, v.object, "num_hidden_layers");
+    }
+    if (field(root, "mtp_config")) |m| {
+        if (m != .object) return refuse("mtp_config is not an object", .{});
+        c.has_mtp = true;
+        c.mtp_layers = try uint(u32, m.object, "num_hidden_layers");
+    }
 
     // The release's own block (NVIDIA modelopt, NVFP4 experts); a Sushi pack names its experts in `expert_quant`.
     if (field(root, "quantization_config")) |q| {
@@ -235,6 +246,8 @@ test "inkling2 config: the 48-layer Small release parses to its exact geometry" 
     try testing.expectEqual(@as(f32, 8.0), c.route_scale);
     try testing.expectEqual(@as(u32, 200006), c.eos_token_id);
     try testing.expect(c.has_vision and c.has_mtp);
+    try testing.expectEqual(@as(u32, 23), c.vision_layers);
+    try testing.expectEqual(@as(u32, 5), c.mtp_layers);
     // 40 sliding layers and 8 global ones, the last of every six.
     try testing.expectEqual(@as(u32, 8), c.globalLayers());
     for (0..48) |l| try testing.expectEqual(if (l % 6 == 5) LayerKind.global else LayerKind.sliding, c.kind(@intCast(l)));
