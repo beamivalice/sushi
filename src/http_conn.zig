@@ -1079,11 +1079,12 @@ const ChunkDecoder = struct {
             const b = input[i];
             i += 1;
             if (d.state != .data_end) d.line_raw += 1;
-            // A CR only right before its LF: a skipped byte would count toward no cap.
-            if (d.cr and b != '\n') return error.BadChunk;
+            // CRLF only (RFC 9112 §7.1): CR must be followed by LF, and LF must follow CR.
+            const had_cr = d.cr;
+            d.cr = b == '\r';
+            if (had_cr and b != '\n') return error.BadChunk;
             // Charge trailer bytes as they arrive so an unterminated trailer line cannot bypass the framing budget.
             if (d.state == .trailer) try budget.take(0, 1);
-            d.cr = b == '\r';
             if (d.cr) continue;
             if (b != '\n') {
                 switch (d.state) {
@@ -1097,6 +1098,7 @@ const ChunkDecoder = struct {
                 }
                 continue;
             }
+            if (!had_cr) return error.BadChunk;
             switch (d.state) {
                 .size => {
                     const text = d.line[0..d.line_len];
@@ -3222,5 +3224,29 @@ test "M-48: readHeadWithin parses headers with zero heap allocation and defers b
         try t.expect(body_out == .request);
         defer t.allocator.free(body_out.request.buf);
         try t.expectEqualStrings(case.body, body_out.request.buf[body_out.request.header_end..body_out.request.end]);
+    }
+}
+
+test "ChunkDecoder rejects bare LF in Transfer-Encoding: chunked (RFC 9112 §7.1)" {
+    const t = std.testing;
+    // Bare LF on size line, chunk-data terminator, or final trailer terminator must all be refused (400).
+    for ([_][]const u8{
+        chunked_head ++ "5\nhello\n0\n\n",
+        chunked_head ++ "5\r\nhello\n0\r\n\r\n",
+        chunked_head ++ "5\r\nhello\r\n0\r\n\n",
+        chunked_head ++ "5\r\nhello\r\n0\r\nX-Trail: 1\n\r\n",
+    }) |wire| {
+        const sv = try widePair();
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+
+        _ = std.c.send(sv[1], wire.ptr, wire.len, 0);
+        _ = std.c.shutdown(sv[1], std.c.SHUT.WR);
+
+        const out = try readRequestWithin(t.allocator, &conn, 1000);
+        if (out == .request) t.allocator.free(out.request.buf);
+        try t.expectEqual(std.meta.Tag(ReadOutcome).refused, std.meta.activeTag(out));
     }
 }

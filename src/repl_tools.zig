@@ -306,13 +306,13 @@ fn pastTagEnd(html: []const u8, lt: usize) usize {
 }
 
 const named_entities = [_]struct { []const u8, []const u8 }{
-    .{ "amp", "&" },            .{ "lt", "<" },             .{ "gt", ">" },             .{ "quot", "\"" },
-    .{ "apos", "'" },           .{ "nbsp", " " },           .{ "mdash", "\u{2014}" },   .{ "ndash", "\u{2013}" },
-    .{ "hellip", "\u{2026}" },  .{ "rsquo", "\u{2019}" },   .{ "lsquo", "\u{2018}" },   .{ "rdquo", "\u{201D}" },
-    .{ "ldquo", "\u{201C}" },   .{ "laquo", "\u{00AB}" },   .{ "raquo", "\u{00BB}" },   .{ "middot", "\u{00B7}" },
-    .{ "bull", "\u{2022}" },    .{ "copy", "\u{00A9}" },    .{ "reg", "\u{00AE}" },     .{ "trade", "\u{2122}" },
-    .{ "times", "\u{00D7}" },   .{ "eacute", "\u{00E9}" },  .{ "egrave", "\u{00E8}" },  .{ "aacute", "\u{00E1}" },
-    .{ "uuml", "\u{00FC}" },    .{ "ouml", "\u{00F6}" },    .{ "auml", "\u{00E4}" },    .{ "rarr", "\u{2192}" },
+    .{ "amp", "&" },           .{ "lt", "<" },            .{ "gt", ">" },            .{ "quot", "\"" },
+    .{ "apos", "'" },          .{ "nbsp", " " },          .{ "mdash", "\u{2014}" },  .{ "ndash", "\u{2013}" },
+    .{ "hellip", "\u{2026}" }, .{ "rsquo", "\u{2019}" },  .{ "lsquo", "\u{2018}" },  .{ "rdquo", "\u{201D}" },
+    .{ "ldquo", "\u{201C}" },  .{ "laquo", "\u{00AB}" },  .{ "raquo", "\u{00BB}" },  .{ "middot", "\u{00B7}" },
+    .{ "bull", "\u{2022}" },   .{ "copy", "\u{00A9}" },   .{ "reg", "\u{00AE}" },    .{ "trade", "\u{2122}" },
+    .{ "times", "\u{00D7}" },  .{ "eacute", "\u{00E9}" }, .{ "egrave", "\u{00E8}" }, .{ "aacute", "\u{00E1}" },
+    .{ "uuml", "\u{00FC}" },   .{ "ouml", "\u{00F6}" },   .{ "auml", "\u{00E4}" },   .{ "rarr", "\u{2192}" },
 };
 
 const Entity = struct { bytes: [4]u8, len: u3, consumed: usize };
@@ -1271,10 +1271,28 @@ fn fetchUrl(ctx: Context, url: []const u8) !Output {
     return textOut(a, "URL: {s}\nHTTP {d}{s}\n\n{s}", .{ page.url, page.status, status_note, text });
 }
 
+/// Returns the largest index `<= @min(slice.len, max_len)` that does not split
+/// a multi-byte UTF-8 codepoint.
+fn utf8Floor(slice: []const u8, max_len: usize) usize {
+    const cut = @min(slice.len, max_len);
+    if (cut == 0) return 0;
+    var start = cut - 1;
+    var cont: usize = 0;
+    while (start > 0 and cont < 3 and (slice[start] & 0xC0) == 0x80) : (cont += 1) {
+        start -= 1;
+    }
+    const lead = slice[start];
+    if (lead < 0x80) {
+        return if (start == cut - 1) cut else start + 1;
+    }
+    const seq_len = std.unicode.utf8ByteSequenceLength(lead) catch return start;
+    if (cut - start >= seq_len) return start + seq_len;
+    return start;
+}
+
 fn plainText(allocator: std.mem.Allocator, body: []const u8, max: usize) ![]u8 {
     if (body.len <= max) return allocator.dupe(u8, body);
-    var cut = max;
-    while (cut > 0 and body[cut] & 0xC0 == 0x80) cut -= 1;
+    const cut = utf8Floor(body, max);
     return std.mem.concat(allocator, u8, &.{ body[0..cut], "\n[truncated]" });
 }
 
@@ -1304,8 +1322,10 @@ fn readFile(ctx: Context, path: []const u8) !Output {
         const hint: []const u8 = if (imageMime(data) != null) "; use view_image" else "";
         return textOut(a, "error: {s} is not a text file{s}", .{ path, hint });
     }
-    if (st.size > max_read_bytes)
-        return textOut(a, "{s}\n[truncated: showing the first {d} bytes of {d}]", .{ data, max_read_bytes, st.size });
+    if (st.size > max_read_bytes) {
+        const safe = data[0..utf8Floor(data, max_read_bytes)];
+        return textOut(a, "{s}\n[truncated: showing the first {d} bytes of {d}]", .{ safe, safe.len, st.size });
+    }
     return .{ .text = try a.dupe(u8, data) };
 }
 
@@ -1409,7 +1429,7 @@ fn searchFiles(ctx: Context, pattern: []const u8, path: []const u8) !Output {
                 };
             }
             if (!hit) continue;
-            const shown = line[0..@min(line.len, 200)];
+            const shown = if (line.len > 200) line[0..utf8Floor(line, 200)] else line;
             if (prefix.len > 0) try out.print(a, "{s}/", .{prefix});
             try out.print(a, "{s}:{d}: {s}\n", .{ entry.path, line_no, shown });
             hits += 1;
@@ -2828,4 +2848,54 @@ test "M-09: changeRoot and loadUserImage refuse tilde paths when HOME is unset i
             else => return error.TestExpectedRefusal,
         }
     }
+}
+
+test "utf8Floor, search_files, and read_file keep UTF-8 truncation aligned to codepoint boundaries" {
+    // Unit checks on utf8Floor for 1-, 2-, 3-, and 4-byte codepoints.
+    try std.testing.expectEqual(@as(usize, 0), utf8Floor("あ", 0));
+    try std.testing.expectEqual(@as(usize, 0), utf8Floor("あ", 1));
+    try std.testing.expectEqual(@as(usize, 0), utf8Floor("あ", 2));
+    try std.testing.expectEqual(@as(usize, 3), utf8Floor("あ", 3));
+    try std.testing.expectEqual(@as(usize, 3), utf8Floor("ああ", 4));
+    try std.testing.expectEqual(@as(usize, 3), utf8Floor("ああ", 5));
+    try std.testing.expectEqual(@as(usize, 6), utf8Floor("ああ", 6));
+    try std.testing.expectEqual(@as(usize, 0), utf8Floor("\xe3\x81", 2));
+    try std.testing.expectEqual(@as(usize, 1), utf8Floor("a\xf0\x9f\x98", 4));
+    try std.testing.expectEqual(@as(usize, 5), utf8Floor("a\xf0\x9f\x98\x80", 5));
+
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. search_files truncates lines at byte 200: 70x "あ" (210 bytes) splits char #67 if not floored.
+    var long_line = std.ArrayList(u8).empty;
+    defer long_line.deinit(a);
+    for (0..70) |_| try long_line.appendSlice(a, "あ");
+    try long_line.append(a, '\n');
+    try tmp.dir.writeFile(io, .{ .sub_path = "utf8_line.txt", .data = long_line.items });
+
+    // 2. read_file truncates at max_read_bytes (262144): 262144 % 3 == 1 splits mid-codepoint if not floored.
+    var big = try a.alloc(u8, max_read_bytes + 2);
+    defer a.free(big);
+    var pos: usize = 0;
+    while (pos + 3 <= big.len) : (pos += 3) @memcpy(big[pos..][0..3], "あ");
+    while (pos < big.len) : (pos += 1) big[pos] = 'x';
+    try tmp.dir.writeFile(io, .{ .sub_path = "utf8_big.txt", .data = big });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    root_buf[root_len] = 0;
+    const root_z: [:0]const u8 = root_buf[0..root_len :0];
+    const ctx: Context = .{ .allocator = a, .io = io, .root = root_z, .vision = false };
+
+    const s_out = try run(ctx, "search_files", "{\"pattern\":\"あ\"}");
+    defer s_out.deinit(a);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(s_out.text));
+    try std.testing.expect(std.mem.indexOf(u8, s_out.text, "utf8_line.txt:1: ") != null);
+
+    const r_out = try run(ctx, "read_file", "{\"path\":\"utf8_big.txt\"}");
+    defer r_out.deinit(a);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(r_out.text));
+    try std.testing.expect(std.mem.indexOf(u8, r_out.text, "[truncated: showing the first 262143 bytes of 262146]") != null);
 }

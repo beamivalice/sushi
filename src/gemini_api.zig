@@ -167,11 +167,19 @@ fn prepareGeminiPrompt(
     if (out.req.tools_json != null) {
         out.has_tools = out.req.tool_choice != .none;
         out.tool_choice_instruction = try out.req.tool_choice.instruction(allocator);
-        if (tool_calls_mod.toolChoiceNamesUndeclared(allocator, out.req.tool_choice, out.req.tools_json)) {
+    }
+    switch (tool_calls_mod.validateToolChoice(allocator, out.req.tool_choice, out.has_tools, out.req.tools_json)) {
+        .none => {},
+        .no_tools_declared => {
+            log.warn("POST {s} -> 400 (tool_choice forces a tool with no tools declared)\n", .{route});
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_arm.TOOL_CHOICE_REQUIRES_TOOLS, 400);
+            return false;
+        },
+        .undeclared_name => {
             log.warn("POST {s} -> 400 (tool_choice names an undeclared tool)\n", .{route});
             try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_arm.TOOL_CHOICE_UNDECLARED, 400);
             return false;
-        }
+        },
     }
 
     // Resolve thinkingConfig (`thinkingLevel` + `thinkingBudget`) against the served effort table.
@@ -1808,5 +1816,33 @@ test "gemini_api: D2-02 alt=json_array streams incrementally via chunked encodin
         try testing.expectEqual(@as(?anyerror, null), hstate.err);
         try testing.expect(driver.saw_cancel.load(.acquire));
         try testing.expect(conn.peer_gone);
+    }
+}
+
+test "gemini_api rejects toolConfig mode=ANY with no tools declared" {
+    var f: GeminiFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    // mode=ANY with no tools field -> 400 Bad Request (no_tools_declared).
+    {
+        const body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\"}}}";
+        const raw = try f.runRequest("/v1beta/models/org/local-model:countTokens", body, .count_tokens, null);
+        defer testing.allocator.free(raw);
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 Bad Request\r\n"));
+    }
+    // mode=ANY with empty functionDeclarations -> 400 Bad Request.
+    {
+        const body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"tools\":[{\"functionDeclarations\":[]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\"}}}";
+        const raw = try f.runRequest("/v1beta/models/org/local-model:countTokens", body, .count_tokens, null);
+        defer testing.allocator.free(raw);
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 Bad Request\r\n"));
+    }
+    // mode=ANY with single allowedFunctionNames and no tools -> 400 Bad Request (undeclared_name).
+    {
+        const body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\",\"allowedFunctionNames\":[\"missing_fn\"]}}}";
+        const raw = try f.runRequest("/v1beta/models/org/local-model:countTokens", body, .count_tokens, null);
+        defer testing.allocator.free(raw);
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 Bad Request\r\n"));
     }
 }

@@ -580,7 +580,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (!cur || !isDirty(cur)) return true;
     const n = dirtyKeys(cur).length;
     const ok = await confirmAction({ title: `Discard unsaved changes to ${cur}?`, body: `${n} unsaved change${n === 1 ? "" : "s"} will be lost.`, confirm: "Discard", cancel: "Keep editing" });
-    if (ok) Object.assign(per(cur), { texts: {}, errors: {} });
+    if (ok) {
+      Object.assign(per(cur), { texts: {}, errors: {}, refused: {}, badInput: {}, saveError: "" });
+      if (A.form?.id === cur) for (const S of A.form.sets.values()) S.control.node.removeAttribute?.("aria-invalid");
+    }
     return ok;
   }
   async function trySelect(id) {
@@ -779,6 +782,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       paint();
       return { node: h("div", { class: "slide" }, toggle, range, read), get: () => cur, set: (v) => { cur = v; paint(); }, focused: () => document.activeElement === toggle || document.activeElement === range,
         def: () => {},
+        bounds: (sp) => { range.max = String(sp.max); },
         lock: (on, flag) => { toggle.disabled = on; range.disabled = on; if (on && flag !== undefined) { toggle.checked = Number(flag) > 0; range.hidden = !(Number(flag) > 0); range.value = flag; setText(read, Number(flag) > 0 ? flagShown(spec, flag) : "Off"); } else paint(); } };
     }
     const choice = spec.type === "choice", step = STEP_KEYS[key];
@@ -788,6 +792,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const extra = h("option", { value: "\0" });
     return { node, get: () => node.value, badInput: () => !!node.validity?.badInput, focused: () => document.activeElement === node,
       def: (t) => { if (choice) setText(node.options[0], t); else if (node.placeholder !== t) node.placeholder = t; },
+      bounds: (sp) => { if (step) { node.min = String(sp.min); node.max = String(sp.max); } },
       set: (v) => { if (choice && v && ![...node.options].some((o) => o.value === v)) node.append(h("option", { value: v, text: `${v} (not valid)`, disabled: true })); node.value = v; },
       lock: (on, flag) => {
         node.disabled = on;
@@ -800,6 +805,14 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       },
       allow: (list) => { if (choice) for (const o of node.options) if (o.value && o.value !== "\0") { const ok = !list || list.includes(o.value), t = choiceLabel(key, o.value) + (ok ? "" : " (not for this model)"); o.disabled = !ok; if (o.textContent !== t) o.textContent = t; } } };
   }
+  function validateSet(F, S, m) {
+    const key = S.spec.name, P = per(F.id);
+    if (!(key in P.texts)) return;
+    const text = P.texts[key], badIn = !!P.badInput[key];
+    const problem = S.spec.type === "choice" || S.spec.type === "bool" ? null : (badIn ? adminProblem(S.spec, "x") : adminProblem(S.spec, text));
+    P.errors[key] = problem ? (!badIn && Number(text) > m.limits?.[key]?.max ? m.limits[key].why || `This model's maximum is ${S.spec.max}.` : problem) : "";
+    if (S.control.node.tagName === "INPUT") S.control.node.setAttribute("aria-invalid", String(!!P.errors[key]));
+  }
   function makeSet(F, spec) {
     const key = spec.name, S = { spec, ...setRow(key, KEY[key][0], null, KEY[key][3], keyTerm(key)) };
     const onChange = () => {
@@ -807,9 +820,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       P.texts[key] = text;
       P.badInput[key] = badIn;
       adminEdited(P, key);
-      const problem = spec.type === "choice" || spec.type === "bool" ? null : (badIn ? adminProblem(spec, "x") : adminProblem(spec, text));
-      P.errors[key] = problem ? (Number(text) > m.limits?.[key]?.max ? m.limits[key].why || `This model's maximum is ${spec.max}.` : problem) : "";
-      if (S.control.node.tagName === "INPUT") S.control.node.setAttribute("aria-invalid", String(!!P.errors[key]));
+      validateSet(F, S, m);
       patchDetail(m);
     };
     S.control = control(spec, onChange);
@@ -831,7 +842,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     S.control.lock(locked || !!why || fixed, locked ? s.flag ?? "" : fixed && !fixedSaved ? String(lim.max) : undefined);
     S.control.allow?.(lim?.choices);
     S.control.def(defaultLabel(m, S.spec));
-    if (!locked && (!fixed || fixedSaved) && !(key in P.texts) && !S.control.focused()) { const want = adminFileText(s.file); if (S.control.get() !== want) S.control.set(want); }
+    if (!locked && (!fixed || fixedSaved) && !(key in P.texts) && !S.control.focused()) { const want = adminFileText(s.file); if (S.control.get() !== want || S.control.badInput?.()) S.control.set(want); }
     setText(S.help, locked ? (key === "yarn_factor" ? "The --config-overrides launch flag sets the RoPE or the window, and outranks this setting. Start sushi without it to change it here." : flagHelp(key, s.flag)) : why || (fixed && lim ? lim.why ?? "" : "") || KEY[key][1]);
     setHidden(S.remove, locked || (!why && !fixed) || s.file == null);
     const text = S.control.get(), saved = adminFileText(s.file), parsed = adminControlValue(S.spec, text, P.badInput[key]);
@@ -874,7 +885,15 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   }
   function buildRows(F, m) {
     const specs = F.specs = specsOf(m), P = per(F.id);
-    F.sets = new Map(specs.map((spec) => [spec.name, F.sets.get(spec.name) ?? makeSet(F, spec)]));
+    F.sets = new Map(specs.map((spec) => {
+      const prev = F.sets.get(spec.name);
+      if (prev) {
+        prev.spec = spec;
+        prev.control.bounds?.(spec);
+        return [spec.name, prev];
+      }
+      return [spec.name, makeSet(F, spec)];
+    }));
     const contextRows = CONTEXT_KEYS.filter((k) => F.sets.has(k)).map((k) => F.sets.get(k).row);
     const contextGroup = contextRows.length ? [h("div", { class: "grp", "data-group": "context" }, h("h4", { text: "Context & KV cache" }), ...contextRows)] : [];
     F.moreList = specs.filter((s) => !CONTEXT_KEYS.includes(s.name) && !COMMON.includes(s.name) && !GROUP_OF[s.name]);
@@ -883,7 +902,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const groups = [...new Set(specs.filter((s) => GROUP_OF[s.name]).map((s) => GROUP_OF[s.name]))].map((name) =>
       h("div", { class: "grp", "data-group": name === "Looped reasoning" ? "loop" : null }, h("h4", { text: name }), ...specs.filter((s) => GROUP_OF[s.name] === name).map((s) => F.sets.get(s.name).row)));
     F.rows.replaceChildren(...contextGroup, ...specs.filter((s) => COMMON.includes(s.name)).map((s) => F.sets.get(s.name).row), ...(F.more ? [F.more] : []), ...groups);
-    for (const S of F.sets.values()) if (S.spec.name in P.texts) S.control.set(P.texts[S.spec.name]);
+    for (const S of F.sets.values()) if (S.spec.name in P.texts) {
+      if (!(S.control.focused() && S.control.badInput?.())) S.control.set(P.texts[S.spec.name]);
+      validateSet(F, S, m);
+    }
   }
   function patchDetail(m) {
     const F = A.form;
@@ -914,7 +936,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     F.pick = up?.repo;
     setHidden(F.update, !up);
     if (up) setText(F.updateText, `A newer version of this model (${up.latest}) is available; you have ${up.current}.`);
-    const sig = specsOf(m).map((s) => `${s.name}${s.max}`).join();
+    const sig = specsOf(m).map((s) => `${s.name}:${s.min}:${s.max}`).join();
     if (F.sig !== sig) { F.sig = sig; buildRows(F, m); }
     for (const k of Object.keys(P.texts)) { const S = F.sets.get(k); if (S && !P.errors[k] && P.texts[k] === adminFileText(m.settings[k]?.file)) delete P.texts[k]; }
     for (const S of F.sets.values()) patchSet(F, S, m);

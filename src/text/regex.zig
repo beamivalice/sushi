@@ -516,17 +516,17 @@ const Parser = struct {
             switch (c) {
                 '*' => {
                     _ = self.next();
-                    self.consumeLazyOrPossessive();
+                    try self.consumeLazyOrPossessive();
                     return try self.b.star(atom);
                 },
                 '+' => {
                     _ = self.next();
-                    self.consumeLazyOrPossessive();
+                    try self.consumeLazyOrPossessive();
                     return try self.b.plus(atom);
                 },
                 '?' => {
                     _ = self.next();
-                    self.consumeLazyOrPossessive();
+                    try self.consumeLazyOrPossessive();
                     return try self.b.opt(atom);
                 },
                 '{' => return try self.parseCounted(atom, atom_start, atom_end, depth),
@@ -536,10 +536,13 @@ const Parser = struct {
         return atom;
     }
 
-    fn consumeLazyOrPossessive(self: *Parser) void {
-        // Greedy/lazy makes no difference for membership; just accept and ignore.
-        if (self.peek()) |c| if (c == '?' or c == '+') {
-            _ = self.next();
+    fn consumeLazyOrPossessive(self: *Parser) Error!void {
+        // Greedy/lazy makes no difference for membership; possessive quantifiers
+        // suppress backtracking and change language membership, so reject them.
+        if (self.peek()) |c| switch (c) {
+            '?' => _ = self.next(),
+            '+' => return error.UnsupportedConstruct,
+            else => {},
         };
     }
 
@@ -572,7 +575,7 @@ const Parser = struct {
             m = if (m_str.len == 0) null else (std.fmt.parseInt(u32, m_str, 10) catch return error.InvalidPattern);
         }
         if (self.next() != '}') return error.InvalidPattern;
-        self.consumeLazyOrPossessive();
+        try self.consumeLazyOrPossessive();
         if (n > max_repeat or (m orelse 0) > max_repeat) return error.InvalidPattern;
 
         // Build n required copies (the first one is the already-parsed atom).
@@ -626,6 +629,18 @@ const Parser = struct {
             '\\' => return try self.parseEscapeFrag(),
             ')', '|', '*', '+', '?', '{', '}' => return error.InvalidPattern,
             else => {
+                if (c >= 0x80) {
+                    const seq_len = std.unicode.utf8ByteSequenceLength(c) catch return error.InvalidPattern;
+                    if (self.pos - 1 + seq_len > self.src.len) return error.InvalidPattern;
+                    const seq = self.src[self.pos - 1 .. self.pos - 1 + seq_len];
+                    if (!std.unicode.utf8ValidateSlice(seq)) return error.InvalidPattern;
+                    self.pos += seq_len - 1;
+                    var frag = try self.b.lit(seq[0]);
+                    for (seq[1..]) |byte| {
+                        frag = try self.b.concat(frag, try self.b.lit(byte));
+                    }
+                    return frag;
+                }
                 return try self.b.lit(c);
             },
         }
@@ -779,6 +794,7 @@ const Parser = struct {
                 },
             };
         }
+        if (c >= 0x80) return error.UnsupportedConstruct;
         return .{ .kind = .single, .byte = c };
     }
 
@@ -1403,4 +1419,47 @@ test "single pattern state count and caller state limits are enforced (M-88)" {
     try testing.expectError(error.InvalidPattern, compileWithStateLimit(a, "a{100}", 100));
     const ok = try compileWithStateLimit(a, "a{10}", 64);
     try testing.expect(ok.states.len <= 64);
+}
+
+test "literal multi-byte UTF-8 atoms quantify as whole codepoints and [...] rejects non-ASCII" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 2-byte UTF-8 atom with '+': must repeat the entire sequence (0xC3 0xA9), not just 0xA9.
+    const nfa = try compile(a, "^[A-Z]\xc3\xa9+$");
+    try testing.expect(try match(a, nfa, "A\xc3\xa9"));
+    try testing.expect(try match(a, nfa, "A\xc3\xa9\xc3\xa9"));
+    try testing.expect(!try match(a, nfa, "A\xc3\xa9\xa9"));
+
+    // 3-byte UTF-8 atom with counted quantifier (exercises cloneAtom on multi-byte span).
+    const jp = try compile(a, "^あ{2,3}$");
+    try testing.expect(!try match(a, jp, "あ"));
+    try testing.expect(try match(a, jp, "ああ"));
+    try testing.expect(try match(a, jp, "あああ"));
+    try testing.expect(!try match(a, jp, "ああああ"));
+
+    // Invalid UTF-8 sequences in pattern must be rejected.
+    try testing.expectError(error.InvalidPattern, compile(a, "\xc3"));
+    try testing.expectError(error.InvalidPattern, compile(a, "\x80"));
+    try testing.expectError(error.InvalidPattern, compile(a, "\xc3\x28"));
+
+    // Literal non-ASCII inside [...] must return UnsupportedConstruct, matching [\u00e9].
+    try testing.expectError(error.UnsupportedConstruct, compile(a, "[\\u00e9]"));
+    try testing.expectError(error.UnsupportedConstruct, compile(a, "[\xc3\xa9]"));
+}
+
+test "possessive quantifiers return UnsupportedConstruct instead of degrading to greedy" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expectError(error.UnsupportedConstruct, compile(a, "a*+a"));
+    try testing.expectError(error.UnsupportedConstruct, compile(a, "a++"));
+    try testing.expectError(error.UnsupportedConstruct, compile(a, "a?+"));
+    try testing.expectError(error.UnsupportedConstruct, compile(a, "a{1,2}+"));
+
+    // Lazy quantifiers remain accepted.
+    const lazy = try compile(a, "a*?b+?c??d{1,2}?");
+    try testing.expect(try match(a, lazy, "abbd"));
 }
