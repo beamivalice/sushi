@@ -11,5 +11,12 @@ if [ ! -x .zig-toolchain/zig ]; then
   exit 1
 fi
 
+now_ms() {
+  perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%d\n", clock_gettime(CLOCK_MONOTONIC) * 1000'
+}
+
+start_ms="$(now_ms)"
 .zig-toolchain/zig build -Doptimize=ReleaseFast --prefix "$REPO_ROOT/zig-out" "$@"
-echo "Built $REPO_ROOT/zig-out/bin/sushi and $REPO_ROOT/zig-out/bin/sushibar"
+elapsed_cs=$(( ($(now_ms) - start_ms + 5) / 10 ))
+printf 'Built %s/zig-out/bin/sushi and %s/zig-out/bin/sushibar in %d.%02ds\n' \
+  "$REPO_ROOT" "$REPO_ROOT" $((elapsed_cs / 100)) $((elapsed_cs % 100))
