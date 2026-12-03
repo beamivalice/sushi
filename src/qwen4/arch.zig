@@ -193,17 +193,18 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
     for ([_]struct { []const u8, u64 }{
-        .{ "layers", config.num_hidden_layers },                                              .{ "hidden", config.hidden_size },
-        .{ "heads", config.num_attention_heads },                                             .{ "vocab", config.vocab_size },
-        .{ "experts", config.num_experts },                                                   .{ "expert width", config.moe_intermediate_size },
-        .{ "indexer budget", config.indexer_budget },                                         .{ "expert layout", @backingInt(config.expert_layout) },
-        .{ "codebook", @backingInt(config.expert_quant_codebook) },                           .{ "window", @backingInt(config.expert_quant_window) },
-        .{ "table", config.expert_quant_table orelse 0xff },                                  .{ "rate", config.expert_quant_rate.n },
-        .{ "rates", @truncate(config.expert_quant_rates orelse 0) },                          .{ "tile order", @backingInt(config.expert_tile_order) },
-        .{ "quant bits", config.quant_bits },                                                 .{ "quant group", config.quant_group_size },
-        .{ "trunk codebook", if (config.trunk_quant) |t| @backingInt(t.codebook) else 0xff }, .{ "mtp codebook", if (config.mtp_expert_quant) |m| @backingInt(m.codebook) else 0xff },
-        .{ "mtp window", if (config.mtp_expert_quant) |m| @backingInt(m.window) else 0xff },  .{ "mtp table", if (config.mtp_expert_quant) |m| m.table orelse 0xff else 0xff },
-        .{ "mtp rate", if (config.mtp_expert_quant) |m| m.rate.n else 0 },                    .{ "mtp tile order", if (config.mtp_expert_quant) |m| @backingInt(m.tile_order) else 0xff },
+        .{ "layers", config.num_hidden_layers },                                                     .{ "hidden", config.hidden_size },
+        .{ "heads", config.num_attention_heads },                                                    .{ "vocab", config.vocab_size },
+        .{ "experts", config.num_experts },                                                          .{ "expert width", config.moe_intermediate_size },
+        .{ "indexer budget", config.indexer_budget },                                                .{ "expert layout", @backingInt(config.expert_layout) },
+        .{ "codebook", @backingInt(config.expert_quant_codebook) },                                  .{ "window", @backingInt(config.expert_quant_window) },
+        .{ "table", config.expert_quant_table orelse 0xff },                                         .{ "rate", config.expert_quant_rate.n },
+        .{ "rates lo", @truncate(config.expert_quant_rates orelse 0) },                              .{ "rates hi", @truncate((config.expert_quant_rates orelse 0) >> 64) },
+        .{ "tile order", @backingInt(config.expert_tile_order) },                                    .{ "quant bits", config.quant_bits },
+        .{ "quant group", config.quant_group_size },                                                 .{ "trunk codebook", if (config.trunk_quant) |t| @backingInt(t.codebook) else 0xff },
+        .{ "mtp codebook", if (config.mtp_expert_quant) |m| @backingInt(m.codebook) else 0xff },     .{ "mtp window", if (config.mtp_expert_quant) |m| @backingInt(m.window) else 0xff },
+        .{ "mtp table", if (config.mtp_expert_quant) |m| m.table orelse 0xff else 0xff },            .{ "mtp rate", if (config.mtp_expert_quant) |m| m.rate.n else 0 },
+        .{ "mtp tile order", if (config.mtp_expert_quant) |m| @backingInt(m.tile_order) else 0xff },
     }) |f| d.addInt(f[0], f[1]);
     // The loop as the launch asked for it: the scope is read before `qwen4_loop_rt.loadForConfig` makes it active, and
     // reads the same once it is, so a stock and a looped load of one pack never share a manifest or a warm marker.
@@ -455,6 +456,24 @@ test "qwen4 coolerPipelineScope keys a looped load apart from stock before the l
     // Stock and looped warm markers follow their scopes apart.
     const kv = @import("../kv_quant.zig").KVQuantConfig.engine_default;
     try std.testing.expect(!std.mem.eql(u8, &trunkWarmMarker(keys[0], kv), &trunkWarmMarker(keys[1], kv)));
+}
+
+test "qwen4 coolerPipelineScope hashes both 64-bit halves of expert_quant_rates" {
+    var base: Config = .{ .model_type = "qwen4_exp", .num_hidden_layers = 4, .hidden_size = 256, .num_experts = 8 };
+    base.expert_quant_rates = 3;
+    const s0 = coolerPipelineScope(&base);
+
+    var high_bit = base;
+    high_bit.expert_quant_rates = (@as(u128, 1) << 70) | 3;
+    const s1 = coolerPipelineScope(&high_bit);
+
+    var other_high = base;
+    other_high.expert_quant_rates = (@as(u128, 1) << 96) | 3;
+    const s2 = coolerPipelineScope(&other_high);
+
+    try std.testing.expect(!std.mem.eql(u8, &s0, &s1));
+    try std.testing.expect(!std.mem.eql(u8, &s0, &s2));
+    try std.testing.expect(!std.mem.eql(u8, &s1, &s2));
 }
 
 test "a model stamped as qwen4 is dispatched to qwen4" {

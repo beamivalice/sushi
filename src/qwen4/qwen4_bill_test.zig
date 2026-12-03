@@ -3257,8 +3257,65 @@ test "qwen4_bill: loop off/T=1 is byte-exact unchanged; T=2 and T=3 monotonicall
     const cp_off = qb.ledgerTerms(&base_cfg, 8, 4096).?;
     const cp_t1 = qb.ledgerTerms(&t1_cfg, 8, 4096).?;
     const cp_t2 = qb.ledgerTerms(&t2_cfg, 8, 4096).?;
+    // `ssm_checkpoint_max == 0` means unlimited in the engine (`thinHeldCheckpoints` never drops), so it bills
+    // strictly more per token than a cap of 4; `ssm_checkpoint_stride == 0` disables checkpoints.
     launch_state.ssm_checkpoint_max = 0;
+    const unlim_t2 = qb.ledgerTerms(&t2_cfg, 8, 4096).?;
+    try t.expect(unlim_t2.per_token > cp_t2.per_token);
+    launch_state.ssm_checkpoint_stride = 0;
     const nocp_t2 = qb.ledgerTerms(&t2_cfg, 8, 4096).?;
     try t.expect(cp_t2.per_token > nocp_t2.per_token);
     try t.expectEqual(cp_off.per_token, cp_t1.per_token);
+}
+
+test "qwen4_bill: ssm_checkpoint_max=0 (unlimited) bills stride-scaled checkpoints instead of 0 and saturates huge dims" {
+    const t = std.testing;
+    const qb = @import("qwen4_bill.zig");
+    const tiers = TierGuard.pin(true, 0);
+    defer tiers.restore();
+    const saved_stride = launch_state.ssm_checkpoint_stride;
+    const saved_max = launch_state.ssm_checkpoint_max;
+    defer {
+        launch_state.ssm_checkpoint_stride = saved_stride;
+        launch_state.ssm_checkpoint_max = saved_max;
+    }
+
+    const cfg = fixtures.qwen4DeployedTestConfig();
+    launch_state.ssm_checkpoint_stride = 4096;
+    launch_state.ssm_checkpoint_max = 4;
+    const capped = qb.ledgerTerms(&cfg, 8, 4096).?;
+
+    launch_state.ssm_checkpoint_max = 0;
+    const unlimited = qb.ledgerTerms(&cfg, 8, 4096).?;
+
+    launch_state.ssm_checkpoint_stride = 0;
+    const disabled = qb.ledgerTerms(&cfg, 8, 4096).?;
+
+    const per_cp = cfg.ssmCheckpointBytes();
+    try t.expect(per_cp > 0);
+    // Disabled checkpoints bill zero points; unlimited bills 2 fixed points + per-token stride rate.
+    try t.expectEqual(@as(u64, 0), disabled.points);
+    try t.expectEqual(2 * per_cp + cfg.qsaRingBytes(), unlimited.points);
+    try t.expect(unlimited.per_token > capped.per_token);
+    try t.expect(unlimited.per_token > disabled.per_token);
+    // At long reach (beyond the capped 4 checkpoints), unlimited bills strictly more than capped
+    // and covers all retained prefill checkpoints plus a decode thought point.
+    const stride = bills_ledger.walkStride(&cfg, 4096, 4096);
+    try t.expect(stride > 0);
+    const reach: u64 = 131_072;
+    try t.expect(unlimited.at(reach) > capped.at(reach));
+    const expected_cp_bytes = (reach / stride + 2) * per_cp;
+    try t.expect(unlimited.at(reach) >= disabled.at(reach) + expected_cp_bytes);
+
+    // Overflow guard (L-19): extreme linear dims saturate cleanly without trapping.
+    var huge = cfg;
+    huge.full_attention_interval = 1; // bypass model.ssmCheckpointBytes; exercise qwen4_bill linear products directly
+    huge.linear_key_head_dim = 1 << 24;
+    huge.linear_value_head_dim = 1 << 24;
+    huge.linear_num_key_heads = 1 << 24;
+    huge.linear_num_value_heads = 1 << 24;
+    huge.linear_conv_kernel_dim = 1 << 20;
+    const sat = qb.ledgerTerms(&huge, 8, 4096).?;
+    try t.expect(sat.fixed > 0);
+    try t.expect(sat.per_token > 0);
 }

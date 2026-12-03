@@ -203,6 +203,8 @@ pub fn sampleGlmNode(raw: *anyopaque, row: usize) !u32 {
 pub fn sampledGlmDecisions(raw: *anyopaque, verified: *@import("glm5_dflash_model.zig").Verified, budget: usize, eos: []const u32) !void {
     const gen: *Generator = @ptrCast(@alignCast(raw));
     var context = GlmSampleContext{ .generator = gen, .logits = verified.logits };
+    const saved_draw = gen.sampling.draw;
+    errdefer gen.sampling.draw = saved_draw;
     _ = try @import("glm5_dflash_tree.zig").sampledTargets(verified.tokens[0..verified.count], verified.parents[0..verified.count], verified.targets[0..verified.count], budget, eos, &context, sampleGlmNode);
 }
 
@@ -320,13 +322,12 @@ pub fn glmPropose(self: *Generator, max_nodes: usize) !@import("glm5_dflash.zig"
     return @import("glm5_dflash.zig").proposeRound(self.dflash.?, &self.dflash_ctx.?, glm5_state.modelOf(self.xfm).?, glm5_state.requestOf(&self.ctx).?, self.next_token_id, max_nodes, self.max_tokens - self.completion_tokens, self.eos_token_ids, 4);
 }
 
-/// Decides (sampled requests draw along the visited path), commits and books a verified
-/// round, alone or as one group of a grouped tick.
-pub fn glmRoundEnd(self: *Generator, allocator: std.mem.Allocator, proposal: *const @import("glm5_dflash.zig").Proposal, layerwise: *@import("glm5_dflash_model.zig").Verified, draft_ns: u64, verify_ns: u64, lookup: bool) !DrafterStepResult {
-    const budget = self.max_tokens - self.completion_tokens;
-    const sampled = !sampler.isGreedyTemperature(self.sampling.temperature) and self.sampling.top_k != 1;
+/// Samples target decisions (when `sampled`), applies any thought-point round cut, and reconciles
+/// `self.sampling.draw` to the exact pre-cut committed prefix so seeded streams match serial decoding.
+fn resolveGlmRoundBudget(self: *Generator, layerwise: *@import("glm5_dflash_model.zig").Verified, budget: usize, sampled: bool, anchor_offset: usize) !usize {
+    const draw_before = self.sampling.draw;
+    errdefer self.sampling.draw = draw_before;
     if (sampled) try sampledGlmDecisions(self, layerwise, budget, self.eos_token_ids);
-    const request = glm5_state.requestOf(&self.ctx).?;
     // A round that carries the thought's closer ends on the pool position at or below it; the verified targets
     // already fix the path, so the cut commits a prefix of it with the same pending token.
     var round_budget = budget;
@@ -334,9 +335,28 @@ pub fn glmRoundEnd(self: *Generator, allocator: std.mem.Allocator, proposal: *co
         const full = try @import("glm5_dflash_tree.zig").accept(layerwise.tokens[0..layerwise.count], layerwise.parents[0..layerwise.count], layerwise.targets[0..layerwise.count], budget, self.eos_token_ids);
         var path: [16]u32 = undefined;
         for (full.rows[0..full.count], path[0..full.count]) |row, *t| t.* = layerwise.tokens[row];
-        if (self.thoughtRoundCut(path[0..full.count], request.offset)) |keep| round_budget = @min(budget, keep);
+        if (self.thoughtRoundCut(path[0..full.count], anchor_offset)) |keep| {
+            round_budget = @min(budget, keep);
+            if (sampled) {
+                const kept = try @import("glm5_dflash_tree.zig").accept(layerwise.tokens[0..layerwise.count], layerwise.parents[0..layerwise.count], layerwise.targets[0..layerwise.count], round_budget, self.eos_token_ids);
+                self.sampling.draw = draw_before +% @as(u64, if (kept.stopped) kept.count -| 1 else kept.count);
+            }
+        }
     }
+    return round_budget;
+}
+
+/// Decides (sampled requests draw along the visited path), commits and books a verified
+/// round, alone or as one group of a grouped tick.
+pub fn glmRoundEnd(self: *Generator, allocator: std.mem.Allocator, proposal: *const @import("glm5_dflash.zig").Proposal, layerwise: *@import("glm5_dflash_model.zig").Verified, draft_ns: u64, verify_ns: u64, lookup: bool) !DrafterStepResult {
+    const budget = self.max_tokens - self.completion_tokens;
+    const sampled = !sampler.isGreedyTemperature(self.sampling.temperature) and self.sampling.top_k != 1;
+    const draw_before = self.sampling.draw;
+    errdefer self.sampling.draw = draw_before;
+    const request = glm5_state.requestOf(&self.ctx).?;
+    const round_budget = try resolveGlmRoundBudget(self, layerwise, budget, sampled, request.offset);
     var round = try @import("glm5_dflash.zig").finishRound(self.timer.io, self.dflash.?, &self.dflash_ctx.?, glm5_state.modelOf(self.xfm).?, request, proposal, layerwise, round_budget, self.eos_token_ids);
+    if (sampled) self.sampling.draw = draw_before +% @as(u64, if (round.stopped) round.count -| 1 else round.count);
     round.draft_ns = draft_ns;
     round.verify_ns = verify_ns;
     if (!lookup and proposal.count > 1) self.dflash_state.calib.observeTree(&proposal.conf, &proposal.parents, proposal.count, round.rows[0..round.count]);
@@ -1066,4 +1086,80 @@ test "logNativeRoundStats tags the glm_round_ms line with req=N" {
     defer std.testing.allocator.free(logged);
     try std.testing.expect(std.mem.indexOf(u8, logged, "[spec-stats] glm_round_ms ") != null);
     try std.testing.expect(std.mem.endsWith(u8, logged, " req=42\n"));
+}
+
+test "GLM sampled decisions reconcile sampling.draw on thoughtRoundCut so seeded stream matches serial" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var xfm: Trunk = undefined;
+    xfm.s = s;
+    const base_sampling: SamplingParams = .{ .temperature = 1.0, .top_p = 1.0, .seed = 12345, .draw = 10 };
+
+    // 4 rows x 8 vocab: non-degenerate logits so each draw index yields distinct seeded tokens.
+    const raw_logits = [_]f32{
+        0.4, 0.7, 0.2, 0.9, 0.1, 0.6, 0.3, 0.5,
+        0.5, 0.2, 0.8, 0.3, 0.7, 0.1, 0.6, 0.4,
+        0.3, 0.6, 0.1, 0.5, 0.9, 0.2, 0.8, 0.7,
+        0.8, 0.1, 0.5, 0.2, 0.4, 0.9, 0.3, 0.6,
+    };
+    const logits = mlx.mlx_array_new_data(&raw_logits, &[_]c_int{ 1, 4, 8 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+
+    // Serial reference: sample rows 0..3 sequentially, incrementing draw by 1 per row.
+    var serial_tokens: [4]u32 = undefined;
+    var serial_sampling = base_sampling;
+    for (0..4) |row| {
+        var ops = @import("glm5_model.zig").Ops{ .s = s };
+        defer ops.deinit();
+        const row_logits = try ops.slice(logits, 1, @intCast(row), @intCast(row + 1));
+        const sampled = try sampler.sampleTokenLazy(row_logits, serial_sampling, s);
+        defer _ = mlx.mlx_array_free(sampled);
+        try mlx.check(mlx.mlx_array_eval(sampled));
+        var tok: i32 = 0;
+        try mlx.check(mlx.mlx_array_item_int32(&tok, sampled));
+        serial_tokens[row] = @intCast(tok);
+        serial_sampling.draw +%= 1;
+    }
+
+    // Build a 4-node linear draft tree where every draft matches serial: [anchor, s0, s1, s2].
+    // Set thought_point with closer = s1 (at path index 2) and anchor at pool boundary - 2 (e.g. 62, grid 4),
+    // so thoughtRoundCut keeps 2 tokens ([anchor, s0], ending at 64) and trims the 2 post-cut rows.
+    const anchor_tok: u32 = if (serial_tokens[1] == 0) 1 else 0;
+    var verified = @import("glm5_dflash_model.zig").Verified{
+        .allocator = testing.allocator,
+        .layers = &.{},
+        .captures = undefined,
+        .count = 4,
+        .offset = 62,
+        .logits = logits,
+    };
+    verified.tokens[0..4].* = .{ anchor_tok, serial_tokens[0], serial_tokens[1], serial_tokens[2] };
+    verified.parents[0..4].* = .{ -1, 0, 1, 2 };
+    verified.targets[0..4].* = .{ 99, 99, 99, 99 };
+
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    gen.sampling = base_sampling;
+    gen.eos_token_ids = &.{};
+    gen.thought_point = .{ .closer = serial_tokens[1], .grid = 4, .min_tokens = 1, .base = 0 };
+
+    const round_budget = try resolveGlmRoundBudget(&gen, &verified, 8, true, 62);
+    try testing.expectEqual(@as(usize, 2), round_budget);
+    // Serial consumed 2 draws for the 2 committed rows ([anchor, s0] -> pending s1), so draw must be 12 (not 14).
+    try testing.expectEqual(@as(u64, base_sampling.draw + 2), gen.sampling.draw);
+    const kept = try @import("glm5_dflash_tree.zig").accept(verified.tokens[0..4], verified.parents[0..4], verified.targets[0..4], round_budget, &.{});
+    try testing.expectEqual(@as(usize, 2), kept.count);
+    try testing.expectEqual(@as(?u32, serial_tokens[1]), kept.pending);
+
+    // The next draw after the cut round must produce the exact same token as serial row 2.
+    var next_ops = @import("glm5_model.zig").Ops{ .s = s };
+    defer next_ops.deinit();
+    const row2_logits = try next_ops.slice(logits, 1, 2, 3);
+    const next_sampled = try sampler.sampleTokenLazy(row2_logits, gen.sampling, s);
+    defer _ = mlx.mlx_array_free(next_sampled);
+    try mlx.check(mlx.mlx_array_eval(next_sampled));
+    var next_tok: i32 = 0;
+    try mlx.check(mlx.mlx_array_item_int32(&next_tok, next_sampled));
+    try testing.expectEqual(serial_tokens[2], @as(u32, @intCast(next_tok)));
 }

@@ -633,8 +633,8 @@ pub const wide_nax_header: [:0]const u8 = metal_def.NAX_HEADER ++ "\n" ++
 ;
 
 /// Apple M5 NAX wide prefill indexer scores (`IH=16`, 8 query rows × 64 keys per TG, 256 threads): double-buffered
-/// 5 KiB BF16 `kh` TG staging (`<= 8 KiB` for peak occupancy), single-part BF16 NAX `Q @ K^T` (7-bit mantissa — 16×
-/// finer than FP8 for top-k group selection), and zero-TG-memory register head reduction via 3 `simd_shuffle_xor`s.
+/// 10 KiB two-part BF16 (`kh` + `kl`) TG staging, two-part F32 NAX `Q @ K^T` (`ql·kh + qh·kl + qh·kh`, full f32
+/// exponent range and ~15-bit mantissa), and zero-TG-memory register head reduction via 3 `simd_shuffle_xor`s.
 pub const wide_score_nax_source: [:0]const u8 =
     \\using B4 = metal::vec<bfloat16_t, 4>;
     \\using F4 = metal::vec<float, 4>;
@@ -657,6 +657,7 @@ pub const wide_score_nax_source: [:0]const u8 =
     \\  return;
     \\}
     \\alignas(8) threadgroup bfloat16_t kh[2][KN * K_STR];
+    \\alignas(8) threadgroup bfloat16_t kl[2][KN * K_STR];
     \\float acc[2][16];
     \\#pragma clang loop unroll(full)
     \\for (int nn = 0; nn < 2; ++nn)
@@ -669,7 +670,13 @@ pub const wide_score_nax_source: [:0]const u8 =
     \\const device float* k_row = keys + size_t(key_valid ? key_idx : 0) * size_t(IHD) + size_t(c4);
     \\{
     \\  const F4 kv = key_valid ? *(const device F4*)k_row : F4(0.0f);
-    \\  *(threadgroup B4*)(kh[0] + kn * K_STR + c4) = B4(bfloat16_t(kv[0]), bfloat16_t(kv[1]), bfloat16_t(kv[2]), bfloat16_t(kv[3]));
+    \\  const B4 khi = B4(bfloat16_t(kv[0]), bfloat16_t(kv[1]), bfloat16_t(kv[2]), bfloat16_t(kv[3]));
+    \\  const B4 klo = B4(
+    \\    bfloat16_t(kv[0] - float(khi[0])), bfloat16_t(kv[1] - float(khi[1])),
+    \\    bfloat16_t(kv[2] - float(khi[2])), bfloat16_t(kv[3] - float(khi[3]))
+    \\  );
+    \\  *(threadgroup B4*)(kh[0] + kn * K_STR + c4) = khi;
+    \\  *(threadgroup B4*)(kl[0] + kn * K_STR + c4) = klo;
     \\}
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\const int r0 = int(sushi_nax_r(lane, 0)), c0 = int(sushi_nax_c(lane, 0));
@@ -686,7 +693,14 @@ pub const wide_score_nax_source: [:0]const u8 =
     \\      bfloat16_t(qa[0]), bfloat16_t(qa[1]), bfloat16_t(qa[2]), bfloat16_t(qa[3]),
     \\      bfloat16_t(qb[0]), bfloat16_t(qb[1]), bfloat16_t(qb[2]), bfloat16_t(qb[3])
     \\    };
+    \\    const bfloat16_t ql[8] = {
+    \\      bfloat16_t(qa[0] - float(qh[0])), bfloat16_t(qa[1] - float(qh[1])),
+    \\      bfloat16_t(qa[2] - float(qh[2])), bfloat16_t(qa[3] - float(qh[3])),
+    \\      bfloat16_t(qb[0] - float(qh[4])), bfloat16_t(qb[1] - float(qh[5])),
+    \\      bfloat16_t(qb[2] - float(qh[6])), bfloat16_t(qb[3] - float(qh[7]))
+    \\    };
     \\    const threadgroup bfloat16_t* kh_cur = kh[buf] + r0 * K_STR + c0;
+    \\    const threadgroup bfloat16_t* kl_cur = kl[buf] + r0 * K_STR + c0;
     \\    #pragma clang loop unroll(full)
     \\    for (int nn = 0; nn < 2; ++nn) {
     \\      const int boff = nn * 32 * K_STR;
@@ -698,11 +712,27 @@ pub const wide_score_nax_source: [:0]const u8 =
     \\        h0[0], h0[1], h0[2], h0[3], h1[0], h1[1], h1[2], h1[3],
     \\        h2[0], h2[1], h2[2], h2[3], h3[0], h3[1], h3[2], h3[3]
     \\      };
+    \\      const B4 l0v = *(const threadgroup B4*)(kl_cur + boff + 0 * K_STR);
+    \\      const B4 l1v = *(const threadgroup B4*)(kl_cur + boff + 8 * K_STR);
+    \\      const B4 l2v = *(const threadgroup B4*)(kl_cur + boff + 16 * K_STR);
+    \\      const B4 l3v = *(const threadgroup B4*)(kl_cur + boff + 24 * K_STR);
+    \\      const bfloat16_t bl[16] = {
+    \\        l0v[0], l0v[1], l0v[2], l0v[3], l1v[0], l1v[1], l1v[2], l1v[3],
+    \\        l2v[0], l2v[1], l2v[2], l2v[3], l3v[0], l3v[1], l3v[2], l3v[3]
+    \\      };
+    \\      hy4_idx_nax_mma_nt<32, 16>(acc[nn], ql, bh);
+    \\      hy4_idx_nax_mma_nt<32, 16>(acc[nn], qh, bl);
     \\      hy4_idx_nax_mma_nt<32, 16>(acc[nn], qh, bh);
     \\    }
     \\  }
     \\  if (has_next) {
-    \\    *(threadgroup B4*)(kh[buf ^ 1] + kn * K_STR + c4) = B4(bfloat16_t(nkv[0]), bfloat16_t(nkv[1]), bfloat16_t(nkv[2]), bfloat16_t(nkv[3]));
+    \\    const B4 nkhi = B4(bfloat16_t(nkv[0]), bfloat16_t(nkv[1]), bfloat16_t(nkv[2]), bfloat16_t(nkv[3]));
+    \\    const B4 nklo = B4(
+    \\      bfloat16_t(nkv[0] - float(nkhi[0])), bfloat16_t(nkv[1] - float(nkhi[1])),
+    \\      bfloat16_t(nkv[2] - float(nkhi[2])), bfloat16_t(nkv[3] - float(nkhi[3]))
+    \\    );
+    \\    *(threadgroup B4*)(kh[buf ^ 1] + kn * K_STR + c4) = nkhi;
+    \\    *(threadgroup B4*)(kl[buf ^ 1] + kn * K_STR + c4) = nklo;
     \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  }
     \\}
@@ -1048,7 +1078,7 @@ test "hy4 index: simdgroup_float8x8 wide prefill scores match wideScores to f32 
     }
 }
 
-test "hy4 index: NAX wide prefill scores match wideScores within BF16 tolerance across release and tail shapes" {
+test "hy4 index: NAX wide prefill scores match wideScores within two-part F32 tolerance across release and tail shapes" {
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const was = mlx.engine.enabled;
@@ -1106,7 +1136,7 @@ test "hy4 index: NAX wide prefill scores match wideScores within BF16 tolerance 
                 if (@abs(a) > peak) peak = @abs(a);
             }
         }
-        try testing.expect(max_err / peak < 1e-2);
+        try testing.expect(max_err / peak < 1e-4);
     }
 }
 

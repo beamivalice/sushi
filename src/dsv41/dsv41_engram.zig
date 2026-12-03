@@ -63,8 +63,9 @@ pub fn loadTokenMap(gpa: std.mem.Allocator, dir_path: []const u8, vocab: u32, co
         if (parsed.value.len != vocab) return error.EngramTokenMap;
         @memcpy(map, parsed.value);
         own = true;
-    } else |_| {
-        unpackTokenMap(map, v41_token_map) catch return error.EngramTokenMapMissing;
+    } else |err| switch (err) {
+        error.FileNotFound => unpackTokenMap(map, v41_token_map) catch return error.EngramTokenMapMissing,
+        else => return err,
     }
     var hi: u32 = 0;
     for (map) |v| hi = @max(hi, v);
@@ -160,6 +161,17 @@ test "dsv41 engram: a pack's own token map is read as a list and held to the con
     try testing.expectEqualSlices(u32, &.{ 0, 1, 1, 2 }, map);
     try testing.expectError(error.EngramTokenMap, loadTokenMap(testing.allocator, dir, 4, 4));
     try testing.expectError(error.EngramTokenMap, loadTokenMap(testing.allocator, dir, 5, 3));
+}
+
+test "dsv41 engram: loadTokenMap propagates non-FileNotFound read errors instead of falling back" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    // A directory at `engram_token_map.json` triggers `error.IsDir`, which must propagate even for V4.1 sizes.
+    try td.dir.createDir(io, "engram_token_map.json", .default_dir);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+    try testing.expectError(error.IsDir, loadTokenMap(testing.allocator, dir, 129280, 99092));
 }
 
 // Row reuse of the release's Engram hash over a token stream: `SUSHI_DSV41_ENGRAM_REUSE=<u32 tokens file>`, read as

@@ -207,7 +207,7 @@ const Hooks = struct {
         const m = xfm.arch_state.hy4flash.model orelse return false;
         if (!mlx.engine.isStream(m.s) or !mlx.streamIsGpu(m.s)) return false;
         if (m.quant.trunk == null or m.quant.expert == null) return false;
-        if (m.config.dfly.draft + 1 > @import("hy4_row.zig").max_rows) return false;
+        if (m.config.dfly.draft + 1 > @import("hy4_config.zig").verify_rows_max) return false;
         if (m.experts) |e| if (e.cache_bias > 0) return false;
         return true;
     }
@@ -309,4 +309,44 @@ test "hy4 drafter: finish keeps r.verify intact on rollback failure so abort dro
     try testing.expectEqual(@as(usize, 0), req.pos);
     try testing.expectEqual(@as(usize, 0), kv.step);
     try testing.expect(!req.marked);
+}
+
+test "hy4 drafter: widthExact enforces hy4_config.verify_rows_max (8) and rejects draft=8..15" {
+    const testing = @import("std").testing;
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = mlx.engine.stream();
+    const testTrunk = @import("../test_support.zig").testTrunk;
+    const hy4_model = @import("hy4_model.zig");
+    const hy4_config = @import("hy4_config.zig");
+    const exl3 = @import("sushi_exl3");
+
+    const dec: exl3.format.Decode = .mul1;
+    var m = hy4_model.Model{
+        .gpa = testing.allocator,
+        .config = .{ .layers = 0, .window = 4 },
+        .s = es,
+        .quant = .{ .trunk = dec, .expert = dec },
+        .embed = mlx.mlx_array_new(),
+        .lm_head = mlx.mlx_array_new(),
+        .final_norm = mlx.mlx_array_new(),
+        .head_mix = .{ .fn_ = mlx.mlx_array_new(), .base = mlx.mlx_array_new(), .scale = mlx.mlx_array_new() },
+    };
+    var xfm = testTrunk("hy_v4_flash");
+    xfm.s = es;
+    xfm.arch_state.hy4flash.model = &m;
+    defer xfm.arch_state.hy4flash.model = null;
+
+    // draft + 1 <= verify_rows_max (8) -> draft 0..7 accepted.
+    for (0..hy4_config.verify_rows_max) |d| {
+        m.config.dfly.draft = @intCast(d);
+        try testing.expect(Hooks.widthExact(&xfm));
+    }
+    // draft = 8..15 (draft + 1 = 9..16 <= hy4_row.max_rows but > verify_rows_max) must be rejected.
+    for (hy4_config.verify_rows_max..@as(u32, @intCast(@import("hy4_row.zig").max_rows))) |d| {
+        m.config.dfly.draft = @intCast(d);
+        try testing.expect(!Hooks.widthExact(&xfm));
+    }
 }
