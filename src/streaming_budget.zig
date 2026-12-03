@@ -449,6 +449,16 @@ pub const RamDefault = struct {
     bound_by: []const u8,
 };
 
+fn stepDownByFree(d: RamDefault, limits: bills_machine.BudgetLimits, preflight: NeedPlanner) RamDefault {
+    const free = limits.free orelse return d;
+    if (d.bytes == 0) return d;
+    const need = preflight.needAt(d.bytes) orelse return d;
+    if (need <= free) return d;
+    const fits = streamedBudgetThatFitsNeed(d.bytes, free, preflight);
+    if (fits == 0) return d;
+    return .{ .bytes = fits << 30, .resident = false, .wanted_bytes = if (d.wanted_bytes > 0) d.wanted_bytes else d.bytes, .bound_by = limits.free_name };
+}
+
 /// PURE: the budget a load takes with no flag and no setting. A 96 GB Mac streams at 80 GiB and a 128 GB Mac at
 /// 96, or 108 once `iogpu.wired_limit_mb` is at least 120000;
 /// 48, 64, 192, 256 and 512 GB Macs load fully resident (`resident_need`, the planner's bytes for it, 0 = the pack cannot)
@@ -457,14 +467,7 @@ pub const RamDefault = struct {
 /// largest whole-GiB streamed budget they do, and one whose load needs more than `limits.free` (`preflight.needAt`,
 /// the load preflight's need) to the largest the preflight admits; none admitted leaves the preflight to refuse it.
 pub fn ramDefaultBudget(tier: RamTier, resident_need: u64, beside: u64, limits: bills_machine.BudgetLimits, preflight: NeedPlanner) RamDefault {
-    const d = limitsDefault(tier, resident_need, beside, limits);
-    const free = limits.free orelse return d;
-    if (d.bytes == 0) return d;
-    const need = preflight.needAt(d.bytes) orelse return d;
-    if (need <= free) return d;
-    const fits = streamedBudgetThatFitsNeed(d.bytes, free, preflight);
-    if (fits == 0) return d;
-    return .{ .bytes = fits << 30, .resident = false, .wanted_bytes = if (d.wanted_bytes > 0) d.wanted_bytes else d.bytes, .bound_by = limits.free_name };
+    return stepDownByFree(limitsDefault(tier, resident_need, beside, limits), limits, preflight);
 }
 
 /// The default a load takes: the limits' default, stepped down to the largest budget every check the load runs admits
@@ -475,6 +478,140 @@ pub fn ramDefaultAtLoad(tier: RamTier, resident_need: u64, beside: u64, limits: 
     at.free_name = "the memory free at the load";
     const lp = LoadPlannerOf(BudgetPlanSource){ .plan = plan, .readings = readings };
     return ramDefaultBudget(tier, resident_need, beside, at, NeedPlanner.from(LoadPlannerOf(BudgetPlanSource), &lp));
+}
+
+/// What a RAM-default load reserves beside a candidate weights budget `B`:
+/// - when `--ctx-size` / `ctx_size` is set, the candidate plan's exact concurrent KV + vision encode
+///   (`expertStreamingBesideBudgetBytes`);
+/// - otherwise (auto context), `max(1, max_concurrent)` requests at the model's default context plus
+///   vision encode, floored at `expertStreamingBesideBudgetBytes`.
+/// Reads `config.max_concurrent` after `applyStreamingPlan` so streamed candidates honor `streamedRowsCap`.
+pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
+    const budget_beside = expertStreamingBesideBudgetBytes(config);
+    if (bills_policy.manualContext(config) > 0) return budget_beside;
+    const def_ctx = config.defaultContext();
+    const conc: u64 = @max(1, config.max_concurrent);
+    const chunk: u64 = if (config.static_prefill_chunk != 0)
+        config.static_prefill_chunk
+    else
+        arch_config.staticChunkMax(config);
+    const reqs: u64 = if (bills_ledger.ledgerTermsAt(config, bills_policy.defaultKvBits(config), chunk)) |terms|
+        conc *| terms.at(def_ctx)
+    else blk: {
+        var probe = config.*;
+        probe.expert_streaming = false;
+        probe.expert_borrow_bytes = std.math.maxInt(u64) / 2;
+        const one = bills_mlx.prefillNeededAtChunk(
+            &probe,
+            def_ctx,
+            0,
+            16,
+            bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1],
+            .{},
+        );
+        const kv_bits = bills_policy.defaultKvBits(config);
+        const extra = (conc -| 1) *| (bills_policy.sessionBytesPerToken(config, kv_bits) *| def_ctx +| bills_policy.slotRingBytes(config, kv_bits));
+        break :blk one +| extra;
+    };
+    return @max(reqs +| config.expert_vision_encode_bytes, budget_beside);
+}
+
+/// Plan-aware `ramDefaultBudget`: evaluates `plannedRamDefaultBeside` at each candidate weights budget so
+/// streamed step-downs honor `streamedRowsCap` and explicit `--ctx-size` rather than subtracting resident
+/// max concurrency at full default context across every tier.
+pub fn ramDefaultBudgetForPlan(
+    tier: RamTier,
+    resident_need: u64,
+    resident_beside: u64,
+    limits: bills_machine.BudgetLimits,
+    plan: BudgetPlanSource,
+    preflight: NeedPlanner,
+) RamDefault {
+    return stepDownByFree(limitsDefaultForPlan(tier, resident_need, resident_beside, limits, plan), limits, preflight);
+}
+
+/// Plan-aware `ramDefaultAtLoad`: pairs `limitsDefaultForPlan` with `LoadPlannerOf(BudgetPlanSource)` on `readings`.
+pub fn ramDefaultAtLoadForPlan(
+    tier: RamTier,
+    resident_need: u64,
+    resident_beside: u64,
+    limits: bills_machine.BudgetLimits,
+    plan: BudgetPlanSource,
+    readings: bills_machine.FitReadings,
+) RamDefault {
+    var at = limits;
+    at.free = 0;
+    at.free_name = "the memory free at the load";
+    const lp = LoadPlannerOf(BudgetPlanSource){ .plan = plan, .readings = readings };
+    return ramDefaultBudgetForPlan(tier, resident_need, resident_beside, at, plan, NeedPlanner.from(LoadPlannerOf(BudgetPlanSource), &lp));
+}
+
+fn limitsDefaultForPlan(
+    tier: RamTier,
+    resident_need: u64,
+    resident_beside: u64,
+    limits: bills_machine.BudgetLimits,
+    plan: BudgetPlanSource,
+) RamDefault {
+    const GiB: u64 = 1 << 30;
+    const wanted: u64 = switch (tier) {
+        .gb96 => 80 * GiB,
+        .gb128 => if (limits.wired_limit >= wired_limit_for_108) 108 * GiB else 96 * GiB,
+        .gb48, .gb64, .gb192, .gb256, .gb512 => resident_need,
+    };
+    const ceiling_cap = limits.ceiling -| limits.margin;
+    const wire_cap = if (limits.user_wire > 0) limits.user_wire -| limits.user_wire_margin else std.math.maxInt(u64);
+    const hard_cap = @min(ceiling_cap, wire_cap);
+    const bound_name = if (wanted == 0) "" else if (wire_cap < ceiling_cap) limits.user_wire_name else limits.ceiling_name;
+
+    if (wanted > 0) {
+        if (tier.wantsResident()) {
+            if (wanted +| resident_beside <= hard_cap) {
+                return .{
+                    .bytes = wanted,
+                    .resident = true,
+                    .wanted_bytes = wanted,
+                    .bound_by = "",
+                };
+            }
+        } else {
+            const wanted_beside: u64 = if (plan.planAt(wanted)) |at|
+                plannedRamDefaultBeside(&at.config)
+            else
+                resident_beside;
+            if (wanted +| wanted_beside <= hard_cap) {
+                return .{
+                    .bytes = wanted,
+                    .resident = false,
+                    .wanted_bytes = wanted,
+                    .bound_by = "",
+                    .wired_limit_mb = if (tier == .gb128 and wanted == 108 * GiB) limits.wired_limit >> 20 else 0,
+                };
+            }
+        }
+    }
+
+    const LimitsNeed = struct {
+        plan: BudgetPlanSource,
+        pub fn needAt(self: @This(), budget_bytes: u64) ?u64 {
+            const at = self.plan.planAt(budget_bytes) orelse return null;
+            return budget_bytes +| plannedRamDefaultBeside(&at.config);
+        }
+    };
+    const ln = LimitsNeed{ .plan = plan };
+    const search_cap = if (wanted > 0 and !tier.wantsResident()) @min(wanted, hard_cap) else hard_cap;
+    const max_gib: u64 = (std.math.maxInt(u64) / GiB) - 1;
+    const top_gib = @min(search_cap / GiB, max_gib);
+    const fits_gib = if (top_gib > 0)
+        streamedBudgetThatFitsNeed((top_gib + 1) * GiB, hard_cap, NeedPlanner.from(LimitsNeed, &ln))
+    else
+        0;
+    return .{
+        .bytes = fits_gib * GiB,
+        .resident = false,
+        .wanted_bytes = wanted,
+        .bound_by = bound_name,
+    };
 }
 
 fn limitsDefault(tier: RamTier, resident_need: u64, beside: u64, limits: bills_machine.BudgetLimits) RamDefault {
@@ -960,9 +1097,10 @@ pub fn residentContextTradeDownLine(buf: []u8, asked_tenths: u32, budget_bytes: 
         if (est >= default_ctx) return null;
         return std.fmt.bufPrint(buf, "[expert-stream] keeping all routed experts resident inside --memory-budget-gb {s} GiB (trades down context from {d} default to ~{d} tokens; exact context fixed at seal)", .{ budget_s, default_ctx, est }) catch null;
     }
+    const conc: u64 = @max(1, ev.config.max_concurrent);
     const full_seq = @min(ev.config.contextCap(), @as(u64, 65_536));
     const kv_bits = bills_policy.defaultKvBits(&ev.config);
-    const full_kv = bills_policy.sessionBytesPerToken(&ev.config, kv_bits) *| full_seq +| bills_policy.slotRingBytes(&ev.config, kv_bits);
+    const full_kv = conc *| (bills_policy.sessionBytesPerToken(&ev.config, kv_bits) *| full_seq +| bills_policy.slotRingBytes(&ev.config, kv_bits));
     if (ev.breakdown.weights_budget_bytes +| full_kv +| ev.config.expert_vision_encode_bytes <= budget_bytes) return null;
     return std.fmt.bufPrint(buf, "[expert-stream] keeping all routed experts resident inside --memory-budget-gb {s} GiB with reduced context headroom (vs {d} default)", .{ budget_s, default_ctx }) catch null;
 }
@@ -2277,4 +2415,130 @@ test "R4M-08: resolveExpertCache, solveMemoryBudgetForPack, and checkedExpertGeo
     try t.expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &hi_topk, .{ .trunk = 0, .mtp = 0 }, false, 1024));
     const pack_topk = StreamingPack{ .streamed = hi_topk, .split = .{ .trunk = 0, .mtp = 0 }, .per_expert = 1024 };
     try t.expectError(error.InvalidExpertGeometry, solveMemoryBudgetForPack(&pack_topk, 1 << 30, false, 0, false));
+}
+
+test "solveMemoryBudgetForPack: --max-concurrent scales planned KV and serving across Cooler and off-ledger MLX with zero gap at min_tenths" {
+    if (comptime !@hasField(@import("arch/registry.zig").Tag, "hy4flash")) {
+        test_note.notePartSkipped("hy4flash: not in this build (-Darchs)");
+        return error.SkipZigTest;
+    }
+    try test_note.needArchs(&.{ "hy4flash", "qwen4" });
+    const own = try arch_config.releaseOwn("hy4flash") orelse return error.SkipZigTest;
+    const GiB: u64 = 1 << 30;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = testing.allocator;
+
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    const saved_conc = bills_server_state.max_concurrent_flag;
+    const saved_kv = bills_server_state.configured_kv_quant;
+    const saved_min_chunk = settings_resolve.launch.prefill_chunk_min;
+    defer {
+        bills_server_state.server_config.max_context_size = saved_ctx;
+        bills_server_state.max_concurrent_flag = saved_conc;
+        bills_server_state.configured_kv_quant = saved_kv;
+        settings_resolve.launch.prefill_chunk_min = saved_min_chunk;
+    }
+    bills_server_state.configured_kv_quant = @import("trunk.zig").KVQuantConfig.engine_default;
+    bills_server_state.server_config.max_context_size = 262_144;
+    settings_resolve.launch.prefill_chunk_min = null;
+
+    // 1. Cooler static-bill pack (joined rows supported resident & streamed):
+    //    resident cap respects max_concurrent, demoting to streamed when resident + 4 slots exceeds B
+    //    and staying resident when resident + 4 slots fits.
+    var hy_cfg: ModelConfig = .{
+        .model_type = "hy_v4_flash",
+        .num_hidden_layers = own.layers,
+        .first_k_dense_replace = own.dense_layers,
+        .num_experts = own.experts,
+        .num_experts_per_tok = own.top_k,
+        .hidden_size = own.dim,
+        .intermediate_size = own.dense_inter,
+        .moe_intermediate_size = own.moe_inter,
+        .expert_hidden = own.moe_inter,
+        .num_attention_heads = own.sparse_heads,
+        .num_key_value_heads = own.sparse_heads,
+        .head_dim = own.qkDim(),
+        .max_position_embeddings = own.max_pos,
+        .expert_layout = .exl3_k4,
+        .expert_union_within_cache = true,
+        .stream_mtp_head = false,
+        .has_vision = false,
+        .hy4flash = own,
+        .serve_defaults = arch_config.releaseServeDefaults("hy4flash"),
+    };
+    @import("cooler_side.zig").forTest(&hy_cfg, true);
+    const hy_per_expert: u64 = 2_009_000;
+    const hy_layers: u64 = hy_cfg.expertLayerCount();
+    const hy_experts: u64 = hy_cfg.keptExperts();
+    hy_cfg.expert_shape = .{
+        .union_sets = 1,
+        .union_meta_bytes = hy_layers * hy_experts * 32,
+        .all_bytes = hy_layers * hy_experts * hy_per_expert,
+        .pool_bytes = hy_cfg.expertPoolBytes(),
+    };
+    const cooler_pack: StreamingPack = .{
+        .streamed = hy_cfg,
+        .split = .{ .trunk = 6_280_000_000, .mtp = 0, .vision = 0 },
+        .per_expert = hy_per_expert,
+    };
+
+    bills_server_state.max_concurrent_flag = 1;
+    const res1 = (try solveMemoryBudgetForPack(&cooler_pack, 120 * GiB, false, 0, false)).fits;
+    try testing.expect(res1.breakdown.resident);
+    try testing.expectEqual(@as(u32, 1), res1.config.max_concurrent);
+    const kv1 = bills_mlx.expertStreamingPlannedKvBytes(&res1.config);
+
+    bills_server_state.max_concurrent_flag = 4;
+    const res4 = (try solveMemoryBudgetForPack(&cooler_pack, 120 * GiB, false, 0, false)).fits;
+    try testing.expect(res4.breakdown.resident);
+    try testing.expectEqual(@as(u32, 4), res4.config.max_concurrent);
+    try testing.expectEqual(4 *| kv1, bills_mlx.expertStreamingPlannedKvBytes(&res4.config));
+    try testing.expect(res4.breakdown.total_need_bytes > res1.breakdown.total_need_bytes);
+
+    // Budget right at res1.breakdown.total_need_bytes: fits resident for conc=1, demotes to streamed for conc=4.
+    const tight_res_b = res1.breakdown.total_need_bytes;
+    const tight4 = (try solveMemoryBudgetForPack(&cooler_pack, tight_res_b, false, 0, false)).fits;
+    try testing.expect(!tight4.breakdown.resident);
+    try testing.expectEqual(@as(u32, 4), tight4.config.max_concurrent);
+    try testing.expect(tight4.breakdown.total_need_bytes <= tight_res_b);
+
+    // 2. Single-row-capped streamed Cooler pack: --max-concurrent 4 clamps to 1 via rowCap, never over-billing 4 slots.
+    var qwen_pack = try syntheticQwenPack(io, a, true, true, 0);
+    defer qwen_pack.streamed.deinit(a);
+    bills_server_state.max_concurrent_flag = 1;
+    const cap1 = (try solveMemoryBudgetForPack(&qwen_pack, 120 * GiB, false, 0, false)).fits;
+    bills_server_state.max_concurrent_flag = 4;
+    const cap4 = (try solveMemoryBudgetForPack(&qwen_pack, 120 * GiB, false, 0, false)).fits;
+    try testing.expectEqual(@as(u32, 1), cap4.config.max_concurrent);
+    try testing.expectEqual(cap1.breakdown.total_need_bytes, cap4.breakdown.total_need_bytes);
+
+    // 3. Off-ledger MLX streamed pack (reuses parsed config above with Cooler turned off): planned KV and serving
+    //    scale with max_concurrent, shrinking expert slots and keeping zero gap at min_tenths.
+    bills_server_state.server_config.max_context_size = 131_072;
+    var mlx_pack = qwen_pack;
+    @import("cooler_side.zig").forTest(&mlx_pack.streamed, false);
+    const layers: u64 = mlx_pack.streamed.expertLayerCount();
+    const experts: u64 = mlx_pack.streamed.keptExperts();
+    mlx_pack.per_expert = 1_450_000;
+    mlx_pack.streamed.expert_shape.all_bytes = layers * experts * mlx_pack.per_expert;
+    mlx_pack.streamed.expert_shape.pool_bytes = mlx_pack.streamed.expertPoolBytes();
+
+    bills_server_state.max_concurrent_flag = 1;
+    const mlx1 = (try solveMemoryBudgetForPack(&mlx_pack, 40 * GiB, false, 0, false)).fits;
+    bills_server_state.max_concurrent_flag = 3;
+    const mlx3 = (try solveMemoryBudgetForPack(&mlx_pack, 40 * GiB, false, 0, false)).fits;
+    try testing.expectEqual(@as(u32, 3), mlx3.config.max_concurrent);
+    try testing.expect(mlx3.breakdown.slots_per_layer < mlx1.breakdown.slots_per_layer);
+    try testing.expect(mlx3.breakdown.total_need_bytes <= 40 * GiB);
+    try testing.expectEqual(
+        3 *| bills_mlx.expertStreamingPlannedKvBytes(&mlx1.config),
+        bills_mlx.expertStreamingPlannedKvBytes(&mlx3.config),
+    );
+    try testing.expect(bills_mlx.expertStreamingServingBytes(&mlx3.config) > bills_mlx.expertStreamingServingBytes(&mlx1.config));
+
+    // Zero gap at min_tenths for max_concurrent = 3.
+    const tiny = try solveMemoryBudgetForPack(&mlx_pack, 1 * GiB, false, 0, false);
+    const min_t = tiny.too_small.min_tenths;
+    try testing.expect((try solveMemoryBudgetForPack(&mlx_pack, memoryBudgetTenthsToBytes(min_t - 1), false, 0, false)) == .too_small);
+    try testing.expect((try solveMemoryBudgetForPack(&mlx_pack, memoryBudgetTenthsToBytes(min_t), false, 0, false)) == .fits);
 }

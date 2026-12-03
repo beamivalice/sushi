@@ -35,24 +35,31 @@ pub fn getEffectiveContextLength(config: *const model_mod.ModelConfig) u32 {
     return autoContextFor(config);
 }
 
-/// The KV a streamed load plans to hold: the second term of the
-/// budget-vs-wired-limit admission.
+/// The KV a streamed load plans to hold across `max(1, config.max_concurrent)` concurrent requests:
+/// the second term of the budget-vs-wired-limit admission and `--memory-budget-gb` solve.
 pub fn expertStreamingPlannedKvBytes(config: *const model_mod.ModelConfig) u64 {
-    if (bills_ledger.ledgerRequestBeforeLoad(config, bills_ledger.expertStreamingPlannedSeq(config))) |bill| return bill;
+    const conc: u64 = @max(1, config.max_concurrent);
+    const seq: u64 = bills_ledger.expertStreamingPlannedSeq(config);
+    if (bills_ledger.ledgerRequestBeforeLoad(config, seq)) |bill| return conc *| bill;
     const kv_bits = bills_policy.defaultKvBits(config);
-    return bills_policy.sessionBytesPerToken(config, kv_bits) *| bills_ledger.expertStreamingPlannedSeq(config) +| bills_policy.slotRingBytes(config, kv_bits);
+    const one_slot = bills_policy.sessionBytesPerToken(config, kv_bits) *| seq +| bills_policy.slotRingBytes(config, kv_bits);
+    return conc *| one_slot;
 }
 
 pub fn expertStreamingServingBytes(config: *const model_mod.ModelConfig) u64 {
+    const conc: u64 = @max(1, config.max_concurrent);
     const seq: u64 = bills_ledger.expertStreamingPlannedSeq(config);
-    if (bills_ledger.ledgerRequestBeforeLoad(config, seq)) |bill| return bill;
+    if (bills_ledger.ledgerRequestBeforeLoad(config, seq)) |bill| return conc *| bill;
     // A request picks its own rung against free memory, and an unpinned arch's load-time pin is memory-sized after
     // this check, so the load must only prove the ladder's floor fits — or the max a bound named.
     const b = bills_ledger.chunkBoundsOf(config);
     const chunk: u64 = if (config.pinned_prefill_chunk > 0) config.pinned_prefill_chunk else bills_ledger.perRequestFloorWidth(config) orelse
         (if (b.max_given) b.max else b.min);
-    // The load's own staging term already holds the decode pool.
-    return prefillNeededAtChunk(config, @max(seq, chunk), 2048, bills_policy.defaultKvBits(config), chunk, .{}) -| config.expert_fill_peak_bytes -| config.expertPoolBytes();
+    const kv_bits = bills_policy.defaultKvBits(config);
+    // The load's own staging term already holds the decode pool; additional concurrent slots hold KV/ring state.
+    const one_prefill = prefillNeededAtChunk(config, @max(seq, chunk), 2048, kv_bits, chunk, .{}) -| config.expert_fill_peak_bytes -| config.expertPoolBytes();
+    const extra_slots = (conc -| 1) *| (bills_policy.sessionBytesPerToken(config, kv_bits) *| seq +| bills_policy.slotRingBytes(config, kv_bits));
+    return one_prefill +| extra_slots;
 }
 
 /// What a load on the ledger commits beside its weights and slots that is known before it loads: the bill's margin,

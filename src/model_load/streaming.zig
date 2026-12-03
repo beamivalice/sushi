@@ -16,7 +16,6 @@ const expert_store_mod = @import("../expert_store.zig");
 const expert_usage = @import("../expert_usage.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const cooler_side = @import("../cooler_side.zig");
-const bills = @import("../bills.zig");
 const bills_policy = @import("../bills_policy.zig");
 const bills_ledger = @import("../bills_ledger.zig");
 const bills_mlx = @import("../bills_mlx.zig");
@@ -122,20 +121,26 @@ pub fn ramDefaultFromGeometryWithCedable(
         .mtp_on = false,
     };
     const limits = bills_machine.defaultBudgetLimitsFor(bills_ledger.ledgerArch(config));
+    const plan_src = streaming_budget_mod.BudgetPlanSource.from(streaming_budget_mod.PreparedBudgetPlanner, &plan);
     var resident_need: u64 = 0;
-    var beside: u64 = 0;
+    var resident_beside: u64 = 0;
     const unbound = blk: {
-        const unbounded: u64 = 1 << 50;
-        const probe = if (geom) |g| streaming_budget_mod.planFromGeometry(g, config, unbounded, load_vision, assistant_bytes, false) catch null else null;
-        var encode: u64 = 0;
-        if (probe) |p| {
-            encode = if (p.vision.on) p.vision.encode_bytes else 0;
-            if (p.resolved.ledger) |led| if (led.resident) {
-                resident_need = led.trunk_bytes +| led.mtp_bytes +| led.vision_bytes +| led.pool_bytes +| led.cache_bytes;
-            };
+        if (geom) |g| {
+            const unbounded: u64 = 1 << 50;
+            if (streaming_budget_mod.planFromGeometry(g, config, unbounded, load_vision, assistant_bytes, false) catch null) |p| {
+                var probe_cfg = config.*;
+                streaming_budget_mod.applyStreamingPlan(&probe_cfg, p, unbounded);
+                resident_beside = streaming_budget_mod.plannedRamDefaultBeside(&probe_cfg);
+                if (p.resolved.ledger) |led| if (led.resident) {
+                    resident_need = led.trunk_bytes +| led.mtp_bytes +| led.vision_bytes +| led.pool_bytes +| led.cache_bytes;
+                };
+            } else {
+                resident_beside = streaming_budget_mod.plannedRamDefaultBeside(config);
+            }
+            break :blk streaming_budget_mod.ramDefaultBudgetForPlan(tier, resident_need, resident_beside, limits, plan_src, streaming_budget_mod.NeedPlanner.from(streaming_budget_mod.PreparedBudgetPlanner, &plan));
         }
-        beside = bills.defaultRequestBill(config) +| encode;
-        break :blk streaming_budget_mod.ramDefaultBudget(tier, resident_need, beside, limits, streaming_budget_mod.NeedPlanner.from(streaming_budget_mod.PreparedBudgetPlanner, &plan));
+        resident_beside = streaming_budget_mod.plannedRamDefaultBeside(config);
+        break :blk streaming_budget_mod.ramDefaultBudget(tier, resident_need, resident_beside, limits, streaming_budget_mod.NeedPlanner.from(streaming_budget_mod.PreparedBudgetPlanner, &plan));
     };
     const budget = settle orelse return unbound;
     var reader = PreflightReader{ .io = io, .config = config, .cedable_bytes = cedable_bytes };
@@ -149,7 +154,10 @@ pub fn ramDefaultFromGeometryWithCedable(
     var give_up_buf: [320]u8 = undefined;
     const gave_up = settled.giveUpLine(&give_up_buf);
     if (gave_up.len > 0) log.info("[expert-stream] {s}\n", .{gave_up});
-    return streaming_budget_mod.ramDefaultAtLoad(tier, resident_need, beside, limits, streaming_budget_mod.BudgetPlanSource.from(streaming_budget_mod.PreparedBudgetPlanner, &plan), reader.readings);
+    if (geom != null) {
+        return streaming_budget_mod.ramDefaultAtLoadForPlan(tier, resident_need, resident_beside, limits, plan_src, reader.readings);
+    }
+    return streaming_budget_mod.ramDefaultAtLoad(tier, resident_need, resident_beside, limits, plan_src, reader.readings);
 }
 
 /// The budget a DeepSeek load takes from its Mac's RAM tier. The planner is asked what holding every routed expert
