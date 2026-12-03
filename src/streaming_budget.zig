@@ -1088,7 +1088,7 @@ pub fn residentContextTradeDownLine(buf: []u8, asked_tenths: u32, budget_bytes: 
     if (!ev.breakdown.resident or bills_ledger.expertStreamingPinnedContext(&ev.config) > 0) return null;
     var tbuf: [16]u8 = undefined;
     const budget_s = bills_refusal.formatTenthsGb(&tbuf, asked_tenths);
-    const default_ctx = bills_ledger.ledgerWindow(&ev.config);
+    const default_ctx = bills_ledger.ledgerAutoWindow(&ev.config);
     if (bills_ledger.ledgerArch(&ev.config)) {
         const min_chunk = bills_ledger.chunkBoundsOf(&ev.config).min;
         const terms = bills_ledger.ledgerTermsAt(&ev.config, bills_policy.defaultKvBits(&ev.config), min_chunk) orelse return null;

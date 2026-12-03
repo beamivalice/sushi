@@ -1257,3 +1257,93 @@ test "memory-bill: --memory-budget-gb with --max-concurrent > 1 trims expert cac
     try testing.expect(!r_tiny.fits);
     try testing.expect(r_tiny.min_budget_tenths != null);
 }
+
+test "memory-bill: static-bill model with serve_defaults.context below window defaults to serve_defaults, admits explicit --ctx-size up to window, and refuses past window" {
+    if (comptime !@hasField(arch_registry.Tag, "dsv41")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Release DeepSeek-V4.1 STQ geometry: max_position_embeddings = 1,048,576, serve_defaults.context = 1,000,000.
+    const base_cfg = @import("dsv41/dsv41_config.zig").release_config;
+    const dsv_cfg = try std.fmt.allocPrint(
+        a,
+        "{{\"expert_quant\":{{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\"}}," ++
+            "\"trunk_quant\":{{\"format\":\"stq\",\"k\":6,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}},{s}",
+        .{base_cfg[1..]},
+    );
+    defer a.free(dsv_cfg);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dsv_cfg });
+
+    const trunk_bytes: u64 = 512 * MiB;
+    const vis_bytes: u64 = 64 * MiB;
+    var hdr: std.Io.Writer.Allocating = .init(a);
+    defer hdr.deinit();
+    var idx: std.Io.Writer.Allocating = .init(a);
+    defer idx.deinit();
+    var off: u64 = 0;
+    try hdr.writer.writeAll("{");
+    try idx.writer.writeAll("{\"weight_map\":{");
+    try hdr.writer.print("\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2, off, off + trunk_bytes });
+    try idx.writer.writeAll("\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
+    off += trunk_bytes;
+    try hdr.writer.print(",\"vision.patch_embed.proj.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ vis_bytes / 2, off, off + vis_bytes });
+    try idx.writer.writeAll(",\"vision.patch_embed.proj.weight\":\"model-00001-of-00001.safetensors\"");
+    off += vis_bytes;
+    try hdr.writer.writeAll("}");
+    try idx.writer.writeAll("}}");
+    try writeSparseSafetensors(io, tmp.dir, "model-00001-of-00001.safetensors", hdr.written(), off);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const m_128 = MachineProfile.fromSynthetic("applegpu_g17s", 128 * GiB, 121 * GiB, 121 * GiB);
+
+    // 1. Omitted --ctx-size defaults to serve_defaults.context (1,000,000) while reporting the true 1,048,576 window.
+    var r_def = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false }, m_128);
+    defer r_def.deinit(a);
+    try testing.expect(r_def.fits);
+    try testing.expectEqual(EngineKind.cooler_static_bill, r_def.engine);
+    try testing.expectEqual(@as(u32, 1_000_000), r_def.effective_context_tokens);
+    try testing.expectEqual(@as(u32, 1_048_576), r_def.window_tokens);
+
+    // 2. Explicit --ctx-size 1,048,576 (between serve_defaults.context and max_position_embeddings) FITS and bills 1,048,576.
+    var r_full = try compute(a, io, dir_path, .{ .pack = dir_path, .ctx_size = 1_048_576, .vision_flag = false }, m_128);
+    defer r_full.deinit(a);
+    try testing.expect(r_full.fits);
+    try testing.expectEqual(@as(u32, 1_048_576), r_full.effective_context_tokens);
+    try testing.expectEqual(@as(u32, 1_048_576), r_full.window_tokens);
+    try testing.expect(r_full.kv_per_request_bytes > r_def.kv_per_request_bytes);
+    try testing.expect(r_full.refusal_reason == null);
+
+    // 3. Explicit --ctx-size 1,048,576 with --max-concurrent 3 fits and scales KV across all 3 slots.
+    var r_c3 = try compute(a, io, dir_path, .{ .pack = dir_path, .ctx_size = 1_048_576, .max_concurrent = 3, .vision_flag = false }, m_128);
+    defer r_c3.deinit(a);
+    try testing.expect(r_c3.fits);
+    try testing.expectEqual(@as(u32, 3), r_c3.max_concurrent);
+    try testing.expectEqual(@as(u32, 1_048_576), r_c3.effective_context_tokens);
+    try testing.expectEqual(3 * r_full.kv_per_request_bytes, r_c3.kv_total_bytes);
+
+    // 4. Tight ceiling that holds 1,000,000 tokens at chunk 512 but not 1,048,576 refuses 1,048,576 on memory (not window).
+    var r_def_512 = try compute(a, io, dir_path, .{ .pack = dir_path, .prefill_chunk_max = 512, .vision_flag = false }, m_128);
+    defer r_def_512.deinit(a);
+    const m_tight = MachineProfile.fromSynthetic("applegpu_g17s", 128 * GiB, r_def_512.total_need_bytes, null);
+    var r_tight_def = try compute(a, io, dir_path, .{ .pack = dir_path, .prefill_chunk_max = 512, .vision_flag = false }, m_tight);
+    defer r_tight_def.deinit(a);
+    try testing.expect(r_tight_def.fits);
+    try testing.expectEqual(@as(u32, 1_000_000), r_tight_def.effective_context_tokens);
+
+    var r_tight_full = try compute(a, io, dir_path, .{ .pack = dir_path, .prefill_chunk_max = 512, .ctx_size = 1_048_576, .vision_flag = false }, m_tight);
+    defer r_tight_full.deinit(a);
+    try testing.expect(!r_tight_full.fits);
+    try testing.expect(r_tight_full.refusal_reason != null);
+    try testing.expect(std.mem.indexOf(u8, r_tight_full.refusal_reason.?, "max fitting context: 1000000") != null);
+
+    // 5. Explicit --ctx-size above max_position_embeddings (1,048,577) refuses cleanly naming the 1,048,576-token window.
+    var r_over = try compute(a, io, dir_path, .{ .pack = dir_path, .ctx_size = 1_048_577, .vision_flag = false }, m_128);
+    defer r_over.deinit(a);
+    try testing.expect(!r_over.fits);
+    try testing.expect(r_over.refusal_reason != null);
+    try testing.expect(std.mem.indexOf(u8, r_over.refusal_reason.?, "1048576") != null);
+}
