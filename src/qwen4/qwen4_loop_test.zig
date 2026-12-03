@@ -19,8 +19,10 @@ const contract = @import("../cooler_contract_test.zig");
 const test_support = @import("../test_support.zig");
 const qwen4_loop = @import("qwen4_loop.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_plan = @import("qwen4_plan.zig");
 const qwen4_prefix = @import("qwen4_prefix.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
+const qwen4_sched = @import("qwen4_sched.zig");
 const Slot = @import("qwen4_test_support.zig").Qwen4TestSlot;
 
 const io = std.Io.Threaded.global_single_threaded.io();
@@ -1168,7 +1170,21 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                 }
             }
 
-            // 4e. Assert 0 late pipelines after sealLedger and 0 MLX calls on teardown!
+            // 4e. Solo (`joined <= 1`) plan recording with active loop (Issue #424 regression):
+            //     must skip `.decode_padded` even when `qwen4_sched.batches` is true, recording
+            //     cleanly with `joined <= 1`, 0 PlanEscape, and 0 late pipelines.
+            {
+                try testing.expect(qwen4_sched.batches(&ld.xfm.config));
+                const solo_plans = try qwen4_plan.record(ld.xfm, a, 128, ld.xfm.cache.config, 1);
+                defer {
+                    solo_plans.deinit();
+                    a.destroy(solo_plans);
+                }
+                try testing.expect(solo_plans.joined <= 1);
+                try testing.expect(solo_plans.narrow.scratch > 0);
+            }
+
+            // 4f. Assert 0 late pipelines after sealLedger and 0 MLX calls on teardown!
             try testing.expectEqual(late_before, tensor_core.pipelines_late);
             closed = true;
             const mlx_calls = ld.close();
