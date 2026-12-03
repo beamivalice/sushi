@@ -35,7 +35,7 @@ test {
     _ = @import("bench.zig");
     _ = @import("byte_budget.zig");
     _ = @import("chat_completions.zig");
-    _ = @import("cli.zig");
+    _ = @import("cli_test.zig");
     _ = @import("cli_flags.zig");
     _ = @import("completions.zig");
     _ = @import("downloads.zig");

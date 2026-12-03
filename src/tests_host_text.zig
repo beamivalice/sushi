@@ -9,7 +9,7 @@ comptime {
 }
 
 test {
-    _ = @import("chat.zig");
+    _ = @import("chat_test.zig");
     _ = @import("reply_tags.zig");
     _ = @import("tool_syntax.zig");
     _ = @import("tool_schema.zig");
