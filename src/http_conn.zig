@@ -265,6 +265,15 @@ pub const Conn = struct {
     /// True once this connection has written a `text/event-stream` head: past it a generation
     /// failure can only be an SSE `error` event. Set only in `sendSseHeaders`.
     sse_headers_sent: bool = false,
+    /// True once a true peer disconnect (`RST`, `EPIPE`, `POLLNVAL`, or `AF_UNIX` peer detach)
+    /// has been observed. Latched because `SO_ERROR` clears on read.
+    peer_gone: bool = false,
+    /// True once a clean `FIN` on an active HTTP SSE stream has been probed with a one-shot
+    /// `":\n\n"` SSE comment to distinguish `close(fd)` (`RST`) from `shutdown(SHUT_WR)` (`ACK`).
+    fin_probed: bool = false,
+    /// Whether `peerClosed` may emit a one-shot `":\n\n"` SSE comment probe on `FIN`.
+    /// Disabled on Gemini `?alt=sse` because Google's `genai` SDK rejects SSE `:` comment lines.
+    sse_comments_ok: bool = true,
     /// Bytes the request reader took past its request (a WebSocket frame sent with the upgrade): read before the socket.
     early: []const u8 = &.{},
     /// The request was HEAD: a response sends its head and never its body.
@@ -291,6 +300,9 @@ pub const Conn = struct {
         c.early = &.{};
         c.api = .openai;
         c.sse_headers_sent = false;
+        c.peer_gone = false;
+        c.fin_probed = false;
+        c.sse_comments_ok = true;
         c.head_only = false;
         c.length_framed = false;
         c.cors_restricted = false;
@@ -465,24 +477,45 @@ pub const Conn = struct {
         c.stream.close(c.io);
     }
 
-    /// Non-blocking probe: has the peer closed the connection? TCP send
-    /// buffers absorb hundreds of SSE writes after the client FIN/RST so
-    /// `writeAll` only fails seconds late; this surfaces the disconnect
-    /// promptly so a long-running decode can be cancelled before the GPU
-    /// burns more cycles.
+    /// Non-blocking probe: has the peer truly disconnected (`RST`, `EPIPE`,
+    /// `POLLNVAL`, or `AF_UNIX` peer detach)? TCP send buffers absorb hundreds
+    /// of SSE writes after the client closes so `writeAll` only fails seconds
+    /// late; this surfaces the disconnect promptly so a long-running decode can
+    /// be cancelled before the GPU burns more cycles, WITHOUT aborting a valid
+    /// half-closed client (`shutdown(SHUT_WR)`) that is still reading its response.
     ///
-    /// Uses `poll(timeout=0)` for HUP/ERR, and a zero-byte `recv(MSG_PEEK)`
-    /// to disambiguate `POLLIN`-with-data (still alive, client sending) from
-    /// `POLLIN`-with-FIN (peer closed, `recv` returns 0). Stray bytes from a
-    /// pipelined client are not expected on an SSE response stream — if we
-    /// see them, we conservatively treat the connection as live.
+    /// On Darwin XNU, `poll(POLLIN)` returns `POLLIN | POLLHUP` on both
+    /// `shutdown(SHUT_WR)` and `close(fd)` and leaves `POLLERR` unset even after
+    /// `RST` (`SO_ERROR == ECONNRESET`). Therefore we check `SO_ERROR` (latching
+    /// `peer_gone` because `SO_ERROR` clears on read) and `getpeername` (which
+    /// detects `AF_UNIX` `close()` immediately while `shutdown(SHUT_WR)` stays
+    /// attached). On a clean `FIN` during an active HTTP SSE stream where SSE
+    /// comments are allowed, a one-shot 3-byte `":\n\n"` comment forces a closed
+    /// peer's TCP stack to reply with `RST` (~54 us on loopback) while a
+    /// half-closed reader ACKs it and keeps reading cleanly.
     /// Idle interval (ms) between keepalive probes while a streaming
     /// request waits on its first tokens (prefill). Short enough that an
     /// abandoned prefill is noticed and cancelled quickly and that clients
     /// never hit stream-idle timeouts; tiny traffic cost.
     pub const STREAM_KEEPALIVE_MS: i64 = 5000;
 
+    fn socketError(fd: std.posix.fd_t) c_int {
+        var so_err: c_int = 0;
+        var opt_len: std.posix.socklen_t = @sizeOf(c_int);
+        if (std.c.getsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.ERROR, @ptrCast(&so_err), &opt_len) != 0) {
+            return 1;
+        }
+        return so_err;
+    }
+
+    fn peerDetached(fd: std.posix.fd_t) bool {
+        var storage: std.posix.sockaddr.storage = undefined;
+        var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
+        return std.c.getpeername(fd, @ptrCast(&storage), &len) != 0;
+    }
+
     pub fn peerClosed(c: *Conn) bool {
+        if (c.peer_gone or c.write_state.err != null) return true;
         const fd = c.stream.socket.handle;
         var fds = [_]std.posix.pollfd{.{
             .fd = fd,
@@ -492,13 +525,40 @@ pub const Conn = struct {
         const n = std.posix.poll(&fds, 0) catch return false;
         if (n == 0) return false;
         const revents = fds[0].revents;
-        if ((revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) return true;
-        if ((revents & std.posix.POLL.IN) == 0) return false;
-        var peek_buf: [1]u8 = undefined;
-        const flags: c_int = std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT;
-        const r = std.c.recv(fd, &peek_buf, peek_buf.len, flags);
-        if (r == 0) return true; // FIN: peer closed cleanly
-        return false; // negative (EAGAIN) or data available → assume alive
+        if ((revents & std.posix.POLL.NVAL) != 0) {
+            c.peer_gone = true;
+            return true;
+        }
+        if (socketError(fd) != 0 or peerDetached(fd)) {
+            c.peer_gone = true;
+            return true;
+        }
+        const eof = (revents & std.posix.POLL.HUP) != 0 or blk: {
+            if ((revents & std.posix.POLL.IN) == 0) break :blk false;
+            var peek_buf: [1]u8 = undefined;
+            const flags: c_int = std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT;
+            const r = std.c.recv(fd, &peek_buf, peek_buf.len, flags);
+            break :blk r == 0;
+        };
+        if (!eof) return false;
+
+        // Peer sent FIN with zero socket error and peer still attached:
+        // On active HTTP SSE streams where comments are permitted, send a one-shot
+        // valid SSE comment (":\n\n") to force a closed peer's TCP stack to reply
+        // with RST while a half-closed reader (shutdown(SHUT_WR)) ACKs it.
+        if (c.sse_headers_sent and c.ws_mode == null and c.sse_comments_ok and !c.fin_probed) {
+            c.fin_probed = true;
+            c.writeAll(":\n\n") catch {
+                c.peer_gone = true;
+                return true;
+            };
+            c.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            if (socketError(fd) != 0 or peerDetached(fd)) {
+                c.peer_gone = true;
+                return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -1392,11 +1452,8 @@ test "Conn.peerClosed: alive socket returns false, closed peer returns true" {
     const server_fd = sv[0];
     const client_fd = sv[1];
 
-    // Build a Conn that wraps the server-side fd. We only need
-    // `stream.socket.handle` for peerClosed, so the Reader/Writer state
-    // can stay zeroed.
     var conn: Conn = undefined;
-    conn.stream = .{ .socket = .{ .handle = server_fd, .address = undefined } };
+    Conn.init(&conn, .{ .socket = .{ .handle = server_fd, .address = undefined } }, testing.io);
 
     // Healthy connection: no data pending, no FIN → peerClosed returns false.
     try testing.expect(!conn.peerClosed());
@@ -1409,6 +1466,182 @@ test "Conn.peerClosed: alive socket returns false, closed peer returns true" {
     const closed = conn.peerClosed();
     _ = std.c.close(server_fd);
     try testing.expect(closed);
+    try testing.expect(conn.peer_gone);
+}
+
+fn tcpLoopbackPairForTest() !struct { server_fd: std.posix.fd_t, client_fd: std.posix.fd_t } {
+    var listener = try startListener("127.0.0.1", 0);
+    defer listener.deinit(testing.io);
+    const client_stream = try listener.socket.address.connect(testing.io, .{ .mode = .stream });
+    const client_fd = client_stream.socket.handle;
+    errdefer _ = std.c.close(client_fd);
+    const accepted = std.c.accept(listener.socket.handle, null, null);
+    if (accepted < 0) return error.AcceptFailed;
+    return .{ .server_fd = accepted, .client_fd = client_fd };
+}
+
+fn waitUntilReadableForTest(fd: std.posix.fd_t, timeout_ms: i32) bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    return (std.posix.poll(&fds, timeout_ms) catch 0) > 0;
+}
+
+test "M-34: Conn.peerClosed distinguishes AF_UNIX shutdown(SHUT_WR) from close()" {
+    // 1. Non-streaming half-close stays open (peerClosed == false), then full close returns true.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv) == 0);
+        defer _ = std.c.close(sv[0]);
+        var client_open = true;
+        defer if (client_open) {
+            _ = std.c.close(sv[1]);
+        };
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        _ = std.posix.system.shutdown(sv[1], std.posix.SHUT.WR);
+        try testing.expect(!conn.peerClosed());
+        try testing.expect(!conn.peerClosed());
+
+        // Server can still deliver a full response to the half-closed client.
+        try conn.writeAll("ok");
+        var buf: [8]u8 = undefined;
+        const n = std.c.recv(sv[1], &buf, buf.len, 0);
+        try testing.expectEqual(@as(isize, 2), n);
+        try testing.expectEqualStrings("ok", buf[0..2]);
+
+        _ = std.c.close(sv[1]);
+        client_open = false;
+        try testing.expect(conn.peerClosed());
+        try testing.expect(conn.peer_gone);
+    }
+
+    // 2. Gemini SSE (sse_comments_ok == false) never emits ":\n\n" on AF_UNIX shutdown(SHUT_WR).
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        conn.sse_headers_sent = true;
+        conn.sse_comments_ok = false;
+        _ = std.posix.system.shutdown(sv[1], std.posix.SHUT.WR);
+        try testing.expect(!conn.peerClosed());
+        try testing.expect(!conn.fin_probed);
+        _ = std.c.close(sv[0]);
+
+        var buf: [16]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), readAllFromPair(sv[1], &buf).len);
+    }
+}
+
+test "M-34: Conn.peerClosed on AF_INET TCP distinguishes shutdown(SHUT_WR) from close(fd) and RST" {
+    // 1. Non-streaming TCP shutdown(SHUT_WR): peerClosed returns false and response delivers cleanly.
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+        defer _ = std.c.close(pair.client_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        _ = std.posix.system.shutdown(pair.client_fd, std.posix.SHUT.WR);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        try testing.expect(!conn.peerClosed());
+        try testing.expect(!conn.peer_gone);
+        try conn.writeAll("{\"ok\":true}");
+
+        var buf: [64]u8 = undefined;
+        const n = std.c.recv(pair.client_fd, &buf, buf.len, 0);
+        try testing.expectEqual(@as(isize, 11), n);
+        try testing.expectEqualStrings("{\"ok\":true}", buf[0..11]);
+    }
+
+    // 2. Non-streaming TCP RST (SO_LINGER={1,0}): peerClosed returns true and latches peer_gone.
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        const Linger = extern struct { l_onoff: c_int, l_linger: c_int };
+        const linger: Linger = .{ .l_onoff = 1, .l_linger = 0 };
+        _ = std.c.setsockopt(pair.client_fd, std.posix.SOL.SOCKET, std.posix.SO.LINGER, @ptrCast(&linger), @sizeOf(Linger));
+        _ = std.c.close(pair.client_fd);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        try testing.expect(conn.peerClosed());
+        try testing.expect(conn.peer_gone);
+        // Must remain latched true on subsequent calls even though SO_ERROR clears on read.
+        try testing.expect(conn.peerClosed());
+    }
+
+    // 3. SSE TCP shutdown(SHUT_WR): one-shot ":\n\n" probe is ACKed, peerClosed stays false, data flows.
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+        defer _ = std.c.close(pair.client_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        conn.sse_headers_sent = true;
+        _ = std.posix.system.shutdown(pair.client_fd, std.posix.SHUT.WR);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        try testing.expect(!conn.peerClosed());
+        try testing.expect(conn.fin_probed);
+        try testing.expect(!conn.peer_gone);
+        // Second call must not emit a duplicate probe.
+        try testing.expect(!conn.peerClosed());
+
+        try conn.writeAll("data: ok\n\n");
+        var buf: [64]u8 = undefined;
+        var got: usize = 0;
+        while (got < ":\n\ndata: ok\n\n".len) {
+            const n = std.c.recv(pair.client_fd, buf[got..].ptr, buf.len - got, 0);
+            try testing.expect(n > 0);
+            got += @intCast(n);
+        }
+        try testing.expectEqualStrings(":\n\ndata: ok\n\n", buf[0..got]);
+    }
+
+    // 4. SSE TCP clean close(fd): one-shot ":\n\n" probe triggers RST and detects disconnect on call 1.
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        conn.sse_headers_sent = true;
+        _ = std.c.close(pair.client_fd);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        try testing.expect(conn.peerClosed());
+        try testing.expect(conn.fin_probed);
+        try testing.expect(conn.peer_gone);
+    }
+
+    // 5. Gemini SSE (sse_comments_ok == false) TCP shutdown(SHUT_WR): never writes ":\n\n".
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.client_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        conn.sse_headers_sent = true;
+        conn.sse_comments_ok = false;
+        _ = std.posix.system.shutdown(pair.client_fd, std.posix.SHUT.WR);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        try testing.expect(!conn.peerClosed());
+        try testing.expect(!conn.fin_probed);
+        try conn.writeAll("data: {}\n\n");
+        _ = std.c.close(pair.server_fd);
+
+        var buf: [64]u8 = undefined;
+        const got = readAllFromPair(pair.client_fd, &buf);
+        try testing.expectEqualStrings("data: {}\n\n", got);
+    }
 }
 
 /// Runs `Conn.close` after one response, with a peer that stays connected, and checks whether it

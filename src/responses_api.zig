@@ -933,6 +933,10 @@ fn finishResponsesTurn(
     turn: ResponsesTurn,
     req_id: u64,
 ) !void {
+    if (!responsesStoresFinish(result.finish_reason, true)) {
+        log.info("  <- {d}+{d} tokens [client_disconnect] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, req_id });
+        return;
+    }
     var ended = try reply_mod.settle(allocator, generation_stream.generatedOf(result), .{
         .reading = reply_ctx.reading,
         .stops = cfg.stop_sequences.items,
@@ -946,11 +950,6 @@ fn finishResponsesTurn(
     defer ended.deinit(allocator);
     const final_text = ended.text;
     const finish_reason = ended.finish_reason;
-
-    if (!responsesStoresFinish(finish_reason, true)) {
-        log.info("  <- {d}+{d} tokens [client_disconnect] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, req_id });
-        return;
-    }
     var perf_buf: [160]u8 = undefined;
     const perf = generation_stream.formatPerfBracket(&perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
     log.info("  <- {d}+{d} tokens{s} [{s}] [{s}] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, if (cfg.is_stream) " streamed" else "", perf, finish_reason, req_id });

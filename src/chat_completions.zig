@@ -467,6 +467,11 @@ pub fn handleNonStreamingGeneration(
     const result = try generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, request_admission.getTimeoutNs(), slot_ve, media_chain, cache_key, mrope, kv_quant_override, stream, .{ .stops = stop_sequences }, thought, request_id);
     defer result.deinit(allocator);
 
+    if (std.mem.eql(u8, result.finish_reason, "client_disconnect")) {
+        log.info("  <- {d}+{d} tokens [client_disconnect] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, request_id });
+        return;
+    }
+
     // Template-opened think block (Qwen 3.5/3.6): unclosed output is reasoning.
     const opens_think = request_arm.promptOpensThink(allocator, tok, prompt_ids);
     const reading = generation_stream.replyReading(tok, sampling);
