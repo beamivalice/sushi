@@ -713,57 +713,89 @@ pub fn splitThinkBlock(reading: Reading, text: []const u8, thinking: bool, opene
 /// content back to `parseToolCalls` (the /v1/messages non-streaming path).
 /// Every arm below returns raw slices; the cut is applied ONCE in the wrapper
 /// above so a new arm cannot forget it.
+fn thinkCloseLenAt(reading: Reading, text: []const u8) ?usize {
+    const lead = reading.lead();
+    if (!std.mem.startsWith(u8, text, lead)) return null;
+    const l = thinkCloseTagLenAt(text[lead.len..]) orelse return null;
+    return lead.len + l;
+}
+
+fn trimLeadingOrphanCloserTags(reading: Reading, text: []const u8) []const u8 {
+    var s = std.mem.trimStart(u8, text, "\n ");
+    while (true) {
+        if (reading.readsChannel() and std.mem.startsWith(u8, s, "<channel|>")) {
+            s = std.mem.trimStart(u8, s["<channel|>".len..], "\n ");
+        } else if (thinkCloseLenAt(reading, s)) |l| {
+            s = std.mem.trimStart(u8, s[l..], "\n ");
+        } else {
+            return s;
+        }
+    }
+}
+
+fn trimTrailingThinkClosersIfPresent(reading: Reading, content: []const u8) []const u8 {
+    const t = std.mem.trimEnd(u8, content, "\n \t\r");
+    if ((reading.readsChannel() and std.mem.endsWith(u8, t, "<channel|>")) or endsWithThinkCloseTag(reading, t) != null) {
+        return trimTrailingThinkClosers(reading, content);
+    }
+    return content;
+}
+
 pub fn splitThinkBlockKeepingMarkup(reading: Reading, text: []const u8, thinking: bool, opened_by_template: bool) ThinkSplit {
     var tags: Tags = .{ .reading = reading, .opened = opened_by_template };
     // Gemma 4 style: <|channel>thought\n...<channel|>\n<|channel>\ncontent
     if (tool_reading.firstOutsideCalls(text, 0, true, &tags, .channel_close)) |close| {
-        const end = close.pos;
-        const think_tag = "<|channel>thought\n";
         const has_open = std.mem.startsWith(u8, text, "<|channel>thought");
-        var reasoning_start: usize = if (std.mem.startsWith(u8, text, think_tag)) think_tag.len else if (has_open) "<|channel>thought".len else 0;
-        var trimmed = false;
-        const chan_lead = leadLenAt(text, reasoning_start);
-        if (has_open and chan_lead > 0 and std.mem.startsWith(u8, text[reasoning_start + chan_lead ..], "\n")) {
-            reasoning_start += chan_lead;
-            trimmed = true;
+        if (has_open or opened_by_template) {
+            const end = close.pos;
+            const think_tag = "<|channel>thought\n";
+            var reasoning_start: usize = if (std.mem.startsWith(u8, text, think_tag)) think_tag.len else if (has_open) "<|channel>thought".len else 0;
+            var trimmed = false;
+            const chan_lead = leadLenAt(text, reasoning_start);
+            if (has_open and chan_lead > 0 and std.mem.startsWith(u8, text[reasoning_start + chan_lead ..], "\n")) {
+                reasoning_start += chan_lead;
+                trimmed = true;
+            }
+            const reasoning = std.mem.trim(u8, text[reasoning_start..end], "\n ");
+            var content = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
+            // Strip the content channel tag: <|channel>\n or <|channel>. A
+            // re-opened THOUGHT channel (`<|channel>thought…`) is NOT a content
+            // opener — stripping its `<|channel>` prefix here left a bare "thought"
+            // in visible content (2026-06-19 live); leave it for stripTrailingThinkOpen.
+            if (std.mem.startsWith(u8, content, "<|channel>\n")) {
+                content = content[11..];
+            } else if (std.mem.startsWith(u8, content, "<|channel>") and !std.mem.startsWith(u8, content, "<|channel>thought")) {
+                content = content[10..];
+            }
+            content = std.mem.trimStart(u8, content, "\n ");
+            return .{
+                .reasoning_content = if (reasoning.len > 0) reasoning else null,
+                .content = trimTrailingThinkClosers(reading, stripTrailingThinkOpen(reading, content)),
+                .closed = true,
+                .reasoning_trimmed = trimmed,
+            };
         }
-        const reasoning = std.mem.trim(u8, text[reasoning_start..end], "\n ");
-        var content = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
-        // Strip the content channel tag: <|channel>\n or <|channel>. A
-        // re-opened THOUGHT channel (`<|channel>thought…`) is NOT a content
-        // opener — stripping its `<|channel>` prefix here left a bare "thought"
-        // in visible content (2026-06-19 live); leave it for stripTrailingThinkOpen.
-        if (std.mem.startsWith(u8, content, "<|channel>\n")) {
-            content = content[11..];
-        } else if (std.mem.startsWith(u8, content, "<|channel>") and !std.mem.startsWith(u8, content, "<|channel>thought")) {
-            content = content[10..];
-        }
-        content = std.mem.trimStart(u8, content, "\n ");
-        return .{
-            .reasoning_content = if (reasoning.len > 0) reasoning else null,
-            .content = trimTrailingThinkClosers(reading, stripTrailingThinkOpen(reading, content)),
-            .closed = true,
-            .reasoning_trimmed = trimmed,
-        };
     }
     // Standard style: <think>...</think>
     if (indexOfThinkCloseTagIn(&tags, text, 0)) |close| {
         const open_len = thinkOpenLenAt(reading, text);
-        var reasoning_start: usize = open_len orelse 0;
-        var trimmed = false;
-        const open_lead = leadLenAt(text, reasoning_start);
-        if (open_len != null and open_lead > 0 and std.mem.startsWith(u8, text[reasoning_start + open_lead ..], "\n")) {
-            reasoning_start += open_lead;
-            trimmed = true;
+        if (open_len != null or opened_by_template) {
+            var reasoning_start: usize = open_len orelse 0;
+            var trimmed = false;
+            const open_lead = leadLenAt(text, reasoning_start);
+            if (open_len != null and open_lead > 0 and std.mem.startsWith(u8, text[reasoning_start + open_lead ..], "\n")) {
+                reasoning_start += open_lead;
+                trimmed = true;
+            }
+            const reasoning = std.mem.trim(u8, text[reasoning_start..close.pos], "\n ");
+            const content = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
+            return .{
+                .reasoning_content = if (reasoning.len > 0) reasoning else null,
+                .content = trimTrailingThinkClosers(reading, stripTrailingThinkOpen(reading, content)),
+                .closed = true,
+                .reasoning_trimmed = trimmed,
+            };
         }
-        const reasoning = std.mem.trim(u8, text[reasoning_start..close.pos], "\n ");
-        const content = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
-        return .{
-            .reasoning_content = if (reasoning.len > 0) reasoning else null,
-            .content = trimTrailingThinkClosers(reading, stripTrailingThinkOpen(reading, content)),
-            .closed = true,
-            .reasoning_trimmed = trimmed,
-        };
     }
     if (thinking) {
         // Unclosed think block: split policy depends on whether the model's
@@ -783,7 +815,8 @@ pub fn splitThinkBlockKeepingMarkup(reading: Reading, text: []const u8, thinking
         // answer; the dangling thought is reasoning. The raw opener tag must
         // never leak into visible content.
         if (lastUnclosedThinkOpenIn(&tags, text)) |o| {
-            const content = std.mem.trimEnd(u8, std.mem.trimStart(u8, text[0..o.pos], "\n "), "\n ");
+            const pre = trimLeadingOrphanCloserTags(reading, text[0..o.pos]);
+            const content = trimTrailingThinkClosersIfPresent(reading, std.mem.trimEnd(u8, pre, "\n "));
             const reasoning = std.mem.trimStart(u8, text[o.after..], "\n ");
             return .{
                 .reasoning_content = if (reasoning.len > 0) reasoning else null,
@@ -792,18 +825,25 @@ pub fn splitThinkBlockKeepingMarkup(reading: Reading, text: []const u8, thinking
         }
         // No thought block, but the model may have emitted (or been truncated
         // right after) a dangling Gemma 4 *content* channel opener `<|channel>`
-        // / `<|channel>\n`. Strip it so a cut-off reply never leaks the raw
-        // control tag into visible content; whatever follows is the answer.
-        var content = std.mem.trimStart(u8, text, "\n ");
-        if (!reading.readsChannel()) return .{ .reasoning_content = null, .content = content };
-        if (std.mem.startsWith(u8, content, "<|channel>\n")) {
-            content = content[11..];
-        } else if (std.mem.startsWith(u8, content, "<|channel>")) {
-            content = content[10..];
+        // / `<|channel>\n` or orphan close tags. Strip them so a cut-off reply
+        // never leaks raw control tags into visible content; whatever follows
+        // is the answer.
+        var content = trimLeadingOrphanCloserTags(reading, text);
+        if (reading.readsChannel()) {
+            if (std.mem.startsWith(u8, content, "<|channel>\n")) {
+                content = content[11..];
+            } else if (std.mem.startsWith(u8, content, "<|channel>")) {
+                content = content[10..];
+            }
+            content = trimLeadingOrphanCloserTags(reading, content);
         }
-        return .{ .reasoning_content = null, .content = std.mem.trimStart(u8, content, "\n ") };
+        return .{ .reasoning_content = null, .content = trimTrailingThinkClosersIfPresent(reading, content) };
     }
-    return .{ .reasoning_content = null, .content = text };
+    const trimmed_lead = std.mem.trimStart(u8, text, "\n ");
+    const has_lead_closer = (reading.readsChannel() and std.mem.startsWith(u8, trimmed_lead, "<channel|>")) or
+        thinkCloseLenAt(reading, trimmed_lead) != null;
+    const content = if (has_lead_closer) trimLeadingOrphanCloserTags(reading, trimmed_lead) else text;
+    return .{ .reasoning_content = null, .content = trimTrailingThinkClosersIfPresent(reading, content) };
 }
 
 fn startsWithThinkOpen(reading: Reading, text: []const u8) bool {
@@ -853,15 +893,11 @@ fn skipContentChannelTag(reading: Reading, text: []const u8, start: usize) usize
 /// (only `"\n "` or an optional content channel opener follows it).
 /// Byte length of the visible prose prefix in `text` BEFORE the first think/channel
 /// block starts. Returns `0` when `opened_by_template` is true or when `text` begins
-/// with a think/channel opener or an implicit leading close tag.
+/// with a think/channel opener.
 pub fn firstThoughtPrefixLen(reading: Reading, text: []const u8, opened_by_template: bool) usize {
     if (opened_by_template) return 0;
     var tags: Tags = .{ .reading = reading };
-    const open_pos = if (nextThinkOpenIn(&tags, text, 0)) |o| o.pos else text.len;
-    if (nextThinkCloseIn(&tags, text, 0)) |lc| {
-        if (lc.pos < open_pos) return 0;
-    }
-    return open_pos;
+    return if (nextThinkOpenIn(&tags, text, 0)) |o| o.pos else text.len;
 }
 
 /// Byte index immediately after the last closed think/channel thought (and any
@@ -873,9 +909,8 @@ pub fn lastClosedThoughtEnd(reading: Reading, text: []const u8, opened_by_templa
     var last_end: ?usize = null;
     const starts_with_open = startsWithThinkOpen(reading, text);
 
-    if (nextThinkCloseIn(&tags, text, 0)) |lc| {
-        const open_pos = if (nextThinkOpenIn(&tags, text, 0)) |o| o.pos else text.len;
-        if (lc.pos < open_pos or (opened_by_template and !starts_with_open)) {
+    if (opened_by_template and !starts_with_open) {
+        if (nextThinkCloseIn(&tags, text, 0)) |lc| {
             pos = skipContentChannelTag(reading, text, lc.after);
             last_end = pos;
         }
@@ -1051,21 +1086,20 @@ pub fn thoughtBodySpans(reading: Reading, allocator: std.mem.Allocator, text: []
 
     const starts_with_open = startsWithThinkOpen(reading, text);
 
-    // Template-opened leading block: a close tag before any opener, or (when the
-    // prompt opened the thought and the reply did not start with its own opener)
-    // everything up to the first close tag.
-    if (nextThinkCloseIn(&tags, text, 0)) |lc| {
-        const open_pos = if (nextThinkOpenIn(&tags, text, 0)) |o| o.pos else text.len;
-        if (lc.pos < open_pos or (opened_by_template and !starts_with_open)) {
+    // Template-opened leading block: when the prompt opened the thought and the
+    // reply did not start with its own opener, everything up to the first close
+    // tag (or end of reply if unclosed) is reasoning.
+    if (opened_by_template and !starts_with_open) {
+        if (nextThinkCloseIn(&tags, text, 0)) |lc| {
             const body = trimThoughtMarkup(reading, std.mem.trim(u8, text[0..lc.pos], "\n "));
             try appendSlice(allocator, &spans, text, body);
             closed_blocks += 1;
             pos = skipContentChannelTag(reading, text, lc.after);
+        } else {
+            const body = trimLeakedToolMarkup(reading, std.mem.trimStart(u8, text, "\n "));
+            try appendSlice(allocator, &spans, text, body);
+            return spans.toOwnedSlice(allocator);
         }
-    } else if (opened_by_template and !starts_with_open) {
-        const body = trimLeakedToolMarkup(reading, std.mem.trimStart(u8, text, "\n "));
-        try appendSlice(allocator, &spans, text, body);
-        return spans.toOwnedSlice(allocator);
     }
 
     while (nextThinkOpenIn(&tags, text, pos)) |o| {
@@ -1263,14 +1297,12 @@ pub fn normalizeEmbeddedThinkBlocks(reading: Reading, allocator: std.mem.Allocat
 
     const starts_with_open = startsWithThinkOpen(reading, text);
 
-    // Template-opened leading block: a close tag BEFORE any opener (Qwen
-    // renders `…assistant\n<think>\n` into the prompt, so output starts
-    // mid-thought and contains only the close), or through the first close when
-    // the prompt opened the thought and the reply did not start with an opener.
+    // Template-opened leading block: when the prompt opened the thought and the
+    // reply did not start with its own opener, everything up to the first close
+    // tag is reasoning.
     var tags: Tags = .{ .reading = reading, .opened = opened_by_template };
-    if (nextThinkCloseIn(&tags, text, 0)) |lc| {
-        const open_pos = if (nextThinkOpenIn(&tags, text, 0)) |o| o.pos else text.len;
-        if (lc.pos < open_pos or (opened_by_template and !starts_with_open)) {
+    if (opened_by_template and !starts_with_open) {
+        if (nextThinkCloseIn(&tags, text, 0)) |lc| {
             try reasoning_parts.append(allocator, trimThoughtMarkup(reading, std.mem.trim(u8, text[0..lc.pos], "\n ")));
             style_think = lc.is_think_style;
             style_set = true;
@@ -1288,8 +1320,13 @@ pub fn normalizeEmbeddedThinkBlocks(reading: Reading, allocator: std.mem.Allocat
         };
         const found: ?TagAt = tool_reading.firstOutsideCalls(text, o.after, true, &tags, if (o.is_think_style) .think_close else .channel_close);
         const close = found orelse {
-            // With no closed block the split's own unclosed arm reads the opener.
-            if (closed_blocks == 0) break;
+            // With no closed block the split's own unclosed arm reads the opener;
+            // still strip any orphan close tags preceding the opener so prose stays clean.
+            if (closed_blocks == 0) {
+                stripped_closer = try spansWithoutClosers(reading, allocator, &spans, text, pos, o.pos) or stripped_closer;
+                if (stripped_closer) try spans.append(allocator, .{ .from = o.pos, .to = text.len });
+                break;
+            }
             // A thought re-opened and cut by the end of the reply is reasoning, cut as an unclosed thought just as a stream cuts it.
             stripped_closer = try spansWithoutClosers(reading, allocator, &spans, text, pos, o.pos) or stripped_closer;
             try part_ends.append(allocator, spans.items.len);
@@ -1309,8 +1346,17 @@ pub fn normalizeEmbeddedThinkBlocks(reading: Reading, allocator: std.mem.Allocat
         pos = skipContentChannelTag(reading, text, close.pos + close.len);
     }
 
-    // Rewrite only when a closed block exists beyond the single leading one.
-    if (closed_blocks == 0) return null;
+    // Rewrite when any orphan closer was stripped (even with zero closed blocks) or
+    // when a closed block exists beyond a single leading one.
+    if (closed_blocks == 0) {
+        if (!stripped_closer) return null;
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        for (spans.items) |k| {
+            if (k.from < k.to) try out.appendSlice(allocator, text[k.from..k.to]);
+        }
+        return try out.toOwnedSlice(allocator);
+    }
     if (closed_blocks == 1 and first_block_leading and !stripped_closer) return null;
 
     var joined = std.ArrayList(u8).empty;
@@ -1406,26 +1452,6 @@ pub fn streamShouldBufferForTools(reading: Reading, buf: []const u8) bool {
     return streamShouldBufferForToolsScan(buf, &scan);
 }
 
-const BareJsonHold = enum { none, wait, call };
-
-/// Whether `buf` holds a bare JSON call (its first `{`, at `brace`, is followed by `"name"`), or holds what may still turn
-/// into one: a `{` that may grow into `{"name"`, a trailing `[`, or a backtick run or fence line that may lead to the `{`.
-fn bareJsonHold(buf: []const u8, brace: ?usize) BareJsonHold {
-    const key = "\"name\"";
-    if (brace) |b| {
-        const after = std.mem.trimStart(u8, buf[b + 1 ..], " \t\r\n");
-        if (std.mem.startsWith(u8, after, key)) return .call;
-        return if (after.len < key.len and std.mem.startsWith(u8, key, after)) .wait else .none;
-    }
-    const tail = std.mem.trimEnd(u8, buf[buf.len -| 64..], " \t\r\n");
-    if (std.mem.endsWith(u8, tail, "[")) return .wait;
-    const line = tail[if (std.mem.lastIndexOfScalar(u8, tail, '\n')) |nl| nl + 1 else 0..];
-    var ticks: usize = 0;
-    while (ticks < line.len and line[ticks] == '`') ticks += 1;
-    if (ticks > 0 and (ticks == line.len or (ticks >= 3 and std.mem.indexOfAny(u8, line[ticks..], " \t`") == null))) return .wait;
-    return .none;
-}
-
 /// Trailing partial prefixes — the next streamed token could complete any
 /// of these into a real tool open.
 fn toolTailHolds(buf: []const u8) bool {
@@ -1487,6 +1513,7 @@ pub const ToolHoldScan = struct {
     /// The first `{` of the text, where a bare JSON call starts, and how far it was looked for.
     brace: ?usize = null,
     brace_scan: usize = 0,
+    bare_json: tool_reading.BareJsonCandidate = .{},
     /// Bytes the last call searched; test-visible.
     last_scan_span: usize = 0,
 
@@ -1502,7 +1529,7 @@ pub const ToolHoldScan = struct {
             self.brace = std.mem.indexOfScalarPos(u8, buf, self.brace_scan, '{');
             self.brace_scan = buf.len;
         }
-        switch (bareJsonHold(buf, self.brace)) {
+        switch (self.bare_json.advance(buf, self.brace)) {
             .call => return true,
             .wait => self.pending = true,
             .none => {},
@@ -1516,7 +1543,6 @@ pub const ToolHoldScan = struct {
         const from = self.checked -| overlap;
         self.last_scan_span = buf.len - from;
         const win = buf[from..];
-        if (buf.len > 0 and buf[0] == '{' and std.mem.indexOf(u8, win, "\"name\"") != null) return self.latch();
         if (self.bareJsonCall(buf)) return self.latch();
         for (needles) |n| if (std.mem.indexOf(u8, win, n) != null) return self.latch();
 
@@ -1940,7 +1966,8 @@ pub fn streamThinkGateScan(
     prompt_opened_think: bool,
     scan: *ThinkScan,
 ) StreamThinkGate {
-    const initial_thought = (enable_thinking or prompt_opened_think) and !think_closed;
+    _ = enable_thinking;
+    const initial_thought = prompt_opened_think and !think_closed;
     if (scan.checked_upto > 0 and scan.initial_thought != initial_thought) scan.reset();
     scan.initial_thought = initial_thought;
     scan.opened = prompt_opened_think and !think_closed;

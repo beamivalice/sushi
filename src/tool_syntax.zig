@@ -46,10 +46,13 @@ pub fn jsonIsValidObject(allocator: std.mem.Allocator, s: []const u8) bool {
     return parsed.value == .object;
 }
 
-/// JSON read so that a rewrite never reprints a number: every number stays its spelling (`number_string`), `1.50` is
-/// not `1.5`.
+/// JSON read so that a rewrite never reprints a number (every number stays its spelling, `1.50` is not `1.5`)
+/// and duplicate keys resolve last-wins rather than failing with `error.DuplicateField`.
 pub fn parseArgs(allocator: std.mem.Allocator, text: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, text, .{ .parse_numbers = false });
+    return std.json.parseFromSlice(std.json.Value, allocator, text, .{
+        .parse_numbers = false,
+        .duplicate_field_behavior = .use_last,
+    });
 }
 
 /// Return the substring of `content` covering the first brace-balanced JSON

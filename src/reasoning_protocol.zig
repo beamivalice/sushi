@@ -770,6 +770,7 @@ pub const Delivery = struct {
     pending_len: usize = 0,
     reasoning_started: bool = false,
     content_started: bool = false,
+    held_ws: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
     content: std.ArrayList(u8) = .empty,
 
@@ -778,6 +779,7 @@ pub const Delivery = struct {
     }
 
     pub fn deinit(self: *Delivery, allocator: std.mem.Allocator) void {
+        self.held_ws.deinit(allocator);
         self.reasoning.deinit(allocator);
         self.content.deinit(allocator);
     }
@@ -793,6 +795,14 @@ pub const Delivery = struct {
     fn emitReasoning(self: *Delivery, allocator: std.mem.Allocator, b: u8) !void {
         if (!self.reasoning_started and (b == ' ' or b == '\n')) return;
         self.reasoning_started = true;
+        if (b == ' ' or b == '\n') {
+            try self.held_ws.append(allocator, b);
+            return;
+        }
+        if (self.held_ws.items.len > 0) {
+            try self.reasoning.appendSlice(allocator, self.held_ws.items);
+            self.held_ws.clearRetainingCapacity();
+        }
         try self.reasoning.append(allocator, b);
     }
 
@@ -811,6 +821,7 @@ pub const Delivery = struct {
             self.consumed_bytes += 1;
             if (is_content) {
                 try self.flushPending(allocator);
+                self.held_ws.clearRetainingCapacity();
                 if (!self.content_started and (b == ' ' or b == '\n')) continue;
                 self.content_started = true;
                 try self.content.append(allocator, b);
@@ -853,6 +864,7 @@ pub const Delivery = struct {
 
     pub fn finish(self: *Delivery, allocator: std.mem.Allocator) !void {
         try self.flushPending(allocator);
+        self.held_ws.clearRetainingCapacity();
     }
 };
 
@@ -1807,4 +1819,113 @@ test "Gemma prompt can end immediately after the thought channel name" {
     p.configureChannels();
     try testing.expect(p.startFromPrompt("<|turn>model\n<|channel>thought"));
     try testing.expectEqual(Phase.reasoning, p.startState().phase);
+}
+
+test "Rule 2 (M-53): Delivery holds trailing spaces/newlines across token splits, multi-thought channels, and truncation" {
+    const a = testing.allocator;
+
+    // 1. Bare `<think>` with trailing spaces/newlines before `</think>`: every chunk size matches batch trim.
+    {
+        var p = Protocol{ .kind = .bare_think };
+        try testing.expect(p.setCloser(BARE_THINK_CLOSER));
+        const text = " \nstep 1\nstep 2 \n \n</think>\n{\"ok\":true}";
+        const payload_byte = std.mem.indexOf(u8, text, "</think>").? + "</think>".len;
+
+        var batch = Delivery.init(&p);
+        defer batch.deinit(a);
+        batch.payload_byte = payload_byte;
+        try batch.feed(a, text);
+        try batch.finish(a);
+        const want_reasoning = std.mem.trim(u8, batch.reasoning.items, "\n ");
+        try testing.expectEqualStrings("step 1\nstep 2", want_reasoning);
+        try testing.expectEqualStrings(want_reasoning, batch.reasoning.items);
+
+        for ([_]usize{ 1, 2, 3, 5, 7, 13, text.len }) |step| {
+            var stream = Delivery.init(&p);
+            defer stream.deinit(a);
+            stream.payload_byte = payload_byte;
+            var got_r: std.ArrayList(u8) = .empty;
+            defer got_r.deinit(a);
+            var got_c: std.ArrayList(u8) = .empty;
+            defer got_c.deinit(a);
+
+            var off: usize = 0;
+            while (off < text.len) {
+                const end = @min(off + step, text.len);
+                try stream.feed(a, text[off..end]);
+                try got_r.appendSlice(a, stream.reasoning.items);
+                try got_c.appendSlice(a, stream.content.items);
+                off = end;
+            }
+            stream.clearOutput();
+            try stream.finish(a);
+            try got_r.appendSlice(a, stream.reasoning.items);
+            try testing.expectEqualStrings(want_reasoning, got_r.items);
+            try testing.expectEqualStrings("{\"ok\":true}", got_c.items);
+        }
+    }
+
+    // 2. Multi-thought Gemma channels with trailing whitespace in each block and an empty trailing thought.
+    {
+        const json = "{\"note\":\"ok\"}";
+        try expectRoutedAtEverySplit(
+            .gemma,
+            "<|turn>model\n",
+            "<|channel>thought\nfirst \n<channel|><|channel>thought\nsecond \n <channel|><|channel>\n" ++ json,
+            "first \n\nsecond",
+            json,
+        );
+        try expectRoutedAtEverySplit(
+            .gemma,
+            "<|turn>model\n",
+            "<|channel>thought\nfirst \n<channel|><|channel>thought\n \n<channel|><|channel>\n" ++ json,
+            "first",
+            json,
+        );
+    }
+
+    // 3. Truncated generation (`max_tokens`, no payload byte / no close tag): trailing whitespace discarded on finish(),
+    //    while whitespace before a partial closer is flushed with the partial closer identically to batch trim.
+    {
+        var p = Protocol{ .kind = .bare_think };
+        try testing.expect(p.setCloser(BARE_THINK_CLOSER));
+
+        const trunc_ws = " \nstep 1 \n  ";
+        for ([_]usize{ 1, 2, 4, trunc_ws.len }) |step| {
+            var d = Delivery.init(&p);
+            defer d.deinit(a);
+            var got_r: std.ArrayList(u8) = .empty;
+            defer got_r.deinit(a);
+            var off: usize = 0;
+            while (off < trunc_ws.len) {
+                const end = @min(off + step, trunc_ws.len);
+                try d.feed(a, trunc_ws[off..end]);
+                try got_r.appendSlice(a, d.reasoning.items);
+                off = end;
+            }
+            d.clearOutput();
+            try d.finish(a);
+            try got_r.appendSlice(a, d.reasoning.items);
+            try testing.expectEqualStrings("step 1", got_r.items);
+        }
+
+        const trunc_partial = "step 1 \n</th";
+        for ([_]usize{ 1, 3, trunc_partial.len }) |step| {
+            var d = Delivery.init(&p);
+            defer d.deinit(a);
+            var got_r: std.ArrayList(u8) = .empty;
+            defer got_r.deinit(a);
+            var off: usize = 0;
+            while (off < trunc_partial.len) {
+                const end = @min(off + step, trunc_partial.len);
+                try d.feed(a, trunc_partial[off..end]);
+                try got_r.appendSlice(a, d.reasoning.items);
+                off = end;
+            }
+            d.clearOutput();
+            try d.finish(a);
+            try got_r.appendSlice(a, d.reasoning.items);
+            try testing.expectEqualStrings("step 1 \n</th", got_r.items);
+        }
+    }
 }

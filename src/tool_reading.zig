@@ -803,3 +803,242 @@ pub fn attributeName(text: []const u8, start: usize) ?[]const u8 {
     if (name.len == 0 or std.mem.indexOfAny(u8, name, "<>\r\n") != null) return null;
     return name;
 }
+
+pub const BareJsonVerdict = enum { none, wait, call };
+
+fn isJsonWs(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+fn bareJsonPrefixHold(buf: []const u8) BareJsonVerdict {
+    const tail = std.mem.trimEnd(u8, buf[buf.len -| 64..], " \t\r\n");
+    if (std.mem.endsWith(u8, tail, "[")) return .wait;
+    const line = tail[if (std.mem.lastIndexOfScalar(u8, tail, '\n')) |nl| nl + 1 else 0..];
+    var ticks: usize = 0;
+    while (ticks < line.len and line[ticks] == '`') ticks += 1;
+    if (ticks > 0 and (ticks == line.len or (ticks >= 3 and std.mem.indexOfAny(u8, line[ticks..], " \t`") == null))) return .wait;
+    return .none;
+}
+
+/// Shared incremental bare-JSON tool-call candidate scanner at L2 (`tool_reading.zig`).
+/// Used by both streaming `ToolHoldScan` (`think_tags.zig`) and batch `appendBareJsonCalls`
+/// (`tool_calls/json_repair.zig`) so untagged JSON objects agree identically across stream
+/// and non-stream.
+///
+/// Allowlisted top-level keys before `"name"`: `"arguments"`, `"parameters"`, `"id"`, `"type"`.
+/// - Non-payload metadata (`"id"`, `"type"`) before `"name"`/`"arguments"`/`"parameters"` is
+///   bounded to `<= max_meta_bytes` (256 bytes) so prose JSON never stalls long.
+/// - Payload values under `"arguments"`/`"parameters"` are uncapped (e.g. a 10 KiB
+///   `{"arguments":{"content":"..."},"name":"write_file"}` stays buffered until `"name":`).
+/// - Any non-allowlisted top-level key or non-JSON token rejects immediately (`.none`).
+pub const BareJsonCandidate = struct {
+    pub const max_meta_bytes: usize = 256;
+
+    const State = enum {
+        expect_open,
+        expect_key_or_end,
+        in_key,
+        expect_colon,
+        expect_value,
+        in_val_string,
+        in_val_container,
+        in_val_primitive,
+        expect_comma_or_end,
+    };
+
+    const allow_keys = [_][]const u8{ "name", "arguments", "parameters", "id", "type" };
+
+    brace: ?usize = null,
+    cursor: usize = 0,
+    state: State = .expect_open,
+    verdict: BareJsonVerdict = .wait,
+    key_buf: [16]u8 = undefined,
+    key_len: u8 = 0,
+    key_is_name: bool = false,
+    seen_payload_key: bool = false,
+    meta_bytes: usize = 0,
+    val_depth: usize = 0,
+    in_string: bool = false,
+    escape: bool = false,
+
+    pub fn reset(self: *BareJsonCandidate) void {
+        self.* = .{};
+    }
+
+    fn keyPrefixAllowed(prefix: []const u8) bool {
+        for (allow_keys) |k| {
+            if (prefix.len <= k.len and std.mem.startsWith(u8, k, prefix)) return true;
+        }
+        return false;
+    }
+
+    fn reject(self: *BareJsonCandidate) BareJsonVerdict {
+        self.verdict = .none;
+        return .none;
+    }
+
+    /// Incrementally advance over `buf` from the candidate `{` at `brace`.
+    /// When `brace == null`, checks whether the buffer tail holds a leading `[` or
+    /// markdown fence line that may precede a bare JSON object.
+    pub fn advance(self: *BareJsonCandidate, buf: []const u8, brace: ?usize) BareJsonVerdict {
+        if (brace == null) {
+            if (self.brace != null) self.reset();
+            return bareJsonPrefixHold(buf);
+        }
+        const b = brace.?;
+        if (self.brace != b or buf.len < self.cursor) {
+            self.reset();
+            self.brace = b;
+            self.cursor = b;
+        }
+        if (self.verdict != .wait) return self.verdict;
+
+        while (self.cursor < buf.len) {
+            const c = buf[self.cursor];
+            self.cursor += 1;
+            if (!self.seen_payload_key) {
+                self.meta_bytes += 1;
+                if (self.meta_bytes > max_meta_bytes) return self.reject();
+            }
+            switch (self.state) {
+                .expect_open => {
+                    if (c != '{') return self.reject();
+                    self.state = .expect_key_or_end;
+                },
+                .expect_key_or_end => {
+                    if (isJsonWs(c)) continue;
+                    if (c == '"') {
+                        self.key_len = 0;
+                        self.key_is_name = false;
+                        self.escape = false;
+                        self.state = .in_key;
+                    } else {
+                        return self.reject();
+                    }
+                },
+                .in_key => {
+                    if (self.escape or c == '\\') return self.reject();
+                    if (c == '"') {
+                        const key = self.key_buf[0..self.key_len];
+                        if (std.mem.eql(u8, key, "name")) {
+                            self.key_is_name = true;
+                            self.state = .expect_colon;
+                        } else if (std.mem.eql(u8, key, "arguments") or std.mem.eql(u8, key, "parameters")) {
+                            self.seen_payload_key = true;
+                            self.state = .expect_colon;
+                        } else if (std.mem.eql(u8, key, "id") or std.mem.eql(u8, key, "type")) {
+                            self.state = .expect_colon;
+                        } else {
+                            return self.reject();
+                        }
+                    } else {
+                        if (self.key_len >= self.key_buf.len) return self.reject();
+                        self.key_buf[self.key_len] = c;
+                        self.key_len += 1;
+                        if (!keyPrefixAllowed(self.key_buf[0..self.key_len])) return self.reject();
+                    }
+                },
+                .expect_colon => {
+                    if (isJsonWs(c)) continue;
+                    if (c != ':') return self.reject();
+                    if (self.key_is_name) {
+                        self.verdict = .call;
+                        return .call;
+                    }
+                    self.state = .expect_value;
+                },
+                .expect_value => {
+                    if (isJsonWs(c)) continue;
+                    if (c == '"') {
+                        self.escape = false;
+                        self.state = .in_val_string;
+                    } else if (c == '{' or c == '[') {
+                        self.val_depth = 1;
+                        self.in_string = false;
+                        self.escape = false;
+                        self.state = .in_val_container;
+                    } else if (c == 't' or c == 'f' or c == 'n' or c == '-' or (c >= '0' and c <= '9')) {
+                        self.state = .in_val_primitive;
+                    } else {
+                        return self.reject();
+                    }
+                },
+                .in_val_string => {
+                    if (self.escape) {
+                        self.escape = false;
+                    } else if (c == '\\') {
+                        self.escape = true;
+                    } else if (c == '"') {
+                        self.state = .expect_comma_or_end;
+                    }
+                },
+                .in_val_container => {
+                    if (self.escape) {
+                        self.escape = false;
+                    } else if (self.in_string) {
+                        if (c == '\\') {
+                            self.escape = true;
+                        } else if (c == '"') {
+                            self.in_string = false;
+                        }
+                    } else {
+                        switch (c) {
+                            '"' => self.in_string = true,
+                            '{', '[' => self.val_depth += 1,
+                            '}', ']' => {
+                                self.val_depth -= 1;
+                                if (self.val_depth == 0) self.state = .expect_comma_or_end;
+                            },
+                            else => {},
+                        }
+                    }
+                },
+                .in_val_primitive => {
+                    if (c == ',') {
+                        self.state = .expect_key_or_end;
+                    } else if (c == '}') {
+                        return self.reject();
+                    } else if (isJsonWs(c)) {
+                        self.state = .expect_comma_or_end;
+                    } else if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '+' or c == '-')) {
+                        return self.reject();
+                    }
+                },
+                .expect_comma_or_end => {
+                    if (isJsonWs(c)) continue;
+                    if (c == ',') {
+                        self.state = .expect_key_or_end;
+                    } else {
+                        return self.reject();
+                    }
+                },
+            }
+        }
+        return self.verdict;
+    }
+};
+
+/// Whether an untagged JSON object satisfies the shared bare-JSON tool-call candidate
+/// contract (same allowlisted pre-`"name"` keys and metadata cap as streaming `ToolHoldScan`).
+pub fn isBareJsonCandidate(json_obj: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, json_obj, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] != '{') return false;
+    var scan: BareJsonCandidate = .{};
+    return scan.advance(trimmed, 0) == .call;
+}
+
+/// Where the bare JSON the text holds as a call starts (a fence line opening it included):
+/// the `[` that leads the first `{`, else that `{`. The text before it is what the model
+/// said; the JSON is the call, not content. Null when the text holds no `{`.
+pub fn bareJsonCallStart(text: []const u8) ?usize {
+    const brace = std.mem.indexOfScalar(u8, text, '{') orelse return null;
+    var start = brace;
+    var lead = brace;
+    while (lead > 0 and std.ascii.isWhitespace(text[lead - 1])) lead -= 1;
+    if (lead > 0 and text[lead - 1] == '[') start = lead - 1;
+    const before = std.mem.trimEnd(u8, text[0..start], " \t\r\n");
+    const line_at = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |nl| nl + 1 else 0;
+    const line = std.mem.trimStart(u8, before[line_at..], " \t");
+    if (std.mem.startsWith(u8, line, "```") and std.mem.indexOfAny(u8, line[3..], " \t`{[") == null) return line_at;
+    return start;
+}

@@ -306,7 +306,8 @@ pub const ReplyStream = struct {
             }
         }
 
-        var buf_stripped = if (self.buf_think_closed)
+        const buf_opened = self.opens_think and !self.buf_think_closed;
+        var buf_stripped = if (!buf_opened)
             try think_tags.stripLeadingOrphanClosers(self.cfg.reading, allocator, self.text_buf.items)
         else
             null;
@@ -337,7 +338,21 @@ pub const ReplyStream = struct {
         errdefer settled.deinit(allocator);
 
         if (settled.reply) |tool_reply| {
-            const buf_opened = self.opens_think and !self.buf_think_closed;
+            // Defense-in-depth anti-double-emit lock: bytes already flushed to the wire as prose
+            // can never retroactively re-emit as an inferred bare-JSON tool call.
+            var all_inferred = tool_reply.calls.len > 0;
+            for (tool_reply.calls) |tc| all_inferred = all_inferred and tc.inferred;
+            if (all_inferred and think_tags.leakedToolMarkupStart(self.cfg.reading, self.text_buf.items) == null) {
+                if (tool_reading.bareJsonCallStart(self.text_buf.items)) |start| {
+                    if (start < self.text_delivered) {
+                        tool_reply.deinit(allocator);
+                        settled.reply = null;
+                    }
+                }
+            }
+        }
+
+        if (settled.reply) |tool_reply| {
             const think_split = think_tags.splitThinkBlock(self.cfg.reading, settled.text, true, buf_opened);
             const rem_reasoning: ?[]const u8 = if (self.prefixed_closed_reasoning) blk: {
                 const rc = think_split.reasoning_content orelse break :blk null;
@@ -367,13 +382,13 @@ pub const ReplyStream = struct {
         self.tool_stream.settle(null);
         const ctx = try think_tags.spanContextSlice(self.cfg.reading, allocator, self.text_buf.items, self.text_delivered);
         defer ctx.deinit(allocator);
-        const stripped = if (self.think_closed) try think_tags.stripLeadingOrphanClosers(self.cfg.reading, allocator, ctx.text) else null;
+        const opened = self.opens_think and !self.think_closed;
+        const stripped = if (!opened) try think_tags.stripLeadingOrphanClosers(self.cfg.reading, allocator, ctx.text) else null;
         defer if (stripped) |s| allocator.free(s);
         const flush_src = stripped orelse ctx.text;
-        const flush_norm = try think_tags.normalizeEmbeddedThinkBlocks(self.cfg.reading, allocator, flush_src, self.opens_think and !self.think_closed);
+        const flush_norm = try think_tags.normalizeEmbeddedThinkBlocks(self.cfg.reading, allocator, flush_src, opened);
         defer if (flush_norm) |n| allocator.free(n);
         const flush_text: []const u8 = flush_norm orelse flush_src;
-        const opened = self.opens_think and !self.think_closed;
         const think_split = think_tags.splitThinkBlock(self.cfg.reading, flush_text, true, opened);
 
         if (think_split.closed) {
@@ -499,10 +514,10 @@ pub const ReplyStream = struct {
             .split_think => {
                 const ctx = try think_tags.spanContextSlice(self.cfg.reading, allocator, buf, self.text_delivered);
                 defer ctx.deinit(allocator);
-                const stripped = if (self.think_closed) try think_tags.stripLeadingOrphanClosers(self.cfg.reading, allocator, ctx.text) else null;
+                const opened = self.opens_think and !self.think_closed;
+                const stripped = if (!opened) try think_tags.stripLeadingOrphanClosers(self.cfg.reading, allocator, ctx.text) else null;
                 defer if (stripped) |s| allocator.free(s);
                 const split_src = stripped orelse ctx.text;
-                const opened = self.opens_think and !self.think_closed;
                 const cut_at = think_tags.lastClosedThoughtEnd(self.cfg.reading, split_src, opened) orelse split_src.len;
                 const head = split_src[0..cut_at];
                 const tail = split_src[cut_at..];
@@ -727,7 +742,7 @@ pub const ReplyStream = struct {
 
     fn flushPendingPrefix(self: *ReplyStream, allocator: std.mem.Allocator, tok: ?*const Tokenizer, prefix: []const u8) !void {
         const opened = self.opens_think and !self.think_closed;
-        const stripped = if (self.think_closed) try think_tags.stripLeadingOrphanClosers(self.cfg.reading, allocator, prefix) else null;
+        const stripped = if (!opened) try think_tags.stripLeadingOrphanClosers(self.cfg.reading, allocator, prefix) else null;
         defer if (stripped) |s| allocator.free(s);
         const clean_prefix = stripped orelse prefix;
         const norm = try think_tags.normalizeEmbeddedThinkBlocks(self.cfg.reading, allocator, clean_prefix, opened);
@@ -2052,4 +2067,82 @@ test "reply_stream: settleGated preserves held whitespace after stripping leadin
     defer a.free(out.content);
     try testing.expectEqualStrings("A more", out.content);
     try testing.expectEqualStrings("t1\n\nt2", out.reasoning);
+}
+
+test "reply_stream Rule 3 (M-54): reversed-key 10 KiB bare JSON buffers cleanly and settleGated never double-emits flushed prose" {
+    const a = testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"content":{"type":"string"}},"required":["content"]}}},
+        \\ {"type":"function","function":{"name":"Bash","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}]
+    ;
+
+    // 1. 10 KiB reversed-key bare JSON (`{"arguments":...,"name":"write_file"}`) never flushes as prose and settles as a tool call.
+    {
+        const payload = try a.alloc(u8, 10 * 1024);
+        defer a.free(payload);
+        @memset(payload, 'k');
+        const full = try std.fmt.allocPrint(a, "{{\"arguments\":{{\"content\":\"{s}\"}},\"name\":\"write_file\"}}", .{payload});
+        defer a.free(full);
+
+        var rs = ReplyStream.init(.{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .enable_thinking = false,
+            .has_tools = true,
+            .tools_json = tools,
+        });
+        defer rs.deinit(a);
+
+        var streamed_content: std.ArrayList(u8) = .empty;
+        defer streamed_content.deinit(a);
+        var off: usize = 0;
+        while (off < full.len) {
+            const end = @min(off + 257, full.len);
+            for (try rs.pushChunk(a, null, full[off..end], false)) |ev| switch (ev) {
+                .content_delta => |d| try streamed_content.appendSlice(a, d),
+                else => {},
+            };
+            off = end;
+        }
+        try testing.expectEqualStrings("", streamed_content.items);
+        var gs = try rs.settleGated(a, null, null, "stop", null);
+        defer gs.deinit(a);
+        const tool_reply = gs.settled.?.reply orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 1), tool_reply.calls.len);
+        try testing.expectEqualStrings("write_file", tool_reply.calls[0].name);
+        try testing.expectEqualStrings("tool_calls", gs.finish_reason);
+    }
+
+    // 2. Defense-in-depth anti-double-emit lock: `{"command":"ls"}` matches `inferBareJsonToolCalls` for `Bash`,
+    //    but streaming rejected `"command"` and already flushed the JSON bytes as prose (`bareJsonCallStart < text_delivered`).
+    //    `settleGated` MUST discard `settled.reply` so flushed bytes never retroactively re-emit as a tool call.
+    {
+        var rs = ReplyStream.init(.{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .enable_thinking = false,
+            .has_tools = true,
+            .tools_json = tools,
+        });
+        defer rs.deinit(a);
+
+        var streamed_content: std.ArrayList(u8) = .empty;
+        defer streamed_content.deinit(a);
+        for ([_][]const u8{ "{", "\"command\":", "\"ls\"", "}" }) |tok| {
+            for (try rs.pushChunk(a, null, tok, false)) |ev| switch (ev) {
+                .content_delta => |d| try streamed_content.appendSlice(a, d),
+                else => {},
+            };
+        }
+        try testing.expect(rs.text_delivered > 0);
+        var gs = try rs.settleGated(a, null, null, "stop", null);
+        defer gs.deinit(a);
+        for (gs.events) |ev| switch (ev) {
+            .content_delta => |d| try streamed_content.appendSlice(a, d),
+            else => {},
+        };
+        try testing.expect(gs.settled.?.reply == null);
+        try testing.expectEqualStrings("stop", gs.finish_reason);
+        try testing.expectEqualStrings("{\"command\":\"ls\"}", streamed_content.items);
+    }
 }

@@ -1705,3 +1705,161 @@ test "parseToolCallsOpen: open_bare never carries an injected tag lead" {
     const name = open orelse return error.MissingOpenBare;
     try testing.expectEqualStrings("<tool_call>read_file", name);
 }
+
+test "Rule 3 (M-54): bare JSON accepts 10 KiB reversed-key args and rejects flat-key-before-name identically to stream" {
+    const a = testing.allocator;
+
+    // 10 KiB reversed-key bare JSON parses cleanly.
+    {
+        const payload = try a.alloc(u8, 10 * 1024);
+        defer a.free(payload);
+        @memset(payload, 'z');
+        const raw = try std.fmt.allocPrint(a, "{{\"arguments\":{{\"content\":\"{s}\"}},\"name\":\"write_file\"}}", .{payload});
+        defer a.free(raw);
+        const calls = (try parseToolCalls(a, raw)) orelse return error.TestUnexpectedResult;
+        defer tool_syntax.freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expect(calls[0].inferred);
+        try testing.expectEqualStrings("write_file", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings(payload, parsed.value.object.get("content").?.string);
+    }
+
+    // Untagged bare JSON with flat key before `"name"` is rejected (stream/non-stream parity),
+    // while tagged `<tool_call>` keeps full flat-key recovery.
+    {
+        const bare_flat = "{\"command\":\"ls\",\"name\":\"shell\"}";
+        try testing.expect((try parseToolCalls(a, bare_flat)) == null);
+
+        const tagged_flat = "<tool_call>{\"command\":\"ls\",\"name\":\"shell\"}</tool_call>";
+        const calls = (try parseToolCalls(a, tagged_flat)) orelse return error.TestUnexpectedResult;
+        defer tool_syntax.freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("shell", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("ls", parsed.value.object.get("command").?.string);
+    }
+}
+
+test "Rule 4 (M-37): duplicate keys dedup last-wins across all dialects and emit strict RFC 8259 JSON" {
+    const a = testing.allocator;
+
+    const Case = struct {
+        label: []const u8,
+        raw: []const u8,
+        want_name: []const u8,
+        key: []const u8,
+        want_int: ?i64 = null,
+        want_str: ?[]const u8 = null,
+    };
+    const cases = [_]Case{
+        // Hermes JSON object
+        .{ .label = "hermes", .raw = "<tool_call>{\"name\":\"f\",\"arguments\":{\"a\":1,\"a\":2}}</tool_call>", .want_name = "f", .key = "a", .want_int = 2 },
+        // Stringified arguments (caught by final safety net)
+        .{ .label = "stringified", .raw = "<tool_call>{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1,\\\"a\\\":2}\"}</tool_call>", .want_name = "f", .key = "a", .want_int = 2 },
+        // Attribute name form
+        .{ .label = "attr_name", .raw = "<tool_call name=\"f\">{\"a\":1,\"a\":2}</tool_call>", .want_name = "f", .key = "a", .want_int = 2 },
+        // <tool_write> JSON body
+        .{ .label = "tool_write", .raw = "<tool_write>{\"path\":\"old.txt\",\"path\":\"new.txt\",\"content\":\"hi\"}</tool_write>", .want_name = "write", .key = "path", .want_str = "new.txt" },
+        // Self-closing <tool .../> tag (caught by final safety net)
+        .{ .label = "self_closing", .raw = "<tool name=\"f\" arguments='{\"a\":1,\"a\":2}'/>", .want_name = "f", .key = "a", .want_int = 2 },
+    };
+    for (cases) |c| {
+        const calls = (try parseToolCalls(a, c.raw)) orelse {
+            std.debug.print("M-37 case '{s}' returned null\n", .{c.label});
+            return error.TestUnexpectedResult;
+        };
+        defer tool_syntax.freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings(c.want_name, calls[0].name);
+        // Must pass strict RFC 8259 parse (duplicate_field_behavior = .@"error").
+        try testing.expect(tool_syntax.jsonIsValidObject(a, calls[0].arguments));
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+        defer parsed.deinit();
+        const val = parsed.value.object.get(c.key) orelse return error.TestUnexpectedResult;
+        if (c.want_int) |wi| try testing.expectEqual(wi, val.integer);
+        if (c.want_str) |ws| try testing.expectEqualStrings(ws, val.string);
+    }
+
+    // DSML string="false" with duplicate keys inside JSON parameter value.
+    {
+        const dsml_raw = "<｜DSML｜invoke name=\"f\"><｜DSML｜parameter name=\"cfg\" string=\"false\">{\"a\":1,\"a\":2}</｜DSML｜parameter></｜DSML｜invoke>";
+        const calls = (try parseToolCalls(a, dsml_raw)) orelse return error.TestUnexpectedResult;
+        defer tool_syntax.freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("f", calls[0].name);
+        try testing.expect(tool_syntax.jsonIsValidObject(a, calls[0].arguments));
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(@as(i64, 2), parsed.value.object.get("cfg").?.object.get("a").?.integer);
+    }
+
+    // Nested duplicate keys.
+    {
+        const nested_raw = "<tool_call>{\"name\":\"f\",\"arguments\":{\"outer\":{\"k\":1,\"k\":2}}}</tool_call>";
+        const calls = (try parseToolCalls(a, nested_raw)) orelse return error.TestUnexpectedResult;
+        defer tool_syntax.freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expect(tool_syntax.jsonIsValidObject(a, calls[0].arguments));
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(@as(i64, 2), parsed.value.object.get("outer").?.object.get("k").?.integer);
+    }
+}
+
+test "Rule 4 (L-91): attribute tool calls preserve legitimate name params and only unwrap redundant Hermes envelopes" {
+    const a = testing.allocator;
+
+    // 1. Both closed and truncated `<tool_call name="create_user">{"name":"Alice","role":"admin"}` preserve `"name":"Alice"`.
+    for ([_][]const u8{
+        "<tool_call name=\"create_user\">{\"name\":\"Alice\",\"role\":\"admin\"}</tool_call>",
+        "<tool_call name=\"create_user\">{\"name\":\"Alice\",\"role\":\"admin\"}",
+    }) |raw| {
+        const calls = (try parseToolCalls(a, raw)) orelse return error.TestUnexpectedResult;
+        defer tool_syntax.freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("create_user", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("Alice", parsed.value.object.get("name").?.string);
+        try testing.expectEqualStrings("admin", parsed.value.object.get("role").?.string);
+    }
+
+    // 2. Redundant outer Hermes envelope (closed and truncated) unwraps cleanly.
+    for ([_][]const u8{
+        "<tool_call name=\"foo\">{\"name\":\"foo\",\"arguments\":{\"x\":1}}</tool_call>",
+        "<tool_call name=\"foo\">{\"name\":\"foo\",\"arguments\":{\"x\":1}}",
+    }) |raw| {
+        const calls = (try parseToolCalls(a, raw)) orelse return error.TestUnexpectedResult;
+        defer tool_syntax.freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("foo", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(@as(i64, 1), parsed.value.object.get("x").?.integer);
+        try testing.expect(parsed.value.object.get("name") == null);
+    }
+
+    // 3. Redundant outer envelope with omitted arguments unwraps to `{}`.
+    {
+        const calls = (try parseToolCalls(a, "<tool_call name=\"foo\">{\"name\":\"foo\",\"id\":\"c1\",\"type\":\"function\"}</tool_call>")) orelse return error.TestUnexpectedResult;
+        defer tool_syntax.freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("foo", calls[0].name);
+        try testing.expectEqualStrings("{}", calls[0].arguments);
+    }
+
+    // 4. Legitimate `"name"` param equal to `attr_name` alongside non-envelope keys is NOT unwrapped.
+    {
+        const calls = (try parseToolCalls(a, "<tool_call name=\"foo\">{\"name\":\"foo\",\"role\":\"admin\"}</tool_call>")) orelse return error.TestUnexpectedResult;
+        defer tool_syntax.freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("foo", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("foo", parsed.value.object.get("name").?.string);
+        try testing.expectEqualStrings("admin", parsed.value.object.get("role").?.string);
+    }
+}
