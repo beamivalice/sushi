@@ -186,8 +186,10 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                     }
                     fn runUnload(raw: *anyopaque, req: *UnloadRequest) void {
                         const s: *Scheduler = @ptrCast(@alignCast(raw));
+                        // Capture `entry` before `runUnloadRequest` signals `req.done`: `req` lives on the caller's stack.
+                        const entry = req.entry;
                         Deps.runUnloadRequest(s, req);
-                        s.onModelUnloaded(req.entry);
+                        s.onModelUnloaded(entry);
                     }
                     fn runClear(raw: *anyopaque, req: *prefix_cache_admin.ClearRequest) void {
                         Deps.runPrefixClear(@ptrCast(@alignCast(raw)), req);
@@ -210,7 +212,6 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 }
                 if (worked or admin_res.unloaded) warm_ticks = 0;
                 worked = false;
-                if (admin_res.unloaded) sch.model_runtime.armBudgetRevise(sch.io);
 
                 // 1. Wait for work, then admit: the admitted slots join `prefilling`.
                 var n_prefill: usize = 0;

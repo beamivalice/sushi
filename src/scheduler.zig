@@ -72,7 +72,7 @@ pub const queue_ops_mod = @import("scheduler/queue_ops.zig");
 const services_mod = @import("scheduler/services.zig");
 pub const slot_exit = @import("scheduler/slot_exit.zig");
 pub const slot_mod = @import("scheduler/slot.zig");
-pub const test_harness_mod = @import("scheduler/test_harness.zig");
+pub const test_harness_mod = if (builtin.is_test) @import("scheduler/test_harness.zig") else @compileError("test_harness_mod is test-only");
 pub const token_sink = @import("scheduler/token_sink.zig");
 const vision_queue = @import("vision_queue.zig");
 const model_load = @import("model_load.zig");
@@ -220,8 +220,8 @@ const SlotDeps = struct {
         vision_queue.freeVisionArray(ve);
     }
 
-    pub const testEmptyCache = test_harness_mod.testEmptyCache;
-    pub const testDefaultForwardCtx = test_harness_mod.testDefaultForwardCtx;
+    pub const testEmptyCache = if (builtin.is_test) test_harness_mod.testEmptyCache else @compileError("SlotDeps.testEmptyCache is test-only");
+    pub const testDefaultForwardCtx = if (builtin.is_test) test_harness_mod.testDefaultForwardCtx else @compileError("SlotDeps.testDefaultForwardCtx is test-only");
 };
 
 pub const SubmitParams = slot_mod.SubmitParamsFor(SlotDeps);
@@ -902,7 +902,7 @@ const TestHarnessDeps = struct {
     pub const first_request_id = self_mod.first_request_id;
     pub const default_spec_hooks = self_mod.default_spec_hooks;
 };
-const test_harness_ops = test_harness_mod.TestHarnessFor(TestHarnessDeps);
+const test_harness_ops = if (builtin.is_test) test_harness_mod.TestHarnessFor(TestHarnessDeps) else struct {};
 
 /// Cohesive startup-load synchronization and error-reporting state embedded on `Scheduler`.
 pub const StartupState = struct {
@@ -1588,7 +1588,7 @@ pub const Scheduler = struct {
     pub const initForTest = if (builtin.is_test) test_harness_ops.initForTest else @compileError("Scheduler.initForTest is test-only");
 };
 
-pub const testSlotModel = test_harness_mod.testSlotModel;
+pub const testSlotModel = if (builtin.is_test) test_harness_mod.testSlotModel else @compileError("testSlotModel is test-only");
 
 const ThreadCtx = inference_loop_ops.ThreadCtx;
 
@@ -1825,10 +1825,10 @@ const batchEntryStops = decode_tick_mod.batchEntryStops;
 const serialFallback = decode_tick_ops.serialFallback;
 const runBatchedDecodeTickInner = decode_tick_ops.runBatchedDecodeTickInner;
 
-pub const queue_test_prompt: *[4096]u32 = &test_harness_mod.queue_test_prompt;
-pub const expectError = test_harness_mod.expectError;
-pub const expectOutcomes = test_harness_mod.expectOutcomes;
-pub const submitTestScheduler = test_harness_ops.submitTestScheduler;
+pub const queue_test_prompt = if (builtin.is_test) &test_harness_mod.queue_test_prompt else @compileError("queue_test_prompt is test-only");
+pub const expectError = if (builtin.is_test) test_harness_mod.expectError else @compileError("expectError is test-only");
+pub const expectOutcomes = if (builtin.is_test) test_harness_mod.expectOutcomes else @compileError("expectOutcomes is test-only");
+pub const submitTestScheduler = if (builtin.is_test) test_harness_ops.submitTestScheduler else @compileError("submitTestScheduler is test-only");
 
 const self_mod = @This();
 
