@@ -246,10 +246,14 @@ function wireMessages(history) {
 // A numeric setting as typed: { value } (null when empty) or { problem } when the request could not carry it.
 function chatNumber(id) {
   const input = $(id), raw = input.value.trim();
-  if (raw === "") return { value: null };
-  const n = Number(raw), whole = input.step === "1";
+  const badInput = Boolean(input.validity?.badInput);
+  if (!badInput && raw === "") return { value: null };
+  const whole = input.step === "1";
   const min = input.min ? +input.min : -Infinity, max = input.max ? +input.max : Infinity;
-  if (Number.isFinite(n) && (!whole || Number.isInteger(n)) && n >= min && n <= max) return { value: n };
+  if (!badInput) {
+    const n = Number(raw);
+    if (Number.isFinite(n) && (!whole || Number.isInteger(n)) && n >= min && n <= max) return { value: n };
+  }
   const noun = whole ? "a whole number" : "a number";
   return { problem: max === Infinity ? `Enter ${noun} of ${min} or more` : `Enter ${noun} from ${min} to ${max}` };
 }
@@ -703,7 +707,7 @@ async function runTurn(chat) {
     chatAbort = null;
     setChatBusy(false);
     if (!deletedChatIds.has(chat.id)) touchChat(chat);
-    if (chat === currentChat) renderTranscript();
+    if (chat.id === currentChat?.id) renderTranscript();
     refreshModels();
   }
 }
@@ -715,7 +719,7 @@ async function sendChat(text) {
     noChatModel();
     return;
   }
-  if (editing && editing.chat === currentChat) currentChat.messages.splice(editing.index);
+  if (editing && editing.chatId === currentChat?.id) currentChat.messages.splice(editing.index);
   endEdit(false);
   if (!currentChat) currentChat = { id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, title: "", messages: [], directory: draftDirectory, edit: draftEdit };
   pendingImages = [];
@@ -770,8 +774,25 @@ $("attachInput").addEventListener("change", (event) => {
 });
 $("promptInput").addEventListener("paste", (event) => {
   const files = [...(event.clipboardData?.files ?? [])];
+  if (!files.length && event.clipboardData?.items) {
+    for (const item of event.clipboardData.items) {
+      if (item.kind === "file") {
+        const file = item.getAsFile?.();
+        if (file) files.push(file);
+      }
+    }
+  }
   if (!files.length || !modelSeesImages(selectedModel())) return;
   event.preventDefault();
+  const text = event.clipboardData?.getData?.("text/plain") ?? "";
+  if (text) {
+    const input = $("promptInput");
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? input.value.length;
+    if (typeof input.setRangeText === "function") input.setRangeText(text, start, end, "end");
+    else input.value = input.value.slice(0, start) + text + input.value.slice(end);
+    autosizePrompt();
+  }
   addComposerFiles(files).catch(() => toast("Could not read that file", "err"));
 });
 $("composer").addEventListener("dragover", (event) => {
@@ -782,13 +803,15 @@ $("composer").addEventListener("drop", (event) => {
   event.preventDefault();
   addComposerFiles(event.dataTransfer?.files ?? []).catch(() => toast("Could not read that file", "err"));
 });
+const isPromptImeEvent = createImeGuard($("promptInput"));
 $("promptInput").addEventListener("keydown", (event) => {
+  if (isPromptImeEvent(event)) return;
   if (event.key === "Escape" && editing) {
     event.preventDefault();
     endEdit(true);
     return;
   }
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+  if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
     $("sendButton").click();
   }
