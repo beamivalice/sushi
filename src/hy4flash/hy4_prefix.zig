@@ -506,7 +506,6 @@ pub fn captureKept(allocator: std.mem.Allocator, m: State, pos: usize) !ssm_cach
 
 /// The state at `pos`, where it stands, as a stored point of its own copies: its small state and views of its rows
 /// (`Model.capturePoint`).
-
 pub fn capture(allocator: std.mem.Allocator, m: State, pos: usize) !ssm_cache.SSMCheckpoint {
     const points = try allocator.alloc(Point, m.config.layers);
     defer allocator.free(points);
@@ -527,13 +526,16 @@ fn captureLive(allocator: std.mem.Allocator, m: State, p: *const hy4_kv.Point) !
 
 /// `points` (taken: their slots emptied) as a checkpoint at `pos`, `per_layer` snapshot entries a layer.
 fn pack(allocator: std.mem.Allocator, m: State, points: []Point, pos: usize) !ssm_cache.SSMCheckpoint {
+    // The absent arrays share the model's placeholder.
+    const first = m.placeholder orelse {
+        freePoints(points);
+        return error.Hy4CheckpointPlaceholder;
+    };
     const n = m.config.layers;
     const layers = allocator.alloc(ssm_cache.SSMCacheEntrySnapshot, per_layer * n) catch |err| {
         freePoints(points);
         return err;
     };
-    // The absent arrays share the model's placeholder.
-    const first = m.placeholder orelse return error.Hy4CheckpointPlaceholder;
     var done: usize = 0;
     errdefer {
         for (layers[0..done]) |l| {
@@ -884,7 +886,7 @@ test "hy4 prefix: a cache-biased load's SSD tier is its own namespace, apart fro
     settings.expert_cache_bias_flag = null;
     const fingerprint = struct {
         fn of(al: std.mem.Allocator, i: std.Io, d: []const u8, bias: ?f32) ![]u8 {
-            const config = model.ModelConfig{ .model_type = "hy_v4_flash", .overrides = .{ .expert_cache_bias = bias }};
+            const config = model.ModelConfig{ .model_type = "hy_v4_flash", .overrides = .{ .expert_cache_bias = bias } };
             const key = try diskLayoutKey(al, &config, d, undefined);
             defer if (key) |k| al.free(k);
             return @import("../disk_placement.zig").modelFingerprintFor(al, i, d, key orelse config.cacheLayoutNamespace(), null);
@@ -928,7 +930,7 @@ test "hy4 prefix: setDiskGrownSpec sets row_bytes from the configured KV width (
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
         var disk = try kv_disk_cache.DiskTier.init(a, io, base, "hy4-kv-width", 0, 128);
         defer disk.deinit();
-        var mc = model.ModelConfig{ .model_type = "hy_v4_flash", .hy4flash = c, .overrides = .{ .kv_quant = case.kv }};
+        var mc = model.ModelConfig{ .model_type = "hy_v4_flash", .hy4flash = c, .overrides = .{ .kv_quant = case.kv } };
         try setDiskGrownSpec(a, &mc, &disk);
         try std.testing.expectEqual(B.stateBytesPerToken(&c, case.bits), disk.grown.?.row_bytes);
     }
@@ -1024,4 +1026,21 @@ test "hy4 prefix: disk_checkpoint_cap is 160, restoreEntry rejects zero-byte rel
     };
     const prompt: [32]u32 = @splat(1);
     try std.testing.expectEqual(@as(usize, 0), try restoreEntry(&hc, &dummy_model, &entry, 32, &prompt));
+}
+
+test "R3S-09: hy4_prefix.pack frees layers and point arrays when m.placeholder is null" {
+    const a = std.testing.allocator;
+    var dummy_model: hy4_model.Model = undefined;
+    dummy_model.config = std.mem.zeroes(@TypeOf(dummy_model.config));
+    dummy_model.config.layers = 2;
+    dummy_model.placeholder = null;
+
+    const points = try a.alloc(Point, dummy_model.config.layers);
+    defer a.free(points);
+    for (points) |*row| row.* = @splat(null);
+    var z = [_]u8{42};
+    points[0][0] = try mlx.newData(&z, &.{1}, .uint8);
+
+    try std.testing.expectError(error.Hy4CheckpointPlaceholder, pack(a, &dummy_model, points, 4));
+    try std.testing.expect(points[0][0] == null);
 }

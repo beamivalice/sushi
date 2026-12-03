@@ -794,9 +794,12 @@ test "the admission pass respells a waiting prompt as its conversation's record 
     defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(a);
 
-    const base: SubmitParams = .{ .model = &model, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 };
+    const base: SubmitParams = .{ .model = &model, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 3 };
     const plain = try sch.submit(base);
     var p = base;
+    p.max_tokens = 1;
+    const tight = try sch.submit(p);
+    p = base;
     p.keep_ids = true;
     const ids = try sch.submit(p);
     const bypass = try sch.submit(base);
@@ -830,12 +833,21 @@ test "the admission pass respells a waiting prompt as its conversation's record 
     const n_admitted = sch.prefilling.items.len;
     @memcpy(admitted[0..n_admitted], sch.prefilling.items);
     sch.queue_mu.unlock(sch.io);
-    // Respelled: the record's tokens through the reply, then the prompt's own.
+    defer {
+        for (admitted[0..n_admitted]) |s| endPrefillPass(&sch, s);
+        for ([_]*Slot{ plain, tight, ids, bypass, tools, full, vkey, media }) |s| sch.complete(s);
+        sch.deinitCleanupQueueForTest();
+    }
+    // Respelled: the record's tokens through the reply, then the prompt's own, taking added tokens from max_tokens
+    // so full_prompt.len + max_tokens never exceeds the HTTP-admitted reach.
     try testing.expectEqual(prompt.len + 2, plain.full_prompt.len);
     try testing.expectEqual(@as(u64, prompt.len + 2), plain.prefill_progress.total.load(.acquire));
     try testing.expectEqualSlices(u32, &record, plain.full_prompt[0..record.len]);
     try testing.expectEqualSlices(u32, prompt[12..], plain.full_prompt[record.len..]);
     try testing.expectEqual(@as(u32, 1), plain.max_tokens);
+    // Declined when the longer spelling would exhaust max_tokens (admitted reach 18 + 1 < 20 + 1).
+    try testing.expectEqualSlices(u32, &prompt, tight.full_prompt);
+    try testing.expectEqual(@as(u32, 1), tight.max_tokens);
     try testing.expectEqualSlices(u32, &prompt, ids.full_prompt);
     try testing.expectEqualSlices(u32, &prompt, bypass.full_prompt);
     try testing.expectEqualSlices(u32, &prompt, tools.full_prompt);
@@ -845,10 +857,6 @@ test "the admission pass respells a waiting prompt as its conversation's record 
     try testing.expectEqual(prompt.len + 2, full.full_prompt.len);
     try testing.expectEqual(@as(u64, prompt.len + 2), full.prefill_progress.total.load(.acquire));
     try testing.expectEqual(@as(u32, 8), full.max_tokens);
-
-    for (admitted[0..n_admitted]) |s| endPrefillPass(&sch, s);
-    for ([_]*Slot{ plain, ids, bypass, tools, full, vkey, media }) |s| sch.complete(s);
-    sch.deinitCleanupQueueForTest();
 }
 
 test "shutdown cancels a slot whose prefill is running, so the prefill stops at its next chunk" {
@@ -5341,7 +5349,7 @@ test "slot_exit: postPrefillTerminalWith commits cancelled slot before releaseSh
     var ring_cps: prefix_cache_mod.SlotRingCps = .{};
     defer ring_cps.deinit();
     var prefill_progress: slot_mod.PrefillProgress = .{};
-    var restored_disk: ?kv_disk_cache.RestoredRows = null;
+    var restored_disk: ?@import("kv_disk_cache.zig").RestoredRows = null;
     var restored_entry: u64 = lr.entry_id;
     var restored_whole: bool = lr.whole_entry;
     var cached_tokens: u32 = @intCast(lr.matched);
@@ -5418,4 +5426,64 @@ test "slot_exit: postPrefillTerminalWith commits cancelled slot before releaseSh
     for (kv3.entries) |le| {
         try testing.expect(le.initialized);
     }
+}
+
+test "R3S-11: live_unflushed idle park does not starve tiers_declined rearm check for 300s" {
+    const control_plane = @import("scheduler/control_plane.zig");
+    const saved_warm = control_plane.gpu_warm_secs;
+    control_plane.gpu_warm_secs = 0;
+    defer control_plane.gpu_warm_secs = saved_warm;
+
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("rearm-starve-test", "/nonexistent", 1);
+    var cpu = try model_load.headlessStubCpuState(testing.allocator);
+    defer model_load.freeCpuState(testing.allocator, &cpu);
+
+    const sch = try Scheduler.init(testing.allocator, testing.io, .{
+        .registry = reg,
+        .entry = entry,
+        .config = cpu.config,
+        .tok = cpu.tok,
+        .chat_config = cpu.chat_config,
+        .model_dir = "/nonexistent",
+        .no_initial_load = true,
+    }, 1);
+    defer sch.deinit();
+
+    // Wait until inferenceLoop is parked idle.
+    var waited_ms: usize = 0;
+    while (waited_ms < 500) : (waited_ms += 1) {
+        sch.queue_mu.lockUncancelable(testing.io);
+        const parked = sch.parked;
+        sch.queue_mu.unlock(testing.io);
+        if (parked) break;
+        testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+
+    // Arm both live_unflushed (300s idle timer) and a declined tier due for rearm in 25ms.
+    const short_wait: u64 = 25 * std.time.ns_per_ms;
+    sch.queue_mu.lockUncancelable(testing.io);
+    sch.live_unflushed.store(true, .release);
+    sch.tiers_declined.store(1, .release);
+    sch.rearm.wait_ns = short_wait;
+    sch.rearm.sw = io_util.Stopwatch.init(testing.io);
+    sch.queue_cond.broadcast(testing.io);
+    sch.queue_mu.unlock(testing.io);
+
+    // rearmDeclinedTiers must run promptly and advance rearm.wait_ns instead of starving for 300s.
+    var fired = false;
+    var poll_ms: usize = 0;
+    while (poll_ms < 500) : (poll_ms += 1) {
+        sch.queue_mu.lockUncancelable(testing.io);
+        const wait_now = sch.rearm.wait_ns;
+        const parked_now = sch.parked;
+        sch.queue_mu.unlock(testing.io);
+        if (parked_now and wait_now != short_wait) {
+            fired = true;
+            break;
+        }
+        testing.io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try testing.expect(fired);
 }

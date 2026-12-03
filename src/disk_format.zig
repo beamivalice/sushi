@@ -358,7 +358,7 @@ pub fn parseSpecMeta(obj: std.json.ObjectMap, key: []const u8) ?SpecMeta {
     const base = jsonU64(o, "base") orelse return null;
     const step = jsonInt(u32, o, "step") orelse return null;
     const layers = jsonInt(u32, o, "layers") orelse return null;
-    if (step == 0 or layers == 0) return null;
+    if (step == 0 or step > std.math.maxInt(c_int) or layers == 0) return null;
     const quant = manifestQuant(o) orelse return null;
     // v5 head half; absent on every earlier manifest.
     var head: ?SpecHeadMeta = null;
@@ -973,4 +973,13 @@ test "shrinkOwned / freeOwned / replaceOwned: OOM on shrink keeps logical length
     replaceOwned(u32, a, &slice, &cap, next);
     try testing.expectEqualSlices(u32, &.{ 7, 8 }, slice);
     try testing.expectEqual(@as(usize, 0), cap);
+}
+
+test "R3S-01: parseSpecMeta rejects step exceeding maxInt(c_int)" {
+    const raw =
+        \\{"mtp":{"base":0,"step":2147483648,"layers":1,"scheme":"off","bits":0,"group_size":0}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, raw, .{});
+    defer parsed.deinit();
+    try testing.expect(parseSpecMeta(parsed.value.object, "mtp") == null);
 }

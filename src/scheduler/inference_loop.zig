@@ -140,6 +140,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
             // decode tick (`worked`).
             var warm_since: ?io_util.Stopwatch = null;
             var warm_ticks: u32 = 0;
+            var live_idle_since: ?io_util.Stopwatch = null;
             // A model that just loaded opens the warm window, as a finished request does: idle, the pack's wired pages go.
             var worked = !params.no_initial_load;
             var loop: LoopState = .{};
@@ -210,7 +211,10 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                     .restart => warm_since = io_util.Stopwatch.init(sch.io),
                     .close => warm_since = null,
                 }
-                if (worked or admin_res.unloaded) warm_ticks = 0;
+                if (worked or admin_res.unloaded) {
+                    warm_ticks = 0;
+                    live_idle_since = null;
+                }
                 worked = false;
 
                 // 1. Wait for work, then admit: the admitted slots join `prefilling`.
@@ -243,24 +247,49 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                             warm_since = null;
                             warm_ticks = 0;
                             if (sch.live_unflushed.load(.acquire)) {
-                                const timed_out = if (sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, .{ .duration = .{
-                                    .raw = .fromNanoseconds(live_flush_idle_secs * std.time.ns_per_s),
-                                    .clock = .awake,
-                                } })) |_| false else |err| err == error.Timeout;
-                                if (timed_out and !Deps.hasWorkPendingLocked(sch)) {
-                                    sch.parked = false;
-                                    sch.queue_mu.unlock(sch.io);
-                                    Deps.flushLiveStates(sch, "idle");
-                                    sch.queue_mu.lockUncancelable(sch.io);
+                                const flush_ns: u64 = live_flush_idle_secs * std.time.ns_per_s;
+                                if (live_idle_since == null) live_idle_since = io_util.Stopwatch.init(sch.io);
+                                const elapsed = live_idle_since.?.read();
+                                if (elapsed >= flush_ns) {
+                                    live_idle_since = null;
+                                    if (!Deps.hasWorkPendingLocked(sch)) {
+                                        sch.parked = false;
+                                        sch.queue_mu.unlock(sch.io);
+                                        Deps.flushLiveStates(sch, "idle");
+                                        sch.queue_mu.lockUncancelable(sch.io);
+                                    }
+                                } else {
+                                    const flush_left = flush_ns - elapsed;
+                                    const has_declined = sch.tiers_declined.load(.acquire) > 0;
+                                    const rearm_wait: u64 = if (has_declined)
+                                        (sch.rearm.wait_ns -| sch.rearm.sw.read()) + std.time.ns_per_ms
+                                    else
+                                        std.math.maxInt(u64);
+                                    const wait_ns = @min(flush_left, rearm_wait);
+                                    const waiting_for_flush = flush_left <= rearm_wait;
+                                    const timed_out = if (sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, .{ .duration = .{
+                                        .raw = .fromNanoseconds(@intCast(wait_ns)),
+                                        .clock = .awake,
+                                    } })) |_| false else |err| err == error.Timeout;
+                                    if (timed_out and !Deps.hasWorkPendingLocked(sch) and (waiting_for_flush or live_idle_since.?.read() >= flush_ns)) {
+                                        live_idle_since = null;
+                                        sch.parked = false;
+                                        sch.queue_mu.unlock(sch.io);
+                                        Deps.flushLiveStates(sch, "idle");
+                                        sch.queue_mu.lockUncancelable(sch.io);
+                                    }
                                 }
-                            } else if (sch.tiers_declined.load(.acquire) > 0) {
-                                const left = sch.rearm.wait_ns -| sch.rearm.sw.read();
-                                _ = sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, .{ .duration = .{
-                                    .raw = .fromNanoseconds(@intCast(left + std.time.ns_per_ms)),
-                                    .clock = .awake,
-                                } }) catch {};
                             } else {
-                                sch.queue_cond.waitUncancelable(sch.io, &sch.queue_mu);
+                                live_idle_since = null;
+                                if (sch.tiers_declined.load(.acquire) > 0) {
+                                    const left = sch.rearm.wait_ns -| sch.rearm.sw.read();
+                                    _ = sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, .{ .duration = .{
+                                        .raw = .fromNanoseconds(@intCast(left + std.time.ns_per_ms)),
+                                        .clock = .awake,
+                                    } }) catch {};
+                                } else {
+                                    sch.queue_cond.waitUncancelable(sch.io, &sch.queue_mu);
+                                }
                             }
                         }
                     }

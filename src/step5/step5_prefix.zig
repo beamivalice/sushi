@@ -462,12 +462,15 @@ fn captureLive(allocator: std.mem.Allocator, m: State, p: *const step5_model.Mod
 }
 
 fn pack(allocator: std.mem.Allocator, m: State, points: []Point, pos: usize) !ssm_cache.SSMCheckpoint {
+    const first = m.placeholder orelse {
+        freePoints(points);
+        return error.Step5CheckpointPlaceholder;
+    };
     const n = m.config.num_hidden_layers;
     const layers = allocator.alloc(ssm_cache.SSMCacheEntrySnapshot, per_layer * n) catch |err| {
         freePoints(points);
         return err;
     };
-    const first = m.placeholder orelse return error.Step5CheckpointPlaceholder;
     var done: usize = 0;
     errdefer {
         for (layers[0..done]) |l| {
@@ -837,4 +840,21 @@ test "step5 prefix: disk_checkpoint_cap is 160, restoreEntry rejects released po
     };
     const prompt: [32]u32 = @splat(1);
     try std.testing.expectEqual(@as(usize, 0), try restoreEntry(&hc, &dummy_model, &entry, 32, &prompt));
+}
+
+test "R3S-09: step5_prefix.pack frees layers and point arrays when m.placeholder is null" {
+    const a = std.testing.allocator;
+    const c = try step5_config.parseText(@import("step5_fixtures.zig").config);
+    var dummy_model: step5_model.Model = undefined;
+    dummy_model.config = c;
+    dummy_model.placeholder = null;
+
+    const points = try a.alloc(Point, c.num_hidden_layers);
+    defer a.free(points);
+    for (points) |*row| row.* = @splat(null);
+    var z = [_]u8{42};
+    points[0][0] = try mlx.newData(&z, &.{1}, .uint8);
+
+    try std.testing.expectError(error.Step5CheckpointPlaceholder, pack(a, &dummy_model, points, 4));
+    try std.testing.expect(points[0][0] == null);
 }

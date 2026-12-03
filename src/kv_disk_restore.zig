@@ -410,7 +410,8 @@ fn applyKvChunkToBuffers(
                 dst.* = made;
             }
             const dshape = mlx.getShape(dst.array);
-            if (dshape.len != 4 or dshape[0] != rows[0] or dshape[1] != rows[1] or dshape[3] != rows[3])
+            if (dshape.len != 4 or dshape[0] != rows[0] or dshape[1] != rows[1] or dshape[3] != rows[3] or
+                mlx.mlx_array_dtype(arr) != mlx.mlx_array_dtype(dst.array))
                 return error.DiskCacheCorruptChunk;
             var updated = mlx.mlx_array_new();
             const st = [_]c_int{ 0, 0, @intCast(c0), 0 };
@@ -461,6 +462,7 @@ pub fn joinGrownSegmentsFromFs(
     k: u32,
     layers: []trunk.SSMCacheEntrySnapshot,
 ) !void {
+    if (k == 0) return;
     const rd = reading(arrays_on);
     defer rd.end();
     const cpu = rd.s;
@@ -471,6 +473,10 @@ pub fn joinGrownSegmentsFromFs(
     defer for (pieces) |p| {
         _ = mlx.mlx_vector_array_free(p);
     };
+    const expected = try allocator.alloc(bool, 2 * layers.len);
+    defer allocator.free(expected);
+    @memset(expected, false);
+    var expected_count: usize = 0;
     var key_buf: [32]u8 = undefined;
     for (1..@as(usize, k) + 1) |j| {
         const path = try std.fmt.allocPrint(allocator, "{s}/e{d}/g{d:0>5}.safetensors", .{ root, id, j });
@@ -478,11 +484,24 @@ pub fn joinGrownSegmentsFromFs(
         if (fs.size(path) == null) return error.DiskCacheNoCheckpoint;
         var loaded = try fs.loadTensors(path, cpu);
         defer loaded.deinit();
+        var matched: usize = 0;
         for (0..layers.len) |li| for ([_][]const u8{ "conv", "ssm" }, 0..) |name, f| {
             const key = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, name });
-            const piece = loaded.get(key) orelse continue;
-            try mlx.check(mlx.mlx_vector_array_append_value(pieces[2 * li + f], piece));
+            const slot = 2 * li + f;
+            if (loaded.get(key)) |piece| {
+                if (j == 1) {
+                    expected[slot] = true;
+                    expected_count += 1;
+                } else if (!expected[slot]) {
+                    return error.DiskCacheCorruptSsm;
+                }
+                matched += 1;
+                try mlx.check(mlx.mlx_vector_array_append_value(pieces[slot], piece));
+            } else if (j > 1 and expected[slot]) {
+                return error.DiskCacheCorruptSsm;
+            }
         };
+        if (expected_count == 0 or loaded.tensors.count() != matched) return error.DiskCacheCorruptSsm;
     }
     for (layers, 0..) |*l, li| for ([_]*mlx.mlx_array{ &l.conv_state, &l.ssm_state }, 0..) |dst, f| {
         const vec = pieces[2 * li + f];
@@ -669,6 +688,7 @@ pub fn loadSpecSnapFromFs(
         .mtp => e.spec_mtp,
     }) orelse return null;
     if (meta.layers != expected_layers) return null;
+    const step_i = std.math.cast(c_int, meta.step) orelse return null;
     if (!std.meta.eql(meta.quant, target_config)) {
         log.info("  [disk-cache] spec sidecar declined (quant mismatch)\n", .{});
         return null;
@@ -726,7 +746,7 @@ pub fn loadSpecSnapFromFs(
                 break :outer;
             };
             const sh = mlx.getShape(arr);
-            if (sh.len != 4 or sh[2] < @as(c_int, @intCast(meta.step))) {
+            if (sh.len != 4 or sh[2] < step_i) {
                 _ = mlx.mlx_array_free(arr);
                 ok = false;
                 break :outer;
@@ -925,7 +945,10 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             // Loaded FIRST, so a corrupt file fails before the cache is touched.
             var cp = try loadRingFile(self, e.id, pos, cache.entries.len, e.quant, cache.swa_ring_window);
             defer cp.deinit();
-            try restoreKvInto(self, cache, e, len, s);
+            const all_ringed = for (cp.entries) |*src| {
+                if (!src.initialized) break false;
+            } else true;
+            try restoreKvIntoImpl(self, cache, e, len, all_ringed, s);
             for (cache.entries, cp.entries) |*dst, *src| {
                 if (src.initialized and dst.initialized) return error.DiskCacheCorruptRing;
             }
@@ -1213,6 +1236,10 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
         /// Shared chunk-loading body: rebuild positions [0, limit) of entry `e`
         /// into `cache`.
         pub fn restoreKvInto(self: *DiskTier, cache: *KVCache, e: *IndexEntry, limit: u32, s: mlx.mlx_stream) !void {
+            return restoreKvIntoImpl(self, cache, e, limit, false, s);
+        }
+
+        fn restoreKvIntoImpl(self: *DiskTier, cache: *KVCache, e: *IndexEntry, limit: u32, allow_empty_chunks: bool, s: mlx.mlx_stream) !void {
             const quant = e.quant;
             if (!std.meta.eql(cache.config, quant)) return error.DiskCacheConfigMismatch;
             if (limit == 0 or limit > e.kv_len or self.chunk_tokens == 0) return error.DiskCacheEmptyEntry;
@@ -1265,6 +1292,12 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
                 var loaded = try self.fs.loadTensors(path, cpu);
                 defer loaded.deinit();
                 try applyKvChunkToBuffers(&loaded, chunk_i, c0, need, limit, n_layers, kinds, dsts, present, s);
+                if (chunk_i == 0 and !allow_empty_chunks and n_layers > 0) {
+                    const any_present = for (present) |p| {
+                        if (p) break true;
+                    } else false;
+                    if (!any_present) return error.DiskCacheCorruptChunk;
+                }
             }
 
             installRestoredKv(cache, dsts, present, kinds.len, limit);
