@@ -72,6 +72,11 @@ pub const Ledger = struct {
     high: std.atomic.Value(u64) = .init(0),
     by_line: [lines]std.atomic.Value(u64) = @splat(.init(0)),
     seen: std.atomic.Value(u64) = .init(0),
+    /// Physically-allocated live request GPU bytes currently resident in `gpu_mem.activeBytes()` for this ledger's
+    /// running slots (published by the scheduler). Clamped to `of(.state)` in `computeUnseenLocked` so live request
+    /// allocations already counted in `gpu_mem.activeBytes()` are never double-counted in `promisedActive`, while
+    /// unallocated `.state` reservations stay protected in `unseen`.
+    live_seen: std.atomic.Value(u64) = .init(0),
     unseen: std.atomic.Value(u64) = .init(0),
     /// True once `holdWhole` has published this ledger into `unseen_total`; cleared on `letGo`.
     held_whole: std.atomic.Value(bool) = .init(false),
@@ -180,8 +185,10 @@ pub const Ledger = struct {
         std.debug.assert(prev_line >= bytes);
         const prev_total = l.total.load(.monotonic);
         std.debug.assert(prev_total >= bytes);
-        l.by_line[idx].store(prev_line - bytes, .seq_cst);
+        const next_line = prev_line - bytes;
+        l.by_line[idx].store(next_line, .seq_cst);
         l.total.store(prev_total - bytes, .seq_cst);
+        if (line == .state) l.dropLiveSeenLocked(bytes, next_line);
     }
 
     /// Bytes already held go under `to` as `bytes`, the lines in `from` given back, in one step: a request's end parks
@@ -192,12 +199,14 @@ pub const Ledger = struct {
         var vals: [lines]u64 = undefined;
         for (&vals, &l.by_line) |*v, *line| v.* = line.load(.monotonic);
         var tot = l.total.load(.monotonic);
+        var dropped_state: u64 = 0;
         for (from) |f| {
             const idx = @backingInt(f[0]);
             std.debug.assert(vals[idx] >= f[1]);
             vals[idx] -= f[1];
             std.debug.assert(tot >= f[1]);
             tot -= f[1];
+            if (f[0] == .state) dropped_state +|= f[1];
         }
         vals[@backingInt(to)] += bytes;
         tot += bytes;
@@ -205,6 +214,7 @@ pub const Ledger = struct {
             if (line.load(.monotonic) != v) line.store(v, .seq_cst);
         }
         l.storeTotal(tot);
+        if (dropped_state > 0) l.dropLiveSeenLocked(dropped_state, vals[@backingInt(Line.state)]);
     }
 
     /// Replaces `line`'s value with `bytes` atomically under the seqlock, adjusting `total` by the delta.
@@ -219,6 +229,7 @@ pub const Ledger = struct {
         std.debug.assert(prev_total >= prev);
         l.by_line[idx].store(bytes, .seq_cst);
         l.storeTotal(prev_total - prev + bytes);
+        if (line == .state and bytes < prev) l.dropLiveSeenLocked(prev - bytes, bytes);
         return true;
     }
 
@@ -230,12 +241,14 @@ pub const Ledger = struct {
         var vals: [lines]u64 = undefined;
         for (&vals, &l.by_line) |*v, *line| v.* = line.load(.monotonic);
         var tot = l.total.load(.monotonic);
+        var dropped_state: u64 = 0;
         for (from) |f| {
             const idx = @backingInt(f[0]);
             std.debug.assert(vals[idx] >= f[1]);
             vals[idx] -= f[1];
             std.debug.assert(tot >= f[1]);
             tot -= f[1];
+            if (f[0] == .state) dropped_state +|= f[1];
         }
         const to_idx = @backingInt(to);
         std.debug.assert(tot >= vals[to_idx]);
@@ -245,6 +258,7 @@ pub const Ledger = struct {
             if (line.load(.monotonic) != v) line.store(v, .seq_cst);
         }
         l.storeTotal(tot);
+        if (dropped_state > 0) l.dropLiveSeenLocked(dropped_state, vals[@backingInt(Line.state)]);
     }
 
     /// Fixes the non-cedable seal floor and recomputation inputs (D90 amendment). Must be called at `static_bill.seal`
@@ -362,7 +376,7 @@ pub const Ledger = struct {
         l.limit.store(next_limit, .seq_cst);
         l.updateContextLocked(next_limit);
         if (l.held_whole.load(.monotonic)) {
-            l.setUnseenLocked(next_limit -| l.seen.load(.monotonic) -| l.by_line[@backingInt(Line.parked)].load(.monotonic));
+            l.setUnseenLocked(l.computeUnseenLocked());
         }
         return given;
     }
@@ -377,7 +391,7 @@ pub const Ledger = struct {
         l.limit.store(next_limit, .seq_cst);
         l.updateContextLocked(next_limit);
         if (l.held_whole.load(.monotonic)) {
-            l.setUnseenLocked(next_limit -| l.seen.load(.monotonic) -| l.by_line[@backingInt(Line.parked)].load(.monotonic));
+            l.setUnseenLocked(l.computeUnseenLocked());
         }
     }
 
@@ -388,17 +402,34 @@ pub const Ledger = struct {
         defer l.writeUnlock(odd);
         l.held_whole.store(true, .seq_cst);
         l.seen.store(seen, .seq_cst);
-        l.setUnseenLocked(l.limit.load(.monotonic) -| seen -| l.by_line[@backingInt(Line.parked)].load(.monotonic));
+        l.live_seen.store(0, .seq_cst);
+        l.setUnseenLocked(l.computeUnseenLocked());
     }
 
-    /// What of the budget the engine's active count does not show now: the budget less the model bill it counts and
-    /// the parked state, which its pool holds. A running request's state is counted beside it (D91). Call after
-    /// `parked` moves; safe from any thread.
+    /// Records physically-allocated live request GPU bytes currently resident in `gpu_mem.activeBytes()` for this
+    /// ledger's running slots, updating `unseen` / `unseen_total` atomically under the seqlock. Clamped to `of(.state)`
+    /// in `computeUnseenLocked` so unallocated reservations remain protected in `unseen` while allocated live state
+    /// is never double-counted in `promisedActive`.
+    pub fn setLiveSeen(l: *Ledger, bytes: u64) void {
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        l.live_seen.store(bytes, .seq_cst);
+        if (!l.held_whole.load(.monotonic)) return;
+        l.setUnseenLocked(l.computeUnseenLocked());
+    }
+
+    pub fn liveSeen(l: *const Ledger) u64 {
+        return l.live_seen.load(.acquire);
+    }
+
+    /// What of the budget the engine's active count does not show now: the budget less the model bill it counts,
+    /// the parked state its pool holds, and physically-allocated live request bytes (clamped to `.state`).
+    /// Call after `parked` moves; safe from any thread.
     pub fn publish(l: *Ledger) void {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
         if (!l.held_whole.load(.monotonic)) return;
-        l.setUnseenLocked(l.limit.load(.monotonic) -| l.seen.load(.monotonic) -| l.by_line[@backingInt(Line.parked)].load(.monotonic));
+        l.setUnseenLocked(l.computeUnseenLocked());
     }
 
     /// What this load adds to a reading outside it (`unseenBeside`).
@@ -411,8 +442,29 @@ pub const Ledger = struct {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
         l.held_whole.store(false, .seq_cst);
+        l.live_seen.store(0, .seq_cst);
         l.floor.store(std.math.maxInt(u64), .seq_cst);
         l.setUnseenLocked(0);
+    }
+
+    /// Caller holds `writeLock`.
+    fn computeUnseenLocked(l: *const Ledger) u64 {
+        const limit = l.limit.load(.monotonic);
+        const seen = l.seen.load(.monotonic);
+        const parked = l.by_line[@backingInt(Line.parked)].load(.monotonic);
+        const state = l.by_line[@backingInt(Line.state)].load(.monotonic);
+        const live = @min(l.live_seen.load(.monotonic), state);
+        return limit -| seen -| parked -| live;
+    }
+
+    /// Caller holds `writeLock`. Adjusts `live_seen` when `.state` drops so stale live allocations never leak
+    /// into subsequent reservations or under-count `unseen`.
+    fn dropLiveSeenLocked(l: *Ledger, dropped_state: u64, next_state: u64) void {
+        const prev_live = l.live_seen.load(.monotonic);
+        const next_live = @min(prev_live -| dropped_state, next_state);
+        if (next_live == prev_live) return;
+        l.live_seen.store(next_live, .seq_cst);
+        if (l.held_whole.load(.monotonic)) l.setUnseenLocked(l.computeUnseenLocked());
     }
 
     // Caller holds `writeLock`, serializing `l.unseen` against concurrent `publish`/`letGo` so `unseen_total`
@@ -1107,4 +1159,137 @@ test "postCedeUnseen preserves seal floor when parked > 0 and tracks active stat
     try t.expectEqual(@as(u64, 71), unsealed.post_cede_unseen);
     l.letGo();
     try t.expectEqual(base_unseen, unseenBeside(null));
+}
+
+test "live_seen deducts physically-allocated state from unseen, clamps to .state, and resets on release/replaceLine/letGo" {
+    const t = std.testing;
+    const base_unseen = unseenBeside(null);
+
+    var l: Ledger = .{};
+    defer l.letGo();
+    l.setBudget(100);
+    try l.reserve(.weights, 40, null);
+    l.holdWhole(40);
+    try t.expectEqual(@as(u64, 60), l.unseenNow());
+
+    // Reserve 25 on .state without allocating yet: unseen stays 60.
+    try l.reserve(.state, 25, null);
+    try t.expectEqual(@as(u64, 60), l.unseenNow());
+
+    // Publishing 15 allocated live bytes drops unseen by 15 -> 45.
+    l.setLiveSeen(15);
+    try t.expectEqual(@as(u64, 45), l.unseenNow());
+    try t.expectEqual(base_unseen + 45, unseenBeside(null));
+
+    // Publishing above .state (e.g. 50 > 25) clamps to .state (25) -> unseen = 100 - 40 - 25 = 35.
+    l.setLiveSeen(50);
+    try t.expectEqual(@as(u64, 35), l.unseenNow());
+
+    // Ending the request via replaceLine drops live_seen and restores unseen = 100 - 40 - 10(parked) = 50.
+    l.replaceLine(&.{.{ .state, 25 }}, .parked, 10);
+    l.publish();
+    try t.expectEqual(@as(u64, 0), l.liveSeen());
+    try t.expectEqual(@as(u64, 50), l.unseenNow());
+    try t.expectEqual(base_unseen + 50, unseenBeside(null));
+
+    // Direct release(.state, ...) also drops live_seen immediately without requiring publish().
+    try l.reserve(.state, 20, null);
+    l.setLiveSeen(20);
+    try t.expectEqual(@as(u64, 30), l.unseenNow());
+    l.release(.state, 20);
+    try t.expectEqual(@as(u64, 0), l.liveSeen());
+    try t.expectEqual(@as(u64, 50), l.unseenNow());
+
+    l.letGo();
+    try t.expectEqual(base_unseen, unseenBeside(null));
+}
+
+test "ledger randomized state machine preserves sum == committed, budget >= floor, context >= served_context, and unseen_total with setLiveSeen" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+    var prng = std.Random.DefaultPrng.init(0x109_0002);
+    const rng = prng.random();
+    const base_unseen = unseenBeside(null);
+
+    for (0..500) |_| {
+        var l: Ledger = .{};
+        defer l.letGo();
+
+        const terms: RequestTerms = .{
+            .per_token = rng.intRangeAtMost(u64, 1024, 1 << 20),
+            .fixed = rng.intRangeAtMost(u64, 0, 512 * MiB),
+            .points = if (rng.boolean()) rng.intRangeAtMost(u64, 0, 2 * GiB) else 0,
+            .copy_cap = if (rng.boolean()) rng.intRangeAtMost(u64, 0, 2 * GiB) else 0,
+            .persist_from = if (rng.boolean()) rng.intRangeAtMost(u64, 0, 8192) else 0,
+        };
+        l.terms = terms;
+
+        const model_bill = rng.intRangeAtMost(u64, 1 * GiB, 64 * GiB);
+        const room = rng.intRangeAtMost(u64, terms.at(1), 128 * GiB);
+        const budget = model_bill +| room;
+        const window: u32 = rng.intRangeAtMost(u32, 1, 1_048_576);
+        const fits = contextFor(room, terms, window);
+        if (fits == 0) continue;
+        const served_ctx = rng.intRangeAtMost(u32, 1, fits);
+        const max_conc: u64 = rng.intRangeAtMost(u64, 1, 8);
+        const floor = @min(budget, model_bill +| max_conc *| terms.at(served_ctx));
+        const seen = rng.intRangeAtMost(u64, 0, model_bill);
+
+        l.setBudget(budget);
+        try l.reserve(.weights, model_bill, null);
+        l.context.store(fits, .release);
+        l.sealFloor(model_bill, served_ctx, window, floor);
+        l.holdWhole(seen);
+
+        var ceded_total: u64 = 0;
+        var active_state: u64 = 0;
+        var active_media: u64 = 0;
+
+        for (0..40) |_| {
+            switch (rng.intRangeAtMost(u8, 0, 6)) {
+                0 => {
+                    const st = rng.intRangeAtMost(u64, 1, 8 * GiB);
+                    const md = if (rng.boolean()) rng.intRangeAtMost(u64, 0, 2 * GiB) else 0;
+                    if (l.reserveMany(&.{ .{ .state, st }, .{ .media, md } }, null)) |_| {
+                        active_state += st;
+                        active_media += md;
+                    } else |_| {}
+                },
+                1 => {
+                    if (active_state > 0 or active_media > 0) {
+                        const rel_s = if (active_state > 0) rng.intRangeAtMost(u64, 1, active_state) else 0;
+                        const rel_m = if (active_media > 0) rng.intRangeAtMost(u64, 0, active_media) else 0;
+                        const next_parked = rng.intRangeAtMost(u64, 0, 8 * GiB);
+                        l.replaceLine(&.{ .{ .state, rel_s }, .{ .media, rel_m } }, .parked, next_parked);
+                        l.publish();
+                        active_state -= rel_s;
+                        active_media -= rel_m;
+                    }
+                },
+                2 => {
+                    _ = l.setLine(.parked, rng.intRangeAtMost(u64, 0, 16 * GiB));
+                    l.publish();
+                },
+                3 => ceded_total += l.cede(rng.intRangeAtMost(u64, 0, 64 * GiB)),
+                4 => if (ceded_total > 0) {
+                    const back = rng.intRangeAtMost(u64, 1, ceded_total);
+                    l.restoreCeded(back);
+                    ceded_total -= back;
+                },
+                5 => l.setLiveSeen(if (active_state > 0) rng.intRangeAtMost(u64, 0, active_state +| 2 * GiB) else 0),
+                else => {
+                    const cs = l.cedeSnapshot();
+                    const snap = l.snapshot();
+                    var sum: u64 = 0;
+                    for (snap.by_line) |b| sum += b;
+                    try t.expectEqual(snap.committed, sum);
+                    try t.expect(l.context.load(.acquire) >= served_ctx);
+                    try t.expect(cs.budget >= cs.floor);
+                },
+            }
+        }
+        l.letGo();
+        try t.expectEqual(base_unseen, unseenBeside(null));
+    }
 }

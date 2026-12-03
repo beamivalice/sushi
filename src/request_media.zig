@@ -1151,7 +1151,7 @@ pub fn prepareRequestMedia(
         .refused => |fault| return .{ .refused = fault },
     };
     defer placed.deinit(allocator);
-    if (placed.ids.len > ctx_limit) {
+    if (placed.ids.len >= ctx_limit) {
         return .{ .refused = MediaFault.init(false, "prompt ({d} tokens, {d} of them from {d} images and {d} videos) exceeds the {d}-token context", .{ placed.ids.len, placed.rows, flat.images.len, flat.videos.len, ctx_limit }) };
     }
     var expanded_images = std.ArrayList(chat_mod.ImageData).empty;

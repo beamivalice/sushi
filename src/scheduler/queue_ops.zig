@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const arch_handle = @import("../arch/handle.zig");
 const bills_mlx = @import("../bills_mlx.zig");
 const cooler_side = @import("../cooler_side.zig");
+const ledger_mod = @import("../ledger.zig");
 const log = @import("../log.zig");
 const metrics_mod = @import("../metrics.zig");
 const mlx = @import("../mlx.zig");
@@ -474,7 +475,7 @@ pub fn QueueOpsFor(comptime Deps: type) type {
                 if (cfg) |c| if (c.max_kv_tokens > 0) {
                     limit = @min(limit, c.max_kv_tokens);
                 };
-                const over = (@as(u64, next.len) +| slot.max_tokens) -| @max(limit, @as(u64, slot.full_prompt.len) +| slot.max_tokens);
+                const over = (@as(u64, next.len) +| slot.max_tokens) -| @min(limit, @as(u64, slot.full_prompt.len) +| slot.max_tokens);
                 if (over >= slot.max_tokens) {
                     slot.allocator.free(next);
                     return;
@@ -702,17 +703,47 @@ pub fn QueueOpsFor(comptime Deps: type) type {
             sch.live_session_count = 0;
             var bytes: u64 = 0;
             var current_billed = false;
+            var ledger_live: [16]struct { l: *ledger_mod.Ledger, bytes: u64 } = undefined;
+            var n_ledgers: usize = 0;
+            const addLedgerLive = struct {
+                fn add(dst: []@TypeOf(ledger_live[0]), count: *usize, s: *const Slot, state_bytes: u64) void {
+                    if (s.ledger == null) return;
+                    const cfg = s.model.config orelse return;
+                    const l = cfg.static_ledger orelse return;
+                    for (dst[0..count.*]) |*entry| {
+                        if (entry.l == l) {
+                            entry.bytes +|= state_bytes;
+                            return;
+                        }
+                    }
+                    if (count.* < dst.len) {
+                        dst[count.*] = .{ .l = l, .bytes = state_bytes };
+                        count.* += 1;
+                    }
+                }
+            }.add;
             for (sch.prefilling.items) |p| {
                 const b = slotStateBytes(p);
                 bytes += b -| slotDonatedBytes(p);
+                addLedgerLive(&ledger_live, &n_ledgers, p, b);
                 current_billed = current_billed or p.model == sch.current_model;
                 if (observe) recordLiveSession(sch, p, .prefill, b);
             }
             for (sch.decoding.items) |s| {
                 const b = slotStateBytes(s);
                 bytes += b -| slotDonatedBytes(s);
+                addLedgerLive(&ledger_live, &n_ledgers, s, b);
                 current_billed = current_billed or s.model == sch.current_model;
                 if (observe) recordLiveSession(sch, s, .decode, b);
+            }
+            // Include slots still queued for cleanup (not yet freed and still holding their ledger `.state`
+            // and GPU arrays in `gpu_mem.activeBytes()`).
+            var cleanup_cur = sch.cleanup_head;
+            while (cleanup_cur) |s| : (cleanup_cur = s.cleanup_next) {
+                addLedgerLive(&ledger_live, &n_ledgers, s, slotStateBytes(s));
+            }
+            for (ledger_live[0..n_ledgers]) |entry| {
+                entry.l.setLiveSeen(entry.bytes);
             }
             // What the current model keeps between requests: a live slot of it bills that (`modelStateBytes`), else it is
             // here; the conversations it parks beside its running requests are here either way.
