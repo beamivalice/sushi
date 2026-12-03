@@ -487,6 +487,72 @@ pub fn cacheAttach(
     };
 }
 
+/// Collects matching `*LoadedModel` pointers under `registry.mutex` using a 16-slot stack buffer
+/// with heap fallback (`registry.allocator`) so fleets with >16 resident models are never truncated (`H2-01`).
+const ReadyModelList = struct {
+    const stack_cap = 16;
+    stack: [stack_cap]*LoadedModel = undefined,
+    heap: ?[]*LoadedModel = null,
+    items: []*LoadedModel = &.{},
+    truncated: bool = false,
+    allocator: ?std.mem.Allocator = null,
+
+    fn captureLocked(
+        self: *ReadyModelList,
+        registry: *ModelRegistry,
+        predicate: *const fn (*LoadedModel) bool,
+    ) void {
+        var total: usize = 0;
+        var count_it = registry.entries.valueIterator();
+        while (count_it.next()) |entry_ptr| {
+            if (predicate(entry_ptr.*)) total += 1;
+        }
+        if (total == 0) return;
+
+        var buf: []*LoadedModel = self.stack[0..];
+        if (total <= stack_cap) {
+            buf = self.stack[0..total];
+        } else if (registry.allocator.alloc(*LoadedModel, total)) |mem| {
+            self.heap = mem;
+            self.allocator = registry.allocator;
+            buf = mem;
+        } else |_| {
+            self.truncated = true;
+            buf = self.stack[0..];
+        }
+
+        var idx: usize = 0;
+        var it = registry.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            const entry = entry_ptr.*;
+            if (!predicate(entry)) continue;
+            if (idx >= buf.len) {
+                self.truncated = true;
+                break;
+            }
+            buf[idx] = entry;
+            idx += 1;
+        }
+        self.items = buf[0..idx];
+    }
+
+    fn deinit(self: *ReadyModelList) void {
+        if (self.allocator) |a| {
+            if (self.heap) |mem| a.free(mem);
+        }
+        self.* = .{};
+    }
+};
+
+fn isReadyModel(entry: *LoadedModel) bool {
+    return entry.state == .ready;
+}
+
+fn isReadyDeclinedModel(entry: *LoadedModel) bool {
+    const config = entry.config orelse return false;
+    return entry.state == .ready and config.prefix_cache.diskDeclined();
+}
+
 /// Between requests: re-arms the SSD tiers loads declined, once the volume has room again or an SSD-cache setting
 /// was saved. A model a request holds waits for the next look.
 pub fn rearmDeclinedTiers(
@@ -502,23 +568,16 @@ pub fn rearmDeclinedTiers(
     const forced = rearm.forced.swap(false, .acq_rel);
     const registry = revise_target.residency.registry;
     const io = revise_target.residency.io;
-    var found: [16]*LoadedModel = undefined;
-    var n: usize = 0;
+    var found: ReadyModelList = .{};
+    defer found.deinit();
     {
         registry.mutex.lockUncancelable(io);
         defer registry.mutex.unlock(io);
-        var it = registry.entries.valueIterator();
-        while (it.next()) |entry_ptr| {
-            const entry = entry_ptr.*;
-            const config = entry.config orelse continue;
-            if (entry.state != .ready or !config.prefix_cache.diskDeclined() or n == found.len) continue;
-            found[n] = entry;
-            n += 1;
-        }
+        found.captureLocked(registry, isReadyDeclinedModel);
     }
-    var busy = false;
+    var busy = found.truncated;
     var armed = false;
-    for (found[0..n]) |entry| {
+    for (found.items) |entry| {
         if (entry.refcount.load(.acquire) > 0) {
             busy = true;
             continue;
@@ -585,20 +644,15 @@ pub fn flushLiveStates(
     sync_parked: *const fn (*LoadedModel) void,
 ) void {
     live_unflushed.store(false, .release);
-    var picked: [16]*LoadedModel = undefined;
-    var n: usize = 0;
+    var picked: ReadyModelList = .{};
+    defer picked.deinit();
     {
         registry.mutex.lockUncancelable(io);
         defer registry.mutex.unlock(io);
-        var it = registry.entries.valueIterator();
-        while (it.next()) |entry_ptr| {
-            if (n < picked.len and entry_ptr.*.state == .ready) {
-                picked[n] = entry_ptr.*;
-                n += 1;
-            }
-        }
+        picked.captureLocked(registry, isReadyModel);
     }
-    for (picked[0..n]) |entry| flushLiveState(entry, why, flush_resident, sync_parked);
+    if (picked.truncated) live_unflushed.store(true, .release);
+    for (picked.items) |entry| flushLiveState(entry, why, flush_resident, sync_parked);
 }
 
 /// Shutdown exit: writes any armed activation capture while the inference thread is still alive.
@@ -1099,4 +1153,94 @@ test "control_plane: reviseHotCacheBudgets isolates per-model RAM asks across sn
     try testing.expectEqual(@as(u64, 2 << 30), e_seat.prefix_cache.?.seat_ram_cap);
     try testing.expectEqual(@as(u64, 2 << 30), cfg_seat.prefix_cache.resolvedRamBytes());
     try testing.expect(!cfg_off.prefix_cache.hasResolvedRamBytes());
+}
+
+test "H2-01: flushLiveStates and rearmDeclinedTiers visit all >16 resident models without truncation" {
+    const total: usize = 20;
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, total, 0, null);
+    defer reg.deinit();
+
+    var cfgs: [total]model_mod.ModelConfig = undefined;
+    var entries: [total]*LoadedModel = undefined;
+    for (0..total) |i| {
+        cfgs[i] = .{ .model_type = "qwen4_exp", .prefix_cache = .{ .disk_declined = true } };
+        var id_buf: [16]u8 = undefined;
+        var path_buf: [24]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buf, "m-{d:0>2}", .{i});
+        const path = try std.fmt.bufPrint(&path_buf, "/m-{d:0>2}", .{i});
+        const e = try reg.registerStub(id, path, 1);
+        e.state = .ready;
+        e.config = &cfgs[i];
+        entries[i] = e;
+    }
+    defer for (entries) |e| {
+        e.state = .unloaded;
+        e.config = null;
+    };
+
+    const StubAttach = struct {};
+    const Hooks = struct {
+        var rearmed: usize = 0;
+        var flushed: usize = 0;
+        var synced: usize = 0;
+        fn rearm(_: std.mem.Allocator, _: std.Io, entry: *LoadedModel, _: StubAttach, _: []const u8) bool {
+            rearmed += 1;
+            entry.config.?.prefix_cache.setDiskDeclined(false);
+            return true;
+        }
+        fn flushResident(_: *LoadedModel, _: []const u8) void {
+            flushed += 1;
+        }
+        fn syncParked(_: *LoadedModel) void {
+            synced += 1;
+        }
+    };
+    Hooks.rearmed = 0;
+    Hooks.flushed = 0;
+    Hooks.synced = 0;
+
+    var rearm: RearmState = .{
+        .forced = std.atomic.Value(bool).init(true),
+        .sw = io_util.Stopwatch.init(testing.io),
+        .wait_ns = sched_policy.REARM_PROBE_NS,
+    };
+    var declined = std.atomic.Value(u32).init(total);
+    var gen = std.atomic.Value(u64).init(0);
+    var digest_mu: std.Io.Mutex = .init;
+    var cached_sessions: [4]metrics_mod.Session = undefined;
+    var cached_count: usize = 0;
+
+    rearmDeclinedTiers(
+        StubAttach,
+        testing.allocator,
+        &rearm,
+        &declined,
+        .{},
+        .{
+            .residency = .{
+                .io = testing.io,
+                .registry = reg,
+                .storage = .{},
+                .tiers_declined = &declined,
+                .metrics = null,
+                .digest_mu = &digest_mu,
+                .cached_sessions = &cached_sessions,
+                .cached_session_count = &cached_count,
+            },
+            .current_model = entries[0],
+            .prefix_cache_mem_resolver = null,
+            .budget_revise_gen = &gen,
+            .sync_parked = Hooks.syncParked,
+        },
+        Hooks.rearm,
+    );
+    try testing.expectEqual(total, Hooks.rearmed);
+    try testing.expectEqual(@as(u32, 0), declined.load(.acquire));
+    for (0..total) |i| try testing.expect(!cfgs[i].prefix_cache.diskDeclined());
+
+    var live_unflushed = std.atomic.Value(bool).init(true);
+    flushLiveStates(testing.io, reg, &live_unflushed, "idle", Hooks.flushResident, Hooks.syncParked);
+    try testing.expect(!live_unflushed.load(.acquire));
+    try testing.expectEqual(total, Hooks.flushed);
+    try testing.expectEqual(total, Hooks.synced);
 }

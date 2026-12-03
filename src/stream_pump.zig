@@ -71,6 +71,24 @@ pub const PumpResult = struct {
     }
 };
 
+/// Emit `evs` to `sink`, classifying non-OOM write failures as a client disconnect while propagating `error.OutOfMemory`.
+/// Returns `true` when the client disconnected so `run` stops pumping and reports `client_disconnect`.
+fn emitOrDisconnect(
+    sink: anytype,
+    evs: []const reply_stream.Event,
+    ts: *StreamingTokenStream,
+    request_id: u64,
+    label: []const u8,
+) error{OutOfMemory}!bool {
+    sink.emitEvents(evs) catch |err| {
+        if (@as(anyerror, err) == error.OutOfMemory) return error.OutOfMemory;
+        generation_stream.logClientCancel(label, request_id);
+        if (ts.slot) |s| s.cancel();
+        return true;
+    };
+    return false;
+}
+
 /// Run the shared streaming pump loop over `ts` and `rs`, forwarding surface events to `sink`, flushing `drainTail`
 /// before `finalize*`, and never caching `ts.slot` across `nextOrIdle` (`resumeThought` may replace it in place).
 pub fn run(
@@ -176,17 +194,18 @@ pub fn run(
         if (token_text.len == 0 and !reply_over) continue;
 
         const evs = try rs.pushChunk(allocator, cfg.tok, token_text, reply_over);
-        if (evs.len > 0) try sink.emitEvents(evs);
+        if (evs.len > 0 and try emitOrDisconnect(sink, evs, ts, cfg.request_id, "stream write failed (client disconnected)")) {
+            client_gone = true;
+            break;
+        }
 
         if (cfg.keepalive_style != .none and stream.ws_mode == null and rs.gated_stream and stream.keepaliveDue()) {
             const beat_evs = try rs.onKeepalive(allocator, stream.io, cfg.tok);
             if (beat_evs.len > 0) {
-                sink.emitEvents(beat_evs) catch {
-                    generation_stream.logClientCancel("keepalive write failed (client disconnected)", cfg.request_id);
-                    if (ts.slot) |s| s.cancel();
+                if (try emitOrDisconnect(sink, beat_evs, ts, cfg.request_id, "keepalive write failed (client disconnected)")) {
                     client_gone = true;
                     break;
-                };
+                }
                 continue;
             }
         }
@@ -200,7 +219,9 @@ pub fn run(
 
     if (!client_gone) {
         const tail_evs = try rs.drainTail(allocator, cfg.tok);
-        if (tail_evs.len > 0) try sink.emitEvents(tail_evs);
+        if (tail_evs.len > 0 and try emitOrDisconnect(sink, tail_evs, ts, cfg.request_id, "tail write failed (client disconnected)")) {
+            client_gone = true;
+        }
     }
 
     if (stopped) ts.finalizeStopped(cfg.sch) else ts.finalize(cfg.sch);
@@ -828,4 +849,120 @@ test "M-17: 33 simultaneous streaming thought-ending requests at max_concurrent=
         try testing.expect(shared.ok[i]);
     }
     try testing.expectEqual(@as(u32, 0), sch.in_flight);
+}
+
+test "H1-01: mid-stream and tail emitEvents write failures classify as client_disconnect while OutOfMemory propagates" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos = [_]u32{tok.specialTokenId("<|im_end|>").?};
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 4);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const FailingSink = struct {
+        fail_on_call: usize,
+        fail_err: anyerror,
+        calls: usize = 0,
+        fn emitEvents(self: *@This(), _: []const reply_stream.Event) anyerror!void {
+            self.calls += 1;
+            if (self.calls == self.fail_on_call) return self.fail_err;
+        }
+    };
+
+    // Case 1: mid-stream emitEvents WriteFailed -> client_gone=true, slot cancelled, finish_reason="client_disconnect".
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer {
+            _ = std.c.close(sv[0]);
+            _ = std.c.close(sv[1]);
+        }
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        const prompt = [_]u32{'a'};
+        var sub = try submitStreamSlot(&sch, &tok, .{ .model = &lm, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &eos, .max_tokens = 16 }, .regular, &eos, null);
+        defer sub.deinit(a, &sch);
+        for ("abcd") |ch| sub.slot.pushToken(ch);
+        sub.slot.markFinished("stop");
+
+        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+        defer rs.deinit(a);
+        var sink = FailingSink{ .fail_on_call = 2, .fail_err = error.WriteFailed };
+        var pr = try run(a, &conn, &sub.ts, &rs, .{ .request_id = 101, .tok = &tok, .sch = &sch }, &sink);
+        defer pr.deinit(a);
+        try testing.expect(pr.client_gone);
+        try testing.expect(sub.slot.cancelled.load(.acquire));
+        try testing.expectEqualStrings("client_disconnect", pr.finish_reason);
+        try testing.expectEqual(@as(usize, 2), sink.calls);
+    }
+
+    // Case 2: drainTail emitEvents WriteFailed -> client_gone=true, finish_reason="client_disconnect".
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer {
+            _ = std.c.close(sv[0]);
+            _ = std.c.close(sv[1]);
+        }
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        const prompt = [_]u32{'a'};
+        var sub = try submitStreamSlot(&sch, &tok, .{ .model = &lm, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &eos, .max_tokens = 16 }, .regular, &eos, null);
+        defer sub.deinit(a, &sch);
+        // Partial "<thin" is buffered by ReplyStream until drainTail flushes it at stream end.
+        for ("<thin") |ch| sub.slot.pushToken(ch);
+        sub.slot.markFinished("stop");
+
+        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+        defer rs.deinit(a);
+        var sink = FailingSink{ .fail_on_call = 1, .fail_err = error.WriteFailed };
+        var pr = try run(a, &conn, &sub.ts, &rs, .{ .request_id = 102, .tok = &tok, .sch = &sch }, &sink);
+        defer pr.deinit(a);
+        try testing.expect(pr.client_gone);
+        try testing.expectEqualStrings("client_disconnect", pr.finish_reason);
+        try testing.expectEqual(@as(usize, 1), sink.calls);
+    }
+
+    // Case 3: emitEvents OutOfMemory must propagate, never be masked as client_disconnect.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer {
+            _ = std.c.close(sv[0]);
+            _ = std.c.close(sv[1]);
+        }
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        const prompt = [_]u32{'a'};
+        var sub = try submitStreamSlot(&sch, &tok, .{ .model = &lm, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &eos, .max_tokens = 16 }, .regular, &eos, null);
+        defer sub.deinit(a, &sch);
+        sub.slot.pushToken('z');
+        sub.slot.markFinished("stop");
+
+        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+        defer rs.deinit(a);
+        var sink = FailingSink{ .fail_on_call = 1, .fail_err = error.OutOfMemory };
+        try testing.expectError(error.OutOfMemory, run(a, &conn, &sub.ts, &rs, .{ .request_id = 103, .tok = &tok, .sch = &sch }, &sink));
+        try testing.expect(!sub.slot.cancelled.load(.acquire));
+    }
 }

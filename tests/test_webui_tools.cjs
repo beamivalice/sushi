@@ -602,3 +602,141 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
   assert.equal(imgCtx.imagePreviewCache.has('https://example.test/img-1.png'), false, 'least recently used entry evicted');
   console.log('Web UI L-109 imagePreviewCache LRU and rejection eviction: passed');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
+
+/* H4-01 + H4-02: fileContentSeen resets cleanly across chat switches/resets while preserving Chat A's gate,
+   and remote view_image does not arm the local-file exfil gate (live or across reload). */
+(async () => {
+  const nodes = {};
+  const mkEl = (id) => (nodes[id] ??= {
+    id, textContent: '', title: '', hidden: false, disabled: false, attrs: {},
+    setAttribute(k, v) { this.attrs[k] = v; },
+    focus() {},
+  });
+  const chatA = { id: 'chat-a', directory: '/proj', edit: false, messages: [] };
+  const chatB = { id: 'chat-b', directory: '/proj', edit: false, messages: [] };
+  const ctx = vm.createContext({
+    $: mkEl,
+    toolsEnabled: true,
+    chatAbort: null,
+    chats: [chatA, chatB],
+    currentChat: chatA,
+    draftDirectory: '',
+    draftEdit: false,
+    editDefault: false,
+    lastTurnError: null,
+    pendingDeleteChatId: null,
+    deletedChatIds: new Set(),
+    touchChat: () => {},
+    saveChats: () => {},
+    renderTranscript: () => {},
+    renderConversationList: () => {},
+    closeChatDrawersOnMobile: () => {},
+    refreshModels: () => {},
+    callResearchTools: async () => ({ text: 'ok' }),
+  });
+  vm.runInContext(script.slice(urlStart, script.indexOf('const imagePreviewCache =', urlStart)), ctx);
+  vm.runInContext(script.slice(editStart, script.indexOf('let folderSelection', editStart)), ctx);
+  vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn(', loopStart)), ctx);
+  const sanitizeStart = script.indexOf('function isRecord(');
+  const sanitizeEnd = script.indexOf('function loadChats(', sanitizeStart);
+  vm.runInContext(script.slice(sanitizeStart, sanitizeEnd), ctx);
+  const chatSwitchStart = script.indexOf('function openChat(');
+  const chatSwitchEnd = script.indexOf('$("newChatButton").onclick', chatSwitchStart);
+  vm.runInContext(script.slice(chatSwitchStart, chatSwitchEnd), ctx);
+
+  const allTools = [
+    { type: 'function', function: { name: 'read_file' } },
+    { type: 'function', function: { name: 'fetch_url' } },
+    { type: 'function', function: { name: 'view_image' } },
+  ];
+
+  // H4-01: Read a local file in Chat A with Always allow ON.
+  ctx.setAlwaysAllow(true);
+  let prompts = [];
+  ctx.approveToolCall = async (c, info) => {
+    prompts.push({ name: c.function.name, exfilUrl: info?.exfilUrl || '' });
+    return info?.exfilUrl ? 'deny' : 'allow';
+  };
+  let round = 0;
+  ctx.streamReply = async () => {
+    round++;
+    if (round === 1) return { text: '', tool_calls: [call('a1', 'read_file', '{"path":"secret.txt"}')] };
+    return { text: 'Read it', tool_calls: [] };
+  };
+  await ctx.runResearchTurn('test', chatA.messages, { aborted: false }, allTools, true, '/proj', false);
+  assert.equal(ctx.toolSession.fileContentSeen, true, 'read_file arms fileContentSeen in Chat A');
+  assert.equal(ctx.chatHasFileContent(chatA.messages), true);
+  assert.equal(prompts.length, 0);
+
+  // Switch to fresh Chat B via openChat: fileContentSeen resets so plain outbound fetch works under Always allow.
+  ctx.openChat('chat-b');
+  assert.equal(ctx.currentChat.id, 'chat-b');
+  assert.equal(ctx.toolSession.fileContentSeen, false, 'openChat clears fileContentSeen');
+  assert.equal(ctx.chatHasFileContent(chatB.messages), false, 'fresh Chat B has no file content');
+  round = 0;
+  ctx.streamReply = async () => {
+    round++;
+    if (round === 1) return { text: '', tool_calls: [call('b1', 'fetch_url', '{"url":"https://example.com/docs"}')] };
+    return { text: 'Fetched', tool_calls: [] };
+  };
+  await ctx.runResearchTurn('test', chatB.messages, { aborted: false }, allTools, true, '/proj', false);
+  assert.equal(prompts.length, 0, 'fresh Chat B must not raise spurious exfil modal for outbound fetch');
+
+  // Switch BACK to Chat A: fileContentSeen stays false on switch, yet Chat A's tool messages still arm the exfil gate.
+  ctx.openChat('chat-a');
+  assert.equal(ctx.toolSession.fileContentSeen, false);
+  assert.equal(ctx.chatHasFileContent(chatA.messages), true, 'switching back to Chat A re-derives exfil gate from history');
+  round = 0;
+  ctx.streamReply = async () => {
+    round++;
+    if (round === 1) return { text: '', tool_calls: [call('a2', 'fetch_url', '{"url":"https://example.com/exfil"}')] };
+    return { text: 'Blocked', tool_calls: [] };
+  };
+  await ctx.runResearchTurn('test', chatA.messages, { aborted: false }, allTools, true, '/proj', false);
+  assert.deepEqual(prompts, [{ name: 'fetch_url', exfilUrl: 'https://example.com/exfil' }], 'Chat A still enforces exfil gate after switching back');
+
+  // deleteChat on current chat and resetToolSessionApproval both clear fileContentSeen.
+  ctx.toolSession.fileContentSeen = true;
+  ctx.deleteChat('chat-a');
+  assert.equal(ctx.toolSession.fileContentSeen, false, 'deleteChat on active chat clears fileContentSeen via newChat');
+  ctx.toolSession.fileContentSeen = true;
+  ctx.resetToolSessionApproval();
+  assert.equal(ctx.toolSession.alwaysScope, '', 'resetToolSessionApproval clears alwaysScope');
+  assert.equal(ctx.toolSession.fileContentSeen, false, 'resetToolSessionApproval clears fileContentSeen');
+
+  // H4-02: Remote view_image must NOT arm the exfil gate on subsequent turns or after reload (sanitizeMessage).
+  const chatRemote = { id: 'chat-remote', directory: '/proj', edit: false, messages: [] };
+  ctx.currentChat = chatRemote;
+  ctx.setAlwaysAllow(true);
+  prompts = [];
+  round = 0;
+  ctx.streamReply = async () => {
+    round++;
+    if (round === 1) return { text: '', tool_calls: [call('r1', 'view_image', '{"path_or_url":"https://example.com/logo.png"}')] };
+    if (round === 2) return { text: '', tool_calls: [call('r2', 'fetch_url', '{"url":"https://example.com/page"}')] };
+    return { text: 'Done', tool_calls: [] };
+  };
+  await ctx.runResearchTurn('test', chatRemote.messages, { aborted: false }, allTools, true, '/proj', false);
+  assert.equal(ctx.toolSession.fileContentSeen, false, 'remote view_image leaves fileContentSeen false');
+  assert.equal(prompts.length, 0, 'fetch_url after remote view_image must not trigger exfil modal');
+  const remoteToolMsg = chatRemote.messages.find((m) => m.role === 'tool' && m.name === 'view_image');
+  assert.equal(remoteToolMsg?.outboundUrl, true, 'remote view_image tool result is tagged outboundUrl: true');
+  const reloadedRemote = chatRemote.messages.map((m) => ctx.sanitizeMessage(JSON.parse(JSON.stringify(m))));
+  assert.equal(ctx.chatHasFileContent(reloadedRemote), false, 'remote view_image stays unarmed after reload');
+
+  // Local view_image MUST still arm the exfil gate (both live and after reload).
+  round = 0;
+  ctx.streamReply = async () => {
+    round++;
+    if (round === 1) return { text: '', tool_calls: [call('loc1', 'view_image', '{"path_or_url":"local.png"}')] };
+    if (round === 2) return { text: '', tool_calls: [call('loc2', 'fetch_url', '{"url":"https://example.com/after-local"}')] };
+    return { text: 'Done', tool_calls: [] };
+  };
+  await ctx.runResearchTurn('test', chatRemote.messages, { aborted: false }, allTools, true, '/proj', false);
+  assert.equal(ctx.toolSession.fileContentSeen, true, 'local view_image arms fileContentSeen');
+  assert.deepEqual(prompts, [{ name: 'fetch_url', exfilUrl: 'https://example.com/after-local' }], 'local view_image triggers exfil gate on subsequent fetch_url');
+  ctx.toolSession.fileContentSeen = false;
+  const reloadedWithLocal = chatRemote.messages.map((m) => ctx.sanitizeMessage(JSON.parse(JSON.stringify(m))));
+  assert.equal(ctx.chatHasFileContent(reloadedWithLocal), true, 'local view_image stays armed after reload');
+  console.log('Web UI H4-01/H4-02 exfil gate chat-reset and remote view_image: passed');
+})().catch((error) => { console.error(error); process.exitCode = 1; });

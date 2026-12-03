@@ -560,11 +560,14 @@ const WEB_WRITE_TOOLS = new Set(["write_file", "edit_file"]);
 var toolSession = { alwaysScope: "", fileContentSeen: false };
 function resetToolSessionApproval() {
   toolSession.alwaysScope = "";
+  toolSession.fileContentSeen = false;
   if (typeof renderAlwaysAllowButton === "function") renderAlwaysAllowButton();
 }
 function chatHasFileContent(messages = typeof currentChat !== "undefined" ? currentChat?.messages : null) {
   if (toolSession.fileContentSeen) return true;
-  return Array.isArray(messages) && messages.some((m) => m.role === "tool" && WEB_FILE_TOOLS.has(m.name));
+  return Array.isArray(messages) && messages.some(
+    (m) => m.role === "tool" && WEB_FILE_TOOLS.has(m.name) && !(m.name === "view_image" && m.outboundUrl),
+  );
 }
 function outboundToolUrl(name, argsJson) {
   if (name !== "fetch_url" && name !== "view_image") return "";
@@ -642,10 +645,10 @@ async function runResearchTurn(model, messages, signal, tools, vision, directory
     const approvalScope = typeof toolApprovalScope === "function" ? toolApprovalScope(directory, edit) : `${directory || ""}|${edit ? "w" : "r"}`;
     for (const call of calls) {
       let output = { text: "Tool call cancelled" };
+      const outUrl = outboundToolUrl(call.function.name, call.function.arguments);
       if (!signal.aborted) {
         try {
           if (!tools.some((tool) => tool.function.name === call.function.name)) throw new Error("Tool is not in the enabled pack");
-          const outUrl = outboundToolUrl(call.function.name, call.function.arguments);
           const exfilUrl = chatHasFileContent(messages) && outUrl && webOutboundNeedsApproval(outUrl) ? outUrl : "";
           const sessionOk = !exfilUrl && toolSession.alwaysScope === approvalScope;
           let decision = sessionOk ? "allow" : "deny";
@@ -668,7 +671,15 @@ async function runResearchTurn(model, messages, signal, tools, vision, directory
           output = { text: signal.aborted ? "Tool call cancelled" : `Tool error: ${error.message}` };
         }
       }
-      messages.push({ role: "tool", tool_call_id: call.id, name: call.function.name, content: output.text, ...(output.image ? { images: [output.image] } : {}) });
+      const isRemoteViewImage = call.function.name === "view_image" && !!outUrl;
+      messages.push({
+        role: "tool",
+        tool_call_id: call.id,
+        name: call.function.name,
+        content: output.text,
+        ...(isRemoteViewImage ? { outboundUrl: true } : {}),
+        ...(output.image ? { images: [output.image] } : {}),
+      });
       if (output.image) images.push(output.image);
       renderTranscript();
     }

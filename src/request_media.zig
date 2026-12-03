@@ -113,7 +113,6 @@ pub fn readContentParts(
             // or an inline base64 container data URL (`url: "data:video/mp4|quicktime|x-matroska;base64,..."`).
             var frame_urls = std.ArrayList([]const u8).empty;
             defer frame_urls.deinit(allocator);
-            var has_frames = false;
             var video_data_url: ?[]const u8 = null;
             var fps: f64 = 24;
             var explicit_fps: ?f64 = null;
@@ -128,7 +127,6 @@ pub fn readContentParts(
                         }
                     }
                     if (vid_obj.get("frames")) |frames| if (frames == .array) {
-                        has_frames = true;
                         // Cap collection at MAX_VIDEO_FRAMES + 1 so an attacker sending
                         // thousands of frames is refused before building a huge slice.
                         for (frames.array.items) |f| if (f == .string) {
@@ -136,7 +134,7 @@ pub fn readContentParts(
                             if (frame_urls.items.len > MAX_VIDEO_FRAMES) break;
                         };
                     };
-                    if (!has_frames) {
+                    if (frame_urls.items.len == 0) {
                         if (vid_obj.get("url")) |u| if (u == .string) {
                             video_data_url = u.string;
                         };
@@ -1334,12 +1332,21 @@ pub const MAX_VIDEO_CONTAINER_BYTES: usize = 128 * 1024 * 1024;
 /// Default maximum frames sampled from an inline container video when `fps` is omitted.
 pub const DEFAULT_VIDEO_CONTAINER_MAX_FRAMES: u32 = 32;
 
+/// Overall monotonic wall-clock deadline (ms) for AVFoundation container track loading and frame extraction (`H3-03`).
+pub const VIDEO_EXTRACT_DEADLINE_MS: u64 = 60_000;
+
 /// Minimum transient decode gate charge per inline video container (`H-01`: bounds concurrent
 /// compressed-video decodes at <= 2 under `MAX_CONCURRENT_DECODE_BYTES` even for tiny high-res H.264/HEVC streams).
 pub const MIN_VIDEO_CONTAINER_GATE_BYTES: u64 = 256 * 1024 * 1024;
 
 fn videoContainerGateBytes(container_len: usize) u64 {
     return @min(MAX_CONCURRENT_DECODE_BYTES, @max(@as(u64, container_len) *| 4, MIN_VIDEO_CONTAINER_GATE_BYTES));
+}
+
+/// Cumulative source-pixel cap paired with `gate_bytes` (`H3-01`); `sushi_extract_video_frames` also enforces
+/// `total_rgb + scratch_rgba <= gate_bytes` directly so transient working set never exceeds the gate charge.
+fn videoContainerMaxTotalPixels(gate_bytes: u64) u64 {
+    return @min(MAX_VIDEO_SOURCE_PIXELS, gate_bytes / 3);
 }
 
 const SushiVideoFrames = extern struct {
@@ -1362,8 +1369,12 @@ extern "c" fn sushi_extract_video_frames(
     max_edge: u32,
     max_frame_pixels: u64,
     max_total_pixels: u64,
+    max_working_set_bytes: u64,
+    max_extract_ms: u64,
     out: *SushiVideoFrames,
 ) i32;
+
+extern "c" fn sushi_video_clamp_timeout_ms(deadline_ms: i64, now_ms: i64, cap_ms: i64) i64;
 
 extern "c" fn sushi_free_video_frames(frames: *SushiVideoFrames) void;
 
@@ -2308,7 +2319,9 @@ fn decodeVideoContainerChecked(
         max_target_side,
         MAX_IMAGE_EDGE,
         MAX_IMAGE_PIXELS,
-        MAX_VIDEO_SOURCE_PIXELS,
+        videoContainerMaxTotalPixels(gate_bytes),
+        gate_bytes,
+        VIDEO_EXTRACT_DEADLINE_MS,
         &extracted,
     );
     defer sushi_free_video_frames(&extracted);
@@ -3693,6 +3706,158 @@ test "Step-5 video_url: frames array and inline AVFoundation MP4 expand, bill, a
         try readOpenAiMessages(&wire, parsed.value.object.get("messages").?.array.items, dsv_vp);
         const fault = wire.media.refusal() orelse return error.ExpectedUnsupportedVideoRefusal;
         try std.testing.expectEqualStrings("messages[0]: video_url is not supported by this model", fault.text());
+    }
+}
+
+test "H3-01/H3-03/H3-06: video container working-set bound, extraction deadline clamp, and empty-frames url fallback" {
+    const a = std.testing.allocator;
+    const vp = testVp("step5") orelse return error.SkipZigTest;
+
+    // H3-01: For every container size and frame resolution, peak transient working set (total_rgb + scratch_rgba)
+    // stays strictly <= gate_bytes <= MAX_CONCURRENT_DECODE_BYTES, while Step-5 728px, 1080p, and 4K remain usable.
+    const container_lens = [_]usize{ 1024, 50 * 1024, 64 * 1024 * 1024, 96 * 1024 * 1024, MAX_VIDEO_CONTAINER_BYTES };
+    const frame_areas = [_]u64{
+        728 * 728, // Step-5 downscaled
+        1920 * 1080, // 1080p native (qwen4/glm5)
+        3840 * 2160, // 4K native (qwen4/glm5)
+        7680 * 4320, // 8K native (qwen4/glm5)
+        MAX_IMAGE_PIXELS, // 64 MiPx upper bound
+    };
+    for (container_lens) |clen| {
+        const gate_bytes = videoContainerGateBytes(clen);
+        const max_total_px = videoContainerMaxTotalPixels(gate_bytes);
+        try std.testing.expect(gate_bytes >= MIN_VIDEO_CONTAINER_GATE_BYTES);
+        try std.testing.expect(gate_bytes <= MAX_CONCURRENT_DECODE_BYTES);
+        for (frame_areas) |px| {
+            if (px > max_total_px or px > gate_bytes / 7) continue;
+            const cap_by_px = max_total_px / px;
+            const cap_by_ws = (gate_bytes - px * 4) / (px * 3);
+            const target: u64 = @min(@as(u64, MAX_VIDEO_FRAMES), @min(cap_by_px, cap_by_ws));
+            try std.testing.expect(target >= 1);
+            const peak_working_set = px * 3 * target + px * 4;
+            try std.testing.expect(peak_working_set <= gate_bytes);
+            try std.testing.expect(peak_working_set <= MAX_CONCURRENT_DECODE_BYTES);
+        }
+    }
+    // Verify 1080p fits >= 32 default frames and 4K fits multiple frames at the 256 MiB floor.
+    {
+        const floor = videoContainerGateBytes(1024);
+        const f1080: u64 = 1920 * 1080;
+        const f4k: u64 = 3840 * 2160;
+        try std.testing.expect((floor - f1080 * 4) / (f1080 * 3) >= DEFAULT_VIDEO_CONTAINER_MAX_FRAMES);
+        try std.testing.expect((floor - f4k * 4) / (f4k * 3) >= 8);
+    }
+
+    // Exercise the real C/AVFoundation working-set bound on the 3-frame test MP4.
+    {
+        const comma = std.mem.indexOfScalar(u8, test_mp4_rgb_3f, ',').?;
+        const b64 = test_mp4_rgb_3f[comma + 1 ..];
+        const dec_len = try std.base64.standard.Decoder.calcSizeForSlice(b64);
+        const mp4 = try a.alloc(u8, dec_len);
+        defer a.free(mp4);
+        try std.base64.standard.Decoder.decode(mp4, b64);
+
+        // First extract with full gate to learn exact frame pixel count.
+        var full: SushiVideoFrames = .{};
+        const gate_bytes = videoContainerGateBytes(mp4.len);
+        const rc_full = sushi_extract_video_frames(
+            mp4.ptr,
+            mp4.len,
+            ".mp4",
+            2.0,
+            32,
+            DEFAULT_VIDEO_CONTAINER_MAX_FRAMES,
+            0,
+            MAX_IMAGE_EDGE,
+            MAX_IMAGE_PIXELS,
+            videoContainerMaxTotalPixels(gate_bytes),
+            gate_bytes,
+            VIDEO_EXTRACT_DEADLINE_MS,
+            &full,
+        );
+        defer sushi_free_video_frames(&full);
+        try std.testing.expectEqual(SUSHI_VIDEO_OK, rc_full);
+        try std.testing.expectEqual(@as(u32, 3), full.count);
+        const px: u64 = @as(u64, full.width) * @as(u64, full.height);
+        try std.testing.expect(px * 3 * full.count + px * 4 <= gate_bytes);
+
+        // Tight working set fitting exactly 1 frame (3*px + 4*px = 7*px) caps extracted count to 1.
+        var one: SushiVideoFrames = .{};
+        const one_ws: u64 = px * 7;
+        const rc_one = sushi_extract_video_frames(
+            mp4.ptr,
+            mp4.len,
+            ".mp4",
+            2.0,
+            32,
+            DEFAULT_VIDEO_CONTAINER_MAX_FRAMES,
+            0,
+            MAX_IMAGE_EDGE,
+            MAX_IMAGE_PIXELS,
+            MAX_VIDEO_SOURCE_PIXELS,
+            one_ws,
+            VIDEO_EXTRACT_DEADLINE_MS,
+            &one,
+        );
+        defer sushi_free_video_frames(&one);
+        try std.testing.expectEqual(SUSHI_VIDEO_OK, rc_one);
+        try std.testing.expectEqual(@as(u32, 1), one.count);
+        try std.testing.expect(px * 3 * one.count + px * 4 <= one_ws);
+
+        // Working set smaller than 1 frame (7*px - 1) is rejected before allocating buffers.
+        var too_small: SushiVideoFrames = .{};
+        const rc_small = sushi_extract_video_frames(
+            mp4.ptr,
+            mp4.len,
+            ".mp4",
+            2.0,
+            32,
+            DEFAULT_VIDEO_CONTAINER_MAX_FRAMES,
+            0,
+            MAX_IMAGE_EDGE,
+            MAX_IMAGE_PIXELS,
+            MAX_VIDEO_SOURCE_PIXELS,
+            one_ws - 1,
+            VIDEO_EXTRACT_DEADLINE_MS,
+            &too_small,
+        );
+        defer sushi_free_video_frames(&too_small);
+        try std.testing.expectEqual(SUSHI_VIDEO_ERR_PIXEL_BUDGET, rc_small);
+    }
+
+    // H3-03: Monotonic extraction deadline clamping caps each per-frame wait and aborts cleanly at expiry.
+    try std.testing.expectEqual(@as(i64, 10_000), sushi_video_clamp_timeout_ms(60_000, 10_000, 10_000));
+    try std.testing.expectEqual(@as(i64, 3_500), sushi_video_clamp_timeout_ms(60_000, 56_500, 10_000));
+    try std.testing.expectEqual(@as(i64, 1), sushi_video_clamp_timeout_ms(60_000, 59_999, 10_000));
+    try std.testing.expectEqual(@as(i64, 0), sushi_video_clamp_timeout_ms(60_000, 60_000, 10_000));
+    try std.testing.expectEqual(@as(i64, 0), sushi_video_clamp_timeout_ms(60_000, 65_000, 10_000));
+    try std.testing.expectEqual(@as(i64, 0), sushi_video_clamp_timeout_ms(60_000, 10_000, 0));
+
+    // H3-06: Empty or non-string `frames` array falls back to sibling `url` instead of dropping the container.
+    for ([_][]const u8{
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"frames\":[],\"url\":\"" ++ test_mp4_rgb_3f ++ "\",\"fps\":2}}]}]}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"frames\":[null,123],\"url\":\"" ++ test_mp4_rgb_3f ++ "\",\"fps\":2}}]}]}",
+    }) |body| {
+        const parsed = try request_parse.parseSpelled(a, body);
+        defer parsed.deinit();
+        var wire = WireMessages.init(a);
+        defer wire.deinit();
+        try readOpenAiMessages(&wire, parsed.value.object.get("messages").?.array.items, vp);
+        try std.testing.expect(wire.media.refusal() == null);
+        try std.testing.expectEqual(@as(usize, 1), wire.messages.items[0].videos.?.len);
+        try std.testing.expectEqual(@as(u32, 3), wire.messages.items[0].videos.?[0].grid_t);
+    }
+    // Non-empty `frames` array still takes precedence over sibling `url`.
+    {
+        const body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"frames\":[\"" ++ test_png_0 ++ "\"],\"url\":\"" ++ test_mp4_rgb_3f ++ "\",\"fps\":2}}]}]}";
+        const parsed = try request_parse.parseSpelled(a, body);
+        defer parsed.deinit();
+        var wire = WireMessages.init(a);
+        defer wire.deinit();
+        try readOpenAiMessages(&wire, parsed.value.object.get("messages").?.array.items, vp);
+        try std.testing.expect(wire.media.refusal() == null);
+        try std.testing.expectEqual(@as(usize, 1), wire.messages.items[0].videos.?.len);
+        try std.testing.expectEqual(@as(u32, 1), wire.messages.items[0].videos.?[0].grid_t);
     }
 }
 

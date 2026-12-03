@@ -707,6 +707,7 @@ function renderConversationList() {
 }
 function openChat(id) {
   if (chatAbort) return;
+  if (typeof toolSession !== "undefined" && toolSession) toolSession.fileContentSeen = false;
   currentChat = chats.find((chat) => chat.id === id) ?? null;
   lastTurnError = null;
   renderTranscript(true);
@@ -724,6 +725,7 @@ function deleteChat(id) {
 }
 function newChat() {
   if (chatAbort) chatAbort.abort();
+  if (typeof toolSession !== "undefined" && toolSession) toolSession.fileContentSeen = false;
   currentChat = null;
   draftDirectory = "";
   draftEdit = editDefault;
