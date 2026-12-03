@@ -50,6 +50,9 @@ var lead_tid: ?std.Thread.Id = null;
 
 var grp: ?jaccl.JacclGroup = null;
 var grp_alloc: ?std.mem.Allocator = null;
+var live_digest: [16]u8 = @splat(0);
+var live_coord: ?[]u8 = null;
+var live_ibv: ?[]u8 = null;
 var stream_state: rpc.StreamState = .{};
 
 const queue_cap: usize = 256;
@@ -294,6 +297,28 @@ pub fn leadSuppressed() bool {
     return suppress_lead;
 }
 
+const LiveSession = struct {
+    rank: u32,
+    size: u32,
+    digest: [16]u8,
+    coord: ?[]const u8,
+    ibv: ?[]const u8,
+};
+
+fn optStrEql(a: ?[]const u8, b: ?[]const u8) bool {
+    const sa = a orelse return false;
+    const sb = b orelse return false;
+    return std.mem.eql(u8, sa, sb);
+}
+
+fn liveSessionMatches(cur: LiveSession, want: LiveSession) bool {
+    return cur.size == want.size and
+        cur.rank == want.rank and
+        std.mem.eql(u8, &cur.digest, &want.digest) and
+        optStrEql(cur.coord, want.coord) and
+        optStrEql(cur.ibv, want.ibv);
+}
+
 pub fn init(allocator: std.mem.Allocator) !void {
     const rs = try peekRankSize();
     if (rs.size <= 1) {
@@ -304,16 +329,21 @@ pub fn init(allocator: std.mem.Allocator) !void {
         lost_flag.store(false, .release);
         return;
     }
-    if (grp != null and !isLost() and size == rs.size and rank == rs.rank) {
+    const cur_coord = resolvedCoord();
+    const cur_ibv = resolvedIbv();
+    if (grp != null and !isLost() and liveSessionMatches(
+        .{ .rank = rank, .size = size, .digest = live_digest, .coord = live_coord, .ibv = live_ibv },
+        .{ .rank = rs.rank, .size = rs.size, .digest = cfg_digest, .coord = cur_coord, .ibv = cur_ibv },
+    )) {
         planned_size = rs.size;
         return;
     }
     if (grp != null or worker_thread != null or isLost() or size > 1) deinit();
-    const coord = resolvedCoord() orelse {
+    const coord = cur_coord orelse {
         log.err("[tp] world_size={d} requires coordinator (--tp-coord / MLX_JACCL_COORDINATOR)\n", .{rs.size});
         return error.TpMissingCoordinator;
     };
-    const ibv = resolvedIbv() orelse {
+    const ibv = cur_ibv orelse {
         log.err("[tp] world_size={d} requires IBV devices JSON (--ibv-devices / MLX_IBV_DEVICES)\n", .{rs.size});
         return error.TpMissingIbvDevices;
     };
@@ -370,6 +400,10 @@ pub fn init(allocator: std.mem.Allocator) !void {
         rbuf.release();
         rdma_done_buf = null;
     }
+    const coord_copy = try allocator.dupe(u8, coord);
+    errdefer allocator.free(coord_copy);
+    const ibv_copy = try allocator.dupe(u8, ibv);
+    errdefer allocator.free(ibv_copy);
     const fence_wait_pipe = try stock.kernel("fence_wait");
     const input_coherent_pipe = try stock.kernel("input_coherent");
     const fence_update_pipe = try stock.kernel("fence_update");
@@ -403,6 +437,9 @@ pub fn init(allocator: std.mem.Allocator) !void {
         core.use_input_coherent = false;
     }
     grp_alloc = allocator;
+    live_coord = coord_copy;
+    live_ibv = ibv_copy;
+    live_digest = cfg_digest;
     rank = rs.rank;
     size = rs.size;
     planned_size = rs.size;
@@ -467,6 +504,13 @@ pub fn deinit() void {
         g.deinit();
         grp = null;
     }
+    if (grp_alloc) |a| {
+        if (live_coord) |c| a.free(c);
+        if (live_ibv) |i| a.free(i);
+    }
+    live_coord = null;
+    live_ibv = null;
+    live_digest = @splat(0);
     grp_alloc = null;
     stream_state.book.deinit(std.heap.c_allocator);
     stream_state.book = .empty;
@@ -862,7 +906,8 @@ fn recvWords(words: []u32) !void {
 pub fn lead(op: Op, hdr_in: Header, payload: []const u32) !void {
     if (isLost()) return error.TpLost;
     if (!configured() or rank != 0) return;
-    const prev_wait_ns: ?u64 = if (op == .shutdown) blk: {
+    const bounded_abort = op == .shutdown or (op == .warm and hdr_in.arg == 0);
+    const prev_wait_ns: ?u64 = if (bounded_abort) blk: {
         const cur = rdma_queue.wait_timeout_ns.load(.acquire);
         const cap = @min(cur, 2 * std.time.ns_per_s);
         rdma_queue.wait_timeout_ns.store(cap, .release);
@@ -875,8 +920,29 @@ pub fn lead(op: Op, hdr_in: Header, payload: []const u32) !void {
     };
     try waitWorkerIdle();
     var hdr = hdr_in;
-    hdr.op = @intFromEnum(op);
+    hdr.op = @backingInt(op);
     stream_state.leadWith(hdr, payload, sendWords) catch |e| return failTransport(e);
+}
+
+/// Symmetric fail-fast exit when any rank errors during `warmLoadWith` before `.warm`
+/// completion is exchanged: lead sends a bounded-timeout `.warm` abort header (`arg = 0`)
+/// so followers parked in `followUntilWarmDone` wake immediately with `error.TpLost`, and
+/// either rank marks the link lost and cancels any active collective.
+pub fn abortWarm() void {
+    if (size <= 1 or isLost()) return;
+    if (configured() and isLead()) {
+        lead(.warm, .{ .arg = 0 }, &.{}) catch {};
+    }
+    markLost();
+    if (grp) |*g| g.cancel();
+}
+
+fn validateFollowHeader(h: Header) !Header {
+    if (h.op == @backingInt(Op.warm) and h.arg == 0) {
+        markLost();
+        return error.TpLost;
+    }
+    return h;
 }
 
 pub fn follow(allocator: std.mem.Allocator, out_body: *std.ArrayList(u32)) !Header {
@@ -887,7 +953,7 @@ pub fn follow(allocator: std.mem.Allocator, out_body: *std.ArrayList(u32)) !Head
     defer std.heap.c_allocator.free(call.body);
     out_body.clearRetainingCapacity();
     try out_body.appendSlice(allocator, call.body);
-    return call.h;
+    return validateFollowHeader(call.h);
 }
 
 test "tp: dryOn sum and allGather record host asks and split passes without hardware" {
@@ -1280,5 +1346,80 @@ test "tp: M-25 fence epoch rollover and 64-bit doneCached cross 2^32 without har
         // 64-bit doneCached returns the full monotonic 64-bit sequence (never truncated to u32).
         try t.expectEqual(case.seq, pass_mod.RdmaState.doneCached(fake_rs));
     }
+    deinit();
+}
+
+test "tp: D3-01 liveSessionMatches rejects digest, coordinator, ibv, rank, or size change and deinit frees live metadata" {
+    const t = std.testing;
+    defer deinit();
+
+    const d1: [16]u8 = @splat(0x11);
+    const d2: [16]u8 = @splat(0x22);
+    const base: LiveSession = .{
+        .rank = 0,
+        .size = 2,
+        .digest = d1,
+        .coord = "127.0.0.1:29500",
+        .ibv = "/tmp/ibv-a.json",
+    };
+
+    try t.expect(liveSessionMatches(base, base));
+    // Different model/config digest on second load MUST NOT reuse live group.
+    try t.expect(!liveSessionMatches(base, .{ .rank = 0, .size = 2, .digest = d2, .coord = base.coord, .ibv = base.ibv }));
+    // Different coordinator, ibv_devices, rank, size, or null config MUST NOT reuse live group.
+    try t.expect(!liveSessionMatches(base, .{ .rank = 0, .size = 2, .digest = d1, .coord = "127.0.0.1:29501", .ibv = base.ibv }));
+    try t.expect(!liveSessionMatches(base, .{ .rank = 0, .size = 2, .digest = d1, .coord = base.coord, .ibv = "/tmp/ibv-b.json" }));
+    try t.expect(!liveSessionMatches(base, .{ .rank = 1, .size = 2, .digest = d1, .coord = base.coord, .ibv = base.ibv }));
+    try t.expect(!liveSessionMatches(base, .{ .rank = 0, .size = 4, .digest = d1, .coord = base.coord, .ibv = base.ibv }));
+    try t.expect(!liveSessionMatches(base, .{ .rank = 0, .size = 2, .digest = d1, .coord = null, .ibv = base.ibv }));
+    try t.expect(!liveSessionMatches(base, .{ .rank = 0, .size = 2, .digest = d1, .coord = base.coord, .ibv = null }));
+
+    // deinit() must free live_coord/live_ibv with grp_alloc and zero live_digest (0B leak).
+    grp_alloc = t.allocator;
+    live_coord = try t.allocator.dupe(u8, "127.0.0.1:29500");
+    live_ibv = try t.allocator.dupe(u8, "/tmp/ibv-a.json");
+    live_digest = d1;
+    deinit();
+    try t.expect(live_coord == null);
+    try t.expect(live_ibv == null);
+    try t.expectEqualSlices(u8, &@as([16]u8, @splat(0)), &live_digest);
+}
+
+test "tp: D3-02 warm abort header (arg=0) fails follower fast with TpLost and abortWarm marks lost symmetrically" {
+    const t = std.testing;
+    defer deinit();
+
+    // 1. Dry-plan / single-rank (size == 1, planned_size == 2): abortWarm is a safe no-op.
+    size = 1;
+    rank = 0;
+    planned_size = 2;
+    abortWarm();
+    try t.expect(!isLost());
+    planned_size = 1;
+
+    // 2. Follower receiving Op.warm with arg == 1 (success) succeeds without marking lost.
+    size = 2;
+    rank = 1;
+    const ok_hdr = try validateFollowHeader(.{ .op = @backingInt(Op.warm), .arg = 1 });
+    try t.expectEqual(@backingInt(Op.warm), ok_hdr.op);
+    try t.expectEqual(@as(u32, 1), ok_hdr.arg);
+    try t.expect(!isLost());
+
+    // 3. Follower receiving Op.warm with arg == 0 (lead warm abort) marks lost and returns error.TpLost.
+    try t.expectError(error.TpLost, validateFollowHeader(.{ .op = @backingInt(Op.warm), .arg = 0 }));
+    try t.expect(isLost());
+    deinit();
+
+    // 4. abortWarm on lead (rank 0) and follower (rank 1) marks link lost symmetrically.
+    size = 2;
+    rank = 0;
+    abortWarm();
+    try t.expect(isLost());
+    deinit();
+
+    size = 2;
+    rank = 1;
+    abortWarm();
+    try t.expect(isLost());
     deinit();
 }

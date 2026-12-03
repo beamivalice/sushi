@@ -81,6 +81,10 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
     const warmup_start = std.Io.Timestamp.now(io, .awake);
     const on_engine = arch_handle.onEngine(null, config);
     const plan = pipelines;
+    // Any early error before `.warm` completion is exchanged must abort TP warm symmetrically
+    // so peer ranks parked in `followUntilWarmDone` fail fast instead of hanging in a collective.
+    var tp_warm_done = false;
+    errdefer if (!tp_warm_done) tp.abortWarm();
     if (on_engine) arch_cooler.warmBegins(xfm);
     xfm.warmup() catch |err| {
         var cause: [512]u8 = undefined;
@@ -94,6 +98,7 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
     log.info("Warmup complete ({d} ms).\n", .{warmup_ns / std.time.ns_per_ms});
     if (tp.on() and tp.isFollower()) {
         try arch_load.followUntilWarmDone(xfm);
+        tp_warm_done = true;
     } else {
         if (verify_cap) |cap| arch_load.warmVerify(config, xfm, cap, kv) catch |err| {
             var cause: [512]u8 = undefined;
@@ -104,7 +109,11 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
             log.warn("[spec-warmup] failed ({s}: {s}); the first round at each width pays its kernel compile inside the round.\n", .{ @errorName(err), weights_mod.latchedCause(&cause) });
         };
         arch_load.warmSpec(io, config, xfm, aux_head, kv);
-        if (!on_engine) return;
+        if (!on_engine) {
+            if (tp.on() and tp.isLead()) try tp.lead(.warm, .{ .arg = 1 }, &.{});
+            tp_warm_done = true;
+            return;
+        }
         // The served warm runs to make pipelines: a manifest that holds the marker of a warm that ran whole under this load's
         // shape has made every one, and the warm skips its requests (`cooler_warm.warmServed`); a request that compiles one
         // late writes it in for the next load.
@@ -114,6 +123,7 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
             return err;
         };
         if (tp.on() and tp.isLead()) try tp.lead(.warm, .{ .arg = 1 }, &.{});
+        tp_warm_done = true;
     }
     if (!on_engine) return;
     arch_cooler.planLoad(xfm) catch |err| {
@@ -296,7 +306,7 @@ pub fn runPrefillUbench(alloc: std.mem.Allocator, xfm: *Trunk, tok: ?*Tokenizer,
         std.mem.sortUnstable(f64, times, {}, std.sort.asc(f64));
         if (!opts.quiet) {
             log.info("[prefill-ubench] arm={s} rows={d} kv={d} n={d} median {d:.2} ms min {d:.2} max {d:.2} ({d:.1} tok/s), untimed first {d:.2} ms\n", .{
-                if (arm) |a| (if (a) "1" else "0") else "shipped", rows, opts.kv, n, times[n / 2], times[0], times[n - 1],
+                if (arm) |a| (if (a) "1" else "0") else "shipped",     rows,     opts.kv, n, times[n / 2], times[0], times[n - 1],
                 @as(f64, @floatFromInt(rows)) / times[n / 2] * 1000.0, first_ms,
             });
             const engine1 = mlx.engine.stats();
