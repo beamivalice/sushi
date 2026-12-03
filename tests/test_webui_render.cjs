@@ -3,7 +3,8 @@
 // No model, network image, npm dependency or private conversation data is needed.
 const fs = require('node:fs');
 const path = require('node:path');
-const html = fs.readFileSync('src/webui/index.html', 'utf8');
+const { assembleWebuiHtml } = require('./lib/webui_html.cjs');
+const html = assembleWebuiHtml();
 const app = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const purifier = html.match(/<script id="dompurify">([\s\S]*?)<\/script>/)?.[1] || '';
 const helpers = app.slice(app.indexOf('function icon('), app.indexOf('async function copyText('));

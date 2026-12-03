@@ -15,6 +15,7 @@ const request_parse = @import("request_parse.zig");
 const request_arm = @import("request_arm.zig");
 const request_admission = @import("request_admission.zig");
 const web_tools = @import("web_tools.zig");
+const webui = @import("webui.zig");
 const chat_completions = @import("chat_completions.zig");
 const arch_flags = @import("arch/flags.zig");
 const arch_serve = @import("arch/serve.zig");
@@ -99,8 +100,8 @@ pub fn requestShutdown() void {
 }
 
 
-/// The browser chat page: one self-contained file that talks to this server's own API.
-const chat_page_html = @embedFile("webui/index.html");
+/// The browser chat page: assembled at comptime from `src/webui/` into one self-contained HTML document.
+const chat_page_html = webui.index_html;
 /// Clickjacking defenses emitted on every served Web UI HTML response.
 const webui_security_headers = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
 

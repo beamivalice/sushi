@@ -1,8 +1,8 @@
 #!/bin/bash
 # sushi-test: tier=host
 . "$(dirname "$0")/private_cache.sh"
-# The browser chat page: `GET /`, `GET /chat` and `GET /dashboard` serve the page embedded from
-# src/webui/index.html, every other method on those paths is a 405, the API
+# The browser chat page: `GET /`, `GET /chat` and `GET /dashboard` serve the page assembled at
+# comptime from src/webui/ (via src/webui.zig), every other method on those paths is a 405, the API
 # routes beside it answer as before, and `--api-key` leaves the page open while
 # the API it calls stays behind the key.
 #
@@ -14,7 +14,6 @@ set -u
 
 PORT="${1:-18851}"
 BINARY="${BINARY:-./zig-out/bin/sushi}"
-PAGE="src/webui/index.html"
 BASE="http://127.0.0.1:$PORT"
 PASS=0
 FAIL=0
@@ -40,6 +39,20 @@ fi
 
 EMPTY_DIR="$(mktemp -d)"
 WORK="$(mktemp -d)"
+PAGE="$WORK/webui.html"
+if command -v node >/dev/null 2>&1; then
+    node tests/lib/webui_html.cjs > "$PAGE"
+else
+    python3 -c '
+import json, pathlib, sys
+root = pathlib.Path("src/webui")
+for part in json.loads((root / "manifest.json").read_text("utf-8")):
+    if "file" in part:
+        sys.stdout.buffer.write((root / part["file"]).read_bytes())
+    else:
+        sys.stdout.buffer.write(part["text"].encode("utf-8"))
+' > "$PAGE"
+fi
 LOG="$WORK/server.log"
 SPID=""
 stop_server() {
@@ -201,7 +214,7 @@ check "the page is under 1 MB" "$([ "$(wc -c < "$PAGE")" -lt 1048576 ] && echo 1
 
 echo "[5/5] the page's own functions (node): effort menu, tool loop, SSD prefix-cache meter, Chat/Dashboard navigator"
 if command -v node >/dev/null 2>&1; then
-    for t in effort tools prefix_cache admin expert_stream; do
+    for t in parity effort tools prefix_cache admin expert_stream; do
         check "tests/test_webui_$t.cjs passes" "$(node "tests/test_webui_$t.cjs" >/dev/null 2>&1 && echo 1 || echo 0)"
     done
     dash_out="$(node tests/test_webui_dashboard.cjs 2>&1)"; dash_rc=$?

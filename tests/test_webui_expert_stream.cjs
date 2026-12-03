@@ -4,7 +4,8 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('src/webui/index.html', 'utf8');
+const { assembleWebuiHtml } = require('./lib/webui_html.cjs');
+const source = assembleWebuiHtml();
 const start = source.indexOf('function expertStream(');
 assert.ok(start > 0, 'the page has expertStream');
 const page = vm.createContext({});

@@ -18,7 +18,8 @@ function loadPlaywright() {
   return null;
 }
 
-const PAGE = 'src/webui/index.html';
+const { assembleWebuiBuffer } = require('./lib/webui_html.cjs');
+const PAGE_HTML = assembleWebuiBuffer();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
 const model = (o = {}) => ({ id: 'Chat-A', state: 'ready', loaded: true, capabilities: ['chat'], context_length: 8192, bytes_on_disk: 2 ** 30, input_modalities: ['text'], ...o });
@@ -40,7 +41,7 @@ async function startStub({ models = [model()], chat = replying('hello'), tools =
     let body = ''; for await (const piece of req) body += piece;
     state.calls.push({ method: req.method, path: p, body });
     const json = (o, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
-    if (req.method === 'GET' && /^\/(chat|dashboard|models|settings)?$/.test(p)) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(fs.readFileSync(PAGE)); }
+    if (req.method === 'GET' && /^\/(chat|dashboard|models|settings)?$/.test(p)) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(PAGE_HTML); }
     switch (p) {
       case '/v1/models': return json({ data: state.models });
       case '/props': return json({ settings: { version: '9.9.9', mtp: {}, prefix_cache: {} }, memory: { available_bytes: 5e9, total_bytes: 2 ** 37 }, batching: {} });

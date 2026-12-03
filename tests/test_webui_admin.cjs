@@ -4,7 +4,8 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('src/webui/index.html', 'utf8');
+const { assembleWebuiHtml } = require('./lib/webui_html.cjs');
+const source = assembleWebuiHtml();
 const script = source.match(/<script id="adminScript">([\s\S]*?)<\/script>/)[1];
 const slice = script.slice(script.indexOf('function adminBytes('), script.indexOf('(() => {'));
 const page = vm.createContext({});

@@ -1,0 +1,950 @@
+/* ------------------------------------------------------------
+   SSE helper
+   ------------------------------------------------------------ */
+function readSsePayloads(buffer, onPayload) {
+  buffer = buffer.replace(/\r\n/g, "\n");
+  let cursor = 0;
+  while (true) {
+    const boundary = buffer.indexOf("\n\n", cursor);
+    if (boundary === -1) break;
+    const chunk = buffer.slice(cursor, boundary);
+    cursor = boundary + 2;
+    const data = chunk
+      .split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart())
+      .join("\n");
+    if (data) onPayload(data);
+  }
+  return buffer.slice(cursor);
+}
+
+/* ------------------------------------------------------------
+   Server status + version
+   ------------------------------------------------------------ */
+/* The SSD prefix cache's use, from /props `settings.prefix_cache`; hidden while the tier is off. */
+function prefixCacheMeter(pc) {
+  const budget = Number(pc?.disk_bytes ?? 0);
+  if (!(budget > 0)) return null;
+  const used = Math.max(0, Number(pc?.disk_used_bytes ?? 0));
+  const gb = (bytes) => (bytes / 1024 ** 3).toFixed(bytes >= 10 * 1024 ** 3 ? 1 : 2);
+  return { percent: Math.min(100, (used / budget) * 100), text: `${gb(used)} / ${gb(budget)} GiB`, entries: Number(pc?.disk_entries ?? 0) };
+}
+function renderPrefixCache(pc) {
+  const meter = prefixCacheMeter(pc);
+  $("prefixCacheSection").hidden = !meter;
+  if (!meter) return;
+  $("prefixCacheBar").style.width = `${meter.percent}%`;
+  $("prefixCacheMeter").setAttribute("aria-valuenow", String(Math.round(meter.percent)));
+  $("prefixCacheUsage").textContent = meter.text;
+  $("prefixCacheEntries").textContent = `${meter.entries} ${meter.entries === 1 ? "entry" : "entries"}`;
+}
+function cacheVolumeText(volume) {
+  if (!volume?.name || !(volume.total_bytes > 0) || volume.free_bytes == null) return 'Cache disk not found';
+  const free = Math.max(0, Number(volume.free_bytes));
+  const percent = Math.round(100 * free / Number(volume.total_bytes));
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let n = free, unit = 0;
+  while (n >= 1024 && unit < units.length - 1) { n /= 1024; unit++; }
+  const warning = free <= 5 * 1024 ** 3 ? ' · almost full: free some disk space' : free / Number(volume.total_bytes) < 0.1 ? ' · less than 10% free' : '';
+  return `${volume.name} · ${n.toFixed(unit ? 2 : 0)} ${units[unit]} free (${percent}%)${warning}`;
+}
+// The meter is the chat model's: /props?model=<id> (bare /props answers for the server's default model). It shows the
+// latest read: one that lands after a newer one is dropped, and with no model chosen there is nothing to read.
+let propsSeq = 0, propsApplied = 0;
+function readPrefixCache() {
+  const mine = ++propsSeq, id = $("modelSelect").value;
+  if (!id) { propsApplied = mine; renderPrefixCache(null); return Promise.resolve(); }
+  return apiJson(`/props?model=${encodeURIComponent(id)}`).then((props) => {
+    if (mine < propsApplied) return;
+    propsApplied = mine;
+    renderPrefixCache(props?.settings?.prefix_cache);
+  }).catch(() => {});
+}
+// The chat model, or whether it is loaded, changing (a pick, a load or unload by any tab) changes the meter.
+let meterKey = null;
+function syncPrefixCache() {
+  const id = $("modelSelect").value, key = `${id}|${selectedModel()?.state === "ready"}`;
+  if (key !== meterKey) { meterKey = key; readPrefixCache(); }
+}
+// The server flushes a turn's entry after it answers, so a second read catches the stored bytes.
+function refreshPrefixCache() {
+  readPrefixCache();
+  setTimeout(readPrefixCache, 2500);
+}
+function loadVersion() {
+  apiJson("/props")
+    .then((props) => {
+      const version = props?.update?.current ?? props?.settings?.version;
+      if (version) $("brandVersion").textContent = $("aboutVersion").textContent = `v${String(version).replace(/^v/, "")}`;
+      showUpdate(props?.update);
+      reportUpdateResult(props?.update);
+    })
+    .catch(() => {});
+}
+
+/* ------------------------------------------------------------
+   Self-update: the server offers a newer release and restarts into it
+   ------------------------------------------------------------ */
+const UPDATE_KEY = "sushi-update-pending";
+let updateFrom = "";
+function showUpdate(update) {
+  if (!update || $("updateButton").disabled) return;
+  updateFrom = update.current;
+  $("updateBanner").hidden = !update.available;
+  $("updateText").textContent = `sushi ${update.latest} is available (this is ${update.current})` + (update.command ? `: run ${update.command}` : ".");
+  $("updateButton").hidden = !!update.command;
+  $("updateNotes").hidden = !update.url;
+  if (update.url) $("updateNotes").href = update.url;
+}
+function reportUpdateResult(update) {
+  const from = readStore(UPDATE_KEY);
+  if (!from || !update) return;
+  dropStore(UPDATE_KEY);
+  if (update.current !== from) toast(`Updated to sushi ${update.current}`, "ok");
+  else toast(`Update failed: ${update.error || "sushi restarted on the version it had"}`, "err", { stay: true });
+}
+/* The server goes down while the updater runs; back up (or on another version) means the restart is over. */
+async function waitForRestart(from) {
+  let down = false;
+  for (let i = 0; i < 1200; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    let ok = false;
+    try {
+      ok = (await fetch("/health", { credentials: "omit", cache: "no-store" })).ok;
+    } catch {}
+    if (!ok) {
+      down = true;
+      continue;
+    }
+    if (down) return;
+    const props = await apiJson("/props").catch(() => null);
+    if (props?.update?.current && props.update.current !== from) return;
+  }
+}
+$("updateButton").onclick = async () => {
+  const button = $("updateButton");
+  button.disabled = true;
+  const response = await api("/v1/update", { method: "POST" }).catch(() => null);
+  if (response?.status !== 202) {
+    const detail = await response?.json().catch(() => null);
+    toast(detail?.error?.message || "The server did not accept the update", "err", { stay: true });
+    button.disabled = false;
+    return;
+  }
+  writeStore(UPDATE_KEY, updateFrom, true);
+  $("updateText").textContent = "Updating: sushi restarts once the new version is in place…";
+  $("updateNotes").hidden = true;
+  button.hidden = true;
+  await waitForRestart(updateFrom);
+  window.location.reload();
+};
+
+/* ------------------------------------------------------------
+   Chat options
+   ------------------------------------------------------------ */
+const OPTIONS_KEY = "sushi-chat-options";
+const optionFields = ["optSystem", "optMaxTokens", "optTemperature", "optTopP", "optTopK", "optMinP"];
+function loadChatOptions() {
+  try {
+    const stored = JSON.parse(readStore(OPTIONS_KEY) ?? "{}");
+    for (const id of optionFields) if (typeof stored[id] === "string") $(id).value = stored[id];
+  } catch {}
+}
+function persistChatOptions() {
+  const stored = {};
+  for (const id of optionFields) stored[id] = $(id).value;
+  writeStore(OPTIONS_KEY, JSON.stringify(stored));
+}
+for (const id of optionFields) $(id).addEventListener("change", persistChatOptions);
+const chatNumberFields = ["optMaxTokens", "optTemperature", "optTopP", "optTopK", "optMinP", "optThinkBudget"];
+// Flags every setting field that cannot be sent; returns the first one.
+function checkChatNumbers() {
+  let first = null;
+  for (const id of chatNumberFields) {
+    const input = $(id), problem = input.disabled ? undefined : chatNumber(id).problem;
+    input.setAttribute("aria-invalid", String(!!problem));
+    input.parentElement.querySelector(".field-bad").textContent = problem ?? "";
+    if (problem) first ??= input;
+  }
+  return first;
+}
+function chatSettingsOk() {
+  const bad = checkChatNumbers();
+  if (!bad) return true;
+  if (isMobileViewport()) setChatAside("right", true);
+  bad.focus();
+  toast(`${bad.parentElement.firstChild.textContent.trim()}: ${bad.parentElement.querySelector(".field-bad").textContent}`, "err");
+  return false;
+}
+for (const id of chatNumberFields) {
+  const note = el("span", "field-bad");
+  note.setAttribute("role", "alert");
+  $(id).after(note);
+  $(id).addEventListener("input", checkChatNumbers);
+}
+$("chatOptionsReset").onclick = () => {
+  for (const id of optionFields) $(id).value = "";
+  persistChatOptions();
+  $("optThinkBudget").dataset.budgetFor = "";
+  applyEffortBudget();
+  toast("Chat settings reset", "ok");
+};
+
+/* ------------------------------------------------------------
+   Collapsible sidebars: in-flow on desktop, overlay drawers on phones
+   ------------------------------------------------------------ */
+const chatAsideSides = {
+  left: { class: "left-open", storageKey: "sushi-chat-left", toggleId: "sidebarToggle" },
+  right: { class: "right-open", storageKey: "sushi-chat-right", toggleId: "rightbarToggle" },
+};
+const isMobileViewport = () => window.matchMedia("(max-width: 880px)").matches;
+function setChatAside(side, open) {
+  const aside = chatAsideSides[side], was = $("chatPanel").classList.contains(aside.class);
+  $("chatPanel").classList.toggle(aside.class, open);
+  $(aside.toggleId).setAttribute("aria-expanded", open ? "true" : "false");
+  if (!isMobileViewport()) writeStore(aside.storageKey, open ? "open" : "closed");
+  else if (open !== was) (open ? $(side === "left" ? "sidebarClose" : "rightbarClose") : $(aside.toggleId)).focus();
+}
+function toggleChatAside(side) {
+  const open = !$("chatPanel").classList.contains(chatAsideSides[side].class);
+  if (open && isMobileViewport()) setChatAside(side === "left" ? "right" : "left", false);
+  setChatAside(side, open);
+}
+function applyChatAsideDefaults() {
+  for (const side of Object.keys(chatAsideSides)) {
+    const open = !isMobileViewport() && readStore(chatAsideSides[side].storageKey) !== "closed";
+    $("chatPanel").classList.toggle(chatAsideSides[side].class, open);
+    $(chatAsideSides[side].toggleId).setAttribute("aria-expanded", open ? "true" : "false");
+  }
+}
+function closeChatDrawersOnMobile() {
+  if (isMobileViewport()) $("chatPanel").classList.remove("left-open", "right-open");
+}
+$("sidebarToggle").onclick = () => toggleChatAside("left");
+$("sidebarClose").onclick = () => setChatAside("left", false);
+$("rightbarClose").onclick = () => setChatAside("right", false);
+$("chatScrim").onclick = () => { setChatAside("left", false); setChatAside("right", false); };
+$("rightbarToggle").onclick = () => toggleChatAside("right");
+$("composerModelLabel").onclick = () => setChatAside("right", true);
+window.matchMedia("(max-width: 880px)").addEventListener("change", applyChatAsideDefaults);
+
+/* ------------------------------------------------------------
+   Models and thinking effort (from GET /v1/models)
+   ------------------------------------------------------------ */
+let modelCatalog = [];
+let pickedModel = "";
+function isChatModel(model) {
+  return !Array.isArray(model.capabilities) || model.capabilities.includes("chat");
+}
+function modelSeesImages(model) {
+  return Boolean(model && ((model.capabilities ?? []).includes("vision") || (model.input_modalities ?? []).includes("image")));
+}
+function selectedModel() {
+  return modelCatalog.find((model) => model.id === $("modelSelect").value) ?? null;
+}
+const refreshModels = () => modelStore.refresh();
+modelStore.subscribe(() => {
+  modelCatalog = modelStore.list.filter(isChatModel);
+  noteLoaded(modelCatalog);
+  renderModelOptions();
+});
+const LAST_LOADED_KEY = "sushi-last-loaded";
+let seenReady = null;
+// The model the server last reported loaded, remembered by this browser; the picker's fallback when nothing is loaded.
+function noteLoaded(list) {
+  const ready = list.filter((m) => m.state === "ready" || m.state === "loading").map((m) => m.id);
+  const fresh = seenReady ? ready.filter((id) => !seenReady.includes(id)) : ready.includes(readStore(LAST_LOADED_KEY)) ? [] : ready.slice(0, 1);
+  seenReady = ready;
+  if (fresh.length) writeStore(LAST_LOADED_KEY, fresh.at(-1));
+}
+function noChatModel() {
+  if (modelCatalog.length) {
+    if (isMobileViewport()) setChatAside("right", true);
+    $("modelSelect").focus();
+  }
+  toast(modelCatalog.length ? "Choose a model in Chat settings first." : "No chat model yet. Download or load one on Models.", "err");
+}
+function renderModelOptions() {
+  const select = $("modelSelect");
+  const shown = select.value;
+  // Rebuild only when the set changed, so a poll does not snap an open dropdown shut.
+  const signature = modelCatalog.map((model) => `${model.id}${model.loaded ? "*" : ""}`).join("|");
+  if (select.dataset.signature !== signature) {
+    select.dataset.signature = signature;
+    select.textContent = "";
+    for (const model of modelCatalog) {
+      const option = el("option", null, model.loaded ? `${model.id} · loaded` : model.id);
+      option.value = model.id;
+      select.appendChild(option);
+    }
+  }
+  const ids = modelCatalog.map((model) => model.id);
+  const isLoaded = (id) => { const m = modelCatalog.find((x) => x.id === id); return Boolean(m && (m.state ? m.state === "ready" || m.state === "loading" : m.loaded)); };
+  // A send to a model that is not loaded cold-loads it and evicts the loaded one, so the loaded model wins unless this session picked another.
+  const wanted = [shown].filter((id) => id && ids.includes(id));
+  const last = readStore(LAST_LOADED_KEY);
+  select.value = ids.includes(pickedModel) ? pickedModel : wanted.find(isLoaded) ?? ids.find(isLoaded) ?? (ids.includes(last) ? last : "");
+  select.querySelector('option[value=""]')?.remove();
+  if (!select.value) {
+    const choose = el("option", null, "Choose a model");
+    choose.value = "";
+    select.prepend(choose);
+    select.value = "";
+  }
+  renderEffortOptions();
+  renderModelStatus();
+  syncPrefixCache();
+}
+function renderEffortOptions() {
+  const select = $("effortSelect");
+  const model = selectedModel();
+  const efforts = model?.reasoning_efforts ?? [];
+  if (select.dataset.signature !== efforts.join("|")) {
+    select.dataset.signature = efforts.join("|");
+    select.textContent = "";
+    for (const value of efforts) {
+      const option = el("option", null, value);
+      option.value = value;
+      select.appendChild(option);
+    }
+  }
+  // The stored choice is global; a model without that word starts on its own default.
+  const stored = readStore("sushi-effort");
+  select.value = efforts.includes(stored) ? stored : model?.default_reasoning_effort ?? efforts[0] ?? "";
+  select.disabled = efforts.length === 0;
+  $("composerEffortName").textContent = select.value || "—";
+  applyEffortBudget();
+}
+// The box takes the word's budget when the model or the word changes, and again when a saved cap changes it under a
+// box still holding what the page filled in (`dataset.auto`); a typed value holds until the model or the word changes.
+function applyEffortBudget() {
+  const box = $("optThinkBudget");
+  const model = selectedModel();
+  const effort = $("effortSelect").value;
+  box.disabled = !effort || effort === "off";
+  const budget = box.disabled ? null : model?.reasoning_effort_budgets?.[effort];
+  // An empty box sends no budget, so the request runs under the word's own cap: say so, never "no cap" over one.
+  box.placeholder = box.disabled ? "off" : budget == null ? "no cap" : `${Number(budget).toLocaleString("en-US")} (level cap)`;
+  const key = `${model?.id ?? ""}|${effort}`;
+  const filled = budget == null ? "" : String(budget);
+  if (box.dataset.budgetFor === key && (box.value !== box.dataset.auto || filled === box.dataset.auto)) return;
+  box.dataset.budgetFor = key;
+  box.dataset.auto = filled;
+  box.value = filled;
+}
+// "Default (value)" when the server reports what the model uses unset, else a bare "Default".
+function defaultWith(value) { return value == null ? "Default" : `Default (${value})`; }
+const decimalText = (n) => (Number.isInteger(n) ? n.toFixed(1) : String(n));
+function renderChatDefaults(model) {
+  const meta = model?.meta ?? {};
+  const known = (v) => (Number.isFinite(v) ? v : null);
+  const tokens = known(meta.default_max_tokens);
+  const shown = {
+    optMaxTokens: tokens == null ? null : tokens.toLocaleString("en-US"),
+    optTemperature: known(meta.default_temperature) == null ? null : decimalText(meta.default_temperature),
+    optTopP: known(meta.default_top_p) == null ? null : decimalText(meta.default_top_p),
+    optTopK: known(meta.default_top_k) == null ? null : meta.default_top_k === 0 ? "off" : String(meta.default_top_k),
+  };
+  for (const [id, value] of Object.entries(shown)) {
+    const text = defaultWith(value);
+    if ($(id).placeholder !== text) $(id).placeholder = text;
+  }
+}
+function renderModelStatus() {
+  const model = selectedModel();
+  renderChatDefaults(model);
+  $("composerModelName").textContent = model?.id ?? "no model";
+  const vision = modelSeesImages(model);
+  $("attachButton").hidden = !vision;
+  if (!vision && pendingImages.length) {
+    const count = pendingImages.length;
+    pendingImages = [];
+    renderComposerAttachments();
+    toast(`${count} attached image${count === 1 ? " was" : "s were"} removed: ${model ? model.id : "this model"} does not accept images`, "err");
+  }
+  const host = $("modelStatus");
+  host.textContent = "";
+  if (!model) {
+    host.appendChild(el("span", "badge flag", modelCatalog.length ? "choose a model" : "no chat model found"));
+    return;
+  }
+  const ready = model.state ? model.state === "ready" : Boolean(model.loaded);
+  const label = { ready: "loaded", loading: "loading…", evicting: "unloading…", error: "failed to load" }[model.state] ?? (ready ? "loaded" : "loads on first message");
+  host.appendChild(el("span", `badge ${ready ? "ok" : model.state === "error" ? "flag" : ""}`, label));
+  if (!ready && model.state !== "loading" && model.state !== "evicting") {
+    const busy = modelStore.pending.has(model.id);
+    const load = el("button", "btn sm", busy ? "Loading…" : model.state === "error" ? "Retry load" : "Load now");
+    load.type = "button";
+    load.disabled = busy;
+    if (busy) load.setAttribute("aria-busy", "true");
+    load.onclick = () => modelStore.act(model.id, "load");
+    host.appendChild(load);
+  }
+  const context = Number(model.context_length ?? 0);
+  const tipped = (node, tip, term) => { node.tabIndex = 0; node.dataset.tip = tip; node.dataset.term = term; return node; };
+  if (context > 0) host.appendChild(tipped(el("span", "badge", `${fmtTokens(context)}-token context`), "The most text one conversation can hold: messages, replies and attachments together, in tokens.", "ctx_size (context window, input and output tokens)"));
+  if (vision) host.appendChild(tipped(el("span", "badge", "sees images"), "This model can read images you attach.", "vision (input_modalities: image)"));
+}
+$("modelSelect").addEventListener("change", () => {
+  pickedModel = $("modelSelect").value;
+  renderEffortOptions();
+  renderModelStatus();
+  syncPrefixCache();
+});
+$("effortSelect").addEventListener("change", () => {
+  writeStore("sushi-effort", $("effortSelect").value);
+  $("composerEffortName").textContent = $("effortSelect").value;
+  applyEffortBudget();
+});
+
+/* ------------------------------------------------------------
+   Conversations (kept in this browser)
+   ------------------------------------------------------------ */
+const CHATS_KEY = "sushi-chats";
+const MAX_SAVED_CHATS = 50;
+const MAX_CHAT_IMAGES = 8;
+const MAX_CHAT_IMAGE_BYTES = 8 * 1024 * 1024;
+const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"];
+let chats = loadChats();
+let currentChat = null;
+let draftDirectory = "";
+let draftEdit = false;
+// Whether a new chat starts with editing on: the server's --edit, read once at load.
+let editDefault = false;
+let chatAbort = null;
+let lastTurnError = null;
+let renamingChatId = null;
+let pendingDeleteChatId = null;
+let pendingImages = [];
+
+function isRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+// Saved history is untrusted: anything of the wrong shape is dropped or coerced so one bad chat cannot stop the page.
+function sanitizeMessage(message) {
+  if (!isRecord(message) || !["user", "assistant", "tool"].includes(message.role)) return null;
+  const clean = { ...message, content: typeof message.content === "string" ? message.content : typeof message.content === "number" ? String(message.content) : "" };
+  if (Array.isArray(message.tool_calls)) clean.tool_calls = message.tool_calls.filter(isRecord);
+  else delete clean.tool_calls;
+  if (Array.isArray(message.images)) clean.images = message.images.filter((url) => typeof url === "string");
+  else delete clean.images;
+  if (typeof clean.reasoning !== "string") delete clean.reasoning;
+  return clean;
+}
+function sanitizeChat(chat) {
+  if (!isRecord(chat) || !Array.isArray(chat.messages)) return null;
+  return {
+    ...chat,
+    id: typeof chat.id === "string" && chat.id ? chat.id : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
+    title: typeof chat.title === "string" ? chat.title : "",
+    updated: Number.isFinite(chat.updated) ? chat.updated : 0,
+    messages: chat.messages.map(sanitizeMessage).filter(Boolean),
+  };
+}
+function loadChats() {
+  try {
+    const parsed = JSON.parse(readStore(CHATS_KEY) ?? "[]");
+    return Array.isArray(parsed) ? parsed.map(sanitizeChat).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+// This tab's own deletions: another tab's older copy must not bring them back when the lists are merged.
+const deletedChatIds = new Set();
+let storageFullShown = false;
+function saveChats() {
+  // Another tab may have saved since this one loaded: its conversations stay, this tab's win on a shared id.
+  const mine = new Set(chats.map((chat) => chat.id));
+  const theirs = loadChats().filter((chat) => !mine.has(chat.id) && !deletedChatIds.has(chat.id));
+  const merged = [...chats, ...theirs].sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0)).slice(0, MAX_SAVED_CHATS);
+  // Images stay in memory only: a few photos would fill the browser's small storage quota.
+  const slim = merged.map((chat) => ({
+    ...chat,
+    messages: chat.messages.map(({ images, ...rest }) => (images?.length ? { ...rest, droppedImages: images.length } : rest)),
+  }));
+  // A full store drops the oldest conversations from what is kept, never the newest.
+  let kept = slim;
+  while (kept && !writeStore(CHATS_KEY, JSON.stringify(kept))) kept = kept.length > 1 ? kept.slice(0, -1) : null;
+  if (kept === slim) storageFullShown = false;
+  else if (!storageFullShown) {
+    storageFullShown = true;
+    toast(kept ? "Browser storage is full: the oldest conversations will not be kept after a reload." : "Browser storage is full: this conversation will not be kept after a reload.", "err");
+  }
+}
+// Another tab saved: take its list, keeping this tab's own conversation while its reply is streaming.
+window.addEventListener("storage", (event) => {
+  if (event.key !== CHATS_KEY || event.storageArea !== localStorage) return;
+  const loaded = loadChats().filter((chat) => !deletedChatIds.has(chat.id));
+  const live = chatAbort ? currentChat : null;
+  const viewed = currentChat;
+  chats = live ? [live, ...loaded.filter((chat) => chat.id !== live.id)] : loaded;
+  if (!live && viewed) currentChat = chats.find((chat) => chat.id === viewed.id) ?? null;
+  if (renamingChatId === null) renderConversationList();
+  if (!live && viewed) renderTranscript();
+});
+function touchChat(chat) {
+  chat.updated = Date.now();
+  chats = [chat, ...chats.filter((entry) => entry !== chat)];
+  saveChats();
+  renderConversationList();
+}
+function chatTitle(chat) {
+  if (chat.title) return chat.title;
+  const first = chat.messages.find((message) => message.role === "user");
+  if (!first) return "New chat";
+  if (first.content?.trim()) return first.content.trim().slice(0, 60);
+  return first.images?.length || first.droppedImages ? "Image" : "New chat";
+}
+function renderConversationList() {
+  const host = $("conversationList");
+  // A rebuild must not drop the keyboard's place: focus returns to the same row, or to its last action button.
+  const at = document.activeElement, held = host.contains(at) ? { id: at.closest(".conv-item")?.dataset.chat, action: Boolean(at.closest(".c-actions")) } : null;
+  host.textContent = "";
+  if (chats.length) host.setAttribute("role", "list");
+  else host.removeAttribute("role");
+  if (chats.length === 0) {
+    host.appendChild(el("div", "conv-empty", "No conversations yet.\nStart one below."));
+    return;
+  }
+  for (const chat of chats) {
+    const item = el("div", `conv-item${chat === currentChat ? " selected" : ""}`);
+    item.dataset.chat = chat.id;
+    item.setAttribute("role", "listitem");
+    const renaming = renamingChatId === chat.id;
+    const body = renaming ? el("div", "c-body") : el("button", "c-body c-open");
+    if (renaming) {
+      const input = el("input");
+      input.type = "text";
+      input.setAttribute("aria-label", "Conversation title");
+      input.value = chatTitle(chat);
+      input.onclick = (event) => event.stopPropagation();
+      let settled = false;
+      const settle = (save) => {
+        if (settled) return;
+        settled = true;
+        if (save) chat.title = input.value.trim();
+        renamingChatId = null;
+        if (save) saveChats();
+        renderConversationList();
+      };
+      input.onkeydown = (event) => {
+        if (event.key === "Enter") {
+          // The rebuilt row takes the focus before the key's default action; Enter must not also press its button.
+          event.preventDefault();
+          settle(true);
+        } else if (event.key === "Escape") {
+          event.stopPropagation();
+          settle(false);
+        }
+      };
+      input.onblur = () => settle(true);
+      body.appendChild(input);
+      item.appendChild(body);
+      host.appendChild(item);
+      queueMicrotask(() => {
+        input.focus();
+        input.select();
+      });
+      continue;
+    }
+    body.type = "button";
+    if (chat === currentChat) body.setAttribute("aria-current", "true");
+    body.onclick = () => openChat(chat.id);
+    body.appendChild(el("span", "c-title", chatTitle(chat)));
+    body.appendChild(el("span", "c-sub", relativeTime(chat.updated)));
+    item.appendChild(body);
+
+    const actions = el("div", "c-actions");
+    if (pendingDeleteChatId === chat.id) {
+      const confirm = el("button", "btn sm danger", "Delete?");
+      confirm.onclick = (event) => {
+        event.stopPropagation();
+        deleteChat(chat.id);
+      };
+      actions.appendChild(confirm);
+    } else {
+      const rename = el("button", "icon-btn");
+      rename.setAttribute("aria-label", "Rename conversation");
+      rename.appendChild(icon("pencil", 14));
+      rename.onclick = (event) => {
+        event.stopPropagation();
+        renamingChatId = chat.id;
+        pendingDeleteChatId = null;
+        renderConversationList();
+      };
+      const del = el("button", "icon-btn");
+      del.setAttribute("aria-label", "Delete conversation");
+      del.appendChild(icon("trash", 14));
+      del.onclick = (event) => {
+        event.stopPropagation();
+        pendingDeleteChatId = chat.id;
+        renderConversationList();
+        setTimeout(() => {
+          if (pendingDeleteChatId === chat.id) {
+            pendingDeleteChatId = null;
+            renderConversationList();
+          }
+        }, 4000);
+      };
+      actions.append(rename, del);
+    }
+    item.appendChild(actions);
+    item.onclick = (event) => {
+      if (event.target === item) openChat(chat.id);
+    };
+    host.appendChild(item);
+  }
+  const row = held?.id && [...host.children].find((node) => node.dataset.chat === held.id);
+  // The row first: its actions show only while focus is within it.
+  row?.querySelector(".c-open")?.focus();
+  if (row && held.action) row.querySelector(".c-actions button:last-child")?.focus();
+}
+function openChat(id) {
+  if (chatAbort) return;
+  currentChat = chats.find((chat) => chat.id === id) ?? null;
+  lastTurnError = null;
+  renderTranscript(true);
+  renderConversationList();
+  closeChatDrawersOnMobile();
+  $("promptInput").focus();
+}
+function deleteChat(id) {
+  pendingDeleteChatId = null;
+  deletedChatIds.add(id);
+  if (currentChat?.id === id) newChat();
+  chats = chats.filter((chat) => chat.id !== id);
+  saveChats();
+  renderConversationList();
+}
+function newChat() {
+  if (chatAbort) chatAbort.abort();
+  currentChat = null;
+  draftDirectory = "";
+  draftEdit = editDefault;
+  lastTurnError = null;
+  renderTranscript(true);
+  renderConversationList();
+  closeChatDrawersOnMobile();
+  $("promptInput").focus();
+  refreshModels();
+}
+$("newChatButton").onclick = newChat;
+
+/* ------------------------------------------------------------
+   Transcript
+   ------------------------------------------------------------ */
+function messageTools(message, extras = []) {
+  const tools = el("div", "msg-tools");
+  for (const extra of extras) tools.appendChild(extra);
+  const copy = el("button", "icon-btn");
+  copy.setAttribute("aria-label", "Copy message");
+  copy.title = "Copy";
+  copy.appendChild(icon("copy", 14));
+  copy.onclick = () => copyText(message.content ?? "");
+  tools.appendChild(copy);
+  return tools;
+}
+// Editing a user message refills the composer; Send then cuts the chat from that message and answers the new text.
+let editing = null;
+function editButton() {
+  const edit = el("button", "icon-btn");
+  edit.type = "button";
+  edit.setAttribute("aria-label", "Edit message");
+  edit.title = "Edit";
+  edit.appendChild(icon("pencil", 14));
+  edit.onclick = () => beginEdit(Number(edit.closest(".msg").dataset.mi), edit);
+  return edit;
+}
+function markEditing() {
+  for (const node of $("chatMessages").querySelectorAll(".msg.editing")) node.classList.remove("editing");
+  if (editing && editing.chat === currentChat) $("chatMessages").querySelector(`.msg[data-mi="${editing.index}"]`)?.classList.add("editing");
+}
+function beginEdit(index, button) {
+  const message = currentChat?.messages[index];
+  if (chatAbort || !message) return;
+  editing = { draft: editing?.draft ?? $("promptInput").value, images: editing?.images ?? pendingImages.slice(), chat: currentChat, index, button };
+  $("promptInput").value = message.content ?? "";
+  pendingImages = (message.images ?? []).slice();
+  renderComposerAttachments();
+  autosizePrompt();
+  $("editText").textContent = "Editing your message. Send replaces it and every message after it.";
+  $("editBanner").hidden = false;
+  markEditing();
+  $("promptInput").focus();
+}
+// `restore` puts the composer back as it was before Edit; a Send has already emptied it.
+function endEdit(restore) {
+  if (!editing) return;
+  const { draft, images, button } = editing;
+  editing = null;
+  $("editBanner").hidden = true;
+  $("editText").textContent = "";
+  markEditing();
+  if (!restore) return;
+  $("promptInput").value = draft;
+  pendingImages = images;
+  renderComposerAttachments();
+  autosizePrompt();
+  (button.isConnected ? button : $("promptInput")).focus();
+}
+$("editCancel").onclick = () => endEdit(true);
+function regenerateButton() {
+  const regen = el("button", "icon-btn");
+  regen.setAttribute("aria-label", "Regenerate the reply");
+  regen.title = "Regenerate";
+  regen.appendChild(icon("refresh", 14));
+  regen.onclick = regenerateLast;
+  return regen;
+}
+function toolCallLabel(call) {
+  const name = call?.function?.name || "Tool result";
+  try {
+    const args = JSON.parse(call.function.arguments);
+    const key = { web_search: "query", fetch_url: "url", read_file: "path", write_file: "path", edit_file: "path", list_dir: "path", search_files: "pattern", view_image: "path_or_url" }[name];
+    const detail = typeof args?.[key] === "string" ? args[key].replace(/\s+/g, " ").trim() : "";
+    return detail ? `${name} · ${detail}` : name;
+  } catch {
+    return name;
+  }
+}
+function appendMessageNode(message, { last = false, toolCall = null } = {}) {
+  if (message.toolImages) return;
+  if (message.role === "tool") {
+    const named = toolCall || { function: { name: message.name } };
+    const writing = named.function?.name === "write_file" || named.function?.name === "edit_file";
+    const details = el("details", `thinking tool-result${writing ? " tool-write" : ""}`);
+    const label = toolCallLabel(named);
+    const summary = el("summary");
+    summary.title = label;
+    summary.appendChild(el("span", "tool-call-label", label));
+    details.append(summary, el("div", "t-body", message.content));
+    for (const url of message.images ?? []) {
+      const img = el("img", "chat-image");
+      img.alt = "Image returned by the tool";
+      img.src = url;
+      details.appendChild(img);
+    }
+    $("chatMessages").appendChild(details);
+    return details;
+  }
+  $("chatEmpty").hidden = true;
+  const node = el("div", `msg ${message.role}${last ? " last" : ""}`);
+  if (message.role === "user") {
+    if (message.images?.length) {
+      const media = el("div", "msg-media");
+      for (const url of message.images) {
+        const img = document.createElement("img");
+        img.className = "msg-thumb";
+        img.src = url;
+        img.alt = "attached image";
+        media.appendChild(img);
+      }
+      node.appendChild(media);
+    }
+    if (message.droppedImages) {
+      const count = message.droppedImages;
+      node.appendChild(el("div", "msg-note", `${count} image${count === 1 ? " was" : "s were"} not kept after reload`));
+    }
+    if (message.content) node.appendChild(el("div", "bubble", message.content));
+    node.appendChild(messageTools(message, [editButton()]));
+  } else {
+    if (message.reasoning) {
+      const thinking = el("details", "thinking");
+      const summary = el("summary");
+      summary.append(icon("spark", 13), document.createTextNode("Thought process"));
+      thinking.append(summary, el("div", "t-body", message.reasoning));
+      node.appendChild(thinking);
+    }
+    if (message.tool_calls?.length) {
+      const label = message.tool_calls.map(toolCallLabel).join("; ");
+      const note = el("div", "msg-note tool-call-label", `Tools: ${label}`);
+      note.title = label;
+      node.appendChild(note);
+    }
+    const content = el("div", "content");
+    try {
+      content.appendChild(renderMarkdown(message.content || ""));
+    } catch {
+      content.appendChild(el("p", null, String(message.content ?? "")));
+    }
+    node.appendChild(content);
+    const extras = [];
+    if (message.meta) extras.push(el("span", "msg-meta", message.meta));
+    if (last && !chatAbort) extras.push(regenerateButton());
+    node.appendChild(messageTools(message, extras));
+  }
+  $("chatMessages").appendChild(node);
+  return node;
+}
+// A rebuild follows the bottom only when the view was there (or the caller starts a turn or opens a chat); a reader
+// scrolled up keeps the same offset.
+function renderTranscript(toBottom = false) {
+  renderDirectoryButton();
+  const scroller = $("chatScroll");
+  const keepTop = scroller.scrollTop;
+  toBottom ||= scroller.scrollHeight - keepTop - scroller.clientHeight < 24;
+  const messages = currentChat?.messages ?? [];
+  $("chatMessages").textContent = "";
+  $("chatEmpty").hidden = messages.length > 0 || Boolean(lastTurnError);
+  const lastAssistantIndex = messages.map((message) => message?.role).lastIndexOf("assistant");
+  const callsById = new Map();
+  messages.forEach((message, index) => {
+    try {
+      for (const call of Array.isArray(message?.tool_calls) ? message.tool_calls : []) callsById.set(call.id, call);
+      const node = appendMessageNode(message, { last: index === lastAssistantIndex, toolCall: callsById.get(message?.tool_call_id) });
+      if (node) node.dataset.mi = String(index);
+    } catch {
+      $("chatEmpty").hidden = true;
+      const role = message?.role === "user" ? "user" : "assistant";
+      const fallback = el("div", `msg ${role}${index === lastAssistantIndex ? " last" : ""}`);
+      fallback.dataset.mi = String(index);
+      const body = el("div", role === "user" ? "bubble" : "content", String(message?.content ?? ""));
+      fallback.appendChild(body);
+      $("chatMessages").appendChild(fallback);
+    }
+  });
+  if (editing && editing.chat !== currentChat) endEdit(true);
+  markEditing();
+  if (lastTurnError) {
+    const notice = el("div", "chat-error");
+    notice.append(icon("x", 15), el("span", null, lastTurnError));
+    const retry = el("button", "btn sm", "Retry");
+    retry.onclick = regenerateLast;
+    notice.appendChild(retry);
+    $("chatMessages").appendChild(notice);
+  }
+  if (toBottom) scrollChat(true);
+  else scroller.scrollTop = keepTop;
+}
+function scrollChat(force = false) {
+  const scroller = $("chatScroll");
+  const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+  if (force || nearBottom) scroller.scrollTop = scroller.scrollHeight;
+}
+
+/* ------------------------------------------------------------
+   Last-request readout: live counts while streaming, then the server's own usage + timings
+   ------------------------------------------------------------ */
+const perfMon = {
+  startedAt: 0,
+  firstAt: 0,
+  deltas: 0,
+  timer: 0,
+  set(id, text, unit) {
+    const host = $(id);
+    host.textContent = text;
+    if (unit) host.appendChild(el("em", null, unit));
+  },
+  begin() {
+    this.startedAt = performance.now();
+    this.firstAt = 0;
+    this.deltas = 0;
+    this.set("perfStatus", "streaming");
+    $("perfStatus").style.color = "var(--accent)";
+    for (const id of ["perfFirstToken", "perfPrompt", "perfPrefill", "perfGeneration"]) this.set(id, "…");
+    this.set("perfTokens", "0");
+    clearInterval(this.timer);
+    this.timer = setInterval(() => this.renderLive(), 250);
+  },
+  delta() {
+    if (!this.firstAt) {
+      this.firstAt = performance.now();
+      this.set("perfFirstToken", `${Math.round(this.firstAt - this.startedAt)}`, "ms");
+    }
+    this.deltas += 1;
+  },
+  renderLive() {
+    if (!this.startedAt) return;
+    this.set("perfDuration", ((performance.now() - this.startedAt) / 1000).toFixed(1), "s");
+    if (this.firstAt && this.deltas > 1) {
+      const perSecond = this.deltas / ((performance.now() - this.firstAt) / 1000);
+      if (Number.isFinite(perSecond) && perSecond > 0) this.set("perfGeneration", perSecond.toFixed(1), "tokens/s");
+      this.set("perfTokens", fmtInt(this.deltas), "so far");
+    }
+  },
+  finish(usage, timings, broken = false) {
+    clearInterval(this.timer);
+    this.timer = 0;
+    if (!this.startedAt) return;
+    const now = performance.now();
+    this.set("perfStatus", broken ? "interrupted" : "idle");
+    $("perfStatus").style.color = broken ? "var(--err)" : "";
+    this.set("perfDuration", ((now - this.startedAt) / 1000).toFixed(1), "s");
+    if (!this.firstAt) this.set("perfFirstToken", "—");
+    const promptTokens = Number(usage?.prompt_tokens ?? 0);
+    const cached = Number(usage?.prompt_tokens_details?.cached_tokens ?? 0);
+    if (promptTokens > 0) this.set("perfPrompt", fmtInt(promptTokens), cached > 0 ? `tokens, ${fmtInt(cached)} reused` : "tokens");
+    else this.set("perfPrompt", "—");
+    const prefillRate = Number(timings?.prompt_per_second ?? 0);
+    if (prefillRate > 0) this.set("perfPrefill", prefillRate.toFixed(1), "tokens/s");
+    else this.set("perfPrefill", "—");
+    const outputTokens = Number(usage?.completion_tokens ?? 0) || this.deltas;
+    const clientSeconds = this.firstAt ? (now - this.firstAt) / 1000 : 0;
+    const decodeRate = Number(timings?.predicted_per_second ?? 0) || (outputTokens > 1 && clientSeconds > 0.05 ? outputTokens / clientSeconds : 0);
+    if (decodeRate > 0) this.set("perfGeneration", decodeRate.toFixed(1), "tokens/s");
+    else this.set("perfGeneration", "—");
+    this.set("perfTokens", fmtInt(outputTokens), usage?.completion_tokens ? "tokens" : broken ? "received" : "so far");
+    this.startedAt = 0;
+  },
+};
+
+/* ------------------------------------------------------------
+   Attachments
+   ------------------------------------------------------------ */
+function renderComposerAttachments() {
+  const host = $("composerAttachRow");
+  host.textContent = "";
+  host.hidden = pendingImages.length === 0;
+  pendingImages.forEach((url, index) => {
+    const chip = el("div", "attach-chip");
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = "image to send";
+    chip.appendChild(img);
+    const remove = el("button", "attach-remove");
+    remove.type = "button";
+    remove.setAttribute("aria-label", "Remove image");
+    remove.appendChild(icon("x", 10));
+    remove.onclick = () => {
+      pendingImages.splice(index, 1);
+      renderComposerAttachments();
+    };
+    chip.appendChild(remove);
+    host.appendChild(chip);
+  });
+}
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Could not read that file"));
+    reader.readAsDataURL(file);
+  });
+}
+async function addComposerFiles(fileList) {
+  if (!modelSeesImages(selectedModel())) {
+    toast("This model does not read images. Pick one that does in Chat settings.", "err");
+    return;
+  }
+  for (const file of [...fileList]) {
+    if (!IMAGE_TYPES.includes(file.type)) {
+      toast("Attach PNG, JPEG, WebP, GIF or BMP images", "err");
+      continue;
+    }
+    if (pendingImages.length >= MAX_CHAT_IMAGES) {
+      toast(`At most ${MAX_CHAT_IMAGES} images per message`, "err");
+      break;
+    }
+    if (file.size > MAX_CHAT_IMAGE_BYTES) {
+      toast("That image is larger than 8 MB", "err");
+      continue;
+    }
+    try {
+      pendingImages.push(await readFileAsDataUrl(file));
+    } catch (error) {
+      toast(String(error.message ?? error), "err");
+    }
+  }
+  renderComposerAttachments();
+}
