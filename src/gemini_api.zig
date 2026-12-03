@@ -438,7 +438,29 @@ pub fn handleGemini(
     };
 
     if (gen_err) |err| {
-        generation_stream.sendGenerationError(allocator, stream, err, .gemini) catch {};
+        if (stream.chunked_json_stream) {
+            // Headers and `[` were already sent on a Transfer-Encoding: chunked response:
+            // never emit a second HTTP status line into the open JSON array. If the socket
+            // is still writable, append the Gemini error envelope as the final element and
+            // terminate the chunked body cleanly.
+            if (stream.write_state.err == null and !stream.peer_gone) {
+                if (generation_stream.mapGenerationError(allocator, err)) |mapped| {
+                    defer mapped.deinit(allocator);
+                    if (mapped.envelope().body(allocator, .gemini)) |err_body| {
+                        defer allocator.free(err_body);
+                        if (stream.chunked_json_has_items) {
+                            http_conn.writeHttpChunk2(stream, ",", err_body) catch {};
+                        } else {
+                            http_conn.writeHttpChunk(stream, err_body) catch {};
+                        }
+                        http_conn.writeHttpChunk(stream, "]") catch {};
+                        http_conn.finishHttpChunked(stream) catch {};
+                    } else |_| {}
+                } else |_| {}
+            }
+        } else {
+            generation_stream.sendGenerationError(allocator, stream, err, .gemini) catch {};
+        }
     }
 }
 
@@ -710,6 +732,13 @@ fn handleGeminiStreaming(
         // ignore SSE `:` comment lines and aborts with `invalid stream chunk`.
         stream.sse_comments_ok = false;
         try http_conn.sendSseHeaders(stream, "gemini.streamGenerateContent", http.CORS_ALLOW_HEADERS);
+    } else {
+        // Default `:streamGenerateContent` (`alt=json` or omitted) streams an RFC 8259
+        // JSON array incrementally over HTTP/1.1 Transfer-Encoding: chunked: headers + `[`
+        // go out immediately before prefill so proxies/clients see liveness and no chunks
+        // are buffered in RAM.
+        try http_conn.sendChunkedJsonHeaders(stream, "gemini.streamGenerateContent", http.CORS_ALLOW_HEADERS);
+        try http_conn.writeHttpChunk(stream, "[");
     }
 
     const prompt_opened_think = request_arm.promptOpensThink(allocator, tok, prompt_ids);
@@ -779,7 +808,7 @@ fn handleGeminiStreaming(
         try sink.emitRawChunk(end_chunk);
 
         if (alt_mode == .json_array) {
-            try sink.flushJsonArray();
+            try sink.finishJsonArray();
         }
     }
 
@@ -800,11 +829,10 @@ const GeminiSink = struct {
     include_thoughts: bool,
     alt_mode: gemini.AltMode,
     model_version: []const u8,
-    buffered_chunks: std.ArrayList([]u8) = .empty,
+    emitted_chunks: usize = 0,
 
     fn deinit(self: *GeminiSink) void {
-        for (self.buffered_chunks.items) |c| self.allocator.free(c);
-        self.buffered_chunks.deinit(self.allocator);
+        _ = self;
     }
 
     fn emitRawChunk(self: *GeminiSink, chunk: []const u8) !void {
@@ -814,10 +842,23 @@ const GeminiSink = struct {
             try self.stream.writeAllNoFlush(chunk);
             try self.stream.writeAll("\n\n");
         } else {
-            const copy = try self.allocator.dupe(u8, chunk);
-            errdefer self.allocator.free(copy);
-            try self.buffered_chunks.append(self.allocator, copy);
+            http.logHttpSseData(chunk);
+            if (self.emitted_chunks > 0) {
+                try http_conn.writeHttpChunk2(self.stream, ",", chunk);
+            } else {
+                try http_conn.writeHttpChunk(self.stream, chunk);
+            }
+            self.emitted_chunks += 1;
+            self.stream.chunked_json_has_items = true;
         }
+    }
+
+    /// Keep chunked JSON array streams alive during long prefill with a 1-byte RFC 8259
+    /// whitespace chunk; never writes on `?alt=sse` (Go genai SDK rejects non-`data:` lines).
+    pub fn onIdleProgress(self: *GeminiSink, _: anytype) !bool {
+        if (self.alt_mode != .json_array) return false;
+        try http_conn.writeHttpChunk(self.stream, " ");
+        return true;
     }
 
     pub fn emitEvents(self: *GeminiSink, evs: []const reply_stream.Event) !void {
@@ -867,16 +908,10 @@ const GeminiSink = struct {
         try self.emitRawChunk(chunk);
     }
 
-    fn flushJsonArray(self: *GeminiSink) !void {
-        var arr: std.ArrayList(u8) = .empty;
-        defer arr.deinit(self.allocator);
-        try arr.append(self.allocator, '[');
-        for (self.buffered_chunks.items, 0..) |chunk, i| {
-            if (i > 0) try arr.append(self.allocator, ',');
-            try arr.appendSlice(self.allocator, chunk);
-        }
-        try arr.append(self.allocator, ']');
-        try http_conn.sendResponse(self.stream, "200 OK", "application/json", arr.items);
+    fn finishJsonArray(self: *GeminiSink) !void {
+        if (self.alt_mode != .json_array) return;
+        try http_conn.writeHttpChunk(self.stream, "]");
+        try http_conn.finishHttpChunked(self.stream);
     }
 };
 
@@ -1202,19 +1237,44 @@ test "gemini_api: streamGenerateContent streams SSE with alt=sse, tool calls, an
         try testing.expect(saw_call);
     }
 
-    // Subcase C: omitted alt query parameter emits a valid JSON array response.
+    // Subcase C: omitted alt query parameter streams a chunked JSON array response incrementally.
     {
         const seq = [_]u32{ 'o', 'k' };
         const body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"ping\"}]}]}";
         const raw = try f.runRequest("/v1beta/models/org/local-model:streamGenerateContent", body, .stream, &seq);
         defer testing.allocator.free(raw);
         try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"));
+        try testing.expect(std.mem.indexOf(u8, raw, "\r\nTransfer-Encoding: chunked\r\n") != null);
 
-        var doc = try std.json.parseFromSlice(std.json.Value, testing.allocator, http.responseBody(raw), .{});
+        const decoded = try decodeChunkedForTest(testing.allocator, http.responseBody(raw));
+        defer testing.allocator.free(decoded);
+        var doc = try std.json.parseFromSlice(std.json.Value, testing.allocator, decoded, .{});
         defer doc.deinit();
         try testing.expect(doc.value == .array);
         try testing.expect(doc.value.array.items.len >= 2);
     }
+}
+
+fn decodeChunkedForTest(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var pos: usize = 0;
+    while (pos < raw.len) {
+        const line_end = std.mem.indexOfPos(u8, raw, pos, "\r\n") orelse return error.InvalidChunkedEncoding;
+        const size_str = std.mem.trim(u8, raw[pos..line_end], " \t");
+        const chunk_len = try std.fmt.parseInt(usize, size_str, 16);
+        pos = line_end + 2;
+        if (chunk_len == 0) {
+            if (pos + 2 > raw.len or !std.mem.eql(u8, raw[pos .. pos + 2], "\r\n")) return error.InvalidChunkedEncoding;
+            return out.toOwnedSlice(allocator);
+        }
+        if (pos + chunk_len + 2 > raw.len) return error.InvalidChunkedEncoding;
+        try out.appendSlice(allocator, raw[pos .. pos + chunk_len]);
+        pos += chunk_len;
+        if (!std.mem.eql(u8, raw[pos .. pos + 2], "\r\n")) return error.InvalidChunkedEncoding;
+        pos += 2;
+    }
+    return error.IncompleteChunkedEncoding;
 }
 
 test "gemini_api: invalid JSON, bad contents, unsupported MIME, and bad alt return Gemini 400 error envelopes" {
@@ -1483,4 +1543,270 @@ test "gemini_api: non-streaming generateContent suppresses 200 OK on client_disc
 
     var buf: [256]u8 = undefined;
     try testing.expectEqual(@as(usize, 0), http_conn.readAllFromPair(sv[1], &buf).len);
+}
+
+test "gemini_api: D2-02 alt=json_array streams incrementally via chunked encoding, handles empty [], half-close, and disconnect" {
+    const a = testing.allocator;
+
+    // 1. Empty stream (zero chunks emitted before finishJsonArray) produces valid chunked "[]".
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        conn.api = .gemini;
+        try http_conn.sendChunkedJsonHeaders(&conn, "gemini.streamGenerateContent", http.CORS_ALLOW_HEADERS);
+        try http_conn.writeHttpChunk(&conn, "[");
+        var sink: GeminiSink = .{
+            .allocator = a,
+            .stream = &conn,
+            .include_thoughts = false,
+            .alt_mode = .json_array,
+            .model_version = "org/local-model",
+        };
+        defer sink.deinit();
+        try sink.finishJsonArray();
+        _ = std.c.close(sv[0]);
+
+        var buf: [1024]u8 = undefined;
+        const raw = http_conn.readAllFromPair(sv[1], &buf);
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"));
+        try testing.expect(std.mem.indexOf(u8, raw, "\r\nTransfer-Encoding: chunked\r\n") != null);
+        const decoded = try decodeChunkedForTest(a, http.responseBody(raw));
+        defer a.free(decoded);
+        try testing.expectEqualStrings("[]", decoded);
+    }
+
+    // 2. Live incremental streaming: client receives headers + "[" + first token chunk BEFORE
+    //    the driver pushes the second token and completes the slot.
+    {
+        var f: GeminiFixture = undefined;
+        try f.init();
+        defer f.deinit();
+
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        conn.api = .gemini;
+
+        const LiveDriver = struct {
+            sch: *scheduler_mod.Scheduler,
+            release_second: std.Io.Event = .unset,
+            abort: std.atomic.Value(bool) = .init(false),
+            fn run(self: *@This()) void {
+                self.sch.queue_mu.lockUncancelable(self.sch.io);
+                while (self.sch.pending.items.len == 0) {
+                    if (self.abort.load(.acquire)) {
+                        self.sch.queue_mu.unlock(self.sch.io);
+                        return;
+                    }
+                    self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+                }
+                const slot = self.sch.pending.orderedRemove(0);
+                self.sch.queue_mu.unlock(self.sch.io);
+                slot.prompt_tokens = 10;
+                slot.completion_tokens = 2;
+                slot.pushToken('A');
+                self.release_second.waitUncancelable(self.sch.io);
+                slot.pushToken('B');
+                slot.markFinished("stop");
+            }
+        };
+
+        const HandlerState = struct {
+            conn: *Conn,
+            lm: *LoadedModel,
+            err: ?anyerror = null,
+            fn run(self: *@This()) void {
+                const body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}";
+                handleGemini(testing.allocator, self.conn, "/v1beta/models/org/local-model:streamGenerateContent", body, self.lm, .stream) catch |e| {
+                    self.err = e;
+                };
+                _ = std.c.close(self.conn.stream.socket.handle);
+            }
+        };
+
+        var driver = LiveDriver{ .sch = &f.sch };
+        var hstate = HandlerState{ .conn = &conn, .lm = &f.lm };
+        const dth = try std.Thread.spawn(.{}, LiveDriver.run, .{&driver});
+        const hth = try std.Thread.spawn(.{}, HandlerState.run, .{&hstate});
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+        var buf: [4096]u8 = undefined;
+        // Wait for headers + opening "[" + first token chunk "A" BEFORE unblocking "B"!
+        while (std.mem.indexOf(u8, out.items, "\"text\":\"A\"") == null) {
+            const n = std.c.read(sv[1], &buf, buf.len);
+            try testing.expect(n > 0);
+            try out.appendSlice(a, buf[0..@intCast(n)]);
+        }
+        // Stream must still be open (no closing terminator yet).
+        try testing.expect(std.mem.indexOf(u8, out.items, "0\r\n\r\n") == null);
+        // Unblock the second token and drain the rest of the stream.
+        driver.release_second.set(testing.io);
+        while (true) {
+            const n = std.c.read(sv[1], &buf, buf.len);
+            if (n <= 0) break;
+            try out.appendSlice(a, buf[0..@intCast(n)]);
+        }
+        hth.join();
+        dth.join();
+        try testing.expectEqual(@as(?anyerror, null), hstate.err);
+
+        const decoded = try decodeChunkedForTest(a, http.responseBody(out.items));
+        defer a.free(decoded);
+        var doc = try std.json.parseFromSlice(std.json.Value, a, decoded, .{});
+        defer doc.deinit();
+        try testing.expect(doc.value == .array);
+        try testing.expectEqual(@as(usize, 3), doc.value.array.items.len);
+        try testing.expect(std.mem.indexOf(u8, decoded, "\"text\":\"A\"") != null);
+        try testing.expect(std.mem.indexOf(u8, decoded, "\"text\":\"B\"") != null);
+        try testing.expect(std.mem.indexOf(u8, decoded, "\"finishReason\":\"STOP\"") != null);
+    }
+
+    // 3. AF_INET TCP half-close (shutdown SHUT_WR) on alt=json_array completes with valid JSON array
+    //    even with FIN whitespace probing, while full close(fd) cancels promptly.
+    {
+        var f: GeminiFixture = undefined;
+        try f.init();
+        defer f.deinit();
+
+        var listener = try http_conn.startListener("127.0.0.1", 0);
+        defer listener.deinit(testing.io);
+        const client_stream = try listener.socket.address.connect(testing.io, .{ .mode = .stream });
+        const client_fd = client_stream.socket.handle;
+        defer _ = std.c.close(client_fd);
+        const server_fd = std.c.accept(listener.socket.handle, null, null);
+        try testing.expect(server_fd >= 0);
+
+        _ = std.posix.system.shutdown(client_fd, std.posix.SHUT.WR);
+        var pfd = [_]std.posix.pollfd{.{ .fd = server_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        try testing.expect((std.posix.poll(&pfd, 1000) catch 0) > 0);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        conn.api = .gemini;
+
+        const seq = [_]u32{ 'o', 'k' };
+        const Driver = struct {
+            sch: *scheduler_mod.Scheduler,
+            toks: []const u32,
+            fn run(self: *@This()) void {
+                self.sch.queue_mu.lockUncancelable(self.sch.io);
+                while (self.sch.pending.items.len == 0) {
+                    self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+                }
+                const slot = self.sch.pending.orderedRemove(0);
+                self.sch.queue_mu.unlock(self.sch.io);
+                slot.prompt_tokens = 8;
+                slot.completion_tokens = @intCast(self.toks.len);
+                for (self.toks) |t| slot.pushToken(t);
+                slot.markFinished("stop");
+            }
+        };
+        const body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"ping\"}]}]}";
+        var driver = Driver{ .sch = &f.sch, .toks = &seq };
+        const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+        try handleGemini(a, &conn, "/v1beta/models/org/local-model:streamGenerateContent", body, &f.lm, .stream);
+        _ = std.c.close(server_fd);
+        th.join();
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = std.c.read(client_fd, &buf, buf.len);
+            if (n <= 0) break;
+            try out.appendSlice(a, buf[0..@intCast(n)]);
+        }
+        const decoded = try decodeChunkedForTest(a, http.responseBody(out.items));
+        defer a.free(decoded);
+        var doc = try std.json.parseFromSlice(std.json.Value, a, decoded, .{});
+        defer doc.deinit();
+        try testing.expect(doc.value == .array);
+        try testing.expect(doc.value.array.items.len >= 2);
+    }
+
+    // 4. AF_INET TCP clean close(fd) after headers + "[" triggers FIN probe RST and cancels slot promptly.
+    {
+        var f: GeminiFixture = undefined;
+        try f.init();
+        defer f.deinit();
+
+        var listener = try http_conn.startListener("127.0.0.1", 0);
+        defer listener.deinit(testing.io);
+        const client_stream = try listener.socket.address.connect(testing.io, .{ .mode = .stream });
+        const client_fd = client_stream.socket.handle;
+        const server_fd = std.c.accept(listener.socket.handle, null, null);
+        try testing.expect(server_fd >= 0);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        conn.api = .gemini;
+
+        const CancelDriver = struct {
+            sch: *scheduler_mod.Scheduler,
+            closed_client: std.Io.Event = .unset,
+            saw_cancel: std.atomic.Value(bool) = .init(false),
+            fn run(self: *@This()) void {
+                self.sch.queue_mu.lockUncancelable(self.sch.io);
+                while (self.sch.pending.items.len == 0) {
+                    self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+                }
+                const slot = self.sch.pending.orderedRemove(0);
+                self.sch.queue_mu.unlock(self.sch.io);
+                // Wait until client has drained headers + "[" and closed with clean FIN.
+                self.closed_client.waitUncancelable(self.sch.io);
+                slot.pushToken('x');
+                var spins: usize = 0;
+                while (!slot.isCancelled() and spins < 500) : (spins += 1) {
+                    std.Io.sleep(self.sch.io, .fromMilliseconds(5), .awake) catch {};
+                }
+                self.saw_cancel.store(slot.isCancelled(), .release);
+                slot.markFinished("client_disconnect");
+            }
+        };
+        const HandlerState = struct {
+            conn: *Conn,
+            lm: *LoadedModel,
+            err: ?anyerror = null,
+            fn run(self: *@This()) void {
+                const body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"ping\"}]}]}";
+                handleGemini(testing.allocator, self.conn, "/v1beta/models/org/local-model:streamGenerateContent", body, self.lm, .stream) catch |e| {
+                    self.err = e;
+                };
+                _ = std.c.close(self.conn.stream.socket.handle);
+            }
+        };
+
+        var driver = CancelDriver{ .sch = &f.sch };
+        var hstate = HandlerState{ .conn = &conn, .lm = &f.lm };
+        const dth = try std.Thread.spawn(.{}, CancelDriver.run, .{&driver});
+        const hth = try std.Thread.spawn(.{}, HandlerState.run, .{&hstate});
+
+        // Drain the response headers and opening "[" chunk so client close() sends a clean FIN.
+        var head_buf: std.ArrayList(u8) = .empty;
+        defer head_buf.deinit(a);
+        var rbuf: [1024]u8 = undefined;
+        while (std.mem.indexOf(u8, head_buf.items, "1\r\n[\r\n") == null) {
+            const n = std.c.read(client_fd, &rbuf, rbuf.len);
+            try testing.expect(n > 0);
+            try head_buf.appendSlice(a, rbuf[0..@intCast(n)]);
+        }
+        _ = std.c.close(client_fd);
+        var pfd = [_]std.posix.pollfd{.{ .fd = server_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        try testing.expect((std.posix.poll(&pfd, 1000) catch 0) > 0);
+        driver.closed_client.set(testing.io);
+
+        hth.join();
+        dth.join();
+        try testing.expectEqual(@as(?anyerror, null), hstate.err);
+        try testing.expect(driver.saw_cancel.load(.acquire));
+        try testing.expect(conn.peer_gone);
+    }
 }

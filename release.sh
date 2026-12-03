@@ -24,8 +24,43 @@ CHANGELOG="${CHANGELOG:-$REPO_ROOT/CHANGELOG.md}"
 ZON="${ZON:-$REPO_ROOT/build.zig.zon}"
 WORKFLOW="${WORKFLOW:-release.yml}"
 REF="${REF:-main}"
+# Convert a git remote URL (https://, http://, ssh://, git://, or SCP-style user@host:owner/repo)
+# into gh's [HOST/]OWNER/REPO format. Strips optional userinfo, :port, trailing slash, and .git.
+origin_to_gh_repo() {
+  local url="${1:-}" rest authority host path
+  [ -n "$url" ] || return 0
+  case "$url" in
+    https://* | http://* | ssh://* | git://*)
+      rest="${url#*://}"
+      authority="${rest%%/*}"
+      path="${rest#*/}"
+      [ "$path" != "$rest" ] || return 0
+      host="${authority#*@}"
+      host="${host%%:*}"
+      ;;
+    *@*:*)
+      case "${url%%:*}" in
+        */*) return 0 ;;
+      esac
+      rest="${url#*@}"
+      host="${rest%%:*}"
+      path="${rest#*:}"
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+  path="${path#/}"
+  path="${path%/}"
+  path="${path%.git}"
+  path="${path%/}"
+  if [ -n "$host" ] && [ -n "$path" ]; then
+    printf '%s/%s\n' "$host" "$path"
+  fi
+}
+
 # gh must act on this repo's origin, never an `upstream` remote it would otherwise pick (a fork has both).
-GH_REPO="${GH_REPO:-$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null | sed -E 's#^(https?://|git@)##; s#:#/#; s#\.git$##')}"
+GH_REPO="${GH_REPO:-$(origin_to_gh_repo "$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || true)")}"
 export GH_REPO
 
 usage() {

@@ -265,13 +265,23 @@ pub const Conn = struct {
     /// True once this connection has written a `text/event-stream` head: past it a generation
     /// failure can only be an SSE `error` event. Set only in `sendSseHeaders`.
     sse_headers_sent: bool = false,
-    /// True once a true peer disconnect (`RST`, `EPIPE`, `POLLNVAL`, or `AF_UNIX` peer detach)
-    /// has been observed. Latched because `SO_ERROR` clears on read.
+    /// True once this connection has written a `Transfer-Encoding: chunked` JSON array head
+    /// (Gemini `:streamGenerateContent` without `?alt=sse`). Set only in `sendChunkedJsonHeaders`.
+    chunked_json_stream: bool = false,
+    /// True once at least one JSON array element has been written on a `chunked_json_stream`.
+    chunked_json_has_items: bool = false,
+    /// True once a true peer disconnect (`RST`, `EPIPE`, `POLLNVAL`, `TCPS_CLOSED`, or `AF_UNIX`
+    /// peer detach) has been observed. Latched because `SO_ERROR` clears on read.
     peer_gone: bool = false,
-    /// True once a clean `FIN` on an active HTTP SSE stream has been probed with a one-shot
-    /// `":\n\n"` SSE comment to distinguish `close(fd)` (`RST`) from `shutdown(SHUT_WR)` (`ACK`).
+    /// True once a clean `FIN` on an active probeable stream (SSE with comments, or chunked JSON
+    /// array) has been probed to distinguish `close(fd)` (`RST`) from `shutdown(SHUT_WR)` (`ACK`).
     fin_probed: bool = false,
-    /// Whether `peerClosed` may emit a one-shot `":\n\n"` SSE comment probe on `FIN`.
+    /// Earliest monotonic millisecond at which `peerClosed` may emit the next FIN probe.
+    /// Exponential backoff (`FIN_PROBE_INITIAL_MS` -> `STREAM_KEEPALIVE_MS`) prevents duplicate
+    /// back-to-back probes while avoiding permanent blindness after a half-close or slow RST.
+    fin_probe_next_ms: i64 = 0,
+    fin_probe_backoff_ms: i64 = FIN_PROBE_INITIAL_MS,
+    /// Whether `peerClosed` may emit a `":\n\n"` SSE comment probe on `FIN`.
     /// Disabled on Gemini `?alt=sse` because Google's `genai` SDK rejects SSE `:` comment lines.
     sse_comments_ok: bool = true,
     /// Bytes the request reader took past its request (a WebSocket frame sent with the upgrade): read before the socket.
@@ -300,8 +310,12 @@ pub const Conn = struct {
         c.early = &.{};
         c.api = .openai;
         c.sse_headers_sent = false;
+        c.chunked_json_stream = false;
+        c.chunked_json_has_items = false;
         c.peer_gone = false;
         c.fin_probed = false;
+        c.fin_probe_next_ms = 0;
+        c.fin_probe_backoff_ms = FIN_PROBE_INITIAL_MS;
         c.sse_comments_ok = true;
         c.head_only = false;
         c.length_framed = false;
@@ -478,26 +492,34 @@ pub const Conn = struct {
     }
 
     /// Non-blocking probe: has the peer truly disconnected (`RST`, `EPIPE`,
-    /// `POLLNVAL`, or `AF_UNIX` peer detach)? TCP send buffers absorb hundreds
-    /// of SSE writes after the client closes so `writeAll` only fails seconds
-    /// late; this surfaces the disconnect promptly so a long-running decode can
-    /// be cancelled before the GPU burns more cycles, WITHOUT aborting a valid
-    /// half-closed client (`shutdown(SHUT_WR)`) that is still reading its response.
+    /// `POLLNVAL`, `TCPS_CLOSED`, or `AF_UNIX` peer detach)? TCP send buffers
+    /// absorb hundreds of SSE writes after the client closes so `writeAll` only
+    /// fails seconds late; this surfaces the disconnect promptly so a long-running
+    /// decode can be cancelled before the GPU burns more cycles, WITHOUT aborting
+    /// a valid half-closed client (`shutdown(SHUT_WR)`) that is still reading its
+    /// response.
     ///
     /// On Darwin XNU, `poll(POLLIN)` returns `POLLIN | POLLHUP` on both
     /// `shutdown(SHUT_WR)` and `close(fd)` and leaves `POLLERR` unset even after
-    /// `RST` (`SO_ERROR == ECONNRESET`). Therefore we check `SO_ERROR` (latching
-    /// `peer_gone` because `SO_ERROR` clears on read) and `getpeername` (which
-    /// detects `AF_UNIX` `close()` immediately while `shutdown(SHUT_WR)` stays
-    /// attached). On a clean `FIN` during an active HTTP SSE stream where SSE
-    /// comments are allowed, a one-shot 3-byte `":\n\n"` comment forces a closed
-    /// peer's TCP stack to reply with `RST` (~54 us on loopback) while a
-    /// half-closed reader ACKs it and keeps reading cleanly.
+    /// `RST` (`SO_ERROR == ECONNRESET`). Before the server sends new payload bytes,
+    /// `shutdown(SHUT_WR)` and clean `close(fd)` produce byte-identical TCP state
+    /// (`TCPS_CLOSE_WAIT`, `SO_ERROR == 0`, identical `TCP_CONNECTION_INFO`), so
+    /// non-streaming requests and Gemini `?alt=sse` (where `google.golang.org/genai`
+    /// rejects both `:` comments and extra blank lines) cannot write a probe byte
+    /// without violating framing; they rely on `SO_ERROR`, `TCP_CONNECTION_INFO`
+    /// (`TCPS_CLOSED`), and `getpeername` (`AF_UNIX` `close()`). On probeable
+    /// streams (SSE with comments via `":\n\n"`, or chunked JSON array via valid
+    /// RFC 8259 whitespace chunk `"1\r\n \r\n"`), bounded re-probing with
+    /// exponential backoff (`FIN_PROBE_INITIAL_MS` -> `STREAM_KEEPALIVE_MS`)
+    /// forces a closed peer's TCP stack to reply with `RST` while a half-closed
+    /// reader ACKs cleanly — without permanently latching blind after a single
+    /// 1 ms probe.
     /// Idle interval (ms) between keepalive probes while a streaming
     /// request waits on its first tokens (prefill). Short enough that an
     /// abandoned prefill is noticed and cancelled quickly and that clients
     /// never hit stream-idle timeouts; tiny traffic cost.
     pub const STREAM_KEEPALIVE_MS: i64 = 5000;
+    pub const FIN_PROBE_INITIAL_MS: i64 = 250;
 
     fn socketError(fd: std.posix.fd_t) c_int {
         var so_err: c_int = 0;
@@ -512,6 +534,27 @@ pub const Conn = struct {
         var storage: std.posix.sockaddr.storage = undefined;
         var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
         return std.c.getpeername(fd, @ptrCast(&storage), &len) != 0;
+    }
+
+    /// Darwin XNU zero-write TCP state check (`TCP_CONNECTION_INFO`): `tcpi_state == 0`
+    /// (`TCPS_CLOSED`) catches a reset socket even if `SO_ERROR` was already consumed.
+    /// Returns `false` on non-TCP sockets (e.g. `AF_UNIX`, where `getsockopt` fails).
+    fn tcpClosed(fd: std.posix.fd_t) bool {
+        if (@import("builtin").os.tag != .macos) return false;
+        const TCP_CONNECTION_INFO: c_int = 0x106;
+        var info_bytes: [128]u8 = undefined;
+        var opt_len: std.posix.socklen_t = @intCast(info_bytes.len);
+        if (std.c.getsockopt(fd, std.posix.IPPROTO.TCP, TCP_CONNECTION_INFO, &info_bytes, &opt_len) != 0) {
+            return false;
+        }
+        return opt_len >= 1 and info_bytes[0] == 0;
+    }
+
+    fn finProbePayload(c: *const Conn) ?[]const u8 {
+        if (c.ws_mode != null) return null;
+        if (c.sse_headers_sent and c.sse_comments_ok) return ":\n\n";
+        if (c.chunked_json_stream) return "1\r\n \r\n";
+        return null;
     }
 
     pub fn peerClosed(c: *Conn) bool {
@@ -529,7 +572,7 @@ pub const Conn = struct {
             c.peer_gone = true;
             return true;
         }
-        if (socketError(fd) != 0 or peerDetached(fd)) {
+        if (socketError(fd) != 0 or peerDetached(fd) or tcpClosed(fd)) {
             c.peer_gone = true;
             return true;
         }
@@ -543,17 +586,22 @@ pub const Conn = struct {
         if (!eof) return false;
 
         // Peer sent FIN with zero socket error and peer still attached:
-        // On active HTTP SSE streams where comments are permitted, send a one-shot
-        // valid SSE comment (":\n\n") to force a closed peer's TCP stack to reply
-        // with RST while a half-closed reader (shutdown(SHUT_WR)) ACKs it.
-        if (c.sse_headers_sent and c.ws_mode == null and c.sse_comments_ok and !c.fin_probed) {
+        // On active probeable streams, emit a framing-safe probe with bounded
+        // exponential backoff so a closed peer's TCP stack replies with RST while
+        // a half-closed reader (shutdown(SHUT_WR)) ACKs cleanly and a later close()
+        // or delayed RST (>1 ms) is still caught.
+        const probe = c.finProbePayload() orelse return false;
+        const now = nowMsMonotonic(c.io);
+        if (!c.fin_probed or now >= c.fin_probe_next_ms) {
             c.fin_probed = true;
-            c.writeAll(":\n\n") catch {
+            c.fin_probe_next_ms = now +| c.fin_probe_backoff_ms;
+            c.fin_probe_backoff_ms = @min(c.fin_probe_backoff_ms *| 2, STREAM_KEEPALIVE_MS);
+            c.writeAll(probe) catch {
                 c.peer_gone = true;
                 return true;
             };
             c.io.sleep(.fromMilliseconds(1), .awake) catch {};
-            if (socketError(fd) != 0 or peerDetached(fd)) {
+            if (socketError(fd) != 0 or peerDetached(fd) or tcpClosed(fd)) {
                 c.peer_gone = true;
                 return true;
             }
@@ -828,6 +876,14 @@ test "routeRequestModel: a path names its own entry, an unknown name the default
     try t.expectEqualDeep(ModelRoute.default, routeRequestModel(reg, "", home));
 }
 
+fn isWildcardHost(host: []const u8) bool {
+    return std.mem.eql(u8, host, "0.0.0.0") or std.mem.eql(u8, host, "::") or std.mem.eql(u8, host, "[::]");
+}
+
+fn isIpv6WildcardHost(host: []const u8) bool {
+    return std.mem.eql(u8, host, "::") or std.mem.eql(u8, host, "[::]");
+}
+
 /// Model load/unload/rescan and the Responses WebSocket change server state, so a request that carries an
 /// Origin (a browser) must come from this server's own page; clients that send none (curl, SDKs) pass.
 pub fn crossOriginRefused(method: []const u8, path: []const u8, headers: []const u8, host: []const u8, port: u16) bool {
@@ -838,10 +894,20 @@ pub fn crossOriginRefused(method: []const u8, path: []const u8, headers: []const
     };
     if (!guarded) return false;
     const origin = http_head.value(headers, "origin") orelse return false;
-    // A wildcard bind has no host of its own: a page opened at any IP address the server answers on is its own
-    // page, so match the Origin against the Host the client reached. Only an IP literal counts: a DNS name can be
-    // rebound to this Mac and would then send itself as both Origin and Host.
-    const want = if (std.mem.eql(u8, host, "0.0.0.0")) hostHeaderIp(headers) orelse "127.0.0.1" else host;
+    // A wildcard bind (`0.0.0.0`, `::`, `[::]`) has no host of its own: a page opened at any IP address the
+    // server answers on is its own page, so match the Origin against the Host the client reached. Only an IP
+    // literal counts: a DNS name can be rebound to this Mac and would then send itself as both Origin and Host.
+    if (isWildcardHost(host)) {
+        if (hostHeaderIp(headers)) |ip| return !update_mod.originMatches(origin, ip, port);
+        if (update_mod.originMatches(origin, "127.0.0.1", port)) return false;
+        if (isIpv6WildcardHost(host) and update_mod.originMatches(origin, "[::1]", port)) return false;
+        return true;
+    }
+    var bracket_buf: [64]u8 = undefined;
+    const want = if (std.mem.indexOfScalar(u8, host, ':') != null and host[0] != '[')
+        std.fmt.bufPrint(&bracket_buf, "[{s}]", .{host}) catch host
+    else
+        host;
     return !update_mod.originMatches(origin, want, port);
 }
 
@@ -851,6 +917,7 @@ fn hostHeaderIp(headers: []const u8) ?[]const u8 {
     if (h.len == 0) return null;
     if (h[0] == '[') {
         const close = std.mem.indexOfScalar(u8, h, ']') orelse return null;
+        if (close + 1 < h.len and h[close + 1] != ':') return null;
         for (h[1..close]) |c| if (!std.ascii.isHex(c) and c != ':' and c != '.') return null;
         return if (close > 1) h[0 .. close + 1] else null;
     }
@@ -1056,7 +1123,6 @@ const ChunkDecoder = struct {
         return i;
     }
 };
-
 
 /// Answers `Expect: 100-continue` so a client holding its body back sends it; any other expectation is a 417.
 /// False when the request was refused.
@@ -1291,11 +1357,60 @@ pub fn sendSseHeaders(stream: *Conn, kind: []const u8, allow_headers: []const u8
     logHttpStreamStart(kind);
 }
 
+/// Write a `Transfer-Encoding: chunked` `application/json` response head for incremental JSON
+/// array streaming (Gemini `:streamGenerateContent` without `?alt=sse`).
+pub fn sendChunkedJsonHeaders(stream: *Conn, kind: []const u8, allow_headers: []const u8) !void {
+    try stream.writeAllNoFlush("HTTP/1.1 200 OK\r\n" ++
+        "Content-Type: application/json\r\n" ++
+        "Cache-Control: no-cache\r\n" ++
+        "Transfer-Encoding: chunked\r\n" ++
+        "Connection: close\r\n");
+    if (!stream.cors_restricted) {
+        try stream.writeAllNoFlush("Access-Control-Allow-Origin: *\r\n" ++
+            "Access-Control-Allow-Methods: " ++ http.CORS_ALLOW_METHODS ++ "\r\n" ++
+            "Access-Control-Allow-Headers: ");
+        try stream.writeAllNoFlush(allow_headers);
+        try stream.writeAllNoFlush("\r\n");
+    }
+    try writeEffortNoticeHeader(stream);
+    try writeMaxTokensCutHeader(stream);
+    try stream.writeAll("\r\n");
+    stream.chunked_json_stream = true;
+    if (log.isDebug()) log.debug("[http] <- 200 OK application/json chunked ({s})\n", .{kind});
+}
+
+/// Write one HTTP/1.1 chunked-transfer frame and flush it immediately.
+pub fn writeHttpChunk(stream: *Conn, data: []const u8) !void {
+    if (data.len == 0) return;
+    var len_buf: [24]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&len_buf, "{x}\r\n", .{data.len}) catch return error.Overflow;
+    try stream.writeAllNoFlush(hdr);
+    try stream.writeAllNoFlush(data);
+    try stream.writeAll("\r\n");
+}
+
+/// Write a two-part HTTP/1.1 chunked-transfer frame (`prefix ++ data`) in a single chunk without allocating.
+pub fn writeHttpChunk2(stream: *Conn, prefix: []const u8, data: []const u8) !void {
+    const total = prefix.len + data.len;
+    if (total == 0) return;
+    var len_buf: [24]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&len_buf, "{x}\r\n", .{total}) catch return error.Overflow;
+    try stream.writeAllNoFlush(hdr);
+    if (prefix.len > 0) try stream.writeAllNoFlush(prefix);
+    if (data.len > 0) try stream.writeAllNoFlush(data);
+    try stream.writeAll("\r\n");
+}
+
+/// Terminate an HTTP/1.1 chunked-transfer body (`0\r\n\r\n`).
+pub fn finishHttpChunked(stream: *Conn) !void {
+    stream.length_framed = true;
+    try stream.writeAll("0\r\n\r\n");
+}
+
 fn logHttpStreamStart(kind: []const u8) void {
     if (!log.isDebug()) return;
     log.debug("[http] <- 200 OK text/event-stream ({s})\n", .{kind});
 }
-
 
 /// Whether the API-key auth gate covers this peer at all: a key must be set,
 /// and the peer must be non-loopback — unless `--api-key-strict` removed the
@@ -1315,7 +1430,6 @@ test "apiKeyGateApplies: strict removes exactly the loopback exemption" {
     try std.testing.expect(apiKeyGateApplies(true, true, true));
     try std.testing.expect(apiKeyGateApplies(true, true, false));
 }
-
 
 /// Constant-time equality — avoids a timing oracle on the API key.
 fn constTimeEql(a: []const u8, b: []const u8) bool {
@@ -1642,6 +1756,91 @@ test "M-34: Conn.peerClosed on AF_INET TCP distinguishes shutdown(SHUT_WR) from 
         const got = readAllFromPair(pair.client_fd, &buf);
         try testing.expectEqualStrings("data: {}\n\n", got);
     }
+
+    // 6. D2-01: SSE FIN probe uses bounded backoff rather than latching permanently: a half-closed
+    //    client that later closes its fd is caught on the next probe window.
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        conn.sse_headers_sent = true;
+        _ = std.posix.system.shutdown(pair.client_fd, std.posix.SHUT.WR);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        // First probe is ACKed by the half-closed reader; immediate repeat does not re-probe.
+        try testing.expect(!conn.peerClosed());
+        try testing.expect(conn.fin_probed);
+        const first_next = conn.fin_probe_next_ms;
+        try testing.expect(!conn.peerClosed());
+        try testing.expectEqual(first_next, conn.fin_probe_next_ms);
+
+        // Drain the first probe, then close the client socket completely.
+        var drain: [16]u8 = undefined;
+        try testing.expectEqual(@as(isize, 3), std.c.recv(pair.client_fd, &drain, drain.len, 0));
+        _ = std.c.close(pair.client_fd);
+
+        // Simulate elapsed backoff window: re-probe elicits RST and catches the close.
+        conn.fin_probe_next_ms = nowMsMonotonic(testing.io);
+        try testing.expect(conn.peerClosed());
+        try testing.expect(conn.peer_gone);
+    }
+
+    // 7. D2-01 + D2-02: chunked JSON array stream probes FIN with valid JSON whitespace ("1\r\n \r\n").
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+        defer _ = std.c.close(pair.client_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        conn.chunked_json_stream = true;
+        _ = std.posix.system.shutdown(pair.client_fd, std.posix.SHUT.WR);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        try testing.expect(!conn.peerClosed());
+        try testing.expect(conn.fin_probed);
+        try testing.expect(!conn.peer_gone);
+        var buf: [32]u8 = undefined;
+        const n = std.c.recv(pair.client_fd, &buf, buf.len, 0);
+        try testing.expectEqual(@as(isize, "1\r\n \r\n".len), n);
+        try testing.expectEqualStrings("1\r\n \r\n", buf[0..@intCast(n)]);
+    }
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        conn.chunked_json_stream = true;
+        _ = std.c.close(pair.client_fd);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        try testing.expect(conn.peerClosed());
+        try testing.expect(conn.fin_probed);
+        try testing.expect(conn.peer_gone);
+    }
+
+    // 8. D2-01: Darwin TCP_CONNECTION_INFO (TCPS_CLOSED) detects RST even if SO_ERROR was already cleared.
+    if (@import("builtin").os.tag == .macos) {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        const Linger = extern struct { l_onoff: c_int, l_linger: c_int };
+        const linger: Linger = .{ .l_onoff = 1, .l_linger = 0 };
+        _ = std.c.setsockopt(pair.client_fd, std.posix.SOL.SOCKET, std.posix.SO.LINGER, @ptrCast(&linger), @sizeOf(Linger));
+        _ = std.c.close(pair.client_fd);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        // Consume and clear SO_ERROR before calling peerClosed().
+        _ = Conn.socketError(pair.server_fd);
+        try testing.expectEqual(@as(c_int, 0), Conn.socketError(pair.server_fd));
+        try testing.expect(conn.peerClosed());
+        try testing.expect(conn.peer_gone);
+    }
 }
 
 /// Runs `Conn.close` after one response, with a peer that stays connected, and checks whether it
@@ -1948,6 +2147,23 @@ test "cross-origin policy: a foreign Origin is refused on the state-changing rou
         .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://evil.test\r\nHost: 192.168.1.5:12345\r\n", .refused = true },
         .{ .method = "POST", .path = "/v1/unload-model", .headers = "Host: x\r\n", .refused = false },
         .{ .method = "GET", .path = "/v1/responses", .headers = ws, .refused = false },
+        // IPv6 wildcard (`::`, `[::]`) and explicit IPv6 bind hosts (D2-03).
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12345\r\nHost: [::1]:12345\r\n", .host = "::", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12345\r\nHost: [::1]\r\n", .host = "::", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12345\r\nHost: [::1]:12345\r\n", .host = "[::]", .refused = false },
+        .{ .method = "POST", .path = "/v1/settings", .headers = "Origin: http://[fe80::1]:12345\r\nHost: [fe80::1]:12345\r\n", .host = "::", .refused = false },
+        .{ .method = "GET", .path = "/v1/responses", .headers = ws ++ "Origin: http://[::1]:12345\r\nHost: [::1]:12345\r\n", .host = "::", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://localhost:12345\r\nHost: localhost:12345\r\n", .host = "::", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12345\r\n", .host = "::", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://192.168.1.5:12345\r\nHost: 192.168.1.5:12345\r\n", .host = "::", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://192.168.1.5:12345\r\n", .host = "::", .refused = true },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://evil.test:12345\r\nHost: [::1]:12345\r\n", .host = "::", .refused = true },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://evil.test:12345\r\nHost: evil.test:12345\r\n", .host = "::", .refused = true },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12346\r\nHost: [::1]:12345\r\n", .host = "::", .refused = true },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12345\r\nHost: [::1]evil.test\r\n", .host = "0.0.0.0", .refused = true },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12345\r\n", .host = "::1", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12345\r\n", .host = "[::1]", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://evil.test:12345\r\n", .host = "::1", .refused = true },
         // The inference routes stay open to any page.
         .{ .method = "POST", .path = "/v1/chat/completions", .headers = "Origin: http://evil.test\r\n", .refused = false },
         .{ .method = "GET", .path = "/v1/responses", .headers = "Origin: http://evil.test\r\n", .refused = false },
@@ -2187,7 +2403,6 @@ fn freeRead(r: ReadResult) void {
     if (r.body.len > 0) std.testing.allocator.free(r.body);
 }
 
-
 /// `WsConnT.readMessage` in a loop (pings and pongs are messages) over a `Conn`, against a `ReadOpts` client.
 const WsReadResult = struct { returned: bool, ms: i64, err: ?anyerror, messages: usize };
 
@@ -2252,7 +2467,6 @@ fn clientFrame(comptime b0: u8, comptime payload: []const u8) []const u8 {
     if (payload.len < 126) return &[_]u8{ b0, 0x80 | @as(u8, payload.len), 0, 0, 0, 0 } ++ payload;
     return &[_]u8{ b0, 0x80 | 126, @as(u8, payload.len >> 8), @as(u8, payload.len & 0xff), 0, 0, 0, 0 } ++ payload;
 }
-
 
 const chunked_head = "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
 
