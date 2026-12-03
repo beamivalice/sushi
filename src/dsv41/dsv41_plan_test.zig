@@ -19,12 +19,20 @@ const Packed = struct {
     mdl: *dsv41_model.Model,
 
     fn open(env_name: [:0]const u8, dspark: bool) !Packed {
+        return openWithBudget(env_name, dspark, null);
+    }
+
+    fn openWithBudget(env_name: [:0]const u8, dspark: bool, cache_bytes: ?u64) !Packed {
         const raw = std.c.getenv(env_name) orelse return error.SkipZigTest;
         const dir = std.mem.span(raw);
         var loaded: contract.Load = undefined;
         try loaded.prepare(dsv41_contract, dir, true);
         loaded.config.stream_mtp_head = dspark;
         loaded.config.test_skip_warm = true;
+        if (cache_bytes) |b| {
+            loaded.config.expert_cache_bytes = b;
+            loaded.config.expert_resident = false;
+        }
         try loaded.load(dir);
         return .{
             .loaded = loaded,
@@ -1225,4 +1233,95 @@ test "dsv41 plan: bounded affine region sweep matches exhaustive full sweep and 
     try testing.expect(s320k.dry_probes < 160);
     try testing.expect(s1m.dry_probes < 300);
     try testing.expect(s1m.need.scratch >= s320k.need.scratch);
+}
+
+test "dsv41 plan: streamed STQ wide split-bank dry recording covers two-chunk wideState+wideAhead under closed pool with clean canaries (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
+    var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
+    defer pack.deinit();
+    const m = pack.mdl;
+    const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
+    const engine = stq.engine;
+    try testing.expect(!engine.plan.resident);
+    const gl0 = engine.layers[0].grouped orelse return error.MissingExpertStream;
+    try testing.expect(gl0.cache_ragged.count > 1);
+    try testing.expectEqual(gl0.cache_ragged.count, gl0.union_ragged.count);
+
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const rows: usize = 24;
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 96);
+    try testing.expect(reach >= 2 * rows);
+
+    // 1. Wide dry probe explores all 3 DryBankKind arms (.cache, .union, .split) deterministically across fills.
+    const plan_api = @import("../tensor/plan/plan_api.zig");
+    var branch_need: plan_api.region.Need = .{};
+    {
+        var pw = try dsv41_plan.recordChecked(m, testing.allocator, .{
+            .phase = .wide,
+            .rows = rows,
+            .n = rows,
+            .want = .last,
+            .route_spec = false,
+        }, reach);
+        defer pw.deinit();
+        try testing.expect(pw.traces.len >= 3);
+        try plan_api.probe.foldNeedSplit(
+            testing.allocator,
+            &branch_need,
+            &pw,
+            plan_api.region.default_alignment,
+            plan_api.region.test_guard,
+            plan_api.region.wide_band_limit,
+        );
+    }
+
+    // 2. Reference logits on pool for a two-chunk `{rows, rows}` prefill (`extendState` at 0 + `extendAhead` at `rows`).
+    var c0: [rows]u32 = undefined;
+    var c1: [rows]u32 = undefined;
+    for (&c0, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % m.cfg.vocab);
+    for (&c1, 0..) |*t, i| t.* = @intCast(((i + rows) * 7 + 3) % m.cfg.vocab);
+    const ref_logits = blk: {
+        try dsv41_model.reserveNew(m, reach);
+        const ap = m.arm(.prefill);
+        defer ap.end();
+        if (m.ced_split != null and rows > m.cfg.window) {
+            try dsv41_forward.extendState(m, &c0, dsv41_weights.SPAN, null, &.{});
+        } else {
+            _ = mlx.mlx_array_free(try dsv41_model.extendAhead(m, &c0, .last, dsv41_weights.SPAN, null, &.{}));
+        }
+        const lg = try dsv41_model.extendAhead(m, &c1, .last, dsv41_weights.SPAN, null, &.{});
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+    };
+    defer testing.allocator.free(ref_logits);
+    dsv41_model.resetState(m);
+
+    // 3. Record plans, mount arena with tail-aliasing, close pool, and replay `{rows, rows}` with canaries armed.
+    const plans = try dsv41_plan.record(m, testing.allocator, reach, rows, 0);
+    m.plans = plans;
+    try testing.expect(plans.region.scratch >= branch_need.withBranchHalves().scratch);
+    try dsv41_plan.makeArenaWithBorrow(m, plans, engine);
+    const pool_was = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(pool_was) catch {};
+    core.arena_check.byte = 0xFF;
+    defer core.arena_check.byte = null;
+    const hits0 = core.arena_check.hits;
+
+    try dsv41_model.reserveNew(m, reach);
+    defer dsv41_model.resetState(m);
+    if (m.ced_split != null and rows > m.cfg.window) {
+        try dsv41_plan.wideState(m, &c0, null, &.{});
+    } else {
+        _ = mlx.mlx_array_free(try dsv41_plan.wideAhead(m, &c0, .last, null, &.{}));
+    }
+    const got_lg = try dsv41_plan.wideAhead(m, &c1, .last, null, &.{});
+    defer _ = mlx.mlx_array_free(got_lg);
+    try testing.expectEqualSlices(f32, ref_logits, try evalSlice(got_lg));
+    try testing.expectEqual(hits0, core.arena_check.hits);
 }
