@@ -1709,3 +1709,52 @@ test "Issue #391: ContentStream with MarkupCut preserves split backtick-quoted m
         try testing.expectEqualStrings(c.want, out.items);
     }
 }
+
+test "N391-03A: splitThinkBlockKeepingMarkup keeps <channel|> inside <think> when opened_by_template=true" {
+    const split = splitThinkBlock(.text, "<think>Check <channel|> tag</think>Final answer.", true, true);
+    try testing.expectEqualStrings("Check <channel|> tag", split.reasoning_content orelse "");
+    try testing.expectEqualStrings("Final answer.", split.content);
+
+    // Template-opened without literal opener: earlier `</think>` beats later `<channel|>`.
+    const earlier = splitThinkBlock(.text, "plan</think>Check <channel|> tag", true, true);
+    try testing.expectEqualStrings("plan", earlier.reasoning_content orelse "");
+    try testing.expectEqualStrings("Check <channel|> tag", earlier.content);
+}
+
+test "N391-03B: normalizeEmbeddedThinkBlocks never wraps body containing unescaped closer of chosen style" {
+    const a = testing.allocator;
+    {
+        const text = "</think>plan\n<|channel>thought\nworld <think> </think> tail";
+        const norm = (try normalizeEmbeddedThinkBlocks(.text, a, text, true)).?;
+        defer a.free(norm);
+        const split = splitThinkBlock(.text, norm, true, true);
+        try testing.expectEqualStrings("world <think> </think> tail", split.reasoning_content orelse "");
+        try testing.expectEqualStrings("plan", split.content);
+    }
+    // Both closer families inside reasoning blocks: escaping preserves exact content and restores literal bytes via withoutLead.
+    {
+        const text = "<think>see <channel|> here</think>part1<|channel>thought\nsee </think> here<channel|>part2";
+        const norm = (try normalizeEmbeddedThinkBlocks(.text, a, text, false)).?;
+        defer a.free(norm);
+        const split = splitThinkBlock(.text, norm, true, false);
+        try testing.expectEqualStrings("part1\npart2", split.content);
+        const raw_r = split.reasoning_content orelse "";
+        const unled = (try reply_tags.withoutLead(a, raw_r)) orelse try a.dupe(u8, raw_r);
+        defer a.free(unled);
+        try testing.expectEqualStrings("see <channel|> here\n\nsee </think> here", unled);
+    }
+}
+
+test "N391-07B: ContentStream.quotedTag never suppresses <|channel>thought after stray backtick" {
+    const a = testing.allocator;
+    var cs = ContentStream{ .reading = .text };
+    defer cs.deinit(a);
+    try cs.arrive(a, "`` ");
+    try testing.expectEqualStrings("``", (try cs.ready(a, false, false)).?.step.step.send);
+    try cs.arrive(a, "<|channel>");
+    try testing.expect((try cs.ready(a, false, false)).?.step.step == .marker);
+    try cs.arrive(a, "thought");
+    const r = (try cs.ready(a, true, false)).?;
+    try testing.expect(r == .opens);
+    try testing.expectEqualStrings("<|channel>thought", r.opens);
+}

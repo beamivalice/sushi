@@ -5394,3 +5394,326 @@ test "format corpus fuzz Issue #391: backticked tool/DSML mentions match across 
         }
     }
 }
+
+const n391_test_tools =
+    \\[{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
+    \\ {"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}]
+;
+
+fn driveN391Stream(
+    a: std.mem.Allocator,
+    cfg: reply_stream.Config,
+    chunks: []const []const u8,
+    stops: []const []const u8,
+) !struct { reasoning: []u8, content: []u8, calls: []tool_syntax.ParsedToolCall } {
+    var rs = reply_stream.ReplyStream.init(cfg);
+    defer rs.deinit(a);
+    var gate = stop_sequences.Gate{ .stops = stops };
+    defer gate.deinit(a);
+
+    var reasoning: std.ArrayList(u8) = .empty;
+    errdefer reasoning.deinit(a);
+    var content: std.ArrayList(u8) = .empty;
+    errdefer content.deinit(a);
+
+    for (chunks) |ch| {
+        const piece = try gate.push(a, ch);
+        defer a.free(piece);
+        if (piece.len > 0) {
+            for (try rs.pushChunk(a, null, piece, false)) |ev| switch (ev) {
+                .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+                .content_delta => |d| try content.appendSlice(a, d),
+                else => {},
+            };
+        }
+        if (gate.matched != null) break;
+    }
+    if (gate.matched == null and gate.hasHeld()) {
+        const tail = try gate.finish(a);
+        defer a.free(tail);
+        if (tail.len > 0) {
+            for (try rs.pushChunk(a, null, tail, false)) |ev| switch (ev) {
+                .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+                .content_delta => |d| try content.appendSlice(a, d),
+                else => {},
+            };
+        }
+    }
+    if (rs.armsWait()) {
+        for (try rs.pushChunk(a, null, "", true)) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            else => {},
+        };
+    }
+    for (try rs.drainTail(a, null)) |ev| switch (ev) {
+        .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+        .content_delta => |d| try content.appendSlice(a, d),
+        else => {},
+    };
+
+    var out_calls: std.ArrayList(tool_syntax.ParsedToolCall) = .empty;
+    errdefer {
+        for (out_calls.items) |tc| {
+            a.free(tc.name);
+            a.free(tc.arguments);
+        }
+        out_calls.deinit(a);
+    }
+    if (rs.gated_stream) {
+        var gs = try rs.settleGated(a, null, gate.matched, "stop", null);
+        defer gs.deinit(a);
+        for (gs.events) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            else => {},
+        };
+        if (gs.settled) |s| if (s.reply) |tr| {
+            for (tr.calls) |tc| {
+                try out_calls.append(a, .{
+                    .name = try a.dupe(u8, tc.name),
+                    .arguments = try a.dupe(u8, tc.arguments),
+                    .inferred = tc.inferred,
+                    .bare_json = tc.bare_json,
+                });
+            }
+        };
+    }
+
+    if (try reply_tags.withoutLead(a, reasoning.items)) |b| {
+        reasoning.deinit(a);
+        reasoning = std.ArrayList(u8).fromOwnedSlice(b);
+    }
+    if (try reply_tags.withoutLead(a, content.items)) |b| {
+        content.deinit(a);
+        content = std.ArrayList(u8).fromOwnedSlice(b);
+    }
+    return .{
+        .reasoning = try reasoning.toOwnedSlice(a),
+        .content = try content.toOwnedSlice(a),
+        .calls = try out_calls.toOwnedSlice(a),
+    };
+}
+
+test "N391-02: stop_sequences.Gate prefix coalescing preserves ungated think and channel openers" {
+    const a = testing.allocator;
+    const lead = reply_tags.Reading.call_token.lead();
+    const stops = [_][]const u8{"\n\nUser:"};
+    const tok_open = try std.mem.concat(a, u8, &.{ lead, "<think>" });
+    defer a.free(tok_open);
+    const tok_close = try std.mem.concat(a, u8, &.{ lead, "</think>" });
+    defer a.free(tok_close);
+
+    const out = try driveN391Stream(a, .{
+        .reading = .call_token,
+        .prompt_opened_think = false,
+        .stop_sequences = &stops,
+    }, &.{ "Part 1.", "\n", tok_open, "secret plan", tok_close, "Part 2." }, &stops);
+    defer a.free(out.reasoning);
+    defer a.free(out.content);
+    defer tool_syntax.freeParsedCalls(out.calls);
+    try testing.expectEqualStrings("secret plan", out.reasoning);
+    try testing.expectEqualStrings("Part 1.\nPart 2.", out.content);
+
+    // Same prefix coalescing for Gemma `<|channel>` + `thought` in `.text` reading.
+    const ch_out = try driveN391Stream(a, .{
+        .reading = .text,
+        .prompt_opened_think = false,
+        .stop_sequences = &stops,
+    }, &.{ "Part 1.", "\n", "<|channel>", "thought", "plan", "<channel|>", "Part 2." }, &stops);
+    defer a.free(ch_out.reasoning);
+    defer a.free(ch_out.content);
+    defer tool_syntax.freeParsedCalls(ch_out.calls);
+    try testing.expectEqualStrings("plan", ch_out.reasoning);
+    try testing.expectEqualStrings("Part 1.\nPart 2.", ch_out.content);
+}
+
+test "N391-03C: gated stepGatedLive does not duplicate suffix on <channel|> inside <think>" {
+    const a = testing.allocator;
+    const out = try driveN391Stream(a, .{
+        .reading = .text,
+        .prompt_opened_think = true,
+        .has_tools = true,
+        .tools_json = n391_test_tools,
+    }, &.{ "<think>", " ", "<|channel>", "hello", "<|channel>thought\n", "<channel|>", "world" }, &.{});
+    defer a.free(out.reasoning);
+    defer a.free(out.content);
+    defer tool_syntax.freeParsedCalls(out.calls);
+    try testing.expect(std.mem.indexOf(u8, out.reasoning, "thought>thought") == null);
+    try testing.expectEqualStrings("<|channel>hello<|channel>thought\n<channel|>world", out.reasoning);
+    try testing.expectEqualStrings("", out.content);
+}
+
+test "N391-04A: settleGated preserves cross-dialect <tool_write> after prose containing braces" {
+    const a = testing.allocator;
+    const out = try driveN391Stream(a, .{
+        .reading = .dsml,
+        .prompt_opened_think = false,
+        .has_tools = true,
+        .tools_json = n391_test_tools,
+        .dialect = .dsml,
+    }, &.{ "I will update {config} now.\n", "<tool_write>{\"path\":\"a.txt\",\"content\":\"hi\"}</tool_write>" }, &.{});
+    defer a.free(out.reasoning);
+    defer a.free(out.content);
+    defer tool_syntax.freeParsedCalls(out.calls);
+    try testing.expectEqual(@as(usize, 1), out.calls.len);
+    try testing.expectEqualStrings("write", out.calls[0].name);
+    try testing.expectEqualStrings("I will update {config} now.", out.content);
+}
+
+test "N391-04B: bareJsonPrefixHold trims leading indentation on fenced bare-JSON call" {
+    const a = testing.allocator;
+    const out = try driveN391Stream(a, .{
+        .reading = .text,
+        .prompt_opened_think = false,
+        .has_tools = true,
+        .tools_json = n391_test_tools,
+    }, &.{ "  ```json\n", "{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}\n```" }, &.{});
+    defer a.free(out.reasoning);
+    defer a.free(out.content);
+    defer tool_syntax.freeParsedCalls(out.calls);
+    try testing.expectEqual(@as(usize, 1), out.calls.len);
+    try testing.expectEqualStrings("bash", out.calls[0].name);
+    try testing.expectEqualStrings("", out.content);
+}
+
+test "N391-04C: ToolHoldScan advances brace scan past closed thought for trailing bare-JSON call" {
+    const a = testing.allocator;
+    // Single chunk and split across `</think>`.
+    for ([_][]const []const u8{
+        &.{"<think>Check {foo: 1}</think>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}"},
+        &.{ "<think>Check {foo: 1}", "</think>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}" },
+    }) |chunks| {
+        const out = try driveN391Stream(a, .{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .has_tools = true,
+            .tools_json = n391_test_tools,
+        }, chunks, &.{});
+        defer a.free(out.reasoning);
+        defer a.free(out.content);
+        defer tool_syntax.freeParsedCalls(out.calls);
+        try testing.expectEqual(@as(usize, 1), out.calls.len);
+        try testing.expectEqualStrings("bash", out.calls[0].name);
+        try testing.expectEqualStrings("Check {foo: 1}", out.reasoning);
+        try testing.expectEqualStrings("", out.content);
+    }
+}
+
+test "N391-04D: BareJsonCandidate and settleGated preserve schema-inferred bare-args call in streaming" {
+    const a = testing.allocator;
+    const out = try driveN391Stream(a, .{
+        .reading = .text,
+        .prompt_opened_think = false,
+        .has_tools = true,
+        .tools_json = n391_test_tools,
+    }, &.{ "```json\n", "{\"command\":", "\"ls -la\"}\n```" }, &.{});
+    defer a.free(out.reasoning);
+    defer a.free(out.content);
+    defer tool_syntax.freeParsedCalls(out.calls);
+    try testing.expectEqual(@as(usize, 1), out.calls.len);
+    try testing.expectEqualStrings("bash", out.calls[0].name);
+    try testing.expectEqualStrings("", out.content);
+}
+
+test "N391-05: gated .split_think preserves open inline code span from delivered tail" {
+    const a = testing.allocator;
+    const out = try driveN391Stream(a, .{
+        .reading = .text,
+        .prompt_opened_think = false,
+        .has_tools = true,
+        .tools_json = n391_test_tools,
+    }, &.{ "<think>plan</think>Use `", "<think>` to think." }, &.{});
+    defer a.free(out.reasoning);
+    defer a.free(out.content);
+    defer tool_syntax.freeParsedCalls(out.calls);
+    try testing.expectEqualStrings("plan", out.reasoning);
+    try testing.expectEqualStrings("Use `<think>` to think.", out.content);
+}
+
+test "N391-06: firstOutsideCalls and closedThoughtMarkupStart stay linear in reply_tags.work" {
+    const a = testing.allocator;
+    // 6A: 500 unclosed `<tool_call>{` mentions inside `<think>...</think>`.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "<think>");
+        for (0..500) |_| try buf.appendSlice(a, "a <tool_call>{ ");
+        try buf.appendSlice(a, "</think>done");
+        reply_tags.work = 0;
+        const split = think_tags.splitThinkBlock(.text, buf.items, true, false);
+        try testing.expectEqualStrings("done", split.content);
+        try testing.expect(reply_tags.work <= buf.items.len * 64);
+    }
+    // 6B: 400 repeated `<tool_calls:opensource>` openers in `closedThoughtMarkupStart`.
+    {
+        const lead = reply_tags.Reading.call_token.lead();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        for (0..400) |_| {
+            try buf.appendSlice(a, lead);
+            try buf.appendSlice(a, "<tool_calls:opensource> ");
+        }
+        try buf.appendSlice(a, "</tool_calls:opensource>");
+        reply_tags.work = 0;
+        const cut = tool_reading.closedThoughtMarkupStart(.call_token, buf.items);
+        try testing.expectEqual(@as(?usize, null), cut);
+        try testing.expect(reply_tags.work <= buf.items.len * 64);
+    }
+}
+
+test "N391-07A: split orphan </think> and <channel|> closers are stripped on gated and ungated streams" {
+    const a = testing.allocator;
+    for ([_]bool{ true, false }) |has_tools| {
+        const out = try driveN391Stream(a, .{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .has_tools = has_tools,
+            .tools_json = if (has_tools) n391_test_tools else null,
+        }, &.{ "Hello ", "</th", "ink> world" }, &.{});
+        defer a.free(out.reasoning);
+        defer a.free(out.content);
+        defer tool_syntax.freeParsedCalls(out.calls);
+        try testing.expectEqualStrings("Hello  world", out.content);
+
+        const ch_out = try driveN391Stream(a, .{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .has_tools = has_tools,
+            .tools_json = if (has_tools) n391_test_tools else null,
+        }, &.{ "Hello ", "<cha", "nnel|> world" }, &.{});
+        defer a.free(ch_out.reasoning);
+        defer a.free(ch_out.content);
+        defer tool_syntax.freeParsedCalls(ch_out.calls);
+        try testing.expectEqualStrings("Hello  world", ch_out.content);
+    }
+}
+
+test "N391-07B: ungated stream opens <|channel>thought after stray backtick matching batch" {
+    const a = testing.allocator;
+    const out = try driveN391Stream(a, .{
+        .reading = .text,
+        .prompt_opened_think = false,
+        .has_tools = false,
+    }, &.{ "`` ", "<|channel>", "thought", "secret", "<channel|>", "answer" }, &.{});
+    defer a.free(out.reasoning);
+    defer a.free(out.content);
+    defer tool_syntax.freeParsedCalls(out.calls);
+    try testing.expectEqualStrings("secret", out.reasoning);
+    try testing.expectEqualStrings("``\nanswer", out.content);
+}
+
+test "N391-08: split 4-backtick run does not create phantom inline code span on gated stream" {
+    const a = testing.allocator;
+    const out = try driveN391Stream(a, .{
+        .reading = .text,
+        .prompt_opened_think = false,
+        .has_tools = true,
+        .tools_json = n391_test_tools,
+    }, &.{ "a ```", "`<think>secret</think> and `code`" }, &.{});
+    defer a.free(out.reasoning);
+    defer a.free(out.content);
+    defer tool_syntax.freeParsedCalls(out.calls);
+    try testing.expectEqualStrings("secret", out.reasoning);
+    try testing.expectEqualStrings("a ````\nand `code`", out.content);
+}

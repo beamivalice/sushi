@@ -28,6 +28,9 @@ pub const ParsedToolCall = struct {
     /// capture 2026-07-13). Explicit tag-format calls keep flowing even with
     /// unknown names — "tool not found" is feedback the model corrects from.
     inferred: bool = false,
+    /// True ONLY when the call came from untagged bare JSON (`appendBareJsonCalls` or
+    /// `inferBareJsonToolCalls`), distinct from cross-dialect tagged calls that also set `inferred`.
+    bare_json: bool = false,
 };
 
 pub fn freeParsedCalls(calls: []ParsedToolCall) void {

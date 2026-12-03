@@ -76,6 +76,7 @@ pub const ReplyStream = struct {
     skipped_think_open: bool = false,
     thought_shipped: bool = false,
     channel_armed: bool = false,
+    thought_style: think_tags.ThoughtStyle = .any,
 
     delivery: ?rp_mod.Delivery = null,
     content: think_tags.ContentStream,
@@ -125,7 +126,7 @@ pub const ReplyStream = struct {
             .content = .{ .reading = cfg.reading, .mark = .{ .on = !gated }, .opens_thoughts = !gated },
             .thought_mark = .{ .on = !gated },
             .think_scan = .{ .reading = cfg.reading },
-            .tool_scan = .{ .reading = cfg.reading },
+            .tool_scan = .{ .reading = cfg.reading, .tools_json = cfg.tools_json },
             .thought_scan = .{ .think = .{ .reading = cfg.reading } },
         };
     }
@@ -339,10 +340,11 @@ pub const ReplyStream = struct {
 
         if (settled.reply) |tool_reply| {
             // Defense-in-depth anti-double-emit lock: bytes already flushed to the wire as prose
-            // can never retroactively re-emit as an inferred bare-JSON tool call.
-            var all_inferred = tool_reply.calls.len > 0;
-            for (tool_reply.calls) |tc| all_inferred = all_inferred and tc.inferred;
-            if (all_inferred and think_tags.leakedToolMarkupStart(self.cfg.reading, self.text_buf.items) == null) {
+            // can never retroactively re-emit as an untagged bare-JSON tool call.
+            // Check `tc.bare_json` (not `tc.inferred`, which is also set on cross-dialect tagged calls like `<tool_write>`).
+            var all_bare_json = tool_reply.calls.len > 0;
+            for (tool_reply.calls) |tc| all_bare_json = all_bare_json and tc.bare_json;
+            if (all_bare_json and think_tags.leakedToolMarkupStart(self.cfg.reading, self.text_buf.items) == null) {
                 if (tool_reading.bareJsonCallStart(self.text_buf.items)) |start| {
                     if (start < self.text_delivered) {
                         tool_reply.deinit(allocator);
@@ -546,10 +548,13 @@ pub const ReplyStream = struct {
                     try self.emitContentDeliver(allocator, split.content);
                     self.content.endPart();
                 }
+                var pad_buf: [8]u8 = undefined;
+                var tail_pad: []const u8 = "";
                 if (tail.len > 0) {
                     const tail_stripped = try think_tags.stripLeadingOrphanClosers(self.cfg.reading, allocator, tail);
                     defer if (tail_stripped) |ts_buf| allocator.free(ts_buf);
                     const tail_clean = think_tags.trimLeakedToolMarkup(self.cfg.reading, tail_stripped orelse tail);
+                    tail_pad = think_tags.openCodeSpanSeed(self.cfg.reading, tail_clean, &pad_buf);
                     try self.emitContentDeliver(allocator, tail_clean);
                 }
 
@@ -561,6 +566,19 @@ pub const ReplyStream = struct {
                 self.think_scan.reset();
                 self.tool_scan.reset();
                 self.thought_scan.reset();
+                if (tail_pad.len > 0) {
+                    try self.text_buf.appendSlice(allocator, tail_pad);
+                    self.text_delivered = tail_pad.len;
+                    self.buf_preamble_emitted = tail_pad.len;
+                    self.think_scan.span.feed(tail_pad);
+                    self.think_scan.span_open = self.think_scan.span.open;
+                    self.think_scan.checked_upto = tail_pad.len;
+                    self.tool_scan.checked = tail_pad.len;
+                    self.tool_scan.brace_scan = tail_pad.len;
+                    self.tool_scan.tool_from = tail_pad.len;
+                    self.tool_scan.func_from = tail_pad.len;
+                    self.tool_scan.invoke_from = tail_pad.len;
+                }
                 self.think_closed = true;
                 self.buf_think_closed = true;
             },
@@ -609,14 +627,17 @@ pub const ReplyStream = struct {
 
         if (!self.in_think_block) {
             if (token_text.len > 0) try self.content.arrive(allocator, token_text);
+            if (reply_over) try self.content.flushPartial(allocator);
             while (try self.content.ready(allocator, self.channel_armed, reply_over)) |r| switch (r) {
                 .opens => |opener| {
+                    try self.content.flushPartial(allocator);
                     const part_tail = try self.content.finish(allocator, true);
                     try self.emitContentRaw(allocator, part_tail);
                     self.content.endPart();
                     self.channel_armed = false;
                     self.in_think_block = true;
                     self.skipped_think_open = false;
+                    self.thought_style = if (std.mem.eql(u8, opener, "<|channel>thought")) .channel else .think;
                     self.pending_open_tokens = 0;
                     try self.think_buf.appendSlice(allocator, opener);
                     const rest = self.content.takeWaiting();
@@ -648,6 +669,7 @@ pub const ReplyStream = struct {
                 while (skip < self.think_buf.items.len and self.think_buf.items[skip] == '\n') skip += 1;
                 self.consumeThinkPrefix(skip);
                 self.skipped_think_open = true;
+                self.thought_style = .think;
                 stripped_opener = true;
                 opener_only_token = self.think_buf.items.len == 0;
             } else if (self.cfg.reading.readsChannel() and self.think_buf.items.len >= 17 and std.mem.startsWith(u8, self.think_buf.items, "<|channel>thought")) {
@@ -655,6 +677,7 @@ pub const ReplyStream = struct {
                 while (skip < self.think_buf.items.len and self.think_buf.items[skip] == '\n') skip += 1;
                 self.consumeThinkPrefix(skip);
                 self.skipped_think_open = true;
+                self.thought_style = .channel;
                 stripped_opener = true;
                 opener_only_token = self.think_buf.items.len == 0;
             } else if (!reply_over and self.cfg.reading.readsChannel() and self.think_buf.items.len < 17 and std.mem.startsWith(u8, "<|channel>thought", self.think_buf.items)) {
@@ -685,7 +708,7 @@ pub const ReplyStream = struct {
             }
         }
 
-        if (self.thought_mark.thoughtClose(self.cfg.reading, self.think_buf.items, reply_over)) |m| {
+        if (self.thought_mark.thoughtClose(self.cfg.reading, self.think_buf.items, reply_over, self.thought_style)) |m| {
             const closed = think_tags.closedThoughtDelta(self.think_buf.items[0..m.pos], self.thought_shipped);
             const last = closed[0..self.thought_mark.closedThought(self.cfg.reading, closed)];
             self.thought_shipped = false;
@@ -718,10 +741,12 @@ pub const ReplyStream = struct {
                 try self.think_buf.appendSlice(allocator, nt);
                 self.in_think_block = true;
                 self.skipped_think_open = false;
+                self.thought_style = if (std.mem.startsWith(u8, nt, "<|channel>thought")) .channel else .think;
                 self.pending_open_tokens = 0;
             } else {
                 self.think_buf.clearRetainingCapacity();
                 self.in_think_block = false;
+                self.thought_style = .any;
             }
         } else if (self.skipped_think_open) {
             const flush = think_tags.openThoughtFlush(self.cfg.reading, self.think_buf.items, self.thought_shipped);
@@ -2113,9 +2138,8 @@ test "reply_stream Rule 3 (M-54): reversed-key 10 KiB bare JSON buffers cleanly 
         try testing.expectEqualStrings("tool_calls", gs.finish_reason);
     }
 
-    // 2. Defense-in-depth anti-double-emit lock: `{"command":"ls"}` matches `inferBareJsonToolCalls` for `Bash`,
-    //    but streaming rejected `"command"` and already flushed the JSON bytes as prose (`bareJsonCallStart < text_delivered`).
-    //    `settleGated` MUST discard `settled.reply` so flushed bytes never retroactively re-emit as a tool call.
+    // 2. Leading bare-args JSON (`{"command":"ls"}`) matches declared `Bash` property in `tools_json`:
+    //    streaming holds it identically to batch `inferBareJsonToolCalls` instead of flushing as prose.
     {
         var rs = ReplyStream.init(.{
             .reading = .text,
@@ -2134,6 +2158,37 @@ test "reply_stream Rule 3 (M-54): reversed-key 10 KiB bare JSON buffers cleanly 
                 else => {},
             };
         }
+        try testing.expectEqual(@as(usize, 0), rs.text_delivered);
+        var gs = try rs.settleGated(a, null, null, "stop", null);
+        defer gs.deinit(a);
+        const tool_reply = gs.settled.?.reply orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 1), tool_reply.calls.len);
+        try testing.expectEqualStrings("Bash", tool_reply.calls[0].name);
+        try testing.expectEqualStrings("tool_calls", gs.finish_reason);
+        try testing.expectEqualStrings("", streamed_content.items);
+    }
+
+    // 3. Defense-in-depth anti-double-emit lock: when earlier prose `{x}` caused `ToolHoldScan` to flush
+    //    both the prose and a later bare-JSON call (`bareJsonCallStart < text_delivered`), `settleGated`
+    //    MUST discard `settled.reply` so already-flushed bytes never retroactively re-emit as a tool call.
+    {
+        var rs = ReplyStream.init(.{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .enable_thinking = false,
+            .has_tools = true,
+            .tools_json = tools,
+        });
+        defer rs.deinit(a);
+
+        var streamed_content: std.ArrayList(u8) = .empty;
+        defer streamed_content.deinit(a);
+        for ([_][]const u8{ "Note {x}.\n", "{\"name\":\"Bash\",\"arguments\":{\"command\":\"ls\"}}" }) |tok| {
+            for (try rs.pushChunk(a, null, tok, false)) |ev| switch (ev) {
+                .content_delta => |d| try streamed_content.appendSlice(a, d),
+                else => {},
+            };
+        }
         try testing.expect(rs.text_delivered > 0);
         var gs = try rs.settleGated(a, null, null, "stop", null);
         defer gs.deinit(a);
@@ -2143,7 +2198,7 @@ test "reply_stream Rule 3 (M-54): reversed-key 10 KiB bare JSON buffers cleanly 
         };
         try testing.expect(gs.settled.?.reply == null);
         try testing.expectEqualStrings("stop", gs.finish_reason);
-        try testing.expectEqualStrings("{\"command\":\"ls\"}", streamed_content.items);
+        try testing.expectEqualStrings("Note {x}.\n{\"name\":\"Bash\",\"arguments\":{\"command\":\"ls\"}}", streamed_content.items);
     }
 }
 

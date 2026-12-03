@@ -209,6 +209,8 @@ pub const Scan = struct {
     lt: Next = .{ .needle = "<" },
     gt: Next = .{ .needle = ">" },
     closers: [closer_spellings.len]Next,
+    opensource_container_close: Next = .{ .needle = "</tool_calls:opensource>" },
+    arg_value: Next = .{ .needle = "<arg_value" },
     parameter_eq: Next = .{ .needle = "<parameter=" },
     call_tag: Next = .{ .needle = "<tool_call" },
     dsml_invoke: Next = .{ .needle = "<｜DSML｜invoke" },
@@ -582,20 +584,21 @@ pub fn firstOutsideCalls(text: []const u8, from: usize, model_ended: bool, tags:
     var i = from;
     var q = from;
     var scan = Scan.init(tags.reading);
+    var thought_open = ThoughtOpenCursor.init(tags.reading, tags.opened);
     while (tags.find(tag, text, i)) |m| {
         while (true) {
             const c = nextCall(text, q, model_ended, &scan) orelse return m;
             if (c.start >= m.pos) return m;
             const end = c.end orelse {
                 // A thought's own text may mention an opener; a call cut outside any thought holds every tag after it.
-                if (!thoughtOpenAt(tags.reading, tags.opened, text, c.start)) return null;
+                if (!thought_open.isOpenAt(text, c.start)) return null;
                 q = c.start + c.open_len;
                 continue;
             };
             if (end > m.pos) {
                 // Where think tags are tokens the parse decides inside a thought: a call that opens in one ends before
                 // its close or is the thought's text, so an opener the thought mentions never takes the close.
-                if (tags.reading != .text and thoughtOpenAt(tags.reading, tags.opened, text, c.start)) {
+                if (tags.reading != .text and thought_open.isOpenAt(text, c.start)) {
                     q = c.start + c.open_len;
                     continue;
                 }
@@ -609,29 +612,55 @@ pub fn firstOutsideCalls(text: []const u8, from: usize, model_ended: bool, tags:
     return null;
 }
 
-/// Whether a thought has opened and not closed by `at`, by the tags alone; `opened`: the text starts inside one.
-fn thoughtOpenAt(reading: reply_tags.Reading, opened: bool, text: []const u8, at: usize) bool {
-    // In `.text`, include the rest of `at`'s line so inline code spans closing after `at` still quote earlier tags.
-    const scope = if (reading == .text) text[0 .. std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len] else text[0..at];
-    var tags: reply_tags.Tags = .{ .reading = reading };
-    var open: ?usize = null;
-    var close: ?usize = null;
-    inline for (.{ .{ reply_tags.Tag.think_open, reply_tags.Tag.think_close }, .{ reply_tags.Tag.channel_thought, reply_tags.Tag.channel_close } }) |kind| {
-        var p: usize = 0;
-        while (tags.find(kind[0], scope, p)) |t| : (p = t.pos + t.len) {
-            if (t.pos >= at) break;
-            open = @max(open orelse 0, t.pos);
-        }
-        p = 0;
-        while (tags.find(kind[1], scope, p)) |t| : (p = t.pos + t.len) {
-            if (t.pos >= at) break;
-            close = @max(close orelse 0, t.pos);
-        }
+/// Monotonic forward cursor answering whether a thought has opened and not closed by rising `at` positions,
+/// by the tags alone (`opened`: the text starts inside one). Keeps open/close `Tags` separate so `Spans`
+/// never rewinds across alternating lookaheads, guaranteeing O(N) total work across all openers in a text.
+const ThoughtOpenCursor = struct {
+    reading: reply_tags.Reading,
+    opened: bool,
+    open_tags: reply_tags.Tags,
+    close_tags: reply_tags.Tags,
+    open: ?usize = null,
+    close: ?usize = null,
+    pos: [4]usize = .{ 0, 0, 0, 0 },
+    peek: [4]?reply_tags.TagAt = .{ null, null, null, null },
+    peeked: [4]bool = .{ false, false, false, false },
+
+    fn init(reading: reply_tags.Reading, opened: bool) ThoughtOpenCursor {
+        return .{
+            .reading = reading,
+            .opened = opened,
+            .open_tags = .{ .reading = reading },
+            .close_tags = .{ .reading = reading },
+        };
     }
-    // Only where think tags are tokens: as text, a close a call's value spells could not be told from the thought's.
-    const o = open orelse return opened and reading != .text and close == null;
-    return close == null or close.? < o;
-}
+
+    fn isOpenAt(self: *ThoughtOpenCursor, text: []const u8, at: usize) bool {
+        const kinds = [_]reply_tags.Tag{ .think_open, .think_close, .channel_thought, .channel_close };
+        inline for (kinds, 0..) |kind, idx| {
+            const is_open = kind == .think_open or kind == .channel_thought;
+            const t_tags = if (is_open) &self.open_tags else &self.close_tags;
+            while (true) {
+                if (!self.peeked[idx]) {
+                    self.peek[idx] = t_tags.find(kind, text, self.pos[idx]);
+                    self.peeked[idx] = true;
+                }
+                const t = self.peek[idx] orelse break;
+                if (t.pos >= at) break;
+                if (is_open) {
+                    self.open = @max(self.open orelse 0, t.pos);
+                } else {
+                    self.close = @max(self.close orelse 0, t.pos);
+                }
+                self.pos[idx] = t.pos + t.len;
+                self.peeked[idx] = false;
+            }
+        }
+        // Only where think tags are tokens: as text, a close a call's value spells could not be told from the thought's.
+        const o = self.open orelse return self.opened and self.reading != .text and self.close == null;
+        return self.close == null or self.close.? < o;
+    }
+};
 
 /// Where the thought the text starts with ends (just past its close): a close before any opener is the template-opened
 /// thought's.
@@ -769,9 +798,56 @@ fn markupScanIn(reading: reply_tags.Reading, text: []const u8, complete: bool) M
         }
     }
 
+    // XML-element-TAG form (`<tool_write>{...}</tool_write>`, `<tool_read><path>...</path></tool_read>`):
+    // recognized in `markupScanIn` so cross-dialect `<tool_NAME>` calls are cleanly trimmed from visible content.
+    {
+        var spans: Spans = .{};
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, text, from, "<tool_")) |p| : (from = p + "<tool_".len) {
+            if (best_cut) |c| if (p >= c) break;
+            if (!isXmlElementToolTagAt(text, p)) continue;
+            switch (spans.read(text, p, complete)) {
+                .outside => {
+                    best_cut = p;
+                    break;
+                },
+                .inside => {},
+                .unresolved => {
+                    if (best_wait == null or p < best_wait.?) best_wait = p;
+                    break;
+                },
+            }
+        }
+    }
+
     if (best_wait) |w| if (best_cut == null or w < best_cut.?) return .{ .wait = w };
     if (best_cut) |c| return .{ .cut = c };
     return .none;
+}
+
+const xml_tag_reserved_names = [_][]const u8{
+    "output", "outputs", "result",  "results",  "response", "responses", "error", "errors", "name",
+    "call",   "calls",   "request", "requests",
+};
+
+fn isXmlElementToolTagAt(text: []const u8, at: usize) bool {
+    const slice = text[at..];
+    const name_start = "<tool_".len;
+    if (slice.len <= name_start) return false;
+    var name_end = name_start;
+    while (name_end < slice.len and (std.ascii.isAlphanumeric(slice[name_end]) or slice[name_end] == '_')) : (name_end += 1) {}
+    if (name_end == name_start or name_end >= slice.len or slice[name_end] != '>') return false;
+    const tool_name = slice[name_start..name_end];
+    for (xml_tag_reserved_names) |reserved| {
+        if (std.ascii.eqlIgnoreCase(tool_name, reserved)) return false;
+    }
+    var close_buf: [72]u8 = undefined;
+    if (tool_name.len + "</tool_>".len > close_buf.len) return false;
+    const close_tag = std.fmt.bufPrint(&close_buf, "</tool_{s}>", .{tool_name}) catch return false;
+    const body_start = name_end + 1;
+    const close_rel = std.mem.indexOf(u8, slice[body_start..], close_tag) orelse return false;
+    const trimmed = std.mem.trim(u8, slice[body_start .. body_start + close_rel], " \t\n\r");
+    return trimmed.len > 0 and (trimmed[0] == '{' or trimmed[0] == '<');
 }
 
 fn isOwnOpener(reading: reply_tags.Reading, o: Opener) bool {
@@ -793,14 +869,22 @@ fn isThoughtContainer(text: []const u8, o: Opener) bool {
 }
 
 /// First `</tool_calls:opensource>` outside any argument value after the wrapper at `at`.
-fn opensourceContainerEnd(reading: reply_tags.Reading, text: []const u8, at: usize) ?usize {
+/// Uses `scan`'s forward-cached `Next` cursors so repeated `<tool_calls:opensource>` openers stay O(N).
+fn opensourceContainerEnd(reading: reply_tags.Reading, text: []const u8, at: usize, scan: *Scan) ?usize {
     const closer = "</tool_calls:opensource>";
-    var p = at + "<tool_calls:opensource>".len;
+    const after_open = at + "<tool_calls:opensource>".len;
+    var p = after_open;
     var inside_until: usize = 0;
-    while (std.mem.indexOfPos(u8, text, p, closer)) |c| {
-        charge(c -| p);
+    const body = std.mem.trimStart(u8, text[after_open..], " \t\r\n");
+    const may_have_json_or_fn = std.mem.startsWith(u8, body, "{") or std.mem.startsWith(u8, body, "<function=");
+    while (scan.opensource_container_close.find(text, p)) |c| {
         p = c + 1;
         if (c >= inside_until) {
+            const need_value_check = may_have_json_or_fn or blk: {
+                const av = scan.arg_value.findBefore(text, after_open, c) orelse break :blk false;
+                break :blk av < c;
+            };
+            if (!need_value_check) return c + closer.len;
             inside_until = tool_syntax.closerValueEnd(reading, .wrapper, text, at, c) orelse return c + closer.len;
             charge(@min(inside_until, text.len) -| c);
         }
@@ -859,7 +943,7 @@ pub fn closedThoughtMarkupStart(reading: reply_tags.Reading, thought: []const u8
         if (isThoughtContainer(thought, o)) {
             if (isOwnOpener(reading, o)) {
                 if (isOpensourceContainer(thought, o)) {
-                    if (opensourceContainerEnd(reading, thought, o.at)) |e_at| {
+                    if (opensourceContainerEnd(reading, thought, o.at, &scan)) |e_at| {
                         switch (scanContainerForOwnCall(reading, o.family, thought[o.at + o.len .. e_at])) {
                             .found => return o.at - o.lead,
                             .none => {
@@ -926,11 +1010,102 @@ fn isJsonWs(c: u8) bool {
 fn bareJsonPrefixHold(buf: []const u8) BareJsonVerdict {
     const tail = std.mem.trimEnd(u8, buf[buf.len -| 64..], " \t\r\n");
     if (std.mem.endsWith(u8, tail, "[")) return .wait;
-    const line = tail[if (std.mem.lastIndexOfScalar(u8, tail, '\n')) |nl| nl + 1 else 0..];
+    const raw_line = tail[if (std.mem.lastIndexOfScalar(u8, tail, '\n')) |nl| nl + 1 else 0..];
+    const line = std.mem.trimStart(u8, raw_line, " \t");
     var ticks: usize = 0;
     while (ticks < line.len and line[ticks] == '`') ticks += 1;
     if (ticks > 0 and (ticks == line.len or (ticks >= 3 and std.mem.indexOfAny(u8, line[ticks..], " \t`") == null))) return .wait;
     return .none;
+}
+
+/// Zero-allocation scan over OpenAI-shape `tools_json` checking whether `key` equals (or prefixes, when
+/// `prefix_only`) any declared parameter property name under `"properties": { ... }`.
+fn declaredToolPropMatch(tools_json: []const u8, key: []const u8, prefix_only: bool) bool {
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, tools_json, pos, "\"properties\"")) |p| {
+        var i = p + "\"properties\"".len;
+        while (i < tools_json.len and isJsonWs(tools_json[i])) i += 1;
+        if (i >= tools_json.len or tools_json[i] != ':') {
+            pos = i;
+            continue;
+        }
+        i += 1;
+        while (i < tools_json.len and isJsonWs(tools_json[i])) i += 1;
+        if (i >= tools_json.len or tools_json[i] != '{') {
+            pos = i;
+            continue;
+        }
+        i += 1;
+        while (i < tools_json.len) {
+            while (i < tools_json.len and (isJsonWs(tools_json[i]) or tools_json[i] == ',')) i += 1;
+            if (i >= tools_json.len or tools_json[i] == '}') {
+                if (i < tools_json.len) i += 1;
+                break;
+            }
+            if (tools_json[i] != '"') break;
+            i += 1;
+            const ks = i;
+            var has_esc = false;
+            while (i < tools_json.len) : (i += 1) {
+                if (tools_json[i] == '\\') {
+                    has_esc = true;
+                    i += 1;
+                    if (i >= tools_json.len) break;
+                } else if (tools_json[i] == '"') {
+                    break;
+                }
+            }
+            if (i >= tools_json.len) break;
+            const prop = tools_json[ks..i];
+            i += 1;
+            if (!has_esc) {
+                if (prefix_only) {
+                    if (key.len <= prop.len and std.mem.startsWith(u8, prop, key)) return true;
+                } else {
+                    if (std.mem.eql(u8, prop, key)) return true;
+                }
+            }
+            while (i < tools_json.len and isJsonWs(tools_json[i])) i += 1;
+            if (i >= tools_json.len or tools_json[i] != ':') break;
+            i += 1;
+            while (i < tools_json.len and isJsonWs(tools_json[i])) i += 1;
+            if (i >= tools_json.len) break;
+            // Skip one JSON value so nested `"properties"` or keys inside the property schema aren't misread.
+            if (tools_json[i] == '{' or tools_json[i] == '[') {
+                var depth: usize = 1;
+                var in_str = false;
+                var esc = false;
+                i += 1;
+                while (i < tools_json.len and depth > 0) : (i += 1) {
+                    const ch = tools_json[i];
+                    if (esc) {
+                        esc = false;
+                    } else if (in_str) {
+                        if (ch == '\\') esc = true else if (ch == '"') in_str = false;
+                    } else switch (ch) {
+                        '"' => in_str = true,
+                        '{', '[' => depth += 1,
+                        '}', ']' => depth -= 1,
+                        else => {},
+                    }
+                }
+            } else if (tools_json[i] == '"') {
+                i += 1;
+                while (i < tools_json.len) : (i += 1) {
+                    if (tools_json[i] == '\\') {
+                        i += 1;
+                    } else if (tools_json[i] == '"') {
+                        i += 1;
+                        break;
+                    }
+                }
+            } else {
+                while (i < tools_json.len and tools_json[i] != ',' and tools_json[i] != '}' and !isJsonWs(tools_json[i])) i += 1;
+            }
+        }
+        pos = i;
+    }
+    return false;
 }
 
 /// Shared incremental bare-JSON tool-call candidate scanner at L2 (`tool_reading.zig`).
@@ -965,7 +1140,7 @@ pub const BareJsonCandidate = struct {
     cursor: usize = 0,
     state: State = .expect_open,
     verdict: BareJsonVerdict = .wait,
-    key_buf: [16]u8 = undefined,
+    key_buf: [64]u8 = undefined,
     key_len: u8 = 0,
     key_is_name: bool = false,
     seen_payload_key: bool = false,
@@ -978,9 +1153,12 @@ pub const BareJsonCandidate = struct {
         self.* = .{};
     }
 
-    fn keyPrefixAllowed(prefix: []const u8) bool {
+    fn keyPrefixAllowed(prefix: []const u8, leading_tools_json: ?[]const u8) bool {
         for (allow_keys) |k| {
             if (prefix.len <= k.len and std.mem.startsWith(u8, k, prefix)) return true;
+        }
+        if (leading_tools_json) |tj| {
+            if (declaredToolPropMatch(tj, prefix, true)) return true;
         }
         return false;
     }
@@ -994,6 +1172,13 @@ pub const BareJsonCandidate = struct {
     /// When `brace == null`, checks whether the buffer tail holds a leading `[` or
     /// markdown fence line that may precede a bare JSON object.
     pub fn advance(self: *BareJsonCandidate, buf: []const u8, brace: ?usize) BareJsonVerdict {
+        return self.advanceWithTools(buf, brace, null);
+    }
+
+    /// Like `advance`, additionally allowing declared parameter keys from `leading_tools_json`
+    /// when `{` leads the visible content so Gemma 4 bare-args calls (`inferBareJsonToolCalls`)
+    /// stay buffered in streaming identically to batch settlement.
+    pub fn advanceWithTools(self: *BareJsonCandidate, buf: []const u8, brace: ?usize, leading_tools_json: ?[]const u8) BareJsonVerdict {
         if (brace == null) {
             if (self.brace != null) self.reset();
             return bareJsonPrefixHold(buf);
@@ -1041,6 +1226,13 @@ pub const BareJsonCandidate = struct {
                             self.state = .expect_colon;
                         } else if (std.mem.eql(u8, key, "id") or std.mem.eql(u8, key, "type")) {
                             self.state = .expect_colon;
+                        } else if (leading_tools_json) |tj| {
+                            if (declaredToolPropMatch(tj, key, false)) {
+                                self.key_is_name = true;
+                                self.state = .expect_colon;
+                            } else {
+                                return self.reject();
+                            }
                         } else {
                             return self.reject();
                         }
@@ -1048,7 +1240,7 @@ pub const BareJsonCandidate = struct {
                         if (self.key_len >= self.key_buf.len) return self.reject();
                         self.key_buf[self.key_len] = c;
                         self.key_len += 1;
-                        if (!keyPrefixAllowed(self.key_buf[0..self.key_len])) return self.reject();
+                        if (!keyPrefixAllowed(self.key_buf[0..self.key_len], leading_tools_json)) return self.reject();
                     }
                 },
                 .expect_colon => {
