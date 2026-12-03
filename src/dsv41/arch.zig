@@ -351,7 +351,7 @@ pub fn warmup(xfm: Model) !void {
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
     const m = xfm.arch_state.dsv41.model orelse return error.Dsv41NoModel;
     if (!m.onEngine() or m.plans != null or m.recorded != null) return;
-    const reach: usize = bills_ledger.planReach(&xfm.config);
+    const reach: usize = bills_ledger.recordReach(&xfm.config);
     const joined: usize = if (m.serves_rows) m.servedJoinedRows() else 0;
     const masks: dsv41_sample_plan.Masks = .{ .suppress = xfm.suppress_mask };
     const loaded_dsv41_tower: ?*const dsv41_vision.Dsv41Vision = if (loaded_tower) |t|

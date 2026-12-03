@@ -388,7 +388,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const has_tower_weight = tower_ptr != null or (v != null and if (xfm.arch_state.step5.loader_weights) |w| w.get("vision_model.conv1.weight") != null else false);
     if (has_tower_weight != xfm.config.keeps_tower) return error.Step5TowerUnbilled;
     const max_patches: u64 = if (has_tower_weight) media.maxImagePatches(media.preproc(&xfm.config)) else 0;
-    const reach: usize = bills_ledger.planReach(&xfm.config);
+    const reach: usize = bills_ledger.recordReach(&xfm.config);
     const kv = bills_policy.configuredKvQuantFor(&xfm.config);
     const joined = step5_plan.joinedRows(&xfm.config);
     const masks: @import("step5_sample_plan.zig").Masks = .{ .suppress = xfm.suppress_mask };

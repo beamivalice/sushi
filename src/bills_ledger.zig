@@ -32,6 +32,15 @@ pub fn planReach(config: *const model_mod.ModelConfig) u32 {
     return @intCast(@min(@as(u64, cap), @max(@as(u64, manual), @max(warm, two_chunks))));
 }
 
+/// Effective recording reach for Cooler `planRecord` implementations: guarantees room for
+/// `planReach(config)`, the load's served warm (`warmLongestPrompt + WARM_REPLY_TOKENS`), and a
+/// two-chunk prefill (`2 * chunk_cap + 128`) even on small-context fixtures whose `max_pos` is smaller.
+pub fn recordReach(config: *const model_mod.ModelConfig) usize {
+    const chunk_cap: usize = @intCast(chunkBoundsOf(config).max);
+    const warm_reach: usize = @intCast(bills_policy.warmLongestPrompt(config, chunk_cap) +| bills_policy.WARM_REPLY_TOKENS);
+    return @max(@as(usize, planReach(config)), @max(warm_reach, 2 * chunk_cap + 128));
+}
+
 /// Explicit or session-pinned context for a resident-budgeted load:
 /// `--ctx-size`, else `model-settings.json` `ctx_size`, else `pinned_context` (D89). 0 when unpinned.
 pub fn expertStreamingPinnedContext(config: *const model_mod.ModelConfig) u32 {
