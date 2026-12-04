@@ -284,6 +284,15 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   `slice + RMSNorm + transpose + partial RoPE + YaRN mscale` into one pure-SIMD metallib kernel (`HD in {128, 256}`,
   `RD in {32, 64, 128, 256}`, `RD <= HD`) serving both `qwen4_exp` (`idx_hd=128`) and `qwen4_moe` (`idx_hd=256`) on NAX
   and non-NAX.
+- Off-NAX QSA fused block scoring (`src/qwen4/qwen4_qsa_select.zig`, `sushi_qsa_score_simd`, precompiled in
+  `src/qwen4/metallib.zig` with `.fc_int` params `ARM`, `NHVAL`, `KDIMVAL in {128, 256}`) replaces the 4-dispatch FP32
+  `qsaScoreSheetComposed` chain on non-NAX Apple Silicon (M1–M4 / `SUSHI_FORCE_GPU_FAMILY_FALLBACK=1`) while keeping
+  `sushi_qsa_score` untouched on NAX: `ARM == 0` (`S = 1..15` decode/verify) uses 4 simdgroups (1 SG/block, single
+  coalesced `uint2`/`uint4` BF16 `POOL` load into FP32 regs, 0 barriers); `ARM == 1` (`S >= 16` prefill) uses 8
+  simdgroups (`4×2` over `32×64`, 9.0 KiB bank-conflict-free transposed BF16 `ktile[64*72]`, bitwise BF16→FP32 unpack
+  into `simdgroup_float8x8` FP32 MMA, zero TG epilogue scratch). Because `qsaScoreFusedActiveFor` now returns `true`
+  off-NAX after startup probe (`qsaScoreFusedArm` pre-warms all 4 `(ARM, KDIMVAL)` PSOs before Cooler seals), the FP32
+  `score_bank` allocation drops to `0 B/tok` (`-192 MiB/slot` @ 128k for `HD=128`, `-384 MiB/slot` for `HD=256`).
 - Off-NAX QSA prefill gather (`src/qwen4/qwen4_qsa_gather.zig`, `q_len >= 4`, `gqa in 1..16`, `head_dim == 256`, `32 % ratio == 0`)
   pairs `sushi_qsa_tile_union` (64-thread pivot-partitioned 4-way deduplicated merge of up to 4 queries' sorted block lists
   plus per-query partial causal tails into deterministic `U_max`-bounded `unique_blocks`, 4-bit `row_mask`, and `tile_counts`)

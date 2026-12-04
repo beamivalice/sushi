@@ -69,7 +69,9 @@ separate M-RoPE guard.
 
 ## Indexer
 
-- The score sheet is ONE NAX kernel (`sushi_qsa_score`, bit-identical to the stock tf32 chain).
+- The score sheet is ONE fused kernel (`HD in {128, 256}`): `sushi_qsa_score` on NAX (bit-identical to the stock tf32
+  chain) and pure-SIMD `sushi_qsa_score_simd` off-NAX (`simdgroup_float8x8` FP32 MMA for `S >= 16` + warp arm for
+  `S = 1..15`, exact bitwise BF16→FP32 unpack, `qsaScoreBankBytesPerToken == 0` on both NAX and non-NAX Apple GPUs).
 - The prefill gather rides NAX cooperative tensors on its own predicate (`qsaNaxEligible`: G17 + macOS 26.3 + bf16 +
   hd 256 + gqa 12 + q_len ≥ 16; bar = per-element error vs float64 no worse than stock,
   `tests/qsa_nax_precision.py`, never bytes). The packed NAX variant joins the NAX probe.
