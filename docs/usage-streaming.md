@@ -8,8 +8,9 @@ at each context see [README, Memory](../README.md#memory).
 
 | Your Mac | Pick | Also possible |
 |---|---|---|
-| 32 GB | Qwen Sushi-STQ-2bpw, streamed | |
-| 48 GB | Qwen Sushi-STQ-2bpw | Hy4 Sushi-STQ-2.25bpw, streamed |
+| 24 GB | Qwen4-35B-A3B Sushi-STQ-3bpw | |
+| 32 GB | **Qwen4-35B-A3B Sushi-STQ-4bpw** | Qwen3.8 Sushi-STQ-2bpw, streamed |
+| 48 GB | Qwen Sushi-STQ-2bpw | Qwen4-35B-A3B Sushi-STQ-4bpw (1M context); Hy4 Sushi-STQ-2.25bpw, streamed |
 | 64 GB | **Qwen Sushi-STQ-2.75bpw**, Hy4 Sushi-STQ-2.25bpw | Qwen Sushi-STQ-4bpw, streamed: closer to the original model, about half the speed; DeepSeek Sushi-STQ-2.7bpw, streamed ([guide](dsv41-64gb-mac.md)) |
 | 96 GB | Qwen Sushi-STQ-4bpw, GLM Sushi-2bpw, Hy4 Sushi-STQ-4bpw, DeepSeek (streamed) | DeepSeek Sushi-STQ-2.7bpw with `--expert-cache-bias` ([guide](dsv41-64gb-mac.md)) |
 | 128 GB | any pack; Hy4 Sushi-STQ-4bpw, GLM Sushi-2.4bpw, and DeepSeek are the largest | |
@@ -57,6 +58,7 @@ A Mac with Apple silicon shares one pool of memory between the CPU and the GPU. 
 
    | Installed | GPU limit (MB) | user-wire limits (bytes) |
    |---|---:|---:|
+   | 24 GB | 20,000 | 20971520000 |
    | 32 GB | 27,000 | 28311552000 |
    | 48 GB | 43,000 | 45088768000 |
    | 64 GB | 59,000 (higher risks a kernel panic when macOS runs out of memory) | 61865984000 |

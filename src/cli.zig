@@ -3,6 +3,7 @@
 //!
 //!   sushi run qwen3.8-flash-next          # download if missing, serve, drop into a REPL
 //!   sushi pull qwen3.8-flash-next:2.75bpw # download only
+//!   sushi run qwen4-35b-a3b               # Qwen4-35B-A3B (32 GB; :3bpw for 24 GB)
 //!   sushi run hy4-flash                   # Hy4-Flash (96 GB)
 //!   sushi list                            # the Sushi packs for this Mac, and what's on disk
 //!

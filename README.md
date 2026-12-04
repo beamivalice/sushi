@@ -17,6 +17,8 @@ Multi-pass looped reasoning and `LoopCD-Hidden` on DeepSeek-V4.1 & Qwen3.8 STQ p
 * [Qwen3.8-Flash-Next-Sushi-STQ-2bpw](https://huggingface.co/beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw) (requires 48 GB+, or 32 GB [streamed](#streaming), and sushi 1.9.0-dev3 or later; generates on Sushi Cooler, KLD 0.0637, `sushi pull qwen3.8-flash-next:2bpw`)
 * [Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw](https://huggingface.co/beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw) (pack revision 2.0, requires 64 GB+ and sushi 1.5.1 or later; generates on Sushi Cooler by default, `--qwen-mlx-engine` legacy MLX opt-out in `1.x`, `sushi pull qwen3.8-flash-next`)
 * [Qwen3.8-Flash-Next-Sushi-STQ-4bpw](https://huggingface.co/beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw) (requires 96 GB+, or 64 GB [streamed](#streaming), and sushi 1.7.0 or later; generates on Sushi Cooler, KLD 0.0111, `sushi pull qwen3.8-flash-next:4bpw`)
+* [Qwen4-35B-A3B-Sushi-STQ-3bpw](https://huggingface.co/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw) (requires 24 GB+, text and image input; generates on Sushi Cooler, KLD 0.0998, `sushi pull qwen4-35b-a3b:3bpw`)
+* [Qwen4-35B-A3B-Sushi-STQ-4bpw](https://huggingface.co/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw) (requires 32 GB+, text and image input; generates on Sushi Cooler, KLD 0.0499, `sushi pull qwen4-35b-a3b`)
 * [GLM-5.3-Flash-Sushi-2bpw](https://huggingface.co/beamster/GLM-5.3-Flash-Sushi-2bpw) (requires 96 GB+, text, image and video input)
 * [GLM-5.3-Flash-Sushi-2.4bpw](https://huggingface.co/beamster/GLM-5.3-Flash-Sushi-2.4bpw) (requires 128 GB, text, image and video input)
 
@@ -34,6 +36,7 @@ but from 1.5.1 releases do not test, benchmark or tune it. 1.5.0 is the last rel
 * DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw, pack revision 2.0, scores KLD 0.1576 (top-1 agreement 89.13%) on the
   eight-category MLX reading (`75996eda`; 0.1525 on Cooler), down from 0.1843 in revision 1.0 and below oQ2.5e's 0.1717 at 2.96 bits per weight; DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw scores 0.0607 (93.72%) on Cooler
 * Qwen3.8-Flash-Next-Sushi-STQ-4bpw scores KLD 0.0111 (top-1 agreement 96.35%), Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw rev 2.0 scores 0.0250 (94.73%), and Qwen3.8-Flash-Next-Sushi-STQ-2bpw scores 0.0637
+* Qwen4-35B-A3B-Sushi-STQ-4bpw scores KLD 0.0499 (top-1 agreement 93.68%), and Qwen4-35B-A3B-Sushi-STQ-3bpw scores 0.0998 (90.78%)
 * GLM-5.3-Flash-Sushi-2.4bpw scores KLD 0.0742 (top-1 agreement 90.33%)
 * GLM-5.3-Flash-Sushi-2bpw scores KLD 0.1037 (top-1 agreement 88.18%)
 * Hy4-Flash-Sushi-STQ-4bpw scores KLD 0.0194 (top-1 agreement 96.30%) on the eight-category reading, and
@@ -65,6 +68,8 @@ The Qwen rows are at the default f32 GatedDeltaNet state; `--qwen-gdn 16` (bf16)
 | Qwen3.8-Flash-Next-Sushi-STQ-2bpw | 34.9 | 40.0 | 42.9 | 47.9 | 58.1 |
 | Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw | 44.9 | 50.0 | 52.8 | 57.9 | 68.1 |
 | Qwen3.8-Flash-Next-Sushi-STQ-4bpw | 64.8 | 69.9 | 72.8 | 77.8 | 88.0 |
+| Qwen4-35B-A3B-Sushi-STQ-3bpw | 14.7 | · | · | · | 32.1 |
+| Qwen4-35B-A3B-Sushi-STQ-4bpw | 18.4 | · | · | · | 38.2 |
 | GLM-5.3-Flash-Sushi-2bpw | 78.3 | 82.6 | 83.8 | 86.0 | 90.5 |
 | GLM-5.3-Flash-Sushi-2.4bpw | 89.8 | 94.1 | 95.2 | 97.5 | 102.0 |
 | DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw ‡ | 108.0 | 110.0 | 110.3 | 111.0 | 112.5 |
@@ -82,6 +87,8 @@ the largest multiple of 8192 tokens that fits, at 8-bit / 4-bit KV, with 256 MiB
 | Qwen3.8-Flash-Next-Sushi-STQ-2bpw | 200k / 400k | 1M / 1M | 1M / 1M | 1M / 1M |
 | Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw | — | 488k / 824k | 1M / 1M | 1M / 1M |
 | Qwen3.8-Flash-Next-Sushi-STQ-4bpw | — | — | 1M / 1M | 1M / 1M |
+| Qwen4-35B-A3B-Sushi-STQ-3bpw | 1M / 1M | 1M / 1M | 1M / 1M | 1M / 1M |
+| Qwen4-35B-A3B-Sushi-STQ-4bpw | 1M / 1M | 1M / 1M | 1M / 1M | 1M / 1M |
 | GLM-5.3-Flash-Sushi-2bpw | — | — | 696k / — | 1M / — |
 | GLM-5.3-Flash-Sushi-2.4bpw | — | — | — | 1M / — |
 | DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw ‡ | — | — | 1M / — | 1M / — |
@@ -89,8 +96,8 @@ the largest multiple of 8192 tokens that fits, at 8-bit / 4-bit KV, with 256 MiB
 | Hy4-Flash-Sushi-STQ-2.25bpw § | 200k / — | 500k / — | · | · |
 | Hy4-Flash-Sushi-STQ-4bpw § | — | — | 500k / — | 1M / — |
 
-† At `--qwen-gdn 16` (bf16 GatedDeltaNet state), which the 32, 48 and 64 GB launch lines use. The f32 default gives
-less: 192k / 288k at 48 GB, and 480k / 800k (Sushi-STQ-2.75bpw) at 64 GB.
+† At `--qwen-gdn 16` (bf16 GatedDeltaNet state), which the 24 GB Qwen4-35B-A3B and 32, 48 and 64 GB Qwen3.8 launch lines use. The f32 default gives
+less: 192k / 288k at 48 GB, and 480k / 800k (Sushi-STQ-2.75bpw) at 64 GB. On smaller Macs, `Qwen4-35B-A3B-Sushi-STQ-3bpw` fits up to 49.5k tokens in an 18 GiB budget on 24 GB (468k in 24 GiB on 32 GB), and `Qwen4-35B-A3B-Sushi-STQ-4bpw` runs 128k+ on 32 GB.
 
 ‡ DeepSeek-V4.1-Flash streams its routed experts from the SSD on 64, 96 and 128 GB Macs (`2.7bpw` loads resident on 256 GB Macs at up to 1M context). `1.75bpw` runs 1M by default on a 128 GB Mac (108 GiB weights-only default; pass `--memory-budget-gb <n[.d]>` to set a total RAM cap, or legacy weights-only `--ssd-budget-gb 108`) with `sudo sysctl iogpu.wired_limit_mb=125000 vm.global_user_wire_limit=131072000000 vm.user_wire_limit=131072000000` and on a 96 GB Mac (80 GiB weights-only default) with `sudo sysctl iogpu.wired_limit_mb=93000 vm.global_user_wire_limit=97517568000 vm.user_wire_limit=97517568000` ([usage](docs/usage.md#deepseek-launch)). Always raise the two user-wire limits with the GPU limit: without them the system slows down and can become unresponsive.
 

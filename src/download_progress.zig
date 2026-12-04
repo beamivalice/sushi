@@ -221,14 +221,18 @@ test "org listing: only the org's public non-retired Sushi repos, in the API's o
         \\ {"id":"Beamster/mimo-v2.6-flash-sushi-4bpw"},
         \\ {"id":"beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw"},
         \\ {"id":"beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw"},
-        \\ {"id":"beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw"}]
+        \\ {"id":"beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw"},
+        \\ {"id":"beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw"},
+        \\ {"id":"beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw"}]
     , "beamster");
     defer freeOrgPacks(testing.allocator, ids);
-    try testing.expectEqual(@as(usize, 4), ids.len);
+    try testing.expectEqual(@as(usize, 6), ids.len);
     try testing.expectEqualStrings("beamster/New-Pack-Sushi-3bpw", ids[0]);
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw", ids[1]);
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", ids[2]);
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", ids[3]);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", ids[4]);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", ids[5]);
     try testing.expectError(error.InvalidListing, parseOrgPacks(testing.allocator, "{}", "beamster"));
 }
 
@@ -250,6 +254,8 @@ test "downloads: retired catalog filter excludes legacy packs while keeping STQ 
         "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw",
         "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw",
         "beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw",
+        "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw",
+        "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw",
         "beamster/GLM-5.3-Flash-Sushi-2.4bpw",
         "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw",
         "beamster/Hy4-Flash-Sushi-STQ-4bpw",

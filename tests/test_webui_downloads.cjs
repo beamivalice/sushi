@@ -34,7 +34,7 @@ const PACKS = [
   pack('beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw', { name: 'qwen3.8-flash-next', tag: '4bpw', tier_gb: 96, fits: false, installed: true, path: '/m/beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw', launch: "sushi serve --model '/m/q4' --mtp" }),
 ];
 
-function makeServer() {
+function makeServer({ ramGb = 64 } = {}) {
   const calls = [];
   const state = { packs: PACKS.map((p) => ({ ...p })), jobs: [], models: [], catalog: 'ready', updateCheck: true, stopping: false };
   const json = (body, status = 200) => ({ status, contentType: 'application/json', body: JSON.stringify(body) });
@@ -44,7 +44,7 @@ function makeServer() {
     calls.push({ path: p, method: request.method(), body: request.postData() });
     switch (p) {
       case '/v1/models': state.onModels?.(); return route.fulfill(json({ data: state.models }));
-      case '/props': return route.fulfill(json({ settings: { version: '9.9.9', mtp: {}, prefix_cache: {} }, memory: { available_bytes: 5e9, total_bytes: 64 * GiB }, batching: {} }));
+      case '/props': return route.fulfill(json({ settings: { version: '9.9.9', mtp: {}, prefix_cache: {} }, memory: { available_bytes: 5e9, total_bytes: ramGb * GiB }, batching: {} }));
       case '/v1/settings': return route.fulfill(json({ file: '/h/f.json', model_keys: [], applies: 'x', server: { models_dir: { default: '/d', boot_roots: ['/m'], file: null, flag: '', locked: false }, prefix_cache_disk_gb: { file: null, locked: false, effective_bytes: GiB } }, models: state.settingsModels ?? [] }));
       case '/metrics.json': return route.fulfill(json({ counters: {}, gauges: {}, histograms: {}, sessions: [] }));
       case '/v1/downloads':
@@ -53,7 +53,7 @@ function makeServer() {
           state.jobs = [{ repo, dest: `/m/${repo}`, phase: 'queued', files: 0, file_index: 0, total_bytes: 0, done_bytes: 0, file: null, speed_bps: null, eta_s: null, message: null }];
           return route.fulfill(json({ ok: true, queued: true, dest: `/m/${repo}`, warning: null }, 202));
         }
-        return route.fulfill(json({ ram_bytes: 64 * GiB, ram_gb: 64, dest: { path: '/Users/me/.sushi/models', source: state.destSource ?? 'default', locked: false, volume: 'Macintosh HD', free_bytes: 500 * GiB, total_bytes: 2000 * GiB }, catalog: state.catalog, refreshing: false, update_check: state.updateCheck, packs: state.packs, jobs: state.jobs }));
+        return route.fulfill(json({ ram_bytes: ramGb * GiB, ram_gb: ramGb, dest: { path: '/Users/me/.sushi/models', source: state.destSource ?? 'default', locked: false, volume: 'Macintosh HD', free_bytes: 500 * GiB, total_bytes: 2000 * GiB }, catalog: state.catalog, refreshing: false, update_check: state.updateCheck, packs: state.packs, jobs: state.jobs }));
       case '/v1/downloads/cancel': state.jobs = state.jobs.map((j) => (state.stopping ? { ...j, stopping: true } : { ...j, phase: 'cancelled' })); return route.fulfill(json({ ok: true }));
       default: return route.fulfill(json({}, 404));
     }
@@ -335,6 +335,27 @@ async function main() {
       assert.match(await page.textContent('#dlNote'), /can't be reached/);
       assert.match(await page.textContent(row(PACKS[0].repo)), /size unknown/);
       assert.equal(await page.isVisible('#dlAlert'), false);
+      await context.close();
+    }
+
+    {
+      // Qwen4-35B-A3B 24 GB / 32 GB tiers on a 24 GB Mac: 3bpw is recommended, 4bpw says Needs 32 GB.
+      const server = makeServer({ ramGb: 24 });
+      server.state.packs = [
+        pack('beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw', { name: 'qwen4-35b-a3b', tag: '3bpw', size_bytes: 53 * GiB, tier_gb: 24, fits: true, recommended: true }),
+        pack('beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw', { name: 'qwen4-35b-a3b', tag: '4bpw', size_bytes: 57 * GiB, tier_gb: 32, fits: false, recommended: false }),
+      ];
+      const { page, context, errors } = await open(browser, server, '/downloads');
+      await page.waitForSelector('.dl-row');
+      assert.match(await page.textContent('#dlMac'), /24 GB of memory/);
+      const p3 = row('beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw'), p4 = row('beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw');
+      assert.match(await page.textContent(p3), /qwen4-35b-a3b:3bpw/);
+      assert.match(await page.textContent(p3), /Recommended for this Mac/);
+      assert.doesNotMatch(await page.textContent(p3), /Needs 24 GB/);
+      assert.match(await page.textContent(p4), /qwen4-35b-a3b:4bpw/);
+      assert.match(await page.textContent(p4), /Needs 32 GB/);
+      assert.match(await page.textContent(p4), /this Mac has 24 GB/);
+      assert.deepEqual(errors, []);
       await context.close();
     }
 
