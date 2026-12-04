@@ -20,6 +20,7 @@ pub const gptq = @import("gptq.zig");
 pub const metal_search = @import("metal_search.zig");
 pub const quantize = @import("quantize.zig");
 pub const rate_plan = @import("rate_plan.zig");
+pub const safetensors = @import("safetensors.zig");
 pub const trunk_from = @import("trunk_from.zig");
 pub const shard = @import("shard.zig");
 pub const source = @import("source.zig");
@@ -55,6 +56,7 @@ test {
     _ = pair_kernel;
     _ = quantize;
     _ = rate_plan;
+    _ = safetensors;
     _ = trunk_from;
     _ = shard;
     _ = source;
