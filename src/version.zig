@@ -15,6 +15,9 @@ const registry = @import("arch/registry.zig");
 /// so bumping `.version` only invalidates targets that read it (`sushi`, `test-host`, `test-server`).
 pub const current: []const u8 = @import("version_options").version;
 
+/// Build-time `git describe --tags --always --dirty` output (or `-Dgit-describe=`), empty if unavailable.
+pub const git_describe: []const u8 = @import("version_options").git_describe;
+
 /// A host that runs sushi as an out-of-process engine refuses a `guest_api` it does not know.
 pub const guest_api = 1;
 
@@ -84,6 +87,8 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 pub const Info = struct {
     /// sushi app version (`version.current`).
     app: []const u8,
+    /// Build-time `git describe --tags --always --dirty` output (`version.git_describe`).
+    git: []const u8 = "",
     /// MLX core, from `mlx_version()` at runtime.
     mlx: []const u8,
     /// mlx-c C bindings, the pinned submodule revision (no runtime API).
@@ -101,6 +106,7 @@ pub const Info = struct {
 /// `unknown` so every line always has a value token.
 pub fn writeReport(w: *std.Io.Writer, info: Info) !void {
     try w.print("sushi {s}\n", .{val(info.app)});
+    try w.print("git {s}\n", .{val(info.git)});
     try w.print("mlx {s}\n", .{val(info.mlx)});
     try w.print("mlx-c {s}\n", .{val(info.mlx_c)});
     try w.print("nax {s}\n", .{val(info.nax)});
@@ -127,6 +133,7 @@ test "version: the vendorable module is cut at the build's version" {
 test "version: report renders one name-value line per component" {
     const s = try report(std.testing.allocator, .{
         .app = "1.0.0",
+        .git = "v1.0.0-3-gabcdef0",
         .mlx = "0.32.0",
         .mlx_c = "0.6.0",
         .nax = "on (M5 neural accelerators)",
@@ -134,6 +141,7 @@ test "version: report renders one name-value line per component" {
     defer std.testing.allocator.free(s);
     try std.testing.expectEqualStrings(
         \\sushi 1.0.0
+        \\git v1.0.0-3-gabcdef0
         \\mlx 0.32.0
         \\mlx-c 0.6.0
         \\nax on (M5 neural accelerators)
@@ -144,6 +152,7 @@ test "version: report renders one name-value line per component" {
 test "version: blank pins read as unknown" {
     const s = try report(std.testing.allocator, .{
         .app = "1.0.0",
+        .git = "",
         .mlx = "0.32.0",
         .mlx_c = "", // build.sh couldn't resolve it (dev build)
         .nax = "",
@@ -151,6 +160,7 @@ test "version: blank pins read as unknown" {
     defer std.testing.allocator.free(s);
     try std.testing.expectEqualStrings(
         \\sushi 1.0.0
+        \\git unknown
         \\mlx 0.32.0
         \\mlx-c unknown
         \\nax unknown
