@@ -596,13 +596,13 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   - Each slot's logits are the target's head over `h'_j`, with no other norm. Its confidence is `σ(proj(h'_j))`.
   - The chain is 5 head passes and 5 host reads a draft, one after another.
 - **Grouped DFly2** (`group_sched.Runtime` bound by `hy4_sched.zig`, `hy4_dfly.draftBatch`, `hy4_plan.groupWidthTemplates`, `hy4_joined.extendGroups`):
-  when two or more slots decode together on a resident or `>= 2 * top_k`-slot streamed Cooler load (`arch/sched.streamedRowsCap`,
+  when two or more slots decode together on a resident or qualifying streamed Cooler load (`arch/sched.streamedRowsCap`,
   `hy4_sched.joined_rows_min = 2`), eligible handover-ready slots (`Model.hasHandover`) draft in one batched 5-layer DFly2
   pass running `draft_w + 1` causal rows/slot on the static arena (`hy4_plan.runDraftBatch`, capping `total <= 64` rows, with
   `hy4_plan.groupDraftWidth` bounding per-slot drafts by `by_batch = (64 / slots) -| 1` and uniform `share = groupRows -| 1`,
   clamped pre-`draftBatch` by `slotMaxDrafts` to `--mtp-max-depth`, `drafter_diag`, `draftLimit()`, and `max_tokens` remaining;
   `warmDrafter` and `warmJoinedGroups` warm all `1..max_n_use` widths so clamped runs compile 0 late Metal pipelines).
-  On M5 NAX hardware, `hy4_sched.coolerRows` reaches **`NAX_ROWS_MAX = 32`** joined rows per tick (`min(32, slots / top_k)` on
+  On M5 NAX hardware, `hy4_sched.coolerRows` reaches **`NAX_ROWS_MAX = 32`** joined rows per tick (`streamedRowsCap` on
   streamed loads, `8` on SIMD-only Macs) while `hy4_config.max_concurrent_slots = 16` keeps concurrent slots (`hy4_sched.rowCap`),
   per-request `logits_fixed` (`Model.logits_rows <= 16`), solo sample mixes, and `hy4_ledger.logitsBytes` decoupled at 16 rows
   (zero per-slot fixed-buffer doubling when joined widens from 16 to 32). At `17..32` joined rows (`8×4 = 32`, `16×2 = 32`, or
@@ -1264,10 +1264,10 @@ reference difference (the Engram norm ε and rows, the streams' dtype, image pos
 
 1. **Indexer ties**: torch's `topk` order among equal scores. Exact ties are common, since relu zeroes whole groups.
    DeepSeek's kernels tie to the lower index; the tiny oracle's ties are held to the reference's own margins.
-2. **Batched decode**: a resident Cooler load joins up to `joinedRowsMax` (16 on NAX, 8 on SIMD) rows, and a streamed
-   Cooler load whose expert cache holds at least `2 * top_k` slots per layer (`arch/sched.streamedRowsCap`) joins up to
-   `min(joinedRowsMax, slots / top_k)` rows so every joined tick fits in a single route group without intra-tick
-   eviction while amortizing dense trunk reads and coalescing SSD expert fills; tighter streamed caches stay at 1
+2. **Batched decode**: a resident Cooler load joins up to `joinedRowsMax` (32 on NAX, 8 on SIMD) rows, and a streamed
+   Cooler load whose expert cache holds working-set headroom for `>= 2` rows (`arch/sched.streamedRowsCap`) joins up to
+   `streamedRowsCap` rows while preserving cross-tick expert cache reuse, amortizing dense trunk reads, and coalescing
+   SSD expert fills; tighter streamed caches stay at 1
    (`Facts.exclusive_decode_of`). The `max_concurrent` fit answers by load, as DeepSeek's does: a load that joins rows
    is held to `hy4_plan.joinedRows`, one that cannot stays at 1.
    A joined tick runs from two rows (`hy4_sched.joined_rows_min`, the widths the plans record): a group a drain or an
@@ -1277,7 +1277,7 @@ reference difference (the Engram norm ε and rows, the streams' dtype, image pos
    `hy4_latent.ringWindows` + `attendJoinedLatentStacked`, calibrated marginal-gain width knapsack
    `group_spec_policy.allocateGroupWidthsWithCensus`, descending planned width templates, per-model
    `group_spec_policy.GroupSchedState` (`GroupCost` / `gates` with `reprobe_scale = n`), `group_sched.Runtime` / `group_sched.batchAllowsLmHeadNax`, and `hy4_sample_plan.zig`), on both resident
-   and concurrent streamed loads (`rows >= 2 * top_k`).
+   and concurrent streamed loads (`streamedRowsCap > 1`).
 
 ## Implementation plan
 

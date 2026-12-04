@@ -104,7 +104,7 @@ pub fn commitBytes(config: *const model_mod.ModelConfig, prompt_len: usize, max_
     // Every Cooler load that joins rows (resident or cache-generous streamed, exact layout only) gives each concurrent
     // request its own decode state, which admission must bill. Matches `dsv41_sched.coolerRows`.
     if (!@import("../cooler_side.zig").onEngine(config) or !c.widthExactLayout()) return null;
-    const joins = config.expert_resident or sched.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, 2) > 1;
+    const joins = config.expert_resident or (!sched.singleRequestStreamedOneRow(config) and sched.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, 2) > 1);
     if (!joins) return null;
     return c.stateReservedBytes(true, @as(u64, prompt_len) +| max_tokens) +| fixedWithLoop(config, &c);
 }

@@ -431,7 +431,7 @@ pub const StqStream = struct {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         const gpa = self.engine.allocator;
         var clock = expert_metrics.Clock.init();
-        const ids = try sc_mod.hostResultI32(idx, @intCast(self.cfg.experts));
+        const ids = try sc_mod.hostResultI32Async(idx, @intCast(self.cfg.experts));
         const host = try self.fillPicks(gpa, ids);
         const dry = plan_api.session.mode == .dry;
         var prepared = if (dry) blk: {
@@ -568,15 +568,24 @@ pub const StqStream = struct {
             null;
         const idx32 = try sc.astype(idx, .int32);
         // The wait for the picks is the GPU's attention of this layer; the breakdown line reports it as idswait.
+        // Wide prefill chunks call `evalAll` (with `evalPoint`) so the wide host ring reclaims per-layer host asks;
+        // decode widths wait only for `idx32` (and optional `scores`) so `sharedExpert` stays in flight on the GPU.
         const read_t0 = w_mod.readStart();
-        try sc_mod.evalAll(if (scores) |sv| &.{ idx32, sv } else &.{idx32});
-        const ids = try sc_mod.hostResultI32(idx32, @intCast(self.cfg.experts));
+        const ids = if (wide) blk: {
+            try sc_mod.evalAll(if (scores) |sv| &.{ idx32, sv } else &.{idx32});
+            break :blk try sc_mod.hostResultI32(idx32, @intCast(self.cfg.experts));
+        } else blk: {
+            if (scores) |sv| {
+                if (mlx.engine.isOurs(sv)) try mlx.engine.waitWritten(sv) else try mlx.check(mlx.mlx_array_eval(sv));
+            }
+            break :blk try sc_mod.hostResultI32Async(idx32, @intCast(self.cfg.experts));
+        };
         w_mod.readDone(.picks_sync, read_t0);
         const dry = plan_api.session.mode == .dry;
         if (!dry) self.engine.noteRoute(@intCast(layer), false, .{ .ids_wait_ns = clock.lap() });
         const host = try self.fillPicks(gpa, ids);
         if (scores) |sv| {
-            const svals = try sc_mod.hostResultF32(sv);
+            const svals = if (wide) try sc_mod.hostResultF32(sv) else try sc_mod.hostResultF32Async(sv);
             if (!dry) _ = try self.engine.swapGroupedMisses(@intCast(layer), host, svals, tolerance, @intCast(mlx.getShape(idx)[1]));
         }
         const on_engine = mlx.engine.isStream(sc.s);

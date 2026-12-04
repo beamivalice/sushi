@@ -122,12 +122,20 @@ pub fn hwJoinedRowsMax() usize {
     return @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
 }
 
+/// Extra working-set headroom multiplier for uncached experts on streamed MoE caches:
+/// each joined row budgets `top_k` active slots plus `streamed_cold_headroom * top_k * ((experts -| slots) -| top_k) / experts`
+/// reuse-headroom slots, interpolating from `4 * top_k` when `slots << experts` down to `1 * top_k` as `slots -> experts - top_k`.
+pub const streamed_cold_headroom: usize = 3;
+
 /// Maximum joined decode rows for a streamed Cooler load whose expert cache holds `slots` experts per layer:
-/// requires at least `2 * top_k` slots so >= 2 concurrent rows fit in one cache working set without intra-tick
-/// eviction, capped at `min(hw_max, slots / top_k)`. Tighter caches (`slots < 2 * top_k` or unset) stay exclusive (1 row).
+/// budgets `per_row = top_k + (streamed_cold_headroom * top_k * ((experts -| slots) -| top_k)) / experts` slots per
+/// row so concurrent decode rows retain multi-token working-set reuse without thrashing the cache across ticks.
+/// Tighter caches (`slots / per_row < 2` or unset) stay exclusive (1 row).
 pub fn streamedRowsCap(experts: usize, top_k: usize, slots: usize, hw_max: usize) usize {
     if (experts == 0 or top_k == 0 or hw_max <= 1) return 1;
-    const by_slots = slots / top_k;
+    const cold_excess = (experts -| slots) -| top_k;
+    const per_row = top_k + (streamed_cold_headroom * top_k * cold_excess) / experts;
+    const by_slots = slots / per_row;
     if (by_slots < 2) return 1;
     return @min(hw_max, by_slots);
 }
@@ -214,9 +222,27 @@ pub fn coolerRowCap(on_engine: bool, rows: CoolerRows, arch_cap: ?usize) ?usize 
     return @min(arch_cap orelse rows.rows, rows.rows);
 }
 
+/// True when `config` is a single-request streamed load whose arch suppresses joined rows at `--max-concurrent 1`
+/// (declared by the arch via `single_request_streamed_one_row = true`). Non-streamed resident loads and arches
+/// that keep joined rows at `max_concurrent <= 1` return false.
+pub fn singleRequestStreamedOneRow(config: *const ModelConfig) bool {
+    if (!config.expert_streaming or config.expert_resident or config.max_concurrent > 1) return false;
+    const tag = tagOfConfig(config) orelse return false;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "single_request_streamed_one_row")) S(t).single_request_streamed_one_row else false,
+    };
+}
+
 /// The load line of a Cooler load's rows; null for a load on MLX.
 pub fn coolerRowsLine(buf: []u8, config: *const ModelConfig) ?[]const u8 {
-    return coolerRowsLineOf(buf, arch_handle.onEngine(null, config), coolerRows(config));
+    const rows = coolerRows(config);
+    if (singleRequestStreamedOneRow(config) and rows.rows > 1) {
+        return coolerRowsLineOf(buf, arch_handle.onEngine(null, config), .{
+            .rows = 1,
+            .why = "single-request streamed load (--max-concurrent 1)",
+        });
+    }
+    return coolerRowsLineOf(buf, arch_handle.onEngine(null, config), rows);
 }
 
 pub fn coolerRowsLineOf(buf: []u8, on_engine: bool, rows: CoolerRows) ?[]const u8 {
@@ -840,6 +866,78 @@ test "Cooler rows: the load line names the rows, and at one row why; a load on M
     try std.testing.expect(coolerRowsLineOf(&buf, false, .{ .rows = 4 }) == null);
 }
 
+test "Cooler rows: singleRequestStreamedOneRow scopes strictly to opted-in streamed arches at max_concurrent <= 1" {
+    var buf: [256]u8 = undefined;
+    // Non-streamed resident Qwen4 (expert_streaming=false, expert_resident=false default, max_concurrent=1)
+    // must keep its joined-rows line and never report single-request streamed fallback.
+    if (comptime @hasField(Tag, "qwen4")) {
+        var qwen_cfg = ModelConfig{
+            .model_type = "qwen4_exp",
+            .full_attention_interval = 4,
+            .expert_layout = .exl3_k4,
+            .expert_quant_codebook = .spec1,
+            .max_concurrent = 1,
+            .cooler = .{ .for_test = true },
+        };
+        try std.testing.expect(!singleRequestStreamedOneRow(&qwen_cfg));
+        const qline = coolerRowsLine(&buf, &qwen_cfg).?;
+        try std.testing.expect(std.mem.indexOf(u8, qline, "single-request streamed load") == null);
+        try std.testing.expect(std.mem.startsWith(u8, qline, "[cooler] one forward carries "));
+    }
+    // Streamed Hy4-Flash at max_concurrent=1 keeps joined rows (arch does not suppress joined rows at C=1).
+    if (comptime @hasField(Tag, "hy4flash")) {
+        var hy4_cfg = ModelConfig{
+            .model_type = "hy_v4_flash",
+            .expert_streaming = true,
+            .expert_resident = false,
+            .expert_cache_slots = 256,
+            .max_concurrent = 1,
+            .cooler = .{ .for_test = true },
+        };
+        hy4_cfg.hy4flash = try @import("../hy4flash/hy4_config.zig").parseText(@import("../hy4flash/hy4_config.zig").release_file);
+        try std.testing.expect(!singleRequestStreamedOneRow(&hy4_cfg));
+        try std.testing.expect(std.mem.startsWith(u8, coolerRowsLine(&buf, &hy4_cfg).?, "[cooler] one forward carries 6 rows"));
+    }
+    // Streamed Step-5 at max_concurrent=1 keeps joined rows (arch does not suppress joined rows at C=1).
+    if (comptime @hasField(Tag, "step5")) {
+        var s5_cfg = ModelConfig{
+            .model_type = "step5_vl",
+            .expert_streaming = true,
+            .expert_resident = false,
+            .expert_cache_slots = 128,
+            .max_concurrent = 1,
+            .cooler = .{ .for_test = true },
+        };
+        s5_cfg.step5 = try @import("../step5/step5_config.zig").parseText(@import("../step5/step5_fixtures.zig").config);
+        try std.testing.expect(!singleRequestStreamedOneRow(&s5_cfg));
+        try std.testing.expect(std.mem.startsWith(u8, coolerRowsLine(&buf, &s5_cfg).?, "[cooler] one forward carries 5 rows"));
+    }
+    // Streamed DSv4.1 suppresses joined rows only when expert_streaming && !expert_resident && max_concurrent <= 1.
+    if (comptime @hasField(Tag, "dsv41")) {
+        var ds_cfg = ModelConfig{
+            .model_type = "deepseek_v41",
+            .expert_streaming = true,
+            .expert_resident = false,
+            .expert_cache_slots = 113,
+            .max_concurrent = 1,
+            .cooler = .{ .for_test = true },
+        };
+        ds_cfg.dsv41 = try @import("../dsv41/dsv41_config.zig").releaseStqForTest();
+        try std.testing.expect(singleRequestStreamedOneRow(&ds_cfg));
+        try std.testing.expectEqualStrings(
+            "[cooler] one forward carries one row: single-request streamed load (--max-concurrent 1)",
+            coolerRowsLine(&buf, &ds_cfg).?,
+        );
+        ds_cfg.max_concurrent = 4;
+        try std.testing.expect(!singleRequestStreamedOneRow(&ds_cfg));
+        try std.testing.expect(std.mem.startsWith(u8, coolerRowsLine(&buf, &ds_cfg).?, "[cooler] one forward carries 6 rows"));
+        ds_cfg.expert_resident = true;
+        ds_cfg.max_concurrent = 1;
+        try std.testing.expect(!singleRequestStreamedOneRow(&ds_cfg));
+        try std.testing.expect(std.mem.indexOf(u8, coolerRowsLine(&buf, &ds_cfg).?, "single-request streamed load") == null);
+    }
+}
+
 test "Cooler rows: a streamed DeepSeek load serves one row and names why; a fully resident one joins rows and names their cost" {
     var config = ModelConfig{ .model_type = "deepseek_v41" };
     if (registry.ofModelType(config.model_type) == null) return error.SkipZigTest;
@@ -949,22 +1047,29 @@ test "row-width policy: streamedRowsCap bounds streamed caches across edge cases
     try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 0, 128, 16));
     try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 8, 128, 0));
     try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 8, 128, 1));
-    // Unset or tighter than 2 * top_k stays exclusive (1 row).
+    // Unset or tighter than 2 * per_row (with cold working-set headroom) stays exclusive (1 row).
     try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 8, 0, 16));
-    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 8, 15, 16));
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 8, 55, 16));
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(8, 3, 5, 16));
     try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(8, 2, 3, 16));
-    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(512, 16, 31, 16));
-    // At 2 * top_k and above, scales as floor(slots / top_k) up to hw_max.
-    try std.testing.expectEqual(@as(usize, 2), streamedRowsCap(384, 8, 16, 16));
-    try std.testing.expectEqual(@as(usize, 2), streamedRowsCap(8, 2, 4, 16));
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(512, 16, 103, 16));
+    // Roomy streamed caches scale smoothly with working-set headroom up to hw_max.
+    try std.testing.expectEqual(@as(usize, 2), streamedRowsCap(384, 8, 56, 16));
+    try std.testing.expectEqual(@as(usize, 2), streamedRowsCap(8, 3, 6, 16));
     try std.testing.expectEqual(@as(usize, 3), streamedRowsCap(8, 2, 6, 16));
-    try std.testing.expectEqual(@as(usize, 2), streamedRowsCap(512, 16, 32, 16));
-    try std.testing.expectEqual(@as(usize, 8), streamedRowsCap(384, 8, 64, 16));
-    try std.testing.expectEqual(@as(usize, 16), streamedRowsCap(384, 8, 128, 16));
-    // Past hw_max * top_k, clamps to hw_max.
+    try std.testing.expectEqual(@as(usize, 2), streamedRowsCap(512, 16, 104, 16));
+    try std.testing.expectEqual(@as(usize, 2), streamedRowsCap(384, 8, 64, 16));
+    try std.testing.expectEqual(@as(usize, 5), streamedRowsCap(384, 8, 128, 16));
+    // Release DSv4.1 (384 experts, top_k=6): 48 GB tight (~34) stays 1; 64 GB (~65) -> 3; 96 GB (113) -> 6; 128 GB (192) -> 13.
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 6, 34, 32));
+    try std.testing.expectEqual(@as(usize, 2), streamedRowsCap(384, 6, 44, 32));
+    try std.testing.expectEqual(@as(usize, 3), streamedRowsCap(384, 6, 65, 32));
+    try std.testing.expectEqual(@as(usize, 6), streamedRowsCap(384, 6, 113, 32));
+    try std.testing.expectEqual(@as(usize, 13), streamedRowsCap(384, 6, 192, 32));
+    // Past hw_max, clamps to hw_max.
     try std.testing.expectEqual(@as(usize, 16), streamedRowsCap(384, 8, 262, 16));
     try std.testing.expectEqual(@as(usize, 8), streamedRowsCap(384, 8, 262, 8));
-    try std.testing.expectEqual(@as(usize, 4), streamedRowsCap(384, 8, 128, 4));
+    try std.testing.expectEqual(@as(usize, 4), streamedRowsCap(384, 8, 262, 4));
 }
 
 test "row-width policy: joinedCoolerRows handles residency, cache cap, side, exactness, and overrides" {
@@ -1005,21 +1110,21 @@ test "row-width policy: joinedCoolerRows handles residency, cache cap, side, exa
     try std.testing.expectEqualStrings("non-exact layout", ne_res.why.?);
     try std.testing.expect(ne_res.note == null);
 
-    // Streamed tight (< 2 * top_k) -> 1 row with streamed_why even when off-engine.
+    // Streamed tight (below multi-row working-set headroom) -> 1 row with streamed_why even when off-engine.
     var tight = base;
     tight.expert_resident = false;
-    tight.cache_slots = 11;
+    tight.cache_slots = 34;
     tight.on_engine = false;
     const tight_res = joinedCoolerRows(tight);
     try std.testing.expectEqual(@as(usize, 1), tight_res.rows);
     try std.testing.expectEqualStrings("streamed tight", tight_res.why.?);
 
-    // Streamed roomy on engine -> min(hw, slots / top_k) with streamed_note.
+    // Streamed roomy on engine -> min(hw, streamedRowsCap) with streamed_note.
     var roomy = base;
     roomy.expert_resident = false;
-    roomy.cache_slots = 48;
+    roomy.cache_slots = 113;
     const roomy_res = joinedCoolerRows(roomy);
-    try std.testing.expectEqual(@min(hw, @as(usize, 8)), roomy_res.rows);
+    try std.testing.expectEqual(@min(hw, @as(usize, 6)), roomy_res.rows);
     try std.testing.expect(roomy_res.why == null);
     try std.testing.expectEqualStrings("streamed note", roomy_res.note.?);
 
@@ -1044,7 +1149,7 @@ test "row-width policy: joinedCoolerRows handles residency, cache cap, side, exa
     var capped_streamed = roomy;
     capped_streamed.override = .{ .rows = 4, .why = "4-row tile cap" };
     try std.testing.expectEqual(@as(usize, 4), joinedCoolerRows(capped_streamed).rows);
-    capped_streamed.cache_slots = 18;
+    capped_streamed.cache_slots = 65;
     try std.testing.expectEqual(@as(usize, 3), joinedCoolerRows(capped_streamed).rows);
 
     // Explicit RowCapOverride <= 1 forces 1 row and surfaces override.why on engine/exact loads,

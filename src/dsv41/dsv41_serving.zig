@@ -184,7 +184,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     try dsv41_model.setIndexNax(mdl);
     try dsv41_model.setHcMixNax(mdl, kernels.hc_mix_nax_bar);
     dsv41_weights.setReadDiag(diagEnvOn("SUSHI_DSV41_READ_DIAG"));
-    try applyRowsWithSlots(mdl, if (tp_plan != null and config.max_concurrent <= 1) 1 else @import("dsv41_sched.zig").coolerRows(&config).rows, engine.plan.resident, engine.plan.slots_per_layer);
+    try applyRowsWithSlots(mdl, if ((!engine.plan.resident or tp_plan != null) and config.max_concurrent <= 1) 1 else @import("dsv41_sched.zig").coolerRows(&config).rows, engine.plan.resident, engine.plan.slots_per_layer);
     // With joined rows a conversation's state stays live between its turns, one seat for each request run at once.
     if (mdl.serves_rows) try dsv41_model.setSeats(mdl, config.max_concurrent);
     if (mdl.ced_split) |split|

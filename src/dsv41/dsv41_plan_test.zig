@@ -1428,3 +1428,53 @@ test "R5A-02a dsv41 plan: runJoined refuses or handles unprobed p.joined==0 clea
     // Expected: clean Dsv41RowsWidth guard (matching hy4_plan/step5_plan.beginJoined), NOT narrow WideFull.
     try testing.expectError(error.Dsv41RowsWidth, dsv41_plan.runJoined(m, &segs, false, &out_views));
 }
+
+test "dsv41 plan: verifyMax covers solo copy-round verify widths inside the narrow arena without entering wide (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    var pack = try Packed.open("DSV41_STQ_TINY", true);
+    defer pack.deinit();
+    const m = pack.mdl;
+    const cfg_mod = @import("dsv41_config.zig");
+    const v_max = dsv41_plan.verifyMax(m);
+    try testing.expect(v_max >= @as(usize, m.cfg.dspark.block) + 1);
+    try testing.expect(v_max <= cfg_mod.ring_slack);
+    try testing.expectEqual(@min(@max(@as(usize, m.cfg.dspark.block) + 1, m.exactVerifyRows()), cfg_mod.ring_slack), v_max);
+    // Single-request streamed/solo load (`serves_rows == false`): narrow plan still covers up to `v_max` rows.
+    const prev_serves = m.serves_rows;
+    m.serves_rows = false;
+    defer m.serves_rows = prev_serves;
+
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 96);
+    const chunk_max: usize = @min(32, reach);
+    const plans = try dsv41_plan.record(m, testing.allocator, reach, chunk_max, 0);
+    m.plans = plans;
+    try dsv41_plan.makeArena(m, plans);
+    try dsv41_model.reserveNew(m, reach);
+    try m.makeLogitsBlocks();
+
+    // Prime state with a short prefill.
+    const pre = try dsv41_plan.run(m, &.{ 1, 2, 3, 4 }, .last, null);
+    try mlx.check(mlx.mlx_array_eval(pre));
+    _ = mlx.mlx_array_free(pre);
+
+    // Run solo copy-round verify (`v_max` rows, e.g. 8 on SIMD / 16 on NAX) with pool refused:
+    // must stay inside narrow arena with zero pool refusals and zero arena overflows.
+    const pool_was = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(pool_was) catch {};
+    const ref0 = core.pool_refusals;
+    core.refused_wide = null;
+
+    var verify_ids: [cfg_mod.ring_slack]u32 = undefined;
+    for (0..v_max) |i| verify_ids[i] = @intCast(5 + i);
+    const out = try dsv41_plan.runVerify(m, verify_ids[0..v_max]);
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    try testing.expectEqual(ref0, core.pool_refusals);
+    try testing.expect(core.refused_wide == null);
+
+    // Finish verify at `v_max` rows (accepting 2 tokens) must also stay inside the narrow arena.
+    try dsv41_plan.runFinishVerify(m, 2);
+    try testing.expectEqual(ref0, core.pool_refusals);
+    try testing.expect(core.refused_wide == null);
+}

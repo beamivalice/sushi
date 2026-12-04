@@ -1760,14 +1760,15 @@ pub fn saveEnvelope(p: *Plans) void {
     cooler_pipelines.saveCachedEnvelope(p.gpa, envelope_arch, p.envelope_key, p.narrow, p.encode, &p.wide_cache, &.{}, &p.envelope_dirty);
 }
 
-test "step5 plan: streamedRowsCap requires at least 2 * top_k slots per layer" {
+test "step5 plan: streamedRowsCap requires working-set headroom per row" {
     const t = std.testing;
     try t.expectEqual(@as(usize, 1), streamedRowsCap(352, 8, 0, 32));
-    try t.expectEqual(@as(usize, 1), streamedRowsCap(352, 8, 15, 32));
-    try t.expectEqual(@as(usize, 2), streamedRowsCap(352, 8, 16, 32));
-    try t.expectEqual(@as(usize, 8), streamedRowsCap(352, 8, 64, 32));
-    try t.expectEqual(@as(usize, 16), streamedRowsCap(352, 8, 128, 32));
-    try t.expectEqual(@as(usize, 32), streamedRowsCap(352, 8, 256, 32));
+    try t.expectEqual(@as(usize, 1), streamedRowsCap(352, 8, 53, 32));
+    try t.expectEqual(@as(usize, 2), streamedRowsCap(352, 8, 54, 32));
+    try t.expectEqual(@as(usize, 2), streamedRowsCap(352, 8, 64, 32));
+    try t.expectEqual(@as(usize, 5), streamedRowsCap(352, 8, 128, 32));
+    try t.expectEqual(@as(usize, 18), streamedRowsCap(352, 8, 256, 32));
+    try t.expectEqual(@as(usize, 32), streamedRowsCap(352, 8, 320, 32));
     try t.expectEqual(@as(usize, 32), streamedRowsCap(352, 8, 512, 32));
     try t.expectEqual(@as(usize, 16), streamedRowsCap(352, 8, 256, 16));
     try t.expectEqual(@as(usize, 8), streamedRowsCap(352, 8, 256, 8));

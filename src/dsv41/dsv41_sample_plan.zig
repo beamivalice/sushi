@@ -84,7 +84,7 @@ const max_group_verdict_rows: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
 fn sampleRowsMax(m: *const Model, joined: usize) u8 {
     return sample_arena.sampleRowsMax(
         m.dspark != null,
-        @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack),
+        dsv41_plan.verifyMax(m),
         joined,
         m.logits_rows,
         max_group_verdict_rows,

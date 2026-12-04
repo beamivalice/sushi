@@ -513,10 +513,12 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   `tests/test_batched_equivalence.sh` runs a real two-stream arm.
 - **A GLM slot owns its `glm5_forward.Request`** (`Slot.request`, handed to the forward as
   `ForwardCtx.arch_ctx.glm5.request`; a GLM forward without one is `GlmRequestMissing`), so GLM requests share a model; only a
-  streamed GLM load stays exclusive. Streamed DeepSeek and Hy4-Flash Cooler loads whose expert cache holds at least
-  `2 * top_k` slots per layer (`arch/sched.streamedRowsCap`) batch concurrently up to
-  `min(hw_max, slots / top_k)` rows so each tick fits in the cache without intra-tick eviction; tighter streamed
-  budgets stay exclusive. The boot line and `/props batching.reason` (`ok` vs `exclusive`) say which.
+  streamed GLM load stays exclusive. Streamed DeepSeek, Hy4-Flash, and Step-5 Cooler loads whose expert cache holds
+  working-set headroom for `>= 2` rows (`arch/sched.streamedRowsCap`, budgeting `top_k + (3 * top_k * ((experts -| slots) -| top_k)) / experts`
+  slots per row) batch concurrently up to `streamedRowsCap` rows; tighter streamed budgets stay exclusive. Streamed
+  DeepSeek-V4.1 also stays exclusive (`serves_rows = false`) at `--max-concurrent 1` (`single_request_streamed_one_row`),
+  while streamed Hy4-Flash and Step-5 keep joined plans active (`serves_requests = true`). The boot line and
+  `/props batching.reason` (`ok` vs `exclusive`) say which.
 - **An exclusive slot blocks admission until the inference thread releases it** (`heldExclusive`: `prefilling`,
   `decoding` and `cleanup_head`; `complete()` keeps a slot in `decoding` until its pass is out): a disconnect must not let the next
   request prefill while the slot still owns the stream (`GlmStreamRequestBusy`).

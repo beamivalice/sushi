@@ -557,7 +557,8 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
     // 2. DSpark verify, finish_verify, and draft.
     if (m.dspark != null) {
         const block_max: usize = @min(@as(usize, m.cfg.dspark.block), cfg_mod.ring_slack);
-        const v_max = @min(block_max + 1, @min(@as(usize, cfg_mod.ring_slack), reach));
+        const v_max = @min(verifyMax(m), reach);
+        const spec_v_max = @min(@as(usize, cfg_mod.route_spec_rows), v_max);
         if (v_max >= 2) {
             var vrows_buf: [4]usize = undefined;
             for (plan.cliffs.verifyCliffWidths(v_max, &vrows_buf)) |vrows| {
@@ -569,7 +570,7 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
                     try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec });
                     probes += 1;
                 }
-                if (vrows == v_max and spec_off_differs) {
+                if ((vrows == v_max or vrows == spec_v_max) and spec_off_differs) {
                     try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false });
                     probes += 1;
                 }
@@ -1480,7 +1481,7 @@ pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, a
 pub fn runVerify(m: *Model, ids: []const u32) !mlx.mlx_array {
     if (ids.len == 1) return run(m, ids, .last, null);
     const p = m.plans orelse return dsv41_forward.verify(m, ids);
-    const v_max = @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack);
+    const v_max = verifyMax(m);
     const kind = plan.dispatch.execKindFor(.{ .rows = ids.len, .max_narrow = v_max });
     var guard = try plan.dispatch.enterArena(&p.host, kind, plan.region.wide_band_limit);
     defer guard.deinit();
@@ -1501,7 +1502,7 @@ pub fn runFinishVerify(m: *Model, accepted: usize) !void {
     const p = m.plans orelse return dsv41_forward.finishVerify(m, accepted);
     const st = (try dsv41_model.currentState(m)) orelse return dsv41_forward.finishVerify(m, accepted);
     const v = st.verify orelse return dsv41_forward.finishVerify(m, accepted);
-    const v_max = @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack);
+    const v_max = verifyMax(m);
     const kind = plan.dispatch.execKindFor(.{ .rows = v.rows, .max_narrow = v_max });
     var guard = try plan.dispatch.enterArena(&p.host, kind, plan.region.wide_band_limit);
     defer guard.deinit();
@@ -1526,6 +1527,13 @@ pub fn runDraft(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@
 /// verify blocks it finished on them (`dsv41_sched.groupForward`).
 pub var group_wide_ticks_for_test: usize = 0;
 pub var group_plan_ticks_for_test: usize = 0;
+
+/// The verify rows one solo DSpark round may take on the narrow plans: covers both stage blocks (`block + 1`)
+/// and serial-exact copy rounds (`exactVerifyRows`, capped at `ring_slack`) so copy rounds never enter the wide
+/// arena and thrash tail-aliased streamed expert layers.
+pub fn verifyMax(m: *const Model) usize {
+    return @min(@max(@as(usize, m.cfg.dspark.block) + 1, m.exactVerifyRows()), cfg_mod.ring_slack);
+}
 
 /// The verify rows one request of a grouped tick may take on the plans: a DSpark block behind its first token.
 pub fn groupVerifyMax(m: *const Model) usize {
@@ -1885,6 +1893,7 @@ pub const EnvelopeKeyInput = struct {
     max_ratio: usize = 1,
     serves_rows: bool = false,
     joined_rows_cap: usize = 0,
+    verify_max: usize = 0,
     logits_rows: c_int = cfg_mod.ring_slack,
     model_flags: u32 = 0,
     index_nax_keys: usize = 0,
@@ -1974,6 +1983,8 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("max ratio", in.max_ratio);
     d.addInt("serves rows", @intFromBool(in.serves_rows));
     d.addInt("joined rows cap", in.joined_rows_cap);
+    d.addInt("verify max", in.verify_max);
+    d.addInt("async settle", 1);
     d.addInt("logits rows", @intCast(@max(in.logits_rows, 0)));
     d.addInt("model flags", in.model_flags);
     d.addInt("index nax keys", in.index_nax_keys);
@@ -2067,6 +2078,7 @@ pub fn envelopeKeyFor(
         .max_ratio = maxRatio(&m.cfg),
         .serves_rows = m.serves_rows,
         .joined_rows_cap = m.joined_rows_cap,
+        .verify_max = verifyMax(m),
         .logits_rows = m.logits_rows,
         .model_flags = modelFlagsMask(m),
         .index_nax_keys = m.index_nax_keys,
@@ -2230,6 +2242,10 @@ test "dsv41 plan: envelopeKey invalidates on every key input mutation" {
     var m_tol = base;
     m_tol.pick_tolerance_on = true;
     try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_tol)));
+
+    var m_vmax = base;
+    m_vmax.verify_max = 16;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_vmax)));
 }
 
 test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {

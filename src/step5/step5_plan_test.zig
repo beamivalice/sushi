@@ -579,15 +579,15 @@ test "step5 plan: joinedRowsCap matches step5_sched.coolerRows and step5_plan.jo
         .expert_layout = .exl3_k4,
     };
 
-    // 1. Streamed with cache >= 2 * top_k: joined decode allowed up to joinedRowsCap.
+    // 1. Streamed with multi-row working-set headroom: joined decode allowed up to joinedRowsCap.
     cfg.expert_resident = false;
-    cfg.expert_cache_slots = @intCast(own.moe_top_k * 2);
+    cfg.expert_cache_slots = 64;
     try testing.expectEqual(step5_bill.joinedRowsCap(&cfg), @as(u64, step5_sched.coolerRows(&cfg).rows));
     try testing.expectEqual(step5_bill.joinedRowsCap(&cfg), @as(u64, step5_plan.joinedRows(&cfg)));
     try testing.expect(step5_bill.joinedRowsCap(&cfg) > 1);
 
-    // 2. Streamed with cache < 2 * top_k: joined decode disabled (coolerRows == 1, joinedRowsCap == 1).
-    cfg.expert_cache_slots = @intCast(own.moe_top_k * 2 - 1);
+    // 2. Streamed below multi-row working-set headroom: joined decode disabled (coolerRows == 1, joinedRowsCap == 1).
+    cfg.expert_cache_slots = 53;
     try testing.expectEqual(@as(u64, 1), step5_bill.joinedRowsCap(&cfg));
     try testing.expectEqual(@as(usize, 1), step5_sched.coolerRows(&cfg).rows);
     try testing.expectEqual(@as(usize, 1), step5_plan.joinedRows(&cfg));
