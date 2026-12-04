@@ -479,6 +479,25 @@ const OpenedFile = struct {
         return buf;
     }
 
+    fn readBytesReported(
+        self: *const OpenedFile,
+        allocator: std.mem.Allocator,
+        en: TensorEntry,
+        report: ?ReportFn,
+        report_ctx: ?*anyopaque,
+    ) ![]align(8) u8 {
+        return self.readBytes(allocator, en) catch |err| {
+            if (report) |rep| {
+                var line_buf: [512]u8 = undefined;
+                const line = std.fmt.bufPrint(&line_buf, "{s}: read failed ({d} bytes): {s}", .{
+                    en.name, en.end - en.start, @errorName(err),
+                }) catch "";
+                if (line.len > 0) rep(report_ctx, line);
+            }
+            return err;
+        };
+    }
+
     fn readSliceBytes(self: *const OpenedFile, allocator: std.mem.Allocator, en: TensorEntry, rel_offset: u64, len: usize) ![]align(8) u8 {
         const total = en.end - en.start;
         const end = std.math.add(u64, rel_offset, len) catch return error.ShapeMismatch;
@@ -1058,7 +1077,7 @@ fn quantizeOneFile(
     const trellis_suffix = if (pm) ".trellis_pm" else ".trellis";
 
     for (entries) |en| {
-        const raw = try src.readBytes(allocator, en);
+        const raw = try src.readBytesReported(allocator, en, report, report_ctx);
         defer allocator.free(raw);
         summary.bytes_before += raw.len;
 
@@ -1299,6 +1318,8 @@ fn dequantizeOneFile(
     out_name: []const u8,
     opts: Options,
     summary: *Summary,
+    report: ?ReportFn,
+    report_ctx: ?*anyopaque,
 ) !void {
     var src = try OpenedFile.open(allocator, in_file);
     defer src.close();
@@ -1338,11 +1359,11 @@ fn dequantizeOneFile(
         try consumed.put(suh_entry.key_ptr.*, {});
         try consumed.put(svh_entry.key_ptr.*, {});
 
-        const t_bytes = try src.readBytes(allocator, t_en);
+        const t_bytes = try src.readBytesReported(allocator, t_en, report, report_ctx);
         defer allocator.free(t_bytes);
-        const suh_bytes = try src.readBytes(allocator, suh_en);
+        const suh_bytes = try src.readBytesReported(allocator, suh_en, report, report_ctx);
         defer allocator.free(suh_bytes);
-        const svh_bytes = try src.readBytes(allocator, svh_en);
+        const svh_bytes = try src.readBytesReported(allocator, svh_en, report, report_ctx);
         defer allocator.free(svh_bytes);
         summary.bytes_before += t_bytes.len + suh_bytes.len + svh_bytes.len;
 
@@ -1404,7 +1425,7 @@ fn dequantizeOneFile(
     defer allocator.free(entries);
     for (entries) |en| {
         if (consumed.contains(en.name) or std.mem.startsWith(u8, en.name, pad_prefix)) continue;
-        const raw = try src.readBytes(allocator, en);
+        const raw = try src.readBytesReported(allocator, en, report, report_ctx);
         defer allocator.free(raw);
         try writer.add(en.name, en.dtype, en.dims(), raw, false);
         summary.bytes_before += raw.len;
@@ -1444,7 +1465,7 @@ fn verifyOneFile(
 
         const src_val = src.root.get(name) orelse return error.MissingStqTensor;
         const src_en = try TensorEntry.parse(name, src_val);
-        const src_bytes = try src.readBytes(allocator, src_en);
+        const src_bytes = try src.readBytesReported(allocator, src_en, report, report_ctx);
         defer allocator.free(src_bytes);
 
         const t_suffix = if (meta.tile_order == .pair_major) ".trellis_pm" else ".trellis";
@@ -1459,11 +1480,11 @@ fn verifyOneFile(
         const suh_en = try TensorEntry.parse(suh_key, stq.root.get(suh_key) orelse return error.MissingStqTensor);
         const svh_en = try TensorEntry.parse(svh_key, stq.root.get(svh_key) orelse return error.MissingStqTensor);
 
-        const t_bytes = try stq.readBytes(allocator, t_en);
+        const t_bytes = try stq.readBytesReported(allocator, t_en, report, report_ctx);
         defer allocator.free(t_bytes);
-        const suh_bytes = try stq.readBytes(allocator, suh_en);
+        const suh_bytes = try stq.readBytesReported(allocator, suh_en, report, report_ctx);
         defer allocator.free(suh_bytes);
-        const svh_bytes = try stq.readBytes(allocator, svh_en);
+        const svh_bytes = try stq.readBytesReported(allocator, svh_en, report, report_ctx);
         defer allocator.free(svh_bytes);
 
         if (t_bytes.len % @sizeOf(u16) != 0 or suh_bytes.len % @sizeOf(u16) != 0 or svh_bytes.len % @sizeOf(u16) != 0) {
@@ -1627,7 +1648,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, report: ?Rep
             const hf_ptr: ?*const OpenedFile = if (shard_hf) |*hf| hf else hf_single;
             try quantizeOneFile(allocator, io, s, opts.in_path, target.dir, target.name, hf_ptr, recipe_rules, opts, &summary, report, report_ctx);
         } else {
-            try dequantizeOneFile(allocator, io, opts.in_path, target.dir, target.name, opts, &summary);
+            try dequantizeOneFile(allocator, io, opts.in_path, target.dir, target.name, opts, &summary, report, report_ctx);
         }
         return summary;
     }
@@ -1669,7 +1690,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, report: ?Rep
             const hf_ptr: ?*const OpenedFile = if (shard_hf) |*hf| hf else hf_single;
             try quantizeOneFile(allocator, io, s, in_file, out_dir, fname, hf_ptr, recipe_rules, opts, &summary, report, report_ctx);
         } else {
-            try dequantizeOneFile(allocator, io, in_file, out_dir, fname, opts, &summary);
+            try dequantizeOneFile(allocator, io, in_file, out_dir, fname, opts, &summary, report, report_ctx);
         }
         const out_file_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ opts.out_path, fname }, 0);
         defer allocator.free(out_file_z);
@@ -2282,4 +2303,45 @@ test "stq_tensor: mixed-precision recipe, 3D stacked/per-slice/shared Hessians, 
         .dec = .{ .codebook = .spec1, .window = .w16, .table = spec1_tid },
         .min_numel = 1024,
     }, null, null));
+}
+
+test "stq_tensor: readBytesReported names failing tensor and byte size through report callback" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const header = "{\"big.experts.weight\":{\"dtype\":\"BF16\",\"shape\":[2,4],\"data_offsets\":[0,16]}}";
+    var raw: [8 + header.len + 4]u8 = undefined;
+    std.mem.writeInt(u64, raw[0..8], header.len, .little);
+    @memcpy(raw[8..][0..header.len], header);
+    @memset(raw[8 + header.len ..], 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "trunc.safetensors", .data = &raw });
+
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(tmp_abs);
+    const in_path = try std.fmt.allocPrint(t.allocator, "{s}/trunc.safetensors", .{tmp_abs});
+    defer t.allocator.free(in_path);
+
+    var opened = try OpenedFile.open(t.allocator, in_path);
+    defer opened.close();
+    const entries = try opened.collectEntries(t.allocator);
+    defer t.allocator.free(entries);
+
+    const Capture = struct {
+        buf: [256]u8 = undefined,
+        len: usize = 0,
+        fn cb(ctx: ?*anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const n = @min(line.len, self.buf.len);
+            @memcpy(self.buf[0..n], line[0..n]);
+            self.len = n;
+        }
+    };
+    var cap = Capture{};
+    try t.expectError(error.TruncatedSafetensors, opened.readBytesReported(t.allocator, entries[0], Capture.cb, &cap));
+    const msg = cap.buf[0..cap.len];
+    try t.expect(std.mem.indexOf(u8, msg, "big.experts.weight") != null);
+    try t.expect(std.mem.indexOf(u8, msg, "16 bytes") != null);
+    try t.expect(std.mem.indexOf(u8, msg, "TruncatedSafetensors") != null);
 }
