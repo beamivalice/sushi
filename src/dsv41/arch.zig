@@ -482,6 +482,14 @@ pub fn ownsModuleDecodeState(xfm: Model) bool {
     return !m.serves_rows;
 }
 
+/// Calibrated sqrt-softplus router penalties for `--expert-cache-bias low|medium|high|max`.
+pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
+    .low = 0.35,
+    .medium = 0.60,
+    .high = 0.90,
+    .max = 1.50,
+};
+
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     const stq = config.expert_layout == .exl3_k4;
     return .{ .drop_expert = true, .prefetch = true, .cache_bias = stq, .tile_major = stq, .stq_experts = if (config.dsv41) |c| c.expert_dec != null else false };

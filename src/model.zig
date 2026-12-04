@@ -117,7 +117,7 @@ pub const LoadOverrides = struct {
     budget_settings_conflict: bool = false,
     preserve_thinking: ?bool = null,
     /// model-settings.json `expert_cache_bias`; `expertCacheBias` resolves it under the flag.
-    expert_cache_bias: ?f32 = null,
+    expert_cache_bias: ?model_settings_mod.ExpertCacheBias = null,
     vision: ?bool = null,
     max_tokens: ?u32 = null,
     /// The per-model `yarn_factor` the config was parsed with; null = none applied (unset, or an arch that ignores it).
@@ -1072,9 +1072,23 @@ pub const ModelConfig = struct {
         return self.ssd_prefetch orelse self.overrides.ssd_prefetch orelse default_ssd_prefetch;
     }
 
-    /// The cache-favoring pick's bias (`--expert-cache-bias`): the launch flag, else the model setting, else 0 (exact).
+    /// The unresolved `--expert-cache-bias` setting: the launch flag, else the model setting, else `off`.
+    pub fn expertCacheBiasSetting(self: *const ModelConfig) model_settings_mod.ExpertCacheBias {
+        return model_settings_mod.expert_cache_bias_flag orelse self.overrides.expert_cache_bias orelse .off;
+    }
+
+    /// The cache-favoring pick's native router penalty (`--expert-cache-bias`): presets resolve per architecture,
+    /// raw floats pass through in router units, `off` / `0` is exact.
     pub fn expertCacheBias(self: *const ModelConfig) f32 {
-        return model_settings_mod.expert_cache_bias_flag orelse self.overrides.expert_cache_bias orelse 0;
+        return self.expertCacheBiasSetting().resolve(@import("arch/admission.zig").cacheBiasScale(self));
+    }
+
+    /// The cache-favoring pick's effective native router penalty for this model's arch + layout: 0 when the layout's
+    /// router does not bias picks (`ExpertStreamTraits.cache_bias == false`).
+    pub fn effectiveExpertCacheBias(self: *const ModelConfig) f32 {
+        const admission = @import("arch/admission.zig");
+        if (!admission.expertStream(self).cache_bias) return 0;
+        return self.expertCacheBias();
     }
 
     /// Whether DeepSeek-V4.1 decodes on Sushi Cooler: the launch flag, else the model setting, else on.

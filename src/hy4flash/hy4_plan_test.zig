@@ -418,7 +418,7 @@ fn BiasedCache(comptime bytes: u64) type {
     return struct {
         pub fn prepare(a: std.mem.Allocator, config: *@import("../model.zig").ModelConfig, dir: []const u8) !void {
             try StreamedCache(bytes).prepare(a, config, dir);
-            config.overrides.expert_cache_bias = @import("../model_settings.zig").expert_cache_bias_max;
+            config.overrides.expert_cache_bias = .{ .preset = .max };
         }
     };
 }

@@ -549,6 +549,14 @@ pub fn ownsModuleDecodeState(xfm: Model) bool {
     return !m.serves_requests;
 }
 
+/// Calibrated sigmoid-score (0..1) router penalties for `--expert-cache-bias low|medium|high|max`.
+pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
+    .low = 0.05,
+    .medium = 0.15,
+    .high = 0.35,
+    .max = 1.00,
+};
+
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     return .{
         .prefetch = true,

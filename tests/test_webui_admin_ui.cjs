@@ -26,7 +26,7 @@ const KEYS = [
   { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 }, { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
   { name: 'preserve_thinking', type: 'bool' }, { name: 'vision', type: 'bool' }, { name: 'ds41_cooler', type: 'bool' }, { name: 'qwen_cooler', type: 'bool' },
   { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 }, { name: 'yarn_factor', type: 'choice', choices: ['2', '4'] },
-  { name: 'expert_cache_bias', type: 'number', min: 0, max: 2 },
+  { name: 'expert_cache_bias', type: 'choice', choices: ['off', 'low', 'medium', 'high', 'max'], min: 0, max: 2 },
   { name: 'prefill_chunk_max', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192'] },
   { name: 'prefill_chunk_min', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192'] },
   { name: 'max_concurrent', type: 'int', min: 1, max: 32 }, { name: 'max_kv_tokens', type: 'int', min: 0, max: 4294967295 },
@@ -1539,52 +1539,63 @@ async function main() {
       await page.fill('#portNum', '81');
       assert.equal(await page.textContent('.set[data-key="port"] .bad'), '', 'typing clears the refusal');
     });
-    await scenario('Expert cache bias is an enable toggle, off by default, whose slider starts at 0.2 and stops at 2, and turning it off saves 0', { path: '/models#Deep-C', open: { mode: 'advanced' },
-      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 0 }; } }, async ({ page, server }) => {
-      const toggle = `${row('expert_cache_bias')} input[type="checkbox"]`, slider = `${row('expert_cache_bias')} input[type="range"]`;
-      await page.waitForSelector(toggle);
+    await scenario('Expert cache bias is a segmented Off/Low/Medium/High/Max control with no checkbox or slider, Off by default', { path: '/models#Deep-C', open: { mode: 'advanced' },
+      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 'off' }; } }, async ({ page, server }) => {
+      const seg = `${row('expert_cache_bias')} .seg`;
+      await page.waitForSelector(seg);
       assert.match(await page.textContent(`${row('expert_cache_bias')} .lab`), /Expert cache bias/);
       assert.match(await page.textContent(`${row('expert_cache_bias')}`), /Approximate routing for faster SSD streaming/);
-      assert.equal(await page.isChecked(toggle), false, 'off, so exact, until the person enables it');
-      assert.equal(await page.isVisible(slider), false, 'no slider while off');
-      await page.check(toggle);
-      assert.equal(await page.isVisible(slider), true);
-      assert.equal(await page.inputValue(slider), '0.2', 'enabling starts at 0.2');
-      assert.equal(await page.getAttribute(slider, 'max'), '2');
+      assert.equal(await page.locator(`${row('expert_cache_bias')} input[type="checkbox"]`).count(), 0, 'no checkbox');
+      assert.equal(await page.locator(`${row('expert_cache_bias')} input[type="range"]`).count(), 0, 'no slider');
+      assert.deepEqual(await page.locator(`${seg} button`).allTextContents(), ['Off', 'Low', 'Medium', 'High', 'Max']);
+      assert.equal(await page.getAttribute(`${seg} button:text-is("Off")`, 'aria-pressed'), 'true', 'Off is pressed by default');
+      await page.click(`${seg} button:text-is("Medium")`);
+      assert.equal(await page.getAttribute(`${seg} button:text-is("Medium")`, 'aria-pressed'), 'true');
+      // Rebuilding rows on a settings poll keeps the unset baseline, so clicking Off clears the dirty state.
+      server.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'ssd_prefetch', 'expert_cache_bias'];
+      await settle(page, 16_000);
+      await page.waitForSelector(row('ssd_prefetch'));
+      assert.equal(await page.getAttribute(`${seg} button:text-is("Medium")`, 'aria-pressed'), 'true');
+      await page.click(`${seg} button:text-is("Off")`);
+      assert.equal(await page.isVisible('.savebar'), false, 'reverting to Off on an unset model leaves 0 changes');
+      await page.click(`${seg} button:text-is("Medium")`);
       await page.click('.savebar button:text-is("Save")');
       await page.waitForSelector('.toast');
-      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { expert_cache_bias: 0.2 } });
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { expert_cache_bias: 'medium' } });
     });
-    await scenario('a saved Expert cache bias value the server ignores shows on its row, with the toggle off', { path: '/models#Deep-C', open: { mode: 'advanced' },
-      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 0 };
-        s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ invalid: { key: 'expert_cache_bias', value: 3, expected: 'a number from 0 to 2' } }) }); } }, async ({ page }) => {
-      const toggle = `${row('expert_cache_bias')} input[type="checkbox"]`;
-      await page.waitForSelector(toggle);
-      assert.equal(await page.isChecked(toggle), false, 'an ignored saved value loads exact, so the toggle is off');
+    await scenario('a saved Expert cache bias value the server ignores shows on its row, with Off pressed', { path: '/models#Deep-C', open: { mode: 'advanced' },
+      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 'off' };
+        s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ invalid: { key: 'expert_cache_bias', value: 3, expected: 'one of off, low, medium, high, max, or a number from 0 to 2' } }) }); } }, async ({ page }) => {
+      const seg = `${row('expert_cache_bias')} .seg`;
+      await page.waitForSelector(seg);
+      assert.equal(await page.getAttribute(`${seg} button:text-is("Off")`, 'aria-pressed'), 'true', 'an ignored saved value loads exact, so Off is pressed');
       const bad = await page.textContent(`${row('expert_cache_bias')} .bad`);
       assert.match(bad, /3/);
-      assert.match(bad, /a number from 0 to 2/);
+      assert.match(bad, /one of off, low, medium, high, max, or a number from 0 to 2/);
       assert.match(bad, /ignored/);
     });
-    await scenario('turning Expert cache bias off saves 0 and hides its slider', { path: '/models#Deep-C', open: { mode: 'advanced' },
-      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 0 };
+    await scenario('turning Expert cache bias off from a saved preset or legacy float saves "off"', { path: '/models#Deep-C', open: { mode: 'advanced' },
+      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 'off' };
         s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ file: 0.6, source: 'file' }) }); } }, async ({ page, server }) => {
-      const toggle = `${row('expert_cache_bias')} input[type="checkbox"]`, slider = `${row('expert_cache_bias')} input[type="range"]`;
-      await page.waitForSelector(toggle);
-      assert.equal(await page.isChecked(toggle), true);
-      assert.equal(await page.inputValue(slider), '0.6');
-      await page.uncheck(toggle);
-      assert.equal(await page.isVisible(slider), false);
+      const seg = `${row('expert_cache_bias')} .seg`;
+      await page.waitForSelector(seg);
+      assert.equal(await page.locator(`${seg} button[aria-pressed="true"]`).count(), 0, 'custom numeric value matches no preset button');
+      assert.match(await page.textContent(`${row('expert_cache_bias')} .hint`), /Custom value \(0\.6\)/);
+      await page.click(`${seg} button:text-is("Off")`);
+      assert.equal(await page.getAttribute(`${seg} button:text-is("Off")`, 'aria-pressed'), 'true');
       await page.click('.savebar button:text-is("Save")');
       await page.waitForSelector('.toast');
-      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { expert_cache_bias: 0 } });
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { expert_cache_bias: 'off' } });
     });
-    await scenario('--expert-cache-bias at launch locks Expert cache bias and names the flag', { path: '/models#Deep-C', open: { mode: 'advanced' },
-      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'expert_cache_bias']; s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ flag: '0.3', source: 'flag', locked: true }) }); } }, async ({ page }) => {
-      const box = `${row('expert_cache_bias')} input[type="checkbox"]`;
-      await page.waitForSelector(box);
-      assert.equal(await page.isDisabled(box), true);
-      assert.match(await page.textContent(row('expert_cache_bias')), /--expert-cache-bias 0\.3/);
+    await scenario('--expert-cache-bias at launch locks Expert cache bias, highlights a preset, and names the flag', { path: '/models#Deep-C', open: { mode: 'advanced' },
+      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'expert_cache_bias']; s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ flag: 'medium', source: 'flag', locked: true }) }); } }, async ({ page }) => {
+      const seg = `${row('expert_cache_bias')} .seg`;
+      await page.waitForSelector(seg);
+      for (const name of ['Off', 'Low', 'Medium', 'High', 'Max']) {
+        assert.equal(await page.isDisabled(`${seg} button:text-is("${name}")`), true);
+      }
+      assert.equal(await page.getAttribute(`${seg} button:text-is("Medium")`, 'aria-pressed'), 'true');
+      assert.match(await page.textContent(row('expert_cache_bias')), /--expert-cache-bias medium/);
     });
     await scenario('a refused model setting names a label, not a key, and raises no toast', { serverOpts: { limits: true }, path: '/models#Qwen-A', open: { mode: 'advanced' } }, async ({ page }) => {
       await page.waitForSelector(`${row('max_concurrent')} input`);

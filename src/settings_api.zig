@@ -90,7 +90,7 @@ fn overrideValue(o: model_settings.Override, name: []const u8) ?std.json.Value {
     if (eql(u8, name, "qwen_cooler")) return if (o.qwen_cooler) |v| .{ .bool = v } else null;
     if (eql(u8, name, "max_tokens")) return if (o.max_tokens) |v| .{ .integer = v } else null;
     if (eql(u8, name, "yarn_factor")) return if (o.yarn_factor) |v| .{ .string = if (v == 2) "2" else "4" } else null;
-    if (eql(u8, name, "expert_cache_bias")) return if (o.expert_cache_bias) |v| .{ .float = v } else null;
+    if (eql(u8, name, "expert_cache_bias")) return if (o.expert_cache_bias) |v| v.toJsonValue() else null;
     if (eql(u8, name, "prefill_chunk_max")) return if (o.prefill_chunk_max) |v| .{ .integer = v } else null;
     if (eql(u8, name, "prefill_chunk_min")) return if (o.prefill_chunk_min) |v| .{ .integer = v } else null;
     if (eql(u8, name, "max_concurrent")) return if (o.max_concurrent) |v| .{ .integer = v } else null;
@@ -147,7 +147,7 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
         .preserve_thinking = model_settings.default_preserve_thinking,
         .vision = model_settings.VisionChoice.resolve(null, null, model_load.visionDefaultOn(&bare, bare.expert_streaming)).on,
         .max_tokens = request_policy.filledMaxTokensWith(0, bare.defaultMaxTokens()),
-        .expert_cache_bias = 0,
+        .expert_cache_bias = .off,
         .loop = false,
         .loop_cd_omega = 0,
         .loop_cd_ref = .prev,
@@ -191,6 +191,7 @@ fn writeSpec(w: *std.Io.Writer, spec: model_settings.KeySpec) !void {
         .choice => if (spec.choices.len > 0) {
             try w.writeAll(",\"choices\":");
             try writeJson(w, spec.choices);
+            if (spec.allow_number) try w.print(",\"min\":{d},\"max\":{d}", .{ spec.min, spec.max });
         } else try w.writeAll(",\"path\":true"),
         .bool => {},
     }
@@ -1875,7 +1876,7 @@ test "settings api: a saved value the loader ignores is reported on its key as i
     const bad = bias.get("invalid").?.object;
     try testing.expectEqualStrings("expert_cache_bias", bad.get("key").?.string);
     try testing.expectEqual(@as(i64, 3), bad.get("value").?.integer);
-    try testing.expectEqualStrings("a number from 0 to 2", bad.get("expected").?.string);
+    try testing.expectEqualStrings("one of off, low, medium, high, max, or a number from 0 to 2", bad.get("expected").?.string);
     try testing.expect(settings.get("kv_quant").?.object.get("invalid") == null);
     try testing.expect(settings.get("ssd_budget_gb").?.object.get("invalid") == null);
 }
@@ -3392,11 +3393,12 @@ test "settings api: unloaded and loaded BF16 cache-bias packs expose and save ex
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const plan = parseRequest(arena, "{\"model\":\"Qwen4-35B-A3B\",\"set\":{\"expert_cache_bias\":0.25}}").ok;
+    const preset_plan = parseRequest(arena, "{\"model\":\"Qwen4-35B-A3B\",\"set\":{\"expert_cache_bias\":\"medium\"}}").ok;
     const spath = try std.fmt.allocPrint(a, "{s}/model-settings.json", .{model_path});
     defer a.free(spath);
     var host: TestHost = .{ .io = io, .path = spath };
     try testing.expect((try save(&host, arena, io, spath, plan, model_path, stub_row.fit)) == .saved);
-    try testing.expect((try save(&host, arena, io, spath, plan, model_path, loaded_fit)) == .saved);
+    try testing.expect((try save(&host, arena, io, spath, preset_plan, model_path, loaded_fit)) == .saved);
 
     // Non-STQ packs on archs whose non-STQ router does not bias picks (e.g. hy_v4_flash BF16, deepseek_v41 MXFP4)
     // remain disabled in `/v1/settings` and refused on save.

@@ -375,6 +375,14 @@ pub fn ownsModuleDecodeState(xfm: Model) bool {
     return false;
 }
 
+/// Calibrated softmax-logit router penalties for `--expert-cache-bias low|medium|high|max`.
+pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
+    .low = 0.20,
+    .medium = 0.50,
+    .high = 1.00,
+    .max = 2.00,
+};
+
 /// A quantized pack drops experts by its usage list; every streamed layout's router can favour the cached experts.
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     const bf16 = config.expert_layout == .bf16_fused or config.expert_layout == .bf16_individual;

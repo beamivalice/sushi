@@ -673,13 +673,14 @@ fn residentWaits(slots: ?u64) !void {
 
 test "hy4 stq served: --expert-cache-bias on a streamed load raises the decode's cache hit rate, and at its most no decode route misses (HY4_STQ_TINY)" {
     const settings = @import("../model_settings.zig");
-    const exact = try streamedDecode(4, 0);
-    const biased = try streamedDecode(4, settings.expert_cache_bias_max);
+    const exact = try streamedDecode(4, .off);
+    const preset_max = try streamedDecode(4, .{ .preset = .max });
+    const raw_max = try streamedDecode(4, .{ .raw = settings.expert_cache_bias_max });
     // The exact picks miss the cache: the case has something to raise.
     try testing.expect(exact.hits < exact.routes);
-    try testing.expect(biased.hits * exact.routes > exact.hits * biased.routes);
-    // 8 outranks any sigmoid score plus the router's bias: every pick is an expert the layer's cache holds.
-    try testing.expectEqual(biased.routes, biased.hits);
+    try testing.expect(preset_max.hits * exact.routes > exact.hits * preset_max.routes);
+    try testing.expect(raw_max.hits * exact.routes > exact.hits * raw_max.routes);
+    try testing.expectEqual(raw_max.routes, raw_max.hits);
 }
 
 test "hy4 stq served: a resident stream's log carries no [expert-stream] breakdown, a streamed one's and a resident one's at debug do (HY4_STQ_TINY)" {
@@ -739,7 +740,7 @@ const DecodeRoutes = struct { routes: u64, hits: u64 };
 
 /// The expert stream's routes and cache hits over 24 decode rows after a 40-row prompt, the tiny STQ pack's experts
 /// streamed through `slots` cache slots a layer under `--expert-cache-bias` `bias` (as the model setting).
-fn streamedDecode(slots: u64, bias: f32) !DecodeRoutes {
+fn streamedDecode(slots: u64, bias: @import("../model_settings.zig").ExpertCacheBias) !DecodeRoutes {
     const Trunk = @import("../trunk.zig").Trunk;
     const settings = @import("../model_settings.zig");
     const expert_stats = @import("../expert_stats.zig");
@@ -774,7 +775,8 @@ fn streamedDecode(slots: u64, bias: f32) !DecodeRoutes {
     for (ids[40..]) |*id| _ = try hostRows(&o, try o.own(try xfm.forward(try o.own(mlx.mlx_array_new_data(id, &[_]c_int{ 1, 1 }, 2, .uint32)))));
     const after = expert_stats.process.snapshot();
     const got: DecodeRoutes = .{ .routes = after.routes - before.routes, .hits = after.hits - before.hits };
-    diag("streamed decode, {d} slots, bias {d}: {d}/{d} hits\n", .{ slots, bias, got.hits, got.routes });
+    var bias_buf: [32]u8 = undefined;
+    diag("streamed decode, {d} slots, bias {s}: {d}/{d} hits\n", .{ slots, bias.formatLabel(&bias_buf), got.hits, got.routes });
     return got;
 }
 
