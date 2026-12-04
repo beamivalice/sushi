@@ -830,9 +830,9 @@
     const cached = Math.max(0, (c.prefix_cache_tokens_total || 0) - base.cached);
     const eff = prompt > 0 ? (cached / prompt * 100) : 0;
 
-    if (el('statPrefillTokens')) el('statPrefillTokens').textContent = compact(prompt);
-    if (el('statCachedTokens')) el('statCachedTokens').textContent = compact(cached);
-    if (el('statCacheEfficiency')) el('statCacheEfficiency').textContent = (prompt > 0 ? fmt(eff, 1) : '-') + '%';
+    put(el('statPrefillTokens'), compact(prompt));
+    put(el('statCachedTokens'), compact(cached));
+    put(el('statCacheEfficiency'), (prompt > 0 ? fmt(eff, 1) : '-') + '%');
 
     const prefillToks = Math.max(0, (c.prefill_tokens_total || 0) - base.prefill);
     const prefillSec = Math.max(0, (h.prefill_time_seconds?.sum || 0) - base.pre_sum);
@@ -845,16 +845,15 @@
     if (el('statAvgPrefillSpeed')) setValue(el('statAvgPrefillSpeed'), prefillRate ? fmt(prefillRate, 1) : '-', prefillRate ? 'tok/s' : '');
     if (el('statAvgDecodeSpeed')) setValue(el('statAvgDecodeSpeed'), genRate ? fmt(genRate, 1) : '-', genRate ? 'tok/s' : '');
 
-    if (el('statActiveNow')) {
-      const running = g.requests_running || 0;
-      const ready = modelList.filter(m => m.state === 'ready').map(m => shortName(m.id));
-      if (running > 0) {
-        el('statActiveNow').textContent = `Running ${running} request(s) on ${ready[0] || 'model'}`;
-        el('statActiveNow').className = 'active-now-card busy';
-      } else {
-        el('statActiveNow').textContent = ready.length ? `Server idle — ${ready.join(', ')} ready` : 'Server idle — no models loaded';
-        el('statActiveNow').className = 'active-now-card';
-      }
+    const running = g.requests_running || 0;
+    const ready = modelList.filter(m => m.state === 'ready').map(m => shortName(m.id));
+    const active = el('statActiveNow');
+    if (running > 0) {
+      put(active, `Running ${running} request(s) on ${ready[0] || 'model'}`);
+      putClass(active, 'active-now-card busy');
+    } else {
+      put(active, ready.length ? `Server idle — ${ready.join(', ')} ready` : 'Server idle — no models loaded');
+      putClass(active, 'active-now-card');
     }
 
     if (d.usage && el('historyRange')?.value === 'today' && el('historyModel')?.value === 'all') {
@@ -877,11 +876,11 @@
   }
 
   function updateUsageHistoryUi(u) {
-    if (el('histRequests')) el('histRequests').textContent = fmtInt(u.requests || 0);
-    if (el('histTotalTokens')) el('histTotalTokens').textContent = compact(u.total_tokens || 0);
-    if (el('histPromptTokens')) el('histPromptTokens').textContent = compact(u.prompt_tokens || 0);
-    if (el('histOutputTokens')) el('histOutputTokens').textContent = compact(u.output_tokens || 0);
-    if (el('histCachedTokens')) el('histCachedTokens').textContent = compact(u.cached_tokens || 0);
+    put(el('histRequests'), fmtInt(u.requests || 0));
+    put(el('histTotalTokens'), compact(u.total_tokens || 0));
+    put(el('histPromptTokens'), compact(u.prompt_tokens || 0));
+    put(el('histOutputTokens'), compact(u.output_tokens || 0));
+    put(el('histCachedTokens'), compact(u.cached_tokens || 0));
   }
 
   function syncUsageModelsDropdown(models) {
@@ -911,8 +910,10 @@
         keepOptions.push(opt);
       }
     }
-    sel.replaceChildren(...keepOptions);
-    sel.value = seenValues.has(current) ? current : 'all';
+    if (keepOptions.length !== sel.options.length || keepOptions.some((opt, i) => opt !== sel.options[i])) {
+      sel.replaceChildren(...keepOptions);
+      sel.value = seenValues.has(current) ? current : 'all';
+    }
   }
   const hover = {}; // canvas id -> mouse x/y in CSS px while the pointer is over it
   const charts = {}; // canvas id -> last draw geometry, for hit-testing
