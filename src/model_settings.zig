@@ -759,6 +759,11 @@ pub fn ctxAboveWindowLine(buf: []u8, ctx: u32, window: u32, yarn: ?u8, source: s
         std.fmt.bufPrint(buf, "{s}{s} {d} is above the {d}-token window this model has without yarn_factor; lower {s} or set yarn_factor", .{ prefix, key, ctx, window, key })) catch null;
 }
 
+fn isLoopKey(key: []const u8) bool {
+    return std.mem.eql(u8, key, "loop") or std.mem.eql(u8, key, "loop_depth") or
+        std.mem.eql(u8, key, "loop_cd_omega") or std.mem.eql(u8, key, "loop_cd_ref");
+}
+
 /// Why the loader ignores `key` for this model, as a sentence for the person editing; null when it takes effect.
 pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
     const eql = std.mem.eql;
@@ -788,7 +793,7 @@ pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
         if (!fit.streams_experts) return "This model does not stream its experts from SSD.";
         if (!fit.stq_experts) return "This pack has no STQ experts, so its router has no cached experts to favour.";
     }
-    if (eql(u8, key, "loop") or eql(u8, key, "loop_depth") or eql(u8, key, "loop_cd_omega") or eql(u8, key, "loop_cd_ref")) {
+    if (isLoopKey(key)) {
         if (!fit.supports_loop) return "This model does not support looped reasoning.";
         if (!fit.loop_available) return "This model has no baked loop adapter (<model-dir>/loop/).";
         return null;
@@ -866,6 +871,11 @@ pub fn refuseEdits(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
         const v = e.value orelse continue;
         const lim = limit(e.key, fit);
         if (lim.disabled) return .{ .key = e.key, .why = lim.why };
+        if (isLoopKey(e.key)) if (fit.cooler_setting) |cs| {
+            if (stateOf(existing, edits, cs)) |cv| if (cv == .bool and !cv.bool) {
+                return .{ .key = e.key, .why = "Looped reasoning requires Sushi Cooler." };
+            };
+        };
         if (v == .string and !choiceAllowed(e.key, v.string, fit)) return .{ .key = e.key, .why = "This model's cache cannot store that width." };
         if (isChunkBound(e.key) and v == .integer and !setting_source.isStaticChunkRung(@intCast(@max(v.integer, 0))))
             return .{ .key = e.key, .why = "This model's prefill chunk is one of " ++ setting_source.static_chunk_rungs_text ++ "." };
@@ -2285,12 +2295,42 @@ test "model_settings: loop keys round-trip, validate bounds, reject invalid valu
     // Fit gating: requires both supports_loop and loop_available.
     const unsupported: Fit = .{ .arch = "other", .streams_experts = false, .has_vision = false };
     const no_baked: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = false };
-    const ready: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true };
+    const ready: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true, .cooler_setting = "qwen_cooler" };
     for ([_][]const u8{ "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" }) |k| {
         try t.expect(!applies(k, unsupported));
         try t.expect(!applies(k, no_baked));
         try t.expect(applies(k, ready));
     }
+
+    // Contradictory Cooler-off + loop edits are refused (both single-request and against existing file state),
+    // while standalone Cooler-off and clearing loop keys remain allowed.
+    var why_buf: [192]u8 = undefined;
+    const both_bad = [_]Edit{
+        .{ .key = "qwen_cooler", .value = .{ .bool = false } },
+        .{ .key = "loop", .value = .{ .bool = true } },
+    };
+    const r_both = refuseEdits(ready, null, &both_bad, &why_buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("loop", r_both.key);
+    try t.expect(std.mem.indexOf(u8, r_both.why, "Sushi Cooler") != null);
+
+    var existing_off = try parse(t.allocator, "{\"qwen_cooler\": false}");
+    defer existing_off.deinit();
+    const existing_map = existing_off.parsed.?.value.object;
+    const set_depth = [_]Edit{.{ .key = "loop_depth", .value = .{ .integer = 3 } }};
+    const r_existing = refuseEdits(ready, existing_map, &set_depth, &why_buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("loop_depth", r_existing.key);
+
+    const only_cooler_off = [_]Edit{.{ .key = "qwen_cooler", .value = .{ .bool = false } }};
+    try t.expect(refuseEdits(ready, null, &only_cooler_off, &why_buf) == null);
+
+    const clear_loop = [_]Edit{.{ .key = "loop", .value = null }};
+    try t.expect(refuseEdits(ready, existing_map, &clear_loop, &why_buf) == null);
+
+    const reenable_both = [_]Edit{
+        .{ .key = "qwen_cooler", .value = null },
+        .{ .key = "loop", .value = .{ .bool = true } },
+    };
+    try t.expect(refuseEdits(ready, existing_map, &reenable_both, &why_buf) == null);
 }
 
 test "M-09: model_settings load and writeSectionsLocked handle empty or relative paths safely without writing .tmp to CWD" {

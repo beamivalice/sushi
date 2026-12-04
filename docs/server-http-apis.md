@@ -619,7 +619,10 @@ launch flag is gone ([flags](flags.md#removed)). Built-in GLM and DeepSeek words
 - `/props` `settings.loop` (and `/v1/models` `meta.loop`, and each model row's `loop` in `GET /v1/settings`) reports
   arch-neutral looped-decoder status: `{"supported":bool,"baked_available":bool,"active":bool,"depth":int,"trained_passes":int,"cd_omega":number,"cd_ref":"prev"|"first","source":"flag"|"model"|"default"}`.
   `baked_available` probes `<model-dir>/loop/` (`loop.json` or `loop_adapter_mlx.json`) only when `supported` is true
-  (`arch_flags.supportsLoop`); non-loop architectures never probe the filesystem and report `supported: false, baked_available: false, active: false`.
+  (`arch_flags.supportsLoop`, which requires both a loop-capable architecture and a Sushi Cooler-eligible pack/load — STQ
+  packs, Qwen3.8 BF16, or DeepSeek-V4.1 FP8+MXFP4 checkpoints without an MLX opt-out); non-loop architectures and legacy
+  MLX packs/opt-outs (such as affine-EXL3 Qwen3.8 or `*_cooler: false`) never probe the filesystem and report
+  `supported: false, baked_available: false, active: false` on loaded and unloaded rows alike.
   Default-off invariant: without launch `--loop` / `--loop-depth >= 2` or per-model `loop: true` in `model-settings.json`,
   looping stays off (`active: false`, `depth: 1`, `source: "default"`). Launch flags (`--no-loop` / `--loop off`, `--loop [<dir>]`,
   `--loop-depth`, `--loopcd-omega`, `--loopcd-ref`) outrank `model-settings.json`.

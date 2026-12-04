@@ -152,12 +152,23 @@ test "qwen4 flags: loop flags accepted on Cooler, refused on MLX engine/gap and 
     try std.testing.expectEqualStrings("--loopcd-omega and --loopcd-ref need --loop", flags.archFlagRefusal(&c, .{ .loop = .{ .cd_omega = 0.25 } }).?);
     try std.testing.expectEqualStrings("--loop-depth >= 2 cannot be combined with --no-loop or --loop off", flags.archFlagRefusal(&c, .{ .loop = .{ .no_loop = true, .depth = 3 } }).?);
     try std.testing.expectEqualStrings("--loopcd-omega acts between passes: it needs --loop-depth 2 or more", flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true, .depth = 1, .cd_omega = 0.25 } }).?);
-    // MLX opt-out and non-Cooler gap refuse --loop.
+    // MLX opt-out and non-Cooler gap refuse --loop and report supportsLoop == false, while --no-loop / --loop off stay accepted.
     c.cooler.ask = .flag;
+    try std.testing.expect(!flags.supportsLoop(&c));
     try std.testing.expect(std.mem.indexOf(u8, flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }).?, "--qwen-mlx-engine") != null);
+    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .no_loop = true } }) == null);
+    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .loop_flag_given = true, .no_loop = true } }) == null);
     c.cooler.ask = .setting;
+    try std.testing.expect(!flags.supportsLoop(&c));
     try std.testing.expect(std.mem.indexOf(u8, flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }).?, "qwen_cooler") != null);
+    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .no_loop = true } }) == null);
     c.cooler.ask = .none;
+    c.expert_quant_codebook = .mcg;
+    try std.testing.expect(!flags.supportsLoop(&c));
+    try std.testing.expect(std.mem.indexOf(u8, flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }).?, "Sushi Cooler") != null);
+    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .no_loop = true } }) == null);
+    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .loop_flag_given = true, .no_loop = true } }) == null);
     c.expert_layout = .mxfp4_split;
+    try std.testing.expect(!flags.supportsLoop(&c));
     try std.testing.expect(std.mem.indexOf(u8, flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }).?, "Sushi Cooler") != null);
 }

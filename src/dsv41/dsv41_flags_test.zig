@@ -100,4 +100,16 @@ test "dsv41 flags: loop flags are accepted on deepseek_v41, invalid combinations
         try std.testing.expect(std.mem.startsWith(u8, why, "--loop"));
         try std.testing.expect(std.mem.indexOf(u8, why, other) != null);
     }
+
+    // MLX opt-outs disable loop support and refuse `--loop` cleanly before weights load, while `--no-loop` / `--loop off` stay accepted.
+    ds.cooler.ask = .flag;
+    try std.testing.expect(!flags.supportsLoop(&ds));
+    try std.testing.expect(std.mem.indexOf(u8, flags.archFlagRefusal(&ds, .{ .loop = .{ .enabled = true } }).?, "--ds41-mlx-engine") != null);
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .no_loop = true } }) == null);
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .loop_flag_given = true, .no_loop = true } }) == null);
+    ds.cooler.ask = .setting;
+    try std.testing.expect(!flags.supportsLoop(&ds));
+    try std.testing.expect(std.mem.indexOf(u8, flags.archFlagRefusal(&ds, .{ .loop = .{ .enabled = true } }).?, "ds41_cooler") != null);
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .no_loop = true } }) == null);
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .loop_flag_given = true, .no_loop = true } }) == null);
 }

@@ -178,11 +178,26 @@ fn archSupportsLoop(comptime t: registry.Tag) bool {
     return comptime hasDecl(t, "supports_loop") and flagsOf(t).supports_loop;
 }
 
-/// True iff this model's architecture declares looped-decoder support (`supports_loop = true`).
-pub fn supportsLoop(config: *const model.ModelConfig) bool {
-    const tag = arch_config.tagOf(config) orelse return false;
+/// True iff the named architecture declares looped-decoder support (`supports_loop = true`),
+/// ignoring runtime pack/Cooler eligibility.
+pub fn archDeclaresLoop(model_type: []const u8) bool {
+    const tag = registry.ofModelType(model_type) orelse return false;
     return switch (tag) {
         inline else => |t| comptime archSupportsLoop(t),
+    };
+}
+
+/// True iff this model's architecture declares looped-decoder support (`supports_loop = true`)
+/// and this pack/load is eligible to run on Sushi Cooler (looped decoding is Cooler-only).
+pub fn supportsLoop(config: *const model.ModelConfig) bool {
+    const tag = arch_config.tagOf(config) orelse return false;
+    const arch_ok = switch (tag) {
+        inline else => |t| comptime archSupportsLoop(t),
+    };
+    if (!arch_ok) return false;
+    return switch (@import("../cooler_side.zig").sideOf(config)) {
+        .engine, .mlx_in_test => true,
+        .mlx_no_engine, .mlx_gap, .mlx_by_flag, .mlx_by_setting => false,
     };
 }
 
@@ -291,6 +306,7 @@ fn settingsFitWith(config: *const model.ModelConfig, stub: bool) model_settings.
     const unserved = arch_config.fact(config, "mtp_unserved");
     const exclusive = if (stub) arch_config.fact(config, "exclusive_decode") else arch_config.exclusiveDecode(config);
     const row_cap = if (stub) arch_sched.staticRowCap(config) else arch_sched.rowCap(config);
+    const supports_loop = supportsLoop(config);
     return .{
         .arch = config.model_type,
         .streams_experts = config.supportsExpertStreaming(),
@@ -308,8 +324,8 @@ fn settingsFitWith(config: *const model.ModelConfig, stub: bool) model_settings.
         .cooler_setting = coolerSettingName(config),
         .exclusive_decode = exclusive,
         .max_concurrent_cap = if (exclusive) 1 else @intCast(row_cap orelse sched_policy.MAX_BATCH_GROUP),
-        .supports_loop = supportsLoop(config),
-        .loop_available = config.loop.baked_available or config.loop.active,
+        .supports_loop = supports_loop,
+        .loop_available = supports_loop and (config.loop.baked_available or config.loop.active),
     };
 }
 
@@ -364,10 +380,16 @@ pub fn settingsKvQuantIgnoredLine(config: *const model.ModelConfig) ?[]const u8 
     }
 }
 
-/// Model-settings.json loop keys on an arch that does not support looped decoding are ignored with one line, never a refusal.
+/// Model-settings.json loop keys on a model or load that cannot run looped decoding are ignored with one line, never a refusal.
 pub fn settingsLoopIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
     if (supportsLoop(config)) return null;
     if (config.overrides.loop == null and config.overrides.loop_depth == null and config.overrides.loop_cd_omega == null and config.overrides.loop_cd_ref == null) return null;
+    if (arch_config.tagOf(config)) |tag| {
+        const arch_ok = switch (tag) {
+            inline else => |t| comptime archSupportsLoop(t),
+        };
+        if (arch_ok) return "model-settings.json loop settings are ignored: looped decoding requires Sushi Cooler";
+    }
     return "model-settings.json loop settings are ignored: this model does not support looped decoding";
 }
 
