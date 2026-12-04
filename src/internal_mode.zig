@@ -77,8 +77,10 @@ pub const Refusal = enum {
     /// The command is not accepted in the box's state for this `n`.
     state,
     quarantined,
-    /// `form` or `join` while a request is still in flight.
+    /// `form` or `join` while a request is still in flight, or `drain` while a start callback still runs.
     busy,
+    /// `form` or `join` for the attempt already accepted, naming another group, role or rank.
+    conflict,
 };
 
 pub const Outcome = union(enum) {
@@ -94,6 +96,8 @@ pub const Shape = struct {
     group: ?Group = null,
     /// Monotonic time by which the formation must have reported.
     limit_ms: i64 = 0,
+    /// Digest of what the table does not hold (rank, coordinator, devices), so a repeat can be told from a change.
+    key: u64 = 0,
 };
 
 /// The attempt state table of one box: pure, no clock, no I/O.
@@ -109,16 +113,19 @@ pub const Attempt = struct {
     group: ?Group = null,
     entered_ms: i64 = 0,
     form_limit_ms: i64 = 0,
+    shape_key: u64 = 0,
     quarantined: bool = false,
     failure: Failure = .none,
     /// Set from `formed` until the group is gone.
     grouped: bool = false,
+    /// Set from an accepted `form` or `join` until the backend's start callback has returned.
+    starting: bool = false,
 
     pub fn command(self: *Attempt, cmd: Cmd, n: u64, shape: Shape, now_ms: i64) Outcome {
         self.tick(now_ms);
-        if (self.quarantined) return .{ .refused = .quarantined };
         if (n == 0) return .{ .refused = .invalid };
         if (n < self.highWater()) return .{ .refused = .stale };
+        if (self.quarantined) return .{ .refused = .quarantined };
         return switch (cmd) {
             .drain => self.drain(n, now_ms),
             .form => self.form(.leader, n, shape, now_ms),
@@ -153,6 +160,7 @@ pub const Attempt = struct {
         if (n <= self.fence) return .{ .refused = .stale };
         if (n == self.n) return if (self.state == .draining) .noop else .{ .refused = .state };
         if (!self.atRest()) return .{ .refused = .state };
+        if (self.starting) return .{ .refused = .busy };
         self.n = n;
         self.failure = .none;
         self.rest(.draining, now_ms);
@@ -160,13 +168,28 @@ pub const Attempt = struct {
     }
 
     fn form(self: *Attempt, role: Role, n: u64, shape: Shape, now_ms: i64) Outcome {
-        if (n != self.n or self.state != .draining) return .{ .refused = .state };
+        if (n != self.n) return .{ .refused = .state };
+        if (self.state == .forming or self.state == .formed) return self.repeated(role, shape);
+        if (self.state != .draining) return .{ .refused = .state };
         self.role = role;
         self.size = shape.size;
         self.group = shape.group;
+        self.shape_key = shape.key;
         self.form_limit_ms = shape.limit_ms;
+        self.starting = true;
         self.enter(.forming, now_ms);
         return .{ .ok = .start_formation };
+    }
+
+    /// A second `form` or `join` for the attempt already started: the same request again, or a different one.
+    fn repeated(self: *const Attempt, role: Role, shape: Shape) Outcome {
+        const same = role == self.role and shape.size == self.size and shape.group == self.group and shape.key == self.shape_key;
+        return if (same) .noop else .{ .refused = .conflict };
+    }
+
+    /// The backend's start callback returned, whatever it reported meanwhile.
+    pub fn started(self: *Attempt) void {
+        self.starting = false;
     }
 
     fn release(self: *Attempt, n: u64, now_ms: i64) Outcome {
@@ -192,12 +215,9 @@ pub const Attempt = struct {
                 self.enter(.aborting, now_ms);
                 break :blk .{ .ok = .cancel_formation };
             },
-            .formed => if (self.role == .leader) blk: {
-                self.enter(.releasing, now_ms);
-                break :blk .{ .ok = .begin_release };
-            } else blk: {
+            .formed => blk: {
                 self.enter(.aborting, now_ms);
-                break :blk .{ .ok = .leave_group };
+                break :blk .{ .ok = if (self.role == .leader) .begin_release else .leave_group };
             },
             .releasing => if (n == self.n) .noop else .{ .ok = .none },
             .aborting => .noop,
@@ -238,21 +258,35 @@ pub const Attempt = struct {
         return true;
     }
 
-    /// The formation unwound without a group: a missed deadline, a missing peer, or the cancel of an abort.
+    /// The formation unwound without a group: a missed deadline or a missing peer. One that an abort is already
+    /// cancelling publishes nothing, and `.teardown` (the unwind left transport state behind) quarantines the box.
     pub fn formationFailed(self: *Attempt, n: u64, now_ms: i64, why: Failure) bool {
         if (self.quarantined or n != self.n) return false;
-        if (self.state != .forming and self.state != .aborting) return false;
+        const live = self.state == .forming;
+        if (!live and !(why == .teardown and self.state == .aborting)) return false;
+        if (why == .teardown) self.quarantined = true;
         self.failure = why;
-        self.rest(.aborted, now_ms);
+        if (live) self.rest(.aborted, now_ms);
         return true;
     }
 
-    /// The group is gone and the box runs TP1 again.
+    /// The backend reports the group gone and the box in TP1. A teardown this box runs itself ends in `unwound`.
     pub fn released(self: *Attempt, n: u64, now_ms: i64) bool {
-        if (self.quarantined or n != self.n) return false;
-        if (self.state != .formed and self.state != .releasing) return false;
+        if (self.quarantined or n != self.n or self.state != .formed) return false;
         self.rest(.released, now_ms);
         return true;
+    }
+
+    /// The teardown callback returned and the attempt is over; one that failed quarantines the box.
+    pub fn unwound(self: *Attempt, now_ms: i64, clean: bool) void {
+        if (!clean) self.quarantine(.teardown);
+        const to: State = switch (self.state) {
+            .aborting => .aborted,
+            .releasing => .released,
+            else => return,
+        };
+        if (to == .aborted and !self.quarantined) self.failure = .cancelled;
+        self.rest(to, now_ms);
     }
 
     /// A teardown failed: the box holds a group in an unknown state and only a restart clears it.
@@ -261,9 +295,10 @@ pub const Attempt = struct {
         self.failure = why;
     }
 
-    /// Public inference is admitted in TP1 and by a group's leader; never while an attempt moves the box.
+    /// Public inference is admitted in TP1 and by a group's leader; never while an attempt moves the box or one
+    /// of its callbacks is still inside the backend.
     pub fn admits(self: *const Attempt) bool {
-        if (self.quarantined) return false;
+        if (self.quarantined or self.starting) return false;
         return self.atRest() or (self.state == .formed and self.role == .leader);
     }
 
@@ -312,12 +347,15 @@ pub const Callbacks = struct {
     ctx: *anyopaque,
     /// Start forming as rank 0 and return once the listener is open. The router sends `join` to the followers
     /// only after this returns, so it must not wait for them: report through `formed` or `formationFailed`.
+    /// Admission stays closed and a teardown is held back until a start callback has returned.
     onForm: *const fn (ctx: *anyopaque, spec: FormSpec) StartError!void,
-    /// Start joining as a follower; report through `formed` or `formationFailed`.
+    /// Start joining as a follower and return without waiting for the group; report through `formed` or
+    /// `formationFailed`.
     onJoin: *const fn (ctx: *anyopaque, spec: FormSpec) StartError!void,
-    /// Tear the formed group down and return with the box serving TP1.
+    /// Tear the formed group down and return with the box serving TP1. Never runs beside a start callback.
     onTp1: *const fn (ctx: *anyopaque, n: u64) TeardownError!void,
     /// Cancel a formation in progress, or leave a formed group as a follower, and return with the box in TP1.
+    /// Never runs beside a start callback.
     onAbort: *const fn (ctx: *anyopaque, n: u64) TeardownError!void,
     /// Requests the server counts itself, added to those admitted through `enter`.
     inFlight: ?*const fn (ctx: *anyopaque) u32 = null,
@@ -551,15 +589,19 @@ pub const InternalModeController = struct {
     pub fn command(self: *InternalModeController, cmd: Cmd, p: Params) Reply {
         const now_ms = self.now_fn(self.io);
         const wall_ms = self.wall_fn(self.io);
-        const deadline = p.deadline_ms orelse wall_ms + default_formation_ms;
+        const starts = cmd == .form or cmd == .join;
+        const window_ms = formationWindowMs(p.deadline_ms, wall_ms);
+        if (starts and window_ms == null) return .{ .status = 400, .reason = "deadline", .snap = self.snapshot() };
+        const ahead_ms = window_ms orelse default_formation_ms;
+        const deadline = wall_ms + ahead_ms;
         self.lock();
         self.m.tick(now_ms);
-        const starts = cmd == .form or cmd == .join;
         const busy = starts and !self.m.quarantined and self.m.state == .draining and p.n == self.m.n and self.inFlightLocked() != 0;
         const out: Outcome = if (busy) .{ .refused = .busy } else self.m.command(cmd, p.n, .{
             .size = p.size,
             .group = p.group,
-            .limit_ms = now_ms + (deadline - wall_ms) + self.m.timing.form_grace_ms,
+            .limit_ms = now_ms + ahead_ms + self.m.timing.form_grace_ms,
+            .key = shapeKey(p),
         }, now_ms);
         if (out == .ok and out.ok == .start_formation) {
             self.failure_rank = null;
@@ -582,7 +624,7 @@ pub const InternalModeController = struct {
             .none, .close_admission, .reopen_admission => return .{ .status = 200, .snap = snap },
             .start_formation => {
                 const start = if (role == .leader) self.cb.onForm else self.cb.onJoin;
-                start(self.cb.ctx, .{
+                const err: ?StartError = if (start(self.cb.ctx, .{
                     .n = n,
                     .group = p.group,
                     .size = p.size,
@@ -590,41 +632,56 @@ pub const InternalModeController = struct {
                     .coordinator = p.coordinator,
                     .ibv_devices = p.ibv_devices,
                     .deadline_epoch_ms = deadline,
-                }) catch |err| {
-                    const why: Failure = if (err == error.Listener) .listener else .other;
-                    _ = self.formationFailed(n, why, null);
-                    return .{ .status = 502, .reason = @tagName(why), .snap = self.snapshot() };
-                };
-                return .{ .status = 200, .snap = self.snapshot() };
+                })) |_| null else |e| e;
+                return self.startReturned(n, err);
             },
-            .cancel_formation, .leave_group => {
-                self.cb.onAbort(self.cb.ctx, n) catch return self.quarantine(n, "abort_failed");
-                return self.tornDown(n, .aborted, "abort_failed");
-            },
-            .begin_release => {
-                self.cb.onTp1(self.cb.ctx, n) catch return self.quarantine(n, "release_failed");
-                return self.tornDown(n, .released, "release_failed");
-            },
+            .cancel_formation, .leave_group => return self.unwind(self.cb.onAbort, n, "abort_failed"),
+            .begin_release => return self.unwind(self.cb.onTp1, n, "release_failed"),
         }
     }
 
-    /// The teardown callback returned clean. A box the unwind limit quarantined meanwhile stays quarantined.
-    fn tornDown(self: *InternalModeController, n: u64, to: State, late_reason: []const u8) Reply {
+    fn startReturned(self: *InternalModeController, n: u64, err: ?StartError) Reply {
+        self.lock();
+        defer self.unlock();
+        const now_ms = self.now_fn(self.io);
+        self.m.tick(now_ms);
+        self.m.started();
+        const e = err orelse return .{ .status = 200, .snap = self.snapshotLocked(now_ms) };
+        const why: Failure = if (e == error.Listener) .listener else .other;
+        if (self.m.formationFailed(n, now_ms, why)) self.failure_rank = null;
+        log.warn("[mode] formation n={d} did not start: {s}\n", .{ n, @errorName(e) });
+        return .{ .status = 502, .reason = @tagName(why), .snap = self.snapshotLocked(now_ms) };
+    }
+
+    /// Holds a teardown back while the attempt's start callback is still inside the backend. False: the unwind
+    /// limit quarantined the box first, and the teardown must not run beside the start.
+    fn startSettled(self: *InternalModeController) bool {
+        while (true) {
+            self.lock();
+            self.m.tick(self.now_fn(self.io));
+            const starting = self.m.starting;
+            const expired = self.m.quarantined;
+            self.unlock();
+            if (!starting) return true;
+            if (expired) return false;
+            std.Io.sleep(self.io, .fromMilliseconds(1), .awake) catch {};
+        }
+    }
+
+    const Teardown = *const fn (ctx: *anyopaque, n: u64) TeardownError!void;
+
+    /// Runs one teardown callback and ends the attempt. The box reopens only when it returned clean inside the
+    /// unwind limit; anything else is quarantine.
+    fn unwind(self: *InternalModeController, teardown: Teardown, n: u64, reason: []const u8) Reply {
+        const ran = self.startSettled();
+        const clean = ran and if (teardown(self.cb.ctx, n)) |_| true else |_| false;
         self.lock();
         const now_ms = self.now_fn(self.io);
         self.m.tick(now_ms);
-        _ = if (to == .released) self.m.released(n, now_ms) else self.m.formationFailed(n, now_ms, .cancelled);
+        if (ran) self.m.unwound(now_ms, clean);
         const snap = self.snapshotLocked(now_ms);
         self.unlock();
-        if (snap.quarantined) return .{ .status = 500, .reason = late_reason, .snap = snap };
-        return .{ .status = 200, .snap = snap };
-    }
-
-    fn quarantine(self: *InternalModeController, n: u64, reason: []const u8) Reply {
-        self.lock();
-        self.m.quarantine(.teardown);
-        const snap = self.snapshotLocked(self.now_fn(self.io));
-        self.unlock();
+        if (!snap.quarantined) return .{ .status = 200, .snap = snap };
         log.err("[mode] teardown of n={d} failed ({s}): quarantined until restart\n", .{ n, reason });
         return .{ .status = 500, .reason = reason, .snap = snap };
     }
@@ -647,10 +704,6 @@ pub const InternalModeController = struct {
             .ok => |params| params,
             .bad => |msg| return plain(buf, 400, msg),
         };
-        if (p.deadline_ms) |d| {
-            const ahead = d - self.wall_fn(self.io);
-            if (ahead <= 0 or ahead > max_deadline_ahead_ms) return plain(buf, 400, "deadline is past or too far ahead");
-        }
         const cmd = verb.cmd();
         const reply = self.command(cmd, p);
         if (cmd != .drain or reply.status != 200) return self.render(buf, reply.status, reply.reason, null, reply.snap);
@@ -685,6 +738,21 @@ pub const InternalModeController = struct {
         try w.print(",\"cache_rdma\":{}}}", .{self.cache_rdma});
     }
 };
+
+/// How long a formation has from `wall_ms`; null for a deadline that is past, too far ahead or out of range.
+fn formationWindowMs(deadline_ms: ?i64, wall_ms: i64) ?i64 {
+    const ahead = (deadline_ms orelse return default_formation_ms) -| wall_ms;
+    return if (ahead > 0 and ahead <= max_deadline_ahead_ms) ahead else null;
+}
+
+fn shapeKey(p: Params) u64 {
+    var h = std.hash.Wyhash.init(0);
+    h.update(&.{p.rank orelse 0xff});
+    h.update(p.coordinator orelse "");
+    h.update(&.{0});
+    h.update(p.ibv_devices orelse "");
+    return h.final();
+}
 
 fn writeOptional(w: *std.Io.Writer, v: anytype) !void {
     if (v) |x| try w.print("{d}", .{x}) else try w.writeAll("null");

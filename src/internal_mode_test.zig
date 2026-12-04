@@ -53,6 +53,11 @@ const Rig = struct {
     progress_sum: ?u64 = null,
     hang: std.atomic.Value(bool) = .init(false),
     hung: std.atomic.Value(bool) = .init(false),
+    start_hang: std.atomic.Value(bool) = .init(false),
+    start_hung: std.atomic.Value(bool) = .init(false),
+    in_start: std.atomic.Value(bool) = .init(false),
+    /// A teardown callback ran while a start callback was still inside the backend.
+    overlapped: std.atomic.Value(bool) = .init(false),
     bg: ?std.Thread = null,
 
     fn me(ctx: *anyopaque) *Rig {
@@ -84,6 +89,12 @@ const Rig = struct {
     fn start(r: *Rig, tag: u8, spec: im.FormSpec) im.StartError!void {
         r.note(tag);
         r.keep(spec);
+        r.in_start.store(true, .release);
+        defer r.in_start.store(false, .release);
+        if (r.start_hang.load(.acquire)) {
+            r.start_hung.store(true, .release);
+            while (r.start_hang.load(.acquire)) sleepMs(1);
+        }
         if (r.start_err) |e| return e;
         if (r.form_inline_peers) |p| {
             if (!r.ctl.formed(spec.n, p)) return error.Unavailable;
@@ -100,6 +111,7 @@ const Rig = struct {
 
     fn teardown(r: *Rig, tag: u8) im.TeardownError!void {
         r.note(tag);
+        if (r.in_start.load(.acquire)) r.overlapped.store(true, .release);
         if (r.hang.load(.acquire)) {
             r.hung.store(true, .release);
             while (r.hang.load(.acquire)) sleepMs(1);
@@ -202,11 +214,40 @@ const Rig = struct {
         try t.expect(awaitFlag(&r.hung));
     }
 
+    /// Waits at most five seconds for the box to report `state`.
+    fn awaitState(r: *Rig, state: im.State) bool {
+        for (0..5000) |_| {
+            if (r.ctl.snapshot().state == state) return true;
+            sleepMs(1);
+        }
+        return false;
+    }
+
     /// Lets a teardown that `reach` left hanging finish.
     fn settle(r: *Rig) void {
         r.hang.store(false, .release);
         if (r.bg) |th| th.join();
         r.bg = null;
+    }
+};
+
+/// One command on its own thread, for a callback the test holds open.
+const Posted = struct {
+    th: ?std.Thread = null,
+    reply: im.Reply = undefined,
+
+    fn run(self: *Posted, rig: *Rig, cmd: im.Cmd, p: im.Params) void {
+        self.reply = rig.ctl.command(cmd, p);
+    }
+
+    fn spawn(self: *Posted, rig: *Rig, cmd: im.Cmd, p: im.Params) !void {
+        self.th = try std.Thread.spawn(.{}, run, .{ self, rig, cmd, p });
+    }
+
+    fn join(self: *Posted) im.Reply {
+        if (self.th) |th| th.join();
+        self.th = null;
+        return self.reply;
     }
 };
 
@@ -391,6 +432,13 @@ test "a deadline in the past or more than ten seconds out is a 400" {
     try t.expectEqual(@as(u16, 400), r.post("form", "{\"n\":5,\"deadline_ms\":1796399999999}").status);
     try t.expectEqual(@as(u16, 400), r.post("form", "{\"n\":5,\"deadline_ms\":1796400010001}").status);
     try t.expectEqual(@as(u16, 400), r.post("form", "{\"n\":5,\"deadline_ms\":\"soon\"}").status);
+    try t.expectEqual(@as(u16, 400), r.post("form", "{\"n\":5,\"deadline_ms\":-9223372036854775808}").status);
+    try t.expectEqual(@as(u16, 400), r.post("join", "{\"n\":5,\"deadline_ms\":9223372036854775807}").status);
+    for ([_]i64{ std.math.minInt(i64), std.math.maxInt(i64), WALL, WALL + 10_001 }) |d| {
+        const direct = r.ctl.command(.form, .{ .n = 5, .deadline_ms = d });
+        try t.expectEqual(@as(u16, 400), direct.status);
+        try t.expectEqualStrings("deadline", direct.reason);
+    }
     try expectField(r.mode().body, "state", "draining");
     try t.expectEqualStrings("", r.trace());
 }
@@ -715,14 +763,16 @@ test "a follower whose leader released the group reports released by itself" {
     try t.expectEqualStrings("J", r.trace());
 }
 
-test "abort of a formed group: the leader releases, a follower leaves, both end TP1" {
+test "abort of a formed group: the leader releases, a follower leaves, both end aborted in TP1" {
     var lead: Rig = .{};
     lead.wire();
     try lead.reach(.formed, .leader);
     const lr = lead.post("abort", "{\"n\":5}");
     try t.expectEqual(@as(u16, 200), lr.status);
-    try expectField(lr.body, "state", "released");
+    try expectField(lr.body, "state", "aborted");
+    try expectField(lr.body, "failure", "cancelled");
     try expectField(lr.body, "mode", "tp1");
+    try expectField(lr.body, "admitting", "true");
     try t.expectEqualStrings("F1", lead.trace());
 
     var fol: Rig = .{};
@@ -737,11 +787,11 @@ test "abort of a formed group: the leader releases, a follower leaves, both end 
 }
 
 test "F15: a teardown that fails quarantines the box and nothing reopens it" {
-    const cases = [_]struct { from: im.State, role: im.Role, verb: []const u8, reason: []const u8 }{
-        .{ .from = .formed, .role = .leader, .verb = "tp1", .reason = "release_failed" },
-        .{ .from = .formed, .role = .leader, .verb = "abort", .reason = "release_failed" },
-        .{ .from = .formed, .role = .follower, .verb = "abort", .reason = "abort_failed" },
-        .{ .from = .forming, .role = .leader, .verb = "abort", .reason = "abort_failed" },
+    const cases = [_]struct { from: im.State, role: im.Role, verb: []const u8, reason: []const u8, to: []const u8 }{
+        .{ .from = .formed, .role = .leader, .verb = "tp1", .reason = "release_failed", .to = "released" },
+        .{ .from = .formed, .role = .leader, .verb = "abort", .reason = "release_failed", .to = "aborted" },
+        .{ .from = .formed, .role = .follower, .verb = "abort", .reason = "abort_failed", .to = "aborted" },
+        .{ .from = .forming, .role = .leader, .verb = "abort", .reason = "abort_failed", .to = "aborted" },
     };
     for (cases) |c| {
         var r: Rig = .{};
@@ -752,6 +802,7 @@ test "F15: a teardown that fails quarantines the box and nothing reopens it" {
         try t.expectEqual(@as(u16, 500), res.status);
         try expectField(res.body, "ok", "false");
         try expectField(res.body, "reason", c.reason);
+        try expectField(res.body, "state", c.to);
         try expectField(res.body, "quarantined", "true");
         try expectField(res.body, "admitting", "false");
         try expectField(res.body, "failure", "teardown");
@@ -762,6 +813,7 @@ test "F15: a teardown that fails quarantines the box and nothing reopens it" {
             const again = r.post(verb, "{\"n\":9}");
             try t.expectEqual(@as(u16, 409), again.status);
             try expectField(again.body, "reason", "quarantined");
+            try expectField(r.post(verb, "{\"n\":4}").body, "reason", "stale");
         }
         try t.expect(!r.ctl.released(5));
         try t.expect(!r.ctl.formationFailed(5, .cancelled, null));
@@ -882,6 +934,209 @@ test "F9: a newer abort during a release raises the fence and lets the release f
     try t.expectEqual(@as(u16, 200), r.post("drain", "{\"n\":8}").status);
 }
 
+test "an abort that arrives while the start callback runs holds its teardown until the start returns" {
+    for ([_]im.Cmd{ .form, .join }) |cmd| {
+        var r: Rig = .{};
+        r.wire();
+        try r.reach(.draining, .none);
+        r.start_hang.store(true, .release);
+        var starter: Posted = .{};
+        var aborter: Posted = .{};
+        defer _ = aborter.join();
+        defer _ = starter.join();
+        defer r.start_hang.store(false, .release);
+        try starter.spawn(&r, cmd, .{ .n = 5 });
+        try t.expect(awaitFlag(&r.start_hung));
+        try aborter.spawn(&r, .abort, .{ .n = 5 });
+        try t.expect(r.awaitState(.aborting));
+        try t.expect(!r.ctl.enter());
+        r.start_hang.store(false, .release);
+        try t.expectEqual(@as(u16, 200), starter.join().status);
+        const res = aborter.join();
+        try t.expectEqual(@as(u16, 200), res.status);
+        try t.expectEqual(im.State.aborted, res.snap.state);
+        try t.expect(!r.overlapped.load(.acquire));
+        try t.expectEqualStrings(if (cmd == .form) "FA" else "JA", r.trace());
+        try t.expect(r.ctl.enter());
+    }
+}
+
+test "F15: a start callback still running at the unwind limit quarantines the abort, which never overlaps it" {
+    var r: Rig = .{};
+    r.wire();
+    try r.reach(.draining, .none);
+    r.start_hang.store(true, .release);
+    var starter: Posted = .{};
+    var aborter: Posted = .{};
+    defer _ = aborter.join();
+    defer _ = starter.join();
+    defer r.start_hang.store(false, .release);
+    try starter.spawn(&r, .form, .{ .n = 5 });
+    try t.expect(awaitFlag(&r.start_hung));
+    try aborter.spawn(&r, .abort, .{ .n = 5 });
+    try t.expect(r.awaitState(.aborting));
+    advance(2500);
+    const res = aborter.join();
+    try t.expectEqual(@as(u16, 500), res.status);
+    try t.expectEqualStrings("abort_failed", res.reason);
+    try t.expect(res.snap.quarantined);
+    try t.expectEqualStrings("F", r.trace());
+    r.start_hang.store(false, .release);
+    _ = starter.join();
+    try t.expect(!r.ctl.enter());
+    try t.expectEqualStrings("F", r.trace());
+}
+
+test "a formation report that arrives during an abort publishes nothing until the teardown returns" {
+    const cases = [_]struct { report: im.Failure, teardown_fails: bool, quarantined: bool }{
+        .{ .report = .cancelled, .teardown_fails = false, .quarantined = false },
+        .{ .report = .deadline, .teardown_fails = true, .quarantined = true },
+        .{ .report = .teardown, .teardown_fails = false, .quarantined = true },
+    };
+    for (cases) |c| {
+        var r: Rig = .{};
+        r.wire();
+        try r.reach(.forming, .follower);
+        r.teardown_fails = c.teardown_fails;
+        r.hang.store(true, .release);
+        var aborter: Posted = .{};
+        defer _ = aborter.join();
+        defer r.hang.store(false, .release);
+        try aborter.spawn(&r, .abort, .{ .n = 5 });
+        try t.expect(awaitFlag(&r.hung));
+        try t.expectEqual(c.report == .teardown, r.ctl.formationFailed(5, c.report, null));
+        try t.expect(!r.ctl.formed(5, 3));
+        try t.expect(!r.ctl.released(5));
+        const during = r.ctl.snapshot();
+        try t.expectEqual(im.State.aborting, during.state);
+        try t.expect(!during.admitting);
+        try t.expect(!r.ctl.enter());
+        r.hang.store(false, .release);
+        const res = aborter.join();
+        try t.expectEqual(@as(u16, if (c.quarantined) 500 else 200), res.status);
+        try t.expectEqual(im.State.aborted, res.snap.state);
+        try t.expectEqual(c.quarantined, res.snap.quarantined);
+        try t.expectEqual(if (c.quarantined) im.Failure.teardown else im.Failure.cancelled, res.snap.failure);
+        try t.expectEqual(!c.quarantined, r.ctl.enter());
+    }
+}
+
+test "a release report that arrives during the leader's own release publishes nothing until it returns" {
+    var r: Rig = .{};
+    r.wire();
+    defer r.settle();
+    try r.reach(.releasing, .leader);
+    try t.expect(!r.ctl.released(5));
+    try t.expectEqual(im.State.releasing, r.ctl.snapshot().state);
+    try t.expect(!r.ctl.enter());
+    r.settle();
+    try t.expectEqual(im.State.released, r.ctl.snapshot().state);
+    try t.expect(r.ctl.enter());
+}
+
+test "admission stays closed and no new attempt begins until the start callback has returned" {
+    for ([_]bool{ true, false }) |forms| {
+        var r: Rig = .{};
+        r.wire();
+        try r.reach(.draining, .none);
+        r.start_hang.store(true, .release);
+        var starter: Posted = .{};
+        defer _ = starter.join();
+        defer r.start_hang.store(false, .release);
+        try starter.spawn(&r, .form, .{ .n = 5, .size = 2 });
+        try t.expect(awaitFlag(&r.start_hung));
+        if (forms) try t.expect(r.ctl.formed(5, 1)) else try t.expect(r.ctl.formationFailed(5, .ready, 1));
+        const during = r.mode();
+        try expectField(during.body, "state", if (forms) "formed" else "aborted");
+        try expectField(during.body, "admitting", "false");
+        try t.expect(try routerAccepts(during.body));
+        try t.expect(!r.ctl.enter());
+        const next = r.post("drain", "{\"n\":6}");
+        try t.expectEqual(@as(u16, 409), next.status);
+        try expectField(next.body, "reason", if (forms) "state" else "busy");
+        try expectField(next.body, "n", "5");
+        r.start_hang.store(false, .release);
+        try t.expectEqual(@as(u16, 200), starter.join().status);
+        try expectField(r.mode().body, "admitting", "true");
+        try t.expect(r.ctl.enter());
+        r.ctl.leave();
+        if (!forms) try t.expectEqual(@as(u16, 200), r.post("drain", "{\"n\":6,\"wait_ms\":0}").status);
+    }
+}
+
+test "F15: a formation whose own rollback failed quarantines the box instead of reopening it" {
+    var r: Rig = .{};
+    r.wire();
+    try r.reach(.forming, .leader);
+    try t.expect(r.ctl.formationFailed(5, .teardown, 1));
+    const res = r.mode();
+    try expectField(res.body, "state", "aborted");
+    try expectField(res.body, "failure", "teardown");
+    try expectField(res.body, "quarantined", "true");
+    try expectField(res.body, "admitting", "false");
+    try t.expect(try routerAccepts(res.body));
+    try t.expect(!r.ctl.enter());
+    try t.expectEqual(im.Health.quarantined, r.ctl.health());
+}
+
+test "a repeated form or join is answered again without a second start, and another shape is a conflict" {
+    const lead = "{\"n\":5,\"group\":\"P34\",\"size\":2,\"rank\":0,\"coordinator\":\"10.254.34.3:11444\",\"ibv_devices\":[[null,\"rdma_en5\"],[\"rdma_en5\",null]]}";
+    const follow = "{\"n\":5,\"group\":\"T4\",\"size\":4,\"rank\":2,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"/tmp/t4.json\"}";
+    const Again = struct { verb: []const u8, body: []const u8, same: bool = false };
+    const sides = [_]struct { verb: []const u8, body: []const u8, tag: []const u8, again: []const Again }{
+        .{ .verb = "form", .body = lead, .tag = "F", .again = &.{
+            .{ .verb = "form", .body = lead, .same = true },
+            .{ .verb = "form", .body = "{\"n\":5,\"deadline_ms\":1796400009000,\"group\":\"P34\",\"size\":2,\"coordinator\":\"10.254.34.3:11444\",\"ibv_devices\":[[null,\"rdma_en5\"],[\"rdma_en5\",null]]}", .same = true },
+            .{ .verb = "join", .body = "{\"n\":5,\"group\":\"P34\",\"size\":2,\"rank\":1,\"coordinator\":\"10.254.34.3:11444\",\"ibv_devices\":[[null,\"rdma_en5\"],[\"rdma_en5\",null]]}" },
+            .{ .verb = "form", .body = "{\"n\":5,\"group\":\"P12\",\"size\":2,\"coordinator\":\"10.254.34.3:11444\",\"ibv_devices\":[[null,\"rdma_en5\"],[\"rdma_en5\",null]]}" },
+            .{ .verb = "tp4", .body = "{\"n\":5,\"coordinator\":\"10.254.34.3:11444\",\"ibv_devices\":[[null,\"rdma_en5\"],[\"rdma_en5\",null]]}" },
+            .{ .verb = "form", .body = "{\"n\":5,\"group\":\"P34\",\"size\":2,\"coordinator\":\"10.254.34.4:11444\",\"ibv_devices\":[[null,\"rdma_en5\"],[\"rdma_en5\",null]]}" },
+            .{ .verb = "form", .body = "{\"n\":5,\"group\":\"P34\",\"size\":2,\"coordinator\":\"10.254.34.3:11444\",\"ibv_devices\":[[null,\"rdma_en4\"],[\"rdma_en4\",null]]}" },
+            .{ .verb = "form", .body = "{\"n\":5,\"group\":\"P34\",\"size\":2,\"coordinator\":\"10.254.34.3:11444\"}" },
+        } },
+        .{ .verb = "form", .body = "{\"n\":5,\"size\":2}", .tag = "F", .again = &.{
+            .{ .verb = "form", .body = "{\"n\":5,\"size\":2}", .same = true },
+            .{ .verb = "form", .body = "{\"n\":5,\"size\":4}" },
+        } },
+        .{ .verb = "join", .body = follow, .tag = "J", .again = &.{
+            .{ .verb = "join", .body = follow, .same = true },
+            .{ .verb = "join", .body = "{\"n\":5,\"group\":\"T4\",\"size\":4,\"rank\":3,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"/tmp/t4.json\"}" },
+            .{ .verb = "join", .body = "{\"n\":5,\"group\":\"T4\",\"size\":4,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"/tmp/t4.json\"}" },
+            .{ .verb = "tp4", .body = "{\"n\":5,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"/tmp/t4.json\"}" },
+        } },
+    };
+    for (sides) |side| for ([_]bool{ false, true }) |formed| {
+        var r: Rig = .{};
+        r.wire();
+        try r.reach(.draining, .none);
+        try t.expectEqual(@as(u16, 200), r.post(side.verb, side.body).status);
+        if (formed) try t.expect(r.ctl.formed(5, 1));
+        const state: []const u8 = if (formed) "formed" else "forming";
+        for (side.again, 0..) |a, i| {
+            errdefer std.debug.print("{s} repeat {d} while {s}\n", .{ side.verb, i, state });
+            const res = r.post(a.verb, a.body);
+            try t.expectEqual(@as(u16, if (a.same) 200 else 409), res.status);
+            try expectField(res.body, "reason", if (a.same) "" else "conflict");
+            try expectField(res.body, "state", state);
+            try expectField(res.body, "n", "5");
+            try t.expect(try routerAccepts(res.body));
+        }
+        try t.expectEqualStrings(side.tag, r.trace());
+        try t.expectEqual(WALL + 1900, r.spec.?.deadline_epoch_ms);
+    };
+
+    // The other verb with nothing else to tell it apart is still another request.
+    var r: Rig = .{};
+    r.wire();
+    try r.reach(.draining, .none);
+    try t.expectEqual(@as(u16, 200), r.ctl.command(.form, .{ .n = 5 }).status);
+    const other = r.ctl.command(.join, .{ .n = 5 });
+    try t.expectEqual(@as(u16, 409), other.status);
+    try t.expectEqualStrings("conflict", other.reason);
+    try t.expectEqual(@as(u16, 200), r.ctl.command(.form, .{ .n = 5 }).status);
+    try t.expectEqualStrings("F", r.trace());
+}
+
 const Row = struct {
     from: im.State,
     role: im.Role = .leader,
@@ -911,10 +1166,12 @@ const table = [_]Row{
     .{ .from = .draining, .verb = "join", .n = 6, .status = 409, .reason = "state", .to = .draining },
     .{ .from = .idle, .verb = "form", .n = 1, .status = 409, .reason = "state", .to = .idle },
     .{ .from = .idle, .verb = "join", .n = 1, .status = 409, .reason = "state", .to = .idle },
-    .{ .from = .forming, .verb = "form", .n = 5, .status = 409, .reason = "state", .to = .forming },
-    .{ .from = .forming, .verb = "join", .n = 5, .status = 409, .reason = "state", .to = .forming },
-    .{ .from = .formed, .verb = "form", .n = 5, .status = 409, .reason = "state", .to = .formed },
-    .{ .from = .formed, .verb = "join", .n = 5, .status = 409, .reason = "state", .to = .formed },
+    .{ .from = .forming, .verb = "tp4", .n = 5, .status = 200, .to = .forming },
+    .{ .from = .forming, .verb = "join", .n = 5, .status = 409, .reason = "conflict", .to = .forming },
+    .{ .from = .forming, .verb = "tp4", .n = 6, .status = 409, .reason = "state", .to = .forming },
+    .{ .from = .formed, .verb = "tp4", .n = 5, .status = 200, .to = .formed },
+    .{ .from = .formed, .verb = "join", .n = 5, .status = 409, .reason = "conflict", .to = .formed },
+    .{ .from = .formed, .verb = "tp4", .n = 6, .status = 409, .reason = "state", .to = .formed },
     .{ .from = .released, .verb = "form", .n = 5, .status = 409, .reason = "state", .to = .released },
     .{ .from = .released, .verb = "join", .n = 5, .status = 409, .reason = "state", .to = .released },
     .{ .from = .aborted, .verb = "form", .n = 5, .status = 409, .reason = "state", .to = .aborted },
@@ -933,9 +1190,9 @@ const table = [_]Row{
     .{ .from = .draining, .verb = "abort", .n = 7, .status = 200, .to = .aborted },
     .{ .from = .forming, .verb = "abort", .n = 5, .status = 200, .to = .aborted },
     .{ .from = .forming, .role = .follower, .verb = "abort", .n = 7, .status = 200, .to = .aborted },
-    .{ .from = .formed, .verb = "abort", .n = 5, .status = 200, .to = .released },
+    .{ .from = .formed, .verb = "abort", .n = 5, .status = 200, .to = .aborted },
     .{ .from = .formed, .role = .follower, .verb = "abort", .n = 5, .status = 200, .to = .aborted },
-    .{ .from = .formed, .verb = "abort", .n = 7, .status = 200, .to = .released },
+    .{ .from = .formed, .verb = "abort", .n = 7, .status = 200, .to = .aborted },
     .{ .from = .released, .verb = "abort", .n = 5, .status = 200, .to = .released },
     .{ .from = .aborted, .verb = "abort", .n = 5, .status = 200, .to = .aborted },
     .{ .from = .idle, .verb = "abort", .n = 7, .status = 200, .to = .aborted },
@@ -1123,10 +1380,7 @@ test "race: a formation that reports while an abort cancels it ends aborted exac
         try expectField(end.body, "mode", "tp1");
         try expectField(end.body, "admitting", "true");
         try expectField(end.body, "quarantined", "false");
-        const p = try parse(end.body);
-        defer p.deinit();
-        const state = p.value.object.get("state").?.string;
-        try t.expect(oneOf(state, &.{ "aborted", "released" }));
+        try expectField(end.body, "state", "aborted");
         try t.expect(r.ctl.enter());
     }
 }
