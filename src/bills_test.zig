@@ -2641,38 +2641,64 @@ test "bill pin: the manual context and the KV scheme" {
     }.run);
 }
 
-test "the Sushi resident bill leaves out the coarse rerank copy of a trellis head" {
+test "the Sushi resident bill prices affine, dense BF16, and trellis coarse rerank heads" {
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
-    var config = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
-    config.vocab_size = 128;
-    config.hidden_size = 64;
-    const affine: model_weights.ResidentSplit = .{ .trunk = 1000, .mtp = 100 };
+    var affine_cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
+    affine_cfg.vocab_size = 128;
+    affine_cfg.hidden_size = 64;
+    affine_cfg.quant_bits = 8;
+    var bf16_cfg = affine_cfg;
+    bf16_cfg.quant_bits = 0;
+    const non_stq: model_weights.ResidentSplit = .{ .trunk = 1000, .mtp = 100 };
     const trellis: model_weights.ResidentSplit = .{ .trunk = 1000, .mtp = 100, .stq_head = true };
-    const coarse = mtp_mod.rerankCoarseBytes(128, 64, 3);
-    try testing.expect(coarse > 0);
-    try testing.expectEqual(coarse, bills_policy.rerankCoarseBill(affine, &config, true, 3));
-    try testing.expectEqual(@as(u64, 0), bills_policy.rerankCoarseBill(trellis, &config, true, 3));
-    try testing.expectEqual(@as(u64, 0), bills_policy.rerankCoarseBill(affine, &config, false, 3));
+    const coarse3 = mtp_mod.rerankCoarseBytes(128, 64, 3);
+    const coarse2 = mtp_mod.rerankCoarseBytes(128, 64, 2);
+    try testing.expect(coarse3 > coarse2 and coarse2 > 0);
+    // Affine, dense BF16, and 4D STQ trellis heads all bill at the configured coarse width (default 3-bit, or 2-bit override).
+    try testing.expectEqual(coarse3, bills_policy.rerankCoarseBill(non_stq, &affine_cfg, true, 3));
+    try testing.expectEqual(coarse3, bills_policy.rerankCoarseBill(trellis, &affine_cfg, true, 3));
+    try testing.expectEqual(coarse3, bills_policy.rerankCoarseBill(non_stq, &bf16_cfg, true, 3));
+    try testing.expectEqual(coarse2, bills_policy.rerankCoarseBill(trellis, &affine_cfg, true, 2));
+    try testing.expectEqual(coarse2, bills_policy.rerankCoarseBill(non_stq, &bf16_cfg, true, 2));
+    try testing.expectEqual(@as(u64, 0), bills_policy.rerankCoarseBill(non_stq, &affine_cfg, false, 3));
+    try testing.expectEqual(@as(u64, 0), bills_policy.rerankCoarseBill(trellis, &affine_cfg, false, 3));
 }
 
 test "on a Cooler load the coarse rerank head is billed as the pool holds it, each buffer at its size class" {
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
-    // The Qwen STQ 2.75 cut's head: its 227 MiB of packed rows take a 232 MiB class.
-    var config = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
+    // The Qwen STQ head: its 227 MiB of 3-bit packed rows take a 232 MiB class.
+    var config = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1 };
     config.vocab_size = 248320;
     config.hidden_size = 2560;
+    config.quant_bits = 8;
     const affine: model_weights.ResidentSplit = .{ .trunk = 1000, .mtp = 100 };
+    const trellis: model_weights.ResidentSplit = .{ .trunk = 1000, .mtp = 100, .stq_head = true };
     const rows: u64 = 248320;
-    const packed_bytes = rows * 2560 * 3 / 8;
+    const packed3 = rows * 2560 * 3 / 8;
+    const packed2 = rows * 2560 * 2 / 8;
     const side = rows * (2560 / 64) * 2;
     @import("cooler_side.zig").forTest(&config, true);
     const pool_class = @import("tensor/pool_class.zig");
-    const held = pool_class.poolBytes(packed_bytes) + 2 * pool_class.poolBytes(side);
-    try testing.expect(held > mtp_mod.rerankCoarseBytes(248320, 2560, 3));
-    try testing.expectEqual(held, bills_policy.rerankCoarseBill(affine, &config, true, 3));
+    const held3 = pool_class.poolBytes(packed3) + 2 * pool_class.poolBytes(side);
+    const held2 = pool_class.poolBytes(packed2) + 2 * pool_class.poolBytes(side);
+    try testing.expect(held3 > mtp_mod.rerankCoarseBytes(248320, 2560, 3));
+    try testing.expect(held2 > mtp_mod.rerankCoarseBytes(248320, 2560, 2));
+    try testing.expectEqual(held3, bills_policy.rerankCoarseBill(affine, &config, true, 3));
+    try testing.expectEqual(held3, bills_policy.rerankCoarseBill(trellis, &config, true, 3));
+    try testing.expectEqual(held2, bills_policy.rerankCoarseBill(trellis, &config, true, 2));
+    // Dense BF16 (`quant_bits == 0`) bills its pool size classes identically on Cooler.
+    var bf16_cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
+    bf16_cfg.vocab_size = 248320;
+    bf16_cfg.hidden_size = 2560;
+    @import("cooler_side.zig").forTest(&bf16_cfg, true);
+    try testing.expectEqual(held3, bills_policy.rerankCoarseBill(affine, &bf16_cfg, true, 3));
+    try testing.expectEqual(held2, bills_policy.rerankCoarseBill(affine, &bf16_cfg, true, 2));
     // On MLX it is the bytes MLX allocates.
     @import("cooler_side.zig").forTest(&config, false);
+    @import("cooler_side.zig").forTest(&bf16_cfg, false);
     try testing.expectEqual(mtp_mod.rerankCoarseBytes(248320, 2560, 3), bills_policy.rerankCoarseBill(affine, &config, true, 3));
+    try testing.expectEqual(mtp_mod.rerankCoarseBytes(248320, 2560, 3), bills_policy.rerankCoarseBill(trellis, &config, true, 3));
+    try testing.expectEqual(mtp_mod.rerankCoarseBytes(248320, 2560, 3), bills_policy.rerankCoarseBill(affine, &bf16_cfg, true, 3));
 }
 
 test "a streamed load bills its trunk, expert cache, fill union and bounce buffers, and its warm's narrowest chunk" {
@@ -2753,11 +2779,11 @@ test "bill pin: streamedLoadRequirementBytes and expertStreamingGateBytes" {
 
 test "bill pin: rerankCoarseBill and the coarse head bytes" {
     try fixtures.pinLoadConfigs("rerankCoarseBill", &.{
-        0,         0,         0, 0, 0, 0, 278118400, 0,
-        0,         0,         0, 0, 0, 0, 0,         273416192,
-        0,         0,         0, 0, 0, 0, 0,         0,
-        277544960, 0,         0, 0, 0, 0, 0,         0,
-        0,         440509440, 0, 0,
+        0,         0,         0,         0, 0, 0, 278118400, 278118400,
+        0,         0,         0,         0, 0, 0, 0,         273416192,
+        273416192, 0,         0,         0, 0, 0, 0,         0,
+        277544960, 277544960, 0,         0, 0, 0, 0,         0,
+        0,         440509440, 440509440, 0,
     }, struct {
         fn run(c: *const model_mod.ModelConfig, g: *fixtures.PinGot) void {
             const affine: model_weights.ResidentSplit = .{ .trunk = 1000, .mtp = 100 };

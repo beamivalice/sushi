@@ -725,15 +725,15 @@ pub fn expertStreamingGateBytes(resident_bytes: u64, cache_bytes: u64, fill_peak
     return resident_bytes +| cache_bytes +| fill_peak_bytes +| bounce_bytes;
 }
 
-/// The draft head's coarse lm_head copy: built only with MTP on, from an affine head (a trellis head has no packed rows to shrink).
-/// On a Cooler load each of its three buffers (packed rows, scales, biases) is billed at the size class the engine's pool
-/// takes for it: the Qwen STQ 2.75 cut's 227 MiB of rows take 232.
+/// The draft head's coarse lm_head copy: built with MTP on for affine/MXFP, dense BF16, and 4D STQ trellis heads.
+/// On a Cooler load each of its three buffers (packed rows, scales, biases) is billed at the pool size class that holds it.
 pub fn rerankCoarseBill(split: model_weights.ResidentSplit, config: *const model_mod.ModelConfig, mtp_on: bool, coarse_bits: u32) u64 {
-    if (!mtp_on or split.mtp == 0 or coarse_bits == 0 or split.stq_head) return 0;
-    if (!cooler_side.onEngine(config))
-        return mtp_mod.rerankCoarseBytes(@intCast(config.vocab_size), @intCast(config.hidden_size), coarse_bits);
+    if (!mtp_on or split.mtp == 0 or coarse_bits == 0) return 0;
     const rows: u64 = config.vocab_size;
     const hidden: u64 = config.hidden_size;
+    if (rows == 0 or hidden < 64) return 0;
+    if (!cooler_side.onEngine(config))
+        return mtp_mod.rerankCoarseBytes(@intCast(config.vocab_size), @intCast(config.hidden_size), coarse_bits);
     return pool_class.poolBytes(rows * hidden * coarse_bits / 8) + 2 * pool_class.poolBytes(rows * (hidden / 64) * 2);
 }
 
