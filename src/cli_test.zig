@@ -156,6 +156,12 @@ test "cli: resolveShortName aliases, tags, org/repo, hf.co, unknown" {
     try testing.expect(resolveShortName("mimo-v2.6-flash") == null);
     try testing.expect(resolveShortName("MiMo-V2.6-Flash:2.3bpw") == null);
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw", resolveShortName("qwen3.8-flash-next:2bpw").?.repo);
+    // Qwen4-35B-A3B family (separate from qwen3.8-flash-next).
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", resolveShortName("qwen4-35b-a3b").?.repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", resolveShortName("qwen4-35b-a3b:latest").?.repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", resolveShortName("QWEN4-35B-A3B:4BPW").?.repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", resolveShortName("qwen4-35b-a3b:3bpw").?.repo);
+    try testing.expect(resolveShortName("qwen4-35b-a3b:2bpw") == null);
     try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2.4bpw", resolveShortName("glm-5.3-flash").?.repo);
     try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2bpw", resolveShortName("glm-5.3-flash:2bpw").?.repo);
     try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2.4bpw", resolveShortName("GLM-5.3-Flash:2.4bpw").?.repo);
@@ -180,6 +186,8 @@ test "pull: a listed path that leaves the pack folder is never downloaded" {
 test "pull: only the beamster org, an alias or beamster/<repo>, before anything downloads" {
     try test_note.needArchs(&.{"qwen4"});
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", (try checkPullable("qwen3.8-flash-next:2.75bpw")).repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", (try checkPullable("qwen4-35b-a3b")).repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", (try checkPullable("qwen4-35b-a3b:3bpw")).repo);
     try testing.expectEqualStrings("beamster/Some-Pack", (try checkPullable("beamster/Some-Pack")).repo);
     try testing.expectEqualStrings("beamster/MiMo-V2.6-Flash-Sushi-2.3bpw", (try checkPullable("beamster/MiMo-V2.6-Flash-Sushi-2.3bpw")).repo);
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-4bpw", (try checkPullable("beamster/Qwen3.8-Flash-Next-Sushi-4bpw")).repo);
@@ -254,6 +262,14 @@ test "memory tiers: installed RAM rounds down to whole GB and picks fits or may 
     try testing.expectEqual(Verdict.fits, verdictFor(a275, 64));
     try testing.expectEqual(Verdict.may_stream, verdictFor(a4, 95));
     try testing.expectEqual(Verdict.fits, verdictFor(a4, 96));
+    const q4_3 = aliasForRepo(resolveShortName("qwen4-35b-a3b:3bpw").?.repo).?;
+    const q4_4 = aliasForRepo(resolveShortName("qwen4-35b-a3b:4bpw").?.repo).?;
+    try testing.expectEqual(Verdict.may_stream, verdictFor(q4_3, 16));
+    try testing.expectEqual(Verdict.may_stream, verdictFor(q4_3, 23));
+    try testing.expectEqual(Verdict.fits, verdictFor(q4_3, 24));
+    try testing.expectEqual(Verdict.may_stream, verdictFor(q4_4, 24));
+    try testing.expectEqual(Verdict.may_stream, verdictFor(q4_4, 31));
+    try testing.expectEqual(Verdict.fits, verdictFor(q4_4, 32));
     const glm = aliasForRepo(resolveShortName("glm-5.3-flash").?.repo).?;
     try testing.expectEqual(Verdict.may_stream, verdictFor(glm, 96));
     try testing.expectEqual(Verdict.fits, verdictFor(glm, 128));
@@ -270,12 +286,22 @@ test "list recommends one pack per family from the tier table" {
     try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
     const q = "qwen3.8-flash-next";
     try testing.expect(recommendedAlias(q, 16) == null);
+    try testing.expect(recommendedAlias(q, 24) == null);
+    try testing.expect(recommendedAlias(q, 31) == null);
     try testing.expectEqualStrings("2bpw", recommendedAlias(q, 32).?.tag);
     try testing.expectEqualStrings("2bpw", recommendedAlias(q, 48).?.tag);
     try testing.expectEqualStrings("2.75bpw", recommendedAlias(q, 64).?.tag);
     try testing.expectEqualStrings("2.75bpw", recommendedAlias(q, 95).?.tag);
     try testing.expectEqualStrings("4bpw", recommendedAlias(q, 96).?.tag);
     try testing.expectEqualStrings("4bpw", recommendedAlias(q, 128).?.tag);
+    const q4 = "qwen4-35b-a3b";
+    try testing.expect(recommendedAlias(q4, 16) == null);
+    try testing.expect(recommendedAlias(q4, 23) == null);
+    try testing.expectEqualStrings("3bpw", recommendedAlias(q4, 24).?.tag);
+    try testing.expectEqualStrings("3bpw", recommendedAlias(q4, 31).?.tag);
+    try testing.expectEqualStrings("4bpw", recommendedAlias(q4, 32).?.tag);
+    try testing.expectEqualStrings("4bpw", recommendedAlias(q4, 64).?.tag);
+    try testing.expectEqualStrings("4bpw", recommendedAlias(q4, 128).?.tag);
     try testing.expect(recommendedAlias("mimo-v2.6-flash", 96) == null);
     try testing.expect(recommendedAlias("mimo-v2.6-flash", 128) == null);
     try testing.expect(recommendedAlias("glm-5.3-flash", 95) == null);
@@ -300,6 +326,12 @@ test "pull warns only below the documented tier, naming --memory-budget-gb" {
     try testing.expect(std.mem.indexOf(u8, warn, "--memory-budget-gb") != null);
     const dsv41_warn = tierWarning(&buf, "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", 64).?;
     try testing.expect(std.mem.indexOf(u8, dsv41_warn, "documented 96 GB") != null);
+    try testing.expect(tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", 24) == null);
+    const q4_3_warn = tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", 16).?;
+    try testing.expect(std.mem.indexOf(u8, q4_3_warn, "documented 24 GB") != null);
+    try testing.expect(tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", 32) == null);
+    const q4_4_warn = tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", 24).?;
+    try testing.expect(std.mem.indexOf(u8, q4_4_warn, "documented 32 GB") != null);
 }
 
 const FakeFetch = struct {
@@ -360,7 +392,7 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
     try test_note.needArchs(&.{"qwen4"});
     var rows: [aliases.len]CatalogRow = undefined;
     for (aliases, 0..) |a, i| rows[i] = .{ .alias = a, .size = (@as(u64, i) + 1) << 30, .downloaded = i == 1 };
-    var buf: [2048]u8 = undefined;
+    var buf: [4096]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try writeCatalog(&w, installedGb(68_719_476_736), &rows);
     const out = w.buffered();
@@ -368,6 +400,7 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
     var lines = std.mem.splitScalar(u8, out, '\n');
     var recommended: usize = 0;
     var qwen = false;
+    var qwen4_35b = false;
     var hy4 = false;
     while (lines.next()) |line| {
         if (std.mem.indexOf(u8, line, "<- recommended") == null) continue;
@@ -377,11 +410,56 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
             qwen = true;
             // The second row is the downloaded one.
             try testing.expect(std.mem.indexOf(u8, line, "yes") != null);
+        } else if (std.mem.startsWith(u8, line, "qwen4-35b-a3b:4bpw")) {
+            qwen4_35b = true;
         } else if (std.mem.startsWith(u8, line, "hy4-flash:2.25bpw")) hy4 = true;
     }
-    try testing.expect(qwen and hy4);
-    try testing.expectEqual(@as(usize, 2), recommended);
+    try testing.expect(qwen and qwen4_35b and hy4);
+    try testing.expectEqual(@as(usize, 3), recommended);
     try testing.expect(std.mem.indexOf(u8, out, "may stream (--memory-budget-gb)") != null);
+}
+
+test "list on 24 GB and 32 GB Macs: recommends one pack per family independently from the tier table" {
+    try test_note.needArchs(&.{"qwen4"});
+    var rows: [aliases.len]CatalogRow = undefined;
+    for (aliases, 0..) |a, i| rows[i] = .{ .alias = a, .size = (@as(u64, i) + 1) << 30, .downloaded = false };
+    var buf: [4096]u8 = undefined;
+    {
+        var w = std.Io.Writer.fixed(&buf);
+        try writeCatalog(&w, 24, &rows);
+        var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
+        var recommended: usize = 0;
+        var qwen4_3bpw = false;
+        while (lines.next()) |line| {
+            if (std.mem.indexOf(u8, line, "<- recommended") == null) continue;
+            recommended += 1;
+            try testing.expect(std.mem.indexOf(u8, line, "fits") != null);
+            if (std.mem.startsWith(u8, line, "qwen4-35b-a3b:3bpw")) qwen4_3bpw = true;
+        }
+        try testing.expect(qwen4_3bpw);
+        try testing.expectEqual(@as(usize, 1), recommended);
+    }
+    {
+        var w = std.Io.Writer.fixed(&buf);
+        try writeCatalog(&w, 32, &rows);
+        var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
+        var recommended: usize = 0;
+        var qwen38_2bpw = false;
+        var qwen4_4bpw = false;
+        while (lines.next()) |line| {
+            if (std.mem.indexOf(u8, line, "<- recommended") == null) continue;
+            recommended += 1;
+            if (std.mem.startsWith(u8, line, "qwen3.8-flash-next:2bpw")) {
+                qwen38_2bpw = true;
+                try testing.expect(std.mem.indexOf(u8, line, "may stream") != null);
+            } else if (std.mem.startsWith(u8, line, "qwen4-35b-a3b:4bpw")) {
+                qwen4_4bpw = true;
+                try testing.expect(std.mem.indexOf(u8, line, "fits") != null);
+            }
+        }
+        try testing.expect(qwen38_2bpw and qwen4_4bpw);
+        try testing.expectEqual(@as(usize, 2), recommended);
+    }
 }
 
 test "list: a pack size is the sum of its Hugging Face blob sizes" {
@@ -409,6 +487,7 @@ test "cli: every short name is a published Sushi pack" {
         try testing.expect(isBeamsterRepo(a.repo));
         try testing.expect(!dp.isRetiredCatalogPack(a.repo));
         try testing.expect(std.mem.startsWith(u8, a.repo, "beamster/Qwen3.8-Flash-Next-Sushi-STQ-") or
+            std.mem.startsWith(u8, a.repo, "beamster/Qwen4-35B-A3B-Sushi-STQ-") or
             std.mem.startsWith(u8, a.repo, "beamster/GLM-5.3-Flash-Sushi-") or
             std.mem.startsWith(u8, a.repo, "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-") or
             std.mem.startsWith(u8, a.repo, "beamster/Hy4-Flash-Sushi-STQ-"));

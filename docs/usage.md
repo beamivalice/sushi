@@ -28,7 +28,7 @@ largest context per Mac: [README, Memory](../README.md#memory).
 ## `sushi pull` and `sushi list`
 
 `sushi pull <model>` downloads a pack into `~/.sushi/models/beamster/<repo>`, where `sushi serve` and `sushi run` find it
-by name. `<model>` is a short name (`qwen3.8-flash-next[:tag]`, `glm-5.3-flash[:tag]`,
+by name. `<model>` is a short name (`qwen3.8-flash-next[:tag]`, `qwen4-35b-a3b[:tag]`, `glm-5.3-flash[:tag]`,
 `deepseek-v4.1-flash[:tag]`, `hy4-flash[:tag]`) or `beamster/<repo>`; packs from any other org are refused. A rerun downloads only what is missing
 or changed, so it finishes an interrupted pull; until then the folder holds `.pull-incomplete`. A private repo pulls after
 `hf auth login` or with `HF_TOKEN`. A peer that accepts and never answers cannot hold a pull: every request a pull
@@ -61,6 +61,8 @@ it may still run streamed ([Choosing a pack and streaming](usage-streaming.md)),
 | Qwen3.8-Flash-Next-Sushi-STQ-2bpw | 48 GB | 32 GB (streamed) |
 | Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw | 64 GB | 64 GB |
 | Qwen3.8-Flash-Next-Sushi-STQ-4bpw | 96 GB | 96 GB |
+| Qwen4-35B-A3B-Sushi-STQ-3bpw | 24 GB | 24 GB |
+| Qwen4-35B-A3B-Sushi-STQ-4bpw | 32 GB | 32 GB |
 | GLM-5.3-Flash-Sushi-2bpw | 96 GB | 96 GB |
 | GLM-5.3-Flash-Sushi-2.4bpw | 128 GB | 128 GB |
 | DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw | 96 GB (experts streamed) | 96 GB |
@@ -106,7 +108,25 @@ three reset at reboot:
 sudo sysctl iogpu.wired_limit_mb=<N> vm.global_user_wire_limit=<N × 1048576> vm.user_wire_limit=<N × 1048576>
 ```
 
-The standard N is the Mac's RAM in MB less 4096 (45056 on a 48 GB Mac, 61440 on 64 GB, 94208 on 96 GB, 126976 on 128 GB); the launch headings below use conservative ceilings (leaving extra macOS headroom) or higher DeepSeek/Hy4 ceilings. A model's page in the dashboard shows the three limits as they are now and this command with that N, ready to copy. sushi reads the GPU limit when it starts, so restart it after running the command; the page says so while the two differ.
+The standard N is the Mac's RAM in MB less 4096 (20480 on a 24 GB Mac, 28672 on 32 GB, 45056 on 48 GB, 61440 on 64 GB, 94208 on 96 GB, 126976 on 128 GB); the launch headings below use conservative ceilings (leaving extra macOS headroom) or higher DeepSeek/Hy4 ceilings. A model's page in the dashboard shows the three limits as they are now and this command with that N, ready to copy. sushi reads the GPU limit when it starts, so restart it after running the command; the page says so while the two differ.
+
+**24 GB Mac, Qwen4-35B-A3B Sushi-STQ-3bpw** (limit 20000)
+
+```bash
+sushi pull qwen4-35b-a3b:3bpw
+sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw \
+  --mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 32768 \
+  --max-tokens 16000 --prefix-cache-disk 20GB --temp 1
+```
+
+**32 GB Mac, Qwen4-35B-A3B Sushi-STQ-4bpw** (limit 27000)
+
+```bash
+sushi pull qwen4-35b-a3b
+sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw \
+  --mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 131072 \
+  --max-tokens 32000 --prefix-cache-disk 20GB --temp 1
+```
 
 **48 GB Mac, Qwen Sushi-STQ-2bpw** (limit 43000)
 
@@ -128,8 +148,8 @@ sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bp
 # or 4-bit KV for 1.8 times the context: --kv-quant 4 --ctx-size 450000 --max-tokens 64000
 ```
 
-The 32 to 64 GB Qwen recipes pass `--qwen-gdn 16`: a bf16 recurrent state halves every cache checkpoint (about 54 MB
-each). 96 GB and up keep the f32 default. Context is set explicitly because auto-context reads free memory.
+The 24 GB Qwen4-35B-A3B and 32 to 64 GB Qwen3.8 recipes pass `--qwen-gdn 16`: a bf16 recurrent state halves every cache checkpoint (about 54 MB
+each). Larger tiers keep the f32 default. Context is set explicitly because auto-context reads free memory.
 
 **96 GB+ Mac, Qwen Sushi-STQ-4bpw** (limit 90000 on 96 GB, 120000 on 128 GB)
 

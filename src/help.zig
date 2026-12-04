@@ -33,13 +33,7 @@ const shared =
     \\                      whether tools are on. The same chat opens in a
     \\                      browser at the URL it prints. /update installs
     \\                      a newer release and restarts the chat.
-    \\  pull <model>        Download a Sushi pack from the Hugging Face org
-    \\                      beamster into ~/.sushi/models: a short name
-    \\                      (qwen3.8-flash-next[:tag], glm-5.3-flash[:tag],
-    \\                      deepseek-v4.1-flash[:tag], hy4-flash[:tag]) or
-    \\                      beamster/<repo>. Warns when this Mac has less
-    \\                      memory than the pack's documented tier, then
-    \\                      pulls anyway.
+    \\  pull <model>        @@pull@@
     \\  list                Show the Sushi packs with their size, whether they
     \\                      are downloaded and whether this Mac meets their
     \\                      memory tier (the recommended one marked), then
@@ -429,14 +423,41 @@ fn indentLines(comptime paragraph: []const u8) []const u8 {
     }
 }
 
+fn wrapParagraph(comptime paragraph: []const u8, comptime indent: []const u8, comptime max_width: usize) []const u8 {
+    comptime {
+        var out: []const u8 = "";
+        var line_len: usize = 0;
+        var it = std.mem.tokenizeScalar(u8, paragraph, ' ');
+        while (it.next()) |word| {
+            if (line_len == 0) {
+                out = out ++ word;
+                line_len = word.len;
+            } else if (line_len + 1 + word.len <= max_width) {
+                out = out ++ " " ++ word;
+                line_len += 1 + word.len;
+            } else {
+                out = out ++ "\n" ++ indent ++ word;
+                line_len = word.len;
+            }
+        }
+        return out;
+    }
+}
+
+const pull_placeholder = "@@pull@@";
+const pull_short_clause = if (packs.pull_short_names.len > 0) "a short name (" ++ packs.pull_short_names ++ ") or " else "";
+const pull_help = wrapParagraph(
+    "Download a Sushi pack from the Hugging Face org beamster into ~/.sushi/models: " ++ pull_short_clause ++ "beamster/<repo>. Warns when this Mac has less memory than the pack's documented tier, then pulls anyway.",
+    think_indent,
+    50,
+);
+
 /// What `sushi pull --help` and `sushi list --help` print; the rest of the text is `text`.
-pub const pull_usage =
-    \\usage: sushi pull <model>
-    \\  <model> is a short name (qwen3.8-flash-next[:tag], glm-5.3-flash[:tag],
-    \\  deepseek-v4.1-flash[:tag], hy4-flash[:tag]) or beamster/<repo>; it downloads
-    \\  into the models folder. `sushi --help` lists the packs.
-    \\
-;
+pub const pull_usage = "usage: sushi pull <model>\n  " ++ wrapParagraph(
+    "<model> is " ++ pull_short_clause ++ "beamster/<repo>; it downloads into the models folder. `sushi --help` lists the packs.",
+    "  ",
+    74,
+) ++ "\n";
 pub const list_usage =
     \\usage: sushi list [--hf-cache]
     \\  Show the Sushi packs and the other models on disk.
@@ -496,6 +517,8 @@ pub const text = blk: {
             body = insertBefore(body, chunk.before, chunk.text);
         };
     }
+    const pull_at = std.mem.indexOf(u8, body, pull_placeholder) orelse @compileError("--help has no " ++ pull_placeholder);
+    body = body[0..pull_at] ++ pull_help ++ body[pull_at + pull_placeholder.len ..];
     const at = std.mem.indexOf(u8, body, think_marker) orelse @compileError("--help has no " ++ think_marker);
     break :blk body[0..at] ++ "--think <value>: " ++ indentLines(thinkParts("think_help", "")) ++ body[at + think_marker.len ..];
 };
@@ -549,5 +572,6 @@ test "the arch gate order and the packs' product names make the refusal lists" {
     );
     try std.testing.expectEqualStrings("qwen4_exp, mimo_v2, glm5_next, deepseek_v41, hy_v4_flash or step5_vl", packs.served_types_or);
     try std.testing.expectEqualStrings("GLM low|high|max, Hy4 off|high|max, Step-5 low|medium|high|xhigh|max, Qwen off|low|medium|xhigh, MiMo off or any level (on)", think_values);
+    try std.testing.expectEqualStrings("qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag], glm-5.3-flash[:tag], deepseek-v4.1-flash[:tag], hy4-flash[:tag]", packs.pull_short_names);
     try std.testing.expectEqualStrings("run, pull, list, launch, kld, bench, convert, repack, memory-bill, update, or serve", known_commands);
 }
