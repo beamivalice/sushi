@@ -42,6 +42,7 @@ pub fn printVersion(io: std.Io, app_version: []const u8) void {
     _ = mlx.mlx_version(&mlx_ver);
     const info = version_mod.Info{
         .app = app_version,
+        .git = version_mod.git_describe,
         .mlx = std.mem.span(mlx.mlx_string_data(mlx_ver)),
         .mlx_c = build_options.mlx_c_version,
         .nax = trunk.naxStatus(),

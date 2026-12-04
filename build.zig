@@ -80,11 +80,13 @@ pub fn build(b: *std.Build) void {
         .git_sha = git_sha,
     };
     const build_options = addBuildOptions(b, opts_cfg, archs, false);
-    // Keep `.version` in a dedicated 1-field options module imported only by `src/version.zig` (and attached
-    // only to targets that reach it: `sushi`, `test-host-core`, `test-server`), so bumping `.version` in
-    // `build.zig.zon` keeps all other test binaries cache-warm and `--continue`-reusable.
+    const git_describe = b.option([]const u8, "git-describe", "Build-time git describe string for --version (default: git describe --tags --always --dirty)") orelse readGitDescribe(b);
+    // Keep `.version` and `.git_describe` in a dedicated options module imported only by `src/version.zig`
+    // (and attached only to targets that reach it: `sushi`, `test-host-core`, `test-server`), so bumping
+    // `.version` or committing keeps all other test binaries cache-warm and `--continue`-reusable.
     const version_options = b.addOptions();
     version_options.addOption([]const u8, "version", version);
+    version_options.addOption([]const u8, "git_describe", git_describe);
     const version_options_mod = version_options.createModule();
     version_options_mod.strip = strip;
     // The host test roots link no MLX, so gpu_mem.zig refuses a live GPU read under them.
@@ -2483,6 +2485,20 @@ fn verifyMlxStage(b: *std.Build) void {
         );
         std.process.exit(1);
     }
+}
+
+/// Build-time `git describe --tags --always --dirty` output in the repo root.
+/// Returns `""` (rendered as `unknown` by `--version`) when `.git` or `git` is unavailable.
+fn readGitDescribe(b: *std.Build) []const u8 {
+    const root = b.root.root_dir.path orelse ".";
+    var code: u8 = undefined;
+    const stdout = b.runAllowFail(
+        &.{ "git", "-C", root, "describe", "--tags", "--always", "--dirty" },
+        &code,
+        .ignore,
+    ) catch return "";
+    const trimmed = std.mem.trim(u8, stdout, " \t\r\n");
+    return if (trimmed.len == 0) "" else b.dupe(trimmed);
 }
 
 /// A pinned revision (`key` "mlx=" or "mlxc=") from lib/mlx/.version, written
