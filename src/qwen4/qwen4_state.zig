@@ -397,7 +397,15 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
                         break :blk try qwen4_mod.NgramTable.openBf16(allocator, dir);
                     },
                     .bf16_streamed => try qwen4_mod.NgramTable.openBf16(allocator, config.expert_source_dir orelse return error.MissingExpertSourceDir),
-                    .quantized => try qwen4_mod.NgramTable.open(config.ngram_table_path orelse return error.MissingNgramTable),
+                    .quantized => blk: {
+                        const model_dir = config.expert_source_dir orelse if (config.ngram_table_path) |p| std.fs.path.dirname(p) else null;
+                        if (model_dir) |dir| {
+                            if (@import("../ngram_store.zig").hasShardsInDir(allocator, dir)) {
+                                break :blk try qwen4_mod.NgramTable.openBf16(allocator, dir);
+                            }
+                        }
+                        break :blk try qwen4_mod.NgramTable.open(config.ngram_table_path orelse return error.MissingNgramTable);
+                    },
                 },
             };
         } else {

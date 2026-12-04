@@ -32,20 +32,48 @@ const TableShard = struct {
 };
 
 const NgramKey = struct {
+    prefix: []const u8,
     layer: u16,
     shard: u16,
 };
 
-fn ngramKey(key: []const u8) !?NgramKey {
-    const prefix = "model.language_model.layers.";
+const ngram_prefixes = [_][]const u8{
+    "model.language_model.layers.",
+    "language_model.model.layers.",
+};
+
+pub fn ngramKey(key: []const u8) !?NgramKey {
     const middle = ".ple.ple_embedding.ngram_embedding.shard_";
     const suffix = ".weight";
-    if (!std.mem.startsWith(u8, key, prefix) or !std.mem.endsWith(u8, key, suffix)) return null;
-    const body = key[prefix.len .. key.len - suffix.len];
-    const split = std.mem.indexOf(u8, body, middle) orelse return null;
-    const layer = std.fmt.parseInt(u16, body[0..split], 10) catch return error.InvalidNgramTensorKey;
-    const shard = std.fmt.parseInt(u16, body[split + middle.len ..], 10) catch return error.InvalidNgramTensorKey;
-    return .{ .layer = layer, .shard = shard };
+    if (!std.mem.endsWith(u8, key, suffix)) return null;
+    for (ngram_prefixes) |prefix| {
+        if (!std.mem.startsWith(u8, key, prefix)) continue;
+        const body = key[prefix.len .. key.len - suffix.len];
+        const split = std.mem.indexOf(u8, body, middle) orelse return null;
+        const layer = std.fmt.parseInt(u16, body[0..split], 10) catch return error.InvalidNgramTensorKey;
+        const shard = std.fmt.parseInt(u16, body[split + middle.len ..], 10) catch return error.InvalidNgramTensorKey;
+        return .{ .prefix = prefix, .layer = layer, .shard = shard };
+    }
+    return null;
+}
+
+pub fn hasShardsInCatalog(catalog: *const CheckpointCatalog) bool {
+    if (!catalog.has_index) return false;
+    var it = catalog.weight_map.keyIterator();
+    while (it.next()) |k| {
+        if ((ngramKey(k.*) catch null) != null) return true;
+    }
+    return false;
+}
+
+pub fn hasShardsInDir(allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| return hasShardsInCatalog(cat);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return false;
+    defer dir.close(io);
+    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch return false;
+    defer allocator.free(raw);
+    return std.mem.indexOf(u8, raw, ".ple.ple_embedding.ngram_embedding.shard_") != null;
 }
 
 pub const Bf16NgramStore = struct {
@@ -57,24 +85,31 @@ pub const Bf16NgramStore = struct {
     dim: u32,
 
     pub fn openFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog) !Bf16NgramStore {
+        return openFromCatalogWithCacheLimit(allocator, catalog, 0);
+    }
+
+    pub fn openFromCatalogWithCacheLimit(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, cache_limit: usize) !Bf16NgramStore {
         if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.FileNotFound;
         const weight_map = &catalog.weight_map;
 
         var table_layer: ?u16 = null;
+        var table_prefix: ?[]const u8 = null;
         var table_shards: usize = 0;
         var max_shard: u16 = 0;
         var weight_it = weight_map.iterator();
         while (weight_it.next()) |entry| {
             const parsed_key = try ngramKey(entry.key_ptr.*) orelse continue;
             if (table_layer) |layer| {
-                if (layer != parsed_key.layer) return error.MultipleNgramLayers;
+                if (layer != parsed_key.layer or !std.mem.eql(u8, table_prefix.?, parsed_key.prefix)) return error.MultipleNgramLayers;
             } else {
                 table_layer = parsed_key.layer;
+                table_prefix = parsed_key.prefix;
             }
             max_shard = @max(max_shard, parsed_key.shard);
             table_shards += 1;
         }
         const layer = table_layer orelse return error.MissingNgramTensor;
+        const prefix = table_prefix.?;
         const shard_count_usize = @as(usize, max_shard) + 1;
         if (table_shards != shard_count_usize or shard_count_usize > std.math.maxInt(u16)) return error.InvalidNgramShardCount;
         const shard_count: u16 = @intCast(shard_count_usize);
@@ -93,7 +128,7 @@ pub const Bf16NgramStore = struct {
         var dim: u32 = 0;
         var key_buf: [192]u8 = undefined;
         for (0..shard_count) |shard_usize| {
-            const key = std.fmt.bufPrint(&key_buf, "model.language_model.layers.{d}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ layer, shard_usize }) catch return error.NameTooLong;
+            const key = std.fmt.bufPrint(&key_buf, "{s}{d}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ prefix, layer, shard_usize }) catch return error.NameTooLong;
             const shard_name = weight_map.get(key) orelse return error.MissingNgramTensor;
             const region = try tensor2dRegionFromCatalog(catalog, shard_name, key);
             var file_index: ?u16 = null;
@@ -109,7 +144,6 @@ pub const Bf16NgramStore = struct {
                 const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
                 if (fd < 0) return error.MissingNgramShard;
                 errdefer _ = std.c.close(fd);
-                _ = std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1));
                 const name = try allocator.dupe(u8, shard_name);
                 errdefer allocator.free(name);
                 try files_list.append(allocator, .{ .name = name, .fd = fd });
@@ -124,12 +158,22 @@ pub const Bf16NgramStore = struct {
             shards[shard_usize] = .{ .file = file_index.?, .offset = region.offset };
         }
         const total_rows = std.math.mul(u64, rows_per_shard, shard_count) catch return error.InvalidNgramTensor;
+        const total_bytes = std.math.mul(u64, total_rows, @as(u64, dim) * 2) catch return error.InvalidNgramTensor;
+        if (cache_limit == 0 or total_bytes > cache_limit) {
+            for (files_list.items) |file| {
+                _ = std.c.fcntl(file.fd, std.c.F.NOCACHE, @as(c_int, 1));
+            }
+        }
         return .{ .allocator = allocator, .files = try files_list.toOwnedSlice(allocator), .shards = shards, .rows_per_shard = rows_per_shard, .rows = total_rows, .dim = dim };
     }
 
     pub fn open(allocator: std.mem.Allocator, model_dir: []const u8) !Bf16NgramStore {
+        return openWithCacheLimit(allocator, model_dir, 0);
+    }
+
+    pub fn openWithCacheLimit(allocator: std.mem.Allocator, model_dir: []const u8, cache_limit: usize) !Bf16NgramStore {
         if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-            return openFromCatalog(allocator, cat);
+            return openFromCatalogWithCacheLimit(allocator, cat, cache_limit);
         }
         const io = std.Io.Threaded.global_single_threaded.io();
         var cat = CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .require_index = true }) catch |err| return switch (err) {
@@ -142,7 +186,11 @@ pub const Bf16NgramStore = struct {
             else => err,
         };
         defer cat.deinit();
-        return openFromCatalog(allocator, &cat);
+        return openFromCatalogWithCacheLimit(allocator, &cat, cache_limit);
+    }
+
+    pub fn totalBytes(self: *const Bf16NgramStore) u64 {
+        return self.rows * @as(u64, self.dim) * 2;
     }
 
     pub fn deinit(self: *Bf16NgramStore) void {

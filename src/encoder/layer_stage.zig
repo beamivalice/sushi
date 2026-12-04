@@ -123,6 +123,10 @@ fn isLayerTensor(name: []const u8) bool {
     return std.mem.startsWith(u8, name, trunk_prefix);
 }
 
+fn isNgramShardTensor(name: []const u8) bool {
+    return std.mem.indexOf(u8, name, ".ple.ple_embedding.ngram_embedding.shard_") != null;
+}
+
 fn layerOf(name: []const u8) ?u32 {
     if (!isLayerTensor(name)) return null;
     const rest = name[trunk_prefix.len..];
@@ -136,7 +140,7 @@ pub fn writeGlobals(allocator: std.mem.Allocator, io: std.Io, map: *const PackMa
     var b = pack.ShardBuilder.init(allocator);
     defer b.deinit();
     for (names) |name| {
-        if (isLayerTensor(name) or std.mem.startsWith(u8, name, "language_model.mtp.") or std.mem.startsWith(u8, name, "vision_tower.")) continue;
+        if (isLayerTensor(name) or isNgramShardTensor(name) or std.mem.startsWith(u8, name, "language_model.mtp.") or std.mem.startsWith(u8, name, "vision_tower.")) continue;
         const t = map.map.get(name).?;
         const raw = try allocator.alloc(u8, @intCast(t.len));
         defer allocator.free(raw);
@@ -387,7 +391,7 @@ pub fn stageLayer(allocator: std.mem.Allocator, io: std.Io, map: *const PackMap,
         globals.deinit(allocator);
     }
     for (names) |name| {
-        if (isLayerTensor(name) or std.mem.startsWith(u8, name, "language_model.mtp.") or std.mem.startsWith(u8, name, "vision_tower.")) continue;
+        if (isLayerTensor(name) or isNgramShardTensor(name) or std.mem.startsWith(u8, name, "language_model.mtp.") or std.mem.startsWith(u8, name, "vision_tower.")) continue;
         try appendIndexEntry(allocator, &index, name, "globals.safetensors");
     }
     var globals_path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -408,7 +412,7 @@ pub fn stageLayer(allocator: std.mem.Allocator, io: std.Io, map: *const PackMap,
     }
     for (names) |name| {
         const li = layerOf(name) orelse continue;
-        if (std.mem.indexOf(u8, name, ".mlp.switch_mlp.") != null) continue;
+        if (isNgramShardTensor(name) or std.mem.indexOf(u8, name, ".mlp.switch_mlp.") != null) continue;
         const is_own = li == stage.layer;
         const is_ple = li == stage.ple_layer and std.mem.indexOf(u8, name, ".ple.") != null and stage.layer != stage.ple_layer;
         if (!is_own and !is_ple) continue;
@@ -470,6 +474,23 @@ pub fn stageLayer(allocator: std.mem.Allocator, io: std.Io, map: *const PackMap,
     }
     for (expert_names.items) |n| try appendIndexEntry(allocator, &index, n, "experts.safetensors");
 
+    if (stage.ngram) |ng| if (ng.in_safetensors) {
+        const linked = try allocator.alloc(bool, map.files.len);
+        defer allocator.free(linked);
+        @memset(linked, false);
+        for (names) |name| {
+            if (!isNgramShardTensor(name)) continue;
+            const t = map.map.get(name).?;
+            const fname = map.files[t.file];
+            if (!linked[t.file]) {
+                linked[t.file] = true;
+                var ng_buf: [std.fs.max_path_bytes]u8 = undefined;
+                try link(io, dir, try std.fmt.bufPrint(&ng_buf, "{s}/{s}", .{ stage.pack_abs, fname }), fname);
+            }
+            try appendIndexEntry(allocator, &index, name, fname);
+        }
+    };
+
     const index_json = try pack.buildIndex(allocator, index.items, 0);
     defer allocator.free(index_json);
     try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index_json });
@@ -480,10 +501,10 @@ pub fn stageLayer(allocator: std.mem.Allocator, io: std.Io, map: *const PackMap,
     defer allocator.free(config);
     try dir.writeFile(io, .{ .sub_path = "config.json", .data = config });
 
-    if (stage.ngram != null) {
+    if (stage.ngram) |ng| if (!ng.in_safetensors) {
         var ng_buf: [std.fs.max_path_bytes]u8 = undefined;
         try link(io, dir, try std.fmt.bufPrint(&ng_buf, "{s}/ngram_table.bin", .{stage.pack_abs}), "ngram_table.bin");
-    }
+    };
     var src_dir = try cwd.openDir(io, stage.source_dir_abs, .{ .iterate = true });
     defer src_dir.close(io);
     var has_root_tokenizer = false;

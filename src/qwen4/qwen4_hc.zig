@@ -1894,7 +1894,7 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
         advancePlePrev(entry, prev, ids, ctx_len);
     }
     const emb_dim: usize = st.table.dim * nh;
-    const raw_bf16 = st.table.bits == 16 and st.table.bf16 == null;
+    const raw_bf16 = st.table.bits == 16;
     const direct_quant_bf16 = st.table.bf16 == null and st.table.bits < 16;
     const need_host = !raw_bf16 and !direct_quant_bf16;
     const host: []f32 = if (need_host) try self.allocator.alloc(f32, n * emb_dim) else &.{};

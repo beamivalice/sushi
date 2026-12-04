@@ -215,7 +215,6 @@ fn fusedPleShardsComplete(allocator: std.mem.Allocator, raw: []const u8, ple_sha
     const seen = allocator.alloc(bool, ple_shards) catch return false;
     defer allocator.free(seen);
     @memset(seen, false);
-    const prefix = "model.language_model.layers.";
     const middle = ".ple.ple_embedding.ngram_embedding.shard_";
     const suffix = ".weight";
     var ple_layer: ?u16 = null;
@@ -223,7 +222,13 @@ fn fusedPleShardsComplete(allocator: std.mem.Allocator, raw: []const u8, ple_sha
     var it = weight_map.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (!std.mem.startsWith(u8, key, prefix) or !std.mem.endsWith(u8, key, suffix)) continue;
+        const prefix: []const u8 = if (std.mem.startsWith(u8, key, "model.language_model.layers."))
+            "model.language_model.layers."
+        else if (std.mem.startsWith(u8, key, "language_model.model.layers."))
+            "language_model.model.layers."
+        else
+            continue;
+        if (!std.mem.endsWith(u8, key, suffix)) continue;
         const body = key[prefix.len .. key.len - suffix.len];
         const split = std.mem.indexOf(u8, body, middle) orelse continue;
         const layer = std.fmt.parseInt(u16, body[0..split], 10) catch return false;
@@ -290,8 +295,12 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
         },
         .quantized_split => {
             if (meta.has_ple) {
-                const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
-                if (stat.kind != .file) return null;
+                const has_bf16_shards = (ple_shards == 0 or fusedPleShardsComplete(allocator, raw, ple_shards)) and
+                    bf16NgramShardsValid(allocator, model_dir, meta);
+                if (!has_bf16_shards) {
+                    const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
+                    if (stat.kind != .file) return null;
+                }
             }
             var experts = expert_quant.QuantStore.open(allocator, model_dir, geometry) catch return null;
             experts.deinit();
@@ -302,14 +311,28 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
         },
         .exl3_k4 => {
             if (meta.has_ple and factsOf(meta.modelType()).expert_source == .language_model_banks) {
-                const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
-                if (stat.kind != .file) return null;
+                const has_bf16_shards = (ple_shards == 0 or fusedPleShardsComplete(allocator, raw, ple_shards)) and
+                    bf16NgramShardsValid(allocator, model_dir, meta);
+                if (!has_bf16_shards) {
+                    const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
+                    if (stat.kind != .file) return null;
+                }
             }
             var experts = expert_quant.QuantStore.openForLayout(allocator, model_dir, geometry, layout) catch return null;
             experts.deinit();
         },
     }
     return layout;
+}
+
+fn bf16NgramShardsValid(allocator: std.mem.Allocator, model_dir: []const u8, meta: StubMeta) bool {
+    var table = ngram_store.Bf16NgramStore.open(allocator, model_dir) catch return false;
+    defer table.deinit();
+    if (table.rows == 0 or table.dim == 0) return false;
+    if (meta.ple_n_heads > 0 and meta.ple_embed_dim > 0) {
+        return @as(u64, table.dim) * @as(u64, meta.ple_n_heads) == @as(u64, meta.ple_embed_dim);
+    }
+    return table.dim == 160 and table.rows == 320_001_536;
 }
 
 /// True if `path` names a `.gguf` file or a directory holding one. The engine
