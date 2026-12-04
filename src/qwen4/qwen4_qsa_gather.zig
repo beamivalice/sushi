@@ -302,6 +302,500 @@ fn getAttnQsa256Kernel() !mlx.mlx_fast_metal_kernel {
     return kernel;
 }
 
+pub const QSA_TILE_UNION_KERNEL_HEADER =
+    \\inline int sushi_qsa_union_eval(const device int* blk, int idx, int nsel, int comp) {
+    \\  return (idx < nsel) ? blk[idx] : comp;
+    \\}
+    \\
+;
+
+/// sushi_qsa_tile_union: merges up to 4 consecutive queries' sorted selected block lists
+/// (`blocks[b, q_base + i, 0..nsel_i)` plus each query's causal partial tail block `complete_i`
+/// when `ntail_i > 0`) into strictly ascending `unique_blocks[b, t, 0..U_t)`, per-block 4-bit
+/// `row_mask[b, t, 0..U_t)`, and `tile_counts[b, t] = U_t`. Uses 64 threads per tile with
+/// pivot-partitioned 4-way merge (8 bytes TG memory, exact for any KB and qL).
+pub const QSA_TILE_UNION_KERNEL_SOURCE =
+    \\constexpr int NT = 64;
+    \\constexpr int SENTINEL = 2147483647;
+    \\
+    \\const int qL = blocks_shape[1];
+    \\const int KB = blocks_shape[2];
+    \\const int kL = kl_in;
+    \\const int U_max = umax_in;
+    \\const int n_tiles = (qL + 3) / 4;
+    \\
+    \\const int t = int(threadgroup_position_in_grid.x);
+    \\const int bb = int(threadgroup_position_in_grid.y);
+    \\const int tid = int(thread_position_in_threadgroup.x);
+    \\const ushort lane = ushort(thread_index_in_simdgroup);
+    \\const ushort sg = ushort(simdgroup_index_in_threadgroup);
+    \\
+    \\const int q_base = t * 4;
+    \\const int q_cnt = metal::min(4, qL - q_base);
+    \\const int q_off = kL - qL;
+    \\
+    \\const device int* bptr[4];
+    \\int nsel[4];
+    \\int comp[4];
+    \\int len[4];
+    \\for (int i = 0; i < 4; ++i) {
+    \\  if (i < q_cnt) {
+    \\    const int q_idx = q_base + i;
+    \\    const int p = q_off + q_idx;
+    \\    const int c = (p + 1) / RATIO;
+    \\    const int ns = metal::min(KB, c);
+    \\    const int nt = (p + 1) - c * RATIO;
+    \\    bptr[i] = blocks + (long)bb * blocks_strides[0] + (long)q_idx * blocks_strides[1];
+    \\    nsel[i] = ns;
+    \\    comp[i] = c;
+    \\    len[i] = ns + (nt > 0 ? 1 : 0);
+    \\  } else {
+    \\    bptr[i] = blocks;
+    \\    nsel[i] = 0;
+    \\    comp[i] = 0;
+    \\    len[i] = 0;
+    \\  }
+    \\}
+    \\
+    \\const int piv = q_cnt - 1;
+    \\const int lpiv = len[piv];
+    \\const int k_lo = (tid * lpiv) / NT;
+    \\const int k_hi = ((tid + 1) * lpiv) / NT;
+    \\const int v_lo = (tid == 0) ? -1 : ((k_lo < lpiv) ? sushi_qsa_union_eval(bptr[piv], k_lo, nsel[piv], comp[piv]) : SENTINEL);
+    \\const int v_hi = (tid == NT - 1) ? SENTINEL : ((k_hi < lpiv) ? sushi_qsa_union_eval(bptr[piv], k_hi, nsel[piv], comp[piv]) : SENTINEL);
+    \\
+    \\int lo[4];
+    \\int hi[4];
+    \\for (int i = 0; i < 4; ++i) {
+    \\  if (len[i] == 0 || v_lo >= v_hi) {
+    \\    lo[i] = 0;
+    \\    hi[i] = 0;
+    \\  } else {
+    \\    int a = 0, b = len[i];
+    \\    if (v_lo >= 0) {
+    \\      while (a < b) {
+    \\        const int m = (a + b) >> 1;
+    \\        if (sushi_qsa_union_eval(bptr[i], m, nsel[i], comp[i]) < v_lo) a = m + 1;
+    \\        else b = m;
+    \\      }
+    \\    }
+    \\    lo[i] = a;
+    \\    if (v_hi == SENTINEL) {
+    \\      hi[i] = len[i];
+    \\    } else {
+    \\      int c = a, d = len[i];
+    \\      while (c < d) {
+    \\        const int m = (c + d) >> 1;
+    \\        if (sushi_qsa_union_eval(bptr[i], m, nsel[i], comp[i]) < v_hi) c = m + 1;
+    \\        else d = m;
+    \\      }
+    \\      hi[i] = c;
+    \\    }
+    \\  }
+    \\}
+    \\
+    \\uint my_cnt = 0;
+    \\{
+    \\  int idx[4] = { lo[0], lo[1], lo[2], lo[3] };
+    \\  int val[4];
+    \\  for (int i = 0; i < 4; ++i) {
+    \\    val[i] = (idx[i] < hi[i]) ? sushi_qsa_union_eval(bptr[i], idx[i], nsel[i], comp[i]) : SENTINEL;
+    \\  }
+    \\  while (true) {
+    \\    const int mv = metal::min(metal::min(val[0], val[1]), metal::min(val[2], val[3]));
+    \\    if (mv == SENTINEL) break;
+    \\    ++my_cnt;
+    \\    for (int i = 0; i < 4; ++i) {
+    \\      if (val[i] == mv) {
+    \\        do {
+    \\          ++idx[i];
+    \\          val[i] = (idx[i] < hi[i]) ? sushi_qsa_union_eval(bptr[i], idx[i], nsel[i], comp[i]) : SENTINEL;
+    \\        } while (val[i] == mv);
+    \\      }
+    \\    }
+    \\  }
+    \\}
+    \\
+    \\threadgroup uint sg_sums[2];
+    \\const uint sg_pre = metal::simd_prefix_exclusive_sum(my_cnt);
+    \\const uint sg_tot = metal::simd_sum(my_cnt);
+    \\if (lane == 0) sg_sums[sg] = sg_tot;
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\
+    \\const uint my_off = sg_pre + (sg == 1 ? sg_sums[0] : 0u);
+    \\const uint total_u = sg_sums[0] + sg_sums[1];
+    \\if (tid == 0) {
+    \\  tile_counts[(size_t)bb * (size_t)n_tiles + (size_t)t] = int(total_u);
+    \\}
+    \\
+    \\const size_t out_base = ((size_t)bb * (size_t)n_tiles + (size_t)t) * (size_t)U_max;
+    \\device int* dst_blk = unique_blocks + out_base + (size_t)my_off;
+    \\device uint8_t* dst_msk = row_mask + out_base + (size_t)my_off;
+    \\{
+    \\  int idx[4] = { lo[0], lo[1], lo[2], lo[3] };
+    \\  int val[4];
+    \\  for (int i = 0; i < 4; ++i) {
+    \\    val[i] = (idx[i] < hi[i]) ? sushi_qsa_union_eval(bptr[i], idx[i], nsel[i], comp[i]) : SENTINEL;
+    \\  }
+    \\  uint w = 0;
+    \\  while (true) {
+    \\    const int mv = metal::min(metal::min(val[0], val[1]), metal::min(val[2], val[3]));
+    \\    if (mv == SENTINEL) break;
+    \\    uint8_t m = 0;
+    \\    for (int i = 0; i < 4; ++i) {
+    \\      if (val[i] == mv) {
+    \\        m |= uint8_t(1u << i);
+    \\        do {
+    \\          ++idx[i];
+    \\          val[i] = (idx[i] < hi[i]) ? sushi_qsa_union_eval(bptr[i], idx[i], nsel[i], comp[i]) : SENTINEL;
+    \\        } while (val[i] == mv);
+    \\      }
+    \\    }
+    \\    dst_blk[w] = mv;
+    \\    dst_msk[w] = m;
+    \\    ++w;
+    \\  }
+    \\}
+;
+
+/// sushi_attn_qsa256_tiled[_packed]: 4q x gqa exact QSA prefill gather over tile-union blocks.
+/// Each threadgroup owns 4 consecutive queries x gqa heads (NSG = ceil(4*gqa/8) simdgroups, 0%
+/// MMA row padding at gqa = 8/12/16). Unique K/V blocks are staged (and for packed caches,
+/// dequantized once) into a shared row-major 16.9 KiB TG tile and masked per query by `row_mask`
+/// and exact causal position `pos <= q_pos`.
+pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
+    \\constexpr int BD = 256;
+    \\constexpr int LDV = BD + 8;
+    \\const int NT = 32 * NSG;
+    \\constexpr int KT = BK / 8;
+    \\const int SB = BK / RATIO;
+    \\
+    \\const int qL = q_shape[2];
+    \\const int kL = k_shape[2];
+    \\const int Hq = q_shape[1];
+    \\const int Hk = k_shape[1];
+    \\const int gqa = Hq / Hk;
+    \\
+    \\const int t = int(threadgroup_position_in_grid.x);
+    \\const int hk = int(threadgroup_position_in_grid.y);
+    \\const int bb = int(threadgroup_position_in_grid.z);
+    \\const ushort lane = ushort(thread_index_in_simdgroup);
+    \\const ushort warp = ushort(simdgroup_index_in_threadgroup);
+    \\const int tix = int(thread_index_in_threadgroup);
+    \\
+    \\const float scale_log2e = scl[0] * 1.44269504088896340736f;
+    \\const int q_base = t * 4;
+    \\const int q_cnt = metal::min(4, qL - q_base);
+    \\const int U_t = tile_counts[(long)bb * tile_counts_strides[0] + (long)t * tile_counts_strides[1]];
+    \\
+    \\const device int* ublk = unique_blocks + (long)bb * unique_blocks_strides[0] + (long)t * unique_blocks_strides[1];
+    \\const device uint8_t* umask = row_mask + (long)bb * row_mask_strides[0] + (long)t * row_mask_strides[1];
+    \\#if QSA_PACKED
+    \\const device uint32_t* Kp = k + (long)bb * k_strides[0] + (long)hk * k_strides[1];
+    \\const device uint32_t* Vp = v + (long)bb * v_strides[0] + (long)hk * v_strides[1];
+    \\const device T* Kscp = ksc + (long)bb * ksc_strides[0] + (long)hk * ksc_strides[1];
+    \\const device T* Kbip = kbi + (long)bb * kbi_strides[0] + (long)hk * kbi_strides[1];
+    \\const device T* Vscp = vsc + (long)bb * vsc_strides[0] + (long)hk * vsc_strides[1];
+    \\const device T* Vbip = vbi + (long)bb * vbi_strides[0] + (long)hk * vbi_strides[1];
+    \\#else
+    \\const device T* Kp = k + (long)bb * k_strides[0] + (long)hk * k_strides[1];
+    \\const device T* Vp = v + (long)bb * v_strides[0] + (long)hk * v_strides[1];
+    \\#endif
+    \\
+    \\threadgroup T KVs[BK * LDV];
+    \\threadgroup int tg_blk[BK];
+    \\threadgroup uint8_t tg_mask[BK];
+    \\
+    \\const short2 sc = sushi_coord(lane);
+    \\const short sn = sc.x;
+    \\const short sm = sc.y;
+    \\const short tm = 8 * short(warp);
+    \\const int row = tm + sm;
+    \\const int local_q = row / gqa;
+    \\const int local_h = row - local_q * gqa;
+    \\const bool row_ok = (local_q < q_cnt) && (row < 4 * gqa);
+    \\const int q_pos = (kL - qL) + q_base + local_q;
+    \\const uint8_t q_bit = row_ok ? uint8_t(1u << local_q) : uint8_t(0);
+    \\
+    \\vec<T, 2> Qfrag[BD / 8];
+    \\if (row_ok) {
+    \\  const device T* Qrow = q + (long)bb * q_strides[0]
+    \\      + (long)(hk * gqa + local_h) * q_strides[1]
+    \\      + (long)(q_base + local_q) * q_strides[2];
+    \\  for (int dd = 0; dd < BD / 8; ++dd) {
+    \\    Qfrag[dd] = *((const device vec<T, 2>*)(Qrow + dd * 8 + sn));
+    \\  }
+    \\} else {
+    \\  for (int dd = 0; dd < BD / 8; ++dd) Qfrag[dd] = vec<T, 2>(T(0), T(0));
+    \\}
+    \\float2 Ofrag[BD / 8];
+    \\for (int i = 0; i < BD / 8; ++i) Ofrag[i] = float2(0.0f);
+    \\float max_score = -3.0e38f;
+    \\float sum_score = 0.0f;
+    \\
+    \\for (int u0 = 0; u0 < U_t; u0 += SB) {
+    \\  const int nb_step = metal::min(SB, U_t - u0);
+    \\  const int rows_k = nb_step * RATIO;
+    \\
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (tix < SB) {
+    \\    tg_blk[tix] = (tix < nb_step) ? ublk[u0 + tix] : 0;
+    \\    tg_mask[tix] = (tix < nb_step) ? umask[u0 + tix] : uint8_t(0);
+    \\  }
+    \\  for (int i = tix; i < BK * (BD / 8); i += NT) {
+    \\    const int r = i >> 5;
+    \\    const int c8 = i & 31;
+    \\    uint4 w = uint4(0);
+    \\    if (r < rows_k) {
+    \\      const int bi = r / RATIO;
+    \\      const int pos = ublk[u0 + bi] * RATIO + (r - bi * RATIO);
+    \\      if ((uint)pos < (uint)kL) {
+    \\#if QSA_PACKED
+    \\        w = sushi_qsa_unpack8<T>(Kp + (long)pos * k_strides[2], Kscp + (long)pos * ksc_strides[2], Kbip + (long)pos * kbi_strides[2], c8, BITS, GS);
+    \\#else
+    \\        w = *((const device uint4*)(Kp + (long)pos * k_strides[2]) + c8);
+    \\#endif
+    \\      }
+    \\    }
+    \\    *((threadgroup uint4*)(KVs + r * LDV) + c8) = w;
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\
+    \\  uint kt_active = 0u;
+    \\  for (int kt = 0; kt < KT; ++kt) {
+    \\    const int b_lo = (kt * 8) / RATIO;
+    \\    const int b_hi = (kt * 8 + 7) / RATIO;
+    \\    uint8_t m_kt = 0;
+    \\    for (int bi = b_lo; bi <= b_hi; ++bi) {
+    \\      if (bi < nb_step) m_kt |= tg_mask[bi];
+    \\    }
+    \\    if (metal::simd_any((m_kt & q_bit) != 0)) kt_active |= (1u << kt);
+    \\  }
+    \\
+    \\  float2 Sfrag[KT];
+    \\  if (kt_active != 0u) {
+    \\    for (int kt = 0; kt < KT; ++kt) {
+    \\      if ((kt_active & (1u << kt)) == 0u) {
+    \\        Sfrag[kt] = float2(-INFINITY);
+    \\        continue;
+    \\      }
+    \\      float2 acc = float2(0.0f);
+    \\      const int r0 = kt * 8 + sn;
+    \\      const threadgroup T* kr0 = KVs + r0 * LDV + sm;
+    \\      const threadgroup T* kr1 = KVs + (r0 + 1) * LDV + sm;
+    \\      for (int dd = 0; dd < BD / 8; ++dd) {
+    \\        const float2 qf = float2(float(Qfrag[dd].x), float(Qfrag[dd].y));
+    \\        const float2 kf = float2(float(kr0[dd * 8]), float(kr1[dd * 8]));
+    \\        sushi_mma(acc, qf, kf);
+    \\      }
+    \\      const int col0 = r0;
+    \\      const int col1 = r0 + 1;
+    \\      const int bi0 = col0 / RATIO;
+    \\      const int bi1 = col1 / RATIO;
+    \\      const bool ok0 = (col0 < rows_k) && ((tg_mask[bi0] & q_bit) != 0) && ((tg_blk[bi0] * RATIO + (col0 - bi0 * RATIO)) <= q_pos);
+    \\      const bool ok1 = (col1 < rows_k) && ((tg_mask[bi1] & q_bit) != 0) && ((tg_blk[bi1] * RATIO + (col1 - bi1 * RATIO)) <= q_pos);
+    \\      Sfrag[kt] = float2(ok0 ? (acc.x * scale_log2e) : -INFINITY, ok1 ? (acc.y * scale_log2e) : -INFINITY);
+    \\    }
+    \\  }
+    \\
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  for (int i = tix; i < BK * (BD / 8); i += NT) {
+    \\    const int r = i >> 5;
+    \\    const int c8 = i & 31;
+    \\    uint4 w = uint4(0);
+    \\    if (r < rows_k) {
+    \\      const int bi = r / RATIO;
+    \\      const int pos = tg_blk[bi] * RATIO + (r - bi * RATIO);
+    \\      if ((uint)pos < (uint)kL) {
+    \\#if QSA_PACKED
+    \\        w = sushi_qsa_unpack8<T>(Vp + (long)pos * v_strides[2], Vscp + (long)pos * vsc_strides[2], Vbip + (long)pos * vbi_strides[2], c8, BITS, GS);
+    \\#else
+    \\        w = *((const device uint4*)(Vp + (long)pos * v_strides[2]) + c8);
+    \\#endif
+    \\      }
+    \\    }
+    \\    *((threadgroup uint4*)(KVs + r * LDV) + c8) = w;
+    \\  }
+    \\
+    \\  if (kt_active != 0u) {
+    \\    float new_max = max_score;
+    \\    for (int kt = 0; kt < KT; ++kt) {
+    \\      if ((kt_active & (1u << kt)) != 0u) new_max = metal::max(new_max, sushi_row_max(Sfrag[kt]));
+    \\    }
+    \\    float rowsum = 0.0f;
+    \\    for (int kt = 0; kt < KT; ++kt) {
+    \\      if ((kt_active & (1u << kt)) != 0u) {
+    \\        Sfrag[kt] = metal::exp2(Sfrag[kt] - new_max);
+    \\        rowsum += sushi_row_sum(Sfrag[kt]);
+    \\      }
+    \\    }
+    \\    const float factor = metal::exp2(max_score - new_max);
+    \\    max_score = new_max;
+    \\    sum_score = sum_score * factor + rowsum;
+    \\    for (int i = 0; i < BD / 8; ++i) Ofrag[i] *= factor;
+    \\  }
+    \\
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (kt_active != 0u) {
+    \\    for (int kt = 0; kt < KT; ++kt) {
+    \\      if ((kt_active & (1u << kt)) == 0u) continue;
+    \\      const float2 sf = Sfrag[kt];
+    \\      const threadgroup T* vr = KVs + (kt * 8 + sm) * LDV + sn;
+    \\      for (int id = 0; id < BD / 8; ++id) {
+    \\        const vec<T, 2> vp = *((const threadgroup vec<T, 2>*)(vr + id * 8));
+    \\        sushi_mma(Ofrag[id], sf, float2(float(vp.x), float(vp.y)));
+    \\      }
+    \\    }
+    \\  }
+    \\}
+    \\
+    \\if (row_ok) {
+    \\  const float inv = 1.0f / sum_score;
+    \\  device T* Optr = out + (((long)bb * Hq + (hk * gqa + local_h)) * (long)qL + (long)(q_base + local_q)) * BD + sn;
+    \\  for (int id = 0; id < BD / 8; ++id) {
+    \\    Optr[id * 8] = T(Ofrag[id].x * inv);
+    \\    Optr[id * 8 + 1] = T(Ofrag[id].y * inv);
+    \\  }
+    \\}
+;
+
+var qsa_tile_union_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+var attn_qsa256_tiled_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+
+pub var qsa_tiled_gather_override: ?bool = null;
+pub var qsa_gather_used_tiled: bool = false;
+
+pub fn qsaTiledGatherEnabled() bool {
+    return qsa_tiled_gather_override orelse true;
+}
+
+fn getQsaTileUnionKernel() !mlx.mlx_fast_metal_kernel {
+    if (qsa_tile_union_kernel_cached) |k| return k;
+    const input_names = [_][*:0]const u8{ "blocks", "kl_in", "umax_in" };
+    const output_names = [_][*:0]const u8{ "unique_blocks", "row_mask", "tile_counts" };
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "sushi_qsa_tile_union",
+        in_vec,
+        out_vec,
+        QSA_TILE_UNION_KERNEL_SOURCE,
+        QSA_TILE_UNION_KERNEL_HEADER,
+        false,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qsa_tile_union_kernel_cached = kernel;
+    return kernel;
+}
+
+fn getAttnQsa256TiledKernel(is_packed: bool) !mlx.mlx_fast_metal_kernel {
+    const slot = &attn_qsa256_tiled_kernels[@intFromBool(is_packed)];
+    if (slot.*) |k| return k;
+    const dense_names = [_][*:0]const u8{ "q", "k", "v", "scl", "unique_blocks", "row_mask", "tile_counts" };
+    const packed_names = [_][*:0]const u8{ "q", "k", "v", "scl", "unique_blocks", "row_mask", "tile_counts", "ksc", "kbi", "vsc", "vbi" };
+    const names: []const [*:0]const u8 = if (is_packed) &packed_names else &dense_names;
+    const outputs = [_][*:0]const u8{"out"};
+    const in_vec = mlx.mlx_vector_string_new_data(names.ptr, names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&outputs, outputs.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const name: [*:0]const u8 = if (is_packed) "sushi_attn_qsa256_tiled_packed" else "sushi_attn_qsa256_tiled";
+    const header: [*:0]const u8 = if (is_packed) QSA_PACKED_HEADER ++ ATTN_QSA256_KERNEL_HEADER else ATTN_QSA256_KERNEL_HEADER;
+    const kernel = mlx.mlx_fast_metal_kernel_new(name, in_vec, out_vec, ATTN_QSA256_TILED_KERNEL_SOURCE, header, false, false);
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    slot.* = kernel;
+    return kernel;
+}
+
+pub const QsaTileUnionResult = struct {
+    unique_blocks: mlx.mlx_array,
+    row_mask: mlx.mlx_array,
+    tile_counts: mlx.mlx_array,
+    u_max: c_int,
+
+    pub fn deinit(self: *QsaTileUnionResult) void {
+        if (self.unique_blocks.ctx != null) _ = mlx.mlx_array_free(self.unique_blocks);
+        if (self.row_mask.ctx != null) _ = mlx.mlx_array_free(self.row_mask);
+        if (self.tile_counts.ctx != null) _ = mlx.mlx_array_free(self.tile_counts);
+        self.unique_blocks = .{ .ctx = null };
+        self.row_mask = .{ .ctx = null };
+        self.tile_counts = .{ .ctx = null };
+    }
+};
+
+const QsaTileUnionCfgKey = struct {
+    b: c_int,
+    n_tiles: c_int,
+    u_max: c_int,
+    ratio: c_int,
+};
+var qsa_tile_union_cfgs = QsaCfgCache(QsaTileUnionCfgKey, 1){};
+
+pub fn qsaTileUnionMaxBlocks(k_len: c_int, kb: c_int, ratio: c_int) c_int {
+    const nb_all: c_int = @divTrunc(k_len + ratio - 1, ratio);
+    const cap: c_int = @intCast(@min(@as(i64, nb_all), 4 * (@as(i64, kb) + 1)));
+    return @max(cap, 1);
+}
+
+/// Builds per-4q-tile deduplicated sorted block lists and 4-bit row masks for `blocks [B, qL, KB]`.
+pub fn qsaTileUnion(
+    s: mlx.mlx_stream,
+    blocks: mlx.mlx_array,
+    k_len: c_int,
+    ratio: c_int,
+) !QsaTileUnionResult {
+    const bs = mlx.getShape(blocks);
+    const b: c_int = bs[0];
+    const q_len: c_int = bs[1];
+    const kb: c_int = bs[2];
+    const n_tiles: c_int = @divTrunc(q_len + 3, 4);
+    const u_max: c_int = qsaTileUnionMaxBlocks(k_len, kb, ratio);
+
+    const key = QsaTileUnionCfgKey{ .b = b, .n_tiles = n_tiles, .u_max = u_max, .ratio = ratio };
+    const cfgs: [1]mlx.mlx_fast_metal_kernel_config = qsa_tile_union_cfgs.get(key) orelse blk: {
+        const config = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
+        const ub_shape = [_]c_int{ b, n_tiles, u_max };
+        const tc_shape = [_]c_int{ b, n_tiles };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ub_shape, 3, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ub_shape, 3, .uint8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &tc_shape, 2, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, n_tiles * 64, b, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 64, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", ratio));
+        qsa_tile_union_cfgs.put(key, .{config});
+        break :blk .{config};
+    };
+
+    const kernel = try getQsaTileUnionKernel();
+    const kl_arr = try mlx.newInt(k_len);
+    defer _ = mlx.mlx_array_free(kl_arr);
+    const umax_arr = try mlx.newInt(u_max);
+    defer _ = mlx.mlx_array_free(umax_arr);
+    const inputs_arr = [_]mlx.mlx_array{ blocks, kl_arr, umax_arr };
+    const iv = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel, iv, cfgs[0], s));
+    if (mlx.mlx_vector_array_size(ov) != 3) return error.MetalKernelBadOutputCount;
+
+    var res: QsaTileUnionResult = .{
+        .unique_blocks = mlx.mlx_array_new(),
+        .row_mask = mlx.mlx_array_new(),
+        .tile_counts = mlx.mlx_array_new(),
+        .u_max = u_max,
+    };
+    errdefer res.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&res.unique_blocks, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&res.row_mask, ov, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&res.tile_counts, ov, 2));
+    return res;
+}
+
 var qsa_nax_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 pub var qsa_nax_override: ?bool = null;
 var qsa_nax_env: ?bool = null;
@@ -623,6 +1117,7 @@ const QsaGatherCfgKey = struct {
     bk: c_int,
     ratio: c_int,
     nax: bool,
+    tiled: bool = false,
     dtype: mlx.mlx_dtype,
     /// 0 = dense bf16 K/V.
     packed_bits: u8 = 0,
@@ -707,23 +1202,39 @@ fn gatherQsa256Impl(
         vst[1] % 8 == 0 and vst[2] % 8 == 0;
     const nax_geometry = is_packed or (nax_aligned and ratio == 4 and qs[0] == 1 and ks[1] >= 1);
     var use_nax = nax_geometry and qsaNaxEnabled() and qsaNaxEligible(.bfloat16, .bfloat16, .bfloat16, qs[3], gqa, qs[2]);
+    var use_tiled = !use_nax and qsaTiledGatherEnabled() and qs[2] >= 4 and gqa >= 1 and gqa <= 16 and
+        @rem(QSA_GATHER_BK, ratio) == 0 and qst[3] == 1 and bst[2] == 1;
     const kernel = blk: {
         if (use_nax) {
             break :blk (if (is_packed) getQsaGatherPackedKernel(true) else getQsaNaxKernel()) catch {
                 qsa_nax_trial.set(arm_trial.sideOf(s), false);
                 use_nax = false;
+                use_tiled = qsaTiledGatherEnabled() and qs[2] >= 4 and gqa >= 1 and gqa <= 16 and
+                    @rem(QSA_GATHER_BK, ratio) == 0 and qst[3] == 1 and bst[2] == 1;
+                if (use_tiled) {
+                    if (getAttnQsa256TiledKernel(is_packed)) |tk| break :blk tk else |_| {
+                        use_tiled = false;
+                    }
+                }
                 break :blk (if (is_packed) getQsaGatherPackedKernel(false) else getAttnQsa256Kernel()) catch return null;
             };
+        }
+        if (use_tiled) {
+            if (getAttnQsa256TiledKernel(is_packed)) |tk| break :blk tk else |_| {
+                use_tiled = false;
+            }
         }
         break :blk (if (is_packed) getQsaGatherPackedKernel(false) else getAttnQsa256Kernel()) catch return null;
     };
     qsa_gather_used_nax = use_nax;
+    qsa_gather_used_tiled = use_tiled;
     const one = [_]c_int{1};
     const scl_data = [_]f32{scale};
     const scl = try mlx.newData(&scl_data, &one, .float32);
     defer _ = mlx.mlx_array_free(scl);
-    const nsg: c_int = if (use_nax) 2 else @divTrunc(gqa + 7, 8);
+    const nsg: c_int = if (use_nax) 2 else if (use_tiled) @divTrunc(4 * gqa + 7, 8) else @divTrunc(gqa + 7, 8);
     const bk: c_int = QSA_GATHER_BK;
+    const grid_x_tiles: c_int = if (use_tiled) @divTrunc(qs[2] + 3, 4) else qs[2];
     const key = QsaGatherCfgKey{
         .q_shape = ShapeKey.from(qs),
         .h_kv = ks[1],
@@ -731,6 +1242,7 @@ fn gatherQsa256Impl(
         .bk = bk,
         .ratio = ratio,
         .nax = use_nax,
+        .tiled = use_tiled,
         .dtype = .bfloat16,
         .packed_bits = if (is_packed) view.bits else 0,
         .packed_gs = if (is_packed) view.group_size else 0,
@@ -740,7 +1252,7 @@ fn gatherQsa256Impl(
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
         const o_shape = [_]c_int{ qs[0], qs[1], qs[2], 256 };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &o_shape, 4, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, qs[2] * 32, ks[1] * nsg, qs[0]));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, grid_x_tiles * 32, ks[1] * nsg, qs[0]));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, nsg, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", .bfloat16));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", nsg));
@@ -754,9 +1266,23 @@ fn gatherQsa256Impl(
         break :blk .{config};
     };
 
+    var tile_union: ?QsaTileUnionResult = if (use_tiled) try qsaTileUnion(s, blocks, ks[2], ratio) else null;
+    defer if (tile_union) |*tu| tu.deinit();
+
     const dense_in = [_]mlx.mlx_array{ q, k, v, scl, blocks };
     const packed_in = [_]mlx.mlx_array{ q, k, v, scl, blocks, view.k_triple_scales, view.k_triple_biases, view.v_triple_scales, view.v_triple_biases };
-    const inputs: []const mlx.mlx_array = if (is_packed) &packed_in else &dense_in;
+    const tiled_dense_in = if (tile_union) |tu|
+        [_]mlx.mlx_array{ q, k, v, scl, tu.unique_blocks, tu.row_mask, tu.tile_counts }
+    else
+        [_]mlx.mlx_array{ .{}, .{}, .{}, .{}, .{}, .{}, .{} };
+    const tiled_packed_in = if (tile_union) |tu|
+        [_]mlx.mlx_array{ q, k, v, scl, tu.unique_blocks, tu.row_mask, tu.tile_counts, view.k_triple_scales, view.k_triple_biases, view.v_triple_scales, view.v_triple_biases }
+    else
+        [_]mlx.mlx_array{ .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{} };
+    const inputs: []const mlx.mlx_array = if (use_tiled)
+        (if (is_packed) &tiled_packed_in else &tiled_dense_in)
+    else
+        (if (is_packed) &packed_in else &dense_in);
     const inputs_vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     var outputs_vec = mlx.mlx_vector_array_new();
@@ -767,8 +1293,10 @@ fn gatherQsa256Impl(
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
     if (is_packed) {
-        if (qsa_gather_packed_engaged_bits.take(@intFromBool(use_nax))) {
-            log.info("[qsa-gather] engaged: {s} S={d} kv={d} blocks={d} kv{d}/gs{d}\n", .{ if (use_nax) "sushi_qsa_nax_packed" else "sushi_attn_qsa256_packed", qs[2], ks[2], bs[2], view.bits, view.group_size });
+        const packed_bit: u5 = if (use_nax) 1 else if (use_tiled) 2 else 0;
+        if (qsa_gather_packed_engaged_bits.take(packed_bit)) {
+            const kname = if (use_nax) "sushi_qsa_nax_packed" else if (use_tiled) "sushi_attn_qsa256_tiled_packed" else "sushi_attn_qsa256_packed";
+            log.info("[qsa-gather] engaged: {s} S={d} kv={d} blocks={d} kv{d}/gs{d}\n", .{ kname, qs[2], ks[2], bs[2], view.bits, view.group_size });
         }
         return out;
     }
@@ -776,6 +1304,8 @@ fn gatherQsa256Impl(
     if (qwen4_qsa_state.qsa_engaged_bits.take(engaged_bit)) {
         const tgmem: usize = if (use_nax)
             2 * 8 * 32 * 4
+        else if (use_tiled)
+            @as(usize, @intCast(bk)) * (256 + 8) * 2 + @as(usize, @intCast(bk)) * 5
         else
             @as(usize, @intCast(bk + 8)) * 256 * 2;
         if (use_nax) {
@@ -783,7 +1313,8 @@ fn gatherQsa256Impl(
             log.info("[qsa-gather] engaged: sushi_qsa_nax_precise S={d} kv={d} blocks={d} bk={d} tgmem={d}\n", .{ qs[2], ks[2], bs[2], bk, tgmem });
         } else {
             qsa_gather_engaged_stock += 1;
-            log.info("[qsa-gather] engaged: sushi_attn_qsa256 S={d} kv={d} blocks={d} bk={d} tgmem={d}\n", .{ qs[2], ks[2], bs[2], bk, tgmem });
+            const kname = if (use_tiled) "sushi_attn_qsa256_tiled" else "sushi_attn_qsa256";
+            log.info("[qsa-gather] engaged: {s} S={d} kv={d} blocks={d} bk={d} tgmem={d}\n", .{ kname, qs[2], ks[2], bs[2], bk, tgmem });
         }
     }
     return out;
@@ -1818,4 +2349,379 @@ test "gatherQsa256 NAX: qwen4_moe gqa=8 (16/2) engages dense and packed NAX with
     defer _ = mlx.mlx_array_free(out_stock);
     try std.testing.expect(!qsa_gather_used_nax);
     try std.testing.expect(try attn256MaxDiff(out_packed, out_stock, s) < 0.005);
+}
+
+fn buildDisjointBlocksFixture(qL: c_int, kL: c_int, kb: c_int, ratio: c_int) !mlx.mlx_array {
+    const ta = std.testing.allocator;
+    const nq: usize = @intCast(qL);
+    const nkb: usize = @intCast(kb);
+    const blocks = try ta.alloc(i32, nq * nkb);
+    defer ta.free(blocks);
+    const q_off = kL - qL;
+    for (0..nq) |r| {
+        const p: c_int = q_off + @as(c_int, @intCast(r));
+        const complete: c_int = @divTrunc(p + 1, ratio);
+        const count: c_int = @min(complete, kb);
+        const phase: c_int = @intCast(r % 4);
+        var w: usize = 0;
+        // Stride-4 disjoint classes across the 4 queries in a tile when complete >= 4 * kb.
+        if (complete >= 4 * kb) {
+            var k: c_int = 0;
+            while (k < count) : (k += 1) {
+                blocks[r * nkb + w] = k * 4 + phase;
+                w += 1;
+            }
+        } else {
+            // Leave block `complete - 1` unselected on odd rows to test partial-tail vs complete-block boundary.
+            var b: c_int = 0;
+            while (b < complete and w < @as(usize, @intCast(count))) : (b += 1) {
+                if ((r % 2 == 1) and complete > count and b == complete - 1) continue;
+                blocks[r * nkb + w] = b;
+                w += 1;
+            }
+        }
+        while (w < nkb) : (w += 1) blocks[r * nkb + w] = std.math.maxInt(i32);
+    }
+    const bshape = [_]c_int{ 1, qL, kb };
+    return try mlx.newData(blocks.ptr, &bshape, .int32);
+}
+
+fn clearCfgCacheForTest(cache: anytype) void {
+    for (&cache.entries) |*e| {
+        for (&e.cfg) |*c| {
+            if (c.*) |cc| _ = mlx.mlx_fast_metal_kernel_config_free(cc);
+            c.* = null;
+        }
+        e.stamp = 0;
+    }
+}
+
+test "qsaTileUnion: exact 4-way deduplicated merge, masks, and partial tails across edge shapes" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const ta = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x711E_0410);
+    const rnd = prng.random();
+
+    const Case = struct { qL: c_int, kL: c_int, kb: c_int, ratio: c_int, mode: enum { random, disjoint, all_zeros } };
+    const cases = [_]Case{
+        // Straddling partial causal tails and non-multiple-of-4 qL.
+        .{ .qL = 17, .kL = 101, .kb = 8, .ratio = 4, .mode = .random },
+        .{ .qL = 29, .kL = 213, .kb = 12, .ratio = 4, .mode = .disjoint },
+        .{ .qL = 33, .kL = 33, .kb = 4, .ratio = 4, .mode = .random },
+        // Duplicate-block warm shape (all-zero selection like warmPackedGather).
+        .{ .qL = 41, .kL = 2089, .kb = 512, .ratio = 4, .mode = .all_zeros },
+        // Production budgets: 2048 (kb=512) and 4096 (kb=1024), overlapping and disjoint.
+        .{ .qL = 17, .kL = 2201, .kb = 512, .ratio = 4, .mode = .random },
+        .{ .qL = 17, .kL = 8303, .kb = 512, .ratio = 4, .mode = .disjoint },
+        .{ .qL = 13, .kL = 4251, .kb = 1024, .ratio = 4, .mode = .random },
+    };
+
+    clearCfgCacheForTest(&qsa_tile_union_cfgs);
+    const mlx_before = mlx.engine.mlxCalls();
+    for (cases) |c| {
+        var fx: ?QsaBlockFixture = if (c.mode == .random) try QsaBlockFixture.build(rnd, c.qL, c.kL, c.kb, c.ratio) else null;
+        defer if (fx) |*f| f.deinit();
+        const blk_arr: mlx.mlx_array = switch (c.mode) {
+            .random => fx.?.blocks,
+            .disjoint => try buildDisjointBlocksFixture(c.qL, c.kL, c.kb, c.ratio),
+            .all_zeros => blk: {
+                var z = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ 1, c.qL, c.kb }, 3, .int32, s));
+                break :blk z;
+            },
+        };
+        defer if (fx == null) {
+            _ = mlx.mlx_array_free(blk_arr);
+        };
+        try mlx.check(mlx.mlx_array_eval(blk_arr));
+
+        var tu = try qsaTileUnion(s, blk_arr, c.kL, c.ratio);
+        defer tu.deinit();
+        inline for (.{ tu.unique_blocks, tu.row_mask, tu.tile_counts }) |arr| try mlx.check(mlx.mlx_array_eval(arr));
+
+        const bp = mlx.mlx_array_data_int32(blk_arr).?;
+        const ubp = mlx.mlx_array_data_int32(tu.unique_blocks).?;
+        const rmp = mlx.mlx_array_data_uint8(tu.row_mask).?;
+        const tcp = mlx.mlx_array_data_int32(tu.tile_counts).?;
+
+        const n_tiles: usize = @intCast(@divTrunc(c.qL + 3, 4));
+        const u_max: usize = @intCast(tu.u_max);
+        const nkb: usize = @intCast(c.kb);
+        const nb_all: usize = @intCast(@divTrunc(c.kL + c.ratio - 1, c.ratio));
+        const host_mask = try ta.alloc(u8, nb_all);
+        defer ta.free(host_mask);
+
+        for (0..n_tiles) |ti| {
+            @memset(host_mask, 0);
+            const q_base: c_int = @as(c_int, @intCast(ti)) * 4;
+            const q_cnt: usize = @intCast(@min(4, c.qL - q_base));
+            for (0..q_cnt) |i| {
+                const q_idx: usize = @intCast(q_base + @as(c_int, @intCast(i)));
+                const p: c_int = (c.kL - c.qL) + @as(c_int, @intCast(q_idx));
+                const complete: c_int = @divTrunc(p + 1, c.ratio);
+                const nsel: usize = @intCast(@min(c.kb, complete));
+                const ntail: c_int = (p + 1) - complete * c.ratio;
+                const bit: u8 = @as(u8, 1) << @intCast(i);
+                for (0..nsel) |k| {
+                    const b: usize = @intCast(bp[q_idx * nkb + k]);
+                    host_mask[b] |= bit;
+                }
+                if (ntail > 0) host_mask[@intCast(complete)] |= bit;
+            }
+            var want_cnt: usize = 0;
+            for (host_mask) |m| if (m != 0) {
+                want_cnt += 1;
+            };
+            try std.testing.expectEqual(@as(i32, @intCast(want_cnt)), tcp[ti]);
+            var u: usize = 0;
+            for (host_mask, 0..) |m, b| {
+                if (m == 0) continue;
+                try std.testing.expectEqual(@as(i32, @intCast(b)), ubp[ti * u_max + u]);
+                try std.testing.expectEqual(m, rmp[ti * u_max + u]);
+                u += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
+}
+
+test "gatherQsa256 tiled 4q: dense and packed KV parity across gqa 4/8/12/16, budgets 2048/4096, disjoint blocks, and Cooler 0 late pipelines" {
+    try mlx.requireGpu();
+    const saved_nax = qsa_nax_override;
+    const saved_tiled = qsa_tiled_gather_override;
+    const saved_gather = qsa_gather_override;
+    defer {
+        qsa_nax_override = saved_nax;
+        qsa_tiled_gather_override = saved_tiled;
+        qsa_gather_override = saved_gather;
+    }
+    qsa_gather_override = true;
+    qsa_nax_override = false;
+
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    var prng = std.Random.DefaultPrng.init(0x49A_711E);
+    const rnd = prng.random();
+    const scale: f32 = 1.0 / 16.0;
+    const ratio: c_int = 4;
+
+    // 1. Dense BF16 parity across gqa = 4 (NSG=2), 8 (qwen4_moe, NSG=4), 12 (qwen4_exp, NSG=6), 16 (NSG=8),
+    // non-multiple-of-4 qL (17, 29, 33), chunked prefill kL > qL with partial causal tails, and disjoint blocks.
+    const max_kL: c_int = 4251;
+    const k_pool = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, max_kL, 256 }, s);
+    defer _ = mlx.mlx_array_free(k_pool);
+    const v_pool = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, max_kL, 256 }, s);
+    defer _ = mlx.mlx_array_free(v_pool);
+    try mlx.check(mlx.mlx_array_eval(k_pool));
+    try mlx.check(mlx.mlx_array_eval(v_pool));
+
+    const DenseCase = struct { gqa: c_int, qL: c_int, kL: c_int, kb: c_int, disjoint: bool };
+    const dense_cases = [_]DenseCase{
+        .{ .gqa = 4, .qL = 17, .kL = 101, .kb = 8, .disjoint = false },
+        .{ .gqa = 8, .qL = 29, .kL = 213, .kb = 12, .disjoint = true },
+        .{ .gqa = 12, .qL = 33, .kL = 2201, .kb = 512, .disjoint = false },
+        .{ .gqa = 12, .qL = 17, .kL = 4251, .kb = 1024, .disjoint = true },
+        .{ .gqa = 16, .qL = 21, .kL = 155, .kb = 10, .disjoint = false },
+    };
+
+    clearCfgCacheForTest(&qsa_tile_union_cfgs);
+    clearCfgCacheForTest(&qsa_gather_cfgs);
+    const mlx_before = mlx.engine.mlxCalls();
+    for (dense_cases) |c| {
+        const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 2 * c.gqa, c.qL, 256 }, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try sliceAttentionSeq(s, k_pool, 0, c.kL);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try sliceAttentionSeq(s, v_pool, 0, c.kL);
+        defer _ = mlx.mlx_array_free(v);
+        var fx: ?QsaBlockFixture = if (!c.disjoint) try QsaBlockFixture.build(rnd, c.qL, c.kL, c.kb, ratio) else null;
+        defer if (fx) |*f| f.deinit();
+        const blk_arr: mlx.mlx_array = if (fx) |f| f.blocks else try buildDisjointBlocksFixture(c.qL, c.kL, c.kb, ratio);
+        defer if (fx == null) {
+            _ = mlx.mlx_array_free(blk_arr);
+        };
+        inline for (.{ q, k, v, blk_arr }) |arr| try mlx.check(mlx.mlx_array_eval(arr));
+
+        qsa_tiled_gather_override = false;
+        const untiled = (try gatherQsa256(s, q, k, v, scale, blk_arr, ratio)) orelse return error.GatherDeclined;
+        defer _ = mlx.mlx_array_free(untiled);
+        try std.testing.expect(!qsa_gather_used_tiled);
+
+        qsa_tiled_gather_override = true;
+        const tiled = (try gatherQsa256(s, q, k, v, scale, blk_arr, ratio)) orelse return error.GatherDeclined;
+        defer _ = mlx.mlx_array_free(tiled);
+        try std.testing.expect(qsa_gather_used_tiled);
+
+        const diff_stock = try attn256MaxDiff(tiled, untiled, s);
+        try std.testing.expect(qsaProbeAllFinite(s, tiled));
+        // Online softmax block-tiling order differs only by tiny f32 rounding (< 2 bf16 ulps).
+        errdefer std.debug.print("[tiled-dense] gqa={d} qL={d} kL={d} kb={d} disjoint={}: max_diff={e}\n", .{ c.gqa, c.qL, c.kL, c.kb, c.disjoint, diff_stock });
+        try std.testing.expect(diff_stock <= 0.008);
+
+        // Also check against F32 exact gather-softmax on smaller cases.
+        if (c.kL <= 256) {
+            const ref = try qsaGatherF32Reference(q, k, v, scale, blk_arr, ratio, s);
+            defer _ = mlx.mlx_array_free(ref);
+            const diff_ref = try attn256MaxDiff(tiled, ref, s);
+            try std.testing.expect(diff_ref <= 0.005);
+        }
+    }
+
+    // 2. Packed KV parity (KV8, KV4, KV2, KV3, KV6 across GS=32/64/128 and gqa=8/12):
+    // packed tiled gather must be bit-identical (0.0 diff) to dense tiled gather on dequantized K/V!
+    const pk_kL: c_int = 155;
+    const pk_qL: c_int = 17;
+    const k_sub = try sliceAttentionSeq(s, k_pool, 0, pk_kL);
+    defer _ = mlx.mlx_array_free(k_sub);
+    const v_sub = try sliceAttentionSeq(s, v_pool, 0, pk_kL);
+    defer _ = mlx.mlx_array_free(v_sub);
+    var pk_fx = try QsaBlockFixture.build(rnd, pk_qL, pk_kL, 12, ratio);
+    defer pk_fx.deinit();
+    try mlx.check(mlx.mlx_array_eval(pk_fx.blocks));
+
+    const PackedCase = struct { gqa: c_int, bits: u8, gs: u32 };
+    const packed_cases = [_]PackedCase{
+        .{ .gqa = 8, .bits = 8, .gs = 64 },
+        .{ .gqa = 12, .bits = 8, .gs = 64 },
+        .{ .gqa = 12, .bits = 4, .gs = 64 },
+        .{ .gqa = 8, .bits = 6, .gs = 32 },
+        .{ .gqa = 16, .bits = 4, .gs = 128 },
+    };
+    qsa_tiled_gather_override = true;
+    for (packed_cases) |pc| {
+        const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 2 * pc.gqa, pk_qL, 256 }, s);
+        defer _ = mlx.mlx_array_free(q);
+        var kp = try kv_quant.quantizeAffine(s, k_sub, pc.gs, pc.bits);
+        defer kp.deinit();
+        var vp = try kv_quant.quantizeAffine(s, v_sub, pc.gs, pc.bits);
+        defer vp.deinit();
+        const kd = try kv_quant.dequantizeAffine(s, kp.q, kp.scales, kp.biases, pc.gs, pc.bits);
+        defer _ = mlx.mlx_array_free(kd);
+        const vd = try kv_quant.dequantizeAffine(s, vp.q, vp.scales, vp.biases, pc.gs, pc.bits);
+        defer _ = mlx.mlx_array_free(vd);
+        inline for (.{ q, kp.q, kp.scales, kp.biases, vp.q, vp.scales, vp.biases, kd, vd }) |arr|
+            try mlx.check(mlx.mlx_array_eval(arr));
+
+        const view: DenseKVView = .{
+            .k = kd,
+            .v = vd,
+            .owned = false,
+            .has_quant_triple = true,
+            .k_triple_q = kp.q,
+            .k_triple_scales = kp.scales,
+            .k_triple_biases = kp.biases,
+            .v_triple_q = vp.q,
+            .v_triple_scales = vp.scales,
+            .v_triple_biases = vp.biases,
+            .bits = pc.bits,
+            .group_size = pc.gs,
+        };
+        const want = (try gatherQsa256(s, q, kd, vd, scale, pk_fx.blocks, ratio)) orelse return error.GatherDeclined;
+        defer _ = mlx.mlx_array_free(want);
+        try std.testing.expect(qsa_gather_used_tiled);
+        const got = (try gatherQsa256Packed(s, q, &view, scale, pk_fx.blocks, ratio)) orelse return error.PackedGatherDeclined;
+        defer _ = mlx.mlx_array_free(got);
+        try std.testing.expect(qsa_gather_used_tiled);
+        try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(got, want, s));
+    }
+    // Also exercise 2-bit and 3-bit metallib FC specializations directly through sushi_attn_qsa256_tiled_packed.
+    {
+        const q12 = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, pk_qL, 256 }, s);
+        defer _ = mlx.mlx_array_free(q12);
+        const scl = try mlx.newData(&[_]f32{scale}, &[_]c_int{1}, .float32);
+        defer _ = mlx.mlx_array_free(scl);
+        try mlx.check(mlx.mlx_array_eval(q12));
+        try mlx.check(mlx.mlx_array_eval(scl));
+        var tu = try qsaTileUnion(s, pk_fx.blocks, pk_kL, ratio);
+        defer tu.deinit();
+        inline for (.{ tu.unique_blocks, tu.row_mask, tu.tile_counts }) |arr| try mlx.check(mlx.mlx_array_eval(arr));
+        const tiled_pk = try getAttnQsa256TiledKernel(true);
+        const n_tiles: c_int = @divTrunc(pk_qL + 3, 4);
+        for ([_]struct { bits: u8, gs: u32 }{ .{ .bits = 2, .gs = 32 }, .{ .bits = 3, .gs = 64 } }) |c| {
+            var kp = try kv_quant.quantizeAffine(s, k_sub, c.gs, c.bits);
+            defer kp.deinit();
+            var vp = try kv_quant.quantizeAffine(s, v_sub, c.gs, c.bits);
+            defer vp.deinit();
+            const kd = try kv_quant.dequantizeAffine(s, kp.q, kp.scales, kp.biases, c.gs, c.bits);
+            defer _ = mlx.mlx_array_free(kd);
+            const vd = try kv_quant.dequantizeAffine(s, vp.q, vp.scales, vp.biases, c.gs, c.bits);
+            defer _ = mlx.mlx_array_free(vd);
+            inline for (.{ kp.q, kp.scales, kp.biases, vp.q, vp.scales, vp.biases, kd, vd }) |arr|
+                try mlx.check(mlx.mlx_array_eval(arr));
+            const want = (try gatherQsa256(s, q12, kd, vd, scale, pk_fx.blocks, ratio)) orelse return error.GatherDeclined;
+            defer _ = mlx.mlx_array_free(want);
+
+            const cfg = mlx.mlx_fast_metal_kernel_config_new();
+            defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            const o_shape = [_]c_int{ 1, 24, pk_qL, 256 };
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &o_shape, 4, .bfloat16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n_tiles * 32, 2 * 6, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 6, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", 6));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BK", QSA_GATHER_BK));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RATIO", ratio));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BITS", @intCast(c.bits)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", @intCast(c.gs)));
+            const ins = [_]mlx.mlx_array{ q12, kp.q, vp.q, scl, tu.unique_blocks, tu.row_mask, tu.tile_counts, kp.scales, kp.biases, vp.scales, vp.biases };
+            const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+            defer _ = mlx.mlx_vector_array_free(iv);
+            var ov = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(ov);
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, tiled_pk, iv, cfg, s));
+            var got = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got);
+            try mlx.check(mlx.mlx_vector_array_get(&got, ov, 0));
+            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(got, want, s));
+        }
+    }
+    try std.testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
+
+    // 3. Seal Cooler after warming gqa=12 dense + kv8 tiled and verify a new qL compiles 0 late pipelines.
+    const q_late = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, 23, 256 }, s);
+    defer _ = mlx.mlx_array_free(q_late);
+    var kp8 = try kv_quant.quantizeAffine(s, k_sub, 64, 8);
+    defer kp8.deinit();
+    var vp8 = try kv_quant.quantizeAffine(s, v_sub, 64, 8);
+    defer vp8.deinit();
+    var fx_late = try QsaBlockFixture.build(rnd, 23, pk_kL, 12, ratio);
+    defer fx_late.deinit();
+    inline for (.{ q_late, k_sub, v_sub, kp8.q, kp8.scales, kp8.biases, vp8.q, vp8.scales, vp8.biases, fx_late.blocks }) |arr|
+        try mlx.check(mlx.mlx_array_eval(arr));
+    const view8: DenseKVView = .{
+        .k = k_sub,
+        .v = v_sub,
+        .owned = false,
+        .has_quant_triple = true,
+        .k_triple_q = kp8.q,
+        .k_triple_scales = kp8.scales,
+        .k_triple_biases = kp8.biases,
+        .v_triple_q = vp8.q,
+        .v_triple_scales = vp8.scales,
+        .v_triple_biases = vp8.biases,
+        .bits = 8,
+        .group_size = 64,
+    };
+    mlx.engine.seal(true);
+    defer mlx.engine.seal(false);
+    const late_before = mlx.engine.latePipelines();
+    const out_late_d = (try gatherQsa256(s, q_late, k_sub, v_sub, scale, fx_late.blocks, ratio)) orelse return error.GatherDeclined;
+    defer _ = mlx.mlx_array_free(out_late_d);
+    const out_late_p = (try gatherQsa256Packed(s, q_late, &view8, scale, fx_late.blocks, ratio)) orelse return error.PackedGatherDeclined;
+    defer _ = mlx.mlx_array_free(out_late_p);
+    try mlx.check(mlx.mlx_array_eval(out_late_d));
+    try mlx.check(mlx.mlx_array_eval(out_late_p));
+    try std.testing.expectEqual(late_before, mlx.engine.latePipelines());
 }

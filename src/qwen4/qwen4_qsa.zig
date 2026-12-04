@@ -396,8 +396,8 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     var q_rope = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q_rope);
     var fused_idx_q = false;
-    if (idx_hd == 128 and ctx.arch_ctx.qwen4.mrope_cos_cur == null and
-        qwen4_qsa_select.fusedIdxQNormRope128Applies(self.s, qk, fa.idx_q_norm, self.scalars.rms_eps_arr, n_idx, seq_len, rope_dims))
+    if ((idx_hd == 128 or idx_hd == 256) and ctx.arch_ctx.qwen4.mrope_cos_cur == null and
+        qwen4_qsa_select.fusedIdxQNormRopeApplies(self.s, qk, fa.idx_q_norm, self.scalars.rms_eps_arr, n_idx, seq_len, idx_hd, rope_dims))
     blk: {
         const use_yarn = self.yarnActive();
         const eff_off: c_int = pos_base + offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
@@ -406,7 +406,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
         const rope_freqs: mlx.mlx_array = if (use_yarn) self.yarn.freqs.? else .{ .ctx = null };
         const rope_mscale: f32 = if (use_yarn) cfg.yarn_attention_factor else 1.0;
         const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
-        const fused_q = (try qwen4_qsa_select.fusedIdxQNormRope128(
+        const fused_q = (try qwen4_qsa_select.fusedIdxQNormRope(
             self.s,
             qk,
             fa.idx_q_norm,
@@ -414,6 +414,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
             self.scalars.rms_eps_arr,
             n_idx,
             seq_len,
+            idx_hd,
             rope_dims,
         )) orelse break :blk;
         _ = mlx.mlx_array_free(q_rope);

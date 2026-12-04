@@ -281,7 +281,15 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   -110 ms/4k on non-NAX. GDN decode/verify prework and norm-gate fusions (`gdnPreworkFused`, `gdnNormGateFused`) cover
   all `batch * seq <= 16` widths (`S=1..16`), pure-SIMD `verifySharedHardware()` serves all Apple GPUs off-NAX while
   preserving the dual-die Ultra (`class == .d`) `rows >= 2` guard, and `sushi_qsa_idx_q_norm_rope` fuses QSA indexer Q
-  `slice + RMSNorm + transpose + partial RoPE + YaRN mscale` into one pure-SIMD metallib kernel on both NAX and non-NAX.
+  `slice + RMSNorm + transpose + partial RoPE + YaRN mscale` into one pure-SIMD metallib kernel (`HD in {128, 256}`,
+  `RD in {32, 64, 128, 256}`, `RD <= HD`) serving both `qwen4_exp` (`idx_hd=128`) and `qwen4_moe` (`idx_hd=256`) on NAX
+  and non-NAX.
+- Off-NAX QSA prefill gather (`src/qwen4/qwen4_qsa_gather.zig`, `q_len >= 4`, `gqa in 1..16`, `head_dim == 256`, `32 % ratio == 0`)
+  pairs `sushi_qsa_tile_union` (64-thread pivot-partitioned 4-way deduplicated merge of up to 4 queries' sorted block lists
+  plus per-query partial causal tails into deterministic `U_max`-bounded `unique_blocks`, 4-bit `row_mask`, and `tile_counts`)
+  with `sushi_attn_qsa256_tiled` (dense BF16) and `sushi_attn_qsa256_tiled_packed` (packed KV2/3/4/6/8 TG unpack):
+  `4q × gqa` rows per threadgroup (`NSG = ceil(4*gqa/8)`: 0% MMA row padding at `gqa = 8, 12, 16`), 16.9 KiB shared K/V TG tile,
+  `vec<T, 2>` Q fragments, and per-`kt` active-query skipping (`kt_active`), leaving the native NAX kernels untouched when `use_nax`.
 
 ### DeepSeek-V4.1 fused gather-attention (`dsv41_attn_fused`)
 

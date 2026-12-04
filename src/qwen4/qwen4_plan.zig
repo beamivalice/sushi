@@ -1477,7 +1477,7 @@ pub fn makeArenaWithBorrowBudget(xfm: *Trunk, p: *Plans, engine: ?*expert_stream
     try p.host.mount(p.narrow, p.region.max(p.encode), p.alignment, p.guard, engine, mode);
 }
 
-pub const envelope_arch = "qwen4-v3";
+pub const envelope_arch = "qwen4-v4";
 
 /// Exact inputs steering Qwen4's static-bill plan envelopes.
 pub const EnvelopeKeyInput = struct {
