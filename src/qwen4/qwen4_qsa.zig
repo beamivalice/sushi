@@ -480,7 +480,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     const quantized = ctx.cache.config.scheme == .affine;
     const row_sparse = qsaAttnKernelEnabled() and
         (qsaSparseAttnServes(quantized, seq_len) or (quantized and seq_len >= FUSED256_MIN_Q_LEN));
-    const nax_geometry = seq_len >= FUSED256_MIN_Q_LEN and ratio == 4 and block_topk == 512 and cfg.head_dim == 256 and
+    const nax_geometry = seq_len >= FUSED256_MIN_Q_LEN and ratio == 4 and block_topk > 0 and cfg.head_dim == 256 and
         cfg.num_attention_heads == 24 and cfg.num_key_value_heads == 2 and mlx.mlx_array_dtype(qk) == .bfloat16;
     const gather_floor = if (nax_geometry) qsaPrefillGatherMinKv() else qsaGatherMinKv();
     const legacy_blocks = kv > gather_floor and

@@ -164,7 +164,6 @@ struct QsaExpSub { template<typename T> static T apply(T a,T b) { return metal::
 using namespace metal;
 #define UNROLL _Pragma("clang loop unroll(full)")
 constant int GQA = 12;
-constant int TOPK = 512;
 constant int PV_TERMS = 2;
 using PT = half;
 #endif
