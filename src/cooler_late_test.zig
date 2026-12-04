@@ -430,7 +430,7 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
 }
 
 /// A dense-KV (`--kv-quant off`) Cooler load followed by a follow-up prefill past `QSA_GATHER_MIN_KV_DEFAULT = 8192`:
-/// with NAX gather off (non-NAX hardware or non-release `block_topk`), the gather path only engages past 8192 keys, so
+/// with NAX gather off (non-NAX hardware or non-release geometry), the gather path only engages past 8192 keys, so
 /// served warm must pre-compile `gatherQsa256` before the seal.
 fn checkLateDenseFollowUp(comptime C: type, dir: []const u8, ids: []const u32) !void {
     const a = testing.allocator;

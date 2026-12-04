@@ -89,7 +89,6 @@ pub fn qsaPrefillGatherMinKvFrom(seq_len: c_int, nax_serves: bool, override: ?c_
     return if (seq_len >= FUSED256_MIN_Q_LEN and nax_serves) QSA_GATHER_MIN_KV_NAX else QSA_GATHER_MIN_KV_DEFAULT;
 }
 
-
 /// Key tile of the gather kernel.
 const QSA_GATHER_BK: c_int = 32;
 
@@ -706,7 +705,7 @@ fn gatherQsa256Impl(
         qst[1] % 8 == 0 and qst[2] % 8 == 0 and
         kst[1] % 8 == 0 and kst[2] % 8 == 0 and
         vst[1] % 8 == 0 and vst[2] % 8 == 0;
-    const nax_geometry = is_packed or (nax_aligned and ratio == 4 and qs[0] == 1 and qs[1] == 24 and ks[1] == 2 and bs[2] == 512);
+    const nax_geometry = is_packed or (nax_aligned and ratio == 4 and qs[0] == 1 and qs[1] == 24 and ks[1] == 2);
     var use_nax = nax_geometry and qsaNaxEnabled() and qsaNaxEligible(.bfloat16, .bfloat16, .bfloat16, qs[3], gqa, qs[2]);
     const kernel = blk: {
         if (use_nax) {
@@ -1230,7 +1229,7 @@ test "gatherQsa256 NAX: precise sparse attention and stock fallback" {
         const out = (try gatherQsa256(s, q, k, v, scale, fx.blocks, 4)) orelse return error.GatherDeclined;
         defer _ = mlx.mlx_array_free(out);
         try std.testing.expect(try attn256MaxDiff(out, ref, s) < 0.005);
-        try std.testing.expect(!qsa_gather_used_nax);
+        try std.testing.expectEqual(enabled, qsa_gather_used_nax);
     }
 }
 
@@ -1290,6 +1289,81 @@ test "gatherQsa256 NAX: top-512 selection and partial causal tail vs f32 gather-
         var fx = try QsaBlockFixture.build(rnd, qL, kL, kb, 4);
         defer fx.deinit();
         try qsaNaxAssertNoWorseThanStock(s, q, k, v, 1.0 / 16.0, fx.blocks, 4, 4.9e-4);
+    }
+}
+
+test "gatherQsa256 NAX: dynamic block_topk parity at kb=13, 256, 512, 1024 (MLX and Cooler)" {
+    try mlx.requireGpu();
+    if (!verifyQmmNaxAvailable() or !qsaNaxOsOk()) return error.SkipZigTest;
+    const saved_nax = qsa_nax_override;
+    qsa_nax_override = true;
+    defer qsa_nax_override = saved_nax;
+    if (!qsaNaxEnabled()) return error.SkipZigTest;
+    qsa_gather_override = true;
+    defer qsa_gather_override = null;
+
+    const cases = [_]struct { kb: c_int, kL: c_int }{
+        // Non-8-aligned edge kb with partial causal tail (complete=14..17 > 13).
+        .{ .kb = 13, .kL = 71 },
+        // Half-budget (1024 tokens -> kb=256) with partial causal tail.
+        .{ .kb = 256, .kL = 1099 },
+        // Standard budget=2048 (kb=512).
+        .{ .kb = 512, .kL = 2153 },
+        // Doubled budget=4096 (kb=1024) with partial causal tail (complete=1046..1050 > 1024).
+        .{ .kb = 1024, .kL = 4201 },
+    };
+
+    const qL: c_int = 16;
+    const scale: f32 = 1.0 / 16.0;
+    const qshape = [_]c_int{ 1, 24, qL, 256 };
+    const max_kL: c_int = 4201;
+    const kv_pool_shape = [_]c_int{ 1, 2, max_kL, 256 };
+
+    for ([_]bool{ false, true }) |use_cooler| {
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = use_cooler;
+        defer test_support.restoreEngine(was);
+        const s = if (use_cooler) mlx.engine.stream() else mlx.gpuStream();
+        const scope = if (use_cooler) mlx.engine.enter(s) else null;
+        defer if (scope) |sc| sc.end();
+
+        var prng = std.Random.DefaultPrng.init(0x4096_BEEF);
+        const rnd = prng.random();
+        const q = try attn256RandBf16(rnd, &qshape, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k_pool = try attn256RandBf16(rnd, &kv_pool_shape, s);
+        defer _ = mlx.mlx_array_free(k_pool);
+        const v_pool = try attn256RandBf16(rnd, &kv_pool_shape, s);
+        defer _ = mlx.mlx_array_free(v_pool);
+        try mlx.check(mlx.mlx_array_eval(q));
+        try mlx.check(mlx.mlx_array_eval(k_pool));
+        try mlx.check(mlx.mlx_array_eval(v_pool));
+
+        for (cases) |c| {
+            const k = try sliceAttentionSeq(s, k_pool, 0, c.kL);
+            defer _ = mlx.mlx_array_free(k);
+            const v = try sliceAttentionSeq(s, v_pool, 0, c.kL);
+            defer _ = mlx.mlx_array_free(v);
+            var fx = try QsaBlockFixture.build(rnd, qL, c.kL, c.kb, 4);
+            defer fx.deinit();
+
+            const ref = try qsaGatherF32Reference(q, k, v, scale, fx.blocks, 4, s);
+            defer _ = mlx.mlx_array_free(ref);
+            qsa_nax_override = false;
+            const stock = (try gatherQsa256(s, q, k, v, scale, fx.blocks, 4)) orelse return error.GatherDeclined;
+            defer _ = mlx.mlx_array_free(stock);
+            qsa_nax_override = true;
+            const nax = (try gatherQsa256(s, q, k, v, scale, fx.blocks, 4)) orelse return error.GatherDeclined;
+            defer _ = mlx.mlx_array_free(nax);
+            try std.testing.expect(qsa_gather_used_nax);
+            try std.testing.expect(qsaProbeAllFinite(s, nax));
+            try std.testing.expect(qsaProbeAllFinite(s, stock));
+            try std.testing.expect(qsaProbeAllFinite(s, ref));
+            const max_stock = try attn256MaxDiff(stock, ref, s);
+            const max_nax = try attn256MaxDiff(nax, ref, s);
+            errdefer std.debug.print("[cooler={}] kb={d} kL={d}: max_stock={e} max_nax={e}\n", .{ use_cooler, c.kb, c.kL, max_stock, max_nax });
+            try std.testing.expect(max_nax <= @max(max_stock, QSA_NAX_PROBE_FLOOR));
+        }
     }
 }
 
