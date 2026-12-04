@@ -952,9 +952,9 @@ test "linear: a decode projection of each kind costs its activation's queries an
         }
     }
     // A trellis bank costs its activation's shape (two calls) and dtype; a dense, affine or FP8 weight the queries of its
-    // own matmul helpers. The shape-reading entry points cost 19 for one bank and 16 for a stacked pair; the old
-    // `qmatmul` added two dtype queries to a bank's 19.
-    try testing.expectEqual([2]u64{ 16, 19 }, old);
+    // own matmul helpers. The shape-reading entry points cost 18 for one bank and 15 for a stacked pair; the old
+    // `qmatmul` added two dtype queries to a bank's 18.
+    try testing.expectEqual([2]u64{ 15, 18 }, old);
     try testing.expectEqual([5]u64{ 3, 3, 11, 8, 11 }, got);
     try testing.expect(old[0] > got[1] and old[1] > got[0]);
 }

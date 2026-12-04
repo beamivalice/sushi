@@ -983,13 +983,13 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
     };
     var r8: Resolved = .{};
     var r16: Resolved = .{};
-    try testing.expect(resolve("sushi_exl3_rows_smat_spec1_w15", &rows_ins, &.{.float32}, &smat_args, &r8));
+    try testing.expect(resolve("sushi_exl3_rows_smat_spec1_w15_t37f72431", &rows_ins, &.{.float32}, &smat_args, &r8));
     smat_args[6].value.int = 16;
     smat_args[9].value.int = 256;
-    try testing.expect(resolve("sushi_exl3_rows_smat_spec1_w15", &rows_ins, &.{.float32}, &smat_args, &r16));
+    try testing.expect(resolve("sushi_exl3_rows_smat_spec1_w15_t37f72431", &rows_ins, &.{.float32}, &smat_args, &r16));
     try testing.expect(!std.mem.eql(u8, r8.fnName(), r16.fnName()));
     smat_args[0].value.int = 2;
-    try testing.expect(!resolve("sushi_exl3_rows_smat_spec1_w15", &rows_ins, &.{.float32}, &smat_args, &r16));
+    try testing.expect(!resolve("sushi_exl3_rows_smat_spec1_w15_t37f72431", &rows_ins, &.{.float32}, &smat_args, &r16));
 
     // 2. BF16 counted (stored) resolves across all 3 arms (scalar SIMD, smat, NAX), rejects BF16 x -> F32 fin.
     const cnt_outs_bf = [_]Dtype{ .float32, .bfloat16, .uint32 };
@@ -998,8 +998,8 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
     smat_args[6].value.int = 3;
     smat_args[9].value.int = 512;
     var r_cnt: Resolved = .{};
-    try testing.expect(resolve("sushi_exl3_rows_smat_thru_counted_spec1_w15", &rows_ins, &cnt_outs_bf, &smat_args, &r_cnt));
-    try testing.expect(!resolve("sushi_exl3_rows_smat_thru_counted_spec1_w15", &rows_ins, &cnt_outs_f32, &smat_args, &r_cnt));
+    try testing.expect(resolve("sushi_exl3_rows_smat_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &smat_args, &r_cnt));
+    try testing.expect(!resolve("sushi_exl3_rows_smat_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &smat_args, &r_cnt));
 
     var nax_cnt_args = [_]RuntimeTarg{
         .{ .name = "TGRP", .value = .{ .int = 4 } },
@@ -1020,8 +1020,8 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
         .{ .name = "SB2", .value = .{ .int = 16384 } },
         .{ .name = "SB3", .value = .{ .int = 16384 } },
     };
-    try testing.expect(resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15", &rows_ins, &cnt_outs_bf, &nax_cnt_args, &r_cnt));
-    try testing.expect(!resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15", &rows_ins, &cnt_outs_f32, &nax_cnt_args, &r_cnt));
+    try testing.expect(resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &nax_cnt_args, &r_cnt));
+    try testing.expect(!resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &nax_cnt_args, &r_cnt));
 
     var simd_cnt_args = [_]RuntimeTarg{
         .{ .name = "TGRP", .value = .{ .int = 1 } },
@@ -1039,8 +1039,8 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
         .{ .name = "SB2", .value = .{ .int = 16384 } },
         .{ .name = "SB3", .value = .{ .int = 16384 } },
     };
-    try testing.expect(resolve("sushi_exl3_rows_thru_counted_spec1_w15", &rows_ins, &cnt_outs_bf, &simd_cnt_args, &r_cnt));
-    try testing.expect(!resolve("sushi_exl3_rows_thru_counted_spec1_w15", &rows_ins, &cnt_outs_f32, &simd_cnt_args, &r_cnt));
+    try testing.expect(resolve("sushi_exl3_rows_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &simd_cnt_args, &r_cnt));
+    try testing.expect(!resolve("sushi_exl3_rows_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &simd_cnt_args, &r_cnt));
 
     // 3. Pure-SIMD shared_trellis Part-B (`_tr_simd_`) resolves distinct non-NAX specs from NAX `_tr_`.
     const tr_ins = [_]RuntimeInput{
@@ -1055,22 +1055,21 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
         .{ .name = "s_suh", .dtype = .float16 },
         .{ .name = "s_svh", .dtype = .float16 },
     };
-    const tr_outs = [_]Dtype{ .float16, .float16, .float32 };
+    const tr_outs = [_]Dtype{ .float32, .float32, .float32 };
     var tr_args = [_]RuntimeTarg{
         .{ .name = "NHW", .value = .{ .int = 44 } },
         .{ .name = "IDIM", .value = .{ .int = 2560 } },
         .{ .name = "ODIM", .value = .{ .int = 640 } },
-        .{ .name = "NSLOTS", .value = .{ .int = 40 } },
         .{ .name = "TOPK", .value = .{ .int = 10 } },
         .{ .name = "FUNNEL", .value = .{ .int = 1 } },
         .{ .name = "OTPT", .value = .{ .int = 2 } },
         .{ .name = "NSPLIT", .value = .{ .int = 2 } },
-        .{ .name = "FZ_A_X", .value = .{ .int = 20 } },
-        .{ .name = "FZ_A_Y", .value = .{ .int = 40 } },
-        .{ .name = "FZ_A_Z", .value = .{ .int = 1 } },
-        .{ .name = "FZ_B_X", .value = .{ .int = 10 } },
-        .{ .name = "FZ_B_Y", .value = .{ .int = 20 } },
-        .{ .name = "FZ_B_Z", .value = .{ .int = 1 } },
+        .{ .name = "FZ_AX", .value = .{ .int = 20 } },
+        .{ .name = "FZ_AY", .value = .{ .int = 40 } },
+        .{ .name = "FZ_BX", .value = .{ .int = 10 } },
+        .{ .name = "FZ_BY", .value = .{ .int = 20 } },
+        .{ .name = "FZ_NA", .value = .{ .int = 800 } },
+        .{ .name = "FZ_NB", .value = .{ .int = 200 } },
         .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
         .{ .name = "S_IDIM", .value = .{ .int = 2560 } },
         .{ .name = "S_ODIM", .value = .{ .int = 1280 } },
@@ -1091,9 +1090,9 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
     };
     var r_tr_simd: Resolved = .{};
     var r_tr_nax: Resolved = .{};
-    try testing.expect(resolve("sushi_gated_fold_pair_mcg_w15_tr_simd_spec1_w15_n80_80", &tr_ins, &tr_outs, &tr_args, &r_tr_simd));
-    tr_args[28].value.int = 2; // NAX `_tr_` requires S_UNR=2 (metallib_exl3.zig:638).
-    try testing.expect(resolve("sushi_gated_fold_pair_mcg_w15_tr_spec1_w15_n80_80", &tr_ins, &tr_outs, &tr_args, &r_tr_nax));
+    try testing.expect(resolve("sushi_gated_fold_pair_mcg_w15_tr_simd_spec1_w15_n80_80_t37f72431", &tr_ins, &tr_outs, &tr_args, &r_tr_simd));
+    tr_args[27].value.int = 2; // NAX `_tr_` requires S_UNR=2 (metallib_exl3.zig:638).
+    try testing.expect(resolve("sushi_gated_fold_pair_mcg_w15_tr_spec1_w15_n80_80_t37f72431", &tr_ins, &tr_outs, &tr_args, &r_tr_nax));
     try testing.expect(!std.mem.eql(u8, r_tr_simd.fnName(), r_tr_nax.fnName()));
     try testing.expect(std.mem.indexOf(u8, r_tr_simd.fnName(), "_tr_simd_") != null);
 }

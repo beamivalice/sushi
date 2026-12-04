@@ -1716,14 +1716,6 @@ pub fn projectRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, 
     const g = rowsGeometry(xs[1], out, rows, groups, ts[ts.len - 1], mode);
     const chunk_cap = geomRowsMax(g);
     if (rows <= chunk_cap or rows > rowsMax(mode)) {
-        if (!mode.thru_bf16 and groups == 1 and rows <= COUNTED_ROWS_MAX and ts.len <= 4 and
-            mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(trellis) == .uint16 and
-            @rem(xs[1], 128) == 0 and ts[ts.len - 3] * 16 == xs[1] and @rem(out, 128) == 0)
-        {
-            const rate = try kernels.packedRate(ts[ts.len - 1]);
-            const l: RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = rate.n, .out_dt = .bfloat16 };
-            if (try tryCountedBf16(s, x, trellis, suh, svh, l, g, @splat(out))) |y| return y;
-        }
         return projectRowsThru(s, x, trellis, suh, svh, g, null, mode.thru_bf16);
     }
     return projectRowsChunked(s, x, trellis, suh, svh, groups, rows, xs[1], out, ts[ts.len - 1], chunk_cap, mode);
@@ -1757,13 +1749,7 @@ pub fn projectRowsSegmented(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
     const g = rowsGeometry(xs[1], out, rows, 1, ts[3], mode);
     const chunk_cap = geomRowsMax(g);
     if (rows <= chunk_cap or rows > rowsMax(mode)) {
-        const y = if (!mode.thru_bf16 and rows <= COUNTED_ROWS_MAX and
-            mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(trellis) == .uint16 and
-            @rem(xs[1], 128) == 0 and ts[1] * 16 == xs[1] and @rem(out, 128) == 0)
-            (try tryCountedBf16(s, x, trellis, suh, svh, .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = .bfloat16 }, g, bounds)) orelse
-                try projectRowsWith(s, x, trellis, suh, svh, g, try rowsKernel(g), bounds)
-        else
-            try projectRowsWith(s, x, trellis, suh, svh, g, try rowsKernel(g), bounds);
+        const y = try projectRowsThru(s, x, trellis, suh, svh, g, bounds, false);
         defer _ = mlx.mlx_array_free(y);
         var flat = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(flat);
@@ -1828,15 +1814,15 @@ pub fn projectRowsSegmented(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
 }
 
 pub fn projectRowsWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int) !mlx.mlx_array {
-    return projectRowsKernel(s, x, trellis, suh, svh, g, kernel, seg_bounds, false);
+    return projectRowsKernel(s, x, trellis, suh, svh, g, kernel, seg_bounds, false, false);
 }
 
 /// `projectRowsWith` on `g`'s own kernel, through bf16 when `thru` (`Mode.thru_bf16`).
 fn projectRowsThru(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, seg_bounds: ?[3]c_int, thru: bool) !mlx.mlx_array {
-    return projectRowsKernel(s, x, trellis, suh, svh, g, if (thru) try rowsThruKernel(g) else try rowsKernel(g), seg_bounds, thru);
+    return projectRowsKernel(s, x, trellis, suh, svh, g, if (thru) try rowsThruKernel(g) else try rowsKernel(g), seg_bounds, thru, !thru);
 }
 
-fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int, thru: bool) !mlx.mlx_array {
+fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int, thru: bool, try_counted: bool) !mlx.mlx_array {
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadExl3Shape;
@@ -1845,13 +1831,18 @@ fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array
     const in_dim = xs[1];
     const out_tiles = ts[ts.len - 2];
     if (rows < 1 or rows > geomRowsMax(g) or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
-    switch (mlx.mlx_array_dtype(x)) {
+    const x_dt = mlx.mlx_array_dtype(x);
+    switch (x_dt) {
         .float16, .bfloat16, .float32 => {},
         else => return error.BadExl3Shape,
     }
     if (mlx.mlx_array_dtype(trellis) != .uint16) return error.BadExl3Shape;
     const rate = try kernels.packedRate(ts[ts.len - 1]);
-    return launchRows(s, x, trellis, suh, svh, .{ .in_dim = in_dim, .out_dim = out_tiles * 16, .rows = rows, .groups = groups, .n = rate.n, .out_dt = if (thru) .float32 else mlx.mlx_array_dtype(x), .thru = thru }, g, kernel, seg_bounds, null);
+    const launch: RowsLaunch = .{ .in_dim = in_dim, .out_dim = out_tiles * 16, .rows = rows, .groups = groups, .n = rate.n, .out_dt = if (thru) .float32 else x_dt, .thru = thru };
+    if (try_counted) {
+        if (try tryCountedBf16(s, x, trellis, suh, svh, launch, g, seg_bounds orelse @splat(launch.out_dim))) |y| return y;
+    }
+    return launchRows(s, x, trellis, suh, svh, launch, g, kernel, seg_bounds, null);
 }
 
 /// What one multi-row launch reads off its operands: their shapes, the rate and `x`'s dtype.
