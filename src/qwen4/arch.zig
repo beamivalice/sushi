@@ -216,6 +216,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         d.addInt("loop cd ref", @backingInt(lp.spec.cd_ref));
         if (lp.spec.dir) |ldir| d.add("loop dir", ldir);
     }
+    if (qwen4_state.controlVectorPath() != null) d.addInt("control vector", 1);
     @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
     return d.hex();
 }

@@ -225,7 +225,11 @@ pub fn serve(
     // inference thread never observe zeroed arch hooks (and skipped when `!drained`, like `deinit`).
     defer if (drained and arch_hooks_installed) arch_serve.uninstall();
     usage_stats.global_store.loadDefault();
-    defer usage_stats.global_store.storeDefault();
+    usage_stats.serving.store(true, .release);
+    defer {
+        usage_stats.serving.store(false, .release);
+        usage_stats.global_store.storeDefault();
+    }
     var scheduler = scheduler_mod.Scheduler.init(
         allocator,
         io,

@@ -25,6 +25,72 @@ const model_weights = @import("../model_weights.zig");
 const model = @import("../model.zig");
 const Trunk = trunk.Trunk;
 
+pub fn controlVectorPath() ?[]const u8 {
+    const path = std.mem.span(std.c.getenv("SUSHI_CONTROL_VECTOR") orelse return null);
+    return if (path.len == 0) null else path;
+}
+
+fn loadControlVectors(allocator: std.mem.Allocator, path: []const u8, s: mlx.mlx_stream, hidden_size: u32) !qwen4_mod.ControlVectorLayers {
+    var cv_weights = model_weights.Weights.init(allocator);
+    defer cv_weights.deinit();
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(path_z);
+    try model_weights.loadSafetensorsFile(allocator, &cv_weights, path_z, s, false);
+    const dir_arr = cv_weights.get("directions") orelse return error.MissingControlVectorDirections;
+    try mlx.check(mlx.mlx_array_eval(dir_arr));
+    const shape = mlx.getShape(dir_arr);
+    if (shape.len != 2 or shape[0] != 48 or shape[1] != hidden_size) return error.InvalidControlVectorShape;
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    var cv_layers: qwen4_mod.ControlVectorLayers = .{
+        .d_col = @splat(.{ .ctx = null }),
+        .d_row = @splat(.{ .ctx = null }),
+    };
+    errdefer cv_layers.deinit();
+    const hidden: c_int = @intCast(hidden_size);
+    const col_shape = [_]c_int{ hidden, 1 };
+    const row_shape = [_]c_int{ 1, 1, 1, hidden };
+    for (0..48) |l_idx| {
+        const l_int: c_int = @intCast(l_idx);
+        var d_1d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(d_1d);
+        try mlx.check(mlx.mlx_slice(
+            &d_1d,
+            dir_arr,
+            &[_]c_int{ l_int, 0 },
+            2,
+            &[_]c_int{ l_int + 1, hidden },
+            2,
+            &[_]c_int{ 1, 1 },
+            2,
+            s,
+        ));
+        var d_bf16 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(d_bf16);
+        try mlx.check(mlx.mlx_astype(&d_bf16, d_1d, .bfloat16, s));
+        var col = mlx.mlx_array_new();
+        {
+            errdefer _ = mlx.mlx_array_free(col);
+            try mlx.check(mlx.mlx_reshape(&col, d_bf16, &col_shape, 2, s));
+            try mlx.check(mlx.mlx_array_eval(col));
+        }
+        const words = mlx.mlx_array_data_bfloat16(col) orelse {
+            _ = mlx.mlx_array_free(col);
+            return error.ControlVectorReadback;
+        };
+        digest.update(std.mem.sliceAsBytes(words[0..hidden_size]));
+        cv_layers.d_col[l_idx] = col;
+        var row = mlx.mlx_array_new();
+        {
+            errdefer _ = mlx.mlx_array_free(row);
+            try mlx.check(mlx.mlx_reshape(&row, d_bf16, &row_shape, 4, s));
+            try mlx.check(mlx.mlx_array_eval(row));
+        }
+        cv_layers.d_row[l_idx] = row;
+    }
+    digest.final(&cv_layers.digest);
+    return cv_layers;
+}
+
 /// The model-lifetime state.
 pub const State = struct {
     /// The n-gram hash and mmapped table; non-null exactly when a Flash-Next model is loaded.
@@ -339,77 +405,12 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
         st.deinit();
         allocator.destroy(st);
     }
-    if (std.c.getenv("SUSHI_CONTROL_VECTOR")) |c_path| {
-        const cv_path = std.mem.span(c_path);
-        if (cv_path.len > 0) {
-            var cv_weights = model_weights.Weights.init(allocator);
-            defer cv_weights.deinit();
-            const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{cv_path}, 0);
-            defer allocator.free(path_z);
-            if (model_weights.loadSafetensorsFile(allocator, &cv_weights, path_z.ptr, s, false)) {
-                if (cv_weights.get("directions")) |dir_arr| {
-                    try mlx.check(mlx.mlx_array_eval(dir_arr));
-                    const shape = mlx.getShape(dir_arr);
-                    if (shape.len != 2 or shape[0] != 48 or shape[1] != config.hidden_size) return error.InvalidControlVectorShape;
-                    var digest = std.crypto.hash.sha2.Sha256.init(.{});
-                    var cv_layers: qwen4_mod.ControlVectorLayers = .{
-                        .d_col = @splat(.{ .ctx = null }),
-                        .d_row = @splat(.{ .ctx = null }),
-                    };
-                    errdefer cv_layers.deinit();
-                    const hidden: c_int = @intCast(config.hidden_size);
-                    const col_shape = [_]c_int{ hidden, 1 };
-                    const row_shape = [_]c_int{ 1, 1, 1, hidden };
-                    for (0..48) |l_idx| {
-                        const l_int: c_int = @intCast(l_idx);
-                        var d_1d = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(d_1d);
-                        try mlx.check(mlx.mlx_slice(
-                            &d_1d,
-                            dir_arr,
-                            &[_]c_int{ l_int, 0 },
-                            2,
-                            &[_]c_int{ l_int + 1, hidden },
-                            2,
-                            &[_]c_int{ 1, 1 },
-                            2,
-                            s,
-                        ));
-                        var d_bf16 = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(d_bf16);
-                        try mlx.check(mlx.mlx_astype(&d_bf16, d_1d, .bfloat16, s));
-
-                        var col = mlx.mlx_array_new();
-                        {
-                            errdefer _ = mlx.mlx_array_free(col);
-                            try mlx.check(mlx.mlx_reshape(&col, d_bf16, &col_shape, 2, s));
-                            try mlx.check(mlx.mlx_array_eval(col));
-                        }
-                        const words = mlx.mlx_array_data_bfloat16(col) orelse {
-                            _ = mlx.mlx_array_free(col);
-                            return error.ControlVectorReadback;
-                        };
-                        digest.update(std.mem.sliceAsBytes(words[0..config.hidden_size]));
-                        cv_layers.d_col[l_idx] = col;
-
-                        var row = mlx.mlx_array_new();
-                        {
-                            errdefer _ = mlx.mlx_array_free(row);
-                            try mlx.check(mlx.mlx_reshape(&row, d_bf16, &row_shape, 4, s));
-                            try mlx.check(mlx.mlx_array_eval(row));
-                        }
-                        cv_layers.d_row[l_idx] = row;
-                    }
-                    digest.final(&cv_layers.digest);
-                    st.control_vectors = cv_layers;
-                    log.info("[qwen4] loaded & pre-cached control vector from {s} for uncensored projection\n", .{cv_path});
-                } else {
-                    log.err("[qwen4] control vector file {s} missing 'directions' tensor\n", .{cv_path});
-                }
-            } else |err| {
-                log.err("[qwen4] failed to load control vector from {s}: {s}\n", .{ cv_path, @errorName(err) });
-            }
-        }
+    if (controlVectorPath()) |cv_path| {
+        st.control_vectors = loadControlVectors(allocator, cv_path, s, config.hidden_size) catch |err| {
+            log.err("[qwen4] failed to load control vector from {s}: {s}\n", .{ cv_path, @errorName(err) });
+            return err;
+        };
+        log.info("[qwen4] loaded & pre-cached control vector from {s}\n", .{cv_path});
     }
     if (st.table.rows != st.hash.total_rows or st.table.dim * st.hash.n_heads != config.ple_embed_dim) {
         log.err("[qwen4] ngram_table.bin geometry {d}x{d} does not match the config ({d} rows, {d} heads x dim)\n", .{ st.table.rows, st.table.dim, st.hash.total_rows, st.hash.n_heads });

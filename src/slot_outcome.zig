@@ -397,7 +397,8 @@ fn logFinished(m: *metrics_mod.Metrics, slot: OutcomeView, end: request_log.End)
 
 /// Count a slot's outcome once; the first path to reach the slot wins.
 fn recordSlotEnd(metrics: ?*metrics_mod.Metrics, slot: OutcomeView, outcome: metrics_mod.Outcome) void {
-    if (slot.metrics_recorded.*) return;
+    const record_usage = outcome == .success and usage_stats.serving.load(.acquire);
+    if (slot.metrics_recorded.* or (metrics == null and !record_usage)) return;
     slot.metrics_recorded.* = true;
     const h = slot.continuation_of;
     const prefill_ns = slot.prefill_ns + if (h) |x| x.prefill_ns else 0;
@@ -405,7 +406,7 @@ fn recordSlotEnd(metrics: ?*metrics_mod.Metrics, slot: OutcomeView, outcome: met
     const prompt = if (h) |x| x.prompt_tokens else slot.prompt_tokens;
     const completion = slot.completion_tokens + if (h) |x| x.completion_tokens else 0;
     const cached = if (h) |x| x.cached_tokens else settledCachedTokensOf(slot.prompt_tokens, slot.cached_tokens);
-    if (outcome == .success) {
+    if (record_usage) {
         usage_stats.global_store.recordRequestNow(slot.model_id, prompt, cached, completion, prefill_ns, decode_ns);
     }
     const m = metrics orelse return;

@@ -165,7 +165,7 @@ pub const UsageStore = struct {
     mutex: std.c.pthread_mutex_t = .{},
     days: [RETENTION_DAYS]DayBucket = undefined,
     days_len: usize = 0,
-    dirty: bool = false,
+    dirty: std.atomic.Value(bool) = .init(false),
 
     fn lock(self: *UsageStore) void {
         _ = std.c.pthread_mutex_lock(&self.mutex);
@@ -223,7 +223,7 @@ pub const UsageStore = struct {
             .decode_time_ms = @divTrunc(decode_ns, 1_000_000),
         };
         bucket.record(model_name, stats);
-        self.dirty = true;
+        self.dirty.store(true, .release);
     }
 
     pub fn query(self: *UsageStore, now_sec: i64, range: Range, model_filter: ?[]const u8) ModelStats {
@@ -302,12 +302,9 @@ pub const UsageStore = struct {
                         distinct_buf[distinct_len] = name;
                         distinct_len += 1;
                     }
-                    if (first) {
-                        try w.print("\"{s}\"", .{name});
-                        first = false;
-                    } else {
-                        try w.print(",\"{s}\"", .{name});
-                    }
+                    if (!first) try w.writeByte(',');
+                    first = false;
+                    try std.json.Stringify.value(name, .{}, w);
                 }
             }
         }
@@ -333,8 +330,9 @@ pub const UsageStore = struct {
             });
             for (b.models[0..b.models_len], 0..) |*m, j| {
                 if (j > 0) try w.writeAll(",");
-                try w.print("{{\"name\":\"{s}\",\"requests\":{d},\"prompt_tokens\":{d},\"cached_tokens\":{d},\"output_tokens\":{d},\"prefill_time_ms\":{d},\"decode_time_ms\":{d}}}", .{
-                    m.getName(),
+                try w.writeAll("{\"name\":");
+                try std.json.Stringify.value(m.getName(), .{}, w);
+                try w.print(",\"requests\":{d},\"prompt_tokens\":{d},\"cached_tokens\":{d},\"output_tokens\":{d},\"prefill_time_ms\":{d},\"decode_time_ms\":{d}}}", .{
                     m.stats.requests,
                     m.stats.prompt_tokens,
                     m.stats.cached_tokens,
@@ -433,7 +431,9 @@ pub const UsageStore = struct {
     }
 
     pub fn storeDefault(self: *UsageStore) void {
-        if (!self.dirty) return;
+        if (!self.dirty.swap(false, .acq_rel)) return;
+        var saved = false;
+        defer if (!saved) self.dirty.store(true, .release);
         const home = homeDir();
 
         var dir_buf: [512]u8 = undefined;
@@ -451,11 +451,10 @@ pub const UsageStore = struct {
 
         const fd = std.c.open(@ptrCast(tmp_slice.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
         if (fd < 0) return;
-        _ = std.c.write(fd, out.written().ptr, out.written().len);
-        _ = std.c.close(fd);
-
-        _ = std.c.rename(@ptrCast(tmp_slice.ptr), @ptrCast(final_slice.ptr));
-        self.dirty = false;
+        const written = std.c.write(fd, out.written().ptr, out.written().len);
+        const closed = std.c.close(fd);
+        if (written != out.written().len or closed != 0) return;
+        saved = std.c.rename(@ptrCast(tmp_slice.ptr), @ptrCast(final_slice.ptr)) == 0;
     }
 };
 
@@ -475,6 +474,7 @@ fn homeDir() []const u8 {
 }
 
 pub var global_store: UsageStore = .{};
+pub var serving: std.atomic.Value(bool) = .init(false);
 
 // ---------------------------------------------------------------------------
 // Unit tests
@@ -526,4 +526,22 @@ test "UsageStore serialization and deserialization roundtrip" {
     try testing.expectEqual(@as(u64, 1000), loaded.days[0].total.prompt_tokens);
     try testing.expectEqual(@as(u64, 900), loaded.days[0].total.cached_tokens);
     try testing.expectEqual(@as(u64, 50), loaded.days[0].total.output_tokens);
+}
+
+test "UsageStore preserves model IDs containing JSON escapes" {
+    var store: UsageStore = .{};
+    const name = "org/model\"name";
+    const now = 1764547200;
+    store.recordRequest(now * 1000, name, 12, 0, 3, 0, 0);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try store.writeJson(now, .today, name, &out.writer);
+    const api = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+    defer api.deinit();
+    try std.testing.expectEqualStrings(name, api.value.object.get("models").?.array.items[0].string);
+    out.clearRetainingCapacity();
+    try store.writePersistence(&out.writer);
+    var restored: UsageStore = .{};
+    try restored.loadFromJson(out.written());
+    try std.testing.expectEqual(@as(u64, 1), restored.query(now, .today, name).requests);
 }
