@@ -77,7 +77,8 @@ pub const Refusal = enum {
     /// The command is not accepted in the box's state for this `n`.
     state,
     quarantined,
-    /// `form` or `join` while a request is still in flight, or `drain` while a start callback still runs.
+    /// Retry later: `form` or `join` while a request is still in flight or while the same one's start callback
+    /// still runs, or `drain` while a start callback still runs.
     busy,
     /// `form` or `join` for the attempt already accepted, naming another group, role or rank.
     conflict,
@@ -182,9 +183,11 @@ pub const Attempt = struct {
     }
 
     /// A second `form` or `join` for the attempt already started: the same request again, or a different one.
+    /// The same one is no yes until its start callback has returned, since a leader's yes means it listens.
     fn repeated(self: *const Attempt, role: Role, shape: Shape) Outcome {
         const same = role == self.role and shape.size == self.size and shape.group == self.group and shape.key == self.shape_key;
-        return if (same) .noop else .{ .refused = .conflict };
+        if (!same) return .{ .refused = .conflict };
+        return if (self.starting) .{ .refused = .busy } else .noop;
     }
 
     /// The backend's start callback returned, whatever it reported meanwhile.
@@ -590,9 +593,7 @@ pub const InternalModeController = struct {
         const now_ms = self.now_fn(self.io);
         const wall_ms = self.wall_fn(self.io);
         const starts = cmd == .form or cmd == .join;
-        const window_ms = formationWindowMs(p.deadline_ms, wall_ms);
-        if (starts and window_ms == null) return .{ .status = 400, .reason = "deadline", .snap = self.snapshot() };
-        const ahead_ms = window_ms orelse default_formation_ms;
+        const ahead_ms = formationWindowMs(p.deadline_ms, wall_ms) orelse return .{ .status = 400, .reason = "deadline", .snap = self.snapshot() };
         const deadline = wall_ms + ahead_ms;
         self.lock();
         self.m.tick(now_ms);

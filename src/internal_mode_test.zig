@@ -443,6 +443,23 @@ test "a deadline in the past or more than ten seconds out is a 400" {
     try t.expectEqualStrings("", r.trace());
 }
 
+test "a supplied deadline that is past or too far out is a 400 on every command and moves nothing" {
+    var r: Rig = .{};
+    r.wire();
+    for ([_][]const u8{ "drain", "form", "join", "tp1", "abort" }) |verb| {
+        for ([_][]const u8{ "{\"n\":3,\"deadline_ms\":1796399999999}", "{\"n\":3,\"deadline_ms\":1796400010001}" }) |body| {
+            try t.expectEqual(@as(u16, 400), r.post(verb, body).status);
+        }
+    }
+    const res = r.mode();
+    try expectField(res.body, "state", "idle");
+    try expectField(res.body, "high_water", "0");
+    try expectField(res.body, "admitting", "true");
+    try t.expect(r.ctl.enter());
+    r.ctl.leave();
+    try t.expectEqual(@as(u16, 200), r.post("drain", "{\"n\":3,\"wait_ms\":0,\"deadline_ms\":1796400001900}").status);
+}
+
 test "form hands the backend the router's wall-clock deadline, and 1,900 ms from now when it sends none" {
     var r: Rig = .{};
     r.wire();
@@ -1061,6 +1078,38 @@ test "admission stays closed and no new attempt begins until the start callback 
         try t.expect(r.ctl.enter());
         r.ctl.leave();
         if (!forms) try t.expectEqual(@as(u16, 200), r.post("drain", "{\"n\":6,\"wait_ms\":0}").status);
+    }
+}
+
+test "a form repeated while its first start callback still runs is busy, never an early yes" {
+    for ([_]?im.StartError{ null, error.Listener }) |fails| {
+        var r: Rig = .{};
+        r.wire();
+        try r.reach(.draining, .none);
+        r.start_err = fails;
+        r.start_hang.store(true, .release);
+        var starter: Posted = .{};
+        defer _ = starter.join();
+        defer r.start_hang.store(false, .release);
+        const same: im.Params = .{ .n = 5, .size = 2 };
+        try starter.spawn(&r, .form, same);
+        try t.expect(awaitFlag(&r.start_hung));
+
+        // The listener is not known to be open yet: a router that took a yes here would send its joins.
+        const early = r.ctl.command(.form, same);
+        try t.expectEqual(@as(u16, 409), early.status);
+        try t.expectEqualStrings("busy", early.reason);
+        try t.expectEqual(im.State.forming, early.snap.state);
+        const other = r.ctl.command(.form, .{ .n = 5, .size = 4 });
+        try t.expectEqual(@as(u16, 409), other.status);
+        try t.expectEqualStrings("conflict", other.reason);
+
+        r.start_hang.store(false, .release);
+        try t.expectEqual(@as(u16, if (fails == null) 200 else 502), starter.join().status);
+        const late = r.ctl.command(.form, same);
+        try t.expectEqual(@as(u16, if (fails == null) 200 else 409), late.status);
+        try t.expectEqualStrings(if (fails == null) "" else "state", late.reason);
+        try t.expectEqualStrings("F", r.trace());
     }
 }
 
