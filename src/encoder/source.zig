@@ -683,10 +683,21 @@ pub const SafetensorsSource = struct {
     }
 };
 
+/// macOS `pread` returns EINVAL when `nbyte >= 2 GiB`; cap each syscall at 1 GiB (matches `pack.read_chunk`).
+pub const pread_chunk: usize = 1 << 30;
+
 pub fn preadAll(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
+    try preadAllChunked(fd, dst, offset, pread_chunk);
+}
+
+fn preadAllChunked(fd: std.c.fd_t, dst: []u8, offset: u64, max_chunk: usize) !void {
+    std.debug.assert(max_chunk > 0 and max_chunk <= std.math.maxInt(c_int));
     var done: usize = 0;
     while (done < dst.len) {
-        const got = std.c.pread(fd, dst[done..].ptr, dst.len - done, @intCast(offset + done));
+        const want = @min(dst.len - done, max_chunk);
+        const pos = std.math.add(u64, offset, done) catch return error.SourceReadFailed;
+        const off = std.math.cast(std.c.off_t, pos) orelse return error.SourceReadFailed;
+        const got = std.c.pread(fd, dst[done..].ptr, want, off);
         if (got < 0) {
             if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.SourceReadFailed;
@@ -1014,4 +1025,35 @@ test "source: Step-5 bf16_split 3D routed experts identify and read as public [i
     try t.expectError(error.BadShape, src.readExpertPublic(t.allocator, .step5_vl, 3, false, .gate, E, H, I, &got_gu));
     try t.expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .step5_vl, 3, true, .gate, 0, H, I, &got_gu));
     try t.expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .step5_vl, 0, false, .gate, 0, H, I, &got_gu));
+}
+
+test "source: preadAllChunked stitches multi-chunk reads, handles >2 GiB sparse offsets, and rejects truncation" {
+    const t = std.testing;
+    const io = t.io;
+    try t.expect(pread_chunk > 0 and pread_chunk <= std.math.maxInt(c_int));
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var data: [1000]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+    try tmp.dir.writeFile(io, .{ .sub_path = "chunked.bin", .data = &data });
+
+    var f = try tmp.dir.openFile(io, "chunked.bin", .{});
+    defer f.close(io);
+    var got: [990]u8 = undefined;
+    try preadAllChunked(f.handle, &got, 10, 7);
+    try t.expectEqualSlices(u8, data[10..], &got);
+    var long: [995]u8 = undefined;
+    try t.expectError(error.TruncatedSafetensors, preadAllChunked(f.handle, &long, 10, 7));
+
+    // Sparse file with bytes beyond 2 GiB verifies 64-bit off_t progression without allocating >2 GiB RAM.
+    const high_off: u64 = (@as(u64, 2) << 30) + 123;
+    const sentinel = "sushi-pread-beyond-2gib";
+    var sf = try tmp.dir.createFile(io, "sparse.bin", .{ .read = true });
+    defer sf.close(io);
+    const put = std.c.pwrite(sf.handle, sentinel.ptr, sentinel.len, @intCast(high_off));
+    try t.expectEqual(@as(isize, @intCast(sentinel.len)), put);
+    var high_got: [sentinel.len]u8 = undefined;
+    try preadAllChunked(sf.handle, &high_got, high_off, 5);
+    try t.expectEqualSlices(u8, sentinel, &high_got);
 }
