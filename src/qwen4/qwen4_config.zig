@@ -36,9 +36,47 @@ pub fn qwen4ConfigU32(cfg_obj: std.json.ObjectMap, key: []const u8) !?u32 {
     return @intCast(v);
 }
 
-/// The Flash-Next part of the parse: the folded-norm trunk defaults, hyper-connections, PLE, QSA and the vision tower.
+fn isQwen4MoeType(root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) bool {
+    for ([_]std.json.ObjectMap{ root, cfg_obj }) |obj| {
+        if (obj.get("model_type")) |v| if (v == .string) {
+            if (std.mem.eql(u8, v.string, "qwen4_moe") or std.mem.eql(u8, v.string, "qwen4_moe_text")) return true;
+        };
+    }
+    return false;
+}
+
+/// Derive a uniform periodic full-attention cadence directly from `cfg_obj["layer_types"]`
+/// (e.g. Qwen4's `"linear_attention"` / `"indexed_attention"` array when `full_attention_interval` is omitted).
+/// Validates length == `num_hidden_layers` and rejects unknown layer-type names rather than truncating at 128.
+fn deriveFullAttentionInterval(cfg_obj: std.json.ObjectMap, num_hidden_layers: u32) !?u32 {
+    const lt_val = cfg_obj.get("layer_types") orelse return null;
+    if (lt_val != .array) return error.InvalidQwen4ConfigField;
+    const items = lt_val.array.items;
+    if (items.len != num_hidden_layers or num_hidden_layers == 0) return error.InvalidQwen4Geometry;
+    var first_global: ?usize = null;
+    for (items, 0..) |item, i| {
+        if (item != .string) return error.InvalidQwen4ConfigField;
+        const is_global = std.mem.eql(u8, item.string, "full_attention") or
+            std.mem.eql(u8, item.string, "indexed_attention");
+        if (!is_global and !std.mem.eql(u8, item.string, "linear_attention")) {
+            return error.InvalidQwen4ConfigField;
+        }
+        if (is_global and first_global == null) first_global = i;
+    }
+    const first = first_global orelse return null;
+    const interval = first + 1;
+    for (items, 0..) |item, i| {
+        const is_global = std.mem.eql(u8, item.string, "full_attention") or
+            std.mem.eql(u8, item.string, "indexed_attention");
+        if (is_global != ((i + 1) % interval == 0)) return null;
+    }
+    return @intCast(interval);
+}
+
+/// The Qwen4 (`qwen4_exp` / `qwen4_moe`) part of the parse: the folded-norm trunk defaults, hyper-connections, PLE, QSA and the vision tower.
 pub fn parseFamily(config: *ModelConfig, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
-    config.model_type = "qwen4_exp";
+    const is_moe = isQwen4MoeType(root, cfg_obj);
+    config.model_type = if (is_moe) "qwen4_moe" else "qwen4_exp";
     config.weight_prefix = "language_model.model";
     config.norm_has_offset = false; // the converter folds every (1 + w) norm
     config.has_final_norm = false; // hyper_connection_mixer replaces model.norm
@@ -48,7 +86,22 @@ pub fn parseFamily(config: *ModelConfig, root: std.json.ObjectMap, cfg_obj: std.
     config.hidden_act = .silu;
     config.has_sliding_window = false;
     config.attn_output_gate = true;
-    config.kda_sigmoid_out_gate = true; // output_gate_type "sigmoid"
+    config.kda_sigmoid_out_gate = !is_moe; // qwen4_exp defaults to sigmoid; qwen4_moe defaults to silu unless output_gate_type overrides
+    if (cfgField(cfg_obj, "output_gate_type")) |v| {
+        if (v != .string) return error.InvalidQwen4ConfigField;
+        if (std.mem.eql(u8, v.string, "sigmoid")) {
+            config.kda_sigmoid_out_gate = true;
+        } else if (std.mem.eql(u8, v.string, "silu")) {
+            config.kda_sigmoid_out_gate = false;
+        } else {
+            return error.InvalidQwen4ConfigField;
+        }
+    }
+    if (config.full_attention_interval == 0 and config.has_explicit_layer_types) {
+        if (try deriveFullAttentionInterval(cfg_obj, config.num_hidden_layers)) |interval| {
+            config.full_attention_interval = interval;
+        }
+    }
     config.rope_scaling_factor = 1.0;
     config.rope_local_base_freq = config.rope_theta;
     if (cfg_obj.get("query_pre_attn_scalar") == null) {
@@ -65,14 +118,22 @@ pub fn parseFamily(config: *ModelConfig, root: std.json.ObjectMap, cfg_obj: std.
     // Read strictly; range-checked in `validateQwen4Config` once every field is in.
     if (try qwen4ConfigU32(cfg_obj, "hc_count")) |v| config.hc_count = v;
     if (try qwen4ConfigU32(cfg_obj, "hc_lowrank")) |v| config.hc_lowrank = v;
-    {
-        const v = cfg_obj.get("ple_layer_ids") orelse return error.InvalidQwen4PleLayer;
-        if (v != .array or v.array.items.len != 1 or v.array.items[0] != .integer) {
+    if (cfgField(cfg_obj, "ple_layer_ids")) |v| {
+        if (v != .array) return error.InvalidQwen4PleLayer;
+        if (v.array.items.len == 0) {
+            if (!is_moe) return error.InvalidQwen4PleLayer;
+            config.ple_layer_idx = -1;
+        } else if (v.array.items.len == 1 and v.array.items[0] == .integer) {
+            const id = v.array.items[0].integer;
+            if (id < 1 or id > @as(i64, config.num_hidden_layers)) return error.InvalidQwen4PleLayer;
+            config.ple_layer_idx = @intCast(id - 1);
+        } else {
             return error.InvalidQwen4PleLayer;
         }
-        const id = v.array.items[0].integer;
-        if (id < 1 or id > @as(i64, config.num_hidden_layers)) return error.InvalidQwen4PleLayer;
-        config.ple_layer_idx = @intCast(id - 1);
+    } else if (is_moe) {
+        config.ple_layer_idx = -1;
+    } else {
+        return error.InvalidQwen4PleLayer;
     }
     if (try qwen4ConfigU32(cfg_obj, "ple_embed_dim")) |v| config.ple_embed_dim = v;
     if (try qwen4ConfigU32(cfg_obj, "ple_conv_kernel_size")) |v| config.ple_conv_kernel = v;
@@ -139,26 +200,32 @@ pub fn validateQwen4Config(config: *const ModelConfig) !void {
     {
         return error.InvalidQwen4Geometry;
     }
-    // `NgramHash.multipliers` is [MAX_NGRAM_SIZE]i64; `ple_prev` is written ngram_size-1 deep.
-    if (config.ngram_size < 2 or config.ngram_size > qwen4_exp.MAX_NGRAM_SIZE) {
-        return error.InvalidQwen4NgramSize;
+    const has_ple = config.ple_layer_idx >= 0;
+    if (!has_ple and !std.mem.eql(u8, config.model_type, "qwen4_moe")) {
+        return error.InvalidQwen4PleLayer;
     }
-    // `vocab`/`offsets` are [MAX_HEADS]i64, written n_heads deep.
-    if (config.heads_per_ngram == 0) return error.InvalidQwen4NgramHeads;
-    if (config.heads_per_ngram > qwen4_exp.MAX_HEADS / (config.ngram_size - 1)) {
-        return error.InvalidQwen4NgramHeads;
-    }
-    if (config.ngram_vocab_divisor == 0 or config.ngram_vocab_base < 2) {
-        return error.InvalidQwen4NgramVocab;
+    if (has_ple) {
+        if (config.ple_layer_idx >= @as(i32, @intCast(config.num_hidden_layers))) {
+            return error.InvalidQwen4PleLayer;
+        }
+        // `NgramHash.multipliers` is [MAX_NGRAM_SIZE]i64; `ple_prev` is written ngram_size-1 deep.
+        if (config.ngram_size < 2 or config.ngram_size > qwen4_exp.MAX_NGRAM_SIZE) {
+            return error.InvalidQwen4NgramSize;
+        }
+        // `vocab`/`offsets` are [MAX_HEADS]i64, written n_heads deep.
+        if (config.heads_per_ngram == 0) return error.InvalidQwen4NgramHeads;
+        if (config.heads_per_ngram > qwen4_exp.MAX_HEADS / (config.ngram_size - 1)) {
+            return error.InvalidQwen4NgramHeads;
+        }
+        if (config.ngram_vocab_divisor == 0 or config.ngram_vocab_base < 2) {
+            return error.InvalidQwen4NgramVocab;
+        }
     }
     // The forward divides kv by the ratio and selects `budget / ratio` blocks.
     if (config.indexer_n_heads > 0) {
         if (config.indexer_head_dim == 0) return error.InvalidQwen4Indexer;
         if (config.indexer_compress_ratio == 0) return error.InvalidQwen4Indexer;
         if (config.indexer_budget < config.indexer_compress_ratio) return error.InvalidQwen4Indexer;
-    }
-    if (config.ple_layer_idx < 0 or config.ple_layer_idx >= @as(i32, @intCast(config.num_hidden_layers))) {
-        return error.InvalidQwen4PleLayer;
     }
 }
 
@@ -844,4 +911,78 @@ test "qwen4_exp config: optional mtp_quant parses tabled STQ spec and rejects no
 
     const bad_pm = "{" ++ base ++ ",\"mtp_quant\":{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\",\"tile_order\":\"pair_major\"}}";
     try expectError(error.Exl3TileOrderUnsupported, parseConfigFromJson(t.allocator, bad_pm));
+}
+
+test "parseConfigFromJson: qwen4_moe reads indexed_attention, derives cadence, parses output_gate_type, and allows optional PLE" {
+    const t = testing;
+    const json =
+        \\{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe",
+        \\ "image_token_id":248056,"video_token_id":248057,"vision_start_token_id":248053,"vision_end_token_id":248054,
+        \\ "text_config":{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":8,
+        \\ "layer_types":["linear_attention","linear_attention","linear_attention","indexed_attention",
+        \\                "linear_attention","linear_attention","linear_attention","indexed_attention"],
+        \\ "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\ "hc_count":4,"hc_lowrank":320,"ple_layer_ids":[2],"ple_embed_dim":2048,"ple_conv_kernel_size":4,
+        \\ "ngram_size":3,"heads_per_ngram":8,"ngram_vocab_size_base":20000000,"make_ngram_vocab_size_divisible_by":128,
+        \\ "indexer_n_heads":4,"indexer_kv_heads":1,"indexer_head_dim":256,"indexer_budget":2048,"indexer_compress_ratio":4,
+        \\ "linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,
+        \\ "num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\ "eos_token_id":248044,"vocab_size":248320,"rms_norm_eps":1e-6,"output_gate_type":"sigmoid",
+        \\ "rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25,"mrope_section":[11,11,10],"mrope_interleaved":true}},
+        \\ "quantization":{"group_size":64,"bits":4,"mode":"affine"}}
+    ;
+    const c = try parseConfigFromJson(t.allocator, json);
+    try t.expectEqualStrings("qwen4_moe", c.model_type);
+    try t.expect(arch_config.isOf(c, "qwen4"));
+    try t.expectEqual(@as(u32, 4), c.full_attention_interval);
+    try t.expect(c.isLinearLayer(0) and !c.isLinearLayer(3) and c.isLinearLayer(4) and !c.isLinearLayer(7));
+    try t.expectEqual(@as(u32, 2), c.attnCacheLayerCount());
+    try t.expectEqual(@as(u32, 256), c.indexer_head_dim);
+    try t.expectEqual(@as(i32, 1), c.ple_layer_idx);
+    try t.expect(c.kda_sigmoid_out_gate);
+
+    // Text-only qwen4_moe_text with omitted output_gate_type defaults to silu and allows empty/omitted ple_layer_ids.
+    const text_only =
+        \\{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":4,
+        \\ "layer_types":["linear_attention","linear_attention","linear_attention","indexed_attention"],
+        \\ "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\ "num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":512,
+        \\ "indexer_n_heads":4,"indexer_head_dim":256,"indexer_budget":2048,"indexer_compress_ratio":4,
+        \\ "ple_layer_ids":[],"vocab_size":248320}
+    ;
+    const c2 = try parseConfigFromJson(t.allocator, text_only);
+    try t.expectEqualStrings("qwen4_moe", c2.model_type);
+    try t.expectEqual(@as(u32, 4), c2.full_attention_interval);
+    try t.expectEqual(@as(i32, -1), c2.ple_layer_idx);
+    try t.expect(!c2.kda_sigmoid_out_gate);
+
+    // Explicit silu and invalid output_gate_type.
+    const explicit_silu =
+        \\{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":4,
+        \\ "layer_types":["linear_attention","linear_attention","linear_attention","indexed_attention"],
+        \\ "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\ "num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":512,
+        \\ "output_gate_type":"silu","vocab_size":248320}
+    ;
+    const c3 = try parseConfigFromJson(t.allocator, explicit_silu);
+    try t.expect(!c3.kda_sigmoid_out_gate);
+
+    const bad_gate =
+        \\{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":4,
+        \\ "layer_types":["linear_attention","linear_attention","linear_attention","indexed_attention"],
+        \\ "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\ "num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":512,
+        \\ "output_gate_type":"tanh","vocab_size":248320}
+    ;
+    try expectError(error.InvalidQwen4ConfigField, parseConfigFromJson(t.allocator, bad_gate));
+
+    // Non-periodic layer_types without full_attention_interval fails geometry validation.
+    const non_periodic =
+        \\{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":4,
+        \\ "layer_types":["indexed_attention","linear_attention","linear_attention","indexed_attention"],
+        \\ "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\ "num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":512,
+        \\ "vocab_size":248320}
+    ;
+    try expectError(error.InvalidQwen4Geometry, parseConfigFromJson(t.allocator, non_periodic));
 }

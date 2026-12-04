@@ -18,6 +18,16 @@ pub fn effortOffer(model_type: []const u8) ?*const effort.Offer {
     const tag = registry.ofModelType(model_type) orelse return null;
     switch (tag) {
         inline else => |t| {
+            if (@hasDecl(faceOf(t), "model_efforts")) {
+                inline for (faceOf(t).model_efforts) |entry| {
+                    if (std.mem.eql(u8, entry.model_type, model_type)) {
+                        const M = struct {
+                            const offer: effort.Offer = entry.offer;
+                        };
+                        return &M.offer;
+                    }
+                }
+            }
             if (!@hasDecl(faceOf(t), "effort")) return null;
             const S = struct {
                 const offer: effort.Offer = faceOf(t).effort;
@@ -37,6 +47,17 @@ pub fn tableSpec(comptime section: []const u8) ?*const effort.Spec {
                     const spec: effort.Spec = offer.table;
                 };
                 return &S.spec;
+            }
+        }
+        if (@hasDecl(faceOf(t), "model_efforts")) {
+            inline for (faceOf(t).model_efforts) |entry| {
+                const offer = entry.offer;
+                if (offer == .table and std.mem.eql(u8, offer.table.section, section)) {
+                    const M = struct {
+                        const spec: effort.Spec = offer.table;
+                    };
+                    return &M.spec;
+                }
             }
         }
     }
@@ -86,6 +107,7 @@ pub fn taskNames(model_type: []const u8) ?[]const []const u8 {
 /// of its chat face); null leaves the template and the fold to the caller. No arch's edit reaches another's template.
 /// The caller frees it.
 pub fn lateSystemTemplate(model_type: []const u8, allocator: std.mem.Allocator, tpl: []const u8) !?[]const u8 {
+    if (!editsLateSystem(model_type)) return null;
     const tag = registry.ofModelType(model_type) orelse return null;
     switch (tag) {
         inline else => |t| return if (@hasDecl(faceOf(t), "lateSystemTemplate")) faceOf(t).lateSystemTemplate(allocator, tpl) else null,
@@ -105,7 +127,10 @@ pub fn videoTemplate(model_type: []const u8, allocator: std.mem.Allocator, tpl: 
 pub fn editsLateSystem(model_type: []const u8) bool {
     const tag = registry.ofModelType(model_type) orelse return false;
     switch (tag) {
-        inline else => |t| return @hasDecl(faceOf(t), "lateSystemTemplate"),
+        inline else => |t| {
+            if (@hasDecl(faceOf(t), "editsLateSystemFor")) return faceOf(t).editsLateSystemFor(model_type);
+            return @hasDecl(faceOf(t), "lateSystemTemplate");
+        },
     }
 }
 

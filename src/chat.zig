@@ -523,6 +523,10 @@ pub const asks = struct {
     pub fn effort(f: *const Facts) bool {
         return f.reads("reasoning_effort");
     }
+    /// Qwen4's effort ladder: reads `reasoning_effort` with both 'xhigh' and 'off' (`xhigh | high | low | off`).
+    pub fn effortOffLadder(f: *const Facts) bool {
+        return f.reads("reasoning_effort") and f.hasLiteral("xhigh") and f.hasLiteral("off");
+    }
     /// Qwen3.8's effort ladder: the literal 'xhigh' among its accepted words.
     pub fn effortLadder(f: *const Facts) bool {
         return f.hasLiteral("xhigh");
@@ -2049,6 +2053,14 @@ fn ladderEffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
     return "xhigh";
 }
 
+fn offLadderEffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
+    if (!enable_thinking) return "off";
+    const e = effort orelse return "high";
+    if (std.mem.eql(u8, e, "low") or std.mem.eql(u8, e, "minimal")) return "low";
+    if (std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max")) return "xhigh";
+    return "high";
+}
+
 /// `effort` is the client's raw `reasoning_effort` string (null when the
 /// request didn't send one). The scale, ladder and word dialects each map it into their template; any other
 /// template keeps a fixed vocabulary.
@@ -2068,6 +2080,9 @@ fn templateSettings(allocator: std.mem.Allocator, chat_config: *const ChatConfig
     else if (scale_style)
         // V4.1 renders a numeric budget for every thinking turn, on its own ladder.
         scaleEffort(scaleEffortFor(effort))
+    else if (asks.effortOffLadder(facts))
+        // Qwen4's vocabulary (`xhigh|high|low|off`): `enable_thinking=false` requires `off`, and default thinking is `high`.
+        .{ .word = offLadderEffortFor(effort, enable_thinking) }
     else if (asks.effortLadder(facts))
         // Qwen3.8's vocabulary, keyed on the literal 'xhigh': every 3.8 template raises on OpenAI's "high".
         .{ .word = ladderEffortFor(effort, enable_thinking) }

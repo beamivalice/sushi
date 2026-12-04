@@ -577,7 +577,7 @@ pub fn buildIndex(allocator: std.mem.Allocator, entries: []const IndexEntry, tot
 }
 
 fn sidecarWanted(name: []const u8, kind: std.Io.File.Kind) bool {
-    if (kind != .file or name.len == 0 or name[0] == '.') return false;
+    if ((kind != .file and kind != .sym_link) or name.len == 0 or name[0] == '.') return false;
     const skip_suffix = [_][]const u8{ ".safetensors", ".bin", ".pt", ".pth", ".gguf", ".orig-262k" };
     for (skip_suffix) |suf| if (std.mem.endsWith(u8, name, suf)) return false;
     if (std.mem.eql(u8, name, "config.json") or std.mem.eql(u8, name, "model.safetensors.index.json")) return false;
@@ -590,15 +590,26 @@ pub fn copySidecars(allocator: std.mem.Allocator, io: std.Io, src_dir: std.Io.Di
         for (names.items) |n| allocator.free(n);
         names.deinit(allocator);
     }
+    var has_root_tokenizer = false;
     var it = src_dir.iterate();
     while (try it.next(io)) |entry| {
         if (sidecarWanted(entry.name, entry.kind)) {
+            if (std.mem.eql(u8, entry.name, "tokenizer.json")) has_root_tokenizer = true;
             try names.ensureUnusedCapacity(allocator, 1);
             names.appendAssumeCapacity(try allocator.dupe(u8, entry.name));
         }
     }
     for (names.items) |n| try src_dir.copyFile(n, out_dir, n, io, .{});
-    return names.items.len;
+    var copied = names.items.len;
+    if (!has_root_tokenizer) {
+        if (src_dir.copyFile("tokenizer-compat/tokenizer.json", out_dir, "tokenizer.json", io, .{})) |_| {
+            copied += 1;
+        } else |err| switch (err) {
+            error.FileNotFound, error.NotDir => {},
+            else => return err,
+        }
+    }
+    return copied;
 }
 
 pub const fixture = struct {
@@ -1043,4 +1054,31 @@ test "pack: openOutputDir refuses --resume on missing or empty dir without creat
     // Completed pack with config.json returns ResumePackComplete.
     try resumed.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
     try t.expectError(error.ResumePackComplete, openOutputDir(io, empty_p, true));
+}
+
+test "pack: copySidecars promotes tokenizer-compat/tokenizer.json when root tokenizer.json is absent" {
+    const t = std.testing;
+    const io = t.io;
+    var src = t.tmpDir(.{ .iterate = true });
+    defer src.cleanup();
+    var out = t.tmpDir(.{ .iterate = true });
+    defer out.cleanup();
+
+    try src.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"bos\":\"a\"}" });
+    try src.dir.createDirPath(io, "tokenizer-compat");
+    try src.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer.json", .data = "{\"compat\":true}" });
+
+    try t.expectEqual(@as(usize, 2), try copySidecars(t.allocator, io, src.dir, out.dir));
+    const got = try out.dir.readFileAlloc(io, "tokenizer.json", t.allocator, .limited(1024));
+    defer t.allocator.free(got);
+    try t.expectEqualStrings("{\"compat\":true}", got);
+
+    // When root tokenizer.json exists, it wins over tokenizer-compat/tokenizer.json.
+    var out2 = t.tmpDir(.{ .iterate = true });
+    defer out2.cleanup();
+    try src.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"root\":true}" });
+    try t.expectEqual(@as(usize, 2), try copySidecars(t.allocator, io, src.dir, out2.dir));
+    const got2 = try out2.dir.readFileAlloc(io, "tokenizer.json", t.allocator, .limited(1024));
+    defer t.allocator.free(got2);
+    try t.expectEqualStrings("{\"root\":true}", got2);
 }

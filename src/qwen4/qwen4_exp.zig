@@ -231,6 +231,21 @@ pub const NgramTable = struct {
     /// This table's share of `page_cache_claim`.
     claimed: u64 = 0,
 
+    pub fn empty() NgramTable {
+        return .{
+            .map = empty_ngram_map[0..],
+            .rows = 0,
+            .dim = 0,
+            .bits = 0,
+            .group_size = 0,
+            .w_off = 0,
+            .s_off = 0,
+            .b_off = 0,
+            .wcols = 0,
+            .scols = 0,
+        };
+    }
+
     pub fn open(path: []const u8) !NgramTable {
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         if (path.len >= pbuf.len) return error.NameTooLong;
@@ -422,7 +437,7 @@ pub const NgramTable = struct {
         self.pool = null;
         if (self.fd >= 0) _ = std.c.close(self.fd);
         self.fd = -1;
-        std.posix.munmap(self.map);
+        if (self.map.len > 0) std.posix.munmap(self.map);
     }
 
     /// Measure before `startWarm`, using disjoint rows and the wide gather's pool shape:

@@ -231,9 +231,16 @@ pub fn layerKinds(allocator: std.mem.Allocator, config_json: []const u8, layers:
     const out = try allocator.alloc(bool, layers);
     errdefer allocator.free(out);
     @memset(out, false);
-    const types = parsed.value.object.get("text_config").?.object.get("layer_types") orelse return out;
+    if (parsed.value != .object) return error.SourceConfigInvalid;
+    const text = if (parsed.value.object.get("text_config")) |tc| blk: {
+        if (tc != .object) return error.SourceConfigInvalid;
+        break :blk tc.object;
+    } else parsed.value.object;
+    const types = text.get("layer_types") orelse return out;
     if (types != .array or types.array.items.len < layers) return error.SourceConfigInvalid;
-    for (out, types.array.items[0..layers]) |*o, k| o.* = k == .string and std.mem.eql(u8, k.string, "full_attention");
+    for (out, types.array.items[0..layers]) |*o, k| {
+        o.* = k == .string and (std.mem.eql(u8, k.string, "full_attention") or std.mem.eql(u8, k.string, "indexed_attention"));
+    }
     return out;
 }
 
@@ -242,9 +249,10 @@ pub fn readGeometry(allocator: std.mem.Allocator, config_json: []const u8, src: 
     defer parsed.deinit();
     if (parsed.value != .object) return error.SourceConfigInvalid;
     const root = parsed.value.object;
-    const text_v = root.get("text_config") orelse return error.SourceConfigInvalid;
-    if (text_v != .object) return error.SourceConfigInvalid;
-    const text = text_v.object;
+    const text = if (root.get("text_config")) |tc| blk: {
+        if (tc != .object) return error.SourceConfigInvalid;
+        break :blk tc.object;
+    } else root;
     const mtp_layers: usize = if (text.get("mtp_num_hidden_layers")) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else 0) else 0;
     var key: [128]u8 = undefined;
     const has_mtp = mtp_layers > 0 and src.tensors.contains(try std.fmt.bufPrint(&key, "mtp.layers.0.mlp.experts.gate_up_proj", .{}));
