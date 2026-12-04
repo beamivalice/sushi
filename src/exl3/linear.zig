@@ -287,7 +287,7 @@ const empty_geo: Geo = .{ .in = 0, .out = 0, .n = 0 };
 /// the rows past the multi-row arm, a `force_arm` seam, a weight `geo` is empty for, a NAX launch after the NAX latch
 /// set (the shape-reading path then picks the SIMD arm). [rows, out] otherwise, as `linearWith`.
 pub fn linearGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, p: root.Proj, geo: *const Geo, dec: exl3.Decode, opts: Opts) !?mlx.mlx_array {
-    if (force_arm != null or opts.rows.exact != geo.key.exact or rows > project_rows.rowsMax(opts.rows) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
+    if (force_arm != null or opts.rows.exact != geo.key.exact or rows > project_rows.rowsMax(opts.rows)) return null;
     const r = geo.row(rows) orelse return null;
     if (r.g.nax and !kernels.gemmNaxOn()) return null;
     try dec.requireTable();
@@ -320,7 +320,7 @@ pub fn linearSharedWith(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: ex
 /// `linearSharedWith` for bf16 `x` [rows, in] whose `sh.geo` holds the launch; false, with nothing made, when it does not.
 pub fn linearSharedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, sh: Shared, dec: exl3.Decode, outs: []mlx.mlx_array, opts: Opts) !bool {
     const geo = sh.geo orelse return false;
-    if (opts.rows.exact != geo.key.exact or rows > project_rows.rowsMax(opts.rows) or mlx.mlx_array_dtype(x) != .bfloat16) return false;
+    if (opts.rows.exact != geo.key.exact or rows > project_rows.rowsMax(opts.rows)) return false;
     const r = geo.row(rows) orelse return false;
     if (r.g.nax and !kernels.gemmNaxOn()) return false;
     if (outs.len != sh.count) return error.BadExl3Shape;

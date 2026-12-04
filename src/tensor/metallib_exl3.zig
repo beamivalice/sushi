@@ -1056,7 +1056,7 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
         .{ .name = "s_svh", .dtype = .float16 },
     };
     const tr_outs = [_]Dtype{ .float16, .float16, .float32 };
-    const tr_args = [_]RuntimeTarg{
+    var tr_args = [_]RuntimeTarg{
         .{ .name = "NHW", .value = .{ .int = 44 } },
         .{ .name = "IDIM", .value = .{ .int = 2560 } },
         .{ .name = "ODIM", .value = .{ .int = 640 } },
@@ -1092,6 +1092,7 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
     var r_tr_simd: Resolved = .{};
     var r_tr_nax: Resolved = .{};
     try testing.expect(resolve("sushi_gated_fold_pair_mcg_w15_tr_simd_spec1_w15_n80_80", &tr_ins, &tr_outs, &tr_args, &r_tr_simd));
+    tr_args[28].value.int = 2; // NAX `_tr_` requires S_UNR=2 (metallib_exl3.zig:638).
     try testing.expect(resolve("sushi_gated_fold_pair_mcg_w15_tr_spec1_w15_n80_80", &tr_ins, &tr_outs, &tr_args, &r_tr_nax));
     try testing.expect(!std.mem.eql(u8, r_tr_simd.fnName(), r_tr_nax.fnName()));
     try testing.expect(std.mem.indexOf(u8, r_tr_simd.fnName(), "_tr_simd_") != null);
