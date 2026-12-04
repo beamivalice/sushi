@@ -17,6 +17,11 @@ hidden 2560, expert intermediate 640. Served STQ packs and the BF16 checkpoint d
 (`static_bill` + `bills.ledgerArch`, [On Sushi Cooler](#on-sushi-cooler)), with legacy `--qwen-mlx-engine` /
 `qwen_cooler: false` (cut in Sushi 2.0) and `--drafter` DFlash2 gaps falling back to MLX via `qwen4_cooler.coolerGap`.
 
+The same engine also serves `qwen4_moe` and `qwen4_moe_text` checkpoints. Their indexed-attention
+configuration can use a 256-dimensional indexer or the 128-dimensional variant. The loader derives the
+attention cadence from the layer types and accepts checkpoints with no PLE layers. When the tokenizer
+or chat template is missing from the checkpoint root, Sushi looks for that file in `tokenizer-compat/`.
+
 ## Code map
 
 | File | Role |
@@ -24,7 +29,7 @@ hidden 2560, expert intermediate 640. Served STQ packs and the BF16 checkpoint d
 | `src/qwen4/qwen4_forward.zig` / `qwen4_common.zig` / `qwen4_attn_kernels.zig` / `qwen4_attn.zig` / `qwen4_moe.zig` / `qwen4_mtp.zig` / `qwen4_plan_exec.zig` / `qwen4_plan.zig` / `qwen4_hc.zig` / `qwen4_qsa*.zig` | Flash-Next trunk coordinator (`forwardQwen4With`, decode/verify/batched rows) over strict acyclic leaves (enforced by `qwen4-forward-leaf-import` lint): diagnostics/standins/trace/closures/YaRN (`qwen4_common.zig`), QK-norm+RoPE Metal kernels & SDPA splits (`qwen4_attn_kernels.zig`), gated full attention & joined projections (`qwen4_attn.zig`), MTP/dense MoE & deferred streamed rollback (`qwen4_moe.zig`), plan execution handle (`qwen4_plan_exec.zig`, decoupling `qwen4_forward`/`qwen4_mtp` from `qwen4_plan.zig`), native MTP head & draft rerank (`qwen4_mtp.zig`), hyper-connections + PLE (`qwen4_hc.zig`), and the 4-tier acyclic QSA DAG (`qwen4_qsa_state` -> `qwen4_qsa_select` / `qwen4_qsa_gather` -> `qwen4_qsa_attn` -> `qwen4_qsa`, with cross-tier tests in `qwen4_qsa_test.zig`) |
 | `src/trunk.zig` / `src/trunk_ops.zig` / `src/trunk_moe.zig` / `src/trunk_kernels.zig` / `src/model_handle.zig` | shared `Trunk`, `ForwardCtx`, arch dispatch; EXL3 MoE = `moeExl3`; `KVCache` is in `src/kv_cache.zig`, the SSM cache in `src/ssm_cache.zig` |
 | `src/qwen4/qwen4_state.zig` | What Flash-Next keeps beside the trunk: `State` in `Trunk.arch_state.qwen4` (n-gram model, mixer, MTP head, QSA consts and pooled rope, GDN constants, compiled closures, persistent SSM group; loaded by `State.init`) and `Ctx` in `ForwardCtx.arch_ctx.qwen4` (M-RoPE table, QSA mask/blocks/arms, head entry, pending PLE rows, stream capture); the trunk ops shared code calls are `State` functions (`arch/arch_state.zig`) |
-| `src/qwen4/qwen4_exp.zig` | Host side: n-gram hash (splitmix multipliers, per-head primes, eos-segment shifts) + the mmapped `ngram_table.bin` row gather (2/3/4/5/6/8-bit or raw bf16) + `PrefetchPool`/`startWarm` |
+| `src/qwen4/qwen4_exp.zig` | Host side: n-gram hash (splitmix multipliers, per-head primes, eos-segment shifts) + the mmapped safetensors shard or `ngram_table.bin` row gather (2/3/4/5/6/8-bit or raw bf16) + `PrefetchPool`/`startWarm` |
 | `src/hc_prefill.zig` | Fused hyper-connection norm/mix prefill kernels (chunk width as a scalar INPUT, never a template) |
 | `src/trunk_stq.zig`, `src/exl3/trunk.zig` | Trunk projections stored as trellis banks: the loader (`load`, `trunk_stq`), the one-launch stacking (`fuse`, `sharedProject`) and the matmul (`exl3/trunk.zig`, re-exported by `trunk_stq`) |
 | `src/mtp.zig` | Shared MTP machinery (depth caps, cost profiles, draft rerank); the head itself is `Qwen4Mtp` in `qwen4_mtp.zig`, its G17 cost profiles and pack fingerprint in `qwen4_cost_profile.zig`, see [engine-mtp](engine-mtp.md) |
@@ -154,6 +159,7 @@ hidden 2560, expert intermediate 640. Served STQ packs and the BF16 checkpoint d
 
 ## The n-gram table (PLE)
 
+- The loader reads original BF16 n-gram tensors from indexed safetensors shards. Converted packs can also carry a separate `ngram_table.bin`.
 - `mx.quantize` packs DENSELY (element i at bit offset `i*bits`, straddling words at 3/5/6 bits; `dequantRow` tested
   at every width) or raw bf16 (bits-16 arm).
 - A random read into a cold 32 GB mmap is a serial SSD fault, so `gather` rides a `PrefetchPool`

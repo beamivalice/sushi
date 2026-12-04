@@ -1353,6 +1353,9 @@ test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --ma
 }
 
 test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and explicit --ctx-size across RAM tiers" {
+    // Model the 16-row GPU assumed by the tier sweep, independent of the test host.
+    const hw = @import("sushi_exl3").device.forceMatrix(true);
+    defer hw.end();
     const t = std.testing;
     const status = @import("../status.zig");
     const GiB: u64 = 1 << 30;

@@ -62,7 +62,7 @@ written the way each served pack stores it.
 | routed experts, one shard per layer (`layer-{L}.safetensors`) | EXL3 at `--experts-k`, MCG or MUL1, `--window` |
 | MTP head experts (`mtp-0.safetensors`) | the same rate and codebook as the routed experts |
 | Qwen trunk (`model-trunk-{N}.safetensors`) | MLX affine, 8 bits, group 64, under the served names (`language_model.model.*`, `language_model.mtp.*`, `language_model.lm_head`, `vision_tower.*`) |
-| Qwen n-gram table (`ngram_table.bin`) | the source's n-gram shards merged into one 4-bit group-32 table |
+| Qwen n-gram table | preserves original BF16 tensors in indexed safetensors shards when present. A trunk imported from a served pack retains its existing table format |
 | tokenizer, chat template, generation config, license, preprocessor configs | copied |
 | `model.safetensors.index.json`, `config.json` | written last; `config.json` is the source's plus `quantization`, `ngram_table` and `expert_quant` |
 
@@ -98,7 +98,7 @@ is A/2 pairs, so the default 64 runs 32 pairs, and `--pin-pass 128` runs the who
 PAIR1 pack made before this encoder.
 
 `--trunk-from` takes a served pack's trunk as stored instead of quantizing the source's: every shard of that pack with
-no routed-expert bank and its `ngram_table.bin` are cloned (under `--trunk gptq`, which rounds the trunk itself, its
+no routed-expert bank and any separate `ngram_table.bin` are cloned (under `--trunk gptq`, which rounds the trunk itself, its
 re-rounded `trunk-*` shards stay behind), a planned layer's router is reordered in place in the clone, and
 `config.json` starts from that pack's config with its `quantization` and `ngram_table` settings. The expert shards of the
 served pack are left behind. A pack this encoder wrote with a rate plan already stores its routers in group order, so it
@@ -486,7 +486,7 @@ without `--resume` `OutputNotEmpty`. The trunk banks are rounded only once every
 the trunk phase keeps the expert layers and rounds the trunk again.
 The config gains `expert_quant` and `trunk_quant` (each with `hessian`: `none`, `identity` or `capture`),
 `engram_tables: "bf16"`, `synthetic` and `pack_revision` (`synthetic-`, `identity-` or `capture-<12 hex>` of the encoder, the
-codes, the plan, the seed, the source's config and index, and a capture's head sum; the clones unstamped); every other shard
+codes, the plan, the seed, the source's config and index, and the head, trunk and routed inputs used from a capture). The clones carry no stamp. Every other shard
 carries `synthetic`, `hessian` and `pack_revision`. Tests: `hy4 convert` (`HY4_BF16_TINY` refused; `HY4_BF16_TINY_STQ`, the dumper's
 `--geometry stq` tiny, written each way and read back through its index: every census tensor in its form, the router in group
 order, synthetic banks at the source's RMS, identity-Hessian banks within 5% (trunk K6) and 10% (experts K4) of the source's
@@ -509,7 +509,7 @@ tower takes seconds of CPU. Tests: `hy4 vision affine8` (`HY4_STQ_TINY`) and `st
 
 `--model` a `step5_vl` checkpoint writes a `pair_major`-only STQ pack ([pack-format](pack-format.md#step5-stq)): routed experts (`layers 3..90`, skipping dense `0..2`, `91`) are written as `trellis_pm` PAIR1 (or SPEC1) rate groups from 3D `bf16_split` source banks (`moe.{gate,up,down}_proj.weight`), with `moe.gate.weight` and `moe.router_bias` rows permuted to match group order. Large trunk linears (`self_attn.{q,o}_proj`, dense `mlp.{gate,up,down}_proj`, `share_expert.{gate,up,down}_proj`) are SPEC1 `spec1-w15` banks at the trunk rate (default K6; pass `--trunk stq --trunk-k 4|5|6` to override — `--trunk stq` is required whenever `--trunk-k` is passed), while `lm_head` and `model.embed_tokens` stay at K6 (`trunk_quant.k` stamps the ceiling `6`). Smaller projections (`self_attn.{k,v}_proj`, `g_proj`, `moe.gate`), all DSA `sparse_indexer_*` tensors, `ssmax_s`, off-grid trunk linears, and all norms stay BF16/F32 as stored. When MTP-3 layers (`92..94`) are present, each layer is written into its own `model-mtp-LL.safetensors` shard (`eh_proj`, `self_attn.{q,o}_proj`, and `mlp.{gate,up,down}_proj` at `trunk_rate`, untied `shared_head.output` at `head_rate` K6, and `k/v/g_proj` + norms kept BF16/F32; Step-5 refuses `--drafter-k` with `DrafterKUnsupported`).
 
-Code sources are selected with exactly one of `--capture <calib dir>` (reading `calib/{mlp-in-LL.{bf16,f32},route-LL.u16,trunk-LL.safetensors,trunk-head.safetensors}` from `sushi kld capture --layer-major`, verifying the capture manifest's source hashes, enforcing `MLX_ENABLE_TF32=0` for expert Hessian recomputation, and using Step-5's post-SiLU clamped SwiGLU `limit = 7` for routed `down_proj` Hessians), `--identity-hessian`, or `--synthetic-codes`. `--resume` validates every existing shard's `pack_revision`, `tile_order`, and file size against `data_offsets` up front, refuses an empty or missing `--out` (`ResumeNothingToResume`), and resumes from the remaining shards (with `F_FULLFSYNC` before publish); `SUSHI_ENCODER_STEP5_LAYERS=<L,...>` encodes a layer subset for timing runs. Tests: `step5 convert` (`STEP5_BF16_TINY_STQ`) and `./tests/test_step5_pack_recipe.sh`.
+Code sources are selected with exactly one of `--capture <calib dir>` (reading `calib/{mlp-in-LL.{bf16,f32},route-LL.u16,trunk-LL.safetensors,trunk-head.safetensors}` from `sushi kld capture --layer-major`, verifying the capture manifest's source hashes, enforcing `MLX_ENABLE_TF32=0` for expert Hessian recomputation, and using Step-5's post-SiLU clamped SwiGLU `limit = 7` for routed `down_proj` Hessians), `--identity-hessian`, or `--synthetic-codes`. The capture revision covers the head sum, per-layer trunk sums, and routed activation and route files used by the conversion. `--resume` validates every existing shard's `pack_revision`, `tile_order`, and file size against `data_offsets` up front, refuses an empty or missing `--out` (`ResumeNothingToResume`), and resumes from the remaining shards (with `F_FULLFSYNC` before publish); `SUSHI_ENCODER_STEP5_LAYERS=<L,...>` encodes a layer subset for timing runs. Tests: `step5 convert` (`STEP5_BF16_TINY_STQ`) and `./tests/test_step5_pack_recipe.sh`.
 
 ## Generic tensor quantization (`sushi convert stq`)
 

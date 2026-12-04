@@ -4,6 +4,15 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
+## Unreleased
+
+- STQ conversion supports per-tensor recipes and sharded Hessians. Encoder resume checks include per-layer calibration inputs on Hy4 and Step-5.
+
+- Sushi loads Qwen4 MoE checkpoints with optional PLE, indexed attention, and tokenizer files under `tokenizer-compat/`. The Qwen encoder preserves original BF16 n-gram shards.
+
+- Qwen looped reasoning uses a compatible decode path even when batched GDN is available.
+- The API and Web UI offer looped reasoning only for models using Sushi Cooler.
+
 ## v1.9.0 — Cooler-Native Looped Reasoning, 32-Row NAX Decode, STQ Tensor Quantizer & 5x Faster Test Suite (2026-12-03)
 
 - **Cooler-native Looped Reasoning (experimental) on DeepSeek-V4.1 & Qwen3.8-Flash-Next**: adds test-time recurrent depth across CLI, Web UI, and baked `loop/` pack weights with fused precompiled Metal kernels, LoopCD-Hidden contrastive decoding, prefix-cache key salting, DSpark/MTP speculative verify rollback, bit-exact `T=1` parity with Stock, and 0 late PSO / 0 PlanEscape across all 10 verified M5 Ultra A/B arms.
