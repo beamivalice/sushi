@@ -68,7 +68,16 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8) Error!Served {
 pub fn read(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !Served {
     const text = try dir.readFileAlloc(io, "config.json", allocator, .limited(16 << 20));
     defer allocator.free(text);
-    return parse(allocator, text);
+    var served = try parse(allocator, text);
+    if (served.ngram == null) {
+        if (dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 << 20))) |idx| {
+            defer allocator.free(idx);
+            if (std.mem.indexOf(u8, idx, ".ple.ple_embedding.ngram_embedding.shard_") != null) {
+                served.ngram = .{ .bits = 16, .group = 0, .in_safetensors = true };
+            }
+        } else |_| {}
+    }
+    return served;
 }
 
 /// A rate-grouped bank's tensor name: `...switch_mlp.<proj>.g<N>.<part>`.

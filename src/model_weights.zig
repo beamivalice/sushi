@@ -154,6 +154,7 @@ pub fn resolveWeightPrefix(config: *ModelConfig, weights: *const Weights) void {
 
 pub fn streamingWeightKey(layout: expert_quant.Layout, buf: []u8, key: []const u8) ?[]const u8 {
     if (expert_quant.isRoutedExpertKey(layout, key)) return null;
+    if (std.mem.indexOf(u8, key, ".ple.ple_embedding.ngram_embedding.shard_") != null) return null;
     if (layout == .mxfp4_split or layout == .mxfp4_individual) {
         if (std.mem.startsWith(u8, key, "mtp.") or std.mem.startsWith(u8, key, "model.mtp.")) return null;
         return key;
@@ -263,6 +264,7 @@ pub fn classifyWeightKey(
     streaming: ?StreamingLoad,
 ) ClassifiedKey {
     if (std.mem.eql(u8, key_raw, "__metadata__")) return .{ .role = .skipped };
+    if (std.mem.indexOf(u8, key_raw, ".ple.ple_embedding.ngram_embedding.shard_") != null) return .{ .role = .skipped };
     const canonical = if (streaming) |load|
         streamedResidentKey(load, key_buf, key_raw) orelse return .{ .role = .skipped }
     else
