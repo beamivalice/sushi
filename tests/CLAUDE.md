@@ -41,6 +41,7 @@ Existing tools:
 | Command | Purpose |
 |---|---|
 | `zig build test` | Zig unit tests |
+| `tests/test_cache_rdma_verbs.sh` | Hermetic macOS host test. A fake verbs provider checks the cache shim’s UC request and credit frames, queue depth, partial chunks, QP reuse, cancellation, packet loss and resource cleanup. |
 | `tests/test_pad_run_replay.py` | Tier live, boot api. Optional `SUSHI_PAD_REPLAY_REQUEST` local fixture: warm once, then two three-client waves; checks complete SSE and absence of pad-run stops with batch and cache engagement. Saves summary metadata without request payloads; skips when the fixture or required paths are unavailable. |
 | `tests/test_completion_ids.py` | Tier live, boot api; SKIPs on a pass that cannot batch (DeepSeek): four concurrent clients, two bursts per API shape: chat (plain/tools), legacy completions and Anthropic messages, mixed streaming/non-streaming, nonce-prefixed prompts. Response IDs are distinct across requests and stable within each OpenAI SSE stream; tool replies are counted when emitted, never required by checkpoint choice. Evidence goes to the run dir (`--output` overrides). Hermetic counterparts: repeated/backwards-clock unit regression and concurrent one-millisecond format-corpus invariant. |
 | `tests/test_request_defaults.py` | live, boot=knobs (shared pass, Qwen). On the knobs boot (`--think medium`): chat, Anthropic and Responses inherit the 8192-token default, explicit one-token budgets close thinking, and chat/legacy repetition-penalty aliases preserve canonical output and precedence. |
