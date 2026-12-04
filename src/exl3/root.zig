@@ -34,7 +34,13 @@ pub const synth = @import("synth.zig");
 
 /// One projection's bank, expert e on axis 0: `trellis` U16 [E, in/16, out/16, n],
 /// `suh` F16 [E, in], `svh` F16 [E, out].
-pub const Proj = struct { trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array };
+pub const Proj = struct {
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    /// The full trellis stays resident. The output scale handle covers just these columns.
+    columns: ?kernels.TileView = null,
+};
 pub const group_layout = @import("layout.zig");
 pub const GroupLayout = group_layout.Layout;
 pub const rate_groups = @import("rate_groups.zig");

@@ -116,6 +116,7 @@ pub const Stq = struct {
     geo: ?*const exl3.linear.Geo = null,
 
     pub fn outDim(self: Stq) usize {
+        if (self.p.columns) |tiles| return @as(usize, @intCast(tiles.ot)) * 16;
         return dim(self.p.trellis, 2) * 16;
     }
 

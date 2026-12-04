@@ -206,6 +206,30 @@ const ROWS_HEAD: []const u8 =
 /// H128 + svh; otherwise each k split stores f32 partials that `ROWS_FINISH_SOURCE` sums.
 pub const ROWS_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_BODY, "PREP_SLOT", src_f16.LANE_ORDER_SLOT);
 
+pub const COLUMN_ADDRESS = "const uint OT = uint(OT_STRIDE);\ntrellis += size_t(OT_LO) * N;";
+
+fn columnKernel(comptime nax: bool, comptime thru: bool) !mlx.mlx_fast_metal_kernel {
+    const body = if (nax) (if (thru) ROWS_NAX_THRU_SOURCE else ROWS_NAX_SOURCE) else (if (thru) ROWS_THRU_SOURCE else ROWS_SOURCE);
+    const name = "sushi_exl3_rows" ++ (if (nax) "_nax" else "") ++ (if (thru) "_thru" else "") ++ "_columns";
+    const Cache = struct {
+        var slots: kernel_src.KernelSlots = kernel_src.no_kernels;
+    };
+    return kernel_src.codebookKernelWith(&Cache.slots, name, &ROWS_INS, &.{"y"}, src_f16.metalReplaceFound(body, "constexpr uint OT = uint(ODIM) / TILE;", COLUMN_ADDRESS), if (nax) ROWS_NAX_FRAGS else ROWS_HELPERS);
+}
+
+pub fn projectColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, tiles: kernels.TileView, mode: Mode) !mlx.mlx_array {
+    const ts = mlx.getShape(trellis);
+    const sh = mlx.getShape(x);
+    if (ts.len != 4 or sh.len != 2 or ts[0] != 1 or !tiles.fits(ts[1], ts[2]) or tiles.it_lo != 0 or tiles.it != ts[1] or
+        sh[1] != tiles.it * 16 or mlx.mlx_array_size(svh) != @as(usize, @intCast(tiles.ot)) * 16) return error.BadExl3Shape;
+    const out = tiles.ot * 16;
+    const g = rowsGeometry(sh[1], out, sh[0], 1, ts[3], mode);
+    if (sh[0] < 1 or sh[0] > (if (g.nax) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX)) return error.BadExl3Shape;
+    const l: RowsLaunch = .{ .in_dim = sh[1], .out_dim = out, .rows = sh[0], .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = if (mode.thru_bf16) .float32 else mlx.mlx_array_dtype(x), .thru = mode.thru_bf16, .ot_stride = ts[2], .ot_lo = tiles.ot_lo };
+    const kernel = if (g.nax) (if (l.thru) try columnKernel(true, true) else try columnKernel(true, false)) else (if (l.thru) try columnKernel(false, true) else try columnKernel(false, false));
+    return launchRows(s, x, trellis, suh, svh, l, g, kernel, null, null);
+}
+
 /// The k walk of a chunk: each k-tile's weights decode once, into registers, and every row multiplies them. A row
 /// loop runs at most `ROWS_LOOP_MAX` rows: Metal compiles a longer one 2 to 3x slower (the sums leave registers).
 const ROWS_LOOP_MAX: usize = 4;
@@ -781,7 +805,7 @@ const NaxSplit = policy.NaxSplit;
 /// row of `xodim` columns a bank, finished to `xdt`. `xsplit` 0: plain rows.
 pub const Pending = struct { xsplit: c_int = 0, xodim: c_int = 0, xdt: mlx.mlx_dtype = .float32 };
 
-const RowsKey = struct { in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: u32, out_dt: mlx.mlx_dtype, bounds: [3]c_int, geom: RowsGeom, pend: Pending = .{}, thru: bool = false };
+const RowsKey = struct { in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: u32, out_dt: mlx.mlx_dtype, bounds: [3]c_int, geom: RowsGeom, pend: Pending = .{}, thru: bool = false, ot_stride: c_int = 0, ot_lo: c_int = 0 };
 
 const RowsFinishKey = struct { out_dim: c_int, rows: c_int, groups: c_int, nsplit: c_int, out_dt: mlx.mlx_dtype, bounds: [3]c_int, thru: bool = false };
 
@@ -1601,7 +1625,7 @@ fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array
 
 /// What one multi-row launch reads off its operands: their shapes, the rate and `x`'s dtype.
 /// `thru`: f32 rows read through bf16 and outputs stored f32 as their bf16 rounding (`Mode.thru_bf16`; `out_dt` f32).
-pub const RowsLaunch = struct { in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: u32, out_dt: mlx.mlx_dtype, thru: bool = false };
+pub const RowsLaunch = struct { in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: u32, out_dt: mlx.mlx_dtype, thru: bool = false, ot_stride: c_int = 0, ot_lo: c_int = 0 };
 
 /// The configs of a launch, kept for good so a call looks neither up: the kernel's and, when its k split needs a
 /// finish, the finish kernel's.
@@ -1632,6 +1656,10 @@ fn buildRowsCfg(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, pend: Pending, tmp
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     const sgs = g.tgrp * g.kph;
     const out_shape = [_]c_int{ l.groups * if (fold) l.rows else l.rows * g.nsplit, l.out_dim };
+    if (l.ot_stride != 0) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "OT_STRIDE", l.ot_stride));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "OT_LO", l.ot_lo));
+    }
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 2, if (fold) l.out_dt else .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", if (l.thru) .bfloat16 else l.out_dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @divExact(@divExact(l.out_dim, 16), 2 * g.tgrp) * sgs * 32, g.nsplit, l.groups));
@@ -1657,8 +1685,8 @@ fn buildRowsCfg(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, pend: Pending, tmp
 pub fn launchRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int, pin: ?PinnedCfg) !mlx.mlx_array {
     const fold = rowsFolds(g);
     const bounds = seg_bounds orelse @as([3]c_int, @splat(l.out_dim));
-    if (dyn_rows and g.nax and !l.thru) return launchRowsDyn(s, x, trellis, suh, svh, l, g, bounds);
-    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
+    if (dyn_rows and g.nax and !l.thru and l.ot_stride == 0) return launchRowsDyn(s, x, trellis, suh, svh, l, g, bounds);
+    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru, .ot_stride = l.ot_stride, .ot_lo = l.ot_lo };
     const cfg = if (pin) |p| p.cfg else rows_cfgs.get(key) orelse blk: {
         const c = try buildRowsCfg(l, g, bounds, .{}, null);
         rows_cfgs.put(key, c);

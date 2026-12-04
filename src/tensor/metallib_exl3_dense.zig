@@ -253,7 +253,37 @@ const rows_cnt_pair_ins = [_]InputSlot{
     common.inSlot("svh2", common.fix(.float16)),
 };
 
-pub const rows_simd_specs = [_]KernelSpec{
+fn columnRowsSpec(comptime original: KernelSpec, comptime suffix: []const u8) KernelSpec {
+    const cut = original.name.len - suffix.len;
+    var s = original;
+    s.name = original.name[0..cut] ++ "_columns" ++ suffix;
+    s.params = original.params ++ &[_]custom.ParamSpec{ common.fcInt("OT_STRIDE"), common.fcInt("OT_LO") };
+    s.source_fn = custom.codegenFn(struct {
+        fn source(a: std.mem.Allocator, arg: usize) ![]const u8 {
+            const body = try original.source_fn.?(a, arg);
+            return common.replaceOnceAlloc(a, body, "const uint OT = uint(ODIM) / TILE;", project_rows.COLUMN_ADDRESS);
+        }
+    }.source);
+    return s;
+}
+
+fn columnRowsSpecs(comptime list: []const KernelSpec, comptime base: []const u8) [3]KernelSpec {
+    var result: [3]KernelSpec = undefined;
+    var n = 0;
+    for (list) |s| {
+        if (std.mem.eql(u8, s.name, base ++ "_scalar") or std.mem.eql(u8, s.name, base ++ "_thru_scalar")) {
+            result[n] = columnRowsSpec(s, "_scalar");
+        } else if (std.mem.eql(u8, s.name, base ++ "_pair1")) {
+            result[n] = columnRowsSpec(s, "_pair1");
+        } else continue;
+        n += 1;
+    }
+    if (n != result.len) @compileError("missing EXL3 projection kernel");
+    return result;
+}
+
+pub const rows_simd_specs = rows_simd_base ++ columnRowsSpecs(&rows_simd_base, "sushi_exl3_rows");
+const rows_simd_base = [_]KernelSpec{
     .{
         .name = "sushi_exl3_rows_scalar",
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
@@ -508,7 +538,8 @@ fn rowsNaxCountedFilter(vals: []const CtVal) bool {
     return unr == 2;
 }
 
-pub const rows_nax_specs = [_]KernelSpec{
+pub const rows_nax_specs = rows_nax_base ++ columnRowsSpecs(&rows_nax_base, "sushi_exl3_rows_nax");
+const rows_nax_base = [_]KernelSpec{
     .{
         .name = "sushi_exl3_rows_nax_scalar",
         .nax = true,

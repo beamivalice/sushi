@@ -137,8 +137,14 @@ pub fn denseOrderMatches(rows: c_int, in: c_int, out: c_int) bool {
 
 /// `inner`'s bytes by another road: the bank decoded to f16 once, then MLX's GEMM. Only where `denseOrderMatches`.
 pub fn innerDense(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array) !mlx.mlx_array {
+    const ts = mlx.getShape(trellis);
+    if (ts.len != 4) return error.BadExl3Shape;
+    return innerDenseColumns(s, x, trellis, 0, ts[2]);
+}
+
+pub fn innerDenseColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, ot_lo: c_int, ot: c_int) !mlx.mlx_array {
     decoded_calls += 1;
-    const w = try decodeDense(s, trellis);
+    const w = try decodeDenseColumns(s, trellis, ot_lo, ot);
     defer _ = mlx.mlx_array_free(w);
     var wt = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(wt);
