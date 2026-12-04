@@ -1177,7 +1177,7 @@ test "qsa packed gather: prefill widths read the packed cache as precisely as th
             qwen4_qsa_gather.qsa_nax_override = nax;
             const old = (try gatherQsa256(s, q, view.k, view.v, scale, blocks, ratio)) orelse return error.GatherDeclined;
             defer _ = mlx.mlx_array_free(old);
-            try std.testing.expectEqual(nax and c.kb == 512, qwen4_qsa_gather.qsa_gather_used_nax);
+            try std.testing.expectEqual(nax, qwen4_qsa_gather.qsa_gather_used_nax);
             const got = (try gatherQsa256Packed(s, q, view, scale, blocks, ratio)) orelse return error.PackedGatherDeclined;
             defer _ = mlx.mlx_array_free(got);
             try std.testing.expectEqual(nax, qwen4_qsa_gather.qsa_gather_used_nax);

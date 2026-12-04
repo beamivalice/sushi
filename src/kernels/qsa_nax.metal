@@ -149,12 +149,12 @@ const short qid = lane >> 2;
 const short fm = (qid & 4) | ((lane >> 1) & 3);
 const short fn = ((qid & 2) | (lane & 1)) * 4;
 
-const int qL = q_shape[2], kL = k_shape[2];
+const int qL = q_shape[2], kL = k_shape[2], KB = blocks_shape[2];
 const int bb = int(threadgroup_position_in_grid.z);
 const float scale2 = scl[0] * 1.44269504089f;
 const int p = kL - qL + tq;
 const int complete = (p + 1) >> 2;
-const int nsel = min(TOPK, complete);
+const int nsel = min(KB, complete);
 const int ntail = p + 1 - (complete << 2);
 const int U = nsel + (ntail > 0 ? 1 : 0);
 const int nsteps = (U + SB - 1) / SB;
