@@ -1138,9 +1138,11 @@ SSD tier (`spec.safetensors`). An adopted spec cache has ONE owner at a time (`r
   past the last segment, and an heir that links the donor's history (`linkInheritedQsa`) links its segments too. It
   used to be rewritten whole per commit: 80-100 MB a Qwen turn at 100k-130k tokens.
 - **A prefill write-through lends the live QSA history to its newest point** (`writeThroughHybrid`'s `live_ssm`,
-  `handoffQsaHistoryToLatest`, dropped after the write): a prefill point carries no bank, and the history then stayed
-  at the record's donor while its points ran past it, so every restore from them failed `DiskCacheQsaHistoryGap` and
-  prefilled cold (a 315,747-token prompt over a 108,285-row history).
+  `lendQsaHistoryToLatest`, dropped before `writeThroughHybrid` returns, followed by `mlx.engine.trim()` on Cooler
+  streams): because staging copies bytes synchronously and drops the borrowed view immediately, `.lend` views the live
+  pooled bank zero-copy regardless of reserved capacity slack instead of allocating an unbilled full-history copy per
+  write-through chunk. A prefill point carries no bank of its own, so without lending, the history stayed at the
+  record's donor while its points ran past it, failing later restores with `DiskCacheQsaHistoryGap`.
 
 ## GLM-5.3 (`glm5_next`)
 

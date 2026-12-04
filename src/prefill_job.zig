@@ -741,7 +741,9 @@ pub const PrefillJob = struct {
             if (self.mtp_active) arch_state.markHeadCheckpointLogged(xfm, abs_end_for_cp2 -| self.mtp_position_base);
             // Thin the interior, never the oldest (#330): drop-oldest survivors covered only
             // the last `max * stride` tokens and left no affordable trim point.
+            const before_thin = self.ssm_checkpoints.items.len;
             prefill_plan.thinHeldCheckpoints(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin);
+            if (self.ssm_checkpoints.items.len < before_thin and mlx.engine.isStream(xfm.outStream())) mlx.engine.trim();
         }
 
         if (self.vision_chunked) {
@@ -827,7 +829,9 @@ pub const PrefillJob = struct {
                     self.mtp_cache.?.activate();
                 }
                 if (self.mtp_active) arch_state.markHeadCheckpointLogged(xfm, final_abs -| self.mtp_position_base);
+                const before_thin = self.ssm_checkpoints.items.len;
                 prefill_plan.thinHeldCheckpoints(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin);
+                if (self.ssm_checkpoints.items.len < before_thin and mlx.engine.isStream(xfm.outStream())) mlx.engine.trim();
             }
         }
     }
@@ -1495,7 +1499,7 @@ test "PrefillJob.init frees unadopted restored DFlash context on early error or 
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const s = mlx.gpuStream();
-    const tag: registry.Tag = @enumFromInt(0);
+    const tag: registry.Tag = @fromBackingInt(@intCast(0));
     const model_type = registry.Mod(tag).model_types[0];
     var xfm = @import("test_support.zig").testTrunk(model_type);
     xfm.arch = tag;
@@ -1630,7 +1634,7 @@ test "PrefillJob transitions to .failed on error in step and allows idempotent d
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const s = mlx.gpuStream();
-    const tag: registry.Tag = @enumFromInt(0);
+    const tag: registry.Tag = @fromBackingInt(@intCast(0));
     const model_type = registry.Mod(tag).model_types[0];
     var xfm = @import("test_support.zig").testTrunk(model_type);
     xfm.arch = tag;

@@ -682,13 +682,19 @@ pub fn QueueOpsFor(comptime Deps: type) type {
         /// (reused by no later request, and the admission bill never counts it back): return it.
         pub fn deinitSlotsReturningPool(slots: []const *Slot) void {
             var returns_pool = false;
+            var returns_engine_pool = false;
             for (slots) |s| {
                 const turn = arch_handle.turnFor(s.model.handle, s.model.config);
                 defer turn.end();
                 // A model on the engine's stream returns nothing to MLX's pool.
-                if (s.model.config) |c| returns_pool = returns_pool or (c.reservesKvCapacity() and !mlx.engine.active);
+                if (mlx.engine.active) {
+                    returns_engine_pool = true;
+                } else if (s.model.config) |c| {
+                    returns_pool = returns_pool or c.reservesKvCapacity();
+                }
                 s.deinit();
             }
+            if (returns_engine_pool) mlx.engine.trim();
             if (!returns_pool) return;
             const turn = mlx.engine.turnTo(false);
             defer turn.end();

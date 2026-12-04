@@ -614,12 +614,13 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
         }
     }
     if (latched == null) mlx.settleHandled("[disk-cache] a finished request's flush");
-    // Return this turn's transients to the OS. The per-`CACHE_CLEAR_INTERVAL`
-    // clear inside `Generator.advanceStep` can't cover the tail of a turn, and
-    // MLX parks freed buffers in a size-keyed pool rather than releasing them —
-    // so without this a short turn hands everything it stranded to the next one
-    // and the process footprint ratchets across a session (issue #110).
-    _ = mlx.mlx_clear_cache();
+    // Return this turn's transients to the OS (Cooler pool on engine streams, MLX cache otherwise)
+    // so freed flush/spill buffers never ratchet process Metal footprint across turns.
+    if (stream_opt) |s| {
+        if (mlx.engine.isStream(s)) mlx.engine.trim() else _ = mlx.mlx_clear_cache();
+    } else {
+        _ = mlx.mlx_clear_cache();
+    }
 }
 
 /// One `[disk-cache] usage` line per finished turn, from the finishing model's own tier.
@@ -1385,19 +1386,7 @@ test "a finished slot's stop token is its generator's: a stop a round recorded o
     model.tokenizer = null;
     var eos = [_]u32{248046};
 
-    var gen: Generator = undefined;
-    gen.xfm = &xfm;
-    gen.prompt_ids_owned = &.{};
-    gen.generated_ids = .empty;
-    gen.drafter_on = false;
-    gen.mtp = null;
-    gen.dflash = null;
-    gen.mtp_attempted = 0;
-    gen.mtp_lookup = .{};
-    gen.dflash_state = .{};
-    gen.eos_token_ids = &eos;
-    gen.stop_token = null;
-    gen.pending = null;
+    var gen = Generator.initForTest(&xfm, undefined, &eos, testing.io);
 
     var slot = Slot.initForTest(testing.io, testing.allocator, &model);
     slot.bindCtxForTest();
@@ -1488,4 +1477,54 @@ test "outcome: normal finish or errored complete detaches without setting cancel
     try testing.expectEqual(scheduler_mod.CancelReason.stop_sequence, stopped.cancelReason());
     recordStubCleanup(&m, &stopped);
     try expectOutcomes(&m, 2, 0, 1, 0);
+}
+
+test "finishSlot trims Cooler pool free list on engine stream" {
+    try mlx.requireGpu();
+    const trunk = @import("trunk.zig");
+    const cooler_side = @import("cooler_side.zig");
+    const mlx_pages = @import("mlx_pages.zig");
+
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var xfm: trunk.Trunk = undefined;
+    xfm.s = s;
+    xfm.config = .{};
+    cooler_side.forTest(&xfm.config, true);
+
+    var sch = Scheduler.initForTest(testing.io, testing.allocator);
+    var model: LoadedModel = undefined;
+    model.id = "test-cooler-finish-trim";
+    model.path = "";
+    model.config = &xfm.config;
+    model.handle = arch_handle.fixtureHandle(&xfm);
+    model.tokenizer = null;
+    model.prefix_cache = null;
+
+    var slot = Slot.initForTest(testing.io, testing.allocator, &model);
+    slot.bindCtxForTest();
+    slot.model = &model;
+    slot.ledger = null;
+    slot.request = null;
+    slot.completion_tokens = 4;
+
+    // Park a freed Cooler buffer in `pool.free` as a post-finish flush/spill would.
+    mlx.engine.close();
+    mlx.engine.trim();
+    {
+        var tmp_buf = try mlx_pages.inPlaceBuffer(&.{ 1, 256, 128 }, .bfloat16, s);
+        try mlx.check(mlx.mlx_array_eval(tmp_buf.array));
+        tmp_buf.deinit();
+    }
+    try testing.expect(mlx.engine.poolFree() > 0);
+
+    finishSlot(&sch, &slot, "stop");
+    try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
 }

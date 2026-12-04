@@ -304,6 +304,7 @@ pub fn qwen4MtpReset(self: *Trunk) !void {
     trunk_mod.ssm_cache.ssmFreeFixed(&m.entry);
     ssmFreeQsaState(&m.entry);
     m.qsa_marks.deinit();
+    if (mlx.engine.isStream(self.s)) mlx.engine.trim();
     m.seq_offset = 0;
     m.pos_base = -1;
     if (self.arch_state.qwen4.plans != null) {

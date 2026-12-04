@@ -2500,7 +2500,14 @@ pub fn commitQsaHistoryToLatest(cps: []SSMCheckpoint, live: []const SSMCacheEntr
     return attachQsaHistoryToLatestMode(cps, live, s, .keep);
 }
 
-pub const QsaAttachMode = enum { copy, share, keep };
+/// Transient write-through borrow: view the live QSA pooled bank sliced to the checkpoint's
+/// position with no slack materialization. Caller must drop the borrowed history before returning
+/// so the live capacity buffer is never pinned past the synchronous staging call.
+pub fn lendQsaHistoryToLatest(cps: []SSMCheckpoint, live: []const SSMCacheEntry, s: mlx.mlx_stream) !void {
+    return attachQsaHistoryToLatestMode(cps, live, s, .lend);
+}
+
+pub const QsaAttachMode = enum { copy, share, keep, lend };
 
 /// Does sharing `buf_rows` rows of capacity for a `keep`-row snap pin more slack than `QSA_HANDOFF_MAX_SLACK_ROWS`?
 pub fn qsaHandoffExceedsSlack(buf_rows: c_int, keep: c_int) bool {
@@ -2543,6 +2550,7 @@ fn attachQsaHistoryToLatestMode(cps: []SSMCheckpoint, live: []const SSMCacheEntr
             .copy => true,
             .share => qsaHandoffMustMaterialize(src, keep) or src_acc.pooled_buf.array.ctx == null,
             .keep => qsaPooledBufferHoldsPast(src, keep) or src_acc.pooled_buf.array.ctx == null,
+            .lend => false,
         };
         if (src.qsa_pooled.ctx != null) {
             if (dst.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(dst.qsa_pooled);
@@ -2723,19 +2731,27 @@ pub fn applyQsaHistoryAt(entries: []SSMCacheEntry, src_cp: *const SSMCheckpoint,
         if (src.qsa_pooled.ctx != null) {
             const ps = mlx.getShape(src.qsa_pooled);
             const need_blocks = @divTrunc(keep, ratio);
-            if (ps.len < 2 or ps[1] < need_blocks) return error.QsaHistoryGap;
+            if (ps.len < 3 or ps[1] < need_blocks) return error.QsaHistoryGap;
             if (stacked_passes > 1) {
-                var p0 = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(p0);
-                try mlx.check(mlx.mlx_slice(&p0, src.qsa_pooled, &.{ 0, 0, 0 }, 3, &.{ 1, ps[1], ps[2] }, 3, &.{ 1, 1, 1 }, 3, s));
-                dst.qsa_pooled = try materializedOwnedCopy(s, p0);
-            } else if (materialize) {
-                dst.qsa_pooled = try materializedOwnedCopy(s, src.qsa_pooled);
+                if (need_blocks > 0) {
+                    var p0 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(p0);
+                    try mlx.check(mlx.mlx_slice(&p0, src.qsa_pooled, &.{ 0, 0, 0 }, 3, &.{ 1, need_blocks, ps[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+                    dst.qsa_pooled = try materializedOwnedCopy(s, p0);
+                } else {
+                    dst.qsa_pooled = .{ .ctx = null };
+                }
             } else {
+                // Cut to `keep` before materializing so a longer source bank is never copied twice.
                 dst.qsa_pooled = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_array_set(&dst.qsa_pooled, src.qsa_pooled));
+                try truncatePooled(&dst.qsa_pooled, keep, ratio, s, false);
+                if (materialize and dst.qsa_pooled.ctx != null) {
+                    const owned_copy = try materializedOwnedCopy(s, dst.qsa_pooled);
+                    _ = mlx.mlx_array_free(dst.qsa_pooled);
+                    dst.qsa_pooled = owned_copy;
+                }
             }
-            try truncatePooled(&dst.qsa_pooled, keep, ratio, s, materialize or stacked_passes > 1);
         }
         const from_src = blk: {
             if (stacked_passes > 1 and src.aux_state.ctx != null) {
@@ -4973,4 +4989,60 @@ test "R2L-01: sliceQsaHistoryOntoCheckpoint preserves core QSA qsa_pooled when l
     try testing.expect(cp0.layers[0].qsa_pooled.ctx != null);
     try testing.expectEqual(@as(c_int, 4), mlx.getShape(cp0.layers[0].qsa_pooled)[1]);
     try testing.expectEqual(@as(c_int, 16), cp0.layers[0].qsa_rows);
+}
+
+test "lendQsaHistoryToLatest borrows reserved Cooler pooled bank zero-copy past QSA_HANDOFF_MAX_SLACK_ROWS" {
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var t: Trunk = undefined;
+    t.s = s;
+    t.allocator = testing.allocator;
+    const hd: c_int = 128;
+    const blocks: c_int = 512;
+    const pos: usize = @intCast(blocks * 4);
+    const reserve: usize = 4 * @as(usize, @intCast(QSA_HANDOFF_MAX_SLACK_ROWS));
+    var prng = std.Random.DefaultPrng.init(0x1E4D_0428);
+    var live = [_]SSMCacheEntry{try reservedLiveEntry(&t, prng.random(), hd, blocks, reserve, s)};
+    defer ssmFreeQsaState(&live[0]);
+
+    var cps_lend = [_]SSMCheckpoint{try captureSsmCheckpoint(testing.allocator, &live, pos, s)};
+    defer cps_lend[0].deinit(testing.allocator);
+    mlx.engine.close();
+    mlx.engine.trim();
+    const base_total = mlx.engine.poolTotal();
+    mlx.engine.resetPoolPeak(.phase);
+
+    try lendQsaHistoryToLatest(&cps_lend, &live, s);
+    try testing.expectEqual(base_total, mlx.engine.poolHeldPeak(.phase));
+    try testing.expectEqual(base_total, mlx.engine.poolTotal());
+    try testing.expectEqual(mlx.engine.storeKey(qsaAccelConst(&live[0]).pooled_buf.array), mlx.engine.storeKey(cps_lend[0].layers[0].qsa_pooled));
+    try testing.expectEqual(blocks, mlx.getShape(cps_lend[0].layers[0].qsa_pooled)[1]);
+
+    // By contrast, `handoffQsaHistoryToLatest` still materializes when slack exceeds `QSA_HANDOFF_MAX_SLACK_ROWS`.
+    var cps_handoff = [_]SSMCheckpoint{try captureSsmCheckpoint(testing.allocator, &live, pos, s)};
+    defer cps_handoff[0].deinit(testing.allocator);
+    try handoffQsaHistoryToLatest(&cps_handoff, &live, s);
+    try testing.expect(mlx.engine.storeKey(qsaAccelConst(&live[0]).pooled_buf.array) != mlx.engine.storeKey(cps_handoff[0].layers[0].qsa_pooled));
+
+    // `applyQsaHistoryAt(..., materialize=true)` slices to `keep` before copying so it never copies the full source bank twice.
+    var dst = [_]SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_ratio = 4 }};
+    defer ssmFreeQsaState(&dst[0]);
+    const keep: usize = 256; // 64 blocks out of 512
+    const full_src_bytes: u64 = @intCast(blocks * hd * 2);
+    mlx.engine.close();
+    mlx.engine.trim();
+    const before_apply = mlx.engine.poolTotal();
+    mlx.engine.resetPoolPeak(.phase);
+    try applyQsaHistoryAt(&dst, &cps_handoff[0], keep, s, true);
+    const apply_peak = mlx.engine.poolHeldPeak(.phase) -| before_apply;
+    try testing.expectEqual(@as(c_int, 64), mlx.getShape(dst[0].qsa_pooled)[1]);
+    try testing.expect(apply_peak < full_src_bytes);
 }

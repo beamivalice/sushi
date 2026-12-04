@@ -737,18 +737,28 @@ pub const KVCache = struct {
                 view.* = mlx.mlx_array_new();
             }
             const bufs = [_]*mlx_pages.InPlace{ &entry.keys, &entry.values, &entry.keys_scales, &entry.keys_biases, &entry.values_scales, &entry.values_biases };
-            const vec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(vec);
-            for (bufs[0..n]) |buf| {
+            // Grow payload buffers one at a time and settle each old copy before the next (matching `growAhead`)
+            // so replaced buffers return to Metal instead of accumulating in Cooler's free list across layers.
+            for (bufs[0..2]) |buf| {
                 const sh = mlx.getShape(buf.array);
                 try growQuantBuf(s, buf, true, false, entry.offset, new_cap, sh[0], sh[1], sh[3], mlx.mlx_array_dtype(buf.array));
-                _ = mlx.mlx_vector_array_append_value(vec, buf.array);
+                try mlx.check(mlx.mlx_array_eval(buf.array));
+                try mlx_pages.settleGrown(s);
+            }
+            if (n > 2) {
+                const vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(vec);
+                for (bufs[2..n]) |buf| {
+                    const sh = mlx.getShape(buf.array);
+                    try growQuantBuf(s, buf, true, false, entry.offset, new_cap, sh[0], sh[1], sh[3], mlx.mlx_array_dtype(buf.array));
+                    _ = mlx.mlx_vector_array_append_value(vec, buf.array);
+                }
+                try mlx.check(mlx.mlx_eval(vec));
+                try mlx_pages.settleGrown(s);
             }
             // The grown buffers are this cache's own; a shared restore's rows stay with the entry.
             entry.shared_view = false;
             kv_cap_buf_grows += 1;
-            try mlx.check(mlx.mlx_eval(vec));
-            _ = mlx.mlx_clear_cache();
         }
     }
 
@@ -798,7 +808,8 @@ pub const KVCache = struct {
             break :blk @as(usize, @intCast(heldRows(0, target, asked, if (mlx.engine.isStream(s)) &.{} else cold_parts[0..n])));
         });
 
-        if (entry.initialized) {
+        const was_init = entry.initialized;
+        if (was_init) {
             const views = [_]*mlx.mlx_array{ &entry.key_view, &entry.value_view, &entry.key_scales_view, &entry.key_biases_view, &entry.value_scales_view, &entry.value_biases_view };
             for (views) |view| {
                 _ = mlx.mlx_array_free(view.*);
@@ -806,14 +817,23 @@ pub const KVCache = struct {
             }
         }
 
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-
         if (self.config.scheme == .off) {
-            try growQuantBuf(s, &entry.keys, entry.initialized, false, entry.offset, new_cap, B, heads, k_dim, dtype);
-            try growQuantBuf(s, &entry.values, entry.initialized, false, entry.offset, new_cap, B, heads, v_dim, dtype);
-            _ = mlx.mlx_vector_array_append_value(vec, entry.keys.array);
-            _ = mlx.mlx_vector_array_append_value(vec, entry.values.array);
+            if (was_init) {
+                try growQuantBuf(s, &entry.keys, true, false, entry.offset, new_cap, B, heads, k_dim, dtype);
+                try mlx.check(mlx.mlx_array_eval(entry.keys.array));
+                try mlx_pages.settleGrown(s);
+                try growQuantBuf(s, &entry.values, true, false, entry.offset, new_cap, B, heads, v_dim, dtype);
+                try mlx.check(mlx.mlx_array_eval(entry.values.array));
+                try mlx_pages.settleGrown(s);
+            } else {
+                const vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(vec);
+                try growQuantBuf(s, &entry.keys, false, false, entry.offset, new_cap, B, heads, k_dim, dtype);
+                try growQuantBuf(s, &entry.values, false, false, entry.offset, new_cap, B, heads, v_dim, dtype);
+                _ = mlx.mlx_vector_array_append_value(vec, entry.keys.array);
+                _ = mlx.mlx_vector_array_append_value(vec, entry.values.array);
+                try mlx.check(mlx.mlx_eval(vec));
+            }
         } else {
             const bits = self.config.bits;
             const gs: c_int = @intCast(self.config.group_size);
@@ -821,24 +841,46 @@ pub const KVCache = struct {
             const v_words = kv_quant.packedWords(v_dim, bits);
             const k_groups = @divExact(k_dim, gs);
             const v_groups = @divExact(v_dim, gs);
-            try growQuantBuf(s, &entry.keys, entry.initialized, false, entry.offset, new_cap, B, heads, k_words, .uint32);
-            try growQuantBuf(s, &entry.keys_scales, entry.initialized, false, entry.offset, new_cap, B, heads, k_groups, dtype);
-            try growQuantBuf(s, &entry.keys_biases, entry.initialized, false, entry.offset, new_cap, B, heads, k_groups, dtype);
-            try growQuantBuf(s, &entry.values, entry.initialized, false, entry.offset, new_cap, B, heads, v_words, .uint32);
-            try growQuantBuf(s, &entry.values_scales, entry.initialized, false, entry.offset, new_cap, B, heads, v_groups, dtype);
-            try growQuantBuf(s, &entry.values_biases, entry.initialized, false, entry.offset, new_cap, B, heads, v_groups, dtype);
-            _ = mlx.mlx_vector_array_append_value(vec, entry.keys.array);
-            _ = mlx.mlx_vector_array_append_value(vec, entry.keys_scales.array);
-            _ = mlx.mlx_vector_array_append_value(vec, entry.keys_biases.array);
-            _ = mlx.mlx_vector_array_append_value(vec, entry.values.array);
-            _ = mlx.mlx_vector_array_append_value(vec, entry.values_scales.array);
-            _ = mlx.mlx_vector_array_append_value(vec, entry.values_biases.array);
+            if (was_init) {
+                try growQuantBuf(s, &entry.keys, true, false, entry.offset, new_cap, B, heads, k_words, .uint32);
+                try mlx.check(mlx.mlx_array_eval(entry.keys.array));
+                try mlx_pages.settleGrown(s);
+                try growQuantBuf(s, &entry.values, true, false, entry.offset, new_cap, B, heads, v_words, .uint32);
+                try mlx.check(mlx.mlx_array_eval(entry.values.array));
+                try mlx_pages.settleGrown(s);
+                const vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(vec);
+                try growQuantBuf(s, &entry.keys_scales, true, false, entry.offset, new_cap, B, heads, k_groups, dtype);
+                try growQuantBuf(s, &entry.keys_biases, true, false, entry.offset, new_cap, B, heads, k_groups, dtype);
+                try growQuantBuf(s, &entry.values_scales, true, false, entry.offset, new_cap, B, heads, v_groups, dtype);
+                try growQuantBuf(s, &entry.values_biases, true, false, entry.offset, new_cap, B, heads, v_groups, dtype);
+                _ = mlx.mlx_vector_array_append_value(vec, entry.keys_scales.array);
+                _ = mlx.mlx_vector_array_append_value(vec, entry.keys_biases.array);
+                _ = mlx.mlx_vector_array_append_value(vec, entry.values_scales.array);
+                _ = mlx.mlx_vector_array_append_value(vec, entry.values_biases.array);
+                try mlx.check(mlx.mlx_eval(vec));
+                try mlx_pages.settleGrown(s);
+            } else {
+                const vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(vec);
+                try growQuantBuf(s, &entry.keys, false, false, entry.offset, new_cap, B, heads, k_words, .uint32);
+                try growQuantBuf(s, &entry.keys_scales, false, false, entry.offset, new_cap, B, heads, k_groups, dtype);
+                try growQuantBuf(s, &entry.keys_biases, false, false, entry.offset, new_cap, B, heads, k_groups, dtype);
+                try growQuantBuf(s, &entry.values, false, false, entry.offset, new_cap, B, heads, v_words, .uint32);
+                try growQuantBuf(s, &entry.values_scales, false, false, entry.offset, new_cap, B, heads, v_groups, dtype);
+                try growQuantBuf(s, &entry.values_biases, false, false, entry.offset, new_cap, B, heads, v_groups, dtype);
+                _ = mlx.mlx_vector_array_append_value(vec, entry.keys.array);
+                _ = mlx.mlx_vector_array_append_value(vec, entry.keys_scales.array);
+                _ = mlx.mlx_vector_array_append_value(vec, entry.keys_biases.array);
+                _ = mlx.mlx_vector_array_append_value(vec, entry.values.array);
+                _ = mlx.mlx_vector_array_append_value(vec, entry.values_scales.array);
+                _ = mlx.mlx_vector_array_append_value(vec, entry.values_biases.array);
+                try mlx.check(mlx.mlx_eval(vec));
+            }
         }
 
         entry.shared_view = false;
         entry.initialized = true;
-        try mlx.check(mlx.mlx_eval(vec));
-        _ = mlx.mlx_clear_cache();
     }
 
     /// Cut every owned, non-ringed layer to the rows it holds (capacity == rows), for a cache about to be committed to the hot
@@ -4623,4 +4665,62 @@ test "KVCache.updateAffineFused: preserves snapshot COW isolation and works on C
     defer v3.deinit();
     try testing.expectEqual(copied1, core.stats().updates_copied);
     try testing.expectEqual(@as(usize, 6), cache.seqLen(0));
+}
+
+test "Cooler growToReservation and preallocateGlobalLayer trim replaced buffers and bound peak" {
+    try mlx.requireGpu();
+    const ta = testing.allocator;
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    const cfg = kv_quant.KVQuantConfig.affine(8);
+    const n_layers: usize = 4;
+    const init_rows: c_int = 512;
+    const heads: c_int = 2;
+    const hd: c_int = 256;
+    const gs: c_int = @intCast(cfg.group_size);
+    const k_words = kv_quant.packedWords(hd, cfg.bits);
+    const k_groups = @divExact(hd, gs);
+
+    var cache = try KVCache.initWithConfig(ta, n_layers, cfg);
+    defer cache.deinit();
+
+    // Seed all layers at `init_rows` (mirroring an SSD prefix restore).
+    for (cache.entries) |*e| {
+        e.keys = try mlx_pages.inPlaceBuffer(&.{ 1, heads, init_rows, k_words }, .uint32, s);
+        e.values = try mlx_pages.inPlaceBuffer(&.{ 1, heads, init_rows, k_words }, .uint32, s);
+        e.keys_scales = try mlx_pages.inPlaceBuffer(&.{ 1, heads, init_rows, k_groups }, .bfloat16, s);
+        e.keys_biases = try mlx_pages.inPlaceBuffer(&.{ 1, heads, init_rows, k_groups }, .bfloat16, s);
+        e.values_scales = try mlx_pages.inPlaceBuffer(&.{ 1, heads, init_rows, k_groups }, .bfloat16, s);
+        e.values_biases = try mlx_pages.inPlaceBuffer(&.{ 1, heads, init_rows, k_groups }, .bfloat16, s);
+        e.offset = @intCast(init_rows);
+        e.initialized = true;
+    }
+    cache.step = @intCast(init_rows);
+    mlx.engine.close();
+    mlx.engine.trim();
+    const old_one_layer = cache.residentBytes() / n_layers;
+
+    // Grow all layers to 2048 rows via `growToReservation`: old buffers must be trimmed per step, not parked in pool.free.
+    cache.reserve(2048);
+    cache.bound(2048);
+    mlx.engine.resetPoolPeak(.phase);
+    try cache.growToReservation(s);
+    const peak_grow = mlx.engine.poolHeldPeak(.phase);
+    const live_after_grow = mlx.engine.poolTotal() - mlx.engine.poolFree();
+    try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
+    // Per-buffer settle bounds transient coexistence well below holding all old layers beside all new layers.
+    try testing.expect(peak_grow < live_after_grow + 2 * old_one_layer);
+
+    // Growing an already-initialized layer via `preallocateGlobalLayer` also trims replaced buffers.
+    cache.reserve(4096);
+    cache.bound(4096);
+    try cache.preallocateGlobalLayer(0, 1, heads, hd, hd, .bfloat16, s);
+    try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
 }

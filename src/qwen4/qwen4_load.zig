@@ -208,7 +208,7 @@ fn warmupSpecVerify(self: *Trunk, max_width: u32, kv_config: KVQuantConfig) !voi
             arch_state_mod.releaseGroup(self, &sl.ctx) catch {};
             sl.deinit(self.allocator);
         }
-        _ = mlx.mlx_clear_cache();
+        if (mlx.engine.isStream(self.s)) mlx.engine.trim() else _ = mlx.mlx_clear_cache();
     }
     var head_in = mlx.mlx_array_new();
     defer if (head_in.ctx != null) {
