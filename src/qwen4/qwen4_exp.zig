@@ -270,7 +270,7 @@ pub const NgramTable = struct {
     }
 
     pub fn openBf16(allocator: std.mem.Allocator, model_dir: []const u8) !NgramTable {
-        const store = try ngram_store.Bf16NgramStore.open(allocator, model_dir);
+        const store = try ngram_store.Bf16NgramStore.openWithCacheLimit(allocator, model_dir, ngramCacheLimit());
         var table = NgramTable{
             .map = empty_ngram_map[0..],
             .rows = store.rows,
@@ -284,6 +284,7 @@ pub const NgramTable = struct {
             .scols = 0,
             .bf16 = store,
         };
+        log.info("[qwen4] ngram table (bf16 safetensors): {d} rows x {d} across {d} shards ({d:.1} GB)\n", .{ table.rows, table.dim, store.shards.len, asGb(store.totalBytes()) });
         table.pool = PrefetchPool.create() catch null;
         return table;
     }
@@ -417,13 +418,6 @@ pub const NgramTable = struct {
     }
 
     pub fn close(self: *NgramTable) void {
-        if (self.bf16) |*store| {
-            if (self.pool) |pool| pool.destroy();
-            self.pool = null;
-            store.deinit();
-            self.bf16 = null;
-            return;
-        }
         if (self.warm_thread) |th| {
             self.warm_stop.store(true, .release);
             th.join();
@@ -435,6 +429,11 @@ pub const NgramTable = struct {
         self.claimed = 0;
         if (self.pool) |p| p.destroy();
         self.pool = null;
+        if (self.bf16) |*store| {
+            store.deinit();
+            self.bf16 = null;
+            return;
+        }
         if (self.fd >= 0) _ = std.c.close(self.fd);
         self.fd = -1;
         if (self.map.len > 0) std.posix.munmap(self.map);
@@ -557,18 +556,24 @@ pub const NgramTable = struct {
     const WARM_CHUNK: usize = 8 << 20;
 
     /// A table this box cannot hold (over half of RAM): read by row, never warmed or claimed.
+    fn totalTableBytes(self: *const NgramTable) u64 {
+        return if (self.bf16) |*store| store.totalBytes() else self.map.len;
+    }
+
     fn pastResidencyCap(self: *const NgramTable) bool {
-        return self.map.len > ngramCacheLimit();
+        return self.totalTableBytes() > ngramCacheLimit();
     }
 
     /// Call only at the table's final address; the warm thread retains `self`
     /// until close joins it.
     pub fn startWarm(self: *NgramTable) void {
-        if (self.bf16 != null) return;
-        if (self.fd < 0 or self.warm_thread != null) return;
+        if (self.warm_thread != null) return;
+        const total = self.totalTableBytes();
+        if (self.bf16 == null and self.fd < 0) return;
+        if (total == 0) return;
         // Warm or not, a table under its residency cap ends up in page cache through the gathers.
         if (self.claimed == 0 and !self.pastResidencyCap()) {
-            self.claimed = self.map.len;
+            self.claimed = total;
             _ = page_cache_claim.fetchAdd(self.claimed, .release);
         }
         // The off arm says so: a cold first request faults rows off the SSD (38k prompt: 174 s vs 55 s).
@@ -577,15 +582,47 @@ pub const NgramTable = struct {
             return;
         }
         if (self.pastResidencyCap()) {
-            log.info("[qwen4] ngram table warm: skipped, {d:.1} GB exceeds the {d:.1} GB residency cap; prefill reads requested rows\n", .{ asGb(self.map.len), asGb(ngramCacheLimit()) });
+            log.info("[qwen4] ngram table warm: skipped, {d:.1} GB exceeds the {d:.1} GB residency cap; prefill reads requested rows\n", .{ asGb(total), asGb(ngramCacheLimit()) });
             return;
         }
         self.warm_stop.store(false, .release);
         self.warm_bytes.store(0, .release);
         live_warm_bytes.store(0, .release);
-        live_warm_total.store(self.map.len, .release);
-        log.info("[qwen4] ngram table warm: started, {d:.1} GB in the background (page cache; SUSHI_NGRAM_WARM=0 disables)\n", .{asGb(self.map.len)});
-        self.warm_thread = std.Thread.spawn(.{}, warmMain, .{self}) catch null;
+        live_warm_total.store(total, .release);
+        log.info("[qwen4] ngram table warm: started, {d:.1} GB in the background (page cache; SUSHI_NGRAM_WARM=0 disables)\n", .{asGb(total)});
+        self.warm_thread = (if (self.bf16 != null)
+            std.Thread.spawn(.{}, warmBf16Main, .{self})
+        else
+            std.Thread.spawn(.{}, warmMain, .{self})) catch null;
+    }
+
+    fn warmBf16Main(self: *NgramTable) void {
+        const store = &(self.bf16 orelse return);
+        var scratch: [WARM_CHUNK]u8 align(16) = undefined;
+        const wio = std.Io.Threaded.global_single_threaded.io();
+        const t0 = std.Io.Timestamp.now(wio, .boot);
+        const total: u64 = store.totalBytes();
+        const shard_bytes: u64 = store.rows_per_shard * @as(u64, store.dim) * 2;
+        var done: u64 = 0;
+        var prog: WarmProgress = .{};
+        for (store.shards) |sh| {
+            const fd = store.files[sh.file].fd;
+            var off: u64 = 0;
+            while (off < shard_bytes) {
+                if (self.warm_stop.load(.acquire)) return;
+                const want: usize = @intCast(@min(shard_bytes - off, WARM_CHUNK));
+                const got = std.c.pread(fd, &scratch, want, @intCast(sh.offset + off));
+                if (got <= 0) return;
+                off += @intCast(got);
+                done += @intCast(got);
+                self.warm_bytes.store(done, .release);
+                live_warm_bytes.store(done, .release);
+                const el: u64 = @intCast(t0.untilNow(wio, .boot).nanoseconds);
+                if (prog.should(done, el)) log.info("[qwen4] ngram table warm: {d:.1}/{d:.1} GB after {d:.0} s\n", .{ asGb(done), asGb(total), @as(f64, @floatFromInt(el)) / 1e9 });
+            }
+        }
+        const secs: f64 = @as(f64, @floatFromInt(t0.untilNow(wio, .boot).nanoseconds)) / 1e9;
+        log.info("[qwen4] ngram table warm: done, {d:.1} GB in {d:.1} s (page cache; SUSHI_NGRAM_WARM=0 disables)\n", .{ asGb(total), secs });
     }
 
     fn warmMain(self: *NgramTable) void {
@@ -877,9 +914,33 @@ pub const NgramTable = struct {
     }
 
     pub fn gatherBf16Checked(self: *const NgramTable, allocator: std.mem.Allocator, row_ids: []const i64, out: []u16, kv_len: u64) !void {
-        std.debug.assert(self.bits == 16 and self.bf16 == null);
+        std.debug.assert(self.bits == 16);
         std.debug.assert(out.len >= row_ids.len * self.dim);
         const need = self.rowBytes();
+        if (self.bf16) |*store| {
+            if (self.pool) |pool| {
+                if (row_ids.len > PrefetchPool.MAX_ROWS and need <= PrefetchPool.ROW_BUF) {
+                    if (!try pool.runBf16Into(self, row_ids, .{ .words = out }, allocator)) return error.NgramReadFailed;
+                    return;
+                }
+                if (need <= PrefetchPool.ROW_BUF) {
+                    var start: usize = 0;
+                    while (start < row_ids.len) : (start += PrefetchPool.MAX_ROWS) {
+                        const end = @min(start + PrefetchPool.MAX_ROWS, row_ids.len);
+                        if (!pool.run(self, row_ids[start..end])) return error.NgramReadFailed;
+                        for (start..end) |i| copyBf16Words(pool.bufs[i - start][0..need], out[i * self.dim ..][0..self.dim]);
+                    }
+                    return;
+                }
+            }
+            const raw = try allocator.alloc(u8, need);
+            defer allocator.free(raw);
+            for (row_ids, 0..) |r, i| {
+                store.readRowBytes(r, raw) catch return error.NgramReadFailed;
+                copyBf16Words(raw, out[i * self.dim ..][0..self.dim]);
+            }
+            return;
+        }
         const wide = row_ids.len > PrefetchPool.MAX_ROWS;
         const oversized = self.map.len > ngramCacheLimit();
         const arm = if (wide) self.wideArm(row_ids, kv_len, oversized) else null;
@@ -2035,11 +2096,33 @@ test "qwen4 bf16 ngram table opens checkpoint shards" {
     try table.gatherChecked(&.{ 1, 2 }, &out, 0);
     try t.expectEqual(runs_before + 1, table.pool.?.runs.load(.monotonic));
     try t.expectEqualSlices(f32, &.{ 3.0, 4.0, 5.0, 6.0 }, &out);
+    // Direct zero-copy BF16 word gather (narrow and wide > MAX_ROWS) plus background warm.
+    var out_bf16: [4]u16 = undefined;
+    try table.gatherBf16Checked(t.allocator, &.{ 1, 2 }, &out_bf16, 0);
+    try t.expectEqualSlices(u16, &.{ 0x4040, 0x4080, 0x40a0, 0x40c0 }, &out_bf16);
+    var wide_ids: [80]i64 = undefined;
+    for (&wide_ids, 0..) |*id, i| id.* = @intCast(i % 4);
+    var wide_bf16: [80 * 2]u16 = undefined;
+    try table.gatherBf16Checked(t.allocator, &wide_ids, &wide_bf16, 0);
+    for (0..80) |i| {
+        const r = i % 4;
+        try t.expectEqual(values[r * 2], wide_bf16[i * 2]);
+        try t.expectEqual(values[r * 2 + 1], wide_bf16[i * 2 + 1]);
+    }
+    warm_override = true;
+    defer warm_override = null;
+    table.startWarm();
+    if (table.warm_thread) |th| {
+        th.join();
+        table.warm_thread = null;
+    }
+    try t.expectEqual(@as(u64, 16), table.warm_bytes.load(.acquire));
     table.pool.?.destroy();
     table.pool = null;
     _ = std.c.close(table.bf16.?.files[0].fd);
     table.bf16.?.files[0].fd = -1;
     try t.expectError(error.NgramReadFailed, table.gatherChecked(&.{0}, out[0..2], 0));
+    try t.expectError(error.NgramReadFailed, table.gatherBf16Checked(t.allocator, &.{0}, out_bf16[0..2], 0));
 }
 
 test "ngram table warm: touches the whole file in the background; close() joins mid-warm" {
