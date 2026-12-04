@@ -19,7 +19,7 @@ const ParamSpec = custom.ParamSpec;
 const InputSlot = custom.InputSlot;
 
 fn srcResidentRgMid(a: std.mem.Allocator, arg: usize) ![]const u8 {
-    return rg_kernels.residentBody(a, try srcRgMid(a, arg), true);
+    return rg_kernels.residentBody(a, try srcRgMid(a, arg), .{ .down = true, .mid = true });
 }
 
 fn srcRgMid(a: std.mem.Allocator, _: usize) ![]const u8 {

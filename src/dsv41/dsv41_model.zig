@@ -184,8 +184,7 @@ pub const Model = struct {
     cfg: Config,
     on_engine: bool,
     adaptive_tp: bool = false,
-    adaptive_modes: ?*@import("dsv41_mode.zig").Modes = null,
-    pass_reach: usize = 0,
+    adaptive_modes: ?struct { ctx: *anyopaque, full_inter: u32, release: *const fn (*Model) void } = null,
     act: mlx.mlx_dtype,
     qat_on: bool,
     embed: Embed,
@@ -640,7 +639,7 @@ pub const Model = struct {
 
     pub fn deinit(self: *Model) void {
         moe_mod.drainQuietly(self.pipeCtx(), null);
-        @import("dsv41_mode.zig").releaseModes(self);
+        if (self.adaptive_modes) |modes| modes.release(self);
         if (self.profile) |pf| self.gpa.destroy(pf);
         if (self.dec_state) |*st| st.deinit();
         if (self.bound) |r| {
@@ -774,9 +773,10 @@ pub const Model = struct {
         const engram_cols = if (self.hash) |*hs| hs.cols() else 0;
         const pf = try self.gpa.create(store_mod.PassFixed);
         errdefer self.gpa.destroy(pf);
-        pf.* = try store_mod.PassFixed.init(&self.cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, self.serves_rows, reach, stateStream(self));
+        var scratch_cfg = self.cfg;
+        if (self.adaptive_modes) |modes| scratch_cfg.moe_inter = modes.full_inter;
+        pf.* = try store_mod.PassFixed.init(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, self.serves_rows, reach, stateStream(self));
         self.pass_fixed = pf;
-        self.pass_reach = reach;
     }
 
     pub fn freePassFixed(self: *Model) void {

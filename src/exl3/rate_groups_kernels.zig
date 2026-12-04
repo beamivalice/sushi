@@ -47,9 +47,26 @@ fn retile(alloc: std.mem.Allocator, src: []const u8) ![]u8 {
         try replaceEvery(alloc, stride, "((size_t)sg * (size_t)OT + ot) * PACKED_W", head ++ "sg" ++ tail);
 }
 
+pub const ResidentRules = struct {
+    down: bool = false,
+    pack_pair: bool = false,
+    shared_nax_pair: bool = false,
+    pm_down: enum { none, grouped, ungrouped } = .none,
+    mid: bool = false,
+
+    pub fn mixed(kind: Kind, group: c_int, pack_order: bool, pair_major: bool) ResidentRules {
+        return .{
+            .down = kind.isDown(),
+            .pack_pair = !kind.isDown() and pack_order,
+            .pm_down = if (!kind.isDown() or !pair_major) .none else if (group > 0) .grouped else .ungrouped,
+            .mid = kind == .down,
+        };
+    }
+};
+
 /// Sharded GEMV bodies use tile units for the resident intermediate width and origin.
 /// Meta has already shifted the contiguous axis (PM gate/up or pack down).
-pub fn residentBody(a: std.mem.Allocator, body: []const u8, down: bool) ![:0]u8 {
+pub fn residentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentRules) ![:0]u8 {
     var text = try a.dupe(u8, body);
     defer a.free(text);
     const pair_rules = .{
@@ -63,17 +80,23 @@ pub fn residentBody(a: std.mem.Allocator, body: []const u8, down: bool) ![:0]u8 
         .{ "(size_t)IT + (tk0 + sg)", "(size_t)OT_STRIDE + OT_LO + (tk0 + sg)" },
         .{ "(size_t)eid * (size_t)(IDIM) + base", "(size_t)eid * (size_t)(OT_STRIDE * 16u) + OT_LO * 16u + base" },
     };
-    if (down) {
-        inline for (down_rules) |rule| {
-            const next = try std.mem.replaceOwned(u8, a, text, rule[0], rule[1]);
-            a.free(text);
-            text = next;
+    if (rules.down) {
+        const required = [_]bool{ rules.pm_down == .grouped, rules.pm_down == .ungrouped, rules.mid };
+        inline for (down_rules, required) |rule, must_match| {
+            if (must_match or std.mem.indexOf(u8, text, rule[0]) != null) {
+                const next = try replaceEvery(a, text, rule[0], rule[1]);
+                a.free(text);
+                text = next;
+            }
         }
     } else {
-        inline for (pair_rules) |rule| {
-            const next = try std.mem.replaceOwned(u8, a, text, rule[0], rule[1]);
-            a.free(text);
-            text = next;
+        const required = [_]bool{ rules.pack_pair, rules.pack_pair, rules.shared_nax_pair, rules.shared_nax_pair };
+        inline for (pair_rules, required) |rule, must_match| {
+            if (must_match or std.mem.indexOf(u8, text, rule[0]) != null) {
+                const next = try replaceEvery(a, text, rule[0], rule[1]);
+                a.free(text);
+                text = next;
+            }
         }
     }
     return a.dupeSentinel(u8, text, 0);
@@ -109,7 +132,7 @@ pub fn mixedSource(alloc: std.mem.Allocator, kind: Kind, classes: []const RateCl
     else
         "(const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW)";
     const new_t = if (down) "((const device uint *)trellis + (size_t)meta[eid * 8u + 6u])" else "((const device uint *)trellis + (size_t)meta[eid * 8u + 4u + proj])";
-    const located_raw = try replaceOnce(alloc, base[if (down) a else a + PAIR_LOOP.len .. z], old_t, new_t);
+    const located_raw = try replaceOnce(alloc, base[if (down) a else a + PAIR_LOOP.len..z], old_t, new_t);
     defer alloc.free(located_raw);
     const located = if (kind == .pair_split) blk: {
         const l0 = try replaceOnce(alloc, located_raw, "const uint xb = proj * KSPAN;", "const uint xb = 0u;");
@@ -742,21 +765,21 @@ pub const PREFILL_PAIR_PREP_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
             \\  const float x1 = float(x[xb + lane + 32u]);
             \\  const float x2 = float(x[xb + lane + 64u]);
             \\  const float x3 = float(x[xb + lane + 96u]);
-            ,
+        ,
             src_i8.i8Load4Block("x_pre"),
         ),
         \\  yg[yb + lane] = half((s0 + s2) * sc);
         \\  yg[yb + lane + 32u] = half((s1 + s3) * sc);
         \\  yg[yb + lane + 64u] = half((s0 - s2) * sc);
         \\  yg[yb + lane + 96u] = half((s1 - s3) * sc);
-        ,
+    ,
         src_i8.i8QuantBlock("yg", "yg_s", "g", "IDIM", "yb", "x_pre"),
     ),
     \\  yu[yb + lane] = half((s0 + s2) * sc);
     \\  yu[yb + lane + 32u] = half((s1 + s3) * sc);
     \\  yu[yb + lane + 64u] = half((s0 - s2) * sc);
     \\  yu[yb + lane + 96u] = half((s1 - s3) * sc);
-    ,
+,
     src_i8.i8QuantBlock("yu", "yu_s", "u", "IDIM", "yb", "x_pre"),
 );
 

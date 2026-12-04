@@ -392,7 +392,7 @@ pub const Experts = union(enum) {
         /// The immutable TP1 bank, also while another mode is active.
         full_bank: *const fn (*anyopaque, usize) anyerror!*const exl3.Ragged,
         pin: ?*const fn (*anyopaque) void = null,
-        warm: *const fn (*anyopaque, *const @import("dsv41_model.zig").Model) anyerror!void,
+        warm: *const fn (*anyopaque, *const anyopaque) anyerror!void,
         /// Borrows one descriptor per layer until the next bind. Null selects TP1.
         bind: *const fn (*anyopaque, ?[]const exl3.Ragged) anyerror!void,
     };

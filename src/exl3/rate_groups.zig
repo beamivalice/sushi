@@ -38,7 +38,7 @@ pub const META_WORDS: usize = 8;
 
 /// Patch a TP1 metadata copy in place. Trellis offsets here count uint32
 /// words while the checkpoint's n counts uint16 elements per tile.
-fn shiftExpertMeta(meta: []u32, pair_major: bool, hidden_tiles: u32, inter_tile_lo: u32) !void {
+pub fn shiftExpertMeta(meta: []u32, pair_major: bool, hidden_tiles: u32, inter_tile_lo: u32) !void {
     if (meta.len % META_WORDS != 0 or inter_tile_lo % 8 != 0) return error.BadExl3Shape;
     for (0..meta.len / META_WORDS) |eid| {
         const row = meta[eid * META_WORDS ..][0..META_WORDS];
@@ -52,16 +52,6 @@ fn shiftExpertMeta(meta: []u32, pair_major: bool, hidden_tiles: u32, inter_tile_
             row[4 + pi] = std.math.add(u32, row[4 + pi], offset) catch return error.ResidentBytesOverflow;
         }
     }
-}
-
-test "adaptive expert offsets preserve padding and use each projection's rate" {
-    const original = [_]u32{ 32, 48, 64, 0, 100, 200, 300, 0, 96, 80, 32, 1, 10000, 20000, 30000, 0 };
-    var pm = original;
-    var pack = original;
-    try shiftExpertMeta(&pm, true, 16, 8);
-    try shiftExpertMeta(&pack, false, 16, 8);
-    try std.testing.expectEqualSlices(u32, &.{ 32, 48, 64, 0, 2148, 3272, 300, 0, 96, 80, 32, 1, 16144, 25120, 30000, 0 }, &pm);
-    try std.testing.expectEqualSlices(u32, &.{ 32, 48, 64, 0, 100, 200, 4396, 0, 96, 80, 32, 1, 10000, 20000, 32048, 0 }, &pack);
 }
 
 /// One rate group's slots in a streamed layer: `slots` slots at the group's gate, up and down rates.
@@ -552,7 +542,7 @@ fn mixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, lim
         .down_prepared => &.{ "middle", "trellis", "slots", "meta" },
     };
     const outs: []const [*:0]const u8 = if (down) &.{"y"} else &.{ "yg", "yu" };
-    return kernels.getNamedKernel(slot, @ptrCast(name.items.ptr), ins, outs, if (resident) try rg_kernels.residentBody(alloc, src, down) else src, try header(alloc, dec));
+    return kernels.getNamedKernel(slot, @ptrCast(name.items.ptr), ins, outs, if (resident) try rg_kernels.residentBody(alloc, src, .mixed(kind, group, !tile_major, tile_major)) else src, try header(alloc, dec));
 }
 
 pub const DecodeKey = struct { stride: c_int = 0, lo: c_int = 0, in_dim: c_int, out_dim: c_int, nslots: c_int, topk: c_int, down: bool, layout: kernels.GemvLayout, group: c_int = 0, split_proj: bool = false, nsplit: c_int = 0 };
@@ -693,7 +683,7 @@ fn midMixedSlots(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, 
         const clamped = if (limit != 0) try rg_kernels.clampSwiglu(alloc, src_fused.DECODE_MID_SOURCE, limit) else null;
         defer if (clamped) |c| alloc.free(c);
         const text: []const u8 = clamped orelse src_fused.DECODE_MID_SOURCE;
-        const src = if (rb.inter_lo != null) try rg_kernels.residentBody(alloc, text, true) else try alloc.dupeSentinel(u8, text, 0);
+        const src = if (rb.inter_lo != null) try rg_kernels.residentBody(alloc, text, .{ .down = true, .mid = true }) else try alloc.dupeSentinel(u8, text, 0);
         defer alloc.free(src);
         const suffix = if (rb.inter_lo != null) "_resident" else "";
         var name_buf: [64]u8 = undefined;
@@ -1044,7 +1034,10 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
     const b = try sharedPart(alloc, k, if (coded) try headerOf(alloc, k.sdec) else "");
     const full = try fuse.source(alloc, a, b);
     const resident = k.inter_stride != 0 and k.stage != .prep;
-    const src = if (resident) try rg_kernels.residentBody(alloc, full, k.stage != .pair) else full;
+    var rules = rg_kernels.ResidentRules.mixed(if (k.stage == .pair) .pair_prepared else .down_prepared, k.group, !k.tile_major, k.tile_major);
+    if (k.stage == .mid) rules = .{ .down = true, .mid = true };
+    rules.shared_nax_pair = k.stage == .pair and k.shared_nax;
+    const src = if (resident) try rg_kernels.residentBody(alloc, full, rules) else full;
     const head = try fuse.header(alloc, a, b);
     var name: std.ArrayList(u8) = .empty;
     try name.print(alloc, "sushi_exl3_fz_{s}_{s}_w{d}", .{ @tagName(k.stage), @tagName(k.dec.codebook), k.dec.window.bits() });

@@ -91,6 +91,15 @@ const FixtureBanks = struct {
     full: [4]codec.Ragged,
     active: ?[]const codec.Ragged = null,
 
+    warm_visits: usize = 0,
+
+    fn warm(ctx: *anyopaque, model_ctx: *const anyopaque) !void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const m: *const M = @ptrCast(@alignCast(model_ctx));
+        if (self.active) |banks| try std.testing.expectEqual(@as(c_int, @intCast(m.cfg.moe_inter)), banks[0].inter);
+        self.warm_visits += 1;
+    }
+
     fn bank(ctx: *anyopaque, layer: usize) !*const codec.Ragged {
         const self: *@This() = @ptrCast(@alignCast(ctx));
         return &self.full[layer];
@@ -215,7 +224,7 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
     var m: M = .{
         .gpa = alloc,
         .s = s,
-        .cfg = .{ .heads = 4, .o_groups = 4, .moe_inter = 512, .vocab = 512, .head_dim = 128, .o_lora = 128, .layers = 4 },
+        .cfg = .{ .dim = 128, .hc_mult = 4, .top_k = 1, .heads = 4, .o_groups = 4, .moe_inter = 512, .vocab = 512, .head_dim = 128, .o_lora = 128, .layers = 4 },
         .on_engine = true,
         .adaptive_tp = true,
         .act = .float16,
@@ -226,7 +235,7 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
         .norm = none,
         .rope_plain = .{ .freqs = none },
         .rope_yarn = .{ .freqs = none },
-        .experts = .{ .hook = .{ .ctx = &fixture, .resident_views = .{ .bind = FixtureBanks.bind, .full_bank = FixtureBanks.bank, .warm = undefined }, .apply = undefined, .lease = undefined, .release = undefined } },
+        .experts = .{ .hook = .{ .ctx = &fixture, .resident_views = .{ .bind = FixtureBanks.bind, .full_bank = FixtureBanks.bank, .warm = FixtureBanks.warm }, .apply = undefined, .lease = undefined, .release = undefined } },
     };
     defer {
         mode.releaseModes(&m);
@@ -240,6 +249,53 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
     try t.expect(m.layers.ptr == &layers and fixture.active == null);
     try mode.rebindTpMode(&m, 0, 1);
     m.drain_fault = null;
+    try mode.rebindTpMode(&m, 1, 2);
+    const split_layers = m.layers.ptr;
+    const split_banks = fixture.active.?.ptr;
+    try mode.prewarmAdaptivePsos(&m);
+    try mode.prewarmAdaptivePsos(&m);
+    try t.expectEqual(@as(usize, 7), fixture.warm_visits);
+    try t.expect(m.pass_fixed == null);
+    try m.makePassFixed(4);
+    defer m.freePassFixed();
+    const scratch = m.pass_fixed.?;
+    const scratch_x = scratch.x[0].?;
+    try t.expect(mlx_api.mlx_array_size(scratch_x) > 0);
+    try t.expect(m.layers.ptr == split_layers and fixture.active.?.ptr == split_banks);
+    try mode.rebindTpMode(&m, 0, 1);
+
+    try t.expect(m.pass_fixed == scratch and scratch.x[0].?.ctx == scratch_x.ctx);
+    try @import("dsv41_model.zig").setSeats(&m, 1);
+    defer alloc.free(m.seats);
+    m.seats[0].req.state = .{ .gpa = alloc, .id = 39, .n = 1, .layers = &.{} };
+    defer if (m.seats[0].req.state) |*st| st.deinit();
+    const store = @import("dsv41_store.zig");
+    const parked = try alloc.alloc(store.LState, 1);
+    parked[0] = .{ .win = store.Ring.init(4, 2, .float16, s) catch |e| {
+        alloc.free(parked);
+        return e;
+    } };
+    m.dec_state = .{ .gpa = alloc, .layers = parked, .id = 37, .n = 1 };
+    defer if (m.dec_state) |*st| st.deinit();
+    var cached = @import("dsv41_scope.zig").Scope.plain(alloc, s);
+    defer cached.deinit();
+    const kv = try cached.keep(try mlx_api.newData(&[_]f16{ 3, 5 }, &.{ 1, 2 }, .float16));
+    try parked[0].win.write(kv, 0, s);
+    for ([_]u32{ 2, 4, 1 }) |size| {
+        try mode.rebindTpMode(&m, 0, size);
+        const st = &(m.dec_state orelse return error.ParkedStateLost);
+        try t.expect(st.id == 37 and st.n == 1 and st.layers.ptr == parked.ptr);
+        try t.expectEqual(size > 1, st.tp_sync_needed);
+        const seat = m.seats[0].req.state orelse return error.ParkedSeatLost;
+        try t.expect(seat.id == 39 and seat.n == 1);
+        try t.expectEqual(size > 1, seat.tp_sync_needed);
+        try sameOutput(kv, try st.layers[0].win.read(&cached, 0, 1));
+    }
+    const next = try cached.keep(try mlx_api.newData(&[_]f16{ 7, 11 }, &.{ 1, 2 }, .float16));
+    try parked[0].win.write(next, m.dec_state.?.n, s);
+    const continued = try cached.keep(try mlx_api.newData(&[_]f16{ 3, 5, 7, 11 }, &.{ 2, 2 }, .float16));
+    try sameOutput(continued, try parked[0].win.read(&cached, 0, 2));
+
     var xvals: [64 * 128]f16 = undefined;
     for (&xvals) |*v| v.* = @floatCast(rand.float(f32) - 0.5);
     var ids: [64]u32 = undefined;

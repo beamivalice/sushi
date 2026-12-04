@@ -367,9 +367,9 @@ pub const StqStream = struct {
         }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident };
     }
 
-    fn warmBanks(ctx: *anyopaque, m: *const model.Model) anyerror!void {
+    fn warmBanks(ctx: *anyopaque, model_ctx: *const anyopaque) anyerror!void {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
-        try self.warmDecodeFallback(m);
+        try self.warmDecodeFallback(@ptrCast(@alignCast(model_ctx)));
     }
 
     fn pinBanks(ctx: *anyopaque) void {

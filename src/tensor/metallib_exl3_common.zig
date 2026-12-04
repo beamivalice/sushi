@@ -1268,7 +1268,13 @@ pub fn residentFusedSpecs(comptime list: []const KernelSpec, comptime prefill: b
                 fn emit(a: std.mem.Allocator, arg: usize) ![]const u8 {
                     const body = try base.source_fn.?(a, arg);
                     const patch = @import("sushi_exl3").rate_groups_kernels;
-                    return if (prefill) patch.residentPrefillMid(a, body) else patch.residentBody(a, body, !is_pair);
+                    return if (prefill) patch.residentPrefillMid(a, body) else patch.residentBody(a, body, .{
+                        .down = !is_pair,
+                        .pack_pair = is_pair,
+                        .shared_nax_pair = is_pair and std.mem.indexOf(u8, base.name, "_snax") != null,
+                        .pm_down = if (!is_down) .none else if (std.mem.indexOf(u8, base.name, "_g2") != null) .grouped else .ungrouped,
+                        .mid = is_mid,
+                    });
                 }
             }.emit);
             specs = specs ++ &[_]KernelSpec{result};

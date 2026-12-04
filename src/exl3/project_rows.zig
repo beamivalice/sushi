@@ -228,7 +228,9 @@ pub fn projectColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
     const cap: c_int = if (g.nax) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX;
     if (sh[0] > ROWS_NAX_BF16_MAX and mode.i8_row32 and !mode.thru_bf16 and !dyn_rows and nax_geom_force == null and (nax_force orelse true) and kernels.int8NaxServes(kernels.activeDecode(), try kernels.packedRate(ts[3]), out)) {
         const slots = try getRow32Slots(s, 1, sh[0]);
-        defer if (slots.owned) { _ = mlx.mlx_array_free(slots.arr); };
+        defer if (slots.owned) {
+            _ = mlx.mlx_array_free(slots.arr);
+        };
         var prepared = try kernels.prepareIndexedI8(s, x, suh, slots.arr);
         defer prepared.deinit();
         return projectRowsI8PreparedView(s, prepared, trellis, svh, mlx.mlx_array_dtype(x), null, tiles);

@@ -52,7 +52,6 @@ const View = struct {
     head: weights.Lin,
     geo: Geometry,
     banks: ?[]Ragged = null,
-    fixed: @FieldType(model.Model, "pass_fixed") = null,
     plans: @FieldType(model.Model, "plans") = null,
     recorded: @FieldType(model.Model, "recorded") = null,
     suppress: ?A = null,
@@ -115,7 +114,8 @@ fn hook(m: *model.Model) !weights.Experts.Hook {
 
 fn stage(m: *model.Model) !*Modes {
     if (!m.adaptive_tp or !m.on_engine) return error.Dsv41AdaptiveRequiresResidentStq;
-    if (m.adaptive_modes) |modes| return modes;
+    if (m.adaptive_modes) |modes| return @ptrCast(@alignCast(modes.ctx));
+    if (!exl3.kernels.gemmNaxOn()) return error.Dsv41AdaptiveRequiresNax;
     const h = try hook(m);
     const modes = try m.gpa.create(Modes);
     modes.* = .{};
@@ -172,13 +172,12 @@ fn stage(m: *model.Model) !*Modes {
             try projection(&lc, &modes.views[slot].?.head, .output, geo.vocab);
     };
     if (h.resident_views.?.pin) |pin| pin(h.ctx);
-    m.adaptive_modes = modes;
+    m.adaptive_modes = .{ .ctx = modes, .full_inter = full.inter.hi, .release = releaseModes };
     return modes;
 }
 
 fn install(m: *model.Model, modes: *Modes, slot: usize) void {
     const prev = &modes.views[modes.active].?;
-    prev.fixed = m.pass_fixed;
     prev.plans = m.plans;
     prev.recorded = m.recorded;
     prev.suppress = m.suppress_slice;
@@ -194,7 +193,6 @@ fn install(m: *model.Model, modes: *Modes, slot: usize) void {
     m.vocab_hi = v.geo.vocab.hi;
     m.head_plan = if (m.vocab_hi - m.vocab_lo < m.cfg.vocab) v.geo.plan else null;
     m.route_spec = v.route_spec;
-    m.pass_fixed = v.fixed;
     m.plans = v.plans;
     m.recorded = v.recorded;
     m.suppress_slice = v.suppress;
@@ -214,16 +212,21 @@ pub fn rebindTpMode(m: *model.Model, rank: u32, size: u32) !void {
     const modes = try stage(m);
     if (modes.active == slot) return;
     if (modes.local_depth != 0 or m.bound != null or m.lessee != null) return error.Dsv41AdaptiveBusy;
-    for (m.seats) |seat| if (seat.holder != null) return error.Dsv41AdaptiveBusy;
+    if (m.dec_state) |st| if (st.verify != null) return error.Dsv41AdaptiveBusy;
+    for (m.seats) |seat| {
+        if (seat.holder != null) return error.Dsv41AdaptiveBusy;
+        if (seat.req.state) |st| if (st.verify != null) return error.Dsv41AdaptiveBusy;
+    }
     try @import("dsv41_moe.zig").pipeDrain(m.pipeCtx());
     try switchTo(m, modes, slot);
     m.skip_head = false;
     m.greedy_head = false;
     m.use_suppress = false;
     m.dropAhead();
-    if (m.dec_state) |*st| st.deinit();
-    m.dec_state = null;
-    for (m.seats, 0..) |_, i| model.dropSeat(m, i);
+    if (m.dec_state) |*st| st.tp_sync_needed = size > 1 and st.n != 0;
+    for (m.seats) |*seat| {
+        if (seat.req.state) |*st| st.tp_sync_needed = size > 1 and st.n != 0;
+    }
 }
 
 pub const LocalWidth = struct {
@@ -231,7 +234,7 @@ pub const LocalWidth = struct {
     prior: usize,
 
     pub fn end(self: LocalWidth) void {
-        const modes = self.m.adaptive_modes.?;
+        const modes: *Modes = @ptrCast(@alignCast(self.m.adaptive_modes.?.ctx));
         switchTo(self.m, modes, self.prior) catch @panic("lost resident bank during local draft");
         modes.local_depth -= 1;
     }
@@ -246,14 +249,10 @@ pub fn pushLocalFullWidth(m: *model.Model) !LocalWidth {
 }
 
 pub fn releaseModes(m: *model.Model) void {
-    const modes = m.adaptive_modes orelse return;
+    const modes: *Modes = @ptrCast(@alignCast((m.adaptive_modes orelse return).ctx));
     install(m, modes, 0);
     if (m.experts == .hook) if (m.experts.hook.resident_views) |r| r.bind(m.experts.hook.ctx, null) catch unreachable;
     for (modes.views[1..]) |maybe| if (maybe) |v| {
-        if (v.fixed) |pf| {
-            pf.deinit();
-            m.gpa.destroy(pf);
-        }
         for ([_]@FieldType(View, "plans"){ v.plans, v.recorded }) |p| if (p) |plan| {
             plan.deinit();
             m.gpa.destroy(plan);
@@ -305,7 +304,6 @@ pub fn prewarmAdaptivePsos(m: *model.Model) !void {
     defer phase.end();
     for (0..modes.views.len) |slot| {
         try switchTo(m, modes, slot);
-        if (m.pass_fixed == null) try m.makePassFixed(if (m.pass_reach != 0) m.pass_reach else m.cfg.max_pos);
         try h.resident_views.?.warm(h.ctx, m);
         var seen: std.AutoHashMapUnmanaged(struct { dec: exl3.format.Decode, dims: [4]c_int, ot: usize, lo: c_int, grouped: bool }, void) = .empty;
         defer seen.deinit(m.gpa);
