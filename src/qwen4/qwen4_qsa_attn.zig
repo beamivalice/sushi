@@ -110,11 +110,13 @@ pub fn qsaAttnNSplit() c_int {
     return QSA_ATTN_NSPLIT_DEFAULT;
 }
 
-/// Adaptive split-K count for `(seq_len, h_kv)`: doubles from `QSA_ATTN_NSPLIT_DEFAULT` (16) up
-/// to `QSA_ATTN_MAX_NSPLIT` (64) while `seq_len * h_kv * (nsplit * 2) <= target_tgs`, where
-/// `target_tgs` is `128` on 56+ core Ultra GPUs and `min(2 * gpu_cores, 128)` otherwise.
-/// Base/Pro Macs (<= 20 cores) and unavailable core counts stay at 16 everywhere; Max (32-40c)
-/// uses 32 at `S=1` and 16 at `S>=2`; Ultra (60-80c) uses 64 at `S=1`, 32 at `S=2`, 16 at `S>=3`.
+/// Adaptive split-K count for `(seq_len, h_kv)`: on 32+ core Max/Ultra Apple Silicon GPUs,
+/// doubles from `QSA_ATTN_NSPLIT_DEFAULT` (16) up to `QSA_ATTN_MAX_NSPLIT` (64) while
+/// `seq_len * h_kv * (nsplit * 2) <= QSA_ATTN_TARGET_TGS_CAP` (128 TGs: `S=1 -> 64`, `S=2 -> 32`,
+/// `S>=3 -> 16` at `h_kv=2`). Targeting 128 TGs avoids the `tgs=64` (`nsgt=8`) cliff measured on
+/// 32c M1 Max (+39–49% at `S=1..2`), captures `S=1..2` wins on 40c M5 Max (+5–32%) and 64c M5
+/// Ultra (+8–29%), and keeps `S>=4` MTP verify at 16 (zero regression). Base/Pro Macs (< 32 cores)
+/// and unavailable core counts stay at 16 everywhere.
 pub fn qsaAttnNSplitFor(seq_len: c_int, h_kv: c_int) c_int {
     const forced = qsa_attn_nsplit_override orelse 0;
     if (forced > 0) {
@@ -122,12 +124,12 @@ pub fn qsaAttnNSplitFor(seq_len: c_int, h_kv: c_int) c_int {
         while (f < forced and f < QSA_ATTN_MAX_NSPLIT) f *= 2;
         return f;
     }
-    const cores: c_int = @intCast(@min(status.getGpuCoreCount(), 256));
-    const target_tgs: c_int = if (cores >= 56) QSA_ATTN_TARGET_TGS_CAP else @min(cores * 2, QSA_ATTN_TARGET_TGS_CAP);
+    const cores = status.getGpuCoreCount();
+    if (cores < 32) return QSA_ATTN_NSPLIT_DEFAULT;
     var nsplit: c_int = QSA_ATTN_NSPLIT_DEFAULT;
     const rows: c_int = @max(seq_len, 1);
     const heads: c_int = @max(h_kv, 1);
-    while (nsplit < QSA_ATTN_MAX_NSPLIT and rows * heads * (nsplit * 2) <= target_tgs) {
+    while (nsplit < QSA_ATTN_MAX_NSPLIT and rows * heads * (nsplit * 2) <= QSA_ATTN_TARGET_TGS_CAP) {
         nsplit *= 2;
     }
     return nsplit;
@@ -2509,21 +2511,14 @@ test "qsa sparse attn: adaptive NSPLIT scales with gpu_cores and seq_len, overri
     try std.testing.expectEqual(QSA_ATTN_NSPLIT_DEFAULT, qsaAttnNSplit());
     try std.testing.expectEqual(@as(c_int, 16), QSA_ATTN_NSPLIT_DEFAULT);
 
-    // Base/Pro (0, 10, 16, 20 cores) stay at 16 across all widths.
-    for ([_]u32{ 0, 10, 16, 20 }) |c| {
+    // Base/Pro (< 32 cores: 0, 10, 16, 20, 24) stay at 16 across all widths.
+    for ([_]u32{ 0, 10, 16, 20, 24 }) |c| {
         status.gpu_core_count_override = c;
         for ([_]c_int{ 1, 2, 4, 6 }) |seq| try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(seq, 2));
     }
-    // Max (32c M1/M2 Max, 40c M3/M4/M5 Max): 32 at S=1 (64 TGs), 16 at S>=2.
-    for ([_]u32{ 32, 40 }) |c| {
-        status.gpu_core_count_override = c;
-        try std.testing.expectEqual(@as(c_int, 32), qsaAttnNSplitFor(1, 2));
-        try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(2, 2));
-        try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(4, 2));
-        try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(6, 2));
-    }
-    // Ultra (60c M2 Ultra, 64c M5 Ultra, 80c M3 Ultra): 64 at S=1, 32 at S=2, 16 at S>=3.
-    for ([_]u32{ 60, 64, 80 }) |c| {
+    // Max & Ultra (>= 32 cores: 32c M1/M2 Max, 40c M3/M4/M5 Max, 60-80c Ultra):
+    // target 128 TGs -> 64 at S=1, 32 at S=2, 16 at S>=3.
+    for ([_]u32{ 32, 40, 60, 64, 80 }) |c| {
         status.gpu_core_count_override = c;
         try std.testing.expectEqual(@as(c_int, 64), qsaAttnNSplitFor(1, 2));
         try std.testing.expectEqual(@as(c_int, 32), qsaAttnNSplitFor(2, 2));
@@ -3406,110 +3401,4 @@ test "qsa sparse attn: loader simdgroup ladder scales inversely with grid size a
         try mlx.check(mlx.mlx_array_eval(out));
     }
     try testing.expectEqual(late0, mlx.engine.latePipelines());
-}
-
-// TEMPORARY A/B SWEEP FOR M5 MAX / M1 MAX / ULTRA VERIFICATION — REMOVE BEFORE MERGE.
-// Run with:
-//   SUSHI_QSA_NSPLIT_SWEEP=1 ./.zig-toolchain/zig build test -Doptimize=ReleaseFast -Dtest-filter="qsa nsplit sweep"
-test "qsa nsplit sweep (M1/M5 Max/Ultra A/B — remove before merge)" {
-    if (std.c.getenv("SUSHI_QSA_NSPLIT_SWEEP") == null) return error.SkipZigTest;
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    const ta = std.testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const io_util = @import("../io_util.zig");
-    const ratio: c_int = 4;
-    const kv: c_int = 65536;
-    const scale: f32 = 1.0 / 16.0;
-    var prng = std.Random.DefaultPrng.init(0x5B17_BEEF);
-    const rnd = prng.random();
-
-    const k_dense = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kv, 256 }, s);
-    defer _ = mlx.mlx_array_free(k_dense);
-    const v_dense = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kv, 256 }, s);
-    defer _ = mlx.mlx_array_free(v_dense);
-    var cache = try KVCache.initWithConfig(ta, 1, kv_quant.KVQuantConfig.affine(8));
-    defer cache.deinit();
-    cache.bound(test_request_end);
-    var view = try qsaAttnCacheFixture(ta, s, k_dense, v_dense, kv, @divTrunc(kv, 2), kv_quant.KVQuantConfig.affine(8), &cache);
-    defer view.deinit();
-
-    defer qsa_attn_nsplit_override = null;
-    qsa_attn_nsplit_override = null;
-    const cores = status.getGpuCoreCount();
-    const nsplits = [_]c_int{ 8, 16, 32, 64 };
-    const seqs = [_]c_int{ 1, 2, 4, 6 };
-    const budgets = [_]c_int{ 2048, 4096 };
-    const hqs = [_]c_int{ 16, 24 }; // Qwen4-35B-A3B (gqa=8), Qwen3.8-Flash-Next (gqa=12)
-
-    std.debug.print("\n=== QSA split-K sweep (gpu_cores={d}, kv={d}, 8-bit KV gs=64) ===\n", .{ cores, kv });
-    std.debug.print("auto qsaAttnNSplitFor(S, h_kv=2): S=1->{d} S=2->{d} S=4->{d} S=6->{d}\n", .{
-        qsaAttnNSplitFor(1, 2), qsaAttnNSplitFor(2, 2), qsaAttnNSplitFor(4, 2), qsaAttnNSplitFor(6, 2),
-    });
-    std.debug.print("model     budget  S | auto |  ns=8   ns=16   ns=32   ns=64 | best vs 16\n", .{});
-    std.debug.print("--------------------+------+-------------------------------+--------------\n", .{});
-
-    const reps: usize = 24;
-    const rounds: usize = 11;
-
-    for (hqs) |hq| {
-        const label: []const u8 = if (hq == 16) "qwen4-35b" else "qwen3.8  ";
-        for (budgets) |budget| {
-            const kb = @divExact(budget, ratio);
-            for (seqs) |seq| {
-                qsa_attn_nsplit_override = null;
-                const auto_ns = qsaAttnNSplitFor(seq, 2);
-                const q = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, seq, 256 }, s);
-                defer _ = mlx.mlx_array_free(q);
-                const bhost = try qsaVerifyBlocksHost(ta, rnd, seq, kv, kb, ratio);
-                defer ta.free(bhost);
-                const blocks = mlx.mlx_array_new_data(bhost.ptr, &[_]c_int{ 1, seq, kb }, 3, .int32);
-                defer _ = mlx.mlx_array_free(blocks);
-
-                for (nsplits) |ns| {
-                    qsa_attn_nsplit_override = ns;
-                    const o = (try qsaSparseAttn(s, q, &view, blocks, ratio, scale)) orelse return error.SparseAttnDeclined;
-                    try mlx.check(mlx.mlx_array_eval(o));
-                    _ = mlx.mlx_array_free(o);
-                }
-                _ = mlx.mlx_synchronize(s);
-
-                var samples: [nsplits.len][rounds]f64 = undefined;
-                for (0..rounds) |r| {
-                    for (0..nsplits.len) |step| {
-                        const idx = if ((r & 1) == 0) step else (nsplits.len - 1 - step);
-                        qsa_attn_nsplit_override = nsplits[idx];
-                        var outs: [reps]mlx.mlx_array = undefined;
-                        _ = mlx.mlx_synchronize(s);
-                        const sw = io_util.Stopwatch.init(io);
-                        for (0..reps) |k| {
-                            outs[k] = (try qsaSparseAttn(s, q, &view, blocks, ratio, scale)) orelse return error.SparseAttnDeclined;
-                        }
-                        const vec = mlx.mlx_vector_array_new_data(&outs, reps);
-                        try mlx.check(mlx.mlx_eval(vec));
-                        _ = mlx.mlx_synchronize(s);
-                        const ns_elapsed = sw.read();
-                        _ = mlx.mlx_vector_array_free(vec);
-                        for (outs) |o| _ = mlx.mlx_array_free(o);
-                        samples[idx][r] = (@as(f64, @floatFromInt(ns_elapsed)) / 1000.0) / @as(f64, @floatFromInt(reps));
-                    }
-                }
-
-                var med: [nsplits.len]f64 = undefined;
-                for (0..nsplits.len) |i| {
-                    std.mem.sort(f64, &samples[i], {}, std.sort.asc(f64));
-                    med[i] = samples[i][rounds / 2];
-                }
-                var best_i: usize = 0;
-                for (1..nsplits.len) |i| if (med[i] < med[best_i]) {
-                    best_i = i;
-                };
-                const pct = (med[1] - med[best_i]) / med[1] * 100.0;
-                const sign: u8 = if (pct >= 0) '+' else '-';
-                std.debug.print("{s}   {d:4}  {d} |  {d:2}  | {d:5.1}   {d:5.1}   {d:5.1}   {d:5.1} | ns={d:<2} ({c}{d:.1}%)\n", .{
-                    label, budget, seq, auto_ns, med[0], med[1], med[2], med[3], nsplits[best_i], sign, @abs(pct),
-                });
-            }
-        }
-    }
 }
