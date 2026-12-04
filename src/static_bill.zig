@@ -154,6 +154,15 @@ pub fn budgetWithin(room: u64, config: *const ModelConfig) u64 {
 /// The load's ledger opens with its budget, read once here. Returns the room its chunk and context are chosen in: the
 /// budget less what the load holds now and its margin.
 pub fn open(config: *ModelConfig, b: Before) error{OutOfMemory}!u64 {
+    // Release idle load-time temporary pool buffers (e.g. stacked STQ fuse, ownBuiltWeights, coarse rerank build)
+    // before reading `heldSince` so dead freed buffers are not charged against the ledger's prefill/context room.
+    if (comptime !@import("build_options").host_tier) {
+        if (@import("cooler_side.zig").onEngine(config)) {
+            const mlx = @import("mlx.zig");
+            mlx.engine.close();
+            mlx.engine.trim();
+        }
+    }
     const l = try std.heap.c_allocator.create(ledger.Ledger);
     l.* = .{};
     const room = budgetFor(b);

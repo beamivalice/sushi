@@ -187,6 +187,14 @@ pub fn hasLedgerTerms(config: *const model.ModelConfig) bool {
     };
 }
 
+/// Whether `config`'s arch builds a coarse draft-rerank `lm_head` at load (`State.buildDraftRerank`).
+pub fn hasDraftRerank(config: *const model.ModelConfig) bool {
+    const tag = tagOf(config) orelse return false;
+    return switch (tag) {
+        inline else => |t| @hasDecl(registry.Mod(t).State, "buildDraftRerank"),
+    };
+}
+
 /// The widest chunk a load of the config's arch may fix when it is on the static bill (`Facts.static_chunk_max`); 0 when
 /// it is not, or the config is unclaimed.
 pub fn staticChunkMax(config: *const model.ModelConfig) u32 {

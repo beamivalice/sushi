@@ -3022,3 +3022,101 @@ test "R4M-07: model_parse rejects invalid sliding_window_pattern / partial_rotar
         try testing.expectEqual(@as(u32, 0), ycfg.contextWindow());
     }
 }
+
+test "issue #469: isStackedStqProjection keeps fused STQ trunk weights out of shared WeightArena slabs" {
+    const t = std.testing;
+    const io = t.io;
+    const alloc = t.allocator;
+
+    // 1. Every STQ projection fused and dropped by trunk_moe.stackProjs must be classified as transient.
+    const stacked_keys = [_][]const u8{
+        "model.layers.0.linear_attn.in_proj_qkv.trellis",
+        "model.layers.0.linear_attn.in_proj_qkv.suh",
+        "model.layers.0.linear_attn.in_proj_qkv.svh",
+        "model.layers.0.linear_attn.in_proj_z.trellis",
+        "model.layers.0.linear_attn.in_proj_z.suh",
+        "model.layers.0.linear_attn.in_proj_z.svh",
+        "model.layers.3.self_attn.q_proj.trellis",
+        "model.layers.3.self_attn.k_proj.suh",
+        "model.layers.3.self_attn.v_proj.svh",
+        "model.layers.0.mlp.shared_expert.gate_proj.trellis",
+        "model.layers.0.mlp.shared_expert.up_proj.trellis",
+        "model.layers.0.mlp.gate_proj.trellis",
+        "model.layers.0.mlp.up_proj.svh",
+    };
+    for (stacked_keys) |k| try t.expect(model_weights_mod.isStackedStqProjection(k));
+
+    // Permanent non-stacked STQ projections must stay packed in shared WeightArena slabs.
+    const kept_keys = [_][]const u8{
+        "model.layers.0.linear_attn.out_proj.trellis",
+        "model.layers.3.self_attn.o_proj.trellis",
+        "model.layers.0.mlp.shared_expert.down_proj.trellis",
+        "model.layers.0.mlp.down_proj.trellis",
+        "model.layers.3.self_attn.index_qk_proj.trellis",
+        "lm_head.trellis",
+        "mtp.layers.0.mlp.gate_proj.trellis",
+        "mtp.layers.0.mlp.down_proj.trellis",
+    };
+    for (kept_keys) |k| try t.expect(!model_weights_mod.isStackedStqProjection(k));
+
+    // 2. Live Cooler safetensors load: dropping a stacked STQ tensor must immediately unmap its dedicated
+    //    region even while a permanent tensor loaded from the same shard stays resident in WeightArena.
+    try mlx.requireGpu();
+    const was_en = mlx.engine.enabled;
+    const was_own = mlx.engine.own_weights;
+    mlx.engine.enabled = true;
+    mlx.engine.own_weights = true;
+    defer {
+        mlx.engine.own_weights = was_own;
+        @import("test_support.zig").restoreEngine(was_en);
+    }
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    mlx.engine.close();
+    mlx.engine.trim();
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Two 64 KiB tensors (< 16 MiB WeightArena.large_threshold): one permanent, one stacked STQ.
+    const nbytes: usize = 64 * 1024;
+    const hdr =
+        "{\"model.layers.0.linear_attn.out_proj.trellis\":{\"dtype\":\"U16\",\"shape\":[32768],\"data_offsets\":[0,65536]}," ++
+        "\"model.layers.0.linear_attn.in_proj_qkv.trellis\":{\"dtype\":\"U16\",\"shape\":[32768],\"data_offsets\":[65536,131072]}}";
+    const padded = std.mem.alignForward(usize, hdr.len, 8);
+    const file_bytes = try alloc.alloc(u8, 8 + padded + 2 * nbytes);
+    defer alloc.free(file_bytes);
+    std.mem.writeInt(u64, file_bytes[0..8], padded, .little);
+    @memset(file_bytes[8 .. 8 + padded], ' ');
+    @memcpy(file_bytes[8 .. 8 + hdr.len], hdr);
+    @memset(file_bytes[8 + padded ..], 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "stq_drop.safetensors", .data = file_bytes });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var path_z: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const full = try std.fmt.bufPrint(&path_z, "{s}/stq_drop.safetensors", .{pbuf[0..plen]});
+    path_z[full.len] = 0;
+
+    const owned0 = model.owned_bytes.load(.monotonic);
+    const regions0 = ownedRegionCount();
+    {
+        var w = Weights.init(alloc);
+        defer w.deinit();
+        try model_weights_mod.loadSafetensorsFile(alloc, &w, @ptrCast(path_z[0..full.len :0].ptr), s, false);
+        // Permanent tensor went into WeightArena (1 region), stacked STQ got a dedicated region (1 region).
+        try t.expectEqual(regions0 + 2, ownedRegionCount());
+        const owned_both = model.owned_bytes.load(.monotonic);
+        try t.expect(owned_both >= owned0 + 2 * nbytes);
+
+        // Dropping the stacked STQ tensor must immediately unmap its dedicated region without being pinned by out_proj.
+        w.drop("model.layers.0.linear_attn.in_proj_qkv.trellis");
+        mlx.engine.close();
+        try t.expectEqual(regions0 + 1, ownedRegionCount());
+        try t.expect(model.owned_bytes.load(.monotonic) <= owned_both - nbytes);
+    }
+    mlx.engine.close();
+    mlx.engine.trim();
+    try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try t.expectEqual(regions0, ownedRegionCount());
+}

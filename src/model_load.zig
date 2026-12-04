@@ -693,6 +693,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     try weights_mod.warmExpertStreamCache(sch.io, xfm_ptr);
 
     if (static_bill.onLedger(params.config, params.warmup_eager)) {
+        mlx.engine.close();
+        mlx.engine.trim();
         const target: u64 = if (params.config.expert_memory_budget_tenths > 0)
             streaming_budget_mod.memoryBudgetTenthsToBytes(params.config.expert_memory_budget_tenths)
         else

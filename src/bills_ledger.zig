@@ -51,15 +51,17 @@ pub fn expertStreamingPinnedContext(config: *const model_mod.ModelConfig) u32 {
 }
 
 pub fn expertStreamingPlannedSeq(config: *const model_mod.ModelConfig) u64 {
-    const manual = bills_policy.manualContext(config);
-    if (manual > 0) return manual;
+    const pinned = expertStreamingPinnedContext(config);
+    if (pinned > 0) return pinned;
     if (config.expert_resident) {
         // Unpinned resident pack under `--memory-budget-gb`: price at one request of the narrowest chunk so
         // weights + minimal serving stay resident, letting `static_bill.seal` (`ledger.contextFor`) fix the exact
         // context the remaining room holds (preferring resident-at-smaller-context over streamed-at-full-context).
-        // A session-pinned reload (`pinned_context > 0`) keeps full-context pricing so D89 is honored.
-        if (config.pinned_context > 0) return config.pinned_context;
-        return @min(config.contextCap(), chunkBoundsOf(config).min);
+        const min_chunk: u32 = switch (settings_resolve.chunkBounds(config)) {
+            .bounds => |b| b.min,
+            .refused => bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1],
+        };
+        return @min(config.contextCap(), min_chunk);
     }
     return @min(config.contextCap(), 65_536);
 }
@@ -171,8 +173,15 @@ pub fn ledgerRequestBeforeLoad(config: *const model_mod.ModelConfig, reach: u64)
 
 pub fn chunkBeforeLoad(config: *const model_mod.ModelConfig) u64 {
     if (config.static_prefill_chunk != 0) return config.static_prefill_chunk;
-    if (config.expert_resident and expertStreamingPinnedContext(config) == 0) return chunkBoundsOf(config).min;
-    return arch_config.staticChunkMax(config);
+    const arch_max = arch_config.staticChunkMax(config);
+    switch (settings_resolve.chunkBounds(config)) {
+        .bounds => |b| {
+            if (config.expert_resident and expertStreamingPinnedContext(config) == 0) return b.min;
+            if (b.max_given) return if (arch_max > 0) @min(b.max, arch_max) else 0;
+        },
+        .refused => {},
+    }
+    return arch_max;
 }
 
 /// The default context ceiling for an auto-sized load on the ledger: the model's serve default where it has one
@@ -549,4 +558,54 @@ test "bills_ledger: planReach caps at contextCap on small fixtures and floors at
     // Manual ctx larger than floor is preserved up to contextCap.
     long.overrides.ctx = 16_384;
     try testing.expectEqual(@as(u32, 16_384), planReach(&long));
+}
+
+test "issue #469: expertStreamingPlannedSeq honors session-pinned context on streamed loads and chunkBeforeLoad honors --prefill-chunk-max" {
+    const saved_ctx = launch_state.server_config.max_context_size;
+    const saved_max = settings_resolve.launch.prefill_chunk_max;
+    defer {
+        launch_state.server_config.max_context_size = saved_ctx;
+        settings_resolve.launch.prefill_chunk_max = saved_max;
+    }
+    launch_state.server_config.max_context_size = 0;
+    settings_resolve.launch.prefill_chunk_max = null;
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "qwen4_exp",
+        .max_position_embeddings = 1_048_576,
+        .expert_streaming = true,
+    };
+
+    // Unpinned streamed load defaults to 65536.
+    try testing.expectEqual(@as(u64, 65_536), expertStreamingPlannedSeq(&cfg));
+
+    // Session-pinned streamed reload (D89): must reserve full pinned_context, matching ledgerContext.
+    cfg.pinned_context = 200_000;
+    try testing.expectEqual(@as(u64, 200_000), expertStreamingPlannedSeq(&cfg));
+    try testing.expectEqual(@as(u32, 200_000), ledgerContext(&cfg, 65_536).tokens);
+
+    // Explicit --prefill-chunk-max narrows chunkBeforeLoad below staticChunkMax.
+    try testing.expectEqual(arch_config.staticChunkMax(&cfg), chunkBeforeLoad(&cfg));
+    settings_resolve.launch.prefill_chunk_max = 1024;
+    try testing.expectEqual(@as(u64, 1024), chunkBeforeLoad(&cfg));
+    settings_resolve.launch.prefill_chunk_max = null;
+    cfg.overrides.prefill_chunk_max = 2048;
+    try testing.expectEqual(@as(u64, 2048), chunkBeforeLoad(&cfg));
+
+    // Refused chunk bounds (non-rung max or min > max) must fall back to staticChunkMax without panicking,
+    // and off-ledger archs with staticChunkMax == 0 must stay at 0 even when b.max_given is true.
+    const saved_min = settings_resolve.launch.prefill_chunk_min;
+    defer settings_resolve.launch.prefill_chunk_min = saved_min;
+    settings_resolve.launch.prefill_chunk_min = null;
+    cfg.overrides.prefill_chunk_max = 777; // not on static_chunk_rungs -> .refused
+    try testing.expectEqual(arch_config.staticChunkMax(&cfg), chunkBeforeLoad(&cfg));
+    cfg.overrides.prefill_chunk_max = 1024;
+    cfg.overrides.prefill_chunk_min = 2048; // min > max -> .refused
+    try testing.expectEqual(arch_config.staticChunkMax(&cfg), chunkBeforeLoad(&cfg));
+    cfg.overrides.prefill_chunk_min = null;
+    cfg.overrides.prefill_chunk_max = 1024;
+
+    var off_ledger = model_mod.ModelConfig{ .model_type = "glm5_next", .max_position_embeddings = 65_536 };
+    off_ledger.overrides.prefill_chunk_max = 2048;
+    try testing.expectEqual(@as(u64, 0), chunkBeforeLoad(&off_ledger));
 }

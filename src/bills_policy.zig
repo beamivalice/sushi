@@ -737,6 +737,13 @@ pub fn rerankCoarseBill(split: model_weights.ResidentSplit, config: *const model
     return pool_class.poolBytes(rows * hidden * coarse_bits / 8) + 2 * pool_class.poolBytes(rows * (hidden / 64) * 2);
 }
 
+/// Coarse draft-rerank `lm_head` resident bill for a streamed load whose arch builds `State.buildDraftRerank`
+/// and keeps its MTP head resident (`config.stream_mtp_head`); 0 for every other arch or when MTP is off.
+pub fn streamedRerankCoarseBill(split: model_weights.ResidentSplit, config: *const model_mod.ModelConfig) u64 {
+    if (!arch_config.hasDraftRerank(config) or !config.stream_mtp_head) return 0;
+    return rerankCoarseBill(split, config, true, mtp_mod.rerankCoarseBits());
+}
+
 /// What a load's warmup allocates above its billed weights: the measured peak over the billed bytes at
 /// each architecture's worst setting, rounded up (engine-memory-admission.md#load-warmup).
 pub fn loadWarmupBytes(config: *const model_mod.ModelConfig, mtp_on: bool) u64 {
