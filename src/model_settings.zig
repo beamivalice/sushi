@@ -298,7 +298,7 @@ pub const Override = struct {
     qwen_cooler: ?bool = null,
     /// The omitted-`max_tokens` budget.
     max_tokens: ?u32 = null,
-    /// The YaRN factor the config is parsed with; null = the config.json's own RoPE.
+    /// The YaRN factor the config is parsed with (`1` = native RoPE, `2` / `4` = YaRN); null = the config.json's own RoPE.
     yarn_factor: ?u8 = null,
     /// The cache-favoring pick (`--expert-cache-bias`), lossy; `off` / `0` = exact routing.
     expert_cache_bias: ?ExpertCacheBias = null,
@@ -706,8 +706,13 @@ fn kvQuantChoice(v: std.json.Value) ?[]const u8 {
 
 fn yarnChoice(v: std.json.Value) ?[]const u8 {
     return switch (v) {
-        .integer => |i| if (i == 2) "2" else if (i == 4) "4" else null,
-        .string => |t| if (std.mem.eql(u8, t, "2") or std.mem.eql(u8, t, "4")) t else null,
+        .integer => |i| if (i == 1) "1" else if (i == 2) "2" else if (i == 4) "4" else null,
+        .string => |t| if (std.mem.eql(u8, t, "1") or std.mem.eql(u8, t, "off") or std.mem.eql(u8, t, "native"))
+            "1"
+        else if (std.mem.eql(u8, t, "2") or std.mem.eql(u8, t, "4"))
+            t
+        else
+            null,
         else => null,
     };
 }
@@ -741,7 +746,7 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "ds41_cooler", .kind = .bool },
     .{ .name = "qwen_cooler", .kind = .bool },
     .{ .name = "max_tokens", .kind = .int, .min = 1, .max = std.math.maxInt(u32) },
-    .{ .name = "yarn_factor", .kind = .choice, .choices = &.{ "2", "4" }, .normalize = yarnChoice },
+    .{ .name = "yarn_factor", .kind = .choice, .choices = &.{ "1", "2", "4" }, .normalize = yarnChoice },
     .{ .name = "expert_cache_bias", .kind = .choice, .choices = &CacheBiasPreset.choices, .min = 0, .max = expert_cache_bias_max, .allow_number = true },
     .{ .name = "prefill_chunk_max", .kind = .choice, .choices = &chunk_choices, .normalize = chunkChoice },
     .{ .name = "prefill_chunk_min", .kind = .choice, .choices = &chunk_choices, .normalize = chunkChoice },
@@ -1044,7 +1049,7 @@ fn flagAboveWindow(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
     for (edits) |e| if (std.mem.eql(u8, e.key, "yarn_factor")) {
         const yarn = yarnOf(stateOf(existing, edits, "yarn_factor"));
         const window = windowUnder(fit, yarn);
-        const shown: ?u8 = if (yarn) |n| @intCast(n) else null; // yarnChoice keeps 2 and 4
+        const shown: ?u8 = if (yarn) |n| @intCast(n) else null; // yarnChoice keeps 1, 2 and 4
         const line = ctxAboveWindowLine(buf, fit.ctx_flag, window, shown, .flag) orelse return null;
         return .{ .key = "yarn_factor", .why = line };
     };
@@ -1977,16 +1982,29 @@ test "model_settings: server.port is a whole port from 1 to 65535, anything else
     try t.expectEqual(@as(f64, 65535), spec.max);
 }
 
-test "model_settings: yarn_factor is 2 or 4 in either spelling, offered and honoured only where the arch reads YaRN" {
+test "model_settings: yarn_factor is 1 (or off/native), 2, or 4 in either spelling, offered and honoured only where the arch reads YaRN" {
     const t = std.testing;
     var s = try parse(t.allocator,
-        \\{"/m/a": {"yarn_factor": "4"}, "/m/b": {"yarn_factor": 2}, "/m/c": {"yarn_factor": "3"}, "/m/d": {"yarn_factor": 8}, "/m/e": {"yarn_factor": true}, "/m/f": {"yarn_factor": 2.5}}
+        \\{"/m/a": {"yarn_factor": "4"}, "/m/b": {"yarn_factor": 2}, "/m/n1": {"yarn_factor": 1}, "/m/n2": {"yarn_factor": "1"}, "/m/n3": {"yarn_factor": "off"}, "/m/n4": {"yarn_factor": "native"}, "/m/z": {"yarn_factor": 0}, "/m/neg": {"yarn_factor": -1}, "/m/c": {"yarn_factor": "3"}, "/m/d": {"yarn_factor": 8}, "/m/e": {"yarn_factor": true}, "/m/f": {"yarn_factor": 2.5}, "/m/g": {"yarn_factor": null}}
     );
     defer s.deinit();
     try t.expectEqual(@as(?u8, 4), s.lookup("/m/a").yarn_factor);
     try t.expectEqual(@as(?u8, 2), s.lookup("/m/b").yarn_factor);
-    for ([_][]const u8{ "/m/c", "/m/d", "/m/e", "/m/f" }) |m| try t.expectEqual(@as(?u8, null), s.lookup(m).yarn_factor);
-    try t.expectEqualStrings("2", canonicalValue(findKey(&model_keys, "yarn_factor").?, .{ .integer = 2 }).string);
+    for ([_][]const u8{ "/m/n1", "/m/n2", "/m/n3", "/m/n4" }) |m| try t.expectEqual(@as(?u8, 1), s.lookup(m).yarn_factor);
+    for ([_][]const u8{ "/m/z", "/m/neg", "/m/c", "/m/d", "/m/e", "/m/f", "/m/g" }) |m| try t.expectEqual(@as(?u8, null), s.lookup(m).yarn_factor);
+    const spec = findKey(&model_keys, "yarn_factor").?;
+    try t.expectEqualStrings("1", canonicalValue(spec, .{ .integer = 1 }).string);
+    try t.expectEqualStrings("1", canonicalValue(spec, .{ .string = "1" }).string);
+    try t.expectEqualStrings("1", canonicalValue(spec, .{ .string = "off" }).string);
+    try t.expectEqualStrings("1", canonicalValue(spec, .{ .string = "native" }).string);
+    try t.expectEqualStrings("2", canonicalValue(spec, .{ .integer = 2 }).string);
+    try t.expectEqualStrings("4", canonicalValue(spec, .{ .integer = 4 }).string);
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .integer = 0 }));
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .integer = -1 }));
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .integer = 3 }));
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .integer = 8 }));
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .string = "0" }));
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .string = "auto" }));
 
     const qwen: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .reads_yarn = true };
     const other: Fit = .{ .arch = "glm5_next", .streams_experts = false, .has_vision = false, .reads_yarn = false };
@@ -1996,19 +2014,26 @@ test "model_settings: yarn_factor is 2 or 4 in either spelling, offered and hono
     var buf: [128]u8 = undefined;
     const edit: Edit = .{ .key = "yarn_factor", .value = .{ .string = "2" } };
     try t.expect(refuseEdits(qwen, null, &.{edit}, &buf) == null);
+    try t.expect(refuseEdits(qwen, null, &.{.{ .key = "yarn_factor", .value = .{ .string = "1" } }}, &buf) == null);
     const refused = refuseEdits(other, null, &.{edit}, &buf).?;
     try t.expectEqualStrings("yarn_factor", refused.key);
     try t.expect(std.mem.indexOf(u8, refused.why, "YaRN") != null);
+    const refused_native = refuseEdits(other, null, &.{.{ .key = "yarn_factor", .value = .{ .string = "1" } }}, &buf).?;
+    try t.expectEqualStrings("yarn_factor", refused_native.key);
     try t.expect(refuseEdits(other, null, &.{.{ .key = "yarn_factor", .value = null }}, &buf) == null);
+    try t.expect((Override{ .yarn_factor = 1 }).isEmpty() == false);
     try t.expect((Override{ .yarn_factor = 2 }).isEmpty() == false);
 
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "model-settings.json", .data = "{\"/m/a\":{\"yarn_factor\":\"2\"}}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "model-settings.json", .data = "{\"/m/a\":{\"yarn_factor\":\"2\"},\"/m/off\":{\"yarn_factor\":\"off\"},\"/m/nat\":{\"yarn_factor\":\"native\"},\"/m/one\":{\"yarn_factor\":1}}" });
     var dir_buf: [512]u8 = undefined;
     var path_buf: [600]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/model-settings.json", .{dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)]});
     try t.expectEqual(@as(?u8, 2), yarnFactorIn(t.allocator, t.io, path, "/m/a"));
+    try t.expectEqual(@as(?u8, 1), yarnFactorIn(t.allocator, t.io, path, "/m/off"));
+    try t.expectEqual(@as(?u8, 1), yarnFactorIn(t.allocator, t.io, path, "/m/nat"));
+    try t.expectEqual(@as(?u8, 1), yarnFactorIn(t.allocator, t.io, path, "/m/one"));
     try t.expectEqual(@as(?u8, null), yarnFactorIn(t.allocator, t.io, path, "/m/b"));
 }
 
@@ -2047,6 +2072,23 @@ test "model_settings: a save that leaves ctx_size above the window the model wou
     // A window the editor cannot know judges nothing.
     const unknown: Fit = .{ .arch = "x", .streams_experts = false, .has_vision = false };
     try t.expect(refuseEdits(unknown, bare, &.{.{ .key = "ctx_size", .value = .{ .integer = 1 << 30 } }}, &buf) == null);
+
+    // A pack that ships YaRN x4 (native 262144, default 1048576): setting yarn_factor="1" shrinks the window back to 262144.
+    const yarn_pack: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .reads_yarn = true, .context_cap = 1048576, .window_native = 262144, .window_default = 1048576 };
+    try t.expect(refuseEdits(yarn_pack, bare, &.{.{ .key = "ctx_size", .value = .{ .integer = 1048576 } }}, &buf) == null);
+    const native_refused = refuseEdits(yarn_pack, file(arena, "{\"ctx_size\":524288}"), &.{.{ .key = "yarn_factor", .value = .{ .string = "1" } }}, &buf).?;
+    try t.expectEqualStrings("ctx_size", native_refused.key);
+    try t.expectEqualStrings("ctx_size 524288 is above the 262144-token window this model has with yarn_factor 1; lower ctx_size first", native_refused.why);
+    // Lowering ctx_size to the native window alongside yarn_factor="1" succeeds; raising past 262144 under yarn_factor="1" is refused.
+    try t.expect(refuseEdits(yarn_pack, file(arena, "{\"ctx_size\":524288}"), &.{ .{ .key = "yarn_factor", .value = .{ .string = "1" } }, .{ .key = "ctx_size", .value = .{ .integer = 262144 } } }, &buf) == null);
+    const over_native = refuseEdits(yarn_pack, file(arena, "{\"yarn_factor\":\"1\"}"), &.{.{ .key = "ctx_size", .value = .{ .integer = 300000 } }}, &buf).?;
+    try t.expectEqualStrings("ctx_size 300000 is above the 262144-token window this model has with yarn_factor 1; lower ctx_size first", over_native.why);
+    // --ctx-size above native is refused when setting yarn_factor="1" on a YaRN x4 pack.
+    var yarn_pack_flag = yarn_pack;
+    yarn_pack_flag.ctx_flag = 524288;
+    const flag_native = refuseEdits(yarn_pack_flag, bare, &.{.{ .key = "yarn_factor", .value = .{ .string = "1" } }}, &buf).?;
+    try t.expectEqualStrings("yarn_factor", flag_native.key);
+    try t.expectEqualStrings("--ctx-size 524288 is above the 262144-token window this model has with yarn_factor 1; lower --ctx-size or yarn_factor", flag_native.why);
 }
 
 test "a hand-edited value the loader ignores gets one warning naming the model, the key, the value and what it takes" {

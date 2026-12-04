@@ -89,7 +89,11 @@ fn overrideValue(o: model_settings.Override, name: []const u8) ?std.json.Value {
     if (eql(u8, name, "ds41_cooler")) return if (o.ds41_cooler) |v| .{ .bool = v } else null;
     if (eql(u8, name, "qwen_cooler")) return if (o.qwen_cooler) |v| .{ .bool = v } else null;
     if (eql(u8, name, "max_tokens")) return if (o.max_tokens) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "yarn_factor")) return if (o.yarn_factor) |v| .{ .string = if (v == 2) "2" else "4" } else null;
+    if (eql(u8, name, "yarn_factor")) return if (o.yarn_factor) |v| .{ .string = switch (v) {
+        1 => "1",
+        2 => "2",
+        else => "4",
+    } } else null;
     if (eql(u8, name, "expert_cache_bias")) return if (o.expert_cache_bias) |v| v.toJsonValue() else null;
     if (eql(u8, name, "prefill_chunk_max")) return if (o.prefill_chunk_max) |v| .{ .integer = v } else null;
     if (eql(u8, name, "prefill_chunk_min")) return if (o.prefill_chunk_min) |v| .{ .integer = v } else null;
@@ -2452,7 +2456,70 @@ test "settings api: a save of yarn_factor for an arch that does not read YaRN is
     defer arena.deinit();
     const text = refusalMessage(arena.allocator(), other, null, &.{.{ .key = "yarn_factor", .value = .{ .string = "4" } }}).?;
     try testing.expectEqualStrings("\"yarn_factor\" cannot be set for this model: This model's RoPE has no YaRN context extension.", text);
+    const native_text = refusalMessage(arena.allocator(), other, null, &.{.{ .key = "yarn_factor", .value = .{ .string = "1" } }}).?;
+    try testing.expectEqualStrings("\"yarn_factor\" cannot be set for this model: This model's RoPE has no YaRN context extension.", native_text);
     try testing.expect(refusalMessage(arena.allocator(), other, null, &.{.{ .key = "yarn_factor", .value = null }}) == null);
+}
+
+test "settings api: yarn_factor 1/off/native canonicalizes to \"1\", round-trips through render and loaded_with, and rejects invalid values" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{
+        "{\"model\":\"m\",\"set\":{\"yarn_factor\":1}}",
+        "{\"model\":\"m\",\"set\":{\"yarn_factor\":\"1\"}}",
+        "{\"model\":\"m\",\"set\":{\"yarn_factor\":\"off\"}}",
+        "{\"model\":\"m\",\"set\":{\"yarn_factor\":\"native\"}}",
+    }) |body| {
+        const res = parseRequest(arena.allocator(), body);
+        try testing.expect(res == .ok);
+        try testing.expectEqual(@as(usize, 1), res.ok.model_edits.len);
+        try testing.expectEqualStrings("yarn_factor", res.ok.model_edits[0].key);
+        try testing.expectEqualStrings("1", res.ok.model_edits[0].value.?.string);
+    }
+    for ([_][]const u8{
+        "{\"model\":\"m\",\"set\":{\"yarn_factor\":0}}",
+        "{\"model\":\"m\",\"set\":{\"yarn_factor\":-1}}",
+        "{\"model\":\"m\",\"set\":{\"yarn_factor\":3}}",
+        "{\"model\":\"m\",\"set\":{\"yarn_factor\":8}}",
+        "{\"model\":\"m\",\"set\":{\"yarn_factor\":\"auto\"}}",
+    }) |body| {
+        try expectRejected(body, 400, "invalid_setting");
+    }
+
+    var file = try model_settings.parse(testing.allocator, "{\"/m/a\":{\"yarn_factor\":\"off\"}}");
+    defer file.deinit();
+    var locks: model_settings.LaunchLocks = .{};
+    const rows = [_]ModelRow{
+        .{
+            .id = "qwen",
+            .path = "/m/a",
+            .state = "ready",
+            .bytes = 5,
+            .rope = .{ .yarn = true, .factor = 4, .native = 262144, .window = 1048576 },
+            .loaded = .{ .yarn_factor = 1 },
+            .fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .reads_yarn = true, .context_cap = 262144, .window_native = 262144, .window_default = 1048576 },
+        },
+    };
+    const view: ServerView = .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 };
+    const body = try render(testing.allocator, "/h/s.json", &file, &rows, &locks, view);
+    defer testing.allocator.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    const model = parsed.value.object.get("models").?.array.items[0].object;
+    try testing.expectEqualStrings("1", model.get("settings").?.object.get("yarn_factor").?.object.get("file").?.string);
+    try testing.expectEqualStrings("1", model.get("loaded_with").?.object.get("yarn_factor").?.string);
+    // model_keys exposes choices ["1", "2", "4"] for yarn_factor.
+    var found_choices = false;
+    for (parsed.value.object.get("model_keys").?.array.items) |k| {
+        if (!std.mem.eql(u8, k.object.get("name").?.string, "yarn_factor")) continue;
+        const ch = k.object.get("choices").?.array.items;
+        try testing.expectEqual(@as(usize, 3), ch.len);
+        try testing.expectEqualStrings("1", ch[0].string);
+        try testing.expectEqualStrings("2", ch[1].string);
+        try testing.expectEqualStrings("4", ch[2].string);
+        found_choices = true;
+    }
+    try testing.expect(found_choices);
 }
 
 test "settings api: ds41_cooler is offered only where the arch has Sushi Cooler, disabled with the reason where the pack cannot use it, locked by --ds41-mlx-engine, and defaults on" {

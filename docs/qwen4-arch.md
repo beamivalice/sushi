@@ -228,13 +228,18 @@ native tree.
 - The native window is 262,144. A config that declares `rope_parameters.rope_type: "yarn"` (`factor`,
   `original_max_position_embeddings`) is read whole by `parseYarnRopeParameters`; the Sushi packs ship ×4 (1,048,576).
   Qwen is the only served arch whose RoPE reads YaRN (`Facts.reads_yarn`).
-- **`yarn_factor` ("2" or "4") is the per-model setting** (`model-settings.json`, Models page "Context extension").
-  Unset, the model's own `config.json` rules. Set, the config is parsed with `{"text_config":{"max_position_embeddings":
-  native×N,"rope_parameters":{"rope_type":"yarn","factor":N,"original_max_position_embeddings":native}}}` merged in
+- **`yarn_factor` ("1", "2", or "4") is the per-model setting** (`model-settings.json`, Models page "Context extension").
+  Unset, the model's own `config.json` rules. Set to `"1"` (also accepted as `1`, `"off"`, or `"native"` in
+  `model-settings.json` and `/v1/settings`, canonicalized to `"1"`), the config is parsed with
+  `{"text_config":{"max_position_embeddings":native,"rope_parameters":{"rope_type":"default"}}}` merged in so a pack
+  that ships YaRN resets to native RoPE and its `native` window (e.g. 262,144 instead of 1,048,576). Set to `"2"` or
+  `"4"`, the config is parsed with `{"text_config":{"max_position_embeddings":native×N,"rope_parameters":{"rope_type":
+  "yarn","factor":N,"original_max_position_embeddings":native}}}` merged in
   (`model.yarnOverrideDoc`; a flat config gets the same keys without `text_config`). `native` is the config's
   `original_max_position_embeddings` when it already declares YaRN, else its `max_position_embeddings`, so a factor
-  never stacks on a factor: ×2 on a Sushi pack gives 524,288, not 2,097,152. The use is the BF16 source (`rope_type:
-  default`) at 1M on a big machine, and custom packs that kept the native window.
+  never stacks on a factor: ×2 on a Sushi pack gives 524,288, not 2,097,152. The use is turning off a pack's built-in
+  YaRN (`"1"` / Off (native)) to keep the native window, or extending the BF16 source (`rope_type: default`) and custom
+  packs that kept the native window.
 - **One parse decides it**: `model.parseConfig` (load) and `model.parseConfigText` (the discovery stub's advertised
   `context_cap` and `context_length`) both read the saved factor through `model_settings.yarnFactorOf`, so they cannot
   disagree. `--config-overrides` merges AFTER the per-model overlay and wins key by key; when it names `rope_parameters`

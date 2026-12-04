@@ -821,9 +821,7 @@ pub fn modelFingerprintFor(allocator: std.mem.Allocator, io: std.Io, model_dir: 
 
 /// Persistence root; an explicit directory also isolates live cache tests.
 pub fn defaultBaseDir(allocator: std.mem.Allocator) ![]u8 {
-    return cacheBaseDir(allocator,
-        if (std.c.getenv("HOME")) |h| std.mem.span(h) else null,
-        if (std.c.getenv("SUSHI_PREFIX_CACHE_DIR")) |p| std.mem.span(p) else null);
+    return cacheBaseDir(allocator, if (std.c.getenv("HOME")) |h| std.mem.span(h) else null, if (std.c.getenv("SUSHI_PREFIX_CACHE_DIR")) |p| std.mem.span(p) else null);
 }
 
 fn cacheBaseDir(allocator: std.mem.Allocator, home: ?[]const u8, override: ?[]const u8) ![]u8 {
@@ -1007,12 +1005,17 @@ test "modelFingerprint: a per-model YaRN factor gets its own namespace, and no f
     defer testing.allocator.free(none);
     try testing.expectEqualStrings(plain, none);
 
+    const one = try modelFingerprintFor(testing.allocator, io, dir_a, null, 1);
+    defer testing.allocator.free(one);
     const two = try modelFingerprintFor(testing.allocator, io, dir_a, null, 2);
     defer testing.allocator.free(two);
     const four = try modelFingerprintFor(testing.allocator, io, dir_a, null, 4);
     defer testing.allocator.free(four);
     const two_again = try modelFingerprintFor(testing.allocator, io, dir_a, null, 2);
     defer testing.allocator.free(two_again);
+    try testing.expect(!std.mem.eql(u8, plain, one));
+    try testing.expect(!std.mem.eql(u8, one, two));
+    try testing.expect(!std.mem.eql(u8, one, four));
     try testing.expect(!std.mem.eql(u8, plain, two));
     try testing.expect(!std.mem.eql(u8, two, four));
     try testing.expectEqualStrings(two, two_again);

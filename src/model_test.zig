@@ -2472,13 +2472,44 @@ test "yarn_factor: a native checkpoint is extended from its own window, and the 
     }
 }
 
-test "yarn_factor: a config that already declares YaRN is re-scaled from its original window, never stacked" {
+test "yarn_factor: a config that already declares YaRN is re-scaled from its original window, never stacked, and 1 resets to native RoPE" {
     if (registry.ofModelType("qwen4_exp") == null) return error.SkipZigTest;
-    var c = try parseConfigFromJsonFor(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"), 2);
+    const yarn_doc = @embedFile("fixtures/model-configs/qwen4_exp.json");
+
+    // Unset (null) keeps the pack's declared YaRN x4 (262144 -> 1048576).
+    var def = try parseConfigFromJsonFor(testing.allocator, yarn_doc, null);
+    defer def.deinit(testing.allocator);
+    try testing.expect(def.rope_yarn);
+    try testing.expectEqual(@as(f32, 4), def.yarn_factor);
+    try testing.expectEqual(@as(u32, 262_144), def.yarn_orig_max_pos);
+    try testing.expectEqual(@as(u32, 1_048_576), def.max_position_embeddings);
+    try testing.expectEqual(@as(u32, 1_048_576), def.contextWindow());
+    try testing.expectEqual(@as(?u8, null), def.overrides.yarn_factor);
+
+    // yarn_factor = 1 overrides declared YaRN back to native RoPE (262144, no mscale/ramp), keeping sibling RoPE fields.
+    var native = try parseConfigFromJsonFor(testing.allocator, yarn_doc, 1);
+    defer native.deinit(testing.allocator);
+    try testing.expect(!native.rope_yarn);
+    try testing.expectEqual(@as(f32, 1.0), native.yarn_factor);
+    try testing.expectEqual(@as(u32, 0), native.yarn_orig_max_pos);
+    try testing.expectEqual(@as(f32, 1.0), native.yarn_attention_factor);
+    try testing.expectEqual(@as(u32, 262_144), native.max_position_embeddings);
+    try testing.expectEqual(@as(u32, 262_144), native.contextWindow());
+    try testing.expectEqual(@as(u32, 262_144), native.contextCap());
+    try testing.expectEqual(@as(?u8, 1), native.overrides.yarn_factor);
+    try testing.expectEqual(@as(f32, 10_000_000), native.rope_theta);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), native.partial_rotary_factor, 1e-6);
+    try testing.expect(native.mrope_interleaved);
+    try testing.expectEqualSlices(u32, &.{ 11, 11, 10 }, &native.mrope_section);
+
+    // yarn_factor = 2 re-scales from original 262144 -> 524288, never stacking on x4.
+    var c = try parseConfigFromJsonFor(testing.allocator, yarn_doc, 2);
     defer c.deinit(testing.allocator);
+    try testing.expect(c.rope_yarn);
     try testing.expectEqual(@as(f32, 2), c.yarn_factor);
     try testing.expectEqual(@as(u32, 262_144), c.yarn_orig_max_pos);
     try testing.expectEqual(@as(u32, 524_288), c.max_position_embeddings);
+    try testing.expectEqual(@as(?u8, 2), c.overrides.yarn_factor);
 }
 
 test "yarn_factor: an arch whose RoPE does not read YaRN parses as if unset; --config-overrides outranks the setting" {
@@ -2499,14 +2530,22 @@ test "yarn_factor: an arch whose RoPE does not read YaRN parses as if unset; --c
     try testing.expectEqual(@as(f32, 4), c.yarn_factor);
 }
 
-test "yarnOverrideDoc: the overlay nests under text_config only where the config does, and a window it cannot read is refused" {
+test "yarnOverrideDoc: the overlay nests under text_config only where the config does, resets to default for 1, and refuses unknown windows or 0" {
     const nested = try yarnOverrideDoc(testing.allocator, "{\"text_config\":{\"max_position_embeddings\":1000}}", 4);
     defer testing.allocator.free(nested);
     try testing.expectEqualStrings("{\"text_config\":{\"max_position_embeddings\":4000,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"original_max_position_embeddings\":1000}}}", nested);
+    const nested_native = try yarnOverrideDoc(testing.allocator, "{\"text_config\":{\"max_position_embeddings\":1048576,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"original_max_position_embeddings\":262144}}}", 1);
+    defer testing.allocator.free(nested_native);
+    try testing.expectEqualStrings("{\"text_config\":{\"max_position_embeddings\":262144,\"rope_parameters\":{\"rope_type\":\"default\"}}}", nested_native);
     const flat = try yarnOverrideDoc(testing.allocator, "{\"max_position_embeddings\":1000}", 2);
     defer testing.allocator.free(flat);
     try testing.expectEqualStrings("{\"max_position_embeddings\":2000,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":2.0,\"original_max_position_embeddings\":1000}}", flat);
+    const flat_native = try yarnOverrideDoc(testing.allocator, "{\"max_position_embeddings\":1000}", 1);
+    defer testing.allocator.free(flat_native);
+    try testing.expectEqualStrings("{\"max_position_embeddings\":1000,\"rope_parameters\":{\"rope_type\":\"default\"}}", flat_native);
     try testing.expectError(error.YarnNativeWindowUnknown, yarnOverrideDoc(testing.allocator, "{\"model_type\":\"x\"}", 2));
+    try testing.expectError(error.YarnNativeWindowUnknown, yarnOverrideDoc(testing.allocator, "{\"model_type\":\"x\"}", 1));
+    try testing.expectError(error.InvalidRopeScalingFactor, yarnOverrideDoc(testing.allocator, "{\"max_position_embeddings\":1000}", 0));
     try testing.expectError(error.YarnWindowTooLarge, yarnOverrideDoc(testing.allocator, "{\"max_position_embeddings\":4294967295}", 2));
 }
 
