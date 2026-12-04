@@ -46,6 +46,9 @@ pub const FormSpec = struct {
     ibv_devices: []const u8,
     config_digest: [16]u8 = @splat(0),
     deadline_ms: i64 = jaccl.DEFAULT_FORMATION_DEADLINE_MS,
+    /// Rank 0 only: called on the forming thread once the listener is open and before any other rank is
+    /// awaited, so the caller can let the followers start. An error before it means nobody was told to join.
+    listening: ?jaccl.Listening = null,
 };
 
 pub var rank: u32 = 0;
@@ -62,6 +65,8 @@ var lead_tid: ?std.Thread.Id = null;
 var grp: ?jaccl.JacclGroup = null;
 /// Outlives every group, so `cancelLink` from another thread never reads a group being formed or freed.
 var link_failure: jaccl.FailureState = .{};
+/// Set by `cancelLink`, cleared by the teardown that ends the attempt it was meant for.
+var cancel_asked: std.atomic.Value(bool) = .init(false);
 var grp_alloc: ?std.mem.Allocator = null;
 var live_digest: [16]u8 = @splat(0);
 var live_coord: ?[]u8 = null;
@@ -334,12 +339,28 @@ fn liveSessionMatches(cur: LiveSession, want: LiveSession) bool {
 
 /// Launch-time bring-up from the configured or environment settings; waits out ranks that still load.
 pub fn init(allocator: std.mem.Allocator) !void {
-    return bringUp(allocator, jaccl.DEFAULT_COORD_DEADLINE_MS);
+    errdefer dropCancel();
+    return bringUp(allocator, jaccl.DEFAULT_COORD_DEADLINE_MS, null);
 }
 
 /// Live switch into `spec`'s group on the inference thread: replaces any group in place and is formed, handshake
-/// included, inside `spec.deadline_ms`. On any error the rank is back in TP1 with nothing left open.
+/// included, inside `spec.deadline_ms`. On any error the rank is back in TP1 with nothing left open, and
+/// `error.TpTeardownFailed` outranks every other error: the old group or the failed formation left link state.
 pub fn form(allocator: std.mem.Allocator, spec: FormSpec) !void {
+    const refused = jaccl.release_failures.load(.monotonic);
+    const attempt = formAttempt(allocator, spec);
+    if (attempt) |_| {
+        if (jaccl.release_failures.load(.monotonic) == refused) return;
+    } else |_| {}
+    toTp1();
+    if (jaccl.release_failures.load(.monotonic) != refused) {
+        log.err("[tp] formation left RDMA state behind ({d} bytes still pinned)\n", .{jaccl.pinned_bytes.load(.monotonic)});
+        return error.TpTeardownFailed;
+    }
+    return attempt;
+}
+
+fn formAttempt(allocator: std.mem.Allocator, spec: FormSpec) !void {
     try setConfig(allocator, .{
         .rank = spec.rank,
         .world_size = spec.world_size,
@@ -347,35 +368,44 @@ pub fn form(allocator: std.mem.Allocator, spec: FormSpec) !void {
         .ibv_devices = spec.ibv_devices,
         .config_digest = spec.config_digest,
     });
-    bringUp(allocator, spec.deadline_ms) catch |err| {
-        release() catch |leaked| {
-            log.err("[tp] formation failed ({s}) and its teardown left RDMA state behind\n", .{@errorName(err)});
-            return leaked;
-        };
-        return err;
-    };
+    try bringUp(allocator, spec.deadline_ms, spec.listening);
+    // A cancel that landed after the last exchange, or on a group that was already live, still ends the attempt.
+    if (cancel_asked.load(.seq_cst)) return error.JacclCancelled;
 }
 
-/// Live switch back to TP1. Pins rank 0 of 1 so a later load never re-forms the group that was left.
+/// Live switch back to TP1. A leader first sends its followers the shutdown header, so each leaves its wait as
+/// a planned exit and not a lost link. Pins rank 0 of 1 so a later load never re-forms the group that was left.
 /// `error.TpTeardownFailed`: the kernel refused an RDMA release, so this process still holds link state.
 pub fn release() error{TpTeardownFailed}!void {
     const refused = jaccl.release_failures.load(.monotonic);
+    lead(.shutdown, .{}, &.{}) catch {};
+    toTp1();
+    if (jaccl.release_failures.load(.monotonic) != refused) return error.TpTeardownFailed;
+}
+
+fn toTp1() void {
     deinit();
     clearConfig();
     cfg_rank = 0;
     cfg_size = 1;
-    if (jaccl.release_failures.load(.monotonic) != refused) return error.TpTeardownFailed;
 }
 
 /// Any thread: ends the formation in flight and every wait on the live group (a follower's idle wait, a
-/// collective) with `error.JacclCancelled` or `error.TpLost`. Latches until the next `deinit` or `release`,
-/// so a cancel that arrives with nothing live stops the next formation once.
+/// collective) with `error.JacclCancelled` or `error.TpLost`. Latches until the next `deinit`, `release` or
+/// failed `form`, through the teardown of a group that formation replaces, so a cancel that arrives with
+/// nothing live stops the next formation once.
 pub fn cancelLink() void {
+    cancel_asked.store(true, .seq_cst);
     link_failure.cancel();
 }
 
-fn bringUp(allocator: std.mem.Allocator, deadline_ms: i64) !void {
-    const formed_by_ns = core.nowNs() +| @as(u64, @intCast(@max(deadline_ms, 1))) *| std.time.ns_per_ms;
+/// True from `cancelLink` until the rank is torn down: a wait that ended meanwhile with `error.TpLost` was
+/// this rank leaving its group, not a lost peer.
+pub fn leaving() bool {
+    return cancel_asked.load(.seq_cst);
+}
+
+fn bringUp(allocator: std.mem.Allocator, deadline_ms: i64, listening: ?jaccl.Listening) !void {
     const rs = try peekRankSize();
     if (rs.size <= 1) {
         if (grp != null or worker_thread != null or isLost() or size > 1) deinit();
@@ -394,7 +424,7 @@ fn bringUp(allocator: std.mem.Allocator, deadline_ms: i64) !void {
         planned_size = rs.size;
         return;
     }
-    if (grp != null or worker_thread != null or isLost() or size > 1) deinit();
+    if (grp != null or worker_thread != null or isLost() or size > 1) takeDown();
     const coord = cur_coord orelse {
         log.err("[tp] world_size={d} requires coordinator (--tp-coord / MLX_JACCL_COORDINATOR)\n", .{rs.size});
         return error.TpMissingCoordinator;
@@ -418,10 +448,11 @@ fn bringUp(allocator: std.mem.Allocator, deadline_ms: i64) !void {
         }
         break :blk false;
     };
-    errdefer link_failure.reset();
     grp = try jaccl.JacclGroup.initWithOptions(allocator, rs.rank, rs.size, ibv, coord, ordered_rs, .{
         .deadline_ms = deadline_ms,
         .failure = &link_failure,
+        .listening = listening,
+        .commit_later = true,
     });
     errdefer {
         if (grp) |*g| {
@@ -440,15 +471,12 @@ fn bringUp(allocator: std.mem.Allocator, deadline_ms: i64) !void {
             }
         };
         var side = SideAdapter{ .g = &grp.? };
-        // The handshake spends what the formation left of its deadline, never a fresh collective timeout.
-        const collective_ns = jaccl.resolvedCollectiveTimeoutNs();
-        const left_ns: i64 = @intCast(@min(@max(formed_by_ns -| core.nowNs(), std.time.ns_per_ms), @as(u64, @intCast(collective_ns))));
-        side.g.setCollectiveTimeoutNs(left_ns);
+        // Still inside the formation: the handshake ends at the same deadline as the exchanges before it.
         rpc.exchangeHandshake(rpc.Channel.from(SideAdapter, &side), hs) catch |err| {
             log.err("[tp] startup handshake failed (rank {d}/{d}): {s}\n", .{ rs.rank, rs.size, @errorName(err) });
             return err;
         };
-        side.g.setCollectiveTimeoutNs(collective_ns);
+        try side.g.commit();
     }
     const dev = try metal.device();
     const gbuf = try dev.alloc(64);
@@ -532,6 +560,17 @@ pub fn cancelForShutdown() void {
 /// Cancels active worker poll loops before joining so shutdown never hangs on a lost peer, and
 /// resets lost/configured state cleanly so subsequent reloads recover without process restart.
 pub fn deinit() void {
+    takeDown();
+    dropCancel();
+}
+
+fn dropCancel() void {
+    link_failure.reset();
+    cancel_asked.store(false, .seq_cst);
+}
+
+/// `deinit` for the group a formation replaces: a `cancelLink` meant for that formation stays latched.
+fn takeDown() void {
     if (worker_thread) |thr| {
         if (!isLost() and !shutting_down.load(.acquire) and rdma_queue.err_seq.load(.acquire) == 0 and rdma_seq > 0) {
             const deadline_ns: u64 = rdma_queue.deinit_drain_ns;
@@ -570,6 +609,7 @@ pub fn deinit() void {
         grp = null;
     }
     link_failure.reset();
+    if (cancel_asked.load(.seq_cst)) link_failure.cancel();
     if (grp_alloc) |a| {
         if (live_coord) |c| a.free(c);
         if (live_ibv) |i| a.free(i);
@@ -1508,7 +1548,7 @@ fn expectTp1() !void {
     const t = std.testing;
     try t.expectEqual(@as(u32, 1), size);
     try t.expectEqual(@as(u32, 0), rank);
-    try t.expect(!configured() and !isLost() and !link_failure.isCancelled());
+    try t.expect(!configured() and !isLost() and !link_failure.isCancelled() and !leaving());
     try t.expectEqual(slice_plan.RankSize{ .rank = 0, .size = 1 }, try peekRankSize());
 }
 
@@ -1618,4 +1658,127 @@ test "tp: cancelLink ends a formation in flight and latches only until the rank 
     cancelLink();
     try t.expectError(error.JacclCancelled, init(t.allocator));
     try t.expect(!link_failure.isCancelled());
+}
+
+const TestListener = struct {
+    reports: u32 = 0,
+    /// Stands in for a release the device refused somewhere inside the formation.
+    refuse_release: bool = false,
+
+    fn ready(ctx: *anyopaque) void {
+        const self: *TestListener = @ptrCast(@alignCast(ctx));
+        self.reports += 1;
+        if (self.refuse_release) _ = jaccl.release_failures.fetchAdd(1, .monotonic);
+    }
+
+    fn spec(self: *TestListener, coordinator: []const u8) FormSpec {
+        return .{
+            .rank = 0,
+            .world_size = 2,
+            .coordinator = coordinator,
+            .ibv_devices = test_pair_mesh,
+            .deadline_ms = 60,
+            .listening = .{ .ctx = self, .ready = ready },
+        };
+    }
+};
+
+test "tp: a forming leader reports its listener once, and never when the bind fails" {
+    const t = std.testing;
+    defer clearConfig();
+    defer deinit();
+
+    // Port 0 binds a free port; no follower ever joins it.
+    var open: TestListener = .{};
+    try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, open.spec("127.0.0.1:0")));
+    try t.expectEqual(@as(u32, 1), open.reports);
+    try expectTp1();
+
+    var refused: TestListener = .{};
+    try t.expectError(error.JacclTcpBindFailed, form(t.allocator, refused.spec(test_dead_coordinator)));
+    try t.expectEqual(@as(u32, 0), refused.reports);
+    try expectTp1();
+}
+
+test "tp: a release the device refused anywhere inside a formation is reported as a teardown failure" {
+    const t = std.testing;
+    defer clearConfig();
+    defer deinit();
+
+    var leaky: TestListener = .{ .refuse_release = true };
+    try t.expectError(error.TpTeardownFailed, form(t.allocator, leaky.spec("127.0.0.1:0")));
+    try t.expectEqual(@as(u32, 1), leaky.reports);
+    try expectTp1();
+    try release();
+}
+
+test "tp: a formation that cannot even store its settings leaves the rank in TP1, not its launch group" {
+    const t = std.testing;
+    defer clearConfig();
+    defer deinit();
+
+    const launch = [_][2][*:0]const u8{ .{ "MLX_RANK", "1" }, .{ "MLX_WORLD_SIZE", "2" } };
+    var prior: [launch.len]?[:0]u8 = @splat(null);
+    defer for (launch, prior) |kv, was| {
+        if (was) |value| {
+            _ = setenv(kv[0], value, 1);
+            t.allocator.free(value);
+        } else _ = unsetenv(kv[0]);
+    };
+    for (launch, &prior) |kv, *was| {
+        if (std.c.getenv(kv[0])) |value| was.* = try t.allocator.dupeSentinel(u8, std.mem.span(value), 0);
+        _ = setenv(kv[0], kv[1], 1);
+    }
+    try t.expectEqual(slice_plan.RankSize{ .rank = 1, .size = 2 }, try peekRankSize());
+
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    try t.expectError(error.OutOfMemory, form(failing.allocator(), .{
+        .rank = 1,
+        .world_size = 2,
+        .coordinator = test_dead_coordinator,
+        .ibv_devices = test_pair_mesh,
+        .deadline_ms = 40,
+    }));
+    try expectTp1();
+}
+
+test "tp: a cancel survives the teardown of the group a formation replaces, and marks the rank as leaving" {
+    const t = std.testing;
+    defer clearConfig();
+    defer deinit();
+
+    try t.expect(!leaving());
+    // The rank still carries a group whose link died and whose waits were cancelled; forming again first tears
+    // that down, and the cancel its own teardown left behind does not stop the new formation.
+    size = 2;
+    markLost();
+    link_failure.cancel();
+    try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, .{
+        .rank = 1,
+        .world_size = 2,
+        .coordinator = test_dead_coordinator,
+        .ibv_devices = test_pair_mesh,
+        .deadline_ms = 40,
+    }));
+    try expectTp1();
+
+    // A cancel asked for from outside does.
+    size = 2;
+    markLost();
+    cancelLink();
+    try t.expect(leaving());
+    const t0 = core.nowNs();
+    try t.expectError(error.JacclCancelled, form(t.allocator, .{
+        .rank = 1,
+        .world_size = 2,
+        .coordinator = test_dead_coordinator,
+        .ibv_devices = test_pair_mesh,
+        .deadline_ms = 3_000,
+    }));
+    try t.expect((core.nowNs() -| t0) / std.time.ns_per_ms < 1_500);
+    try expectTp1();
+
+    cancelLink();
+    try release();
+    try t.expect(!leaving());
 }
