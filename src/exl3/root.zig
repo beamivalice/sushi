@@ -7,7 +7,7 @@ const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
 /// The sushi version this copy of the module was cut at; the sushi tests check it against build.zig.zon.
-pub const version: []const u8 = "1.9.0";
+pub const version: []const u8 = "1.9.1-dev1";
 pub const device = @import("device.zig");
 pub const policy = @import("policy.zig");
 pub const format = @import("expert_exl3.zig");
@@ -872,7 +872,9 @@ test "GLM clamped EXL3 rejects malformed banks before kernel dispatch" {
     }
 }
 
-test { _ = coop_rows2; }
+test {
+    _ = coop_rows2;
+}
 
 test {
     _ = rate_groups;

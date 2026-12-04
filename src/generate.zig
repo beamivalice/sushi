@@ -392,6 +392,10 @@ pub const Generator = struct {
     /// zero; nonzero when the head keeps only a suffix of a restored/long
     /// prompt. Used to map the sidecar's relative offsets into Qwen M-RoPE.
     mtp_position_base: usize = 0,
+    /// Snapshot of `mtp_position_base + mtpCommittedHistoryLen()` captured
+    /// when `releaseGpuState` frees `mtp_cache`, so post-release telemetry
+    /// (`mtpHistoryEnd`) still reports the committed head history end.
+    mtp_released_history_end: usize = 0,
     /// CONFIGURED max tokens drafted per round (verify length = depth + 1); the
     /// floor is `depth_bounds.active.min`.
     mtp_depth: u32 = mtp_mod.DEFAULT_DEPTH,
@@ -1308,6 +1312,7 @@ pub const Generator = struct {
             self.has_last_hidden = false;
         }
         if (self.mtp_cache) |*mc| {
+            self.mtp_released_history_end = self.mtp_position_base + self.mtpCommittedHistoryLen();
             mc.deinit();
             self.mtp_cache = null;
         }
@@ -1942,6 +1947,13 @@ pub const Generator = struct {
             if (self.mtp_pre_draft) |*pd| pd.off0 else null,
             if (self.mtp_hist_stash) |*st| st.off0 else null,
         );
+    }
+
+    /// Absolute token position reached by the MTP head's committed history,
+    /// preserved after `releaseGpuState` frees `mtp_cache`; 0 when MTP was never active.
+    pub fn mtpHistoryEnd(self: *const Generator) usize {
+        if (self.mtp_cache != null) return self.mtp_position_base + self.mtpCommittedHistoryLen();
+        return self.mtp_released_history_end;
     }
 
     pub fn mtpMropeContext(self: *const Generator) ?mtp_mod.MropeContext {
@@ -3313,4 +3325,50 @@ test "L-84: stall timeout keeps finish_reason=length and records finish_details=
     try testing.expect(gen.checkBudgetStop());
     try testing.expectEqualStrings("length", gen.finish_reason);
     try testing.expectEqual(@as(?[]const u8, null), gen.finish_details);
+}
+
+test "mtpHistoryEnd: preserves committed head history end across idempotent releaseGpuState calls" {
+    if (comptime !drafter.Drafter.has("mimo2")) return error.SkipZigTest;
+    const MimoCache = @FieldType(@FieldType(MtpCacheRef, "u"), "mimo2");
+    const MimoState = @typeInfo(@FieldType(MimoCache, "st")).pointer.child;
+
+    var xfm: Trunk = undefined;
+    const ctx: ForwardCtx = undefined;
+
+    // Inactive MTP reports 0 even with nonzero mtp_position_base, before and after release.
+    var inactive = Generator.initForTest(&xfm, ctx, &.{}, testing.io);
+    inactive.mtp_position_base = 100;
+    try testing.expectEqual(@as(usize, 0), inactive.mtpHistoryEnd());
+    inactive.releaseGpuState(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), inactive.mtpHistoryEnd());
+
+    // Live MTP cache: releaseGpuState snapshots base + committed len before freeing
+    // mtp_cache and mtp_hist_stash, and a second releaseGpuState call does not clobber it.
+    const st = try testing.allocator.create(MimoState);
+    st.* = .{ .allocator = testing.allocator, .hid_base = 12, .hid_len = 500 };
+
+    var gen = Generator.initForTest(&xfm, ctx, &.{}, testing.io);
+    gen.mtp_position_base = 94;
+    gen.mtp_cache = MtpCacheRef.of("mimo2", .{ .st = st });
+    try testing.expectEqual(@as(usize, 606), gen.mtpHistoryEnd());
+
+    // A pending stash clamps committed history below the raw cache step (512 -> 506).
+    gen.mtp_hist_stash = .{
+        .ids = .{ .ctx = null },
+        .hidden = .{ .ctx = null },
+        .n = 2,
+        .off0 = 506,
+    };
+    try testing.expectEqual(@as(usize, 600), gen.mtpHistoryEnd());
+
+    gen.releaseGpuState(testing.allocator);
+    try testing.expect(gen.mtp_cache == null);
+    try testing.expect(gen.mtp_hist_stash == null);
+    try testing.expectEqual(@as(usize, 0), gen.mtpCommittedHistoryLen());
+    try testing.expectEqual(@as(usize, 600), gen.mtpHistoryEnd());
+
+    // Idempotent second release (as in Generator.deinit) must keep the recorded end.
+    gen.releaseGpuState(testing.allocator);
+    try testing.expect(gen.mtp_cache == null);
+    try testing.expectEqual(@as(usize, 600), gen.mtpHistoryEnd());
 }

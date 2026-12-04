@@ -575,7 +575,7 @@ pub const Group = struct {
             out.finish[i] = s.finish_reason;
             if (s.legacy_gen) |*g| {
                 out.planner[i] = .{ g.mtp_planner_plain_ticks, g.mtp_planner_prime_ticks, g.mtp_planner_spec_rounds };
-                if (g.mtp_cache != null) out.head_at[i] = g.mtp_position_base + g.mtpCommittedHistoryLen();
+                out.head_at[i] = g.mtpHistoryEnd();
             }
             try out.published[i].appendSlice(a, s.out_buf.items);
         }
