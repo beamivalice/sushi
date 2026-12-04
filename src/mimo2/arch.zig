@@ -20,9 +20,8 @@ pub const default_arch = true;
 
 pub const packs = struct { // slot:packs (S2h)
     pub const product = "MiMo-V2.6-Flash";
-    pub const aliases = [_]@import("../arch/packs.zig").Alias{
-        .{ .name = "mimo-v2.6-flash", .tag = "2.3bpw", .repo = "beamster/MiMo-V2.6-Flash-Sushi-2.3bpw", .is_default = true, .tier_gb = 128, .recommend_gb = 128, .serve_flags = "--ctx-size 1048576" },
-    };
+    pub const published: bool = false;
+    pub const aliases = [_]@import("../arch/packs.zig").Alias{};
 };
 pub const flags = @import("mimo2_flags.zig"); // slot:flags (S2h)
 

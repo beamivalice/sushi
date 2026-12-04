@@ -28,10 +28,10 @@ const GiB = 2 ** 30;
 const pack = (repo, extra) => ({ repo, name: repo.split('/')[1], tag: '', size_bytes: 40 * GiB, tier_gb: null, fits: null, recommended: false, installed: false, path: null, partial_bytes: null, update: null, launch: null, ...extra });
 const PACKS = [
   pack('beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw', { name: 'qwen3.8-flash-next', tag: '2.75bpw', tier_gb: 64, fits: true, recommended: true }),
-  pack('beamster/MiMo-V2.6-Flash-Sushi-2.3bpw', { name: 'mimo-v2.6-flash', tag: '2.3bpw', tier_gb: 128, fits: false }),
+  pack('beamster/GLM-5.3-Flash-Sushi-2.4bpw', { name: 'glm-5.3-flash', tag: '2.4bpw', tier_gb: 128, fits: false }),
   pack('beamster/GLM-5.3-Flash-Sushi-2bpw', { name: 'glm-5.3-flash', tag: '2bpw', tier_gb: 96, fits: false, partial_bytes: 3 * GiB }),
   pack('beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw', { name: 'deepseek-v4.1-flash', tag: '1.75bpw', tier_gb: 96, fits: false, streams_experts: true, installed: true, path: '/m/d', launch: "sushi serve --model '/m/d'", update: { current: '1.0', latest: '2.0' } }),
-  pack('beamster/Qwen3.8-Flash-Next-Sushi-4bpw', { name: 'qwen3.8-flash-next', tag: '4bpw', tier_gb: 96, fits: false, installed: true, path: '/m/beamster/Qwen3.8-Flash-Next-Sushi-4bpw', launch: "sushi serve --model '/m/q4' --mtp" }),
+  pack('beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw', { name: 'qwen3.8-flash-next', tag: '4bpw', tier_gb: 96, fits: false, installed: true, path: '/m/beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw', launch: "sushi serve --model '/m/q4' --mtp" }),
 ];
 
 function makeServer() {
@@ -101,11 +101,11 @@ async function main() {
       assert.equal(await page.$('#navDownloads'), null, 'Downloads is no tab of its own');
       assert.match(await page.textContent('#dlMac'), /64 GB of memory/);
       assert.match(await page.textContent('#dlMac'), /500 GiB free on Macintosh HD/);
-      const qwen = row(PACKS[0].repo), mimo = row(PACKS[1].repo), glm = row(PACKS[2].repo), ds = row(PACKS[3].repo);
+      const qwen = row(PACKS[0].repo), glm24 = row(PACKS[1].repo), glm = row(PACKS[2].repo), ds = row(PACKS[3].repo);
       assert.match(await page.textContent(qwen), /Recommended for this Mac/);
       assert.match(await page.textContent(`${qwen} .act`), /^Download$/);
-      assert.match(await page.textContent(mimo), /Needs 128 GB/);
-      assert.match(await page.textContent(mimo), /this Mac has 64 GB/);
+      assert.match(await page.textContent(glm24), /Needs 128 GB/);
+      assert.match(await page.textContent(glm24), /this Mac has 64 GB/);
       assert.match(await page.textContent(`${glm} .act`), /^Resume$/);
       assert.match(await page.textContent(glm), /3\.00 GiB on disk, not complete/);
       assert.match(await page.textContent(ds), /Downloaded/);
@@ -116,7 +116,7 @@ async function main() {
       assert.equal(await page.getAttribute(`${glm} .act button`, 'aria-label'), 'Resume glm-5.3-flash:2bpw');
 
       // A pack above this Mac's RAM asks first; Cancel sends nothing.
-      await page.click(`${mimo} .act button`);
+      await page.click(`${glm24} .act button`);
       await page.waitForSelector('#confirmDialog[open]');
       assert.match(await page.textContent('#cdBody'), /Made for Macs with 128 GB of memory or more/);
       await page.click('#cdCancel');
@@ -131,7 +131,7 @@ async function main() {
       const q4 = row(PACKS[4].repo);
       assert.equal(await page.getAttribute(`${q4} .act button`, 'aria-label'), 'Open qwen3.8-flash-next:4bpw in Installed');
       await page.click(`${q4} .act button`);
-      await page.waitForFunction(() => location.pathname === '/models' && location.hash === '#Qwen3.8-Flash-Next-Sushi-4bpw');
+      await page.waitForFunction(() => location.pathname === '/models' && location.hash === '#Qwen3.8-Flash-Next-Sushi-STQ-4bpw');
       assert.equal(await page.getAttribute('#modelsTabInstalled', 'aria-current'), 'page');
       assert.equal(await page.isVisible('#downloadsPanel'), false);
       await page.click('#modelsTabAvailable');

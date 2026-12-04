@@ -26,7 +26,7 @@ If you already have a pack downloaded locally, re-running `sushi pull` fetches *
 sushi pull deepseek-v4.1-flash:2.7bpw
 
 # Qwen3.8-Flash-Next
-sushi pull qwen3.8-flash-next:stq-4bpw
+sushi pull qwen3.8-flash-next:4bpw
 ```
 
 ---

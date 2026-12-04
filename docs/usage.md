@@ -28,7 +28,7 @@ largest context per Mac: [README, Memory](../README.md#memory).
 ## `sushi pull` and `sushi list`
 
 `sushi pull <model>` downloads a pack into `~/.sushi/models/beamster/<repo>`, where `sushi serve` and `sushi run` find it
-by name. `<model>` is a short name (`qwen3.8-flash-next[:tag]`, `mimo-v2.6-flash`, `glm-5.3-flash[:tag]`,
+by name. `<model>` is a short name (`qwen3.8-flash-next[:tag]`, `glm-5.3-flash[:tag]`,
 `deepseek-v4.1-flash[:tag]`, `hy4-flash[:tag]`) or `beamster/<repo>`; packs from any other org are refused. A rerun downloads only what is missing
 or changed, so it finishes an interrupted pull; until then the folder holds `.pull-incomplete`. A private repo pulls after
 `hf auth login` or with `HF_TOKEN`. A peer that accepts and never answers cannot hold a pull: every request a pull
@@ -58,19 +58,18 @@ it may still run streamed ([Choosing a pack and streaming](usage-streaming.md)),
 
 | pack | runs in memory from | recommended from |
 |---|---:|---:|
-| Qwen3.8-Flash-Next-Sushi-2bpw | 48 GB | 32 GB (streamed) |
+| Qwen3.8-Flash-Next-Sushi-STQ-2bpw | 48 GB | 32 GB (streamed) |
 | Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw | 64 GB | 64 GB |
-| Qwen3.8-Flash-Next-Sushi-4bpw | 96 GB | 96 GB |
+| Qwen3.8-Flash-Next-Sushi-STQ-4bpw | 96 GB | 96 GB |
 | GLM-5.3-Flash-Sushi-2bpw | 96 GB | 96 GB |
 | GLM-5.3-Flash-Sushi-2.4bpw | 128 GB | 128 GB |
-| MiMo-V2.6-Flash-Sushi-2.3bpw | 128 GB | 128 GB |
 | DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw | 96 GB (experts streamed) | 96 GB |
 | DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw | 64 GB (experts streamed; resident from 256 GB) | 256 GB |
 | Hy4-Flash-Sushi-STQ-2.25bpw | 64 GB | 48 GB (streamed) |
 | Hy4-Flash-Sushi-STQ-4bpw | 96 GB | 96 GB |
 
 Sizes are the whole download; a Qwen pack's n-gram table, DeepSeek's 189 GiB of Engram tables and Hy4-Flash's Engram tables stay on the SSD and are
-never loaded. Offline, `sushi list` shows only the models on disk. Step-5 (`step5_vl`) is experimental with no published STQ pack yet, so `sushi pull` and `sushi list` do not offer a Step-5 pack alias ([step5-arch](step5-arch.md)).
+never loaded. Offline, `sushi list` shows only the models on disk. Step-5 (`step5_vl`) is experimental with no published STQ pack yet, and MiMo-V2.6-Flash (`mimo_v2`) is unsupported (existing packs on disk still load, and explicit `sushi pull beamster/<repo>` still works), so `sushi pull`, `sushi list`, and WebUI Available do not offer aliases or recommendations for them ([step5-arch](step5-arch.md)).
 
 A pack carries a revision in `config.json` (`pack_revision.id`; a pack without it is revision 1.0). When Hugging Face
 publishes a higher revision of a pack you have downloaded, `sushi list` prints, under its row,
@@ -83,7 +82,7 @@ unless `--no-update-check` or the Settings page's pack check is off.
 ### Downloading from the web page
 
 The web page's **Models** tab (Cmd+3) does the same in the browser: its **Available** list (`/downloads`) shows every
-Sushi pack published on Hugging Face (the ones this build knows, and any newer public `-Sushi-` repo of `beamster`) with
+current Sushi pack published on Hugging Face (the ones this build knows, and any newer public `-Sushi-` repo of `beamster`, excluding retired legacy packs) with
 its size, marks the pack `sushi list` recommends for this Mac's memory, says "Needs N GB" for one above it (still
 downloadable, after a confirm), and shows which are downloaded, partly downloaded or have an update. Download saves into
 the models folder shown on the Models tab (`--model-dir` when given, else `server.models_dir`, else `~/.sushi/models`) under
@@ -109,11 +108,11 @@ sudo sysctl iogpu.wired_limit_mb=<N> vm.global_user_wire_limit=<N × 1048576> vm
 
 The standard N is the Mac's RAM in MB less 4096 (45056 on a 48 GB Mac, 61440 on 64 GB, 94208 on 96 GB, 126976 on 128 GB); the launch headings below use conservative ceilings (leaving extra macOS headroom) or higher DeepSeek/Hy4 ceilings. A model's page in the dashboard shows the three limits as they are now and this command with that N, ready to copy. sushi reads the GPU limit when it starts, so restart it after running the command; the page says so while the two differ.
 
-**48 GB Mac, Qwen Sushi-2bpw** (limit 43000)
+**48 GB Mac, Qwen Sushi-STQ-2bpw** (limit 43000)
 
 ```bash
 sushi pull qwen3.8-flash-next:2bpw
-sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-2bpw \
+sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw \
   --mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 131072 \
   --max-tokens 32000 --prefix-cache-disk 20GB --temp 1
 ```
@@ -132,11 +131,11 @@ sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bp
 The 32 to 64 GB Qwen recipes pass `--qwen-gdn 16`: a bf16 recurrent state halves every cache checkpoint (about 54 MB
 each). 96 GB and up keep the f32 default. Context is set explicitly because auto-context reads free memory.
 
-**96 GB+ Mac, Qwen Sushi-4bpw** (limit 90000 on 96 GB, 120000 on 128 GB)
+**96 GB+ Mac, Qwen Sushi-STQ-4bpw** (limit 90000 on 96 GB, 120000 on 128 GB)
 
 ```bash
 sushi pull qwen3.8-flash-next:4bpw
-sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-4bpw \
+sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw \
   --mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 500000 --prefill-chunk-max 2048 \
   --max-tokens 64000 --prefix-cache-disk 20GB --temp 1
 ```
@@ -145,16 +144,6 @@ sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-4bpw \
 [DFlash2 assistant](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) (Apache-2.0, 1.2 GB); rounds verify
 between `--drafter-min-depth` (2) and `--drafter-max-depth` (8) rows, and greedy output equals MTP's byte for byte.
 Speed per pack and context: [qwen4-perf](qwen4-perf.md#dflash2).
-
-**128 GB Mac, MiMo-V2.6-Flash-Sushi-2.3bpw** (limit 120000). Unsupported: it still loads, but from 1.5.1 releases do
-not test, benchmark or tune it; 1.5.0 is the last release that supports it.
-
-```bash
-sushi pull mimo-v2.6-flash
-sushi serve --model ~/.sushi/models/beamster/MiMo-V2.6-Flash-Sushi-2.3bpw --ctx-size 1048576
-```
-
-MTP, 8-bit KV and thinking are on by default.
 
 **96 GB Mac, GLM-5.3-Flash-Sushi-2bpw** (limit 90000) and **128 GB Mac, GLM-5.3-Flash-Sushi-2.4bpw** (limit 120000)
 
