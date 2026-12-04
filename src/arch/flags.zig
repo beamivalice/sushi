@@ -357,7 +357,7 @@ pub fn settingsSsdPrefetchIgnoredLine(config: *const model.ModelConfig) ?[]const
 /// A non-zero `--expert-cache-bias` (flag or model setting) on an engine whose arch has no cache-favoring pick is ignored
 /// with this one line.
 pub fn expertCacheBiasIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
-    if (!(config.expertCacheBias() > 0) or admission.expertStream(config).cache_bias) return null;
+    if (!config.expertCacheBiasSetting().isActive() or admission.expertStream(config).cache_bias) return null;
     return "[expert-bias] ignored: this model has no cache-favoring pick";
 }
 
@@ -580,26 +580,26 @@ test "a cache bias on a model whose router has no cache-favoring pick is ignored
         if (!built(arch)) continue;
         var cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .exl3_k4 };
         try testing.expect(expertCacheBiasIgnoredLine(&cfg) == null);
-        cfg.overrides.expert_cache_bias = 0.5;
+        cfg.overrides.expert_cache_bias = .{ .raw = 0.5 };
         const applies = admission.expertStream(&cfg).cache_bias;
         try testing.expectEqual(applies, expertCacheBiasIgnoredLine(&cfg) == null);
         if (!applies) try testing.expectEqualStrings("[expert-bias] ignored: this model has no cache-favoring pick", expertCacheBiasIgnoredLine(&cfg).?);
         cfg.overrides.expert_cache_bias = null;
-        model_settings.expert_cache_bias_flag = 0.5;
+        model_settings.expert_cache_bias_flag = .{ .preset = .medium };
         try testing.expectEqual(applies, expertCacheBiasIgnoredLine(&cfg) == null);
         model_settings.expert_cache_bias_flag = null;
     }
     for ([_][]const u8{ "qwen4_exp", "qwen4_moe" }) |arch| {
         if (!built(arch)) continue;
-        const bf16 = model.ModelConfig{ .model_type = arch, .expert_layout = .bf16_fused, .overrides = .{ .expert_cache_bias = 0.5 } };
+        const bf16 = model.ModelConfig{ .model_type = arch, .expert_layout = .bf16_fused, .overrides = .{ .expert_cache_bias = .{ .preset = .medium } } };
         try testing.expect(expertCacheBiasIgnoredLine(&bf16) == null);
     }
     if (built("deepseek_v41")) {
-        const mxfp4 = model.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123, .overrides = .{ .expert_cache_bias = 0.5 } };
+        const mxfp4 = model.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123, .overrides = .{ .expert_cache_bias = .{ .preset = .medium } } };
         try testing.expect(expertCacheBiasIgnoredLine(&mxfp4) != null);
     }
     if (built("hy_v4_flash")) {
-        const bf16 = model.ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused, .overrides = .{ .expert_cache_bias = 0.5 } };
+        const bf16 = model.ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused, .overrides = .{ .expert_cache_bias = .{ .raw = 0.5 } } };
         try testing.expect(expertCacheBiasIgnoredLine(&bf16) != null);
     }
 }

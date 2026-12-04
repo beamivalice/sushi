@@ -439,11 +439,10 @@ pub fn parsePickTolerance(raw: []const u8) error{InvalidPickTolerance}!f32 {
 }
 
 pub const MAX_CACHE_BIAS: f32 = @import("model_settings.zig").expert_cache_bias_max;
+pub const ExpertCacheBias = @import("model_settings.zig").ExpertCacheBias;
 
-pub fn parseCacheBias(raw: []const u8) error{InvalidCacheBias}!f32 {
-    const value = std.fmt.parseFloat(f32, raw) catch return error.InvalidCacheBias;
-    if (!(value >= 0) or value > MAX_CACHE_BIAS) return error.InvalidCacheBias;
-    return value;
+pub fn parseCacheBias(raw: []const u8) error{InvalidCacheBias}!ExpertCacheBias {
+    return ExpertCacheBias.parse(raw);
 }
 
 /// The pick-score penalty of each expert: 0 where the cache holds it ready (`host_map` slot >= 0), -`bias` elsewhere.
@@ -820,12 +819,17 @@ test "expert pick tolerance accepts 0 through 0.6 and names a bad value" {
     try t.expectError(error.InvalidPickTolerance, parsePickTolerance(""));
 }
 
-test "expert cache bias accepts 0 through 2 and penalizes only the experts the cache lacks" {
+test "expert cache bias accepts presets (off|low|medium|high|max) or 0 through 2 and penalizes only the experts the cache lacks" {
     const t = std.testing;
-    try t.expectEqual(@as(f32, 0.0), try parseCacheBias("0"));
-    try t.expectEqual(@as(f32, 0.2), try parseCacheBias("0.2"));
-    try t.expectEqual(@as(f32, 2.0), try parseCacheBias("2"));
-    for ([_][]const u8{ "2.5", "8", "-0.1", "nan", "inf", "nope", "" }) |bad| try t.expectError(error.InvalidCacheBias, parseCacheBias(bad));
+    try t.expectEqual(ExpertCacheBias.off, try parseCacheBias("0"));
+    try t.expectEqual(ExpertCacheBias.off, try parseCacheBias("off"));
+    try t.expectEqual(ExpertCacheBias{ .preset = .low }, try parseCacheBias("low"));
+    try t.expectEqual(ExpertCacheBias{ .preset = .medium }, try parseCacheBias("medium"));
+    try t.expectEqual(ExpertCacheBias{ .preset = .high }, try parseCacheBias("high"));
+    try t.expectEqual(ExpertCacheBias{ .preset = .max }, try parseCacheBias("max"));
+    try t.expectEqual(ExpertCacheBias{ .raw = 0.2 }, try parseCacheBias("0.2"));
+    try t.expectEqual(ExpertCacheBias{ .raw = 2.0 }, try parseCacheBias("2"));
+    for ([_][]const u8{ "med", "MED", "Low", "OFF", "2.5", "8", "-0.1", "nan", "inf", "nope", "" }) |bad| try t.expectError(error.InvalidCacheBias, parseCacheBias(bad));
     var pen: [4]f32 = undefined;
     biasPenalty(&.{ 3, -1, 0, -1 }, 0.25, &pen);
     try t.expectEqualSlices(f32, &.{ 0, -0.25, 0, -0.25 }, &pen);

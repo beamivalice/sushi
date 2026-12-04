@@ -109,6 +109,8 @@ pub const Options = struct {
     /// exact), in the router's own score units; an arch whose `ExpertStreamTraits.cache_bias` is set reads it. The weights
     /// stay the unbiased scores.
     cache_bias: f32 = 0,
+    /// Optional preset name (`low|medium|high|max`) that produced `cache_bias`, for the engagement log line.
+    cache_bias_label: ?[]const u8 = null,
     /// When true on a resident pack, skip the synchronous `loadResident()` during `initWithOptions` so the caller can
     /// overlap it via `startAsyncResidentLoad()` / `awaitAsyncResidentLoad()`.
     defer_resident_load: bool = false,
@@ -337,6 +339,7 @@ pub const Engine = struct {
     bias_logged: bool = false,
     /// `Options.cache_bias`: this load's, never another's.
     cache_bias: f32 = 0,
+    cache_bias_label: ?[]const u8 = null,
     /// Active background load (`startAsyncResidentLoad` or `startAsyncWarmCache`); joined before use or in `deinit`.
     async_task: ?*AsyncTask = null,
     resident_pending: bool = false,
@@ -393,6 +396,7 @@ pub const Engine = struct {
             .s = s,
             .forward_clock = Clock.init(),
             .cache_bias = opts.cache_bias,
+            .cache_bias_label = opts.cache_bias_label,
         };
         errdefer engine.releaseSlabs();
         errdefer engine.age_log.deinit(allocator);
@@ -963,7 +967,13 @@ pub const Engine = struct {
     }
 
     fn biasEngaged(self: *Engine) void {
-        if (!self.bias_logged) log.info("[expert-bias] engaged: bias={d:.2} (lossy: an expert the cache lacks scores that much lower at decode widths)\n", .{self.cache_bias});
+        if (!self.bias_logged) {
+            if (self.cache_bias_label) |label| {
+                log.info("[expert-bias] engaged: {s} (bias={d:.2}, lossy: an expert the cache lacks scores that much lower at decode widths)\n", .{ label, self.cache_bias });
+            } else {
+                log.info("[expert-bias] engaged: bias={d:.2} (lossy: an expert the cache lacks scores that much lower at decode widths)\n", .{self.cache_bias});
+            }
+        }
         self.bias_logged = true;
     }
 

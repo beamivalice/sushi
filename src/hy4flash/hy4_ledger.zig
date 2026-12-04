@@ -318,7 +318,7 @@ test "hy4 bill: a load that streams with a cache bias plans too (D102), so it is
     defer config.deinit(a);
     config.expert_streaming = true;
     config.expert_resident = false;
-    config.overrides.expert_cache_bias = 0.2;
+    config.overrides.expert_cache_bias = .{ .raw = 0.2 };
     try testing.expect(ledgerTerms(&config, 8, 4096) != null);
 }
 

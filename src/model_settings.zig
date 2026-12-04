@@ -31,8 +31,123 @@ pub const default_static_wired_margin_gib: u32 = default_wired_margin_gib;
 pub const wired_margin_gib_min: u32 = 0;
 pub const wired_margin_gib_max: u32 = 32;
 
-/// `--expert-cache-bias <n>`; null = not given. It outranks a model's `expert_cache_bias`.
-pub var expert_cache_bias_flag: ?f32 = null;
+/// Cross-model `--expert-cache-bias` preset names; each arch maps them to native router score units.
+pub const CacheBiasPreset = enum {
+    off,
+    low,
+    medium,
+    high,
+    max,
+
+    pub const choices = [_][]const u8{ "off", "low", "medium", "high", "max" };
+
+    pub fn parse(raw: []const u8) ?CacheBiasPreset {
+        if (std.mem.eql(u8, raw, "off")) return .off;
+        if (std.mem.eql(u8, raw, "low")) return .low;
+        if (std.mem.eql(u8, raw, "medium")) return .medium;
+        if (std.mem.eql(u8, raw, "high")) return .high;
+        if (std.mem.eql(u8, raw, "max")) return .max;
+        return null;
+    }
+
+    pub fn wireName(self: CacheBiasPreset) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// Native router-unit penalties for each named cache-bias preset on one architecture.
+pub const CacheBiasScale = struct {
+    low: f32,
+    medium: f32,
+    high: f32,
+    max: f32,
+
+    pub fn resolve(self: CacheBiasScale, preset: CacheBiasPreset) f32 {
+        return switch (preset) {
+            .off => 0,
+            .low => self.low,
+            .medium => self.medium,
+            .high => self.high,
+            .max => self.max,
+        };
+    }
+};
+
+/// A user-configured `--expert-cache-bias` / `expert_cache_bias`: either a named cross-model preset
+/// (`off|low|medium|high|max`) or an explicit raw router penalty (`0..2`, stored as f64 to avoid f32->f64 JSON drift).
+pub const ExpertCacheBias = union(enum) {
+    preset: CacheBiasPreset,
+    raw: f64,
+
+    pub const off: ExpertCacheBias = .{ .preset = .off };
+
+    pub fn isActive(self: ExpertCacheBias) bool {
+        return switch (self) {
+            .preset => |p| p != .off,
+            .raw => |r| r > 0,
+        };
+    }
+
+    pub fn resolve(self: ExpertCacheBias, scale: ?CacheBiasScale) f32 {
+        return switch (self) {
+            .preset => |p| if (p == .off) 0 else if (scale) |s| s.resolve(p) else 0,
+            .raw => |r| if (r > 0) @floatCast(r) else 0,
+        };
+    }
+
+    pub fn parse(raw_str: []const u8) error{InvalidCacheBias}!ExpertCacheBias {
+        if (CacheBiasPreset.parse(raw_str)) |p| return .{ .preset = p };
+        const value = std.fmt.parseFloat(f64, raw_str) catch return error.InvalidCacheBias;
+        if (!std.math.isFinite(value) or value < 0 or value > expert_cache_bias_max) return error.InvalidCacheBias;
+        if (value == 0) return .off;
+        return .{ .raw = value };
+    }
+
+    pub fn fromJsonValue(v: std.json.Value) ?ExpertCacheBias {
+        return switch (v) {
+            .string => |s| if (CacheBiasPreset.parse(s)) |p| .{ .preset = p } else null,
+            .integer => |i| blk: {
+                const f: f64 = @floatFromInt(i);
+                if (f < 0 or f > expert_cache_bias_max) break :blk null;
+                break :blk if (i == 0) .off else .{ .raw = f };
+            },
+            .float => |f| if (std.math.isFinite(f) and f >= 0 and f <= expert_cache_bias_max)
+                (if (f == 0) .off else .{ .raw = f })
+            else
+                null,
+            else => null,
+        };
+    }
+
+    pub fn toJsonValue(self: ExpertCacheBias) std.json.Value {
+        return switch (self) {
+            .preset => |p| .{ .string = p.wireName() },
+            .raw => |r| if (r <= 0)
+                .{ .string = "off" }
+            else if (@floor(r) == r and r <= expert_cache_bias_max)
+                .{ .integer = @intFromFloat(r) }
+            else
+                .{ .float = r },
+        };
+    }
+
+    pub fn formatLabel(self: ExpertCacheBias, buf: []u8) []const u8 {
+        return switch (self) {
+            .preset => |p| p.wireName(),
+            .raw => |r| std.fmt.bufPrint(buf, "{d}", .{r}) catch "0",
+        };
+    }
+
+    pub fn presetName(self: ExpertCacheBias) ?[]const u8 {
+        return switch (self) {
+            .preset => |p| p.wireName(),
+            .raw => null,
+        };
+    }
+};
+
+/// `--expert-cache-bias <level|n>`; null = not given. It outranks a model's `expert_cache_bias`.
+pub var expert_cache_bias_flag: ?ExpertCacheBias = null;
 /// The most `--expert-cache-bias` / `expert_cache_bias` takes, in the router's own score units.
 pub const expert_cache_bias_max: f32 = 2;
 
@@ -185,8 +300,8 @@ pub const Override = struct {
     max_tokens: ?u32 = null,
     /// The YaRN factor the config is parsed with; null = the config.json's own RoPE.
     yarn_factor: ?u8 = null,
-    /// The cache-favoring pick (`--expert-cache-bias`, DeepSeek-V4.1 and Hy4-Flash), lossy; 0 = exact routing.
-    expert_cache_bias: ?f32 = null,
+    /// The cache-favoring pick (`--expert-cache-bias`), lossy; `off` / `0` = exact routing.
+    expert_cache_bias: ?ExpertCacheBias = null,
     /// The rows a static-bill load's prefill chunk is chosen within (`--prefill-chunk-max` / `--prefill-chunk-min`).
     prefill_chunk_max: ?u32 = null,
     prefill_chunk_min: ?u32 = null,
@@ -316,11 +431,7 @@ fn fromValue(v: std.json.Value) Override {
         o.yarn_factor = std.fmt.parseInt(u8, yarnChoice(g).?, 10) catch unreachable;
     };
     if (obj.get("expert_cache_bias")) |b| if (accepts("expert_cache_bias", b)) {
-        o.expert_cache_bias = @floatCast(switch (b) {
-            .float => |f| f,
-            .integer => |i| @as(f64, @floatFromInt(i)),
-            else => unreachable,
-        });
+        o.expert_cache_bias = ExpertCacheBias.fromJsonValue(b);
     };
     if (obj.get("loop")) |l| switch (l) {
         .bool => |b| o.loop = b,
@@ -357,6 +468,7 @@ pub fn expectedText(buf: []u8, spec: KeySpec) []const u8 {
             var w = std.Io.Writer.fixed(buf);
             w.writeAll("one of ") catch break :blk error.NoSpaceLeft;
             for (spec.choices, 0..) |c, i| w.print("{s}{s}", .{ if (i > 0) ", " else "", c }) catch break :blk error.NoSpaceLeft;
+            if (spec.allow_number) w.print(", or a number from {d} to {d}", .{ spec.min, spec.max }) catch break :blk error.NoSpaceLeft;
             break :blk w.buffered();
         },
     }) catch "a valid value";
@@ -462,7 +574,8 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         _ = warnRejected(model_path, obj, &model_keys);
         _ = warnRemoved(model_path, obj);
     }
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} yarn_factor={d} expert_cache_bias={d} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s}\n", .{
+    var bias_buf: [32]u8 = undefined;
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -477,7 +590,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         if (o.qwen_cooler) |v| (if (v) "on" else "off") else "default",
         o.max_tokens orelse 0,
         o.yarn_factor orelse 0,
-        o.expert_cache_bias orelse 0,
+        if (o.expert_cache_bias) |b| b.formatLabel(&bias_buf) else "default",
         o.prefill_chunk_max,
         o.prefill_chunk_min,
         o.prefix_cache_disk_gb,
@@ -514,6 +627,8 @@ pub const KeySpec = struct {
     max: f64 = 0,
     max_decimals: ?u8 = null,
     choices: []const []const u8 = &.{},
+    /// For a `.choice` key that also accepts a bounded JSON number in `[min, max]` (e.g. `expert_cache_bias`).
+    allow_number: bool = false,
     /// Maps every spelling the loader reads to its choice name; null = not a value.
     normalize: ?*const fn (std.json.Value) ?[]const u8 = null,
 };
@@ -627,7 +742,7 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "qwen_cooler", .kind = .bool },
     .{ .name = "max_tokens", .kind = .int, .min = 1, .max = std.math.maxInt(u32) },
     .{ .name = "yarn_factor", .kind = .choice, .choices = &.{ "2", "4" }, .normalize = yarnChoice },
-    .{ .name = "expert_cache_bias", .kind = .number, .min = 0, .max = expert_cache_bias_max },
+    .{ .name = "expert_cache_bias", .kind = .choice, .choices = &CacheBiasPreset.choices, .min = 0, .max = expert_cache_bias_max, .allow_number = true },
     .{ .name = "prefill_chunk_max", .kind = .choice, .choices = &chunk_choices, .normalize = chunkChoice },
     .{ .name = "prefill_chunk_min", .kind = .choice, .choices = &chunk_choices, .normalize = chunkChoice },
     .{ .name = "max_concurrent", .kind = .int, .min = 1, .max = sched_policy.MAX_BATCH_GROUP },
@@ -993,6 +1108,11 @@ fn stateOf(existing: ?std.json.ObjectMap, edits: []const Edit, key: []const u8) 
 /// The one stored spelling of a value, for a key that has several (`kv_quant`: 0, 16, "16" and "off" are one choice).
 pub fn canonicalValue(spec: KeySpec, v: std.json.Value) std.json.Value {
     if (spec.normalize) |norm| if (norm(v)) |text| return .{ .string = text };
+    if (spec.allow_number) switch (v) {
+        .integer => |i| if (i == 0) return .{ .string = "off" },
+        .float => |f| if (f == 0) return .{ .string = "off" },
+        else => {},
+    };
     return v;
 }
 
@@ -1019,6 +1139,18 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
             if (!std.math.isFinite(x) or x < spec.min or x > spec.max) return error.InvalidSetting;
         },
         .choice => {
+            if (spec.allow_number) switch (v) {
+                .integer => |i| {
+                    const x: f64 = @floatFromInt(i);
+                    if (x < spec.min or x > spec.max) return error.InvalidSetting;
+                    return;
+                },
+                .float => |f| {
+                    if (!std.math.isFinite(f) or f < spec.min or f > spec.max) return error.InvalidSetting;
+                    return;
+                },
+                else => {},
+            };
             const text: []const u8 = if (spec.normalize) |norm| (norm(v) orelse return error.InvalidSetting) else switch (v) {
                 .string => |t| t,
                 else => return error.InvalidSetting,
@@ -1465,22 +1597,32 @@ test "an explicit --ctx-size outranks the per-model ctx_size; 0 is auto on both 
     try t.expectEqual(Source.default, auto.source);
 }
 
-test "model_settings: expert_cache_bias is a number from 0 to 2, anything else is ignored by name, never clamped" {
+test "model_settings: expert_cache_bias takes presets (off|low|medium|high|max) or a number from 0 to 2, anything else is ignored" {
     var s = try parse(std.testing.allocator,
-        \\{"/m/a": {"expert_cache_bias": 0.2}, "/m/b": {"expert_cache_bias": 2}, "/m/c": {"expert_cache_bias": 2.5}, "/m/d": {"expert_cache_bias": -0.1}, "/m/e": {"expert_cache_bias": "0.2"}, "/m/f": {"expert_cache_bias": 0}, "/m/g": {"expert_cache_bias": 8}}
+        \\{"/m/a": {"expert_cache_bias": 0.2}, "/m/b": {"expert_cache_bias": 2}, "/m/c": {"expert_cache_bias": 2.5}, "/m/d": {"expert_cache_bias": -0.1}, "/m/e": {"expert_cache_bias": "0.2"}, "/m/f": {"expert_cache_bias": 0}, "/m/g": {"expert_cache_bias": 8}, "/m/off": {"expert_cache_bias": "off"}, "/m/low": {"expert_cache_bias": "low"}, "/m/med_ok": {"expert_cache_bias": "medium"}, "/m/med_bad": {"expert_cache_bias": "med"}, "/m/high": {"expert_cache_bias": "high"}, "/m/max": {"expert_cache_bias": "max"}}
     );
     defer s.deinit();
-    try std.testing.expectEqual(@as(?f32, 0.2), s.lookup("/m/a").expert_cache_bias);
-    try std.testing.expectEqual(@as(?f32, 2), s.lookup("/m/b").expert_cache_bias);
-    for ([_][]const u8{ "/m/c", "/m/d", "/m/e", "/m/g" }) |m| try std.testing.expect(s.lookup(m).isEmpty());
-    try std.testing.expectEqual(@as(?f32, 0), s.lookup("/m/f").expert_cache_bias);
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .raw = 0.2 }), s.lookup("/m/a").expert_cache_bias);
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .raw = 2 }), s.lookup("/m/b").expert_cache_bias);
+    for ([_][]const u8{ "/m/c", "/m/d", "/m/e", "/m/g", "/m/med_bad" }) |m| try std.testing.expect(s.lookup(m).isEmpty());
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .off), s.lookup("/m/f").expert_cache_bias);
     try std.testing.expect(!s.lookup("/m/f").isEmpty());
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .off }), s.lookup("/m/off").expert_cache_bias);
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .low }), s.lookup("/m/low").expert_cache_bias);
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .medium }), s.lookup("/m/med_ok").expert_cache_bias);
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .high }), s.lookup("/m/high").expert_cache_bias);
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .max }), s.lookup("/m/max").expert_cache_bias);
     // A value saved under the old 0 to 8 range is named when the model loads, and its row stays exact.
     var buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "[model-settings] /m/g: expert_cache_bias 8 is ignored; expected a number from 0 to 2",
+        "[model-settings] /m/g: expert_cache_bias 8 is ignored; expected one of off, low, medium, high, max, or a number from 0 to 2",
         rejectionLine(&buf, "/m/g", findKey(&model_keys, "expert_cache_bias").?, .{ .integer = 8 }).?,
     );
+    // Numeric 0 canonicalizes to "off", positive floats stay numeric.
+    const spec = findKey(&model_keys, "expert_cache_bias").?;
+    try std.testing.expectEqualStrings("off", canonicalValue(spec, .{ .integer = 0 }).string);
+    try std.testing.expectEqualStrings("off", canonicalValue(spec, .{ .float = 0.0 }).string);
+    try std.testing.expectEqual(@as(f64, 0.6), canonicalValue(spec, .{ .float = 0.6 }).float);
 }
 
 test "model_settings: expert_cache_bias shows only for a pack whose router favours cached experts and whose experts stream" {
@@ -1555,6 +1697,11 @@ test "model_settings: validate takes the values the loader reads and names the r
         .{ .k = "kv_quant", .v = .{ .integer = 0 } },
         .{ .k = "mtp", .v = .{ .bool = false } },
         .{ .k = "ssd_prefetch", .v = .{ .integer = 0 } },
+        .{ .k = "expert_cache_bias", .v = .{ .string = "off" } },
+        .{ .k = "expert_cache_bias", .v = .{ .string = "low" } },
+        .{ .k = "expert_cache_bias", .v = .{ .string = "medium" } },
+        .{ .k = "expert_cache_bias", .v = .{ .string = "high" } },
+        .{ .k = "expert_cache_bias", .v = .{ .string = "max" } },
         .{ .k = "expert_cache_bias", .v = .{ .float = 0.2 } },
         .{ .k = "expert_cache_bias", .v = .{ .integer = 2 } },
     };
@@ -1565,6 +1712,8 @@ test "model_settings: validate takes the values the loader reads and names the r
         .{ .k = "mtp", .v = .{ .string = "on" } },
         .{ .k = "ssd_budget_gb", .v = .{ .integer = 513 } },
         .{ .k = "ssd_prefetch", .v = .{ .integer = 101 } },
+        .{ .k = "expert_cache_bias", .v = .{ .string = "med" } },
+        .{ .k = "expert_cache_bias", .v = .{ .string = "0.2" } },
         .{ .k = "expert_cache_bias", .v = .{ .float = 2.5 } },
         .{ .k = "expert_cache_bias", .v = .{ .integer = 8 } },
         .{ .k = "vision", .v = .{ .integer = 1 } },

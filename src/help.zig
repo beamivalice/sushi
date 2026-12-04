@@ -293,16 +293,14 @@ const shared =
     \\                        is at least (1 - n) x the missed one's. 0..0.6;
     \\                        0.3 is a mild setting. A sigmoid router (MiMo)
     \\                        compares sigmoid probabilities.
-    \\  --expert-cache-bias <n>
+    \\  --expert-cache-bias <level|n>
     \\                      LOSSY, DeepSeek-V4.1, Qwen3.8, Hy4-Flash and Step-5
-    \\                        streamed packs only (default: 0 = off, exact routing). At
-    \\                        decode widths the router scores an expert the layer's
-    \\                        cache lacks n lower, so a cached expert within n of it
-    \\                        wins the pick; the weights stay the unbiased scores. A
-    \\                        bigger n is more lossy and, when streaming, faster.
-    \\                        0..2, 0.2 suggested; each model reads n in its own
-    \\                        router units, so a value does not carry from one to
-    \\                        another. Ignored when --expert-pick-tolerance is set.
+    \\                        streamed packs only (default: off = exact routing).
+    \\                        Accepts a calibrated preset (off, low, medium, high,
+    \\                        max) or a raw router penalty (0..2). At decode widths
+    \\                        the router scores an uncached expert lower so a cached
+    \\                        near-tie wins; routing weights stay unbiased. Ignored
+    \\                        when --expert-pick-tolerance is set.
     \\  --memory-budget-gb <n[.d]>
     \\                      Total RAM budget (GiB, up to 1 decimal digit, e.g. 46
     \\                        or 45.5) for streaming routed experts from SSD

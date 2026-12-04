@@ -2524,19 +2524,53 @@ test "configOverridesSetRope: only an override that names the RoPE or the window
     try testing.expect(!configOverridesSetRope());
 }
 
-test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else 0" {
+test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else 0, translating presets per architecture" {
     const t = std.testing;
     const saved = model_settings_mod.expert_cache_bias_flag;
     defer model_settings_mod.expert_cache_bias_flag = saved;
-    var c: ModelConfig = .{};
+    var c: ModelConfig = .{ .model_type = "deepseek_v41" };
     model_settings_mod.expert_cache_bias_flag = null;
     try t.expectEqual(@as(f32, 0), c.expertCacheBias());
-    c.overrides.expert_cache_bias = 0.2;
+    c.overrides.expert_cache_bias = .{ .raw = 0.2 };
     try t.expectEqual(@as(f32, 0.2), c.expertCacheBias());
-    model_settings_mod.expert_cache_bias_flag = 0;
+    model_settings_mod.expert_cache_bias_flag = .off;
     try t.expectEqual(@as(f32, 0), c.expertCacheBias());
-    model_settings_mod.expert_cache_bias_flag = 0.5;
+    model_settings_mod.expert_cache_bias_flag = .{ .raw = 0.5 };
     try t.expectEqual(@as(f32, 0.5), c.expertCacheBias());
+    if (registry.ofModelType("deepseek_v41") != null) {
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
+        try t.expectEqual(@as(f32, 0.60), c.expertCacheBias());
+        const dsv_stq: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .exl3_k4 };
+        const dsv_mxfp4: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 };
+        try t.expectEqual(@as(f32, 0.60), dsv_stq.effectiveExpertCacheBias());
+        try t.expectEqual(@as(f32, 0), dsv_mxfp4.effectiveExpertCacheBias());
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .max };
+        try t.expectEqual(@as(f32, 1.50), c.expertCacheBias());
+    }
+    if (registry.ofModelType("hy_v4_flash") != null) {
+        const hy_stq: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .exl3_k4 };
+        const hy_bf16: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
+        try t.expectEqual(@as(f32, 0.15), hy_stq.expertCacheBias());
+        try t.expectEqual(@as(f32, 0.15), hy_stq.effectiveExpertCacheBias());
+        try t.expectEqual(@as(f32, 0), hy_bf16.effectiveExpertCacheBias());
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .max };
+        try t.expectEqual(@as(f32, 1.00), hy_stq.expertCacheBias());
+    }
+    if (registry.ofModelType("qwen4_exp") != null) {
+        const qw: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused };
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
+        try t.expectEqual(@as(f32, 0.50), qw.effectiveExpertCacheBias());
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .max };
+        try t.expectEqual(@as(f32, 2.00), qw.expertCacheBias());
+    }
+    if (registry.ofModelType("step5_vl") != null) {
+        const s5: ModelConfig = .{ .model_type = "step5_vl", .expert_layout = .bf16_split };
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
+        try t.expectEqual(@as(f32, 0.15), s5.effectiveExpertCacheBias());
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .max };
+        try t.expectEqual(@as(f32, 1.00), s5.effectiveExpertCacheBias());
+    }
 }
 
 test "CheckpointCatalog parity: pack_index, weights_where, QuantStore, and ExpertStore match path-based readers with zero extra parses" {

@@ -151,7 +151,14 @@ function adminControlValue(spec, text, badInput) {
   text = String(text).trim();
   if (text === "") return { ok: true, value: null };
   if (spec.type === "bool") return text === "true" || text === "false" ? { ok: true, value: text === "true" } : { ok: false };
-  if (spec.type === "choice") return !spec.choices || spec.choices.includes(text) ? { ok: true, value: text } : { ok: false };
+  if (spec.type === "choice") {
+    if (!spec.choices || spec.choices.includes(text)) return { ok: true, value: text };
+    if (spec.min != null && spec.max != null && /^[+-]?(\d+\.?\d*|\.\d+)$/.test(text)) {
+      const x = Number(text);
+      if (Number.isFinite(x) && x >= spec.min && x <= spec.max) return { ok: true, value: x };
+    }
+    return { ok: false };
+  }
   // Plain digits only: Number() also takes 1e3, 0x10 and Infinity.
   if (spec.max_decimals === 1) {
     if (!/^\d+(\.\d)?$/.test(text)) return { ok: false };
@@ -298,8 +305,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "Ticked is the default and the better choice. Untick it only if Qwen3.8 answers wrongly or crashes, then report the issue so it can be fixed. It takes effect the next time the model loads.", "Sushi Cooler engine"],
     max_tokens: ["Max generated tokens", "The most tokens a request may generate, thinking included, when an app sets no limit of its own. An app's own limit wins.", "--max-tokens",
       "A token is about three quarters of a word. Empty uses the model's default.", ""],
-    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Hy4-Flash). Faster, but routing is not exact and quality may drop. 0 is off (exact, default); max is 2.", "--expert-cache-bias",
-      "Only useful when generation is slow because routed experts stream from SSD. Higher values bias harder toward cached experts (faster, less exact); enabling starts at 0.2. Leave off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
+    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Hy4-Flash, Step-5). Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
+      "Only useful when generation is slow because routed experts stream from SSD. Higher levels bias harder toward cached experts (faster, less exact), calibrated per model. Leave Off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
     yarn_factor: ["Context extension", "Stretches the model's context window with YaRN. It can lower quality on short prompts, and a longer context needs more memory.", "",
       "Use it only when you need a conversation longer than the model's own window. Leave it on Model default otherwise.", "YaRN rope scaling"],
     prefill_chunk_max: ["Widest prompt step (rows)", "The most tokens the model reads at once while it reads a prompt. A wider step reads a long prompt faster and takes more memory.", "--prefill-chunk-max",
@@ -326,7 +333,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const CONTEXT_KEYS = ["ctx_size", "kv_quant", "max_kv_tokens", "max_concurrent"];
   const COMMON = ["mtp", "vision", "memory_budget_gb", "max_tokens", "yarn_factor"];
   const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref"];
-  const CHOICE_LABEL = { yarn_factor: { 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
+  const CHOICE_LABEL = { yarn_factor: { 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, expert_cache_bias: { off: "Off", low: "Low", medium: "Medium", high: "High", max: "Max" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
   const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
   // What the server would use with the key unset, as the label of the Default choice; a bare "Default" when it cannot say.
   const defaultLabel = (m, spec) => {
@@ -745,8 +752,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   }
   // Keys whose bool control is a checkbox, ticked by default, rather than the Default/On/Off segments.
   const CHECKBOX_KEYS = ["ds41_cooler", "qwen_cooler"];
-  // Keys whose number control is an enable toggle over a slider, with the value enabling starts at (the engine default stays off).
-  const SLIDER_KEYS = { expert_cache_bias: { start: 0.2 } };
+  // Keys whose choice control is a horizontal segmented button bar rather than a dropdown.
+  const SEGMENTED_KEYS = ["expert_cache_bias"];
   // The page that takes a report of a breaking bug.
   const ISSUES_URL = "https://github.com/beamivalice/sushi/issues/new";
   // A key's settings group: its rows sit under this heading, outside the "More settings" fold.
@@ -775,20 +782,20 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         def: (t) => setText(btns[0], t),
         lock: (on, flag) => { btns.forEach((b) => { b.disabled = on; }); paint(on && flag !== undefined ? (isOff(flag) ? "false" : "true") : cur); } };
     }
-    if (SLIDER_KEYS[key]) {
-      // An enable toggle over a slider. Off is exact and the default; enabling starts the slider at `start`, and turning it off saves 0.
-      const { start } = SLIDER_KEYS[key];
-      let cur = "";
-      const enabled = () => cur !== "" && Number(cur) > 0;
-      const toggle = h("input", { type: "checkbox", id: `set-${key}`, "aria-label": label, onchange: () => { cur = toggle.checked ? String(start) : "0"; paint(); onChange(); } });
-      const range = h("input", { type: "range", min: "0.05", max: String(spec.max), step: "0.05", "aria-label": `${label}: how far`, oninput: () => { cur = range.value; paint(); onChange(); } });
-      const read = h("span", { class: "slide-read" });
-      const paint = () => { toggle.checked = enabled(); range.value = enabled() ? cur : String(start); range.hidden = !enabled(); setText(read, enabled() ? cur : "Off"); };
+    if (spec.type === "choice" && SEGMENTED_KEYS.includes(key)) {
+      const names = spec.choices.map((c) => [c, choiceLabel(key, c)]);
+      let cur = "", saved = "";
+      const active = (v) => (v === "" || v === "0" ? "off" : v);
+      const paint = (v = cur) => {
+        const shown = active(v);
+        btns.forEach((b, i) => b.setAttribute("aria-pressed", String(names[i][0] === shown)));
+      };
+      const btns = names.map(([v, t]) => h("button", { type: "button", text: t, onclick: () => { cur = v === "off" && saved === "" ? "" : v; paint(); onChange(); } }));
       paint();
-      return { node: h("div", { class: "slide" }, toggle, range, read), get: () => cur, set: (v) => { cur = v; paint(); }, focused: () => document.activeElement === toggle || document.activeElement === range,
+      const grp = h("div", { class: "seg", role: "group", "aria-label": label }, ...btns);
+      return { node: grp, get: () => cur, set: (v) => { cur = v; paint(); }, saved: (v) => { saved = v; }, focused: () => false,
         def: () => {},
-        bounds: (sp) => { range.max = String(sp.max); },
-        lock: (on, flag) => { toggle.disabled = on; range.disabled = on; if (on && flag !== undefined) { toggle.checked = Number(flag) > 0; range.hidden = !(Number(flag) > 0); range.value = flag; setText(read, Number(flag) > 0 ? flagShown(spec, flag) : "Off"); } else paint(); } };
+        lock: (on, flag) => { grp.classList.toggle("locked", on); btns.forEach((b) => { b.disabled = on; }); paint(on && flag !== undefined ? flag : cur); } };
     }
     const choice = spec.type === "choice", step = STEP_KEYS[key];
     const node = choice ? h("select", { "aria-label": label, onchange: () => onChange() }, h("option", { value: "", text: "Default" }), ...spec.choices.map((c) => h("option", { value: c, text: choiceLabel(key, c) })))
@@ -847,6 +854,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     S.control.lock(locked || !!why || fixed, locked ? s.flag ?? "" : fixed && !fixedSaved ? String(lim.max) : undefined);
     S.control.allow?.(lim?.choices);
     S.control.def(defaultLabel(m, S.spec));
+    S.control.saved?.(adminFileText(s.file));
     if (!locked && (!fixed || fixedSaved) && !(key in P.texts) && !S.control.focused()) { const want = adminFileText(s.file); if (S.control.get() !== want || S.control.badInput?.()) S.control.set(want); }
     setText(S.help, locked ? (key === "yarn_factor" ? "The --config-overrides launch flag sets the RoPE or the window, and outranks this setting. Start sushi without it to change it here." : flagHelp(key, s.flag)) : why || (fixed && lim ? lim.why ?? "" : "") || KEY[key][1]);
     setHidden(S.remove, locked || (!why && !fixed) || s.file == null);
@@ -857,6 +865,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     let hint = fixedSaved ? (saved !== String(lim.max) ? `Saved value (${saved}) is capped at ${lim.max} while this model is fixed at ${lim.max}.` : `Saved value (${saved}) matches this model's fixed limit (${lim.max}).`)
       : (key === "ctx_size" || (key === "max_kv_tokens" && Number(text) > 0)) && text && !P.errors[key] ? `${adminTokens(Number(text))} tokens` : cut?.length && !locked && !why ? lim.why || `${cut.join(", ")} not available for this model.` : "";
     if (key === "yarn_factor" && !locked && !why) hint = ropeHint(m.rope, Number(text));
+    if (key === "expert_cache_bias" && !locked && text !== "" && S.spec.choices && !S.spec.choices.includes(text)) hint = `Custom value (${text}); pick a preset to replace.`;
     if (key === "loop_depth" && !locked && !why) { const tp = loopMeta(m)?.trained_passes; if (tp && tp > 1) hint = `Trained for ${tp} passes`; }
     if (changed) hint = [hint, `was ${saved || "Default"}`].filter(Boolean).join(" · ");
     setText(S.hint, hint);

@@ -59,7 +59,7 @@ pub const Options = struct {
     ngram_bf16_dir: []const u8 = "",
     ssd_prefetch: ?u8 = null,
     pick_tolerance: f32 = 0,
-    cache_bias: f32 = 0,
+    cache_bias: ?model_settings_mod.ExpertCacheBias = null,
     wired_margin_bytes: ?u64 = null,
     /// `--mtp` / `--no-mtp`; null = not given (the head stays off).
     mtp: ?bool = null,
@@ -226,7 +226,7 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
         .capture => {
             if (o.prompts.len == 0) return error.MissingPrompts;
             if (o.out_dir.len == 0) return error.MissingOut;
-            if (o.pick_tolerance > 0 or o.cache_bias > 0 or o.drop_expert != 0) return error.TeacherMustBeLossless;
+            if (o.pick_tolerance > 0 or (if (o.cache_bias) |b| b.isActive() else false) or o.drop_expert != 0) return error.TeacherMustBeLossless;
         },
         .compare => {
             if (o.fixture.len == 0) return error.MissingFixture;
@@ -278,7 +278,7 @@ pub const USAGE =
     \\  --mtp                 keep the MTP head resident (refused under streaming)
     \\  --no-mtp              do not keep it (the default; the teacher runs without a head)
     \\  --expert-pick-tolerance <n>  compare only, LOSSY: swap a missed streamed expert for a cached one within n (0..0.6)
-    \\  --expert-cache-bias <n>  compare only, LOSSY, DeepSeek-V4.1, Qwen3.8 and Hy4-Flash: score an uncached expert n lower at decode widths (0..2)
+    \\  --expert-cache-bias <level|n>  compare only, LOSSY, DeepSeek-V4.1, Qwen3.8, Hy4-Flash and Step-5: preset (off|low|medium|high|max) or raw penalty (0..2) at decode widths
     \\  --wired-margin-gib <n>  extra headroom under iogpu.wired_limit_mb (default: 0 = auto,
     \\                          integers
 ++ std.fmt.comptimePrint(" {d}..{d})\n", .{ model_settings_mod.wired_margin_gib_min, model_settings_mod.wired_margin_gib_max }) ++
@@ -933,7 +933,7 @@ pub fn runCompare(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Op
         try w.writeAll(",\n  \"kv_cache_format\": ");
         try fixture_mod.writeJsonString(w, kvCacheFormat(opts.kv_quant_config));
         try w.print(",\n  \"expert_pick_tolerance\": {d}", .{opts.pick_tolerance});
-        try w.print(",\n  \"expert_cache_bias\": {d}", .{opts.cache_bias});
+        try w.print(",\n  \"expert_cache_bias\": {d}", .{l.config.effectiveExpertCacheBias()});
         try writeRopeField(w, "teacher_rope", base.rope);
         try writeRopeField(w, "student_rope", student_rope);
         try w.writeAll(",\n  ");
@@ -1045,7 +1045,7 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     if (try offline.tryRun(allocator, io, opts, &out)) return;
     if (opts.layer_major) return error.LayerMajorNeedsNativeGlmTeacher;
     expert_plan.pick_tolerance = opts.pick_tolerance;
-    if (opts.cache_bias > 0) @import("model_settings.zig").expert_cache_bias_flag = opts.cache_bias;
+    if (opts.cache_bias) |b| @import("model_settings.zig").expert_cache_bias_flag = b;
     if (opts.wired_margin_bytes) |b| server_state.wired_margin_flag_bytes = b;
     var margin_buf: [@import("bills_machine.zig").WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
     if (@import("bills_machine.zig").wiredMarginRefusal(&margin_buf, @import("bills_machine.zig").ceilingNow())) |why| {
@@ -1062,7 +1062,7 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
 
 /// A teacher capture routes exactly: a lossy pick the model's settings carry is dropped, and the line says so.
 fn exactTeacherLine(command: Command, config: *model_mod.ModelConfig) ?[]const u8 {
-    if (command != .capture or (config.overrides.expert_cache_bias orelse 0) == 0) return null;
+    if (command != .capture or !(config.overrides.expert_cache_bias orelse model_settings_mod.ExpertCacheBias.off).isActive()) return null;
     config.overrides.expert_cache_bias = null;
     return "[kld] capture routes exactly: model-settings expert_cache_bias is ignored";
 }
@@ -1071,11 +1071,11 @@ test "kld: a capture ignores the lossy pick a model's settings carry and says so
     const saved = model_settings_mod.expert_cache_bias_flag;
     defer model_settings_mod.expert_cache_bias_flag = saved;
     model_settings_mod.expert_cache_bias_flag = null;
-    var config = model_mod.ModelConfig{ .overrides = .{ .expert_cache_bias = 0.5 } };
+    var config = model_mod.ModelConfig{ .overrides = .{ .expert_cache_bias = .{ .raw = 0.5 } } };
     try testing.expectEqualStrings("[kld] capture routes exactly: model-settings expert_cache_bias is ignored", exactTeacherLine(.capture, &config).?);
     try testing.expectEqual(@as(f32, 0), config.expertCacheBias());
     try testing.expect(exactTeacherLine(.capture, &config) == null);
-    var student = model_mod.ModelConfig{ .overrides = .{ .expert_cache_bias = 0.5 } };
+    var student = model_mod.ModelConfig{ .overrides = .{ .expert_cache_bias = .{ .raw = 0.5 } } };
     try testing.expect(exactTeacherLine(.compare, &student) == null);
     try testing.expectEqual(@as(f32, 0.5), student.expertCacheBias());
 }
@@ -1165,9 +1165,30 @@ test "kld: the argument parser reads every flag and refuses an unknown one" {
     const routed = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-pick-tolerance", "0.3", "--wired-margin-gib", "5" });
     try testing.expectEqual(@as(f32, 0.3), routed.pick_tolerance);
     const biased = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "0.2" });
-    try testing.expectEqual(@as(f32, 0.2), biased.cache_bias);
+    try testing.expectEqual(@as(?model_settings_mod.ExpertCacheBias, .{ .raw = 0.2 }), biased.cache_bias);
+    const preset_biased = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "medium" });
+    try testing.expectEqual(@as(?model_settings_mod.ExpertCacheBias, .{ .preset = .medium }), preset_biased.cache_bias);
+    const omitted_bias = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f" });
+    try testing.expectEqual(@as(?model_settings_mod.ExpertCacheBias, null), omitted_bias.cache_bias);
+    const explicit_off = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "off" });
+    try testing.expectEqual(@as(?model_settings_mod.ExpertCacheBias, .off), explicit_off.cache_bias);
+    const explicit_zero = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "0" });
+    try testing.expectEqual(@as(?model_settings_mod.ExpertCacheBias, .off), explicit_zero.cache_bias);
+    // Explicit `--expert-cache-bias off` sets the launch flag and overrides a saved model-settings preset.
+    {
+        const saved = model_settings_mod.expert_cache_bias_flag;
+        defer model_settings_mod.expert_cache_bias_flag = saved;
+        model_settings_mod.expert_cache_bias_flag = null;
+        if (explicit_off.cache_bias) |b| model_settings_mod.expert_cache_bias_flag = b;
+        const cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .exl3_k4, .overrides = .{ .expert_cache_bias = .{ .preset = .medium } } };
+        try testing.expectEqual(@as(f32, 0), cfg.effectiveExpertCacheBias());
+    }
+    try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "med" }));
     try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "2.5" }));
     try testing.expectError(error.TeacherMustBeLossless, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-cache-bias", "0.2" }));
+    try testing.expectError(error.TeacherMustBeLossless, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-cache-bias", "low" }));
+    const off_capture = try parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-cache-bias", "off" });
+    try testing.expectEqual(@as(?model_settings_mod.ExpertCacheBias, .off), off_capture.cache_bias);
     try testing.expectEqual(@as(?u64, 5 << 30), routed.wired_margin_bytes);
     try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-pick-tolerance", "0.7" }));
     try testing.expectEqual(@as(?u64, 0), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired-margin-gib", "0" })).wired_margin_bytes);

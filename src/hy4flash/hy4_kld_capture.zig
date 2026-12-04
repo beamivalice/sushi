@@ -137,7 +137,7 @@ test "kld: hy_v4_flash takes its two latent widths and refuses by name what it c
     try testing.expectError(error.Hy4HiddenCaptureUnsupported, refuse(&config, .{ .hidden_out = "/x" }));
     try testing.expectError(error.Hy4ImatrixCaptureUnsupported, refuse(&config, .{ .imatrix_out = "/x.safetensors" }));
     try testing.expectError(error.Hy4ExpertPickToleranceUnsupported, refuse(&config, .{ .command = .compare, .pick_tolerance = 0.2 }));
-    try refuse(&config, .{ .command = .compare, .cache_bias = 0.5 });
+    try refuse(&config, .{ .command = .compare, .cache_bias = .{ .raw = 0.5 } });
     try testing.expectError(error.Hy4DropExpertUnsupported, refuse(&config, .{ .command = .compare, .drop_expert = 8 }));
 }
 

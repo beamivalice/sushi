@@ -409,7 +409,7 @@ pub fn parseLaunchArgs(
         } else if (std.mem.eql(u8, args[i], "--expert-cache-bias") and flag_value.follows(args, i)) {
             i += 1;
             model_settings_mod.expert_cache_bias_flag = expert_plan.parseCacheBias(args[i]) catch {
-                log.err("--expert-cache-bias: expected a number from 0 to {d}, got '{s}'\n", .{ expert_plan.MAX_CACHE_BIAS, args[i] });
+                log.err("--expert-cache-bias: expected off, low, medium, high, max, or a number from 0 to {d}, got '{s}'\n", .{ expert_plan.MAX_CACHE_BIAS, args[i] });
                 std.process.exit(1);
             };
         } else if (std.mem.eql(u8, args[i], "--prefill-decode-share") and flag_value.follows(args, i)) {
@@ -677,7 +677,10 @@ pub fn pinLaunchFlags(given: struct {
         if (comptime arch_config.coolerOptOut(t)) |o| if (model_mod.cooler_off.contains(t)) locks.modelMut(o.setting).pin("{s}", .{o.flag});
     }
     if (model_settings_mod.preserve_thinking_flag) |p| locks.modelMut("preserve_thinking").pin("{s}", .{if (p) "on" else "off"});
-    if (model_settings_mod.expert_cache_bias_flag) |b| locks.modelMut("expert_cache_bias").pin("{d}", .{b});
+    if (model_settings_mod.expert_cache_bias_flag) |b| {
+        var bias_buf: [32]u8 = undefined;
+        locks.modelMut("expert_cache_bias").pin("{s}", .{b.formatLabel(&bias_buf)});
+    }
     if (settings_resolve.launch.prefill_chunk_max) |n| locks.modelMut("prefill_chunk_max").pin("{d}", .{n});
     if (settings_resolve.launch.prefill_chunk_min) |n| locks.modelMut("prefill_chunk_min").pin("{d}", .{n});
     if (given.serve_default_max_tokens > 0) locks.modelMut("max_tokens").pin("{d}", .{given.serve_default_max_tokens});
