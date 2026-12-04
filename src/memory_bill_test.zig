@@ -316,7 +316,7 @@ test "memory-bill: static-bill fixture applies S6 per-GPU margin, vision toggle,
 
     // 2. Cached `.plan.bin` D97 envelope overrides analytical bound with exact narrow + wide arenas.
     const env_bytes = try pipeline_manifest.encodePlanEnvelope(a, .{
-        .arch = "qwen4-v2",
+        .arch = "qwen4-v3",
         .key = @splat(0x42),
         .narrow = .{ .scratch = 2 * MiB, .host = 512 << 10 },
         .encode = .{ .scratch = 3 * MiB, .host = 256 << 10 },
@@ -606,7 +606,7 @@ test "memory-bill: cached envelope auto-discovery skips visionless envelopes for
     defer a.free(sub_novis);
     try tmp_home.dir.createDirPath(io, sub_novis);
     const novis_bytes = try pipeline_manifest.encodePlanEnvelope(a, .{
-        .arch = "qwen4-v2",
+        .arch = "qwen4-v3",
         .key = @splat(0x11),
         .narrow = .{ .scratch = 2 * MiB + 333, .host = 512 * 1024 + 17 },
         .encode = .{ .scratch = 0, .host = 0 },
@@ -662,7 +662,7 @@ test "memory-bill: cached envelope auto-discovery skips visionless envelopes for
     defer a.free(sub_vis);
     try tmp_home.dir.createDirPath(io, sub_vis);
     const vis_bytes = try pipeline_manifest.encodePlanEnvelope(a, .{
-        .arch = "qwen4-v2",
+        .arch = "qwen4-v3",
         .key = @splat(0x22),
         .narrow = .{ .scratch = 2 * MiB + 111, .host = 512 * 1024 },
         .encode = .{ .scratch = 3 * MiB + 555, .host = 256 * 1024 },

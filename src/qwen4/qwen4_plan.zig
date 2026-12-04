@@ -732,6 +732,28 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
     if (xfm.yarn.mscale) |ym| _ = try trunk_mod.constTableAs(ym, .bfloat16, &xfm.yarn.mscale_cast, s);
     const rope_dims: c_int = @intFromFloat(@as(f32, @floatFromInt(cfg.head_dim)) * cfg.partial_rotary_factor);
     try xfm.prepareSharedConsts(rope_dims, cfg.rope_theta);
+    // Warm the batched-decode dynamic RoPE stock PSO (`rope_[freqs_]bfloat16_[transpose]`)
+    // before `core.seal()`: solo `cooler_warm` runs fused `sushi_qk_norm_rope*` and fused
+    // `sushi_qsa_idx_q_norm_rope`, so dense BF16 models with `coolerRows.rows == 1` would
+    // otherwise compile `rope_bfloat16_` late on the first concurrent batched decode.
+    if (rope_dims > 0 and cfg.head_dim > 0) {
+        const use_yarn = xfm.yarnActive();
+        const rope_base = mlx.mlx_optional_float{ .value = cfg.rope_theta, .has_value = !use_yarn };
+        const rope_freqs: mlx.mlx_array = if (use_yarn) xfm.yarn.freqs.? else .{ .ctx = null };
+        var q_w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_w);
+        try mlx.check(mlx.mlx_zeros(&q_w, &[_]c_int{ 2, 1, 2, @intCast(cfg.head_dim) }, 4, .bfloat16, s));
+        var q_t = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_t);
+        const perm = [_]c_int{ 0, 2, 1, 3 };
+        try mlx.check(mlx.mlx_transpose_axes(&q_t, q_w, &perm, 4, s));
+        const off_w = try mlx.newData(&[_]i32{ 0, 1 }, &[_]c_int{2}, .int32);
+        defer _ = mlx.mlx_array_free(off_w);
+        var q_ro = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_ro);
+        try mlx.check(mlx.mlx_fast_rope_dynamic(&q_ro, q_t, rope_dims, false, rope_base, 1.0, off_w, rope_freqs, s));
+        try mlx.check(mlx.mlx_array_eval(q_ro));
+    }
     if (!xfm.yarnActive()) {
         const idx_rope_dims: c_int = @intFromFloat(@as(f32, @floatFromInt(cfg.indexer_head_dim)) * cfg.partial_rotary_factor);
         const extra_dims = [_]c_int{
@@ -1454,7 +1476,7 @@ pub fn makeArenaWithBorrowBudget(xfm: *Trunk, p: *Plans, engine: ?*expert_stream
     try p.host.mount(p.narrow, p.region.max(p.encode), p.alignment, p.guard, engine, mode);
 }
 
-pub const envelope_arch = "qwen4-v2";
+pub const envelope_arch = "qwen4-v3";
 
 /// Exact inputs steering Qwen4's static-bill plan envelopes.
 pub const EnvelopeKeyInput = struct {

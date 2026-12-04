@@ -275,9 +275,13 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
     `transientReserve`, `fp8Scratch`). Benchmarked on `shared.int8_producer_fusion` and `glm5.kda_post_fusion`.
 - Qwen4 HC + GDN prefill fusions take the chunk WIDTH as a scalar INPUT.
 - GDN prefill (S >= 64) takes one of three recurrences (`GdnRoute`): stock, blocked-seq, or oMLX's software-pipelined
-  kernel (mlx-serve #641; 8 lanes per value row, 12-token blocks prefetched), the route of qwen4_exp on NAX GPUs;
-  MiMo, GLM and non-NAX GPUs take the blocked kernel. Not bit-identical to it (dot order); prefill +3.8% at 32K
-  ([qwen4-perf](qwen4-perf.md#gdn-pipelined), 9b3369a6, Sushi-4bpw kv8 `--no-mtp`).
+  kernel (mlx-serve #641; 8 lanes per value row, 12-token blocks prefetched, pure Metal SIMD), the route of `qwen4_exp`
+  on both NAX and non-NAX GPUs; MiMo and GLM take the blocked kernel. Not bit-identical to it (dot order); prefill
+  +3.8% at 32K on NAX ([qwen4-perf](qwen4-perf.md#gdn-pipelined), 9b3369a6, Sushi-4bpw kv8 `--no-mtp`) and -70 to
+  -110 ms/4k on non-NAX. GDN decode/verify prework and norm-gate fusions (`gdnPreworkFused`, `gdnNormGateFused`) cover
+  all `batch * seq <= 16` widths (`S=1..16`), pure-SIMD `verifySharedHardware()` serves all Apple GPUs off-NAX while
+  preserving the dual-die Ultra (`class == .d`) `rows >= 2` guard, and `sushi_qsa_idx_q_norm_rope` fuses QSA indexer Q
+  `slice + RMSNorm + transpose + partial RoPE + YaRN mscale` into one pure-SIMD metallib kernel on both NAX and non-NAX.
 
 ### DeepSeek-V4.1 fused gather-attention (`dsv41_attn_fused`)
 

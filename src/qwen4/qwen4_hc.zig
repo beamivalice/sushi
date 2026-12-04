@@ -2752,6 +2752,23 @@ test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically
             };
             a.free(joined);
         }
+        // Verify off-NAX (`forceMatrix(false)`) also engages pure-SIMD `hcReadJoined` bit-identically.
+        {
+            const simd = sushi_exl3.device.forceMatrix(false);
+            defer simd.end();
+            const joined_simd = (try hcReadJoined(a, s, &inputs, w, width, 1e-6, &pending)) orelse return error.JoinedRead32SimdDeclined;
+            defer {
+                for (joined_simd) |r| inline for (.{ "mixed", "inj", "stream" }) |name| {
+                    if (@field(r, name).ctx != null) _ = mlx.mlx_array_free(@field(r, name));
+                };
+                a.free(joined_simd);
+            }
+            for ([_]usize{ 0, 7 }) |idx| {
+                inline for (.{ "mixed", "inj", "stream" }) |name| {
+                    try qkvExpectBitsEqual(s, @field(joined[idx], name), @field(joined_simd[idx], name));
+                }
+            }
+        }
         for ([_]usize{ 0, 5, 7 }) |idx| {
             const want = (try hcReadFused(s, inputs[idx], 1, width, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, 1e-6, 4, 2560, 8, 64, pending[idx])) orelse return error.HcFusedDeclined;
             defer inline for (.{ "mixed", "inj", "stream" }) |name| {

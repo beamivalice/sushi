@@ -60,7 +60,6 @@ pub fn prefillDqGemmEnabled() bool {
 /// Test seam: engagement is counted, never inferred from output equality.
 pub var prefill_dq_gemm_engaged: u64 = 0;
 
-
 // Preserve MLX's affine qmv K reduction while sharing each packed word across a pair.
 pub const VERIFY_EXPERT_REUSE_SOURCE =
     \\auto lane = thread_index_in_simdgroup;
@@ -453,12 +452,13 @@ pub fn verifyIndexedExpertInput(s: mlx.mlx_stream, x: mlx.mlx_array, lhs: mlx.ml
 pub var group_rows: usize = 1;
 
 pub fn verifySharedHardware() bool {
-    return verifyQmmNaxAvailable() and verifySharedOn(device.current(), group_rows);
+    return verifySharedOn(device.current(), group_rows);
 }
 
-/// The fused verify kernels need an M5 GPU. On the Ultra's two dies they lift a joined group and slow a lone row.
+/// Pure-SIMD fused verify/joined kernels serve every Apple GPU; on dual-die Ultra chips (`class == .d`),
+/// they lift a joined group (`rows >= 2`) and stand aside on a lone row.
 fn verifySharedOn(p: device.Profile, rows: usize) bool {
-    return p.generation == 17 and (p.class != .d or rows >= 2);
+    return p.generation > 0 and (p.class != .d or rows >= 2);
 }
 
 pub const VerifyProjectionKind = enum { shared, gdn, lm_head, attention };
@@ -807,14 +807,22 @@ test "qmatmulBits dispatches to plain matmul when scales has null ctx (Unsloth D
     try testing.expectApproxEqAbs(@as(f32, 38.0), data[1], 1e-3);
 }
 
-test "the fused verify kernels serve every M5 at any group and the Ultra in a joined group only, and no earlier generation" {
+test "the pure-SIMD verify kernels serve every Apple GPU (including non-NAX), keeping Ultra joined-only" {
     const os: device.Os = .{ .major = 26, .minor = 2 };
-    for ([_][]const u8{ "applegpu_g17g", "applegpu_g17s", "applegpu_g17c" }) |arch| for ([_]usize{ 1, 2, 4 }) |rows|
-        try testing.expect(verifySharedOn(device.Profile.from(arch, os, false), rows));
-    const ultra = device.Profile.from("applegpu_g17d", os, false);
-    try testing.expect(!verifySharedOn(ultra, 1));
-    for ([_]usize{ 2, 4, 8 }) |rows| try testing.expect(verifySharedOn(ultra, rows));
-    for ([_][]const u8{ "applegpu_g16s", "applegpu_g15d" }) |arch| try testing.expect(!verifySharedOn(device.Profile.from(arch, os, false), 4));
+    for ([_][]const u8{ "applegpu_g13s", "applegpu_g14g", "applegpu_g15s", "applegpu_g16s", "applegpu_g17g", "applegpu_g17s", "applegpu_g17c" }) |arch| {
+        for ([_]bool{ false, true }) |withheld| {
+            for ([_]usize{ 1, 2, 4 }) |rows|
+                try testing.expect(verifySharedOn(device.Profile.from(arch, os, withheld), rows));
+        }
+    }
+    for ([_][]const u8{ "applegpu_g15d", "applegpu_g17d" }) |arch| {
+        for ([_]bool{ false, true }) |withheld| {
+            const ultra = device.Profile.from(arch, os, withheld);
+            try testing.expect(!verifySharedOn(ultra, 1));
+            for ([_]usize{ 2, 4, 8 }) |rows| try testing.expect(verifySharedOn(ultra, rows));
+        }
+    }
+    try testing.expect(!verifySharedOn(device.Profile.from("", os, false), 4));
 }
 
 test "verify shared projection preserves solo qmv values across request widths" {
