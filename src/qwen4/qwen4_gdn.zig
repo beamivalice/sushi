@@ -55,7 +55,6 @@ const qwen4Standin = qwen4_common.qwen4Standin;
 const ssmFreeSpecCapture = trunk_mod.ssmFreeSpecCapture;
 const ssmRollbackFromCapture = trunk_mod.ssmRollbackFromCapture;
 const standinRef = trunk_mod.standinRef;
-const verifyQmmNaxAvailable = trunk_mod.verifyQmmNaxAvailable;
 
 pub fn getGdnKernelSeq(vector_gate: bool) !mlx.mlx_fast_metal_kernel {
     return if (vector_gate) getGdnKernelFor(true, true) else getGdnKernelFor(false, true);
@@ -285,7 +284,7 @@ pub const GdnRoute = enum { stock, blocked, pipelined };
 var gdn_pipelined_cached: ?mlx.mlx_fast_metal_kernel = null;
 
 fn gdnPipelinedEnabled(model_type: []const u8) bool {
-    return verifyQmmNaxAvailable() and std.mem.eql(u8, model_type, "qwen4_exp");
+    return std.mem.eql(u8, model_type, "qwen4_exp");
 }
 
 fn getGdnKernelPipelined() !mlx.mlx_fast_metal_kernel {
@@ -670,13 +669,13 @@ pub const GdnPreworkArgs = struct {
     gate_dtype: mlx.mlx_dtype = .bfloat16, // `ModelConfig.gdnGateDtype()`
 };
 
-/// One fused dispatch for the GDN prework at S 1..9 x B batched slots
+/// One fused dispatch for the GDN prework at S 1..16 x B batched slots
 /// (batch*seq <= GDN_FUSED_MAX_ROWS; per-head gate archs only). Null →
 /// caller keeps the composed chain. The caller owns all six outputs (and
 /// installs `conv_state` into the SSM cache entry).
 pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
     if (!gdnPreworkEnabled()) return null;
-    if (!gdnPrefillFusedFor(in.seq, in.batch) and (in.seq < 1 or in.seq > 9 or in.batch < 1 or in.batch * in.seq > GDN_FUSED_MAX_ROWS)) return null;
+    if (!gdnPrefillFusedFor(in.seq, in.batch) and (in.seq < 1 or in.batch < 1 or in.batch * in.seq > GDN_FUSED_MAX_ROWS)) return null;
     if (in.seq < 3 and !gdnDecodeFusedEnabled()) return null;
     if (in.dk != 128 or in.dv != 128 or (in.gate_dtype != .bfloat16 and in.gate_dtype != .float32)) return null;
     inline for (.{ in.qkv, in.b, in.a, in.conv_state, in.conv_w, in.dt_bias }) |arr| {
@@ -825,7 +824,7 @@ pub fn gdnNormGateFused(
     if (dv != 128) return null;
     const prefill = gdnPrefillFusedFor(seq, batch);
     if (!prefill and !gdnDecodeFusedEnabled()) return null;
-    if (!prefill and (seq < 1 or seq > 9 or batch < 1 or batch * seq > GDN_FUSED_MAX_ROWS)) return null;
+    if (!prefill and (seq < 1 or batch < 1 or batch * seq > GDN_FUSED_MAX_ROWS)) return null;
     inline for (.{ y, z, norm_w }, 0..) |arr, i| {
         if (mlx.mlx_array_dtype(arr) != .bfloat16) {
             if (!gdn_normgate_declined) {
@@ -1900,7 +1899,7 @@ fn gdnPreworkCase(gate_dt: mlx.mlx_dtype) !void {
     const conv_w = try test_support.testRandUniformBf16(rnd, &w_shape, -0.5, 0.5, s);
     defer _ = mlx.mlx_array_free(conv_w);
 
-    for ([_]c_int{ 1, 2, 3, 5, 9, 17, 65, 513, 8703 }) |seq| {
+    for ([_]c_int{ 1, 2, 3, 5, 9, 10, 16, 17, 65, 513, 8703 }) |seq| {
         const qkv_shape = [_]c_int{ 1, seq, c_dim };
         const qkv = try gdnRecurRows(qkv_full, 0, seq, s);
         defer _ = mlx.mlx_array_free(qkv);
@@ -2223,9 +2222,10 @@ fn gdnPreworkCase(gate_dt: mlx.mlx_dtype) !void {
         args.seq = 17;
         args.batch = 3;
         try std.testing.expect((try gdnPreworkFused(s, args)) == null);
-        args.batch = 1;
-        args.seq = 10;
+        args.batch = 2;
+        args.seq = 9;
         try std.testing.expect((try gdnPreworkFused(s, args)) == null);
+        args.batch = 1;
         args.seq = 2;
         args.dk = 64;
         try std.testing.expect((try gdnPreworkFused(s, args)) == null);
@@ -4635,7 +4635,7 @@ test "GDN vectorized-gate kernel: a per-channel gate that is UNIFORM per head eq
     try testing.expectEqual(@as(f32, 0), seq_diff);
 }
 
-test "GDN pipelined route: NAX Qwen default, eligibility" {
+test "GDN pipelined route: Qwen default on NAX and non-NAX, eligibility" {
     const saved_blocked = gdn_blocked_override;
     defer gdn_blocked_override = saved_blocked;
     var matrix = @import("sushi_exl3").device.forceMatrix(true);
@@ -4648,7 +4648,7 @@ test "GDN pipelined route: NAX Qwen default, eligibility" {
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
     matrix.end();
     matrix = @import("sushi_exl3").device.forceMatrix(false);
-    try testing.expectEqual(GdnRoute.blocked, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
+    try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
     matrix.end();
     matrix = @import("sushi_exl3").device.forceMatrix(true);
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
@@ -4851,7 +4851,7 @@ test "gdn norm-gate fused: bit-identical to rms_norm + silu(z) * y at decode and
     const eps_arr = mlx.mlx_array_new_float(eps);
     defer _ = mlx.mlx_array_free(eps_arr);
 
-    for ([_]c_int{ 1, 4, 9, 17, 65, 513, 8703 }) |seq| {
+    for ([_]c_int{ 1, 4, 9, 10, 16, 17, 65, 513, 8703 }) |seq| {
         const y_shape = [_]c_int{ 1, seq, hv, dv };
         const y = try attn256RandBf16Scaled(rnd, &y_shape, 8.0, s);
         defer _ = mlx.mlx_array_free(y);

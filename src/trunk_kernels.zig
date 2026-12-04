@@ -362,6 +362,7 @@ pub const QkAngleSlot = struct {
     offset: c_int = -1,
     rd: c_int = 0,
     rows: c_int = 0,
+    mscale: f32 = 1.0,
     arr: mlx.mlx_array = .{ .ctx = null },
 };
 
@@ -722,4 +723,3 @@ pub fn decodeProfReport() void {
 // allocator cache recycles it; numerics differ from in-kernel dequant only
 // by the bf16 rounding of w = s*q + b (pinned no-worse-than-stock by test).
 // Decode (M=1) and spec-verify widths never route.
-

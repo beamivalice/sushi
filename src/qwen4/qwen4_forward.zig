@@ -333,6 +333,9 @@ pub fn forwardQwen4VerifyRows(
         const previous_hc_prepared = qwen4_common.mtp_verify_hc_prepared_active;
         qwen4_common.mtp_verify_hc_prepared_active = true;
         defer qwen4_common.mtp_verify_hc_prepared_active = previous_hc_prepared;
+        const prev_group_rows = verify_moe.group_rows;
+        verify_moe.group_rows = token_rows.len;
+        defer verify_moe.group_rows = prev_group_rows;
         const cfg = &self.config;
         const layers = self.moe_layers.?;
         const hc: c_int = @intCast(cfg.hc_count);
@@ -673,8 +676,9 @@ pub fn forwardQwen4DecodeRows(
             qwen4_common.qwen4_rows_logged = true;
             log.info("[batched] qwen4 per-row decode engaged (slots={d})\n", .{n});
         }
+        const prev_group_rows = verify_moe.group_rows;
         verify_moe.group_rows = n;
-        defer verify_moe.group_rows = 1;
+        defer verify_moe.group_rows = prev_group_rows;
         const cfg = &self.config;
         const layers = self.moe_layers.?;
         const hc: c_int = @intCast(cfg.hc_count);
