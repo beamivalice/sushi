@@ -689,9 +689,9 @@ pub fn qsaScoreFusedEligibleFrom(q: mlx.mlx_array, pooled: mlx.mlx_array) bool {
 pub fn qsaPooledRowContiguous(pooled: mlx.mlx_array) bool {
     if (mlx.mlx_array_ndim(pooled) != 3) return false;
     const ps = mlx.getShape(pooled);
-    if (ps[0] != 1 or ps[2] != 128) return false;
+    if (ps[0] != 1 or (ps[2] != 128 and ps[2] != 256)) return false;
     const st = mlx.mlx_array_strides(pooled);
-    return st[2] == 1 and st[1] == 128;
+    return st[2] == 1 and st[1] == ps[2];
 }
 
 pub fn qsaScoreFused(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array) !?mlx.mlx_array {
@@ -1022,7 +1022,7 @@ pub fn qsaScoreFusedArm(s: mlx.mlx_stream) !void {
 }
 
 pub fn qsaScoreFusedActiveFor(batch: c_int, n_idx: c_int, idx_hd: c_int) bool {
-    return qsaScoreFusedActive() and batch == 1 and n_idx == 4 and idx_hd == 128;
+    return qsaScoreFusedActive() and batch == 1 and n_idx == 4 and (idx_hd == 128 or idx_hd == 256);
 }
 
 fn qsaScoreTf32ValueOn(raw: []const u8) bool {
@@ -1088,6 +1088,8 @@ pub const QSA_SCORE_KERNEL_SOURCE =
     \\static_assert(4096u % TGN == 0);
     \\#endif
     \\const uint USEH4 = (uint)USEH4VAL;
+    \\constexpr uint KDIM = (uint)KDIMVAL;
+    \\constexpr uint NKB = KDIM / 128u;
     \\constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
     \\    16, 32, 16, false, false, true,
     \\    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -1112,43 +1114,181 @@ pub const QSA_SCORE_KERNEL_SOURCE =
     \\    metal::remove_addrspace_t<decltype(ct_b)>, float>();
     \\if (USEH4 != 0u) {
     \\  const uint qrow0 = rg * (NSG*16u) + sg * 16u;
-    \\  bfloat A[4][8][8];
-    \\  #pragma unroll
-    \\  for (short h = 0; h < 4; h++) {
+    \\  if constexpr (KDIM == 128u) {
+    \\    bfloat A[4][8][8];
     \\    #pragma unroll
-    \\    for (short ks = 0; ks < 8; ks++) {
+    \\    for (short h = 0; h < 4; h++) {
+    \\      #pragma unroll
+    \\      for (short ks = 0; ks < 8; ks++) {
+    \\        #pragma unroll
+    \\        for (short i = 0; i < 2; i++) {
+    \\          #pragma unroll
+    \\          for (short j = 0; j < 4; j++) {
+    \\            const uint qr = qrow0 + (uint)(fm + i*8), c = (uint)ks*16u + (uint)(fn + j);
+    \\            A[h][ks][i*4+j] = (qr < rows) ? Q[((ulong)h*(ulong)rows + qr)*128ul + c] : (bfloat)0;
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\    float acc[16];
+    \\    for (uint sl = gsh; sl < nslab; sl += NSH) {
+    \\      const uint n0 = sl * 32u;
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint i = 0; i < 32u; i++) {
+    \\        if (i >= 4096u / TGN) break;
+    \\        const uint idx = tid + i*TGN;
+    \\        const uint n = idx / 128u, k = idx % 128u;
+    \\        tile[k*32u + n] = ((n0 + n) < nb) ? POOL[(ulong)(n0 + n)*128ul + k] : (bfloat)0;
+    \\      }
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      #pragma unroll
+    \\      for (short e = 0; e < 16; e++) acc[e] = 0.0f;
+    \\      #pragma unroll
+    \\      for (short h = 0; h < 4; h++) {
+    \\        #pragma unroll
+    \\        for (short e = 0; e < 16; e++) ct_c[e] = 0.0f;
+    \\        #pragma unroll
+    \\        for (short ks = 0; ks < 8; ks++) {
+    \\          #pragma unroll
+    \\          for (short i = 0; i < 8; i++) ct_a[i] = A[h][ks][i];
+    \\          #pragma unroll
+    \\          for (short i = 0; i < 2; i++) {
+    \\            #pragma unroll
+    \\            for (short j = 0; j < 4; j++) {
+    \\              const uint kk = (uint)ks*16u + (uint)(fm + i*8);
+    \\              ct_b[i*4+j]     = tile[kk*32u + (uint)(fn + j)];
+    \\              ct_b[8 + i*4+j] = tile[kk*32u + (uint)(fn + j + 16)];
+    \\            }
+    \\          }
+    \\          op.run(ct_a, ct_b, ct_c);
+    \\        }
+    \\        #pragma unroll
+    \\        // heads accumulate ascending in f32: mlx_sum_axis reduces a length-4 axis sequentially
+    \\        for (short e = 0; e < 16; e++) acc[e] += metal::max(ct_c[e], 0.0f);
+    \\      }
     \\      #pragma unroll
     \\      for (short i = 0; i < 2; i++) {
     \\        #pragma unroll
     \\        for (short j = 0; j < 4; j++) {
-    \\          const uint qr = qrow0 + (uint)(fm + i*8), c = (uint)ks*16u + (uint)(fn + j);
-    \\          A[h][ks][i*4+j] = (qr < rows) ? Q[((ulong)h*(ulong)rows + qr)*128ul + c] : (bfloat)0;
+    \\          const uint qr = qrow0 + (uint)(fm + i*8);
+    \\          const uint c0 = n0 + (uint)(fn + j), c1 = c0 + 16u;
+    \\          if (qr < rows) {
+    \\            if (c0 < nb) OUT[(ulong)qr*(ulong)nb + c0] = acc[i*4+j];
+    \\            if (c1 < nb) OUT[(ulong)qr*(ulong)nb + c1] = acc[8 + i*4+j];
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\  } else {
+    \\    float hacc[4][16];
+    \\    float acc[16];
+    \\    for (uint sl = gsh; sl < nslab; sl += NSH) {
+    \\      const uint n0 = sl * 32u;
+    \\      #pragma unroll
+    \\      for (short h = 0; h < 4; h++) {
+    \\        #pragma unroll
+    \\        for (short e = 0; e < 16; e++) hacc[h][e] = 0.0f;
+    \\      }
+    \\      #pragma unroll
+    \\      for (uint kb = 0; kb < NKB; kb++) {
+    \\        const uint koff = kb * 128u;
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint i = 0; i < 32u; i++) {
+    \\          if (i >= 4096u / TGN) break;
+    \\          const uint idx = tid + i*TGN;
+    \\          const uint n = idx / 128u, k = idx % 128u;
+    \\          tile[k*32u + n] = ((n0 + n) < nb) ? POOL[(ulong)(n0 + n)*(ulong)KDIM + (koff + k)] : (bfloat)0;
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        #pragma unroll
+    \\        for (short h = 0; h < 4; h++) {
+    \\          #pragma unroll
+    \\          for (short e = 0; e < 16; e++) ct_c[e] = hacc[h][e];
+    \\          #pragma unroll
+    \\          for (short ks = 0; ks < 8; ks++) {
+    \\            #pragma unroll
+    \\            for (short i = 0; i < 2; i++) {
+    \\              #pragma unroll
+    \\              for (short j = 0; j < 4; j++) {
+    \\                const uint qr = qrow0 + (uint)(fm + i*8), c = koff + (uint)ks*16u + (uint)(fn + j);
+    \\                ct_a[i*4+j] = (qr < rows) ? Q[((ulong)h*(ulong)rows + qr)*(ulong)KDIM + c] : (bfloat)0;
+    \\              }
+    \\            }
+    \\            #pragma unroll
+    \\            for (short i = 0; i < 2; i++) {
+    \\              #pragma unroll
+    \\              for (short j = 0; j < 4; j++) {
+    \\                const uint kk = (uint)ks*16u + (uint)(fm + i*8);
+    \\                ct_b[i*4+j]     = tile[kk*32u + (uint)(fn + j)];
+    \\                ct_b[8 + i*4+j] = tile[kk*32u + (uint)(fn + j + 16)];
+    \\              }
+    \\            }
+    \\            op.run(ct_a, ct_b, ct_c);
+    \\          }
+    \\          #pragma unroll
+    \\          for (short e = 0; e < 16; e++) hacc[h][e] = ct_c[e];
+    \\        }
+    \\      }
+    \\      #pragma unroll
+    \\      for (short e = 0; e < 16; e++) {
+    \\        float v = metal::max(hacc[0][e], 0.0f);
+    \\        v += metal::max(hacc[1][e], 0.0f);
+    \\        v += metal::max(hacc[2][e], 0.0f);
+    \\        v += metal::max(hacc[3][e], 0.0f);
+    \\        acc[e] = v;
+    \\      }
+    \\      #pragma unroll
+    \\      for (short i = 0; i < 2; i++) {
+    \\        #pragma unroll
+    \\        for (short j = 0; j < 4; j++) {
+    \\          const uint qr = qrow0 + (uint)(fm + i*8);
+    \\          const uint c0 = n0 + (uint)(fn + j), c1 = c0 + 16u;
+    \\          if (qr < rows) {
+    \\            if (c0 < nb) OUT[(ulong)qr*(ulong)nb + c0] = acc[i*4+j];
+    \\            if (c1 < nb) OUT[(ulong)qr*(ulong)nb + c1] = acc[8 + i*4+j];
+    \\          }
     \\        }
     \\      }
     \\    }
     \\  }
-    \\  float acc[16];
+    \\} else {
+    \\  const uint arow0 = rg * (NSG*16u) + sg * 16u;
+    \\  const uint qrow0 = arow0 / 4u;
+    \\  bfloat A[KDIM / 16u][8];
+    \\  #pragma unroll
+    \\  for (short ks = 0; ks < (short)(KDIM / 16u); ks++) {
+    \\    #pragma unroll
+    \\    for (short i = 0; i < 2; i++) {
+    \\      #pragma unroll
+    \\      for (short j = 0; j < 4; j++) {
+    \\        const uint ar = arow0 + (uint)(fm + i*8), c = (uint)ks*16u + (uint)(fn + j);
+    \\        const uint qr = ar >> 2, hh = ar & 3u;
+    \\        A[ks][i*4+j] = (qr < rows) ? Q[((ulong)hh*(ulong)rows + qr)*(ulong)KDIM + c] : (bfloat)0;
+    \\      }
+    \\    }
+    \\  }
     \\  for (uint sl = gsh; sl < nslab; sl += NSH) {
     \\    const uint n0 = sl * 32u;
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint i = 0; i < 32u; i++) {
-    \\      if (i >= 4096u / TGN) break;
-    \\      const uint idx = tid + i*TGN;
-    \\      const uint n = idx / 128u, k = idx % 128u;
-    \\      tile[k*32u + n] = ((n0 + n) < nb) ? POOL[(ulong)(n0 + n)*128ul + k] : (bfloat)0;
-    \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    #pragma unroll
-    \\    for (short e = 0; e < 16; e++) acc[e] = 0.0f;
+    \\    for (short i = 0; i < 16; i++) ct_c[i] = 0.0f;
     \\    #pragma unroll
-    \\    for (short h = 0; h < 4; h++) {
-    \\      #pragma unroll
-    \\      for (short e = 0; e < 16; e++) ct_c[e] = 0.0f;
+    \\    for (uint kb = 0; kb < NKB; kb++) {
+    \\      const uint koff = kb * 128u;
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint i = 0; i < 32u; i++) {
+    \\        if (i >= 4096u / TGN) break;
+    \\        const uint idx = tid + i*TGN;
+    \\        const uint n = idx / 128u, k = idx % 128u;
+    \\        tile[k*32u + n] = ((n0 + n) < nb) ? POOL[(ulong)(n0 + n)*(ulong)KDIM + (koff + k)] : (bfloat)0;
+    \\      }
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
     \\      #pragma unroll
     \\      for (short ks = 0; ks < 8; ks++) {
     \\        #pragma unroll
-    \\        for (short i = 0; i < 8; i++) ct_a[i] = A[h][ks][i];
+    \\        for (short i = 0; i < 8; i++) ct_a[i] = A[kb * 8u + (uint)ks][i];
     \\        #pragma unroll
     \\        for (short i = 0; i < 2; i++) {
     \\          #pragma unroll
@@ -1160,45 +1300,7 @@ pub const QSA_SCORE_KERNEL_SOURCE =
     \\        }
     \\        op.run(ct_a, ct_b, ct_c);
     \\      }
-    \\      #pragma unroll
-    \\      // heads accumulate ascending in f32: mlx_sum_axis reduces a length-4 axis sequentially
-    \\      for (short e = 0; e < 16; e++) acc[e] += metal::max(ct_c[e], 0.0f);
     \\    }
-    \\    #pragma unroll
-    \\    for (short i = 0; i < 2; i++) {
-    \\      #pragma unroll
-    \\      for (short j = 0; j < 4; j++) {
-    \\        const uint qr = qrow0 + (uint)(fm + i*8);
-    \\        const uint c0 = n0 + (uint)(fn + j), c1 = c0 + 16u;
-    \\        if (qr < rows) {
-    \\          if (c0 < nb) OUT[(ulong)qr*(ulong)nb + c0] = acc[i*4+j];
-    \\          if (c1 < nb) OUT[(ulong)qr*(ulong)nb + c1] = acc[8 + i*4+j];
-    \\        }
-    \\      }
-    \\    }
-    \\  }
-    \\} else {
-    \\  const uint arow0 = rg * (NSG*16u) + sg * 16u;
-    \\  const uint qrow0 = arow0 / 4u;
-    \\  bfloat a0[8],a1[8],a2[8],a3[8],a4[8],a5[8],a6[8],a7[8];
-    \\  #define LOADA(KS, DST) { _Pragma("unroll") for (short i = 0; i < 2; i++) { _Pragma("unroll") for (short j = 0; j < 4; j++) { const uint ar = arow0 + fm + i*8, c = (KS)*16u + fn + j; const uint qr = ar >> 2, hh = ar & 3u; DST[i*4+j] = (qr < rows) ? Q[((ulong)hh*(ulong)rows + qr)*128ul + c] : (bfloat)0; } } }
-    \\  LOADA(0u,a0) LOADA(1u,a1) LOADA(2u,a2) LOADA(3u,a3)
-    \\  LOADA(4u,a4) LOADA(5u,a5) LOADA(6u,a6) LOADA(7u,a7)
-    \\  for (uint sl = gsh; sl < nslab; sl += NSH) {
-    \\    const uint n0 = sl * 32u;
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint i = 0; i < 32u; i++) {
-    \\      if (i >= 4096u / TGN) break;
-    \\      const uint idx = tid + i*TGN;
-    \\      const uint n = idx / 128u, k = idx % 128u;
-    \\      tile[k*32u + n] = ((n0 + n) < nb) ? POOL[(ulong)(n0 + n)*128ul + k] : (bfloat)0;
-    \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    #pragma unroll
-    \\    for (short i = 0; i < 16; i++) ct_c[i] = 0.0f;
-    \\    #define STEP(KS, SRCA) { _Pragma("unroll") for (short i = 0; i < 8; i++) ct_a[i] = SRCA[i]; _Pragma("unroll") for (short i = 0; i < 2; i++) { _Pragma("unroll") for (short j = 0; j < 4; j++) { const uint kk = (KS)*16u + fm + i*8; ct_b[i*4+j] = tile[kk*32u + (fn + j)]; ct_b[8 + i*4+j] = tile[kk*32u + (fn + j + 16)]; } } op.run(ct_a, ct_b, ct_c); }
-    \\    STEP(0u,a0) STEP(1u,a1) STEP(2u,a2) STEP(3u,a3) STEP(4u,a4) STEP(5u,a5) STEP(6u,a6) STEP(7u,a7)
     \\    float sv[16];
     \\    #pragma unroll
     \\    for (short e = 0; e < 16; e++) {
@@ -1228,7 +1330,7 @@ pub const QSA_SCORE_KERNEL_SOURCE =
     \\
 ;
 
-const QsaScoreCfgKey = struct { nsg: c_int, rows: c_int, nb: c_int, layout: u8 };
+const QsaScoreCfgKey = struct { nsg: c_int, rows: c_int, nb: c_int, layout: u8, idx_hd: c_int };
 var qsa_score_cfgs = QsaCfgCache(QsaScoreCfgKey, 1){};
 var qsa_score_engaged_bits: OneShotBits = .{};
 
@@ -1292,19 +1394,21 @@ pub fn qsaScoreK32tFromPooled(s: mlx.mlx_stream, pooled: mlx.mlx_array) !mlx.mlx
     return k32;
 }
 
-fn qsaScoreFusedFillConfig(config: mlx.mlx_fast_metal_kernel_config, rows: c_int, nb: c_int, nsg: c_int, ngrp: c_int, nsh: c_int, layout: QsaScoreLayout) !void {
+fn qsaScoreFusedFillConfig(config: mlx.mlx_fast_metal_kernel_config, rows: c_int, nb: c_int, nsg: c_int, ngrp: c_int, nsh: c_int, layout: QsaScoreLayout, idx_hd: c_int) !void {
     const o_shape = [_]c_int{ 1, rows, nb };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &o_shape, 3, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, nsh * nsg * 32, ngrp, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, nsg * 32, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSGVAL", nsg));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "USEH4VAL", if (layout == .h4) 1 else 0));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "KDIMVAL", idx_hd));
 }
 
 pub fn qsaScoreFusedDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array) !mlx.mlx_array {
     const qs = mlx.getShape(q);
     const ps = mlx.getShape(pooled);
     const rows = qs[2];
+    const idx_hd = qs[3];
     const nb = ps[1];
     const layout = qsaScoreLayoutFor(rows);
     const nsg = qsaScoreNsg(layout);
@@ -1318,11 +1422,12 @@ pub fn qsaScoreFusedDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.ml
         .rows = rows,
         .nb = nb,
         .layout = @backingInt(layout),
+        .idx_hd = idx_hd,
     };
     const score_cfgs: [1]mlx.mlx_fast_metal_kernel_config = qsa_score_cfgs.get(key) orelse blk: {
         const config = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-        try qsaScoreFusedFillConfig(config, rows, nb, nsg, ngrp, nsh, layout);
+        try qsaScoreFusedFillConfig(config, rows, nb, nsg, ngrp, nsh, layout, idx_hd);
         qsa_score_cfgs.put(key, .{config});
         break :blk .{config};
     };
@@ -1338,17 +1443,17 @@ pub fn qsaScoreFusedDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.ml
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
     if (qsa_score_engaged_bits.take(qsaWidthBucket(rows))) {
         log.debug(
-            "[qsa-score] engaged (S={d} nb={d} layout={s} nsg={d} nsh={d})\n",
-            .{ rows, nb, if (layout == .h4) "h4" else "base", nsg, nsh },
+            "[qsa-score] engaged (S={d} nb={d} D={d} layout={s} nsg={d} nsh={d})\n",
+            .{ rows, nb, idx_hd, if (layout == .h4) "h4" else "base", nsg, nsh },
         );
     }
     return out;
 }
 
-fn qsaScoreFusedProbeLayout(s: mlx.mlx_stream, rows: c_int, nb: c_int) bool {
-    const q = qsaProbeLcgBf16(s, &[_]c_int{ 1, 4, rows, 128 }, 0x51C04E11) orelse return false;
+fn qsaScoreFusedProbeLayout(s: mlx.mlx_stream, rows: c_int, nb: c_int, idx_hd: c_int) bool {
+    const q = qsaProbeLcgBf16(s, &[_]c_int{ 1, 4, rows, idx_hd }, 0x51C04E11) orelse return false;
     defer _ = mlx.mlx_array_free(q);
-    const pooled = qsaProbeLcgBf16(s, &[_]c_int{ 1, nb, 128 }, 0xA5A55A5A) orelse return false;
+    const pooled = qsaProbeLcgBf16(s, &[_]c_int{ 1, nb, idx_hd }, 0xA5A55A5A) orelse return false;
     defer _ = mlx.mlx_array_free(pooled);
     const k32t = qsaScoreK32tFromPooled(s, pooled) catch return false;
     defer _ = mlx.mlx_array_free(k32t);
@@ -1363,7 +1468,7 @@ fn qsaScoreFusedProbeLayout(s: mlx.mlx_stream, rows: c_int, nb: c_int) bool {
     }
     if (mlx.mlx_array_eval(got) != 0 or mlx.mlx_array_eval(want) != 0) return false;
     if (!qsaProbeBitEqual(s, got, want)) {
-        log.info("[qsa-score] disabled: probe mismatch ({s})\n", .{if (rows >= 128) "h4" else "base"});
+        log.info("[qsa-score] disabled: probe mismatch ({s} D={d})\n", .{ if (rows >= 128) "h4" else "base", idx_hd });
         return false;
     }
     return true;
@@ -1382,8 +1487,10 @@ fn qsaScoreFusedRunProbe(s: mlx.mlx_stream) bool {
         log.info("[qsa-score] disabled: {s}\n", .{@errorName(e)});
         return false;
     };
-    if (!qsaScoreFusedProbeLayout(s, 16, 700)) return false;
-    if (!qsaScoreFusedProbeLayout(s, 128, 700)) return false;
+    if (!qsaScoreFusedProbeLayout(s, 16, 700, 128)) return false;
+    if (!qsaScoreFusedProbeLayout(s, 128, 700, 128)) return false;
+    if (!qsaScoreFusedProbeLayout(s, 16, 700, 256)) return false;
+    if (!qsaScoreFusedProbeLayout(s, 128, 700, 256)) return false;
     return true;
 }
 
@@ -1512,49 +1619,91 @@ var qsa_pool_rope_tpl_switches: usize = 0;
 //          R <= QSA_POOL_SERIAL_MAX_R);
 //   norm = `rms_single_row` at D = 128: 32 lanes x 4 reads, simd_sum, precise rsqrt, w * T(x * inv);
 //   rope = the bf16 cos/sin table, bf16(bf16(x*cos) + bf16(rot*sin)) as MLX's binary kernels round.
-// One simdgroup per pooled row; lane l owns dims 4l..4l+3, so rotate_half's partner (d +- HALF) is
-// HALF/4 lanes away. The block count `nblk` varies per call and rides an INPUT.
+// One simdgroup per pooled row. For D=128 lane l owns 4l..4l+3; for D=256 lane l owns both halves
+// (4l..4l+3 and 128+4l..128+4l+3) and adds `simd_sum(s0) + simd_sum(s1)` so the f32 reduction tree
+// matches MLX's and Cooler's 64-thread `rms_single_row` bit-for-bit on every input.
 pub const QSA_POOL_ROPE_SOURCE =
     \\uint lane = thread_position_in_threadgroup.x;
     \\uint row = threadgroup_position_in_grid.y;
     \\uint blk = row % uint(nblk);
-    \\uint kbase = row * uint(R * 128) + lane * 4;
-    \\float xs[4];
-    \\float sumsq = 0.0f;
+    \\ulong kbase = ulong(row) * ulong(R) * ulong(D) + ulong(lane * 4u);
+    \\float xs0[4];
+    \\float sumsq0 = 0.0f;
     \\for (uint j = 0; j < 4; ++j) {
     \\    float acc = 0.0f;
-    \\    for (uint r = 0; r < uint(R); ++r) acc = float(kb[kbase + r * 128 + j]) + acc;
+    \\    for (uint r = 0; r < uint(R); ++r) acc = float(kb[kbase + ulong(r) * ulong(D) + j]) + acc;
     \\    const T pooled = T(acc * inv_r);
-    \\    xs[j] = float(pooled);
-    \\    sumsq += xs[j] * xs[j];
+    \\    xs0[j] = float(pooled);
+    \\    sumsq0 += xs0[j] * xs0[j];
     \\}
-    \\sumsq = simd_sum(sumsq);
-    \\float inv = metal::precise::rsqrt(sumsq / 128.0f + eps);
-    \\for (uint j = 0; j < 4; ++j) {
-    \\    const T nv = norm_w[lane * 4 + j] * T(xs[j] * inv);
-    \\    const float nf = float(nv);
-    \\    const float up = simd_shuffle_down(nf, ushort(HALF / 4));
-    \\    const float dn = simd_shuffle_up(nf, ushort(HALF / 4));
-    \\    uint d = lane * 4 + j;
-    \\    T o = nv;
-    \\    if (d < uint(RD)) {
-    \\        const T rot = d < uint(HALF) ? T(-up) : T(dn);
-    \\        const T a = T(nf * float(cosv[blk * RD + d]));
-    \\        const T b = T(float(rot) * float(sinv[blk * RD + d]));
-    \\        o = T(float(a) + float(b));
+    \\float sumsq = simd_sum(sumsq0);
+    \\float xs1[4];
+    \\if constexpr (D == 256) {
+    \\    float sumsq1 = 0.0f;
+    \\    for (uint j = 0; j < 4; ++j) {
+    \\        float acc = 0.0f;
+    \\        for (uint r = 0; r < uint(R); ++r) acc = float(kb[kbase + 128ul + ulong(r) * ulong(D) + j]) + acc;
+    \\        const T pooled = T(acc * inv_r);
+    \\        xs1[j] = float(pooled);
+    \\        sumsq1 += xs1[j] * xs1[j];
     \\    }
-    \\    out[row * 128 + d] = o;
+    \\    sumsq += simd_sum(sumsq1);
+    \\}
+    \\float inv = metal::precise::rsqrt(sumsq / float(D) + eps);
+    \\const ulong obase = ulong(row) * ulong(D);
+    \\const ulong cbase = ulong(blk) * ulong(RD);
+    \\for (uint j = 0; j < 4; ++j) {
+    \\    const uint d0 = lane * 4u + j;
+    \\    const T nv0 = norm_w[d0] * T(xs0[j] * inv);
+    \\    const float nf0 = float(nv0);
+    \\    if constexpr (D == 256) {
+    \\        const uint d1 = 128u + d0;
+    \\        const T nv1 = norm_w[d1] * T(xs1[j] * inv);
+    \\        const float nf1 = float(nv1);
+    \\        T o0 = nv0;
+    \\        T o1 = nv1;
+    \\        if (uint(RD) == 256u) {
+    \\            const T a0 = T(nf0 * float(cosv[cbase + d0]));
+    \\            const T b0 = T(float(T(-nf1)) * float(sinv[cbase + d0]));
+    \\            o0 = T(float(a0) + float(b0));
+    \\            const T a1 = T(nf1 * float(cosv[cbase + d1]));
+    \\            const T b1 = T(float(T(nf0)) * float(sinv[cbase + d1]));
+    \\            o1 = T(float(a1) + float(b1));
+    \\        } else {
+    \\            const float up = simd_shuffle_down(nf0, ushort(HALF / 4));
+    \\            const float dn = simd_shuffle_up(nf0, ushort(HALF / 4));
+    \\            if (d0 < uint(RD)) {
+    \\                const T rot = d0 < uint(HALF) ? T(-up) : T(dn);
+    \\                const T a = T(nf0 * float(cosv[cbase + d0]));
+    \\                const T b = T(float(rot) * float(sinv[cbase + d0]));
+    \\                o0 = T(float(a) + float(b));
+    \\            }
+    \\        }
+    \\        out[obase + d0] = o0;
+    \\        out[obase + d1] = o1;
+    \\    } else {
+    \\        const float up = simd_shuffle_down(nf0, ushort(HALF / 4));
+    \\        const float dn = simd_shuffle_up(nf0, ushort(HALF / 4));
+    \\        T o = nv0;
+    \\        if (d0 < uint(RD)) {
+    \\            const T rot = d0 < uint(HALF) ? T(-up) : T(dn);
+    \\            const T a = T(nf0 * float(cosv[cbase + d0]));
+    \\            const T b = T(float(rot) * float(sinv[cbase + d0]));
+    \\            o = T(float(a) + float(b));
+    \\        }
+    \\        out[obase + d0] = o;
+    \\    }
     \\}
 ;
 
 /// Largest block ratio whose f32 block sum MLX folds in row order 0..R-1. The mean over axis 2 of
-/// `[B, nb, R, 128]` is `col_reduce_small` with threadgroup_y = min(8, R): up to 8 rows each y-thread
+/// `[B, nb, R, D]` is `col_reduce_small` with threadgroup_y = min(8, R): up to 8 rows each y-thread
 /// owns one row and lid.y 0 folds them in order; past 8 threads pre-sum rows y, y+8, ... or trees.
 const QSA_POOL_SERIAL_MAX_R: c_int = 8;
 
 var qsa_pool_rope_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var qsa_pool_rope_engaged: bool = false;
-const QsaPoolRopeCfgKey = struct { tpl: [3]c_int, b: c_int, nb: c_int };
+const QsaPoolRopeCfgKey = struct { tpl: [4]c_int, b: c_int, nb: c_int };
 var qsa_pool_rope_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
 var qsa_pool_rope_cfg_key: QsaPoolRopeCfgKey = std.mem.zeroes(QsaPoolRopeCfgKey);
 
@@ -1587,27 +1736,29 @@ pub fn qsaPoolNormRopeFused(
     const ksh = mlx.getShape(kb4);
     const wsh = mlx.getShape(norm_w);
     const csh = mlx.getShape(cosv);
-    if (ksh.len != 4 or ksh[3] != 128 or ksh[1] < 1 or ksh[2] < 1 or ksh[2] > QSA_POOL_SERIAL_MAX_R) return null;
-    if (wsh.len != 1 or wsh[0] != 128) return null;
-    // rotate_half's partner must sit whole lanes away: HALF a multiple of 4.
-    if (rope_dims <= 0 or rope_dims > 128 or @mod(rope_dims, 8) != 0) return null;
+    if (ksh.len != 4 or (ksh[3] != 128 and ksh[3] != 256) or ksh[1] < 1 or ksh[2] < 1 or ksh[2] > QSA_POOL_SERIAL_MAX_R) return null;
+    const d = ksh[3];
+    if (wsh.len != 1 or wsh[0] != d) return null;
+    // rotate_half's partner must sit whole lanes away in chunk 0 (HALF % 4 == 0, RD <= 128), or full-width RD == 256.
+    if (rope_dims <= 0 or rope_dims > d or @mod(rope_dims, 8) != 0) return null;
+    if (d == 256 and rope_dims > 128 and rope_dims != 256) return null;
     if (csh.len != 2 or csh[0] != ksh[1] or csh[1] != rope_dims) return null;
     if (!std.mem.eql(c_int, csh, mlx.getShape(sinv))) return null;
     inline for (.{ kb4, norm_w, cosv, sinv }) |arr| {
         if (mlx.mlx_array_dtype(arr) != .bfloat16) return null;
     }
-    const key = QsaPoolRopeCfgKey{ .tpl = .{ ksh[2], rope_dims, @divExact(rope_dims, 2) }, .b = ksh[0], .nb = ksh[1] };
+    const key = QsaPoolRopeCfgKey{ .tpl = .{ d, ksh[2], rope_dims, @divExact(rope_dims, 2) }, .b = ksh[0], .nb = ksh[1] };
     if (qsa_pool_rope_cfg == null or !std.meta.eql(qsa_pool_rope_cfg_key, key)) {
         if (qsa_pool_rope_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
         qsa_pool_rope_cfg = null;
         const config = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-        const out_shape = [_]c_int{ ksh[0], ksh[1], 128 };
+        const out_shape = [_]c_int{ ksh[0], ksh[1], d };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, 3, .bfloat16));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, ksh[0] * ksh[1], 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", .bfloat16));
-        for ([_][*:0]const u8{ "R", "RD", "HALF" }, key.tpl) |n, v| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, n, v));
+        for ([_][*:0]const u8{ "D", "R", "RD", "HALF" }, key.tpl) |n, v| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, n, v));
         if (!std.meta.eql(qsa_pool_rope_cfg_key.tpl, key.tpl)) qsa_pool_rope_tpl_switches += 1;
         qsa_pool_rope_cfg = config;
         qsa_pool_rope_cfg_key = key;
@@ -1633,7 +1784,7 @@ pub fn qsaPoolNormRopeFused(
     qsa_pool_rope_dispatches += 1;
     if (!qsa_pool_rope_engaged) {
         qsa_pool_rope_engaged = true;
-        log.info("[qsa] fused pooled-key upkeep engaged (blocks={d} ratio={d} rope={d})\n", .{ ksh[1], ksh[2], rope_dims });
+        log.info("[qsa] fused pooled-key upkeep engaged (blocks={d} ratio={d} D={d} rope={d})\n", .{ ksh[1], ksh[2], d, rope_dims });
     }
     return out;
 }
@@ -2161,6 +2312,90 @@ test "MTP head row widths pick the verify lane, the MoE arm and the QSA score ke
     try t.expect(!qsaScoreFusedActiveFor(2, 4, 128));
     try t.expect(!qsaScoreFusedActiveFor(4, 4, 128));
     try t.expectEqual(qsaScoreFusedActive(), qsaScoreFusedActiveFor(1, 4, 128));
+    try t.expectEqual(qsaScoreFusedActive(), qsaScoreFusedActiveFor(1, 4, 256));
+    try t.expect(!qsaScoreFusedActiveFor(1, 4, 64));
+}
+
+test "qsa pooled keys: D=256 (Qwen4) fused kernel is bit-identical to the composed chain" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x256_0BE5);
+    const rnd = prng.random();
+    const norm_w = try testRandUniformBf16(rnd, &[_]c_int{256}, 0.25, 1.75, s);
+    defer _ = mlx.mlx_array_free(norm_w);
+    const eps: f32 = 1e-6;
+    for ([_]c_int{ 64, 128, 256 }) |rope_dims| {
+        for ([_][3]c_int{ .{ 1, 1, 4 }, .{ 1, 37, 4 }, .{ 2, 5, 4 }, .{ 1, 12, 8 } }) |dims| {
+            const b = dims[0];
+            const nb = dims[1];
+            const r = dims[2];
+            const kb4 = try testRandUniformBf16(rnd, &[_]c_int{ b, nb, r, 256 }, -16.0, 16.0, s);
+            defer _ = mlx.mlx_array_free(kb4);
+            const cosv = try testRandUniformBf16(rnd, &[_]c_int{ nb, rope_dims }, -1.0, 1.0, s);
+            defer _ = mlx.mlx_array_free(cosv);
+            const sinv = try testRandUniformBf16(rnd, &[_]c_int{ nb, rope_dims }, -1.0, 1.0, s);
+            defer _ = mlx.mlx_array_free(sinv);
+
+            // Composed reference: f32 mean -> bf16 -> rms_norm -> partial RoPE.
+            var kb32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kb32);
+            try mlx.check(mlx.mlx_astype(&kb32, kb4, .float32, s));
+            var mean32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mean32);
+            try mlx.check(mlx.mlx_mean_axis(&mean32, kb32, 2, false, s));
+            var mean16 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mean16);
+            try mlx.check(mlx.mlx_astype(&mean16, mean32, .bfloat16, s));
+            var normed = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(normed);
+            try mlx.check(mlx.mlx_fast_rms_norm(&normed, mean16, norm_w, eps, s));
+            const half = @divExact(rope_dims, 2);
+            var rot = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rot);
+            try mlx.check(mlx.mlx_slice(&rot, normed, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ b, nb, rope_dims }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            var pass = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(pass);
+            try mlx.check(mlx.mlx_slice(&pass, normed, &[_]c_int{ 0, 0, rope_dims }, 3, &[_]c_int{ b, nb, 256 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            var x1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x1);
+            try mlx.check(mlx.mlx_slice(&x1, rot, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ b, nb, half }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            var x2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x2);
+            try mlx.check(mlx.mlx_slice(&x2, rot, &[_]c_int{ 0, 0, half }, 3, &[_]c_int{ b, nb, rope_dims }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            var nx2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(nx2);
+            try mlx.check(mlx.mlx_negative(&nx2, x2, s));
+            const rot_parts = [_]mlx.mlx_array{ nx2, x1 };
+            const rot_vec = mlx.mlx_vector_array_new_data(&rot_parts, 2);
+            defer _ = mlx.mlx_vector_array_free(rot_vec);
+            var rhalf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rhalf);
+            try mlx.check(mlx.mlx_concatenate_axis(&rhalf, rot_vec, 2, s));
+            var rc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rc);
+            try mlx.check(mlx.mlx_multiply(&rc, rot, cosv, s));
+            var rs = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rs);
+            try mlx.check(mlx.mlx_multiply(&rs, rhalf, sinv, s));
+            var roped = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(roped);
+            try mlx.check(mlx.mlx_add(&roped, rc, rs, s));
+            var want = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(want);
+            if (rope_dims == 256) {
+                try mlx.check(mlx.mlx_copy(&want, roped, s));
+            } else {
+                const out_parts = [_]mlx.mlx_array{ roped, pass };
+                const out_vec = mlx.mlx_vector_array_new_data(&out_parts, 2);
+                defer _ = mlx.mlx_vector_array_free(out_vec);
+                try mlx.check(mlx.mlx_concatenate_axis(&want, out_vec, 2, s));
+            }
+
+            const got = (try qsaPoolNormRopeFused(s, kb4, norm_w, eps, cosv, sinv, rope_dims)) orelse return error.PoolRope256Declined;
+            defer _ = mlx.mlx_array_free(got);
+            try testing.expectEqual(@as(usize, 0), try qsaPoolBitMismatches(got, want, s));
+        }
+    }
 }
 
 test "qsa pooled keys: the fused kernel is bit-identical to the composed chain at the served geometry" {
@@ -3073,22 +3308,24 @@ test "qsa score kernel: fused score sheet is bit-identical to the composed chain
     const nbs = [_]c_int{ 700, 2048, 15675, 65536 };
     const rowss = [_]c_int{ 1, 2, 3, 8, 15, 16, 17, 31, 64, 128, 256 };
     const layouts = [_]QsaScoreLayout{ .base, .h4 };
-    for (nbs) |nb| {
-        const pooled = try attn256RandBf16(rnd, &[_]c_int{ 1, nb, 128 }, s);
-        defer _ = mlx.mlx_array_free(pooled);
-        try mlx.check(mlx.mlx_array_eval(pooled));
-        const k32t = try qsaScoreK32tFromPooled(s, pooled);
-        defer _ = mlx.mlx_array_free(k32t);
-        for (rowss) |rows| {
-            const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, rows, 128 }, s);
-            defer _ = mlx.mlx_array_free(q);
-            const want = try qsaScoreSheetComposed(s, q, k32t);
-            defer _ = mlx.mlx_array_free(want);
-            for (layouts) |layout| {
-                qsa_score_layout_override = layout;
-                const got = (try qsaScoreFused(s, q, pooled)) orelse return error.ScoreKernelDeclined;
-                defer _ = mlx.mlx_array_free(got);
-                try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(got, want, s));
+    for ([_]c_int{ 128, 256 }) |idx_hd| {
+        for (nbs) |nb| {
+            const pooled = try attn256RandBf16(rnd, &[_]c_int{ 1, nb, idx_hd }, s);
+            defer _ = mlx.mlx_array_free(pooled);
+            try mlx.check(mlx.mlx_array_eval(pooled));
+            const k32t = try qsaScoreK32tFromPooled(s, pooled);
+            defer _ = mlx.mlx_array_free(k32t);
+            for (rowss) |rows| {
+                const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, rows, idx_hd }, s);
+                defer _ = mlx.mlx_array_free(q);
+                const want = try qsaScoreSheetComposed(s, q, k32t);
+                defer _ = mlx.mlx_array_free(want);
+                for (layouts) |layout| {
+                    qsa_score_layout_override = layout;
+                    const got = (try qsaScoreFused(s, q, pooled)) orelse return error.ScoreKernelDeclined;
+                    defer _ = mlx.mlx_array_free(got);
+                    try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(got, want, s));
+                }
             }
         }
     }

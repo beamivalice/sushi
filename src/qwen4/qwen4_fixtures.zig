@@ -7,6 +7,9 @@ pub const config = @embedFile("../fixtures/model-configs/qwen4_exp.json");
 /// The stock chat template, whose late-system branch the chat face edits.
 pub const template = @embedFile("../fixtures/qwen38_flash_next_chat_template.jinja");
 
+/// The Qwen4-35B-A3B compatibility chat template (`off | low | high | xhigh`, compact `<think></think>`, native `tool` turn).
+pub const moe_template = @embedFile("../fixtures/qwen4_moe_chat_template.jinja");
+
 /// The wikitext2 teacher fixture of `sushi kld`, under the models root.
 pub const teacher_pack = "kld-teacher/Qwen3.8-Flash-Next-wikitext2-60x64";
 

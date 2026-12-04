@@ -503,7 +503,7 @@ pub const text = blk: {
 };
 
 test "--help is byte for byte what it has always printed, every arch built" {
-    if (registry.served_model_types.len != 6) return error.SkipZigTest;
+    if (std.meta.tags(registry.Tag).len != 6) return error.SkipZigTest;
     try std.testing.expectEqualStrings(@embedFile("fixtures/help.txt"), text);
 }
 
@@ -544,7 +544,7 @@ test "the --think words follow each arch's effort offer" {
 }
 
 test "the arch gate order and the packs' product names make the refusal lists" {
-    if (registry.served_model_types.len != 6) return error.SkipZigTest;
+    if (std.meta.tags(registry.Tag).len != 6) return error.SkipZigTest;
     try std.testing.expectEqualStrings(
         "qwen4_exp (Qwen3.8-Flash-Next), mimo_v2 (MiMo-V2.6-Flash), glm5_next (GLM-5.3-Flash), deepseek_v41 (DeepSeek-V4.1-Flash), hy_v4_flash (Hy4-Flash), and step5_vl (Step-5)",
         packs.served_list,

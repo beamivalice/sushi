@@ -72,7 +72,7 @@ pub const kernels = struct {
 
 const config_file = @import("qwen4_config.zig");
 const arch_config = @import("../arch/config.zig");
-pub const config_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text" };
+pub const config_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text" };
 pub const discovery_types = config_types;
 pub const config_facts: arch_config.Facts = .{ .interleave_chunk = 2048, .thinks_by_default = true, .hyper_connected = true, .chip_capped_drafter_block = false, .dflash_by_flag = true, .long_ctx_gated = true, .sushi_quant_memory_bill = true, .thinking_off_checkpoint = true, .skips_mtp_weights_when_off = true, .expert_source = .language_model_banks, .mtp_head_marker = "\"language_model.mtp.fc_hidden.weight\"", .streams_rate_groups = true, .mtp_draft_temp = 1.0, .cost_layout = .long, .reads_yarn = true, .static_chunk_max = 8192, .static_chunk_default = 4096 };
 pub const pack_layout: arch_config.PackLayout = .{ .prefix = "language_model.model", .head = .{ .layer = "language_model.mtp.layers.0" }, .streams_groups = true };
@@ -196,7 +196,9 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "layers", config.num_hidden_layers },                                                     .{ "hidden", config.hidden_size },
         .{ "heads", config.num_attention_heads },                                                    .{ "vocab", config.vocab_size },
         .{ "experts", config.num_experts },                                                          .{ "expert width", config.moe_intermediate_size },
-        .{ "indexer budget", config.indexer_budget },                                                .{ "expert layout", @backingInt(config.expert_layout) },
+        .{ "indexer budget", config.indexer_budget },                                                .{ "indexer head dim", config.indexer_head_dim },
+        .{ "kda sigmoid gate", @intFromBool(config.kda_sigmoid_out_gate) },                          .{ "ple layer", @as(u32, @bitCast(config.ple_layer_idx)) },
+        .{ "expert layout", @backingInt(config.expert_layout) },
         .{ "codebook", @backingInt(config.expert_quant_codebook) },                                  .{ "window", @backingInt(config.expert_quant_window) },
         .{ "table", config.expert_quant_table orelse 0xff },                                         .{ "rate", config.expert_quant_rate.n },
         .{ "rates lo", @truncate(config.expert_quant_rates orelse 0) },                              .{ "rates hi", @truncate((config.expert_quant_rates orelse 0) >> 64) },

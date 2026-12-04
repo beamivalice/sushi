@@ -96,7 +96,8 @@ pub fn identifyConfigJson(allocator: std.mem.Allocator, raw_json: []const u8) !A
     };
     if (mt_val != .string) return error.UnknownSourceFormat;
     const mt = mt_val.string;
-    if (std.mem.eql(u8, mt, "qwen4_exp") or std.mem.eql(u8, mt, "qwen4_exp_text")) return .qwen4_exp;
+    if (std.mem.eql(u8, mt, "qwen4_exp") or std.mem.eql(u8, mt, "qwen4_exp_text") or
+        std.mem.eql(u8, mt, "qwen4_moe") or std.mem.eql(u8, mt, "qwen4_moe_text")) return .qwen4_exp;
     if (std.mem.eql(u8, mt, "mimo_v2")) return .mimo_v2;
     if (std.mem.eql(u8, mt, "glm5_next") or std.mem.eql(u8, mt, "glm5_next_text")) return .glm5_next;
     if (std.mem.eql(u8, mt, "deepseek_v41")) return .deepseek_v41;
@@ -953,6 +954,9 @@ test "source: Step-5 bf16_split 3D routed experts identify and read as public [i
     const io = t.io;
     try t.expectEqual(Arch.step5_vl, try identifyConfigJson(t.allocator, "{\"model_type\":\"step5_vl\"}"));
     try t.expectEqual(Arch.step5_vl, try identifyConfigJson(t.allocator, "{\"model_type\":\"step5\"}"));
+    try t.expectEqual(Arch.qwen4_exp, try identifyConfigJson(t.allocator, "{\"model_type\":\"qwen4_moe\"}"));
+    try t.expectEqual(Arch.qwen4_exp, try identifyConfigJson(t.allocator, "{\"model_type\":\"qwen4_moe_text\"}"));
+    try t.expectEqual(Arch.qwen4_exp, try identifyConfigJson(t.allocator, "{\"text_config\":{\"model_type\":\"qwen4_moe_text\"}}"));
     try t.expectEqual(@as(u32, 6), Arch.step5_vl.defaultTrunkBits());
     try t.expectEqual(@as(u32, 128), Arch.step5_vl.defaultTrunkGroup());
     try t.expectEqualStrings("model.layers", Arch.step5_vl.expertPrefix(false));

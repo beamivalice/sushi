@@ -19,7 +19,6 @@ json-unchecked-shape src/expert_io.zig:shardOf ShardIndex.open refuses an index 
 json-unchecked-shape src/repack_stamp.zig:equalExceptStamp headerStamp returned a string, so __metadata__ is an object
 json-unchecked-shape src/dsv41/kld_capture.zig:foldJob sushi kld reads back the sums file it wrote itself
 json-unchecked-shape src/encoder/driver.zig:indexOfDir sushi convert over a source checkpoint: the converter is not served
-json-unchecked-shape src/encoder/driver.zig:layerKinds sushi convert over a source checkpoint: the converter is not served
 json-unchecked-shape src/encoder/layer_stage.zig:scan sushi convert over a source checkpoint: the converter is not served
 json-unchecked-shape src/encoder/layer_stage.zig:patchedSourceConfig sushi convert over a source checkpoint: the converter is not served
 json-unchecked-shape src/encoder/layer_stage.zig:copyRenamedShard sushi convert over a source checkpoint: the converter is not served
