@@ -141,21 +141,21 @@ test "cli: --no-mtp-lookup is its own flag, not --no-mtp" {
 }
 
 test "cli: resolveShortName aliases, tags, org/repo, hf.co, unknown" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5", "dsv41" });
+    try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
     // Bare alias picks the family default.
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", resolveShortName("qwen3.8-flash-next").?.repo);
     // Tagged alias, case-insensitive.
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", resolveShortName("qwen3.8-flash-next:2.75bpw").?.repo);
-    // The packs the 2.75bpw one replaced are no longer short names.
+    // The packs the STQ series replaced are no longer short names.
     try testing.expect(resolveShortName("qwen3.8-flash-next:2.6bpw") == null);
     try testing.expect(resolveShortName("qwen3.8-flash-next:3bpw") == null);
-    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-4bpw", resolveShortName("QWEN3.8-FLASH-NEXT:4BPW").?.repo);
+    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", resolveShortName("QWEN3.8-FLASH-NEXT:4BPW").?.repo);
     // :latest behaves like bare.
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", resolveShortName("qwen3.8-flash-next:latest").?.repo);
-    // MiMo's one published pack, bare or tagged.
-    try testing.expectEqualStrings("beamster/MiMo-V2.6-Flash-Sushi-2.3bpw", resolveShortName("mimo-v2.6-flash").?.repo);
-    try testing.expectEqualStrings("beamster/MiMo-V2.6-Flash-Sushi-2.3bpw", resolveShortName("MiMo-V2.6-Flash:2.3bpw").?.repo);
-    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-2bpw", resolveShortName("qwen3.8-flash-next:2bpw").?.repo);
+    // MiMo is unpublished: its short names no longer resolve.
+    try testing.expect(resolveShortName("mimo-v2.6-flash") == null);
+    try testing.expect(resolveShortName("MiMo-V2.6-Flash:2.3bpw") == null);
+    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw", resolveShortName("qwen3.8-flash-next:2bpw").?.repo);
     try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2.4bpw", resolveShortName("glm-5.3-flash").?.repo);
     try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2bpw", resolveShortName("glm-5.3-flash:2bpw").?.repo);
     try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2.4bpw", resolveShortName("GLM-5.3-Flash:2.4bpw").?.repo);
@@ -181,8 +181,11 @@ test "pull: only the beamster org, an alias or beamster/<repo>, before anything 
     try test_note.needArchs(&.{"qwen4"});
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", (try checkPullable("qwen3.8-flash-next:2.75bpw")).repo);
     try testing.expectEqualStrings("beamster/Some-Pack", (try checkPullable("beamster/Some-Pack")).repo);
+    try testing.expectEqualStrings("beamster/MiMo-V2.6-Flash-Sushi-2.3bpw", (try checkPullable("beamster/MiMo-V2.6-Flash-Sushi-2.3bpw")).repo);
+    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-4bpw", (try checkPullable("beamster/Qwen3.8-Flash-Next-Sushi-4bpw")).repo);
     try testing.expectEqualStrings("beamster/Some-Pack", (try checkPullable("hf.co/beamster/Some-Pack:latest")).repo);
     try testing.expectEqualStrings("Beamster/Some-Pack", (try checkPullable("Beamster/Some-Pack")).repo);
+    try testing.expectError(error.UnknownModel, checkPullable("mimo-v2.6-flash"));
     try testing.expectError(error.NotBeamster, checkPullable("someone/else"));
     try testing.expectError(error.NotBeamster, checkPullable("https://huggingface.co/Qwen/Qwen3.8-Flash-Next"));
     try testing.expectError(error.NotBeamster, checkPullable("beamster-fake/pack"));
@@ -234,7 +237,7 @@ test "cli: hy4-flash resolves to its 4bpw pack and hy4-flash:2.25bpw to the othe
 }
 
 test "memory tiers: installed RAM rounds down to whole GB and picks fits or may stream" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5", "dsv41" });
+    try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
     const gb: u64 = 1 << 30;
     try testing.expectEqual(@as(u64, 64), installedGb(68_719_476_736));
     try testing.expectEqual(@as(u64, 63), installedGb(64 * gb - 1));
@@ -251,11 +254,9 @@ test "memory tiers: installed RAM rounds down to whole GB and picks fits or may 
     try testing.expectEqual(Verdict.fits, verdictFor(a275, 64));
     try testing.expectEqual(Verdict.may_stream, verdictFor(a4, 95));
     try testing.expectEqual(Verdict.fits, verdictFor(a4, 96));
-    for ([_][]const u8{ "mimo-v2.6-flash", "glm-5.3-flash" }) |name| {
-        const a = aliasForRepo(resolveShortName(name).?.repo).?;
-        try testing.expectEqual(Verdict.may_stream, verdictFor(a, 96));
-        try testing.expectEqual(Verdict.fits, verdictFor(a, 128));
-    }
+    const glm = aliasForRepo(resolveShortName("glm-5.3-flash").?.repo).?;
+    try testing.expectEqual(Verdict.may_stream, verdictFor(glm, 96));
+    try testing.expectEqual(Verdict.fits, verdictFor(glm, 128));
     // The 80 GiB expert-cache launch fits a 96 GB Mac at a 93,000 MB GPU limit; below it the pack may stream.
     const dsv41 = aliasForRepo(resolveShortName("deepseek-v4.1-flash").?.repo).?;
     try testing.expectEqual(Verdict.may_stream, verdictFor(dsv41, 95));
@@ -266,7 +267,7 @@ test "memory tiers: installed RAM rounds down to whole GB and picks fits or may 
 }
 
 test "list recommends one pack per family from the tier table" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5", "dsv41" });
+    try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
     const q = "qwen3.8-flash-next";
     try testing.expect(recommendedAlias(q, 16) == null);
     try testing.expectEqualStrings("2bpw", recommendedAlias(q, 32).?.tag);
@@ -276,7 +277,7 @@ test "list recommends one pack per family from the tier table" {
     try testing.expectEqualStrings("4bpw", recommendedAlias(q, 96).?.tag);
     try testing.expectEqualStrings("4bpw", recommendedAlias(q, 128).?.tag);
     try testing.expect(recommendedAlias("mimo-v2.6-flash", 96) == null);
-    try testing.expectEqualStrings("2.3bpw", recommendedAlias("mimo-v2.6-flash", 128).?.tag);
+    try testing.expect(recommendedAlias("mimo-v2.6-flash", 128) == null);
     try testing.expect(recommendedAlias("glm-5.3-flash", 95) == null);
     try testing.expectEqualStrings("2bpw", recommendedAlias("glm-5.3-flash", 96).?.tag);
     try testing.expectEqualStrings("2bpw", recommendedAlias("glm-5.3-flash", 127).?.tag);
@@ -403,12 +404,15 @@ test "list: a pack size is the sum of its Hugging Face blob sizes" {
 }
 
 test "cli: every short name is a published Sushi pack" {
-    for (aliases) |a| try testing.expect(isBeamsterRepo(a.repo));
-    for (aliases) |a| try testing.expect(std.mem.startsWith(u8, a.repo, "beamster/Qwen3.8-Flash-Next-Sushi-") or
-        std.mem.startsWith(u8, a.repo, "beamster/MiMo-V2.6-Flash-Sushi-") or
-        std.mem.startsWith(u8, a.repo, "beamster/GLM-5.3-Flash-Sushi-") or
-        std.mem.startsWith(u8, a.repo, "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-") or
-        std.mem.startsWith(u8, a.repo, "beamster/Hy4-Flash-Sushi-STQ-"));
+    const dp = @import("download_progress.zig");
+    for (aliases) |a| {
+        try testing.expect(isBeamsterRepo(a.repo));
+        try testing.expect(!dp.isRetiredCatalogPack(a.repo));
+        try testing.expect(std.mem.startsWith(u8, a.repo, "beamster/Qwen3.8-Flash-Next-Sushi-STQ-") or
+            std.mem.startsWith(u8, a.repo, "beamster/GLM-5.3-Flash-Sushi-") or
+            std.mem.startsWith(u8, a.repo, "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-") or
+            std.mem.startsWith(u8, a.repo, "beamster/Hy4-Flash-Sushi-STQ-"));
+    }
 }
 
 test "cli: modelDestPath layout" {

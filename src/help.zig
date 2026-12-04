@@ -35,10 +35,11 @@ const shared =
     \\                      a newer release and restarts the chat.
     \\  pull <model>        Download a Sushi pack from the Hugging Face org
     \\                      beamster into ~/.sushi/models: a short name
-    \\                      (qwen3.8-flash-next[:tag], mimo-v2.6-flash,
-    \\                      glm-5.3-flash[:tag]) or beamster/<repo>. Warns
-    \\                      when this Mac has less memory than the pack's
-    \\                      documented tier, then pulls anyway.
+    \\                      (qwen3.8-flash-next[:tag], glm-5.3-flash[:tag],
+    \\                      deepseek-v4.1-flash[:tag], hy4-flash[:tag]) or
+    \\                      beamster/<repo>. Warns when this Mac has less
+    \\                      memory than the pack's documented tier, then
+    \\                      pulls anyway.
     \\  list                Show the Sushi packs with their size, whether they
     \\                      are downloaded and whether this Mac meets their
     \\                      memory tier (the recommended one marked), then
@@ -433,8 +434,9 @@ fn indentLines(comptime paragraph: []const u8) []const u8 {
 /// What `sushi pull --help` and `sushi list --help` print; the rest of the text is `text`.
 pub const pull_usage =
     \\usage: sushi pull <model>
-    \\  <model> is a short name (qwen3.8-flash-next[:tag], mimo-v2.6-flash, glm-5.3-flash[:tag])
-    \\  or beamster/<repo>; it downloads into the models folder. `sushi --help` lists the packs.
+    \\  <model> is a short name (qwen3.8-flash-next[:tag], glm-5.3-flash[:tag],
+    \\  deepseek-v4.1-flash[:tag], hy4-flash[:tag]) or beamster/<repo>; it downloads
+    \\  into the models folder. `sushi --help` lists the packs.
     \\
 ;
 pub const list_usage =

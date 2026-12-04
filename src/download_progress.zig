@@ -32,8 +32,25 @@ pub fn validRepo(org: []const u8, repo: []const u8) bool {
     return true;
 }
 
+/// Retired packs still public on Hugging Face that the Available catalog no longer lists or recommends:
+/// legacy affine-EXL3 Qwen3.8 packs (superseded by STQ) and unsupported MiMo packs.
+/// Explicit `sushi pull beamster/<repo>` checks `validRepo` alone, so full repo ids remain pullable.
+pub fn isRetiredCatalogPack(repo: []const u8) bool {
+    const name = if (std.mem.indexOfScalar(u8, repo, '/')) |slash| repo[slash + 1 ..] else repo;
+    if (std.ascii.startsWithIgnoreCase(name, "MiMo-")) return true;
+    for ([_][]const u8{
+        "Qwen3.8-Flash-Next-Sushi-2bpw",
+        "Qwen3.8-Flash-Next-Sushi-2.6bpw",
+        "Qwen3.8-Flash-Next-Sushi-3bpw",
+        "Qwen3.8-Flash-Next-Sushi-4bpw",
+    }) |retired| {
+        if (std.ascii.eqlIgnoreCase(name, retired)) return true;
+    }
+    return false;
+}
+
 /// The org's public Sushi repos in a `/api/models?author=<org>` answer: a pack published after this build is listed
-/// without being in the alias table.
+/// without being in the alias table, while retired packs stay excluded.
 pub fn parseOrgPacks(allocator: std.mem.Allocator, json: []const u8, org: []const u8) ![][]u8 {
     const Row = struct { id: []const u8 = "", private: bool = false };
     const parsed = std.json.parseFromSlice([]const Row, allocator, json, .{ .ignore_unknown_fields = true }) catch return error.InvalidListing;
@@ -44,7 +61,7 @@ pub fn parseOrgPacks(allocator: std.mem.Allocator, json: []const u8, org: []cons
         ids.deinit(allocator);
     }
     for (parsed.value) |r| {
-        if (r.private or !validRepo(org, r.id) or std.ascii.findIgnoreCase(r.id, "-Sushi-") == null) continue;
+        if (r.private or !validRepo(org, r.id) or std.ascii.findIgnoreCase(r.id, "-Sushi-") == null or isRetiredCatalogPack(r.id)) continue;
         try ids.ensureUnusedCapacity(allocator, 1);
         ids.appendAssumeCapacity(try allocator.dupe(u8, r.id));
     }
@@ -188,7 +205,7 @@ test "downloads: a repo name is one plain folder under the org" {
     try testing.expect(!validRepo("", "/anything"));
 }
 
-test "org listing: only the org's public Sushi repos, in the API's order" {
+test "org listing: only the org's public non-retired Sushi repos, in the API's order" {
     const ids = try parseOrgPacks(testing.allocator,
         \\[{"id":"beamster/New-Pack-Sushi-3bpw","private":false},
         \\ {"id":"beamster/Secret-Sushi-1bpw","private":true},
@@ -196,13 +213,50 @@ test "org listing: only the org's public Sushi repos, in the API's order" {
         \\ {"id":"other/Fake-Sushi-2bpw","private":false},
         \\ {"id":"beamster/a/b-Sushi-x"},
         \\ {"id":"beamster/..-Sushi-/.."},
-        \\ {"id":"beamster/Qwen3.8-Flash-Next-Sushi-2bpw"}]
+        \\ {"id":"beamster/Qwen3.8-Flash-Next-Sushi-2bpw"},
+        \\ {"id":"beamster/Qwen3.8-Flash-Next-Sushi-2.6bpw"},
+        \\ {"id":"beamster/Qwen3.8-Flash-Next-Sushi-3bpw"},
+        \\ {"id":"beamster/qwen3.8-flash-next-sushi-4bpw"},
+        \\ {"id":"beamster/MiMo-V2.6-Flash-Sushi-2.3bpw"},
+        \\ {"id":"Beamster/mimo-v2.6-flash-sushi-4bpw"},
+        \\ {"id":"beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw"},
+        \\ {"id":"beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw"},
+        \\ {"id":"beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw"}]
     , "beamster");
     defer freeOrgPacks(testing.allocator, ids);
-    try testing.expectEqual(@as(usize, 2), ids.len);
+    try testing.expectEqual(@as(usize, 4), ids.len);
     try testing.expectEqualStrings("beamster/New-Pack-Sushi-3bpw", ids[0]);
-    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-2bpw", ids[1]);
+    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw", ids[1]);
+    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", ids[2]);
+    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", ids[3]);
     try testing.expectError(error.InvalidListing, parseOrgPacks(testing.allocator, "{}", "beamster"));
+}
+
+test "downloads: retired catalog filter excludes legacy packs while keeping STQ and validRepo" {
+    for ([_][]const u8{
+        "beamster/Qwen3.8-Flash-Next-Sushi-2bpw",
+        "beamster/Qwen3.8-Flash-Next-Sushi-2.6bpw",
+        "beamster/Qwen3.8-Flash-Next-Sushi-3bpw",
+        "beamster/Qwen3.8-Flash-Next-Sushi-4bpw",
+        "Beamster/qwen3.8-flash-next-sushi-2.6bpw",
+        "beamster/MiMo-V2.6-Flash-Sushi-2.3bpw",
+        "beamster/mimo-future-Sushi-4bpw",
+    }) |retired| {
+        try testing.expect(isRetiredCatalogPack(retired));
+        // Explicit `sushi pull beamster/<repo>` still accepts retired repos via `validRepo`.
+        try testing.expect(validRepo("beamster", retired));
+    }
+    for ([_][]const u8{
+        "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw",
+        "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw",
+        "beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw",
+        "beamster/GLM-5.3-Flash-Sushi-2.4bpw",
+        "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw",
+        "beamster/Hy4-Flash-Sushi-STQ-4bpw",
+        "beamster/Step-5-Sushi-STQ-3bpw",
+    }) |active| {
+        try testing.expect(!isRetiredCatalogPack(active));
+    }
 }
 
 test "downloads: a start from another machine needs the API key" {

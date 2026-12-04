@@ -826,9 +826,9 @@ test "downloads: a pack row carries the tier verdict, the recommended pack and i
     const q275 = try row(arena, .{ .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", .size = 40 << 30 }, 64);
     try testing.expect(q275.recommended and q275.fits.? and q275.tier_gb.? == 64 and q275.launch == null);
     try testing.expectEqualStrings("qwen3.8-flash-next", q275.name);
-    const q4 = try row(arena, .{ .repo = "beamster/Qwen3.8-Flash-Next-Sushi-4bpw", .size = null, .installed = "/m/it's/Qwen3.8-Flash-Next-Sushi-4bpw" }, 64);
+    const q4 = try row(arena, .{ .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", .size = null, .installed = "/m/it's/Qwen3.8-Flash-Next-Sushi-STQ-4bpw" }, 64);
     try testing.expect(!q4.recommended and !q4.fits.? and q4.installed);
-    try testing.expect(std.mem.startsWith(u8, q4.launch.?, "sushi serve --model '/m/it'\\''s/Qwen3.8-Flash-Next-Sushi-4bpw' --mtp --kv-quant 8"));
+    try testing.expect(std.mem.startsWith(u8, q4.launch.?, "sushi serve --model '/m/it'\\''s/Qwen3.8-Flash-Next-Sushi-STQ-4bpw' --mtp --kv-quant 8"));
     const ds = try row(arena, .{ .repo = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", .size = 1, .installed = "/m/d" }, 128);
     try testing.expect(ds.streams_experts and ds.fits.?);
     try testing.expectEqualStrings("sushi serve --model '/m/d'", ds.launch.?);

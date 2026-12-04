@@ -8,10 +8,10 @@ at each context see [README, Memory](../README.md#memory).
 
 | Your Mac | Pick | Also possible |
 |---|---|---|
-| 32 GB | Qwen Sushi-2bpw, streamed | |
-| 48 GB | Qwen Sushi-2bpw | Hy4 Sushi-STQ-2.25bpw, streamed |
-| 64 GB | **Qwen Sushi-STQ-2.75bpw**, Hy4 Sushi-STQ-2.25bpw | Qwen Sushi-4bpw, streamed: closer to the original model, about half the speed; DeepSeek Sushi-STQ-2.7bpw, streamed ([guide](dsv41-64gb-mac.md)) |
-| 96 GB | Qwen Sushi-4bpw, GLM Sushi-2bpw, Hy4 Sushi-STQ-4bpw, DeepSeek (streamed) | DeepSeek Sushi-STQ-2.7bpw with `--expert-cache-bias` ([guide](dsv41-64gb-mac.md)) |
+| 32 GB | Qwen Sushi-STQ-2bpw, streamed | |
+| 48 GB | Qwen Sushi-STQ-2bpw | Hy4 Sushi-STQ-2.25bpw, streamed |
+| 64 GB | **Qwen Sushi-STQ-2.75bpw**, Hy4 Sushi-STQ-2.25bpw | Qwen Sushi-STQ-4bpw, streamed: closer to the original model, about half the speed; DeepSeek Sushi-STQ-2.7bpw, streamed ([guide](dsv41-64gb-mac.md)) |
+| 96 GB | Qwen Sushi-STQ-4bpw, GLM Sushi-2bpw, Hy4 Sushi-STQ-4bpw, DeepSeek (streamed) | DeepSeek Sushi-STQ-2.7bpw with `--expert-cache-bias` ([guide](dsv41-64gb-mac.md)) |
 | 128 GB | any pack; Hy4 Sushi-STQ-4bpw, GLM Sushi-2.4bpw, and DeepSeek are the largest | |
 | 256 GB | **DeepSeek Sushi-STQ-2.7bpw**, every expert resident | DeepSeek Sushi-STQ-1.75bpw: smaller, lower quality |
 
@@ -20,21 +20,20 @@ accept that it runs slower.
 
 ## How the Qwen packs compare
 
-All three are the same model, Qwen3.8-Flash-Next, stored at different precision. Lower precision means smaller and
+All three are the same model, Qwen3.8-Flash-Next, stored at different STQ precision. Lower precision means smaller and
 faster, and further from the original.
 
-| | Sushi-2bpw | Sushi-STQ-2.75bpw | Sushi-4bpw |
+| | Sushi-STQ-2bpw | Sushi-STQ-2.75bpw | Sushi-STQ-4bpw |
 |---|---:|---:|---:|
-| GPU memory for the weights (GiB) | 35.2 | 44.9 | 63.9 |
-| Distance from the original model (KLD, lower is better) | 0.0673 | 0.0250 | 0.0135 |
-| Next token agrees with the original | 91.90% | 94.73% | 96.14% |
-| Tool calling (tool-eval-bench 3.0.0, hard mode) | 88 / 100 | 94 / 100 | 90 / 100 |
+| GPU memory for the weights (GiB) | 34.9 | 44.9 | 64.8 |
+| Distance from the original model (KLD, lower is better) | 0.0637 | 0.0250 | 0.0111 |
+| Next token agrees with the original | · | 94.73% | 96.35% |
+| Tool calling (tool-eval-bench 3.0.0, hard mode) | 94 / 100 | 94 / 100 | · |
 
 - KLD is measured the same way for all three (eight prompt categories, against the original BF16 weights), so this row
   compares them directly. Older model cards used different readings; this table supersedes them.
-- STQ ("Sushi Trellis Quant") stores weights with a codebook rather than plain rounding. That is why the 2.75-bit STQ
-  pack lands much closer to Sushi-4bpw than to Sushi-2bpw, though its bit count sits nearer 2.
-- Tool-eval scores move by a few points from run to run, so read 88-94 as "all good at tool calling", not as a ranking.
+- STQ ("Sushi Trellis Quant") stores weights with a codebook rather than plain rounding. All three published Qwen3.8
+  packs now use STQ (replacing the older EXL3-affine `2bpw` / `4bpw` packs).
 
 ## The two memory numbers
 
@@ -85,7 +84,7 @@ it from the SSD. The answers are byte-for-byte the same as with the whole pack i
   `--ssd-budget-gb` flag is deprecated and will be removed in Sushi 2.0.)
 - **A fast internal SSD matters.** Every cache miss is an SSD read; an external drive is slower.
 - **On Qwen and GLM, image input is off while streaming** (it would take room from the expert cache). Add `--vision` to
-  keep it: on Qwen Sushi-4bpw it costs 0.6 GB of the budget. DeepSeek and Hy4-Flash keep it on.
+  keep it: on Qwen Sushi-STQ-4bpw it costs 0.6 GB of the budget. DeepSeek and Hy4-Flash keep it on.
 - Streaming only reads from the SSD; it does not write to it.
 
 When a budget does not fit, sushi refuses the load and names the largest `--memory-budget-gb` that loads with the GPU

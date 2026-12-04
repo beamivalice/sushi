@@ -2,8 +2,8 @@
 //! ergonomics for the terminal.
 //!
 //!   sushi run qwen3.8-flash-next          # download if missing, serve, drop into a REPL
-//!   sushi pull qwen3.8-flash-next:2.75bpw  # download only
-//!   sushi run mimo-v2.6-flash             # MiMo-V2.6-Flash (128 GB)
+//!   sushi pull qwen3.8-flash-next:2.75bpw # download only
+//!   sushi run hy4-flash                   # Hy4-Flash (96 GB)
 //!   sushi list                            # the Sushi packs for this Mac, and what's on disk
 //!
 //! Short names resolve through the published Sushi packs (`aliases`); `beamster/<repo>` (optionally
