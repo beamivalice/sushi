@@ -2186,3 +2186,98 @@ test "attach/handoff/commit QSA history fail whole when any of their MLX calls f
         }
     }
 }
+
+test "Cooler writeThroughHybrid avoids full pooled copy and trims pool across write-through and restore" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    const pos: usize = 2048;
+    const ratio: c_int = 4;
+    const blocks: c_int = @intCast(pos / @as(usize, @intCast(ratio)));
+    const hd: c_int = 256;
+    const reserve: usize = 2 * @as(usize, @intCast(qwen4_qsa_state.QSA_HANDOFF_MAX_SLACK_ROWS));
+
+    var tokens: [pos]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 17);
+
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    try testWriteCacheLayer(&cache, s, 0, 0, @intCast(pos));
+    cache.step = pos;
+
+    var xfm: trunk_mod.Trunk = undefined;
+    xfm.s = s;
+    xfm.allocator = testing.allocator;
+
+    var live = pcEmptySsm();
+    defer for (&live) |*e| {
+        if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+        if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+        qwen4_qsa_state.ssmFreeQsaState(e);
+    };
+    live[1] = .{ .conv_state = pcArange(s, &conv_shape_pc, 100.0), .ssm_state = mlx.mlx_array_new(), .initialized = true };
+    qwen4_qsa_state.reserveQsaHistory(&live, .{ .reserve = reserve, .end = reserve });
+    for ([_]usize{ 0, 2 }) |li| {
+        live[li].initialized = true;
+        live[li].qsa_ratio = ratio;
+        const ring_keys = try pcQsaArangeKeys(s, qwen4_qsa_state.QSA_RING_ROWS, hd);
+        defer _ = mlx.mlx_array_free(ring_keys);
+        try qwen4_qsa_state.qsaAppendKeys(&xfm, &live[li], ring_keys, 0);
+        const pooled_in = try pcQsaArangeKeys(s, blocks, hd);
+        defer _ = mlx.mlx_array_free(pooled_in);
+        try qwen4_qsa_state.qsaAppendPooled(&xfm, &live[li], pooled_in, 0);
+        try mlx.check(mlx.mlx_array_eval(live[li].aux_state));
+        try mlx.check(mlx.mlx_array_eval(live[li].qsa_pooled));
+    }
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+    hc.ssd_first = true;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-cooler-wt-lend", 0, 128);
+    defer hc.deinit();
+    hc.disk.?.ssd_first = true;
+    hc.disk.?.ssm_max_per_entry = kv_disk_cache.SSM_DISK_MAX_PER_ENTRY;
+    hc.disk.?.armTestSpace(256 << 30, 1 << 40);
+
+    var cps = [_]SSMCheckpoint{try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, pos, s)};
+    defer cps[0].deinit(testing.allocator);
+
+    mlx.engine.close();
+    mlx.engine.trim();
+    const base_total = mlx.engine.poolTotal();
+    const pooled_two_layers: u64 = 2 * @as(u64, @intCast(blocks * hd * 2));
+    mlx.engine.resetPoolPeak(.phase);
+
+    hc.writeThroughHybrid(cache.entries, cache.config, &tokens, false, .{}, null, &cps, &live, std.math.maxInt(u64), s);
+    const peak_wt = mlx.engine.poolHeldPeak(.phase);
+    try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
+    try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
+    // Lending `qsa_pooled` as a slice view must not copy the 2-layer pooled bank during write-through.
+    try testing.expect(peak_wt -| base_total < pooled_two_layers);
+
+    var dst_cache = try KVCache.init(testing.allocator, 3);
+    defer dst_cache.deinit();
+    var dst_ssm = pcEmptySsm();
+    defer for (&dst_ssm) |*e| {
+        if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+        if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+        qwen4_qsa_state.ssmFreeQsaState(e);
+    };
+    const restored = try hc.disk.?.restoreIntoHybrid(&dst_cache, &dst_ssm, 0, pos, s);
+    try testing.expectEqual(@as(u32, pos), restored);
+    try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
+    try pcArrEqual(s, live[0].qsa_pooled, dst_ssm[0].qsa_pooled);
+    try pcArrEqual(s, live[2].qsa_pooled, dst_ssm[2].qsa_pooled);
+}

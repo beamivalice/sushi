@@ -74,6 +74,7 @@ pub fn ensureQsaLayerFixed(
                 keep_rows = keep;
             }
         }
+        const had_old_ring = entry.aux_state.ctx != null or qa.key_buf.array.ctx != null;
         try mlx.check(mlx.mlx_array_eval(new_ring.array));
         if (new_view.ctx != null) try mlx.check(mlx.mlx_array_eval(new_view));
         if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
@@ -83,6 +84,7 @@ pub fn ensureQsaLayerFixed(
         qa.key_buf.deinit();
         qa.key_buf = new_ring;
         new_ring = .none;
+        if (had_old_ring) try mlx_pages.settleGrown(s);
     } else if (entry.aux_state.ctx == null) {
         qa.key_rows = 0;
     }
@@ -94,10 +96,12 @@ pub fn ensureQsaLayerFixed(
             break :blk mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[1] < ring_rows or sh[2] != idx_hd;
         } else true;
         if (need_key_alt) {
+            const had_old_alt = qa.key_alt.array.ctx != null;
+            qa.key_alt.deinit();
+            if (had_old_alt) try mlx_pages.settleGrown(s);
             var alt = try mlx_pages.ringBuffer(&.{ batch, ring_rows, idx_hd }, .bfloat16, s);
             errdefer alt.deinit();
             try mlx.check(mlx.mlx_array_eval(alt.array));
-            qa.key_alt.deinit();
             qa.key_alt = alt;
             alt = .none;
         }
@@ -135,7 +139,12 @@ pub fn ensureQsaLayerFixed(
             need_pooled_sync = true;
         }
     }
+    if (qa.pooled_alt.array.ctx != null) {
+        qa.pooled_alt.deinit();
+        try mlx_pages.settleGrown(s);
+    }
     if (need_pooled_sync) {
+        const had_old_pooled = entry.qsa_pooled.ctx != null or qa.pooled_buf.array.ctx != null;
         const target_pooled_cap = @max(cur_pooled_cap, blocks_cap);
         var new_pooled = try mlx_pages.inPlaceBuffer(&.{ batch, target_pooled_cap, idx_hd }, .bfloat16, s);
         errdefer new_pooled.deinit();
@@ -163,10 +172,10 @@ pub fn ensureQsaLayerFixed(
         qa.pooled_buf.deinit();
         qa.pooled_buf = new_pooled;
         new_pooled = .none;
+        if (had_old_pooled) try mlx_pages.settleGrown(s);
     } else if (entry.qsa_pooled.ctx == null) {
         qa.pooled_blocks = 0;
     }
-    if (qa.pooled_alt.array.ctx != null) qa.pooled_alt.deinit();
 
     // 3. Score bank [batch, 1, idx_hd, blocks_cap] float32 (only when composed score arm runs)
     _ = cfg;
@@ -178,13 +187,16 @@ pub fn ensureQsaLayerFixed(
             break :blk sh[3];
         } else 0;
         if (cur_score_cap < blocks_cap) {
-            var sb = try mlx_pages.inPlaceBuffer(&.{ batch, 1, idx_hd, blocks_cap }, .float32, s);
-            errdefer sb.deinit();
-            try mlx.check(mlx.mlx_array_eval(sb.array));
+            // Release old score buffer before allocating the replacement (rebuilt from `qsa_pooled`, never copied).
+            const had_old_score = qa.score_bank.ctx != null or qa.score_buf.array.ctx != null;
             if (qa.score_bank.ctx != null) _ = mlx.mlx_array_free(qa.score_bank);
             qa.score_bank = .{ .ctx = null };
             qa.score_blocks = 0;
             qa.score_buf.deinit();
+            if (had_old_score) try mlx_pages.settleGrown(s);
+            var sb = try mlx_pages.inPlaceBuffer(&.{ batch, 1, idx_hd, blocks_cap }, .float32, s);
+            errdefer sb.deinit();
+            try mlx.check(mlx.mlx_array_eval(sb.array));
             qa.score_buf = sb;
             sb = .none;
         }
@@ -202,6 +214,7 @@ pub fn reserveFor(
 ) !void {
     const owned = mlx.engine.widePhase();
     defer owned.end();
+    defer if (mlx.engine.isStream(xfm.s)) mlx.engine.trim();
 
     const cfg = &xfm.config;
     const s = xfm.s;
@@ -464,6 +477,7 @@ pub fn reserveGroupFor(xfm: *Trunk, merged: []SSMCacheEntry, batch_n: usize) !vo
 pub fn reserveMtpLive(xfm: *Trunk, live: *qwen4_common.Qwen4MtpLive, reach: usize) !void {
     const owned = mlx.engine.widePhase();
     defer owned.end();
+    defer if (mlx.engine.isStream(xfm.s)) mlx.engine.trim();
 
     const cfg = &xfm.config;
     const m = &(xfm.arch_state.qwen4.mtp orelse return);

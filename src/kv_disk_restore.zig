@@ -697,6 +697,7 @@ pub fn loadSpecSnapFromFs(
     const rd = reading(arrays_on);
     defer rd.end();
     const cpu = rd.s;
+    defer if (mlx.engine.isStream(cpu)) mlx.engine.trim();
     const path = std.fmt.allocPrint(allocator, "{s}/e{d}/spec.safetensors", .{ root, e.id }) catch return null;
     defer allocator.free(path);
     var loaded = fs.loadTensors(path, cpu) catch return null;
@@ -932,6 +933,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
         pub fn restoreIntoRinged(self: *DiskTier, cache: *KVCache, idx: usize, pos: u32, len: u32, s: mlx.mlx_stream) !void {
             const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
             defer if (owned_wide) |w| w.end();
+            defer if (mlx.engine.isStream(s)) mlx.engine.trim();
             // Callers swallow a restore failure and prefill cold; the latch it raised must not fail that prefill.
             const had_error = mlx.errorPending();
             errdefer mlx.dropLatchedErrorUnless(had_error);
@@ -979,6 +981,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
         pub fn restorePrefixInto(self: *DiskTier, cache: *KVCache, idx: usize, limit: u32, s: mlx.mlx_stream) !void {
             const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
             defer if (owned_wide) |w| w.end();
+            defer if (mlx.engine.isStream(s)) mlx.engine.trim();
             // Callers swallow a restore failure and prefill cold; the latch it raised must not fail that prefill.
             const had_error = mlx.errorPending();
             errdefer mlx.dropLatchedErrorUnless(had_error);
@@ -1003,6 +1006,8 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
         ) !u32 {
             const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
             defer if (owned_wide) |w| w.end();
+            // LIFO: trim after `qsa_overlay` and `cp` deinit so temporary restore buffers return to Metal.
+            defer if (mlx.engine.isStream(s)) mlx.engine.trim();
             // Callers swallow a restore failure and prefill cold; the latch it raised must not fail that prefill.
             const had_error = mlx.errorPending();
             errdefer mlx.dropLatchedErrorUnless(had_error);
@@ -1085,6 +1090,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
         ) !u32 {
             const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
             defer if (owned_wide) |w| w.end();
+            defer if (mlx.engine.isStream(s)) mlx.engine.trim();
             const had_error = mlx.errorPending();
             errdefer mlx.dropLatchedErrorUnless(had_error);
             index.drainEntry(self, self.entries.items[idx].id);
@@ -1113,6 +1119,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
         ) !trunk.SSMCheckpoint {
             const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
             defer if (owned_wide) |w| w.end();
+            defer if (mlx.engine.isStream(s)) mlx.engine.trim();
             const had_error = mlx.errorPending();
             errdefer mlx.dropLatchedErrorUnless(had_error);
             index.drainEntry(self, self.entries.items[idx].id);
@@ -1256,6 +1263,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             }
             const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
             defer if (owned_wide) |w| w.end();
+            defer if (mlx.engine.isStream(s)) mlx.engine.trim();
             const n_chunks: u32 = @intCast((@as(u64, limit) + self.chunk_tokens - 1) / self.chunk_tokens);
             if (n_chunks == 0) return error.DiskCacheEmptyEntry;
             self.chunks_loaded_last = n_chunks;

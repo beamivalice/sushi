@@ -1931,6 +1931,6 @@ pub fn warmMlxProducerInt8Kernels(self: *Trunk) !void {
 
     if (n_outs > 0) {
         try mlx.check(mlx.mlx_eval(eval_vec));
-        _ = mlx.mlx_clear_cache();
+        if (mlx.engine.isStream(s)) mlx.engine.trim() else _ = mlx.mlx_clear_cache();
     }
 }

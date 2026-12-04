@@ -1275,26 +1275,38 @@ pub const Generator = struct {
         return @min(self.loop_guard_start, self.generated_ids.items.len);
     }
 
-    pub fn deinit(self: *Generator, allocator: std.mem.Allocator) void {
-        if (group_planner.enabled() and self.mtp_planner_owned) log.info("[mtp-planner-stats] tokens={d} plain={d} prime={d} spec={d} probes={d} max_gap_ms={d:.2} recovery={d}\n", .{ self.completion_tokens, self.mtp_planner_plain_ticks, self.mtp_planner_prime_ticks, self.mtp_planner_spec_rounds, self.mtp_planner_probes, self.mtp_planner_max_gap_ms, self.mtp_planner_recovery.rounds });
+    /// Test-only minimal `Generator` with every GPU-owning field initialized empty so
+    /// `finishSlot` / `releaseGpuState` / `deinit` never read undefined memory.
+    pub fn initForTest(xfm: *Trunk, ctx: ForwardCtx, eos: []const u32, io: std.Io) Generator {
+        return .{
+            .xfm = xfm,
+            .ctx = ctx,
+            .tok = undefined,
+            .next_token_id = 0,
+            .step = 0,
+            .max_tokens = 0,
+            .sampling = .{},
+            .prompt_tokens = 0,
+            .completion_tokens = 0,
+            .finish_reason = "",
+            .done = false,
+            .eos_token_ids = eos,
+            .generated_ids = .empty,
+            .timeout_ns = 0,
+            .timer = io_util.Stopwatch.init(io),
+            .opts = .{},
+        };
+    }
+
+    /// Releases every GPU-backed buffer owned by this generator (`pending`, `last_hidden`,
+    /// speculative draft caches, and unclaimed SSM checkpoints) while keeping scalar counters
+    /// and token logs alive for post-release metrics/outcome reporting. Idempotent.
+    pub fn releaseGpuState(self: *Generator, allocator: std.mem.Allocator) void {
         self.dropPending();
-        if (self.pending_logprob) |lp| {
-            lp.deinit(allocator);
-            self.pending_logprob = null;
-        }
-        for (self.token_logprobs.items) |lp| lp.deinit(allocator);
-        self.token_logprobs.deinit(allocator);
-        self.drafter_masks.deinit(allocator);
         if (self.has_last_hidden) {
             _ = mlx.mlx_array_free(self.last_hidden);
             self.has_last_hidden = false;
         }
-        if (self.prompt_ids_alloc) |a| {
-            a.free(self.prompt_ids_owned);
-            self.prompt_ids_owned = &.{};
-            self.prompt_ids_alloc = null;
-        }
-        arch_state.markTablesStale(self.xfm);
         if (self.mtp_cache) |*mc| {
             mc.deinit();
             self.mtp_cache = null;
@@ -1315,6 +1327,33 @@ pub const Generator = struct {
             pd.deinit(allocator);
             self.mtp_pre_draft = null;
         }
+        if (self.ssm_checkpoint_alloc) |a| {
+            for (self.ssm_checkpoints.items) |*cp| cp.deinit(a);
+            self.ssm_checkpoints.deinit(a);
+            self.ssm_checkpoints = std.ArrayList(SSMCheckpoint).empty;
+            self.ssm_checkpoint_alloc = null;
+        } else if (self.ssm_checkpoints.capacity > 0) {
+            self.ssm_checkpoints.deinit(allocator);
+            self.ssm_checkpoints = std.ArrayList(SSMCheckpoint).empty;
+        }
+    }
+
+    pub fn deinit(self: *Generator, allocator: std.mem.Allocator) void {
+        if (group_planner.enabled() and self.mtp_planner_owned) log.info("[mtp-planner-stats] tokens={d} plain={d} prime={d} spec={d} probes={d} max_gap_ms={d:.2} recovery={d}\n", .{ self.completion_tokens, self.mtp_planner_plain_ticks, self.mtp_planner_prime_ticks, self.mtp_planner_spec_rounds, self.mtp_planner_probes, self.mtp_planner_max_gap_ms, self.mtp_planner_recovery.rounds });
+        self.releaseGpuState(allocator);
+        if (self.pending_logprob) |lp| {
+            lp.deinit(allocator);
+            self.pending_logprob = null;
+        }
+        for (self.token_logprobs.items) |lp| lp.deinit(allocator);
+        self.token_logprobs.deinit(allocator);
+        self.drafter_masks.deinit(allocator);
+        if (self.prompt_ids_alloc) |a| {
+            a.free(self.prompt_ids_owned);
+            self.prompt_ids_owned = &.{};
+            self.prompt_ids_alloc = null;
+        }
+        arch_state.markTablesStale(self.xfm);
         if (self.mtp_lookup.idx) |*idx| {
             idx.deinit();
             self.mtp_lookup.idx = null;
@@ -1333,22 +1372,6 @@ pub const Generator = struct {
             {
                 head.setEvSeed(self.mtp_ev_accept, self.mtp_ev_m_lo_prev);
             }
-        }
-        // Free any SSM checkpoints the caller didn't claim. Each layer-slice
-        // was allocated by `ssm_checkpoint_alloc` (= the allocator passed to
-        // `initWithOptions`), so we use that one. The ArrayList itself was
-        // also created with that allocator.
-        if (self.ssm_checkpoint_alloc) |a| {
-            for (self.ssm_checkpoints.items) |*cp| cp.deinit(a);
-            self.ssm_checkpoints.deinit(a);
-            self.ssm_checkpoints = std.ArrayList(SSMCheckpoint).empty;
-            self.ssm_checkpoint_alloc = null;
-        } else {
-            // Defensive: if init never set it, the list is empty — but the
-            // backing ArrayList state may still need a deinit call. Use the
-            // passed allocator as a fallback.
-            self.ssm_checkpoints.deinit(allocator);
-            self.ssm_checkpoints = std.ArrayList(SSMCheckpoint).empty;
         }
         self.generated_ids.deinit(allocator);
     }

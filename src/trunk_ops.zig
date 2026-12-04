@@ -822,7 +822,7 @@ pub fn warmupTrunk(self: *Trunk) !void {
         }
         try mlx.check(mlx.mlx_eval(eval_vec));
     }
-    _ = mlx.mlx_clear_cache();
+    if (mlx.engine.isStream(self.s)) mlx.engine.trim() else _ = mlx.mlx_clear_cache();
 
     // Reset before the prefill-shape pass so we exercise the cold-init path,
     // not the partial-cache path.
@@ -918,8 +918,8 @@ pub fn warmupTrunk(self: *Trunk) !void {
             });
         }
     }
-    _ = mlx.mlx_clear_cache();
     try self.resetCache();
+    if (mlx.engine.isStream(self.s)) mlx.engine.trim() else _ = mlx.mlx_clear_cache();
 
     // Warm legacy MLX Metal JIT pipelines for active affine INT8 NAX specs on tiny synthetic
     // tensors (< 0.1 ms GPU) so the first wide prefill avoids a ~570 ms JIT stall.
