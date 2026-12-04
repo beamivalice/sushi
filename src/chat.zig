@@ -666,15 +666,20 @@ fn specialTokenText(allocator: std.mem.Allocator, v: ?std.json.Value, key: []con
     return try allocator.dupe(u8, t);
 }
 
-/// The pack's `chat_template.jinja`, or null when it has none. Caller frees.
+/// The pack's `chat_template.jinja` (falling back to `tokenizer-compat/chat_template.jinja`
+/// for checkpoints such as Qwen4 that place their Jinja template in a compatibility subdir),
+/// or null when it has none. Caller frees.
 fn chatTemplateFile(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !?[]u8 {
-    const path = try std.fmt.allocPrint(allocator, "{s}/chat_template.jinja", .{model_dir});
-    defer allocator.free(path);
-    const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
-    defer f.close(io);
-    var buf: [4096]u8 = undefined;
-    var reader = f.reader(io, &buf);
-    return try reader.interface.allocRemaining(allocator, .limited(1 * 1024 * 1024));
+    for ([_][]const u8{ "chat_template.jinja", "tokenizer-compat/chat_template.jinja" }) |rel| {
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, rel });
+        defer allocator.free(path);
+        const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch continue;
+        defer f.close(io);
+        var buf: [4096]u8 = undefined;
+        var reader = f.reader(io, &buf);
+        return try reader.interface.allocRemaining(allocator, .limited(1 * 1024 * 1024));
+    }
+    return null;
 }
 
 /// `model_type` is the one the load parsed from config.json: it picks the arch's pinned template and its edits.
