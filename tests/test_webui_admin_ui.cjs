@@ -25,7 +25,7 @@ const KEYS = [
   { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
   { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 }, { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
   { name: 'preserve_thinking', type: 'bool' }, { name: 'vision', type: 'bool' }, { name: 'ds41_cooler', type: 'bool' }, { name: 'qwen_cooler', type: 'bool' },
-  { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 }, { name: 'yarn_factor', type: 'choice', choices: ['2', '4'] },
+  { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 }, { name: 'yarn_factor', type: 'choice', choices: ['1', '2', '4'] },
   { name: 'expert_cache_bias', type: 'choice', choices: ['off', 'low', 'medium', 'high', 'max'], min: 0, max: 2 },
   { name: 'prefill_chunk_max', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192'] },
   { name: 'prefill_chunk_min', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192'] },
@@ -1800,13 +1800,16 @@ async function main() {
       assert.equal(server.count('/v1/settings', 'POST'), 0, 'a chat folder is not the models folder');
     });
 
-    const withYarn = (rope, file) => (s) => { Object.assign(s.state.models[0], { keys: [...BASE_KEYS, 'yarn_factor'], rope }); if (file) s.state.models[0].settings.yarn_factor = keyState({ file, source: 'file' }); };    await scenario('Context extension offers Model default, YaRN x2 and x4, and previews the resulting window before a load', { path: '/models#Qwen-A', setup: withYarn({ method: 'native', factor: 0, native: 262144, window: 262144 }) }, async ({ page, server }) => {
+    const withYarn = (rope, file) => (s) => { Object.assign(s.state.models[0], { keys: [...BASE_KEYS, 'yarn_factor'], rope }); if (file) s.state.models[0].settings.yarn_factor = keyState({ file, source: 'file' }); };
+    await scenario('Context extension offers Model default, Off (native), YaRN x2 and x4, and previews the resulting window before a load', { path: '/models#Qwen-A', setup: withYarn({ method: 'native', factor: 0, native: 262144, window: 262144 }) }, async ({ page, server }) => {
       server.state.models[0].state = 'unloaded';
       await page.waitForSelector(`${row('yarn_factor')} select`);
       assert.match(await page.textContent(`${row('yarn_factor')} .lab`), /Context extension/);
-      assert.deepEqual(await page.$$eval(`${row('yarn_factor')} select option`, (o) => o.map((n) => n.textContent)), ['Model default', 'YaRN ×2', 'YaRN ×4']);
+      assert.deepEqual(await page.$$eval(`${row('yarn_factor')} select option`, (o) => o.map((n) => n.textContent)), ['Model default', 'Off (native)', 'YaRN ×2', 'YaRN ×4']);
       assert.match(await page.textContent(`${row('yarn_factor')} .help`), /lower quality on short prompts.*more memory/);
       assert.match(await page.textContent(`${row('yarn_factor')} .hint`), /Model default: no extension · up to 262,144 tokens/);
+      await page.selectOption(`${row('yarn_factor')} select`, '1');
+      assert.match(await page.textContent(`${row('yarn_factor')} .hint`), /RoPE: native \(no extension\) · up to 262,144 tokens/);
       await page.selectOption(`${row('yarn_factor')} select`, '2');
       assert.match(await page.textContent(`${row('yarn_factor')} .hint`), /RoPE: yarn, factor 2, original 262,144 · up to 524,288 tokens/);
       await page.selectOption(`${row('yarn_factor')} select`, '4');
@@ -1815,11 +1818,16 @@ async function main() {
       await page.waitForFunction(() => document.querySelector('.set[data-key="yarn_factor"] .badges')?.textContent.includes('Saved'));
       assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1), { model: 'Qwen-A', set: { yarn_factor: '4' } });
     });
-    await scenario('a pack that already ships YaRN previews the same window and says what the model default is', { path: '/models#Qwen-A', setup: withYarn({ method: 'yarn', factor: 4, native: 262144, window: 1048576 }) }, async ({ page }) => {
+    await scenario('a pack that already ships YaRN previews the same window, says what the model default is, and lets Off (native) disable YaRN', { path: '/models#Qwen-A', setup: withYarn({ method: 'yarn', factor: 4, native: 262144, window: 1048576 }) }, async ({ page, server }) => {
       await page.waitForSelector(`${row('yarn_factor')} select`);
       assert.match(await page.textContent(`${row('yarn_factor')} .hint`), /Model default: yarn, factor 4, original 262,144 · up to 1,048,576 tokens/);
       await page.selectOption(`${row('yarn_factor')} select`, '2');
       assert.match(await page.textContent(`${row('yarn_factor')} .hint`), /factor 2, original 262,144 · up to 524,288 tokens/);
+      await page.selectOption(`${row('yarn_factor')} select`, '1');
+      assert.match(await page.textContent(`${row('yarn_factor')} .hint`), /RoPE: native \(no extension\) · up to 262,144 tokens/);
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="yarn_factor"] .badges')?.textContent.includes('Saved'));
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1), { model: 'Qwen-A', set: { yarn_factor: '1' } });
     });
     await scenario('--config-overrides on the RoPE locks Context extension and says the flag outranks it', { path: '/models#Qwen-A', setup: (s) => { withYarn({ method: 'native', factor: 0, native: 262144, window: 262144 }, '2')(s); Object.assign(s.state.models[0].settings.yarn_factor, { flag: '--config-overrides', source: 'flag', locked: true }); } }, async ({ page }) => {
       await page.waitForSelector(`${row('yarn_factor')} select`);

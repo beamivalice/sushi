@@ -308,7 +308,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Hy4-Flash, Step-5). Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
       "Only useful when generation is slow because routed experts stream from SSD. Higher levels bias harder toward cached experts (faster, less exact), calibrated per model. Leave Off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
     yarn_factor: ["Context extension", "Stretches the model's context window with YaRN. It can lower quality on short prompts, and a longer context needs more memory.", "",
-      "Use it only when you need a conversation longer than the model's own window. Leave it on Model default otherwise.", "YaRN rope scaling"],
+      "Use it only when you need a conversation longer than the model's own window. Leave it on Model default otherwise, or pick Off (native) to turn off a pack's built-in YaRN.", "YaRN rope scaling"],
     prefill_chunk_max: ["Widest prompt step (rows)", "The most tokens the model reads at once while it reads a prompt. A wider step reads a long prompt faster and takes more memory.", "--prefill-chunk-max",
       "Lower it if a long prompt runs out of memory. It takes effect the next time the model loads.", "prefill chunk max (prefill_chunk_max)"],
     prefill_chunk_min: ["Narrowest prompt step (rows)", "The fewest tokens the model reads at once while it reads a prompt, for a step that does not fit wider. Equal to the widest, it pins every step.", "--prefill-chunk-min",
@@ -333,7 +333,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const CONTEXT_KEYS = ["ctx_size", "kv_quant", "max_kv_tokens", "max_concurrent"];
   const COMMON = ["mtp", "vision", "memory_budget_gb", "max_tokens", "yarn_factor"];
   const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref"];
-  const CHOICE_LABEL = { yarn_factor: { 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, expert_cache_bias: { off: "Off", low: "Low", medium: "Medium", high: "High", max: "Max" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
+  const CHOICE_LABEL = { yarn_factor: { 1: "Off (native)", 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, expert_cache_bias: { off: "Off", low: "Low", medium: "Medium", high: "High", max: "Max" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
   const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
   // What the server would use with the key unset, as the label of the Default choice; a bare "Default" when it cannot say.
   const defaultLabel = (m, spec) => {
@@ -384,6 +384,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const ropeHint = (r, factor) => {
     const n = (x) => Number(x).toLocaleString("en-US");
     if (!r) return "";
+    if (factor === 1) return `RoPE: native (no extension) · up to ${n(r.native)} tokens`;
     if (factor) return `RoPE: yarn, factor ${factor}, original ${n(r.native)} · up to ${n(r.native * factor)} tokens`;
     return r.method === "yarn" ? `Model default: yarn, factor ${r.factor}, original ${n(r.native)} · up to ${n(r.window)} tokens` : `Model default: no extension · up to ${n(r.window)} tokens`;
   };

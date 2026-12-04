@@ -281,7 +281,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   ONCE in `doLoadOnInferenceThread` (`preserve_thinking` per render, where a request can override it, and logged as
   `[chat] preserve_thinking on|off (source)` at load); read via `server.manualContext(config)` / `configuredKvQuantFor(config)`, never the raw
   server config.
-- **`yarn_factor` ("2" or "4", Qwen only) shapes the config PARSE, not a stamp on it**: `model.parseConfig` and the
+- **`yarn_factor` ("1", "2", or "4", Qwen only; `"1"` / `"off"` / `"native"` resets to native RoPE) shapes the config PARSE, not a stamp on it**: `model.parseConfig` and the
   discovery stub read it, so the load, the advertised context and the prefix-cache fingerprint agree
   ([qwen4-arch](qwen4-arch.md#context-extension-yarn)). `--config-overrides` outranks it and the API reports the key
   locked; another arch's file value is ignored with a log line and its save is refused.

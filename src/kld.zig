@@ -1326,6 +1326,16 @@ test "kld: ropeOf names the RoPE a model runs under and what overrode it" {
     try testing.expectEqual(@as(u32, 262_144), plain.original);
     try testing.expectEqual(fixture_mod.Rope.Source.none, plain.source);
 
+    const native_override_cfg = model_mod.ModelConfig{ .max_position_embeddings = 262_144, .overrides = .{ .yarn_factor = 1 } };
+    const native_override = ropeOf(&native_override_cfg);
+    try testing.expect(!native_override.yarn);
+    try testing.expectEqual(@as(f32, 1), native_override.factor);
+    try testing.expectEqual(@as(u32, 262_144), native_override.original);
+    try testing.expectEqual(@as(u32, 262_144), native_override.window);
+    try testing.expectEqual(fixture_mod.Rope.Source.model_settings, native_override.source);
+    var rbuf: [160]u8 = undefined;
+    try testing.expectEqualStrings("native, window 262144 [override: yarn_factor]", native_override.text(&rbuf));
+
     model_parse.setConfigOverrides("{}");
     try testing.expectEqual(fixture_mod.Rope.Source.both, ropeOf(&yarn).source);
     try testing.expectEqual(fixture_mod.Rope.Source.launch_flag, ropeOf(&native).source);
