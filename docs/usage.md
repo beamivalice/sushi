@@ -298,9 +298,10 @@ authors recommend; `--ctx-size` and `--max-tokens` still override them.
 - Hy4-Flash fixes its prefill chunk once, at load: the widest rung within the two bounds whose arena fits beside the
   context; a load that cannot hold the min refuses with the numbers.
 - **Looped reasoning (`--loop`, `--loop-depth`, `--loopcd-omega`, `--loopcd-ref`):** DeepSeek-V4.1-Flash and
-  Qwen3.8-Flash-Next packs ship baked `<model-dir>/loop/` adapters for Cooler-native multi-pass reasoning and
-  `LoopCD-Hidden` (also configurable per model in the Web UI's **Models** tab). Full guide, Web UI walkthrough, and
-  measured speeds: [Looped reasoning](usage-loop.md).
+  Qwen3.8-Flash-Next **STQ** packs ship baked `<model-dir>/loop/` adapters for Cooler-native multi-pass reasoning and
+  `LoopCD-Hidden` (Cooler-only: STQ packs and BF16 checkpoints, not legacy MLX affine-EXL3 packs; also configurable per
+  model in the Web UI's **Models** tab). Full guide, Web UI walkthrough, and measured speeds:
+  [Looped reasoning](usage-loop.md).
 
 ## Coding agents
 

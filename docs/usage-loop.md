@@ -10,12 +10,14 @@ Everything runs inside **Sushi Cooler** with **`+0 B`** added to `sushi.metallib
 
 ## Packs with Baked `loop/` Adapters
 
-All 9 published DeepSeek-V4.1-Flash and Qwen3.8-Flash-Next packs on Hugging Face ship a ready-to-use `<model-dir>/loop/` adapter bundle:
+All 5 published STQ packs for DeepSeek-V4.1-Flash and Qwen3.8-Flash-Next on Hugging Face ship a ready-to-use `<model-dir>/loop/` adapter bundle:
 
-| Model Family | Published `beamster/` Packs | Adapter Format | Recurrent Core | Coda LoRA | Trained Depth |
+| Model Family | Published `beamster/` STQ Packs | Adapter Format | Recurrent Core | Coda LoRA | Trained Depth |
 |---|---|---|---:|---:|---:|
 | **DeepSeek-V4.1-Flash** | `STQ-2.7bpw`, `STQ-1.75bpw` | `sushi-dsv41-loop-v1` (`loop.json`) | Layers `24..35` (12) | Layers `36..39` (4) | `3` passes |
-| **Qwen3.8-Flash-Next** | `STQ-4bpw`, `STQ-2.75bpw`, `STQ-2bpw`, `4bpw`, `3bpw`, `2.6bpw`, `2bpw` | `mlx_serve_looped_qwen4_exp_v1` (`loop_adapter_mlx.json`) | Layers `16..31` (16) | `8` layers | `3` passes |
+| **Qwen3.8-Flash-Next** | `STQ-4bpw`, `STQ-2.75bpw`, `STQ-2bpw` | `mlx_serve_looped_qwen4_exp_v1` (`loop_adapter_mlx.json`) | Layers `16..31` (16) | `8` layers | `3` passes |
+
+> **Cooler-only:** Looped reasoning runs on **Sushi Cooler** only — **STQ packs** and the **BF16 checkpoint**. Legacy MLX affine-EXL3 Qwen3.8 packs (`4bpw`, `3bpw`, `2.6bpw`, `2bpw`) do not ship `loop/` and do not support `--loop`.
 
 If you already have a pack downloaded locally, re-running `sushi pull` fetches **only the small `loop/` files** — every existing weight shard matches by LFS SHA-256 and is skipped automatically:
 
@@ -31,7 +33,7 @@ sushi pull qwen3.8-flash-next:stq-4bpw
 
 ## Enabling Looped Reasoning in the Web UI
 
-Open the Sushi Web UI (`http://127.0.0.1:12345`), go to **Models** (`⌘3`), and select any DeepSeek-V4.1-Flash or Qwen3.8-Flash-Next pack that has a baked `<model-dir>/loop/` folder. A dedicated **Looped reasoning (experimental)** section appears automatically in the model's settings (and stays hidden for architectures without loop support or packs without `loop/`):
+Open the Sushi Web UI (`http://127.0.0.1:12345`), go to **Models** (`⌘3`), and select any Cooler-supported DeepSeek-V4.1-Flash or Qwen3.8-Flash-Next STQ pack (or BF16 checkpoint) that has a baked `<model-dir>/loop/` folder. A dedicated **Looped reasoning (experimental)** section appears automatically in the model's settings (and stays hidden for unsupported architectures, legacy MLX packs such as affine-EXL3 Qwen3.8, or packs without `loop/`):
 
 <p align="center"><img src="assets/webui-loop-settings.png" alt="Sushi Web UI — Looped reasoning settings on DeepSeek-V4.1-Flash" width="717"></p>
 
@@ -135,7 +137,7 @@ Input tokens
 - **Per-pass KV and recurrent state:** Extra passes (`1..T-1`) maintain separate core KV rings (DeepSeek-V4.1) or GDN recurrent + QSA KV/history states (Qwen3.8). All extra state is accounted for in Sushi's memory bills (`sushi memory-bill`) and rolled back cleanly on partial DSpark/MTP speculative acceptance.
 - **Prefix-cache isolation:** Both SSD and RAM prompt caches salt their namespace keys with the adapter SHA-256 digest, pass depth `T`, and LoopCD parameters, so stock (`T = 1`), `T = 2`, `T = 3`, and different adapters never collide while preserving full multi-turn prefix reuse.
 - **Thinking-aware `LoopCD-Hidden`:** In joined multi-request decode, a per-row `thinking_mask` applies `LoopCD-Hidden` strictly to rows currently inside `<think>` reasoning and short-circuits with `0` dispatches when `ω == 0` or no row is thinking.
-- **Explicit refusals:** Looped reasoning is Cooler-only and fails loudly at load if combined with legacy MLX (`--ds41-mlx-engine` / `--qwen-mlx-engine`), tensor parallelism (`--tp`), an external `--drafter`, or an unsupported architecture.
+- **Explicit refusals:** Looped reasoning is Cooler-only (STQ packs and BF16 checkpoints) and fails loudly at load if combined with legacy MLX (affine-EXL3 Qwen3.8 packs or `--ds41-mlx-engine` / `--qwen-mlx-engine`), tensor parallelism (`--tp`), an external `--drafter`, or an unsupported architecture.
 
 ### Further reading
 
