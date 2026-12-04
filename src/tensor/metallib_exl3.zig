@@ -963,3 +963,142 @@ test "exl3 one-row NAX: doubled output tiles resolve a different split kernel" {
     args[1].value.int = 640;
     try testing.expect(!resolve(name, &inputs, out, &args, &wide));
 }
+
+test "adaptive dispatch keeps kernel handles distinct for every resident program" {
+    inline for (.{ exl3_mod.project_rows.columnVariant, exl3_mod.kernels.residentGemmVariant }) |variant| {
+        var slots: [4]usize = undefined;
+        inline for (.{ false, true }, 0..) |a, i| inline for (.{ false, true }, 0..) |b, j| {
+            const v = variant(a, b);
+            const pos = i * 2 + j;
+            slots[pos] = @intFromPtr(v.slots);
+            try std.testing.expect(std.mem.indexOfScalar(usize, slots[0..pos], slots[pos]) == null);
+        };
+    }
+}
+
+/// Resolve the runtime spelling against every IO/compile-time tuple emitted for
+/// this program. ROW_CAP is synthesized by the resolver from the actual ROWS.
+const AdaptiveDispatchCheck = struct {
+    runtime: []const u8,
+
+    fn tuple(self: AdaptiveDispatchCheck, spec: *const KernelSpec, vals: []const custom.CtVal, in: []const Dtype, out: []const Dtype, emitted: []const u8) !void {
+        var inputs: [custom.max_inputs]RuntimeInput = undefined;
+        for (in, spec.inputs, 0..) |dt, slot, i| inputs[i] = .{ .name = slot.name, .dtype = dt, .scalar = slot.scalar };
+        var args: [64]RuntimeTarg = undefined;
+        var len: usize = 0;
+        var vi: usize = 0;
+        var rows: i32 = 1;
+        for (spec.params) |p| {
+            if (p.kind.isVariant()) {
+                const v = vals[vi];
+                vi += 1;
+                if (std.mem.eql(u8, p.name, "ROW_CAP")) {
+                    rows = v.int;
+                    continue;
+                }
+                if (p.kind == .io_dtype) continue;
+                args[len] = .{ .name = p.name, .value = v };
+            } else {
+                const key = if (std.mem.startsWith(u8, p.name, "S_")) p.name[2..] else p.name;
+                const fixture = std.StaticStringMap(i32).initComptime(.{
+                    .{ "NHW", 64 },       .{ "IDIM", 256 },     .{ "ODIM", 256 }, .{ "CHUNK", 256 },
+                    .{ "SB1", 256 },      .{ "SB2", 256 },      .{ "SB3", 256 },  .{ "NSPLIT", 2 },
+                    .{ "OT_STRIDE", 32 }, .{ "IT_STRIDE", 32 }, .{ "OT_LO", 8 },  .{ "IT_LO", 0 },
+                    .{ "FOLD", 0 },
+                });
+                const int: i32 = if (std.mem.eql(u8, key, "ROWS"))
+                    rows
+                else if (std.mem.eql(u8, key, "TGRP")) blk: {
+                    const wide = rows == 1 and spec.nax and std.mem.startsWith(u8, spec.name, "sushi_exl3_rows");
+                    break :blk if (wide) 8 else 4;
+                } else fixture.get(key) orelse if (p.ints.len > 0) p.ints[0] else 1;
+                args[len] = .{ .name = p.name, .value = .{ .int = int } };
+            }
+            len += 1;
+        }
+        var resolved: Resolved = .{};
+        if (!resolve(self.runtime, inputs[0..in.len], out, args[0..len], &resolved)) {
+            std.debug.print("unresolved {s}, emitted function {s}\n", .{ self.runtime, emitted });
+            return error.UnresolvedAdaptiveKernel;
+        }
+        try std.testing.expectEqualStrings(emitted, resolved.fnName());
+    }
+
+    fn check(spec_name: []const u8, runtime: []const u8) !void {
+        for ([_][]const KernelSpec{ &dense.rows_simd_specs, &dense.rows_nax_specs, &dense.gemm_nax_specs, &rg.rg_simd_specs, &rg.fz_simd_specs, &rg.fz_nax_specs, &moe.static_simd_specs }) |specs| {
+            for (specs) |*spec| if (std.mem.eql(u8, spec.name, spec_name)) {
+                return custom.visitSpec(spec, AdaptiveDispatchCheck{ .runtime = runtime }, tuple);
+            };
+        }
+        return error.MissingAdaptiveKernelSpec;
+    }
+};
+
+test "adaptive runtime names resolve to their emitted metallib signatures" {
+    @setEvalBranchQuota(200000);
+    const check = AdaptiveDispatchCheck.check;
+    inline for (.{ "", "_spec1_w15_t37f72431", "_pair1" }) |codec| {
+        const pair1 = comptime std.mem.eql(u8, codec, "_pair1");
+        const tag = if (pair1) "_pair1" else "_scalar";
+        inline for (.{ false, true }) |nax| inline for (.{ false, true }) |thru| {
+            const base = comptime exl3_mod.project_rows.columnVariant(nax, thru).name;
+            try check(base ++ tag, base ++ codec);
+        };
+        inline for (.{ false, true }) |i8_act| inline for (.{ false, true }) |pm| {
+            const base = comptime exl3_mod.kernels.residentGemmVariant(i8_act, pm).name;
+            try check(base ++ tag, base ++ codec);
+        };
+        inline for (.{ "sushi_exl3_dense_row32_i8_columns", "sushi_exl3_dense_nax_i8_columns", "sushi_exl3_trunk_columns_nax" }) |base|
+            try check(base ++ tag, base ++ codec);
+    }
+    inline for (.{ "mid_swiglu", "mid_swiglu_i8", "fz_prefill_mid", "fz_prefill_mid_i8", "fz_prefill_mid_shared_i8" }) |arm| {
+        const name = "sushi_exl3_" ++ arm ++ "_resident";
+        try check(name, name);
+    }
+    try check("sushi_exl3_rg_mid_resident", "sushi_exl3_rg_mid_clamp6_resident");
+    inline for (.{ "", "_snax" }) |snax| {
+        try check("sushi_exl3_fz_mid" ++ snax ++ "_resident", "sushi_exl3_fz_mid_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_clamp6" ++ snax ++ "_resident");
+    }
+    inline for (.{ false, true }) |pair1| {
+        const cb = if (pair1) "pair1_w16" else "spec1_w15";
+        const digest = if (pair1) "" else "_t37f72431";
+        inline for (.{ "pair", "down" }) |stage| {
+            const rate = if (comptime std.mem.eql(u8, stage, "pair")) "_64x64" else "_64x0";
+            inline for (.{ "", "_tm" }) |order| {
+                inline for (.{ "", "_prepared" }) |prepared| inline for (.{ "", "_g2" }) |group| {
+                    if (prepared.len > 0 or group.len == 0) {
+                        const base = "sushi_exl3_rg_" ++ stage ++ prepared;
+                        try check(base ++ group ++ (if (pair1) "_pair1" else "_scalar") ++ "_resident", base ++ "_" ++ cb ++ group ++ digest ++ rate ++ order ++ "_resident");
+                    }
+                };
+                inline for (.{ "", "_snax" }) |snax| inline for (.{ "", "_g2" }) |group| {
+                    const base = "sushi_exl3_fz_" ++ stage;
+                    try check(base ++ group ++ snax ++ (if (pair1) "_ap1" else "_asc") ++ "_resident", base ++ "_" ++ cb ++ digest ++ "_sspec1_w15_n64_t37f72431" ++ rate ++ (if (group.len == 0) "_g0" else group) ++ snax ++ order ++ "_resident");
+                };
+            }
+        }
+    }
+}
+
+test "adaptive Studio half-input column launches resolve for partial and folded outputs" {
+    const inputs = [_]RuntimeInput{
+        .{ .name = "x", .dtype = .float16 },   .{ .name = "trellis", .dtype = .uint16 },
+        .{ .name = "suh", .dtype = .float16 }, .{ .name = "svh", .dtype = .float16 },
+    };
+    const gpu = exl3_mod.device.Profile.from("applegpu_g17d", .{ .major = 26, .minor = 4 }, false);
+    inline for (.{ 128, 256 }) |in| inline for (.{ 1, 6 }) |rows| inline for (.{ false, true }) |exact| {
+        const g = exl3_mod.policy.rowsGeometry(in, 256, rows, 1, 64, .{ .exact = exact }, gpu, null, null, .{});
+        const fold = exl3_mod.policy.rowsFolds(g);
+        const ints = .{ in, 256, rows, 1, g.tgrp, g.kph, g.nsplit, g.chunk, @intFromBool(fold), 64, 256, 256, 256, 32, 16, g.unr, @intFromBool(g.r32), @intFromBool(g.sw) };
+        var args: [ints.len + 1]RuntimeTarg = undefined;
+        args[0] = .{ .name = "OutT", .value = .{ .dtype = .float16 } };
+        inline for (.{ "IDIM", "ODIM", "ROWS", "GROUPS", "TGRP", "KPH", "NSPLIT", "CHUNK", "FOLD", "NHW", "SB1", "SB2", "SB3", "OT_STRIDE", "OT_LO", "UNR", "R32", "SW" }, ints, 1..) |name, value, idx|
+            args[idx] = .{ .name = name, .value = .{ .int = value } };
+        const live_args = args[0 .. args.len - @as(usize, if (g.nax) 0 else 3)];
+        inline for (.{ "", "_spec1_w15_t37f72431" }) |codec| {
+            const name = if (g.nax) "sushi_exl3_rows_nax_columns" ++ codec else "sushi_exl3_rows_columns" ++ codec;
+            var emitted: Resolved = .{};
+            try std.testing.expect(resolve(name, &inputs, &.{if (fold) .float16 else .float32}, live_args, &emitted));
+        }
+    };
+}

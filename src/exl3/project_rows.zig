@@ -208,13 +208,17 @@ pub const ROWS_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_BODY, "PREP
 
 pub const COLUMN_ADDRESS = "const uint OT = uint(OT_STRIDE);\ntrellis += size_t(OT_LO) * N;";
 
+var column_kernel_slots: [2][2]kernel_src.KernelSlots = @splat(@splat(kernel_src.no_kernels));
+
+pub fn columnVariant(comptime nax: bool, comptime thru: bool) struct { slots: *kernel_src.KernelSlots, name: [:0]const u8 } {
+    const name = "sushi_exl3_rows" ++ (if (nax) "_nax" else "") ++ (if (thru) "_thru" else "") ++ "_columns";
+    return .{ .slots = &column_kernel_slots[@intFromBool(nax)][@intFromBool(thru)], .name = name };
+}
+
 fn columnKernel(comptime nax: bool, comptime thru: bool) !mlx.mlx_fast_metal_kernel {
     const body = if (nax) (if (thru) ROWS_NAX_THRU_SOURCE else ROWS_NAX_SOURCE) else (if (thru) ROWS_THRU_SOURCE else ROWS_SOURCE);
-    const name = "sushi_exl3_rows" ++ (if (nax) "_nax" else "") ++ (if (thru) "_thru" else "") ++ "_columns";
-    const Cache = struct {
-        var slots: kernel_src.KernelSlots = kernel_src.no_kernels;
-    };
-    return kernel_src.codebookKernelWith(&Cache.slots, name, &ROWS_INS, &.{"y"}, src_f16.metalReplaceFound(body, "constexpr uint OT = uint(ODIM) / TILE;", COLUMN_ADDRESS), if (nax) ROWS_NAX_FRAGS else ROWS_HELPERS);
+    const variant = columnVariant(nax, thru);
+    return kernel_src.codebookKernelWith(variant.slots, variant.name, &ROWS_INS, &.{"y"}, src_f16.metalReplaceFound(body, "constexpr uint OT = uint(ODIM) / TILE;", COLUMN_ADDRESS), if (nax) ROWS_NAX_FRAGS else ROWS_HELPERS);
 }
 
 pub fn projectColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, tiles: kernels.TileView, mode: Mode) !mlx.mlx_array {

@@ -267,12 +267,18 @@ fn columnRowsSpec(comptime original: KernelSpec, comptime suffix: []const u8) Ke
     return s;
 }
 
-fn columnRowsSpecs(comptime list: []const KernelSpec, comptime base: []const u8) [3]KernelSpec {
-    var result: [3]KernelSpec = undefined;
+fn columnRowsSpecs(comptime list: []const KernelSpec, comptime base: []const u8) [4]KernelSpec {
+    var result: [4]KernelSpec = undefined;
     var n = 0;
     for (list) |s| {
         if (std.mem.eql(u8, s.name, base ++ "_scalar") or std.mem.eql(u8, s.name, base ++ "_thru_scalar")) {
             result[n] = columnRowsSpec(s, "_scalar");
+            if (std.mem.eql(u8, s.name, base ++ "_thru_scalar")) {
+                n += 1;
+                result[n] = result[n - 1];
+                result[n].name = base ++ "_thru_columns_pair1";
+                result[n].source_arg = if (s.nax) common.hdr_pair1_rows_nax else common.hdr_pair1_rows_simd;
+            }
         } else if (std.mem.eql(u8, s.name, base ++ "_pair1")) {
             result[n] = columnRowsSpec(s, "_pair1");
         } else continue;

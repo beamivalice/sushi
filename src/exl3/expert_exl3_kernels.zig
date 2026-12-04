@@ -1103,17 +1103,21 @@ const ResidentGemmKey = struct {
 
 var resident_gemm_cfgs: kernel_src.CfgCache(ResidentGemmKey, 64) = .{};
 
+var resident_gemm_slots: [2][2]kernel_src.KernelSlots = @splat(@splat(kernel_src.no_kernels));
+
+pub fn residentGemmVariant(comptime i8_act: bool, comptime pm: bool) struct { slots: *kernel_src.KernelSlots, name: [:0]const u8 } {
+    const name = "sushi_exl3_resident_gemm" ++ (if (i8_act) "_i8" else "") ++ (if (pm) "_pm" else "");
+    return .{ .slots = &resident_gemm_slots[@intFromBool(i8_act)][@intFromBool(pm)], .name = name };
+}
+
 fn residentGemmKernel(comptime i8_act: bool, comptime pm: bool) !mlx.mlx_fast_metal_kernel {
     const raw = if (i8_act)
         (if (pm) src_i8.GEMM_NAX_I8_TM_SOURCE else src_i8.GEMM_NAX_I8_SOURCE)
     else
         (if (pm) src_f16.GEMM_NAX_TM_SOURCE else src_f16.GEMM_NAX_SOURCE);
     const ins = if (i8_act) &[_][*:0]const u8{ "x", "xs", "trellis", "eids", "wstarts", "wnlive" } else &[_][*:0]const u8{ "x", "trellis", "eids", "wstarts", "wnlive" };
-    const name = "sushi_exl3_resident_gemm" ++ (if (i8_act) "_i8" else "") ++ (if (pm) "_pm" else "");
-    const Cache = struct {
-        var slots: kernel_src.KernelSlots = kernel_src.no_kernels;
-    };
-    return kernel_src.codebookKernelWith(&Cache.slots, name, ins, &.{"y"}, src_f16.residentGemm(raw, pm), src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
+    const variant = residentGemmVariant(i8_act, pm);
+    return kernel_src.codebookKernelWith(variant.slots, variant.name, ins, &.{"y"}, src_f16.residentGemm(raw, pm), src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
 }
 
 pub fn residentGemmSorted(
