@@ -12,6 +12,8 @@ pub const manifest_format = "mlx-serve-ablation";
 pub const manifest_version = 1;
 pub const min_key_len = 32;
 const max_key_file = 4096;
+const max_manifest = 1 << 16;
+const max_tensor = 64 << 20;
 const max_hidden = 1 << 16;
 
 pub const Profile = struct {
@@ -22,8 +24,6 @@ pub const Profile = struct {
     config_sha256: [64]u8 = @splat('0'),
     /// Wyhash of the manifest bytes then the tensor bytes: the `hash=` of `X-Ablation`.
     hash: u64 = 0,
-    /// `source.layer` of the manifest, calibration metadata checked against the model's layer count.
-    layer: ?u32 = null,
     /// Why the profile was refused at load; null = usable.
     refused: ?[]const u8 = null,
 };
@@ -108,7 +108,7 @@ pub const Registry = struct {
     pub fn load(gpa: std.mem.Allocator, io: std.Io, profiles_dir: []const u8, key_digest: [32]u8) LoadError!Registry {
         var reg: Registry = .{ .arena = .init(gpa), .profiles = &.{}, .key_digest = key_digest };
         errdefer reg.deinit();
-        reg.profiles = loadProfiles(reg.arena.allocator(), io, profiles_dir) catch |e| return switch (e) {
+        reg.profiles = loadProfiles(gpa, reg.arena.allocator(), io, profiles_dir) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.ProfilesUnreadable,
         };
@@ -144,24 +144,16 @@ pub const Registry = struct {
     }
 };
 
-fn loadProfiles(a: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]Profile {
+fn loadProfiles(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]Profile {
     var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
     var out: std.ArrayList(Profile) = .empty;
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .directory) continue;
-        var sub = dir.openDir(io, entry.name, .{}) catch continue;
-        defer sub.close(io);
-        const manifest = sub.readFileAlloc(io, "manifest.json", a, .limited(1 << 16)) catch |e| switch (e) {
-            error.FileNotFound => continue,
-            else => {
-                try out.append(a, .{ .name = try a.dupe(u8, entry.name), .refused = "manifest.json is unreadable" });
-                continue;
-            },
-        };
-        const tensor = sub.readFileAlloc(io, "direction.safetensors", a, .limited(64 << 20)) catch null;
-        try out.append(a, try parseProfile(a, try a.dupe(u8, entry.name), manifest, tensor));
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        if (try loadProfile(a, scratch.allocator(), io, dir, entry.name)) |p| try out.append(a, p);
     }
     std.mem.sortUnstable(Profile, out.items, {}, struct {
         fn lt(_: void, x: Profile, y: Profile) bool {
@@ -171,12 +163,35 @@ fn loadProfiles(a: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]Profi
     return out.items;
 }
 
-/// A profile from its manifest and tensor bytes; refused (with the reason) rather than failed.
-pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8, tensor: ?[]const u8) !Profile {
-    const parsed = std.json.parseFromSlice(std.json.Value, a, manifest, .{}) catch
-        return .{ .name = name, .refused = "manifest.json is not JSON" };
-    if (parsed.value != .object) return .{ .name = name, .refused = "manifest.json is not an object" };
-    const root = parsed.value.object;
+/// One profile directory: file bytes and JSON trees live in `scratch`, only the name and the direction in `a`. Null
+/// for a directory without `manifest.json` (not a profile); an unreadable file refuses the profile; only an
+/// allocation failure fails the load.
+fn loadProfile(a: std.mem.Allocator, scratch: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, entry_name: []const u8) !?Profile {
+    const name = try a.dupe(u8, entry_name);
+    var sub = dir.openDir(io, entry_name, .{}) catch return .{ .name = name, .refused = "profile directory is unreadable" };
+    defer sub.close(io);
+    const manifest = sub.readFileAlloc(io, "manifest.json", scratch, .limited(max_manifest)) catch |e| return switch (e) {
+        error.FileNotFound => null,
+        error.OutOfMemory => error.OutOfMemory,
+        else => .{ .name = name, .refused = "manifest.json is unreadable" },
+    };
+    const tensor: ?[]const u8 = sub.readFileAlloc(io, "direction.safetensors", scratch, .limited(max_tensor)) catch |e| switch (e) {
+        error.FileNotFound => null,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .name = name, .refused = "direction.safetensors is unreadable" },
+    };
+    return try parseProfile(a, scratch, name, manifest, tensor);
+}
+
+/// A profile from its manifest and tensor bytes; refused (with the reason) rather than failed. Only the direction is
+/// allocated in `a`; parse trees go to `scratch`. Fails only with `error.OutOfMemory`.
+pub fn parseProfile(a: std.mem.Allocator, scratch: std.mem.Allocator, name: []const u8, manifest: []const u8, tensor: ?[]const u8) error{OutOfMemory}!Profile {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, manifest, .{}) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .{ .name = name, .refused = "manifest.json is not JSON" },
+    };
+    if (parsed != .object) return .{ .name = name, .refused = "manifest.json is not an object" };
+    const root = parsed.object;
     const format = root.get("format") orelse .null;
     if (format != .string or !std.mem.eql(u8, format.string, manifest_format))
         return .{ .name = name, .refused = "manifest format is not " ++ manifest_format };
@@ -188,11 +203,10 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
     const sha = root.get("base_config_sha256") orelse .null;
     if (sha != .string or sha.string.len != 64 or !isHex(sha.string))
         return .{ .name = name, .refused = "base_config_sha256 is missing or not 64 hex digits" };
-    var p: Profile = .{ .name = name };
-    p.layer = sourceLayer(root) catch return .{ .name = name, .refused = "source.layer is not a non-negative integer" };
     const bytes = tensor orelse return .{ .name = name, .refused = "direction.safetensors is missing" };
+    var p: Profile = .{ .name = name };
     for (&p.config_sha256, sha.string) |*o, c| o.* = std.ascii.toLower(c);
-    p.direction = readDirection(a, bytes, @intCast(hidden.integer)) catch |e| return .{ .name = name, .refused = switch (e) {
+    p.direction = readDirection(a, scratch, bytes, @intCast(hidden.integer)) catch |e| return .{ .name = name, .refused = switch (e) {
         error.ZeroDirection => "the direction is zero",
         error.ShapeMismatch => "the direction's shape is not [hidden_size]",
         error.UnsupportedDtype => "the direction's dtype is not F32, F16 or BF16",
@@ -206,31 +220,32 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
     return p;
 }
 
-fn sourceLayer(root: std.json.ObjectMap) error{BadLayer}!?u32 {
-    const src = root.get("source") orelse return null;
-    if (src != .object) return null;
-    const v = src.object.get("layer") orelse return null;
-    if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(u32)) return error.BadLayer;
-    return @intCast(v.integer);
-}
-
 fn isHex(s: []const u8) bool {
     for (s) |c| if (!std.ascii.isHex(c)) return false;
     return true;
 }
 
+fn element(raw: []const u8, i: usize, f32_dtype: bool, bf16: bool) f32 {
+    if (f32_dtype) return @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+    const w = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+    return if (bf16) @bitCast(@as(u32, w) << 16) else @floatCast(@as(f16, @bitCast(w)));
+}
+
 const TensorError = error{ Malformed, ShapeMismatch, UnsupportedDtype, ZeroDirection, OutOfMemory };
 
 /// The tensor `direction` of a safetensors file as a unit f32 vector of `hidden` values (`[hidden]` or `[1, hidden]`).
-fn readDirection(a: std.mem.Allocator, bytes: []const u8, hidden: u32) TensorError![]f32 {
+fn readDirection(a: std.mem.Allocator, scratch: std.mem.Allocator, bytes: []const u8, hidden: u32) TensorError![]f32 {
     if (bytes.len < 8) return error.Malformed;
     const hlen = std.mem.readInt(u64, bytes[0..8], .little);
     if (hlen > bytes.len - 8) return error.Malformed;
     const header = bytes[8..][0..@intCast(hlen)];
     const data = bytes[8 + @as(usize, @intCast(hlen)) ..];
-    const parsed = std.json.parseFromSlice(std.json.Value, a, header, .{}) catch return error.Malformed;
-    if (parsed.value != .object) return error.Malformed;
-    const t = parsed.value.object.get("direction") orelse return error.Malformed;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, header, .{}) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Malformed,
+    };
+    if (parsed != .object) return error.Malformed;
+    const t = parsed.object.get("direction") orelse return error.Malformed;
     if (t != .object) return error.Malformed;
     const dtype = t.object.get("dtype") orelse return error.Malformed;
     const shape = t.object.get("shape") orelse return error.Malformed;
@@ -253,28 +268,22 @@ fn readDirection(a: std.mem.Allocator, bytes: []const u8, hidden: u32) TensorErr
     if (lo != .integer or hi != .integer or lo.integer < 0 or hi.integer < lo.integer or hi.integer > data.len) return error.Malformed;
     const raw = data[@intCast(lo.integer)..@intCast(hi.integer)];
     if (raw.len != hidden * width) return error.ShapeMismatch;
-    const out = try a.alloc(f32, hidden);
     var norm: f64 = 0;
-    for (out, 0..) |*o, i| {
-        o.* = if (f32_dtype)
-            @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little))
-        else if (bf16)
-            @bitCast(@as(u32, std.mem.readInt(u16, raw[i * 2 ..][0..2], .little)) << 16)
-        else
-            @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, raw[i * 2 ..][0..2], .little))));
-        if (!std.math.isFinite(o.*)) return error.Malformed;
-        norm += @as(f64, o.*) * o.*;
+    for (0..hidden) |i| {
+        const v = element(raw, i, f32_dtype, bf16);
+        if (!std.math.isFinite(v)) return error.Malformed;
+        norm += @as(f64, v) * v;
     }
     if (norm < 1e-12) return error.ZeroDirection;
     const inv: f32 = @floatCast(1.0 / @sqrt(norm));
-    for (out) |*o| o.* *= inv;
+    const out = try a.alloc(f32, hidden);
+    for (out, 0..) |*o, i| o.* = element(raw, i, f32_dtype, bf16) * inv;
     return out;
 }
 
 /// The model a request runs on, as far as a profile cares.
 pub const Served = struct {
     hidden: u32,
-    layers: u32,
     /// Lowercase hex sha256 of the pack's `config.json`; null when it could not be read.
     config_sha256: ?[64]u8,
 };
@@ -302,6 +311,8 @@ pub const Outcome = union(enum) {
     refused: Refusal,
 };
 
+const strength_msg = "ablation.strength must be a number in [0, 1]";
+
 fn bad(msg: []const u8) Outcome {
     return .{ .refused = .{ .code = 400, .msg = msg } };
 }
@@ -325,18 +336,17 @@ pub fn resolve(reg: ?*const Registry, field: ?std.json.Value, presented_key: ?[]
     }
     const name_v = v.object.get("profile") orelse return bad("ablation.profile is required");
     if (name_v != .string) return bad("ablation.profile must be a string");
-    const strength: f32 = if (v.object.get("strength")) |sv| switch (sv) {
-        .float => |f| @floatCast(f),
-        .integer => |i| if (i >= 0 and i <= 1) @floatFromInt(i) else -1,
-        else => return bad("ablation.strength must be a number in [0, 1]"),
+    const raw_strength: f32 = if (v.object.get("strength")) |sv| switch (sv) {
+        .float => |f| if (f >= 0 and f <= 1) @as(f32, @floatCast(f)) else return bad(strength_msg),
+        .integer => |i| if (i >= 0 and i <= 1) @as(f32, @floatFromInt(i)) else return bad(strength_msg),
+        else => return bad(strength_msg),
     } else 1.0;
-    if (!(strength >= 0 and strength <= 1)) return bad("ablation.strength must be a number in [0, 1]");
+    const strength: f32 = if (raw_strength == 0) 0 else raw_strength;
     const name = name_v.string;
     const idx = r.indexOf(name) orelse return bad(std.fmt.bufPrint(msg_buf, "unknown ablation profile '{s}'", .{clip(name)}) catch "unknown ablation profile");
     const p = &r.profiles[idx];
     if (p.refused) |why| return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' was refused at load: {s}", .{ p.name, why }) catch "ablation profile was refused at load");
     if (p.direction.len != served.hidden) return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' is for another model (hidden size {d}, the model's is {d})", .{ p.name, p.direction.len, served.hidden }) catch "ablation profile is for another model");
-    if (p.layer) |l| if (l >= served.layers) return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' names layer {d}, the model has {d} layers", .{ p.name, l, served.layers }) catch "ablation profile names a layer the model lacks");
     const sha = served.config_sha256 orelse return bad("ablation: the model's config.json could not be read to check the profile");
     if (!std.mem.eql(u8, &sha, &p.config_sha256)) return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' is for another model (config.json digest differs)", .{p.name}) catch "ablation profile is for another model");
     return .{ .selected = .{ .profile = p, .profile_idx = idx, .strength = strength } };

@@ -31,23 +31,22 @@ fn tensorF32(a: std.mem.Allocator, v: [4]f32) ![]u8 {
     return safetensors(a, "direction", "F32", "[4]", &f32Bytes(v));
 }
 
-test "profile: a valid pair gives a unit direction, the layer and a Wyhash over manifest then tensor" {
+test "profile: a valid pair gives a unit direction and a Wyhash over manifest then tensor" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const t = try tensorF32(a, .{ 3, 0, 4, 0 });
     const m = manifest(",\"source\":{\"method\":\"difference of means\",\"layer\":17,\"position\":-2}");
-    const p = try abl.parseProfile(a, "p", m, t);
+    const p = try abl.parseProfile(a, a, "p", m, t);
     try testing.expect(p.refused == null);
     try testing.expectApproxEqAbs(@as(f32, 0.6), p.direction[0], 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 0.8), p.direction[2], 1e-6);
-    try testing.expectEqual(@as(?u32, 17), p.layer);
     var h = std.hash.Wyhash.init(0);
     h.update(m);
     h.update(t);
     try testing.expectEqual(h.final(), p.hash);
     const t2 = try safetensors(a, "direction", "F32", "[1,4]", &f32Bytes(.{ 1, 0, 0, 0 }));
-    try testing.expect((try abl.parseProfile(a, "q", manifest(""), t2)).refused == null);
+    try testing.expect((try abl.parseProfile(a, a, "q", manifest(""), t2)).refused == null);
 }
 
 test "profile: bf16 and f16 directions are widened to f32" {
@@ -56,8 +55,8 @@ test "profile: bf16 and f16 directions are widened to f32" {
     const a = arena.allocator();
     const bf = [4]u16{ 0x3f80, 0, 0, 0 };
     const f16v = [4]u16{ 0x3c00, 0, 0, 0 };
-    const pb = try abl.parseProfile(a, "b", manifest(""), try safetensors(a, "direction", "BF16", "[4]", std.mem.sliceAsBytes(&bf)));
-    const ph = try abl.parseProfile(a, "h", manifest(""), try safetensors(a, "direction", "F16", "[4]", std.mem.sliceAsBytes(&f16v)));
+    const pb = try abl.parseProfile(a, a, "b", manifest(""), try safetensors(a, "direction", "BF16", "[4]", std.mem.sliceAsBytes(&bf)));
+    const ph = try abl.parseProfile(a, a, "h", manifest(""), try safetensors(a, "direction", "F16", "[4]", std.mem.sliceAsBytes(&f16v)));
     try testing.expectEqual(@as(f32, 1), pb.direction[0]);
     try testing.expectEqual(@as(f32, 1), ph.direction[0]);
 }
@@ -76,7 +75,6 @@ test "profile: each malformed input is refused by name and holds no direction" {
         .{ .m = "{\"format\":\"mlx-serve-ablation\",\"version\":1,\"hidden_size\":0}", .t = ok, .why = "hidden_size" },
         .{ .m = "{\"format\":\"mlx-serve-ablation\",\"version\":1,\"hidden_size\":4}", .t = ok, .why = "base_config_sha256" },
         .{ .m = manifest(""), .t = null, .why = "missing" },
-        .{ .m = manifest(",\"source\":{\"layer\":-1}"), .t = ok, .why = "source.layer" },
         .{ .m = manifest(""), .t = try safetensors(a, "direction", "F32", "[3]", &f32Bytes(.{ 1, 0, 0, 0 })), .why = "shape" },
         .{ .m = manifest(""), .t = try safetensors(a, "direction", "I32", "[4]", &f32Bytes(.{ 1, 0, 0, 0 })), .why = "dtype" },
         .{ .m = manifest(""), .t = try safetensors(a, "other", "F32", "[4]", &f32Bytes(.{ 1, 0, 0, 0 })), .why = "malformed" },
@@ -85,7 +83,7 @@ test "profile: each malformed input is refused by name and holds no direction" {
         .{ .m = manifest(""), .t = "short", .why = "malformed" },
     };
     for (cases) |c| {
-        const p = try abl.parseProfile(a, "bad", c.m, c.t);
+        const p = try abl.parseProfile(a, a, "bad", c.m, c.t);
         const why = p.refused orelse return error.TestExpectedRefusal;
         try testing.expect(std.mem.indexOf(u8, why, c.why) != null);
         try testing.expectEqual(@as(usize, 0), p.direction.len);
@@ -150,8 +148,8 @@ fn testRegistry(a: std.mem.Allocator) !abl.Registry {
     var reg: abl.Registry = .{ .arena = .init(a), .profiles = &.{}, .key_digest = digestOf(key) };
     const aa = reg.arena.allocator();
     const ps = try aa.alloc(abl.Profile, 2);
-    ps[0] = try abl.parseProfile(aa, "good", manifest(",\"source\":{\"layer\":17}"), try tensorF32(aa, .{ 1, 0, 0, 0 }));
-    ps[1] = try abl.parseProfile(aa, "broken", "{}", null);
+    ps[0] = try abl.parseProfile(aa, aa, "good", manifest(",\"source\":{\"layer\":17}"), try tensorF32(aa, .{ 1, 0, 0, 0 }));
+    ps[1] = try abl.parseProfile(aa, aa, "broken", "{}", null);
     reg.profiles = ps;
     return reg;
 }
@@ -160,7 +158,7 @@ fn json(a: std.mem.Allocator, text: []const u8) !std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
 }
 
-const served_ok: abl.Served = .{ .hidden = 4, .layers = 40, .config_sha256 = sha_a.* };
+const served_ok: abl.Served = .{ .hidden = 4, .config_sha256 = sha_a.* };
 
 test "registry: profiles load from a directory in name order, a bad one kept refused, a non-profile entry skipped" {
     var tmp = testing.tmpDir(.{});
@@ -214,7 +212,7 @@ test "resolve: every refusal row, in order, and the key never in a message" {
     defer reg.deinit();
     var buf: [256]u8 = undefined;
     const Case = struct { reg: ?*const abl.Registry, field: []const u8, key: ?[]const u8, served: abl.Served, code: u16, says: []const u8 };
-    const other: abl.Served = .{ .hidden = 4, .layers = 40, .config_sha256 = @splat('c') };
+    const other: abl.Served = .{ .hidden = 4, .config_sha256 = @splat('c') };
     const g = "{\"profile\":\"good\"}";
     const cases = [_]Case{
         .{ .reg = null, .field = g, .key = key, .served = served_ok, .code = 400, .says = "not enabled" },
@@ -232,9 +230,8 @@ test "resolve: every refusal row, in order, and the key never in a message" {
         .{ .reg = &reg, .field = "{\"profile\":\"good\",\"strength\":1e999}", .key = key, .served = served_ok, .code = 400, .says = "[0, 1]" },
         .{ .reg = &reg, .field = "{\"profile\":\"nope\"}", .key = key, .served = served_ok, .code = 400, .says = "unknown ablation profile 'nope'" },
         .{ .reg = &reg, .field = "{\"profile\":\"broken\"}", .key = key, .served = served_ok, .code = 400, .says = "refused at load" },
-        .{ .reg = &reg, .field = g, .key = key, .served = .{ .hidden = 8, .layers = 40, .config_sha256 = sha_a.* }, .code = 400, .says = "hidden size" },
-        .{ .reg = &reg, .field = g, .key = key, .served = .{ .hidden = 4, .layers = 17, .config_sha256 = sha_a.* }, .code = 400, .says = "layer" },
-        .{ .reg = &reg, .field = g, .key = key, .served = .{ .hidden = 4, .layers = 40, .config_sha256 = null }, .code = 400, .says = "could not be read" },
+        .{ .reg = &reg, .field = g, .key = key, .served = .{ .hidden = 8, .config_sha256 = sha_a.* }, .code = 400, .says = "hidden size" },
+        .{ .reg = &reg, .field = g, .key = key, .served = .{ .hidden = 4, .config_sha256 = null }, .code = 400, .says = "could not be read" },
         .{ .reg = &reg, .field = g, .key = key, .served = other, .code = 400, .says = "digest differs" },
     };
     for (cases) |c| {
@@ -413,4 +410,84 @@ test "projection: an FFN write already expanded into the stream ends as the expa
     expand(&want, &ablated_out, &post, &comb, &x1);
     abl.projectExpanded(&x2, &x1, &comb, L, hc, hidden, &r, s);
     for (want, x2) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4);
+}
+
+test "resolve: strength is range-checked as parsed, before narrowing to f32, and zero is always positive zero" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var reg = try testRegistry(testing.allocator);
+    defer reg.deinit();
+    var buf: [256]u8 = undefined;
+    for ([_][]const u8{ "1.00000001", "1.0000000000000002", "-1e-50", "-0.0000000001", "NaN" }) |text| {
+        const field = std.fmt.allocPrint(a, "{{\"profile\":\"good\",\"strength\":{s}}}", .{text}) catch unreachable;
+        const o = abl.resolve(&reg, json(a, field) catch continue, key, served_ok, &buf);
+        try testing.expect(o == .refused and o.refused.code == 400);
+    }
+    const neg_zero = abl.resolve(&reg, try json(a, "{\"profile\":\"good\",\"strength\":-0.0}"), key, served_ok, &buf);
+    try testing.expect(neg_zero == .selected and neg_zero.selected.active() == null);
+    try testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(neg_zero.selected.strength)));
+    var hdr: [256]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, abl.headerLine(&hdr, neg_zero.selected), "strength=0.000;") != null);
+    const just_under = abl.resolve(&reg, try json(a, "{\"profile\":\"good\",\"strength\":0.99999999}"), key, served_ok, &buf);
+    try testing.expect(just_under == .selected and just_under.selected.strength <= 1);
+}
+
+test "profile: source.layer is metadata, so a matching-config profile for the terminal site (layer == layers) is served" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var reg: abl.Registry = .{ .arena = .init(testing.allocator), .profiles = &.{}, .key_digest = digestOf(key) };
+    defer reg.deinit();
+    const aa = reg.arena.allocator();
+    const ps = try aa.alloc(abl.Profile, 3);
+    for (ps, [_][]const u8{ ",\"source\":{\"layer\":40}", ",\"source\":{\"layer\":4000}", ",\"source\":{\"layer\":-1}" }) |*p, extra| {
+        p.* = try abl.parseProfile(aa, a, "p", std.fmt.allocPrint(a, "{{\"format\":\"mlx-serve-ablation\",\"version\":1,\"hidden_size\":4,\"base_config_sha256\":\"{s}\"{s}}}", .{ sha_a, extra }) catch unreachable, try tensorF32(a, .{ 1, 0, 0, 0 }));
+        try testing.expect(p.refused == null);
+    }
+    reg.profiles = ps;
+    reg.profiles[0].name = "terminal";
+    var msg: [256]u8 = undefined;
+    const o = abl.resolve(&reg, try json(a, "{\"profile\":\"terminal\"}"), key, served_ok, &msg);
+    try testing.expect(o == .selected);
+}
+
+test "profile: only the direction lives in the registry allocator, parse trees and refusals leave nothing there" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tight: [16]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&tight);
+    const p = try abl.parseProfile(fba.allocator(), a, "p", manifest(",\"source\":{\"layer\":3}"), try tensorF32(a, .{ 1, 2, 3, 4 }));
+    try testing.expect(p.refused == null);
+    try testing.expectEqual(@as(usize, 16), fba.end_index);
+    var none: [0]u8 = undefined;
+    var empty = std.heap.FixedBufferAllocator.init(&none);
+    const zero = try abl.parseProfile(empty.allocator(), a, "z", manifest(""), try tensorF32(a, .{ 0, 0, 0, 0 }));
+    try testing.expect(zero.refused != null);
+    const bad_shape = try abl.parseProfile(empty.allocator(), a, "s", manifest(""), try safetensors(a, "direction", "F32", "[3]", &f32Bytes(.{ 1, 0, 0, 0 })));
+    try testing.expect(bad_shape.refused != null);
+}
+
+test "profile: an allocation failure fails the parse with OutOfMemory, never a refusal of valid input" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try tensorF32(a, .{ 1, 2, 3, 4 });
+    var small: [8]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&small);
+    try testing.expectError(error.OutOfMemory, abl.parseProfile(fba.allocator(), a, "p", manifest(""), t));
+    var failed_once = false;
+    for (0..64) |fail_at| {
+        var backing = std.heap.ArenaAllocator.init(testing.allocator);
+        defer backing.deinit();
+        var failing = std.testing.FailingAllocator.init(backing.allocator(), .{ .fail_index = fail_at });
+        if (abl.parseProfile(a, failing.allocator(), "p", manifest(""), t)) |p| {
+            try testing.expect(p.refused == null);
+        } else |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            failed_once = true;
+        }
+    }
+    try testing.expect(failed_once);
 }
