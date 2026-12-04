@@ -4,6 +4,24 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
+## v1.9.1-dev1 — Post-1.9.0 Hotfixes & Qwen4 Updates (2026-12-04)
+
+### Bug Fixes
+- Fixed `--memory-budget-gb` filling routed experts before reserving `--max-concurrent` slots (#418, #421 — thanks @nikolay-bratanov).
+- Fixed `sushibar` covering the clock on macOS 27 multi-display setups by falling back to `NSStatusItem` (#419, #426 — thanks @nikolay-bratanov).
+- Fixed Sushi Cooler refusing explicit `--ctx-size` above `serve_defaults.context` up to the model's window, e.g. `1048576` on DeepSeek-V4.1 (#420, #427 — thanks @nikolay-bratanov).
+- Fixed streamed Qwen3.8 looped reasoning (`--loop-depth >= 2`) crashing during warmup by guarding batched GDN decode (#424, #425 — thanks @theblackport and @seanryanjohnston).
+- Fixed `GenerationOutOfMemory` on long-context Sushi Cooler sessions by trimming Cooler `pool.free` across restore/reserve/write-through, borrowing QSA history zero-copy, and eagerly freeing slot GPU state (#428, #437 — thanks @balr0g).
+- Fixed `sushi convert stq` failing on tensors `> 2 GiB` on macOS by chunking `source.preadAll` at 1 GiB (#433, #434 — thanks @Cianidos).
+- Gated Web UI / API loop availability on Sushi Cooler eligibility and clarified STQ-only `loop/` packs in docs (#429, #432).
+- Fixed Qwen4 `tokenizer-compat/chat_template.jinja` fallback (#439).
+
+### Enhancements & Performance
+- Added mixed-precision `--k-rule`/`--recipe` and 3D/sharded `--hessians` to `sushi convert stq` (#422 — thanks @STRML).
+- Vectorized STQ encoder Metal search/PAIR1 kernels and trimmed host overhead (#431).
+- Qwen4 prefill & batched decode optimizations: pure-SIMD `gdn_pipelined` & `verifySharedHardware()` ungates, fused QSA indexer Q, fused batched KV quant append, and dynamic `blocks_shape[2]` in `qsa_nax` (`+74%` NAX `budget=4096` prefill) (#430, #436).
+- Added day-1 `qwen4_moe` support and `128|256` QSA Metal kernels (#438).
+
 ## v1.9.0 — Cooler-Native Looped Reasoning, 32-Row NAX Decode, STQ Tensor Quantizer & 5x Faster Test Suite (2026-12-03)
 
 - **Cooler-native Looped Reasoning (experimental) on DeepSeek-V4.1 & Qwen3.8-Flash-Next**: adds test-time recurrent depth across CLI, Web UI, and baked `loop/` pack weights with fused precompiled Metal kernels, LoopCD-Hidden contrastive decoding, prefix-cache key salting, DSpark/MTP speculative verify rollback, bit-exact `T=1` parity with Stock, and 0 late PSO / 0 PlanEscape across all 10 verified M5 Ultra A/B arms.
