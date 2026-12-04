@@ -370,7 +370,8 @@ pub fn loadDevicesJson(allocator: std.mem.Allocator, spec: []const u8) !DeviceMa
 
 // ── TCP Coordinator (SideChannel) ──────────────────────────────────────────
 
-fn monotonicMs() i64 {
+/// The clock every formation deadline is an instant on.
+pub fn monotonicMs() i64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
@@ -542,7 +543,14 @@ fn sleepCancelableMs(ms: i64, cancel: ?*const std.atomic.Value(bool)) !void {
     if (cancel) |flag| if (flag.load(.acquire)) return error.JacclCancelled;
 }
 
-/// Rank 0 calls `ready` once its listener is open and before it waits for any other rank, on the forming thread.
+/// `JacclCancelled` once the cancel is latched, `JacclCoordinatorTimeout` from `deadline_ms` on (0: no deadline).
+fn formationLive(deadline_ms: i64, cancel: ?*const std.atomic.Value(bool)) !void {
+    if (cancel) |flag| if (flag.load(.acquire)) return error.JacclCancelled;
+    if (deadline_ms > 0 and monotonicMs() >= deadline_ms) return error.JacclCoordinatorTimeout;
+}
+
+/// Rank 0 calls `ready` once its listener is open and before it waits for any other rank, on the forming
+/// thread, and never for a formation that is already cancelled or out of time.
 pub const Listening = struct {
     ctx: *anyopaque,
     ready: *const fn (ctx: *anyopaque) void,
@@ -553,7 +561,14 @@ pub const ConnectOptions = struct {
     max_wait_ms: i64 = DEFAULT_CONNECT_MAX_WAIT_MS,
     cancel: ?*const std.atomic.Value(bool) = null,
     listening: ?Listening = null,
+    /// `monotonicMs` instant the connect or accept ends at, taken as given in place of a `timeout_ms` window.
+    deadline_at_ms: ?i64 = null,
 };
+
+fn reportListening(opts: ConnectOptions, deadline_ms: i64) !void {
+    try formationLive(deadline_ms, opts.cancel);
+    if (opts.listening) |l| l.ready(l.ctx);
+}
 
 pub const TcpSideChannel = struct {
     allocator: std.mem.Allocator,
@@ -582,7 +597,8 @@ pub const TcpSideChannel = struct {
         const hp = try parseHostPort(allocator, coord_addr);
         defer allocator.free(hp.ip_z);
 
-        const deadline_ms: i64 = if (timeout_ms > 0) monotonicMs() + timeout_ms else 0;
+        const deadline_ms: i64 = opts.deadline_at_ms orelse if (timeout_ms > 0) monotonicMs() + timeout_ms else 0;
+        try formationLive(deadline_ms, opts.cancel);
         const sockets = try allocator.alloc(c_int, size - 1);
         @memset(sockets, -1);
         errdefer {
@@ -618,7 +634,7 @@ pub const TcpSideChannel = struct {
             if (c.listen(listen_sock, 16) != 0) {
                 return error.JacclTcpListenFailed;
             }
-            if (opts.listening) |l| l.ready(l.ctx);
+            try reportListening(opts, deadline_ms);
 
             for (0..size - 1) |_| {
                 const peer_sock = try acceptPeer(listen_sock, deadline_ms, opts.cancel);
@@ -644,8 +660,6 @@ pub const TcpSideChannel = struct {
             var wait_ms: i64 = @min(@max(@as(i64, 1), opts.initial_wait_ms), max_wait);
             // Retry across the full coordinator deadline window (aligned with rank 0's accept window).
             const connected_sock = while (true) {
-                if (opts.cancel) |flag| if (flag.load(.acquire)) return error.JacclCancelled;
-                if (deadline_ms > 0 and monotonicMs() >= deadline_ms) return error.JacclCoordinatorTimeout;
                 if (try connectOnce(&dst, deadline_ms, opts.cancel)) |s| break s;
                 if (deadline_ms > 0) {
                     const rem = deadline_ms - monotonicMs();
@@ -730,8 +744,7 @@ pub const TcpSideChannel = struct {
 
     /// Ends the formation window. An exchange that finished after a cancel or past the deadline formed nothing.
     fn endFormation(self: *TcpSideChannel) !void {
-        if (self.cancel) |flag| if (flag.load(.acquire)) return error.JacclCancelled;
-        if (self.form_deadline_ms > 0 and monotonicMs() >= self.form_deadline_ms) return error.JacclCoordinatorTimeout;
+        try formationLive(self.form_deadline_ms, self.cancel);
         self.form_deadline_ms = 0;
     }
 
@@ -840,8 +853,12 @@ pub const FailureState = struct {
 };
 
 pub const FormOptions = struct {
-    /// Budget for the whole formation: connect or accept, the destination exchange and the barriers.
+    /// Budget for the whole formation, counted from its start: connect or accept, the destination exchange
+    /// and the barriers.
     deadline_ms: i64 = DEFAULT_FORMATION_DEADLINE_MS,
+    /// `monotonicMs` instant the formation ends at, in place of `deadline_ms`: a caller that spent part of its
+    /// own budget before forming hands over what is left and no new window.
+    deadline_at_ms: ?i64 = null,
     /// Caller-owned, so another thread can `cancel()` the formation and later the group's waits.
     /// A cancel pending at entry refuses the formation; the group never frees it.
     failure: ?*FailureState = null,
@@ -861,16 +878,20 @@ const Formation = struct {
         const failure = opts.failure orelse try allocator.create(FailureState);
         if (opts.failure) |f| f.clearFailure() else failure.* = .{};
         // A follower retries often enough to meet a leader that starts listening late in a short budget.
-        const max_wait = std.math.clamp(@divTrunc(opts.deadline_ms, 32), 5, DEFAULT_CONNECT_MAX_WAIT_MS);
+        const now_ms = monotonicMs();
+        // Never 0 or less, which the waits read as no deadline at all.
+        const end_ms = @max(opts.deadline_at_ms orelse now_ms +| opts.deadline_ms, 1);
+        const max_wait = std.math.clamp(@divTrunc(end_ms - now_ms, 32), 5, DEFAULT_CONNECT_MAX_WAIT_MS);
         return .{
             .failure = failure,
             .owns_failure = opts.failure == null,
-            .deadline_ms = monotonicMs() + opts.deadline_ms,
+            .deadline_ms = end_ms,
             .connect = .{
                 .initial_wait_ms = @min(DEFAULT_CONNECT_INITIAL_WAIT_MS, max_wait),
                 .max_wait_ms = max_wait,
                 .cancel = &failure.cancelled,
                 .listening = opts.listening,
+                .deadline_at_ms = end_ms,
             },
         };
     }
@@ -880,8 +901,7 @@ const Formation = struct {
     }
 
     fn sideChannel(self: Formation, allocator: std.mem.Allocator, rank: usize, size: usize, coord_addr: []const u8) !TcpSideChannel {
-        const left_ms = @max(self.deadline_ms - monotonicMs(), 1);
-        var sc = try TcpSideChannel.initWithOptions(allocator, rank, size, coord_addr, left_ms, self.connect);
+        var sc = try TcpSideChannel.initWithOptions(allocator, rank, size, coord_addr, 0, self.connect);
         sc.form_deadline_ms = self.deadline_ms;
         return sc;
     }
@@ -2545,8 +2565,9 @@ pub const JacclGroup = struct {
         return initWithOptions(allocator, rank, world_size, ibv_devices_json, coord_addr, ordered_rs, .{ .deadline_ms = DEFAULT_COORD_DEADLINE_MS });
     }
 
-    /// Forms a group inside `opts.deadline_ms`, or fails with every socket, queue and buffer released.
-    /// `JacclCoordinatorTimeout` is the deadline, `JacclCancelled` a cancel through `opts.failure`.
+    /// Forms a group by `opts.deadline_at_ms`, else inside `opts.deadline_ms`, or fails with every socket,
+    /// queue and buffer released. `JacclCoordinatorTimeout` is the deadline, `JacclCancelled` a cancel
+    /// through `opts.failure`.
     pub fn initWithOptions(
         allocator: std.mem.Allocator,
         rank: u32,
@@ -4090,7 +4111,10 @@ test "jaccl: a formation ends at its deadline on either rank and leaves no socke
         const took_ms = monotonicMs() - t0;
         try t.expect(took_ms >= 50 and took_ms < 1500);
     }
-    try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 0, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 0 }));
+    // No budget, a negative one, an instant from before the clock started: each ends at once, none waits forever.
+    for ([_]FormOptions{ .{ .deadline_ms = 0 }, .{ .deadline_ms = std.math.minInt(i64) }, .{ .deadline_at_ms = 0 }, .{ .deadline_at_ms = -1 } }) |spent| {
+        try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 0, 2, test_two_rank_mesh, addr, true, spent));
+    }
     try t.expectEqual(fds, testOpenFds());
 
     // A follower that starts before its leader listens still gets many tries inside a switch budget.
@@ -4237,6 +4261,48 @@ test "jaccl: repeated connection setup and teardown releases every queue, region
     try std.testing.expectEqual(refused, release_failures.load(.monotonic));
 }
 
+/// A loopback port another socket already listens on, so a leader's bind to it fails.
+const TestTakenPort = struct {
+    sock: c_int,
+    addr: []u8,
+
+    fn open(allocator: std.mem.Allocator) !TestTakenPort {
+        const addr = try testLoopbackAddr(allocator);
+        errdefer allocator.free(addr);
+        const hp = try parseHostPort(allocator, addr);
+        defer allocator.free(hp.ip_z);
+        const sock = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+        if (sock < 0) return error.JacclTcpError;
+        errdefer _ = c.close(sock);
+        var sa: c.struct_sockaddr_in = std.mem.zeroes(c.struct_sockaddr_in);
+        sa.sin_len = @sizeOf(c.struct_sockaddr_in);
+        sa.sin_family = c.AF_INET;
+        sa.sin_addr.s_addr = std.mem.nativeToBig(u32, 0x7f000001);
+        sa.sin_port = std.mem.nativeToBig(u16, hp.port);
+        if (c.bind(sock, @ptrCast(&sa), @sizeOf(c.struct_sockaddr_in)) != 0) return error.JacclTcpBindFailed;
+        if (c.listen(sock, 1) != 0) return error.JacclTcpListenFailed;
+        return .{ .sock = sock, .addr = addr };
+    }
+
+    fn close(self: TestTakenPort, allocator: std.mem.Allocator) void {
+        _ = c.close(self.sock);
+        allocator.free(self.addr);
+    }
+};
+
+const TestListenCount = struct {
+    n: std.atomic.Value(u32) = .init(0),
+
+    fn ready(ctx: *anyopaque) void {
+        const self: *TestListenCount = @ptrCast(@alignCast(ctx));
+        _ = self.n.fetchAdd(1, .acq_rel);
+    }
+
+    fn hook(self: *TestListenCount) Listening {
+        return .{ .ctx = self, .ready = ready };
+    }
+};
+
 fn testIsNonBlocking(sock: c_int) bool {
     const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
     return std.c.fcntl(sock, std.c.F.GETFL) & nonblock != 0;
@@ -4336,8 +4402,8 @@ test "jaccl: rank 0 reports its listener before any follower connects, and a fai
     const Leader = struct {
         addr: []const u8,
         listening: std.atomic.Value(u32) = .init(0),
-        accepted_before_ready: bool = false,
         err: ?anyerror = null,
+        done: std.atomic.Value(bool) = .init(false),
 
         fn ready(ctx: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
@@ -4353,38 +4419,32 @@ test "jaccl: rank 0 reports its listener before any follower connects, and a fai
             self.form(std.heap.c_allocator, 10_000) catch |e| {
                 self.err = e;
             };
+            self.done.store(true, .release);
         }
     };
     var leader: Leader = .{ .addr = addr };
-    const thread = try std.Thread.spawn(.{}, Leader.run, .{&leader});
-    for (0..5000) |_| {
-        if (leader.listening.load(.acquire) != 0 or leader.err != null) break;
-        sleepMs(1);
+    {
+        const thread = try std.Thread.spawn(.{}, Leader.run, .{&leader});
+        defer thread.join();
+        for (0..5000) |_| {
+            if (leader.listening.load(.acquire) != 0 or leader.done.load(.acquire)) break;
+            sleepMs(1);
+        }
+        // The leader ended before it listened: its own error is the finding, not a follower's timeout.
+        if (leader.done.load(.acquire)) return leader.err orelse error.TestUnexpectedResult;
+        // A follower that starts only now connects on its first try: a refused try would cost the 5 s retry wait.
+        const t0 = monotonicMs();
+        var sc1 = try TcpSideChannel.initWithOptions(a, 1, 2, addr, 10_000, .{ .initial_wait_ms = 5_000, .max_wait_ms = 5_000 });
+        sc1.deinit();
+        try t.expect(monotonicMs() - t0 < 2_000);
     }
-    // A follower that starts only now connects on its first try: a refused try would cost the 5 s retry wait.
-    const t0 = monotonicMs();
-    var sc1 = try TcpSideChannel.initWithOptions(a, 1, 2, addr, 10_000, .{ .initial_wait_ms = 5_000, .max_wait_ms = 5_000 });
-    sc1.deinit();
-    thread.join();
-    try t.expect(monotonicMs() - t0 < 2_000);
     try t.expect(leader.err == null);
     try t.expectEqual(@as(u32, 1), leader.listening.load(.acquire));
 
     // Another process holds the port: the bind fails and the leader never claims to listen.
-    const taken = try testLoopbackAddr(a);
-    defer a.free(taken);
-    const hp = try parseHostPort(a, taken);
-    defer a.free(hp.ip_z);
-    const squatter = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
-    defer _ = c.close(squatter);
-    var sa: c.struct_sockaddr_in = std.mem.zeroes(c.struct_sockaddr_in);
-    sa.sin_len = @sizeOf(c.struct_sockaddr_in);
-    sa.sin_family = c.AF_INET;
-    sa.sin_addr.s_addr = std.mem.nativeToBig(u32, 0x7f000001);
-    sa.sin_port = std.mem.nativeToBig(u16, hp.port);
-    try t.expectEqual(@as(c_int, 0), c.bind(squatter, @ptrCast(&sa), @sizeOf(c.struct_sockaddr_in)));
-    try t.expectEqual(@as(c_int, 0), c.listen(squatter, 1));
-    var blocked: Leader = .{ .addr = taken };
+    const taken = try TestTakenPort.open(a);
+    defer taken.close(a);
+    var blocked: Leader = .{ .addr = taken.addr };
     try t.expectError(error.JacclTcpBindFailed, blocked.form(a, 200));
     try t.expectEqual(@as(u32, 0), blocked.listening.load(.acquire));
 
@@ -4395,6 +4455,69 @@ test "jaccl: rank 0 reports its listener before any follower connects, and a fai
     try t.expectEqual(@as(u32, 1), alone.listening.load(.acquire));
     try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 1, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 60, .listening = listening }));
     try t.expectEqual(@as(u32, 1), alone.listening.load(.acquire));
+}
+
+test "jaccl: a leader cancelled or out of time before it listens opens no listener and reports none" {
+    const t = std.testing;
+    const a = t.allocator;
+    const taken = try TestTakenPort.open(a);
+    defer taken.close(a);
+    var count: TestListenCount = .{};
+
+    // This port refuses a bind, so an attempt that got as far as its listener would answer with the bind error.
+    var cancelled: std.atomic.Value(bool) = .init(true);
+    try t.expectError(error.JacclCancelled, TcpSideChannel.initWithOptions(a, 0, 2, taken.addr, 10_000, .{ .cancel = &cancelled, .listening = count.hook() }));
+    try t.expectError(error.JacclCoordinatorTimeout, TcpSideChannel.initWithOptions(a, 0, 2, taken.addr, 10_000, .{ .deadline_at_ms = monotonicMs(), .listening = count.hook() }));
+    try t.expectError(error.JacclTcpBindFailed, TcpSideChannel.initWithOptions(a, 0, 2, taken.addr, 200, .{ .listening = count.hook() }));
+    try t.expectEqual(@as(u32, 0), count.n.load(.acquire));
+
+    // The listener is open and the cancel or the deadline lands before the report: still no report.
+    try t.expectError(error.JacclCancelled, reportListening(.{ .cancel = &cancelled, .listening = count.hook() }, monotonicMs() + 10_000));
+    cancelled.store(false, .release);
+    try t.expectError(error.JacclCoordinatorTimeout, reportListening(.{ .cancel = &cancelled, .listening = count.hook() }, monotonicMs()));
+    try t.expectEqual(@as(u32, 0), count.n.load(.acquire));
+    try reportListening(.{ .cancel = &cancelled, .listening = count.hook() }, monotonicMs() + 10_000);
+    try t.expectEqual(@as(u32, 1), count.n.load(.acquire));
+}
+
+test "jaccl: a formation given its end instant gets no new window after earlier work spent the budget" {
+    const t = std.testing;
+    const a = t.allocator;
+    const addr = try testLoopbackAddr(a);
+    defer a.free(addr);
+    const fds = testOpenFds();
+
+    // 400 of 600 ms went before the formation began: it gets the 200 ms left, not its default window.
+    var count: TestListenCount = .{};
+    const end_ms = monotonicMs() + 600;
+    sleepMs(400);
+    const t0 = monotonicMs();
+    try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 0, 2, test_two_rank_mesh, addr, true, .{ .deadline_at_ms = end_ms, .listening = count.hook() }));
+    try t.expect(monotonicMs() - t0 < 900);
+    try t.expectEqual(@as(u32, 1), count.n.load(.acquire));
+
+    // Nothing left at entry: either rank ends at once, and the leader never claims to listen.
+    for ([_]u32{ 0, 1 }) |rank| {
+        const t1 = monotonicMs();
+        try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, rank, 2, test_two_rank_mesh, addr, true, .{ .deadline_at_ms = t1, .listening = count.hook() }));
+        try t.expect(monotonicMs() - t1 < 900);
+    }
+    try t.expectEqual(@as(u32, 1), count.n.load(.acquire));
+    try t.expectEqual(fds, testOpenFds());
+
+    // The side channel takes the instant as given: its longer per-call timeout does not extend it.
+    const t2 = monotonicMs();
+    try t.expectError(error.JacclCoordinatorTimeout, TcpSideChannel.initWithOptions(a, 1, 2, addr, 60_000, .{
+        .initial_wait_ms = 1,
+        .max_wait_ms = 2,
+        .deadline_at_ms = t2 + 60,
+    }));
+    try t.expect(monotonicMs() - t2 < 1500);
+
+    // A short budget still gets many connect tries.
+    const brief = try Formation.begin(a, .{ .deadline_at_ms = monotonicMs() + 320 });
+    defer brief.abandon(a);
+    try t.expect(brief.connect.max_wait_ms <= 10);
 }
 
 test "jaccl: a formation that was cancelled or ran out is refused at its end" {
