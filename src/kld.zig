@@ -23,6 +23,7 @@ const hidden_capture = @import("hidden_capture.zig");
 const fp8_block = @import("fp8_block.zig");
 const offline = @import("arch/offline.zig");
 const arch_config = @import("arch/config.zig");
+const cooler_side = @import("cooler_side.zig");
 const fixture_mod = @import("kld_fixture.zig");
 const cli_error = @import("cli_error.zig");
 const testing = std.testing;
@@ -74,6 +75,8 @@ pub const Options = struct {
     batch_windows: u32 = 0,
     /// Layer-major: while this file exists the capture idles after its current batch.
     pause_file: []const u8 = "",
+    /// Offline encoder capture opts out of Sushi Cooler when MLX linear taps (`trunk.Grams`) are armed.
+    disable_cooler: bool = false,
 };
 
 pub const ArgError = error{
@@ -347,6 +350,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
         return error.LaunchFlagUnsupported;
     }
     load_settings.applyModelSettings(&self.config, model_settings_mod.overrideFor(allocator, io, opts.model_dir));
+    if (opts.disable_cooler) cooler_side.stamp(&self.config, false, true);
     var launch_buf: [384]u8 = undefined;
     if (load_settings.launchRefusalFor(&launch_buf, &self.config, if (opts.kv_quant_given) opts.kv_quant_config else null, opts.ctx_size, trunk.Trunk.mtp_head_kv_quant_flag, .offline)) |r| {
         log.err("{s}\n", .{r.line});
