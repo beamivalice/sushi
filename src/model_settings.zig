@@ -788,10 +788,9 @@ pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
     if (eql(u8, key, "preserve_thinking")) return if (fit.template_preserves_thinking) null else "This model's chat template has no preserve-thinking switch.";
     if (eql(u8, key, "yarn_factor")) return if (fit.reads_yarn) null else "This model's RoPE has no YaRN context extension.";
     if (eql(u8, key, "expert_cache_bias")) {
-        // The pick runs in the arch's router, on the rate-grouped (STQ) layers whose cache map the GPU holds.
+        // The pick runs in the arch's router on whichever streamed layouts `ExpertStreamTraits.cache_bias` declares.
         if (!fit.cache_bias) return "This model's router cannot favour the experts already in memory.";
         if (!fit.streams_experts) return "This model does not stream its experts from SSD.";
-        if (!fit.stq_experts) return "This pack has no STQ experts, so its router has no cached experts to favour.";
     }
     if (isLoopKey(key)) {
         if (!fit.supports_loop) return "This model does not support looped reasoning.";
@@ -1484,14 +1483,15 @@ test "model_settings: expert_cache_bias is a number from 0 to 2, anything else i
     );
 }
 
-test "model_settings: expert_cache_bias shows only for a pack whose router favours cached experts and whose STQ experts stream" {
+test "model_settings: expert_cache_bias shows only for a pack whose router favours cached experts and whose experts stream" {
     const t = std.testing;
     const dsv: Fit = .{ .arch = "prefetcher", .prefetch = true, .cache_bias = true, .streams_experts = true, .has_vision = true };
     try t.expect(applies("expert_cache_bias", .{ .arch = "hy_v4_flash", .cache_bias = true, .streams_experts = true, .has_vision = true }));
     try t.expect(applies("expert_cache_bias", dsv));
-    var not_stq = dsv;
-    not_stq.stq_experts = false;
-    try t.expectEqualStrings("This pack has no STQ experts, so its router has no cached experts to favour.", unavailable("expert_cache_bias", not_stq).?);
+    var bf16_qwen = Fit{ .arch = "qwen4_moe", .cache_bias = true, .stq_experts = false, .streams_experts = true, .has_vision = true };
+    try t.expect(applies("expert_cache_bias", bf16_qwen));
+    bf16_qwen.streams_experts = false;
+    try t.expectEqualStrings("This model does not stream its experts from SSD.", unavailable("expert_cache_bias", bf16_qwen).?);
     var resident = dsv;
     resident.streams_experts = false;
     try t.expectEqualStrings("This model does not stream its experts from SSD.", unavailable("expert_cache_bias", resident).?);

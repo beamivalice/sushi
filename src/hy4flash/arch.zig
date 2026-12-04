@@ -438,7 +438,8 @@ pub fn ownsModuleDecodeState(xfm: Model) bool {
 }
 
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
-    return .{ .prefetch = true, .stq_experts = config.expert_layout == .exl3_k4, .tile_major = config.expert_layout == .exl3_k4, .cache_bias = true };
+    const stq = config.expert_layout == .exl3_k4;
+    return .{ .prefetch = true, .stq_experts = stq, .tile_major = stq, .cache_bias = stq };
 }
 
 pub const memory_bill = struct {

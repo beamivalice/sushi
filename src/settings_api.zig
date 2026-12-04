@@ -3328,3 +3328,95 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
         }
     }
 }
+
+test "settings api: unloaded and loaded BF16 cache-bias packs expose and save expert_cache_bias" {
+    if (@import("arch/registry.zig").ofModelType("qwen4_moe") == null) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "config.json",
+        .data =
+        \\{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":4,"full_attention_interval":4,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"max_position_embeddings":262144}}
+        ,
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const model_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var stub_row: ModelRow = .{ .id = "Qwen4-35B-A3B", .path = model_path, .state = "unloaded", .bytes = 10 };
+    stub_row.fit.arch = "qwen4_moe";
+    readPackFacts(io, a, &stub_row, .{});
+    try testing.expect(stub_row.fit.streams_experts);
+    try testing.expect(stub_row.fit.cache_bias);
+    try testing.expect(!stub_row.fit.stq_experts);
+    try testing.expect(model_settings.applies("expert_cache_bias", stub_row.fit));
+
+    var loaded_cfg = model_mod.ModelConfig{
+        .model_type = "qwen4_moe",
+        .expert_layout = .bf16_fused,
+        .num_hidden_layers = 4,
+        .hidden_size = 2048,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+    };
+    const loaded_fit = arch_flags.settingsFit(&loaded_cfg);
+    try testing.expect(loaded_fit.streams_experts);
+    try testing.expect(loaded_fit.cache_bias);
+    try testing.expect(!loaded_fit.stq_experts);
+    try testing.expect(model_settings.applies("expert_cache_bias", loaded_fit));
+
+    var file = try model_settings.parse(a, "{}");
+    defer file.deinit();
+    const locks: model_settings.LaunchLocks = .{};
+    const rows = [_]ModelRow{
+        stub_row,
+        .{ .id = "Qwen4-35B-A3B-loaded", .path = model_path, .state = "ready", .bytes = 10, .fit = loaded_fit, .loaded = loadedWith(&loaded_cfg) },
+    };
+    const body = try render(a, "/h/s.json", &file, &rows, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
+    defer a.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    for (parsed.value.object.get("models").?.array.items) |entry| {
+        const obj = entry.object;
+        var has_bias = false;
+        for (obj.get("keys").?.array.items) |k| if (std.mem.eql(u8, k.string, "expert_cache_bias")) {
+            has_bias = true;
+        };
+        try testing.expect(has_bias);
+        if (obj.get("limits")) |lims| try testing.expect(lims.object.get("expert_cache_bias") == null);
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const plan = parseRequest(arena, "{\"model\":\"Qwen4-35B-A3B\",\"set\":{\"expert_cache_bias\":0.25}}").ok;
+    const spath = try std.fmt.allocPrint(a, "{s}/model-settings.json", .{model_path});
+    defer a.free(spath);
+    var host: TestHost = .{ .io = io, .path = spath };
+    try testing.expect((try save(&host, arena, io, spath, plan, model_path, stub_row.fit)) == .saved);
+    try testing.expect((try save(&host, arena, io, spath, plan, model_path, loaded_fit)) == .saved);
+
+    // Non-STQ packs on archs whose non-STQ router does not bias picks (e.g. hy_v4_flash BF16, deepseek_v41 MXFP4)
+    // remain disabled in `/v1/settings` and refused on save.
+    if (@import("arch/registry.zig").ofModelType("hy_v4_flash") != null) {
+        var hy_tmp = testing.tmpDir(.{});
+        defer hy_tmp.cleanup();
+        try hy_tmp.dir.writeFile(io, .{
+            .sub_path = "config.json",
+            .data =
+            \\{"model_type":"hy_v4_flash","hidden_size":2048,"num_hidden_layers":4,"num_experts":64,"num_experts_per_tok":8,"moe_intermediate_size":512}
+            ,
+        });
+        var hy_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const hy_path = hy_buf[0..try hy_tmp.dir.realPath(io, &hy_buf)];
+        var hy_stub: ModelRow = .{ .id = "Hy4-BF16", .path = hy_path, .state = "unloaded", .bytes = 10 };
+        hy_stub.fit.arch = "hy_v4_flash";
+        readPackFacts(io, a, &hy_stub, .{});
+        try testing.expect(!hy_stub.fit.cache_bias);
+        try testing.expect(!model_settings.applies("expert_cache_bias", hy_stub.fit));
+        const hy_plan = parseRequest(arena, "{\"model\":\"Hy4-BF16\",\"set\":{\"expert_cache_bias\":0.25}}").ok;
+        try testing.expect((try save(&host, arena, io, spath, hy_plan, hy_path, hy_stub.fit)) == .refused);
+    }
+}
