@@ -166,6 +166,64 @@ fn expertBf16GateUpFcFilter(targs: []const custom.RuntimeTarg) bool {
         isPow2Range(lpr, 1, 32) and sgs >= 1 and sgs <= 32;
 }
 
+fn expertBf16ResGateUpFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const topk = findIntTarg(targs, "TOPK") orelse return false;
+    const ndim = findIntTarg(targs, "NDIM") orelse return false;
+    const kdim = findIntTarg(targs, "KDIM") orelse return false;
+    const sgs = findIntTarg(targs, "SGS") orelse return false;
+    const gs4 = findIntTarg(targs, "GSTRIDE_4") orelse return false;
+    const us4 = findIntTarg(targs, "USTRIDE_4") orelse return false;
+    const experts = findIntTarg(targs, "EXPERTS") orelse return false;
+    return topk >= 1 and ndim >= 1 and kdim >= 8 and @rem(kdim, 4) == 0 and
+        sgs >= 1 and sgs <= 32 and gs4 >= 1 and us4 >= 1 and experts >= 1 and experts < (1 << 22);
+}
+
+fn expertBf16DownRedRegFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const topk = findIntTarg(targs, "TOPK") orelse return false;
+    const ndim = findIntTarg(targs, "NDIM") orelse return false;
+    const kdim = findIntTarg(targs, "KDIM") orelse return false;
+    const sgs = findIntTarg(targs, "SGS") orelse return false;
+    const ssg = findIntTarg(targs, "SSG") orelse return false;
+    const ds4 = findIntTarg(targs, "DSTRIDE_4") orelse return false;
+    const experts = findIntTarg(targs, "EXPERTS") orelse return false;
+    return topk >= 1 and topk <= 32 and ndim >= 1 and kdim >= 8 and @rem(kdim, 4) == 0 and
+        sgs >= 1 and sgs <= 32 and ssg >= 1 and ssg <= 32 and (ssg == 1 or sgs == ssg) and
+        ds4 >= 1 and experts >= 0 and experts < (1 << 22);
+}
+
+fn expertBf16RoutePackFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const experts = findIntTarg(targs, "EXPERTS") orelse return false;
+    return experts >= 1 and experts < (1 << 22);
+}
+
+fn expertBf16ResGateUpGroupedFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const topk = findIntTarg(targs, "TOPK") orelse return false;
+    const ndim = findIntTarg(targs, "NDIM") orelse return false;
+    const kdim = findIntTarg(targs, "KDIM") orelse return false;
+    const sgs = findIntTarg(targs, "SGS") orelse return false;
+    const gs4 = findIntTarg(targs, "GSTRIDE_4") orelse return false;
+    const us4 = findIntTarg(targs, "USTRIDE_4") orelse return false;
+    const experts = findIntTarg(targs, "EXPERTS") orelse return false;
+    return topk >= 1 and ndim >= 1 and kdim >= 8 and @rem(kdim, 4) == 0 and
+        sgs >= 1 and sgs <= 32 and gs4 >= 1 and us4 >= 1 and experts >= 1 and experts < (1 << 22);
+}
+
+fn expertBf16ResDownGroupedFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const ndim = findIntTarg(targs, "NDIM") orelse return false;
+    const kdim = findIntTarg(targs, "KDIM") orelse return false;
+    const sgs = findIntTarg(targs, "SGS") orelse return false;
+    const ds4 = findIntTarg(targs, "DSTRIDE_4") orelse return false;
+    const experts = findIntTarg(targs, "EXPERTS") orelse return false;
+    return ndim >= 1 and kdim >= 8 and @rem(kdim, 4) == 0 and
+        sgs >= 1 and sgs <= 32 and ds4 >= 1 and experts >= 1 and experts < (1 << 22);
+}
+
+fn expertBf16WeightedSumFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const topk = findIntTarg(targs, "TOPK") orelse return false;
+    const ndim = findIntTarg(targs, "NDIM") orelse return false;
+    return topk >= 1 and ndim >= 8 and @rem(ndim, 4) == 0;
+}
+
 fn expertBf16DownRedFcFilter(targs: []const custom.RuntimeTarg) bool {
     const topk = findIntTarg(targs, "TOPK") orelse return false;
     const ndim = findIntTarg(targs, "NDIM") orelse return false;
@@ -1087,7 +1145,7 @@ const static_specs = [_]KernelSpec{
         .fc_filter = qmvRowsFcFilter,
     },
 
-    // ── src/expert_bf16_kernels.zig (2 kernels) ──
+    // ── src/expert_bf16_kernels.zig (8 kernels) ──
     .{
         .name = "sushi_expert_bf16_gateup_swiglu",
         .source = expert_bf16.GATEUP_SOURCE,
@@ -1129,6 +1187,123 @@ const static_specs = [_]KernelSpec{
             .{ .name = "STAGE", .kind = .fc_int, .ints = &.{ 0, 1 } },
         },
         .fc_filter = expertBf16DownRedFcFilter,
+    },
+    .{
+        .name = "sushi_expert_bf16_res_gateup_swiglu",
+        .source = expert_bf16.RES_GATEUP_SOURCE,
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "gate", .ty = par("T") },
+            .{ .name = "up", .ty = par("T") },
+            .{ .name = "inds", .ty = fix(.uint32), .allow_i32_as_u32 = true },
+        },
+        .outputs = &.{.{ .name = "h", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "TOPK", .kind = .fc_int },
+            .{ .name = "NDIM", .kind = .fc_int },
+            .{ .name = "KDIM", .kind = .fc_int },
+            .{ .name = "SGS", .kind = .fc_int },
+            .{ .name = "GSTRIDE_4", .kind = .fc_int },
+            .{ .name = "USTRIDE_4", .kind = .fc_int },
+            .{ .name = "EXPERTS", .kind = .fc_int },
+        },
+        .fc_filter = expertBf16ResGateUpFcFilter,
+    },
+    .{
+        .name = "sushi_expert_bf16_down_reduce_reg",
+        .source = expert_bf16.DOWNRED_REG_SOURCE,
+        .inputs = &.{
+            .{ .name = "h", .ty = par("T") },
+            .{ .name = "down", .ty = par("T") },
+            .{ .name = "slots", .ty = fix(.uint32), .allow_i32_as_u32 = true },
+            .{ .name = "weights", .ty = par("WT") },
+        },
+        .outputs = &.{.{ .name = "y", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "TOPK", .kind = .fc_int },
+            .{ .name = "NDIM", .kind = .fc_int },
+            .{ .name = "KDIM", .kind = .fc_int },
+            .{ .name = "SGS", .kind = .fc_int },
+            .{ .name = "SSG", .kind = .fc_int },
+            .{ .name = "DSTRIDE_4", .kind = .fc_int },
+            .{ .name = "EXPERTS", .kind = .fc_int },
+            .{ .name = "WT", .kind = .io_dtype, .dtypes = &.{ .bfloat16, .float32 } },
+        },
+        .fc_filter = expertBf16DownRedRegFcFilter,
+    },
+    .{
+        .name = "sushi_expert_bf16_route_pack",
+        .source = expert_bf16.ROUTE_PACK_SOURCE,
+        .inputs = &.{
+            .{ .name = "inds", .ty = fix(.uint32), .allow_i32_as_u32 = true },
+            .{ .name = "M_size", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "chunks", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "EXPERTS", .kind = .fc_int },
+        },
+        .fc_filter = expertBf16RoutePackFcFilter,
+    },
+    .{
+        .name = "sushi_expert_bf16_res_gateup_grouped",
+        .source = expert_bf16.RES_GATEUP_GROUPED_SOURCE,
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "gate", .ty = par("T") },
+            .{ .name = "up", .ty = par("T") },
+            .{ .name = "chunks", .ty = fix(.uint32) },
+        },
+        .outputs = &.{.{ .name = "h", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "TOPK", .kind = .fc_int },
+            .{ .name = "NDIM", .kind = .fc_int },
+            .{ .name = "KDIM", .kind = .fc_int },
+            .{ .name = "SGS", .kind = .fc_int },
+            .{ .name = "GSTRIDE_4", .kind = .fc_int },
+            .{ .name = "USTRIDE_4", .kind = .fc_int },
+            .{ .name = "EXPERTS", .kind = .fc_int },
+        },
+        .fc_filter = expertBf16ResGateUpGroupedFcFilter,
+    },
+    .{
+        .name = "sushi_expert_bf16_res_down_grouped",
+        .source = expert_bf16.RES_DOWN_GROUPED_SOURCE,
+        .inputs = &.{
+            .{ .name = "h", .ty = par("T") },
+            .{ .name = "down", .ty = par("T") },
+            .{ .name = "chunks", .ty = fix(.uint32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "NDIM", .kind = .fc_int },
+            .{ .name = "KDIM", .kind = .fc_int },
+            .{ .name = "SGS", .kind = .fc_int },
+            .{ .name = "DSTRIDE_4", .kind = .fc_int },
+            .{ .name = "EXPERTS", .kind = .fc_int },
+        },
+        .fc_filter = expertBf16ResDownGroupedFcFilter,
+    },
+    .{
+        .name = "sushi_expert_bf16_weighted_sum",
+        .source = expert_bf16.WEIGHTED_SUM_SOURCE,
+        .inputs = &.{
+            .{ .name = "down_tmp", .ty = par("T") },
+            .{ .name = "weights", .ty = par("WT") },
+        },
+        .outputs = &.{.{ .name = "y", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "TOPK", .kind = .fc_int },
+            .{ .name = "NDIM", .kind = .fc_int },
+            .{ .name = "WT", .kind = .io_dtype, .dtypes = &.{ .bfloat16, .float32 } },
+        },
+        .fc_filter = expertBf16WeightedSumFcFilter,
     },
 
     // ── src/fp8_block.zig (8 kernels, 2 NAX) ──

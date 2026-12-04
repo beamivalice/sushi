@@ -176,6 +176,12 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   the composed chain). A 16-lane variant with f32 scores passes the bar but is slower at every width on MiMo; parked.
 - 3-bit is a BYTE TRIPLE (`sushi_qpack`). MoE PREFILL uses `_gather_sort`.
 - The grouped-expert NAX tile at verify widths is a measured LOSS (parked upstream).
+- **Dense BF16 MoE (`src/expert_bf16_kernels.zig`, `src/trunk_moe.zig`, `src/moe_stream_compute.zig`):**
+  - Resident BF16 decode/verify (`rows = 1..16`, `silu` SwiGLU, zero-copy transposed `[E, in, out]` banks with `strides[1] == 1`) runs `residentMoeFused` via `moeDecodeResidentBf16` (`self.expert_bf16_kernels`, `switch_*_s.ctx == null`):
+    - `rows * topk < 40` (`rows = 1..4` at `K=8`, `rows = 1..3` at `K=10`): 2-dispatch direct path (`sushi_expert_bf16_res_gateup_swiglu` + `sushi_expert_bf16_down_reduce_reg`, 32-lane `vec<bfloat, 4>` coalesced loads with scalar FP32 accumulators; `SSG` splits top-k experts across simdgroups at `rows <= 2` and runs zero-barrier `SSG = 1` at `rows >= 3`).
+    - `rows * topk >= 40` (`rows = 5..16` at `K=8`, `rows = 4..16` at `K=10`): 4-dispatch GPU worklist path (`sushi_expert_bf16_route_pack` sorts `M <= 512` `(expert, slot)` pairs into max-4-token uniform chunks -> `sushi_expert_bf16_res_gateup_grouped` -> `sushi_expert_bf16_res_down_grouped` -> `sushi_expert_bf16_weighted_sum`) to share loaded expert weights across duplicate expert hits without per-TG straggler loops.
+  - Streamed BF16 (`src/moe_stream_compute.zig`): `DOWN_KERNEL_MIN_ROWS = 1` engages `downReduceStreamed` (`sushi_expert_bf16_down_reduce_reg` on contiguous `[U, H, I]` slabs with native `.bfloat16`/`.float32` weights, removing the `mlx_astype` dispatch and `rows = 1` `gather_mm` fallback; host-validated slots compile with `EXPERTS = 0` so normal `layer.slabs[1]` and overflow `union_slabs[1]` share one Cooler PSO).
+  - All BF16 MoE kernels are precompiled in `src/tensor/metallib_shared.zig` using `fc_int` function constants (0 late Cooler pipelines across NAX and non-NAX).
 - EXL3 expert kernels: [engine-exl3-experts](engine-exl3-experts.md).
 
 ## Prefill kernels
