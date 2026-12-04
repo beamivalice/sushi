@@ -762,13 +762,13 @@ pub fn flushResident(entry: *model_registry.LoadedModel, why: []const u8) void {
 }
 
 const known_hooks = [_][]const u8{
-    "facts",              "batches",              "rowCap",                "row_cap_override",          "max_concurrent_slots", "modelBatches",     "padsBatch",                "batchArm",
-    "readyToBatch",       "coolerRows",           "sampleJoinedRows",      "observeBatchedTick",        "batchedForward",       "rowsForward",      "plannerObservesPlainRows", "tickClass",
-    "mtpGroupable",       "initRequest",          "checkKvQuant",          "coldLoadBill",              "modelStateBytes",      "parkedStateBytes", "releaseParked",            "commitsAtCull",
-    "prepareCommit",      "publishLive",          "commitOwn",             "cancelledNeedsCheckpoints", "handoffHistory",       "mtpHeadCommit",    "restoreTarget",            "restoreEnd",
-    "writeThrough",       "nativeDflashArmed",    "thoughtGrid",           "armThoughtPoint",           "afterSpecBlock",       "endRequest",       "resetForRetry",            "flushResident",
-    "logCheckpointsKept", "prepare_commit_label", "cancelled_entry_label", "rows_company_min",          "joined_rows_min",      "parkState",        "parkedBesideLive",         "restorePause",
-    "restoreResume",      "allowsHostedNarrow",
+    "facts",              "batches",              "rowCap",                          "row_cap_override",          "max_concurrent_slots", "modelBatches",     "padsBatch",                "batchArm",
+    "readyToBatch",       "coolerRows",           "sampleJoinedRows",                "observeBatchedTick",        "batchedForward",       "rowsForward",      "plannerObservesPlainRows", "tickClass",
+    "mtpGroupable",       "initRequest",          "checkKvQuant",                    "coldLoadBill",              "modelStateBytes",      "parkedStateBytes", "releaseParked",            "commitsAtCull",
+    "prepareCommit",      "publishLive",          "commitOwn",                       "cancelledNeedsCheckpoints", "handoffHistory",       "mtpHeadCommit",    "restoreTarget",            "restoreEnd",
+    "writeThrough",       "nativeDflashArmed",    "thoughtGrid",                     "armThoughtPoint",           "afterSpecBlock",       "endRequest",       "resetForRetry",            "flushResident",
+    "logCheckpointsKept", "prepare_commit_label", "cancelled_entry_label",           "rows_company_min",          "joined_rows_min",      "parkState",        "parkedBesideLive",         "restorePause",
+    "restoreResume",      "allowsHostedNarrow",   "single_request_streamed_one_row",
 };
 
 fn isHook(comptime name: []const u8) bool {
