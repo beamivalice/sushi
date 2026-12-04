@@ -240,13 +240,43 @@ else
 fi
 
 if [ "$STQ_V2" = true ]; then
-    SUSHI_VERSION=$("$SUSHI_BIN" --version 2>/dev/null) || SUSHI_VERSION=""
-    if ! [[ "$SUSHI_VERSION" =~ ^sushi[[:blank:]]+([0-9]+)\.([0-9]+)\.([0-9]+) ]] ||
-        ! (( BASH_REMATCH[1] > 1 || (BASH_REMATCH[1] == 1 &&
-            (BASH_REMATCH[2] > 5 || (BASH_REMATCH[2] == 5 && BASH_REMATCH[3] >= 1))) )); then
-        echo "❌ 2.75bpw v2.0 需要 Sushi 1.5.1 或更新版本。请选择兼容的内核（本机可用 --local）。" >&2
-        exit 1
+    min_minor=5
+    min_patch=1
+else
+    min_minor=7
+    min_patch=0
+fi
+supports_pack_version() {
+    local version=$1 minor=$2 patch=$3
+    [[ "$version" =~ ^sushi[[:blank:]]+([0-9]+)\.([0-9]+)\.([0-9]+)(-?) ]] || return 1
+    if (( BASH_REMATCH[1] != 1 )); then
+        (( BASH_REMATCH[1] > 1 ))
+    elif (( BASH_REMATCH[2] != minor )); then
+        (( BASH_REMATCH[2] > minor ))
+    elif (( BASH_REMATCH[3] != patch )); then
+        (( BASH_REMATCH[3] > patch ))
+    else
+        [[ -z "${BASH_REMATCH[4]}" ]]
     fi
+}
+SUSHI_VERSION=$("$SUSHI_BIN" --version 2>/dev/null) || SUSHI_VERSION=""
+if ! supports_pack_version "$SUSHI_VERSION" "$min_minor" "$min_patch"; then
+    echo "❌ $MODEL_LABEL 需要 Sushi 1.$min_minor.$min_patch 或更新版本。请使用兼容的内核（本机可用 --local）。" >&2
+    exit 1
+fi
+
+SUSHI_HELP=$("$SUSHI_BIN" serve --help) || exit 1
+if [[ "$SUSHI_HELP" == *"--prefill-chunk-max "* ]]; then
+    PREFILL_FLAG=--prefill-chunk-max
+elif [[ "$SUSHI_HELP" == *"--prefill-chunk "* ]]; then
+    PREFILL_FLAG=--prefill-chunk
+else
+    echo "❌ 当前内核无法设置 prefill chunk，请使用 --local。" >&2
+    exit 1
+fi
+if (( ${#CVECTOR_FLAG[@]} )) && [[ "$SUSHI_HELP" != *"--control-vector "* ]]; then
+    echo "❌ 所选模型需要 --control-vector，请使用支持该参数的本地内核（--local）。" >&2
+    exit 1
 fi
 
 # 3. 检查并按需设置 macOS 显存上限 (wired_limit_mb)
@@ -291,14 +321,14 @@ if [ "$THERMAL_MODE" = "cool" ]; then
     echo "❄️ 温控模式: 低温护机已激活 (MTP深度限3, Prefill上限2048, 关闭GPU空闲保温)"
     THERMAL_FLAGS+=(
         --mtp-max-depth 3
-        --prefill-chunk-max 2048
+        "$PREFILL_FLAG" 2048
         --gpu-warm-secs 0
     )
 else
     echo "🔥 运行模式: 极致性能已激活 (全频调度, 深度投机)"
     RUN_CMD=(taskpolicy -a "$SUSHI_BIN" serve)
     THERMAL_FLAGS+=(
-        --prefill-chunk-max 2048
+        "$PREFILL_FLAG" 2048
     )
 fi
 
