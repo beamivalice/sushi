@@ -167,8 +167,8 @@ pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuan
     return null;
 }
 
-/// Stamps `config.loop.baked_available` by probing `<model_dir>/loop/` ONLY when `arch_flags.supportsLoop(config)` is true.
-/// Non-loop architectures never touch the filesystem.
+/// Stamps `config.loop.baked_available` by probing `<model_dir>/loop/` ONLY when `arch_flags.supportsLoop(config)` is true
+/// (loop-capable architecture running on Sushi Cooler). Non-loop arches and legacy MLX packs never touch the filesystem.
 pub fn stampLoopAvailability(io: std.Io, config: *ModelConfig, model_dir: []const u8) void {
     config.loop.baked_available = if (arch_flags.supportsLoop(config))
         loop_spec.hasBakedAdapter(io, model_dir)
@@ -993,5 +993,60 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
         try testing.expectEqual(model_mod.LoopConfig.Source.flag, ds.loop.source);
         var buf: [384]u8 = undefined;
         try testing.expect(launchRefusal(&buf, &ds, null, 0, false) == null);
+    }
+
+    // Qwen3.8-Flash-Next: Cooler-only (STQ packs and BF16 checkpoints support loop; affine-EXL3 packs and MLX opt-outs do not).
+    if (@import("../arch/registry.zig").ofModelType("qwen4_exp") != null) {
+        var qtmp = testing.tmpDir(.{});
+        defer qtmp.cleanup();
+        try qtmp.dir.createDirPath(io, "loop");
+        try qtmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{}" });
+        var qroot_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const qroot = qroot_buf[0..try qtmp.dir.realPath(io, &qroot_buf)];
+
+        // Affine-EXL3 pack (`codebook: .mcg`) runs on legacy MLX: never probes `loop/`, ignores saved `loop: true`, refuses `--loop`.
+        var affine_exl3 = ModelConfig{
+            .model_type = "qwen4_exp",
+            .quant_bits = 8,
+            .expert_layout = .exl3_k4,
+            .expert_quant_codebook = .mcg,
+        };
+        try testing.expect(!arch_flags.supportsLoop(&affine_exl3));
+        stampLoopAvailability(io, &affine_exl3, qroot);
+        try testing.expect(!affine_exl3.loop.baked_available);
+
+        server_state.loop_flag = .{};
+        applyModelSettings(&affine_exl3, .{ .loop = true, .loop_depth = 2 });
+        try testing.expect(!affine_exl3.loop.spec.isRequested());
+        const ignored = arch_flags.settingsLoopIgnoredLine(&affine_exl3) orelse return error.TestExpectedIgnoredLine;
+        try testing.expect(std.mem.indexOf(u8, ignored, "Sushi Cooler") != null);
+
+        server_state.loop_flag = .{ .enabled = true, .loop_flag_given = true };
+        var buf: [384]u8 = undefined;
+        const ref = launchRefusal(&buf, &affine_exl3, null, 0, false) orelse return error.TestExpectedRefusal;
+        try testing.expectEqual(error.LaunchFlagUnsupported, ref.err);
+        try testing.expect(std.mem.indexOf(u8, ref.line, "Sushi Cooler") != null);
+
+        // STQ pack supports Cooler + loop when Cooler is on, and disables loop when opted out via `qwen_cooler: false`.
+        server_state.loop_flag = .{};
+        var stq = ModelConfig{
+            .model_type = "qwen4_exp",
+            .expert_layout = .exl3_k4,
+            .expert_quant_codebook = .spec1,
+            .cooler = .{ .for_test = true },
+        };
+        try testing.expect(arch_flags.supportsLoop(&stq));
+        stampLoopAvailability(io, &stq, qroot);
+        try testing.expect(stq.loop.baked_available);
+        applyModelSettings(&stq, .{ .loop = true, .loop_depth = 2 });
+        try testing.expect(stq.loop.spec.isRequested());
+        try testing.expect(arch_flags.settingsLoopIgnoredLine(&stq) == null);
+
+        applyModelSettings(&stq, .{ .qwen_cooler = false, .loop = true, .loop_depth = 2 });
+        try testing.expect(!arch_flags.supportsLoop(&stq));
+        try testing.expect(!stq.loop.spec.isRequested());
+        stampLoopAvailability(io, &stq, qroot);
+        try testing.expect(!stq.loop.baked_available);
+        try testing.expect(arch_flags.settingsLoopIgnoredLine(&stq) != null);
     }
 }

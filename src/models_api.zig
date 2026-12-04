@@ -627,17 +627,19 @@ fn renderModelSnapshot(
                 streaming_precheck and s.streaming_index_complete,
             );
             var streaming_buf: [128]u8 = undefined;
-            const stub_budgets: struct { mem_tenths: u32 = 0, ssd_gb: u32 = 0 } = if (streaming_candidate) blk: {
-                if (shared_settings) |settings| {
-                    const o = settings.lookup(s.path);
-                    break :blk .{ .mem_tenths = o.memory_budget_gb orelse 0, .ssd_gb = o.ssd_budget_gb orelse 0 };
-                }
+            const effective_arch = if (s.arch_hint.len > 0) s.arch_hint else sm.modelType();
+            const stub_override: model_settings.Override = if (shared_settings) |settings|
+                settings.lookup(s.path)
+            else if (streaming_candidate or arch_flags.archDeclaresLoop(effective_arch)) blk: {
                 var path_buf: [std.fs.max_path_bytes]u8 = undefined;
                 var settings = model_settings.load(allocator, io, model_settings.defaultPath(&path_buf));
                 defer settings.deinit();
-                const o = settings.lookup(s.path);
-                break :blk .{ .mem_tenths = o.memory_budget_gb orelse 0, .ssd_gb = o.ssd_budget_gb orelse 0 };
+                break :blk settings.lookup(s.path);
             } else .{};
+            const stub_budgets: struct { mem_tenths: u32 = 0, ssd_gb: u32 = 0 } = if (streaming_candidate)
+                .{ .mem_tenths = stub_override.memory_budget_gb orelse 0, .ssd_gb = stub_override.ssd_budget_gb orelse 0 }
+            else
+                .{};
             const streaming_part = streamingRowPartWith(&streaming_buf, streaming_candidate, streaming_required, stub_budgets.mem_tenths, stub_budgets.ssd_gb);
 
             const strip_vision = streaming_required and !(arch_config.factsOfType(s.arch_hint) orelse arch_config.Facts{}).vision_on_streamed;
@@ -718,7 +720,7 @@ fn renderModelSnapshot(
             } else &[_]u8{};
             defer if (dims_part.len > 0) allocator.free(dims_part);
 
-            const stub_loop_json = try loopPropsJson(allocator, stubLoopProps(io, if (s.arch_hint.len > 0) s.arch_hint else sm.modelType(), s.path));
+            const stub_loop_json = try loopPropsJson(allocator, stubLoopPropsFor(io, effective_arch, &sm, stub_override, s.path));
             defer allocator.free(stub_loop_json);
 
             return std.fmt.allocPrint(allocator,
@@ -1321,10 +1323,44 @@ pub const LoopProps = struct {
     source: model_mod.LoopConfig.Source = .default,
 };
 
+/// Builds a lightweight `ModelConfig` probe from `StubMeta` and per-model settings for unloaded-stub
+/// capability checks (`/v1/models` `meta.loop` and `/v1/settings` `stubFitFrom`) so Cooler format gaps,
+/// launch opt-outs, and saved `*_cooler: false` settings gate features identically before and after load.
+pub fn stubProbeConfig(arch: []const u8, sm: *const model_discovery.StubMeta, override: model_settings.Override) model_mod.ModelConfig {
+    var cfg = model_mod.ModelConfig{
+        .model_type = arch,
+        .quant_bits = sm.quant_bits,
+    };
+    if (sm.quantized_experts) {
+        cfg.expert_layout = .exl3_k4;
+        cfg.expert_quant_codebook = sm.expert_quant_codebook;
+    } else if (arch_config.factsOfType(arch)) |f| {
+        if (f.expert_source == .mxfp4_w123) {
+            cfg.expert_layout = .mxfp4_w123;
+        } else if (!sm.found) {
+            // Missing or unreadable config.json: fail closed for format-gated Cooler archs (e.g. qwen4_exp).
+            cfg.expert_layout = .quantized_split;
+        }
+    } else if (!sm.found) {
+        cfg.expert_layout = .quantized_split;
+    }
+    if (sm.trunk_quant_codebook) |cb| {
+        cfg.trunk_quant = .{ .codebook = cb };
+        cfg.trunk_quant_rate = sm.trunk_quant_rate;
+    }
+    if (arch_config.tagOf(&cfg)) |t| {
+        if (model_mod.cooler_off.contains(t)) cfg.cooler.flag = false;
+    }
+    cfg.overrides.cooler = arch_flags.coolerSettingOf(&cfg, override);
+    cfg.stampCooler();
+    return cfg;
+}
+
 pub fn loopPropsFor(config: *const model_mod.ModelConfig) LoopProps {
+    const supported = arch_flags.supportsLoop(config);
     return .{
-        .supported = arch_flags.supportsLoop(config),
-        .baked_available = config.loop.baked_available,
+        .supported = supported,
+        .baked_available = supported and config.loop.baked_available,
         .active = config.loop.active,
         .depth = config.loop.depth,
         .trained_passes = config.loop.trained_passes,
@@ -1334,12 +1370,18 @@ pub fn loopPropsFor(config: *const model_mod.ModelConfig) LoopProps {
     };
 }
 
-pub fn stubLoopProps(io: std.Io, arch: []const u8, model_dir: []const u8) LoopProps {
-    const supported = arch_flags.supportsLoop(&.{ .model_type = arch });
+pub fn stubLoopPropsFor(io: std.Io, arch: []const u8, sm: *const model_discovery.StubMeta, override: model_settings.Override, model_dir: []const u8) LoopProps {
+    const probe = stubProbeConfig(arch, sm, override);
+    const supported = arch_flags.supportsLoop(&probe);
     return .{
         .supported = supported,
         .baked_available = if (supported) loop_spec.hasBakedAdapter(io, model_dir) else false,
     };
+}
+
+pub fn stubLoopProps(io: std.Io, arch: []const u8, model_dir: []const u8) LoopProps {
+    const empty: model_discovery.StubMeta = .{};
+    return stubLoopPropsFor(io, arch, &empty, .{}, model_dir);
 }
 
 pub fn writeLoopPropsJson(w: *std.Io.Writer, lp: LoopProps) !void {
@@ -2818,6 +2860,132 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
     // 3. Non-loop arch never claims `baked_available` even when a `loop/loop.json` folder sits in its dir.
     const unsup = stubLoopProps(io, "glm5_next", path);
     try testing.expect(!unsup.supported and !unsup.baked_available and !unsup.active);
+
+    // 4. Qwen3.8 affine-EXL3 pack (legacy MLX) never claims `supported` or `baked_available` even when `loop/` is present,
+    //    whereas a Qwen3.8 STQ pack exposes `supported: true, baked_available: true` on both stub and ready rows.
+    if (@import("arch/registry.zig").ofModelType("qwen4_exp") != null) {
+        var q_aff = testing.tmpDir(.{});
+        defer q_aff.cleanup();
+        try q_aff.dir.writeFile(io, .{
+            .sub_path = "config.json",
+            .data = "{\"model_type\":\"qwen4_exp\",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\"},\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\",\"window\":14}}",
+        });
+        try q_aff.dir.createDirPath(io, "loop");
+        try q_aff.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{}" });
+        var aff_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const aff_path = aff_buf[0..try q_aff.dir.realPath(io, &aff_buf)];
+
+        var aff_entry = model_registry_mod.LoadedModel{
+            .allocator = a,
+            .id = "qwen-affine-exl3",
+            .path = aff_path,
+            .bytes_on_disk = 0,
+            .arch_hint = .static("qwen4_exp"),
+            .config = null,
+            .weights = null,
+            .handle = null,
+            .tokenizer = null,
+            .chat_config = null,
+            .vision_encoder = null,
+            .drafter_path = "",
+            .drafter_block_size = 0,
+            .prefix_cache = null,
+            .refcount = std.atomic.Value(u32).init(0),
+            .last_used_ns = 0,
+            .bytes_resident = 0,
+            .state = .unloaded,
+            .error_name = null,
+        };
+        const aff_stub = try renderModelEntry(a, io, &aff_entry);
+        defer a.free(aff_stub);
+        var ap = try std.json.parseFromSlice(std.json.Value, a, aff_stub, .{});
+        defer ap.deinit();
+        const al = ap.value.object.get("meta").?.object.get("loop").?.object;
+        try testing.expect(!al.get("supported").?.bool);
+        try testing.expect(!al.get("baked_available").?.bool);
+        try testing.expect(!al.get("active").?.bool);
+
+        var aff_cfg = model_mod.ModelConfig{
+            .model_type = "qwen4_exp",
+            .quant_bits = 8,
+            .expert_layout = .exl3_k4,
+            .expert_quant_codebook = .mcg,
+            .loop = .{ .baked_available = true },
+        };
+        const aff_lp = loopPropsFor(&aff_cfg);
+        try testing.expect(!aff_lp.supported and !aff_lp.baked_available);
+
+        var q_stq = testing.tmpDir(.{});
+        defer q_stq.cleanup();
+        try q_stq.dir.writeFile(io, .{
+            .sub_path = "config.json",
+            .data = "{\"model_type\":\"qwen4_exp\",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\"},\"expert_quant\":{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}}",
+        });
+        try q_stq.dir.createDirPath(io, "loop");
+        try q_stq.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{}" });
+        var stq_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const stq_path = stq_buf[0..try q_stq.dir.realPath(io, &stq_buf)];
+
+        aff_entry.id = "qwen-stq";
+        aff_entry.path = stq_path;
+        const stq_stub = try renderModelEntry(a, io, &aff_entry);
+        defer a.free(stq_stub);
+        var stqp = try std.json.parseFromSlice(std.json.Value, a, stq_stub, .{});
+        defer stqp.deinit();
+        const stql = stqp.value.object.get("meta").?.object.get("loop").?.object;
+        try testing.expect(stql.get("supported").?.bool);
+        try testing.expect(stql.get("baked_available").?.bool);
+        try testing.expect(!stql.get("active").?.bool);
+
+        // Missing/unparseable config.json (`sm.found == false`) fails closed on qwen4_exp instead of inheriting `.bf16_fused`.
+        const missing_cfg = stubLoopProps(io, "qwen4_exp", stq_path);
+        try testing.expect(!missing_cfg.supported and !missing_cfg.baked_available and !missing_cfg.active);
+
+        // Launch `--qwen-mlx-engine` (`model_mod.cooler_off`) gates unloaded STQ stub off in `/v1/models`.
+        {
+            const saved_off = model_mod.cooler_off;
+            defer model_mod.cooler_off = saved_off;
+            model_mod.cooler_off.insert(.qwen4);
+            const off_stub = try renderModelEntry(a, io, &aff_entry);
+            defer a.free(off_stub);
+            var op = try std.json.parseFromSlice(std.json.Value, a, off_stub, .{});
+            defer op.deinit();
+            const ol = op.value.object.get("meta").?.object.get("loop").?.object;
+            try testing.expect(!ol.get("supported").?.bool);
+            try testing.expect(!ol.get("baked_available").?.bool);
+        }
+
+        // Per-model `qwen_cooler: false` in `model-settings.json` gates unloaded STQ stub off via `shared_settings`.
+        {
+            const sdoc = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"qwen_cooler\":false}}}}", .{stq_path});
+            defer a.free(sdoc);
+            var ms = try model_settings.parse(a, sdoc);
+            defer ms.deinit();
+            var snap_arena = std.heap.ArenaAllocator.init(a);
+            defer snap_arena.deinit();
+            const snap = try ModelRowSnapshot.capture(snap_arena.allocator(), &aff_entry);
+            const off_stub = try renderModelSnapshot(a, io, &snap, &ms);
+            defer a.free(off_stub);
+            var op = try std.json.parseFromSlice(std.json.Value, a, off_stub, .{});
+            defer op.deinit();
+            const ol = op.value.object.get("meta").?.object.get("loop").?.object;
+            try testing.expect(!ol.get("supported").?.bool);
+            try testing.expect(!ol.get("baked_available").?.bool);
+        }
+    }
+
+    // 5. DeepSeek-V4.1 unloaded stub respects both `ds41_cooler: false` and `--ds41-mlx-engine` (`model_mod.cooler_off`).
+    if (@import("arch/registry.zig").ofModelType("deepseek_v41") != null) {
+        const empty: model_discovery.StubMeta = .{};
+        const ds_off_setting = stubLoopPropsFor(io, "deepseek_v41", &empty, .{ .ds41_cooler = false }, path);
+        try testing.expect(!ds_off_setting.supported and !ds_off_setting.baked_available);
+
+        const saved_off = model_mod.cooler_off;
+        defer model_mod.cooler_off = saved_off;
+        model_mod.cooler_off.insert(.dsv41);
+        const ds_off_flag = stubLoopPropsFor(io, "deepseek_v41", &empty, .{}, path);
+        try testing.expect(!ds_off_flag.supported and !ds_off_flag.baked_available);
+    }
 }
 
 test "L-51: /v1/models meta.engine reports cooler for Cooler-served models and mlx otherwise" {
