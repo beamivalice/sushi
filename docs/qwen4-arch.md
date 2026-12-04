@@ -28,7 +28,7 @@ hidden 2560, expert intermediate 640. Served STQ packs and the BF16 checkpoint d
 | `src/hc_prefill.zig` | Fused hyper-connection norm/mix prefill kernels (chunk width as a scalar INPUT, never a template) |
 | `src/trunk_stq.zig`, `src/exl3/trunk.zig` | Trunk projections stored as trellis banks: the loader (`load`, `trunk_stq`), the one-launch stacking (`fuse`, `sharedProject`) and the matmul (`exl3/trunk.zig`, re-exported by `trunk_stq`) |
 | `src/mtp.zig` | Shared MTP machinery (depth caps, cost profiles, draft rerank); the head itself is `Qwen4Mtp` in `qwen4_mtp.zig`, its G17 cost profiles and pack fingerprint in `qwen4_cost_profile.zig`, see [engine-mtp](engine-mtp.md) |
-| `src/qwen4/qwen4_load.zig` | The load hooks (`arch/load.zig`): the PLE placement check, the verify warm-up at every draft width, the native fused BF16 checkpoint's key map and delta-norm list for the streamed loader |
+| `src/qwen4/qwen4_load.zig` | The load hooks (`arch/load.zig`): PLE-excluded resident BF16 weight billing, the PLE placement check, the verify warm-up at every draft width, and the native fused BF16 checkpoint's key map and delta-norm list for resident and streamed loads |
 | `src/qwen4/arch.zig` `kernels` | The kernel arms shared code sizes by (`arch/kernels.zig`): the batched QSA gather and its KV floor, the fused score bank, the env warm-up, the `QWEN4_STANDIN` MoE stand-ins |
 | `src/qwen4/qwen4_bill_test.zig` / `qwen4_bill_live_test.zig` | The Flash-Next bill tests: host tier (QSA mask, sheet and history, MTP head, long-context admission) and the live-memory ones |
 | `src/qwen4/qwen4_loop.zig` / `qwen4_loop_rt.zig` / `qwen4_loop_test.zig` | Cooler-native looped reasoning: pure MLX-free `mlx_serve_looped_qwen4_exp_v1` loader & SHA-256 validator (`qwen4_loop.zig`), fused GPU runtime (`qwen4_loop_rt.zig`, `+0 B` metallib over `src/tensor/loop_ops.zig`), and GPU parity/integration tests (`qwen4_loop_test.zig`) |
@@ -280,9 +280,9 @@ A quantized pack whose experts stream takes `--drop-expert n` as DeepSeek does
 - **Vision**: the tower runs on the load's side (`QwenVision.own`): on Sushi Cooler every op takes the engine's stream
   and gives MLX's bytes (requantized and bf16, asking nothing of MLX), its requantize kernels made under the load's
   lifted seal; the patch arrays and spans take its stream (`ownStream`).
-- **Formats** (`qwen4_cooler.Format`): an STQ pack and the release's BF16 checkpoint (streamed experts through the
-  engine's `gather_mm`, the loader's norm fold and conv transpose on the engine's stream). Affine and MXFP4 packs keep
-  MLX, refused by name.
+- **Formats** (`qwen4_cooler.Format`): an STQ pack and the release's BF16 checkpoint (resident by default with the PLE
+  n-gram table left on SSD via sharded pread, or streamed under `--memory-budget-gb`, through the engine's `gather_mm`,
+  with the loader's gate/up split, norm fold, and conv transpose). Affine and MXFP4 packs keep MLX, refused by name.
 - **Rows**: a Cooler load joins as many decode rows as on MLX (`qwen4_sched.coolerRows` = `rowCap`, 8 on a
   non-streamed pack), each row its solo request's tokens (the contract's rows test, `qwen4_contract.greedyRows`).
 - **A conversation's KV stays in RAM for its next turn only with `--prefix-cache-mem`**: the RAM tier then keeps one

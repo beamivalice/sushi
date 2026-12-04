@@ -362,6 +362,147 @@ test "memory-bill: static-bill fixture applies S6 per-GPU margin, vision toggle,
     try testing.expect(r_small.min_budget_tenths != null);
 }
 
+test "memory-bill: resident BF16 MoE loads resident by default, excludes SSD tables, bills MTP and vision, and streams on explicit budget" {
+    if (comptime !@hasField(arch_registry.Tag, "qwen4")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg =
+        \\{
+        \\  "model_type": "qwen4_moe",
+        \\  "text_config": {
+        \\    "model_type": "qwen4_moe_text",
+        \\    "dtype": "bfloat16",
+        \\    "vocab_size": 256,
+        \\    "hidden_size": 2048,
+        \\    "moe_intermediate_size": 512,
+        \\    "shared_expert_intermediate_size": 512,
+        \\    "num_hidden_layers": 2,
+        \\    "full_attention_interval": 2,
+        \\    "layer_types": ["linear_attention", "indexed_attention"],
+        \\    "num_attention_heads": 16,
+        \\    "num_key_value_heads": 2,
+        \\    "head_dim": 256,
+        \\    "linear_num_key_heads": 16,
+        \\    "linear_num_value_heads": 32,
+        \\    "linear_key_head_dim": 128,
+        \\    "linear_value_head_dim": 128,
+        \\    "linear_conv_kernel_dim": 4,
+        \\    "hc_count": 4,
+        \\    "hc_lowrank": 320,
+        \\    "ple_layer_ids": [2],
+        \\    "ple_embed_dim": 2048,
+        \\    "ple_conv_kernel_size": 4,
+        \\    "ngram_size": 3,
+        \\    "heads_per_ngram": 8,
+        \\    "ngram_vocab_size_base": 1000,
+        \\    "make_ngram_vocab_size_divisible_by": 128,
+        \\    "split_ngram_parts": 2,
+        \\    "num_experts": 16,
+        \\    "num_experts_per_tok": 2,
+        \\    "max_position_embeddings": 16384
+        \\  },
+        \\  "vision_config": {
+        \\    "hidden_size": 64,
+        \\    "intermediate_size": 128,
+        \\    "out_hidden_size": 2048,
+        \\    "depth": 2,
+        \\    "num_heads": 2,
+        \\    "patch_size": 16,
+        \\    "spatial_merge_size": 2,
+        \\    "temporal_patch_size": 2
+        \\  }
+        \\}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
+
+    // Pure PLE shard (64 MiB, SSD-only) + mixed weight shard with trunk (16 MiB), 2 routed layers (each 16 experts:
+    // gate_up [16,1024,2048] = 64 MiB, down [16,2048,512] = 32 MiB => 96 MiB/layer, 192 MiB total), MTP (8 MiB),
+    // vision (4 MiB), and another PLE shard tensor (32 MiB) mixed inside the weight shard.
+    const ple_pure_bytes: u64 = 64 * MiB;
+    const ple_hdr = try std.fmt.allocPrint(a, "{{\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}}}", .{ ple_pure_bytes / 2, ple_pure_bytes });
+    defer a.free(ple_hdr);
+    try writeSparseSafetensors(io, tmp.dir, "model-00001-of-00002.safetensors", ple_hdr, ple_pure_bytes);
+
+    const trunk_bytes: u64 = 16 * MiB;
+    const gu_bytes: u64 = 16 * 1024 * 2048 * 2; // 64 MiB
+    const dn_bytes: u64 = 16 * 2048 * 512 * 2; // 32 MiB
+    const mtp_bytes: u64 = 8 * MiB;
+    const vis_bytes: u64 = 4 * MiB;
+    const ple_mixed_bytes: u64 = 32 * MiB;
+    var off: u64 = 0;
+    const o0 = off;
+    off += trunk_bytes;
+    const o1 = off;
+    off += gu_bytes;
+    const o2 = off;
+    off += dn_bytes;
+    const o3 = off;
+    off += gu_bytes;
+    const o4 = off;
+    off += dn_bytes;
+    const o5 = off;
+    off += mtp_bytes;
+    const o6 = off;
+    off += vis_bytes;
+    const o7 = off;
+    off += ple_mixed_bytes;
+    const main_hdr = try std.fmt.allocPrint(
+        a,
+        "{{" ++
+            "\"model.language_model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.language_model.layers.0.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[16,1024,2048],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.language_model.layers.0.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[16,2048,512],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.language_model.layers.1.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[16,1024,2048],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.language_model.layers.1.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[16,2048,512],\"data_offsets\":[{d},{d}]}}," ++
+            "\"mtp.fc_hidden.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.visual.patch_embed.bias\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}" ++
+            "}}",
+        .{ trunk_bytes / 2, o0, o1, o1, o2, o2, o3, o3, o4, o4, o5, mtp_bytes / 2, o5, o6, vis_bytes / 2, o6, o7, ple_mixed_bytes / 2, o7, off },
+    );
+    defer a.free(main_hdr);
+    try writeSparseSafetensors(io, tmp.dir, "model-00002-of-00002.safetensors", main_hdr, off);
+    const index_json =
+        \\{"weight_map":{
+        \\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":"model-00001-of-00002.safetensors",
+        \\"model.language_model.embed_tokens.weight":"model-00002-of-00002.safetensors",
+        \\"model.language_model.layers.0.mlp.experts.gate_up_proj":"model-00002-of-00002.safetensors",
+        \\"model.language_model.layers.0.mlp.experts.down_proj":"model-00002-of-00002.safetensors",
+        \\"model.language_model.layers.1.mlp.experts.gate_up_proj":"model-00002-of-00002.safetensors",
+        \\"model.language_model.layers.1.mlp.experts.down_proj":"model-00002-of-00002.safetensors",
+        \\"mtp.fc_hidden.weight":"model-00002-of-00002.safetensors",
+        \\"model.visual.patch_embed.bias":"model-00002-of-00002.safetensors",
+        \\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight":"model-00002-of-00002.safetensors"
+        \\}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index_json });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const m_ultra = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+
+    // 1. Default (no budget): loads RESIDENT on Cooler with MTP + vision ON and zero PLE bytes billed.
+    var res = try compute(a, io, dir_path, .{ .pack = dir_path }, m_ultra);
+    defer res.deinit(a);
+    try testing.expect(res.fits);
+    try testing.expect(res.resident_experts);
+    try testing.expect(res.mtp_on);
+    try testing.expect(res.vision_on);
+    try testing.expectEqual(trunk_bytes, res.weights_trunk_bytes);
+    try testing.expectEqual(mtp_bytes, res.weights_mtp_bytes);
+    try testing.expectEqual(vis_bytes, res.weights_vision_bytes);
+    try testing.expectEqual(2 * (gu_bytes + dn_bytes), res.expert_all_bytes);
+    try testing.expectEqual(res.expert_all_bytes, res.expert_cache_bytes);
+
+    // 2. Explicit tight --memory-budget-gb still engages streaming cleanly.
+    var streamed = try compute(a, io, dir_path, .{ .pack = dir_path, .memory_budget_tenths = 2 }, m_ultra);
+    defer streamed.deinit(a);
+    try testing.expect(!streamed.resident_experts);
+}
+
 test "memory-bill: streamed MoE bills selected scratch and enforces resident vs streamed MTP rules" {
     if (comptime !@hasField(arch_registry.Tag, "qwen4")) return error.SkipZigTest;
     const a = testing.allocator;
@@ -461,6 +602,7 @@ test "memory-bill: long-context-gated Cooler opt-out path honors max_fits == 0 w
         .arch = opt_out,
         .vision_flag = false,
         .prefill_chunk_max = 512,
+        .memory_budget_tenths = 2400,
     }, mac_big);
     defer r_mlx_ref.deinit(a);
     try testing.expectEqual(EngineKind.mlx, r_mlx_ref.engine);
@@ -474,6 +616,7 @@ test "memory-bill: long-context-gated Cooler opt-out path honors max_fits == 0 w
         .arch = opt_out,
         .vision_flag = false,
         .prefill_chunk_max = 512,
+        .memory_budget_tenths = 2400,
     }, mac_mlx_tight);
     defer r_mlx_zero.deinit(a);
     try testing.expect(!r_mlx_zero.fits);
@@ -897,8 +1040,9 @@ test "memory-bill: --max-concurrent resolves via server_state flag, scales host 
         try testing.expectEqual(3 * r1.host_restore_points_bytes, r4.host_restore_points_bytes);
     }
 
-    // 2. BF16 streamed-required Qwen4 Cooler (`coolerRows == 1`): `resolveConcurrency` clamps `--max-concurrent 4` -> 1
-    //    so `report.max_concurrent`, `kv_total_bytes`, and `host_restore_points_bytes` stay consistent with `sushi serve`.
+    // 2. BF16 Qwen4 Cooler: resident by default (`--max-concurrent 4` stays 4), while streamed (`--memory-budget-gb`,
+    //    `coolerRows == 1`) clamps `--max-concurrent 4` -> 1 so `report.max_concurrent`, `kv_total_bytes`, and
+    //    `host_restore_points_bytes` stay consistent with `sushi serve`.
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -906,9 +1050,14 @@ test "memory-bill: --max-concurrent resolves via server_state flag, scales host 
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
 
-        var r1 = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .max_concurrent = 1 }, m_ultra);
+        var r_res4 = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .max_concurrent = 4 }, m_ultra);
+        defer r_res4.deinit(a);
+        try testing.expect(r_res4.resident_experts);
+        try testing.expectEqual(@as(u32, 4), r_res4.max_concurrent);
+
+        var r1 = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .memory_budget_tenths = 20, .max_concurrent = 1 }, m_ultra);
         defer r1.deinit(a);
-        var r4 = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .max_concurrent = 4 }, m_ultra);
+        var r4 = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .memory_budget_tenths = 20, .max_concurrent = 4 }, m_ultra);
         defer r4.deinit(a);
         try testing.expectEqual(@as(u32, 1), r4.max_concurrent);
         try testing.expectEqual(r1.host_restore_points_bytes, r4.host_restore_points_bytes);

@@ -21,16 +21,8 @@ pub fn specIsGreedy(config: *const model_mod.ModelConfig) bool {
 /// Prompt lengths a request of the contract takes: one row, the verify widths' edge, a chunk past it.
 pub const prompt_lengths = [_]usize{ 1, 2, 7, 8, 9, 40 };
 
-/// A test load is resident, as the tiny pack is.
-/// The BF16 checkpoint streams its experts from the pack, as a served load of it does: its fused HF expert banks are
-/// read only by the expert stream.
-pub fn prepare(a: std.mem.Allocator, config: *model_mod.ModelConfig, dir: []const u8) !void {
-    if (@import("qwen4_cooler.zig").formatOf(config) != .bf16) return;
-    config.expert_streaming = true;
-    config.stream_mtp_head = true;
-    config.expert_cache_bytes = 64 << 20;
-    config.expert_source_dir = try a.dupe(u8, dir);
-}
+/// Every contract load (STQ and native BF16 alike) loads resident with the PLE table left on SSD.
+pub fn prepare(_: std.mem.Allocator, _: *model_mod.ModelConfig, _: []const u8) !void {}
 
 /// The experts a contract load of `config` drops a layer (`--drop-expert`), streamed as a drop must be; null where the
 /// format keeps every expert. An STQ pack keeps a quarter.

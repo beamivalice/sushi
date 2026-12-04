@@ -261,6 +261,26 @@ pub fn commitOwn(
     return true;
 }
 
+/// Resident BF16 checkpoints carry SSD-only PLE shards (including mixed shards) that must not inflate the
+/// cold-load registry gate; bill exact resident weights matching `qwen4_load.residentLoadBytes`.
+pub fn coldLoadBill(load: sched.ColdLoad) !?u64 {
+    if (load.config.expert_streaming or load.config.quant_bits != 0 or load.config.expert_layout != .bf16_fused) return null;
+    return @import("../model_load/streaming.zig").residentColdLoadBillBytes(
+        load.io,
+        load.allocator,
+        load.config,
+        load.path,
+        load.load_vision,
+        load.mtp_on,
+        load.no_drafter,
+        load.drafter_dir,
+        load.load_serving_bill,
+    ) catch |err| switch (err) {
+        error.InvalidSafetensorsIndex, error.NoWeightFiles, error.FileNotFound => null,
+        else => err,
+    };
+}
+
 test "qwen4_sched: Cooler joins up to 32 rows on NAX (8 on SIMD) while legacy MLX stays capped at 16" {
     const exl3 = @import("sushi_exl3");
     const cooler_side = @import("../cooler_side.zig");
