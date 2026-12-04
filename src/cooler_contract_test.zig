@@ -526,16 +526,16 @@ pub fn eachDraftingArch(comptime body: fn (comptime C: type, dir: []const u8, id
     return eachOf(.drafting, body);
 }
 
-/// `body` on one fixture per arch and per expert residency, the first chosen of each: resident, and streamed (the BF16
-/// checkpoint, MXFP4 experts). For a pool, memory or cleanup property, which a streamed plan changes and a pack's
-/// geometry or tile order does not.
+/// `body` on one fixture per arch, expert residency and dense-vs-quantized format, the first chosen of each: resident
+/// quantized, resident dense BF16, and streamed (MXFP4 or streamed BF16). For a pool, memory or cleanup property, which
+/// a streamed plan or dense BF16 loader changes and a pack's geometry or tile order does not.
 pub fn eachResidency(comptime body: fn (comptime C: type, dir: []const u8, ids: []const u32) anyerror!void) !void {
     return eachOf(.per_residency, body);
 }
 
-/// `body` on one fixture per arch and per expert layout, the first chosen of each: its residency and its tile order
-/// (the pair-major pack). For a property of the loader, its cleanup or the calls a request makes, which a pack's
-/// geometry (the cut beside the tiny) does not change.
+/// `body` on one fixture per arch and per expert layout, the first chosen of each: its residency, its tile order (the
+/// pair-major pack), and its dense-vs-quantized format (resident BF16 beside EXL3). For a property of the loader, its
+/// cleanup or the calls a request makes, which a pack's geometry (the cut beside the tiny) does not change.
 pub fn eachLayout(comptime body: fn (comptime C: type, dir: []const u8, ids: []const u32) anyerror!void) !void {
     return eachOf(.per_layout, body);
 }
@@ -563,15 +563,26 @@ pub fn takes(comptime which: Which, env: []const u8) bool {
     };
 }
 
-/// A contract load's expert layout, from its config as the arch prepares it; nothing loads. Bit 0: the experts stream;
-/// bit 1: they are stored pair-major.
-fn layoutOf(comptime C: type, dir: []const u8) !u2 {
+/// A contract load's expert-layout key: bit 0 = experts stream, bit 1 = stored pair-major, bit 2 = dense BF16 experts.
+fn layoutKey(config: *const model_mod.ModelConfig) u3 {
+    const streamed = config.expert_streaming and !config.expert_resident;
+    const pair_major = config.expert_tile_order == .pair_major;
+    const bf16 = config.quant_bits == 0 and switch (config.expert_layout) {
+        .bf16_fused, .bf16_individual, .bf16_split => true,
+        .quantized_split, .exl3_k4, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .fp8_individual => false,
+    };
+    return @as(u3, @intFromBool(streamed)) |
+        (@as(u3, @intFromBool(pair_major)) << 1) |
+        (@as(u3, @intFromBool(bf16)) << 2);
+}
+
+/// A contract load's expert layout, from its config as the arch prepares it; nothing loads.
+fn layoutOf(comptime C: type, dir: []const u8) !u3 {
     const a = testing.allocator;
     var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     try C.prepare(a, &config, dir);
-    const streamed = config.expert_streaming and !config.expert_resident;
-    return @as(u2, @intFromBool(streamed)) | @as(u2, @intFromBool(config.expert_tile_order == .pair_major)) << 1;
+    return layoutKey(&config);
 }
 
 fn eachOf(comptime which: Which, comptime body: fn (comptime C: type, dir: []const u8, ids: []const u32) anyerror!void) !void {
@@ -587,8 +598,9 @@ fn eachOf(comptime which: Which, comptime body: fn (comptime C: type, dir: []con
         if (comptime @hasDecl(registry.Mod(t), "cooler_contract")) {
             const C = registry.Mod(t).cooler_contract;
             var took_one = false;
-            // The layouts taken (`layoutOf`); per residency only its streamed bit counts.
-            var took: [4]bool = @splat(false);
+            // The layouts taken (`layoutOf`); per residency only its streamed and dense-BF16 bits count
+            // (so resident EXL3 and resident BF16 stay distinct while pack-order and pair-major EXL3 share a slot).
+            var took: [8]bool = @splat(false);
             for (C.fixtures) |env| {
                 if (!takes(which, env) or !fixtureChosen(sel, env)) continue;
                 if ((which == .first or which == .drafting) and took_one) break;
@@ -599,7 +611,7 @@ fn eachOf(comptime which: Which, comptime body: fn (comptime C: type, dir: []con
                 if (which == .drafting and !(shipsDrafter(C, dir) catch |e| return named(env, dir, e))) continue;
                 if (which == .per_residency or which == .per_layout) {
                     const layout = layoutOf(C, dir) catch |e| return named(env, dir, e);
-                    const key = if (which == .per_residency) layout & 1 else layout;
+                    const key = if (which == .per_residency) layout & 0b101 else layout;
                     if (took[key]) continue;
                     took[key] = true;
                 }
@@ -669,6 +681,27 @@ test "cooler contract runner: a pair runs when the selection names either arch's
     try testing.expect(!pairChosen("HY4_STQ_TINY", &dsv41, &qwen4, true, true));
     try testing.expect(pairChosen("DSV41_STQ_TINY_PM", &dsv41, &qwen4, true, true));
     try testing.expect(!pairChosen("HY4_STQ_TINY", &dsv41, &hy4, true, false));
+}
+
+test "cooler contract runner: dense BF16, pack-order EXL3, pair-major EXL3 and streamed layouts stay distinct" {
+    const res_exl3 = layoutKey(&.{ .expert_layout = .exl3_k4, .expert_tile_order = .pack });
+    const res_pm = layoutKey(&.{ .expert_layout = .exl3_k4, .expert_tile_order = .pair_major });
+    const res_bf16 = layoutKey(&.{ .expert_layout = .bf16_fused, .quant_bits = 0 });
+    const stream_mxfp4 = layoutKey(&.{ .expert_layout = .mxfp4_w123, .expert_streaming = true });
+    const stream_bf16 = layoutKey(&.{ .expert_layout = .bf16_fused, .quant_bits = 0, .expert_streaming = true });
+
+    // Every distinct layout gets its own `.per_layout` key so resident BF16 never collides with resident EXL3.
+    try testing.expect(res_exl3 != res_pm);
+    try testing.expect(res_exl3 != res_bf16);
+    try testing.expect(res_pm != res_bf16);
+    try testing.expect(res_bf16 != stream_bf16);
+    try testing.expect(res_exl3 != stream_mxfp4);
+
+    // `.per_residency` (`layout & 0b101`) keeps resident BF16 distinct from resident EXL3 while folding tile order.
+    try testing.expectEqual(res_exl3 & 0b101, res_pm & 0b101);
+    try testing.expect((res_exl3 & 0b101) != (res_bf16 & 0b101));
+    try testing.expect((res_bf16 & 0b101) != (stream_bf16 & 0b101));
+    try testing.expect((res_exl3 & 0b101) != (stream_mxfp4 & 0b101));
 }
 
 test "cooler contract: test_skip_warm skips the warm on a light load and never reaches a served load; a light load on the ledger opens, plans and seals it" {

@@ -1138,13 +1138,49 @@ test "isExpertStreamingArch admits only implemented streaming families" {
         .hidden_size = 2560,
         .moe_intermediate_size = 640,
     };
-    try t.expect(q4.supportsExpertStreaming() and q4.expertStreamingRequired());
+    try t.expect(q4.supportsExpertStreaming() and !q4.expertStreamingRequired());
+    q4.model_type = "qwen4_moe";
+    try t.expect(q4.supportsExpertStreaming() and !q4.expertStreamingRequired());
     q4.model_type = "mimo_v2";
     q4.first_k_dense_replace = 1;
+    try t.expect(q4.supportsExpertStreaming() and q4.expertStreamingRequired());
     q4.quant_bits = 4;
     try t.expect(q4.supportsExpertStreaming() and !q4.expertStreamingRequired());
     q4.first_k_dense_replace = q4.num_hidden_layers;
     try t.expect(!q4.supportsExpertStreaming());
+}
+
+test "splitFusedGateUpDirect splits multi-expert 3D BF16 bank bit-exactly into owned regions with zero leaks" {
+    const t = std.testing;
+    const regions0 = model_weights_mod.ownedRegionCount();
+    const owned0 = model.owned_bytes.load(.monotonic);
+
+    // 3 experts, 2*inter=4, hidden=2 => 24 bf16 values = 48 bytes.
+    var raw: [24]u16 = undefined;
+    for (&raw, 0..) |*v, i| v.* = @intCast(0x3f80 + i);
+    const shape = [_]c_int{ 3, 4, 2 };
+    {
+        const pair = (try model_weights_mod.splitFusedGateUpDirect(std.mem.sliceAsBytes(&raw), &shape, .bfloat16, 1)) orelse return error.TestUnexpectedResult;
+        defer {
+            _ = mlx.mlx_array_free(pair[0]);
+            _ = mlx.mlx_array_free(pair[1]);
+        }
+        try t.expectEqualSlices(c_int, &.{ 3, 2, 2 }, mlx.getShape(pair[0]));
+        try t.expectEqualSlices(c_int, &.{ 3, 2, 2 }, mlx.getShape(pair[1]));
+        const gate = mlx.mlx_array_data_uint8(pair[0]).?[0..24];
+        const up = mlx.mlx_array_data_uint8(pair[1]).?[0..24];
+        for (0..3) |e| {
+            try t.expectEqualSlices(u8, std.mem.sliceAsBytes(raw[e * 8 .. e * 8 + 4]), gate[e * 8 .. e * 8 + 8]);
+            try t.expectEqualSlices(u8, std.mem.sliceAsBytes(raw[e * 8 + 4 .. e * 8 + 8]), up[e * 8 .. e * 8 + 8]);
+        }
+    }
+    try t.expectEqual(regions0, model_weights_mod.ownedRegionCount());
+    try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+
+    // Threshold skips direct split for small banks; odd or non-positive middle dim refuses by name.
+    try t.expect((try model_weights_mod.splitFusedGateUpDirect(std.mem.sliceAsBytes(&raw), &shape, .bfloat16, 1 << 20)) == null);
+    try t.expectError(error.BadPackedGateUpShape, model_weights_mod.splitFusedGateUpDirect(std.mem.sliceAsBytes(&raw), &[_]c_int{ 3, 3, 2 }, .bfloat16, 1));
+    try t.expectError(error.BadPackedGateUpShape, model_weights_mod.splitFusedGateUpDirect(std.mem.sliceAsBytes(&raw), &[_]c_int{ 3, -2, 2 }, .bfloat16, 1));
 }
 
 test "layer value width and sink placement preserve existing defaults" {

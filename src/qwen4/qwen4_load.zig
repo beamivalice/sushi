@@ -24,8 +24,9 @@ const specWarmIds = Trunk.specWarmIds;
 const specWarmEvalFree = Trunk.specWarmEvalFree;
 const verifyQmmNaxAvailable = trunk.verifyQmmNaxAvailable;
 
-/// Adds the loop adapter's resident weight bytes to the cold-load resident estimate when `--loop` is requested.
-/// Returns null when loop is off so the stock path stays 100% byte-identical.
+/// Computes exact PLE-excluded resident weight bytes for resident BF16 checkpoints (skipping SSD-only PLE shards,
+/// including mixed shards) and adds the loop adapter's resident bytes when `--loop` is requested.
+/// Returns null on quantized packs without `--loop` so their stock path stays 100% byte-identical.
 pub fn residentLoadBytes(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -34,8 +35,13 @@ pub fn residentLoadBytes(
     load_vision: bool,
     mtp_on: bool,
 ) !?u64 {
-    if (!config.loop.spec.isRequested()) return null;
-    const base = try model_load_streaming.sushiResidentLoadBytes(io, allocator, model_dir, config, load_vision, mtp_on);
+    const wants_bf16_bill = !config.expert_streaming and config.quant_bits == 0 and config.expert_layout == .bf16_fused;
+    if (!config.loop.spec.isRequested() and !wants_bf16_bill) return null;
+    const base = model_load_streaming.sushiResidentLoadBytes(io, allocator, model_dir, config, load_vision, mtp_on) catch |err| {
+        if (!config.loop.spec.isRequested() and (err == error.InvalidSafetensorsIndex or err == error.NoWeightFiles or err == error.FileNotFound)) return null;
+        return err;
+    };
+    if (!config.loop.spec.isRequested()) return base;
     const dir_opt = qwen4_loop.resolveDirForSpec(allocator, io, model_dir, config.loop.spec) catch return base;
     const dir = dir_opt orelse return base;
     defer allocator.free(dir);

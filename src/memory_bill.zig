@@ -730,6 +730,7 @@ fn resolveEarlyRefusal(
     var flag_use: arch_flags.LaunchFlagUse = .{
         .kv_quant = opts.kv_quant_flag != null,
         .mtp_head_kv_quant = opts.mtp_head_kv_quant,
+        .drop_expert = opts.drop_expert != 0,
     };
     arch_memory_bill.fillFlagUse(opts.arch, &flag_use);
     if (arch_flags.archFlagRefusal(config, flag_use)) |why| {

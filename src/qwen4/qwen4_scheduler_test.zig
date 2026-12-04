@@ -66,6 +66,8 @@ test "a non-qwen4 checkpoint never engages streaming: the flag is dropped, the p
 
     var q4 = moe;
     q4.model_type = "qwen4_exp";
+    try t.expect(!q4.expertStreamingRequired());
+    try t.expect(!expert_plan.expertStreamingEngaged(q4.supportsExpertStreaming(), q4.expertStreamingRequired(), 0));
     try t.expectEqual(60 * GiB, resolveSsdBudget(60 * GiB, 0, q4.supportsExpertStreaming()).bytes);
     try t.expect(expert_plan.expertStreamingEngaged(
         q4.supportsExpertStreaming(),

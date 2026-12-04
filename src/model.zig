@@ -1247,14 +1247,16 @@ pub const ModelConfig = struct {
         };
     }
 
-    /// Dense banks and raw individual experts require the streaming loader.
+    /// Dense banks on archs without a resident BF16 arm and raw individual experts require the streaming loader.
     /// An EXL3 bank is a self-describing quantized weight the resident kernels
     /// read as they are, whatever the trunk's own width says.
     pub fn expertStreamingRequired(self: *const ModelConfig) bool {
-        if ((arch_config.facts(self) orelse arch_config.Facts{}).streams_experts) return true;
+        const facts = arch_config.facts(self) orelse arch_config.Facts{};
+        if (facts.streams_experts) return true;
         if (self.expert_layout == .exl3_k4) return false;
-        return self.supportsExpertStreaming() and
-            (self.quant_bits == 0 or self.expert_layout == .mxfp4_individual or self.expert_layout == .mxfp4_w123);
+        if (!self.supportsExpertStreaming()) return false;
+        if (self.expert_layout == .mxfp4_individual or self.expert_layout == .mxfp4_w123) return true;
+        return self.quant_bits == 0 and !facts.resident_bf16;
     }
 
     /// A MiMo checkpoint keeps its trunk in the source FP8 layout beside source

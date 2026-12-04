@@ -69,12 +69,14 @@ pub const Facts = struct {
     expert_pool_bytes: u64 = 0,
     /// Its routed experts always stream.
     streams_experts: bool = false,
+    /// Unquantized BF16 checkpoints can load resident without expert streaming (explicit memory/SSD budgets still stream).
+    resident_bf16: bool = false,
     /// Its MTP head draws its drafts at this temperature; null takes the shared sidecar head's.
     mtp_draft_temp: ?f32 = null,
     /// The adaptive MTP controller's cost surface was calibrated for its head, though the head is not one the trunk carries.
     mtp_adaptive_calibrated: bool = false,
-    /// The quoted tensor key whose presence in `model.safetensors.index.json` says a pack carries the arch's MTP head.
-    mtp_head_marker: []const u8 = "",
+    /// Quoted tensor keys whose presence in `model.safetensors.index.json` says a pack carries the arch's MTP head.
+    mtp_head_markers: []const []const u8 = &.{},
     /// The context length below which the adaptive switch does not exist; 0 takes the shared floor.
     mtp_adaptive_min_kv: u32 = 0,
     /// A speculative round rolls the cache back by truncating it: the layers keep no recurrent state to restore.
@@ -211,12 +213,13 @@ pub const static_bill_types = blk: {
     break :blk out;
 };
 
-/// The `mtp_head_marker` of every built arch that has one.
+/// The `mtp_head_markers` of every built arch that declares any.
 pub const mtp_head_markers = blk: {
     var out: []const []const u8 = &.{};
     for (std.enums.values(Tag)) |t| {
-        const marker = registry.Mod(t).config_facts.mtp_head_marker;
-        if (marker.len != 0) out = out ++ &[_][]const u8{marker};
+        for (registry.Mod(t).config_facts.mtp_head_markers) |marker| {
+            if (marker.len != 0) out = out ++ &[_][]const u8{marker};
+        }
     }
     const final = out[0..out.len].*;
     break :blk final;

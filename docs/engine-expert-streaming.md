@@ -48,7 +48,7 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 | Model | Checkpoint | Layout | `serve`, `run`, `kld compare` | `kld capture` |
 |---|---|---|---|---|
 | Qwen3.8-Flash-Next | Sushi EXL3 pack | `exl3_k4` | streams | streams |
-| Qwen3.8-Flash-Next | BF16 source (335 GB) | `bf16_fused` | streams; required | streams (the teacher) |
+| Qwen3.8-Flash-Next / Qwen4 | BF16 source | `bf16_fused` | loads resident by default (PLE on SSD); streams when budgeted | streams (the teacher) |
 | DeepSeek-V4.1 | Sushi STQ pack (PAIR1 `.gN`) | `exl3_k4` | streams | streams (`kld compare`) |
 | DeepSeek-V4.1 | Original / MXFP4 source | `mxfp4_w123` | streams; required | streams (layer-major source capture, `dsv41/kld_capture.zig`) |
 | Hy4-Flash | Sushi STQ pack (PAIR1 `.gN`) | `exl3_k4` | streams | streams |
@@ -453,7 +453,10 @@ tokens x top-k exactly on every layer; the two load-time warmup forwards add a f
 
 ## Discovery
 
-A dense qwen4_exp checkpoint with a complete streaming index registers as a streaming stub
-(`streamingStubMarker`); `/v1/models` carries `streaming`, `streaming_required`, `memory_budget_gb` (when set), `ssd_budget_gb` at top level and
-`input_modalities: ["text"]` when it must stream. Guards: `tests/qwen4/test_bf16_streaming.sh`,
-`tests/test_cold_load.sh` [5].
+A dense unquantized MoE checkpoint with a complete streaming index registers as a streaming stub (`streamingStubMarker`)
+carrying `streaming: true`, `memory_budget_gb` (when set), and `ssd_budget_gb` at top level. Architectures that support
+native resident BF16 loads (`Facts.resident_bf16`, such as `qwen4_exp` / `qwen4_moe`) omit `streaming_required`, keep
+vision modalities, and exclude pure SSD-only table shards (such as the PLE n-gram table) from `bytes_on_disk` via
+`Facts.ssd_tables`; architectures without a resident BF16 loader (`!Facts.resident_bf16`, e.g. `mimo_v2`, `glm5_next`,
+`step5_vl`, `deepseek_v41`, `hy_v4_flash`) emit `streaming_required: true` and `input_modalities: ["text"]` unless
+`vision_on_streamed`. Guards: `tests/qwen4/test_bf16_streaming.sh`, `tests/test_cold_load.sh` [5].

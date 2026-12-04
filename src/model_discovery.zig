@@ -1785,8 +1785,8 @@ test "discovery counts shard bytes that come through symlinks leaving the pack" 
     try testing.expectEqual(@as(u64, 16), probe.bytes_linked);
 }
 
-test "bytes_on_disk leaves out a shard holding only tables its arch reads from the SSD (Engram), on discovery and by path" {
-    try test_note.needArchs(&.{ "hy4flash", "dsv41" });
+test "bytes_on_disk leaves out a shard holding only tables its arch reads from the SSD (Engram / PLE), on discovery and by path" {
+    try test_note.needArchs(&.{ "hy4flash", "dsv41", "qwen4" });
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1794,6 +1794,8 @@ test "bytes_on_disk leaves out a shard holding only tables its arch reads from t
     const packs = [_]struct { dir: []const u8, model_type: []const u8, table: []const u8 }{
         .{ .dir = "hy4", .model_type = "hy_v4_flash", .table = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight" },
         .{ .dir = "ds", .model_type = "deepseek_v41", .table = "layers.1.engram.embed.weight" },
+        .{ .dir = "q4exp", .model_type = "qwen4_exp", .table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight" },
+        .{ .dir = "q4moe", .model_type = "qwen4_moe", .table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight" },
     };
     for (packs) |pk| {
         var buf: [512]u8 = undefined;
@@ -1805,7 +1807,7 @@ test "bytes_on_disk leaves out a shard holding only tables its arch reads from t
     }
     var result = try discoverModelsInDir(io, allocator, tmp.dir, "/root");
     defer result.deinit();
-    try testing.expectEqual(@as(usize, 2), result.models.len);
+    try testing.expectEqual(@as(usize, packs.len), result.models.len);
     for (result.models) |m| {
         try testing.expectEqual(@as(?u64, 4), m.bytes_on_disk);
         try testing.expect(m.bytes_total.? >= 20);
@@ -2185,9 +2187,14 @@ test "readStubMeta: has_mtp follows the checkpoint's MTP head" {
     defer allocator.free(model_dir);
 
     try std.testing.expect(!readStubMeta(io, allocator, model_dir).has_mtp);
-    // qwen4_exp's head is the checkpoint's own layer.
+    // qwen4_exp / qwen4_moe packs advertise either the converted `language_model.mtp.` key or native HF `mtp.`.
     try tmp.dir.writeFile(io, .{ .sub_path = "m/model.safetensors.index.json", .data =
         \\{"weight_map":{"language_model.mtp.fc_hidden.weight":"model-00002.safetensors"}}
+    });
+    try std.testing.expect(readStubMeta(io, allocator, model_dir).has_mtp);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/config.json", .data = "{\"model_type\":\"qwen4_moe\",\"hidden_size\":8}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/model.safetensors.index.json", .data =
+        \\{"weight_map":{"mtp.fc_hidden.weight":"model-00033-of-00033.safetensors"}}
     });
     try std.testing.expect(readStubMeta(io, allocator, model_dir).has_mtp);
 }
@@ -2341,7 +2348,7 @@ fn writeTestShard(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, names: []co
 }
 
 test "a pack with no index leaves out a shard whose every tensor is an arch SSD table" {
-    try test_note.needArchs(&.{ "hy4flash", "dsv41" });
+    try test_note.needArchs(&.{ "hy4flash", "dsv41", "qwen4" });
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -2349,6 +2356,7 @@ test "a pack with no index leaves out a shard whose every tensor is an arch SSD 
     const packs = [_]struct { dir: []const u8, config: []const u8, table: []const u8 }{
         .{ .dir = "hy4", .config = "{\"model_type\":\"hy_v4_flash\"}", .table = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight" },
         .{ .dir = "ds", .config = "{\"model_type\":\"deepseek_v41\"}", .table = "layers.1.engram.embed.weight" },
+        .{ .dir = "q4", .config = "{\"model_type\":\"qwen4_moe\"}", .table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight" },
     };
     for (packs) |pk| {
         const table = pk.table;
@@ -2362,7 +2370,7 @@ test "a pack with no index leaves out a shard whose every tensor is an arch SSD 
     }
     var result = try discoverModelsInDir(io, allocator, tmp.dir, "/root");
     defer result.deinit();
-    try std.testing.expectEqual(@as(usize, 2), result.models.len);
+    try std.testing.expectEqual(@as(usize, packs.len), result.models.len);
     for (packs) |pk| {
         var buf: [64]u8 = undefined;
         const mixed_len = (try tmp.dir.statFile(io, try std.fmt.bufPrint(&buf, "{s}/mixed.safetensors", .{pk.dir}), .{})).size;

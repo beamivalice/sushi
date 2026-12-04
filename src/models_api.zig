@@ -73,12 +73,13 @@ pub fn streamingStubMarker(architecture: []const u8, geometry_ok: bool, index_co
     return expert_quant.isExpertStreamingArch(architecture) and geometry_ok and index_complete;
 }
 
-/// A dense qwen4_exp checkpoint has no resident arm at all; a quantized pack
-/// streams only when a budget asks it to. A MiMo EXL3 pack names no config-wide
-/// width, so the width alone would read it as dense — `quantized_experts` is
-/// the pack's own `expert_quant` block.
+/// Unquantized checkpoints on archs without a resident BF16 arm (`!Facts.resident_bf16`)
+/// must stream their experts; quantized packs and resident-BF16 archs stream only when a
+/// budget asks them to. An EXL3 pack names no config-wide width, so `quantized_experts`
+/// reads the pack's own `expert_quant` block.
 pub fn streamingRequiredMarker(architecture: []const u8, quant_bits: u32, quantized_experts: bool, geometry_ok: bool, index_complete: bool) bool {
-    return streamingStubMarker(architecture, geometry_ok, index_complete) and quant_bits == 0 and !quantized_experts;
+    const facts = arch_config.factsOfType(architecture) orelse arch_config.Facts{};
+    return streamingStubMarker(architecture, geometry_ok, index_complete) and quant_bits == 0 and !quantized_experts and !facts.resident_bf16;
 }
 
 /// `,"bytes_total":N` for a row that knows the size of everything its folder holds, else nothing.
@@ -130,15 +131,18 @@ test "bf16 streaming marker is a property of the checkpoint, not of the launch f
     try std.testing.expect(!streamingStubMarker("not_a_served_arch", true, true));
 }
 
-test "a quantized pack is streaming capable and only the dense one is streaming required" {
+test "a quantized or resident-bf16 pack is streaming capable without requiring streaming, while stream-only archs still require it" {
     try test_note.needArchs(&.{ "qwen4", "mimo2" });
     try std.testing.expect(streamingStubMarker("qwen4_exp", true, true));
-    try std.testing.expect(streamingRequiredMarker("qwen4_exp", 0, false, true, true));
+    try std.testing.expect(streamingStubMarker("qwen4_moe", true, true));
+    try std.testing.expect(!streamingRequiredMarker("qwen4_exp", 0, false, true, true));
+    try std.testing.expect(!streamingRequiredMarker("qwen4_moe", 0, false, true, true));
     try std.testing.expect(!streamingRequiredMarker("qwen4_exp", 4, false, true, true));
     try std.testing.expect(!streamingRequiredMarker("qwen4_exp", 8, false, true, true));
     try std.testing.expect(!streamingRequiredMarker("not_a_served_arch", 0, false, true, true));
     // A pack with no `quantization` block names no config-wide width, so the
     // width alone cannot tell it from a dense checkpoint.
+    try std.testing.expect(streamingRequiredMarker("mimo_v2", 0, false, true, true));
     try std.testing.expect(!streamingRequiredMarker("mimo_v2", 0, true, true, true));
     try std.testing.expect(streamingStubMarker("mimo_v2", true, true));
 }
@@ -157,7 +161,7 @@ test "the streaming markers read the ONE arch gate: no other arch carries them" 
 }
 
 test "an unloaded qwen4 stub is text-only only when the checkpoint must stream" {
-    try test_note.needArchs(&.{"qwen4"});
+    try test_note.needArchs(&.{ "qwen4", "mimo2" });
     const t = std.testing;
     const io = t.io;
     var tmp = t.tmpDir(.{});
@@ -169,8 +173,11 @@ test "an unloaded qwen4 stub is text-only only when the checkpoint must stream" 
     const geometry = "\"hidden_size\":2560,\"num_hidden_layers\":48,\"num_experts\":512,\"num_experts_per_tok\":10,\"moe_intermediate_size\":640,\"max_position_embeddings\":262144";
     const quantized = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"qwen4_exp\",\"quantization\":{{\"bits\":4,\"group_size\":64}},\"vision_config\":{{\"hidden_size\":1152}},{s}}}", .{geometry});
     defer t.allocator.free(quantized);
-    const dense = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"qwen4_exp\",\"vision_config\":{{\"hidden_size\":1152}},{s}}}", .{geometry});
-    defer t.allocator.free(dense);
+    const dense_exp = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"qwen4_exp\",\"vision_config\":{{\"hidden_size\":1152}},{s}}}", .{geometry});
+    defer t.allocator.free(dense_exp);
+    const dense_moe = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"qwen4_moe\",\"vision_config\":{{\"hidden_size\":1152}},{s}}}", .{geometry});
+    defer t.allocator.free(dense_moe);
+    const dense_mimo = "{\"model_type\":\"mimo_v2\",\"vision_config\":{\"hidden_size\":1152},\"hidden_size\":2560,\"num_hidden_layers\":2,\"moe_layer_freq\":[0,1],\"num_experts\":512,\"num_experts_per_tok\":10,\"moe_intermediate_size\":640,\"max_position_embeddings\":262144}";
 
     var entry = model_registry_mod.LoadedModel{
         .allocator = t.allocator,
@@ -203,12 +210,32 @@ test "an unloaded qwen4 stub is text-only only when the checkpoint must stream" 
     try t.expect(std.mem.indexOf(u8, quant_row, "\"vision\"") != null);
     try t.expect(std.mem.indexOf(u8, quant_row, "\"image\"") != null);
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dense });
-    const dense_row = try renderModelEntry(t.allocator, io, &entry);
-    defer t.allocator.free(dense_row);
-    try t.expect(std.mem.indexOf(u8, dense_row, "\"streaming_required\":true") != null);
-    try t.expect(std.mem.indexOf(u8, dense_row, "\"vision\"") == null);
-    try t.expectEqual(@as(?usize, null), std.mem.indexOf(u8, dense_row, "\"image\""));
+    // Unquantized BF16 qwen4_exp and qwen4_moe load resident by default: streaming-capable, not required, vision kept.
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dense_exp });
+    const dense_exp_row = try renderModelEntry(t.allocator, io, &entry);
+    defer t.allocator.free(dense_exp_row);
+    try t.expect(std.mem.indexOf(u8, dense_exp_row, "\"streaming\":true") != null);
+    try t.expect(std.mem.indexOf(u8, dense_exp_row, "\"streaming_required\":true") == null);
+    try t.expect(std.mem.indexOf(u8, dense_exp_row, "\"vision\"") != null);
+    try t.expect(std.mem.indexOf(u8, dense_exp_row, "\"image\"") != null);
+
+    entry.arch_hint = .static("qwen4_moe");
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dense_moe });
+    const dense_moe_row = try renderModelEntry(t.allocator, io, &entry);
+    defer t.allocator.free(dense_moe_row);
+    try t.expect(std.mem.indexOf(u8, dense_moe_row, "\"streaming\":true") != null);
+    try t.expect(std.mem.indexOf(u8, dense_moe_row, "\"streaming_required\":true") == null);
+    try t.expect(std.mem.indexOf(u8, dense_moe_row, "\"vision\"") != null);
+    try t.expect(std.mem.indexOf(u8, dense_moe_row, "\"image\"") != null);
+
+    // Stream-required arch without `vision_on_streamed` still sets `streaming_required` and strips vision.
+    entry.arch_hint = .static("mimo_v2");
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dense_mimo });
+    const mimo_row = try renderModelEntry(t.allocator, io, &entry);
+    defer t.allocator.free(mimo_row);
+    try t.expect(std.mem.indexOf(u8, mimo_row, "\"streaming_required\":true") != null);
+    try t.expect(std.mem.indexOf(u8, mimo_row, "\"vision\"") == null);
+    try t.expectEqual(@as(?usize, null), std.mem.indexOf(u8, mimo_row, "\"image\""));
 }
 
 test "a model row carries bytes_linked and bytes_total beside bytes_on_disk, loaded or not" {
@@ -2634,9 +2661,10 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
     qwen4_entry.arch_hint = .static("qwen4_exp");
     const qwen4_row = try renderModelEntry(t.allocator, t.io, &qwen4_entry);
     defer t.allocator.free(qwen4_row);
-    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"streaming_required\":true") != null);
-    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"vision\"") == null);
-    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"input_modalities\":[\"text\"]") != null);
+    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"streaming\":true") != null);
+    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"streaming_required\":true") == null);
+    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"vision\"") != null);
+    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"input_modalities\":[\"text\",\"image\"]") != null);
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
