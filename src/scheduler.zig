@@ -227,6 +227,7 @@ const SlotDeps = struct {
 pub const SubmitParams = slot_mod.SubmitParamsFor(SlotDeps);
 pub const Slot = slot_mod.SlotFor(SlotDeps);
 pub const ExecPhase = Slot.ExecPhase;
+pub const freeVisionArray = vision_queue.freeVisionArray;
 
 fn slotPrefixView(slot: *Slot) prefix_ops.PrefixSlot {
     const Callbacks = struct {

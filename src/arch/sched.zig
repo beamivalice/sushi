@@ -8,6 +8,8 @@
 //! test needs only its config.
 const std = @import("std");
 const arch_handle = @import("handle.zig");
+const arch_prefix = @import("prefix.zig");
+const cooler_side = @import("../cooler_side.zig");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
 const registry = @import("registry.zig");
@@ -471,6 +473,46 @@ pub fn parkedBesideLive(entry: *model_registry.LoadedModel) u64 {
     };
 }
 
+fn configOfSlot(slot: *const Slot) ?*const ModelConfig {
+    if (slot.model.handle) |h| return &arch_handle.trunk(h).config;
+    return slot.model.config;
+}
+
+/// Frees the slot's GPU-backed KV, SSM/QSA, Generator, ring-checkpoint, and vision buffers before
+/// the ledger reservation is returned, so queued requests never race with a draining slot's VRAM.
+fn releaseSlotGpuState(slot: *Slot) void {
+    if (slot.legacy_gen) |*gen| gen.releaseGpuState(slot.allocator);
+    slot.exec_phase.deinitSalvage();
+    slot.cache.ring_marks = &.{};
+    slot.ring_cps.deinit();
+    for (slot.cache.entries) |*e| trunk.resetKVEntry(e);
+    slot.cache.step = 0;
+    if (slot.ssm_entries) |entries| {
+        for (entries) |*e| {
+            trunk.ssmFreeSpecCapture(e);
+            trunk.ssm_cache.ssmFreeFixed(e);
+            if (e.conv_state.ctx != null) {
+                _ = mlx.mlx_array_free(e.conv_state);
+                e.conv_state = .{ .ctx = null };
+            }
+            if (e.ssm_state.ctx != null) {
+                _ = mlx.mlx_array_free(e.ssm_state);
+                e.ssm_state = .{ .ctx = null };
+            }
+            arch_prefix.aux.ssmFreeQsaState(e);
+            e.initialized = false;
+        }
+        // Detach from any `PersistentSsmGroup` (leaving `group.layers` intact for siblings) so
+        // repacks skip this dead slot while `drainSlots` still drops it by `entries.ptr`.
+        trunk.ssm_cache.ssmDetachFromGroup(entries);
+    }
+    if (slot.vision_embeddings) |ve| {
+        scheduler.freeVisionArray(ve);
+        slot.vision_embeddings = null;
+        slot.ctx.vision_embeddings = null;
+    }
+}
+
 /// A slot the inference thread stops touching releases the state a later admission would otherwise read as held: an
 /// arch that keeps a conversation's state for its next turn parks it first (`parkState`, or its request's own `reset`).
 pub fn releaseState(slot: *Slot) void {
@@ -478,6 +520,15 @@ pub fn releaseState(slot: *Slot) void {
         inline else => |t| if (comptime has(t, "parkState")) S(t).parkState(slot),
     };
     if (slot.request) |*request| request.reset();
+    releaseSlotGpuState(slot);
+    if (configOfSlot(slot)) |cfg| {
+        if (cooler_side.onEngine(cfg)) {
+            mlx.engine.close();
+            mlx.engine.trim();
+        } else if (cfg.reservesKvCapacity() and !mlx.engine.active) {
+            _ = mlx.mlx_clear_cache();
+        }
+    }
 }
 
 /// A cancelled decode-phase slot commits at the cull when its request state is reset right after, or is the model's
@@ -685,14 +736,13 @@ pub fn flushResident(entry: *model_registry.LoadedModel, why: []const u8) void {
 }
 
 const known_hooks = [_][]const u8{
-    "facts",                     "batches",            "rowCap",               "row_cap_override",      "max_concurrent_slots", "modelBatches",     "padsBatch",        "batchArm",
-    "readyToBatch",              "coolerRows",         "sampleJoinedRows",     "observeBatchedTick",    "batchedForward",   "rowsForward",      "plannerObservesPlainRows",
-    "tickClass",                 "mtpGroupable",       "initRequest",          "checkKvQuant",          "coldLoadBill",     "modelStateBytes",
-    "parkedStateBytes",          "releaseParked",      "commitsAtCull",        "prepareCommit",         "publishLive",      "commitOwn",
-    "cancelledNeedsCheckpoints", "handoffHistory",     "mtpHeadCommit",        "restoreTarget",         "restoreEnd",       "writeThrough",
-    "nativeDflashArmed",         "thoughtGrid",        "armThoughtPoint",      "afterSpecBlock",        "endRequest",       "resetForRetry",
-    "flushResident",             "logCheckpointsKept", "prepare_commit_label", "cancelled_entry_label", "rows_company_min", "joined_rows_min",
-    "parkState",                 "parkedBesideLive",   "restorePause",         "restoreResume",         "allowsHostedNarrow",
+    "facts",              "batches",              "rowCap",                "row_cap_override",          "max_concurrent_slots", "modelBatches",     "padsBatch",                "batchArm",
+    "readyToBatch",       "coolerRows",           "sampleJoinedRows",      "observeBatchedTick",        "batchedForward",       "rowsForward",      "plannerObservesPlainRows", "tickClass",
+    "mtpGroupable",       "initRequest",          "checkKvQuant",          "coldLoadBill",              "modelStateBytes",      "parkedStateBytes", "releaseParked",            "commitsAtCull",
+    "prepareCommit",      "publishLive",          "commitOwn",             "cancelledNeedsCheckpoints", "handoffHistory",       "mtpHeadCommit",    "restoreTarget",            "restoreEnd",
+    "writeThrough",       "nativeDflashArmed",    "thoughtGrid",           "armThoughtPoint",           "afterSpecBlock",       "endRequest",       "resetForRetry",            "flushResident",
+    "logCheckpointsKept", "prepare_commit_label", "cancelled_entry_label", "rows_company_min",          "joined_rows_min",      "parkState",        "parkedBesideLive",         "restorePause",
+    "restoreResume",      "allowsHostedNarrow",
 };
 
 fn isHook(comptime name: []const u8) bool {

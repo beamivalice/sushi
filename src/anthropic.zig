@@ -2084,56 +2084,74 @@ test "one conversation renders the same prompt on chat, /v1/messages and /v1/res
     const cases = [_]Case{
         // Text parts with an empty one between.
         .{
-            .chat = \\{"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":""},{"type":"text","text":"b"}]}]}
+            .chat =
+            \\{"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":""},{"type":"text","text":"b"}]}]}
             ,
-            .messages = \\{"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":""},{"type":"text","text":"b"}]}]}
+            .messages =
+            \\{"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":""},{"type":"text","text":"b"}]}]}
             ,
-            .responses = \\{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"a"},{"type":"input_text","text":""},{"type":"input_text","text":"b"}]}]}
+            .responses =
+            \\{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"a"},{"type":"input_text","text":""},{"type":"input_text","text":"b"}]}]}
             ,
         },
         // An assistant reply in two text parts.
         .{
-            .chat = \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]},{"role":"user","content":"v"}]}
+            .chat =
+            \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]},{"role":"user","content":"v"}]}
             ,
-            .messages = \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]},{"role":"user","content":"v"}]}
+            .messages =
+            \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]},{"role":"user","content":"v"}]}
             ,
-            .responses = \\{"input":[{"role":"user","content":"u"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"one"},{"type":"output_text","text":"two"}]},{"role":"user","content":"v"}]}
+            .responses =
+            \\{"input":[{"role":"user","content":"u"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"one"},{"type":"output_text","text":"two"}]},{"role":"user","content":"v"}]}
             ,
         },
         // Call arguments whose numbers JSON spells several ways.
         .{
-            .chat = \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"n\": 1.0, \"t\": 1e-7, \"z\": -0.0, \"e\": 1e22, \"p\": 2.50}"}}]},{"role":"tool","tool_call_id":"c1","content":"r"},{"role":"user","content":"v"}]}
+            .chat =
+            \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"n\": 1.0, \"t\": 1e-7, \"z\": -0.0, \"e\": 1e22, \"p\": 2.50}"}}]},{"role":"tool","tool_call_id":"c1","content":"r"},{"role":"user","content":"v"}]}
             ,
-            .messages = \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"f","input":{"n": 1.0, "t": 1e-7, "z": -0.0, "e": 1e22, "p": 2.50}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"r"}]},{"role":"user","content":"v"}]}
+            .messages =
+            \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"f","input":{"n": 1.0, "t": 1e-7, "z": -0.0, "e": 1e22, "p": 2.50}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"r"}]},{"role":"user","content":"v"}]}
             ,
-            .responses = \\{"input":[{"role":"user","content":"u"},{"type":"function_call","call_id":"c1","name":"f","arguments":"{\"n\": 1.0, \"t\": 1e-7, \"z\": -0.0, \"e\": 1e22, \"p\": 2.50}"},{"type":"function_call_output","call_id":"c1","output":"r"},{"role":"user","content":"v"}]}
+            .responses =
+            \\{"input":[{"role":"user","content":"u"},{"type":"function_call","call_id":"c1","name":"f","arguments":"{\"n\": 1.0, \"t\": 1e-7, \"z\": -0.0, \"e\": 1e22, \"p\": 2.50}"},{"type":"function_call_output","call_id":"c1","output":"r"},{"role":"user","content":"v"}]}
             ,
         },
         // A tool schema with the same numbers.
         .{
-            .chat = \\{"messages":[{"role":"user","content":"u"}],"tools":[{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object","properties":{"x":{"type":"number","minimum":0.0,"maximum":1e22,"multipleOf":1e-7}}}}}]}
+            .chat =
+            \\{"messages":[{"role":"user","content":"u"}],"tools":[{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object","properties":{"x":{"type":"number","minimum":0.0,"maximum":1e22,"multipleOf":1e-7}}}}}]}
             ,
-            .messages = \\{"messages":[{"role":"user","content":"u"}],"tools":[{"name":"f","description":"d","input_schema":{"type":"object","properties":{"x":{"type":"number","minimum":0.0,"maximum":1e22,"multipleOf":1e-7}}}}]}
+            .messages =
+            \\{"messages":[{"role":"user","content":"u"}],"tools":[{"name":"f","description":"d","input_schema":{"type":"object","properties":{"x":{"type":"number","minimum":0.0,"maximum":1e22,"multipleOf":1e-7}}}}]}
             ,
-            .responses = \\{"input":[{"role":"user","content":"u"}],"tools":[{"type":"function","name":"f","description":"d","parameters":{"type":"object","properties":{"x":{"type":"number","minimum":0.0,"maximum":1e22,"multipleOf":1e-7}}}}]}
+            .responses =
+            \\{"input":[{"role":"user","content":"u"}],"tools":[{"type":"function","name":"f","description":"d","parameters":{"type":"object","properties":{"x":{"type":"number","minimum":0.0,"maximum":1e22,"multipleOf":1e-7}}}}]}
             ,
         },
         // An empty assistant turn between user turns, and an empty user turn last.
         .{
-            .chat = \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":""},{"role":"user","content":"v"},{"role":"assistant","content":"a"},{"role":"user","content":""}]}
+            .chat =
+            \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":""},{"role":"user","content":"v"},{"role":"assistant","content":"a"},{"role":"user","content":""}]}
             ,
-            .messages = \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":""},{"role":"user","content":"v"},{"role":"assistant","content":"a"},{"role":"user","content":""}]}
+            .messages =
+            \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":""},{"role":"user","content":"v"},{"role":"assistant","content":"a"},{"role":"user","content":""}]}
             ,
-            .responses = \\{"input":[{"role":"user","content":"u"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":""}]},{"role":"user","content":"v"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a"}]},{"role":"user","content":""}]}
+            .responses =
+            \\{"input":[{"role":"user","content":"u"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":""}]},{"role":"user","content":"v"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a"}]},{"role":"user","content":""}]}
             ,
         },
         // Reasoning in two pieces.
         .{
-            .chat = \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":"a","reasoning_content":"r1\nr2"},{"role":"user","content":"v"}]}
+            .chat =
+            \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":"a","reasoning_content":"r1\nr2"},{"role":"user","content":"v"}]}
             ,
-            .messages = \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":[{"type":"thinking","thinking":"r1","signature":""},{"type":"thinking","thinking":"r2","signature":""},{"type":"text","text":"a"}]},{"role":"user","content":"v"}]}
+            .messages =
+            \\{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":[{"type":"thinking","thinking":"r1","signature":""},{"type":"thinking","thinking":"r2","signature":""},{"type":"text","text":"a"}]},{"role":"user","content":"v"}]}
             ,
-            .responses = \\{"input":[{"role":"user","content":"u"},{"type":"reasoning","summary":[{"type":"summary_text","text":"r1"},{"type":"summary_text","text":"r2"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a"}]},{"role":"user","content":"v"}]}
+            .responses =
+            \\{"input":[{"role":"user","content":"u"},{"type":"reasoning","summary":[{"type":"summary_text","text":"r1"},{"type":"summary_text","text":"r2"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a"}]},{"role":"user","content":"v"}]}
             ,
         },
     };
@@ -2791,19 +2809,8 @@ test "anthropic stream arms may_continue and single-counts metrics across contin
 
     var xfm: trunk_mod.Trunk = undefined;
     xfm.spec = .{};
-    var gen1: generate_mod.Generator = undefined;
-    gen1.xfm = &xfm;
-    gen1.prompt_ids_owned = &.{};
-    gen1.generated_ids = .empty;
-    gen1.drafter_on = false;
-    gen1.mtp = null;
-    gen1.dflash = null;
-    gen1.mtp_attempted = 0;
-    gen1.mtp_lookup = .{};
-    gen1.dflash_state = .{};
-    gen1.eos_token_ids = &eos;
+    var gen1 = generate_mod.Generator.initForTest(&xfm, undefined, &eos, std.testing.io);
     gen1.stop_token = eos_id;
-    gen1.pending = null;
 
     var first_slot_ref: ?*scheduler_mod.Slot = null;
     defer if (first_slot_ref) |s| {

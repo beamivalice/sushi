@@ -5487,3 +5487,121 @@ test "R3S-11: live_unflushed idle park does not starve tiers_declined rearm chec
     }
     try testing.expect(fired);
 }
+
+test "releaseRequestState frees Cooler slot KV, SSM/QSA, and Generator GPU state and trims pool before drainSlots" {
+    try mlx.requireGpu();
+    const ta = testing.allocator;
+    const cooler_side = @import("cooler_side.zig");
+    const ledger_mod = @import("ledger.zig");
+    const qsa_state = @import("qwen4/qwen4_qsa_state.zig");
+
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    mlx.engine.close();
+    mlx.engine.trim();
+    const baseline = mlx.engine.poolTotal();
+
+    var led: ledger_mod.Ledger = .{};
+    led.setBudget(1 << 30);
+    try led.reserve(.state, 16 << 20, null);
+
+    var cfg = ModelConfig{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 2,
+        .full_attention_interval = 2,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .spec1,
+    };
+    cooler_side.forTest(&cfg, true);
+    cfg.static_ledger = &led;
+
+    var reg = try ModelRegistry.init(ta, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const model = try reg.registerStub("cooler-release", "/stub", 1);
+    model.config = &cfg;
+    defer model.config = null;
+
+    var slot = Slot.initForTest(testing.io, ta, model);
+    var gen_xfm: trunk.Trunk = undefined;
+    gen_xfm.s = s;
+    gen_xfm.config = cfg;
+    gen_xfm.arch_state = .{};
+    defer {
+        slot.cache.deinit();
+        if (slot.ssm_entries) |entries| {
+            for (entries) |*e| {
+                trunk.ssmFreeSpecCapture(e);
+                trunk.ssm_cache.ssmFreeFixed(e);
+                if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+                if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+                qsa_state.ssmFreeQsaState(e);
+            }
+            ta.free(entries);
+        }
+        if (slot.vision_embeddings) |ve| _ = mlx.mlx_array_free(ve);
+        if (slot.legacy_gen) |*g| g.deinit(ta);
+    }
+    slot.cache.deinit();
+    slot.cache = try KVCache.initWithConfig(ta, 2, .affine(8));
+    slot.cache.entries[1].keys = try mlx_pages.inPlaceBuffer(&.{ 1, 2, 256, 64 }, .uint32, s);
+    slot.cache.entries[1].values = try mlx_pages.inPlaceBuffer(&.{ 1, 2, 256, 64 }, .uint32, s);
+    slot.cache.entries[1].keys_scales = try mlx_pages.inPlaceBuffer(&.{ 1, 2, 256, 4 }, .bfloat16, s);
+    slot.cache.entries[1].keys_biases = try mlx_pages.inPlaceBuffer(&.{ 1, 2, 256, 4 }, .bfloat16, s);
+    slot.cache.entries[1].values_scales = try mlx_pages.inPlaceBuffer(&.{ 1, 2, 256, 4 }, .bfloat16, s);
+    slot.cache.entries[1].values_biases = try mlx_pages.inPlaceBuffer(&.{ 1, 2, 256, 4 }, .bfloat16, s);
+    slot.cache.entries[1].offset = 256;
+    slot.cache.entries[1].initialized = true;
+    slot.cache.step = 256;
+
+    const entries = try ta.alloc(trunk.SSMCacheEntry, 2);
+    for (entries) |*e| e.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4 };
+    slot.ssm_entries = entries;
+    try mlx.check(mlx.mlx_zeros(&entries[0].ssm_state, &.{ 1, 16, 128, 128 }, 4, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(entries[0].ssm_state));
+    entries[0].initialized = true;
+    const acc = qsa_state.qsaAccel(&entries[1]);
+    acc.pooled_buf = try mlx_pages.inPlaceBuffer(&.{ 1, 512, 128 }, .bfloat16, s);
+    acc.score_buf = try mlx_pages.inPlaceBuffer(&.{ 1, 1, 128, 512 }, .float32, s);
+    try mlx.check(mlx.mlx_array_eval(acc.pooled_buf.array));
+    try mlx.check(mlx.mlx_array_eval(acc.score_buf.array));
+
+    var ve = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&ve, &.{ 1, 64, 128 }, 3, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(ve));
+    slot.vision_embeddings = ve;
+
+    var last_h = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&last_h, &.{ 1, 1, 256 }, 3, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(last_h));
+    var gen = Generator.initForTest(&gen_xfm, slot.ctx, &.{}, testing.io);
+    gen.max_tokens = 16;
+    gen.prompt_tokens = 1;
+    gen.completion_tokens = 3;
+    gen.last_hidden = last_h;
+    gen.has_last_hidden = true;
+    slot.legacy_gen = gen;
+
+    slot.ledger = .{ .reach = 16 << 20 };
+    slot.bindCtxForTest();
+    try testing.expect(slot.cache.residentBytes() > 0);
+    try testing.expect(mlx.engine.poolTotal() > baseline);
+
+    // Release request state WITHOUT calling `complete()` / `drainSlots()` / `Slot.deinit()`.
+    releaseRequestState(&slot, "slot release");
+    try testing.expectEqual(@as(u64, 0), led.of(.state));
+    try testing.expectEqual(@as(u64, 0), slot.cache.residentBytes());
+    try testing.expectEqual(@as(u64, 0), scheduler.slotStateBytes(&slot));
+    try testing.expect(slot.vision_embeddings == null);
+    try testing.expect(!slot.legacy_gen.?.has_last_hidden);
+    // Scalar metrics on Generator remain intact for post-release logging.
+    try testing.expectEqual(@as(usize, 3), slot.legacy_gen.?.completion_tokens);
+    try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
+    try testing.expectEqual(baseline, mlx.engine.poolTotal());
+}

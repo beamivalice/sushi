@@ -217,6 +217,7 @@ pub fn loadQsaHistoryFile(self: *DiskTier, id: u64, n_layers: usize) !trunk_mod.
     const rd = self.reading();
     defer rd.end();
     const cpu = rd.s;
+    defer if (mlx.engine.isStream(cpu)) mlx.engine.trim();
     const path = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/qsa.safetensors", .{ self.root, id });
     defer self.allocator.free(path);
     if (self.fs.size(path) == null) return error.DiskCacheNoCheckpoint;

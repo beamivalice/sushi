@@ -3172,19 +3172,8 @@ test "responses stream arms may_continue and single-counts metrics across contin
     const eos = [_]u32{eos_id};
     var xfm: trunk_mod.Trunk = undefined;
     xfm.spec = .{};
-    var gen1: generate_mod.Generator = undefined;
-    gen1.xfm = &xfm;
-    gen1.prompt_ids_owned = &.{};
-    gen1.generated_ids = .empty;
-    gen1.drafter_on = false;
-    gen1.mtp = null;
-    gen1.dflash = null;
-    gen1.mtp_attempted = 0;
-    gen1.mtp_lookup = .{};
-    gen1.dflash_state = .{};
-    gen1.eos_token_ids = &eos;
+    var gen1 = generate_mod.Generator.initForTest(&xfm, undefined, &eos, std.testing.io);
     gen1.stop_token = eos_id;
-    gen1.pending = null;
 
     var first_slot_ref: ?*scheduler_mod.Slot = null;
     defer if (first_slot_ref) |s| {

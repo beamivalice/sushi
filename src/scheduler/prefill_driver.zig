@@ -917,6 +917,8 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 }
                 lk.mtp = null;
             }
+            // Return any rejected spec-snap or lookup scratch buffers to Metal before `plan()` reserves.
+            if (mlx.engine.isStream(xfm_ptr.s)) mlx.engine.trim();
             if (restore_tape_emit.tapeOn()) restore_tape_emit.tapeLookup(.{
                 .hc = hc,
                 .request = slot.request_id,

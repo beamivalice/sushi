@@ -33,7 +33,7 @@ pub fn coolerGap(config: *const ModelConfig) ?[]const u8 {
 
 test "qwen4 cooler: an STQ pack and the BF16 checkpoint take the engine, no other format, and the opt-out outranks it" {
     const cooler_side = @import("../cooler_side.zig");
-    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true }};
+    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true } };
     try std.testing.expect(cooler_side.sideOf(&c) == .engine);
     c.trunk_quant = .{ .codebook = .spec1 };
     try std.testing.expect(cooler_side.sideOf(&c) == .engine);
@@ -712,4 +712,65 @@ test "qwen4 plan_exec: 32-row joined decode decouples MTP/verify-only fixed ring
         }
         try t.expectEqual(asks0, core.stats().closed_asks);
     }
+}
+
+test "qwen4_store: ensureQsaLayerFixed trims replaced pooled and score buffers on Cooler stream" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const mlx_pages = @import("../mlx_pages.zig");
+    const trunk_mod = @import("../trunk.zig");
+    const qwen4_store = @import("qwen4_store.zig");
+    const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
+    const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
+
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const wide = core.widePhase();
+    defer wide.end();
+
+    // Force composed score bank path (non-NAX geometry) so score_buf replacement is also exercised.
+    const fused_was = qwen4_qsa_select.qsa_score_fused_override;
+    qwen4_qsa_select.qsa_score_fused_override = false;
+    defer qwen4_qsa_select.qsa_score_fused_override = fused_was;
+
+    const cfg: ModelConfig = .{ .model_type = "qwen4_exp", .indexer_head_dim = 128, .indexer_n_heads = 4, .indexer_compress_ratio = 4, .indexer_budget = 2048 };
+    var entries: [3]trunk_mod.SSMCacheEntry = undefined;
+    for (&entries) |*e| {
+        e.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4 };
+    }
+    defer for (&entries) |*e| qwen4_qsa_state.ssmFreeQsaState(e);
+
+    // Seed restored pooled history across layers, then reserve to a larger reach.
+    for (&entries) |*e| {
+        var pooled = try mlx_pages.inPlaceBuffer(&.{ 1, 1024, 128 }, .bfloat16, s);
+        errdefer pooled.deinit();
+        try mlx.check(mlx.mlx_array_eval(pooled.array));
+        e.qsa_pooled = pooled.array;
+        pooled = .none;
+        var aux = try mlx_pages.ringBuffer(&.{ 1, 4, 128 }, .bfloat16, s);
+        errdefer aux.deinit();
+        try mlx.check(mlx.mlx_array_eval(aux.array));
+        e.aux_state = aux.array;
+        aux = .none;
+    }
+    mlx.engine.close();
+    mlx.engine.trim();
+
+    qwen4_qsa_state.reserveQsaHistory(&entries, .{ .reserve = 16384, .end = 16384 });
+    for (&entries) |*e| {
+        try qwen4_store.ensureQsaLayerFixed(e, 1, 128, 4, 4, 16384, &cfg, false, s);
+    }
+    try t.expectEqual(@as(u64, 0), mlx.engine.poolFree());
+
+    // Growing again replaces both `pooled_buf` and `score_buf` and must leave zero free buffers stranded.
+    qwen4_qsa_state.reserveQsaHistory(&entries, .{ .reserve = 32768, .end = 32768 });
+    for (&entries) |*e| {
+        try qwen4_store.ensureQsaLayerFixed(e, 1, 128, 4, 4, 32768, &cfg, false, s);
+    }
+    try t.expectEqual(@as(u64, 0), mlx.engine.poolFree());
 }

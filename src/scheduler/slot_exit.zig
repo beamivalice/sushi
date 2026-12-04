@@ -59,8 +59,10 @@ pub fn releaseStateOnce(slot: *const PrefixSlot, reason: []const u8, hooks: *con
 fn flushCancelledDisk(slot: *const PrefixSlot, hooks: *const PrefixHooks) void {
     if (slot.model.prefix_cache) |*hc| {
         if (slot.model.handle) |h| {
+            const s = arch_handle.stream(h);
             const flushed = hc.disk_dirty;
-            hc.flushPendingDisk(arch_handle.stream(h));
+            hc.flushPendingDisk(s);
+            if (mlx.engine.isStream(s)) mlx.engine.trim();
             if (flushed) hooks.sync_parked(slot.model);
         }
     }

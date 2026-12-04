@@ -450,3 +450,141 @@ test "handoffHistory settles the MLX error latch and leaves no partial QSA banks
     try testing.expect(!mlx.errorPending());
     try testing.expect(!qsa_state.checkpointHasQsaPooled(&cps[0]));
 }
+
+test "releaseRequestState frees grouped Cooler slot SSM/QSA state, detaches group without re-exporting on repack, and drops cleanly" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const ta = testing.allocator;
+    const cooler_side = @import("../cooler_side.zig");
+    const mlx_pages = @import("../mlx_pages.zig");
+    const qsa_state = @import("qwen4_qsa_state.zig");
+    const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
+    const ssm_cache = @import("../ssm_cache.zig");
+    const ForwardCtx = @import("../model_handle.zig").ForwardCtx;
+
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var cfg = ModelConfig{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 2,
+        .full_attention_interval = 2,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .spec1,
+    };
+    cooler_side.forTest(&cfg, true);
+
+    var reg = try model_registry_mod.ModelRegistry.init(ta, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const model = try reg.registerStub("cooler-group-release", "/stub", 1);
+    model.config = &cfg;
+    defer model.config = null;
+
+    var group: ssm_cache.PersistentSsmGroup = .{ .allocator = ta };
+    defer group.deinit();
+    const kinds = [_]ssm_cache.SsmMergeKind{
+        .{ .linear = true, .ple = false },
+        .{ .linear = false, .ple = false },
+    };
+
+    const makeEntries = struct {
+        fn build(alloc: std.mem.Allocator, stream: mlx.mlx_stream, seed: f32) ![]trunk_mod.SSMCacheEntry {
+            const entries = try alloc.alloc(trunk_mod.SSMCacheEntry, 2);
+            errdefer alloc.free(entries);
+            for (entries) |*e| e.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4 };
+            const val = try mlx.newFloat(seed);
+            defer _ = mlx.mlx_array_free(val);
+            try mlx.check(mlx.mlx_full(&entries[0].conv_state, &.{ 1, 2, 4 }, 3, val, .float32, stream));
+            try mlx.check(mlx.mlx_full(&entries[0].ssm_state, &.{ 1, 2, 4, 4 }, 4, val, .float32, stream));
+            try mlx.check(mlx.mlx_array_eval(entries[0].conv_state));
+            try mlx.check(mlx.mlx_array_eval(entries[0].ssm_state));
+            entries[0].initialized = true;
+            const acc = qsa_state.qsaAccel(&entries[1]);
+            acc.pooled_buf = try mlx_pages.inPlaceBuffer(&.{ 1, 256, 128 }, .bfloat16, stream);
+            acc.score_buf = try mlx_pages.inPlaceBuffer(&.{ 1, 1, 128, 256 }, .float32, stream);
+            try mlx.check(mlx.mlx_array_eval(acc.pooled_buf.array));
+            try mlx.check(mlx.mlx_array_eval(acc.score_buf.array));
+            try mlx.check(mlx.mlx_slice(&entries[1].qsa_pooled, acc.pooled_buf.array, &.{ 0, 0, 0 }, 3, &.{ 1, 64, 128 }, 3, &.{ 1, 1, 1 }, 3, stream));
+            entries[1].initialized = true;
+            return entries;
+        }
+        fn free(alloc: std.mem.Allocator, entries: []trunk_mod.SSMCacheEntry) void {
+            for (entries) |*e| {
+                trunk_mod.ssmFreeSpecCapture(e);
+                trunk_mod.ssm_cache.ssmFreeFixed(e);
+                if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+                if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+                qsa_state.ssmFreeQsaState(e);
+            }
+            alloc.free(entries);
+        }
+    };
+
+    var slot_a = Slot.initForTest(testing.io, ta, model);
+    const entries_a = try makeEntries.build(ta, s, 1.0);
+    slot_a.ssm_entries = entries_a;
+    slot_a.bindCtxForTest();
+    defer {
+        slot_a.cache.deinit();
+        makeEntries.free(ta, entries_a);
+    }
+
+    var slot_b = Slot.initForTest(testing.io, ta, model);
+    const entries_b = try makeEntries.build(ta, s, 2.0);
+    slot_b.ssm_entries = entries_b;
+    slot_b.bindCtxForTest();
+    defer {
+        slot_b.cache.deinit();
+        makeEntries.free(ta, entries_b);
+    }
+
+    var ctxs2 = [_]*ForwardCtx{ &slot_a.ctx, &slot_b.ctx };
+    const bound = try qwen4_ssm_group.ssmBindTickState(ta, s, &group, &ctxs2, &kinds, true);
+    try testing.expect(!bound.owned);
+    try testing.expect(group.live);
+    try testing.expectEqual(@as(usize, 2), group.n);
+    try testing.expect(entries_a[0].group == &group);
+    try testing.expect(entries_b[0].group == &group);
+
+    // Releasing grouped slot A must eagerly free its per-slot SSM/QSA state, detach it from `group`,
+    // and trim Cooler's pool while leaving sibling slot B's `group.layers` intact.
+    scheduler_mod.releaseRequestState(&slot_a, "slot release");
+    try testing.expect(entries_a[0].conv_state.ctx == null);
+    try testing.expect(entries_a[0].ssm_state.ctx == null);
+    try testing.expect(!entries_a[0].initialized);
+    try testing.expect(entries_a[0].group == null);
+    try testing.expectEqual(@as(u16, 0), entries_a[0].group_row);
+    try testing.expectEqual(@as(u16, 0), entries_a[0].group_layer);
+    try testing.expect(entries_a[1].qsa_pooled.ctx == null);
+    try testing.expect(qsa_state.qsaAccelConst(&entries_a[1]).pooled_buf.array.ctx == null);
+    try testing.expect(qsa_state.qsaAccelConst(&entries_a[1]).score_buf.array.ctx == null);
+    try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
+    try testing.expect(group.live);
+    try testing.expect(entries_b[0].group == &group);
+
+    // Surviving sibling slot B repacks the group on its next tick; `ssmExportRow` must skip detached slot A
+    // rather than materializing fresh conv/ssm buffers back onto the dead slot.
+    var ctxs1 = [_]*ForwardCtx{&slot_b.ctx};
+    const repacked = try qwen4_ssm_group.ssmBindTickState(ta, s, &group, &ctxs1, &kinds, true);
+    try testing.expect(!repacked.owned);
+    try testing.expectEqual(@as(usize, 1), group.n);
+    try testing.expect(entries_b[0].group == &group);
+    try testing.expect(entries_a[0].conv_state.ctx == null);
+    try testing.expect(entries_a[0].ssm_state.ctx == null);
+    try testing.expect(!entries_a[0].initialized);
+
+    // Releasing the last remaining grouped member and then calling `ssmGroupDropMember` (mirroring `drainSlots`)
+    // must match by `entries_b.ptr` and clear `group.layers` cleanly.
+    scheduler_mod.releaseRequestState(&slot_b, "slot release");
+    try testing.expect(entries_b[0].group == null);
+    try testing.expect(qsa_state.qsaAccelConst(&entries_b[1]).pooled_buf.array.ctx == null);
+    try qwen4_ssm_group.ssmGroupDropMember(&group, s, entries_b);
+    try testing.expect(!group.live);
+    try testing.expectEqual(@as(usize, 0), group.n);
+}

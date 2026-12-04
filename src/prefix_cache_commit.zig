@@ -767,6 +767,7 @@ fn buildPendingDiskRecord(
 
 /// Write one idle RAM entry to the SSD tier and verify durability; returns true when marked `spill_durable`.
 fn spillOneIdleEntry(d: *kv_disk_cache.DiskTier, e: *Entry, errs_before: u64, s: mlx.mlx_stream) bool {
+    defer if (mlx.engine.isStream(s)) mlx.engine.trim();
     const specs = entrySpecCommits(e);
     if (e.rows) |*rows| {
         const media = MediaStamp.of(e.vision_key, e.media_start);
@@ -831,6 +832,8 @@ fn spillOneIdleEntry(d: *kv_disk_cache.DiskTier, e: *Entry, errs_before: u64, s:
 fn flushPendingRecordImpl(allocator: std.mem.Allocator, pending_ptr: *PendingDiskFlush, d: *kv_disk_cache.DiskTier, s: mlx.mlx_stream) void {
     const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
     defer if (owned_wide) |w| w.end();
+    // LIFO: `pending_ptr.deinit` frees snapshot handles first, then `trim()` returns their buffers to Metal.
+    defer if (mlx.engine.isStream(s)) mlx.engine.trim();
     defer pending_ptr.deinit(allocator);
     const p_dflash: ?kv_disk_cache.SpecCommit = if (pending_ptr.dflash) |*df| .{
         .entries = df.snapshot.entries,
@@ -916,8 +919,10 @@ fn writeThroughHybridImpl(
     s: mlx.mlx_stream,
 ) void {
     if (live_ssm.len > 0 and cps.len == 0 and restored == null) return;
+    // LIFO: drop lent views and settle checkpoints first, then return chunk/checkpoint scratch to Metal.
+    defer if (mlx.engine.isStream(s)) mlx.engine.trim();
     const lent = cps.len > 0 and live_ssm.len > 0 and !checkpointHasQsaPooled(&cps[cps.len - 1]);
-    if (lent) prefix_arch.aux.handoffQsaHistoryToLatest(cps, live_ssm, s) catch |err| {
+    if (lent) prefix_arch.aux.lendQsaHistoryToLatest(cps, live_ssm, s) catch |err| {
         log.warn("  [disk-cache] prefill write-through: QSA history not lent: {s}\n", .{@errorName(err)});
     };
     defer if (lent) prefix_arch.aux.dropQsaHistory(&cps[cps.len - 1]);

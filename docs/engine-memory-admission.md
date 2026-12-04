@@ -628,8 +628,12 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
   `mlx.engine.close()`. The cleanup once billed first and let `Slot.deinit` park DeepSeek's decode state after it, on
   no line. Its reservation and the state it took over become what the model parks (`parked`, `sched.parkedStateBytes`)
   in one step (`Ledger.replace`); held past the bill is logged by name. A cancelled slot that flushes pending disk
-  writes at cleanup syncs `.parked` right after the flush, mirroring `finishSlot`. The pool keeps no free buffer past
-  the request (`cooler.restCap` is 0): what it kept would be held outside every line.
+  writes at cleanup syncs `.parked` right after the flush, mirroring `finishSlot`. Inside `arch/sched.releaseState`,
+  before `requestEnded` returns the reservation, the slot eagerly frees its GPU-backed KV cache, SSM/QSA
+  entries, `Generator` draft/hidden buffers, ring checkpoints, and vision embeddings, and trims Cooler's pool
+  (`mlx.engine.close()` + `mlx.engine.trim()`), so queued requests never race with a draining slot's VRAM. The pool
+  keeps no free buffer past the request (`cooler.restCap` is 0): what it kept would be held outside every line;
+  `slot_outcome.finishSlot` and `flushCancelledDisk` trim Cooler's pool after post-finish disk flush/spill too.
 - **C1**: on both Hy4 tinies the device lines equal the engine's own count of what the load holds (pool buffers free
   ones included, arena, mapped regions in whole pages, slabs) after the load and after each request
   (`hy4_ledger_test.zig`).
@@ -707,10 +711,13 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
   / 11,647 MiB uncredited). The grown buffers alone exceed the restored rows' 1,750 MiB, so those rows were freed
   before the peak.
 - A warm restore whose buffers hold the prompt but not the reservation (seq <= C < R) is grown to R before the
-  prefill's first chunk (`KVCache.growToReservation`), one KV layer per eval, so it bills one window of old rows
-  (`oldBuffersInEvalWindow`) for a donated restore and nothing for a share. At a 128k entry, kv8: +170 MiB on
-  qwen4_exp and +212.5 MiB on mimo_v2 over the bill without the grow; growing at the first decode step instead
-  held every layer's old rows at once.
+  prefill's first chunk (`KVCache.growToReservation`, `KVCache.preallocateGlobalLayer`, and
+  `qwen4_store.ensureQsaLayerFixed`), settling each replaced payload/QSA/score buffer with `mlx_pages.settleGrown`
+  (`mlx.engine.trim()` on Cooler) so replaced buffers return to Metal instead of parking in Cooler's free list across
+  layers. Likewise `kv_disk_restore`, `qwen4_disk_qsa.loadQsaHistoryFile`, `prefill_driver.restore`,
+  `prefix_cache_commit` write-through/flush/spill, and checkpoint thinning trim Cooler's pool on exit. At a 128k entry,
+  kv8: +170 MiB on qwen4_exp and +212.5 MiB on mimo_v2 over the bill without the grow; growing at the first decode step
+  instead held every layer's old rows at once.
 - **A cold prefill grows the request's cache to its reservation inside its first chunk** (the KV of every attention
   layer and the MTP head, and the QSA history): those buffers are the request's commit, billed at admission, so the
   chunk's pool cap rises by their exact bytes as they are made (`engine.roomFor`, taken once by the `mlx_pages`
