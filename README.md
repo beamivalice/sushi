@@ -8,7 +8,7 @@ A local AI server for low-bit, very high quality Sushi quants, using custom Sush
 
 Usage see [recommended launch commands and coding agent usage](docs/usage.md).
 Which pack suits your Mac, and running a bigger one from the SSD: [Choosing a pack and streaming](docs/usage-streaming.md).
-Multi-pass looped reasoning and `LoopCD-Hidden` on DeepSeek-V4.1 & Qwen3.8: [Looped reasoning guide](docs/usage-loop.md).
+Multi-pass looped reasoning and `LoopCD-Hidden` on DeepSeek-V4.1 & Qwen3.8 STQ packs (Cooler-only): [Looped reasoning guide](docs/usage-loop.md).
 
 * [DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw) (pack revision 2.0, requires 96 GB+ and sushi 1.5.0 or later, experts [streamed](#streaming), text and image input; generates on Sushi Cooler across all Apple Silicon GPUs, and `--ds41-mlx-engine` or the model's settings page go back to legacy MLX in `1.x` before MLX is cut in `2.0`)
 * [DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw) (requires 64 GB+ and sushi 1.8.1 or later, every expert resident on 256 GB, [streamed](docs/dsv41-64gb-mac.md) with `--expert-cache-bias` on 64 and 96 GB, 13-20% faster decode from 1.7.4 on an M5 Ultra, 8-category Cooler KLD 0.0607 against the 1.75bpw pack's 0.1525 on the same fixture, text and image input; generates on Sushi Cooler)
