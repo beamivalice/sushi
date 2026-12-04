@@ -591,22 +591,29 @@ pub fn copySidecars(allocator: std.mem.Allocator, io: std.Io, src_dir: std.Io.Di
         names.deinit(allocator);
     }
     var has_root_tokenizer = false;
+    var has_root_template = false;
     var it = src_dir.iterate();
     while (try it.next(io)) |entry| {
         if (sidecarWanted(entry.name, entry.kind)) {
             if (std.mem.eql(u8, entry.name, "tokenizer.json")) has_root_tokenizer = true;
+            if (std.mem.eql(u8, entry.name, "chat_template.jinja")) has_root_template = true;
             try names.ensureUnusedCapacity(allocator, 1);
             names.appendAssumeCapacity(try allocator.dupe(u8, entry.name));
         }
     }
     for (names.items) |n| try src_dir.copyFile(n, out_dir, n, io, .{});
     var copied = names.items.len;
-    if (!has_root_tokenizer) {
-        if (src_dir.copyFile("tokenizer-compat/tokenizer.json", out_dir, "tokenizer.json", io, .{})) |_| {
-            copied += 1;
-        } else |err| switch (err) {
-            error.FileNotFound, error.NotDir => {},
-            else => return err,
+    for ([_]struct { present: bool, compat: []const u8, dest: []const u8 }{
+        .{ .present = has_root_tokenizer, .compat = "tokenizer-compat/tokenizer.json", .dest = "tokenizer.json" },
+        .{ .present = has_root_template, .compat = "tokenizer-compat/chat_template.jinja", .dest = "chat_template.jinja" },
+    }) |f| {
+        if (!f.present) {
+            if (src_dir.copyFile(f.compat, out_dir, f.dest, io, .{})) |_| {
+                copied += 1;
+            } else |err| switch (err) {
+                error.FileNotFound, error.NotDir => {},
+                else => return err,
+            }
         }
     }
     return copied;

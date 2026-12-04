@@ -487,21 +487,28 @@ pub fn stageLayer(allocator: std.mem.Allocator, io: std.Io, map: *const PackMap,
     var src_dir = try cwd.openDir(io, stage.source_dir_abs, .{ .iterate = true });
     defer src_dir.close(io);
     var has_root_tokenizer = false;
+    var has_root_template = false;
     var sit = src_dir.iterate();
     while (try sit.next(io)) |entry| {
         if ((entry.kind != .file and entry.kind != .sym_link) or entry.name[0] == '.' or std.mem.endsWith(u8, entry.name, ".safetensors") or std.mem.endsWith(u8, entry.name, ".json") and (std.mem.eql(u8, entry.name, "config.json") or std.mem.eql(u8, entry.name, "model.safetensors.index.json"))) continue;
         if (!(std.mem.endsWith(u8, entry.name, ".json") or std.mem.endsWith(u8, entry.name, ".txt") or std.mem.endsWith(u8, entry.name, ".jinja"))) continue;
         if (std.mem.eql(u8, entry.name, "tokenizer.json")) has_root_tokenizer = true;
+        if (std.mem.eql(u8, entry.name, "chat_template.jinja")) has_root_template = true;
         var tb: [std.fs.max_path_bytes]u8 = undefined;
         try link(io, dir, try std.fmt.bufPrint(&tb, "{s}/{s}", .{ stage.source_dir_abs, entry.name }), entry.name);
     }
-    if (!has_root_tokenizer) {
-        if (src_dir.statFile(io, "tokenizer-compat/tokenizer.json", .{})) |_| {
-            var tb: [std.fs.max_path_bytes]u8 = undefined;
-            try link(io, dir, try std.fmt.bufPrint(&tb, "{s}/tokenizer-compat/tokenizer.json", .{stage.source_dir_abs}), "tokenizer.json");
-        } else |err| switch (err) {
-            error.FileNotFound, error.NotDir => {},
-            else => return err,
+    for ([_]struct { present: bool, compat: []const u8, dest: []const u8 }{
+        .{ .present = has_root_tokenizer, .compat = "tokenizer-compat/tokenizer.json", .dest = "tokenizer.json" },
+        .{ .present = has_root_template, .compat = "tokenizer-compat/chat_template.jinja", .dest = "chat_template.jinja" },
+    }) |f| {
+        if (!f.present) {
+            if (src_dir.statFile(io, f.compat, .{})) |_| {
+                var tb: [std.fs.max_path_bytes]u8 = undefined;
+                try link(io, dir, try std.fmt.bufPrint(&tb, "{s}/{s}", .{ stage.source_dir_abs, f.compat }), f.dest);
+            } else |err| switch (err) {
+                error.FileNotFound, error.NotDir => {},
+                else => return err,
+            }
         }
     }
 }

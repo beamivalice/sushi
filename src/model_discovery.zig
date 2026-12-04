@@ -1414,9 +1414,11 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
 /// for "this is an instruct/chat model" used to gate chat/tool capabilities on
 /// unloaded stubs.
 fn hasChatTemplate(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) bool {
-    if (dir.statFile(io, "chat_template.jinja", .{})) |st| {
-        if (st.kind == .file) return true;
-    } else |_| {}
+    for ([_][]const u8{ "chat_template.jinja", "tokenizer-compat/chat_template.jinja" }) |rel| {
+        if (dir.statFile(io, rel, .{})) |st| {
+            if (st.kind == .file) return true;
+        } else |_| {}
+    }
     var f = dir.openFile(io, "tokenizer_config.json", .{}) catch return false;
     defer f.close(io);
     var rbuf: [4096]u8 = undefined;
