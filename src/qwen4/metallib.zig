@@ -114,6 +114,13 @@ fn qsaScoreFcFilter(targs: []const custom.RuntimeTarg) bool {
     return (nsg == 4 and useh4 == 0) or (nsg == 8 and useh4 == 1);
 }
 
+fn qsaScoreSimdFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const arm = findIntTarg(targs, "ARM") orelse return false;
+    const nh = findIntTarg(targs, "NHVAL") orelse return false;
+    const kdim = findIntTarg(targs, "KDIMVAL") orelse return false;
+    return (arm == 0 or arm == 1) and nh >= 1 and (kdim == 128 or kdim == 256);
+}
+
 fn idxQNormRopeFcFilter(targs: []const custom.RuntimeTarg) bool {
     const hd = findIntTarg(targs, "HD") orelse return false;
     const rd = findIntTarg(targs, "RD") orelse return false;
@@ -636,7 +643,7 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = gdnNormGateInt8FcFilter,
     },
 
-    // ── qwen4_qsa_select.zig (1 NAX + 1 SIMD) ──
+    // ── qwen4_qsa_select.zig (1 NAX + 2 SIMD) ──
     .{
         .name = "sushi_qsa_score",
         .nax = true,
@@ -653,6 +660,22 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "KDIMVAL", .kind = .ct_int, .ints = &.{ 128, 256 } },
         },
         .fc_filter = qsaScoreFcFilter,
+    },
+    .{
+        .name = "sushi_qsa_score_simd",
+        .header = qsel.QSA_SCORE_SIMD_KERNEL_HEADER,
+        .source = qsel.QSA_SCORE_SIMD_KERNEL_SOURCE,
+        .inputs = &.{
+            .{ .name = "Q", .ty = fix(.bfloat16) },
+            .{ .name = "POOL", .ty = fix(.bfloat16) },
+        },
+        .outputs = &.{.{ .name = "OUT", .ty = fix(.float32) }},
+        .params = &.{
+            .{ .name = "ARM", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "NHVAL", .kind = .fc_int },
+            .{ .name = "KDIMVAL", .kind = .fc_int, .ints = &.{ 128, 256 } },
+        },
+        .fc_filter = qsaScoreSimdFcFilter,
     },
     .{
         .name = "sushi_qsa_pool_rope",
