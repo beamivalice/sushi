@@ -195,7 +195,7 @@ and the page tooltip share them.
 - **Looped reasoning (experimental)** (Models tab, per-model settings): rendered as its own **Looped reasoning (experimental)** group ONLY when
   `props.settings.loop.supported && (props.settings.loop.baked_available || props.settings.loop.active)` (falling back to
   `/v1/settings` `models[].loop` and `/v1/models` `meta.loop` for unloaded models), and hidden completely in both Compact
-  and Advanced views for unsupported architectures or models without a baked `<model-dir>/loop/` adapter. Controls:
+  and Advanced views for unsupported architectures, legacy MLX packs/loads (e.g. affine-EXL3 Qwen3.8 packs or `--*-mlx-engine` / `*_cooler: false`), or models without a baked `<model-dir>/loop/` adapter. Controls:
   **Enable looped reasoning** (`loop`, Default (Off) / On / Off), **Pass depth** (`loop_depth`, `1..8`, showing the
   `Trained for N passes` hint and `Default (N trained)` placeholder when `trained_passes > 1`), **LoopCD ω**
   (`loop_cd_omega`, `0..4`, step `0.05`), and **Reference pass** (`loop_cd_ref`, `prev` / `first`). Unlocked controls

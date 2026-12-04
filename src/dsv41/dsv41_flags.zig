@@ -98,6 +98,14 @@ pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]co
     if (use.qwen_gdn_16) return "--qwen-gdn has no effect on deepseek_v41: it has no GatedDeltaNet layers; drop the flag";
     if (use.mtp_head_kv_quant) return "--mtp-head-kv-quant has no effect on deepseek_v41: its DSpark stages keep their own windows; drop the flag";
     if (dsv41_loop.refusal(use.loop, null, if (config.dsv41) |c| c.layers else 0)) |why| return why;
+    if (use.loop.isRequested()) {
+        switch (@import("../cooler_side.zig").sideOf(config)) {
+            .mlx_by_flag => return "--loop requires Sushi Cooler on deepseek_v41: drop --ds41-mlx-engine or drop --loop",
+            .mlx_by_setting => return "--loop requires Sushi Cooler on deepseek_v41: enable ds41_cooler in model-settings.json or drop --loop",
+            .mlx_gap => return "--loop requires Sushi Cooler on deepseek_v41; drop --loop",
+            .engine, .mlx_in_test, .mlx_no_engine => {},
+        }
+    }
     return null;
 }
 

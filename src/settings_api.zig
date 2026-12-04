@@ -700,11 +700,11 @@ fn stateName(s: model_registry_mod.LoadState) []const u8 {
 }
 
 /// What an unloaded model's config.json says, read without the registry lock.
-fn stubFitFrom(row: *const ModelRow, sm: *const model_discovery.StubMeta) model_settings.Fit {
+fn stubFitFrom(row: *const ModelRow, sm: *const model_discovery.StubMeta, override: model_settings.Override) model_settings.Fit {
     const arch = if (row.fit.arch.len > 0) row.fit.arch else sm.modelType();
     const geometry = sm.found and sm.hidden_size > 0 and sm.num_hidden_layers > 0 and sm.num_experts > 0 and
         sm.num_experts_per_tok > 0 and sm.moe_intermediate_size > 0;
-    const probe = model_mod.ModelConfig{ .model_type = arch, .expert_layout = if (sm.quantized_experts) .exl3_k4 else .mxfp4_w123 };
+    const probe = models_api.stubProbeConfig(arch, sm, override);
     var fit = arch_flags.stubSettingsFit(&probe);
     // `fit.arch` must outlive the stack-allocated `StubMeta`; keep the entry's own slice.
     fit.arch = row.fit.arch;
@@ -720,15 +720,15 @@ fn stubFitFrom(row: *const ModelRow, sm: *const model_discovery.StubMeta) model_
 
 fn stubFit(io: std.Io, allocator: std.mem.Allocator, row: *const ModelRow) model_settings.Fit {
     const sm = model_discovery.readStubMeta(io, allocator, row.path);
-    return stubFitFrom(row, &sm);
+    return stubFitFrom(row, &sm, .{});
 }
 
 /// The facts only the pack's files hold, read for a loaded model as for a stub: its head, baked loop adapter, and for a stub its chat template.
-fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow) void {
+fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, override: model_settings.Override) void {
     var sm_buf: model_discovery.StubMeta = .{};
     const arch: []const u8 = if (row.loaded == null) blk: {
         sm_buf = model_discovery.readStubMeta(io, allocator, row.path);
-        row.fit = stubFitFrom(row, &sm_buf);
+        row.fit = stubFitFrom(row, &sm_buf, override);
         break :blk if (row.fit.arch.len > 0) row.fit.arch else sm_buf.modelType();
     } else row.fit.arch;
     row.fit.mtp_head = model_load.packShipsMtpHead(io, allocator, arch, row.path);
@@ -769,7 +769,7 @@ fn heldRow(e: *model_registry_mod.LoadedModel) ModelRow {
     return row;
 }
 
-fn collectRows(allocator: std.mem.Allocator, registry: *model_registry_mod.ModelRegistry) ![]ModelRow {
+fn collectRows(allocator: std.mem.Allocator, registry: *model_registry_mod.ModelRegistry, file: *const model_settings.Settings) ![]ModelRow {
     var rows = std.ArrayList(ModelRow).empty;
     errdefer rows.deinit(allocator);
     {
@@ -778,7 +778,7 @@ fn collectRows(allocator: std.mem.Allocator, registry: *model_registry_mod.Model
         var it = registry.entries.valueIterator();
         while (it.next()) |p| try rows.append(allocator, heldRow(p.*));
     }
-    for (rows.items) |*row| readPackFacts(registry.io, allocator, row);
+    for (rows.items) |*row| readPackFacts(registry.io, allocator, row, file.lookup(row.path));
     std.mem.sort(ModelRow, rows.items, {}, struct {
         fn lt(_: void, a: ModelRow, b: ModelRow) bool {
             return std.mem.lessThan(u8, a.id, b.id);
@@ -796,7 +796,7 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
     const path = model_settings.defaultPath(&path_buf);
     var file = model_settings.load(allocator, stream.io, path);
     defer file.deinit();
-    const rows = try collectRows(allocator, registry);
+    const rows = try collectRows(allocator, registry, &file);
     defer allocator.free(rows);
     const default_dir = if (io_util.homeDir()) |home|
         try std.fmt.allocPrint(allocator, "{s}/.sushi/models", .{home})
@@ -881,7 +881,9 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
         var row = heldRow(entry);
         sch.registry.mutex.unlock(sch.io);
         if (plan.model_edits.len > 0) {
-            readPackFacts(stream.io, allocator, &row);
+            var current_file = model_settings.load(allocator, stream.io, path);
+            defer current_file.deinit();
+            readPackFacts(stream.io, allocator, &row, current_file.lookup(row.path));
             model_fit = row.fit;
         }
     }
@@ -3253,5 +3255,76 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
         const file_str = try std.json.Stringify.valueAlloc(a, std.json.Value{ .float = file_w }, .{});
         defer a.free(file_str);
         try testing.expectEqualStrings(file_str, loaded_str);
+    }
+
+    // 6. Unloaded Qwen3.8 affine-EXL3 pack with a leftover `loop/` folder is gated off (supported=false, baked_available=false, save refused),
+    //    whereas a Qwen3.8 STQ pack with `loop/` is supported and available.
+    if (@import("arch/registry.zig").ofModelType("qwen4_exp") != null) {
+        var aff_tmp = testing.tmpDir(.{});
+        defer aff_tmp.cleanup();
+        try aff_tmp.dir.writeFile(io, .{
+            .sub_path = "config.json",
+            .data = "{\"model_type\":\"qwen4_exp\",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\"},\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\",\"window\":14}}",
+        });
+        try aff_tmp.dir.createDirPath(io, "loop");
+        try aff_tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{}" });
+        var aff_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const aff_path = aff_buf[0..try aff_tmp.dir.realPath(io, &aff_buf)];
+
+        var aff_row: ModelRow = .{ .id = "qwen-aff", .path = aff_path, .state = "unloaded", .bytes = 10 };
+        aff_row.fit.arch = "qwen4_exp";
+        readPackFacts(io, a, &aff_row, .{});
+        try testing.expect(!aff_row.fit.supports_loop);
+        try testing.expect(!aff_row.fit.loop_available);
+        try testing.expect(!aff_row.loop.supported);
+        try testing.expect(!aff_row.loop.baked_available);
+        try testing.expect((try save(&host, arena, io, spath, ok_plan, aff_path, aff_row.fit)) == .refused);
+
+        var stq_tmp = testing.tmpDir(.{});
+        defer stq_tmp.cleanup();
+        try stq_tmp.dir.writeFile(io, .{
+            .sub_path = "config.json",
+            .data = "{\"model_type\":\"qwen4_exp\",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\"},\"expert_quant\":{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}}",
+        });
+        try stq_tmp.dir.createDirPath(io, "loop");
+        try stq_tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{}" });
+        var stq_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const stq_path = stq_buf[0..try stq_tmp.dir.realPath(io, &stq_buf)];
+
+        var stq_row: ModelRow = .{ .id = "qwen-stq", .path = stq_path, .state = "unloaded", .bytes = 10 };
+        stq_row.fit.arch = "qwen4_exp";
+        readPackFacts(io, a, &stq_row, .{});
+        try testing.expect(stq_row.fit.supports_loop);
+        try testing.expect(stq_row.fit.loop_available);
+        try testing.expect(stq_row.loop.supported);
+        try testing.expect(stq_row.loop.baked_available);
+
+        // Single-request contradictory `{qwen_cooler: false, loop: true}` is refused on an STQ pack.
+        const contra_plan = parseRequest(arena, "{\"model\":\"qwen-stq\",\"set\":{\"qwen_cooler\":false,\"loop\":true}}").ok;
+        try testing.expect((try save(&host, arena, io, spath, contra_plan, stq_path, stq_row.fit)) == .refused);
+
+        // Per-model `qwen_cooler: false` gates the unloaded STQ stub off in `/v1/settings` and refuses loop saves.
+        var stq_cooler_off: ModelRow = .{ .id = "qwen-stq", .path = stq_path, .state = "unloaded", .bytes = 10 };
+        stq_cooler_off.fit.arch = "qwen4_exp";
+        readPackFacts(io, a, &stq_cooler_off, .{ .qwen_cooler = false });
+        try testing.expect(!stq_cooler_off.fit.supports_loop);
+        try testing.expect(!stq_cooler_off.fit.loop_available);
+        try testing.expect(!stq_cooler_off.loop.supported);
+        try testing.expect(!stq_cooler_off.loop.baked_available);
+        try testing.expect((try save(&host, arena, io, spath, ok_plan, stq_path, stq_cooler_off.fit)) == .refused);
+
+        // Launch `--qwen-mlx-engine` (`model_mod.cooler_off`) also gates the unloaded STQ stub off in `/v1/settings`.
+        {
+            const saved_off = model_mod.cooler_off;
+            defer model_mod.cooler_off = saved_off;
+            model_mod.cooler_off.insert(.qwen4);
+            var stq_flag_off: ModelRow = .{ .id = "qwen-stq", .path = stq_path, .state = "unloaded", .bytes = 10 };
+            stq_flag_off.fit.arch = "qwen4_exp";
+            readPackFacts(io, a, &stq_flag_off, .{});
+            try testing.expect(!stq_flag_off.fit.supports_loop);
+            try testing.expect(!stq_flag_off.fit.loop_available);
+            try testing.expect(!stq_flag_off.loop.supported);
+            try testing.expect(!stq_flag_off.loop.baked_available);
+        }
     }
 }
