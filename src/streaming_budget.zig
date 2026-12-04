@@ -732,10 +732,11 @@ pub fn packFromGeometry(
     var streamed = config.*;
     streamed.expert_layout = geom.layout;
     var split = geom.raw_split;
-    split.trunk +|= bills_policy.coarseHeadBytes(&streamed) +| bills_policy.fp8ExpertScratchBytes(geom.layout, geometry) +| assistant_bytes +|
-        admission.residentExtra(&streamed);
     if (!config.has_vision) split.vision = 0;
     if (!config.stream_mtp_head) split.mtp = 0;
+    split.trunk +|= bills_policy.coarseHeadBytes(&streamed) +| bills_policy.streamedRerankCoarseBill(split, &streamed) +|
+        bills_policy.fp8ExpertScratchBytes(geom.layout, geometry) +| assistant_bytes +|
+        admission.residentExtra(&streamed);
     streamed.expert_shape = geom.bill.shape;
     streamed.expert_shape.pool_bytes = config.expertPoolBytes();
     streamed.expert_shape.kept_bytes = if (config.expertKeepsScales()) geom.bill.shape.scale_bytes else 0;
@@ -2371,9 +2372,9 @@ test "bill pin: the machine-limit arithmetic" {
 
 test "bill pin: the streamed-load fit" {
     try fixtures.pinConfigs("expertStreaming", &.{
-        65536,      1006731264, 4679639040, 3154214912, 1,          0,          65536,      978283392,
-        5371112800, 3125767040, 1,          0,          65536,      585941504,  5012268760, 2733425152,
-        1,          0,          65536,      64630784,   6293757765, 2212114432, 1,          0,
+        262144,     4026630144, 9885911552, 6174113792, 1,          0,          262144,     3384765312,
+        8682114400, 5532248960, 1,          0,          262144,     1900855808, 6803941080, 4048339456,
+        1,          0,          262144,     239611904,  6731210565, 2387095552, 1,          0,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             var s = c.*;
@@ -2541,4 +2542,114 @@ test "solveMemoryBudgetForPack: --max-concurrent scales planned KV and serving a
     const min_t = tiny.too_small.min_tenths;
     try testing.expect((try solveMemoryBudgetForPack(&mlx_pack, memoryBudgetTenthsToBytes(min_t - 1), false, 0, false)) == .too_small);
     try testing.expect((try solveMemoryBudgetForPack(&mlx_pack, memoryBudgetTenthsToBytes(min_t), false, 0, false)) == .fits);
+}
+
+test "issue #469: packFromGeometry bills streamedRerankCoarseBill for Qwen4 MTP and reserves Cooler ledger floor across 12-25 GiB" {
+    try test_note.needArchs(&.{"qwen4"});
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = testing.allocator;
+
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    const saved_kvq = bills_server_state.configured_kv_quant;
+    const saved_disk = bills_server_state.prefix_cache_disk_flag;
+    const saved_ram = bills_server_state.prefix_cache_mem_flag;
+    const saved_conc = bills_server_state.max_concurrent_flag;
+    defer {
+        bills_server_state.server_config.max_context_size = saved_ctx;
+        bills_server_state.configured_kv_quant = saved_kvq;
+        bills_server_state.prefix_cache_disk_flag = saved_disk;
+        bills_server_state.prefix_cache_mem_flag = saved_ram;
+        bills_server_state.max_concurrent_flag = saved_conc;
+    }
+
+    // Reproduce issue #469 settings: Qwen4 Cooler STQ pack, ctx_size=200000, kv_quant=6, mtp=true, vision=off.
+    bills_server_state.server_config.max_context_size = 200_000;
+    bills_server_state.configured_kv_quant = .{ .scheme = .affine, .bits = 6, .group_size = 64 };
+    bills_server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+    bills_server_state.max_concurrent_flag = 1;
+
+    var base = try syntheticQwenPack(io, a, true, true, 0);
+    defer base.streamed.deinit(a);
+    base.streamed.stream_mtp_head = true;
+    const layers: u64 = base.streamed.expertLayerCount();
+    const experts: u64 = base.streamed.keptExperts();
+    const per_expert: u64 = 1_240_000;
+    const geom: StreamingGeometry = .{
+        .layout = .exl3_k4,
+        .raw_split = .{ .trunk = 3_790 * MiB, .mtp = 1_300 * MiB, .vision = 0 },
+        .bill = .{
+            .expert_bytes = per_expert,
+            .shape = .{
+                .union_sets = 1,
+                .union_meta_bytes = layers * experts * 32,
+                .all_bytes = layers * experts * per_expert,
+                .pool_bytes = base.streamed.expertPoolBytes(),
+            },
+        },
+    };
+
+    // 1. packFromGeometry must bill streamedRerankCoarseBill on Qwen4 when stream_mtp_head=true and split.mtp>0.
+    const pack_mtp = packFromGeometry(&geom, &base.streamed, 0);
+    const rerank_bill = bills_policy.streamedRerankCoarseBill(geom.raw_split, &base.streamed);
+    try testing.expect(rerank_bill > 200 * MiB);
+    try testing.expect(pack_mtp.split.trunk >= geom.raw_split.trunk + rerank_bill);
+    try testing.expectEqual(geom.raw_split.mtp, pack_mtp.split.mtp);
+
+    // When MTP is off (stream_mtp_head=false), streamedRerankCoarseBill must be 0 and split.mtp zeroed.
+    var cfg_no_mtp = base.streamed;
+    cfg_no_mtp.stream_mtp_head = false;
+    const pack_no_mtp = packFromGeometry(&geom, &cfg_no_mtp, 0);
+    try testing.expectEqual(@as(u64, 0), bills_policy.streamedRerankCoarseBill(geom.raw_split, &cfg_no_mtp));
+    try testing.expectEqual(@as(u64, 0), pack_no_mtp.split.mtp);
+    try testing.expectEqual(pack_mtp.split.trunk - rerank_bill, pack_no_mtp.split.trunk);
+
+    // Other streamed archs without buildDraftRerank must bill 0 for streamedRerankCoarseBill.
+    for ([_][]const u8{ "deepseek_v41", "hy_v4_flash", "step5_vl", "mimo_v2" }) |mt| {
+        var other = ModelConfig{ .model_type = mt, .vocab_size = 248_320, .hidden_size = 2560, .stream_mtp_head = true };
+        try testing.expectEqual(@as(u64, 0), bills_policy.streamedRerankCoarseBill(geom.raw_split, &other));
+    }
+
+    // 2. Too-small budget must be rejected BEFORE load with an exact min_tenths that fits with zero gap.
+    const too_small = try solveMemoryBudgetForPack(&pack_mtp, 8 * GiB, false, 0, true);
+    try testing.expect(too_small == .too_small);
+    const min_t = too_small.too_small.min_tenths;
+    try testing.expect((try solveMemoryBudgetForPack(&pack_mtp, memoryBudgetTenthsToBytes(min_t - 1), false, 0, true)) == .too_small);
+
+    // 3. Every fitting budget (exact min_tenths, 15 GiB, 20 GiB, 25 GiB) must reserve the exact Cooler floor
+    //    so expert-cache slots never steal room needed by static_bill.open + chooseLedgerPrefillChunk.
+    const budgets = [_]u64{ memoryBudgetTenthsToBytes(min_t), 15 * GiB, 20 * GiB, 25 * GiB };
+    var prev_slots: u16 = 0;
+    for (budgets) |budget| {
+        const res = try solveMemoryBudgetForPack(&pack_mtp, budget, false, 0, true);
+        try testing.expect(res == .fits);
+        const ev = res.fits;
+        try testing.expect(!ev.breakdown.resident);
+        try testing.expect(ev.breakdown.total_need_bytes <= budget);
+        try testing.expect(ev.breakdown.slots_per_layer >= prev_slots);
+        prev_slots = ev.breakdown.slots_per_layer;
+
+        const margin = bills_machine.billMarginBytes();
+        const held_pts = bills_policy.heldPointsBill(&ev.config);
+        const warm_floor = bills_mlx.warmFloorChunkBytes(&ev.config);
+        const bounds = bills_ledger.chunkBoundsOf(&ev.config);
+        const terms_min = bills_ledger.ledgerTermsAt(&ev.config, 6, bounds.min).?;
+        const open_room = budget -| ev.breakdown.weights_budget_bytes -| margin -| held_pts;
+        try testing.expect(open_room >= warm_floor +| terms_min.at(200_000));
+
+        const ArenaStub = struct {
+            cfg: *const ModelConfig,
+            pub fn of(self: @This(), rows: u32) anyerror!u64 {
+                return bills_mlx.warmChunkPeakBytes(self.cfg, 6, rows);
+            }
+        };
+        const choice = try bills_ledger.chooseLedgerPrefillChunk(&ev.config, bounds, .{
+            .room = open_room,
+            .arena = ArenaStub{ .cfg = &ev.config },
+        });
+        try testing.expect(choice == .chunk);
+        try testing.expect(choice.chunk >= bounds.min);
+    }
 }

@@ -838,8 +838,38 @@ pub fn loadSafetensorsFile(
     return loadSafetensorsFileMode(allocator, &io_pool, weights, path, s, load_vision, null, false, null);
 }
 
+/// STQ trunk projections fused and dropped by `trunk_moe.zig` (`stackProjs` -> `trunk_stq.drop`):
+/// kept out of shared `WeightArena` slabs so dropping the individual banks unmaps 100% of their pages
+/// instead of pinning ~1 GiB of dead weights beside permanent tensors.
+pub fn isStackedStqProjection(key_str: []const u8) bool {
+    if (std.mem.startsWith(u8, key_str, "mtp.") or std.mem.indexOf(u8, key_str, ".mtp.") != null) return false;
+    const base = for ([_][]const u8{ ".trellis", ".suh", ".svh" }) |suffix| {
+        if (std.mem.endsWith(u8, key_str, suffix)) break key_str[0 .. key_str.len - suffix.len];
+    } else return false;
+    for ([_][]const u8{
+        ".linear_attn.in_proj_qkv",
+        ".linear_attn.in_proj_z",
+        ".self_attn.q_proj",
+        ".self_attn.k_proj",
+        ".self_attn.v_proj",
+        ".mlp.shared_expert.gate_proj",
+        ".mlp.shared_expert.up_proj",
+        ".mlp.gate_proj",
+        ".mlp.up_proj",
+    }) |proj| {
+        if (std.mem.endsWith(u8, base, proj)) return true;
+    }
+    return false;
+}
+
 fn isTransientLoadedTensor(key_str: []const u8, ndim: usize, dtype: mlx.mlx_dtype, fused_streaming: bool) bool {
     if (narrowsLoadedF16(key_str, ndim, dtype)) return true;
+    if (isStackedStqProjection(key_str)) return true;
+    if (!std.mem.startsWith(u8, key_str, "mtp.") and std.mem.indexOf(u8, key_str, ".mtp.") == null and
+        (std.mem.endsWith(u8, key_str, ".self_attn.qkv_proj.weight") or
+            std.mem.endsWith(u8, key_str, ".self_attn.qkv_proj.scales") or
+            std.mem.endsWith(u8, key_str, ".self_attn.qkv_proj.biases")))
+        return true;
     if (!fused_streaming) return false;
     if (std.mem.endsWith(u8, key_str, ".mlp.experts.gate_up_proj")) return true;
     if (arch_load.fusedStreamFoldsNorm(key_str)) return true;
