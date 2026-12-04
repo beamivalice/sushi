@@ -347,6 +347,7 @@ pub const Experts = union(enum) {
 
     pub const Hook = struct {
         ctx: *anyopaque,
+        resident_views: ?ResidentViews = null,
         /// The routed sum (f32 `[L, dim]`) of normed `x` over router picks `idx` (`[L, k]`) weighted `wts`, plus `shared`
         /// (the shared expert's `[L, dim]`) added in f32 when given. `logits` are the router's (`Routes.logits`).
         /// `local` (none when the router made none): the picks' slots in a resident layer's bank, which `slot_map` gave it.
@@ -383,6 +384,13 @@ pub const Experts = union(enum) {
         prefetch_penalty: ?*const fn (ctx: *anyopaque, layer: usize, out: []f32) bool = null,
         /// Fixes GPU cache maps in place at load before dry plan recording.
         fix_spec: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+    };
+
+    pub const ResidentViews = struct {
+        /// The immutable TP1 bank, also while another mode is active.
+        full_bank: *const fn (*anyopaque, usize) anyerror!*const exl3.Ragged,
+        /// Borrows one descriptor per layer until the next bind. Null selects TP1.
+        bind: *const fn (*anyopaque, ?[]const exl3.Ragged) anyerror!void,
     };
 
     pub const Spec = struct {

@@ -213,6 +213,7 @@ pub fn drySplitOverflow(
 pub const StqStream = struct {
     engine: *stream.Engine,
     cfg: *const Config,
+    mode_banks: ?[]const exl3.Ragged = null,
     settles: u64 = 0,
     /// A wide chunk starts each rate group's GEMMs as its experts land (`Engine.fillStaged`); false reads the whole fill
     /// first (the byte-identity test's reference).
@@ -300,7 +301,7 @@ pub const StqStream = struct {
         const k: usize = self.cfg.top_k;
         for (engine.layers, 0..) |*layer, li| {
             if (!layer.active or layer.grouped == null) continue;
-            const rb = &layer.grouped.?.cache_ragged;
+            const rb = self.activeBank(li, &layer.grouped.?.cache_ragged);
             if (rb.experts == 0) continue;
             var rmask: u128 = 0;
             for (0..rb.count) |g| {
@@ -350,11 +351,32 @@ pub const StqStream = struct {
     }
 
     pub fn hook(self: *StqStream) w_mod.Experts.Hook {
-        return .{ .ctx = self, .apply = applyOpaque, .lease = leaseOpaque, .release = releaseOpaque, .host_ns = hostNsOpaque, .slot_map = slotMapOpaque, .prefetch = prefetchOpaque, .prefetch_visit = prefetchVisitOpaque, .can_prefetch = canPrefetchOpaque, .spec = .{
+        return .{ .ctx = self, .resident_views = .{ .full_bank = fullBank, .bind = bindBanks }, .apply = applyOpaque, .lease = leaseOpaque, .release = releaseOpaque, .host_ns = hostNsOpaque, .slot_map = slotMapOpaque, .prefetch = prefetchOpaque, .prefetch_visit = prefetchVisitOpaque, .can_prefetch = canPrefetchOpaque, .spec = .{
             .can = canQueue,
             .queue = queueOpaque,
             .settle = settleOpaque,
         }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident };
+    }
+
+    fn fullBank(ctx: *anyopaque, layer: usize) anyerror!*const exl3.Ragged {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        if (!self.engine.plan.resident or layer >= self.engine.layers.len or self.engine.layers[layer].grouped == null)
+            return error.Dsv41AdaptiveRequiresResidentStq;
+        const route = self.engine.residentRoute(@intCast(layer)) orelse return error.Dsv41AdaptiveRequiresResidentStq;
+        return route.bank;
+    }
+
+    fn bindBanks(ctx: *anyopaque, banks: ?[]const exl3.Ragged) anyerror!void {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        if (banks) |views| {
+            if (views.len != self.engine.layers.len) return error.Dsv41WeightLayout;
+            for (0..views.len) |li| _ = try fullBank(ctx, li);
+        }
+        self.mode_banks = banks;
+    }
+
+    fn activeBank(self: *const StqStream, layer: usize, full: *const exl3.Ragged) *const exl3.Ragged {
+        return if (self.mode_banks) |views| &views[layer] else full;
     }
 
     fn fixSpecOpaque(ctx: *anyopaque) anyerror!void {
@@ -391,7 +413,7 @@ pub const StqStream = struct {
 
     fn canQueue(ctx: *anyopaque, layer: usize) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
-        if (expert_plan.pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
+        if (self.mode_banks != null or expert_plan.pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
         const state = &self.engine.layers[layer];
         return state.grouped != null and state.active and !state.borrowed and state.resident_map.ctx == null;
     }
@@ -555,8 +577,9 @@ pub const StqStream = struct {
         // A resident layer maps the picks to slots on the GPU: no host read, so the forward is never stalled on one.
         if (self.engine.residentRoute(@intCast(layer))) |rr| {
             const local = if (local_in.ctx != null) local_in else try sc.take(rr.map, try sc.astype(idx, .int32), 0);
-            return moe_mod.stqRouted(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rr.bank, x, local, wts, shared);
+            return moe_mod.stqRouted(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), self.activeBank(layer, rr.bank), x, local, wts, shared);
         }
+        if (self.mode_banks != null) return error.Dsv41AdaptiveRequiresResidentStq;
         const gpa = self.engine.allocator;
         var clock = expert_metrics.Clock.init();
         const wide = @as(usize, @intCast(mlx.getShape(x)[0])) > exl3.kernels.DECODE_ROWS_MAX;
