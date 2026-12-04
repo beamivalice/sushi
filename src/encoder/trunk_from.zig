@@ -240,14 +240,22 @@ fn permuteRouter(allocator: std.mem.Allocator, io: std.Io, out: std.Io.Dir, file
     const offsets = entry.get("data_offsets") orelse return error.TrunkRouterInvalid;
     if (dtype != .string or shape != .array or offsets != .array or shape.array.items.len != 2 or offsets.array.items.len != 2) return error.TrunkRouterInvalid;
     const item = itemSize(dtype.string) orelse return error.TrunkRouterInvalid;
-    if (shape.array.items[0] != .integer or shape.array.items[1] != .integer or offsets.array.items[0] != .integer) return error.TrunkRouterInvalid;
+    if (shape.array.items[0] != .integer or shape.array.items[1] != .integer or offsets.array.items[0] != .integer or offsets.array.items[1] != .integer) return error.TrunkRouterInvalid;
     const rows = intOf(usize, shape.array.items[0]) orelse return error.TrunkRouterInvalid;
-    const row_bytes = (intOf(usize, shape.array.items[1]) orelse return error.TrunkRouterInvalid) * item;
+    const cols = intOf(usize, shape.array.items[1]) orelse return error.TrunkRouterInvalid;
+    const row_bytes = std.math.mul(usize, cols, item) catch return error.TrunkRouterInvalid;
+    const total = std.math.mul(usize, rows, row_bytes) catch return error.TrunkRouterInvalid;
     if (rows != perm.len) return error.TrunkRouterInvalid;
-    const at = 8 + header_len + (intOf(u64, offsets.array.items[0]) orelse return error.TrunkRouterInvalid);
+    const lo = intOf(u64, offsets.array.items[0]) orelse return error.TrunkRouterInvalid;
+    const hi = intOf(u64, offsets.array.items[1]) orelse return error.TrunkRouterInvalid;
+    if (hi < lo or hi - lo != total) return error.TrunkRouterInvalid;
+    const base = std.math.add(u64, 8, header_len) catch return error.TrunkRouterInvalid;
+    const at = std.math.add(u64, base, lo) catch return error.TrunkRouterInvalid;
+    const end = std.math.add(u64, base, hi) catch return error.TrunkRouterInvalid;
     var f = try out.openFile(io, file, .{ .mode = .read_write });
     defer f.close(io);
-    const old = try allocator.alloc(u8, rows * row_bytes);
+    if (end > (try f.stat(io)).size) return error.TruncatedSafetensors;
+    const old = try allocator.alloc(u8, total);
     defer allocator.free(old);
     if (try f.readPositionalAll(io, old, at) != old.len) return error.TruncatedSafetensors;
     const new = try allocator.alloc(u8, old.len);
@@ -441,4 +449,50 @@ test "trunk from: parse frees the duplicated config when it spills into a new ar
     var s = try parse(t.allocator, text);
     defer s.deinit();
     try t.expectEqualStrings(text, s.config);
+}
+
+test "trunk from: permuteRouter rejects undersized data_offsets span or truncated payload without modifying the file" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // Case 1: router shape [2, 2] BF16 needs 8 bytes, but data_offsets spans only [0, 4] (followed by another tensor).
+    const hdr1 = "{\"language_model.model.layers.0.mlp.gate.weight\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[0,4]},\"other\":{\"dtype\":\"U8\",\"shape\":[8],\"data_offsets\":[4,12]}}";
+    var raw1 = std.ArrayList(u8).empty;
+    defer raw1.deinit(t.allocator);
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, hdr1.len, .little);
+    try raw1.appendSlice(t.allocator, &len_buf);
+    try raw1.appendSlice(t.allocator, hdr1);
+    const payload1 = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    try raw1.appendSlice(t.allocator, &payload1);
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad_span.safetensors", .data = raw1.items });
+
+    var h1 = try readHeader(t.allocator, io, tmp.dir, "bad_span.safetensors");
+    defer h1.parsed.deinit();
+    const e1 = h1.root.get("language_model.model.layers.0.mlp.gate.weight").?.object;
+    const perm = [_]u32{ 1, 0 };
+    try t.expectError(error.TrunkRouterInvalid, permuteRouter(t.allocator, io, tmp.dir, "bad_span.safetensors", h1.len, e1, &perm));
+    const after1 = try tmp.dir.readFileAlloc(io, "bad_span.safetensors", t.allocator, .limited(4096));
+    defer t.allocator.free(after1);
+    try t.expectEqualSlices(u8, raw1.items, after1);
+
+    // Case 2: router span [0, 8] matches [2, 2] BF16, but file payload is truncated to 4 bytes.
+    const hdr2 = "{\"language_model.model.layers.0.mlp.gate.weight\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[0,8]}}";
+    var raw2 = std.ArrayList(u8).empty;
+    defer raw2.deinit(t.allocator);
+    std.mem.writeInt(u64, &len_buf, hdr2.len, .little);
+    try raw2.appendSlice(t.allocator, &len_buf);
+    try raw2.appendSlice(t.allocator, hdr2);
+    try raw2.appendSlice(t.allocator, payload1[0..4]);
+    try tmp.dir.writeFile(io, .{ .sub_path = "trunc.safetensors", .data = raw2.items });
+
+    var h2 = try readHeader(t.allocator, io, tmp.dir, "trunc.safetensors");
+    defer h2.parsed.deinit();
+    const e2 = h2.root.get("language_model.model.layers.0.mlp.gate.weight").?.object;
+    try t.expectError(error.TruncatedSafetensors, permuteRouter(t.allocator, io, tmp.dir, "trunc.safetensors", h2.len, e2, &perm));
+    const after2 = try tmp.dir.readFileAlloc(io, "trunc.safetensors", t.allocator, .limited(4096));
+    defer t.allocator.free(after2);
+    try t.expectEqualSlices(u8, raw2.items, after2);
 }

@@ -171,6 +171,28 @@ fn readWhole(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
     return buf;
 }
 
+/// Streams `dir/name` into `h`, length-prefixing both the filename and byte length so files >2 GiB
+/// hash safely without loading into RAM or colliding across file boundaries.
+pub fn hashCaptureFile(io: std.Io, dir: std.Io.Dir, name: []const u8, h: *std.crypto.hash.sha2.Sha256, chunk: []u8) !void {
+    var f = dir.openFile(io, name, .{}) catch |err| return if (err == error.FileNotFound) error.CaptureFileMissing else err;
+    defer f.close(io);
+    const size = (try f.stat(io)).size;
+    var hdr: [8]u8 = undefined;
+    std.mem.writeInt(u64, &hdr, name.len, .little);
+    h.update(&hdr);
+    h.update(name);
+    std.mem.writeInt(u64, &hdr, size, .little);
+    h.update(&hdr);
+    var off: u64 = 0;
+    while (off < size) {
+        const n: usize = @intCast(@min(chunk.len, size - off));
+        const got = try f.readPositionalAll(io, chunk[0..n], off);
+        if (got != n) return error.UnexpectedEndOfFile;
+        h.update(chunk[0..got]);
+        off += got;
+    }
+}
+
 /// Routed ids `[tokens * top_k]` from a `route-*.u16` file.
 pub fn readRoutes(a: std.mem.Allocator, io: std.Io, path: []const u8, experts: usize) ![]i32 {
     const raw = try readWhole(a, io, path);
@@ -202,12 +224,18 @@ pub const Sums = struct {
         a.free(self.raw);
     }
 
-    /// `name`'s sum (f32) and its row count, or null when the capture holds none.
-    pub fn get(self: *const Sums, name: []const u8) ?struct { gram: []const f32, rows: u64 } {
+    /// `name`'s sum (f32, `expected_floats` elements) and its row count, or null when the capture holds none.
+    pub fn get(self: *const Sums, name: []const u8, expected_floats: usize) error{CaptureSumShape}!?struct { gram: []const f32, rows: u64 } {
         var buf: [192]u8 = undefined;
         const g = self.file.tensors.get(name) orelse return null;
-        const r = self.file.tensors.get(std.fmt.bufPrint(&buf, "{s}.rows", .{name}) catch return null) orelse return null;
-        return .{ .gram = st.slice(f32, g), .rows = @intCast(st.slice(i64, r)[0]) };
+        const r = self.file.tensors.get(std.fmt.bufPrint(&buf, "{s}.rows", .{name}) catch return error.CaptureSumShape) orelse return error.CaptureSumShape;
+        const expected_bytes = std.math.mul(usize, expected_floats, @sizeOf(f32)) catch return error.CaptureSumShape;
+        if (!std.mem.eql(u8, g.dtype, "F32") or g.bytes.len != expected_bytes) return error.CaptureSumShape;
+        if (!std.mem.eql(u8, r.dtype, "I64") or r.bytes.len != @sizeOf(i64)) return error.CaptureSumShape;
+        const rows = std.mem.readInt(i64, r.bytes[0..@sizeOf(i64)], .little);
+        if (rows < 0) return error.CaptureSumShape;
+        if (@intFromPtr(g.bytes.ptr) % @alignOf(f32) != 0) return error.CaptureSumShape;
+        return .{ .gram = st.slice(f32, g), .rows = @intCast(rows) };
     }
 };
 
@@ -229,7 +257,10 @@ pub const Dense = struct {
 pub fn quantizeDense(a: std.mem.Allocator, s: mlx.mlx_stream, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages) !Dense {
     const h = try a.alloc(f32, in * in);
     defer a.free(h);
-    if (h_in) |given| @memcpy(h, given) else {
+    if (h_in) |given| {
+        if (given.len != h.len) return error.CaptureSumShape;
+        @memcpy(h, given);
+    } else {
         @memset(h, 0);
         for (0..in) |i| h[i * in + i] = 1;
     }
@@ -283,9 +314,9 @@ const TrunkWriter = struct {
         try self.mark(try std.fmt.bufPrint(&buf, "{s}.scale", .{base}));
     }
 
-    fn gramFor(self: *TrunkWriter, sums: ?*const Sums, key: []const u8) ?[]const f32 {
+    fn gramFor(self: *TrunkWriter, sums: ?*const Sums, key: []const u8, expected_floats: usize) error{CaptureSumShape}!?[]const f32 {
         const sm = sums orelse return null;
-        const g = sm.get(key) orelse return null;
+        const g = (try sm.get(key, expected_floats)) orelse return null;
         if (g.rows < self.min_rows) return null;
         return g.gram;
     }
@@ -316,7 +347,7 @@ const TrunkWriter = struct {
         const w = try self.a.alloc(f32, in * out);
         defer self.a.free(w);
         try self.src.readLinearPublic(self.a, base, out, in, w);
-        const h = self.gramFor(sums, gram_key);
+        const h = try self.gramFor(sums, gram_key, in * in);
         if (h == null) self.identity += 1;
         var d = try quantizeDense(self.a, self.s, self.pool, w, h, in, out, self.rate, self.opts.pin_pass, base, &self.stages);
         defer d.deinit(self.a);
@@ -336,7 +367,7 @@ const TrunkWriter = struct {
         const w = try self.a.alloc(f32, in * rows);
         defer self.a.free(w);
         try self.src.readLinearPublic(self.a, base, rows, in, w);
-        const all = self.gramFor(sums, gram_key);
+        const all = try self.gramFor(sums, gram_key, groups * in * in);
         if (all == null) self.identity += 1;
         const tiles = (in / 16) * (ol / 16) * self.rate.n;
         const tr = try self.a.alloc(u16, groups * tiles);
@@ -566,7 +597,7 @@ const StageTap = struct {
             defer self.a.free(bytes);
             try writeFd(self.ffn_fd[si], bytes);
         }
-        try self.gramInto(&self.acc[si][@intFromEnum(kind)], &self.rows[si][@intFromEnum(kind)], x, kind == .wo_a_in);
+        try self.gramInto(&self.acc[si][@backingInt(kind)], &self.rows[si][@backingInt(kind)], x, kind == .wo_a_in);
     }
 
     fn routes(ctx: *anyopaque, layer: usize, idx: A, wts: A) anyerror!void {
@@ -592,7 +623,7 @@ const StageTap = struct {
             const acc = self.acc[si][k];
             if (acc.ctx == null) continue;
             var nb: [96]u8 = undefined;
-            const name = try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ self.layers + si, @tagName(@as(dsv.TapKind, @enumFromInt(k))) });
+            const name = try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ self.layers + si, @tagName(@as(dsv.TapKind, @fromBackingInt(@intCast(k)))) });
             try addSum(&b, self.a, self.s, name, acc, self.rows[si][k]);
         };
         // Stage 0 holds the main projection.
@@ -631,7 +662,7 @@ fn writeFd(fd: std.c.fd_t, bytes: []const u8) !void {
     while (done < bytes.len) {
         const got = std.c.write(fd, bytes[done..].ptr, bytes.len - done);
         if (got < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.StageWriteFailed;
         }
         done += @intCast(got);
@@ -798,8 +829,9 @@ fn buildConfig(a: std.mem.Allocator, source_config: []const u8, widest: format.R
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 
 /// The Engram tables, untouched: each source shard holding one is cloned (copy-on-write) under a name the
-/// resident loader skips; the index points the table at it.
-fn cloneEngram(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSource, opts: *const Options, out: std.Io.Dir, entries: *std.ArrayList(pack.IndexEntry)) !void {
+/// resident loader skips; the index points the table at it. Returns the summed tensor byte length.
+fn cloneEngram(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSource, opts: *const Options, out: std.Io.Dir, entries: *std.ArrayList(pack.IndexEntry)) !u64 {
+    var total: u64 = 0;
     var it = src.tensors.iterator();
     var cloned = std.StringHashMap([]const u8).init(a);
     defer {
@@ -831,7 +863,9 @@ fn cloneEngram(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsS
         const file = try a.dupe(u8, gop.value_ptr.*);
         errdefer a.free(file);
         try entries.append(a, .{ .tensor = tensor, .file = file });
+        total += e.value_ptr.end - e.value_ptr.start;
     }
+    return total;
 }
 
 /// The index over every `model-*.safetensors` the pack wrote, and the Engram clones.
@@ -905,7 +939,7 @@ fn writeIndex(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSo
         total += try pack.appendShardEntries(a, z, entry.name, &entries);
         try pack.appendPadEntries(a, z, entry.name, &pads);
     }
-    try cloneEngram(a, io, src, opts, out, &entries);
+    total += try cloneEngram(a, io, src, opts, out, &entries);
     const body = try pairMajorIndex(a, entries.items, pads.items, total);
     defer a.free(body);
     try out.writeFile(io, .{ .sub_path = ".model.safetensors.index.json.tmp", .data = body });
@@ -1751,4 +1785,112 @@ test "encoder v41: post-config.json finalization removes .dspark and progress fi
     defer no_dspark_dir.close(io);
     try finalizePackConfig(io, no_dspark_dir, "{\"ok\":true}");
     try testing.expect(exists(io, no_dspark_dir, "config.json"));
+}
+
+test "encoder v41: writeIndex includes cloned Engram table bytes in metadata.total_size" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "out");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const src_path = try std.fmt.allocPrint(a, "{s}/src", .{root});
+    defer a.free(src_path);
+    const out_path = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    defer a.free(out_path);
+
+    var src_dir = try tmp.dir.openDir(io, "src", .{ .iterate = true });
+    defer src_dir.close(io);
+    var out_dir = try tmp.dir.openDir(io, "out", .{ .iterate = true });
+    defer out_dir.close(io);
+
+    // Source shard holds an Engram embedding table (8*16*2 = 256 bytes) plus a non-Engram tensor.
+    var sb = pack.ShardBuilder.init(a);
+    defer sb.deinit();
+    const engram_bytes: [256]u8 = @splat(0x11);
+    const other_bytes: [128]u8 = @splat(0x22);
+    try sb.add("layers.0.engram.embed.weight", "BF16", &.{ 8, 16 }, &engram_bytes);
+    try sb.add("layers.0.norm.weight", "BF16", &.{64}, &other_bytes);
+    try sb.flush(io, src_dir, "model.safetensors", &.{});
+
+    // Output dir holds one packed trunk shard (64 bytes).
+    var ob = pack.ShardBuilder.init(a);
+    defer ob.deinit();
+    const trunk_bytes: [64]u8 = @splat(0x33);
+    try ob.add("layers.0.norm.weight", "BF16", &.{32}, &trunk_bytes);
+    try ob.flush(io, out_dir, "model-trunk-00.safetensors", &.{});
+
+    var src = try source.SafetensorsSource.open(a, io, src_dir);
+    defer src.deinit();
+    const opts = Options{
+        .model_dir = src_path,
+        .capture_dir = "",
+        .out_dir = out_path,
+        .rate = .{ .n = 64 },
+        .version = "test",
+    };
+    try writeIndex(a, io, &src, &opts, out_dir);
+
+    const raw = try out_dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(1 << 20));
+    defer a.free(raw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    const total = parsed.value.object.get("metadata").?.object.get("total_size").?.integer;
+    try testing.expectEqual(@as(i64, 64 + 256), total);
+    const wm = parsed.value.object.get("weight_map").?.object;
+    try testing.expectEqualStrings("engram-model.safetensors", wm.get("layers.0.engram.embed.weight").?.string);
+}
+
+test "encoder v41: Sums.get rejects mismatched Gram dtype, length, rows dtype/length, and negative rows" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    var sb = pack.ShardBuilder.init(a);
+    defer sb.deinit();
+    const ok_gram = [_]f32{ 1, 0, 0, 1 };
+    const ok_rows: i64 = 128;
+    const neg_rows: i64 = -1;
+    const bad_rows_i32: i32 = 128;
+    const bf16_gram = [_]u16{ 0x3f80, 0, 0, 0x3f80 };
+
+    try sb.add("good", "F32", &.{ 2, 2 }, std.mem.sliceAsBytes(&ok_gram));
+    try sb.add("good.rows", "I64", &.{1}, std.mem.asBytes(&ok_rows));
+
+    try sb.add("bad_dtype", "BF16", &.{ 2, 2 }, std.mem.sliceAsBytes(&bf16_gram));
+    try sb.add("bad_dtype.rows", "I64", &.{1}, std.mem.asBytes(&ok_rows));
+
+    try sb.add("short_gram", "F32", &.{2}, std.mem.sliceAsBytes(ok_gram[0..2]));
+    try sb.add("short_gram.rows", "I64", &.{1}, std.mem.asBytes(&ok_rows));
+
+    try sb.add("bad_rows_dtype", "F32", &.{ 2, 2 }, std.mem.sliceAsBytes(&ok_gram));
+    try sb.add("bad_rows_dtype.rows", "I32", &.{1}, std.mem.asBytes(&bad_rows_i32));
+
+    try sb.add("neg_rows", "F32", &.{ 2, 2 }, std.mem.sliceAsBytes(&ok_gram));
+    try sb.add("neg_rows.rows", "I64", &.{1}, std.mem.asBytes(&neg_rows));
+
+    try sb.add("missing_rows", "F32", &.{ 2, 2 }, std.mem.sliceAsBytes(&ok_gram));
+
+    try sb.flush(io, tmp.dir, "sums.safetensors", &.{});
+    const path = try std.fmt.allocPrint(a, "{s}/sums.safetensors", .{root});
+    defer a.free(path);
+    var sums = try Sums.open(a, io, path);
+    defer sums.deinit(a);
+
+    const g = (try sums.get("good", 4)).?;
+    try testing.expectEqual(@as(u64, 128), g.rows);
+    try testing.expectEqualSlices(f32, &ok_gram, g.gram);
+    try testing.expectEqual(@as(?@TypeOf(g), null), try sums.get("absent", 4));
+
+    try testing.expectError(error.CaptureSumShape, sums.get("good", 9));
+    try testing.expectError(error.CaptureSumShape, sums.get("bad_dtype", 4));
+    try testing.expectError(error.CaptureSumShape, sums.get("short_gram", 4));
+    try testing.expectError(error.CaptureSumShape, sums.get("bad_rows_dtype", 4));
+    try testing.expectError(error.CaptureSumShape, sums.get("neg_rows", 4));
+    try testing.expectError(error.CaptureSumShape, sums.get("missing_rows", 4));
 }
