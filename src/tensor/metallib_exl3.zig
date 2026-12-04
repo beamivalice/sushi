@@ -894,6 +894,26 @@ pub fn emitUnit(out: *std.ArrayList(u8), a: std.mem.Allocator, unit_name: []cons
     return false;
 }
 
+test "adaptive trunk columns specialize each rank within the resident pitch" {
+    const name = "sushi_exl3_trunk_columns_nax_spec1_w15_t37f72431";
+    const inputs = [_]RuntimeInput{.{ .name = "trellis", .dtype = .uint16 }};
+    var args = [_]RuntimeTarg{
+        .{ .name = "NHW", .value = .{ .int = 80 } },
+        .{ .name = "IDIM", .value = .{ .int = 5120 } },
+        .{ .name = "ODIM", .value = .{ .int = 1024 } },
+        .{ .name = "OT_STRIDE", .value = .{ .int = 128 } },
+        .{ .name = "OT_LO", .value = .{ .int = 0 } },
+    };
+    var first: Resolved = .{};
+    var second: Resolved = .{};
+    try std.testing.expect(resolve(name, &inputs, &.{.float16}, &args, &first));
+    args[4].value.int = 64;
+    try std.testing.expect(resolve(name, &inputs, &.{.float16}, &args, &second));
+    try std.testing.expect(!std.mem.eql(u8, first.hashKey(), second.hashKey()));
+    args[4].value.int += 1;
+    try std.testing.expect(!resolve(name, &inputs, &.{.float16}, &args, &second));
+}
+
 test "exl3 one-row NAX: doubled output tiles resolve a different split kernel" {
     const testing = std.testing;
     const inputs = [_]RuntimeInput{

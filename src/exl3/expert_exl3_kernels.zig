@@ -847,7 +847,11 @@ fn sortedGemmCfg(cache: *kernel_src.CfgCache(GemmSortedKey, 8), key: GemmSortedK
 
 fn applySortedGemm(s: mlx.mlx_stream, kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, x: mlx.mlx_array, trellis: mlx.mlx_array, eids: mlx.mlx_array, tab: WindowTable, into: ?mlx.mlx_array) !mlx.mlx_array {
     const inputs = [_]mlx.mlx_array{ x, trellis, eids, tab.starts, tab.nlives };
-    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    return applyGemmInputs(s, kernel, cfg, &inputs, into);
+}
+
+fn applyGemmInputs(s: mlx.mlx_stream, kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, inputs: []const mlx.mlx_array, into: ?mlx.mlx_array) !mlx.mlx_array {
+    const inputs_vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
@@ -1072,6 +1076,98 @@ pub const PreparedI8 = struct {
         _ = mlx.mlx_array_free(self.scales);
     }
 };
+
+pub const TileView = struct {
+    it_lo: c_int = 0,
+    ot_lo: c_int = 0,
+    it: c_int,
+    ot: c_int,
+
+    pub fn fits(self: TileView, it: c_int, ot: c_int) bool {
+        return self.it > 0 and self.ot > 0 and @rem(self.it, 8) == 0 and @rem(self.ot, 8) == 0 and
+            self.it <= it and self.ot <= ot and self.it_lo >= 0 and self.ot_lo >= 0 and
+            @rem(self.it_lo, 8) == 0 and @rem(self.ot_lo, 8) == 0 and self.it_lo <= it - self.it and self.ot_lo <= ot - self.ot;
+    }
+};
+
+const ResidentGemmKey = struct {
+    tiles: TileView,
+    it_stride: c_int,
+    ot_stride: c_int,
+    n: u32,
+    rows: c_int,
+    win: c_int,
+    inv_sw: ?u16,
+};
+
+var resident_gemm_cfgs: kernel_src.CfgCache(ResidentGemmKey, 64) = .{};
+
+fn residentGemmKernel(comptime i8_act: bool, comptime pm: bool) !mlx.mlx_fast_metal_kernel {
+    const raw = if (i8_act)
+        (if (pm) src_i8.GEMM_NAX_I8_TM_SOURCE else src_i8.GEMM_NAX_I8_SOURCE)
+    else
+        (if (pm) src_f16.GEMM_NAX_TM_SOURCE else src_f16.GEMM_NAX_SOURCE);
+    const ins = if (i8_act) &[_][*:0]const u8{ "x", "xs", "trellis", "eids", "wstarts", "wnlive" } else &[_][*:0]const u8{ "x", "trellis", "eids", "wstarts", "wnlive" };
+    const name = "sushi_exl3_resident_gemm" ++ (if (i8_act) "_i8" else "") ++ (if (pm) "_pm" else "");
+    const Cache = struct {
+        var slots: kernel_src.KernelSlots = kernel_src.no_kernels;
+    };
+    return kernel_src.codebookKernelWith(&Cache.slots, name, ins, &.{"y"}, src_f16.residentGemm(raw, pm), src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
+}
+
+pub fn residentGemmSorted(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    xs: ?mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    eids: mlx.mlx_array,
+    win: c_int,
+    tab: WindowTable,
+    order: TileOrder,
+    tiles: TileView,
+    into: ?mlx.mlx_array,
+) !mlx.mlx_array {
+    const scope = host_side.enter(s);
+    defer scope.end();
+    const ts = mlx.getShape(trellis);
+    const sh = mlx.getShape(x);
+    if (ts.len != 4 or sh.len != 2 or !tiles.fits(ts[1], ts[2]) or sh[1] != tiles.it * 16 or sh[0] <= 0 or
+        mlx.mlx_array_dtype(trellis) != .uint16 or !gemmNaxOn() or tab.nwin <= 0 or win <= 0)
+        return error.BadExl3Shape;
+    const rate = try packedRate(ts[3]);
+    const inv_sw: ?u16 = if (xs) |scales| blk: {
+        const ss = mlx.getShape(scales);
+        if (mlx.mlx_array_dtype(x) != .int8 or mlx.mlx_array_dtype(scales) != .float32 or ss.len != 2 or
+            ss[0] != sh[0] or ss[1] != @divExact(tiles.it, 8) or win > GEMM_I8_WINDOW_MAX_ROWS) return error.BadExl3Shape;
+        break :blk (exl3.int8WeightScale(active_decode, rate) orelse return error.BadExl3Shape).inv_sw_h_bits;
+    } else blk: {
+        if (mlx.mlx_array_dtype(x) != .float16 or win > GEMM_WINDOW_MAX_ROWS) return error.BadExl3Shape;
+        break :blk null;
+    };
+    const key: ResidentGemmKey = .{ .tiles = tiles, .it_stride = ts[1], .ot_stride = ts[2], .rows = sh[0], .n = rate.n, .win = win, .inv_sw = inv_sw };
+    const out_dim = tiles.ot * 16;
+    const cfg = resident_gemm_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ sh[0], out_dim }, 2, .float16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        inline for (.{ "NHW", "IDIM", "ODIM", "WIN", "IT_STRIDE", "OT_STRIDE", "IT_LO", "OT_LO" }, .{ @as(c_int, @intCast(rate.n)), sh[1], out_dim, win, ts[1], ts[2], tiles.it_lo, tiles.ot_lo }) |name, value|
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, name, value));
+        if (inv_sw) |bits| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INV_SW_H", bits));
+        resident_gemm_cfgs.put(key, c);
+        break :blk c;
+    };
+    const grid_x = std.math.mul(c_int, out_dim, if (xs != null) 4 else 1) catch return error.BadExl3Shape;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, tab.nwin, 1));
+    const pm = order == .tile_major;
+    if (xs) |scales| {
+        const k = if (pm) try residentGemmKernel(true, true) else try residentGemmKernel(true, false);
+        const inputs = [_]mlx.mlx_array{ x, scales, trellis, eids, tab.starts, tab.nlives };
+        return applyGemmInputs(s, k, cfg, &inputs, into);
+    }
+    const k = if (pm) try residentGemmKernel(false, true) else try residentGemmKernel(false, false);
+    return applySortedGemm(s, k, cfg, x, trellis, eids, tab, into);
+}
 
 pub fn innerGemmSortedTableOrderedI8(
     s: mlx.mlx_stream,

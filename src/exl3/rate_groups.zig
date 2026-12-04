@@ -36,6 +36,34 @@ pub const max_groups = group_layout.max_groups;
 /// offsets into the ragged trellis in u32 words, and the expert's index inside its group.
 pub const META_WORDS: usize = 8;
 
+/// Patch a TP1 metadata copy in place. Trellis offsets here count uint32
+/// words while the checkpoint's n counts uint16 elements per tile.
+fn shiftExpertMeta(meta: []u32, pair_major: bool, hidden_tiles: u32, inter_tile_lo: u32) !void {
+    if (meta.len % META_WORDS != 0 or inter_tile_lo % 8 != 0) return error.BadExl3Shape;
+    for (0..meta.len / META_WORDS) |eid| {
+        const row = meta[eid * META_WORDS ..][0..META_WORDS];
+        for (0..3) |pi| {
+            if (pair_major == (pi == 2)) continue;
+            const tiles = @as(u64, hidden_tiles) * inter_tile_lo;
+            const rate = row[pi];
+            if (exl3.kFromPackedDim(rate) == null) return error.BadExl3Shape;
+            const delta = std.math.mul(u64, tiles, rate / 2) catch return error.ResidentBytesOverflow;
+            const offset = std.math.cast(u32, delta) orelse return error.ResidentBytesOverflow;
+            row[4 + pi] = std.math.add(u32, row[4 + pi], offset) catch return error.ResidentBytesOverflow;
+        }
+    }
+}
+
+test "adaptive expert offsets preserve padding and use each projection's rate" {
+    const original = [_]u32{ 32, 48, 64, 0, 100, 200, 300, 0, 96, 80, 32, 1, 10000, 20000, 30000, 0 };
+    var pm = original;
+    var pack = original;
+    try shiftExpertMeta(&pm, true, 16, 8);
+    try shiftExpertMeta(&pack, false, 16, 8);
+    try std.testing.expectEqualSlices(u32, &.{ 32, 48, 64, 0, 2148, 3272, 300, 0, 96, 80, 32, 1, 16144, 25120, 30000, 0 }, &pm);
+    try std.testing.expectEqualSlices(u32, &.{ 32, 48, 64, 0, 100, 200, 4396, 0, 96, 80, 32, 1, 10000, 20000, 32048, 0 }, &pack);
+}
+
 /// One rate group's slots in a streamed layer: `slots` slots at the group's gate, up and down rates.
 pub const Pool = struct { slots: u32, rates: [3]u32 };
 
@@ -57,6 +85,8 @@ pub const Ragged = struct {
     experts: u32 = 0,
     hidden: c_int = 0,
     inter: c_int = 0,
+    /// Channel offset in the resident expert. Group trellises keep their full shape.
+    inter_lo: ?c_int = null,
     /// Set by `initSplit`: its pools share no one trellis, which the decode kernels index.
     prefill_only: bool = false,
     /// Every projection's tiles are in `layout.tileMajor` order, which only the funnel decode kernels read.
@@ -69,6 +99,19 @@ pub const Ragged = struct {
         for (&o, 0..) |*v, i| v.* = @intCast(i);
         break :blk o;
     },
+
+    pub fn shardMeta(self: *const Ragged, s: mlx.mlx_stream, inter_lo: u32) !mlx.mlx_array {
+        if (self.hidden <= 0 or self.inter <= 0 or inter_lo >= self.inter or inter_lo % 128 != 0)
+            return error.BadExl3Shape;
+        const len = @as(usize, self.experts) * META_WORDS;
+        if (mlx.mlx_array_size(self.meta) != len) return error.BadExl3Shape;
+        try mlx.check(mlx.mlx_array_eval(self.meta));
+        const source = mlx.mlx_array_data_uint32(self.meta) orelse return error.Unreadable;
+        const words = try std.heap.page_allocator.dupe(u32, source[0..len]);
+        defer std.heap.page_allocator.free(words);
+        try shiftExpertMeta(words, self.tile_major, @intCast(@divExact(self.hidden, 16)), inter_lo / 16);
+        return metaTable(s, words);
+    }
 
     /// Builds the ragged storage from per-group banks (lazy or evaluated); the banks stay the caller's.
     pub fn init(s: mlx.mlx_stream, banks: []const root.Bank) !Ragged {
@@ -2061,6 +2104,16 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
     const trellis = projOf(rb.views[g], pi).trellis;
     const tab: kernels.WindowTable = .{ .starts = starts, .nlives = nlives, .nwin = len };
     const order: kernels.TileOrder = if (rb.tile_major) .tile_major else .pack;
+    if (rb.inter_lo) |inter_lo| {
+        const tiles: kernels.TileView = if (pi == 2)
+            .{ .it_lo = @divExact(inter_lo, 16), .it = @divExact(rb.inter, 16), .ot = @divExact(rb.hidden, 16) }
+        else
+            .{ .ot_lo = @divExact(inter_lo, 16), .it = @divExact(rb.hidden, 16), .ot = @divExact(rb.inter, 16) };
+        return switch (x) {
+            .f16 => |a| kernels.residentGemmSorted(s, a, null, trellis, w.local, win, tab, order, tiles, into),
+            .i8 => |p| kernels.residentGemmSorted(s, p.q, p.scales, trellis, w.local, win, tab, order, tiles, into),
+        };
+    }
     return switch (x) {
         .f16 => |a| if (into) |t|
             kernels.innerGemmSortedTableOrderedInto(s, a, trellis, w.local, win, true, tab, order, t)
