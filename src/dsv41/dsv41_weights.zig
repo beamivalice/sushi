@@ -283,6 +283,7 @@ pub fn sharedFused(sc: *Scope, sl: SharedLayer, h: A) !?A {
     const ly = sl.ly;
     if (sharedLora(ly)) return null;
     const q = [3]Stq{ ly.shared[0].stq orelse return null, ly.shared[1].stq orelse return null, ly.shared[2].stq orelse return null };
+    if (q[0].p.columns != null) return null;
     const r: c_int = @intCast(rows);
     const zero_ids: [exl3.kernels.DECODE_ROWS_MAX]i32 = @splat(0);
     const unit: [exl3.kernels.DECODE_ROWS_MAX]f32 = @splat(1);
@@ -390,6 +391,8 @@ pub const Experts = union(enum) {
     pub const ResidentViews = struct {
         /// The immutable TP1 bank, also while another mode is active.
         full_bank: *const fn (*anyopaque, usize) anyerror!*const exl3.Ragged,
+        pin: ?*const fn (*anyopaque) void = null,
+        warm: *const fn (*anyopaque, *const @import("dsv41_model.zig").Model) anyerror!void,
         /// Borrows one descriptor per layer until the next bind. Null selects TP1.
         bind: *const fn (*anyopaque, ?[]const exl3.Ragged) anyerror!void,
     };
@@ -581,6 +584,7 @@ pub const Opts = struct {
     on_engine: bool = false,
     /// Optional load-time tensor parallel slicing plan (zero MLX distributed).
     tp_plan: ?tp.SlicePlan = null,
+    adaptive_tp: bool = false,
 };
 
 pub const Want = enum { last, all };

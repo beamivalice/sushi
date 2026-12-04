@@ -224,7 +224,23 @@ pub fn projectColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
         sh[1] != tiles.it * 16 or mlx.mlx_array_size(svh) != @as(usize, @intCast(tiles.ot)) * 16) return error.BadExl3Shape;
     const out = tiles.ot * 16;
     const g = rowsGeometry(sh[1], out, sh[0], 1, ts[3], mode);
-    if (sh[0] < 1 or sh[0] > (if (g.nax) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX)) return error.BadExl3Shape;
+    if (sh[0] <= 0 or sh[0] > rowsMax(mode)) return error.BadExl3Shape;
+    const cap: c_int = if (g.nax) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX;
+    if (sh[0] > ROWS_NAX_BF16_MAX and mode.i8_row32 and !mode.thru_bf16 and !dyn_rows and nax_geom_force == null and (nax_force orelse true) and kernels.int8NaxServes(kernels.activeDecode(), try kernels.packedRate(ts[3]), out)) {
+        const slots = try getRow32Slots(s, 1, sh[0]);
+        defer if (slots.owned) { _ = mlx.mlx_array_free(slots.arr); };
+        var prepared = try kernels.prepareIndexedI8(s, x, suh, slots.arr);
+        defer prepared.deinit();
+        return projectRowsI8PreparedView(s, prepared, trellis, svh, mlx.mlx_array_dtype(x), null, tiles);
+    }
+    if (sh[0] > cap) return projectRowsChunked(s, x, trellis, suh, svh, 1, sh[0], sh[1], out, ts[3], cap, mode, tiles);
+    return launchColumns(s, x, trellis, suh, svh, tiles, mode, g);
+}
+
+fn launchColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, tiles: kernels.TileView, mode: Mode, g: RowsGeom) !mlx.mlx_array {
+    const ts = mlx.getShape(trellis);
+    const sh = mlx.getShape(x);
+    const out = tiles.ot * 16;
     const l: RowsLaunch = .{ .in_dim = sh[1], .out_dim = out, .rows = sh[0], .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = if (mode.thru_bf16) .float32 else mlx.mlx_array_dtype(x), .thru = mode.thru_bf16, .ot_stride = ts[2], .ot_lo = tiles.ot_lo };
     const kernel = if (g.nax) (if (l.thru) try columnKernel(true, true) else try columnKernel(true, false)) else (if (l.thru) try columnKernel(false, true) else try columnKernel(false, false));
     return launchRows(s, x, trellis, suh, svh, l, g, kernel, null, null);
@@ -1428,6 +1444,7 @@ fn projectRowsChunked(
     rate_w: c_int,
     chunk_cap: c_int,
     mode: Mode,
+    columns: ?kernels.TileView,
 ) !mlx.mlx_array {
     const max_chunks = @divExact(NAX_ROWS_MAX, PROJECT_ROWS_MAX);
     const n_chunks: usize = @intCast(@divFloor(rows + chunk_cap - 1, chunk_cap));
@@ -1458,7 +1475,7 @@ fn projectRowsChunked(
             try mlx.check(mlx.mlx_reshape(&xp, x_sl, &[_]c_int{ groups * len, in_dim }, 2, s));
         }
         const gp = rowsGeometry(in_dim, out_dim, len, groups, rate_w, mode);
-        const yp = try projectRowsThru(s, xp, trellis, suh, svh, gp, null, mode.thru_bf16);
+        const yp = if (columns) |tiles| try launchColumns(s, xp, trellis, suh, svh, tiles, mode, gp) else try projectRowsThru(s, xp, trellis, suh, svh, gp, null, mode.thru_bf16);
         if (groups == 1) {
             parts[ci] = yp;
         } else {
@@ -1501,7 +1518,7 @@ pub fn projectRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, 
     const g = rowsGeometry(xs[1], out, rows, groups, ts[ts.len - 1], mode);
     const chunk_cap: c_int = if (g.nax) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX;
     if (rows <= chunk_cap or rows > rowsMax(mode)) return projectRowsThru(s, x, trellis, suh, svh, g, null, mode.thru_bf16);
-    return projectRowsChunked(s, x, trellis, suh, svh, groups, rows, xs[1], out, ts[ts.len - 1], chunk_cap, mode);
+    return projectRowsChunked(s, x, trellis, suh, svh, groups, rows, xs[1], out, ts[ts.len - 1], chunk_cap, mode, null);
 }
 
 /// `projectRows` over linears that share their input, stacked along the output (one trellis `[1, in/16, out/16, n]`,
@@ -2281,6 +2298,8 @@ pub const ROWS_NAX_32_PREPARED_SOURCE: [:0]const u8 =
 ;
 
 const Row32I8Key = struct {
+    stride: c_int = 0,
+    lo: c_int = 0,
     in_dim: c_int,
     out_dim: c_int,
     rows: c_int,
@@ -2301,6 +2320,7 @@ const Row32F16Key = struct {
     out_dt: mlx.mlx_dtype,
 };
 
+var columns_row32_i8_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 var dense_row32_i8_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 var rows_nax_i8_single_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 var rows_nax_32_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
@@ -2408,6 +2428,10 @@ fn buildRow32I8Cfg(key: Row32I8Key) !mlx.mlx_fast_metal_kernel_config {
         .{ "IDIM", "ODIM", "ROWS", "GROUPS", "NSPLIT", "FOLD", "NHW", "INV_SW_H" },
         .{ key.in_dim, key.out_dim, key.rows, key.groups, key.nsplit, @as(c_int, @intFromBool(fold)), @as(c_int, @intCast(key.n)), @as(c_int, @intCast(key.inv_sw_h_bits)) },
     ) |name, v| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, name, v));
+    if (key.stride != 0) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "OT_STRIDE", key.stride));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "OT_LO", key.lo));
+    }
     return c;
 }
 
@@ -2437,6 +2461,18 @@ pub fn projectRowsI8Prepared(
     out_dt: mlx.mlx_dtype,
     nsplit_opt: ?c_int,
 ) !mlx.mlx_array {
+    return projectRowsI8PreparedView(s, prepared, trellis, svh, out_dt, nsplit_opt, null);
+}
+
+fn projectRowsI8PreparedView(
+    s: mlx.mlx_stream,
+    prepared: kernels.PreparedI8,
+    trellis: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    out_dt: mlx.mlx_dtype,
+    nsplit_opt: ?c_int,
+    columns: ?kernels.TileView,
+) !mlx.mlx_array {
     const xsh = mlx.getShape(prepared.q);
     const xssh = mlx.getShape(prepared.scales);
     const ts = mlx.getShape(trellis);
@@ -2451,7 +2487,7 @@ pub fn projectRowsI8Prepared(
     if (groups < 1 or @rem(xsh[0], groups) != 0) return error.BadExl3Shape;
     const rows = @divExact(xsh[0], groups);
     const in_dim = xsh[1];
-    const out_tiles = ts[ts.len - 2];
+    const out_tiles = if (columns) |col| col.ot else ts[ts.len - 2];
     if (rows < 1 or rows > ROW32_I8_MAX or in_dim <= 0 or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or out_tiles <= 0 or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
     const out_dim = out_tiles * 16;
     if (xssh[0] != xsh[0] or xssh[1] * 128 != in_dim) return error.BadExl3Shape;
@@ -2462,18 +2498,18 @@ pub fn projectRowsI8Prepared(
     const kb_tot = @divExact(in_dim, 128);
     const nsplit = nsplit_opt orelse row32AutoNsplit(in_dim, out_dim, groups);
     if (nsplit < 1 or nsplit > kb_tot) return error.BadExl3Shape;
-    const key = Row32I8Key{ .in_dim = in_dim, .out_dim = out_dim, .rows = rows, .groups = groups, .nsplit = nsplit, .n = rate.n, .out_dt = out_dt, .inv_sw_h_bits = ws.inv_sw_h_bits };
+    const key = Row32I8Key{ .stride = if (columns != null) ts[ts.len - 2] else 0, .lo = if (columns) |col| col.ot_lo else 0, .in_dim = in_dim, .out_dim = out_dim, .rows = rows, .groups = groups, .nsplit = nsplit, .n = rate.n, .out_dt = out_dt, .inv_sw_h_bits = ws.inv_sw_h_bits };
     const cfg = dense_row32_i8_cfgs.get(key) orelse blk: {
         const c = try buildRow32I8Cfg(key);
         dense_row32_i8_cfgs.put(key, c);
         break :blk c;
     };
     const kernel = try kernel_src.codebookKernelWith(
-        &dense_row32_i8_kernel,
-        "sushi_exl3_dense_row32_i8",
+        if (columns != null) &columns_row32_i8_kernel else &dense_row32_i8_kernel,
+        if (columns != null) "sushi_exl3_dense_row32_i8_columns" else "sushi_exl3_dense_row32_i8",
         &.{ "x", "xs", "trellis", "svh" },
         &.{"y"},
-        src_i8.DENSE_ROW32_I8_SOURCE,
+        if (columns != null) src_i8.DENSE_ROW32_I8_COLUMNS else src_i8.DENSE_ROW32_I8_SOURCE,
         ROWS_NAX_FRAGS,
     );
     const ov = try kernels.applyOuts(s, kernel, &.{ prepared.q, prepared.scales, trellis, svh }, cfg, 1);

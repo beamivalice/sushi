@@ -5,10 +5,10 @@ test "adaptive trunk columns match physically split STQ projections on Cooler" {
     const mlx = @import("../mlx.zig");
     const exl3 = @import("sushi_exl3");
     try mlx.requireGpu();
-    if (!mlx.engine.matrixUnits()) return error.SkipZigTest;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
+    if (!mlx.engine.matrixUnits()) return error.SkipZigTest;
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -79,4 +79,222 @@ test "adaptive TP geometry partitions all weights at static shard boundaries" {
     try t.expectEqual(@as(u32, 129280), full.vocab.hi);
     try t.expectError(error.SushiTpGeometry, mode.geometry(.{ .size = 3, .rank = 0 }, 64, 8, 2304, 129280));
     try t.expectError(error.SushiTpGeometry, mode.geometry(.{ .size = 2, .rank = 2 }, 64, 8, 2304, 129280));
+}
+
+const mlx_api = @import("../mlx.zig");
+const codec = @import("sushi_exl3");
+const W = @import("dsv41_weights.zig");
+const M = @import("dsv41_model.zig").Model;
+const Arr = mlx_api.mlx_array;
+
+const FixtureBanks = struct {
+    full: [4]codec.Ragged,
+    active: ?[]const codec.Ragged = null,
+
+    fn bank(ctx: *anyopaque, layer: usize) !*const codec.Ragged {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return &self.full[layer];
+    }
+
+    fn bind(ctx: *anyopaque, banks: ?[]const codec.Ragged) !void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.active = banks;
+    }
+};
+
+// Build the static oracle from ordinary pack-order tensors before retiling it.
+fn physicalSlice(x: Arr, axis: usize, lo: c_int, hi: c_int) !Arr {
+    const shape = mlx_api.getShape(x);
+    var start: [4]c_int = @splat(0);
+    var end: [4]c_int = undefined;
+    const one: [4]c_int = @splat(1);
+    @memcpy(end[0..shape.len], shape);
+    start[axis] = lo;
+    end[axis] = hi;
+    var view = mlx_api.mlx_array_new();
+    defer _ = mlx_api.mlx_array_free(view);
+    const s = mlx_api.engine.stream();
+    try mlx_api.check(mlx_api.mlx_slice(&view, x, &start, shape.len, &end, shape.len, &one, shape.len, s));
+    var compact = mlx_api.mlx_array_new();
+    errdefer _ = mlx_api.mlx_array_free(compact);
+    try mlx_api.check(mlx_api.mlx_contiguous(&compact, view, false, s));
+    return compact;
+}
+
+fn physicalBank(full: codec.Bank, lo: c_int, hi: c_int, pm: bool) !codec.Ragged {
+    const s = mlx_api.engine.stream();
+    var sc = @import("dsv41_scope.zig").Scope.plain(std.testing.allocator, s);
+    defer sc.deinit();
+    var b = full;
+    for ([_]*codec.Proj{ &b.gate, &b.up, &b.down }, 0..) |p, i| {
+        p.trellis = try sc.keep(try physicalSlice(p.trellis, if (i == 2) 1 else 2, @divExact(lo, 16), @divExact(hi, 16)));
+        const scale = if (i == 2) &p.suh else &p.svh;
+        scale.* = try sc.keep(try physicalSlice(scale.*, 1, lo, hi));
+    }
+    var pack = try codec.Ragged.init(s, &.{b});
+    if (!pm) return pack;
+    defer pack.deinit();
+    return codec.rate_groups.tileMajorCopy(s, &pack);
+}
+
+fn sameOutput(reference: Arr, got: Arr) !void {
+    for ([_]Arr{ reference, got }) |a| try mlx_api.check(mlx_api.mlx_array_eval(a));
+    try std.testing.expectEqualSlices(c_int, mlx_api.getShape(reference), mlx_api.getShape(got));
+    const count = mlx_api.mlx_array_size(reference);
+    const a = mlx_api.mlx_array_data_float16(reference) orelse return error.Unreadable;
+    const b = mlx_api.mlx_array_data_float16(got) orelse return error.Unreadable;
+    try std.testing.expectEqualSlices(f16, a[0..count], b[0..count]);
+}
+
+fn routedOutput(rb: *const codec.Ragged, x: Arr, slots: Arr, scores: Arr, rows: c_int) !Arr {
+    codec.kernels.setDecodeParams(.mul1);
+    const s = mlx_api.engine.stream();
+    return if (rows <= 6)
+        codec.rate_groups.moeDecodeClamped(s, x, rb, slots, scores, 1, .float16, null, null, 6)
+    else
+        codec.rate_groups.moePrefillEarly(s, x, rb, slots, scores, 1, 6, null);
+}
+
+fn fusedOutput(rb: *const codec.Ragged, se: codec.rate_groups.SharedExpert, x: Arr, slots: Arr, scores: Arr, rows: c_int) !Arr {
+    const old = codec.rate_groups.prepared_force;
+    defer codec.rate_groups.prepared_force = old;
+    codec.rate_groups.prepared_force = true;
+    codec.kernels.setDecodeParams(se.dec);
+    const s = mlx_api.engine.stream();
+    return (if (rows <= 6)
+        try codec.rate_groups.moeDecodeClampedSharedFused(s, x, rb, slots, scores, 1, .float32, se, 6)
+    else
+        try codec.rate_groups.moePrefillClampedSharedFused(s, x, rb, slots, scores, 1, 6, se)) orelse error.FusedArmMissing;
+}
+
+fn fixtureLin(p: codec.Proj) W.Lin {
+    return .{ .w = .{ .ctx = null }, .stq = .{ .p = p, .dec = .tabled(.spec1, .w15) } };
+}
+
+test "adaptive four-layer rebind matches physical pack and pair-major expert shards" {
+    try mlx_api.requireGpu();
+    const was = mlx_api.engine.enabled;
+    mlx_api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    if (!mlx_api.engine.matrixUnits()) return error.SkipZigTest;
+    const s = mlx_api.engine.stream();
+    const host = mlx_api.engine.enter(s);
+    defer host.end();
+    const t = std.testing;
+    const alloc = t.allocator;
+    var prng = std.Random.DefaultPrng.init(0xa41);
+    const rand = prng.random();
+    var src: [4]codec.Bank = undefined;
+    var fixture: FixtureBanks = .{ .full = undefined };
+    var made: usize = 0;
+    defer for (0..made) |i| {
+        fixture.full[i].deinit();
+        codec.synth.freeBank(&src[i]);
+    };
+    for (&src, 0..) |*b, li| {
+        b.* = try codec.synth.makeBank(rand, 128, 512, .{ 64, 48, 80 }, 2, 0.5, 0.125);
+        errdefer codec.synth.freeBank(b);
+        fixture.full[li] = try physicalBank(b.*, 0, 512, li % 2 == 1);
+        made += 1;
+    }
+    var trunk = try codec.synth.makeBank(rand, 128, 512, .{ 64, 64, 64 }, 1, 0.5, 0.125);
+    defer codec.synth.freeBank(&trunk);
+    var grouped = try codec.synth.makeBank(rand, 128, 128, .{ 64, 64, 64 }, 4, 0.5, 0.125);
+    defer codec.synth.freeBank(&grouped);
+    const sink = try mlx_api.newData(&[_]f32{ 0, 1, 2, 3 }, &.{ 1, 4, 1 }, .float32);
+    defer _ = mlx_api.mlx_array_free(sink);
+    var layers: [4]W.Layer = @splat(std.mem.zeroes(W.Layer));
+    for (&layers) |*ly| {
+        ly.sink = sink;
+        ly.wq_b = fixtureLin(trunk.gate);
+        ly.wo_a = fixtureLin(grouped.gate);
+        ly.wo_b = fixtureLin(trunk.down);
+        ly.shared = .{ fixtureLin(trunk.gate), fixtureLin(trunk.up), fixtureLin(trunk.down) };
+    }
+    const none: Arr = .{ .ctx = null };
+    var m: M = .{
+        .gpa = alloc,
+        .s = s,
+        .cfg = .{ .heads = 4, .o_groups = 4, .moe_inter = 512, .vocab = 512, .head_dim = 128, .o_lora = 128, .layers = 4 },
+        .on_engine = true,
+        .adaptive_tp = true,
+        .act = .float16,
+        .qat_on = false,
+        .embed = .{ .w = none },
+        .head = fixtureLin(trunk.gate),
+        .layers = &layers,
+        .norm = none,
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+        .experts = .{ .hook = .{ .ctx = &fixture, .resident_views = .{ .bind = FixtureBanks.bind, .full_bank = FixtureBanks.bank, .warm = undefined }, .apply = undefined, .lease = undefined, .release = undefined } },
+    };
+    defer {
+        mode.releaseModes(&m);
+        for (m.owned.items) |a| _ = mlx_api.mlx_array_free(a);
+        m.owned.deinit(alloc);
+    }
+    try mode.rebindTpMode(&m, 0, 1);
+    const baseline = m.owned.items.len;
+    m.drain_fault = error.AdaptiveTestDrain;
+    try t.expectError(error.AdaptiveTestDrain, mode.rebindTpMode(&m, 1, 2));
+    try t.expect(m.layers.ptr == &layers and fixture.active == null);
+    try mode.rebindTpMode(&m, 0, 1);
+    m.drain_fault = null;
+    var xvals: [64 * 128]f16 = undefined;
+    for (&xvals) |*v| v.* = @floatCast(rand.float(f32) - 0.5);
+    var ids: [64]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i % 2);
+    const scores: [64]f32 = @splat(1);
+    for ([_]u32{ 2, 4 }) |size| {
+        for (0..size) |rank| {
+            try mode.rebindTpMode(&m, @intCast(rank), size);
+            const saved = m.layers.ptr;
+            const active = fixture.active.?;
+            {
+                const local = try mode.pushLocalFullWidth(&m);
+                defer local.end();
+                try t.expect(m.layers.ptr == &layers and fixture.active == null);
+            }
+            try t.expect(m.layers.ptr == saved and fixture.active.?.ptr == active.ptr);
+            const width: c_int = @intCast(512 / size);
+            const lo: c_int = @as(c_int, @intCast(rank)) * width;
+            var shared_ref = try physicalBank(trunk, lo, lo + width, false);
+            defer shared_ref.deinit();
+            for (&src, active, 0..) |b, *rb, li| {
+                for (0..3) |pi| try t.expect(rb.trellis[pi].ctx == fixture.full[li].trellis[pi].ctx);
+                var physical = try physicalBank(b, lo, lo + width, li % 2 == 1);
+                defer physical.deinit();
+                for ([_]c_int{ 1, 6, 64 }) |rows| {
+                    var sc = @import("dsv41_scope.zig").Scope.plain(alloc, s);
+                    defer sc.deinit();
+                    const x = try sc.keep(try mlx_api.newData(&xvals, &.{ rows, 128 }, .float16));
+                    const pick = try sc.keep(try mlx_api.newData(&ids, &.{rows}, .uint32));
+                    const wts = try sc.keep(try mlx_api.newData(&scores, &.{rows}, .float32));
+                    const ref = try sc.keep(try routedOutput(&physical, x, pick, wts, rows));
+                    const actual = try sc.keep(try routedOutput(rb, x, pick, wts, rows));
+                    try sameOutput(ref, actual);
+                    const se = W.sharedBank(&m.layers[li]).?;
+                    const bf = try sc.astype(x, .bfloat16);
+                    const fused_ref = try sc.keep(try fusedOutput(&physical, .{ .bank = shared_ref.views[0], .dec = se.dec }, bf, pick, wts, rows));
+                    const fused = try sc.keep(try fusedOutput(rb, se, bf, pick, wts, rows));
+                    try mlx_api.check(mlx_api.mlx_array_eval(fused_ref));
+                    try mlx_api.check(mlx_api.mlx_array_eval(fused));
+                    const a = mlx_api.mlx_array_data_float32(fused_ref) orelse return error.Unreadable;
+                    const bvals = mlx_api.mlx_array_data_float32(fused) orelse return error.Unreadable;
+                    try t.expectEqualSlices(c_int, mlx_api.getShape(fused_ref), mlx_api.getShape(fused));
+                    const count = mlx_api.mlx_array_size(fused_ref);
+                    try t.expectEqualSlices(f32, a[0..count], bvals[0..count]);
+                    const projected = try m.layers[li].wq_b.stq.?.apply(&sc, x);
+                    const expected = try fixtureLin(shared_ref.views[0].gate).stq.?.apply(&sc, x);
+                    try sameOutput(expected, projected);
+                }
+            }
+        }
+        try mode.rebindTpMode(&m, 0, 1);
+    }
+    for (0..8) |_| for ([_]u32{ 1, 2, 1, 4, 1 }) |size| {
+        try mode.rebindTpMode(&m, size - 1, size);
+        try t.expectEqual(baseline, m.owned.items.len);
+    };
+    try t.expect(m.layers.ptr == &layers and fixture.active == null);
 }

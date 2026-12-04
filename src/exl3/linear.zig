@@ -449,8 +449,7 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     if (p.columns) |tiles| {
         if (groups != 1 or !tiles.fits(tsh[1], tsh[2]) or tiles.it != tsh[1] or tiles.it_lo != 0)
             return error.BadExl3Shape;
-        const g = project_rows.rowsGeometry(tiles.it * 16, tiles.ot * 16, @intCast(rows), 1, tsh[3], opts.rows);
-        if (rows <= project_rows.rowsMax(opts.rows) and rows <= (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX))
+        if (rows <= project_rows.rowsMax(opts.rows))
             return project_rows.projectColumns(s, x, p.trellis, p.suh, p.svh, tiles, opts.rows);
     } else if ((force_arm orelse if (rows <= project_rows.rowsMax(opts.rows)) Arm.rows else Arm.gemm) == .rows)
         return project_rows.projectRows(s, x, p.trellis, p.suh, p.svh, opts.rows);
@@ -481,8 +480,7 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     const inner = if (use_i8) blk: {
         var prepared = try kernels.prepareIndexedI8(s, x, p.suh, slots);
         defer prepared.deinit();
-        if (p.columns) |tiles| break :blk try kernels.residentGemmSorted(s, prepared.q, prepared.scales, p.trellis, slots, kernels.gemmWindowRows(), inputs.tab, .pack, tiles, null);
-        break :blk try kernels.innerDenseNaxI8(s, prepared, p.trellis);
+        break :blk try kernels.innerDenseNaxI8View(s, prepared, p.trellis, p.columns);
     } else blk: {
         const prepared = try kernels.prepareIndexed(s, x, p.suh, slots);
         prepared_f16 = prepared;

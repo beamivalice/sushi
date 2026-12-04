@@ -307,6 +307,8 @@ fn resolveMixedRg(
         rest = rest[10..];
     }
 
+    const resident = std.mem.endsWith(u8, rest, "_resident");
+    if (resident) rest = rest[0 .. rest.len - "_resident".len];
     var tile_major = false;
     if (std.mem.endsWith(u8, rest, "_tm")) {
         tile_major = true;
@@ -330,9 +332,9 @@ fn resolveMixedRg(
     const table_id = lookupMixedTableId(meta) orelse return false;
     var spec_name_buf: [128]u8 = undefined;
     const spec_name = if (group > 0)
-        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_g{d}_{s}", .{ kind, group, if (cb == .pair1) "pair1" else "scalar" }) catch return false
+        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_g{d}_{s}{s}", .{ kind, group, if (cb == .pair1) "pair1" else "scalar", if (resident) "_resident" else "" }) catch return false
     else
-        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_{s}", .{ kind, if (cb == .pair1) "pair1" else "scalar" }) catch return false;
+        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_{s}{s}", .{ kind, if (cb == .pair1) "pair1" else "scalar", if (resident) "_resident" else "" }) catch return false;
 
     if (!custom.resolveSpecs(&rg.rg_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
     if (cb != .pair1) {
@@ -362,6 +364,8 @@ fn resolveFusedFz(
 ) bool {
     // Format: sushi_exl3_fz_<stage>_<cb>_w<win>[_t<d>]_s<scb>_w<sw>_n<sn>[_t<sd>][_<classes>_g<g>][_clamp<L>][_one|_shared_rows][_tm]
     var rest = name["sushi_exl3_fz_".len..];
+    const resident = std.mem.endsWith(u8, rest, "_resident");
+    if (resident) rest = rest[0 .. rest.len - "_resident".len];
     if (std.mem.startsWith(u8, rest, "prep_")) {
         const spec_name = if (std.mem.indexOf(u8, rest, "_snax") != null) "sushi_exl3_fz_prep_snax" else "sushi_exl3_fz_prep";
         return custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out);
@@ -382,7 +386,9 @@ fn resolveFusedFz(
             break :blk val;
         };
         const spec_name = if (std.mem.indexOf(u8, rest, "_snax") != null) "sushi_exl3_fz_mid_snax" else "sushi_exl3_fz_mid";
-        if (!custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
+        var full_name: [128]u8 = undefined;
+        const resolved_name = if (resident) std.fmt.bufPrint(&full_name, "{s}_resident", .{spec_name}) catch return false else spec_name;
+        if (!custom.resolveSpecs(&rg.fz_simd_specs, resolved_name, inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, common.fc_clamp_limit, limit)) return false;
         return sortAndFinalize(out);
     }
@@ -492,7 +498,9 @@ fn resolveFusedFz(
             if (a_meta.cb == .pair1) "ap1" else "asc",
         }) catch return false);
 
-    if (!custom.resolveSpecs(if (is_snax) &rg.fz_nax_specs else &rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
+    var full_name: [128]u8 = undefined;
+    const resolved_name = if (resident) std.fmt.bufPrint(&full_name, "{s}_resident", .{spec_name}) catch return false else spec_name;
+    if (!custom.resolveSpecs(if (is_snax) &rg.fz_nax_specs else &rg.fz_simd_specs, resolved_name, inputs, out_dtypes, targs, out)) return false;
     if (a_meta.cb != .pair1) {
         if (!appendFcInt(out, common.fc_cb_kind, cbKindInt(a_meta.cb))) return false;
         if (!appendFcInt(out, common.fc_table_id, a_tid)) return false;
@@ -799,18 +807,21 @@ pub fn resolve(
     if (custom.resolveSpecs(&moe.static_simd_specs, name, inputs, out_dtypes, targs, out)) return true;
     if (custom.resolveSpecs(&dense.rows_finish_specs, name, inputs, out_dtypes, targs, out)) return true;
 
+    // The resident mid keeps the same clamp specialization and launch contract.
+    const resident_mid = std.mem.endsWith(u8, name, "_resident");
+    const mid_name = if (resident_mid) name[0 .. name.len - "_resident".len] else name;
     // 2. Dynamic clamped mid (`sushi_exl3_rg_mid_clamp<L>`, `sushi_exl3_rg_mid_pclamp<L>`)
-    if (std.mem.startsWith(u8, name, "sushi_exl3_rg_mid_clamp")) {
-        const limit = std.fmt.parseInt(i32, name["sushi_exl3_rg_mid_clamp".len..], 10) catch return false;
+    if (std.mem.startsWith(u8, mid_name, "sushi_exl3_rg_mid_clamp")) {
+        const limit = std.fmt.parseInt(i32, mid_name["sushi_exl3_rg_mid_clamp".len..], 10) catch return false;
         if (limit < 0) return false;
-        if (!custom.resolveSpecs(&moe.static_simd_specs, "sushi_exl3_rg_mid", inputs, out_dtypes, targs, out)) return false;
+        if (!custom.resolveSpecs(&moe.static_simd_specs, if (resident_mid) "sushi_exl3_rg_mid_resident" else "sushi_exl3_rg_mid", inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, common.fc_clamp_limit, limit)) return false;
         return sortAndFinalize(out);
     }
-    if (std.mem.startsWith(u8, name, "sushi_exl3_rg_mid_pclamp")) {
-        const mag = std.fmt.parseInt(i32, name["sushi_exl3_rg_mid_pclamp".len..], 10) catch return false;
+    if (std.mem.startsWith(u8, mid_name, "sushi_exl3_rg_mid_pclamp")) {
+        const mag = std.fmt.parseInt(i32, mid_name["sushi_exl3_rg_mid_pclamp".len..], 10) catch return false;
         if (mag <= 0 or mag > 128) return false;
-        if (!custom.resolveSpecs(&moe.static_simd_specs, "sushi_exl3_rg_mid", inputs, out_dtypes, targs, out)) return false;
+        if (!custom.resolveSpecs(&moe.static_simd_specs, if (resident_mid) "sushi_exl3_rg_mid_resident" else "sushi_exl3_rg_mid", inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, common.fc_clamp_limit, common.post_silu_clamp_bias + mag)) return false;
         return sortAndFinalize(out);
     }

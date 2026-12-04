@@ -183,6 +183,9 @@ pub const Model = struct {
     s: S,
     cfg: Config,
     on_engine: bool,
+    adaptive_tp: bool = false,
+    adaptive_modes: ?*@import("dsv41_mode.zig").Modes = null,
+    pass_reach: usize = 0,
     act: mlx.mlx_dtype,
     qat_on: bool,
     embed: Embed,
@@ -637,6 +640,7 @@ pub const Model = struct {
 
     pub fn deinit(self: *Model) void {
         moe_mod.drainQuietly(self.pipeCtx(), null);
+        @import("dsv41_mode.zig").releaseModes(self);
         if (self.profile) |pf| self.gpa.destroy(pf);
         if (self.dec_state) |*st| st.deinit();
         if (self.bound) |r| {
@@ -772,6 +776,7 @@ pub const Model = struct {
         errdefer self.gpa.destroy(pf);
         pf.* = try store_mod.PassFixed.init(&self.cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, self.serves_rows, reach, stateStream(self));
         self.pass_fixed = pf;
+        self.pass_reach = reach;
     }
 
     pub fn freePassFixed(self: *Model) void {
@@ -861,12 +866,14 @@ pub const Model = struct {
 /// Builds the model from `weights` (the resident tensors, `source.loadResident`); `dir_path` holds the
 /// Engram tables. The weight map is emptied of every tensor the model takes.
 pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights, dir_path: []const u8, s: S, opts: Opts) !*Model {
+    if (opts.adaptive_tp and (!opts.on_engine or opts.tp_plan != null)) return error.Dsv41AdaptiveRequiresResidentStq;
     const m = try gpa.create(Model);
     m.* = .{
         .gpa = gpa,
         .s = s,
         .cfg = cfg,
         .on_engine = opts.on_engine,
+        .adaptive_tp = opts.adaptive_tp,
         .act = opts.act,
         .qat_on = opts.qat,
         .embed = .{ .w = none },

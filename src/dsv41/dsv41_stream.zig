@@ -293,7 +293,8 @@ pub const StqStream = struct {
         const WarmKey = struct {
             dec: ?exl3.format.Decode,
             sn: [3]c_int,
-            routed_mask: u128,
+            rates: @FieldType(exl3.Ragged, "rates"),
+            tile_major: bool,
         };
         var seen: [64]WarmKey = undefined;
         var seen_n: usize = 0;
@@ -303,12 +304,6 @@ pub const StqStream = struct {
             if (!layer.active or layer.grouped == null) continue;
             const rb = self.activeBank(li, &layer.grouped.?.cache_ragged);
             if (rb.experts == 0) continue;
-            var rmask: u128 = 0;
-            for (0..rb.count) |g| {
-                for (rb.rates[g]) |n| if (n < 128) {
-                    rmask |= @as(u128, 1) << @intCast(n);
-                };
-            }
             const key: WarmKey = if (w_mod.sharedBank(&m.layers[li])) |se| .{
                 .dec = se.dec,
                 .sn = .{
@@ -316,8 +311,9 @@ pub const StqStream = struct {
                     mlx.getShape(se.bank.up.trellis)[3],
                     mlx.getShape(se.bank.down.trellis)[3],
                 },
-                .routed_mask = rmask,
-            } else .{ .dec = null, .sn = .{ 0, 0, 0 }, .routed_mask = rmask };
+                .rates = rb.rates,
+                .tile_major = rb.tile_major,
+            } else .{ .dec = null, .sn = .{ 0, 0, 0 }, .rates = rb.rates, .tile_major = rb.tile_major };
             var dup = false;
             for (seen[0..seen_n]) |prev| if (std.meta.eql(prev, key)) {
                 dup = true;
@@ -328,16 +324,18 @@ pub const StqStream = struct {
                 seen[seen_n] = key;
                 seen_n += 1;
             }
-            var sc = Scope.plain(engine.allocator, mlx.engine.stream());
-            defer sc.deinit();
-            const host = mlx.engine.enter(sc.s);
-            defer host.end();
-            const first_rows = [_]usize{ 1, 3, exl3.kernels.DECODE_ROWS_MAX };
+            const first_rows = [_]usize{ 1, 3, exl3.kernels.DECODE_ROWS_MAX, 64 };
             const extra_rows = [_]usize{exl3.kernels.DECODE_ROWS_MAX};
-            const widths: []const usize = if (!warmed_first) &first_rows else &extra_rows;
+            var adaptive_rows: [exl3.kernels.DECODE_ROWS_MAX + 1]usize = undefined;
+            for (adaptive_rows[0..exl3.kernels.DECODE_ROWS_MAX], 1..) |*row, i| row.* = i;
+            adaptive_rows[exl3.kernels.DECODE_ROWS_MAX] = 64;
+            const widths: []const usize = if (m.adaptive_tp) &adaptive_rows else if (!warmed_first) first_rows[0..3] else &extra_rows;
             warmed_first = true;
             for (widths) |rows| {
-                if (rows > exl3.kernels.DECODE_ROWS_MAX) continue;
+                var sc = Scope.plain(engine.allocator, mlx.engine.stream());
+                defer sc.deinit();
+                const host = mlx.engine.enter(sc.s);
+                defer host.end();
                 const ids = try engine.allocator.alloc(i32, rows * k);
                 defer engine.allocator.free(ids);
                 for (ids, 0..) |*id, i| id.* = @intCast(i % rb.experts);
@@ -346,21 +344,44 @@ pub const StqStream = struct {
                 const wts = try sc.zeros(&.{ @intCast(rows), @intCast(k) }, .float32);
                 const out = try moe_mod.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = m.sharedLayer(li, null) });
                 try sc_mod.evalAll(&.{out});
+                if (rb.inter_lo != null and rows <= exl3.kernels.DECODE_ROWS_MAX) {
+                    if (w_mod.sharedBank(&m.layers[li])) |se| {
+                        const flat = try sc.reshape(try sc.astype(slots, .uint32), &.{@intCast(rows * k)});
+                        const scores = try sc.reshape(wts, &.{@intCast(rows * k)});
+                        exl3.kernels.setDecodeParams(self.cfg.expert_dec.?);
+                        if (try exl3.rate_groups.moeDecodeClampedSharedFused(sc.s, x, rb, flat, scores, @intCast(k), m.act, se, @intFromFloat(self.cfg.swiglu_limit))) |fused| {
+                            defer _ = mlx.mlx_array_free(fused);
+                            try sc_mod.evalAll(&.{fused});
+                        }
+                    }
+                }
             }
         }
     }
 
     pub fn hook(self: *StqStream) w_mod.Experts.Hook {
-        return .{ .ctx = self, .resident_views = .{ .full_bank = fullBank, .bind = bindBanks }, .apply = applyOpaque, .lease = leaseOpaque, .release = releaseOpaque, .host_ns = hostNsOpaque, .slot_map = slotMapOpaque, .prefetch = prefetchOpaque, .prefetch_visit = prefetchVisitOpaque, .can_prefetch = canPrefetchOpaque, .spec = .{
+        return .{ .ctx = self, .resident_views = .{ .full_bank = fullBank, .bind = bindBanks, .warm = warmBanks, .pin = pinBanks }, .apply = applyOpaque, .lease = leaseOpaque, .release = releaseOpaque, .host_ns = hostNsOpaque, .slot_map = slotMapOpaque, .prefetch = prefetchOpaque, .prefetch_visit = prefetchVisitOpaque, .can_prefetch = canPrefetchOpaque, .spec = .{
             .can = canQueue,
             .queue = queueOpaque,
             .settle = settleOpaque,
         }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident };
     }
 
+    fn warmBanks(ctx: *anyopaque, m: *const model.Model) anyerror!void {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        try self.warmDecodeFallback(m);
+    }
+
+    fn pinBanks(ctx: *anyopaque) void {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        // The views borrow handles from these slabs until model teardown.
+        self.engine.borrow_from = @intCast(self.engine.layers.len);
+        self.engine.publishBorrowable();
+    }
+
     fn fullBank(ctx: *anyopaque, layer: usize) anyerror!*const exl3.Ragged {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
-        if (!self.engine.plan.resident or layer >= self.engine.layers.len or self.engine.layers[layer].grouped == null)
+        if (!self.engine.plan.resident or layer >= self.engine.layers.len or self.engine.layers[layer].grouped == null or self.engine.layers[layer].aliased)
             return error.Dsv41AdaptiveRequiresResidentStq;
         const route = self.engine.residentRoute(@intCast(layer)) orelse return error.Dsv41AdaptiveRequiresResidentStq;
         return route.bank;
