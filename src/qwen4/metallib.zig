@@ -757,7 +757,7 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = qsaRatioFilter,
     },
 
-    // ── qwen4_qsa_select.zig (3 SIMD select kernels) ──
+    // ── qwen4_qsa_select.zig (4 SIMD select / indexer kernels) ──
     .{
         .name = "sushi_qsa_select",
         .header = qsel.QSA_SELECT_KERNEL_HEADER,
@@ -793,6 +793,21 @@ pub const specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "ids", .ty = fix(.int32) }},
         .params = &qsa_select_params,
         .fc_filter = qsaSelectFcFilter,
+    },
+    .{
+        .name = "sushi_qsa_idx_q_norm_rope",
+        .source = qsel.IDX_Q_NORM_ROPE_128_SOURCE,
+        .inputs = &.{
+            .{ .name = "qk", .ty = par("T") },
+            .{ .name = "qw", .ty = par("T") },
+            .{ .name = "angles", .ty = fix(.float32) },
+            .{ .name = "eps", .ty = fix(.float32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "oq", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "RD", .kind = .fc_int, .ints = &.{ 32, 64, 128 } },
+        },
     },
 
     // ── qwen4_hc.zig (3 SIMD kernels) ──
@@ -875,7 +890,7 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = hcMixInt8FcFilter,
     },
 
-    // ── qwen4_attn_kernels.zig (2 SIMD kernels) ──
+    // ── qwen4_attn_kernels.zig (3 SIMD kernels) ──
     .{
         .name = "sushi_qk_norm_rope",
         .source = qattn_k.QK_NORM_ROPE_SOURCE,

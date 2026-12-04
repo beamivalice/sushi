@@ -1759,6 +1759,182 @@ test "qk norm rope fused hd-256 serves prefill widths: the composed chain's byte
     }
 }
 
+test "qsa indexer Q norm+rope fused: bit-identical to composed chain and zero late pipelines on Cooler" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    var prng = std.Random.DefaultPrng.init(0x1D40_0128);
+    const rnd = prng.random();
+    const eps: f32 = 1e-6;
+    const eps_arr = mlx.mlx_array_new_float(eps);
+    defer _ = mlx.mlx_array_free(eps_arr);
+    const nh: c_int = 4;
+    const hd: c_int = 128;
+    const qk_stride: c_int = (nh + 1) * hd; // [1, S, (nh+1)*128] packed Q+K layout
+    const base = mlx.mlx_optional_float{ .value = 10_000_000.0, .has_value = true };
+    const no_freqs = mlx.mlx_array{ .ctx = null };
+    const perm = [_]c_int{ 0, 2, 1, 3 };
+    const strides3 = [_]c_int{ 1, 1, 1 };
+
+    const qw = try attn256RandBf16(rnd, &[_]c_int{hd}, s);
+    defer _ = mlx.mlx_array_free(qw);
+
+    const mlx_before = mlx.engine.mlxCalls();
+    for ([_]c_int{ 32, 64, 128 }) |rd| {
+        for ([_]c_int{ 1, 4, 16 }) |seq| {
+            const qk = try attn256RandBf16(rnd, &[_]c_int{ 1, seq, qk_stride }, s);
+            defer _ = mlx.mlx_array_free(qk);
+            const offset: c_int = 4093;
+            const angles = try ropeAngleRows(s, rd, base, no_freqs, offset, seq, std.testing.allocator, 1.0);
+            defer _ = mlx.mlx_array_free(angles);
+
+            const got = (try @import("qwen4_qsa_select.zig").fusedIdxQNormRope128(s, qk, qw, angles, eps_arr, nh, seq, rd)) orelse return error.FusedIdxQDeclined;
+            defer _ = mlx.mlx_array_free(got);
+
+            // Composed reference: slice -> reshape -> rmsNorm -> transpose -> rope.
+            var q_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_sl);
+            try mlx.check(mlx.mlx_slice(&q_sl, qk, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, seq, nh * hd }, 3, &strides3, 3, s));
+            var q4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q4);
+            try mlx.check(mlx.mlx_reshape(&q4, q_sl, &[_]c_int{ 1, seq, nh, hd }, 4, s));
+            var qn = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qn);
+            try mlx.check(mlx.mlx_fast_rms_norm(&qn, q4, qw, eps, s));
+            var qt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qt);
+            try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, s));
+            var ref = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref);
+            try mlx.check(mlx.mlx_fast_rope(&ref, qt, rd, false, base, 1.0, offset, no_freqs, s));
+
+            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(got, ref, s));
+        }
+    }
+
+    // YaRN freqs + mscale parity (rotated slice scaled by mscale, pass-through tail untouched)
+    // and non-zero byte-offset sliced `qk` row (as `qsaMaskBatched` passes for slot i > 0).
+    {
+        const qsel = @import("qwen4_qsa_select.zig");
+        var freq_buf: [32]f32 = undefined;
+        for (&freq_buf, 0..) |*f, i| f.* = std.math.pow(f32, 500000.0, @as(f32, @floatFromInt(i)) / 32.0);
+        const freqs = mlx.mlx_array_new_data(&freq_buf, &[_]c_int{32}, 1, .float32);
+        defer _ = mlx.mlx_array_free(freqs);
+        const no_base = mlx.mlx_optional_float{ .value = 0, .has_value = false };
+
+        const stacked = try attn256RandBf16(rnd, &[_]c_int{ 3, 4, qk_stride }, s);
+        defer _ = mlx.mlx_array_free(stacked);
+        var qk_sliced = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qk_sliced);
+        try mlx.check(mlx.mlx_slice(&qk_sliced, stacked, &[_]c_int{ 1, 0, 0 }, 3, &[_]c_int{ 2, 4, qk_stride }, 3, &strides3, 3, s));
+
+        for ([_]f32{ 2.0, 1.34657359 }) |mscale| {
+            const angles = try ropeAngleRows(s, 64, no_base, freqs, 8197, 4, std.testing.allocator, mscale);
+            defer _ = mlx.mlx_array_free(angles);
+            const got = (try qsel.fusedIdxQNormRope128(s, qk_sliced, qw, angles, eps_arr, nh, 4, 64)) orelse return error.FusedIdxQDeclined;
+            defer _ = mlx.mlx_array_free(got);
+
+            var q_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_sl);
+            try mlx.check(mlx.mlx_slice(&q_sl, qk_sliced, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 4, nh * hd }, 3, &strides3, 3, s));
+            var q4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q4);
+            try mlx.check(mlx.mlx_reshape(&q4, q_sl, &[_]c_int{ 1, 4, nh, hd }, 4, s));
+            var qn = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qn);
+            try mlx.check(mlx.mlx_fast_rms_norm(&qn, q4, qw, eps, s));
+            var qt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qt);
+            try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, s));
+            var ref_unscaled = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref_unscaled);
+            try mlx.check(mlx.mlx_fast_rope(&ref_unscaled, qt, 64, false, no_base, 1.0, 8197, freqs, s));
+            var ms_buf: [128]f32 = undefined;
+            for (&ms_buf, 0..) |*m, i| m.* = if (i < 64) mscale else 1.0;
+            const ms_f32 = mlx.mlx_array_new_data(&ms_buf, &[_]c_int{128}, 1, .float32);
+            defer _ = mlx.mlx_array_free(ms_f32);
+            var ref_f32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref_f32);
+            try mlx.check(mlx.mlx_astype(&ref_f32, ref_unscaled, .float32, s));
+            var ref_scaled_f32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref_scaled_f32);
+            try mlx.check(mlx.mlx_multiply(&ref_scaled_f32, ref_f32, ms_f32, s));
+            var ref = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref);
+            try mlx.check(mlx.mlx_astype(&ref, ref_scaled_f32, .bfloat16, s));
+
+            const diff = try attn256MaxDiff(got, ref, s);
+            if (mscale == 2.0) {
+                try std.testing.expectEqual(@as(f32, 0.0), diff);
+            } else {
+                try std.testing.expect(diff <= 2e-2);
+            }
+        }
+
+        // Bad dtype / ndim inputs decline cleanly instead of throwing MetalCompile.
+        const ang_f32 = try ropeAngleRows(s, 64, base, no_freqs, 0, 4, std.testing.allocator, 1.0);
+        defer _ = mlx.mlx_array_free(ang_f32);
+        var ang_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ang_bf);
+        try mlx.check(mlx.mlx_astype(&ang_bf, ang_f32, .bfloat16, s));
+        try std.testing.expect((try qsel.fusedIdxQNormRope128(s, qk_sliced, qw, ang_bf, eps_arr, nh, 4, 64)) == null);
+        var eps_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(eps_bf);
+        try mlx.check(mlx.mlx_astype(&eps_bf, eps_arr, .bfloat16, s));
+        try std.testing.expect((try qsel.fusedIdxQNormRope128(s, qk_sliced, qw, ang_f32, eps_bf, nh, 4, 64)) == null);
+        const eps_1d = mlx.mlx_array_new_data(&[_]f32{eps}, &[_]c_int{1}, 1, .float32);
+        defer _ = mlx.mlx_array_free(eps_1d);
+        try std.testing.expect((try qsel.fusedIdxQNormRope128(s, qk_sliced, qw, ang_f32, eps_1d, nh, 4, 64)) == null);
+        try std.testing.expect(!qsel.fusedIdxQNormRope128Applies(s, qk_sliced, qw, eps_arr, nh, 4, 48));
+    }
+    try std.testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
+
+    // Seal after warming RD=64 and confirm a new width compiles 0 late pipelines.
+    const qk_late = try attn256RandBf16(rnd, &[_]c_int{ 1, 9, qk_stride }, s);
+    defer _ = mlx.mlx_array_free(qk_late);
+    const ang_late = try ropeAngleRows(s, 64, base, no_freqs, 1234, 9, std.testing.allocator, 1.35);
+    defer _ = mlx.mlx_array_free(ang_late);
+    try mlx.check(mlx.mlx_array_eval(qk_late));
+    try mlx.check(mlx.mlx_array_eval(ang_late));
+    mlx.engine.seal(true);
+    defer mlx.engine.seal(false);
+    const late_before = mlx.engine.latePipelines();
+    const got_late = (try @import("qwen4_qsa_select.zig").fusedIdxQNormRope128(s, qk_late, qw, ang_late, eps_arr, nh, 9, 64)) orelse return error.FusedIdxQDeclined;
+    defer _ = mlx.mlx_array_free(got_late);
+    try mlx.check(mlx.mlx_array_eval(got_late));
+    try std.testing.expectEqual(late_before, mlx.engine.latePipelines());
+}
+
+test "qkAngleRowsFor keys cache slot on mscale" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var xfm: Trunk = undefined;
+    xfm.allocator = std.testing.allocator;
+    xfm.s = s;
+    xfm.qk_angle_cache = .{ .{}, .{} };
+    defer xfm.clearQkAngleCache();
+
+    const base = mlx.mlx_optional_float{ .value = 10_000_000.0, .has_value = true };
+    const no_freqs = mlx.mlx_array{ .ctx = null };
+    const scaled = try xfm.qkAngleRowsFor(1, 64, base, no_freqs, 4093, 1, 1.35);
+    var scaled_copy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(scaled_copy);
+    try mlx.check(mlx.mlx_copy(&scaled_copy, scaled, s));
+    try mlx.check(mlx.mlx_array_eval(scaled_copy));
+
+    // Same (family, offset, rd, rows) with mscale=1.0 must NOT alias the cached 1.35 table.
+    const unscaled = try xfm.qkAngleRowsFor(1, 64, base, no_freqs, 4093, 1, 1.0);
+    const ref_unscaled = try ropeAngleRows(s, 64, base, no_freqs, 4093, 1, std.testing.allocator, 1.0);
+    defer _ = mlx.mlx_array_free(ref_unscaled);
+    try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(unscaled, ref_unscaled, s));
+    try std.testing.expect((try attn256MaxDiff(unscaled, scaled_copy, s)) > 0.1);
+}
+
 test "qk norm rope fused: bit-identical to the composed chain (sliding, rd=128)" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();

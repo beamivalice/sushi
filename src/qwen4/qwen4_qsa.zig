@@ -392,57 +392,75 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     }
 
     // Index queries: per-head norm → [B, n, S, hd] → partial RoPE at the
-    // chunk's positions.
-    var q = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q);
-    try mlx.check(mlx.mlx_slice(&q, qk, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, seq_len, n_idx * idx_hd }, 3, &strides3, 3, self.s));
-    const q_shape = [_]c_int{ batch, seq_len, n_idx, idx_hd };
-    var q4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q4);
-    try mlx.check(mlx.mlx_reshape(&q4, q, &q_shape, 4, self.s));
-    const qn = try self.rmsNorm(q4, fa.idx_q_norm);
-    defer _ = mlx.mlx_array_free(qn);
-    const perm = [_]c_int{ 0, 2, 1, 3 };
-    var qt = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(qt);
-    try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, self.s));
+    // chunk's positions (with optional YaRN mscale). Fast path fuses all 5 ops into 1 kernel.
     var q_rope = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q_rope);
-    if (ctx.arch_ctx.qwen4.mrope_cos_cur) |cos| {
-        _ = mlx.mlx_array_free(q_rope);
-        q_rope = try self.applyMrope(qt, cos, ctx.arch_ctx.qwen4.mrope_sin_cur.?, rope_dims);
-    } else {
-        const eff_off: c_int = pos_base + offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
-        // The SAME spectrum attention rotates with (scaled when the config
-        // says YaRN): the index queries and keys are the only place the
-        // model asks "how far apart are these two blocks", and a block
-        // pick made on unscaled angles at 1M positions would select
-        // against a position notion the attention layers no longer have.
-        // Indexer is 128-wide / 64 rotated, so score = ms²·A+B and mscale
-        // CAN change a top-k. M-RoPE tables already carry mscale via
-        // fillCosSin; this scalar arm must too. Never yarnScaleQK here
-        // (that table is [head_dim] = 256). Keep mlx_fast_rope scale=1.0.
+    var fused_idx_q = false;
+    if (idx_hd == 128 and ctx.arch_ctx.qwen4.mrope_cos_cur == null and
+        qwen4_qsa_select.fusedIdxQNormRope128Applies(self.s, qk, fa.idx_q_norm, self.scalars.rms_eps_arr, n_idx, seq_len, rope_dims))
+    blk: {
         const use_yarn = self.yarnActive();
-        try mlx.check(mlx.mlx_fast_rope(&q_rope, qt, rope_dims, false, mlx.mlx_optional_float{
-            .value = cfg.rope_theta,
-            .has_value = !use_yarn,
-        }, 1.0, eff_off, if (use_yarn) self.yarn.freqs.? else .{ .ctx = null }, self.s));
-        if (use_yarn) {
-            if (self.yarn.mscale != null and rope_dims == @as(c_int, @intCast(cfg.yarnRotaryDim())) and idx_hd <= @as(c_int, @intCast(cfg.head_dim))) {
-                const ms_full = try trunk_mod.constTableAs(self.yarn.mscale.?, mlx.mlx_array_dtype(q_rope), &self.yarn.mscale_cast, self.s);
-                if (idx_hd <= mlx.getShape(ms_full)[0]) {
-                    var ms_idx = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(ms_idx);
-                    try mlx.check(mlx.mlx_slice(&ms_idx, ms_full, &[_]c_int{0}, 1, &[_]c_int{idx_hd}, 1, &[_]c_int{1}, 1, self.s));
-                    var scaled = mlx.mlx_array_new();
-                    try mlx.check(mlx.mlx_multiply(&scaled, q_rope, ms_idx, self.s));
-                    _ = mlx.mlx_array_free(q_rope);
-                    q_rope = scaled;
+        const eff_off: c_int = pos_base + offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
+        const rope_family: usize = if (use_yarn) 1 else 0;
+        const rope_base = mlx.mlx_optional_float{ .value = cfg.rope_theta, .has_value = !use_yarn };
+        const rope_freqs: mlx.mlx_array = if (use_yarn) self.yarn.freqs.? else .{ .ctx = null };
+        const rope_mscale: f32 = if (use_yarn) cfg.yarn_attention_factor else 1.0;
+        const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
+        const fused_q = (try qwen4_qsa_select.fusedIdxQNormRope128(
+            self.s,
+            qk,
+            fa.idx_q_norm,
+            angles,
+            self.scalars.rms_eps_arr,
+            n_idx,
+            seq_len,
+            rope_dims,
+        )) orelse break :blk;
+        _ = mlx.mlx_array_free(q_rope);
+        q_rope = fused_q;
+        fused_idx_q = true;
+    }
+    if (!fused_idx_q) {
+        var q = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q);
+        try mlx.check(mlx.mlx_slice(&q, qk, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, seq_len, n_idx * idx_hd }, 3, &strides3, 3, self.s));
+        const q_shape = [_]c_int{ batch, seq_len, n_idx, idx_hd };
+        var q4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q4);
+        try mlx.check(mlx.mlx_reshape(&q4, q, &q_shape, 4, self.s));
+        const qn = try self.rmsNorm(q4, fa.idx_q_norm);
+        defer _ = mlx.mlx_array_free(qn);
+        const perm = [_]c_int{ 0, 2, 1, 3 };
+        var qt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qt);
+        try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, self.s));
+        if (ctx.arch_ctx.qwen4.mrope_cos_cur) |cos| {
+            _ = mlx.mlx_array_free(q_rope);
+            q_rope = try self.applyMrope(qt, cos, ctx.arch_ctx.qwen4.mrope_sin_cur.?, rope_dims);
+        } else {
+            const eff_off: c_int = pos_base + offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
+            const use_yarn = self.yarnActive();
+            try mlx.check(mlx.mlx_fast_rope(&q_rope, qt, rope_dims, false, mlx.mlx_optional_float{
+                .value = cfg.rope_theta,
+                .has_value = !use_yarn,
+            }, 1.0, eff_off, if (use_yarn) self.yarn.freqs.? else .{ .ctx = null }, self.s));
+            if (use_yarn) {
+                if (self.yarn.mscale != null and rope_dims == @as(c_int, @intCast(cfg.yarnRotaryDim())) and idx_hd <= @as(c_int, @intCast(cfg.head_dim))) {
+                    const ms_full = try trunk_mod.constTableAs(self.yarn.mscale.?, mlx.mlx_array_dtype(q_rope), &self.yarn.mscale_cast, self.s);
+                    if (idx_hd <= mlx.getShape(ms_full)[0]) {
+                        var ms_idx = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(ms_idx);
+                        try mlx.check(mlx.mlx_slice(&ms_idx, ms_full, &[_]c_int{0}, 1, &[_]c_int{idx_hd}, 1, &[_]c_int{1}, 1, self.s));
+                        var scaled = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_multiply(&scaled, q_rope, ms_idx, self.s));
+                        _ = mlx.mlx_array_free(q_rope);
+                        q_rope = scaled;
+                    } else {
+                        try qwen4_common.yarnScaleRotated(self, &q_rope, rope_dims);
+                    }
                 } else {
                     try qwen4_common.yarnScaleRotated(self, &q_rope, rope_dims);
                 }
-            } else {
-                try qwen4_common.yarnScaleRotated(self, &q_rope, rope_dims);
             }
         }
     }

@@ -949,6 +949,17 @@ pub const KVCache = struct {
         max_seq: u32,
         scheme: KVQuantConfig,
     ) !void {
+        if (scheme.scheme == .affine and kv_quant.appendAffineApplies(s, stacked_k, stacked_v, scheme.group_size, scheme.bits)) {
+            for (caches, 0..) |cache, i| {
+                const k_slot = try sliceStackedRow(s, stacked_k, i);
+                defer _ = mlx.mlx_array_free(k_slot);
+                const v_slot = try sliceStackedRow(s, stacked_v, i);
+                defer _ = mlx.mlx_array_free(v_slot);
+                var view = try cache.updatePacked(layer, k_slot, v_slot, s, max_seq);
+                view.deinit();
+            }
+            return;
+        }
         if (scheme.scheme == .affine and (scheme.bits == 8 or scheme.bits == 6)) {
             const Once = struct {
                 var logged: bool = false;
@@ -3331,6 +3342,56 @@ test "batched KV append: dense and affine-4 stay on the per-slot path" {
             if (cfg.scheme == .affine) {
                 try kvAppendOperandsEqual(&solo[i].entries[0], &batched[i].entries[0], s);
             }
+        }
+    }
+}
+
+test "batched KV append on Cooler: appendFromStacked uses fused sushi_kv_quant_append bit-identically" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const alloc = testing.allocator;
+
+    for ([_]u8{ 8, 6, 4 }) |bits| {
+        const cfg = kv_quant.KVQuantConfig.affine(bits);
+        var solo: [3]KVCache = .{
+            try KVCache.initWithConfig(alloc, 1, cfg),
+            try KVCache.initWithConfig(alloc, 1, cfg),
+            try KVCache.initWithConfig(alloc, 1, cfg),
+        };
+        var batched: [3]KVCache = .{
+            try KVCache.initWithConfig(alloc, 1, cfg),
+            try KVCache.initWithConfig(alloc, 1, cfg),
+            try KVCache.initWithConfig(alloc, 1, cfg),
+        };
+        defer for (&solo) |*c| c.deinit();
+        defer for (&batched) |*c| c.deinit();
+        for (&solo) |*c| c.bound(test_request_end);
+        for (&batched) |*c| c.bound(test_request_end);
+        const lens = [_]usize{ 3, 7, 5 };
+        for (0..3) |i| {
+            try kvAppendPrefill(&solo[i], lens[i], @intCast(0xC000 + i), s);
+            try kvAppendPrefill(&batched[i], lens[i], @intCast(0xC000 + i), s);
+        }
+        var solo_ptrs = [_]*KVCache{ &solo[0], &solo[1], &solo[2] };
+        var batched_ptrs = [_]*KVCache{ &batched[0], &batched[1], &batched[2] };
+        const stacked_k = try kvAppendPacked(3, 1, 0x7701, s);
+        defer _ = mlx.mlx_array_free(stacked_k);
+        const stacked_v = try kvAppendPacked(3, 1, 0x7702, s);
+        defer _ = mlx.mlx_array_free(stacked_v);
+
+        const mlx_before = mlx.engine.mlxCalls();
+        try KVCache.appendFromStacked(stacked_k, stacked_v, &solo_ptrs, 0, s, 0, false);
+        try KVCache.appendFromStacked(stacked_k, stacked_v, &batched_ptrs, 0, s, 0, true);
+        try testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
+
+        for (0..3) |i| {
+            try testing.expectEqual(solo[i].entries[0].offset, batched[i].entries[0].offset);
+            try kvAppendOperandsEqual(&solo[i].entries[0], &batched[i].entries[0], s);
         }
     }
 }

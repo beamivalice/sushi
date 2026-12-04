@@ -1721,18 +1721,21 @@ pub fn applyMrope(self: *Trunk, arr: mlx.mlx_array, cos: mlx.mlx_array, sin: mlx
 /// scaling). The kernels take cos|sin rows and nothing else, and YaRN's
 /// mscale is one uniform scalar over the rotated slice, so folding it here
 /// reaches both halves of every pair — the fused path needs no mscale slot
-/// of its own. It is baked into the cached rows, which stay keyed by
-/// family: a scaled model ropes in family 1, so a scaled row and an
-/// unscaled one can never be served to each other.
+/// of its own. The slot keys on `(offset, rd, rows, mscale)` bit-identically
+/// so callers in the same family with different `mscale` values (e.g. an
+/// hd=128 attention layer applying `yarn.mscale` separately vs a QSA indexer
+/// folding `yarn_attention_factor` into angles) never alias.
 pub fn qkAngleRowsFor(self: *Trunk, family: usize, rd: c_int, base: mlx.mlx_optional_float, freqs: mlx.mlx_array, offset: c_int, rows: c_int, mscale: f32) !mlx.mlx_array {
     const slot = &self.qk_angle_cache[family];
-    if (slot.arr.ctx != null and slot.offset == offset and slot.rd == rd and slot.rows == rows) return slot.arr;
+    const mscale_bits: u32 = @bitCast(mscale);
+    if (slot.arr.ctx != null and slot.offset == offset and slot.rd == rd and slot.rows == rows and @as(u32, @bitCast(slot.mscale)) == mscale_bits) return slot.arr;
     if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
     slot.arr = .{ .ctx = null };
     slot.arr = try trunk_kernels.ropeAngleRows(self.s, rd, base, freqs, offset, rows, self.allocator, mscale);
     slot.offset = offset;
     slot.rd = rd;
     slot.rows = rows;
+    slot.mscale = mscale;
     return slot.arr;
 }
 
