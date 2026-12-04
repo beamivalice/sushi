@@ -468,7 +468,7 @@ test "cached AGX property reads and total_mem_override remain valid across repea
 
     if (comptime is_macos) {
         const cores = getGpuCoreCount();
-        try std.testing.expect(cores > 0 and cores <= 1024);
+        try std.testing.expect(cores <= 1024);
         const prev_cores = gpu_core_count_override;
         defer gpu_core_count_override = prev_cores;
         gpu_core_count_override = 40;

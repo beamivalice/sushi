@@ -59,7 +59,7 @@ const qsaGatherMinKv = qwen4_qsa_gather.qsaGatherMinKv;
 const qsaNaxEnabled = qwen4_qsa_gather.qsaNaxEnabled;
 const qsaPrefillGatherMinKvFrom = qwen4_qsa_gather.qsaPrefillGatherMinKvFrom;
 // Tier 2 (`qwen4_qsa_attn`)
-const qsaBatchedGatherAttn = qwen4_qsa_attn.qsaBatchedGatherAttn;
+const qsaBatchedGatherAttnWith = qwen4_qsa_attn.qsaBatchedGatherAttnWith;
 const qsaMaskFromBlockSel = qwen4_qsa_attn.qsaMaskFromBlockSel;
 const qsaMaskFromBlocks = qwen4_qsa_attn.qsaMaskFromBlocks;
 const qsaPackedGatherServes = qwen4_qsa_attn.qsaPackedGatherServes;
@@ -772,7 +772,7 @@ pub fn qsaBatchedAttn(
         qsa_batched_gather_logged = true;
         log.info("[qsa-batched-gather] engaged (slots={d} S={d})\n", .{ slots.len, seq_len });
     }
-    const stacked = try qsaBatchedGatherAttn(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget));
+    const stacked = try qsaBatchedGatherAttnWith(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget), self.arch_state.qwen4.mtp == null);
     for (slots, arms) |slot_ctx, arm| {
         slot_ctx.arch_ctx.qwen4.qsa_arms.note(arm);
         if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= switch (arm) {
