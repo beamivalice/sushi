@@ -62,8 +62,8 @@ test "dsv41 queries: a trellis trunk linear and a grouped one (DSV41_STQ_TINY)" 
         }
     }
     // A plain decode's one-bank launch is bound at load (`Stq.geo`, non-exact); the exact five rows and the grouped
-    // bank read their shapes.
-    try testing.expectEqual([4]u64{ 7, 22, 19, 19 }, got);
+    // bank read their shapes (`projectRowsKernel` reuses `x_dt`, -1 query per shape-reading launch).
+    try testing.expectEqual([4]u64{ 7, 21, 18, 18 }, got);
 }
 
 test "dsv41 queries: an mxfp8 trunk linear reads nothing off its weight (DSV41_TINY)" {
