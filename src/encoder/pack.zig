@@ -336,6 +336,11 @@ pub const NgramSpec = struct { bits: u32 = 4, group: u32 = 32, in_safetensors: b
 pub const NgramResult = struct { rows: u64, dim: usize, shards: usize };
 
 fn cloneOrCopyShard(io: std.Io, src_dir: std.Io.Dir, src_name: []const u8, out_dir: std.Io.Dir, dst_name: []const u8) !void {
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{dst_name});
+    out_dir.deleteFile(io, tmp_name) catch {};
+    errdefer out_dir.deleteFile(io, tmp_name) catch {};
+    var cloned = false;
     if (@import("builtin").os.tag == .macos) {
         var sp: [std.fs.max_path_bytes]u8 = undefined;
         var dp: [std.fs.max_path_bytes]u8 = undefined;
@@ -344,14 +349,20 @@ fn cloneOrCopyShard(io: std.Io, src_dir: std.Io.Dir, src_name: []const u8, out_d
         var sf: [std.fs.max_path_bytes]u8 = undefined;
         var df: [std.fs.max_path_bytes]u8 = undefined;
         const src_z = try std.fmt.bufPrintSentinel(&sf, "{s}/{s}", .{ sp[0..sl], src_name }, 0);
-        const dst_z = try std.fmt.bufPrintSentinel(&df, "{s}/{s}", .{ dp[0..dl], dst_name }, 0);
-        out_dir.deleteFile(io, dst_name) catch {};
+        const dst_z = try std.fmt.bufPrintSentinel(&df, "{s}/{s}", .{ dp[0..dl], tmp_name }, 0);
         const clonefile = struct {
             extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
         }.clonefile;
-        if (clonefile(src_z.ptr, dst_z.ptr, 0) == 0) return;
+        cloned = clonefile(src_z.ptr, dst_z.ptr, 0) == 0;
     }
-    try src_dir.copyFile(src_name, out_dir, dst_name, io, .{});
+    if (!cloned) {
+        try src_dir.copyFile(src_name, out_dir, tmp_name, io, .{});
+        var f = try out_dir.openFile(io, tmp_name, .{});
+        defer f.close(io);
+        try shard_mod.fullSync(f.handle);
+    }
+    try out_dir.rename(tmp_name, out_dir, dst_name, io);
+    try shard_mod.fullSyncDir(out_dir);
 }
 
 /// Preserve the source's original BF16 `ngram_embedding.shard_*.weight` tensors in standard
@@ -451,6 +462,7 @@ pub fn writeNgramShards(
 
         var tmp_buf: [72]u8 = undefined;
         const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{dst_name});
+        errdefer out_dir.deleteFile(io, tmp_name) catch {};
         var out_f = try out_dir.createFile(io, tmp_name, .{});
         {
             defer out_f.close(io);
@@ -470,8 +482,10 @@ pub fn writeNgramShards(
                     at += n;
                 }
             }
+            try shard_mod.fullSync(out_f.handle);
         }
         try out_dir.rename(tmp_name, out_dir, dst_name, io);
+        try shard_mod.fullSyncDir(out_dir);
     }
 
     return .{ .rows = rps * shards.items.len, .dim = dim, .shards = shards.items.len };
@@ -1230,4 +1244,29 @@ test "pack: copySidecars promotes tokenizer-compat/tokenizer.json when root toke
     const got2 = try out2.dir.readFileAlloc(io, "tokenizer.json", t.allocator, .limited(1024));
     defer t.allocator.free(got2);
     try t.expectEqualStrings("{\"root\":true}", got2);
+}
+
+test "pack: cloneOrCopyShard stages through temp file so failures preserve existing destination" {
+    const t = std.testing;
+    const io = t.io;
+    var src = t.tmpDir(.{ .iterate = true });
+    defer src.cleanup();
+    var out = t.tmpDir(.{ .iterate = true });
+    defer out.cleanup();
+
+    try out.dir.writeFile(io, .{ .sub_path = "ngram-00000.safetensors", .data = "OLD_CONTENT" });
+    // Missing source must fail without deleting the existing destination or leaving a temp file.
+    try t.expectError(error.FileNotFound, cloneOrCopyShard(io, src.dir, "missing.safetensors", out.dir, "ngram-00000.safetensors"));
+    const preserved = try out.dir.readFileAlloc(io, "ngram-00000.safetensors", t.allocator, .limited(1024));
+    defer t.allocator.free(preserved);
+    try t.expectEqualStrings("OLD_CONTENT", preserved);
+    try t.expectError(error.FileNotFound, out.dir.access(io, ".ngram-00000.safetensors.tmp", .{}));
+
+    // Present source atomically replaces destination and leaves no temp file.
+    try src.dir.writeFile(io, .{ .sub_path = "src.safetensors", .data = "NEW_CONTENT" });
+    try cloneOrCopyShard(io, src.dir, "src.safetensors", out.dir, "ngram-00000.safetensors");
+    const replaced = try out.dir.readFileAlloc(io, "ngram-00000.safetensors", t.allocator, .limited(1024));
+    defer t.allocator.free(replaced);
+    try t.expectEqualStrings("NEW_CONTENT", replaced);
+    try t.expectError(error.FileNotFound, out.dir.access(io, ".ngram-00000.safetensors.tmp", .{}));
 }

@@ -712,8 +712,8 @@ pub fn convertQwenLayer(
         const d = ly.dims(unit.down);
         const n_t = cur.tensors();
         try metal_search.finishBatch(allocator, s, feed_pool, &cur.prepared.?, unit.rate, policy.dec, policy.pin_pass, &stats.stages, results[0..n_t], if (ahead) |*a| a.side() else null);
-        if (ahead) |*a| while (try Ahead.step(a)) {};
         defer for (results[0..n_t]) |*q| q.deinit(allocator);
+        if (ahead) |*a| while (try Ahead.step(a)) {};
         const factored = cur.prepared.?.factor_stats;
         stats.factor_retries += factored.retries;
         stats.factor_fallbacks += factored.fallbacks;

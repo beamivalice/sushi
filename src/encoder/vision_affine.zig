@@ -10,6 +10,7 @@ const io_util = @import("mlx_host").io_util;
 const host = @import("mlx_host");
 const source = @import("source.zig");
 const pack = @import("pack.zig");
+const shard = @import("shard.zig");
 const trunk_from = @import("trunk_from.zig");
 
 const hy4_config = host.hy4_config;
@@ -380,7 +381,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Summary {
 
     const index_body = try std.json.Stringify.valueAlloc(a, index, .{});
     defer a.free(index_body);
-    try writeAtomic(io, out, "model.safetensors.index.json", index_body);
+    try shard.writeAtomicSynced(io, out, "model.safetensors.index.json", index_body);
 
     var q = std.json.ObjectMap.empty;
     try q.put(ar, "format", .{ .string = "affine" });
@@ -393,7 +394,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Summary {
     const config_body = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
     defer a.free(config_body);
     // The config is written last: a folder without one is an unfinished pass.
-    try writeAtomic(io, out, "config.json", config_body);
+    try shard.writeAtomicSynced(io, out, "config.json", config_body);
     return summary;
 }
 
@@ -402,13 +403,6 @@ fn revisionOf(root: std.json.ObjectMap) ?[]const u8 {
     if (rev != .object) return null;
     const id = rev.object.get("id") orelse return null;
     return if (id == .string) id.string else null;
-}
-
-fn writeAtomic(io: std.Io, dir: std.Io.Dir, name: []const u8, body: []const u8) !void {
-    var tmp_buf: [96]u8 = undefined;
-    const tmp = try std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{name});
-    try dir.writeFile(io, .{ .sub_path = tmp, .data = body });
-    try dir.rename(tmp, dir, name, io);
 }
 
 const testing = std.testing;

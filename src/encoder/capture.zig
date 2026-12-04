@@ -41,14 +41,16 @@ pub const Hidden = struct {
     boundary: ?u32 = null,
 
     pub fn init(allocator: std.mem.Allocator, starts: []const usize, extents: []const c_int, dtype: mlx.mlx_dtype, itemsize: usize) !Hidden {
-        if (extents.len < 2 or extents.len > max_rank) return error.HiddenShapeMismatch;
+        if (extents.len < 2 or extents.len > max_rank or itemsize == 0 or starts.len == 0) return error.HiddenShapeMismatch;
         var shape: [max_rank]c_int = @splat(1);
         var per: usize = itemsize;
         for (extents, 0..) |d, i| {
+            if (d <= 0) return error.HiddenShapeMismatch;
             shape[i] = d;
-            if (i > 1) per *= @intCast(d);
+            if (i > 1) per = std.math.mul(usize, per, @intCast(d)) catch return error.HiddenShapeMismatch;
         }
-        return .{ .allocator = allocator, .starts = starts, .rank = extents.len, .shape = shape, .dtype = dtype, .itemsize = itemsize, .token_bytes = per, .bytes = try allocator.alloc(u8, per * starts[starts.len - 1]) };
+        const total_bytes = std.math.mul(usize, per, starts[starts.len - 1]) catch return error.HiddenShapeMismatch;
+        return .{ .allocator = allocator, .starts = starts, .rank = extents.len, .shape = shape, .dtype = dtype, .itemsize = itemsize, .token_bytes = per, .bytes = try allocator.alloc(u8, total_bytes) };
     }
 
     pub fn dims(self: *const Hidden) []const c_int {
@@ -366,6 +368,7 @@ pub const Capture = struct {
     fn ready(ctx: *anyopaque, layer: u32, last: bool) bool {
         const self: *Capture = @ptrCast(@alignCast(ctx));
         if (last) return true;
+        if (self.scratch_abs.len == 0) return false;
         var it = self.scratch.iterate();
         while (it.next(self.io) catch return false) |e| {
             if (e.kind != .file or !std.mem.startsWith(u8, e.name, "hidden-") or !std.mem.endsWith(u8, e.name, ".bin")) continue;
@@ -385,11 +388,22 @@ pub const Capture = struct {
         const header_bytes = std.mem.sliceAsBytes(&header);
         const size = (try file.stat(self.io)).size;
         if (size < header_bytes.len or try file.readPositionalAll(self.io, header_bytes, 0) != header_bytes.len) return error.HiddenScratchCorrupt;
-        if (header[0] < 1 or header[0] > max_rank) return error.HiddenScratchCorrupt;
-        const dtype: mlx.mlx_dtype = @fromBackingInt(@intCast(header[max_rank + 1]));
-        var h = try Hidden.init(self.allocator, self.windows.starts, header[1..][0..@intCast(header[0])], dtype, @intCast(header[max_rank + 2]));
+        if (header[0] < 2 or header[0] > max_rank) return error.HiddenScratchCorrupt;
+        const rank: usize = @intCast(header[0]);
+        const dtype = std.enums.fromInt(mlx.mlx_dtype, header[max_rank + 1]) orelse return error.HiddenScratchCorrupt;
+        if (header[max_rank + 2] <= 0) return error.HiddenScratchCorrupt;
+        const itemsize: usize = @intCast(header[max_rank + 2]);
+        const extents = header[1..][0..rank];
+        var per: usize = itemsize;
+        for (extents, 0..) |d, i| {
+            if (d <= 0) return error.HiddenScratchCorrupt;
+            if (i > 1) per = std.math.mul(usize, per, @intCast(d)) catch return error.HiddenScratchCorrupt;
+        }
+        if (self.windows.starts.len == 0) return error.HiddenScratchCorrupt;
+        const total_bytes = std.math.mul(usize, per, self.windows.starts[self.windows.starts.len - 1]) catch return error.HiddenScratchCorrupt;
+        if (size - header_bytes.len != total_bytes) return error.HiddenScratchCorrupt;
+        var h = try Hidden.init(self.allocator, self.windows.starts, extents, dtype, itemsize);
         errdefer h.deinit();
-        if (size - header_bytes.len != h.bytes.len) return error.HiddenScratchCorrupt;
         try pack.readAllChunked(file, self.io, h.bytes, header_bytes.len, pack.read_chunk);
         h.boundary = layer;
         if (self.hidden) |*old| old.deinit();
@@ -2138,6 +2152,42 @@ test "capture: a hidden boundary survives a save and a load, an older boundary i
     try copy.store(mlx.gpuStream(), 1, arr);
     try t.expectEqualSlices(u8, want[4 * 16 * 2 ..], copy.window(1));
     try t.expectError(error.HiddenShapeMismatch, copy.store(mlx.gpuStream(), 0, arr));
+}
+
+test "capture: loadBoundary rejects corrupt headers (negative/overflow dims, bad itemsize, bad dtype, bad rank) before allocating" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "scratch");
+    const ids = [_]u32{ 1, 2, 3, 4 };
+    var windows = try calib.fromLengths(t.allocator, &ids, &.{4});
+    defer windows.deinit();
+    var cap = Capture.init(t.allocator, io, mlx.gpuStream(), &windows, undefined, 0);
+    cap.scratch = try tmp.dir.openDir(io, "scratch", .{ .iterate = true });
+    var abs: [std.fs.max_path_bytes]u8 = undefined;
+    cap.scratch_abs = try t.allocator.dupe(u8, abs[0..try cap.scratch.realPath(io, &abs)]);
+    defer cap.deinit();
+
+    const valid_dt: c_int = @backingInt(mlx.mlx_dtype.bfloat16);
+    const cases = [_][max_rank + 3]c_int{
+        .{ 1, 1, 4, 16, 1, valid_dt, 2 }, // rank < 2
+        .{ 5, 1, 4, 16, 1, valid_dt, 2 }, // rank > max_rank
+        .{ 3, 1, 4, -16, 1, valid_dt, 2 }, // negative dim
+        .{ 3, 1, 0, 16, 1, valid_dt, 2 }, // zero dim
+        .{ 3, 1, 4, 16, 1, valid_dt, -2 }, // negative itemsize
+        .{ 3, 1, 4, 16, 1, valid_dt, 0 }, // zero itemsize
+        .{ 3, 1, 4, 16, 1, 999, 2 }, // invalid dtype
+        .{ 3, 1, 4, 16, 1, -1, 2 }, // negative dtype
+        .{ 4, 1, 4, std.math.maxInt(c_int), std.math.maxInt(c_int), valid_dt, std.math.maxInt(c_int) }, // overflow / huge alloc
+        .{ 3, 1, 4, 1 << 28, 1, valid_dt, 2 }, // huge dim mismatching file size (must fail before alloc)
+    };
+    for (cases, 0..) |hdr, i| {
+        var nb: [48]u8 = undefined;
+        const name = try hiddenName(&nb, @intCast(i));
+        try cap.scratch.writeFile(io, .{ .sub_path = name, .data = std.mem.sliceAsBytes(&hdr) });
+        try t.expectError(error.HiddenScratchCorrupt, cap.loadBoundary(@intCast(i)));
+    }
 }
 
 test "capture: a stored BF16 boundary window is the window's own rows of every stream, shaped as the forward's [batch, len, streams x hidden] stream" {

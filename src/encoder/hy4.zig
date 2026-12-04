@@ -905,8 +905,37 @@ fn buildConfig(a: std.mem.Allocator, source_config: []const u8, widest: format.R
     return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
 }
 
+/// Streaming SHA-256 over `trunk-head.safetensors` and every requested layer's capture inputs in ascending
+/// layer order (`trunk-LL.safetensors`, plus `route-LL.u16` and `mlp-in-LL.*` on MoE layers).
+fn captureDigest(a: std.mem.Allocator, io: std.Io, capture_dir: []const u8, dense_layers: u32, layers: []const u32) ![32]u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io, capture_dir, .{});
+    defer dir.close(io);
+    const chunk = try a.alloc(u8, 1 << 20);
+    defer a.free(chunk);
+    const sorted = try a.dupe(u32, layers);
+    defer a.free(sorted);
+    std.mem.sortUnstable(u32, sorted, {}, std.sort.asc(u32));
+
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    try dsv41.hashCaptureFile(io, dir, "trunk-head.safetensors", &h, chunk);
+    var nb: [64]u8 = undefined;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    var prev: ?u32 = null;
+    for (sorted) |l| {
+        if (prev != null and prev.? == l) continue;
+        prev = l;
+        try dsv41.hashCaptureFile(io, dir, try std.fmt.bufPrint(&nb, "trunk-{d:0>2}.safetensors", .{l}), &h, chunk);
+        if (l >= dense_layers) {
+            try dsv41.hashCaptureFile(io, dir, try std.fmt.bufPrint(&nb, "route-{d:0>2}.u16", .{l}), &h, chunk);
+            const rf = try rowsFile(a, &pb, capture_dir, l);
+            try dsv41.hashCaptureFile(io, dir, std.fs.path.basename(rf.path), &h, chunk);
+        }
+    }
+    return h.finalResult();
+}
+
 /// `synthetic-<12 hex>` of the encoder, the recipe and the source's config and index: the same inputs give the same id.
-fn revisionId(buf: []u8, opts: *const Options, source_config: []const u8, index: []const u8, capture_head: []const u8) ![]const u8 {
+fn revisionId(buf: []u8, opts: *const Options, source_config: []const u8, index: []const u8, capture_digest: []const u8) ![]const u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var k_buf: [16]u8 = undefined;
     h.update(opts.version);
@@ -915,11 +944,19 @@ fn revisionId(buf: []u8, opts: *const Options, source_config: []const u8, index:
     h.update(std.mem.asBytes(&opts.seed));
     h.update(@tagName(opts.codes));
     h.update(@tagName(opts.expert_dec.codebook));
+    const win_bits = opts.expert_dec.window.bits();
+    h.update(std.mem.asBytes(&win_bits));
+    if (opts.expert_dec.table) |tab| {
+        h.update(&.{ 1, tab });
+    } else {
+        h.update(&.{0});
+    }
+    h.update(std.mem.asBytes(&opts.pin_pass));
     h.update(opts.trunk_rate.kText(&k_buf));
     h.update(opts.drafterRate().kText(&k_buf));
     h.update(source_config);
     h.update(index);
-    h.update(capture_head);
+    h.update(capture_digest);
     h.update(std.mem.asBytes(&opts.min_rows));
     const hex = std.fmt.bytesToHex(h.finalResult(), .lower);
     return std.fmt.bufPrint(buf, "{s}-{s}", .{ switch (opts.codes) {
@@ -988,14 +1025,6 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
 
     const index_raw = src_dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch try a.dupe(u8, "");
     defer a.free(index_raw);
-    // A capture is named by its head sum, which every window's rows reach.
-    var head_sums: ?dsv41.Sums = null;
-    defer if (head_sums) |*hs| hs.deinit(a);
-    if (opts.codes == .capture) {
-        const head_path = try std.fmt.allocPrint(a, "{s}/trunk-head.safetensors", .{opts.capture_dir});
-        defer a.free(head_path);
-        head_sums = try dsv41.Sums.open(a, io, head_path);
-    }
     var summary = Summary{};
     const layers: []const u32 = opts.only_layers orelse blk: {
         const all = try a.alloc(u32, cfg.layers);
@@ -1004,8 +1033,12 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
     };
     defer if (opts.only_layers == null) a.free(layers);
     for (layers) |layer| if (layer >= cfg.layers) return error.LayerOutOfRange;
-    if (opts.codes == .capture) try checkCapture(a, io, &src, &cfg, opts.capture_dir, layers, opts.only_layers == null);
-    const revision = try revisionId(&summary.pack_revision, &opts, conf.raw, index_raw, if (head_sums) |hs| hs.raw else "");
+    var cap_digest: [32]u8 = undefined;
+    if (opts.codes == .capture) {
+        try checkCapture(a, io, &src, &cfg, opts.capture_dir, layers, opts.only_layers == null);
+        cap_digest = try captureDigest(a, io, opts.capture_dir, cfg.dense_layers, layers);
+    }
+    const revision = try revisionId(&summary.pack_revision, &opts, conf.raw, index_raw, if (opts.codes == .capture) &cap_digest else "");
     summary.pack_revision_len = revision.len;
 
     const pool = try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 16) - 1));
@@ -1960,7 +1993,10 @@ test "hy4 convert: a capture pack's banks beat the identity pack's under the cap
     var sums = try dsv41.Sums.open(a, io, try std.fmt.bufPrint(&sums_path, "{s}/trunk-{d:0>2}.safetensors", .{ paths[0], layer }));
     defer sums.deinit(a);
     const base = try std.fmt.bufPrint(&nb, "model.layers.{d}.self_attn.q_a_proj", .{layer});
-    try testing.expect(try bankWins(a, &src, &pk_trunk.file, &ik_trunk.file, base, sums.get(try std.fmt.bufPrint(&sums_path, "layers.{d}.attn_in", .{layer})).?.gram));
+    var wb: [192]u8 = undefined;
+    const q_loc = src.tensors.get(try std.fmt.bufPrint(&wb, "{s}.weight", .{base})).?;
+    const q_gram = (try sums.get(try std.fmt.bufPrint(&sums_path, "layers.{d}.attn_in", .{layer}), q_loc.shape[1] * q_loc.shape[1])).?.gram;
+    try testing.expect(try bankWins(a, &src, &pk_trunk.file, &ik_trunk.file, base, q_gram));
 
     // Expert 0's gate against the latent rows routed to it.
     const lat = cfg.moe_inter;
@@ -2404,4 +2440,72 @@ test "hy4 convert: --resume into a missing, empty, or shardless --out refuses wi
     var done_opts = base_opts;
     done_opts.out_dir = done_out;
     try testing.expectError(error.ResumePackComplete, run(a, io, done_opts, null));
+}
+
+test "hy4 convert: revisionId hashes pin_pass, expert_dec window/table, and per-layer capture inputs" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const base = Options{
+        .model_dir = "/m",
+        .out_dir = "/o",
+        .rate = .{ .n = 64 },
+        .codes = .identity_hessian,
+        .version = "test",
+    };
+    var bufs: [6][64]u8 = undefined;
+    const id_base = try revisionId(&bufs[0], &base, "cfg", "idx", "cap");
+    const id_same = try revisionId(&bufs[1], &base, "cfg", "idx", "cap");
+    try testing.expectEqualStrings(id_base, id_same);
+
+    var diff_pin = base;
+    diff_pin.pin_pass = base.pin_pass + 1;
+    const id_pin = try revisionId(&bufs[2], &diff_pin, "cfg", "idx", "cap");
+    try testing.expect(!std.mem.eql(u8, id_base, id_pin));
+
+    var diff_win = base;
+    diff_win.expert_dec = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
+    const id_w15 = try revisionId(&bufs[3], &diff_win, "cfg", "idx", "cap");
+    var diff_win16 = diff_win;
+    diff_win16.expert_dec.window = .w16;
+    const id_w16 = try revisionId(&bufs[4], &diff_win16, "cfg", "idx", "cap");
+    try testing.expect(!std.mem.eql(u8, id_w15, id_w16));
+
+    var diff_tab = diff_win;
+    diff_tab.expert_dec.table = null;
+    const id_notab = try revisionId(&bufs[5], &diff_tab, "cfg", "idx", "cap");
+    try testing.expect(!std.mem.eql(u8, id_w15, id_notab));
+
+    // Per-layer capture inputs must bind into the capture-mode revision even when trunk-head.safetensors is unchanged.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cap_dir = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "trunk-head.safetensors", .data = "HEAD_BYTES" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "trunk-00.safetensors", .data = "TRUNK0_A" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "trunk-01.safetensors", .data = "TRUNK1_A" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "route-01.u16", .data = "ROUTE1_A" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mlp-in-01.bf16", .data = "MLPIN1_A" });
+
+    var cap_opts = base;
+    cap_opts.codes = .capture;
+    const d0 = try captureDigest(a, io, cap_dir, 1, &.{ 0, 1 });
+    const d0_rev = try captureDigest(a, io, cap_dir, 1, &.{ 1, 0 });
+    try testing.expectEqualSlices(u8, &d0, &d0_rev);
+    var rev_bufs: [4][64]u8 = undefined;
+    const r0 = try revisionId(&rev_bufs[0], &cap_opts, "cfg", "idx", &d0);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "trunk-00.safetensors", .data = "TRUNK0_B" });
+    const d1 = try captureDigest(a, io, cap_dir, 1, &.{ 0, 1 });
+    const r1 = try revisionId(&rev_bufs[1], &cap_opts, "cfg", "idx", &d1);
+    try testing.expect(!std.mem.eql(u8, r0, r1));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "route-01.u16", .data = "ROUTE1_B" });
+    const d2 = try captureDigest(a, io, cap_dir, 1, &.{ 0, 1 });
+    const r2 = try revisionId(&rev_bufs[2], &cap_opts, "cfg", "idx", &d2);
+    try testing.expect(!std.mem.eql(u8, r1, r2));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "mlp-in-01.bf16", .data = "MLPIN1_B" });
+    const d3 = try captureDigest(a, io, cap_dir, 1, &.{ 0, 1 });
+    const r3 = try revisionId(&rev_bufs[3], &cap_opts, "cfg", "idx", &d3);
+    try testing.expect(!std.mem.eql(u8, r2, r3));
 }

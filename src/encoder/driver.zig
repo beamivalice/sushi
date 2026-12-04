@@ -308,8 +308,8 @@ fn gptqRounds(bits: u32, overrides: []const pack.Override) bool {
 }
 
 /// Names the first per-layer input file a run reads that is not there, before the run writes anything. A layer a
-/// resumed run keeps (its shard is complete in `out`) reads none.
-fn checkLayerInputs(allocator: std.mem.Allocator, io: std.Io, opts: Options, src: *const source.SafetensorsSource, layers: u32, out: ?std.Io.Dir, sink: ?Sink) !void {
+/// resumed run keeps (its hidden boundary is ready and its shard is complete in `out`) reads none.
+fn checkLayerInputs(allocator: std.mem.Allocator, io: std.Io, opts: Options, src: *const source.SafetensorsSource, layers: u32, out: ?std.Io.Dir, calibrator: ?Calibrator, sink: ?Sink) !void {
     if (opts.fisher_dir == null and opts.target_boundaries == null) return;
     const cwd = std.Io.Dir.cwd();
     var layer: u32 = 0;
@@ -318,7 +318,8 @@ fn checkLayerInputs(allocator: std.mem.Allocator, io: std.Io, opts: Options, src
         const probe = try std.fmt.bufPrint(&kb, "model.language_model.layers.{d}.mlp.experts.gate_up_proj", .{layer});
         if (!src.tensors.contains(probe)) continue;
         if (out) |dir| {
-            if (layerKept(allocator, io, dir, opts.trunk, layers, layer)) continue;
+            const hidden_ready = if (calibrator) |c| c.ready(c.ctx, layer, layer + 1 == layers) else true;
+            if (hidden_ready and layerKept(allocator, io, dir, opts.trunk, layers, layer)) continue;
         }
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (opts.fisher_dir) |dir| {
@@ -533,7 +534,9 @@ pub fn run(
     {
         var existing = if (opts.resuming) cwd.openDir(io, opts.out_dir, .{ .iterate = true }) catch null else null;
         defer if (existing) |*d| d.close(io);
-        try checkLayerInputs(allocator, io, opts, &src, geom.layers, existing, sink);
+        // Pre-open check before writing anything; when resuming with a calibrator whose `ready` needs `prepare`,
+        // a second pre-loop check right after `calibrator.prepare` verifies layers that lack a saved boundary.
+        try checkLayerInputs(allocator, io, opts, &src, geom.layers, existing, null, sink);
     }
 
     var out = try pack.openOutputDir(io, opts.out_dir, opts.resuming);
@@ -667,6 +670,7 @@ pub fn run(
             .target_in_run = opts.target_in_run,
             .trunk_gptq = opts.trunk == .gptq,
         });
+        if (opts.resuming) try checkLayerInputs(allocator, io, opts, &src, geom.layers, out, calibrator, sink);
     }
 
     var layer: u32 = 0;
@@ -807,6 +811,7 @@ const Fake = struct {
     /// advance.
     write_trunk: bool = false,
     write_head: bool = false,
+    not_ready_layer: ?u32 = null,
 
     fn begin(ctx: *anyopaque, layer: u32, mtp: bool) anyerror!?convert.HessianSource {
         const self: *Fake = @ptrCast(@alignCast(ctx));
@@ -844,8 +849,9 @@ const Fake = struct {
         }
     }
 
-    fn ready(_: *anyopaque, _: u32, _: bool) bool {
-        return true;
+    fn ready(ctx: *anyopaque, layer: u32, _: bool) bool {
+        const self: *Fake = @ptrCast(@alignCast(ctx));
+        return if (self.not_ready_layer) |l| l != layer else true;
     }
 
     fn finish(_: *anyopaque) void {}
@@ -1667,11 +1673,32 @@ test "driver: a missing Fisher or stored-boundary file is named before anything 
     defer src.deinit();
     var resume_opts = tinyOptions(model, out_path, true);
     resume_opts.target_boundaries = inputs;
-    try checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, null);
+    try checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, null, null);
+    // When layer-0's shard is complete (layerKept == true) but calibrator.ready is false, pre-flight
+    // must require layer 0's boundary/fisher file BEFORE run deletes layer-0.safetensors.
+    var not_ready = Fake{ .not_ready_layer = 0 };
+    defer not_ready.deinit();
+    try t.expectError(error.TargetBoundaryMissing, checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, not_ready.calibrator(), null));
+    try pack_dir.deleteFile(io, "config.json");
+    const arch = try source.identifySourceDir(t.allocator, io, src_dir);
+    const target_key = try policyKey(t.allocator, resume_opts, arch.defaultTrunkBits(), arch.defaultTrunkGroup());
+    defer t.allocator.free(target_key);
+    try writeProgress(t.allocator, io, pack_dir, .{ .policy = target_key, .trunk_done = true, .ngram_done = true });
+    try t.expectError(error.TargetBoundaryMissing, run(t.allocator, io, mlx.gpuStream(), resume_opts, not_ready.calibrator(), null));
+    _ = try pack_dir.statFile(io, "layer-0.safetensors", .{});
+    var fisher_opts = resume_opts;
+    fisher_opts.target_boundaries = null;
+    fisher_opts.fisher_dir = inputs;
+    const fisher_key = try policyKey(t.allocator, fisher_opts, arch.defaultTrunkBits(), arch.defaultTrunkGroup());
+    defer t.allocator.free(fisher_key);
+    try writeProgress(t.allocator, io, pack_dir, .{ .policy = fisher_key, .trunk_done = true, .ngram_done = true });
+    try t.expectError(error.FisherFileMissing, run(t.allocator, io, mlx.gpuStream(), fisher_opts, not_ready.calibrator(), null));
+    _ = try pack_dir.statFile(io, "layer-0.safetensors", .{});
+
     try pack_dir.deleteFile(io, "layer-1.safetensors");
-    try t.expectError(error.TargetBoundaryMissing, checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, null));
+    try t.expectError(error.TargetBoundaryMissing, checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, null, null));
     try work.dir.writeFile(io, .{ .sub_path = "inputs/boundary-01.u16", .data = "x" });
-    try checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, null);
+    try checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, null, null);
 }
 
 test "driver: config.json's expert_quant carries every provenance key a shard does" {
