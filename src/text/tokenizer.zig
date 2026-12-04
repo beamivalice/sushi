@@ -1168,12 +1168,23 @@ fn buildBytesToUnicode() [256]u21 {
     return table;
 }
 
-/// Parse tokenizer.json and return a Tokenizer.
+/// Parse tokenizer.json (falling back to tokenizer-compat/tokenizer.json for checkpoints such as Qwen4
+/// that keep a fast BPE tokenizer in a compatibility subdirectory) and return a Tokenizer.
 pub fn loadTokenizer(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
     const path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{model_dir});
     defer allocator.free(path);
 
-    const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => blk: {
+            const compat = try std.fmt.allocPrint(allocator, "{s}/tokenizer-compat/tokenizer.json", .{model_dir});
+            defer allocator.free(compat);
+            break :blk std.Io.Dir.openFileAbsolute(io, compat, .{}) catch |cerr| switch (cerr) {
+                error.NotDir => return error.FileNotFound,
+                else => return cerr,
+            };
+        },
+        else => return err,
+    };
     defer file.close(io);
 
     var read_buf: [4096]u8 = undefined;
@@ -2872,4 +2883,41 @@ test "Qwen pack: request text in NFD encodes as transformers encodes it, and an 
     const nfd_reply = try tok.encodeSpans(a, .{ .bytes = "e\u{301}", .origin = .assistant });
     defer a.free(nfd_reply);
     try testing.expect(!std.mem.eql(u32, &.{933}, nfd_reply));
+}
+
+test "loadTokenizer falls back to tokenizer-compat/tokenizer.json when root tokenizer.json is absent" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tokenizer-compat");
+    const compat_json =
+        \\{"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false},
+        \\ "model":{"type":"BPE","ignore_merges":true,
+        \\   "vocab":{"a":0,"b":1,"ab":2},"merges":[]}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer.json", .data = compat_json });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var tok = try loadTokenizer(io, a, dir);
+    defer tok.deinit();
+    try testing.expect(tok.ignore_merges);
+    const ids = try tok.encode(a, "ab");
+    defer a.free(ids);
+    try testing.expectEqualSlices(u32, &.{2}, ids);
+
+    // Root tokenizer.json still takes precedence when present.
+    const root_json =
+        \\{"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false},
+        \\ "model":{"type":"BPE","ignore_merges":false,
+        \\   "vocab":{"a":0,"b":1,"ab":2},"merges":[]}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = root_json });
+    var tok_root = try loadTokenizer(io, a, dir);
+    defer tok_root.deinit();
+    try testing.expect(!tok_root.ignore_merges);
+    const root_ids = try tok_root.encode(a, "ab");
+    defer a.free(root_ids);
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, root_ids);
 }

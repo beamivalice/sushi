@@ -524,7 +524,8 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
             for (lt_val.array.items, 0..) |item, i| {
                 if (i >= 128) break;
                 if (item == .string) {
-                    config.layer_is_global[i] = std.mem.eql(u8, item.string, "full_attention");
+                    config.layer_is_global[i] = std.mem.eql(u8, item.string, "full_attention") or
+                        std.mem.eql(u8, item.string, "indexed_attention");
                 }
             }
         }

@@ -44,6 +44,7 @@ pub const Offer = union(enum) { table: Spec, fixed: []const EffortArm };
 /// arch's (`arch/chat.zig`); one whose arch is not built is absent from `families`.
 pub const Family = enum {
     qwen4_exp,
+    qwen4_moe,
     deepseek_v41,
     glm5_next,
     hy_v4_flash,
@@ -867,6 +868,7 @@ test "every served model type offers the effort arms it always did" {
     const Case = struct { model_type: []const u8, arms: []const u8, section: ?[]const u8 };
     for ([_]Case{
         .{ .model_type = "qwen4_exp", .arms = "off low:cap2048:=low medium:cap8192:=medium high:->xhigh xhigh:=xhigh max:->xhigh ", .section = "qwen4_exp" },
+        .{ .model_type = "qwen4_moe", .arms = "off low:=low medium:->high high:=high xhigh:=xhigh max:->xhigh ", .section = "qwen4_moe" },
         .{ .model_type = "deepseek_v41", .arms = "off low:=50 medium:=62 high:=75 xhigh:=87 max:=100 ", .section = "deepseek_v41" },
         .{ .model_type = "glm5_next", .arms = "low:=low medium:->high high:=high xhigh:->max max:=max ", .section = "glm5_next" },
         .{ .model_type = "mimo_v2", .arms = "off on ", .section = null },

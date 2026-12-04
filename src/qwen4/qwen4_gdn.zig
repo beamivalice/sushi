@@ -284,7 +284,7 @@ pub const GdnRoute = enum { stock, blocked, pipelined };
 var gdn_pipelined_cached: ?mlx.mlx_fast_metal_kernel = null;
 
 fn gdnPipelinedEnabled(model_type: []const u8) bool {
-    return std.mem.eql(u8, model_type, "qwen4_exp");
+    return std.mem.eql(u8, model_type, "qwen4_exp") or std.mem.eql(u8, model_type, "qwen4_moe");
 }
 
 fn getGdnKernelPipelined() !mlx.mlx_fast_metal_kernel {

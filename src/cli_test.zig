@@ -425,6 +425,8 @@ test "cli: shouldDownload chat-default selection" {
     try testing.expect(shouldDownload("model-00001-of-00002.safetensors"));
     try testing.expect(shouldDownload("tokenizer.json"));
     try testing.expect(shouldDownload("chat_template.jinja"));
+    try testing.expect(shouldDownload("tokenizer-compat/tokenizer.json"));
+    try testing.expect(!shouldDownload("tokenizer-compat/other.bin"));
     try testing.expect(shouldDownload("mtp/weights.safetensors"));
     try testing.expect(shouldDownload("GLM-5.3-Flash-DFlash2/model.safetensors"));
     try testing.expect(shouldDownload("GLM-5.3-Flash-DFlash2/config.json"));

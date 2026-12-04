@@ -638,6 +638,7 @@ pub const specs: []const KernelSpec = &.{
         .params = &.{
             .{ .name = "NSGVAL", .kind = .fc_int, .ints = &.{ 4, 8 } },
             .{ .name = "USEH4VAL", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "KDIMVAL", .kind = .ct_int, .ints = &.{ 128, 256 } },
         },
         .fc_filter = qsaScoreFcFilter,
     },
@@ -656,6 +657,7 @@ pub const specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "out", .ty = par("T") }},
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "D", .kind = .ct_int, .ints = &.{ 128, 256 } },
             .{ .name = "R", .kind = .fc_int },
             .{ .name = "RD", .kind = .fc_int },
             .{ .name = "HALF", .kind = .fc_int },

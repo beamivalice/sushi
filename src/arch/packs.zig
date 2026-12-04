@@ -108,7 +108,7 @@ pub const dflash_targets_and = dflashTargets("and");
 pub const dflash_targets_or = dflashTargets("or");
 
 test "the alias table lists every arch's packs, in the arch gate's order, with their tiers and serve flags" {
-    if (registry.served_model_types.len != 6) return error.SkipZigTest;
+    if (std.meta.tags(registry.Tag).len != 6) return error.SkipZigTest;
     const Row = struct { name: []const u8, tag: []const u8, repo: []const u8, is_default: bool, tier_gb: u32, recommend_gb: u32, streams: bool, flags: []const u8 };
     const qwen_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size ";
     const rows = [_]Row{

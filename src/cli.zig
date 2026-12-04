@@ -318,6 +318,7 @@ pub fn shouldDownload(full_path: []const u8) bool {
     var path = full_path;
     if (std.mem.indexOfScalar(u8, path, '/')) |slash| {
         if (std.mem.startsWith(u8, path, "mtp/")) return true;
+        if (std.mem.eql(u8, path, "tokenizer-compat/tokenizer.json")) return true;
         if (!dflash.isShippedSubdir(path[0..slash])) return false;
         path = path[slash + 1 ..];
         if (path.len == 0 or path[0] == '.' or std.mem.indexOfScalar(u8, path, '/') != null) return false;
