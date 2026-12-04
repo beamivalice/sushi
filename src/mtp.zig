@@ -16,6 +16,7 @@ const model_mod = @import("model.zig");
 const transformer_mod = @import("trunk.zig");
 const moe_gqmv = @import("moe_gqmv.zig");
 const log = @import("log.zig");
+const sushi_exl3 = @import("sushi_exl3");
 const trunk_stq = @import("trunk_stq.zig");
 const Linear = @import("linear.zig").Linear;
 const Trunk = transformer_mod.Trunk;
@@ -124,6 +125,34 @@ pub fn draftHeadBitsFrom(raw: ?[]const u8, default: u32) u32 {
 /// Group size every coarse head is packed at.
 pub const RERANK_COARSE_GROUP: u32 = 64;
 
+fn isValidCoarseBits(bits: u32) bool {
+    return switch (bits) {
+        2, 3, 4, 6, 8 => true,
+        else => false,
+    };
+}
+
+/// Coarse bit width for a 4D STQ trellis `lm_head` with `n_packed = 16 * k` `u16` elements
+/// (`32 * k` bytes) per 16x16 tile:
+/// - `0` or unsupported affine bit width (`!= 2, 3, 4, 6, 8`) declines the coarse head.
+/// - Keeps `requested` (default 3, 3.5 bpw incl. gs64 tables = n=56) whenever it strictly beats
+///   the trellis bank (`n_packed > requested * 16 + 8`, e.g., 5–6 bpw STQ heads — preserving 100%
+///   top-32 recall while saving ~120 MB/draft and eliminating Hadamard + trellis decode).
+/// - Steps down monotonically through supported widths (`8 -> 6 -> 4 -> 3 -> 2`) to the highest
+///   width that strictly beats `n_packed`, never skipping 3-bit straight to 2-bit.
+/// - Returns `0` (declines coarse build) when `n_packed <= 40` (`<= 2.5 bpw`), where even 2-bit
+///   gives no byte saving.
+pub fn stqCoarseBits(requested: u32, n_packed: c_int) u32 {
+    if (!isValidCoarseBits(requested) or n_packed <= 0) return 0;
+    const avail: u64 = @intCast(n_packed);
+    for ([_]u32{ 8, 6, 4, 3, 2 }) |cand| {
+        if (cand > requested) continue;
+        const need: u64 = @as(u64, cand) * 16 + 8;
+        if (avail > need) return cand;
+    }
+    return 0;
+}
+
 /// A BUILT coarse readout head: the packed weights plus the geometry they
 /// were packed with. Both live together because `mlx_quantized_matmul` needs
 /// all three and only the build knows them.
@@ -138,45 +167,114 @@ pub const RerankCoarse = struct {
     }
 };
 
-/// The coarse readout head: a low-bit/gs64 requantized copy of the target's
-/// lm_head, materialized so the first draft does not pay for it. On MLX's stream every refusal returns null and the
-/// caller keeps its full-readout path; on the engine's a failed build is the load's error.
-pub fn buildRerankCoarse(s: mlx.mlx_stream, target: *Trunk, bits: u32) !?RerankCoarse {
-    if (bits == 0) return null;
-    if (target.head.s.ctx == null) return null; // dense bf16 - row-gather rerank unbuilt/unmeasured
-    const w_shape = mlx.getShape(target.head.w);
-    if (w_shape.len != 2 or w_shape[0] < TOP32_MIN_ROWS) return null;
-    const head_qp = try headQuantParams(&target.config, target.head.w, target.head.s);
-    if (bits >= head_qp.bits) return null; // no byte saving over the head we already read
-
-    var rc = requantizeRows(
-        s,
-        target.head.w,
-        target.head.s,
-        target.head.b,
-        head_qp.group_size,
-        head_qp.bits,
-        head_qp.mode.cstr(),
-        RERANK_COARSE_GROUP,
-        bits,
-        32768,
-    ) catch |err| {
-        if (mlx.engine.isStream(s)) return err;
-        log.warn("[mtp] draft rerank coarse build failed ({s}) - keeping the full-readout path\n", .{@errorName(err)});
-        return null;
+fn headTrellisDecode(target: *const Trunk) ?sushi_exl3.format.Decode {
+    return switch (target.head.linear) {
+        .trellis => |t| t.dec,
+        else => target.config.trunk_quant,
     };
+}
+
+/// The coarse readout head: a low-bit/gs64 requantized copy of the target's
+/// lm_head (affine/MXFP, dense BF16/float, or 4D STQ trellis), materialized so
+/// the first draft does not pay for it. On MLX's stream every refusal returns
+/// null and the caller keeps its full-readout path; on the engine's a failed
+/// build is the load's error.
+pub fn buildRerankCoarse(s: mlx.mlx_stream, target: *Trunk, bits: u32) !?RerankCoarse {
+    if (!isValidCoarseBits(bits) or target.head.w.ctx == null) return null;
+    const w_shape = mlx.getShape(target.head.w);
+
+    var eff_bits: u32 = bits;
+    var rows: c_int = 0;
+    var rc: QLinear = undefined;
+
+    if (trunk_stq.isStq(target.head.w)) {
+        if (w_shape.len != 4 or w_shape[0] != 1) return null;
+        if (target.head.s.ctx == null or target.head.b.ctx == null) return null;
+        const in_dim = w_shape[1] * 16;
+        rows = w_shape[2] * 16;
+        if (rows < TOP32_MIN_ROWS or in_dim <= 0 or @rem(in_dim, 128) != 0 or @rem(rows, 128) != 0) return null;
+        eff_bits = stqCoarseBits(bits, w_shape[3]);
+        if (eff_bits == 0) return null;
+        const dec = headTrellisDecode(target) orelse return null;
+        rc = requantizeStqRows(
+            s,
+            target.head.w,
+            target.head.s,
+            target.head.b,
+            dec,
+            RERANK_COARSE_GROUP,
+            eff_bits,
+            16384,
+        ) catch |err| {
+            if (mlx.engine.isStream(s)) return err;
+            log.warn("[mtp] draft rerank STQ coarse build failed ({s}) - keeping the full-readout path\n", .{@errorName(err)});
+            return null;
+        };
+    } else if (target.head.s.ctx == null) {
+        if (w_shape.len != 2 or w_shape[0] < TOP32_MIN_ROWS) return null;
+        const hidden_c: c_int = std.math.cast(c_int, target.config.hidden_size) orelse return null;
+        if (w_shape[1] <= 0 or (hidden_c > 0 and w_shape[1] != hidden_c)) return null;
+        if (@rem(w_shape[1], @as(c_int, @intCast(RERANK_COARSE_GROUP))) != 0) return null;
+        switch (mlx.mlx_array_dtype(target.head.w)) {
+            .bfloat16, .float16, .float32 => {},
+            else => return null,
+        }
+        eff_bits = bits;
+        if (eff_bits == 0) return null;
+        rows = w_shape[0];
+        rc = requantizeRows(
+            s,
+            target.head.w,
+            target.head.s,
+            target.head.b,
+            0,
+            16,
+            "affine",
+            RERANK_COARSE_GROUP,
+            eff_bits,
+            32768,
+        ) catch |err| {
+            if (mlx.engine.isStream(s)) return err;
+            log.warn("[mtp] draft rerank dense coarse build failed ({s}) - keeping the full-readout path\n", .{@errorName(err)});
+            return null;
+        };
+    } else {
+        if (w_shape.len != 2 or w_shape[0] < TOP32_MIN_ROWS) return null;
+        if (mlx.mlx_array_dtype(target.head.w) == .uint8) return null; // FP8 block head: no affine row-gather path
+        const head_qp = try headQuantParams(&target.config, target.head.w, target.head.s);
+        if (bits >= head_qp.bits) return null; // no byte saving over the head we already read
+        rows = w_shape[0];
+        rc = requantizeRows(
+            s,
+            target.head.w,
+            target.head.s,
+            target.head.b,
+            head_qp.group_size,
+            head_qp.bits,
+            head_qp.mode.cstr(),
+            RERANK_COARSE_GROUP,
+            bits,
+            32768,
+        ) catch |err| {
+            if (mlx.engine.isStream(s)) return err;
+            log.warn("[mtp] draft rerank coarse build failed ({s}) - keeping the full-readout path\n", .{@errorName(err)});
+            return null;
+        };
+    }
+    errdefer rc.deinit();
+
     const eval_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(eval_vec);
     _ = mlx.mlx_vector_array_append_value(eval_vec, rc.w);
     _ = mlx.mlx_vector_array_append_value(eval_vec, rc.s);
     _ = mlx.mlx_vector_array_append_value(eval_vec, rc.b);
     mlx.check(mlx.mlx_eval(eval_vec)) catch |err| {
-        rc.deinit();
         if (mlx.engine.isStream(s)) return err;
+        rc.deinit();
         log.warn("[mtp] draft rerank coarse eval failed - keeping the full-readout path\n", .{});
         return null;
     };
-    return .{ .q = rc, .bits = bits, .group_size = RERANK_COARSE_GROUP, .rows = w_shape[0] };
+    return .{ .q = rc, .bits = eff_bits, .group_size = RERANK_COARSE_GROUP, .rows = rows };
 }
 
 /// Resident bytes of a coarse head over `rows` x `hidden` at `bits`/gs64:
@@ -309,9 +407,22 @@ fn rerankShortlistRow(
     };
     errdefer _ = mlx.mlx_array_free(cands);
 
-    // Re-score the shortlist through the trunk head's own rows: gathered
-    // packed rows are self-contained (w [V, K*bits/32], scales/biases
-    // [V, K/gs]), so a 32-row quantized matmul is exact.
+    // Re-score the 32 shortlisted rows through the trunk head's exact storage kind.
+    const exact = if (trunk_stq.isStq(target.head.w))
+        try rescoreStqTop32(s, target, cands, x_row)
+    else if (target.head.s.ctx == null)
+        try rescoreDenseTop32(s, target, cands, x_row)
+    else
+        try rescoreQuantTop32(s, target, cands, x_row);
+    return .{ .cands = cands, .exact = exact, .rows = rows };
+}
+
+fn rescoreQuantTop32(
+    s: mlx.mlx_stream,
+    target: *const Trunk,
+    cands: mlx.mlx_array,
+    x_row: mlx.mlx_array,
+) !mlx.mlx_array {
     const qp = try headQuantParams(&target.config, target.head.w, target.head.s);
     var w32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(w32);
@@ -338,7 +449,119 @@ fn rerankShortlistRow(
         qp.mode.cstr(),
         s,
     ));
-    return .{ .cands = cands, .exact = exact, .rows = rows };
+    return exact;
+}
+
+fn rescoreDenseTop32(
+    s: mlx.mlx_stream,
+    target: *const Trunk,
+    cands: mlx.mlx_array,
+    x_row: mlx.mlx_array,
+) !mlx.mlx_array {
+    var w32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w32);
+    try mlx.check(mlx.mlx_take_axis(&w32, target.head.w, cands, 0, s));
+    const x_dt = mlx.mlx_array_dtype(x_row);
+    var w32_cast = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w32_cast);
+    const w32_use = if (mlx.mlx_array_dtype(w32) == x_dt) w32 else blk: {
+        try mlx.check(mlx.mlx_astype(&w32_cast, w32, x_dt, s));
+        break :blk w32_cast;
+    };
+    const axes = [_]c_int{ 1, 0 };
+    var wt32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wt32);
+    try mlx.check(mlx.mlx_transpose_axes(&wt32, w32_use, &axes, 2, s));
+    var exact = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(exact);
+    try mlx.check(mlx.mlx_matmul(&exact, x_row, wt32, s));
+    return exact;
+}
+
+/// Exact top-32 rescoring for a 4D STQ trellis `lm_head`: each candidate id `c` belongs to an
+/// independent 128-column Hadamard block `b = c / 128`, so gathering the 32 fixed blocks
+/// (`32 * 128 = 4096` columns, < 1.7% of 248K vocab) preserves fixed D97 shapes with zero CPU
+/// sync and zero new Metal kernels while projecting through the exact `trunk_stq.matmul` path.
+fn rescoreStqTop32(
+    s: mlx.mlx_stream,
+    target: *const Trunk,
+    cands: mlx.mlx_array,
+    x_row: mlx.mlx_array,
+) !mlx.mlx_array {
+    const tsh = mlx.getShape(target.head.w);
+    if (tsh.len != 4 or tsh[0] != 1) return error.UnsupportedDraftHeadShape;
+    const in_tiles = tsh[1];
+    const out_tiles = tsh[2];
+    const n_packed = tsh[3];
+    if (@rem(out_tiles, 8) != 0) return error.UnsupportedDraftHeadShape;
+    const nblocks = @divExact(out_tiles, 8);
+    const dec = headTrellisDecode(target) orelse return error.TrunkQuantMissing;
+
+    const c128_val: u32 = 128;
+    const c128 = try mlx.newData(&c128_val, &.{}, .uint32);
+    defer _ = mlx.mlx_array_free(c128);
+
+    var block_ids = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(block_ids);
+    try mlx.check(mlx.mlx_floor_divide(&block_ids, cands, c128, s));
+
+    var block_base = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(block_base);
+    try mlx.check(mlx.mlx_multiply(&block_base, block_ids, c128, s));
+
+    var lane_ids = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lane_ids);
+    try mlx.check(mlx.mlx_subtract(&lane_ids, cands, block_base, s));
+
+    // Gather 32 Hadamard output blocks along the block axis of trellis [in/16, nblocks, 8*n] and svh [nblocks, 128].
+    var tr_blocks = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tr_blocks);
+    try mlx.check(mlx.mlx_reshape(&tr_blocks, target.head.w, &[_]c_int{ in_tiles, nblocks, 8 * n_packed }, 3, s));
+    var tr_gathered = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tr_gathered);
+    try mlx.check(mlx.mlx_take_axis(&tr_gathered, tr_blocks, block_ids, 1, s));
+    var tr_32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tr_32);
+    try mlx.check(mlx.mlx_reshape(&tr_32, tr_gathered, &[_]c_int{ 1, in_tiles, TOP32_K * 8, n_packed }, 4, s));
+
+    var svh_blocks = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(svh_blocks);
+    try mlx.check(mlx.mlx_reshape(&svh_blocks, target.head.b, &[_]c_int{ nblocks, 128 }, 2, s));
+    var svh_gathered = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(svh_gathered);
+    try mlx.check(mlx.mlx_take_axis(&svh_gathered, svh_blocks, block_ids, 0, s));
+    var svh_32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(svh_32);
+    try mlx.check(mlx.mlx_reshape(&svh_32, svh_gathered, &[_]c_int{ 1, TOP32_K * 128 }, 2, s));
+
+    const block_logits = try trunk_stq.matmul(s, x_row, tr_32, target.head.s, svh_32, dec, false);
+    defer _ = mlx.mlx_array_free(block_logits);
+
+    var row_offsets = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(row_offsets);
+    try mlx.check(mlx.mlx_arange(&row_offsets, 0.0, @as(f64, @floatFromInt(TOP32_K * 128)), 128.0, .uint32, s));
+
+    var gather_idx = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gather_idx);
+    try mlx.check(mlx.mlx_add(&gather_idx, row_offsets, lane_ids, s));
+
+    var block_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(block_flat);
+    try mlx.check(mlx.mlx_reshape(&block_flat, block_logits, &[_]c_int{TOP32_K * 128}, 1, s));
+
+    var picked = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(picked);
+    try mlx.check(mlx.mlx_take_axis(&picked, block_flat, gather_idx, 0, s));
+
+    const xsh = mlx.getShape(x_row);
+    var out_shape: [8]c_int = undefined;
+    if (xsh.len == 0 or xsh.len > out_shape.len) return error.UnsupportedDraftHeadShape;
+    @memcpy(out_shape[0..xsh.len], xsh);
+    out_shape[xsh.len - 1] = TOP32_K;
+    var exact = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(exact);
+    try mlx.check(mlx.mlx_reshape(&exact, picked, &out_shape, xsh.len, s));
+    return exact;
 }
 
 /// The greedy draft's tail: argmax over the re-scored shortlist, mapped back to
@@ -655,34 +878,7 @@ pub fn requantizeRows(
             ));
         }
 
-        var triple = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(triple);
-        try mlx.check(mlx.mlx_quantize(
-            &triple,
-            dense,
-            mlx.mlx_optional_int.some(@intCast(to_gs)),
-            mlx.mlx_optional_int.some(@intCast(to_bits)),
-            "affine",
-            .{}, // global_scale
-            s,
-        ));
-        if (mlx.mlx_vector_array_size(triple) != 3) return error.UnexpectedQuantizeOutput;
-        var part = [3]mlx.mlx_array{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
-        try mlx.check(mlx.mlx_vector_array_get(&part[0], triple, 0));
-        try mlx.check(mlx.mlx_vector_array_get(&part[1], triple, 1));
-        try mlx.check(mlx.mlx_vector_array_get(&part[2], triple, 2));
-        // Realize the chunk so its dense transient can be reclaimed before
-        // the next chunk builds (lazy eval would otherwise stack them all).
-        {
-            const ev = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(ev);
-            for (part) |p| _ = mlx.mlx_vector_array_append_value(ev, p);
-            try mlx.check(mlx.mlx_eval(ev));
-        }
-        _ = mlx.mlx_vector_array_append_value(wv, part[0]);
-        _ = mlx.mlx_vector_array_append_value(sv, part[1]);
-        _ = mlx.mlx_vector_array_append_value(bv, part[2]);
-        for (part) |p| _ = mlx.mlx_array_free(p);
+        try quantizeChunkInto(s, dense, to_gs, to_bits, wv, sv, bv);
     }
 
     var out = QLinear{
@@ -695,6 +891,175 @@ pub fn requantizeRows(
     try mlx.check(mlx.mlx_concatenate_axis(&out.s, sv, 0, s));
     try mlx.check(mlx.mlx_concatenate_axis(&out.b, bv, 0, s));
     return out;
+}
+
+/// Requantize a 4D STQ trellis bank `[1, in/16, rows/16, n]` with `[1, in]` `suh` and `[1, rows]` `svh`
+/// into an affine `(to_gs, to_bits)` `QLinear`, chunked over 128-row Hadamard output blocks so transient
+/// memory stays bounded (~chunk_rows * in * 2 B). Splitting `in` into `G = in / 128` grouped banks lets
+/// `linearGrouped(I_128)` apply both `H_128` butterflies in 20x fewer FLOPs than a full `[in, in]` matmul
+/// on both NAX and non-NAX hardware without adding any Metal kernels.
+pub fn requantizeStqRows(
+    s: mlx.mlx_stream,
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    dec: sushi_exl3.format.Decode,
+    to_gs: u32,
+    to_bits: u32,
+    chunk_rows: c_int,
+) !QLinear {
+    const tsh = mlx.getShape(trellis);
+    if (tsh.len != 4 or tsh[0] != 1) return error.UnsupportedDraftHeadShape;
+    const in_tiles = tsh[1];
+    const out_tiles = tsh[2];
+    const n_packed = tsh[3];
+    const in_dim = in_tiles * 16;
+    const rows = out_tiles * 16;
+    if (in_dim <= 0 or rows <= 0 or @rem(in_dim, 128) != 0 or @rem(rows, 128) != 0)
+        return error.UnsupportedDraftHeadShape;
+    if (chunk_rows <= 0 or @rem(chunk_rows, 128) != 0) return error.UnsupportedDraftHeadShape;
+    const groups = @divExact(in_dim, 128);
+
+    // Keep temporary grouped-GEMM window tables scoped to this build so none leak into global cache.
+    const gemm_scope: ?sushi_exl3.linear.GemmScope = sushi_exl3.linear.GemmScope.begin() catch |err| switch (err) {
+        error.GemmScopeOpen => null,
+    };
+    defer if (gemm_scope) |gs| gs.end();
+
+    var eye_bf16: [128 * 128]u16 = @splat(0);
+    for (0..128) |i| eye_bf16[i * 128 + i] = 0x3F80; // bf16 1.0
+    const eye_1 = try mlx.newData(&eye_bf16, &[_]c_int{ 1, 128, 128 }, .bfloat16);
+    defer _ = mlx.mlx_array_free(eye_1);
+
+    var x_eye = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_eye);
+    if (groups == 1) {
+        try mlx.check(mlx.mlx_array_set(&x_eye, eye_1));
+    } else {
+        try mlx.check(mlx.mlx_repeat_axis(&x_eye, eye_1, groups, 0, s));
+    }
+
+    var suh_g = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(suh_g);
+    try mlx.check(mlx.mlx_reshape(&suh_g, suh, &[_]c_int{ groups, 128 }, 2, s));
+
+    const wv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(wv);
+    const sv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(sv);
+    const bv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(bv);
+
+    const ones4 = [_]c_int{ 1, 1, 1, 1 };
+    const ones2 = [_]c_int{ 1, 1 };
+    const t_axes = [_]c_int{ 1, 0 };
+
+    var r0: c_int = 0;
+    while (r0 < rows) : (r0 += chunk_rows) {
+        const r1: c_int = @min(rows, r0 + chunk_rows);
+        const c: c_int = r1 - r0;
+        const c_tiles = @divExact(c, 16);
+
+        var tr_slice = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tr_slice);
+        try mlx.check(mlx.mlx_slice(
+            &tr_slice,
+            trellis,
+            &[_]c_int{ 0, 0, @divExact(r0, 16), 0 },
+            4,
+            &[_]c_int{ 1, in_tiles, @divExact(r1, 16), n_packed },
+            4,
+            &ones4,
+            4,
+            s,
+        ));
+        var tr_contig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tr_contig);
+        try mlx.check(mlx.mlx_contiguous(&tr_contig, tr_slice, false, s));
+        var tr_g = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tr_g);
+        try mlx.check(mlx.mlx_reshape(&tr_g, tr_contig, &[_]c_int{ groups, 8, c_tiles, n_packed }, 4, s));
+
+        var svh_slice = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(svh_slice);
+        try mlx.check(mlx.mlx_slice(&svh_slice, svh, &[_]c_int{ 0, r0 }, 2, &[_]c_int{ 1, r1 }, 2, &ones2, 2, s));
+        var svh_g = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(svh_g);
+        if (groups == 1) {
+            try mlx.check(mlx.mlx_contiguous(&svh_g, svh_slice, false, s));
+        } else {
+            try mlx.check(mlx.mlx_repeat_axis(&svh_g, svh_slice, groups, 0, s));
+        }
+
+        const y = try sushi_exl3.linear.linearGrouped(s, x_eye, .{ .trellis = tr_g, .suh = suh_g, .svh = svh_g }, dec);
+        defer _ = mlx.mlx_array_free(y);
+
+        var wt_chunk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wt_chunk);
+        try mlx.check(mlx.mlx_reshape(&wt_chunk, y, &[_]c_int{ in_dim, c }, 2, s));
+
+        var dense_t = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dense_t);
+        try mlx.check(mlx.mlx_transpose_axes(&dense_t, wt_chunk, &t_axes, 2, s));
+
+        var dense = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dense);
+        try mlx.check(mlx.mlx_contiguous(&dense, dense_t, false, s));
+
+        try quantizeChunkInto(s, dense, to_gs, to_bits, wv, sv, bv);
+    }
+
+    var out = QLinear{
+        .w = mlx.mlx_array_new(),
+        .s = mlx.mlx_array_new(),
+        .b = mlx.mlx_array_new(),
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_concatenate_axis(&out.w, wv, 0, s));
+    try mlx.check(mlx.mlx_concatenate_axis(&out.s, sv, 0, s));
+    try mlx.check(mlx.mlx_concatenate_axis(&out.b, bv, 0, s));
+    return out;
+}
+
+fn quantizeChunkInto(
+    s: mlx.mlx_stream,
+    dense: mlx.mlx_array,
+    to_gs: u32,
+    to_bits: u32,
+    wv: mlx.mlx_vector_array,
+    sv: mlx.mlx_vector_array,
+    bv: mlx.mlx_vector_array,
+) !void {
+    var triple = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(triple);
+    try mlx.check(mlx.mlx_quantize(
+        &triple,
+        dense,
+        mlx.mlx_optional_int.some(@intCast(to_gs)),
+        mlx.mlx_optional_int.some(@intCast(to_bits)),
+        "affine",
+        .{}, // global_scale
+        s,
+    ));
+    if (mlx.mlx_vector_array_size(triple) != 3) return error.UnexpectedQuantizeOutput;
+    var part = [3]mlx.mlx_array{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+    defer {
+        for (part) |p| _ = mlx.mlx_array_free(p);
+    }
+    try mlx.check(mlx.mlx_vector_array_get(&part[0], triple, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&part[1], triple, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&part[2], triple, 2));
+    // Realize the chunk so its dense transient can be reclaimed before
+    // the next chunk builds (lazy eval would otherwise stack them all).
+    {
+        const ev = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ev);
+        for (part) |p| _ = mlx.mlx_vector_array_append_value(ev, p);
+        try mlx.check(mlx.mlx_eval(ev));
+    }
+    _ = mlx.mlx_vector_array_append_value(wv, part[0]);
+    _ = mlx.mlx_vector_array_append_value(sv, part[1]);
+    _ = mlx.mlx_vector_array_append_value(bv, part[2]);
 }
 
 fn sliceRows(out: *mlx.mlx_array, src: mlx.mlx_array, r0: c_int, r1: c_int, s: mlx.mlx_stream) !void {
@@ -1927,4 +2292,437 @@ test "mtp: row-axis coarse logits equal each solo readout" {
             }
         }
     }
+}
+
+test "mtp: stqCoarseBits preserves 3-bit on 5-bpw+ heads, steps down monotonically, validates widths, and avoids overflow" {
+    try testing.expectEqual(@as(u32, 0), stqCoarseBits(0, 80));
+    try testing.expectEqual(@as(u32, 0), stqCoarseBits(3, 0));
+    try testing.expectEqual(@as(u32, 0), stqCoarseBits(3, -16));
+
+    // Unsupported affine widths and huge values decline cleanly without ReleaseSafe signed overflow.
+    try testing.expectEqual(@as(u32, 0), stqCoarseBits(1, 80));
+    try testing.expectEqual(@as(u32, 0), stqCoarseBits(5, 80));
+    try testing.expectEqual(@as(u32, 0), stqCoarseBits(7, 80));
+    try testing.expectEqual(@as(u32, 0), stqCoarseBits(16, 1024));
+    try testing.expectEqual(@as(u32, 0), stqCoarseBits(0x0800_0000, 80));
+    try testing.expectEqual(@as(u32, 0), stqCoarseBits(std.math.maxInt(u32), 80));
+
+    // 5-bpw (n=80) and 6-bpw (n=96) STQ heads keep requested 3-bit (3.5 bpw) or explicit 2-bit/4-bit.
+    try testing.expectEqual(@as(u32, 3), stqCoarseBits(3, 80));
+    try testing.expectEqual(@as(u32, 3), stqCoarseBits(3, 96));
+    try testing.expectEqual(@as(u32, 2), stqCoarseBits(2, 80));
+    try testing.expectEqual(@as(u32, 4), stqCoarseBits(4, 80));
+
+    // Monotonic step-down through {8, 6, 4, 3, 2}: never jumps over 3-bit straight to 2-bit.
+    try testing.expectEqual(@as(u32, 3), stqCoarseBits(4, 64));
+    try testing.expectEqual(@as(u32, 4), stqCoarseBits(6, 80));
+    try testing.expectEqual(@as(u32, 3), stqCoarseBits(6, 64));
+    try testing.expectEqual(@as(u32, 4), stqCoarseBits(8, 80));
+    try testing.expectEqual(@as(u32, 2), stqCoarseBits(3, 48));
+    try testing.expectEqual(@as(u32, 2), stqCoarseBits(3, 56));
+    try testing.expectEqual(@as(u32, 2), stqCoarseBits(4, 48));
+
+    // <= 2.5 bpw (n=32, n=40) declines coarse build (0).
+    try testing.expectEqual(@as(u32, 0), stqCoarseBits(3, 40));
+    try testing.expectEqual(@as(u32, 0), stqCoarseBits(3, 32));
+    try testing.expectEqual(@as(u32, 0), stqCoarseBits(2, 40));
+    try testing.expectEqual(@as(u32, 0), stqCoarseBits(8, 40));
+}
+
+fn makeRandomX(s: mlx.mlx_stream, hidden: c_int, seed: u64) !mlx.mlx_array {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+    const buf = try testing.allocator.alloc(f32, @intCast(hidden));
+    defer testing.allocator.free(buf);
+    for (buf) |*v| v.* = @as(f32, @floatFromInt(rand.intRangeAtMost(i32, -64, 63))) * 0.015625;
+    const shape = [_]c_int{ 1, 1, hidden };
+    const f32_arr = try mlx.newData(buf.ptr, &shape, .float32);
+    defer _ = mlx.mlx_array_free(f32_arr);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_astype(&out, f32_arr, .bfloat16, s));
+    return out;
+}
+
+test "mtp: dense BF16 lm_head coarse rerank matches exact top-32 logits and argmax (solo, batched, suppress, Cooler)" {
+    try mlx.requireGpu();
+    const allocator = testing.allocator;
+    const vocab: c_int = TOP32_MIN_ROWS + 96;
+    const hidden: c_int = 256;
+
+    // Build BF16 weights [vocab, hidden] once on host and verify on both MLX and Cooler streams.
+    var prng = std.Random.DefaultPrng.init(0xBF16_3B);
+    const rand = prng.random();
+    const buf = try allocator.alloc(f32, @intCast(vocab * hidden));
+    defer allocator.free(buf);
+    for (buf) |*v| v.* = @as(f32, @floatFromInt(rand.intRangeAtMost(i32, -128, 127))) * 0.0078125;
+
+    for ([_]bool{ false, true }) |on_engine| {
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = on_engine;
+        defer @import("test_support.zig").restoreEngine(was);
+        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+
+        const shape = [_]c_int{ vocab, hidden };
+        const f32_arr = try mlx.newData(buf.ptr, &shape, .float32);
+        defer _ = mlx.mlx_array_free(f32_arr);
+        var dense = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dense);
+        try mlx.check(mlx.mlx_astype(&dense, f32_arr, .bfloat16, s));
+
+        var xfm: Trunk = undefined;
+        xfm.arch_state = .{};
+        xfm.cells = .{};
+        xfm.spec_capture_ssm = false;
+        xfm.suppress_mask = null;
+        xfm.config = .{};
+        xfm.config.hidden_size = @intCast(hidden);
+        xfm.config.vocab_size = @intCast(vocab);
+        xfm.s = s;
+        xfm.head = .{
+            .w = dense,
+            .s = .{ .ctx = null },
+            .b = .{ .ctx = null },
+            .linear = .absent,
+            .wt = .{ .ctx = null },
+        };
+
+        // Unsupported affine coarse widths decline cleanly with null on both MLX and Cooler.
+        try testing.expect((try buildRerankCoarse(s, &xfm, 5)) == null);
+        try testing.expect((try buildRerankCoarse(s, &xfm, 16)) == null);
+
+        var slot: ?RerankCoarse = (try buildRerankCoarse(s, &xfm, 3)) orelse return error.CoarseBuildDeclined;
+        defer if (slot) |*q| q.deinit();
+        try testing.expectEqual(@as(u32, 3), slot.?.bits);
+        try testing.expectEqual(@as(u32, RERANK_COARSE_GROUP), slot.?.group_size);
+        try testing.expectEqual(vocab, slot.?.rows);
+
+        var logged = false;
+        const eps: f32 = 2e-3;
+        var kept: u32 = 0;
+        var decisive: u32 = 0;
+        const draws: u32 = 4;
+        for (1..draws + 1) |seed| {
+            const x = try makeRandomX(s, hidden, 100 + seed);
+            defer _ = mlx.mlx_array_free(x);
+
+            const exact_full = try xfm.lmHeadLogits(x);
+            defer _ = mlx.mlx_array_free(exact_full);
+            const ex = try readRow(allocator, s, exact_full, @intCast(vocab));
+            defer allocator.free(ex);
+            var want: u32 = 0;
+            for (ex, 0..) |v, i| if (v > ex[want]) {
+                want = @intCast(i);
+            };
+
+            var sl = (try rerankShortlist(s, &xfm, &slot, &logged, x, null)) orelse return error.RerankDeclined;
+            defer sl.deinit();
+            try mlx.check(mlx.mlx_array_eval(sl.cands));
+            const cands = mlx.mlx_array_data_uint32(sl.cands) orelse return error.NoData;
+            const sl_logits = try readRow(allocator, s, sl.exact, 32);
+            defer allocator.free(sl_logits);
+
+            var best_in_list: u32 = cands[0];
+            var runner_up: f32 = -std.math.inf(f32);
+            for (0..32) |k| {
+                // Every shortlisted logit must match full lmHeadLogits exactly.
+                try testing.expectApproxEqAbs(ex[cands[k]], sl_logits[k], eps);
+                if (ex[cands[k]] > ex[best_in_list]) best_in_list = cands[k];
+            }
+            for (0..32) |k| {
+                if (cands[k] != best_in_list and ex[cands[k]] > runner_up) runner_up = ex[cands[k]];
+            }
+            const picked_arr = try shortlistArgmax(s, sl);
+            defer _ = mlx.mlx_array_free(picked_arr);
+            const picked = try readIdScalar(picked_arr);
+            try testing.expectApproxEqAbs(ex[best_in_list], ex[picked], eps);
+            if (ex[best_in_list] - runner_up > eps) {
+                decisive += 1;
+                try testing.expectEqual(best_in_list, picked);
+            }
+            if (@abs(ex[best_in_list] - ex[want]) <= eps) {
+                try testing.expectApproxEqAbs(ex[want], ex[picked], eps);
+                kept += 1;
+            }
+        }
+        try testing.expect(kept * 2 >= draws);
+        try testing.expect(decisive > 0);
+
+        // Batched parity (N = 2) + suppress mask check.
+        const xa = try makeRandomX(s, hidden, 211);
+        defer _ = mlx.mlx_array_free(xa);
+        const xb = try makeRandomX(s, hidden, 223);
+        defer _ = mlx.mlx_array_free(xb);
+        const sa = (try rerankSelect(s, &xfm, &slot, &logged, xa, null)) orelse return error.SoloRerankDeclined;
+        defer _ = mlx.mlx_array_free(sa);
+        const sb = (try rerankSelect(s, &xfm, &slot, &logged, xb, null)) orelse return error.SoloRerankDeclined;
+        defer _ = mlx.mlx_array_free(sb);
+        const sa_id = try readIdScalar(sa);
+        const sb_id = try readIdScalar(sb);
+
+        const vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ xa, xb }, 2);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var stacked = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(stacked);
+        try mlx.check(mlx.mlx_concatenate_axis(&stacked, vec, 0, s));
+        const bat = (try rerankSelectBatched(s, &xfm, &slot, &logged, stacked, null)) orelse return error.BatchedRerankDeclined;
+        defer _ = mlx.mlx_array_free(bat);
+        var b0 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b0);
+        var b1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b1);
+        try mlx.check(mlx.mlx_slice(&b0, bat, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, 1 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try mlx.check(mlx.mlx_slice(&b1, bat, &[_]c_int{ 1, 0 }, 2, &[_]c_int{ 2, 1 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try testing.expectEqual(sa_id, try readIdScalar(b0));
+        try testing.expectEqual(sb_id, try readIdScalar(b1));
+
+        // Suppressing the winner prevents it from entering the shortlist.
+        const mask_buf = try allocator.alloc(bool, @intCast(vocab));
+        defer allocator.free(mask_buf);
+        @memset(mask_buf, false);
+        mask_buf[sa_id] = true;
+        const mask = try mlx.newData(mask_buf.ptr, &[_]c_int{vocab}, .bool_);
+        defer _ = mlx.mlx_array_free(mask);
+        const sup = (try rerankSelect(s, &xfm, &slot, &logged, xa, mask)) orelse return error.RerankDeclined;
+        defer _ = mlx.mlx_array_free(sup);
+        try testing.expect((try readIdScalar(sup)) != sa_id);
+    }
+}
+
+test "mtp: 4D STQ trellis lm_head coarse rerank matches exact top-32 logits and argmax on NAX and non-NAX" {
+    try mlx.requireGpu();
+    const allocator = testing.allocator;
+    const vocab: c_int = TOP32_MIN_ROWS + 128; // 16512 = 129 * 128
+    const hidden: c_int = 256;
+    const dec = sushi_exl3.format.Decode.tabled(.spec1, .w15);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0x5703_3B);
+    const bank = try trunk_stq.TestBank.init(arena.allocator(), prng.random(), @intCast(hidden), @intCast(vocab), 80); // k=5 (5 bpw)
+
+    const Case = struct { on_engine: bool, force_no_nax: bool };
+    for ([_]Case{
+        .{ .on_engine = true, .force_no_nax = false },
+        .{ .on_engine = true, .force_no_nax = true },
+        .{ .on_engine = false, .force_no_nax = false },
+    }) |tc| {
+        const no_nax_scope = if (tc.force_no_nax) sushi_exl3.device.forceMatrix(false) else null;
+        defer if (no_nax_scope) |sc| sc.end();
+
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = tc.on_engine;
+        defer @import("test_support.zig").restoreEngine(was);
+        const s = if (tc.on_engine) mlx.engine.stream() else mlx.gpuStream();
+
+        const head = try bank.triple(s);
+        defer {
+            _ = mlx.mlx_array_free(head.w);
+            _ = mlx.mlx_array_free(head.s);
+            _ = mlx.mlx_array_free(head.b);
+        }
+
+        var xfm: Trunk = undefined;
+        xfm.arch_state = .{};
+        xfm.cells = .{};
+        xfm.spec_capture_ssm = false;
+        xfm.suppress_mask = null;
+        xfm.config = .{};
+        xfm.config.hidden_size = @intCast(hidden);
+        xfm.config.vocab_size = @intCast(vocab);
+        xfm.config.trunk_quant = dec;
+        xfm.s = s;
+        xfm.head = .{
+            .w = head.w,
+            .s = head.s,
+            .b = head.b,
+            .linear = try Linear.bind(&xfm.config, head.w, head.s, head.b),
+            .wt = .{ .ctx = null },
+        };
+
+        // Unsupported affine coarse widths decline cleanly with null on both MLX and Cooler.
+        try testing.expect((try buildRerankCoarse(s, &xfm, 5)) == null);
+        try testing.expect((try buildRerankCoarse(s, &xfm, 16)) == null);
+
+        var slot: ?RerankCoarse = (try buildRerankCoarse(s, &xfm, 3)) orelse return error.CoarseBuildDeclined;
+        defer if (slot) |*q| q.deinit();
+        // 5-bpw STQ head keeps requested 3-bit width (3.5 bpw incl. gs64 tables, ~100% top-32 recall).
+        try testing.expectEqual(@as(u32, 3), slot.?.bits);
+        try testing.expectEqual(@as(u32, RERANK_COARSE_GROUP), slot.?.group_size);
+        try testing.expectEqual(vocab, slot.?.rows);
+
+        var logged = false;
+        const eps: f32 = 2e-2;
+        var kept: u32 = 0;
+        var decisive: u32 = 0;
+        const draws: u32 = 4;
+        for (1..draws + 1) |seed| {
+            const x = try makeRandomX(s, hidden, 300 + seed);
+            defer _ = mlx.mlx_array_free(x);
+
+            const exact_full = try xfm.lmHeadLogits(x);
+            defer _ = mlx.mlx_array_free(exact_full);
+            const ex = try readRow(allocator, s, exact_full, @intCast(vocab));
+            defer allocator.free(ex);
+            var want: u32 = 0;
+            for (ex, 0..) |v, i| if (v > ex[want]) {
+                want = @intCast(i);
+            };
+
+            var sl = (try rerankShortlist(s, &xfm, &slot, &logged, x, null)) orelse return error.RerankDeclined;
+            defer sl.deinit();
+            try mlx.check(mlx.mlx_array_eval(sl.cands));
+            const cands = mlx.mlx_array_data_uint32(sl.cands) orelse return error.NoData;
+            const sl_logits = try readRow(allocator, s, sl.exact, 32);
+            defer allocator.free(sl_logits);
+
+            var best_in_list: u32 = cands[0];
+            var runner_up: f32 = -std.math.inf(f32);
+            for (0..32) |k| {
+                // Every shortlisted logit must match full STQ lmHeadLogits via 128-block exact rescore.
+                try testing.expectApproxEqAbs(ex[cands[k]], sl_logits[k], eps);
+                if (ex[cands[k]] > ex[best_in_list]) best_in_list = cands[k];
+            }
+            for (0..32) |k| {
+                if (cands[k] != best_in_list and ex[cands[k]] > runner_up) runner_up = ex[cands[k]];
+            }
+            const picked_arr = try shortlistArgmax(s, sl);
+            defer _ = mlx.mlx_array_free(picked_arr);
+            const picked = try readIdScalar(picked_arr);
+            try testing.expectApproxEqAbs(ex[best_in_list], ex[picked], eps);
+            if (ex[best_in_list] - runner_up > eps) {
+                decisive += 1;
+                try testing.expectEqual(best_in_list, picked);
+            }
+            if (@abs(ex[best_in_list] - ex[want]) <= eps) {
+                try testing.expectApproxEqAbs(ex[want], ex[picked], eps);
+                kept += 1;
+            }
+        }
+        try testing.expect(kept * 2 >= draws);
+        try testing.expect(decisive > 0);
+
+        // Batched parity (N = 2) + suppress mask check on both Cooler NAX and Cooler non-NAX.
+        if (tc.on_engine) {
+            const xa = try makeRandomX(s, hidden, 401);
+            defer _ = mlx.mlx_array_free(xa);
+            const xb = try makeRandomX(s, hidden, 409);
+            defer _ = mlx.mlx_array_free(xb);
+            const sa = (try rerankSelect(s, &xfm, &slot, &logged, xa, null)) orelse return error.SoloRerankDeclined;
+            defer _ = mlx.mlx_array_free(sa);
+            const sb = (try rerankSelect(s, &xfm, &slot, &logged, xb, null)) orelse return error.SoloRerankDeclined;
+            defer _ = mlx.mlx_array_free(sb);
+            const sa_id = try readIdScalar(sa);
+            const sb_id = try readIdScalar(sb);
+
+            const vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ xa, xb }, 2);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            var stacked = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(stacked);
+            try mlx.check(mlx.mlx_concatenate_axis(&stacked, vec, 0, s));
+            const bat = (try rerankSelectBatched(s, &xfm, &slot, &logged, stacked, null)) orelse return error.BatchedRerankDeclined;
+            defer _ = mlx.mlx_array_free(bat);
+            var b0 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(b0);
+            var b1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(b1);
+            try mlx.check(mlx.mlx_slice(&b0, bat, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, 1 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            try mlx.check(mlx.mlx_slice(&b1, bat, &[_]c_int{ 1, 0 }, 2, &[_]c_int{ 2, 1 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            try testing.expectEqual(sa_id, try readIdScalar(b0));
+            try testing.expectEqual(sb_id, try readIdScalar(b1));
+
+            const mask_buf = try allocator.alloc(bool, @intCast(vocab));
+            defer allocator.free(mask_buf);
+            @memset(mask_buf, false);
+            mask_buf[sa_id] = true;
+            const mask = try mlx.newData(mask_buf.ptr, &[_]c_int{vocab}, .bool_);
+            defer _ = mlx.mlx_array_free(mask);
+            const sup = (try rerankSelect(s, &xfm, &slot, &logged, xa, mask)) orelse return error.RerankDeclined;
+            defer _ = mlx.mlx_array_free(sup);
+            try testing.expect((try readIdScalar(sup)) != sa_id);
+        }
+    }
+}
+
+test "mtp: 4D STQ trellis lm_head declines coarse build at <= 2.5 bpw" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0x5702);
+    const vocab: c_int = TOP32_MIN_ROWS + 128;
+    const bank = try trunk_stq.TestBank.init(arena.allocator(), prng.random(), 256, @intCast(vocab), 32); // k=2 (2 bpw)
+    const head = try bank.triple(s);
+    defer {
+        _ = mlx.mlx_array_free(head.w);
+        _ = mlx.mlx_array_free(head.s);
+        _ = mlx.mlx_array_free(head.b);
+    }
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.cells = .{};
+    xfm.spec_capture_ssm = false;
+    xfm.suppress_mask = null;
+    xfm.config = .{};
+    xfm.config.hidden_size = 256;
+    xfm.config.vocab_size = @intCast(vocab);
+    xfm.config.trunk_quant = sushi_exl3.format.Decode.tabled(.spec1, .w15);
+    xfm.s = s;
+    xfm.head = .{
+        .w = head.w,
+        .s = head.s,
+        .b = head.b,
+        .linear = try Linear.bind(&xfm.config, head.w, head.s, head.b),
+        .wt = .{ .ctx = null },
+    };
+    try testing.expect((try buildRerankCoarse(s, &xfm, 3)) == null);
+    try testing.expect((try buildRerankCoarse(s, &xfm, 5)) == null);
+    try testing.expect((try buildRerankCoarse(s, &xfm, 16)) == null);
+}
+
+test "mtp: MLX coarse build frees arrays cleanly on every fault including final mlx_eval" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = false;
+    defer @import("test_support.zig").restoreEngine(was);
+    const saved_level = log.getLevel();
+    log.setLevel(.err);
+    defer log.setLevel(saved_level);
+    defer mlx.fault.disarm();
+
+    const s = mlx.gpuStream();
+    var fx = try RerankFixture.init(s, TOP32_MIN_ROWS + 96, 256, 8, 64, 0xE7A1);
+    defer fx.deinit();
+
+    // Warm MLX pipelines and measure clean resting active memory before fault sweeps.
+    {
+        var warm = (try buildRerankCoarse(s, &fx.xfm, 3)) orelse return error.CoarseBuildDeclined;
+        warm.deinit();
+    }
+    _ = mlx.mlx_clear_cache();
+    var base_active: usize = 0;
+    try testing.expectEqual(@as(c_int, 0), mlx.mlx_get_active_memory(&base_active));
+
+    var faults_seen: u64 = 0;
+    var k: u64 = 1;
+    while (true) : (k += 1) {
+        mlx.fault.arm(k);
+        const got = try buildRerankCoarse(s, &fx.xfm, 3);
+        const fired = mlx.fault.didFire();
+        mlx.fault.disarm();
+        if (got) |built| {
+            var b = built;
+            b.deinit();
+            try testing.expect(!fired);
+            break;
+        }
+        try testing.expect(fired);
+        faults_seen += 1;
+    }
+    try testing.expect(faults_seen > 0);
+    _ = mlx.mlx_clear_cache();
+    var after_active: usize = 0;
+    try testing.expectEqual(@as(c_int, 0), mlx.mlx_get_active_memory(&after_active));
+    // Every failed MLX build (including the final mlx_eval fault on k == faults_seen) must free rc.w/s/b.
+    try testing.expect(after_active <= base_active);
 }

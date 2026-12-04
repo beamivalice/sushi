@@ -1243,3 +1243,33 @@ two requests coexist); `--prefix-cache-mem` (a RAM entry rebinds instead of rehy
 resident, which this box does not have spare). The chunk itself - 93% Cooler rows at 389 KB/row - is the only
 structural item left: tiling the rate-group, PLE or head rows inside a chunk would shrink it, and it needs a
 boot-per-arm measurement ([measurement](process-measurement.md)).
+
+<a id="qwen4-stq-rerank-prior"></a>
+## Qwen4 / Qwen4-MoE: BF16 & 4D STQ coarse draft rerank + calibrated STQ MTP cost prior
+
+`buildRerankCoarse` / `rerankShortlistRow` (`src/mtp.zig`) now build and rescore a 3-bit/gs64 coarse draft head for
+both dense BF16 `lm_head` (saving ~795 MB/draft on 2048-wide `qwen4_moe`) and 4D STQ trellis `lm_head` (grouped-bank
+`I_128` decode in `requantizeStqRows` + 32-block Hadamard gather in `rescoreStqTop32`, zero new Metal kernels, fixed D97
+shapes, 65-88 ms build), billed via `bills_policy.rerankCoarseBill`. `qwen4_cost_profile.zig` replaces `.generic`
+(`per_pos_lo = 0.10`) on `.exl3_k4` MoE packs with `QWEN4_STQ_NAX_SURFACE` and `QWEN4_STQ_SIMD_SURFACE` (fitted from 8k
+forced-depth sweeps `d = 1..6`). 3-bit default preserves 100.0% top-32 recall (`acc_idx` exact match vs full head),
+whereas 2-bit lost 5.8-6.8% code acceptance to shortlist misses for only 0.01-0.02 ms/draft saved.
+
+Cooler `ReleaseFast` A/B on M5 Ultra (`Qwen3.8-Flash-Next-Sushi-STQ-2bpw`, `--kv-quant 8 --mtp --no-loop --no-vision
+--ctx-size 32768 --tokens 128`, `SUSHI_ROUND_COST_PERSIST=0`, `de70da75f` base vs PR, under GPU lock):
+
+| Hardware | Rung | Base tok/s | PR tok/s | Delta | GPU mJ/tok |
+|---|---|---:|---:|---:|---:|
+| Native NAX | code 4k | 213.3 | **238.1** | **+11.6%** | 503.0 -> 463.4 (-7.9%) |
+| Native NAX | code 16k | 253.7 | **268.2** | **+5.7%** | 452.7 -> 442.3 (-2.3%) |
+| Native NAX | prose 4k | 112.1 | **124.5** | **+11.1%** | 799.2 -> 715.1 (-10.5%) |
+| Native NAX | prose 16k | 124.2 | **139.0** | **+11.9%** | 737.0 -> 630.3 (-14.5%) |
+| Non-NAX (`FALLBACK=1`) | code 4k | 215.7 | **226.4** | **+5.0%** | 525.9 -> 503.9 (-4.2%) |
+| Non-NAX (`FALLBACK=1`) | code 16k | 258.5 | **264.6** | **+2.4%** | 483.0 -> 458.5 (-5.1%) |
+| Non-NAX (`FALLBACK=1`) | prose 4k | 106.0 | **111.7** | **+5.4%** | 819.7 -> 778.0 (-5.1%) |
+| Non-NAX (`FALLBACK=1`) | prose 16k | 134.8 | **139.0** | **+3.1%** | 649.1 -> 629.5 (-3.0%) |
+
+Fixed-depth `d=3` (`SUSHI_MTP_TRACE=1 SUSHI_MTP_TRACE_SYNC=1`, `--no-mtp-lookup`): draft chain (`sync` + `predraft`)
+dropped `2.64 -> 2.21 ms/round` (**-16.3%**, NAX) and `3.00 -> 2.27 ms/round` (**-24.3%**, non-NAX), with identical
+`acc_idx` (`0.94/0.94/0.88` NAX code, `0.97/0.94/0.88` non-NAX code, `0.57/0.33/0.18` NAX prose, `0.45/0.16/0.07`
+non-NAX prose).

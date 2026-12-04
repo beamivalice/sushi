@@ -24,6 +24,39 @@ pub const G17_NAX_MIXED_4_8_GS64_SURFACE: MtpCostSurface = .{
     .calibrated = true,
 };
 
+pub const QWEN4_STQ_NAX_SURFACE: MtpCostSurface = .{
+    .ev_costs = MTP_EV_QWEN4_STQ_NAX_COSTS,
+    .calibrated = true,
+};
+
+pub const QWEN4_STQ_SIMD_SURFACE: MtpCostSurface = .{
+    .ev_costs = MTP_EV_QWEN4_STQ_SIMD_COSTS,
+    // Keep `.calibrated = false` off NAX so hardware-measured per-silicon cold-start depth fences
+    // (M1 Pro / M4 base cap 4) still apply while supplying the calibrated non-NAX STQ EV prior.
+    .calibrated = false,
+};
+
+/// Extra per-draft normalized cost when coarse draft reranking is unavailable or disabled
+/// (`SUSHI_MTP_DRAFT_HEAD_BITS=0`), reflecting the ~200 MB/draft-step full STQ `lm_head` read.
+pub const STQ_UNRERANKED_DRAFT_DELTA: f32 = 0.04;
+
+/// Pure classifier for Qwen4 / Qwen4-MoE (`qwen4_exp` and `qwen4_moe`) STQ MoE packs
+/// (`.exl3_k4` routed experts + in-checkpoint MTP head), covering both NAX and non-NAX hardware
+/// as well as reranked (2-bit/3-bit coarse head) vs unreranked draft readouts.
+pub fn qwen4StqCostSurfaceForFingerprint(
+    expert_layout: expert_quant.Layout,
+    has_mtp_head: bool,
+    is_moe: bool,
+    gpu_stream: bool,
+    nax_lane_live: bool,
+    rerank_ready: bool,
+) MtpCostSurface {
+    if (expert_layout != .exl3_k4 or !has_mtp_head or !is_moe or !gpu_stream) return .generic;
+    var surface = if (nax_lane_live) QWEN4_STQ_NAX_SURFACE else QWEN4_STQ_SIMD_SURFACE;
+    if (!rerank_ready) surface.ev_costs.draft += STQ_UNRERANKED_DRAFT_DELTA;
+    return surface;
+}
+
 /// Pure first-stage classifier for the qwen4_exp in-checkpoint head.
 pub fn qwen4G17CostSurfaceForFingerprint(
     trunk_affine: bool,
@@ -144,6 +177,15 @@ test "Qwen4 mixed MTP profile validates the live checkpoint (QWEN4_TEST_MODEL)" 
     const served = config.hidden_size == 2560 and @import("qwen4_test_support.zig").joinedRowsTrunk(&xfm);
     const rerank = try arch_state.buildDraftRerank(&xfm);
     if (served) try testing.expect(rerank);
+    if (config.expert_layout == .exl3_k4) {
+        const want_nax = qwen4StqCostSurfaceForFingerprint(.exl3_k4, true, true, true, true, rerank);
+        const want_simd = qwen4StqCostSurfaceForFingerprint(.exl3_k4, true, true, true, false, rerank);
+        try testing.expectEqual(want_nax, qwen4G17CostSurface(&xfm));
+        const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+        defer no_nax.end();
+        try testing.expectEqual(want_simd, qwen4G17CostSurface(&xfm));
+        return;
+    }
     const want: MtpCostSurface = if (served) G17_NAX_MIXED_4_8_GS64_SURFACE else .generic;
     try testing.expectEqual(want, qwen4G17CostSurface(&xfm));
     try testing.expectEqual(MtpCostSurface.generic, qwen4G17CostSurfaceForKv(&xfm, trunk_mod.KVQuantConfig.dense));
@@ -158,6 +200,8 @@ test "Qwen4 mixed MTP profile validates the live checkpoint (QWEN4_TEST_MODEL)" 
 var qwen4_g17_profile_logged: bool = false;
 
 var qwen4_mixed_profile_logged: bool = false;
+
+var qwen4_stq_profile_logged: bool = false;
 
 fn qwen4MixedHcMatches(hc: anytype) bool {
     return qwen4MixedPackMatches(hc.down_w, hc.down_s, hc.down_b, &.{ 320, 10240 }, 8) and
@@ -226,11 +270,37 @@ pub fn qwen4G17CostSurface(target: *const Trunk) MtpCostSurface {
 }
 
 /// Mixed-pack prices use the request's actual KV format, including a slot
-/// override. The original all-4-bit classifier retains its existing scope.
+/// override. STQ MoE packs (`.exl3_k4`, both `qwen4_exp` and `qwen4_moe`)
+/// select the calibrated NAX or non-NAX STQ surface. The original all-4-bit
+/// classifier retains its existing scope.
 pub fn qwen4G17CostSurfaceForKv(target: *const Trunk, kv: trunk_mod.KVQuantConfig) MtpCostSurface {
-    if (target.config.expert_layout == .exl3_k4) return .generic;
     const head = qwen4_state.mtpOfConst(target) orelse return .generic;
     const cfg = &target.config;
+    if (cfg.expert_layout == .exl3_k4) {
+        const is_moe = cfg.num_experts > 0 and cfg.num_experts_per_tok > 0;
+        const nax_live = trunk_mod.verifyQmmNaxAvailable();
+        const stq_rerank = head.rerank != null;
+        const surface = qwen4StqCostSurfaceForFingerprint(
+            cfg.expert_layout,
+            true,
+            is_moe,
+            mlx.streamIsGpu(target.s),
+            nax_live,
+            stq_rerank,
+        );
+        if (is_moe and mlx.streamIsGpu(target.s) and !qwen4_stq_profile_logged) {
+            qwen4_stq_profile_logged = true;
+            log.info(
+                "[mtp] cost profile {s} engaged ({s}, rerank={s})\n",
+                .{
+                    if (nax_live) "qwen4-stq-nax" else "qwen4-stq-simd",
+                    cfg.model_type,
+                    if (stq_rerank) "on" else "off",
+                },
+            );
+        }
+        return surface;
+    }
     const geometry = Qwen4MixedGeometry{
         .hidden = cfg.hidden_size,
         .layers = cfg.num_hidden_layers,
@@ -346,6 +416,49 @@ pub const MTP_EV_G17_NAX_QWEN4_MIXED_4_8_GS64_COSTS: MtpEvCosts = .{
     .per_pos_nax = 0.232929,
 };
 
+/// Calibrated Qwen4 / Qwen4-MoE STQ MoE NAX prior (`qwen4_exp` & `qwen4_moe`,
+/// `.exl3_k4`, 2-bit/3-bit coarse draft rerank).
+/// Measured on M5 Ultra (Qwen3.8-Flash-Next-Sushi-STQ-2bpw, kv8, 8k code,
+/// --no-loop, 2-bit STQ coarse rerank, 3 repeats per depth):
+///   serial = 11.85 ms (84.4 tok/s)
+///   T(1..6) = 14.79 / 17.21 / 18.91 / 20.98 / 23.22 / 25.11 ms
+///   OLS floor = 12.87 ms, slope = 2.05 ms/draft (composite 0.159, max rel err 1.43%),
+///   draft step ~0.68 ms (0.053 of floor), completely flat across d=1..6 (no d>4 cliff).
+/// Also brackets M5 Max STQ-2.75 verify-only slope (`dflash_verify_ms`: 2.89 ms/row
+/// on 16.71 ms floor = 0.173 verify, + 0.053 draft = 0.226, flat to 8 verify rows).
+/// Composite 0.18 (draft=0.05 + per_pos_lo=0.13, per_pos_hi=0.14 through flat_max=6)
+/// prevents prose overshoot while letting high-acceptance code climb cleanly to d=6.
+pub const MTP_EV_QWEN4_STQ_NAX_COSTS: MtpEvCosts = .{
+    .draft = 0.05,
+    .per_pos_lo = 0.13,
+    .per_pos_hi = 0.14,
+    .flat_max = 6,
+    .sync = 0.02,
+    .nax_from = 7,
+    .per_pos_nax = 0.20,
+};
+
+/// Calibrated Qwen4 / Qwen4-MoE STQ MoE non-NAX (SIMD / M1-M4 / fallback) prior.
+/// Measured under SUSHI_FORCE_GPU_FAMILY_FALLBACK=1 on Qwen3.8-Flash-Next-Sushi-STQ-2bpw
+/// (kv8, 8k code, --no-loop, 2-bit STQ coarse rerank, 3 repeats per depth):
+///   serial = 10.85 ms (92.2 tok/s)
+///   T(1, 2, 4, 6) = 13.83 / 15.75 / 20.68 / 26.73 ms
+///   Piecewise (flat_max=4): floor = 11.37 ms, lo = 2.31 ms/pos (0.203),
+///   hi = 3.03 ms/pos (0.266, +31% steepening past d=4), max lo err 1.48%.
+/// Exact piecewise fit (draft=0.06, per_pos_lo=0.145 -> 0.205 composite,
+/// per_pos_hi=0.205 -> 0.265 composite past flat_max=4, nax_from=7 steepening
+/// to 0.32 where non-NAX verify exits decode-rows for sorted GEMM) replaces the
+/// dense-27B `.generic` prior (per_pos_lo=0.10) without over-throttling code.
+pub const MTP_EV_QWEN4_STQ_SIMD_COSTS: MtpEvCosts = .{
+    .draft = 0.06,
+    .per_pos_lo = 0.145,
+    .per_pos_hi = 0.205,
+    .flat_max = 4,
+    .sync = 0.02,
+    .nax_from = 7,
+    .per_pos_nax = 0.32,
+};
+
 test "qwen4 G17 cost surfaces carry explicit calibrated costs" {
     try std.testing.expect(!MtpCostSurface.generic.calibrated);
     try std.testing.expectEqual(spec_kind.MTP_EV_DEFAULT_COSTS, MtpCostSurface.generic.ev_costs);
@@ -364,4 +477,118 @@ test "qwen4 G17 cost surfaces carry explicit calibrated costs" {
         MtpCostSurface.generic,
         qwen4G17CostSurfaceForFingerprint(true, 4, 64, true, false, .quantized_split),
     );
+}
+
+test "qwen4 STQ MTP cost surface covers NAX and non-NAX, reranked and unreranked, qwen4_exp and qwen4_moe" {
+    // NAX + rerank engages calibrated NAX STQ surface; non-NAX engages uncalibrated SIMD STQ surface
+    // (preserving per-silicon cap-4 cold-start fences while replacing dense-27B `.generic` ev_costs).
+    try testing.expect(QWEN4_STQ_NAX_SURFACE.calibrated);
+    try testing.expect(!QWEN4_STQ_SIMD_SURFACE.calibrated);
+    try testing.expect(!std.meta.eql(MtpCostSurface.generic.ev_costs, QWEN4_STQ_NAX_SURFACE.ev_costs));
+    try testing.expect(!std.meta.eql(MtpCostSurface.generic.ev_costs, QWEN4_STQ_SIMD_SURFACE.ev_costs));
+
+    try testing.expectEqual(
+        QWEN4_STQ_NAX_SURFACE,
+        qwen4StqCostSurfaceForFingerprint(.exl3_k4, true, true, true, true, true),
+    );
+    try testing.expectEqual(
+        QWEN4_STQ_SIMD_SURFACE,
+        qwen4StqCostSurfaceForFingerprint(.exl3_k4, true, true, true, false, true),
+    );
+
+    // Without coarse rerank, draft step cost increases by STQ_UNRERANKED_DRAFT_DELTA on both arms.
+    const nax_no_rerank = qwen4StqCostSurfaceForFingerprint(.exl3_k4, true, true, true, true, false);
+    const simd_no_rerank = qwen4StqCostSurfaceForFingerprint(.exl3_k4, true, true, true, false, false);
+    try testing.expectEqual(QWEN4_STQ_NAX_SURFACE.ev_costs.draft + STQ_UNRERANKED_DRAFT_DELTA, nax_no_rerank.ev_costs.draft);
+    try testing.expectEqual(QWEN4_STQ_SIMD_SURFACE.ev_costs.draft + STQ_UNRERANKED_DRAFT_DELTA, simd_no_rerank.ev_costs.draft);
+    try testing.expectEqual(QWEN4_STQ_NAX_SURFACE.ev_costs.per_pos_lo, nax_no_rerank.ev_costs.per_pos_lo);
+    try testing.expectEqual(QWEN4_STQ_SIMD_SURFACE.ev_costs.per_pos_lo, simd_no_rerank.ev_costs.per_pos_lo);
+
+    // Non-STQ layouts, missing MTP head, dense (non-MoE), or CPU stream fall back to `.generic`.
+    try testing.expectEqual(MtpCostSurface.generic, qwen4StqCostSurfaceForFingerprint(.quantized_split, true, true, true, true, true));
+    try testing.expectEqual(MtpCostSurface.generic, qwen4StqCostSurfaceForFingerprint(.bf16_fused, true, true, true, true, true));
+    try testing.expectEqual(MtpCostSurface.generic, qwen4StqCostSurfaceForFingerprint(.exl3_k4, false, true, true, true, true));
+    try testing.expectEqual(MtpCostSurface.generic, qwen4StqCostSurfaceForFingerprint(.exl3_k4, true, false, true, true, true));
+    try testing.expectEqual(MtpCostSurface.generic, qwen4StqCostSurfaceForFingerprint(.exl3_k4, true, true, false, true, true));
+
+    // Verify cold-start EV depth discipline:
+    // - Non-NAX composite marginal is strictly steeper than NAX at every depth, preventing cold-start overshoot.
+    // - NAX flat region reaches depth 6 at high acceptance (p=0.90), unlike `.generic` which clips at d=4.
+    const nax_c = QWEN4_STQ_NAX_SURFACE.ev_costs;
+    const simd_c = QWEN4_STQ_SIMD_SURFACE.ev_costs;
+    try testing.expect(simd_c.draft + simd_c.per_pos_lo > nax_c.draft + nax_c.per_pos_lo);
+    try testing.expect(simd_c.draft + simd_c.per_pos_hi > nax_c.draft + nax_c.per_pos_hi);
+    try testing.expect(simd_c.per_pos_lo > spec_kind.MTP_EV_DEFAULT_COSTS.per_pos_lo);
+    try testing.expect(nax_c.per_pos_lo > spec_kind.MTP_EV_DEFAULT_COSTS.per_pos_lo);
+
+    const bestDepth = struct {
+        fn pick(c: MtpEvCosts, p: f32) u32 {
+            var best_m: u32 = 1;
+            var best_v: f32 = -1.0;
+            var m: u32 = 1;
+            while (m <= 6) : (m += 1) {
+                var exp_tok: f32 = 1.0;
+                var chain: f32 = 1.0;
+                var cost: f32 = 1.0;
+                var k: u32 = 1;
+                while (k <= m) : (k += 1) {
+                    chain *= p;
+                    exp_tok += chain;
+                    const v = if (c.nax_from != 0 and k >= c.nax_from)
+                        c.per_pos_nax
+                    else if (k <= c.flat_max)
+                        c.per_pos_lo
+                    else
+                        c.per_pos_hi;
+                    cost += c.draft + v;
+                }
+                const score = exp_tok / cost;
+                if (score > best_v) {
+                    best_v = score;
+                    best_m = m;
+                }
+            }
+            return best_m;
+        }
+    }.pick;
+    // Prose (p=0.50): non-NAX stays disciplined at d=1; code (p=0.90): NAX climbs cleanly to d=6
+    // while non-NAX holds d=4 across its +31% steepening cliff (reaching d=6 at p=0.95 unlike `.generic`).
+    try testing.expectEqual(@as(u32, 1), bestDepth(simd_c, 0.50));
+    try testing.expectEqual(@as(u32, 4), bestDepth(simd_c, 0.90));
+    try testing.expectEqual(@as(u32, 6), bestDepth(simd_c, 0.95));
+    try testing.expectEqual(@as(u32, 6), bestDepth(nax_c, 0.90));
+    try testing.expectEqual(@as(u32, 4), bestDepth(spec_kind.MTP_EV_DEFAULT_COSTS, 0.95));
+
+    // Live resolver covers both `qwen4_exp` (512E/top10) and `qwen4_moe` (256E/top8) on NAX and non-NAX.
+    if (!mlx.noGpuBackend()) {
+        const s = mlx.gpuStream();
+        var mtp_stub: @import("qwen4_mtp.zig").Qwen4Mtp = undefined;
+        mtp_stub.rerank = .{
+            .q = .{ .w = .{}, .s = .{}, .b = .{} },
+            .bits = 2,
+            .group_size = 64,
+            .rows = 248320,
+        };
+        for ([_]struct { mt: []const u8, e: u32, k: u32, h: u32 }{
+            .{ .mt = "qwen4_exp", .e = 512, .k = 10, .h = 2560 },
+            .{ .mt = "qwen4_moe", .e = 256, .k = 8, .h = 2048 },
+        }) |spec| {
+            var xfm: Trunk = undefined;
+            xfm.arch_state = .{};
+            xfm.arch_state.qwen4.mtp = mtp_stub;
+            xfm.s = s;
+            xfm.config = .{
+                .model_type = spec.mt,
+                .expert_layout = .exl3_k4,
+                .num_experts = spec.e,
+                .num_experts_per_tok = spec.k,
+                .hidden_size = spec.h,
+            };
+            const want_live = if (trunk_mod.verifyQmmNaxAvailable()) QWEN4_STQ_NAX_SURFACE else QWEN4_STQ_SIMD_SURFACE;
+            try testing.expectEqual(want_live, qwen4G17CostSurfaceForKv(&xfm, trunk_mod.KVQuantConfig.affine(8)));
+            const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+            defer no_nax.end();
+            try testing.expectEqual(QWEN4_STQ_SIMD_SURFACE, qwen4G17CostSurfaceForKv(&xfm, trunk_mod.KVQuantConfig.affine(8)));
+        }
+    }
 }

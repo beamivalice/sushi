@@ -3347,3 +3347,55 @@ test "R5B-04a: qwen4 ledgerTerms keeps copy_cap and persist_from when RAM and SS
     try t.expectEqual(launch_state.disk_writer_permit_bytes, terms.copy_cap);
     try t.expectEqual(@as(u64, kv_disk_cache.MIN_PERSIST_TOKENS), terms.persist_from);
 }
+
+test "qwen4_bill: rerankCoarseBill covers BF16 and 4D STQ heads on both qwen4_exp and qwen4_moe" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const t = std.testing;
+    const mtp_mod = @import("../mtp.zig");
+    const cooler_side = @import("../cooler_side.zig");
+    const pool_class = @import("../tensor/pool_class.zig");
+
+    // 1. Qwen4-35B-A3B (`qwen4_moe`) dense BF16 lm_head (248320 x 2048) -> 3-bit default (2-bit override).
+    var moe_bf16 = model_mod.ModelConfig{ .model_type = "qwen4_moe" };
+    moe_bf16.vocab_size = 248320;
+    moe_bf16.hidden_size = 2048;
+    moe_bf16.quant_bits = 0;
+    const bf16_split: model_weights.ResidentSplit = .{ .trunk = 60 << 30, .mtp = 1 << 30 };
+    const stq_split: model_weights.ResidentSplit = .{ .trunk = 20 << 30, .mtp = 512 << 20, .stq_head = true };
+
+    const moe_raw3 = mtp_mod.rerankCoarseBytes(248320, 2048, 3);
+    const moe_raw2 = mtp_mod.rerankCoarseBytes(248320, 2048, 2);
+    const moe_pool3 = pool_class.poolBytes(@as(u64, 248320) * 2048 * 3 / 8) +
+        2 * pool_class.poolBytes(@as(u64, 248320) * (2048 / 64) * 2);
+    const moe_pool2 = pool_class.poolBytes(@as(u64, 248320) * 2048 * 2 / 8) +
+        2 * pool_class.poolBytes(@as(u64, 248320) * (2048 / 64) * 2);
+
+    cooler_side.forTest(&moe_bf16, false);
+    try t.expectEqual(moe_raw3, bills_policy.rerankCoarseBill(bf16_split, &moe_bf16, true, 3));
+    try t.expectEqual(moe_raw3, bills_policy.rerankCoarseBill(stq_split, &moe_bf16, true, 3));
+    try t.expectEqual(moe_raw2, bills_policy.rerankCoarseBill(bf16_split, &moe_bf16, true, 2));
+    try t.expectEqual(@as(u64, 0), bills_policy.rerankCoarseBill(bf16_split, &moe_bf16, false, 3));
+
+    cooler_side.forTest(&moe_bf16, true);
+    try t.expectEqual(moe_pool3, bills_policy.rerankCoarseBill(bf16_split, &moe_bf16, true, 3));
+    try t.expectEqual(moe_pool3, bills_policy.rerankCoarseBill(stq_split, &moe_bf16, true, 3));
+    try t.expectEqual(moe_pool2, bills_policy.rerankCoarseBill(bf16_split, &moe_bf16, true, 2));
+
+    // 2. Qwen3.8-Flash-Next (`qwen4_exp`) 4D STQ lm_head (248320 x 2560) -> 3-bit default (2-bit override).
+    var exp_stq = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1 };
+    exp_stq.vocab_size = 248320;
+    exp_stq.hidden_size = 2560;
+    exp_stq.quant_bits = 8;
+    const exp_raw3 = mtp_mod.rerankCoarseBytes(248320, 2560, 3);
+    const exp_raw2 = mtp_mod.rerankCoarseBytes(248320, 2560, 2);
+    const exp_pool3 = pool_class.poolBytes(@as(u64, 248320) * 2560 * 3 / 8) +
+        2 * pool_class.poolBytes(@as(u64, 248320) * (2560 / 64) * 2);
+
+    cooler_side.forTest(&exp_stq, false);
+    try t.expectEqual(exp_raw3, bills_policy.rerankCoarseBill(stq_split, &exp_stq, true, 3));
+    try t.expectEqual(exp_raw2, bills_policy.rerankCoarseBill(stq_split, &exp_stq, true, 2));
+    try t.expectEqual(exp_raw3, bills_policy.rerankCoarseBill(bf16_split, &exp_stq, true, 3));
+
+    cooler_side.forTest(&exp_stq, true);
+    try t.expectEqual(exp_pool3, bills_policy.rerankCoarseBill(stq_split, &exp_stq, true, 3));
+}
