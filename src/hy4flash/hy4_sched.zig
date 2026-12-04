@@ -88,11 +88,11 @@ pub fn sampleJoinedRows(
 pub const max_concurrent_slots: usize = @import("hy4_config.zig").max_concurrent_slots;
 
 /// A resident Hy4-Flash Cooler load joins requests up to `hwJoinedRowsMax` (32 on M5 NAX, 8 on SIMD); a streamed
-/// Cooler load joins up to `min(hwJoinedRowsMax, slots / top_k)` rows when the expert cache holds at least `2 * top_k`
-/// slots per layer (fitting one tick in a single route group without intra-tick eviction), else stays exclusive (1 row).
+/// Cooler load joins up to `arch/sched.streamedRowsCap` rows when the expert cache holds working-set headroom for
+/// >= 2 rows per layer, else stays exclusive (1 row).
 pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
     const c = config.hy4flash;
-    const exclusive_why = "its routed experts stream from SSD with fewer than 2 * top_k cached slots per layer, or its decode runs off Sushi Cooler";
+    const exclusive_why = "its routed experts stream from SSD without multi-row working-set headroom, or its decode runs off Sushi Cooler";
     return sched.joinedCoolerRows(.{
         .expert_resident = config.expert_resident,
         .experts = if (c) |h| h.experts else 0,
@@ -100,7 +100,7 @@ pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
         .cache_slots = config.expert_cache_slots,
         .on_engine = @import("../cooler_side.zig").onEngine(config),
         .resident_note = "each row its own request's exact step up to 16 rows and INT8 row-32 NAX for 17..32 grouped verify rows; a next turn restores from the SSD tier",
-        .streamed_note = "streamed expert cache holds >= 2 * top_k slots/layer; joined rows amortize dense trunk and coalesce SSD fills",
+        .streamed_note = "streamed expert cache holds working-set headroom for >= 2 rows; joined rows amortize dense trunk and coalesce SSD fills",
         .streamed_why = exclusive_why,
         .mlx_why = exclusive_why,
     });
@@ -641,29 +641,28 @@ test "hy4 rows: a resident Cooler load declares the shared ops' joined rows, its
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
     try std.testing.expect(!batches(&config));
     try std.testing.expectEqual(@as(?usize, null), rowCap(&config));
-    // Streamed Cooler load with >= 2 * top_k slots/layer joins min(hwJoinedRowsMax, slots / top_k) rows.
+    // Streamed Cooler load scales joined rows with working-set headroom (`arch/sched.streamedRowsCap`).
     try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(512, 16, 0, 32));
-    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(512, 16, 31, 32));
-    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(512, 16, 32, 32));
-    try std.testing.expectEqual(@as(usize, 8), sched.streamedRowsCap(512, 16, 128, 32));
-    try std.testing.expectEqual(@as(usize, 16), sched.streamedRowsCap(512, 16, 256, 32));
-    try std.testing.expectEqual(@as(usize, 24), sched.streamedRowsCap(512, 16, 390, 32));
+    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(512, 16, 103, 32));
+    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(512, 16, 104, 32));
+    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(512, 16, 128, 32));
+    try std.testing.expectEqual(@as(usize, 6), sched.streamedRowsCap(512, 16, 256, 32));
+    try std.testing.expectEqual(@as(usize, 15), sched.streamedRowsCap(512, 16, 390, 32));
     try std.testing.expectEqual(@as(usize, 32), sched.streamedRowsCap(512, 16, 512, 32));
     try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(8, 2, 3, 32));
-    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(8, 2, 4, 32));
     try std.testing.expectEqual(@as(usize, 3), sched.streamedRowsCap(8, 2, 6, 32));
     config.hy4flash = try @import("hy4_config.zig").parseText(@import("hy4_config.zig").release_file);
     config.cooler.for_test = true;
-    config.expert_cache_slots = 31;
+    config.expert_cache_slots = 103;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
     try std.testing.expect(!batches(&config));
     config.expert_cache_slots = 128;
-    try std.testing.expectEqual(@min(want, @as(usize, 8)), coolerRows(&config).rows);
+    try std.testing.expectEqual(@min(want, @as(usize, 2)), coolerRows(&config).rows);
     try std.testing.expect(batches(&config));
-    try std.testing.expectEqual(@as(?usize, @min(want_slots, @as(usize, 8))), rowCap(&config));
+    try std.testing.expectEqual(@as(?usize, @min(want_slots, @as(usize, 2))), rowCap(&config));
     config.expert_cache_slots = 390;
-    try std.testing.expectEqual(@min(want, @as(usize, 24)), coolerRows(&config).rows);
-    try std.testing.expectEqual(@as(?usize, want_slots), rowCap(&config));
+    try std.testing.expectEqual(@min(want, @as(usize, 15)), coolerRows(&config).rows);
+    try std.testing.expectEqual(@as(?usize, @min(want_slots, @as(usize, 15))), rowCap(&config));
     config.expert_cache_slots = 512;
     try std.testing.expectEqual(want, coolerRows(&config).rows);
     try std.testing.expectEqual(@as(?usize, want_slots), rowCap(&config));

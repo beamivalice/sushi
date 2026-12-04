@@ -688,8 +688,8 @@ fn issuePrefetch(ctx: MoeCtx, u: *const Unresolved) !void {
     if (plan_api.session.mode == .dry) return;
     const hk = ctx.experts.hook;
     const prefetch = hk.prefetch orelse return;
-    const logits = try sc_mod.hostResultF32(u.pred);
-    const bias = try sc_mod.hostF32(ctx.layers[u.pred_layer].gate_bias);
+    const logits = try sc_mod.hostResultF32Async(u.pred);
+    const bias = try sc_mod.hostResultF32Async(ctx.layers[u.pred_layer].gate_bias);
     const rows = dim(u.pred, 0);
     const E = bias.len;
     var pen_stack: [512]f32 = undefined;

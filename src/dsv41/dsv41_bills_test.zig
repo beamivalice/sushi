@@ -387,9 +387,14 @@ test "DeepSeek: a request's decode state is billed as growth after admission onl
     const c = &config.dsv41.?;
     const state = c.stateReservedBytes(true, 4096 + 512) + c.stateFixedBytes(config.drafterOn());
     try std.testing.expectEqual(state, bills_mlx.admissionCommitBytes(&config, 4096, 512, 16, 2048, .{}));
-    // A streamed Cooler load whose expert cache holds >= 2 * top_k slots/layer (release top_k == 6) also joins rows and bills every request's state.
+    // A streamed Cooler load joins rows only when multi-request (`max_concurrent > 1`) AND the cache holds
+    // multi-row working-set headroom (`streamedRowsCap > 1`); single-request streamed loads stay 1-row (`commit == 0`).
     config.expert_resident = false;
-    config.expert_cache_slots = 11;
+    config.max_concurrent = 1;
+    config.expert_cache_slots = 113;
+    try std.testing.expectEqual(@as(u64, 0), bills_mlx.admissionCommitBytes(&config, 4096, 512, 16, 2048, .{}));
+    config.max_concurrent = 2;
+    config.expert_cache_slots = 34;
     try std.testing.expectEqual(@as(u64, 0), bills_mlx.admissionCommitBytes(&config, 4096, 512, 16, 2048, .{}));
     config.expert_cache_slots = 48;
     try std.testing.expectEqual(state, bills_mlx.admissionCommitBytes(&config, 4096, 512, 16, 2048, .{}));
@@ -1458,7 +1463,7 @@ test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and
     try t.expect(!d48_auto.resident);
     try t.expect(d48_auto.bytes >= 22 * GiB);
     const at48_auto = plan.planAt(d48_auto.bytes).?;
-    try t.expect(at48_auto.config.max_concurrent >= 2 and at48_auto.config.max_concurrent < 16);
+    try t.expect(at48_auto.config.max_concurrent >= 1 and at48_auto.config.max_concurrent <= 2);
     try t.expect(d48_auto.bytes +| streaming_budget.plannedRamDefaultBeside(&at48_auto.config) <= 36 * GiB);
     if (plan.planAt(d48_auto.bytes + GiB)) |next48| {
         try t.expect(d48_auto.bytes + GiB +| streaming_budget.plannedRamDefaultBeside(&next48.config) > 36 * GiB);
@@ -1470,7 +1475,7 @@ test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and
     try t.expect(!d64_auto.resident);
     try t.expect(d64_auto.bytes >= 30 * GiB);
     const at64_auto = plan.planAt(d64_auto.bytes).?;
-    try t.expect(at64_auto.config.max_concurrent >= 5 and at64_auto.config.max_concurrent < 16);
+    try t.expect(at64_auto.config.max_concurrent >= 2 and at64_auto.config.max_concurrent < 16);
     try t.expect(d64_auto.bytes +| streaming_budget.plannedRamDefaultBeside(&at64_auto.config) <= 48 * GiB);
 
     bills_server_state.server_config.max_context_size = 32_768;

@@ -48,7 +48,7 @@ const Hooks = struct {
     pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
         const m = dsv41_state.modelOf(xfm) orelse return null;
         if (m.plans == null) return null;
-        return @import("dsv41_plan.zig").groupVerifyMax(m);
+        return @import("dsv41_plan.zig").verifyMax(m);
     }
 };
 

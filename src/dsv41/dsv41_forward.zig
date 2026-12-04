@@ -602,7 +602,12 @@ pub fn extendLazy(m: *Model, id: A, host: *[1]u32) !A {
     }
     try dsv41_model.adoptInitialPassFixed(m, &pass);
     try dsv41_model.passLayer(m, &pass, 0);
-    try mlx.check(mlx.mlx_array_eval(id));
+    // Wait only on the pass that wrote `id` so Layer 0 stays in flight on GPU while the host hashes Engram rows.
+    if (mlx.engine.isOurs(id)) {
+        try mlx.engine.waitWritten(id);
+    } else {
+        try mlx.check(mlx.mlx_array_eval(id));
+    }
     host[0] = (mlx.mlx_array_data_uint32(id) orelse return error.InvalidDsv41Input)[0];
     if (m.hash) |*hs| {
         const comp = m.compressedId(host[0]);

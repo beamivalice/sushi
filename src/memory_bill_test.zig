@@ -933,13 +933,13 @@ test "memory-bill: streamed Hy4 fills slabs in place so analytical wide_arena_by
 
     // 3. Streamed Hy4-Flash: `--max-concurrent 2` must survive `applyStreamingPlan` -> `resolveConcurrency`
     //    (not get clobbered to 1 by stale/null `server_state.max_concurrent_flag`), and `--max-concurrent 4`
-    //    must clamp to 2 (`slots / top_k == 2`), matching live `sushi serve`.
+    //    must clamp to 2 (`streamedRowsCap == 2` at ~125 slots/layer), matching live `sushi serve`.
     const saved_hy4_flag = server_state.max_concurrent_flag;
     defer server_state.max_concurrent_flag = saved_hy4_flag;
     server_state.max_concurrent_flag = 1;
     var r_conc2 = try compute(a, io, dir_path, .{
         .pack = dir_path,
-        .ssd_budget_bytes = 20 * GiB,
+        .ssd_budget_bytes = 70 * GiB,
         .prefill_chunk_max = 512,
         .ctx_size = 4096,
         .max_concurrent = 2,
@@ -952,7 +952,7 @@ test "memory-bill: streamed Hy4 fills slabs in place so analytical wide_arena_by
 
     var r_clamped = try compute(a, io, dir_path, .{
         .pack = dir_path,
-        .ssd_budget_bytes = 20 * GiB,
+        .ssd_budget_bytes = 70 * GiB,
         .prefill_chunk_max = 512,
         .ctx_size = 4096,
         .max_concurrent = 4,
@@ -1317,11 +1317,11 @@ test "memory-bill: --memory-budget-gb with --max-concurrent > 1 trims expert cac
     const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const m_128 = MachineProfile.fromSynthetic("applegpu_g17s", 128 * GiB, 121 * GiB, 121 * GiB);
 
-    // 1. Explicit --ctx-size 262144 with --memory-budget-gb 60: both 1 slot and 3 slots must FIT, with 3 slots
-    //    trimming routed expert cache slots so total <= 60 GiB.
+    // 1. Explicit --ctx-size 262144 with --memory-budget-gb 108: both 1 slot and 3 slots must FIT, with 3 slots
+    //    trimming routed expert cache slots so total <= 108 GiB.
     var r1 = try compute(a, io, dir_path, .{
         .pack = dir_path,
-        .memory_budget_tenths = 600,
+        .memory_budget_tenths = 1080,
         .ctx_size = 262_144,
         .max_concurrent = 1,
         .vision_flag = false,
@@ -1334,7 +1334,7 @@ test "memory-bill: --memory-budget-gb with --max-concurrent > 1 trims expert cac
 
     var r3 = try compute(a, io, dir_path, .{
         .pack = dir_path,
-        .memory_budget_tenths = 600,
+        .memory_budget_tenths = 1080,
         .ctx_size = 262_144,
         .max_concurrent = 3,
         .vision_flag = false,
@@ -1344,14 +1344,14 @@ test "memory-bill: --memory-budget-gb with --max-concurrent > 1 trims expert cac
     try testing.expect(r3.fits);
     try testing.expectEqual(@as(u32, 3), r3.max_concurrent);
     try testing.expect(r3.expert_slots_per_layer < r1.expert_slots_per_layer);
-    try testing.expect(r3.total_need_bytes <= 60 * GiB);
+    try testing.expect(r3.total_need_bytes <= 108 * GiB);
     try testing.expect(r3.admitted_chunk_rows >= 512);
     try testing.expectEqual(@as(u32, 262_144), r3.effective_context_tokens);
 
-    // 2. Auto context (--ctx-size omitted) with --memory-budget-gb 60 --max-concurrent 3: also FITS with >= 65536 ctx.
+    // 2. Auto context (--ctx-size omitted) with --memory-budget-gb 108 --max-concurrent 3: also FITS with >= 65536 ctx.
     var r3_auto = try compute(a, io, dir_path, .{
         .pack = dir_path,
-        .memory_budget_tenths = 600,
+        .memory_budget_tenths = 1080,
         .ctx_size = 0,
         .max_concurrent = 3,
         .vision_flag = false,
@@ -1361,12 +1361,12 @@ test "memory-bill: --memory-budget-gb with --max-concurrent > 1 trims expert cac
     try testing.expect(r3_auto.fits);
     try testing.expectEqual(@as(u32, 3), r3_auto.max_concurrent);
     try testing.expect(r3_auto.effective_context_tokens >= 65_536);
-    try testing.expect(r3_auto.total_need_bytes <= 60 * GiB);
+    try testing.expect(r3_auto.total_need_bytes <= 108 * GiB);
 
-    // 3. Explicit --prefill-chunk-min 2048 with --memory-budget-gb 60 --max-concurrent 3 admits 2048-row chunks.
+    // 3. Explicit --prefill-chunk-min 2048 with --memory-budget-gb 108 --max-concurrent 3 admits 2048-row chunks.
     var r3_2048 = try compute(a, io, dir_path, .{
         .pack = dir_path,
-        .memory_budget_tenths = 600,
+        .memory_budget_tenths = 1080,
         .ctx_size = 262_144,
         .max_concurrent = 3,
         .prefill_chunk_min = 2048,
@@ -1378,12 +1378,12 @@ test "memory-bill: --memory-budget-gb with --max-concurrent > 1 trims expert cac
     try testing.expectEqual(@as(u32, 3), r3_2048.max_concurrent);
     try testing.expectEqual(@as(u32, 2048), r3_2048.admitted_chunk_rows);
     try testing.expect(r3_2048.expert_slots_per_layer < r3.expert_slots_per_layer);
-    try testing.expect(r3_2048.total_need_bytes <= 60 * GiB);
+    try testing.expect(r3_2048.total_need_bytes <= 108 * GiB);
 
     // 4. Legacy --ssd-budget-gb compatibility: weights stay fixed while 3 concurrent slots fit under machine ceiling.
     var r3_ssd = try compute(a, io, dir_path, .{
         .pack = dir_path,
-        .ssd_budget_bytes = 50 * GiB,
+        .ssd_budget_bytes = 92 * GiB,
         .ctx_size = 262_144,
         .max_concurrent = 3,
         .vision_flag = false,

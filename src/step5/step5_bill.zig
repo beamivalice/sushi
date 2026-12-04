@@ -214,7 +214,10 @@ pub fn joinedRowsCap(config: *const model_mod.ModelConfig) u64 {
     if (config.expert_resident) return hw_max;
     const c = config.step5 orelse return 1;
     if (c.moe_num_experts == 0 or c.moe_top_k == 0 or hw_max <= 1) return 1;
-    const by_slots = config.expert_cache_slots / c.moe_top_k;
+    // Matches `arch/sched.streamedRowsCap` (`streamed_cold_headroom = 3`), MLX-free for host tests.
+    const cold_excess = (c.moe_num_experts -| config.expert_cache_slots) -| c.moe_top_k;
+    const per_row = c.moe_top_k + (3 * c.moe_top_k * cold_excess) / c.moe_num_experts;
+    const by_slots = config.expert_cache_slots / per_row;
     return if (by_slots < 2) 1 else @min(hw_max, by_slots);
 }
 
@@ -543,9 +546,13 @@ test "step5 bill: ledgerTerms upper-bounds pool-classed stateBytes + logitsBytes
             defer scope.end();
             try testing.expectEqual(@as(u64, 32), joinedRowsCap(&cfg));
             cfg.expert_resident = false;
+            cfg.expert_cache_slots = 53;
+            try testing.expectEqual(@as(u64, 1), joinedRowsCap(&cfg));
             cfg.expert_cache_slots = 128;
-            try testing.expectEqual(@as(u64, 16), joinedRowsCap(&cfg));
+            try testing.expectEqual(@as(u64, 5), joinedRowsCap(&cfg));
             cfg.expert_cache_slots = 256;
+            try testing.expectEqual(@as(u64, 18), joinedRowsCap(&cfg));
+            cfg.expert_cache_slots = 320;
             try testing.expectEqual(@as(u64, 32), joinedRowsCap(&cfg));
         }
         {

@@ -98,7 +98,7 @@ pub const max_concurrent_slots: usize = step5_forward.max_joined_slots;
 
 pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
     const c = config.step5;
-    const exclusive_why = "its routed experts stream from SSD with fewer than 2 * top_k cached slots per layer, or its decode runs off Sushi Cooler";
+    const exclusive_why = "its routed experts stream from SSD without multi-row working-set headroom, or its decode runs off Sushi Cooler";
     return sched.joinedCoolerRows(.{
         .expert_resident = config.expert_resident,
         .experts = if (c) |s| s.moe_num_experts else 0,
@@ -106,7 +106,7 @@ pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
         .cache_slots = config.expert_cache_slots,
         .on_engine = @import("../cooler_side.zig").onEngine(config),
         .resident_note = "each row its own request's exact step; a next turn restores from the SSD tier",
-        .streamed_note = "streamed expert cache holds >= 2 * top_k slots/layer; joined rows amortize dense trunk and coalesce SSD fills",
+        .streamed_note = "streamed expert cache holds working-set headroom for >= 2 rows; joined rows amortize dense trunk and coalesce SSD fills",
         .streamed_why = exclusive_why,
         .mlx_why = exclusive_why,
     });
@@ -560,7 +560,7 @@ pub const modelStateBytes = seated.modelStateBytes;
 pub const releaseParked = seated.releaseParked;
 pub const parkedStateBytes = seated.parkedStateBytes;
 
-test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins when slots >= 2 * top_k" {
+test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with working-set headroom" {
     const want: usize = @intCast(step5_forward.joinedRowsMax());
     var config = model.ModelConfig{ .model_type = "step5_vl" };
     config.expert_resident = true;
@@ -574,15 +574,17 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins when
 
     config.expert_resident = false;
     config.step5 = try @import("step5_config.zig").parseText(@import("step5_fixtures.zig").config);
-    config.expert_cache_slots = 15;
+    config.expert_cache_slots = 53;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
     try std.testing.expect(!batches(&config));
     config.expert_cache_slots = 64;
-    try std.testing.expectEqual(@min(want, @as(usize, 8)), coolerRows(&config).rows);
+    try std.testing.expectEqual(@min(want, @as(usize, 2)), coolerRows(&config).rows);
     try std.testing.expect(batches(&config));
     config.expert_cache_slots = 128;
-    try std.testing.expectEqual(@min(want, @as(usize, 16)), coolerRows(&config).rows);
+    try std.testing.expectEqual(@min(want, @as(usize, 5)), coolerRows(&config).rows);
     config.expert_cache_slots = 256;
+    try std.testing.expectEqual(@min(want, @as(usize, 18)), coolerRows(&config).rows);
+    config.expert_cache_slots = 320;
     try std.testing.expectEqual(want, coolerRows(&config).rows);
 
     // On M5 NAX, Step-5 joins up to 32 total rows (c = 8 x 4 or 16 x 2 MTP-3) while capping concurrent slots at 16.
@@ -601,8 +603,11 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins when
         na_cfg.expert_resident = false;
         na_cfg.step5 = config.step5;
         na_cfg.expert_cache_slots = 128;
-        try std.testing.expectEqual(@as(usize, 16), coolerRows(&na_cfg).rows);
+        try std.testing.expectEqual(@as(usize, 5), coolerRows(&na_cfg).rows);
         na_cfg.expert_cache_slots = 256;
+        try std.testing.expectEqual(@as(usize, 18), coolerRows(&na_cfg).rows);
+        try std.testing.expectEqual(@as(?usize, 16), rowCap(&na_cfg));
+        na_cfg.expert_cache_slots = 320;
         try std.testing.expectEqual(@as(usize, 32), coolerRows(&na_cfg).rows);
         try std.testing.expectEqual(@as(?usize, 16), rowCap(&na_cfg));
     }

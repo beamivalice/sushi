@@ -41,6 +41,10 @@ pub fn facts(config: *const ModelConfig) sched.Facts {
     return .{ .always_write_through = true };
 }
 
+/// Single-request streamed DSv4.1 loads (`--max-concurrent 1`) stay 1-row (`serves_rows = false`) so they avoid
+/// exact-arm overhead on 1-row SIMD GEMV, grouped-DSpark warmup, and extra host-ring arena.
+pub const single_request_streamed_one_row: bool = true;
+
 pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
     const c = config.dsv41;
     return sched.joinedCoolerRows(.{
@@ -52,7 +56,7 @@ pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
         .width_exact = if (c) |d| d.widthExactLayout() else true,
         .width_exact_why = "its FP8 trunk or FP4 experts give a row other bytes beside other rows",
         .resident_note = "steps run the exact arm (+~0.6 ms a step on NAX); a conversation's state stays live for its next turn",
-        .streamed_note = "streamed expert cache holds >= 2 * top_k slots/layer; joined rows amortize dense trunk and coalesce SSD fills",
+        .streamed_note = "streamed expert cache holds working-set headroom for >= 2 rows; joined rows amortize dense trunk and coalesce SSD fills",
         .streamed_why = "its routed experts stream from SSD (the expert cache is one request's working set)",
         .mlx_why = "its decode runs on MLX",
     });
@@ -1088,30 +1092,45 @@ test "a DeepSeek slot with no DSpark round ticks alone or joins as plain, and tw
     try std.testing.expectEqual(@as(usize, 5), groupBudget(5, 16, 4, 3));
 }
 
-test "streamed DeepSeek coolerRows joins rows when the expert cache holds at least 2 * top_k slots per layer" {
+test "streamed DeepSeek coolerRows joins rows with working-set headroom and reports single-request streamed line" {
     try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(384, 8, 0, 16));
-    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(384, 8, 15, 16));
-    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(384, 8, 16, 16));
-    try std.testing.expectEqual(@as(usize, 8), sched.streamedRowsCap(384, 8, 64, 16));
-    try std.testing.expectEqual(@as(usize, 16), sched.streamedRowsCap(384, 8, 128, 16));
+    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(384, 8, 55, 16));
+    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(384, 8, 56, 16));
+    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(384, 8, 64, 16));
+    try std.testing.expectEqual(@as(usize, 5), sched.streamedRowsCap(384, 8, 128, 16));
     try std.testing.expectEqual(@as(usize, 16), sched.streamedRowsCap(384, 8, 262, 16));
-    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(8, 2, 4, 16));
+    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(8, 3, 5, 16));
+    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(8, 3, 6, 16));
     try std.testing.expectEqual(@as(usize, 3), sched.streamedRowsCap(8, 2, 6, 16));
-    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(8, 2, 3, 16));
     var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .cooler = .{ .for_test = true } };
     cfg.dsv41 = try dsv41_config.releaseStqForTest();
-    // Unset or tight streamed cache (< 2 * top_k; release top_k == 6) stays exclusive (1 row).
+    // Unset or tight streamed cache stays exclusive (1 row).
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);
-    cfg.expert_cache_slots = 11;
+    cfg.expert_cache_slots = 34;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);
-    // >= 2 * top_k slots unlocks joined rows capped at min(hwJoinedRowsMax, slots / top_k) on Cooler, still refused on MLX.
+    // Roomy streamed cache unlocks joined rows capped by working-set headroom on Cooler, still refused on MLX.
     cfg.expert_cache_slots = 48;
-    try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 8)), coolerRows(&cfg).rows);
-    cfg.expert_cache_slots = 96;
-    try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 16)), coolerRows(&cfg).rows);
-    cfg.expert_cache_slots = 192;
+    try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 2)), coolerRows(&cfg).rows);
+    cfg.expert_cache_slots = 113;
+    try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 6)), coolerRows(&cfg).rows);
+    cfg.expert_cache_slots = 320;
     try std.testing.expectEqual(sched.hwJoinedRowsMax(), coolerRows(&cfg).rows);
     try std.testing.expect(batches(&cfg));
+    // Single-request streamed load (`max_concurrent == 1`) logs 1-row line; `max_concurrent > 1` logs joined rows.
+    var line_buf: [256]u8 = undefined;
+    cfg.expert_cache_slots = 113;
+    cfg.max_concurrent = 1;
+    try std.testing.expectEqualStrings(
+        "[cooler] one forward carries one row: single-request streamed load (--max-concurrent 1)",
+        sched.coolerRowsLine(&line_buf, &cfg).?,
+    );
+    cfg.max_concurrent = 4;
+    try std.testing.expect(std.mem.startsWith(u8, sched.coolerRowsLine(&line_buf, &cfg).?, "[cooler] one forward carries 6 rows"));
+    // Resident load at `max_concurrent == 1` keeps joined rows (seat retention).
+    cfg.expert_resident = true;
+    cfg.max_concurrent = 1;
+    try std.testing.expect(std.mem.indexOf(u8, sched.coolerRowsLine(&line_buf, &cfg).?, "single-request streamed load") == null);
+    cfg.expert_resident = false;
     cfg.cooler.for_test = false;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);
 }

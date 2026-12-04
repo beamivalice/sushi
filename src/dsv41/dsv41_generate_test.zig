@@ -2890,15 +2890,15 @@ test "dsv41 serving: a load hands the wide arms it serves to the config the call
     try testing.expectEqual(served, fx.config.dsv41.?.wide_arms.?);
 }
 
-test "dsv41 engine: a streamed expert cache holding >= 2 * top_k slots/layer unlocks joined decode with bit-for-bit solo parity while a tight cache refuses rows (DSV41_STQ_TINY)" {
+test "dsv41 engine: a streamed expert cache with working-set headroom unlocks joined decode with bit-for-bit solo parity while a tight cache refuses rows (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const dsv41_model = @import("dsv41_model.zig");
     const dsv41_sched = @import("dsv41_sched.zig");
 
-    // A streamed cache (6..7/8 slots/layer on DSV41_STQ_TINY, not resident): tight slots (< 2 * top_k) refuse rows,
-    // >= 2 * top_k joins rows and reproduces solo decode bit-for-bit across live SSD fills.
+    // A streamed cache (6..7/8 slots/layer on DSV41_STQ_TINY, not resident): tight slots refuse rows,
+    // caches with multi-row headroom (`streamedRowsCap > 1`) join rows and reproduce solo decode bit-for-bit across live SSD fills.
     const streamed = 3 * 10 * (256 * 128 * 3 * 64 / 128);
     var fx: EngineFixture = undefined;
     try fx.prepare(dir, null, streamed);
@@ -2911,7 +2911,7 @@ test "dsv41 engine: a streamed expert cache holding >= 2 * top_k slots/layer unl
     errdefer std.debug.print("streamed test: resident={} slots={d}/{d} top_k={d} fills={d}\n", .{ eng.plan.resident, slots, m.cfg.experts, m.cfg.top_k, eng.fill_experts_total });
     try testing.expect(!eng.plan.resident);
     try testing.expect(slots >= 2 * m.cfg.top_k and slots < m.cfg.experts);
-    // Tight cache (< 2 * top_k) is refused by name; rows past the cache-aware cap are refused too.
+    // Tight cache (below multi-row working-set headroom) is refused by name; rows past the cache-aware cap are refused too.
     try testing.expectError(error.Dsv41ResidencyMismatch, dsv41_serving.applyRowsWithSlots(m, 2, false, 2 * m.cfg.top_k - 1));
     try testing.expect(!m.serves_rows);
     fx.xfm.config.expert_cache_slots = @intCast(slots);

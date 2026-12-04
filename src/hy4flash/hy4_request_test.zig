@@ -2235,13 +2235,13 @@ const StreamedHy4 = struct {
     pub fn prepare(a: std.mem.Allocator, config: *@import("../model.zig").ModelConfig, dir: []const u8) !void {
         try hy4_contract.prepare(a, config, dir);
         config.expert_resident = false;
-        // 6 of 8 slots/layer on HY4_STQ_TINY (not resident): >= 2 * top_k (= 4) unlocks joinedRows == 3.
+        // 6 of 8 slots/layer on HY4_STQ_TINY (not resident): streamedRowsCap(8, 2, 6, 32) unlocks joinedRows == 3.
         config.expert_cache_bytes = 6 * @as(u64, config.hy4flash.?.layers) * 26_112;
         config.expert_cache_slots = 6;
     }
 };
 
-test "hy4 request: a streamed Cooler load with >= 2 * top_k slots/layer joins concurrent requests with exact solo parity, zero PlanMiss, zero late pipelines, and exact ledger balance (HY4_STQ_TINY)" {
+test "hy4 request: a streamed Cooler load with working-set headroom joins concurrent requests with exact solo parity, zero PlanMiss, zero late pipelines, and exact ledger balance (HY4_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
     const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
