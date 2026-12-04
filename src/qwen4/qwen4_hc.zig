@@ -2962,6 +2962,70 @@ test "qwen4 metallib FC bounds: resolver rejects OOB static TG/register paramete
         .{ .name = "GS", .value = .{ .int = 64 } },
     }, &res));
 
+    // sushi_qsa_idx_q_norm_rope: HD in {128, 256}, RD in {32, 64, 128, 256}, RD <= HD.
+    const iq_in = [_]catalog.RuntimeInput{
+        .{ .name = "qk", .dtype = .bfloat16 },
+        .{ .name = "qw", .dtype = .bfloat16 },
+        .{ .name = "angles", .dtype = .float32 },
+        .{ .name = "eps", .dtype = .float32, .scalar = true },
+    };
+    const iq_out = [_]catalog.Dtype{.bfloat16};
+    try testing.expect(catalog.resolve("sushi_qsa_idx_q_norm_rope", &iq_in, &iq_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "HD", .value = .{ .int = 128 } },
+        .{ .name = "RD", .value = .{ .int = 64 } },
+    }, &res));
+    try testing.expect(catalog.resolve("sushi_qsa_idx_q_norm_rope", &iq_in, &iq_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "HD", .value = .{ .int = 256 } },
+        .{ .name = "RD", .value = .{ .int = 256 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_qsa_idx_q_norm_rope", &iq_in, &iq_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "HD", .value = .{ .int = 128 } },
+        .{ .name = "RD", .value = .{ .int = 256 } },
+    }, &res));
+
+    // sushi_qsa_tile_union + sushi_attn_qsa256_tiled[_packed]: RATIO divides BK=32, NSG in 1..8.
+    const tu_in = [_]catalog.RuntimeInput{
+        .{ .name = "blocks", .dtype = .int32 },
+        .{ .name = "kl_in", .dtype = .int32, .scalar = true },
+        .{ .name = "umax_in", .dtype = .int32, .scalar = true },
+    };
+    const tu_out = [_]catalog.Dtype{ .int32, .uint8, .int32 };
+    try testing.expect(catalog.resolve("sushi_qsa_tile_union", &tu_in, &tu_out, &.{
+        .{ .name = "RATIO", .value = .{ .int = 4 } },
+    }, &res));
+    const qtp_in = [_]catalog.RuntimeInput{
+        .{ .name = "q", .dtype = .bfloat16 },
+        .{ .name = "k", .dtype = .uint32 },
+        .{ .name = "v", .dtype = .uint32 },
+        .{ .name = "scl", .dtype = .float32 },
+        .{ .name = "unique_blocks", .dtype = .int32 },
+        .{ .name = "row_mask", .dtype = .uint8 },
+        .{ .name = "tile_counts", .dtype = .int32 },
+        .{ .name = "ksc", .dtype = .bfloat16 },
+        .{ .name = "kbi", .dtype = .bfloat16 },
+        .{ .name = "vsc", .dtype = .bfloat16 },
+        .{ .name = "vbi", .dtype = .bfloat16 },
+    };
+    try testing.expect(catalog.resolve("sushi_attn_qsa256_tiled_packed", &qtp_in, &qp_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "NSG", .value = .{ .int = 6 } },
+        .{ .name = "BK", .value = .{ .int = 32 } },
+        .{ .name = "RATIO", .value = .{ .int = 4 } },
+        .{ .name = "BITS", .value = .{ .int = 8 } },
+        .{ .name = "GS", .value = .{ .int = 64 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_attn_qsa256_tiled_packed", &qtp_in, &qp_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "NSG", .value = .{ .int = 4 } },
+        .{ .name = "BK", .value = .{ .int = 32 } },
+        .{ .name = "RATIO", .value = .{ .int = 3 } },
+        .{ .name = "BITS", .value = .{ .int = 8 } },
+        .{ .name = "GS", .value = .{ .int = 64 } },
+    }, &res));
+
     // sushi_gdn_verify_fold: TL >= 1, GATE_F32 in {0,1}, NT in {1024, 2048}, CAP in {2,4,9}.
     const vf_in = [_]catalog.RuntimeInput{
         .{ .name = "qkv", .dtype = .bfloat16 },

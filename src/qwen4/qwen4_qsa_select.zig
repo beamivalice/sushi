@@ -1789,11 +1789,12 @@ pub fn qsaPoolNormRopeFused(
     return out;
 }
 
-/// Fused QSA indexer Q: slice leading `nh * 128` channels from `qk [1, S, stride]`,
-/// per-head RMSNorm (`idx_q_norm [128]`), transpose `[1, nh, S, 128]`, and partial RoPE
+/// Fused QSA indexer Q: slice leading `nh * HD` channels from `qk [1, S, stride]`,
+/// per-head RMSNorm (`idx_q_norm [HD]`), transpose `[1, nh, S, HD]`, and partial RoPE
 /// (with YaRN mscale already folded into `angles`). Single 32-thread simdgroup per (head, seq).
-pub const IDX_Q_NORM_ROPE_128_SOURCE =
-    \\constexpr uint HD = 128;
+/// For HD=128 lane l owns 4l..4l+3; for HD=256 lane l owns both halves (4l..4l+3 and 128+4l..128+4l+3)
+/// and adds `simd_sum(acc0) + simd_sum(acc1)` so the f32 reduction matches 64-thread `rms_single_row` bit-for-bit.
+pub const IDX_Q_NORM_ROPE_SOURCE =
     \\const uint half_rd = uint(RD) / 2;
     \\uint S = uint(qk_shape[1]);
     \\uint qk_stride = uint(qk_shape[2]);
@@ -1801,44 +1802,84 @@ pub const IDX_Q_NORM_ROPE_128_SOURCE =
     \\uint lane = thread_index_in_simdgroup;
     \\uint head = row / S;
     \\uint seq = row % S;
-    \\const device T* src = qk + (size_t)seq * (size_t)qk_stride + (size_t)head * HD;
-    \\device T* dst = oq + (size_t)row * HD;
+    \\const device T* src = qk + (size_t)seq * (size_t)qk_stride + (size_t)head * uint(HD);
+    \\device T* dst = oq + (size_t)row * uint(HD);
     \\uint base = lane * 4;
-    \\float acc = 0.0f;
+    \\float acc0 = 0.0f;
     \\for (uint i = 0; i < 4; ++i) {
     \\    float v = float(src[base + i]);
-    \\    acc += v * v;
+    \\    acc0 += v * v;
     \\}
-    \\acc = simd_sum(acc);
+    \\float acc = simd_sum(acc0);
+    \\if constexpr (HD == 256) {
+    \\    float acc1 = 0.0f;
+    \\    for (uint i = 0; i < 4; ++i) {
+    \\        float v = float(src[128u + base + i]);
+    \\        acc1 += v * v;
+    \\    }
+    \\    acc += simd_sum(acc1);
+    \\}
     \\float inv = metal::precise::rsqrt(acc / float(HD) + float(eps));
-    \\T nrm[4];
+    \\T nrm0[4];
     \\for (uint i = 0; i < 4; ++i) {
-    \\    nrm[i] = qw[base + i] * T(float(src[base + i]) * inv);
-    \\}
-    \\float partner[4];
-    \\for (uint i = 0; i < 4; ++i) {
-    \\    partner[i] = simd_shuffle(float(nrm[i]), lane ^ (half_rd / 4));
+    \\    nrm0[i] = qw[base + i] * T(float(src[base + i]) * inv);
     \\}
     \\const device float* arow = angles + (size_t)seq * uint(RD);
-    \\for (uint i = 0; i < 4; ++i) {
-    \\    uint j = base + i;
-    \\    T r;
-    \\    if (j < half_rd) {
-    \\        r = T(float(nrm[i]) * arow[j] - partner[i] * arow[half_rd + j]);
-    \\    } else if (j < uint(RD)) {
-    \\        r = T(partner[i] * arow[j] + float(nrm[i]) * arow[j - half_rd]);
-    \\    } else {
-    \\        r = nrm[i];
+    \\if constexpr (HD == 256) {
+    \\    T nrm1[4];
+    \\    for (uint i = 0; i < 4; ++i) {
+    \\        nrm1[i] = qw[128u + base + i] * T(float(src[128u + base + i]) * inv);
     \\    }
-    \\    dst[j] = r;
+    \\    if (uint(RD) == 256u) {
+    \\        for (uint i = 0; i < 4; ++i) {
+    \\            uint j = base + i;
+    \\            dst[j] = T(float(nrm0[i]) * arow[j] - float(nrm1[i]) * arow[128u + j]);
+    \\            dst[128u + j] = T(float(nrm0[i]) * arow[128u + j] + float(nrm1[i]) * arow[j]);
+    \\        }
+    \\    } else {
+    \\        float partner[4];
+    \\        for (uint i = 0; i < 4; ++i) {
+    \\            partner[i] = simd_shuffle(float(nrm0[i]), lane ^ (half_rd / 4));
+    \\        }
+    \\        for (uint i = 0; i < 4; ++i) {
+    \\            uint j = base + i;
+    \\            T r;
+    \\            if (j < half_rd) {
+    \\                r = T(float(nrm0[i]) * arow[j] - partner[i] * arow[half_rd + j]);
+    \\            } else if (j < uint(RD)) {
+    \\                r = T(partner[i] * arow[j] + float(nrm0[i]) * arow[j - half_rd]);
+    \\            } else {
+    \\                r = nrm0[i];
+    \\            }
+    \\            dst[j] = r;
+    \\            dst[128u + j] = nrm1[i];
+    \\        }
+    \\    }
+    \\} else {
+    \\    float partner[4];
+    \\    for (uint i = 0; i < 4; ++i) {
+    \\        partner[i] = simd_shuffle(float(nrm0[i]), lane ^ (half_rd / 4));
+    \\    }
+    \\    for (uint i = 0; i < 4; ++i) {
+    \\        uint j = base + i;
+    \\        T r;
+    \\        if (j < half_rd) {
+    \\            r = T(float(nrm0[i]) * arow[j] - partner[i] * arow[half_rd + j]);
+    \\        } else if (j < uint(RD)) {
+    \\            r = T(partner[i] * arow[j] + float(nrm0[i]) * arow[j - half_rd]);
+    \\        } else {
+    \\            r = nrm0[i];
+    \\        }
+    \\        dst[j] = r;
+    \\    }
     \\}
 ;
 
-var idx_q128_fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var idx_q128_fused_engaged: bool = false;
+var idx_q_fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var idx_q_fused_engaged: bool = false;
 
-fn getIdxQNormRope128Kernel() !mlx.mlx_fast_metal_kernel {
-    if (idx_q128_fused_kernel) |k| return k;
+fn getIdxQNormRopeKernel() !mlx.mlx_fast_metal_kernel {
+    if (idx_q_fused_kernel) |k| return k;
     const input_names = [_][*:0]const u8{ "qk", "qw", "angles", "eps" };
     const output_names = [_][*:0]const u8{"oq"};
     const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
@@ -1849,75 +1890,80 @@ fn getIdxQNormRope128Kernel() !mlx.mlx_fast_metal_kernel {
         "sushi_qsa_idx_q_norm_rope",
         in_vec,
         out_vec,
-        IDX_Q_NORM_ROPE_128_SOURCE,
+        IDX_Q_NORM_ROPE_SOURCE,
         "",
         true,
         false,
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    idx_q128_fused_kernel = kernel;
+    idx_q_fused_kernel = kernel;
     return kernel;
 }
 
-const IdxQ128CfgKey = struct { nh: c_int, seq: c_int, rd: c_int, dtype: mlx.mlx_dtype };
-var idx_q128_fused_cfgs = QsaCfgCache(IdxQ128CfgKey, 1){};
+const IdxQCfgKey = struct { nh: c_int, seq: c_int, hd: c_int, rd: c_int, dtype: mlx.mlx_dtype };
+var idx_q_fused_cfgs = QsaCfgCache(IdxQCfgKey, 1){};
 
-pub fn fusedIdxQNormRope128Applies(
+pub fn fusedIdxQNormRopeApplies(
     s: mlx.mlx_stream,
     qk: mlx.mlx_array,
     q_norm_w: mlx.mlx_array,
     eps_arr: mlx.mlx_array,
     nh: c_int,
     seq: c_int,
+    hd: c_int,
     rd: c_int,
 ) bool {
     if (!mlx.streamIsGpu(s) or nh < 1 or seq < 1) return false;
-    if (rd != 32 and rd != 64 and rd != 128) return false;
+    if (hd != 128 and hd != 256) return false;
+    if (rd != 32 and rd != 64 and rd != 128 and rd != 256) return false;
+    if (rd > hd) return false;
     if (qk.ctx == null or q_norm_w.ctx == null or eps_arr.ctx == null) return false;
     const qsh = mlx.getShape(qk);
-    if (qsh.len != 3 or qsh[0] != 1 or qsh[1] != seq or qsh[2] < nh * 128) return false;
+    if (qsh.len != 3 or qsh[0] != 1 or qsh[1] != seq or qsh[2] < nh * hd) return false;
     if (mlx.mlx_array_dtype(qk) != .bfloat16 or mlx.mlx_array_dtype(q_norm_w) != .bfloat16) return false;
-    if (mlx.mlx_array_size(q_norm_w) != 128) return false;
+    if (mlx.mlx_array_size(q_norm_w) != @as(usize, @intCast(hd))) return false;
     if (mlx.mlx_array_dtype(eps_arr) != .float32 or mlx.mlx_array_ndim(eps_arr) != 0) return false;
     return true;
 }
 
-pub fn fusedIdxQNormRope128(
+pub fn fusedIdxQNormRope(
     s: mlx.mlx_stream,
-    qk: mlx.mlx_array, // [1, S, stride] bf16 where stride >= nh * 128
-    q_norm_w: mlx.mlx_array, // [128] bf16
+    qk: mlx.mlx_array, // [1, S, stride] bf16 where stride >= nh * hd
+    q_norm_w: mlx.mlx_array, // [hd] bf16
     angles: mlx.mlx_array, // [S * rd] f32
     eps_arr: mlx.mlx_array, // 0-dim f32 scalar
     nh: c_int,
     seq: c_int,
+    hd: c_int,
     rd: c_int,
 ) !?mlx.mlx_array {
-    if (!fusedIdxQNormRope128Applies(s, qk, q_norm_w, eps_arr, nh, seq, rd)) return null;
+    if (!fusedIdxQNormRopeApplies(s, qk, q_norm_w, eps_arr, nh, seq, hd, rd)) return null;
     if (angles.ctx == null or mlx.mlx_array_dtype(angles) != .float32) return null;
     const ash = mlx.getShape(angles);
     if (ash.len != 1 or ash[0] != seq * rd) return null;
     const dt = mlx.mlx_array_dtype(qk);
 
-    const key = IdxQ128CfgKey{ .nh = nh, .seq = seq, .rd = rd, .dtype = dt };
+    const key = IdxQCfgKey{ .nh = nh, .seq = seq, .hd = hd, .rd = rd, .dtype = dt };
     const kept = seq <= 32;
     const cfg = blk: {
-        if (idx_q128_fused_cfgs.get(key)) |hit| break :blk hit[0];
+        if (idx_q_fused_cfgs.get(key)) |hit| break :blk hit[0];
         const config = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-        const oq_shape = [_]c_int{ 1, nh, seq, 128 };
+        const oq_shape = [_]c_int{ 1, nh, seq, hd };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &oq_shape, 4, dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, nh * seq * 32, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HD", hd));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RD", rd));
-        if (kept) idx_q128_fused_cfgs.put(key, .{config});
+        if (kept) idx_q_fused_cfgs.put(key, .{config});
         break :blk config;
     };
     defer if (!kept) {
         _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     };
 
-    const kernel = try getIdxQNormRope128Kernel();
+    const kernel = try getIdxQNormRopeKernel();
     const ins = [_]mlx.mlx_array{ qk, q_norm_w, angles, eps_arr };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -1928,9 +1974,9 @@ pub fn fusedIdxQNormRope128(
     var oq = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(oq);
     try mlx.check(mlx.mlx_vector_array_get(&oq, ov, 0));
-    if (!idx_q128_fused_engaged) {
-        idx_q128_fused_engaged = true;
-        log.info("[qsa] fused indexer Q norm+RoPE engaged: nh={d} S={d} rd={d}\n", .{ nh, seq, rd });
+    if (!idx_q_fused_engaged) {
+        idx_q_fused_engaged = true;
+        log.info("[qsa] fused indexer Q norm+RoPE engaged: nh={d} S={d} hd={d} rd={d}\n", .{ nh, seq, hd, rd });
     }
     return oq;
 }
