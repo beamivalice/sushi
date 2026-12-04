@@ -510,6 +510,9 @@ pub fn streamedExpertCompute(s: mlx.mlx_stream, op: StreamedExpertOperands, rows
             log.info("[expert-bf16] streamed MoE kernel arm engaged: rows={d} topk={d} down={s}\n", .{ rows, topk, if (down_kernel) "kernel" else "gather_mm" });
         }
         if (down_kernel) {
+            if (try expert_bf16.downReduceStreamed(s, h, op.slab_down, op.slots, op.weights)) |y| {
+                return y;
+            }
             var w32 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(w32);
             try mlx.check(mlx.mlx_astype(&w32, op.weights, .float32, s));

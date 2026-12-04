@@ -17,6 +17,7 @@ const ssm_cache = @import("ssm_cache.zig");
 const verify_moe = @import("verify_moe.zig");
 const moe_router = @import("moe_router.zig");
 const moe_gqmv = @import("moe_gqmv.zig");
+const expert_bf16 = @import("expert_bf16_kernels.zig");
 const moe_stream_compute = @import("moe_stream_compute.zig");
 const layer_weights = @import("layer_weights.zig");
 const linear_mod = @import("linear.zig");
@@ -1111,6 +1112,46 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     return moeMLP2WithRouterMode(self, router_x, expert_x_in, mw, router_override, skip_shared, false, stream_ctx, routing_override);
 }
 
+fn moeDecodeResidentBf16(
+    self: *const Trunk,
+    down_out: *mlx.mlx_array,
+    expert_x: mlx.mlx_array,
+    inds: mlx.mlx_array,
+    norm_scores: mlx.mlx_array,
+    moe_reduced: *bool,
+    mw: *const MoeMlpWeights,
+    D: c_int,
+    K: c_int,
+    B: c_int,
+    S: c_int,
+) !bool {
+    const rows = B * S;
+    if (rows < 1 or rows > expert_bf16.RESIDENT_MAX_ROWS) return false;
+    var x2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x2d);
+    try mlx.check(mlx.mlx_reshape(&x2d, expert_x, &[_]c_int{ rows, D }, 2, self.s));
+    var inds2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(inds2d);
+    try mlx.check(mlx.mlx_reshape(&inds2d, inds, &[_]c_int{ rows, K }, 2, self.s));
+    var scores2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(scores2d);
+    try mlx.check(mlx.mlx_reshape(&scores2d, norm_scores, &[_]c_int{ rows, K }, 2, self.s));
+
+    const y2d = (try expert_bf16.residentMoeFused(
+        self.s,
+        x2d,
+        mw.switch_gate_w,
+        mw.switch_up_w,
+        mw.switch_down_w,
+        inds2d,
+        scores2d,
+    )) orelse return false;
+    defer _ = mlx.mlx_array_free(y2d);
+    try mlx.check(mlx.mlx_reshape(down_out, y2d, &[_]c_int{ B, S, D }, 3, self.s));
+    moe_reduced.* = true;
+    return true;
+}
+
 /// `moeMLP2WithRouter` stating whether `expert_x` is joined decode/verify rows (`moeVerifyRows`, a loop LoRA's
 /// `moeRowsWithLora`): only those take the decode-width expert kernels and grouped verify features at any row count.
 /// A router override with the shared expert skipped is no such claim: a loop LoRA's wide prefill passes both.
@@ -1355,6 +1396,16 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
     if (imx == null and (grouped_rows or moeDecodeDispatchArm(B, S, K) == .rows) and
         useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
         try moeDecodeGatherQmvRows(self, &down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S))
+    {
+        moe_gqmv.moe_rows_fused_layers +%= 1;
+        if (grouped_rows) trunk.mtp_verify_expert_rows_calls +%= 1;
+        cost_arm = 1;
+    } else if (imx == null and self.expert_bf16_kernels and
+        self.config.hidden_act == .silu and self.closures.geglu == null and
+        !arch_kernels.moeStandin().moe_gateup and !arch_kernels.moeStandin().moe_down and
+        mw.switch_gate_s.ctx == null and mw.switch_up_s.ctx == null and mw.switch_down_s.ctx == null and
+        B * S >= 1 and B * S <= expert_bf16.RESIDENT_MAX_ROWS and
+        try moeDecodeResidentBf16(self, &down_out, expert_x, inds, norm_scores, &moe_reduced, mw, D, K, B, S))
     {
         moe_gqmv.moe_rows_fused_layers +%= 1;
         if (grouped_rows) trunk.mtp_verify_expert_rows_calls +%= 1;
