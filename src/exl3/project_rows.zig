@@ -310,6 +310,170 @@ pub const ROWS_BODY: [:0]const u8 =
     \\}
 ;
 
+/// `ROWS_SOURCE` on non-NAX hardware using `simdgroup_matrix<half, 8, 8>` (128 cols/TG, `TGRP = 4`,
+/// `KPH = 1`, up to `ROWS_SMAT_MAX = 16` rows in one launch). Each simdgroup owns 2 adjacent
+/// 16-wide output tiles (32 cols) and accumulates `MB = ceil(ROWS / 8)` 8-row blocks (`1` for `1..8`,
+/// `2` for `9..16`). For `ROWS <= 8` (`FC` constant-folded in metallib), the `mb == 1` path is dead-code
+/// eliminated; every row keeps identical sum order across `ROWS = 1..16`.
+pub const ROWS_SMAT_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_SMAT_BODY, "PREP_SLOT", "lane");
+
+const ROWS_SMAT_BODY: [:0]const u8 =
+    \\constexpr uint SGS = 4u * uint(KPH);
+    \\constexpr uint KPARTS = uint(KPH);
+    \\constexpr uint TGT = 8u;
+    \\constexpr uint PART_F = uint(ROWS) * KPARTS * 128u;
+    \\constexpr uint MB = (uint(ROWS) + 7u) / 8u;
+    \\
+++ ROWS_HEAD ++
+    \\const uint lid = uint(thread_index_in_threadgroup);
+    \\const uint col0 = sg & 3u;
+    \\const uint kslice = sg >> 2u;
+    \\const ushort qid = ushort(lane >> 2u);
+    \\const ushort fm = (qid & 4u) + ((ushort(lane) >> 1u) & 3u);
+    \\const ushort fn = (qid & 2u) * 2u + (ushort(lane) & 1u) * 2u;
+    \\const uint g = uint(fm) * 4u + uint(fn >> 1u);
+    \\constexpr uint sh[8] = {exl3_lane_sh(N, 0u), exl3_lane_sh(N, 1u), exl3_lane_sh(N, 2u), exl3_lane_sh(N, 3u), exl3_lane_sh(N, 4u), exl3_lane_sh(N, 5u), exl3_lane_sh(N, 6u), exl3_lane_sh(N, 7u)};
+    \\const uint r0_0 = min(uint(fn), uint(ROWS) - 1u);
+    \\const uint r1_0 = min(uint(fn) + 1u, uint(ROWS) - 1u);
+    \\const uint r0_1 = min(8u + uint(fn), uint(ROWS) - 1u);
+    \\const uint r1_1 = min(8u + uint(fn) + 1u, uint(ROWS) - 1u);
+    \\simdgroup_matrix<float, 8, 8> acc[4][MB];
+    \\SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) {
+    \\  SMAT_UNROLL for (uint mb = 0u; mb < MB; mb++) acc[nb][mb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\}
+    \\const device uint *wcol = (const device uint *)trellis + ((size_t)tk0 * OT + ot0 + 2u * col0) * PACKED_W;
+    \\
+++ ROWS_CHUNK_OPEN ++
+    \\  const threadgroup half *p00 = prep + r0_0 * uint(CHUNK) + uint(fm);
+    \\  const threadgroup half *p01 = prep + r1_0 * uint(CHUNK) + uint(fm);
+    \\  const threadgroup half *p10 = (MB > 1u && uint(ROWS) > 8u) ? (prep + r0_1 * uint(CHUNK) + uint(fm)) : p00;
+    \\  const threadgroup half *p11 = (MB > 1u && uint(ROWS) > 8u) ? (prep + r1_1 * uint(CHUNK) + uint(fm)) : p01;
+    \\  for (uint tk = c0 + (kslice + uint(KPH) - (c0 - tk0) % uint(KPH)) % uint(KPH); tk < c1; tk += 2u * uint(KPH)) {
+    \\    if constexpr (EXL3_LANE_FIRST == 0u) {
+    \\      exl3_lane_bits<N> merged[2][2];
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint u = 0u; u < 2u; u++) {
+    \\        const device uint *wp = wcol + (size_t)(tk + u * uint(KPH) - tk0) * OT * PACKED_W;
+    \\        SMAT_UNROLL for (uint t = 0u; t < 2u; t++) {
+    \\          merged[u][t] = exl3_lane<N>(wp + t * PACKED_W, g);
+    \\        }
+    \\      }
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint u = 0u; u < 2u; u++) {
+    \\        const uint koff = (tk + u * uint(KPH) - c0) * TILE;
+    \\        simdgroup_matrix<half, 8, 8> b0[2];
+    \\        b0[0].thread_elements()[0] = p00[koff];
+    \\        b0[0].thread_elements()[1] = p01[koff];
+    \\        b0[1].thread_elements()[0] = p00[koff + 8u];
+    \\        b0[1].thread_elements()[1] = p01[koff + 8u];
+    \\        simdgroup_matrix<half, 8, 8> b1[2];
+    \\        if constexpr (MB > 1u) {
+    \\          if (uint(ROWS) > 8u) {
+    \\            b1[0].thread_elements()[0] = p10[koff];
+    \\            b1[0].thread_elements()[1] = p11[koff];
+    \\            b1[1].thread_elements()[0] = p10[koff + 8u];
+    \\            b1[1].thread_elements()[1] = p11[koff + 8u];
+    \\          }
+    \\        }
+    \\        SMAT_UNROLL for (uint t = 0u; t < 2u; t++) {
+    \\          simdgroup_matrix<half, 8, 8> a[2][2];
+    \\          SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
+    \\            const uint2 cw = uint2(exl3_lane_word(merged[u][t], sh[2u * j]), exl3_lane_word(merged[u][t], sh[2u * j + 1u])) & uint2(0xffffu);
+    \\            const half2 w = exl3_mma_pairh(cw);
+    \\            a[j >> 1u][j & 1u].thread_elements()[0] = w.x;
+    \\            a[j >> 1u][j & 1u].thread_elements()[1] = w.y;
+    \\          }
+    \\          SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
+    \\            SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[2u * t + nb][0], a[nb][kb], b0[kb], acc[2u * t + nb][0]);
+    \\          }
+    \\          if constexpr (MB > 1u) {
+    \\            if (uint(ROWS) > 8u) {
+    \\              SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
+    \\                SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[2u * t + nb][1], a[nb][kb], b1[kb], acc[2u * t + nb][1]);
+    \\              }
+    \\            }
+    \\          }
+    \\        }
+    \\      }
+    \\    } else {
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint u = 0u; u < 2u; u++) {
+    \\        const device uint *wp = wcol + (size_t)(tk + u * uint(KPH) - tk0) * OT * PACKED_W;
+    \\        const uint koff = (tk + u * uint(KPH) - c0) * TILE;
+    \\        simdgroup_matrix<half, 8, 8> b0[2];
+    \\        b0[0].thread_elements()[0] = p00[koff];
+    \\        b0[0].thread_elements()[1] = p01[koff];
+    \\        b0[1].thread_elements()[0] = p00[koff + 8u];
+    \\        b0[1].thread_elements()[1] = p01[koff + 8u];
+    \\        simdgroup_matrix<half, 8, 8> b1[2];
+    \\        if constexpr (MB > 1u) {
+    \\          if (uint(ROWS) > 8u) {
+    \\            b1[0].thread_elements()[0] = p10[koff];
+    \\            b1[0].thread_elements()[1] = p11[koff];
+    \\            b1[1].thread_elements()[0] = p10[koff + 8u];
+    \\            b1[1].thread_elements()[1] = p11[koff + 8u];
+    \\          }
+    \\        }
+    \\        SMAT_UNROLL for (uint t = 0u; t < 2u; t++) {
+    \\          half2 wf[4];
+    \\          smat_group<N>(wp + t * PACKED_W, g, wf);
+    \\          simdgroup_matrix<half, 8, 8> a[2][2];
+    \\          SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
+    \\            a[j >> 1u][j & 1u].thread_elements()[0] = wf[j].x;
+    \\            a[j >> 1u][j & 1u].thread_elements()[1] = wf[j].y;
+    \\          }
+    \\          SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
+    \\            SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[2u * t + nb][0], a[nb][kb], b0[kb], acc[2u * t + nb][0]);
+    \\          }
+    \\          if constexpr (MB > 1u) {
+    \\            if (uint(ROWS) > 8u) {
+    \\              SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
+    \\                SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[2u * t + nb][1], a[nb][kb], b1[kb], acc[2u * t + nb][1]);
+    \\              }
+    \\            }
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\  }
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\SMAT_UNROLL for (uint mb = 0u; mb < MB; mb++) {
+    \\  if (mb == 0u || uint(ROWS) > 8u) {
+    \\    const uint r0 = mb * 8u + uint(fn);
+    \\    const uint r1 = r0 + 1u;
+    \\    SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) {
+    \\      const uint col = col0 * 32u + nb * 8u + uint(fm);
+    \\      const float v0 = acc[nb][mb].thread_elements()[0];
+    \\      const float v1 = acc[nb][mb].thread_elements()[1];
+    \\      if (r0 < uint(ROWS)) {
+    \\        if constexpr (FOLD || KPARTS > 1u) tgm[(r0 * KPARTS + kslice) * 128u + col] = v0;
+    \\        else exl3_store(y + (size_t)(r0 * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, exl3_out(v0));
+    \\      }
+    \\      if (r1 < uint(ROWS)) {
+    \\        if constexpr (FOLD || KPARTS > 1u) tgm[(r1 * KPARTS + kslice) * 128u + col] = v1;
+    \\        else exl3_store(y + (size_t)(r1 * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, exl3_out(v1));
+    \\      }
+    \\    }
+    \\  }
+    \\}
+    \\if constexpr (FOLD) {
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  const float psc = exl3_out(0.08838834764831845f);
+    \\
+++ ROWS_FOLD ++
+    \\} else if constexpr (KPARTS > 1u) {
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  for (uint i = lid; i < uint(ROWS) * 128u; i += SGS * 32u) {
+    \\    const uint r = i / 128u;
+    \\    const uint c = i - r * 128u;
+    \\    float sum = 0.0f;
+    \\    for (uint k = 0u; k < KPARTS; k++) sum += tgm[(r * KPARTS + k) * 128u + c];
+    \\    exl3_store(y + (size_t)(r * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + c, exl3_out(sum));
+    \\  }
+    \\}
+;
+
 /// `ROWS_SOURCE` on the matrix units: a simdgroup owns 32 outputs, decodes them into `matmul2d` weight
 /// fragments (the NAX GEMM's) and multiplies every k-tile with a 16-row tile holding the prepared rows
 /// (rows past ROWS repeat the last row; their sums are never stored), so a row costs no ALU of its own.
@@ -759,11 +923,24 @@ pub const PROJECT_ROWS_MAX: c_int = policy.PROJECT_ROWS_MAX;
 /// The legacy BF16 NAX kernel (`ROWS_NAX_SOURCE`) runs one 16-row MMA tile, serving up to 16 rows in one launch.
 pub const ROWS_NAX_BF16_MAX: c_int = policy.ROWS_NAX_BF16_MAX;
 
+/// The SIMD `simdgroup_matrix<half,8,8>` kernel (`ROWS_SMAT_SOURCE`) serves up to 16 rows in one launch.
+pub const ROWS_SMAT_MAX: c_int = policy.ROWS_SMAT_MAX;
+
 /// Maximum joined decode rows served on NAX hardware (`1..16` BF16 NAX tile, `17..32` INT8 NAX row-32 or 2x16 BF16 fallback).
 pub const NAX_ROWS_MAX: c_int = policy.NAX_ROWS_MAX;
 
+/// Maximum rows a single launch with geometry `g` serves without row chunking.
+pub fn geomRowsMax(g: RowsGeom) c_int {
+    return policy.geomRowsMax(g);
+}
+
 /// How a multi-row launch is built, per call.
 pub const Mode = policy.RowsMode;
+
+/// The most rows whose dense trellis arithmetic matches a 1-row decode step bit-for-bit (`16` NAX, `8` SIMD).
+pub fn exactRowsMax() c_int {
+    return policy.exactRowsMax(device.current(), .{ .gemm_nax_failed = kernels.gemm_nax_failed });
+}
 
 /// The most rows a multi-row launch serves in `mode`.
 pub fn rowsMax(mode: Mode) c_int {
@@ -792,19 +969,24 @@ var rows_finish_cfgs: kernel_src.CfgCache(RowsFinishKey, 64) = .{};
 
 var rows_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
+var rows_smat_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+
 var rows_nax_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
 var rows_pend_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+
+var rows_smat_pend_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
 var rows_nax_pend_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
 var rows_finish_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
-/// Joined rows of a batch (`trunk.joinedRows`): a NAX launch of any row total runs one of two pipelines, compiled at
+/// Joined rows of a batch (`trunk.joinedRows`): a NAX or SMAT launch of any row total runs one of two pipelines, compiled at
 /// eight rows or the cap's and their chunk, its kernel reading the row count off its input, so a total no warm met
-/// compiles nothing. On the NAX
-/// arm the k walk never depends on the row count (`rowsLaunch`), so a row keeps its bits.
+/// compiles nothing. On both arms the k walk never depends on the row count (`rowsLaunch`), so a row keeps its bits.
 pub var dyn_rows: bool = false;
+
+var rows_smat_dyn_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
 var rows_nax_dyn_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
@@ -824,11 +1006,15 @@ fn dynRowsSource(comptime src: []const u8, comptime rn: []const u8) [:0]const u8
             if (std.mem.indexOf(u8, t, "constexpr uint " ++ f ++ " = RN") != null)
                 t = src_f16.metalReplaceFound(t, "constexpr uint " ++ f ++ " = RN", "constexpr uint " ++ f ++ " = uint(ROWS)");
         }
+        if (std.mem.indexOf(u8, t, "constexpr uint MB = (RN + 7u) / 8u;") != null)
+            t = src_f16.metalReplaceFound(t, "constexpr uint MB = (RN + 7u) / 8u;", "constexpr uint MB = (uint(ROWS) + 7u) / 8u;");
         return "const uint RN = " ++ rn ++ ";\n" ++ t;
     }
 }
 
 pub const ROWS_NAX_DYN_SOURCE: [:0]const u8 = dynRowsSource(ROWS_NAX_SOURCE, "uint(x_shape[0]) / uint(GROUPS)");
+
+pub const ROWS_SMAT_DYN_SOURCE: [:0]const u8 = dynRowsSource(ROWS_SMAT_SOURCE, "uint(x_shape[0]) / uint(GROUPS)");
 
 pub const ROWS_FINISH_DYN_SOURCE: [:0]const u8 = dynRowsSource(ROWS_FINISH_SOURCE, "uint(threadgroups_per_grid.y)");
 
@@ -871,7 +1057,10 @@ fn launchRowsDyn(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, su
         rows_dyn_cfgs.put(key, c);
         break :blk c;
     };
-    const kernel = try kernel_src.codebookKernelWith(&rows_nax_dyn_kernel, "sushi_exl3_rows_nax_dyn", &ROWS_INS, &.{"y"}, ROWS_NAX_DYN_SOURCE, ROWS_NAX_FRAGS);
+    const kernel = if (g.nax)
+        try kernel_src.codebookKernelWith(&rows_nax_dyn_kernel, "sushi_exl3_rows_nax_dyn", &ROWS_INS, &.{"y"}, ROWS_NAX_DYN_SOURCE, ROWS_NAX_FRAGS)
+    else
+        try kernel_src.codebookKernelWith(&rows_smat_dyn_kernel, "sushi_exl3_rows_smat_dyn", &ROWS_INS, &.{"y"}, ROWS_SMAT_DYN_SOURCE, ROWS_SMAT_FRAGS);
     const ov = try kernels.applyOuts(s, kernel, &.{ x, trellis, suh, svh }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var y = mlx.mlx_array_new();
@@ -944,6 +1133,8 @@ pub const ROWS_INS = [_][*:0]const u8{ "x", "trellis", "suh", "svh" };
 
 pub const ROWS_NAX_FRAGS: [:0]const u8 = src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS ++ ROWS_HELPERS ++ W32_FRAGS;
 
+pub const ROWS_SMAT_FRAGS: [:0]const u8 = src_f16.GEMM_SIMDMAT_FRAGS ++ ROWS_HELPERS;
+
 /// `rows_wfrag` delegates to `nax_wfrag_k`, which now carries all branchless funnel fast paths across n16..n128.
 const W32_FRAGS: [:0]const u8 =
     \\template<uint N, uint R32, uint SW>
@@ -957,19 +1148,26 @@ const ROWS_PEND_INS = ROWS_INS ++ [_][*:0]const u8{"xsvh"};
 
 pub const ROWS_PEND_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_SOURCE, ROWS_X_PLAIN, ROWS_X_PENDING);
 
+pub const ROWS_SMAT_PEND_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_SMAT_SOURCE, ROWS_X_PLAIN, ROWS_X_PENDING);
+
 pub const ROWS_NAX_PEND_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_NAX_SOURCE, ROWS_X_PLAIN, ROWS_X_PENDING);
 
 /// `rowsKernel` for a launch whose input is another launch's partials (`Pending`).
 pub fn rowsPendKernel(g: RowsGeom) !mlx.mlx_fast_metal_kernel {
     if (g.nax) return kernel_src.codebookKernelWith(&rows_nax_pend_kernel, "sushi_exl3_rows_nax_pend", &ROWS_PEND_INS, &.{"y"}, ROWS_NAX_PEND_SOURCE, ROWS_NAX_FRAGS);
+    if (g.smat) return kernel_src.codebookKernelWith(&rows_smat_pend_kernel, "sushi_exl3_rows_smat_pend", &ROWS_PEND_INS, &.{"y"}, ROWS_SMAT_PEND_SOURCE, ROWS_SMAT_FRAGS);
     return kernel_src.codebookKernelWith(&rows_pend_kernel, "sushi_exl3_rows_pend", &ROWS_PEND_INS, &.{"y"}, ROWS_PEND_SOURCE, ROWS_HELPERS);
 }
 
 pub const ROWS_THRU_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_SOURCE, ROWS_X_PLAIN, ROWS_X_THRU);
 
+pub const ROWS_SMAT_THRU_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_SMAT_SOURCE, ROWS_X_PLAIN, ROWS_X_THRU);
+
 pub const ROWS_NAX_THRU_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_NAX_SOURCE, ROWS_X_PLAIN, ROWS_X_THRU);
 
 var rows_thru_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+
+var rows_smat_thru_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
 var rows_nax_thru_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
@@ -979,6 +1177,7 @@ var rows_finish_thru_kernel: ?mlx.mlx_fast_metal_kernel = null;
 /// stores its outputs as OutT, bf16, into its f32 rows.
 pub fn rowsThruKernel(g: RowsGeom) !mlx.mlx_fast_metal_kernel {
     if (g.nax) return kernel_src.codebookKernelWith(&rows_nax_thru_kernel, "sushi_exl3_rows_nax_thru", &ROWS_INS, &.{"y"}, ROWS_NAX_THRU_SOURCE, ROWS_NAX_FRAGS);
+    if (g.smat) return kernel_src.codebookKernelWith(&rows_smat_thru_kernel, "sushi_exl3_rows_smat_thru", &ROWS_INS, &.{"y"}, ROWS_SMAT_THRU_SOURCE, ROWS_SMAT_FRAGS);
     return kernel_src.codebookKernelWith(&rows_thru_kernel, "sushi_exl3_rows_thru", &ROWS_INS, &.{"y"}, ROWS_THRU_SOURCE, ROWS_HELPERS);
 }
 
@@ -1057,13 +1256,14 @@ const COUNTED_SUM: [:0]const u8 =
     \\
 ;
 
-/// A one-bank block's finish into `fin` [ROWS, ODIM]: a simdgroup a row takes the block's H128 and `psc · svh`, each
-/// output rounded to OutT, as `ROWS_FINISH_SOURCE` finishes it; the block's counter goes back to zero.
+/// A one-bank block's finish into `fin` [ROWS, ODIM] (segmented by `SB1..SB3`, reducing to row-major when
+/// `SB1 == SB2 == SB3 == ODIM`): a simdgroup a row takes the block's H128 and `psc · svh`, each output rounded
+/// to OutT, as `ROWS_FINISH_SOURCE` finishes it; the block's counter goes back to zero.
 const COUNTED_FIN: [:0]const u8 =
     \\  for (uint r = sg; r < uint(ROWS); r += SGS) {
     \\    const threadgroup float *pr = tgm + r * 128u + lane;
     \\    const float4 v = exl3_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
-    \\    const auto yr = fin + (size_t)r * uint(ODIM) + b;
+    \\    const auto yr = fin + exl3_seg_at(r, b, uint(ROWS), uint(ODIM), uint(SB1), uint(SB2), uint(SB3));
     \\    exl3_fin(yr, OutT(v.x * psc * float(svh[b])));
     \\    exl3_fin(yr + 32u, OutT(v.y * psc * float(svh[b + 32u])));
     \\    exl3_fin(yr + 64u, OutT(v.z * psc * float(svh[b + 64u])));
@@ -1209,14 +1409,17 @@ fn pairRows(comptime src: [:0]const u8) [:0]const u8 {
 }
 
 pub const ROWS_THRU_COUNTED_SOURCE: [:0]const u8 = countedRows(ROWS_THRU_SOURCE) ++ COUNTED_TAIL;
+pub const ROWS_SMAT_THRU_COUNTED_SOURCE: [:0]const u8 = countedRows(ROWS_SMAT_THRU_SOURCE) ++ COUNTED_TAIL;
 pub const ROWS_NAX_THRU_COUNTED_SOURCE: [:0]const u8 = countedRows(ROWS_NAX_THRU_SOURCE) ++ COUNTED_TAIL;
 pub const ROWS_THRU_COUNTED_RMS_SOURCE: [:0]const u8 = countedRows(ROWS_THRU_SOURCE) ++ COUNTED_NORM_TAIL;
+pub const ROWS_SMAT_THRU_COUNTED_RMS_SOURCE: [:0]const u8 = countedRows(ROWS_SMAT_THRU_SOURCE) ++ COUNTED_NORM_TAIL;
 pub const ROWS_NAX_THRU_COUNTED_RMS_SOURCE: [:0]const u8 = countedRows(ROWS_NAX_THRU_SOURCE) ++ COUNTED_NORM_TAIL;
 pub const ROWS_THRU_COUNTED_PAIR_SOURCE: [:0]const u8 = pairRows(ROWS_THRU_SOURCE) ++ COUNTED_PAIR_TAIL;
+pub const ROWS_SMAT_THRU_COUNTED_PAIR_SOURCE: [:0]const u8 = pairRows(ROWS_SMAT_THRU_SOURCE) ++ COUNTED_PAIR_TAIL;
 pub const ROWS_NAX_THRU_COUNTED_PAIR_SOURCE: [:0]const u8 = pairRows(ROWS_NAX_THRU_SOURCE) ++ COUNTED_PAIR_TAIL;
 
-/// A counted launch's kernels: [SIMD, NAX] of the one-bank, the normed and the pair's.
-var rows_counted_kernels: [3][2]kernel_src.KernelSlots = @splat(@splat(kernel_src.no_kernels));
+/// A counted launch's kernels: [SIMD, SMAT, NAX] of the one-bank, the normed and the pair's.
+var rows_counted_kernels: [3][3]kernel_src.KernelSlots = @splat(@splat(kernel_src.no_kernels));
 
 /// The most rows a trunk launch finishes its own partials for (`trunk`): a block's last threadgroup finishes every row
 /// alone, a tail that past three rows outweighs the finish launch it saves (hy4-flash-arch.md).
@@ -1240,16 +1443,19 @@ pub const Counted = union(enum) {
 
 const CountedKey = struct { rows: RowsKey, kind: enum { thru, stored, normed, pair } };
 
-var rows_counted_cfgs: kernel_src.CfgCache(CountedKey, 64) = .{};
+var rows_counted_cfgs: kernel_src.CfgCache(CountedKey, 128) = .{};
 
 const ROWS_COUNTED_OUTS = [_][*:0]const u8{ "y", "fin", "ctr" };
 
-/// Whether `launchRowsCounted` serves `l` under `g` on stream `s` leaving `c`: a one-bank through launch that leaves
-/// partials, on a stream whose counter page holds a counter for each 128-wide output block (and, normed, one more).
+/// Whether `launchRowsCounted` serves `l` under `g` on stream `s` leaving `c`: a one-bank through launch
+/// (or a direct BF16 `.stored` launch) that leaves partials, on a stream whose counter page holds a counter
+/// for each 128-wide output block (and, normed, one more).
 pub fn countedFits(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom, c: Counted) bool {
     if (l.rows < 1 or l.rows > PROJECT_ROWS_MAX) return false;
+    if (g.tgrp > 4 or kernels.activeDecode().codebook == .pair1) return false;
+    const dtype_ok = l.thru or (c == .stored and l.out_dt == .bfloat16);
     const blocks = @divFloor(l.out_dim, 128) + @intFromBool(c == .normed);
-    const fits = l.thru and l.groups == 1 and !rowsFolds(g) and @rem(l.out_dim, 128) == 0 and host_side.counters(s) >= blocks;
+    const fits = dtype_ok and l.groups == 1 and !rowsFolds(g) and @rem(l.out_dim, 128) == 0 and host_side.counters(s) >= blocks;
     return fits and switch (c) {
         .normed => |n| normedFits(l, g, @splat(l.out_dim), n),
         else => true,
@@ -1286,33 +1492,48 @@ fn applyCountedRows(s: mlx.mlx_stream, kernel: mlx.mlx_fast_metal_kernel, inputs
     return y;
 }
 
-/// `launchRows` of a through launch (`countedFits`) whose finish rides it: the k-split partials leave by device
-/// atomics and each output block's last threadgroup to count in finishes it, so the rows `[rows, out]` (f32, or bf16
-/// when `stored`) are the bytes of the launch and its finish (and, `normed`, its rms norm) in one dispatch. Null,
-/// with nothing launched, where the stream has no page.
-pub fn launchRowsCounted(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, c: Counted) !?mlx.mlx_array {
+fn countedArm(g: RowsGeom) usize {
+    return if (g.nax) 2 else if (g.smat) 1 else 0;
+}
+
+/// `launchRowsCounted` with explicit segment bounds `bounds` (`SB1..SB3`, each a multiple of 128; `@splat(l.out_dim)`
+/// for unsegmented projections). Supports both F32 `thru` and direct BF16 `.stored` inputs.
+pub fn launchRowsCountedBounded(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, c: Counted) !?mlx.mlx_array {
     if (!countedFits(s, l, g, c)) return error.BadExl3Shape;
-    const rk = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .out_dt = l.out_dt, .bounds = @splat(l.out_dim), .geom = g, .thru = true };
-    const nax: usize = @intFromBool(g.nax);
+    if (c == .normed and !std.mem.eql(c_int, &bounds, &@as([3]c_int, @splat(l.out_dim)))) return error.BadExl3Shape;
+    const rk = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
+    const arm = countedArm(g);
     switch (c) {
         .thru, .stored => {
             const cfg = try countedCfg(.{ .rows = rk, .kind = if (c == .thru) .thru else .stored }, l, g, if (c == .thru) .float32 else .bfloat16);
             const kernel = if (g.nax)
-                try kernel_src.codebookKernelWith(&rows_counted_kernels[0][nax], "sushi_exl3_rows_nax_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE)
+                try kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], "sushi_exl3_rows_nax_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE)
+            else if (g.smat)
+                try kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], "sushi_exl3_rows_smat_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_SMAT_THRU_COUNTED_SOURCE, ROWS_SMAT_FRAGS ++ COUNTED_STORE)
             else
-                try kernel_src.codebookKernelWith(&rows_counted_kernels[0][nax], "sushi_exl3_rows_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_THRU_COUNTED_SOURCE, ROWS_HELPERS ++ COUNTED_STORE);
+                try kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], "sushi_exl3_rows_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_THRU_COUNTED_SOURCE, ROWS_HELPERS ++ COUNTED_STORE);
             return applyCountedRows(s, kernel, &.{ x, trellis, suh, svh }, cfg);
         },
         .normed => |n| {
             const cfg = try countedCfg(.{ .rows = rk, .kind = .normed }, l, g, .float32);
             const ins = ROWS_INS ++ [_][*:0]const u8{ "w", "eps" };
             const kernel = if (g.nax)
-                try kernel_src.codebookKernelWith(&rows_counted_kernels[1][nax], "sushi_exl3_rows_nax_thru_counted_rms", &ins, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_RMS_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE)
+                try kernel_src.codebookKernelWith(&rows_counted_kernels[1][arm], "sushi_exl3_rows_nax_thru_counted_rms", &ins, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_RMS_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE)
+            else if (g.smat)
+                try kernel_src.codebookKernelWith(&rows_counted_kernels[1][arm], "sushi_exl3_rows_smat_thru_counted_rms", &ins, &ROWS_COUNTED_OUTS, ROWS_SMAT_THRU_COUNTED_RMS_SOURCE, ROWS_SMAT_FRAGS ++ COUNTED_STORE)
             else
-                try kernel_src.codebookKernelWith(&rows_counted_kernels[1][nax], "sushi_exl3_rows_thru_counted_rms", &ins, &ROWS_COUNTED_OUTS, ROWS_THRU_COUNTED_RMS_SOURCE, ROWS_HELPERS ++ COUNTED_STORE);
+                try kernel_src.codebookKernelWith(&rows_counted_kernels[1][arm], "sushi_exl3_rows_thru_counted_rms", &ins, &ROWS_COUNTED_OUTS, ROWS_THRU_COUNTED_RMS_SOURCE, ROWS_HELPERS ++ COUNTED_STORE);
             return applyCountedRows(s, kernel, &.{ x, trellis, suh, svh, n.w, n.eps }, cfg);
         },
     }
+}
+
+/// `launchRows` of a through or BF16 `.stored` launch (`countedFits`) whose finish rides it: the k-split partials leave
+/// by device atomics and each output block's last threadgroup to count in finishes it, so the rows `[rows, out]` (f32,
+/// or bf16 when `stored`) are the bytes of the launch and its finish (and, `normed`, its rms norm) in one dispatch.
+/// Null, with nothing launched, where the stream has no page.
+pub fn launchRowsCounted(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, c: Counted) !?mlx.mlx_array {
+    return launchRowsCountedBounded(s, x, trellis, suh, svh, l, g, @splat(l.out_dim), c);
 }
 
 /// A gate bank `a` and an up bank `b` of one shape over the same f32 rows `x` in one counted launch (`pairFits`, `l`
@@ -1326,16 +1547,19 @@ pub fn launchRowsPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: [3]mlx.mlx_array, 
     const rk = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 2, .n = l.n, .out_dt = l.out_dt, .bounds = @splat(l.out_dim), .geom = g, .thru = true };
     const cfg = try countedCfg(.{ .rows = rk, .kind = .pair }, lp, g, .float32);
     const ins = ROWS_INS ++ [_][*:0]const u8{ "trellis2", "suh2", "svh2" };
-    const nax: usize = @intFromBool(g.nax);
+    const arm = countedArm(g);
     const kernel = if (g.nax)
-        try kernel_src.codebookKernelWith(&rows_counted_kernels[2][nax], "sushi_exl3_rows_nax_thru_counted_pair", &ins, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_PAIR_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE)
+        try kernel_src.codebookKernelWith(&rows_counted_kernels[2][arm], "sushi_exl3_rows_nax_thru_counted_pair", &ins, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_PAIR_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE)
+    else if (g.smat)
+        try kernel_src.codebookKernelWith(&rows_counted_kernels[2][arm], "sushi_exl3_rows_smat_thru_counted_pair", &ins, &ROWS_COUNTED_OUTS, ROWS_SMAT_THRU_COUNTED_PAIR_SOURCE, ROWS_SMAT_FRAGS ++ COUNTED_STORE)
     else
-        try kernel_src.codebookKernelWith(&rows_counted_kernels[2][nax], "sushi_exl3_rows_thru_counted_pair", &ins, &ROWS_COUNTED_OUTS, ROWS_THRU_COUNTED_PAIR_SOURCE, ROWS_HELPERS ++ COUNTED_STORE);
+        try kernel_src.codebookKernelWith(&rows_counted_kernels[2][arm], "sushi_exl3_rows_thru_counted_pair", &ins, &ROWS_COUNTED_OUTS, ROWS_THRU_COUNTED_PAIR_SOURCE, ROWS_HELPERS ++ COUNTED_STORE);
     return applyCountedRows(s, kernel, &.{ x, a[0], a[1], a[2], b[0], b[1], b[2] }, cfg);
 }
 
 pub fn rowsKernel(g: RowsGeom) !mlx.mlx_fast_metal_kernel {
     if (g.nax) return kernel_src.codebookKernelWith(&rows_nax_kernel, "sushi_exl3_rows_nax", &ROWS_INS, &.{"y"}, ROWS_NAX_SOURCE, ROWS_NAX_FRAGS);
+    if (g.smat) return kernel_src.codebookKernelWith(&rows_smat_kernel, "sushi_exl3_rows_smat", &ROWS_INS, &.{"y"}, ROWS_SMAT_SOURCE, ROWS_SMAT_FRAGS);
     return kernel_src.codebookKernelWith(&rows_kernel, "sushi_exl3_rows", &ROWS_INS, &.{"y"}, ROWS_SOURCE, ROWS_HELPERS);
 }
 
@@ -1353,11 +1577,18 @@ fn rowsChunk(in_dim: c_int, rows: c_int, nsplit: c_int) c_int {
 /// A bench arm: null follows the mode, a value forces the NAX arm on or off at every width.
 pub var nax_force: ?bool = null;
 
-/// A bench arm: forces the NAX arm's `kph` and `nsplit` at every shape.
+/// A bench/test arm: null follows policy, false forces scalar SIMD (`ROWS_SOURCE`), true forces `ROWS_SMAT` when off-NAX.
+pub var smat_force: ?bool = null;
+
+/// A bench arm: forces the NAX (or SMAT) arm's `kph` and `nsplit` at every shape.
 pub var nax_geom_force: ?NaxSplit = null;
 
 pub fn rowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, mode: Mode) RowsGeom {
-    return policy.rowsGeometry(in_dim, out_dim, rows, groups, n, mode, device.current(), nax_force, nax_geom_force, .{ .gemm_nax_failed = kernels.gemm_nax_failed });
+    return policy.rowsGeometry(in_dim, out_dim, rows, groups, n, mode, device.current(), nax_force, nax_geom_force, .{ .gemm_nax_failed = kernels.gemm_nax_failed, .smat_force = smat_force });
+}
+
+pub fn rowsGeometryArm(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, nax: bool, smat: bool) RowsGeom {
+    return policy.rowsGeometryArm(in_dim, out_dim, rows, groups, n, nax, smat, device.current(), nax_geom_force);
 }
 
 fn rowsGeometryFor(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_int, nax: bool) RowsGeom {
@@ -1459,6 +1690,14 @@ fn projectRowsChunked(
     return y;
 }
 
+/// Attempts a single-dispatch counted BF16 `.stored` launch for `1..COUNTED_ROWS_MAX` rows when the stream
+/// holds a counter page and `dyn_rows` is off; returns null (launching nothing) otherwise.
+pub fn tryCountedBf16(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int) !?mlx.mlx_array {
+    if (dyn_rows or l.thru or l.groups != 1 or l.out_dt != .bfloat16 or l.rows < 1 or l.rows > COUNTED_ROWS_MAX) return null;
+    if (!countedFits(s, l, g, .stored)) return null;
+    return launchRowsCountedBounded(s, x, trellis, suh, svh, l, g, bounds, .stored);
+}
+
 /// `y[r] = svh * H128(W . H128(suh * x[r]))` for every row of `x` (`[rows, in]` f16, bf16 or f32, rows 1 to `rowsMax(mode)`), over one
 /// trellis `[in/16, out/16, n]` (or a one-matrix bank), its `suh [in]` and `svh [out]`: `projectIndexed`'s
 /// numbers, each weight decoded once for all rows. Returns `[rows, out]` in x's dtype, rounded once from the f32 sum. A bank `[G, in/16, out/16, n]` takes
@@ -1475,8 +1714,18 @@ pub fn projectRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, 
         return projectRowsI8(s, x, trellis, suh, svh, null);
     }
     const g = rowsGeometry(xs[1], out, rows, groups, ts[ts.len - 1], mode);
-    const chunk_cap: c_int = if (g.nax) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX;
-    if (rows <= chunk_cap or rows > rowsMax(mode)) return projectRowsThru(s, x, trellis, suh, svh, g, null, mode.thru_bf16);
+    const chunk_cap = geomRowsMax(g);
+    if (rows <= chunk_cap or rows > rowsMax(mode)) {
+        if (!mode.thru_bf16 and groups == 1 and rows <= COUNTED_ROWS_MAX and ts.len <= 4 and
+            mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(trellis) == .uint16 and
+            @rem(xs[1], 128) == 0 and ts[ts.len - 3] * 16 == xs[1] and @rem(out, 128) == 0)
+        {
+            const rate = try kernels.packedRate(ts[ts.len - 1]);
+            const l: RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = rate.n, .out_dt = .bfloat16 };
+            if (try tryCountedBf16(s, x, trellis, suh, svh, l, g, @splat(out))) |y| return y;
+        }
+        return projectRowsThru(s, x, trellis, suh, svh, g, null, mode.thru_bf16);
+    }
     return projectRowsChunked(s, x, trellis, suh, svh, groups, rows, xs[1], out, ts[ts.len - 1], chunk_cap, mode);
 }
 
@@ -1506,9 +1755,15 @@ pub fn projectRowsSegmented(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
     if (mlx.mlx_array_size(suh) != segs * @as(usize, @intCast(xs[1]))) return error.BadExl3Shape;
     const rows = xs[0];
     const g = rowsGeometry(xs[1], out, rows, 1, ts[3], mode);
-    const chunk_cap: c_int = if (g.nax) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX;
+    const chunk_cap = geomRowsMax(g);
     if (rows <= chunk_cap or rows > rowsMax(mode)) {
-        const y = try projectRowsWith(s, x, trellis, suh, svh, g, try rowsKernel(g), bounds);
+        const y = if (!mode.thru_bf16 and rows <= COUNTED_ROWS_MAX and
+            mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(trellis) == .uint16 and
+            @rem(xs[1], 128) == 0 and ts[1] * 16 == xs[1] and @rem(out, 128) == 0)
+            (try tryCountedBf16(s, x, trellis, suh, svh, .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = .bfloat16 }, g, bounds)) orelse
+                try projectRowsWith(s, x, trellis, suh, svh, g, try rowsKernel(g), bounds)
+        else
+            try projectRowsWith(s, x, trellis, suh, svh, g, try rowsKernel(g), bounds);
         defer _ = mlx.mlx_array_free(y);
         var flat = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(flat);
@@ -1589,7 +1844,7 @@ fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array
     const rows = @divExact(xs[0], groups);
     const in_dim = xs[1];
     const out_tiles = ts[ts.len - 2];
-    if (rows < 1 or rows > (if (g.nax) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX) or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
+    if (rows < 1 or rows > geomRowsMax(g) or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
     switch (mlx.mlx_array_dtype(x)) {
         .float16, .bfloat16, .float32 => {},
         else => return error.BadExl3Shape,
@@ -1657,7 +1912,7 @@ fn buildRowsCfg(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, pend: Pending, tmp
 pub fn launchRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int, pin: ?PinnedCfg) !mlx.mlx_array {
     const fold = rowsFolds(g);
     const bounds = seg_bounds orelse @as([3]c_int, @splat(l.out_dim));
-    if (dyn_rows and g.nax and !l.thru) return launchRowsDyn(s, x, trellis, suh, svh, l, g, bounds);
+    if (dyn_rows and (g.nax or g.smat) and !l.thru) return launchRowsDyn(s, x, trellis, suh, svh, l, g, bounds);
     const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
     const cfg = if (pin) |p| p.cfg else rows_cfgs.get(key) orelse blk: {
         const c = try buildRowsCfg(l, g, bounds, .{}, null);
@@ -2730,10 +2985,13 @@ const ROWS_ROW_MUTANT = .{ "x + (size_t)r * uint(IDIM) + k;", "x + (size_t)((r +
 
 var rows_mutant_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
+var rows_smat_mutant_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+
 var rows_nax_mutant_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
 fn rowsMutantKernel(g: RowsGeom) !mlx.mlx_fast_metal_kernel {
     if (g.nax) return kernel_src.codebookKernelWith(&rows_nax_mutant_kernel, "sushi_exl3_rows_nax_row_mutant", &ROWS_INS, &.{"y"}, src_f16.metalReplaceFound(ROWS_NAX_SOURCE, ROWS_ROW_MUTANT[0], ROWS_ROW_MUTANT[1]), ROWS_NAX_FRAGS);
+    if (g.smat) return kernel_src.codebookKernelWith(&rows_smat_mutant_kernel, "sushi_exl3_rows_smat_row_mutant", &ROWS_INS, &.{"y"}, src_f16.metalReplaceFound(ROWS_SMAT_SOURCE, ROWS_ROW_MUTANT[0], ROWS_ROW_MUTANT[1]), ROWS_SMAT_FRAGS);
     return kernel_src.codebookKernelWith(&rows_mutant_kernel, "sushi_exl3_rows_row_mutant", &ROWS_INS, &.{"y"}, src_f16.metalReplaceFound(ROWS_SOURCE, ROWS_ROW_MUTANT[0], ROWS_ROW_MUTANT[1]), ROWS_HELPERS);
 }
 
@@ -3512,7 +3770,7 @@ test "exl3 multi-row mode: exact puts every width but the lm_head's on the NAX a
     try std.testing.expect(!rowsGeometry(2560, 12288, 1, 1, 64, .{}).nax);
     try std.testing.expectEqual(nax, rowsGeometry(2560, 12288, 2, 1, 64, .{}).nax);
     try std.testing.expectEqual(PROJECT_ROWS_MAX, rowsMax(.{ .wide = true }));
-    try std.testing.expectEqual(if (nax) NAX_ROWS_MAX else PROJECT_ROWS_MAX, rowsMax(.{ .exact = true, .wide = true }));
+    try std.testing.expectEqual(if (nax) NAX_ROWS_MAX else ROWS_SMAT_MAX, rowsMax(.{ .exact = true, .wide = true }));
     try std.testing.expectEqual(nax, rowsGeometry(2560, 12288, 1, 1, 64, .{ .exact = true }).nax);
     try std.testing.expect(!rowsGeometry(5120, 129280, 1, 1, 64, .{ .exact = true }).nax);
     try std.testing.expectEqual(PROJECT_ROWS_MAX, rowsMax(.{ .exact = true }));
@@ -4448,5 +4706,203 @@ test "exl3 projectRows i8_row32: routes 17..32 rows through projectRowsI8 across
         defer _ = mlx.mlx_array_free(y_v);
         try mlx.check(mlx.mlx_array_eval(y_v));
         try t.expectEqualSlices(c_int, &.{ rows_v, out_d }, mlx.getShape(y_v));
+    }
+}
+
+test "exl3 project_rows: countedFits BF16 + SB1..SB3 eliminates rows_finish and matches launchRows bit-for-bit on NAX and SIMD" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const prev_dec = kernels.activeDecode();
+    defer kernels.setDecodeParams(prev_dec);
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    try dec.requireTable();
+    kernels.setDecodeParams(dec);
+
+    // 1. Predicate checks: admits BF16 .stored at rows=1..3, groups=1; rejects groups>1, tgrp>4, pair1, rows>PROJECT_ROWS_MAX.
+    const g_smat: RowsGeom = .{ .tgrp = 4, .kph = 1, .nsplit = 5, .chunk = 512, .smat = true };
+    const l_bf: RowsLaunch = .{ .in_dim = 2560, .out_dim = 16384, .rows = 3, .groups = 1, .n = 80, .out_dt = .bfloat16, .thru = false };
+    try t.expect(countedFits(es, l_bf, g_smat, .stored));
+    try t.expect(!countedFits(es, l_bf, g_smat, .thru));
+    var bad_l = l_bf;
+    bad_l.groups = 2;
+    try t.expect(!countedFits(es, bad_l, g_smat, .stored));
+    bad_l = l_bf;
+    bad_l.out_dt = .float16;
+    try t.expect(!countedFits(es, bad_l, g_smat, .stored));
+    bad_l = l_bf;
+    bad_l.rows = PROJECT_ROWS_MAX + 1;
+    try t.expect(!countedFits(es, bad_l, g_smat, .stored));
+    var bad_g = g_smat;
+    bad_g.tgrp = 8;
+    try t.expect(!countedFits(es, l_bf, bad_g, .stored));
+    kernels.setDecodeParams(.{ .codebook = .pair1, .window = .w16 });
+    try t.expect(!countedFits(es, l_bf, g_smat, .stored));
+    kernels.setDecodeParams(dec);
+
+    // 2. Bit-exact BF16 parity + dispatch drop across unsegmented and SB1..SB3 segmented shapes on both SIMD and NAX.
+    const Case = struct { in: usize, out: usize, n: u32, segs: usize, bounds: [3]c_int };
+    const cases = [_]Case{
+        .{ .in = 640, .out = 2560, .n = 80, .segs = 1, .bounds = .{ 2560, 2560, 2560 } },
+        .{ .in = 2560, .out = 16384, .n = 80, .segs = 2, .bounds = .{ 10240, 16384, 16384 } },
+        .{ .in = 2560, .out = 13312, .n = 80, .segs = 3, .bounds = .{ 12288, 12800, 13312 } },
+        .{ .in = 2048, .out = 9216, .n = 80, .segs = 3, .bounds = .{ 4096, 8192, 9216 } },
+    };
+    const arms: []const bool = if (kernels.gemmNaxOn()) &.{ false, true } else &.{false};
+    for (arms) |want_nax| {
+        const dev_scope = device.forceMatrix(want_nax);
+        defer dev_scope.end();
+        for (cases, 0..) |c, ci| {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var prng = std.Random.DefaultPrng.init(0xbc10 + ci + @as(u64, @intFromBool(want_nax)) * 100);
+            const rnd = prng.random();
+            const tr_h = try a.alloc(u16, (c.in / 16) * (c.out / 16) * c.n);
+            rnd.bytes(std.mem.sliceAsBytes(tr_h));
+            const su_h = try a.alloc(u16, c.segs * c.in);
+            const sv_h = try a.alloc(u16, c.out);
+            for ([2][]u16{ su_h, sv_h }) |v| for (v) |*e| {
+                const mag = std.math.exp2(rnd.float(f32) * 4 - 2);
+                e.* = exl3.f32ToF16Bits(if (rnd.boolean()) mag else -mag);
+            };
+            const tr = try host_side.made(mlx.mlx_array_new_data(tr_h.ptr, &.{ 1, @divExact(@as(c_int, @intCast(c.in)), 16), @divExact(@as(c_int, @intCast(c.out)), 16), @intCast(c.n) }, 4, .uint16));
+            defer _ = mlx.mlx_array_free(tr);
+            const suh = try host_side.made(mlx.mlx_array_new_data(su_h.ptr, &.{ @intCast(c.segs), @intCast(c.in) }, 2, .float16));
+            defer _ = mlx.mlx_array_free(suh);
+            const svh = try host_side.made(mlx.mlx_array_new_data(sv_h.ptr, &.{ 1, @intCast(c.out) }, 2, .float16));
+            defer _ = mlx.mlx_array_free(svh);
+
+            for ([_]c_int{ 1, 2, 3, 4 }) |rows| {
+                const x_h = try a.alloc(u16, @as(usize, @intCast(rows)) * c.in);
+                for (x_h) |*v| v.* = bf16FromF32(rnd.float(f32) * 2 - 1);
+                const x = try host_side.made(mlx.mlx_array_new_data(x_h.ptr, &.{ rows, @intCast(c.in) }, 2, .bfloat16));
+                defer _ = mlx.mlx_array_free(x);
+                const g = rowsGeometry(@intCast(c.in), @intCast(c.out), rows, 1, @intCast(c.n), .{ .exact = true, .wide = true });
+                const l: RowsLaunch = .{ .in_dim = @intCast(c.in), .out_dim = @intCast(c.out), .rows = rows, .groups = 1, .n = c.n, .out_dt = .bfloat16 };
+
+                const b_arg: ?[3]c_int = if (c.segs > 1) c.bounds else null;
+                const d0 = kernels.fusedDispatchCount();
+                const ref = try launchRows(es, x, tr, suh, svh, l, g, try rowsKernel(g), b_arg, null);
+                defer _ = mlx.mlx_array_free(ref);
+                const d_ref = kernels.fusedDispatchCount() - d0;
+                try t.expectEqual(@as(u32, 2), d_ref);
+
+                const d1 = kernels.fusedDispatchCount();
+                const got = if (c.segs > 1)
+                    try projectRowsSegmented(es, x, tr, suh, svh, c.bounds, .{ .exact = true, .wide = true })
+                else
+                    try projectRows(es, x, tr, suh, svh, .{ .exact = true, .wide = true });
+                defer _ = mlx.mlx_array_free(got);
+                const d_got = kernels.fusedDispatchCount() - d1;
+                if (rows <= COUNTED_ROWS_MAX) {
+                    try t.expectEqual(@as(u32, 0), d_got);
+                } else {
+                    try t.expectEqual(@as(u32, 2), d_got);
+                }
+
+                const ev = mlx.mlx_vector_array_new_data(&.{ ref, got }, 2);
+                defer _ = mlx.mlx_vector_array_free(ev);
+                try mlx.check(mlx.mlx_eval(ev));
+                const n_elem = @as(usize, @intCast(rows)) * c.out;
+                const r_ptr = mlx.mlx_array_data_bfloat16(ref) orelse return error.Unreadable;
+                const g_ptr = mlx.mlx_array_data_bfloat16(got) orelse return error.Unreadable;
+                try t.expectEqualSlices(u16, r_ptr[0..n_elem], g_ptr[0..n_elem]);
+            }
+        }
+    }
+}
+
+test "exl3 project_rows: ROWS_SMAT rows=1..16 holds <1e-2 F32 parity and 1-vs-N bit identity across 2560/2048 trunk shapes and N=80" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const simd_scope = device.forceMatrix(false);
+    defer simd_scope.end();
+
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const prev_dec = kernels.activeDecode();
+    defer kernels.setDecodeParams(prev_dec);
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    try dec.requireTable();
+    kernels.setDecodeParams(dec);
+
+    // 1. 1-vs-N bit identity across rows 1..16 (static + dyn_rows) on 2560/2048 trunk shapes at N=80 (k=5) and N=96 (k=6):
+    //    default policy keeps 1..8 on scalar SIMD and auto-engages ROWS_SMAT at 9..16 (and 1..16 on shared-expert shapes);
+    //    `smat_force = true` exercises ROWS_SMAT across the entire 1..16 range.
+    const smat_rows = [_]usize{ 2, 4, 8, 9, 16 };
+    const smat_dyn = [_]usize{ 1, 4, 8, 9, 16 };
+    // Auto-engaged shared-expert shape (`640 -> 2560`) holds 1-vs-16 bit identity without `smat_force`.
+    try t.expect(rowsGeometry(640, 2560, 1, 1, 80, .{ .exact = true, .wide = true }).smat);
+    try t.expect(!rowsGeometry(2560, 16384, 8, 1, 80, .{ .exact = true, .wide = true }).smat);
+    try t.expect(rowsGeometry(2560, 16384, 9, 1, 80, .{ .exact = true, .wide = true }).smat);
+    try checkFlashNextParity(t.allocator, es, 640, 2560, 80, .bfloat16, null, 1, 0xa300, &smat_rows, &smat_dyn);
+    {
+        smat_force = true;
+        defer smat_force = null;
+        try checkFlashNextParity(t.allocator, es, 2560, 16384, 80, .bfloat16, .{ 10240, 16384, 16384 }, 2, 0xa301, &smat_rows, &smat_dyn);
+        try checkFlashNextParity(t.allocator, es, 6144, 2560, 80, .bfloat16, null, 1, 0xa302, &smat_rows, &smat_dyn);
+        try checkFlashNextParity(t.allocator, es, 2560, 13312, 80, .bfloat16, .{ 12288, 12800, 13312 }, 3, 0xa303, &smat_rows, &.{});
+        try checkFlashNextParity(t.allocator, es, 2048, 9216, 80, .bfloat16, .{ 4096, 8192, 9216 }, 3, 0xa304, &smat_rows, &smat_dyn);
+        try checkFlashNextParity(t.allocator, es, 4096, 2048, 80, .bfloat16, null, 1, 0xa305, &smat_rows, &.{});
+        try checkFlashNextParity(t.allocator, es, 2048, 12288, 96, .bfloat16, null, 1, 0xa306, &smat_rows, &.{});
+        nax_geom_force = .{ .kph = 1, .nsplit = 1 };
+        defer nax_geom_force = null;
+        try checkFlashNextParity(t.allocator, es, 2560, 256, 80, .bfloat16, null, 1, 0xa307, &smat_rows, &smat_dyn);
+    }
+
+    // 2. F32 numerical parity (<1e-2 max abs diff vs scalar SIMD F32 reference) across rates N in {32, 48, 64, 80, 96} and rows 1..16.
+    const exact_wide: Mode = .{ .exact = true, .wide = true };
+    for ([_]u32{ 32, 48, 64, 80, 96 }, 0..) |n, ni| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const in_d: usize = 512;
+        const out_d: usize = 512;
+        const rig = try RowsRig.init(a, 0xa400 + ni, in_d, out_d, 1, n);
+        const up = try RowsRig.Uploaded.init(rig);
+        defer up.deinit();
+
+        for ([_]usize{ 1, 4, 8, 9, 16 }) |rows| {
+            const x16 = try host_side.made(mlx.mlx_array_new_data(rig.xh.ptr, &.{ @intCast(rows), @intCast(in_d) }, 2, .float16));
+            defer _ = mlx.mlx_array_free(x16);
+            var xf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xf);
+            try mlx.check(mlx.mlx_astype(&xf, x16, .float32, es));
+
+            smat_force = if (rows > PROJECT_ROWS_MAX) null else true;
+            const y_smat = try projectRows(es, xf, up.tr, up.suh, up.svh, exact_wide);
+            defer _ = mlx.mlx_array_free(y_smat);
+
+            smat_force = false;
+            defer smat_force = null;
+            const y_ref = try projectRows(es, xf, up.tr, up.suh, up.svh, exact_wide);
+            defer _ = mlx.mlx_array_free(y_ref);
+
+            const ev = mlx.mlx_vector_array_new_data(&.{ y_smat, y_ref }, 2);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+            const n_elem = rows * out_d;
+            const got_f = (mlx.mlx_array_data_float32(y_smat) orelse return error.Unreadable)[0..n_elem];
+            const ref_f = (mlx.mlx_array_data_float32(y_ref) orelse return error.Unreadable)[0..n_elem];
+            var max_diff: f32 = 0;
+            for (ref_f, got_f) |rf, gf| {
+                try t.expect(std.math.isFinite(gf));
+                const d = @abs(rf - gf);
+                if (d > max_diff) max_diff = d;
+            }
+            try t.expect(max_diff < 1e-2);
+        }
     }
 }

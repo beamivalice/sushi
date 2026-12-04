@@ -29,10 +29,10 @@ const bf16Trunc = test_support.bf16Trunc;
 const evalToF32 = test_support.evalToF32;
 const qkvExpectBitsEqual = test_support.qkvExpectBitsEqual;
 /// The widest verify block whose rows keep their decode tick's arithmetic: a trellis trunk's linears keep a row's
-/// one-row arm only to `rowsMax` rows, past which they take the sorted GEMM; an affine trunk's, at every width.
+/// one-row arm only to `exactRowsMax` rows (`16` NAX, `8` SIMD); an affine trunk's, at every width.
 pub fn verifyRowsMax(config: *const model.ModelConfig) ?usize {
     if (config.trunk_quant == null) return null;
-    const rows = sushi_exl3.project_rows.rowsMax(.{ .exact = true, .wide = true });
+    const rows = sushi_exl3.project_rows.exactRowsMax();
     return @min(mtp_mod.MAX_DEPTH + 1, @as(usize, @intCast(rows)));
 }
 

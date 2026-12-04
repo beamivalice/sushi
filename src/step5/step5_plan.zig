@@ -809,7 +809,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     if (p.wide_cache.get(rows)) |cached| return cached;
     const t0 = @import("../load_clock.zig").now();
     const span = @min(@as(usize, @import("../prefill_plan.zig").final_span_rows), rows);
-    var widths_buf: [7]usize = undefined;
+    var widths_buf: [8]usize = undefined;
     const widths = plan.cliffs.wideCliffWidths(.{
         .rows = rows,
         .span_lm = span,
@@ -1526,7 +1526,7 @@ pub fn endJoinedGroups(guard: *ArenaHost.NarrowGuard, groups: []const Model.Grou
 
 // ── Plan Envelope Caching ────────────────────────────────────────────────────────────────────────
 
-pub const envelope_arch = "step5";
+pub const envelope_arch = "step5-v2";
 
 pub const EnvelopeKeyInput = struct {
     manifest_key: manifest.Key,

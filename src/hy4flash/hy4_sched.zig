@@ -87,7 +87,7 @@ pub fn sampleJoinedRows(
 /// Maximum concurrent request slots (decoupled from the 32-row grouped DFly2 verify ceiling).
 pub const max_concurrent_slots: usize = @import("hy4_config.zig").max_concurrent_slots;
 
-/// A resident Hy4-Flash Cooler load joins requests up to `hwJoinedRowsMax` (32 on M5 NAX, 8 on SIMD); a streamed
+/// A resident Hy4-Flash Cooler load joins requests up to `hwJoinedRowsMax` (32 on M5 NAX, 16 on SIMD); a streamed
 /// Cooler load joins up to `arch/sched.streamedRowsCap` rows when the expert cache holds working-set headroom for
 /// >= 2 rows per layer, else stays exclusive (1 row).
 pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
@@ -672,16 +672,16 @@ test "hy4 rows: a resident Cooler load declares the shared ops' joined rows, its
     try std.testing.expectEqual(sched.TickClass.none, sched.tickClass(&slot));
 }
 
-test "hy4 rows: without matrix units the joined rows stay 8, the SIMD arm's width, and with them 32 across up to 16 concurrent slots" {
+test "hy4 rows: without matrix units the joined rows reach 16 (SIMD smat arm), and with them 32 across up to 16 concurrent slots" {
     var config = model.ModelConfig{ .model_type = "hy_v4_flash" };
     config.expert_resident = true;
     config.cooler.for_test = true;
     {
         const scope = @import("sushi_exl3").device.forceMatrix(false);
         defer scope.end();
-        try std.testing.expectEqual(@as(usize, 8), @import("hy4_plan.zig").joinedRows(&config));
-        try std.testing.expectEqual(@as(?usize, 8), rowCap(&config));
-        try std.testing.expectEqual(@as(?usize, 8), sched.staticRowCap(&config));
+        try std.testing.expectEqual(@as(usize, 16), @import("hy4_plan.zig").joinedRows(&config));
+        try std.testing.expectEqual(@as(?usize, 16), rowCap(&config));
+        try std.testing.expectEqual(@as(?usize, 16), sched.staticRowCap(&config));
     }
     const scope = @import("sushi_exl3").device.forceMatrix(true);
     defer scope.end();

@@ -42,7 +42,7 @@ pub fn facts(config: *const ModelConfig) sched.Facts {
     };
 }
 
-/// A Cooler load joins up to `hwJoinedRowsMax()` decode rows (32 on M5 NAX, 8 on SIMD), each its solo request's tokens.
+/// A Cooler load joins up to `hwJoinedRowsMax()` decode rows (32 on M5 NAX, 16 on SIMD), each its solo request's tokens.
 pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
     if (!qwen4_config.supportsBatchedRows(config)) return .{ .rows = 1, .why = "this Flash-Next pack has no joined decode rows" };
     return .{ .rows = sched.hwJoinedRowsMax() };
@@ -63,7 +63,7 @@ pub fn sampleJoinedRows(
     return @import("../arch/cooler.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
 }
 
-/// Joined decode row ceiling: 32 on Sushi Cooler (M5 NAX), 16 on legacy MLX, 8 without matrix units.
+/// Joined decode row ceiling: 32 on Sushi Cooler (M5 NAX), 16 on SIMD and legacy MLX.
 pub fn rowCap(config: *const ModelConfig) ?usize {
     if (!qwen4_config.supportsBatchedRows(config)) return null;
     const hw = sched.hwJoinedRowsMax();
@@ -281,7 +281,7 @@ pub fn coldLoadBill(load: sched.ColdLoad) !?u64 {
     };
 }
 
-test "qwen4_sched: Cooler joins up to 32 rows on NAX (8 on SIMD) while legacy MLX stays capped at 16" {
+test "qwen4_sched: Cooler joins up to 32 rows on NAX (16 on SIMD) while legacy MLX stays capped at 16" {
     const exl3 = @import("sushi_exl3");
     const cooler_side = @import("../cooler_side.zig");
     var cooler_cfg = ModelConfig{
@@ -309,10 +309,10 @@ test "qwen4_sched: Cooler joins up to 32 rows on NAX (8 on SIMD) while legacy ML
     {
         const scope = exl3.device.forceMatrix(false);
         defer scope.end();
-        try std.testing.expectEqual(@as(usize, 8), sched.hwJoinedRowsMax());
-        try std.testing.expectEqual(@as(?usize, 8), rowCap(&cooler_cfg));
-        try std.testing.expectEqual(@as(usize, 8), coolerRows(&cooler_cfg).rows);
-        try std.testing.expectEqual(@as(?usize, 8), rowCap(&mlx_cfg));
+        try std.testing.expectEqual(@as(usize, 16), sched.hwJoinedRowsMax());
+        try std.testing.expectEqual(@as(?usize, 16), rowCap(&cooler_cfg));
+        try std.testing.expectEqual(@as(usize, 16), coolerRows(&cooler_cfg).rows);
+        try std.testing.expectEqual(@as(?usize, 16), rowCap(&mlx_cfg));
     }
 }
 

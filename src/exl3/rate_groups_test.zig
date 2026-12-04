@@ -3528,3 +3528,130 @@ test "exl3 rate groups: moeDecodePostSiluClamped stays on SIMD decode at rows=12
     defer _ = mlx.mlx_array_free(cg);
     try t.expectEqualSlices(u8, try bytesOf(s, want, &cw), try bytesOf(s, got, &cg));
 }
+
+test "exl3 root: multi-row shared and gated-shared fold across 1..16 rows and reject scalar-broadcast gate on rows>1" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    defer kernels.setDecodeParams(.mul1);
+
+    const dec: exl3.Decode = .{ .codebook = .mcg, .window = .w15 };
+    const rates = [_][3]u32{ .{ 32, 32, 32 }, .{ 48, 48, 48 } };
+    const experts = [_]u32{ 8, 8 };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var f = try Fixture.init(alloc, s, .{
+        .hidden = 256,
+        .inter = 256,
+        .rates = &rates,
+        .experts = &experts,
+        .rows = 1,
+        .topk = 4,
+        .banks = .{ 0.0126, 1.03, 0.0083, 1.009 },
+        .x_scale = 8,
+        .seed = 0x9600,
+    });
+    defer f.deinit();
+    var prng = std.Random.DefaultPrng.init(0x9601);
+    const rnd = prng.random();
+
+    for ([_]usize{ 1, 4, 8, 16 }) |rows| {
+        try f.redraw(alloc, rows, 8, null, 0x9610 + rows);
+        const xb = try rg.cast(s, f.x, .bfloat16);
+        defer _ = mlx.mlx_array_free(xb);
+        const x3 = try rg.reshaped(s, xb, &.{ 1, @intCast(rows), 256 });
+        defer _ = mlx.mlx_array_free(x3);
+        const inds3 = try rg.reshaped(s, f.slots, &.{ 1, @intCast(rows), 4 });
+        defer _ = mlx.mlx_array_free(inds3);
+        const sc3 = try rg.reshaped(s, f.scores, &.{ 1, @intCast(rows), 4 });
+        defer _ = mlx.mlx_array_free(sc3);
+
+        const sh_h = try alloc.alloc(u16, rows * 256);
+        for (sh_h) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 4.0)) >> 16);
+        const sh3 = try host_side.made(mlx.mlx_array_new_data(sh_h.ptr, &.{ 1, @intCast(rows), 256 }, 3, .bfloat16));
+        defer _ = mlx.mlx_array_free(sh3);
+
+        const g_h = try alloc.alloc(u16, rows);
+        for (g_h) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 6.0)) >> 16);
+        const g3 = try host_side.made(mlx.mlx_array_new_data(g_h.ptr, &.{ 1, @intCast(rows), 1 }, 3, .bfloat16));
+        defer _ = mlx.mlx_array_free(g3);
+
+        // 1. Ragged multi-row ungated + gated shared fold matches separate ops bit-for-bit.
+        const routed_rg = try root.moeRagged(s, x3, &f.rb, inds3, sc3, dec, false, null, null);
+        defer _ = mlx.mlx_array_free(routed_rg);
+        var ref_un = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_un);
+        try mlx.check(mlx.mlx_add(&ref_un, routed_rg, sh3, s));
+        var sig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sig);
+        try mlx.check(mlx.mlx_sigmoid(&sig, g3, s));
+        var gated_sh = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gated_sh);
+        try mlx.check(mlx.mlx_multiply(&gated_sh, sig, sh3, s));
+        var ref_ga = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_ga);
+        try mlx.check(mlx.mlx_add(&ref_ga, routed_rg, gated_sh, s));
+
+        const got_rg_un = try root.moeRagged(s, x3, &f.rb, inds3, sc3, dec, false, sh3, null);
+        defer _ = mlx.mlx_array_free(got_rg_un);
+        const got_rg_ga = try root.moeRagged(s, x3, &f.rb, inds3, sc3, dec, false, sh3, g3);
+        defer _ = mlx.mlx_array_free(got_rg_ga);
+
+        var cw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cw);
+        var cg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cg);
+        try t.expectEqualSlices(u8, try bytesOf(s, ref_un, &cw), try bytesOf(s, got_rg_un, &cg));
+        try t.expectEqualSlices(u8, try bytesOf(s, ref_ga, &cw), try bytesOf(s, got_rg_ga, &cg));
+
+        // 2. Uniform-bank `moeWithShared` / `moeWithGatedShared` multi-row fold (bank 0, experts 0..7).
+        const bank0 = f.banks[0];
+        var mask_slots = try alloc.alloc(u32, rows * 4);
+        for (0..rows) |r| for (0..4) |k| {
+            mask_slots[r * 4 + k] = @intCast((r + k) % 8);
+        };
+        const u_inds = try host_side.made(mlx.mlx_array_new_data(mask_slots.ptr, &.{ 1, @intCast(rows), 4 }, 3, .uint32));
+        defer _ = mlx.mlx_array_free(u_inds);
+        const routed_u = try root.moe(s, x3, bank0, u_inds, sc3, dec, false);
+        defer _ = mlx.mlx_array_free(routed_u);
+        var ref_u_un = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_u_un);
+        try mlx.check(mlx.mlx_add(&ref_u_un, routed_u, sh3, s));
+        var ref_u_ga = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_u_ga);
+        try mlx.check(mlx.mlx_add(&ref_u_ga, routed_u, gated_sh, s));
+
+        const got_u_un = try root.moeWithShared(s, x3, bank0, u_inds, sc3, dec, false, sh3);
+        defer _ = mlx.mlx_array_free(got_u_un);
+        const got_u_ga = try root.moeWithGatedShared(s, x3, bank0, u_inds, sc3, dec, false, sh3, g3);
+        defer _ = mlx.mlx_array_free(got_u_ga);
+        try t.expectEqualSlices(u8, try bytesOf(s, ref_u_un, &cw), try bytesOf(s, got_u_un, &cg));
+        try t.expectEqualSlices(u8, try bytesOf(s, ref_u_ga, &cw), try bytesOf(s, got_u_ga, &cg));
+
+        // 3. Negative control: scalar `[1]` broadcast gate on `rows > 1` must decline folding and match broadcast reference.
+        if (rows == 4) {
+            const g_scalar = try host_side.made(mlx.mlx_array_new_data(g_h[0..1].ptr, &.{1}, 1, .bfloat16));
+            defer _ = mlx.mlx_array_free(g_scalar);
+            var sig_s = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sig_s);
+            try mlx.check(mlx.mlx_sigmoid(&sig_s, g_scalar, s));
+            var gsh_s = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gsh_s);
+            try mlx.check(mlx.mlx_multiply(&gsh_s, sig_s, sh3, s));
+            var ref_rg_s = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref_rg_s);
+            try mlx.check(mlx.mlx_add(&ref_rg_s, routed_rg, gsh_s, s));
+            var ref_u_s = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref_u_s);
+            try mlx.check(mlx.mlx_add(&ref_u_s, routed_u, gsh_s, s));
+
+            const got_rg_s = try root.moeRagged(s, x3, &f.rb, inds3, sc3, dec, false, sh3, g_scalar);
+            defer _ = mlx.mlx_array_free(got_rg_s);
+            const got_u_s = try root.moeWithGatedShared(s, x3, bank0, u_inds, sc3, dec, false, sh3, g_scalar);
+            defer _ = mlx.mlx_array_free(got_u_s);
+            try t.expectEqualSlices(u8, try bytesOf(s, ref_rg_s, &cw), try bytesOf(s, got_rg_s, &cg));
+            try t.expectEqualSlices(u8, try bytesOf(s, ref_u_s, &cw), try bytesOf(s, got_u_s, &cg));
+        }
+    }
+}

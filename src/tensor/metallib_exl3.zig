@@ -543,14 +543,22 @@ fn resolveFoldGatedOrRg(
     const a_len = parseCbWinPrefix(rest, &a_meta) orelse return false;
     rest = rest[a_len..];
 
-    // Optional `_tr_<scb>_w<sw>_n<ngu>_<ndn>[_t<sd>]` at the end
+    // Optional `_tr_simd_<scb>_w<sw>_n<ngu>_<ndn>[_t<sd>]` or `_tr_<scb>_w<sw>_n<ngu>_<ndn>[_t<sd>]` at the end
     var has_tr = false;
+    var tr_simd = false;
     var b_meta: CodecMeta = .{};
     var b_n: u32 = 0;
-    if (std.mem.indexOf(u8, rest, "_tr_")) |tr_idx| {
+    const tr_match: ?struct { idx: usize, skip: usize, simd: bool } = if (std.mem.indexOf(u8, rest, "_tr_simd_")) |idx|
+        .{ .idx = idx, .skip = "_tr_simd_".len, .simd = true }
+    else if (std.mem.indexOf(u8, rest, "_tr_")) |idx|
+        .{ .idx = idx, .skip = "_tr_".len, .simd = false }
+    else
+        null;
+    if (tr_match) |tm| {
         has_tr = true;
-        var tr_s = rest[tr_idx + 4 ..];
-        rest = rest[0..tr_idx];
+        tr_simd = tm.simd;
+        var tr_s = rest[tm.idx + tm.skip ..];
+        rest = rest[0..tm.idx];
         const bu1 = std.mem.indexOfScalar(u8, tr_s, '_') orelse return false;
         b_meta.cb = parseCbName(tr_s[0..bu1]) orelse return false;
         if (bu1 + 2 >= tr_s.len or tr_s[bu1 + 1] != 'w') return false;
@@ -623,25 +631,27 @@ fn resolveFoldGatedOrRg(
 
     var spec_buf: [128]u8 = undefined;
     if (has_tr) {
-        // Verify shared_trellis fixed NAX geometry (`S_TGRP=4, S_KPH=1, S_UNR=2, S_GROUPS=1, S_FOLD=0, 1<=S_ROWS<=16, PREP_F=4096h`) and admitted rate.
+        // Verify shared_trellis fixed geometry (`S_TGRP=4, S_KPH=1, S_GROUPS=1, S_FOLD=0, 1<=S_ROWS<=16, PREP_F=4096h`) and admitted rate.
         const s_rows = common.findIntTarg(targs, "S_ROWS") orelse return false;
         if (s_rows < 1 or s_rows > 16) return false;
-        if (common.findIntTarg(targs, "S_TGRP") != 4 or common.findIntTarg(targs, "S_KPH") != 1 or common.findIntTarg(targs, "S_UNR") != 2) return false;
+        if (common.findIntTarg(targs, "S_TGRP") != 4 or common.findIntTarg(targs, "S_KPH") != 1) return false;
+        if (!tr_simd and common.findIntTarg(targs, "S_UNR") != 2) return false;
         if (common.findIntTarg(targs, "S_GROUPS") != 1 or common.findIntTarg(targs, "S_FOLD") != 0) return false;
         const s_idim = common.findIntTarg(targs, "S_IDIM") orelse return false;
         const s_nsplit = common.findIntTarg(targs, "S_NSPLIT") orelse return false;
         if (s_idim <= 0 or s_nsplit <= 0 or @rem(@as(i64, s_idim), @as(i64, s_nsplit) * 32) != 0) return false;
         const s_chunk = common.findIntTarg(targs, "S_CHUNK") orelse return false;
-        if (s_chunk <= 0 or @as(i64, s_rows) * @as(i64, s_chunk) > common.tg_caps.rows_prep_halves) return false;
+        if (s_chunk <= 0 or @rem(s_chunk, 32) != 0 or @as(i64, s_rows) * @as(i64, s_chunk) > common.tg_caps.rows_prep_halves) return false;
         if (!common.admittedSingleRate(b_meta.cb, b_n)) return false;
         if (common.findIntTarg(targs, "S_NHW") != @as(i32, @intCast(b_n))) return false;
-        const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}_tr_{s}", .{
+        const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}{s}_{s}", .{
             prefix,
             @tagName(kind),
             if (with_logit) "_logit" else "",
+            if (tr_simd) "_tr_simd" else "_tr",
             if (a_meta.cb == .pair1) "ap1" else "asc",
         }) catch return false;
-        if (!custom.resolveSpecs(&rg.fz_nax_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
+        if (!custom.resolveSpecs(if (tr_simd) &rg.fz_simd_specs else &rg.fz_nax_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
         if (!appendSecondaryCodec(out, b_meta, b_n)) return false;
     } else {
         const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}_{s}", .{
@@ -701,12 +711,13 @@ fn resolveSingleRate(
     var spec_buf: [128]u8 = undefined;
     const spec_name = std.fmt.bufPrint(&spec_buf, "{s}_{s}", .{ parsed.base, if (parsed.meta.cb == .pair1) "pair1" else "scalar" }) catch return false;
 
-    // For `project_rows` SIMD/NAX, synthesize the `ROW_CAP` CT param from runtime `ROWS` / `TGRP` / `KPH`.
+    // For `project_rows` SIMD/SMAT/NAX, synthesize the `ROW_CAP` CT param from runtime `ROWS` / `TGRP` / `KPH`.
     var aug_targs: [64]RuntimeTarg = undefined;
     var active_targs: []const RuntimeTarg = targs;
     const is_rows_nax = std.mem.startsWith(u8, parsed.base, "sushi_exl3_rows_nax");
-    const is_rows_simd = !is_rows_nax and std.mem.startsWith(u8, parsed.base, "sushi_exl3_rows") and !std.mem.startsWith(u8, parsed.base, "sushi_exl3_rows_finish");
-    if (is_rows_simd or is_rows_nax) {
+    const is_rows_smat = std.mem.startsWith(u8, parsed.base, "sushi_exl3_rows_smat");
+    const is_rows_simd = !is_rows_nax and !is_rows_smat and std.mem.startsWith(u8, parsed.base, "sushi_exl3_rows") and !std.mem.startsWith(u8, parsed.base, "sushi_exl3_rows_finish");
+    if (is_rows_simd or is_rows_smat or is_rows_nax) {
         if (targs.len + 1 > aug_targs.len) return false;
         @memcpy(aug_targs[0..targs.len], targs);
         const rows = common.findIntTarg(targs, "ROWS") orelse return false;
@@ -744,6 +755,18 @@ fn resolveSingleRate(
             if (rows < 1 or rows > 16) return false;
             if (kph == 4 and rows <= 8) break :blk 8;
             break :blk 16;
+        } else if (is_rows_smat) blk: {
+            if (common.findIntTarg(targs, "TGRP") != 4) return false;
+            const idim = common.findIntTarg(targs, "IDIM") orelse return false;
+            const nsplit = common.findIntTarg(targs, "NSPLIT") orelse return false;
+            if (idim <= 0 or nsplit <= 0 or @rem(@as(i64, idim), @as(i64, nsplit) * 32) != 0 or @rem(chunk, 32) != 0) return false;
+            if (std.mem.indexOf(u8, parsed.base, "_counted") != null) {
+                if (rows < 1 or rows > 8) return false;
+                if (rows == 1 and std.mem.indexOf(u8, parsed.base, "_rms") != null) break :blk 1;
+                break :blk if (rows <= 4) 4 else 8;
+            }
+            if (rows < 1 or rows > 16) return false;
+            break :blk if (rows <= 8) 8 else 16;
         } else blk: {
             const tgrp = common.findIntTarg(targs, "TGRP") orelse return false;
             if (rows < 1 or rows > 8) return false;
@@ -759,7 +782,7 @@ fn resolveSingleRate(
 
     const matched = if (is_rows_nax)
         custom.resolveSpecs(&dense.rows_nax_specs, spec_name, inputs, out_dtypes, active_targs, out)
-    else if (is_rows_simd)
+    else if (is_rows_simd or is_rows_smat)
         custom.resolveSpecs(&dense.rows_simd_specs, spec_name, inputs, out_dtypes, active_targs, out)
     else
         custom.resolveSpecs(&dense.gemm_nax_specs, spec_name, inputs, out_dtypes, active_targs, out) or
@@ -931,4 +954,145 @@ test "exl3 one-row NAX: doubled output tiles resolve a different split kernel" {
     try testing.expect(!std.mem.eql(u8, normal.fnName(), wide.fnName()));
     args[1].value.int = 640;
     try testing.expect(!resolve(name, &inputs, out, &args, &wide));
+}
+
+test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD shared_trellis Part-B" {
+    const testing = std.testing;
+    const rows_ins = [_]RuntimeInput{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "trellis", .dtype = .uint16 },
+        .{ .name = "suh", .dtype = .float16 },
+        .{ .name = "svh", .dtype = .float16 },
+    };
+    // 1. sushi_exl3_rows_smat: ROW_CAP=8 for rows 1..8, ROW_CAP=16 for rows 9..16, rejects TGRP != 4.
+    var smat_args = [_]RuntimeTarg{
+        .{ .name = "TGRP", .value = .{ .int = 4 } },
+        .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "KPH", .value = .{ .int = 1 } },
+        .{ .name = "NHW", .value = .{ .int = 80 } },
+        .{ .name = "IDIM", .value = .{ .int = 2560 } },
+        .{ .name = "ODIM", .value = .{ .int = 16384 } },
+        .{ .name = "ROWS", .value = .{ .int = 8 } },
+        .{ .name = "GROUPS", .value = .{ .int = 1 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 5 } },
+        .{ .name = "CHUNK", .value = .{ .int = 512 } },
+        .{ .name = "FOLD", .value = .{ .int = 0 } },
+        .{ .name = "SB1", .value = .{ .int = 10240 } },
+        .{ .name = "SB2", .value = .{ .int = 16384 } },
+        .{ .name = "SB3", .value = .{ .int = 16384 } },
+    };
+    var r8: Resolved = .{};
+    var r16: Resolved = .{};
+    try testing.expect(resolve("sushi_exl3_rows_smat_spec1_w15", &rows_ins, &.{.float32}, &smat_args, &r8));
+    smat_args[6].value.int = 16;
+    smat_args[9].value.int = 256;
+    try testing.expect(resolve("sushi_exl3_rows_smat_spec1_w15", &rows_ins, &.{.float32}, &smat_args, &r16));
+    try testing.expect(!std.mem.eql(u8, r8.fnName(), r16.fnName()));
+    smat_args[0].value.int = 2;
+    try testing.expect(!resolve("sushi_exl3_rows_smat_spec1_w15", &rows_ins, &.{.float32}, &smat_args, &r16));
+
+    // 2. BF16 counted (stored) resolves across all 3 arms (scalar SIMD, smat, NAX), rejects BF16 x -> F32 fin.
+    const cnt_outs_bf = [_]Dtype{ .float32, .bfloat16, .uint32 };
+    const cnt_outs_f32 = [_]Dtype{ .float32, .float32, .uint32 };
+    smat_args[0].value.int = 4;
+    smat_args[6].value.int = 3;
+    smat_args[9].value.int = 512;
+    var r_cnt: Resolved = .{};
+    try testing.expect(resolve("sushi_exl3_rows_smat_thru_counted_spec1_w15", &rows_ins, &cnt_outs_bf, &smat_args, &r_cnt));
+    try testing.expect(!resolve("sushi_exl3_rows_smat_thru_counted_spec1_w15", &rows_ins, &cnt_outs_f32, &smat_args, &r_cnt));
+
+    var nax_cnt_args = [_]RuntimeTarg{
+        .{ .name = "TGRP", .value = .{ .int = 4 } },
+        .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "KPH", .value = .{ .int = 1 } },
+        .{ .name = "UNR", .value = .{ .int = 2 } },
+        .{ .name = "NHW", .value = .{ .int = 80 } },
+        .{ .name = "IDIM", .value = .{ .int = 2560 } },
+        .{ .name = "ODIM", .value = .{ .int = 16384 } },
+        .{ .name = "ROWS", .value = .{ .int = 2 } },
+        .{ .name = "GROUPS", .value = .{ .int = 1 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 5 } },
+        .{ .name = "CHUNK", .value = .{ .int = 512 } },
+        .{ .name = "FOLD", .value = .{ .int = 0 } },
+        .{ .name = "R32", .value = .{ .int = 1 } },
+        .{ .name = "SW", .value = .{ .int = 1 } },
+        .{ .name = "SB1", .value = .{ .int = 10240 } },
+        .{ .name = "SB2", .value = .{ .int = 16384 } },
+        .{ .name = "SB3", .value = .{ .int = 16384 } },
+    };
+    try testing.expect(resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15", &rows_ins, &cnt_outs_bf, &nax_cnt_args, &r_cnt));
+    try testing.expect(!resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15", &rows_ins, &cnt_outs_f32, &nax_cnt_args, &r_cnt));
+
+    var simd_cnt_args = [_]RuntimeTarg{
+        .{ .name = "TGRP", .value = .{ .int = 1 } },
+        .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "KPH", .value = .{ .int = 4 } },
+        .{ .name = "NHW", .value = .{ .int = 80 } },
+        .{ .name = "IDIM", .value = .{ .int = 2560 } },
+        .{ .name = "ODIM", .value = .{ .int = 16384 } },
+        .{ .name = "ROWS", .value = .{ .int = 1 } },
+        .{ .name = "GROUPS", .value = .{ .int = 1 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 5 } },
+        .{ .name = "CHUNK", .value = .{ .int = 512 } },
+        .{ .name = "FOLD", .value = .{ .int = 0 } },
+        .{ .name = "SB1", .value = .{ .int = 10240 } },
+        .{ .name = "SB2", .value = .{ .int = 16384 } },
+        .{ .name = "SB3", .value = .{ .int = 16384 } },
+    };
+    try testing.expect(resolve("sushi_exl3_rows_thru_counted_spec1_w15", &rows_ins, &cnt_outs_bf, &simd_cnt_args, &r_cnt));
+    try testing.expect(!resolve("sushi_exl3_rows_thru_counted_spec1_w15", &rows_ins, &cnt_outs_f32, &simd_cnt_args, &r_cnt));
+
+    // 3. Pure-SIMD shared_trellis Part-B (`_tr_simd_`) resolves distinct non-NAX specs from NAX `_tr_`.
+    const tr_ins = [_]RuntimeInput{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "suhg", .dtype = .float16 },
+        .{ .name = "suhu", .dtype = .float16 },
+        .{ .name = "tg", .dtype = .uint16 },
+        .{ .name = "tu", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "s_x", .dtype = .bfloat16 },
+        .{ .name = "s_trellis", .dtype = .uint16 },
+        .{ .name = "s_suh", .dtype = .float16 },
+        .{ .name = "s_svh", .dtype = .float16 },
+    };
+    const tr_outs = [_]Dtype{ .float16, .float16, .float32 };
+    const tr_args = [_]RuntimeTarg{
+        .{ .name = "NHW", .value = .{ .int = 44 } },
+        .{ .name = "IDIM", .value = .{ .int = 2560 } },
+        .{ .name = "ODIM", .value = .{ .int = 640 } },
+        .{ .name = "NSLOTS", .value = .{ .int = 40 } },
+        .{ .name = "TOPK", .value = .{ .int = 10 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+        .{ .name = "OTPT", .value = .{ .int = 2 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+        .{ .name = "FZ_A_X", .value = .{ .int = 20 } },
+        .{ .name = "FZ_A_Y", .value = .{ .int = 40 } },
+        .{ .name = "FZ_A_Z", .value = .{ .int = 1 } },
+        .{ .name = "FZ_B_X", .value = .{ .int = 10 } },
+        .{ .name = "FZ_B_Y", .value = .{ .int = 20 } },
+        .{ .name = "FZ_B_Z", .value = .{ .int = 1 } },
+        .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+        .{ .name = "S_IDIM", .value = .{ .int = 2560 } },
+        .{ .name = "S_ODIM", .value = .{ .int = 1280 } },
+        .{ .name = "S_ROWS", .value = .{ .int = 4 } },
+        .{ .name = "S_GROUPS", .value = .{ .int = 1 } },
+        .{ .name = "S_TGRP", .value = .{ .int = 4 } },
+        .{ .name = "S_KPH", .value = .{ .int = 1 } },
+        .{ .name = "S_NSPLIT", .value = .{ .int = 20 } },
+        .{ .name = "S_CHUNK", .value = .{ .int = 128 } },
+        .{ .name = "S_FOLD", .value = .{ .int = 0 } },
+        .{ .name = "S_NHW", .value = .{ .int = 80 } },
+        .{ .name = "S_SB1", .value = .{ .int = 640 } },
+        .{ .name = "S_SB2", .value = .{ .int = 1280 } },
+        .{ .name = "S_SB3", .value = .{ .int = 1280 } },
+        .{ .name = "S_UNR", .value = .{ .int = 1 } },
+        .{ .name = "S_R32", .value = .{ .int = 0 } },
+        .{ .name = "S_SW", .value = .{ .int = 0 } },
+    };
+    var r_tr_simd: Resolved = .{};
+    var r_tr_nax: Resolved = .{};
+    try testing.expect(resolve("sushi_gated_fold_pair_mcg_w15_tr_simd_spec1_w15_n80_80", &tr_ins, &tr_outs, &tr_args, &r_tr_simd));
+    try testing.expect(resolve("sushi_gated_fold_pair_mcg_w15_tr_spec1_w15_n80_80", &tr_ins, &tr_outs, &tr_args, &r_tr_nax));
+    try testing.expect(!std.mem.eql(u8, r_tr_simd.fnName(), r_tr_nax.fnName()));
+    try testing.expect(std.mem.indexOf(u8, r_tr_simd.fnName(), "_tr_simd_") != null);
 }

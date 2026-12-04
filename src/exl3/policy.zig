@@ -12,6 +12,8 @@ pub const DECODE_ROWS_MAX: usize = 16;
 pub const PROJECT_ROWS_MAX: c_int = 8;
 /// Maximum rows a single legacy BF16 NAX 16-row MMA tile serves (`ROWS_NAX_SOURCE`).
 pub const ROWS_NAX_BF16_MAX: c_int = 16;
+/// Maximum rows a single SIMD `simdgroup_matrix<half,8,8>` multi-row launch serves (`ROWS_SMAT_SOURCE`).
+pub const ROWS_SMAT_MAX: c_int = ROWS_NAX_BF16_MAX;
 /// Maximum joined decode rows served on NAX hardware (`1..16` BF16 NAX tile, `17..32` INT8 NAX row-32 or 2x16 BF16 fallback).
 pub const NAX_ROWS_MAX: c_int = 32;
 /// Minimum rows for redirecting narrow ragged MoE decode onto the sorted BF16 NAX GEMM arm
@@ -96,6 +98,8 @@ pub const Overrides = struct {
     pair_splits: ?u32 = null,
     /// Disables one-row cooperative GEMV.
     one_row_coop_off: bool = false,
+    /// Test/bench override for the SIMD `simdgroup_matrix<half,8,8>` dense-rows arm (`null` = follow policy).
+    smat_force: ?bool = null,
 };
 
 /// Resolved decode/verify policy for a ragged EXL3 MoE bank.
@@ -180,9 +184,39 @@ pub const RowsGeom = struct {
     nsplit: c_int,
     chunk: c_int,
     nax: bool = false,
+    smat: bool = false,
     unr: c_int = 1,
     r32: bool = false,
     sw: bool = false,
+};
+
+/// Maximum rows a single launch with geometry `g` serves without row chunking.
+pub fn geomRowsMax(g: RowsGeom) c_int {
+    return if (g.nax or g.smat) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX;
+}
+
+/// Shape-keyed SIMD `simdgroup_matrix<half,8,8>` dense-rows tuning entry (`tgrp == 4`, 128 cols/TG).
+/// Shared-expert shapes (`2560 -> 1280`, `640 -> 2560`, `2048 -> 1024`, `512 -> 2048`) stay off this
+/// table so `shared_trellis` always receives `kph == 1` and `nsplit >= 2`.
+pub const SimdTuned = struct {
+    in_dim: c_int,
+    out_dim: c_int,
+    groups: c_int,
+    kph: c_int,
+    nsplit: c_int,
+};
+
+pub const SIMD_TUNED = [_]SimdTuned{
+    // Qwen4-exp (hidden=2560) trunk shapes: kph=1 (128t/TG, zero K-partial barrier, direct store).
+    .{ .in_dim = 2560, .out_dim = 16384, .groups = 1, .kph = 1, .nsplit = 5 },
+    .{ .in_dim = 2560, .out_dim = 13312, .groups = 1, .kph = 1, .nsplit = 5 },
+    .{ .in_dim = 6144, .out_dim = 2560, .groups = 1, .kph = 1, .nsplit = 16 },
+    .{ .in_dim = 2560, .out_dim = 640, .groups = 1, .kph = 1, .nsplit = 20 },
+    .{ .in_dim = 2560, .out_dim = 248320, .groups = 1, .kph = 1, .nsplit = 1 },
+    // Qwen4-MoE (hidden=2048) trunk shapes.
+    .{ .in_dim = 2048, .out_dim = 9216, .groups = 1, .kph = 1, .nsplit = 8 },
+    .{ .in_dim = 4096, .out_dim = 2048, .groups = 1, .kph = 1, .nsplit = 16 },
+    .{ .in_dim = 2048, .out_dim = 12288, .groups = 1, .kph = 1, .nsplit = 4 },
 };
 
 /// Tuned `(kph, nsplit)` pair for the NAX dense-rows arm.
@@ -577,6 +611,17 @@ pub fn isVocabHeadGeometry(in_dim: c_int, out_dim: c_int, groups: c_int) bool {
     return groups == 1 and ((in_dim == 5120 and out_dim == 129280) or (in_dim == 3072 and out_dim == 120832));
 }
 
+/// Qwen4 shared-expert trellis projections (`qwen4_exp` 2560/640 and `qwen4_moe` 2048/512): off-NAX these
+/// stay on `ROWS_SMAT` (`tgrp=4, kph=1`, 128t TG) across `1..16` rows so standalone fallback matches
+/// `shared_trellis` Part-B bit-for-bit.
+pub fn isSharedExpertTrellisGeometry(in_dim: c_int, out_dim: c_int, groups: c_int) bool {
+    return groups == 1 and
+        ((in_dim == 2560 and out_dim == 1280) or
+            (in_dim == 640 and out_dim == 2560) or
+            (in_dim == 2048 and out_dim == 1024) or
+            (in_dim == 512 and out_dim == 2048));
+}
+
 pub fn rowsFolds(g: RowsGeom) bool {
     return g.tgrp == 4 and g.nsplit == 1;
 }
@@ -585,8 +630,15 @@ pub fn rowsChunk(in_dim: c_int, rows: c_int, nsplit: c_int) c_int {
     return @min(@divExact(in_dim, nsplit), @max(128, @divFloor(@divFloor(ROWS_TG_BYTES / 2, rows), 128) * 128));
 }
 
+/// Maximum rows whose dense trellis arithmetic stays bit-identical to a 1-row decode step:
+/// `16` on matrix-unit GPUs (`ROWS_NAX` BF16), `8` on non-NAX SIMD (`ROWS_SOURCE` scalar; `9..16` switch to `ROWS_SMAT`).
+pub fn exactRowsMax(profile: device.Profile, overrides: Overrides) c_int {
+    return if (naxAvailable(profile, overrides)) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX;
+}
+
 pub fn rowsMax(mode: RowsMode, profile: device.Profile, overrides: Overrides) c_int {
-    return if (mode.wide and mode.exact and naxAvailable(profile, overrides)) NAX_ROWS_MAX else PROJECT_ROWS_MAX;
+    if (!mode.wide or !mode.exact) return PROJECT_ROWS_MAX;
+    return if (naxAvailable(profile, overrides)) NAX_ROWS_MAX else ROWS_SMAT_MAX;
 }
 
 fn rowsLaunch(
@@ -596,6 +648,7 @@ fn rowsLaunch(
     groups: c_int,
     n: c_int,
     nax: bool,
+    smat: bool,
     profile: device.Profile,
     geom_force: ?NaxSplit,
 ) RowsGeom {
@@ -616,12 +669,19 @@ fn rowsLaunch(
             return .{ .tgrp = 4, .kph = t.kph, .nsplit = t.nsplit, .chunk = rowsChunk(in_dim, rows, t.nsplit), .nax = true };
         }
     };
-    if (@divExact(out_dim, 128) * groups >= 1024) return .{ .tgrp = 4, .kph = if (nax) 1 else 2, .nsplit = 1, .chunk = rowsChunk(in_dim, rows, 1), .nax = nax };
+    if (smat) if (geom_force) |f| return .{ .tgrp = 4, .kph = f.kph, .nsplit = f.nsplit, .chunk = rowsChunk(in_dim, rows, f.nsplit), .smat = true };
+    if (smat) for (SIMD_TUNED) |t| {
+        if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups) {
+            return .{ .tgrp = 4, .kph = t.kph, .nsplit = t.nsplit, .chunk = rowsChunk(in_dim, rows, t.nsplit), .smat = true };
+        }
+    };
+    if (@divExact(out_dim, 128) * groups >= 1024) return .{ .tgrp = 4, .kph = if (nax or smat) 1 else 2, .nsplit = 1, .chunk = rowsChunk(in_dim, rows, 1), .nax = nax, .smat = smat };
     const blocks = @divExact(in_dim, 128);
-    const tgs = groups * @divExact(out_dim, @as(c_int, if (nax) 128 else 32));
+    const tgs = groups * @divExact(out_dim, @as(c_int, if (nax or smat) 128 else 32));
     var nsplit: c_int = 1;
     while (nsplit < blocks and (@rem(blocks, nsplit) != 0 or @divExact(in_dim, nsplit) > 512 or tgs * nsplit < 320)) nsplit += 1;
     if (nax) return .{ .tgrp = 4, .kph = 1, .nsplit = nsplit, .chunk = rowsChunk(in_dim, rows, nsplit), .nax = true };
+    if (smat) return .{ .tgrp = 4, .kph = 1, .nsplit = nsplit, .chunk = rowsChunk(in_dim, rows, nsplit), .smat = true };
     return .{ .tgrp = if (rows >= 2) 2 else 1, .kph = 4, .nsplit = nsplit, .chunk = rowsChunk(in_dim, rows, nsplit) };
 }
 
@@ -636,7 +696,22 @@ pub fn rowsGeometryFor(
     profile: device.Profile,
     geom_force: ?NaxSplit,
 ) RowsGeom {
-    var g = rowsLaunch(in_dim, out_dim, rows, groups, n, nax, profile, geom_force);
+    return rowsGeometryArm(in_dim, out_dim, rows, groups, n, nax, false, profile, geom_force);
+}
+
+/// Resolves dense multi-row launch geometry for an explicit `(nax, smat)` arm selection.
+pub fn rowsGeometryArm(
+    in_dim: c_int,
+    out_dim: c_int,
+    rows: c_int,
+    groups: c_int,
+    n: c_int,
+    nax: bool,
+    smat: bool,
+    profile: device.Profile,
+    geom_force: ?NaxSplit,
+) RowsGeom {
+    var g = rowsLaunch(in_dim, out_dim, rows, groups, n, nax, smat and !nax, profile, geom_force);
     if (g.nax) {
         g.r32 = true;
         g.sw = true;
@@ -659,8 +734,16 @@ pub fn rowsGeometry(
     geom_force: ?NaxSplit,
     overrides: Overrides,
 ) RowsGeom {
-    const nax = nax_force orelse if (mode.exact) (!isVocabHeadGeometry(in_dim, out_dim, groups) or (mode.lm_head_nax and rows > PROJECT_ROWS_MAX)) else rows >= 2;
-    return rowsGeometryFor(in_dim, out_dim, rows, groups, n, nax and naxAvailable(profile, overrides), profile, geom_force);
+    const nax_want = nax_force orelse if (mode.exact) (!isVocabHeadGeometry(in_dim, out_dim, groups) or (mode.lm_head_nax and rows > PROJECT_ROWS_MAX)) else rows >= 2;
+    const nax = nax_want and naxAvailable(profile, overrides);
+    // Off-NAX: keep scalar `ROWS_SOURCE` at `1..8` rows on trunk/head (1.2-1.7x faster than `simdgroup_matrix`
+    // at `rows=1..4` and bit-identical across `1..8`), switching to `ROWS_SMAT` at `9..16` (1.8-9.2x faster than
+    // `gemm_simdmat`) and on Qwen4 shared-expert banks (`1..16`, matching `shared_trellis` Part-B bit-for-bit).
+    const smat_auto = !isVocabHeadGeometry(in_dim, out_dim, groups) and
+        (rows > PROJECT_ROWS_MAX or isSharedExpertTrellisGeometry(in_dim, out_dim, groups)) and
+        (nax_force orelse true);
+    const smat = if (nax) false else (overrides.smat_force orelse smat_auto);
+    return rowsGeometryArm(in_dim, out_dim, rows, groups, n, nax, smat, profile, geom_force);
 }
 
 // ---- Host-tier unit tests (pure, MLX-free, geometry-keyed) ----
@@ -963,7 +1046,7 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         defer scope.end();
         const p = device.current();
         try t.expectEqual(@as(c_int, 32), rowsMax(exact_wide, p, .{}));
-        try t.expectEqual(@as(c_int, 8), rowsMax(exact_wide, p, .{ .gemm_nax_failed = true }));
+        try t.expectEqual(@as(c_int, 16), rowsMax(exact_wide, p, .{ .gemm_nax_failed = true }));
 
         const g_5120 = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, null, null, .{});
         try t.expect(g_5120.nax and g_5120.kph == 4 and g_5120.nsplit == 5 and g_5120.unr == 2);
@@ -1001,14 +1084,38 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         try t.expect(rowsGeometry(1024, 16384, 1, 1, 64, exact_wide, p, null, null, .{}).nsplit > 1);
     }
 
-    // M1..M4 SIMD: NAX stays off even under nax_force = true, and rowsMax caps at PROJECT_ROWS_MAX (8).
+    // M1..M4 SIMD: NAX stays off even under nax_force = true, rowsMax lifts to ROWS_SMAT_MAX (16) while
+    // exactRowsMax stays 8; trunk shapes stay scalar SIMD at 1..8 rows and engage ROWS_SMAT at 9..16 rows,
+    // shared-expert shapes engage ROWS_SMAT across 1..16 (`kph = 1, nsplit >= 2`), and DSv41/Hy4 vocab heads stay scalar.
     for ([_]device.Profile{ prof_m4_max, prof_m1_max }) |prof| {
         const scope = device.withProfile(prof);
         defer scope.end();
         const p = device.current();
-        try t.expectEqual(@as(c_int, 8), rowsMax(exact_wide, p, .{}));
-        const g = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, true, null, .{});
-        try t.expect(!g.nax and g.tgrp == 2 and g.kph == 4);
+        try t.expectEqual(@as(c_int, 16), rowsMax(exact_wide, p, .{}));
+        try t.expectEqual(@as(c_int, 8), exactRowsMax(p, .{}));
+        try t.expectEqual(@as(c_int, 8), rowsMax(.{ .exact = true }, p, .{}));
+        // Trunk shapes at rows <= 8 stay fast scalar SIMD (!smat).
+        const g4 = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, true, null, .{});
+        try t.expect(!g4.nax and !g4.smat and g4.tgrp == 2 and g4.kph == 4);
+        const g_lm8 = rowsGeometry(2560, 248320, 8, 1, 80, exact_wide, p, null, null, .{});
+        try t.expect(!g_lm8.nax and !g_lm8.smat and g_lm8.tgrp == 4 and g_lm8.kph == 2 and g_lm8.nsplit == 1 and rowsFolds(g_lm8));
+        // Trunk & Qwen4 lm_head shapes at rows 9..16 engage ROWS_SMAT (`tgrp = 4, kph = 1`).
+        const g_q4 = rowsGeometry(2560, 16384, 16, 1, 80, exact_wide, p, null, null, .{});
+        try t.expect(!g_q4.nax and g_q4.smat and g_q4.tgrp == 4 and g_q4.kph == 1 and g_q4.nsplit == 5 and g_q4.chunk == 256);
+        const g_lm16 = rowsGeometry(2560, 248320, 16, 1, 96, exact_wide, p, null, null, .{});
+        try t.expect(!g_lm16.nax and g_lm16.smat and g_lm16.tgrp == 4 and g_lm16.kph == 1 and g_lm16.nsplit == 1 and rowsFolds(g_lm16));
+        for ([_][2]c_int{ .{ 2560, 1280 }, .{ 640, 2560 }, .{ 2048, 1024 }, .{ 512, 2048 } }) |sh| {
+            const g_sh = rowsGeometry(sh[0], sh[1], 1, 1, 80, exact_wide, p, null, null, .{});
+            try t.expect(!g_sh.nax and g_sh.smat and g_sh.tgrp == 4 and g_sh.kph == 1 and g_sh.nsplit >= 2 and !rowsFolds(g_sh));
+        }
+        // DSv41 / Hy4 vocab heads stay scalar SIMD (!smat) across all widths.
+        const g_vh = rowsGeometry(5120, 129280, 9, 1, 96, exact_wide, p, null, null, .{});
+        try t.expect(!g_vh.nax and !g_vh.smat and g_vh.tgrp == 2 and g_vh.kph == 4 and g_vh.nsplit == 10);
+        // Explicit smat_force overrides default routing.
+        const g_sc = rowsGeometry(2560, 16384, 16, 1, 80, exact_wide, p, null, null, .{ .smat_force = false });
+        try t.expect(!g_sc.nax and !g_sc.smat and g_sc.tgrp == 2 and g_sc.kph == 4);
+        const g_sm = rowsGeometry(2560, 16384, 1, 1, 80, exact_wide, p, null, null, .{ .smat_force = true });
+        try t.expect(!g_sm.nax and g_sm.smat and g_sm.tgrp == 4 and g_sm.kph == 1 and g_sm.nsplit == 5);
     }
 }
 

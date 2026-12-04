@@ -117,7 +117,7 @@ pub const RowCapOverride = struct {
 };
 
 /// Hardware ceiling on joined decode rows:
-/// 32 with matrix units (NAX), 8 without (SIMD).
+/// 32 with matrix units (NAX), 16 without (SIMD `simdgroup_matrix<half,8,8>`).
 pub fn hwJoinedRowsMax() usize {
     return @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
 }
@@ -1034,7 +1034,7 @@ test "row-width policy: hwJoinedRowsMax matches matrix-unit capability" {
     {
         const scope = exl3.device.forceMatrix(false);
         defer scope.end();
-        try std.testing.expectEqual(@as(usize, 8), hwJoinedRowsMax());
+        try std.testing.expectEqual(@as(usize, 16), hwJoinedRowsMax());
     }
     const scope = exl3.device.forceMatrix(true);
     defer scope.end();

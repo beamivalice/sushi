@@ -490,11 +490,18 @@ test "hy4 bill: a joining load's per-request logits pair caps at max_concurrent_
         break :blk ledgerTerms(&config, kv, 4096).?;
     };
     try testing.expectEqual(@as(u64, 32), joined);
-    const one = blk: {
+    const simd = blk: {
         const scope = @import("sushi_exl3").device.forceMatrix(false);
         defer scope.end();
-        try testing.expectEqual(verify, @as(u64, @intCast(@import("hy4_plan.zig").joinedRows(&config))));
+        try testing.expectEqual(@as(u64, 16), @as(u64, @intCast(@import("hy4_plan.zig").joinedRows(&config))));
         break :blk ledgerTerms(&config, kv, 4096).?;
+    };
+    try testing.expectEqual(v.fixed, simd.fixed);
+    var exclusive = config;
+    exclusive.expert_resident = false;
+    const one = blk: {
+        try testing.expectEqual(@as(u64, 1), @as(u64, @intCast(@import("hy4_plan.zig").joinedRows(&exclusive))));
+        break :blk ledgerTerms(&exclusive, kv, 4096).?;
     };
     const billed_rows: u64 = @min(joined, @as(u64, hy4_config.max_concurrent_slots));
     try testing.expectEqual(@as(u64, 16), billed_rows);

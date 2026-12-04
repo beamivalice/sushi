@@ -3785,6 +3785,45 @@ test "dsv41 engine: joined decode gathers each Engram table once across ragged r
     try testing.expectEqual(@as(u64, m.engrams.len), dsv41_weights.readsAt(.engram) - before);
 }
 
+fn expectLogitBytesClose(dt: mlx.mlx_dtype, want_b: []const u8, got_b: []const u8) !void {
+    try testing.expectEqual(want_b.len, got_b.len);
+    var dot: f64 = 0;
+    var wn: f64 = 0;
+    var gn: f64 = 0;
+    var num: f64 = 0;
+    if (dt == .bfloat16) {
+        const wu = std.mem.bytesAsSlice(u16, want_b);
+        const gu = std.mem.bytesAsSlice(u16, got_b);
+        for (wu, gu) |wb, gb| {
+            const wv: f32 = @bitCast(@as(u32, wb) << 16);
+            const gv: f32 = @bitCast(@as(u32, gb) << 16);
+            try testing.expect(std.math.isFinite(gv));
+            const diff = @as(f64, gv) - wv;
+            num += diff * diff;
+            dot += @as(f64, gv) * wv;
+            wn += @as(f64, wv) * wv;
+            gn += @as(f64, gv) * gv;
+        }
+    } else {
+        const wf = std.mem.bytesAsSlice(f32, want_b);
+        const gf = std.mem.bytesAsSlice(f32, got_b);
+        for (wf, gf) |wv, gv| {
+            try testing.expect(std.math.isFinite(gv));
+            const diff = @as(f64, gv) - wv;
+            num += diff * diff;
+            dot += @as(f64, gv) * wv;
+            wn += @as(f64, wv) * wv;
+            gn += @as(f64, gv) * gv;
+        }
+    }
+    const cos = dot / @sqrt(gn * wn);
+    const rms = @sqrt(num / wn);
+    errdefer std.debug.print("logit parity mismatch: dt={s} cos={d:.6} rms={d:.6}\n", .{ @tagName(dt), cos, rms });
+    // Full 8-layer synthetic-code STQ forward (`ROWS_SMAT` vs 1-row scalar `ROWS_SOURCE`): 1-ULP rounding can flip
+    // near-tied synthetic top-k routes, so assert high cosine similarity and bounded relative RMS.
+    try testing.expect(std.math.isFinite(cos) and cos > 0.90 and rms < 0.4);
+}
+
 test "dsv41 engine: the widest joined head keeps every request's solo logits and next step (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dsv = @import("dsv41_model.zig");
@@ -3792,6 +3831,7 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
     fx.model().serves_rows = true;
     defer fx.model().serves_rows = false;
     const n = @min(fx.model().maxJoinedRows(), dsv41_store.max_joined_slots);
+    const exact_join = n <= fx.model().exactVerifyRows();
     var prompt_buf: [64]u32 = undefined;
     const tokens = fx.prompt(&prompt_buf);
     var solo: [dsv41_store.max_joined_slots]dsv.Request = @splat(.{});
@@ -3822,7 +3862,13 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
             var want: std.ArrayList(u8) = .empty;
             defer want.deinit(testing.allocator);
             try logitBytes(testing.allocator, &want, one);
-            try testing.expectEqualSlices(u8, want.items, got.items[(n - 1 - i) * stride ..][0..stride]);
+            const got_row = got.items[(n - 1 - i) * stride ..][0..stride];
+            if (exact_join) {
+                try testing.expectEqualSlices(u8, want.items, got_row);
+            } else {
+                // Off-NAX `9..16` rows use `ROWS_SMAT` (`simdgroup_matrix<half,8,8>`) vs 1-row scalar `ROWS_SOURCE`.
+                try expectLogitBytesClose(mlx.mlx_array_dtype(one), want.items, got_row);
+            }
             try testing.expectEqual(solo[i].position(), joined[i].position());
             ids[i] = try argmaxHost(&fx.xfm, one);
         }
@@ -4549,7 +4595,7 @@ test "dsv41 engine: grouped DSpark multi-row verify + finishVerifyJoined reprodu
     for (rounds, 0..) |rd, r_idx| {
         var round_rows: usize = 0;
         for (rd.widths) |w| round_rows += w;
-        if (round_rows > m.maxJoinedRows()) continue;
+        if (round_rows > m.exactVerifyRows()) continue;
         var ids_buf: [n][4]u32 = undefined;
         var draft_reqs: [n]*dsv41_model.Request = undefined;
         var draft_t1s: [n]u32 = undefined;
@@ -4633,6 +4679,67 @@ test "dsv41 engine: grouped DSpark multi-row verify + finishVerifyJoined reprodu
             defer ds_join.deinit();
             try testing.expectEqualSlices(u32, ds_solo.ids, ds_join.ids);
             try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ds_solo.conf), std.mem.sliceAsBytes(ds_join.conf));
+        }
+    }
+    // Off-NAX SIMD (`exactVerifyRows() == 8 < maxJoinedRows() == 16`): also exercise 9-row and 12-row `ROWS_SMAT`
+    // grouped verify + finishVerifyJoined on fresh requests, verifying exact positions, 0 late pipelines, and high cosine.
+    if (m.maxJoinedRows() > m.exactVerifyRows() and !@import("sushi_exl3").kernels.gemmNaxOn()) {
+        var solo_smat: [n]dsv41_model.Request = @splat(.{});
+        defer for (&solo_smat) |*r| r.deinit();
+        var join_smat: [n]dsv41_model.Request = @splat(.{});
+        defer for (&join_smat) |*r| r.deinit();
+        var next_smat: [n]u32 = undefined;
+        for (0..n) |i| {
+            var pr: [19]u32 = undefined;
+            for (pr[0..lens[i]], 0..) |*t, j| t.* = base[(j * (i + 3) + i) % base.len];
+            const l0 = try forwardOn(fx, &solo_smat[i], pr[0..lens[i]]);
+            defer _ = mlx.mlx_array_free(l0);
+            const l1 = try forwardOn(fx, &join_smat[i], pr[0..lens[i]]);
+            defer _ = mlx.mlx_array_free(l1);
+            next_smat[i] = try argmaxHost(&fx.xfm, l0);
+        }
+        for (rounds[0..2]) |rd| {
+            var round_rows: usize = 0;
+            for (rd.widths) |w| round_rows += w;
+            if (round_rows > m.maxJoinedRows()) continue;
+            var ids_buf: [n][4]u32 = undefined;
+            var draft_reqs: [n]*dsv41_model.Request = undefined;
+            var draft_w: [n]u32 = undefined;
+            for (0..n) |i| {
+                draft_reqs[i] = &join_smat[i];
+                draft_w[i] = @intCast(rd.widths[i] - 1);
+            }
+            var drafts: [n]dsv41_forward.Draft = undefined;
+            try dsv41_serving.dsv41DraftBatch(&fx.xfm, &draft_reqs, &next_smat, &draft_w, &drafts, false);
+            defer for (&drafts) |*d| d.deinit();
+            var segs: [n]dsv41_forward.Seg = undefined;
+            for (0..n) |i| {
+                @memcpy(ids_buf[i][0..rd.widths[i]], drafts[i].ids[0..rd.widths[i]]);
+                try dsv41_forward.beginVerifyReq(m, &join_smat[i], rd.widths[i]);
+                segs[i] = .{ .request = &join_smat[i], .ids = ids_buf[i][0..rd.widths[i]] };
+            }
+            const out = try dsv41_serving.forwardRows(&fx.xfm, &segs);
+            defer _ = mlx.mlx_array_free(out);
+            var got_all: std.ArrayList(u8) = .empty;
+            defer got_all.deinit(a);
+            try logitBytes(a, &got_all, out);
+            const row_bytes = got_all.items.len / round_rows;
+            var row_off: usize = 0;
+            for (0..n) |i| {
+                const keep = rd.accept[i] + 1;
+                for (0..keep) |k| {
+                    const solo_row = try forwardOn(fx, &solo_smat[i], ids_buf[i][k .. k + 1]);
+                    defer _ = mlx.mlx_array_free(solo_row);
+                    var want_b: std.ArrayList(u8) = .empty;
+                    defer want_b.deinit(a);
+                    try logitBytes(a, &want_b, solo_row);
+                    try expectLogitBytesClose(mlx.mlx_array_dtype(solo_row), want_b.items, got_all.items[(row_off + k) * row_bytes ..][0..row_bytes]);
+                    if (k + 1 == keep) next_smat[i] = try argmaxHost(&fx.xfm, solo_row);
+                }
+                row_off += rd.widths[i];
+            }
+            try dsv41_serving.dsv41FinishGroupVerify(&fx.xfm, &draft_reqs, &rd.accept, false);
+            for (0..n) |i| try testing.expectEqual(solo_smat[i].position(), join_smat[i].position());
         }
     }
     try testing.expectEqual(late_before, mlx.engine.latePipelines());
@@ -7209,13 +7316,13 @@ test "dsv41 engine: the round meter accounts for the served dispatches and waits
 test "dsv41 DSpark: the widest verify probe also traces the following serial row (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const fx = try heldStq();
-    const w = dsv41_max_verify_rows;
-    var cont: [w + 1]u32 = undefined;
-    for (&cont, 0..) |*id, i| id.* = fx.ids[i % fx.ids.len];
-    try std.testing.expectEqual(@as(usize, 0), try WidthProbe.at(std.testing.allocator, &fx.xfm, fx.ids[0..8], &cont, w, false));
-    try std.testing.expectEqual(@as(usize, 0), try WidthProbe.at(std.testing.allocator, &fx.xfm, fx.ids[0..8], &cont, 1, false));
-    for ([_]usize{ 0, w + 1 }) |invalid| {
-        try std.testing.expectError(error.BadProbeWidth, WidthProbe.at(std.testing.allocator, &fx.xfm, fx.ids[0..8], &cont, invalid, false));
+    const w = @min(dsv41_max_verify_rows, fx.model().exactVerifyRows());
+    var cont: [dsv41_max_verify_rows + 1]u32 = undefined;
+    for (cont[0 .. w + 1], 0..) |*id, i| id.* = fx.ids[i % fx.ids.len];
+    try std.testing.expectEqual(@as(usize, 0), try WidthProbe.at(std.testing.allocator, &fx.xfm, fx.ids[0..8], cont[0 .. w + 1], w, false));
+    try std.testing.expectEqual(@as(usize, 0), try WidthProbe.at(std.testing.allocator, &fx.xfm, fx.ids[0..8], cont[0 .. w + 1], 1, false));
+    for ([_]usize{ 0, dsv41_max_verify_rows + 1 }) |invalid| {
+        try std.testing.expectError(error.BadProbeWidth, WidthProbe.at(std.testing.allocator, &fx.xfm, fx.ids[0..8], cont[0 .. w + 1], invalid, false));
     }
 }
 
@@ -7248,9 +7355,10 @@ test "dsv41 engine: a full stage block found in history verifies its continuatio
         }
     }
     const Case = struct { allow: bool, shallow: bool = false, drafts: usize };
+    const max_copy_drafts = @min(2 * block, fx.model().exactVerifyRows() - 1);
     for ([_]Case{
         .{ .allow = false, .drafts = block },
-        .{ .allow = true, .drafts = 2 * block },
+        .{ .allow = true, .drafts = max_copy_drafts },
         .{ .allow = false, .shallow = true, .drafts = 1 },
         .{ .allow = true, .shallow = true, .drafts = 1 },
     }) |case| {
