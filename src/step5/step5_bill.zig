@@ -206,11 +206,11 @@ fn kvBufsPerLayer(kv_bits: u64) u64 {
     return if (kv_bits >= 16) 2 else 6;
 }
 
-/// MLX-free joined-rows cap matching `step5_plan.joinedRows` (`32` on NAX, `8` on SIMD).
+/// MLX-free joined-rows cap matching `step5_plan.joinedRows` (`32` on NAX, `16` on SIMD).
 pub fn joinedRowsCap(config: *const model_mod.ModelConfig) u64 {
     if (!@import("../cooler_side.zig").onEngine(config)) return 1;
     const exl3 = @import("sushi_exl3");
-    const hw_max: usize = if (exl3.kernels.gemmNaxOn()) @intCast(exl3.policy.NAX_ROWS_MAX) else @intCast(exl3.policy.PROJECT_ROWS_MAX);
+    const hw_max: usize = if (exl3.kernels.gemmNaxOn()) @intCast(exl3.policy.NAX_ROWS_MAX) else @intCast(exl3.policy.ROWS_SMAT_MAX);
     if (config.expert_resident) return hw_max;
     const c = config.step5 orelse return 1;
     if (c.moe_num_experts == 0 or c.moe_top_k == 0 or hw_max <= 1) return 1;
@@ -537,7 +537,7 @@ test "step5 bill: ledgerTerms upper-bounds pool-classed stateBytes + logitsBytes
         }
     }
 
-    // `joinedRowsCap` matches NAX = 32 vs SIMD = 8 (and streamed cache scaling).
+    // `joinedRowsCap` matches NAX = 32 vs SIMD = 16 (and streamed cache scaling).
     {
         const exl3 = @import("sushi_exl3");
         var cfg = model_mod.ModelConfig{ .model_type = "step5_vl", .expert_resident = true, .cooler = .{ .for_test = true }, .step5 = release };
@@ -559,7 +559,7 @@ test "step5 bill: ledgerTerms upper-bounds pool-classed stateBytes + logitsBytes
             const scope = exl3.device.forceMatrix(false);
             defer scope.end();
             cfg.expert_resident = true;
-            try testing.expectEqual(@as(u64, 8), joinedRowsCap(&cfg));
+            try testing.expectEqual(@as(u64, 16), joinedRowsCap(&cfg));
         }
     }
 

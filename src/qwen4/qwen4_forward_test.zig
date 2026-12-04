@@ -1214,7 +1214,9 @@ test "exl3 MoE on the engine past one row adds the shared expert's gated tail as
         const d1 = mlx.engine.stats().dispatches;
         const got = try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, false, null, .{ .inds = inds, .norm_scores = scores });
         defer _ = mlx.mlx_array_free(got);
-        try t.expectEqual(parts + 1, mlx.engine.stats().dispatches - d1);
+        // The finish reduce folds the gated tail across decode/verify rows (`<= DECODE_ROWS_MAX`); wider prefill runs one tail kernel.
+        const want_dispatches = if (rows <= sushi_exl3.kernels.DECODE_ROWS_MAX) parts else parts + 1;
+        try t.expectEqual(want_dispatches, mlx.engine.stats().dispatches - d1);
         try qwen4ExpectMoeBitsEqual(want, got);
         h.xfm.s = gpu;
     }

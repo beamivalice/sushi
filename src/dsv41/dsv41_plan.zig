@@ -1856,7 +1856,7 @@ pub fn runJoined(m: *Model, segs: []const dsv41_forward.Seg, lazy_head: bool, ou
     try narrow.finish();
 }
 
-pub const envelope_arch = "dsv41-halves";
+pub const envelope_arch = "dsv41-halves-v2";
 
 /// Exact inputs steering DeepSeek-V4.1's static-bill plan envelopes.
 pub const EnvelopeKeyInput = struct {

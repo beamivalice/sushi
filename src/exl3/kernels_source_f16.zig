@@ -185,6 +185,18 @@ pub const GEMM_SIMDMAT_FRAGS: [:0]const u8 =
     \\    p[1] = smat_pair<N, Scaled>(hi, 4u, 0u);
     \\    p[2] = smat_pair<N, Scaled>(cur, 12u, 8u);
     \\    p[3] = smat_pair<N, Scaled>(cur, 4u, 0u);
+    \\  } else if constexpr (N == 80u) {
+    \\    const uint end = 40u * g + 40u;
+    \\    const uint last = (end - 1u) >> 5u;
+    \\    const uint prev = last - 1u;
+    \\    const uint third = prev == 0u ? 39u : prev - 1u;
+    \\    const uint s = (0u - end) & 31u;
+    \\    const uint a = words[last], b = words[prev], c = words[third];
+    \\    const ulong bits = as_type<ulong>(uint2(smat_funnel(a, b, s), smat_funnel(b, c, s)));
+    \\    p[0] = smat_pairh<80u, Scaled>(uint2(uint(bits >> 35u), uint(bits >> 30u)));
+    \\    p[1] = smat_pairh<80u, Scaled>(uint2(uint(bits >> 25u), uint(bits >> 20u)));
+    \\    p[2] = smat_pairh<80u, Scaled>(uint2(uint(bits >> 15u), uint(bits >> 10u)));
+    \\    p[3] = smat_pairh<80u, Scaled>(uint2(uint(bits >> 5u), uint(bits)));
     \\  } else if constexpr (exl3_end(N, 3u) - exl3_end(N, 0u) > 16u || N / 2u - exl3_end(N, 4u) > 16u) {
     \\    constexpr uint W = N / 2u;
     \\    const uint end = W * g + W;

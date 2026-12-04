@@ -77,13 +77,13 @@ pub fn linearPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: root.Proj, b: root.Pro
     const ga = project_rows.rowsGeometry(in, mid, rows, groups, ta[3], opts.rows);
     var gb = project_rows.rowsGeometry(groups * mid, out, rows, 1, tb[3], opts.rows);
     // Four output tile pairs share one finish of the input partials. Each pair keeps its four K phases.
-    if (!gb.nax and rows == 1 and (groups == 2 or groups == 4) and mid == 1024 and out == 5120 and
+    if (!gb.nax and !gb.smat and rows == 1 and (groups == 2 or groups == 4) and mid == 1024 and out == 5120 and
         ga.nsplit == 8 and tb[3] == 80 and dt == .bfloat16 and dec_b.codebook.isHashMask())
     {
         const gpu = device.current();
         if (gpu.has(.matrix_g17) and (gpu.class == .s or gpu.class == .d)) gb.tgrp = 4;
     }
-    for ([_]project_rows.RowsGeom{ ga, gb }) |g| if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
+    for ([_]project_rows.RowsGeom{ ga, gb }) |g| if (rows > project_rows.geomRowsMax(g)) return null;
     if (!project_rows.hasFinish(ga)) return null;
     const lb: project_rows.RowsLaunch = .{ .in_dim = groups * mid, .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(tb[3])).n, .out_dt = dt };
     const fitted = if (expand) |e| project_rows.fitExpand(lb, gb, e) orelse return null else null;
@@ -116,7 +116,7 @@ pub fn linearParts(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.
     const out = t[2] * 16;
     if (@rem(in, 128) != 0 or @rem(out, 128) != 0 or rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
     const g = project_rows.rowsGeometry(in, out, rows, 1, t[3], opts.rows);
-    if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX) or !project_rows.hasFinish(g)) return null;
+    if (rows > project_rows.geomRowsMax(g) or !project_rows.hasFinish(g)) return null;
     try dec.requireTable();
     kernels.setDecodeParams(dec);
     const l: project_rows.RowsLaunch = .{ .in_dim = in, .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(t[3])).n, .out_dt = .float32, .thru = true };
@@ -133,7 +133,7 @@ fn countedLaunch(x: mlx.mlx_array, p: root.Proj, opts: Opts) !?struct { l: proje
     const rows = xs[0];
     if (@rem(xs[1], 128) != 0 or @rem(t[2] * 16, 128) != 0 or rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
     const g = project_rows.rowsGeometry(xs[1], t[2] * 16, rows, 1, t[3], opts.rows);
-    if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
+    if (rows > project_rows.geomRowsMax(g)) return null;
     return .{ .l = .{ .in_dim = xs[1], .out_dim = t[2] * 16, .rows = rows, .groups = 1, .n = (try kernels.packedRate(t[3])).n, .out_dt = .float32, .thru = true }, .g = g };
 }
 
@@ -173,7 +173,7 @@ pub fn linearGroupedRows(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec:
     if (@rem(xs[2], 128) != 0 or @rem(out, 128) != 0) return null;
     if (rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
     const g = project_rows.rowsGeometry(xs[2], out, rows, groups, ts[3], opts.rows);
-    if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX) or !project_rows.hasFinish(g)) return null;
+    if (rows > project_rows.geomRowsMax(g) or !project_rows.hasFinish(g)) return null;
     const l: project_rows.RowsLaunch = .{ .in_dim = xs[2], .out_dim = out, .rows = rows, .groups = groups, .n = (try kernels.packedRate(ts[3])).n, .out_dt = mlx.mlx_array_dtype(x) };
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
@@ -200,7 +200,7 @@ pub fn linearExpanded(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: ex
     if (@rem(xs[1], 128) != 0 or @rem(out, 128) != 0) return null;
     if (rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
     const g = project_rows.rowsGeometry(xs[1], out, rows, 1, ts[3], opts.rows);
-    if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
+    if (rows > project_rows.geomRowsMax(g)) return null;
     const l: project_rows.RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = dt };
     const fitted = project_rows.fitExpand(l, g, expand) orelse return null;
     try dec.requireTable();
@@ -228,7 +228,7 @@ pub const Geo = struct {
     /// What `init` was asked, which names the geo in `get`.
     key: Key = .{},
 
-    const Key = struct { shape: [4]c_int = @splat(0), dtype: mlx.mlx_dtype = .uint16, bounds: ?[3]c_int = null, nax: bool = false, exact: bool = true };
+    const Key = struct { shape: [4]c_int = @splat(0), dtype: mlx.mlx_dtype = .uint16, bounds: ?[3]c_int = null, nax: bool = false, exact: bool = true, smat_force: ?bool = null };
 
     pub const Row = struct { g: project_rows.RowsGeom, pin: project_rows.PinnedCfg };
 
@@ -238,7 +238,7 @@ pub const Geo = struct {
     pub fn init(trellis: mlx.mlx_array, bounds: ?[3]c_int, mode: project_rows.Mode) !Geo {
         var geo: Geo = .{ .in = 0, .out = 0, .n = 0 };
         const ts = mlx.getShape(trellis);
-        if (ts.len == 4) geo.key = .{ .shape = ts[0..4].*, .dtype = mlx.mlx_array_dtype(trellis), .bounds = bounds, .nax = kernels.gemmNaxOn(), .exact = mode.exact };
+        if (ts.len == 4) geo.key = .{ .shape = ts[0..4].*, .dtype = mlx.mlx_array_dtype(trellis), .bounds = bounds, .nax = kernels.gemmNaxOn(), .exact = mode.exact, .smat_force = project_rows.smat_force };
         if (ts.len != 4 or ts[0] != 1 or mlx.mlx_array_dtype(trellis) != .uint16) return geo;
         const in = ts[1] * 16;
         const out = ts[2] * 16;
@@ -249,7 +249,7 @@ pub const Geo = struct {
         geo.n = rate.n;
         for (&geo.rows, 1..) |*slot, rows| {
             const g = project_rows.rowsGeometry(in, out, @intCast(rows), 1, ts[3], .{ .exact = mode.exact });
-            if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX)) continue;
+            if (rows > project_rows.geomRowsMax(g)) continue;
             slot.* = .{ .g = g, .pin = try project_rows.pinCfg(.{ .in_dim = in, .out_dim = out, .rows = @intCast(rows), .groups = 1, .n = rate.n, .out_dt = .bfloat16 }, g, bounds) };
         }
         return geo;
@@ -260,7 +260,7 @@ pub const Geo = struct {
     pub fn get(trellis: mlx.mlx_array, bounds: ?[3]c_int, mode: project_rows.Mode) !*const Geo {
         const ts = mlx.getShape(trellis);
         if (ts.len != 4) return &empty_geo;
-        const key: Key = .{ .shape = ts[0..4].*, .dtype = mlx.mlx_array_dtype(trellis), .bounds = bounds, .nax = kernels.gemmNaxOn(), .exact = mode.exact };
+        const key: Key = .{ .shape = ts[0..4].*, .dtype = mlx.mlx_array_dtype(trellis), .bounds = bounds, .nax = kernels.gemmNaxOn(), .exact = mode.exact, .smat_force = project_rows.smat_force };
         for (geos.items) |g| if (std.meta.eql(g.key, key)) return g;
         const made = try std.heap.smp_allocator.create(Geo);
         errdefer std.heap.smp_allocator.destroy(made);
@@ -287,12 +287,14 @@ const empty_geo: Geo = .{ .in = 0, .out = 0, .n = 0 };
 /// the rows past the multi-row arm, a `force_arm` seam, a weight `geo` is empty for, a NAX launch after the NAX latch
 /// set (the shape-reading path then picks the SIMD arm). [rows, out] otherwise, as `linearWith`.
 pub fn linearGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, p: root.Proj, geo: *const Geo, dec: exl3.Decode, opts: Opts) !?mlx.mlx_array {
-    if (force_arm != null or opts.rows.exact != geo.key.exact or rows > project_rows.rowsMax(opts.rows)) return null;
+    if (force_arm != null or opts.rows.exact != geo.key.exact or rows > project_rows.rowsMax(opts.rows) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const r = geo.row(rows) orelse return null;
     if (r.g.nax and !kernels.gemmNaxOn()) return null;
     try dec.requireTable();
     kernels.setDecodeParams(dec);
-    return try project_rows.launchRows(s, x, p.trellis, p.suh, p.svh, geo.launch(rows), r.g, try project_rows.rowsKernel(r.g), null, r.pin);
+    const l = geo.launch(rows);
+    if (try project_rows.tryCountedBf16(s, x, p.trellis, p.suh, p.svh, l, r.g, @splat(l.out_dim))) |y| return y;
+    return try project_rows.launchRows(s, x, p.trellis, p.suh, p.svh, l, r.g, try project_rows.rowsKernel(r.g), null, r.pin);
 }
 
 /// `x` [rows, in] (rows <= `project_rows.rowsMax(opts.rows)`) through every linear of `sh` in one multi-row launch: `outs[s]` is
@@ -318,7 +320,7 @@ pub fn linearSharedWith(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: ex
 /// `linearSharedWith` for bf16 `x` [rows, in] whose `sh.geo` holds the launch; false, with nothing made, when it does not.
 pub fn linearSharedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, sh: Shared, dec: exl3.Decode, outs: []mlx.mlx_array, opts: Opts) !bool {
     const geo = sh.geo orelse return false;
-    if (opts.rows.exact != geo.key.exact or rows > project_rows.rowsMax(opts.rows)) return false;
+    if (opts.rows.exact != geo.key.exact or rows > project_rows.rowsMax(opts.rows) or mlx.mlx_array_dtype(x) != .bfloat16) return false;
     const r = geo.row(rows) orelse return false;
     if (r.g.nax and !kernels.gemmNaxOn()) return false;
     if (outs.len != sh.count) return error.BadExl3Shape;
@@ -326,7 +328,9 @@ pub fn linearSharedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, sh: Sha
     kernels.setDecodeParams(dec);
     var bounds: [3]c_int = @splat(sh.cols[sh.count]);
     for (1..sh.count) |i| bounds[i - 1] = sh.cols[i];
-    const y = try project_rows.launchRows(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, geo.launch(rows), r.g, try project_rows.rowsKernel(r.g), bounds, r.pin);
+    const l = geo.launch(rows);
+    const y = (try project_rows.tryCountedBf16(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, l, r.g, bounds)) orelse
+        try project_rows.launchRows(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, l, r.g, try project_rows.rowsKernel(r.g), bounds, r.pin);
     defer _ = mlx.mlx_array_free(y);
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
@@ -346,7 +350,7 @@ pub fn linearSharedNormed(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: 
     const out = ts[2] * 16;
     if (force_arm != null or rows < 1 or rows > project_rows.rowsMax(opts.rows)) return false;
     const g = project_rows.rowsGeometry(xs[1], out, rows, 1, ts[3], opts.rows);
-    if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX)) return false;
+    if (rows > project_rows.geomRowsMax(g)) return false;
     var bounds: [3]c_int = @splat(sh.cols[sh.count]);
     for (1..sh.count) |i| bounds[i - 1] = sh.cols[i];
     const thru = opts.rows.thru_bf16;
@@ -380,7 +384,7 @@ fn prepareNormedRing(x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, opts: Opts,
     const out = ts[2] * 16;
     if (force_arm != null or rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
     const g = project_rows.rowsGeometry(xs[1], out, rows, 1, ts[3], opts.rows);
-    if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
+    if (rows > project_rows.geomRowsMax(g)) return null;
     var bounds: [3]c_int = @splat(sh.cols[sh.count]);
     for (1..sh.count) |i| bounds[i - 1] = sh.cols[i];
     const l: project_rows.RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = mlx.mlx_array_dtype(x) };
@@ -411,7 +415,7 @@ pub fn linearRope(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.D
     if (@rem(xs[1], 128) != 0 or @rem(out, 128) != 0) return null;
     if (rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
     const g = project_rows.rowsGeometry(xs[1], out, rows, 1, ts[3], opts.rows);
-    if (rows > (if (g.nax) project_rows.ROWS_NAX_BF16_MAX else project_rows.PROJECT_ROWS_MAX)) return null;
+    if (rows > project_rows.geomRowsMax(g)) return null;
     const l: project_rows.RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = dt };
     if (!project_rows.ropeFits(l, g, rp)) return null;
     try dec.requireTable();

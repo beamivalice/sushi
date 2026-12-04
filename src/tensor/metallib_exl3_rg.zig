@@ -506,12 +506,89 @@ fn srcFoldTrellis(comptime mixed: bool, comptime kind: common.RgKind, comptime w
             };
             // Part B (`shared_trellis`): always KPH=1, UNR=2, TGRP=4, FOLD=0, GROUPS=1 (`shared_trellis.zig:50`).
             const raw_tr = if (is_down) shared_trellis.DOWN_SOURCE else project_rows.ROWS_NAX_SOURCE;
-            var tr_body = try common.transformRowsSource(a, raw_tr, true, false);
+            var tr_body = try common.transformRowsSource(a, raw_tr, .nax, false);
             tr_body = try common.replaceAllAlloc(a, tr_body, "uint(KPH)", "1u");
             tr_body = try common.replaceOptAlloc(a, tr_body, "KPH", "1");
             tr_body = try common.replaceAllAlloc(a, tr_body, "uint(UNR)", "2u");
             tr_body = try common.replaceAllAlloc(a, tr_body, "UNR", "2");
             tr_body = try common.replaceOnceAlloc(a, tr_body, "uint(ROW_CAP)", "16u");
+            const tr_fc = try common.fcSingleRateNhw(a, tr_body);
+
+            const b_full: []const u8 = if (!is_down and with_logit) blk: {
+                const logit_fc = try buildRidersBodyFc(a, riders_gated.LOGIT_ROW);
+                break :blk try std.mem.concat(a, u8, &.{ logit_fc, "{\n", shared_trellis.OUT_TYPE, tr_fc, "\n}\n" });
+            } else try std.mem.concat(a, u8, &.{ "{\n", shared_trellis.OUT_TYPE, tr_fc, "\n}\n" });
+
+            const b_io: []const []const u8 = if (is_down)
+                &.{ "x", "trellis", "suh", "svh", "g1", "g1svh", "sigmoid", "y" }
+            else if (with_logit)
+                &.{ "x", "trellis", "suh", "svh", "lw", "ls", "lb", "y", "gl" }
+            else
+                &.{ "x", "trellis", "suh", "svh", "y" };
+            const b_ints: []const []const u8 = if (is_down)
+                &.{ "IDIM", "ODIM", "ROWS", "GROUPS", "TGRP", "KPH", "NSPLIT", "CHUNK", "FOLD", "NHW", "SB1", "SB2", "SB3", "UNR", "R32", "SW", "GNSPLIT", "GODIM", "GWIDTH" }
+            else if (with_logit)
+                &.{ "IDIM", "ODIM", "ROWS", "GROUPS", "TGRP", "KPH", "NSPLIT", "CHUNK", "FOLD", "NHW", "SB1", "SB2", "SB3", "UNR", "R32", "SW", "K", "LGS", "TILES" }
+            else
+                &.{ "IDIM", "ODIM", "ROWS", "GROUPS", "TGRP", "KPH", "NSPLIT", "CHUNK", "FOLD", "NHW", "SB1", "SB2", "SB3", "UNR", "R32", "SW" };
+            return common.buildFusedSource(a, a_body, b_full, b_io, b_ints);
+        }
+    }.f;
+}
+
+fn hdrFoldTrellisSimd(comptime mixed: bool, comptime is_down: bool, comptime with_logit: bool, comptime a_pair1: bool) ?custom.SourceFn {
+    if (!custom.is_codegen) return null;
+    return struct {
+        fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
+            const ah = try common.buildCodecHeader(a, .{ .is_pair1 = a_pair1, .mixed_rate = mixed, .secondary = false, .fc_nhw = !mixed });
+            const bh_codec = try common.buildCodecHeader(a, .{ .is_pair1 = false, .mixed_rate = false, .secondary = true, .fc_nhw = true });
+            const frags_and_helpers = try std.mem.concat(a, u8, &.{ common.FC_SMAT_FRAGS, "\n", project_rows.ROWS_HELPERS });
+            const frags_sx = try common.renamePartB(a, frags_and_helpers, &.{}, &.{}, false);
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(a);
+            try out.appendSlice(a, ah);
+            try out.appendSlice(a, "\n");
+            try out.appendSlice(a, bh_codec);
+            try out.appendSlice(a, "\n");
+            try out.appendSlice(a, frags_sx);
+            if (is_down) {
+                const mid_sx = try common.replaceOptAlloc(a, try common.renamePartB(a, shared_trellis.MID_HEADER, &.{}, &.{}, false), "bfloat16_t operator[](uint i) const {", "bfloat16_t operator[](uint i) const thread {");
+                try out.appendSlice(a, "\n");
+                try out.appendSlice(a, mid_sx);
+            } else if (with_logit) {
+                const rh = try buildRidersHeaderFc(a);
+                try out.appendSlice(a, "\n");
+                try out.appendSlice(a, rh);
+            }
+            return out.toOwnedSlice(a);
+        }
+    }.f;
+}
+
+fn srcFoldTrellisSimd(comptime mixed: bool, comptime kind: common.RgKind, comptime with_logit: bool, comptime a_pair1: bool) ?custom.SourceFn {
+    if (!custom.is_codegen) return null;
+    const is_down = (kind == .down or kind == .down_prepared);
+    return struct {
+        fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
+            const a_body: []const u8 = if (mixed)
+                try buildMixedRateBody(a, kind, 0, a_pair1)
+            else blk: {
+                const raw = try common.fcCleanSource(a, if (is_down) src_fused.DOWN_FUSED_SOURCE else src_fused.PAIR_GEMV_SOURCE);
+                break :blk try common.fcSingleRateNhw(a, raw);
+            };
+            // Pure-SIMD Part B (`shared_trellis` `ROWS_SMAT_SOURCE`): always KPH=1, TGRP=4, FOLD=0, GROUPS=1.
+            // `ROW_CAP=16` (`MB=2`) with `if (uint(S_ROWS) > 8u)` dead-code eliminated at PSO specialization when `S_ROWS <= 8`.
+            const raw_tr = if (is_down) shared_trellis.DOWN_SIMD_SOURCE else project_rows.ROWS_SMAT_SOURCE;
+            var tr_body = try common.transformRowsSource(a, raw_tr, .smat, false);
+            tr_body = try common.replaceAllAlloc(a, tr_body, "uint(KPH)", "1u");
+            tr_body = try common.replaceOptAlloc(a, tr_body, "KPH", "1");
+            tr_body = try common.replaceAllAlloc(a, tr_body, "uint(ROW_CAP)", "16u");
+            tr_body = try common.replaceAllAlloc(a, tr_body, "if (GROUPS > 1) {", "if constexpr (false) {");
+            tr_body = try common.replaceAllAlloc(a, tr_body, "if (FOLD != 0 || KPARTS > 1u)", "if constexpr (false)");
+            tr_body = try common.replaceAllAlloc(a, tr_body, "if (FOLD != 0) {", "if constexpr (false) {");
+            tr_body = try common.replaceAllAlloc(a, tr_body, "} else if (KPARTS > 1u) {", "} else if constexpr (false) {");
+            tr_body = try common.replaceOptAlloc(a, tr_body, "GROUPS", "1");
+            tr_body = try common.replaceOptAlloc(a, tr_body, "FOLD", "0");
             const tr_fc = try common.fcSingleRateNhw(a, tr_body);
 
             const b_full: []const u8 = if (!is_down and with_logit) blk: {
@@ -788,8 +865,94 @@ pub const fz_simd_specs = blk: {
         foldAffineSpec(false, .pair, true, true),
         foldAffineSpec(false, .down, false, false),
         foldAffineSpec(false, .down, false, true),
+        // 4. Qwen4 pure-SIMD trellis folded (rg_fold & gated_fold, Part B = ROWS_SMAT 128t TG)
+        foldTrellisSimdSpec(true, .pair, false, false),
+        foldTrellisSimdSpec(true, .pair, false, true),
+        foldTrellisSimdSpec(true, .pair, true, false),
+        foldTrellisSimdSpec(true, .pair, true, true),
+        foldTrellisSimdSpec(true, .pair_prepared, false, false),
+        foldTrellisSimdSpec(true, .pair_prepared, false, true),
+        foldTrellisSimdSpec(true, .pair_prepared, true, false),
+        foldTrellisSimdSpec(true, .pair_prepared, true, true),
+        foldTrellisSimdSpec(true, .pair_split, false, false),
+        foldTrellisSimdSpec(true, .pair_split, false, true),
+        foldTrellisSimdSpec(true, .pair_split, true, false),
+        foldTrellisSimdSpec(true, .pair_split, true, true),
+        foldTrellisSimdSpec(true, .down, false, false),
+        foldTrellisSimdSpec(true, .down, false, true),
+        foldTrellisSimdSpec(true, .down_prepared, false, false),
+        foldTrellisSimdSpec(true, .down_prepared, false, true),
+        foldTrellisSimdSpec(false, .pair, false, false),
+        foldTrellisSimdSpec(false, .pair, false, true),
+        foldTrellisSimdSpec(false, .pair, true, false),
+        foldTrellisSimdSpec(false, .pair, true, true),
+        foldTrellisSimdSpec(false, .down, false, false),
+        foldTrellisSimdSpec(false, .down, false, true),
     };
 };
+
+fn foldTrellisSimdSpec(comptime mixed: bool, comptime kind: common.RgKind, comptime with_logit: bool, comptime a_pair1: bool) KernelSpec {
+    const is_down = (kind == .down or kind == .down_prepared);
+    const nm = (if (mixed) "sushi_rg_fold_" else "sushi_gated_fold_") ++
+        @tagName(kind) ++
+        (if (with_logit) "_logit" else "") ++
+        "_tr_simd" ++
+        (if (a_pair1) "_ap1" else "_asc");
+
+    const a_ins_pair_rg = [_]InputSlot{ common.inSlot("x", common.fix(.bfloat16)), common.inSlot("suhg", common.fix(.float16)), common.inSlot("suhu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) };
+    const a_ins_pair_prep_rg = [_]InputSlot{ common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) };
+    const a_ins_pair_gt = [_]InputSlot{ common.inSlot("x", common.fix(.bfloat16)), common.inSlot("suhg", common.fix(.float16)), common.inSlot("suhu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)) };
+    const a_ins_down_rg = [_]InputSlot{ common.inSlot("ig", common.fix(.float32)), common.inSlot("iu", common.fix(.float32)), common.inSlot("trellis", common.fix(.uint16)), common.inSlot("svhg", common.fix(.float16)), common.inSlot("svhu", common.fix(.float16)), common.inSlot("suhd", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) };
+    const a_ins_down_prep_rg = [_]InputSlot{ common.inSlot("middle", common.fix(.float16)), common.inSlot("trellis", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) };
+    const a_ins_down_gt = [_]InputSlot{ common.inSlot("ig", common.fix(.float32)), common.inSlot("iu", common.fix(.float32)), common.inSlot("trellis", common.fix(.uint16)), common.inSlot("svhg", common.fix(.float16)), common.inSlot("svhu", common.fix(.float16)), common.inSlot("suhd", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)) };
+
+    const a_ins = switch (kind) {
+        .pair, .pair_split => if (mixed) &a_ins_pair_rg else &a_ins_pair_gt,
+        .pair_prepared => &a_ins_pair_prep_rg,
+        .down => if (mixed) &a_ins_down_rg else &a_ins_down_gt,
+        .down_prepared => &a_ins_down_prep_rg,
+    };
+
+    const b_ins_gu = [_]InputSlot{ common.inSlot("s_x", common.fix(.bfloat16)), common.inSlot("s_trellis", common.fix(.uint16)), common.inSlot("s_suh", common.fix(.float16)), common.inSlot("s_svh", common.fix(.float16)) };
+    const b_ins_logit = [_]InputSlot{ common.inSlot("s_lw", common.fix(.uint32)), common.inSlot("s_ls", common.fix(.bfloat16)), common.inSlot("s_lb", common.fix(.bfloat16)) };
+    const b_ins_dn = [_]InputSlot{ common.inSlot("s_x", common.fix(.bfloat16)), common.inSlot("s_trellis", common.fix(.uint16)), common.inSlot("s_suh", common.fix(.float16)), common.inSlot("s_svh", common.fix(.float16)), common.inSlot("s_g1", common.fix(.float32)), common.inSlot("s_g1svh", common.fix(.float16)), common.inSlot("s_sigmoid", common.fix(.bfloat16)) };
+
+    const a_p = if (is_down)
+        (if (mixed) &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL") } else &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("NSPLIT"), common.fcInt("NHW"), common.fcInt("FUNNEL") })
+    else
+        (if (mixed) &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL") } else &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("NSPLIT"), common.fcInt("NHW"), common.fcInt("TOPK"), common.fcInt("FUNNEL") });
+
+    const b_base = [_]ParamSpec{
+        common.fcInt("S_IDIM"), common.fcInt("S_ODIM"), common.fcInt("S_ROWS"), common.ign("S_GROUPS"), common.ign("S_TGRP"), common.ign("S_KPH"), common.fcInt("S_NSPLIT"), common.fcInt("S_CHUNK"), common.ign("S_FOLD"), common.fcInt("S_NHW"), common.fcInt("S_SB1"), common.fcInt("S_SB2"), common.fcInt("S_SB3"), common.ign("S_UNR"), common.ign("S_R32"), common.ign("S_SW"),
+    };
+    const b_extra = if (is_down)
+        &[_]ParamSpec{ common.fcInt("S_GNSPLIT"), common.fcInt("S_GODIM"), common.fcInt("S_GWIDTH") }
+    else if (with_logit)
+        &[_]ParamSpec{ common.fcInt("S_K"), common.fcInt("S_LGS"), common.fcInt("S_TILES") }
+    else
+        &[_]ParamSpec{};
+
+    return .{
+        .name = nm,
+        .nax = false,
+        .header_fn = hdrFoldTrellisSimd(mixed, is_down, with_logit, a_pair1),
+        .source_fn = srcFoldTrellisSimd(mixed, kind, with_logit, a_pair1),
+        .inputs = if (is_down)
+            a_ins ++ &b_ins_dn
+        else if (with_logit)
+            a_ins ++ &b_ins_gu ++ &b_ins_logit
+        else
+            a_ins ++ &b_ins_gu,
+        .outputs = if (is_down)
+            &.{ common.outSlot("y", common.fix(.float16)), common.outSlot("s_y", common.fix(.float32)) }
+        else if (with_logit)
+            &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)), common.outSlot("s_y", common.fix(.float32)), common.outSlot("s_gl", common.fix(.bfloat16)) }
+        else
+            &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)), common.outSlot("s_y", common.fix(.float32)) },
+        .params = a_p ++ &b_base ++ b_extra ++ &fz_grid_params,
+        .fc_filter = if (is_down) common.capDownPrepared else common.capPairPrepared,
+    };
+}
 
 fn foldTrellisSpec(comptime mixed: bool, comptime kind: common.RgKind, comptime with_logit: bool, comptime a_pair1: bool) KernelSpec {
     const is_down = (kind == .down or kind == .down_prepared);

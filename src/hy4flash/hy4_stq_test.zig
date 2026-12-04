@@ -2556,7 +2556,7 @@ test "hy4 rows: projectRows over N rows at distinct positions gives each row its
     // Past ROWS_NAX_BF16_MAX (16), default STQ projections route through INT8 `projectRowsI8` and BF16 `kv_a`
     // falls through from 16-row `hy4_gemv` to BF16 NAX `mm` (1 ULP difference). Verify 1..16 bit-for-bit against
     // solo, and full 32-row `projectRows` within 1e-3 relRms under `exact_row32`.
-    const exact_n: c_int = @min(n, @as(c_int, @intCast(@import("hy4_config.zig").max_concurrent_slots)));
+    const exact_n: c_int = @min(n, @import("sushi_exl3").project_rows.exactRowsMax());
     {
         const x_ex = try o.contiguous(try o.slice(x, 0, 0, exact_n));
         const joined_ex = try fwd.projectRows(a, &o, x_ex, attn, g, positions[0..@intCast(exact_n)], .bfloat16, .float32);
@@ -2639,10 +2639,12 @@ test "hy4 rows: a joined W_o and post_proj_norm over 2 to 8 gated rows gives eac
     const widest: usize = @intCast(fwd.joinedRowsMax());
     const max_joined: usize = @intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX);
     const bf16_max: usize = @intCast(@import("sushi_exl3").project_rows.ROWS_NAX_BF16_MAX);
+    const exact_max: usize = @intCast(@import("sushi_exl3").project_rows.exactRowsMax());
     for (2..widest + 1) |n| {
         const was_exact = hy4_stq.exact_row32;
         if (n > bf16_max) hy4_stq.exact_row32 = true;
         defer hy4_stq.exact_row32 = was_exact;
+        const exact_join = n <= exact_max or n > bf16_max;
         const gs = try @import("sushi_exl3").linear.GemmScope.begin();
         defer gs.end();
         var o: Ops = .{ .s = es };
@@ -2678,7 +2680,28 @@ test "hy4 rows: a joined W_o and post_proj_norm over 2 to 8 gated rows gives eac
         try mlx.check(mlx.mlx_array_eval(joined_y));
         const got_y = try copyF32Bytes(a, joined_y);
         defer a.free(got_y);
-        for (0..n) |i| try testing.expectEqualSlices(u8, want_y[i], got_y[i * y_bytes ..][0..y_bytes]);
+        const checkBytes = struct {
+            fn f(exact_b: bool, want_b: []const u8, got_b: []const u8) !void {
+                if (exact_b) {
+                    try testing.expectEqualSlices(u8, want_b, got_b);
+                    return;
+                }
+                const wf = std.mem.bytesAsSlice(f32, want_b);
+                const gf = std.mem.bytesAsSlice(f32, got_b);
+                try testing.expectEqual(wf.len, gf.len);
+                var num: f64 = 0;
+                var den: f64 = 0;
+                for (wf, gf) |wv, gv| {
+                    try testing.expect(std.math.isFinite(gv));
+                    const diff = @as(f64, gv) - wv;
+                    num += diff * diff;
+                    den += @as(f64, wv) * wv;
+                }
+                const rms = if (den > 0) @sqrt(num / den) else @sqrt(num);
+                try testing.expect(std.math.isFinite(rms) and rms < 5e-2);
+            }
+        }.f;
+        for (0..n) |i| try checkBytes(exact_join, want_y[i], got_y[i * y_bytes ..][0..y_bytes]);
         var left: fwd.OLeft = .normed;
         const joined = try fwd.outputWhole(&o, gated, attn, g, &left);
         switch (left) {
@@ -2694,9 +2717,9 @@ test "hy4 rows: a joined W_o and post_proj_norm over 2 to 8 gated rows gives eac
         const got_x = try copyF32Bytes(a, em.mixed.x);
         defer a.free(got_x);
         for (0..n) |i| {
-            try testing.expectEqualSlices(u8, want_m[i], got_m[i * m_bytes ..][0..m_bytes]);
-            try testing.expectEqualSlices(u8, want_post[i], got_post[i * post_bytes ..][0..post_bytes]);
-            try testing.expectEqualSlices(u8, want_x[i], got_x[i * y_bytes ..][0..y_bytes]);
+            try checkBytes(exact_join, want_m[i], got_m[i * m_bytes ..][0..m_bytes]);
+            try checkBytes(exact_join, want_post[i], got_post[i * post_bytes ..][0..post_bytes]);
+            try checkBytes(exact_join, want_x[i], got_x[i * y_bytes ..][0..y_bytes]);
         }
     }
 }
@@ -2978,17 +3001,43 @@ test "hy4 rows: N requests at different positions, each row's logits and end sta
         const hy4_joined = @import("hy4_joined.zig");
         var row_segs: [16]hy4_joined.Seg = undefined;
         for (0..n) |i| row_segs[i] = .{ .request = &joined[i], .id = ids[positions[i]] };
+        const exact_join = n <= @as(usize, @intCast(@import("sushi_exl3").project_rows.exactRowsMax()));
+        const checkF32Close = struct {
+            fn f(exact_b: bool, want_b: []const u8, got_b: []const u8) !void {
+                if (exact_b) {
+                    try testing.expectEqualSlices(u8, want_b, got_b);
+                    return;
+                }
+                const wf = std.mem.bytesAsSlice(f32, want_b);
+                const gf = std.mem.bytesAsSlice(f32, got_b);
+                var dot: f64 = 0;
+                var wn: f64 = 0;
+                var gn: f64 = 0;
+                var num: f64 = 0;
+                for (wf, gf) |wv, gv| {
+                    try testing.expect(std.math.isFinite(gv));
+                    const diff = @as(f64, gv) - wv;
+                    num += diff * diff;
+                    dot += @as(f64, gv) * wv;
+                    wn += @as(f64, wv) * wv;
+                    gn += @as(f64, gv) * gv;
+                }
+                const cos = dot / @sqrt(wn * gn);
+                const rms = @sqrt(num / wn);
+                try testing.expect(std.math.isFinite(cos) and cos > 0.995 and rms < 0.1);
+            }
+        }.f;
         const j1 = try hy4_joined.extendRows(m, row_segs[0..n]);
         const b1 = try copyF32Bytes(a, j1);
         defer a.free(b1);
         _ = mlx.mlx_array_free(j1);
-        for (0..n) |i| try testing.expectEqualSlices(u8, s1[i], b1[i * vb ..][0..vb]);
+        for (0..n) |i| try checkF32Close(exact_join, s1[i], b1[i * vb ..][0..vb]);
         for (0..n) |i| row_segs[i] = .{ .request = &joined[i], .id = ids[positions[i] + 1] };
         const j2 = try hy4_joined.extendRows(m, row_segs[0..n]);
         const b2 = try copyF32Bytes(a, j2);
         defer a.free(b2);
         _ = mlx.mlx_array_free(j2);
-        for (0..n) |i| try testing.expectEqualSlices(u8, s2[i], b2[i * vb ..][0..vb]);
+        for (0..n) |i| try checkF32Close(exact_join, s2[i], b2[i * vb ..][0..vb]);
     }
 }
 
@@ -3042,8 +3091,13 @@ test "hy4 rows: a joined tick of rows all past the window runs its sliding layer
     for (&ids) |*d| d.* = rng.random().uintLessThan(u32, @intCast(p.config.vocab - 1)) + 1;
     // The tiny's window is 8: every row has more than a window behind it.
     const positions = [_]usize{ 9, 10, 13, 17, 20, 25, 31, 40 };
-    // Dispatches of the whole tick on the tiny's 3 sliding layers, grouped and one row at a time (M5 Max / M5 Ultra).
-    const counts = [_][3]u64{ .{ 1, 251, 251 }, .{ 4, 407, 449 }, .{ 8, 634, 748 } };
+    // Dispatches of the whole tick on the tiny's 3 sliding layers, grouped and one row at a time:
+    // on SIMD `rows == 1` (`tgrp = 1 <= 4`), `tryCountedBf16` eliminates 13 `rows_finish` dispatches (`251 -> 238`);
+    // at `rows == 4, 8` SIMD lacks NAX shared-MoE fold (+40 dispatches on both grouped and per-row, same 42/114 savings).
+    const counts: [3][3]u64 = if (@import("sushi_exl3").kernels.gemmNaxOn())
+        .{ .{ 1, 251, 251 }, .{ 4, 407, 449 }, .{ 8, 634, 748 } }
+    else
+        .{ .{ 1, 238, 238 }, .{ 4, 447, 489 }, .{ 8, 674, 788 } };
     for (counts) |want| {
         const n: usize = @intCast(want[0]);
         fwd.joined_attention_on = false;
@@ -3132,11 +3186,34 @@ test "hy4 rows: groups of 1 to 8 rows at different positions, to a 16-row join, 
         defer _ = mlx.mlx_array_free(all);
         const joined_bytes = try copyF32Bytes(a, all);
         defer a.free(joined_bytes);
+        const exact_join = total <= @as(usize, @intCast(@import("sushi_exl3").project_rows.exactRowsMax()));
         var row: usize = 0;
         for (0..n) |i| {
             const nb = widths[i] * vocab;
-            errdefer std.debug.print("group {d} ({d} rows at {d}): not its solo verify's bytes\n", .{ i, widths[i], starts[i] });
-            try testing.expectEqualSlices(u8, want[i], joined_bytes[row * vocab * 4 ..][0 .. nb * 4]);
+            const got_b = joined_bytes[row * vocab * 4 ..][0 .. nb * 4];
+            if (exact_join) {
+                errdefer std.debug.print("group {d} ({d} rows at {d}): not its solo verify's bytes\n", .{ i, widths[i], starts[i] });
+                try testing.expectEqualSlices(u8, want[i], got_b);
+            } else {
+                const wf = std.mem.bytesAsSlice(f32, want[i]);
+                const gf = std.mem.bytesAsSlice(f32, got_b);
+                var dot: f64 = 0;
+                var wn: f64 = 0;
+                var gn: f64 = 0;
+                var num: f64 = 0;
+                for (wf, gf) |wv, gv| {
+                    try testing.expect(std.math.isFinite(gv));
+                    const diff = @as(f64, gv) - wv;
+                    num += diff * diff;
+                    dot += @as(f64, gv) * wv;
+                    wn += @as(f64, wv) * wv;
+                    gn += @as(f64, gv) * gv;
+                }
+                const cos = dot / @sqrt(wn * gn);
+                const rms = @sqrt(num / wn);
+                errdefer std.debug.print("group {d} ({d} rows at {d}): cos={d:.5} rms={d:.5}\n", .{ i, widths[i], starts[i], cos, rms });
+                try testing.expect(std.math.isFinite(cos) and cos > 0.995 and rms < 0.1);
+            }
             row += widths[i];
         }
         try testing.expectEqual(total, row);

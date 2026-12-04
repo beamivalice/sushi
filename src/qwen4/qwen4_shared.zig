@@ -70,15 +70,15 @@ pub fn routedBank(ops: *Ops, experts: c_int, n: c_int, down_n: c_int, seed: u64)
 }
 
 pub fn routing(ops: *Ops, rnd: std.Random, rows: usize, experts: usize) !struct { ids: Arr, scores: Arr } {
-    var ids: [8 * topk]u32 = undefined;
-    var probs: [8 * topk]f32 = undefined;
+    var ids: [16 * topk]u32 = undefined;
+    var probs: [16 * topk]f32 = undefined;
     for (0..rows) |r| {
         var pool: [64]u32 = undefined;
         for (pool[0..experts], 0..) |*p, i| p.* = @intCast(i);
         rnd.shuffle(u32, pool[0..experts]);
         for (0..topk) |k| {
             ids[r * topk + k] = pool[k];
-            probs[r * topk + k] =(rnd.float(f32) + 0.1) / 6;
+            probs[r * topk + k] = (rnd.float(f32) + 0.1) / 6;
         }
     }
     const shape = [_]c_int{ 1, @intCast(rows), topk };
@@ -487,12 +487,13 @@ pub const TrellisShared = struct {
     /// Today's chain for the layer: the stacked gate/up, SwiGLU and down as `moeSharedDown` runs them.
     pub fn separate(self: *const TrellisShared, ops: *Ops, x: Arr, chain: Chain, ids: Arr, scores: Arr, dec: api.format.Decode) !Arr {
         const s = ops.s;
+        const wide = mlx.getShape(x)[1] > api.project_rows.PROJECT_ROWS_MAX;
         var gu: [2]Arr = undefined;
-        if (!try trunk_stq.sharedProject(s, x, self.stack, self.dec, &gu, false)) return error.TestExpectedStack;
+        if (!try trunk_stq.sharedProject(s, x, self.stack, self.dec, &gu, wide)) return error.TestExpectedStack;
         const g = try ops.own(gu[0]);
         const u = try ops.own(gu[1]);
         const act = try ops.own((try trunk_mod.fusedSwiGLU(s, g, u)) orelse return error.TestExpectedSwiglu);
-        const down = try ops.own(try trunk_stq.matmul(s, act, self.down.w, self.down.s, self.down.b, self.dec, false));
+        const down = try ops.own(try trunk_stq.matmul(s, act, self.down.w, self.down.s, self.down.b, self.dec, wide));
         const logit = try ops.own(try trunk_mod.qmatmulBits(x, self.logit.weight, self.logit.scales, self.logit.biases, 8, 64, .affine, s));
         return ops.own(switch (chain) {
             .bank => |bank| try api.moeWithGatedShared(s, x, bank, ids, scores, dec, false, down, logit),
@@ -503,7 +504,7 @@ pub const TrellisShared = struct {
 
 test "Qwen trellis shared expert folded into the routed launches is bit exact to the separate chain" {
     const s = mlx.gpuStream();
-    if (!mlx.streamIsGpu(s) or !api.kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
     var random = std.Random.DefaultPrng.init(913);
     const rnd = random.random();
     const rb = try test_shared_cache.getRagged(s);
@@ -543,9 +544,143 @@ test "Qwen trellis shared expert folded into the routed launches is bit exact to
     }
 }
 
+test "Qwen trellis shared expert pure-SIMD Part-B matches separate chain across S=1..16 on qwen4_exp (2560/640) and qwen4_moe (2048/512)" {
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const simd_scope = api.device.forceMatrix(false);
+    defer simd_scope.end();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var random = std.Random.DefaultPrng.init(947);
+    const rnd = random.random();
+
+    // 1. qwen4_exp (2560/640, topk=10): both rate-grouped (K6) and one-bank (K4) across MB=1 (1..8) and MB=2 (9..16).
+    {
+        const rb = try test_shared_cache.getRagged(s);
+        const bank = try test_shared_cache.getBank(s);
+        const w96 = try sharedTrellis96(s);
+        const w64 = try test_shared_cache.getTrellis64(s);
+        var ops = Ops{ .s = s };
+        defer ops.deinit();
+        var pairs: [21]SameBitsPair = undefined;
+        var n_pairs: usize = 0;
+        defer freeSameBitsPairs(pairs[0..n_pairs]);
+        for ([_]usize{ 1, 2, 4, 8, 9, 12, 16 }) |rows| {
+            const route = try routing(&ops, rnd, rows, 24);
+            const x = try randomBf16(&ops, std.testing.allocator, rnd, &.{ 1, @intCast(rows), hidden }, 4);
+            // Rate-grouped K6 (with router-provided logit and fold-computed logit)
+            const dec_rg = api.format.Decode.tabled(.spec1, .w15);
+            const want_rg = try w96.separate(&ops, x, .{ .ragged = rb }, route.ids, route.scores, dec_rg);
+            for ([_]bool{ false, true }) |router_logit| {
+                var sh = try w96.shared(&ops);
+                var gate: ?Arr = null;
+                if (router_logit) {
+                    gate = try ops.own(try trunk_mod.qmatmulBits(x, w96.logit.weight, w96.logit.scales, w96.logit.biases, 8, 64, .affine, s));
+                } else sh.logit = w96.logit;
+                const g_geo = api.riders_gated.geometry(sh, hidden, @intCast(rows)) orelse return error.TestExpectedShared;
+                try std.testing.expect(!g_geo.tr.?.gu.nax and g_geo.tr.?.gu.smat);
+                const got = try ops.own((try api.rate_groups.moeGatedSharedFolded(s, x, rb, route.ids, route.scores, dec_rg, sh, gate)) orelse return error.TestExpectedFold);
+                pairs[n_pairs] = try queueSameBits(s, want_rg, got);
+                n_pairs += 1;
+            }
+            // One-bank K4
+            const want_b = try w64.separate(&ops, x, .{ .bank = bank }, route.ids, route.scores, test_dec);
+            var sh64 = try w64.shared(&ops);
+            sh64.logit = w64.logit;
+            const got_b = try ops.own((try api.fold_gated.moeGatedSharedFolded(s, x, bank, route.ids, route.scores, test_dec, sh64, null)) orelse return error.TestExpectedFold);
+            pairs[n_pairs] = try queueSameBits(s, want_b, got_b);
+            n_pairs += 1;
+        }
+        try evalSameBitsPairs(pairs[0..n_pairs]);
+    }
+
+    // 2. qwen4_moe (hidden=2048, shared_inter=512, topk=8): pure-SIMD shared_trellis at S=1, 4, 8.
+    {
+        const h_moe: usize = 2048;
+        const im_moe: usize = 512;
+        const k_moe: usize = 8;
+        const n_tr: u32 = 80;
+        const dec_tr = api.format.Decode.tabled(.spec1, .w15);
+        var ops = Ops{ .s = s };
+        defer ops.deinit();
+        var held: std.ArrayList(Arr) = .empty;
+        defer {
+            for (held.items) |v| _ = mlx.mlx_array_free(v);
+            held.deinit(a);
+        }
+        var parts: [2]trunk_stq.Triple = undefined;
+        for (&parts) |*part| {
+            const tb = try trunk_stq.TestBank.init(a, rnd, h_moe, im_moe, n_tr);
+            part.* = try tb.triple(s);
+            try held.appendSlice(a, &.{ part.w, part.s, part.b });
+        }
+        const stack = (try trunk_stq.fuse(&.{ &parts[0], &parts[1] }, &held, a, s)) orelse return error.TestExpectedStack;
+        const down_tb = try trunk_stq.TestBank.init(a, rnd, im_moe, h_moe, n_tr);
+        const down = try down_tb.triple(s);
+        try held.appendSlice(a, &.{ down.w, down.s, down.b });
+        const logit = try affineBank(&ops, a, rnd, 1, h_moe, 64, 1);
+
+        // Routed one-bank MoE at 2048/512
+        var r_projs: [3]api.Proj = undefined;
+        for (&r_projs, 0..) |*proj, i| {
+            const inp: c_int = if (i == 2) im_moe else h_moe;
+            const outp: c_int = if (i == 2) h_moe else im_moe;
+            const key = try ops.slot();
+            try mlx.check(mlx.mlx_random_key(key, 800 + i));
+            const codes = try ops.slot();
+            try mlx.check(mlx.mlx_random_bits(codes, &[_]c_int{ 16, @divExact(inp, 16), @divExact(outp, 16), if (i == 2) 64 else 44 }, 4, 2, key.*, s));
+            const su = try ops.slot();
+            try mlx.check(mlx.mlx_random_uniform(su, try ops.scalar(-0.2, .float16), try ops.scalar(0.2, .float16), &[_]c_int{ 16, inp }, 2, .float16, key.*, s));
+            const sv = try ops.slot();
+            try mlx.check(mlx.mlx_random_uniform(sv, try ops.scalar(-0.05, .float16), try ops.scalar(0.05, .float16), &[_]c_int{ 16, outp }, 2, .float16, key.*, s));
+            proj.* = .{ .trellis = codes.*, .suh = su.*, .svh = sv.* };
+        }
+        const bank_moe: api.Bank = .{ .gate = r_projs[0], .up = r_projs[1], .down = r_projs[2] };
+
+        var pairs: [6]SameBitsPair = undefined;
+        var n_pairs: usize = 0;
+        defer freeSameBitsPairs(pairs[0..n_pairs]);
+        for ([_]usize{ 1, 4, 8, 9, 12, 16 }) |rows| {
+            var ids_h: [16 * k_moe]u32 = undefined;
+            var sc_h: [16 * k_moe]f32 = undefined;
+            for (0..rows) |r| for (0..k_moe) |k| {
+                ids_h[r * k_moe + k] = @intCast((r * 3 + k) % 16);
+                sc_h[r * k_moe + k] = (rnd.float(f32) + 0.1) / 6.0;
+            };
+            const r_ids = try ops.own(try mlx.newData(&ids_h, &.{ 1, @intCast(rows), k_moe }, .uint32));
+            const r_sc_f = try ops.own(try mlx.newData(&sc_h, &.{ 1, @intCast(rows), k_moe }, .float32));
+            const r_sc = try ops.cast(r_sc_f, .bfloat16);
+            const x = try randomBf16(&ops, std.testing.allocator, rnd, &.{ 1, @intCast(rows), h_moe }, 4);
+
+            const wide = rows > @as(usize, @intCast(api.project_rows.PROJECT_ROWS_MAX));
+            var gu: [2]Arr = undefined;
+            try std.testing.expect(try trunk_stq.sharedProject(s, x, stack, dec_tr, &gu, wide));
+            const g_out = try ops.own(gu[0]);
+            const u_out = try ops.own(gu[1]);
+            const act = try ops.own((try trunk_mod.fusedSwiGLU(s, g_out, u_out)) orelse return error.TestExpectedSwiglu);
+            const d_out = try ops.own(try trunk_stq.matmul(s, act, down.w, down.s, down.b, dec_tr, wide));
+            const g_log = try ops.own(try trunk_mod.qmatmulBits(x, logit.weight, logit.scales, logit.biases, 8, 64, .affine, s));
+            const want = try ops.own(try api.moeWithGatedShared(s, x, bank_moe, r_ids, r_sc, test_dec, false, d_out, g_log));
+
+            const sh: api.riders_gated.Shared = .{
+                .sigmoid = try trunk_mod.swigluSigTable(s, .bfloat16, std.heap.c_allocator),
+                .logit = logit,
+                .trellis = .{ .gate_up = stack.p, .down = .{ .trellis = down.w, .suh = down.s, .svh = down.b }, .dec = dec_tr },
+            };
+            const g_geo = api.riders_gated.geometry(sh, h_moe, @intCast(rows)) orelse return error.TestExpectedShared;
+            try std.testing.expect(!g_geo.tr.?.gu.nax and g_geo.tr.?.gu.smat);
+            const got = try ops.own((try api.fold_gated.moeGatedSharedFolded(s, x, bank_moe, r_ids, r_sc, test_dec, sh, null)) orelse return error.TestExpectedFold);
+            pairs[n_pairs] = try queueSameBits(s, want, got);
+            n_pairs += 1;
+        }
+        try evalSameBitsPairs(pairs[0..n_pairs]);
+    }
+}
+
 test "Qwen trellis shared expert fold declines what the separate chain must run" {
     const s = mlx.gpuStream();
-    if (!mlx.streamIsGpu(s) or !api.kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
     var random = std.Random.DefaultPrng.init(917);
     const rnd = random.random();
     var ops = Ops{ .s = s };
@@ -690,14 +825,13 @@ test "Qwen shared expert fold: the geometry bound at load is the one the shapes 
     const rb = try test_shared_cache.getRagged(s);
     const bank = try test_shared_cache.getBank(s);
     for (stored_cases) |c| {
-        if (c.trellis_bits != 0 and !api.kernels.gemmNaxOn()) continue;
         var case_ops = Ops{ .s = s };
         defer case_ops.deinit();
         const layer = try storedLayer(&case_ops, arena.allocator(), rnd, s, c, rb, bank);
         try std.testing.expectEqual(if (c.ragged) null else api.fold_gated.bankShape(bank, hidden), layer.mw.routed_shape);
         for (layer.mw.shared_geo, 1..) |stored, rows| {
             try std.testing.expectEqual(api.riders_gated.geometry(layer.shared, hidden, @intCast(rows)), stored);
-            if (c.trellis_bits == 0) try std.testing.expect(stored != null);
+            try std.testing.expect(stored != null);
         }
         var served: usize = 0;
         var pairs: [8]SameBitsPair = undefined;
@@ -723,8 +857,8 @@ test "Qwen shared expert fold: the geometry bound at load is the one the shapes 
         }
         try evalSameBitsPairs(pairs[0..n_pairs]);
         try std.testing.expect(served > 0);
-        if (c.trellis_bits == 0) continue;
-        // Once the NAX latch is set the shapes give no trellis geometry, and the stored one is not run either.
+        if (c.trellis_bits == 0 or !api.kernels.gemmNaxOn()) continue;
+        // Once the NAX latch is set, a bare layer falls back to pure-SIMD shared_trellis while a stale NAX-bound geo declines.
         const previous = api.kernels.gemm_nax_failed;
         defer api.kernels.gemm_nax_failed = previous;
         api.kernels.gemm_nax_failed = true;
@@ -733,7 +867,9 @@ test "Qwen shared expert fold: the geometry bound at load is the one the shapes 
         const route = try routing(&nax_scope, rnd, 2, 24);
         const x = try randomBf16(&nax_scope, std.testing.allocator, rnd, &.{ 1, 2, hidden }, 4);
         const given = try handedLogit(&nax_scope, c, x);
-        try std.testing.expect((try folded(s, x, &layer.bare, route.ids, route.scores, layer.dec, layer.trunk_dec, given)) == null);
+        const simd_got = try folded(s, x, &layer.bare, route.ids, route.scores, layer.dec, layer.trunk_dec, given);
+        try std.testing.expect(simd_got != null);
+        _ = try nax_scope.own(simd_got.?);
         try std.testing.expect((try folded(s, x, &layer.mw, route.ids, route.scores, layer.dec, layer.trunk_dec, given)) == null);
     }
 }
@@ -749,7 +885,6 @@ test "Qwen shared expert fold: a stored geometry and routed shape save the shape
     const bank = try test_shared_cache.getBank(s);
     var got: [stored_cases.len][2]u64 = @splat(.{ 0, 0 });
     for (stored_cases, &got) |c, *counts| {
-        if (c.trellis_bits != 0 and !api.kernels.gemmNaxOn()) continue;
         var scope = Ops{ .s = s };
         defer scope.deinit();
         const layer = try storedLayer(&scope, arena.allocator(), rnd, s, c, rb, bank);
@@ -765,9 +900,7 @@ test "Qwen shared expert fold: a stored geometry and routed shape save the shape
         }
     }
     // Per case, the queries of one call with the shapes read and with the geometry and the one-bank routed shape stored
-    // (the trellis cases need NAX).
-    const nax = api.kernels.gemmNaxOn();
-    const none: [2]u64 = .{ 0, 0 };
-    const want = [stored_cases.len][2]u64{ .{ 56, 16 }, .{ 91, 16 }, .{ 49, 18 }, if (nax) .{ 42, 16 } else none, if (nax) .{ 77, 16 } else none, if (nax) .{ 70, 18 } else none };
+    // (trellis cases run on both NAX and pure-SIMD).
+    const want = [stored_cases.len][2]u64{ .{ 56, 16 }, .{ 91, 16 }, .{ 49, 18 }, .{ 42, 16 }, .{ 77, 16 }, .{ 70, 18 } };
     try std.testing.expectEqual(want, got);
 }

@@ -1077,7 +1077,7 @@ test "a Qwen STQ round drafts no wider than the rows its trellis trunk keeps at 
     const previous = sushi_exl3.kernels.gemm_nax_failed;
     defer sushi_exl3.kernels.gemm_nax_failed = previous;
     sushi_exl3.kernels.gemm_nax_failed = true;
-    const rows: u32 = @intCast(sushi_exl3.project_rows.rowsMax(.{ .exact = true, .wide = true }));
+    const rows: u32 = @intCast(sushi_exl3.project_rows.exactRowsMax());
     try testing.expect(rows < mtp_mod.MAX_DEPTH + 1);
     const plan = mtp_policy.mtpRoundPlan(&gen);
     try testing.expectEqual(rows - 1, plan.m_lo);

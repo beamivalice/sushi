@@ -612,14 +612,14 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
         try std.testing.expectEqual(@as(?usize, 16), rowCap(&na_cfg));
     }
 
-    // SIMD machines stay at 8 joined rows and 8 concurrent slots.
+    // SIMD machines join up to 16 rows and 16 concurrent slots via ROWS_SMAT.
     {
         const scope = @import("sushi_exl3").device.forceMatrix(false);
         defer scope.end();
         var simd_cfg = model.ModelConfig{ .model_type = "step5_vl", .expert_resident = true, .cooler = .{ .for_test = true } };
-        try std.testing.expectEqual(@as(usize, 8), sched.hwJoinedRowsMax());
-        try std.testing.expectEqual(@as(usize, 8), coolerRows(&simd_cfg).rows);
-        try std.testing.expectEqual(@as(?usize, 8), rowCap(&simd_cfg));
-        try std.testing.expectEqual(@as(c_int, 8), step5_forward.joinedRowsMax());
+        try std.testing.expectEqual(@as(usize, 16), sched.hwJoinedRowsMax());
+        try std.testing.expectEqual(@as(usize, 16), coolerRows(&simd_cfg).rows);
+        try std.testing.expectEqual(@as(?usize, 16), rowCap(&simd_cfg));
+        try std.testing.expectEqual(@as(c_int, 16), step5_forward.joinedRowsMax());
     }
 }

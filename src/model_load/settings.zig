@@ -682,7 +682,7 @@ test "model settings: Hy4-Flash answers max_concurrent by its load, held to its 
     const scope = @import("sushi_exl3").device.forceMatrix(false);
     defer scope.end();
     try testing.expect(!arch_config.exclusiveDecode(&joins));
-    try testing.expectEqual(@as(u32, 8), arch_flags.settingsFit(&joins).max_concurrent_cap);
+    try testing.expectEqual(@as(u32, 16), arch_flags.settingsFit(&joins).max_concurrent_cap);
     // No setting: the default is one request, joined rows or not.
     applyModelSettings(&joins, .{});
     try testing.expectEqual(@as(u32, 1), joins.max_concurrent);
@@ -692,14 +692,14 @@ test "model settings: Hy4-Flash answers max_concurrent by its load, held to its 
     try testing.expectEqual(@as(u32, 8), joins.max_concurrent);
     applyModelSettings(&off, .{});
     try testing.expectEqual(@as(u32, 1), off.max_concurrent);
-    server_state.setMaxConcurrentFile(16);
+    server_state.setMaxConcurrentFile(24);
     applyModelSettings(&joins, .{});
-    try testing.expectEqual(@as(u32, 8), joins.max_concurrent);
+    try testing.expectEqual(@as(u32, 16), joins.max_concurrent);
     server_state.setMaxConcurrentFile(null);
     applyModelSettings(&joins, .{ .max_concurrent = 4 });
     try testing.expectEqual(@as(u32, 4), joins.max_concurrent);
-    applyModelSettings(&joins, .{ .max_concurrent = 12 });
-    try testing.expectEqual(@as(u32, 8), joins.max_concurrent);
+    applyModelSettings(&joins, .{ .max_concurrent = 20 });
+    try testing.expectEqual(@as(u32, 16), joins.max_concurrent);
 }
 
 test "model settings: max_concurrent is the launch flag, else the model key, else the saved server key, else 1; a value is held to the batch width, and a never-batching arch is fixed at 1" {

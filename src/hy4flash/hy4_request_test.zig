@@ -702,8 +702,8 @@ test "hy4 request: three drafting requests in company verify their drafts as gro
         slots[i] = try submitPending(&sv, prompts[i], max_toks, true);
         made = i + 1;
         try scheduler.runPrefill(&sv.sch, slots[i]);
-        // Keep 3-slot verify within 15 <= ROWS_NAX_BF16_MAX (16) rows so exact BF16+SIMD solo parity holds bit-for-bit.
-        slots[i].legacy_gen.?.drafter_diag = .{ .rows = 5 };
+        // Keep 3-slot verify within `exactRowsMax()` (16 NAX -> 5/slot, 8 SIMD -> 2/slot) so solo parity holds bit-for-bit.
+        slots[i].legacy_gen.?.drafter_diag = .{ .rows = @intCast(@max(2, @divFloor(@as(usize, @intCast(@import("sushi_exl3").project_rows.exactRowsMax())), 3))) };
         try sv.sch.decoding.append(a, slots[i]);
     }
     try testing.expect(m.plans != null);
@@ -801,8 +801,8 @@ test "hy4 request: a request's logits blocks keep one shape across a group tick,
         slots[i] = try submitPending(&sv, prompts[i], max_toks, true);
         made = i + 1;
         try scheduler.runPrefill(&sv.sch, slots[i]);
-        // Keep 3-slot verify within 15 <= ROWS_NAX_BF16_MAX (16) rows so exact BF16+SIMD solo parity holds bit-for-bit.
-        slots[i].legacy_gen.?.drafter_diag = .{ .rows = 5 };
+        // Keep 3-slot verify within `exactRowsMax()` (16 NAX -> 5/slot, 8 SIMD -> 2/slot) so solo parity holds bit-for-bit.
+        slots[i].legacy_gen.?.drafter_diag = .{ .rows = @intCast(@max(2, @divFloor(@as(usize, @intCast(@import("sushi_exl3").project_rows.exactRowsMax())), 3))) };
         try sv.sch.decoding.append(a, slots[i]);
     }
     try testing.expect(m.plans != null);
@@ -892,14 +892,16 @@ fn groupRoundsCut(max_toks: u32, end_at: ?usize) !void {
     var slots: [3]*scheduler.Slot = undefined;
     var made: usize = 0;
     defer for (0..made) |i| endSlot(&sv, slots[i]);
+    const exact_rows: u8 = @intCast(@max(2, @divFloor(@as(usize, @intCast(@import("sushi_exl3").project_rows.exactRowsMax())), 3)));
+    const effective_end: ?usize = if (end_at) |at| @min(at, @as(usize, exact_rows) - 1) else null;
     for (0..3) |i| {
         slots[i] = try submitPending(&sv, prompts[i], max_toks, true);
         made = i + 1;
         try scheduler.runPrefill(&sv.sch, slots[i]);
-        // Keep 3-slot verify within 15 <= ROWS_NAX_BF16_MAX (16) rows so exact BF16+SIMD solo parity holds bit-for-bit.
-        slots[i].legacy_gen.?.drafter_diag = .{ .rows = 5 };
+        // Keep 3-slot verify within `exactRowsMax()` (16 NAX -> 5/slot, 8 SIMD -> 2/slot) so solo parity holds bit-for-bit.
+        slots[i].legacy_gen.?.drafter_diag = .{ .rows = exact_rows };
         try sv.sch.decoding.append(a, slots[i]);
-        if (end_at) |at| {
+        if (effective_end) |at| {
             slots[i].allocator.free(slots[i].eos_token_ids);
             slots[i].eos_token_ids = try slots[i].allocator.dupe(u32, &.{solos[i][at]});
             slots[i].legacy_gen.?.eos_token_ids = slots[i].eos_token_ids;
@@ -930,9 +932,9 @@ fn groupRoundsCut(max_toks: u32, end_at: ?usize) !void {
         const gen = &slots[i].legacy_gen.?;
         try testing.expectEqual(@as(?[]const u8, null), slots[i].error_code);
         // The serial round stops its verify width at the budget and at an end-of-turn draft: the generator's tokens end there.
-        const want: usize = if (end_at) |at| std.mem.indexOfScalar(u32, solos[i], solos[i][at]).? + 1 else max_toks;
+        const want: usize = if (effective_end) |at| std.mem.indexOfScalar(u32, solos[i], solos[i][at]).? + 1 else max_toks;
         try testing.expectEqualSlices(u32, solos[i][0..want], gen.generated_ids.items);
-        if (end_at == null) try testing.expectEqual(slots[i].completion_tokens, gen.completion_tokens);
+        if (effective_end == null) try testing.expectEqual(slots[i].completion_tokens, gen.completion_tokens);
     }
 }
 
@@ -1557,7 +1559,7 @@ test "hy4 request: batched DFly2 draftBatch + grouped verify at N=2, 4, 8 across
     try testing.expect(hy4_sched_knobs.group_ticks_for_test > 0);
     try testing.expectEqual(late_before, mlx.engine.latePipelines());
     const joined_cap: usize = @intCast(@import("hy4_forward.zig").joinedRowsMax());
-    const exact_grouped = max_n * @import("hy4_forward.zig").groupRows(m.config.dfly.draft, joined_cap, max_n) <= @as(usize, @intCast(@import("sushi_exl3").project_rows.ROWS_NAX_BF16_MAX));
+    const exact_grouped = max_n * @import("hy4_forward.zig").groupRows(m.config.dfly.draft, joined_cap, max_n) <= @as(usize, @intCast(@import("sushi_exl3").project_rows.exactRowsMax()));
     for (0..max_n) |i| {
         try testing.expectEqual(@as(?[]const u8, null), slots[i].error_code);
         const got = slots[i].legacy_gen.?.generated_ids.items;

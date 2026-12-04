@@ -728,6 +728,18 @@ pub const FC_SMAT_FRAGS: []const u8 =
     \\    p[1] = smat_pair_fc<Scaled>(hi, 4u, 0u, N);
     \\    p[2] = smat_pair_fc<Scaled>(cur, 12u, 8u, N);
     \\    p[3] = smat_pair_fc<Scaled>(cur, 4u, 0u, N);
+    \\  } else if (N == 80u) {
+    \\    const uint end = 40u * g + 40u;
+    \\    const uint last = (end - 1u) >> 5u;
+    \\    const uint prev = last - 1u;
+    \\    const uint third = prev == 0u ? 39u : prev - 1u;
+    \\    const uint s = (0u - end) & 31u;
+    \\    const uint a = words[last], b = words[prev], c = words[third];
+    \\    const ulong bits = as_type<ulong>(uint2(smat_funnel(a, b, s), smat_funnel(b, c, s)));
+    \\    p[0] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 35u), uint(bits >> 30u)), 80u);
+    \\    p[1] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 25u), uint(bits >> 20u)), 80u);
+    \\    p[2] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 15u), uint(bits >> 10u)), 80u);
+    \\    p[3] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 5u), uint(bits)), 80u);
     \\  } else if (exl3_end(N, 3u) - exl3_end(N, 0u) > 16u || N / 2u - exl3_end(N, 4u) > 16u) {
     \\    const uint W = N / 2u;
     \\    const uint end = W * g + W;
@@ -1045,6 +1057,12 @@ pub const hdr_rg_scalar: usize = 12;
 
 pub const hdr_rg_pair1: usize = 13;
 
+pub const hdr_scalar_rows_smat: usize = 14;
+
+pub const hdr_pair1_rows_smat: usize = 15;
+
+pub const hdr_scalar_rows_smat_cnt: usize = 16;
+
 pub fn exl3HeaderFn(a: std.mem.Allocator, arg: usize) ![]const u8 {
     switch (arg) {
         hdr_scalar => return buildCodecHeader(a, .{ .is_pair1 = false, .fc_nhw = true }),
@@ -1096,6 +1114,18 @@ pub fn exl3HeaderFn(a: std.mem.Allocator, arg: usize) ![]const u8 {
         },
         hdr_rg_scalar => return buildCodecHeader(a, .{ .is_pair1 = false, .mixed_rate = true }),
         hdr_rg_pair1 => return buildCodecHeader(a, .{ .is_pair1 = true, .mixed_rate = true }),
+        hdr_scalar_rows_smat => {
+            const c = try buildCodecHeader(a, .{ .is_pair1 = false, .fc_nhw = true });
+            return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS, project_rows.ROWS_HELPERS });
+        },
+        hdr_pair1_rows_smat => {
+            const c = try buildCodecHeader(a, .{ .is_pair1 = true, .fc_nhw = true });
+            return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS, project_rows.ROWS_HELPERS });
+        },
+        hdr_scalar_rows_smat_cnt => {
+            const c = try buildCodecHeader(a, .{ .is_pair1 = false, .fc_nhw = true });
+            return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS, project_rows.ROWS_HELPERS, project_rows.COUNTED_STORE });
+        },
         else => unreachable,
     }
 }
@@ -1333,8 +1363,10 @@ pub fn findIntTarg(targs: []const RuntimeTarg, name: []const u8) ?i32 {
     return null;
 }
 
-/// Transforms `project_rows` SIMD or NAX body to FC-safe MSL (`IDIM, ODIM, ROWS, GROUPS, NSPLIT, CHUNK, FOLD, SB1..3, R32, SW` as FCs).
-pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, is_nax: bool, is_counted: bool) ![]u8 {
+pub const RowsSourceKind = enum { simd, smat, nax };
+
+/// Transforms `project_rows` SIMD, SMAT, or NAX body to FC-safe MSL (`IDIM, ODIM, ROWS, GROUPS, NSPLIT, CHUNK, FOLD, SB1..3, R32, SW` as FCs).
+pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSourceKind, is_counted: bool) ![]u8 {
     var s = try a.dupe(u8, base);
     // Common ROWS_HEAD CT->FC conversions
     s = try replaceOnceAlloc(a, s, "constexpr uint OT = uint(ODIM) / TILE;", "const uint OT = uint(ODIM) / TILE;");
@@ -1345,21 +1377,32 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, is_nax: bool,
     s = try replaceOnceAlloc(a, s, "if constexpr (uint(SB1) < uint(ODIM)) {", "if (uint(SB1) < uint(ODIM)) {");
     s = try replaceOptAlloc(a, s, "static_assert(GROUPS == 1, \"a launch that reads partials has one bank\");", "");
 
-    if (is_nax) {
-        s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = uint(ROWS) * KPARTS * 128u;", "constexpr uint PART_F = uint(ROW_CAP) * KPARTS * 128u;");
-        s = try replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp, lane)", "rows_wfrag<N>(wp, lane, uint(R32), uint(SW))");
-        s = try replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp + PACKED_W, lane)", "rows_wfrag<N>(wp + PACKED_W, lane, uint(R32), uint(SW))");
-        s = try replaceOnceAlloc(a, s, "if constexpr (FOLD || KPARTS > 1u) tgm[", "if (FOLD != 0 || KPARTS > 1u) tgm[");
-        s = try replaceOnceAlloc(a, s, "if constexpr (FOLD) {", "if (FOLD != 0) {");
-        s = try replaceOnceAlloc(a, s, "} else if constexpr (KPARTS > 1u) {", "} else if (KPARTS > 1u) {");
-    } else {
-        s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = uint(ROWS) * KPARTS * TGT * 16u;", "constexpr uint PART_F = uint(ROW_CAP) * KPARTS * TGT * 16u;");
-        s = try replaceOnceAlloc(a, s, "float acc[ROWS][2][2] = {};", "float acc[ROW_CAP][2][2] = {};");
-        s = try replaceOnceAlloc(a, s, "if constexpr (uint(ROWS) > 0u) {\n        constexpr uint RN = uint(ROWS) - 0u < 4u ? uint(ROWS) - 0u : 4u;", "if (uint(ROWS) > 0u) {\n        const uint RN = uint(ROWS) < 4u ? uint(ROWS) : 4u;");
-        s = try replaceOnceAlloc(a, s, "if constexpr (uint(ROWS) > 4u) {\n        constexpr uint RN = uint(ROWS) - 4u < 4u ? uint(ROWS) - 4u : 4u;", "if constexpr (ROW_CAP > 4) { if (uint(ROWS) > 4u) {\n        const uint RN = uint(ROWS) - 4u < 4u ? uint(ROWS) - 4u : 4u;");
-        // Close the extra `{` opened by `if constexpr (ROW_CAP > 4) {` right after the second block.
-        s = try replaceOnceAlloc(a, s, "acc[4u + r][o][p >> 1u] = fma(i2.y, wd[o][p].y, fma(i2.x, wd[o][p].x, acc[4u + r][o][p >> 1u]));\n            }\n          }\n        }\n      }", "acc[4u + r][o][p >> 1u] = fma(i2.y, wd[o][p].y, fma(i2.x, wd[o][p].x, acc[4u + r][o][p >> 1u]));\n            }\n          }\n        }\n      } }");
-        s = try replaceOnceAlloc(a, s, "if constexpr (FOLD) {", "if (FOLD != 0) {");
+    switch (kind) {
+        .nax => {
+            s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = uint(ROWS) * KPARTS * 128u;", "constexpr uint PART_F = uint(ROW_CAP) * KPARTS * 128u;");
+            s = try replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp, lane)", "rows_wfrag<N>(wp, lane, uint(R32), uint(SW))");
+            s = try replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp + PACKED_W, lane)", "rows_wfrag<N>(wp + PACKED_W, lane, uint(R32), uint(SW))");
+            s = try replaceOnceAlloc(a, s, "if constexpr (FOLD || KPARTS > 1u) tgm[", "if (FOLD != 0 || KPARTS > 1u) tgm[");
+            s = try replaceOnceAlloc(a, s, "if constexpr (FOLD) {", "if (FOLD != 0) {");
+            s = try replaceOnceAlloc(a, s, "} else if constexpr (KPARTS > 1u) {", "} else if (KPARTS > 1u) {");
+        },
+        .smat => {
+            s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = uint(ROWS) * KPARTS * 128u;", "constexpr uint PART_F = uint(ROW_CAP) * KPARTS * 128u;");
+            s = try replaceOnceAlloc(a, s, "constexpr uint MB = (uint(ROWS) + 7u) / 8u;", "constexpr uint MB = (uint(ROW_CAP) + 7u) / 8u;");
+            s = try replaceOptAlloc(a, s, "if constexpr (EXL3_LANE_FIRST == 0u) {", "if (EXL3_LANE_FIRST == 0u) {");
+            s = try replaceAllAlloc(a, s, "if constexpr (FOLD || KPARTS > 1u) tgm[", "if (FOLD != 0 || KPARTS > 1u) tgm[");
+            s = try replaceOnceAlloc(a, s, "if constexpr (FOLD) {", "if (FOLD != 0) {");
+            s = try replaceOnceAlloc(a, s, "} else if constexpr (KPARTS > 1u) {", "} else if (KPARTS > 1u) {");
+        },
+        .simd => {
+            s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = uint(ROWS) * KPARTS * TGT * 16u;", "constexpr uint PART_F = uint(ROW_CAP) * KPARTS * TGT * 16u;");
+            s = try replaceOnceAlloc(a, s, "float acc[ROWS][2][2] = {};", "float acc[ROW_CAP][2][2] = {};");
+            s = try replaceOnceAlloc(a, s, "if constexpr (uint(ROWS) > 0u) {\n        constexpr uint RN = uint(ROWS) - 0u < 4u ? uint(ROWS) - 0u : 4u;", "if (uint(ROWS) > 0u) {\n        const uint RN = uint(ROWS) < 4u ? uint(ROWS) : 4u;");
+            s = try replaceOnceAlloc(a, s, "if constexpr (uint(ROWS) > 4u) {\n        constexpr uint RN = uint(ROWS) - 4u < 4u ? uint(ROWS) - 4u : 4u;", "if constexpr (ROW_CAP > 4) { if (uint(ROWS) > 4u) {\n        const uint RN = uint(ROWS) - 4u < 4u ? uint(ROWS) - 4u : 4u;");
+            // Close the extra `{` opened by `if constexpr (ROW_CAP > 4) {` right after the second block.
+            s = try replaceOnceAlloc(a, s, "acc[4u + r][o][p >> 1u] = fma(i2.y, wd[o][p].y, fma(i2.x, wd[o][p].x, acc[4u + r][o][p >> 1u]));\n            }\n          }\n        }\n      }", "acc[4u + r][o][p >> 1u] = fma(i2.y, wd[o][p].y, fma(i2.x, wd[o][p].x, acc[4u + r][o][p >> 1u]));\n            }\n          }\n        }\n      } }");
+            s = try replaceOnceAlloc(a, s, "if constexpr (FOLD) {", "if (FOLD != 0) {");
+        },
     }
 
     if (is_counted) {

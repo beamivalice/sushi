@@ -60,12 +60,31 @@ pub fn moe(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array,
     return moeOutput(s, x, bank, inds, scores, dec, verify_rows, mlx.mlx_array_dtype(x), null, null);
 }
 
+fn sharedMatchesRows(shared: mlx.mlx_array, xsh: []const c_int, rows: c_int, d: c_int) bool {
+    const vsh = mlx.getShape(shared);
+    if (std.mem.eql(c_int, vsh, xsh)) return true;
+    return vsh.len == 2 and vsh[0] == rows and vsh[1] == d;
+}
+
+fn sharedGateMatchesRows(gate: mlx.mlx_array, xsh: []const c_int, rows: c_int) bool {
+    if (mlx.mlx_array_size(gate) != @as(usize, @intCast(rows))) return false;
+    const gsh = mlx.getShape(gate);
+    if (rows == 1 and gsh.len == 0) return true;
+    if (gsh.len == 1 and gsh[0] == rows) return true;
+    if (gsh.len == 2 and gsh[0] == rows and gsh[1] == 1) return true;
+    return gsh.len == xsh.len and std.mem.eql(c_int, gsh[0 .. xsh.len - 1], xsh[0 .. xsh.len - 1]) and gsh[gsh.len - 1] == 1;
+}
+
 /// Add an already gated shared expert, preserving the routed output's rounding.
 pub fn moeWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, shared: mlx.mlx_array) !mlx.mlx_array {
     const xsh = mlx.getShape(x);
-    if (xsh[0] * xsh[1] == 1 and mlx.mlx_array_dtype(shared) == mlx.mlx_array_dtype(x) and
-        mlx.mlx_array_size(shared) == mlx.mlx_array_size(x) and mlx.getShape(bank.gate.trellis)[3] == mlx.getShape(bank.up.trellis)[3])
+    const d = xsh[xsh.len - 1];
+    const rows = xsh[0] * xsh[1];
+    if (rows >= 1 and rows <= kernels.DECODE_ROWS_MAX and mlx.mlx_array_dtype(shared) == mlx.mlx_array_dtype(x) and
+        sharedMatchesRows(shared, xsh, rows, d) and mlx.getShape(bank.gate.trellis)[3] == mlx.getShape(bank.up.trellis)[3])
+    {
         return moeOutput(s, x, bank, inds, scores, dec, verify_rows, mlx.mlx_array_dtype(x), shared, null);
+    }
     const routed = try moe(s, x, bank, inds, scores, dec, verify_rows);
     defer _ = mlx.mlx_array_free(routed);
     var out = mlx.mlx_array_new();
@@ -74,14 +93,19 @@ pub fn moeWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.
     return out;
 }
 
-/// A decode row adds `sigmoid(gate) * down` (the shared expert, bf16) in the finish reduce, bit-identical to
-/// the Sigmoid, Multiply and Add ops it replaces; any other shape or dtype runs those ops.
+/// Decode rows (`1..DECODE_ROWS_MAX`) add `sigmoid(gate) * down` (the shared expert, bf16) in the finish reduce,
+/// bit-identical to the Sigmoid, Multiply and Add ops it replaces; any other shape (including scalar-broadcast gate on
+/// multi-row inputs) or dtype runs those ops.
 pub fn moeWithGatedShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, down: mlx.mlx_array, gate: mlx.mlx_array) !mlx.mlx_array {
     const xsh = mlx.getShape(x);
-    if (xsh[0] * xsh[1] == 1 and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(down) == .bfloat16 and
-        mlx.mlx_array_dtype(gate) == .bfloat16 and mlx.mlx_array_size(down) == mlx.mlx_array_size(x) and mlx.mlx_array_size(gate) == 1 and
+    const d = xsh[xsh.len - 1];
+    const rows = xsh[0] * xsh[1];
+    if (rows >= 1 and rows <= kernels.DECODE_ROWS_MAX and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(down) == .bfloat16 and
+        mlx.mlx_array_dtype(gate) == .bfloat16 and sharedMatchesRows(down, xsh, rows, d) and sharedGateMatchesRows(gate, xsh, rows) and
         mlx.getShape(bank.gate.trellis)[3] == mlx.getShape(bank.up.trellis)[3])
+    {
         return moeOutput(s, x, bank, inds, scores, dec, verify_rows, .bfloat16, down, gate);
+    }
     const routed = try moe(s, x, bank, inds, scores, dec, verify_rows);
     defer _ = mlx.mlx_array_free(routed);
     if (try mlx.engine.fusedChain(mlx.engine.chains.sigmoid_gated_add, s, &.{ routed, gate, down })) |out| return out;
@@ -671,7 +695,7 @@ test "sushi coder layouts refuse malformed missing mixed and unsupported groups"
 
 /// Routed SwiGLU of a rate-grouped layer, in `moe`'s shapes and dtype. Decode and verify rows fold
 /// `shared` (with `shared_gate`: the bf16 `sigmoid(gate) * shared`) into the finish reduce where the
-/// uniform chain does (one row); otherwise the tail runs as separate ops.
+/// uniform chain does (`1..DECODE_ROWS_MAX` rows); otherwise the tail runs as separate ops.
 pub fn moeRagged(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, shared: ?mlx.mlx_array, shared_gate: ?mlx.mlx_array) !mlx.mlx_array {
     try dec.requireTable();
     kernels.setDecodeParams(dec);
@@ -693,11 +717,11 @@ pub fn moeRagged(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: m
     defer _ = mlx.mlx_array_free(sc);
     try mlx.check(mlx.mlx_reshape(&sc, scores, &[_]c_int{rows * K}, 1, s));
     const decode = rows <= kernels.DECODE_ROWS_MAX or verify_rows;
-    const one = decode and rows == 1 and if (shared) |v| mlx.mlx_array_size(v) == mlx.mlx_array_size(x) else false;
-    const fold = if (shared_gate) |g| one and xd == .bfloat16 and mlx.mlx_array_dtype(shared.?) == .bfloat16 and
-        mlx.mlx_array_dtype(g) == .bfloat16 and mlx.mlx_array_size(g) == 1 else one and mlx.mlx_array_dtype(shared.?) == xd;
+    const shared_fits = decode and rows >= 1 and rows <= kernels.DECODE_ROWS_MAX and if (shared) |v| sharedMatchesRows(v, xsh, rows, D) else false;
+    const fold = if (shared_gate) |g| shared_fits and xd == .bfloat16 and mlx.mlx_array_dtype(shared.?) == .bfloat16 and
+        mlx.mlx_array_dtype(g) == .bfloat16 and sharedGateMatchesRows(g, xsh, rows) else shared_fits and mlx.mlx_array_dtype(shared.?) == xd;
     const y = if (decode)
-        try rate_groups.moeDecodeClampedWith(s, x2, rb, slots, sc, K, xd, if (fold) shared else null, if (fold) shared_gate else null, 0, .{ .routed_nax_off = true })
+        try rate_groups.moeDecodeClampedWith(s, x2, rb, slots, sc, K, xd, if (fold) shared.? else null, if (fold) shared_gate else null, 0, .{ .routed_nax_off = true })
     else
         try rate_groups.moePrefill(s, x2, rb, slots, sc, K);
     defer _ = mlx.mlx_array_free(y);

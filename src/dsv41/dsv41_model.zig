@@ -386,8 +386,9 @@ pub const Model = struct {
         };
     }
 
-    /// The most requests one joined forward takes on this GPU: on a `widthExact` layout, the widest whose rows are their
-    /// one-row steps' bits. Reads no runtime cap field so uninitialized-model unit tests remain valid.
+    /// The most requests one joined forward takes on this GPU: `32` on NAX (`1..16` bit-exact BF16 NAX, `17..32`
+    /// `projectRowsI8`) and `16` on SIMD (`1..8` bit-exact scalar `ROWS_SOURCE`, `9..16` `ROWS_SMAT`). Reads no runtime
+    /// cap field so uninitialized-model unit tests remain valid.
     pub fn maxJoinedRows(self: *const Model) usize {
         return @intCast(exl3.project_rows.rowsMax(self.rowsOf(.rows)));
     }
@@ -403,7 +404,7 @@ pub const Model = struct {
     /// linears leave the multi-row arm past `PROJECT_ROWS_MAX` for the sorted GEMM and its other sum order. Its rows
     /// are their one-row step's bits on a `widthExact` layout only.
     pub fn exactVerifyRows(self: *const Model) usize {
-        return @intCast(@min(exl3.project_rows.rowsMax(self.rowsOf(.verify)), exl3.project_rows.ROWS_NAX_BF16_MAX));
+        return @intCast(@min(exl3.project_rows.rowsMax(self.rowsOf(.verify)), exl3.project_rows.exactRowsMax()));
     }
 
     /// The model's forwards are `kind`'s from here to `Armed.end`, which puts back what it found. The one writer of

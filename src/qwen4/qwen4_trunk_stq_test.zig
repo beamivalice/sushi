@@ -740,7 +740,7 @@ test "trunk: loading and unloading a second trunk leaves the first's cached cons
 test "trunk STQ: a Qwen verify plans no more rows than the trellis trunk keeps at each row's decode bits; an affine trunk plans the full depth" {
     try mlx.requireGpu();
     const stq = ModelConfig{ .model_type = "qwen4_exp", .trunk_quant = expert_exl3.Decode.tabled(.spec1, .w15) };
-    const exact_rows: u32 = @intCast(sushi_exl3.project_rows.rowsMax(.{ .exact = true, .wide = true }));
+    const exact_rows: u32 = @intCast(sushi_exl3.project_rows.exactRowsMax());
     const drafts = mtp_policy.mtpVerifyDraftsMax(&stq);
     try testing.expect(drafts + 1 <= exact_rows);
     try testing.expectEqual(@min(mtp_mod.MAX_DEPTH, exact_rows - 1), drafts);
