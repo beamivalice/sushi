@@ -1130,3 +1130,12 @@ test "race: a formation that reports while an abort cancels it ends aborted exac
         try t.expect(r.ctl.enter());
     }
 }
+
+test "a formation error maps to the failure tag the router reads" {
+    try t.expectEqual(im.Failure.listener, im.Failure.ofFormError(error.JacclTcpBindFailed));
+    try t.expectEqual(im.Failure.listener, im.Failure.ofFormError(error.JacclTcpListenFailed));
+    try t.expectEqual(im.Failure.deadline, im.Failure.ofFormError(error.JacclCoordinatorTimeout));
+    try t.expectEqual(im.Failure.cancelled, im.Failure.ofFormError(error.JacclCancelled));
+    try t.expectEqual(im.Failure.teardown, im.Failure.ofFormError(error.TpTeardownFailed));
+    try t.expectEqual(im.Failure.other, im.Failure.ofFormError(error.SushiTpConfigMismatch));
+}

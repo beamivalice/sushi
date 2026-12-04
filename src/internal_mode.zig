@@ -32,7 +32,29 @@ pub const Group = enum {
 };
 pub const Cmd = enum { drain, form, join, tp1, abort };
 /// Why an attempt ended without a group, or `teardown` when a group could not be taken down.
-pub const Failure = enum { none, listener, join, ready, go, deadline, cancelled, drain_expired, teardown, other };
+pub const Failure = enum {
+    none,
+    listener,
+    join,
+    ready,
+    go,
+    deadline,
+    cancelled,
+    drain_expired,
+    teardown,
+    other,
+
+    /// The tag for an error the transport's formation returned, for `formationFailed`.
+    pub fn ofFormError(err: anyerror) Failure {
+        return switch (err) {
+            error.JacclTcpBindFailed, error.JacclTcpListenFailed => .listener,
+            error.JacclCoordinatorTimeout => .deadline,
+            error.JacclCancelled => .cancelled,
+            error.TpTeardownFailed => .teardown,
+            else => .other,
+        };
+    }
+};
 pub const Health = enum { ok, quarantined, aborting, stalled };
 
 pub const Timing = struct {
@@ -746,7 +768,7 @@ fn parseParams(verb: Verb, body: []const u8, arena: std.mem.Allocator) Parsed {
     const obj = root.object;
     const n = obj.get("n") orelse return needs_n;
     if (n != .integer or n.integer <= 0) return needs_n;
-    var p: Params = .{ .n = @intCast(n.integer) };
+    var p: Params = .{ .n = std.math.cast(u64, n.integer) orelse return needs_n };
     if (obj.get("deadline_ms")) |d| {
         if (d != .integer) return .{ .bad = "deadline_ms must be an integer" };
         p.deadline_ms = d.integer;
@@ -769,7 +791,7 @@ fn parseShape(verb: Verb, obj: std.json.ObjectMap, arena: std.mem.Allocator, p: 
     } else if (verb == .tp4) p.group = .T4;
     if (obj.get("size")) |s| {
         if (s != .integer or (s.integer != 2 and s.integer != 4)) return "size must be 2 or 4";
-        p.size = @intCast(s.integer);
+        p.size = std.math.cast(u8, s.integer) orelse return "size must be 2 or 4";
     } else if (p.group) |g| p.size = g.size();
     if (p.group) |g| if (g.size() != p.size) return "group and size disagree";
     if (verb == .tp4 and p.size != 4) return "tp4 forms the four-box group";
@@ -778,7 +800,7 @@ fn parseShape(verb: Verb, obj: std.json.ObjectMap, arena: std.mem.Allocator, p: 
     if (obj.get("rank")) |r| {
         if (r != .integer or r.integer < 0 or r.integer >= p.size) return "rank is outside the group";
         if (leads != (r.integer == 0)) return "rank 0 forms and the other ranks join";
-        p.rank = @intCast(r.integer);
+        p.rank = std.math.cast(u8, r.integer) orelse return "rank is outside the group";
     }
     if (obj.get("coordinator")) |c| {
         if (c != .string or c.string.len == 0) return "coordinator must be host:port";
