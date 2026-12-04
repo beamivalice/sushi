@@ -261,7 +261,10 @@
 
   function render({ d, now, gen, pre, writes, experts }) {
     renderCompact();
-    if (!feedOffline) renderCards(d, writes, experts);
+    if (!feedOffline) {
+      renderCards(d, writes, experts);
+      renderServingStats(d.counters || {}, d.gauges || {}, d.histograms || {}, d);
+    }
     // The Advanced cards are display:none in Compact; they are filled when the toggle shows them.
     if (document.body.dataset.mode === 'compact') { drawAll(); return; }
     if (feedOffline) {
@@ -780,6 +783,136 @@
     e.v = e.from + (to - e.from) * (1 - (1 - p) ** 3);
     if (p < 1 && !easeFrame) easeFrame = requestAnimationFrame(() => { easeFrame = 0; drawAll(); });
     return e.v;
+  }
+
+  let statsScope = 'session';
+  let sessionBase = null;
+  try { sessionBase = JSON.parse(localStorage.getItem('sushi-session-base') || 'null'); } catch {}
+
+  const el = id => document.getElementById(id);
+
+  el('statsScopeSession')?.addEventListener('click', () => {
+    statsScope = 'session';
+    el('statsScopeSession')?.classList.add('active');
+    el('statsScopeAll')?.classList.remove('active');
+    if (lastData) render(lastData);
+  });
+  el('statsScopeAll')?.addEventListener('click', () => {
+    statsScope = 'all';
+    el('statsScopeAll')?.classList.add('active');
+    el('statsScopeSession')?.classList.remove('active');
+    if (lastData) render(lastData);
+  });
+  el('statsResetSession')?.addEventListener('click', () => {
+    const lastCounters = lastData?.d.counters;
+    const lastHists = lastData?.d.histograms;
+    if (!lastCounters) return;
+    sessionBase = {
+      prompt: lastCounters.prompt_tokens_total || 0,
+      cached: lastCounters.prefix_cache_tokens_total || 0,
+      prefill: lastCounters.prefill_tokens_total || 0,
+      gen: lastCounters.generation_tokens_total || 0,
+      pre_sum: lastHists?.prefill_time_seconds?.sum || 0,
+      dec_sum: lastHists?.decode_time_seconds?.sum || 0,
+    };
+    try { localStorage.setItem('sushi-session-base', JSON.stringify(sessionBase)); } catch {}
+    if (lastData) render(lastData);
+  });
+
+  el('historyRange')?.addEventListener('change', () => fetchUsageHistory());
+  el('historyModel')?.addEventListener('change', () => fetchUsageHistory());
+
+  function renderServingStats(c, g, h, d) {
+    const isSession = statsScope === 'session';
+    const base = isSession && sessionBase ? sessionBase : { prompt: 0, cached: 0, prefill: 0, gen: 0, pre_sum: 0, dec_sum: 0 };
+
+    const prompt = Math.max(0, (c.prompt_tokens_total || 0) - base.prompt);
+    const cached = Math.max(0, (c.prefix_cache_tokens_total || 0) - base.cached);
+    const eff = prompt > 0 ? (cached / prompt * 100) : 0;
+
+    if (el('statPrefillTokens')) el('statPrefillTokens').textContent = compact(prompt);
+    if (el('statCachedTokens')) el('statCachedTokens').textContent = compact(cached);
+    if (el('statCacheEfficiency')) el('statCacheEfficiency').textContent = (prompt > 0 ? fmt(eff, 1) : '-') + '%';
+
+    const prefillToks = Math.max(0, (c.prefill_tokens_total || 0) - base.prefill);
+    const prefillSec = Math.max(0, (h.prefill_time_seconds?.sum || 0) - base.pre_sum);
+    const prefillRate = prefillSec > 0 ? (prefillToks / prefillSec) : null;
+
+    const genToks = Math.max(0, (c.generation_tokens_total || 0) - base.gen);
+    const genSec = Math.max(0, (h.decode_time_seconds?.sum || 0) - base.dec_sum);
+    const genRate = genSec > 0 ? (genToks / genSec) : null;
+
+    if (el('statAvgPrefillSpeed')) setValue(el('statAvgPrefillSpeed'), prefillRate ? fmt(prefillRate, 1) : '-', prefillRate ? 'tok/s' : '');
+    if (el('statAvgDecodeSpeed')) setValue(el('statAvgDecodeSpeed'), genRate ? fmt(genRate, 1) : '-', genRate ? 'tok/s' : '');
+
+    if (el('statActiveNow')) {
+      const running = g.requests_running || 0;
+      const ready = modelList.filter(m => m.state === 'ready').map(m => shortName(m.id));
+      if (running > 0) {
+        el('statActiveNow').textContent = `Running ${running} request(s) on ${ready[0] || 'model'}`;
+        el('statActiveNow').className = 'active-now-card busy';
+      } else {
+        el('statActiveNow').textContent = ready.length ? `Server idle — ${ready.join(', ')} ready` : 'Server idle — no models loaded';
+        el('statActiveNow').className = 'active-now-card';
+      }
+    }
+
+    if (d.usage && el('historyRange')?.value === 'today' && el('historyModel')?.value === 'all') {
+      updateUsageHistoryUi(d.usage);
+      if (d.usage.models) syncUsageModelsDropdown(d.usage.models);
+    }
+  }
+
+  async function fetchUsageHistory() {
+    const range = el('historyRange')?.value || 'today';
+    const model = el('historyModel')?.value || 'all';
+    try {
+      const r = await api(`/v1/usage?range=${encodeURIComponent(range)}&model=${encodeURIComponent(model)}`);
+      if (r.ok) {
+        const data = await r.json();
+        updateUsageHistoryUi(data);
+        if (data.models) syncUsageModelsDropdown(data.models);
+      }
+    } catch {}
+  }
+
+  function updateUsageHistoryUi(u) {
+    if (el('histRequests')) el('histRequests').textContent = fmtInt(u.requests || 0);
+    if (el('histTotalTokens')) el('histTotalTokens').textContent = compact(u.total_tokens || 0);
+    if (el('histPromptTokens')) el('histPromptTokens').textContent = compact(u.prompt_tokens || 0);
+    if (el('histOutputTokens')) el('histOutputTokens').textContent = compact(u.output_tokens || 0);
+    if (el('histCachedTokens')) el('histCachedTokens').textContent = compact(u.cached_tokens || 0);
+  }
+
+  function syncUsageModelsDropdown(models) {
+    const sel = el('historyModel');
+    if (!sel || !Array.isArray(models)) return;
+    const current = sel.value;
+    const seenValues = new Set(['all']);
+    const seenTexts = new Set(['All Models']);
+    const keepOptions = sel.options.length ? [sel.options[0]] : [];
+    for (let i = 1; i < sel.options.length; i++) {
+      const opt = sel.options[i];
+      if (!seenValues.has(opt.value) && !seenTexts.has(opt.textContent)) {
+        seenValues.add(opt.value);
+        seenTexts.add(opt.textContent);
+        keepOptions.push(opt);
+      }
+    }
+    for (const m of models) {
+      if (!m) continue;
+      const text = m.split('/').pop();
+      if (!seenValues.has(m) && !seenTexts.has(text)) {
+        const opt = document.createElement('option');
+        opt.value = m;
+        opt.textContent = text;
+        seenValues.add(m);
+        seenTexts.add(text);
+        keepOptions.push(opt);
+      }
+    }
+    sel.replaceChildren(...keepOptions);
+    sel.value = seenValues.has(current) ? current : 'all';
   }
   const hover = {}; // canvas id -> mouse x/y in CSS px while the pointer is over it
   const charts = {}; // canvas id -> last draw geometry, for hit-testing

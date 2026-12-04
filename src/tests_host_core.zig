@@ -47,6 +47,7 @@ test {
     _ = @import("cache_stats.zig");
     _ = @import("spec_stats.zig");
     _ = @import("expert_stats.zig");
+    _ = @import("usage_stats.zig");
     _ = @import("metrics_history.zig");
     _ = @import("request_log.zig");
     _ = @import("disk_format.zig");

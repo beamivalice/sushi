@@ -13,6 +13,7 @@ $("toolsButton").onclick = () => {
   writeStore("sushi-tools", toolsEnabled ? "on" : "off");
   renderToolsButton();
   renderEditButton();
+  renderSearchButton();
 };
 renderToolsButton();
 renderEditButton();
@@ -69,6 +70,7 @@ function renderDirectoryButton() {
   $("directoryButton").title = path || "Choose the folder for this chat's file tools";
   $("toolsButton").title = path ? `Web search, page fetching and files under ${path}` : "Enable web search, page fetching and file tools in the server folder";
   renderEditButton();
+  renderSearchButton();
 }
 // Editing works through the file tools, so the chip shows only while Tools is on.
 function renderEditButton() {
@@ -93,6 +95,27 @@ function renderAlwaysAllowButton() {
   button.title = on
     ? `Auto-approving tool calls for ${scopeDesc} this session. Outbound requests to non-allowlisted external hosts after reading local files still require explicit approval.`
     : `Auto-approve tool calls for ${scopeDesc} this session. Outbound requests to non-allowlisted external hosts after reading local files still require explicit approval.`;
+}
+// Search chip: global toggle for web_search, defaults to off.
+var searchEnabled = readStore("sushi-search") === "on";
+function renderSearchButton() {
+  $("searchButton").hidden = !toolsEnabled;
+  $("searchButton").disabled = !!chatAbort;
+  $("searchName").textContent = searchEnabled ? "Search on" : "Search off";
+  $("searchButton").setAttribute("aria-pressed", String(searchEnabled));
+  $("searchButton").title = searchEnabled
+    ? "The model can search the web via DuckDuckGo"
+    : "Let the model search the web via DuckDuckGo";
+}
+$("searchButton").onclick = () => {
+  searchEnabled = !searchEnabled;
+  writeStore("sushi-search", searchEnabled ? "on" : "off");
+  renderSearchButton();
+};
+renderSearchButton();
+function activeToolPack(tools) {
+  if (!tools) return null;
+  return searchEnabled ? tools : tools.filter((t) => t.function?.name !== "web_search");
 }
 async function loadEditDefault() {
   try {
@@ -559,6 +582,7 @@ function setChatBusy(busy) {
   $("sendButton").hidden = busy;
   $("stopButton").hidden = !busy;
   renderEditButton();
+  renderSearchButton();
 }
 const WEB_FILE_TOOLS = new Set(["read_file", "list_dir", "search_files", "view_image", "write_file", "edit_file"]);
 const WEB_WRITE_TOOLS = new Set(["write_file", "edit_file"]);
@@ -713,7 +737,8 @@ async function runTurn(chat) {
       renderDirectoryButton();
       $("toolsButton").title = `Web search, page fetching and files under ${pack.root}`;
     }
-    await runResearchTurn(model, chat.messages, chatAbort.signal, pack?.tools, vision, pack?.root, !!chat.edit);
+    const activeTools = activeToolPack(pack?.tools);
+    await runResearchTurn(model, chat.messages, chatAbort.signal, activeTools, vision, pack?.root, !!chat.edit);
     if (chatAbort.signal.aborted && chat.id === currentChat?.id && !deletedChatIds.has(chat.id)) toast("Stopped", "ok");
   } catch (error) {
     const active = chat.id === currentChat?.id && !deletedChatIds.has(chat.id);

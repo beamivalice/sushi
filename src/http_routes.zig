@@ -10,6 +10,7 @@ pub const RouteId = enum {
     health,
     metrics,
     metrics_json,
+    usage,
     metrics_enable,
     props,
     tokenize,
@@ -92,6 +93,7 @@ pub const table = [_]Spec{
     .{ .id = .health, .pattern = "/health", .allow = "GET, HEAD", .auth_exempt_get = true },
     .{ .id = .metrics, .pattern = "/metrics", .allow = "GET, HEAD" },
     .{ .id = .metrics_json, .pattern = "/metrics.json", .allow = "GET, HEAD" },
+    .{ .id = .usage, .pattern = "/v1/usage", .allow = "GET, HEAD" },
     .{ .id = .metrics_enable, .pattern = "/metrics/enable", .allow = "POST", .cross_origin = .always },
     .{ .id = .props, .pattern = "/props", .allow = "GET, HEAD", .status_get = true },
     .{ .id = .tokenize, .pattern = "/tokenize", .allow = "POST", .tokenize_post = true },
@@ -263,4 +265,12 @@ test "http_routes: Gemini /v1beta/models prefix route matches POST text-gen and 
         try testing.expectEqual(CrossOriginGuard.none, crossOriginGuard(path));
         try testing.expect(!matched.restrictsCors());
     }
+}
+
+test "usage history is a read-only authenticated route" {
+    const route = find("/v1/usage") orelse return error.RouteNotFound;
+    try testing.expect(!route.auth_exempt_get);
+    try testing.expect(methodAllowed(route.allow, "GET"));
+    try testing.expect(methodAllowed(route.allow, "HEAD"));
+    try testing.expect(!methodAllowed(route.allow, "POST"));
 }

@@ -52,6 +52,7 @@ const request_policy = @import("request_policy.zig");
 const models_api = @import("models_api.zig");
 const prefix_cache_admin = @import("prefix_cache_admin.zig");
 const downloads = @import("downloads.zig");
+const usage_stats = @import("usage_stats.zig");
 const metrics_history = @import("metrics_history.zig");
 const gpu_clock_live = @import("gpu_clock_live.zig");
 const settings_api = @import("settings_api.zig");
@@ -223,6 +224,8 @@ pub fn serve(
     // Uninstalled AFTER `stopServing` and `scheduler.deinit` finish so active connections and the
     // inference thread never observe zeroed arch hooks (and skipped when `!drained`, like `deinit`).
     defer if (drained and arch_hooks_installed) arch_serve.uninstall();
+    usage_stats.global_store.loadDefault();
+    defer usage_stats.global_store.storeDefault();
     var scheduler = scheduler_mod.Scheduler.init(
         allocator,
         io,
@@ -888,12 +891,32 @@ pub fn handleConnection(
                     try history.writer.writeAll(",");
                     try m.finished.writeSince(stream.io, since, &history.writer);
                 }
-                try instr.renderJsonWith(m, liveSessions(registry, &sessions), if (history.written().len > 0) history.written() else null, &out.writer);
+                if (history.written().len > 0) try history.writer.writeAll(",");
+                try history.writer.writeAll("\"usage\":");
+                try usage_stats.global_store.writeJson(io_util.nowSecs(stream.io), .today, null, &history.writer);
+                try instr.renderJsonWith(m, liveSessions(registry, &sessions), history.written(), &out.writer);
                 // Quiet: dashboards poll this ~1 Hz — don't log the body.
                 try http_conn.sendResponseQuiet(stream, "200 OK", "application/json", out.written());
             } else {
                 try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "metrics_disabled", "Metrics are off: remove --no-metrics, or POST /metrics/enable", 503);
             }
+            return;
+        },
+        .usage => {
+            const range = usage_stats.Range.fromString(http_conn.queryParamValue(raw_path, "range") orelse "today");
+            var model_buf: [512]u8 = undefined;
+            const model_filter = switch (request_parse.queryModel(&model_buf, raw_path)) {
+                .absent => null,
+                .ok => |name| name,
+                .too_long => {
+                    try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_parse.QUERY_MODEL_TOO_LONG, 400);
+                    return;
+                },
+            };
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            defer out.deinit();
+            try usage_stats.global_store.writeJson(io_util.nowSecs(stream.io), range, model_filter, &out.writer);
+            try http_conn.sendResponseQuiet(stream, "200 OK", "application/json", out.written());
             return;
         },
         .metrics_enable => {
@@ -1770,6 +1793,7 @@ fn sampleGauges(ctx: GaugeSamplerCtx, reset_clock_baseline: bool) bool {
         .prefilling = @intCast(@min(phases.prefilling, std.math.maxInt(u16))),
         .batched = @intCast(@min(ctx.metrics.batched_group_size.load(), std.math.maxInt(u16))),
     });
+    usage_stats.global_store.storeDefault();
     return gs.busy or running > 0 or waiting > 0 or (warm_total > 0 and warm_bytes < warm_total);
 }
 

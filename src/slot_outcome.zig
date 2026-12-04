@@ -9,6 +9,7 @@ const prefix_cache_mod = @import("prefix_cache.zig");
 const metrics_mod = @import("metrics.zig");
 const request_log = @import("request_log.zig");
 const spec_stats = @import("spec_stats.zig");
+const usage_stats = @import("usage_stats.zig");
 const io_util = @import("io_util.zig");
 const disk_placement = @import("disk_placement.zig");
 const model_registry_mod = @import("model_registry.zig");
@@ -396,24 +397,24 @@ fn logFinished(m: *metrics_mod.Metrics, slot: OutcomeView, end: request_log.End)
 
 /// Count a slot's outcome once; the first path to reach the slot wins.
 fn recordSlotEnd(metrics: ?*metrics_mod.Metrics, slot: OutcomeView, outcome: metrics_mod.Outcome) void {
-    const m = metrics orelse return;
     if (slot.metrics_recorded.*) return;
     slot.metrics_recorded.* = true;
+    const h = slot.continuation_of;
+    const prefill_ns = slot.prefill_ns + if (h) |x| x.prefill_ns else 0;
+    const decode_ns = slot.decode_ns + if (h) |x| x.decode_ns else 0;
+    const prompt = if (h) |x| x.prompt_tokens else slot.prompt_tokens;
+    const completion = slot.completion_tokens + if (h) |x| x.completion_tokens else 0;
+    const cached = if (h) |x| x.cached_tokens else settledCachedTokensOf(slot.prompt_tokens, slot.cached_tokens);
+    if (outcome == .success) {
+        usage_stats.global_store.recordRequestNow(slot.model_id, prompt, cached, completion, prefill_ns, decode_ns);
+    }
+    const m = metrics orelse return;
     logFinished(m, slot, switch (outcome) {
         .success => .ok,
         .cancelled => .cancelled,
         .failed => .@"error",
     });
-    const h = slot.continuation_of;
-    m.recordRequest(
-        outcome,
-        if (h) |x| x.first_token_ns else slot.first_token_ns,
-        slot.prefill_ns + if (h) |x| x.prefill_ns else 0,
-        slot.decode_ns + if (h) |x| x.decode_ns else 0,
-        if (h) |x| x.prompt_tokens else slot.prompt_tokens,
-        slot.completion_tokens + if (h) |x| x.completion_tokens else 0,
-        if (h) |x| x.cached_tokens else settledCachedTokensOf(slot.prompt_tokens, slot.cached_tokens),
-    );
+    m.recordRequest(outcome, if (h) |x| x.first_token_ns else slot.first_token_ns, prefill_ns, decode_ns, prompt, completion, cached);
 }
 
 /// `finishSlot`'s count. A slot whose turn may continue after its thought (`Slot.may_continue`) ends as a request only

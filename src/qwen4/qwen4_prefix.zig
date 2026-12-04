@@ -138,7 +138,13 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
         null;
     const pick_tolerance: f32 = if (xfm.expert_stream != null) @import("../expert_plan.zig").pick_tolerance else 0;
     const cache_bias: f32 = if (xfm.expert_stream) |e| e.cache_bias else 0;
-    return layoutKey(allocator, config.cacheLayoutNamespace() orelse "", pick_tolerance, cache_bias, loop_key);
+    const tag = config.cacheLayoutNamespace() orelse "";
+    const layout = try layoutKey(allocator, tag, pick_tolerance, cache_bias, loop_key);
+    const model = xfm.arch_state.qwen4.model orelse return layout;
+    const vectors = if (model.control_vectors) |*v| v else return layout;
+    defer if (layout) |key| allocator.free(key);
+    const hex = std.fmt.bytesToHex(vectors.digest, .lower);
+    return try std.fmt.allocPrint(allocator, "{s}-control-vector-{s}", .{ layout orelse tag, &hex });
 }
 
 pub fn layoutKey(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: f32, cache_bias: f32, loop_key: ?LoopKey) !?[]u8 {

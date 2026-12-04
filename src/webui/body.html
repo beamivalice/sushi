@@ -27,6 +27,7 @@
   <symbol id="i-pulse" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M3 12h4l2.5-6 4 12 2.5-6h5"/></symbol>
   <symbol id="i-chat" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M4 5h16v11H10l-5 4v-4H4Z"/></symbol>
   <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4.5" fill="none" stroke="currentColor" stroke-width="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m11.3 11.7 8.2-8.2m-3 3 2.5 2.5m-5-.5 2 2"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="m16 16 4.5 4.5"/></symbol>
 </svg>
 
 <div id="keyOverlay" hidden>
@@ -115,6 +116,7 @@
             <button class="chip-toggle" id="directoryButton" title="Choose the folder for this chat's file tools" aria-label="Choose the folder for this chat's file tools" aria-haspopup="dialog"><svg><use href="#i-folder"/></svg><span id="directoryName">Folder</span></button>
             <button class="chip-toggle" id="toolsButton" aria-pressed="false" aria-label="Tools" title="Enable web search, page fetching and file tools in the server folder"><svg><use href="#i-tools"/></svg><span id="toolsName">Tools off</span></button>
             <button class="chip-toggle" id="editButton" aria-pressed="false" hidden title="Let the model write and edit files in this chat's folder"><svg><use href="#i-pencil"/></svg><span id="editName">Edit off</span></button>
+            <button class="chip-toggle" id="searchButton" aria-pressed="false" hidden title="Let the model search the web via DuckDuckGo"><svg><use href="#i-search"/></svg><span id="searchName">Search off</span></button>
             <button class="chip-toggle" id="alwaysAllowButton" type="button" aria-pressed="false" aria-label="Always allow" hidden title="Auto-approve tool calls for this folder and edit mode during this session. Outbound requests to non-allowlisted external hosts after reading local files still require explicit approval."><svg><use href="#i-shield"/></svg><span id="alwaysAllowName">Always allow</span></button>
             <span class="spacer"></span>
             <button id="stopButton" aria-label="Stop generating" title="Stop" hidden><svg><use href="#i-stop"/></svg></button>
@@ -256,6 +258,64 @@
     <div class="card chart" data-chart="cachewrites"><h2><span class="tip-u" tabindex="0" data-term="prefix cache writes (SSD)" data-tip="How much the cache has written to the SSD, by kind of data.">Prompt cache writes</span><span class="sub">SSD, since the server started</span></h2><div class="vis" id="dashWrites"></div><div class="foot" id="dashWritesFoot">A file written again counts again; this does not measure SSD wear.</div></div>
     <div class="card chart" data-chart="specrows"><h2><span class="tip-u" tabindex="0" data-term="verifier rows per round (DSpark, DFly2)" data-tip="For DSpark and DFly2: how many tokens each verification round covered. One is the model's own next token; each extra one is a drafted token.">Tokens verified per round</span><span class="sub">DSpark and DFly2, rounds by tokens verified</span></h2><div class="vis" id="dashSpecRows"></div></div>
     <div class="card chart" data-chart="experts"><h2><span class="tip-u" tabindex="0" data-term="expert cache hits (streamed experts)" data-tip="For a model that streams its experts from the SSD: how often a routed expert was already in memory, and what reading the rest cost.">Expert streaming</span><span class="sub">routed experts, since the server started</span></h2><div class="vis" id="dashExperts"></div><div class="foot" id="dashExpertsFoot">Counts each layer's distinct experts once per forward.</div></div>
+  </section>
+  <section class="card feed stats-overview">
+    <div class="stats-section-head">
+      <div class="stats-title">Serving Stats</div>
+      <div class="stats-actions">
+        <div class="segmented">
+          <button type="button" class="seg-btn active" id="statsScopeSession">Session</button>
+          <button type="button" class="seg-btn" id="statsScopeAll">All Time</button>
+        </div>
+        <button type="button" class="icon-btn-subtle" id="statsResetSession" title="Reset session stats" aria-label="Reset session stats">
+          <svg><use href="#i-trash"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="stats-grid-3">
+      <div class="stat-card"><div class="stat-k">Total Prefill Tokens</div><div class="stat-v" id="statPrefillTokens">-</div></div>
+      <div class="stat-card"><div class="stat-k">Cached Tokens</div><div class="stat-v" id="statCachedTokens">-</div></div>
+      <div class="stat-card"><div class="stat-k">Cache Efficiency</div><div class="stat-v" id="statCacheEfficiency">-%</div></div>
+    </div>
+
+    <div class="stats-section-head">
+      <div class="stats-title">Average Speed</div>
+    </div>
+    <div class="stats-grid-2">
+      <div class="stat-card"><div class="stat-k">Prompt Processing (excl. cached)</div><div class="stat-v" id="statAvgPrefillSpeed">-</div></div>
+      <div class="stat-card"><div class="stat-k">Token Generation</div><div class="stat-v" id="statAvgDecodeSpeed">-</div></div>
+    </div>
+
+    <div class="stats-section-head">
+      <div class="stats-title">Active Now</div>
+    </div>
+    <div class="active-now-card" id="statActiveNow">Server idle — no models loaded</div>
+
+    <div class="stats-section-head" style="margin-top:16px">
+      <div>
+        <div class="stats-title">Usage History</div>
+        <div class="stats-sub">Local aggregates · server local time · 400-day retention</div>
+      </div>
+    </div>
+    <div class="history-controls">
+      <label>Time range <select id="historyRange">
+        <option value="today" selected>Today</option>
+        <option value="yesterday">Yesterday</option>
+        <option value="7d">Last 7 days</option>
+        <option value="30d">Last 30 days</option>
+        <option value="all">All time</option>
+      </select></label>
+      <label>Model <select id="historyModel">
+        <option value="all" selected>All Models</option>
+      </select></label>
+    </div>
+    <div class="stats-grid-5">
+      <div class="stat-card"><div class="stat-k">Requests</div><div class="stat-v" id="histRequests">-</div></div>
+      <div class="stat-card"><div class="stat-k">Total Tokens</div><div class="stat-v" id="histTotalTokens">-</div></div>
+      <div class="stat-card"><div class="stat-k">Prompt Tokens</div><div class="stat-v" id="histPromptTokens">-</div></div>
+      <div class="stat-card"><div class="stat-k">Output Tokens</div><div class="stat-v" id="histOutputTokens">-</div></div>
+      <div class="stat-card"><div class="stat-k">Cached Tokens</div><div class="stat-v" id="histCachedTokens">-</div></div>
+    </div>
   </section>
   </div>
 </section>

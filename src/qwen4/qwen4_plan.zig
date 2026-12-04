@@ -1503,6 +1503,7 @@ pub const EnvelopeKeyInput = struct {
     vision_feat: u64 = 0,
     vision_eval_per_block: bool = true,
     has_suppress: bool = false,
+    control_vector: bool = false,
     alignment: u64 = plan.region.default_alignment,
     guard: u64 = plan.region.test_guard,
     ids_cap: c_int = 8192,
@@ -1593,6 +1594,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("vision feat", in.vision_feat);
     d.addInt("vision eval per block", @intFromBool(in.vision_eval_per_block));
     d.addInt("has suppress", @intFromBool(in.has_suppress));
+    if (in.control_vector) d.addInt("control vector", 1);
     d.addInt("alignment", in.alignment);
     d.addInt("guard", in.guard);
     d.addInt("ids cap", @intCast(@max(in.ids_cap, 0)));
@@ -1702,6 +1704,7 @@ pub fn envelopeKeyFor(
         .vision_feat = if (tower) |t| @intCast(mlx.getShape(t.patch_w)[1]) else 0,
         .vision_eval_per_block = if (tower) |t| t.eval_per_block else true,
         .has_suppress = has_suppress,
+        .control_vector = if (xfm.arch_state.qwen4.model) |model| model.control_vectors != null else false,
         .ids_cap = @intCast(@max(prefill_plan.widestPrefillWidth(cfg), 8192)),
         .logits_rows = @intCast(@max(if (has_mtp) mtp_mod.MAX_DEPTH + 1 else 1, @max(joined, final_span))),
         .gdn_state_dtype = @bitCast(@backingInt(cfg.gdnStateDtype())),

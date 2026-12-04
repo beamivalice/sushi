@@ -231,6 +231,9 @@ label.field { display: flex; flex-direction: column; gap: 6px; font-size: var(--
 #editButton { flex: none; white-space: nowrap; }
 #editButton[aria-pressed="true"] { color: var(--accent); border-color: currentColor; }
 #editButton[hidden] { display: none; }
+#searchButton { flex: none; white-space: nowrap; }
+#searchButton[aria-pressed="true"] { color: var(--accent); border-color: currentColor; }
+#searchButton[hidden] { display: none; }
 #alwaysAllowButton { flex: none; white-space: nowrap; }
 #alwaysAllowButton[aria-pressed="true"] { color: var(--accent); border-color: currentColor; }
 #alwaysAllowButton[hidden] { display: none; }
@@ -323,7 +326,8 @@ dialog[open]::backdrop { animation: fade-in var(--dur-2) var(--ease-out); }
   #editButton, #alwaysAllowButton { padding: 4px 9px; }
   .drawer-head { display: flex; align-items: center; justify-content: space-between; height: 44px; padding: 0 var(--s2) 0 var(--s4); border-bottom: 1px solid var(--border); font-weight: 650; flex: none; }
   #chatPanel.left-open #chatScrim, #chatPanel.right-open #chatScrim { display: block; position: absolute; inset: 0; z-index: 35; background: rgb(0 0 0 / 40%); }
-  #editName, #alwaysAllowName { display: none; }
+  #editName, #searchName, #alwaysAllowName { display: none; }
+  #searchButton { padding: 4px 9px; }
 }
 
 /* Shell: view nav, mode switch, panels and the page frame (Dashboard, Models, Settings) */
@@ -697,7 +701,34 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
   .composer-row > .spacer { display: none; }
   #sendButton, #stopButton { margin-left: auto; }
   #directoryName, #toolsName, #editName, #alwaysAllowName { display: none; }
-  #directoryButton, #toolsButton, #editButton, #alwaysAllowButton { flex: none; padding: 4px 7px; }
+  #directoryButton, #toolsButton, #editButton, #searchButton, #alwaysAllowButton { flex: none; padding: 4px 7px; }
   #composerModelLabel { flex: 1 1 auto; min-width: 0; max-width: none; padding: 4px 8px; gap: 4px; }
   #composerEffortName { flex: none; }
 }
+
+/* Serving stats & Usage history (oMLX layout) */
+#dashPanel .stats-section-head { display: flex; align-items: center; justify-content: space-between; margin: 12px 0 6px; }
+#dashPanel .stats-title { font-size: 12px; font-weight: 700; letter-spacing: .06em; color: var(--text-2); text-transform: uppercase; }
+#dashPanel .stats-sub { font-size: 11.5px; color: var(--text-2); margin-top: 2px; }
+#dashPanel .stats-actions { display: flex; align-items: center; gap: 8px; }
+#dashPanel .segmented { display: inline-flex; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+#dashPanel .seg-btn { border: none; background: transparent; padding: 3px 10px; font-size: 12px; font-weight: 600; border-radius: 6px; cursor: pointer; color: var(--text-2); }
+#dashPanel .seg-btn.active { background: var(--c2); color: #fff; }
+#dashPanel .icon-btn-subtle { border: 1px solid var(--border); background: var(--surface); color: var(--text-2); border-radius: 8px; padding: 4px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; }
+#dashPanel .icon-btn-subtle:hover { color: var(--text); border-color: var(--text-2); }
+#dashPanel .icon-btn-subtle svg { width: 14px; height: 14px; }
+#dashPanel .stats-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+#dashPanel .stats-grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+#dashPanel .stats-grid-5 { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+@media (max-width: 600px) {
+  #dashPanel .stats-grid-3, #dashPanel .stats-grid-2 { grid-template-columns: 1fr; }
+  #dashPanel .stats-grid-5 { grid-template-columns: repeat(2, 1fr); }
+}
+#dashPanel .stat-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+#dashPanel .stat-k { font-size: 11px; font-weight: 650; color: var(--text-2); letter-spacing: .04em; text-transform: uppercase; margin-bottom: 4px; }
+#dashPanel .stat-v { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.15; color: var(--text); }
+#dashPanel .stat-v .unit { font-size: 13px; font-weight: 500; color: var(--text-2); margin-left: 4px; }
+#dashPanel .active-now-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; font-size: 13.5px; color: var(--text-2); text-align: center; }
+#dashPanel .active-now-card.busy { color: var(--c2); font-weight: 600; text-align: left; }
+#dashPanel .history-controls { display: flex; flex-wrap: wrap; gap: 12px; margin: 6px 0 10px; align-items: center; }
+#dashPanel .history-controls label { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-2); font-weight: 550; }

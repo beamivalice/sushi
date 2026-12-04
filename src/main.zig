@@ -58,6 +58,8 @@ pub fn main(init: std.process.Init) void {
     };
 }
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
 fn runCli(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
@@ -133,6 +135,12 @@ fn runCli(init: std.process.Init) !void {
         .has_run_model_dir = dispatch.run_model_dir != null,
         .use_default_models_root = dispatch.use_default_models_root,
     });
+
+    if (launch.control_vector) |path| {
+        const path_z = try allocator.dupeSentinel(u8, path, 0);
+        defer allocator.free(path_z);
+        if (setenv("SUSHI_CONTROL_VECTOR", path_z, 1) != 0) return error.ControlVectorEnvironment;
+    }
 
     // ── Serving Environment & Metal Init ──
     var env: cli_serve.ServeEnv = .{};

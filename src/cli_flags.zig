@@ -58,6 +58,7 @@ pub const LaunchServe = struct {
 /// All parsed CLI launch flags for serve, run, bench, and offline single-prompt modes.
 pub const LaunchArgs = struct {
     model_dir: []const u8 = DEFAULT_MODEL_DIR,
+    control_vector: ?[]const u8 = null,
     models_root: ?[]const u8 = null, // --model-dir for plan 05 discovery
     // Additional `--model-dir` folders, scanned after the first. Fixed-size:
     // a handful of library folders is the shape this serves, and a bound the
@@ -263,6 +264,13 @@ pub fn parseLaunchArgs(
             server_state.g_tool_autocorrect = false;
         } else if (cli_mod.isNoMtpLookupFlag(args[i])) {
             generate_mod.mtp_lookup_disabled = true;
+        } else if (std.mem.eql(u8, args[i], "--control-vector") or std.mem.eql(u8, args[i], "--cvector")) {
+            if (!flag_value.follows(args, i) or args[i + 1].len == 0) {
+                log.err("--control-vector requires a safetensors path\n", .{});
+                std.process.exit(1);
+            }
+            i += 1;
+            out.control_vector = args[i];
         } else if (std.mem.eql(u8, args[i], "--drafter") and flag_value.follows(args, i)) {
             i += 1;
             out.drafter_dir = args[i];

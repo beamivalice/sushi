@@ -518,6 +518,7 @@ pub fn forwardQwen4VerifyRows(
             for (rows[0..initialized], mlp, reads[0..initialized]) |*row, value, read| {
                 self.fwd_gen = row.generation;
                 try qwen4_hc.hcWriteOrDefer(self, &row.h, value, read.inj, 1, row.seq, .{ .ctx = null }, &row.pending);
+                try qwen4_hc.applyControlVector(self, &row.h, layer_idx, 1, row.seq, &row.pending);
             }
             if (loop_rt) |lp| {
                 for (rows[0..initialized], 0..) |*row, i| {
@@ -893,6 +894,7 @@ pub fn forwardQwen4DecodeRows(
             for (live, mlp, mlp_reads[0..n]) |*row, value, read| {
                 self.fwd_gen = row.generation;
                 try qwen4_hc.hcWriteOrDefer(self, &row.h, value, read.inj, 1, 1, next_inject, &row.pending);
+                try qwen4_hc.applyControlVector(self, &row.h, layer_idx, 1, 1, &row.pending);
             }
             if (loop_rt) |lp| {
                 if (vi.in_core) {
@@ -1137,7 +1139,8 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         const ladder = if (ctx.batch_slots != null) self.arch_state.qwen4.decode_async_ladder else self.decode_async_ladder;
         var ladder_blocked = false;
 
-        const defer_moe = loop_rt == null and self.expert_stream != null and self.imatrix == null and batch == 1 and seq_len == 1 and
+        const control_vector_on = if (self.arch_state.qwen4.model) |model| model.control_vectors != null else false;
+        const defer_moe = loop_rt == null and !control_vector_on and self.expert_stream != null and self.imatrix == null and batch == 1 and seq_len == 1 and
             !prof.timing and !prof.ops and !dt.on and !dumping and qwen4_common.qwen4_trace == null and ctx.capture_layers == null and
             @as(u16, @bitCast(qwen4Standin())) == 0 and !decodeProfileEnabled() and
             !diagEnvOnCached(&qwen4_common.expert_defer_sync_env, "SUSHI_EXPERT_DEFER_SYNC");
@@ -1319,6 +1322,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 if (prof.timing) try qwen4_hc.hcFlush(self, &h, batch, seq_len, &pending);
                 try prof.lap(h, .hc_write);
             }
+            try qwen4_hc.applyControlVector(self, &h, layer_idx, batch, seq_len, &pending);
             if (loop_rt) |lp| {
                 try loopAfterVisit(self, lp, vi, &loop_st, &h, &pending, batch, seq_len, thinkingMaskForCtx(ctx), true);
             }
