@@ -330,10 +330,10 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
 <a id="cache-bias"></a>
 ## Cache-favoring pick (`--expert-cache-bias <n>`, 0..2, default 0 = exact)
 
-An arch takes it where `ExpertStreamTraits.cache_bias` says so (DeepSeek-V4.1, Qwen3.8, Hy4-Flash); the settings page and
+An arch takes it where `ExpertStreamTraits.cache_bias` says so (DeepSeek-V4.1 STQ, Qwen4 `qwen4_exp`/`qwen4_moe` STQ/affine/BF16, Hy4-Flash STQ, Step-5 STQ/BF16); the settings page and
 its reason read that trait.
 
-- DeepSeek-V4.1 and Qwen3.8 STQ, decode widths (DSpark and MTP verify rows included, up to `DECODE_ROWS_MAX`): the pick
+- DeepSeek-V4.1 STQ and Qwen4 (`qwen4_exp`/`qwen4_moe`, any streamed layout including `bf16_fused`), decode widths (DSpark and MTP verify rows included, up to `DECODE_ROWS_MAX`): the pick
   scores an expert the layer's cache lacks `n` lower (`Engine.cachePenalty`, f32 `[experts]` rebuilt with the GPU cache
   map in `LayerState.refreshSpec`), so a cached near-tie wins. The weights stay the unbiased scores: a bias changes the
   pick, never a weight.
@@ -351,8 +351,8 @@ its reason read that trait.
   archs whose router takes it; another arch's engine keeps the bias 0. The prefix-cache namespace names a non-zero bias
   (`-cbias`, and `-pick` for a tolerance: `dsv41_prefix.layoutKey`, `qwen4_prefix.diskLayoutKey`), so its states never mix with an exact boot's. A load whose arch has no such pick says so (`[expert-bias] ignored`).
   `kld compare` takes it; `capture` refuses the flag and ignores a model setting, with a log line.
-- Per model: model-settings.json `expert_cache_bias` (the web UI's "Expert cache bias", offered only to an STQ
-  pack of a `cache_bias` arch that streams); the flag outranks it. `ModelConfig.expertCacheBias` resolves it per load and
+- Per model: model-settings.json `expert_cache_bias` (the web UI's "Expert cache bias", offered to any streaming
+  pack whose `ExpertStreamTraits.cache_bias` is true); the flag outranks it. `ModelConfig.expertCacheBias` resolves it per load and
   the load hands it to its own engine (`Options.cache_bias`) and namespace, so a second resident model never reads
   another's bias.
 - Output depends on cache state, so it is not reproducible across runs or prompt histories. `kld capture` refuses a

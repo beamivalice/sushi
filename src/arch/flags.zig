@@ -576,7 +576,7 @@ test "a cache bias on a model whose router has no cache-favoring pick is ignored
     const saved = model_settings.expert_cache_bias_flag;
     defer model_settings.expert_cache_bias_flag = saved;
     model_settings.expert_cache_bias_flag = null;
-    for ([_][]const u8{ "deepseek_v41", "qwen4_exp", "mimo_v2", "glm5_next" }) |arch| {
+    for ([_][]const u8{ "deepseek_v41", "qwen4_exp", "qwen4_moe", "hy_v4_flash", "step5_vl", "mimo_v2", "glm5_next" }) |arch| {
         if (!built(arch)) continue;
         var cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .exl3_k4 };
         try testing.expect(expertCacheBiasIgnoredLine(&cfg) == null);
@@ -589,8 +589,19 @@ test "a cache bias on a model whose router has no cache-favoring pick is ignored
         try testing.expectEqual(applies, expertCacheBiasIgnoredLine(&cfg) == null);
         model_settings.expert_cache_bias_flag = null;
     }
-    var bf16 = model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused, .overrides = .{ .expert_cache_bias = 0.5 } };
-    if (built("qwen4_exp")) try testing.expect(expertCacheBiasIgnoredLine(&bf16) != null);
+    for ([_][]const u8{ "qwen4_exp", "qwen4_moe" }) |arch| {
+        if (!built(arch)) continue;
+        const bf16 = model.ModelConfig{ .model_type = arch, .expert_layout = .bf16_fused, .overrides = .{ .expert_cache_bias = 0.5 } };
+        try testing.expect(expertCacheBiasIgnoredLine(&bf16) == null);
+    }
+    if (built("deepseek_v41")) {
+        const mxfp4 = model.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123, .overrides = .{ .expert_cache_bias = 0.5 } };
+        try testing.expect(expertCacheBiasIgnoredLine(&mxfp4) != null);
+    }
+    if (built("hy_v4_flash")) {
+        const bf16 = model.ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused, .overrides = .{ .expert_cache_bias = 0.5 } };
+        try testing.expect(expertCacheBiasIgnoredLine(&bf16) != null);
+    }
 }
 
 test "--drop-expert is refused on every pack but a quantized one whose experts stream, before the weights load" {

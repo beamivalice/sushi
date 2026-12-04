@@ -907,7 +907,7 @@ pub const Engine = struct {
         const owned = mlx.engine.widePhase();
         defer owned.end();
         for (self.layers, 0..) |*layer, li| {
-            const target = self.groupedLayer(@intCast(li)) orelse self.routeLayer(@intCast(li)) orelse continue;
+            const target = self.groupedLayer(@intCast(li)) orelse self.routeLayer(@intCast(li)) orelse (if (self.cache_bias > 0 and !self.plan.resident) self.uniformLayer(@intCast(li)) else null) orelse continue;
             target.spec_fixed = true;
             if (self.cache_bias > 0 and target.spec_pen.ctx == null and target.spec_slots.ctx != null) {
                 _ = mlx.mlx_array_free(target.spec_slots);
@@ -924,7 +924,14 @@ pub const Engine = struct {
 
     /// The layer `specRoute` maps: an active layer of a quantized store, not rate-grouped, its slabs all there.
     fn routeLayer(self: *Engine, layer_index: u16) ?*LayerState {
-        if (self.store.quantized == null or self.store.layout() == .bf16_individual or layer_index >= self.layers.len) return null;
+        if (self.store.quantized == null or self.store.layout() == .bf16_individual) return null;
+        return self.uniformLayer(layer_index);
+    }
+
+    /// An active uniform (non-rate-grouped) layer whose cache map is live, regardless of expert storage layout
+    /// (including `bf16_fused` and `bf16_individual`).
+    fn uniformLayer(self: *Engine, layer_index: u16) ?*LayerState {
+        if (layer_index >= self.layers.len) return null;
         const layer = &self.layers[layer_index];
         if (!layer.active or layer.grouped != null or layer.slabs.len != self.store.componentCount()) return null;
         return layer;
@@ -941,17 +948,18 @@ pub const Engine = struct {
         return layer;
     }
 
-    /// The layer whose cache map `--expert-cache-bias` scores; null where the bias is off, `--expert-pick-tolerance` is
-    /// set (it swaps on the host and keeps nothing queued), or the layer has no map (`specGrouped`'s and `specRoute`'s).
+    /// The layer whose cache map `--expert-cache-bias` scores; null where the bias is off, the engine is resident,
+    /// `--expert-pick-tolerance` is set (it swaps on the host and keeps nothing queued), or the layer has no live
+    /// cache map (`groupedLayer` for rate-grouped layers, `uniformLayer` for uniform layers of any layout).
     fn biasedLayer(self: *Engine, layer_index: u16) ?*LayerState {
-        if (!(self.cache_bias > 0)) return null;
+        if (!(self.cache_bias > 0) or self.plan.resident) return null;
         if (plan_mod.pick_tolerance > 0) {
             if (!self.bias_logged) log.warn("[expert-bias] --expert-cache-bias is ignored: --expert-pick-tolerance is set\n", .{});
             self.bias_logged = true;
             return null;
         }
         const grouped = layer_index < self.layers.len and self.layers[layer_index].grouped != null;
-        return if (grouped) self.groupedLayer(layer_index) else self.routeLayer(layer_index);
+        return if (grouped) self.groupedLayer(layer_index) else self.uniformLayer(layer_index);
     }
 
     fn biasEngaged(self: *Engine) void {
@@ -6118,4 +6126,147 @@ test "expert stream: visit schedule isolates per-visit speculative picks and pre
     try t.expectEqual(@as(usize, 0), eng.visit_spec.entries.len);
     try t.expectEqual(@as(usize, 3), eng.visitCount());
     try t.expectEqual(@as(usize, 2), eng.prefetchTargets(1));
+}
+
+test "expert stream: bf16_fused cachePenalty and cachePenaltyHost score cached vs uncached experts" {
+    const t = std.testing;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const raw = try fixtures.writeTinyExpertCheckpoint(t.allocator, tmp.dir, 6, 32, 16);
+    defer t.allocator.free(raw);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    const geom: Geometry = .{ .layers = 1, .experts = 6, .hidden = 32, .intermediate = 16 };
+    const per_expert = try plan_mod.expertBytes(2 * geom.intermediate, geom.hidden, geom.intermediate);
+    const bias: f32 = 0.5;
+    const saved_tol = plan_mod.pick_tolerance;
+    defer plan_mod.pick_tolerance = saved_tol;
+    plan_mod.pick_tolerance = 0;
+
+    // Non-resident bf16_fused engine (2 slots of 6 experts): warmCache fills 1 slot (expert 0).
+    var eng = try Engine.initWithOptions(t.allocator, path, geom, 2 * per_expert, cpu, .{
+        .io_workers = 1,
+        .bounce_size = 1 << 20,
+        .layout = .bf16_fused,
+        .cache_bias = bias,
+    });
+    defer eng.deinit();
+    try t.expect(eng.store.quantized == null);
+    try t.expect(!eng.plan.resident);
+    try eng.warmCache();
+
+    var host_pen: [6]f32 = undefined;
+    try t.expect(try eng.cachePenaltyHost(0, &host_pen));
+    try t.expectEqualSlices(f32, &.{ 0, -bias, -bias, -bias, -bias, -bias }, &host_pen);
+
+    const gpu_pen = (try eng.cachePenalty(0)) orelse return error.TestUnexpectedResult;
+    try mlx.check(mlx.mlx_array_eval(gpu_pen));
+    try t.expectEqualSlices(f32, &host_pen, mlx.mlx_array_data_float32(gpu_pen).?[0..6]);
+
+    // Filling expert 3 into the second slot updates both host and GPU penalties.
+    var prep = try eng.prepareHost(0, &.{3});
+    prep.deinit();
+    eng.drainPendingReaders();
+    try t.expect(try eng.cachePenaltyHost(0, &host_pen));
+    try t.expectEqualSlices(f32, &.{ 0, -bias, -bias, 0, -bias, -bias }, &host_pen);
+    const gpu_pen2 = (try eng.cachePenalty(0)) orelse return error.TestUnexpectedResult;
+    try mlx.check(mlx.mlx_array_eval(gpu_pen2));
+    try t.expectEqualSlices(f32, &host_pen, mlx.mlx_array_data_float32(gpu_pen2).?[0..6]);
+
+    // Pick tolerance and bias == 0 both turn off the penalty.
+    plan_mod.pick_tolerance = 0.2;
+    try t.expect((try eng.cachePenalty(0)) == null);
+    try t.expect(!try eng.cachePenaltyHost(0, &host_pen));
+    plan_mod.pick_tolerance = 0;
+    eng.cache_bias = 0;
+    try t.expect((try eng.cachePenalty(0)) == null);
+    try t.expect(!try eng.cachePenaltyHost(0, &host_pen));
+
+    // Resident bf16_fused engine never applies cache bias.
+    var res_geom = geom;
+    res_geom.shape.all_bytes = 6 * per_expert;
+    var res = try Engine.initWithOptions(t.allocator, path, res_geom, 6 * per_expert, cpu, .{
+        .io_workers = 1,
+        .bounce_size = 1 << 20,
+        .layout = .bf16_fused,
+        .cache_bias = bias,
+    });
+    defer res.deinit();
+    try t.expect(res.plan.resident);
+    try t.expect((try res.cachePenalty(0)) == null);
+    try t.expect(!try res.cachePenaltyHost(0, &host_pen));
+}
+
+test "expert stream: Cooler fixSpecMaps pins bf16_fused spec_pen in place only when bias is active and non-resident" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const raw = try fixtures.writeTinyExpertCheckpoint(t.allocator, tmp.dir, 6, 32, 16);
+    defer t.allocator.free(raw);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    const geom: Geometry = .{ .layers = 1, .experts = 6, .hidden = 32, .intermediate = 16 };
+    const per_expert = try plan_mod.expertBytes(2 * geom.intermediate, geom.hidden, geom.intermediate);
+    const bias: f32 = 0.5;
+    const saved_tol = plan_mod.pick_tolerance;
+    defer plan_mod.pick_tolerance = saved_tol;
+    plan_mod.pick_tolerance = 0;
+
+    // 1. Active bias + non-resident bf16_fused: fixSpecMaps pins spec_pen and subsequent cachePenalty updates in place.
+    var eng = try Engine.initWithOptions(t.allocator, path, geom, 2 * per_expert, s, .{
+        .io_workers = 1,
+        .bounce_size = 1 << 20,
+        .layout = .bf16_fused,
+        .cache_bias = bias,
+    });
+    defer eng.deinit();
+    try eng.warmCache();
+    try eng.fixSpecMaps();
+    try t.expect(eng.layers[0].spec_fixed);
+    try t.expect(eng.layers[0].spec_pen.ctx != null);
+    const pen1 = (try eng.cachePenalty(0)) orelse return error.TestUnexpectedResult;
+    const pen_ctx = pen1.ctx;
+    try t.expectEqualSlices(f32, &.{ 0, -bias, -bias, -bias, -bias, -bias }, std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(try mlx.engine.hostWritable(pen1)))));
+
+    var prep = try eng.prepareHost(0, &.{3});
+    prep.deinit();
+    eng.drainPendingReaders();
+    const pen2 = (try eng.cachePenalty(0)) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(pen_ctx, pen2.ctx);
+    try t.expectEqualSlices(f32, &.{ 0, -bias, -bias, 0, -bias, -bias }, std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(try mlx.engine.hostWritable(pen2)))));
+
+    // 2. bias == 0 on bf16_fused: fixSpecMaps leaves spec_fixed false and allocates no spec_pen.
+    var exact = try Engine.initWithOptions(t.allocator, path, geom, 2 * per_expert, s, .{
+        .io_workers = 1,
+        .bounce_size = 1 << 20,
+        .layout = .bf16_fused,
+        .cache_bias = 0,
+    });
+    defer exact.deinit();
+    try exact.fixSpecMaps();
+    try t.expect(!exact.layers[0].spec_fixed);
+    try t.expect(exact.layers[0].spec_pen.ctx == null);
+
+    // 3. Resident bf16_fused with bias > 0: fixSpecMaps leaves spec_fixed false and allocates no spec_pen.
+    var res_geom = geom;
+    res_geom.shape.all_bytes = 6 * per_expert;
+    var res = try Engine.initWithOptions(t.allocator, path, res_geom, 6 * per_expert, s, .{
+        .io_workers = 1,
+        .bounce_size = 1 << 20,
+        .layout = .bf16_fused,
+        .cache_bias = bias,
+    });
+    defer res.deinit();
+    try t.expect(res.plan.resident);
+    try res.fixSpecMaps();
+    try t.expect(!res.layers[0].spec_fixed);
+    try t.expect(res.layers[0].spec_pen.ctx == null);
 }
