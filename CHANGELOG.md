@@ -20,7 +20,7 @@ earlier history is mlx-serve's, in that project's changelog.
 - Added mixed-precision `--k-rule`/`--recipe` and 3D/sharded `--hessians` to `sushi convert stq` (#422 — thanks @STRML).
 - Vectorized STQ encoder Metal search/PAIR1 kernels and trimmed host overhead (#431).
 - Qwen4 prefill & batched decode optimizations: pure-SIMD `gdn_pipelined` & `verifySharedHardware()` ungates, fused QSA indexer Q, fused batched KV quant append, and dynamic `blocks_shape[2]` in `qsa_nax` (`+74%` NAX `budget=4096` prefill) (#430, #436).
-- Added day-1 `qwen4_moe` support and `128|256` QSA Metal kernels (#438).
+- Added day-1 `qwen4_moe` support, `128|256` QSA Metal kernels, and generalized QSA NAX gather kernels to GQA `8..16` (#438, #441).
 
 ## v1.9.0 — Cooler-Native Looped Reasoning, 32-Row NAX Decode, STQ Tensor Quantizer & 5x Faster Test Suite (2026-12-03)
 
