@@ -187,6 +187,10 @@ pub fn fcInt(n: []const u8) ParamSpec {
     return .{ .name = n, .kind = .fc_int };
 }
 
+pub fn fcIntDefault(n: []const u8, val: i32) ParamSpec {
+    return .{ .name = n, .kind = .fc_int, .default_int = val };
+}
+
 pub fn fcIntIn(n: []const u8, ints: []const i32) ParamSpec {
     return .{ .name = n, .kind = .fc_int, .ints = ints };
 }
@@ -1287,11 +1291,12 @@ pub fn buildFusedSourceGrid(a: std.mem.Allocator, a_body_raw: []const u8, b_body
     return out.toOwnedSlice(a);
 }
 
-/// Resident variants share every IO slot and validation rule with the static kernel.
-pub fn residentFusedSpecs(comptime list: []const KernelSpec, comptime prefill: bool) []const KernelSpec {
+/// Fold optional resident `OT_STRIDE`/`OT_LO` (default 0) into fused specs in-place so TP1 and
+/// adaptive TP2/TP4 share the same AIR functions while specializing away `OT_STRIDE == 0` at PSO time.
+pub fn foldResidentFusedSpecs(comptime list: []const KernelSpec, comptime prefill: bool) [list.len]KernelSpec {
     @setEvalBranchQuota(1000000);
-    comptime var specs: []const KernelSpec = &.{};
-    inline for (list) |base| {
+    var specs: [list.len]KernelSpec = undefined;
+    inline for (list, 0..) |base, idx| {
         const is_mid = if (prefill)
             std.mem.startsWith(u8, base.name, "sushi_exl3_fz_prefill_mid")
         else
@@ -1300,13 +1305,13 @@ pub fn residentFusedSpecs(comptime list: []const KernelSpec, comptime prefill: b
         const is_down = !prefill and std.mem.startsWith(u8, base.name, "sushi_exl3_fz_down");
         if (is_mid or is_pair or is_down) {
             var result = base;
-            result.name = base.name ++ "_resident";
-            result.params = base.params ++ &[_]ParamSpec{ fcInt("OT_STRIDE"), fcInt("OT_LO") };
+            result.params = base.params ++ &[_]ParamSpec{ fcIntDefault("OT_STRIDE", 0), fcIntDefault("OT_LO", 0) };
             result.source_fn = custom.codegenFn(struct {
                 fn emit(a: std.mem.Allocator, arg: usize) ![]const u8 {
                     const body = try base.source_fn.?(a, arg);
+                    defer a.free(body);
                     const patch = @import("sushi_exl3").rate_groups_kernels;
-                    return if (prefill) patch.residentPrefillMid(a, body) else patch.residentBody(a, body, .{
+                    return if (prefill) patch.foldResidentPrefillMid(a, body) else patch.foldResidentBody(a, body, .{
                         .down = !is_pair,
                         .pack_pair = is_pair,
                         .shared_nax_pair = is_pair and std.mem.indexOf(u8, base.name, "_snax") != null,
@@ -1315,7 +1320,9 @@ pub fn residentFusedSpecs(comptime list: []const KernelSpec, comptime prefill: b
                     });
                 }
             }.emit);
-            specs = specs ++ &[_]KernelSpec{result};
+            specs[idx] = result;
+        } else {
+            specs[idx] = base;
         }
     }
     return specs;

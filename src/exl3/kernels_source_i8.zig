@@ -743,5 +743,15 @@ pub fn denseColumns(comptime source: []const u8) [:0]const u8 {
     );
 }
 
+pub fn foldDenseColumns(comptime source: []const u8) [:0]const u8 {
+    return comptime src_f16.metalReplaceFound(
+        src_f16.metalReplaceFound(source, "(size_t)OT", "(OT_STRIDE != 0 ? (size_t)OT_STRIDE : (size_t)(OT))"),
+        "wp = trellis_g + ",
+        "wp = trellis_g + (size_t)OT_LO * PACKED_W + ",
+    );
+}
+
 pub const DENSE_ROW32_I8_COLUMNS = denseColumns(DENSE_ROW32_I8_SOURCE);
 pub const DENSE_I8_COLUMNS = denseColumns(GEMM_NAX_I8_DENSE_SOURCE);
+pub const DENSE_ROW32_I8_FOLD_COLUMNS = foldDenseColumns(DENSE_ROW32_I8_SOURCE);
+pub const DENSE_I8_FOLD_COLUMNS = foldDenseColumns(GEMM_NAX_I8_DENSE_SOURCE);

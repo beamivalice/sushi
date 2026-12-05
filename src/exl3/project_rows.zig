@@ -207,6 +207,7 @@ const ROWS_HEAD: []const u8 =
 pub const ROWS_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_BODY, "PREP_SLOT", src_f16.LANE_ORDER_SLOT);
 
 pub const COLUMN_ADDRESS = "const uint OT = uint(OT_STRIDE);\ntrellis += size_t(OT_LO) * N;";
+pub const FOLD_COLUMN_ADDRESS = "const uint OT = (OT_STRIDE != 0) ? uint(OT_STRIDE) : (uint(ODIM) / TILE);\nif (OT_LO != 0) trellis += size_t(OT_LO) * N;";
 
 var column_kernel_slots: [2]kernel_src.KernelSlots = @splat(kernel_src.no_kernels);
 

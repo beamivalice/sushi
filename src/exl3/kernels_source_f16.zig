@@ -824,6 +824,22 @@ pub fn residentGemm(comptime source: []const u8, comptime pair_major: bool) [:0]
         metalReplaceFound(located, "(size_t)OT", "(size_t)OT_STRIDE");
 }
 
+/// Metallib-folded variant of `residentGemm`: when `IT_STRIDE`/`OT_STRIDE`/`IT_LO`/`OT_LO` are 0
+/// (TP1 default function constants), Metal PSO specialization constant-folds every ternary away.
+pub fn foldResidentGemm(comptime source: []const u8, comptime pair_major: bool) [:0]const u8 {
+    const its = "(IT_STRIDE != 0 ? size_t(IT_STRIDE) : size_t(IT))";
+    const ots = "(OT_STRIDE != 0 ? size_t(OT_STRIDE) : size_t(OT))";
+    const origin = if (pair_major)
+        "size_t(OT_LO / 2) * " ++ its ++ " * 2u + size_t(IT_LO) * 2u"
+    else
+        "size_t(IT_LO) * " ++ ots ++ " + size_t(OT_LO)";
+    const located = comptime metalReplaceFound(source, "((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW", "((size_t)eid * " ++ its ++ " * " ++ ots ++ " + " ++ origin ++ ") * PACKED_HW");
+    return if (pair_major)
+        metalReplaceFound(located, "(size_t)IT * 2u", its ++ " * 2u")
+    else
+        metalReplaceFound(located, "(size_t)OT", ots);
+}
+
 pub const GEMM_SIMDMAT_TM_SOURCE: [:0]const u8 = metalReplaceFound(
     metalReplaceFound(GEMM_SIMDMAT_SOURCE, "(size_t)N) + (col0 / TILE) * PACKED_W;", "(size_t)N) + (col0 / (2u * TILE)) * (size_t)IT * 2u * PACKED_W;"),
     "tiles + (size_t)tk * (size_t)OT * (size_t)PACKED_W;",
@@ -1511,4 +1527,8 @@ pub fn encodeClampLimit(limit: c_int) c_int {
 
 pub fn residentMid(comptime source: []const u8) [:0]const u8 {
     return metalReplaceFound(source, "(size_t)eid * (size_t)(ODIM) + base", "(size_t)eid * (size_t)OT_STRIDE + OT_LO + base");
+}
+
+pub fn foldResidentMid(comptime source: []const u8) [:0]const u8 {
+    return metalReplaceFound(source, "(size_t)eid * (size_t)(ODIM) + base", "(size_t)eid * (size_t)(OT_STRIDE != 0 ? OT_STRIDE : ODIM) + (size_t)OT_LO + base");
 }

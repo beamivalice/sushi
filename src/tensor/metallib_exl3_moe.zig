@@ -18,13 +18,12 @@ const KernelSpec = custom.KernelSpec;
 const ParamSpec = custom.ParamSpec;
 const InputSlot = custom.InputSlot;
 
-fn srcResidentRgMid(a: std.mem.Allocator, arg: usize) ![]const u8 {
-    return rg_kernels.residentBody(a, try srcRgMid(a, arg), .{ .down = true, .mid = true });
-}
-
 fn srcRgMid(a: std.mem.Allocator, _: usize) ![]const u8 {
     const clean = try common.fcCleanSource(a, src_fused.DECODE_MID_SOURCE);
-    return common.addFcClamp(a, clean);
+    defer a.free(clean);
+    const clamped = try common.addFcClamp(a, clean);
+    defer a.free(clamped);
+    return rg_kernels.foldResidentBody(a, clamped, .{ .down = true, .mid = true });
 }
 
 fn srcTokenPairUnsorted(a: std.mem.Allocator, _: usize) ![]const u8 {
@@ -201,31 +200,17 @@ const static_simd_specs_base = [_]KernelSpec{
     // 2. SwiGLU mid + decode mid + rg_mid + down_lane_prepare
     .{
         .name = "sushi_exl3_mid_swiglu",
-        .source_fn = common.srcClean(src_f16.MID_MULTI_SOURCE),
+        .source_fn = common.srcClean(src_f16.foldResidentMid(src_f16.MID_MULTI_SOURCE)),
         .inputs = &.{ common.inSlot("ig", common.fix(.float16)), common.inSlot("iu", common.fix(.float16)), common.inSlot("svhg", common.fix(.float16)), common.inSlot("svhu", common.fix(.float16)), common.inSlot("suhd", common.fix(.float16)), common.idxSlot("slots") },
         .outputs = &.{common.outSlot("yd", common.fix(.float16))},
-        .params = &.{ common.fcInt("ODIM"), common.fcInt("CLAMP_LIMIT") },
+        .params = &.{ common.fcInt("ODIM"), common.fcInt("CLAMP_LIMIT"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) },
     },
     .{
         .name = "sushi_exl3_mid_swiglu_i8",
-        .source_fn = common.srcClean(src_i8.MID_MULTI_I8_SOURCE),
+        .source_fn = common.srcClean(src_f16.foldResidentMid(src_i8.MID_MULTI_I8_SOURCE)),
         .inputs = &.{ common.inSlot("ig", common.fix(.float16)), common.inSlot("iu", common.fix(.float16)), common.inSlot("svhg", common.fix(.float16)), common.inSlot("svhu", common.fix(.float16)), common.inSlot("suhd", common.fix(.float16)), common.idxSlot("slots") },
         .outputs = &.{ common.outSlot("yd", common.fix(.int8)), common.outSlot("yd_s", common.fix(.float32)) },
-        .params = &.{ common.fcInt("ODIM"), common.fcInt("CLAMP_LIMIT") },
-    },
-    .{
-        .name = "sushi_exl3_mid_swiglu_resident",
-        .source_fn = common.srcClean(src_f16.residentMid(src_f16.MID_MULTI_SOURCE)),
-        .inputs = &.{ common.inSlot("ig", common.fix(.float16)), common.inSlot("iu", common.fix(.float16)), common.inSlot("svhg", common.fix(.float16)), common.inSlot("svhu", common.fix(.float16)), common.inSlot("suhd", common.fix(.float16)), common.idxSlot("slots") },
-        .outputs = &.{common.outSlot("yd", common.fix(.float16))},
-        .params = &.{ common.fcInt("ODIM"), common.fcInt("CLAMP_LIMIT"), common.fcInt("OT_STRIDE"), common.fcInt("OT_LO") },
-    },
-    .{
-        .name = "sushi_exl3_mid_swiglu_i8_resident",
-        .source_fn = common.srcClean(src_f16.residentMid(src_i8.MID_MULTI_I8_SOURCE)),
-        .inputs = &.{ common.inSlot("ig", common.fix(.float16)), common.inSlot("iu", common.fix(.float16)), common.inSlot("svhg", common.fix(.float16)), common.inSlot("svhu", common.fix(.float16)), common.inSlot("suhd", common.fix(.float16)), common.idxSlot("slots") },
-        .outputs = &.{ common.outSlot("yd", common.fix(.int8)), common.outSlot("yd_s", common.fix(.float32)) },
-        .params = &.{ common.fcInt("ODIM"), common.fcInt("CLAMP_LIMIT"), common.fcInt("OT_STRIDE"), common.fcInt("OT_LO") },
+        .params = &.{ common.fcInt("ODIM"), common.fcInt("CLAMP_LIMIT"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) },
     },
     .{
         .name = "sushi_exl3_decode_mid",
@@ -239,14 +224,7 @@ const static_simd_specs_base = [_]KernelSpec{
         .source_fn = custom.codegenFn(srcRgMid),
         .inputs = &.{ common.inSlot("ig", common.fix(.float32)), common.inSlot("iu", common.fix(.float32)), common.inSlot("svhg", common.fix(.float16)), common.inSlot("svhu", common.fix(.float16)), common.inSlot("suhd", common.fix(.float16)), common.idxSlot("slots") },
         .outputs = &.{common.outSlot("prepared", common.fix(.float16))},
-        .params = &.{ common.fcInt("IDIM"), common.fcInt("NSPLIT") },
-    },
-    .{
-        .name = "sushi_exl3_rg_mid_resident",
-        .source_fn = custom.codegenFn(srcResidentRgMid),
-        .inputs = &.{ common.inSlot("ig", common.fix(.float32)), common.inSlot("iu", common.fix(.float32)), common.inSlot("svhg", common.fix(.float16)), common.inSlot("svhu", common.fix(.float16)), common.inSlot("suhd", common.fix(.float16)), common.idxSlot("slots") },
-        .outputs = &.{common.outSlot("prepared", common.fix(.float16))},
-        .params = &.{ common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("OT_STRIDE"), common.fcInt("OT_LO") },
+        .params = &.{ common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) },
     },
     .{
         .name = "sushi_down_lane_prepare",
@@ -625,4 +603,4 @@ pub const single_simd_specs =
     common.pairCodecSpecs("sushi_exl3_pair_group2_tile2_lane", false, common.hdr_scalar, common.hdr_pair1, common.srcSingleClean(coop_rows2.LANE_TILED_PAIR_SOURCE), &.{ common.inSlot("xg", common.fix(.float16)), common.inSlot("xu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.idxSlot("slots") }, &.{ common.outSlot("yg", common.fix(.float16)), common.outSlot("yu", common.fix(.float16)) }, &coop_t2_p) ++
     common.pairCodecSpecs("sushi_exl3_pair_group3_tile2_lane", false, common.hdr_scalar, common.hdr_pair1, common.srcSingleClean(coop_rows2.LANE_THREE_PAIR_SOURCE), &.{ common.inSlot("xg", common.fix(.float16)), common.inSlot("xu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.idxSlot("slots") }, &.{ common.outSlot("yg", common.fix(.float16)), common.outSlot("yu", common.fix(.float16)) }, &coop_t2_p);
 
-pub const static_simd_specs = (static_simd_specs_base ++ common.residentFusedSpecs(&static_simd_specs_base, true)).*;
+pub const static_simd_specs = common.foldResidentFusedSpecs(&static_simd_specs_base, true);
