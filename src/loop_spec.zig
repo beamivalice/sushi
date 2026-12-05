@@ -65,6 +65,8 @@ pub const CatalogFile = struct {
     remote_path: []const u8,
     /// Relative path inside `<model_dir>/loop/`.
     local_path: []const u8,
+    /// When true, HTTP 404 during download and absence in `staged_dir` are silently skipped.
+    optional: bool = false,
 };
 
 /// Computes the deterministic 64-hex content fingerprint for a split-bundle loop adapter
@@ -539,6 +541,21 @@ fn verifySplitLoraDir(
     try verifySafetensorsSha256(allocator, io, sub, "adapter.safetensors", expected);
 }
 
+/// Validates safetensors header framing of `sub_path` inside `dir` (without hashing the body).
+fn verifySafetensorsFraming(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) VerifyError!void {
+    if (!safeRelativePath(sub_path)) return error.InvalidManifest;
+    const f = dir.openFile(io, sub_path, .{}) catch return error.MissingFile;
+    defer f.close(io);
+    const st = f.stat(io) catch return error.MissingFile;
+    if (st.kind != .file) return error.MissingFile;
+    if (st.size < 8) return error.InvalidSafetensors;
+    var hdr_len_bytes: [8]u8 = undefined;
+    const n_hdr = f.readPositionalAll(io, &hdr_len_bytes, 0) catch return error.InvalidSafetensors;
+    if (n_hdr != 8) return error.InvalidSafetensors;
+    const hdr_len = std.mem.readInt(u64, &hdr_len_bytes, .little);
+    if (hdr_len == 0 or hdr_len > max_safetensors_hdr_bytes or hdr_len > st.size - 8) return error.InvalidSafetensors;
+}
+
 /// Validates every downloaded file in `staged_dir` against `entry`'s expected format, model geometry,
 /// safetensors framing, and manifest SHA-256 digests (`sha256` for single-bundle; `entry_sha256` +
 /// cross-checked `adapter_sha256` for split-bundle) before the staging directory is atomically renamed
@@ -550,7 +567,13 @@ pub fn verifyStagedDir(allocator: std.mem.Allocator, io: std.Io, staged_dir: []c
 
     for (entry.files) |f| {
         if (!safeRelativePath(f.local_path)) return error.InvalidManifest;
-        if (!dirHasReadableFile(io, dir, f.local_path)) return error.MissingFile;
+        if (!dirHasReadableFile(io, dir, f.local_path)) {
+            if (f.optional) continue;
+            return error.MissingFile;
+        }
+        if (f.optional and std.mem.endsWith(u8, f.local_path, ".safetensors")) {
+            try verifySafetensorsFraming(io, dir, f.local_path);
+        }
     }
 
     switch (entry.format) {
@@ -1212,7 +1235,9 @@ test "loop spec: official catalog matches exact arch + layer + hidden geometry a
     if (catalogEntryFor("deepseek_v41", 40, 5120)) |dsv41| {
         try testing.expectEqualStrings("sliderforthewin/Looped-DeepSeek-V4.1-Flash", dsv41.repo);
         try testing.expectEqual(@as(u64, 125_976_981), dsv41.approx_bytes);
-        try testing.expectEqual(@as(usize, 6), dsv41.files.len);
+        try testing.expectEqual(@as(usize, 7), dsv41.files.len);
+        try testing.expect(dsv41.files[6].optional);
+        try testing.expectEqualStrings("folded_trunk.safetensors", dsv41.files[6].local_path);
         const computed = splitBundleFingerprint(
             "43b2cfce02f110b6c94ccb67b1bae4610973c45cc4c176c4ae0c6c627c8df251",
             "c9e819bbc5da53267afc221b971edd38e34d9fa1f6a49cbbb48f27ea54c1facd",
@@ -1555,4 +1580,63 @@ test "loop spec: an empty, unparseable or adapter-less loop folder never wedges 
     // With no catalog hint, the unreadable stray `loop.json` leaves the single-bundle manifest to answer.
     const unhinted = readInstalledInfo(a, io, root, null) orelse return error.TestExpectedInstalledInfo;
     try testing.expectEqualStrings(sha, &unhinted.fingerprint);
+}
+
+test "loop spec: optional CatalogFile is skipped when absent, validated when present, and rejected when truncated" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const opt_files = [_]CatalogFile{
+        .{ .remote_path = "loop_adapter_mlx.json", .local_path = "loop_adapter_mlx.json" },
+        .{ .remote_path = "loop_adapter_mlx.safetensors", .local_path = "loop_adapter_mlx.safetensors" },
+        .{ .remote_path = "folded_trunk.safetensors", .local_path = "folded_trunk.safetensors", .optional = true },
+    };
+    const st_hdr = "{}";
+    var st_buf: [8 + st_hdr.len]u8 = undefined;
+    std.mem.writeInt(u64, st_buf[0..8], st_hdr.len, .little);
+    @memcpy(st_buf[8..], st_hdr);
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&st_buf, &sha, .{});
+    const sha_hex = std.fmt.bytesToHex(sha, .lower);
+    const manifest = try std.fmt.allocPrint(
+        a,
+        "{{\"format\":\"opt-v1\",\"num_passes\":2,\"core_start\":2,\"core_end\":4,\"hidden_size\":64,\"sha256\":\"{s}\"}}",
+        .{&sha_hex},
+    );
+    defer a.free(manifest);
+
+    try tmp.dir.createDirPath(io, staged_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = manifest });
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = &st_buf });
+
+    const staged = try std.fs.path.join(a, &.{ root, staged_subdir });
+    defer a.free(staged);
+    const entry: CatalogEntry = .{
+        .model_types = &.{"opt_arch"},
+        .num_hidden_layers = 8,
+        .hidden_size = 64,
+        .repo = "org/opt",
+        .approx_bytes = 10,
+        .format = .single_bundle,
+        .manifest_format = "opt-v1",
+        .manifest_remote_path = "loop_adapter_mlx.json",
+        .version = "v1",
+        .fingerprint = sha_hex,
+        .files = &opt_files,
+    };
+
+    // Absent optional file passes cleanly.
+    try verifyStagedDir(a, io, staged, &entry);
+
+    // Valid optional safetensors file passes cleanly.
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = &st_buf });
+    try verifyStagedDir(a, io, staged, &entry);
+
+    // Truncated optional safetensors file is refused before atomic install.
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = "tiny" });
+    try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
 }

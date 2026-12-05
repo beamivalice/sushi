@@ -177,6 +177,8 @@ pub const LoopConfig = struct {
     resident_bytes: u64 = 0,
     /// Manifest content digest of the probed/loaded loop adapter (0 when off/unprobed).
     digest: u64 = 0,
+    /// Active calibrated LDLQ folded-trunk packed rate `n` (0 when live LoRA or inactive).
+    folded_rate_n: u32 = 0,
     /// True when the probed/loaded Qwen4 adapter uses v4 `delta_rms_match`.
     delta_rms_match: bool = false,
     /// Weight dtype tag of the probed/loaded adapter (0 = unset, 1 = bf16, 2 = f16).

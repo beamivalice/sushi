@@ -1939,3 +1939,314 @@ test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_
         try testing.expectEqual(@as(u64, 0), late_psos);
     }
 }
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "dsv41 loop wire: calibrated LDLQ fold-loop produces verified folded_trunk.safetensors, runs with 0 live LoRA dispatches, matches live-LoRA logits within LDLQ tolerance, and isolates SUSHI_LOOP_LIVE=1 / hash mismatch fallback / prefix-cache & plan envelopes (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const loop_fold = @import("sushi_encoder").dsv41_loop_fold;
+
+    // Ensure clean env before and after test.
+    _ = unsetenv("SUSHI_LOOP_LIVE");
+    defer _ = unsetenv("SUSHI_LOOP_LIVE");
+
+    const dcfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const exp_path = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_fold_e2e", &dcfg, .{
+        .core = .{ 6, 7 },
+        .coda_layers = &.{7},
+        .passes = 3,
+        .lora_rank = 4,
+        .lora_alpha = 2.0,
+        .round = .trainer,
+        .seed = 0xF01D,
+    });
+    defer gpa.free(exp_path);
+
+    const prompt = [_]u32{ 3, 11, 19, 27, 35, 43, 51, 59, 67, 75, 83, 91 };
+    const next_tok = [_]u32{17};
+
+    // 1. Live LoRA baseline (no folded_trunk.safetensors yet).
+    var live_digest: u64 = 0;
+    var live_env_key: [32]u8 = undefined;
+    var live_prefix_key: []u8 = undefined;
+    var live_logits: []f32 = undefined;
+    {
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, false, true);
+        defer srv.deinit();
+        const m = srv.model();
+        const lp = m.loop.?;
+        try testing.expect(!lp.folded_active);
+        live_digest = lp.digest;
+        const mk = @import("../pipeline_manifest.zig").Key{ .build = @splat('a'), .scope = @splat('b') };
+        live_env_key = dsv41_plan.envelopeKeyFor(mk, m, null, 128, 32, 1, false, false, 0, false);
+        live_prefix_key = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
+
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        const lg_p = try dsv41_model.extend(m, &prompt, .last);
+        _ = mlx.mlx_array_free(lg_p);
+        const lg_s = try dsv41_model.extend(m, &next_tok, .last);
+        defer _ = mlx.mlx_array_free(lg_s);
+        live_logits = try gpa.dupe(f32, try evalSlice(lg_s));
+    }
+    defer gpa.free(live_prefix_key);
+    defer gpa.free(live_logits);
+
+    // 2. Run real calibrated LDLQ fold-loop encoder (captures real looped-pass q >= 1 core + coda Grams,
+    //    dequantizes STQ base trunk, merges scale * (A @ B), LDLQ-quantizes at rate.n = 80 = 5.0 bpw).
+    const calib_w0 = [_]u32{ 3, 11, 19, 27, 35, 43, 51, 59, 67, 75, 83, 91, 17, 29, 41, 53 };
+    const calib_w1 = [_]u32{ 5, 13, 21, 31, 39, 47, 55, 63, 71, 79, 87, 95, 23, 37, 49, 61 };
+    const calib_wins = [_][]const u32{ &calib_w0, &calib_w1 };
+    const summary = try loop_fold.run(gpa, io, .{
+        .pack_dir = dir,
+        .loop_dir = exp_path,
+        .calib_windows = &calib_wins,
+        .rate = .{ .n = 80 },
+        .expert_cache_bytes = 64 << 20,
+    }, null);
+    try testing.expectEqual(@as(usize, 1), summary.core_layers);
+    try testing.expectEqual(@as(usize, 1), summary.coda_layers);
+    try testing.expectEqual(@as(usize, 16), summary.matrices_quantized);
+    try testing.expectEqual(@as(usize, 0), summary.identity_grams);
+    try testing.expect(summary.calib_rows > 0);
+    try testing.expectEqual(@as(u32, 80), summary.rate_n);
+    try testing.expect(summary.out_bytes > 0);
+
+    // 3. Open served model on the folded loop export: verify folded trunk binds, 0 live LoRAs uploaded,
+    //    prefix-cache & plan-envelope keys are isolated, stock fused chains run, and logits match within LDLQ tolerance.
+    {
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, false, true);
+        defer srv.deinit();
+        const m = srv.model();
+        const lp = m.loop.?;
+        try testing.expect(lp.folded_active);
+        try testing.expectEqual(@as(u32, 80), lp.folded_rate_n);
+        try testing.expect(lp.folded_digest != 0);
+        try testing.expect(lp.digest != live_digest);
+        try testing.expectEqual(@as(u32, 80), srv.config.loop.folded_rate_n);
+
+        // Zero live LoRAs uploaded and zero shared_gu built on folded layers!
+        for (lp.core) |ll| {
+            try testing.expect(!ll.attnIn() and !ll.out() and !ll.shared() and ll.qb == null);
+        }
+        for (lp.coda) |ll| {
+            try testing.expect(!ll.attnIn() and !ll.out() and !ll.shared() and ll.qb == null);
+        }
+        try testing.expect(m.layers[6].shared_gu == null);
+        try testing.expect(m.layers[7].shared_gu == null);
+
+        // Prefix-cache key and sealed plan envelope key strictly isolated from live LoRA!
+        const mk = @import("../pipeline_manifest.zig").Key{ .build = @splat('a'), .scope = @splat('b') };
+        const fold_env_key = dsv41_plan.envelopeKeyFor(mk, m, null, 128, 32, 1, false, false, 0, false);
+        try testing.expect(!std.mem.eql(u8, &live_env_key, &fold_env_key));
+        const fold_prefix_key = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
+        defer gpa.free(fold_prefix_key);
+        try testing.expect(!std.mem.eql(u8, live_prefix_key, fold_prefix_key));
+
+        // Billing helper accounts for folded_trunk.safetensors bytes cleanly.
+        const billed = try dsv41_loop.estimateResidentBytesForLoad(gpa, io, exp_path, lp.meta, m.cfg.dim, m.cfg.moe_inter, m.cfg.layers, true);
+        try testing.expect(billed >= summary.out_bytes);
+
+        // Pass-swap binds folded weights with ly.lora == null & stock sharedBank != null on q >= 1 / coda,
+        // and restores stock weights cleanly on q == 0 / restoreLoopStock.
+        dsv41_model.bindCorePass(m, lp, 0);
+        try testing.expect(!m.layers[6].folded_active and m.layers[6].lora == null);
+        dsv41_model.bindCorePass(m, lp, 1);
+        try testing.expect(m.layers[6].folded_active and m.layers[6].lora == null);
+        try testing.expect(dsv41_weights.sharedBank(&m.layers[6]) != null);
+        dsv41_model.bindCodaPass(m, lp);
+        try testing.expect(m.layers[7].folded_active and m.layers[7].lora == null);
+        try testing.expect(dsv41_weights.sharedBank(&m.layers[7]) != null);
+        dsv41_model.restoreLoopStock(m, lp);
+        try testing.expect(!m.layers[6].folded_active and !m.layers[7].folded_active);
+
+        // Forward logits with folded trunk match live-LoRA logits within expected LDLQ quantization tolerance.
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        const lg_p = try dsv41_model.extend(m, &prompt, .last);
+        _ = mlx.mlx_array_free(lg_p);
+        const lg_s = try dsv41_model.extend(m, &next_tok, .last);
+        defer _ = mlx.mlx_array_free(lg_s);
+        const fold_logits = try gpa.dupe(f32, try evalSlice(lg_s));
+        defer gpa.free(fold_logits);
+
+        var max_ref: f32 = 0;
+        var sum_sq_err: f64 = 0;
+        var sum_sq_ref: f64 = 0;
+        for (live_logits, fold_logits) |r, g| {
+            try testing.expect(std.math.isFinite(g));
+            max_ref = @max(max_ref, @abs(r));
+            const diff = @as(f64, g) - @as(f64, r);
+            sum_sq_err += diff * diff;
+            sum_sq_ref += @as(f64, r) * @as(f64, r);
+        }
+        const rel_rms = @sqrt(sum_sq_err / @max(sum_sq_ref, 1e-12));
+        try testing.expect(rel_rms < 0.08);
+    }
+
+    // 4. SUSHI_LOOP_LIVE=1 bypasses folded_trunk.safetensors and reproduces live-LoRA logits 0-ULP bit-exact.
+    {
+        try testing.expectEqual(@as(c_int, 0), setenv("SUSHI_LOOP_LIVE", "1", 1));
+        defer _ = unsetenv("SUSHI_LOOP_LIVE");
+
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, false, true);
+        defer srv.deinit();
+        const m = srv.model();
+        const lp = m.loop.?;
+        try testing.expect(!lp.folded_active);
+        try testing.expectEqual(live_digest, lp.digest);
+
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        const lg_p = try dsv41_model.extend(m, &prompt, .last);
+        _ = mlx.mlx_array_free(lg_p);
+        const lg_s = try dsv41_model.extend(m, &next_tok, .last);
+        defer _ = mlx.mlx_array_free(lg_s);
+        try testing.expectEqualSlices(f32, live_logits, try evalSlice(lg_s));
+    }
+
+    // 5. Corrupting folded_trunk.safetensors metadata hash falls back cleanly to live LoRA without crashing.
+    {
+        const ft_path = try std.fs.path.join(gpa, &.{ exp_path, dsv41_loop.folded_filename });
+        defer gpa.free(ft_path);
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, ft_path, gpa, .limited(64 << 20));
+        defer gpa.free(raw);
+        const needle = "\"base_trunk_sha256\":\"";
+        const idx = std.mem.indexOf(u8, raw, needle) orelse return error.TestUnexpectedResult;
+        const pos = idx + needle.len;
+        raw[pos] = if (raw[pos] == '0') '1' else '0';
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ft_path, .data = raw });
+
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, false, true);
+        defer srv.deinit();
+        const m = srv.model();
+        const lp = m.loop.?;
+        try testing.expect(!lp.folded_active);
+        try testing.expectEqual(live_digest, lp.digest);
+
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        const lg_p = try dsv41_model.extend(m, &prompt, .last);
+        _ = mlx.mlx_array_free(lg_p);
+        const lg_s = try dsv41_model.extend(m, &next_tok, .last);
+        defer _ = mlx.mlx_array_free(lg_s);
+        try testing.expectEqualSlices(f32, live_logits, try evalSlice(lg_s));
+    }
+}
+
+test "dsv41 loop wire: calibrated LDLQ folded_trunk seals D97 plans with 0 late Metal pipelines and 0 PlanEscape (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const loop_fold = @import("sushi_encoder").dsv41_loop_fold;
+
+    _ = unsetenv("SUSHI_LOOP_LIVE");
+    defer _ = unsetenv("SUSHI_LOOP_LIVE");
+
+    var tiny_cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_fold_plan", &tiny_cfg, .{});
+    defer gpa.free(exp_dir);
+
+    const calib_w = [_]u32{ 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61 };
+    const calib_wins = [_][]const u32{&calib_w};
+    _ = try loop_fold.run(gpa, io, .{
+        .pack_dir = dir,
+        .loop_dir = exp_dir,
+        .calib_windows = &calib_wins,
+        .rate = .{ .n = 80 },
+        .expert_cache_bytes = 64 << 20,
+    }, null);
+
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.35 }, true, true);
+    defer srv.deinit();
+    const m = srv.model();
+    try testing.expect(m.loop.?.folded_active);
+    try testing.expectEqual(@as(u32, 80), m.loop.?.folded_rate_n);
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 128);
+
+    // 1. Two-fill plan verification across decode, verify, joined, and wide chunks with folded trunk active.
+    {
+        var p1 = try dsv41_plan.recordChecked(m, gpa, .{ .phase = .forward, .rows = 1, .n = @min(reach - 1, m.cfg.window), .want = .last, .route_spec = m.route_spec }, reach);
+        defer p1.deinit();
+        var pv = try dsv41_plan.recordChecked(m, gpa, .{ .phase = .forward, .rows = 3, .n = 1, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec }, reach);
+        defer pv.deinit();
+        const groups = [_]u32{ 1, 1 };
+        const ns = [_]usize{ 0, 4 };
+        var pj = try dsv41_plan.recordChecked(m, gpa, .{ .phase = .joined, .rows = 2, .groups = &groups, .ns = &ns, .lazy_head = true }, reach);
+        defer pj.deinit();
+        var pw = try dsv41_plan.recordChecked(m, gpa, .{ .phase = .wide, .rows = 24, .n = 0, .want = .last, .route_spec = false }, reach);
+        defer pw.deinit();
+    }
+
+    // 2. Reference decode output before installing D97 sealed plans.
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const prompt = [_]u32{ 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61, 65, 69 };
+    const step_ref = blk: {
+        try dsv41_model.reserveNew(m, reach);
+        const a_pre = m.arm(.prefill);
+        const lg_p = try dsv41_model.extendVision(m, &prompt, .last, dsv41_weights.SPAN, null);
+        a_pre.end();
+        _ = mlx.mlx_array_free(lg_p);
+        const a_step = m.arm(.step);
+        defer a_step.end();
+        const lg_s = try dsv41_model.extend(m, &.{7}, .last);
+        defer _ = mlx.mlx_array_free(lg_s);
+        break :blk try gpa.dupe(f32, try evalSlice(lg_s));
+    };
+    defer gpa.free(step_ref);
+    dsv41_model.resetState(m);
+
+    // 3. Record + build D97 arena + warm pipelines (both stock rate 64 & folded rate 80), then seal + refuse pool asks.
+    const plans = try dsv41_plan.record(m, gpa, reach, 24, 0);
+    m.plans = plans;
+    try dsv41_plan.makeArena(m, plans);
+    try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
+    try dsv41_warm.warmKernelsFor(m, .all);
+
+    const pool_was = core.poolGate();
+    const pipelines_sealed = core.pipelines;
+    try core.closePool(.refuse);
+    defer core.closePool(pool_was) catch {};
+
+    try dsv41_model.reserveNew(m, reach);
+    {
+        const wide_lg = try dsv41_plan.wide(m, &prompt, .last, null);
+        _ = mlx.mlx_array_free(wide_lg);
+    }
+    {
+        const step_lg = try dsv41_plan.run(m, &.{7}, .last, null);
+        defer _ = mlx.mlx_array_free(step_lg);
+        try testing.expectEqualSlices(f32, step_ref, try evalSlice(step_lg));
+    }
+    {
+        const ver_lg = try dsv41_plan.runVerify(m, &.{ 11, 13, 15 });
+        defer _ = mlx.mlx_array_free(ver_lg);
+        _ = try evalSlice(ver_lg);
+        try dsv41_plan.runFinishVerify(m, 1);
+    }
+    // Zero late Metal pipelines and zero PlanEscape under sealed pool!
+    try testing.expectEqual(pipelines_sealed, core.pipelines);
+}

@@ -107,9 +107,10 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     const planned = eff_depth >= 2 or mt.control;
     const extra_layers: u32 = @intCast(dsv41_loop.extraLayers(mt, eff_depth));
     const resident = if (planned) blk: {
-        var bytes = dsv41_loop.estimateResidentBytesFromDir(gpa, io, dir, mt) catch 0;
-        if (config.dsv41) |*c| bytes +|= dsv41_loop.estimateSharedGuBytes(c.dim, c.moe_inter, c.layers, c.trunk_dec != null, mt);
-        break :blk bytes;
+        if (config.dsv41) |*c| {
+            break :blk dsv41_loop.estimateResidentBytesForLoad(gpa, io, dir, mt, c.dim, c.moe_inter, c.layers, c.trunk_dec != null) catch 0;
+        }
+        break :blk dsv41_loop.estimateResidentBytesFromDir(gpa, io, dir, mt) catch 0;
     } else 0;
     config.loop.planned_active = planned;
     config.loop.probed = true;

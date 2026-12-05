@@ -24,8 +24,8 @@ const exl3 = @import("sushi_exl3");
 const expert_usage = @import("../expert_usage.zig");
 const transient_peak = @import("../transient_peak.zig");
 const store_mod = @import("dsv41_store.zig");
-const loop_mod = @import("dsv41_loop.zig");
-const lora_mod = @import("dsv41_lora.zig");
+pub const loop_mod = @import("dsv41_loop.zig");
+pub const lora_mod = @import("dsv41_lora.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const fixed_ring = plan_api.fixed_ring;
@@ -158,6 +158,11 @@ pub const Loop = struct {
     entries: []w_mod.EntryW,
     core: []w_mod.LayerLora,
     coda: []w_mod.LayerLora,
+    core_folded: []?w_mod.FoldedSlot = &.{},
+    coda_folded: []?w_mod.FoldedSlot = &.{},
+    folded_active: bool = false,
+    folded_digest: u64 = 0,
+    folded_rate_n: u32 = 0,
     digest: u64,
     resident_bytes: u64 = 0,
     cd_omega: f32 = 0,
@@ -348,6 +353,9 @@ pub const Model = struct {
     prefill_int8: bool = false,
     /// `--loop`: attached Cooler-native looped reasoning weights and schedule; null when off (stock path).
     loop: ?*Loop = null,
+    /// `--loop`: current core pass index `q` while `runLayers` / `runLayersRows` runs the core (0 outside core).
+    /// Read by calibration taps (`dsv41_loop_fold`) to filter adapted visits (`q >= 1` or `coda`).
+    loop_pass: usize = 0,
     /// Test hook: records every logical visit index executed by `passLayer`.
     visits_built: if (builtin.is_test) ?*std.ArrayList(usize) else void = if (builtin.is_test) null else {},
 
@@ -589,6 +597,7 @@ pub const Model = struct {
         attn_apart: bool,
         route_spec: bool,
         lora_active: bool,
+        folded_active: bool,
     };
 
     pub fn layerKey(self: *const Model, li: usize, p0: usize, L: usize, has_img: bool, has_tail: bool, has_verify: bool, has_dspark: bool) LayerKey {
@@ -637,6 +646,7 @@ pub const Model = struct {
             .attn_apart = self.attn_apart,
             .route_spec = self.route_spec,
             .lora_active = self.layers[li].lora != null,
+            .folded_active = self.layers[li].folded_active,
         };
     }
 
@@ -792,12 +802,15 @@ pub const Model = struct {
 
     pub fn freeLoop(self: *Model) void {
         const lp = self.loop orelse return;
-        for (self.layers) |*ly| ly.lora = null;
+        restoreLoopStock(self, lp);
         self.gpa.free(lp.entries);
         self.gpa.free(lp.core);
         self.gpa.free(lp.coda);
+        if (lp.core_folded.len > 0) self.gpa.free(lp.core_folded);
+        if (lp.coda_folded.len > 0) self.gpa.free(lp.coda_folded);
         self.gpa.destroy(lp);
         self.loop = null;
+        self.loop_pass = 0;
     }
 
     pub fn idsInput(self: *Model, ids: []const i32) !A {
@@ -1785,10 +1798,8 @@ pub fn settleLast(m: *Model, p: *Pass) !bool {
     var u = p.unresolved orelse return false;
     p.unresolved = null;
     defer u.deinit();
-    const bound_coda = bindTrailingCodaLora(m, u.li);
-    defer if (bound_coda) {
-        m.layers[u.li].lora = null;
-    };
+    const trailing = bindTrailingCoda(m, u.li);
+    defer trailing.end();
     w_mod.settle_site = .settle_last;
     defer w_mod.settle_site = .settle;
     const exact = try moe_mod.settleRecord(m.moeCtx(), &u) orelse return false;
@@ -1899,10 +1910,132 @@ fn bindLoopAdapter(m: *Model, s: S, ad: *const lora_mod.Adapter, first: usize, o
     }
 }
 
+fn stqBytes(q: w_mod.Stq) u64 {
+    var n: u64 = 0;
+    for ([3]A{ q.p.trellis, q.p.suh, q.p.svh }) |a| {
+        if (a.ctx != null) n += @intCast(mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a));
+    }
+    return n;
+}
+
+fn loadFoldedStqLin(lc: *w_mod.LoadCtx, w: *model_weights.Weights, li: usize, comptime tail: []const u8, dec: exl3.format.Decode, grouped: bool, c: *const Config, bytes_out: *u64) !Lin {
+    var buf: w_mod.NameBuf = undefined;
+    const base = try w_mod.key(&buf, "model.layers.{d}." ++ tail, .{li});
+    var q = (try w_mod.loadStq(lc, w, base)) orelse return error.MissingWeight;
+    q.dec = dec;
+    if (grouped) {
+        try w_mod.expectRank(q.p.trellis, 4);
+        if (dim(q.p.trellis, 0) != c.o_groups or q.outDim() != c.o_lora) return error.Dsv41WeightLayout;
+    }
+    bytes_out.* += stqBytes(q);
+    return .{ .w = none, .stq = q };
+}
+
+fn loadFoldedLayers(
+    m: *Model,
+    io: std.Io,
+    loop_dir: []const u8,
+    ex: *const loop_mod.Loaded,
+    core_folded: []?w_mod.FoldedSlot,
+    coda_folded: []?w_mod.FoldedSlot,
+    resident_bytes: *u64,
+) !bool {
+    var ldir = try std.Io.Dir.cwd().openDir(io, loop_dir, .{});
+    defer ldir.close(io);
+    const abs_path = try ldir.realPathFileAlloc(io, loop_mod.folded_filename, m.gpa);
+    defer m.gpa.free(abs_path);
+
+    var folded_w = try model_weights.loadWeightsSingleFile(m.gpa, abs_path);
+    defer folded_w.deinit();
+
+    const owned_start = m.owned.items.len;
+    errdefer {
+        while (m.owned.items.len > owned_start) {
+            _ = mlx.mlx_array_free(m.owned.pop().?);
+        }
+        @memset(core_folded, null);
+        @memset(coda_folded, null);
+    }
+
+    var batch: InitBatch = .{};
+    defer batch.deinit(m.gpa);
+    var lc = m.loadCtx();
+    lc.init_batch = &batch;
+
+    const folded_dec = exl3.format.Decode{
+        .codebook = .spec1,
+        .window = .w15,
+        .table = exl3.codebook_tables.indexOf("spec1-w15"),
+    };
+    const c = &m.cfg;
+    const mt = ex.meta;
+    var added_bytes: u64 = 0;
+
+    const Role = struct {
+        ad: ?lora_mod.Adapter,
+        first: usize,
+        out: []?w_mod.FoldedSlot,
+    };
+    for ([2]Role{
+        .{ .ad = ex.core, .first = mt.core_start, .out = core_folded },
+        .{ .ad = ex.coda, .first = mt.core_end, .out = coda_folded },
+    }) |role| {
+        const ad = role.ad orelse continue;
+        for (ad.layers) |al| {
+            const li: usize = al.index;
+            if (li < role.first or li - role.first >= role.out.len) return error.LoopAdapterLayers;
+            const ly = &m.layers[li];
+            var folded: w_mod.TrunkSlice = .{
+                .wq_a = try loadFoldedStqLin(&lc, &folded_w, li, "attn.wq_a", folded_dec, false, c, &added_bytes),
+                .wq_b = try loadFoldedStqLin(&lc, &folded_w, li, "attn.wq_b", folded_dec, false, c, &added_bytes),
+                .wkv = try loadFoldedStqLin(&lc, &folded_w, li, "attn.wkv", folded_dec, false, c, &added_bytes),
+                .wo_a = try loadFoldedStqLin(&lc, &folded_w, li, "attn.wo_a", folded_dec, true, c, &added_bytes),
+                .wo_b = try loadFoldedStqLin(&lc, &folded_w, li, "attn.wo_b", folded_dec, false, c, &added_bytes),
+                .shared = .{
+                    try loadFoldedStqLin(&lc, &folded_w, li, "ffn.shared_experts.w1", folded_dec, false, c, &added_bytes),
+                    try loadFoldedStqLin(&lc, &folded_w, li, "ffn.shared_experts.w3", folded_dec, false, c, &added_bytes),
+                    try loadFoldedStqLin(&lc, &folded_w, li, "ffn.shared_experts.w2", folded_dec, false, c, &added_bytes),
+                },
+            };
+            if (ly.comp == null) {
+                folded.in_shared = try w_mod.fuseShared(&lc, &.{ &folded.wq_a, &folded.wkv });
+            } else if (ly.comp.?.wgate == null) {
+                folded.in_shared = try w_mod.fuseSharedNonDestructive(m.gpa, &m.owned, &m.built, m.s, &.{ &folded.wq_a, &folded.wkv, &ly.comp.?.wkv }, &added_bytes);
+            }
+            const sb: exl3.Bank = .{
+                .gate = folded.shared[0].stq.?.p,
+                .up = folded.shared[1].stq.?.p,
+                .down = folded.shared[2].stq.?.p,
+            };
+            folded.shared_lane = exl3.rate_groups.SharedLane.of(sb);
+            role.out[li - role.first] = .{
+                .stock = w_mod.TrunkSlice.capture(ly),
+                .folded = folded,
+            };
+        }
+    }
+    try batch.flush();
+    resident_bytes.* += added_bytes;
+    return true;
+}
+
 /// Attaches a validated loop export `ex` at pass depth `depth` once at load time before any state is created.
 /// Uploads pre-baked `tanh(gs)` (f32, `gs_is_tanh = true`), pre-transposed `a_t` (`loop_ops.prepareLoraAT`),
 /// and pre-stacked shared-input LoRA down-projections (`wq_a`+`wkv` and `shexp_w1`+`shexp_w3`).
 pub fn attachLoop(m: *Model, ex: *const loop_mod.Loaded, depth: usize) !void {
+    return attachLoopWithFolded(m, ex, depth, null, null);
+}
+
+/// `attachLoop` with optional `<loop_dir>/folded_trunk.safetensors` verification & loading against `pack_dir`.
+/// Falls back cleanly to live LoRA when `SUSHI_LOOP_LIVE=1`, when `folded_trunk.safetensors` is absent, or on
+/// any header/hash/shape mismatch (never crashes).
+pub fn attachLoopWithFolded(
+    m: *Model,
+    ex: *const loop_mod.Loaded,
+    depth: usize,
+    loop_dir: ?[]const u8,
+    pack_dir: ?[]const u8,
+) !void {
     const mt = ex.meta;
     const c = &m.cfg;
     if (m.loop != null or m.dec_state != null or m.bound != null) return error.LoopAttachLate;
@@ -1922,51 +2055,100 @@ pub fn attachLoop(m: *Model, ex: *const loop_mod.Loaded, depth: usize) !void {
     errdefer m.gpa.free(core);
     const coda = try m.gpa.alloc(w_mod.LayerLora, c.layers - mt.core_end);
     errdefer m.gpa.free(coda);
+    const core_folded = try m.gpa.alloc(?w_mod.FoldedSlot, mt.coreLen());
+    errdefer m.gpa.free(core_folded);
+    const coda_folded = try m.gpa.alloc(?w_mod.FoldedSlot, c.layers - mt.core_end);
+    errdefer m.gpa.free(coda_folded);
     @memset(core, .{});
     @memset(coda, .{});
+    @memset(core_folded, null);
+    @memset(coda_folded, null);
 
     const s = stateStream(m);
-    const host = mlx.engine.enter(s);
-    defer host.end();
-    const wide = mlx.engine.widePhase();
-    defer wide.end();
-
     var resident_bytes: u64 = 0;
-    if (adapters_active) {
-        const D: c_int = ci(mt.dim);
-        const gs_tmp = try m.gpa.alloc(f32, @as(usize, mt.hc) * mt.dim);
-        defer m.gpa.free(gs_tmp);
-        for (ex.entries, entries) |e, *w| {
-            for (e.gs, gs_tmp) |v, *o| o.* = std.math.tanh(v);
-            const gs_tanh = try ownHostF32(m, gs_tmp, &.{ ci(mt.hc), D }, &resident_bytes);
-            const gm = try ownHostF32(m, e.gm, &.{ ci(mt.hc), D }, &resident_bytes);
-            const a_raw = try mlx.newData(e.a.ptr, &.{ 2 * D, ci(mt.entry_rank) }, .float32);
-            defer _ = mlx.mlx_array_free(a_raw);
-            const a_t = try loop_ops.prepareLoraAT(s, a_raw);
-            errdefer _ = mlx.mlx_array_free(a_t);
-            try mlx.check(mlx.mlx_array_eval(a_t));
-            try m.owned.append(m.gpa, a_t);
-            resident_bytes += @as(u64, e.a.len) * @sizeOf(f32);
-            const b = try ownHostF32(m, e.b, &.{ ci(mt.entry_rank), D }, &resident_bytes);
-            w.* = .{
-                .bufs = .{
-                    .gs = gs_tanh,
-                    .gm = gm,
-                    .a_t = a_t,
-                    .b = b,
-                    .s_hat_mode = .rms_match,
-                    .gs_is_tanh = true,
-                    .eps = 1e-6,
+    var folded_active = false;
+    var folded_digest: u64 = 0;
+    var folded_rate_n: u32 = 0;
+
+    // Try verified calibrated LDLQ folded trunk before entering the Cooler upload scope (loadWeightsSingleFile
+    // maps directly into sushi-owned GPU weight regions).
+    if (adapters_active and c.trunk_dec != null and !tp.on()) {
+        if (loop_dir) |ldir| {
+            const pdir = pack_dir orelse "";
+            const io = std.Io.Threaded.global_single_threaded.io();
+            switch (loop_mod.inspectFoldedTrunk(m.gpa, io, ldir, pdir, ex, lora_mod.Geometry.of(c))) {
+                .absent => {},
+                .skipped_live_env => {
+                    log.info("[dsv41] loop: SUSHI_LOOP_LIVE=1 set, bypassing folded_trunk.safetensors (live LoRA)\n", .{});
                 },
-                .zero = e.zero,
-            };
+                .mismatch => |why| {
+                    log.warn("[dsv41] loop: {s}; falling back to live LoRA\n", .{why});
+                },
+                .verified => |fmeta| {
+                    if (loadFoldedLayers(m, io, ldir, ex, core_folded, coda_folded, &resident_bytes)) |_| {
+                        folded_active = true;
+                        folded_digest = fmeta.digest();
+                        folded_rate_n = fmeta.rate_n;
+                        log.info("[dsv41] loop: calibrated LDLQ folded_trunk.safetensors active (spec1-w15 rate_n={d}, {d} core + {d} coda layers, {d:.1} MB)\n", .{
+                            fmeta.rate_n,
+                            if (ex.core) |co| co.layers.len else 0,
+                            fmeta.coda_layers,
+                            @as(f64, @floatFromInt(resident_bytes)) / (1024.0 * 1024.0),
+                        });
+                    } else |err| {
+                        log.warn("[dsv41] loop: failed loading folded_trunk.safetensors ({s}); falling back to live LoRA\n", .{@errorName(err)});
+                        @memset(core_folded, null);
+                        @memset(coda_folded, null);
+                    }
+                },
+            }
         }
     }
-    errdefer for (m.layers) |*ly| {
-        ly.shared_gu = null;
-    };
-    if (ex.core) |*a| try bindLoopAdapter(m, s, a, mt.core_start, core, mt.round, adapters_active, &resident_bytes);
-    if (ex.coda) |*a| try bindLoopAdapter(m, s, a, mt.core_end, coda, mt.round, adapters_active, &resident_bytes);
+
+    {
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        const wide = mlx.engine.widePhase();
+        defer wide.end();
+
+        if (adapters_active) {
+            const D: c_int = ci(mt.dim);
+            const gs_tmp = try m.gpa.alloc(f32, @as(usize, mt.hc) * mt.dim);
+            defer m.gpa.free(gs_tmp);
+            for (ex.entries, entries) |e, *w| {
+                for (e.gs, gs_tmp) |v, *o| o.* = std.math.tanh(v);
+                const gs_tanh = try ownHostF32(m, gs_tmp, &.{ ci(mt.hc), D }, &resident_bytes);
+                const gm = try ownHostF32(m, e.gm, &.{ ci(mt.hc), D }, &resident_bytes);
+                const a_raw = try mlx.newData(e.a.ptr, &.{ 2 * D, ci(mt.entry_rank) }, .float32);
+                defer _ = mlx.mlx_array_free(a_raw);
+                const a_t = try loop_ops.prepareLoraAT(s, a_raw);
+                errdefer _ = mlx.mlx_array_free(a_t);
+                try mlx.check(mlx.mlx_array_eval(a_t));
+                try m.owned.append(m.gpa, a_t);
+                resident_bytes += @as(u64, e.a.len) * @sizeOf(f32);
+                const b = try ownHostF32(m, e.b, &.{ ci(mt.entry_rank), D }, &resident_bytes);
+                w.* = .{
+                    .bufs = .{
+                        .gs = gs_tanh,
+                        .gm = gm,
+                        .a_t = a_t,
+                        .b = b,
+                        .s_hat_mode = .rms_match,
+                        .gs_is_tanh = true,
+                        .eps = 1e-6,
+                    },
+                    .zero = e.zero,
+                };
+            }
+        }
+        errdefer for (m.layers) |*ly| {
+            ly.shared_gu = null;
+        };
+        // Skip live LoRA uploads and `shared_gu` construction when folded_trunk covers all adapted layers.
+        const upload_live = adapters_active and !folded_active;
+        if (ex.core) |*a| try bindLoopAdapter(m, s, a, mt.core_start, core, mt.round, upload_live, &resident_bytes);
+        if (ex.coda) |*a| try bindLoopAdapter(m, s, a, mt.core_end, coda, mt.round, upload_live, &resident_bytes);
+    }
 
     lp.* = .{
         .meta = mt,
@@ -1974,7 +2156,12 @@ pub fn attachLoop(m: *Model, ex: *const loop_mod.Loaded, depth: usize) !void {
         .entries = entries,
         .core = core,
         .coda = coda,
-        .digest = ex.digestAt(depth),
+        .core_folded = core_folded,
+        .coda_folded = coda_folded,
+        .folded_active = folded_active,
+        .folded_digest = folded_digest,
+        .folded_rate_n = folded_rate_n,
+        .digest = ex.digestWithFolded(depth, if (folded_active) folded_digest else null),
         .resident_bytes = resident_bytes,
     };
     c.setLoopStats(@intCast(lp.extraLayers()), resident_bytes);
@@ -1986,11 +2173,115 @@ pub fn setLora(m: *Model, first: usize, set: ?[]const w_mod.LayerLora, n: usize)
     for (first..first + n) |li| m.layers[li].lora = if (set) |s| &s[li - first] else null;
 }
 
-/// Temporarily restores coda LoRA on `li` when settling a trailing coda layer after `runLayers`/`runLayersRows`
-/// has returned and cleared layer LoRAs, so a cache miss on the last layer recomputes the adapted shared expert.
+/// Restores all stock trunk slices and clears active LoRAs on every backbone layer.
+pub fn restoreLoopStock(m: *Model, lp: *const Loop) void {
+    const cs: usize = lp.meta.core_start;
+    const ce: usize = lp.meta.core_end;
+    for (lp.core_folded, 0..) |opt, j| if (opt) |*sl| {
+        sl.stock.applyTo(&m.layers[cs + j]);
+        m.layers[cs + j].folded_active = false;
+    };
+    for (lp.coda_folded, 0..) |opt, j| if (opt) |*sl| {
+        sl.stock.applyTo(&m.layers[ce + j]);
+        m.layers[ce + j].folded_active = false;
+    };
+    for (0..m.cfg.layers) |li| {
+        m.layers[li].lora = null;
+        m.layers[li].folded_active = false;
+    }
+}
+
+/// Binds core pass `q` (`q == 0` stock unless `control`; `q >= 1` folded trunk when available else live LoRA).
+pub fn bindCorePass(m: *Model, lp: *const Loop, q: usize) void {
+    const cs: usize = lp.meta.core_start;
+    const ce: usize = lp.meta.core_end;
+    const adapted = q > 0 or lp.meta.control;
+    for (cs..ce) |li| {
+        const j = li - cs;
+        if (adapted) {
+            if (j < lp.core_folded.len) if (lp.core_folded[j]) |*sl| {
+                sl.folded.applyTo(&m.layers[li]);
+                m.layers[li].folded_active = true;
+                m.layers[li].lora = null;
+                continue;
+            };
+            m.layers[li].lora = &lp.core[j];
+        } else {
+            if (j < lp.core_folded.len) if (lp.core_folded[j]) |*sl| {
+                sl.stock.applyTo(&m.layers[li]);
+            };
+            m.layers[li].folded_active = false;
+            m.layers[li].lora = null;
+        }
+    }
+}
+
+/// Binds coda layers (`ce..layers`): folded trunk when available else live LoRA when `depth > 1 or control`.
+pub fn bindCodaPass(m: *Model, lp: *const Loop) void {
+    const ce: usize = lp.meta.core_end;
+    const adapted = lp.depth > 1 or lp.meta.control;
+    for (ce..m.cfg.layers) |li| {
+        const j = li - ce;
+        if (adapted) {
+            if (j < lp.coda_folded.len) if (lp.coda_folded[j]) |*sl| {
+                sl.folded.applyTo(&m.layers[li]);
+                m.layers[li].folded_active = true;
+                m.layers[li].lora = null;
+                continue;
+            };
+            m.layers[li].lora = &lp.coda[j];
+        } else {
+            if (j < lp.coda_folded.len) if (lp.coda_folded[j]) |*sl| {
+                sl.stock.applyTo(&m.layers[li]);
+            };
+            m.layers[li].folded_active = false;
+            m.layers[li].lora = null;
+        }
+    }
+}
+
+pub const TrailingCodaGuard = struct {
+    m: *Model,
+    li: usize,
+    bound_lora: bool = false,
+    bound_folded: bool = false,
+
+    pub fn end(self: TrailingCodaGuard) void {
+        if (self.bound_lora) self.m.layers[self.li].lora = null;
+        if (self.bound_folded) {
+            if (self.m.loop) |lp| {
+                const j = self.li - lp.meta.core_end;
+                if (j < lp.coda_folded.len) if (lp.coda_folded[j]) |*sl| {
+                    sl.stock.applyTo(&self.m.layers[self.li]);
+                };
+            }
+            self.m.layers[self.li].folded_active = false;
+        }
+    }
+};
+
+/// Temporarily restores coda weights (folded trunk or live LoRA) on `li` when settling a trailing coda layer
+/// after `runLayers`/`runLayersRows` has returned and restored stock weights.
+pub fn bindTrailingCoda(m: *Model, li: usize) TrailingCodaGuard {
+    const lp = m.loop orelse return .{ .m = m, .li = li };
+    if (li < lp.meta.core_end or !(lp.depth > 1 or lp.meta.control)) return .{ .m = m, .li = li };
+    const j = li - lp.meta.core_end;
+    if (j < lp.coda_folded.len) if (lp.coda_folded[j]) |*sl| {
+        if (m.layers[li].folded_active) return .{ .m = m, .li = li };
+        sl.folded.applyTo(&m.layers[li]);
+        m.layers[li].folded_active = true;
+        m.layers[li].lora = null;
+        return .{ .m = m, .li = li, .bound_folded = true };
+    };
+    if (m.layers[li].lora != null) return .{ .m = m, .li = li };
+    m.layers[li].lora = &lp.coda[j];
+    return .{ .m = m, .li = li, .bound_lora = true };
+}
+
+/// Legacy bool helper retained for callers/tests checking live LoRA binding only.
 pub fn bindTrailingCodaLora(m: *Model, li: usize) bool {
     const lp = m.loop orelse return false;
-    if (li < lp.meta.core_end or !(lp.depth > 1 or lp.meta.control) or m.layers[li].lora != null) return false;
+    if (li < lp.meta.core_end or !(lp.depth > 1 or lp.meta.control) or m.layers[li].lora != null or m.layers[li].folded_active) return false;
     m.layers[li].lora = &lp.coda[li - lp.meta.core_end];
     return true;
 }
@@ -2118,12 +2409,14 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     const ce: usize = lp.meta.core_end;
     std.debug.assert(from <= cs and to == m.cfg.layers);
     defer {
-        setLora(m, 0, null, m.cfg.layers);
+        restoreLoopStock(m, lp);
         p.loop_q = 0;
+        m.loop_pass = 0;
     }
 
-    setLora(m, 0, null, m.cfg.layers);
+    restoreLoopStock(m, lp);
     p.loop_q = 0;
+    m.loop_pass = 0;
     for (from..cs) |li| try passLayer(m, p, li);
 
     var anchor_x = none;
@@ -2166,7 +2459,8 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
             try sel.?.put(m, &p.sh);
         }
         p.loop_q = q;
-        setLora(m, cs, if (q > 0 or lp.meta.control) lp.core else null, ce - cs);
+        m.loop_pass = q;
+        bindCorePass(m, lp, q);
         if (q > 0) swapPassRings(p.st, lp, q);
         defer if (q > 0) swapPassRings(p.st, lp, q);
         for (cs..ce) |li| try passLayer(m, p, li);
@@ -2199,7 +2493,8 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     }
 
     p.loop_q = 0;
-    setLora(m, ce, if (lp.depth > 1 or lp.meta.control) lp.coda else null, m.cfg.layers - ce);
+    m.loop_pass = 0;
+    bindCodaPass(m, lp);
     for (ce..to) |li| try passLayer(m, p, li);
 }
 

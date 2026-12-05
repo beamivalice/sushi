@@ -12,6 +12,7 @@ pub const dsv41_model = @import("dsv41/dsv41_model.zig");
 pub const dsv41_config = @import("dsv41/dsv41_config.zig");
 pub const dsv41_source = @import("dsv41/dsv41_source.zig");
 pub const dsv41_scope = @import("dsv41/dsv41_scope.zig");
+pub const cooler_side = @import("cooler_side.zig");
 pub const dsv41_kld_capture = @import("dsv41/kld_capture.zig");
 pub const hy4_config = @import("hy4flash/hy4_config.zig");
 pub const hy4_census = @import("hy4flash/hy4_census.zig");
