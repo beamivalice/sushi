@@ -1213,6 +1213,11 @@ pub fn sole(store: *const Store) Error!bool {
     return storage.sole(store);
 }
 
+/// Like `sole`, allowing `extra_refs` caller-owned alias handles on `store`.
+pub fn soleWith(store: *const Store, extra_refs: u32) Error!bool {
+    return storage.soleWith(store, extra_refs);
+}
+
 pub fn countUpdate(in_place: bool) void {
     const s = &state.?.stats;
     if (in_place) s.updates_in_place += 1 else s.updates_copied += 1;

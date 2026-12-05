@@ -727,6 +727,18 @@ pub fn sole(a: A) !bool {
     return core.sole(core.of(a).store);
 }
 
+/// Whether `a` has no external holders: `store.refs == 1` when `view` is null or aliases `a`, or
+/// `view` shares `a`'s store as a distinct handle and `store.refs == 2`. Returns false if `view`
+/// is non-null on a different store so callers syncing a live view with its backing buffer re-sync
+/// cleanly without destroying `view` first.
+pub fn soleWithView(a: A, view: A) !bool {
+    if (view.ctx == null or a.ctx == view.ctx) return sole(a);
+    if (!core.isOurs(a) or !core.isOurs(view)) return false;
+    const sa = core.of(a).store;
+    if (core.of(view).store != sa) return false;
+    return core.soleWith(sa, 1);
+}
+
 /// The bytes of the store under tensor `a`: the length a mapping that takes its place must have.
 pub fn storeLen(a: A) usize {
     return core.of(a).store.len;
@@ -2301,5 +2313,3 @@ pub const test_hooks = if (@import("builtin").is_test) struct {
         return rmsNormOf(x, w, eps);
     }
 } else struct {};
-
-

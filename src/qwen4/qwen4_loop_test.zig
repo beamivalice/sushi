@@ -1787,3 +1787,209 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
         }
     }.run);
 }
+
+test "MTP partial-accept rollback rewinds extra-pass GDN and extra_kv when indexer_budget == 0" {
+    const ssm_cache = @import("../ssm_cache.zig");
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer arch_handle.engineHoldEnd();
+
+    const a = testing.allocator;
+    const s = mlx.engine.stream();
+    const wp = mlx.engine.widePhase();
+    defer wp.end();
+
+    var entries: [2]trunk_mod.SSMCacheEntry = .{
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true },
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false },
+    };
+    defer for (&entries) |*e| {
+        ssm_cache.ssmFreeSpecCapture(e);
+        ssm_cache.ssmFreeFixed(e);
+        if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+        if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+        qwen4_qsa_state.ssmFreeQsaState(e);
+    };
+
+    // Layer 0: core GDN layer with extra-pass recurrent state + spec_state_seq [verify_len=4, 1, 2, 4, 4]
+    // where step t holds value (10 + t). Current ssm_state sits at step 3 (13.0).
+    const zeros_conv: [24]f32 = @splat(0);
+    const zeros_ssm: [32]f32 = @splat(0);
+    entries[0].conv_state = try makeArrFromF32(s, &zeros_conv, &.{ 1, 3, 8 }, .bfloat16);
+    entries[0].ssm_state = try makeArrFromF32(s, &zeros_ssm, &.{ 1, 2, 4, 4 }, .float32);
+
+    const le_gdn = try qwen4_qsa_state.ensureLoopLayerExtra(&entries[0], a, 1, null);
+    var xs = &le_gdn.extra_ssm[0];
+    xs.initialized = true;
+    xs.conv_state = try makeArrFromF32(s, &zeros_conv, &.{ 1, 3, 8 }, .bfloat16);
+    const ssm_end: [32]f32 = @splat(13.0);
+    xs.ssm_state = try makeArrFromF32(s, &ssm_end, &.{ 1, 2, 4, 4 }, .float32);
+    var seq_buf: [4 * 32]f32 = undefined;
+    for (0..4) |t| {
+        @memset(seq_buf[t * 32 ..][0..32], 10.0 + @as(f32, @floatFromInt(t)));
+    }
+    xs.spec_state_seq = try makeArrFromF32(s, &seq_buf, &.{ 4, 1, 2, 4, 4 }, .float32);
+    const conv_in_buf: [7 * 8]f32 = @splat(0);
+    xs.spec_conv_input = try makeArrFromF32(s, &conv_in_buf, &.{ 1, 7, 8 }, .bfloat16);
+
+    // Layer 1: core full-attention layer with indexer_budget == 0 (no QSA aux_state / qsa_pooled),
+    // holding extra_kv at offset 8 (4 prefix + 4 verify tokens).
+    const le_attn = try qwen4_qsa_state.ensureLoopLayerExtra(&entries[1], a, 1, .{ .scheme = .off, .bits = 8, .group_size = 64 });
+    le_attn.extra_kv.?.bound(16);
+    const kv_buf: [1 * 2 * 8 * 16]f32 = @splat(1.0);
+    const k_arr = try makeArrFromF32(s, &kv_buf, &.{ 1, 2, 8, 16 }, .bfloat16);
+    defer _ = mlx.mlx_array_free(k_arr);
+    const v_arr = try makeArrFromF32(s, &kv_buf, &.{ 1, 2, 8, 16 }, .bfloat16);
+    defer _ = mlx.mlx_array_free(v_arr);
+    var view = try le_attn.extra_kv.?.update(0, k_arr, v_arr, s, 0);
+    view.deinit();
+    try testing.expectEqual(@as(usize, 8), le_attn.extra_kv.?.entries[0].offset);
+
+    try qwen4_qsa_state.linkLoopRollbackPeers(&entries, a, 1, 0, 2);
+    const accepted: u32 = 1;
+    const verify_len: u32 = 4;
+    for (&entries) |*e| {
+        try ssm_cache.ssmRollbackFromCaptureWith(e, accepted, verify_len, s, &qwen4_qsa_state.ssm_hooks);
+    }
+
+    const got_ssm = try readF32Owned(a, xs.ssm_state, s);
+    defer a.free(got_ssm);
+    try testing.expectEqual(@as(usize, 6), le_attn.extra_kv.?.entries[0].offset);
+    try testing.expect(@abs(got_ssm[0] - 11.0) < 1e-3);
+}
+
+test "ensureQsaLayerFixed preserves live entry.qsa_pooled and qa.pooled_blocks on fault" {
+    try mlx.requireGpu();
+    const mlx_pages = @import("../mlx_pages.zig");
+    const qwen4_store = @import("qwen4_store.zig");
+
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer test_support.restoreEngine(eng_was);
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const wide = tensor_core.widePhase();
+    defer wide.end();
+
+    const cfg: model_mod.ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .indexer_head_dim = 128,
+        .indexer_n_heads = 4,
+        .indexer_compress_ratio = 4,
+        .indexer_budget = 256,
+    };
+    var entries: [1]trunk_mod.SSMCacheEntry = .{.{
+        .conv_state = .{ .ctx = null },
+        .ssm_state = .{ .ctx = null },
+        .initialized = false,
+        .qsa_ratio = 4,
+    }};
+    defer qwen4_qsa_state.ssmFreeQsaState(&entries[0]);
+
+    // Seed 64 pooled blocks and initialize `pooled_buf` via a first `ensureQsaLayerFixed` call.
+    {
+        var pooled = try mlx_pages.inPlaceBuffer(&.{ 1, 64, 128 }, .bfloat16, s);
+        errdefer pooled.deinit();
+        try mlx.check(mlx.mlx_array_eval(pooled.array));
+        entries[0].qsa_pooled = pooled.array;
+        pooled = .none;
+        var aux = try mlx_pages.ringBuffer(&.{ 1, 4, 128 }, .bfloat16, s);
+        errdefer aux.deinit();
+        try mlx.check(mlx.mlx_array_eval(aux.array));
+        entries[0].aux_state = aux.array;
+        aux = .none;
+    }
+    qwen4_qsa_state.reserveQsaHistory(&entries, .{ .reserve = 1024, .end = 1024 });
+    try qwen4_store.ensureQsaLayerFixed(&entries[0], 1, 128, 4, 4, 1024, &cfg, false, s);
+    const qa = qwen4_qsa_state.qsaAccel(&entries[0]);
+    try testing.expect(entries[0].qsa_pooled.ctx != null);
+    try testing.expectEqual(@as(c_int, 64), mlx.getShape(entries[0].qsa_pooled)[1]);
+    try testing.expectEqual(@as(c_int, 64), qa.pooled_blocks);
+
+    // 1. Unshared steady-state call at same reach performs zero destructive frees/re-slices and leaves live state intact.
+    {
+        mlx.fault.arm(1);
+        defer {
+            mlx.fault.disarm();
+            mlx.dropLatchedErrorUnless(false);
+        }
+        try qwen4_store.ensureQsaLayerFixed(&entries[0], 1, 128, 4, 4, 1024, &cfg, false, s);
+        try testing.expect(!mlx.fault.didFire());
+        try testing.expect(entries[0].qsa_pooled.ctx != null);
+        try testing.expectEqual(@as(c_int, 64), mlx.getShape(entries[0].qsa_pooled)[1]);
+        try testing.expectEqual(@as(c_int, 64), qa.pooled_blocks);
+    }
+
+    // 2. Externally-shared `pooled_buf` (simulating a RAM prefix-cache snapshot) triggers detach;
+    //    injecting a Cooler pool fault must leave live `entry.qsa_pooled` and `qa.pooled_blocks` intact.
+    var ext_snap = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ext_snap);
+    try mlx.check(mlx.mlx_array_set(&ext_snap, entries[0].qsa_pooled));
+    try testing.expect(!try mlx.engine.soleWithView(qa.pooled_buf.array, entries[0].qsa_pooled));
+
+    {
+        mlx.engine.fault.arm(1);
+        defer {
+            mlx.engine.fault.disarm();
+            mlx.dropLatchedErrorUnless(false);
+            mlx.engine.close();
+            mlx.engine.trim();
+        }
+        const err_res = qwen4_store.ensureQsaLayerFixed(&entries[0], 1, 128, 4, 4, 1024, &cfg, false, s);
+        try testing.expect(!mlx.engine.fault.armed());
+        try testing.expectError(error.MlxError, err_res);
+        try testing.expect(entries[0].qsa_pooled.ctx != null);
+        try testing.expectEqual(@as(c_int, 64), mlx.getShape(entries[0].qsa_pooled)[1]);
+        try testing.expectEqual(@as(c_int, 64), qa.pooled_blocks);
+    }
+
+    // 3. Sweep `mlx.fault` across every fallible op in the detach path (including `mlx_slice` after
+    //    `new_pooled.write`, catching any `updated` double-free) and verify live state stays intact,
+    //    then let the final iteration succeed and detach cleanly onto a sole buffer.
+    var fault_sites: usize = 0;
+    for (1..10) |k| {
+        mlx.fault.arm(@intCast(k));
+        defer {
+            mlx.fault.disarm();
+            mlx.dropLatchedErrorUnless(false);
+            mlx.engine.close();
+            mlx.engine.trim();
+        }
+        const res = qwen4_store.ensureQsaLayerFixed(&entries[0], 1, 128, 4, 4, 1024, &cfg, false, s);
+        if (!mlx.fault.didFire()) {
+            try res;
+            break;
+        }
+        fault_sites += 1;
+        try testing.expectError(error.MlxError, res);
+        try testing.expect(entries[0].qsa_pooled.ctx != null);
+        try testing.expectEqual(@as(c_int, 64), mlx.getShape(entries[0].qsa_pooled)[1]);
+        try testing.expectEqual(@as(c_int, 64), qa.pooled_blocks);
+    }
+    try testing.expect(fault_sites >= 3);
+    try testing.expect(entries[0].qsa_pooled.ctx != null);
+    try testing.expectEqual(@as(c_int, 64), mlx.getShape(entries[0].qsa_pooled)[1]);
+    try testing.expectEqual(@as(c_int, 64), qa.pooled_blocks);
+    try testing.expect(try mlx.engine.soleWithView(qa.pooled_buf.array, entries[0].qsa_pooled));
+
+    // 5. `soleWithView` self-alias and distinct-store soundness checks:
+    //    - same handle unshared (`refs == 1`) -> true;
+    //    - same handle externally shared (`refs == 2`) -> false;
+    //    - distinct backing stores -> false.
+    {
+        var solo = try mlx_pages.inPlaceBuffer(&.{ 1, 8, 128 }, .bfloat16, s);
+        defer solo.deinit();
+        try mlx.check(mlx.mlx_array_eval(solo.array));
+        try testing.expect(try mlx.engine.soleWithView(solo.array, solo.array));
+        try testing.expect(!try mlx.engine.soleWithView(solo.array, qa.pooled_buf.array));
+
+        var alias = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(alias);
+        try mlx.check(mlx.mlx_array_set(&alias, solo.array));
+        try testing.expect(!try mlx.engine.soleWithView(solo.array, solo.array));
+    }
+}

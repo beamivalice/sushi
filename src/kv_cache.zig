@@ -723,9 +723,10 @@ pub const KVCache = struct {
         const n: usize = if (self.config.scheme == .off) 2 else 6;
         for (self.entries) |*entry| {
             if (!entry.initialized or entry.ringed) continue;
-            const cur_cap = bufferCapacity(entry.keys.array);
+            const min_cap = inPlaceCapacity(entry);
+            const cur_cap = maxBufferCapacity(entry);
             const shared_shrink = self.copiesSharedRestore(entry, self.reserve_tokens);
-            const need_grow = shared_shrink or inPlaceCapacity(entry) < self.reserve_tokens;
+            const need_grow = shared_shrink or min_cap < self.reserve_tokens or min_cap < cur_cap;
             if (!need_grow and !entry.shared_view) continue;
             const new_cap: c_int = @intCast(if (need_grow)
                 try self.grownCapacity(entry, if (shared_shrink) 0 else cur_cap, self.reserve_tokens, &entryRowBytes(entry, n), s)
@@ -740,6 +741,7 @@ pub const KVCache = struct {
             // Grow payload buffers one at a time and settle each old copy before the next (matching `growAhead`)
             // so replaced buffers return to Metal instead of accumulating in Cooler's free list across layers.
             for (bufs[0..2]) |buf| {
+                if (!bufNeedsGrow(buf.*, entry.shared_view, false, new_cap)) continue;
                 const sh = mlx.getShape(buf.array);
                 try growQuantBuf(s, buf, true, false, entry.offset, new_cap, sh[0], sh[1], sh[3], mlx.mlx_array_dtype(buf.array));
                 try mlx.check(mlx.mlx_array_eval(buf.array));
@@ -749,12 +751,15 @@ pub const KVCache = struct {
                 const vec = mlx.mlx_vector_array_new();
                 defer _ = mlx.mlx_vector_array_free(vec);
                 for (bufs[2..n]) |buf| {
+                    if (!bufNeedsGrow(buf.*, entry.shared_view, false, new_cap)) continue;
                     const sh = mlx.getShape(buf.array);
                     try growQuantBuf(s, buf, true, false, entry.offset, new_cap, sh[0], sh[1], sh[3], mlx.mlx_array_dtype(buf.array));
                     _ = mlx.mlx_vector_array_append_value(vec, buf.array);
                 }
-                try mlx.check(mlx.mlx_eval(vec));
-                try mlx_pages.settleGrown(s);
+                if (mlx.mlx_vector_array_size(vec) > 0) {
+                    try mlx.check(mlx.mlx_eval(vec));
+                    try mlx_pages.settleGrown(s);
+                }
             }
             // The grown buffers are this cache's own; a shared restore's rows stay with the entry.
             entry.shared_view = false;
@@ -778,16 +783,18 @@ pub const KVCache = struct {
         if (entry.ringed) return;
         const asked = self.hold() orelse return error.KvCacheUnbound;
         const target = @max(self.reserve_tokens, @max(asked.end, entry.offset + 1));
+        const min_cap = if (entry.initialized) inPlaceCapacity(entry) else 0;
+        const cur_cap = if (entry.initialized) maxBufferCapacity(entry) else 0;
         const shared_shrink = self.copiesSharedRestore(entry, target);
-        const need_grow = !entry.initialized or shared_shrink or inPlaceCapacity(entry) < target;
+        const need_grow = !entry.initialized or shared_shrink or min_cap < target or min_cap < cur_cap;
         if (!need_grow and !entry.shared_view) return;
 
         const n: usize = if (self.config.scheme == .off) 2 else 6;
         const new_cap: c_int = @intCast(if (!need_grow)
-            bufferCapacity(entry.keys.array)
+            cur_cap
         else if (entry.initialized) blk: {
             const parts = entryRowBytes(entry, n);
-            break :blk try self.grownCapacity(entry, if (shared_shrink) 0 else bufferCapacity(entry.keys.array), target, &parts, s);
+            break :blk try self.grownCapacity(entry, if (shared_shrink) 0 else cur_cap, target, &parts, s);
         } else blk: {
             var cold_parts: [6]u64 = @splat(0);
             if (!mlx.engine.isStream(s)) {
@@ -819,12 +826,16 @@ pub const KVCache = struct {
 
         if (self.config.scheme == .off) {
             if (was_init) {
-                try growQuantBuf(s, &entry.keys, true, false, entry.offset, new_cap, B, heads, k_dim, dtype);
-                try mlx.check(mlx.mlx_array_eval(entry.keys.array));
-                try mlx_pages.settleGrown(s);
-                try growQuantBuf(s, &entry.values, true, false, entry.offset, new_cap, B, heads, v_dim, dtype);
-                try mlx.check(mlx.mlx_array_eval(entry.values.array));
-                try mlx_pages.settleGrown(s);
+                if (bufNeedsGrow(entry.keys, entry.shared_view, false, new_cap)) {
+                    try growQuantBuf(s, &entry.keys, true, false, entry.offset, new_cap, B, heads, k_dim, dtype);
+                    try mlx.check(mlx.mlx_array_eval(entry.keys.array));
+                    try mlx_pages.settleGrown(s);
+                }
+                if (bufNeedsGrow(entry.values, entry.shared_view, false, new_cap)) {
+                    try growQuantBuf(s, &entry.values, true, false, entry.offset, new_cap, B, heads, v_dim, dtype);
+                    try mlx.check(mlx.mlx_array_eval(entry.values.array));
+                    try mlx_pages.settleGrown(s);
+                }
             } else {
                 const vec = mlx.mlx_vector_array_new();
                 defer _ = mlx.mlx_vector_array_free(vec);
@@ -842,24 +853,29 @@ pub const KVCache = struct {
             const k_groups = @divExact(k_dim, gs);
             const v_groups = @divExact(v_dim, gs);
             if (was_init) {
-                try growQuantBuf(s, &entry.keys, true, false, entry.offset, new_cap, B, heads, k_words, .uint32);
-                try mlx.check(mlx.mlx_array_eval(entry.keys.array));
-                try mlx_pages.settleGrown(s);
-                try growQuantBuf(s, &entry.values, true, false, entry.offset, new_cap, B, heads, v_words, .uint32);
-                try mlx.check(mlx.mlx_array_eval(entry.values.array));
-                try mlx_pages.settleGrown(s);
+                if (bufNeedsGrow(entry.keys, entry.shared_view, false, new_cap)) {
+                    try growQuantBuf(s, &entry.keys, true, false, entry.offset, new_cap, B, heads, k_words, .uint32);
+                    try mlx.check(mlx.mlx_array_eval(entry.keys.array));
+                    try mlx_pages.settleGrown(s);
+                }
+                if (bufNeedsGrow(entry.values, entry.shared_view, false, new_cap)) {
+                    try growQuantBuf(s, &entry.values, true, false, entry.offset, new_cap, B, heads, v_words, .uint32);
+                    try mlx.check(mlx.mlx_array_eval(entry.values.array));
+                    try mlx_pages.settleGrown(s);
+                }
                 const vec = mlx.mlx_vector_array_new();
                 defer _ = mlx.mlx_vector_array_free(vec);
-                try growQuantBuf(s, &entry.keys_scales, true, false, entry.offset, new_cap, B, heads, k_groups, dtype);
-                try growQuantBuf(s, &entry.keys_biases, true, false, entry.offset, new_cap, B, heads, k_groups, dtype);
-                try growQuantBuf(s, &entry.values_scales, true, false, entry.offset, new_cap, B, heads, v_groups, dtype);
-                try growQuantBuf(s, &entry.values_biases, true, false, entry.offset, new_cap, B, heads, v_groups, dtype);
-                _ = mlx.mlx_vector_array_append_value(vec, entry.keys_scales.array);
-                _ = mlx.mlx_vector_array_append_value(vec, entry.keys_biases.array);
-                _ = mlx.mlx_vector_array_append_value(vec, entry.values_scales.array);
-                _ = mlx.mlx_vector_array_append_value(vec, entry.values_biases.array);
-                try mlx.check(mlx.mlx_eval(vec));
-                try mlx_pages.settleGrown(s);
+                const meta_bufs = [_]*mlx_pages.InPlace{ &entry.keys_scales, &entry.keys_biases, &entry.values_scales, &entry.values_biases };
+                const meta_dims = [_]c_int{ k_groups, k_groups, v_groups, v_groups };
+                for (meta_bufs, meta_dims) |buf, dim| {
+                    if (!bufNeedsGrow(buf.*, entry.shared_view, false, new_cap)) continue;
+                    try growQuantBuf(s, buf, true, false, entry.offset, new_cap, B, heads, dim, dtype);
+                    _ = mlx.mlx_vector_array_append_value(vec, buf.array);
+                }
+                if (mlx.mlx_vector_array_size(vec) > 0) {
+                    try mlx.check(mlx.mlx_eval(vec));
+                    try mlx_pages.settleGrown(s);
+                }
             } else {
                 const vec = mlx.mlx_vector_array_new();
                 defer _ = mlx.mlx_vector_array_free(vec);
@@ -894,7 +910,7 @@ pub const KVCache = struct {
         const n: usize = if (self.config.scheme == .off) 2 else 6;
         for (self.entries) |*entry| {
             if (!entry.initialized or entry.ringed or entry.shared_view or entry.offset == 0) continue;
-            if (bufferCapacity(entry.keys.array) <= entry.offset) continue;
+            if (maxBufferCapacity(entry) <= entry.offset) continue;
             const views = [_]*mlx.mlx_array{ &entry.key_view, &entry.value_view, &entry.key_scales_view, &entry.key_biases_view, &entry.value_scales_view, &entry.value_biases_view };
             for (views) |view| {
                 _ = mlx.mlx_array_free(view.*);
@@ -902,6 +918,7 @@ pub const KVCache = struct {
             }
             const bufs = [_]*mlx_pages.InPlace{ &entry.keys, &entry.values, &entry.keys_scales, &entry.keys_biases, &entry.values_scales, &entry.values_biases };
             for (bufs[0..n]) |buf| {
+                if (bufferCapacity(buf.array) <= entry.offset) continue;
                 try cutBuf(s, buf, entry.offset);
                 try mlx.check(mlx.mlx_array_eval(buf.array));
                 try mlx_pages.settleGrown(s);
@@ -932,9 +949,10 @@ pub const KVCache = struct {
         const n: usize = if (self.config.scheme == .off) 2 else 6;
         for (self.entries) |*entry| {
             if (!entry.initialized or entry.ringed or entry.shared_view) continue;
-            const cur_cap = bufferCapacity(entry.keys.array);
+            const min_cap = inPlaceCapacity(entry);
+            const cur_cap = maxBufferCapacity(entry);
             const needed = entry.offset + rows;
-            if (needed <= inPlaceCapacity(entry)) continue;
+            if (needed <= min_cap and min_cap >= cur_cap) continue;
             const new_cap: c_int = @intCast(try self.grownCapacity(entry, cur_cap, needed, &entryRowBytes(entry, n), s));
             const views = [_]*mlx.mlx_array{ &entry.key_view, &entry.value_view, &entry.key_scales_view, &entry.key_biases_view, &entry.value_scales_view, &entry.value_biases_view };
             for (views) |view| {
@@ -946,6 +964,7 @@ pub const KVCache = struct {
             // so transient peak stays bounded by one payload buffer; batch the 4 tiny scale/bias buffers
             // (combined <= 1/4 of a single payload buffer) into one eval to halve GPU drains per layer.
             for (bufs[0..2]) |buf| {
+                if (!bufNeedsGrow(buf.*, false, false, new_cap)) continue;
                 const sh = mlx.getShape(buf.array);
                 try growQuantBuf(s, buf, true, false, entry.offset, new_cap, sh[0], sh[1], sh[3], mlx.mlx_array_dtype(buf.array));
                 try mlx.check(mlx.mlx_array_eval(buf.array));
@@ -955,12 +974,15 @@ pub const KVCache = struct {
                 const vec = mlx.mlx_vector_array_new();
                 defer _ = mlx.mlx_vector_array_free(vec);
                 for (bufs[2..n]) |buf| {
+                    if (!bufNeedsGrow(buf.*, false, false, new_cap)) continue;
                     const sh = mlx.getShape(buf.array);
                     try growQuantBuf(s, buf, true, false, entry.offset, new_cap, sh[0], sh[1], sh[3], mlx.mlx_array_dtype(buf.array));
                     _ = mlx.mlx_vector_array_append_value(vec, buf.array);
                 }
-                try mlx.check(mlx.mlx_eval(vec));
-                try mlx_pages.settleGrown(s);
+                if (mlx.mlx_vector_array_size(vec) > 0) {
+                    try mlx.check(mlx.mlx_eval(vec));
+                    try mlx_pages.settleGrown(s);
+                }
             }
             kv_cap_buf_grows += 1;
         }
@@ -1168,24 +1190,33 @@ pub const KVCache = struct {
         const vsc_last = @divExact(v_shape[3], gs);
 
         const shared = self.copiesSharedRestore(entry, entry.offset + new_len);
-        const will_grow = !entry.initialized or shared or entry.offset + new_len > inPlaceCapacity(entry);
+        const min_cap = inPlaceCapacity(entry);
+        const max_cap = maxBufferCapacity(entry);
+        const will_grow = !entry.initialized or shared or entry.offset + new_len > min_cap or min_cap < max_cap;
         if (entry.initialized and entry.shared_view and !will_grow) try cowAffineBuffers(s, entry);
 
         if (will_grow) {
             const needed = entry.offset + new_len;
-            const cur_cap = if (entry.initialized and !shared) bufferCapacity(entry.keys.array) else 0;
+            const cur_cap = if (entry.initialized and !shared) max_cap else 0;
             const parts = [_]u64{
                 rowBytes(B, heads, q_last, .uint32), rowBytes(B, heads, vq_last, .uint32),
                 rowBytes(B, heads, sc_last, dt),     rowBytes(B, heads, vsc_last, dt),
             };
             const new_cap: c_int = @intCast(try self.grownCapacity(entry, cur_cap, needed, &parts, s));
             kv_cap_buf_grows += 1;
-            try growQuantBuf(s, &entry.keys, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, q_last, .uint32);
-            try growQuantBuf(s, &entry.values, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, vq_last, .uint32);
-            try growQuantBuf(s, &entry.keys_scales, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, sc_last, dt);
-            try growQuantBuf(s, &entry.keys_biases, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, sc_last, dt);
-            try growQuantBuf(s, &entry.values_scales, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, vsc_last, dt);
-            try growQuantBuf(s, &entry.values_biases, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, vsc_last, dt);
+            const initialized = entry.initialized;
+            if (!initialized or bufNeedsGrow(entry.keys, entry.shared_view, entry.ringed, new_cap))
+                try growQuantBuf(s, &entry.keys, initialized, entry.ringed, entry.offset, new_cap, B, heads, q_last, .uint32);
+            if (!initialized or bufNeedsGrow(entry.values, entry.shared_view, entry.ringed, new_cap))
+                try growQuantBuf(s, &entry.values, initialized, entry.ringed, entry.offset, new_cap, B, heads, vq_last, .uint32);
+            if (!initialized or bufNeedsGrow(entry.keys_scales, entry.shared_view, entry.ringed, new_cap))
+                try growQuantBuf(s, &entry.keys_scales, initialized, entry.ringed, entry.offset, new_cap, B, heads, sc_last, dt);
+            if (!initialized or bufNeedsGrow(entry.keys_biases, entry.shared_view, entry.ringed, new_cap))
+                try growQuantBuf(s, &entry.keys_biases, initialized, entry.ringed, entry.offset, new_cap, B, heads, sc_last, dt);
+            if (!initialized or bufNeedsGrow(entry.values_scales, entry.shared_view, entry.ringed, new_cap))
+                try growQuantBuf(s, &entry.values_scales, initialized, entry.ringed, entry.offset, new_cap, B, heads, vsc_last, dt);
+            if (!initialized or bufNeedsGrow(entry.values_biases, entry.shared_view, entry.ringed, new_cap))
+                try growQuantBuf(s, &entry.values_biases, initialized, entry.ringed, entry.offset, new_cap, B, heads, vsc_last, dt);
             entry.initialized = true;
         }
         entry.shared_view = false;
@@ -1364,13 +1395,15 @@ pub const KVCache = struct {
         const vsc_last = vsc_shape[3];
 
         const shared = self.copiesSharedRestore(entry, entry.offset + new_len);
-        const will_grow = !entry.initialized or shared or entry.offset + new_len > inPlaceCapacity(entry);
+        const min_cap = inPlaceCapacity(entry);
+        const max_cap = maxBufferCapacity(entry);
+        const will_grow = !entry.initialized or shared or entry.offset + new_len > min_cap or min_cap < max_cap;
         if (entry.initialized and entry.shared_view and !will_grow) try cowAffineBuffers(s, entry);
 
         // 4. Grow buffers if needed (6 of them, in lockstep on the seq axis).
         if (will_grow) {
             const needed = entry.offset + new_len;
-            const cur_cap = if (entry.initialized and !shared) bufferCapacity(entry.keys.array) else 0;
+            const cur_cap = if (entry.initialized and !shared) max_cap else 0;
             const ksc_dt = mlx.mlx_array_dtype(new_kq.scales);
             const vsc_dt = mlx.mlx_array_dtype(new_vq.scales);
             const parts = [_]u64{
@@ -1379,13 +1412,20 @@ pub const KVCache = struct {
             };
             const new_cap: c_int = @intCast(try self.grownCapacity(entry, cur_cap, needed, &parts, s));
             kv_cap_buf_grows += 1;
-            try growQuantBuf(s, &entry.keys, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, q_last, .uint32);
-            try growQuantBuf(s, &entry.values, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, vq_last, .uint32);
+            const initialized = entry.initialized;
+            if (!initialized or bufNeedsGrow(entry.keys, entry.shared_view, entry.ringed, new_cap))
+                try growQuantBuf(s, &entry.keys, initialized, entry.ringed, entry.offset, new_cap, B, heads, q_last, .uint32);
+            if (!initialized or bufNeedsGrow(entry.values, entry.shared_view, entry.ringed, new_cap))
+                try growQuantBuf(s, &entry.values, initialized, entry.ringed, entry.offset, new_cap, B, heads, vq_last, .uint32);
             // Quantizer scales retain the activation dtype through allocation and growth.
-            try growQuantBuf(s, &entry.keys_scales, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, sc_last, ksc_dt);
-            try growQuantBuf(s, &entry.keys_biases, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, sc_last, ksc_dt);
-            try growQuantBuf(s, &entry.values_scales, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, vsc_last, vsc_dt);
-            try growQuantBuf(s, &entry.values_biases, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, vsc_last, vsc_dt);
+            if (!initialized or bufNeedsGrow(entry.keys_scales, entry.shared_view, entry.ringed, new_cap))
+                try growQuantBuf(s, &entry.keys_scales, initialized, entry.ringed, entry.offset, new_cap, B, heads, sc_last, ksc_dt);
+            if (!initialized or bufNeedsGrow(entry.keys_biases, entry.shared_view, entry.ringed, new_cap))
+                try growQuantBuf(s, &entry.keys_biases, initialized, entry.ringed, entry.offset, new_cap, B, heads, sc_last, ksc_dt);
+            if (!initialized or bufNeedsGrow(entry.values_scales, entry.shared_view, entry.ringed, new_cap))
+                try growQuantBuf(s, &entry.values_scales, initialized, entry.ringed, entry.offset, new_cap, B, heads, vsc_last, vsc_dt);
+            if (!initialized or bufNeedsGrow(entry.values_biases, entry.shared_view, entry.ringed, new_cap))
+                try growQuantBuf(s, &entry.values_biases, initialized, entry.ringed, entry.offset, new_cap, B, heads, vsc_last, vsc_dt);
             entry.initialized = true;
         }
         entry.shared_view = false;
@@ -1429,7 +1469,7 @@ pub const KVCache = struct {
     /// ring; a donated checkout owns its buffers (`adoptRestored`) and appends in place.
     fn copiesSharedRestore(self: *const KVCache, entry: *const KVCacheEntry, needed: usize) bool {
         if (!entry.initialized or !entry.shared_view or entry.ringed) return false;
-        return bufferCapacity(entry.keys.array) > @max(self.reserve_tokens, needed);
+        return maxBufferCapacity(entry) > @max(self.reserve_tokens, needed);
     }
 
     /// The restored buffers are this cache's alone now (a donated checkout): append in place.
@@ -1497,7 +1537,9 @@ pub const KVCache = struct {
         const v_head_dim = mlx.getShape(new_v)[3];
 
         const shared = self.copiesSharedRestore(entry, entry.offset + new_len);
-        const will_grow = !entry.initialized or shared or entry.offset + new_len > inPlaceCapacity(entry);
+        const min_cap = inPlaceCapacity(entry);
+        const max_cap = maxBufferCapacity(entry);
+        const will_grow = !entry.initialized or shared or entry.offset + new_len > min_cap or min_cap < max_cap;
         if (entry.initialized and entry.shared_view and !will_grow) {
             const k_owned = try materializedOwnedCopy(s, entry.keys.array);
             _ = mlx.mlx_array_free(entry.keys.array);
@@ -1514,13 +1556,15 @@ pub const KVCache = struct {
             const head_dim = new_shape[3];
             const dtype = mlx.mlx_array_dtype(new_k);
             const needed = entry.offset + new_len;
-            const cur_cap = if (entry.initialized and !shared) bufferCapacity(entry.keys.array) else 0;
+            const cur_cap = if (entry.initialized and !shared) max_cap else 0;
             const parts = [_]u64{ rowBytes(B, heads, head_dim, dtype), rowBytes(B, heads, v_head_dim, dtype) };
             const new_cap: c_int = @intCast(try self.grownCapacity(entry, cur_cap, needed, &parts, s));
             kv_cap_buf_grows += 1;
             const initialized = entry.initialized;
-            try growQuantBuf(s, &entry.keys, initialized, entry.ringed, entry.offset, new_cap, B, heads, head_dim, dtype);
-            try growQuantBuf(s, &entry.values, initialized, entry.ringed, entry.offset, new_cap, B, heads, v_head_dim, dtype);
+            if (!initialized or bufNeedsGrow(entry.keys, entry.shared_view, entry.ringed, new_cap))
+                try growQuantBuf(s, &entry.keys, initialized, entry.ringed, entry.offset, new_cap, B, heads, head_dim, dtype);
+            if (!initialized or bufNeedsGrow(entry.values, entry.shared_view, entry.ringed, new_cap))
+                try growQuantBuf(s, &entry.values, initialized, entry.ringed, entry.offset, new_cap, B, heads, v_head_dim, dtype);
             entry.initialized = true;
         }
         entry.shared_view = false;
@@ -1629,16 +1673,36 @@ pub const KVCache = struct {
         return @intCast(shape[2]);
     }
 
-    /// Rows an entry takes in place: its capacity, or only the rows it holds when one of its MLX buffers sits off the
-    /// page grid (a restore's exact copy, `trimmedCopy`), where every write could copy the whole buffer: the next write
-    /// grows it onto the grid (`heldRows`) once. A ring keeps its fixed rows.
+    /// Rows an entry takes in place: the minimum capacity across all present buffers (so a partial grow
+    /// fault on values/scales/biases never masquerades as full capacity), capped at `entry.offset` when
+    /// any non-ringed MLX buffer sits off the page grid (`trimmedCopy`).
     fn inPlaceCapacity(entry: *const KVCacheEntry) usize {
-        const cap = bufferCapacity(entry.keys.array);
-        if (entry.ringed) return cap;
+        if (entry.keys.array.ctx == null or entry.values.array.ctx == null) return 0;
+        var cap = @min(bufferCapacity(entry.keys.array), bufferCapacity(entry.values.array));
+        var off_grid = entry.keys.offGrid() or entry.values.offGrid();
+        for ([_]mlx_pages.InPlace{ entry.keys_scales, entry.keys_biases, entry.values_scales, entry.values_biases }) |buf| {
+            if (buf.array.ctx == null) continue;
+            cap = @min(cap, bufferCapacity(buf.array));
+            if (buf.offGrid()) off_grid = true;
+        }
+        if (!entry.ringed and off_grid) return @min(cap, entry.offset);
+        return cap;
+    }
+
+    fn maxBufferCapacity(entry: *const KVCacheEntry) usize {
+        var cap: usize = 0;
         for ([_]mlx_pages.InPlace{ entry.keys, entry.values, entry.keys_scales, entry.keys_biases, entry.values_scales, entry.values_biases }) |buf| {
-            if (buf.array.ctx != null and buf.offGrid()) return entry.offset;
+            if (buf.array.ctx == null) continue;
+            cap = @max(cap, bufferCapacity(buf.array));
         }
         return cap;
+    }
+
+    fn bufNeedsGrow(buf: mlx_pages.InPlace, shared_view: bool, ring: bool, new_cap: c_int) bool {
+        if (buf.array.ctx == null) return true;
+        if (shared_view) return true;
+        if (!ring and buf.offGrid()) return true;
+        return bufferCapacity(buf.array) != @as(usize, @intCast(new_cap));
     }
 
     /// Pure half of `residentCapacityTokens`: the minimum capacity across the entries that
@@ -4723,4 +4787,206 @@ test "Cooler growToReservation and preallocateGlobalLayer trim replaced buffers 
     cache.bound(4096);
     try cache.preallocateGlobalLayer(0, 1, heads, hd, hd, .bfloat16, s);
     try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
+}
+
+test "KVCache: growToReservation and preallocateGlobalLayer recover cleanly after values fault without K/V shape mismatch" {
+    try mlx.requireGpu();
+    const ta = testing.allocator;
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    const cfg = kv_quant.KVQuantConfig.dense;
+    const init_rows: c_int = 256;
+    const heads: c_int = 2;
+    const hd: c_int = 64;
+
+    var cache = try KVCache.initWithConfig(ta, 1, cfg);
+    defer cache.deinit();
+
+    var e = &cache.entries[0];
+    e.keys = try mlx_pages.inPlaceBuffer(&.{ 1, heads, init_rows, hd }, .bfloat16, s);
+    e.values = try mlx_pages.inPlaceBuffer(&.{ 1, heads, init_rows, hd }, .bfloat16, s);
+    e.offset = @intCast(init_rows);
+    e.initialized = true;
+    cache.step = @intCast(init_rows);
+    mlx.engine.close();
+    mlx.engine.trim();
+
+    // Grow to 512 rows, arming a Cooler pool fault on the 2nd allocation (`values` after `keys` succeeded and settled).
+    cache.reserve(512);
+    cache.bound(512);
+    mlx.engine.fault.arm(2);
+    defer {
+        mlx.engine.fault.disarm();
+        mlx.dropLatchedErrorUnless(false);
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+    const err_res = cache.growToReservation(s);
+    try testing.expect(!mlx.engine.fault.armed());
+    try testing.expectError(error.MlxError, err_res);
+    mlx.dropLatchedErrorUnless(false);
+
+    // `keys` grew to 512 while `values` stayed at 256; `inPlaceCapacity` must report the minimum (256), never 512.
+    try testing.expectEqual(@as(usize, 512), KVCache.bufferCapacity(e.keys.array));
+    try testing.expectEqual(@as(usize, 256), KVCache.bufferCapacity(e.values.array));
+    try testing.expectEqual(@as(usize, 256), KVCache.inPlaceCapacity(e));
+
+    // Retrying `growToReservation` must grow lagging `values` to 512 (skipping already-sized `keys`).
+    try cache.growToReservation(s);
+    try testing.expectEqual(@as(usize, 512), KVCache.bufferCapacity(e.keys.array));
+    try testing.expectEqual(@as(usize, 512), KVCache.bufferCapacity(e.values.array));
+    try testing.expectEqual(@as(usize, 512), KVCache.inPlaceCapacity(e));
+
+    // Repeat with `preallocateGlobalLayer` to 1024, faulting on `values`, then call `update` directly without retry:
+    // `update` must detect `inPlaceCapacity == 512 < maxBufferCapacity == 1024`, grow `values`, and return uniform shapes.
+    cache.reserve(1024);
+    cache.bound(1024);
+    mlx.engine.fault.arm(2);
+    const err_pre = cache.preallocateGlobalLayer(0, 1, heads, hd, hd, .bfloat16, s);
+    try testing.expect(!mlx.engine.fault.armed());
+    try testing.expectError(error.MlxError, err_pre);
+    mlx.dropLatchedErrorUnless(false);
+
+    try testing.expectEqual(@as(usize, 1024), KVCache.bufferCapacity(e.keys.array));
+    try testing.expectEqual(@as(usize, 512), KVCache.bufferCapacity(e.values.array));
+    try testing.expectEqual(@as(usize, 512), KVCache.inPlaceCapacity(e));
+
+    var k1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k1);
+    var v1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v1);
+    const one_shape = [_]c_int{ 1, heads, 1, hd };
+    try mlx.check(mlx.mlx_zeros(&k1, &one_shape, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_zeros(&v1, &one_shape, 4, .bfloat16, s));
+    const upd = try cache.update(0, k1, v1, s, 0);
+    try testing.expectEqual(@as(c_int, 257), mlx.getShape(upd.k)[2]);
+    try testing.expectEqual(@as(c_int, 257), mlx.getShape(upd.v)[2]);
+    try testing.expectEqual(@as(usize, 1024), KVCache.bufferCapacity(e.keys.array));
+    try testing.expectEqual(@as(usize, 1024), KVCache.bufferCapacity(e.values.array));
+    try testing.expectEqual(@as(usize, 1024), KVCache.inPlaceCapacity(e));
+    mlx.dropLatchedErrorUnless(false);
+}
+
+test "KVCache: affine KV8 preallocateGlobalLayer fault recovers cleanly via updatePacked, growAhead, and shrinkToRows" {
+    try mlx.requireGpu();
+    const ta = testing.allocator;
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    const cfg: kv_quant.KVQuantConfig = .{ .scheme = .affine, .bits = 8, .group_size = 64 };
+    const heads: c_int = 2;
+    const hd: c_int = 64;
+
+    var cache = try KVCache.initWithConfig(ta, 1, cfg);
+    defer cache.deinit();
+
+    cache.reserve(512);
+    cache.bound(512);
+    try cache.preallocateGlobalLayer(0, 1, heads, hd, hd, .bfloat16, s);
+
+    // Populate 256 rows through the fused affine append path.
+    {
+        var k_init = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_init);
+        var v_init = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v_init);
+        const init_sh = [_]c_int{ 1, heads, 256, hd };
+        try mlx.check(mlx.mlx_zeros(&k_init, &init_sh, 4, .bfloat16, s));
+        try mlx.check(mlx.mlx_zeros(&v_init, &init_sh, 4, .bfloat16, s));
+        var v0 = try cache.updatePacked(0, k_init, v_init, s, 0);
+        v0.deinit();
+    }
+    const e = &cache.entries[0];
+    try testing.expectEqual(@as(usize, 256), e.offset);
+    try testing.expectEqual(@as(usize, 512), KVCache.inPlaceCapacity(e));
+    mlx.engine.close();
+    mlx.engine.trim();
+
+    defer {
+        mlx.engine.fault.disarm();
+        mlx.dropLatchedErrorUnless(false);
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+
+    // 1. Fault on `values` in `preallocateGlobalLayer` (512 -> 1024), leaving `keys.cap=1024`, `values.cap=512`.
+    cache.reserve(1024);
+    cache.bound(1024);
+    mlx.engine.fault.arm(2);
+    const err_pre = cache.preallocateGlobalLayer(0, 1, heads, hd, hd, .bfloat16, s);
+    try testing.expect(!mlx.engine.fault.armed());
+    try testing.expectError(error.MlxError, err_pre);
+    mlx.dropLatchedErrorUnless(false);
+
+    try testing.expectEqual(@as(usize, 1024), KVCache.bufferCapacity(e.keys.array));
+    try testing.expectEqual(@as(usize, 512), KVCache.bufferCapacity(e.values.array));
+    try testing.expectEqual(@as(usize, 512), KVCache.inPlaceCapacity(e));
+
+    // Direct `updatePacked` at row 256 (<= 512) must detect `min_cap < max_cap`, heal all 6 buffers to 1024,
+    // and return uniform shapes on the fused affine path.
+    {
+        var k1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k1);
+        var v1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v1);
+        const one_sh = [_]c_int{ 1, heads, 1, hd };
+        try mlx.check(mlx.mlx_zeros(&k1, &one_sh, 4, .bfloat16, s));
+        try mlx.check(mlx.mlx_zeros(&v1, &one_sh, 4, .bfloat16, s));
+        var upd = try cache.updatePacked(0, k1, v1, s, 0);
+        defer upd.deinit();
+        try testing.expectEqual(@as(c_int, 257), upd.kShape()[2]);
+        try testing.expectEqual(@as(c_int, 257), upd.vShape()[2]);
+    }
+    for ([_]mlx_pages.InPlace{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |buf| {
+        try testing.expectEqual(@as(usize, 1024), KVCache.bufferCapacity(buf.array));
+    }
+    try testing.expectEqual(@as(usize, 1024), KVCache.inPlaceCapacity(e));
+
+    // 2. Fault on `values` in `growAhead` (1024 -> 1536), then retry `growAhead` with small `rows=1` (needed <= min_cap):
+    //    retry must detect `min_cap < cur_cap` and heal all lagging buffers.
+    cache.bound(2048);
+    mlx.engine.fault.arm(2);
+    const err_ga = cache.growAhead(1024, s);
+    try testing.expect(!mlx.engine.fault.armed());
+    try testing.expectError(error.MlxError, err_ga);
+    mlx.dropLatchedErrorUnless(false);
+    const grown_k = KVCache.bufferCapacity(e.keys.array);
+    try testing.expect(grown_k > 1024);
+    try testing.expectEqual(@as(usize, 1024), KVCache.bufferCapacity(e.values.array));
+    try testing.expectEqual(@as(usize, 1024), KVCache.inPlaceCapacity(e));
+
+    try cache.growAhead(1, s);
+    for ([_]mlx_pages.InPlace{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |buf| {
+        try testing.expectEqual(grown_k, KVCache.bufferCapacity(buf.array));
+    }
+    try testing.expectEqual(grown_k, KVCache.inPlaceCapacity(e));
+
+    // 3. Fault on `values` in `shrinkToRows`, leaving `keys` cut to 257 while `values` stays at `grown_k`;
+    //    retry `shrinkToRows` must detect `maxBufferCapacity > offset` and cut the remaining buffers.
+    mlx.engine.fault.arm(2);
+    const err_sh = cache.shrinkToRows(s);
+    try testing.expect(!mlx.engine.fault.armed());
+    try testing.expectError(error.MlxError, err_sh);
+    mlx.dropLatchedErrorUnless(false);
+    try testing.expectEqual(@as(usize, 257), KVCache.bufferCapacity(e.keys.array));
+    try testing.expectEqual(grown_k, KVCache.bufferCapacity(e.values.array));
+
+    try cache.shrinkToRows(s);
+    for ([_]mlx_pages.InPlace{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |buf| {
+        try testing.expectEqual(@as(usize, 257), KVCache.bufferCapacity(buf.array));
+    }
+    mlx.dropLatchedErrorUnless(false);
 }

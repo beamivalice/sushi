@@ -841,7 +841,12 @@ pub fn lendTensor(
 /// bytes MLX made this is MLX's own rule for writing in place: the kept handle is the array's and the buffer's only
 /// holder, a command buffer of MLX's still in flight counted.
 pub fn sole(store: *const Store) Error!bool {
-    if (store.refs != 1) return false;
+    return soleWith(store, 0);
+}
+
+/// Like `sole`, allowing `extra_refs` caller-owned alias handles (e.g. a live view slicing its own backing buffer).
+pub fn soleWith(store: *const Store, extra_refs: u32) Error!bool {
+    if (store.refs != 1 + extra_refs) return false;
     switch (store.origin) {
         .pool, .dry, .arena => return true,
         .mlx => |kept| {

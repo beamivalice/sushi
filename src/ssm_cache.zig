@@ -107,6 +107,10 @@ pub const AuxVTable = struct {
 pub const AuxSlot = struct {
     raw: InlineSlot(192, 8, AuxVTable) = .{},
 
+    pub fn used(self: *const AuxSlot) bool {
+        return self.raw.vtable != null;
+    }
+
     pub fn keyRows(self: *const AuxSlot) c_int {
         const vt = self.raw.vtable orelse return 0;
         return vt.key_rows(@ptrCast(&self.raw.storage));
@@ -601,7 +605,7 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
         for (0..ctx_len) |i| entry.ple_prev[i] = entry.spec_ple_tokens[1 + accepted + i];
         entry.ple_prev_valid = true;
         patch_aux = true;
-    } else if ((entry.aux_state.ctx != null or entry.qsa_pooled.ctx != null) and entry.conv_state.ctx == null) {
+    } else if ((entry.aux_state.ctx != null or entry.qsa_pooled.ctx != null or entry.aux_ext.used()) and entry.conv_state.ctx == null) {
         if (hooks) |h| try h.rollback_aux(entry, accepted, verify_len, s);
     }
     const acc: c_int = @intCast(accepted);

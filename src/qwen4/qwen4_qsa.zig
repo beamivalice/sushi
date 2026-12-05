@@ -772,7 +772,16 @@ pub fn qsaBatchedAttn(
         qsa_batched_gather_logged = true;
         log.info("[qsa-batched-gather] engaged (slots={d} S={d})\n", .{ slots.len, seq_len });
     }
-    const stacked = try qsaBatchedGatherAttnWith(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget), self.arch_state.qwen4.mtp == null);
+    var adaptive_nsplit = qsaAdaptiveNsplit(self, ctx);
+    if (adaptive_nsplit) {
+        for (slots) |slot_ctx| {
+            if (!qsaAdaptiveNsplit(self, slot_ctx)) {
+                adaptive_nsplit = false;
+                break;
+            }
+        }
+    }
+    const stacked = try qsaBatchedGatherAttnWith(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget), adaptive_nsplit);
     for (slots, arms) |slot_ctx, arm| {
         slot_ctx.arch_ctx.qwen4.qsa_arms.note(arm);
         if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= switch (arm) {
@@ -783,6 +792,19 @@ pub fn qsaBatchedAttn(
         };
     }
     return stacked;
+}
+
+/// Whether fused QSA split-K attention may vary `nsplit` with query width `S`.
+/// Disabled whenever speculative verification (MTP, DFlash2, or an active verify/capture pass)
+/// can compare multi-token verify blocks against serial `S = 1` ticks.
+pub fn qsaAdaptiveNsplit(self: *const Trunk, ctx: ?*const ForwardCtx) bool {
+    if (self.arch_state.qwen4.mtp != null) return false;
+    if (self.config.dflash.loaded) return false;
+    if (self.spec_capture_ssm) return false;
+    if (ctx) |c| {
+        if (c.capture_ssm_seq or c.capture_layers != null) return false;
+    }
+    return true;
 }
 
 pub fn resetQsaPooledRope(self: *Trunk) void {
@@ -926,4 +948,50 @@ test "the warm's packed tail is the narrowest past the aligned kernel, over the 
         try t.expect(tail[0] > geo[0]);
     }
     try t.expectEqual(@as(?[2]usize, null), packedGatherTail(0, 4));
+}
+
+test "qsaAdaptiveNsplit disables width-dependent split-K for MTP, DFlash2, and active verify/capture" {
+    var tr = testTrunk("qwen4_exp");
+    tr.spec_capture_ssm = false;
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var seq_off: usize = 0;
+    var ctx: ForwardCtx = .{
+        .cache = &cache,
+        .moe_seq_offset = &seq_off,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+
+    // Plain decode/prefill with no speculative drafter or capture: adaptive split-K allowed.
+    try testing.expect(qsaAdaptiveNsplit(&tr, &ctx));
+    try testing.expect(qsaAdaptiveNsplit(&tr, null));
+
+    // DFlash2 loaded: keep nsplit width-invariant across serial and verify widths.
+    tr.config.dflash.loaded = true;
+    try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));
+    try testing.expect(!qsaAdaptiveNsplit(&tr, null));
+    tr.config.dflash.loaded = false;
+
+    // Active speculative verify pass (`spec_capture_ssm` or `ctx.capture_ssm_seq`): width-invariant.
+    tr.spec_capture_ssm = true;
+    try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));
+    tr.spec_capture_ssm = false;
+
+    ctx.capture_ssm_seq = true;
+    try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));
+    ctx.capture_ssm_seq = false;
+
+    // Legacy DFlash capture (`ctx.capture_layers != null`): width-invariant.
+    var cap: trunk_mod.CaptureLayers = .{ .ids = &.{}, .out = &.{} };
+    ctx.capture_layers = &cap;
+    try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));
+    ctx.capture_layers = null;
+
+    // MTP loaded: width-invariant.
+    const dummy_mtp: @TypeOf(tr.arch_state.qwen4.mtp.?) = undefined;
+    tr.arch_state.qwen4.mtp = dummy_mtp;
+    defer tr.arch_state.qwen4.mtp = null;
+    try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));
 }
