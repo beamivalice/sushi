@@ -8,7 +8,7 @@
   assemble:  python -I tests/build_dsv41_stq_tiny.py assemble --src <source> --work <dir> --out <pack>
 
 For the adaptive TP plan and draft test, generate a separate source with --geometry adaptive. Use the same
-three packing steps and write the result beside DSV41_STQ_TINY with the suffix -adaptive.
+three packing steps and assemble into DSV41_STQ_TINY_ADAPTIVE (tiny-models/dsv41-stq-tiny-adaptive).
 
 Routed experts: PAIR1 in three rate groups, the router rows reordered into group order. DSpark stage experts: PAIR1
 n32 (2bpw), one group. Trunk linears on the 128 grid: SPEC1 n64 (K4), the head n96 (K6). The embedding: MLX affine

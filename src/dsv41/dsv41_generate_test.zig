@@ -7283,16 +7283,10 @@ test "planned serving runs ablated wide and narrow passes, verification and mixe
     try checkPlannedAblation(dir, false);
 }
 
-test "adaptive real plan probes and full-width ablated TP2 draft (DSV41_STQ_TINY-adaptive)" {
+test "adaptive real plan probes and full-width ablated TP2 draft (DSV41_STQ_TINY_ADAPTIVE)" {
     try mlx.requireGpu();
     if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
-    const base = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
-    const dir = try std.fmt.allocPrint(testing.allocator, "{s}-adaptive", .{base});
-    defer testing.allocator.free(dir);
-    std.Io.Dir.cwd().access(testing.io, dir, .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
-    };
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY_ADAPTIVE") orelse return error.SkipZigTest);
     try checkPlannedAblation(dir, true);
 }
 

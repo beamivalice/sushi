@@ -1650,6 +1650,12 @@ test "a TP follower adopts media and provisions existing and fresh request block
     var mounted: @import("dsv41_plan.zig").Plans = .{ .gpa = t.allocator, .reach = 20 };
     m.plans = &mounted;
     defer mounted.deinit();
+    var layers: [1]dsv41_weights.Layer = undefined;
+    layers[0].gate_bias_vl = .{ .ctx = null };
+    m.layers = &layers;
+    try t.expectEqual(@as(usize, 0), @import("dsv41_plan.zig").followerMediaCapacity(&m, &mounted, 20));
+    layers[0].gate_bias_vl = try mlx.newData(&[_]f32{0}, &.{1}, .float32);
+    defer _ = mlx.mlx_array_free(layers[0].gate_bias_vl);
     const capacity = @import("dsv41_plan.zig").followerMediaCapacity(&m, &mounted, 20);
     try t.expectEqual(@as(usize, 20 * 2 * 8), capacity);
     try mounted.wide_cache.put(t.allocator, 20, .{});

@@ -538,7 +538,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
     const reach = p.reach;
     p.narrow = .{};
     const max_r = maxRatio(&m.cfg);
-    const has_vision = m.cfg.image_token_id != 0 and m.layers[0].gate_bias_vl.ctx != null;
+    const has_vision = hasVisionRows(m);
     const spec_off_differs = m.route_spec and m.onEngine();
     var probes: usize = 0;
 
@@ -842,7 +842,7 @@ fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         try foldWide(p, &most, &passes);
     }
     // Vision-spliced wide chunk.
-    if (m.cfg.image_token_id != 0 and m.layers[0].gate_bias_vl.ctx != null and p.reach >= rows) {
+    if (hasVisionRows(m) and p.reach >= rows) {
         var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0_hi, .want = .last, .has_img = true, .route_spec = false }, p.reach, .zeros, .zeros);
         defer passes.deinit();
         try foldWide(p, &most, &passes);
@@ -1427,9 +1427,13 @@ pub fn makeArenaWithBorrowBudget(m: *Model, p: *Plans, engine: ?*expert_stream.E
     try p.host.mount(p.narrow, p.region.max(p.encode), p.alignment, p.guard, engine, mode);
 }
 
+fn hasVisionRows(m: *const Model) bool {
+    return m.cfg.image_token_id != 0 and m.layers.len != 0 and m.layers[0].gate_bias_vl.ctx != null;
+}
+
 /// The follower copies at most one chunk of soft-token rows into this fixed block. The TP wire accepts up to f64.
 pub fn followerMediaCapacity(m: *const Model, p: *const Plans, chunk: usize) usize {
-    if (m.cfg.image_token_id == 0 or (!m.adaptive_tp and tp.effSize() <= 1)) return 0;
+    if ((!m.adaptive_tp and tp.effSize() <= 1) or !hasVisionRows(m)) return 0;
     const rows = @min(p.reach, @max(chunk, exl3.kernels.DECODE_ROWS_MAX));
     return @min(tp.rpc.max_body_words * @sizeOf(u32), rows *| m.cfg.dim *| @sizeOf(f64));
 }
@@ -2141,7 +2145,7 @@ pub fn envelopeKeyFor(
     has_suppress: bool,
 ) [32]u8 {
     const v = if (has_encode) m.cfg.vision else null;
-    const has_vision = m.cfg.image_token_id != 0 and m.layers.len > 0 and m.layers[0].gate_bias_vl.ctx != null;
+    const has_vision = hasVisionRows(m);
     const es = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine);
     return envelopeKey(.{
         .adaptive_tp = m.adaptive_tp,
