@@ -4684,6 +4684,7 @@ fn wsSendEnvelope(allocator: std.mem.Allocator, ws_conn: *WsConnT, envelope: htt
 /// How a WebSocket turn gets its model, as its HTTP twin does: `hold` routes and holds the turn's `model`, or sends
 /// the turn's refusal and gives null; `release` ends the hold when the turn ends.
 pub const TurnModels = struct {
+    controller: ?*@import("internal_mode.zig").InternalModeController = null,
     hold: *const fn (std.mem.Allocator, *Conn, []const u8) anyerror!?*LoadedModel,
     release: *const fn (*LoadedModel) void,
 };
@@ -4784,6 +4785,10 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
         };
         defer parsed.deinit();
         const root = parsed.object;
+        if (root.contains("ablation")) {
+            try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", request_ingress.unsupported_ablation);
+            continue;
+        }
         const type_val = root.get("type");
         if (type_val == null or type_val.? != .string or !std.mem.eql(u8, type_val.?.string, "response.create")) {
             try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", "Expected type=response.create");
@@ -4841,6 +4846,11 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
 
         bridge.reset();
         const model_id = turn_req.text("model") orelse "";
+        if (models.controller) |ctl| if (!ctl.enter()) {
+            try wsSendErrorTurn(allocator, ws_conn, 503, "unavailable", "Generation admission is closed");
+            continue;
+        };
+        defer if (models.controller) |ctl| ctl.leave();
         const lm = (try models.hold(allocator, stream, model_id)) orelse continue;
         defer models.release(lm);
         var kept: ?*responses_mod.StoredResponse = null;
@@ -5336,4 +5346,46 @@ test "R5C-03: Responses nested function tool accepted by toolsFault must preserv
         tool_calls_mod.ToolChoiceFault.none,
         tool_calls_mod.validateToolChoice(a, .{ .named = "get_weather" }, true, built),
     );
+}
+
+test "Responses WebSocket admits each turn independently and keeps answering after a drain" {
+    const ctl_type = @import("internal_mode.zig").InternalModeController;
+    const Backend = struct {
+        var ctl: *ctl_type = undefined;
+        var holds: usize = 0;
+
+        fn hold(_: std.mem.Allocator, _: *Conn, _: []const u8) !?*LoadedModel {
+            holds += 1;
+            try std.testing.expectEqual(@as(u32, 1), ctl.in_flight);
+            try std.testing.expect(ctl.m.command(.drain, 1, .{}, ctl.now_fn(ctl.io)) == .ok);
+            return null;
+        }
+
+        fn release(_: *LoadedModel) void {
+            unreachable;
+        }
+    };
+    const t = std.testing;
+    var ctl = ctl_type.init(t.io, undefined);
+    Backend.ctl = &ctl;
+    Backend.holds = 0;
+    var wire: http_conn.TestWire = undefined;
+    try wire.init();
+    defer wire.deinit();
+    initGlobalResponseStore(t.io, t.allocator);
+    defer deinitGlobalResponseStore();
+    const turn = comptime http_conn.clientFrame(0x81, "{\"type\":\"response.create\",\"input\":\"hi\"}");
+    const frames: []const u8 = comptime turn ++ turn ++ http_conn.clientFrame(0x89, "ok") ++ http_conn.clientFrame(0x88, "");
+    try t.expectEqual(@as(isize, frames.len), std.c.send(wire.peer, frames.ptr, frames.len, 0));
+    var limit = std.atomic.Value(usize).init(1 << 20);
+    var ws = WsConnT.init(&wire.conn, &limit);
+    defer ws.deinit(t.allocator);
+    const end = try wsServeTurns(t.allocator, &wire.conn, &ws, .{ .controller = &ctl, .hold = Backend.hold, .release = Backend.release });
+    try t.expectEqual(@as(?u16, 1000), end.code);
+    try t.expectEqual(@as(usize, 1), Backend.holds);
+    try t.expectEqual(@as(u32, 0), ctl.in_flight);
+    var buf: [512]u8 = undefined;
+    const reply = wire.read(&buf);
+    try t.expect(std.mem.indexOf(u8, reply, "{\"type\":\"error\",\"status\":503,\"error\":{\"code\":\"unavailable\",\"message\":\"Generation admission is closed\"}}") != null);
+    try t.expect(std.mem.endsWith(u8, reply, "\x8a\x02ok"));
 }

@@ -352,6 +352,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     defer generate_mod.logMlxCalls();
     const had_error_at_start = mlx.errorPending();
     try model_mod.archGate(params.config);
+    params.config.adaptive_tp = @import("server_state.zig").adaptive_tp;
     _ = try params.config.tpSlicePlan();
     _ = try tp.validateConfig(.{
         .rank = params.config.tp.rank,
@@ -748,6 +749,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
 
     const entry = params.entry;
+    @import("arch/adaptive.zig").stampIdentity(params.config, xfm_ptr, kv_quant_config);
     txn.commit(.{
         .entry = entry,
         .tok = params.tok,

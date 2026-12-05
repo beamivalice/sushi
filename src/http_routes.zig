@@ -62,6 +62,10 @@ pub const Spec = struct {
         return false;
     }
 
+    pub fn admitsGenerationOnRequest(self: Spec, method: []const u8) bool {
+        return self.isTextGen(method) and !(self.id == .responses and std.mem.eql(u8, method, "GET"));
+    }
+
     pub fn isStatus(self: Spec, method: []const u8) bool {
         return self.status_get and std.mem.eql(u8, method, "GET");
     }
@@ -271,4 +275,11 @@ test "http_routes: Gemini /v1beta/models prefix route matches POST text-gen and 
         try testing.expectEqual(CrossOriginGuard.none, crossOriginGuard(path));
         try testing.expect(!matched.restrictsCors());
     }
+}
+
+test "Responses admission belongs to the POST request and to each turn of a GET upgrade" {
+    const route = find("/v1/responses").?;
+    try testing.expect(!route.admitsGenerationOnRequest("GET"));
+    try testing.expect(route.admitsGenerationOnRequest("POST"));
+    try testing.expect(find("/v1/chat/completions").?.admitsGenerationOnRequest("POST"));
 }

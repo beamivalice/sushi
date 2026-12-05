@@ -196,6 +196,8 @@ pub fn checkAttentionMemory(
     enable_mtp: bool,
     media: ?*const vision_queue.DeferredMedia,
 ) !bool {
+    const pricing = bills_policy.priceAblation(stream.ablation != null);
+    defer bills_policy.pricing_ablation = pricing;
     const kv = kv_override orelse bills_policy.configuredKvQuantFor(config);
     var kv_buf: [384]u8 = undefined;
     if (try static_bill.kvRefusal(&kv_buf, config, kv)) |msg| {

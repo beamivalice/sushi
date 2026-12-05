@@ -148,9 +148,14 @@ pub const pair1_rates: [21]i32 = blk: {
 
 /// Served & tested scalar rates for mixed-rate switches (`rg_simd`, Part A of `fz_*` / `rg_fold_*`) (30 values).
 pub const served_scalar_rates = [_]i32{
-    16, 18, 20, 22,
-    24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64,
-    72, 80, 96, 112, 128,
+    16,  18,  20, 22,
+    24,  26,  28, 30,
+    32,  34,  36, 38,
+    40,  42,  44, 46,
+    48,  50,  52, 54,
+    56,  58,  60, 62,
+    64,  72,  80, 96,
+    112, 128,
 };
 
 pub fn admittedSingleRate(cb: format.Codebook, n: u32) bool {
@@ -1282,6 +1287,37 @@ pub fn buildFusedSourceGrid(a: std.mem.Allocator, a_body_raw: []const u8, b_body
     return out.toOwnedSlice(a);
 }
 
+/// Resident variants share every IO slot and validation rule with the static kernel.
+pub fn residentFusedSpecs(comptime list: []const KernelSpec, comptime prefill: bool) []const KernelSpec {
+    @setEvalBranchQuota(1000000);
+    comptime var specs: []const KernelSpec = &.{};
+    inline for (list) |base| {
+        const is_mid = std.mem.startsWith(u8, base.name, if (prefill) "sushi_exl3_fz_prefill_mid" else "sushi_exl3_fz_mid");
+        const is_pair = !prefill and std.mem.startsWith(u8, base.name, "sushi_exl3_fz_pair");
+        const is_down = !prefill and std.mem.startsWith(u8, base.name, "sushi_exl3_fz_down");
+        if (is_mid or is_pair or is_down) {
+            var result = base;
+            result.name = base.name ++ "_resident";
+            result.params = base.params ++ &[_]ParamSpec{ fcInt("OT_STRIDE"), fcInt("OT_LO") };
+            result.source_fn = custom.codegenFn(struct {
+                fn emit(a: std.mem.Allocator, arg: usize) ![]const u8 {
+                    const body = try base.source_fn.?(a, arg);
+                    const patch = @import("sushi_exl3").rate_groups_kernels;
+                    return if (prefill) patch.residentPrefillMid(a, body) else patch.residentBody(a, body, .{
+                        .down = !is_pair,
+                        .pack_pair = is_pair,
+                        .shared_nax_pair = is_pair and std.mem.indexOf(u8, base.name, "_snax") != null,
+                        .pm_down = if (!is_down) .none else if (std.mem.indexOf(u8, base.name, "_g2") != null) .grouped else .ungrouped,
+                        .mid = is_mid,
+                    });
+                }
+            }.emit);
+            specs = specs ++ &[_]KernelSpec{result};
+        }
+    }
+    return specs;
+}
+
 pub fn srcClean(comptime raw: []const u8) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
     return struct {
@@ -1463,9 +1499,7 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSou
         // COUNTED_NORM FC conversions (present on _rms): avoid stack-spilling `tx[PP][4]` (up to 1 KiB/thread)
         // by reading L1-hot `fin` in two register-only passes while keeping exact fma/rsqrt/mul order.
         s = try replaceOptAlloc(a, s, "constexpr uint NB = uint(ODIM) / 128u;\n    constexpr uint PAIRS = uint(ROWS) * NB;\n    constexpr uint PP = (PAIRS + SGS - 1u) / SGS;\n    static_assert(NB <= 32u, \"a row's block sums are one simdgroup's lanes\");\n    threadgroup float t_sums[uint(ROWS) * 32u];\n    threadgroup float t_inv[ROWS];", "const uint NB = uint(ODIM) / 128u;\n    const uint PAIRS = uint(ROWS) * NB;\n    const uint PP = (PAIRS + SGS - 1u) / SGS;\n    threadgroup float t_sums[uint(ROW_CAP) * 32u];\n    threadgroup float t_inv[ROW_CAP];");
-        s = try replaceOptAlloc(
-            a,
-            s,
+        s = try replaceOptAlloc(a, s,
             \\    for (uint i = lid; i < uint(ROWS) * 32u; i += SGS * 32u) t_sums[i] = 0.0f;
             \\    float tx[PP][4];
             \\    #pragma clang loop unroll(full)
@@ -1544,9 +1578,7 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSou
         // COUNTED_PAIR_FIN FC conversions (present on _pair): ROW_CAP <= 8 and SGS >= 4 => RPS <= 2,
         // so two scalar float4 registers replace dynamic array indexing on `gv[q]` with zero stack.
         s = try replaceOptAlloc(a, s, "constexpr uint RPS = (uint(ROWS) + SGS - 1u) / SGS;\n  float4 gv[RPS];", "const uint RPS = (uint(ROWS) + SGS - 1u) / SGS;\n  float4 gv0 = 0.0f, gv1 = 0.0f;");
-        s = try replaceOptAlloc(
-            a,
-            s,
+        s = try replaceOptAlloc(a, s,
             \\    #pragma clang loop unroll(full)
             \\    for (uint q = 0u; q < RPS; q++) {
             \\      const uint r = sg + q * SGS;

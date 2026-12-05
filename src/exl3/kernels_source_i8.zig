@@ -316,21 +316,21 @@ pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplac
             \\  const float x1 = float(x[xb + lane + 32u]);
             \\  const float x2 = float(x[xb + lane + 64u]);
             \\  const float x3 = float(x[xb + lane + 96u]);
-            ,
+        ,
             i8Load4Block("x_pre"),
         ),
         \\  yg[yb + lane] = half((s0 + s2) * sc);
         \\  yg[yb + lane + 32u] = half((s1 + s3) * sc);
         \\  yg[yb + lane + 64u] = half((s0 - s2) * sc);
         \\  yg[yb + lane + 96u] = half((s1 - s3) * sc);
-        ,
+    ,
         i8QuantBlock("yg", "yg_s", "g", "IDIM", "yb", "x_pre"),
     ),
     \\  yu[yb + lane] = half((s0 + s2) * sc);
     \\  yu[yb + lane + 32u] = half((s1 + s3) * sc);
     \\  yu[yb + lane + 64u] = half((s0 - s2) * sc);
     \\  yu[yb + lane + 96u] = half((s1 - s3) * sc);
-    ,
+,
     i8QuantBlock("yu", "yu_s", "u", "IDIM", "yb", "x_pre"),
 );
 
@@ -343,14 +343,14 @@ pub const PREPARE_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
         \\    float(x[xb + lane + 32u]) * sh.y,
         \\    float(x[xb + lane + 64u]) * sh.z,
         \\    float(x[xb + lane + 96u]) * sh.w);
-        ,
+    ,
         i8Load4Block("x_pre") ++ "\n  float4 v = float4(x0 * sh.x, x1 * sh.y, x2 * sh.z, x3 * sh.w);",
     ),
     \\  y[xb + lane] = half((s0 + s2) * sc);
     \\  y[xb + lane + 32u] = half((s1 + s3) * sc);
     \\  y[xb + lane + 64u] = half((s0 - s2) * sc);
     \\  y[xb + lane + 96u] = half((s1 - s3) * sc);
-    ,
+,
     i8QuantBlock("y", "scales", "o", "IDIM", "xb", "x_pre"),
 );
 
@@ -360,7 +360,7 @@ pub const MID_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
     \\  yd[xb + lane + 32u] = half((s1 + s3) * sc);
     \\  yd[xb + lane + 64u] = half((s0 - s2) * sc);
     \\  yd[xb + lane + 96u] = half((s1 - s3) * sc);
-    ,
+,
     i8QuantBlock("yd", "yd_s", "d", "ODIM", "xb", "false"),
 );
 
@@ -734,3 +734,14 @@ pub const ROWS_NAX_I8_SINGLE_SOURCE: [:0]const u8 =
     \\  }
     \\}
 ;
+
+pub fn denseColumns(comptime source: []const u8) [:0]const u8 {
+    return comptime src_f16.metalReplaceFound(
+        src_f16.metalReplaceFound(source, "(size_t)OT", "(size_t)OT_STRIDE"),
+        "wp = trellis_g + ",
+        "wp = trellis_g + (size_t)OT_LO * PACKED_W + ",
+    );
+}
+
+pub const DENSE_ROW32_I8_COLUMNS = denseColumns(DENSE_ROW32_I8_SOURCE);
+pub const DENSE_I8_COLUMNS = denseColumns(GEMM_NAX_I8_DENSE_SOURCE);

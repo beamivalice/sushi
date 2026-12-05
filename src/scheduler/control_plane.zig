@@ -143,11 +143,18 @@ pub const UnloadRequest = struct {
 
 /// Unified inference-thread control-plane command queued under `queue_mu`.
 /// Parameterized on `LoadReq` and `ClearReq` to preserve strict leaf acyclicity.
+pub const InferenceWork = struct {
+    ctx: *anyopaque,
+    run: *const fn (*anyopaque) void,
+    cancel: *const fn (*anyopaque) void,
+};
+
 pub fn AdminCmdFor(comptime LoadReq: type, comptime ClearReq: type) type {
     return union(enum) {
         load_model: *LoadReq,
         unload_model: *UnloadRequest,
         prefix_admin: *ClearReq,
+        inference_work: InferenceWork,
     };
 }
 
@@ -230,6 +237,7 @@ pub fn AdminQueueFor(comptime LoadReq: type, comptime ClearReq: type) type {
                 .load_model => |req| finishLoadShutdown(io, req),
                 .unload_model => |req| finishUnloadShutdown(io, req),
                 .prefix_admin => |req| finishClearShutdown(io, req),
+                .inference_work => |work| work.cancel(work.ctx),
             };
             self.items.clearRetainingCapacity();
         }
@@ -237,6 +245,10 @@ pub fn AdminQueueFor(comptime LoadReq: type, comptime ClearReq: type) type {
         /// Dispatches one popped `AdminCmd` to caller-provided inference-thread executors.
         pub fn runCommand(cmd: Cmd, handlers: Handlers) CommandResult {
             return switch (cmd) {
+                .inference_work => |work| blk: {
+                    work.run(work.ctx);
+                    break :blk .{};
+                },
                 .load_model => |req| .{
                     .worked = handlers.run_load(handlers.ctx, req),
                     .budget_changed = true,

@@ -62,6 +62,7 @@ pub var prefetch_predicted: u64 = 0;
 /// Read-only view of `Model` carried into router, MoE, Engram, and speculative settle operations so
 /// `dsv41_moe.zig` stays strictly below `dsv41_model.zig`.
 pub const MoeCtx = struct {
+    ablation: ?@import("../ablation.zig").Active = null,
     gpa: std.mem.Allocator,
     s: S,
     cfg: *const Config,
@@ -822,6 +823,11 @@ pub fn engramApply(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A
     if (ctx.tap) |t| try t.input(t.ctx, e.layer, .engram_in, wkv_in);
     const kv = try e.wkv.apply(sc, wkv_in);
     // One threadgroup a (row, copy) at any width: the op chain's f32 intermediates are ~670 MB each at 8192 rows.
+    if (ctx.ablation) |a| {
+        var sub = sc.child();
+        defer sub.deinit();
+        return sc.keep(sub.out(try gate(&sub, ctx.cfg, e.qk, x, kv, a)));
+    }
     if (ctx.fusedOn(sc)) return kernels.engramGate(sc, x, kv, e.qk, ctx.cfg.eps);
     return engramGateOps(sc, ctx.cfg, e.qk, x, kv);
 }
@@ -839,17 +845,22 @@ pub fn engramWrite(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A
 
 /// `engramApply` after `wkv`, as the op chain.
 pub fn engramGateOps(sc: *Scope, c: *const Config, qk: A, x: A, kv: A) !A {
+    return gate(sc, c, qk, x, kv, null);
+}
+
+fn gate(sc: *Scope, c: *const Config, qk: A, x: A, kv: A, active: ?@import("../ablation.zig").Active) !A {
     const L = dim(x, 0);
     const hc = c.hc_mult;
     const d = c.dim;
     const key_ = try sc.reshape(try sc.astype(try sc.slice(kv, -1, 0, hc * d), .float32), &.{ ci(L), ci(hc), ci(d) });
-    const value = try sc.astype(try sc.slice(kv, -1, hc * d, (hc + 1) * d), .float32);
+    const raw_value = try sc.astype(try sc.slice(kv, -1, hc * d, (hc + 1) * d), .float32);
+    const value = if (active) |a| try @import("dsv41_projection.zig").project(sc, raw_value, a) else raw_value;
     const hf = try sc.astype(x, .float32);
     const eps = try sc.f(c.eps);
     const rs_h = try sc.op1(mlx.mlx_rsqrt, try sc.add(try sc.mean(try sc.op1(mlx.mlx_square, hf), -1, false), eps));
     const rs_k = try sc.op1(mlx.mlx_rsqrt, try sc.add(try sc.mean(try sc.op1(mlx.mlx_square, key_), -1, false), eps));
     const dot = try sc.mul(try sc.mul(try sc.sum(try sc.mul(try sc.mul(hf, qk), key_), -1, false), try sc.mul(rs_h, rs_k)), try sc.f(1.0 / @sqrt(@as(f32, @floatFromInt(d)))));
     const mag = try sc.op1(mlx.mlx_sqrt, try sc.maximum(try sc.op1(mlx.mlx_abs, dot), try sc.f(1e-6)));
-    const gate = try sc.sigmoid(try sc.where(try sc.lt(dot, try sc.f(0)), try sc.op1(mlx.mlx_negative, mag), mag));
-    return sc.astype(try sc.add(hf, try sc.mul(try sc.expand(gate, -1), try sc.expand(value, 1))), mlx.mlx_array_dtype(x));
+    const gate_value = try sc.sigmoid(try sc.where(try sc.lt(dot, try sc.f(0)), try sc.op1(mlx.mlx_negative, mag), mag));
+    return sc.astype(try sc.add(hf, try sc.mul(try sc.expand(gate_value, -1), try sc.expand(value, 1))), mlx.mlx_array_dtype(x));
 }

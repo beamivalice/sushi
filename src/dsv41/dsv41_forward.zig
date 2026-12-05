@@ -45,6 +45,8 @@ const Pass = dsv41_model.Pass;
 const VisionRows = dsv41_model.VisionRows;
 
 /// One request in a joined forward: its own state, the ids it steps by, and whether LoopCD-Hidden applies to its rows.
+const projection = @import("dsv41_projection.zig");
+
 pub const Seg = struct { request: *Request, ids: []const u32, loop_cd: bool = true };
 
 /// Advances each request of `segs` by its `ids` (1 row for plain decode, or `1..ring_slack` rows for grouped DSpark
@@ -55,13 +57,19 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     const n = segs.len;
     const cap = m.servedJoinedRows();
     if (n == 0 or n > store_mod.max_joined_slots or n > cap) return error.Dsv41RowsWidth;
+    var variants: [store_mod.max_joined_slots]projection.Span = undefined;
+    const previous = projection.spans;
+    defer projection.spans = previous;
     var total_rows: usize = 0;
     for (segs, 0..) |sg, i| {
         if (sg.ids.len == 0 or sg.ids.len > cfg_mod.ring_slack) return error.Dsv41RowsWidth;
         total_rows += sg.ids.len;
         if (sg.request.state == null) return error.Dsv41NoLiveState;
+        variants[i] = .{ .active = sg.request.ablation, .rows = sg.ids.len };
+        sg.request.state.?.ablation = sg.request.ablation;
         for (segs[0..i]) |other| if (other.request == sg.request) return error.Dsv41RowsSameRequest;
     }
+    projection.spans = variants[0..n];
     if (total_rows == 0 or total_rows > cap) return error.Dsv41RowsWidth;
     const gpa = m.gpa;
     errdefer m.dropAhead();
@@ -261,7 +269,7 @@ fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_ro
 fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: usize, x: A) !?A {
     const ei = m.cfg.engram.layerAt(li) orelse return null;
     const e = &m.engrams[ei];
-    if (x.ctx == null or ps.len == 1 or e.wkv.stq == null or split_every_layer or
+    if (projection.any() or x.ctx == null or ps.len == 1 or e.wkv.stq == null or split_every_layer or
         m.tap != null or m.profile != null) return null;
 
     const cols = m.hash.?.cols();
@@ -313,7 +321,7 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
 
 /// Whether layer `li` of a joined forward queues its routed chain speculatively from the stream's cache map.
 fn specOnRows(m: *const Model, total_rows: usize, rollbacks: usize, li: usize) bool {
-    if (!m.route_spec or m.sync_layers or total_rows > exl3.kernels.DECODE_ROWS_MAX or moe_mod.specCapReached(rollbacks, m.route_spec_rebuilds, li)) return false;
+    if (projection.any() or !m.route_spec or m.sync_layers or total_rows > exl3.kernels.DECODE_ROWS_MAX or moe_mod.specCapReached(rollbacks, m.route_spec_rebuilds, li)) return false;
     if (m.trace != null or m.profile != null or m.tap != null) return false;
     const hk = switch (m.experts) {
         .resident => return false,
@@ -604,7 +612,7 @@ pub fn extendLazy(m: *Model, id: A, host: *[1]u32) !A {
     {
         var sc = m.scope();
         defer sc.deinit();
-        pass.x, pass.cpre = try dsv41_model.startStreams(&sc, m, try m.embed.rows(&sc, try sc.reshape(id, &.{1}), m.act), 1);
+        pass.x, pass.cpre = try dsv41_model.startStreams(&sc, m, try m.embed.rows(&sc, try sc.reshape(id, &.{1}), m.act), 1, st.ablation);
     }
     try dsv41_model.adoptInitialPassFixed(m, &pass);
     try dsv41_model.passLayer(m, &pass, 0);
@@ -734,6 +742,15 @@ pub fn draftMeasured(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter
     return draftPass(m, t1, heads_wanted, width, meter);
 }
 
+/// Broadcast the projected embedding into every hyper-connection copy before the first draft stage.
+pub fn draftStart(sc: *Scope, m: *const Model, emb: A, rows: usize, active: ?@import("../ablation.zig").Active) !A {
+    var start = sc.child();
+    defer start.deinit();
+    const tokens = try projection.write(&start, emb, active);
+    const x = try start.contiguous(try start.broadcast(try start.expand(tokens, 1), &.{ ci(rows), ci(m.cfg.hc_mult), ci(m.cfg.dim) }));
+    return sc.keep(start.out(x));
+}
+
 fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("../round_meter.zig").RoundMeter) !Draft {
     const gpa = m.gpa;
     const saved_profile = m.profile;
@@ -751,7 +768,7 @@ fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("
     var in: [cfg_mod.max_block]i32 = undefined;
     for (in[0..B], 0..) |*v, k| v.* = @intCast(if (k == 0) t1 else c.dspark.noise_id);
     const emb = try m.embed.rows(&sc, try sc.ints(in[0..B], &.{ci(B)}), m.act);
-    var x = try sc.contiguous(try sc.broadcast(try sc.expand(emb, 1), &.{ ci(B), ci(hc), ci(c.dim) }));
+    var x = try draftStart(&sc, m, emb, B, st.ablation);
     var pre = try sc.broadcast(try sc.astype(try sc.op2(mlx.mlx_equal, try sc.arange(0, hc), try sc.i(0)), .float32), &.{ ci(B), ci(hc) });
     var dummy = try Shared.init(gpa, 1);
     defer dummy.deinit(gpa);
@@ -865,6 +882,11 @@ pub fn draftBatch(
         rows_usize[i] = b;
         total_b += b;
     }
+    var variants: [store_mod.max_joined_slots]projection.Span = undefined;
+    for (reqs, widths, 0..) |r, width, i| variants[i] = .{ .active = r.ablation, .rows = width };
+    const previous = projection.spans;
+    projection.spans = variants[0..reqs.len];
+    defer projection.spans = previous;
     if (total_b == 0 or total_b > cap or total_b > JOINED_NARROW_ROWS) return error.Dsv41RowsWidth;
 
     const gpa = m.gpa;
@@ -899,7 +921,7 @@ pub fn draftBatch(
     }
     const pos_all = try sc.ints(pos_host[0..total_b], &.{ci(total_b)});
     const emb = try m.embed.rows(&sc, try sc.ints(in_ids[0..total_b], &.{ci(total_b)}), m.act);
-    var x = try sc.contiguous(try sc.broadcast(try sc.expand(emb, 1), &.{ ci(total_b), ci(hc), ci(c.dim) }));
+    var x = try draftStart(&sc, m, emb, total_b, null);
     var pre = try sc.broadcast(try sc.astype(try sc.op2(mlx.mlx_equal, try sc.arange(0, hc), try sc.i(0)), .float32), &.{ ci(total_b), ci(hc) });
     var dummy = try Shared.init(gpa, 1);
     defer dummy.deinit(gpa);

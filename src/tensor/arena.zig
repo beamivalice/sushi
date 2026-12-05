@@ -47,10 +47,10 @@ pub const Arena = struct {
     layout: plan_region.Layout,
     /// Per replica of the host ring, the last pass of the execution that filled it last.
     ring_seq: [ring_replicas]u64 = @splat(0),
-    /// Per replica of the host ring, the highest RDMA sequence submitted during the execution that filled it last.
-    ring_rdma_seq: [ring_replicas]u64 = @splat(0),
-    /// Highest unwaited RDMA source sequence from a previous execution's scratch before `region.split` reset.
-    scratch_rdma_seq: u64 = 0,
+    rdma: storage.RdmaFences(struct {
+        ring: [ring_replicas]u64 = @splat(0),
+        scratch: u64 = 0,
+    }) = .{},
     /// Active host-ring replica and persistent bump cursor across narrow executions.
     host_replica: u32 = 0,
     host_top: u64 = 0,
@@ -161,7 +161,7 @@ pub const GuardCheck = struct {
         // so a place whose last tenant ran in the open pass goes unpoisoned. A mark at level 0 names no dispatch at all.
         const ran = after >> 32 < sched.seq or @as(u32, @truncate(after)) == 0;
         if (ran and sched.flying.items.len > 0) try sched.waitFor(sched.seq - 1, env);
-        const pending_rdma = @max(sched.rdma.rdma_pending_src_rdma_seq, ar.scratch_rdma_seq);
+        const pending_rdma = @max(sched.rdma.rdma_pending_src_rdma_seq, ar.rdma.get().scratch);
         if (ran and pending_rdma > 0) if (env.rdma_cfg) |rs| try rs.wait_fn(rs.ctx, pending_rdma);
         var i: usize = 0;
         while (i < self.guards.items.len) {
@@ -241,13 +241,6 @@ pub const Manager = struct {
         self.wide_arena_total.store(self.wide_arena_bytes, .monotonic);
         self.narrow_arena_total.store(self.narrow_arena_bytes, .monotonic);
         self.arena_total.store(self.wide_arena_bytes + self.narrow_arena_bytes, .monotonic);
-    }
-
-    pub fn resetRdmaSeqs(self: *Manager) void {
-        if (self.arena) |*ar| {
-            ar.ring_rdma_seq = @splat(0);
-            ar.scratch_rdma_seq = 0;
-        }
     }
 
     pub fn arenaTotal(self: *const Manager) u64 {
@@ -556,8 +549,9 @@ pub const Manager = struct {
         self.region.begin = sched.markNow();
         self.region.host_replicas_used = 0;
         ar.executions += 1;
-        if (ar.scratch_rdma_seq > sched.rdma.gpu_waited_rdma) {
-            sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, ar.scratch_rdma_seq);
+        const marks = ar.rdma.get();
+        if (marks.scratch > sched.rdma.gpu_waited_rdma) {
+            sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, marks.scratch);
         }
         if (sched.rdma.rdma_pending_src_rdma_seq > sched.rdma.gpu_waited_rdma) {
             sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, sched.rdma.rdma_pending_src_rdma_seq);
@@ -566,7 +560,7 @@ pub const Manager = struct {
             if (kind == .wide) {
                 ar.host_replica = (ar.host_replica + 1) % ar.layout.replicas;
                 ar.host_top = 0;
-            } else if (ar.ring_seq[ar.host_replica] <= sched.done and (ar.ring_rdma_seq[ar.host_replica] == 0 or rdma_cfg == null or ar.ring_rdma_seq[ar.host_replica] <= RdmaState.doneCached(rdma_cfg))) {
+            } else if (ar.ring_seq[ar.host_replica] <= sched.done and (marks.ring[ar.host_replica] == 0 or rdma_cfg == null or marks.ring[ar.host_replica] <= RdmaState.doneCached(rdma_cfg))) {
                 ar.host_top = 0;
             }
         }
@@ -621,17 +615,18 @@ pub const Manager = struct {
             env.stats.wide_high = @max(env.stats.wide_high, high);
             env.stats.wide_last_high = high;
         }
+        const marks = ar.rdma.update();
         if (self.region.host_replicas_used != 0) {
             const end_seq = if (sched.pass != null) sched.seq else sched.seq - 1;
             for (0..ar.layout.replicas) |rep| {
                 if ((self.region.host_replicas_used & (@as(u8, 1) << @intCast(rep))) != 0) {
                     ar.ring_seq[rep] = @max(ar.ring_seq[rep], end_seq);
-                    ar.ring_rdma_seq[rep] = @max(ar.ring_rdma_seq[rep], sched.rdma.rdma_seq_submitted);
+                    marks.ring[rep] = @max(marks.ring[rep], sched.rdma.rdma_seq_submitted);
                 }
             }
         }
         if (sched.rdma.rdma_pending_src_rdma_seq > sched.rdma.gpu_waited_rdma) {
-            ar.scratch_rdma_seq = @max(ar.scratch_rdma_seq, sched.rdma.rdma_pending_src_rdma_seq);
+            marks.scratch = @max(marks.scratch, sched.rdma.rdma_pending_src_rdma_seq);
         }
         for (ar.live.items) |store| store.escaped = true;
         ar.escaped += @intCast(ar.live.items.len);
@@ -668,7 +663,8 @@ pub const Manager = struct {
                 const cur_rep = ar.host_replica;
                 if ((self.region.host_replicas_used & (@as(u8, 1) << @intCast(cur_rep))) != 0) {
                     ar.ring_seq[cur_rep] = @max(ar.ring_seq[cur_rep], if (sched.pass != null) sched.seq else sched.seq - 1);
-                    ar.ring_rdma_seq[cur_rep] = @max(ar.ring_rdma_seq[cur_rep], sched.rdma.rdma_seq_submitted);
+                    const marks = ar.rdma.update();
+                    marks.ring[cur_rep] = @max(marks.ring[cur_rep], sched.rdma.rdma_seq_submitted);
                 }
                 const next_rep: u32 = (cur_rep + 1) % ar.layout.replicas;
                 const next_base = next_rep * ar.layout.h;
@@ -685,14 +681,14 @@ pub const Manager = struct {
                 }
                 const seq = ar.ring_seq[next_rep];
                 if (seq > sched.done) try sched.waitFor(seq, env);
-                const rseq = ar.ring_rdma_seq[next_rep];
+                const rseq = ar.rdma.get().ring[next_rep];
                 if (rseq > 0) if (env.rdma_cfg) |rs| try rs.wait_fn(rs.ctx, rseq);
                 ar.host_replica = next_rep;
                 ar.host_top = next_top;
             } else if (ar.host_top == 0 and (self.region.host_replicas_used & (@as(u8, 1) << @intCast(ar.host_replica))) == 0) {
                 const seq = ar.ring_seq[ar.host_replica];
                 if (seq > sched.done) try sched.waitFor(seq, env);
-                const rseq = ar.ring_rdma_seq[ar.host_replica];
+                const rseq = ar.rdma.get().ring[ar.host_replica];
                 if (rseq > 0) if (env.rdma_cfg) |rs| try rs.wait_fn(rs.ctx, rseq);
             }
             at = ar.host_replica * ar.layout.h + ar.host_top;
@@ -743,8 +739,9 @@ pub const Manager = struct {
             env.stats.arena_floors += 1;
         }
         if (!for_host) {
-            if (ar.scratch_rdma_seq > sched.rdma.gpu_waited_rdma) {
-                sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, ar.scratch_rdma_seq);
+            const scratch_rdma = ar.rdma.get().scratch;
+            if (scratch_rdma > sched.rdma.gpu_waited_rdma) {
+                sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, scratch_rdma);
             }
             if (gap_mark > 0 and (gap_mark >> 32) <= sched.rdma.rdma_pending_src_seq and sched.rdma.rdma_pending_src_rdma_seq > sched.rdma.gpu_waited_rdma) {
                 sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, sched.rdma.rdma_pending_src_rdma_seq);

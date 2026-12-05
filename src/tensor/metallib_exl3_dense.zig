@@ -274,7 +274,43 @@ const rows_cnt_pair_ins = [_]InputSlot{
     common.inSlot("svh2", common.fix(.float16)),
 };
 
-pub const rows_simd_specs = [_]KernelSpec{
+fn columnRowsSpec(comptime original: KernelSpec, comptime suffix: []const u8) KernelSpec {
+    const cut = original.name.len - suffix.len;
+    var s = original;
+    s.name = original.name[0..cut] ++ "_columns" ++ suffix;
+    s.params = original.params ++ &[_]custom.ParamSpec{ common.fcInt("OT_STRIDE"), common.fcInt("OT_LO") };
+    s.source_fn = custom.codegenFn(struct {
+        fn source(a: std.mem.Allocator, arg: usize) ![]const u8 {
+            const body = try original.source_fn.?(a, arg);
+            return common.replaceOnceAlloc(a, body, "const uint OT = uint(ODIM) / TILE;", project_rows.COLUMN_ADDRESS);
+        }
+    }.source);
+    return s;
+}
+
+fn columnRowsSpecs(comptime list: []const KernelSpec, comptime base: []const u8) [4]KernelSpec {
+    var result: [4]KernelSpec = undefined;
+    var n = 0;
+    for (list) |s| {
+        if (std.mem.eql(u8, s.name, base ++ "_scalar") or std.mem.eql(u8, s.name, base ++ "_thru_scalar")) {
+            result[n] = columnRowsSpec(s, "_scalar");
+            if (std.mem.eql(u8, s.name, base ++ "_thru_scalar")) {
+                n += 1;
+                result[n] = result[n - 1];
+                result[n].name = base ++ "_thru_columns_pair1";
+                result[n].source_arg = if (s.nax) common.hdr_pair1_rows_nax else common.hdr_pair1_rows_simd;
+            }
+        } else if (std.mem.eql(u8, s.name, base ++ "_pair1")) {
+            result[n] = columnRowsSpec(s, "_pair1");
+        } else continue;
+        n += 1;
+    }
+    if (n != result.len) @compileError("missing EXL3 projection kernel");
+    return result;
+}
+
+pub const rows_simd_specs = rows_simd_base ++ columnRowsSpecs(&rows_simd_base, "sushi_exl3_rows");
+const rows_simd_base = [_]KernelSpec{
     .{
         .name = "sushi_exl3_rows_scalar",
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
@@ -633,6 +669,14 @@ pub const rows_simd_specs = [_]KernelSpec{
 };
 
 const dense_nax_p = common.nhwParams(&.{ common.fcInt("IDIM"), common.fcInt("ODIM") });
+const dense_columns_p = dense_nax_p ++ [_]custom.ParamSpec{ common.fcInt("OT_STRIDE"), common.fcInt("OT_LO") };
+
+fn denseColumnsFit(args: []const custom.RuntimeTarg) bool {
+    const out = common.findIntTarg(args, "ODIM") orelse return false;
+    const stride = common.findIntTarg(args, "OT_STRIDE") orelse return false;
+    const lo = common.findIntTarg(args, "OT_LO") orelse return false;
+    return out > 0 and @rem(out, 32) == 0 and stride >= @divExact(out, 16) and lo >= 0 and lo <= stride - @divExact(out, 16);
+}
 
 const gemm_i8_ins = [_]InputSlot{
     common.inSlot("x", common.fix(.int8)),
@@ -666,15 +710,29 @@ const dense_row32_i8_p = [_]custom.ParamSpec{
     common.fcInt("INV_SW_H"),
 };
 
-pub const gemm_nax_specs =
+fn residentGemmSpecs(comptime i8_act: bool, comptime pm: bool) [2]KernelSpec {
+    const name = "sushi_exl3_resident_gemm" ++ (if (i8_act) "_i8" else "") ++ (if (pm) "_pm" else "");
+    const raw = if (i8_act)
+        (if (pm) src_i8.GEMM_NAX_I8_TM_SOURCE else src_i8.GEMM_NAX_I8_SOURCE)
+    else
+        (if (pm) src_f16.GEMM_NAX_TM_SOURCE else src_f16.GEMM_NAX_SOURCE);
+    const params = (if (i8_act) gemm_sorted_i8_p else common.gemm_sorted_p) ++
+        [_]custom.ParamSpec{ common.fcInt("IT_STRIDE"), common.fcInt("OT_STRIDE"), common.fcInt("IT_LO"), common.fcInt("OT_LO") };
+    return common.pairCodecSpecs(name, true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_f16.residentGemm(raw, pm)), if (i8_act) &gemm_i8_ins else &common.gemm_ins, &common.gemm_outs, &params);
+}
+
+pub const gemm_nax_specs = residentGemmSpecs(false, false) ++ residentGemmSpecs(false, true) ++ residentGemmSpecs(true, false) ++ residentGemmSpecs(true, true) ++
     common.pairCodecSpecs("sushi_exl3_k4_gemm_nax", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_f16.GEMM_NAX_SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p) ++
     common.pairCodecSpecs("sushi_exl3_k4_gemm_nax_tm", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_f16.GEMM_NAX_TM_SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p) ++
     common.pairCodecSpecs("sushi_exl3_k4_gemm_nax_i8", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_i8.GEMM_NAX_I8_SOURCE), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_p) ++
     common.pairCodecSpecs("sushi_exl3_k4_gemm_nax_i8_tm", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_i8.GEMM_NAX_I8_TM_SOURCE), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_p) ++
     common.pairCodecSpecs("sushi_exl3_dense_nax_i8", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_i8.GEMM_NAX_I8_DENSE_SOURCE), &.{ common.inSlot("x", common.fix(.int8)), common.inSlot("xs", common.fix(.float32)), common.inSlot("trellis", common.fix(.uint16)) }, &common.gemm_outs, &dense_nax_i8_p) ++
+    common.pairCodecSpecs("sushi_exl3_dense_nax_i8_columns", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_i8.DENSE_I8_COLUMNS), &.{ common.inSlot("x", common.fix(.int8)), common.inSlot("xs", common.fix(.float32)), common.inSlot("trellis", common.fix(.uint16)) }, &common.gemm_outs, &(dense_nax_i8_p ++ [_]custom.ParamSpec{ common.fcInt("OT_STRIDE"), common.fcInt("OT_LO") })) ++
     common.pairCodecSpecs("sushi_exl3_dense_row32_i8", true, common.hdr_scalar_rows_nax, common.hdr_pair1_rows_nax, common.srcSingleClean(src_i8.DENSE_ROW32_I8_SOURCE), &dense_row32_i8_ins, &.{common.outSlot("y", common.par("Y"))}, &dense_row32_i8_p) ++
+    common.pairCodecSpecs("sushi_exl3_dense_row32_i8_columns", true, common.hdr_scalar_rows_nax, common.hdr_pair1_rows_nax, common.srcSingleClean(src_i8.DENSE_ROW32_I8_COLUMNS), &dense_row32_i8_ins, &.{common.outSlot("y", common.par("Y"))}, &(dense_row32_i8_p ++ [_]custom.ParamSpec{ common.fcInt("OT_STRIDE"), common.fcInt("OT_LO") })) ++
     common.pairCodecSpecs("sushi_exl3_k4_gemm_nax_ref", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_f16.GEMM_NAX_REFERENCE_SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p) ++
     common.pairCodecSpecs("sushi_exl3_trunk_dense_nax", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(trunk_gemm.DENSE_SOURCE), &.{common.inSlot("trellis", common.fix(.uint16))}, &.{common.outSlot("y", common.fix(.float16))}, &dense_nax_p) ++
+    common.pairCodecSpecsFiltered("sushi_exl3_trunk_columns_nax", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(trunk_gemm.DENSE_COLUMNS_SOURCE), &.{common.inSlot("trellis", common.fix(.uint16))}, &.{common.outSlot("y", common.fix(.float16))}, &dense_columns_p, denseColumnsFit) ++
     common.pairCodecSpecs("sushi_prefill_grid_transpose", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(prefill_grid.SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p);
 
 fn rowsNaxFilter(vals: []const CtVal) bool {
@@ -752,7 +810,8 @@ fn rowsNaxCountedXFilter(vals: []const CtVal) bool {
     return rowsNaxCountedFilter(vals);
 }
 
-pub const rows_nax_specs = [_]KernelSpec{
+pub const rows_nax_specs = rows_nax_base ++ columnRowsSpecs(&rows_nax_base, "sushi_exl3_rows_nax");
+const rows_nax_base = [_]KernelSpec{
     .{
         .name = "sushi_exl3_rows_nax_scalar",
         .nax = true,

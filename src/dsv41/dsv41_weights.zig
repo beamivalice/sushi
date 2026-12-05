@@ -123,6 +123,7 @@ pub const Stq = struct {
     geo: ?*const exl3.linear.Geo = null,
 
     pub fn outDim(self: Stq) usize {
+        if (self.p.columns) |tiles| return @as(usize, @intCast(tiles.ot)) * 16;
         return dim(self.p.trellis, 2) * 16;
     }
 
@@ -342,6 +343,7 @@ pub fn sharedFused(sc: *Scope, sl: SharedLayer, h: A) !?A {
     const ly = sl.ly;
     if (sharedLora(ly)) return null;
     const q = [3]Stq{ ly.shared[0].stq orelse return null, ly.shared[1].stq orelse return null, ly.shared[2].stq orelse return null };
+    if (q[0].p.columns != null) return null;
     const r: c_int = @intCast(rows);
     const zero_ids: [exl3.kernels.DECODE_ROWS_MAX]i32 = @splat(0);
     const unit: [exl3.kernels.DECODE_ROWS_MAX]f32 = @splat(1);
@@ -496,6 +498,7 @@ pub const Experts = union(enum) {
 
     pub const Hook = struct {
         ctx: *anyopaque,
+        resident_views: ?ResidentViews = null,
         /// The routed sum (f32 `[L, dim]`) of normed `x` over router picks `idx` (`[L, k]`) weighted `wts`, plus `shared`
         /// (the shared expert's `[L, dim]`) added in f32 when given. `logits` are the router's (`Routes.logits`).
         /// `local` (none when the router made none): the picks' slots in a resident layer's bank, which `slot_map` gave it.
@@ -532,6 +535,15 @@ pub const Experts = union(enum) {
         prefetch_penalty: ?*const fn (ctx: *anyopaque, layer: usize, out: []f32) bool = null,
         /// Fixes GPU cache maps in place at load before dry plan recording.
         fix_spec: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+    };
+
+    pub const ResidentViews = struct {
+        /// The immutable TP1 bank, also while another mode is active.
+        full_bank: *const fn (*anyopaque, usize) anyerror!*const exl3.Ragged,
+        pin: ?*const fn (*anyopaque) void = null,
+        warm: *const fn (*anyopaque, *const anyopaque) anyerror!void,
+        /// Borrows one descriptor per layer until the next bind. Null selects TP1.
+        bind: *const fn (*anyopaque, ?[]const exl3.Ragged) anyerror!void,
     };
 
     pub const Spec = struct {
@@ -724,6 +736,7 @@ pub const Opts = struct {
     on_engine: bool = false,
     /// Optional load-time tensor parallel slicing plan (zero MLX distributed).
     tp_plan: ?tp.SlicePlan = null,
+    adaptive_tp: bool = false,
 };
 
 pub const Want = enum { last, all };

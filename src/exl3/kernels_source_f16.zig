@@ -810,6 +810,20 @@ pub const GEMM_NAX_TM_SOURCE: [:0]const u8 = metalReplaceFound(
     "wp += 2u * PACKED_W;",
 );
 
+/// Local activation tiles keep their original MMA order. Physical pitches
+/// and the origin are measured in tiles of the resident expert's projection.
+pub fn residentGemm(comptime source: []const u8, comptime pair_major: bool) [:0]const u8 {
+    const origin = if (pair_major)
+        "(size_t)(OT_LO / 2) * IT_STRIDE * 2u + (size_t)IT_LO * 2u"
+    else
+        "(size_t)IT_LO * OT_STRIDE + size_t(OT_LO)";
+    const located = comptime metalReplaceFound(source, "((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW", "((size_t)eid * IT_STRIDE * OT_STRIDE + " ++ origin ++ ") * PACKED_HW");
+    return if (pair_major)
+        metalReplaceFound(located, "(size_t)IT * 2u", "(size_t)IT_STRIDE * 2u")
+    else
+        metalReplaceFound(located, "(size_t)OT", "(size_t)OT_STRIDE");
+}
+
 pub const GEMM_SIMDMAT_TM_SOURCE: [:0]const u8 = metalReplaceFound(
     metalReplaceFound(GEMM_SIMDMAT_SOURCE, "(size_t)N) + (col0 / TILE) * PACKED_W;", "(size_t)N) + (col0 / (2u * TILE)) * (size_t)IT * 2u * PACKED_W;"),
     "tiles + (size_t)tk * (size_t)OT * (size_t)PACKED_W;",
@@ -1493,4 +1507,8 @@ pub const POST_SILU_CLAMP_BIAS: c_int = 256;
 
 pub fn encodeClampLimit(limit: c_int) c_int {
     return if (limit < 0) POST_SILU_CLAMP_BIAS + @as(c_int, @intCast(@abs(limit))) else limit;
+}
+
+pub fn residentMid(comptime source: []const u8) [:0]const u8 {
+    return metalReplaceFound(source, "(size_t)eid * (size_t)(ODIM) + base", "(size_t)eid * (size_t)OT_STRIDE + OT_LO + base");
 }
