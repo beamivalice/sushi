@@ -316,7 +316,7 @@ fn textSignature() u64 {
         w.update(v.get());
         w.update(l.get());
     }
-    w.update(std.mem.asBytes(&.{ @intFromEnum(shown.pill_tone), @intFromBool(shown.show_stats), @intFromBool(shown.line1_link) }));
+    w.update(std.mem.asBytes(&.{ @backingInt(shown.pill_tone), @intFromBool(shown.show_stats), @intFromBool(shown.line1_link) }));
     return w.final();
 }
 
@@ -435,4 +435,13 @@ pub fn readoutValueFont() id {
 /// The attributes of the button title that reserves the readout's width: the value font, drawn clear.
 pub fn readoutSpacerAttributes() id {
     return attrs(readoutValueFont(), color("clearColor"), clip, align_left);
+}
+
+/// Text attributes for the stacked menu-bar readout's caption and value lines (dynamic `labelColor`).
+pub fn readoutCaptionAttributes() id {
+    return attrs(readoutCaptionFont(), color("labelColor"), clip, align_left);
+}
+
+pub fn readoutValueAttributes() id {
+    return attrs(readoutValueFont(), color("labelColor"), clip, align_left);
 }

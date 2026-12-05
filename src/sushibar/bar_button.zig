@@ -52,13 +52,23 @@ var shown_badge: ?bool = null;
 var update_dot: objc.id = null;
 var shown_update_dot: ?bool = null;
 
-var readout_caption: objc.id = null;
-var readout_value: objc.id = null;
+const ReadoutSlot = struct {
+    view: objc.id = null,
+    caption: Str(16) = .{},
+    value: Str(16) = .{},
+    cap_h: f64 = 0,
+    val_h: f64 = 0,
+};
+
+var readout_view_cls: objc.id = null;
+var readout_view: objc.id = null;
 var readout_fixed_w: f64 = 44.0;
+var live_readout: ReadoutSlot = .{};
+var preview_readouts: [32]ReadoutSlot = @splat(.{});
+var preview_readout_next: usize = 0;
 var shown_readout: [2 * logic.readout_max + 8]u8 = undefined;
 var shown_readout_len: usize = std.math.maxInt(usize);
 var shown_readout_visible: ?bool = null;
-var shown_caption: Str(16) = .{};
 
 var shown_tooltip: Str(200) = .{};
 var shown_tooltip_set = false;
@@ -72,11 +82,12 @@ pub fn shownBadge() bool {
 }
 
 pub fn loadIcons() void {
+    if (outline_icon != null) return;
     outline_icon = objc.loadSvg(@embedFile("icon-offline.svg"), true, icon_w, icon_h);
     blank_icon = objc.makeBlankImage(icon_w, icon_h);
-    static_reps[@intFromEnum(logic.Icon.empty)] = objc.rasterizeSvgRep(@embedFile("icon-empty.svg"), icon_w, icon_h);
-    static_reps[@intFromEnum(logic.Icon.loading)] = objc.rasterizeSvgRep(@embedFile("icon-loading.svg"), icon_w, icon_h);
-    static_reps[@intFromEnum(logic.Icon.ready)] = objc.rasterizeSvgRep(@embedFile("icon-online.svg"), icon_w, icon_h);
+    static_reps[@backingInt(logic.Icon.empty)] = objc.rasterizeSvgRep(@embedFile("icon-empty.svg"), icon_w, icon_h);
+    static_reps[@backingInt(logic.Icon.loading)] = objc.rasterizeSvgRep(@embedFile("icon-loading.svg"), icon_w, icon_h);
+    static_reps[@backingInt(logic.Icon.ready)] = objc.rasterizeSvgRep(@embedFile("icon-online.svg"), icon_w, icon_h);
 }
 
 fn ensureLoadingReps() void {
@@ -114,7 +125,7 @@ pub fn previewImage(icon: logic.Icon, reading: ?usize, dim: bool) PreviewImage {
     if (reading) |step| return .{ .img = objc.imageFromRep(ensureReadingRep(step), icon_w, icon_h), .owned = true };
     if (dim) return .{ .img = objc.imageFromRep(ensureGeneratingDimRep(), icon_w, icon_h), .owned = true };
     if (icon == .outline) return .{ .img = outline_icon, .owned = false };
-    return .{ .img = objc.imageFromRep(static_reps[@intFromEnum(icon)], icon_w, icon_h), .owned = true };
+    return .{ .img = objc.imageFromRep(static_reps[@backingInt(icon)], icon_w, icon_h), .owned = true };
 }
 
 fn makeIconView(button: objc.id) void {
@@ -182,7 +193,7 @@ pub fn syncAnimation() void {
         },
         .blink => {
             const cgs = [_]objc.id{
-                objc.repCgImage(static_reps[@intFromEnum(logic.Icon.ready)]),
+                objc.repCgImage(static_reps[@backingInt(logic.Icon.ready)]),
                 objc.repCgImage(ensureGeneratingDimRep()),
             };
             objc.startContentsAnimation(icon_layer, "iconAnim", &cgs, 2.0 * logic.generating_blink_s);
@@ -214,7 +225,7 @@ pub fn showIcon(button: objc.id, icon: logic.Icon) void {
         return;
     }
     ensureBlankButtonImage(button);
-    objc.msg(void, icon_layer, "setContents:", .{objc.repCgImage(static_reps[@intFromEnum(icon)])});
+    objc.msg(void, icon_layer, "setContents:", .{objc.repCgImage(static_reps[@backingInt(icon)])});
     objc.msg(void, icon_view, "setHidden:", .{false});
     placeIconView(button);
     syncAnimation();
@@ -276,68 +287,131 @@ pub fn showUpdateDot(button: objc.id, on: bool) void {
     objc.msg(void, update_dot, "setHidden:", .{!on});
 }
 
-fn readoutLabel(f: objc.id) objc.id {
-    const l = objc.msg(objc.id, objc.class("NSTextField"), "labelWithString:", .{objc.nsString("")});
-    objc.msg(void, l, "setFont:", .{f});
-    objc.msg(void, l, "setTextColor:", .{objc.color("labelColor")});
-    return l;
+const ReadoutMetrics = struct { cap_h: f64, val_h: f64, fixed_w: f64 };
+const readout_pad_x: f64 = 2.0;
+const view_height_sizable: usize = 1 << 4;
+
+const ObjcSuper = extern struct { receiver: objc.id, super_class: objc.id };
+extern fn objc_msgSendSuper(super: *ObjcSuper, sel: objc.SEL) void;
+
+fn clearReadoutSlot(view: objc.id) void {
+    if (view == null) return;
+    if (live_readout.view == view) live_readout.view = null;
+    if (readout_view == view) readout_view = null;
+    for (&preview_readouts) |*slot| if (slot.view == view) {
+        slot.view = null;
+    };
 }
 
-const ReadoutLabels = struct { caption: objc.id, value: objc.id, fixed_w: f64 };
-
-fn createReadoutLabels(button: objc.id) ReadoutLabels {
-    const cap = readoutLabel(header_view.readoutCaptionFont());
-    const val = readoutLabel(header_view.readoutValueFont());
-    objc.msg(void, cap, "setStringValue:", .{objc.nsString("TOK/S")});
-    objc.msg(void, val, "setStringValue:", .{objc.nsString("00000")});
-    objc.msg(void, cap, "sizeToFit", .{});
-    objc.msg(void, val, "sizeToFit", .{});
-    const cf = objc.msg(objc.NSRect, cap, "frame", .{});
-    const vf = objc.msg(objc.NSRect, val, "frame", .{});
-    const fixed_w = @max(44.0, @max(cf.w, vf.w) + 4.0);
-    objc.msg(void, cap, "setFrameSize:", .{objc.NSSize{ .width = fixed_w, .height = cf.h }});
-    objc.msg(void, val, "setFrameSize:", .{objc.NSSize{ .width = fixed_w, .height = vf.h }});
-    objc.msg(void, cap, "setStringValue:", .{objc.nsString("")});
-    objc.msg(void, val, "setStringValue:", .{objc.nsString("")});
-    objc.msg(void, cap, "setHidden:", .{true});
-    objc.msg(void, val, "setHidden:", .{true});
-    objc.msg(void, button, "addSubview:", .{cap});
-    objc.msg(void, button, "addSubview:", .{val});
-    return .{ .caption = cap, .value = val, .fixed_w = fixed_w };
+fn slotForReadoutView(view: objc.id) ?*ReadoutSlot {
+    if (view == null) return null;
+    if (live_readout.view == view) return &live_readout;
+    for (&preview_readouts) |*slot| if (slot.view == view) return slot;
+    return null;
 }
 
-/// The stacked readout right of the icon: two fixed-width labels sized once from prototype strings over a clear
-/// title spacer, shown only while there is a readout.
+fn readoutDrawRect(self: objc.id, _: objc.SEL, _: objc.NSRect) callconv(.c) void {
+    const slot = slotForReadoutView(self) orelse return;
+    if (slot.caption.len == 0) return;
+    const bounds = objc.msg(objc.NSRect, self, "bounds", .{});
+    const bottom = (bounds.h - (slot.val_h + slot.cap_h - readout_overlap)) / 2.0 - 0.5;
+    const w = @max(0.0, bounds.w - readout_pad_x);
+    if (slot.value.len > 0) {
+        objc.msg(void, objc.nsText(slot.value.get()), "drawInRect:withAttributes:", .{
+            objc.NSRect{ .x = readout_pad_x, .y = bottom, .w = w, .h = slot.val_h },
+            header_view.readoutValueAttributes(),
+        });
+    }
+    objc.msg(void, objc.nsText(slot.caption.get()), "drawInRect:withAttributes:", .{
+        objc.NSRect{ .x = readout_pad_x, .y = bottom + slot.val_h - readout_overlap, .w = w, .h = slot.cap_h },
+        header_view.readoutCaptionAttributes(),
+    });
+}
+
+fn readoutHitTest(_: objc.id, _: objc.SEL, _: objc.NSPoint) callconv(.c) objc.id {
+    return null;
+}
+
+fn readoutDealloc(self: objc.id, sel_: objc.SEL) callconv(.c) void {
+    clearReadoutSlot(self);
+    var sup: ObjcSuper = .{ .receiver = self, .super_class = objc.class("NSView") };
+    objc_msgSendSuper(&sup, sel_);
+}
+
+fn ensureReadoutViewClass() objc.id {
+    if (readout_view_cls == null) {
+        // Plain NSView subclass instead of NSTextField: on macOS 27 with multi-monitor NSStatusItem replicants,
+        // any NSTextField subview inside NSStatusBarButton (even hidden) triggers an infinite
+        // -[NSStatusItem _updateReplicants] <-> NSDisplayCycleFlush Auto Layout feedback loop (~30% CPU).
+        readout_view_cls = objc.classDyn("SushiBarReadoutView") orelse objc.defineSubclass("NSView", "SushiBarReadoutView", &.{
+            .{ .selector = "drawRect:", .imp = @ptrCast(&readoutDrawRect), .types = "v@:{CGRect={CGPoint=dd}{CGSize=dd}}" },
+            .{ .selector = "hitTest:", .imp = @ptrCast(&readoutHitTest), .types = "@@:{CGPoint=dd}" },
+            .{ .selector = "dealloc", .imp = @ptrCast(&readoutDealloc), .types = "v@:" },
+        });
+    }
+    return readout_view_cls;
+}
+
+fn measureReadoutMetrics() ReadoutMetrics {
+    const cap_sz = objc.msg(objc.NSSize, objc.nsString("TOK/S"), "sizeWithAttributes:", .{header_view.readoutCaptionAttributes()});
+    const val_sz = objc.msg(objc.NSSize, objc.nsString("00000"), "sizeWithAttributes:", .{header_view.readoutValueAttributes()});
+    const cap_h = @ceil(cap_sz.height);
+    const val_h = @ceil(val_sz.height);
+    const fixed_w = @max(44.0, @max(@ceil(cap_sz.width), @ceil(val_sz.width)) + 2.0 * readout_pad_x);
+    return .{ .cap_h = cap_h, .val_h = val_h, .fixed_w = fixed_w };
+}
+
+const ReadoutView = struct { view: objc.id, fixed_w: f64 };
+
+fn createReadoutView(button: objc.id, slot: *ReadoutSlot) ReadoutView {
+    if (button == null) {
+        slot.* = .{};
+        return .{ .view = null, .fixed_w = 44.0 };
+    }
+    const m = measureReadoutMetrics();
+    const v = objc.msg(
+        objc.id,
+        objc.msg(objc.id, ensureReadoutViewClass(), "alloc", .{}),
+        "initWithFrame:",
+        .{objc.NSRect{ .x = 0, .y = 0, .w = m.fixed_w, .h = 22 }},
+    );
+    clearReadoutSlot(v);
+    slot.* = .{ .view = v, .cap_h = m.cap_h, .val_h = m.val_h };
+    objc.msg(void, v, "setAutoresizingMask:", .{view_height_sizable});
+    objc.msg(void, v, "setHidden:", .{true});
+    objc.msg(void, button, "addSubview:", .{v});
+    objc.release(v);
+    return .{ .view = v, .fixed_w = m.fixed_w };
+}
+
+/// The stacked readout right of the icon: one lightweight custom NSView sized once from prototype strings over a
+/// clear title spacer, shown only while there is a readout.
 fn makeReadout(button: objc.id) void {
-    const labels = createReadoutLabels(button);
-    readout_caption = labels.caption;
-    readout_value = labels.value;
-    readout_fixed_w = labels.fixed_w;
+    const created = createReadoutView(button, &live_readout);
+    readout_view = created.view;
+    readout_fixed_w = created.fixed_w;
     shown_readout_len = std.math.maxInt(usize);
     shown_readout_visible = null;
-    shown_caption = .{};
 }
 
-/// The two lines stacked in the title's room, the pair centred on the bar's height a half point low.
-fn placeReadoutViews(button: objc.id, cap: objc.id, val: objc.id) void {
+/// Positions the stacked readout view in the title's room spanning the full button height so `drawRect:` centres
+/// the pair identically regardless of whether the parent button is flipped.
+fn placeReadoutView(button: objc.id, view: objc.id, fixed_w: f64) void {
+    if (button == null or view == null) return;
     const bounds = objc.msg(objc.NSRect, button, "bounds", .{});
+    if (bounds.w <= 0 or bounds.h <= 0) return;
     const t = objc.msg(objc.NSRect, objc.msg(objc.id, button, "cell", .{}), "titleRectForBounds:", .{bounds});
-    const cf = objc.msg(objc.NSRect, cap, "frame", .{});
-    const vf = objc.msg(objc.NSRect, val, "frame", .{});
-    const bottom = (bounds.h - (vf.h + cf.h - readout_overlap)) / 2 - 0.5;
-    const flipped = objc.msg(bool, button, "isFlipped", .{});
-    const at = struct {
-        fn y(fl: bool, h: f64, from_bottom: f64, height: f64) f64 {
-            return if (fl) h - from_bottom - height else from_bottom;
-        }
-    }.y;
-    const x = t.x + readout_gap;
-    objc.msg(void, val, "setFrameOrigin:", .{objc.NSPoint{ .x = x, .y = at(flipped, bounds.h, bottom, vf.h) }});
-    objc.msg(void, cap, "setFrameOrigin:", .{objc.NSPoint{ .x = x, .y = at(flipped, bounds.h, bottom + vf.h - readout_overlap, cf.h) }});
+    objc.msg(void, view, "setFrame:", .{objc.NSRect{
+        .x = t.x + readout_gap,
+        .y = 0,
+        .w = fixed_w,
+        .h = bounds.h,
+    }});
 }
 
 fn placeReadout(button: objc.id) void {
-    placeReadoutViews(button, readout_caption, readout_value);
+    if (readout_view == null) return;
+    placeReadoutView(button, readout_view, readout_fixed_w);
 }
 
 pub fn setReadout(button: objc.id, r: logic.Readout) void {
@@ -356,21 +430,18 @@ pub fn setReadout(button: objc.id, r: logic.Readout) void {
         const title = objc.msg(objc.id, objc.msg(objc.id, objc.class("NSAttributedString"), "alloc", .{}), "initWithString:attributes:", .{ objc.nsText(if (shown) readout_spacer else ""), header_view.readoutSpacerAttributes() });
         defer objc.release(title);
         objc.msg(void, button, "setAttributedTitle:", .{title});
-        objc.msg(void, readout_caption, "setHidden:", .{!shown});
-        objc.msg(void, readout_value, "setHidden:", .{!shown});
+        objc.msg(void, readout_view, "setHidden:", .{!shown});
     }
+    live_readout.caption.set(r.caption);
+    live_readout.value.set(r.value);
     if (shown) {
-        if (!std.mem.eql(u8, shown_caption.get(), r.caption)) {
-            shown_caption.set(r.caption);
-            objc.msg(void, readout_caption, "setStringValue:", .{objc.nsText(r.caption)});
-        }
-        objc.msg(void, readout_value, "setStringValue:", .{objc.nsText(r.value)});
         if (vis_changed) {
             if (main_bar.mode() == .main_window) {
                 main_bar.setContentWidth(icon_w + readout_gap + readout_fixed_w + 10.0);
             }
             placeReadout(button);
         }
+        objc.msg(void, readout_view, "setNeedsDisplay:", .{true});
     } else if (vis_changed and main_bar.mode() == .main_window) {
         main_bar.setContentWidth(30.0);
     }
@@ -380,6 +451,10 @@ pub fn setReadout(button: objc.id, r: logic.Readout) void {
     }
 }
 
+pub fn readoutViewForTest() objc.id {
+    return readout_view;
+}
+
 pub fn setToolTip(button: objc.id, text: []const u8) void {
     if (shown_tooltip_set and std.mem.eql(u8, shown_tooltip.get(), text)) return;
     shown_tooltip.set(text);
@@ -387,17 +462,32 @@ pub fn setToolTip(button: objc.id, text: []const u8) void {
     objc.msg(void, button, "setToolTip:", .{objc.nsText(text)});
 }
 
-/// Attaches the icon layer, badge, update dot, and readout subviews onto `button` (used at startup and when
-/// switching between `NSStatusItem` and the main-monitor-only panel on display hotplug).
-pub fn attach(button: objc.id) void {
+/// Clears unretained references to the current button's subviews (used before tearing down the host button).
+pub fn detach() void {
+    icon_view = null;
+    icon_layer = null;
+    placed_icon_rect = null;
+    badge_view = null;
+    update_dot = null;
+    readout_view = null;
+    live_readout = .{};
     shown_icon = null;
     shown_reading = null;
     shown_badge = null;
     shown_update_dot = null;
     shown_tooltip_set = false;
+    shown_readout_len = std.math.maxInt(usize);
+    shown_readout_visible = null;
     want_blink = false;
     active_anim = .none;
     button_uses_blank = false;
+}
+
+/// Attaches the icon layer, badge, update dot, and readout subviews onto `button` (used at startup and when
+/// switching between `NSStatusItem` and the main-monitor-only panel on display hotplug).
+pub fn attach(button: objc.id) void {
+    detach();
+    if (button == null) return;
     makeIconView(button);
     // Display the outline until the first refresh without setting `shown_icon`, so a hotplug rebuild + refresh
     // snaps straight to the live icon instead of cross-fading from offline.
@@ -422,12 +512,14 @@ pub fn attachPreview(button: objc.id, readout: logic.Readout, badge: bool, updat
         const title = objc.msg(objc.id, objc.msg(objc.id, objc.class("NSAttributedString"), "alloc", .{}), "initWithString:attributes:", .{ objc.nsText(readout_spacer), header_view.readoutSpacerAttributes() });
         defer objc.release(title);
         objc.msg(void, button, "setAttributedTitle:", .{title});
-        const labels = createReadoutLabels(button);
-        objc.msg(void, labels.caption, "setStringValue:", .{objc.nsText(readout.caption)});
-        objc.msg(void, labels.value, "setStringValue:", .{objc.nsText(readout.value)});
-        objc.msg(void, labels.caption, "setHidden:", .{false});
-        objc.msg(void, labels.value, "setHidden:", .{false});
-        placeReadoutViews(button, labels.caption, labels.value);
+        const slot = &preview_readouts[preview_readout_next];
+        preview_readout_next = (preview_readout_next + 1) % preview_readouts.len;
+        const created = createReadoutView(button, slot);
+        slot.caption.set(readout.caption);
+        slot.value.set(readout.value);
+        objc.msg(void, created.view, "setHidden:", .{false});
+        placeReadoutView(button, created.view, created.fixed_w);
+        objc.msg(void, created.view, "setNeedsDisplay:", .{true});
     }
     if (!update and !badge) return;
     const r = objc.msg(objc.NSRect, objc.msg(objc.id, button, "cell", .{}), "imageRectForBounds:", .{objc.msg(objc.NSRect, button, "bounds", .{})});
