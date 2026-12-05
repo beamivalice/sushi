@@ -1299,13 +1299,22 @@ fn qProj(sc: *Scope, ly: *const Layer, qr: A) !A {
     return w_mod.linLora(sc, &ly.wq_b, qr, if (ly.lora) |ll| ll.qb else null);
 }
 
+/// Fused non-stacked `wq_a` LoRA + `q_norm` (`loraDown` + `loraUpAddRmsNorm`), matching the stacked path bit-for-bit.
+fn qLoraRms(sc: *Scope, base: A, h: A, p: w_mod.LoraPair, q_norm: A, eps: f32, dt: mlx.mlx_dtype) !A {
+    var msc = sc.child();
+    defer msc.deinit();
+    const mid = try msc.keep(try loop_ops.loraDown(sc.s, h, p.a_t));
+    return sc.keep(try loop_ops.loraUpAddRmsNorm(sc.s, base, mid, p.b, p.scale, p.round, q_norm, eps, dt));
+}
+
 /// `attnIn` with its first output through `q_norm`: the query's low-rank row, normed. At decode widths the stacked
 /// launch's finish norms it, one dispatch for the two.
 pub fn attnQuery(sc: *Scope, ctx: AttnCtx, ly: *const Layer, h: A, max_rows: usize) ![3]A {
-    // An adapted wq_a's delta lands before q_norm, so the stacked launch's fused norm is skipped.
+    // An adapted wq_a's delta lands before q_norm, so the stacked launch's fused norm is skipped;
+    // instead `loraUpAddRmsNorm` fuses wq_a's LoRA up-add and q_norm into 1 Metal dispatch.
     if (ly.lora) |ll| if (ll.attnIn()) {
+        const dt = mlx.mlx_array_dtype(h);
         if (ll.attn_in_stack) |stk| {
-            const dt = mlx.mlx_array_dtype(h);
             const pq = ll.q.?;
             const pkv = ll.kv.?;
             var msc = sc.child();
@@ -1318,7 +1327,7 @@ pub fn attnQuery(sc: *Scope, ctx: AttnCtx, ly: *const Layer, h: A, max_rows: usi
                 var bsc = sc.child();
                 defer bsc.deinit();
                 const base_in = try attnIn(&bsc, ly, h, max_rows);
-                in[0] = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base_in[0], mid_q, pq.b, pq.scale, pq.round, dt));
+                in[0] = try sc.keep(try loop_ops.loraUpAddRmsNorm(sc.s, base_in[0], mid_q, pq.b, pq.scale, pq.round, ly.q_norm, ctx.cfg.eps, dt));
                 in[1] = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base_in[1], mid_kv, pkv.b, pkv.scale, pkv.round, dt));
                 if (base_in[2].ctx != null) in[2] = try sc.share(base_in[2]);
             } else if (ly.in_shared != null and dim(h, 0) <= max_rows) {
@@ -1327,7 +1336,7 @@ pub fn attnQuery(sc: *Scope, ctx: AttnCtx, ly: *const Layer, h: A, max_rows: usi
                 const base_in = try attnInF32(&bsc, ly, h, max_rows);
                 const b0 = if (pq.round == .trainer) base_in[0] else try bsc.astype(base_in[0], dt);
                 const b1 = if (pkv.round == .trainer) base_in[1] else try bsc.astype(base_in[1], dt);
-                in[0] = try sc.keep(try loop_ops.loraUpAddInto(sc.s, b0, mid_q, pq.b, pq.scale, pq.round, dt));
+                in[0] = try sc.keep(try loop_ops.loraUpAddRmsNorm(sc.s, b0, mid_q, pq.b, pq.scale, pq.round, ly.q_norm, ctx.cfg.eps, dt));
                 in[1] = try sc.keep(try loop_ops.loraUpAddInto(sc.s, b1, mid_kv, pkv.b, pkv.scale, pkv.round, dt));
                 if (base_in[2].ctx != null) in[2] = try sc.astype(base_in[2], dt);
             } else {
@@ -1340,7 +1349,7 @@ pub fn attnQuery(sc: *Scope, ctx: AttnCtx, ly: *const Layer, h: A, max_rows: usi
                         (if (ly.wq_a.stq) |q| try q.applyF32Out(&bsc, h) else try ly.wq_a.apply(&bsc, hf))
                     else
                         try ly.wq_a.apply(&bsc, h);
-                    in[0] = try sc.keep(try loop_ops.loraUpAddInto(sc.s, b0, mid_q, pq.b, pq.scale, pq.round, dt));
+                    in[0] = try sc.keep(try loop_ops.loraUpAddRmsNorm(sc.s, b0, mid_q, pq.b, pq.scale, pq.round, ly.q_norm, ctx.cfg.eps, dt));
                 }
                 {
                     var bsc = sc.child();
@@ -1352,23 +1361,21 @@ pub fn attnQuery(sc: *Scope, ctx: AttnCtx, ly: *const Layer, h: A, max_rows: usi
                     in[1] = try sc.keep(try loop_ops.loraUpAddInto(sc.s, b1, mid_kv, pkv.b, pkv.scale, pkv.round, dt));
                 }
             }
-            in[0] = try sc.rms(in[0], ly.q_norm, ctx.cfg.eps);
             return in;
         }
-        const q_tr = if (ll.q) |p| (!p.zero and p.scale != 0.0 and p.round == .trainer) else false;
+        const active_q: ?w_mod.LoraPair = if (ll.q) |p| (if (!p.zero and p.scale != 0.0) p else null) else null;
+        const q_tr = if (active_q) |p| p.round == .trainer else false;
         const kv_tr = if (ll.kv) |p| (!p.zero and p.scale != 0.0 and p.round == .trainer) else false;
         if ((q_tr or kv_tr) and ly.in_shared != null and dim(h, 0) <= max_rows) {
-            const dt = mlx.mlx_array_dtype(h);
             var bsc = sc.child();
             defer bsc.deinit();
             const base_in = try attnInF32(&bsc, ly, h, max_rows);
             var in: [3]A = .{ none, none, none };
-            if (q_tr) {
-                var lp = ll.q.?;
-                lp.out_dtype = dt;
-                in[0] = try sc.keep(try loop_ops.loraAddInto(sc.s, base_in[0], h, lp));
+            if (active_q) |pq| {
+                const b0 = if (pq.round == .trainer) base_in[0] else try bsc.astype(base_in[0], dt);
+                in[0] = try qLoraRms(sc, b0, h, pq, ly.q_norm, ctx.cfg.eps, dt);
             } else {
-                in[0] = try w_mod.loraSite(sc, &ly.wq_a, h, try sc.astype(base_in[0], dt), ll.q);
+                in[0] = try sc.rms(try bsc.astype(base_in[0], dt), ly.q_norm, ctx.cfg.eps);
             }
             if (kv_tr) {
                 var lp = ll.kv.?;
@@ -1378,22 +1385,23 @@ pub fn attnQuery(sc: *Scope, ctx: AttnCtx, ly: *const Layer, h: A, max_rows: usi
                 in[1] = try w_mod.loraSite(sc, &ly.wkv, h, try sc.astype(base_in[1], dt), ll.kv);
             }
             if (base_in[2].ctx != null) in[2] = try sc.astype(base_in[2], dt);
-            in[0] = try sc.rms(in[0], ly.q_norm, ctx.cfg.eps);
             return in;
         }
         if (q_tr or kv_tr) {
-            var in: [3]A = .{
-                try w_mod.linLora(sc, &ly.wq_a, h, ll.q),
-                try w_mod.linLora(sc, &ly.wkv, h, ll.kv),
-                none,
-            };
-            in[0] = try sc.rms(in[0], ly.q_norm, ctx.cfg.eps);
-            return in;
+            const q_out = if (active_q) |pq| blk: {
+                var bsc = sc.child();
+                defer bsc.deinit();
+                const b0 = if (pq.round == .trainer) try ly.wq_a.applyF32Out(&bsc, h) else try ly.wq_a.apply(&bsc, h);
+                break :blk try qLoraRms(sc, b0, h, pq, ly.q_norm, ctx.cfg.eps, dt);
+            } else try sc.rms(try ly.wq_a.apply(sc, h), ly.q_norm, ctx.cfg.eps);
+            return .{ q_out, try w_mod.linLora(sc, &ly.wkv, h, ll.kv), none };
         }
         var in = try attnIn(sc, ly, h, max_rows);
-        in[0] = try w_mod.loraSite(sc, &ly.wq_a, h, in[0], ll.q);
+        in[0] = if (active_q) |pq|
+            try qLoraRms(sc, in[0], h, pq, ly.q_norm, ctx.cfg.eps, dt)
+        else
+            try sc.rms(in[0], ly.q_norm, ctx.cfg.eps);
         in[1] = try w_mod.loraSite(sc, &ly.wkv, h, in[1], ll.kv);
-        in[0] = try sc.rms(in[0], ly.q_norm, ctx.cfg.eps);
         return in;
     };
     if (ly.in_shared) |sh| if (dim(h, 0) <= max_rows) {
@@ -1547,18 +1555,45 @@ fn woaApplyF32Out(sc: *Scope, ly: *const Layer, obg: A) !A {
 fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A, expand: ?*ExpandReq) !A {
     const L = dim(obg, 1);
     if (ly.lora) |ll| if (ll.out()) {
-        const oa = if (ll.oa) |p| blk: {
-            if (p.zero or p.scale == 0.0) break :blk try woaApply(sc, ly, obg);
+        const active_oa: ?w_mod.LoraPair = if (ll.oa) |p| (if (!p.zero and p.scale != 0.0) p else null) else null;
+        const mid = if (active_oa) |p| blk: {
             const dt = mlx.mlx_array_dtype(obg);
             var bsc = sc.child();
             defer bsc.deinit();
             const base = if (p.round == .trainer) try woaApplyF32Out(&bsc, ly, obg) else try woaApply(&bsc, ly, obg);
             var lp = p;
             lp.out_dtype = dt;
-            break :blk try sc.keep(try loop_ops.loraAddInto(sc.s, base, obg, lp));
-        } else try woaApply(sc, ly, obg);
-        const mid = try sc.reshape(try sc.transpose(oa, &.{ 1, 0, 2 }), &.{ ci(L), -1 });
+            break :blk try sc.keep(try loop_ops.loraAddRowMajor(sc.s, base, obg, lp));
+        } else blk: {
+            const side: ?A = if (L > 1 and ctx.tap == null) if (ly.wo_a.stq) |q| try exl3.linear.linearGroupedRows(sc.s, obg, q.p, q.dec, .{ .rows = sc.rows }) else null else null;
+            if (side) |sd| break :blk try sc.keep(sd);
+            const oa = try woaApply(sc, ly, obg);
+            break :blk try sc.reshape(try sc.transpose(oa, &.{ 1, 0, 2 }), &.{ ci(L), -1 });
+        };
         try tapInput(ctx, li, .wo_b_in, mid);
+        if (expand) |q| if (ctx.tap == null) {
+            const active_o: ?w_mod.LoraPair = if (ll.o) |po| (if (!po.zero and po.scale != 0.0) po else null) else null;
+            if (active_o) |po| {
+                const x_sh = mlx.getShape(q.e.x);
+                if (x_sh.len == 3 and x_sh[1] >= 1 and x_sh[1] <= ci(loop_ops.expand_max_hc) and mlx.mlx_array_dtype(q.e.x) == mlx.mlx_array_dtype(mid)) {
+                    var bsc = sc.child();
+                    defer bsc.deinit();
+                    const base = if (po.round == .trainer) try ly.wo_b.applyF32Out(&bsc, mid) else try ly.wo_b.apply(&bsc, mid);
+                    var lp = po;
+                    lp.out_dtype = mlx.mlx_array_dtype(q.e.x);
+                    const x1 = try sc.keep(try loop_ops.loraAddExpand(sc.s, base, mid, lp, .{
+                        .x = q.e.x,
+                        .post = q.e.post,
+                        .comb = q.e.comb,
+                    }));
+                    q.done = true;
+                    return x1;
+                }
+            } else if (ly.wo_b.stq) |qb| if (try exl3.linear.linearExpanded(sc.s, mid, qb.p, qb.dec, .{ .rows = sc.rows }, q.e)) |x1| {
+                q.done = true;
+                return sc.keep(x1);
+            };
+        };
         return w_mod.linLora(sc, &ly.wo_b, mid, ll.o);
     };
     // Two trellis projections in a row: at one row the second sums the first's partials where it reads its input, a

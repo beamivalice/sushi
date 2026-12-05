@@ -343,42 +343,109 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
         return ly.shared[2].apply(sc, act);
     }
     const l = ll.?;
-    var g: A = none;
-    var u: A = none;
-    if (l.ffn_in_stack) |stk| {
-        const dt = mlx.mlx_array_dtype(h);
-        const p0 = l.sh[0].?;
-        const p1 = l.sh[1].?;
-        var msc = sc.child();
-        defer msc.deinit();
-        const mid = try msc.keep(try loop_ops.loraDown(sc.s, h, stk.a_t));
-        const mid0 = try msc.slice(mid, -1, 0, stk.r0);
-        const mid1 = try msc.slice(mid, -1, stk.r0, stk.r0 + stk.r1);
-        const need_hf = (p0.round == .trainer and ly.shared[0].stq == null) or (p1.round == .trainer and ly.shared[1].stq == null);
-        const hf = if (need_hf) try msc.astype(h, .float32) else none;
-        {
-            var bsc = sc.child();
-            defer bsc.deinit();
-            const base0 = if (p0.round == .trainer)
-                (if (ly.shared[0].stq) |q| try q.applyF32Out(&bsc, h) else try ly.shared[0].apply(&bsc, hf))
-            else
-                try ly.shared[0].apply(&bsc, h);
-            g = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base0, mid0, p0.b, p0.scale, p0.round, dt));
+    const dt = mlx.mlx_array_dtype(h);
+    const act: A = blk: {
+        if (dt == sl.act) {
+            if (l.ffn_in_stack) |stk| {
+                const p0 = l.sh[0].?;
+                const p1 = l.sh[1].?;
+                var msc = sc.child();
+                defer msc.deinit();
+                const mid = try msc.keep(try loop_ops.loraDown(sc.s, h, stk.a_t));
+                const need_hf = (p0.round == .trainer and ly.shared[0].stq == null) or (p1.round == .trainer and ly.shared[1].stq == null);
+                const hf = if (need_hf) try msc.astype(h, .float32) else none;
+                const base0 = if (p0.round == .trainer)
+                    (if (ly.shared[0].stq) |q| try q.applyF32Out(&msc, h) else try ly.shared[0].apply(&msc, hf))
+                else
+                    try ly.shared[0].apply(&msc, h);
+                const base1 = if (p1.round == .trainer)
+                    (if (ly.shared[1].stq) |q| try q.applyF32Out(&msc, h) else try ly.shared[1].apply(&msc, hf))
+                else
+                    try ly.shared[1].apply(&msc, h);
+                break :blk try sc.keep(try loop_ops.loraUpPairSwigluStacked(
+                    sc.s,
+                    base0,
+                    base1,
+                    mid,
+                    stk.r0,
+                    p0.b,
+                    p1.b,
+                    p0.scale,
+                    p1.scale,
+                    p0.round,
+                    p1.round,
+                    sl.swiglu_limit,
+                    sl.act,
+                ));
+            }
+            if (l.sh[0]) |p0| if (l.sh[1]) |p1| if (!p0.zero and p0.scale != 0.0 and !p1.zero and p1.scale != 0.0) {
+                var msc = sc.child();
+                defer msc.deinit();
+                const mid0 = try msc.keep(try loop_ops.loraDown(sc.s, h, p0.a_t));
+                const mid1 = try msc.keep(try loop_ops.loraDown(sc.s, h, p1.a_t));
+                const need_hf = (p0.round == .trainer and ly.shared[0].stq == null) or (p1.round == .trainer and ly.shared[1].stq == null);
+                const hf = if (need_hf) try msc.astype(h, .float32) else none;
+                const base0 = if (p0.round == .trainer)
+                    (if (ly.shared[0].stq) |q| try q.applyF32Out(&msc, h) else try ly.shared[0].apply(&msc, hf))
+                else
+                    try ly.shared[0].apply(&msc, h);
+                const base1 = if (p1.round == .trainer)
+                    (if (ly.shared[1].stq) |q| try q.applyF32Out(&msc, h) else try ly.shared[1].apply(&msc, hf))
+                else
+                    try ly.shared[1].apply(&msc, h);
+                break :blk try sc.keep(try loop_ops.loraUpPairSwiglu(
+                    sc.s,
+                    base0,
+                    base1,
+                    mid0,
+                    mid1,
+                    p0.b,
+                    p1.b,
+                    p0.scale,
+                    p1.scale,
+                    p0.round,
+                    p1.round,
+                    sl.swiglu_limit,
+                    sl.act,
+                ));
+            };
         }
-        {
-            var bsc = sc.child();
-            defer bsc.deinit();
-            const base1 = if (p1.round == .trainer)
-                (if (ly.shared[1].stq) |q| try q.applyF32Out(&bsc, h) else try ly.shared[1].apply(&bsc, hf))
-            else
-                try ly.shared[1].apply(&bsc, h);
-            u = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base1, mid1, p1.b, p1.scale, p1.round, dt));
+        var g: A = none;
+        var u: A = none;
+        if (l.ffn_in_stack) |stk| {
+            const p0 = l.sh[0].?;
+            const p1 = l.sh[1].?;
+            var msc = sc.child();
+            defer msc.deinit();
+            const mid = try msc.keep(try loop_ops.loraDown(sc.s, h, stk.a_t));
+            const mid0 = try msc.slice(mid, -1, 0, stk.r0);
+            const mid1 = try msc.slice(mid, -1, stk.r0, stk.r0 + stk.r1);
+            const need_hf = (p0.round == .trainer and ly.shared[0].stq == null) or (p1.round == .trainer and ly.shared[1].stq == null);
+            const hf = if (need_hf) try msc.astype(h, .float32) else none;
+            {
+                var bsc = sc.child();
+                defer bsc.deinit();
+                const base0 = if (p0.round == .trainer)
+                    (if (ly.shared[0].stq) |q| try q.applyF32Out(&bsc, h) else try ly.shared[0].apply(&bsc, hf))
+                else
+                    try ly.shared[0].apply(&bsc, h);
+                g = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base0, mid0, p0.b, p0.scale, p0.round, dt));
+            }
+            {
+                var bsc = sc.child();
+                defer bsc.deinit();
+                const base1 = if (p1.round == .trainer)
+                    (if (ly.shared[1].stq) |q| try q.applyF32Out(&bsc, h) else try ly.shared[1].apply(&bsc, hf))
+                else
+                    try ly.shared[1].apply(&bsc, h);
+                u = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base1, mid1, p1.b, p1.scale, p1.round, dt));
+            }
+        } else {
+            g = try linLora(sc, &ly.shared[0], h, l.sh[0]);
+            u = try linLora(sc, &ly.shared[1], h, l.sh[1]);
         }
-    } else {
-        g = try linLora(sc, &ly.shared[0], h, l.sh[0]);
-        u = try linLora(sc, &ly.shared[1], h, l.sh[1]);
-    }
-    const act = try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
+        break :blk try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
+    };
     if (sl.tap) |t| try t.input(t.ctx, sl.li, .shared_act, act);
     return linLora(sc, &ly.shared[2], act, l.sh[2]);
 }
