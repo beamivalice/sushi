@@ -2081,11 +2081,11 @@ test "evict and poolStore(for_host) wait for rdma_done_buf even when gpu_waited_
     }
 
     const ops = @import("ops.zig");
-    const a = try core.fresh(.float32, &.{ 256 * 1024 });
+    const a = try core.fresh(.float32, &.{256 * 1024});
     @memset(try core.hostBytes(a), 0);
     const src = try ops.unary(.negative, a);
     core.release(a);
-    const dst = try core.freshHost(.float32, &.{ 256 * 1024 });
+    const dst = try core.freshHost(.float32, &.{256 * 1024});
     var dst_released = false;
     defer if (!dst_released) core.release(dst);
 
@@ -2111,7 +2111,7 @@ test "evict and poolStore(for_host) wait for rdma_done_buf even when gpu_waited_
     // Neither evict() nor poolStore(for_host=true) may touch src_store before rdma_done_buf reaches 1.
     try t.expect(!s.pool.evict(base_pool_bytes, &s.sched, core.test_hooks.rdmaSyncPtr().*, &s.stats, core.test_hooks.peaksPtr()));
     try t.expect(std.mem.indexOfScalar(*core.Store, s.pool.free[src_class].items, src_store) != null);
-    const host_reuse = try core.freshHost(.float32, &.{ 256 * 1024 });
+    const host_reuse = try core.freshHost(.float32, &.{256 * 1024});
     try t.expect(host_reuse.store != src_store);
     core.release(host_reuse);
 
@@ -2196,7 +2196,7 @@ test "cross-region beginNarrow -> leaveNarrow -> beginNarrow protects rdma_pendi
     try t.expectEqual(@as(u64, 1), s.sched.rdma.rdma_pending_src_rdma_seq);
     try core.endNarrow();
     narrow_open = false;
-    try t.expectEqual(@as(u64, 1), ar.scratch_rdma_seq);
+    try t.expectEqual(@as(u64, 1), ar.rdma.get().scratch);
 
     // Execution 2: region.split resets to offset 0 (gap_mark == 0), yet pass_wait_rdma must still arm for RDMA 1.
     try core.beginNarrow();
@@ -2215,12 +2215,119 @@ test "cross-region beginNarrow -> leaveNarrow -> beginNarrow protects rdma_pendi
     try core.endNarrow();
     narrow_open = false;
 
-    // Execution 3: once gpu_waited_rdma >= ar.scratch_rdma_seq, no redundant wait is armed.
+    // Execution 3: once gpu_waited_rdma >= ar.rdma.get().scratch, no redundant wait is armed.
     try core.beginNarrow();
     narrow_open = true;
     try t.expectEqual(@as(u64, 0), s.sched.rdma.pass_wait_rdma);
     try core.endNarrow();
     narrow_open = false;
+}
+
+test "a reformed TP queue reuses narrow rings, pool buffers and live tensors without the retired group's fences" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const stock = @import("stock.zig");
+    try core.sync();
+    core.trim();
+    const dev = try metal.device();
+    const gbuf = try dev.alloc(64);
+    defer gbuf.release();
+    const rbuf = try dev.alloc(64);
+    defer rbuf.release();
+    const gpu: *std.atomic.Value(u32) = @ptrCast(@alignCast(gbuf.bytes().ptr));
+    const wire: *std.atomic.Value(u32) = @ptrCast(@alignCast(rbuf.bytes().ptr));
+    gpu.store(0, .release);
+    // Keep a regressed GPU wait finite. The new queue reports its actual progress via done_seq.
+    wire.store(500, .release);
+    const Queue = struct {
+        done: std.atomic.Value(u64),
+        last_wait: u64 = 0,
+        fn wait(ctx: *anyopaque, seq: u64) core.Error!void {
+            const q: *@This() = @ptrCast(@alignCast(ctx));
+            q.last_wait = seq;
+            if (seq > q.done.load(.acquire)) return error.MetalCommand;
+        }
+    };
+    var first: Queue = .{ .done = .init(500) };
+    var second: Queue = .{ .done = .init(1) };
+    var rs: core.RdmaSync = .{
+        .gpu_done_buf = gbuf,
+        .rdma_done_buf = rbuf,
+        .gpu_done_ptr = gpu,
+        .rdma_done_ptr = wire,
+        .rdma_done_seq = &first.done,
+        .wait_fn = Queue.wait,
+        .ctx = &first,
+        .fence_wait = try stock.kernel("fence_wait"),
+        .input_coherent = try stock.kernel("input_coherent"),
+        .fence_update = try stock.kernel("fence_update"),
+    };
+    const prev = core.test_hooks.rdmaSyncPtr().*;
+    core.setRdmaSync(rs);
+    defer {
+        core.sync() catch {};
+        core.setRdmaSync(prev);
+    }
+    const na = try core.narrowArenaCreate(.{ .g = 64 << 10, .h = 512 });
+    defer core.narrowArenaDestroy(na) catch {};
+    const live = try core.freshHost(.float32, &.{4});
+    defer core.release(live);
+    @memset(try core.hostBytes(live), 0);
+    try core.beginNarrowOn(na);
+    {
+        errdefer core.abortNarrow();
+        const host = try core.fromHost(std.mem.asBytes(&@as(u32, 1)), .uint32, &.{1});
+        core.release(host);
+        const scratch = try core.fresh(.float32, &.{4});
+        defer core.release(scratch);
+        try core.submitForRdma(scratch, live, 499);
+    }
+    try core.endNarrow();
+    try t.expectEqual(@as(u64, 499), na.rdma.get().ring[na.host_replica]);
+    try t.expectEqual(@as(u64, 499), na.rdma.get().scratch);
+    const saved_free = core.free_cap;
+    core.free_cap = null;
+    defer core.free_cap = saved_free;
+    const free_store = blk: {
+        const src = try core.freshHost(.float32, &.{4096});
+        defer core.release(src);
+        try core.submitForRdma(src, live, 500);
+        break :blk src.store;
+    };
+    try core.sync();
+    try t.expectEqual(@as(u64, 500), live.store.rdma.get().write_seq);
+    core.setRdmaSync(null);
+    rs.ctx = &second;
+    rs.rdma_done_seq = &second.done;
+    core.setRdmaSync(rs);
+    const s = try core.test_hooks.getState();
+    try core.beginNarrowOn(na);
+    {
+        errdefer core.abortNarrow();
+        try t.expectEqual(@as(u64, 0), s.sched.rdma.pass_wait_rdma);
+        const host = try core.fromHost(std.mem.asBytes(&@as(u32, 7)), .uint32, &.{1});
+        core.release(host);
+        const scratch = try core.fresh(.float32, &.{4});
+        core.release(scratch);
+        try t.expectEqual(@as(u64, 0), s.sched.rdma.pass_wait_rdma);
+    }
+    try core.endNarrow();
+    const reused = try core.freshHost(.float32, &.{4096});
+    defer core.release(reused);
+    try t.expectEqual(free_store, reused.store);
+    _ = try core.hostRead(live);
+    try t.expectEqual(@as(u64, 0), second.last_wait);
+    const out = try @import("ops.zig").unary(.negative, live);
+    defer core.release(out);
+    try core.submit();
+    try t.expectEqual(@as(u64, 0), s.sched.rdma.gpu_waited_rdma);
+    wire.store(1, .release);
+    gpu.store(0, .release);
+    try core.submitForRdma(live, reused, 1);
+    try t.expectEqual(@as(u64, 1), live.store.rdma.get().last());
+    try t.expectEqual(@as(u64, 1), reused.store.rdma.get().write_seq);
+    _ = try core.hostRead(reused);
+    try t.expectEqual(@as(u64, 1), second.last_wait);
 }
 
 test "hostRead and waitWritten flush an open signal pass held by rdma_cb_stride > 1" {
@@ -2730,14 +2837,14 @@ test "M-25 RdmaState.doneCached and fence epoch rollover stay monotonic past 2^3
 
     // 3. RdmaState.doneCached returns full 64-bit 0x1_0000_0000, so pool reuse/evict never leaks past 2^32.
     try t.expectEqual(post_seq, pass_mod.RdmaState.doneCached(rs));
-    try t.expect(y.store.rdma_write_seq <= pass_mod.RdmaState.doneCached(rs));
+    try t.expect(y.store.rdma.get().write_seq <= pass_mod.RdmaState.doneCached(rs));
 
     // 4. Pre-epoch tensor (rdma_write_seq <= epoch_base) never emits a stale fence_wait after rollover.
     const old_t = try core.freshHost(.float32, &.{4});
     defer core.release(old_t);
     const old_vals = [_]f32{ 3, 4, 5, 6 };
     @memcpy(old_t.store.ptr[old_t.offset..][0..16], std.mem.sliceAsBytes(&old_vals));
-    old_t.store.rdma_write_seq = pre_epoch;
+    old_t.store.rdma.update().write_seq = pre_epoch;
     s.sched.rdma.gpu_waited_rdma = pre_epoch - 1;
     rdma_ptr.store(0, .release); // Hardware fence is 0: a stale fence_wait(0xFFFF_FFFF) would deadlock!
     const w = try ops.binary(.add, old_t, old_t);
