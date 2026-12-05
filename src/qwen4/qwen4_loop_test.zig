@@ -104,6 +104,11 @@ const SyntheticOpts = struct {
     cd_ref: loop_spec.CdRef = .prev,
     cd_rms_mode: qwen4_loop.CdRmsMode = .global,
     has_dflash_bridges: bool = true,
+    delta_rms_match: bool = false,
+    sushi_compat: bool = false,
+    emit_tanh_keys: bool = false,
+    zero_loras: bool = false,
+    zero_proj_b: bool = false,
     wdt: qwen4_loop.WeightDtype = .bfloat16,
     rank_entry: usize = 4,
     rank_mixer: usize = 4,
@@ -177,84 +182,143 @@ fn writeSyntheticAdapterDir(
         }
     }.f;
 
+    const addF32Slice = struct {
+        fn f(g: std.mem.Allocator, names: *std.ArrayList([]u8), bufs: *std.ArrayList([]u8), shapes: *std.ArrayList([2]usize), ts: *std.ArrayList(qwen4_loop.TestTensor), name: []const u8, d0: usize, d1: usize, vals: []const f32) !void {
+            const n = try g.dupe(u8, name);
+            try names.append(g, n);
+            const b = try g.alloc(u8, vals.len * 4);
+            for (vals, 0..) |v, i| std.mem.writeInt(u32, b[i * 4 ..][0..4], @bitCast(v), .little);
+            try bufs.append(g, b);
+            try shapes.append(g, .{ d0, d1 });
+            try ts.append(g, .{ .name = n, .dtype = "F32", .shape = &.{ d0, d1 }, .bytes = b });
+        }
+    }.f;
+
     const hc: usize = geom.hc_count;
     const d: usize = geom.hidden_size;
 
     try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, "workspace_entry.norm_s.weight", hc, d, 0.0, 0.15);
     try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, "workspace_entry.norm_a.weight", hc, d, 0.0, 0.15);
     try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, "workspace_entry.entry_a_t", opts.wdt, 2 * hc * d, opts.rank_entry, 0.08, false);
-    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, "workspace_entry.entry_b_t", opts.wdt, opts.rank_entry, hc * d, 0.08, false);
+    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, "workspace_entry.entry_b_t", opts.wdt, opts.rank_entry, hc * d, 0.08, opts.zero_proj_b);
 
     var p: u32 = 1;
     while (p < opts.num_passes) : (p += 1) {
         var kb: [128]u8 = undefined;
         try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.workspace_entry.gs_tanh", .{p}) catch unreachable, hc, d, 0.25, 0.1);
-        try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.workspace_entry.gm", .{p}) catch unreachable, hc, d, 0.15, 0.05);
+        if (opts.delta_rms_match) {
+            const raw_vals = try gpa.alloc(f32, hc * d);
+            defer gpa.free(raw_vals);
+            const tanh_vals = try gpa.alloc(f32, hc * d);
+            defer gpa.free(tanh_vals);
+            for (raw_vals, tanh_vals) |*rv, *tv| {
+                const v = 0.2 + nextUnit(&rng, 0.15);
+                rv.* = v;
+                tv.* = std.math.tanh(v);
+            }
+            try addF32Slice(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.workspace_entry.gm", .{p}) catch unreachable, hc, d, if (opts.sushi_compat) tanh_vals else raw_vals);
+            if (opts.emit_tanh_keys) {
+                try addF32Slice(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.workspace_entry.gm_tanh", .{p}) catch unreachable, hc, d, tanh_vals);
+            }
+        } else {
+            try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.workspace_entry.gm", .{p}) catch unreachable, hc, d, 0.15, 0.05);
+        }
     }
 
     for (opts.mixer_layers) |lid| {
         var kb: [128]u8 = undefined;
         try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "mixer.{d}.norm.weight", .{lid}) catch unreachable, hc, d, 0.0, 0.15);
         try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "mixer.{d}.mix_a_t", .{lid}) catch unreachable, opts.wdt, hc * d, opts.rank_mixer, 0.08, false);
-        try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "mixer.{d}.mix_b_t", .{lid}) catch unreachable, opts.wdt, opts.rank_mixer, hc * d, 0.08, false);
+        try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "mixer.{d}.mix_b_t", .{lid}) catch unreachable, opts.wdt, opts.rank_mixer, hc * d, 0.08, opts.zero_proj_b);
         p = 1;
         while (p < opts.num_passes) : (p += 1) {
-            try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.one_plus_dkappa", .{ p, lid }) catch unreachable, hc, d, 1.0, 0.1);
-            try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.gamma", .{ p, lid }) catch unreachable, hc, d, 0.12, 0.05);
+            if (opts.delta_rms_match) {
+                const raw_dk = try gpa.alloc(f32, hc * d);
+                defer gpa.free(raw_dk);
+                const tanh_dk = try gpa.alloc(f32, hc * d);
+                defer gpa.free(tanh_dk);
+                for (raw_dk, tanh_dk) |*rv, *tv| {
+                    const dk = nextUnit(&rng, 0.2);
+                    rv.* = 1.0 + dk;
+                    tv.* = 1.0 + std.math.tanh(dk);
+                }
+                const raw_gm = try gpa.alloc(f32, hc * d);
+                defer gpa.free(raw_gm);
+                const tanh_gm = try gpa.alloc(f32, hc * d);
+                defer gpa.free(tanh_gm);
+                for (raw_gm, tanh_gm) |*rv, *tv| {
+                    const v = 0.18 + nextUnit(&rng, 0.12);
+                    rv.* = v;
+                    tv.* = std.math.tanh(v);
+                }
+                try addF32Slice(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.one_plus_dkappa", .{ p, lid }) catch unreachable, hc, d, if (opts.sushi_compat) tanh_dk else raw_dk);
+                try addF32Slice(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.gamma", .{ p, lid }) catch unreachable, hc, d, if (opts.sushi_compat) tanh_gm else raw_gm);
+                if (opts.emit_tanh_keys) {
+                    try addF32Slice(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.one_plus_dkappa_tanh", .{ p, lid }) catch unreachable, hc, d, tanh_dk);
+                    try addF32Slice(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.gamma_tanh", .{ p, lid }) catch unreachable, hc, d, tanh_gm);
+                }
+            } else {
+                try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.one_plus_dkappa", .{ p, lid }) catch unreachable, hc, d, 1.0, 0.1);
+                try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.gamma", .{ p, lid }) catch unreachable, hc, d, 0.12, 0.05);
+            }
         }
     }
 
-    p = 1;
-    while (p < opts.num_passes) : (p += 1) {
-        var lid = opts.core_start;
-        while (lid < opts.core_end) : (lid += 1) {
+    if (!opts.zero_loras) {
+        p = 1;
+        while (p < opts.num_passes) : (p += 1) {
+            var lid = opts.core_start;
+            while (lid < opts.core_end) : (lid += 1) {
+                const full = geom.isFullAttn(lid);
+                for (std.enums.values(qwen4_loop.Target)) |tgt| {
+                    if (tgt.isGdn() and full) continue;
+                    if (tgt.isFullAttn() and !full) continue;
+                    const dims = try geom.dimsForTarget(tgt);
+                    var kb: [160]u8 = undefined;
+                    const is_router = (tgt == .moe_gate);
+                    const scale: f32 = if (is_router) 0.45 else 0.05;
+                    // Advance RNG identically whether zero_router_lora is set or not so non-router tensors match bit-for-bit!
+                    var rng_copy = rng;
+                    if (is_router and opts.zero_router_lora) {
+                        const tmp_a = try patternedWordBytes(gpa, dims[0] * opts.rank_lora, opts.wdt, &rng, scale);
+                        gpa.free(tmp_a);
+                        const tmp_b = try patternedWordBytes(gpa, opts.rank_lora * dims[1], opts.wdt, &rng, scale);
+                        gpa.free(tmp_b);
+                        try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng_copy, std.fmt.bufPrint(&kb, "pass.{d}.layers.{d}.{s}.a_t", .{ p, lid, tgt.suffix() }) catch unreachable, opts.wdt, dims[0], opts.rank_lora, scale, true);
+                        try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng_copy, std.fmt.bufPrint(&kb, "pass.{d}.layers.{d}.{s}.b_eff_t", .{ p, lid, tgt.suffix() }) catch unreachable, opts.wdt, opts.rank_lora, dims[1], scale, true);
+                    } else {
+                        try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.layers.{d}.{s}.a_t", .{ p, lid, tgt.suffix() }) catch unreachable, opts.wdt, dims[0], opts.rank_lora, scale, false);
+                        try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.layers.{d}.{s}.b_eff_t", .{ p, lid, tgt.suffix() }) catch unreachable, opts.wdt, opts.rank_lora, dims[1], scale, false);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!opts.zero_loras) {
+        var lid = opts.core_end;
+        while (lid < opts.core_end + opts.coda_lora_layers) : (lid += 1) {
             const full = geom.isFullAttn(lid);
             for (std.enums.values(qwen4_loop.Target)) |tgt| {
                 if (tgt.isGdn() and full) continue;
                 if (tgt.isFullAttn() and !full) continue;
+                if (tgt == .moe_gate and !opts.coda_has_gate_lora) continue;
                 const dims = try geom.dimsForTarget(tgt);
                 var kb: [160]u8 = undefined;
                 const is_router = (tgt == .moe_gate);
                 const scale: f32 = if (is_router) 0.45 else 0.05;
-                // Advance RNG identically whether zero_router_lora is set or not so non-router tensors match bit-for-bit!
                 var rng_copy = rng;
                 if (is_router and opts.zero_router_lora) {
                     const tmp_a = try patternedWordBytes(gpa, dims[0] * opts.rank_lora, opts.wdt, &rng, scale);
                     gpa.free(tmp_a);
                     const tmp_b = try patternedWordBytes(gpa, opts.rank_lora * dims[1], opts.wdt, &rng, scale);
                     gpa.free(tmp_b);
-                    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng_copy, std.fmt.bufPrint(&kb, "pass.{d}.layers.{d}.{s}.a_t", .{ p, lid, tgt.suffix() }) catch unreachable, opts.wdt, dims[0], opts.rank_lora, scale, true);
-                    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng_copy, std.fmt.bufPrint(&kb, "pass.{d}.layers.{d}.{s}.b_eff_t", .{ p, lid, tgt.suffix() }) catch unreachable, opts.wdt, opts.rank_lora, dims[1], scale, true);
+                    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng_copy, std.fmt.bufPrint(&kb, "coda.layers.{d}.{s}.a_t", .{ lid, tgt.suffix() }) catch unreachable, opts.wdt, dims[0], opts.rank_lora, scale, true);
+                    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng_copy, std.fmt.bufPrint(&kb, "coda.layers.{d}.{s}.b_eff_t", .{ lid, tgt.suffix() }) catch unreachable, opts.wdt, opts.rank_lora, dims[1], scale, true);
                 } else {
-                    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.layers.{d}.{s}.a_t", .{ p, lid, tgt.suffix() }) catch unreachable, opts.wdt, dims[0], opts.rank_lora, scale, false);
-                    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "pass.{d}.layers.{d}.{s}.b_eff_t", .{ p, lid, tgt.suffix() }) catch unreachable, opts.wdt, opts.rank_lora, dims[1], scale, false);
+                    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "coda.layers.{d}.{s}.a_t", .{ lid, tgt.suffix() }) catch unreachable, opts.wdt, dims[0], opts.rank_lora, scale, false);
+                    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "coda.layers.{d}.{s}.b_eff_t", .{ lid, tgt.suffix() }) catch unreachable, opts.wdt, opts.rank_lora, dims[1], scale, false);
                 }
-            }
-        }
-    }
-
-    var lid = opts.core_end;
-    while (lid < opts.core_end + opts.coda_lora_layers) : (lid += 1) {
-        const full = geom.isFullAttn(lid);
-        for (std.enums.values(qwen4_loop.Target)) |tgt| {
-            if (tgt.isGdn() and full) continue;
-            if (tgt.isFullAttn() and !full) continue;
-            if (tgt == .moe_gate and !opts.coda_has_gate_lora) continue;
-            const dims = try geom.dimsForTarget(tgt);
-            var kb: [160]u8 = undefined;
-            const is_router = (tgt == .moe_gate);
-            const scale: f32 = if (is_router) 0.45 else 0.05;
-            var rng_copy = rng;
-            if (is_router and opts.zero_router_lora) {
-                const tmp_a = try patternedWordBytes(gpa, dims[0] * opts.rank_lora, opts.wdt, &rng, scale);
-                gpa.free(tmp_a);
-                const tmp_b = try patternedWordBytes(gpa, opts.rank_lora * dims[1], opts.wdt, &rng, scale);
-                gpa.free(tmp_b);
-                try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng_copy, std.fmt.bufPrint(&kb, "coda.layers.{d}.{s}.a_t", .{ lid, tgt.suffix() }) catch unreachable, opts.wdt, dims[0], opts.rank_lora, scale, true);
-                try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng_copy, std.fmt.bufPrint(&kb, "coda.layers.{d}.{s}.b_eff_t", .{ lid, tgt.suffix() }) catch unreachable, opts.wdt, opts.rank_lora, dims[1], scale, true);
-            } else {
-                try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "coda.layers.{d}.{s}.a_t", .{ lid, tgt.suffix() }) catch unreachable, opts.wdt, dims[0], opts.rank_lora, scale, false);
-                try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, &rng, std.fmt.bufPrint(&kb, "coda.layers.{d}.{s}.b_eff_t", .{ lid, tgt.suffix() }) catch unreachable, opts.wdt, opts.rank_lora, dims[1], scale, false);
             }
         }
     }
@@ -281,10 +345,12 @@ fn writeSyntheticAdapterDir(
         try jbuf.print(gpa, "{d}", .{m});
     }
     try jbuf.print(gpa,
-        \\],"mixer_source":"{s}","s_hat_mode":"{s}","coda_lora_layers":{d},"loop_cd_omega":{d},"loop_cd_ref":"{s}","loop_cd_rms_mode":"{s}","has_dflash_bridges":{s},"dtype":"{s}","tensor_count":{d}}}
+        \\],"mixer_source":"{s}","s_hat_mode":"{s}","delta_rms_match":{s},"sushi_compat":{s},"coda_lora_layers":{d},"loop_cd_omega":{d},"loop_cd_ref":"{s}","loop_cd_rms_mode":"{s}","has_dflash_bridges":{s},"dtype":"{s}","tensor_count":{d}}}
     , .{
         if (opts.mixer_source == .core_exit) "core_exit" else "layer_tap",
         if (opts.s_hat_mode == .mul_ref_rms) "mul_ref_rms" else "rms_match",
+        if (opts.delta_rms_match) "true" else "false",
+        if (opts.sushi_compat) "true" else "false",
         opts.coda_lora_layers,
         opts.cd_omega,
         if (opts.cd_ref == .prev) "prev" else "first",
@@ -390,6 +456,10 @@ fn refWorkspaceEntry(
     defer gpa.free(na_flat);
     const s_hat_buf = try gpa.alloc(f32, hc * d);
     defer gpa.free(s_hat_buf);
+    const rms_a_buf = try gpa.alloc(f32, hc);
+    defer gpa.free(rms_a_buf);
+    const acc_buf = try gpa.alloc(f32, hc * d);
+    defer gpa.free(acc_buf);
     const mid = try gpa.alloc(f32, r);
     defer gpa.free(mid);
 
@@ -406,6 +476,7 @@ fn refWorkspaceEntry(
                 ss_p += pv * pv;
             }
             const rms_a = @sqrt(ss_a / @as(f32, @floatFromInt(d)) + eps);
+            rms_a_buf[h] = rms_a;
             const rms_p = @sqrt(ss_p / @as(f32, @floatFromInt(d)) + eps);
             var ss_ns: f32 = 0;
             for (0..d) |i| {
@@ -440,13 +511,29 @@ fn refWorkspaceEntry(
             }
             mid[k] = acc;
         }
-        // out = s_hat + gm * (mid @ entry_b_t)
+        // acc = mid @ entry_b_t
         for (0..hc * d) |j| {
             var delta: f32 = 0;
             for (0..r) |k| {
                 delta += mid[k] * f32FromWord(wdt, loaded.entry.entry_b_t[k * hc * d + j]);
             }
-            out[base + j] = s_hat_buf[j] + loaded.entry.gm[p_slot][j] * delta;
+            acc_buf[j] = delta;
+        }
+        // v4 delta_rms_match scales acc per stream by rms_a / sqrt(mean(acc^2) + eps).
+        if (loaded.meta.delta_rms_match) {
+            for (0..hc) |h| {
+                const off = h * d;
+                var ss_acc: f32 = 0;
+                for (0..d) |i| ss_acc += acc_buf[off + i] * acc_buf[off + i];
+                const scale = rms_a_buf[h] / @sqrt(ss_acc / @as(f32, @floatFromInt(d)) + eps);
+                for (0..d) |i| {
+                    out[base + off + i] = s_hat_buf[off + i] + loaded.entry.gm[p_slot][off + i] * (acc_buf[off + i] * scale);
+                }
+            }
+        } else {
+            for (0..hc * d) |j| {
+                out[base + j] = s_hat_buf[j] + loaded.entry.gm[p_slot][j] * acc_buf[j];
+            }
         }
     }
     return out;
@@ -475,6 +562,8 @@ fn refCrossMix(
     errdefer gpa.free(out);
     const u_flat = try gpa.alloc(f32, hc * d);
     defer gpa.free(u_flat);
+    const acc_buf = try gpa.alloc(f32, hc * d);
+    defer gpa.free(acc_buf);
     const mid = try gpa.alloc(f32, r);
     defer gpa.free(mid);
 
@@ -501,7 +590,27 @@ fn refCrossMix(
         for (0..hc * d) |j| {
             var delta: f32 = 0;
             for (0..r) |k| delta += mid[k] * f32FromWord(wdt, mx.mix_b_t[k * hc * d + j]);
-            out[base + j] = mx.one_plus_dkappa[p_slot][j] * h_cur[base + j] + mx.gamma[p_slot][j] * delta;
+            acc_buf[j] = delta;
+        }
+        if (loaded.meta.delta_rms_match) {
+            for (0..hc) |h| {
+                const off = h * d;
+                var ss_x: f32 = 0;
+                var ss_acc: f32 = 0;
+                for (0..d) |i| {
+                    const xv = h_cur[base + off + i];
+                    ss_x += xv * xv;
+                    ss_acc += acc_buf[off + i] * acc_buf[off + i];
+                }
+                const scale = @sqrt(ss_x / @as(f32, @floatFromInt(d)) + eps) / @sqrt(ss_acc / @as(f32, @floatFromInt(d)) + eps);
+                for (0..d) |i| {
+                    out[base + off + i] = mx.one_plus_dkappa[p_slot][off + i] * h_cur[base + off + i] + mx.gamma[p_slot][off + i] * (acc_buf[off + i] * scale);
+                }
+            }
+        } else {
+            for (0..hc * d) |j| {
+                out[base + j] = mx.one_plus_dkappa[p_slot][j] * h_cur[base + j] + mx.gamma[p_slot][j] * acc_buf[j];
+            }
         }
     }
     return out;
@@ -1384,6 +1493,296 @@ test "qwen4 loop: T=3 sft_v21_t3 (rms_match + layer_tap + per_stream + F16 adapt
                 const logits = try sl.forward(ld.xfm, &.{tok0});
                 defer _ = mlx.mlx_array_free(logits);
                 try testing.expect(try readBf16BitsHash(logits, ld.xfm.s) != t3_decode_hash);
+            }
+        }
+    }.run);
+}
+
+test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0 zero-guard, sushi vs mlx bit-exact served logits, and 0 late pipelines (QWEN4_STQ_TINY)" {
+    try contract.qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+
+            const prompt_len: usize = @min(ids.len, 12);
+            const prompt = try a.alloc(i32, prompt_len);
+            defer a.free(prompt);
+            for (prompt, ids[0..prompt_len]) |*d, t| d.* = @intCast(t);
+            const tok0 = prompt[2 % prompt_len];
+
+            var geom: qwen4_loop.Geometry = undefined;
+            {
+                var probe: contract.Load = undefined;
+                try probe.prepare(Q, dir, true);
+                geom = geomOfConfig(&probe.config);
+                probe.config.deinit(a);
+            }
+
+            // Build paired v4 zero-LoRA adapters (`coda_lora_layers = 0`, 0 LoRA pairs):
+            //   1. `sushi/default_t3` (`sushi_compat = true`, pre-folded raw keys)
+            //   2. `mlx/default_t3`   (`sushi_compat = false`, raw + `*_tanh` keys)
+            //   3. `zero_b`           (`delta_rms_match = true`, `entry_b_t == 0` / `mix_b_t == 0` for acc==0 zero-guard)
+            const base_opts: SyntheticOpts = .{
+                .seed = 0x0004_35BA,
+                .num_passes = 3,
+                .core_start = 3,
+                .core_end = 6,
+                .mixer_layers = &.{ 3, 5 },
+                .mixer_source = .core_exit,
+                .s_hat_mode = .rms_match,
+                .coda_lora_layers = 0,
+                .cd_omega = 0.0,
+                .cd_ref = .first,
+                .cd_rms_mode = .per_stream,
+                .has_dflash_bridges = false,
+                .delta_rms_match = true,
+                .zero_loras = true,
+                .wdt = .bfloat16,
+            };
+            var sushi_opts = base_opts;
+            sushi_opts.sushi_compat = true;
+            sushi_opts.emit_tanh_keys = false;
+            var mlx_opts = base_opts;
+            mlx_opts.sushi_compat = false;
+            mlx_opts.emit_tanh_keys = true;
+            var zero_opts = sushi_opts;
+            zero_opts.zero_proj_b = true;
+
+            const sushi_dir = try writeSyntheticAdapterDir(a, tmp.dir, "sushi_t3", geom, sushi_opts);
+            defer a.free(sushi_dir);
+            const mlx_dir = try writeSyntheticAdapterDir(a, tmp.dir, "mlx_t3", geom, mlx_opts);
+            defer a.free(mlx_dir);
+            const zero_dir = try writeSyntheticAdapterDir(a, tmp.dir, "zero_b_t3", geom, zero_opts);
+            defer a.free(zero_dir);
+
+            // 1. Resident byte estimates must match loaded.residentBytes() and be identical across sushi/ vs mlx/.
+            var loaded_sushi = try qwen4_loop.load(a, io, sushi_dir, geom);
+            defer loaded_sushi.deinit();
+            var loaded_mlx = try qwen4_loop.load(a, io, mlx_dir, geom);
+            defer loaded_mlx.deinit();
+            try testing.expect(loaded_sushi.meta.delta_rms_match);
+            try testing.expect(loaded_mlx.meta.delta_rms_match);
+            try testing.expectEqual(loaded_sushi.residentBytes(), loaded_mlx.residentBytes());
+            try testing.expectEqual(loaded_sushi.residentBytes(), try qwen4_loop.estimateResidentBytesFromDir(a, io, sushi_dir));
+            try testing.expectEqual(loaded_mlx.residentBytes(), try qwen4_loop.estimateResidentBytesFromDir(a, io, mlx_dir));
+
+            // 2. Served Cooler load on `sushi/default_t3`: verify CPU f32 parity at L=1, L=4, L=36,
+            //    L=1 vs joined L=4 parity, solo & joined forward, 0 late pipelines, 0 MLX calls.
+            var sushi_prefill_hash: u64 = 0;
+            var sushi_decode_hash: u64 = 0;
+            {
+                var ld: contract.Load = undefined;
+                try ld.prepare(Q, dir, true);
+                ld.config.loop.spec = .{ .dir = sushi_dir, .depth = 3 };
+                ld.config.loop.source = .flag;
+                try ld.loadServed(dir);
+                var closed = false;
+                defer if (!closed) {
+                    _ = ld.close();
+                };
+
+                try testing.expect(ld.onEngine());
+                try testing.expect(ld.config.loop.active);
+                try testing.expectEqual(@as(u32, 3), ld.config.loop.depth);
+                const late_before = tensor_core.pipelines_late;
+
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+
+                // 2a. Explicit CPU F32 v4 reference parity at L=1, L=4 (decode arm) and L=36 (prefill arm) + L=1 vs L=4 parity!
+                {
+                    const wp = mlx.engine.widePhase();
+                    defer wp.end();
+                    const lp = ld.xfm.arch_state.qwen4.loop.?;
+                    const hc: usize = geom.hc_count;
+                    const d: usize = geom.hidden_size;
+
+                    var l1_entry_f32: []f32 = &.{};
+                    defer if (l1_entry_f32.len > 0) a.free(l1_entry_f32);
+                    var l1_mix_f32: []f32 = &.{};
+                    defer if (l1_mix_f32.len > 0) a.free(l1_mix_f32);
+
+                    for ([_]usize{ 1, 4, 8, 36 }) |rows| {
+                        var rng_a = std.Random.SplitMix64.init(0xD400_0001);
+                        var rng_p = std.Random.SplitMix64.init(0xD400_0002);
+                        const anc_f32 = try a.alloc(f32, rows * hc * d);
+                        defer a.free(anc_f32);
+                        const prv_f32 = try a.alloc(f32, rows * hc * d);
+                        defer a.free(prv_f32);
+                        for (anc_f32) |*v| v.* = f32FromBf16(bf16FromF32(nextUnit(&rng_a, 1.0)));
+                        for (prv_f32) |*v| v.* = f32FromBf16(bf16FromF32(nextUnit(&rng_p, 1.0)));
+
+                        const sh = [_]c_int{ @intCast(rows), 1, @intCast(hc * d) };
+                        const anc_arr = try makeArrFromF32(ld.xfm.s, anc_f32, &sh, .bfloat16);
+                        defer _ = mlx.mlx_array_free(anc_arr);
+                        const prv_arr = try makeArrFromF32(ld.xfm.s, prv_f32, &sh, .bfloat16);
+                        defer _ = mlx.mlx_array_free(prv_arr);
+
+                        const gpu_entry = try lp.applyEntry(ld.xfm.s, anc_arr, prv_arr, 2);
+                        defer _ = mlx.mlx_array_free(gpu_entry);
+                        const cpu_entry = try refWorkspaceEntry(a, &loaded_sushi, anc_f32, prv_f32, rows, 2);
+                        defer a.free(cpu_entry);
+                        const gpu_entry_f32 = try readF32Owned(a, gpu_entry, ld.xfm.s);
+                        defer a.free(gpu_entry_f32);
+                        try testing.expect(maxAbsDiff(cpu_entry, gpu_entry_f32) < 2.5e-2);
+
+                        var gpu_mix = try makeArrFromF32(ld.xfm.s, anc_f32, &sh, .bfloat16);
+                        defer _ = mlx.mlx_array_free(gpu_mix);
+                        try lp.applyCrossMixInto(ld.xfm.s, &gpu_mix, prv_arr, 3, 2);
+                        const cpu_mix = try refCrossMix(a, &loaded_sushi, anc_f32, prv_f32, rows, 3, 2);
+                        defer a.free(cpu_mix);
+                        const gpu_mix_f32 = try readF32Owned(a, gpu_mix, ld.xfm.s);
+                        defer a.free(gpu_mix_f32);
+                        try testing.expect(maxAbsDiff(cpu_mix, gpu_mix_f32) < 2.5e-2);
+
+                        if (rows == 1) {
+                            l1_entry_f32 = try a.dupe(f32, gpu_entry_f32);
+                            l1_mix_f32 = try a.dupe(f32, gpu_mix_f32);
+                        } else if (rows == 4 or rows == 8) {
+                            // Row 0 of joined L=4 and L=8 (crossing reduce.zig's 32-row threshold) must match solo L=1 bit-for-bit!
+                            try testing.expectEqualSlices(f32, l1_entry_f32, gpu_entry_f32[0 .. hc * d]);
+                            try testing.expectEqualSlices(f32, l1_mix_f32, gpu_mix_f32[0 .. hc * d]);
+                        }
+                    }
+                }
+
+                // 2b. Full solo prefill + decode + joined 2-row decode parity.
+                const sl = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer sl.deinit(a);
+                sl.ctx.enable_thinking = true;
+                sl.ctx.skip_lm_head = true;
+                const h0 = try sl.forward(ld.xfm, prompt);
+                sushi_prefill_hash = try readBf16BitsHash(h0, ld.xfm.s);
+                _ = mlx.mlx_array_free(h0);
+                sl.ctx.skip_lm_head = false;
+                const solo0 = try sl.forward(ld.xfm, &.{tok0});
+                defer _ = mlx.mlx_array_free(solo0);
+                sushi_decode_hash = try readBf16BitsHash(solo0, ld.xfm.s);
+
+                const j0 = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer j0.deinit(a);
+                const j1 = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer j1.deinit(a);
+                j0.ctx.enable_thinking = true;
+                j1.ctx.enable_thinking = true;
+                j0.ctx.skip_lm_head = true;
+                j1.ctx.skip_lm_head = true;
+                _ = mlx.mlx_array_free(try j0.forward(ld.xfm, prompt));
+                _ = mlx.mlx_array_free(try j1.forward(ld.xfm, prompt));
+                j0.ctx.skip_lm_head = false;
+                j1.ctx.skip_lm_head = false;
+                j0.bindPass(1);
+                j1.bindPass(1);
+                const next_toks = [_]u32{ @intCast(tok0), @intCast(tok0) };
+                const ctxs = [_]*trunk_mod.ForwardCtx{ &j0.ctx, &j1.ctx };
+                const joined = try qwen4_forward.forwardQwen4DecodeRows(ld.xfm, &next_toks, &ctxs, null);
+                defer {
+                    for (joined) |v| _ = mlx.mlx_array_free(v);
+                    a.free(joined);
+                }
+                try expectArraysClose(a, solo0, joined[0], ld.xfm.s, 1e-3);
+                try expectArraysClose(a, solo0, joined[1], ld.xfm.s, 1e-3);
+
+                try testing.expectEqual(late_before, tensor_core.pipelines_late);
+                closed = true;
+                try testing.expectEqual(@as(u64, 0), ld.close());
+            }
+
+            // 3. Served Cooler load on `mlx/default_t3`: MUST match `sushi/default_t3` BIT-FOR-BIT!
+            {
+                var ld: contract.Load = undefined;
+                try ld.prepare(Q, dir, true);
+                ld.config.loop.spec = .{ .dir = mlx_dir, .depth = 3 };
+                ld.config.loop.source = .flag;
+                try ld.loadServed(dir);
+                var closed = false;
+                defer if (!closed) {
+                    _ = ld.close();
+                };
+
+                const late_before = tensor_core.pipelines_late;
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+
+                const sl = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer sl.deinit(a);
+                sl.ctx.enable_thinking = true;
+                sl.ctx.skip_lm_head = true;
+                const h0 = try sl.forward(ld.xfm, prompt);
+                try testing.expectEqual(sushi_prefill_hash, try readBf16BitsHash(h0, ld.xfm.s));
+                _ = mlx.mlx_array_free(h0);
+                sl.ctx.skip_lm_head = false;
+                const logits = try sl.forward(ld.xfm, &.{tok0});
+                defer _ = mlx.mlx_array_free(logits);
+                try testing.expectEqual(sushi_decode_hash, try readBf16BitsHash(logits, ld.xfm.s));
+
+                try testing.expectEqual(late_before, tensor_core.pipelines_late);
+                closed = true;
+                try testing.expectEqual(@as(u64, 0), ld.close());
+            }
+
+            // 4. Zero-guard (`acc == 0` via `entry_b_t == 0` / `mix_b_t == 0`): zero NaN/Inf and exact CPU reference match!
+            {
+                var ld: contract.Load = undefined;
+                try ld.prepare(Q, dir, true);
+                ld.config.loop.spec = .{ .dir = zero_dir, .depth = 3 };
+                ld.config.loop.source = .flag;
+                try ld.loadServed(dir);
+                var closed = false;
+                defer if (!closed) {
+                    _ = ld.close();
+                };
+
+                {
+                    const turn = arch_handle.turnFor(ld.h, &ld.config);
+                    defer turn.end();
+                    const wp = mlx.engine.widePhase();
+                    defer wp.end();
+                    const lp = ld.xfm.arch_state.qwen4.loop.?;
+                    var loaded_zero = try qwen4_loop.load(a, io, zero_dir, geom);
+                    defer loaded_zero.deinit();
+
+                    const rows: usize = 2;
+                    const hc: usize = geom.hc_count;
+                    const d: usize = geom.hidden_size;
+                    var rng = std.Random.SplitMix64.init(0x2E80_0004);
+                    const anc_f32 = try a.alloc(f32, rows * hc * d);
+                    defer a.free(anc_f32);
+                    const prv_f32 = try a.alloc(f32, rows * hc * d);
+                    defer a.free(prv_f32);
+                    for (anc_f32) |*v| v.* = f32FromBf16(bf16FromF32(nextUnit(&rng, 1.0)));
+                    for (prv_f32) |*v| v.* = f32FromBf16(bf16FromF32(nextUnit(&rng, 1.0)));
+
+                    const sh = [_]c_int{ @intCast(rows), 1, @intCast(hc * d) };
+                    const anc_arr = try makeArrFromF32(ld.xfm.s, anc_f32, &sh, .bfloat16);
+                    defer _ = mlx.mlx_array_free(anc_arr);
+                    const prv_arr = try makeArrFromF32(ld.xfm.s, prv_f32, &sh, .bfloat16);
+                    defer _ = mlx.mlx_array_free(prv_arr);
+
+                    const gpu_entry = try lp.applyEntry(ld.xfm.s, anc_arr, prv_arr, 1);
+                    defer _ = mlx.mlx_array_free(gpu_entry);
+                    const cpu_entry = try refWorkspaceEntry(a, &loaded_zero, anc_f32, prv_f32, rows, 1);
+                    defer a.free(cpu_entry);
+                    const gpu_entry_f32 = try readF32Owned(a, gpu_entry, ld.xfm.s);
+                    defer a.free(gpu_entry_f32);
+                    for (gpu_entry_f32) |v| try testing.expect(std.math.isFinite(v));
+                    try testing.expect(maxAbsDiff(cpu_entry, gpu_entry_f32) < 2e-2);
+
+                    var gpu_mix = try makeArrFromF32(ld.xfm.s, anc_f32, &sh, .bfloat16);
+                    defer _ = mlx.mlx_array_free(gpu_mix);
+                    try lp.applyCrossMixInto(ld.xfm.s, &gpu_mix, prv_arr, 3, 1);
+                    const cpu_mix = try refCrossMix(a, &loaded_zero, anc_f32, prv_f32, rows, 3, 1);
+                    defer a.free(cpu_mix);
+                    const gpu_mix_f32 = try readF32Owned(a, gpu_mix, ld.xfm.s);
+                    defer a.free(gpu_mix_f32);
+                    for (gpu_mix_f32) |v| try testing.expect(std.math.isFinite(v));
+                    try testing.expect(maxAbsDiff(cpu_mix, gpu_mix_f32) < 2e-2);
+                }
+                closed = true;
+                try testing.expectEqual(@as(u64, 0), ld.close());
             }
         }
     }.run);

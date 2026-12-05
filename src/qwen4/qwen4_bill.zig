@@ -65,9 +65,11 @@ pub fn loopExtraLayerCounts(config: *const model_mod.ModelConfig, core_start_opt
         }
         return .{ .attn = extra_passes *| core_attn, .linear = extra_passes *| core_lin };
     }
-    // Default Flash-Next core span (`[L/3, 2L/3)`, e.g. 16..32 on 48L = 4 QSA + 12 GDN).
-    const cs: u32 = config.num_hidden_layers / 3;
-    const ce: u32 = @min(cs + @max(config.num_hidden_layers / 3, 1), config.num_hidden_layers);
+    // Default core span: `[12, 28)` (4 QSA + 12 GDN) on 40L `qwen4_moe` (`Looped-Qwen4-35B-A3B`),
+    // otherwise `[L/3, 2L/3)` (e.g. `16..32` on 48L Flash-Next = 4 QSA + 12 GDN).
+    const is_qwen4_moe_40 = config.num_hidden_layers == 40 and std.mem.eql(u8, config.model_type, "qwen4_moe");
+    const cs: u32 = if (is_qwen4_moe_40) 12 else config.num_hidden_layers / 3;
+    const ce: u32 = if (is_qwen4_moe_40) 28 else @min(cs + @max(config.num_hidden_layers / 3, 1), config.num_hidden_layers);
     var core_attn: u64 = 0;
     var core_lin: u64 = 0;
     var li: u32 = cs;

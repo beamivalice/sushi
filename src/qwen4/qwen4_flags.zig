@@ -101,7 +101,7 @@ pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, 
     const eff_ref = mt.effectiveCdRef(use.loop);
     return std.fmt.bufPrint(
         buf,
-        "[qwen4] loop: layers {d}..{d} run {d} pass(es) ({d} trained, mixers={d} {s}, s_hat={s}, cd={d:.3}/{s}/{s})",
+        "[qwen4] loop: layers {d}..{d} run {d} pass(es) ({d} trained, mixers={d} {s}, s_hat={s}{s}, cd={d:.3}/{s}/{s})",
         .{
             mt.core_start,
             mt.core_end - 1,
@@ -110,6 +110,7 @@ pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, 
             mt.mixer_layers_len,
             @tagName(mt.mixer_source),
             @tagName(mt.s_hat_mode),
+            if (mt.delta_rms_match) ", delta_rms_match" else "",
             eff_omega,
             @tagName(eff_ref),
             @tagName(mt.loop_cd_rms_mode),
@@ -171,4 +172,41 @@ test "qwen4 flags: loop flags accepted on Cooler, refused on MLX engine/gap and 
     c.expert_layout = .mxfp4_split;
     try std.testing.expect(!flags.supportsLoop(&c));
     try std.testing.expect(std.mem.indexOf(u8, flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }).?, "Sushi Cooler") != null);
+}
+
+test "qwen4 flags: qwen4_moe Cooler pack supportsLoop and loopBootLine tags delta_rms_match iff active" {
+    const c: model.ModelConfig = .{
+        .model_type = "qwen4_moe",
+        .num_hidden_layers = 40,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .pair1,
+        .cooler = .{ .for_test = true },
+    };
+    try std.testing.expect(flags.supportsLoop(&c));
+    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true, .depth = 3 } }) == null);
+
+    var mt: qwen4_loop.Meta = .{
+        .sha256 = @splat(0),
+        .num_passes = 3,
+        .core_start = 12,
+        .core_end = 28,
+        .hc_count = 4,
+        .hidden_size = 2048,
+        .mixer_layers_len = 4,
+        .mixer_source = .core_exit,
+        .s_hat_mode = .rms_match,
+        .coda_lora_layers = 0,
+        .loop_cd_ref = .first,
+        .loop_cd_rms_mode = .per_stream,
+        .delta_rms_match = false,
+        .dtype = .bfloat16,
+        .tensor_count = 36,
+    };
+    var buf: [256]u8 = undefined;
+    const v3_line = loopBootLine(&c, .{ .loop = .{ .enabled = true, .depth = 3 } }, mt, &buf).?;
+    try std.testing.expect(std.mem.indexOf(u8, v3_line, "delta_rms_match") == null);
+
+    mt.delta_rms_match = true;
+    const v4_line = loopBootLine(&c, .{ .loop = .{ .enabled = true, .depth = 3 } }, mt, &buf).?;
+    try std.testing.expect(std.mem.indexOf(u8, v4_line, ", delta_rms_match,") != null);
 }

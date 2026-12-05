@@ -21,7 +21,7 @@ pub const WorkspaceEntryGpu = struct {
     norm_s_w: A = .{ .ctx = null }, // F32 [hc, D]
     norm_a_w: A = .{ .ctx = null }, // F32 [hc, D]
     a_flat_t: A = .{ .ctx = null }, // W_DT [r_entry, 2 * hc * D] (interleaved per stream: [ns_0, na_0, ...])
-    b_per_hc: A = .{ .ctx = null }, // W_DT [hc, r_entry, D]
+    b_per_hc: A = .{ .ctx = null }, // W_DT [hc, r_entry, D] (v3) or [r_entry, hc * D] (v4 delta_rms_match)
     rank: c_int = 0,
     gs_tanh: []A = &.{}, // [pass_slots] F32 [hc, D]
     gm: []A = &.{}, // [pass_slots] F32 [hc, D]
@@ -47,7 +47,7 @@ pub const CrossMixerGpu = struct {
     layer_id: u32 = 0,
     norm_w: A = .{ .ctx = null }, // F32 [hc, D]
     a_flat_t: A = .{ .ctx = null }, // W_DT [r_mix, hc * D]
-    b_per_hc: A = .{ .ctx = null }, // W_DT [hc, r_mix, D]
+    b_per_hc: A = .{ .ctx = null }, // W_DT [hc, r_mix, D] (v3) or [r_mix, hc * D] (v4 delta_rms_match)
     rank: c_int = 0,
     one_plus_dkappa: []A = &.{}, // [pass_slots] F32 [hc, D]
     gamma: []A = &.{}, // [pass_slots] F32 [hc, D]
@@ -80,6 +80,9 @@ pub const LoopRuntime = struct {
     w_dtype: mlx.mlx_dtype,
     digest: u64,
     resident_bytes: u64,
+    /// Pre-uploaded `.float32` scalars for `delta_rms_match` (`1e-6`, `1.0`), avoiding host-ring writes in plans.
+    eps_f32: A = .{ .ctx = null },
+    one_f32: A = .{ .ctx = null },
     entry: WorkspaceEntryGpu = .{},
     mixers: []CrossMixerGpu = &.{},
     /// Flat `[pass_slots * core_len]` core LoRAs.
@@ -88,6 +91,10 @@ pub const LoopRuntime = struct {
     coda_loras: []LayerLoraGpu = &.{},
 
     pub fn deinit(self: *LoopRuntime) void {
+        inline for (.{ &self.eps_f32, &self.one_f32 }) |p| {
+            if (p.ctx != null) _ = mlx.mlx_array_free(p.*);
+            p.* = .{ .ctx = null };
+        }
         self.entry.deinit(self.gpa);
         for (self.mixers) |*m| m.deinit(self.gpa);
         if (self.mixers.len > 0) self.gpa.free(self.mixers);
@@ -165,30 +172,116 @@ pub const LoopRuntime = struct {
         const mid2 = try loop_ops.loraDown(s, cat2, self.entry.a_flat_t);
         defer _ = mlx.mlx_array_free(mid2);
 
-        var mid1 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mid1);
-        try mlx.check(mlx.mlx_reshape(&mid1, mid2, &[_]c_int{ rows, 1, self.entry.rank }, 3, s));
-        var mid3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mid3);
-        try mlx.check(mlx.mlx_tile(&mid3, mid1, &[_]c_int{ 1, hc, 1 }, 3, s));
+        const out3 = if (self.meta.delta_rms_match)
+            try self.applyEntryDeltaRmsMatch(s, anchor3, prev3, nc.stats, mid2, p_slot, rows, hc, d, mlx.mlx_array_dtype(anchor_bhc))
+        else blk_v3: {
+            var mid1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mid1);
+            try mlx.check(mlx.mlx_reshape(&mid1, mid2, &[_]c_int{ rows, 1, self.entry.rank }, 3, s));
+            var mid3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mid3);
+            try mlx.check(mlx.mlx_tile(&mid3, mid1, &[_]c_int{ 1, hc, 1 }, 3, s));
 
-        const out3 = try loop_ops.entryUpMix(s, anchor3, prev3, nc.stats, mid3, .{
-            .gs = self.entry.gs_tanh[p_slot],
-            .gm = self.entry.gm[p_slot],
-            .a_t = self.entry.a_flat_t,
-            .b = self.entry.b_per_hc,
-            .norm_s_w = self.entry.norm_s_w,
-            .norm_a_w = self.entry.norm_a_w,
-            .s_hat_mode = self.s_hat_mode,
-            .gs_is_tanh = true,
-            .eps = 1e-6,
-        });
+            break :blk_v3 try loop_ops.entryUpMix(s, anchor3, prev3, nc.stats, mid3, .{
+                .gs = self.entry.gs_tanh[p_slot],
+                .gm = self.entry.gm[p_slot],
+                .a_t = self.entry.a_flat_t,
+                .b = self.entry.b_per_hc,
+                .norm_s_w = self.entry.norm_s_w,
+                .norm_a_w = self.entry.norm_a_w,
+                .s_hat_mode = self.s_hat_mode,
+                .gs_is_tanh = true,
+                .eps = 1e-6,
+            });
+        };
         defer _ = mlx.mlx_array_free(out3);
 
         var out_bhc = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(out_bhc);
         try mlx.check(mlx.mlx_reshape(&out_bhc, out3, &[_]c_int{ b_dim, l_dim, hc * d }, 3, s));
         return out_bhc;
+    }
+
+    /// Open-Channel `v4` (`delta_rms_match == true`) `HCWorkspaceEntry`:
+    /// `acc = mid @ b` (f32 `[rows, hc, D]`), `acc_hat = acc * (rms_a / sqrt(mean_d(acc^2) + eps))`,
+    /// `mixed = anchor + gs_tanh * (s_hat - anchor)` (f32), `out = cast(mixed + gm_tanh * acc_hat, act_dtype)`.
+    fn applyEntryDeltaRmsMatch(
+        self: *const LoopRuntime,
+        s: S,
+        anchor3: A,
+        prev3: A,
+        stats: A,
+        mid2: A,
+        p_slot: usize,
+        rows: c_int,
+        hc: c_int,
+        d: c_int,
+        act_dtype: mlx.mlx_dtype,
+    ) !A {
+        const acc = try projectUpF32(s, mid2, self.entry.b_per_hc, rows, hc, d);
+        defer _ = mlx.mlx_array_free(acc);
+
+        const rms_s = try sliceStatsCol(s, stats, rows, hc, 0);
+        defer _ = mlx.mlx_array_free(rms_s);
+        const rms_a = try sliceStatsCol(s, stats, rows, hc, 1);
+        defer _ = mlx.mlx_array_free(rms_a);
+        const s_scale = try sliceStatsCol(s, stats, rows, hc, 2);
+        defer _ = mlx.mlx_array_free(s_scale);
+
+        const rms_acc = try perStreamRmsF32(s, acc, self.eps_f32);
+        defer _ = mlx.mlx_array_free(rms_acc);
+        var acc_scale = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(acc_scale);
+        try mlx.check(mlx.mlx_divide(&acc_scale, rms_a, rms_acc, s));
+        var acc_hat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(acc_hat);
+        try mlx.check(mlx.mlx_multiply(&acc_hat, acc, acc_scale, s));
+
+        const af = try astypeOwned(s, anchor3, .float32);
+        defer _ = mlx.mlx_array_free(af);
+        const pf = try astypeOwned(s, prev3, .float32);
+        defer _ = mlx.mlx_array_free(pf);
+
+        var one_plus_nw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(one_plus_nw);
+        try mlx.check(mlx.mlx_add(&one_plus_nw, self.one_f32, self.entry.norm_s_w, s));
+        var one_plus_nw3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(one_plus_nw3);
+        try mlx.check(mlx.mlx_reshape(&one_plus_nw3, one_plus_nw, &[_]c_int{ 1, hc, d }, 3, s));
+
+        var pf_norm = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pf_norm);
+        try mlx.check(mlx.mlx_divide(&pf_norm, pf, rms_s, s));
+        var ns = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ns);
+        try mlx.check(mlx.mlx_multiply(&ns, pf_norm, one_plus_nw3, s));
+        var s_hat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(s_hat);
+        try mlx.check(mlx.mlx_multiply(&s_hat, ns, s_scale, s));
+
+        var diff = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(diff);
+        try mlx.check(mlx.mlx_subtract(&diff, s_hat, af, s));
+        var gs3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gs3);
+        try mlx.check(mlx.mlx_reshape(&gs3, self.entry.gs_tanh[p_slot], &[_]c_int{ 1, hc, d }, 3, s));
+        var gs_diff = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gs_diff);
+        try mlx.check(mlx.mlx_multiply(&gs_diff, gs3, diff, s));
+        var mixed = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mixed);
+        try mlx.check(mlx.mlx_add(&mixed, af, gs_diff, s));
+
+        var gm3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gm3);
+        try mlx.check(mlx.mlx_reshape(&gm3, self.entry.gm[p_slot], &[_]c_int{ 1, hc, d }, 3, s));
+        var gm_acc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gm_acc);
+        try mlx.check(mlx.mlx_multiply(&gm_acc, gm3, acc_hat, s));
+        var out_f32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(out_f32);
+        try mlx.check(mlx.mlx_add(&out_f32, mixed, gm_acc, s));
+        return astypeOwned(s, out_f32, act_dtype);
     }
 
     /// Fused `GroupedCrossPassMixer` in-place on `h_cur_bhc.*` (`[B, L, hc * D]`) if `lid` is in `mixer_layers`.
@@ -217,13 +310,6 @@ pub const LoopRuntime = struct {
         const mid2 = try loop_ops.loraDown(s, u_2d, mixer.a_flat_t);
         defer _ = mlx.mlx_array_free(mid2);
 
-        var mid1 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mid1);
-        try mlx.check(mlx.mlx_reshape(&mid1, mid2, &[_]c_int{ rows, 1, mixer.rank }, 3, s));
-        var mid3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mid3);
-        try mlx.check(mlx.mlx_tile(&mid3, mid1, &[_]c_int{ 1, hc, 1 }, 3, s));
-
         // Transfer sole ownership into 3D view so `crossUpMixInto` can write in-place (0 B allocation).
         var h3 = mlx.mlx_array_new();
         var h_live = h_cur_bhc.*;
@@ -231,25 +317,88 @@ pub const LoopRuntime = struct {
         errdefer if (h_live.ctx != null) {
             _ = mlx.mlx_array_free(h_live);
         };
+        const act_dtype = mlx.mlx_array_dtype(h_live);
         try mlx.check(mlx.mlx_reshape(&h3, h_live, &[_]c_int{ rows, hc, d }, 3, s));
         _ = mlx.mlx_array_free(h_live);
         h_live = .{ .ctx = null };
         defer _ = mlx.mlx_array_free(h3);
 
-        const out3 = try loop_ops.crossUpMixInto(
-            s,
-            h3,
-            mid3,
-            mixer.b_per_hc,
-            mixer.one_plus_dkappa[p_slot],
-            mixer.gamma[p_slot],
-        );
+        const out3 = if (self.meta.delta_rms_match)
+            try self.applyCrossMixDeltaRmsMatch(s, h3, mid2, mixer, p_slot, rows, hc, d, act_dtype)
+        else blk_v3: {
+            var mid1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mid1);
+            try mlx.check(mlx.mlx_reshape(&mid1, mid2, &[_]c_int{ rows, 1, mixer.rank }, 3, s));
+            var mid3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mid3);
+            try mlx.check(mlx.mlx_tile(&mid3, mid1, &[_]c_int{ 1, hc, 1 }, 3, s));
+
+            break :blk_v3 try loop_ops.crossUpMixInto(
+                s,
+                h3,
+                mid3,
+                mixer.b_per_hc,
+                mixer.one_plus_dkappa[p_slot],
+                mixer.gamma[p_slot],
+            );
+        };
         defer _ = mlx.mlx_array_free(out3);
 
         var out_bhc = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(out_bhc);
         try mlx.check(mlx.mlx_reshape(&out_bhc, out3, &[_]c_int{ b_dim, l_dim, hc * d }, 3, s));
         h_cur_bhc.* = out_bhc;
+    }
+
+    /// Open-Channel `v4` (`delta_rms_match == true`) `HCCrossPassMixer`:
+    /// `acc = mid @ b` (f32 `[rows, hc, D]`), `acc_hat = acc * (rms_x / rms_acc)`,
+    /// `out = cast(one_plus_dkappa_tanh * x + gamma_tanh * acc_hat, act_dtype)`.
+    fn applyCrossMixDeltaRmsMatch(
+        self: *const LoopRuntime,
+        s: S,
+        h3: A,
+        mid2: A,
+        mixer: *const CrossMixerGpu,
+        p_slot: usize,
+        rows: c_int,
+        hc: c_int,
+        d: c_int,
+        act_dtype: mlx.mlx_dtype,
+    ) !A {
+        const acc = try projectUpF32(s, mid2, mixer.b_per_hc, rows, hc, d);
+        defer _ = mlx.mlx_array_free(acc);
+
+        const xf = try astypeOwned(s, h3, .float32);
+        defer _ = mlx.mlx_array_free(xf);
+
+        const rms_x = try perStreamRmsF32(s, xf, self.eps_f32);
+        defer _ = mlx.mlx_array_free(rms_x);
+        const rms_acc = try perStreamRmsF32(s, acc, self.eps_f32);
+        defer _ = mlx.mlx_array_free(rms_acc);
+        var acc_scale = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(acc_scale);
+        try mlx.check(mlx.mlx_divide(&acc_scale, rms_x, rms_acc, s));
+        var acc_hat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(acc_hat);
+        try mlx.check(mlx.mlx_multiply(&acc_hat, acc, acc_scale, s));
+
+        var dk3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dk3);
+        try mlx.check(mlx.mlx_reshape(&dk3, mixer.one_plus_dkappa[p_slot], &[_]c_int{ 1, hc, d }, 3, s));
+        var gm3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gm3);
+        try mlx.check(mlx.mlx_reshape(&gm3, mixer.gamma[p_slot], &[_]c_int{ 1, hc, d }, 3, s));
+
+        var dk_x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dk_x);
+        try mlx.check(mlx.mlx_multiply(&dk_x, dk3, xf, s));
+        var gm_acc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gm_acc);
+        try mlx.check(mlx.mlx_multiply(&gm_acc, gm3, acc_hat, s));
+        var out_f32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(out_f32);
+        try mlx.check(mlx.mlx_add(&out_f32, dk_x, gm_acc, s));
+        return astypeOwned(s, out_f32, act_dtype);
     }
 
     /// LoopCD-Hidden on `[B, L, hc * D]` streams honoring `cd_rms_mode` (`.global` / `.per_stream`) and
@@ -296,8 +445,153 @@ pub const LoopRuntime = struct {
         if (act_dtype != .float32) {
             try warmF32BaseLoraUp(s, self.w_dtype);
         }
+        // When Open-Channel `v4` (`delta_rms_match`) is active, warm its exact real-shape entry & mixer
+        // paths across solo (`L=1`), joined decode (`L=2`), and wide prefill (`L=36`) so 0 late PSOs compile.
+        if (self.meta.delta_rms_match) {
+            try self.warmDeltaRmsMatchPsos(s, act_dtype);
+        }
+    }
+
+    fn warmDeltaRmsMatchPsos(self: *const LoopRuntime, s: S, act_dtype: mlx.mlx_dtype) !void {
+        const hc: c_int = @intCast(self.meta.hc_count);
+        const d: c_int = @intCast(self.meta.hidden_size);
+        const width = hc * d;
+        for ([_]c_int{ 1, 2, 36 }) |l_cur| {
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            if (mlx.engine.isStream(s)) {
+                try mlx.check(mlx.engine.zerosOnGpu(&x, &.{ 1, l_cur, width }, act_dtype));
+            } else {
+                try mlx.check(mlx.mlx_zeros(&x, &[_]c_int{ 1, l_cur, width }, 3, act_dtype, s));
+            }
+            const e_out = try self.applyEntry(s, x, x, 1);
+            defer _ = mlx.mlx_array_free(e_out);
+            try mlx.check(mlx.mlx_array_eval(e_out));
+
+            if (self.mixers.len > 0) {
+                var h_mix = mlx.mlx_array_new();
+                defer if (h_mix.ctx != null) {
+                    _ = mlx.mlx_array_free(h_mix);
+                };
+                if (mlx.engine.isStream(s)) {
+                    try mlx.check(mlx.engine.zerosOnGpu(&h_mix, &.{ 1, l_cur, width }, act_dtype));
+                } else {
+                    try mlx.check(mlx.mlx_zeros(&h_mix, &[_]c_int{ 1, l_cur, width }, 3, act_dtype, s));
+                }
+                try self.applyCrossMixInto(s, &h_mix, x, self.mixers[0].layer_id, 1);
+                try mlx.check(mlx.mlx_array_eval(h_mix));
+            }
+        }
     }
 };
+
+fn astypeOwned(s: S, x: A, dt: mlx.mlx_dtype) !A {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    if (mlx.mlx_array_dtype(x) == dt) {
+        try mlx.check(mlx.mlx_array_set(&out, x));
+        return out;
+    }
+    try mlx.check(mlx.mlx_astype(&out, x, dt, s));
+    return out;
+}
+
+fn sliceStatsCol(s: S, stats: A, rows: c_int, hc: c_int, col: c_int) !A {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    const start = [_]c_int{ 0, 0, col };
+    const stop = [_]c_int{ rows, hc, col + 1 };
+    const step = [_]c_int{ 1, 1, 1 };
+    try mlx.check(mlx.mlx_slice(&out, stats, &start, 3, &stop, 3, &step, 3, s));
+    return out;
+}
+
+/// Per-`(row, stream)` RMS in `.float32`: `sqrt(mean_d(x^2) + eps)` -> `[rows, hc, 1]`.
+fn perStreamRmsF32(s: S, x_f32: A, eps_f32: A) !A {
+    var sq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sq);
+    try mlx.check(mlx.mlx_square(&sq, x_f32, s));
+    var mean = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mean);
+    try mlx.check(mlx.mlx_mean_axis(&mean, sq, 2, true, s));
+    var var_eps = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(var_eps);
+    try mlx.check(mlx.mlx_add(&var_eps, mean, eps_f32, s));
+    var rms = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(rms);
+    try mlx.check(mlx.mlx_sqrt(&rms, var_eps, s));
+    return rms;
+}
+
+/// Projects `mid2: [rows, R]` (`.float32`) through `b` (`[R, hc * D]`, `[hc, R, D]`, or `[R, D]`)
+/// into `.float32` `[rows, hc, D]`. Uses `loop_ops.loraUpAdd` on `rows <= joined_rows_cap` for
+/// bit-exact `L = 1..32` parity and full f32 accumulation, and Cooler `mlx_matmul` on wide prefill.
+fn projectUpF32(s: S, mid2: A, b: A, rows: c_int, hc: c_int, d: c_int) !A {
+    const bsh = mlx.getShape(b);
+    const hc_d = hc * d;
+
+    var b2_owned: ?A = null;
+    defer if (b2_owned) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var shared_streams = false;
+    var b2: A = undefined;
+
+    if (bsh.len == 2 and bsh[1] == hc_d) {
+        b2 = b;
+    } else if (bsh.len == 2 and bsh[1] == d) {
+        b2 = b;
+        shared_streams = hc > 1;
+    } else if (bsh.len == 3 and bsh[0] == hc and bsh[2] == d) {
+        var bt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bt);
+        try mlx.check(mlx.mlx_transpose_axes(&bt, b, &[_]c_int{ 1, 0, 2 }, 3, s));
+        var bc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bc);
+        try mlx.check(mlx.mlx_contiguous(&bc, bt, false, s));
+        var flat = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, bc, &[_]c_int{ bsh[1], hc_d }, 2, s));
+        b2_owned = flat;
+        b2 = flat;
+    } else {
+        return error.TensorShape;
+    }
+
+    const out_cols: c_int = if (shared_streams) d else hc_d;
+    const acc2 = if (@as(usize, @intCast(rows)) <= loop_ops.joined_rows_cap) blk_dec: {
+        var zeros = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(zeros);
+        if (mlx.engine.isStream(s)) {
+            try mlx.check(mlx.engine.zerosOnGpu(&zeros, &.{ rows, out_cols }, .bfloat16));
+        } else {
+            try mlx.check(mlx.mlx_zeros(&zeros, &[_]c_int{ rows, out_cols }, 2, .bfloat16, s));
+        }
+        break :blk_dec try loop_ops.loraUpAdd(s, zeros, mid2, b2, 1.0, .trainer, .float32);
+    } else blk_pf: {
+        const b_f32 = try astypeOwned(s, b2, .float32);
+        defer _ = mlx.mlx_array_free(b_f32);
+        var mm = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(mm);
+        try mlx.check(mlx.mlx_matmul(&mm, mid2, b_f32, s));
+        break :blk_pf mm;
+    };
+    defer _ = mlx.mlx_array_free(acc2);
+
+    if (!shared_streams) {
+        var acc3 = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(acc3);
+        try mlx.check(mlx.mlx_reshape(&acc3, acc2, &[_]c_int{ rows, hc, d }, 3, s));
+        return acc3;
+    }
+    var acc1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(acc1);
+    try mlx.check(mlx.mlx_reshape(&acc1, acc2, &[_]c_int{ rows, 1, d }, 3, s));
+    var acc3 = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(acc3);
+    try mlx.check(mlx.mlx_tile(&acc3, acc1, &[_]c_int{ 1, hc, 1 }, 3, s));
+    return acc3;
+}
 
 fn warmCrossDtypeLoopPsos(s: S, act_dt: mlx.mlx_dtype, w_dt: mlx.mlx_dtype) !void {
     const l_dec: c_int = 2;
@@ -614,8 +908,15 @@ pub fn initFromLoaded(
     const d: usize = mt.hidden_size;
     const pass_slots: usize = mt.num_passes - 1;
 
+    if (mt.delta_rms_match) {
+        const eps_val = [_]f32{1e-6};
+        const one_val = [_]f32{1.0};
+        rt.eps_f32 = try uploadF32(s, &eps_val, &.{}, &eval_list, gpa);
+        rt.one_f32 = try uploadF32(s, &one_val, &.{}, &eval_list, gpa);
+    }
+
     // 1. Workspace entry: reorder entry_a_t [2*hc*D, r] -> interleaved transposed [r, 2*hc*D];
-    //    split entry_b_t [r, hc*D] -> [hc, r, D].
+    //    keep entry_b_t as [r, hc*D] for v4 `delta_rms_match`, or split to [hc, r, D] for v3 `entryUpMix`.
     rt.entry.rank = @intCast(loaded.entry.rank);
     rt.entry.norm_s_w = try uploadF32(s, loaded.entry.norm_s, &.{ @intCast(hc), @intCast(d) }, &eval_list, gpa);
     rt.entry.norm_a_w = try uploadF32(s, loaded.entry.norm_a, &.{ @intCast(hc), @intCast(d) }, &eval_list, gpa);
@@ -637,16 +938,20 @@ pub fn initFromLoaded(
         }
         rt.entry.a_flat_t = try uploadWords(s, a_buf, &.{ @intCast(r), @intCast(2 * hc * d) }, w_dt, &eval_list, gpa);
 
-        const b_buf = try gpa.alloc(u16, hc * r * d);
-        defer gpa.free(b_buf);
-        for (0..hc) |h| {
-            for (0..r) |ri| {
-                for (0..d) |di| {
-                    b_buf[(h * r + ri) * d + di] = loaded.entry.entry_b_t[ri * (hc * d) + h * d + di];
+        if (mt.delta_rms_match) {
+            rt.entry.b_per_hc = try uploadWords(s, loaded.entry.entry_b_t, &.{ @intCast(r), @intCast(hc * d) }, w_dt, &eval_list, gpa);
+        } else {
+            const b_buf = try gpa.alloc(u16, hc * r * d);
+            defer gpa.free(b_buf);
+            for (0..hc) |h| {
+                for (0..r) |ri| {
+                    for (0..d) |di| {
+                        b_buf[(h * r + ri) * d + di] = loaded.entry.entry_b_t[ri * (hc * d) + h * d + di];
+                    }
                 }
             }
+            rt.entry.b_per_hc = try uploadWords(s, b_buf, &.{ @intCast(hc), @intCast(r), @intCast(d) }, w_dt, &eval_list, gpa);
         }
-        rt.entry.b_per_hc = try uploadWords(s, b_buf, &.{ @intCast(hc), @intCast(r), @intCast(d) }, w_dt, &eval_list, gpa);
     }
     rt.entry.gs_tanh = try gpa.alloc(A, pass_slots);
     @memset(rt.entry.gs_tanh, .{ .ctx = null });
@@ -657,7 +962,8 @@ pub fn initFromLoaded(
         rt.entry.gm[ps] = try uploadF32(s, loaded.entry.gm[ps], &.{ @intCast(hc), @intCast(d) }, &eval_list, gpa);
     }
 
-    // 2. Cross-pass mixers: transpose mix_a_t [hc*D, r] -> [r, hc*D]; split mix_b_t [r, hc*D] -> [hc, r, D].
+    // 2. Cross-pass mixers: transpose mix_a_t [hc*D, r] -> [r, hc*D];
+    //    keep mix_b_t as [r, hc*D] for v4 `delta_rms_match`, or split to [hc, r, D] for v3 `crossUpMixInto`.
     if (loaded.mixers.len > 0) {
         rt.mixers = try gpa.alloc(CrossMixerGpu, loaded.mixers.len);
         @memset(rt.mixers, .{});
@@ -667,16 +973,20 @@ pub fn initFromLoaded(
             dst_m.norm_w = try uploadF32(s, src_m.norm, &.{ @intCast(hc), @intCast(d) }, &eval_list, gpa);
             const r: usize = src_m.rank;
             dst_m.a_flat_t = try uploadTransposedA(gpa, s, src_m.mix_a_t, hc * d, r, w_dt, &eval_list);
-            const b_buf = try gpa.alloc(u16, hc * r * d);
-            defer gpa.free(b_buf);
-            for (0..hc) |h| {
-                for (0..r) |ri| {
-                    for (0..d) |di| {
-                        b_buf[(h * r + ri) * d + di] = src_m.mix_b_t[ri * (hc * d) + h * d + di];
+            if (mt.delta_rms_match) {
+                dst_m.b_per_hc = try uploadWords(s, src_m.mix_b_t, &.{ @intCast(r), @intCast(hc * d) }, w_dt, &eval_list, gpa);
+            } else {
+                const b_buf = try gpa.alloc(u16, hc * r * d);
+                defer gpa.free(b_buf);
+                for (0..hc) |h| {
+                    for (0..r) |ri| {
+                        for (0..d) |di| {
+                            b_buf[(h * r + ri) * d + di] = src_m.mix_b_t[ri * (hc * d) + h * d + di];
+                        }
                     }
                 }
+                dst_m.b_per_hc = try uploadWords(s, b_buf, &.{ @intCast(hc), @intCast(r), @intCast(d) }, w_dt, &eval_list, gpa);
             }
-            dst_m.b_per_hc = try uploadWords(s, b_buf, &.{ @intCast(hc), @intCast(r), @intCast(d) }, w_dt, &eval_list, gpa);
             dst_m.one_plus_dkappa = try gpa.alloc(A, pass_slots);
             @memset(dst_m.one_plus_dkappa, .{ .ctx = null });
             dst_m.gamma = try gpa.alloc(A, pass_slots);

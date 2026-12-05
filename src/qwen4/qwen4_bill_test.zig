@@ -3242,6 +3242,15 @@ test "qwen4_bill: loop off/T=1 is byte-exact unchanged; T=2 and T=3 monotonicall
     try t.expectEqual(@as(u64, 8), counts3.attn);
     try t.expectEqual(@as(u64, 24), counts3.linear);
 
+    // Default Qwen4-35B-A3B (`qwen4_moe` 40L) core [12..28): 4 QSA + 12 GDN per extra pass.
+    var moe40_cfg = base_cfg;
+    moe40_cfg.model_type = "qwen4_moe";
+    moe40_cfg.num_hidden_layers = 40;
+    moe40_cfg.loop = .{ .active = true, .depth = 3, .trained_passes = 3 };
+    const moe_counts3 = qb.loopExtraLayerCounts(&moe40_cfg, null, null);
+    try t.expectEqual(@as(u64, 8), moe_counts3.attn);
+    try t.expectEqual(@as(u64, 24), moe_counts3.linear);
+
     // Retained checkpoints pack extra-pass QSA K/V (`cp_max * extra_trunk_kv` per token) and thoughtPoint bills extra GDN bytes.
     const tiers = TierGuard.pin(true, 0);
     defer tiers.restore();
