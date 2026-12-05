@@ -52,10 +52,9 @@ const View = struct {
     head: weights.Lin,
     geo: Geometry,
     banks: ?[]Ragged = null,
-    plans: @FieldType(model.Model, "plans") = null,
-    recorded: @FieldType(model.Model, "recorded") = null,
     suppress: ?A = null,
     suppress_src: ?*anyopaque = null,
+    // Speculative routing queues the full expert bank. Sharded views use the resident synchronous route.
     route_spec: bool = false,
 };
 
@@ -178,8 +177,6 @@ fn stage(m: *model.Model) !*Modes {
 
 fn install(m: *model.Model, modes: *Modes, slot: usize) void {
     const prev = &modes.views[modes.active].?;
-    prev.plans = m.plans;
-    prev.recorded = m.recorded;
     prev.suppress = m.suppress_slice;
     prev.suppress_src = m.suppress_src;
     prev.route_spec = m.route_spec;
@@ -193,8 +190,6 @@ fn install(m: *model.Model, modes: *Modes, slot: usize) void {
     m.vocab_hi = v.geo.vocab.hi;
     m.head_plan = if (m.vocab_hi - m.vocab_lo < m.cfg.vocab) v.geo.plan else null;
     m.route_spec = v.route_spec;
-    m.plans = v.plans;
-    m.recorded = v.recorded;
     m.suppress_slice = v.suppress;
     m.suppress_src = v.suppress_src;
     modes.active = slot;
@@ -255,10 +250,6 @@ pub fn releaseModes(m: *model.Model) void {
     install(m, modes, 0);
     if (m.experts == .hook) if (m.experts.hook.resident_views) |r| r.bind(m.experts.hook.ctx, null) catch unreachable;
     for (modes.views[1..]) |maybe| if (maybe) |v| {
-        for ([_]@FieldType(View, "plans"){ v.plans, v.recorded }) |p| if (p) |plan| {
-            plan.deinit();
-            m.gpa.destroy(plan);
-        };
         if (v.suppress) |a| _ = mlx.mlx_array_free(a);
         m.gpa.free(v.layers);
         m.gpa.free(v.banks.?);

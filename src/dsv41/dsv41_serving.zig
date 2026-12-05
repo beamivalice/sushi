@@ -946,11 +946,11 @@ fn forwardRowsWith(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head: boo
 /// `planned`: on the load's narrow plans (`dsv41_plan.groupPlanned`), else in the caller's wide phase.
 pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, out_drafts: []dsv41_forward.Draft, planned: bool) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
-    const budget = try ProjectionBudget.group(m, reqs, widths);
-    defer budget.end();
     if (tp.isLost()) return error.TpLost;
     const local = if (m.adaptive_tp and tp.isLead() and tp.size > 1) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
     defer if (local) |scope_local| scope_local.end();
+    const budget = try ProjectionBudget.group(m, reqs, widths);
+    defer budget.end();
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         for (reqs, widths) |r, w| {
             const cur_n: usize = if (r.state) |st| st.n else 0;
@@ -1043,13 +1043,13 @@ pub fn dsv41DraftImpl(self: *Trunk, ctx: *ForwardCtx, t1: u32) !dsv41_forward.Dr
 pub fn dsv41DraftMeasured(self: *Trunk, ctx: *ForwardCtx, t1: u32, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !dsv41_forward.Draft {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     const req = dsv41_state.requestOf(ctx);
-    const budget = try ProjectionBudget.one(m, req, limit orelse m.cfg.dspark.block);
-    defer budget.end();
     const scope = try dsv41_model.enterForward(m, req);
     defer scope.endForward();
     if (tp.isLost()) return error.TpLost;
     const local = if (m.adaptive_tp and tp.isLead() and tp.size > 1) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
     defer if (local) |scope_local| scope_local.end();
+    const budget = try ProjectionBudget.one(m, req, limit orelse m.cfg.dspark.block);
+    defer budget.end();
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         try syncReqStateIfNeeded(m, req, 0);
         if (req) |r| r.tp_led = true;
@@ -1309,6 +1309,15 @@ fn leadFinishGroup(gpa: std.mem.Allocator, reqs: []const *dsv41_model.Request, a
     try tp.lead(.finish_group, .{ .rows = @intCast(reqs.len), .flags = @intFromBool(planned) }, body);
 }
 
+fn followerMedia(bytes: []const u8, shape: []const c_int, dt: mlx.mlx_dtype) !mlx.mlx_array {
+    const owned = mlx.engine.widePhase();
+    defer owned.end();
+    const tensor = try mlx.newData(bytes.ptr, shape, dt);
+    errdefer _ = mlx.mlx_array_free(tensor);
+    try mlx.check(mlx.mlx_array_eval(tensor));
+    return tensor;
+}
+
 fn resolveFollowerReq(
     gpa: std.mem.Allocator,
     m: *dsv41_model.Model,
@@ -1316,7 +1325,10 @@ fn resolveFollowerReq(
     rid: u64,
 ) !?*dsv41_model.Request {
     if (rid == 0) return null;
-    if (map.get(rid)) |r| return r;
+    if (map.get(rid)) |r| {
+        if (m.logits_fixed[0] != null and r.logits_fixed[0] == null) try m.makeRequestLogits(r);
+        return r;
+    }
     const r = try gpa.create(dsv41_model.Request);
     r.* = .{};
     errdefer {
@@ -1417,8 +1429,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                     }
                     const need_bytes = std.math.mul(usize, elems, dt_bytes) catch return error.Dsv41InvalidTpPayload;
                     if (vis_bytes.len < need_bytes) return error.Dsv41InvalidTpPayload;
-                    vis_arr = try mlx.newData(vis_bytes.ptr, shape_ci[0..hdr.media_ndim], dt);
-                    try mlx.check(mlx.mlx_array_eval(vis_arr));
+                    vis_arr = try followerMedia(vis_bytes, shape_ci[0..hdr.media_ndim], dt);
                 }
 
                 const req = try resolveFollowerReq(gpa, m, &req_map, rid);
@@ -1607,6 +1618,50 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
             },
         }
     }
+}
+
+test "a TP follower adopts media and provisions existing and fresh request blocks with the pool sealed" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const t = std.testing;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const host = mlx.engine.enter(mlx.engine.stream());
+    defer host.end();
+    var m: dsv41_model.Model = undefined;
+    m.on_engine = true;
+    m.cfg = .{ .vocab = 128 };
+    m.logits_rows = 2;
+    m.logits_fixed = .{ null, null };
+    m.pick_fixed = .{ null, null };
+    var map: std.AutoHashMapUnmanaged(u64, *dsv41_model.Request) = .empty;
+    defer {
+        var it = map.valueIterator();
+        while (it.next()) |p| {
+            p.*.deinit();
+            t.allocator.destroy(p.*);
+        }
+        map.deinit(t.allocator);
+    }
+    const early = (try resolveFollowerReq(t.allocator, &m, &map, 1)).?;
+    try t.expect(early.logits_fixed[0] == null);
+    try m.makeLogitsBlocks();
+    defer m.freeLogitsBlocks();
+    const gate = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(gate) catch {};
+    for ([_]u64{ 1, 2 }) |rid| {
+        const r = (try resolveFollowerReq(t.allocator, &m, &map, rid)).?;
+        for (r.logits_fixed) |v| try t.expect(v != null);
+        for (r.pick_fixed) |v| try t.expect(v != null);
+        if (rid == 1) try t.expect(r == early);
+    }
+    const tensor = try followerMedia(&.{ 9, 12 }, &.{ 1, 2 }, .uint8);
+    defer _ = mlx.mlx_array_free(tensor);
+    const bytes = mlx.mlx_array_data_uint8(tensor) orelse return error.Unreadable;
+    try t.expectEqualSlices(u8, &.{ 9, 12 }, bytes[0..2]);
+    try t.expectEqual(@as(core.PoolGate, .refuse), core.poolGate());
 }
 
 test "a non-STQ DeepSeek pack names an ssd_prefetch it ignores, from the flag or the file" {

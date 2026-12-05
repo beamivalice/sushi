@@ -2465,7 +2465,10 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     const xs = if (want == .last) try sc.slice(p.x, 0, L - 1, L) else p.x;
     const ps = if (want == .last) try sc.slice(p.cpre, 0, L - 1, L) else p.cpre;
     const local = try projectHead(&sc, m, xs, ps);
-    if (m.vocabSharded() and m.greedy_head and !m.want_logprobs and plan_api.session.mode != .dry and (want == .last or L == 1)) {
+    const greedy = m.greedy_head and !m.want_logprobs;
+    if (m.vocabSharded() and (want == .last or L == 1) and
+        (if (m.adaptive_tp) plan_api.choose(@src(), bool, greedy) else greedy and plan_api.session.mode != .dry))
+    {
         const mask_opt: ?A = if (m.use_suppress) m.suppress_slice else null;
         const packed_local = try kernels.localMaxIdxMasked(&sc, local, m.vocab_lo, mask_opt);
         const gathered = try tp.allGather(&sc, packed_local);

@@ -476,6 +476,8 @@ fn pendPos(max_p0: usize, max_ratio: usize) usize {
 }
 
 fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
+    // Adaptive drafts execute locally at full width, including drafts from a joined tick.
+    if (m.adaptive_tp and tp.planned_size > 1 and (probe.phase == .draft or probe.phase == .draft_batch)) return;
     var passes = try recordChecked(m, p.gpa, probe, p.reach);
     defer passes.deinit();
     try plan.probe.foldNeed(p.gpa, &p.narrow, &passes, p.alignment, p.guard);
@@ -483,7 +485,6 @@ fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
 
 /// Sizes DeepSeek-V4.1's D97 narrow arena envelopes from worst-case dry probes (no exact-trace book or cartesian sweeps).
 pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize, joined: usize) !*Plans {
-    const t0 = @import("../load_clock.zig").now();
     try ensureSpecFixed(m);
     const p = try gpa.create(Plans);
     errdefer gpa.destroy(p);
@@ -494,6 +495,44 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
     };
     errdefer p.deinit();
 
+    p.narrow = try measureModes(m, .{p}, narrowNeed);
+    if (chunk_max > 0) _ = try regionAt(m, p, @min(chunk_max, reach));
+    return p;
+}
+
+/// The shared arena must fit each live geometry. Change the planned size outside the recorders:
+/// TP uses it only while a dry recorder is active, so these probes perform no transport I/O.
+pub fn measureModes(m: *Model, args: anytype, comptime measure: anytype) !plan.region.Need {
+    if (!m.adaptive_tp) return @call(.auto, measure, .{m} ++ args);
+    if (tp.configured()) return error.Dsv41AdaptiveBusy;
+    const mode = @import("dsv41_mode.zig");
+    const saved = tp.planned_size;
+    defer tp.setPlannedSize(saved);
+    try mode.rebindTpMode(m, 0, 1);
+    const head_grains = if (m.cfg.vocab % 128 == 0) m.cfg.vocab / 128 else 0;
+    const inter_grains = m.cfg.moe_inter / 128;
+    const groups = m.cfg.o_groups;
+    var most: plan.region.Need = .{};
+    for ([_]u32{ 1, 2, 4 }) |size| {
+        tp.setPlannedSize(size);
+        for (0..size) |i| {
+            const rank: u32 = @intCast(i);
+            // Rank zero covers equal shards. On uneven splits the first shorter shard can also add padding.
+            if (rank != 0 and rank != groups % size and rank != inter_grains % size and
+                !(head_grains >= size and rank == head_grains % size)) continue;
+            try mode.rebindTpMode(m, rank, size);
+            defer mode.rebindTpMode(m, 0, 1) catch @panic("could not restore full width after arena probe");
+            most = most.max(try @call(.auto, measure, .{m} ++ args));
+        }
+    }
+    return most;
+}
+
+fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
+    const t0 = @import("../load_clock.zig").now();
+    const gpa = p.gpa;
+    const reach = p.reach;
+    p.narrow = .{};
     const max_r = maxRatio(&m.cfg);
     const has_vision = m.cfg.image_token_id != 0 and m.layers[0].gate_bias_vl.ctx != null;
     const spec_off_differs = m.route_spec and m.onEngine();
@@ -699,8 +738,6 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
         probes += ticks.ran;
     }
 
-    if (chunk_max > 0) _ = try regionAt(m, p, @min(chunk_max, reach));
-
     const narrow_layout = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
     const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
     log.info("[dsv41-plan] {d} worst-case probes to {d}: raw narrow scratch {d} KB (with headroom {d} KB), host ring {d} KB x 2; recorded in {d} ms\n", .{
@@ -711,7 +748,7 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
         narrow_layout.host >> 10,
         ms,
     });
-    return p;
+    return p.narrow;
 }
 
 /// Folds `passes` into `most` as a wide chunk places them (`wideAhead` / `wideState` begin with the same band).
@@ -736,7 +773,6 @@ fn lastDenseStarts(m: *const Model, rows: usize, below: usize, out: *[8]usize) [
 
 /// Measures the wide scratch and host-ring bytes needed by `rows`-row prefill chunks (normal + vision + CED split).
 pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
-    const gpa = p.gpa;
     if (p.wide_cache.get(rows)) |cached| {
         p.region = cached;
         p.region_rows = rows;
@@ -748,6 +784,16 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         return .{};
     }
 
+    const most = try measureModes(m, .{ p, rows }, wideNeed);
+    try p.wide_cache.put(p.gpa, rows, most);
+    p.envelope_dirty = true;
+    p.region = most;
+    p.region_rows = rows;
+    return most;
+}
+
+fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
+    const gpa = p.gpa;
     var most: plan.region.Need = .{};
     const max_r = maxRatio(&m.cfg);
     const p0_hi = p.reach -| rows;
@@ -818,13 +864,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     // A live wide chunk keeps one Split.low.high and one Split.band.high across all layers, while each dry
     // probe pins every layer to one `plan.choose` branch (e.g. all `.cache` vs all `.split`). Mixing branches
     // across layers inside one chunk reaches `max(low) + max(band)`.
-    most = most.withBranchHalves();
-
-    try p.wide_cache.put(gpa, rows, most);
-    p.envelope_dirty = true;
-    p.region = most;
-    p.region_rows = rows;
-    return most;
+    return most.withBranchHalves();
 }
 
 pub const SweepStats = struct {
@@ -1907,6 +1947,7 @@ pub const envelope_arch = "dsv41-halves";
 
 /// Exact inputs steering DeepSeek-V4.1's static-bill plan envelopes.
 pub const EnvelopeKeyInput = struct {
+    adaptive_tp: bool = false,
     manifest_key: manifest.Key,
     reach: usize,
     joined: usize,
@@ -1999,6 +2040,7 @@ fn modelFlagsMask(m: *const Model) u32 {
 
 pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, in.manifest_key, in.reach, in.joined, @intCast(exl3.project_rows.NAX_ROWS_MAX));
+    if (in.adaptive_tp) d.addInt("adaptive tp envelope", 1);
     d.addInt("chunk max", in.chunk_max);
     d.addInt("lazy head", @intFromBool(in.lazy_head));
     d.addInt("route spec", @intFromBool(in.route_spec));
@@ -2088,6 +2130,7 @@ pub fn envelopeKeyFor(
     const has_vision = m.cfg.image_token_id != 0 and m.layers.len > 0 and m.layers[0].gate_bias_vl.ctx != null;
     const es = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine);
     return envelopeKey(.{
+        .adaptive_tp = m.adaptive_tp,
         .manifest_key = manifest_key,
         .reach = reach,
         .joined = joined,
@@ -2295,6 +2338,7 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     expert_plan.pick_tolerance = 0;
 
     var m: Model = undefined;
+    m.adaptive_tp = false;
     m.cfg = .{};
     m.layers = &.{};
     m.lazy_head = true;
@@ -2339,6 +2383,9 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     const k_base = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expectEqualSlices(u8, &k_base, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false));
 
+    m.adaptive_tp = true;
+    try t.expect(!std.mem.eql(u8, &k_base, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false)));
+    m.adaptive_tp = false;
     eng.cache_bias = 0.5;
     const k_bias = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expect(!std.mem.eql(u8, &k_base, &k_bias));

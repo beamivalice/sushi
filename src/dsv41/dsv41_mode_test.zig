@@ -180,6 +180,72 @@ fn fixtureLin(p: codec.Proj) W.Lin {
     return .{ .w = .{ .ctx = null }, .stq = .{ .p = p, .dec = .tabled(.spec1, .w15) } };
 }
 
+fn checkAdaptiveArena(m: *M) !void {
+    const plans = @import("dsv41_plan.zig");
+    const core = @import("../tensor/core.zig");
+    const tp = @import("../tp.zig");
+    const Need = @import("../tensor/plan/plan_api.zig").region.Need;
+    const Probe = struct {
+        fn run(mdl: *M, visits: *u8, fail: bool) !Need {
+            const size = tp.planned_size;
+            try std.testing.expectEqual(@as(u32, 512) / size, mdl.cfg.moe_inter);
+            const plan = @import("../tensor/plan/plan_api.zig");
+            var rec = plan.Recorder.begin(std.testing.allocator);
+            defer rec.deinit();
+            var driver: plan.Driver = .{ .gpa = std.testing.allocator };
+            defer driver.deinit();
+            try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = .zeros } }, &rec);
+            defer core.endRecording() catch {};
+            var sc = @import("dsv41_scope.zig").Scope.plain(std.testing.allocator, mdl.s);
+            defer sc.deinit();
+            const gathered = try tp.allGather(&sc, try sc.zeros(&.{ 1, 128 }, .bfloat16));
+            try std.testing.expectEqual(@as(c_int, @intCast(size)), mlx_api.getShape(gathered)[0]);
+            visits.* |= @intCast(size);
+            if (size == 4 and fail) return error.InjectedProbeFailure;
+            return .{ .scratch = if (size == 2) 123 else 10, .host = if (size == 4) 87 else 12 };
+        }
+    };
+    const saved = tp.planned_size;
+    defer tp.setPlannedSize(saved);
+    tp.setPlannedSize(3);
+    var visits: u8 = 0;
+    const need = try plans.measureModes(m, .{ &visits, false }, Probe.run);
+    try std.testing.expectEqual(@as(u8, 7), visits);
+    try std.testing.expectEqual(Need{ .scratch = 123, .host = 87 }, need);
+    try std.testing.expectError(error.InjectedProbeFailure, plans.measureModes(m, .{ &visits, true }, Probe.run));
+    try std.testing.expectEqual(@as(u32, 3), tp.planned_size);
+    try std.testing.expectEqual(@as(u32, 512), m.cfg.moe_inter);
+    var mounted: plans.Plans = .{ .gpa = std.testing.allocator, .reach = 32 };
+    var recorded: plans.Plans = .{ .gpa = std.testing.allocator, .reach = 32 };
+    m.plans = &mounted;
+    m.recorded = &recorded;
+    defer {
+        m.plans = null;
+        m.recorded = null;
+    }
+    try m.makeIdsBlock();
+    defer {
+        _ = mlx_api.mlx_array_free(m.ids_fixed.?);
+        m.ids_fixed = null;
+    }
+    const gate = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(gate) catch {};
+    var trunk: @import("../trunk.zig").Trunk = undefined;
+    trunk.arch_state = .{};
+    trunk.arch_state.dsv41.model = m;
+    for ([_]u32{ 2, 4, 1 }) |size| {
+        try mode.rebindTpMode(m, 0, size);
+        try std.testing.expect(m.plans == &mounted and m.recorded == &recorded);
+        try std.testing.expectEqual(size == 1, m.route_spec);
+        const ids = (try @import("arch.zig").forwardIds(&trunk, &.{ 3, 7 })) orelse return error.MissingPlannedIds;
+        defer _ = mlx_api.mlx_array_free(ids);
+        try mlx_api.check(mlx_api.mlx_array_eval(ids));
+        const host_ids = mlx_api.mlx_array_data_uint32(ids) orelse return error.Unreadable;
+        try std.testing.expectEqualSlices(u32, &.{ 3, 7 }, host_ids[0..2]);
+    }
+}
+
 test "adaptive four-layer rebind matches physical pack and pair-major expert shards" {
     try mlx_api.requireGpu();
     const was = mlx_api.engine.enabled;
@@ -243,6 +309,7 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
         m.owned.deinit(alloc);
     }
     try mode.rebindTpMode(&m, 0, 1);
+    try checkAdaptiveArena(&m);
     const baseline = m.owned.items.len;
     m.drain_fault = error.AdaptiveTestDrain;
     try t.expectError(error.AdaptiveTestDrain, mode.rebindTpMode(&m, 1, 2));
