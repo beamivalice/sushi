@@ -41,7 +41,7 @@ const fixture = @embedFile("fixtures/tool_traffic.jsonl");
 /// no-tag-leak invariant was never scoped to strip, and a WELL-FORMED
 /// `<function=…>` is recovered as a call by parseToolCalls so it never leaks.
 const leak_tags = [_][]const u8{
-    "<think>", "</think>", "<|channel>", "<channel|>",
+    "<think>",    "</think>", "<|channel>", "<channel|>",
     "<tool_call",
 };
 
@@ -242,7 +242,7 @@ test "tool traffic replay: the incremental stream gates agree with the full resc
         if (rec != .object) continue;
         const raw = rec.object.get("raw") orelse continue;
         idx += 1;
-        try think_tags.expectIncrementalGatesAgree(raw.string, idx);
+        try think_tags.expectIncrementalGatesAgreeWith(raw.string, idx, 16);
     }
     try testing.expect(idx > 0);
 }
