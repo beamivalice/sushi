@@ -632,7 +632,22 @@ const DownloadedFile = struct {
     repo_commit: ?[]u8 = null,
 };
 
-fn downloadOneFile(allocator: Allocator, io: std.Io, job: *Job, url: []const u8, dest_path: []const u8, capture_commit: bool) !DownloadedFile {
+/// Returns the final HTTP status code from a curl `-D` header dump (handles redirect chains), or null.
+fn parseLastHttpStatus(hdrs: []const u8) ?u16 {
+    var last: ?u16 = null;
+    var lines = std.mem.splitScalar(u8, hdrs, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (!std.mem.startsWith(u8, line, "HTTP/")) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+        const rest = std.mem.trimStart(u8, line[sp + 1 ..], " ");
+        if (rest.len < 3) continue;
+        if (std.fmt.parseInt(u16, rest[0..3], 10)) |code| last = code else |_| {}
+    }
+    return last;
+}
+
+fn downloadOneFile(allocator: Allocator, io: std.Io, job: *Job, url: []const u8, dest_path: []const u8, capture_commit: bool, allow_not_found: bool) !DownloadedFile {
     const part_path = try std.fmt.allocPrint(allocator, "{s}.part", .{dest_path});
     defer allocator.free(part_path);
     errdefer std.Io.Dir.cwd().deleteFile(io, part_path) catch {};
@@ -642,7 +657,7 @@ fn downloadOneFile(allocator: Allocator, io: std.Io, job: *Job, url: []const u8,
         std.Io.Dir.cwd().deleteFile(io, hp) catch {};
         allocator.free(hp);
     };
-    if (capture_commit) {
+    if (capture_commit or allow_not_found) {
         const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
         const hp = try std.fmt.allocPrint(allocator, "{s}/sushi-loop-dl-{d}-{d}.hdr", .{ tmp_dir, std.c.getpid(), hf_header_seq.fetchAdd(1, .monotonic) });
         errdefer allocator.free(hp);
@@ -694,7 +709,18 @@ fn downloadOneFile(allocator: Allocator, io: std.Io, job: *Job, url: []const u8,
     }
     const term = child.wait(io) catch return error.DownloadFailed;
     switch (term) {
-        .exited => |code| if (code != 0) return if (job.cancel.load(.monotonic)) error.Cancelled else error.DownloadFailed,
+        .exited => |code| if (code != 0) {
+            if (job.cancel.load(.monotonic)) return error.Cancelled;
+            if (allow_not_found) {
+                if (hdr_path) |hp| {
+                    if (std.Io.Dir.cwd().readFileAlloc(io, hp, allocator, .limited(64 * 1024))) |hdrs| {
+                        defer allocator.free(hdrs);
+                        if (parseLastHttpStatus(hdrs) == 404) return error.NotFound;
+                    } else |_| {}
+                }
+            }
+            return error.DownloadFailed;
+        },
         else => return if (job.cancel.load(.monotonic)) error.Cancelled else error.DownloadFailed,
     }
     if (job.cancel.load(.monotonic)) return error.Cancelled;
@@ -703,14 +729,14 @@ fn downloadOneFile(allocator: Allocator, io: std.Io, job: *Job, url: []const u8,
     std.Io.Dir.renameAbsolute(part_path, dest_path, io) catch return error.DownloadFailed;
 
     var commit: ?[]u8 = null;
-    if (hdr_path) |hp| {
+    if (capture_commit) if (hdr_path) |hp| {
         if (std.Io.Dir.cwd().readFileAlloc(io, hp, allocator, .limited(64 * 1024))) |hdrs| {
             defer allocator.free(hdrs);
             if (loop_spec.parseRepoCommitHeader(hdrs)) |c| {
                 commit = allocator.dupe(u8, c) catch null;
             }
         } else |_| {}
-    }
+    };
     return .{ .size = st.size, .repo_commit = commit };
 }
 
@@ -780,7 +806,14 @@ fn workerRun(io: std.Io, job: *Job) void {
         defer gpa.free(dest_path);
 
         const capture_commit = revision == null and std.mem.eql(u8, f.remote_path, job.entry.manifest_remote_path);
-        const dl = downloadOneFile(gpa, io, job, url, dest_path, capture_commit) catch |err| {
+        const dl = downloadOneFile(gpa, io, job, url, dest_path, capture_commit, f.optional) catch |err| {
+            if (err == error.NotFound and f.optional) {
+                log.debug("[loop-download] {s}: optional file {s} absent (HTTP 404), skipping\n", .{ job.model_id, f.remote_path });
+                lock();
+                job.current_file = "";
+                unlock();
+                continue;
+            }
             if (err == error.Cancelled) {
                 failJob(job, "loop adapter download was cancelled");
             } else {

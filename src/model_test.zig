@@ -3043,6 +3043,8 @@ test "issue #469: isStackedStqProjection keeps fused STQ trunk weights out of sh
         "model.layers.0.mlp.shared_expert.up_proj.trellis",
         "model.layers.0.mlp.gate_proj.trellis",
         "model.layers.0.mlp.up_proj.svh",
+        "model.layers.24.attn.wq_a.trellis",
+        "model.layers.24.attn.wkv.suh",
     };
     for (stacked_keys) |k| try t.expect(model_weights_mod.isStackedStqProjection(k));
 

@@ -156,7 +156,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
             return error.LoopRefused;
         }
         const eff_depth = config.loop.spec.effectiveDepth(ex.meta.passes, ex.meta.control);
-        try dsv41_model.attachLoop(mdl, &ex, eff_depth);
+        try dsv41_model.attachLoopWithFolded(mdl, &ex, eff_depth, loop_dir, model_dir);
         mdl.loop.?.cd_omega = config.loop.spec.cd_omega;
         mdl.loop.?.cd_ref = config.loop.spec.cd_ref;
         shell.config.loop.active = true;
@@ -167,6 +167,8 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         shell.config.loop.core_start = ex.meta.core_start;
         shell.config.loop.core_end = ex.meta.core_end;
         shell.config.loop.resident_bytes = mdl.cfg.loopResidentBytes();
+        shell.config.loop.digest = mdl.loop.?.digest;
+        shell.config.loop.folded_rate_n = mdl.loop.?.folded_rate_n;
         shell.config.loop.cd_omega = config.loop.spec.cd_omega;
         shell.config.loop.cd_ref = config.loop.spec.cd_ref;
         shell.config.dsv41.?.setLoopStats(mdl.cfg.loopExtraLayers(), mdl.cfg.loopResidentBytes());

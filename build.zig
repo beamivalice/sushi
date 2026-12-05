@@ -754,6 +754,7 @@ const test_domains = [_]TestDomain{
         .folders = &.{"dsv41"},
         .compile_gib = 10,
         .run_gib = 9,
+        .needs_encoder = true,
         .steps = &.{
             .{ .name = "test-deepseek-generate", .group = "test-deepseek-generate", .files = &.{"dsv41/dsv41_generate_test"}, .run_gib = 3, .weight = 62 },
             .{ .name = "test-deepseek-generate-kld", .group = "test-deepseek-generate", .files = &.{"dsv41/kld_capture"}, .run_gib = 3, .weight = 33 },

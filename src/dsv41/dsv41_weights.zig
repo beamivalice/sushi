@@ -612,6 +612,51 @@ pub const Layer = struct {
     in_shared: ?exl3.linear.Shared = null,
     /// `--loop`: the adapter this layer runs in the current pass (`runLayers` sets it); null runs the stock layer.
     lora: ?*const LayerLora = null,
+    /// `--loop`: true while calibrated LDLQ folded trunk projections are swapped into this layer.
+    folded_active: bool = false,
+};
+
+/// Snapshot of a layer's 8 adapted trunk linears plus its stock `in_shared` and `shared_lane` chains.
+/// Swapped into `Layer` on adapted passes (`q >= 1` core / `coda`) when `folded_trunk.safetensors` is active.
+pub const TrunkSlice = struct {
+    wq_a: Lin,
+    wq_b: Lin,
+    wkv: Lin,
+    wo_a: Lin,
+    wo_b: Lin,
+    shared: [3]Lin,
+    shared_lane: ?exl3.rate_groups.SharedLane = null,
+    in_shared: ?exl3.linear.Shared = null,
+
+    pub fn capture(ly: *const Layer) TrunkSlice {
+        return .{
+            .wq_a = ly.wq_a,
+            .wq_b = ly.wq_b,
+            .wkv = ly.wkv,
+            .wo_a = ly.wo_a,
+            .wo_b = ly.wo_b,
+            .shared = ly.shared,
+            .shared_lane = ly.shared_lane,
+            .in_shared = ly.in_shared,
+        };
+    }
+
+    pub fn applyTo(self: *const TrunkSlice, ly: *Layer) void {
+        ly.wq_a = self.wq_a;
+        ly.wq_b = self.wq_b;
+        ly.wkv = self.wkv;
+        ly.wo_a = self.wo_a;
+        ly.wo_b = self.wo_b;
+        ly.shared = self.shared;
+        ly.shared_lane = self.shared_lane;
+        ly.in_shared = self.in_shared;
+    }
+};
+
+/// Paired stock + folded `TrunkSlice` for one adapted layer, allowing zero-allocation pass swaps.
+pub const FoldedSlot = struct {
+    stock: TrunkSlice,
+    folded: TrunkSlice,
 };
 
 pub const LoraPair = loop_ops.LoraPair;

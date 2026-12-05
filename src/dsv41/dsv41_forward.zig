@@ -336,10 +336,8 @@ fn settleLastRows(m: *Model, rows: *JoinedRows) !bool {
     var u = rows.unresolved orelse return false;
     rows.unresolved = null;
     defer u.deinit();
-    const bound_coda = dsv41_model.bindTrailingCodaLora(m, u.li);
-    defer if (bound_coda) {
-        m.layers[u.li].lora = null;
-    };
+    const trailing = dsv41_model.bindTrailingCoda(m, u.li);
+    defer trailing.end();
     w_mod.settle_site = .settle_last;
     defer w_mod.settle_site = .settle;
     const exact = try moe_mod.settleRecord(m.moeCtx(), &u) orelse return false;
@@ -367,12 +365,14 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
     const cs: usize = lp.meta.core_start;
     const ce: usize = lp.meta.core_end;
     defer {
-        dsv41_model.setLora(m, 0, null, m.cfg.layers);
+        dsv41_model.restoreLoopStock(m, lp);
         rows.loop_q = 0;
+        m.loop_pass = 0;
     }
 
-    dsv41_model.setLora(m, 0, null, m.cfg.layers);
+    dsv41_model.restoreLoopStock(m, lp);
     rows.loop_q = 0;
+    m.loop_pass = 0;
     for (0..cs) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
 
     var thinking_mask: u32 = 0;
@@ -435,7 +435,8 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
             for (ps, sels[0..sels_n]) |*p, *sl| try sl.put(m, &p.sh);
         }
         rows.loop_q = q;
-        dsv41_model.setLora(m, cs, if (q > 0 or lp.meta.control) lp.core else null, ce - cs);
+        m.loop_pass = q;
+        dsv41_model.bindCorePass(m, lp, q);
         if (q > 0) for (ps) |*p| dsv41_model.swapPassRings(p.st, lp, q);
         defer if (q > 0) for (ps) |*p| dsv41_model.swapPassRings(p.st, lp, q);
         for (cs..ce) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
@@ -468,7 +469,8 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
     }
 
     rows.loop_q = 0;
-    dsv41_model.setLora(m, ce, if (lp.depth > 1 or lp.meta.control) lp.coda else null, m.cfg.layers - ce);
+    m.loop_pass = 0;
+    dsv41_model.bindCodaPass(m, lp);
     for (ce..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
 }
 

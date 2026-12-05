@@ -6,6 +6,7 @@ const flags = @import("../arch/flags.zig");
 const borrow = @import("dsv41_borrow.zig");
 const dsv41_bill = @import("dsv41_bill.zig");
 const dsv41_loop = @import("dsv41_loop.zig");
+const dsv41_lora = @import("dsv41_lora.zig");
 const drafter_rows = @import("../drafter_rows.zig");
 const source = @import("dsv41_source.zig");
 const arch_serve = @import("../arch/serve.zig");
@@ -92,10 +93,12 @@ pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, 
     ) catch null;
 }
 
-/// Probes planned DeepSeek-V4.1 loop export geometry and header-only F32 resident bytes BEFORE
-/// streaming budget solving, Stage-1 eviction, preflight, and `memory-bill`.
+/// Probes planned DeepSeek-V4.1 loop export geometry and header-only resident bytes (including verified
+/// `folded_trunk.safetensors` `rate_n` for pre-load pipeline manifest `scopeKey`) BEFORE streaming budget
+/// solving, Stage-1 eviction, preflight, pipeline preload, and `memory-bill`.
 pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, enabled: bool) void {
     if (config.loop.active) return;
+    config.loop.folded_rate_n = 0;
     if (config.dsv41) |*c| c.setLoopStats(0, 0);
     if (!enabled or !config.loop.spec.isRequested()) return;
     const gpa = std.heap.c_allocator;
@@ -106,10 +109,22 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     const eff_depth: u32 = @intCast(config.loop.spec.effectiveDepth(mt.passes, mt.control));
     const planned = eff_depth >= 2 or mt.control;
     const extra_layers: u32 = @intCast(dsv41_loop.extraLayers(mt, eff_depth));
+    var folded_rate_n: u32 = 0;
     const resident = if (planned) blk: {
-        var bytes = dsv41_loop.estimateResidentBytesFromDir(gpa, io, dir, mt) catch 0;
-        if (config.dsv41) |*c| bytes +|= dsv41_loop.estimateSharedGuBytes(c.dim, c.moe_inter, c.layers, c.trunk_dec != null, mt);
-        break :blk bytes;
+        if (config.dsv41) |*c| {
+            const est = dsv41_loop.estimateResidentBytesForLoad(
+                gpa,
+                io,
+                dir,
+                model_dir,
+                mt,
+                dsv41_lora.Geometry.of(c),
+                c.trunk_dec != null,
+            ) catch break :blk 0;
+            folded_rate_n = est.folded_rate_n;
+            break :blk est.resident_bytes;
+        }
+        break :blk dsv41_loop.estimateResidentBytesFromDir(gpa, io, dir, mt) catch 0;
     } else 0;
     config.loop.planned_active = planned;
     config.loop.probed = true;
@@ -118,6 +133,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     config.loop.core_start = mt.core_start;
     config.loop.core_end = mt.core_end;
     config.loop.resident_bytes = resident;
+    config.loop.folded_rate_n = folded_rate_n;
     if (config.dsv41) |*c| c.setLoopStats(extra_layers, resident);
 }
 

@@ -12,6 +12,21 @@ const loop_spec = @import("../loop_spec.zig");
 const lora = @import("dsv41_lora.zig");
 
 pub const format = "sushi-dsv41-loop-v1";
+pub const folded_filename = "folded_trunk.safetensors";
+pub const folded_format = "sushi-dsv41-loop-folded-trunk-v1";
+pub const folded_codec = "spec1-w15";
+pub const folded_quantizer = "ldlq";
+pub const folded_default_rate_n: u32 = 80;
+pub const folded_matrix_tails = [8][]const u8{
+    "attn.wq_a",
+    "attn.wkv",
+    "attn.wq_b",
+    "attn.wo_a",
+    "attn.wo_b",
+    "ffn.shared_experts.w1",
+    "ffn.shared_experts.w3",
+    "ffn.shared_experts.w2",
+};
 /// Maximum pass count supported: every pass past the first holds a window ring per core layer.
 pub const max_depth = loop_spec.max_depth;
 pub const max_cd_omega = loop_spec.max_cd_omega;
@@ -29,6 +44,7 @@ const dsv41_loop_files = [_]loop_spec.CatalogFile{
     .{ .remote_path = "core/adapter_config.json", .local_path = "core/adapter_config.json" },
     .{ .remote_path = "coda/adapter.safetensors", .local_path = "coda/adapter.safetensors" },
     .{ .remote_path = "coda/adapter_config.json", .local_path = "coda/adapter_config.json" },
+    .{ .remote_path = folded_filename, .local_path = folded_filename, .optional = true },
 };
 
 /// Official `sliderforthewin` Hugging Face loop adapter for DeepSeek-V4.1-Flash.
@@ -367,6 +383,21 @@ pub const Loaded = struct {
         return std.mem.readInt(u64, out[0..8], .little) | 1;
     }
 
+    /// Content digest combined with `depth_t` and an optional verified folded-trunk digest.
+    /// Bit-identical to `digestAt(depth_t)` when `folded_digest == null` (live LoRA), and strictly
+    /// distinct whenever a folded trunk is active so prefix-cache entries and sealed plans never collide.
+    pub fn digestWithFolded(self: *const Loaded, depth_t: usize, folded_digest: ?u64) u64 {
+        const base = self.digestAt(depth_t);
+        const fd = folded_digest orelse return base;
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(folded_format ++ "\x00");
+        h.update(std.mem.asBytes(&base));
+        h.update(std.mem.asBytes(&fd));
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return std.mem.readInt(u64, out[0..8], .little) | 1;
+    }
+
     /// Total F32 resident device weight bytes across all entry tensors plus `core/` and `coda/` adapters.
     pub fn residentBytes(self: *const Loaded) u64 {
         var total: u64 = 0;
@@ -436,6 +467,585 @@ pub fn estimateSharedGuBytes(dim: u32, moe_inter: u32, layers: u32, has_stq_trun
     const trellis_max = @as(u64, dim) *| @as(u64, moe_inter) *| 2;
     const scales = (@as(u64, dim) +| @as(u64, moe_inter)) *| 4;
     return adapted_layers *| (trellis_max +| scales);
+}
+
+// ── calibrated LDLQ folded trunk (`folded_trunk.safetensors`) ────────────
+
+const max_folded_hdr_bytes: u64 = 16 << 20;
+
+/// True when `SUSHI_LOOP_LIVE` requests live LoRA (bypassing any `folded_trunk.safetensors`).
+pub fn liveOverrideOn() bool {
+    const raw = std.c.getenv("SUSHI_LOOP_LIVE") orelse return false;
+    const v = std.mem.span(raw);
+    return std.mem.eql(u8, v, "1") or
+        std.ascii.eqlIgnoreCase(v, "true") or
+        std.ascii.eqlIgnoreCase(v, "yes") or
+        std.ascii.eqlIgnoreCase(v, "on");
+}
+
+/// Fast (`< 1 ms`) deterministic SHA-256 over the pack's base trunk safetensors JSON headers and file sizes
+/// for `adapted_layers`. Covers both per-layer `model-trunk-LL.safetensors` packs and single-shard indexed
+/// packs (e.g. `model-00001-of-00001.safetensors` via `model.safetensors.index.json`).
+pub fn computeBaseTrunkSha256(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    pack_dir: []const u8,
+    adapted_layers: []const u32,
+) ![32]u8 {
+    if (pack_dir.len == 0 or adapted_layers.len == 0) return error.BaseTrunkMissing;
+    var dir = std.Io.Dir.cwd().openDir(io, pack_dir, .{ .iterate = true }) catch return error.BaseTrunkMissing;
+    defer dir.close(io);
+
+    const sorted_layers = try gpa.dupe(u32, adapted_layers);
+    defer gpa.free(sorted_layers);
+    std.mem.sort(u32, sorted_layers, {}, std.sort.asc(u32));
+
+    var shards: std.ArrayList([]u8) = .empty;
+    defer {
+        for (shards.items) |s| gpa.free(s);
+        shards.deinit(gpa);
+    }
+    var seen = std.StringHashMap(void).init(gpa);
+    defer seen.deinit();
+
+    // 1. Prefer per-layer `model-trunk-LL.safetensors` when present for every adapted layer.
+    var all_per_layer = true;
+    for (sorted_layers) |li| {
+        var nb: [48]u8 = undefined;
+        const name = std.fmt.bufPrint(&nb, "model-trunk-{d:0>2}.safetensors", .{li}) catch return error.BaseTrunkMissing;
+        _ = dir.statFile(io, name, .{}) catch {
+            all_per_layer = false;
+            break;
+        };
+    }
+    if (all_per_layer) {
+        for (sorted_layers) |li| {
+            var nb: [48]u8 = undefined;
+            const name = std.fmt.bufPrint(&nb, "model-trunk-{d:0>2}.safetensors", .{li}) catch return error.BaseTrunkMissing;
+            if (!seen.contains(name)) {
+                const owned = try gpa.dupe(u8, name);
+                errdefer gpa.free(owned);
+                try shards.append(gpa, owned);
+                try seen.put(owned, {});
+            }
+        }
+    } else if (dir.readFileAlloc(io, "model.safetensors.index.json", gpa, .limited(64 << 20))) |idx_raw| {
+        defer gpa.free(idx_raw);
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, idx_raw, .{}) catch return error.BaseTrunkMissing;
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.BaseTrunkMissing;
+        const wm_v = parsed.value.object.get("weight_map") orelse return error.BaseTrunkMissing;
+        if (wm_v != .object) return error.BaseTrunkMissing;
+        const wm = wm_v.object;
+        for (sorted_layers) |li| {
+            for (folded_matrix_tails) |tail| {
+                var kb: [128]u8 = undefined;
+                var found_file: ?[]const u8 = null;
+                const probes = [_][]const u8{
+                    "layers.{d}.{s}.trellis",
+                    "model.layers.{d}.{s}.trellis",
+                    "layers.{d}.{s}.weight",
+                    "model.layers.{d}.{s}.weight",
+                };
+                inline for (probes) |fmt_str| {
+                    if (found_file == null) {
+                        const k = std.fmt.bufPrint(&kb, fmt_str, .{ li, tail }) catch "";
+                        if (wm.get(k)) |fv| if (fv == .string) {
+                            found_file = fv.string;
+                        };
+                    }
+                }
+                const fname = found_file orelse return error.BaseTrunkMissing;
+                if (!seen.contains(fname)) {
+                    const owned = try gpa.dupe(u8, fname);
+                    errdefer gpa.free(owned);
+                    try shards.append(gpa, owned);
+                    try seen.put(owned, {});
+                }
+            }
+        }
+    } else |_| {
+        var it = dir.iterate();
+        while (try it.next(io)) |e| {
+            if (e.kind != .file) continue;
+            if (!std.mem.startsWith(u8, e.name, "model") or !std.mem.endsWith(u8, e.name, ".safetensors")) continue;
+            if (!seen.contains(e.name)) {
+                const owned = try gpa.dupe(u8, e.name);
+                errdefer gpa.free(owned);
+                try shards.append(gpa, owned);
+                try seen.put(owned, {});
+            }
+        }
+    }
+    if (shards.items.len == 0) return error.BaseTrunkMissing;
+    std.mem.sort([]u8, shards.items, {}, struct {
+        fn lt(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("sushi-dsv41-base-trunk-v1\n");
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, sorted_layers.len, .little);
+    h.update(&len_buf);
+    for (sorted_layers) |li| {
+        var lb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &lb, li, .little);
+        h.update(&lb);
+    }
+    for (shards.items) |fname| {
+        const f = dir.openFile(io, fname, .{}) catch return error.BaseTrunkMissing;
+        defer f.close(io);
+        const st = f.stat(io) catch return error.BaseTrunkMissing;
+        if (st.size < 8) return error.BaseTrunkMissing;
+        var hlen_b: [8]u8 = undefined;
+        if ((f.readPositionalAll(io, &hlen_b, 0) catch return error.BaseTrunkMissing) != 8) return error.BaseTrunkMissing;
+        const hlen = std.mem.readInt(u64, &hlen_b, .little);
+        if (hlen == 0 or hlen > max_folded_hdr_bytes or hlen > st.size - 8) return error.BaseTrunkMissing;
+        const hdr = try gpa.alloc(u8, @intCast(hlen));
+        defer gpa.free(hdr);
+        if ((f.readPositionalAll(io, hdr, 8) catch return error.BaseTrunkMissing) != hdr.len) return error.BaseTrunkMissing;
+
+        std.mem.writeInt(u64, &len_buf, fname.len, .little);
+        h.update(&len_buf);
+        h.update(fname);
+        std.mem.writeInt(u64, &len_buf, st.size, .little);
+        h.update(&len_buf);
+        std.mem.writeInt(u64, &len_buf, hlen, .little);
+        h.update(&len_buf);
+        h.update(hdr);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// Verified header metadata of `<loop_dir>/folded_trunk.safetensors`.
+pub const FoldedMeta = struct {
+    adapter_core_sha256: [32]u8,
+    has_core_sha: bool,
+    adapter_coda_sha256: [32]u8,
+    has_coda_sha: bool,
+    base_trunk_sha256: [32]u8,
+    rate_n: u32,
+    lora_scale: f32,
+    core_start: u32,
+    core_end: u32,
+    coda_layers: u32,
+    calib_rows: u64,
+    header_sha256: [32]u8,
+    resident_bytes: u64,
+
+    pub fn digest(self: *const FoldedMeta) u64 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(folded_format ++ "\x00");
+        h.update(&self.header_sha256);
+        h.update(std.mem.asBytes(&self.rate_n));
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return std.mem.readInt(u64, out[0..8], .little) | 1;
+    }
+};
+
+/// Result of verifying `<loop_dir>/folded_trunk.safetensors` against a loaded loop export and base pack.
+pub const FoldedCheck = union(enum) {
+    absent,
+    skipped_live_env,
+    verified: FoldedMeta,
+    mismatch: []const u8,
+};
+
+fn parseMetaHex32(obj: std.json.ObjectMap, key: []const u8) ?[32]u8 {
+    const v = obj.get(key) orelse return null;
+    if (v != .string or v.string.len != 64) return null;
+    var out: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, v.string) catch return null;
+    return out;
+}
+
+fn parseMetaStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+fn parseMetaU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
+    const s = parseMetaStr(obj, key) orelse return null;
+    return std.fmt.parseInt(u32, s, 10) catch null;
+}
+
+fn parseMetaU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
+    const s = parseMetaStr(obj, key) orelse return null;
+    return std.fmt.parseInt(u64, s, 10) catch null;
+}
+
+fn parseMetaF32(obj: std.json.ObjectMap, key: []const u8) ?f32 {
+    const s = parseMetaStr(obj, key) orelse return null;
+    const x = std.fmt.parseFloat(f64, s) catch return null;
+    if (!std.math.isFinite(x)) return null;
+    return @floatCast(x);
+}
+
+fn validStqRateN(n: u32) bool {
+    // Valid EXL3/STQ packed column widths: 1.5..8.0 bpw in 0.125 steps (`n = k * 16`, even in 24..128).
+    return n >= 24 and n <= 128 and (n % 2 == 0);
+}
+
+fn checkSafetensorsEntry(root: std.json.ObjectMap, name: []const u8, want_dtype: []const u8, want_shape: []const usize, data_len: u64, bytes_out: *u64) bool {
+    const tv = root.get(name) orelse return false;
+    if (tv != .object) return false;
+    const t = tv.object;
+    const dt = t.get("dtype") orelse return false;
+    if (dt != .string or !std.mem.eql(u8, dt.string, want_dtype)) return false;
+    const sh = t.get("shape") orelse return false;
+    if (sh != .array or sh.array.items.len != want_shape.len) return false;
+    var elems: u64 = 1;
+    for (sh.array.items, want_shape) |got_d, want_d| {
+        if (got_d != .integer or got_d.integer < 0) return false;
+        const d_u: u64 = @intCast(got_d.integer);
+        if (d_u != want_d) return false;
+        elems = std.math.mul(u64, elems, d_u) catch return false;
+    }
+    const item_bytes: u64 = 2; // U16 and F16 are both 2 bytes
+    const want_bytes = std.math.mul(u64, elems, item_bytes) catch return false;
+    const off = t.get("data_offsets") orelse return false;
+    if (off != .array or off.array.items.len != 2) return false;
+    if (off.array.items[0] != .integer or off.array.items[1] != .integer) return false;
+    if (off.array.items[0].integer < 0 or off.array.items[1].integer < 0) return false;
+    const lo: u64 = @intCast(off.array.items[0].integer);
+    const hi: u64 = @intCast(off.array.items[1].integer);
+    if (lo > hi or hi > data_len or hi - lo != want_bytes) return false;
+    bytes_out.* +|= want_bytes;
+    return true;
+}
+
+fn verifyFoldedTensors(root: std.json.ObjectMap, adapted: []const u32, geom: lora.Geometry, rate_n: u32, data_len: u64) ?u64 {
+    if (geom.dim % 128 != 0 or geom.q_lora % 128 != 0 or geom.q_out % 128 != 0 or geom.kv_out % 128 != 0 or
+        geom.o_groups == 0 or geom.gin % 128 != 0 or geom.o_lora % 128 != 0 or geom.o_in % 128 != 0 or geom.inter % 128 != 0)
+        return null;
+    var total_bytes: u64 = 0;
+    const rn: usize = rate_n;
+    const shapes = [8][2]usize{
+        .{ geom.dim, geom.q_lora }, // wq_a
+        .{ geom.dim, geom.kv_out }, // wkv
+        .{ geom.q_lora, geom.q_out }, // wq_b
+        .{ geom.gin, geom.o_lora }, // wo_a (grouped by o_groups)
+        .{ geom.o_in, geom.dim }, // wo_b
+        .{ geom.dim, geom.inter }, // shared w1
+        .{ geom.dim, geom.inter }, // shared w3
+        .{ geom.inter, geom.dim }, // shared w2
+    };
+    for (adapted) |li| {
+        for (folded_matrix_tails, shapes, 0..) |tail, sh, mi| {
+            var kb: [128]u8 = undefined;
+            const t_name = std.fmt.bufPrint(&kb, "model.layers.{d}.{s}.trellis", .{ li, tail }) catch return null;
+            var ub: [128]u8 = undefined;
+            const u_name = std.fmt.bufPrint(&ub, "model.layers.{d}.{s}.suh", .{ li, tail }) catch return null;
+            var vb: [128]u8 = undefined;
+            const v_name = std.fmt.bufPrint(&vb, "model.layers.{d}.{s}.svh", .{ li, tail }) catch return null;
+            const grouped = mi == 3; // attn.wo_a
+            if (grouped) {
+                const t_sh = [4]usize{ geom.o_groups, sh[0] / 16, sh[1] / 16, rn };
+                const u_sh = [2]usize{ geom.o_groups, sh[0] };
+                const v_sh = [2]usize{ geom.o_groups, sh[1] };
+                if (!checkSafetensorsEntry(root, t_name, "U16", &t_sh, data_len, &total_bytes) or
+                    !checkSafetensorsEntry(root, u_name, "F16", &u_sh, data_len, &total_bytes) or
+                    !checkSafetensorsEntry(root, v_name, "F16", &v_sh, data_len, &total_bytes))
+                    return null;
+            } else {
+                const t_sh = [3]usize{ sh[0] / 16, sh[1] / 16, rn };
+                const u_sh = [1]usize{sh[0]};
+                const v_sh = [1]usize{sh[1]};
+                if (!checkSafetensorsEntry(root, t_name, "U16", &t_sh, data_len, &total_bytes) or
+                    !checkSafetensorsEntry(root, u_name, "F16", &u_sh, data_len, &total_bytes) or
+                    !checkSafetensorsEntry(root, v_name, "F16", &v_sh, data_len, &total_bytes))
+                    return null;
+            }
+        }
+    }
+    return total_bytes;
+}
+
+/// Verifies `<loop_dir>/folded_trunk.safetensors` against `ex`, `geom`, and `pack_dir`.
+/// Never fails catastrophically: returns `.absent`, `.skipped_live_env`, `.verified`, or `.mismatch`
+/// with a human-readable diagnostic so callers cleanly fall back to live LoRA.
+pub fn inspectFoldedTrunk(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    loop_dir: []const u8,
+    pack_dir: []const u8,
+    ex: *const Loaded,
+    geom: lora.Geometry,
+) FoldedCheck {
+    if (liveOverrideOn()) return .skipped_live_env;
+    var ldir = std.Io.Dir.cwd().openDir(io, loop_dir, .{}) catch return .absent;
+    defer ldir.close(io);
+    const f = ldir.openFile(io, folded_filename, .{}) catch |e| {
+        return if (e == error.FileNotFound) .absent else .{ .mismatch = "cannot open folded_trunk.safetensors" };
+    };
+    defer f.close(io);
+    const st = f.stat(io) catch return .{ .mismatch = "cannot stat folded_trunk.safetensors" };
+    if (st.kind != .file or st.size < 8) return .{ .mismatch = "folded_trunk.safetensors is truncated" };
+    var hlen_b: [8]u8 = undefined;
+    if ((f.readPositionalAll(io, &hlen_b, 0) catch return .{ .mismatch = "failed reading folded_trunk.safetensors header length" }) != 8)
+        return .{ .mismatch = "folded_trunk.safetensors header length truncated" };
+    const hlen = std.mem.readInt(u64, &hlen_b, .little);
+    if (hlen == 0 or hlen > max_folded_hdr_bytes or hlen > st.size - 8)
+        return .{ .mismatch = "folded_trunk.safetensors header length out of bounds" };
+    const hdr = gpa.alloc(u8, @intCast(hlen)) catch return .{ .mismatch = "out of memory reading folded_trunk.safetensors header" };
+    defer gpa.free(hdr);
+    if ((f.readPositionalAll(io, hdr, 8) catch return .{ .mismatch = "failed reading folded_trunk.safetensors header" }) != hdr.len)
+        return .{ .mismatch = "folded_trunk.safetensors header truncated" };
+    const data_len: u64 = st.size - 8 - hlen;
+
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, hdr, .{ .duplicate_field_behavior = .@"error" }) catch
+        return .{ .mismatch = "folded_trunk.safetensors header is not valid JSON" };
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{ .mismatch = "folded_trunk.safetensors header is not a JSON object" };
+    const root = parsed.value.object;
+    const meta_v = root.get("__metadata__") orelse return .{ .mismatch = "folded_trunk.safetensors missing __metadata__" };
+    if (meta_v != .object) return .{ .mismatch = "folded_trunk.safetensors __metadata__ is not an object" };
+    const md = meta_v.object;
+
+    const fmt_s = parseMetaStr(md, "format") orelse return .{ .mismatch = "folded_trunk.safetensors missing format" };
+    if (!std.mem.eql(u8, fmt_s, folded_format)) return .{ .mismatch = "folded_trunk.safetensors format version mismatch" };
+    const codec_s = parseMetaStr(md, "codec") orelse return .{ .mismatch = "folded_trunk.safetensors missing codec" };
+    if (!std.mem.eql(u8, codec_s, folded_codec)) return .{ .mismatch = "folded_trunk.safetensors codec is not spec1-w15" };
+    const quant_s = parseMetaStr(md, "quantizer") orelse return .{ .mismatch = "folded_trunk.safetensors missing quantizer" };
+    if (!std.mem.eql(u8, quant_s, folded_quantizer)) return .{ .mismatch = "folded_trunk.safetensors quantizer is not ldlq" };
+
+    const rate_n = parseMetaU32(md, "rate_n") orelse return .{ .mismatch = "folded_trunk.safetensors invalid rate_n" };
+    if (!validStqRateN(rate_n)) return .{ .mismatch = "folded_trunk.safetensors unsupported rate_n" };
+    const lora_scale = parseMetaF32(md, "lora_scale") orelse return .{ .mismatch = "folded_trunk.safetensors invalid lora_scale" };
+    if (@abs(lora_scale - ex.meta.lora_scale) > 1e-5 * @max(@as(f32, 1.0), @abs(ex.meta.lora_scale)))
+        return .{ .mismatch = "folded_trunk.safetensors lora_scale does not match loop.json" };
+    const core_start = parseMetaU32(md, "core_start") orelse return .{ .mismatch = "folded_trunk.safetensors invalid core_start" };
+    const core_end = parseMetaU32(md, "core_end") orelse return .{ .mismatch = "folded_trunk.safetensors invalid core_end" };
+    const coda_layers = parseMetaU32(md, "coda_layers") orelse return .{ .mismatch = "folded_trunk.safetensors invalid coda_layers" };
+    const calib_rows = parseMetaU64(md, "calib_rows") orelse return .{ .mismatch = "folded_trunk.safetensors invalid calib_rows" };
+    if (core_start != ex.meta.core_start or core_end != ex.meta.core_end)
+        return .{ .mismatch = "folded_trunk.safetensors core span does not match loop.json" };
+    const expected_coda: u32 = if (ex.coda) |c| @intCast(c.layers.len) else 0;
+    if (coda_layers != expected_coda)
+        return .{ .mismatch = "folded_trunk.safetensors coda_layers does not match coda adapter" };
+
+    // Verify adapter SHA-256 bindings.
+    var core_sha: [32]u8 = @splat(0);
+    if (ex.core) |c| {
+        core_sha = parseMetaHex32(md, "adapter_core_sha256") orelse return .{ .mismatch = "folded_trunk.safetensors missing adapter_core_sha256" };
+        if (!std.mem.eql(u8, &core_sha, &c.sha256))
+            return .{ .mismatch = "folded_trunk.safetensors adapter_core_sha256 does not match core/adapter.safetensors" };
+    } else if (parseMetaStr(md, "adapter_core_sha256")) |s| {
+        if (s.len != 0) return .{ .mismatch = "folded_trunk.safetensors expects a core adapter that is absent" };
+    }
+
+    var coda_sha: [32]u8 = @splat(0);
+    if (ex.coda) |c| {
+        coda_sha = parseMetaHex32(md, "adapter_coda_sha256") orelse return .{ .mismatch = "folded_trunk.safetensors missing adapter_coda_sha256" };
+        if (!std.mem.eql(u8, &coda_sha, &c.sha256))
+            return .{ .mismatch = "folded_trunk.safetensors adapter_coda_sha256 does not match coda/adapter.safetensors" };
+    } else if (parseMetaStr(md, "adapter_coda_sha256")) |s| {
+        if (s.len != 0) return .{ .mismatch = "folded_trunk.safetensors expects a coda adapter that is absent" };
+    }
+
+    const want_base_sha = parseMetaHex32(md, "base_trunk_sha256") orelse return .{ .mismatch = "folded_trunk.safetensors missing base_trunk_sha256" };
+
+    // Collect all adapted layers from core + coda.
+    var adapted: std.ArrayList(u32) = .empty;
+    defer adapted.deinit(gpa);
+    if (ex.core) |c| for (c.layers) |al| adapted.append(gpa, al.index) catch return .{ .mismatch = "out of memory verifying folded_trunk.safetensors" };
+    if (ex.coda) |c| for (c.layers) |al| adapted.append(gpa, al.index) catch return .{ .mismatch = "out of memory verifying folded_trunk.safetensors" };
+    if (adapted.items.len == 0) return .{ .mismatch = "no adapted layers to bind from folded_trunk.safetensors" };
+
+    if (pack_dir.len == 0) return .{ .mismatch = "missing base pack directory to verify folded_trunk.safetensors base_trunk_sha256" };
+    const got_base_sha = computeBaseTrunkSha256(gpa, io, pack_dir, adapted.items) catch
+        return .{ .mismatch = "could not hash base pack trunk shards for folded_trunk.safetensors" };
+    if (!std.mem.eql(u8, &want_base_sha, &got_base_sha))
+        return .{ .mismatch = "folded_trunk.safetensors base_trunk_sha256 does not match this pack" };
+
+    // Verify every expected tensor key, dtype, shape, and offset for every adapted layer.
+    const total_bytes = verifyFoldedTensors(root, adapted.items, geom, rate_n, data_len) orelse
+        return .{ .mismatch = "folded_trunk.safetensors missing or mismatched trunk tensor shape" };
+
+    var hdr_sha: [32]u8 = undefined;
+    var hh = std.crypto.hash.sha2.Sha256.init(.{});
+    hh.update(hdr);
+    var sz_b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &sz_b, st.size, .little);
+    hh.update(&sz_b);
+    hh.final(&hdr_sha);
+
+    return .{ .verified = .{
+        .adapter_core_sha256 = core_sha,
+        .has_core_sha = ex.core != null,
+        .adapter_coda_sha256 = coda_sha,
+        .has_coda_sha = ex.coda != null,
+        .base_trunk_sha256 = want_base_sha,
+        .rate_n = rate_n,
+        .lora_scale = lora_scale,
+        .core_start = core_start,
+        .core_end = core_end,
+        .coda_layers = coda_layers,
+        .calib_rows = calib_rows,
+        .header_sha256 = hdr_sha,
+        .resident_bytes = total_bytes,
+    } };
+}
+
+const AdapterConfigHeader = struct {
+    sha256: [32]u8,
+    layers: []u32,
+};
+
+fn readAdapterConfigHeader(gpa: std.mem.Allocator, io: std.Io, loop_dir: std.Io.Dir, sub_dir: []const u8) ?AdapterConfigHeader {
+    var sub = loop_dir.openDir(io, sub_dir, .{}) catch return null;
+    defer sub.close(io);
+    const raw = sub.readFileAlloc(io, "adapter_config.json", gpa, .limited(max_json_bytes)) catch return null;
+    defer gpa.free(raw);
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, raw, .{ .duplicate_field_behavior = .@"error" }) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const o = parsed.value.object;
+    const sha = parseMetaHex32(o, "adapter_sha256") orelse return null;
+    const lv = o.get("adapter_layers") orelse return null;
+    if (lv != .array or lv.array.items.len == 0) return null;
+    const layers = gpa.alloc(u32, lv.array.items.len) catch return null;
+    errdefer gpa.free(layers);
+    for (lv.array.items, 0..) |item, i| {
+        layers[i] = uint(item) orelse return null;
+    }
+    return .{ .sha256 = sha, .layers = layers };
+}
+
+pub const FoldedProbe = struct {
+    resident_bytes: u64,
+    rate_n: u32,
+};
+
+pub const LoadEstimate = struct {
+    resident_bytes: u64,
+    folded_rate_n: u32 = 0,
+};
+
+/// Fast header-only verification of `<loop_dir>/folded_trunk.safetensors` for pre-load budget estimation
+/// and pipeline manifest `scopeKey` stamping: verifies all `__metadata__` bindings (format, codec, quantizer,
+/// `rate_n`, `lora_scale`, core/coda geometry, `adapter_{core,coda}_sha256` via `adapter_config.json`,
+/// `base_trunk_sha256` against `pack_dir`) and every tensor's shape & `data_offsets` bounds.
+/// Returns `null` when absent, disabled by `SUSHI_LOOP_LIVE=1`, or on any mismatch/truncation so callers
+/// bill live LoRA + `shared_gu` and keep `folded_rate_n = 0`.
+pub fn probeFoldedTrunk(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    loop_dir: []const u8,
+    pack_dir: []const u8,
+    mt: Meta,
+    geom: lora.Geometry,
+) ?FoldedProbe {
+    if (liveOverrideOn()) return null;
+    if (pack_dir.len == 0) return null;
+    var d = std.Io.Dir.cwd().openDir(io, loop_dir, .{}) catch return null;
+    defer d.close(io);
+    const f = d.openFile(io, folded_filename, .{}) catch return null;
+    defer f.close(io);
+    const st = f.stat(io) catch return null;
+    if (st.kind != .file or st.size < 8) return null;
+    var hlen_b: [8]u8 = undefined;
+    if ((f.readPositionalAll(io, &hlen_b, 0) catch return null) != 8) return null;
+    const hlen = std.mem.readInt(u64, &hlen_b, .little);
+    if (hlen == 0 or hlen > max_folded_hdr_bytes or hlen > st.size - 8) return null;
+    const hdr = gpa.alloc(u8, @intCast(hlen)) catch return null;
+    defer gpa.free(hdr);
+    if ((f.readPositionalAll(io, hdr, 8) catch return null) != hdr.len) return null;
+    const data_len: u64 = st.size - 8 - hlen;
+
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, hdr, .{ .duplicate_field_behavior = .@"error" }) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const root = parsed.value.object;
+    const md_v = root.get("__metadata__") orelse return null;
+    if (md_v != .object) return null;
+    const md = md_v.object;
+
+    const fmt_s = parseMetaStr(md, "format") orelse return null;
+    if (!std.mem.eql(u8, fmt_s, folded_format)) return null;
+    const codec_s = parseMetaStr(md, "codec") orelse return null;
+    if (!std.mem.eql(u8, codec_s, folded_codec)) return null;
+    const quant_s = parseMetaStr(md, "quantizer") orelse return null;
+    if (!std.mem.eql(u8, quant_s, folded_quantizer)) return null;
+
+    const rate_n = parseMetaU32(md, "rate_n") orelse return null;
+    if (!validStqRateN(rate_n)) return null;
+    const lora_scale = parseMetaF32(md, "lora_scale") orelse return null;
+    if (@abs(lora_scale - mt.lora_scale) > 1e-5 * @max(@as(f32, 1.0), @abs(mt.lora_scale))) return null;
+    const cs = parseMetaU32(md, "core_start") orelse return null;
+    const ce = parseMetaU32(md, "core_end") orelse return null;
+    const coda_layers = parseMetaU32(md, "coda_layers") orelse return null;
+    _ = parseMetaU64(md, "calib_rows") orelse return null;
+    if (cs != mt.core_start or ce != mt.core_end) return null;
+
+    var adapted: std.ArrayList(u32) = .empty;
+    defer adapted.deinit(gpa);
+    if (mt.has_core) {
+        const core_hdr = readAdapterConfigHeader(gpa, io, d, "core") orelse return null;
+        defer gpa.free(core_hdr.layers);
+        const want_core = parseMetaHex32(md, "adapter_core_sha256") orelse return null;
+        if (!std.mem.eql(u8, &want_core, &core_hdr.sha256)) return null;
+        for (core_hdr.layers) |li| {
+            if (li < mt.core_start or li >= mt.core_end) return null;
+            adapted.append(gpa, li) catch return null;
+        }
+    } else if (parseMetaStr(md, "adapter_core_sha256")) |s| {
+        if (s.len != 0) return null;
+    }
+
+    var expected_coda: u32 = 0;
+    if (mt.has_coda) {
+        const coda_hdr = readAdapterConfigHeader(gpa, io, d, "coda") orelse return null;
+        defer gpa.free(coda_hdr.layers);
+        const want_coda = parseMetaHex32(md, "adapter_coda_sha256") orelse return null;
+        if (!std.mem.eql(u8, &want_coda, &coda_hdr.sha256)) return null;
+        expected_coda = @intCast(coda_hdr.layers.len);
+        for (coda_hdr.layers) |li| {
+            if (li < mt.core_end or li >= geom.layers) return null;
+            adapted.append(gpa, li) catch return null;
+        }
+    } else if (parseMetaStr(md, "adapter_coda_sha256")) |s| {
+        if (s.len != 0) return null;
+    }
+    if (coda_layers != expected_coda or adapted.items.len == 0) return null;
+
+    const want_base_sha = parseMetaHex32(md, "base_trunk_sha256") orelse return null;
+    const got_base_sha = computeBaseTrunkSha256(gpa, io, pack_dir, adapted.items) catch return null;
+    if (!std.mem.eql(u8, &want_base_sha, &got_base_sha)) return null;
+
+    const total_bytes = verifyFoldedTensors(root, adapted.items, geom, rate_n, data_len) orelse return null;
+    return .{ .resident_bytes = total_bytes, .rate_n = rate_n };
+}
+
+/// Fast header-only estimate of resident GPU bytes across `entry.safetensors` plus either the verified
+/// `folded_trunk.safetensors` payload (when present and not disabled by `SUSHI_LOOP_LIVE`) or live
+/// `core/` + `coda/` adapters + non-destructive `shared_gu`. Also returns `folded_rate_n` (`0` for live LoRA)
+/// so pre-load pipeline manifest keys match post-load `warmup.warmLoad`.
+pub fn estimateResidentBytesForLoad(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+    pack_dir: []const u8,
+    mt: Meta,
+    geom: lora.Geometry,
+    has_stq_trunk: bool,
+) Error!LoadEstimate {
+    if (has_stq_trunk) {
+        if (probeFoldedTrunk(gpa, io, dir_path, pack_dir, mt, geom)) |fp| {
+            var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.LoopMissing;
+            defer d.close(io);
+            const entry_bytes = try safetensorsF32ResidentBytes(gpa, io, d, "entry.safetensors");
+            return .{ .resident_bytes = entry_bytes +| fp.resident_bytes, .folded_rate_n = fp.rate_n };
+        }
+    }
+    var bytes = try estimateResidentBytesFromDir(gpa, io, dir_path, mt);
+    bytes +|= estimateSharedGuBytes(@intCast(geom.dim), @intCast(geom.inter), @intCast(geom.layers), has_stq_trunk, mt);
+    return .{ .resident_bytes = bytes, .folded_rate_n = 0 };
 }
 
 /// Reads the export in `dir_path` against the model's adapter geometry.
@@ -1008,4 +1618,219 @@ test "dsv41 loop: .sushi-loop-meta.json sidecar does not interfere with load" {
     defer loaded.deinit();
     try testing.expectEqual(@as(u32, 3), loaded.meta.passes);
     try testing.expectEqual(@as(u32, 8), loaded.meta.dim);
+}
+
+test "dsv41 loop: computeBaseTrunkSha256 and inspectFoldedTrunk verify hashes, reject mismatches, and separate digests" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    // Create a minimal pack dir with per-layer model-trunk-LL.safetensors headers.
+    try tmp.dir.createDirPath(io, "pack");
+    const mkSt = struct {
+        fn make(alloc: std.mem.Allocator, hdr: []const u8, body_len: usize) ![]u8 {
+            const out = try alloc.alloc(u8, 8 + hdr.len + body_len);
+            std.mem.writeInt(u64, out[0..8], hdr.len, .little);
+            @memcpy(out[8 .. 8 + hdr.len], hdr);
+            @memset(out[8 + hdr.len ..], 0);
+            return out;
+        }
+    }.make;
+    const t6 = try mkSt(a, "{\"__metadata__\":{\"k\":\"4\",\"encoder\":\"t\"}}", 16);
+    defer a.free(t6);
+    const t7 = try mkSt(a, "{\"__metadata__\":{\"k\":\"4\",\"encoder\":\"t\"}}", 32);
+    defer a.free(t7);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-trunk-06.safetensors", .data = t6 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-trunk-07.safetensors", .data = t7 });
+
+    const pack_dir = try std.fs.path.join(a, &.{ root, "pack" });
+    defer a.free(pack_dir);
+    const sha_a = try computeBaseTrunkSha256(a, io, pack_dir, &.{ 6, 7 });
+    const sha_b = try computeBaseTrunkSha256(a, io, pack_dir, &.{ 7, 6 });
+    try testing.expectEqualSlices(u8, &sha_a, &sha_b);
+
+    // Mutating shard size invalidates base_trunk_sha256.
+    const t7_diff = try mkSt(a, "{\"__metadata__\":{\"k\":\"4\",\"encoder\":\"t\"}}", 64);
+    defer a.free(t7_diff);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-trunk-07.safetensors", .data = t7_diff });
+    const sha_c = try computeBaseTrunkSha256(a, io, pack_dir, &.{ 6, 7 });
+    try testing.expect(!std.mem.eql(u8, &sha_a, &sha_c));
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-trunk-07.safetensors", .data = t7 });
+
+    // Build a valid 128-grid fake loop export for inspectFoldedTrunk testing.
+    const geom: lora.Geometry = .{
+        .dim = 128,
+        .q_lora = 128,
+        .o_in = 128,
+        .layers = 8,
+        .q_out = 128,
+        .kv_out = 128,
+        .o_groups = 1,
+        .o_lora = 128,
+        .gin = 128,
+        .inter = 128,
+    };
+    const fl = try fakeLoop(a, .{ 6, 7 }, 3, 2, 128, 2, 0.5, "");
+    defer fl.deinit(a);
+    try tmp.dir.createDirPath(io, "loop");
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = fl.json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/entry.safetensors", .data = fl.entry });
+    const loop_dir = try std.fs.path.join(a, &.{ root, "loop" });
+    defer a.free(loop_dir);
+
+    var ex = try load(a, io, loop_dir, geom);
+    defer ex.deinit();
+    // Inject synthetic core (layer 6) & coda (layer 7) adapter descriptors for inspectFoldedTrunk.
+    const core_layers = try a.alloc(lora.Layer, 1);
+    core_layers[0] = .{ .index = 6, .q = undefined, .o = undefined };
+    const coda_layers = try a.alloc(lora.Layer, 1);
+    coda_layers[0] = .{ .index = 7, .q = undefined, .o = undefined };
+    defer a.free(core_layers);
+    defer a.free(coda_layers);
+    const core_sha: [32]u8 = @splat(0xAA);
+    const coda_sha: [32]u8 = @splat(0xBB);
+    const core_hex = std.fmt.bytesToHex(core_sha, .lower);
+    const coda_hex = std.fmt.bytesToHex(coda_sha, .lower);
+    try tmp.dir.createDirPath(io, "loop/core");
+    try tmp.dir.createDirPath(io, "loop/coda");
+    const core_cfg_json = try std.fmt.allocPrint(a, "{{\"adapter_sha256\":\"{s}\",\"adapter_layers\":[6]}}", .{&core_hex});
+    defer a.free(core_cfg_json);
+    const coda_cfg_json = try std.fmt.allocPrint(a, "{{\"adapter_sha256\":\"{s}\",\"adapter_layers\":[7]}}", .{&coda_hex});
+    defer a.free(coda_cfg_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/core/adapter_config.json", .data = core_cfg_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/coda/adapter_config.json", .data = coda_cfg_json });
+    var ex_full = ex;
+    ex_full.core = .{ .gpa = a, .rank = 2, .alpha = 32, .scale = 16, .layers = core_layers, .sha256 = core_sha };
+    ex_full.coda = .{ .gpa = a, .rank = 2, .alpha = 32, .scale = 16, .layers = coda_layers, .sha256 = coda_sha };
+    ex_full.meta.has_core = true;
+    ex_full.meta.has_coda = true;
+
+    // Absent folded_trunk.safetensors -> .absent.
+    try testing.expect(inspectFoldedTrunk(a, io, loop_dir, pack_dir, &ex_full, geom) == .absent);
+
+    // Construct a matching folded_trunk.safetensors header & payload for layers 6 and 7 at rate_n = 80.
+    const buildFolded = struct {
+        fn build(alloc: std.mem.Allocator, fmt: []const u8, csha: [32]u8, dsha: [32]u8, bsha: [32]u8, rate_n: u32, scale_str: []const u8) ![]u8 {
+            const c_hex = std.fmt.bytesToHex(csha, .lower);
+            const d_hex = std.fmt.bytesToHex(dsha, .lower);
+            const b_hex = std.fmt.bytesToHex(bsha, .lower);
+            var hdr: std.ArrayList(u8) = .empty;
+            defer hdr.deinit(alloc);
+            try hdr.print(
+                alloc,
+                "{{\"__metadata__\":{{\"format\":\"{s}\",\"adapter_core_sha256\":\"{s}\",\"adapter_coda_sha256\":\"{s}\",\"base_trunk_sha256\":\"{s}\",\"codec\":\"spec1-w15\",\"rate_n\":\"{d}\",\"quantizer\":\"ldlq\",\"lora_scale\":\"{s}\",\"core_start\":\"6\",\"core_end\":\"7\",\"coda_layers\":\"1\",\"calib_rows\":\"16\"}}",
+                .{ fmt, &c_hex, &d_hex, &b_hex, rate_n, scale_str },
+            );
+            var off: usize = 0;
+            for ([_]u32{ 6, 7 }) |li| {
+                for (folded_matrix_tails, 0..) |tail, mi| {
+                    const grouped = mi == 3;
+                    const t_bytes: usize = 8 * 8 * rate_n * 2;
+                    const s_bytes: usize = 128 * 2;
+                    if (grouped) {
+                        try hdr.print(alloc, ",\"model.layers.{d}.{s}.trellis\":{{\"dtype\":\"U16\",\"shape\":[1,8,8,{d}],\"data_offsets\":[{d},{d}]}}", .{ li, tail, rate_n, off, off + t_bytes });
+                        off += t_bytes;
+                        try hdr.print(alloc, ",\"model.layers.{d}.{s}.suh\":{{\"dtype\":\"F16\",\"shape\":[1,128],\"data_offsets\":[{d},{d}]}}", .{ li, tail, off, off + s_bytes });
+                        off += s_bytes;
+                        try hdr.print(alloc, ",\"model.layers.{d}.{s}.svh\":{{\"dtype\":\"F16\",\"shape\":[1,128],\"data_offsets\":[{d},{d}]}}", .{ li, tail, off, off + s_bytes });
+                        off += s_bytes;
+                    } else {
+                        try hdr.print(alloc, ",\"model.layers.{d}.{s}.trellis\":{{\"dtype\":\"U16\",\"shape\":[8,8,{d}],\"data_offsets\":[{d},{d}]}}", .{ li, tail, rate_n, off, off + t_bytes });
+                        off += t_bytes;
+                        try hdr.print(alloc, ",\"model.layers.{d}.{s}.suh\":{{\"dtype\":\"F16\",\"shape\":[128],\"data_offsets\":[{d},{d}]}}", .{ li, tail, off, off + s_bytes });
+                        off += s_bytes;
+                        try hdr.print(alloc, ",\"model.layers.{d}.{s}.svh\":{{\"dtype\":\"F16\",\"shape\":[128],\"data_offsets\":[{d},{d}]}}", .{ li, tail, off, off + s_bytes });
+                        off += s_bytes;
+                    }
+                }
+            }
+            try hdr.append(alloc, '}');
+            const out = try alloc.alloc(u8, 8 + hdr.items.len + off);
+            std.mem.writeInt(u64, out[0..8], hdr.items.len, .little);
+            @memcpy(out[8 .. 8 + hdr.items.len], hdr.items);
+            @memset(out[8 + hdr.items.len ..], 0);
+            return out;
+        }
+    }.build;
+
+    const good_bin = try buildFolded(a, folded_format, core_sha, coda_sha, sha_a, 80, "16.0");
+    defer a.free(good_bin);
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_filename, .data = good_bin });
+
+    const res_ok = inspectFoldedTrunk(a, io, loop_dir, pack_dir, &ex_full, geom);
+    switch (res_ok) {
+        .verified => |fm| {
+            try testing.expectEqual(@as(u32, 80), fm.rate_n);
+            try testing.expectEqual(@as(u64, 16), fm.calib_rows);
+            try testing.expect(fm.resident_bytes > 0);
+            const live_d = ex_full.digestAt(3);
+            const fold_d = ex_full.digestWithFolded(3, fm.digest());
+            try testing.expectEqual(live_d, ex_full.digestWithFolded(3, null));
+            try testing.expect(live_d != fold_d);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    const probed_ok = probeFoldedTrunk(a, io, loop_dir, pack_dir, ex_full.meta, geom) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 80), probed_ok.rate_n);
+    try testing.expect(probed_ok.resident_bytes > 0);
+
+    // Truncated body fails both inspectFoldedTrunk and probeFoldedTrunk.
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_filename, .data = good_bin[0 .. good_bin.len - 4] });
+    try testing.expect(inspectFoldedTrunk(a, io, loop_dir, pack_dir, &ex_full, geom) == .mismatch);
+    try testing.expect(probeFoldedTrunk(a, io, loop_dir, pack_dir, ex_full.meta, geom) == null);
+
+    // Mismatched base_trunk_sha256 -> .mismatch & probeFoldedTrunk null (never crashes or underbills).
+    var bad_base = sha_a;
+    bad_base[0] ^= 0xFF;
+    const bad_base_bin = try buildFolded(a, folded_format, core_sha, coda_sha, bad_base, 80, "16.0");
+    defer a.free(bad_base_bin);
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_filename, .data = bad_base_bin });
+    try testing.expect(inspectFoldedTrunk(a, io, loop_dir, pack_dir, &ex_full, geom) == .mismatch);
+    try testing.expect(probeFoldedTrunk(a, io, loop_dir, pack_dir, ex_full.meta, geom) == null);
+
+    // Mismatched adapter_core_sha256 -> .mismatch & probeFoldedTrunk null.
+    var bad_core = core_sha;
+    bad_core[0] ^= 0xFF;
+    const bad_core_bin = try buildFolded(a, folded_format, bad_core, coda_sha, sha_a, 80, "16.0");
+    defer a.free(bad_core_bin);
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_filename, .data = bad_core_bin });
+    try testing.expect(inspectFoldedTrunk(a, io, loop_dir, pack_dir, &ex_full, geom) == .mismatch);
+    try testing.expect(probeFoldedTrunk(a, io, loop_dir, pack_dir, ex_full.meta, geom) == null);
+
+    // Mismatched lora_scale -> .mismatch & probeFoldedTrunk null.
+    const bad_scale_bin = try buildFolded(a, folded_format, core_sha, coda_sha, sha_a, 80, "8.0");
+    defer a.free(bad_scale_bin);
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_filename, .data = bad_scale_bin });
+    try testing.expect(inspectFoldedTrunk(a, io, loop_dir, pack_dir, &ex_full, geom) == .mismatch);
+    try testing.expect(probeFoldedTrunk(a, io, loop_dir, pack_dir, ex_full.meta, geom) == null);
+
+    // Multi-shard model.safetensors.index.json: mutating a second shard holding ffn.shared_experts.w2 invalidates base_trunk_sha256.
+    try tmp.dir.createDirPath(io, "pack_idx");
+    const s_attn = try mkSt(a, "{\"__metadata__\":{\"p\":\"a\"}}", 16);
+    defer a.free(s_attn);
+    const s_ffn1 = try mkSt(a, "{\"__metadata__\":{\"p\":\"f1\"}}", 24);
+    defer a.free(s_ffn1);
+    const s_ffn2 = try mkSt(a, "{\"__metadata__\":{\"p\":\"f2\"}}", 40);
+    defer a.free(s_ffn2);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack_idx/model-00001-of-00002.safetensors", .data = s_attn });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack_idx/model-00002-of-00002.safetensors", .data = s_ffn1 });
+    var idx_json: std.ArrayList(u8) = .empty;
+    defer idx_json.deinit(a);
+    try idx_json.appendSlice(a, "{\"weight_map\":{");
+    for (folded_matrix_tails, 0..) |tail, mi| {
+        if (mi > 0) try idx_json.append(a, ',');
+        const shard = if (mi < 5) "model-00001-of-00002.safetensors" else "model-00002-of-00002.safetensors";
+        try idx_json.print(a, "\"layers.6.{s}.trellis\":\"{s}\"", .{ tail, shard });
+    }
+    try idx_json.appendSlice(a, "}}");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack_idx/model.safetensors.index.json", .data = idx_json.items });
+    const pack_idx_dir = try std.fs.path.join(a, &.{ root, "pack_idx" });
+    defer a.free(pack_idx_dir);
+    const idx_sha1 = try computeBaseTrunkSha256(a, io, pack_idx_dir, &.{6});
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack_idx/model-00002-of-00002.safetensors", .data = s_ffn2 });
+    const idx_sha2 = try computeBaseTrunkSha256(a, io, pack_idx_dir, &.{6});
+    try testing.expect(!std.mem.eql(u8, &idx_sha1, &idx_sha2));
 }

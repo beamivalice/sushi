@@ -2040,6 +2040,8 @@ pub const EnvelopeKeyInput = struct {
     loop_cd_armed: bool = false,
     loop_cd_ref: u8 = 0,
     loop_digest: u64 = 0,
+    loop_folded: bool = false,
+    loop_folded_rate_n: u32 = 0,
 };
 
 fn modelFlagsMask(m: *const Model) u32 {
@@ -2139,6 +2141,10 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
         d.addInt("loop entry rank", in.loop_entry_rank);
         d.addInt("loop round", in.loop_round);
         d.addInt("loop control", @intFromBool(in.loop_control));
+        if (in.loop_folded) {
+            d.addInt("loop folded", 1);
+            d.addInt("loop folded rate n", in.loop_folded_rate_n);
+        }
     }
     return d.final();
 }
@@ -2227,6 +2233,8 @@ pub fn envelopeKeyFor(
         .loop_cd_armed = if (m.loop) |lp| lp.cdArmed() else false,
         .loop_cd_ref = if (m.loop) |lp| @backingInt(lp.cd_ref) else 0,
         .loop_digest = if (m.loop) |lp| lp.digest else 0,
+        .loop_folded = if (m.loop) |lp| lp.folded_active else false,
+        .loop_folded_rate_n = if (m.loop) |lp| lp.folded_rate_n else 0,
     });
 }
 
@@ -2362,6 +2370,20 @@ test "dsv41 plan: envelopeKey invalidates on every key input mutation" {
     var m_vmax = base;
     m_vmax.verify_max = 16;
     try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_vmax)));
+
+    var m_loop_live = base;
+    m_loop_live.loop_active = true;
+    m_loop_live.loop_depth = 3;
+    m_loop_live.loop_digest = 0x1111;
+    const k_live = envelopeKey(m_loop_live);
+    var m_loop_fold = m_loop_live;
+    m_loop_fold.loop_folded = true;
+    m_loop_fold.loop_folded_rate_n = 80;
+    const k_fold = envelopeKey(m_loop_fold);
+    try t.expect(!std.mem.eql(u8, &k_live, &k_fold));
+    var m_loop_fold64 = m_loop_fold;
+    m_loop_fold64.loop_folded_rate_n = 64;
+    try t.expect(!std.mem.eql(u8, &k_fold, &envelopeKey(m_loop_fold64)));
 }
 
 test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {

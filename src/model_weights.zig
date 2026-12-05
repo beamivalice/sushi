@@ -838,9 +838,10 @@ pub fn loadSafetensorsFile(
     return loadSafetensorsFileMode(allocator, &io_pool, weights, path, s, load_vision, null, false, null);
 }
 
-/// STQ trunk projections fused and dropped by `trunk_moe.zig` (`stackProjs` -> `trunk_stq.drop`):
-/// kept out of shared `WeightArena` slabs so dropping the individual banks unmaps 100% of their pages
-/// instead of pinning ~1 GiB of dead weights beside permanent tensors.
+/// STQ trunk projections fused and dropped by `trunk_moe.zig` (`stackProjs` -> `trunk_stq.drop`)
+/// and `dsv41_model.zig` (`fuseShared` -> `lc.disown`): kept out of shared `WeightArena` slabs so
+/// dropping the individual banks unmaps 100% of their pages instead of pinning dead weights beside
+/// permanent tensors.
 pub fn isStackedStqProjection(key_str: []const u8) bool {
     if (std.mem.startsWith(u8, key_str, "mtp.") or std.mem.indexOf(u8, key_str, ".mtp.") != null) return false;
     const base = for ([_][]const u8{ ".trellis", ".suh", ".svh" }) |suffix| {
@@ -856,6 +857,8 @@ pub fn isStackedStqProjection(key_str: []const u8) bool {
         ".mlp.shared_expert.up_proj",
         ".mlp.gate_proj",
         ".mlp.up_proj",
+        ".attn.wq_a",
+        ".attn.wkv",
     }) |proj| {
         if (std.mem.endsWith(u8, base, proj)) return true;
     }

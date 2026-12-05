@@ -21,6 +21,7 @@ const recipe_env = [_][*:0]const u8{
     "SUSHI_DSV41_ENGRAM_REUSE",
     "SUSHI_DSV41_STQ_ROUTER_SCALE",
     "SUSHI_DSV41_CAPTURE_LEAN",
+    "SUSHI_LOOP_LIVE",
 };
 
 /// What a DeepSeek load's pipeline manifest is keyed by: the pack geometry, quant/tile layout, residency, expert drop,
@@ -106,9 +107,10 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
     for (recipe_env) |name| if (std.c.getenv(name)) |v| d.add(std.mem.span(name), std.mem.span(v));
     if (config.loop.spec.isRequested() or config.loop.active) {
         d.addInt("loop active", 1);
-        d.addInt("loop depth", if (config.loop.active) config.loop.depth else (config.loop.spec.depth orelse 0));
+        d.addInt("loop depth", if (config.loop.active or config.loop.probed) config.loop.depth else (config.loop.spec.depth orelse 0));
         d.addInt("loop trained passes", config.loop.trained_passes);
         d.addInt("loop cd armed", @intFromBool(config.loop.cd_omega != 0 or config.loop.spec.cd_omega != 0));
+        if (config.loop.folded_rate_n != 0) d.addInt("loop folded rate n", config.loop.folded_rate_n);
         if (config.loop.spec.dir) |dir| d.add("loop dir", dir);
     }
     shared.addRecipeEnv(&d);
