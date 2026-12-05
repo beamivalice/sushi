@@ -2,6 +2,8 @@
 const eff = @import("../effort.zig");
 
 pub const model_types = [_][]const u8{"glm5_next"};
+/// The served type and its text-only twin, which the config parse reads as the same arch.
+pub const config_types = [_][]const u8{ "glm5_next", "glm5_next_text" };
 
 pub const fixtures = @import("glm5_fixtures.zig");
 

@@ -181,7 +181,7 @@ fn archSupportsLoop(comptime t: registry.Tag) bool {
 /// True iff the named architecture declares looped-decoder support (`supports_loop = true`),
 /// ignoring runtime pack/Cooler eligibility.
 pub fn archDeclaresLoop(model_type: []const u8) bool {
-    const tag = registry.ofModelType(model_type) orelse return false;
+    const tag = arch_config.tagOfType(model_type) orelse return false;
     return switch (tag) {
         inline else => |t| comptime archSupportsLoop(t),
     };

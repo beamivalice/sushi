@@ -234,7 +234,13 @@ pub const mtp_head_markers = blk: {
 };
 
 pub fn tagOf(config: *const model.ModelConfig) ?Tag {
-    return config.arch.tag orelse registry.ofModelType(config.model_type);
+    return config.arch.tag orelse tagOfType(config.model_type);
+}
+
+/// The arch that serves `model_type`, or whose config parse reads it (a text-only twin such as `<type>_text`, which a
+/// stub's config.json may declare by itself); null when no enabled arch does.
+pub fn tagOfType(model_type: []const u8) ?Tag {
+    return registry.ofModelType(model_type) orelse ofConfigType(model_type);
 }
 
 /// `is` for a config held by value or by pointer.
@@ -302,8 +308,16 @@ pub fn repackOf(model_type: []const u8) ?Repack {
     }
 }
 
-/// The facts of the arch that serves `model_type`; null when no enabled arch does.
+/// The facts of the arch that serves `model_type`, or whose config parse reads it (a text-only twin); null when no
+/// enabled arch does.
 pub fn factsOfType(model_type: []const u8) ?Facts {
+    const tag = tagOfType(model_type) orelse return null;
+    return factsOf(tag);
+}
+
+/// The facts of the arch that serves `model_type` itself, never a text-only twin: expert streaming is implemented for
+/// the served layouts only.
+pub fn servedFactsOfType(model_type: []const u8) ?Facts {
     const tag = registry.ofModelType(model_type) orelse return null;
     return factsOf(tag);
 }
@@ -559,6 +573,19 @@ test "a config type resolves to the arch that parses it and an unknown one to no
     try std.testing.expectEqual(@as(?Tag, null), ofConfigType(""));
     inline for (comptime std.enums.values(Tag)) |tag| {
         for (registry.Mod(tag).config_types) |t| try std.testing.expectEqual(@as(?Tag, tag), ofConfigType(t));
+    }
+}
+
+test "a text-only config type keeps its arch through tagOf and factsOfType, so a stub declaring it keeps its features" {
+    try std.testing.expectEqual(@as(?Tag, null), tagOfType("mistral"));
+    try std.testing.expect(factsOfType("mistral") == null);
+    inline for (comptime std.enums.values(Tag)) |tag| {
+        for (registry.Mod(tag).config_types) |t| {
+            try std.testing.expectEqual(@as(?Tag, tag), tagOfType(t));
+            try std.testing.expect(factsOfType(t) != null);
+            const cfg: model.ModelConfig = .{ .model_type = t };
+            try std.testing.expectEqual(@as(?Tag, tag), tagOf(&cfg));
+        }
     }
 }
 

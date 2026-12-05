@@ -350,7 +350,8 @@ fn mergeObjects(a: std.mem.Allocator, dst: *std.json.ObjectMap, src: std.json.Ob
 /// The overlay a per-model `yarn_factor` puts on a config.json: `1` resets YaRN back to native RoPE and the model's
 /// native window; `2` or `4` applies YaRN of `factor` over the native window with the window scaled to match. A config
 /// that already declares YaRN is resolved from its own `original_max_position_embeddings`, so a factor never stacks on
-/// a factor. Caller frees.
+/// a factor. A pinned `attention_factor`/`attn_factor` was calibrated for the config's own factor, so the overlay clears
+/// both and the loader computes the mscale for the new one. Caller frees.
 pub fn yarnOverrideDoc(allocator: std.mem.Allocator, content: []const u8, factor: u8) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -364,7 +365,7 @@ pub fn yarnOverrideDoc(allocator: std.mem.Allocator, content: []const u8, factor
         try std.fmt.allocPrint(allocator, "\"max_position_embeddings\":{d},\"rope_parameters\":{{\"rope_type\":\"default\"}}", .{native})
     else blk: {
         const widened = std.math.mul(u32, native, factor) catch return error.YarnWindowTooLarge;
-        break :blk try std.fmt.allocPrint(allocator, "\"max_position_embeddings\":{d},\"rope_parameters\":{{\"rope_type\":\"yarn\",\"factor\":{d}.0,\"original_max_position_embeddings\":{d}}}", .{ widened, factor, native });
+        break :blk try std.fmt.allocPrint(allocator, "\"max_position_embeddings\":{d},\"rope_parameters\":{{\"rope_type\":\"yarn\",\"factor\":{d}.0,\"original_max_position_embeddings\":{d},\"attention_factor\":null,\"attn_factor\":null}}", .{ widened, factor, native });
     };
     defer allocator.free(body);
     return if (nested)

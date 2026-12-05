@@ -618,7 +618,7 @@ test "a saved ctx_size above the window the loaded config has is refused by name
     c.yarn_orig_max_pos = 0;
     c.max_position_embeddings = 262144;
     c.overrides.yarn_factor = 1;
-    try testing.expectEqualStrings("[model-settings] ctx_size 1048576 is above the 262144-token window this model has with yarn_factor 1; lower ctx_size or yarn_factor", contextWindowRefusal(&buf, &c, 0).?);
+    try testing.expectEqualStrings("[model-settings] ctx_size 1048576 is above the 262144-token window this model has with yarn_factor 1; lower ctx_size or raise yarn_factor", contextWindowRefusal(&buf, &c, 0).?);
     c.overrides.ctx = 262144;
     try testing.expect(contextWindowRefusal(&buf, &c, 0) == null);
 

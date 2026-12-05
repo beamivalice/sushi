@@ -854,6 +854,31 @@ fn modelsDirRefusal(io: std.Io, path: []const u8) error{Canceled}!?[]const u8 {
     return null;
 }
 
+/// `o` with the save's own Cooler edits applied (a removal restores the default), so the Fit a save is judged by sees the
+/// Cooler state the save leaves rather than the one the file holds now.
+fn withCoolerEdits(o: model_settings.Override, edits: []const Edit) model_settings.Override {
+    var out = o;
+    for (edits) |e| {
+        const b: ?bool = if (e.value) |v| (if (v == .bool) v.bool else null) else null;
+        if (std.mem.eql(u8, e.key, "qwen_cooler")) out.qwen_cooler = b;
+        if (std.mem.eql(u8, e.key, "ds41_cooler")) out.ds41_cooler = b;
+    }
+    return out;
+}
+
+fn editsCooler(edits: []const Edit) bool {
+    for (edits) |e| if (std.mem.eql(u8, e.key, "qwen_cooler") or std.mem.eql(u8, e.key, "ds41_cooler")) return true;
+    return false;
+}
+
+/// Whether a loaded model would support loop once it reloads with `o`'s Cooler setting (a launch flag still outranks it).
+fn supportsLoopUnder(c: *const model_mod.ModelConfig, o: model_settings.Override) bool {
+    var probe = c.*;
+    probe.overrides.cooler = arch_flags.coolerSettingOf(&probe, o);
+    probe.stampCooler();
+    return arch_flags.supportsLoop(&probe);
+}
+
 /// The 400 text for the first edit this model cannot honour, or null.
 fn refusalMessage(arena: std.mem.Allocator, fit: model_settings.Fit, existing: ?std.json.ObjectMap, edits: []const Edit) ?[]const u8 {
     var why_buf: [192]u8 = undefined;
@@ -902,14 +927,30 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
         };
         model_path = entry.path;
         model_entry = entry;
+        var current_file = model_settings.load(allocator, stream.io, path);
+        defer current_file.deinit();
+        // A Cooler edit in the same save decides whether loop can run: loop keys are offered when either the file's
+        // Cooler state or the one the save leaves runs loop (so both on, and both off, save at once), and
+        // `refuseEdits` judges the merged pair.
+        const current = current_file.lookup(entry.path);
+        const post_edit = withCoolerEdits(current, plan.model_edits);
+        const cooler_edited = editsCooler(plan.model_edits);
         sch.registry.mutex.lockUncancelable(sch.io);
         model_loaded = entry.state == .ready;
         var row = heldRow(entry);
+        // A loaded model's Fit is the Cooler state it loaded with; the file (and the save) may since have turned it on.
+        if (plan.model_edits.len > 0) if (entry.config) |c| if (model_loaded) {
+            row.fit.supports_loop = row.fit.supports_loop or supportsLoopUnder(c, current) or
+                (cooler_edited and supportsLoopUnder(c, post_edit));
+        };
         sch.registry.mutex.unlock(sch.io);
         if (plan.model_edits.len > 0) {
-            var current_file = model_settings.load(allocator, stream.io, path);
-            defer current_file.deinit();
-            readPackFacts(stream.io, allocator, &row, current_file.lookup(row.path));
+            const held = row;
+            readPackFacts(stream.io, allocator, &row, post_edit);
+            if (cooler_edited and !row.fit.supports_loop and row.loaded == null) {
+                row = held;
+                readPackFacts(stream.io, allocator, &row, current);
+            }
             model_fit = row.fit;
         }
     }
@@ -3401,6 +3442,31 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
         try testing.expect(!stq_cooler_off.loop.supported);
         try testing.expect(!stq_cooler_off.loop.baked_available);
         try testing.expect((try save(&host, arena, io, spath, ok_plan, stq_path, stq_cooler_off.fit)) == .refused);
+
+        // A model loaded with the Cooler off keeps that Fit; `supportsLoopUnder` judges the Cooler state the file or the
+        // save leaves, and a launch opt-out still outranks both.
+        const stq_sm = model_discovery.readStubMeta(io, a, stq_path);
+        const off_cfg = models_api.stubProbeConfig("qwen4_exp", &stq_sm, .{ .qwen_cooler = false });
+        try testing.expect(!arch_flags.supportsLoop(&off_cfg));
+        try testing.expect(supportsLoopUnder(&off_cfg, .{}));
+        try testing.expect(supportsLoopUnder(&off_cfg, .{ .qwen_cooler = true }));
+        try testing.expect(!supportsLoopUnder(&off_cfg, .{ .qwen_cooler = false }));
+        var flag_cfg = off_cfg;
+        flag_cfg.cooler.flag = false;
+        flag_cfg.stampCooler();
+        try testing.expect(!supportsLoopUnder(&flag_cfg, .{ .qwen_cooler = true }));
+
+        // An atomic `{qwen_cooler: true, loop: true}` over saved `qwen_cooler: false` is judged by the Fit the save leaves.
+        const both_on_plan = parseRequest(arena, "{\"model\":\"qwen-stq\",\"set\":{\"qwen_cooler\":true,\"loop\":true}}").ok;
+        var stq_reenabled: ModelRow = .{ .id = "qwen-stq", .path = stq_path, .state = "unloaded", .bytes = 10 };
+        stq_reenabled.fit.arch = "qwen4_exp";
+        readPackFacts(io, a, &stq_reenabled, withCoolerEdits(.{ .qwen_cooler = false }, both_on_plan.model_edits));
+        try testing.expect(stq_reenabled.fit.supports_loop);
+        try testing.expect(stq_reenabled.fit.loop_available);
+        try testing.expect((try save(&host, arena, io, spath, both_on_plan, stq_path, stq_reenabled.fit)) == .saved);
+        // Turning both off at once is saved, not refused for the loop key.
+        const both_off_plan = parseRequest(arena, "{\"model\":\"qwen-stq\",\"set\":{\"qwen_cooler\":false,\"loop\":false}}").ok;
+        try testing.expect((try save(&host, arena, io, spath, both_off_plan, stq_path, stq_row.fit)) == .saved);
 
         // Launch `--qwen-mlx-engine` (`model_mod.cooler_off`) also gates the unloaded STQ stub off in `/v1/settings`.
         {

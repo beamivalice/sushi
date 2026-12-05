@@ -3,6 +3,8 @@ const std = @import("std");
 const eff = @import("../effort.zig");
 
 pub const model_types = [_][]const u8{ "qwen4_exp", "qwen4_moe" };
+/// The served types and the text-only twins of them, which the config parse reads as the same arch.
+pub const config_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text" };
 
 pub const fixtures = @import("qwen4_fixtures.zig");
 
@@ -28,11 +30,12 @@ pub const moe_effort: eff.Offer = .{ .table = eff.makeSpec("qwen4_moe", "Qwen4",
 
 pub const model_efforts = [_]struct { model_type: []const u8, offer: eff.Offer }{
     .{ .model_type = "qwen4_moe", .offer = moe_effort },
+    .{ .model_type = "qwen4_moe_text", .offer = moe_effort },
 };
 
 /// Only Qwen3.8-Flash-Next (`qwen4_exp`) needs the late-system AST rewrite; `qwen4_moe` renders late system turns natively.
 pub fn editsLateSystemFor(model_type: []const u8) bool {
-    return std.mem.eql(u8, model_type, "qwen4_exp");
+    return std.mem.eql(u8, model_type, "qwen4_exp") or std.mem.eql(u8, model_type, "qwen4_exp_text");
 }
 
 /// The stock Flash-Next template raises on a system turn that is not first. Its edit replaces the body of that one
@@ -254,4 +257,19 @@ test "qwen4_moe chat template: off|low|high|xhigh efforts, compact <think></thin
     defer a.free(strip_out);
     try testing.expect(std.mem.indexOf(u8, strip_out, "old thought") == null);
     try testing.expect(std.mem.indexOf(u8, strip_out, "<think></think>a1<|im_end|>\n") != null);
+}
+
+test "qwen4 text-only twins serve their arch's effort ladder and late-system edit" {
+    const testing = std.testing;
+    const arch_chat = @import("../arch/chat.zig");
+    try testing.expectEqual(@as(?eff.Family, .qwen4_moe), eff.Family.of("qwen4_moe_text"));
+    try testing.expectEqual(@as(?eff.Family, .qwen4_exp), eff.Family.of("qwen4_exp_text"));
+    for ([_][2][]const u8{ .{ "qwen4_moe", "qwen4_moe_text" }, .{ "qwen4_exp", "qwen4_exp_text" } }) |pair| {
+        const served = eff.servedArms(pair[0]) orelse return error.TestExpectedArms;
+        const twin = eff.servedArms(pair[1]) orelse return error.TestExpectedArms;
+        try testing.expectEqualDeep(served.slice(), twin.slice());
+    }
+    try testing.expect(arch_chat.editsLateSystem("qwen4_exp_text"));
+    try testing.expect(!arch_chat.editsLateSystem("qwen4_moe_text"));
+    try testing.expect(arch_chat.effortOffer("not_a_served_arch") == null);
 }
