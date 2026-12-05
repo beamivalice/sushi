@@ -1917,11 +1917,12 @@ test "live prefix lookup isolates profile strengths while plain and zero share" 
     state.id = 99;
     m.dec_state = state;
     var tokens = [_]u32{ 1, 2, 3 };
-    var points = [_]LivePoint{.{ .pos = 3, .slots = &.{} }};
+    var points: [1]LivePoint = undefined;
     live.tokens = &tokens;
     live.ready = true;
     live.state_id = state.id;
-    live.points = .{ .items = &points, .capacity = 1 };
+    live.points = .initBuffer(&points);
+    live.points.appendAssumeCapacity(.{ .pos = 3, .slots = &.{} });
     var cache: KVCache = undefined;
     const prompt = &[_]u32{ 1, 2, 3, 4 };
     try t.expectEqual(@as(usize, 3), Adapter.matchLive(&live, &m, &cache, prompt, false, 4).?.pos);
