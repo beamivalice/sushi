@@ -22,7 +22,11 @@ Both arms ran the exact same model pack, the exact same **Grok CLI harness** (`r
 
 ---
 
-## 1. Visual Comparison (`4×2` Contact Sheets)
+## 1. Visual Comparison
+
+### All 16 Worlds Side-by-Side (4:3 Overview — Left: `3 Loops CD ω = 0.15`, Right: `Stock`)
+
+![DeepSeek-V4.1-Flash 2.7bpw 16-Thumbnail Side-by-Side Comparison (4:3)](assets/dsv41-voxel-16-comparison.jpg)
 
 ### Arm 1: DeepSeek-V4.1-Flash 2.7bpw · 3 Loops, `LoopCD ω = 0.15` (`8/8` First-Shot Clean)
 
