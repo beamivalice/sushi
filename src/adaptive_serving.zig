@@ -397,16 +397,16 @@ test "transfer staging lease reduces admission room until release and a refusal 
     var rt: Runtime = undefined;
     rt.init(&sch, .{});
     defer rt.manager.deinit(t.io);
-    const start = policy.transfer_bytes.load(.acquire);
+    const held_before = policy.transfer_bytes.load(.acquire);
     const model_config: @import("model.zig").ModelConfig = .{};
     const available = policy.admissionAvailableFor(&model_config, 1 << 30, 0, 0);
     try reserveChecked(&rt, 1024, Check.fit);
     {
         defer relinquish(&rt, 1024);
-        try t.expectEqual(start + 1024, policy.transfer_bytes.load(.acquire));
+        try t.expectEqual(held_before + 1024, policy.transfer_bytes.load(.acquire));
         try t.expectEqual(available - 1024, policy.admissionAvailableFor(&model_config, 1 << 30, 0, 0));
         try t.expectError(error.NoHeadroom, reserveChecked(&rt, 4097, Check.fit));
-        try t.expectEqual(start + 1024, policy.transfer_bytes.load(.acquire));
+        try t.expectEqual(held_before + 1024, policy.transfer_bytes.load(.acquire));
     }
-    try t.expectEqual(start, policy.transfer_bytes.load(.acquire));
+    try t.expectEqual(held_before, policy.transfer_bytes.load(.acquire));
 }
