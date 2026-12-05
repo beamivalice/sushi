@@ -903,7 +903,12 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
     }
     var lc = m.loadCtx();
     m.embed = try w_mod.loadEmbed(&lc, weights);
-    m.head = if (try w_mod.loadStq(&lc, weights, "head")) |q| .{ .w = none, .stq = q } else .{ .w = try w_mod.loadDense(&lc, weights, "head.weight", .float32) };
+    m.head = if (try w_mod.loadStq(&lc, weights, "head")) |q|
+        .{ .w = none, .stq = q }
+    else blk: {
+        try w_mod.expectRank(try w_mod.getW(weights, "head.weight"), 2);
+        break :blk .{ .w = try w_mod.loadDense(&lc, weights, "head.weight", .float32) };
+    };
     m.norm = try w_mod.loadDense(&lc, weights, "norm.weight", m.act);
     const expected_head = if (m.vocabSharded()) m.localVocab() else c.vocab;
     if (m.embed.vocab() != c.vocab or m.head.outDim() != expected_head) {

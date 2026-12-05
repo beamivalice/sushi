@@ -328,11 +328,22 @@ test "dsv41 media bill: Cooler returns Media + host input bytes while --ds41-mlx
 test "dsv41 encode plan: huge max_image_tokens is rejected in parseVision and probeGrids without @intCast overflow" {
     const a = testing.allocator;
 
-    // 1. parseVision refuses max_image_tokens that exceeds the safe cap or overflows c_int maxPatches().
+    // 1. parseVision refuses max_image_tokens / huge downsample_ratio without u64 overflow in maxPatches().
     const needle = "\"max_image_tokens\": 1024";
     const huge_json = try std.mem.replaceOwned(u8, a, cfg_mod.release_config, needle, "\"max_image_tokens\": 4294967295");
     defer a.free(huge_json);
     try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(huge_json));
+
+    const ds_needle = "\"downsample_ratio\": 3";
+    const huge_ds_json = try std.mem.replaceOwned(u8, a, cfg_mod.release_config, ds_needle, "\"downsample_ratio\": 2147483648");
+    defer a.free(huge_ds_json);
+    try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(huge_ds_json));
+
+    const ds_max_tmp = try std.mem.replaceOwned(u8, a, cfg_mod.release_config, ds_needle, "\"downsample_ratio\": 4294967295");
+    defer a.free(ds_max_tmp);
+    const ds_max_json = try std.mem.replaceOwned(u8, a, ds_max_tmp, needle, "\"max_image_tokens\": 4");
+    defer a.free(ds_max_json);
+    try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(ds_max_json));
 
     // 2. probeGrids refuses overflowing max_patches directly without panicking in ReleaseSafe or truncating in ReleaseFast.
     const huge_vis: cfg_mod.Vision = .{

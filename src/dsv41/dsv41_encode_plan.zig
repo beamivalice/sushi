@@ -100,12 +100,12 @@ pub fn probeGrids(gpa: std.mem.Allocator, v: cfg_mod.Vision, out_dim: u32, max_p
     const r: u64 = @max(v.downsample, 1);
     const cell = r *| r;
     const d: u64 = v.hidden;
-    const feat: u64 = 3 * @as(u64, v.patch) * v.patch;
+    const feat: u64 = 3 *| (@as(u64, v.patch) *| v.patch);
     const patch_products = [_][2]u64{
         .{ feat, d },
-        .{ d, 3 * d },
+        .{ d, 3 *| d },
         .{ d, d },
-        .{ d, 2 * v.inter },
+        .{ d, 2 *| @as(u64, v.inter) },
         .{ v.inter, d },
     };
     for (patch_products) |pr| for (matmul.steelRowEdges(pr[0], pr[1])) |rows| {

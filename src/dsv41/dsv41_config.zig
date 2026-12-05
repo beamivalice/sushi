@@ -56,7 +56,7 @@ pub const Vision = struct {
 
     /// The most ViT patches one image can hold: its span has `max_tokens - 2` aligner rows at most.
     pub fn maxPatches(self: Vision) u64 {
-        return @as(u64, self.downsample) * self.downsample * (self.max_tokens -| 2);
+        return (@as(u64, self.downsample) *| self.downsample) *| (self.max_tokens -| 2);
     }
 };
 

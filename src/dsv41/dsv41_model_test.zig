@@ -4314,12 +4314,46 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
         try testing.expectError(error.Dsv41WeightLayout, w_mod.loadBank(&lc, &w, "layers", 0, "w1", 1, 32, 32));
     }
 
-    // 4. loadLayer: rank-1 dense wo_a.weight returns Dsv41WeightLayout before dim(wo_a.w, 1) / ownReshape.
+    // 4. loadLayer: rank-1 dense wo_a.weight and rank-1 ffn.gate.weight return Dsv41WeightLayout before dim() / ownReshape.
     {
         var w = model_weights.Weights.init(testing.allocator);
         defer w.deinit();
         try putZeros(&w, "layers.0.attn.wo_a.weight", &.{32}, .bfloat16, s);
         try testing.expectError(error.Dsv41WeightLayout, w_mod.loadLayer(&lc, &w, "layers", 0, 0));
+    }
+    {
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "layers.0.attn.wo_a.weight", &.{ 32, 32 }, .bfloat16, s);
+        try putZeros(&w, "layers.0.ffn.gate.weight", &.{32}, .bfloat16, s);
+        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadLayer(&lc, &w, "layers", 0, 0));
+    }
+
+    // 4b. loadEmbed and dsv41_model.init: rank-1 dense embed.weight and rank-1 dense head.weight return Dsv41WeightLayout.
+    {
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "embed.weight", &.{32}, .bfloat16, s);
+        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadEmbed(&lc, &w));
+    }
+    {
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "embed.weight", &.{ 4, 32 }, .bfloat16, s);
+        try putZeros(&w, "head.weight", &.{32}, .bfloat16, s);
+        try putZeros(&w, "norm.weight", &.{32}, .bfloat16, s);
+        const init_cfg: cfg_mod.Config = .{
+            .vocab = 4,
+            .dim = 32,
+            .layers = 0,
+            .heads = 1,
+            .head_dim = 32,
+            .rope_dim = 32,
+            .o_groups = 1,
+            .o_lora = 32,
+            .moe_inter = 32,
+        };
+        try testing.expectError(error.Dsv41WeightLayout, init(testing.allocator, init_cfg, &w, "", s, .{ .experts = false, .dspark = false, .on_engine = false }));
     }
 
     // 5. initDspark: rank-1 confidence_head.proj.weight / markov_head.embed.weight return Dsv41WeightLayout.

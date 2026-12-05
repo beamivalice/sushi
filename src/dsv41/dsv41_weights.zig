@@ -1597,7 +1597,7 @@ pub fn getW(w: *const model_weights.Weights, name: []const u8) !A {
     };
 }
 
-fn expectRank(a: A, want: usize) !void {
+pub fn expectRank(a: A, want: usize) !void {
     if (mlx.mlx_array_ndim(a) != want) return error.Dsv41WeightLayout;
 }
 
@@ -1656,9 +1656,8 @@ pub fn loadStored(lc: *LoadCtx, w: *model_weights.Weights, name: []const u8) !A 
 /// `embed.weight` dense, or MLX's affine triple with `embed.scales` and `embed.biases` (bits and group from the shapes).
 pub fn loadEmbed(lc: *LoadCtx, w: *model_weights.Weights) !Embed {
     const scales = w.get("embed.scales") orelse {
-        const emb_w = try loadDense(lc, w, "embed.weight", lc.act);
-        try expectRank(emb_w, 2);
-        return .{ .w = emb_w };
+        try expectRank(try getW(w, "embed.weight"), 2);
+        return .{ .w = try loadDense(lc, w, "embed.weight", lc.act) };
     };
     defer for ([_][]const u8{ "embed.weight", "embed.scales", "embed.biases" }) |n| source.drop(w, n);
     const wt = try getW(w, "embed.weight");
@@ -1846,6 +1845,8 @@ pub fn loadLayer(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: u
         }
     }
 
+    const gate_key = try lkey(&b, pfx, id, "ffn.gate.weight");
+    try expectRank(try getW(w, gate_key), 2);
     const sink = try loadDense(lc, w, try lkey(&b, pfx, id, "attn.attn_sink"), .float32);
     var ly: Layer = .{
         .attn_norm = try loadDense(lc, w, try lkey(&b, pfx, id, "attn_norm.weight"), act),
