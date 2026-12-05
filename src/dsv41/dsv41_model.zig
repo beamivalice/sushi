@@ -2370,17 +2370,32 @@ pub fn swapPassRings(st: *State, lp: *const Loop, q: usize) void {
 /// Copies the `n` newly written KV rows at positions `[p0, p0 + n)` from active core pass `exited_q`
 /// (currently swapped into `st.layers[core_start..core_end]`) into every skipped pass `q2 > exited_q`
 /// (`st.extra_rings[(q2 - 1) * core_len .. q2 * core_len]`), keeping all pass rings 100% position-aligned.
+/// On MLX fallback (`!mlx.engine.isStream(s)`), submits updated skipped-pass rings via `w_mod.submitAll`
+/// so lazy `slice_update` chains do not accumulate or break buffer donation across consecutive early exits.
 pub fn syncSkippedPassRings(st: *State, lp: *const Loop, exited_q: usize, p0: usize, n: usize, s: S) !void {
     if (n == 0 or exited_q + 1 >= lp.depth) return;
     const cs: usize = lp.meta.core_start;
     const core_len: usize = lp.meta.coreLen();
+    const flush_mlx = !mlx.engine.isStream(s);
+    var pending: [64]A = undefined;
+    var n_pending: usize = 0;
     var q2: usize = exited_q + 1;
     while (q2 < lp.depth) : (q2 += 1) {
         const base_extra = (q2 - 1) * core_len;
         for (0..core_len) |j| {
-            try st.extra_rings[base_extra + j].win.copyRowsFrom(&st.layers[cs + j].win, p0, n, s);
+            const dst = &st.extra_rings[base_extra + j].win;
+            try dst.copyRowsFrom(&st.layers[cs + j].win, p0, n, s);
+            if (flush_mlx) {
+                pending[n_pending] = dst.buf.array;
+                n_pending += 1;
+                if (n_pending == pending.len) {
+                    try w_mod.submitAll(pending[0..n_pending]);
+                    n_pending = 0;
+                }
+            }
         }
     }
+    if (n_pending > 0) try w_mod.submitAll(pending[0..n_pending]);
 }
 
 /// Stores `x` into `lp.early_exit_prev_x` (fixed Cooler owner, lazily allocated in `widePhase` if null)

@@ -2387,6 +2387,10 @@ test "dsv41 plan: envelopeKey invalidates on every key input mutation" {
     var m_loop_fold64 = m_loop_fold;
     m_loop_fold64.loop_folded_rate_n = 64;
     try t.expect(!std.mem.eql(u8, &k_fold, &envelopeKey(m_loop_fold64)));
+
+    var m_loop_ee = m_loop_live;
+    m_loop_ee.loop_early_exit = true;
+    try t.expect(!std.mem.eql(u8, &k_live, &envelopeKey(m_loop_ee)));
 }
 
 test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {

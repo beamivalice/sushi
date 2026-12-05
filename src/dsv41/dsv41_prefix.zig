@@ -871,6 +871,7 @@ pub const LoopKey = struct {
     depth: u32 = 1,
     cd_omega_bits: u32 = 0,
     cd_ref: u8 = 0,
+    early_exit_cos_bits: u32 = 0,
 
     pub fn active(self: LoopKey) bool {
         return self.depth > 1 or self.digest != 0;
@@ -888,6 +889,7 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
             .depth = @intCast(lp.depth),
             .cd_omega_bits = @bitCast(lp.cd_omega),
             .cd_ref = @backingInt(lp.cd_ref),
+            .early_exit_cos_bits = if (lp.earlyExitActive()) @bitCast(lp.early_exit_cos) else 0,
         } else .{})
     else
         .{};
@@ -941,6 +943,9 @@ pub fn layoutKeyWithLoop(allocator: std.mem.Allocator, dspark: bool, attn_nax: b
         try key.print(allocator, "-loop{x:0>16}-T{d}", .{ loop_key.digest, loop_key.depth });
         if (loop_key.cd_omega_bits != 0 or loop_key.cd_ref != 0) {
             try key.print(allocator, "-cd{x:0>8}-r{d}", .{ loop_key.cd_omega_bits, loop_key.cd_ref });
+        }
+        if (loop_key.early_exit_cos_bits != 0) {
+            try key.print(allocator, "-ee{x:0>8}", .{loop_key.early_exit_cos_bits});
         }
     }
     return key.toOwnedSlice(allocator);
@@ -1988,4 +1993,26 @@ test "live prefix lookup isolates profile strengths while plain and zero share" 
     try t.expect(variantMatches(&live, &m));
     live.ablation.?.strength = 0.5;
     try t.expect(!variantMatches(&live, &m));
+}
+
+test "dsv41 prefix: LoopKey early_exit_cos_bits isolates early-exit namespaces while default 0 stays unchanged" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const base_lk: LoopKey = .{ .digest = 0x123456789abcdef0, .depth = 3, .cd_omega_bits = 0, .cd_ref = 0, .early_exit_cos_bits = 0 };
+    const k_off = try layoutKeyWithLoop(alloc, true, true, true, true, null, 0, true, 0, 1, base_lk);
+    defer alloc.free(k_off);
+    try t.expect(std.mem.indexOf(u8, k_off, "-ee") == null);
+
+    var lk_98 = base_lk;
+    lk_98.early_exit_cos_bits = @bitCast(@as(f32, 0.98));
+    const k_98 = try layoutKeyWithLoop(alloc, true, true, true, true, null, 0, true, 0, 1, lk_98);
+    defer alloc.free(k_98);
+    try t.expect(!std.mem.eql(u8, k_off, k_98));
+    try t.expect(std.mem.indexOf(u8, k_98, "-ee") != null);
+
+    var lk_99 = base_lk;
+    lk_99.early_exit_cos_bits = @bitCast(@as(f32, 0.99));
+    const k_99 = try layoutKeyWithLoop(alloc, true, true, true, true, null, 0, true, 0, 1, lk_99);
+    defer alloc.free(k_99);
+    try t.expect(!std.mem.eql(u8, k_98, k_99));
 }

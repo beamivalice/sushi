@@ -50,7 +50,7 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
         if (lp.earlyExitActive()) {
             const host = mlx.engine.enter(s);
             defer host.end();
-            for ([_]usize{ 1, 2 }) |rows| {
+            for ([_]usize{ 1, 2, dsv41_model.loop_mod.early_exit_max_rows }) |rows| {
                 var a = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(a);
                 var b = mlx.mlx_array_new();

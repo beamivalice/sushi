@@ -293,7 +293,7 @@ pub const Ring = struct {
     /// Copies rows for positions `[p0, p0 + n)` from `src` into `self` (modulo each ring's capacity)
     /// using in-place slice updates. Lands eagerly on Cooler so both `src` and `self` stay `sole`.
     pub fn copyRowsFrom(self: *Ring, src: *const Ring, p0: usize, n: usize, s: S) !void {
-        if (n == 0) return;
+        if (n == 0 or self == src) return;
         if (self.width != src.width) return error.Dsv41RingBounds;
         const keep_n = @min(n, @min(self.cap, src.cap));
         const first = p0 + n - keep_n;

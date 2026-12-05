@@ -2721,13 +2721,32 @@ test "dsv41 loop early-exit: D97 sealed plans warm with 0 late pipelines, 0 Plan
     const m = srv.model();
     const reach: usize = @min(@as(usize, m.cfg.max_pos), 128);
 
-    // 1. Envelope key separates early_exit_cos == 0 vs > 0.
+    // 1. Envelope key, archWarmMarker, and prefix-cache diskLayoutKey isolate early_exit_cos == 0 vs > 0.
     const mk: @import("../pipeline_manifest.zig").Key = .{ .build = "0123456789abcdef".*, .scope = "fedcba9876543210".* };
     m.loop.?.early_exit_cos = 0.0;
     const key_off = dsv41_plan.envelopeKeyFor(mk, m, srv.xfm.expert_stream, reach, 24, 1, false, false, 0, false);
+    const wm_off = arch.archWarmMarker(mk.scope, &srv.config, m, srv.xfm.expert_stream, srv.xfm.arch_state.dsv41.stq_experts, 16);
+    const dk_off = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
+    defer gpa.free(dk_off);
+
+    m.loop.?.early_exit_cos = 0.985;
+    const wm_985 = arch.archWarmMarker(mk.scope, &srv.config, m, srv.xfm.expert_stream, srv.xfm.arch_state.dsv41.stq_experts, 16);
+    const dk_985 = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
+    defer gpa.free(dk_985);
+
     m.loop.?.early_exit_cos = 0.01;
     const key_on = dsv41_plan.envelopeKeyFor(mk, m, srv.xfm.expert_stream, reach, 24, 1, false, false, 0, false);
+    const wm_001 = arch.archWarmMarker(mk.scope, &srv.config, m, srv.xfm.expert_stream, srv.xfm.arch_state.dsv41.stq_experts, 16);
+    const dk_001 = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
+    defer gpa.free(dk_001);
+
     try testing.expect(!std.mem.eql(u8, &key_off, &key_on));
+    // archWarmMarker separates off vs active, and shares across active thresholds (0.985 == 0.01).
+    try testing.expect(!std.mem.eql(u8, &wm_off, &wm_001));
+    try testing.expectEqualSlices(u8, &wm_985, &wm_001);
+    // Prefix-cache diskLayoutKey isolates off, 0.985, and 0.01 from one another.
+    try testing.expect(!std.mem.eql(u8, dk_off, dk_001));
+    try testing.expect(!std.mem.eql(u8, dk_985, dk_001));
 
     // 2. Reference early-exiting decode before D97 plans.
     const own = dsv41_model.ownBegin(m);
@@ -2780,6 +2799,17 @@ test "dsv41 loop early-exit: D97 sealed plans warm with 0 late pipelines, 0 Plan
         defer _ = mlx.mlx_array_free(ver_lg);
         _ = try evalSlice(ver_lg);
         try dsv41_plan.runFinishVerify(m, 1);
+    }
+    // 32-row convergence check under sealed pool (row_reduce_simple_sumfloat32 at rows >= 32) compiles 0 late pipelines!
+    {
+        var narrow = try m.plans.?.host.beginNarrow();
+        defer narrow.deinit();
+        const s = dsv41_model.stateStream(m);
+        const sh32 = [_]c_int{ @intCast(dsv41_loop.early_exit_max_rows), @intCast(m.cfg.hc_mult), @intCast(m.cfg.dim) };
+        var a32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a32);
+        try mlx.check(mlx.mlx_ones(&a32, &sh32, 3, m.act, s));
+        try testing.expect(try dsv41_model.convergedRows(a32, a32, 0.99, s));
     }
     // Zero late pipelines and zero PlanEscape!
     try testing.expectEqual(pipelines_sealed, core.pipelines);
