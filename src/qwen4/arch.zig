@@ -82,10 +82,15 @@ pub const parseConfig = config_file.parseFamily;
 pub const parseDir = config_file.parseDir;
 pub const samplingDefaults = config_file.samplingDefaults;
 
-/// Propagates load-stamped loop state (`active`, `depth`, `trained_passes`, `cd_omega`, `cd_ref`)
+/// Propagates load-stamped loop state (`active`, `depth`, `trained_passes`, `cd_omega`, `cd_ref`, etc.)
 /// from the loaded trunk's config back to the caller's `ModelConfig` for `/props`, `/v1/models`, and billing.
 pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
     config.loop = loaded.loop;
+}
+
+/// Resident GPU weight bytes held beside the trunk by Flash-Next (currently the probed/loaded loop adapter).
+pub fn residentExtra(config: *const Config) u64 {
+    return if (config.loop.billedActive()) config.loop.resident_bytes else 0;
 }
 
 pub const media = @import("qwen4_media.zig"); // slot:media (S2f)
@@ -126,7 +131,6 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         xfm.arch_state.qwen4.deinit(allocator);
         xfm.deinitTrunk();
     }
-    if (held) try qwen4_cooler.ownBuiltWeights(&xfm);
     if (xfm.config.loop.spec.isRequested()) {
         const qwen4_loop = @import("qwen4_loop.zig");
         const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
@@ -153,6 +157,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
             };
         }
     }
+    if (held) try qwen4_cooler.ownBuiltWeights(&xfm);
     if (xfm.expert_stream) |eng| {
         try eng.awaitAsyncResidentLoad();
         try eng.awaitAsyncWarmCache();
@@ -195,29 +200,35 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
     for ([_]struct { []const u8, u64 }{
-        .{ "layers", config.num_hidden_layers },                                                     .{ "hidden", config.hidden_size },
-        .{ "heads", config.num_attention_heads },                                                    .{ "vocab", config.vocab_size },
-        .{ "experts", config.num_experts },                                                          .{ "expert width", config.moe_intermediate_size },
-        .{ "indexer budget", config.indexer_budget },                                                .{ "indexer head dim", config.indexer_head_dim },
-        .{ "kda sigmoid gate", @intFromBool(config.kda_sigmoid_out_gate) },                          .{ "ple layer", @as(u32, @bitCast(config.ple_layer_idx)) },
-        .{ "expert layout", @backingInt(config.expert_layout) },
-        .{ "codebook", @backingInt(config.expert_quant_codebook) },                                  .{ "window", @backingInt(config.expert_quant_window) },
-        .{ "table", config.expert_quant_table orelse 0xff },                                         .{ "rate", config.expert_quant_rate.n },
-        .{ "rates lo", @truncate(config.expert_quant_rates orelse 0) },                              .{ "rates hi", @truncate((config.expert_quant_rates orelse 0) >> 64) },
-        .{ "tile order", @backingInt(config.expert_tile_order) },                                    .{ "quant bits", config.quant_bits },
-        .{ "quant group", config.quant_group_size },                                                 .{ "trunk codebook", if (config.trunk_quant) |t| @backingInt(t.codebook) else 0xff },
-        .{ "mtp codebook", if (config.mtp_expert_quant) |m| @backingInt(m.codebook) else 0xff },     .{ "mtp window", if (config.mtp_expert_quant) |m| @backingInt(m.window) else 0xff },
-        .{ "mtp table", if (config.mtp_expert_quant) |m| m.table orelse 0xff else 0xff },            .{ "mtp rate", if (config.mtp_expert_quant) |m| m.rate.n else 0 },
-        .{ "mtp tile order", if (config.mtp_expert_quant) |m| @backingInt(m.tile_order) else 0xff },
+        .{ "layers", config.num_hidden_layers },                                              .{ "hidden", config.hidden_size },
+        .{ "heads", config.num_attention_heads },                                             .{ "vocab", config.vocab_size },
+        .{ "experts", config.num_experts },                                                   .{ "expert width", config.moe_intermediate_size },
+        .{ "indexer budget", config.indexer_budget },                                         .{ "indexer head dim", config.indexer_head_dim },
+        .{ "kda sigmoid gate", @intFromBool(config.kda_sigmoid_out_gate) },                   .{ "ple layer", @as(u32, @bitCast(config.ple_layer_idx)) },
+        .{ "expert layout", @backingInt(config.expert_layout) },                              .{ "codebook", @backingInt(config.expert_quant_codebook) },
+        .{ "window", @backingInt(config.expert_quant_window) },                               .{ "table", config.expert_quant_table orelse 0xff },
+        .{ "rate", config.expert_quant_rate.n },                                              .{ "rates lo", @truncate(config.expert_quant_rates orelse 0) },
+        .{ "rates hi", @truncate((config.expert_quant_rates orelse 0) >> 64) },               .{ "tile order", @backingInt(config.expert_tile_order) },
+        .{ "quant bits", config.quant_bits },                                                 .{ "quant group", config.quant_group_size },
+        .{ "trunk codebook", if (config.trunk_quant) |t| @backingInt(t.codebook) else 0xff }, .{ "mtp codebook", if (config.mtp_expert_quant) |m| @backingInt(m.codebook) else 0xff },
+        .{ "mtp window", if (config.mtp_expert_quant) |m| @backingInt(m.window) else 0xff },  .{ "mtp table", if (config.mtp_expert_quant) |m| m.table orelse 0xff else 0xff },
+        .{ "mtp rate", if (config.mtp_expert_quant) |m| m.rate.n else 0 },                    .{ "mtp tile order", if (config.mtp_expert_quant) |m| @backingInt(m.tile_order) else 0xff },
     }) |f| d.addInt(f[0], f[1]);
-    // The loop as the launch asked for it: the scope is read before `qwen4_loop_rt.loadForConfig` makes it active, and
-    // reads the same once it is, so a stock and a looped load of one pack never share a manifest or a warm marker.
+    // The loop as the launch asked for it + probed/loaded adapter identity: `stampLoopAvailability` stamps the
+    // manifest digest, `delta_rms_match`, `w_dtype`, and `core_start..core_end` before `beginPipelinesAsync`
+    // reads this scope, and `loadForConfig` stamps the exact same values once loaded, so in-place `<model>/loop/`
+    // adapter upgrades always invalidate cached pipeline manifests and warm markers.
     const lp = config.loop;
     if (lp.spec.isRequested() or lp.active) {
         d.addInt("loop active", 1);
         d.addInt("loop depth", lp.spec.depth orelse 0);
         d.addInt("loop cd omega", @as(u32, @bitCast(lp.spec.cd_omega)));
         d.addInt("loop cd ref", @backingInt(lp.spec.cd_ref));
+        d.addInt("loop digest", lp.digest);
+        d.addInt("loop delta rms match", @intFromBool(lp.delta_rms_match));
+        d.addInt("loop w dtype", lp.w_dtype_tag);
+        d.addInt("loop core start", lp.core_start);
+        d.addInt("loop core end", lp.core_end);
         if (lp.spec.dir) |ldir| d.add("loop dir", ldir);
     }
     @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
@@ -465,6 +476,111 @@ test "qwen4 coolerPipelineScope keys a looped load apart from stock before the l
     // Stock and looped warm markers follow their scopes apart.
     const kv = @import("../kv_quant.zig").KVQuantConfig.engine_default;
     try std.testing.expect(!std.mem.eql(u8, &trunkWarmMarker(keys[0], kv), &trunkWarmMarker(keys[1], kv)));
+}
+
+test "issue #483: qwen4 coolerPipelineScope invalidates across in-place loop adapter v3 vs v4 delta_rms_match swap" {
+    const t = std.testing;
+    const io = std.testing.io;
+    const a = t.allocator;
+    const qwen4_loop = @import("qwen4_loop.zig");
+    const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
+    const load_settings = @import("../model_load/settings.zig");
+    try mlx.requireGpu();
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var model_cfg: Config = .{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 8,
+        .full_attention_interval = 4,
+        .hidden_size = 64,
+        .hc_count = 4,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 16,
+        .attn_output_gate = true,
+        .linear_num_key_heads = 2,
+        .linear_num_value_heads = 4,
+        .linear_key_head_dim = 16,
+        .linear_value_head_dim = 16,
+        .num_experts = 8,
+        .shared_expert_intermediate_size = 64,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .spec1,
+    };
+    @import("../cooler_side.zig").forTest(&model_cfg, true);
+    model_cfg.loop.spec = .{ .enabled = true, .depth = 2 };
+
+    const geom: qwen4_loop.Geometry = .{
+        .layers = model_cfg.num_hidden_layers,
+        .full_attention_interval = model_cfg.full_attention_interval,
+        .hidden_size = model_cfg.hidden_size,
+        .hc_count = model_cfg.hc_count,
+        .num_attention_heads = model_cfg.num_attention_heads,
+        .num_key_value_heads = model_cfg.num_key_value_heads,
+        .head_dim = model_cfg.head_dim,
+        .linear_num_key_heads = model_cfg.linear_num_key_heads,
+        .linear_num_value_heads = model_cfg.linear_num_value_heads,
+        .linear_key_head_dim = model_cfg.linear_key_head_dim,
+        .linear_value_head_dim = model_cfg.linear_value_head_dim,
+        .num_experts = model_cfg.num_experts,
+        .shared_expert_intermediate_size = model_cfg.shared_expert_intermediate_size,
+    };
+    var root_buf: [512]u8 = undefined;
+    const model_dir = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    // 1. Baked `<model_dir>/loop/` v3 BF16 (`delta_rms_match = false`).
+    const v3_dir = try qwen4_loop.writeMinimalTestAdapter(a, io, tmp.dir, "loop", geom, .{
+        .num_passes = 2,
+        .core_start = 2,
+        .core_end = 6,
+        .wdt = .bfloat16,
+        .delta_rms_match = false,
+    });
+    defer a.free(v3_dir);
+    var cfg_v3 = model_cfg;
+    load_settings.stampLoopAvailability(io, &cfg_v3, model_dir);
+    const scope_v3_pre = coolerPipelineScope(&cfg_v3);
+    const rt_v3 = (try qwen4_loop_rt.loadForConfig(io, a, &cfg_v3, model_dir, s)).?;
+    defer {
+        rt_v3.deinit();
+        a.destroy(rt_v3);
+    }
+    const scope_v3_post = coolerPipelineScope(&cfg_v3);
+    try t.expectEqualSlices(u8, &scope_v3_pre, &scope_v3_post);
+
+    // 2. Swap `<model_dir>/loop/` in-place to v4 F16 (`delta_rms_match = true`, same `spec.dir == null` & `depth == 2`).
+    try tmp.dir.deleteTree(io, "loop");
+    const v4_dir = try qwen4_loop.writeMinimalTestAdapter(a, io, tmp.dir, "loop", geom, .{
+        .num_passes = 2,
+        .core_start = 2,
+        .core_end = 6,
+        .wdt = .float16,
+        .delta_rms_match = true,
+        .sushi_compat = true,
+    });
+    defer a.free(v4_dir);
+    var cfg_v4 = model_cfg;
+    load_settings.stampLoopAvailability(io, &cfg_v4, model_dir);
+    const scope_v4_pre = coolerPipelineScope(&cfg_v4);
+    const rt_v4 = (try qwen4_loop_rt.loadForConfig(io, a, &cfg_v4, model_dir, s)).?;
+    defer {
+        rt_v4.deinit();
+        a.destroy(rt_v4);
+    }
+    const scope_v4_post = coolerPipelineScope(&cfg_v4);
+    try t.expectEqualSlices(u8, &scope_v4_pre, &scope_v4_post);
+
+    try t.expect(rt_v3.digest != rt_v4.digest);
+    try t.expect(!std.mem.eql(u8, &scope_v3_post, &scope_v4_post));
 }
 
 test "qwen4 coolerPipelineScope hashes both 64-bit halves of expert_quant_rates" {

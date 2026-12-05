@@ -167,13 +167,29 @@ pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuan
     return null;
 }
 
-/// Stamps `config.loop.baked_available` by probing `<model_dir>/loop/` ONLY when `arch_flags.supportsLoop(config)` is true
-/// (loop-capable architecture running on Sushi Cooler). Non-loop arches and legacy MLX packs never touch the filesystem.
+/// Stamps `config.loop.baked_available` and, when a loop adapter is requested, probes its manifest and
+/// header-only resident weight estimate (`arch_flags.probeLoop`) ONLY when `arch_flags.supportsLoop(config)`
+/// is true (loop-capable architecture running on Sushi Cooler). Non-loop arches and legacy MLX packs never
+/// touch the filesystem.
 pub fn stampLoopAvailability(io: std.Io, config: *ModelConfig, model_dir: []const u8) void {
-    config.loop.baked_available = if (arch_flags.supportsLoop(config))
+    const supported = arch_flags.supportsLoop(config);
+    config.loop.baked_available = if (supported)
         loop_spec.hasBakedAdapter(io, model_dir)
     else
         false;
+    if (!config.loop.active) {
+        config.loop.planned_active = false;
+        config.loop.probed = false;
+        config.loop.depth = 1;
+        config.loop.trained_passes = 1;
+        config.loop.core_start = 0;
+        config.loop.core_end = 0;
+        config.loop.resident_bytes = 0;
+        config.loop.digest = 0;
+        config.loop.delta_rms_match = false;
+        config.loop.w_dtype_tag = 0;
+        arch_flags.probeLoop(io, config, model_dir, supported and config.loop.spec.isRequested());
+    }
 }
 
 /// The load lines for each setting and flag the model takes no effect from.

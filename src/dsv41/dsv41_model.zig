@@ -1167,6 +1167,13 @@ pub const Request = struct {
         if (rid != 0) tp.lead(.drop_req, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32) }, &.{}) catch {};
     }
 
+    pub fn freeLogits(self: *Request) void {
+        fixed_ring.freeSlice(&self.logits_fixed);
+        self.logits_turn = 0;
+        fixed_ring.freeSlice(&self.pick_fixed);
+        self.pick_turn = 0;
+    }
+
     /// Parks the state on the model it came from; a request never bound frees its own.
     pub fn deinit(self: *Request) void {
         self.dropRemote();
@@ -1175,16 +1182,7 @@ pub const Request = struct {
         self.park();
         if (self.state) |*st| st.deinit();
         self.state = null;
-        for (&self.logits_fixed) |*b| if (b.*) |a| {
-            _ = mlx.mlx_array_free(a);
-            b.* = null;
-        };
-        self.logits_turn = 0;
-        for (&self.pick_fixed) |*b| if (b.*) |a| {
-            _ = mlx.mlx_array_free(a);
-            b.* = null;
-        };
-        self.pick_turn = 0;
+        self.freeLogits();
     }
 
     /// Drops this request's decode state cleanly (draining any in-flight pipelined layers first).
@@ -1199,11 +1197,11 @@ pub const Request = struct {
     pub fn reset(self: *Request) void {
         self.endLease();
         self.trimReserve();
-        self.logits_turn = 0;
         if (self.model) |m| if (m.serves_rows) self.parkSeat(m);
         self.pending_turn = .{};
         self.thinking = true;
         self.park();
+        self.freeLogits();
         self.dropRemote();
     }
 

@@ -158,8 +158,13 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         mdl.loop.?.cd_omega = config.loop.spec.cd_omega;
         mdl.loop.?.cd_ref = config.loop.spec.cd_ref;
         shell.config.loop.active = true;
+        shell.config.loop.planned_active = true;
+        shell.config.loop.probed = true;
         shell.config.loop.depth = @intCast(eff_depth);
         shell.config.loop.trained_passes = ex.meta.passes;
+        shell.config.loop.core_start = ex.meta.core_start;
+        shell.config.loop.core_end = ex.meta.core_end;
+        shell.config.loop.resident_bytes = mdl.cfg.loopResidentBytes();
         shell.config.loop.cd_omega = config.loop.spec.cd_omega;
         shell.config.loop.cd_ref = config.loop.spec.cd_ref;
         shell.config.dsv41.?.setLoopStats(mdl.cfg.loopExtraLayers(), mdl.cfg.loopResidentBytes());

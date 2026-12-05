@@ -98,6 +98,46 @@ pub const LoopRuntime = struct {
         self.* = undefined;
     }
 
+    fn appendLayerLora(vec: mlx.mlx_vector_array, l: *const LayerLoraGpu) void {
+        inline for (.{ l.gdn_in_a_t, l.attn_in_a_t, l.moe_in_a_t }) |arr| {
+            if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
+        }
+        inline for (.{
+            l.gdn_qkv,     l.gdn_z,     l.gdn_a,       l.gdn_b,  l.gdn_out,
+            l.attn_q,      l.attn_k,    l.attn_v,      l.attn_o, l.moe_gate,
+            l.shared_gate, l.shared_up, l.shared_down,
+        }) |pair| {
+            if (pair.a_t.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, pair.a_t);
+            if (pair.b.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, pair.b);
+        }
+    }
+
+    /// Appends every resident GPU weight array owned by this loop runtime into `vec` for Cooler slab ownership.
+    pub fn appendWeights(self: *const LoopRuntime, vec: mlx.mlx_vector_array) void {
+        inline for (.{ self.entry.norm_s_w, self.entry.norm_a_w, self.entry.a_flat_t, self.entry.b_per_hc }) |arr| {
+            if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
+        }
+        for (self.entry.gs_tanh) |arr| if (arr.ctx != null) {
+            _ = mlx.mlx_vector_array_append_value(vec, arr);
+        };
+        for (self.entry.gm) |arr| if (arr.ctx != null) {
+            _ = mlx.mlx_vector_array_append_value(vec, arr);
+        };
+        for (self.mixers) |*m| {
+            inline for (.{ m.norm_w, m.a_flat_t, m.b_per_hc }) |arr| {
+                if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
+            }
+            for (m.one_plus_dkappa) |arr| if (arr.ctx != null) {
+                _ = mlx.mlx_vector_array_append_value(vec, arr);
+            };
+            for (m.gamma) |arr| if (arr.ctx != null) {
+                _ = mlx.mlx_vector_array_append_value(vec, arr);
+            };
+        }
+        for (self.core_loras) |*l| appendLayerLora(vec, l);
+        for (self.coda_loras) |*l| appendLayerLora(vec, l);
+    }
+
     /// True iff `depth >= 2` (loop passes actually run). `T = 1` bypasses all loop code.
     pub fn isActive(self: *const LoopRuntime) bool {
         return self.depth >= 2;
@@ -608,15 +648,7 @@ pub fn initFromLoaded(
             .rms_match => .rms_match,
         },
         .w_dtype = w_dt,
-        .digest = blk_dig: {
-            const canon_omega: f32 = if (eff_omega == 0.0) 0.0 else eff_omega;
-            var h = std.hash.Wyhash.init(loaded.digestAt(eff_depth));
-            h.update(std.mem.asBytes(&@as(u32, @bitCast(canon_omega))));
-            const rb: u8 = @backingInt(eff_ref);
-            const rms_b: u8 = @backingInt(mt.loop_cd_rms_mode);
-            h.update(&.{ rb, rms_b });
-            break :blk_dig h.final() | 1;
-        },
+        .digest = mt.runtimeDigest(spec),
         .resident_bytes = loaded.residentBytes(),
     };
     errdefer rt.deinit();
@@ -755,6 +787,28 @@ pub fn loadForConfig(
         return error.LoopMalformed;
     }
 
+    const eff_depth: u32 = @intCast(spec.effectiveDepth(loaded.meta.num_passes, false));
+    const w_tag: u8 = switch (loaded.meta.dtype) {
+        .bfloat16 => 1,
+        .float16 => 2,
+    };
+    if (eff_depth < 2) {
+        config.loop.active = false;
+        config.loop.planned_active = false;
+        config.loop.probed = true;
+        config.loop.depth = 1;
+        config.loop.trained_passes = loaded.meta.num_passes;
+        config.loop.core_start = loaded.meta.core_start;
+        config.loop.core_end = loaded.meta.core_end;
+        config.loop.resident_bytes = 0;
+        config.loop.digest = loaded.meta.runtimeDigest(spec);
+        config.loop.delta_rms_match = loaded.meta.delta_rms_match;
+        config.loop.w_dtype_tag = w_tag;
+        config.loop.cd_omega = 0;
+        config.loop.cd_ref = loaded.meta.effectiveCdRef(spec);
+        return null;
+    }
+
     const rt = try initFromLoaded(gpa, &loaded, spec, s);
     errdefer {
         rt.deinit();
@@ -762,8 +816,16 @@ pub fn loadForConfig(
     }
 
     config.loop.active = rt.isActive();
+    config.loop.planned_active = rt.isActive();
+    config.loop.probed = true;
     config.loop.depth = rt.depth;
     config.loop.trained_passes = rt.meta.num_passes;
+    config.loop.core_start = rt.meta.core_start;
+    config.loop.core_end = rt.meta.core_end;
+    config.loop.resident_bytes = if (rt.isActive()) rt.resident_bytes else 0;
+    config.loop.digest = rt.digest;
+    config.loop.delta_rms_match = rt.meta.delta_rms_match;
+    config.loop.w_dtype_tag = w_tag;
     config.loop.cd_omega = rt.cd_omega;
     config.loop.cd_ref = rt.cd_ref;
     return rt;

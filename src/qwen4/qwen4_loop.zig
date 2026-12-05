@@ -290,6 +290,58 @@ pub const Meta = struct {
     pub fn effectiveCdRef(self: Meta, spec: LoopSpec) CdRef {
         return if (spec.cd_ref_given) spec.cd_ref else self.loop_cd_ref;
     }
+
+    /// Combined content digest covering `sha256`, geometry, mixer config, dtype, and LoRA/LoopCD settings. Never 0.
+    pub fn digest(self: *const Meta) u64 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(format ++ "\x00");
+        h.update(&self.sha256);
+        h.update(std.mem.asBytes(&self.core_start));
+        h.update(std.mem.asBytes(&self.core_end));
+        h.update(std.mem.asBytes(&self.num_passes));
+        h.update(std.mem.asBytes(&self.coda_lora_layers));
+        h.update(@tagName(self.mixer_source));
+        h.update(@tagName(self.s_hat_mode));
+        h.update(@tagName(self.dtype));
+        const omega: f32 = if (self.loop_cd_omega == 0.0) 0.0 else self.loop_cd_omega;
+        h.update(std.mem.asBytes(&@as(u32, @bitCast(omega))));
+        h.update(@tagName(self.loop_cd_ref));
+        h.update(@tagName(self.loop_cd_rms_mode));
+        const drm: u8 = @intFromBool(self.delta_rms_match);
+        const sc: u8 = @intFromBool(self.delta_rms_match and self.sushi_compat);
+        h.update(&.{ drm, sc });
+        for (self.mixerLayers()) |lid| h.update(std.mem.asBytes(&lid));
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return std.mem.readInt(u64, out[0..8], .little) | 1;
+    }
+
+    /// Content digest combined with an explicit pass count `depth_t`. Never 0.
+    pub fn digestAt(self: *const Meta, depth_t: usize) u64 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        const base = self.digest();
+        h.update(std.mem.asBytes(&base));
+        const d: u32 = @intCast(depth_t);
+        h.update(std.mem.asBytes(&d));
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return std.mem.readInt(u64, out[0..8], .little) | 1;
+    }
+
+    /// Runtime digest combining `digestAt(eff_depth)` with effective LoopCD settings (`eff_omega`, `eff_ref`, `loop_cd_rms_mode`).
+    /// Shared by pre-load `probeLoop` and post-load `LoopRuntime` so `coolerPipelineScope` stays identical before and after load.
+    pub fn runtimeDigest(self: *const Meta, spec: LoopSpec) u64 {
+        const eff_depth = spec.effectiveDepth(self.num_passes, false);
+        const eff_omega = self.effectiveCdOmega(spec, eff_depth);
+        const eff_ref = self.effectiveCdRef(spec);
+        const canon_omega: f32 = if (eff_omega == 0.0) 0.0 else eff_omega;
+        var h = std.hash.Wyhash.init(self.digestAt(eff_depth));
+        h.update(std.mem.asBytes(&@as(u32, @bitCast(canon_omega))));
+        const rb: u8 = @backingInt(eff_ref);
+        const rms_b: u8 = @backingInt(self.loop_cd_rms_mode);
+        h.update(&.{ rb, rms_b });
+        return h.final() | 1;
+    }
 };
 
 /// Extra core layer slots held past the backbone's `layers` slots at pass count `depth_t`:
@@ -737,39 +789,12 @@ pub const Loaded = struct {
 
     /// Combined content digest covering `sha256`, geometry, mixer config, and LoRA/LoopCD settings. Never 0.
     pub fn digest(self: *const Loaded) u64 {
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update(format ++ "\x00");
-        h.update(&self.meta.sha256);
-        h.update(std.mem.asBytes(&self.meta.core_start));
-        h.update(std.mem.asBytes(&self.meta.core_end));
-        h.update(std.mem.asBytes(&self.meta.num_passes));
-        h.update(std.mem.asBytes(&self.meta.coda_lora_layers));
-        h.update(@tagName(self.meta.mixer_source));
-        h.update(@tagName(self.meta.s_hat_mode));
-        h.update(@tagName(self.meta.dtype));
-        const omega: f32 = if (self.meta.loop_cd_omega == 0.0) 0.0 else self.meta.loop_cd_omega;
-        h.update(std.mem.asBytes(&@as(u32, @bitCast(omega))));
-        h.update(@tagName(self.meta.loop_cd_ref));
-        h.update(@tagName(self.meta.loop_cd_rms_mode));
-        const drm: u8 = @intFromBool(self.meta.delta_rms_match);
-        const sc: u8 = @intFromBool(self.meta.delta_rms_match and self.meta.sushi_compat);
-        h.update(&.{ drm, sc });
-        for (self.meta.mixerLayers()) |lid| h.update(std.mem.asBytes(&lid));
-        var out: [32]u8 = undefined;
-        h.final(&out);
-        return std.mem.readInt(u64, out[0..8], .little) | 1;
+        return self.meta.digest();
     }
 
     /// Content digest combined with an explicit pass count `depth_t`. Never 0.
     pub fn digestAt(self: *const Loaded, depth_t: usize) u64 {
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
-        const base = self.digest();
-        h.update(std.mem.asBytes(&base));
-        const d: u32 = @intCast(depth_t);
-        h.update(std.mem.asBytes(&d));
-        var out: [32]u8 = undefined;
-        h.final(&out);
-        return std.mem.readInt(u64, out[0..8], .little) | 1;
+        return self.meta.digestAt(depth_t);
     }
 
     /// Resident device weight bytes across entry, mixers, and all core + coda LoRA pairs (excludes ignored `dflash_bridges.*`).
@@ -1542,6 +1567,109 @@ fn makeSyntheticBundle(
         tensors.items.len,
     });
     return .{ .json = try jbuf.toOwnedSlice(gpa), .st = st };
+}
+
+/// Writes a minimal valid Qwen4 loop adapter directory under `parent/sub` for unit tests (zero external fixtures).
+pub fn writeMinimalTestAdapter(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    parent: std.Io.Dir,
+    sub: []const u8,
+    geom: Geometry,
+    opts: struct {
+        num_passes: u32 = 2,
+        core_start: u32 = 2,
+        core_end: u32 = 4,
+        wdt: WeightDtype = .bfloat16,
+        delta_rms_match: bool = false,
+        sushi_compat: bool = false,
+    },
+) ![]u8 {
+    var owned_names = std.ArrayList([]u8).empty;
+    defer {
+        for (owned_names.items) |s| gpa.free(s);
+        owned_names.deinit(gpa);
+    }
+    var owned_bufs = std.ArrayList([]u8).empty;
+    defer {
+        for (owned_bufs.items) |b| gpa.free(b);
+        owned_bufs.deinit(gpa);
+    }
+    var owned_shapes = std.ArrayList([2]usize).empty;
+    defer owned_shapes.deinit(gpa);
+    var tensors = std.ArrayList(TestTensor).empty;
+    defer tensors.deinit(gpa);
+
+    const hc: usize = geom.hc_count;
+    const d: usize = geom.hidden_size;
+    const w_one: u16 = if (opts.wdt == .bfloat16) bf16FromF32(0.0625) else 0x2C00;
+    const r_e: usize = 4;
+
+    const addF32 = struct {
+        fn f(g: std.mem.Allocator, names: *std.ArrayList([]u8), bufs: *std.ArrayList([]u8), shapes: *std.ArrayList([2]usize), ts: *std.ArrayList(TestTensor), name: []const u8, d0: usize, d1: usize, v: f32) !void {
+            const n = try g.dupe(u8, name);
+            try names.append(g, n);
+            const b = try f32Bytes(g, d0 * d1, v);
+            try bufs.append(g, b);
+            try shapes.append(g, .{ d0, d1 });
+            try ts.append(g, .{ .name = n, .dtype = "F32", .shape = &.{ d0, d1 }, .bytes = b });
+        }
+    }.f;
+    const addW = struct {
+        fn f(g: std.mem.Allocator, names: *std.ArrayList([]u8), bufs: *std.ArrayList([]u8), shapes: *std.ArrayList([2]usize), ts: *std.ArrayList(TestTensor), name: []const u8, dt: WeightDtype, d0: usize, d1: usize, w: u16) !void {
+            const n = try g.dupe(u8, name);
+            try names.append(g, n);
+            const b = try wordBytes(g, d0 * d1, w);
+            try bufs.append(g, b);
+            try shapes.append(g, .{ d0, d1 });
+            try ts.append(g, .{ .name = n, .dtype = dt.safetensorsTag(), .shape = &.{ d0, d1 }, .bytes = b });
+        }
+    }.f;
+
+    try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, "workspace_entry.norm_s.weight", hc, d, 0.0);
+    try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, "workspace_entry.norm_a.weight", hc, d, 0.0);
+    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, "workspace_entry.entry_a_t", opts.wdt, 2 * hc * d, r_e, w_one);
+    try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, "workspace_entry.entry_b_t", opts.wdt, r_e, hc * d, w_one);
+    var p: u32 = 1;
+    while (p < opts.num_passes) : (p += 1) {
+        var kb: [128]u8 = undefined;
+        try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.workspace_entry.gs_tanh", .{p}) catch unreachable, hc, d, 0.1);
+        try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.workspace_entry.gm", .{p}) catch unreachable, hc, d, 0.05);
+    }
+    for (tensors.items, 0..) |*t, idx| t.shape = &owned_shapes.items[idx];
+
+    const st = try buildSafetensors(gpa, tensors.items);
+    defer gpa.free(st);
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(st, &sha, .{});
+    const sha_hex = std.fmt.bytesToHex(sha, .lower);
+
+    const json = try std.fmt.allocPrint(gpa,
+        \\{{"format":"{s}","sha256":"{s}","num_passes":{d},"core_start":{d},"core_end":{d},"hc_count":{d},"hidden_size":{d},"mixer_layers":[],"mixer_source":"core_exit","s_hat_mode":"mul_ref_rms","coda_lora_layers":0,"loop_cd_omega":0.0,"loop_cd_ref":"prev","loop_cd_rms_mode":"global","has_dflash_bridges":false,"delta_rms_match":{s},"sushi_compat":{s},"dtype":"{s}","tensor_count":{d},"source_schema":"synthetic"}}
+    , .{
+        format,
+        sha_hex,
+        opts.num_passes,
+        opts.core_start,
+        opts.core_end,
+        geom.hc_count,
+        geom.hidden_size,
+        if (opts.delta_rms_match) "true" else "false",
+        if (opts.sushi_compat) "true" else "false",
+        @tagName(opts.wdt),
+        tensors.items.len,
+    });
+    defer gpa.free(json);
+
+    try parent.createDirPath(io, sub);
+    var sub_dir = try parent.openDir(io, sub, .{});
+    defer sub_dir.close(io);
+    try sub_dir.writeFile(io, .{ .sub_path = manifest_filename, .data = json });
+    try sub_dir.writeFile(io, .{ .sub_path = weights_filename, .data = st });
+
+    var path_buf: [512]u8 = undefined;
+    const real = path_buf[0..try sub_dir.realPath(io, &path_buf)];
+    return gpa.dupe(u8, real);
 }
 
 test "qwen4_loop: loads both default_t2 (mul_ref_rms+core_exit+global+dflash_bridges) and sft_v21_t3 (rms_match+layer_tap+per_stream+no coda gate) schemas" {

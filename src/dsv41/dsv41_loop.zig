@@ -385,6 +385,53 @@ pub const Loaded = struct {
     }
 };
 
+fn safetensorsF32ResidentBytes(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8) Error!u64 {
+    const f = dir.openFile(io, sub_path, .{}) catch return error.LoopEntryMissing;
+    defer f.close(io);
+    const st = f.stat(io) catch return error.LoopEntryMissing;
+    if (st.size < 8) return error.LoopMalformed;
+    var hdr_len_buf: [8]u8 = undefined;
+    if ((f.readPositionalAll(io, &hdr_len_buf, 0) catch return error.LoopMalformed) != 8) return error.LoopMalformed;
+    const hn = std.mem.readInt(u64, &hdr_len_buf, .little);
+    if (hn == 0 or hn > max_json_bytes or hn > st.size - 8) return error.LoopMalformed;
+    const hdr_bytes = try gpa.alloc(u8, @intCast(hn));
+    defer gpa.free(hdr_bytes);
+    if ((f.readPositionalAll(io, hdr_bytes, 8) catch return error.LoopMalformed) != hdr_bytes.len) return error.LoopMalformed;
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, hdr_bytes, .{ .duplicate_field_behavior = .@"error" }) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.LoopMalformed,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.LoopMalformed;
+    var total: u64 = 0;
+    var it = parsed.value.object.iterator();
+    while (it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) continue;
+        if (kv.value_ptr.* != .object) return error.LoopMalformed;
+        const shape_val = kv.value_ptr.object.get("shape") orelse return error.LoopMalformed;
+        if (shape_val != .array) return error.LoopMalformed;
+        var elems: u64 = 1;
+        for (shape_val.array.items) |dim| {
+            if (dim != .integer or dim.integer < 0) return error.LoopMalformed;
+            elems *|= @intCast(dim.integer);
+        }
+        // `dsv41_loop` entries and `dsv41_lora` adapters store all resident tensors in F32 (`@sizeOf(f32)`).
+        total +|= elems *| @sizeOf(f32);
+    }
+    return total;
+}
+
+/// Fast header-only estimate of F32 resident GPU weight bytes across `entry.safetensors`, `core/`, and `coda/`
+/// for pre-load budget solving and Stage-1 cold-load billing (`< 1 ms`, skips reading tensor bodies).
+pub fn estimateResidentBytesFromDir(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, mt: Meta) Error!u64 {
+    var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.LoopMissing;
+    defer d.close(io);
+    var total = try safetensorsF32ResidentBytes(gpa, io, d, "entry.safetensors");
+    if (mt.has_core) total +|= try safetensorsF32ResidentBytes(gpa, io, d, "core/adapter.safetensors");
+    if (mt.has_coda) total +|= try safetensorsF32ResidentBytes(gpa, io, d, "coda/adapter.safetensors");
+    return total;
+}
+
 /// Reads the export in `dir_path` against the model's adapter geometry.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, geom: lora.Geometry) !Loaded {
     var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.LoopMissing;

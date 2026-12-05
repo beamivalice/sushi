@@ -44,7 +44,13 @@ pub fn loopExtraRingBytes(c: *const dsv41_config.Config, extra_layers: usize) u6
 }
 
 fn activeExtraLayers(config: *const model_mod.ModelConfig, c: *const dsv41_config.Config) usize {
-    return if (config.loop.active) c.loopExtraLayers() else 0;
+    if (!config.loop.billedActive()) return 0;
+    const stamped = c.loopExtraLayers();
+    if (stamped > 0) return stamped;
+    if (config.loop.core_end > config.loop.core_start and config.loop.billedDepth() > 1) {
+        return @as(usize, config.loop.billedDepth() - 1) * @as(usize, config.loop.core_end - config.loop.core_start);
+    }
+    return 0;
 }
 
 fn fixedWithLoop(config: *const model_mod.ModelConfig, c: *const dsv41_config.Config) u64 {

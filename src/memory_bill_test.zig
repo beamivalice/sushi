@@ -1496,3 +1496,69 @@ test "memory-bill: static-bill model with serve_defaults.context below window de
     try testing.expect(r_over.refusal_reason != null);
     try testing.expect(std.mem.indexOf(u8, r_over.refusal_reason.?, "1048576") != null);
 }
+
+test "issue #483: memory_bill parseArgs handles --loop before or after pack with trailing flags" {
+    const parseArgs = @import("memory_bill.zig").parseArgs;
+    // 1. `--loop <pack> --json` must NOT swallow `<pack>` into `opts.loop.dir`.
+    {
+        const r = parseArgs(&.{ "--loop", "/models/pack", "--json" });
+        try testing.expect(r == .ok);
+        try testing.expectEqualStrings("/models/pack", r.ok.pack);
+        try testing.expect(r.ok.loop.enabled);
+        try testing.expect(r.ok.loop.dir == null);
+        try testing.expect(r.ok.json);
+    }
+    // 2. `--loop <pack> --memory-budget-gb 24` keeps `<pack>` as pack (not loop dir).
+    {
+        const r = parseArgs(&.{ "--loop", "/models/pack", "--memory-budget-gb", "24" });
+        try testing.expect(r == .ok);
+        try testing.expectEqualStrings("/models/pack", r.ok.pack);
+        try testing.expect(r.ok.loop.enabled);
+        try testing.expect(r.ok.loop.dir == null);
+        try testing.expectEqual(@as(u32, 240), r.ok.memory_budget_tenths);
+    }
+    // 3. `--loop <adapter> <pack>` and `--loop <adapter> --json <pack>` bind both adapter and pack.
+    {
+        const r1 = parseArgs(&.{ "--loop", "/loops/v4", "/models/pack" });
+        try testing.expect(r1 == .ok);
+        try testing.expectEqualStrings("/models/pack", r1.ok.pack);
+        try testing.expect(r1.ok.loop.enabled);
+        try testing.expectEqualStrings("/loops/v4", r1.ok.loop.dir.?);
+
+        const r2 = parseArgs(&.{ "--loop", "/loops/v4", "--json", "/models/pack" });
+        try testing.expect(r2 == .ok);
+        try testing.expectEqualStrings("/models/pack", r2.ok.pack);
+        try testing.expect(r2.ok.loop.enabled);
+        try testing.expectEqualStrings("/loops/v4", r2.ok.loop.dir.?);
+        try testing.expect(r2.ok.json);
+    }
+    // 4. `<pack> --loop` and `<pack> --loop <adapter>` both parse cleanly.
+    {
+        const r1 = parseArgs(&.{ "/models/pack", "--loop" });
+        try testing.expect(r1 == .ok);
+        try testing.expectEqualStrings("/models/pack", r1.ok.pack);
+        try testing.expect(r1.ok.loop.enabled);
+        try testing.expect(r1.ok.loop.dir == null);
+
+        const r2 = parseArgs(&.{ "/models/pack", "--loop", "/loops/v4" });
+        try testing.expect(r2 == .ok);
+        try testing.expectEqualStrings("/models/pack", r2.ok.pack);
+        try testing.expect(r2.ok.loop.enabled);
+        try testing.expectEqualStrings("/loops/v4", r2.ok.loop.dir.?);
+    }
+    // 5. `--loop off <pack>` and `--loop-depth 3 <pack>`.
+    {
+        const r_off = parseArgs(&.{ "--loop", "off", "/models/pack" });
+        try testing.expect(r_off == .ok);
+        try testing.expectEqualStrings("/models/pack", r_off.ok.pack);
+        try testing.expect(r_off.ok.loop.no_loop);
+        try testing.expect(!r_off.ok.loop.enabled);
+
+        const r_d3 = parseArgs(&.{ "--loop", "/models/pack", "--loop-depth", "3" });
+        try testing.expect(r_d3 == .ok);
+        try testing.expectEqualStrings("/models/pack", r_d3.ok.pack);
+        try testing.expect(r_d3.ok.loop.enabled);
+        try testing.expect(r_d3.ok.loop.dir == null);
+        try testing.expectEqual(@as(?u32, 3), r_d3.ok.loop.depth);
+    }
+}

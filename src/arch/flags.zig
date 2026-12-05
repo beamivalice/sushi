@@ -201,6 +201,18 @@ pub fn supportsLoop(config: *const model.ModelConfig) bool {
     };
 }
 
+/// Probes planned loop adapter geometry, resident bytes, and manifest digest from disk headers
+/// BEFORE streaming budget solving, Stage-1 eviction, preflight, and pipeline scope computation.
+/// When `enabled` is false (unsupported arch/non-Cooler or loop not requested), clears any stale
+/// arch-specific pre-load loop stats without touching the filesystem.
+/// Pure host-tier (MLX-free); no-op on architectures without a `probeLoop` hook.
+pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, enabled: bool) void {
+    const tag = arch_config.tagOf(config) orelse return;
+    switch (tag) {
+        inline else => |t| if (comptime hasDecl(t, "probeLoop")) flagsOf(t).probeLoop(io, config, model_dir, enabled),
+    }
+}
+
 threadlocal var loop_refusal_buf: [192]u8 = undefined;
 
 fn loopRefusal(comptime t: registry.Tag, use: LaunchFlagUse) ?[]const u8 {

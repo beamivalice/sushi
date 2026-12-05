@@ -2830,3 +2830,98 @@ test "issue #469: multi-slot Cooler (--max-concurrent > 1, pinned_context, --pre
     try testing.expect((try solveMemoryBudgetForPack(&q_mlx_mtp, memoryBudgetTenthsToBytes(mlx_min_t - 1), false, 0, true)) == .too_small);
     try testing.expect((try solveMemoryBudgetForPack(&q_mlx_mtp, memoryBudgetTenthsToBytes(mlx_min_t), false, 0, true)) == .fits);
 }
+
+test "issue #483: streamed --loop memory-budget-gb bills loop weights and extra looped layers before loadTrunk" {
+    try test_note.needArchs(&.{"qwen4"});
+    const a = testing.allocator;
+    const io = testing.io;
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    const saved_conc = bills_server_state.max_concurrent_flag;
+    const saved_chunk_max = settings_resolve.launch.prefill_chunk_max;
+    const saved_chunk_min = settings_resolve.launch.prefill_chunk_min;
+    defer {
+        bills_server_state.server_config.max_context_size = saved_ctx;
+        bills_server_state.max_concurrent_flag = saved_conc;
+        settings_resolve.launch.prefill_chunk_max = saved_chunk_max;
+        settings_resolve.launch.prefill_chunk_min = saved_chunk_min;
+    }
+    bills_server_state.server_config.max_context_size = 131_072;
+    bills_server_state.max_concurrent_flag = 1;
+    settings_resolve.launch.prefill_chunk_max = null;
+    settings_resolve.launch.prefill_chunk_min = null;
+
+    var pack_off = try syntheticQwenPack(io, a, true, true, 0);
+    defer pack_off.streamed.deinit(a);
+    pack_off.streamed.pinned_context = 131_072;
+
+    // Pre-load state after `stampLoopAvailability` probes a depth-3 adapter (core [16, 32), 400 MiB weights),
+    // while `loop.active` is still false before `loadTrunk`.
+    var pack_loop_preload = try syntheticQwenPack(io, a, true, true, 0);
+    defer pack_loop_preload.streamed.deinit(a);
+    pack_loop_preload.streamed.pinned_context = 131_072;
+    const loop_adapter_weights: u64 = 400 * MiB;
+    pack_loop_preload.streamed.loop = .{
+        .spec = .{ .enabled = true, .depth = 3 },
+        .baked_available = true,
+        .active = false,
+        .planned_active = true,
+        .depth = 3,
+        .trained_passes = 3,
+        .core_start = 16,
+        .core_end = 32,
+        .resident_bytes = loop_adapter_weights,
+        .source = .model,
+    };
+    pack_loop_preload.split.trunk +|= admission.residentExtra(&pack_loop_preload.streamed);
+    try testing.expect(!pack_loop_preload.streamed.loop.active);
+    try testing.expectEqual(loop_adapter_weights, admission.residentExtra(&pack_loop_preload.streamed));
+
+    // 1. At 24 GiB with 131k context, stock fits while depth-3 looped reasoning honestly returns `.too_small`
+    //    (previously the solver ignored loop weights & extra layers, promised `.fits`, and crashed at `open`/`seal`).
+    const tight_budget: u64 = 24 * GiB;
+    const tight_off = try solveMemoryBudgetForPack(&pack_off, tight_budget, false, 0, false);
+    const tight_loop = try solveMemoryBudgetForPack(&pack_loop_preload, tight_budget, false, 0, false);
+    try testing.expect(tight_off == .fits);
+    try testing.expect(tight_loop == .too_small);
+
+    // 2. At a budget that fits looped reasoning (32 GiB), the pre-load solver reserves loop adapter weights
+    //    and extra looped KV/GDN/QSA layers, shrinking expert slots so post-load `chooseLedgerPrefillChunk` fits.
+    const budget: u64 = 32 * GiB;
+    const res_off = (try solveMemoryBudgetForPack(&pack_off, budget, false, 0, false)).fits;
+    const res_preload = (try solveMemoryBudgetForPack(&pack_loop_preload, budget, false, 0, false)).fits;
+
+    try testing.expect(res_preload.breakdown.resident_bytes >= res_off.breakdown.resident_bytes + loop_adapter_weights);
+    try testing.expect(res_preload.breakdown.slots_per_layer < res_off.breakdown.slots_per_layer);
+    try testing.expect(res_preload.breakdown.weights_budget_bytes < res_off.breakdown.weights_budget_bytes);
+
+    // After `loadTrunk` activates the exact same depth-3 loop adapter, pre-load and post-load ledger terms match
+    // and `chooseLedgerPrefillChunk` succeeds inside the solved `budget`.
+    var post_load_cfg = res_preload.config;
+    post_load_cfg.loop.active = true;
+
+    const kv_bits = bills_policy.defaultKvBits(&post_load_cfg);
+    const bounds = bills_ledger.chunkBoundsOf(&post_load_cfg);
+    const terms_preload = bills_ledger.ledgerTermsAt(&res_preload.config, kv_bits, bounds.min).?;
+    const terms_post = bills_ledger.ledgerTermsAt(&post_load_cfg, kv_bits, bounds.min).?;
+    try testing.expectEqual(terms_preload.at(131_072), terms_post.at(131_072));
+
+    const margin = bills_machine.billMarginBytes();
+    const held_pts = bills_policy.heldPointsBill(&post_load_cfg);
+    const open_room = budget -| res_preload.breakdown.weights_budget_bytes -| margin -| held_pts;
+
+    const ArenaStub = struct {
+        cfg: *const ModelConfig,
+        bits: u64,
+        pub fn of(self: @This(), rows: u32) anyerror!u64 {
+            return bills_mlx.warmChunkPeakBytes(self.cfg, self.bits, rows);
+        }
+    };
+    const choice_post = try bills_ledger.chooseLedgerPrefillChunk(&post_load_cfg, bounds, .{
+        .room = open_room,
+        .arena = ArenaStub{ .cfg = &post_load_cfg, .bits = kv_bits },
+    });
+    try testing.expect(choice_post == .chunk);
+}

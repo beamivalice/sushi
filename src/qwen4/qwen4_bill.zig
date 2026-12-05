@@ -51,12 +51,17 @@ pub const joined_round_states: u64 = 2;
 
 /// Extra core (QSA full-attention, GDN linear-attention) layer slots added by looped reasoning
 /// (`(depth - 1) * core_len`), returning `{0, 0}` when loop is off so stock bills stay bit-exact.
+/// Uses explicit `core_start_opt`/`core_end_opt` when given, else `config.loop.core_start..core_end`
+/// when stamped by `stampLoopAvailability` / `loadForConfig`, else the architecture default span.
 pub fn loopExtraLayerCounts(config: *const model_mod.ModelConfig, core_start_opt: ?u32, core_end_opt: ?u32) struct { attn: u64, linear: u64 } {
-    if (!config.loop.active or config.loop.depth <= 1 or config.num_hidden_layers == 0) return .{ .attn = 0, .linear = 0 };
-    const extra_passes: u64 = config.loop.depth - 1;
-    if (core_start_opt != null and core_end_opt != null) {
-        const cs: u32 = @min(core_start_opt.?, config.num_hidden_layers);
-        const ce: u32 = @min(core_end_opt.?, config.num_hidden_layers);
+    const depth = config.loop.billedDepth();
+    if (!config.loop.billedActive() or depth <= 1 or config.num_hidden_layers == 0) return .{ .attn = 0, .linear = 0 };
+    const extra_passes: u64 = depth - 1;
+    const cs_eff: ?u32 = core_start_opt orelse if (config.loop.core_end > config.loop.core_start) config.loop.core_start else null;
+    const ce_eff: ?u32 = core_end_opt orelse if (config.loop.core_end > config.loop.core_start) config.loop.core_end else null;
+    if (cs_eff != null and ce_eff != null) {
+        const cs: u32 = @min(cs_eff.?, config.num_hidden_layers);
+        const ce: u32 = @min(ce_eff.?, config.num_hidden_layers);
         var core_attn: u64 = 0;
         var core_lin: u64 = 0;
         var li: u32 = cs;
@@ -143,19 +148,14 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
     else
         2;
     const unlimited_cp_rate: u64 = if (unlimited_cp) std.math.divCeil(u64, per_cp, stride) catch unreachable else 0;
-    const cp_kv_cap: u64 = if (!unlimited_cp) cp_max else blk: {
-        const win = bills_ledger.ledgerWindow(config);
-        const manual = @import("../model_settings.zig").contextPick(bills_server_state.server_config.max_context_size, config.overrides.ctx).value;
-        const eff_ctx: u64 = if (manual > 0)
-            (if (win > 0) @min(manual, win) else manual)
-        else if (config.pinned_context > 0)
-            (if (win > 0) @min(config.pinned_context, win) else config.pinned_context)
-        else
-            win;
-        break :blk (eff_ctx / stride) +| 2;
-    };
-    // Packed extra-pass QSA K/V in each retained `SSMCheckpoint` holds `[0..cp.pos)` rows (`cp_kv_cap * extra_trunk_kv` per token).
-    const cp_extra_kv_rate: u64 = if (cp_kv_cap > 0 and extra_trunk_kv > 0) cp_kv_cap *| extra_trunk_kv else 0;
+    const cp_kv_cap: u64 = if (!unlimited_cp) cp_max else (effectiveLoopCheckpointTokens(config) / stride) +| 2;
+    // Packed extra-pass QSA K/V in each retained `SSMCheckpoint` holds `[0..cp.pos)` rows (`cp_kv_cap * extra_trunk_kv` per token),
+    // plus stacked extra-pass QSA pooled history on the latest checkpoint (`extra_qsa_hist_rate`).
+    const extra_qsa_hist_rate: u64 = if (cp_kv_cap > 0 and loop_extra.attn > 0 and base_attn_layers > 0)
+        (config.qsaHistoryBytesPerToken() / base_attn_layers) *| loop_extra.attn
+    else
+        0;
+    const cp_extra_kv_rate: u64 = (if (cp_kv_cap > 0 and extra_trunk_kv > 0) cp_kv_cap *| extra_trunk_kv else 0) +| extra_qsa_hist_rate;
 
     const raw_rate = trunk_kv +| trunk_qsa +| head_kv +| head_qsa +| cp_extra_kv_rate +| unlimited_cp_rate;
     const rate = @max(raw_rate +| (std.math.divCeil(u64, raw_rate, pool_class.steps) catch unreachable), 1);
@@ -248,12 +248,20 @@ pub fn headStatePerToken(config: *const model_mod.ModelConfig) ?u64 {
     return bills_policy.statePerTokenBilled(config) / n;
 }
 
+fn effectiveLoopCheckpointTokens(config: *const model_mod.ModelConfig) u64 {
+    const win = bills_ledger.ledgerWindow(config);
+    const manual = @import("../model_settings.zig").contextPick(bills_server_state.server_config.max_context_size, config.overrides.ctx).value;
+    if (manual > 0) return if (win > 0) @min(manual, win) else manual;
+    if (config.pinned_context > 0) return if (win > 0) @min(config.pinned_context, win) else config.pinned_context;
+    return if (win > 0) win else config.max_position_embeddings;
+}
+
 /// The checkpoint state a thinking request holds past its prefill's: the restore point behind its thought's closer, taken
 /// mid-decode and held to the commit (`generate.ThoughtPoint`).
 pub fn thoughtPoint(config: *const model_mod.ModelConfig, warm: bills_policy.WarmPrefix) ?u64 {
     if (!warm.thought or bills_policy.launchCheckpointStride(config) == 0) return 0;
     const loop_extra = loopExtraLayerCounts(config, null, null);
-    if (loop_extra.linear == 0) return config.ssmCheckpointBytes();
+    if (loop_extra.linear == 0 and loop_extra.attn == 0) return config.ssmCheckpointBytes();
     const dk: u64 = config.linear_key_head_dim;
     const dv: u64 = config.linear_value_head_dim;
     const hk: u64 = config.linear_num_key_heads;
@@ -262,7 +270,24 @@ pub fn thoughtPoint(config: *const model_mod.ModelConfig, warm: bills_policy.War
     const conv_dim: u64 = dk *| hk *| 2 +| dv *| hv;
     const conv_bytes: u64 = (kernel - 1) *| conv_dim *| 2;
     const state_bytes: u64 = hv *| dv *| dk *| (if (config.gdn_state_f32) @as(u64, 4) else 2);
-    return config.ssmCheckpointBytes() +| loop_extra.linear *| (conv_bytes +| state_bytes);
+    const extra_gdn = loop_extra.linear *| (conv_bytes +| state_bytes);
+    var extra_attn: u64 = 0;
+    if (loop_extra.attn > 0) {
+        const base_attn_layers = config.attnCacheLayerCount();
+        if (base_attn_layers > 0) {
+            const eff_tokens = effectiveLoopCheckpointTokens(config);
+            const kv_bits = bills_policy.defaultKvBits(config);
+            const extra_kv_per_tok = bills_policy.kvBytesPerTokenAtBits((config.kvBytesPerToken() / base_attn_layers) *| loop_extra.attn, kv_bits);
+            const extra_qsa_hist_per_tok = (config.qsaHistoryBytesPerToken() / base_attn_layers) *| loop_extra.attn;
+            const extra_qsa_ring = (config.qsaRingBytes() / base_attn_layers) *| loop_extra.attn;
+            const qsa_blk_row = if (config.indexer_budget > 0 and config.indexer_head_dim > 0) config.qsaPooledRowBytes() else 0;
+            // Include packed extra-pass QSA K/V (`attachLoopExtraToCheckpoint`), stacked extra-pass QSA
+            // raw-key leftover (`aux_state`) + pooled block-key history (`qsa_pooled`), and quant pack headers.
+            extra_attn = eff_tokens *| (extra_kv_per_tok +| extra_qsa_hist_per_tok) +|
+                extra_qsa_ring +| loop_extra.attn *| (qsa_blk_row +| 64);
+        }
+    }
+    return config.ssmCheckpointBytes() +| extra_gdn +| extra_attn;
 }
 
 /// The most checkpoint states a request holds at once when its model runs an SSD tier: the write-through

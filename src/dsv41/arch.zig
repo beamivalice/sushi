@@ -175,7 +175,7 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
 
 pub fn residentExtra(config: *const Config) u64 {
     const c = config.dsv41 orelse return 0;
-    const loop_bytes: u64 = if (config.loop.active) bill.loopResidentBytes(c.loopResidentBytes()) else 0;
+    const loop_bytes: u64 = if (config.loop.billedActive()) bill.loopResidentBytes(@max(c.loopResidentBytes(), config.loop.resident_bytes)) else 0;
     return @import("dsv41_engram.zig").cacheBytes(c.engram) +| loop_bytes;
 }
 
