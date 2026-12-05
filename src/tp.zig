@@ -343,13 +343,14 @@ fn liveSessionMatches(cur: LiveSession, want: LiveSession) bool {
 /// Launch-time bring-up from the configured or environment settings; waits out ranks that still load.
 pub fn init(allocator: std.mem.Allocator) !void {
     errdefer dropCancel();
-    return bringUp(allocator, jaccl.monotonicMs() + jaccl.DEFAULT_COORD_DEADLINE_MS, null);
+    _ = try bringUp(allocator, jaccl.monotonicMs() + jaccl.DEFAULT_COORD_DEADLINE_MS, null);
 }
 
 /// Live switch into `spec`'s group on the inference thread: replaces any group in place and is formed, handshake
-/// included, inside `spec.deadline_ms` of this call; taking the old group down spends the same budget. On any
-/// error the rank is back in TP1 with nothing left open, and `error.TpTeardownFailed` outranks every other
-/// error: the old group or the failed formation left link state.
+/// included, inside `spec.deadline_ms` of this call; taking the old group down spends the same budget. A live
+/// group that already is `spec`'s is kept, under the same deadline and cancel. On any error the rank is back in
+/// TP1 with nothing left open, and `error.TpTeardownFailed` outranks every other error: the old group or the
+/// failed formation left link state.
 pub fn form(allocator: std.mem.Allocator, spec: FormSpec) !void {
     const end_ms = jaccl.monotonicMs() +| spec.deadline_ms;
     const refused = jaccl.release_failures.load(.monotonic);
@@ -373,9 +374,11 @@ fn formAttempt(allocator: std.mem.Allocator, spec: FormSpec, end_ms: i64) !void 
         .ibv_devices = spec.ibv_devices,
         .config_digest = spec.config_digest,
     });
-    try bringUp(allocator, end_ms, spec.listening);
+    const brought = try bringUp(allocator, end_ms, spec.listening);
     // A cancel that landed after the last exchange, or on a group that was already live, still ends the attempt.
     if (cancel_asked.load(.seq_cst)) return error.JacclCancelled;
+    // A formed group met the deadline at its commit; a kept one has met none yet.
+    if (brought == .kept and jaccl.monotonicMs() >= end_ms) return error.JacclCoordinatorTimeout;
 }
 
 /// Live switch back to TP1. A leader first sends its followers the shutdown header, so each leaves its wait as
@@ -413,8 +416,14 @@ pub fn leaving() bool {
     return cancel_asked.load(.seq_cst);
 }
 
+const Brought = enum {
+    formed,
+    /// A live group already matched the settings: nothing was torn down, formed or held to `end_ms`.
+    kept,
+};
+
 /// `end_ms` is the `jaccl.monotonicMs` instant the group must be formed and ready by.
-fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listening) !void {
+fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listening) !Brought {
     const rs = try peekRankSize();
     if (rs.size <= 1) {
         if (grp != null or worker_thread != null or isLost() or size > 1) deinit();
@@ -422,7 +431,7 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
         size = 1;
         planned_size = 1;
         lost_flag.store(false, .release);
-        return;
+        return .formed;
     }
     const cur_coord = resolvedCoord();
     const cur_ibv = resolvedIbv();
@@ -431,7 +440,7 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
         .{ .rank = rs.rank, .size = rs.size, .digest = cfg_digest, .coord = cur_coord, .ibv = cur_ibv },
     )) {
         planned_size = rs.size;
-        return;
+        return .kept;
     }
     if (grp != null or worker_thread != null or isLost() or size > 1) takeDown();
     const coord = cur_coord orelse {
@@ -554,6 +563,7 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
     shutting_down.store(false, .seq_cst);
     lead_tid = std.Thread.getCurrentId();
     log.info("[tp] initialized rank {d}/{d} via direct Zig JACCL (ordered_rs={}, coherent_fence_worker=true, cb_stride={d}, input_coherent={})\n", .{ rank, size, ordered_rs, core.rdma_cb_stride, core.use_input_coherent });
+    return .formed;
 }
 
 /// Cancels any active or wedged TP collective, unblocks GPU fences, and joins the RDMA worker
@@ -1865,6 +1875,65 @@ test "tp: tearing down the group a formation replaces spends that formation's on
     var late: TestListener = .{};
     try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, late.spec("127.0.0.1:0")));
     try t.expectEqual(@as(u32, 0), late.reports);
+    try expectTp1();
+}
+
+/// Leaves the rank holding a live group of `spec`'s shape that owns no device, socket or buffer.
+fn testSeedLiveGroup(a: std.mem.Allocator, spec: FormSpec) !void {
+    grp_alloc = a;
+    live_coord = try a.dupe(u8, spec.coordinator);
+    live_ibv = try a.dupe(u8, spec.ibv_devices);
+    live_digest = spec.config_digest;
+    grp = .{
+        .allocator = a,
+        .rank = spec.rank,
+        .world_size = spec.world_size,
+        .backend = .{ .mesh = .{
+            .allocator = a,
+            .rank = spec.rank,
+            .size = spec.world_size,
+            .n_wires = 0,
+            .ordered_rs = true,
+            .side_channel = .{ .allocator = a, .rank = spec.rank, .size = spec.world_size, .sockets = &.{}, .timeout_ms = 0 },
+            .failure = &link_failure,
+            .owns_failure = false,
+            .conns = &.{},
+            .send_buffers = &.{},
+            .scatter_send_buffers = &.{},
+            .staging_mem = &.{},
+        } },
+    };
+    rank = spec.rank;
+    size = spec.world_size;
+    planned_size = spec.world_size;
+}
+
+test "tp: a group that is already live answers a live switch only inside that switch's deadline" {
+    const t = std.testing;
+    defer clearConfig();
+    defer deinit();
+
+    // Nothing answers this coordinator: a switch that returns at all kept the group it found.
+    var pair: FormSpec = .{ .rank = 1, .world_size = 2, .coordinator = test_dead_coordinator, .ibv_devices = test_pair_mesh, .deadline_ms = 2_000 };
+    try testSeedLiveGroup(t.allocator, pair);
+    try form(t.allocator, pair);
+    try t.expect(grp != null and configured() and !isLost());
+    try t.expectEqual(slice_plan.RankSize{ .rank = 1, .size = 2 }, slice_plan.RankSize{ .rank = rank, .size = size });
+
+    // A launch bring-up keeps it too.
+    try init(t.allocator);
+    try t.expect(grp != null);
+
+    // Out of time, the switch fails as a formation would, and the rank is back in TP1.
+    pair.deadline_ms = 0;
+    try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, pair));
+    try t.expect(grp == null);
+    try expectTp1();
+
+    // A cancel outranks the spent deadline, as it does when the group has to be formed.
+    try testSeedLiveGroup(t.allocator, pair);
+    cancelLink();
+    try t.expectError(error.JacclCancelled, form(t.allocator, pair));
     try expectTp1();
 }
 
