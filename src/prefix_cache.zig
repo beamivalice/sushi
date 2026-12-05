@@ -108,8 +108,8 @@ pub const HotCacheGauge = struct {
     /// The residency the digests describe, published under the same lock.
     digest_residency: u64 = 0,
 
-    /// Publishes `hc` (null: the model holds none). An allocation failure keeps the previous digests: a stale digest is
-    /// a hint, an empty one credits bytes that exist.
+    /// Publishes `hc` (null: the model holds none). On digest allocation failure, clears the published digests and
+    /// `digest_residency` to zero so a shrink never leaves stale larger reclaimable bytes.
     pub fn publish(self: *HotCacheGauge, allocator: std.mem.Allocator, io: std.Io, hc: ?*const HotPrefixCache) void {
         self.publishWithExtra(allocator, io, hc, 0);
     }
@@ -122,11 +122,13 @@ pub const HotCacheGauge = struct {
         const evictable: u64 = if (hc) |c| c.evictableBytes() else 0;
         self.resident.store(residency, .monotonic);
         self.reclaimable.store(if (hc) |c| c.reclaimableBytes() else 0, .monotonic);
-        const fresh: []HotPrefixCache.EntryDigest = if (hc) |c| (c.digestsAlloc(allocator) catch return) else &.{};
+        const fresh_opt: ?[]HotPrefixCache.EntryDigest = if (hc) |c| (c.digestsAlloc(allocator) catch null) else &.{};
+        const fresh: []HotPrefixCache.EntryDigest = fresh_opt orelse &.{};
+        const digest_residency: u64 = if (fresh_opt != null) evictable else 0;
         self.mu.lockUncancelable(io);
         const old = self.digests;
         self.digests = fresh;
-        self.digest_residency = evictable;
+        self.digest_residency = digest_residency;
         self.mu.unlock(io);
         if (old.len > 0) allocator.free(old);
     }
@@ -139,10 +141,18 @@ pub const HotCacheGauge = struct {
         return HotPrefixCache.reclaimableFromDigests(self.digests, self.digest_residency, fp);
     }
 
-    /// Back to nothing published, for a model nobody holds (its unload, its teardown).
+    /// Back to nothing published (model unload, teardown). Locks `mu` so an in-flight `reclaimableFor`
+    /// reader finishes before the digest slice is freed and `mu` is never overwritten while held.
     pub fn reset(self: *HotCacheGauge, allocator: std.mem.Allocator) void {
-        if (self.digests.len > 0) allocator.free(self.digests);
-        self.* = .{};
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        const old = self.digests;
+        self.digests = &.{};
+        self.digest_residency = 0;
+        self.resident.store(0, .release);
+        self.reclaimable.store(0, .release);
+        self.mu.unlock(io);
+        if (old.len > 0) allocator.free(old);
     }
 };
 

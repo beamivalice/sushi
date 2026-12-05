@@ -1086,9 +1086,11 @@ fn parseGenerationConfig(
         else => {
             const n = request_parse.wholeNumber(v) orelse
                 return try std.fmt.allocPrint(allocator, "'generationConfig.seed' must be an integer", .{});
-            if (n >= 0) {
-                req.gen.seed = std.math.cast(u64, n);
+            if (n < 0) {
+                return try std.fmt.allocPrint(allocator, "'generationConfig.seed' must be a non-negative integer", .{});
             }
+            req.gen.seed = std.math.cast(u64, n) orelse
+                return try std.fmt.allocPrint(allocator, "'generationConfig.seed' is out of range", .{});
         },
     };
 
@@ -1297,8 +1299,8 @@ pub fn appendNormalizedGeminiSchema(
         .bool => |b| b,
         else => false,
     } else false;
-    const has_string_type: bool = if (obj.get("type")) |tv| switch (tv) {
-        .string => true,
+    const has_normalizable_type: bool = if (obj.get("type")) |tv| switch (tv) {
+        .string, .array => true,
         else => false,
     } else false;
 
@@ -1308,7 +1310,7 @@ pub fn appendNormalizedGeminiSchema(
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
         const child = entry.value_ptr.*;
-        if (nullable_true and has_string_type and std.mem.eql(u8, key, "nullable")) continue;
+        if (nullable_true and has_normalizable_type and std.mem.eql(u8, key, "nullable")) continue;
 
         if (!first) try out.append(allocator, ',');
         first = false;
@@ -1332,15 +1334,23 @@ pub fn appendNormalizedGeminiSchema(
                     if (depth + 1 > json_schema.max_schema_depth or !budget.consume()) return false;
                     if (arr.items.len > json_schema.max_type_list_len) return false;
                     try out.append(allocator, '[');
+                    var has_null = false;
                     for (arr.items, 0..) |item, i| {
                         if (i > 0) try out.append(allocator, ',');
                         switch (item) {
                             .string => |s| {
                                 if (depth + 2 > json_schema.max_schema_depth or !budget.consume()) return false;
-                                try json_text.appendJsonString(allocator, out, normalizeGeminiTypeName(s));
+                                const norm = normalizeGeminiTypeName(s);
+                                if (std.mem.eql(u8, norm, "null")) has_null = true;
+                                try json_text.appendJsonString(allocator, out, norm);
                             },
                             else => return false,
                         }
+                    }
+                    if (nullable_true and !has_null) {
+                        if (arr.items.len + 1 > json_schema.max_type_list_len) return false;
+                        if (arr.items.len > 0) try out.append(allocator, ',');
+                        try out.appendSlice(allocator, "\"null\"");
                     }
                     try out.append(allocator, ']');
                 },
@@ -2444,4 +2454,45 @@ test "parseRequest leaks zero memory on OOM across ownership transfers" {
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Run.call, .{doc.value.object});
+}
+
+test "parseRequest refuses negative generationConfig.seed by name and accepts zero" {
+    try expectParseFault(
+        "{\"contents\":[{\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"seed\":-5}}",
+        "'generationConfig.seed' must be a non-negative integer",
+    );
+    var tp = try parseTestRequest(
+        "{\"contents\":[{\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"seed\":0}}",
+        null,
+    );
+    defer tp.deinit();
+    const req = switch (tp.outcome) {
+        .ok => |*r| r,
+        .fault => return error.UnexpectedFault,
+    };
+    try testing.expectEqual(@as(?u64, 0), req.gen.seed);
+}
+
+test "appendNormalizedGeminiSchema merges nullable into array type lists and drops nullable" {
+    const body =
+        \\{"contents":[{"parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"f","parameters":{
+        \\  "type":"OBJECT",
+        \\  "properties":{
+        \\    "a":{"type":"STRING","nullable":true},
+        \\    "b":{"type":["STRING","INTEGER"],"nullable":true},
+        \\    "c":{"type":["STRING","NULL"],"nullable":true}
+        \\  }
+        \\}}]}]}
+    ;
+    var tp = try parseTestRequest(body, null);
+    defer tp.deinit();
+    const req = switch (tp.outcome) {
+        .ok => |*r| r,
+        .fault => return error.UnexpectedFault,
+    };
+    const tj = req.tools_json.?;
+    try testing.expect(std.mem.indexOf(u8, tj, "\"nullable\"") == null);
+    try testing.expect(std.mem.indexOf(u8, tj, "\"a\":{\"type\":[\"string\",\"null\"]}") != null);
+    try testing.expect(std.mem.indexOf(u8, tj, "\"b\":{\"type\":[\"string\",\"integer\",\"null\"]}") != null);
+    try testing.expect(std.mem.indexOf(u8, tj, "\"c\":{\"type\":[\"string\",\"null\"]}") != null);
 }
