@@ -1379,8 +1379,20 @@ const COUNTED_PAIR_FIN: [:0]const u8 =
     \\
 ;
 
+/// A grouped counted launch's bank g (grid z, `GROUPS > 1`): its finished rows at `fin + g · ROWS · ODIM` (the
+/// `[G · rows, out]` rows `rows_finish` leaves) and its blocks' counters at `ctr + g · ODIM / 128`. The rows kernel's
+/// head has already moved `x`, `trellis`, `suh`, `svh` and the partials `y` to bank g.
+const COUNTED_GROUP: [:0]const u8 =
+    \\  if constexpr (GROUPS > 1) {
+    \\    const size_t grp = threadgroup_position_in_grid.z;
+    \\    fin += grp * uint(ROWS) * uint(ODIM);
+    \\    ctr += grp * (uint(ODIM) / 128u);
+    \\  }
+    \\
+;
+
 /// The tail a counted launch appends to its rows kernel, `fin` its finished rows.
-const COUNTED_TAIL: [:0]const u8 = "{\n  static_assert(PART_F >= uint(ROWS) * 128u, \"the finish sums a block's rows in tgm\");\n" ++
+const COUNTED_TAIL: [:0]const u8 = "{\n  static_assert(PART_F >= uint(ROWS) * 128u, \"the finish sums a block's rows in tgm\");\n" ++ COUNTED_GROUP ++
     src_f16.metalReplaceFound(COUNTED_ENTER, "ARRIVALS", "BT * uint(NSPLIT)") ++ src_f16.metalReplaceFound(COUNTED_SUM, "PB", "y") ++ COUNTED_FIN ++ "}\n";
 
 const COUNTED_NORM_TAIL: [:0]const u8 = "{\n  static_assert(PART_F >= uint(ROWS) * 128u, \"the finish sums a block's rows in tgm\");\n" ++
@@ -1467,7 +1479,7 @@ const ROWS_COUNTED_OUTS = [_][*:0]const u8{ "y", "fin", "ctr" };
 /// (excludes stream counter-page capacity and `Norm` array checks, which `countedFits` enforces on top).
 pub fn countedKernelFits(l: RowsLaunch, g: RowsGeom, kind: CountedKind, cb: exl3.Codebook) bool {
     if (l.rows < 1 or l.rows > PROJECT_ROWS_MAX) return false;
-    if (cb == .pair1 or l.groups != 1 or rowsFolds(g) or l.out_dim <= 0 or @rem(l.out_dim, 128) != 0) return false;
+    if (cb == .pair1 or l.groups < 1 or rowsFolds(g) or l.out_dim <= 0 or @rem(l.out_dim, 128) != 0) return false;
     if (g.nsplit <= 0 or l.in_dim <= 0 or @rem(l.in_dim, g.nsplit * 128) != 0) return false;
     if (g.chunk <= 0 or @rem(g.chunk, 32) != 0 or @as(i64, l.rows) * @as(i64, g.chunk) > policy.ROWS_TG_BYTES / 2) return false;
     if (g.nax) {
@@ -1481,13 +1493,15 @@ pub fn countedKernelFits(l: RowsLaunch, g: RowsGeom, kind: CountedKind, cb: exl3
     const direct_bf16_ok = !l.thru and l.xDt() == .bfloat16 and l.rows <= COUNTED_BF16_ROWS_MAX and
         ((kind == .stored and l.out_dt == .bfloat16) or (kind == .f32_out and l.out_dt == .float32));
     if (!thru_ok and !direct_bf16_ok) return false;
+    // Banks (`groups > 1`, grid z) finish into their own `[rows, out]` rows and counters: direct BF16 only.
+    if (l.groups != 1 and !direct_bf16_ok) return false;
     if (kind == .normed and l.out_dim > 4096) return false;
     return true;
 }
 
 /// Whether `launchRowsCounted` serves `l` under `g` on stream `s` leaving `c`: a one-bank through launch
-/// (or a direct BF16 `.stored` / `.f32_out` launch) that leaves partials, on a stream whose counter page holds a counter
-/// for each 128-wide output block (and, normed, one more).
+/// (or a direct BF16 `.stored` / `.f32_out` launch of one or more banks) that leaves partials, on a stream whose counter
+/// page holds a counter for each bank's 128-wide output block (and, normed, one more).
 pub fn countedFits(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom, c: Counted) bool {
     const kind: CountedKind = switch (c) {
         .thru => .thru,
@@ -1496,7 +1510,7 @@ pub fn countedFits(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom, c: Counted) bo
         .normed => .normed,
     };
     if (!countedKernelFits(l, g, kind, kernels.activeDecode().codebook)) return false;
-    const blocks = @divFloor(l.out_dim, 128) + @intFromBool(c == .normed);
+    const blocks = @as(usize, @intCast(l.groups)) * @as(usize, @intCast(@divFloor(l.out_dim, 128))) + @intFromBool(c == .normed);
     if (host_side.counters(s) < blocks) return false;
     return switch (c) {
         .normed => |n| normedFits(l, g, @splat(l.out_dim), n),
@@ -1514,7 +1528,9 @@ fn countedCfg(key: CountedKey, l: RowsLaunch, g: RowsGeom, fin_dt: mlx.mlx_dtype
     if (rows_counted_cfgs.get(key)) |c| return c;
     const c = try buildRowsCfg(l, g, key.rows.bounds, .{}, null, true);
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ l.rows, l.out_dim }, 2, fin_dt));
+    // A pair's two banks finish into one `[rows, out]`; every other bank finishes its own rows.
+    const fin_rows = if (key.kind == .pair) l.rows else l.groups * l.rows;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ fin_rows, l.out_dim }, 2, fin_dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{host_side.counter_page_words}, 1, .uint32));
     rows_counted_cfgs.put(key, c);
     return c;
@@ -1539,11 +1555,13 @@ fn countedArm(g: RowsGeom) usize {
 }
 
 /// `launchRowsCounted` with explicit segment bounds `bounds` (`SB1..SB3`, each a multiple of 128; `@splat(l.out_dim)`
-/// for unsegmented projections). Supports F32 `thru`, direct BF16 `.stored`, and BF16-in -> unrounded F32-out `.f32_out`.
+/// for unsegmented projections). Supports F32 `thru`, direct BF16 `.stored`, and BF16-in -> unrounded F32-out `.f32_out`;
+/// a bank of `l.groups > 1` (direct BF16, unsegmented) leaves `[groups * rows, out]` as `launchRows` does.
 pub fn launchRowsCountedBounded(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, c: Counted) !?mlx.mlx_array {
     if (!countedFits(s, l, g, c)) return error.BadExl3Shape;
-    if (c == .normed and !std.mem.eql(c_int, &bounds, &@as([3]c_int, @splat(l.out_dim)))) return error.BadExl3Shape;
-    const rk = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
+    const unsegmented = std.mem.eql(c_int, &bounds, &@as([3]c_int, @splat(l.out_dim)));
+    if ((c == .normed or l.groups != 1) and !unsegmented) return error.BadExl3Shape;
+    const rk = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
     const arm = countedArm(g);
     switch (c) {
         .thru, .stored, .f32_out => {
@@ -1742,7 +1760,8 @@ fn projectRowsChunked(
 /// Attempts a single-dispatch counted BF16 launch (`.stored` for bf16 output, `.f32_out` for exact unrounded f32 output)
 /// for `1..COUNTED_ROWS_MAX` rows when the stream holds a counter page and `dyn_rows` is off; returns null otherwise.
 pub fn tryCountedBf16(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int) !?mlx.mlx_array {
-    if (dyn_rows or l.thru or l.groups != 1 or l.xDt() != .bfloat16 or l.rows < 1 or l.rows > COUNTED_ROWS_MAX) return null;
+    if (dyn_rows or l.thru or l.groups < 1 or l.xDt() != .bfloat16 or l.rows < 1 or l.rows > COUNTED_ROWS_MAX) return null;
+    if (l.groups != 1 and !std.mem.eql(c_int, &bounds, &@as([3]c_int, @splat(l.out_dim)))) return null;
     const kind: Counted = switch (l.out_dt) {
         .bfloat16 => .stored,
         .float32 => .f32_out,
@@ -4849,14 +4868,18 @@ test "exl3 project_rows: countedFits BF16 + SB1..SB3 eliminates rows_finish and 
     try dec.requireTable();
     kernels.setDecodeParams(dec);
 
-    // 1. Predicate checks: admits BF16 .stored at rows=1..3, groups=1; rejects groups>1, tgrp>4, pair1, rows>PROJECT_ROWS_MAX.
+    // 1. Predicate checks: admits BF16 .stored at rows=1..3, groups=1 and grouped banks; rejects grouped through launches,
+    //    tgrp>4, pair1, rows>PROJECT_ROWS_MAX.
     const g_smat: RowsGeom = .{ .tgrp = 4, .kph = 1, .nsplit = 5, .chunk = 512, .smat = true };
     const l_bf: RowsLaunch = .{ .in_dim = 2560, .out_dim = 16384, .rows = 3, .groups = 1, .n = 80, .out_dt = .bfloat16, .thru = false };
     try t.expect(countedFits(es, l_bf, g_smat, .stored));
     try t.expect(!countedFits(es, l_bf, g_smat, .thru));
     var bad_l = l_bf;
     bad_l.groups = 2;
-    try t.expect(!countedFits(es, bad_l, g_smat, .stored));
+    try t.expect(countedFits(es, bad_l, g_smat, .stored));
+    bad_l.thru = true;
+    bad_l.out_dt = .float32;
+    try t.expect(!countedFits(es, bad_l, g_smat, .thru));
     bad_l = l_bf;
     bad_l.out_dt = .float16;
     try t.expect(!countedFits(es, bad_l, g_smat, .stored));
@@ -5536,4 +5559,136 @@ test "exl3 project_rows: off-NAX SMAT thru/pend/counted, rows 5..8 counted, dyn_
             }
         }
     }
+}
+
+test "exl3 project_rows: grouped counted BF16 banks match launchRows + rows_finish bit-for-bit on NAX and off-NAX" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const prev_dec = kernels.activeDecode();
+    defer kernels.setDecodeParams(prev_dec);
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    try dec.requireTable();
+    kernels.setDecodeParams(dec);
+
+    // 1. Counter-page capacity: a bank's every 128-wide block takes its own counter, so `groups · out / 128` must fit
+    //    the page; grouped through and normed launches stay one-bank.
+    {
+        const g_smat: RowsGeom = .{ .tgrp = 4, .kph = 1, .nsplit = 5, .chunk = 512, .smat = true };
+        var l: RowsLaunch = .{ .in_dim = 2560, .out_dim = 16384, .rows = 2, .groups = 2, .n = 80, .out_dt = .bfloat16 };
+        try t.expectEqual(@as(usize, 2 * 128), host_side.counters(es));
+        try t.expect(countedFits(es, l, g_smat, .stored));
+        l.groups = 3;
+        try t.expect(!countedFits(es, l, g_smat, .stored));
+        l.groups = 2;
+        l.in_dt = .bfloat16;
+        l.out_dt = .float32;
+        try t.expect(countedFits(es, l, g_smat, .f32_out));
+        l.groups = 3;
+        try t.expect(!countedFits(es, l, g_smat, .f32_out));
+        const g_simd: RowsGeom = .{ .tgrp = 2, .kph = 4, .nsplit = 4, .chunk = 512 };
+        const l_thru: RowsLaunch = .{ .in_dim = 2048, .out_dim = 1024, .rows = 2, .groups = 2, .n = 80, .out_dt = .float32, .thru = true };
+        try t.expect(!countedFits(es, l_thru, g_simd, .thru));
+        try t.expect(!countedFits(es, l_thru, g_simd, .stored));
+    }
+
+    // 2. Bit-exact parity of the one-dispatch grouped counted launch with the two-dispatch `launchRows` + `rows_finish`
+    //    across banks of 2 and 4, rows 1..4, BF16->BF16 (`.stored`) and BF16->F32 (`.f32_out`), on every arm.
+    const Case = struct { in: usize, out: usize, groups: usize, n: u32, must_fit: bool };
+    const cases = [_]Case{
+        .{ .in = 4096, .out = 1024, .groups = 4, .n = 80, .must_fit = true },
+        .{ .in = 4096, .out = 1024, .groups = 2, .n = 80, .must_fit = true },
+        .{ .in = 256, .out = 256, .groups = 4, .n = 64, .must_fit = false },
+        .{ .in = 256, .out = 256, .groups = 2, .n = 64, .must_fit = false },
+    };
+    const Arm = struct { nax: bool, smat: ?bool };
+    const arms = [_]Arm{ .{ .nax = true, .smat = null }, .{ .nax = false, .smat = false }, .{ .nax = false, .smat = true } };
+    var compared: usize = 0;
+    for (arms) |arm| {
+        if (arm.nax and !kernels.gemmNaxOn()) continue;
+        const ds = device.forceMatrix(arm.nax);
+        defer ds.end();
+        smat_force = arm.smat;
+        defer smat_force = null;
+        for (cases, 0..) |c, ci| {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const rig = try RowsRig.init(a, 0x6a00 + ci, c.in, c.out, c.groups, c.n);
+            const up = try RowsRig.Uploaded.init(rig);
+            defer up.deinit();
+            const gi: c_int = @intCast(c.groups);
+            for ([_]c_int{ 1, 2, 3, 4 }) |rows| {
+                const ru: usize = @intCast(rows);
+                const x_h = try a.alloc(u16, c.groups * ru * c.in);
+                var prng = std.Random.DefaultPrng.init(0x6b00 + ci * 16 + ru);
+                for (x_h) |*v| v.* = bf16FromF32(prng.random().float(f32) * 2 - 1);
+                const x = try host_side.made(mlx.mlx_array_new_data(x_h.ptr, &.{ gi * rows, @intCast(c.in) }, 2, .bfloat16));
+                defer _ = mlx.mlx_array_free(x);
+                const g = rowsGeometry(@intCast(c.in), @intCast(c.out), rows, gi, @intCast(c.n), .{ .exact = true, .wide = true });
+                try t.expectEqual(arm.nax, g.nax);
+                const l_st: RowsLaunch = .{ .in_dim = @intCast(c.in), .out_dim = @intCast(c.out), .rows = rows, .groups = gi, .n = c.n, .out_dt = .bfloat16 };
+                const l_f32: RowsLaunch = .{ .in_dim = @intCast(c.in), .out_dim = @intCast(c.out), .rows = rows, .groups = gi, .n = c.n, .in_dt = .bfloat16, .out_dt = .float32 };
+                const fits_st = countedFits(es, l_st, g, .stored);
+                try t.expectEqual(fits_st, countedFits(es, l_f32, g, .f32_out));
+                if (c.must_fit) try t.expect(fits_st);
+                if (!fits_st) continue;
+
+                // A grouped bank's segmented launch is refused, not mis-finished.
+                const seg: [3]c_int = .{ 512, @intCast(c.out), @intCast(c.out) };
+                if (c.out > 512) {
+                    try t.expectError(error.BadExl3Shape, launchRowsCountedBounded(es, x, up.tr, up.suh, up.svh, l_st, g, seg, .stored));
+                    try t.expect((try tryCountedBf16(es, x, up.tr, up.suh, up.svh, l_st, g, seg)) == null);
+                }
+
+                const y_st = (try launchRowsCounted(es, x, up.tr, up.suh, up.svh, l_st, g, .stored)).?;
+                defer _ = mlx.mlx_array_free(y_st);
+                const y_f32 = (try launchRowsCounted(es, x, up.tr, up.suh, up.svh, l_f32, g, .f32_out)).?;
+                defer _ = mlx.mlx_array_free(y_f32);
+                const d0 = kernels.fusedDispatchCount();
+                const r_st = try launchRows(es, x, up.tr, up.suh, up.svh, l_st, g, try rowsKernel(g), null, null);
+                defer _ = mlx.mlx_array_free(r_st);
+                try t.expectEqual(@as(u32, 2), kernels.fusedDispatchCount() - d0);
+                const r_f32 = try launchRows(es, x, up.tr, up.suh, up.svh, l_f32, g, try rowsKernel(g), null, null);
+                defer _ = mlx.mlx_array_free(r_f32);
+
+                // The production path (`projectRows`, as `linear.run` takes it) rides the counted launch up to
+                // `COUNTED_ROWS_MAX` rows, with no fused dispatch.
+                const d1 = kernels.fusedDispatchCount();
+                const p_st = try projectRows(es, x, up.tr, up.suh, up.svh, .{ .exact = true, .wide = true });
+                defer _ = mlx.mlx_array_free(p_st);
+                const p_f32 = try projectRows(es, x, up.tr, up.suh, up.svh, .{ .exact = true, .wide = true, .out_f32 = true });
+                defer _ = mlx.mlx_array_free(p_f32);
+                try t.expectEqual(@as(u32, if (rows <= COUNTED_ROWS_MAX) 0 else 4), kernels.fusedDispatchCount() - d1);
+
+                const ev = mlx.mlx_vector_array_new_data(&.{ y_st, y_f32, r_st, r_f32, p_st, p_f32 }, 6);
+                defer _ = mlx.mlx_vector_array_free(ev);
+                try mlx.check(mlx.mlx_eval(ev));
+                const n_elem = c.groups * ru * c.out;
+                for ([_]mlx.mlx_array{ y_st, y_f32, p_st, p_f32 }) |o| {
+                    try t.expectEqualSlices(c_int, &.{ gi * rows, @intCast(c.out) }, mlx.getShape(o));
+                }
+                const want_st = (mlx.mlx_array_data_bfloat16(r_st) orelse return error.Unreadable)[0..n_elem];
+                const want_f32 = (mlx.mlx_array_data_float32(r_f32) orelse return error.Unreadable)[0..n_elem];
+                var any_nz = false;
+                for (want_f32) |v| {
+                    try t.expect(std.math.isFinite(v));
+                    if (v != 0) any_nz = true;
+                }
+                try t.expect(any_nz);
+                try t.expectEqualSlices(u16, want_st, (mlx.mlx_array_data_bfloat16(y_st) orelse return error.Unreadable)[0..n_elem]);
+                try t.expectEqualSlices(f32, want_f32, (mlx.mlx_array_data_float32(y_f32) orelse return error.Unreadable)[0..n_elem]);
+                try t.expectEqualSlices(u16, want_st, (mlx.mlx_array_data_bfloat16(p_st) orelse return error.Unreadable)[0..n_elem]);
+                try t.expectEqualSlices(f32, want_f32, (mlx.mlx_array_data_float32(p_f32) orelse return error.Unreadable)[0..n_elem]);
+                compared += 1;
+            }
+        }
+    }
+    try t.expect(compared > 0);
 }
