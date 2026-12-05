@@ -397,6 +397,9 @@ pub const KVCache = struct {
     /// then freed every handle a second time. The class is "a fallible
     /// re-init behind a deinit"; keeping the order inside ONE helper is what
     /// stops it recurring: every live re-init goes through here, never `.cache = try init` behind a deinit.
+    /// Re-initializes the cache to empty entries with `(num_layers, config)` without leaving freed handles on error.
+    /// Preserves model-lifetime `swa_ring_window`; intentionally resets per-request holds (`end_tokens`,
+    /// `reserve_tokens`) to 0 so the next request must explicitly bind its own capacity.
     pub fn reinit(self: *KVCache, num_layers: u32, config: KVQuantConfig) !void {
         var fresh = try initWithConfig(self.allocator, num_layers, config);
         fresh.swa_ring_window = self.swa_ring_window;
@@ -492,6 +495,7 @@ pub const KVCache = struct {
     /// re-binds via refcount-share from snapshot. After restore, the next
     /// `update()` will recreate `*_view` fields from the restored buffers.
     pub fn restore(self: *KVCache, snap: *const KVCacheSnapshot) !void {
+        if (!std.meta.eql(snap.config, self.config)) return error.KvCacheConfigMismatch;
         std.debug.assert(self.entries.len == snap.entries.len);
         for (self.entries, snap.entries) |*dst, src| try self.bindEntry(dst, src);
         self.step = snap.step;
@@ -612,6 +616,7 @@ pub const KVCache = struct {
     /// Put a ring checkpoint's rows under the ringed layers of a cache restored from the
     /// same entry. `step` and the global layers stay; the caller's `truncate` clamps both.
     pub fn restoreRing(self: *KVCache, cp: *const KVCacheSnapshot) !void {
+        if (!std.meta.eql(cp.config, self.config)) return error.KvCacheConfigMismatch;
         std.debug.assert(self.entries.len == cp.entries.len);
         for (self.entries, cp.entries) |*dst, src| {
             if (src.initialized) try self.bindEntry(dst, src);
@@ -1554,17 +1559,18 @@ pub const KVCache = struct {
             const B = new_shape[0];
             const heads = new_shape[1];
             const head_dim = new_shape[3];
-            const dtype = mlx.mlx_array_dtype(new_k);
+            const k_dtype = mlx.mlx_array_dtype(new_k);
+            const v_dtype = mlx.mlx_array_dtype(new_v);
             const needed = entry.offset + new_len;
             const cur_cap = if (entry.initialized and !shared) max_cap else 0;
-            const parts = [_]u64{ rowBytes(B, heads, head_dim, dtype), rowBytes(B, heads, v_head_dim, dtype) };
+            const parts = [_]u64{ rowBytes(B, heads, head_dim, k_dtype), rowBytes(B, heads, v_head_dim, v_dtype) };
             const new_cap: c_int = @intCast(try self.grownCapacity(entry, cur_cap, needed, &parts, s));
             kv_cap_buf_grows += 1;
             const initialized = entry.initialized;
             if (!initialized or bufNeedsGrow(entry.keys, entry.shared_view, entry.ringed, new_cap))
-                try growQuantBuf(s, &entry.keys, initialized, entry.ringed, entry.offset, new_cap, B, heads, head_dim, dtype);
+                try growQuantBuf(s, &entry.keys, initialized, entry.ringed, entry.offset, new_cap, B, heads, head_dim, k_dtype);
             if (!initialized or bufNeedsGrow(entry.values, entry.shared_view, entry.ringed, new_cap))
-                try growQuantBuf(s, &entry.values, initialized, entry.ringed, entry.offset, new_cap, B, heads, v_head_dim, dtype);
+                try growQuantBuf(s, &entry.values, initialized, entry.ringed, entry.offset, new_cap, B, heads, v_head_dim, v_dtype);
             entry.initialized = true;
         }
         entry.shared_view = false;
@@ -1932,14 +1938,19 @@ pub const KVCache = struct {
 
     /// Truncate the KV cache to keep only the first `len` tokens on the sequence axis.
     pub fn truncate(self: *KVCache, len: usize, s: mlx.mlx_stream) !void {
+        var stored: usize = 0;
+        for (self.entries) |e| if (e.initialized) {
+            stored = @max(stored, e.base + e.offset);
+        };
+        const clamped = @min(len, stored);
         // A ringed layer holds a window, not a prefix: a clamp below the rows it
         // kept cannot be served. Decide BEFORE mutating anything — a half-clamped
         // cache is a state no caller can hand back.
-        if (len > 0) try self.ringServesClamp(len);
-        self.step = len;
+        if (clamped > 0) try self.ringServesClamp(clamped);
+        self.step = clamped;
         for (self.entries) |*entry| {
             if (!entry.initialized) continue;
-            const local: usize = len -| entry.base;
+            const local: usize = clamped -| entry.base;
             if (local >= entry.offset) continue;
 
             // Free stale views (all 6: dense + 4 quant scale/bias views)
@@ -4989,4 +5000,63 @@ test "KVCache: affine KV8 preallocateGlobalLayer fault recovers cleanly via upda
         try testing.expectEqual(@as(usize, 257), KVCache.bufferCapacity(buf.array));
     }
     mlx.dropLatchedErrorUnless(false);
+}
+
+test "KVCache: restore and restoreRing refuse mismatched quantization configs" {
+    try mlx.requireGpu();
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var q8 = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.affine(8));
+    defer q8.deinit();
+    q8.bound(256);
+
+    var k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k);
+    var v = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v);
+    try mlx.check(mlx.mlx_zeros(&k, &[_]c_int{ 1, 2, 4, 64 }, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_zeros(&v, &[_]c_int{ 1, 2, 4, 64 }, 4, .bfloat16, s));
+    var qv = try q8.update(0, k, v, s, 0);
+    qv.deinit();
+
+    var snap = try q8.snapshot();
+    defer snap.deinit();
+
+    var dense = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.dense);
+    defer dense.deinit();
+    try testing.expectError(error.KvCacheConfigMismatch, dense.restore(&snap));
+    try testing.expectError(error.KvCacheConfigMismatch, dense.restoreRing(&snap));
+    try testing.expect(!dense.entries[0].initialized);
+    try testing.expectEqual(@as(usize, 0), dense.step);
+}
+
+test "KVCache: truncate clamps to stored rows and dense V preserves its own dtype" {
+    try mlx.requireGpu();
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var cache = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.dense);
+    defer cache.deinit();
+    cache.bound(1024);
+
+    var k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k);
+    var v = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v);
+    try mlx.check(mlx.mlx_zeros(&k, &[_]c_int{ 1, 2, 100, 64 }, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_zeros(&v, &[_]c_int{ 1, 2, 100, 64 }, 4, .float16, s));
+    var dv = try cache.update(0, k, v, s, 0);
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(dv.k));
+    try testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(dv.v));
+    dv.deinit();
+
+    try cache.truncate(60, s);
+    try testing.expectEqual(@as(usize, 60), cache.kvLenForBatching());
+    try testing.expectEqual(@as(usize, 60), cache.seqLen(0));
+
+    // Truncating past the stored rows must not advance step or introduce drift.
+    try cache.truncate(500, s);
+    try testing.expectEqual(@as(usize, 60), cache.kvLenForBatching());
+    try testing.expectEqual(@as(usize, 60), cache.seqLen(0));
 }
