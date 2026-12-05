@@ -312,6 +312,7 @@ pub fn archWarmMarker(
         d.addInt("loop control", @intFromBool(lp.meta.control));
         d.addInt("loop cd armed", @intFromBool(lp.cdArmed()));
         d.addInt("loop digest", lp.digest);
+        if (lp.earlyExitActive()) d.addInt("loop early exit", 1);
     }
     return d.hex();
 }

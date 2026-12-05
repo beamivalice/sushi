@@ -2263,3 +2263,555 @@ test "dsv41 loop wire: calibrated LDLQ folded_trunk seals D97 plans with 0 late 
     // Zero late Metal pipelines and zero PlanEscape under sealed pool!
     try testing.expectEqual(pipelines_sealed, core.pipelines);
 }
+
+test "dsv41 loop early-exit: convergedRows unit invariants and threshold=0 vs threshold=1.01 bit-exact parity (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+
+    // 1. Direct GPU unit checks for convergedRows (unanimity, zero-norm, NaN, threshold boundaries).
+    {
+        const s = mlx.engine.stream();
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        const wide = mlx.engine.widePhase();
+        defer wide.end();
+
+        const u_same = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 };
+        const a_same = try mlx.newData(u_same[0..].ptr, &.{ 2, 2, 2 }, .float32);
+        defer _ = mlx.mlx_array_free(a_same);
+        try testing.expect(try dsv41_model.convergedRows(a_same, a_same, 0.9999, s));
+        try testing.expect(!try dsv41_model.convergedRows(a_same, a_same, 1.01, s));
+        try testing.expect(!try dsv41_model.convergedRows(a_same, a_same, 0.0, s));
+
+        // Row 0 identical (cos=1), Row 1 orthogonal (cos=0): unanimous gate MUST return false.
+        const u_mix = [_]f32{ 1.0, 2.0, 3.0, 4.0, 1.0, 0.0, 0.0, 0.0 };
+        const v_mix = [_]f32{ 1.0, 2.0, 3.0, 4.0, 0.0, 1.0, 0.0, 0.0 };
+        const am = try mlx.newData(u_mix[0..].ptr, &.{ 2, 2, 2 }, .float32);
+        defer _ = mlx.mlx_array_free(am);
+        const bm = try mlx.newData(v_mix[0..].ptr, &.{ 2, 2, 2 }, .float32);
+        defer _ = mlx.mlx_array_free(bm);
+        try testing.expect(!try dsv41_model.convergedRows(am, bm, 0.5, s));
+
+        // Zero-norm and NaN rows MUST never trigger early exit.
+        const z_row = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+        const az = try mlx.newData(z_row[0..].ptr, &.{ 1, 2, 2 }, .float32);
+        defer _ = mlx.mlx_array_free(az);
+        try testing.expect(!try dsv41_model.convergedRows(az, az, 0.01, s));
+
+        const nan_row = [_]f32{ std.math.nan(f32), 1.0, 2.0, 3.0 };
+        const an = try mlx.newData(nan_row[0..].ptr, &.{ 1, 2, 2 }, .float32);
+        defer _ = mlx.mlx_array_free(an);
+        try testing.expect(!try dsv41_model.convergedRows(an, an, 0.01, s));
+    }
+
+    // 2. End-to-end T=3 parity: threshold=0 (off) vs threshold=1.01 (runs gate, never triggers) -> bit-exact logits.
+    var tiny_cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_ee_parity", &tiny_cfg, .{});
+    defer gpa.free(exp_dir);
+
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3, .cd_omega = 0.25, .cd_ref = .first }, false, true);
+    defer srv.deinit();
+    const m = srv.model();
+    m.serves_rows = true;
+
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const prompt = [_]u32{ 2, 6, 10, 14, 18, 22 };
+    const steps = [_]u32{ 26, 30, 34 };
+
+    const runSolo = struct {
+        fn go(mdl: *dsv41_model.Model, alloc: std.mem.Allocator, pr: []const u32, st: []const u32, thr: f32) ![]f32 {
+            dsv41_model.resetState(mdl);
+            mdl.loop.?.early_exit_cos = thr;
+            mdl.loop.?.resetEarlyExitStats();
+            const ap = mdl.arm(.prefill);
+            const lp_a = try dsv41_model.extend(mdl, pr, .last);
+            ap.end();
+            _ = mlx.mlx_array_free(lp_a);
+            const as = mdl.arm(.step);
+            defer as.end();
+            var last: []f32 = &.{};
+            for (st) |tok| {
+                if (last.len > 0) alloc.free(last);
+                const lg = try dsv41_model.extend(mdl, &.{tok}, .last);
+                defer _ = mlx.mlx_array_free(lg);
+                last = try alloc.dupe(f32, try evalSlice(lg));
+            }
+            return last;
+        }
+    }.go;
+
+    const ref_off = try runSolo(m, gpa, &prompt, &steps, 0.0);
+    defer gpa.free(ref_off);
+    try testing.expectEqual(@as(u64, 0), m.loop.?.earlyExitSummary().eligible);
+    try testing.expectEqual(@as(u64, 0), m.loop.?.earlyExitSummary().exited);
+
+    const got_never = try runSolo(m, gpa, &prompt, &steps, 1.01);
+    defer gpa.free(got_never);
+    try testing.expectEqualSlices(f32, ref_off, got_never);
+    // Prefill (len=6 <= 32) + 3 decode steps = 4 eligible steps, 0 exits.
+    try testing.expectEqual(@as(u64, 4), m.loop.?.earlyExitSummary().eligible);
+    try testing.expectEqual(@as(u64, 0), m.loop.?.earlyExitSummary().exited);
+}
+
+test "dsv41 loop early-exit: always-exit KV ring sync, full T=3 follow-up, DSpark rollback/truncate, and prefix-cache parity (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+
+    var tiny_cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_ee_kv", &tiny_cfg, .{ .zero_entry = true });
+    defer gpa.free(exp_dir);
+
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3 }, true, true);
+    defer srv.deinit();
+    const m = srv.model();
+    m.serves_rows = true;
+
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const cs: usize = m.loop.?.meta.core_start;
+    const core_len: usize = m.loop.?.meta.coreLen();
+    const pass2_visit = dsv41_model.visitOf(m, 2, cs);
+
+    // 1. Prefill with early exit OFF so passes 0, 1, 2 all populate prefill slots [0..6).
+    const prompt = [_]u32{ 3, 7, 11, 15, 19, 23 };
+    m.loop.?.early_exit_cos = 0.0;
+    {
+        const ap = m.arm(.prefill);
+        const lg = try dsv41_model.extend(m, &prompt, .last);
+        ap.end();
+        _ = mlx.mlx_array_free(lg);
+    }
+
+    // 2. Decode 4 steps with early_exit_cos = 0.01 (always exits at q=1) and prove pass 2 is skipped.
+    m.loop.?.early_exit_cos = 0.01;
+    m.loop.?.resetEarlyExitStats();
+    var visits: std.ArrayList(usize) = .empty;
+    defer visits.deinit(gpa);
+    m.visits_built = &visits;
+    defer m.visits_built = null;
+
+    const ee_toks = [_]u32{ 27, 31, 35, 39 };
+    {
+        const as = m.arm(.step);
+        defer as.end();
+        for (ee_toks) |tok| {
+            visits.clearRetainingCapacity();
+            const lg = try dsv41_model.extend(m, &.{tok}, .last);
+            defer _ = mlx.mlx_array_free(lg);
+            const vals = try evalSlice(lg);
+            for (vals) |v| try testing.expect(std.math.isFinite(v));
+            for (visits.items) |v| try testing.expect(v != pass2_visit);
+        }
+    }
+    const ee_stats = m.loop.?.earlyExitSummary();
+    try testing.expectEqual(@as(u64, ee_toks.len), ee_stats.eligible);
+    try testing.expectEqual(@as(u64, ee_toks.len), ee_stats.exited);
+
+    // 3. Inspect pass-1 and pass-2 KV rings directly: every early-exited slot [6..10) MUST match bit-exact.
+    {
+        const st = (try dsv41_model.currentState(m)).?;
+        try testing.expectEqual(@as(usize, prompt.len + ee_toks.len), st.n);
+        try testing.expectEqual(2 * core_len, st.extra_rings.len);
+        const s_state = dsv41_model.stateStream(m);
+        for (0..core_len) |j| {
+            var sc = dsv41_scope.Scope.plain(gpa, s_state);
+            defer sc.deinit();
+            const r1 = try st.extra_rings[j].win.read(&sc, prompt.len, prompt.len + ee_toks.len);
+            const r2 = try st.extra_rings[core_len + j].win.read(&sc, prompt.len, prompt.len + ee_toks.len);
+            const f1 = try sc.astype(r1, .float32);
+            const f2 = try sc.astype(r2, .float32);
+            const s1 = try evalSlice(f1);
+            const s2 = try evalSlice(f2);
+            try testing.expectEqualSlices(f32, s1, s2);
+            for (s2) |v| try testing.expect(std.math.isFinite(v));
+        }
+    }
+
+    // 4. Follow up with a non-exiting full T=3 step (threshold=1.01): pass 2 MUST run cleanly and read synced KV.
+    m.loop.?.early_exit_cos = 1.01;
+    visits.clearRetainingCapacity();
+    {
+        const as = m.arm(.step);
+        defer as.end();
+        const lg = try dsv41_model.extend(m, &.{43}, .last);
+        defer _ = mlx.mlx_array_free(lg);
+        const vals = try evalSlice(lg);
+        for (vals) |v| try testing.expect(std.math.isFinite(v));
+        var saw_pass2 = false;
+        for (visits.items) |v| if (v == pass2_visit) {
+            saw_pass2 = true;
+        };
+        try testing.expect(saw_pass2);
+    }
+
+    // 5. Prefix-cache capture & restore after mixed early-exit + full T=3 steps is bit-exact.
+    const st_n_ckpt = (try dsv41_model.currentState(m)).?.n;
+    var ckpt = try dsv41_prefix.capture(gpa, m, st_n_ckpt);
+    defer ckpt.deinit(gpa);
+    m.loop.?.early_exit_cos = 0.01;
+    const after_ref = blk: {
+        const as = m.arm(.step);
+        defer as.end();
+        const lg = try dsv41_model.extend(m, &.{47}, .last);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try gpa.dupe(f32, try evalSlice(lg));
+    };
+    defer gpa.free(after_ref);
+
+    const all_ids = [_]u32{ 3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43 };
+    dsv41_model.resetState(m);
+    try dsv41_prefix.restore(m, &ckpt, &all_ids);
+    {
+        const as = m.arm(.step);
+        defer as.end();
+        const lg = try dsv41_model.extend(m, &.{47}, .last);
+        defer _ = mlx.mlx_array_free(lg);
+        try testing.expectEqualSlices(f32, after_ref, try evalSlice(lg));
+    }
+
+    // 6. DSpark verify partial accept (finishVerify) and abort (abortVerifyReq) under early exit stay 100% consistent.
+    m.loop.?.early_exit_cos = 0.0;
+    var req: dsv41_model.Request = .{};
+    defer req.deinit();
+    {
+        const sc_req = try dsv41_model.enterForward(m, &req);
+        defer sc_req.endForward();
+        const ap = m.arm(.prefill);
+        const lp_a = try dsv41_model.extend(m, &prompt, .last);
+        ap.end();
+        _ = mlx.mlx_array_free(lp_a);
+    }
+    const base_next = blk: {
+        var req_ref: dsv41_model.Request = .{};
+        defer req_ref.deinit();
+        const sc_req = try dsv41_model.enterForward(m, &req_ref);
+        defer sc_req.endForward();
+        const ap = m.arm(.prefill);
+        const lp_a = try dsv41_model.extend(m, &prompt, .last);
+        ap.end();
+        _ = mlx.mlx_array_free(lp_a);
+        m.loop.?.early_exit_cos = 1.01; // full T=3 check reads pass-2 ring!
+        const as = m.arm(.step);
+        defer as.end();
+        const lg = try dsv41_model.extend(m, &.{51}, .last);
+        defer _ = mlx.mlx_array_free(lg);
+        break :blk try gpa.dupe(f32, try evalSlice(lg));
+    };
+    defer gpa.free(base_next);
+
+    // Run early-exiting grouped verify (3 draft tokens), then abortVerifyReq -> full T=3 step MUST match base_next bit-exact!
+    const ver_toks = [_]u32{ 51, 55, 59 };
+    m.loop.?.early_exit_cos = 0.01;
+    try dsv41_forward.beginVerifyReq(m, &req, ver_toks.len);
+    {
+        const a_r = m.arm(.rows);
+        defer a_r.end();
+        const vlg = try dsv41_forward.extendRows(m, &.{.{ .request = &req, .ids = &ver_toks }});
+        defer _ = mlx.mlx_array_free(vlg);
+        _ = try evalSlice(vlg);
+    }
+    dsv41_forward.abortVerifyReq(m, &req);
+    try testing.expectEqual(@as(usize, prompt.len), req.position());
+    m.loop.?.early_exit_cos = 1.01;
+    {
+        const sc_req = try dsv41_model.enterForward(m, &req);
+        defer sc_req.endForward();
+        const as = m.arm(.step);
+        defer as.end();
+        const lg = try dsv41_model.extend(m, &.{51}, .last);
+        defer _ = mlx.mlx_array_free(lg);
+        try testing.expectEqualSlices(f32, base_next, try evalSlice(lg));
+    }
+
+    // Run early-exiting verify (3 tokens), partially accept 1 (keep=2), then run full T=3 step cleanly.
+    m.loop.?.early_exit_cos = 0.01;
+    {
+        const sc_req = try dsv41_model.enterForward(m, &req);
+        defer sc_req.endForward();
+        const vlg = try dsv41_forward.verify(m, &.{ 63, 67, 71 });
+        defer _ = mlx.mlx_array_free(vlg);
+        _ = try evalSlice(vlg);
+        try dsv41_forward.finishVerify(m, 1);
+        try testing.expectEqual(@as(usize, prompt.len + 1 + 2), req.position());
+        m.loop.?.early_exit_cos = 1.01;
+        const as = m.arm(.step);
+        defer as.end();
+        const follow = try dsv41_model.extend(m, &.{75}, .last);
+        defer _ = mlx.mlx_array_free(follow);
+        for (try evalSlice(follow)) |v| try testing.expect(std.math.isFinite(v));
+    }
+}
+
+test "dsv41 loop early-exit: unanimous L=4 solo & joined exit + LoopCD (.first and .prev) match T=2 oracle bit-exact (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+
+    var tiny_cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_ee_oracle", &tiny_cfg, .{ .zero_entry = true });
+    defer gpa.free(exp_dir);
+
+    for ([_]dsv41_loop.CdRef{ .first, .prev }) |cd_ref| {
+        var srv_t2 = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.35, .cd_ref = cd_ref }, false, true);
+        defer srv_t2.deinit();
+        var srv_t3 = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3, .cd_omega = 0.35, .cd_ref = cd_ref }, false, true);
+        defer srv_t3.deinit();
+
+        const m2 = srv_t2.model();
+        const m3 = srv_t3.model();
+        m2.serves_rows = true;
+        m3.serves_rows = true;
+
+        const own2 = dsv41_model.ownBegin(m2);
+        defer dsv41_model.ownEnd(m2, own2);
+        const lent2 = dsv41_model.lendOwn(m2);
+        defer lent2.end();
+
+        const own3 = dsv41_model.ownBegin(m3);
+        defer dsv41_model.ownEnd(m3, own3);
+        const lent3 = dsv41_model.lendOwn(m3);
+        defer lent3.end();
+
+        // 1. Solo L=4 unanimous early exit on T=3 == T=2 oracle BIT-EXACT (both .first and .prev LoopCD).
+        // Both prompt and batch4 exit at q=1 on T=3 so coda layer 7's KV ring matches T=2 bit-for-bit.
+        const prompt = [_]u32{ 4, 8, 12, 16 };
+        const batch4 = [_]u32{ 20, 24, 28, 32 };
+        m3.loop.?.early_exit_cos = 0.01;
+        m3.loop.?.resetEarlyExitStats();
+        {
+            const a2 = m2.arm(.prefill);
+            const l2 = try dsv41_model.extend(m2, &prompt, .last);
+            a2.end();
+            _ = mlx.mlx_array_free(l2);
+
+            const a3 = m3.arm(.prefill);
+            const l3 = try dsv41_model.extend(m3, &prompt, .last);
+            a3.end();
+            _ = mlx.mlx_array_free(l3);
+        }
+        try testing.expectEqual(@as(u64, 1), m3.loop.?.earlyExitSummary().exited);
+        {
+            const a2 = m2.arm(.verify);
+            defer a2.end();
+            const l2 = try dsv41_model.extend(m2, &batch4, .all);
+            defer _ = mlx.mlx_array_free(l2);
+            const ref = try gpa.dupe(f32, try evalSlice(l2));
+            defer gpa.free(ref);
+
+            const a3 = m3.arm(.verify);
+            defer a3.end();
+            const l3 = try dsv41_model.extend(m3, &batch4, .all);
+            defer _ = mlx.mlx_array_free(l3);
+            try testing.expectEqualSlices(f32, ref, try evalSlice(l3));
+            try testing.expectEqual(@as(u64, 2), m3.loop.?.earlyExitSummary().exited);
+        }
+
+        // 2. Joined L=4 (4 concurrent requests, mixed thinking_mask: [true, false, true, false])
+        //    unanimous early exit on T=3 == T=2 oracle BIT-EXACT + all 4 requests' pass-2 KV rings synced.
+        var reqs2: [4]dsv41_model.Request = @splat(.{});
+        defer for (&reqs2) |*r| r.deinit();
+        var reqs3: [4]dsv41_model.Request = @splat(.{});
+        defer for (&reqs3) |*r| r.deinit();
+
+        const init_toks = [_][2]u32{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 }, .{ 7, 8 } };
+        m3.loop.?.early_exit_cos = 0.01;
+        for (0..4) |ri| {
+            {
+                const sc2 = try dsv41_model.enterForward(m2, &reqs2[ri]);
+                defer sc2.endForward();
+                const a2 = m2.arm(.prefill);
+                const l2 = try dsv41_model.extend(m2, &init_toks[ri], .last);
+                a2.end();
+                _ = mlx.mlx_array_free(l2);
+            }
+            {
+                const sc3 = try dsv41_model.enterForward(m3, &reqs3[ri]);
+                defer sc3.endForward();
+                const a3 = m3.arm(.prefill);
+                const l3 = try dsv41_model.extend(m3, &init_toks[ri], .last);
+                a3.end();
+                _ = mlx.mlx_array_free(l3);
+            }
+        }
+
+        const step_ids = [_][1]u32{ .{11}, .{13}, .{17}, .{19} };
+        const masks = [_]bool{ true, false, true, false };
+        var segs2: [4]dsv41_forward.Seg = undefined;
+        var segs3: [4]dsv41_forward.Seg = undefined;
+        for (0..4) |ri| {
+            segs2[ri] = .{ .request = &reqs2[ri], .ids = &step_ids[ri], .loop_cd = masks[ri] };
+            segs3[ri] = .{ .request = &reqs3[ri], .ids = &step_ids[ri], .loop_cd = masks[ri] };
+        }
+
+        m3.loop.?.early_exit_cos = 0.01;
+        m3.loop.?.resetEarlyExitStats();
+        const ref_joined = blk: {
+            const a2 = m2.arm(.rows);
+            defer a2.end();
+            const l2 = try dsv41_forward.extendRows(m2, &segs2);
+            defer _ = mlx.mlx_array_free(l2);
+            break :blk try gpa.dupe(f32, try evalSlice(l2));
+        };
+        defer gpa.free(ref_joined);
+
+        const got_joined = blk: {
+            const a3 = m3.arm(.rows);
+            defer a3.end();
+            const l3 = try dsv41_forward.extendRows(m3, &segs3);
+            defer _ = mlx.mlx_array_free(l3);
+            break :blk try gpa.dupe(f32, try evalSlice(l3));
+        };
+        defer gpa.free(got_joined);
+
+        try testing.expectEqualSlices(f32, ref_joined, got_joined);
+        try testing.expectEqual(@as(u64, 1), m3.loop.?.earlyExitSummary().exited);
+
+        // Verify every joined request's pass-2 ring synced slot 2 from pass-1 ring!
+        const core_len: usize = m3.loop.?.meta.coreLen();
+        const s_state = dsv41_model.stateStream(m3);
+        for (&reqs3) |*r| {
+            const st = &(r.state.?);
+            for (0..core_len) |j| {
+                var sc = dsv41_scope.Scope.plain(gpa, s_state);
+                defer sc.deinit();
+                const r1 = try st.extra_rings[j].win.read(&sc, 2, 3);
+                const r2 = try st.extra_rings[core_len + j].win.read(&sc, 2, 3);
+                try testing.expectEqualSlices(f32, try evalSlice(try sc.astype(r1, .float32)), try evalSlice(try sc.astype(r2, .float32)));
+            }
+        }
+    }
+}
+
+test "dsv41 loop early-exit: D97 sealed plans warm with 0 late pipelines, 0 PlanEscape, and distinct envelope key (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+
+    var tiny_cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_ee_plan", &tiny_cfg, .{ .zero_entry = true });
+    defer gpa.free(exp_dir);
+
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3, .cd_omega = 0.25, .cd_ref = .prev }, true, true);
+    defer srv.deinit();
+    const m = srv.model();
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 128);
+
+    // 1. Envelope key, archWarmMarker, and prefix-cache diskLayoutKey isolate early_exit_cos == 0 vs > 0.
+    const mk: @import("../pipeline_manifest.zig").Key = .{ .build = "0123456789abcdef".*, .scope = "fedcba9876543210".* };
+    m.loop.?.early_exit_cos = 0.0;
+    const key_off = dsv41_plan.envelopeKeyFor(mk, m, srv.xfm.expert_stream, reach, 24, 1, false, false, 0, false);
+    const wm_off = arch.archWarmMarker(mk.scope, &srv.config, m, srv.xfm.expert_stream, srv.xfm.arch_state.dsv41.stq_experts, 16);
+    const dk_off = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
+    defer gpa.free(dk_off);
+
+    m.loop.?.early_exit_cos = 0.985;
+    const wm_985 = arch.archWarmMarker(mk.scope, &srv.config, m, srv.xfm.expert_stream, srv.xfm.arch_state.dsv41.stq_experts, 16);
+    const dk_985 = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
+    defer gpa.free(dk_985);
+
+    m.loop.?.early_exit_cos = 0.01;
+    const key_on = dsv41_plan.envelopeKeyFor(mk, m, srv.xfm.expert_stream, reach, 24, 1, false, false, 0, false);
+    const wm_001 = arch.archWarmMarker(mk.scope, &srv.config, m, srv.xfm.expert_stream, srv.xfm.arch_state.dsv41.stq_experts, 16);
+    const dk_001 = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
+    defer gpa.free(dk_001);
+
+    try testing.expect(!std.mem.eql(u8, &key_off, &key_on));
+    // archWarmMarker separates off vs active, and shares across active thresholds (0.985 == 0.01).
+    try testing.expect(!std.mem.eql(u8, &wm_off, &wm_001));
+    try testing.expectEqualSlices(u8, &wm_985, &wm_001);
+    // Prefix-cache diskLayoutKey isolates off, 0.985, and 0.01 from one another.
+    try testing.expect(!std.mem.eql(u8, dk_off, dk_001));
+    try testing.expect(!std.mem.eql(u8, dk_985, dk_001));
+
+    // 2. Reference early-exiting decode before D97 plans.
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const prompt = [_]u32{ 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61, 65, 69 };
+    const step_ref = blk: {
+        try dsv41_model.reserveNew(m, reach);
+        const a_pre = m.arm(.prefill);
+        const lg_p = try dsv41_model.extendVision(m, &prompt, .last, dsv41_weights.SPAN, null);
+        a_pre.end();
+        _ = mlx.mlx_array_free(lg_p);
+        const a_step = m.arm(.step);
+        defer a_step.end();
+        const lg_s = try dsv41_model.extend(m, &.{7}, .last);
+        defer _ = mlx.mlx_array_free(lg_s);
+        break :blk try gpa.dupe(f32, try evalSlice(lg_s));
+    };
+    defer gpa.free(step_ref);
+    dsv41_model.resetState(m);
+
+    // 3. Record + build D97 arena + warm pipelines, then seal pool (.refuse) and execute early-exit decode & verify.
+    const plans = try dsv41_plan.record(m, gpa, reach, 24, 0);
+    m.plans = plans;
+    try dsv41_plan.makeArena(m, plans);
+    try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
+    try dsv41_warm.warmKernelsFor(m, .all);
+    // Warm reset early-exit counters so live telemetry starts clean.
+    try testing.expectEqual(@as(u64, 0), m.loop.?.earlyExitSummary().eligible);
+
+    const pool_was = core.poolGate();
+    const pipelines_sealed = core.pipelines;
+    try core.closePool(.refuse);
+    defer core.closePool(pool_was) catch {};
+
+    try dsv41_model.reserveNew(m, reach);
+    {
+        const wide_lg = try dsv41_plan.wide(m, &prompt, .last, null);
+        _ = mlx.mlx_array_free(wide_lg);
+    }
+    {
+        const step_lg = try dsv41_plan.run(m, &.{7}, .last, null);
+        defer _ = mlx.mlx_array_free(step_lg);
+        try testing.expectEqualSlices(f32, step_ref, try evalSlice(step_lg));
+    }
+    {
+        const ver_lg = try dsv41_plan.runVerify(m, &.{ 11, 13, 15 });
+        defer _ = mlx.mlx_array_free(ver_lg);
+        _ = try evalSlice(ver_lg);
+        try dsv41_plan.runFinishVerify(m, 1);
+    }
+    // 32-row convergence check under sealed pool (row_reduce_simple_sumfloat32 at rows >= 32) compiles 0 late pipelines!
+    {
+        var narrow = try m.plans.?.host.beginNarrow();
+        defer narrow.deinit();
+        const s = dsv41_model.stateStream(m);
+        const sh32 = [_]c_int{ @intCast(dsv41_loop.early_exit_max_rows), @intCast(m.cfg.hc_mult), @intCast(m.cfg.dim) };
+        var a32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a32);
+        try mlx.check(mlx.mlx_ones(&a32, &sh32, 3, m.act, s));
+        try testing.expect(try dsv41_model.convergedRows(a32, a32, 0.99, s));
+    }
+    // Zero late pipelines and zero PlanEscape!
+    try testing.expectEqual(pipelines_sealed, core.pipelines);
+    try testing.expect(m.loop.?.earlyExitSummary().exited >= 2);
+}

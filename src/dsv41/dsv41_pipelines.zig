@@ -7,6 +7,7 @@ const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const shared = @import("../arch/cooler_pipelines.zig");
+const dsv41_loop = @import("dsv41_loop.zig");
 
 const ModelConfig = model_mod.ModelConfig;
 
@@ -106,11 +107,13 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
     }
     for (recipe_env) |name| if (std.c.getenv(name)) |v| d.add(std.mem.span(name), std.mem.span(v));
     if (config.loop.spec.isRequested() or config.loop.active) {
+        const eff_depth: u32 = if (config.loop.active or config.loop.probed) config.loop.depth else (config.loop.spec.depth orelse 0);
         d.addInt("loop active", 1);
-        d.addInt("loop depth", if (config.loop.active or config.loop.probed) config.loop.depth else (config.loop.spec.depth orelse 0));
+        d.addInt("loop depth", eff_depth);
         d.addInt("loop trained passes", config.loop.trained_passes);
         d.addInt("loop cd armed", @intFromBool(config.loop.cd_omega != 0 or config.loop.spec.cd_omega != 0));
         if (config.loop.folded_rate_n != 0) d.addInt("loop folded rate n", config.loop.folded_rate_n);
+        if (eff_depth >= 3 and dsv41_loop.readEarlyExitCosEnv() == .active) d.addInt("loop early exit", 1);
         if (config.loop.spec.dir) |dir| d.add("loop dir", dir);
     }
     shared.addRecipeEnv(&d);

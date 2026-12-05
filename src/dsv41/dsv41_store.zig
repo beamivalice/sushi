@@ -290,6 +290,52 @@ pub const Ring = struct {
         try writeFixed(&arr, src, &.{ ci(self.cap), ci(self.width) }, s);
     }
 
+    /// Copies rows for positions `[p0, p0 + n)` from `src` into `self` (modulo each ring's capacity)
+    /// using in-place slice updates. Lands eagerly on Cooler so both `src` and `self` stay `sole`.
+    pub fn copyRowsFrom(self: *Ring, src: *const Ring, p0: usize, n: usize, s: S) !void {
+        if (n == 0 or self == src) return;
+        if (self.width != src.width) return error.Dsv41RingBounds;
+        const keep_n = @min(n, @min(self.cap, src.cap));
+        const first = p0 + n - keep_n;
+        var done: usize = 0;
+        while (done < keep_n) {
+            const src_slot = (first + done) % src.cap;
+            const dst_slot = (first + done) % self.cap;
+            const run = @min(keep_n - done, @min(src.cap - src_slot, self.cap - dst_slot));
+            var part = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(part);
+            try mlx.check(mlx.mlx_slice(
+                &part,
+                src.buf.array,
+                &[_]c_int{ ci(src_slot), 0 },
+                2,
+                &[_]c_int{ ci(src_slot + run), ci(src.width) },
+                2,
+                &[_]c_int{ 1, 1 },
+                2,
+                s,
+            ));
+            var src_rows = part;
+            var cast = mlx.mlx_array_new();
+            defer if (cast.ctx != null) {
+                _ = mlx.mlx_array_free(cast);
+            };
+            if (src.dt != self.dt) {
+                try mlx.check(mlx.mlx_astype(&cast, part, self.dt, s));
+                src_rows = cast;
+            }
+            const next = blk: {
+                var up = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(up);
+                break :blk try self.buf.write(&up, src_rows, &.{ ci(dst_slot), 0 }, &.{ ci(dst_slot + run), ci(self.width) }, s);
+            };
+            _ = mlx.mlx_array_free(self.buf.array);
+            self.buf = next;
+            try next.landed(s);
+            done += run;
+        }
+    }
+
     /// Rows for positions [lo, hi) in order; `hi - lo <= cap`.
     pub fn read(self: *const Ring, sc: *Scope, lo: usize, hi: usize) !A {
         if (lo > hi or hi - lo > self.cap) return error.Dsv41RingBounds;
@@ -1942,4 +1988,57 @@ test "dsv41 store: extra_rings init, swapPassRing, Verify rollback, Points snaps
     try testing.expectEqual(@as(usize, 3), st.n);
     st.reset();
     try testing.expectEqual(@as(usize, 0), st.n);
+}
+
+test "dsv41 store: Ring.copyRowsFrom copies contiguous and wrapped slots in place while keeping both rings sole" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    const cap: usize = 6;
+    const width: usize = 4;
+    var src = try Ring.init(cap, width, .float32, s);
+    defer src.deinit();
+    var dst = try Ring.init(cap, width, .float32, s);
+    defer dst.deinit();
+
+    var src_vals: [cap * width]f32 = undefined;
+    var dst_vals: [cap * width]f32 = undefined;
+    for (0..cap) |row| {
+        for (0..width) |col| {
+            src_vals[row * width + col] = @floatFromInt(100 + row * 10 + col);
+            dst_vals[row * width + col] = @floatFromInt(500 + row * 10 + col);
+        }
+    }
+    const src_a = try mlx.newData(src_vals[0..].ptr, &.{ ci(cap), ci(width) }, .float32);
+    defer _ = mlx.mlx_array_free(src_a);
+    const dst_a = try mlx.newData(dst_vals[0..].ptr, &.{ ci(cap), ci(width) }, .float32);
+    defer _ = mlx.mlx_array_free(dst_a);
+    try src.writeAll(src_a, s);
+    try dst.writeAll(dst_a, s);
+
+    // Copy 3 rows wrapping across boundary: positions 4, 5, 6 -> slots 4, 5, 0.
+    try dst.copyRowsFrom(&src, 4, 3, s);
+    try testing.expect(try mlx.engine.sole(src.buf.array));
+    try testing.expect(try mlx.engine.sole(dst.buf.array));
+
+    var got: [cap * width]f32 = undefined;
+    {
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+        const flat = try sc.reshape(dst.buf.array, &.{ci(cap * width)});
+        const sl = try sc_mod.hostF32(flat);
+        @memcpy(&got, sl);
+    }
+    for (0..cap) |row| {
+        const copied = (row == 0 or row == 4 or row == 5);
+        for (0..width) |col| {
+            const want: f32 = if (copied) src_vals[row * width + col] else dst_vals[row * width + col];
+            try testing.expectEqual(want, got[row * width + col]);
+        }
+    }
 }
