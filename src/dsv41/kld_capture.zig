@@ -1124,7 +1124,7 @@ pub fn runLoadedMode(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld
     var encoded: usize = 0;
     defer for (inputs[0..encoded]) |ids| a.free(ids);
     for (prompts.items, inputs) |p, *ids| {
-        ids.* = if (p.ids) |given| try a.dupe(u32, given) else try l.tok.encode(a, p.text);
+        ids.* = if (p.ids) |given| try a.dupe(u32, given) else try l.tok.encodeRequest(a, p.text);
         encoded += 1;
         if (ids.len == 0) return error.EmptyPrompt;
         for (ids.*) |id| if (id >= dc.vocab) return error.InvalidDsv41Prompt;
