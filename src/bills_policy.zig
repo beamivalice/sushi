@@ -916,12 +916,23 @@ pub fn affineInt8ScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u6
     return bytes;
 }
 
+pub threadlocal var pricing_ablation: bool = false;
+
+/// Admission hooks run synchronously for one slot. Restore the previous selection
+/// after sibling pricing or a nested inference tick.
+pub fn priceAblation(active: bool) bool {
+    const previous = pricing_ablation;
+    pricing_ablation = active;
+    return previous;
+}
+
 /// What a warm turn already holds. A RAM hot-cache restore hands the slot the entry's KV
 /// buffers without allocating another copy, so `available` is already net of them and
 /// billing them again refused a 786k warm turn whose own entry was resident. KV only: the
 /// QSA history is privatised on restore. Credited only while the prefix fits the destination
 /// capacity (a grow allocates a fresh buffer beside the protected entry).
 pub const WarmPrefix = struct {
+    ablated: bool = false,
     /// Prompt rows the hot cache restored. 0 = cold.
     matched_tokens: u64 = 0,
     /// Tokens of capacity the restored buffers hold (`KVCache.residentCapacityTokens`). The

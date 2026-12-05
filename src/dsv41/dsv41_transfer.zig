@@ -9,7 +9,7 @@ const model = @import("dsv41_model.zig");
 const prefix = @import("dsv41_prefix.zig");
 const snapshot = @import("dsv41_snapshot.zig");
 const store = @import("dsv41_store.zig");
-const ablation = @import("dsv41_ablation.zig");
+const ablation = @import("../ablation.zig");
 const meta = @import("dsv41_transfer_meta.zig");
 const Allocator = std.mem.Allocator;
 

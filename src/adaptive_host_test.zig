@@ -3,6 +3,7 @@ test {
     _ = @import("dsv41/dsv41_transfer_meta.zig");
     _ = @import("dsv41/dsv41_ablation_test.zig");
     _ = @import("adaptive_config.zig");
+    _ = @import("dsv41/dsv41_tp_row.zig");
 }
 
 test "Sushi peer snapshot round trip preserves model, tokens and KV rows and rejects corruption" {

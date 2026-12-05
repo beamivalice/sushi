@@ -31,6 +31,7 @@ comptime {
 }
 
 test {
+    _ = @import("adaptive_serving.zig");
     _ = @import("anthropic.zig");
     _ = @import("bench.zig");
     _ = @import("byte_budget.zig");

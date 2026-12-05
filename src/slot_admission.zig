@@ -839,6 +839,9 @@ pub fn memoryAdmitFilter(sch: *Scheduler, admit_idx: []const usize, admitted_out
         const cfg = s.model.config orelse continue;
         // A model with no handle is not loaded, except where a test's own bill hook stands in for the load.
         if (s.model.handle == null and numbers_fn == null) continue;
+        const policy = @import("bills_policy.zig");
+        const pricing = policy.priceAblation(@import("arch/adaptive.zig").requestAblated(&s.request));
+        defer policy.pricing_ablation = pricing;
         domains[i] = cfg.static_ledger;
         if (cfg.static_ledger != null) {
             var protect: EntryIdSet = .{};

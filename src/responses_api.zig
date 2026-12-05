@@ -4684,6 +4684,7 @@ fn wsSendEnvelope(allocator: std.mem.Allocator, ws_conn: *WsConnT, envelope: htt
 /// How a WebSocket turn gets its model, as its HTTP twin does: `hold` routes and holds the turn's `model`, or sends
 /// the turn's refusal and gives null; `release` ends the hold when the turn ends.
 pub const TurnModels = struct {
+    controller: ?*@import("internal_mode.zig").InternalModeController = null,
     hold: *const fn (std.mem.Allocator, *Conn, []const u8) anyerror!?*LoadedModel,
     release: *const fn (*LoadedModel) void,
 };
@@ -4845,6 +4846,11 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
 
         bridge.reset();
         const model_id = turn_req.text("model") orelse "";
+        if (models.controller) |ctl| if (!ctl.enter()) {
+            try wsSendErrorTurn(allocator, ws_conn, 503, "unavailable", "Generation admission is closed");
+            continue;
+        };
+        defer if (models.controller) |ctl| ctl.leave();
         const lm = (try models.hold(allocator, stream, model_id)) orelse continue;
         defer models.release(lm);
         var kept: ?*responses_mod.StoredResponse = null;

@@ -3276,3 +3276,19 @@ test "ChunkDecoder rejects bare LF in Transfer-Encoding: chunked (RFC 9112 §7.1
         try t.expectEqual(std.meta.Tag(ReadOutcome).refused, std.meta.activeTag(out));
     }
 }
+
+test "import reader enforces its reserved length independently of the general request limit" {
+    var wire: TestWire = undefined;
+    try wire.init();
+    defer wire.deinit();
+    var buf: [MAX_HEAD_BYTES]u8 = undefined;
+    const header = "POST /v1/cache/import HTTP/1.1\r\nContent-Length: 4\r\n\r\n";
+    @memcpy(buf[0..header.len], header);
+    @memcpy(buf[header.len..][0..4], "snap");
+    const req: RequestHead = .{ .buf = &buf, .header_end = header.len, .total_read = header.len + 4 };
+    try std.testing.expect(try readBodyWithinLimit(std.testing.allocator, &wire.conn, req, 50, header.len + 3) == .refused);
+    const ok = try readBodyWithinLimit(std.testing.allocator, &wire.conn, req, 50, header.len + 4);
+    try std.testing.expect(ok == .request);
+    defer std.testing.allocator.free(ok.request.buf);
+    try std.testing.expectEqualStrings("snap", ok.request.buf[ok.request.header_end..ok.request.end]);
+}

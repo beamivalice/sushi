@@ -269,3 +269,14 @@ Read by `scripts/` and `tests/` (shell and Python), not by the engine. Engine va
 | `SUSHI_QSA_NAX_PRECISION` | `qsa_nax_precision.py` | verbose mode of the Python precision harness; not read by the engine |
 | `QWEN4_REF_DTYPE`, `QWEN4_TEACHER_FIXTURE`, `MIMO_V2_REF`, `MIMO_V2_FIXTURE_DEBUG`, `HF_HUB_OFFLINE`, `PYTHONPATH`, `KLD_JSON`, `QWEN_PREPROCESS_FIXTURE`-family (`QWEN_PREPROCESS_MIN_PIXELS`, `_MAX_PIXELS`, `_DOWNSCALE_*`) | `tests/dump_*_fixtures.py`, parity scripts | oracle dumpers and preprocessing parity inputs |
 | `MLX_SRC`, `MLX_SHA`, `MLXC_SRC`, `MLXC_SHA`, `MLXC_PATCH`, `MLX_DEPLOYMENT_TARGET`, `MLX_STAGE`, `ZIG`, `ZIG_VERSION`, `GH_REPO` | `scripts/build-mlx.sh`, `fetch-zig.sh`, `release.sh` | pinned build inputs and release plumbing |
+
+### Adaptive serving credentials
+
+An explicit CLI path takes precedence over its environment fallback.
+
+| Variable | Corresponding flag |
+| --- | --- |
+| `SUSHI_INTERNAL_KEY_FILE` | `--internal-key-file` |
+| `SUSHI_CACHE_TRANSFER_KEY_FILE` | `--cache-transfer-key-file` |
+| `SUSHI_ABLATION_PROFILES_DIR` | `--ablation-profiles-dir` |
+| `SUSHI_ABLATION_KEY_FILE` | `--ablation-key-file` |

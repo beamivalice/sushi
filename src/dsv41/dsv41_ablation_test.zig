@@ -1,6 +1,6 @@
 //! Host tier (no Metal): profile loading, key file, request resolution, header, cache key, TP step word and projection oracle.
 const std = @import("std");
-const abl = @import("dsv41_ablation.zig");
+const abl = @import("../ablation.zig");
 const rpc = @import("../tp/rpc.zig");
 
 const testing = std.testing;

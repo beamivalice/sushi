@@ -2729,3 +2729,68 @@ test "dsv41 snapshotBackoff preserves TP1 default backoff and uses completion_ba
     try testing.expectEqual(@as(?usize, 3), dsv41_arch.snapshotBackoff(tok_999.lookup(), &chat_prompt));
     try testing.expectEqual(@as(?usize, 3), dsv41_arch.snapshotBackoffWith(tok_999.lookup(), &chat_prompt, true));
 }
+
+test "Sushi transfer capture and attach install the parked Cooler KV and release staging bytes (DSV41_TINY)" {
+    const transfer = @import("../cache_transfer.zig");
+    const migration = @import("dsv41_transfer.zig");
+    const fixture = try dsv41_model_test.fixtureDir();
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const entered = mlx.engine.enter(s);
+    defer entered.end();
+    const m = try dsv41_model_test.tinyModel(fixture, .{ .on_engine = true, .dspark = false }, s);
+    defer m.deinit();
+    var trunk: trunk_mod.Trunk = undefined;
+    trunk.arch_state = .{};
+    trunk.arch_state.dsv41.model = m;
+    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = m.cfg, .max_position_embeddings = 128, .config_sha256 = @splat(2), .cache_identity = .{ .pack_identity = @splat(2), .settings_key = @splat(4) } };
+    var lm: @import("../model_registry.zig").LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.handle = @import("../arch/handle.zig").fixtureHandle(&trunk);
+    lm.prefix_cache = pc.HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+    defer lm.prefix_cache.?.deinit();
+    const ids = [_]u32{ 1, 2, 1 };
+    const logits = try dsv41_model.extend(m, &ids, .last);
+    defer _ = mlx.mlx_array_free(logits);
+    const live = &dsv41_prefix.records(&lm.prefix_cache.?)[0];
+    try live.keepRestoredFromState(testing.allocator, m, ids.len, null);
+    try live.publish(testing.allocator, m, &ids, false, 0, null);
+    std.crypto.hash.sha2.Sha256.hash("source", &live.session_tag, .{});
+    const Counter = struct {
+        fn acquire(ctx: *anyopaque, n: u64) !void {
+            const held: *u64 = @ptrCast(@alignCast(ctx));
+            held.* += n;
+        }
+        fn release(ctx: *anyopaque, n: u64) void {
+            const held: *u64 = @ptrCast(@alignCast(ctx));
+            held.* -= n;
+        }
+    };
+    var held: u64 = 0;
+    const budget: transfer.Budget = .{ .ctx = &held, .acquire = Counter.acquire, .relinquish = Counter.release };
+    {
+        const snap = try migration.capture(&lm, testing.allocator, "source", budget);
+        defer snap.lease.release();
+        defer testing.allocator.free(snap.payload);
+        defer testing.allocator.free(snap.ids);
+        const wire = try transfer.encode(testing.allocator, snap.identity, snap.ids, snap.payload);
+        defer testing.allocator.free(wire);
+        const view = try transfer.decode(wire, cfg.cache_identity.?);
+        live.clear(testing.allocator);
+        dsv41_model.resetState(m);
+        try migration.attach(&lm, "destination", view, budget, null);
+        try testing.expectEqual(ids.len, m.dec_state.?.n);
+        try testing.expectEqualSlices(u32, &ids, live.tokens);
+        const point = (try live.pick(m, &.{ 1, 2, 1, 3 }, false, 4)) orelse return error.ImportedPrefixMiss;
+        try testing.expectEqual(ids.len, live.points.items[point].pos);
+        const again = try migration.capture(&lm, testing.allocator, "destination", budget);
+        defer again.lease.release();
+        defer testing.allocator.free(again.payload);
+        defer testing.allocator.free(again.ids);
+        try testing.expectEqualSlices(u8, snap.payload, again.payload);
+    }
+    try testing.expectEqual(@as(u64, 0), held);
+}

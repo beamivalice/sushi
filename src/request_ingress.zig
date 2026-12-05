@@ -782,3 +782,46 @@ test "request_ingress.admitAndArm enforces empty-prompt, context overflow, max_t
         try testing.expectEqual(@as(u32, 1), armed.effective_max_tokens);
     }
 }
+
+test "ablation ingress refuses unsupported routes before model execution" {
+    for ([_][]const u8{ "/v1/responses", "/v1/messages", "/api/chat", "/api/generate", "/v1beta/models/m:generateContent" }) |route| {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        const is_anthropic = std.mem.eql(u8, route, "/v1/messages");
+        runAdmitTestConn(is_anthropic, &wire);
+        try testing.expect(try parseBodyObject(testing.allocator, &wire.conn, "{\"ablation\":null}", route, is_anthropic) == null);
+        var buf: [2048]u8 = undefined;
+        const raw = wire.read(&buf);
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 "));
+        try testing.expect(std.mem.indexOf(u8, raw, unsupported_ablation) != null);
+    }
+}
+
+test "ablation ingress emits the selected profile on SSE and JSON, including zero strength" {
+    if (comptime !@hasField(@import("arch/registry.zig").Tag, "dsv41")) return error.SkipZigTest;
+    const abl = @import("ablation.zig");
+    var profiles = [_]abl.Profile{.{ .name = "axis", .direction = &.{ 0, 1 }, .hash = 42 }};
+    var reg: abl.Registry = .{ .arena = .init(testing.allocator), .profiles = &profiles, .key_digest = undefined };
+    defer reg.arena.deinit();
+    std.crypto.hash.sha2.Sha256.hash("secret", &reg.key_digest, .{});
+    const config: @import("model.zig").ModelConfig = .{ .model_type = "deepseek_v41", .hidden_size = 2, .config_sha256 = @splat(0) };
+    for ([_]bool{ false, true }) |sse| for ([_][]const u8{ "0.000", "0.500" }) |strength| {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        wire.conn.ablation_profiles = &reg;
+        wire.conn.ablation_key = "secret";
+        var json: [128]u8 = undefined;
+        const body = try std.fmt.bufPrint(&json, "{{\"ablation\":{{\"profile\":\"axis\",\"strength\":{s}}}}}", .{strength});
+        const doc = (try parseBodyObject(testing.allocator, &wire.conn, body, if (sse) "/v1/chat/completions" else "/v1/completions", false)).?;
+        defer doc.deinit();
+        try testing.expect(try resolveAblation(testing.allocator, &wire.conn, doc.object.get("ablation"), &config));
+        try testing.expectEqual(strength[2] != '0', wire.conn.ablation != null);
+        if (sse) try http_conn.sendSseHeaders(&wire.conn, "chat", "") else try http_conn.sendResponse(&wire.conn, "200 OK", "application/json", "{}");
+        var buf: [2048]u8 = undefined;
+        var header: [96]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&header, "X-Ablation: profile=axis; strength={s}; hash=000000000000002a\r\n", .{strength});
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire.read(&buf), expected));
+    };
+}

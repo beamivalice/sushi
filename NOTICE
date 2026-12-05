@@ -13,7 +13,7 @@ The source comments at each site name their upstream too.
 MIT-licensed tree construction
 ================================================================================
 
-The directional ablation in src/dsv41/dsv41_ablation.zig follows mlx-serve PR
+The directional ablation in src/ablation.zig and src/dsv41/dsv41_projection.zig follows mlx-serve PR
 #1224. The cache-transfer handlers in src/cache_transfer.zig and src/cache_rdma.zig
 and the verbs transport in src/tp/ibv_shim.c follow mlx-serve. The internal mode
 controller in src/internal_mode.zig follows mlx-serve revision f3940738.

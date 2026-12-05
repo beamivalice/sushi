@@ -1136,8 +1136,10 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     if (m.trace) |t| try t.put("ffn_{d}", .{li}, y);
     if (w_mod.width_probe) |t| try t.put("ffn_{d}", .{li}, y);
     if (project) {
-        const x2 = try w_mod.hcExpand(sc, m.fused, x1, y, sf.post, sf.comb);
-        return .{ .x = sc.out(try projection.expanded(sc, x1, x2, sf.comb, active)), .pre = sc.out(sf.pre) };
+        var sub = sc.child();
+        defer sub.deinit();
+        const x2 = try w_mod.hcExpand(&sub, m.fused, x1, y, sf.post, sf.comb);
+        return .{ .x = sub.out(try projection.expanded(&sub, x1, x2, sf.comb, active)), .pre = sc.out(sf.pre) };
     }
     if (defer_expand and !folded) {
         return .{
@@ -1661,9 +1663,10 @@ pub const Pass = struct {
 pub const VisionRows = struct { rows: A, offset: usize };
 
 /// The residual streams before layer 0 (the embedding in every hyper-connection copy) and the first pre-mix weights.
-pub fn startStreams(sc: *Scope, m: *const Model, emb: A, L: usize) !struct { A, A } {
+pub fn startStreams(sc: *Scope, m: *const Model, emb: A, L: usize, active: ?@import("../ablation.zig").Active) !struct { A, A } {
     const c = &m.cfg;
-    const x = sc.out(try sc.contiguous(try sc.broadcast(try sc.expand(emb, 1), &.{ ci(L), ci(c.hc_mult), ci(c.dim) })));
+    const token_rows = if (active) |a| try projection.project(sc, emb, a) else emb;
+    const x = sc.out(try sc.contiguous(try sc.broadcast(try sc.expand(token_rows, 1), &.{ ci(L), ci(c.hc_mult), ci(c.dim) })));
     errdefer _ = mlx.mlx_array_free(x);
     const first = try sc.op2(mlx.mlx_equal, try sc.arange(0, c.hc_mult), try sc.i(0));
     return .{ x, sc.out(try sc.broadcast(try sc.astype(first, .float32), &.{ ci(L), ci(c.hc_mult) })) };
@@ -1730,7 +1733,7 @@ pub fn beginPassWith(m: *Model, st: *State, ids: []const u32, p0: usize, span: u
         const picked = try sc.astype(try sc.take(try sc.reshape(vr.rows, &.{ -1, ci(c.dim) }), try sc.ints(take, &.{ci(L)}), 0), m.act);
         emb = try sc.where(try sc.expand(is_img, -1), picked, emb);
     }
-    const x, const cpre = try startStreams(&sc, m, emb, L);
+    const x, const cpre = try startStreams(&sc, m, emb, L, st.ablation);
     errdefer _ = mlx.mlx_array_free(x);
     errdefer _ = mlx.mlx_array_free(cpre);
     // A decode-width pass builds layer 0 on these lazily: the embedding is a few microseconds of GPU work.

@@ -356,3 +356,68 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
     };
     try t.expect(m.layers.ptr == &layers and fixture.active == null);
 }
+
+test "adaptive embedding writes match the projection oracle before hc broadcast" {
+    const mlx = @import("../mlx.zig");
+    const model = @import("dsv41_model.zig");
+    const abl = @import("../ablation.zig");
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const host = mlx.engine.enter(mlx.engine.stream());
+    defer host.end();
+    var sc = @import("dsv41_scope.zig").Scope.plain(std.testing.allocator, mlx.engine.stream());
+    defer sc.deinit();
+    var m: model.Model = undefined;
+    m.cfg = try @import("dsv41_config.zig").releaseStqForTest();
+    m.cfg.dim = 2;
+    m.cfg.hc_mult = 2;
+    const input = [4]f32{ 3, -2, 1, 4 };
+    const emb = try sc.floats(&input, &.{ 2, 2 });
+    const direction = [2]f32{ 0.6, 0.8 };
+    const active: abl.Active = .{ .direction = &direction, .strength = 0.75, .profile_idx = 0, .hash = 3 };
+    for ([_]?abl.Active{ null, active }) |selected| {
+        var expected = input;
+        if (selected) |a| abl.projectRows(&expected, 2, a.direction, a.strength);
+        const stream, const pre = try model.startStreams(&sc, &m, emb, 2, selected);
+        defer _ = mlx.mlx_array_free(stream);
+        defer _ = mlx.mlx_array_free(pre);
+        try mlx.check(mlx.mlx_array_eval(stream));
+        const got = mlx.mlx_array_data_float32(stream) orelse return error.Unreadable;
+        for (0..2) |row| for (0..2) |copy| for (0..2) |col|
+            try std.testing.expectApproxEqAbs(expected[row * 2 + col], got[(row * 2 + copy) * 2 + col], 1e-5);
+    }
+}
+
+test "mixed joined ablation projects only the selected row and preserves comb transport" {
+    const mlx = @import("../mlx.zig");
+    const proj = @import("dsv41_projection.zig");
+    const abl = @import("../ablation.zig");
+    const scopes = @import("dsv41_scope.zig");
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const host = mlx.engine.enter(mlx.engine.stream());
+    defer host.end();
+    var sc = scopes.Scope.plain(std.testing.allocator, mlx.engine.stream());
+    defer sc.deinit();
+    const a: abl.Active = .{ .direction = &.{ 0.6, 0.8 }, .strength = 0.5, .hash = 7, .profile_idx = 0 };
+    const saved = proj.spans;
+    proj.spans = &.{ .{ .active = null, .rows = 1 }, .{ .active = a, .rows = 1 } };
+    defer proj.spans = saved;
+    const values = [4]f32{ 1, 2, 3, 4 };
+    var expected = values;
+    abl.project(expected[2..], a.direction, a.strength);
+    const rows = try proj.write(&sc, try sc.floats(&values, &.{ 2, 2 }), null);
+    for (expected, try scopes.hostF32(rows)) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-5);
+    const x = [8]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const y = [8]f32{ 3, 0, 0, 2, -1, 2, 4, 5 };
+    const comb = [8]f32{ 1, 0, 0, 1, 0.25, 0.75, 0.5, 0.5 };
+    var expanded = y;
+    abl.projectExpanded(expanded[4..], x[4..], comb[4..], 1, 2, 2, a.direction, a.strength);
+    const shape = &[_]c_int{ 2, 2, 2 };
+    const out = try proj.expanded(&sc, try sc.floats(&x, shape), try sc.floats(&y, shape), try sc.floats(&comb, shape), null);
+    for (expanded, try scopes.hostF32(out)) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-5);
+}

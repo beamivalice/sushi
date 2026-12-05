@@ -789,7 +789,8 @@ fn handleTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn
     defer lease.release();
     if (importing) {
         if (!std.mem.eql(u8, req.method, "POST")) return sendTransfer(a, stream, try transfer.failure(a, error.MethodNotAllowed));
-        if ((req.session_key orelse "").len == 0 or req.deadline_ms == 0) return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
+        const session = req.session_key orelse return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
+        if (session.len == 0 or req.deadline_ms == 0) return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
         const frame = http_head.framing(head.head()) catch return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
         limit = switch (frame) {
             .length => |n| n,
@@ -899,7 +900,7 @@ pub fn handleConnection(
     };
 
     const model_admin = if (route) |r| is_post and (r.id == .load_model or r.id == .unload_model) else false;
-    const needs_model = model_admin or http_routes.isTextGenRoute(wire_method, path) or
+    const needs_model = model_admin or (http_routes.isTextGenRoute(wire_method, path) and !(route != null and route.?.id == .responses and is_get)) or
         (route != null and (route.?.id == .tokenize or route.?.id == .detokenize));
     const ctl = if (adaptive.current) |rt| if (rt.controller.key != null and needs_model) &rt.controller else null else null;
     if (ctl) |c| if (!c.enter()) {
@@ -1108,7 +1109,7 @@ pub fn handleConnection(
             // routing/loading so a plain GET can never trigger `ensureLoaded` or evict models.
             if (is_get) {
                 if (ws_mod.isUpgrade(headers)) {
-                    try responses_api.handleResponsesWebSocket(allocator, stream, headers, .{ .hold = &holdTurnModel, .release = &releaseTurnModel });
+                    try responses_api.handleResponsesWebSocket(allocator, stream, headers, .{ .hold = &holdTurnModel, .release = &releaseTurnModel, .controller = if (adaptive.current) |rt| if (rt.controller.key != null) &rt.controller else null else null });
                     return;
                 }
                 log.debug("GET  /v1/responses -> 426 (missing Upgrade: websocket)\n", .{});
@@ -1190,10 +1191,8 @@ pub fn handleConnection(
     } else null;
     const target_model_id = if (gemini_route) |gr| gr.model else (body_model_id orelse query_model_id orelse "");
     const requested_model_id = (try routeModel(allocator, stream, registry, target_model_id)) orelse return;
-    if (needs_model) if (adaptive.current) |rt| if (rt.serving_group.load(.acquire)) |bound| {
-        if ((registry.resolveEntry(requested_model_id) catch null) != bound)
-            return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "The tensor parallel group serves a different model", 503);
-    };
+    if (needs_model) if (adaptive.current) |rt| if (!rt.servesModel(requested_model_id))
+        return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "The tensor parallel group serves a different model", 503);
     // A text-gen route aimed at a KNOWN non-text model is refused before the load it would cost; the post-load
     // `text_gen_reject` below stays the authoritative crash barrier.
     if (is_text_gen and try refuseNonTextModel(allocator, stream, registry, requested_model_id)) return;
@@ -1355,6 +1354,10 @@ fn holdTurnModel(allocator: std.mem.Allocator, stream: *http_conn.Conn, model_id
     const registry = server_state.global_registry orelse return error.ServerNotReady;
     const scheduler = server_state.global_scheduler orelse return error.ServerNotReady;
     const id = (try routeModel(allocator, stream, registry, model_id)) orelse return null;
+    if (adaptive.current) |rt| if (!rt.servesModel(id)) {
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "The tensor parallel group serves a different model", 503);
+        return null;
+    };
     if (try refuseNonTextModel(allocator, stream, registry, id)) return null;
     const lm = (try holdModel(allocator, stream, scheduler, id, false)) orelse return null;
     if (textGenRejectReason(textGenTargetOf(lm))) |reason| {
@@ -2373,4 +2376,34 @@ test "M-17: spawnConnection caps concurrent connection threads and rejects exces
     try t.expect(std.mem.startsWith(u8, reply, "HTTP/1.1 503 Service Unavailable\r\n"));
     try t.expect(std.mem.indexOf(u8, reply, "Retry-After: 1\r\n") != null);
     try t.expect(std.mem.indexOf(u8, reply, "too many concurrent connections") != null);
+}
+
+test "cache import authenticates and admits the declared bytes before reading the body" {
+    const t = std.testing;
+    var sch = scheduler_mod.Scheduler.initForTest(t.io, t.allocator);
+    sch.registry = try ModelRegistry.init(t.allocator, t.io, null, 1, 0, null);
+    defer sch.registry.deinit();
+    sch.in_flight = 0;
+    sch.queue_mu = .init;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("transfer", &digest, .{});
+    var rt: adaptive.Runtime = undefined;
+    rt.init(&sch, .{ .transfer_key = try transfer.TransferKey.init(digest, null, null) });
+    defer rt.manager.deinit(t.io);
+    const saved = adaptive.current;
+    adaptive.current = &rt;
+    defer adaptive.current = saved;
+    for ([_]bool{ false, true }) |authenticated| {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        _ = std.posix.system.shutdown(wire.peer, std.posix.SHUT.WR);
+        var buf: [http_conn.MAX_HEAD_BYTES]u8 = undefined;
+        const header = try std.fmt.bufPrint(&buf, "POST /v1/cache/import HTTP/1.1\r\nAuthorization: Bearer {s}\r\nX-Session-Key: test\r\nContent-Length: 67108864\r\n\r\n", .{if (authenticated) @as([]const u8, "transfer") else "invalid"});
+        try handleTransfer(t.allocator, &wire.conn, .{ .buf = &buf, .header_end = header.len, .total_read = header.len }, "/v1/cache/import");
+        var reply: [1024]u8 = undefined;
+        const response = wire.read(&reply);
+        try t.expect(std.mem.startsWith(u8, response, if (authenticated) @as([]const u8, "HTTP/1.1 409") else "HTTP/1.1 401"));
+        if (authenticated) try t.expect(std.mem.indexOf(u8, response, "identity_pending") != null);
+    }
 }

@@ -44,6 +44,11 @@ pub const Runtime = struct {
         self.controller.cache_rdma = config.transfer_key != null and self.manager.isAvailable();
     }
 
+    pub fn servesModel(self: *Runtime, id: []const u8) bool {
+        const bound = self.serving_group.load(.acquire) orelse return true;
+        return (self.scheduler.registry.resolveEntry(id) catch null) == bound;
+    }
+
     pub fn holdDefault(self: *Runtime) !*Loaded {
         const reg = self.scheduler.registry;
         reg.mutex.lockUncancelable(self.scheduler.io);
@@ -275,10 +280,13 @@ fn headroom(ctx: *anyopaque, bytes: u64) !void {
 }
 
 fn reserve(ctx: *anyopaque, bytes: u64) !void {
-    const rt = cast(ctx);
+    try reserveChecked(cast(ctx), bytes, headroom);
+}
+
+fn reserveChecked(rt: *Runtime, bytes: u64, check: *const fn (*anyopaque, u64) anyerror!void) !void {
     rt.budget_lock.lockUncancelable(rt.scheduler.io);
     defer rt.budget_lock.unlock(rt.scheduler.io);
-    try headroom(ctx, bytes);
+    try check(rt, bytes);
     _ = policy.transfer_bytes.fetchAdd(bytes, .acq_rel);
 }
 
@@ -343,4 +351,62 @@ fn importSession(ctx: *anyopaque, session: []const u8, view: transfer.Decoded, m
     var w = work(rt, rt.scheduler.allocator, session, ms);
     w.input = view;
     try w.dispatch();
+}
+
+test "detachedWork counts scheduler slots that outlive an HTTP handler" {
+    var rt: Runtime = undefined;
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    rt.init(&sch, .{});
+    defer rt.manager.deinit(std.testing.io);
+    rt.controller.in_flight = 1;
+    sch.in_flight = 3;
+    try std.testing.expectEqual(@as(u32, 2), detachedWork(&rt));
+    rt.controller.in_flight = 0;
+    try std.testing.expectEqual(@as(u32, 3), detachedWork(&rt));
+    rt.controller.in_flight = 4;
+    try std.testing.expectEqual(@as(u32, 0), detachedWork(&rt));
+}
+
+test "serving group admits its bound model by id or default alias and rejects a cold model" {
+    const t = std.testing;
+    var sch = Scheduler.initForTest(t.io, t.allocator);
+    sch.registry = try @import("model_registry.zig").ModelRegistry.init(t.allocator, t.io, null, 1, 0, null);
+    defer sch.registry.deinit();
+    var resident: Loaded = undefined;
+    try sch.registry.entries.put("bound", &resident);
+    defer _ = sch.registry.entries.remove("bound");
+    sch.registry.default_id = "bound";
+    var rt: Runtime = undefined;
+    rt.init(&sch, .{});
+    defer rt.manager.deinit(t.io);
+    try t.expect(rt.servesModel("other"));
+    rt.serving_group.store(&resident, .release);
+    try t.expect(rt.servesModel("sushi"));
+    try t.expect(rt.servesModel("bound"));
+    try t.expect(!rt.servesModel("other"));
+}
+
+test "transfer staging lease reduces admission room until release and a refusal leaves the bill intact" {
+    const t = std.testing;
+    const Check = struct {
+        fn fit(_: *anyopaque, bytes: u64) !void {
+            if (bytes > 4096) return error.NoHeadroom;
+        }
+    };
+    var sch = Scheduler.initForTest(t.io, t.allocator);
+    var rt: Runtime = undefined;
+    rt.init(&sch, .{});
+    defer rt.manager.deinit(t.io);
+    const start = policy.transfer_bytes.load(.acquire);
+    const model_config: @import("model.zig").ModelConfig = .{};
+    const available = policy.admissionAvailableFor(&model_config, 1 << 30, 0, 0);
+    try reserveChecked(&rt, 1024, Check.fit);
+    {
+        defer relinquish(&rt, 1024);
+        try t.expectEqual(start + 1024, policy.transfer_bytes.load(.acquire));
+        try t.expectEqual(available - 1024, policy.admissionAvailableFor(&model_config, 1 << 30, 0, 0));
+        try t.expectError(error.NoHeadroom, reserveChecked(&rt, 4097, Check.fit));
+        try t.expectEqual(start + 1024, policy.transfer_bytes.load(.acquire));
+    }
+    try t.expectEqual(start, policy.transfer_bytes.load(.acquire));
 }

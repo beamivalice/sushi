@@ -364,6 +364,7 @@ fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
         .enable_thinking = slot.enable_thinking,
         .enable_drafter = slot.enable_drafter,
         .dflash = slot.dflash,
+        .ablated = @import("arch/adaptive.zig").requestAblated(&slot.request),
         .enable_mtp = slot.enable_mtp,
         .return_progress = slot.return_progress,
         .mtp = slot.mtp,

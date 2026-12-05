@@ -674,3 +674,11 @@ test "rpc: R3W-14 StreamState.leadWith keeps self.seq intact when send_fn fails 
     try t.expectError(error.SushiTpPayloadTooLarge, leader.leadWith(.{ .op = @backingInt(Op.end) }, huge_slice, Wire.send));
     try t.expectEqual(@as(u32, 1), leader.seq);
 }
+
+test "v1 peers cannot join a group using six-word adaptive forward rows" {
+    const current = Handshake.init(0, 2, @splat(0));
+    var legacy = current;
+    legacy.protocol_version = 1;
+    legacy.rank = 1;
+    try @import("std").testing.expectError(error.SushiTpVersionMismatch, current.verifyCluster(&(current.encode() ++ legacy.encode())));
+}

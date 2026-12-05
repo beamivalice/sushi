@@ -606,7 +606,7 @@ pub fn extendLazy(m: *Model, id: A, host: *[1]u32) !A {
     {
         var sc = m.scope();
         defer sc.deinit();
-        pass.x, pass.cpre = try dsv41_model.startStreams(&sc, m, try m.embed.rows(&sc, try sc.reshape(id, &.{1}), m.act), 1);
+        pass.x, pass.cpre = try dsv41_model.startStreams(&sc, m, try m.embed.rows(&sc, try sc.reshape(id, &.{1}), m.act), 1, st.ablation);
     }
     try dsv41_model.adoptInitialPassFixed(m, &pass);
     try dsv41_model.passLayer(m, &pass, 0);

@@ -1147,3 +1147,11 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
   an explicit overflow error past the cap) so large tool calls and replies are never silently dropped at 64 KiB.
 - Every failure is a short tool-result string; results are data, never executed. A DuckDuckGo bot check (HTTP 202,
   `anomaly-modal`) reads as "search unavailable", never as zero results.
+
+### Adaptive Cooler endpoints
+
+The router reads `server_version`, `pack_identity`, `settings_key` and `cache_transfer` from `GET /props` before moving a session between Sushi peers. Use the same `X-Session-Key` on generation and import. HTTP import accepts a length-framed `SUSHICACHE01` binary body at `POST /v1/cache/import`. Export accepts a JSON object with `session_key` at `POST /v1/cache/export`. Transfer uses its own bearer key. The RDMA routes under `/v1/cache/rdma/` support info, offer, accept, pull, offer cleanup and quiesce.
+
+With the internal bearer key, poll `GET /v1/internal/mode` or `/v1/internal/health`. The router uses POST for `drain`, `form`, `tp4`, `join`, `tp1` and `abort` under that prefix. Generation receives HTTP 503 while admission is closed. Disabled transfer and internal endpoints return 404.
+
+Chat and text completions accept `"ablation":{"profile":"cand-l17-p2","strength":0.5}` and require `X-Ablation-Key` when selecting a profile. Successful streaming and JSON responses report the profile, strength and hash in `X-Ablation`. Strength zero shares plain KV state. Responses, Anthropic and Ollama requests with an ablation field return 400.

@@ -44,6 +44,14 @@ pub fn served(c: *const Config) ablation.Served {
     return .{ .hidden = c.hidden_size, .config_sha256 = if (supports and c.config_sha256 != null) std.fmt.bytesToHex(c.config_sha256.?, .lower) else null };
 }
 
+pub fn requestAblated(request: anytype) bool {
+    const req = if (request.*) |*r| r else return false;
+    if (comptime @hasField(@TypeOf(req.*), "member")) switch (req.member) {
+        inline else => |*r| if (comptime @hasField(@TypeOf(r.*), "ablation")) return r.ablation != null,
+    };
+    return false;
+}
+
 pub fn stamp(req: anytype, active: ?ablation.Active, session: [32]u8) void {
     if (comptime @hasField(@TypeOf(req.*), "member")) switch (req.member) {
         inline else => |*r| if (comptime @hasField(@TypeOf(r.*), "ablation")) {

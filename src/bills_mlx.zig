@@ -1124,7 +1124,9 @@ pub fn requestHeldBytes(
     chunk: u64,
     warm: bills_policy.WarmPrefix,
 ) u64 {
-    if (bills_policy.archHook("requestBill", u64, config, .{ seq, max_tokens, kv_bits, chunk, warm })) |bill| return bill;
+    var request = warm;
+    request.ablated = warm.ablated or bills_policy.pricing_ablation;
+    if (bills_policy.archHook("requestBill", u64, config, .{ seq, max_tokens, kv_bits, chunk, request })) |bill| return bill;
     return requestPhasesFor(config, seq, max_tokens, kv_bits, chunk, warm).peak();
 }
 

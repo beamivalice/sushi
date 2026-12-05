@@ -579,6 +579,63 @@ fn loopCdFor(ctx: *const ForwardCtx, req: ?*dsv41_model.Request) bool {
     return dsv41_loop.cdApplies(if (req) |r| r.thinking else false, req != null);
 }
 
+// Plain plans have a resident arena. An ablated pass uses an eager pool
+// alongside it, including on followers and on loads without an expert stream.
+const ProjectionBudget = struct {
+    const core = @import("../tensor/core.zig");
+    const bill = @import("dsv41_bill.zig");
+    previous: ?core.Uncapped = null,
+
+    fn begin(bytes: u64) !ProjectionBudget {
+        const guard: ProjectionBudget = .{ .previous = core.uncapped() };
+        errdefer guard.end();
+        try core.budget(bytes);
+        return guard;
+    }
+
+    fn end(self: ProjectionBudget) void {
+        if (self.previous) |was| {
+            if (was.limit == null) {
+                core.trim();
+                _ = core.uncapped();
+            } else core.capped(was);
+        }
+    }
+
+    fn one(m: *const dsv41_model.Model, req: ?*dsv41_model.Request, width: usize) !ProjectionBudget {
+        const r = req orelse return .{};
+        if (!m.onEngine() or r.ablation == null) return .{};
+        const n = if (r.state) |*st| st.n else 0;
+        return begin(bill.forwardCapOnWith(&m.cfg, true, @max(width, dsv41_borrow.verify_rows), n +| width, true));
+    }
+
+    fn group(m: *const dsv41_model.Model, reqs: []const *dsv41_model.Request, widths: []const u32) !ProjectionBudget {
+        if (!m.onEngine()) return .{};
+        var rows: [16]u64 = undefined;
+        var ends: [16]u64 = undefined;
+        if (reqs.len > rows.len or reqs.len != widths.len) return error.Dsv41RowsWidth;
+        var active = false;
+        for (reqs, widths, 0..) |r, w, i| {
+            active = active or r.ablation != null;
+            rows[i] = w;
+            ends[i] = (if (r.state) |*st| st.n else @as(usize, 0)) +| w;
+        }
+        if (!active) return .{};
+        return begin(bill.joinedGroupsCapOnWith(&m.cfg, true, rows[0..reqs.len], ends[0..reqs.len], true));
+    }
+
+    fn segments(m: *const dsv41_model.Model, segs: []const dsv41_forward.Seg) !ProjectionBudget {
+        var reqs: [16]*dsv41_model.Request = undefined;
+        var widths: [16]u32 = undefined;
+        if (segs.len > reqs.len) return error.Dsv41RowsWidth;
+        for (segs, 0..) |seg, i| {
+            reqs[i] = seg.request;
+            widths[i] = @intCast(seg.ids.len);
+        }
+        return group(m, reqs[0..segs.len], widths[0..segs.len]);
+    }
+};
+
 /// A forward over one request's state, which `cache.step` mirrors. Logits are the last row. A slot's forward runs its
 /// request's state; a context without one (a load's warm, the CLI) runs the state lent around it, else the model's own.
 pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *dsv41_model.Model) !mlx.mlx_array {
@@ -621,6 +678,8 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
         };
         return forwardDsv41Host(self, ctx, m, host, is_fresh);
     }
+    const budget: ProjectionBudget = if (self.config.static_ledger == null and self.expert_stream != null) .{} else try ProjectionBudget.one(m, req_opt, n);
+    defer budget.end();
     const prev_want_lp = m.want_logprobs;
     const prev_greedy = m.greedy_head;
     const prev_use_sup = m.use_suppress;
@@ -701,6 +760,8 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
 fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host: []const u32, reset_needed: bool) !mlx.mlx_array {
     const st = try dsv41_model.ensureState(m);
     const n = host.len;
+    const budget = try ProjectionBudget.one(m, m.bound, n);
+    defer budget.end();
     if (ctx.cache.end_tokens > 0) {
         const goal = @max(ctx.cache.end_tokens, st.n + n);
         if (st.reach < goal) try dsv41_model.reserveNew(m, goal);
@@ -809,6 +870,8 @@ pub fn forwardRowsDeferred(self: *Trunk, segs: []const dsv41_forward.Seg) !mlx.m
 /// `forwardRows` into caller-provided per-request `[1, vocab]` views on the static arena (zero pool asks).
 pub fn forwardRowsViews(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head: bool, out_views: []mlx.mlx_array) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoModel;
+    const budget = try ProjectionBudget.segments(m, segs);
+    defer budget.end();
     if (!m.serves_rows) return error.Dsv41RowsStreamed;
     if (tp.isLost()) return error.TpLost;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
@@ -833,6 +896,8 @@ pub fn forwardRowsViews(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head
 
 fn forwardRowsWith(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head: bool) !mlx.mlx_array {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoModel;
+    const budget: ProjectionBudget = if (self.config.static_ledger == null and self.expert_stream != null and m.plans == null) .{} else try ProjectionBudget.segments(m, segs);
+    defer budget.end();
     if (!m.serves_rows) return error.Dsv41RowsStreamed;
     if (tp.isLost()) return error.TpLost;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
@@ -881,6 +946,8 @@ fn forwardRowsWith(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head: boo
 /// `planned`: on the load's narrow plans (`dsv41_plan.groupPlanned`), else in the caller's wide phase.
 pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, out_drafts: []dsv41_forward.Draft, planned: bool) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
+    const budget = try ProjectionBudget.group(m, reqs, widths);
+    defer budget.end();
     if (tp.isLost()) return error.TpLost;
     const local = if (m.adaptive_tp and tp.isLead() and tp.size > 1) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
     defer if (local) |scope_local| scope_local.end();
@@ -950,6 +1017,11 @@ pub fn dsv41DropGroupVerify(self: *Trunk, ctx: *ForwardCtx) void {
 /// Cuts back all grouped verify requests to `accepteds[i] + 1` rows and commits their kept main rows in ONE joined pass.
 pub fn dsv41FinishGroupVerify(self: *Trunk, reqs: []const *dsv41_model.Request, accepteds: []const usize, planned: bool) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
+    var widths: [16]u32 = undefined;
+    if (accepteds.len > widths.len) return error.Dsv41RowsWidth;
+    for (accepteds, 0..) |accepted, i| widths[i] = std.math.cast(u32, accepted +| 1) orelse return error.Dsv41RowsWidth;
+    const budget = try ProjectionBudget.group(m, reqs, widths[0..accepteds.len]);
+    defer budget.end();
     if (tp.isLost()) return error.TpLost;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         try leadFinishGroup(m.gpa, reqs, accepteds, planned);
@@ -971,6 +1043,8 @@ pub fn dsv41DraftImpl(self: *Trunk, ctx: *ForwardCtx, t1: u32) !dsv41_forward.Dr
 pub fn dsv41DraftMeasured(self: *Trunk, ctx: *ForwardCtx, t1: u32, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !dsv41_forward.Draft {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     const req = dsv41_state.requestOf(ctx);
+    const budget = try ProjectionBudget.one(m, req, limit orelse m.cfg.dspark.block);
+    defer budget.end();
     const scope = try dsv41_model.enterForward(m, req);
     defer scope.endForward();
     if (tp.isLost()) return error.TpLost;
@@ -996,6 +1070,8 @@ pub fn dsv41DraftMeasured(self: *Trunk, ctx: *ForwardCtx, t1: u32, limit: ?u32, 
 pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.mlx_array {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     const req = dsv41_state.requestOf(ctx);
+    const budget: ProjectionBudget = if (self.config.static_ledger == null and self.expert_stream != null and m.plans == null) .{} else try ProjectionBudget.one(m, req, ids.len);
+    defer budget.end();
     const scope = try dsv41_model.enterForward(m, req);
     defer scope.endForward();
     if (m.loop) |lp| lp.cd_on = loopCdFor(ctx, req);
@@ -1041,6 +1117,8 @@ pub fn verdictStream(self: *Trunk, s: mlx.mlx_stream) mlx.mlx_stream {
 pub fn dsv41FinishImpl(self: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     const req = dsv41_state.requestOf(ctx);
+    const budget = try ProjectionBudget.one(m, req, accepted +| 1);
+    defer budget.end();
     const scope = try dsv41_model.enterForward(m, req);
     defer scope.endForward();
     if (tp.isLost()) return error.TpLost;
@@ -1099,7 +1177,7 @@ fn leadRestoreState(m: *dsv41_model.Model, req: ?*dsv41_model.Request, st: *cons
     try tp.bcastBytes(bytes);
 }
 
-const ablation = @import("dsv41_ablation.zig");
+const ablation = @import("../ablation.zig");
 
 fn activeFromStep(m: *const dsv41_model.Model, flags: u32, bits: u32, idx: u32) !?ablation.Active {
     if (flags & @import("../tp/rpc.zig").Header.flag_ablate == 0) return null;
@@ -1179,9 +1257,11 @@ fn leadForward(
     }, body);
 }
 
+const Row = @import("dsv41_tp_row.zig");
+
 fn leadForwardRows(gpa: std.mem.Allocator, segs: []const dsv41_forward.Seg, lazy_head: bool, views_mode: bool) !void {
     var total_words: usize = 3;
-    for (segs) |sg| total_words += 6 + sg.ids.len;
+    for (segs) |sg| total_words += Row.header_words + sg.ids.len;
     const body = try gpa.alloc(u32, total_words);
     defer gpa.free(body);
     body[0] = @intCast(segs.len);
@@ -1191,15 +1271,7 @@ fn leadForwardRows(gpa: std.mem.Allocator, segs: []const dsv41_forward.Seg, lazy
     for (segs) |sg| {
         sg.request.tp_led = true;
         const rid: u64 = @intFromPtr(sg.request);
-        body[at] = @truncate(rid);
-        body[at + 1] = @truncate(rid >> 32);
-        body[at + 2] = @intCast(sg.ids.len);
-        const step = ablation.tpStepPayload(sg.request.ablation);
-        body[at + 3] = step.flags;
-        body[at + 4] = step.strength_bits;
-        body[at + 5] = step.profile_idx;
-        @memcpy(body[at + 6 ..][0..sg.ids.len], sg.ids);
-        at += 6 + sg.ids.len;
+        at += Row.encode(body[at..], rid, sg.ids, sg.request.ablation);
     }
     try tp.lead(.forward_rows, .{ .rows = @intCast(segs.len) }, body);
 }
@@ -1469,15 +1541,13 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 var segs_buf: [16]dsv41_forward.Seg = undefined;
                 var at: usize = 3;
                 for (0..count) |i| {
-                    if (payload.len - at < 6) return error.Dsv41InvalidTpPayload;
-                    const rid: u64 = @as(u64, payload[at]) | (@as(u64, payload[at + 1]) << 32);
-                    const n_ids: usize = payload[at + 2];
-                    if (payload.len - at - 6 < n_ids) return error.Dsv41InvalidTpPayload;
-                    const req = (try resolveFollowerReq(gpa, m, &req_map, rid)) orelse return error.Dsv41NoRequest;
-                    req.ablation = try activeFromStep(m, payload[at + 3], payload[at + 4], payload[at + 5]);
-                    segs_buf[i] = .{ .request = req, .ids = payload[at + 6 ..][0..n_ids] };
-                    at += 6 + n_ids;
+                    const row = try Row.decode(payload[at..]);
+                    const req = (try resolveFollowerReq(gpa, m, &req_map, row.rid)) orelse return error.Dsv41NoRequest;
+                    req.ablation = try activeFromStep(m, row.step.flags, row.step.strength_bits, row.step.profile_idx);
+                    segs_buf[i] = .{ .request = req, .ids = row.ids };
+                    at += Row.header_words + row.ids.len;
                 }
+                if (at != payload.len) return error.Dsv41InvalidTpPayload;
                 if (views_mode) {
                     var views: [16]mlx.mlx_array = undefined;
                     try forwardRowsViews(self, segs_buf[0..count], lazy_head, views[0..count]);

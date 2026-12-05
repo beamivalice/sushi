@@ -66,3 +66,38 @@ test "startup handles an unreadable key independently for each service" {
     try t.expectEqual(null, opts.transfer_key);
     try t.expectEqual(null, opts.profiles);
 }
+
+test "startup rejects shared serving and internal credentials at the file boundary" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const secret = "0123456789abcdef0123456789abcdef";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "key", .data = secret });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const filename = try std.fmt.allocPrintSentinel(t.allocator, "{s}/key", .{root}, 0);
+    defer t.allocator.free(filename);
+    try t.expectEqual(@as(c_int, 0), std.c.chmod(filename, 0o600));
+    const options: Paths = .{ .internal_key_file = filename, .cache_transfer_key_file = filename };
+    var shared = Config.load(t.allocator, t.io, options, null);
+    defer shared.deinit();
+    try t.expect(shared.internal != null);
+    try t.expect(shared.transfer_key == null);
+    var serving = Config.load(t.allocator, t.io, options, secret);
+    defer serving.deinit();
+    try t.expect(serving.internal == null);
+    try t.expect(serving.transfer_key == null);
+
+    const transfer_secret = "independent-cache-transfer-secret-32bytes";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "cache", .data = transfer_secret });
+    const cache_path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/cache", .{root}, 0);
+    defer t.allocator.free(cache_path);
+    try t.expectEqual(@as(c_int, 0), std.c.chmod(cache_path, 0o600));
+    const separate: Paths = .{ .internal_key_file = filename, .cache_transfer_key_file = cache_path };
+    var overlap = Config.load(t.allocator, t.io, separate, transfer_secret);
+    defer overlap.deinit();
+    try t.expect(overlap.internal != null and overlap.transfer_key == null);
+    var independent = Config.load(t.allocator, t.io, separate, "third-secret");
+    defer independent.deinit();
+    try t.expect(independent.internal != null and independent.transfer_key != null);
+}

@@ -6,6 +6,10 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## v1.9.1-dev1 — Post-1.9.0 Hotfixes & Qwen4 Updates (2026-12-04)
 
+### Sushi Cooler
+
+- Added adaptive TP1/TP2/TP4 serving for DeepSeek-V4.1, authenticated Sushi-to-Sushi text KV transfer over HTTP or RDMA, and request-scoped directional ablation.
+
 ### Bug Fixes
 - Fixed `--memory-budget-gb` filling routed experts before reserving `--max-concurrent` slots (#418, #421 — thanks @nikolay-bratanov).
 - Fixed `sushibar` covering the clock on macOS 27 multi-display setups by falling back to `NSStatusItem` (#419, #426 — thanks @nikolay-bratanov).

@@ -95,7 +95,7 @@ pub fn liveVariant(m: State) bool {
 }
 
 fn variantMatches(live: *const Live, m: *const model.Model) bool {
-    const key = @import("dsv41_ablation.zig").ablationCacheKey;
+    const key = @import("../ablation.zig").ablationCacheKey;
     return std.mem.eql(u8, &key(live.ablation), &key(m.lookup_ablation));
 }
 
@@ -517,7 +517,7 @@ pub const LivePoint = struct { pos: usize, slots: []store.Slot, disk_id: ?u64 = 
 /// while the model runs the state it was recorded for (`store.State.id`).
 pub const Live = struct {
     session_tag: [32]u8 = @splat(0),
-    ablation: ?@import("dsv41_ablation.zig").Active = null,
+    ablation: ?@import("../ablation.zig").Active = null,
     points: std.ArrayList(LivePoint) = .empty,
     tokens: []u32 = &.{},
     has_tools: bool = false,
@@ -1902,4 +1902,38 @@ test "dsv41 prefix: captureStateToCheckpoint and restoreStateFromCheckpoint pres
     try testing.expectEqualSlices(f32, &.{ 9.25, 10.25, 11.25, 12.25 }, &(try readFirst4(st.layers[0].pend_kv, s)));
     try testing.expectEqualSlices(f32, &.{ 13.75, 14.75, 15.75, 16.75 }, &(try readFirst4(st.layers[0].pend_gate, s)));
     try testing.expectEqualSlices(f32, &.{ 50.0, 51.0, 52.0, 53.0 }, &(try readFirst4(st.extra_rings[0].win.buf.array, s)));
+}
+
+test "live prefix lookup isolates profile strengths while plain and zero share" {
+    const t = std.testing;
+    var m: model.Model = undefined;
+    m.lookup_ablation = null;
+    var live: Live = .{};
+    m.bound = null;
+    m.serves_rows = false;
+    m.own_lent = false;
+    var state: store.State = undefined;
+    state.n = 3;
+    state.id = 99;
+    m.dec_state = state;
+    var tokens = [_]u32{ 1, 2, 3 };
+    var points = [_]LivePoint{.{ .pos = 3, .slots = &.{} }};
+    live.tokens = &tokens;
+    live.ready = true;
+    live.state_id = state.id;
+    live.points = .{ .items = &points, .capacity = 1 };
+    var cache: KVCache = undefined;
+    const prompt = &[_]u32{ 1, 2, 3, 4 };
+    try t.expectEqual(@as(usize, 3), Adapter.matchLive(&live, &m, &cache, prompt, false, 4).?.pos);
+    try t.expect(!liveVariant(&m));
+    try t.expect(variantMatches(&live, &m));
+    const active: @import("../ablation.zig").Active = .{ .direction = &.{ 1, 0 }, .profile_idx = 0, .hash = 9, .strength = 1 };
+    m.lookup_ablation = active;
+    try t.expect(liveVariant(&m));
+    try t.expect(!variantMatches(&live, &m));
+    try t.expect(Adapter.matchLive(&live, &m, &cache, prompt, false, 4) == null);
+    live.ablation = active;
+    try t.expect(variantMatches(&live, &m));
+    live.ablation.?.strength = 0.5;
+    try t.expect(!variantMatches(&live, &m));
 }

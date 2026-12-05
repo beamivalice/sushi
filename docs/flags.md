@@ -279,3 +279,15 @@ What would decide each.
 Every flag the parsers accept is in `--help` (the subcommand's for `kld`, `update`, `launch`), except `update --relaunch`, which the updater passes to itself to restart the server and which is internal on purpose (a comment in `update.zig` says so). `kld` keeps its value flags in one table (`kld.value_flags`) that a unit test checks against its usage text; `main.zig` parses with an if-chain, so its help is checked by reading, not by a test.
 
 A bad value for a numeric launch flag (`--port` outside 1..65535, `--temp` below 0, `--top-p` outside (0, 1], `--max-tokens` below 1 included), an unknown `--log-level`, an `--api-key` that is empty or an `--api-key-env` naming an unset or empty variable (a key that would leave the server open), `--mtp` together with `--no-mtp`, `--max-concurrent` below 1, `--prefill-decode-share` outside 0..0.9, and `--tool` outside `sushi run` or `--stream` without `--prompt` exit with an error naming the flag and the value, before any model loads. A value-taking flag never takes the next `--flag` as its value: it reports the flag as missing its value. A subcommand's parse failure is a sentence from `cli_error.describe`, never a raw Zig error name. Every error that ends a command prints a line: `describe` has a sentence for every error (never null), so a site that returns an error without logging first still exits with one, at the price of a short repeat after a logged refusal. `sushi pull`, `sushi list` (`--hf-cache` only), `sushi run`, `sushi launch` and `sushi repack` print their usage on `--help`/`-h` and reject extra arguments.
+
+### Adaptive DeepSeek-V4.1 serving
+
+| Flag | Effect |
+| --- | --- |
+| `--adaptive-tp` | Prewarm TP1, TP2 and TP4 views on a DeepSeek-V4.1 load so the router can form and release groups. Disabled by default. |
+| `--internal-key-file <path>` | Enable bearer-authenticated mode and health endpoints under `/v1/internal/`. |
+| `--cache-transfer-key-file <path>` | Enable same-build Sushi HTTP and RDMA session transfer. Use a credential distinct from the serving and internal keys. |
+| `--ablation-profiles-dir <path>` | Load directional ablation profiles for the served pack. |
+| `--ablation-key-file <path>` | Authenticate requests selecting a profile through `X-Ablation-Key`. Requires a profiles directory. |
+
+Each key file must be a regular file owned by the server user, mode `0600`, with at least 32 bytes of key material. An invalid credential disables its feature and the server continues startup.

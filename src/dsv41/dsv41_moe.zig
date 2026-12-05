@@ -738,7 +738,11 @@ pub fn engramApply(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A
     if (ctx.tap) |t| try t.input(t.ctx, e.layer, .engram_in, wkv_in);
     const kv = try e.wkv.apply(sc, wkv_in);
     // One threadgroup a (row, copy) at any width: the op chain's f32 intermediates are ~670 MB each at 8192 rows.
-    if (ctx.ablation != null) return gate(sc, ctx.cfg, e.qk, x, kv, ctx.ablation);
+    if (ctx.ablation) |a| {
+        var sub = sc.child();
+        defer sub.deinit();
+        return sc.keep(sub.out(try gate(&sub, ctx.cfg, e.qk, x, kv, a)));
+    }
     if (ctx.fusedOn(sc)) return kernels.engramGate(sc, x, kv, e.qk, ctx.cfg.eps);
     return engramGateOps(sc, ctx.cfg, e.qk, x, kv);
 }
