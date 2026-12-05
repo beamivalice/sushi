@@ -1638,4 +1638,6 @@ The f16 attention arm's KLD run (the kernel is in, `Model.attn_f16` off); the li
 
 A loaded adaptive trunk can rebind its resident projections between TP1, TP2 and TP4. DSpark drafts on rank zero using its full-width local views. The leader sends each request's ablation selection to followers during target execution. Directional projection applies to the embedding after image substitution, attention outputs, the added FFN contribution and the Engram value.
 
+An adaptive load sizes one shared arena to the largest scratch and host requirements measured across TP1, TP2 and TP4, and caches it under a separate envelope digest. It measures DSpark drafts at full width. Sharded views route experts synchronously. A vision-capable follower holds one billed input block for the image rows in the current prefill chunk.
+
 Sushi-to-Sushi transfer serializes the committed token IDs and compressed KV state of a parked text session. Import validates the pack, KV settings and ablation profile, stages the state, then publishes it as a live prefix for the next request. Media and Loop extra-ring snapshots are unsupported.

@@ -2458,6 +2458,8 @@ pub fn waitHead(m: *Model, logits: A, rows: usize) !void {
     w_mod.reportReads(rows);
 }
 
+pub var dry_greedy_heads_for_test: usize = 0;
+
 fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     const L = p.ids.len;
     var sc = m.scope();
@@ -2469,6 +2471,7 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     if (m.vocabSharded() and (want == .last or L == 1) and
         (if (m.adaptive_tp) plan_api.choose(@src(), bool, greedy) else greedy and plan_api.session.mode != .dry))
     {
+        if (@import("builtin").is_test and plan_api.session.mode == .dry) dry_greedy_heads_for_test += 1;
         const mask_opt: ?A = if (m.use_suppress) m.suppress_slice else null;
         const packed_local = try kernels.localMaxIdxMasked(&sc, local, m.vocab_lo, mask_opt);
         const gathered = try tp.allGather(&sc, packed_local);

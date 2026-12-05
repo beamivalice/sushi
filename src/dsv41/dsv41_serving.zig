@@ -581,15 +581,18 @@ fn loopCdFor(ctx: *const ForwardCtx, req: ?*dsv41_model.Request) bool {
 
 // Plain plans have a resident arena. An ablated pass uses an eager pool
 // alongside it, including on followers and on loads without an expert stream.
+pub var projection_for_test: struct { cap: u64 = 0, inter: u32 = 0 } = .{};
+
 const ProjectionBudget = struct {
     const core = @import("../tensor/core.zig");
     const bill = @import("dsv41_bill.zig");
     previous: ?core.Uncapped = null,
 
-    fn begin(bytes: u64) !ProjectionBudget {
+    fn begin(bytes: u64, inter: u32) !ProjectionBudget {
         const guard: ProjectionBudget = .{ .previous = core.uncapped() };
         errdefer guard.end();
         try core.budget(bytes);
+        if (@import("builtin").is_test) projection_for_test = .{ .cap = bytes, .inter = inter };
         return guard;
     }
 
@@ -606,7 +609,7 @@ const ProjectionBudget = struct {
         const r = req orelse return .{};
         if (!m.onEngine() or r.ablation == null) return .{};
         const n = if (r.state) |*st| st.n else 0;
-        return begin(bill.forwardCapOnWith(&m.cfg, true, @max(width, dsv41_borrow.verify_rows), n +| width, true));
+        return begin(bill.forwardCapOnWith(&m.cfg, true, @max(width, dsv41_borrow.verify_rows), n +| width, true), m.cfg.moe_inter);
     }
 
     fn group(m: *const dsv41_model.Model, reqs: []const *dsv41_model.Request, widths: []const u32) !ProjectionBudget {
@@ -621,7 +624,7 @@ const ProjectionBudget = struct {
             ends[i] = (if (r.state) |*st| st.n else @as(usize, 0)) +| w;
         }
         if (!active) return .{};
-        return begin(bill.joinedGroupsCapOnWith(&m.cfg, true, rows[0..reqs.len], ends[0..reqs.len], true));
+        return begin(bill.joinedGroupsCapOnWith(&m.cfg, true, rows[0..reqs.len], ends[0..reqs.len], true), m.cfg.moe_inter);
     }
 
     fn segments(m: *const dsv41_model.Model, segs: []const dsv41_forward.Seg) !ProjectionBudget {
@@ -1309,10 +1312,21 @@ fn leadFinishGroup(gpa: std.mem.Allocator, reqs: []const *dsv41_model.Request, a
     try tp.lead(.finish_group, .{ .rows = @intCast(reqs.len), .flags = @intFromBool(planned) }, body);
 }
 
-fn followerMedia(bytes: []const u8, shape: []const c_int, dt: mlx.mlx_dtype) !mlx.mlx_array {
+fn followerMedia(m: *dsv41_model.Model, bytes: []const u8, rows: usize, dt: mlx.mlx_dtype) !mlx.mlx_array {
+    const shape = [_]c_int{ @intCast(rows), @intCast(m.cfg.dim) };
+    if (m.plans) |p| {
+        const block = p.follower_media orelse return error.Dsv41InvalidTpPayload;
+        const dst = try mlx.engine.hostWritable(block);
+        if (bytes.len > dst.len) return error.Dsv41InvalidTpPayload;
+        @memcpy(dst[0..bytes.len], bytes);
+        var sc = @import("dsv41_scope.zig").Scope.plain(m.gpa, dsv41_model.stateStream(m));
+        defer sc.deinit();
+        const used = try sc.slice(block, 0, 0, bytes.len);
+        return sc.out(try sc.reshape(try sc.view(used, dt), &shape));
+    }
     const owned = mlx.engine.widePhase();
     defer owned.end();
-    const tensor = try mlx.newData(bytes.ptr, shape, dt);
+    const tensor = try mlx.newData(bytes.ptr, &shape, dt);
     errdefer _ = mlx.mlx_array_free(tensor);
     try mlx.check(mlx.mlx_array_eval(tensor));
     return tensor;
@@ -1414,6 +1428,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 defer if (vis_arr.ctx != null) {
                     _ = mlx.mlx_array_free(vis_arr);
                 };
+                var splice_offset: usize = 0;
                 if (hdr.media_ndim > 0) {
                     if (hdr.media_ndim > 3) return error.Dsv41InvalidTpPayload;
                     const vis_bytes = std.mem.sliceAsBytes(payload[meta_words + n_ids + n_ahead ..]);
@@ -1421,15 +1436,13 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                     const dt = decoded_dt.dt;
                     const dt_bytes = decoded_dt.elem_bytes;
                     var elems: usize = 1;
-                    var shape_ci: [3]c_int = undefined;
                     for (0..hdr.media_ndim) |i| {
                         if (hdr.media_shape[i] == 0) return error.Dsv41InvalidTpPayload;
-                        shape_ci[i] = std.math.cast(c_int, hdr.media_shape[i]) orelse return error.Dsv41InvalidTpPayload;
                         elems = std.math.mul(usize, elems, @intCast(hdr.media_shape[i])) catch return error.Dsv41InvalidTpPayload;
                     }
-                    const need_bytes = std.math.mul(usize, elems, dt_bytes) catch return error.Dsv41InvalidTpPayload;
-                    if (vis_bytes.len < need_bytes) return error.Dsv41InvalidTpPayload;
-                    vis_arr = try followerMedia(vis_bytes, shape_ci[0..hdr.media_ndim], dt);
+                    const span = try Row.mediaSpan(vis_bytes, elems, m.cfg.dim, dt_bytes, hdr.media_offset, dsv41_model.imageRows(m, ids));
+                    splice_offset = span.offset;
+                    vis_arr = try followerMedia(m, span.bytes, span.rows, dt);
                 }
 
                 const req = try resolveFollowerReq(gpa, m, &req_map, rid);
@@ -1453,7 +1466,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 ctx.ahead_min_rows = ahead_min_rows;
                 ctx.holds_point = holds_point;
                 ctx.vision_embeddings = if (hdr.media_ndim > 0) vis_arr else null;
-                ctx.vision_splice_offset = hdr.media_offset;
+                ctx.vision_splice_offset = splice_offset;
 
                 m.s = self.s;
                 const out = if (m.plans != null)
@@ -1631,7 +1644,22 @@ test "a TP follower adopts media and provisions existing and fresh request block
     defer host.end();
     var m: dsv41_model.Model = undefined;
     m.on_engine = true;
-    m.cfg = .{ .vocab = 128 };
+    m.cfg = .{ .vocab = 128, .dim = 2, .image_token_id = 3 };
+    m.gpa = t.allocator;
+    m.adaptive_tp = true;
+    var mounted: @import("dsv41_plan.zig").Plans = .{ .gpa = t.allocator, .reach = 20 };
+    m.plans = &mounted;
+    defer mounted.deinit();
+    const capacity = @import("dsv41_plan.zig").followerMediaCapacity(&m, &mounted, 20);
+    try t.expectEqual(@as(usize, 20 * 2 * 8), capacity);
+    try mounted.wide_cache.put(t.allocator, 20, .{});
+    var shell: Trunk = undefined;
+    shell.arch_state = .{};
+    shell.arch_state.dsv41.model = &m;
+    m.recorded = null;
+    const priced = (try @import("arch.zig").planArena(&shell, 20)).?;
+    try t.expectEqual(mounted.billedArenaBytesWith(.{}) + @import("../tensor/pool_class.zig").poolBytes(capacity), priced);
+    mounted.follower_media = (try @import("../mlx_pages.zig").ringBuffer(&.{@intCast(capacity)}, .uint8, mlx.engine.stream())).array;
     m.logits_rows = 2;
     m.logits_fixed = .{ null, null };
     m.pick_fixed = .{ null, null };
@@ -1657,10 +1685,18 @@ test "a TP follower adopts media and provisions existing and fresh request block
         for (r.pick_fixed) |v| try t.expect(v != null);
         if (rid == 1) try t.expect(r == early);
     }
-    const tensor = try followerMedia(&.{ 9, 12 }, &.{ 1, 2 }, .uint8);
+    const prior = core.uncapped();
+    defer {
+        _ = core.uncapped();
+        core.capped(prior);
+    }
+    try core.budget(0);
+    const expected = [_]f32{ 9, 12 };
+    const tensor = try followerMedia(&m, std.mem.asBytes(&expected), 1, .float32);
     defer _ = mlx.mlx_array_free(tensor);
-    const bytes = mlx.mlx_array_data_uint8(tensor) orelse return error.Unreadable;
-    try t.expectEqualSlices(u8, &.{ 9, 12 }, bytes[0..2]);
+    const values = mlx.mlx_array_data_float32(tensor) orelse return error.Unreadable;
+    try t.expectEqualSlices(f32, &expected, values[0..2]);
+    try t.expectEqualSlices(c_int, &.{ 1, 2 }, mlx.getShape(tensor));
     try t.expectEqual(@as(core.PoolGate, .refuse), core.poolGate());
 }
 

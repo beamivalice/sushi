@@ -77,12 +77,14 @@ pub const Plans = struct {
     region: plan.region.Need = .{},
     region_rows: usize = 0,
     wide_cache: plan.probe.WideCache = .empty,
+    follower_media: ?mlx.mlx_array = null,
     sample: SampleState = .{},
     host: ArenaHost = .{},
     envelope_key: ?[32]u8 = null,
     envelope_dirty: bool = false,
 
     pub fn deinit(p: *Plans) void {
+        if (p.follower_media) |a| _ = mlx.mlx_array_free(a);
         p.host.deinit();
         p.sample.deinit();
         p.wide_cache.deinit(p.gpa);
@@ -475,9 +477,12 @@ fn pendPos(max_p0: usize, max_ratio: usize) usize {
     return max_p0 - (rem + 1);
 }
 
+pub var sharded_probes_for_test = std.EnumArray(Phase, usize).initFill(0);
+
 fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
     // Adaptive drafts execute locally at full width, including drafts from a joined tick.
     if (m.adaptive_tp and tp.planned_size > 1 and (probe.phase == .draft or probe.phase == .draft_batch)) return;
+    if (@import("builtin").is_test and m.adaptive_tp and tp.planned_size > 1) sharded_probes_for_test.getPtr(probe.phase).* += 1;
     var passes = try recordChecked(m, p.gpa, probe, p.reach);
     defer passes.deinit();
     try plan.probe.foldNeed(p.gpa, &p.narrow, &passes, p.alignment, p.guard);
@@ -518,8 +523,7 @@ pub fn measureModes(m: *Model, args: anytype, comptime measure: anytype) !plan.r
         for (0..size) |i| {
             const rank: u32 = @intCast(i);
             // Rank zero covers equal shards. On uneven splits the first shorter shard can also add padding.
-            if (rank != 0 and rank != groups % size and rank != inter_grains % size and
-                !(head_grains >= size and rank == head_grains % size)) continue;
+            if (!tp.slice_plan.probeRank(rank, size, groups, inter_grains, head_grains)) continue;
             try mode.rebindTpMode(m, rank, size);
             defer mode.rebindTpMode(m, 0, 1) catch @panic("could not restore full width after arena probe");
             most = most.max(try @call(.auto, measure, .{m} ++ args));
@@ -740,13 +744,10 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
 
     const narrow_layout = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
     const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
-    log.info("[dsv41-plan] {d} worst-case probes to {d}: raw narrow scratch {d} KB (with headroom {d} KB), host ring {d} KB x 2; recorded in {d} ms\n", .{
-        probes,
-        reach,
-        p.narrow.scratch >> 10,
-        narrow_layout.scratch >> 10,
-        narrow_layout.host >> 10,
-        ms,
+    log.info("[dsv41-plan] TP{d} ({d} local heads): {d} worst-case probes to {d}: raw narrow scratch {d} KB (with headroom {d} KB), host ring {d} KB x 2; recorded in {d} ms\n", .{
+        tp.effSize(),             m.cfg.heads,            probes,
+        reach,                    p.narrow.scratch >> 10, narrow_layout.scratch >> 10,
+        narrow_layout.host >> 10, ms,
     });
     return p.narrow;
 }
@@ -1417,7 +1418,20 @@ pub fn makeArenaWithBorrowBudget(m: *Model, p: *Plans, engine: ?*expert_stream.E
     if (m.logits_fixed[0] == null or m.pick_fixed[0] == null) try m.makeLogitsBlocks();
     if (m.ids_fixed == null) try m.makeIdsBlock();
     if (p.sample.planned) try @import("dsv41_sample_plan.zig").makeTokens(m, &p.sample);
+    const media_bytes = followerMediaCapacity(m, p, p.region_rows);
+    if (media_bytes != 0 and p.follower_media == null) {
+        const phase = mlx.engine.widePhase();
+        defer phase.end();
+        p.follower_media = (try mlx_pages.ringBuffer(&.{@intCast(media_bytes)}, .uint8, dsv41_model.stateStream(m))).array;
+    }
     try p.host.mount(p.narrow, p.region.max(p.encode), p.alignment, p.guard, engine, mode);
+}
+
+/// The follower copies at most one chunk of soft-token rows into this fixed block. The TP wire accepts up to f64.
+pub fn followerMediaCapacity(m: *const Model, p: *const Plans, chunk: usize) usize {
+    if (m.cfg.image_token_id == 0 or (!m.adaptive_tp and tp.effSize() <= 1)) return 0;
+    const rows = @min(p.reach, @max(chunk, exl3.kernels.DECODE_ROWS_MAX));
+    return @min(tp.rpc.max_body_words * @sizeOf(u32), rows *| m.cfg.dim *| @sizeOf(f64));
 }
 
 fn requestAblated(req: *const dsv41_model.Request) bool {

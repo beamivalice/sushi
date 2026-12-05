@@ -7280,6 +7280,25 @@ test "planned serving runs ablated wide and narrow passes, verification and mixe
     try mlx.requireGpu();
     if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    try checkPlannedAblation(dir, false);
+}
+
+test "adaptive real plan probes and full-width ablated TP2 draft (DSV41_STQ_TINY-adaptive)" {
+    try mlx.requireGpu();
+    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    const base = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const dir = try std.fmt.allocPrint(testing.allocator, "{s}-adaptive", .{base});
+    defer testing.allocator.free(dir);
+    std.Io.Dir.cwd().access(testing.io, dir, .{}) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    try checkPlannedAblation(dir, true);
+}
+
+fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
+    const tp = @import("../tp.zig");
+    const mode = @import("dsv41_mode.zig");
     const dsv = @import("dsv41_model.zig");
     const plans = @import("dsv41_plan.zig");
     const bill = @import("dsv41_bill.zig");
@@ -7296,6 +7315,7 @@ test "planned serving runs ablated wide and narrow passes, verification and mixe
     };
     var fx: EngineFixture = undefined;
     try fx.prepare(dir, null, 64 << 20);
+    fx.config.adaptive_tp = adaptive;
     fx.config.overrides.mtp = true;
     fx.config.expert_resident = true;
     try fx.load(dir);
@@ -7307,7 +7327,36 @@ test "planned serving runs ablated wide and narrow passes, verification and mixe
     {
         const own = dsv.ownBegin(m);
         defer dsv.ownEnd(m, own);
-        const p = try plans.record(m, m.gpa, reach, 18, 2);
+        const Need = @import("../tensor/plan/plan_api.zig").region.Need;
+        var single_n: Need = .{};
+        var single_w: Need = .{};
+        if (adaptive) {
+            m.adaptive_tp = false;
+            defer m.adaptive_tp = true;
+            const single = try plans.record(m, m.gpa, reach, 18, 2);
+            defer m.gpa.destroy(single);
+            defer single.deinit();
+            single_n = single.narrow;
+            single_w = single.region;
+        }
+        const saved_size = tp.planned_size;
+        const full_inter = m.cfg.moe_inter;
+        const greedy_heads = dsv.dry_greedy_heads_for_test;
+        const previous = plans.sharded_probes_for_test;
+        const p = try plans.record(m, m.gpa, reach, 0, 2);
+        m.recorded = p;
+        const wide = try plans.regionAt(m, p, 18);
+        if (adaptive) {
+            try testing.expectEqual(saved_size, tp.planned_size);
+            try testing.expectEqual(full_inter, m.cfg.moe_inter);
+            try testing.expectEqual(m.cfg.vocab, m.vocab_hi - m.vocab_lo);
+            try testing.expectEqual(p.narrow, p.narrow.max(single_n));
+            try testing.expectEqual(wide, wide.max(single_w));
+            try testing.expect(dsv.dry_greedy_heads_for_test > greedy_heads);
+            for ([_]plans.Phase{ .draft, .draft_batch }) |phase| try testing.expectEqual(previous.get(phase), plans.sharded_probes_for_test.get(phase));
+            for ([_]plans.Phase{ .joined, .finish_verify, .finish_verify_joined }) |phase| try testing.expect(plans.sharded_probes_for_test.get(phase) > previous.get(phase));
+        }
+        m.recorded = null;
         m.plans = p;
         try plans.makeArena(m, p);
     }
@@ -7337,6 +7386,45 @@ test "planned serving runs ablated wide and narrow passes, verification and mixe
     }
     const step = ctx.cache.step;
     {
+        const full_inter = m.cfg.moe_inter;
+        const full_cap = bill.forwardCapOnWith(&m.cfg, true, dsv41_config.verify_rows, step + 1, true);
+        if (adaptive) {
+            try mode.rebindTpMode(m, 0, 2);
+            defer mode.rebindTpMode(m, 0, 1) catch unreachable;
+            const old_size = tp.size;
+            const old_rank = tp.rank;
+            tp.size = 2;
+            tp.rank = 0;
+            defer {
+                tp.size = old_size;
+                tp.rank = old_rank;
+            }
+            const gate = core.poolGate();
+            try core.closePool(.refuse);
+            defer core.closePool(gate) catch {};
+            const input = (try @import("arch.zig").forwardIds(&fx.xfm, &.{1})).?;
+            defer _ = mlx.mlx_array_free(input);
+            try mlx.check(mlx.mlx_array_eval(input));
+            // With no peer attached, the compact head reduces only the local shard.
+            var single_cache = ctx.cache.*;
+            single_cache.step = plain.position();
+            var single_ctx = ctx;
+            single_ctx.cache = &single_cache;
+            single_ctx.arch_ctx.dsv41.request = &plain;
+            single_ctx.argmax_only = true;
+            single_ctx.lazy_logits = false;
+            const pick = try dsv41_serving.forwardDsv41With(&fx.xfm, &single_ctx, input, m);
+            defer _ = mlx.mlx_array_free(pick);
+            try mlx.check(mlx.mlx_array_eval(pick));
+            try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(pick));
+            try testing.expectEqual(@as(usize, 1), mlx.mlx_array_size(pick));
+            const draft_base = Peak.begin();
+            var local = try dsv41_serving.dsv41DraftMeasured(&fx.xfm, &ctx, ids[0], 1, null);
+            defer local.deinit();
+            try testing.expectEqual(full_inter, dsv41_serving.projection_for_test.inter);
+            try testing.expectEqual(full_cap, dsv41_serving.projection_for_test.cap);
+            try Peak.check(draft_base, full_cap);
+        }
         const base = Peak.begin();
         var draft = try dsv41_serving.dsv41DraftMeasured(&fx.xfm, &ctx, ids[0], 1, null);
         defer draft.deinit();

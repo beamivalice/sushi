@@ -1,4 +1,4 @@
-//! A segment of the TP forward_rows message. Word counts exclude adjacent segments.
+//! Row payloads shared by the DeepSeek TP forward and forward_rows messages.
 const std = @import("std");
 const abl = @import("../ablation.zig");
 
@@ -36,4 +36,33 @@ test "forward_rows adapter preserves adjacent plain and ablated segment boundari
     try t.expectEqual(abl.TpStep{}, next.step);
     try t.expectEqualSlices(u32, &.{42}, next.ids);
     try t.expectError(error.Dsv41InvalidTpPayload, decode(buf[0 .. a - 1]));
+}
+
+/// Each follower needs only the image rows this chunk splices. An exhausted one-row view keeps
+/// media present for text-only chunks, so leader and follower select the same forward path.
+pub fn mediaSpan(payload: []const u8, elems: usize, dim: usize, elem_bytes: usize, offset: usize, count: usize) !struct { bytes: []const u8, rows: usize, offset: usize } {
+    if (dim == 0 or elem_bytes == 0 or elems == 0 or elems % dim != 0 or elems > payload.len / elem_bytes)
+        return error.Dsv41InvalidTpPayload;
+    const total = elems / dim;
+    if (offset >= total or count == 0) return .{ .bytes = payload[0 .. dim * elem_bytes], .rows = 1, .offset = 1 };
+    if (count > total - offset) return error.Dsv41VisionRowsShort;
+    const stride = dim * elem_bytes;
+    return .{ .bytes = payload[offset * stride ..][0 .. count * stride], .rows = count, .offset = 0 };
+}
+
+test "TP media slices the current soft-token rows and preserves exhausted chunks" {
+    const t = std.testing;
+    const wire = "AAAABBBBCCCC";
+    const mid = try mediaSpan(wire, 6, 2, 2, 1, 2);
+    try t.expectEqualSlices(u8, "BBBBCCCC", mid.bytes);
+    try t.expectEqual(@as(usize, 2), mid.rows);
+    try t.expectEqual(@as(usize, 0), mid.offset);
+    for ([_][2]usize{ .{ 3, 1 }, .{ 1, 0 } }) |rc| {
+        const done = try mediaSpan(wire, 6, 2, 2, rc[0], rc[1]);
+        try t.expectEqual(done.rows, done.offset);
+        try t.expectEqualSlices(u8, "AAAA", done.bytes);
+    }
+    try t.expectError(error.Dsv41InvalidTpPayload, mediaSpan(wire[0..11], 6, 2, 2, 0, 1));
+    try t.expectError(error.Dsv41InvalidTpPayload, mediaSpan(wire, 5, 2, 2, 0, 1));
+    try t.expectError(error.Dsv41VisionRowsShort, mediaSpan(wire, 6, 2, 2, 2, 2));
 }

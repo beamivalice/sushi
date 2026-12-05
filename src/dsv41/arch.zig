@@ -412,7 +412,8 @@ pub fn planArena(xfm: Model, chunk: u32) !?u64 {
     const m = xfm.arch_state.dsv41.model orelse return null;
     const p = m.recorded orelse m.plans orelse return null;
     const need = try dsv41_plan.regionAt(m, p, @min(@as(usize, chunk), p.reach));
-    return p.billedArenaBytesWith(need);
+    const media_bytes = dsv41_plan.followerMediaCapacity(m, p, chunk);
+    return p.billedArenaBytesWith(need) +| @import("../tensor/pool_class.zig").poolBytes(media_bytes);
 }
 
 /// Finalizes recorded plans at the widest chosen prefill chunk and allocates the shared static arena + tail alias.
