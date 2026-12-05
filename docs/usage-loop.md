@@ -1,19 +1,20 @@
-# Looped Reasoning on Apple Silicon (DeepSeek-V4.1 & Qwen3.8)
+# Looped Reasoning on Apple Silicon (Qwen4-35B-A3B, DeepSeek-V4.1 & Qwen3.8)
 
-[Back to the README](../README.md)
+[Back to the README](../README.md) · [Qwen4-35B-A3B Looped Reasoning Benchmark Report](../blog/qwen4-35b-loop.md)
 
-Sushi `1.9.0-dev3` adds **Cooler-native looped reasoning** and **LoopCD-Hidden** for **DeepSeek-V4.1-Flash** and **Qwen3.8-Flash-Next**. Instead of running every transformer layer once per token, a looped model re-runs a trained middle block of recurrent **core** layers for `T` passes (`T = 2`, `T = 3`, or up to `8`) using compact entry/cross-pass mixers and LoRA adapters — trading extra compute per token for deeper iterative reasoning without changing the base pack or touching stock `T = 1` behavior.
+Sushi adds **Cooler-native looped reasoning** and **LoopCD-Hidden** for **Qwen4-35B-A3B**, **DeepSeek-V4.1-Flash**, and **Qwen3.8-Flash-Next**. Instead of running every transformer layer once per token, a looped model re-runs a trained middle block of recurrent **core** layers for `T` passes (`T = 2`, `T = 3`, or up to `8`) using compact entry/cross-pass mixers and LoRA adapters — trading extra compute per token for deeper iterative reasoning without changing the base pack or touching stock `T = 1` behavior.
 
-Everything runs inside **Sushi Cooler** with **`+0 B`** added to `sushi.metallib`, zero late Metal pipeline compilation, full **DSpark / MTP** speculative decoding, and isolated **SSD/RAM prefix caching**.
+Everything runs inside **Sushi Cooler** with precompiled fused Metal loop kernels in `sushi.metallib`, zero late Metal pipeline compilation, full **DSpark / MTP** speculative decoding, and isolated **SSD/RAM prefix caching**.
 
 ---
 
 ## Packs with Baked `loop/` Adapters
 
-All 5 published STQ packs for DeepSeek-V4.1-Flash and Qwen3.8-Flash-Next on Hugging Face ship a ready-to-use `<model-dir>/loop/` adapter bundle:
+All published STQ packs for Qwen4-35B-A3B, DeepSeek-V4.1-Flash, and Qwen3.8-Flash-Next on Hugging Face ship a ready-to-use `<model-dir>/loop/` adapter bundle (and the Sushi Web UI can also download or update official loop adapters on demand from the **Models** view):
 
 | Model Family | Published `beamster/` STQ Packs | Adapter Format | Recurrent Core | Coda LoRA | Trained Depth |
 |---|---|---|---:|---:|---:|
+| **Qwen4-35B-A3B** | `STQ-4bpw`, `STQ-3bpw`, `STQ-2.25bpw` | Open-Channel `v4` (`delta_rms_match`, `loop_adapter_mlx.json`) | Layers `12..27` (16) | Layers `28..39` (12) | `3` passes |
 | **DeepSeek-V4.1-Flash** | `STQ-2.7bpw`, `STQ-1.75bpw` | `sushi-dsv41-loop-v1` (`loop.json`) | Layers `24..35` (12) | Layers `36..39` (4) | `3` passes |
 | **Qwen3.8-Flash-Next** | `STQ-4bpw`, `STQ-2.75bpw`, `STQ-2bpw` | `mlx_serve_looped_qwen4_exp_v1` (`loop_adapter_mlx.json`) | Layers `16..31` (16) | `8` layers | `3` passes |
 
@@ -22,6 +23,9 @@ All 5 published STQ packs for DeepSeek-V4.1-Flash and Qwen3.8-Flash-Next on Hugg
 If you already have a pack downloaded locally, re-running `sushi pull` fetches **only the small `loop/` files** — every existing weight shard matches by LFS SHA-256 and is skipped automatically:
 
 ```bash
+# Qwen4-35B-A3B (fetches only loop/ into an existing pack)
+sushi pull qwen4-35b-a3b:4bpw
+
 # DeepSeek-V4.1-Flash (fetches only loop/ into an existing pack)
 sushi pull deepseek-v4.1-flash:2.7bpw
 
@@ -33,7 +37,7 @@ sushi pull qwen3.8-flash-next:4bpw
 
 ## Enabling Looped Reasoning in the Web UI
 
-Open the Sushi Web UI (`http://127.0.0.1:12345`), go to **Models** (`⌘3`), and select any Cooler-supported DeepSeek-V4.1-Flash or Qwen3.8-Flash-Next STQ pack (or BF16 checkpoint) that has a baked `<model-dir>/loop/` folder. A dedicated **Looped reasoning (experimental)** section appears automatically in the model's settings (and stays hidden for unsupported architectures, legacy MLX packs such as affine-EXL3 Qwen3.8, or packs without `loop/`):
+Open the Sushi Web UI (`http://127.0.0.1:12345`), go to **Models** (`⌘3`), and select any Cooler-supported Qwen4-35B-A3B, DeepSeek-V4.1-Flash, or Qwen3.8-Flash-Next STQ pack (or BF16 checkpoint). If `<model-dir>/loop/` is missing or an updated official adapter is available, click **Download** or **Update** directly in the **Looped reasoning (experimental)** card (adapters are tracked via content-addressed `.sushi-loop-meta.json` manifests with atomic rollback safety). Once installed, the loop controls appear automatically (and stay hidden for unsupported architectures or legacy MLX packs):
 
 <p align="center"><img src="assets/webui-loop-settings.png" alt="Sushi Web UI — Looped reasoning settings on DeepSeek-V4.1-Flash" width="717"></p>
 
@@ -53,6 +57,14 @@ Changes save to `~/.sushi/model-settings.json` and display a **Next load** badge
 ### Launch from the command line
 
 ```bash
+# Qwen4-35B-A3B: T = 2 daily driver (recommended across 2.25bpw, 3bpw, and 4bpw)
+sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw \
+  --loop --loop-depth 2
+
+# Qwen4-35B-A3B: T = 3 with LoopCD-Hidden (4bpw / BF16: 10/10 LCB v6 in fewer tokens than stock)
+sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw \
+  --loop --loop-depth 3 --loopcd-omega 0.15 --loopcd-ref first
+
 # DeepSeek-V4.1-Flash: baked loop/ at trained depth (T = 3)
 sushi serve --model ~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw \
   --loop
@@ -141,5 +153,6 @@ Input tokens
 
 ### Further reading
 
-- Architecture internals: [DeepSeek-V4.1 arch](dsv41-arch.md) · [Qwen3.8 looped reasoning](qwen4-arch.md#looped-reasoning)
+- Benchmark deep dive: [Looped Reasoning on Qwen4-35B-A3B (128k LiveCodeBench v6, M1 Max & M5 Max)](../blog/qwen4-35b-loop.md)
+- Architecture internals: [DeepSeek-V4.1 arch](dsv41-arch.md) · [Qwen3.8 / Qwen4 looped reasoning](qwen4-arch.md#looped-reasoning)
 - Flag & Web UI specs: [CLI flags](flags.md#looped-reasoning) · [Web UI settings](server-webui.md)
