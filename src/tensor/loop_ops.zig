@@ -1451,7 +1451,7 @@ fn canWriteDest(s: S, dst: A, min_elems: usize, out_dt: mlx.mlx_dtype) bool {
 fn sharesStore(a: A, b: A) bool {
     if (a.ctx == null or b.ctx == null) return false;
     if (!mlx.engine.isOurs(a) or !mlx.engine.isOurs(b)) return false;
-    return mlx.engine.storePointer(a) == mlx.engine.storePointer(b);
+    return mlx.engine.storeKey(a) == mlx.engine.storeKey(b);
 }
 
 const Shape3 = struct { l: usize, hc: usize, d: usize, was_2d: bool };
@@ -3033,10 +3033,17 @@ pub fn loopCdHiddenModeInto(s: S, out: A, final_h: A, ref_h: A, omega: f32, thin
     if (mlx.mlx_array_size(out) < n_elems) return error.TensorShape;
 
     if ((omega == 0.0 or thinking_mask == 0) and
-        mlx.engine.isStream(s) and mlx.engine.isOurs(out) and mlx.engine.isOurs(final_h) and
-        mlx.engine.storePointer(out) == mlx.engine.storePointer(final_h))
+        mlx.engine.isStream(s) and mlx.engine.isOurs(out) and mlx.engine.isOurs(final_h))
     {
-        return true;
+        const out_t = core.of(out);
+        const fin_t = core.of(final_h);
+        if (out_t.store == fin_t.store and out_t.offset == fin_t.offset and
+            out_t.rowContiguous() and fin_t.rowContiguous() and
+            !out_t.repeats() and !fin_t.repeats() and
+            out_t.pending == null and fin_t.pending == null)
+        {
+            return true;
+        }
     }
 
     const s_dim: usize = if (rms_mode == .per_stream) sh.hc else 1;

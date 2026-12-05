@@ -2522,22 +2522,23 @@ pub const Selection = struct {
     cand_heap: []A = &.{},
     ratio_heap: []u8 = &.{},
     len: usize = 0,
+    heap: bool = false,
 
     fn topkSlice(self: *const Selection) []const A {
-        return if (self.len <= 1) self.topk_inline[0..self.len] else self.topk_heap;
+        return if (!self.heap) self.topk_inline[0..self.len] else self.topk_heap;
     }
 
     fn candSlice(self: *const Selection) []const A {
-        return if (self.len <= 1) self.cand_inline[0..self.len] else self.cand_heap;
+        return if (!self.heap) self.cand_inline[0..self.len] else self.cand_heap;
     }
 
     fn ratioSlice(self: *const Selection) []const u8 {
-        return if (self.len <= 1) self.ratio_inline[0..self.len] else self.ratio_heap;
+        return if (!self.heap) self.ratio_inline[0..self.len] else self.ratio_heap;
     }
 
     pub fn take(m: *const Model, sh: *const Shared) !Selection {
         if (sh.topk.len <= 1 and sh.cand.len == sh.topk.len and sh.topk_ratio.len == sh.topk.len) {
-            var sel: Selection = .{ .len = sh.topk.len };
+            var sel: Selection = .{ .len = sh.topk.len, .heap = false };
             if (sh.topk.len == 0) return sel;
             errdefer sel.deinit(m.gpa);
             sel.ratio_inline[0] = sh.topk_ratio[0];
@@ -2545,16 +2546,21 @@ pub const Selection = struct {
                 const s = stateStream(m);
                 const slot = sh.slot;
                 if (sh.topk[0].ctx != null) {
-                    sel.topk_inline[0] = if (pf.sel_topk[slot] != null)
+                    const fits_topk = pf.sel_topk[slot] != null and pf.topk_cap >= 0 and
+                        dim(sh.topk[0], 0) <= store_mod.slot_row_cap and
+                        mlx.mlx_array_size(sh.topk[0]) <= @as(usize, @intCast(pf.topk_cap));
+                    sel.topk_inline[0] = if (fits_topk)
                         try store_mod.pinFixedSlot(&pf.topk[slot], &pf.sel_topk[slot], sh.topk[0], pf.topk_cap, s)
                     else
                         w_mod.handle(sh.topk[0]);
                 }
                 if (sh.cand[0].ctx != null) {
                     const cdt = mlx.mlx_array_dtype(sh.cand[0]);
-                    if (cdt == .int32 and pf.sel_cand_i32[slot] != null) {
+                    const cand_rows_ok = dim(sh.cand[0], 0) <= store_mod.slot_row_cap;
+                    const cand_sz = mlx.mlx_array_size(sh.cand[0]);
+                    if (cdt == .int32 and cand_rows_ok and pf.sel_cand_i32[slot] != null and pf.cand_i32_cap >= 0 and cand_sz <= @as(usize, @intCast(pf.cand_i32_cap))) {
                         sel.cand_inline[0] = try store_mod.pinFixedSlot(&pf.cand_i32[slot], &pf.sel_cand_i32[slot], sh.cand[0], pf.cand_i32_cap, s);
-                    } else if (cdt == .bool_ and pf.sel_cand_bool[slot] != null) {
+                    } else if (cdt == .bool_ and cand_rows_ok and pf.sel_cand_bool[slot] != null and pf.cand_bool_cap >= 0 and cand_sz <= @as(usize, @intCast(pf.cand_bool_cap))) {
                         sel.cand_inline[0] = try store_mod.pinFixedSlot(&pf.cand_bool[slot], &pf.sel_cand_bool[slot], sh.cand[0], pf.cand_bool_cap, s);
                     } else {
                         sel.cand_inline[0] = w_mod.handle(sh.cand[0]);
@@ -2575,7 +2581,7 @@ pub const Selection = struct {
         errdefer gpa.free(cd);
         for (sh.topk, t) |x, *o| o.* = w_mod.handle(x);
         for (sh.cand, cd) |x, *o| o.* = w_mod.handle(x);
-        return .{ .topk_heap = t, .ratio_heap = r, .cand_heap = cd, .len = sh.topk.len };
+        return .{ .topk_heap = t, .ratio_heap = r, .cand_heap = cd, .len = sh.topk.len, .heap = true };
     }
 
     pub fn put(self: *const Selection, m: *const Model, sh: *Shared) !void {
@@ -2597,7 +2603,7 @@ pub const Selection = struct {
     }
 
     pub fn deinit(self: *Selection, gpa: std.mem.Allocator) void {
-        if (self.len <= 1) {
+        if (!self.heap) {
             if (self.len == 1) {
                 w_mod.freeHandle(&self.topk_inline[0]);
                 w_mod.freeHandle(&self.cand_inline[0]);
@@ -2618,6 +2624,7 @@ pub const Selection = struct {
         self.ratio_heap = &.{};
         self.cand_heap = &.{};
         self.len = 0;
+        self.heap = false;
     }
 };
 

@@ -6254,9 +6254,8 @@ test "stock loop_ops Into: entryUpMixInto, entryApplyInto, loopCdHiddenInto, loo
         defer _ = mlx.mlx_array_free(gs_t);
         const gm_t = try loopMakeTensor(s, gm_h, &.{ hc, d }, .float32);
         defer _ = mlx.mlx_array_free(gm_t);
-        const a_raw = try loopMakeTensor(s, a_h, &.{ 2 * d, r }, .float32);
-        defer _ = mlx.mlx_array_free(a_raw);
-        const a_t = try loop_ops.prepareLoraAT(s, a_raw);
+        // Build pre-transposed [r, 2*d] directly so load-time prepareLoraAT doesn't compile an unwarmed transpose under seal.
+        const a_t = try loopMakeTensor(s, a_h, &.{ r, 2 * d }, .float32);
         defer _ = mlx.mlx_array_free(a_t);
         const b_t = try loopMakeTensor(s, b_h, &.{ r, d }, .float32);
         defer _ = mlx.mlx_array_free(b_t);
@@ -6346,7 +6345,18 @@ test "stock loop_ops Into: entryUpMixInto, entryApplyInto, loopCdHiddenInto, loo
             }
         }
 
-        // 5. Validation errors: too-small destination or mismatched dtype.
+        // 5. Same-store non-zero-offset slice on omega == 0 must NOT falsely short-circuit!
+        {
+            const two_rows = try loopMakeTensor(s, prv_h, &.{ m, hc, d }, dt);
+            defer _ = mlx.mlx_array_free(two_rows);
+            const row0 = try loopSliceRow(s, two_rows, 0, 0);
+            defer _ = mlx.mlx_array_free(row0);
+            const row1 = try loopSliceRow(s, two_rows, 0, 1);
+            defer _ = mlx.mlx_array_free(row1);
+            try testing.expect(!(try loop_ops.loopCdHiddenInto(s, row1, row0, row0, 0.0, 0xFFFF_FFFF)));
+        }
+
+        // 6. Validation errors: too-small destination or mismatched dtype.
         const tiny_dst = try loopMakeTensor(s, anc_h[0..d], &.{ 1, d }, dt);
         defer _ = mlx.mlx_array_free(tiny_dst);
         try testing.expectError(error.TensorShape, loop_ops.loopCdHiddenInto(s, tiny_dst, prv_t, anc_t, 0.15, 0xFFFF_FFFF));

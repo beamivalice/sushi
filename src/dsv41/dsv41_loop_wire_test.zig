@@ -2865,6 +2865,18 @@ test "dsv41 loop wire: use_fixed zero-copy loop transitions and zero-alloc Selec
     });
     defer gpa.free(exp_fold);
 
+    // Core `[6, 8)` includes `DSV41_STQ_TINY` index_source layer 7 so core passes actively overwrite `pf.topk[slot]`
+    // while `Selection` must preserve the anchor selection in `pf.sel_topk[slot]` across passes `q=0..2`.
+    const exp_core_idx = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_zc_core_idx", &tiny_cfg, .{
+        .core = .{ 6, 8 },
+        .coda_layers = &.{},
+        .passes = 3,
+        .lora_rank = 4,
+        .round = .trainer,
+        .seed = 0x3C03,
+    });
+    defer gpa.free(exp_core_idx);
+
     const calib_w = [_]u32{ 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61 };
     const calib_wins = [_][]const u32{&calib_w};
     _ = try loop_fold.run(gpa, io, .{
@@ -2882,12 +2894,13 @@ test "dsv41 loop wire: use_fixed zero-copy loop transitions and zero-alloc Selec
     const next_tok = [_]u32{29};
     const cache_bytes = 3 * tiny_cfg.layers * try @import("dsv41_stream.zig").expertBytes(&tiny_cfg);
 
-    // Exercise live LoRA + folded trunk, cd_ref .prev + .first with cd_omega=0.15, L=1 solo + L=4 joined + rollback.
+    // Exercise live LoRA + folded trunk + core index_source layer 7, cd_ref .prev + .first with cd_omega=0.15, L=1 solo + L=4 joined + rollback.
     const cases = [_]struct { exp: []const u8, folded: bool, cd_ref: @import("../loop_spec.zig").CdRef }{
         .{ .exp = exp_live, .folded = false, .cd_ref = .prev },
         .{ .exp = exp_live, .folded = false, .cd_ref = .first },
         .{ .exp = exp_fold, .folded = true, .cd_ref = .prev },
         .{ .exp = exp_fold, .folded = true, .cd_ref = .first },
+        .{ .exp = exp_core_idx, .folded = false, .cd_ref = .prev },
     };
 
     for (cases) |tc| {

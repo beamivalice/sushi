@@ -945,7 +945,7 @@ pub fn isViewOf(view: A, owner: ?A) bool {
     const b = owner orelse return false;
     if (view.ctx == null or !mlx.engine.isOurs(view) or !mlx.engine.isOurs(b)) return false;
     return mlx.mlx_array_dtype(view) == mlx.mlx_array_dtype(b) and
-        mlx.engine.storePointer(view) == mlx.engine.storePointer(b);
+        mlx.engine.storeKey(view) == mlx.engine.storeKey(b);
 }
 
 /// Returns a zero-copy view of the first `prod(shape)` elements of flat `[>= n, 1]` fixed ring owner `owner`,
@@ -986,10 +986,10 @@ pub fn pinFixedSlot(live_slot: *?A, pin_slot: *?A, live_view: A, cap: c_int, s: 
                 std.mem.eql(c_int, mlx.getShape(pb), mlx.getShape(lb)) and
                 (mlx.engine.sole(pb) catch false))
             {
-                std.mem.swap(?A, live_slot, pin_slot);
                 var out = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(out);
                 try mlx.check(mlx.mlx_array_set(&out, live_view));
+                std.mem.swap(?A, live_slot, pin_slot);
                 return out;
             }
         };
