@@ -11,6 +11,7 @@ pub const tests = .{
     @import("dsv41_engram.zig"),
     @import("dsv41_source.zig"),
     @import("dsv41_model_test.zig"),
+    @import("dsv41_mode_test.zig"),
     @import("dsv41_loop_wire_test.zig"),
     @import("dsv41_plan.zig"),
     @import("dsv41_plan_test.zig"),

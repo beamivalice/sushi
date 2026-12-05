@@ -3,6 +3,8 @@
 # Exercise the shipped verbs shim against a process-local TB5 provider.
 set -euo pipefail
 
+[[ $(uname -s) == Darwin ]] || exit 0
+
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/sushi-cache-rdma.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT

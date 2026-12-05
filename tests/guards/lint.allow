@@ -114,3 +114,5 @@ shared-arch-seam src/request_media.zig:step5 test-only Processors helper struct 
 shared-arch-seam src/trunk.zig:scanAffinePrefillProfile INT8 NAX affine prefill scan reads qwen4 mixer/mtp state
 shared-arch-seam src/kld.zig:loadModel offline KLD tool applies --ngram-bf16-dir to qwen4 checkpoints
 shared-arch-seam src/metrics.zig:renderPrometheus Prometheus gauge help string describes the qwen4 n-gram page-cache warm
+error-body-literal src/cache_transfer.zig:failure mlx-router consumes the cache protocol reason and message fields
+error-body-literal src/cache_rdma.zig:bad mlx-router consumes the RDMA protocol reason and message fields

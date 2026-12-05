@@ -78,6 +78,8 @@ static void transfer(Link link, size_t bytes, Scenario scenario) {
                 rc, err);
         abort();
     }
+    if (scenario == clean)
+        fake_assert_cqs_empty();
     if (scenario == wrong_id)
         assert(rc == -1 && s.rc == 1);
     if (scenario == data_loss)

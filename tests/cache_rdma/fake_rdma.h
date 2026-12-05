@@ -10,4 +10,5 @@ typedef struct {
 
 const FakeStats *fake_stats(void);
 void fake_expect_transfer(uint32_t sender_qpn, const uint8_t tid[16], uint64_t bytes);
+void fake_assert_cqs_empty(void);
 void fake_drop_next_data(void);

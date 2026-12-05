@@ -46,13 +46,22 @@ static uint32_t sender;
 static uint8_t transfer_id[16];
 static uint64_t transfer_bytes;
 static int drop_data;
+static uint64_t recvs_posted, credits_granted;
 
 const FakeStats *fake_stats(void) { return &stats; }
 
 void fake_expect_transfer(uint32_t sender_qpn, const uint8_t tid[16], uint64_t bytes) {
+    recvs_posted = credits_granted = 0;
     sender = sender_qpn;
     memcpy(transfer_id, tid, sizeof transfer_id);
     transfer_bytes = bytes;
+}
+
+void fake_assert_cqs_empty(void) {
+    for (Peer *p = peers; p; p = p->next) {
+        assert(((CompletionQueue *)p->qp.recv_cq)->count == 0);
+        assert(((CompletionQueue *)p->qp.send_cq)->count == 0);
+    }
 }
 
 void fake_drop_next_data(void) { drop_data = 1; }
@@ -119,6 +128,8 @@ static int post_receive(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_re
     assert(wr->num_sge == 1 && registered(qp->pd, wr->sg_list));
     assert(peer->receives < peer->max_recv && peer->receives < queue_depth);
     peer->queue[(peer->head + peer->receives++) % queue_depth] = (Receive){wr->wr_id, *wr->sg_list};
+    if (qp->qp_num != sender)
+        ++recvs_posted;
     peer->posted_bytes += wr->sg_list->length;
     if (peer->receives > (unsigned)stats.max_recv)
         stats.max_recv = peer->receives;
@@ -142,6 +153,8 @@ static void check_control(const struct ibv_sge *sge, uint32_t posted) {
     memcpy(&total, p + 24, 8);
     memcpy(&chunk, p + 32, 4);
     memcpy(&credits, p + 36, 4);
+    credits_granted += credits;
+    assert(credits_granted <= recvs_posted);
     int valid =
         magic == 0x4D535652 && memcmp(transfer_id, p + 8, 16) == 0 && credits > 0 && credits <= posted;
     if (kind == 1) {
