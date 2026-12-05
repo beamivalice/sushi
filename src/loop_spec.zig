@@ -206,7 +206,7 @@ pub const Error = error{
 
 /// Parses `--loop-depth` (`1..max_depth`).
 pub fn parseDepth(value: []const u8) ?u32 {
-    const n = std.fmt.parseInt(u32, value, 10) catch return null;
+    const n = flag_value.parseDigits(u32, value) orelse return null;
     if (n < 1 or n > max_depth) return null;
     return n;
 }
@@ -309,20 +309,29 @@ fn dirHasReadableFile(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
     return st.kind == .file;
 }
 
-/// The largest manifest `hasBakedAdapter` reads on the stack to judge it; a larger one is judged by its loader.
+/// The largest manifest `hasBakedAdapter` reads on the stack (zero heap allocations on normal manifests);
+/// larger manifests up to `max_manifest_bytes` are validated via a temporary allocation so oversized corrupt
+/// files never wedge Download/Update.
 const max_probe_manifest_bytes = 16 * 1024;
+const max_manifest_bytes = 1024 * 1024;
 
-/// True iff `name` in `dir` is a non-empty regular file holding a JSON object. A 0-byte or unparseable manifest is no
-/// adapter, so Download can repair it instead of reporting it installed. Zero heap allocations.
-fn dirHasManifest(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
+/// True iff `name` in `dir` is a non-empty regular file (<= 1 MiB) holding a valid JSON object.
+/// A 0-byte, oversized, or unparseable manifest is no adapter, so Download can repair it instead of reporting it installed.
+pub fn dirHasManifest(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
     const f = dir.openFile(io, name, .{}) catch return false;
     defer f.close(io);
     const st = f.stat(io) catch return false;
-    if (st.kind != .file or st.size == 0) return false;
-    if (st.size > max_probe_manifest_bytes) return true;
-    var buf: [max_probe_manifest_bytes]u8 = undefined;
-    const n = f.readPositionalAll(io, buf[0..@intCast(st.size)], 0) catch return false;
-    return manifestParses(buf[0..n]);
+    if (st.kind != .file or st.size == 0 or st.size > max_manifest_bytes) return false;
+    if (st.size <= max_probe_manifest_bytes) {
+        var buf: [max_probe_manifest_bytes]u8 = undefined;
+        const n = f.readPositionalAll(io, buf[0..@intCast(st.size)], 0) catch return false;
+        return manifestParses(buf[0..n]);
+    }
+    const alloc = std.heap.page_allocator;
+    const raw = alloc.alloc(u8, @intCast(st.size)) catch return false;
+    defer alloc.free(raw);
+    const n = f.readPositionalAll(io, raw, 0) catch return false;
+    return manifestParses(raw[0..n]);
 }
 
 fn manifestParses(raw: []const u8) bool {
@@ -330,8 +339,19 @@ fn manifestParses(raw: []const u8) bool {
     if (text.len < 2 or text[0] != '{') return false;
     var scratch: [4096]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&scratch);
-    // Out of scratch only on nesting no manifest has; leave that one to the loader.
-    return std.json.validate(fba.allocator(), text) catch true;
+    return std.json.validate(fba.allocator(), text) catch |err| switch (err) {
+        error.OutOfMemory => std.json.validate(std.heap.page_allocator, text) catch false,
+    };
+}
+
+/// True iff `<model_dir>/loop/<file_name>` exists as a non-empty regular file holding a valid JSON object.
+pub fn hasBakedManifest(io: std.Io, model_dir: []const u8, file_name: []const u8) bool {
+    if (model_dir.len == 0) return false;
+    var root = std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return false;
+    defer root.close(io);
+    var sub = root.openDir(io, baked_subdir, .{}) catch return false;
+    defer sub.close(io);
+    return dirHasManifest(io, sub, file_name);
 }
 
 /// Returns the manifest filename (`loop.json` or `loop_adapter_mlx.json`) found in `dir_path`, or null.
@@ -346,7 +366,7 @@ pub fn findManifest(io: std.Io, dir_path: []const u8) ?[]const u8 {
 }
 
 /// True iff `<model_dir>/loop/` contains a recognized baked loop manifest (`loop.json` or `loop_adapter_mlx.json`)
-/// that is non-empty and parses as a JSON object. Zero heap allocations.
+/// that is non-empty (<= 1 MiB) and parses as a valid JSON object (zero heap allocations for <= 16 KiB shallow manifests).
 pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
     if (model_dir.len == 0) return false;
     var root = std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return false;
@@ -1555,4 +1575,48 @@ test "loop spec: an empty, unparseable or adapter-less loop folder never wedges 
     // With no catalog hint, the unreadable stray `loop.json` leaves the single-bundle manifest to answer.
     const unhinted = readInstalledInfo(a, io, root, null) orelse return error.TestExpectedInstalledInfo;
     try testing.expectEqualStrings(sha, &unhinted.fingerprint);
+
+    // (d) Oversized (>16 KiB) corrupt manifests are rejected by hasBakedAdapter and repaired by installStagedDir,
+    // while oversized (>16 KiB, <=1 MiB) valid JSON manifests still parse as present.
+    const big_corrupt = try a.alloc(u8, max_probe_manifest_bytes + 512);
+    defer a.free(big_corrupt);
+    @memset(big_corrupt, 'x');
+    try tmp.dir.deleteTree(io, baked_subdir);
+    try tmp.dir.createDirPath(io, baked_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop.json", .data = big_corrupt });
+    try testing.expect(!hasBakedAdapter(io, root));
+    try tmp.dir.createDirPath(io, staged_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = valid });
+    try installStagedDir(io, root, false);
+    try testing.expect(hasBakedAdapter(io, root));
+
+    // A >16 KiB valid JSON object is accepted; >1 MiB is rejected.
+    const big_valid = try a.alloc(u8, max_probe_manifest_bytes + 128);
+    defer a.free(big_valid);
+    @memset(big_valid, ' ');
+    big_valid[0] = '{';
+    big_valid[big_valid.len - 1] = '}';
+    try tmp.dir.deleteTree(io, baked_subdir);
+    try tmp.dir.createDirPath(io, baked_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop.json", .data = big_valid });
+    try testing.expect(hasBakedAdapter(io, root));
+
+    const over_cap = try a.alloc(u8, max_manifest_bytes + 16);
+    defer a.free(over_cap);
+    @memset(over_cap, ' ');
+    over_cap[0] = '{';
+    over_cap[over_cap.len - 1] = '}';
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop.json", .data = over_cap });
+    try testing.expect(!hasBakedAdapter(io, root));
+
+    // Deeply nested corrupt JSON (exhausting the 4 KiB stack validator scratch) is still rejected.
+    var deep: [5000]u8 = undefined;
+    @memset(&deep, '{');
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop.json", .data = &deep });
+    try testing.expect(!hasBakedAdapter(io, root));
+
+    // Digit-only `--loop-depth` rejects `+N` and `N_N`.
+    try testing.expectEqual(@as(?u32, 3), parseDepth("3"));
+    try testing.expectEqual(@as(?u32, null), parseDepth("+3"));
+    try testing.expectEqual(@as(?u32, null), parseDepth("0_3"));
 }

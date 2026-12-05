@@ -88,7 +88,7 @@ const shared_options = [_]Option{
 const chunk_expected = "expected " ++ settings_resolve.static_chunk_rungs_text;
 
 fn chunkRows(value: []const u8) ?u32 {
-    const n = std.fmt.parseInt(u32, value, 10) catch return null;
+    const n = @import("../flag_value.zig").parseDigits(u32, value) orelse return null;
     return if (settings_resolve.isStaticChunkRung(n)) n else null;
 }
 
@@ -826,4 +826,12 @@ test "arch flags: --loop* flags are refused by name on architectures without sup
             }
         }
     }
+}
+
+test "arch flags: digit-only integer helpers reject +N and N_N" {
+    try testing.expectEqual(@as(?u32, 4096), chunkRows("4096"));
+    try testing.expectEqual(@as(?u32, null), chunkRows("+4096"));
+    try testing.expectEqual(@as(?u32, null), chunkRows("4_096"));
+    try testing.expectError(error.InvalidDrafterDepth, @import("../dflash.zig").parseDrafterDepth("+2"));
+    try testing.expectError(error.InvalidDrafterDepth, @import("../dflash.zig").parseDrafterDepth("0_2"));
 }

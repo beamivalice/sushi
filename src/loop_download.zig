@@ -420,6 +420,14 @@ pub fn refreshUpstreamAll(io: std.Io) void {
     }
 }
 
+/// Retry failed automatic upstream checks after 5 minutes instead of suppressing them for 24 hours.
+const upstream_fail_ttl_ms: i64 = 5 * 60 * 1000;
+
+fn upstreamStale(c: *const UpstreamCacheEntry, now: i64) bool {
+    const ttl = if (c.last_ok) upstream_ttl_ms else upstream_fail_ttl_ms;
+    return c.checked_at_ms == 0 or (now - c.checked_at_ms) >= ttl;
+}
+
 /// Resolves the latest known version/fingerprint for `entry` using Tier 1 (built-in catalog floor)
 /// overlaid by any cached Tier 2 live HF result. When `allow_auto_refresh` is true AND
 /// `pack_update.autoChecksOn()` is enabled (neither `--no-update-check` nor `pack_update_check: false`),
@@ -433,8 +441,7 @@ pub fn latestFor(io: std.Io, entry: *const loop_spec.CatalogEntry, allow_auto_re
     defer unlock();
     const c = &upstream_cache[idx];
     if (auto_on and !c.checking) {
-        const stale = c.checked_at_ms == 0 or (now - c.checked_at_ms) >= upstream_ttl_ms;
-        if (stale) spawnUpstreamCheckLocked(io, idx);
+        if (upstreamStale(c, now)) spawnUpstreamCheckLocked(io, idx);
     }
     if (c.has_remote) return LatestInfo.init(c.fingerprint, c.version(), true);
     return LatestInfo.init(entry.fingerprint, entry.version, false);
@@ -838,6 +845,7 @@ fn workerRun(io: std.Io, job: *Job) void {
         const now = io_util.nowMsMonotonic(io);
         lock();
         upstream_cache[idx].checked_at_ms = now;
+        upstream_cache[idx].last_ok = true;
         upstream_cache[idx].setRemote(id.fingerprint, id.version(), revision);
         unlock();
     };
@@ -1603,4 +1611,20 @@ test "loop_download: an empty /loop manifest reads as not installed, and a stray
     populateLoopProps(a, io, &shadowed, "qwen4_moe", 40, 2048, dir, false);
     try testing.expectEqualStrings(sha, shadowed.installed_fingerprint.slice().?);
     try testing.expect(shadowed.update_available);
+}
+
+test "loop_download: failed upstream checks retry after 5 min while successful checks cache for 24 h" {
+    const t0: i64 = 100_000_000;
+    var c: UpstreamCacheEntry = .{};
+    try testing.expect(upstreamStale(&c, t0));
+
+    c.checked_at_ms = t0;
+    c.last_ok = false;
+    try testing.expect(!upstreamStale(&c, t0 + upstream_fail_ttl_ms - 1));
+    try testing.expect(upstreamStale(&c, t0 + upstream_fail_ttl_ms));
+
+    c.last_ok = true;
+    try testing.expect(!upstreamStale(&c, t0 + upstream_fail_ttl_ms));
+    try testing.expect(!upstreamStale(&c, t0 + upstream_ttl_ms - 1));
+    try testing.expect(upstreamStale(&c, t0 + upstream_ttl_ms));
 }

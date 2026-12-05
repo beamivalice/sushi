@@ -118,13 +118,18 @@ pub fn shipsHeadFromCatalog(catalog: *const CheckpointCatalog) bool {
 }
 
 /// Whether the pack ships DFly2's layers, which a load drafting with them reads.
+/// Handles both indexed multi-shard packs and unindexed single-file packs via `CheckpointCatalog` fallback.
 pub fn shipsHead(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
     if (CheckpointCatalog.currentFor(model_dir)) |cat| return shipsHeadFromCatalog(cat);
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return false;
     defer dir.close(io);
-    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 << 20)) catch return false;
-    defer allocator.free(raw);
-    return std.mem.indexOf(u8, raw, "\"model.dfly_layers.0.") != null;
+    if (dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 << 20))) |raw| {
+        defer allocator.free(raw);
+        return std.mem.indexOf(u8, raw, "\"model.dfly_layers.0.") != null;
+    } else |_| {}
+    var cat = CheckpointCatalog.open(allocator, io, model_dir) catch return false;
+    defer cat.deinit();
+    return shipsHeadFromCatalog(&cat);
 }
 
 /// Pure in-memory streamed resident split over `catalog` (zero syscalls).
@@ -308,4 +313,30 @@ test "hy4 load: DFly2 drafts by default: a launch with no --mtp and no setting t
     const config = ModelConfig{ .model_type = "hy_v4_flash" };
     try std.testing.expect(model_load_settings.mtpChoiceFor(null, &config).on);
     try std.testing.expect(!model_load_settings.mtpChoiceFor(false, &config).on);
+}
+
+test "hy4 load: a pack shipped without an index still reports the DFly2 head its shard header carries" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    // Single safetensors shard carrying a DFly2 tensor and no `model.safetensors.index.json`.
+    const hdr = "{\"model.dfly_layers.0.input_layernorm.weight\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[0,8]}}";
+    var buf: [8 + hdr.len + 8]u8 = @splat(0);
+    std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
+    @memcpy(buf[8..][0..hdr.len], hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &buf });
+
+    try t.expect(shipsHead(io, t.allocator, dir));
+
+    // A headless unindexed shard still answers false.
+    const headless_hdr = "{\"model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[0,8]}}";
+    var hbuf: [8 + headless_hdr.len + 8]u8 = @splat(0);
+    std.mem.writeInt(u64, hbuf[0..8], headless_hdr.len, .little);
+    @memcpy(hbuf[8..][0..headless_hdr.len], headless_hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &hbuf });
+    try t.expect(!shipsHead(io, t.allocator, dir));
 }

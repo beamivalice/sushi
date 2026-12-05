@@ -166,7 +166,7 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
         } else if (std.mem.eql(u8, a, "--ctx-size")) {
             if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected integer token count" } };
             i += 1;
-            opts.ctx_size = std.fmt.parseInt(u32, args[i], 10) catch
+            opts.ctx_size = flag_value.parseDigits(u32, args[i]) orelse
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected non-negative integer" } };
         } else if (std.mem.eql(u8, a, "--memory-budget-gb")) {
             if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected 0.1..512.0" } };
@@ -186,7 +186,7 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
         } else if (std.mem.eql(u8, a, "--prefill-chunk-max")) {
             if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
             i += 1;
-            const n = std.fmt.parseInt(u32, args[i], 10) catch
+            const n = flag_value.parseDigits(u32, args[i]) orelse
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
             if (!settings_resolve.isStaticChunkRung(n))
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
@@ -194,7 +194,7 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
         } else if (std.mem.eql(u8, a, "--prefill-chunk-min")) {
             if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
             i += 1;
-            const n = std.fmt.parseInt(u32, args[i], 10) catch
+            const n = flag_value.parseDigits(u32, args[i]) orelse
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
             if (!settings_resolve.isStaticChunkRung(n))
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
@@ -202,7 +202,7 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
         } else if (std.mem.eql(u8, a, "--max-concurrent")) {
             if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected integer in 1..64" } };
             i += 1;
-            const n = std.fmt.parseInt(u32, args[i], 10) catch
+            const n = flag_value.parseDigits(u32, args[i]) orelse
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected integer in 1..64" } };
             if (n == 0 or n > 64)
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected integer in 1..64" } };
@@ -235,7 +235,7 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
         } else if (std.mem.eql(u8, a, "--drop-expert")) {
             if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected positive multiple of 8" } };
             i += 1;
-            const n = std.fmt.parseInt(u16, args[i], 10) catch
+            const n = flag_value.parseDigits(u16, args[i]) orelse
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected positive multiple of 8" } };
             if (n == 0 or n % 8 != 0 or n >= 512)
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected positive multiple of 8" } };
@@ -272,7 +272,7 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
         } else if (std.mem.eql(u8, a, "--loop-depth")) {
             if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected integer in 1..8" } };
             i += 1;
-            const n = std.fmt.parseInt(u32, args[i], 10) catch
+            const n = flag_value.parseDigits(u32, args[i]) orelse
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected integer in 1..8" } };
             if (n < 1 or n > loop_spec.max_depth)
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected integer in 1..8" } };

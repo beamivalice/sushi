@@ -374,17 +374,9 @@ pub fn visitOf(mt: Meta, depth_t: usize, q: usize, li: usize) usize {
     return li + (depth_t - 1) * @as(usize, mt.coreLen());
 }
 
-/// True iff `<model_dir>/loop/loop_adapter_mlx.json` exists as a readable file. Zero heap allocations.
+/// True iff `<model_dir>/loop/loop_adapter_mlx.json` exists as a non-empty regular file holding a valid JSON object.
 pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
-    if (model_dir.len == 0) return false;
-    var root = std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return false;
-    defer root.close(io);
-    var sub = root.openDir(io, baked_subdir, .{}) catch return false;
-    defer sub.close(io);
-    const f = sub.openFile(io, manifest_filename, .{}) catch return false;
-    defer f.close(io);
-    const st = f.stat(io) catch return false;
-    return st.kind == .file;
+    return loop_spec.hasBakedManifest(io, model_dir, manifest_filename);
 }
 
 /// Reads and validates `loop_adapter_mlx.json` from `dir_path`.
@@ -1804,6 +1796,10 @@ test "qwen4_loop: visit mapping, directory discovery, default-off invariant, and
     defer loaded.deinit();
     const est = try estimateResidentBytesFromDir(testing.allocator, io, resolved);
     try testing.expectEqual(loaded.residentBytes(), est);
+
+    // A 0-byte manifest is rejected by hasBakedAdapter (matching loop_spec).
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ manifest_filename, .data = "" });
+    try testing.expect(!hasBakedAdapter(io, model_dir));
 }
 
 test "R2L-03: qwen4_loop Loaded.digest distinguishes loop_cd_omega, loop_cd_ref, and loop_cd_rms_mode and canonicalizes -0.0" {

@@ -128,17 +128,9 @@ pub fn prefetchLayer(mt: Meta, layers: usize, depth_t: usize, v: usize, lead: us
     return j;
 }
 
-/// True iff `<model_dir>/loop/loop.json` exists as a readable file. Zero heap allocations.
+/// True iff `<model_dir>/loop/loop.json` exists as a non-empty regular file holding a valid JSON object.
 pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
-    if (model_dir.len == 0) return false;
-    var root = std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return false;
-    defer root.close(io);
-    var sub = root.openDir(io, baked_subdir, .{}) catch return false;
-    defer sub.close(io);
-    const f = sub.openFile(io, "loop.json", .{}) catch return false;
-    defer f.close(io);
-    const st = f.stat(io) catch return false;
-    return st.kind == .file;
+    return loop_spec.hasBakedManifest(io, model_dir, "loop.json");
 }
 
 /// Resolves and validates the DeepSeek-V4.1 loop export directory:
@@ -799,12 +791,15 @@ test "dsv41 loop: baked <model-dir>/loop/ discovery, hasBakedAdapter, explicit o
     const f = try fakeLoop(a, .{ 24, 36 }, 3, 4, 5120, 128, 0.5, "");
     defer f.deinit(a);
 
-    // Absent `<model-dir>/loop/loop.json`: hasBakedAdapter is false and resolveDir returns null.
+    // Absent `<model-dir>/loop/loop.json` or 0-byte / corrupt manifest: hasBakedAdapter is false and resolveDir returns null.
+    try testing.expect(!hasBakedAdapter(io, root));
+    try testing.expect((try resolveDir(a, io, root, null)) == null);
+    try tmp.dir.createDirPath(io, "loop");
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = "" });
     try testing.expect(!hasBakedAdapter(io, root));
     try testing.expect((try resolveDir(a, io, root, null)) == null);
 
     // Baked `<model-dir>/loop/loop.json`: discovered when requested, untouched when loop is OFF.
-    try tmp.dir.createDirPath(io, "loop");
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = f.json });
     try testing.expect(hasBakedAdapter(io, root));
     try testing.expect((try resolveDirForSpec(testing.failing_allocator, io, root, .{})) == null);
