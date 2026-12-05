@@ -368,6 +368,11 @@ Options:
                         declared types (e.g. Python `False` -> JSON
                         `false`). Args then pass through as the model
                         emitted them (still valid JSON). Default: on.
+  --internal-key-file <path>       Mode control key (SUSHI_INTERNAL_KEY_FILE).
+  --cache-transfer-key-file <path> Cache transfer key (SUSHI_CACHE_TRANSFER_KEY_FILE).
+  --ablation-profiles-dir <path>   Profile directory (SUSHI_ABLATION_PROFILES_DIR).
+  --ablation-key-file <path>       Profile key (SUSHI_ABLATION_KEY_FILE).
+  --adaptive-tp       Prewarm resident DeepSeek STQ views for TP1, TP2 and TP4.
   --api-key <token>   Require this key on every request (OpenAI/
                         Anthropic/Gemini APIs + metrics; the chat page
                         is served open and asks for the key).
