@@ -30,6 +30,7 @@ const dsv41_loop = @import("dsv41_loop.zig");
 const dsv41_lora = @import("dsv41_lora.zig");
 const dsv41_mla = @import("dsv41_mla.zig");
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_moe = @import("dsv41_moe.zig");
 const dsv41_pipelines = @import("dsv41_pipelines.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
@@ -1661,5 +1662,137 @@ test "dsv41 loop wire: fused #2/#3/#4a/#4b parity vs unfused ref across L=1 and 
 
         // Zero late pipelines compiled across all fused #2/#3/#4a/#4b + Lever A + Lever D calls!
         try testing.expectEqual(@as(u64, 0), fused_late);
+    }
+}
+
+test "dsv41 loop wire: resident adapted MoE folds expand 0-ULP bit-exact, avoids CB submit, and seals with 0 late PSOs (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+
+    const dcfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const export_path = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_moe_expand", &dcfg, .{
+        .core = .{ 6, 7 },
+        .coda_layers = &.{7},
+        .passes = 3,
+        .lora_rank = 4,
+        .round = .trainer,
+        .seed = 0xB410,
+    });
+    defer gpa.free(export_path);
+
+    var served = try TinyServed.open(gpa, .{ .enabled = true, .dir = export_path, .depth = 3 }, false, true);
+    defer served.deinit();
+    const m = served.model();
+    const lp = m.loop.?;
+
+    try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
+    try dsv41_warm.warmKernelsFor(m, .all);
+
+    const li: usize = lp.meta.core_start;
+    const ly = &m.layers[li];
+    const saved_lora = ly.lora;
+    ly.lora = &lp.core[0];
+    defer ly.lora = saved_lora;
+
+    const mctx = m.moeCtx();
+    try testing.expect(dsv41_weights.sharedLora(ly));
+    try testing.expect(dsv41_moe.residentLayer(mctx, li));
+
+    const dim_h: usize = m.cfg.dim;
+    const hc: usize = m.cfg.hc_mult;
+    var sh_res: dsv41_weights.Shared = .{
+        .topk = &.{},
+        .topk_ratio = &.{},
+        .cand = &.{},
+        .urows = &.{},
+        .uids = &.{},
+        .usrc = &.{},
+        .uclen = &.{},
+    };
+    var sh_spec = sh_res;
+    sh_spec.spec_on = true;
+
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+
+    var late_psos: u64 = 0;
+    for ([_]usize{ 1, 2, 4 }) |L| {
+        var sc: dsv41_scope.Scope = .{ .a = gpa, .s = m.s, .rows = m.rows };
+        defer sc.deinit();
+
+        const h_buf = try gpa.alloc(f32, L * dim_h);
+        defer gpa.free(h_buf);
+        const x_buf = try gpa.alloc(f32, L * hc * dim_h);
+        defer gpa.free(x_buf);
+        const post_buf = try gpa.alloc(f32, L * hc);
+        defer gpa.free(post_buf);
+        const comb_buf = try gpa.alloc(f32, L * hc * hc);
+        defer gpa.free(comb_buf);
+        fillDet(h_buf, 0xB500 + L, 1.2);
+        fillDet(x_buf, 0xB600 + L, 1.5);
+        fillDet(post_buf, 0xB700 + L, 1.1);
+        fillDet(comb_buf, 0xB800 + L, 0.7);
+
+        const h = try sc.astype(try sc.floats(h_buf, &.{ @intCast(L), @intCast(dim_h) }), m.act);
+        const x1 = try sc.astype(try sc.floats(x_buf, &.{ @intCast(L), @intCast(hc), @intCast(dim_h) }), m.act);
+        const post = try sc.floats(post_buf, &.{ @intCast(L), @intCast(hc) });
+        const comb = try sc.floats(comb_buf, &.{ @intCast(L), @intCast(hc), @intCast(hc) });
+
+        // 1. foldsExpand is true on resident adapted layers (!spec_on) and false under spec_on.
+        const expect_fold = dsv41_kernels.hcExpandProbed();
+        try testing.expectEqual(expect_fold, dsv41_moe.foldsExpand(mctx, &sh_res, li, x1));
+        try testing.expect(!dsv41_moe.foldsExpand(mctx, &sh_spec, li, x1));
+
+        // Route picks on GPU via the real router.
+        var mix: dsv41_weights.HcMix = .{
+            .z = post,
+            .sp = .{ .pre = post, .post = post, .comb = comb },
+        };
+        const r = try dsv41_moe.router(&sc, mctx, li, h, dsv41_scope.none, &mix, false);
+
+        // 2. Folded expand path under core.sealed: 0 extra CB submits, 0 late PSOs.
+        const expand: ?dsv41_weights.Expand = if (expect_fold) .{ .x = x1, .post = post, .comb = comb } else null;
+        const y_folded = blk: {
+            core.sealed = true;
+            defer core.sealed = false;
+            const p0 = core.pipelines;
+            const submits0 = dsv41_weights.async_evals;
+            const out = try dsv41_moe.moe(&sc, mctx, li, h, &sh_res, r, &.{ post, comb }, expand);
+            try testing.expectEqual(submits0, dsv41_weights.async_evals);
+            late_psos += core.pipelines - p0;
+            break :blk out;
+        };
+        const got = try gpa.dupe(f32, try evalSlice(try sc.astype(y_folded, .float32)));
+        defer gpa.free(got);
+
+        // 3. Unfused reference: moe(..., null) + hcExpand -> must be 0-ULP bit-exact.
+        const y_sum = try dsv41_moe.moe(&sc, mctx, li, h, &sh_res, r, &.{ post, comb }, null);
+        const y_ref = if (expect_fold) try dsv41_weights.hcExpand(&sc, m.fused, x1, y_sum, post, comb) else y_sum;
+        const want = try gpa.dupe(f32, try evalSlice(try sc.astype(y_ref, .float32)));
+        defer gpa.free(want);
+        try testing.expectEqualSlices(f32, want, got);
+    }
+
+    // 4. End-to-end sealed decode across L=1..4 exercises folded expand on adapted layers with 0 late PSOs.
+    dsv41_model.resetState(m);
+    const folded_before = dsv41_moe.expands_folded;
+    core.sealed = true;
+    const p_e2e = core.pipelines;
+    const toks = [_]u32{ 5, 11, 23, 47 };
+    for ([_]usize{ 1, 2, 4 }) |L| {
+        const logits = try dsv41_model.extend(m, toks[0..L], .last);
+        defer _ = mlx.mlx_array_free(logits);
+        _ = try evalSlice(logits);
+    }
+    late_psos += core.pipelines - p_e2e;
+    core.sealed = false;
+
+    try testing.expectEqual(@as(u64, 0), late_psos);
+    if (dsv41_kernels.hcExpandProbed()) {
+        try testing.expect(dsv41_moe.expands_folded > folded_before);
     }
 }

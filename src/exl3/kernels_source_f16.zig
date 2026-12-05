@@ -1381,6 +1381,83 @@ pub const REDUCE_SHARED_SOURCE: [:0]const u8 = blk: {
     );
 };
 
+/// `REDUCE_SHARED_SOURCE` fused with 4-copy hyper-connection stream expand (`[rows, 4, ODIM]`, element type `XT`):
+/// rounds `T(float(T(a)) + float(shared[...]))` to `XT`, then writes
+/// `XT(post[k] * yv + ((c0 * x0 + c1 * x1) + (c2 * x2 + c3 * x3)))` with 10-bit mantissa-truncated `x1` and `comb`,
+/// matching `REDUCE_EXPAND_SOURCE` / `hcExpandFused` bit-for-bit.
+pub const REDUCE_SHARED_EXPAND_SOURCE: [:0]const u8 = blk: {
+    const c_head_old =
+        \\    const uint c = sg * 32u + lane;
+        \\    float a = 0.0f;
+    ;
+    const c_head_new =
+        \\    const uint c = sg * 32u + lane;
+        \\    const size_t yb = (size_t)row * (size_t)(ODIM) + base;
+        \\    const size_t xo = (size_t)row * 4u * (size_t)(ODIM) + base;
+        \\    const float shv = float(shared[yb + c]);
+        \\    float xv[4];
+        \\    for (uint j = 0u; j < 4u; j++) xv[j] = as_type<float>(as_type<uint>(float(x1[xo + j * uint(ODIM) + c])) & 0xFFFFE000u);
+        \\    float cb[16];
+        \\    for (uint i = 0u; i < 16u; i++) cb[i] = as_type<float>(as_type<uint>(comb[row * 16u + i]) & 0xFFFFE000u);
+        \\    float pv[4];
+        \\    for (uint k = 0u; k < 4u; k++) pv[k] = post[row * 4u + k];
+        \\    float a = 0.0f;
+    ;
+    const c_tail_old =
+        \\    const size_t yb = (size_t)row * (size_t)(ODIM) + base;
+        \\    y[yb + c] = T(a);
+    ;
+    const c_tail_new =
+        \\    {
+        \\#pragma clang fp contract(off)
+        \\      const float yv = float(XT(T(float(T(a)) + shv)));
+        \\      for (uint k = 0u; k < 4u; k++) {
+        \\        float p[4];
+        \\        for (uint j = 0u; j < 4u; j++) p[j] = cb[j * 4u + k] * xv[j];
+        \\        y[xo + k * uint(ODIM) + c] = XT(pv[k] * yv + ((p[0] + p[1]) + (p[2] + p[3])));
+        \\      }
+        \\    }
+    ;
+    const s_tail_old =
+        \\  const size_t yb = (size_t)row * (size_t)(ODIM) + base;
+        \\  y[yb + lane] = T(a0);
+        \\  y[yb + lane + 32u] = T(a1);
+        \\  y[yb + lane + 64u] = T(a2);
+        \\  y[yb + lane + 96u] = T(a3);
+    ;
+    const s_tail_new =
+        \\  const size_t yb = (size_t)row * (size_t)(ODIM) + base;
+        \\  const size_t xo = (size_t)row * 4u * (size_t)(ODIM) + base;
+        \\  float xv[4][4];
+        \\  for (uint u = 0u; u < 4u; u++) {
+        \\    for (uint j = 0u; j < 4u; j++) xv[u][j] = as_type<float>(as_type<uint>(float(x1[xo + j * uint(ODIM) + lane + 32u * u])) & 0xFFFFE000u);
+        \\  }
+        \\  float cb[16];
+        \\  for (uint i = 0u; i < 16u; i++) cb[i] = as_type<float>(as_type<uint>(comb[row * 16u + i]) & 0xFFFFE000u);
+        \\  float pv[4];
+        \\  for (uint k = 0u; k < 4u; k++) pv[k] = post[row * 4u + k];
+        \\  {
+        \\#pragma clang fp contract(off)
+        \\    const float yv[4] = {
+        \\      float(XT(T(float(T(a0)) + float(shared[yb + lane])))),
+        \\      float(XT(T(float(T(a1)) + float(shared[yb + lane + 32u])))),
+        \\      float(XT(T(float(T(a2)) + float(shared[yb + lane + 64u])))),
+        \\      float(XT(T(float(T(a3)) + float(shared[yb + lane + 96u])))),
+        \\    };
+        \\    for (uint u = 0u; u < 4u; u++) {
+        \\      for (uint k = 0u; k < 4u; k++) {
+        \\        float p[4];
+        \\        for (uint j = 0u; j < 4u; j++) p[j] = cb[j * 4u + k] * xv[u][j];
+        \\        y[xo + k * uint(ODIM) + lane + 32u * u] = XT(pv[k] * yv[u] + ((p[0] + p[1]) + (p[2] + p[3])));
+        \\      }
+        \\    }
+        \\  }
+    ;
+    const r0 = metalReplaceFound(REDUCE_SOURCE, c_head_old, c_head_new);
+    const r1 = metalReplaceFound(r0, c_tail_old, c_tail_new);
+    break :blk metalReplaceFound(r1, s_tail_old, s_tail_new);
+};
+
 /// `shared` is the shared expert's raw down projection and `gate[row]` its gate logit, both T = bf16. The gate and the
 /// product round to T at each step MLX's bf16 Sigmoid and Multiply do, so the sum equals the three-op chain's.
 pub const REDUCE_GATED_SHARED_SOURCE: [:0]const u8 = blk: {

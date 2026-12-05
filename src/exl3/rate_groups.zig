@@ -795,10 +795,10 @@ fn sharedNaxInts(alloc: std.mem.Allocator, in_dim: c_int, out_dim: c_int, rows: 
     const kt = @divExact(slice, 16);
     const unr: c_int = if (@rem(kt, 2) == 0 and @rem(chunk, 32) == 0) 2 else 1;
     return intArgs(alloc, .{
-        .{ "IDIM", in_dim }, .{ "ODIM", out_dim }, .{ "ROWS", rows }, .{ "GROUPS", 1 },
-        .{ "TGRP", 4 }, .{ "KPH", 1 }, .{ "NSPLIT", nsplit }, .{ "CHUNK", chunk },
-        .{ "FOLD", 0 }, .{ "NHW", n }, .{ "SB1", out_dim }, .{ "SB2", out_dim }, .{ "SB3", out_dim },
-        .{ "UNR", unr }, .{ "R32", 1 }, .{ "SW", 1 },
+        .{ "IDIM", in_dim }, .{ "ODIM", out_dim }, .{ "ROWS", rows },     .{ "GROUPS", 1 },
+        .{ "TGRP", 4 },      .{ "KPH", 1 },        .{ "NSPLIT", nsplit }, .{ "CHUNK", chunk },
+        .{ "FOLD", 0 },      .{ "NHW", n },        .{ "SB1", out_dim },   .{ "SB2", out_dim },
+        .{ "SB3", out_dim }, .{ "UNR", unr },      .{ "R32", 1 },         .{ "SW", 1 },
     });
 }
 
@@ -1666,6 +1666,8 @@ pub const DecodeOpts = struct {
     routed_nax_off: bool = false,
     /// Optional output dtype used only when the sorted BF16 NAX path fires (`null` = `out_dtype`).
     nax_out_dtype: ?mlx.mlx_dtype = null,
+    /// Optional 4-copy hyper-connection stream expand folded into `downFinishReduceSharedExpand` (requires `shared != null` and `gate == null`).
+    expand: ?StreamExpand = null,
 };
 
 /// `moeDecode` with the SwiGLU clamped at signed `limit`: `0` unclamped, `1..128` pre-SiLU (`silu(min(g, L)) * clamp(u, -L, L)`),
@@ -1678,6 +1680,7 @@ pub fn moeDecodeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, 
 pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, limit: c_int, opts: DecodeOpts) !mlx.mlx_array {
     if (limit < -128 or limit > 128) return error.InvalidExl3Clamp;
     if (rb.prefill_only) return error.Exl3SplitBankIsPrefillOnly;
+    if (opts.expand != null and (shared == null or gate != null)) return error.BadExl3Shape;
     const geo = raggedGeometry(rb, topk);
     var ov = raggedOverrides();
     if (opts.routed_nax_off) ov.routed_nax_off = true;
@@ -1686,7 +1689,7 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
     const need_slots = policy.standalonePrepared(geo, rows, ov) or rows >= policy.ROUTED_NAX_MIN_ROWS;
     const nslots: c_int = if (need_slots) @intCast(mlx.mlx_array_size(slots)) else 0;
     const dp = policy.decodePolicy(.none, geo, rows, nslots, device.current(), false, ov);
-    if (dp.routed_nax_prefill and shared == null and gate == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32) {
+    if (dp.routed_nax_prefill and shared == null and gate == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32) {
         const xdt = mlx.mlx_array_dtype(x);
         if (xdt == .bfloat16 or xdt == .float16) {
             const y = try moePrefillFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, opts.nax_out_dtype orelse out_dtype, true);
@@ -1717,6 +1720,9 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
         break :blk try downPreparedMixed(s, middle, rb, slots, downs, group);
     } else try downMixed(s, inner, rb, slots, downs, limit);
     defer _ = mlx.mlx_array_free(down);
+    if (opts.expand) |e| {
+        return kernels.downFinishReduceSharedExpand(s, down, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype, shared.?, e.x, e.post, e.comb);
+    }
     return kernels.downFinishReduceWithShared(s, down, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype, shared, gate, false);
 }
 

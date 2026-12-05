@@ -444,8 +444,8 @@ pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
     const scores = try sc.reshape(try sc.astype(wts, .float32), &.{ci(L) * k});
     try dec.requireTable();
     exl3.kernels.setDecodeParams(dec);
-    // `shared.layer.expand`: the new stream rather than the sum, written by the reduce where it can, else by `hcExpand`.
-    const expand: ?Expand = if (shared == .layer) shared.layer.expand else null;
+    // `shared.expandOf()`: the new stream rather than the sum, written directly by the finish reduce.
+    const expand: ?Expand = shared.expandOf();
     // The decode reduce returns one row as `[dim]`.
     if (L <= exl3.kernels.DECODE_ROWS_MAX) {
         if (shared == .layer) {
@@ -456,8 +456,12 @@ pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
         const sy = try shared.value(sc, x);
         // The shared chain left its own codec active.
         exl3.kernels.setDecodeParams(dec);
-        const y = try sc.reshape(try sc.keep(try exl3.rate_groups.moeDecodeClamped(sc.s, x, rb, flat, scores, k, .float32, sy, null, limit)), &.{ ci(L), ci(dim(x, 1)) });
-        return if (expand) |e| w_mod.hcExpand(sc, shared.layer.fused, e.x, try sc.astype(y, shared.layer.act), e.post, e.comb) else y;
+        if (expand) |e| {
+            const epi: exl3.rate_groups.StreamExpand = .{ .x = e.x, .post = e.post, .comb = e.comb };
+            const y = try sc.keep(try exl3.rate_groups.moeDecodeClampedWith(sc.s, x, rb, flat, scores, k, .float32, sy, null, limit, .{ .expand = epi }));
+            return sc.reshape(y, mlx.getShape(e.x));
+        }
+        return sc.reshape(try sc.keep(try exl3.rate_groups.moeDecodeClamped(sc.s, x, rb, flat, scores, k, .float32, sy, null, limit)), &.{ ci(L), ci(dim(x, 1)) });
     }
     if (shared == .layer) {
         if (try prefillWithShared(sc, shared.layer.ly, limit, rb, x, flat, scores, k, early)) |y| return y;
@@ -562,7 +566,7 @@ pub fn foldsExpand(ctx: MoeCtx, sh: *const Shared, li: usize, x1: A) bool {
         (sh.spec_on or (residentLayer(ctx, li) and ctx.layers[li].shared[0].stq != null)) and ctx.experts.* == .hook
     else
         ctx.dspark != null and ctx.layers[li].shared[0].stq != null;
-    return !tp.on() and !w_mod.sharedLora(&ctx.layers[li]) and ctx.fused and mlx.streamIsGpu(ctx.s) and resident_or_dspark and sh.img.ctx == null and ctx.cfg.expert_dec != null and
+    return !tp.on() and (!w_mod.sharedLora(&ctx.layers[li]) or !sh.spec_on) and ctx.fused and mlx.streamIsGpu(ctx.s) and resident_or_dspark and sh.img.ctx == null and ctx.cfg.expert_dec != null and
         rows <= exl3.kernels.DECODE_ROWS_MAX and ctx.trace == null and ctx.tap == null and ctx.prof(rows) == null and
         kernels.hcExpandServes(x1) and mlx.mlx_array_dtype(x1) == ctx.act;
 }
@@ -609,15 +613,23 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
         // layer is only submitted: the next layer's picks depend on it, so their read is the one wait per layer.
         // On Cooler resident layers the host never reads the picks, so skip the per-layer CB split.
         const early = !ctx.sync_layers and dim(h, 0) <= exl3.kernels.DECODE_ROWS_MAX;
-        if (early and !(mlx.engine.isStream(ctx.s) and residentLayer(ctx, li))) try w_mod.submitWith(r.idx, ride);
+        const resident_engine = mlx.engine.isStream(ctx.s) and residentLayer(ctx, li);
+        if (early and !resident_engine) try w_mod.submitWith(r.idx, ride);
         // A wide chunk's shared expert rides the routed launches when the trellis chain takes it there, and so does a
         // resident layer's at decode widths: no host read of its picks waits for a chain of its own to hide behind.
         const wide = !w_mod.sharedLora(ly) and ctx.tap == null and ctx.shared_fold and dim(h, 0) > exl3.kernels.DECODE_ROWS_MAX and ly.shared[0].stq != null;
         const rides = !w_mod.sharedLora(ly) and !wide and ctx.tap == null and pf == null and ly.shared[0].stq != null and residentLayer(ctx, li);
-        const sy: SharedOp = if (wide) .{ .layer = ctx.sharedLayer(li, null) } else if (rides) .{ .layer = ctx.sharedLayer(li, expand) } else .{ .array = try w_mod.sharedExpert(sc, ctx.sharedLayer(li, null), h) };
-        if (sy == .array) {
-            if (early) try w_mod.submit(sy.array);
-            if (pf) |p| try p.mark(.shared, &.{sy.array});
+        const sy: SharedOp = if (wide)
+            .{ .layer = ctx.sharedLayer(li, null) }
+        else if (rides)
+            .{ .layer = ctx.sharedLayer(li, expand) }
+        else blk: {
+            const sa = try w_mod.sharedExpert(sc, ctx.sharedLayer(li, null), h);
+            break :blk if (expand) |e| .{ .array_expand = .{ .y = sa, .expand = e } } else .{ .array = sa };
+        };
+        if (sy.precomputed()) |sa| {
+            if (early and !resident_engine) try w_mod.submit(sa);
+            if (pf) |p| try p.mark(.shared, &.{sa});
         }
         const host0 = if (pf != null and hk.host_ns != null) hk.host_ns.?(hk.ctx) else 0;
         const out = try sc.astype(try hk.apply(hk.ctx, sc, li, h, r.idx, r.wts, r.logits, r.local, sy), ctx.act);
