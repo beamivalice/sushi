@@ -36,6 +36,24 @@ pub const max_groups = group_layout.max_groups;
 /// offsets into the ragged trellis in u32 words, and the expert's index inside its group.
 pub const META_WORDS: usize = 8;
 
+/// Patch a TP1 metadata copy in place. Trellis offsets here count uint32
+/// words while the checkpoint's n counts uint16 elements per tile.
+pub fn shiftExpertMeta(meta: []u32, pair_major: bool, hidden_tiles: u32, inter_tile_lo: u32) !void {
+    if (meta.len % META_WORDS != 0 or inter_tile_lo % 8 != 0) return error.BadExl3Shape;
+    for (0..meta.len / META_WORDS) |eid| {
+        const row = meta[eid * META_WORDS ..][0..META_WORDS];
+        for (0..3) |pi| {
+            if (pair_major == (pi == 2)) continue;
+            const tiles = @as(u64, hidden_tiles) * inter_tile_lo;
+            const rate = row[pi];
+            if (exl3.kFromPackedDim(rate) == null) return error.BadExl3Shape;
+            const delta = std.math.mul(u64, tiles, rate / 2) catch return error.ResidentBytesOverflow;
+            const offset = std.math.cast(u32, delta) orelse return error.ResidentBytesOverflow;
+            row[4 + pi] = std.math.add(u32, row[4 + pi], offset) catch return error.ResidentBytesOverflow;
+        }
+    }
+}
+
 /// One rate group's slots in a streamed layer: `slots` slots at the group's gate, up and down rates.
 pub const Pool = struct { slots: u32, rates: [3]u32 };
 
@@ -57,6 +75,9 @@ pub const Ragged = struct {
     experts: u32 = 0,
     hidden: c_int = 0,
     inter: c_int = 0,
+    /// Channel offset in the resident expert. Group trellises keep their full shape.
+    inter_lo: ?c_int = null,
+    inter_stride: c_int = 0,
     /// Set by `initSplit`: its pools share no one trellis, which the decode kernels index.
     prefill_only: bool = false,
     /// Every projection's tiles are in `layout.tileMajor` order, which only the funnel decode kernels read.
@@ -69,6 +90,19 @@ pub const Ragged = struct {
         for (&o, 0..) |*v, i| v.* = @intCast(i);
         break :blk o;
     },
+
+    pub fn shardMeta(self: *const Ragged, s: mlx.mlx_stream, inter_lo: u32) !mlx.mlx_array {
+        if (self.hidden <= 0 or self.inter <= 0 or inter_lo >= self.inter or inter_lo % 128 != 0)
+            return error.BadExl3Shape;
+        const len = @as(usize, self.experts) * META_WORDS;
+        if (mlx.mlx_array_size(self.meta) != len) return error.BadExl3Shape;
+        try mlx.check(mlx.mlx_array_eval(self.meta));
+        const source = mlx.mlx_array_data_uint32(self.meta) orelse return error.Unreadable;
+        const words = try std.heap.page_allocator.dupe(u32, source[0..len]);
+        defer std.heap.page_allocator.free(words);
+        try shiftExpertMeta(words, self.tile_major, @intCast(@divExact(self.hidden, 16)), inter_lo / 16);
+        return metaTable(s, words);
+    }
 
     /// Builds the ragged storage from per-group banks (lazy or evaluated); the banks stay the caller's.
     pub fn init(s: mlx.mlx_stream, banks: []const root.Bank) !Ragged {
@@ -455,6 +489,7 @@ fn classesOf(rb: *const Ragged, down: bool, out: *[max_groups]rg_kernels.RateCla
 
 const KernelEntry = struct {
     kind: rg_kernels.Kind,
+    resident: bool = false,
     group: c_int,
     limit: c_int,
     tile_major: bool,
@@ -472,14 +507,14 @@ fn header(alloc: std.mem.Allocator, dec: exl3.Decode) ![:0]const u8 {
 
 /// A kernel per (codebook, window, table, rate classes): the name spells all four, since MLX keys its
 /// libraries by name.
-fn mixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, limit: c_int, group: c_int, tile_major: bool) !mlx.mlx_fast_metal_kernel {
+fn mixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, limit: c_int, group: c_int, tile_major: bool, resident: bool) !mlx.mlx_fast_metal_kernel {
     const dec = kernels.activeDecode();
     const down = kind.isDown();
     const slot = for (kernel_cache.items) |*k| {
-        if (k.kind == kind and k.group == group and k.limit == limit and k.tile_major == tile_major and k.count == classes.len and std.mem.eql(u8, std.mem.sliceAsBytes(k.classes[0..k.count]), std.mem.sliceAsBytes(classes)) and
+        if (k.resident == resident and k.kind == kind and k.group == group and k.limit == limit and k.tile_major == tile_major and k.count == classes.len and std.mem.eql(u8, std.mem.sliceAsBytes(k.classes[0..k.count]), std.mem.sliceAsBytes(classes)) and
             k.decode.codebook == dec.codebook and k.decode.window == dec.window and k.decode.table == dec.table) break &k.kernel;
     } else blk: {
-        var e: KernelEntry = .{ .kind = kind, .group = group, .limit = limit, .tile_major = tile_major, .classes = undefined, .count = classes.len, .decode = dec, .kernel = null };
+        var e: KernelEntry = .{ .resident = resident, .kind = kind, .group = group, .limit = limit, .tile_major = tile_major, .classes = undefined, .count = classes.len, .decode = dec, .kernel = null };
         @memcpy(e.classes[0..classes.len], classes);
         try kernel_cache.append(std.heap.page_allocator, e);
         break :blk &kernel_cache.items[kernel_cache.items.len - 1].kernel;
@@ -498,6 +533,7 @@ fn mixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, lim
     for (classes) |c| try name.print(alloc, "_{d}x{d}", .{ c.gate, c.up });
     if (limit > 0) try name.print(alloc, "_clamp{d}", .{limit}) else if (limit < 0) try name.print(alloc, "_pclamp{d}", .{@abs(limit)});
     if (tile_major) try name.appendSlice(alloc, "_tm");
+    if (resident) try name.appendSlice(alloc, "_resident");
     try name.append(alloc, 0);
     const ins: []const [*:0]const u8 = switch (kind) {
         .pair, .pair_split => &.{ "x", "suhg", "suhu", "tg", "tu", "slots", "meta" },
@@ -506,10 +542,10 @@ fn mixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, lim
         .down_prepared => &.{ "middle", "trellis", "slots", "meta" },
     };
     const outs: []const [*:0]const u8 = if (down) &.{"y"} else &.{ "yg", "yu" };
-    return kernels.getNamedKernel(slot, @ptrCast(name.items.ptr), ins, outs, src, try header(alloc, dec));
+    return kernels.getNamedKernel(slot, @ptrCast(name.items.ptr), ins, outs, if (resident) try rg_kernels.residentBody(alloc, src, .mixed(kind, group, !tile_major, tile_major)) else src, try header(alloc, dec));
 }
 
-pub const DecodeKey = struct { in_dim: c_int, out_dim: c_int, nslots: c_int, topk: c_int, down: bool, layout: kernels.GemvLayout, group: c_int = 0, split_proj: bool = false, nsplit: c_int = 0 };
+pub const DecodeKey = struct { stride: c_int = 0, lo: c_int = 0, in_dim: c_int, out_dim: c_int, nslots: c_int, topk: c_int, down: bool, layout: kernels.GemvLayout, group: c_int = 0, split_proj: bool = false, nsplit: c_int = 0 };
 
 pub var decode_cfgs: kernel_src.CfgCache(DecodeKey, 16) = .{};
 
@@ -531,6 +567,10 @@ fn decodeLaunch(alloc: std.mem.Allocator, key: DecodeKey) !fuse.Launch {
         tgs = .{ tiles_x, key.nslots, if (key.split_proj) nsplit * 2 else nsplit };
         try ints.append(alloc, .{ .name = "NSPLIT", .value = nsplit });
         try ints.append(alloc, .{ .name = "TOPK", .value = key.topk });
+    }
+    if (key.stride != 0) {
+        try ints.append(alloc, .{ .name = "OT_STRIDE", .value = key.stride });
+        try ints.append(alloc, .{ .name = "OT_LO", .value = key.lo });
     }
     try ints.append(alloc, .{ .name = "IDIM", .value = key.in_dim });
     try ints.append(alloc, .{ .name = "ODIM", .value = key.out_dim });
@@ -578,8 +618,8 @@ pub fn getOut(v: mlx.mlx_vector_array, i: usize) !mlx.mlx_array {
 /// Gate and up inner planes (f32, one per K split) for every slot.
 fn pairMixed(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, topk: c_int, classes: []const rg_kernels.RateClass) ![2]mlx.mlx_array {
     const nslots: c_int = @intCast(mlx.mlx_array_size(slots));
-    const cfg = try decodeConfig(.{ .in_dim = rb.hidden, .out_dim = rb.inter, .nslots = nslots, .topk = topk, .down = false, .layout = kernels.gemvLayout(@divExact(rb.inter, 16)) });
-    const ov = try kernels.applyOuts(s, try mixedKernel(.pair, classes, 0, 0, rb.tile_major), &.{ x, rb.suh[0], rb.suh[1], rb.trellis[0], rb.trellis[1], slots, rb.meta }, cfg, 2);
+    const cfg = try decodeConfig(.{ .stride = @divExact(rb.inter_stride, 16), .lo = @divExact(rb.inter_lo orelse 0, 16), .in_dim = rb.hidden, .out_dim = rb.inter, .nslots = nslots, .topk = topk, .down = false, .layout = kernels.gemvLayout(@divExact(rb.inter, 16)) });
+    const ov = try kernels.applyOuts(s, try mixedKernel(.pair, classes, 0, 0, rb.tile_major, rb.inter_lo != null), &.{ x, rb.suh[0], rb.suh[1], rb.trellis[0], rb.trellis[1], slots, rb.meta }, cfg, 2);
     defer _ = mlx.mlx_vector_array_free(ov);
     const g = try getOut(ov, 0);
     errdefer _ = mlx.mlx_array_free(g);
@@ -589,8 +629,8 @@ fn pairMixed(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.
 /// The fused SwiGLU mid and down GEMV: f16 inner down planes [nslots, hidden].
 fn downMixed(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, classes: []const rg_kernels.RateClass, limit: c_int) !mlx.mlx_array {
     const nslots: c_int = @intCast(mlx.mlx_array_size(slots));
-    const cfg = try decodeConfig(.{ .in_dim = rb.inter, .out_dim = rb.hidden, .nslots = nslots, .topk = 0, .down = true, .layout = kernels.gemvLayout(@divExact(rb.hidden, 16)) });
-    const ov = try kernels.applyOuts(s, try mixedKernel(.down, classes, limit, 0, rb.tile_major), &.{ inner[0], inner[1], rb.trellis[2], rb.svh[0], rb.svh[1], rb.suh[2], slots, rb.meta }, cfg, 1);
+    const cfg = try decodeConfig(.{ .stride = @divExact(rb.inter_stride, 16), .lo = @divExact(rb.inter_lo orelse 0, 16), .in_dim = rb.inter, .out_dim = rb.hidden, .nslots = nslots, .topk = 0, .down = true, .layout = kernels.gemvLayout(@divExact(rb.hidden, 16)) });
+    const ov = try kernels.applyOuts(s, try mixedKernel(.down, classes, limit, 0, rb.tile_major, rb.inter_lo != null), &.{ inner[0], inner[1], rb.trellis[2], rb.svh[0], rb.svh[1], rb.suh[2], slots, rb.meta }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     return getOut(ov, 0);
 }
@@ -599,19 +639,20 @@ fn downMixed(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, slot
 /// x, 72 times a slot at DeepSeek's width): the planes `pairMixed` writes, byte for byte.
 fn pairPreparedMixed(s: mlx.mlx_stream, prep: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, topk: c_int, classes: []const rg_kernels.RateClass, group: c_int) ![2]mlx.mlx_array {
     const nslots: c_int = @intCast(mlx.mlx_array_size(slots));
-    const cfg = try decodeConfig(.{ .in_dim = rb.hidden, .out_dim = rb.inter, .nslots = nslots, .topk = topk, .down = false, .layout = kernels.groupedLayout(kernels.gemvLayout(@divExact(rb.inter, 16)), group), .group = group, .split_proj = true });
-    const ov = try kernels.applyOuts(s, try mixedKernel(.pair_prepared, classes, 0, group, rb.tile_major), &.{ prep, rb.trellis[0], rb.trellis[1], slots, rb.meta }, cfg, 2);
+    const cfg = try decodeConfig(.{ .stride = @divExact(rb.inter_stride, 16), .lo = @divExact(rb.inter_lo orelse 0, 16), .in_dim = rb.hidden, .out_dim = rb.inter, .nslots = nslots, .topk = topk, .down = false, .layout = kernels.groupedLayout(kernels.gemvLayout(@divExact(rb.inter, 16)), group), .group = group, .split_proj = true });
+    const ov = try kernels.applyOuts(s, try mixedKernel(.pair_prepared, classes, 0, group, rb.tile_major, rb.inter_lo != null), &.{ prep, rb.trellis[0], rb.trellis[1], slots, rb.meta }, cfg, 2);
     defer _ = mlx.mlx_vector_array_free(ov);
     const g = try getOut(ov, 0);
     errdefer _ = mlx.mlx_array_free(g);
     return .{ g, try getOut(ov, 1) };
 }
 
-const MidKey = struct { dim: c_int, nslots: c_int, nsplit: c_int };
+const MidKey = struct { stride: c_int, lo: c_int, dim: c_int, nslots: c_int, nsplit: c_int };
 
 var mid_cfgs: kernel_src.CfgCache(MidKey, 16) = .{};
 
-var mid_kernels: [8]struct { limit: c_int = 0, kernel: ?mlx.mlx_fast_metal_kernel = null } = @splat(.{});
+const MidSlots = [8]struct { limit: c_int = 0, kernel: ?mlx.mlx_fast_metal_kernel = null };
+var mid_kernels: [2]MidSlots = @splat(@splat(.{}));
 
 /// The SwiGLU mid and the down input's Hadamard once per slot, `[nslots, inter]` f16: what the fused-mid down
 /// otherwise re-derives in every threadgroup of the slot.
@@ -621,7 +662,7 @@ pub fn midMixed(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, s
 
 fn midMixedSlots(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, nslots: c_int, limit: c_int) !mlx.mlx_array {
     const nsplit: c_int = @intCast(kernels.pairSplitCountFor(rb.hidden));
-    const key: MidKey = .{ .dim = rb.inter, .nslots = nslots, .nsplit = nsplit };
+    const key: MidKey = .{ .stride = @divExact(rb.inter_stride, 16), .lo = @divExact(rb.inter_lo orelse 0, 16), .dim = rb.inter, .nslots = nslots, .nsplit = nsplit };
     const cfg = mid_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -630,10 +671,11 @@ fn midMixedSlots(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, 
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", rb.inter));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSPLIT", nsplit));
+        if (rb.inter_lo != null) try addResidentArgs(c, key.stride, key.lo);
         mid_cfgs.put(key, c);
         break :blk c;
     };
-    const slot = for (&mid_kernels) |*k| {
+    const slot = for (&mid_kernels[@intFromBool(rb.inter_lo != null)]) |*k| {
         if (k.kernel == null or k.limit == limit) break k;
     } else return error.Exl3GroupMissing;
     if (slot.kernel == null) {
@@ -641,14 +683,14 @@ fn midMixedSlots(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, 
         const clamped = if (limit != 0) try rg_kernels.clampSwiglu(alloc, src_fused.DECODE_MID_SOURCE, limit) else null;
         defer if (clamped) |c| alloc.free(c);
         const text: []const u8 = clamped orelse src_fused.DECODE_MID_SOURCE;
-        const src = try alloc.allocSentinel(u8, text.len, 0);
+        const src = if (rb.inter_lo != null) try rg_kernels.residentBody(alloc, text, .{ .down = true, .mid = true }) else try alloc.dupeSentinel(u8, text, 0);
         defer alloc.free(src);
-        @memcpy(src, text);
+        const suffix = if (rb.inter_lo != null) "_resident" else "";
         var name_buf: [64]u8 = undefined;
         const name = if (limit < 0)
-            try std.fmt.bufPrint(&name_buf, "sushi_exl3_rg_mid_pclamp{d}\x00", .{@abs(limit)})
+            try std.fmt.bufPrint(&name_buf, "sushi_exl3_rg_mid_pclamp{d}{s}\x00", .{ @abs(limit), suffix })
         else
-            try std.fmt.bufPrint(&name_buf, "sushi_exl3_rg_mid_clamp{d}\x00", .{limit});
+            try std.fmt.bufPrint(&name_buf, "sushi_exl3_rg_mid_clamp{d}{s}\x00", .{ limit, suffix });
         slot.limit = limit;
         slot.kernel = try kernels.getNamedKernel(&slot.kernel, @ptrCast(name.ptr), &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots" }, &.{"prepared"}, src, "");
     }
@@ -660,8 +702,8 @@ fn midMixedSlots(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, 
 /// The down GEMV on `midMixed`'s inputs: the plane `downMixed` writes, byte for byte.
 fn downPreparedMixed(s: mlx.mlx_stream, middle: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, classes: []const rg_kernels.RateClass, group: c_int) !mlx.mlx_array {
     const nslots: c_int = @intCast(mlx.mlx_array_size(slots));
-    const cfg = try decodeConfig(.{ .in_dim = rb.inter, .out_dim = rb.hidden, .nslots = nslots, .topk = 0, .down = true, .layout = kernels.groupedLayout(kernels.gemvLayout(@divExact(rb.hidden, 16)), group), .group = group });
-    const ov = try kernels.applyOuts(s, try mixedKernel(.down_prepared, classes, 0, group, rb.tile_major), &.{ middle, rb.trellis[2], slots, rb.meta }, cfg, 1);
+    const cfg = try decodeConfig(.{ .stride = @divExact(rb.inter_stride, 16), .lo = @divExact(rb.inter_lo orelse 0, 16), .in_dim = rb.inter, .out_dim = rb.hidden, .nslots = nslots, .topk = 0, .down = true, .layout = kernels.groupedLayout(kernels.gemvLayout(@divExact(rb.hidden, 16)), group), .group = group });
+    const ov = try kernels.applyOuts(s, try mixedKernel(.down_prepared, classes, 0, group, rb.tile_major, rb.inter_lo != null), &.{ middle, rb.trellis[2], slots, rb.meta }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     return getOut(ov, 0);
 }
@@ -686,10 +728,11 @@ pub const SharedLane = struct {
         const u = mlx.getShape(bank.up.trellis);
         const d = mlx.getShape(bank.down.trellis);
         if (g.len != 4 or u.len != 4 or d.len != 4 or g[0] != 1 or u[0] != 1 or d[0] != 1) return null;
-        if (d[1] != g[2] or d[2] != g[1]) return null;
+        const ot = if (bank.gate.columns) |col| col.ot else g[2];
+        if (d[1] != ot or d[2] != g[1]) return null;
         if (g[3] != u[3] or g[3] != d[3] or !kernels.laneServesRate(g[3])) return null;
         const rate = exl3.kFromPackedDim(@intCast(g[3])) orelse return null;
-        return .{ .n = rate.n, .pair_coop = kernels.oneRowCoopServes(g[1], g[2]), .down_coop = kernels.oneRowCoopServes(d[1], d[2]), .hidden = g[1] * 16, .inter = g[2] * 16 };
+        return .{ .n = rate.n, .pair_coop = kernels.oneRowCoopServes(g[1], ot), .down_coop = kernels.oneRowCoopServes(d[1], d[2]), .hidden = g[1] * 16, .inter = ot * 16 };
     }
 
     pub fn fits(self: *const SharedLane, rb: *const Ragged) bool {
@@ -707,6 +750,8 @@ pub const FuseStage = enum { prep, pair, mid, down };
 
 /// What shapes a fused stage's kernel and launch.
 pub const FuseKey = struct {
+    inter_stride: c_int = 0,
+    inter_lo: c_int = 0,
     stage: FuseStage,
     nslots: c_int,
     rows: c_int,
@@ -987,7 +1032,12 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
     const coded = k.stage == .pair or k.stage == .down;
     const a = try routedPart(alloc, k, if (coded) try headerOf(alloc, k.dec) else "");
     const b = try sharedPart(alloc, k, if (coded) try headerOf(alloc, k.sdec) else "");
-    const src = try fuse.source(alloc, a, b);
+    const full = try fuse.source(alloc, a, b);
+    const resident = k.inter_stride != 0 and k.stage != .prep;
+    var rules = rg_kernels.ResidentRules.mixed(if (k.stage == .pair) .pair_prepared else .down_prepared, k.group, !k.tile_major, k.tile_major);
+    if (k.stage == .mid) rules = .{ .down = true, .mid = true };
+    rules.shared_nax_pair = k.stage == .pair and k.shared_nax;
+    const src = if (resident) try rg_kernels.residentBody(alloc, full, rules) else full;
     const head = try fuse.header(alloc, a, b);
     var name: std.ArrayList(u8) = .empty;
     try name.print(alloc, "sushi_exl3_fz_{s}_{s}_w{d}", .{ @tagName(k.stage), @tagName(k.dec.codebook), k.dec.window.bits() });
@@ -1004,11 +1054,15 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
     if (k.coop) try name.appendSlice(alloc, if (k.rows == 1) "_one" else "_shared_rows");
     if (k.shared_nax) try name.appendSlice(alloc, "_snax");
     if (k.tile_major) try name.appendSlice(alloc, "_tm");
+    if (resident) try name.appendSlice(alloc, "_resident");
     try name.append(alloc, 0);
     var slot: ?mlx.mlx_fast_metal_kernel = null;
     const kernel = try kernels.getNamedKernel(&slot, @ptrCast(name.items.ptr), try fuse.insOf(alloc, a, b), try fuse.outsOf(alloc, a, b), src, head);
     errdefer _ = mlx.mlx_fast_metal_kernel_free(kernel);
-    return .{ .kernel = kernel, .cfg = try fuse.config(alloc, a.launch, b.launch, k.b_first) };
+    const cfg = try fuse.config(alloc, a.launch, b.launch, k.b_first);
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    if (resident) try addResidentArgs(cfg, @divExact(k.inter_stride, 16), @divExact(k.inter_lo, 16));
+    return .{ .kernel = kernel, .cfg = cfg };
 }
 
 /// The pointer stays valid until the next stage is built.
@@ -1191,6 +1245,8 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     const shared_pair_nsplit = dp.shared_pair_nsplit;
     const shared_down_nsplit = dp.shared_down_nsplit;
     var key: FuseKey = .{
+        .inter_stride = rb.inter_stride,
+        .inter_lo = rb.inter_lo orelse 0,
         .stage = .prep,
         .nslots = nslots,
         .rows = rows,
@@ -2061,6 +2117,16 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
     const trellis = projOf(rb.views[g], pi).trellis;
     const tab: kernels.WindowTable = .{ .starts = starts, .nlives = nlives, .nwin = len };
     const order: kernels.TileOrder = if (rb.tile_major) .tile_major else .pack;
+    if (rb.inter_lo) |inter_lo| {
+        const tiles: kernels.TileView = if (pi == 2)
+            .{ .it_lo = @divExact(inter_lo, 16), .it = @divExact(rb.inter, 16), .ot = @divExact(rb.hidden, 16) }
+        else
+            .{ .ot_lo = @divExact(inter_lo, 16), .it = @divExact(rb.hidden, 16), .ot = @divExact(rb.inter, 16) };
+        return switch (x) {
+            .f16 => |a| kernels.residentGemmSorted(s, a, null, trellis, w.local, win, tab, order, tiles, into),
+            .i8 => |p| kernels.residentGemmSorted(s, p.q, p.scales, trellis, w.local, win, tab, order, tiles, into),
+        };
+    }
     return switch (x) {
         .f16 => |a| if (into) |t|
             kernels.innerGemmSortedTableOrderedInto(s, a, trellis, w.local, win, true, tab, order, t)
@@ -2254,9 +2320,9 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
         _ = mlx.mlx_array_free(a);
     };
     var mid: ?PrepAct = if (use_i8)
-        .{ .i8 = try kernels.midSwigluPrepWithLimitI8(s, gu_gate.?, gu_up.?, rb.svh[0], rb.svh[1], rb.suh[2], sw.sorted, rb.inter, n, limit) }
+        .{ .i8 = try kernels.midWithScaleViewI8(s, gu_gate.?, gu_up.?, rb.svh[0], rb.svh[1], rb.suh[2], sw.sorted, rb.inter, n, limit, rb.inter_stride, rb.inter_lo orelse 0) }
     else
-        .{ .f16 = try kernels.midSwigluPrepWithLimit(s, gu_gate.?, gu_up.?, rb.svh[0], rb.svh[1], rb.suh[2], sw.sorted, rb.inter, n, limit) };
+        .{ .f16 = try kernels.midWithScaleView(s, gu_gate.?, gu_up.?, rb.svh[0], rb.svh[1], rb.suh[2], sw.sorted, rb.inter, n, limit, rb.inter_stride, rb.inter_lo orelse 0) };
     _ = mlx.mlx_array_free(gu_gate.?);
     gu_gate = null;
     _ = mlx.mlx_array_free(gu_up.?);
@@ -2272,9 +2338,11 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
 const PrefillStage = enum { prep, mid, prep_i8, mid_i8, prep_shared_i8, mid_shared_i8 };
 
 /// What shapes a prefill stage's launch: `n` routed slots (`rows * topk`) beside the shared expert's `rows`.
-const PrefillGeo = struct { hidden: c_int, inter: c_int, n: c_int, rows: c_int, topk: c_int, limit: c_int };
+const PrefillGeo = struct { inter_stride: c_int = 0, inter_lo: c_int = 0, hidden: c_int, inter: c_int, n: c_int, rows: c_int, topk: c_int, limit: c_int };
 
 const PrefillFused = struct { kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, grid: [7]u32 };
+
+var resident_mid_kernels: [6]?mlx.mlx_fast_metal_kernel = @splat(null);
 
 var prefill_fused_kernels: [6]?mlx.mlx_fast_metal_kernel = @splat(null);
 
@@ -2393,19 +2461,29 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
 }
 
 /// The two-part launch of `stage` over `g`; the config is the caller's to free.
+fn addResidentArgs(cfg: mlx.mlx_fast_metal_kernel_config, stride: c_int, lo: c_int) !void {
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "OT_STRIDE", stride));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "OT_LO", lo));
+}
+
 fn prefillFused(stage: PrefillStage, g: PrefillGeo) !PrefillFused {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
     const p = try prefillParts(alloc, stage, g);
-    const slot = &prefill_fused_kernels[@backingInt(stage)];
+    const resident = g.inter_stride != 0 and (stage == .mid or stage == .mid_i8 or stage == .mid_shared_i8);
+    const slot = if (resident) &resident_mid_kernels[@backingInt(stage)] else &prefill_fused_kernels[@backingInt(stage)];
     const kernel = slot.* orelse blk: {
-        const src = try fuse.sourceRuntime(alloc, p.a, p.b);
+        const full = try fuse.sourceRuntime(alloc, p.a, p.b);
+        const src = if (resident) try rg_kernels.residentPrefillMid(alloc, full) else full;
         const head = try fuse.header(alloc, p.a, p.b);
-        const name = try std.fmt.allocPrintSentinel(alloc, "sushi_exl3_fz_prefill_{s}", .{@tagName(stage)}, 0);
+        const name = try std.fmt.allocPrintSentinel(alloc, "sushi_exl3_fz_prefill_{s}{s}", .{ @tagName(stage), if (resident) "_resident" else "" }, 0);
         break :blk try kernels.getNamedKernel(slot, name.ptr, try fuse.insOfRuntime(alloc, p.a, p.b), try fuse.outsOf(alloc, p.a, p.b), src, head);
     };
-    return .{ .kernel = kernel, .cfg = try fuse.configRuntime(alloc, p.a.launch, p.b.launch, false), .grid = fuse.gridValues(p.a.launch, p.b.launch, false) };
+    const cfg = try fuse.configRuntime(alloc, p.a.launch, p.b.launch, false);
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    if (resident) try addResidentArgs(cfg, g.inter_stride, g.inter_lo);
+    return .{ .kernel = kernel, .cfg = cfg, .grid = fuse.gridValues(p.a.launch, p.b.launch, false) };
 }
 
 fn applyPrefillFused(s: mlx.mlx_stream, f: PrefillFused, a: []const mlx.mlx_array, b: []const mlx.mlx_array, n_out: usize) !mlx.mlx_vector_array {
@@ -2431,6 +2509,18 @@ fn zerosU32(s: mlx.mlx_stream, rows: c_int) !mlx.mlx_array {
 fn sharedGemm(s: mlx.mlx_stream, prepared: PrepAct, p: root.Proj, dec: exl3.Decode, back: exl3.Decode, zeros: mlx.mlx_array, rows: c_int) !mlx.mlx_array {
     kernels.setDecodeParams(dec);
     defer kernels.setDecodeParams(back);
+    if (p.columns) |tiles| {
+        if (prepared == .i8) return kernels.innerDenseNaxI8View(s, prepared.i8, p.trellis, tiles);
+        const win = kernels.gemmWindowRows();
+        const tab = (try linear.gemmInputs(1, @intCast(rows), win)).tab;
+        return switch (prepared) {
+            .i8 => unreachable,
+            .f16 => |a| if (linear.force_arm == null and trunk_gemm.decodedServes(true, rows, tiles.it * 16, tiles.ot * 16))
+                trunk_gemm.innerDenseColumns(s, a, p.trellis, tiles.ot_lo, tiles.ot)
+            else
+                kernels.residentGemmSorted(s, a, null, p.trellis, zeros, win, tab, .pack, tiles, null),
+        };
+    }
     return switch (prepared) {
         .i8 => |i8p| kernels.innerDenseNaxI8(s, i8p, p.trellis),
         .f16 => |a| blk: {
@@ -2468,7 +2558,8 @@ fn sharedServed(se: SharedExpert, rb: *const Ragged) bool {
     const u = mlx.getShape(se.bank.up.trellis);
     const d = mlx.getShape(se.bank.down.trellis);
     if (g.len != 4 or u.len != 4 or d.len != 4 or g[0] != 1 or u[0] != 1 or d[0] != 1) return false;
-    if (g[1] * 16 != rb.hidden or g[2] * 16 != rb.inter or u[1] != g[1] or u[2] != g[2] or d[1] * 16 != rb.inter or d[2] * 16 != rb.hidden) return false;
+    const ot = if (se.bank.gate.columns) |col| col.ot else g[2];
+    if (g[1] * 16 != rb.hidden or ot * 16 != rb.inter or u[1] != g[1] or u[2] != g[2] or d[1] * 16 != rb.inter or d[2] * 16 != rb.hidden) return false;
     return exl3.kFromPackedDim(@intCast(g[3])) != null and exl3.kFromPackedDim(@intCast(u[3])) != null and exl3.kFromPackedDim(@intCast(d[3])) != null;
 }
 
@@ -2513,7 +2604,7 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     defer sw.deinit();
     const zeros = try zerosU32(s, rows);
     defer _ = mlx.mlx_array_free(zeros);
-    const geo: PrefillGeo = .{ .hidden = rb.hidden, .inter = rb.inter, .n = n, .rows = rows, .topk = topk, .limit = limit };
+    const geo: PrefillGeo = .{ .inter_stride = rb.inter_stride, .inter_lo = rb.inter_lo orelse 0, .hidden = rb.hidden, .inter = rb.inter, .n = n, .rows = rows, .topk = topk, .limit = limit };
 
     const prep_stage: PrefillStage = if (routed_i8) .prep_i8 else if (shared_i8) .prep_shared_i8 else .prep;
     const prep_outs: usize = if (routed_i8) 8 else if (shared_i8) 6 else 4;

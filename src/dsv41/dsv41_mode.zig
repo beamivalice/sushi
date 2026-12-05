@@ -1,0 +1,321 @@
+const slicing = @import("../tp/slice_plan.zig");
+
+pub const ModeSlice = struct { rank: u32, size: u32 };
+
+pub const Geometry = struct {
+    heads: u32,
+    groups: slicing.GrainRange,
+    inter: slicing.GrainRange,
+    vocab: slicing.GrainRange,
+    plan: ?slicing.SlicePlan,
+};
+
+pub fn geometry(mode: ModeSlice, heads: u32, groups: u32, inter: u32, vocab: u32) !Geometry {
+    if ((mode.size != 1 and mode.size != 2 and mode.size != 4) or mode.rank >= mode.size)
+        return error.SushiTpGeometry;
+    if (groups == 0 or heads == 0 or heads % groups != 0 or inter == 0 or vocab == 0)
+        return error.SushiTpGeometry;
+    const full_vocab: slicing.GrainRange = .{ .lo = 0, .hi = vocab };
+    if (mode.size == 1) return .{
+        .heads = heads,
+        .groups = .{ .lo = 0, .hi = groups },
+        .inter = .{ .lo = 0, .hi = inter },
+        .vocab = full_vocab,
+        .plan = null,
+    };
+    const plan = try slicing.SlicePlan.initFull(mode.rank, mode.size, groups, inter, vocab, true);
+    const attn = try plan.attnRange();
+    return .{
+        .heads = (attn.hi - attn.lo) * (heads / groups),
+        .groups = attn,
+        .inter = channels(try plan.moeRange()),
+        .vocab = if (plan.headShardActive()) channels(try plan.headRange()) else full_vocab,
+        .plan = plan,
+    };
+}
+
+fn channels(grains: slicing.GrainRange) slicing.GrainRange {
+    return .{ .lo = grains.lo * 128, .hi = grains.hi * 128 };
+}
+
+const std = @import("std");
+const model = @import("dsv41_model.zig");
+const weights = @import("dsv41_weights.zig");
+const exl3 = @import("sushi_exl3");
+const mlx = @import("../mlx.zig");
+const Ragged = exl3.Ragged;
+const A = mlx.mlx_array;
+const Range = slicing.GrainRange;
+
+const View = struct {
+    layers: []weights.Layer,
+    head: weights.Lin,
+    geo: Geometry,
+    banks: ?[]Ragged = null,
+    plans: @FieldType(model.Model, "plans") = null,
+    recorded: @FieldType(model.Model, "recorded") = null,
+    suppress: ?A = null,
+    suppress_src: ?*anyopaque = null,
+    route_spec: bool = false,
+};
+
+pub const Modes = struct {
+    views: [7]?View = @splat(null),
+    active: usize = 0,
+    local_depth: usize = 0,
+    warmed: bool = false,
+};
+
+fn index(rank: u32, size: u32) !usize {
+    if ((size != 1 and size != 2 and size != 4) or rank >= size) return error.SushiTpGeometry;
+    return size - 1 + rank;
+}
+
+fn cut(lc: *weights.LoadCtx, a: A, axis: usize, r: Range) !A {
+    const shape = mlx.getShape(a);
+    var start: [4]c_int = @splat(0);
+    var stop: [4]c_int = undefined;
+    if (shape.len > stop.len or axis >= shape.len or r.lo >= r.hi or r.hi > shape[axis]) return error.Dsv41WeightLayout;
+    if (r.lo == 0 and r.hi == shape[axis]) return a;
+    @memcpy(stop[0..shape.len], shape);
+    start[axis] = @intCast(r.lo);
+    stop[axis] = @intCast(r.hi);
+    return lc.ownSlice(a, start[0..shape.len], stop[0..shape.len]);
+}
+
+fn times(r: Range, n: u32) Range {
+    return .{ .lo = r.lo * n, .hi = r.hi * n };
+}
+
+fn projection(lc: *weights.LoadCtx, lin: *weights.Lin, axis: enum { group, input, output }, r: Range) !void {
+    const q = if (lin.stq) |*q| q else return error.Dsv41AdaptiveRequiresResidentStq;
+    q.geo = null;
+    const p = &q.p;
+    if (axis == .group) {
+        inline for (.{ "trellis", "svh", "suh" }) |name| @field(p, name) = try cut(lc, @field(p, name), 0, r);
+        return;
+    }
+    if ((r.lo | r.hi) % 16 != 0) return error.SushiTpGeometry;
+    if (axis == .input) {
+        p.trellis = try cut(lc, p.trellis, 1, .{ .lo = r.lo / 16, .hi = r.hi / 16 });
+        p.suh = try cut(lc, p.suh, 1, r);
+    } else {
+        p.svh = try cut(lc, p.svh, 1, r);
+        p.columns = .{ .it = mlx.getShape(p.trellis)[1], .ot = @intCast((r.hi - r.lo) / 16), .ot_lo = @intCast(r.lo / 16) };
+    }
+}
+
+fn hook(m: *model.Model) !weights.Experts.Hook {
+    return switch (m.experts) {
+        .hook => |h| if (h.resident_views != null) h else error.Dsv41AdaptiveRequiresResidentStq,
+        else => error.Dsv41AdaptiveRequiresResidentStq,
+    };
+}
+
+fn stage(m: *model.Model) !*Modes {
+    if (!m.adaptive_tp or !m.on_engine) return error.Dsv41AdaptiveRequiresResidentStq;
+    if (m.adaptive_modes) |modes| return @ptrCast(@alignCast(modes.ctx));
+    if (!exl3.kernels.gemmNaxOn()) return error.Dsv41AdaptiveRequiresNax;
+    const h = try hook(m);
+    const modes = try m.gpa.create(Modes);
+    modes.* = .{};
+    errdefer m.gpa.destroy(modes);
+    const c = &m.cfg;
+    const full = try geometry(.{ .rank = 0, .size = 1 }, c.heads, c.o_groups, c.moe_inter, c.vocab);
+    modes.views[0] = .{ .layers = m.layers, .head = m.head, .geo = full, .route_spec = m.route_spec };
+    const owned_count = m.owned.items.len;
+    errdefer {
+        for (m.owned.items[owned_count..]) |a| _ = mlx.mlx_array_free(a);
+        m.owned.shrinkRetainingCapacity(owned_count);
+        for (modes.views[1..]) |maybe| if (maybe) |v| {
+            m.gpa.free(v.layers);
+            m.gpa.free(v.banks.?);
+        };
+    }
+    const was = model.ownBegin(m);
+    defer model.ownEnd(m, was);
+    var lc = m.loadCtx();
+    for ([_]u32{ 2, 4 }) |size| for (0..size) |rank| {
+        const slot = try index(@intCast(rank), size);
+        const geo = try geometry(.{ .rank = @intCast(rank), .size = size }, c.heads, c.o_groups, c.moe_inter, c.vocab);
+        const layers = try m.gpa.dupe(weights.Layer, m.layers);
+        const banks = m.gpa.alloc(Ragged, c.layers) catch |e| {
+            m.gpa.free(layers);
+            return e;
+        };
+        modes.views[slot] = .{ .layers = layers, .head = m.head, .geo = geo, .banks = banks };
+        const heads = times(geo.groups, c.heads / c.o_groups);
+        for (layers[0..c.layers], banks, 0..) |*ly, *rb, li| {
+            rb.* = (try h.resident_views.?.full_bank(h.ctx, li)).*;
+            if (rb.inter != c.moe_inter) return error.Dsv41WeightLayout;
+            rb.inter_stride = rb.inter;
+            rb.inter_lo = @intCast(geo.inter.lo);
+            rb.inter = @intCast(geo.inter.hi - geo.inter.lo);
+            if (geo.inter.lo != 0) {
+                for (modes.views[1..slot]) |prior| {
+                    if (prior.?.geo.inter.lo == geo.inter.lo) {
+                        rb.meta = prior.?.banks.?[li].meta;
+                        break;
+                    }
+                } else rb.meta = try lc.own(try (try h.resident_views.?.full_bank(h.ctx, li)).shardMeta(m.s, geo.inter.lo));
+            }
+            ly.sink = try cut(&lc, ly.sink, 1, heads);
+            try projection(&lc, &ly.wq_b, .output, times(heads, c.head_dim));
+            try projection(&lc, &ly.wo_a, .group, geo.groups);
+            try projection(&lc, &ly.wo_b, .input, times(geo.groups, c.o_lora));
+            for (ly.shared[0..2]) |*lin| try projection(&lc, lin, .output, geo.inter);
+            try projection(&lc, &ly.shared[2], .input, geo.inter);
+            ly.shared_lane = null;
+            if (weights.sharedBank(ly)) |se| ly.shared_lane = exl3.rate_groups.SharedLane.of(se.bank);
+        }
+        if (geo.vocab.hi - geo.vocab.lo != c.vocab)
+            try projection(&lc, &modes.views[slot].?.head, .output, geo.vocab);
+    };
+    if (h.resident_views.?.pin) |pin| pin(h.ctx);
+    m.adaptive_modes = .{ .ctx = modes, .full_inter = full.inter.hi, .release = releaseModes };
+    return modes;
+}
+
+fn install(m: *model.Model, modes: *Modes, slot: usize) void {
+    const prev = &modes.views[modes.active].?;
+    prev.plans = m.plans;
+    prev.recorded = m.recorded;
+    prev.suppress = m.suppress_slice;
+    prev.suppress_src = m.suppress_src;
+    prev.route_spec = m.route_spec;
+    const v = &modes.views[slot].?;
+    m.layers = v.layers;
+    m.head = v.head;
+    m.cfg.heads = v.geo.heads;
+    m.cfg.o_groups = v.geo.groups.hi - v.geo.groups.lo;
+    m.cfg.moe_inter = v.geo.inter.hi - v.geo.inter.lo;
+    m.vocab_lo = v.geo.vocab.lo;
+    m.vocab_hi = v.geo.vocab.hi;
+    m.head_plan = if (m.vocab_hi - m.vocab_lo < m.cfg.vocab) v.geo.plan else null;
+    m.route_spec = v.route_spec;
+    m.plans = v.plans;
+    m.recorded = v.recorded;
+    m.suppress_slice = v.suppress;
+    m.suppress_src = v.suppress_src;
+    modes.active = slot;
+}
+
+fn switchTo(m: *model.Model, modes: *Modes, slot: usize) !void {
+    if (modes.active == slot) return;
+    const h = try hook(m);
+    try h.resident_views.?.bind(h.ctx, modes.views[slot].?.banks);
+    install(m, modes, slot);
+}
+
+pub fn rebindTpMode(m: *model.Model, rank: u32, size: u32) !void {
+    const slot = try index(rank, size);
+    const modes = try stage(m);
+    if (modes.active == slot) return;
+    if (modes.local_depth != 0 or m.bound != null or m.lessee != null) return error.Dsv41AdaptiveBusy;
+    if (m.dec_state) |st| if (st.verify != null) return error.Dsv41AdaptiveBusy;
+    for (m.seats) |seat| {
+        if (seat.holder != null) return error.Dsv41AdaptiveBusy;
+        if (seat.req.state) |st| if (st.verify != null) return error.Dsv41AdaptiveBusy;
+    }
+    try @import("dsv41_moe.zig").pipeDrain(m.pipeCtx());
+    try switchTo(m, modes, slot);
+    m.skip_head = false;
+    m.greedy_head = false;
+    m.use_suppress = false;
+    m.dropAhead();
+    if (m.dec_state) |*st| st.tp_sync_needed = size > 1 and st.n != 0;
+    for (m.seats) |*seat| {
+        if (seat.req.state) |*st| st.tp_sync_needed = size > 1 and st.n != 0;
+    }
+}
+
+pub const LocalWidth = struct {
+    m: *model.Model,
+    prior: usize,
+
+    pub fn end(self: LocalWidth) void {
+        const modes: *Modes = @ptrCast(@alignCast(self.m.adaptive_modes.?.ctx));
+        switchTo(self.m, modes, self.prior) catch @panic("lost resident bank during local draft");
+        modes.local_depth -= 1;
+    }
+};
+
+pub fn pushLocalFullWidth(m: *model.Model) !LocalWidth {
+    const modes = try stage(m);
+    const prior = modes.active;
+    try switchTo(m, modes, 0);
+    modes.local_depth += 1;
+    return .{ .m = m, .prior = prior };
+}
+
+pub fn releaseModes(m: *model.Model) void {
+    const modes: *Modes = @ptrCast(@alignCast((m.adaptive_modes orelse return).ctx));
+    install(m, modes, 0);
+    if (m.experts == .hook) if (m.experts.hook.resident_views) |r| r.bind(m.experts.hook.ctx, null) catch unreachable;
+    for (modes.views[1..]) |maybe| if (maybe) |v| {
+        for ([_]@FieldType(View, "plans"){ v.plans, v.recorded }) |p| if (p) |plan| {
+            plan.deinit();
+            m.gpa.destroy(plan);
+        };
+        if (v.suppress) |a| _ = mlx.mlx_array_free(a);
+        m.gpa.free(v.layers);
+        m.gpa.free(v.banks.?);
+    };
+    m.gpa.destroy(modes);
+    m.adaptive_modes = null;
+}
+
+fn warmTrunk(m: *model.Model, q: weights.Stq, grouped: bool) !void {
+    const shape = mlx.getShape(q.p.trellis);
+    try warmTrunkRows(m, q, grouped, 1, .step);
+    for (1..m.servedJoinedRows() + 1) |rows|
+        try warmTrunkRows(m, q, grouped, @intCast(rows), .rows);
+    for (1..m.exactVerifyRows() + 1) |rows|
+        try warmTrunkRows(m, q, grouped, @intCast(rows), .verify);
+    try warmTrunkRows(m, q, grouped, 64, .prefill);
+    const gemm = exl3.trunk_gemm;
+    if (gemm.decodedServesWith(true, gemm.DECODED_MIN_ROWS, shape[1] * 16, @intCast(q.outDim()), @intCast(shape[0]), gemm.DECODED_MIN_ROWS, 1 << 26))
+        try warmTrunkRows(m, q, grouped, gemm.DECODED_MIN_ROWS, .prefill);
+}
+
+fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, rows: c_int, kind: model.Model.Forward) !void {
+    const shape = mlx.getShape(q.p.trellis);
+    var sc = @import("dsv41_scope.zig").Scope.plain(m.gpa, m.s);
+    defer sc.deinit();
+    sc.rows = m.rowsOf(kind);
+    const input = if (grouped)
+        try sc.zeros(&.{ shape[0], rows, shape[1] * 16 }, m.act)
+    else
+        try sc.zeros(&.{ rows, shape[1] * 16 }, m.act);
+    const output = if (grouped) try q.applyGrouped(&sc, input) else try q.apply(&sc, input);
+    try mlx.check(mlx.mlx_array_eval(output));
+}
+
+pub fn prewarmAdaptivePsos(m: *model.Model) !void {
+    const modes = try stage(m);
+    if (modes.warmed) return;
+    if (modes.local_depth != 0 or m.bound != null or m.lessee != null) return error.Dsv41AdaptiveBusy;
+    const original = modes.active;
+    defer switchTo(m, modes, original) catch @panic("lost resident bank during warm");
+    const h = try hook(m);
+    const was = model.ownBegin(m);
+    defer model.ownEnd(m, was);
+    const phase = mlx.engine.widePhase();
+    defer phase.end();
+    for (0..modes.views.len) |slot| {
+        try switchTo(m, modes, slot);
+        try h.resident_views.?.warm(h.ctx, m);
+        var seen: std.AutoHashMapUnmanaged(struct { dec: exl3.format.Decode, dims: [4]c_int, ot: usize, lo: c_int, grouped: bool }, void) = .empty;
+        defer seen.deinit(m.gpa);
+        for (m.layers[0..m.cfg.layers]) |ly| {
+            for ([_]weights.Lin{ ly.wq_b, ly.wo_a, ly.wo_b, ly.shared[0], ly.shared[1], ly.shared[2], m.head }, 0..) |lin, i| {
+                const q = lin.stq orelse return error.Dsv41AdaptiveRequiresResidentStq;
+                const dims = mlx.getShape(q.p.trellis);
+                if (dims.len != 4) return error.Dsv41WeightLayout;
+                const entry = try seen.getOrPut(m.gpa, .{ .dec = q.dec, .dims = dims[0..4].*, .ot = q.outDim(), .lo = if (q.p.columns) |col| col.ot_lo else 0, .grouped = i == 1 });
+                if (!entry.found_existing) try warmTrunk(m, q, i == 1);
+            }
+        }
+    }
+    modes.warmed = true;
+}

@@ -734,3 +734,14 @@ pub const ROWS_NAX_I8_SINGLE_SOURCE: [:0]const u8 =
     \\  }
     \\}
 ;
+
+pub fn denseColumns(comptime source: []const u8) [:0]const u8 {
+    return comptime src_f16.metalReplaceFound(
+        src_f16.metalReplaceFound(source, "(size_t)OT", "(size_t)OT_STRIDE"),
+        "wp = trellis_g + ",
+        "wp = trellis_g + (size_t)OT_LO * PACKED_W + ",
+    );
+}
+
+pub const DENSE_ROW32_I8_COLUMNS = denseColumns(DENSE_ROW32_I8_SOURCE);
+pub const DENSE_I8_COLUMNS = denseColumns(GEMM_NAX_I8_DENSE_SOURCE);

@@ -107,7 +107,7 @@ pub const Parts = struct { part: mlx.mlx_array, nsplit: c_int, out: c_int };
 /// rounding. The caller frees `part`. Null, with nothing made, where the launch folds its finish or does not serve the
 /// rows (a forced arm, rows past one multi-row launch, a bank of another shape).
 pub fn linearParts(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts) !?Parts {
-    if (force_arm != null or !opts.rows.thru_bf16) return null;
+    if (p.columns != null or force_arm != null or !opts.rows.thru_bf16) return null;
     const xs = mlx.getShape(x);
     const t = mlx.getShape(p.trellis);
     if (xs.len != 2 or t.len != 4 or t[0] != 1 or t[1] * 16 != xs[1] or mlx.mlx_array_dtype(x) != .float32) return null;
@@ -126,7 +126,7 @@ pub fn linearParts(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.
 /// The one-bank through launch of f32 rows `x` [rows, in] through `p` that a counted launch takes, or null where none
 /// serves (a forced arm, rows past one multi-row launch, a bank of another shape).
 fn countedLaunch(x: mlx.mlx_array, p: root.Proj, opts: Opts) !?struct { l: project_rows.RowsLaunch, g: project_rows.RowsGeom } {
-    if (force_arm != null or !opts.rows.thru_bf16) return null;
+    if (p.columns != null or force_arm != null or !opts.rows.thru_bf16) return null;
     const xs = mlx.getShape(x);
     const t = mlx.getShape(p.trellis);
     if (xs.len != 2 or t.len != 4 or t[0] != 1 or t[1] * 16 != xs[1] or mlx.mlx_array_dtype(x) != .float32) return null;
@@ -287,7 +287,7 @@ const empty_geo: Geo = .{ .in = 0, .out = 0, .n = 0 };
 /// the rows past the multi-row arm, a `force_arm` seam, a weight `geo` is empty for, a NAX launch after the NAX latch
 /// set (the shape-reading path then picks the SIMD arm). [rows, out] otherwise, as `linearWith`.
 pub fn linearGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, p: root.Proj, geo: *const Geo, dec: exl3.Decode, opts: Opts) !?mlx.mlx_array {
-    if (force_arm != null or opts.rows.exact != geo.key.exact or rows > project_rows.rowsMax(opts.rows)) return null;
+    if (p.columns != null or force_arm != null or opts.rows.exact != geo.key.exact or rows > project_rows.rowsMax(opts.rows)) return null;
     const r = geo.row(rows) orelse return null;
     if (r.g.nax and !kernels.gemmNaxOn()) return null;
     try dec.requireTable();
@@ -401,7 +401,7 @@ pub fn linearSharedNormedRing(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, d
 /// `linearWith` for a one-bank query projection whose `rp.hd`-channel heads leave tail-rotated by `rp.rd` in-register,
 /// returning null when the launch does not serve it.
 pub fn linearRope(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts, rp: project_rows.Rope) !?mlx.mlx_array {
-    if (force_arm != null) return null;
+    if (p.columns != null or force_arm != null) return null;
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(p.trellis);
     if (xs.len != 2 or ts.len != 4 or ts[0] != 1 or ts[1] * 16 != xs[1]) return error.BadExl3Shape;
@@ -446,7 +446,12 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     const tsh = mlx.getShape(p.trellis);
     if (tsh.len != 4 or tsh[0] != groups) return error.BadExl3Shape;
     kernels.setDecodeParams(dec);
-    if ((force_arm orelse if (rows <= project_rows.rowsMax(opts.rows)) Arm.rows else Arm.gemm) == .rows)
+    if (p.columns) |tiles| {
+        if (groups != 1 or !tiles.fits(tsh[1], tsh[2]) or tiles.it != tsh[1] or tiles.it_lo != 0)
+            return error.BadExl3Shape;
+        if (rows <= project_rows.rowsMax(opts.rows))
+            return project_rows.projectColumns(s, x, p.trellis, p.suh, p.svh, tiles, opts.rows);
+    } else if ((force_arm orelse if (rows <= project_rows.rowsMax(opts.rows)) Arm.rows else Arm.gemm) == .rows)
         return project_rows.projectRows(s, x, p.trellis, p.suh, p.svh, opts.rows);
     // Past the rows arm a launch through bf16 is the casts around the bf16 launch, which it stands for.
     if (opts.rows.thru_bf16) {
@@ -465,7 +470,7 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     const inputs = try gemmInputs(groups, rows, kernels.gemmWindowRows());
     const slots = inputs.slots;
     const in_dim: c_int = mlx.getShape(x)[1];
-    const out_dim: c_int = tsh[2] * 16;
+    const out_dim: c_int = (if (p.columns) |tiles| tiles.ot else tsh[2]) * 16;
     const rate = try kernels.packedRate(tsh[3]);
     const use_i8 = (force_arm orelse .gemm) == .gemm and @rem(in_dim, 128) == 0 and kernels.int8NaxServes(dec, rate, out_dim);
     var prepared_f16: ?mlx.mlx_array = null;
@@ -475,10 +480,15 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     const inner = if (use_i8) blk: {
         var prepared = try kernels.prepareIndexedI8(s, x, p.suh, slots);
         defer prepared.deinit();
-        break :blk try kernels.innerDenseNaxI8(s, prepared, p.trellis);
+        break :blk try kernels.innerDenseNaxI8View(s, prepared, p.trellis, p.columns);
     } else blk: {
         const prepared = try kernels.prepareIndexed(s, x, p.suh, slots);
         prepared_f16 = prepared;
+        if (p.columns) |tiles| {
+            if (trunk_gemm.decodedServesWith(opts.decoded_billed, @intCast(rows), in_dim, out_dim, groups, opts.decoded_min_rows, opts.decoded_max_weights))
+                break :blk try trunk_gemm.innerDenseColumns(s, prepared, p.trellis, tiles.ot_lo, tiles.ot);
+            break :blk try kernels.residentGemmSorted(s, prepared, null, p.trellis, slots, kernels.gemmWindowRows(), inputs.tab, .pack, tiles, null);
+        }
         if ((force_arm orelse .gemm) == .gemm) {
             if (trunk_gemm.decodedServesWith(opts.decoded_billed, @intCast(rows), in_dim, out_dim, groups, opts.decoded_min_rows, opts.decoded_max_weights)) {
                 break :blk if (groups == 1)

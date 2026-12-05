@@ -34,7 +34,13 @@ pub const synth = @import("synth.zig");
 
 /// One projection's bank, expert e on axis 0: `trellis` U16 [E, in/16, out/16, n],
 /// `suh` F16 [E, in], `svh` F16 [E, out].
-pub const Proj = struct { trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array };
+pub const Proj = struct {
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    /// The full trellis stays resident. The output scale handle covers just these columns.
+    columns: ?kernels.TileView = null,
+};
 pub const group_layout = @import("layout.zig");
 pub const GroupLayout = group_layout.Layout;
 pub const rate_groups = @import("rate_groups.zig");
@@ -917,5 +923,48 @@ test "a host Decode that names std1 without its table is refused by name" {
         const host: format.Decode = .{ .codebook = cb, .window = .w15 };
         try std.testing.expectError(error.Exl3CodebookTableUnknown, moe(s, x, bank, ids, sc, host, false));
         try std.testing.expectError(error.Exl3CodebookTableUnknown, moeClamped(s, x, bank, ids, sc, host, 10));
+    }
+}
+
+test "adaptive expert offsets preserve padding and use each projection's rate" {
+    const original = [_]u32{ 32, 48, 64, 0, 100, 200, 300, 0, 96, 80, 32, 1, 10000, 20000, 30000, 0 };
+    var pm = original;
+    var packed_meta = original;
+    try rate_groups.shiftExpertMeta(&pm, true, 16, 8);
+    try rate_groups.shiftExpertMeta(&packed_meta, false, 16, 8);
+    try std.testing.expectEqualSlices(u32, &.{ 32, 48, 64, 0, 2148, 3272, 300, 0, 96, 80, 32, 1, 16144, 25120, 30000, 0 }, &pm);
+    try std.testing.expectEqualSlices(u32, &.{ 32, 48, 64, 0, 100, 200, 4396, 0, 96, 80, 32, 1, 10000, 20000, 32048, 0 }, &packed_meta);
+}
+
+test "adaptive resident source requires each address component for its layout" {
+    const Rule = rate_groups_kernels.ResidentRules;
+    const cases = .{
+        .{ Rule{ .pack_pair = true }, "(size_t)OT + ot; SGS * OT * PACKED_W", "(size_t)OT_STRIDE + OT_LO + ot; SGS * OT_STRIDE * PACKED_W" },
+        .{ Rule{ .shared_nax_pair = true }, "(size_t)tk0 * OT + ot0; - tk0) * OT * PACKED_W", "(size_t)tk0 * OT_STRIDE + OT_LO + ot0; - tk0) * OT_STRIDE * PACKED_W" },
+        .{ Rule{ .down = true, .pm_down = .grouped }, "(size_t)IT + sg", "(size_t)OT_STRIDE + OT_LO + sg" },
+        .{ Rule{ .down = true, .pm_down = .ungrouped }, "(size_t)IT + (tk0 + sg)", "(size_t)OT_STRIDE + OT_LO + (tk0 + sg)" },
+        .{ Rule{ .down = true, .mid = true }, "(size_t)eid * (size_t)(IDIM) + base", "(size_t)eid * (size_t)(OT_STRIDE * 16u) + OT_LO * 16u + base" },
+    };
+    inline for (cases) |case| {
+        const src = try rate_groups_kernels.residentBody(std.testing.allocator, case[1], case[0]);
+        defer std.testing.allocator.free(src);
+        try std.testing.expectEqualStrings(case[2], src);
+        try std.testing.expectError(error.RateGroupSourceAnchor, rate_groups_kernels.residentBody(std.testing.allocator, case[1][1..], case[0]));
+    }
+}
+
+test "adaptive mixed GEMV sources validate pack and pair-major anchors" {
+    const rg = rate_groups_kernels;
+    for ([_]bool{ false, true }) |pm| {
+        for ([_]rg.Kind{ .pair, .down, .pair_prepared, .down_prepared }) |kind| {
+            for ([_]c_int{ 0, 2 }) |group| {
+                if (group != 0 and (kind == .pair or kind == .down)) continue;
+                const classes = [_]rg.RateClass{.{ .gate = 64, .up = if (kind.isDown()) 0 else 64 }};
+                const body = try rg.mixedText(std.testing.allocator, kind, &classes, 0, group, pm);
+                defer std.testing.allocator.free(body);
+                const shifted = try rg.residentBody(std.testing.allocator, body, .mixed(kind, group, !pm, pm));
+                defer std.testing.allocator.free(shifted);
+            }
+        }
     }
 }

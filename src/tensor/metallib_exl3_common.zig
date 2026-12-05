@@ -1252,6 +1252,37 @@ pub fn buildFusedSourceGrid(a: std.mem.Allocator, a_body_raw: []const u8, b_body
     return out.toOwnedSlice(a);
 }
 
+/// Resident variants share every IO slot and validation rule with the static kernel.
+pub fn residentFusedSpecs(comptime list: []const KernelSpec, comptime prefill: bool) []const KernelSpec {
+    @setEvalBranchQuota(1000000);
+    comptime var specs: []const KernelSpec = &.{};
+    inline for (list) |base| {
+        const is_mid = std.mem.startsWith(u8, base.name, if (prefill) "sushi_exl3_fz_prefill_mid" else "sushi_exl3_fz_mid");
+        const is_pair = !prefill and std.mem.startsWith(u8, base.name, "sushi_exl3_fz_pair");
+        const is_down = !prefill and std.mem.startsWith(u8, base.name, "sushi_exl3_fz_down");
+        if (is_mid or is_pair or is_down) {
+            var result = base;
+            result.name = base.name ++ "_resident";
+            result.params = base.params ++ &[_]ParamSpec{ fcInt("OT_STRIDE"), fcInt("OT_LO") };
+            result.source_fn = custom.codegenFn(struct {
+                fn emit(a: std.mem.Allocator, arg: usize) ![]const u8 {
+                    const body = try base.source_fn.?(a, arg);
+                    const patch = @import("sushi_exl3").rate_groups_kernels;
+                    return if (prefill) patch.residentPrefillMid(a, body) else patch.residentBody(a, body, .{
+                        .down = !is_pair,
+                        .pack_pair = is_pair,
+                        .shared_nax_pair = is_pair and std.mem.indexOf(u8, base.name, "_snax") != null,
+                        .pm_down = if (!is_down) .none else if (std.mem.indexOf(u8, base.name, "_g2") != null) .grouped else .ungrouped,
+                        .mid = is_mid,
+                    });
+                }
+            }.emit);
+            specs = specs ++ &[_]KernelSpec{result};
+        }
+    }
+    return specs;
+}
+
 pub fn srcClean(comptime raw: []const u8) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
     return struct {

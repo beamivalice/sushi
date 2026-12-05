@@ -600,13 +600,38 @@ fn rgPrepDownSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
 
 // Live serving (`rate_groups.groupFor`) only dispatches g0 and g2; wider g4/g8/g16 buckets
 // remain available on legacy MLX ubench paths without shipping 4.74 MiB of unused AIR bitcode.
+fn residentSpec(comptime kind: common.RgKind, comptime group: u32, comptime pair1: bool) KernelSpec {
+    var spec = switch (kind) {
+        .pair => rgPairSpec(pair1),
+        .down => rgDownSpec(pair1),
+        .pair_prepared => rgPrepPairSpec(group, pair1),
+        .down_prepared => rgPrepDownSpec(group, pair1),
+        .pair_split => unreachable,
+    };
+    spec.name = spec.name ++ "_resident";
+    spec.params = spec.params ++ &[_]ParamSpec{ common.fcInt("OT_STRIDE"), common.fcInt("OT_LO") };
+    spec.source_fn = custom.codegenFn(struct {
+        fn emit(a: std.mem.Allocator, _: usize) ![]const u8 {
+            const full = try buildMixedRateBody(a, kind, group, pair1);
+            return rg_kernels.residentBody(a, full, .mixed(@field(rg_kernels.Kind, @tagName(kind)), group, true, true));
+        }
+    }.emit);
+    return spec;
+}
+
 pub const rg_simd_specs = [_]KernelSpec{
-    rgPairSpec(false),        rgPairSpec(true),
-    rgDownSpec(false),        rgDownSpec(true),
-    rgPrepPairSpec(0, false), rgPrepPairSpec(0, true),
-    rgPrepPairSpec(2, false), rgPrepPairSpec(2, true),
-    rgPrepDownSpec(0, false), rgPrepDownSpec(0, true),
-    rgPrepDownSpec(2, false), rgPrepDownSpec(2, true),
+    residentSpec(.pair, 0, false),          residentSpec(.pair, 0, true),
+    residentSpec(.down, 0, false),          residentSpec(.down, 0, true),
+    residentSpec(.pair_prepared, 0, false), residentSpec(.pair_prepared, 0, true),
+    residentSpec(.pair_prepared, 2, false), residentSpec(.pair_prepared, 2, true),
+    residentSpec(.down_prepared, 0, false), residentSpec(.down_prepared, 0, true),
+    residentSpec(.down_prepared, 2, false), residentSpec(.down_prepared, 2, true),
+    rgPairSpec(false),                      rgPairSpec(true),
+    rgDownSpec(false),                      rgDownSpec(true),
+    rgPrepPairSpec(0, false),               rgPrepPairSpec(0, true),
+    rgPrepPairSpec(2, false),               rgPrepPairSpec(2, true),
+    rgPrepDownSpec(0, false),               rgPrepDownSpec(0, true),
+    rgPrepDownSpec(2, false),               rgPrepDownSpec(2, true),
 };
 
 const fz_grid_params = [_]ParamSpec{
@@ -712,7 +737,7 @@ fn foldAffineSpec(comptime mixed: bool, comptime kind: common.RgKind, comptime w
     };
 }
 
-pub const fz_simd_specs = blk: {
+const fz_simd_specs_base = blk: {
     @setEvalBranchQuota(100000);
     break :blk [_]KernelSpec{
         // 1. DSv41 fused prep & mid
@@ -870,7 +895,7 @@ fn fzPairSnaxSpec(comptime group: u32, comptime a_pair1: bool) KernelSpec {
         .header_fn = hdrFzSnaxStage(a_pair1),
         .source_fn = srcFzSnaxStage(false, group, a_pair1),
         .inputs = &.{
-            common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)),   common.inSlot("tu", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)),
+            common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)),    common.inSlot("tu", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)),
             common.inSlot("s_xg", common.fix(.float16)), common.inSlot("s_xu", common.fix(.float16)), common.inSlot("s_tg", common.fix(.uint16)), common.inSlot("s_tu", common.fix(.uint16)),
         },
         .outputs = &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)), common.outSlot("s_yg", common.fix(.float32)), common.outSlot("s_yu", common.fix(.float32)) },
@@ -904,14 +929,14 @@ fn fzDownSnaxSpec(comptime group: u32, comptime a_pair1: bool) KernelSpec {
     };
 }
 
-pub const fz_nax_specs = blk: {
+const fz_nax_specs_base = blk: {
     @setEvalBranchQuota(100000);
     break :blk [_]KernelSpec{
         // DSv41 fused pair & down with multi-row NAX shared expert (group 0 & 2, A={scalar,pair1}; B scalar/pair1 via FC_B15)
-        fzPairSnaxSpec(0, false),                    fzPairSnaxSpec(0, true),
-        fzPairSnaxSpec(2, false),                    fzPairSnaxSpec(2, true),
-        fzDownSnaxSpec(0, false),                    fzDownSnaxSpec(0, true),
-        fzDownSnaxSpec(2, false),                    fzDownSnaxSpec(2, true),
+        fzPairSnaxSpec(0, false),                            fzPairSnaxSpec(0, true),
+        fzPairSnaxSpec(2, false),                            fzPairSnaxSpec(2, true),
+        fzDownSnaxSpec(0, false),                            fzDownSnaxSpec(0, true),
+        fzDownSnaxSpec(2, false),                            fzDownSnaxSpec(2, true),
         // rg_fold with trellis shared expert (A={scalar,pair1}; B scalar/pair1 via FC_B15)
         foldTrellisSpec(true, .pair, false, false),          foldTrellisSpec(true, .pair, false, true),
         foldTrellisSpec(true, .pair, true, false),           foldTrellisSpec(true, .pair, true, true),
@@ -927,3 +952,7 @@ pub const fz_nax_specs = blk: {
         foldTrellisSpec(false, .down, false, false),         foldTrellisSpec(false, .down, false, true),
     };
 };
+
+pub const fz_simd_specs = (fz_simd_specs_base ++ common.residentFusedSpecs(&fz_simd_specs_base, false)).*;
+
+pub const fz_nax_specs = (fz_nax_specs_base ++ common.residentFusedSpecs(&fz_nax_specs_base, false)).*;
