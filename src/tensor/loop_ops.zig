@@ -9,7 +9,7 @@
 //! - Fused cross-pass mix (`rmsNormOnePlus` -> `loraDownStream` -> `cross_up_mix`, `crossMix`,
 //!   `crossMixInto`): 3 dispatches, 0 transposes/copies, optional 0-B in-place write over `h_cur`.
 //! - Single-pass vectorized masked `loopCdHidden` / `loopCdHiddenMode` with host short-circuit.
-//! Every custom kernel resolves strictly to 8 precompiled `fc_dtype` functions in `sushi.metallib`
+//! Every custom kernel resolves strictly to 10 precompiled `fc_dtype` functions in `sushi.metallib`
 //! with zero runtime Metal compilation and bit-exact `L = 1..32` joined-row parity vs solo `L = 1`.
 
 const std = @import("std");
@@ -206,6 +206,24 @@ pub const LOOP_HEADER =
     \\  float tot = 0.0f;
     \\  for (uint i = 0u; i < 8u; ++i) tot += scratch[i];
     \\  return tot;
+    \\}
+    \\inline float sushi_loop_ld_coh(const device uint8_t* p, size_t idx, int dt) {
+    \\#if __METAL_VERSION__ >= 320
+    \\  if (dt == SUSHI_DT_BF16) return float(((const device coherent(device) bfloat16_t*)p)[idx]);
+    \\  if (dt == SUSHI_DT_F16) return float(((const device coherent(device) float16_t*)p)[idx]);
+    \\  return ((const device coherent(device) float*)p)[idx];
+    \\#else
+    \\  return sushi_loop_ld(p, idx, dt);
+    \\#endif
+    \\}
+    \\inline void sushi_loop_st_coh(device uint8_t* p, size_t idx, float v, int dt) {
+    \\#if __METAL_VERSION__ >= 320
+    \\  if (dt == SUSHI_DT_BF16) ((device coherent(device) bfloat16_t*)p)[idx] = bfloat16_t(v);
+    \\  else if (dt == SUSHI_DT_F16) ((device coherent(device) float16_t*)p)[idx] = float16_t(v);
+    \\  else ((device coherent(device) float*)p)[idx] = v;
+    \\#else
+    \\  sushi_loop_st(p, idx, v, dt);
+    \\#endif
     \\}
 ;
 
@@ -1078,6 +1096,167 @@ pub const LORA_UP_ROPE_SOURCE =
     \\}
 ;
 
+/// Kernel 9 (`sushi_loop_lora_down_splitk`): 1-dispatch counted split-K LoRA down-projection for
+/// decode, narrow verify, and joined batch (`L <= joined_rows_cap`, `K >= 1024`, `(K & 3) == 0`,
+/// Cooler stream). Tiles up to 4 rows per TG (`m_act = min(4, L - r0)`) to reuse `a_t` across
+/// rows and fit `m_blks * G * ((R + 3) / 4) <= counter_words` for all `L = 1..32`. Split factor
+/// `S` depends strictly on `(K, G)` — never `R` — keeping both stacked vs unstacked AND joined
+/// `L = 1..32` vs solo `L = 1` 0-ULP bit-exact.
+pub const LORA_DOWN_SPLITK_SOURCE =
+    \\#pragma clang fp contract(off)
+    \\const uint tid = thread_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const int rk_blk = int(threadgroup_position_in_grid.x);
+    \\const int rk = rk_blk * 4 + int(sg);
+    \\const int gm = int(threadgroup_position_in_grid.y);
+    \\const int ks = int(threadgroup_position_in_grid.z);
+    \\const int L = (LAYOUT == 2) ? x_shape[1] : x_shape[0];
+    \\const int G = (LAYOUT == 0) ? 1 : ((LAYOUT == 1) ? x_shape[1] : x_shape[0]);
+    \\const int K = (LAYOUT == 0) ? x_shape[1] : x_shape[2];
+    \\const int R = GROUPED_W ? a_t_shape[1] : a_t_shape[0];
+    \\const int m_blk = gm / G;
+    \\const int g = gm - m_blk * G;
+    \\const int r0 = m_blk * 4;
+    \\const int m_act = metal::min(4, L - r0);
+    \\const int s_k = s_k_arg;
+    \\const int chunk_k = chunk_k_arg;
+    \\const int r_blks = (R + 3) / 4;
+    \\size_t ri[4];
+    \\for (int m = 0; m < m_act; ++m) {
+    \\  ri[m] = (LAYOUT == 0) ? size_t(r0 + m)
+    \\        : ((LAYOUT == 1) ? (size_t(r0 + m) * size_t(G) + size_t(g))
+    \\                         : (size_t(g) * size_t(L) + size_t(r0 + m)));
+    \\}
+    \\if (rk < R) {
+    \\  const int k_start = ks * chunk_k;
+    \\  const int k_end = metal::min(K, k_start + chunk_k);
+    \\  const size_t a_off = (GROUPED_W ? (size_t(g) * size_t(R) + size_t(rk)) : size_t(rk)) * size_t(K);
+    \\  float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    \\  for (int k = k_start + int(lane) * 4; k < k_end; k += 128) {
+    \\    const float4 av = sushi_loop_ld4(a_t, a_off + size_t(k), WT_DT);
+    \\    for (int m = 0; m < m_act; ++m) {
+    \\      const float4 xv = sushi_loop_ld4(x, ri[m] * size_t(K) + size_t(k), T_DT);
+    \\      acc[m] += xv.x * av.x + xv.y * av.y + xv.z * av.z + xv.w * av.w;
+    \\    }
+    \\  }
+    \\  for (int m = 0; m < m_act; ++m) {
+    \\    const float tot = metal::simd_sum(acc[m]);
+    \\    if (lane == 0u) {
+    \\      const size_t gl_m = size_t(r0 + m) * size_t(G) + size_t(g);
+    \\      const size_t p_idx = (gl_m * size_t(s_k) + size_t(ks)) * size_t(R) + size_t(rk);
+    \\      metal::atomic_store_explicit((device metal::atomic_float*)part + p_idx, tot, metal::memory_order_relaxed);
+    \\    }
+    \\  }
+    \\}
+    \\threadgroup bool t_last[1];
+    \\const uint blk = uint(gm * r_blks + rk_blk);
+    \\metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+    \\threadgroup_barrier(metal::mem_flags::mem_device);
+    \\if (tid == 0u) {
+    \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+    \\  t_last[0] = metal::atomic_fetch_add_explicit((device metal::atomic_uint*)ctr + blk, 1u, metal::memory_order_relaxed) == uint(s_k - 1);
+    \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+    \\}
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\if (!t_last[0]) return;
+    \\metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+    \\if (rk < R && lane == 0u) {
+    \\  for (int m = 0; m < m_act; ++m) {
+    \\    const size_t gl_m = size_t(r0 + m) * size_t(G) + size_t(g);
+    \\    const size_t p_base = gl_m * size_t(s_k) * size_t(R) + size_t(rk);
+    \\    float sum = 0.0f;
+    \\    for (int s = 0; s < s_k; ++s) {
+    \\      sum += metal::atomic_load_explicit((device metal::atomic_float*)part + p_base + size_t(s) * size_t(R), metal::memory_order_relaxed);
+    \\    }
+    \\    out[ri[m] * size_t(R) + size_t(rk)] = sum;
+    \\  }
+    \\}
+    \\if (tid == 0u) {
+    \\  metal::atomic_store_explicit((device metal::atomic_uint*)ctr + blk, 0u, metal::memory_order_relaxed);
+    \\}
+;
+
+/// Kernel 10 (`sushi_loop_lora_up_rmsnorm_mt`): 1-dispatch multi-TG counted LoRA up-add + RMSNorm
+/// for Cooler stream (`L <= joined_rows_cap`, `512 <= N <= 8192`). Launches `ntg = (N + 127) / 128`
+/// threadgroups of 128 threads per row so all GPU cores read `b` in parallel with zero register spill;
+/// writes device-coherent `yv` to `out` and partial sum-of-squares to `ctr[CTR_OFF..]`; the last TG
+/// sums partials in fixed order `0..ntg-1`, normalizes `out` from L2, and self-resets `ctr[r] = 0u`.
+pub const LORA_UP_RMSNORM_MT_SOURCE =
+    \\#pragma clang fp contract(off)
+    \\const uint tid = thread_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const int tb = int(threadgroup_position_in_grid.x);
+    \\const int r = int(threadgroup_position_in_grid.y);
+    \\const int N = base_shape[1];
+    \\const int R = b_shape[0];
+    \\const int ntg = (N + 127) / 128;
+    \\const int n = tb * 128 + int(tid);
+    \\const bool is_sushi = (flags & 1) != 0;
+    \\const size_t row_base = size_t(r) * size_t(N);
+    \\const size_t mid_row = size_t(r) * size_t(R);
+    \\threadgroup float s_mid[128];
+    \\float acc = 0.0f;
+    \\if (scale != 0.0f) {
+    \\  for (int k0 = 0; k0 < R; k0 += 128) {
+    \\    const int ck = metal::min(128, R - k0);
+    \\    if (int(tid) < ck) s_mid[tid] = mid[mid_row + size_t(k0) + size_t(tid)];
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (n < N) {
+    \\      for (int k = 0; k < ck; ++k) {
+    \\        acc += s_mid[k] * sushi_loop_ld(b, size_t(k0 + k) * size_t(N) + size_t(n), WT_DT);
+    \\      }
+    \\    }
+    \\    if (k0 + 128 < R) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  }
+    \\}
+    \\float yv = 0.0f;
+    \\if (n < N) {
+    \\  const float bv = sushi_loop_ld(base, row_base + size_t(n), T_DT);
+    \\  yv = (scale == 0.0f) ? sushi_loop_round(bv, OT_DT) : sushi_loop_add_round(bv, scale * acc, T_DT, OT_DT, is_sushi);
+    \\  sushi_loop_st_coh(out, row_base + size_t(n), yv, OT_DT);
+    \\}
+    \\threadgroup float tg4[4];
+    \\const float sg_ss = metal::simd_sum(yv * yv);
+    \\if (lane == 0u) tg4[sg] = sg_ss;
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\threadgroup bool t_last[1];
+    \\metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+    \\threadgroup_barrier(metal::mem_flags::mem_device);
+    \\if (tid == 0u) {
+    \\  const float ss_tb = (tg4[0] + tg4[1]) + (tg4[2] + tg4[3]);
+    \\  device metal::atomic_float* ss_part = (device metal::atomic_float*)(ctr + CTR_OFF);
+    \\  metal::atomic_store_explicit(ss_part + size_t(r) * size_t(ntg) + size_t(tb), ss_tb, metal::memory_order_relaxed);
+    \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+    \\  t_last[0] = metal::atomic_fetch_add_explicit((device metal::atomic_uint*)ctr + uint(r), 1u, metal::memory_order_relaxed) == uint(ntg - 1);
+    \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+    \\}
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\if (!t_last[0]) return;
+    \\metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+    \\threadgroup float s_inv[1];
+    \\if (tid == 0u) {
+    \\  device metal::atomic_float* ss_part = (device metal::atomic_float*)(ctr + CTR_OFF);
+    \\  const size_t ss_base = size_t(r) * size_t(ntg);
+    \\  float ss_tot = 0.0f;
+    \\  for (int i = 0; i < ntg; ++i) {
+    \\    ss_tot += metal::atomic_load_explicit(ss_part + ss_base + size_t(i), metal::memory_order_relaxed);
+    \\  }
+    \\  s_inv[0] = metal::precise::rsqrt(ss_tot / float(N) + eps);
+    \\  metal::atomic_store_explicit((device metal::atomic_uint*)ctr + uint(r), 0u, metal::memory_order_relaxed);
+    \\}
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\const float inv = s_inv[0];
+    \\const int norm_dt = (NW_DT == OT_DT) ? OT_DT : SUSHI_DT_F32;
+    \\for (int idx = int(tid); idx < N; idx += 128) {
+    \\  const float y_cur = sushi_loop_ld_coh(out, row_base + size_t(idx), OT_DT);
+    \\  const float normed = sushi_loop_round(y_cur * inv, norm_dt);
+    \\  const float wv = sushi_loop_round(sushi_loop_ld(norm_w, size_t(idx), NW_DT), norm_dt);
+    \\  sushi_loop_st_coh(out, row_base + size_t(idx), wv * normed, OT_DT);
+    \\}
+;
+
 // ── Kernel definitions ──
 
 var loop_proj_def: Def = .{
@@ -1141,6 +1320,22 @@ var lora_up_rope_def: Def = .{
     .ins = &.{ "base", "mid", "b", "freqs", "pos", "scale", "flags", "head_dim", "rope_dim" },
     .outs = &.{"out"},
     .source = LORA_UP_ROPE_SOURCE,
+    .header = LOOP_HEADER,
+};
+
+var lora_down_splitk_def: Def = .{
+    .name = "sushi_loop_lora_down_splitk",
+    .ins = &.{ "x", "a_t", "s_k_arg", "chunk_k_arg" },
+    .outs = &.{ "out", "part", "ctr" },
+    .source = LORA_DOWN_SPLITK_SOURCE,
+    .header = LOOP_HEADER,
+};
+
+var lora_up_rmsnorm_mt_def: Def = .{
+    .name = "sushi_loop_lora_up_rmsnorm_mt",
+    .ins = &.{ "base", "mid", "b", "norm_w", "scale", "flags", "eps" },
+    .outs = &.{ "out", "ctr" },
+    .source = LORA_UP_RMSNORM_MT_SOURCE,
     .header = LOOP_HEADER,
 };
 
@@ -1339,7 +1534,7 @@ pub fn prepareLoraAT(s: S, a: A) !A {
 
 // ── Public LoRA fused primitives ──
 
-fn loraDownDispatch(s: S, x: A, a_t: A, layout: c_int, grouped_a: bool, l: usize, g: usize, r: usize) !A {
+fn loraDownDispatch(s: S, x: A, a_t: A, layout: c_int, grouped_a: bool, l: usize, g: usize, k: usize, r: usize) !A {
     const dt = mlx.mlx_array_dtype(x);
     const wdt = mlx.mlx_array_dtype(a_t);
     if (!isFloatDtype(dt) or !isFloatDtype(wdt)) return core.refusing("loraDown requires float16/bfloat16/float32 operands", error.TensorDtype);
@@ -1358,7 +1553,6 @@ fn loraDownDispatch(s: S, x: A, a_t: A, layout: c_int, grouped_a: bool, l: usize
         return opAstype(s, mm, .float32);
     }
 
-    const tile_m: usize = if (l > joined_rows_cap) 4 else 1;
     const out_shape_2 = [_]c_int{ ci(l), ci(r) };
     const out_shape_s = [_]c_int{ ci(l), ci(g), ci(r) };
     const out_shape_g = [_]c_int{ ci(g), ci(l), ci(r) };
@@ -1367,6 +1561,53 @@ fn loraDownDispatch(s: S, x: A, a_t: A, layout: c_int, grouped_a: bool, l: usize
         1 => &out_shape_s,
         else => &out_shape_g,
     };
+
+    // 1-dispatch counted split-K for decode, narrow verify, and joined batch (`L <= joined_rows_cap`,
+    // `K >= 1024`, `(K & 3) == 0`). Tiles 4 rows/TG (`m_blks = (L + 3) / 4`) so `a_t` is read once
+    // across verify/joined rows and `s_k` depends strictly on `(K, G)` — never `R` — keeping both
+    // stacked vs unstacked AND joined `L = 1..32` vs solo `L = 1` 0-ULP bit-exact.
+    if (mlx.engine.enabled and core.isStream(s) and core.isOurs(x) and core.isOurs(a_t) and l <= joined_rows_cap and k >= 1024 and (k & 3) == 0) {
+        const max_s: usize = @min(@as(usize, 16), @divTrunc(@as(usize, 32), @max(@as(usize, 1), g)));
+        const s_k: usize = @min(max_s, @divTrunc(k, 256));
+        const r_blks: usize = (r + 3) / 4;
+        const m_blks: usize = (l + 3) / 4;
+        const n_counters: usize = r_blks * g * m_blks;
+        if (s_k >= 2 and n_counters <= core.counter_words) {
+            const chunk_k: usize = (((k + s_k - 1) / s_k) + 3) & ~@as(usize, 3);
+            const s_k_t = try makeScalarI32(s, @intCast(s_k));
+            defer _ = mlx.mlx_array_free(s_k_t);
+            const chunk_k_t = try makeScalarI32(s, @intCast(chunk_k));
+            defer _ = mlx.mlx_array_free(chunk_k_t);
+            const part_shape = [_]c_int{ ci(l * g * s_k), ci(r) };
+            const ctr_shape = [_]c_int{core.counter_page_words};
+            const scope = mlx.engine.enter(s);
+            defer scope.end();
+            var outs: [3]A = undefined;
+            try metal_def.launchCounted(
+                s,
+                &lora_down_splitk_def,
+                &.{ x, a_t, s_k_t, chunk_k_t },
+                &.{
+                    .{ .shape = out_shape, .dt = .float32 },
+                    .{ .shape = &part_shape, .dt = .float32 },
+                    .{ .shape = &ctr_shape, .dt = .uint32 },
+                },
+                .{ 128 * r_blks, g * m_blks, s_k },
+                .{ 128, 1, 1 },
+                &.{
+                    .{ .name = "LAYOUT", .v = layout },
+                    .{ .name = "GROUPED_W", .v = @intFromBool(grouped_a) },
+                },
+                &.{ .{ .name = "T", .dt = dt }, .{ .name = "WT", .dt = wdt } },
+                &outs,
+            );
+            _ = mlx.mlx_array_free(outs[1]);
+            _ = mlx.mlx_array_free(outs[2]);
+            return outs[0];
+        }
+    }
+
+    const tile_m: usize = if (l > joined_rows_cap) 4 else 1;
 
     const zero_f = try makeScalarF32(s, 0.0);
     defer _ = mlx.mlx_array_free(zero_f);
@@ -1402,15 +1643,15 @@ pub fn loraDown(s: S, x: A, a_t: A) !A {
     const ash = mlx.getShape(a_t);
     if (xsh.len == 2 and ash.len == 2) {
         if (xsh[0] <= 0 or xsh[1] <= 0 or ash[0] <= 0 or ash[1] != xsh[1]) return error.TensorShape;
-        return loraDownDispatch(s, x, a_t, 0, false, @intCast(xsh[0]), 1, @intCast(ash[0]));
+        return loraDownDispatch(s, x, a_t, 0, false, @intCast(xsh[0]), 1, @intCast(xsh[1]), @intCast(ash[0]));
     }
     if (xsh.len == 3 and ash.len == 2) {
         if (xsh[0] <= 0 or xsh[1] <= 0 or xsh[2] <= 0 or ash[0] <= 0 or ash[1] != xsh[2]) return error.TensorShape;
-        return loraDownDispatch(s, x, a_t, 1, false, @intCast(xsh[0]), @intCast(xsh[1]), @intCast(ash[0]));
+        return loraDownDispatch(s, x, a_t, 1, false, @intCast(xsh[0]), @intCast(xsh[1]), @intCast(xsh[2]), @intCast(ash[0]));
     }
     if (xsh.len == 3 and ash.len == 3) {
         if (xsh[0] <= 0 or xsh[1] <= 0 or xsh[2] <= 0 or ash[0] != xsh[0] or ash[1] <= 0 or ash[2] != xsh[2]) return error.TensorShape;
-        return loraDownDispatch(s, x, a_t, 2, true, @intCast(xsh[1]), @intCast(xsh[0]), @intCast(ash[1]));
+        return loraDownDispatch(s, x, a_t, 2, true, @intCast(xsh[1]), @intCast(xsh[0]), @intCast(xsh[2]), @intCast(ash[1]));
     }
     return error.TensorShape;
 }
@@ -1423,11 +1664,11 @@ pub fn loraDownStream(s: S, x: A, a_t: A) !A {
     if (xsh.len != 3 or xsh[0] <= 0 or xsh[1] <= 0 or xsh[2] <= 0) return error.TensorShape;
     if (ash.len == 2) {
         if (ash[0] <= 0 or ash[1] != xsh[2]) return error.TensorShape;
-        return loraDownDispatch(s, x, a_t, 1, false, @intCast(xsh[0]), @intCast(xsh[1]), @intCast(ash[0]));
+        return loraDownDispatch(s, x, a_t, 1, false, @intCast(xsh[0]), @intCast(xsh[1]), @intCast(xsh[2]), @intCast(ash[0]));
     }
     if (ash.len == 3) {
         if (ash[0] != xsh[1] or ash[1] <= 0 or ash[2] != xsh[2]) return error.TensorShape;
-        return loraDownDispatch(s, x, a_t, 1, true, @intCast(xsh[0]), @intCast(xsh[1]), @intCast(ash[1]));
+        return loraDownDispatch(s, x, a_t, 1, true, @intCast(xsh[0]), @intCast(xsh[1]), @intCast(xsh[2]), @intCast(ash[1]));
     }
     return error.TensorShape;
 }
@@ -1845,7 +2086,6 @@ pub fn loraUpAddRmsNorm(
         return opAstype(s, normed, out_dtype);
     }
 
-    const cap: c_int = if (n <= 2048) 8 else if (n <= 4096) 16 else 32;
     const sc_t = try makeScalarF32(s, scale);
     defer _ = mlx.mlx_array_free(sc_t);
     const fl_t = try makeScalarI32(s, if (round == .sushi) 1 else 0);
@@ -1854,6 +2094,38 @@ pub fn loraUpAddRmsNorm(
     defer _ = mlx.mlx_array_free(eps_t);
 
     const out_shape = [_]c_int{ ci(l), ci(n) };
+    if (mlx.engine.enabled and core.isStream(s) and core.isOurs(base) and core.isOurs(mid) and core.isOurs(b) and core.isOurs(norm_w) and l <= joined_rows_cap and n >= 512) {
+        const ntg: usize = (n + 127) / 128;
+        if (l <= core.counter_words and l * ntg <= core.counter_page_words - core.counter_words) {
+            const ctr_shape = [_]c_int{core.counter_page_words};
+            const scope = mlx.engine.enter(s);
+            defer scope.end();
+            var outs: [2]A = undefined;
+            try metal_def.launchCounted(
+                s,
+                &lora_up_rmsnorm_mt_def,
+                &.{ base, mid, b, norm_w, sc_t, fl_t, eps_t },
+                &.{
+                    .{ .shape = &out_shape, .dt = out_dtype },
+                    .{ .shape = &ctr_shape, .dt = .uint32 },
+                },
+                .{ 128 * ntg, l, 1 },
+                .{ 128, 1, 1 },
+                &.{.{ .name = "CTR_OFF", .v = core.counter_words }},
+                &.{
+                    .{ .name = "T", .dt = dt },
+                    .{ .name = "WT", .dt = wdt },
+                    .{ .name = "NW", .dt = nw_dt },
+                    .{ .name = "OT", .dt = out_dtype },
+                },
+                &outs,
+            );
+            _ = mlx.mlx_array_free(outs[1]);
+            return outs[0];
+        }
+    }
+
+    const cap: c_int = if (n <= 2048) 8 else if (n <= 4096) 16 else 32;
     var outs: [1]A = undefined;
     try metal_def.launch(
         s,
@@ -2768,7 +3040,32 @@ pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) !void {
                 const rp_tr = try loraUpAddRope(s, x2_f32, mid2, eb2, 0.5, .trainer, freqs_w, pos_w, d, 8, dtype);
                 _ = mlx.mlx_array_free(rp_tr);
             }
-            // Fused LoRA up-add + RMSNorm (Opt #3) across CAP=8,16,32 and norm_w dtypes.
+            // Counted split-K loraDown (`sushi_loop_lora_down_splitk`, K >= 1024, L <= 4) across
+            // all 4 valid (LAYOUT, GROUPED_W) pairs for both f32 and native-dtype weights.
+            if (mlx.engine.enabled and core.isStream(s)) {
+                const x2_1k = try opZeros(s, &.{ 1, 1024 }, dtype);
+                defer _ = mlx.mlx_array_free(x2_1k);
+                const xs_1k = try opZeros(s, &.{ 1, hc, 1024 }, dtype);
+                defer _ = mlx.mlx_array_free(xs_1k);
+                const xg_1k = try opZeros(s, &.{ hc, 1, 1024 }, dtype);
+                defer _ = mlx.mlx_array_free(xg_1k);
+                const a2_1k = try opZeros(s, &.{ r, 1024 }, wdt);
+                defer _ = mlx.mlx_array_free(a2_1k);
+                const a3_1k = try opZeros(s, &.{ hc, r, 1024 }, wdt);
+                defer _ = mlx.mlx_array_free(a3_1k);
+                const d0 = try loraDown(s, x2_1k, a2_1k);
+                _ = mlx.mlx_array_free(d0);
+                const d1 = try loraDownStream(s, xs_1k, a2_1k);
+                _ = mlx.mlx_array_free(d1);
+                const d2 = try loraDownStream(s, xs_1k, a3_1k);
+                _ = mlx.mlx_array_free(d2);
+                const d3 = try loraDown(s, xg_1k, a3_1k);
+                _ = mlx.mlx_array_free(d3);
+            }
+            // Fused LoRA up-add + RMSNorm (Opt #3 + multi-TG counted P2-B):
+            // - N=16 warms 1-TG CAP=8;
+            // - L=1, N=512 warms multi-TG counted `sushi_loop_lora_up_rmsnorm_mt`;
+            // - L=33 (L > joined_rows_cap), N=2064/4112 warms 1-TG CAP=16/32 fallback.
             const w_dt = try opAstype(s, w_f32, dtype);
             defer _ = mlx.mlx_array_free(w_dt);
             const nw_list: []const A = if (dtype == .float32) &.{w_f32} else &.{ w_dt, w_f32 };
@@ -2782,21 +3079,26 @@ pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) !void {
                     _ = mlx.mlx_array_free(rn_tr);
                 }
             }
-            for ([_]c_int{ 2064, 4112 }) |wide_n| {
-                const wb = try opZeros(s, &.{ 1, wide_n }, dtype);
+            const rn_specs = [_]struct { l: c_int, n: c_int }{
+                .{ .l = 1, .n = 512 },
+                .{ .l = ci(joined_rows_cap + 1), .n = 2064 },
+                .{ .l = ci(joined_rows_cap + 1), .n = 4112 },
+            };
+            for (rn_specs) |rs| {
+                const wb = try opZeros(s, &.{ rs.l, rs.n }, dtype);
                 defer _ = mlx.mlx_array_free(wb);
-                const wm = try opZeros(s, &.{ 1, 1 }, .float32);
+                const wm = try opZeros(s, &.{ rs.l, 1 }, .float32);
                 defer _ = mlx.mlx_array_free(wm);
-                const wbw = try opZeros(s, &.{ 1, wide_n }, wdt);
+                const wbw = try opZeros(s, &.{ 1, rs.n }, wdt);
                 defer _ = mlx.mlx_array_free(wbw);
-                const wnw_dt = try opZeros(s, &.{wide_n}, dtype);
+                const wnw_dt = try opZeros(s, &.{rs.n}, dtype);
                 defer _ = mlx.mlx_array_free(wnw_dt);
                 const rn_w = try loraUpAddRmsNorm(s, wb, wm, wbw, 0.5, .sushi, wnw_dt, 1e-6, dtype);
                 _ = mlx.mlx_array_free(rn_w);
                 if (dtype != .float32) {
-                    const wb_f32 = try opZeros(s, &.{ 1, wide_n }, .float32);
+                    const wb_f32 = try opZeros(s, &.{ rs.l, rs.n }, .float32);
                     defer _ = mlx.mlx_array_free(wb_f32);
-                    const wnw_f32 = try opZeros(s, &.{wide_n}, .float32);
+                    const wnw_f32 = try opZeros(s, &.{rs.n}, .float32);
                     defer _ = mlx.mlx_array_free(wnw_f32);
                     const rn_wf = try loraUpAddRmsNorm(s, wb, wm, wbw, 0.5, .sushi, wnw_f32, 1e-6, dtype);
                     _ = mlx.mlx_array_free(rn_wf);
