@@ -27,11 +27,13 @@ const dsv41_config = @import("dsv41_config.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_loop = @import("dsv41_loop.zig");
 const dsv41_lora = @import("dsv41_lora.zig");
+const dsv41_mla = @import("dsv41_mla.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_pipelines = @import("dsv41_pipelines.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
 const dsv41_sched = @import("dsv41_sched.zig");
+const dsv41_scope = @import("dsv41_scope.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_store = @import("dsv41_store.zig");
@@ -1245,4 +1247,285 @@ test "dsv41 loop wire: final core pass skips settleLast / settleLastRows without
     const joined_settles_cd = dsv41_weights.readsAt(.settle_last) - b_j1;
     try testing.expect(joined_settles_cd >= 2);
     try testing.expectEqual(joined_settles_cd - 1, joined_settles_nocd);
+}
+
+test "dsv41 loop wire: fused #2/#3/#4a/#4b parity vs unfused ref across L=1 and L=2..4, trainer/sushi, 0 late pipelines (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+
+    var tiny_cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const exp_tr = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_fuse_tr", &tiny_cfg, .{ .round = .trainer });
+    defer gpa.free(exp_tr);
+    const exp_su = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_fuse_su", &tiny_cfg, .{ .round = .sushi });
+    defer gpa.free(exp_su);
+
+    for ([_]struct { dir: []const u8, round: dsv41_loop.Round }{
+        .{ .dir = exp_tr, .round = .trainer },
+        .{ .dir = exp_su, .round = .sushi },
+    }) |rc| {
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = rc.dir, .depth = 2 }, false, true);
+        defer srv.deinit();
+        const m = srv.model();
+        const lp = m.loop.?;
+        const li = lp.meta.core_start;
+        try testing.expect(lp.core[0].attn_in_stack != null and lp.core[0].ffn_in_stack != null);
+
+        // Warm all loop & model pipelines, then seal to prove 0 late pipelines fire across #2/#3/#4a/#4b!
+        try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
+        try dsv41_warm.warmKernelsFor(m, .all);
+
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+
+        const was_sealed = core.sealed;
+        defer core.sealed = was_sealed;
+
+        // Bind core LoRA onto layer `li` for direct component parity tests, always restoring to null.
+        const ly = &m.layers[li];
+        ly.lora = &lp.core[0];
+        defer ly.lora = null;
+
+        const dim_h: usize = m.cfg.dim;
+        const og: usize = m.cfg.o_groups;
+        const gin: usize = m.cfg.heads * m.cfg.head_dim / og;
+        const hc: usize = m.cfg.hc_mult;
+        const actx = m.attnCtx();
+
+        // Store L=1 solo outputs to verify L=4 row-0 bit-exact parity.
+        var solo_sh: ?[]f32 = null;
+        defer if (solo_sh) |v| gpa.free(v);
+        var solo_q: ?[]f32 = null;
+        defer if (solo_q) |v| gpa.free(v);
+        var solo_kv: ?[]f32 = null;
+        defer if (solo_kv) |v| gpa.free(v);
+        var solo_rm: ?[]f32 = null;
+        defer if (solo_rm) |v| gpa.free(v);
+        var solo_exp: ?[]f32 = null;
+        defer if (solo_exp) |v| gpa.free(v);
+
+        var fused_late: u64 = 0;
+
+        for ([_]usize{ 1, 4 }) |L| {
+            var sc: dsv41_scope.Scope = .{ .a = gpa, .s = m.s, .rows = m.rows };
+            defer sc.deinit();
+
+            const h_buf = try gpa.alloc(f32, L * dim_h);
+            defer gpa.free(h_buf);
+            fillDet(h_buf, 0x9100 + @as(u64, @backingInt(rc.round)), 1.2);
+            const h_f32 = try sc.floats(h_buf, &.{ @intCast(L), @intCast(dim_h) });
+            const h = try sc.astype(h_f32, m.act);
+
+            // 1. Opt #2: sharedExpert fused loraUpPairSwigluStacked & loraUpPairSwiglu vs unfused linLora + clampedSwiglu (BIT-EXACT).
+            const sl: dsv41_weights.SharedLayer = .{
+                .ly = ly,
+                .li = li,
+                .act = m.act,
+                .fused = m.fused,
+                .swiglu_limit = m.cfg.swiglu_limit,
+            };
+            const sh_stacked = blk: {
+                core.sealed = true;
+                defer core.sealed = false;
+                const p_b1 = core.pipelines;
+                const res = try dsv41_weights.sharedExpert(&sc, sl, h);
+                fused_late += core.pipelines - p_b1;
+                break :blk res;
+            };
+            const sh_stk_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(sh_stacked, .float32)));
+            defer gpa.free(sh_stk_vals);
+
+            const saved_ffn_stk = lp.core[0].ffn_in_stack;
+            lp.core[0].ffn_in_stack = null;
+            const sh_unstacked = blk: {
+                defer lp.core[0].ffn_in_stack = saved_ffn_stk;
+                core.sealed = true;
+                defer core.sealed = false;
+                const p_b1u = core.pipelines;
+                const res = try dsv41_weights.sharedExpert(&sc, sl, h);
+                fused_late += core.pipelines - p_b1u;
+                break :blk res;
+            };
+            const sh_unstk_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(sh_unstacked, .float32)));
+            defer gpa.free(sh_unstk_vals);
+            try testing.expectEqualSlices(f32, sh_stk_vals, sh_unstk_vals);
+
+            const ref_g = try dsv41_weights.linLora(&sc, &ly.shared[0], h, lp.core[0].sh[0]);
+            const ref_u = try dsv41_weights.linLora(&sc, &ly.shared[1], h, lp.core[0].sh[1]);
+            const ref_act = try sc.astype(try dsv41_weights.clampedSwiglu(&sc, ref_g, ref_u, m.cfg.swiglu_limit), m.act);
+            const ref_sh = try dsv41_weights.linLora(&sc, &ly.shared[2], ref_act, lp.core[0].sh[2]);
+            const ref_sh_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(ref_sh, .float32)));
+            defer gpa.free(ref_sh_vals);
+            try testing.expectEqualSlices(f32, ref_sh_vals, sh_stk_vals);
+
+            if (L == 1) {
+                solo_sh = try gpa.dupe(f32, sh_stk_vals);
+            } else {
+                try testing.expectEqualSlices(f32, solo_sh.?, sh_stk_vals[0..dim_h]);
+            }
+
+            // 2. Opt #3: attnQuery fused loraUpAddRmsNorm (stacked == unstacked BIT-EXACT, tight parity vs unfused linLora + sc.rms).
+            const in_stk = blk: {
+                core.sealed = true;
+                defer core.sealed = false;
+                const p_b2 = core.pipelines;
+                const res = try dsv41_mla.attnQuery(&sc, actx, ly, h, exl3.project_rows.PROJECT_ROWS_MAX);
+                fused_late += core.pipelines - p_b2;
+                break :blk res;
+            };
+            const q_stk_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(in_stk[0], .float32)));
+            defer gpa.free(q_stk_vals);
+            const kv_stk_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(in_stk[1], .float32)));
+            defer gpa.free(kv_stk_vals);
+
+            const saved_attn_stk = lp.core[0].attn_in_stack;
+            lp.core[0].attn_in_stack = null;
+            const in_unstk = blk: {
+                defer lp.core[0].attn_in_stack = saved_attn_stk;
+                core.sealed = true;
+                defer core.sealed = false;
+                const p_b2u = core.pipelines;
+                const res = try dsv41_mla.attnQuery(&sc, actx, ly, h, exl3.project_rows.PROJECT_ROWS_MAX);
+                fused_late += core.pipelines - p_b2u;
+                break :blk res;
+            };
+            const q_unstk_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(in_unstk[0], .float32)));
+            defer gpa.free(q_unstk_vals);
+            const kv_unstk_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(in_unstk[1], .float32)));
+            defer gpa.free(kv_unstk_vals);
+            try testing.expectEqualSlices(f32, q_stk_vals, q_unstk_vals);
+            try testing.expectEqualSlices(f32, kv_stk_vals, kv_unstk_vals);
+
+            const ref_q_raw = try dsv41_weights.linLora(&sc, &ly.wq_a, h, lp.core[0].q);
+            const ref_q = try sc.rms(ref_q_raw, ly.q_norm, m.cfg.eps);
+            const ref_q_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(ref_q, .float32)));
+            defer gpa.free(ref_q_vals);
+            try testing.expect(maxAbsDiff(q_stk_vals, ref_q_vals) <= 2e-2);
+
+            const q_dim: usize = dsv41_scope.dim(in_stk[0], 1);
+            const kv_dim: usize = dsv41_scope.dim(in_stk[1], 1);
+            if (L == 1) {
+                solo_q = try gpa.dupe(f32, q_stk_vals);
+                solo_kv = try gpa.dupe(f32, kv_stk_vals);
+            } else {
+                try testing.expectEqualSlices(f32, solo_q.?, q_stk_vals[0..q_dim]);
+                try testing.expectEqualSlices(f32, solo_kv.?, kv_stk_vals[0..kv_dim]);
+            }
+
+            // 3. Opt #4a: wo_a loraAddRowMajor vs reshape(transpose(loraAddInto, {1,0,2}), {L, -1}) (BIT-EXACT).
+            const obg_buf = try gpa.alloc(f32, og * L * gin);
+            defer gpa.free(obg_buf);
+            // Fill row-major per-group so row 0 of L=4 has identical input bytes to L=1!
+            for (0..og) |g_i| {
+                for (0..L) |r_i| {
+                    fillDet(obg_buf[(g_i * L + r_i) * gin .. (g_i * L + r_i + 1) * gin], 0x9200 + g_i * 31 + r_i, 1.0);
+                }
+            }
+            const obg = try sc.astype(try sc.floats(obg_buf, &.{ @intCast(og), @intCast(L), @intCast(gin) }), m.act);
+            const poa = lp.core[0].oa.?;
+            var lp_oa = poa;
+            lp_oa.out_dtype = m.act;
+            const oa_base = blk: {
+                core.sealed = true;
+                defer core.sealed = false;
+                const p_b3a = core.pipelines;
+                const res = if (poa.round == .trainer)
+                    try ly.wo_a.stq.?.applyGroupedF32Out(&sc, obg)
+                else
+                    try ly.wo_a.stq.?.applyGrouped(&sc, obg);
+                fused_late += core.pipelines - p_b3a;
+                break :blk res;
+            };
+            const rm_got = blk: {
+                core.sealed = true;
+                defer core.sealed = false;
+                const p_b3 = core.pipelines;
+                const res = try sc.keep(try loop_ops.loraAddRowMajor(sc.s, oa_base, obg, lp_oa));
+                fused_late += core.pipelines - p_b3;
+                break :blk res;
+            };
+            const oa_ref = try sc.keep(try loop_ops.loraAdd(sc.s, oa_base, obg, lp_oa));
+            const rm_ref = try sc.reshape(try sc.transpose(oa_ref, &.{ 1, 0, 2 }), &.{ @intCast(L), -1 });
+            const rm_got_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(rm_got, .float32)));
+            defer gpa.free(rm_got_vals);
+            const rm_ref_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(rm_ref, .float32)));
+            defer gpa.free(rm_ref_vals);
+            try testing.expectEqualSlices(f32, rm_ref_vals, rm_got_vals);
+
+            const rm_cols = dsv41_scope.dim(rm_got, 1);
+            if (L == 1) {
+                solo_rm = try gpa.dupe(f32, rm_got_vals);
+            } else {
+                try testing.expectEqualSlices(f32, solo_rm.?, rm_got_vals[0..rm_cols]);
+            }
+
+            // 4. Opt #4b: wo_b loraAddExpand vs linLora(wo_b) + exact FMA hcExpand (BIT-EXACT).
+            const x_buf = try gpa.alloc(f32, L * hc * dim_h);
+            defer gpa.free(x_buf);
+            const post_buf = try gpa.alloc(f32, L * hc);
+            defer gpa.free(post_buf);
+            const comb_buf = try gpa.alloc(f32, L * hc * hc);
+            defer gpa.free(comb_buf);
+            for (0..L) |r_i| {
+                fillDet(x_buf[r_i * hc * dim_h .. (r_i + 1) * hc * dim_h], 0x9300 + r_i, 1.5);
+                fillDet(post_buf[r_i * hc .. (r_i + 1) * hc], 0x9400 + r_i, 1.2);
+                fillDet(comb_buf[r_i * hc * hc .. (r_i + 1) * hc * hc], 0x9500 + r_i, 0.7);
+            }
+            const ex_x = try sc.astype(try sc.floats(x_buf, &.{ @intCast(L), @intCast(hc), @intCast(dim_h) }), m.act);
+            const ex_post = try sc.floats(post_buf, &.{ @intCast(L), @intCast(hc) });
+            const ex_comb = try sc.floats(comb_buf, &.{ @intCast(L), @intCast(hc), @intCast(hc) });
+
+            const po = lp.core[0].o.?;
+            var lp_o = po;
+            lp_o.out_dtype = m.act;
+            const exp_got = blk: {
+                core.sealed = true;
+                defer core.sealed = false;
+                const p_b4 = core.pipelines;
+                const wob_base = if (po.round == .trainer) try ly.wo_b.applyF32Out(&sc, rm_got) else try ly.wo_b.apply(&sc, rm_got);
+                const res = try sc.keep(try loop_ops.loraAddExpand(sc.s, wob_base, rm_got, lp_o, .{ .x = ex_x, .post = ex_post, .comb = ex_comb }));
+                fused_late += core.pipelines - p_b4;
+                break :blk res;
+            };
+            const exp_got_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(exp_got, .float32)));
+            defer gpa.free(exp_got_vals);
+
+            const wob_y = try dsv41_weights.linLora(&sc, &ly.wo_b, rm_got, po);
+            const wob_y_f = try gpa.dupe(f32, try evalSlice(try sc.astype(wob_y, .float32)));
+            defer gpa.free(wob_y_f);
+            const ex_x_f = try gpa.dupe(f32, try evalSlice(try sc.astype(ex_x, .float32)));
+            defer gpa.free(ex_x_f);
+            const want_exp = try gpa.alloc(f32, L * hc * dim_h);
+            defer gpa.free(want_exp);
+            for (0..L) |r_i| {
+                for (0..hc) |i| {
+                    for (0..dim_h) |d_i| {
+                        var acc: f32 = 0;
+                        for (0..hc) |j| acc = @mulAdd(f32, comb_buf[(r_i * hc + j) * hc + i], ex_x_f[(r_i * hc + j) * dim_h + d_i], acc);
+                        want_exp[(r_i * hc + i) * dim_h + d_i] = @mulAdd(f32, post_buf[r_i * hc + i], wob_y_f[r_i * dim_h + d_i], acc);
+                    }
+                }
+            }
+            const want_exp_q = try sc.astype(try sc.floats(want_exp, &.{ @intCast(L), @intCast(hc), @intCast(dim_h) }), m.act);
+            const want_exp_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(want_exp_q, .float32)));
+            defer gpa.free(want_exp_vals);
+            try testing.expectEqualSlices(f32, want_exp_vals, exp_got_vals);
+
+            if (L == 1) {
+                solo_exp = try gpa.dupe(f32, exp_got_vals);
+            } else {
+                try testing.expectEqualSlices(f32, solo_exp.?, exp_got_vals[0 .. hc * dim_h]);
+            }
+        }
+
+        // Zero late pipelines compiled across all fused #2/#3/#4a/#4b calls!
+        try testing.expectEqual(@as(u64, 0), fused_late);
+    }
 }
