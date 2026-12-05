@@ -8093,3 +8093,476 @@ test "stock loop_ops loraUpAddRope: bit-exact parity across L=1..32, R=16..140, 
         }
     }
 }
+
+test "stock loop_ops loraDown split-K: parity across L=1..33, K=1024..8192, R=1..256, G=1..8, layouts 0/1/2, stacked vs unstacked 0-ULP, ctr reset, seal, and fault sweep" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const alloc = testing.allocator;
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer mlx.engine.unhold();
+    const s = mlx.engine.stream();
+
+    // Warm all dtypes and seal to prove 0 late pipelines fire across all (K, G, R, L, layout, dtype).
+    try loop_ops.warmLoopPipelines(s, .bfloat16);
+    try loop_ops.warmLoopPipelines(s, .float16);
+    try loop_ops.warmLoopPipelines(s, .float32);
+
+    const late_before = core.pipelines_late;
+    const mlx_before = mlx.engine.mlxCalls();
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+
+    const Case = struct {
+        layout: u8, // 0 = 2D, 1 = stream shared-A, 2 = stream grouped-A, 3 = grouped [G,L,K]
+        l: usize,
+        g: usize,
+        k: usize,
+        r: usize,
+        x_dt: core.Dtype,
+        w_dt: core.Dtype,
+        tol: f64,
+    };
+    const cases = [_]Case{
+        // Exact DSv4.1 decode/verify shapes (K=1280, 2304, 4096, 5120, 8192), plus K=1024, non-256-mult K=1028,
+        // non-4-mult R=1/3, R=64, L=1..4 split-K, and L=5 / K=1022 non-split-K fallback.
+        .{ .layout = 0, .l = 1, .g = 1, .k = 1024, .r = 1, .x_dt = .bfloat16, .w_dt = .bfloat16, .tol = 5e-2 },
+        .{ .layout = 0, .l = 2, .g = 1, .k = 1028, .r = 3, .x_dt = .bfloat16, .w_dt = .float32, .tol = 5e-2 },
+        .{ .layout = 0, .l = 3, .g = 1, .k = 1280, .r = 16, .x_dt = .float16, .w_dt = .float16, .tol = 3e-2 },
+        .{ .layout = 0, .l = 4, .g = 1, .k = 2304, .r = 16, .x_dt = .bfloat16, .w_dt = .float32, .tol = 8e-2 },
+        .{ .layout = 0, .l = 1, .g = 1, .k = 5120, .r = 32, .x_dt = .bfloat16, .w_dt = .bfloat16, .tol = 1.5e-1 },
+        .{ .layout = 0, .l = 4, .g = 1, .k = 5120, .r = 64, .x_dt = .float32, .w_dt = .float32, .tol = 5e-4 },
+        .{ .layout = 0, .l = 2, .g = 1, .k = 8192, .r = 16, .x_dt = .bfloat16, .w_dt = .bfloat16, .tol = 2e-1 },
+        // Stream layouts (shared A and grouped A) with G=4.
+        .{ .layout = 1, .l = 2, .g = 4, .k = 1280, .r = 16, .x_dt = .bfloat16, .w_dt = .float32, .tol = 8e-2 },
+        .{ .layout = 2, .l = 3, .g = 4, .k = 2304, .r = 16, .x_dt = .float16, .w_dt = .float32, .tol = 5e-2 },
+        // Grouped [G, L, K] with G=8 (wo_a K=4096) and G=4.
+        .{ .layout = 3, .l = 1, .g = 8, .k = 4096, .r = 16, .x_dt = .bfloat16, .w_dt = .bfloat16, .tol = 1.5e-1 },
+        .{ .layout = 3, .l = 4, .g = 8, .k = 4096, .r = 16, .x_dt = .bfloat16, .w_dt = .float32, .tol = 1.5e-1 },
+        .{ .layout = 3, .l = 2, .g = 4, .k = 1024, .r = 32, .x_dt = .float32, .w_dt = .float32, .tol = 2e-4 },
+        // Joined L=32 (split-K cap), large-R/large-L (G=8 R=32 L=20 and G=1 R=256 L=20 exercising rk_i+=128),
+        // and fallback paths: L=33 (>32) and K=1022 ((K & 3) != 0).
+        .{ .layout = 0, .l = 32, .g = 1, .k = 1024, .r = 16, .x_dt = .bfloat16, .w_dt = .bfloat16, .tol = 5e-2 },
+        .{ .layout = 3, .l = 20, .g = 8, .k = 1024, .r = 32, .x_dt = .bfloat16, .w_dt = .bfloat16, .tol = 5e-2 },
+        .{ .layout = 0, .l = 20, .g = 1, .k = 1024, .r = 256, .x_dt = .bfloat16, .w_dt = .float32, .tol = 5e-2 },
+        .{ .layout = 0, .l = 33, .g = 1, .k = 1024, .r = 16, .x_dt = .bfloat16, .w_dt = .float32, .tol = 5e-2 },
+        .{ .layout = 0, .l = 2, .g = 1, .k = 1022, .r = 16, .x_dt = .float32, .w_dt = .float32, .tol = 2e-4 },
+    };
+
+    for (cases, 0..) |c, ci_idx| {
+        const grouped_w = (c.layout == 2 or c.layout == 3);
+        const w_g: usize = if (grouped_w) c.g else 1;
+        const x_h = try alloc.alloc(f32, c.l * c.g * c.k);
+        defer alloc.free(x_h);
+        const a_h = try alloc.alloc(f32, w_g * c.r * c.k);
+        defer alloc.free(a_h);
+        loopFillDeterministic(x_h, 0xB100 + ci_idx * 17, 1.0);
+        loopFillDeterministic(a_h, 0xB101 + ci_idx * 17, 0.15);
+        loopQuantizeHost(x_h, c.x_dt);
+        loopQuantizeHost(a_h, c.w_dt);
+
+        const x_t = switch (c.layout) {
+            0 => try loopMakeTensor(s, x_h, &.{ @intCast(c.l), @intCast(c.k) }, c.x_dt),
+            1, 2 => try loopMakeTensor(s, x_h, &.{ @intCast(c.l), @intCast(c.g), @intCast(c.k) }, c.x_dt),
+            else => try loopMakeTensor(s, x_h, &.{ @intCast(c.g), @intCast(c.l), @intCast(c.k) }, c.x_dt),
+        };
+        defer _ = mlx.mlx_array_free(x_t);
+        const a_t = if (grouped_w)
+            try loopMakeTensor(s, a_h, &.{ @intCast(c.g), @intCast(c.r), @intCast(c.k) }, c.w_dt)
+        else
+            try loopMakeTensor(s, a_h, &.{ @intCast(c.r), @intCast(c.k) }, c.w_dt);
+        defer _ = mlx.mlx_array_free(a_t);
+
+        const out_t = blk_down: {
+            core.sealed = true;
+            defer core.sealed = false;
+            break :blk_down if (c.layout == 1 or c.layout == 2)
+                try loop_ops.loraDownStream(s, x_t, a_t)
+            else
+                try loop_ops.loraDown(s, x_t, a_t);
+        };
+        defer _ = mlx.mlx_array_free(out_t);
+
+        const got_raw = try loopReadBytes(alloc, out_t);
+        defer alloc.free(got_raw);
+        const got_f = try loopBytesToF32(alloc, got_raw, .float32);
+        defer alloc.free(got_f);
+
+        // Verify f64 dot-product parity across every (g, l, r).
+        var max_err: f64 = 0;
+        for (0..c.g) |g_i| {
+            for (0..c.l) |l_i| {
+                const ri: usize = switch (c.layout) {
+                    0 => l_i,
+                    1, 2 => l_i * c.g + g_i,
+                    else => g_i * c.l + l_i,
+                };
+                for (0..c.r) |rk| {
+                    const a_off: usize = (if (grouped_w) (g_i * c.r + rk) else rk) * c.k;
+                    var acc: f64 = 0;
+                    for (0..c.k) |ki| acc += @as(f64, x_h[ri * c.k + ki]) * @as(f64, a_h[a_off + ki]);
+                    const err = @abs(@as(f64, got_f[ri * c.r + rk]) - acc);
+                    if (err > max_err) max_err = err;
+                }
+            }
+        }
+        try testing.expect(max_err <= c.tol);
+
+        // Joined L=4 / L=20 / L=32 vs solo L=1 bit-exact parity (identical split-K S and chunk_k).
+        if ((c.l == 4 or c.l == 20 or c.l == 32) and (c.layout == 0 or c.layout == 3)) {
+            const slice_axis: usize = if (c.layout == 0) 0 else 1;
+            const row_bytes = c.r * @sizeOf(f32);
+            for ([_]usize{ 0, c.l - 1 }) |r_chk| {
+                const x1_view = try loopSliceRow(s, x_t, slice_axis, r_chk);
+                defer _ = mlx.mlx_array_free(x1_view);
+                var x1 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(x1);
+                try mlx.check(mlx.mlx_contiguous(&x1, x1_view, false, s));
+                const o1 = blk_o1: {
+                    core.sealed = true;
+                    defer core.sealed = false;
+                    break :blk_o1 try loop_ops.loraDown(s, x1, a_t);
+                };
+                defer _ = mlx.mlx_array_free(o1);
+                const solo_raw = try loopReadBytes(alloc, o1);
+                defer alloc.free(solo_raw);
+                for (0..c.g) |g_i| {
+                    const got_off = (if (c.layout == 0) r_chk else g_i * c.l + r_chk) * row_bytes;
+                    try testing.expectEqualSlices(u8, solo_raw[g_i * row_bytes .. (g_i + 1) * row_bytes], got_raw[got_off .. got_off + row_bytes]);
+                }
+            }
+        }
+    }
+
+    // Stacked (R=32) vs unstacked (R=16 + R=16) 0-ULP bit-exact parity for K=5120 G=1 and K=4096 G=8 (L=1, 4, 20)!
+    for ([_]struct { g: usize, k: usize }{ .{ .g = 1, .k = 5120 }, .{ .g = 8, .k = 4096 } }) |sc_case| {
+        for ([_]usize{ 1, 4, 20 }) |l| {
+            const r_stk: usize = 32;
+            const r_half: usize = 16;
+            const x_h = try alloc.alloc(f32, sc_case.g * l * sc_case.k);
+            defer alloc.free(x_h);
+            const a_stk_h = try alloc.alloc(f32, sc_case.g * r_stk * sc_case.k);
+            defer alloc.free(a_stk_h);
+            const a0_h = try alloc.alloc(f32, sc_case.g * r_half * sc_case.k);
+            defer alloc.free(a0_h);
+            const a1_h = try alloc.alloc(f32, sc_case.g * r_half * sc_case.k);
+            defer alloc.free(a1_h);
+            loopFillDeterministic(x_h, 0xB400 + l * 7 + sc_case.g, 1.0);
+            loopFillDeterministic(a_stk_h, 0xB401 + l * 7 + sc_case.g, 0.15);
+            for (0..sc_case.g) |g_i| {
+                const src_g = a_stk_h[g_i * r_stk * sc_case.k .. (g_i + 1) * r_stk * sc_case.k];
+                @memcpy(a0_h[g_i * r_half * sc_case.k .. (g_i + 1) * r_half * sc_case.k], src_g[0 .. r_half * sc_case.k]);
+                @memcpy(a1_h[g_i * r_half * sc_case.k .. (g_i + 1) * r_half * sc_case.k], src_g[r_half * sc_case.k .. r_stk * sc_case.k]);
+            }
+
+            const x_t = if (sc_case.g == 1)
+                try loopMakeTensor(s, x_h, &.{ @intCast(l), @intCast(sc_case.k) }, .bfloat16)
+            else
+                try loopMakeTensor(s, x_h, &.{ @intCast(sc_case.g), @intCast(l), @intCast(sc_case.k) }, .bfloat16);
+            defer _ = mlx.mlx_array_free(x_t);
+            const a_stk_t = if (sc_case.g == 1)
+                try loopMakeTensor(s, a_stk_h, &.{ r_stk, @intCast(sc_case.k) }, .bfloat16)
+            else
+                try loopMakeTensor(s, a_stk_h, &.{ @intCast(sc_case.g), r_stk, @intCast(sc_case.k) }, .bfloat16);
+            defer _ = mlx.mlx_array_free(a_stk_t);
+            const a0_t = if (sc_case.g == 1)
+                try loopMakeTensor(s, a0_h, &.{ r_half, @intCast(sc_case.k) }, .bfloat16)
+            else
+                try loopMakeTensor(s, a0_h, &.{ @intCast(sc_case.g), r_half, @intCast(sc_case.k) }, .bfloat16);
+            defer _ = mlx.mlx_array_free(a0_t);
+            const a1_t = if (sc_case.g == 1)
+                try loopMakeTensor(s, a1_h, &.{ r_half, @intCast(sc_case.k) }, .bfloat16)
+            else
+                try loopMakeTensor(s, a1_h, &.{ @intCast(sc_case.g), r_half, @intCast(sc_case.k) }, .bfloat16);
+            defer _ = mlx.mlx_array_free(a1_t);
+
+            const o_stk, const o0, const o1 = blk_stk: {
+                core.sealed = true;
+                defer core.sealed = false;
+                const a_o = try loop_ops.loraDown(s, x_t, a_stk_t);
+                errdefer _ = mlx.mlx_array_free(a_o);
+                const b_o = try loop_ops.loraDown(s, x_t, a0_t);
+                errdefer _ = mlx.mlx_array_free(b_o);
+                const c_o = try loop_ops.loraDown(s, x_t, a1_t);
+                break :blk_stk .{ a_o, b_o, c_o };
+            };
+            defer _ = mlx.mlx_array_free(o_stk);
+            defer _ = mlx.mlx_array_free(o0);
+            defer _ = mlx.mlx_array_free(o1);
+
+            const stk_raw = try loopReadBytes(alloc, o_stk);
+            defer alloc.free(stk_raw);
+            const o0_raw = try loopReadBytes(alloc, o0);
+            defer alloc.free(o0_raw);
+            const o1_raw = try loopReadBytes(alloc, o1);
+            defer alloc.free(o1_raw);
+
+            const half_bytes = r_half * @sizeOf(f32);
+            const full_bytes = r_stk * @sizeOf(f32);
+            for (0..sc_case.g * l) |row| {
+                try testing.expectEqualSlices(u8, o0_raw[row * half_bytes .. (row + 1) * half_bytes], stk_raw[row * full_bytes .. row * full_bytes + half_bytes]);
+                try testing.expectEqualSlices(u8, o1_raw[row * half_bytes .. (row + 1) * half_bytes], stk_raw[row * full_bytes + half_bytes .. (row + 1) * full_bytes]);
+            }
+        }
+    }
+
+    // Repeated back-to-back launches (16 iterations) + verify counter page self-resets to 0!
+    {
+        const x_h = try alloc.alloc(f32, 4 * 5120);
+        defer alloc.free(x_h);
+        const a_h = try alloc.alloc(f32, 32 * 5120);
+        defer alloc.free(a_h);
+        loopFillDeterministic(x_h, 0xB700, 1.0);
+        loopFillDeterministic(a_h, 0xB701, 0.1);
+        const x_t = try loopMakeTensor(s, x_h, &.{ 4, 5120 }, .bfloat16);
+        defer _ = mlx.mlx_array_free(x_t);
+        const a_t = try loopMakeTensor(s, a_h, &.{ 32, 5120 }, .bfloat16);
+        defer _ = mlx.mlx_array_free(a_t);
+
+        core.sealed = true;
+        defer core.sealed = false;
+        const ref = try loop_ops.loraDown(s, x_t, a_t);
+        defer _ = mlx.mlx_array_free(ref);
+        const ref_raw = try loopReadBytes(alloc, ref);
+        defer alloc.free(ref_raw);
+        for (0..16) |_| {
+            const cur = try loop_ops.loraDown(s, x_t, a_t);
+            defer _ = mlx.mlx_array_free(cur);
+            const cur_raw = try loopReadBytes(alloc, cur);
+            defer alloc.free(cur_raw);
+            try testing.expectEqualSlices(u8, ref_raw, cur_raw);
+        }
+        const ctr = try core.counterPage();
+        defer core.release(ctr);
+        for (std.mem.bytesAsSlice(u32, try core.hostBytes(ctr))[0..core.counter_words]) |w| {
+            try testing.expectEqual(@as(u32, 0), w);
+        }
+
+        // Cooler pool fault sweep (`core.fault`): every allocation fault unwinds with 0 leaks.
+        const asks_before = core.fault.count();
+        const probe = try loop_ops.loraDown(s, x_t, a_t);
+        _ = mlx.mlx_array_free(probe);
+        const n_asks = core.fault.count() - asks_before;
+        try testing.expect(n_asks > 0 and n_asks < 64);
+        for (1..n_asks + 1) |k| {
+            core.fault.arm(k);
+            defer core.fault.disarm();
+            const res = loop_ops.loraDown(s, x_t, a_t);
+            if (res) |arr| {
+                _ = mlx.mlx_array_free(arr);
+                return error.TestExpectedError;
+            } else |e| {
+                try testing.expectEqualStrings("TransientCapExceeded", mlx.settledErrorName(e));
+            }
+        }
+    }
+
+    try testing.expectEqual(late_before, core.pipelines_late);
+    try testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
+}
+
+test "stock loop_ops loraUpAddRmsNorm multi-TG counted: parity across L=1..33, N=512..5123, R=16/140, trainer/sushi, scale=0/-0.0, ctr reset, seal, and fault sweep" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const alloc = testing.allocator;
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer mlx.engine.unhold();
+    const s = mlx.engine.stream();
+
+    // Warm all dtypes and seal to prove 0 late pipelines fire across MT and 1-TG fallback paths.
+    try loop_ops.warmLoopPipelines(s, .bfloat16);
+    try loop_ops.warmLoopPipelines(s, .float16);
+    try loop_ops.warmLoopPipelines(s, .float32);
+
+    const late_before = core.pipelines_late;
+    const mlx_before = mlx.engine.mlxCalls();
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+
+    const Case = struct {
+        l: usize,
+        n: usize,
+        r: usize,
+        base_dt: core.Dtype,
+        w_dt: core.Dtype,
+        nw_dt: core.Dtype,
+        out_dt: core.Dtype,
+        round: loop_ops.Round,
+        scale: f32,
+        tol: f64,
+    };
+    const cases = [_]Case{
+        // Multi-TG counted decode & narrow verify (L=1..4) across N=512, 1280, 1536, 5120, odd 5123.
+        .{ .l = 1, .n = 512, .r = 16, .base_dt = .bfloat16, .w_dt = .bfloat16, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .sushi, .scale = 0.5, .tol = 2e-2 },
+        .{ .l = 2, .n = 1280, .r = 16, .base_dt = .float32, .w_dt = .float32, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .trainer, .scale = 0.5, .tol = 2e-2 },
+        .{ .l = 3, .n = 1536, .r = 16, .base_dt = .bfloat16, .w_dt = .float32, .nw_dt = .float32, .out_dt = .bfloat16, .round = .sushi, .scale = 0.5, .tol = 2e-2 },
+        .{ .l = 4, .n = 5120, .r = 16, .base_dt = .float32, .w_dt = .float32, .nw_dt = .float32, .out_dt = .float32, .round = .trainer, .scale = 0.5, .tol = 2e-5 },
+        .{ .l = 2, .n = 5123, .r = 16, .base_dt = .bfloat16, .w_dt = .bfloat16, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .sushi, .scale = 0.5, .tol = 2e-2 },
+        // Multi-tile R=140 (>128), float16, and scale=0.0 / -0.0 with -0.0 in base.
+        .{ .l = 4, .n = 1536, .r = 140, .base_dt = .bfloat16, .w_dt = .float32, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .sushi, .scale = 0.5, .tol = 2e-2 },
+        .{ .l = 2, .n = 1280, .r = 16, .base_dt = .float16, .w_dt = .float16, .nw_dt = .float16, .out_dt = .float16, .round = .sushi, .scale = 0.5, .tol = 5e-3 },
+        .{ .l = 3, .n = 1536, .r = 16, .base_dt = .bfloat16, .w_dt = .bfloat16, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .sushi, .scale = 0.0, .tol = 2e-2 },
+        .{ .l = 2, .n = 1536, .r = 16, .base_dt = .float32, .w_dt = .float32, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .trainer, .scale = -0.0, .tol = 2e-2 },
+        // Joined L=32 (multi-TG cap, including max scratch N=8192 -> 32*64=2048 words) and L=33 (1-TG fallback).
+        .{ .l = 32, .n = 1536, .r = 16, .base_dt = .bfloat16, .w_dt = .bfloat16, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .sushi, .scale = 0.5, .tol = 2e-2 },
+        .{ .l = 32, .n = 8192, .r = 16, .base_dt = .bfloat16, .w_dt = .bfloat16, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .sushi, .scale = 0.5, .tol = 2e-2 },
+        .{ .l = 33, .n = 2064, .r = 16, .base_dt = .bfloat16, .w_dt = .bfloat16, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .sushi, .scale = 0.5, .tol = 2e-2 },
+        .{ .l = 33, .n = 4112, .r = 16, .base_dt = .float32, .w_dt = .float32, .nw_dt = .float32, .out_dt = .bfloat16, .round = .trainer, .scale = 0.5, .tol = 2e-2 },
+    };
+
+    for (cases, 0..) |c, ci_idx| {
+        const base_h = try alloc.alloc(f32, c.l * c.n);
+        defer alloc.free(base_h);
+        const mid_h = try alloc.alloc(f32, c.l * c.r);
+        defer alloc.free(mid_h);
+        const b_h = try alloc.alloc(f32, c.r * c.n);
+        defer alloc.free(b_h);
+        const nw_h = try alloc.alloc(f32, c.n);
+        defer alloc.free(nw_h);
+        loopFillDeterministic(base_h, 0xC100 + ci_idx * 19, 2.0);
+        base_h[0] = -0.0;
+        loopFillDeterministic(mid_h, 0xC101 + ci_idx * 19, 1.0);
+        loopFillDeterministic(b_h, 0xC102 + ci_idx * 19, 0.2);
+        loopFillDeterministic(nw_h, 0xC103 + ci_idx * 19, 1.5);
+
+        const base_t = try loopMakeTensor(s, base_h, &.{ @intCast(c.l), @intCast(c.n) }, c.base_dt);
+        defer _ = mlx.mlx_array_free(base_t);
+        const mid_t = try loopMakeTensor(s, mid_h, &.{ @intCast(c.l), @intCast(c.r) }, .float32);
+        defer _ = mlx.mlx_array_free(mid_t);
+        const b_t = try loopMakeTensor(s, b_h, &.{ @intCast(c.r), @intCast(c.n) }, c.w_dt);
+        defer _ = mlx.mlx_array_free(b_t);
+        const nw_t = try loopMakeTensor(s, nw_h, &.{@intCast(c.n)}, c.nw_dt);
+        defer _ = mlx.mlx_array_free(nw_t);
+
+        const ref_y = blk_ry: {
+            core.sealed = true;
+            defer core.sealed = false;
+            break :blk_ry try loop_ops.loraUpAdd(s, base_t, mid_t, b_t, c.scale, c.round, c.out_dt);
+        };
+        defer _ = mlx.mlx_array_free(ref_y);
+        var ref_rn = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_rn);
+        try mlx.check(mlx.mlx_fast_rms_norm(&ref_rn, ref_y, nw_t, 1e-6, s));
+        var ref_out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_out);
+        try mlx.check(mlx.mlx_astype(&ref_out, ref_rn, c.out_dt, s));
+
+        const got_out = blk_got: {
+            core.sealed = true;
+            defer core.sealed = false;
+            break :blk_got try loop_ops.loraUpAddRmsNorm(s, base_t, mid_t, b_t, c.scale, c.round, nw_t, 1e-6, c.out_dt);
+        };
+        defer _ = mlx.mlx_array_free(got_out);
+
+        const ref_raw = try loopReadBytes(alloc, ref_out);
+        defer alloc.free(ref_raw);
+        const got_raw = try loopReadBytes(alloc, got_out);
+        defer alloc.free(got_raw);
+
+        const ref_f = try loopBytesToF32(alloc, ref_raw, c.out_dt);
+        defer alloc.free(ref_f);
+        const got_f = try loopBytesToF32(alloc, got_raw, c.out_dt);
+        defer alloc.free(got_f);
+        var max_err: f64 = 0;
+        var ulp_diffs: usize = 0;
+        for (ref_f, got_f) |rv, gv| {
+            const err = @abs(@as(f64, gv) - @as(f64, rv));
+            if (err > max_err) max_err = err;
+            if (rv != gv) ulp_diffs += 1;
+        }
+        try testing.expect(max_err <= c.tol);
+        if (c.out_dt != .float32) try testing.expect(ulp_diffs * 20 <= ref_f.len + 20);
+
+        // Joined L=2..32 vs solo L=1 bit-exact parity!
+        if (c.l >= 2 and c.l <= loop_ops.joined_rows_cap) {
+            const row_bytes = c.n * core.itemSize(c.out_dt);
+            for ([_]usize{ 0, c.l - 1 }) |r_chk| {
+                const b1 = try loopSliceRow(s, base_t, 0, r_chk);
+                defer _ = mlx.mlx_array_free(b1);
+                const m1 = try loopSliceRow(s, mid_t, 0, r_chk);
+                defer _ = mlx.mlx_array_free(m1);
+                const o1 = blk_o1r: {
+                    core.sealed = true;
+                    defer core.sealed = false;
+                    break :blk_o1r try loop_ops.loraUpAddRmsNorm(s, b1, m1, b_t, c.scale, c.round, nw_t, 1e-6, c.out_dt);
+                };
+                defer _ = mlx.mlx_array_free(o1);
+                const solo_raw = try loopReadBytes(alloc, o1);
+                defer alloc.free(solo_raw);
+                try testing.expectEqualSlices(u8, solo_raw, got_raw[r_chk * row_bytes .. (r_chk + 1) * row_bytes]);
+            }
+        }
+    }
+
+    // Repeated back-to-back launches (16 iterations), counter self-reset check, and Cooler pool fault sweep!
+    {
+        const n: usize = 1536;
+        const r: usize = 16;
+        const base_h = try alloc.alloc(f32, 4 * n);
+        defer alloc.free(base_h);
+        const mid_h = try alloc.alloc(f32, 4 * r);
+        defer alloc.free(mid_h);
+        const b_h = try alloc.alloc(f32, r * n);
+        defer alloc.free(b_h);
+        const nw_h = try alloc.alloc(f32, n);
+        defer alloc.free(nw_h);
+        loopFillDeterministic(base_h, 0xC700, 1.5);
+        loopFillDeterministic(mid_h, 0xC701, 0.8);
+        loopFillDeterministic(b_h, 0xC702, 0.2);
+        loopFillDeterministic(nw_h, 0xC703, 1.2);
+        const base_t = try loopMakeTensor(s, base_h, &.{ 4, n }, .bfloat16);
+        defer _ = mlx.mlx_array_free(base_t);
+        const mid_t = try loopMakeTensor(s, mid_h, &.{ 4, r }, .float32);
+        defer _ = mlx.mlx_array_free(mid_t);
+        const b_t = try loopMakeTensor(s, b_h, &.{ r, n }, .bfloat16);
+        defer _ = mlx.mlx_array_free(b_t);
+        const nw_t = try loopMakeTensor(s, nw_h, &.{n}, .bfloat16);
+        defer _ = mlx.mlx_array_free(nw_t);
+
+        core.sealed = true;
+        defer core.sealed = false;
+        const ref = try loop_ops.loraUpAddRmsNorm(s, base_t, mid_t, b_t, 0.5, .sushi, nw_t, 1e-6, .bfloat16);
+        defer _ = mlx.mlx_array_free(ref);
+        const ref_raw = try loopReadBytes(alloc, ref);
+        defer alloc.free(ref_raw);
+        for (0..16) |_| {
+            const cur = try loop_ops.loraUpAddRmsNorm(s, base_t, mid_t, b_t, 0.5, .sushi, nw_t, 1e-6, .bfloat16);
+            defer _ = mlx.mlx_array_free(cur);
+            const cur_raw = try loopReadBytes(alloc, cur);
+            defer alloc.free(cur_raw);
+            try testing.expectEqualSlices(u8, ref_raw, cur_raw);
+        }
+        const ctr = try core.counterPage();
+        defer core.release(ctr);
+        for (std.mem.bytesAsSlice(u32, try core.hostBytes(ctr))[0..core.counter_words]) |w| {
+            try testing.expectEqual(@as(u32, 0), w);
+        }
+
+        const asks_before = core.fault.count();
+        const probe = try loop_ops.loraUpAddRmsNorm(s, base_t, mid_t, b_t, 0.5, .sushi, nw_t, 1e-6, .bfloat16);
+        _ = mlx.mlx_array_free(probe);
+        const n_asks = core.fault.count() - asks_before;
+        try testing.expect(n_asks > 0 and n_asks < 64);
+        for (1..n_asks + 1) |k| {
+            core.fault.arm(k);
+            defer core.fault.disarm();
+            const res = loop_ops.loraUpAddRmsNorm(s, base_t, mid_t, b_t, 0.5, .sushi, nw_t, 1e-6, .bfloat16);
+            if (res) |arr| {
+                _ = mlx.mlx_array_free(arr);
+                return error.TestExpectedError;
+            } else |e| {
+                try testing.expectEqualStrings("TransientCapExceeded", mlx.settledErrorName(e));
+            }
+        }
+    }
+
+    try testing.expectEqual(late_before, core.pipelines_late);
+    try testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
+}

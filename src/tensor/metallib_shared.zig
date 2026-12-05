@@ -2060,7 +2060,7 @@ const static_specs = [_]KernelSpec{
             .{ .name = "CTR", .kind = .fc_int },
         },
     },
-    // ── src/tensor/loop_ops.zig (8 fc_dtype fused decode+prefill recurrent-depth loop kernels) ──
+    // ── src/tensor/loop_ops.zig (10 fc_dtype fused decode+prefill recurrent-depth loop kernels) ──
     .{
         .name = "sushi_loop_proj",
         .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
@@ -2247,6 +2247,53 @@ const static_specs = [_]KernelSpec{
         .params = &.{
             .{ .name = "T", .kind = .fc_dtype, .dtypes = &floats },
             .{ .name = "WT", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &floats },
+        },
+    },
+    .{
+        .name = "sushi_loop_lora_down_splitk",
+        .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
+        .source = if (custom.is_codegen) loop_ops.LORA_DOWN_SPLITK_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "a_t", .ty = par("WT") },
+            .{ .name = "s_k_arg", .ty = fix(.int32), .scalar = true },
+            .{ .name = "chunk_k_arg", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "out", .ty = fix(.float32) },
+            .{ .name = "part", .ty = fix(.float32) },
+            .{ .name = "ctr", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "LAYOUT", .kind = .fc_int, .ints = &.{ 0, 1, 2 } },
+            .{ .name = "GROUPED_W", .kind = .fc_bool },
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "WT", .kind = .fc_dtype, .dtypes = &floats },
+        },
+    },
+    .{
+        .name = "sushi_loop_lora_up_rmsnorm_mt",
+        .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
+        .source = if (custom.is_codegen) loop_ops.LORA_UP_RMSNORM_MT_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "base", .ty = par("T") },
+            .{ .name = "mid", .ty = fix(.float32) },
+            .{ .name = "b", .ty = par("WT") },
+            .{ .name = "norm_w", .ty = par("NW") },
+            .{ .name = "scale", .ty = fix(.float32), .scalar = true },
+            .{ .name = "flags", .ty = fix(.int32), .scalar = true },
+            .{ .name = "eps", .ty = fix(.float32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "out", .ty = par("OT") },
+            .{ .name = "ctr", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "CTR_OFF", .kind = .fc_int },
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "WT", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "NW", .kind = .fc_dtype, .dtypes = &floats },
             .{ .name = "OT", .kind = .fc_dtype, .dtypes = &floats },
         },
     },
