@@ -940,6 +940,63 @@ pub fn storeFixed(buf: *?A, value: A, cap_elems: c_int, s: S) !A {
     };
 }
 
+/// Whether `view` shares its backing Cooler store and dtype with fixed ring owner `owner`.
+pub fn isViewOf(view: A, owner: ?A) bool {
+    const b = owner orelse return false;
+    if (view.ctx == null or !mlx.engine.isOurs(view) or !mlx.engine.isOurs(b)) return false;
+    return mlx.mlx_array_dtype(view) == mlx.mlx_array_dtype(b) and
+        mlx.engine.storeKey(view) == mlx.engine.storeKey(b);
+}
+
+/// Returns a zero-copy view of the first `prod(shape)` elements of flat `[>= n, 1]` fixed ring owner `owner`,
+/// reshaped to `shape`. Used after writing directly into `owner` via `metal_def.launchInPlace`.
+pub fn viewFixed(owner: A, shape: []const c_int, s: S) !A {
+    if (owner.ctx == null) return error.Dsv41CheckpointMismatch;
+    var n: usize = 1;
+    for (shape) |d| {
+        if (d < 0) return error.Dsv41FixedOverflow;
+        n = std.math.mul(usize, n, @intCast(d)) catch return error.Dsv41FixedOverflow;
+    }
+    const osh = mlx.getShape(owner);
+    if (osh.len != 2 or osh[1] != 1 or osh[0] < 0 or n > @as(usize, @intCast(osh[0]))) return error.Dsv41FixedOverflow;
+    const head = blk: {
+        var h = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(h);
+        try mlx.check(mlx.mlx_slice(&h, owner, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(n), 1 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        break :blk h;
+    };
+    if (shape.len == 2 and shape[1] == 1) return head;
+    defer _ = mlx.mlx_array_free(head);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_reshape(&out, head, shape.ptr, shape.len, s));
+    return out;
+}
+
+/// Pins `live_view` into `pin_slot` with zero GPU copy when `live_view` is already backed by `live_slot` and
+/// `pin_slot` holds a matching-shape, matching-dtype sole fixed ring owner: swaps the two backing owners so
+/// `pin_slot` retains `live_view`'s immutable bytes and `live_slot` immediately receives a fresh sole owner.
+/// Falls back to `storeFixed(pin_slot, live_view, cap, s)` whenever zero-copy pinning does not apply.
+pub fn pinFixedSlot(live_slot: *?A, pin_slot: *?A, live_view: A, cap: c_int, s: S) !A {
+    if (live_view.ctx == null) return error.Dsv41CheckpointMismatch;
+    if (mlx.engine.isStream(s)) {
+        if (pin_slot.*) |pb| if (live_slot.*) |lb| {
+            if (isViewOf(live_view, lb) and
+                mlx.mlx_array_dtype(pb) == mlx.mlx_array_dtype(lb) and
+                std.mem.eql(c_int, mlx.getShape(pb), mlx.getShape(lb)) and
+                (mlx.engine.sole(pb) catch false))
+            {
+                var out = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_array_set(&out, live_view));
+                std.mem.swap(?A, live_slot, pin_slot);
+                return out;
+            }
+        };
+    }
+    return storeFixed(pin_slot, live_view, cap, s);
+}
+
 /// Picks a sole slot from a 2-slot logits ring (`blocks`), preferring `turn_ptr.*` and falling back to `turn_ptr.* ^ 1`
 /// when `turn_ptr.*` is still referenced by a caller view (e.g. after `queuedHead` is discarded on a last-layer
 /// speculative rollback). Advances `turn_ptr.*` past the chosen slot.
@@ -2041,4 +2098,86 @@ test "dsv41 store: Ring.copyRowsFrom copies contiguous and wrapped slots in plac
             try testing.expectEqual(want, got[row * width + col]);
         }
     }
+}
+
+test "dsv41 store: pinFixedSlot swaps matching sole owners zero-copy, viewFixed reshapes flat owners, and fallback copies safely" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var live_slot: ?A = null;
+    var pin_slot: ?A = null;
+    defer fixed_ring.freeOne(&live_slot);
+    defer fixed_ring.freeOne(&pin_slot);
+    try fixed_ring.ensureCap(&live_slot, 64, .float32, s);
+    try fixed_ring.ensureCap(&pin_slot, 64, .float32, s);
+
+    const orig_live = mlx.engine.storePointer(live_slot.?);
+    const orig_pin = mlx.engine.storePointer(pin_slot.?);
+    try testing.expect(orig_live != orig_pin);
+
+    var vals = [_]f32{ 1.5, -2.25, 3.75, 4.0, 5.5, -6.5, 7.25, 8.0 };
+    const src = blk: {
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        break :blk try mlx.newData(&vals, &[_]c_int{ 2, 4 }, .float32);
+    };
+    defer _ = mlx.mlx_array_free(src);
+
+    var live_view = try storeFixed(&live_slot, src, 64, s);
+    defer if (live_view.ctx != null) {
+        _ = mlx.mlx_array_free(live_view);
+    };
+    try testing.expect(isViewOf(live_view, live_slot));
+    try testing.expect(!isViewOf(live_view, pin_slot));
+
+    // Zero-copy pin swaps backing owners so live_slot immediately becomes sole for the next write.
+    var pinned = try pinFixedSlot(&live_slot, &pin_slot, live_view, 64, s);
+    defer if (pinned.ctx != null) {
+        _ = mlx.mlx_array_free(pinned);
+    };
+    try testing.expectEqual(orig_live, mlx.engine.storePointer(pin_slot.?));
+    try testing.expectEqual(orig_pin, mlx.engine.storePointer(live_slot.?));
+    try testing.expectEqual(orig_live, mlx.engine.storePointer(pinned));
+    try testing.expect(try mlx.engine.sole(live_slot.?));
+
+    // viewFixed reshapes flat owner without copying, handles 0-element shapes, and rejects overflow.
+    {
+        const reshaped = try viewFixed(pin_slot.?, &.{ 2, 4 }, s);
+        defer _ = mlx.mlx_array_free(reshaped);
+        try testing.expectEqual(orig_live, mlx.engine.storePointer(reshaped));
+        try mlx.check(mlx.mlx_array_eval(reshaped));
+        try testing.expectEqualSlices(f32, &vals, (mlx.mlx_array_data_float32(reshaped) orelse return error.HostRead)[0..vals.len]);
+    }
+
+    {
+        const empty_v = try viewFixed(live_slot.?, &.{ 0, 4 }, s);
+        defer _ = mlx.mlx_array_free(empty_v);
+        try testing.expectEqualSlices(c_int, &.{ 0, 4 }, mlx.getShape(empty_v));
+    }
+    try testing.expectError(error.Dsv41FixedOverflow, viewFixed(live_slot.?, &.{ 17, 4 }, s));
+
+    // Releasing views restores sole ownership on pin_slot.
+    _ = mlx.mlx_array_free(live_view);
+    live_view = none;
+    _ = mlx.mlx_array_free(pinned);
+    pinned = none;
+    try testing.expect(try mlx.engine.sole(live_slot.?));
+    try testing.expect(try mlx.engine.sole(pin_slot.?));
+
+    // Fallback when live_view is not backed by live_slot: copies into pin_slot without swapping live_slot.
+    var fb_slot: ?A = null;
+    defer fixed_ring.freeOne(&fb_slot);
+    try fixed_ring.ensureCap(&fb_slot, 64, .float32, s);
+    const fb_ptr = mlx.engine.storePointer(fb_slot.?);
+    const cur_live = mlx.engine.storePointer(live_slot.?);
+    const fb_view = try pinFixedSlot(&live_slot, &fb_slot, src, 64, s);
+    defer _ = mlx.mlx_array_free(fb_view);
+    try testing.expectEqual(cur_live, mlx.engine.storePointer(live_slot.?));
+    try testing.expectEqual(fb_ptr, mlx.engine.storePointer(fb_slot.?));
+    try testing.expectEqual(fb_ptr, mlx.engine.storePointer(fb_view));
 }

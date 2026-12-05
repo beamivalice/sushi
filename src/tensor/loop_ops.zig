@@ -4,11 +4,13 @@
 //!   `loraUpPairSwigluStacked`, `loraUpAddRmsNorm`, `loraUpAddExpand`, `loraAddExpand`,
 //!   `loraUpAddRope`, `loraUpAddRopeInto`) with
 //!   zero `astype(x -> f32)`, zero hot-path transposes, and optional 0-B in-place writes over `base`.
-//! - Fused workspace entry (`entryNormConcat` -> `loraDownStream` -> `entryUpMix`, `entryApply`):
-//!   single-pass vectorized RMS + `stats`, zero `delta` DRAM buffer, zero RMS recomputation.
+//! - Fused workspace entry (`entryNormConcat` -> `loraDownStream` -> `entryUpMix`/`entryUpMixInto`,
+//!   `entryApply`/`entryApplyInto`): single-pass vectorized RMS + `stats`, zero `delta` DRAM buffer,
+//!   zero RMS recomputation, optional direct-destination writes with zero intermediate output allocation.
 //! - Fused cross-pass mix (`rmsNormOnePlus` -> `loraDownStream` -> `cross_up_mix`, `crossMix`,
 //!   `crossMixInto`): 3 dispatches, 0 transposes/copies, optional 0-B in-place write over `h_cur`.
-//! - Single-pass vectorized masked `loopCdHidden` / `loopCdHiddenMode` with host short-circuit.
+//! - Single-pass vectorized masked `loopCdHidden`/`loopCdHiddenInto` and `loopCdHiddenMode`/`loopCdHiddenModeInto`
+//!   with host short-circuit and optional direct-destination writes.
 //! Every custom kernel resolves strictly to 10 precompiled `fc_dtype` functions in `sushi.metallib`
 //! with zero runtime Metal compilation and bit-exact `L = 1..32` joined-row parity vs solo `L = 1`.
 
@@ -1440,6 +1442,18 @@ fn canWriteInto(s: S, dst: A, out_dt: mlx.mlx_dtype) bool {
     return !t.repeats() and t.rowContiguous() and t.pending == null and (core.sole(t.store) catch false);
 }
 
+fn canWriteDest(s: S, dst: A, min_elems: usize, out_dt: mlx.mlx_dtype) bool {
+    if (dst.ctx == null) return false;
+    if (mlx.mlx_array_size(dst) < min_elems) return false;
+    return canWriteInto(s, dst, out_dt);
+}
+
+fn sharesStore(a: A, b: A) bool {
+    if (a.ctx == null or b.ctx == null) return false;
+    if (!mlx.engine.isOurs(a) or !mlx.engine.isOurs(b)) return false;
+    return mlx.engine.storeKey(a) == mlx.engine.storeKey(b);
+}
+
 const Shape3 = struct { l: usize, hc: usize, d: usize, was_2d: bool };
 
 fn parseStreamShape(x: A) !Shape3 {
@@ -2464,9 +2478,15 @@ fn deltaRmsStage1(
     return .{ .acc = st1[0], .part_ss = st1[1] };
 }
 
-/// Fused workspace entry up-projection + mix (`mid @ b` + `T(af + g_s * (s_hat - af) + gm * delta)`)
-/// using precomputed `stats: [L, hc, 3]`: zero `delta` DRAM buffer and zero RMS recomputation.
-pub fn entryUpMix(s: S, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !A {
+const EntryUpSpec = struct {
+    dt: mlx.mlx_dtype,
+    wdt: mlx.mlx_dtype,
+    sh: Shape3,
+    grouped_b: bool,
+    flags: u32,
+};
+
+fn validateEntryUpMix(anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !EntryUpSpec {
     const dt = mlx.mlx_array_dtype(anchor);
     const wdt = mlx.mlx_array_dtype(e.b);
     if (!isFloatDtype(dt) or mlx.mlx_array_dtype(prev) != dt or !isFloatDtype(wdt)) return core.refusing("entryUpMix requires float16/bfloat16/float32 operands", error.TensorDtype);
@@ -2490,11 +2510,6 @@ pub fn entryUpMix(s: S, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !
         if (bsh[0] != msh[2] or bsh[1] != ci(sh.d)) return error.TensorShape;
     } else return error.TensorShape;
 
-    const a3 = try asStream3(s, anchor, sh);
-    defer _ = mlx.mlx_array_free(a3);
-    const p3 = try asStream3(s, prev, sh);
-    defer _ = mlx.mlx_array_free(p3);
-
     var flags: u32 = 0;
     if (e.s_hat_mode == .mul_ref_rms) flags |= 1;
     if (e.gs_is_tanh) flags |= 2;
@@ -2502,13 +2517,35 @@ pub fn entryUpMix(s: S, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !
     if (gm_hc) flags |= 8;
     flags |= (norm_mode & 3) << 4;
 
-    const fl_t = try makeScalarI32(s, @bitCast(flags));
+    return .{ .dt = dt, .wdt = wdt, .sh = sh, .grouped_b = grouped_b, .flags = flags };
+}
+
+/// Fused workspace entry up-projection + mix (`mid @ b` + `T(af + g_s * (s_hat - af) + gm * delta)`)
+/// using precomputed `stats: [L, hc, 3]`: zero `delta` DRAM buffer and zero RMS recomputation.
+pub fn entryUpMix(s: S, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !A {
+    const sp = try validateEntryUpMix(anchor, prev, stats, mid, e);
+    const sh = sp.sh;
+    const dt = sp.dt;
+    const wdt = sp.wdt;
+
+    const a3_owned: ?A = if (sh.was_2d) try opReshape(s, anchor, &.{ ci(sh.l), 1, ci(sh.d) }) else null;
+    defer if (a3_owned) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const a3: A = a3_owned orelse anchor;
+    const p3_owned: ?A = if (sh.was_2d) try opReshape(s, prev, &.{ ci(sh.l), 1, ci(sh.d) }) else null;
+    defer if (p3_owned) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    const p3: A = p3_owned orelse prev;
+
+    const fl_t = try makeScalarI32(s, @bitCast(sp.flags));
     defer _ = mlx.mlx_array_free(fl_t);
 
     const out_shape = [_]c_int{ ci(sh.l), ci(sh.hc), ci(sh.d) };
     var outs: [1]A = undefined;
     if (e.delta_rms_match) {
-        const st1 = try deltaRmsStage1(s, mid, e.b, wdt, grouped_b, sh);
+        const st1 = try deltaRmsStage1(s, mid, e.b, wdt, sp.grouped_b, sh);
         defer _ = mlx.mlx_array_free(st1.acc);
         defer _ = mlx.mlx_array_free(st1.part_ss);
         const eps_t = try makeScalarF32(s, e.eps);
@@ -2537,7 +2574,7 @@ pub fn entryUpMix(s: S, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !
             &.{
                 .{ .name = "OP", .v = 1 },
                 .{ .name = "LAYOUT", .v = 1 },
-                .{ .name = "GROUPED_W", .v = @intFromBool(grouped_b) },
+                .{ .name = "GROUPED_W", .v = @intFromBool(sp.grouped_b) },
                 .{ .name = "TILE_M", .v = 4 },
             },
             &.{ .{ .name = "T", .dt = dt }, .{ .name = "WT", .dt = wdt }, .{ .name = "OT", .dt = dt }, .{ .name = "FT", .dt = .float32 } },
@@ -2547,6 +2584,113 @@ pub fn entryUpMix(s: S, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !
     if (!sh.was_2d) return outs[0];
     defer _ = mlx.mlx_array_free(outs[0]);
     return opReshape(s, outs[0], &.{ ci(sh.l), ci(sh.d) });
+}
+
+/// Direct-destination variant of `entryUpMix`: writes `L * hc * D` output elements directly into the start of
+/// pre-allocated sole Cooler buffer `out` (`size(out) >= L * hc * D`, `dtype(out) == dtype(anchor)`) via
+/// `metal_def.launchInPlace` using the exact same precompiled PSOs (zero intermediate allocation, zero GPU copy).
+/// Returns `false` without mutating `out` when `s` is not the Cooler stream or `out` is not sole/row-contiguous.
+pub fn entryUpMixInto(s: S, out: A, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !bool {
+    const sp = try validateEntryUpMix(anchor, prev, stats, mid, e);
+    const sh = sp.sh;
+    const dt = sp.dt;
+    const wdt = sp.wdt;
+    const n_elems = sh.l * sh.hc * sh.d;
+    if (out.ctx == null) return error.TensorShape;
+    if (mlx.mlx_array_dtype(out) != dt) return core.refusing("entryUpMixInto destination dtype must match anchor", error.TensorDtype);
+    if (mlx.mlx_array_size(out) < n_elems) return error.TensorShape;
+
+    const a3_owned: ?A = if (sh.was_2d) try opReshape(s, anchor, &.{ ci(sh.l), 1, ci(sh.d) }) else null;
+    defer if (a3_owned) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const a3: A = a3_owned orelse anchor;
+    const p3_owned: ?A = if (sh.was_2d) try opReshape(s, prev, &.{ ci(sh.l), 1, ci(sh.d) }) else null;
+    defer if (p3_owned) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    const p3: A = p3_owned orelse prev;
+
+    const out_shape = [_]c_int{ ci(sh.l), ci(sh.hc), ci(sh.d) };
+    if (!canWriteDest(s, out, n_elems, dt)) return false;
+    const aliases_in = sharesStore(out, a3) or sharesStore(out, p3);
+    if (aliases_in and !std.mem.eql(c_int, mlx.getShape(out), &out_shape)) return false;
+
+    const fl_t = try makeScalarI32(s, @bitCast(sp.flags));
+    defer _ = mlx.mlx_array_free(fl_t);
+
+    if (e.delta_rms_match) {
+        const st1 = try deltaRmsStage1(s, mid, e.b, wdt, sp.grouped_b, sh);
+        defer _ = mlx.mlx_array_free(st1.acc);
+        defer _ = mlx.mlx_array_free(st1.part_ss);
+        const eps_t = try makeScalarF32(s, e.eps);
+        defer _ = mlx.mlx_array_free(eps_t);
+        const ins = [_]A{ a3, p3, st1.acc, st1.part_ss, e.gs, e.gm, e.norm_s_w orelse e.gs, stats, fl_t, eps_t };
+        if (aliases_in) {
+            var outs: [1]A = undefined;
+            try metal_def.launch(
+                s,
+                &up_mix_rms_def,
+                &ins,
+                &.{.{ .shape = &out_shape, .dt = dt, .into = out }},
+                .{ 256, sh.hc, sh.l },
+                .{ 256, 1, 1 },
+                &.{.{ .name = "MODE", .v = 0 }},
+                &.{ .{ .name = "T", .dt = dt }, .{ .name = "OT", .dt = dt } },
+                &outs,
+            );
+            _ = mlx.mlx_array_free(outs[0]);
+            return true;
+        }
+        return metal_def.launchInPlace(
+            s,
+            &up_mix_rms_def,
+            &ins,
+            &.{.{ .shape = &out_shape, .dt = dt }},
+            .{ 256, sh.hc, sh.l },
+            .{ 256, 1, 1 },
+            &.{.{ .name = "MODE", .v = 0 }},
+            &.{ .{ .name = "T", .dt = dt }, .{ .name = "OT", .dt = dt } },
+            &.{out},
+        );
+    }
+    const sc_t = try makeScalarF32(s, 0.0);
+    defer _ = mlx.mlx_array_free(sc_t);
+    const ins = [_]A{ a3, p3, mid, e.b, e.gs, e.gm, e.norm_s_w orelse e.gs, stats, sc_t, fl_t, sc_t };
+    const tmpls = [_]metal_def.Tmpl{
+        .{ .name = "OP", .v = 1 },
+        .{ .name = "LAYOUT", .v = 1 },
+        .{ .name = "GROUPED_W", .v = @intFromBool(sp.grouped_b) },
+        .{ .name = "TILE_M", .v = 4 },
+    };
+    const dts = [_]metal_def.TDtype{ .{ .name = "T", .dt = dt }, .{ .name = "WT", .dt = wdt }, .{ .name = "OT", .dt = dt }, .{ .name = "FT", .dt = .float32 } };
+    if (aliases_in) {
+        var outs: [1]A = undefined;
+        try metal_def.launch(
+            s,
+            &loop_proj_def,
+            &ins,
+            &.{.{ .shape = &out_shape, .dt = dt, .into = out }},
+            .{ 128 * ((sh.d + 127) / 128), sh.hc, (sh.l + 3) / 4 },
+            .{ 128, 1, 1 },
+            &tmpls,
+            &dts,
+            &outs,
+        );
+        _ = mlx.mlx_array_free(outs[0]);
+        return true;
+    }
+    return metal_def.launchInPlace(
+        s,
+        &loop_proj_def,
+        &ins,
+        &.{.{ .shape = &out_shape, .dt = dt }},
+        .{ 128 * ((sh.d + 127) / 128), sh.hc, (sh.l + 3) / 4 },
+        .{ 128, 1, 1 },
+        &tmpls,
+        &dts,
+        &.{out},
+    );
 }
 
 /// Fused 3-dispatch workspace entry: `entryNormConcat` -> `loraDownStream` -> `entryUpMix`.
@@ -2561,10 +2705,16 @@ pub fn entryApply(s: S, anchor: A, prev: A, e: EntryBuffers) !A {
     try requireF32(e.gm);
     const sh = try parseStreamShape(anchor);
 
-    const a3 = try asStream3(s, anchor, sh);
-    defer _ = mlx.mlx_array_free(a3);
-    const p3 = try asStream3(s, prev, sh);
-    defer _ = mlx.mlx_array_free(p3);
+    const a3_owned: ?A = if (sh.was_2d) try opReshape(s, anchor, &.{ ci(sh.l), 1, ci(sh.d) }) else null;
+    defer if (a3_owned) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const a3: A = a3_owned orelse anchor;
+    const p3_owned: ?A = if (sh.was_2d) try opReshape(s, prev, &.{ ci(sh.l), 1, ci(sh.d) }) else null;
+    defer if (p3_owned) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    const p3: A = p3_owned orelse prev;
 
     // Keep cat in wdt (f32 for f32 weights, bf16/f16 for native weights) so f32 weights
     // preserve exact f32 reference precision with a single round to activation dtype at the output.
@@ -2579,6 +2729,48 @@ pub fn entryApply(s: S, anchor: A, prev: A, e: EntryBuffers) !A {
     if (!sh.was_2d) return out3;
     defer _ = mlx.mlx_array_free(out3);
     return opReshape(s, out3, &.{ ci(sh.l), ci(sh.d) });
+}
+
+/// Direct-destination variant of `entryApply`: writes the final `[L, hc, D]` (or `[L, D]`) stream directly
+/// into pre-allocated sole Cooler buffer `out` via `entryUpMixInto` (zero intermediate output allocation,
+/// zero trailing GPU copy). Returns `false` before launching any dispatch if `out` is not eligible.
+pub fn entryApplyInto(s: S, out: A, anchor: A, prev: A, e: EntryBuffers) !bool {
+    const act_dt = mlx.mlx_array_dtype(anchor);
+    const wdt = mlx.mlx_array_dtype(e.a_t);
+    if (!isFloatDtype(act_dt) or mlx.mlx_array_dtype(prev) != act_dt or out.ctx == null or mlx.mlx_array_dtype(out) != act_dt)
+        return core.refusing("entryApplyInto requires matching float16/bfloat16/float32 streams", error.TensorDtype);
+    if (!isFloatDtype(wdt) or mlx.mlx_array_dtype(e.b) != wdt)
+        return core.refusing("entryApplyInto requires matching float16/bfloat16/float32 entry weights", error.TensorDtype);
+    if (!sameShape(anchor, prev)) return error.TensorShape;
+    try requireF32(e.gs);
+    try requireF32(e.gm);
+    const sh = try parseStreamShape(anchor);
+    const n_elems = sh.l * sh.hc * sh.d;
+    if (mlx.mlx_array_size(out) < n_elems) return error.TensorShape;
+
+    const a3_owned: ?A = if (sh.was_2d) try opReshape(s, anchor, &.{ ci(sh.l), 1, ci(sh.d) }) else null;
+    defer if (a3_owned) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const a3: A = a3_owned orelse anchor;
+    const p3_owned: ?A = if (sh.was_2d) try opReshape(s, prev, &.{ ci(sh.l), 1, ci(sh.d) }) else null;
+    defer if (p3_owned) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    const p3: A = p3_owned orelse prev;
+
+    if (!canWriteDest(s, out, n_elems, act_dt)) return false;
+    const out_shape = [_]c_int{ ci(sh.l), ci(sh.hc), ci(sh.d) };
+    if ((sharesStore(out, a3) or sharesStore(out, p3)) and !std.mem.eql(c_int, mlx.getShape(out), &out_shape)) return false;
+
+    const cat_dt: mlx.mlx_dtype = wdt;
+    const norm = try entryNormConcat(s, a3, p3, e.norm_s_w, e.norm_a_w, cat_dt, e.s_hat_mode, e.eps, e.gs);
+    defer norm.deinit();
+
+    const mid = try loraDownStream(s, norm.cat, e.a_t);
+    defer _ = mlx.mlx_array_free(mid);
+
+    return entryUpMixInto(s, out, a3, p3, norm.stats, mid, e);
 }
 
 // ── Public fused cross-pass mixer ops ──
@@ -2766,6 +2958,11 @@ pub fn loopCdHidden(s: S, final_h: A, ref_h: A, omega: f32, thinking_mask: u32) 
     return loopCdHiddenMode(s, final_h, ref_h, omega, thinking_mask, .per_stream, 1e-6);
 }
 
+/// Direct-destination LoopCD-Hidden with per-row `thinking_mask` (per-stream RMS, `eps = 1e-6`).
+pub fn loopCdHiddenInto(s: S, out: A, final_h: A, ref_h: A, omega: f32, thinking_mask: u32) !bool {
+    return loopCdHiddenModeInto(s, out, final_h, ref_h, omega, thinking_mask, .per_stream, 1e-6);
+}
+
 /// LoopCD-Hidden with configurable RMS scope (`.per_stream` over `dim` or `.global` over `hc * dim`).
 /// Short-circuits on host with 0 GPU dispatches when `omega == 0` or `thinking_mask == 0`.
 pub fn loopCdHiddenMode(s: S, final_h: A, ref_h: A, omega: f32, thinking_mask: u32, rms_mode: CdRmsMode, eps: f32) !A {
@@ -2778,17 +2975,18 @@ pub fn loopCdHiddenMode(s: S, final_h: A, ref_h: A, omega: f32, thinking_mask: u
 
     const s_dim: usize = if (rms_mode == .per_stream) sh.hc else 1;
     const w_dim: usize = if (rms_mode == .per_stream) sh.d else sh.hc * sh.d;
+    const need_reshape = sh.was_2d or rms_mode != .per_stream;
 
-    const f3 = if (!sh.was_2d and rms_mode == .per_stream)
-        try opShare(final_h)
-    else
-        try opReshape(s, final_h, &.{ ci(sh.l), ci(s_dim), ci(w_dim) });
-    defer _ = mlx.mlx_array_free(f3);
-    const r3 = if (!sh.was_2d and rms_mode == .per_stream)
-        try opShare(ref_h)
-    else
-        try opReshape(s, ref_h, &.{ ci(sh.l), ci(s_dim), ci(w_dim) });
-    defer _ = mlx.mlx_array_free(r3);
+    const f3_owned: ?A = if (need_reshape) try opReshape(s, final_h, &.{ ci(sh.l), ci(s_dim), ci(w_dim) }) else null;
+    defer if (f3_owned) |f| {
+        _ = mlx.mlx_array_free(f);
+    };
+    const f3: A = f3_owned orelse final_h;
+    const r3_owned: ?A = if (need_reshape) try opReshape(s, ref_h, &.{ ci(sh.l), ci(s_dim), ci(w_dim) }) else null;
+    defer if (r3_owned) |r| {
+        _ = mlx.mlx_array_free(r);
+    };
+    const r3: A = r3_owned orelse ref_h;
 
     const eps_t = try makeScalarF32(s, eps);
     defer _ = mlx.mlx_array_free(eps_t);
@@ -2815,10 +3013,101 @@ pub fn loopCdHiddenMode(s: S, final_h: A, ref_h: A, omega: f32, thinking_mask: u
         &.{ .{ .name = "T", .dt = dt }, .{ .name = "WT", .dt = dt }, .{ .name = "OT", .dt = dt }, .{ .name = "FT", .dt = dt } },
         &outs,
     );
-    if (!sh.was_2d and rms_mode == .per_stream) return outs[0];
+    if (!need_reshape) return outs[0];
     defer _ = mlx.mlx_array_free(outs[0]);
     if (sh.was_2d) return opReshape(s, outs[0], &.{ ci(sh.l), ci(sh.d) });
     return opReshape(s, outs[0], &.{ ci(sh.l), ci(sh.hc), ci(sh.d) });
+}
+
+/// Direct-destination variant of `loopCdHiddenMode`: writes `L * hc * D` output elements directly into
+/// pre-allocated sole Cooler buffer `out` via `metal_def.launchInPlace` using the exact same precompiled
+/// `OP=5` PSO (zero intermediate allocation, zero trailing GPU copy). When `omega == 0` or `thinking_mask == 0`,
+/// short-circuits with 0 dispatches if `out` aliases `final_h`, or copies `final_h` into `out` via `OP=5`.
+pub fn loopCdHiddenModeInto(s: S, out: A, final_h: A, ref_h: A, omega: f32, thinking_mask: u32, rms_mode: CdRmsMode, eps: f32) !bool {
+    const dt = mlx.mlx_array_dtype(final_h);
+    if (!isFloatDtype(dt) or mlx.mlx_array_dtype(ref_h) != dt or out.ctx == null or mlx.mlx_array_dtype(out) != dt)
+        return core.refusing("loopCdHiddenInto requires matching float16/bfloat16/float32 streams", error.TensorDtype);
+    if (!sameShape(final_h, ref_h)) return error.TensorShape;
+    const sh = try parseStreamShape(final_h);
+    const n_elems = sh.l * sh.hc * sh.d;
+    if (mlx.mlx_array_size(out) < n_elems) return error.TensorShape;
+
+    if ((omega == 0.0 or thinking_mask == 0) and
+        mlx.engine.isStream(s) and mlx.engine.isOurs(out) and mlx.engine.isOurs(final_h))
+    {
+        const out_t = core.of(out);
+        const fin_t = core.of(final_h);
+        if (out_t.store == fin_t.store and out_t.offset == fin_t.offset and
+            out_t.rowContiguous() and fin_t.rowContiguous() and
+            !out_t.repeats() and !fin_t.repeats() and
+            out_t.pending == null and fin_t.pending == null)
+        {
+            return true;
+        }
+    }
+
+    const s_dim: usize = if (rms_mode == .per_stream) sh.hc else 1;
+    const w_dim: usize = if (rms_mode == .per_stream) sh.d else sh.hc * sh.d;
+    const need_reshape = sh.was_2d or rms_mode != .per_stream;
+
+    const f3_owned: ?A = if (need_reshape) try opReshape(s, final_h, &.{ ci(sh.l), ci(s_dim), ci(w_dim) }) else null;
+    defer if (f3_owned) |f| {
+        _ = mlx.mlx_array_free(f);
+    };
+    const f3: A = f3_owned orelse final_h;
+    const r3_owned: ?A = if (need_reshape) try opReshape(s, ref_h, &.{ ci(sh.l), ci(s_dim), ci(w_dim) }) else null;
+    defer if (r3_owned) |r| {
+        _ = mlx.mlx_array_free(r);
+    };
+    const r3: A = r3_owned orelse ref_h;
+
+    const out_shape = [_]c_int{ ci(sh.l), ci(s_dim), ci(w_dim) };
+    if (!canWriteDest(s, out, n_elems, dt)) return false;
+    const aliases_in = sharesStore(out, f3) or sharesStore(out, r3);
+    if (aliases_in and !std.mem.eql(c_int, mlx.getShape(out), &out_shape)) return false;
+
+    const eps_t = try makeScalarF32(s, eps);
+    defer _ = mlx.mlx_array_free(eps_t);
+    const omega_t = try makeScalarF32(s, omega);
+    defer _ = mlx.mlx_array_free(omega_t);
+    const mask_t = try makeScalarI32(s, @bitCast(thinking_mask));
+    defer _ = mlx.mlx_array_free(mask_t);
+
+    const ins = [_]A{ f3, r3, f3, f3, f3, f3, f3, f3, omega_t, mask_t, eps_t };
+    const tmpls = [_]metal_def.Tmpl{
+        .{ .name = "OP", .v = 5 },
+        .{ .name = "LAYOUT", .v = 1 },
+        .{ .name = "GROUPED_W", .v = 0 },
+        .{ .name = "TILE_M", .v = 1 },
+    };
+    const dts = [_]metal_def.TDtype{ .{ .name = "T", .dt = dt }, .{ .name = "WT", .dt = dt }, .{ .name = "OT", .dt = dt }, .{ .name = "FT", .dt = dt } };
+    if (aliases_in) {
+        var outs: [1]A = undefined;
+        try metal_def.launch(
+            s,
+            &loop_proj_def,
+            &ins,
+            &.{.{ .shape = &out_shape, .dt = dt, .into = out }},
+            .{ 256, s_dim, sh.l },
+            .{ 256, 1, 1 },
+            &tmpls,
+            &dts,
+            &outs,
+        );
+        _ = mlx.mlx_array_free(outs[0]);
+        return true;
+    }
+    return metal_def.launchInPlace(
+        s,
+        &loop_proj_def,
+        &ins,
+        &.{.{ .shape = &out_shape, .dt = dt }},
+        .{ 256, s_dim, sh.l },
+        .{ 256, 1, 1 },
+        &tmpls,
+        &dts,
+        &.{out},
+    );
 }
 
 // ── Pipeline pre-warming (0 late pipelines after core.seal()) ──
