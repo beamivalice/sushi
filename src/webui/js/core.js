@@ -9,11 +9,7 @@ const $ = (id) => document.getElementById(id);
    Utilities
    ------------------------------------------------------------ */
 function fmtInt(value) {
-  const num = Number(value ?? 0);
-  if (!Number.isFinite(num)) return "0";
-  if (Math.abs(num) >= 1_000_000) return `${(num / 1_000_000).toFixed(num % 1_000_000 === 0 ? 0 : 1)}M`;
-  if (Math.abs(num) >= 10_000) return `${(num / 1_000).toFixed(num % 1_000 === 0 ? 0 : 1)}k`;
-  return num.toLocaleString("en-US");
+  return fmtTokens(value);
 }
 function relativeTime(epochMs) {
   if (!epochMs) return "";
@@ -235,9 +231,16 @@ function forgetAnsweredLoads(failed, models, mine) {
 }
 // The one reading of a token count, everywhere it is shown: thousands, not 1024s.
 function fmtTokens(n) {
-  n = Number(n);
-  if (n >= 1e6) return `${+(n / 1e6).toFixed(1)}M`;
-  return n >= 1e4 ? `${+(n / 1e3).toFixed(1)}k` : n.toLocaleString("en-US");
+  const num = Number(n ?? 0);
+  if (!Number.isFinite(num)) return "0";
+  const abs = Math.abs(num);
+  if (abs >= 1e6) return `${+(num / 1e6).toFixed(1)}M`;
+  if (abs >= 1e4) {
+    const k = +(num / 1e3).toFixed(1);
+    if (Math.abs(k) >= 1000) return `${+(num / 1e6).toFixed(1)}M`;
+    return `${k}k`;
+  }
+  return num.toLocaleString("en-US");
 }
 // The engine names a load failure by its Zig error tag; the user gets what to do about it.
 function loadFailureText(message) {

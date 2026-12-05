@@ -11,6 +11,7 @@ const slice = script.slice(script.indexOf('function adminBytes('), script.indexO
 const page = vm.createContext({});
 vm.runInContext(slice, page);
 const main = source.match(/<script>([\s\S]*?)<\/script>/)[1];
+vm.runInContext(main.slice(main.indexOf('function fmtInt('), main.indexOf('function relativeTime(')), page);
 vm.runInContext(main.slice(main.indexOf('function forgetAnsweredLoads('), main.indexOf('const modelStore = {')), page);
 
 const GiB = 1024 ** 3;
@@ -98,14 +99,27 @@ assert.deepEqual(changes({ mtp: 'false', ssd_prefetch: '40', expert_cache_bias: 
 assert.deepEqual(changes({ mtp: 'true', ssd_prefetch: '', expert_cache_bias: 'high', kv_quant: '8' }), { set: { mtp: true, ssd_prefetch: null, kv_quant: '8' }, bad: null });
 assert.deepEqual(changes({ ssd_prefetch: '900' }), { set: {}, bad: 'ssd_prefetch' });
 assert.equal(page.adminBytes(1023.8 * 1024 ** 2), '1.00 GiB', 'no "1024 MiB"');
+assert.equal(page.adminBytes(1023.5 * 1024 ** 2), '1.00 GiB', 'W4: 1023.5 MiB promotes to 1.00 GiB');
+assert.equal(page.adminBytes(1023.4 * 1024 ** 2), '1023 MiB');
+assert.equal(page.adminBytes(1048575), '1.00 MiB', 'W4: no "1024 KiB"');
+assert.equal(page.adminBytes(1048064), '1.00 MiB', 'W4: 1023.5 KiB promotes to 1.00 MiB');
+assert.equal(page.adminBytes(1048063), '1023 KiB');
 assert.equal(page.adminBytes(110 * GiB), '110 GiB');
 assert.equal(page.adminBytes(1.72 * 1024 ** 2), '1.72 MiB', 'MiB keeps its decimals');
 assert.equal(page.adminBytes(12.5 * 1024 ** 2), '12.5 MiB');
 assert.equal(page.adminTokens(131072), '131.1k', 'thousands, as the chat badge reads it');
 assert.equal(page.adminTokens(974800), '974.8k');
+assert.equal(page.adminTokens(999949), '999.9k');
+assert.equal(page.adminTokens(999950), '1M', 'W4: 999,950 promotes to 1M instead of 1000k');
+assert.equal(page.adminTokens(999999), '1M', 'W4: 999,999 promotes to 1M instead of 1000k');
 assert.equal(page.adminTokens(1048576), '1M');
 assert.equal(page.adminTokens(8192), '8,192');
 assert.equal(page.adminTokens(1000), '1,000');
+// W4: fmtInt and fmtTokens agree at all boundaries and never emit 1000k / 1000.0k.
+for (const [val, expected] of [[0, '0'], [8192, '8,192'], [10000, '10k'], [10001, '10k'], [999949, '999.9k'], [999950, '1M'], [999999, '1M'], [1000000, '1M'], [1000001, '1M'], [1048576, '1M'], [1500000, '1.5M'], [-999999, '-1M'], [-1000001, '-1M']]) {
+  assert.equal(page.fmtInt(val), expected, `W4: fmtInt(${val})`);
+  assert.equal(page.fmtTokens(val), expected, `W4: fmtTokens(${val})`);
+}
 assert.equal(page.adminProblem(int, '1e'), 'Enter a whole number from 0 to 100');
 assert.equal(page.adminProblem(int, '5'), null);
 assert.equal(page.adminProblem({ name: 'ctx_size', type: 'int', min: 1, max: 4294967295 }, 'x'), 'Enter a whole number of 1 or more', 'a u32 bound is "or more"');

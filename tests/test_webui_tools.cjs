@@ -504,6 +504,29 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
     return true;
   }, 'a stream that ends without a finish reason is an interrupted reply');
 
+  // W5: a mid-stream reader.read() network failure maps to a page-owned sentence while keeping the partial reply.
+  broken.api = async () => ({
+    ok: true,
+    headers: new Headers(),
+    body: {
+      getReader: () => {
+        let step = 0;
+        return {
+          read: async () => {
+            if (step++ === 0) return { done: false, value: Buffer.from(`data: ${JSON.stringify({ choices: [{ delta: { content: 'half' } }] })}\n\n`) };
+            throw new TypeError('network error');
+          },
+        };
+      },
+    },
+  });
+  await assert.rejects(broken.streamReply('test', [], { aborted: false }, null), (error) => {
+    assert.match(error.message, /Lost connection to the sushi server.*Retry\./);
+    assert.doesNotMatch(error.message, /^network error$/i);
+    assert.deepEqual({ ...error.partial }, { text: 'half', reasoning: '' });
+    return true;
+  }, 'W5: mid-stream socket drop maps to a page-owned error and preserves partial text');
+
   const messages = [{ role: 'user', content: 'q' }];
   broken.streamReply = async () => { throw Object.assign(new Error('Metal OOM'), { partial: { text: 'half an answer', reasoning: 'thought' } }); };
   await assert.rejects(broken.runResearchTurn('test', messages, { aborted: false }, undefined, false), /Metal OOM/);

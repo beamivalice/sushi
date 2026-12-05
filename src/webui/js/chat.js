@@ -211,12 +211,12 @@ const chatAsideSides = {
   right: { class: "right-open", storageKey: "sushi-chat-right", toggleId: "rightbarToggle" },
 };
 const isMobileViewport = () => window.matchMedia("(max-width: 880px)").matches;
-function setChatAside(side, open) {
+function setChatAside(side, open, { focus = true } = {}) {
   const aside = chatAsideSides[side], was = $("chatPanel").classList.contains(aside.class);
   $("chatPanel").classList.toggle(aside.class, open);
   $(aside.toggleId).setAttribute("aria-expanded", open ? "true" : "false");
   if (!isMobileViewport()) writeStore(aside.storageKey, open ? "open" : "closed");
-  else if (open !== was) (open ? $(side === "left" ? "sidebarClose" : "rightbarClose") : $(aside.toggleId)).focus();
+  else if (focus && open !== was) (open ? $(side === "left" ? "sidebarClose" : "rightbarClose") : $(aside.toggleId)).focus();
 }
 function toggleChatAside(side) {
   const open = !$("chatPanel").classList.contains(chatAsideSides[side].class);
@@ -231,7 +231,8 @@ function applyChatAsideDefaults() {
   }
 }
 function closeChatDrawersOnMobile() {
-  if (isMobileViewport()) $("chatPanel").classList.remove("left-open", "right-open");
+  if (!isMobileViewport()) return;
+  for (const side of Object.keys(chatAsideSides)) setChatAside(side, false, { focus: false });
 }
 $("sidebarToggle").onclick = () => toggleChatAside("left");
 $("sidebarClose").onclick = () => setChatAside("left", false);
@@ -904,13 +905,21 @@ function appendMessageNode(message, { last = false, toolCall = null } = {}) {
   $("chatMessages").appendChild(node);
   return node;
 }
+const CHAT_FOLLOW_PX = 24;
+function isChatAtBottom(scroller = $("chatScroll")) {
+  return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < CHAT_FOLLOW_PX;
+}
+function captureChatScroll() {
+  const scroller = $("chatScroll");
+  return { atBottom: isChatAtBottom(scroller), scrollTop: scroller.scrollTop };
+}
 // A rebuild follows the bottom only when the view was there (or the caller starts a turn or opens a chat); a reader
-// scrolled up keeps the same offset.
-function renderTranscript(toBottom = false) {
+// scrolled up keeps the same offset. `scroll` can carry a snapshot taken before a streaming node was removed.
+function renderTranscript(toBottom = false, scroll = null) {
   renderDirectoryButton();
   const scroller = $("chatScroll");
-  const keepTop = scroller.scrollTop;
-  toBottom ||= scroller.scrollHeight - keepTop - scroller.clientHeight < 24;
+  const keepTop = scroll ? scroll.scrollTop : scroller.scrollTop;
+  toBottom ||= scroll ? scroll.atBottom : isChatAtBottom(scroller);
   const messages = currentChat?.messages ?? [];
   $("chatMessages").textContent = "";
   $("chatEmpty").hidden = messages.length > 0 || Boolean(lastTurnError);
@@ -946,8 +955,7 @@ function renderTranscript(toBottom = false) {
 }
 function scrollChat(force = false) {
   const scroller = $("chatScroll");
-  const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
-  if (force || nearBottom) scroller.scrollTop = scroller.scrollHeight;
+  if (force || isChatAtBottom(scroller)) scroller.scrollTop = scroller.scrollHeight;
 }
 
 /* ------------------------------------------------------------

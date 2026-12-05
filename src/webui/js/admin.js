@@ -92,9 +92,9 @@ function effortPostBody(fam, drafts, defaultWord) {
 function adminBytes(n) {
   n = Number(n) || 0;
   const g = n / 1024 ** 3;
-  if (g >= 0.9995) return `${g.toFixed(g >= 99.95 ? 0 : g >= 9.995 ? 1 : 2)} GiB`;
+  if (g >= 1023.5 / 1024) return `${g.toFixed(g >= 99.95 ? 0 : g >= 9.995 ? 1 : 2)} GiB`;
   const m = n / 1024 ** 2;
-  if (m >= 1) return `${m.toFixed(m >= 99.95 ? 0 : m >= 9.995 ? 1 : 2)} MiB`;
+  if (m >= 1023.5 / 1024) return `${m.toFixed(m >= 99.95 ? 0 : m >= 9.995 ? 1 : 2)} MiB`;
   return `${Math.round(n / 1024)} KiB`;
 }
 

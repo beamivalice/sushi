@@ -324,18 +324,19 @@ async function main() {
     });
 
     await scenario('the Models page says how each model thinks and links to its tab', { path: '/models#Qwen-A' }, async ({ page }) => {
-      await page.waitForSelector('#modelsDetail .think-line:not([hidden])');
-      assert.equal(await page.innerText('#modelsDetail .think-line'), 'Thinking: medium by default · low 2048 / medium 8192 tokens · Edit');
-      assert.doesNotMatch(await page.getAttribute('#modelsDetail .think-line a', 'data-tip'), /built-in|fold/i);
-      assert.match(await page.getAttribute('#modelsDetail .think-line span[data-tip]', 'data-term'), /default_reasoning_effort.*reasoning_effort_budgets/, 'the Thinking line names its fields');
+      const thinkLine = '#modelsDetail .sect .think-line';
+      await page.waitForSelector(`${thinkLine}:not([hidden])`);
+      assert.equal(await page.innerText(`${thinkLine}:not([hidden])`), 'Thinking: medium by default · low 2048 / medium 8192 tokens · Edit');
+      assert.doesNotMatch(await page.getAttribute(`${thinkLine} a`, 'data-tip'), /built-in|fold/i);
+      assert.match(await page.getAttribute(`${thinkLine} span[data-tip]`, 'data-term'), /default_reasoning_effort.*reasoning_effort_budgets/, 'the Thinking line names its fields');
       await page.goto(`${ORIGIN}/models#MiMo-D`);
       await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'MiMo-D');
-      assert.equal(await page.isVisible('#modelsDetail .think-line'), false, 'a model without an effort table has no line');
+      assert.equal(await page.isVisible(thinkLine), false, 'a model without an effort table has no line');
       await page.goto(`${ORIGIN}/models#GLM-B`);
       await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'GLM-B');
-      await page.waitForSelector('#modelsDetail .think-line a');
-      assert.equal(await page.innerText('#modelsDetail .think-line'), 'Thinking: high by default · no token caps · Edit');
-      await page.click('#modelsDetail .think-line a');
+      await page.waitForSelector(`${thinkLine}:not([hidden]) a`);
+      assert.equal(await page.innerText(`${thinkLine}:not([hidden])`), 'Thinking: high by default · no token caps · Edit');
+      await page.click(`${thinkLine}:not([hidden]) a`);
       await page.waitForSelector('#settingsPanel:not([hidden]) #effortRows tr');
       assert.equal(await page.getAttribute(tab('glm5_next'), 'aria-selected'), 'true');
     });
@@ -355,7 +356,7 @@ async function main() {
           await page.screenshot({ path: path.join(shots, `effort-${name}-${scheme}.png`), clip: box });
         }
         await page.goto(`${ORIGIN}/models#Qwen-A`);
-        await page.waitForSelector('#modelsDetail .think-line:not([hidden])');
+        await page.waitForSelector('#modelsDetail .sect .think-line:not([hidden])');
         await settle(page);
         await page.screenshot({ path: path.join(shots, `models-thinking-line-${scheme}.png`) });
         await context.close();
