@@ -1796,3 +1796,146 @@ test "dsv41 loop wire: resident adapted MoE folds expand 0-ULP bit-exact, avoids
         try testing.expect(dsv41_moe.expands_folded > folded_before);
     }
 }
+
+test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_rides++), matches unfused sharedExpert, and seals with 0 late PSOs (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+
+    const dcfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    exl3.rate_groups.prepared_force = true;
+    defer exl3.rate_groups.prepared_force = null;
+
+    for ([_]dsv41_loop.Round{ .trainer, .sushi }) |round| {
+        const sub = if (round == .trainer) "loop_shfold_tr" else "loop_shfold_su";
+        const export_path = try writeSyntheticLoopExport(gpa, io, tmp.dir, sub, &dcfg, .{
+            .core = .{ 6, 7 },
+            .coda_layers = &.{7},
+            .passes = 3,
+            .lora_rank = 4,
+            .round = round,
+            .seed = if (round == .trainer) 0xD410 else 0xD420,
+        });
+        defer gpa.free(export_path);
+
+        var served = try TinyServed.open(gpa, .{ .enabled = true, .dir = export_path, .depth = 3 }, false, true);
+        defer served.deinit();
+        const m = served.model();
+        const lp = m.loop.?;
+
+        try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
+        try dsv41_warm.warmKernelsFor(m, .all);
+        if (dsv41_state.stqExpertsOf(&served.xfm)) |st| try st.warmDecodeFallback(m);
+
+        const li: usize = lp.meta.core_start;
+        const ly = &m.layers[li];
+        const saved_lora = ly.lora;
+        ly.lora = &lp.core[0];
+        defer ly.lora = saved_lora;
+
+        const mctx = m.moeCtx();
+        try testing.expect(dsv41_weights.sharedLora(ly));
+        try testing.expect(dsv41_moe.residentLayer(mctx, li));
+
+        const dim_h: usize = m.cfg.dim;
+        const hc: usize = m.cfg.hc_mult;
+        var sh_res: dsv41_weights.Shared = .{
+            .topk = &.{},
+            .topk_ratio = &.{},
+            .cand = &.{},
+            .urows = &.{},
+            .uids = &.{},
+            .usrc = &.{},
+            .uclen = &.{},
+        };
+        const expect_fold = dsv41_kernels.hcExpandProbed();
+        const was_sealed = core.sealed;
+        defer core.sealed = was_sealed;
+
+        var late_psos: u64 = 0;
+        const rides_before = dsv41_moe.shared_rides;
+        for ([_]usize{ 1, 2, 4 }) |L| {
+            var sc: dsv41_scope.Scope = .{ .a = gpa, .s = m.s, .rows = m.rows };
+            defer sc.deinit();
+
+            const h_buf = try gpa.alloc(f32, L * dim_h);
+            defer gpa.free(h_buf);
+            const x_buf = try gpa.alloc(f32, L * hc * dim_h);
+            defer gpa.free(x_buf);
+            const post_buf = try gpa.alloc(f32, L * hc);
+            defer gpa.free(post_buf);
+            const comb_buf = try gpa.alloc(f32, L * hc * hc);
+            defer gpa.free(comb_buf);
+            fillDet(h_buf, 0xD500 + L, 1.2);
+            fillDet(x_buf, 0xD600 + L, 1.5);
+            fillDet(post_buf, 0xD700 + L, 1.1);
+            fillDet(comb_buf, 0xD800 + L, 0.7);
+
+            const h = try sc.astype(try sc.floats(h_buf, &.{ @intCast(L), @intCast(dim_h) }), m.act);
+            const x1 = try sc.astype(try sc.floats(x_buf, &.{ @intCast(L), @intCast(hc), @intCast(dim_h) }), m.act);
+            const post = try sc.floats(post_buf, &.{ @intCast(L), @intCast(hc) });
+            const comb = try sc.floats(comb_buf, &.{ @intCast(L), @intCast(hc), @intCast(hc) });
+            var mix: dsv41_weights.HcMix = .{
+                .z = post,
+                .sp = .{ .pre = post, .post = post, .comb = comb },
+            };
+            const r = try dsv41_moe.router(&sc, mctx, li, h, dsv41_scope.none, &mix, false);
+            const expand: ?dsv41_weights.Expand = if (expect_fold) .{ .x = x1, .post = post, .comb = comb } else null;
+
+            // 1. Shared-folded LoRA path under core.sealed -> increments shared_rides and compiles 0 late PSOs.
+            const r0 = dsv41_moe.shared_rides;
+            const y_folded = blk: {
+                core.sealed = true;
+                defer core.sealed = false;
+                const p0 = core.pipelines;
+                const out = try dsv41_moe.moe(&sc, mctx, li, h, &sh_res, r, &.{ post, comb }, expand);
+                late_psos += core.pipelines - p0;
+                break :blk out;
+            };
+            try testing.expectEqual(r0 + 1, dsv41_moe.shared_rides);
+            const got_folded = try gpa.dupe(f32, try evalSlice(try sc.astype(y_folded, .float32)));
+            defer gpa.free(got_folded);
+
+            // 2. Non-expand shared-folded LoRA + hcExpand matches expand-folded 0-ULP bit-exact and compiles 0 late PSOs.
+            const y_sum_folded = blk: {
+                core.sealed = true;
+                defer core.sealed = false;
+                const p0 = core.pipelines;
+                const out = try dsv41_moe.moe(&sc, mctx, li, h, &sh_res, r, &.{ post, comb }, null);
+                late_psos += core.pipelines - p0;
+                break :blk out;
+            };
+            const y_sum_exp = if (expect_fold) try dsv41_weights.hcExpand(&sc, m.fused, x1, y_sum_folded, post, comb) else y_sum_folded;
+            const got_sum_exp = try gpa.dupe(f32, try evalSlice(try sc.astype(y_sum_exp, .float32)));
+            defer gpa.free(got_sum_exp);
+            try testing.expectEqualSlices(f32, got_sum_exp, got_folded);
+
+            // 3. Unfused sharedExpert + moeDecodeClampedWith reference (via stqRoutedNoLora) matches within tight tolerance.
+            const stq_stream = dsv41_state.stqExpertsOf(&served.xfm).?;
+            const rb = &stq_stream.engine.layers[li].grouped.?.cache_ragged;
+            const map = stq_stream.engine.layers[li].resident_map;
+            const local = try sc.take(map, try sc.astype(r.idx, .int32), 0);
+            const ref_raw = try dsv41_moe.stqRoutedNoLora(
+                &sc,
+                m.cfg.expert_dec.?,
+                @intFromFloat(m.cfg.swiglu_limit),
+                rb,
+                h,
+                local,
+                r.wts,
+                .{ .layer = mctx.sharedLayer(li, expand) },
+            );
+            const want = try gpa.dupe(f32, try evalSlice(try sc.astype(ref_raw, .float32)));
+            defer gpa.free(want);
+            var max_ref: f32 = 0;
+            for (want) |v| max_ref = @max(max_ref, @abs(v));
+            try testing.expect(maxAbsDiff(want, got_folded) <= @max(@as(f32, 3e-2), max_ref * 1e-2));
+        }
+        try testing.expect(dsv41_moe.shared_rides >= rides_before + 6);
+        try testing.expectEqual(@as(u64, 0), late_psos);
+    }
+}

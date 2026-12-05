@@ -282,6 +282,32 @@ fn srcFzMidSnax(a: std.mem.Allocator, _: usize) ![]const u8 {
     );
 }
 
+fn srcFzMidLora(a: std.mem.Allocator, _: usize) ![]const u8 {
+    const a_clean = try common.fcCleanSource(a, src_fused.DECODE_MID_SOURCE);
+    const a_clamped = try common.addFcClamp(a, a_clean);
+    const b_clean = try common.fcCleanSource(a, rg_kernels.SHARED_MID_LORA_SOURCE);
+    return common.buildFusedSource(
+        a,
+        a_clamped,
+        b_clean,
+        &.{ "ig", "iu", "svhg", "svhu", "suhd", "mid_g", "mid_u", "b_g", "b_u", "scale_g", "scale_u", "flags", "mg_pack", "mu_pack", "r_pack", "prepared", "sact" },
+        &.{ "IDIM", "CLAMP_LIMIT" },
+    );
+}
+
+fn srcFzMidLoraSnax(a: std.mem.Allocator, _: usize) ![]const u8 {
+    const a_clean = try common.fcCleanSource(a, src_fused.DECODE_MID_SOURCE);
+    const a_clamped = try common.addFcClamp(a, a_clean);
+    const b_clean = try common.fcCleanSource(a, rg_kernels.SHARED_MID_LORA_SNAX_SOURCE);
+    return common.buildFusedSource(
+        a,
+        a_clamped,
+        b_clean,
+        &.{ "ig", "iu", "svhg", "svhu", "suhd", "mid_g", "mid_u", "b_g", "b_u", "scale_g", "scale_u", "flags", "mg_pack", "mu_pack", "r_pack", "prepared", "sact" },
+        &.{ "IDIM", "NSPLIT", "CLAMP_LIMIT" },
+    );
+}
+
 fn hdrFzSnaxStage(comptime a_pair1: bool) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
     return struct {
@@ -833,6 +859,30 @@ pub const fz_simd_specs = blk: {
             .outputs = &.{ common.outSlot("prepared", common.fix(.float16)), common.outSlot("s_prepared", common.fix(.float16)) },
             .params = &[_]ParamSpec{ common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("S_IDIM"), common.fcInt("S_NSPLIT") } ++ &fz_grid_params,
         },
+        .{
+            .name = "sushi_exl3_fz_mid_lora",
+            .source_fn = custom.codegenFn(srcFzMidLora),
+            .inputs = &.{
+                common.inSlot("ig", common.fix(.float32)),                          common.inSlot("iu", common.fix(.float32)),                          common.inSlot("svhg", common.fix(.float16)),                       common.inSlot("svhu", common.fix(.float16)),                          common.inSlot("suhd", common.fix(.float16)),                          common.inSlot("slots", common.fix(.uint32)),
+                common.inSlot("s_ig", common.fix(.float16)),                        common.inSlot("s_iu", common.fix(.float16)),                        common.inSlot("s_svhg", common.fix(.float16)),                     common.inSlot("s_svhu", common.fix(.float16)),                        common.inSlot("s_suhd", common.fix(.float16)),                        common.inSlot("s_mid_g", common.fix(.float32)),
+                common.inSlot("s_mid_u", common.fix(.float32)),                     common.inSlot("s_b_g", common.par("WT")),                           common.inSlot("s_b_u", common.par("WT")),                          .{ .name = "s_scale_g", .ty = common.fix(.float32), .scalar = true }, .{ .name = "s_scale_u", .ty = common.fix(.float32), .scalar = true }, .{ .name = "s_flags", .ty = common.fix(.int32), .scalar = true },
+                .{ .name = "s_mg_pack", .ty = common.fix(.int32), .scalar = true }, .{ .name = "s_mu_pack", .ty = common.fix(.int32), .scalar = true }, .{ .name = "s_r_pack", .ty = common.fix(.int32), .scalar = true },
+            },
+            .outputs = &.{ common.outSlot("prepared", common.fix(.float16)), common.outSlot("s_prepared", common.fix(.float16)), common.outSlot("s_sact", common.fix(.bfloat16)) },
+            .params = &[_]ParamSpec{ .{ .name = "WT", .kind = .fc_io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("S_IDIM"), common.fcInt("S_CLAMP_LIMIT") } ++ &fz_grid_params,
+        },
+        .{
+            .name = "sushi_exl3_fz_mid_lora_snax",
+            .source_fn = custom.codegenFn(srcFzMidLoraSnax),
+            .inputs = &.{
+                common.inSlot("ig", common.fix(.float32)),                          common.inSlot("iu", common.fix(.float32)),                          common.inSlot("svhg", common.fix(.float16)),                       common.inSlot("svhu", common.fix(.float16)),                          common.inSlot("suhd", common.fix(.float16)),                          common.inSlot("slots", common.fix(.uint32)),
+                common.inSlot("s_ig", common.fix(.float32)),                        common.inSlot("s_iu", common.fix(.float32)),                        common.inSlot("s_svhg", common.fix(.float16)),                     common.inSlot("s_svhu", common.fix(.float16)),                        common.inSlot("s_suhd", common.fix(.float16)),                        common.inSlot("s_mid_g", common.fix(.float32)),
+                common.inSlot("s_mid_u", common.fix(.float32)),                     common.inSlot("s_b_g", common.par("WT")),                           common.inSlot("s_b_u", common.par("WT")),                          .{ .name = "s_scale_g", .ty = common.fix(.float32), .scalar = true }, .{ .name = "s_scale_u", .ty = common.fix(.float32), .scalar = true }, .{ .name = "s_flags", .ty = common.fix(.int32), .scalar = true },
+                .{ .name = "s_mg_pack", .ty = common.fix(.int32), .scalar = true }, .{ .name = "s_mu_pack", .ty = common.fix(.int32), .scalar = true }, .{ .name = "s_r_pack", .ty = common.fix(.int32), .scalar = true },
+            },
+            .outputs = &.{ common.outSlot("prepared", common.fix(.float16)), common.outSlot("s_prepared", common.fix(.float16)), common.outSlot("s_sact", common.fix(.bfloat16)) },
+            .params = &[_]ParamSpec{ .{ .name = "WT", .kind = .fc_io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("S_IDIM"), common.fcInt("S_NSPLIT"), common.fcInt("S_CLAMP_LIMIT") } ++ &fz_grid_params,
+        },
         // 2. DSv41 fused pair & down (group 0 & 2, A={scalar,pair1}; Part B mode & scalar/pair1 via FCs)
         fzPairSpec(0, false),
         fzPairSpec(0, true),
@@ -1033,7 +1083,7 @@ fn fzPairSnaxSpec(comptime group: u32, comptime a_pair1: bool) KernelSpec {
         .header_fn = hdrFzSnaxStage(a_pair1),
         .source_fn = srcFzSnaxStage(false, group, a_pair1),
         .inputs = &.{
-            common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)),   common.inSlot("tu", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)),
+            common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)),    common.inSlot("tu", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)),
             common.inSlot("s_xg", common.fix(.float16)), common.inSlot("s_xu", common.fix(.float16)), common.inSlot("s_tg", common.fix(.uint16)), common.inSlot("s_tu", common.fix(.uint16)),
         },
         .outputs = &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)), common.outSlot("s_yg", common.fix(.float32)), common.outSlot("s_yu", common.fix(.float32)) },
@@ -1071,10 +1121,10 @@ pub const fz_nax_specs = blk: {
     @setEvalBranchQuota(100000);
     break :blk [_]KernelSpec{
         // DSv41 fused pair & down with multi-row NAX shared expert (group 0 & 2, A={scalar,pair1}; B scalar/pair1 via FC_B15)
-        fzPairSnaxSpec(0, false),                    fzPairSnaxSpec(0, true),
-        fzPairSnaxSpec(2, false),                    fzPairSnaxSpec(2, true),
-        fzDownSnaxSpec(0, false),                    fzDownSnaxSpec(0, true),
-        fzDownSnaxSpec(2, false),                    fzDownSnaxSpec(2, true),
+        fzPairSnaxSpec(0, false),                            fzPairSnaxSpec(0, true),
+        fzPairSnaxSpec(2, false),                            fzPairSnaxSpec(2, true),
+        fzDownSnaxSpec(0, false),                            fzDownSnaxSpec(0, true),
+        fzDownSnaxSpec(2, false),                            fzDownSnaxSpec(2, true),
         // rg_fold with trellis shared expert (A={scalar,pair1}; B scalar/pair1 via FC_B15)
         foldTrellisSpec(true, .pair, false, false),          foldTrellisSpec(true, .pair, false, true),
         foldTrellisSpec(true, .pair, true, false),           foldTrellisSpec(true, .pair, true, true),
