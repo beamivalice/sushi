@@ -2425,10 +2425,10 @@ pub fn entryNormConcat(
     return .{ .cat = cat2, .stats = outs[1] };
 }
 
-/// Computes Stage 1 `acc: [L, hc, D]` (`.float32`) and optional `part_ss: [L, hc, n_tiles]` for
-/// `v4` `delta_rms_match`. Wide prefill (`L > 32`) with `.bfloat16`/`.float32` weights routes through
-/// Cooler's NAX `matmul` (`direct_ss = true`, preserving full `f32` exponent range), while decode/verify
-/// (`L <= 32`) and `.float16` weights run full-GPU `up_proj_ss` (full `f32` accumulation, no f16 overflow).
+/// Computes Stage 1 `acc: [L, hc, D]` (`.float32`) and `part_ss: [L, hc, n_tiles]` for
+/// `v4` `delta_rms_match` via full-GPU `up_proj_ss` (`TILE_M = 1` for `L <= 32`, `TILE_M = 4`
+/// for `L > 32`), preserving full `f32` `mid` and `f32` accumulation across every weight dtype
+/// (zero down-casting, zero weight copy, zero transpose/contiguous copy).
 fn deltaRmsStage1(
     s: S,
     mid: A,
@@ -2436,34 +2436,8 @@ fn deltaRmsStage1(
     wdt: mlx.mlx_dtype,
     grouped_b: bool,
     sh: Shape3,
-    mid_hc: c_int,
-    rank: c_int,
-) !struct { acc: A, part_ss: ?A } {
+) !struct { acc: A, part_ss: A } {
     const out_shape = [_]c_int{ ci(sh.l), ci(sh.hc), ci(sh.d) };
-    if (sh.l > joined_rows_cap and wdt != .float16 and (grouped_b or mid_hc == ci(sh.hc))) {
-        const mid_w = try opAstype(s, mid, wdt);
-        defer _ = mlx.mlx_array_free(mid_w);
-        if (grouped_b) {
-            const mid_t = try opTranspose(s, mid_w, &.{ 1, 0, 2 });
-            defer _ = mlx.mlx_array_free(mid_t);
-            const mm = try opMatmul(s, mid_t, b);
-            defer _ = mlx.mlx_array_free(mm);
-            const mm_tr = try opTranspose(s, mm, &.{ 1, 0, 2 });
-            defer _ = mlx.mlx_array_free(mm_tr);
-            if (wdt == .float32) return .{ .acc = try opContiguous(s, mm_tr), .part_ss = null };
-            // `opAstype` materializes the non-contiguous `[L, hc, D]` view directly into contiguous `.float32` in one pass.
-            return .{ .acc = try opAstype(s, mm_tr, .float32), .part_ss = null };
-        }
-        const mid_2d = try opReshape(s, mid_w, &.{ ci(sh.l * sh.hc), rank });
-        defer _ = mlx.mlx_array_free(mid_2d);
-        const mm = try opMatmul(s, mid_2d, b);
-        defer _ = mlx.mlx_array_free(mm);
-        const mm_3d = try opReshape(s, mm, &out_shape);
-        if (wdt == .float32) return .{ .acc = mm_3d, .part_ss = null };
-        defer _ = mlx.mlx_array_free(mm_3d);
-        return .{ .acc = try opAstype(s, mm_3d, .float32), .part_ss = null };
-    }
-
     const n_tiles: usize = (sh.d + 127) / 128;
     const tile_m: usize = if (sh.l > joined_rows_cap) 4 else 1;
     const hc_t = try makeScalarI32(s, ci(sh.hc));
@@ -2534,21 +2508,15 @@ pub fn entryUpMix(s: S, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !
     const out_shape = [_]c_int{ ci(sh.l), ci(sh.hc), ci(sh.d) };
     var outs: [1]A = undefined;
     if (e.delta_rms_match) {
-        const st1 = try deltaRmsStage1(s, mid, e.b, wdt, grouped_b, sh, msh[1], msh[2]);
+        const st1 = try deltaRmsStage1(s, mid, e.b, wdt, grouped_b, sh);
         defer _ = mlx.mlx_array_free(st1.acc);
-        defer if (st1.part_ss) |p| {
-            _ = mlx.mlx_array_free(p);
-        };
-        const fl_rms_t = if (st1.part_ss == null) try makeScalarI32(s, @bitCast(flags | 64)) else null;
-        defer if (fl_rms_t) |f| {
-            _ = mlx.mlx_array_free(f);
-        };
+        defer _ = mlx.mlx_array_free(st1.part_ss);
         const eps_t = try makeScalarF32(s, e.eps);
         defer _ = mlx.mlx_array_free(eps_t);
         try metal_def.launch(
             s,
             &up_mix_rms_def,
-            &.{ a3, p3, st1.acc, st1.part_ss orelse st1.acc, e.gs, e.gm, e.norm_s_w orelse e.gs, stats, fl_rms_t orelse fl_t, eps_t },
+            &.{ a3, p3, st1.acc, st1.part_ss, e.gs, e.gm, e.norm_s_w orelse e.gs, stats, fl_t, eps_t },
             &.{.{ .shape = &out_shape, .dt = dt }},
             .{ 256, sh.hc, sh.l },
             .{ 256, 1, 1 },
@@ -2697,21 +2665,15 @@ fn crossUpMixImpl(s: S, h_cur: A, mid: A, b: A, one_plus_dk: A, gamma: A, in_pla
     const out_shape = [_]c_int{ ci(sh.l), ci(sh.hc), ci(sh.d) };
     var outs: [1]A = undefined;
     if (opts.delta_rms_match) {
-        const st1 = try deltaRmsStage1(s, mid, b, wdt, grouped_b, sh, msh[1], msh[2]);
+        const st1 = try deltaRmsStage1(s, mid, b, wdt, grouped_b, sh);
         defer _ = mlx.mlx_array_free(st1.acc);
-        defer if (st1.part_ss) |p| {
-            _ = mlx.mlx_array_free(p);
-        };
-        const fl_rms_t = if (st1.part_ss == null) try makeScalarI32(s, @bitCast((dk_mode | (gm_mode << 2)) | 64)) else null;
-        defer if (fl_rms_t) |f| {
-            _ = mlx.mlx_array_free(f);
-        };
+        defer _ = mlx.mlx_array_free(st1.part_ss);
         const eps_t = try makeScalarF32(s, opts.eps);
         defer _ = mlx.mlx_array_free(eps_t);
         try metal_def.launch(
             s,
             &up_mix_rms_def,
-            &.{ h3, h3, st1.acc, st1.part_ss orelse st1.acc, one_plus_dk, gamma, mid, mid, fl_rms_t orelse fl_t, eps_t },
+            &.{ h3, h3, st1.acc, st1.part_ss, one_plus_dk, gamma, mid, mid, fl_t, eps_t },
             &.{.{ .shape = &out_shape, .dt = dt, .into = into }},
             .{ 256, sh.hc, sh.l },
             .{ 256, 1, 1 },

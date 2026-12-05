@@ -56,7 +56,7 @@ pub const Vision = struct {
 
     /// The most ViT patches one image can hold: its span has `max_tokens - 2` aligner rows at most.
     pub fn maxPatches(self: Vision) u64 {
-        return @as(u64, self.downsample) * self.downsample * (self.max_tokens - 2);
+        return @as(u64, self.downsample) * self.downsample * (self.max_tokens -| 2);
     }
 };
 
@@ -552,9 +552,12 @@ fn parseVision(obj: std.json.ObjectMap) !Vision {
         (std.math.mul(u32, v.hidden, std.math.mul(u32, v.downsample, v.downsample) catch 0) catch 0) != 0 and
         (std.math.mul(u32, 3, v.hidden) catch 0) != 0 and
         (std.math.mul(u32, 2, v.inter) catch 0) != 0;
+    const max_image_tokens_cap: u32 = 1 << 20;
+    const max_patches_ok = v.max_tokens >= 4 and v.max_tokens <= max_image_tokens_cap and
+        v.maxPatches() <= std.math.maxInt(c_int);
     if (v.layers == 0 or v.hidden == 0 or v.heads == 0 or v.hidden % v.heads != 0 or v.headDim() % 4 != 0 or v.inter == 0 or v.patch == 0 or
-        v.downsample == 0 or v.max_tokens < 4 or !std.math.isFinite(v.rope_theta) or !(v.rope_theta > 0) or !vision_dims_ok)
-        return refuse("vision geometry ({d} layers, hidden {d}, {d} heads, patch {d}, downsample {d})", .{ v.layers, v.hidden, v.heads, v.patch, v.downsample });
+        v.downsample == 0 or !max_patches_ok or !std.math.isFinite(v.rope_theta) or !(v.rope_theta > 0) or !vision_dims_ok)
+        return refuse("vision geometry ({d} layers, hidden {d}, {d} heads, patch {d}, downsample {d}, max_tokens {d})", .{ v.layers, v.hidden, v.heads, v.patch, v.downsample, v.max_tokens });
     return v;
 }
 

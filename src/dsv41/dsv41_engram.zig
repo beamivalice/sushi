@@ -67,9 +67,12 @@ pub fn loadTokenMap(gpa: std.mem.Allocator, dir_path: []const u8, vocab: u32, co
         error.FileNotFound => unpackTokenMap(map, v41_token_map) catch return error.EngramTokenMapMissing,
         else => return err,
     }
+    const bad = if (own) error.EngramTokenMap else error.EngramTokenMapMissing;
+    if (map.len == 0) return bad;
     var hi: u32 = 0;
     for (map) |v| hi = @max(hi, v);
-    if (hi + 1 != compressed) return if (own) error.EngramTokenMap else error.EngramTokenMapMissing;
+    const next = std.math.add(u32, hi, 1) catch return bad;
+    if (next != compressed) return bad;
     return map;
 }
 
@@ -172,6 +175,17 @@ test "dsv41 engram: loadTokenMap propagates non-FileNotFound read errors instead
     var buf: [512]u8 = undefined;
     const dir = buf[0..try td.dir.realPath(io, &buf)];
     try testing.expectError(error.IsDir, loadTokenMap(testing.allocator, dir, 129280, 99092));
+}
+
+test "dsv41 engram: loadTokenMap rejects maxInt(u32) token id without integer overflow" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try td.dir.writeFile(io, .{ .sub_path = "engram_token_map.json", .data = "[0, 4294967295]" });
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+    try testing.expectError(error.EngramTokenMap, loadTokenMap(testing.allocator, dir, 2, 1));
+    try testing.expectError(error.EngramTokenMap, loadTokenMap(testing.allocator, dir, 2, 0));
 }
 
 // Row reuse of the release's Engram hash over a token stream: `SUSHI_DSV41_ENGRAM_REUSE=<u32 tokens file>`, read as
