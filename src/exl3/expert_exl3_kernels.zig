@@ -465,6 +465,8 @@ const MidKey = struct { dim: c_int, nslots: c_int, limit: c_int = 0 };
 
 pub const DecodeReduceKey = struct { out_dim: c_int, rows: c_int, topk: c_int, dtype: mlx.mlx_dtype };
 
+const DecodeReduceExpandKey = struct { out_dim: c_int, rows: c_int, topk: c_int, dtype: mlx.mlx_dtype, expand_dt: mlx.mlx_dtype };
+
 var pair_gemv_cfgs: kernel_src.CfgCache(PairGemvKey, 8) = .{};
 
 var mid_cfgs: kernel_src.CfgCache(MidKey, 8) = .{};
@@ -472,6 +474,8 @@ var mid_cfgs: kernel_src.CfgCache(MidKey, 8) = .{};
 var mid_i8_cfgs: kernel_src.CfgCache(MidKey, 8) = .{};
 
 var reduce_cfgs: kernel_src.CfgCache(DecodeReduceKey, 8) = .{};
+
+var reduce_shared_expand_cfgs: kernel_src.CfgCache(DecodeReduceExpandKey, 8) = .{};
 
 var down_fused_cfgs: kernel_src.CfgCache(DownFusedKey, 8) = .{};
 
@@ -1755,6 +1759,8 @@ var reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var reduce_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
+var reduce_shared_expand_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
 var reduce_shared_lead_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var reduce_gated_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -1981,6 +1987,37 @@ pub fn downFinishReduceWithShared(s: mlx.mlx_stream, inner: mlx.mlx_array, svh: 
 
 pub fn downFinishReduceShared(s: mlx.mlx_stream, inner: mlx.mlx_array, svh: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, out_dim: c_int, rows: c_int, topk: c_int, out_dtype: mlx.mlx_dtype, shared: mlx.mlx_array) !mlx.mlx_array {
     return downFinishReduceWithShared(s, inner, svh, slots, scores, out_dim, rows, topk, out_dtype, shared, null, false);
+}
+
+/// `downFinishReduceShared` fused with 4-copy hyper-connection stream expand (`[rows, 4 * out_dim]`, dtype `dtype(x1)`).
+pub fn downFinishReduceSharedExpand(s: mlx.mlx_stream, inner: mlx.mlx_array, svh: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, out_dim: c_int, rows: c_int, topk: c_int, out_dtype: mlx.mlx_dtype, shared: mlx.mlx_array, x1: mlx.mlx_array, post: mlx.mlx_array, comb: mlx.mlx_array) !mlx.mlx_array {
+    if (topk < 1 or topk > REDUCE_MAX_TOPK) return error.Exl3TopkUnsupported;
+    const xdt = mlx.mlx_array_dtype(x1);
+    const key = DecodeReduceExpandKey{ .out_dim = out_dim, .rows = rows, .topk = topk, .dtype = out_dtype, .expand_dt = xdt };
+    const cfg = reduce_shared_expand_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const sh = [_]c_int{ rows, 4 * out_dim };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &sh, 2, xdt));
+        const blocks = @divExact(out_dim, 128);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * topk * blocks, rows, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * topk, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out_dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "XT", xdt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", out_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
+        reduce_shared_expand_cfgs.put(key, c);
+        break :blk c;
+    };
+    const ins = [_][*:0]const u8{ "inner", "svh", "slots", "sc", "shared", "x1", "post", "comb" };
+    const outs = [_][*:0]const u8{"y"};
+    const kernel = try getNamedKernel(&reduce_shared_expand_kernel, "sushi_exl3_down_reduce_shared_expand", &ins, &outs, src_f16.REDUCE_SHARED_EXPAND_SOURCE, "");
+    const ov = try applyOuts(s, kernel, &.{ inner, svh, slots, scores, shared, x1, post, comb }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var a = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(a);
+    try mlx.check(mlx.mlx_vector_array_get(&a, ov, 0));
+    return a;
 }
 
 /// `down` is the shared expert's projection and `gate` its logit [1], both bf16; the reduce adds sigmoid(gate) * down.

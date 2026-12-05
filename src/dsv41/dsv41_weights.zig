@@ -290,16 +290,40 @@ pub const SharedLayer = struct {
     expand: ?Expand = null,
 };
 
+/// Precomputed shared expert output paired with the stream expand to fold into the routed finish reduce.
+pub const SharedExpanded = struct {
+    y: A,
+    expand: Expand,
+};
+
 /// The shared expert's `[L, dim]` output, or the layer to run it from: at decode width the routed chain takes the
 /// expert into its own launches, so it is built only where that chain does not apply.
 pub const SharedOp = union(enum) {
     array: A,
+    array_expand: SharedExpanded,
     layer: SharedLayer,
 
     pub fn value(self: SharedOp, sc: *Scope, x: A) !A {
         return switch (self) {
             .array => |a| a,
+            .array_expand => |ae| ae.y,
             .layer => |l| sharedExpert(sc, l, x),
+        };
+    }
+
+    pub fn precomputed(self: SharedOp) ?A {
+        return switch (self) {
+            .array => |a| a,
+            .array_expand => |ae| ae.y,
+            .layer => null,
+        };
+    }
+
+    pub fn expandOf(self: SharedOp) ?Expand {
+        return switch (self) {
+            .array => null,
+            .array_expand => |ae| ae.expand,
+            .layer => |l| l.expand,
         };
     }
 };
