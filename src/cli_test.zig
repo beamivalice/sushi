@@ -122,6 +122,10 @@ test "launch flag values: a bad value is null, never a default" {
     try testing.expectEqual(@as(?i32, -1), parseFlagInt(i32, "-1", -1));
     try testing.expectEqual(@as(?i32, null), parseFlagInt(i32, "-2", -1));
     try testing.expectEqual(@as(?u16, null), parseFlagInt(u16, "70000", 0));
+    // Plain digits only: no `+` sign, no `_` separators.
+    try testing.expectEqual(@as(?u32, null), parseFlagInt(u32, "+80", 0));
+    try testing.expectEqual(@as(?u32, null), parseFlagInt(u32, "8_0", 0));
+    try testing.expectEqual(@as(?i32, null), parseFlagInt(i32, "+1", -1));
     try testing.expectEqual(@as(?f32, 0.5), parseFlagFloat("0.5"));
     try testing.expectEqual(@as(?f32, null), parseFlagFloat("warm"));
     try testing.expectEqual(@as(?f32, null), parseFlagFloat("inf"));
@@ -226,6 +230,8 @@ test "pull and list reject stray arguments" {
     try testing.expectEqualStrings("m", try parsePullArgs(&.{"m"}));
     try testing.expectError(error.MissingModel, parsePullArgs(&.{}));
     try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{ "m", "--anything" }));
+    // A flag where the model goes is refused as an argument, never looked up as a model name.
+    try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{"--hf-cache"}));
     try testing.expectEqual(ListOptions{ .hf_cache = false }, try parseListArgs(&.{}));
     try testing.expectEqual(ListOptions{ .hf_cache = true }, try parseListArgs(&.{"--hf-cache"}));
     try testing.expectError(error.UnexpectedArgument, parseListArgs(&.{"--anything"}));
@@ -1121,22 +1127,23 @@ test "cli: an unparsed argument is classified, never silently ignored" {
     // it is a shape we have never accepted. It used to fall out of the loop in
     // silence — `--model=<path>` booted a healthy-looking headless server that
     // then auto-picked a different model and crashed on it.
-    try testing.expectEqual(ArgReject.equals_form, classifyUnparsedArg("--model=/tmp/m", false));
-    try testing.expectEqual(ArgReject.equals_form, classifyUnparsedArg("--port=1234", false));
+    try testing.expectEqual(ArgReject.equals_form, classifyUnparsedArg("--model=/tmp/m", false, true));
+    try testing.expectEqual(ArgReject.equals_form, classifyUnparsedArg("--port=1234", false, false));
     // Even in last position the '=' hint is the useful one.
-    try testing.expectEqual(ArgReject.equals_form, classifyUnparsedArg("--model=/tmp/m", true));
+    try testing.expectEqual(ArgReject.equals_form, classifyUnparsedArg("--model=/tmp/m", true, false));
 
-    // A flag in the LAST position fell out because its value is missing —
-    // the loop's `flag_value.follows` guard is the only way to reach here.
-    try testing.expectEqual(ArgReject.missing_value, classifyUnparsedArg("--model", true));
-    try testing.expectEqual(ArgReject.missing_value, classifyUnparsedArg("-h", true));
+    // A known value flag in the LAST position fell out because its value is
+    // missing — the loop's `flag_value.follows` guard is the only way to reach here.
+    try testing.expectEqual(ArgReject.missing_value, classifyUnparsedArg("--model", true, true));
+    // An unknown flag in the last position is unknown, not "missing its value".
+    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("--bogus", true, false));
 
     // Anything else is simply not a flag we know.
-    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("--frobnicate", false));
-    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("stray", false));
+    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("--frobnicate", false, false));
+    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("stray", false, false));
     // An '=' outside a flag is not the equals form.
-    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("a=b", false));
-    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("a=b", true));
+    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("a=b", false, false));
+    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("a=b", true, false));
 
     // Every reason carries actionable advice, and the equals-form one names
     // the shape that actually works.

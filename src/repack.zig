@@ -11,6 +11,7 @@ const cli = @import("cli.zig");
 const pack_state = @import("pack_state.zig");
 const disk_placement = @import("disk_placement.zig");
 const log = @import("log.zig");
+const cli_error = @import("cli_error.zig");
 const flag_value = @import("flag_value.zig");
 const arch_config = @import("arch/config.zig");
 const stamp = @import("repack_stamp.zig");
@@ -756,7 +757,7 @@ pub fn resolvePack(a: std.mem.Allocator, io: std.Io, name: []const u8, home: ?[]
     return dest;
 }
 
-fn explain(err: anyerror) []const u8 {
+fn explain(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.HomeNotSet => "HOME is not set (pass a path to the pack folder or set HOME)",
         error.RepackNotDownloaded => "the pack is not on this machine (repack never downloads: `sushi pull` it first)",
@@ -778,8 +779,23 @@ fn explain(err: anyerror) []const u8 {
         error.RepackNoShardMatch => "a --shards pattern selects no shard",
         error.RepackUnknownShard => "an --unstamped name is not a shard of the pack",
         error.RepackVerifyFailed => "a rewritten shard did not read back equal to its original; the original is untouched",
-        else => "see the error name",
+        else => null,
     };
+}
+
+/// The sentence `sushi repack` refuses with: the stamp report when one was written, else what `err` means here, else
+/// the shared command-line sentence. Never a raw error name in front of it.
+fn refusal(err: anyerror, report: ?[]const u8) []const u8 {
+    if (report) |r| if (r.len > 0) return r;
+    return explain(err) orelse cli_error.describe(err);
+}
+
+test "repack: a refusal is a sentence, never prefixed by the raw error name" {
+    const t = std.testing;
+    try t.expectEqualStrings("no config.json or model.safetensors.index.json there", refusal(error.RepackNotAPack, null));
+    try t.expectEqualStrings("no such file or folder", refusal(error.FileNotFound, null));
+    try t.expectEqualStrings("shard x is short", refusal(error.RepackStampMissing, "shard x is short"));
+    try t.expectEqualStrings("the pack revision id", refusal(error.RepackStampBadId, ""));
 }
 
 const usage = "usage: sushi repack <pack> [--pack-revision <id> [--shards <name-or-glob>]... [--unstamped <shard>]...] | --check [--pack-revision <id>] [--shards <name-or-glob>]...";
@@ -804,7 +820,7 @@ pub fn cmdRepack(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         std.process.exit(1);
     };
     const dir = resolvePack(allocator, io, cli_args.pack, io_util.homeDir()) catch |err| {
-        log.err("sushi repack: {s}: {s}\n", .{ @errorName(err), explain(err) });
+        log.err("sushi repack: {s}\n", .{refusal(err, null)});
         std.process.exit(1);
     };
     defer allocator.free(dir);
@@ -829,6 +845,6 @@ pub fn cmdRepack(allocator: std.mem.Allocator, io: std.Io, args: []const []const
 }
 
 fn fail(err: anyerror, report: *const stamp.Report) noreturn {
-    log.err("sushi repack: {s}: {s}\n", .{ @errorName(err), if (report.len > 0) report.text() else explain(err) });
+    log.err("sushi repack: {s}\n", .{refusal(err, if (report.len > 0) report.text() else null)});
     std.process.exit(1);
 }

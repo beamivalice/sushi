@@ -25,7 +25,7 @@ fn defaultEffort(entries: anytype, model: []const u8) []const u8 {
     return "medium";
 }
 
-pub fn configJson(a: std.mem.Allocator, base_url: []const u8, model: []const u8, entries: anytype) ![]u8 {
+pub fn configJson(a: std.mem.Allocator, base_url: []const u8, api_key: []const u8, model: []const u8, entries: anytype) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(a);
     const endpoint = try std.fmt.allocPrint(a, "{s}/v1", .{base_url});
@@ -36,14 +36,16 @@ pub fn configJson(a: std.mem.Allocator, base_url: []const u8, model: []const u8,
     defer a.free(selected);
     const effort = try quoted(a, defaultEffort(entries, model));
     defer a.free(effort);
+    const key = try quoted(a, api_key);
+    defer a.free(key);
     try out.print(a,
         \\{{"schemaVersion":1,"config":{{
         \\"providerOrder":["sushi"],
         \\"defaultModelSelection":{{"providerId":"sushi","modelId":{s},"options":{{"reasoningLevel":{s}}}}},
         \\"providerConfigRules":{{"providerRules":[{{"providerId":"sushi","providerName":"Sushi","enabled":true,"config":{{
-        \\"group":"standard-personal","access":{{"type":"api-key","apiKey":"sushi"}},
+        \\"group":"standard-personal","access":{{"type":"api-key","apiKey":{s}}},
         \\"api":{{"type":"openai-chat-completions","baseUrl":{s}}},"personalModelIds":[
-    , .{ selected, effort, url });
+    , .{ selected, effort, key, url });
     for (entries, 0..) |e, i| {
         const id = try quoted(a, e.id);
         defer a.free(id);

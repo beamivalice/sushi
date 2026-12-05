@@ -179,7 +179,7 @@ The map is the code's: every argument the parsers accept, at `main` 488b7573 les
 | `kld`: `--ssd-budget-gb` | [deprecated; removed in Sushi 2.0 — use `--memory-budget-gb`] none → weights-only budget (setting, else serve's RAM default); mutually exclusive with `--memory-budget-gb`; never changes the KLD (kld.zig:131) | dev | help, quality-kld | deprecated in 1.x; remove in 2.0 |
 | `kld`: `--ssd-prefetch` | none (0, off) → the same percent for the loaded pack; DeepSeek-V4.1, Hy4-Flash and Step-5 (kld.zig:132) | dev | help, dsv41-arch, hy4-flash-arch, step5-arch; 1 test | keep |
 | `kld`: `--expert-pick-tolerance` | `0` → compare only, lossy swap of a missed expert (kld.zig:133) | dev | help, quality-kld; 1 test | keep |
-| `kld`: `--expert-cache-bias` | `off` → compare only, lossy, DeepSeek-V4.1, Qwen3.8, Hy4-Flash and Step-5: preset (`off|low|medium|high|max`) or raw router penalty (`0..2`) at decode widths (kld.zig:141) | dev | help, quality-kld; unit test in kld.zig | keep |
+| `kld`: `--expert-cache-bias` | `off` → compare only, lossy, DeepSeek-V4.1, Qwen3.8, Qwen4-35B-A3B, Hy4-Flash and Step-5: preset (`off|low|medium|high|max`) or raw router penalty (`0..2`) at decode widths (kld.zig:141) | dev | help, quality-kld; unit test in kld.zig | keep |
 | `kld`: `--wired-margin-gib` | `0` (auto) → optional extra headroom under the wired limit (kld.zig:135) | dev | help | keep |
 | `kld`: `--mtp` / `--no-mtp` | head not resident → keep the head loaded (kld.zig:168, 171) | dev | help; quality-kld | keep |
 | `kld`: `--layer-major` | off → native GLM BF16 teacher, or DeepSeek-V4.1 / Hy4-Flash / Step-5 calibration capture, in batches, layer by layer, resumable (kld.zig:174) | dev | help, quality-kld, glm5-arch, hy4-flash-arch, step5-arch | keep |

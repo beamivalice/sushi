@@ -36,6 +36,7 @@ test {
     _ = @import("byte_budget.zig");
     _ = @import("chat_completions.zig");
     _ = @import("cli_test.zig");
+    _ = @import("cli_dispatch.zig");
     _ = @import("cli_flags.zig");
     _ = @import("cli_serve.zig");
     _ = @import("completions.zig");
@@ -50,6 +51,7 @@ test {
     _ = @import("metrics.zig");
     _ = @import("model_settings.zig");
     _ = @import("models_api.zig");
+    _ = @import("repack.zig");
     _ = @import("request_admission.zig");
     _ = @import("request_ingress.zig");
     _ = @import("request_media.zig");

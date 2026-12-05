@@ -954,7 +954,10 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
 ## Agent launcher (`sushi launch <agent>`)
 
 - `src/launch.zig` (claude/pi/omp/opencode/dsh/codex/hermes/zcode/grok/agy): reads `/v1/models`, writes agent configs into
-  `~/.sushi/<agent>/`. Launcher env: `ANTHROPIC_BASE_URL` + dummy keys + `ANTHROPIC_DEFAULT_*_MODEL=sushi`.
+  `~/.sushi/<agent>/`. Launcher env: `ANTHROPIC_BASE_URL` + the launch key + `ANTHROPIC_DEFAULT_*_MODEL=sushi`.
+- One key (`resolveLaunchKey`, the REPL's order: explicit, server key, `SUSHI_API_KEY`, else the placeholder `sushi`)
+  rides every agent's config and script and the `/v1/models` read (`Authorization: Bearer`); a 401 there names
+  `SUSHI_API_KEY`. codex stays keyless.
 - Every model id and URL in the zsh script is one single-quoted word (`appendQuoted`) and every config writer escapes
   them for its format (JSON/TOML/YAML `Esc`): ids come from folder names or a `--url` server, so never interpolate bare.
 - codex's config also sets `web_search = "disabled"` (the server runs no hosted search, so it refuses that tool), and its instructions name the members of `multi_agent_v1`, not the namespace; keep both equal to the tools it declares.

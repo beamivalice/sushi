@@ -19,6 +19,8 @@ const effort_mod = @import("effort.zig");
 const fx = @import("launch_fixtures_test.zig");
 const flag_value = @import("flag_value.zig");
 const json_text = @import("text/json_text.zig");
+const cli = @import("cli.zig");
+const server_state = @import("server_state.zig");
 
 pub const Budget = struct { context: u64, output: u64 };
 
@@ -122,6 +124,20 @@ pub const AgentKind = enum {
 
 pub const zcodeConfigJson = @import("zcode_launch.zig").configJson;
 
+/// The key an agent sends when nothing names one: a server without `--api-key` takes any.
+pub const placeholder_key = "sushi";
+
+/// The key every agent config and the `/v1/models` read carry, in the REPL's order (`cli.resolveReplApiKey`):
+/// an explicit key, else this process's server key, else `SUSHI_API_KEY`, else the placeholder.
+pub fn resolveLaunchKey(explicit: ?[]const u8, server_key: ?[]const u8, env_key: ?[]const u8) []const u8 {
+    return cli.resolveReplApiKeyWithEnv(explicit, server_key, env_key) orelse placeholder_key;
+}
+
+fn launchKeyFromProcess() []const u8 {
+    const env_key: ?[]const u8 = if (std.c.getenv("SUSHI_API_KEY")) |v| std.mem.span(v) else null;
+    return resolveLaunchKey(null, server_state.g_api_key, env_key);
+}
+
 /// Antigravity CLI (`agy`) session settings (`~/.sushi/agy/settings.json`), exposing every
 /// served Sushi model under `customModelsConfig.customModels` without touching the user's
 /// `~/.gemini/antigravity-cli/settings.json`.
@@ -195,7 +211,7 @@ fn esc(s: []const u8) Esc {
 
 /// pi `models.json`, with every chat-capable model in the array so
 /// in-session `/model` can switch (a launch-time snapshot).
-pub fn piModelsJson(allocator: std.mem.Allocator, base_url: []const u8, entries: []const Entry) ![]u8 {
+pub fn piModelsJson(allocator: std.mem.Allocator, base_url: []const u8, api_key: []const u8, entries: []const Entry) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     try out.print(allocator,
@@ -204,14 +220,14 @@ pub fn piModelsJson(allocator: std.mem.Allocator, base_url: []const u8, entries:
         \\    "sushi": {{
         \\      "baseUrl": "{f}/v1",
         \\      "api": "openai-completions",
-        \\      "apiKey": "sushi",
+        \\      "apiKey": "{f}",
         \\      "compat": {{
         \\        "supportsDeveloperRole": false,
         \\        "supportsReasoningEffort": true,
         \\        "maxTokensField": "max_tokens"
         \\      }},
         \\      "models": [
-    , .{esc(base_url)});
+    , .{ esc(base_url), esc(api_key) });
     for (entries, 0..) |e, i| {
         try out.print(allocator,
             \\{s}
@@ -241,7 +257,7 @@ pub fn piModelsJson(allocator: std.mem.Allocator, base_url: []const u8, entries:
 /// oh-my-pi `models.yml` — static chat-capable list, deliberately not omp's
 /// openai-models-list discovery (it would put every media model in the
 /// coding picker at omp's 128k default).
-pub fn ompModelsYml(allocator: std.mem.Allocator, base_url: []const u8, entries: []const Entry) ![]u8 {
+pub fn ompModelsYml(allocator: std.mem.Allocator, base_url: []const u8, api_key: []const u8, entries: []const Entry) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     try out.print(allocator,
@@ -251,7 +267,7 @@ pub fn ompModelsYml(allocator: std.mem.Allocator, base_url: []const u8, entries:
         \\  sushi:
         \\    baseUrl: "{f}/v1"
         \\    api: openai-completions
-        \\    apiKey: sushi
+        \\    apiKey: "{f}"
         \\    compat:
         \\      streamIdleTimeoutMs: 0
         \\      supportsDeveloperRole: false
@@ -263,7 +279,7 @@ pub fn ompModelsYml(allocator: std.mem.Allocator, base_url: []const u8, entries:
         \\        thinkingFormat: openai
         \\    models:
         \\
-    , .{esc(base_url)});
+    , .{ esc(base_url), esc(api_key) });
     for (entries) |e| {
         try out.print(allocator,
             \\      - id: "{f}"
@@ -388,8 +404,8 @@ pub fn dshMaxTokens(budget: Budget) u64 {
 /// opencode 2.x has no `--model` on its default command, so the model rides `model`. A row
 /// listing efforts is a reasoning model: its graded words become the `variants` opencode sends
 /// as `reasoning_effort`, and its `reasoning_content` is carried back.
-pub fn opencodeJson(allocator: std.mem.Allocator, base_url: []const u8, model: []const u8, entries: []const Entry) ![]u8 {
-    return opencodeJsonWithEffort(allocator, base_url, model, entries, null);
+pub fn opencodeJson(allocator: std.mem.Allocator, base_url: []const u8, api_key: []const u8, model: []const u8, entries: []const Entry) ![]u8 {
+    return opencodeJsonWithEffort(allocator, base_url, api_key, model, entries, null);
 }
 
 /// Verify an explicit `--think <word>` against the chosen model's advertised `/v1/models`
@@ -402,7 +418,7 @@ pub fn validateRequestedEffort(chosen: Entry, requested_effort: ?[]const u8) err
 
 /// An explicit launch preference applies only to the selected model.
 /// With no preference, retain the server/client default behavior.
-pub fn opencodeJsonWithEffort(allocator: std.mem.Allocator, base_url: []const u8, model: []const u8, entries: []const Entry, requested_effort: ?[]const u8) ![]u8 {
+pub fn opencodeJsonWithEffort(allocator: std.mem.Allocator, base_url: []const u8, api_key: []const u8, model: []const u8, entries: []const Entry, requested_effort: ?[]const u8) ![]u8 {
     if (requested_effort) |effort| {
         var found: ?Entry = null;
         for (entries) |e| {
@@ -419,8 +435,8 @@ pub fn opencodeJsonWithEffort(allocator: std.mem.Allocator, base_url: []const u8
     try out.print(allocator, "{{\"$schema\": \"https://opencode.ai/config.json\", \"model\": \"sushi/{f}\", ", .{esc(model)});
     // A long prefill plus a buffered tool call outlasts opencode's 5-minute request and chunk defaults.
     try out.print(allocator,
-        \\"provider": {{"sushi": {{"npm": "@ai-sdk/openai-compatible", "name": "sushi (local)", "options": {{"baseURL": "{f}/v1", "timeout": 3600000, "chunkTimeout": 3600000}}, "models": {{
-    , .{esc(base_url)});
+        \\"provider": {{"sushi": {{"npm": "@ai-sdk/openai-compatible", "name": "sushi (local)", "options": {{"baseURL": "{f}/v1", "apiKey": "{f}", "timeout": 3600000, "chunkTimeout": 3600000}}, "models": {{
+    , .{ esc(base_url), esc(api_key) });
     for (entries, 0..) |e, i| {
         try out.print(allocator, "{s}\"{f}\": {{\"name\": \"{f} (sushi)\", \"tool_call\": true,{s} \"limit\": {{\"context\": {d}, \"output\": {d}}}", .{
             if (i == 0) "" else ", ",
@@ -508,9 +524,9 @@ fn appendTomlString(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []
 }
 
 /// grok `config.toml` under its own GROK_HOME: one `[model.*]` per chat row on the chat
-/// completions wire, a dummy key (grok sends it as the bearer), the row's advertised context
+/// completions wire, the launch key (`resolveLaunchKey`; grok sends it as the bearer), the row's advertised context
 /// and output budget, and its reasoning words as the effort picker.
-pub fn grokConfigToml(allocator: std.mem.Allocator, base_url: []const u8, model: []const u8, budget: Budget, entries: []const Entry) ![]u8 {
+pub fn grokConfigToml(allocator: std.mem.Allocator, base_url: []const u8, api_key: []const u8, model: []const u8, budget: Budget, entries: []const Entry) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "# written by sushi, regenerated at each launch.\n[cli]\nauto_update = false\n\n[features]\ntelemetry = false\nfeedback = false\n\n[models]\ndefault = ");
@@ -528,11 +544,11 @@ pub fn grokConfigToml(allocator: std.mem.Allocator, base_url: []const u8, model:
         try out.print(allocator,
             \\
             \\api_backend = "chat_completions"
-            \\api_key = "sushi"
+            \\api_key = "{f}"
             \\context_window = {d}
             \\max_completion_tokens = {d}
             \\
-        , .{ e.budget.context, e.budget.output });
+        , .{ esc(api_key), e.budget.context, e.budget.output });
         const words = e.efforts orelse continue;
         if (words.len == 0) continue;
         const default = if (e.default_effort) |d| (if (listed(words, d)) d else words[0]) else words[0];
@@ -608,7 +624,7 @@ pub fn codexConfigToml(allocator: std.mem.Allocator, base_url: []const u8, model
 
 /// hermes `config.yaml` — mirrors what `hermes setup`'s custom-endpoint flow
 /// saves (verified against hermes_cli source).
-pub fn hermesConfigYaml(allocator: std.mem.Allocator, base_url: []const u8, model: []const u8, entries: []const Entry) ![]u8 {
+pub fn hermesConfigYaml(allocator: std.mem.Allocator, base_url: []const u8, api_key: []const u8, model: []const u8, entries: []const Entry) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     try out.print(allocator,
@@ -619,17 +635,17 @@ pub fn hermesConfigYaml(allocator: std.mem.Allocator, base_url: []const u8, mode
         \\  default: "{f}"
         \\  provider: custom
         \\  base_url: "{f}/v1"
-        \\  api_key: "sushi"
+        \\  api_key: "{f}"
         \\  api_mode: chat_completions
         \\custom_providers:
         \\  - name: sushi
         \\    base_url: "{f}/v1"
-        \\    api_key: "sushi"
+        \\    api_key: "{f}"
         \\    model: "{f}"
         \\    api_mode: chat_completions
         \\    models:
         \\
-    , .{ esc(model), esc(base_url), esc(base_url), esc(model) });
+    , .{ esc(model), esc(base_url), esc(api_key), esc(base_url), esc(api_key), esc(model) });
     for (entries) |e| {
         try out.print(allocator, "      \"{f}\":\n        context_length: {d}\n", .{ esc(e.id), e.budget.context });
     }
@@ -638,14 +654,14 @@ pub fn hermesConfigYaml(allocator: std.mem.Allocator, base_url: []const u8, mode
 
 /// hermes `.env` — the first-run wizard kill switch: OPENAI_BASE_URL alone
 /// marks a provider as configured. Lives under HERMES_HOME like config.yaml.
-pub fn hermesEnvFile(allocator: std.mem.Allocator, base_url: []const u8) ![]u8 {
+pub fn hermesEnvFile(allocator: std.mem.Allocator, base_url: []const u8, api_key: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator,
         \\# written by sushi — OPENAI_BASE_URL marks a provider as configured,
         \\# which is what keeps the first-run setup wizard out of the session.
         \\OPENAI_BASE_URL={s}/v1
-        \\OPENAI_API_KEY=sushi
+        \\OPENAI_API_KEY="{f}"
         \\
-    , .{base_url});
+    , .{ base_url, esc(api_key) });
 }
 
 // ── Launch script assembly ──────────────────────────────────────────────
@@ -690,11 +706,12 @@ pub fn contextFloor(kind: AgentKind) u64 {
     };
 }
 
+/// The launch script with the placeholder key (a server without `--api-key`).
 pub fn scriptFor(allocator: std.mem.Allocator, kind: AgentKind, base_url: []const u8, model: []const u8, budget: Budget, opencode_config: ?[]const u8, extras: []const []const u8) ![]u8 {
-    return scriptForWithThink(allocator, kind, base_url, model, budget, opencode_config, null, extras);
+    return scriptForWithThink(allocator, kind, base_url, placeholder_key, model, budget, opencode_config, null, extras);
 }
 
-pub fn scriptForWithThink(allocator: std.mem.Allocator, kind: AgentKind, base_url: []const u8, model: []const u8, budget: Budget, opencode_config: ?[]const u8, think: ?[]const u8, extras: []const []const u8) ![]u8 {
+pub fn scriptForWithThink(allocator: std.mem.Allocator, kind: AgentKind, base_url: []const u8, api_key: []const u8, model: []const u8, budget: Budget, opencode_config: ?[]const u8, think: ?[]const u8, extras: []const []const u8) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     if (budget.context > 0 and budget.context < contextFloor(kind)) {
@@ -708,12 +725,14 @@ pub fn scriptForWithThink(allocator: std.mem.Allocator, kind: AgentKind, base_ur
     defer allocator.free(q_sushi_model);
     const q_config = try quotedAlloc(allocator, "", opencode_config orelse "", "");
     defer allocator.free(q_config);
+    const q_key = try quotedAlloc(allocator, "", api_key, "");
+    defer allocator.free(q_key);
     switch (kind) {
         .claude => {
             try out.print(allocator,
                 \\export ANTHROPIC_BASE_URL={s}
                 \\export ANTHROPIC_API_KEY=
-                \\export ANTHROPIC_AUTH_TOKEN=sushi
+                \\export ANTHROPIC_AUTH_TOKEN={s}
                 \\export CLAUDE_CODE_ATTRIBUTION_HEADER=0
                 \\export ANTHROPIC_DEFAULT_OPUS_MODEL={s}
                 \\export ANTHROPIC_DEFAULT_SONNET_MODEL={s}
@@ -726,7 +745,7 @@ pub fn scriptForWithThink(allocator: std.mem.Allocator, kind: AgentKind, base_ur
                 \\export CLAUDE_STREAM_IDLE_TIMEOUT_MS=1800000
                 \\export CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS=1800000
                 \\
-            , .{ q_base, q_model, q_model, q_model, q_model, budget.output });
+            , .{ q_base, q_key, q_model, q_model, q_model, q_model, budget.output });
             // A long prefill and a long think on a local model outlast Claude Code's stream watchdogs; a fallback
             // re-sends the whole prompt as a non-stream request, which then times out and retries.
             // Claude Code assumes 200k for a model outside its catalog; declare the advertised context verbatim.
@@ -809,11 +828,11 @@ pub fn scriptForWithThink(allocator: std.mem.Allocator, kind: AgentKind, base_ur
         },
         .agy => {
             try out.print(allocator,
-                \\export GEMINI_API_KEY="${{SUSHI_API_KEY:-sushi}}"
+                \\export GEMINI_API_KEY={s}
                 \\export GOOGLE_GEMINI_BASE_URL={s}
                 \\if ! command -v agy >/dev/null 2>&1; then echo "agy is not installed: install Antigravity CLI" >&2; exit 127; fi
                 \\agy --settings "$HOME/.sushi/agy/settings.json" --model {s}
-            , .{ q_base, q_model });
+            , .{ q_key, q_base, q_model });
             if (think) |effort| {
                 const q_effort = try quotedAlloc(allocator, "", effort, "");
                 defer allocator.free(q_effort);
@@ -862,13 +881,29 @@ const Models = struct {
 
 /// Parse /v1/models into the chat-capable entries (media/embedding models
 /// never enter a coding agent's picker). Context comes from meta.context_length,
-/// falling back to the top-level twin.
-fn fetchChatEntries(allocator: std.mem.Allocator, io: std.Io, base_url: []const u8) !Models {
+/// falling back to the top-level twin. The read carries the agents' key, so a server under
+/// `--api-key-strict` answers it; a 401 is `error.Unauthorized`.
+fn fetchChatEntries(allocator: std.mem.Allocator, io: std.Io, base_url: []const u8, api_key: []const u8) !Models {
+    if (std.mem.indexOfAny(u8, api_key, "\r\n") != null) return error.FetchFailed;
     const url = try std.fmt.allocPrint(allocator, "{s}/v1/models", .{base_url});
     defer allocator.free(url);
-    const body = try curlGet(allocator, io, url);
-    defer allocator.free(body);
-    return parseChatEntries(allocator, body);
+    const auth = try std.fmt.allocPrint(allocator, "Bearer {s}", .{api_key});
+    defer allocator.free(auth);
+    // In process, not curl: a key in argv shows in `ps`.
+    var client: std.http.Client = .{ .allocator = allocator, .io = io };
+    defer client.deinit();
+    var body: std.Io.Writer.Allocating = .init(allocator);
+    defer body.deinit();
+    const res = client.fetch(.{
+        .location = .{ .url = url },
+        .keep_alive = false,
+        .redirect_behavior = .unhandled,
+        .headers = .{ .authorization = .{ .override = auth } },
+        .response_writer = &body.writer,
+    }) catch return error.FetchFailed;
+    if (res.status == .unauthorized) return error.Unauthorized;
+    if (res.status != .ok) return error.FetchFailed;
+    return parseChatEntries(allocator, body.written());
 }
 
 fn parseChatEntries(allocator: std.mem.Allocator, body: []const u8) !Models {
@@ -955,21 +990,21 @@ fn writeAgentFile(allocator: std.mem.Allocator, io: std.Io, subdir: []const u8, 
 
 /// Write the agent's config files. opencode
 /// carries its config inline and writes nothing.
-fn writeConfigs(allocator: std.mem.Allocator, io: std.Io, kind: AgentKind, base_url: []const u8, model: []const u8, budget: Budget, entries: []const Entry) !void {
+fn writeConfigs(allocator: std.mem.Allocator, io: std.Io, kind: AgentKind, base_url: []const u8, api_key: []const u8, model: []const u8, budget: Budget, entries: []const Entry) !void {
     switch (kind) {
         .claude, .opencode => {},
         .dsh => {
-            const yml = try dshPatchYaml(allocator, base_url, model, "sushi", entries);
+            const yml = try dshPatchYaml(allocator, base_url, model, api_key, entries);
             defer allocator.free(yml);
             try writeAgentFile(allocator, io, "dsh", "patch.yml", yml);
         },
         .grok => {
-            const toml = try grokConfigToml(allocator, base_url, model, budget, entries);
+            const toml = try grokConfigToml(allocator, base_url, api_key, model, budget, entries);
             defer allocator.free(toml);
             try writeAgentFile(allocator, io, "grok", "config.toml", toml);
         },
         .pi => {
-            const json = try piModelsJson(allocator, base_url, entries);
+            const json = try piModelsJson(allocator, base_url, api_key, entries);
             defer allocator.free(json);
             try writeAgentFile(allocator, io, "pi", "models.json", json);
             const home = try io_util.requireHomeDir();
@@ -985,7 +1020,7 @@ fn writeConfigs(allocator: std.mem.Allocator, io: std.Io, kind: AgentKind, base_
             try writeAgentFile(allocator, io, "pi", "settings.json", settings);
         },
         .omp => {
-            const yml = try ompModelsYml(allocator, base_url, entries);
+            const yml = try ompModelsYml(allocator, base_url, api_key, entries);
             defer allocator.free(yml);
             try writeAgentFile(allocator, io, "omp", "models.yml", yml);
         },
@@ -999,15 +1034,15 @@ fn writeConfigs(allocator: std.mem.Allocator, io: std.Io, kind: AgentKind, base_
             try writeAgentFile(allocator, io, "codex", "config.toml", toml);
         },
         .hermes => {
-            const yaml = try hermesConfigYaml(allocator, base_url, model, entries);
+            const yaml = try hermesConfigYaml(allocator, base_url, api_key, model, entries);
             defer allocator.free(yaml);
             try writeAgentFile(allocator, io, "hermes", "config.yaml", yaml);
-            const env = try hermesEnvFile(allocator, base_url);
+            const env = try hermesEnvFile(allocator, base_url, api_key);
             defer allocator.free(env);
             try writeAgentFile(allocator, io, "hermes", ".env", env);
         },
         .zcode => {
-            const json = try zcodeConfigJson(allocator, base_url, model, entries);
+            const json = try zcodeConfigJson(allocator, base_url, api_key, model, entries);
             defer allocator.free(json);
             try writeAgentFile(allocator, io, "zcode", "provider_config.json", json);
         },
@@ -1076,25 +1111,25 @@ fn parseLaunchArgs(args: []const []const u8) !LaunchArgs {
 }
 
 const launch_usage = std.fmt.comptimePrint(
-        \\usage: sushi launch <agent> [options] [-- <extra agent args>]
-        \\
-        \\agents: {s}
-        \\
-        \\options:
-        \\  --model <id>   Serve this model (default: the server's default model)
-        \\  --url <base>   Server base URL (default: http://127.0.0.1:<port>)
-        \\  --port <n>     Server port for the default URL (default: 12345, or
-        \\                 `server.port` in ~/.sushi/model-settings.json)
-        \\  --think <word> OpenCode / agy: explicitly request a reasoning effort
-        \\                 (OpenCode: server-advertised word; agy: --effort <word>)
-        \\  --persist      OpenCode only: back up and merge into the user config
-        \\  --print        Write the config files and print the launch script
-        \\                 instead of running the agent
-        \\
-        \\Anything after `--` is passed to the agent, e.g.:
-        \\  sushi launch codex -- resume
-        \\
-    , .{AgentKind.names});
+    \\usage: sushi launch <agent> [options] [-- <extra agent args>]
+    \\
+    \\agents: {s}
+    \\
+    \\options:
+    \\  --model <id>   Serve this model (default: the server's default model)
+    \\  --url <base>   Server base URL (default: http://127.0.0.1:<port>)
+    \\  --port <n>     Server port for the default URL (default: 12345, or
+    \\                 `server.port` in ~/.sushi/model-settings.json)
+    \\  --think <word> OpenCode / agy: explicitly request a reasoning effort
+    \\                 (OpenCode: server-advertised word; agy: --effort <word>)
+    \\  --persist      OpenCode only: back up and merge into the user config
+    \\  --print        Write the config files and print the launch script
+    \\                 instead of running the agent
+    \\
+    \\Anything after `--` is passed to the agent, e.g.:
+    \\  sushi launch codex -- resume
+    \\
+, .{AgentKind.names});
 
 pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     const parsed = parseLaunchArgs(args) catch |err| {
@@ -1127,9 +1162,14 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
     // hot-loads it).
     var models: Models = undefined;
     var polls: usize = 0;
+    const api_key = launchKeyFromProcess();
     while (true) : (polls += 1) {
-        models = fetchChatEntries(allocator, io, base_url) catch |err| {
-            log.err("could not read {s}/v1/models: {s}\n", .{ base_url, @errorName(err) });
+        models = fetchChatEntries(allocator, io, base_url, api_key) catch |err| {
+            if (err == error.Unauthorized) {
+                log.err("{s}/v1/models refused the key (401): the server runs with --api-key; export SUSHI_API_KEY=<its key> and launch again\n", .{base_url});
+            } else {
+                log.err("could not read {s}/v1/models: {s}\n", .{ base_url, @errorName(err) });
+            }
             std.process.exit(1);
         };
         if (models.entries.len > 0) break;
@@ -1178,13 +1218,13 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         };
     }
 
-    writeConfigs(allocator, io, parsed.kind, base_url, chosen.id, chosen.budget, models.entries) catch |err| {
+    writeConfigs(allocator, io, parsed.kind, base_url, api_key, chosen.id, chosen.budget, models.entries) catch |err| {
         log.err("could not write the {s} config: {s}\n", .{ @tagName(parsed.kind), @errorName(err) });
         std.process.exit(1);
     };
 
     const oc_config: ?[]u8 = if (parsed.kind == .opencode)
-        opencodeJsonWithEffort(allocator, base_url, chosen.id, models.entries, parsed.think) catch |err| {
+        opencodeJsonWithEffort(allocator, base_url, api_key, chosen.id, models.entries, parsed.think) catch |err| {
             if (err != error.UnsupportedReasoningEffort) return err;
             var accepted: std.ArrayList(u8) = .empty;
             if (chosen.efforts) |words| {
@@ -1218,7 +1258,7 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         log.info("saved OpenCode settings in {s}\n", .{dir_path});
     }
 
-    const script = try scriptForWithThink(allocator, parsed.kind, base_url, chosen.id, chosen.budget, oc_config, parsed.think, parsed.extras);
+    const script = try scriptForWithThink(allocator, parsed.kind, base_url, api_key, chosen.id, chosen.budget, oc_config, parsed.think, parsed.extras);
     defer allocator.free(script);
 
     if (parsed.print_only) {
@@ -1268,7 +1308,7 @@ test "omp models.yml: static per-model entries, no discovery, pi-compat vocabula
         .{ .id = "m1", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true },
         .{ .id = "m2", .budget = .{ .context = 262144, .output = 65536 }, .vision = true, .loaded = false },
     };
-    const yml = try ompModelsYml(t.allocator, "http://127.0.0.1:12345", &entries);
+    const yml = try ompModelsYml(t.allocator, "http://127.0.0.1:12345", placeholder_key, &entries);
     defer t.allocator.free(yml);
     try t.expect(std.mem.indexOf(u8, yml, "discovery") == null);
     try t.expect(std.mem.indexOf(u8, yml, "baseUrl: \"http://127.0.0.1:12345/v1\"") != null);
@@ -1280,7 +1320,7 @@ test "omp models.yml: static per-model entries, no discovery, pi-compat vocabula
 
 test "omp models.yml: buffered tool calls have no provider progress deadline" {
     const entries = [_]Entry{.{ .id = "local", .budget = .{ .context = 131072, .output = 32768 }, .vision = false, .loaded = true }};
-    const yml = try ompModelsYml(t.allocator, "http://127.0.0.1:12345", &entries);
+    const yml = try ompModelsYml(t.allocator, "http://127.0.0.1:12345", placeholder_key, &entries);
     defer t.allocator.free(yml);
     try t.expect(std.mem.indexOf(u8, yml, "    compat:\n      streamIdleTimeoutMs: 0\n") != null);
     const script = try scriptFor(t.allocator, .omp, "http://127.0.0.1:12345", "local", entries[0].budget, null, &.{});
@@ -1315,9 +1355,9 @@ test "pi models.json and opencode config parse as JSON and stay single-quote-fre
         .{ .id = "m1", .budget = .{ .context = 4096, .output = 1024 }, .vision = true, .loaded = true },
         .{ .id = "m2", .budget = .{ .context = 8192, .output = 2048 }, .vision = false, .loaded = false },
     };
-    const pi_json = try piModelsJson(t.allocator, "http://127.0.0.1:12345", &entries);
+    const pi_json = try piModelsJson(t.allocator, "http://127.0.0.1:12345", placeholder_key, &entries);
     defer t.allocator.free(pi_json);
-    const oc_json = try opencodeJson(t.allocator, "http://127.0.0.1:12345", "m1", &entries);
+    const oc_json = try opencodeJson(t.allocator, "http://127.0.0.1:12345", placeholder_key, "m1", &entries);
     defer t.allocator.free(oc_json);
     for ([_][]const u8{ pi_json, oc_json }) |json| {
         const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
@@ -1345,7 +1385,6 @@ test "piEffortFor: every pi level lands on a word the model accepts" {
 }
 
 test "pi models.json sends each thinking level as reasoning_effort the model accepts" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2" });
     // thinkingFormat "qwen" made pi send only enable_thinking, so low/medium never reached the server.
     const entries = [_]Entry{
@@ -1353,7 +1392,7 @@ test "pi models.json sends each thinking level as reasoning_effort the model acc
         .{ .id = "mimo", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true, .efforts = &fx.mimo_efforts },
         .{ .id = "old", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true },
     };
-    const json = try piModelsJson(t.allocator, "http://127.0.0.1:12345", &entries);
+    const json = try piModelsJson(t.allocator, "http://127.0.0.1:12345", placeholder_key, &entries);
     defer t.allocator.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
     defer parsed.deinit();
@@ -1372,7 +1411,6 @@ test "pi models.json sends each thinking level as reasoning_effort the model acc
 }
 
 test "omp models.yml: off rides enable_thinking, every other level an accepted reasoning_effort" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2" });
     // The shape verified against omp 18.3.0: the qwen dialect sends off as enable_thinking false,
     // `whenThinking` switches a thinking request to reasoning_effort, remapped per model.
@@ -1381,7 +1419,7 @@ test "omp models.yml: off rides enable_thinking, every other level an accepted r
         .{ .id = "mimo", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true, .efforts = &fx.mimo_efforts },
         .{ .id = "old", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true },
     };
-    const yml = try ompModelsYml(t.allocator, "http://127.0.0.1:12345", &entries);
+    const yml = try ompModelsYml(t.allocator, "http://127.0.0.1:12345", placeholder_key, &entries);
     defer t.allocator.free(yml);
     try t.expect(std.mem.indexOf(u8, yml, "      qwenTemplateReasoningEffort: false\n      whenThinking:\n        thinkingFormat: openai\n") != null);
     const qwen_block = "      - id: \"qwen\"\n        name: \"qwen (sushi)\"\n        reasoning: true\n        thinking:\n" ++
@@ -1454,7 +1492,7 @@ test "H-04: opencode config escapes special characters in reasoning_efforts" {
     const entries = [_]Entry{
         .{ .id = "m1", .budget = budgetForContext(24576), .vision = false, .loaded = true, .efforts = &efforts },
     };
-    const json = try opencodeJson(t.allocator, "http://127.0.0.1:12345", "m1", &entries);
+    const json = try opencodeJson(t.allocator, "http://127.0.0.1:12345", placeholder_key, "m1", &entries);
     defer t.allocator.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
     defer parsed.deinit();
@@ -1473,7 +1511,7 @@ test "opencode config: limit.output is the compaction reserve" {
     const entries = [_]Entry{
         .{ .id = "m1", .budget = budgetForContext(24576), .vision = false, .loaded = true },
     };
-    const v1 = try opencodeJson(t.allocator, "http://127.0.0.1:12345", "m1", &entries);
+    const v1 = try opencodeJson(t.allocator, "http://127.0.0.1:12345", placeholder_key, "m1", &entries);
     defer t.allocator.free(v1);
     const p1 = try std.json.parseFromSlice(std.json.Value, t.allocator, v1, .{});
     defer p1.deinit();
@@ -1556,7 +1594,7 @@ test "zcode config escapes arbitrary model ids and declares server budgets and w
         .{ .id = "org/model\"quoted", .budget = .{ .context = 98304, .output = 49152 }, .vision = true, .loaded = false },
         .{ .id = "glm-native", .budget = FALLBACK_BUDGET, .vision = false, .loaded = true },
     };
-    const json = try zcodeConfigJson(t.allocator, "http://127.0.0.1:12345", entries[0].id, &entries);
+    const json = try zcodeConfigJson(t.allocator, "http://127.0.0.1:12345", placeholder_key, entries[0].id, &entries);
     defer t.allocator.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
     defer parsed.deinit();
@@ -1574,10 +1612,9 @@ test "zcode config escapes arbitrary model ids and declares server budgets and w
 }
 
 test "zcode starts MiMo thinking, its own default" {
-
     try test_note.needArchs(&.{"mimo2"});
     const entries = [_]Entry{.{ .id = "mimo", .budget = FALLBACK_BUDGET, .vision = false, .loaded = true, .efforts = &fx.mimo_efforts }};
-    const json = try zcodeConfigJson(t.allocator, "http://localhost:12345", entries[0].id, &entries);
+    const json = try zcodeConfigJson(t.allocator, "http://localhost:12345", placeholder_key, entries[0].id, &entries);
     defer t.allocator.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
     defer parsed.deinit();
@@ -1586,7 +1623,7 @@ test "zcode starts MiMo thinking, its own default" {
 
 test "zcode exposes only a model's advertised reasoning efforts" {
     const entries = [_]Entry{.{ .id = "arbitrary-native", .budget = FALLBACK_BUDGET, .vision = false, .loaded = true, .efforts = &.{ "off", "max" } }};
-    const json = try zcodeConfigJson(t.allocator, "http://localhost:12345", entries[0].id, &entries);
+    const json = try zcodeConfigJson(t.allocator, "http://localhost:12345", placeholder_key, entries[0].id, &entries);
     defer t.allocator.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
     defer parsed.deinit();
@@ -1599,10 +1636,9 @@ test "zcode exposes only a model's advertised reasoning efforts" {
 }
 
 test "opencode config for GLM: tool calls on, reasoning_content round-trips, variants are only the words GLM accepts" {
-
     try test_note.needArchs(&.{"glm5"});
     const entries = [_]Entry{fx.glmEntry()};
-    const json = try opencodeJson(t.allocator, "http://127.0.0.1:12345", entries[0].id, &entries);
+    const json = try opencodeJson(t.allocator, "http://127.0.0.1:12345", placeholder_key, entries[0].id, &entries);
     defer t.allocator.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
     defer parsed.deinit();
@@ -1624,11 +1660,11 @@ test "opencode config for GLM: tool calls on, reasoning_content round-trips, var
 
 test "opencode config: a row without efforts is not declared a reasoning model, on/off make no variants" {
     const plain = [_]Entry{.{ .id = "old", .budget = budgetForContext(65536), .vision = false, .loaded = true }};
-    const a = try opencodeJson(t.allocator, "http://x:1", "old", &plain);
+    const a = try opencodeJson(t.allocator, "http://x:1", placeholder_key, "old", &plain);
     defer t.allocator.free(a);
     try t.expect(std.mem.indexOf(u8, a, "\"reasoning\"") == null);
     const mimo = [_]Entry{.{ .id = "mimo", .budget = budgetForContext(65536), .vision = false, .loaded = true, .efforts = &fx.mimo_efforts }};
-    const b = try opencodeJson(t.allocator, "http://x:1", "mimo", &mimo);
+    const b = try opencodeJson(t.allocator, "http://x:1", placeholder_key, "mimo", &mimo);
     defer t.allocator.free(b);
     try t.expect(std.mem.indexOf(u8, b, "\"reasoning\": true") != null);
     try t.expect(std.mem.indexOf(u8, b, "variants") == null);
@@ -1735,10 +1771,9 @@ test "grok compaction threshold leaves the compaction reserve free" {
 }
 
 test "grok config.toml for GLM: chat completions at the server, advertised budgets, only accepted efforts" {
-
     try test_note.needArchs(&.{"glm5"});
     const entries = [_]Entry{fx.glmEntry()};
-    const toml = try grokConfigToml(t.allocator, "http://127.0.0.1:12345", entries[0].id, entries[0].budget, &entries);
+    const toml = try grokConfigToml(t.allocator, "http://127.0.0.1:12345", placeholder_key, entries[0].id, entries[0].budget, &entries);
     defer t.allocator.free(toml);
     for ([_][]const u8{
         "[models]\ndefault = \"GLM-5.3-Flash-Sushi-2.5bpw\"\n",
@@ -1763,7 +1798,7 @@ test "grok config.toml escapes ids, lists every row, and leaves effort off for a
         .{ .id = "org/m\"q", .budget = FALLBACK_BUDGET, .vision = false, .loaded = true },
         .{ .id = "second", .budget = budgetForContext(65536), .vision = false, .loaded = false, .efforts = &.{ "low", "xhigh" } },
     };
-    const toml = try grokConfigToml(t.allocator, "http://h:1", entries[0].id, entries[0].budget, &entries);
+    const toml = try grokConfigToml(t.allocator, "http://h:1", placeholder_key, entries[0].id, entries[0].budget, &entries);
     defer t.allocator.free(toml);
     try t.expect(std.mem.indexOf(u8, toml, "[model.\"org/m\\\"q\"]\n") != null);
     const second = std.mem.indexOf(u8, toml, "[model.\"second\"]").?;
@@ -1826,14 +1861,14 @@ test "script: the opencode config is single-quote escaped as one env value" {
 test "config writers escape ids and urls so hostile ones stay data" {
     const id = "a\"b\\c'd";
     const entries = [_]Entry{.{ .id = id, .budget = FALLBACK_BUDGET, .vision = false, .loaded = true }};
-    const oc = try opencodeJson(t.allocator, "http://h\"x:1", id, &entries);
+    const oc = try opencodeJson(t.allocator, "http://h\"x:1", placeholder_key, id, &entries);
     defer t.allocator.free(oc);
     const oc_parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, oc, .{});
     defer oc_parsed.deinit();
     try t.expectEqualStrings("sushi/" ++ id, oc_parsed.value.object.get("model").?.string);
     try t.expect(oc_parsed.value.object.get("provider").?.object.get("sushi").?.object.get("models").?.object.get(id) != null);
 
-    const pi = try piModelsJson(t.allocator, "http://h\"x:1", &entries);
+    const pi = try piModelsJson(t.allocator, "http://h\"x:1", placeholder_key, &entries);
     defer t.allocator.free(pi);
     const pi_parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, pi, .{});
     defer pi_parsed.deinit();
@@ -1844,25 +1879,24 @@ test "config writers escape ids and urls so hostile ones stay data" {
     defer t.allocator.free(codex);
     try t.expect(std.mem.indexOf(u8, codex, "\nmodel = \"a\\\"b\\\\c'd\"\n") != null);
 
-    const omp = try ompModelsYml(t.allocator, "http://h:1", &entries);
+    const omp = try ompModelsYml(t.allocator, "http://h:1", placeholder_key, &entries);
     defer t.allocator.free(omp);
     try t.expect(std.mem.indexOf(u8, omp, "      - id: \"a\\\"b\\\\c'd\"\n") != null);
 
-    const hermes = try hermesConfigYaml(t.allocator, "http://h:1", id, &entries);
+    const hermes = try hermesConfigYaml(t.allocator, "http://h:1", placeholder_key, id, &entries);
     defer t.allocator.free(hermes);
     try t.expect(std.mem.indexOf(u8, hermes, "  default: \"a\\\"b\\\\c'd\"\n") != null);
     try t.expect(std.mem.indexOf(u8, hermes, "      \"a\\\"b\\\\c'd\":\n") != null);
 }
 
 test "opencode --think applies only to selected model and uses SDK spelling" {
-
     try test_note.needArchs(&.{"qwen4"});
     const entries = [_]Entry{
         .{ .id = "qwen", .budget = FALLBACK_BUDGET, .vision = false, .loaded = true, .efforts = &fx.qwen4_efforts },
         .{ .id = "glm", .budget = FALLBACK_BUDGET, .vision = false, .loaded = false, .efforts = &fx.glm5_efforts },
     };
     for ([_][]const u8{ "off", "low", "medium", "xhigh" }) |effort| {
-        const text = try opencodeJsonWithEffort(t.allocator, "http://localhost:12345", "qwen", &entries, effort);
+        const text = try opencodeJsonWithEffort(t.allocator, "http://localhost:12345", placeholder_key, "qwen", &entries, effort);
         defer t.allocator.free(text);
         const json = try std.json.parseFromSlice(std.json.Value, t.allocator, text, .{});
         defer json.deinit();
@@ -1872,12 +1906,12 @@ test "opencode --think applies only to selected model and uses SDK spelling" {
         try t.expect(options.get("reasoning_effort") == null);
         try t.expect(models.get("glm").?.object.get("options") == null);
     }
-    try t.expectError(error.UnsupportedReasoningEffort, opencodeJsonWithEffort(t.allocator, "http://localhost:12345", "qwen", &entries, "high"));
+    try t.expectError(error.UnsupportedReasoningEffort, opencodeJsonWithEffort(t.allocator, "http://localhost:12345", placeholder_key, "qwen", &entries, "high"));
 }
 
 test "opencode --think rejects unadvertised or absent reasoning support" {
     const plain = [_]Entry{.{ .id = "plain", .budget = FALLBACK_BUDGET, .vision = false, .loaded = true }};
-    try t.expectError(error.UnsupportedReasoningEffort, opencodeJsonWithEffort(t.allocator, "http://localhost:12345", "plain", &plain, "xhigh"));
+    try t.expectError(error.UnsupportedReasoningEffort, opencodeJsonWithEffort(t.allocator, "http://localhost:12345", placeholder_key, "plain", &plain, "xhigh"));
     const parsed = try parseLaunchArgs(&.{ "opencode", "--think", "xhigh", "--", "run", "hello" });
     try t.expectEqualStrings("xhigh", parsed.think.?);
     try t.expectEqualStrings("run", parsed.extras[0]);
@@ -2037,6 +2071,7 @@ test "agy script: exports GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL without /v1,
         t.allocator,
         .agy,
         "http://127.0.0.1:12345",
+        "k3y",
         "org/local-flash",
         FALLBACK_BUDGET,
         null,
@@ -2044,7 +2079,7 @@ test "agy script: exports GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL without /v1,
         &.{ "--output-format", "json" },
     );
     defer t.allocator.free(script);
-    try t.expect(std.mem.indexOf(u8, script, "export GEMINI_API_KEY=\"${SUSHI_API_KEY:-sushi}\"\n") != null);
+    try t.expect(std.mem.indexOf(u8, script, "export GEMINI_API_KEY='k3y'\n") != null);
     try t.expect(std.mem.indexOf(u8, script, "export GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:12345'\n") != null);
     try t.expect(std.mem.indexOf(u8, script, "/v1") == null);
     try t.expect(std.mem.indexOf(u8, script, "command -v agy") != null);
@@ -2055,6 +2090,7 @@ test "agy script: exports GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL without /v1,
     const plain = try scriptFor(t.allocator, .agy, "http://127.0.0.1:8080", "bad'$(id)", FALLBACK_BUDGET, null, &.{});
     defer t.allocator.free(plain);
     try t.expect(std.mem.indexOf(u8, plain, "--effort") == null);
+    try t.expect(std.mem.indexOf(u8, plain, "export GEMINI_API_KEY='sushi'\n") != null);
     try t.expect(std.mem.indexOf(u8, plain, "--model 'bad'\\''$(id)'\n") != null);
 }
 
@@ -2096,8 +2132,131 @@ test "R3A-03: grokCompactPercent clamps small ctx below compactionReserve and av
         .vision = false,
         .loaded = true,
     }};
-    const toml = try grokConfigToml(a, "http://127.0.0.1:8080/v1", "tiny-ctx", budgetForContext(512), &entries);
+    const toml = try grokConfigToml(a, "http://127.0.0.1:8080/v1", placeholder_key, "tiny-ctx", budgetForContext(512), &entries);
     defer a.free(toml);
     try t.expect(std.mem.indexOf(u8, toml, "auto_compact_threshold_percent = 50") != null);
     try t.expect(std.mem.indexOf(u8, toml, "tiny-ctx") != null);
+}
+
+test "launch key: explicit, then server key, then SUSHI_API_KEY, then the placeholder" {
+    try t.expectEqualStrings("e", resolveLaunchKey("e", "s", "v"));
+    try t.expectEqualStrings("s", resolveLaunchKey(null, "s", "v"));
+    try t.expectEqualStrings("s", resolveLaunchKey("", "s", "v"));
+    try t.expectEqualStrings("v", resolveLaunchKey(null, null, "v"));
+    try t.expectEqualStrings(placeholder_key, resolveLaunchKey(null, null, null));
+    try t.expectEqualStrings(placeholder_key, resolveLaunchKey(null, "", ""));
+}
+
+test "launch key: a SUSHI_API_KEY reaches every agent's config and script" {
+    const a = t.allocator;
+    const key = resolveLaunchKey(null, null, "env-k\"ey");
+    const entries = [_]Entry{.{ .id = "m1", .budget = .{ .context = 131072, .output = 32768 }, .vision = false, .loaded = true }};
+    const base = "http://127.0.0.1:12345";
+
+    const claude = try scriptForWithThink(a, .claude, base, key, "m1", entries[0].budget, null, null, &.{});
+    defer a.free(claude);
+    try t.expect(std.mem.indexOf(u8, claude, "export ANTHROPIC_AUTH_TOKEN='env-k\"ey'\n") != null);
+
+    const grok = try grokConfigToml(a, base, key, "m1", entries[0].budget, &entries);
+    defer a.free(grok);
+    try t.expect(std.mem.indexOf(u8, grok, "api_key = \"env-k\\\"ey\"\n") != null);
+
+    const oc = try opencodeJson(a, base, key, "m1", &entries);
+    defer a.free(oc);
+    var oc_doc = try std.json.parseFromSlice(std.json.Value, a, oc, .{});
+    defer oc_doc.deinit();
+    try t.expectEqualStrings("env-k\"ey", oc_doc.value.object.get("provider").?.object.get("sushi").?.object.get("options").?.object.get("apiKey").?.string);
+
+    const pi = try piModelsJson(a, base, key, &entries);
+    defer a.free(pi);
+    var pi_doc = try std.json.parseFromSlice(std.json.Value, a, pi, .{});
+    defer pi_doc.deinit();
+    try t.expectEqualStrings("env-k\"ey", pi_doc.value.object.get("providers").?.object.get("sushi").?.object.get("apiKey").?.string);
+
+    const dsh = try dshPatchYaml(a, base, "m1", key, &entries);
+    defer a.free(dsh);
+    try t.expect(std.mem.indexOf(u8, dsh, "Authorization: \"Bearer env-k\\\"ey\"\n") != null);
+
+    const agy = try scriptForWithThink(a, .agy, base, key, "m1", entries[0].budget, null, null, &.{});
+    defer a.free(agy);
+    try t.expect(std.mem.indexOf(u8, agy, "export GEMINI_API_KEY='env-k\"ey'\n") != null);
+
+    const omp = try ompModelsYml(a, base, key, &entries);
+    defer a.free(omp);
+    try t.expect(std.mem.indexOf(u8, omp, "apiKey: \"env-k\\\"ey\"\n") != null);
+
+    const hermes = try hermesConfigYaml(a, base, key, "m1", &entries);
+    defer a.free(hermes);
+    try t.expect(std.mem.indexOf(u8, hermes, "  api_key: \"env-k\\\"ey\"\n") != null);
+
+    const hermes_env = try hermesEnvFile(a, base, key);
+    defer a.free(hermes_env);
+    try t.expect(std.mem.indexOf(u8, hermes_env, "OPENAI_API_KEY=\"env-k\\\"ey\"\n") != null);
+
+    const zcode = try zcodeConfigJson(a, base, key, "m1", &entries);
+    defer a.free(zcode);
+    try t.expect(std.mem.indexOf(u8, zcode, "\"apiKey\":\"env-k\\\"ey\"") != null);
+}
+
+test "launch: fetchChatEntries sends Authorization Bearer key and surfaces 401 as error.Unauthorized" {
+    const a = t.allocator;
+    const io = t.io;
+    const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    if (fd < 0) return error.SocketFailed;
+    defer _ = std.c.close(fd);
+    var addr: std.c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    var len: std.c.socklen_t = @sizeOf(@TypeOf(addr));
+    if (std.c.bind(fd, @ptrCast(&addr), len) != 0) return error.BindFailed;
+    if (std.c.listen(fd, 4) != 0) return error.ListenFailed;
+    if (std.c.getsockname(fd, @ptrCast(&addr), &len) != 0) return error.SocknameFailed;
+    const port = std.mem.bigToNative(u16, addr.port);
+
+    const Handler = struct {
+        fd: c_int,
+        fn run(self: *@This()) void {
+            var n_handled: usize = 0;
+            while (n_handled < 2) : (n_handled += 1) {
+                const c = std.c.accept(self.fd, null, null);
+                if (c < 0) return;
+                defer _ = std.c.close(c);
+                var buf: [4096]u8 = undefined;
+                var total: usize = 0;
+                while (total < buf.len) {
+                    const r = std.c.read(c, buf[total..].ptr, buf.len - total);
+                    if (r <= 0) break;
+                    total += @intCast(r);
+                    if (std.mem.indexOf(u8, buf[0..total], "\r\n\r\n") != null) break;
+                }
+                const ok_body = "{\"data\":[{\"id\":\"m1\",\"loaded\":true,\"context_length\":8192}]}";
+                const err_body = "{\"error\":\"missing api key\"}";
+                const ok = std.mem.indexOf(u8, buf[0..total], "Bearer secret-launch-key") != null;
+                const resp = if (ok)
+                    std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ ok_body.len, ok_body })
+                else
+                    std.fmt.comptimePrint("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ err_body.len, err_body });
+                var off: usize = 0;
+                while (off < resp.len) {
+                    const w = std.c.write(c, resp[off..].ptr, resp.len - off);
+                    if (w <= 0) break;
+                    off += @intCast(w);
+                }
+            }
+        }
+    };
+    var handler: Handler = .{ .fd = fd };
+    const th = try std.Thread.spawn(.{}, Handler.run, .{&handler});
+    defer th.join();
+    errdefer _ = std.c.shutdown(fd, std.c.SHUT.RDWR);
+
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(base_url);
+
+    // Matching key succeeds and parses /v1/models.
+    var models = try fetchChatEntries(a, io, base_url, "secret-launch-key");
+    defer models.deinit();
+    try t.expectEqual(@as(usize, 1), models.entries.len);
+    try t.expectEqualStrings("m1", models.entries[0].id);
+
+    // Wrong key returns error.Unauthorized so cmdLaunch tells the user to export SUSHI_API_KEY.
+    try t.expectError(error.Unauthorized, fetchChatEntries(a, io, base_url, placeholder_key));
 }
