@@ -22,6 +22,32 @@ pub const cdRefPass = loop_spec.cdRefPass;
 pub const cdApplies = loop_spec.cdApplies;
 pub const cdReference = loop_spec.cdReference;
 
+const dsv41_loop_files = [_]loop_spec.CatalogFile{
+    .{ .remote_path = "loop.json", .local_path = "loop.json" },
+    .{ .remote_path = "entry.safetensors", .local_path = "entry.safetensors" },
+    .{ .remote_path = "core/adapter.safetensors", .local_path = "core/adapter.safetensors" },
+    .{ .remote_path = "core/adapter_config.json", .local_path = "core/adapter_config.json" },
+    .{ .remote_path = "coda/adapter.safetensors", .local_path = "coda/adapter.safetensors" },
+    .{ .remote_path = "coda/adapter_config.json", .local_path = "coda/adapter_config.json" },
+};
+
+/// Official `sliderforthewin` Hugging Face loop adapter for DeepSeek-V4.1-Flash.
+pub const catalog_entries = [_]loop_spec.CatalogEntry{
+    .{
+        .model_types = &.{"deepseek_v41"},
+        .num_hidden_layers = 40,
+        .hidden_size = 5120,
+        .repo = "sliderforthewin/Looped-DeepSeek-V4.1-Flash",
+        .approx_bytes = 125_976_981,
+        .format = .split_bundle,
+        .manifest_format = format,
+        .manifest_remote_path = "loop.json",
+        .version = "v41-000060",
+        .fingerprint = "11c3b8b53a8fe9d2ae7c76bb38d1c21a2b07aa53710dc59c7fee615603646bca".*,
+        .files = &dsv41_loop_files,
+    },
+};
+
 const max_json_bytes = 1 << 20;
 const max_entry_bytes = 1 << 30;
 
@@ -895,4 +921,35 @@ test "R2L-08: dsv41_loop parseMeta rejects lora_scale overflowing f32 to +inf or
         \\"adapters":{},"entry_rank":4,"hidden":8,"hc_mult":4}
     ;
     try testing.expectError(error.LoopScale, parseMeta(a, json_zero));
+}
+
+test "dsv41 loop: .sushi-loop-meta.json sidecar does not interfere with load" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const f = try fakeLoop(a, .{ 6, 8 }, 3, 4, 8, 2, 0.5, "");
+    defer f.deinit(a);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop.json", .data = f.json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "entry.safetensors", .data = f.entry });
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const loop_dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    var sha_raw: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(f.entry, &sha_raw, .{});
+    const sha_hex = std.fmt.bytesToHex(sha_raw, .lower);
+    try loop_spec.writeLoopMeta(a, io, loop_dir, catalog_entries[0].repo, "cafebabe5678", &sha_hex, "v41-000060", 1_700_000_000);
+
+    const geom: lora.Geometry = .{
+        .dim = 8,
+        .q_lora = 4,
+        .o_in = 4,
+        .layers = 10,
+    };
+    var loaded = try load(a, io, loop_dir, geom);
+    defer loaded.deinit();
+    try testing.expectEqual(@as(u32, 3), loaded.meta.passes);
+    try testing.expectEqual(@as(u32, 8), loaded.meta.dim);
 }

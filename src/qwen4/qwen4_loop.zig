@@ -28,6 +28,46 @@ pub const cdRefPass = loop_spec.cdRefPass;
 pub const cdApplies = loop_spec.cdApplies;
 pub const cdReference = loop_spec.cdReference;
 
+const qwen4_moe_loop_files = [_]loop_spec.CatalogFile{
+    .{ .remote_path = "loop/loop_adapter_mlx.json", .local_path = "loop_adapter_mlx.json" },
+    .{ .remote_path = "loop/loop_adapter_mlx.safetensors", .local_path = "loop_adapter_mlx.safetensors" },
+};
+
+const qwen4_exp_loop_files = [_]loop_spec.CatalogFile{
+    .{ .remote_path = "mlx/default_t3/loop_adapter_mlx.json", .local_path = "loop_adapter_mlx.json" },
+    .{ .remote_path = "mlx/default_t3/loop_adapter_mlx.safetensors", .local_path = "loop_adapter_mlx.safetensors" },
+};
+
+/// Official `sliderforthewin` Hugging Face loop adapters for Qwen4 architectures.
+pub const catalog_entries = [_]loop_spec.CatalogEntry{
+    .{
+        .model_types = &.{ "qwen4_moe", "qwen4_moe_text" },
+        .num_hidden_layers = 40,
+        .hidden_size = 2048,
+        .repo = "sliderforthewin/Looped-Qwen4-35B-A3B",
+        .approx_bytes = 23_924_759,
+        .format = .single_bundle,
+        .manifest_format = format,
+        .manifest_remote_path = "loop/loop_adapter_mlx.json",
+        .version = "v1.0-t3",
+        .fingerprint = "c589e2b94a15703f52f79410dc7d0029502c104d46b4e9c2e6e691ca350ac8fc".*,
+        .files = &qwen4_moe_loop_files,
+    },
+    .{
+        .model_types = &.{ "qwen4_exp", "qwen4_exp_text" },
+        .num_hidden_layers = 48,
+        .hidden_size = 2560,
+        .repo = "sliderforthewin/Looped-Qwen3.8-Flash-Next",
+        .approx_bytes = 157_095_622,
+        .format = .single_bundle,
+        .manifest_format = format,
+        .manifest_remote_path = "mlx/default_t3/loop_adapter_mlx.json",
+        .version = "v3-t3",
+        .fingerprint = "532f0c43fb2f36fd46c438f1177ed5375b68ac37bd04c2e826973ebc03b5f445".*,
+        .files = &qwen4_exp_loop_files,
+    },
+};
+
 pub const max_mixer_layers: usize = 128;
 const max_json_bytes: usize = 1 << 20;
 const max_weights_bytes: usize = 2 * 1024 * 1024 * 1024; // 2 GiB safety ceiling
@@ -2005,4 +2045,52 @@ test "qwen4_loop: v4 delta_rms_match manifest, digest separation, *_tanh vs sush
             try testing.expectError(c.expected, parseLoaded(testing.allocator, mt_bad, st, q4_moe_geom));
         }
     }
+}
+
+test "qwen4 loop: .sushi-loop-meta.json sidecar does not interfere with readMetaFromDir, estimateResidentBytesFromDir, or load" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const geom: Geometry = .{
+        .layers = 40,
+        .hidden_size = 16,
+        .hc_count = 4,
+        .full_attention_interval = 4,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .attn_output_gate = true,
+        .linear_num_key_heads = 16,
+        .linear_key_head_dim = 128,
+        .linear_num_value_heads = 32,
+        .linear_value_head_dim = 128,
+        .num_experts = 256,
+        .shared_expert_intermediate_size = 512,
+    };
+    const mixers = [_]u32{};
+    const b = try makeV4ZeroLoraBundle(a, geom, 3, 12, 28, &mixers, true, false, true, true, false, null);
+    defer a.free(b.json);
+    defer a.free(b.st);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = manifest_filename, .data = b.json });
+    try tmp.dir.writeFile(io, .{ .sub_path = weights_filename, .data = b.st });
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const loop_dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    var sha_raw: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(b.st, &sha_raw, .{});
+    const sha_hex = std.fmt.bytesToHex(sha_raw, .lower);
+    try loop_spec.writeLoopMeta(a, io, loop_dir, catalog_entries[0].repo, "deadbeef1234", &sha_hex, "v1.0-t3", 1_700_000_000);
+
+    const mt = try readMetaFromDir(a, io, loop_dir);
+    try testing.expectEqual(@as(u32, 3), mt.num_passes);
+    try testing.expectEqual(@as(u32, @intCast(geom.hidden_size)), mt.hidden_size);
+
+    const est = try estimateResidentBytesFromDir(a, io, loop_dir);
+    var loaded = try load(a, io, loop_dir, geom);
+    defer loaded.deinit();
+    try testing.expectEqual(@as(u32, 3), loaded.meta.num_passes);
+    try testing.expectEqual(loaded.residentBytes(), est);
 }

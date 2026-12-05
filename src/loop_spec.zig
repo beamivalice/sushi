@@ -485,11 +485,21 @@ fn verifySafetensorsSha256(allocator: std.mem.Allocator, io: std.Io, dir: std.Io
     if (!std.mem.eql(u8, &got, &expected)) return error.ChecksumMismatch;
 }
 
-fn verifySplitLoraDir(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, sub_name: []const u8) VerifyError!void {
+fn verifySplitLoraDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: std.Io.Dir,
+    sub_name: []const u8,
+    manifest_adapter_val: std.json.Value,
+) VerifyError!void {
+    if (manifest_adapter_val != .object) return error.InvalidManifest;
+    const manifest_sha = parseHexSha256(manifest_adapter_val.object.get("adapter_sha256")) orelse return error.InvalidManifest;
+
     var sub = root.openDir(io, sub_name, .{}) catch return error.MissingFile;
     defer sub.close(io);
     const raw = sub.readFileAlloc(io, "adapter_config.json", allocator, .limited(max_verify_json_bytes)) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
+        error.StreamTooLong => error.InvalidManifest,
         else => error.MissingFile,
     };
     defer allocator.free(raw);
@@ -500,12 +510,14 @@ fn verifySplitLoraDir(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidManifest;
     const expected = parseHexSha256(parsed.value.object.get("adapter_sha256")) orelse return error.InvalidManifest;
+    if (!std.mem.eql(u8, &manifest_sha, &expected)) return error.ChecksumMismatch;
     try verifySafetensorsSha256(allocator, io, sub, "adapter.safetensors", expected);
 }
 
 /// Validates every downloaded file in `staged_dir` against `entry`'s expected format, model geometry,
-/// safetensors framing, and manifest SHA-256 digests (`sha256` for Qwen4; `entry_sha256` + `adapter_sha256`
-/// for DeepSeek-V4.1) before the staging directory is atomically renamed to `<model_dir>/loop`.
+/// safetensors framing, and manifest SHA-256 digests (`sha256` for single-bundle; `entry_sha256` +
+/// cross-checked `adapter_sha256` for split-bundle) before the staging directory is atomically renamed
+/// to `<model_dir>/loop`.
 pub fn verifyStagedDir(allocator: std.mem.Allocator, io: std.Io, staged_dir: []const u8, entry: *const CatalogEntry) VerifyError!void {
     if (staged_dir.len == 0 or !std.fs.path.isAbsolute(staged_dir)) return error.MissingFile;
     var dir = std.Io.Dir.openDirAbsolute(io, staged_dir, .{}) catch return error.MissingFile;
@@ -520,6 +532,7 @@ pub fn verifyStagedDir(allocator: std.mem.Allocator, io: std.Io, staged_dir: []c
         .single_bundle => {
             const raw = dir.readFileAlloc(io, "loop_adapter_mlx.json", allocator, .limited(max_verify_json_bytes)) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
+                error.StreamTooLong => error.InvalidManifest,
                 else => error.MissingFile,
             };
             defer allocator.free(raw);
@@ -544,6 +557,7 @@ pub fn verifyStagedDir(allocator: std.mem.Allocator, io: std.Io, staged_dir: []c
         .split_bundle => {
             const raw = dir.readFileAlloc(io, "loop.json", allocator, .limited(max_verify_json_bytes)) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
+                error.StreamTooLong => error.InvalidManifest,
                 else => error.MissingFile,
             };
             defer allocator.free(raw);
@@ -568,8 +582,26 @@ pub fn verifyStagedDir(allocator: std.mem.Allocator, io: std.Io, staged_dir: []c
             const adapters = o.get("adapters") orelse return error.InvalidManifest;
             if (adapters != .object) return error.InvalidManifest;
             try verifySafetensorsSha256(allocator, io, dir, "entry.safetensors", entry_sha);
-            if (adapters.object.contains("core")) try verifySplitLoraDir(allocator, io, dir, "core");
-            if (adapters.object.contains("coda")) try verifySplitLoraDir(allocator, io, dir, "coda");
+
+            // Require every downloaded split LoRA weight file in `entry.files` to be declared in `loop.json`
+            // and cross-checked against both `loop.json` and `<sub_name>/adapter_config.json`.
+            const suffix = "/adapter.safetensors";
+            var verified_any_file = false;
+            for (entry.files) |f| {
+                if (!std.mem.endsWith(u8, f.local_path, suffix)) continue;
+                const sub_name = f.local_path[0 .. f.local_path.len - suffix.len];
+                if (!safeRelativePath(sub_name)) return error.InvalidManifest;
+                const sub_meta = adapters.object.get(sub_name) orelse return error.InvalidManifest;
+                try verifySplitLoraDir(allocator, io, dir, sub_name, sub_meta);
+                verified_any_file = true;
+            }
+            if (!verified_any_file) {
+                for ([_][]const u8{ "core", "coda" }) |sub_name| {
+                    if (adapters.object.get(sub_name)) |sub_meta| {
+                        try verifySplitLoraDir(allocator, io, dir, sub_name, sub_meta);
+                    }
+                }
+            }
         },
     }
 }
@@ -1121,7 +1153,7 @@ test "loop spec: official catalog matches exact arch + layer + hidden geometry a
     }
     if (catalogEntryFor("deepseek_v41", 40, 5120)) |dsv41| {
         try testing.expectEqualStrings("sliderforthewin/Looped-DeepSeek-V4.1-Flash", dsv41.repo);
-        try testing.expectEqual(@as(u64, 125_976_976), dsv41.approx_bytes);
+        try testing.expectEqual(@as(u64, 125_976_981), dsv41.approx_bytes);
         try testing.expectEqual(@as(usize, 6), dsv41.files.len);
         const computed = splitBundleFingerprint(
             "43b2cfce02f110b6c94ccb67b1bae4610973c45cc4c176c4ae0c6c627c8df251",
@@ -1242,7 +1274,7 @@ test "loop spec: verifyStagedDir validates deepseek_v41 entry_sha256 and core/co
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/core/adapter.safetensors", .data = core_st });
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/coda/adapter.safetensors", .data = coda_st });
 
-    const loop_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{\"core\":{{}},\"coda\":{{}}}}}}", .{&entry_sha});
+    const loop_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{\"core\":{{\"adapter_sha256\":\"{s}\"}},\"coda\":{{\"adapter_sha256\":\"{s}\"}}}}}}", .{ &entry_sha, &core_sha, &coda_sha });
     defer a.free(loop_json);
     const core_cfg = try std.fmt.allocPrint(a, "{{\"adapter_sha256\":\"{s}\"}}", .{&core_sha});
     defer a.free(core_cfg);
@@ -1255,7 +1287,33 @@ test "loop spec: verifyStagedDir validates deepseek_v41 entry_sha256 and core/co
 
     try verifyStagedDir(a, io, staged, entry);
 
-    // Corrupting coda/adapter.safetensors must fail ChecksumMismatch!
+    // Mid-push HF version skew (loop.json expects a different core adapter_sha256 than core/adapter_config.json) fails ChecksumMismatch.
+    const skew_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{\"core\":{{\"adapter_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}},\"coda\":{{\"adapter_sha256\":\"{s}\"}}}}}}", .{ &entry_sha, &coda_sha });
+    defer a.free(skew_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = skew_json });
+    try testing.expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged, entry));
+
+    // Malformed adapter_sha256 in loop.json fails InvalidManifest.
+    const bad_hex_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{\"core\":{{\"adapter_sha256\":\"not-hex\"}},\"coda\":{{\"adapter_sha256\":\"{s}\"}}}}}}", .{ &entry_sha, &coda_sha });
+    defer a.free(bad_hex_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = bad_hex_json });
+    try testing.expectError(error.InvalidManifest, verifyStagedDir(a, io, staged, entry));
+
+    // Empty `"adapters": {}` must NOT silently skip downloaded core/coda LoRA files.
+    const empty_adapters_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{}}}}", .{&entry_sha});
+    defer a.free(empty_adapters_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = empty_adapters_json });
+    try testing.expectError(error.InvalidManifest, verifyStagedDir(a, io, staged, entry));
+
+    // Oversized loop.json (> max_verify_json_bytes) maps StreamTooLong -> InvalidManifest (not MissingFile).
+    const huge = try a.alloc(u8, max_verify_json_bytes + 16);
+    defer a.free(huge);
+    @memset(huge, ' ');
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = huge });
+    try testing.expectError(error.InvalidManifest, verifyStagedDir(a, io, staged, entry));
+
+    // Restore valid loop.json; corrupting coda/adapter.safetensors must fail ChecksumMismatch!
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = loop_json });
     var bad_coda = try a.dupe(u8, coda_st);
     defer a.free(bad_coda);
     bad_coda[bad_coda.len - 1] ^= 0x55;

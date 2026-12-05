@@ -3520,7 +3520,7 @@ test "settings api: loop download metadata and version fields serialize only whe
         .supported = true,
         .baked_available = true,
         .download_repo = "sliderforthewin/Looped-DeepSeek-V4.1-Flash",
-        .download_bytes = 125_976_976,
+        .download_bytes = 125_976_981,
         .download_blocked_reason = "hf_cache",
         .download_state = .downloading,
         .download_bytes_done = 42_000_000,
@@ -3545,7 +3545,7 @@ test "settings api: loop download metadata and version fields serialize only whe
     const sup_loop = models[0].object.get("loop").?.object;
     try testing.expect(sup_loop.get("supported").?.bool);
     try testing.expectEqualStrings("sliderforthewin/Looped-DeepSeek-V4.1-Flash", sup_loop.get("download_repo").?.string);
-    try testing.expectEqual(@as(i64, 125_976_976), sup_loop.get("download_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 125_976_981), sup_loop.get("download_bytes").?.integer);
     try testing.expectEqualStrings("hf_cache", sup_loop.get("download_blocked_reason").?.string);
     try testing.expectEqualStrings("downloading", sup_loop.get("download_state").?.string);
     try testing.expectEqual(@as(i64, 42_000_000), sup_loop.get("download_bytes_done").?.integer);

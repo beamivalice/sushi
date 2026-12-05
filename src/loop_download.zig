@@ -97,6 +97,8 @@ const Job = struct {
 const UpstreamCacheEntry = struct {
     checked_at_ms: i64 = 0,
     checking: bool = false,
+    check_gen: u64 = 0,
+    last_ok: bool = false,
     has_remote: bool = false,
     fingerprint: [64]u8 = @splat(0),
     version_buf: [64]u8 = @splat(0),
@@ -204,29 +206,37 @@ fn pathStartsWithDir(path: []const u8, root: []const u8) bool {
     return p.len == r.len or p[r.len] == '/';
 }
 
+/// Resolves relative or symlinked directory paths (e.g. `sushi serve ./model` or macOS `/var` -> `/private/var`)
+/// to their canonical absolute path; falls back to `path` if the directory cannot be opened.
+fn canonicalizeDirInto(io: std.Io, path: []const u8, buf: *[std.fs.max_path_bytes]u8) []const u8 {
+    if (path.len == 0) return path;
+    var d = std.Io.Dir.cwd().openDir(io, path, .{}) catch return path;
+    defer d.close(io);
+    const n = d.realPath(io, buf) catch return path;
+    return buf[0..n];
+}
+
+fn hasHfSnapshotSegment(path: []const u8) bool {
+    if (std.mem.indexOf(u8, path, "/models--")) |m_idx| {
+        if (std.mem.indexOf(u8, path[m_idx + "/models--".len ..], "/snapshots/") != null) return true;
+    }
+    return false;
+}
+
 /// True iff `model_path` lives inside the read-only Hugging Face Hub cache layout
 /// (either under `hf_cache_dir`, or matching `<hub>/models--<repo>/snapshots/<rev>`).
 pub fn isPathInHfCache(io: std.Io, model_path: []const u8, hf_cache_dir: ?[]const u8) bool {
     if (model_path.len == 0) return false;
     // Detect HF Hub cache snapshot paths even when HF_HUB_CACHE is overridden or unset.
-    if (std.mem.indexOf(u8, model_path, "/models--")) |m_idx| {
-        if (std.mem.indexOf(u8, model_path[m_idx + "/models--".len ..], "/snapshots/") != null) return true;
-    }
+    if (hasHfSnapshotSegment(model_path)) return true;
+    var m_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const mp = canonicalizeDirInto(io, model_path, &m_buf);
+    if (hasHfSnapshotSegment(mp)) return true;
     const root = hf_cache_dir orelse return false;
-    if (pathStartsWithDir(model_path, root)) return true;
-    // Resolve symlinks (e.g. /var vs /private/var on macOS) when both directories exist.
-    if (std.fs.path.isAbsolute(model_path) and std.fs.path.isAbsolute(root)) {
-        var m_buf: [std.fs.max_path_bytes]u8 = undefined;
-        var r_buf: [std.fs.max_path_bytes]u8 = undefined;
-        var md = std.Io.Dir.openDirAbsolute(io, model_path, .{}) catch return false;
-        defer md.close(io);
-        var rd = std.Io.Dir.openDirAbsolute(io, root, .{}) catch return false;
-        defer rd.close(io);
-        const mp = m_buf[0..(md.realPath(io, &m_buf) catch return false)];
-        const rp = r_buf[0..(rd.realPath(io, &r_buf) catch return false)];
-        return pathStartsWithDir(mp, rp);
-    }
-    return false;
+    if (pathStartsWithDir(model_path, root) or pathStartsWithDir(mp, root)) return true;
+    var r_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rp = canonicalizeDirInto(io, root, &r_buf);
+    return pathStartsWithDir(mp, rp);
 }
 
 /// Returns `"hf_cache"` when `model_path` is in the read-only Hugging Face Hub cache, else `null`.
@@ -279,15 +289,16 @@ fn fetchRemoteManifest(allocator: Allocator, io: std.Io, entry: *const loop_spec
     defer allocator.free(hdr_path);
 
     var body_file = try std.Io.Dir.cwd().createFile(io, body_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-    defer std.Io.Dir.cwd().deleteFile(io, body_path) catch {};
+    var body_open = true;
+    defer {
+        if (body_open) body_file.close(io);
+        std.Io.Dir.cwd().deleteFile(io, body_path) catch {};
+    }
     var hdr_file = try std.Io.Dir.cwd().createFile(io, hdr_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
     hdr_file.close(io);
     defer std.Io.Dir.cwd().deleteFile(io, hdr_path) catch {};
 
-    var auth = HfAuth.initProcess(allocator, io) catch {
-        body_file.close(io);
-        return error.FetchFailed;
-    };
+    var auth = HfAuth.initProcess(allocator, io) catch return error.FetchFailed;
     defer auth.deinit(allocator, io);
 
     const url = try hf_pull.hfUrl(allocator, endpoint(), "/{s}/raw/main/{s}", .{ entry.repo, entry.manifest_remote_path });
@@ -299,6 +310,7 @@ fn fetchRemoteManifest(allocator: Allocator, io: std.Io, entry: *const loop_spec
         "curl",              "-sfL",
         "--connect-timeout", "3",
         "--max-time",        "8",
+        "--max-filesize",    "262144",
         "-D",                hdr_path,
     });
     if (auth.arg) |hdr| try argv.appendSlice(allocator, &.{ "-H", hdr });
@@ -309,11 +321,9 @@ fn fetchRemoteManifest(allocator: Allocator, io: std.Io, entry: *const loop_spec
         .stdin = .ignore,
         .stdout = .{ .file = body_file },
         .stderr = .ignore,
-    }) catch {
-        body_file.close(io);
-        return error.FetchFailed;
-    };
+    }) catch return error.FetchFailed;
     body_file.close(io);
+    body_open = false;
     const term = child.wait(io) catch return error.FetchFailed;
     switch (term) {
         .exited => |code| if (code != 0) return error.FetchFailed,
@@ -335,24 +345,65 @@ fn fetchRemoteManifest(allocator: Allocator, io: std.Io, entry: *const loop_spec
     return .{ .identity = id, .revision = rev };
 }
 
-fn checkOneUpstream(io: std.Io, idx: usize) void {
+/// Executes one upstream manifest fetch for `idx`. Caller MUST have already claimed `upstream_cache[idx].checking = true`.
+fn checkOneUpstreamBody(io: std.Io, idx: usize) bool {
+    if (comptime loop_spec.official_catalog.len == 0) return false;
     const entry = &loop_spec.official_catalog[idx];
     var remote = fetchRemoteManifest(gpa, io, entry) catch null;
     defer if (remote) |*r| r.deinit(gpa);
     const now = io_util.nowMsMonotonic(io);
+    const ok = remote != null;
     lock();
     defer unlock();
     upstream_cache[idx].checking = false;
     upstream_cache[idx].checked_at_ms = now;
+    upstream_cache[idx].check_gen += 1;
+    upstream_cache[idx].last_ok = ok;
     if (remote) |r| {
         upstream_cache[idx].setRemote(r.identity.fingerprint, r.identity.version(), r.revision);
+    }
+    return ok;
+}
+
+fn checkOneUpstreamThread(io: std.Io, idx: usize) void {
+    _ = checkOneUpstreamBody(io, idx);
+}
+
+/// Runs an explicit synchronous upstream check for `idx`, coordinating with `stopping` and any
+/// in-flight background/concurrent check so duplicate `curl`s are never spawned and `checking` never races.
+fn checkOneUpstreamSync(io: std.Io, idx: usize) error{ShuttingDown}!bool {
+    if (comptime loop_spec.official_catalog.len == 0) return false;
+    lock();
+    if (stopping) {
+        unlock();
+        return error.ShuttingDown;
+    }
+    if (!upstream_cache[idx].checking) {
+        upstream_cache[idx].checking = true;
+        unlock();
+        return checkOneUpstreamBody(io, idx);
+    }
+    const start_gen = upstream_cache[idx].check_gen;
+    unlock();
+
+    while (true) {
+        var ts = std.c.timespec{ .sec = 0, .nsec = 20_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+        lock();
+        const done = !upstream_cache[idx].checking or upstream_cache[idx].check_gen != start_gen;
+        const is_stopping = stopping;
+        const ok = upstream_cache[idx].last_ok;
+        unlock();
+        if (done) return ok;
+        if (is_stopping) return error.ShuttingDown;
     }
 }
 
 fn spawnUpstreamCheckLocked(io: std.Io, idx: usize) void {
+    if (comptime loop_spec.official_catalog.len == 0) return;
     if (stopping or upstream_cache[idx].checking) return;
     upstream_cache[idx].checking = true;
-    const t = std.Thread.spawn(.{}, checkOneUpstream, .{ io, idx }) catch {
+    const t = std.Thread.spawn(.{}, checkOneUpstreamThread, .{ io, idx }) catch {
         upstream_cache[idx].checking = false;
         return;
     };
@@ -429,7 +480,6 @@ fn findJobLocked(io: std.Io, model_path: []const u8) ?*Job {
 pub fn statusFor(allocator: Allocator, io: std.Io, model_path: []const u8, baked_available: bool, up_to_date: bool) Status {
     if (model_path.len == 0) return .{};
     var state: loop_spec.DownloadState = .idle;
-    var is_update = false;
     var completed: u64 = 0;
     var cur_file: []const u8 = "";
     var err_copy: ?[]u8 = null;
@@ -438,7 +488,6 @@ pub fn statusFor(allocator: Allocator, io: std.Io, model_path: []const u8, baked
         defer unlock();
         const j = findJobLocked(io, model_path) orelse return .{};
         state = j.state;
-        is_update = j.is_update;
         completed = j.completed_bytes;
         cur_file = j.current_file;
         if (j.state == .failed) {
@@ -475,6 +524,8 @@ pub fn populateLoopProps(
     from_hf_cache: bool,
 ) void {
     if (!lp.supported) return;
+    var canon_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const canon_path = canonicalizeDirInto(io, model_path, &canon_buf);
     const cat_entry = loop_spec.catalogEntryFor(model_type, num_hidden_layers, hidden_size);
     var latest_opt: ?LatestInfo = null;
     if (cat_entry) |entry| {
@@ -490,11 +541,11 @@ pub fn populateLoopProps(
         lp.latest_version.clear();
         lp.latest_fingerprint.clear();
     }
-    lp.download_blocked_reason = blockedReason(allocator, io, model_path, from_hf_cache);
+    lp.download_blocked_reason = blockedReason(allocator, io, canon_path, from_hf_cache);
 
     var up_to_date = false;
     if (lp.baked_available) {
-        if (loop_spec.readInstalledInfo(allocator, io, model_path, cat_entry)) |inst| {
+        if (loop_spec.readInstalledInfo(allocator, io, canon_path, cat_entry)) |inst| {
             lp.installed_version.set(inst.version());
             lp.installed_fingerprint.set(&inst.fingerprint);
             if (latest_opt) |latest| {
@@ -517,7 +568,7 @@ pub fn populateLoopProps(
         lp.update_available = false;
     }
 
-    var st = statusFor(allocator, io, model_path, lp.baked_available, up_to_date);
+    var st = statusFor(allocator, io, canon_path, lp.baked_available, up_to_date);
     defer st.deinit(allocator);
     lp.download_state = st.state;
     lp.download_bytes_done = st.bytes_done;
@@ -829,8 +880,9 @@ pub fn startDownload(
     entry: *const loop_spec.CatalogEntry,
     is_update: bool,
 ) !StartOutcome {
-    if (!is_update and loop_spec.hasBakedAdapter(io, model_path)) return .already_installed;
-    const folder = try FolderId.of(io, model_path);
+    var canon_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const canon_path = canonicalizeDirInto(io, model_path, &canon_buf);
+    const folder = try FolderId.of(io, canon_path);
 
     lock();
     defer unlock();
@@ -839,14 +891,16 @@ pub fn startDownload(
     var i: usize = 0;
     while (i < jobs.items.len) {
         const j = jobs.items[i];
-        if (std.mem.eql(u8, j.model_path, model_path) or j.folder.eql(&folder)) {
+        if (std.mem.eql(u8, j.model_path, canon_path) or j.folder.eql(&folder)) {
             if (j.isActive() or j.running) return .already_downloading;
             _ = jobs.orderedRemove(i);
             j.destroy();
         } else i += 1;
     }
 
-    const job = try Job.create(gpa, model_id, model_path, folder, entry, is_update);
+    if (!is_update and loop_spec.hasBakedAdapter(io, canon_path)) return .already_installed;
+
+    const job = try Job.create(gpa, model_id, canon_path, folder, entry, is_update);
     errdefer job.destroy();
     try jobs.ensureUnusedCapacity(gpa, 1);
     const t = try std.Thread.spawn(.{}, workerRun, .{ io, job });
@@ -929,6 +983,12 @@ fn resolveModelForLoop(arena: Allocator, io: std.Io, registry: *ModelRegistry, m
             ready_layers = @intCast(c.num_hidden_layers);
             ready_hidden = @intCast(c.hidden_size);
         }
+    }
+
+    var canon_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const canon_path = canonicalizeDirInto(io, model_path, &canon_buf);
+    if (!std.mem.eql(u8, canon_path, model_path)) {
+        model_path = try arena.dupe(u8, canon_path);
     }
 
     var supported = ready_supported;
@@ -1056,6 +1116,9 @@ pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const 
     const registry = server_state.global_registry orelse {
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
     };
+    if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null)) {
+        return http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "Checking for loop adapter updates from another machine needs the server started with --api-key", 403);
+    }
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1070,8 +1133,11 @@ pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const 
             return http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
         const cat_entry = if (rm.supported) loop_spec.catalogEntryFor(rm.arch, rm.num_layers, rm.hidden_size) else null;
         if (cat_entry) |entry| {
+            var checked_ok = false;
             if (loop_spec.catalogIndexOf(entry)) |idx| {
-                checkOneUpstream(stream.io, idx);
+                checked_ok = checkOneUpstreamSync(stream.io, idx) catch |err| switch (err) {
+                    error.ShuttingDown => return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503),
+                };
             }
             const latest = latestFor(stream.io, entry, false);
             const baked = loop_spec.hasBakedAdapter(stream.io, rm.path);
@@ -1080,7 +1146,7 @@ pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const 
             try std.json.Stringify.value(.{
                 .ok = true,
                 .repo = entry.repo,
-                .checked = latest.from_remote,
+                .checked = checked_ok,
                 .installed_version = if (inst) |*in_info| @as(?[]const u8, in_info.version()) else null,
                 .latest_version = latest.version(),
                 .latest_fingerprint = latest.fingerprint[0..],
@@ -1093,6 +1159,14 @@ pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const 
         return;
     }
 
+    {
+        lock();
+        const is_stopping = stopping;
+        unlock();
+        if (is_stopping) {
+            return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503);
+        }
+    }
     refreshUpstreamAll(stream.io);
     try std.json.Stringify.value(.{ .ok = true, .checking = true }, .{}, &out.writer);
     try http_conn.sendResponse(stream, "200 OK", "application/json", out.written());
@@ -1421,14 +1495,6 @@ test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sus
         try testing.expectEqual(loop_spec.DownloadState.idle, st.state);
         try testing.expect(st.error_msg == null);
     }
-    // Verify `.sushi-loop-meta.json` does not interfere with `qwen4_loop.readMetaFromDir`.
-    if (@import("arch/registry.zig").ofModelType("qwen4_moe") != null) {
-        const loop_dir = try std.fs.path.join(a, &.{ model_dir, loop_spec.baked_subdir });
-        defer a.free(loop_dir);
-        const mt = try @import("qwen4/qwen4_loop.zig").readMetaFromDir(a, io, loop_dir);
-        try testing.expectEqual(@as(u32, 3), mt.num_passes);
-        try testing.expectEqual(@as(u32, 2048), mt.hidden_size);
-    }
 
     // 3. Corrupt update leaves existing v1 /loop 100% untouched!
     stub.mode.store(2, .release);
@@ -1453,4 +1519,14 @@ test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sus
     populateLoopProps(a, io, &lp_after, "qwen4_moe", 40, 2048, model_dir, false);
     try testing.expect(!lp_after.update_available);
     try testing.expectEqualStrings("v2-test", lp_after.installed_version.slice().?);
+
+    // 5. Explicit check reports `false` when remote is unreachable even if an earlier cached remote fetch exists,
+    // and respects `stopping` (returns ShuttingDown).
+    const idx = loop_spec.catalogIndexOf(entry).?;
+    try testing.expect(try checkOneUpstreamSync(io, idx));
+    _ = setenv("SUSHI_HF_ENDPOINT", "http://127.0.0.1:1", 1);
+    try testing.expect(!(try checkOneUpstreamSync(io, idx)));
+    stop();
+    try testing.expectError(error.ShuttingDown, checkOneUpstreamSync(io, idx));
+    start();
 }

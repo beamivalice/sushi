@@ -409,13 +409,29 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     sel: null, auto: null, leaving: false, passNav: false, form: null, per: new Map(), props: new Map(), propsSig: new Map(), propsBusy: new Set(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, cacheMemText: null, dirText: null, portText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "",
     busy: new Set(), wsample: null, rates: new Map() };
   const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, badInput: {}, moreOpen: null, saveError: "" }); return A.per.get(id); };
+  // Fields owned by live `/v1/settings` (polled for all models) that must never be shadowed by a stale `/props` snapshot.
+  const LOOP_LIVE_KEYS = [
+    "download_repo", "download_bytes", "download_blocked_reason",
+    "download_state", "download_bytes_done", "download_error",
+    "installed_version", "installed_sha", "installed_commit",
+    "latest_version", "latest_sha", "latest_commit",
+    "update_available", "update_checked_at", "update_check_error",
+  ];
   const loopMeta = (m) => {
     if (!m) return null;
     const p = m.state === "ready" ? A.props.get(m.id)?.settings?.loop : null;
     const s = m.loop ?? null;
     const r = m.meta?.loop ?? null;
     if (!p && !s && !r) return null;
-    return { ...(r ?? {}), ...(s ?? {}), ...(p ?? {}) };
+    const out = { ...(r ?? {}), ...(s ?? {}), ...(p ?? {}) };
+    if (s) {
+      for (const k of LOOP_LIVE_KEYS) {
+        if (k in s) out[k] = s[k];
+        else delete out[k];
+      }
+    }
+    out.baked_available = !!(r?.baked_available || s?.baked_available || p?.baked_available);
+    return out;
   };
   const loopVisible = (m) => { const l = loopMeta(m); return !!(l && l.supported); };
   const loopControlsVisible = (m) => { const l = loopMeta(m); return !!(l && l.supported && (l.baked_available || l.active)); };
@@ -941,19 +957,28 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     ? "This model is in the read-only Hugging Face Hub cache. Copy or pull it into your models folder to install a loop adapter."
     : "Loop adapter downloads are disabled for this model folder.";
   async function startLoopDownload(id, isUpdate, btn) {
+    let watch = null;
     await withBusy(btn, isUpdate ? "Starting update…" : "Starting…", async () => {
       try {
         const r = await postJson("/v1/models/loop/download", isUpdate ? { model: id, update: true } : { model: id });
         if (r?.already_installed) {
           toast("Loop adapter is already up to date.");
         } else {
-          A.loopWatching.set(id, { update: !!isUpdate });
+          watch = { update: !!isUpdate, pending: true };
+          A.loopWatching.set(id, watch);
         }
       } catch (e) {
         failToast(isUpdate ? "Update loop adapter" : "Download loop adapter", e);
       }
     });
-    await refresh();
+    try {
+      await refresh();
+    } finally {
+      if (watch && watch.pending) {
+        watch.pending = false;
+        renderAll();
+      }
+    }
   }
   async function checkLoopUpdate(id, btn) {
     await withBusy(btn, "Checking…", async () => {
@@ -1049,13 +1074,18 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     }
   }
   function syncLoopWatch(rows) {
+    const rowIds = new Set(rows.map((m) => m.id));
+    for (const id of [...A.loopWatching.keys()]) {
+      if (!rowIds.has(id)) A.loopWatching.delete(id);
+    }
     let anyActive = false;
     for (const m of rows) {
       const l = loopMeta(m);
       const active = loopDlActive(l);
       if (active) anyActive = true;
       const w = A.loopWatching.get(m.id);
-      if (w && !active) {
+      if (w && active) w.pending = false;
+      if (w && !active && !w.pending) {
         A.loopWatching.delete(m.id);
         if (l && l.download_state !== "failed") {
           const finished = w.update ? (l.baked_available && !l.update_available) : !!l.baked_available;
