@@ -958,7 +958,7 @@ const NaxSplit = policy.NaxSplit;
 /// row of `xodim` columns a bank, finished to `xdt`. `xsplit` 0: plain rows.
 pub const Pending = struct { xsplit: c_int = 0, xodim: c_int = 0, xdt: mlx.mlx_dtype = .float32 };
 
-const RowsKey = struct { in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: u32, out_dt: mlx.mlx_dtype, bounds: [3]c_int, geom: RowsGeom, pend: Pending = .{}, thru: bool = false };
+const RowsKey = struct { in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: u32, in_dt: mlx.mlx_dtype = .bfloat16, out_dt: mlx.mlx_dtype, bounds: [3]c_int, geom: RowsGeom, pend: Pending = .{}, thru: bool = false };
 
 const RowsFinishKey = struct { out_dim: c_int, rows: c_int, groups: c_int, nsplit: c_int, out_dt: mlx.mlx_dtype, bounds: [3]c_int, thru: bool = false };
 
@@ -1051,9 +1051,9 @@ fn dynTemplates(in_dim: c_int, out_dim: c_int, groups: c_int, n: u32, mode: Mode
 
 fn launchRowsDyn(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int) !mlx.mlx_array {
     const d = dynGeom(l, g);
-    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = d };
+    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = d };
     const cfg = rows_dyn_cfgs.get(key) orelse blk: {
-        const c = try buildRowsCfg(l, d, bounds, .{}, dynCap(l.rows));
+        const c = try buildRowsCfg(l, d, bounds, .{}, dynCap(l.rows), false);
         rows_dyn_cfgs.put(key, c);
         break :blk c;
     };
@@ -1437,23 +1437,28 @@ pub const Counted = union(enum) {
     thru,
     /// bf16 rows, as `rows_finish` stores the same launch's over the rows cast to bf16.
     stored,
+    /// exact unrounded f32 rows from bf16 inputs (`Mode.out_f32`), as `rows_finish` stores them for f32 inputs.
+    f32_out,
     /// `thru`'s rows rms-normed over `Norm.w` (the whole row), as `rows_finish_rms_thru` leaves them.
     normed: Norm,
 };
 
-const CountedKey = struct { rows: RowsKey, kind: enum { thru, stored, normed, pair } };
+const CountedKind = enum { thru, stored, f32_out, normed, pair };
+const CountedKey = struct { rows: RowsKey, kind: CountedKind };
 
 var rows_counted_cfgs: kernel_src.CfgCache(CountedKey, 128) = .{};
 
 const ROWS_COUNTED_OUTS = [_][*:0]const u8{ "y", "fin", "ctr" };
 
 /// Whether `launchRowsCounted` serves `l` under `g` on stream `s` leaving `c`: a one-bank through launch
-/// (or a direct BF16 `.stored` launch) that leaves partials, on a stream whose counter page holds a counter
+/// (or a direct BF16 `.stored` / `.f32_out` launch) that leaves partials, on a stream whose counter page holds a counter
 /// for each 128-wide output block (and, normed, one more).
 pub fn countedFits(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom, c: Counted) bool {
     if (l.rows < 1 or l.rows > PROJECT_ROWS_MAX) return false;
     if (g.tgrp > 4 or kernels.activeDecode().codebook == .pair1) return false;
-    const dtype_ok = l.thru or (c == .stored and l.out_dt == .bfloat16);
+    const dtype_ok = l.thru or
+        (c == .stored and l.xDt() == .bfloat16 and l.out_dt == .bfloat16) or
+        (c == .f32_out and l.xDt() == .bfloat16 and l.out_dt == .float32);
     const blocks = @divFloor(l.out_dim, 128) + @intFromBool(c == .normed);
     const fits = dtype_ok and l.groups == 1 and !rowsFolds(g) and @rem(l.out_dim, 128) == 0 and host_side.counters(s) >= blocks;
     return fits and switch (c) {
@@ -1470,7 +1475,7 @@ pub fn pairFits(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom) bool {
 
 fn countedCfg(key: CountedKey, l: RowsLaunch, g: RowsGeom, fin_dt: mlx.mlx_dtype) !mlx.mlx_fast_metal_kernel_config {
     if (rows_counted_cfgs.get(key)) |c| return c;
-    const c = try buildRowsCfg(l, g, key.rows.bounds, .{}, null);
+    const c = try buildRowsCfg(l, g, key.rows.bounds, .{}, null, true);
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ l.rows, l.out_dim }, 2, fin_dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{host_side.counter_page_words}, 1, .uint32));
@@ -1497,15 +1502,22 @@ fn countedArm(g: RowsGeom) usize {
 }
 
 /// `launchRowsCounted` with explicit segment bounds `bounds` (`SB1..SB3`, each a multiple of 128; `@splat(l.out_dim)`
-/// for unsegmented projections). Supports both F32 `thru` and direct BF16 `.stored` inputs.
+/// for unsegmented projections). Supports F32 `thru`, direct BF16 `.stored`, and BF16-in -> unrounded F32-out `.f32_out`.
 pub fn launchRowsCountedBounded(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, c: Counted) !?mlx.mlx_array {
     if (!countedFits(s, l, g, c)) return error.BadExl3Shape;
     if (c == .normed and !std.mem.eql(c_int, &bounds, &@as([3]c_int, @splat(l.out_dim)))) return error.BadExl3Shape;
-    const rk = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
+    const rk = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
     const arm = countedArm(g);
     switch (c) {
-        .thru, .stored => {
-            const cfg = try countedCfg(.{ .rows = rk, .kind = if (c == .thru) .thru else .stored }, l, g, if (c == .thru) .float32 else .bfloat16);
+        .thru, .stored, .f32_out => {
+            const kind: CountedKind = switch (c) {
+                .thru => .thru,
+                .stored => .stored,
+                .f32_out => .f32_out,
+                .normed => unreachable,
+            };
+            const fin_dt: mlx.mlx_dtype = if (c == .stored) .bfloat16 else .float32;
+            const cfg = try countedCfg(.{ .rows = rk, .kind = kind }, l, g, fin_dt);
             const kernel = if (g.nax)
                 try kernel_src.codebookKernelWith(&rows_counted_kernels[0][arm], "sushi_exl3_rows_nax_thru_counted", &ROWS_INS, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE)
             else if (g.smat)
@@ -1544,7 +1556,7 @@ pub fn launchRowsPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: [3]mlx.mlx_array, 
     if (!pairFits(s, l, g)) return error.BadExl3Shape;
     var lp = l;
     lp.groups = 2;
-    const rk = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 2, .n = l.n, .out_dt = l.out_dt, .bounds = @splat(l.out_dim), .geom = g, .thru = true };
+    const rk = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 2, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = @splat(l.out_dim), .geom = g, .thru = true };
     const cfg = try countedCfg(.{ .rows = rk, .kind = .pair }, lp, g, .float32);
     const ins = ROWS_INS ++ [_][*:0]const u8{ "trellis2", "suh2", "svh2" };
     const arm = countedArm(g);
@@ -1665,7 +1677,7 @@ fn projectRowsChunked(
             try mlx.check(mlx.mlx_reshape(&xp, x_sl, &[_]c_int{ groups * len, in_dim }, 2, s));
         }
         const gp = rowsGeometry(in_dim, out_dim, len, groups, rate_w, mode);
-        const yp = try projectRowsThru(s, xp, trellis, suh, svh, gp, null, mode.thru_bf16);
+        const yp = try projectRowsThru(s, xp, trellis, suh, svh, gp, null, mode.thru_bf16, mode.out_f32);
         if (groups == 1) {
             parts[ci] = yp;
         } else {
@@ -1690,12 +1702,17 @@ fn projectRowsChunked(
     return y;
 }
 
-/// Attempts a single-dispatch counted BF16 `.stored` launch for `1..COUNTED_ROWS_MAX` rows when the stream
-/// holds a counter page and `dyn_rows` is off; returns null (launching nothing) otherwise.
+/// Attempts a single-dispatch counted BF16 launch (`.stored` for bf16 output, `.f32_out` for exact unrounded f32 output)
+/// for `1..COUNTED_ROWS_MAX` rows when the stream holds a counter page and `dyn_rows` is off; returns null otherwise.
 pub fn tryCountedBf16(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int) !?mlx.mlx_array {
-    if (dyn_rows or l.thru or l.groups != 1 or l.out_dt != .bfloat16 or l.rows < 1 or l.rows > COUNTED_ROWS_MAX) return null;
-    if (!countedFits(s, l, g, .stored)) return null;
-    return launchRowsCountedBounded(s, x, trellis, suh, svh, l, g, bounds, .stored);
+    if (dyn_rows or l.thru or l.groups != 1 or l.xDt() != .bfloat16 or l.rows < 1 or l.rows > COUNTED_ROWS_MAX) return null;
+    const kind: Counted = switch (l.out_dt) {
+        .bfloat16 => .stored,
+        .float32 => .f32_out,
+        else => return null,
+    };
+    if (!countedFits(s, l, g, kind)) return null;
+    return launchRowsCountedBounded(s, x, trellis, suh, svh, l, g, bounds, kind);
 }
 
 /// `y[r] = svh * H128(W . H128(suh * x[r]))` for every row of `x` (`[rows, in]` f16, bf16 or f32, rows 1 to `rowsMax(mode)`), over one
@@ -1711,12 +1728,12 @@ pub fn projectRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, 
     const rows = @divExact(xs[0], groups);
     const out = ts[ts.len - 2] * 16;
     if (rows > ROWS_NAX_BF16_MAX and rows <= rowsMax(mode) and projectRowsI8Serves(x, trellis, suh, svh, mode)) {
-        return projectRowsI8(s, x, trellis, suh, svh, null);
+        return projectRowsI8As(s, x, trellis, suh, svh, null, if (mode.out_f32) .float32 else null);
     }
     const g = rowsGeometry(xs[1], out, rows, groups, ts[ts.len - 1], mode);
     const chunk_cap = geomRowsMax(g);
     if (rows <= chunk_cap or rows > rowsMax(mode)) {
-        return projectRowsThru(s, x, trellis, suh, svh, g, null, mode.thru_bf16);
+        return projectRowsThru(s, x, trellis, suh, svh, g, null, mode.thru_bf16, mode.out_f32);
     }
     return projectRowsChunked(s, x, trellis, suh, svh, groups, rows, xs[1], out, ts[ts.len - 1], chunk_cap, mode);
 }
@@ -1749,7 +1766,7 @@ pub fn projectRowsSegmented(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
     const g = rowsGeometry(xs[1], out, rows, 1, ts[3], mode);
     const chunk_cap = geomRowsMax(g);
     if (rows <= chunk_cap or rows > rowsMax(mode)) {
-        const y = try projectRowsThru(s, x, trellis, suh, svh, g, bounds, false);
+        const y = try projectRowsThru(s, x, trellis, suh, svh, g, bounds, false, mode.out_f32);
         defer _ = mlx.mlx_array_free(y);
         var flat = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(flat);
@@ -1776,7 +1793,7 @@ pub fn projectRowsSegmented(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
         defer _ = mlx.mlx_array_free(xp);
         try mlx.check(mlx.mlx_slice(&xp, x, &[_]c_int{ start, 0 }, 2, &[_]c_int{ stop, xs[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
         const gp = rowsGeometry(xs[1], out, len, 1, ts[3], mode);
-        const yp = try projectRowsWith(s, xp, trellis, suh, svh, gp, try rowsKernel(gp), bounds);
+        const yp = try projectRowsKernel(s, xp, trellis, suh, svh, gp, try rowsKernel(gp), bounds, false, mode.out_f32, false);
         defer _ = mlx.mlx_array_free(yp);
         try mlx.check(mlx.mlx_reshape(&chunk_flats[ci], yp, &[_]c_int{len * out}, 1, s));
         start = stop;
@@ -1814,15 +1831,15 @@ pub fn projectRowsSegmented(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
 }
 
 pub fn projectRowsWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int) !mlx.mlx_array {
-    return projectRowsKernel(s, x, trellis, suh, svh, g, kernel, seg_bounds, false, false);
+    return projectRowsKernel(s, x, trellis, suh, svh, g, kernel, seg_bounds, false, false, false);
 }
 
-/// `projectRowsWith` on `g`'s own kernel, through bf16 when `thru` (`Mode.thru_bf16`).
-fn projectRowsThru(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, seg_bounds: ?[3]c_int, thru: bool) !mlx.mlx_array {
-    return projectRowsKernel(s, x, trellis, suh, svh, g, if (thru) try rowsThruKernel(g) else try rowsKernel(g), seg_bounds, thru, !thru);
+/// `projectRowsWith` on `g`'s own kernel, through bf16 when `thru` (`Mode.thru_bf16`) or outputting exact f32 when `out_f32`.
+fn projectRowsThru(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, seg_bounds: ?[3]c_int, thru: bool, out_f32: bool) !mlx.mlx_array {
+    return projectRowsKernel(s, x, trellis, suh, svh, g, if (thru) try rowsThruKernel(g) else try rowsKernel(g), seg_bounds, thru, out_f32, !thru);
 }
 
-fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int, thru: bool, try_counted: bool) !mlx.mlx_array {
+fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int, thru: bool, out_f32: bool, try_counted: bool) !mlx.mlx_array {
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadExl3Shape;
@@ -1838,7 +1855,17 @@ fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array
     }
     if (mlx.mlx_array_dtype(trellis) != .uint16) return error.BadExl3Shape;
     const rate = try kernels.packedRate(ts[ts.len - 1]);
-    const launch: RowsLaunch = .{ .in_dim = in_dim, .out_dim = out_tiles * 16, .rows = rows, .groups = groups, .n = rate.n, .out_dt = if (thru) .float32 else x_dt, .thru = thru };
+    const out_dt: mlx.mlx_dtype = if (thru or out_f32) .float32 else x_dt;
+    const launch: RowsLaunch = .{
+        .in_dim = in_dim,
+        .out_dim = out_tiles * 16,
+        .rows = rows,
+        .groups = groups,
+        .n = rate.n,
+        .out_dt = out_dt,
+        .in_dt = if (out_dt == x_dt) null else x_dt,
+        .thru = thru,
+    };
     if (try_counted) {
         if (try tryCountedBf16(s, x, trellis, suh, svh, launch, g, seg_bounds orelse @splat(launch.out_dim))) |y| return y;
     }
@@ -1846,8 +1873,22 @@ fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array
 }
 
 /// What one multi-row launch reads off its operands: their shapes, the rate and `x`'s dtype.
+/// `in_dt`: explicit input dtype when different from `out_dt` (e.g. `.bfloat16` input with `.float32` output); null means `out_dt`.
 /// `thru`: f32 rows read through bf16 and outputs stored f32 as their bf16 rounding (`Mode.thru_bf16`; `out_dt` f32).
-pub const RowsLaunch = struct { in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: u32, out_dt: mlx.mlx_dtype, thru: bool = false };
+pub const RowsLaunch = struct {
+    in_dim: c_int,
+    out_dim: c_int,
+    rows: c_int,
+    groups: c_int,
+    n: u32,
+    out_dt: mlx.mlx_dtype,
+    in_dt: ?mlx.mlx_dtype = null,
+    thru: bool = false,
+
+    pub fn xDt(self: RowsLaunch) mlx.mlx_dtype {
+        return self.in_dt orelse self.out_dt;
+    }
+};
 
 /// The configs of a launch, kept for good so a call looks neither up: the kernel's and, when its k split needs a
 /// finish, the finish kernel's.
@@ -1859,9 +1900,9 @@ var pinned: std.ArrayList(struct { key: RowsKey, cfgs: PinnedCfg }) = .empty;
 /// bound. For a load to call, not a forward.
 pub fn pinCfg(l: RowsLaunch, g: RowsGeom, seg_bounds: ?[3]c_int) !PinnedCfg {
     const bounds = seg_bounds orelse @as([3]c_int, @splat(l.out_dim));
-    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
+    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
     for (pinned.items) |p| if (std.meta.eql(p.key, key)) return p.cfgs;
-    const cfg = try buildRowsCfg(l, g, bounds, .{}, null);
+    const cfg = try buildRowsCfg(l, g, bounds, .{}, null, false);
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const finish: ?mlx.mlx_fast_metal_kernel_config = if (rowsFolds(g)) null else try buildFinishCfg(l, g.nsplit, bounds, null);
     errdefer if (finish) |f| {
@@ -1872,14 +1913,18 @@ pub fn pinCfg(l: RowsLaunch, g: RowsGeom, seg_bounds: ?[3]c_int) !PinnedCfg {
 }
 
 /// `tmpl_rows`: the ROWS the kernel is compiled at (null: `l.rows`); a dynamic-rows kernel takes the cap's.
-fn buildRowsCfg(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, pend: Pending, tmpl_rows: ?c_int) !mlx.mlx_fast_metal_kernel_config {
+fn buildRowsCfg(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, pend: Pending, tmpl_rows: ?c_int, counted: bool) !mlx.mlx_fast_metal_kernel_config {
     const fold = rowsFolds(g);
     const c = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     const sgs = g.tgrp * g.kph;
     const out_shape = [_]c_int{ l.groups * if (fold) l.rows else l.rows * g.nsplit, l.out_dim };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 2, if (fold) l.out_dt else .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", if (l.thru) .bfloat16 else l.out_dt));
+    // Non-folded, non-counted rows kernels only produce f32 partials (`OutT` is unused) and their precompiled
+    // metallib binds `dtype(x) == OutT`; bind `OutT = l.xDt()` so `bf16`-in -> `f32`-out hits the precompiled
+    // partials kernel while `rowsFinish` writes `l.out_dt` (`.float32`).
+    const out_t: mlx.mlx_dtype = if (l.thru) .bfloat16 else if (!fold and !counted) l.xDt() else l.out_dt;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", out_t));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @divExact(@divExact(l.out_dim, 16), 2 * g.tgrp) * sgs * 32, g.nsplit, l.groups));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, sgs * 32, 1, 1));
     inline for (.{ "IDIM", "ODIM", "ROWS", "GROUPS", "TGRP", "KPH", "NSPLIT", "CHUNK", "FOLD" }, .{ l.in_dim, l.out_dim, tmpl_rows orelse l.rows, l.groups, g.tgrp, g.kph, g.nsplit, g.chunk, @as(c_int, @intFromBool(fold)) }) |name, v|
@@ -1903,14 +1948,26 @@ fn buildRowsCfg(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, pend: Pending, tmp
 pub fn launchRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int, pin: ?PinnedCfg) !mlx.mlx_array {
     const fold = rowsFolds(g);
     const bounds = seg_bounds orelse @as([3]c_int, @splat(l.out_dim));
-    if (dyn_rows and (g.nax or g.smat) and !l.thru) return launchRowsDyn(s, x, trellis, suh, svh, l, g, bounds);
-    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
+    // Folded launches (`nsplit == 1`, e.g. `in_dim == 128` or vocab heads) write final outputs in the rows kernel
+    // itself, whose precompiled metallib binds `dtype(x) == OutT`; widen `x` only on this rare path so zero late
+    // Metal pipelines compile while all k-split trunk shapes keep 0-cast bit-exactness.
+    var x_cast = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_cast);
+    var x_in = x;
+    var la = l;
+    if (fold and !l.thru and l.xDt() != l.out_dt) {
+        try mlx.check(mlx.mlx_astype(&x_cast, x, l.out_dt, s));
+        x_in = x_cast;
+        la.in_dt = null;
+    }
+    if (dyn_rows and (g.nax or g.smat) and !la.thru) return launchRowsDyn(s, x_in, trellis, suh, svh, la, g, bounds);
+    const key = RowsKey{ .in_dim = la.in_dim, .out_dim = la.out_dim, .rows = la.rows, .groups = la.groups, .n = la.n, .in_dt = la.xDt(), .out_dt = la.out_dt, .bounds = bounds, .geom = g, .thru = la.thru };
     const cfg = if (pin) |p| p.cfg else rows_cfgs.get(key) orelse blk: {
-        const c = try buildRowsCfg(l, g, bounds, .{}, null);
+        const c = try buildRowsCfg(la, g, bounds, .{}, null, false);
         rows_cfgs.put(key, c);
         break :blk c;
     };
-    const ov = try kernels.applyOuts(s, kernel, &.{ x, trellis, suh, svh }, cfg, 1);
+    const ov = try kernels.applyOuts(s, kernel, &.{ x_in, trellis, suh, svh }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     // One owner: the fold hands `y` out and leaves the defer an empty handle.
     var y = mlx.mlx_array_new();
@@ -1921,7 +1978,7 @@ pub fn launchRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, s
         y = mlx.mlx_array_new();
         return whole;
     }
-    return rowsFinish(s, y, svh, l, g.nsplit, bounds, if (pin) |p| p.finish else null);
+    return rowsFinish(s, y, svh, la, g.nsplit, bounds, if (pin) |p| p.finish else null);
 }
 
 /// The first columns of a stacked launch's output to leave rms-normed: `w` `[cols]` in the output's dtype, `eps` an
@@ -1941,9 +1998,9 @@ pub fn normedFits(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, norm: Norm) bool
 /// segment: the bytes of the launch, its finish and the norm, in one dispatch fewer.
 pub fn launchRowsNormed(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, bounds: [3]c_int, pin: ?PinnedCfg, norm: Norm) !mlx.mlx_array {
     if (!normedFits(l, g, bounds, norm)) return error.BadExl3Shape;
-    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
+    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
     const cfg = if (pin) |p| p.cfg else rows_cfgs.get(key) orelse blk: {
-        const c = try buildRowsCfg(l, g, bounds, .{}, null);
+        const c = try buildRowsCfg(l, g, bounds, .{}, null, false);
         rows_cfgs.put(key, c);
         break :blk c;
     };
@@ -2001,9 +2058,9 @@ pub fn normedRingFits(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, norm: Norm, 
 
 fn launchRowsNormedRingPart(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, bounds: [3]c_int, pin: ?PinnedCfg, norm: Norm, kr: KvRing) !mlx.mlx_array {
     if (!normedRingFits(l, g, bounds, norm, kr)) return error.BadExl3Shape;
-    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
+    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
     const cfg = if (pin) |p| p.cfg else rows_cfgs.get(key) orelse blk: {
-        const c = try buildRowsCfg(l, g, bounds, .{}, null);
+        const c = try buildRowsCfg(l, g, bounds, .{}, null, false);
         rows_cfgs.put(key, c);
         break :blk c;
     };
@@ -2088,9 +2145,9 @@ pub fn launchRowsRope(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
     if (!ropeFits(l, g, rp)) return error.BadExl3Shape;
     const bounds: [3]c_int = @splat(l.out_dim);
     if (rowsFolds(g)) {
-        const key = RowsNaxRopeKey{ .base = .{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru }, .hd = rp.hd, .rd = rp.rd };
+        const key = RowsNaxRopeKey{ .base = .{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru }, .hd = rp.hd, .rd = rp.rd };
         const cfg = rows_nax_rope_cfgs.get(key) orelse blk: {
-            const c = try buildRowsCfg(l, g, bounds, .{}, null);
+            const c = try buildRowsCfg(l, g, bounds, .{}, null, false);
             errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HD", rp.hd));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "RD", rp.rd));
@@ -2152,9 +2209,9 @@ pub fn launchRowsParts(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arr
         geom;
     if (rowsFolds(g)) return error.BadExl3Shape;
     const bounds: [3]c_int = @splat(l.out_dim);
-    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
+    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
     const cfg = rows_cfgs.get(key) orelse blk: {
-        const c = try buildRowsCfg(l, g, bounds, .{}, null);
+        const c = try buildRowsCfg(l, g, bounds, .{}, null, false);
         rows_cfgs.put(key, c);
         break :blk c;
     };
@@ -2178,9 +2235,9 @@ pub fn launchRowsFrom(s: mlx.mlx_stream, part: mlx.mlx_array, xsvh: mlx.mlx_arra
     if (pend.xsplit < 1 or l.groups != 1 or @rem(pend.xodim, 128) != 0 or @rem(l.in_dim, pend.xodim) != 0) return error.BadExl3Shape;
     const fold = rowsFolds(g);
     const bounds: [3]c_int = @splat(l.out_dim);
-    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = g, .pend = pend };
+    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .pend = pend };
     const cfg = rows_cfgs.get(key) orelse blk: {
-        const c = try buildRowsCfg(l, g, bounds, pend, null);
+        const c = try buildRowsCfg(l, g, bounds, pend, null, false);
         rows_cfgs.put(key, c);
         break :blk c;
     };
@@ -2718,11 +2775,24 @@ pub fn projectRowsI8(
     svh: mlx.mlx_array,
     nsplit_opt: ?c_int,
 ) !mlx.mlx_array {
+    return projectRowsI8As(s, x, trellis, suh, svh, nsplit_opt, null);
+}
+
+/// `projectRowsI8` with an optional output dtype override (`out_dt_opt`, e.g. `.float32` for `Mode.out_f32`).
+pub fn projectRowsI8As(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    nsplit_opt: ?c_int,
+    out_dt_opt: ?mlx.mlx_dtype,
+) !mlx.mlx_array {
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadExl3Shape;
     if (mlx.mlx_array_dtype(trellis) != .uint16) return error.BadExl3Shape;
-    const out_dt = mlx.mlx_array_dtype(x);
+    const out_dt = out_dt_opt orelse mlx.mlx_array_dtype(x);
     switch (out_dt) {
         .float16, .bfloat16, .float32 => {},
         else => return error.BadExl3Shape,

@@ -82,6 +82,13 @@ pub const Lin = struct {
         return sc.res(mlx.mlx_quantized_matmul(&o, x, self.w, self.s, none, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", sc.s), &o);
     }
 
+    /// Projects `x` returning `.float32`: for STQ keeps `bf16` inputs directly (bit-exact with `astype(f32)` +
+    /// `apply`, zero `astype` dispatch); for dense/mxfp8 casts `x` to `.float32` so non-STQ parity is untouched.
+    pub fn applyF32Out(self: *const Lin, sc: *Scope, x: A) !A {
+        if (self.stq) |q| return q.applyF32Out(sc, x);
+        return self.apply(sc, try sc.astype(x, .float32));
+    }
+
     pub fn applyShared(sc: *Scope, x: A, lins: []const *const Lin, outs: []A) !bool {
         if (!sc.prefill_int8 or exact_matmul or @import("../fp8_block.zig").reference_route) return false;
         if (lins.len < 2 or lins.len > 3 or outs.len < lins.len) return false;
@@ -137,11 +144,40 @@ pub const Stq = struct {
         return sc.astype(try sc.reshape(y, shape[0..sh.len]), dt);
     }
 
+    /// `x` `[..., in]` through the one-bank projection, returning exact unrounded `.float32` without casting
+    /// `bf16` inputs first (keeps `Geo` + single-dispatch counted launches on STQ).
+    pub fn applyF32Out(self: Stq, sc: *Scope, x: A) !A {
+        const sh = mlx.getShape(x);
+        const in = sh[sh.len - 1];
+        const dt = mlx.mlx_array_dtype(x);
+        const rows: c_int = @intCast(@divExact(mlx.mlx_array_size(x), @as(usize, @intCast(in))));
+        const on_engine = mlx.engine.isStream(sc.s);
+        const x2 = if (on_engine and sh.len == 2) x else try sc.reshape(x, &.{ rows, in });
+        var rmode = sc.rows;
+        rmode.out_f32 = true;
+        const bound = if (self.geo != null and dt == .bfloat16) try exl3.linear.linearGeo(sc.s, x2, rows, self.p, self.geo.?, self.dec, .{ .rows = rmode }) else null;
+        const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
+        if (on_engine and sh.len == 2 and mlx.mlx_array_dtype(y) == .float32) return y;
+        var shape: [8]c_int = undefined;
+        @memcpy(shape[0..sh.len], sh);
+        shape[sh.len - 1] = @intCast(self.outDim());
+        const yr = try sc.reshape(y, shape[0..sh.len]);
+        return if (mlx.mlx_array_dtype(yr) == .float32) yr else sc.astype(yr, .float32);
+    }
+
     /// `x` `[G, rows, in]`, bank g serving `x[g]`.
     pub fn applyGrouped(self: Stq, sc: *Scope, x: A) !A {
         const dt = mlx.mlx_array_dtype(x);
         const y = try sc.keep(try exl3.linear.linearGroupedWith(sc.s, x, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
         return if (mlx.mlx_array_dtype(y) == dt) y else sc.astype(y, dt);
+    }
+
+    /// `x` `[G, rows, in]`, bank g serving `x[g]`, returning exact unrounded `.float32` without casting `bf16` inputs.
+    pub fn applyGroupedF32Out(self: Stq, sc: *Scope, x: A) !A {
+        var rmode = sc.rows;
+        rmode.out_f32 = true;
+        const y = try sc.keep(try exl3.linear.linearGroupedWith(sc.s, x, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
+        return if (mlx.mlx_array_dtype(y) == .float32) y else sc.astype(y, .float32);
     }
 };
 
@@ -318,17 +354,24 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
         const mid = try msc.keep(try loop_ops.loraDown(sc.s, h, stk.a_t));
         const mid0 = try msc.slice(mid, -1, 0, stk.r0);
         const mid1 = try msc.slice(mid, -1, stk.r0, stk.r0 + stk.r1);
-        const hf = if (p0.round == .trainer or p1.round == .trainer) try msc.astype(h, .float32) else none;
+        const need_hf = (p0.round == .trainer and ly.shared[0].stq == null) or (p1.round == .trainer and ly.shared[1].stq == null);
+        const hf = if (need_hf) try msc.astype(h, .float32) else none;
         {
             var bsc = sc.child();
             defer bsc.deinit();
-            const base0 = try ly.shared[0].apply(&bsc, if (p0.round == .trainer) hf else h);
+            const base0 = if (p0.round == .trainer)
+                (if (ly.shared[0].stq) |q| try q.applyF32Out(&bsc, h) else try ly.shared[0].apply(&bsc, hf))
+            else
+                try ly.shared[0].apply(&bsc, h);
             g = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base0, mid0, p0.b, p0.scale, p0.round, dt));
         }
         {
             var bsc = sc.child();
             defer bsc.deinit();
-            const base1 = try ly.shared[1].apply(&bsc, if (p1.round == .trainer) hf else h);
+            const base1 = if (p1.round == .trainer)
+                (if (ly.shared[1].stq) |q| try q.applyF32Out(&bsc, h) else try ly.shared[1].apply(&bsc, hf))
+            else
+                try ly.shared[1].apply(&bsc, h);
             u = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base1, mid1, p1.b, p1.scale, p1.round, dt));
         }
     } else {
@@ -508,14 +551,14 @@ pub fn linLora(sc: *Scope, lin: *const Lin, x: A, pair: ?LoraPair) !A {
     const dt = mlx.mlx_array_dtype(x);
     var bsc = sc.child();
     defer bsc.deinit();
-    const base = try lin.apply(&bsc, if (p.round == .trainer) try bsc.astype(x, .float32) else x);
+    const base = if (p.round == .trainer) try lin.applyF32Out(&bsc, x) else try lin.apply(&bsc, x);
     var lp = p;
     lp.out_dtype = dt;
     return sc.keep(try loop_ops.loraAddInto(sc.s, base, x, lp));
 }
 
 /// The site of `lin` over `x` with `pair` (null: `stock`, the projection the stock path made): a `trainer` pair
-/// takes its base from the f32 input so `(base_f32 + scale * delta)` rounds once to `dtype(x)`.
+/// takes its exact f32 base so `(base_f32 + scale * delta)` rounds once to `dtype(x)`.
 pub fn loraSite(sc: *Scope, lin: *const Lin, x: A, stock: A, pair: ?LoraPair) !A {
     const p = pair orelse return stock;
     if (p.zero or p.scale == 0.0) return stock;
@@ -525,7 +568,7 @@ pub fn loraSite(sc: *Scope, lin: *const Lin, x: A, stock: A, pair: ?LoraPair) !A
     if (p.round == .trainer) {
         var bsc = sc.child();
         defer bsc.deinit();
-        const base = try lin.apply(&bsc, try bsc.astype(x, .float32));
+        const base = try lin.applyF32Out(&bsc, x);
         return sc.keep(try loop_ops.loraAddInto(sc.s, base, x, lp));
     }
     return sc.keep(try loop_ops.loraAdd(sc.s, stock, x, lp));
@@ -1793,6 +1836,21 @@ pub fn fuseShared(lc: *LoadCtx, lins: []const *Lin) !?exl3.linear.Shared {
 /// `x` through the stacked bank `sh`: `outs[s]` is linear s's `[rows, width]` in x's dtype, owned by `sc`.
 pub fn sharedApply(sc: *Scope, sh: exl3.linear.Shared, dec: exl3.format.Decode, x: A, outs: []A) !void {
     try exl3.linear.linearSharedWith(sc.s, x, sh, dec, outs, .{ .rows = sc.rows });
+    for (outs, 0..) |o, i| _ = sc.keep(o) catch |e| {
+        for (outs[i + 1 ..]) |rest| _ = mlx.mlx_array_free(rest);
+        return e;
+    };
+}
+
+/// `x` through the stacked bank `sh` returning exact unrounded `.float32` without casting `bf16` inputs.
+pub fn sharedApplyF32Out(sc: *Scope, sh: exl3.linear.Shared, dec: exl3.format.Decode, x: A, outs: []A) !void {
+    var rmode = sc.rows;
+    rmode.out_f32 = true;
+    const dt = mlx.mlx_array_dtype(x);
+    const rows: c_int = @intCast(dim(x, 0));
+    if (!(dt == .bfloat16 and try exl3.linear.linearSharedGeo(sc.s, x, rows, sh, dec, outs, .{ .rows = rmode }))) {
+        try exl3.linear.linearSharedWith(sc.s, x, sh, dec, outs, .{ .rows = rmode });
+    }
     for (outs, 0..) |o, i| _ = sc.keep(o) catch |e| {
         for (outs[i + 1 ..]) |rest| _ = mlx.mlx_array_free(rest);
         return e;

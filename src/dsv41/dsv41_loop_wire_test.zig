@@ -332,6 +332,10 @@ const TinyServed = struct {
     was_engine: bool,
 
     fn open(gpa: std.mem.Allocator, loop_spec: dsv41_loop.LoopSpec, dspark: bool, on_engine: bool) !TinyServed {
+        return openWithCache(gpa, loop_spec, dspark, on_engine, 64 << 20);
+    }
+
+    fn openWithCache(gpa: std.mem.Allocator, loop_spec: dsv41_loop.LoopSpec, dspark: bool, on_engine: bool, cache_bytes: u64) !TinyServed {
         const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
         const io = std.Io.Threaded.global_single_threaded.io();
         const was_engine = mlx.engine.enabled;
@@ -342,7 +346,7 @@ const TinyServed = struct {
         errdefer cfg.deinit(gpa);
         cfg.expert_streaming = true;
         cfg.stream_mtp_head = dspark;
-        cfg.expert_cache_bytes = 64 << 20;
+        cfg.expert_cache_bytes = cache_bytes;
         cfg.expert_source_dir = try gpa.dupe(u8, dir);
         cfg.test_skip_warm = true;
         cfg.loop.spec = loop_spec;
@@ -623,6 +627,7 @@ test "dsv41 loop wire: joined multi-row decode with mixed thinking_mask is bit-e
     defer srv.deinit();
     const m = srv.model();
     m.serves_rows = true;
+    m.route_spec_rebuilds = std.math.maxInt(u32);
 
     const prompt = [_]u32{ 2, 6, 10, 14, 18, 22 };
     const step_tok = [_]u32{9};
@@ -743,6 +748,7 @@ test "dsv41 loop wire: DSpark verify partial accept and abortVerifyReq rollback 
     defer srv.deinit();
     const m = srv.model();
     m.serves_rows = true;
+    m.route_spec_rebuilds = std.math.maxInt(u32);
 
     const prompt = [_]u32{ 3, 7, 11, 15, 19, 23 };
     const verify_ids = [_]u32{ 5, 12, 20, 28 };
@@ -1103,4 +1109,140 @@ test "dsv41 loop wire: a non-thinking request under armed LoopCD releases its sh
         _ = try evalSlice(lg);
     }
     try testing.expectEqual(@as(usize, 40), (try dsv41_model.currentState(m)).?.n);
+}
+
+test "dsv41 loop wire: final core pass skips settleLast / settleLastRows without cd_ref (1 fewer drain, bit-exact) (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+
+    var tiny_cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_settle_skip", &tiny_cfg, .{});
+    defer gpa.free(exp_dir);
+
+    // Open with a budgeted expert cache so layers stream with route speculation (`spec.can == true`),
+    // and cd_omega > 0 so toggling cd_on / seg.loop_cd cleanly compares no-cd vs cd on the exact same model.
+    const cache_bytes = 3 * tiny_cfg.layers * try @import("dsv41_stream.zig").expertBytes(&tiny_cfg);
+    var srv = try TinyServed.openWithCache(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3, .cd_omega = 0.25, .cd_ref = .prev }, false, true, cache_bytes);
+    defer srv.deinit();
+    const m = srv.model();
+    m.serves_rows = true;
+    m.route_spec_rebuilds = std.math.maxInt(u32);
+
+    const prompt = [_]u32{ 3, 7, 11, 15, 19, 23 };
+    const step_tok = [_]u32{27};
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+
+    // 1. Solo rows=1: route_spec=true (skips final-pass settleLast when cd_on=false) == route_spec=false BIT-FOR-BIT,
+    //    and records strictly 1 fewer `settle_last` drain than when `cd_on=true`!
+    const solo_nospec = blk: {
+        var req: dsv41_model.Request = .{ .thinking = false };
+        defer req.deinit();
+        const sc = try dsv41_model.enterForward(m, &req);
+        defer sc.endForward();
+        m.loop.?.cd_on = false;
+        const was_spec = m.route_spec;
+        m.route_spec = false;
+        defer m.route_spec = was_spec;
+        const ap = m.arm(.prefill);
+        const p = try dsv41_model.extend(m, &prompt, .last);
+        ap.end();
+        _ = mlx.mlx_array_free(p);
+        const as = m.arm(.step);
+        defer as.end();
+        const s = try dsv41_model.extend(m, &step_tok, .last);
+        defer _ = mlx.mlx_array_free(s);
+        break :blk try gpa.dupe(f32, try evalSlice(s));
+    };
+    defer gpa.free(solo_nospec);
+
+    var solo_settles_nocd: u64 = 0;
+    const solo_spec = blk: {
+        var req: dsv41_model.Request = .{ .thinking = false };
+        defer req.deinit();
+        const sc = try dsv41_model.enterForward(m, &req);
+        defer sc.endForward();
+        m.loop.?.cd_on = false;
+        const ap = m.arm(.prefill);
+        const p = try dsv41_model.extend(m, &prompt, .last);
+        ap.end();
+        _ = mlx.mlx_array_free(p);
+        const as = m.arm(.step);
+        defer as.end();
+        const before = dsv41_weights.readsAt(.settle_last);
+        const s = try dsv41_model.extend(m, &step_tok, .last);
+        defer _ = mlx.mlx_array_free(s);
+        const vals = try gpa.dupe(f32, try evalSlice(s));
+        solo_settles_nocd = dsv41_weights.readsAt(.settle_last) - before;
+        break :blk vals;
+    };
+    defer gpa.free(solo_spec);
+    try testing.expectEqualSlices(f32, solo_nospec, solo_spec);
+
+    var solo_settles_cd: u64 = 0;
+    {
+        var req: dsv41_model.Request = .{ .thinking = true };
+        defer req.deinit();
+        const sc = try dsv41_model.enterForward(m, &req);
+        defer sc.endForward();
+        m.loop.?.cd_on = true;
+        const ap = m.arm(.prefill);
+        const p = try dsv41_model.extend(m, &prompt, .last);
+        ap.end();
+        _ = mlx.mlx_array_free(p);
+        const as = m.arm(.step);
+        defer as.end();
+        const before = dsv41_weights.readsAt(.settle_last);
+        const s = try dsv41_model.extend(m, &step_tok, .last);
+        defer _ = mlx.mlx_array_free(s);
+        _ = try evalSlice(s);
+        solo_settles_cd = dsv41_weights.readsAt(.settle_last) - before;
+    }
+    try testing.expect(solo_settles_cd >= 2);
+    try testing.expectEqual(solo_settles_cd - 1, solo_settles_nocd);
+
+    // 2. Joined rows=2: `loop_cd = false` on all rows skips final-pass `settleLastRows`, matching `solo_nospec`
+    //    bit-for-bit on every row and saving 1 `settle_last` drain vs `loop_cd = true`.
+    var reqs: [2]dsv41_model.Request = .{ .{ .thinking = false }, .{ .thinking = false } };
+    defer for (&reqs) |*r| r.deinit();
+    for (&reqs) |*r| {
+        const sc = try dsv41_model.enterForward(m, r);
+        defer sc.endForward();
+        m.loop.?.cd_on = false;
+        const ap = m.arm(.prefill);
+        defer ap.end();
+        const p = try dsv41_model.extend(m, &prompt, .last);
+        _ = mlx.mlx_array_free(p);
+    }
+    const ar = m.arm(.rows);
+    defer ar.end();
+    const segs_nocd = [_]dsv41_forward.Seg{
+        .{ .request = &reqs[0], .ids = &step_tok, .loop_cd = false },
+        .{ .request = &reqs[1], .ids = &step_tok, .loop_cd = false },
+    };
+    const b_j0 = dsv41_weights.readsAt(.settle_last);
+    const j_nocd = try dsv41_forward.extendRows(m, &segs_nocd);
+    defer _ = mlx.mlx_array_free(j_nocd);
+    const j_vals = try evalSlice(j_nocd);
+    const joined_settles_nocd = dsv41_weights.readsAt(.settle_last) - b_j0;
+    const V = m.cfg.vocab;
+    try testing.expectEqualSlices(f32, solo_nospec, j_vals[0..V]);
+    try testing.expectEqualSlices(f32, solo_nospec, j_vals[V .. 2 * V]);
+
+    const segs_cd = [_]dsv41_forward.Seg{
+        .{ .request = &reqs[0], .ids = &step_tok, .loop_cd = true },
+        .{ .request = &reqs[1], .ids = &step_tok, .loop_cd = false },
+    };
+    const b_j1 = dsv41_weights.readsAt(.settle_last);
+    const j_cd = try dsv41_forward.extendRows(m, &segs_cd);
+    defer _ = mlx.mlx_array_free(j_cd);
+    _ = try evalSlice(j_cd);
+    const joined_settles_cd = dsv41_weights.readsAt(.settle_last) - b_j1;
+    try testing.expect(joined_settles_cd >= 2);
+    try testing.expectEqual(joined_settles_cd - 1, joined_settles_nocd);
 }

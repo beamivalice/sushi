@@ -171,6 +171,8 @@ pub const RowsMode = struct {
     wide: bool = false,
     /// Input arrives f32, rounds to bf16 on read, and stores bf16-rounded f32 outputs.
     thru_bf16: bool = false,
+    /// Input stays in its dtype (e.g. bf16, widened to f32 in-register on read) and output leaves as exact unrounded `.float32`.
+    out_f32: bool = false,
     /// When `exact` is set and `rows > PROJECT_ROWS_MAX`, allows vocab-head shapes onto one NAX launch (`<= 16` rows) or row-32 INT8 NAX (`17..32` rows).
     lm_head_nax: bool = false,
     /// Routes `17..32`-row dense projections through precompiled INT8 NAX (`sushi_exl3_dense_row32_i8`) when eligible instead of `2x16` BF16 chunks.
