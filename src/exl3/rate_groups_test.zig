@@ -3840,8 +3840,9 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora matches unfu
     defer arena.deinit();
     const alloc = arena.allocator();
 
+    const device = @import("device.zig");
     const hidden: usize = 512;
-    const inter: usize = 256;
+    const inter: usize = 512;
     const topk: usize = 6;
     const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 40, 40 } };
     const experts = [_]u32{ 5, 5 };
@@ -3850,6 +3851,10 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora matches unfu
     defer f.deinit();
     var se = try sharedOf(&f);
     defer freeBank(&se.bank);
+    // Guarantee `inter >= 512` activates `fz_mid_lora_snax` + `SI=f32 / S_DOWN_NSPLIT=4` on NAX hardware.
+    if (device.current().has(.matrix_g17)) {
+        try t.expect(rg.sharedNaxActive(4, &f.rb, se));
+    }
 
     var prng = std.Random.DefaultPrng.init(0xC320);
     const rnd = prng.random();
@@ -3962,8 +3967,8 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora matches unfu
             .scale_u = if (cs.has_u) 0.75 else 0.0,
             .sushi_g = cs.sushi,
             .sushi_u = cs.sushi,
-            .mg_off = 0,
-            .mu_off = if (cs.stacked) @as(c_int, r0) else 0,
+            .mg_off = if (cs.has_g) 0 else -1,
+            .mu_off = if (cs.has_u) (if (cs.stacked) @as(c_int, r0) else 0) else 999999,
             .a_t_down = if (cs.has_d) a_d_arr else null,
             .b_down = if (cs.has_d) bd_w else null,
             .scale_down = if (cs.has_d) 0.6 else 0.0,
@@ -4109,6 +4114,18 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora matches unfu
         };
 
         // 2. Shared-folded LoRA with shared_nax_off = true -> MUST be 0-ULP bit-exact to unfused ref!
+        //    Also verify `opts.keep != null` is rejected when `shared_lora` is active.
+        if (ci == 3) {
+            var kept: rg.Kept = .{};
+            defer kept.deinit();
+            kernels.setDecodeParams(dec);
+            try t.expectEqual(@as(?mlx.mlx_array, null), try rg.moeDecodeClampedSharedFusedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), cs.out_dt, se, cs.limit, .{
+                .expand = epi,
+                .keep = &kept,
+                .shared_nax_off = true,
+                .shared_lora = sl,
+            }));
+        }
         kernels.setDecodeParams(dec);
         const got_exact = (try rg.moeDecodeClampedSharedFusedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), cs.out_dt, se, cs.limit, .{
             .expand = epi,
@@ -4170,5 +4187,387 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora matches unfu
         }
     }
     // Zero MLX fallbacks: every new kernel resolved strictly from precompiled sushi.metallib!
+    try t.expectEqual(lends_before, mlx.engine.stats().lends);
+}
+
+test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora covers R > 128 multi-tile loops and REDUCE_LORA_STRIPED (5120, topk=6)" {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    const prev_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = prev_eng;
+    mlx.engine.enabled = true;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    defer side_cache.dropAll(1);
+    defer kernels.setDecodeParams(.mul1);
+    const prev_prep = rg.prepared_force;
+    defer rg.prepared_force = prev_prep;
+    rg.prepared_force = true;
+
+    const device = @import("device.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const lends_before = mlx.engine.stats().lends;
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 40, 40 } };
+    const experts = [_]u32{ 5, 5 };
+
+    // Part A: Large ranks (r0=40, r1=36, rd=136 > 128) across L=1 (non-NAX) and L=4 (NAX + S_DOWN_NSPLIT=4),
+    // exercising multi-chunk `k0 += 32u` tiling in `fz_mid_lora`, `fz_mid_lora_snax`, and `reduce_fused_{shared,expand}_lora`.
+    {
+        const hidden: usize = 512;
+        const inter: usize = 512;
+        const topk: usize = 6;
+        const r0: usize = 40;
+        const r1: usize = 36;
+        const rd: usize = 136;
+        var f = try sharedLayer(alloc, s, hidden, inter, &rates, &experts, topk, 0xD110);
+        defer f.deinit();
+        var se = try sharedOf(&f);
+        defer freeBank(&se.bank);
+        if (device.current().has(.matrix_g17)) {
+            try t.expect(rg.sharedNaxActive(4, &f.rb, se));
+        }
+
+        var prng = std.Random.DefaultPrng.init(0xD120);
+        const rnd = prng.random();
+        const a_gu_f = try alloc.alloc(f32, (r0 + r1) * hidden);
+        const a_d_f = try alloc.alloc(f32, rd * inter);
+        const b_g_f = try alloc.alloc(f32, r0 * inter);
+        const b_u_f = try alloc.alloc(f32, r1 * inter);
+        const b_d_f = try alloc.alloc(f32, rd * hidden);
+        for (a_gu_f) |*v| v.* = (rnd.float(f32) * 2 - 1) * 0.02;
+        for (a_d_f) |*v| v.* = (rnd.float(f32) * 2 - 1) * 0.02;
+        for (b_g_f) |*v| v.* = (rnd.float(f32) * 2 - 1) * 0.02;
+        for (b_u_f) |*v| v.* = (rnd.float(f32) * 2 - 1) * 0.02;
+        for (b_d_f) |*v| v.* = (rnd.float(f32) * 2 - 1) * 0.02;
+
+        const a_gu_arr = try host_side.made(mlx.mlx_array_new_data(a_gu_f.ptr, &[_]c_int{ r0 + r1, hidden }, 2, .float32));
+        defer _ = mlx.mlx_array_free(a_gu_arr);
+        const a_d_arr = try host_side.made(mlx.mlx_array_new_data(a_d_f.ptr, &[_]c_int{ rd, inter }, 2, .float32));
+        defer _ = mlx.mlx_array_free(a_d_arr);
+        const b_g_arr = try host_side.made(mlx.mlx_array_new_data(b_g_f.ptr, &[_]c_int{ r0, inter }, 2, .float32));
+        defer _ = mlx.mlx_array_free(b_g_arr);
+        const b_u_arr = try host_side.made(mlx.mlx_array_new_data(b_u_f.ptr, &[_]c_int{ r1, inter }, 2, .float32));
+        defer _ = mlx.mlx_array_free(b_u_arr);
+        const b_d_arr = try host_side.made(mlx.mlx_array_new_data(b_d_f.ptr, &[_]c_int{ rd, hidden }, 2, .float32));
+        defer _ = mlx.mlx_array_free(b_d_arr);
+
+        for ([_]struct { rows: usize, expand: bool }{
+            .{ .rows = 1, .expand = false },
+            .{ .rows = 4, .expand = false },
+            .{ .rows = 4, .expand = true },
+        }) |sub| {
+            try f.redraw(alloc, sub.rows, 400, null, 0xD200 + sub.rows + @intFromBool(sub.expand));
+            const xb = try rg.cast(s, f.x, .bfloat16);
+            defer _ = mlx.mlx_array_free(xb);
+            const r: c_int = @intCast(sub.rows);
+            const zeros = try rg.zeroSlots(sub.rows);
+            const mid_gu = try loraDownTestMatmul(s, xb, a_gu_arr);
+            defer _ = mlx.mlx_array_free(mid_gu);
+
+            var xa: mlx.mlx_array = .{ .ctx = null };
+            defer if (xa.ctx != null) {
+                _ = mlx.mlx_array_free(xa);
+            };
+            var pa: mlx.mlx_array = .{ .ctx = null };
+            defer if (pa.ctx != null) {
+                _ = mlx.mlx_array_free(pa);
+            };
+            var ca: mlx.mlx_array = .{ .ctx = null };
+            defer if (ca.ctx != null) {
+                _ = mlx.mlx_array_free(ca);
+            };
+            var epi: ?rg.StreamExpand = null;
+            if (sub.expand) {
+                const xs = try alloc.alloc(u16, sub.rows * 4 * hidden);
+                for (xs) |*v| v.* = roundBf16((rnd.float(f32) * 2 - 1) * 10);
+                const post = try alloc.alloc(f32, sub.rows * 4);
+                for (post) |*v| v.* = rnd.float(f32) * 1.1;
+                const comb = try alloc.alloc(f32, sub.rows * 16);
+                for (comb) |*v| v.* = rnd.float(f32);
+                xa = try host_side.made(mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ r, 4, hidden }, 3, .bfloat16));
+                pa = try host_side.made(mlx.mlx_array_new_data(post.ptr, &[_]c_int{ r, 4 }, 2, .float32));
+                ca = try host_side.made(mlx.mlx_array_new_data(comb.ptr, &[_]c_int{ r, 4, 4 }, 3, .float32));
+                epi = .{ .x = xa, .post = pa, .comb = ca };
+            }
+
+            const sl: rg.SharedLora = .{
+                .mid_g = mid_gu,
+                .mid_u = mid_gu,
+                .b_g = b_g_arr,
+                .b_u = b_u_arr,
+                .scale_g = 0.5,
+                .scale_u = 0.75,
+                .mg_off = 0,
+                .mu_off = r0,
+                .a_t_down = a_d_arr,
+                .b_down = b_d_arr,
+                .scale_down = 0.6,
+                .down_fn = loraDownTestMatmul,
+            };
+
+            // Exact host unfused reference (non-NAX).
+            kernels.setDecodeParams(se.dec);
+            const pg = try kernels.prepareIndexed(s, xb, se.bank.gate.suh, zeros);
+            defer _ = mlx.mlx_array_free(pg);
+            const pu = try kernels.prepareIndexed(s, xb, se.bank.up.suh, zeros);
+            defer _ = mlx.mlx_array_free(pu);
+            const spair = (try kernels.indexedPairCoopF16(s, pg, pu, se.bank.gate.trellis, se.bank.up.trellis, zeros)) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(spair[0]);
+            defer _ = mlx.mlx_array_free(spair[1]);
+            const bg_arr = try kernels.finishIndexedAs(s, spair[0], se.bank.gate.svh, zeros, .float32);
+            defer _ = mlx.mlx_array_free(bg_arr);
+            const bu_arr = try kernels.finishIndexedAs(s, spair[1], se.bank.up.svh, zeros, .float32);
+            defer _ = mlx.mlx_array_free(bu_arr);
+            var c_bg = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c_bg);
+            var c_bu = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c_bu);
+            var c_mg = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c_mg);
+            const bg_s = std.mem.bytesAsSlice(f32, try bytesOf(s, bg_arr, &c_bg));
+            const bu_s = std.mem.bytesAsSlice(f32, try bytesOf(s, bu_arr, &c_bu));
+            const mg_s = std.mem.bytesAsSlice(f32, try bytesOf(s, mid_gu, &c_mg));
+            const sact_u16 = try alloc.alloc(u16, sub.rows * inter);
+            for (0..sub.rows) |row| {
+                for (0..inter) |col| {
+                    var ag: f32 = 0;
+                    for (0..r0) |k| ag += mg_s[row * (r0 + r1) + k] * b_g_f[k * inter + col];
+                    var au: f32 = 0;
+                    for (0..r1) |k| au += mg_s[row * (r0 + r1) + r0 + k] * b_u_f[k * inter + col];
+                    const g = @min(hostLoraAddRoundBf16(bg_s[row * inter + col], 0.5 * ag, true, false), @as(f32, 7.0));
+                    const u = std.math.clamp(hostLoraAddRoundBf16(bu_s[row * inter + col], 0.75 * au, true, false), @as(f32, -7.0), @as(f32, 7.0));
+                    sact_u16[row * inter + col] = roundBf16((g * hostSigmoidF32(g)) * u);
+                }
+            }
+            const sact_arr = try host_side.made(mlx.mlx_array_new_data(sact_u16.ptr, &[_]c_int{ r, inter }, 2, .bfloat16));
+            defer _ = mlx.mlx_array_free(sact_arr);
+            const pd = try kernels.prepareIndexed(s, sact_arr, se.bank.down.suh, zeros);
+            defer _ = mlx.mlx_array_free(pd);
+            const sdn = try kernels.indexedGemvCoopF16(s, pd, se.bank.down.trellis, zeros);
+            defer _ = mlx.mlx_array_free(sdn);
+            const bd_arr = try kernels.finishIndexedAs(s, sdn, se.bank.down.svh, zeros, .float32);
+            defer _ = mlx.mlx_array_free(bd_arr);
+            var c_bd = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c_bd);
+            const bd_s = std.mem.bytesAsSlice(f32, try bytesOf(s, bd_arr, &c_bd));
+            const md_arr = try loraDownTestMatmul(s, sact_arr, a_d_arr);
+            defer _ = mlx.mlx_array_free(md_arr);
+            var c_md = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c_md);
+            const md_s = std.mem.bytesAsSlice(f32, try bytesOf(s, md_arr, &c_md));
+            const sy_u16 = try alloc.alloc(u16, sub.rows * hidden);
+            for (0..sub.rows) |row| {
+                for (0..hidden) |col| {
+                    var ad: f32 = 0;
+                    for (0..rd) |k| ad += md_s[row * rd + k] * b_d_f[k * hidden + col];
+                    sy_u16[row * hidden + col] = roundBf16(hostLoraAddRoundBf16(bd_s[row * hidden + col], 0.6 * ad, true, false));
+                }
+            }
+            const sy_arr = try host_side.made(mlx.mlx_array_new_data(sy_u16.ptr, &[_]c_int{ r, hidden }, 2, .bfloat16));
+            defer _ = mlx.mlx_array_free(sy_arr);
+
+            kernels.setDecodeParams(dec);
+            const want = try rg.moeDecodeClampedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, sy_arr, null, 7, .{
+                .expand = epi,
+                .routed_nax_off = true,
+            });
+            defer _ = mlx.mlx_array_free(want);
+
+            // 0-ULP bit-exact with shared_nax_off = true across R=40/36/136 multi-tile loops.
+            kernels.setDecodeParams(dec);
+            const got_exact = (try rg.moeDecodeClampedSharedFusedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, se, 7, .{
+                .expand = epi,
+                .shared_nax_off = true,
+                .shared_lora = sl,
+            })) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(got_exact);
+            var cw = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cw);
+            var cg = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cg);
+            const pair_b = try bytesPair(s, want, got_exact, &cw, &cg);
+            try t.expectEqualSlices(u8, pair_b[0], pair_b[1]);
+
+            // NAX path (`fz_mid_lora_snax` + `SI=f32 / S_DOWN_NSPLIT=4`) at rows=4.
+            if (sub.rows >= 4) {
+                kernels.setDecodeParams(dec);
+                const got_nax = (try rg.moeDecodeClampedSharedFusedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, se, 7, .{
+                    .expand = epi,
+                    .shared_nax_off = false,
+                    .shared_lora = sl,
+                })) orelse return error.TestUnexpectedResult;
+                defer _ = mlx.mlx_array_free(got_nax);
+                var ref_f = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ref_f);
+                var nax_f = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(nax_f);
+                try mlx.check(mlx.mlx_astype(&ref_f, want, .float32, s));
+                try mlx.check(mlx.mlx_astype(&nax_f, got_nax, .float32, s));
+                const ev = mlx.mlx_vector_array_new_data(&.{ ref_f, nax_f }, 2);
+                defer _ = mlx.mlx_vector_array_free(ev);
+                try mlx.check(mlx.mlx_eval(ev));
+                const wv = (mlx.mlx_array_data_float32(ref_f) orelse return error.Unreadable)[0..mlx.mlx_array_size(ref_f)];
+                const gv = (mlx.mlx_array_data_float32(nax_f) orelse return error.Unreadable)[0..mlx.mlx_array_size(nax_f)];
+                var max_diff: f32 = 0;
+                var max_ref: f32 = 0;
+                for (wv, gv) |a, b| {
+                    try t.expect(std.math.isFinite(b));
+                    max_diff = @max(max_diff, @abs(a - b));
+                    max_ref = @max(max_ref, @abs(a));
+                }
+                try t.expect(max_diff <= @max(@as(f32, 2e-2), max_ref * 1e-2));
+            }
+        }
+    }
+
+    // Part B: `REDUCE_LORA_STRIPED` (`ODIM=5120, TOPK=6, S_DOWN_NSPLIT=1, expand=false`) with multi-tile `rd=40`.
+    {
+        const hidden: usize = 5120;
+        const inter: usize = 512;
+        const topk: usize = 6;
+        const r0: usize = 8;
+        const r1: usize = 8;
+        const rd: usize = 40;
+        const s_rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 40, 40 } };
+        const s_experts = [_]u32{ 4, 4 };
+        var f = try sharedLayer(alloc, s, hidden, inter, &s_rates, &s_experts, topk, 0xD310);
+        defer f.deinit();
+        var se = try sharedOf(&f);
+        defer freeBank(&se.bank);
+        try f.redraw(alloc, 1, 400, null, 0xD311);
+        const xb = try rg.cast(s, f.x, .bfloat16);
+        defer _ = mlx.mlx_array_free(xb);
+        const zeros = try rg.zeroSlots(1);
+
+        var prng = std.Random.DefaultPrng.init(0xD320);
+        const rnd = prng.random();
+        const a_gu_f = try alloc.alloc(f32, (r0 + r1) * hidden);
+        const a_d_f = try alloc.alloc(f32, rd * inter);
+        const b_g_f = try alloc.alloc(f32, r0 * inter);
+        const b_u_f = try alloc.alloc(f32, r1 * inter);
+        const b_d_f = try alloc.alloc(f32, rd * hidden);
+        for (a_gu_f) |*v| v.* = (rnd.float(f32) * 2 - 1) * 0.01;
+        for (a_d_f) |*v| v.* = (rnd.float(f32) * 2 - 1) * 0.02;
+        for (b_g_f) |*v| v.* = (rnd.float(f32) * 2 - 1) * 0.02;
+        for (b_u_f) |*v| v.* = (rnd.float(f32) * 2 - 1) * 0.02;
+        for (b_d_f) |*v| v.* = (rnd.float(f32) * 2 - 1) * 0.02;
+
+        const a_gu_arr = try host_side.made(mlx.mlx_array_new_data(a_gu_f.ptr, &[_]c_int{ r0 + r1, hidden }, 2, .float32));
+        defer _ = mlx.mlx_array_free(a_gu_arr);
+        const a_d_arr = try host_side.made(mlx.mlx_array_new_data(a_d_f.ptr, &[_]c_int{ rd, inter }, 2, .float32));
+        defer _ = mlx.mlx_array_free(a_d_arr);
+        const b_g_arr = try host_side.made(mlx.mlx_array_new_data(b_g_f.ptr, &[_]c_int{ r0, inter }, 2, .float32));
+        defer _ = mlx.mlx_array_free(b_g_arr);
+        const b_u_arr = try host_side.made(mlx.mlx_array_new_data(b_u_f.ptr, &[_]c_int{ r1, inter }, 2, .float32));
+        defer _ = mlx.mlx_array_free(b_u_arr);
+        const b_d_arr = try host_side.made(mlx.mlx_array_new_data(b_d_f.ptr, &[_]c_int{ rd, hidden }, 2, .float32));
+        defer _ = mlx.mlx_array_free(b_d_arr);
+
+        const mid_gu = try loraDownTestMatmul(s, xb, a_gu_arr);
+        defer _ = mlx.mlx_array_free(mid_gu);
+        const sl: rg.SharedLora = .{
+            .mid_g = mid_gu,
+            .mid_u = mid_gu,
+            .b_g = b_g_arr,
+            .b_u = b_u_arr,
+            .scale_g = 0.5,
+            .scale_u = 0.75,
+            .mg_off = 0,
+            .mu_off = r0,
+            .a_t_down = a_d_arr,
+            .b_down = b_d_arr,
+            .scale_down = 0.6,
+            .down_fn = loraDownTestMatmul,
+        };
+
+        kernels.setDecodeParams(se.dec);
+        const pg = try kernels.prepareIndexed(s, xb, se.bank.gate.suh, zeros);
+        defer _ = mlx.mlx_array_free(pg);
+        const pu = try kernels.prepareIndexed(s, xb, se.bank.up.suh, zeros);
+        defer _ = mlx.mlx_array_free(pu);
+        const spair = (try kernels.indexedPairCoopF16(s, pg, pu, se.bank.gate.trellis, se.bank.up.trellis, zeros)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(spair[0]);
+        defer _ = mlx.mlx_array_free(spair[1]);
+        const bg_arr = try kernels.finishIndexedAs(s, spair[0], se.bank.gate.svh, zeros, .float32);
+        defer _ = mlx.mlx_array_free(bg_arr);
+        const bu_arr = try kernels.finishIndexedAs(s, spair[1], se.bank.up.svh, zeros, .float32);
+        defer _ = mlx.mlx_array_free(bu_arr);
+        var c_bg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c_bg);
+        var c_bu = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c_bu);
+        var c_mg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c_mg);
+        const bg_s = std.mem.bytesAsSlice(f32, try bytesOf(s, bg_arr, &c_bg));
+        const bu_s = std.mem.bytesAsSlice(f32, try bytesOf(s, bu_arr, &c_bu));
+        const mg_s = std.mem.bytesAsSlice(f32, try bytesOf(s, mid_gu, &c_mg));
+        const sact_u16 = try alloc.alloc(u16, inter);
+        for (0..inter) |col| {
+            var ag: f32 = 0;
+            for (0..r0) |k| ag += mg_s[k] * b_g_f[k * inter + col];
+            var au: f32 = 0;
+            for (0..r1) |k| au += mg_s[r0 + k] * b_u_f[k * inter + col];
+            const g = @min(hostLoraAddRoundBf16(bg_s[col], 0.5 * ag, true, false), @as(f32, 7.0));
+            const u = std.math.clamp(hostLoraAddRoundBf16(bu_s[col], 0.75 * au, true, false), @as(f32, -7.0), @as(f32, 7.0));
+            sact_u16[col] = roundBf16((g * hostSigmoidF32(g)) * u);
+        }
+        const sact_arr = try host_side.made(mlx.mlx_array_new_data(sact_u16.ptr, &[_]c_int{ 1, inter }, 2, .bfloat16));
+        defer _ = mlx.mlx_array_free(sact_arr);
+        const pd = try kernels.prepareIndexed(s, sact_arr, se.bank.down.suh, zeros);
+        defer _ = mlx.mlx_array_free(pd);
+        const sdn = try kernels.indexedGemvCoopF16(s, pd, se.bank.down.trellis, zeros);
+        defer _ = mlx.mlx_array_free(sdn);
+        const bd_arr = try kernels.finishIndexedAs(s, sdn, se.bank.down.svh, zeros, .float32);
+        defer _ = mlx.mlx_array_free(bd_arr);
+        var c_bd = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c_bd);
+        const bd_s = std.mem.bytesAsSlice(f32, try bytesOf(s, bd_arr, &c_bd));
+        const md_arr = try loraDownTestMatmul(s, sact_arr, a_d_arr);
+        defer _ = mlx.mlx_array_free(md_arr);
+        var c_md = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c_md);
+        const md_s = std.mem.bytesAsSlice(f32, try bytesOf(s, md_arr, &c_md));
+        const sy_u16 = try alloc.alloc(u16, hidden);
+        for (0..hidden) |col| {
+            var ad: f32 = 0;
+            for (0..rd) |k| ad += md_s[k] * b_d_f[k * hidden + col];
+            sy_u16[col] = roundBf16(hostLoraAddRoundBf16(bd_s[col], 0.6 * ad, true, false));
+        }
+        const sy_arr = try host_side.made(mlx.mlx_array_new_data(sy_u16.ptr, &[_]c_int{ 1, hidden }, 2, .bfloat16));
+        defer _ = mlx.mlx_array_free(sy_arr);
+
+        kernels.setDecodeParams(dec);
+        const want = try rg.moeDecodeClampedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, sy_arr, null, 7, .{ .routed_nax_off = true });
+        defer _ = mlx.mlx_array_free(want);
+
+        kernels.setDecodeParams(dec);
+        const got = (try rg.moeDecodeClampedSharedFusedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, se, 7, .{
+            .shared_nax_off = true,
+            .shared_lora = sl,
+        })) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got);
+        var cw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cw);
+        var cg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cg);
+        const pair_b = try bytesPair(s, want, got, &cw, &cg);
+        try t.expectEqualSlices(u8, pair_b[0], pair_b[1]);
+
+        // Repeat with identical config compiles 0 late PSOs.
+        const p_before = mlx.engine.pipelinesMade().count;
+        const got2 = (try rg.moeDecodeClampedSharedFusedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, se, 7, .{
+            .shared_nax_off = true,
+            .shared_lora = sl,
+        })) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got2);
+        try mlx.check(mlx.mlx_array_eval(got2));
+        try t.expectEqual(p_before, mlx.engine.pipelinesMade().count);
+    }
+
     try t.expectEqual(lends_before, mlx.engine.stats().lends);
 }

@@ -396,6 +396,7 @@ fn sharedBankRaw(ly: *const Layer) ?exl3.rate_groups.SharedExpert {
         ly.shared[1].stq orelse return null,
         ly.shared[2].stq orelse return null,
     };
+    if (!std.meta.eql(q[0].dec, q[1].dec) or !std.meta.eql(q[0].dec, q[2].dec)) return null;
     return .{
         .bank = .{ .gate = q[0].p, .up = q[1].p, .down = q[2].p },
         .dec = q[0].dec,

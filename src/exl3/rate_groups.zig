@@ -1324,6 +1324,8 @@ const ValidSharedLora = struct {
     has_d: bool,
     mg_stride: c_int,
     mu_stride: c_int,
+    mg_off: c_int,
+    mu_off: c_int,
     rg: c_int,
     ru: c_int,
     rd: c_int,
@@ -1337,9 +1339,11 @@ fn validateSharedLora(sl: SharedLora, rb: *const Ragged, rows: c_int, out_dtype:
     const has_g = sl.mid_g != null and sl.b_g != null and sl.scale_g != 0.0;
     const has_u = sl.mid_u != null and sl.b_u != null and sl.scale_u != 0.0;
     const has_d = sl.a_t_down != null and sl.b_down != null and sl.scale_down != 0.0;
-    if (!has_g and !has_u and !has_d) return .{ .has_g = false, .has_u = false, .has_d = false, .mg_stride = 0, .mu_stride = 0, .rg = 0, .ru = 0, .rd = 0 };
+    if (!has_g and !has_u and !has_d) return .{ .has_g = false, .has_u = false, .has_d = false, .mg_stride = 0, .mu_stride = 0, .mg_off = 0, .mu_off = 0, .rg = 0, .ru = 0, .rd = 0 };
     var mg_stride: c_int = 0;
     var mu_stride: c_int = 0;
+    var mg_off: c_int = 0;
+    var mu_off: c_int = 0;
     var rg: c_int = 0;
     var ru: c_int = 0;
     var rd: c_int = 0;
@@ -1353,6 +1357,7 @@ fn validateSharedLora(sl: SharedLora, rb: *const Ragged, rows: c_int, out_dtype:
         if (msh[1] <= 0 or msh[1] > 65535 or bsh[0] <= 0 or bsh[0] > 65535) return null;
         if (sl.mg_off < 0 or sl.mg_off > 65535 or sl.mg_off + bsh[0] > msh[1]) return null;
         mg_stride = msh[1];
+        mg_off = sl.mg_off;
         rg = bsh[0];
     }
     if (has_u) {
@@ -1365,6 +1370,7 @@ fn validateSharedLora(sl: SharedLora, rb: *const Ragged, rows: c_int, out_dtype:
         if (msh[1] <= 0 or msh[1] > 65535 or bsh[0] <= 0 or bsh[0] > 65535) return null;
         if (sl.mu_off < 0 or sl.mu_off > 65535 or sl.mu_off + bsh[0] > msh[1]) return null;
         mu_stride = msh[1];
+        mu_off = sl.mu_off;
         ru = bsh[0];
     }
     if (has_g and has_u and mlx.mlx_array_dtype(sl.b_g.?) != mlx.mlx_array_dtype(sl.b_u.?)) return null;
@@ -1384,7 +1390,7 @@ fn validateSharedLora(sl: SharedLora, rb: *const Ragged, rows: c_int, out_dtype:
         }
         rd = bsh[0];
     }
-    return .{ .has_g = has_g, .has_u = has_u, .has_d = has_d, .mg_stride = mg_stride, .mu_stride = mu_stride, .rg = rg, .ru = ru, .rd = rd };
+    return .{ .has_g = has_g, .has_u = has_u, .has_d = has_d, .mg_stride = mg_stride, .mu_stride = mu_stride, .mg_off = mg_off, .mu_off = mu_off, .rg = rg, .ru = ru, .rd = rd };
 }
 
 /// Per-call options for `moeDecodeClampedSharedFusedWith`.
@@ -1426,6 +1432,8 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
         const vl = validateSharedLora(sl, rb, rows, out_dtype, opts.expand) orelse return null;
         break :blk if (vl.has_g or vl.has_u or vl.has_d) vl else null;
     } else null;
+    // `Kept` + `moeDecodeClampedSharedRedo` do not preserve down-LoRA state.
+    if (valid_lora != null and opts.keep != null) return null;
     if (dp.routed_nax_prefill and valid_lora == null and opts.keep == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32 and rb.count <= DIRECT_PLANES and sharedServed(se, rb)) {
         if (try moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, se, true)) |y| {
             routed_nax_calls += 1;
@@ -1540,9 +1548,9 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
             (if (vl.has_d) @as(c_int, 4) else 0);
         const fl_a = try scalarI32(s, flags_val);
         defer _ = mlx.mlx_array_free(fl_a);
-        const mg_pack = try scalarI32(s, @bitCast(@as(u32, @intCast(vl.mg_stride)) | (@as(u32, @intCast(sl.mg_off)) << 16)));
+        const mg_pack = try scalarI32(s, @bitCast(@as(u32, @intCast(vl.mg_stride)) | (@as(u32, @intCast(vl.mg_off)) << 16)));
         defer _ = mlx.mlx_array_free(mg_pack);
-        const mu_pack = try scalarI32(s, @bitCast(@as(u32, @intCast(vl.mu_stride)) | (@as(u32, @intCast(sl.mu_off)) << 16)));
+        const mu_pack = try scalarI32(s, @bitCast(@as(u32, @intCast(vl.mu_stride)) | (@as(u32, @intCast(vl.mu_off)) << 16)));
         defer _ = mlx.mlx_array_free(mu_pack);
         const r_pack = try scalarI32(s, @bitCast(@as(u32, @intCast(vl.rg)) | (@as(u32, @intCast(vl.ru)) << 16)));
         defer _ = mlx.mlx_array_free(r_pack);
