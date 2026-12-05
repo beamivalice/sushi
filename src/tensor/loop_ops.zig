@@ -8,7 +8,7 @@
 //! - Fused cross-pass mix (`rmsNormOnePlus` -> `loraDownStream` -> `cross_up_mix`, `crossMix`,
 //!   `crossMixInto`): 3 dispatches, 0 transposes/copies, optional 0-B in-place write over `h_cur`.
 //! - Single-pass vectorized masked `loopCdHidden` / `loopCdHiddenMode` with host short-circuit.
-//! Every custom kernel resolves strictly to 6 precompiled `fc_dtype` functions in `sushi.metallib`
+//! Every custom kernel resolves strictly to 7 precompiled `fc_dtype` functions in `sushi.metallib`
 //! with zero runtime Metal compilation and bit-exact `L = 1..32` joined-row parity vs solo `L = 1`.
 
 const std = @import("std");
@@ -21,9 +21,9 @@ pub const S = mlx.mlx_stream;
 
 const Def = metal_def.Def;
 
-/// Row counts at or below this threshold take the 1-row-per-tile decode arm (`TILE_M = 1`),
-/// while wide prefill (`L > 32`) tiles 4 rows per threadgroup (`TILE_M = 4`) or Cooler `matmul`
-/// when `dtype(x) == dtype(a_t)`. Both preserve per-row K-reduction order.
+/// Row counts at or below this threshold take the 1-row-per-tile decode/verify arm (`TILE_M = 1`),
+/// maximizing threadgroup occupancy while keeping adapter weights SLC-resident. Wide prefill (`L > 32`)
+/// uses Cooler's NAX `matmul` (or `TILE_M = 4` fallback), preserving exact per-row K-reduction order.
 pub const joined_rows_cap: usize = 32;
 
 pub const Round = enum { trainer, sushi };
@@ -56,7 +56,7 @@ pub const EntryBuffers = struct {
     s_hat_mode: SHatMode = .rms_match,
     /// When true, `gs` already holds pre-baked `tanh(gs)` and `tanh` is skipped.
     gs_is_tanh: bool = false,
-    /// When true (`v4` RMS-matched delta), scales `delta = mid @ b` to match `rms(anchor)` in registers.
+    /// When true (`v4` RMS-matched delta), scales `delta = mid @ b` to match `rms(anchor)` per stream.
     delta_rms_match: bool = false,
     eps: f32 = 1e-6,
 };
@@ -83,14 +83,14 @@ pub const CrossMixBuffers = struct {
     gamma: A,
     /// Optional zero-centered RMSNorm weight (`1 + w`), `.float32`, `[dim]` or `[hc, dim]`.
     norm_w: ?A = null,
-    /// When true (`v4` RMS-matched delta), scales `delta = mid @ b` to match `rms(h_cur)` in registers.
+    /// When true (`v4` RMS-matched delta), scales `delta = mid @ b` to match `rms(h_cur)` per stream.
     delta_rms_match: bool = false,
     eps: f32 = 1e-6,
 };
 
 /// Optional modifiers for direct `crossUpMixWith` / `crossUpMixIntoWith` calls.
 pub const CrossUpOpts = struct {
-    /// When true (`v4` RMS-matched delta), scales `delta = mid @ b` to match `rms(h_cur)` in registers.
+    /// When true (`v4` RMS-matched delta), scales `delta = mid @ b` to match `rms(h_cur)` per stream.
     delta_rms_match: bool = false,
     eps: f32 = 1e-6,
 };
@@ -356,6 +356,7 @@ pub const LOOP_PROJ_SOURCE =
     \\const int G = (LAYOUT == 0) ? 1 : ((LAYOUT == 1) ? base_shape[1] : base_shape[0]);
     \\const int N = (LAYOUT == 0) ? base_shape[1] : base_shape[2];
     \\const int R = (LAYOUT == 0) ? mid_shape[1] : mid_shape[2];
+    \\const bool mid_bcast = (LAYOUT == 1) && (mid_shape[1] == 1);
     \\if (r0 >= L) return;
     \\const int m_act = metal::min(4, L - r0);
     \\size_t r_idx[4];
@@ -375,7 +376,10 @@ pub const LOOP_PROJ_SOURCE =
     \\for (int k0 = 0; k0 < R; k0 += 128) {
     \\  const int ck = metal::min(128, R - k0);
     \\  if (int(tid) < ck) {
-    \\    for (int m = 0; m < m_act; ++m) s_mid[m][tid] = mid_f[r_idx[m] * size_t(R) + size_t(k0) + size_t(tid)];
+    \\    for (int m = 0; m < m_act; ++m) {
+    \\      const size_t mr = mid_bcast ? size_t(r0 + m) : r_idx[m];
+    \\      s_mid[m][tid] = mid_f[mr * size_t(R) + size_t(k0) + size_t(tid)];
+    \\    }
     \\  }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  if (n < N) {
@@ -768,134 +772,79 @@ pub const LORA_UP_EXPAND_SOURCE =
     \\}
 ;
 
-/// Header for Kernel 6 (`sushi_loop_up_mix_rms`): register-cached single-pass `v4` `delta_rms_match`
-/// for both `entryUpMix` (`MODE == 0`) and `crossUpMix`/`crossUpMixInto` (`MODE == 1`) with `D <= 8192`.
-pub const UP_MIX_RMS_HEADER = LOOP_HEADER ++ "\n" ++
-    \\template <int CAP>
-    \\inline void sushi_loop_up_mix_rms_body(
-    \\    const device uint8_t* base,
-    \\    const device uint8_t* aux,
-    \\    const device float* mid,
-    \\    const device uint8_t* b,
-    \\    const device float* p0,
-    \\    const device float* p1,
-    \\    const device float* p2,
-    \\    const device float* stats,
-    \\    device uint8_t* out,
-    \\    int flags,
-    \\    float eps,
-    \\    int r,
-    \\    int g,
-    \\    int hc,
-    \\    int D,
-    \\    int R,
-    \\    uint tid,
-    \\    uint lane,
-    \\    uint sg,
-    \\    threadgroup float* s_mid,
-    \\    threadgroup float* tg1,
-    \\    threadgroup float2* tg2,
-    \\    int MODE,
-    \\    bool GROUPED_W,
-    \\    int T_DT,
-    \\    int WT_DT,
-    \\    int OT_DT) {
-    \\  #pragma clang fp contract(off)
-    \\  const size_t ri = size_t(r) * size_t(hc) + size_t(g);
-    \\  const size_t row_base = ri * size_t(D);
-    \\  const size_t mid_row = ri * size_t(R);
-    \\  const size_t b_base = GROUPED_W ? (size_t(g) * size_t(R) * size_t(D)) : 0u;
-    \\  float acc[CAP];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int c = 0; c < CAP; ++c) acc[c] = 0.0f;
-    \\  for (int k0 = 0; k0 < R; k0 += 128) {
-    \\    const int ck = metal::min(128, R - k0);
-    \\    if (int(tid) < ck) s_mid[tid] = mid[mid_row + size_t(k0) + size_t(tid)];
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    for (int k = 0; k < ck; ++k) {
-    \\      const float mv = s_mid[k];
-    \\      const size_t b_row = b_base + size_t(k0 + k) * size_t(D);
-    \\      #pragma clang loop unroll(full)
-    \\      for (int c = 0; c < CAP; ++c) {
-    \\        const int d = int(tid) + c * 256;
-    \\        if (d < D) acc[c] += mv * sushi_loop_ld(b, b_row + size_t(d), WT_DT);
-    \\      }
-    \\    }
-    \\    if (k0 + 128 < R) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  }
-    \\  if (MODE == 0) {
-    \\    float ss_acc = 0.0f;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int c = 0; c < CAP; ++c) {
-    \\      const int d = int(tid) + c * 256;
-    \\      if (d < D) ss_acc += acc[c] * acc[c];
-    \\    }
-    \\    const float tot_acc = sushi_loop_tg_sum1(ss_acc, lane, sg, tg1);
-    \\    const float rms_s = stats[ri * 3u];
-    \\    const float rms_a = stats[ri * 3u + 1u];
-    \\    const float s_scale = stats[ri * 3u + 2u];
-    \\    const float d_scale = (tot_acc > 0.0f) ? (rms_a / metal::precise::sqrt(tot_acc / float(D) + eps)) : 0.0f;
-    \\    const bool gs_is_tanh = (flags & 2) != 0;
-    \\    const bool gs_per_hc = (flags & 4) != 0;
-    \\    const bool gm_per_hc = (flags & 8) != 0;
-    \\    const uint norm_mode = (uint(flags) >> 4u) & 3u;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int c = 0; c < CAP; ++c) {
-    \\      const int d = int(tid) + c * 256;
-    \\      if (d < D) {
-    \\        const size_t idx = row_base + size_t(d);
-    \\        const float gsv = p0[(gs_per_hc ? (size_t(g) * size_t(D)) : 0u) + size_t(d)];
-    \\        const float gmv = p1[(gm_per_hc ? (size_t(g) * size_t(D)) : 0u) + size_t(d)];
-    \\        const float g_s = gs_is_tanh ? gsv : metal::precise::tanh(gsv);
-    \\        if (g_s == 0.0f && gmv == 0.0f) {
-    \\          sushi_loop_cp(out, base, idx, T_DT);
-    \\        } else {
-    \\          const float nw = norm_mode == 1u ? (1.0f + p2[d]) : (norm_mode == 2u ? (1.0f + p2[size_t(g) * size_t(D) + size_t(d)]) : 1.0f);
-    \\          const float af = sushi_loop_ld(base, idx, T_DT);
-    \\          const float ns = (sushi_loop_ld(aux, idx, T_DT) / rms_s) * nw;
-    \\          const float s_hat = ns * s_scale;
-    \\          const float mixed = af + g_s * (s_hat - af);
-    \\          sushi_loop_st(out, idx, mixed + gmv * (acc[c] * d_scale), OT_DT);
-    \\        }
-    \\      }
-    \\    }
-    \\  } else {
-    \\    float x_reg[CAP];
-    \\    float2 ss = float2(0.0f);
-    \\    #pragma clang loop unroll(full)
-    \\    for (int c = 0; c < CAP; ++c) {
-    \\      const int d = int(tid) + c * 256;
-    \\      if (d < D) {
-    \\        const float xv = sushi_loop_ld(base, row_base + size_t(d), T_DT);
-    \\        x_reg[c] = xv;
-    \\        ss.x += xv * xv;
-    \\        ss.y += acc[c] * acc[c];
-    \\      }
-    \\    }
-    \\    const float2 tot = sushi_loop_tg_sum2(ss, lane, sg, tg2);
-    \\    const float rms_x = metal::precise::sqrt(tot.x / float(D) + eps);
-    \\    const float d_scale = (tot.y > 0.0f) ? (rms_x / metal::precise::sqrt(tot.y / float(D) + eps)) : 0.0f;
-    \\    const uint dk_mode = uint(flags) & 3u;
-    \\    const uint gm_mode = (uint(flags) >> 2u) & 3u;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int c = 0; c < CAP; ++c) {
-    \\      const int d = int(tid) + c * 256;
-    \\      if (d < D) {
-    \\        const size_t idx = row_base + size_t(d);
-    \\        const float dk = dk_mode == 0u ? p0[0] : (dk_mode == 1u ? p0[d] : (dk_mode == 2u ? p0[size_t(g) * size_t(D) + size_t(d)] : p0[g]));
-    \\        const float gm = gm_mode == 0u ? p1[0] : (gm_mode == 1u ? p1[d] : (gm_mode == 2u ? p1[size_t(g) * size_t(D) + size_t(d)] : p1[g]));
-    \\        if (dk == 1.0f && gm == 0.0f) {
-    \\          sushi_loop_cp(out, base, idx, T_DT);
-    \\        } else {
-    \\          sushi_loop_st(out, idx, dk * x_reg[c] + gm * (acc[c] * d_scale), OT_DT);
-    \\        }
+/// Kernel 6 (`sushi_loop_up_proj_ss`): full-GPU Stage 1 of `v4` `delta_rms_match`.
+/// Launches `ceil(D/128) * hc * ceil(L/TILE_M)` threadgroups (128 threads each, coalesced along `D`)
+/// to compute `acc_out = mid @ b` (`[L, hc, D]` f32) and per-tile sum-of-squares `part_ss` (`[L, hc, n_tiles]` f32).
+pub const UP_PROJ_SS_SOURCE =
+    \\#pragma clang fp contract(off)
+    \\const uint tid = thread_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const int tile_x = int(threadgroup_position_in_grid.x);
+    \\const int d = tile_x * 128 + int(tid);
+    \\const int g = int(threadgroup_position_in_grid.y);
+    \\const int r0 = int(threadgroup_position_in_grid.z) * TILE_M;
+    \\const int L = mid_shape[0];
+    \\const int hc = hc_s;
+    \\const int R = mid_shape[2];
+    \\const int D = GROUPED_W ? b_shape[2] : b_shape[1];
+    \\const int n_tiles = (D + 127) >> 7;
+    \\const bool mid_bcast = (mid_shape[1] == 1);
+    \\if (r0 >= L) return;
+    \\const int m_act = (TILE_M == 1) ? 1 : metal::min(TILE_M, L - r0);
+    \\size_t r_idx[4];
+    \\for (int m = 0; m < m_act; ++m) r_idx[m] = size_t(r0 + m) * size_t(hc) + size_t(g);
+    \\const size_t b_base = GROUPED_W ? (size_t(g) * size_t(R) * size_t(D)) : 0u;
+    \\threadgroup float s_mid[4][128];
+    \\float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    \\for (int k0 = 0; k0 < R; k0 += 128) {
+    \\  const int ck = metal::min(128, R - k0);
+    \\  if (int(tid) < ck) {
+    \\    if (TILE_M == 1) {
+    \\      const size_t mr = mid_bcast ? size_t(r0) : r_idx[0];
+    \\      s_mid[0][tid] = mid[mr * size_t(R) + size_t(k0) + size_t(tid)];
+    \\    } else {
+    \\      for (int m = 0; m < m_act; ++m) {
+    \\        const size_t mr = mid_bcast ? size_t(r0 + m) : r_idx[m];
+    \\        s_mid[m][tid] = mid[mr * size_t(R) + size_t(k0) + size_t(tid)];
     \\      }
     \\    }
     \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (d < D) {
+    \\    if (TILE_M == 1) {
+    \\      float a0 = acc[0];
+    \\      for (int k = 0; k < ck; ++k) {
+    \\        a0 += s_mid[0][k] * sushi_loop_ld(b, b_base + size_t(k0 + k) * size_t(D) + size_t(d), WT_DT);
+    \\      }
+    \\      acc[0] = a0;
+    \\    } else {
+    \\      for (int k = 0; k < ck; ++k) {
+    \\        const float bv = sushi_loop_ld(b, b_base + size_t(k0 + k) * size_t(D) + size_t(d), WT_DT);
+    \\        for (int m = 0; m < m_act; ++m) acc[m] += s_mid[m][k] * bv;
+    \\      }
+    \\    }
+    \\  }
+    \\  if (k0 + 128 < R) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\}
+    \\if (d < D) {
+    \\  for (int m = 0; m < m_act; ++m) acc_out[r_idx[m] * size_t(D) + size_t(d)] = acc[m];
+    \\}
+    \\threadgroup float tg_ss[4][4];
+    \\for (int m = 0; m < m_act; ++m) {
+    \\  const float sq = (d < D) ? (acc[m] * acc[m]) : 0.0f;
+    \\  const float s = metal::simd_sum(sq);
+    \\  if (lane == 0u) tg_ss[m][sg] = s;
+    \\}
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\if (tid < uint(m_act)) {
+    \\  const int m = int(tid);
+    \\  part_ss[r_idx[m] * size_t(n_tiles) + size_t(tile_x)] = tg_ss[m][0] + tg_ss[m][1] + tg_ss[m][2] + tg_ss[m][3];
     \\}
 ;
 
-/// Kernel 6: Fused single-dispatch `v4` `delta_rms_match` entry/cross up-mix (`D <= 8192`, 256 threads per `(row, stream)`).
+/// Kernel 7 (`sushi_loop_up_mix_rms`): 0-weight-read Stage 2 of `v4` `delta_rms_match` for arbitrary `D`
+/// (`MODE == 0` entry, `MODE == 1` cross-mix with in-place support; vectorized `float4` fast path).
 pub const UP_MIX_RMS_SOURCE =
     \\#pragma clang fp contract(off)
     \\const uint tid = thread_index_in_threadgroup;
@@ -905,16 +854,155 @@ pub const UP_MIX_RMS_SOURCE =
     \\const int r = int(threadgroup_position_in_grid.z);
     \\const int hc = base_shape[1];
     \\const int D = base_shape[2];
-    \\const int R = mid_shape[2];
-    \\threadgroup float s_mid[128];
+    \\const bool direct_acc_ss = (flags & 64) != 0;
+    \\const int n_tiles = part_ss_shape[2];
+    \\const size_t ri = size_t(r) * size_t(hc) + size_t(g);
+    \\const size_t row_base = ri * size_t(D);
+    \\const size_t pss_base = ri * size_t(n_tiles);
     \\threadgroup float tg1[8];
     \\threadgroup float2 tg2[8];
-    \\if (CAP == 8) {
-    \\  sushi_loop_up_mix_rms_body<8>(base, aux, mid, b, p0, p1, p2, stats, out, flags, eps, r, g, hc, D, R, tid, lane, sg, s_mid, tg1, tg2, MODE, GROUPED_W, T_DT, WT_DT, OT_DT);
-    \\} else if (CAP == 16) {
-    \\  sushi_loop_up_mix_rms_body<16>(base, aux, mid, b, p0, p1, p2, stats, out, flags, eps, r, g, hc, D, R, tid, lane, sg, s_mid, tg1, tg2, MODE, GROUPED_W, T_DT, WT_DT, OT_DT);
+    \\float pss = 0.0f;
+    \\if (!direct_acc_ss) {
+    \\  for (int t = int(tid); t < n_tiles; t += 256) pss += part_ss[pss_base + size_t(t)];
+    \\}
+    \\if (MODE == 0) {
+    \\  if (direct_acc_ss) {
+    \\    if ((D & 3) == 0) {
+    \\      for (int d = int(tid) * 4; d < D; d += 1024) {
+    \\        const float4 ac = *(const device float4*)(acc + row_base + size_t(d));
+    \\        pss += ac.x * ac.x + ac.y * ac.y + ac.z * ac.z + ac.w * ac.w;
+    \\      }
+    \\    } else {
+    \\      for (int d = int(tid); d < D; d += 256) {
+    \\        const float ac = acc[row_base + size_t(d)];
+    \\        pss += ac * ac;
+    \\      }
+    \\    }
+    \\  }
+    \\  const float tot_acc = sushi_loop_tg_sum1(pss, lane, sg, tg1);
+    \\  const float rms_s = stats[ri * 3u];
+    \\  const float rms_a = stats[ri * 3u + 1u];
+    \\  const float s_scale = stats[ri * 3u + 2u];
+    \\  const float d_scale = (tot_acc > 0.0f) ? (rms_a / metal::precise::sqrt(tot_acc / float(D) + eps)) : 0.0f;
+    \\  const bool gs_is_tanh = (flags & 2) != 0;
+    \\  const bool gs_per_hc = (flags & 4) != 0;
+    \\  const bool gm_per_hc = (flags & 8) != 0;
+    \\  const uint norm_mode = (uint(flags) >> 4u) & 3u;
+    \\  const size_t gs_off = gs_per_hc ? (size_t(g) * size_t(D)) : 0u;
+    \\  const size_t gm_off = gm_per_hc ? (size_t(g) * size_t(D)) : 0u;
+    \\  const size_t nw_off = (norm_mode == 2u) ? (size_t(g) * size_t(D)) : 0u;
+    \\  if ((D & 3) == 0) {
+    \\    for (int d = int(tid) * 4; d < D; d += 1024) {
+    \\      const size_t idx = row_base + size_t(d);
+    \\      const float4 gsv = *(const device float4*)(p0 + gs_off + size_t(d));
+    \\      const float4 gmv = *(const device float4*)(p1 + gm_off + size_t(d));
+    \\      const float4 gs4 = gs_is_tanh ? gsv : float4(metal::precise::tanh(gsv.x), metal::precise::tanh(gsv.y), metal::precise::tanh(gsv.z), metal::precise::tanh(gsv.w));
+    \\      const float4 af = sushi_loop_ld4(base, idx, T_DT);
+    \\      const float4 pf = sushi_loop_ld4(aux, idx, T_DT);
+    \\      const float4 ac = *(const device float4*)(acc + idx);
+    \\      const float4 nw = (norm_mode == 0u) ? float4(1.0f) : (float4(1.0f) + *(const device float4*)(p2 + nw_off + size_t(d)));
+    \\      float4 ov;
+    \\      #pragma clang loop unroll(full)
+    \\      for (int j = 0; j < 4; ++j) {
+    \\        if (gs4[j] == 0.0f && gmv[j] == 0.0f) {
+    \\          ov[j] = af[j];
+    \\        } else {
+    \\          const float ns = (pf[j] / rms_s) * nw[j];
+    \\          const float s_hat = ns * s_scale;
+    \\          const float mixed = af[j] + gs4[j] * (s_hat - af[j]);
+    \\          ov[j] = mixed + gmv[j] * (ac[j] * d_scale);
+    \\        }
+    \\      }
+    \\      sushi_loop_st4(out, idx, ov, OT_DT);
+    \\    }
+    \\  } else {
+    \\    for (int d = int(tid); d < D; d += 256) {
+    \\      const size_t idx = row_base + size_t(d);
+    \\      const float gsv = p0[gs_off + size_t(d)];
+    \\      const float gmv = p1[gm_off + size_t(d)];
+    \\      const float g_s = gs_is_tanh ? gsv : metal::precise::tanh(gsv);
+    \\      if (g_s == 0.0f && gmv == 0.0f) {
+    \\        sushi_loop_cp(out, base, idx, T_DT);
+    \\      } else {
+    \\        const float nw = (norm_mode == 0u) ? 1.0f : (1.0f + p2[nw_off + size_t(d)]);
+    \\        const float af = sushi_loop_ld(base, idx, T_DT);
+    \\        const float ns = (sushi_loop_ld(aux, idx, T_DT) / rms_s) * nw;
+    \\        const float s_hat = ns * s_scale;
+    \\        const float mixed = af + g_s * (s_hat - af);
+    \\        sushi_loop_st(out, idx, mixed + gmv * (acc[idx] * d_scale), OT_DT);
+    \\      }
+    \\    }
+    \\  }
     \\} else {
-    \\  sushi_loop_up_mix_rms_body<32>(base, aux, mid, b, p0, p1, p2, stats, out, flags, eps, r, g, hc, D, R, tid, lane, sg, s_mid, tg1, tg2, MODE, GROUPED_W, T_DT, WT_DT, OT_DT);
+    \\  const bool fast = (D <= 8192) && ((D & 3) == 0);
+    \\  float4 x_reg[8];
+    \\  float ss_x = 0.0f;
+    \\  if (fast) {
+    \\    int chunk = 0;
+    \\    for (int d = int(tid) * 4; d < D; d += 1024, ++chunk) {
+    \\      const float4 xv = sushi_loop_ld4(base, row_base + size_t(d), T_DT);
+    \\      x_reg[chunk] = xv;
+    \\      ss_x += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+    \\      if (direct_acc_ss) {
+    \\        const float4 ac = *(const device float4*)(acc + row_base + size_t(d));
+    \\        pss += ac.x * ac.x + ac.y * ac.y + ac.z * ac.z + ac.w * ac.w;
+    \\      }
+    \\    }
+    \\  } else if ((D & 3) == 0) {
+    \\    for (int d = int(tid) * 4; d < D; d += 1024) {
+    \\      const float4 xv = sushi_loop_ld4(base, row_base + size_t(d), T_DT);
+    \\      ss_x += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+    \\      if (direct_acc_ss) {
+    \\        const float4 ac = *(const device float4*)(acc + row_base + size_t(d));
+    \\        pss += ac.x * ac.x + ac.y * ac.y + ac.z * ac.z + ac.w * ac.w;
+    \\      }
+    \\    }
+    \\  } else {
+    \\    for (int d = int(tid); d < D; d += 256) {
+    \\      const float xv = sushi_loop_ld(base, row_base + size_t(d), T_DT);
+    \\      ss_x += xv * xv;
+    \\      if (direct_acc_ss) {
+    \\        const float ac = acc[row_base + size_t(d)];
+    \\        pss += ac * ac;
+    \\      }
+    \\    }
+    \\  }
+    \\  const float2 tot = sushi_loop_tg_sum2(float2(ss_x, pss), lane, sg, tg2);
+    \\  const float rms_x = metal::precise::sqrt(tot.x / float(D) + eps);
+    \\  const float d_scale = (tot.y > 0.0f) ? (rms_x / metal::precise::sqrt(tot.y / float(D) + eps)) : 0.0f;
+    \\  const uint dk_mode = uint(flags) & 3u;
+    \\  const uint gm_mode = (uint(flags) >> 2u) & 3u;
+    \\  if ((D & 3) == 0) {
+    \\    const float4 dk_sc = (dk_mode == 0u) ? float4(p0[0]) : ((dk_mode == 3u) ? float4(p0[g]) : float4(0.0f));
+    \\    const float4 gm_sc = (gm_mode == 0u) ? float4(p1[0]) : ((gm_mode == 3u) ? float4(p1[g]) : float4(0.0f));
+    \\    const size_t dk_off = (dk_mode == 2u) ? (size_t(g) * size_t(D)) : 0u;
+    \\    const size_t gm_off = (gm_mode == 2u) ? (size_t(g) * size_t(D)) : 0u;
+    \\    int chunk = 0;
+    \\    for (int d = int(tid) * 4; d < D; d += 1024, ++chunk) {
+    \\      const size_t idx = row_base + size_t(d);
+    \\      const float4 xv = fast ? x_reg[chunk] : sushi_loop_ld4(base, idx, T_DT);
+    \\      const float4 ac = *(const device float4*)(acc + idx);
+    \\      const float4 dk4 = (dk_mode == 0u || dk_mode == 3u) ? dk_sc : *(const device float4*)(p0 + dk_off + size_t(d));
+    \\      const float4 gm4 = (gm_mode == 0u || gm_mode == 3u) ? gm_sc : *(const device float4*)(p1 + gm_off + size_t(d));
+    \\      float4 ov;
+    \\      #pragma clang loop unroll(full)
+    \\      for (int j = 0; j < 4; ++j) {
+    \\        ov[j] = (dk4[j] == 1.0f && gm4[j] == 0.0f) ? xv[j] : (dk4[j] * xv[j] + gm4[j] * (ac[j] * d_scale));
+    \\      }
+    \\      sushi_loop_st4(out, idx, ov, OT_DT);
+    \\    }
+    \\  } else {
+    \\    for (int d = int(tid); d < D; d += 256) {
+    \\      const size_t idx = row_base + size_t(d);
+    \\      const float dk = dk_mode == 0u ? p0[0] : (dk_mode == 1u ? p0[d] : (dk_mode == 2u ? p0[size_t(g) * size_t(D) + size_t(d)] : p0[g]));
+    \\      const float gm = gm_mode == 0u ? p1[0] : (gm_mode == 1u ? p1[d] : (gm_mode == 2u ? p1[size_t(g) * size_t(D) + size_t(d)] : p1[g]));
+    \\      if (dk == 1.0f && gm == 0.0f) {
+    \\        sushi_loop_cp(out, base, idx, T_DT);
+    \\      } else {
+    \\        sushi_loop_st(out, idx, dk * sushi_loop_ld(base, idx, T_DT) + gm * (acc[idx] * d_scale), OT_DT);
+    \\      }
+    \\    }
+    \\  }
     \\}
 ;
 
@@ -960,12 +1048,20 @@ var lora_up_expand_def: Def = .{
     .header = LOOP_HEADER,
 };
 
+var up_proj_ss_def: Def = .{
+    .name = "sushi_loop_up_proj_ss",
+    .ins = &.{ "mid", "b", "hc_s" },
+    .outs = &.{ "acc_out", "part_ss" },
+    .source = UP_PROJ_SS_SOURCE,
+    .header = LOOP_HEADER,
+};
+
 var up_mix_rms_def: Def = .{
     .name = "sushi_loop_up_mix_rms",
-    .ins = &.{ "base", "aux", "mid", "b", "p0", "p1", "p2", "stats", "flags", "eps" },
+    .ins = &.{ "base", "aux", "acc", "part_ss", "p0", "p1", "p2", "stats", "flags", "eps" },
     .outs = &.{"out"},
     .source = UP_MIX_RMS_SOURCE,
-    .header = UP_MIX_RMS_HEADER,
+    .header = LOOP_HEADER,
 };
 
 // ── Low-level checked MLX/Cooler helpers ──
@@ -1872,6 +1968,71 @@ pub fn entryNormConcat(
     return .{ .cat = cat2, .stats = outs[1] };
 }
 
+/// Computes Stage 1 `acc: [L, hc, D]` (`.float32`) and optional `part_ss: [L, hc, n_tiles]` for
+/// `v4` `delta_rms_match`. Wide prefill (`L > 32`) with `.bfloat16`/`.float32` weights routes through
+/// Cooler's NAX `matmul` (`direct_ss = true`, preserving full `f32` exponent range), while decode/verify
+/// (`L <= 32`) and `.float16` weights run full-GPU `up_proj_ss` (full `f32` accumulation, no f16 overflow).
+fn deltaRmsStage1(
+    s: S,
+    mid: A,
+    b: A,
+    wdt: mlx.mlx_dtype,
+    grouped_b: bool,
+    sh: Shape3,
+    mid_hc: c_int,
+    rank: c_int,
+) !struct { acc: A, part_ss: ?A } {
+    const out_shape = [_]c_int{ ci(sh.l), ci(sh.hc), ci(sh.d) };
+    if (sh.l > joined_rows_cap and wdt != .float16 and (grouped_b or mid_hc == ci(sh.hc))) {
+        const mid_w = try opAstype(s, mid, wdt);
+        defer _ = mlx.mlx_array_free(mid_w);
+        if (grouped_b) {
+            const mid_t = try opTranspose(s, mid_w, &.{ 1, 0, 2 });
+            defer _ = mlx.mlx_array_free(mid_t);
+            const mm = try opMatmul(s, mid_t, b);
+            defer _ = mlx.mlx_array_free(mm);
+            const mm_tr = try opTranspose(s, mm, &.{ 1, 0, 2 });
+            defer _ = mlx.mlx_array_free(mm_tr);
+            if (wdt == .float32) return .{ .acc = try opContiguous(s, mm_tr), .part_ss = null };
+            // `opAstype` materializes the non-contiguous `[L, hc, D]` view directly into contiguous `.float32` in one pass.
+            return .{ .acc = try opAstype(s, mm_tr, .float32), .part_ss = null };
+        }
+        const mid_2d = try opReshape(s, mid_w, &.{ ci(sh.l * sh.hc), rank });
+        defer _ = mlx.mlx_array_free(mid_2d);
+        const mm = try opMatmul(s, mid_2d, b);
+        defer _ = mlx.mlx_array_free(mm);
+        const mm_3d = try opReshape(s, mm, &out_shape);
+        if (wdt == .float32) return .{ .acc = mm_3d, .part_ss = null };
+        defer _ = mlx.mlx_array_free(mm_3d);
+        return .{ .acc = try opAstype(s, mm_3d, .float32), .part_ss = null };
+    }
+
+    const n_tiles: usize = (sh.d + 127) / 128;
+    const tile_m: usize = if (sh.l > joined_rows_cap) 4 else 1;
+    const hc_t = try makeScalarI32(s, ci(sh.hc));
+    defer _ = mlx.mlx_array_free(hc_t);
+    const pss_shape = [_]c_int{ ci(sh.l), ci(sh.hc), ci(n_tiles) };
+    var st1: [2]A = undefined;
+    try metal_def.launch(
+        s,
+        &up_proj_ss_def,
+        &.{ mid, b, hc_t },
+        &.{
+            .{ .shape = &out_shape, .dt = .float32 },
+            .{ .shape = &pss_shape, .dt = .float32 },
+        },
+        .{ 128 * n_tiles, sh.hc, (sh.l + tile_m - 1) / tile_m },
+        .{ 128, 1, 1 },
+        &.{
+            .{ .name = "GROUPED_W", .v = @intFromBool(grouped_b) },
+            .{ .name = "TILE_M", .v = ci(tile_m) },
+        },
+        &.{.{ .name = "WT", .dt = wdt }},
+        &st1,
+    );
+    return .{ .acc = st1[0], .part_ss = st1[1] };
+}
+
 /// Fused workspace entry up-projection + mix (`mid @ b` + `T(af + g_s * (s_hat - af) + gm * delta)`)
 /// using precomputed `stats: [L, hc, 3]`: zero `delta` DRAM buffer and zero RMS recomputation.
 pub fn entryUpMix(s: S, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !A {
@@ -1889,7 +2050,7 @@ pub fn entryUpMix(s: S, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !
     const bsh = mlx.getShape(e.b);
     const msh = mlx.getShape(mid);
     const ssh = mlx.getShape(stats);
-    if (msh.len != 3 or msh[0] != ci(sh.l) or msh[1] != ci(sh.hc) or msh[2] <= 0) return error.TensorShape;
+    if (msh.len != 3 or msh[0] != ci(sh.l) or (msh[1] != ci(sh.hc) and msh[1] != 1) or msh[2] <= 0) return error.TensorShape;
     if (ssh.len != 3 or ssh[0] != ci(sh.l) or ssh[1] != ci(sh.hc) or ssh[2] != 3) return error.TensorShape;
     const grouped_b = bsh.len == 3;
     if (grouped_b) {
@@ -1916,23 +2077,26 @@ pub fn entryUpMix(s: S, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !
     const out_shape = [_]c_int{ ci(sh.l), ci(sh.hc), ci(sh.d) };
     var outs: [1]A = undefined;
     if (e.delta_rms_match) {
-        if (sh.d > rmsnorm_fast_max_n) return core.refusing("entryUpMix delta_rms_match requires D <= 8192", error.TensorShape);
-        const cap: c_int = if (sh.d <= 2048) 8 else if (sh.d <= 4096) 16 else 32;
+        const st1 = try deltaRmsStage1(s, mid, e.b, wdt, grouped_b, sh, msh[1], msh[2]);
+        defer _ = mlx.mlx_array_free(st1.acc);
+        defer if (st1.part_ss) |p| {
+            _ = mlx.mlx_array_free(p);
+        };
+        const fl_rms_t = if (st1.part_ss == null) try makeScalarI32(s, @bitCast(flags | 64)) else null;
+        defer if (fl_rms_t) |f| {
+            _ = mlx.mlx_array_free(f);
+        };
         const eps_t = try makeScalarF32(s, e.eps);
         defer _ = mlx.mlx_array_free(eps_t);
         try metal_def.launch(
             s,
             &up_mix_rms_def,
-            &.{ a3, p3, mid, e.b, e.gs, e.gm, e.norm_s_w orelse e.gs, stats, fl_t, eps_t },
+            &.{ a3, p3, st1.acc, st1.part_ss orelse st1.acc, e.gs, e.gm, e.norm_s_w orelse e.gs, stats, fl_rms_t orelse fl_t, eps_t },
             &.{.{ .shape = &out_shape, .dt = dt }},
             .{ 256, sh.hc, sh.l },
             .{ 256, 1, 1 },
-            &.{
-                .{ .name = "MODE", .v = 0 },
-                .{ .name = "GROUPED_W", .v = @intFromBool(grouped_b) },
-                .{ .name = "CAP", .v = cap },
-            },
-            &.{ .{ .name = "T", .dt = dt }, .{ .name = "WT", .dt = wdt }, .{ .name = "OT", .dt = dt } },
+            &.{.{ .name = "MODE", .v = 0 }},
+            &.{ .{ .name = "T", .dt = dt }, .{ .name = "OT", .dt = dt } },
             &outs,
         );
     } else {
@@ -2052,7 +2216,7 @@ fn crossUpMixImpl(s: S, h_cur: A, mid: A, b: A, one_plus_dk: A, gamma: A, in_pla
     const gm_mode = try crossCoeffMode(gamma, sh.hc, sh.d);
 
     const msh = mlx.getShape(mid);
-    if (msh.len != 3 or msh[0] != ci(sh.l) or msh[1] != ci(sh.hc) or msh[2] <= 0) return error.TensorShape;
+    if (msh.len != 3 or msh[0] != ci(sh.l) or (msh[1] != ci(sh.hc) and msh[1] != 1) or msh[2] <= 0) return error.TensorShape;
     const bsh = mlx.getShape(b);
     const grouped_b = bsh.len == 3;
     if (grouped_b) {
@@ -2060,7 +2224,6 @@ fn crossUpMixImpl(s: S, h_cur: A, mid: A, b: A, one_plus_dk: A, gamma: A, in_pla
     } else if (bsh.len == 2) {
         if (bsh[0] != msh[2] or bsh[1] != ci(sh.d)) return error.TensorShape;
     } else return error.TensorShape;
-    if (opts.delta_rms_match and sh.d > rmsnorm_fast_max_n) return core.refusing("crossUpMix delta_rms_match requires D <= 8192", error.TensorShape);
 
     // Evaluate in-place eligibility before creating any temporary views so sole-owned `h_cur`
     // keeps `store.refs == 1` when `!sh.was_2d`.
@@ -2077,22 +2240,26 @@ fn crossUpMixImpl(s: S, h_cur: A, mid: A, b: A, one_plus_dk: A, gamma: A, in_pla
     const out_shape = [_]c_int{ ci(sh.l), ci(sh.hc), ci(sh.d) };
     var outs: [1]A = undefined;
     if (opts.delta_rms_match) {
-        const cap: c_int = if (sh.d <= 2048) 8 else if (sh.d <= 4096) 16 else 32;
+        const st1 = try deltaRmsStage1(s, mid, b, wdt, grouped_b, sh, msh[1], msh[2]);
+        defer _ = mlx.mlx_array_free(st1.acc);
+        defer if (st1.part_ss) |p| {
+            _ = mlx.mlx_array_free(p);
+        };
+        const fl_rms_t = if (st1.part_ss == null) try makeScalarI32(s, @bitCast((dk_mode | (gm_mode << 2)) | 64)) else null;
+        defer if (fl_rms_t) |f| {
+            _ = mlx.mlx_array_free(f);
+        };
         const eps_t = try makeScalarF32(s, opts.eps);
         defer _ = mlx.mlx_array_free(eps_t);
         try metal_def.launch(
             s,
             &up_mix_rms_def,
-            &.{ h3, h3, mid, b, one_plus_dk, gamma, mid, mid, fl_t, eps_t },
+            &.{ h3, h3, st1.acc, st1.part_ss orelse st1.acc, one_plus_dk, gamma, mid, mid, fl_rms_t orelse fl_t, eps_t },
             &.{.{ .shape = &out_shape, .dt = dt, .into = into }},
             .{ 256, sh.hc, sh.l },
             .{ 256, 1, 1 },
-            &.{
-                .{ .name = "MODE", .v = 1 },
-                .{ .name = "GROUPED_W", .v = @intFromBool(grouped_b) },
-                .{ .name = "CAP", .v = cap },
-            },
-            &.{ .{ .name = "T", .dt = dt }, .{ .name = "WT", .dt = wdt }, .{ .name = "OT", .dt = dt } },
+            &.{.{ .name = "MODE", .v = 1 }},
+            &.{ .{ .name = "T", .dt = dt }, .{ .name = "OT", .dt = dt } },
             &outs,
         );
     } else {
@@ -2242,6 +2409,7 @@ pub fn loopCdHiddenMode(s: S, final_h: A, ref_h: A, omega: f32, thinking_mask: u
 /// native-`dtype` weights so `0` late pipelines ever fire after `core.seal()`.
 pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) !void {
     if (!isFloatDtype(dtype)) return core.refusing("warmLoopPipelines requires float16/bfloat16/float32 dtype", error.TensorDtype);
+    const l_one: usize = 1;
     const l_dec: usize = 2;
     const l_pf: usize = 36;
     const hc: usize = 2;
@@ -2266,6 +2434,8 @@ pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) !void {
         }
     }.f;
 
+    const x1_f32 = try makeF32(s, &buf_x, &.{ l_one, hc, d });
+    defer _ = mlx.mlx_array_free(x1_f32);
     const xd_f32 = try makeF32(s, &buf_x, &.{ l_dec, hc, d });
     defer _ = mlx.mlx_array_free(xd_f32);
     const xp_f32 = try makeF32(s, &buf_x, &.{ l_pf, hc, d });
@@ -2287,14 +2457,22 @@ pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) !void {
     const la3_f32 = try makeF32(s, &buf_la3, &.{ hc, r, d });
     defer _ = mlx.mlx_array_free(la3_f32);
 
+    const x1 = try opAstype(s, x1_f32, dtype);
+    defer _ = mlx.mlx_array_free(x1);
     const xd = try opAstype(s, xd_f32, dtype);
     defer _ = mlx.mlx_array_free(xd);
     const xp = try opAstype(s, xp_f32, dtype);
     defer _ = mlx.mlx_array_free(xp);
+    const x1_2_f32 = try makeF32(s, buf_x[0..d], &.{ 1, d });
+    defer _ = mlx.mlx_array_free(x1_2_f32);
+    const x1_2 = try opAstype(s, x1_2_f32, dtype);
+    defer _ = mlx.mlx_array_free(x1_2);
     const xd2 = try opReshape(s, xd, &.{ l_dec * hc, d });
     defer _ = mlx.mlx_array_free(xd2);
     const xp2 = try opReshape(s, xp, &.{ l_pf * hc, d });
     defer _ = mlx.mlx_array_free(xp2);
+    const x1_g = try opReshape(s, x1, &.{ hc, l_one, d });
+    defer _ = mlx.mlx_array_free(x1_g);
     const xd_g = try opReshape(s, xd, &.{ hc, l_dec, d });
     defer _ = mlx.mlx_array_free(xd_g);
     const xp_g = try opReshape(s, xp, &.{ hc, l_pf, d });
@@ -2306,7 +2484,7 @@ pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) !void {
         _ = mlx.mlx_array_free(y);
     }
 
-    // Warm both f32-weight and native-dtype-weight PSOs across decode (L=2) and prefill (L=36).
+    // Warm both f32-weight and native-dtype-weight PSOs across decode/verify (L=1, L=2 -> TILE_M=1) and wide prefill (L=36 -> TILE_M=4 / NAX matmul).
     const w_dtypes: []const mlx.mlx_dtype = if (dtype == .float32) &.{.float32} else &.{ .float32, dtype };
     for (w_dtypes) |wdt| {
         const ea2 = try opAstype(s, ea2_f32, wdt);
@@ -2322,7 +2500,7 @@ pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) !void {
         const la3 = try opAstype(s, la3_f32, wdt);
         defer _ = mlx.mlx_array_free(la3);
 
-        for ([_]A{ xd, xp }) |xs| {
+        for ([_]A{ x1, xd, xp }) |xs| {
             // Entry 2D and grouped 3D (standard + v4 delta_rms_match).
             const e2 = try entryApply(s, xs, xs, .{ .gs = g_f32, .gm = g_f32, .a_t = ea2, .b = eb2 });
             _ = mlx.mlx_array_free(e2);
@@ -2345,8 +2523,17 @@ pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) !void {
             const ls = try loraAdd(s, xs, xs, .{ .a_t = la2, .b = eb2, .scale = 0.5, .round = .sushi });
             _ = mlx.mlx_array_free(ls);
         }
-        // 2D and grouped 3D LoRA (decode + prefill, trainer + sushi, fresh + in-place + f32->dtype trainer).
-        for ([_]A{ xd2, xp2 }) |x2| {
+        // Warm mid_hc == 1 broadcast wide-prefill delta_rms_match (grouped NAX broadcast + 2D TILE_M=4 fallback).
+        {
+            const mid1_pf = try opZeros(s, &.{ l_pf, 1, r }, .float32);
+            defer _ = mlx.mlx_array_free(mid1_pf);
+            const c_bcast_g = try crossUpMixWith(s, xp, mid1_pf, eb3, g_f32, g_f32, .{ .delta_rms_match = true });
+            _ = mlx.mlx_array_free(c_bcast_g);
+            const c_bcast_2 = try crossUpMixWith(s, xp, mid1_pf, eb2, g_f32, g_f32, .{ .delta_rms_match = true });
+            _ = mlx.mlx_array_free(c_bcast_2);
+        }
+        // 2D and grouped 3D LoRA (decode L<=32 TILE_M=1 + prefill L>32 TILE_M=4/matmul, trainer + sushi, fresh + in-place + f32->dtype trainer).
+        for ([_]A{ x1_2, xd2, xp2 }) |x2| {
             const o1 = try loraAdd(s, x2, x2, .{ .a_t = la2, .b = eb2, .scale = 0.5, .round = .trainer });
             _ = mlx.mlx_array_free(o1);
             const o2 = try loraAdd(s, x2, x2, .{ .a_t = la2, .b = eb2, .scale = 0.5, .round = .sushi });
@@ -2362,7 +2549,7 @@ pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) !void {
             const o_trg = try loraAdd(s, xg_f32, xd_g, .{ .a_t = la3, .b = eb3, .scale = 0.5, .round = .trainer, .out_dtype = dtype });
             _ = mlx.mlx_array_free(o_trg);
         }
-        for ([_]A{ xd_g, xp_g }) |xg| {
+        for ([_]A{ x1_g, xd_g, xp_g }) |xg| {
             const o3 = try loraAdd(s, xg, xg, .{ .a_t = la3, .b = eb3, .scale = 0.5, .round = .trainer });
             _ = mlx.mlx_array_free(o3);
         }
@@ -2408,27 +2595,6 @@ pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) !void {
                 defer _ = mlx.mlx_array_free(wnw_dt);
                 const rn_w = try loraUpAddRmsNorm(s, wb, wm, wbw, 0.5, .sushi, wnw_dt, 1e-6, dtype);
                 _ = mlx.mlx_array_free(rn_w);
-                // Also warm CAP=16/32 v4 delta_rms_match entry & cross-mix (2D & grouped).
-                {
-                    const ws = try opZeros(s, &.{ 1, 1, wide_n }, dtype);
-                    defer _ = mlx.mlx_array_free(ws);
-                    const wmid3 = try opZeros(s, &.{ 1, 1, 1 }, .float32);
-                    defer _ = mlx.mlx_array_free(wmid3);
-                    const wst = try opZeros(s, &.{ 1, 1, 3 }, .float32);
-                    defer _ = mlx.mlx_array_free(wst);
-                    const wg = try opZeros(s, &.{wide_n}, .float32);
-                    defer _ = mlx.mlx_array_free(wg);
-                    const wbw3 = try opZeros(s, &.{ 1, 1, wide_n }, wdt);
-                    defer _ = mlx.mlx_array_free(wbw3);
-                    const eu2 = try entryUpMix(s, ws, ws, wst, wmid3, .{ .gs = wg, .gm = wg, .a_t = wbw, .b = wbw, .delta_rms_match = true });
-                    _ = mlx.mlx_array_free(eu2);
-                    const eu3 = try entryUpMix(s, ws, ws, wst, wmid3, .{ .gs = wg, .gm = wg, .a_t = wbw3, .b = wbw3, .delta_rms_match = true });
-                    _ = mlx.mlx_array_free(eu3);
-                    const cu2 = try crossUpMixWith(s, ws, wmid3, wbw, wg, wg, .{ .delta_rms_match = true });
-                    _ = mlx.mlx_array_free(cu2);
-                    const cu3 = try crossUpMixWith(s, ws, wmid3, wbw3, wg, wg, .{ .delta_rms_match = true });
-                    _ = mlx.mlx_array_free(cu3);
-                }
                 if (dtype != .float32) {
                     const wb_f32 = try opZeros(s, &.{ 1, wide_n }, .float32);
                     defer _ = mlx.mlx_array_free(wb_f32);
