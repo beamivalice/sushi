@@ -25,6 +25,7 @@ const arch = @import("arch.zig");
 const dsv41_bill = @import("dsv41_bill.zig");
 const dsv41_config = @import("dsv41_config.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
+const dsv41_kernels = @import("dsv41_kernels.zig");
 const dsv41_loop = @import("dsv41_loop.zig");
 const dsv41_lora = @import("dsv41_lora.zig");
 const dsv41_mla = @import("dsv41_mla.zig");
@@ -467,6 +468,10 @@ test "dsv41 loop wire: T=1 bit-exact stock, T=2/T=3 forward, stacked vs unstacke
         try testing.expectEqual(@as(u32, 1), srv.config.loop.depth);
         try testing.expectEqual(@as(u32, 0), srv.config.dsv41.?.loopExtraLayers());
         const m = srv.model();
+        // T=1 (!control) never binds entries or core/coda LoRAs: 0 resident bytes and no shared_gu banks allocated.
+        try testing.expectEqual(@as(u64, 0), srv.config.dsv41.?.loopResidentBytes());
+        try testing.expectEqual(@as(u64, 0), m.loop.?.resident_bytes);
+        for (m.layers[0..m.cfg.layers]) |ly| try testing.expect(ly.shared_gu == null);
         const own = dsv41_model.ownBegin(m);
         defer dsv41_model.ownEnd(m, own);
         const lent = dsv41_model.lendOwn(m);
@@ -1275,6 +1280,13 @@ test "dsv41 loop wire: fused #2/#3/#4a/#4b parity vs unfused ref across L=1 and 
         const lp = m.loop.?;
         const li = lp.meta.core_start;
         try testing.expect(lp.core[0].attn_in_stack != null and lp.core[0].ffn_in_stack != null);
+        // Lever A: non-destructive shared_gu is built on adapted STQ layers while shared[0..2] stay row-contiguous for Pass 0 stock sharedBank.
+        try testing.expect(m.layers[li].shared_gu != null);
+        try testing.expect(dsv41_weights.sharedBank(&m.layers[li]) != null);
+        try testing.expect(core.of(m.layers[li].shared[0].stq.?.p.trellis).rowContiguous());
+        try testing.expect(core.of(m.layers[li].shared[1].stq.?.p.trellis).rowContiguous());
+        // Stock (unadapted) layer before core_start does NOT allocate shared_gu.
+        try testing.expect(m.layers[0].shared_gu == null);
 
         // Warm all loop & model pipelines, then seal to prove 0 late pipelines fire across #2/#3/#4a/#4b!
         try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
@@ -1310,6 +1322,8 @@ test "dsv41 loop wire: fused #2/#3/#4a/#4b parity vs unfused ref across L=1 and 
         defer if (solo_rm) |v| gpa.free(v);
         var solo_exp: ?[]f32 = null;
         defer if (solo_exp) |v| gpa.free(v);
+        var solo_qrope: ?[]f32 = null;
+        defer if (solo_qrope) |v| gpa.free(v);
 
         var fused_late: u64 = 0;
 
@@ -1364,6 +1378,58 @@ test "dsv41 loop wire: fused #2/#3/#4a/#4b parity vs unfused ref across L=1 and 
             const ref_sh_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(ref_sh, .float32)));
             defer gpa.free(ref_sh_vals);
             try testing.expectEqualSlices(f32, ref_sh_vals, sh_stk_vals);
+
+            // Lever A: shared_gu (1-launch STQ) vs shared_gu = null (2-launch STQ) BIT-EXACT, both NAX and off-NAX!
+            const saved_shared_gu = ly.shared_gu;
+            ly.shared_gu = null;
+            const sh_no_gu = blk_ng: {
+                defer ly.shared_gu = saved_shared_gu;
+                break :blk_ng try dsv41_weights.sharedExpert(&sc, sl, h);
+            };
+            const sh_no_gu_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(sh_no_gu, .float32)));
+            defer gpa.free(sh_no_gu_vals);
+            try testing.expectEqualSlices(f32, sh_no_gu_vals, sh_stk_vals);
+
+            // Lever A off-NAX parity check via device.forceMatrix(false) (bypasses pinned NAX Geo!) AND Pass 0 stock sharedBank sanity check.
+            {
+                const ds = exl3.device.forceMatrix(false);
+                defer ds.end();
+                const sh_off_gu = try dsv41_weights.sharedExpert(&sc, sl, h);
+                const sh_off_gu_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(sh_off_gu, .float32)));
+                defer gpa.free(sh_off_gu_vals);
+                ly.shared_gu = null;
+                defer ly.shared_gu = saved_shared_gu;
+                const sh_off_ref = try dsv41_weights.sharedExpert(&sc, sl, h);
+                const sh_off_ref_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(sh_off_ref, .float32)));
+                defer gpa.free(sh_off_ref_vals);
+                try testing.expectEqualSlices(f32, sh_off_ref_vals, sh_off_gu_vals);
+            }
+            // Partial shared-LoRA (sh[0]-only and sh[2]-only) subcases exercising applyLoraToBase with shared_gu vs shared_gu = null.
+            for ([_]dsv41_weights.LayerLora{
+                .{ .sh = .{ lp.core[0].sh[0], null, null } },
+                .{ .sh = .{ null, null, lp.core[0].sh[2] } },
+            }) |partial| {
+                const saved_lora = ly.lora;
+                ly.lora = &partial;
+                defer ly.lora = saved_lora;
+                const p_got = try dsv41_weights.sharedExpert(&sc, sl, h);
+                const p_got_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(p_got, .float32)));
+                defer gpa.free(p_got_vals);
+                ly.shared_gu = null;
+                defer ly.shared_gu = saved_shared_gu;
+                const p_ref = try dsv41_weights.sharedExpert(&sc, sl, h);
+                const p_ref_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(p_ref, .float32)));
+                defer gpa.free(p_ref_vals);
+                try testing.expectEqualSlices(f32, p_ref_vals, p_got_vals);
+            }
+            {
+                const saved_lora = ly.lora;
+                ly.lora = null;
+                defer ly.lora = saved_lora;
+                try testing.expect(dsv41_weights.sharedBank(ly) != null);
+                const stock_sh = try dsv41_weights.sharedExpert(&sc, sl, h);
+                _ = try evalSlice(try sc.astype(stock_sh, .float32));
+            }
 
             if (L == 1) {
                 solo_sh = try gpa.dupe(f32, sh_stk_vals);
@@ -1523,9 +1589,77 @@ test "dsv41 loop wire: fused #2/#3/#4a/#4b parity vs unfused ref across L=1 and 
             } else {
                 try testing.expectEqualSlices(f32, solo_exp.?, exp_got_vals[0 .. hc * dim_h]);
             }
+
+            // 5. Lever D: fused qProjRopeLora vs unfused linLora(wq_b) + ropeTailInPlace (0-ULP BIT-EXACT, 0 late PSOs).
+            const pos_h = try gpa.alloc(i32, L);
+            defer gpa.free(pos_h);
+            for (pos_h, 0..) |*p, idx_p| p.* = @intCast(idx_p * 5 + 3);
+            const pos_t = try sc.ints(pos_h, &.{@intCast(L)});
+            const rope_f = actx.ropeFor(li).freqs;
+
+            const qr_got = blk_qr: {
+                core.sealed = true;
+                defer core.sealed = false;
+                const p_b5 = core.pipelines;
+                const res = (try dsv41_mla.qProjRopeLora(&sc, ly, in_stk[0], rope_f, pos_t, m.cfg.head_dim, m.cfg.rope_dim)).?;
+                fused_late += core.pipelines - p_b5;
+                break :blk_qr res;
+            };
+            const qr_got_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(qr_got, .float32)));
+            defer gpa.free(qr_got_vals);
+
+            const qr_ref = try dsv41_weights.linLora(&sc, &ly.wq_b, in_stk[0], lp.core[0].qb);
+            try testing.expect(try dsv41_kernels.ropeTailInPlace(&sc, qr_ref, rope_f, pos_t, L, m.cfg.heads, m.cfg.head_dim, m.cfg.rope_dim));
+            const qr_ref_vals = try gpa.dupe(f32, try evalSlice(try sc.astype(qr_ref, .float32)));
+            defer gpa.free(qr_ref_vals);
+            try testing.expectEqualSlices(f32, qr_ref_vals, qr_got_vals);
+
+            const q_flat_cols = m.cfg.heads * m.cfg.head_dim;
+            if (L == 1) {
+                solo_qrope = try gpa.dupe(f32, qr_got_vals);
+            } else {
+                try testing.expectEqualSlices(f32, solo_qrope.?, qr_got_vals[0..q_flat_cols]);
+            }
         }
 
-        // Zero late pipelines compiled across all fused #2/#3/#4a/#4b calls!
+        // Lever A extended decode-width parity (L=8, 16; NAX and true off-NAX via device.forceMatrix(false), both default & .rows armed) + estimateSharedGuBytes billing sanity.
+        for ([_]usize{ 8, 16 }) |L_ext| {
+            for ([_]bool{ false, true }) |arm_rows| {
+                const armed = if (arm_rows) m.arm(.rows) else null;
+                defer if (armed) |ar| ar.end();
+                var sc_ext: dsv41_scope.Scope = .{ .a = gpa, .s = m.s, .rows = m.rows };
+                defer sc_ext.deinit();
+                const h_ext_buf = try gpa.alloc(f32, L_ext * dim_h);
+                defer gpa.free(h_ext_buf);
+                fillDet(h_ext_buf, 0x9700 + L_ext + @as(u64, @backingInt(rc.round)), 1.2);
+                const h_ext = try sc_ext.astype(try sc_ext.floats(h_ext_buf, &.{ @intCast(L_ext), @intCast(dim_h) }), m.act);
+                const sl_ext: dsv41_weights.SharedLayer = .{
+                    .ly = ly,
+                    .li = li,
+                    .act = m.act,
+                    .fused = m.fused,
+                    .swiglu_limit = m.cfg.swiglu_limit,
+                };
+                for ([_]?bool{ null, false }) |mat_ov| {
+                    const ds = exl3.device.forceMatrix(mat_ov);
+                    defer ds.end();
+                    const got_ext = try dsv41_weights.sharedExpert(&sc_ext, sl_ext, h_ext);
+                    const got_ext_v = try gpa.dupe(f32, try evalSlice(try sc_ext.astype(got_ext, .float32)));
+                    defer gpa.free(got_ext_v);
+                    const saved_gu = ly.shared_gu;
+                    ly.shared_gu = null;
+                    defer ly.shared_gu = saved_gu;
+                    const ref_ext = try dsv41_weights.sharedExpert(&sc_ext, sl_ext, h_ext);
+                    const ref_ext_v = try gpa.dupe(f32, try evalSlice(try sc_ext.astype(ref_ext, .float32)));
+                    defer gpa.free(ref_ext_v);
+                    try testing.expectEqualSlices(f32, ref_ext_v, got_ext_v);
+                }
+            }
+        }
+        try testing.expect(dsv41_loop.estimateSharedGuBytes(m.cfg.dim, m.cfg.moe_inter, m.cfg.layers, m.cfg.trunk_dec != null, lp.meta) > 0);
+        try testing.expectEqual(@as(u64, 0), dsv41_loop.estimateSharedGuBytes(m.cfg.dim, m.cfg.moe_inter, m.cfg.layers, false, lp.meta));
+
+        // Zero late pipelines compiled across all fused #2/#3/#4a/#4b + Lever A + Lever D calls!
         try testing.expectEqual(@as(u64, 0), fused_late);
     }
 }

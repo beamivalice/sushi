@@ -736,19 +736,29 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
     if (pf) |p| try p.mark(.attn_in, &in);
     const qr = in[0];
     try tapInput(ctx, li, .q_lora, qr);
-    const q_flat = try qProj(sc, ly, qr);
+    const q_roped_flat: ?A = if (fus and pf == null and rd > 0 and rd % 2 == 0 and hd % 2 == 0)
+        try qProjRopeLora(sc, ly, qr, rope, pos, hd, rd)
+    else
+        null;
     if (decodeAttnFits(sc, ctx, st, li, L)) {
+        if (q_roped_flat) |qf| {
+            const q3 = try sc.reshape(qf, &.{ ci(L), ci(H), ci(hd) });
+            const dh = try decodeHeads(sc, ctx, st, li, h, L, in, none, p0, sh, if (ride) |rs| rs.z else null, .{ .q_roped = q3 });
+            return decodeOut(sc, ctx, li, dh, ride);
+        }
+        const q_flat = try qProj(sc, ly, qr);
         const dh = try decodeHeads(sc, ctx, st, li, h, L, in, q_flat, p0, sh, if (ride) |rs| rs.z else null, .{});
         return decodeOut(sc, ctx, li, dh, ride);
     }
+    const q_flat = q_roped_flat orelse try qProj(sc, ly, qr);
     const joint = fus and pf == null and kernels.kvRowFits(hd) and mlx.mlx_array_dtype(q_flat) == mlx.mlx_array_dtype(in[1]);
     const window = c.window;
-    const ip_q = joint and rd > 0 and try kernels.ropeTailInPlace(sc, q_flat, rope, pos, L, H, hd, rd);
+    const ip_q = q_roped_flat != null or (joint and rd > 0 and try kernels.ropeTailInPlace(sc, q_flat, rope, pos, L, H, hd, rd));
     const q_proj = try sc.reshape(q_flat, &.{ ci(L), ci(H), ci(hd) });
     const rk: ?kernels.QKv = if (joint and !ip_q) try kernels.ropeKv(sc, q_proj, in[1], ly.kv_norm, rope, pos, rd, c.eps, ctx.qat_on) else null;
     const q = if (ip_q) q_proj else if (rk) |r| r.q else try ropeQ(sc, ctx, q_proj, rope, pos, false, .none, null);
     if (pf) |p| try p.mark(.q, &.{ qr, q });
-    const kv = if (ip_q) try kernels.kvRow(sc, in[1], ly.kv_norm, rope, pos, rd, c.eps, ctx.qat_on) else if (rk) |r| r.kv else try windowRow(sc, ctx, ly, in[1], rope, pos);
+    const kv = if (ip_q and joint) try kernels.kvRow(sc, in[1], ly.kv_norm, rope, pos, rd, c.eps, ctx.qat_on) else if (rk) |r| r.kv else try windowRow(sc, ctx, ly, in[1], rope, pos);
     if (pf) |p| try p.mark(.kv_row, &.{kv});
 
     if (ly.comp != null and sh.floor == null) try compress(sc, ctx, st, li, h, p0, in[2], sh, null);
@@ -1087,10 +1097,15 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
 
     // Fuse Q tail RoPE directly into wq_b in registers across all joined rows; fall back to in-place tail RoPE when unavailable.
     const q_all = blk: {
-        const has_qb_lora = if (ly.lora) |ll| ll.qb != null else false;
+        const has_qb_lora = if (ly.lora) |ll| (if (ll.qb) |p| (!p.zero and p.scale != 0.0) else false) else false;
         if (!has_qb_lora) if (ly.wq_b.stq) |qb| if (try exl3.linear.linearRope(sc.s, in[0], qb.p, qb.dec, .{ .rows = sc.rows }, .{ .freqs = rope, .pos = pos_all, .hd = ci(c.head_dim), .rd = ci(c.rope_dim) })) |q_flat| {
             break :blk try sc.reshape(try sc.keep(q_flat), &.{ ci(L), ci(c.heads), ci(c.head_dim) });
         };
+        if (fus and c.rope_dim > 0 and c.rope_dim % 2 == 0 and c.head_dim % 2 == 0) {
+            if (try qProjRopeLora(sc, ly, in[0], rope, pos_all, c.head_dim, c.rope_dim)) |q_flat| {
+                break :blk try sc.reshape(q_flat, &.{ ci(L), ci(c.heads), ci(c.head_dim) });
+            }
+        }
         const q_flat = try qProj(sc, ly, in[0]);
         if (fus and try kernels.ropeTailInPlace(sc, q_flat, rope, pos_all, L, c.heads, c.head_dim, c.rope_dim)) {
             break :blk try sc.reshape(q_flat, &.{ ci(L), ci(c.heads), ci(c.head_dim) });
@@ -1297,6 +1312,27 @@ fn attnInF32(sc: *Scope, ly: *const Layer, h: A, max_rows: usize) ![3]A {
 /// The q-normed `qr` through wq_b, with the layer's delta.
 fn qProj(sc: *Scope, ly: *const Layer, qr: A) !A {
     return w_mod.linLora(sc, &ly.wq_b, qr, if (ly.lora) |ll| ll.qb else null);
+}
+
+/// Projects `qr` through `ly.wq_b` + `ll.qb` LoRA + adjacent-pair tail-RoPE in 1 fused up-add+RoPE dispatch
+/// (`loop_ops.loraUpAddRopeInto`), eliminating the separate `ropeTailInPlace` read-modify-write pass.
+/// Returns null when `wq_b` has no active LoRA.
+pub fn qProjRopeLora(sc: *Scope, ly: *const Layer, qr: A, freqs: A, pos: A, head_dim: usize, rope_dim: usize) !?A {
+    const ll = ly.lora orelse return null;
+    const p = ll.qb orelse return null;
+    if (p.zero or p.scale == 0.0) return null;
+    const dt = mlx.mlx_array_dtype(qr);
+    var bsc = sc.child();
+    defer bsc.deinit();
+    const base = if (p.round == .trainer)
+        (if (ly.wq_b.stq) |q| try q.applyF32Out(&bsc, qr) else blk: {
+            const qf = try bsc.astype(qr, .float32);
+            break :blk try ly.wq_b.apply(&bsc, qf);
+        })
+    else
+        try ly.wq_b.apply(&bsc, qr);
+    const mid = try bsc.keep(try loop_ops.loraDown(sc.s, qr, p.a_t));
+    return try sc.keep(try loop_ops.loraUpAddRopeInto(sc.s, base, mid, p.b, p.scale, p.round, freqs, pos, head_dim, rope_dim, dt));
 }
 
 /// Fused non-stacked `wq_a` LoRA + `q_norm` (`loraDown` + `loraUpAddRmsNorm`), matching the stacked path bit-for-bit.

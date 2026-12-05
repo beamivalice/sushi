@@ -1825,7 +1825,7 @@ fn stackDownPairs(m: *Model, s: S, p0: ?w_mod.LoraPair, p1: ?w_mod.LoraPair, res
     return .{ .a_t = stacked, .r0 = r0, .r1 = r1 };
 }
 
-fn bindLoopAdapter(m: *Model, s: S, ad: *const lora_mod.Adapter, first: usize, out: []w_mod.LayerLora, round: loop_mod.Round, resident_bytes: *u64) !void {
+fn bindLoopAdapter(m: *Model, s: S, ad: *const lora_mod.Adapter, first: usize, out: []w_mod.LayerLora, round: loop_mod.Round, upload: bool, resident_bytes: *u64) !void {
     if (ad.hasRouted()) return error.LoraRoutedUnsupported;
     for (ad.layers) |al| {
         if (al.index < first or al.index - first >= out.len) return error.LoopAdapterLayers;
@@ -1836,6 +1836,7 @@ fn bindLoopAdapter(m: *Model, s: S, ad: *const lora_mod.Adapter, first: usize, o
         if (al.wide.o_a) |p| if (p.a.groups != m.cfg.o_groups or p.b.groups != m.cfg.o_groups or p.b.cols != m.cfg.o_lora) return error.LoraShape;
         for (al.wide.sh, ly.shared) |op, l| if (op) |p| if (p.b.cols != l.outDim()) return error.LoraShape;
     }
+    if (!upload) return;
     for (ad.layers) |al| {
         const sc = ad.scale;
         const q = try ownLoraPair(m, s, al.q, sc, round, resident_bytes);
@@ -1856,6 +1857,10 @@ fn bindLoopAdapter(m: *Model, s: S, ad: *const lora_mod.Adapter, first: usize, o
             .attn_in_stack = try stackDownPairs(m, s, q, kv, resident_bytes),
             .ffn_in_stack = try stackDownPairs(m, s, sh0, sh1, resident_bytes),
         };
+        const ly = &m.layers[al.index];
+        if (out[al.index - first].shared() and ly.shared_gu == null) {
+            ly.shared_gu = try w_mod.fuseSharedNonDestructive(m.gpa, &m.owned, &m.built, s, &.{ &ly.shared[0], &ly.shared[1] }, resident_bytes);
+        }
     }
 }
 
@@ -1873,9 +1878,10 @@ pub fn attachLoop(m: *Model, ex: *const loop_mod.Loaded, depth: usize) !void {
     if (ex.core) |*a| if (a.hasRouted()) return error.LoraRoutedUnsupported;
     if (ex.coda) |*a| if (a.hasRouted()) return error.LoraRoutedUnsupported;
 
+    const adapters_active = depth > 1 or mt.control;
     const lp = try m.gpa.create(Loop);
     errdefer m.gpa.destroy(lp);
-    const entries = try m.gpa.alloc(w_mod.EntryW, ex.entries.len);
+    const entries = try m.gpa.alloc(w_mod.EntryW, if (adapters_active) ex.entries.len else 0);
     errdefer m.gpa.free(entries);
     const core = try m.gpa.alloc(w_mod.LayerLora, mt.coreLen());
     errdefer m.gpa.free(core);
@@ -1891,36 +1897,41 @@ pub fn attachLoop(m: *Model, ex: *const loop_mod.Loaded, depth: usize) !void {
     defer wide.end();
 
     var resident_bytes: u64 = 0;
-    const D: c_int = ci(mt.dim);
-    const gs_tmp = try m.gpa.alloc(f32, @as(usize, mt.hc) * mt.dim);
-    defer m.gpa.free(gs_tmp);
-    for (ex.entries, entries) |e, *w| {
-        for (e.gs, gs_tmp) |v, *o| o.* = std.math.tanh(v);
-        const gs_tanh = try ownHostF32(m, gs_tmp, &.{ ci(mt.hc), D }, &resident_bytes);
-        const gm = try ownHostF32(m, e.gm, &.{ ci(mt.hc), D }, &resident_bytes);
-        const a_raw = try mlx.newData(e.a.ptr, &.{ 2 * D, ci(mt.entry_rank) }, .float32);
-        defer _ = mlx.mlx_array_free(a_raw);
-        const a_t = try loop_ops.prepareLoraAT(s, a_raw);
-        errdefer _ = mlx.mlx_array_free(a_t);
-        try mlx.check(mlx.mlx_array_eval(a_t));
-        try m.owned.append(m.gpa, a_t);
-        resident_bytes += @as(u64, e.a.len) * @sizeOf(f32);
-        const b = try ownHostF32(m, e.b, &.{ ci(mt.entry_rank), D }, &resident_bytes);
-        w.* = .{
-            .bufs = .{
-                .gs = gs_tanh,
-                .gm = gm,
-                .a_t = a_t,
-                .b = b,
-                .s_hat_mode = .rms_match,
-                .gs_is_tanh = true,
-                .eps = 1e-6,
-            },
-            .zero = e.zero,
-        };
+    if (adapters_active) {
+        const D: c_int = ci(mt.dim);
+        const gs_tmp = try m.gpa.alloc(f32, @as(usize, mt.hc) * mt.dim);
+        defer m.gpa.free(gs_tmp);
+        for (ex.entries, entries) |e, *w| {
+            for (e.gs, gs_tmp) |v, *o| o.* = std.math.tanh(v);
+            const gs_tanh = try ownHostF32(m, gs_tmp, &.{ ci(mt.hc), D }, &resident_bytes);
+            const gm = try ownHostF32(m, e.gm, &.{ ci(mt.hc), D }, &resident_bytes);
+            const a_raw = try mlx.newData(e.a.ptr, &.{ 2 * D, ci(mt.entry_rank) }, .float32);
+            defer _ = mlx.mlx_array_free(a_raw);
+            const a_t = try loop_ops.prepareLoraAT(s, a_raw);
+            errdefer _ = mlx.mlx_array_free(a_t);
+            try mlx.check(mlx.mlx_array_eval(a_t));
+            try m.owned.append(m.gpa, a_t);
+            resident_bytes += @as(u64, e.a.len) * @sizeOf(f32);
+            const b = try ownHostF32(m, e.b, &.{ ci(mt.entry_rank), D }, &resident_bytes);
+            w.* = .{
+                .bufs = .{
+                    .gs = gs_tanh,
+                    .gm = gm,
+                    .a_t = a_t,
+                    .b = b,
+                    .s_hat_mode = .rms_match,
+                    .gs_is_tanh = true,
+                    .eps = 1e-6,
+                },
+                .zero = e.zero,
+            };
+        }
     }
-    if (ex.core) |*a| try bindLoopAdapter(m, s, a, mt.core_start, core, mt.round, &resident_bytes);
-    if (ex.coda) |*a| try bindLoopAdapter(m, s, a, mt.core_end, coda, mt.round, &resident_bytes);
+    errdefer for (m.layers) |*ly| {
+        ly.shared_gu = null;
+    };
+    if (ex.core) |*a| try bindLoopAdapter(m, s, a, mt.core_start, core, mt.round, adapters_active, &resident_bytes);
+    if (ex.coda) |*a| try bindLoopAdapter(m, s, a, mt.core_end, coda, mt.round, adapters_active, &resident_bytes);
 
     lp.* = .{
         .meta = mt,

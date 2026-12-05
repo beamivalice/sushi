@@ -2060,7 +2060,7 @@ const static_specs = [_]KernelSpec{
             .{ .name = "CTR", .kind = .fc_int },
         },
     },
-    // ── src/tensor/loop_ops.zig (7 fc_dtype fused decode+prefill recurrent-depth loop kernels) ──
+    // ── src/tensor/loop_ops.zig (8 fc_dtype fused decode+prefill recurrent-depth loop kernels) ──
     .{
         .name = "sushi_loop_proj",
         .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
@@ -2225,6 +2225,28 @@ const static_specs = [_]KernelSpec{
         .params = &.{
             .{ .name = "MODE", .kind = .fc_int, .ints = &.{ 0, 1 } },
             .{ .name = "T", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &floats },
+        },
+    },
+    .{
+        .name = "sushi_loop_lora_up_rope",
+        .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
+        .source = if (custom.is_codegen) loop_ops.LORA_UP_ROPE_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "base", .ty = par("T") },
+            .{ .name = "mid", .ty = fix(.float32) },
+            .{ .name = "b", .ty = par("WT") },
+            .{ .name = "freqs", .ty = fix(.float32) },
+            .{ .name = "pos", .ty = fix(.int32) },
+            .{ .name = "scale", .ty = fix(.float32), .scalar = true },
+            .{ .name = "flags", .ty = fix(.int32), .scalar = true },
+            .{ .name = "head_dim", .ty = fix(.int32), .scalar = true },
+            .{ .name = "rope_dim", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "WT", .kind = .fc_dtype, .dtypes = &floats },
             .{ .name = "OT", .kind = .fc_dtype, .dtypes = &floats },
         },
     },
