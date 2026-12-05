@@ -432,6 +432,20 @@ pub fn estimateResidentBytesFromDir(gpa: std.mem.Allocator, io: std.Io, dir_path
     return total;
 }
 
+/// Conservative upper-bound GPU weight bytes for non-destructive `shared_gu` STQ banks built during
+/// `attachLoop` (one stacked `[dim, 2 * moe_inter]` bank per potentially adapted core/coda layer at max 8 bpw
+/// plus f16 `suh`/`svh`). Returns 0 on non-STQ trunks (where `shared_gu` is never built).
+pub fn estimateSharedGuBytes(dim: u32, moe_inter: u32, layers: u32, has_stq_trunk: bool, mt: Meta) u64 {
+    if (!has_stq_trunk or dim == 0 or moe_inter == 0) return 0;
+    const core_n: u64 = if (mt.has_core and mt.core_end > mt.core_start) @intCast(mt.core_end - mt.core_start) else 0;
+    const coda_n: u64 = if (mt.has_coda and layers > mt.core_end) @intCast(layers - mt.core_end) else 0;
+    const adapted_layers = core_n +| coda_n;
+    if (adapted_layers == 0) return 0;
+    const trellis_max = @as(u64, dim) *| @as(u64, moe_inter) *| 2;
+    const scales = (@as(u64, dim) +| @as(u64, moe_inter)) *| 4;
+    return adapted_layers *| (trellis_max +| scales);
+}
+
 /// Reads the export in `dir_path` against the model's adapter geometry.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, geom: lora.Geometry) !Loaded {
     var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.LoopMissing;

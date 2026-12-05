@@ -329,6 +329,50 @@ pub fn sharedFused(sc: *Scope, sl: SharedLayer, h: A) !?A {
     return try sc.reshape(y, &.{ r, ci(dim(h, 1)) });
 }
 
+fn pairNeedsF32Base(p: ?LoraPair) bool {
+    const lp = p orelse return false;
+    return !lp.zero and lp.scale != 0.0 and lp.round == .trainer;
+}
+
+/// Projects `h` through `ly.shared[0]` (gate) and `ly.shared[1]` (up), returning each in `.float32` when its
+/// LoRA uses `.trainer` rounding and in `dtype(h)` otherwise. Uses the non-destructive stacked `ly.shared_gu`
+/// bank in one STQ launch at decode widths (`rows <= rowsMax(sc.rows)`).
+fn sharedGateUpBase(sc: *Scope, ly: *const Layer, h: A, p0: ?LoraPair, p1: ?LoraPair) ![2]A {
+    const f0 = pairNeedsF32Base(p0);
+    const f1 = pairNeedsF32Base(p1);
+    const dt = mlx.mlx_array_dtype(h);
+    if (ly.shared_gu) |sh| if (dim(h, 0) <= @as(usize, @intCast(exl3.project_rows.rowsMax(sc.rows)))) {
+        var outs: [2]A = .{ none, none };
+        if (f0 or f1) {
+            try sharedApplyF32Out(sc, sh, ly.shared[0].stq.?.dec, h, &outs);
+            if (!f0) outs[0] = try sc.astype(outs[0], dt);
+            if (!f1) outs[1] = try sc.astype(outs[1], dt);
+        } else {
+            try sharedApply(sc, sh, ly.shared[0].stq.?.dec, h, &outs);
+        }
+        return outs;
+    };
+    const need_hf = (f0 and ly.shared[0].stq == null) or (f1 and ly.shared[1].stq == null);
+    const hf = if (need_hf) try sc.astype(h, .float32) else none;
+    const base0 = if (f0)
+        (if (ly.shared[0].stq) |q| try q.applyF32Out(sc, h) else try ly.shared[0].apply(sc, hf))
+    else
+        try ly.shared[0].apply(sc, h);
+    const base1 = if (f1)
+        (if (ly.shared[1].stq) |q| try q.applyF32Out(sc, h) else try ly.shared[1].apply(sc, hf))
+    else
+        try ly.shared[1].apply(sc, h);
+    return .{ base0, base1 };
+}
+
+fn applyLoraToBase(sc: *Scope, base: A, x: A, pair: ?LoraPair, dt: mlx.mlx_dtype) !A {
+    const p = pair orelse return sc.share(base);
+    if (p.zero or p.scale == 0.0) return sc.share(base);
+    var lp = p;
+    lp.out_dtype = dt;
+    return sc.keep(try loop_ops.loraAddInto(sc.s, base, x, lp));
+}
+
 pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
     const ly = sl.ly;
     const ll: ?*const LayerLora = if (sharedLora(ly)) ly.lora.? else null;
@@ -352,20 +396,11 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
                 var msc = sc.child();
                 defer msc.deinit();
                 const mid = try msc.keep(try loop_ops.loraDown(sc.s, h, stk.a_t));
-                const need_hf = (p0.round == .trainer and ly.shared[0].stq == null) or (p1.round == .trainer and ly.shared[1].stq == null);
-                const hf = if (need_hf) try msc.astype(h, .float32) else none;
-                const base0 = if (p0.round == .trainer)
-                    (if (ly.shared[0].stq) |q| try q.applyF32Out(&msc, h) else try ly.shared[0].apply(&msc, hf))
-                else
-                    try ly.shared[0].apply(&msc, h);
-                const base1 = if (p1.round == .trainer)
-                    (if (ly.shared[1].stq) |q| try q.applyF32Out(&msc, h) else try ly.shared[1].apply(&msc, hf))
-                else
-                    try ly.shared[1].apply(&msc, h);
+                const bases = try sharedGateUpBase(&msc, ly, h, p0, p1);
                 break :blk try sc.keep(try loop_ops.loraUpPairSwigluStacked(
                     sc.s,
-                    base0,
-                    base1,
+                    bases[0],
+                    bases[1],
                     mid,
                     stk.r0,
                     p0.b,
@@ -383,20 +418,11 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
                 defer msc.deinit();
                 const mid0 = try msc.keep(try loop_ops.loraDown(sc.s, h, p0.a_t));
                 const mid1 = try msc.keep(try loop_ops.loraDown(sc.s, h, p1.a_t));
-                const need_hf = (p0.round == .trainer and ly.shared[0].stq == null) or (p1.round == .trainer and ly.shared[1].stq == null);
-                const hf = if (need_hf) try msc.astype(h, .float32) else none;
-                const base0 = if (p0.round == .trainer)
-                    (if (ly.shared[0].stq) |q| try q.applyF32Out(&msc, h) else try ly.shared[0].apply(&msc, hf))
-                else
-                    try ly.shared[0].apply(&msc, h);
-                const base1 = if (p1.round == .trainer)
-                    (if (ly.shared[1].stq) |q| try q.applyF32Out(&msc, h) else try ly.shared[1].apply(&msc, hf))
-                else
-                    try ly.shared[1].apply(&msc, h);
+                const bases = try sharedGateUpBase(&msc, ly, h, p0, p1);
                 break :blk try sc.keep(try loop_ops.loraUpPairSwiglu(
                     sc.s,
-                    base0,
-                    base1,
+                    bases[0],
+                    bases[1],
                     mid0,
                     mid1,
                     p0.b,
@@ -420,26 +446,15 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
             const mid = try msc.keep(try loop_ops.loraDown(sc.s, h, stk.a_t));
             const mid0 = try msc.slice(mid, -1, 0, stk.r0);
             const mid1 = try msc.slice(mid, -1, stk.r0, stk.r0 + stk.r1);
-            const need_hf = (p0.round == .trainer and ly.shared[0].stq == null) or (p1.round == .trainer and ly.shared[1].stq == null);
-            const hf = if (need_hf) try msc.astype(h, .float32) else none;
-            {
-                var bsc = sc.child();
-                defer bsc.deinit();
-                const base0 = if (p0.round == .trainer)
-                    (if (ly.shared[0].stq) |q| try q.applyF32Out(&bsc, h) else try ly.shared[0].apply(&bsc, hf))
-                else
-                    try ly.shared[0].apply(&bsc, h);
-                g = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base0, mid0, p0.b, p0.scale, p0.round, dt));
-            }
-            {
-                var bsc = sc.child();
-                defer bsc.deinit();
-                const base1 = if (p1.round == .trainer)
-                    (if (ly.shared[1].stq) |q| try q.applyF32Out(&bsc, h) else try ly.shared[1].apply(&bsc, hf))
-                else
-                    try ly.shared[1].apply(&bsc, h);
-                u = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base1, mid1, p1.b, p1.scale, p1.round, dt));
-            }
+            const bases = try sharedGateUpBase(&msc, ly, h, p0, p1);
+            g = try sc.keep(try loop_ops.loraUpAddInto(sc.s, bases[0], mid0, p0.b, p0.scale, p0.round, dt));
+            u = try sc.keep(try loop_ops.loraUpAddInto(sc.s, bases[1], mid1, p1.b, p1.scale, p1.round, dt));
+        } else if (ly.shared_gu != null and dim(h, 0) <= @as(usize, @intCast(exl3.project_rows.rowsMax(sc.rows)))) {
+            var msc = sc.child();
+            defer msc.deinit();
+            const bases = try sharedGateUpBase(&msc, ly, h, l.sh[0], l.sh[1]);
+            g = try applyLoraToBase(sc, bases[0], h, l.sh[0], dt);
+            u = try applyLoraToBase(sc, bases[1], h, l.sh[1], dt);
         } else {
             g = try linLora(sc, &ly.shared[0], h, l.sh[0]);
             u = try linLora(sc, &ly.shared[1], h, l.sh[1]);
@@ -553,6 +568,9 @@ pub const Layer = struct {
     shared: [3]Lin, // w1 (gate), w3 (up), w2 (down)
     /// The trellis shared bank's lane shapes, read once at load.
     shared_lane: ?exl3.rate_groups.SharedLane = null,
+    /// `--loop`: `shared[0]` (gate) and `shared[1]` (up) stacked non-destructively into one STQ bank for adapted
+    /// passes; `shared[0]`/`shared[1]` keep their original row-contiguous banks for Pass 0 stock `sharedBank`.
+    shared_gu: ?exl3.linear.Shared = null,
     top_k: usize,
     /// wq_a and wkv (and a ratio-1 compressor's wkv) stacked into one bank: they all project the attention input.
     in_shared: ?exl3.linear.Shared = null,
@@ -1900,9 +1918,82 @@ pub fn fuseShared(lc: *LoadCtx, lins: []const *Lin) !?exl3.linear.Shared {
     return .{ .p = .{ .trellis = cat[0], .suh = cat[1], .svh = cat[2] }, .cols = cols, .count = lins.len };
 }
 
+/// Non-destructive `fuseShared`: stacks STQ linears into a new one-bank `exl3.linear.Shared` owned by `owned`
+/// WITHOUT disowning or slicing the original `lins` (so Pass 0 stock `sharedBank` keeps its row-contiguous banks).
+/// Accounts for every newly allocated GPU weight byte in `resident_bytes` (and `built.stacks` when `owned_mod.stack`
+/// succeeds). Null, with nothing changed, unless every linear is a one-bank STQ linear of matching input width,
+/// rate, and codebook with output width a multiple of 128.
+pub fn fuseSharedNonDestructive(
+    gpa: std.mem.Allocator,
+    owned: *std.ArrayList(A),
+    built: *BuiltBytes,
+    s: S,
+    lins: []const *const Lin,
+    resident_bytes: *u64,
+) !?exl3.linear.Shared {
+    const L = exl3.linear;
+    if (lins.len < 2 or lins.len > L.SHARED_MAX) return null;
+    const q0 = lins[0].stq orelse return null;
+    const t0: [4]c_int = mlx.getShape(q0.p.trellis)[0..4].*;
+    var cols: [L.SHARED_MAX + 1]c_int = @splat(0);
+    for (lins, 0..) |l, i| {
+        const q = l.stq orelse return null;
+        const t = mlx.getShape(q.p.trellis);
+        if (t.len != 4 or t[0] != 1 or t[1] != t0[1] or t[3] != t0[3] or !std.meta.eql(q.dec, q0.dec) or @rem(t[2] * 16, 128) != 0) return null;
+        cols[i + 1] = cols[i] + t[2] * 16;
+    }
+    var parts: [3][L.SHARED_MAX]A = undefined;
+    for (lins, 0..) |l, i| {
+        parts[0][i] = l.stq.?.p.trellis;
+        parts[1][i] = l.stq.?.p.suh;
+        parts[2][i] = l.stq.?.p.svh;
+    }
+    var cat: [3]A = .{ none, none, none };
+    var added_bytes: u64 = 0;
+    var stack_bytes: u64 = 0;
+    const start_owned = owned.items.len;
+    errdefer {
+        while (owned.items.len > start_owned) {
+            _ = mlx.mlx_array_free(owned.pop().?);
+        }
+    }
+    for (0..3) |k| {
+        if (try owned_mod.stack(parts[k][0..lins.len], @fromBackingInt(@intCast(k)))) |stacked| {
+            errdefer _ = mlx.mlx_array_free(stacked);
+            const nbytes: u64 = @intCast(mlx.mlx_array_size(stacked) * mlx.mlx_array_itemsize(stacked));
+            try owned.append(gpa, stacked);
+            cat[k] = stacked;
+            added_bytes += nbytes;
+            stack_bytes += nbytes;
+            continue;
+        }
+        const v = mlx.mlx_vector_array_new_data(&parts[k], lins.len);
+        defer _ = mlx.mlx_vector_array_free(v);
+        var made = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(made);
+        try mlx.check(mlx.mlx_concatenate_axis(&made, v, @as(c_int, if (k == 0) 2 else if (k == 1) 0 else 1), s));
+        try mlx.check(mlx.mlx_array_eval(made));
+        const nbytes: u64 = @intCast(mlx.mlx_array_size(made) * mlx.mlx_array_itemsize(made));
+        try owned.append(gpa, made);
+        cat[k] = made;
+        added_bytes += nbytes;
+    }
+    const total = cols[lins.len];
+    var bounds: [3]c_int = @splat(total);
+    for (1..lins.len) |i| bounds[i - 1] = cols[i];
+    const geo = try L.Geo.get(cat[0], bounds, .{});
+    built.stacks += stack_bytes;
+    resident_bytes.* += added_bytes;
+    return .{ .p = .{ .trellis = cat[0], .suh = cat[1], .svh = cat[2] }, .cols = cols, .count = lins.len, .geo = geo };
+}
+
 /// `x` through the stacked bank `sh`: `outs[s]` is linear s's `[rows, width]` in x's dtype, owned by `sc`.
 pub fn sharedApply(sc: *Scope, sh: exl3.linear.Shared, dec: exl3.format.Decode, x: A, outs: []A) !void {
-    try exl3.linear.linearSharedWith(sc.s, x, sh, dec, outs, .{ .rows = sc.rows });
+    const dt = mlx.mlx_array_dtype(x);
+    const rows: c_int = @intCast(dim(x, 0));
+    if (!(dt == .bfloat16 and try exl3.linear.linearSharedGeo(sc.s, x, rows, sh, dec, outs, .{ .rows = sc.rows }))) {
+        try exl3.linear.linearSharedWith(sc.s, x, sh, dec, outs, .{ .rows = sc.rows });
+    }
     for (outs, 0..) |o, i| _ = sc.keep(o) catch |e| {
         for (outs[i + 1 ..]) |rest| _ = mlx.mlx_array_free(rest);
         return e;

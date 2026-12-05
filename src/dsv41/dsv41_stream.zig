@@ -1095,6 +1095,7 @@ fn denseTwin(sc: *Scope, m: *model.Model, dir: []const u8) !void {
     }.swap;
     for (m.layers[0..m.cfg.layers]) |*ly| {
         ly.in_shared = null;
+        ly.shared_gu = null;
         for ([_]*w_mod.Lin{ &ly.wq_a, &ly.wq_b, &ly.wkv, &ly.wo_a, &ly.wo_b, &ly.shared[0], &ly.shared[1], &ly.shared[2] }) |l| try lin(sc, m, l, dec);
         if (ly.comp) |*cw| {
             cw.shared = null;

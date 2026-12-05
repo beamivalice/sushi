@@ -1,14 +1,15 @@
 //! Arch-neutral Sushi Cooler recurrent-depth loop ops:
 //! - Fused mixed-precision LoRA (`loraDown`, `loraDownStream`, `loraUpAdd`, `loraUpAddInto`,
 //!   `loraAdd`, `loraAddInto`, `loraUpAddRowMajor`, `loraAddRowMajor`, `loraUpPairSwiglu`,
-//!   `loraUpPairSwigluStacked`, `loraUpAddRmsNorm`, `loraUpAddExpand`, `loraAddExpand`) with
+//!   `loraUpPairSwigluStacked`, `loraUpAddRmsNorm`, `loraUpAddExpand`, `loraAddExpand`,
+//!   `loraUpAddRope`, `loraUpAddRopeInto`) with
 //!   zero `astype(x -> f32)`, zero hot-path transposes, and optional 0-B in-place writes over `base`.
 //! - Fused workspace entry (`entryNormConcat` -> `loraDownStream` -> `entryUpMix`, `entryApply`):
 //!   single-pass vectorized RMS + `stats`, zero `delta` DRAM buffer, zero RMS recomputation.
 //! - Fused cross-pass mix (`rmsNormOnePlus` -> `loraDownStream` -> `cross_up_mix`, `crossMix`,
 //!   `crossMixInto`): 3 dispatches, 0 transposes/copies, optional 0-B in-place write over `h_cur`.
 //! - Single-pass vectorized masked `loopCdHidden` / `loopCdHiddenMode` with host short-circuit.
-//! Every custom kernel resolves strictly to 7 precompiled `fc_dtype` functions in `sushi.metallib`
+//! Every custom kernel resolves strictly to 8 precompiled `fc_dtype` functions in `sushi.metallib`
 //! with zero runtime Metal compilation and bit-exact `L = 1..32` joined-row parity vs solo `L = 1`.
 
 const std = @import("std");
@@ -1006,6 +1007,77 @@ pub const UP_MIX_RMS_SOURCE =
     \\}
 ;
 
+/// Kernel 8 (`sushi_loop_lora_up_rope`): Fused 2D LoRA up-add + adjacent-pair tail-RoPE (`[L, H * head_dim]`)
+/// in 1 dispatch (128 threads/TG, `simd_shuffle_xor(yv, 1u)` partner exchange in registers; zero extra TG memory,
+/// in-place safe over `base`). Bit-exact to `loraUpAdd(..., out_dtype)` followed by `ropeTailInPlace`.
+pub const LORA_UP_ROPE_SOURCE =
+    \\#pragma clang fp contract(off)
+    \\const uint tid = thread_index_in_threadgroup;
+    \\const int n = int(threadgroup_position_in_grid.x) * 128 + int(tid);
+    \\const int r0 = int(threadgroup_position_in_grid.z) * 4;
+    \\const int L = base_shape[0];
+    \\const int N = base_shape[1];
+    \\const int R = b_shape[0];
+    \\if (r0 >= L) return;
+    \\const int m_act = metal::min(4, L - r0);
+    \\threadgroup float s_mid[4][128];
+    \\float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    \\if (scale != 0.0f) {
+    \\  for (int k0 = 0; k0 < R; k0 += 128) {
+    \\    const int ck = metal::min(128, R - k0);
+    \\    if (int(tid) < ck) {
+    \\      for (int m = 0; m < m_act; ++m) s_mid[m][tid] = mid[size_t(r0 + m) * size_t(R) + size_t(k0) + size_t(tid)];
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (n < N) {
+    \\      for (int k = 0; k < ck; ++k) {
+    \\        const float bv = sushi_loop_ld(b, size_t(k0 + k) * size_t(N) + size_t(n), WT_DT);
+    \\        for (int m = 0; m < m_act; ++m) acc[m] += s_mid[m][k] * bv;
+    \\      }
+    \\    }
+    \\    if (k0 + 128 < R) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  }
+    \\}
+    \\const bool is_sushi = (flags & 1) != 0;
+    \\const int head = head_dim - rope_dim;
+    \\const int c = (n < N) ? (n % head_dim) : 0;
+    \\const bool in_rope = (n < N) && (c >= head);
+    \\const bool is_odd = (c & 1) != 0;
+    \\const float freq = in_rope ? freqs[(c - head) >> 1] : 0.0f;
+    \\for (int m = 0; m < m_act; ++m) {
+    \\  const int r = r0 + m;
+    \\  const size_t idx = size_t(r) * size_t(N) + size_t(n);
+    \\  float yv = 0.0f;
+    \\  if (n < N) {
+    \\    const float dv = (scale == 0.0f) ? 0.0f : (scale * acc[m]);
+    \\    if (in_rope) {
+    \\      const float bv = sushi_loop_ld(base, idx, T_DT);
+    \\      yv = (scale == 0.0f) ? sushi_loop_round(bv, OT_DT) : sushi_loop_add_round(bv, dv, T_DT, OT_DT, is_sushi);
+    \\    } else if (dv == 0.0f && T_DT == OT_DT) {
+    \\      sushi_loop_cp(out, base, idx, T_DT);
+    \\    } else if (scale == 0.0f) {
+    \\      sushi_loop_st(out, idx, sushi_loop_ld(base, idx, T_DT), OT_DT);
+    \\    } else if (is_sushi) {
+    \\      const float br = sushi_loop_round(sushi_loop_ld(base, idx, T_DT), OT_DT);
+    \\      const float dr = sushi_loop_round(dv, OT_DT);
+    \\      sushi_loop_st(out, idx, br + dr, OT_DT);
+    \\    } else {
+    \\      sushi_loop_st(out, idx, sushi_loop_ld(base, idx, T_DT) + dv, OT_DT);
+    \\    }
+    \\  }
+    \\  const float partner = metal::simd_shuffle_xor(yv, 1u);
+    \\  if (in_rope) {
+    \\    const float x1 = is_odd ? partner : yv;
+    \\    const float x2 = is_odd ? yv : partner;
+    \\    const float theta = float(pos[r]) * freq;
+    \\    const float cs = metal::precise::cos(theta);
+    \\    const float sn = metal::precise::sin(theta);
+    \\    const float rot = is_odd ? (x1 * sn + x2 * cs) : (x1 * cs - x2 * sn);
+    \\    sushi_loop_st(out, idx, rot, OT_DT);
+    \\  }
+    \\}
+;
+
 // ── Kernel definitions ──
 
 var loop_proj_def: Def = .{
@@ -1061,6 +1133,14 @@ var up_mix_rms_def: Def = .{
     .ins = &.{ "base", "aux", "acc", "part_ss", "p0", "p1", "p2", "stats", "flags", "eps" },
     .outs = &.{"out"},
     .source = UP_MIX_RMS_SOURCE,
+    .header = LOOP_HEADER,
+};
+
+var lora_up_rope_def: Def = .{
+    .name = "sushi_loop_lora_up_rope",
+    .ins = &.{ "base", "mid", "b", "freqs", "pos", "scale", "flags", "head_dim", "rope_dim" },
+    .outs = &.{"out"},
+    .source = LORA_UP_ROPE_SOURCE,
     .header = LOOP_HEADER,
 };
 
@@ -1896,6 +1976,110 @@ pub fn loraAddExpand(s: S, base: A, x_in: A, pair: LoraPair, expand: HcExpand) !
     return loraUpAddExpandDispatch(s, base, mid, pair.b, pair.scale, pair.round, expand, l, n, hc);
 }
 
+fn loraUpAddRopeImpl(
+    s: S,
+    base: A,
+    mid: A,
+    b: A,
+    scale: f32,
+    round: Round,
+    freqs: A,
+    pos: A,
+    head_dim: usize,
+    rope_dim: usize,
+    out_dtype: ?mlx.mlx_dtype,
+    in_place: bool,
+) !A {
+    const dt = mlx.mlx_array_dtype(base);
+    const wdt = mlx.mlx_array_dtype(b);
+    const out_dt = out_dtype orelse dt;
+    if (!isFloatDtype(dt) or !isFloatDtype(wdt) or !isFloatDtype(out_dt)) {
+        return core.refusing("loraUpAddRope requires float16/bfloat16/float32 operands", error.TensorDtype);
+    }
+    try requireF32(mid);
+    try requireF32(freqs);
+    if (mlx.mlx_array_dtype(pos) != .int32) {
+        return core.refusing("loraUpAddRope requires int32 pos tensor", error.TensorDtype);
+    }
+
+    const bsh = mlx.getShape(base);
+    const msh = mlx.getShape(mid);
+    const wsh = mlx.getShape(b);
+    const fsh = mlx.getShape(freqs);
+    const psh = mlx.getShape(pos);
+    if (bsh.len != 2 or msh.len != 2 or wsh.len != 2 or fsh.len != 1 or psh.len != 1) return error.TensorShape;
+    if (bsh[0] <= 0 or bsh[1] <= 0 or msh[1] <= 0) return error.TensorShape;
+    if (msh[0] != bsh[0] or wsh[0] != msh[1] or wsh[1] != bsh[1] or psh[0] != bsh[0]) return error.TensorShape;
+    if (head_dim == 0 or head_dim % 2 != 0 or rope_dim == 0 or rope_dim % 2 != 0 or rope_dim > head_dim) return error.TensorShape;
+    const l: usize = @intCast(bsh[0]);
+    const n: usize = @intCast(bsh[1]);
+    if (n % head_dim != 0 or fsh[0] != ci(rope_dim / 2)) return error.TensorShape;
+
+    const sc_t = try makeScalarF32(s, scale);
+    defer _ = mlx.mlx_array_free(sc_t);
+    const fl_t = try makeScalarI32(s, if (round == .sushi) 1 else 0);
+    defer _ = mlx.mlx_array_free(fl_t);
+    const hd_t = try makeScalarI32(s, ci(head_dim));
+    defer _ = mlx.mlx_array_free(hd_t);
+    const rd_t = try makeScalarI32(s, ci(rope_dim));
+    defer _ = mlx.mlx_array_free(rd_t);
+
+    const into: ?A = if (in_place and canWriteInto(s, base, out_dt)) base else null;
+    var outs: [1]A = undefined;
+    try metal_def.launch(
+        s,
+        &lora_up_rope_def,
+        &.{ base, mid, b, freqs, pos, sc_t, fl_t, hd_t, rd_t },
+        &.{.{ .shape = bsh, .dt = out_dt, .into = into }},
+        .{ 128 * ((n + 127) / 128), 1, (l + 3) / 4 },
+        .{ 128, 1, 1 },
+        &.{},
+        &.{
+            .{ .name = "T", .dt = dt },
+            .{ .name = "WT", .dt = wdt },
+            .{ .name = "OT", .dt = out_dt },
+        },
+        &outs,
+    );
+    return outs[0];
+}
+
+/// Fused 2D LoRA up-add + adjacent-pair tail-RoPE (`[L, H * head_dim]`) in 1 dispatch, bit-exact to
+/// `loraUpAdd(..., out_dtype)` followed by `ropeTailInPlace` (fresh output).
+pub fn loraUpAddRope(
+    s: S,
+    base: A,
+    mid: A,
+    b: A,
+    scale: f32,
+    round: Round,
+    freqs: A,
+    pos: A,
+    head_dim: usize,
+    rope_dim: usize,
+    out_dtype: ?mlx.mlx_dtype,
+) !A {
+    return loraUpAddRopeImpl(s, base, mid, b, scale, round, freqs, pos, head_dim, rope_dim, out_dtype, false);
+}
+
+/// In-place variant of `loraUpAddRope` writing directly over `base` when `out_dt == dtype(base)` and `base`
+/// is a sole-owned row-contiguous Cooler tensor (0-B output allocation; safe because partner exchange stays in registers).
+pub fn loraUpAddRopeInto(
+    s: S,
+    base: A,
+    mid: A,
+    b: A,
+    scale: f32,
+    round: Round,
+    freqs: A,
+    pos: A,
+    head_dim: usize,
+    rope_dim: usize,
+    out_dtype: ?mlx.mlx_dtype,
+) !A {
+    return loraUpAddRopeImpl(s, base, mid, b, scale, round, freqs, pos, head_dim, rope_dim, out_dtype, true);
+}
+
 // ── Public fused workspace entry ops ──
 
 /// Single-pass vectorized `entry_norm_concat` emitting both `cat: [L, hc, 2*D]` (or `[L, 2*D]`)
@@ -2558,17 +2742,31 @@ pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) !void {
             const o_rm = try loraAddRowMajor(s, xd_g, xd_g, .{ .a_t = la3, .b = eb3, .scale = 0.5, .round = .sushi });
             _ = mlx.mlx_array_free(o_rm);
         }
-        // Fused gate+up LoRA + clamped SwiGLU (Opt #2).
+        // Fused gate+up LoRA + clamped SwiGLU (Opt #2) & LoRA up-add + tail-RoPE (Lever D).
         {
             const mid2 = try loraDown(s, xd2, la2);
             defer _ = mlx.mlx_array_free(mid2);
             const sw = try loraUpPairSwiglu(s, xd2, xd2, mid2, mid2, eb2, eb2, 0.5, 0.5, .sushi, .sushi, 7.0, dtype);
             _ = mlx.mlx_array_free(sw);
+            const freqs_w = try makeF32(s, buf_w[0..4], &.{4});
+            defer _ = mlx.mlx_array_free(freqs_w);
+            const pos_w = blk_pos: {
+                var pv: [l_dec * hc]i32 = undefined;
+                for (&pv, 0..) |*v, i| v.* = @intCast(i);
+                const host = mlx.engine.enter(s);
+                defer host.end();
+                break :blk_pos try mlx.newData(&pv, &.{l_dec * hc}, .int32);
+            };
+            defer _ = mlx.mlx_array_free(pos_w);
+            const rp_su = try loraUpAddRope(s, xd2, mid2, eb2, 0.5, .sushi, freqs_w, pos_w, d, 8, dtype);
+            _ = mlx.mlx_array_free(rp_su);
             if (dtype != .float32) {
                 const x2_f32 = try opReshape(s, xd_f32, &.{ l_dec * hc, d });
                 defer _ = mlx.mlx_array_free(x2_f32);
                 const sw_tr = try loraUpPairSwiglu(s, x2_f32, x2_f32, mid2, mid2, eb2, eb2, 0.5, 0.5, .trainer, .trainer, 7.0, dtype);
                 _ = mlx.mlx_array_free(sw_tr);
+                const rp_tr = try loraUpAddRope(s, x2_f32, mid2, eb2, 0.5, .trainer, freqs_w, pos_w, d, 8, dtype);
+                _ = mlx.mlx_array_free(rp_tr);
             }
             // Fused LoRA up-add + RMSNorm (Opt #3) across CAP=8,16,32 and norm_w dtypes.
             const w_dt = try opAstype(s, w_f32, dtype);

@@ -1856,6 +1856,10 @@ fn bindLoopAdapter(m: *Model, s: S, ad: *const lora_mod.Adapter, first: usize, o
             .attn_in_stack = try stackDownPairs(m, s, q, kv, resident_bytes),
             .ffn_in_stack = try stackDownPairs(m, s, sh0, sh1, resident_bytes),
         };
+        const ly = &m.layers[al.index];
+        if (out[al.index - first].shared() and ly.shared_gu == null) {
+            ly.shared_gu = try w_mod.fuseSharedNonDestructive(m.gpa, &m.owned, &m.built, s, &.{ &ly.shared[0], &ly.shared[1] }, resident_bytes);
+        }
     }
 }
 
@@ -1919,6 +1923,9 @@ pub fn attachLoop(m: *Model, ex: *const loop_mod.Loaded, depth: usize) !void {
             .zero = e.zero,
         };
     }
+    errdefer for (m.layers) |*ly| {
+        ly.shared_gu = null;
+    };
     if (ex.core) |*a| try bindLoopAdapter(m, s, a, mt.core_start, core, mt.round, &resident_bytes);
     if (ex.coda) |*a| try bindLoopAdapter(m, s, a, mt.core_end, coda, mt.round, &resident_bytes);
 
