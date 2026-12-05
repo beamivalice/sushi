@@ -29,7 +29,7 @@ pub const Book = enum(u32) {
 };
 
 pub const wire_magic: [4]u8 = .{ 'S', 'T', 'P', '1' };
-pub const protocol_version: u32 = 1;
+pub const protocol_version: u32 = 2;
 pub const max_body_words: usize = 64 * 1024 * 1024;
 
 pub fn decodeOp(raw: u32) error{SushiTpInvalidOp}!Op {

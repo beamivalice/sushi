@@ -21,6 +21,7 @@ pub const Runtime = struct {
     distributed: std.atomic.Value(bool) = .init(false),
     budget_lock: std.Io.Mutex = .init,
     group_model: ?*Loaded = null,
+    serving_group: std.atomic.Value(?*Loaded) = .init(null),
 
     pub fn init(self: *Runtime, sch: *Scheduler, config: cfg.Config) void {
         self.* = .{
@@ -33,6 +34,7 @@ pub const Runtime = struct {
                 .onJoin = onJoin,
                 .onTp1 = onTp1,
                 .onAbort = onAbort,
+                .inFlight = detachedWork,
                 .roomMib = roomMib,
                 .buildId = buildId,
             }),
@@ -60,6 +62,7 @@ pub const Runtime = struct {
         const link = tp.release();
         if (self.group_model) |lm| {
             try arch.rebind(handle.trunk(lm.handle.?), 0, 1);
+            self.serving_group.store(null, .release);
             self.scheduler.registry.releaseStatus(lm);
             self.group_model = null;
         }
@@ -78,6 +81,16 @@ pub fn distributedActive(ctx: *anyopaque) bool {
 
 fn buildId(_: *anyopaque) []const u8 {
     return @import("round_cost.zig").engineBuildId();
+}
+
+// The controller holds its admission lock. A disconnected Responses request may
+// still occupy a scheduler slot after its handler has left.
+fn detachedWork(ctx: *anyopaque) u32 {
+    const rt = cast(ctx);
+    const sch = rt.scheduler;
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    return sch.in_flight -| rt.controller.in_flight;
 }
 
 fn roomMib(_: *anyopaque) ?u64 {
@@ -173,6 +186,7 @@ const Work = struct {
         if (try tp.minU32(@intFromBool(std.mem.eql(u8, &leader_fp, &fingerprint))) == 0) return error.SushiTpConfigMismatch;
         const rebound = if (arch.rebind(trunk, rank, w.spec.size)) |_| true else |_| false;
         if (try tp.minU32(@intFromBool(rebound)) == 0) return error.RebindFailed;
+        rt.serving_group.store(lm, .release);
         rt.distributed.store(true, .release);
         if (!rt.controller.formed(w.spec.n, w.spec.size - 1)) return error.JacclCancelled;
         w.signal(null);

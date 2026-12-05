@@ -898,12 +898,17 @@ pub fn handleConnection(
         return;
     };
 
-    const ctl = if (adaptive.current) |rt| if (rt.controller.key != null and http_routes.isTextGenRoute(wire_method, path)) &rt.controller else null else null;
+    const model_admin = if (route) |r| is_post and (r.id == .load_model or r.id == .unload_model) else false;
+    const needs_model = model_admin or http_routes.isTextGenRoute(wire_method, path) or
+        (route != null and (route.?.id == .tokenize or route.?.id == .detokenize));
+    const ctl = if (adaptive.current) |rt| if (rt.controller.key != null and needs_model) &rt.controller else null else null;
     if (ctl) |c| if (!c.enter()) {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "Generation admission is closed", 503);
         return;
     };
     defer if (ctl) |c| c.leave();
+    if (model_admin and adaptive.current != null and adaptive.current.?.distributed.load(.acquire))
+        return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "Release the tensor parallel group before changing models", 503);
 
     var keys = http_head.fields(head, "X-Ablation-Key");
     stream.ablation_key = keys.next();
@@ -1185,6 +1190,10 @@ pub fn handleConnection(
     } else null;
     const target_model_id = if (gemini_route) |gr| gr.model else (body_model_id orelse query_model_id orelse "");
     const requested_model_id = (try routeModel(allocator, stream, registry, target_model_id)) orelse return;
+    if (needs_model) if (adaptive.current) |rt| if (rt.serving_group.load(.acquire)) |bound| {
+        if ((registry.resolveEntry(requested_model_id) catch null) != bound)
+            return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "The tensor parallel group serves a different model", 503);
+    };
     // A text-gen route aimed at a KNOWN non-text model is refused before the load it would cost; the post-load
     // `text_gen_reject` below stays the authoritative crash barrier.
     if (is_text_gen and try refuseNonTextModel(allocator, stream, registry, requested_model_id)) return;
