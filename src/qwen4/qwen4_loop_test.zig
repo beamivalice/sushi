@@ -1604,7 +1604,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                     var l1_mix_f32: []f32 = &.{};
                     defer if (l1_mix_f32.len > 0) a.free(l1_mix_f32);
 
-                    for ([_]usize{ 1, 4, 36 }) |rows| {
+                    for ([_]usize{ 1, 4, 8, 36 }) |rows| {
                         var rng_a = std.Random.SplitMix64.init(0xD400_0001);
                         var rng_p = std.Random.SplitMix64.init(0xD400_0002);
                         const anc_f32 = try a.alloc(f32, rows * hc * d);
@@ -1640,8 +1640,8 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                         if (rows == 1) {
                             l1_entry_f32 = try a.dupe(f32, gpu_entry_f32);
                             l1_mix_f32 = try a.dupe(f32, gpu_mix_f32);
-                        } else if (rows == 4) {
-                            // Row 0 of joined L=4 must match solo L=1 bit-for-bit!
+                        } else if (rows == 4 or rows == 8) {
+                            // Row 0 of joined L=4 and L=8 (crossing reduce.zig's 32-row threshold) must match solo L=1 bit-for-bit!
                             try testing.expectEqualSlices(f32, l1_entry_f32, gpu_entry_f32[0 .. hc * d]);
                             try testing.expectEqualSlices(f32, l1_mix_f32, gpu_mix_f32[0 .. hc * d]);
                         }
@@ -1731,51 +1731,58 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                 ld.config.loop.spec = .{ .dir = zero_dir, .depth = 3 };
                 ld.config.loop.source = .flag;
                 try ld.loadServed(dir);
-                defer _ = ld.close();
+                var closed = false;
+                defer if (!closed) {
+                    _ = ld.close();
+                };
 
-                const turn = arch_handle.turnFor(ld.h, &ld.config);
-                defer turn.end();
-                const wp = mlx.engine.widePhase();
-                defer wp.end();
-                const lp = ld.xfm.arch_state.qwen4.loop.?;
-                var loaded_zero = try qwen4_loop.load(a, io, zero_dir, geom);
-                defer loaded_zero.deinit();
+                {
+                    const turn = arch_handle.turnFor(ld.h, &ld.config);
+                    defer turn.end();
+                    const wp = mlx.engine.widePhase();
+                    defer wp.end();
+                    const lp = ld.xfm.arch_state.qwen4.loop.?;
+                    var loaded_zero = try qwen4_loop.load(a, io, zero_dir, geom);
+                    defer loaded_zero.deinit();
 
-                const rows: usize = 2;
-                const hc: usize = geom.hc_count;
-                const d: usize = geom.hidden_size;
-                var rng = std.Random.SplitMix64.init(0x2E80_0004);
-                const anc_f32 = try a.alloc(f32, rows * hc * d);
-                defer a.free(anc_f32);
-                const prv_f32 = try a.alloc(f32, rows * hc * d);
-                defer a.free(prv_f32);
-                for (anc_f32) |*v| v.* = f32FromBf16(bf16FromF32(nextUnit(&rng, 1.0)));
-                for (prv_f32) |*v| v.* = f32FromBf16(bf16FromF32(nextUnit(&rng, 1.0)));
+                    const rows: usize = 2;
+                    const hc: usize = geom.hc_count;
+                    const d: usize = geom.hidden_size;
+                    var rng = std.Random.SplitMix64.init(0x2E80_0004);
+                    const anc_f32 = try a.alloc(f32, rows * hc * d);
+                    defer a.free(anc_f32);
+                    const prv_f32 = try a.alloc(f32, rows * hc * d);
+                    defer a.free(prv_f32);
+                    for (anc_f32) |*v| v.* = f32FromBf16(bf16FromF32(nextUnit(&rng, 1.0)));
+                    for (prv_f32) |*v| v.* = f32FromBf16(bf16FromF32(nextUnit(&rng, 1.0)));
 
-                const sh = [_]c_int{ @intCast(rows), 1, @intCast(hc * d) };
-                const anc_arr = try makeArrFromF32(ld.xfm.s, anc_f32, &sh, .bfloat16);
-                defer _ = mlx.mlx_array_free(anc_arr);
-                const prv_arr = try makeArrFromF32(ld.xfm.s, prv_f32, &sh, .bfloat16);
-                defer _ = mlx.mlx_array_free(prv_arr);
+                    const sh = [_]c_int{ @intCast(rows), 1, @intCast(hc * d) };
+                    const anc_arr = try makeArrFromF32(ld.xfm.s, anc_f32, &sh, .bfloat16);
+                    defer _ = mlx.mlx_array_free(anc_arr);
+                    const prv_arr = try makeArrFromF32(ld.xfm.s, prv_f32, &sh, .bfloat16);
+                    defer _ = mlx.mlx_array_free(prv_arr);
 
-                const gpu_entry = try lp.applyEntry(ld.xfm.s, anc_arr, prv_arr, 1);
-                defer _ = mlx.mlx_array_free(gpu_entry);
-                const cpu_entry = try refWorkspaceEntry(a, &loaded_zero, anc_f32, prv_f32, rows, 1);
-                defer a.free(cpu_entry);
-                const gpu_entry_f32 = try readF32Owned(a, gpu_entry, ld.xfm.s);
-                defer a.free(gpu_entry_f32);
-                for (gpu_entry_f32) |v| try testing.expect(std.math.isFinite(v));
-                try testing.expect(maxAbsDiff(cpu_entry, gpu_entry_f32) < 2e-2);
+                    const gpu_entry = try lp.applyEntry(ld.xfm.s, anc_arr, prv_arr, 1);
+                    defer _ = mlx.mlx_array_free(gpu_entry);
+                    const cpu_entry = try refWorkspaceEntry(a, &loaded_zero, anc_f32, prv_f32, rows, 1);
+                    defer a.free(cpu_entry);
+                    const gpu_entry_f32 = try readF32Owned(a, gpu_entry, ld.xfm.s);
+                    defer a.free(gpu_entry_f32);
+                    for (gpu_entry_f32) |v| try testing.expect(std.math.isFinite(v));
+                    try testing.expect(maxAbsDiff(cpu_entry, gpu_entry_f32) < 2e-2);
 
-                var gpu_mix = try makeArrFromF32(ld.xfm.s, anc_f32, &sh, .bfloat16);
-                defer _ = mlx.mlx_array_free(gpu_mix);
-                try lp.applyCrossMixInto(ld.xfm.s, &gpu_mix, prv_arr, 3, 1);
-                const cpu_mix = try refCrossMix(a, &loaded_zero, anc_f32, prv_f32, rows, 3, 1);
-                defer a.free(cpu_mix);
-                const gpu_mix_f32 = try readF32Owned(a, gpu_mix, ld.xfm.s);
-                defer a.free(gpu_mix_f32);
-                for (gpu_mix_f32) |v| try testing.expect(std.math.isFinite(v));
-                try testing.expect(maxAbsDiff(cpu_mix, gpu_mix_f32) < 2e-2);
+                    var gpu_mix = try makeArrFromF32(ld.xfm.s, anc_f32, &sh, .bfloat16);
+                    defer _ = mlx.mlx_array_free(gpu_mix);
+                    try lp.applyCrossMixInto(ld.xfm.s, &gpu_mix, prv_arr, 3, 1);
+                    const cpu_mix = try refCrossMix(a, &loaded_zero, anc_f32, prv_f32, rows, 3, 1);
+                    defer a.free(cpu_mix);
+                    const gpu_mix_f32 = try readF32Owned(a, gpu_mix, ld.xfm.s);
+                    defer a.free(gpu_mix_f32);
+                    for (gpu_mix_f32) |v| try testing.expect(std.math.isFinite(v));
+                    try testing.expect(maxAbsDiff(cpu_mix, gpu_mix_f32) < 2e-2);
+                }
+                closed = true;
+                try testing.expectEqual(@as(u64, 0), ld.close());
             }
         }
     }.run);

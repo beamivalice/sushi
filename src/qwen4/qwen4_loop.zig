@@ -712,7 +712,8 @@ pub const Loaded = struct {
         h.update(@tagName(self.meta.loop_cd_ref));
         h.update(@tagName(self.meta.loop_cd_rms_mode));
         const drm: u8 = @intFromBool(self.meta.delta_rms_match);
-        h.update(&.{drm});
+        const sc: u8 = @intFromBool(self.meta.delta_rms_match and self.meta.sushi_compat);
+        h.update(&.{ drm, sc });
         for (self.meta.mixerLayers()) |lid| h.update(std.mem.asBytes(&lid));
         var out: [32]u8 = undefined;
         h.final(&out);
@@ -1684,6 +1685,7 @@ fn makeV4ZeroLoraBundle(
     sushi_compat: bool,
     emit_raw: bool,
     emit_tanh: bool,
+    tanh_first: bool,
     extra_unknown_key: ?[]const u8,
 ) !struct { json: []u8, st: []u8 } {
     var owned_names = std.ArrayList([]u8).empty;
@@ -1743,11 +1745,14 @@ fn makeV4ZeroLoraBundle(
     while (p < num_passes) : (p += 1) {
         var kb: [128]u8 = undefined;
         try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.workspace_entry.gs_tanh", .{p}) catch unreachable, hc, d, 0.12);
+        if (tanh_first and emit_tanh) {
+            try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.workspace_entry.gm_tanh", .{p}) catch unreachable, hc, d, tanh_gm);
+        }
         if (emit_raw) {
             const v = if (sushi_compat) tanh_gm else raw_gm;
             try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.workspace_entry.gm", .{p}) catch unreachable, hc, d, v);
         }
-        if (emit_tanh) {
+        if (!tanh_first and emit_tanh) {
             try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.workspace_entry.gm_tanh", .{p}) catch unreachable, hc, d, tanh_gm);
         }
     }
@@ -1759,11 +1764,15 @@ fn makeV4ZeroLoraBundle(
         try addW(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "mixer.{d}.mix_b_t", .{lid}) catch unreachable, r, hc * d, w_val);
         p = 1;
         while (p < num_passes) : (p += 1) {
+            if (tanh_first and emit_tanh) {
+                try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.one_plus_dkappa_tanh", .{ p, lid }) catch unreachable, hc, d, tanh_dk);
+                try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.gamma_tanh", .{ p, lid }) catch unreachable, hc, d, tanh_gamma);
+            }
             if (emit_raw) {
                 try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.one_plus_dkappa", .{ p, lid }) catch unreachable, hc, d, if (sushi_compat) tanh_dk else raw_dk);
                 try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.gamma", .{ p, lid }) catch unreachable, hc, d, if (sushi_compat) tanh_gamma else raw_gamma);
             }
-            if (emit_tanh) {
+            if (!tanh_first and emit_tanh) {
                 try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.one_plus_dkappa_tanh", .{ p, lid }) catch unreachable, hc, d, tanh_dk);
                 try addF32(gpa, &owned_names, &owned_bufs, &owned_shapes, &tensors, std.fmt.bufPrint(&kb, "pass.{d}.mixer.{d}.gamma_tanh", .{ p, lid }) catch unreachable, hc, d, tanh_gamma);
             }
@@ -1823,7 +1832,7 @@ test "qwen4_loop: v4 delta_rms_match manifest, digest separation, *_tanh vs sush
     const mixers = [_]u32{ 15, 19, 23, 27 };
 
     // 1. sushi/default_t3 style: delta_rms_match=true, sushi_compat=true, pre-folded raw keys (36 tensors).
-    const b_sushi = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, true, true, true, false, null);
+    const b_sushi = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, true, true, true, false, false, null);
     defer testing.allocator.free(b_sushi.json);
     defer testing.allocator.free(b_sushi.st);
     const m_sushi = try parseMeta(testing.allocator, b_sushi.json);
@@ -1835,7 +1844,7 @@ test "qwen4_loop: v4 delta_rms_match manifest, digest separation, *_tanh vs sush
     defer l_sushi.deinit();
 
     // 2. mlx/default_t3 style: delta_rms_match=true, sushi_compat=false, raw + *_tanh keys (54 tensors).
-    const b_mlx = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, true, false, true, true, null);
+    const b_mlx = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, true, false, true, true, false, null);
     defer testing.allocator.free(b_mlx.json);
     defer testing.allocator.free(b_mlx.st);
     const m_mlx = try parseMeta(testing.allocator, b_mlx.json);
@@ -1845,31 +1854,52 @@ test "qwen4_loop: v4 delta_rms_match manifest, digest separation, *_tanh vs sush
     var l_mlx = try parseLoaded(testing.allocator, m_mlx, b_mlx.st, q4_moe_geom);
     defer l_mlx.deinit();
 
+    // 2b. Reversed key order (*_tanh BEFORE raw) and *_tanh-only (no raw keys) resolve identically to mlx/default_t3.
+    const b_mlx_rev = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, true, false, true, true, true, null);
+    defer testing.allocator.free(b_mlx_rev.json);
+    defer testing.allocator.free(b_mlx_rev.st);
+    var l_mlx_rev = try parseLoaded(testing.allocator, try parseMeta(testing.allocator, b_mlx_rev.json), b_mlx_rev.st, q4_moe_geom);
+    defer l_mlx_rev.deinit();
+
+    const b_tanh_only = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, true, false, false, true, true, null);
+    defer testing.allocator.free(b_tanh_only.json);
+    defer testing.allocator.free(b_tanh_only.st);
+    var l_tanh_only = try parseLoaded(testing.allocator, try parseMeta(testing.allocator, b_tanh_only.json), b_tanh_only.st, q4_moe_geom);
+    defer l_tanh_only.deinit();
+
     // 3. Raw-only v4 without sushi_compat: folds tanh(gm), tanh(gamma), 1 + tanh(dkappa) on load.
-    const b_raw = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, true, false, true, false, null);
+    const b_raw = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, true, false, true, false, false, null);
     defer testing.allocator.free(b_raw.json);
     defer testing.allocator.free(b_raw.st);
     var l_raw = try parseLoaded(testing.allocator, try parseMeta(testing.allocator, b_raw.json), b_raw.st, q4_moe_geom);
     defer l_raw.deinit();
 
-    // All three resolve to IDENTICAL bounded gate values and IDENTICAL resident bytes!
+    // All variants resolve to IDENTICAL bounded gate values and IDENTICAL resident bytes!
     try testing.expectEqual(l_sushi.residentBytes(), l_mlx.residentBytes());
+    try testing.expectEqual(l_sushi.residentBytes(), l_mlx_rev.residentBytes());
+    try testing.expectEqual(l_sushi.residentBytes(), l_tanh_only.residentBytes());
     try testing.expectEqual(l_sushi.residentBytes(), l_raw.residentBytes());
     for (0..2) |ps| {
         try testing.expectEqualSlices(f32, l_sushi.entry.gm[ps], l_mlx.entry.gm[ps]);
+        try testing.expectEqualSlices(f32, l_sushi.entry.gm[ps], l_mlx_rev.entry.gm[ps]);
+        try testing.expectEqualSlices(f32, l_sushi.entry.gm[ps], l_tanh_only.entry.gm[ps]);
         try testing.expectEqualSlices(f32, l_sushi.entry.gm[ps], l_raw.entry.gm[ps]);
-        for (l_sushi.mixers, l_mlx.mixers, l_raw.mixers) |ms, mm, mr| {
+        for (l_sushi.mixers, l_mlx.mixers, l_mlx_rev.mixers, l_tanh_only.mixers, l_raw.mixers) |ms, mm, mrev, mto, mr| {
             try testing.expectEqualSlices(f32, ms.gamma[ps], mm.gamma[ps]);
+            try testing.expectEqualSlices(f32, ms.gamma[ps], mrev.gamma[ps]);
+            try testing.expectEqualSlices(f32, ms.gamma[ps], mto.gamma[ps]);
             try testing.expectEqualSlices(f32, ms.gamma[ps], mr.gamma[ps]);
             try testing.expectEqualSlices(f32, ms.one_plus_dkappa[ps], mm.one_plus_dkappa[ps]);
+            try testing.expectEqualSlices(f32, ms.one_plus_dkappa[ps], mrev.one_plus_dkappa[ps]);
+            try testing.expectEqualSlices(f32, ms.one_plus_dkappa[ps], mto.one_plus_dkappa[ps]);
             for (ms.one_plus_dkappa[ps], mr.one_plus_dkappa[ps]) |a_v, b_v| {
                 try testing.expectApproxEqAbs(a_v, b_v, 1e-6);
             }
         }
     }
 
-    // 4. Digest MUST distinguish delta_rms_match=false vs true on identical weights!
-    const b_v3_same = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, false, true, true, false, null);
+    // 4. Digest MUST distinguish BOTH delta_rms_match=false vs true AND sushi_compat=true vs false on identical weights!
+    const b_v3_same = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, false, true, true, false, false, null);
     defer testing.allocator.free(b_v3_same.json);
     defer testing.allocator.free(b_v3_same.st);
     try testing.expectEqualSlices(u8, b_sushi.st, b_v3_same.st);
@@ -1878,35 +1908,101 @@ test "qwen4_loop: v4 delta_rms_match manifest, digest separation, *_tanh vs sush
     try testing.expect(!l_v3_same.meta.delta_rms_match);
     try testing.expect(l_sushi.digest() != l_v3_same.digest());
 
-    // 5. Header-only resident byte estimate matches loaded.residentBytes() for BOTH sushi/ and mlx/ bundles!
+    var m_same_st_raw = m_sushi;
+    m_same_st_raw.sushi_compat = false;
+    var l_same_st_raw = try parseLoaded(testing.allocator, m_same_st_raw, b_sushi.st, q4_moe_geom);
+    defer l_same_st_raw.deinit();
+    try testing.expect(l_sushi.digest() != l_same_st_raw.digest());
+
+    // 5. Header-only resident byte estimate matches loaded.residentBytes() for sushi/, mlx/, and *_tanh-only bundles!
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         const io = testing.io;
         try tmp.dir.createDirPath(io, "sushi");
         try tmp.dir.createDirPath(io, "mlx");
+        try tmp.dir.createDirPath(io, "tanh_only");
         try tmp.dir.writeFile(io, .{ .sub_path = "sushi/" ++ manifest_filename, .data = b_sushi.json });
         try tmp.dir.writeFile(io, .{ .sub_path = "sushi/" ++ weights_filename, .data = b_sushi.st });
         try tmp.dir.writeFile(io, .{ .sub_path = "mlx/" ++ manifest_filename, .data = b_mlx.json });
         try tmp.dir.writeFile(io, .{ .sub_path = "mlx/" ++ weights_filename, .data = b_mlx.st });
+        try tmp.dir.writeFile(io, .{ .sub_path = "tanh_only/" ++ manifest_filename, .data = b_tanh_only.json });
+        try tmp.dir.writeFile(io, .{ .sub_path = "tanh_only/" ++ weights_filename, .data = b_tanh_only.st });
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
         const s_dir = try std.fs.path.join(testing.allocator, &.{ root, "sushi" });
         defer testing.allocator.free(s_dir);
         const m_dir = try std.fs.path.join(testing.allocator, &.{ root, "mlx" });
         defer testing.allocator.free(m_dir);
+        const t_dir = try std.fs.path.join(testing.allocator, &.{ root, "tanh_only" });
+        defer testing.allocator.free(t_dir);
         try testing.expectEqual(l_sushi.residentBytes(), try estimateResidentBytesFromDir(testing.allocator, io, s_dir));
         try testing.expectEqual(l_mlx.residentBytes(), try estimateResidentBytesFromDir(testing.allocator, io, m_dir));
+        try testing.expectEqual(l_tanh_only.residentBytes(), try estimateResidentBytesFromDir(testing.allocator, io, t_dir));
     }
 
-    // 6. Reject *_tanh keys when delta_rms_match=false, and reject unknown keys even when delta_rms_match=true!
-    const b_v3_tanh = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, false, false, true, true, null);
+    // 6. Reject *_tanh keys when delta_rms_match=false, reject unknown keys, and reject malformed *_tanh tensors (dtype/shape/NaN)!
+    const b_v3_tanh = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, false, false, true, true, false, null);
     defer testing.allocator.free(b_v3_tanh.json);
     defer testing.allocator.free(b_v3_tanh.st);
     try testing.expectError(error.LoopKeyUnexpected, parseLoaded(testing.allocator, try parseMeta(testing.allocator, b_v3_tanh.json), b_v3_tanh.st, q4_moe_geom));
 
-    const b_unk = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, true, false, true, true, "pass.1.workspace_entry.bogus_gate");
+    const b_unk = try makeV4ZeroLoraBundle(testing.allocator, q4_moe_geom, 3, 12, 28, &mixers, true, false, true, true, false, "pass.1.workspace_entry.bogus_gate");
     defer testing.allocator.free(b_unk.json);
     defer testing.allocator.free(b_unk.st);
     try testing.expectError(error.LoopKeyUnexpected, parseLoaded(testing.allocator, try parseMeta(testing.allocator, b_unk.json), b_unk.st, q4_moe_geom));
+
+    // Malformed *_tanh: NaN in gm_tanh -> LoopNonFinite, wrong dtype/shape -> LoopShape.
+    {
+        const hc: usize = q4_moe_geom.hc_count;
+        const d: usize = q4_moe_geom.hidden_size;
+        const w_val = bf16FromF32(0.0625);
+        const f_zero = try f32Bytes(testing.allocator, hc * d, 0.0);
+        defer testing.allocator.free(f_zero);
+        const f_nan = try f32Bytes(testing.allocator, hc * d, std.math.nan(f32));
+        defer testing.allocator.free(f_nan);
+        const f_bad_shape = try f32Bytes(testing.allocator, hc * (d - 1), 0.1);
+        defer testing.allocator.free(f_bad_shape);
+        const w_ea = try wordBytes(testing.allocator, 2 * hc * d * 4, w_val);
+        defer testing.allocator.free(w_ea);
+        const w_eb = try wordBytes(testing.allocator, 4 * hc * d, w_val);
+        defer testing.allocator.free(w_eb);
+        const w_bad_dt = try wordBytes(testing.allocator, hc * d, w_val);
+        defer testing.allocator.free(w_bad_dt);
+
+        const cases = [_]struct { tensor: TestTensor, expected: Error }{
+            .{ .tensor = .{ .name = "pass.1.workspace_entry.gm_tanh", .dtype = "F32", .shape = &.{ hc, d }, .bytes = f_nan }, .expected = error.LoopNonFinite },
+            .{ .tensor = .{ .name = "pass.1.workspace_entry.gm_tanh", .dtype = "BF16", .shape = &.{ hc, d }, .bytes = w_bad_dt }, .expected = error.LoopShape },
+            .{ .tensor = .{ .name = "pass.1.workspace_entry.gm_tanh", .dtype = "F32", .shape = &.{ hc, d - 1 }, .bytes = f_bad_shape }, .expected = error.LoopShape },
+        };
+        for (cases) |c| {
+            const ts = [_]TestTensor{
+                .{ .name = "workspace_entry.norm_s.weight", .dtype = "F32", .shape = &.{ hc, d }, .bytes = f_zero },
+                .{ .name = "workspace_entry.norm_a.weight", .dtype = "F32", .shape = &.{ hc, d }, .bytes = f_zero },
+                .{ .name = "workspace_entry.entry_a_t", .dtype = "BF16", .shape = &.{ 2 * hc * d, 4 }, .bytes = w_ea },
+                .{ .name = "workspace_entry.entry_b_t", .dtype = "BF16", .shape = &.{ 4, hc * d }, .bytes = w_eb },
+                .{ .name = "pass.1.workspace_entry.gs_tanh", .dtype = "F32", .shape = &.{ hc, d }, .bytes = f_zero },
+                c.tensor,
+            };
+            const st = try buildSafetensors(testing.allocator, &ts);
+            defer testing.allocator.free(st);
+            var mt_bad: Meta = .{
+                .sha256 = undefined,
+                .num_passes = 2,
+                .core_start = 12,
+                .core_end = 28,
+                .hc_count = @intCast(hc),
+                .hidden_size = @intCast(d),
+                .mixer_source = .core_exit,
+                .s_hat_mode = .rms_match,
+                .coda_lora_layers = 0,
+                .delta_rms_match = true,
+                .sushi_compat = false,
+                .dtype = .bfloat16,
+                .tensor_count = ts.len,
+            };
+            std.crypto.hash.sha2.Sha256.hash(st, &mt_bad.sha256, .{});
+            try testing.expectError(c.expected, parseLoaded(testing.allocator, mt_bad, st, q4_moe_geom));
+        }
+    }
 }
