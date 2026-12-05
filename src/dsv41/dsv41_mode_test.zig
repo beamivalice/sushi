@@ -309,6 +309,8 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
             {
                 const local = try mode.pushLocalFullWidth(&m);
                 defer local.end();
+                try t.expect(!@import("../tp.zig").on());
+                try t.expectEqual(@as(u32, 1), @import("../tp.zig").effSize());
                 try t.expect(m.layers.ptr == &layers and fixture.active == null);
             }
             try t.expect(m.layers.ptr == saved and fixture.active.?.ptr == active.ptr);

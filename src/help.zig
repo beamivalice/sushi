@@ -284,7 +284,7 @@ const shared =
     \\  --wired-margin-gib <n>
     \\                      Extra headroom kept unplanned under iogpu.wired_limit_mb
     \\                        (default:
-    ++ std.fmt.comptimePrint(" {d} = auto, GPU floor + 512 MiB slack; integers {d}..{d}).\n", .{ model_settings.default_wired_margin_gib, model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max }) ++
+++ std.fmt.comptimePrint(" {d} = auto, GPU floor + 512 MiB slack; integers {d}..{d}).\n", .{ model_settings.default_wired_margin_gib, model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max }) ++
     \\  --expert-pick-tolerance <n>
     \\                      LOSSY, streamed packs only (default: 0 = off,
     \\                        exact routing). A routed expert missing from the
@@ -357,6 +357,7 @@ const shared =
     \\                        declared types (e.g. Python `False` -> JSON
     \\                        `false`). Args then pass through as the model
     \\                        emitted them (still valid JSON). Default: on.
+    \\  --adaptive-tp       Prewarm resident DeepSeek STQ views for TP1, TP2 and TP4.
     \\  --api-key <token>   Require this key on every request (OpenAI/
     \\                        Anthropic/Gemini APIs + metrics; the chat page
     \\                        is served open and asks for the key).

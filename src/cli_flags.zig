@@ -279,6 +279,8 @@ pub fn parseLaunchArgs(
             }
             // Borrowed from argv (lives for the process).
             server_state.g_api_key = args[i];
+        } else if (std.mem.eql(u8, args[i], "--adaptive-tp")) {
+            server_state.adaptive_tp = true;
         } else if (std.mem.eql(u8, args[i], "--api-key-strict")) {
             server_state.g_api_key_strict = true;
         } else if (std.mem.eql(u8, args[i], "--api-key-env") and flag_value.follows(args, i)) {

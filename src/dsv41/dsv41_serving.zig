@@ -46,6 +46,8 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     // Decided before any kernel is made: the engine records each kernel as it is created.
     const own_decode = @import("../cooler_side.zig").onEngine(&config);
     const tp_plan_check = try config.tpSlicePlan();
+    const adaptive_tp = config.adaptive_tp;
+    if (adaptive_tp and (!stq or !own_decode or config.loop.spec.isRequested())) return error.Dsv41AdaptiveRequiresResidentStq;
     if (config.loop.spec.isRequested()) {
         if (!own_decode) {
             log.err("[dsv41] --loop requires Sushi Cooler (drop --ds41-mlx-engine / ds41_cooler: false)\n", .{});
@@ -123,7 +125,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
             pl.rank, pl.size, own_cfg.heads, own_cfg.o_groups, own_cfg.moe_inter,
         });
     }
-    const mdl = try dsv41_model.init(allocator, own_cfg, weights, config.expert_source_dir orelse return error.MissingExpertSourceDir, model_stream, .{ .experts = false, .dspark = config.drafterOn(), .drop = engine.geometry.drop, .on_engine = own_decode, .tp_plan = tp_plan });
+    const mdl = try dsv41_model.init(allocator, own_cfg, weights, config.expert_source_dir orelse return error.MissingExpertSourceDir, model_stream, .{ .experts = false, .dspark = config.drafterOn(), .drop = engine.geometry.drop, .on_engine = own_decode, .tp_plan = tp_plan, .adaptive_tp = adaptive_tp });
     const tp_resident_spec = engine.plan.resident and engine.plan.slots_per_layer >= own_cfg.experts;
     if (tp_plan != null and !tp_resident_spec) mdl.route_spec = false;
     ds.model = mdl;
@@ -208,6 +210,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         experts.* = .{ .engine = engine, .cfg = &mdl.cfg };
         ds.stq_experts = experts;
         mdl.experts = .{ .hook = experts.hook() };
+        if (adaptive_tp) try @import("dsv41_mode.zig").prewarmAdaptivePsos(mdl);
         try startExpertPrefetch(engine, mdl, config.ssdPrefetchPct());
     } else {
         const experts = try allocator.create(dsv41_stream.Stream);
@@ -879,6 +882,8 @@ fn forwardRowsWith(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head: boo
 pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, out_drafts: []dsv41_forward.Draft, planned: bool) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     if (tp.isLost()) return error.TpLost;
+    const local = if (m.adaptive_tp and tp.isLead() and tp.size > 1) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
+    defer if (local) |scope_local| scope_local.end();
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         for (reqs, widths) |r, w| {
             const cur_n: usize = if (r.state) |st| st.n else 0;
@@ -969,6 +974,8 @@ pub fn dsv41DraftMeasured(self: *Trunk, ctx: *ForwardCtx, t1: u32, limit: ?u32, 
     const scope = try dsv41_model.enterForward(m, req);
     defer scope.endForward();
     if (tp.isLost()) return error.TpLost;
+    const local = if (m.adaptive_tp and tp.isLead() and tp.size > 1) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
+    defer if (local) |scope_local| scope_local.end();
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         try syncReqStateIfNeeded(m, req, 0);
         if (req) |r| r.tp_led = true;

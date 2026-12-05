@@ -255,6 +255,7 @@ pub const AffinePrefillProfile = struct {
 };
 
 pub const ModelConfig = struct {
+    adaptive_tp: bool = false,
     // Architecture identity
     model_type: []const u8 = "",
     /// Set by the parse; a config built by hand resolves its arch from `model_type`.

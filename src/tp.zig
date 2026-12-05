@@ -278,7 +278,16 @@ pub fn validateConfig(ov: ConfigOverrides) !slice_plan.RankSize {
     return rs;
 }
 
+threadlocal var local_forward = false;
+
+pub fn setLocalForward(value: bool) bool {
+    const previous = local_forward;
+    local_forward = value;
+    return previous;
+}
+
 pub fn effSize() u32 {
+    if (local_forward) return 1;
     if (size > 1) return size;
     return planned_size;
 }
@@ -299,6 +308,7 @@ pub fn markLost() void {
 
 /// True when TP collectives should execute on a healthy live link (or during dry-plan recording).
 pub fn on() bool {
+    if (local_forward) return false;
     return (configured() and !isLost()) or (core.dryOn() and planned_size > 1);
 }
 
