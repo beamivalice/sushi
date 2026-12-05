@@ -383,10 +383,13 @@ test "adaptive embedding writes match the projection oracle before hc broadcast"
         const stream, const pre = try model.startStreams(&sc, &m, emb, 2, selected);
         defer _ = mlx.mlx_array_free(stream);
         defer _ = mlx.mlx_array_free(pre);
-        try mlx.check(mlx.mlx_array_eval(stream));
-        const got = mlx.mlx_array_data_float32(stream) orelse return error.Unreadable;
-        for (0..2) |row| for (0..2) |copy| for (0..2) |col|
-            try std.testing.expectApproxEqAbs(expected[row * 2 + col], got[(row * 2 + copy) * 2 + col], 1e-5);
+        const draft = try @import("dsv41_forward.zig").draftStart(&sc, &m, emb, 2, selected);
+        for ([_]mlx.mlx_array{ stream, draft }) |result| {
+            try mlx.check(mlx.mlx_array_eval(result));
+            const got = mlx.mlx_array_data_float32(result) orelse return error.Unreadable;
+            for (0..2) |row| for (0..2) |copy| for (0..2) |col|
+                try std.testing.expectApproxEqAbs(expected[row * 2 + col], got[(row * 2 + copy) * 2 + col], 1e-5);
+        }
     }
 }
 
@@ -410,7 +413,16 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     const values = [4]f32{ 1, 2, 3, 4 };
     var expected = values;
     abl.project(expected[2..], a.direction, a.strength);
-    const rows = try proj.write(&sc, try sc.floats(&values, &.{ 2, 2 }), null);
+    var draft_model: @import("dsv41_model.zig").Model = undefined;
+    draft_model.cfg = try @import("dsv41_config.zig").releaseStqForTest();
+    draft_model.cfg.dim = 2;
+    draft_model.cfg.hc_mult = 2;
+    const emb = try sc.floats(&values, &.{ 2, 2 });
+    const draft = try @import("dsv41_forward.zig").draftStart(&sc, &draft_model, emb, 2, null);
+    const draft_values = try scopes.hostF32(draft);
+    for (0..2) |row| for (0..2) |copy| for (0..2) |col|
+        try std.testing.expectApproxEqAbs(expected[row * 2 + col], draft_values[(row * 2 + copy) * 2 + col], 1e-5);
+    const rows = try proj.write(&sc, emb, null);
     for (expected, try scopes.hostF32(rows)) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-5);
     const x = [8]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
     const y = [8]f32{ 3, 0, 0, 2, -1, 2, 4, 5 };

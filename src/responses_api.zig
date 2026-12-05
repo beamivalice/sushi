@@ -5347,3 +5347,45 @@ test "R5C-03: Responses nested function tool accepted by toolsFault must preserv
         tool_calls_mod.validateToolChoice(a, .{ .named = "get_weather" }, true, built),
     );
 }
+
+test "Responses WebSocket admits each turn independently and keeps answering after a drain" {
+    const ctl_type = @import("internal_mode.zig").InternalModeController;
+    const Backend = struct {
+        var ctl: *ctl_type = undefined;
+        var holds: usize = 0;
+
+        fn hold(_: std.mem.Allocator, _: *Conn, _: []const u8) !?*LoadedModel {
+            holds += 1;
+            try std.testing.expectEqual(@as(u32, 1), ctl.in_flight);
+            try std.testing.expect(ctl.m.command(.drain, 1, .{}, ctl.now_fn(ctl.io)) == .ok);
+            return null;
+        }
+
+        fn release(_: *LoadedModel) void {
+            unreachable;
+        }
+    };
+    const t = std.testing;
+    var ctl = ctl_type.init(t.io, undefined);
+    Backend.ctl = &ctl;
+    Backend.holds = 0;
+    var wire: http_conn.TestWire = undefined;
+    try wire.init();
+    defer wire.deinit();
+    initGlobalResponseStore(t.io, t.allocator);
+    defer deinitGlobalResponseStore();
+    const turn = comptime http_conn.clientFrame(0x81, "{\"type\":\"response.create\",\"input\":\"hi\"}");
+    const frames: []const u8 = comptime turn ++ turn ++ http_conn.clientFrame(0x89, "ok") ++ http_conn.clientFrame(0x88, "");
+    try t.expectEqual(@as(isize, frames.len), std.c.send(wire.peer, frames.ptr, frames.len, 0));
+    var limit = std.atomic.Value(usize).init(1 << 20);
+    var ws = WsConnT.init(&wire.conn, &limit);
+    defer ws.deinit(t.allocator);
+    const end = try wsServeTurns(t.allocator, &wire.conn, &ws, .{ .controller = &ctl, .hold = Backend.hold, .release = Backend.release });
+    try t.expectEqual(@as(?u16, 1000), end.code);
+    try t.expectEqual(@as(usize, 1), Backend.holds);
+    try t.expectEqual(@as(u32, 0), ctl.in_flight);
+    var buf: [512]u8 = undefined;
+    const reply = wire.read(&buf);
+    try t.expect(std.mem.indexOf(u8, reply, "{\"type\":\"error\",\"status\":503,\"error\":{\"code\":\"unavailable\",\"message\":\"Generation admission is closed\"}}") != null);
+    try t.expect(std.mem.endsWith(u8, reply, "\x8a\x02ok"));
+}

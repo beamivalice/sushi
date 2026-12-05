@@ -7275,3 +7275,98 @@ test "dsv41 engine: a full stage block found in history verifies its continuatio
         }
     }
 }
+
+test "planned serving runs ablated wide and narrow passes, verification and mixed DSpark ticks under their bills (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const dsv = @import("dsv41_model.zig");
+    const plans = @import("dsv41_plan.zig");
+    const bill = @import("dsv41_bill.zig");
+    const core = @import("../tensor/core.zig");
+    const Peak = struct {
+        fn begin() u64 {
+            mlx.engine.resetPoolPeak(.process);
+            return mlx.engine.poolPeak(.process);
+        }
+        fn check(base: u64, limit: u64) !void {
+            try core.sync();
+            try testing.expect(mlx.engine.poolPeak(.process) -| base <= limit);
+        }
+    };
+    var fx: EngineFixture = undefined;
+    try fx.prepare(dir, null, 64 << 20);
+    fx.config.overrides.mtp = true;
+    fx.config.expert_resident = true;
+    try fx.load(dir);
+    defer fx.deinit();
+    const m = fx.model();
+    try testing.expect(m.dspark != null);
+    try dsv41_serving.applyRows(m, 2, true);
+    const reach: usize = 32;
+    {
+        const own = dsv.ownBegin(m);
+        defer dsv.ownEnd(m, own);
+        const p = try plans.record(m, m.gpa, reach, 18, 2);
+        m.plans = p;
+        try plans.makeArena(m, p);
+    }
+    var prompt: [18]u32 = undefined;
+    const ids = fx.prompt(&prompt);
+    const direction = try testing.allocator.alloc(f32, m.cfg.dim);
+    defer testing.allocator.free(direction);
+    @memset(direction, 0);
+    direction[0] = 1;
+    var plain: dsv.Request = .{};
+    var active: dsv.Request = .{ .ablation = .{ .direction = direction, .strength = 0.75, .profile_idx = 0, .hash = 1 } };
+    defer plain.deinit();
+    defer active.deinit();
+    var ctx = fx.xfm.defaultCtx();
+    ctx.cache.end_tokens = reach;
+    ctx.arch_ctx.dsv41.request = &plain;
+    _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, ids[0..1]));
+    ctx.cache.step = 0;
+    ctx.arch_ctx.dsv41.request = &active;
+    for ([_][]const u32{ ids, ids[0..1] }) |chunk| {
+        const limit = bill.forwardCapOnWith(&m.cfg, true, @max(chunk.len, dsv41_config.verify_rows), ctx.cache.step + chunk.len, true);
+        const base = Peak.begin();
+        const logits = try forwardIds(&fx.xfm, &ctx, chunk);
+        defer _ = mlx.mlx_array_free(logits);
+        try mlx.check(mlx.mlx_array_eval(logits));
+        try Peak.check(base, limit);
+    }
+    const step = ctx.cache.step;
+    {
+        const base = Peak.begin();
+        var draft = try dsv41_serving.dsv41DraftMeasured(&fx.xfm, &ctx, ids[0], 1, null);
+        defer draft.deinit();
+        try Peak.check(base, bill.forwardCapOnWith(&m.cfg, true, dsv41_config.verify_rows, step + 1, true));
+        const verify_base = Peak.begin();
+        const logits = try dsv41_serving.dsv41VerifyImpl(&fx.xfm, &ctx, draft.ids);
+        defer _ = mlx.mlx_array_free(logits);
+        try mlx.check(mlx.mlx_array_eval(logits));
+        try Peak.check(verify_base, bill.forwardCapOnWith(&m.cfg, true, dsv41_config.verify_rows, step + draft.ids.len, true));
+        try dsv41_serving.dsv41FinishImpl(&fx.xfm, &ctx, 0);
+    }
+    const reqs = [_]*dsv.Request{ &plain, &active };
+    const segs = [_]dsv41_forward.Seg{ .{ .request = &plain, .ids = ids[0..1] }, .{ .request = &active, .ids = ids[1..2] } };
+    for ([_]bool{ false, true }) |drafting| {
+        const ends = [_]u64{ plain.state.?.n + 1, active.state.?.n + 1 };
+        const limit = bill.joinedGroupsCapOnWith(&m.cfg, true, &.{ 1, 1 }, &ends, true);
+        const base = Peak.begin();
+        if (drafting) {
+            var drafts: [2]dsv41_forward.Draft = undefined;
+            try dsv41_serving.dsv41DraftBatch(&fx.xfm, &reqs, ids[0..2], &.{ 1, 1 }, &drafts, true);
+            defer for (&drafts) |*d| d.deinit();
+            for (&drafts) |*d| try testing.expectEqual(@as(usize, 2), d.ids.len);
+        } else {
+            var views: [2]mlx.mlx_array = undefined;
+            try dsv41_serving.forwardRowsViews(&fx.xfm, &segs, false, &views);
+            defer for (views) |v| {
+                _ = mlx.mlx_array_free(v);
+            };
+            for (views) |v| try mlx.check(mlx.mlx_array_eval(v));
+        }
+        try Peak.check(base, limit);
+    }
+}

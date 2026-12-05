@@ -731,6 +731,15 @@ pub fn draftMeasured(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter
     return draftPass(m, t1, heads_wanted, width, meter);
 }
 
+/// Broadcast the projected embedding into every hyper-connection copy before the first draft stage.
+pub fn draftStart(sc: *Scope, m: *const Model, emb: A, rows: usize, active: ?@import("../ablation.zig").Active) !A {
+    var start = sc.child();
+    defer start.deinit();
+    const tokens = try projection.write(&start, emb, active);
+    const x = try start.contiguous(try start.broadcast(try start.expand(tokens, 1), &.{ ci(rows), ci(m.cfg.hc_mult), ci(m.cfg.dim) }));
+    return sc.keep(start.out(x));
+}
+
 fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("../round_meter.zig").RoundMeter) !Draft {
     const gpa = m.gpa;
     const saved_profile = m.profile;
@@ -748,7 +757,7 @@ fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("
     var in: [cfg_mod.max_block]i32 = undefined;
     for (in[0..B], 0..) |*v, k| v.* = @intCast(if (k == 0) t1 else c.dspark.noise_id);
     const emb = try m.embed.rows(&sc, try sc.ints(in[0..B], &.{ci(B)}), m.act);
-    var x = try sc.contiguous(try sc.broadcast(try sc.expand(emb, 1), &.{ ci(B), ci(hc), ci(c.dim) }));
+    var x = try draftStart(&sc, m, emb, B, st.ablation);
     var pre = try sc.broadcast(try sc.astype(try sc.op2(mlx.mlx_equal, try sc.arange(0, hc), try sc.i(0)), .float32), &.{ ci(B), ci(hc) });
     var dummy = try Shared.init(gpa, 1);
     defer dummy.deinit(gpa);
@@ -901,7 +910,7 @@ pub fn draftBatch(
     }
     const pos_all = try sc.ints(pos_host[0..total_b], &.{ci(total_b)});
     const emb = try m.embed.rows(&sc, try sc.ints(in_ids[0..total_b], &.{ci(total_b)}), m.act);
-    var x = try sc.contiguous(try sc.broadcast(try sc.expand(emb, 1), &.{ ci(total_b), ci(hc), ci(c.dim) }));
+    var x = try draftStart(&sc, m, emb, total_b, null);
     var pre = try sc.broadcast(try sc.astype(try sc.op2(mlx.mlx_equal, try sc.arange(0, hc), try sc.i(0)), .float32), &.{ ci(total_b), ci(hc) });
     var dummy = try Shared.init(gpa, 1);
     defer dummy.deinit(gpa);

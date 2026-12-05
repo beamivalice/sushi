@@ -2491,7 +2491,7 @@ fn wsReadAgainst(o: ReadOpts) !WsReadResult {
 }
 
 /// A masked client frame with a zero mask.
-fn clientFrame(comptime b0: u8, comptime payload: []const u8) []const u8 {
+pub fn clientFrame(comptime b0: u8, comptime payload: []const u8) []const u8 {
     if (payload.len < 126) return &[_]u8{ b0, 0x80 | @as(u8, payload.len), 0, 0, 0, 0 } ++ payload;
     return &[_]u8{ b0, 0x80 | 126, @as(u8, payload.len >> 8), @as(u8, payload.len & 0xff), 0, 0, 0, 0 } ++ payload;
 }

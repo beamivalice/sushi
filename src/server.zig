@@ -900,7 +900,7 @@ pub fn handleConnection(
     };
 
     const model_admin = if (route) |r| is_post and (r.id == .load_model or r.id == .unload_model) else false;
-    const needs_model = model_admin or (http_routes.isTextGenRoute(wire_method, path) and !(route != null and route.?.id == .responses and is_get)) or
+    const needs_model = model_admin or (route != null and route.?.admitsGenerationOnRequest(wire_method)) or
         (route != null and (route.?.id == .tokenize or route.?.id == .detokenize));
     const ctl = if (adaptive.current) |rt| if (rt.controller.key != null and needs_model) &rt.controller else null else null;
     if (ctl) |c| if (!c.enter()) {
