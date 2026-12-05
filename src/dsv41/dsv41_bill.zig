@@ -74,7 +74,7 @@ pub fn checkpointReserve(config: *const model_mod.ModelConfig, seq: u64, chunk: 
 // Hooks: bills.zig reaches these through the arch's `bill` declaration; a hook returns null where it has no say.
 
 pub fn requestBill(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) ?u64 {
-    return requestBillWith(config, seq, max_tokens, kv_bits, chunk, warm, false);
+    return requestBillWith(config, seq, max_tokens, kv_bits, chunk, warm, warm.ablated);
 }
 
 pub fn requestBillWith(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix, ablated: bool) ?u64 {
@@ -95,6 +95,41 @@ pub fn requestBillWith(config: *const model_mod.ModelConfig, seq: u64, max_token
     const stored = held +| checkpointReserve(config, seq, chunk);
     // On Sushi Cooler the bill is exact (`bills_policy.billMargin` adds the one margin); MLX keeps its calibrated quarter.
     return (if (engine) stored else stored *| 5 / 4) +| work +| (if (config.expert_streaming) config.expert_fill_peak_bytes else 0);
+}
+
+/// An active request runs in the pool beside the static ledger's still-mounted plain arena.
+pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32) u64 {
+    const c = &(config.dsv41 orelse return std.math.maxInt(u64));
+    const chunk = bills_ledger.widestServedRung(config);
+    const rows = bills_ledger.requestForwardRows(config, prompt_len, chunk, 0);
+    const verify = dsv41_config.verify_rows;
+    const end = @as(u64, prompt_len) +| max_tokens +| verify;
+    const prefill = forwardCapOnWith(c, true, rows, prompt_len, true);
+    var peak = @max(prefill, forwardCapOnWith(c, true, verify, end, true));
+
+    const row_cap = coolerJoinedMax(config);
+    const slots = @min(config.max_concurrent, @import("dsv41_store.zig").max_joined_slots, row_cap);
+    if (slots < 2) return peak;
+    // Plain peers bring no extra pool reservation and may already be near the load's context limit.
+    const context = if (config.static_ledger) |l| l.served_context.load(.acquire) else 0;
+    const peer_end = @as(u64, if (context == 0) c.max_pos else context) + verify;
+    var seqs: [@import("dsv41_store.zig").max_joined_slots]u64 = @splat(peer_end);
+    seqs[0] = end;
+    const per_slot: u64 = @as(u64, c.dspark.block) + 1;
+    const max_rows = @min(slots * per_slot, row_cap);
+    // Check every reachable width: 17 joined rows already use the wide MoE bill, while scalar verify is narrow.
+    for (2..max_rows + 1) |total| {
+        const n = @min(slots, total);
+        var widths: [seqs.len]u64 = undefined;
+        @memset(widths[0..n], total / n);
+        @memset(widths[0 .. total % n], total / n + 1);
+        // Each slot is narrow, so its plain score term depends only on its position. Bound the independently
+        // rounded projections for any split, including a shorter batch with one long verify span.
+        const plain = c.joinedGroupsCapOn(true, widths[0..n], seqs[0..n]);
+        const spans = n * @import("dsv41_wide_bytes.zig").joinedProjectionBytes(c, @min(total - 1, per_slot));
+        peak = @max(peak, joinedAblatedCap(c, true, total, seqs[0..n], spans, plain));
+    }
+    return peak;
 }
 
 /// A fully resident load joins rows (`dsv41_sched.coolerRows`): a request's decode state is its own, made at its first

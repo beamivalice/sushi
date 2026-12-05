@@ -1701,6 +1701,29 @@ test "DeepSeek ablation bills the unfused Engram and expanded stream" {
     try std.testing.expect(cap(&c, true, rows, rows, true) >= unfused + 4 * stream + stream / 2);
 }
 
+test "DeepSeek ablation reserves eager storage beside a mounted plain arena" {
+    var config: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .expert_resident = true, .static_prefill_chunk = 2048 };
+    config.dsv41 = try dsv41_config.releaseStqForTest();
+    config.cooler.for_test = true;
+    const c = &config.dsv41.?;
+    const bill = dsv41_bill.requestBill;
+    try std.testing.expect(bill(&config, 2048, 64, 16, 2048, .{ .ablated = true }).? > bill(&config, 2048, 64, 16, 2048, .{}).?);
+    const workspace = dsv41_bill.ablationWorkspace;
+    try std.testing.expect(workspace(&config, 4096, 64) >= dsv41_bill.forwardCapOnWith(c, true, 2048, 4096, true));
+    try std.testing.expect(workspace(&config, 1, 16384) >= dsv41_bill.forwardCapOnWith(c, true, dsv41_config.verify_rows, 16385 + dsv41_config.verify_rows, true));
+    config.max_concurrent = 4;
+    var l: @import("../ledger.zig").Ledger = .{};
+    config.static_ledger = &l;
+    l.served_context.store(262144, .release);
+    const peer_end = 262144 + dsv41_config.verify_rows;
+    const seqs = [_]u64{ 1 + 64 + dsv41_config.verify_rows, peer_end, peer_end, peer_end };
+    const hold = bills_policy.archHook("ablationWorkspace", u64, &config, .{ @as(usize, 1), @as(u32, 64) }).?;
+    try std.testing.expect(hold >= dsv41_bill.joinedCapOnWith(c, true, &seqs, true));
+    try std.testing.expect(hold >= dsv41_bill.joinedGroupsCapOnWith(c, true, &.{ 1, 1, 2, 4 }, &seqs, true));
+    l.context.store(c.max_pos, .release);
+    try std.testing.expectEqual(hold, workspace(&config, 1, 64));
+}
+
 test "DeepSeek ablation keeps active requests off plain arena probes" {
     const plans = @import("dsv41_plan.zig");
     const model = @import("dsv41_model.zig");
