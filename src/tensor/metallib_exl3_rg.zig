@@ -230,7 +230,9 @@ fn srcRg(comptime kind: common.RgKind, comptime group: u32, comptime is_pair1: b
     if (!custom.is_codegen) return null;
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
-            return buildMixedRateBody(a, kind, group, is_pair1);
+            const full = try buildMixedRateBody(a, kind, group, is_pair1);
+            defer a.free(full);
+            return rg_kernels.foldResidentBody(a, full, .mixed(@field(rg_kernels.Kind, @tagName(kind)), group, true, true));
         }
     }.f;
 }
@@ -647,7 +649,7 @@ fn rgPairSpec(comptime is_pair1: bool) KernelSpec {
         .source_fn = srcRg(.pair, 0, is_pair1),
         .inputs = &.{ common.inSlot("x", common.par("X")), common.inSlot("suhg", common.fix(.float16)), common.inSlot("suhu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) },
         .outputs = &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)) },
-        .params = &.{ .{ .name = "X", .kind = .io_dtype, .dtypes = &common.floats }, common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL") },
+        .params = &.{ .{ .name = "X", .kind = .io_dtype, .dtypes = &common.floats }, common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) },
         .fc_filter = common.capPairPrepared,
     };
 }
@@ -660,7 +662,7 @@ fn rgDownSpec(comptime is_pair1: bool) KernelSpec {
         .source_fn = srcRg(.down, 0, is_pair1),
         .inputs = &.{ common.inSlot("ig", common.fix(.float32)), common.inSlot("iu", common.fix(.float32)), common.inSlot("trellis", common.fix(.uint16)), common.inSlot("svhg", common.fix(.float16)), common.inSlot("svhu", common.fix(.float16)), common.inSlot("suhd", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) },
         .outputs = &.{common.outSlot("y", common.fix(.float16))},
-        .params = &.{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL") },
+        .params = &.{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) },
         .fc_filter = common.capDownPrepared,
     };
 }
@@ -676,9 +678,9 @@ fn rgPrepPairSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
         .inputs = &.{ common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) },
         .outputs = &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)) },
         .params = if (group == 0)
-            &.{ common.fcIntIn("OTPT", otpts), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL") }
+            &.{ common.fcIntIn("OTPT", otpts), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) }
         else
-            &.{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, common.fcIntIn("OTPT", otpts), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.fcInt("NSLOTS") },
+            &.{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, common.fcIntIn("OTPT", otpts), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.fcInt("NSLOTS"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) },
         .fc_filter = if (group == 0) common.capPairPrepared else null,
     };
 }
@@ -694,47 +696,22 @@ fn rgPrepDownSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
         .inputs = &.{ common.inSlot("middle", common.fix(.float16)), common.inSlot("trellis", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) },
         .outputs = &.{common.outSlot("y", common.fix(.float16))},
         .params = if (group == 0)
-            &.{ common.fcIntIn("OTPT", otpts), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL") }
+            &.{ common.fcIntIn("OTPT", otpts), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) }
         else
-            &.{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, common.fcIntIn("OTPT", otpts), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.fcInt("NSLOTS") },
+            &.{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, common.fcIntIn("OTPT", otpts), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.fcInt("NSLOTS"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) },
         .fc_filter = if (group == 0) common.capDownPrepared else null,
     };
 }
 
 // Live serving (`rate_groups.groupFor`) only dispatches g0 and g2; wider g4/g8/g16 buckets
 // remain available on legacy MLX ubench paths without shipping 4.74 MiB of unused AIR bitcode.
-fn residentSpec(comptime kind: common.RgKind, comptime group: u32, comptime pair1: bool) KernelSpec {
-    var spec = switch (kind) {
-        .pair => rgPairSpec(pair1),
-        .down => rgDownSpec(pair1),
-        .pair_prepared => rgPrepPairSpec(group, pair1),
-        .down_prepared => rgPrepDownSpec(group, pair1),
-        .pair_split => unreachable,
-    };
-    spec.name = spec.name ++ "_resident";
-    spec.params = spec.params ++ &[_]ParamSpec{ common.fcInt("OT_STRIDE"), common.fcInt("OT_LO") };
-    spec.source_fn = custom.codegenFn(struct {
-        fn emit(a: std.mem.Allocator, _: usize) ![]const u8 {
-            const full = try buildMixedRateBody(a, kind, group, pair1);
-            return rg_kernels.residentBody(a, full, .mixed(@field(rg_kernels.Kind, @tagName(kind)), group, true, true));
-        }
-    }.emit);
-    return spec;
-}
-
 pub const rg_simd_specs = [_]KernelSpec{
-    residentSpec(.pair, 0, false),          residentSpec(.pair, 0, true),
-    residentSpec(.down, 0, false),          residentSpec(.down, 0, true),
-    residentSpec(.pair_prepared, 0, false), residentSpec(.pair_prepared, 0, true),
-    residentSpec(.pair_prepared, 2, false), residentSpec(.pair_prepared, 2, true),
-    residentSpec(.down_prepared, 0, false), residentSpec(.down_prepared, 0, true),
-    residentSpec(.down_prepared, 2, false), residentSpec(.down_prepared, 2, true),
-    rgPairSpec(false),                      rgPairSpec(true),
-    rgDownSpec(false),                      rgDownSpec(true),
-    rgPrepPairSpec(0, false),               rgPrepPairSpec(0, true),
-    rgPrepPairSpec(2, false),               rgPrepPairSpec(2, true),
-    rgPrepDownSpec(0, false),               rgPrepDownSpec(0, true),
-    rgPrepDownSpec(2, false),               rgPrepDownSpec(2, true),
+    rgPairSpec(false),        rgPairSpec(true),
+    rgDownSpec(false),        rgDownSpec(true),
+    rgPrepPairSpec(0, false), rgPrepPairSpec(0, true),
+    rgPrepPairSpec(2, false), rgPrepPairSpec(2, true),
+    rgPrepDownSpec(0, false), rgPrepDownSpec(0, true),
+    rgPrepDownSpec(2, false), rgPrepDownSpec(2, true),
 };
 
 const fz_grid_params = [_]ParamSpec{
@@ -1166,6 +1143,6 @@ const fz_nax_specs_base = blk: {
     };
 };
 
-pub const fz_simd_specs = (fz_simd_specs_base ++ common.residentFusedSpecs(&fz_simd_specs_base, false)).*;
+pub const fz_simd_specs = common.foldResidentFusedSpecs(&fz_simd_specs_base, false);
 
-pub const fz_nax_specs = (fz_nax_specs_base ++ common.residentFusedSpecs(&fz_nax_specs_base, false)).*;
+pub const fz_nax_specs = common.foldResidentFusedSpecs(&fz_nax_specs_base, false);

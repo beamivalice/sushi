@@ -107,6 +107,14 @@ fn lookupMixedTableId(meta: CodecMeta) ?i32 {
     }
 }
 
+fn hasResidentArgs(targs: []const RuntimeTarg) bool {
+    return common.findIntTarg(targs, "OT_STRIDE") != null and common.findIntTarg(targs, "OT_LO") != null;
+}
+
+fn hasResidentGemmArgs(targs: []const RuntimeTarg) bool {
+    return common.findIntTarg(targs, "IT_STRIDE") != null and common.findIntTarg(targs, "IT_LO") != null and hasResidentArgs(targs);
+}
+
 fn appendFcInt(out: *Resolved, slot: u32, val: i32) bool {
     if (out.n_ints >= custom.max_fc_ints) return false;
     out.ints[out.n_ints] = .{ .index = slot, .value = val };
@@ -308,7 +316,10 @@ fn resolveMixedRg(
     }
 
     const resident = std.mem.endsWith(u8, rest, "_resident");
-    if (resident) rest = rest[0 .. rest.len - "_resident".len];
+    if (resident) {
+        if (!hasResidentArgs(targs)) return false;
+        rest = rest[0 .. rest.len - "_resident".len];
+    }
     var tile_major = false;
     if (std.mem.endsWith(u8, rest, "_tm")) {
         tile_major = true;
@@ -332,9 +343,9 @@ fn resolveMixedRg(
     const table_id = lookupMixedTableId(meta) orelse return false;
     var spec_name_buf: [128]u8 = undefined;
     const spec_name = if (group > 0)
-        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_g{d}_{s}{s}", .{ kind, group, if (cb == .pair1) "pair1" else "scalar", if (resident) "_resident" else "" }) catch return false
+        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_g{d}_{s}", .{ kind, group, if (cb == .pair1) "pair1" else "scalar" }) catch return false
     else
-        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_{s}{s}", .{ kind, if (cb == .pair1) "pair1" else "scalar", if (resident) "_resident" else "" }) catch return false;
+        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_{s}", .{ kind, if (cb == .pair1) "pair1" else "scalar" }) catch return false;
 
     if (!custom.resolveSpecs(&rg.rg_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
     if (cb != .pair1) {
@@ -365,8 +376,12 @@ fn resolveFusedFz(
     // Format: sushi_exl3_fz_<stage>_<cb>_w<win>[_t<d>]_s<scb>_w<sw>_n<sn>[_t<sd>][_<classes>_g<g>][_clamp<L>][_one|_shared_rows][_tm]
     var rest = name["sushi_exl3_fz_".len..];
     const resident = std.mem.endsWith(u8, rest, "_resident");
-    if (resident) rest = rest[0 .. rest.len - "_resident".len];
+    if (resident) {
+        if (!hasResidentArgs(targs)) return false;
+        rest = rest[0 .. rest.len - "_resident".len];
+    }
     if (std.mem.startsWith(u8, rest, "prep_")) {
+        if (resident) return false;
         const spec_name = if (std.mem.indexOf(u8, rest, "_snax") != null) "sushi_exl3_fz_prep_snax" else "sushi_exl3_fz_prep";
         return custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out);
     }
@@ -390,8 +405,6 @@ fn resolveFusedFz(
         const is_snax = std.mem.indexOf(u8, rest, "_snax") != null;
         const spec_name = if (is_lora)
             (if (is_snax) "sushi_exl3_fz_mid_lora_snax" else "sushi_exl3_fz_mid_lora")
-        else if (resident)
-            (if (is_snax) "sushi_exl3_fz_mid_snax_resident" else "sushi_exl3_fz_mid_resident")
         else
             (if (is_snax) "sushi_exl3_fz_mid_snax" else "sushi_exl3_fz_mid");
         if (!custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
@@ -504,9 +517,7 @@ fn resolveFusedFz(
             if (a_meta.cb == .pair1) "ap1" else "asc",
         }) catch return false);
 
-    var full_name: [128]u8 = undefined;
-    const resolved_name = if (resident) std.fmt.bufPrint(&full_name, "{s}_resident", .{spec_name}) catch return false else spec_name;
-    if (!custom.resolveSpecs(if (is_snax) &rg.fz_nax_specs else &rg.fz_simd_specs, resolved_name, inputs, out_dtypes, targs, out)) return false;
+    if (!custom.resolveSpecs(if (is_snax) &rg.fz_nax_specs else &rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
     if (a_meta.cb != .pair1) {
         if (!appendFcInt(out, common.fc_cb_kind, cbKindInt(a_meta.cb))) return false;
         if (!appendFcInt(out, common.fc_table_id, a_tid)) return false;
@@ -722,15 +733,44 @@ fn resolveSingleRate(
     const nhw: u32 = @intCast(nhw_i);
     const hm = lookupSingleHashMask(parsed.meta, nhw) orelse return false;
 
+    const mapped_base: []const u8 = if (std.mem.eql(u8, parsed.base, "sushi_exl3_rows_columns")) blk: {
+        if (!hasResidentArgs(targs)) return false;
+        break :blk "sushi_exl3_rows";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_rows_nax_columns")) blk: {
+        if (!hasResidentArgs(targs)) return false;
+        break :blk "sushi_exl3_rows_nax";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_dense_nax_i8_columns")) blk: {
+        if (!hasResidentArgs(targs)) return false;
+        break :blk "sushi_exl3_dense_nax_i8";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_dense_row32_i8_columns")) blk: {
+        if (!hasResidentArgs(targs)) return false;
+        break :blk "sushi_exl3_dense_row32_i8";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_trunk_columns_nax")) blk: {
+        if (!hasResidentArgs(targs)) return false;
+        break :blk "sushi_exl3_trunk_dense_nax";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm")) blk: {
+        if (!hasResidentGemmArgs(targs)) return false;
+        break :blk "sushi_exl3_k4_gemm_nax";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_pm")) blk: {
+        if (!hasResidentGemmArgs(targs)) return false;
+        break :blk "sushi_exl3_k4_gemm_nax_tm";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_i8")) blk: {
+        if (!hasResidentGemmArgs(targs)) return false;
+        break :blk "sushi_exl3_k4_gemm_nax_i8";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_i8_pm")) blk: {
+        if (!hasResidentGemmArgs(targs)) return false;
+        break :blk "sushi_exl3_k4_gemm_nax_i8_tm";
+    } else parsed.base;
+
     var spec_buf: [128]u8 = undefined;
-    const spec_name = std.fmt.bufPrint(&spec_buf, "{s}_{s}", .{ parsed.base, if (parsed.meta.cb == .pair1) "pair1" else "scalar" }) catch return false;
+    const spec_name = std.fmt.bufPrint(&spec_buf, "{s}_{s}", .{ mapped_base, if (parsed.meta.cb == .pair1) "pair1" else "scalar" }) catch return false;
 
     // For `project_rows` SIMD/SMAT/NAX, synthesize the `ROW_CAP` CT param from runtime `ROWS` / `TGRP` / `KPH`.
     var aug_targs: [64]RuntimeTarg = undefined;
     var active_targs: []const RuntimeTarg = targs;
-    const is_rows_nax = std.mem.startsWith(u8, parsed.base, "sushi_exl3_rows_nax");
-    const is_rows_smat = std.mem.startsWith(u8, parsed.base, "sushi_exl3_rows_smat");
-    const is_rows_simd = !is_rows_nax and !is_rows_smat and std.mem.startsWith(u8, parsed.base, "sushi_exl3_rows") and !std.mem.startsWith(u8, parsed.base, "sushi_exl3_rows_finish");
+    const is_rows_nax = std.mem.startsWith(u8, mapped_base, "sushi_exl3_rows_nax");
+    const is_rows_smat = std.mem.startsWith(u8, mapped_base, "sushi_exl3_rows_smat");
+    const is_rows_simd = !is_rows_nax and !is_rows_smat and std.mem.startsWith(u8, mapped_base, "sushi_exl3_rows") and !std.mem.startsWith(u8, mapped_base, "sushi_exl3_rows_finish");
     if (is_rows_simd or is_rows_smat or is_rows_nax) {
         if (targs.len + 1 > aug_targs.len) return false;
         @memcpy(aug_targs[0..targs.len], targs);
@@ -828,29 +868,42 @@ pub fn resolve(
     out: *Resolved,
 ) bool {
     // 1. Static non-codebook EXL3 kernels (utility + rows_finish*)
-    if (std.mem.eql(u8, name, "sushi_exl3_rg_mid")) {
-        if (!custom.resolveSpecs(&moe.static_simd_specs, name, inputs, out_dtypes, targs, out)) return false;
+    // Resident mid variants share the base AIR function with `OT_STRIDE`/`OT_LO` function constants.
+    const resident_static = std.mem.endsWith(u8, name, "_resident");
+    const static_name = if (resident_static) name[0 .. name.len - "_resident".len] else name;
+    if (std.mem.eql(u8, static_name, "sushi_exl3_rg_mid")) {
+        if (resident_static and !hasResidentArgs(targs)) return false;
+        if (!custom.resolveSpecs(&moe.static_simd_specs, static_name, inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, common.fc_clamp_limit, 0)) return false;
         return sortAndFinalize(out);
     }
-    if (custom.resolveSpecs(&moe.static_simd_specs, name, inputs, out_dtypes, targs, out)) return true;
-    if (custom.resolveSpecs(&dense.rows_finish_specs, name, inputs, out_dtypes, targs, out)) return true;
+    if (resident_static) {
+        if (std.mem.eql(u8, static_name, "sushi_exl3_mid_swiglu") or
+            std.mem.eql(u8, static_name, "sushi_exl3_mid_swiglu_i8") or
+            std.mem.startsWith(u8, static_name, "sushi_exl3_fz_prefill_mid"))
+        {
+            if (!hasResidentArgs(targs)) return false;
+            if (custom.resolveSpecs(&moe.static_simd_specs, static_name, inputs, out_dtypes, targs, out)) return true;
+        }
+    } else {
+        if (custom.resolveSpecs(&moe.static_simd_specs, name, inputs, out_dtypes, targs, out)) return true;
+        if (custom.resolveSpecs(&dense.rows_finish_specs, name, inputs, out_dtypes, targs, out)) return true;
+    }
 
-    // The resident mid keeps the same clamp specialization and launch contract.
-    const resident_mid = std.mem.endsWith(u8, name, "_resident");
-    const mid_name = if (resident_mid) name[0 .. name.len - "_resident".len] else name;
     // 2. Dynamic clamped mid (`sushi_exl3_rg_mid_clamp<L>`, `sushi_exl3_rg_mid_pclamp<L>`)
-    if (std.mem.startsWith(u8, mid_name, "sushi_exl3_rg_mid_clamp")) {
-        const limit = std.fmt.parseInt(i32, mid_name["sushi_exl3_rg_mid_clamp".len..], 10) catch return false;
+    if (std.mem.startsWith(u8, static_name, "sushi_exl3_rg_mid_clamp")) {
+        if (resident_static and !hasResidentArgs(targs)) return false;
+        const limit = std.fmt.parseInt(i32, static_name["sushi_exl3_rg_mid_clamp".len..], 10) catch return false;
         if (limit < 0) return false;
-        if (!custom.resolveSpecs(&moe.static_simd_specs, if (resident_mid) "sushi_exl3_rg_mid_resident" else "sushi_exl3_rg_mid", inputs, out_dtypes, targs, out)) return false;
+        if (!custom.resolveSpecs(&moe.static_simd_specs, "sushi_exl3_rg_mid", inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, common.fc_clamp_limit, limit)) return false;
         return sortAndFinalize(out);
     }
-    if (std.mem.startsWith(u8, mid_name, "sushi_exl3_rg_mid_pclamp")) {
-        const mag = std.fmt.parseInt(i32, mid_name["sushi_exl3_rg_mid_pclamp".len..], 10) catch return false;
+    if (std.mem.startsWith(u8, static_name, "sushi_exl3_rg_mid_pclamp")) {
+        if (resident_static and !hasResidentArgs(targs)) return false;
+        const mag = std.fmt.parseInt(i32, static_name["sushi_exl3_rg_mid_pclamp".len..], 10) catch return false;
         if (mag <= 0 or mag > 128) return false;
-        if (!custom.resolveSpecs(&moe.static_simd_specs, if (resident_mid) "sushi_exl3_rg_mid_resident" else "sushi_exl3_rg_mid", inputs, out_dtypes, targs, out)) return false;
+        if (!custom.resolveSpecs(&moe.static_simd_specs, "sushi_exl3_rg_mid", inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, common.fc_clamp_limit, common.post_silu_clamp_bias + mag)) return false;
         return sortAndFinalize(out);
     }
@@ -936,6 +989,7 @@ pub fn emitUnit(out: *std.ArrayList(u8), a: std.mem.Allocator, unit_name: []cons
 
 test "adaptive trunk columns specialize each rank within the resident pitch" {
     const name = "sushi_exl3_trunk_columns_nax_spec1_w15_t37f72431";
+    const base_name = "sushi_exl3_trunk_dense_nax_spec1_w15_t37f72431";
     const inputs = [_]RuntimeInput{.{ .name = "trellis", .dtype = .uint16 }};
     var args = [_]RuntimeTarg{
         .{ .name = "NHW", .value = .{ .int = 80 } },
@@ -944,11 +998,16 @@ test "adaptive trunk columns specialize each rank within the resident pitch" {
         .{ .name = "OT_STRIDE", .value = .{ .int = 128 } },
         .{ .name = "OT_LO", .value = .{ .int = 0 } },
     };
+    var tp1: Resolved = .{};
     var first: Resolved = .{};
     var second: Resolved = .{};
+    try std.testing.expect(resolve(base_name, &inputs, &.{.float16}, args[0..3], &tp1));
     try std.testing.expect(resolve(name, &inputs, &.{.float16}, &args, &first));
+    try std.testing.expectEqualStrings(tp1.fnName(), first.fnName());
+    try std.testing.expect(!std.mem.eql(u8, tp1.hashKey(), first.hashKey()));
     args[4].value.int = 64;
     try std.testing.expect(resolve(name, &inputs, &.{.float16}, &args, &second));
+    try std.testing.expectEqualStrings(tp1.fnName(), second.fnName());
     try std.testing.expect(!std.mem.eql(u8, first.hashKey(), second.hashKey()));
     args[4].value.int += 1;
     try std.testing.expect(!resolve(name, &inputs, &.{.float16}, &args, &second));
@@ -1632,23 +1691,28 @@ test "adaptive runtime names resolve to their emitted metallib signatures" {
         const pair1 = comptime std.mem.eql(u8, codec, "_pair1");
         const tag = if (pair1) "_pair1" else "_scalar";
         inline for (.{ false, true }) |nax| {
-            const base = comptime exl3_mod.project_rows.columnVariant(nax).name;
-            try check(base ++ tag, base ++ codec);
+            const spec_base = if (nax) "sushi_exl3_rows_nax" else "sushi_exl3_rows";
+            const rt_base = comptime exl3_mod.project_rows.columnVariant(nax).name;
+            try check(spec_base ++ tag, rt_base ++ codec);
         }
         inline for (.{ false, true }) |i8_act| inline for (.{ false, true }) |pm| {
-            const base = comptime exl3_mod.kernels.residentGemmVariant(i8_act, pm).name;
-            try check(base ++ tag, base ++ codec);
+            const spec_base = "sushi_exl3_k4_gemm_nax" ++ (if (i8_act) "_i8" else "") ++ (if (pm) "_tm" else "");
+            const rt_base = comptime exl3_mod.kernels.residentGemmVariant(i8_act, pm).name;
+            try check(spec_base ++ tag, rt_base ++ codec);
         };
-        inline for (.{ "sushi_exl3_dense_row32_i8_columns", "sushi_exl3_dense_nax_i8_columns", "sushi_exl3_trunk_columns_nax" }) |base|
-            try check(base ++ tag, base ++ codec);
+        inline for (.{
+            .{ "sushi_exl3_dense_row32_i8", "sushi_exl3_dense_row32_i8_columns" },
+            .{ "sushi_exl3_dense_nax_i8", "sushi_exl3_dense_nax_i8_columns" },
+            .{ "sushi_exl3_trunk_dense_nax", "sushi_exl3_trunk_columns_nax" },
+        }) |pair|
+            try check(pair[0] ++ tag, pair[1] ++ codec);
     }
     inline for (.{ "mid_swiglu", "mid_swiglu_i8", "fz_prefill_mid", "fz_prefill_mid_i8", "fz_prefill_mid_shared_i8" }) |arm| {
-        const name = "sushi_exl3_" ++ arm ++ "_resident";
-        try check(name, name);
+        try check("sushi_exl3_" ++ arm, "sushi_exl3_" ++ arm ++ "_resident");
     }
-    try check("sushi_exl3_rg_mid_resident", "sushi_exl3_rg_mid_clamp6_resident");
+    try check("sushi_exl3_rg_mid", "sushi_exl3_rg_mid_clamp6_resident");
     inline for (.{ "", "_snax" }) |snax| {
-        try check("sushi_exl3_fz_mid" ++ snax ++ "_resident", "sushi_exl3_fz_mid_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_clamp6" ++ snax ++ "_resident");
+        try check("sushi_exl3_fz_mid" ++ snax, "sushi_exl3_fz_mid_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_clamp6" ++ snax ++ "_resident");
     }
     inline for (.{ false, true }) |pair1| {
         const cb = if (pair1) "pair1_w16" else "spec1_w15";
@@ -1659,12 +1723,12 @@ test "adaptive runtime names resolve to their emitted metallib signatures" {
                 inline for (.{ "", "_prepared" }) |prepared| inline for (.{ "", "_g2" }) |group| {
                     if (prepared.len > 0 or group.len == 0) {
                         const base = "sushi_exl3_rg_" ++ stage ++ prepared;
-                        try check(base ++ group ++ (if (pair1) "_pair1" else "_scalar") ++ "_resident", base ++ "_" ++ cb ++ group ++ digest ++ rate ++ order ++ "_resident");
+                        try check(base ++ group ++ (if (pair1) "_pair1" else "_scalar"), base ++ "_" ++ cb ++ group ++ digest ++ rate ++ order ++ "_resident");
                     }
                 };
                 inline for (.{ "", "_snax" }) |snax| inline for (.{ "", "_g2" }) |group| {
                     const base = "sushi_exl3_fz_" ++ stage;
-                    try check(base ++ group ++ snax ++ (if (pair1) "_ap1" else "_asc") ++ "_resident", base ++ "_" ++ cb ++ digest ++ "_sspec1_w15_n64_t37f72431" ++ rate ++ (if (group.len == 0) "_g0" else group) ++ snax ++ order ++ "_resident");
+                    try check(base ++ group ++ snax ++ (if (pair1) "_ap1" else "_asc"), base ++ "_" ++ cb ++ digest ++ "_sspec1_w15_n64_t37f72431" ++ rate ++ (if (group.len == 0) "_g0" else group) ++ snax ++ order ++ "_resident");
                 };
             }
         }

@@ -44,6 +44,12 @@ pub const DENSE_COLUMNS_SOURCE = src_f16.metalReplaceFound(
     "(size_t)tk * (size_t)OT_STRIDE + uint(OT_LO) + pair * 2u",
 );
 
+pub const DENSE_FOLD_COLUMNS_SOURCE = src_f16.metalReplaceFound(
+    src_f16.metalReplaceFound(DENSE_SOURCE, "* (size_t)OT * PACKED_W", "* (OT_STRIDE != 0 ? (size_t)OT_STRIDE : (size_t)(OT)) * PACKED_W"),
+    "(size_t)tk * (size_t)OT + pair * 2u",
+    "(size_t)tk * (OT_STRIDE != 0 ? (size_t)OT_STRIDE : (size_t)(OT)) + uint(OT_LO) + pair * 2u",
+);
+
 var dense_slots: kernel_src.KernelSlots = kernel_src.no_kernels;
 var dense_columns_slots: kernel_src.KernelSlots = kernel_src.no_kernels;
 const DenseKey = struct { groups: c_int, in_dim: c_int, out_dim: c_int, n: c_int, ot_stride: c_int, ot_lo: c_int };

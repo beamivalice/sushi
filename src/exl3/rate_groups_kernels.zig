@@ -108,6 +108,50 @@ pub fn residentPrefillMid(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
     return a.dupeSentinel(u8, patched, 0);
 }
 
+/// Metallib-folded variant of `residentBody`: uses `OT_STRIDE`/`OT_LO` function constants that
+/// default to 0 on TP1 so Metal PSO specialization eliminates the conditional with zero overhead.
+pub fn foldResidentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentRules) ![:0]u8 {
+    var text = try a.dupe(u8, body);
+    defer a.free(text);
+    const pair_rules = .{
+        .{ "(size_t)OT + ot", "(size_t)(OT_STRIDE != 0 ? uint(OT_STRIDE) : OT) + uint(OT_LO) + ot" },
+        .{ "SGS * OT * PACKED_W", "SGS * (OT_STRIDE != 0 ? uint(OT_STRIDE) : OT) * PACKED_W" },
+        .{ "(size_t)tk0 * OT + ot0", "(size_t)tk0 * (OT_STRIDE != 0 ? uint(OT_STRIDE) : OT) + uint(OT_LO) + ot0" },
+        .{ "- tk0) * OT * PACKED_W", "- tk0) * (OT_STRIDE != 0 ? uint(OT_STRIDE) : OT) * PACKED_W" },
+    };
+    const down_rules = .{
+        .{ "(size_t)IT + sg", "(size_t)(OT_STRIDE != 0 ? uint(OT_STRIDE) : IT) + uint(OT_LO) + sg" },
+        .{ "(size_t)IT + (tk0 + sg)", "(size_t)(OT_STRIDE != 0 ? uint(OT_STRIDE) : IT) + uint(OT_LO) + (tk0 + sg)" },
+        .{ "(size_t)eid * (size_t)(IDIM) + base", "(size_t)eid * (size_t)(OT_STRIDE != 0 ? (uint(OT_STRIDE) * 16u) : uint(IDIM)) + uint(OT_LO) * 16u + base" },
+    };
+    if (rules.down) {
+        const required = [_]bool{ rules.pm_down == .grouped, rules.pm_down == .ungrouped, rules.mid };
+        inline for (down_rules, required) |rule, must_match| {
+            if (must_match or std.mem.indexOf(u8, text, rule[0]) != null) {
+                const next = try replaceEvery(a, text, rule[0], rule[1]);
+                a.free(text);
+                text = next;
+            }
+        }
+    } else {
+        const required = [_]bool{ rules.pack_pair, rules.pack_pair, rules.shared_nax_pair, rules.shared_nax_pair };
+        inline for (pair_rules, required) |rule, must_match| {
+            if (must_match or std.mem.indexOf(u8, text, rule[0]) != null) {
+                const next = try replaceEvery(a, text, rule[0], rule[1]);
+                a.free(text);
+                text = next;
+            }
+        }
+    }
+    return a.dupeSentinel(u8, text, 0);
+}
+
+pub fn foldResidentPrefillMid(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
+    const patched = try replaceEvery(a, body, "(size_t)eid * (size_t)(ODIM) + base", "(size_t)eid * (size_t)(OT_STRIDE != 0 ? OT_STRIDE : ODIM) + (size_t)OT_LO + base");
+    defer a.free(patched);
+    return a.dupeSentinel(u8, patched, 0);
+}
+
 /// The served pair GEMV and fused-mid down with N a constant per case of ONE switch over the layer's
 /// rate classes, read per threadgroup from `meta` (a threadgroup is one slot, so the switch never
 /// diverges), and the trellis at the expert's ragged offset. The pair kernel's case holds both
