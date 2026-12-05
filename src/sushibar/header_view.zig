@@ -17,8 +17,8 @@ extern var NSParagraphStyleAttributeName: id;
 pub const width: f64 = 300;
 pub const height_full: f64 = 182;
 pub const height_short: f64 = 84;
-/// Extra height of the pack-update line under the model.
-const pack_row_h: f64 = 15;
+/// Extra height for each optional status/accent row under the model name (loop mode, pack update).
+const extra_row_h: f64 = 15;
 const pad: f64 = 12;
 const spark_y: f64 = 130;
 const spark_h: f64 = 30;
@@ -33,6 +33,7 @@ const Shown = struct {
     pill_label: Buf(24) = .{},
     pill_tone: logic.Tone = .grey,
     line1: Buf(160) = .{},
+    loop_line: Buf(64) = .{},
     pack_line: Buf(80) = .{},
     line2: Buf(96) = .{},
     show_stats: bool = false,
@@ -195,8 +196,12 @@ fn drawSpark(accent: id, dy: f64) void {
     dottedBase(pts[pts.len - 1].x, pad + width - 2 * pad, bottom);
 }
 
+fn extraRowsHeight() f64 {
+    return (if (shown.loop_line.len > 0) extra_row_h else 0) + (if (shown.pack_line.len > 0) extra_row_h else 0);
+}
+
 fn shownHeight() f64 {
-    return (if (shown.show_stats) height_full else height_short) + (if (shown.pack_line.len > 0) pack_row_h else 0);
+    return (if (shown.show_stats) height_full else height_short) + extraRowsHeight();
 }
 
 fn drawRect(_: id, _: objc.SEL, _: NSRect) callconv(.c) void {
@@ -231,10 +236,19 @@ fn drawRect(_: id, _: objc.SEL, _: NSRect) callconv(.c) void {
     const line1_rect = NSRect{ .x = pad, .y = 46, .w = width - 2 * pad, .h = 16 };
     text(shown.line1.get(), line1_rect, font(12, weight_medium, false), if (shown.line1_link) color("controlAccentColor") else label, truncate_middle, align_left);
     link_rects[1] = if (shown.line1_link) line1_rect else zero_rect;
-    const dy: f64 = if (shown.pack_line.len > 0) pack_row_h else 0;
-    const pack_rect = NSRect{ .x = pad, .y = 63, .w = width - 2 * pad, .h = 14 };
-    if (dy > 0) text(shown.pack_line.get(), pack_rect, font(11, weight_medium, false), color("controlAccentColor"), truncate_tail, align_left);
-    link_rects[2] = if (dy > 0) pack_rect else zero_rect;
+    var dy: f64 = 0;
+    if (shown.loop_line.len > 0) {
+        text(shown.loop_line.get(), .{ .x = pad, .y = 63 + dy, .w = width - 2 * pad, .h = 14 }, font(11, weight_medium, false), secondary, truncate_tail, align_left);
+        dy += extra_row_h;
+    }
+    const pack_rect = NSRect{ .x = pad, .y = 63 + dy, .w = width - 2 * pad, .h = 14 };
+    if (shown.pack_line.len > 0) {
+        text(shown.pack_line.get(), pack_rect, font(11, weight_medium, false), color("controlAccentColor"), truncate_tail, align_left);
+        link_rects[2] = pack_rect;
+        dy += extra_row_h;
+    } else {
+        link_rects[2] = zero_rect;
+    }
     text(shown.line2.get(), .{ .x = pad, .y = 63 + dy, .w = width - 2 * pad, .h = 14 }, font(11, weight_regular, false), secondary, truncate_tail, align_left);
     if (!shown.show_stats) return;
 
@@ -308,7 +322,7 @@ pub fn create(color_icon: id, outline_icon: id, click_target: id, top_menu: id) 
 /// What the card's text and tiles draw (excluding sparkline points), so a sliding sparkline does not trigger a fade.
 fn textSignature() u64 {
     var w = std.hash.Wyhash.init(0);
-    for ([_][]const u8{ shown.version.get(), shown.version_tail.get(), shown.pill_label.get(), shown.line1.get(), shown.pack_line.get(), shown.line2.get(), shown.caption.get() }) |part| {
+    for ([_][]const u8{ shown.version.get(), shown.version_tail.get(), shown.pill_label.get(), shown.line1.get(), shown.loop_line.get(), shown.pack_line.get(), shown.line2.get(), shown.caption.get() }) |part| {
         w.update(part);
         w.update("\x00");
     }
@@ -337,6 +351,7 @@ pub fn update(h: logic.Header, spark: []const logic.SparkPoint) void {
     shown.pill_label.set(h.pill.label);
     shown.pill_tone = h.pill.tone;
     shown.line1.set(h.line1);
+    shown.loop_line.set(h.loop_line);
     shown.pack_line.set(h.pack_line);
     shown.line2.set(h.line2);
     shown.show_stats = h.show_stats;
